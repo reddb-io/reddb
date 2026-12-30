@@ -10,19 +10,16 @@ impl RedDBRuntime {
     pub(super) fn whole_health(&self) -> HealthReport {
         self.health_with_runtime_diagnostics(self.inner.db.snapshot().health())
     }
-
     pub(crate) fn health_from_catalog(
         &self,
         catalog: &crate::catalog::CatalogModelSnapshot,
     ) -> HealthReport {
         self.health_for_caller(self.inner.db.snapshot().health_from_catalog(catalog))
     }
-
     fn health_for_caller(&self, mut report: HealthReport) -> HealthReport {
         self.leave_out_names(&mut report);
         self.health_with_runtime_diagnostics(report)
     }
-
     pub(super) fn leave_out_names(&self, report: &mut HealthReport) {
         if !self.caller_is_platform_admin() {
             report.diagnostics.retain(|key, _| {
@@ -31,7 +28,6 @@ impl RedDBRuntime {
             });
         }
     }
-
     fn health_with_runtime_diagnostics(&self, mut report: HealthReport) -> HealthReport {
         let (active_connections, idle_connections) = {
             let pool = self
@@ -79,11 +75,9 @@ impl RuntimeConnection {
     pub fn id(&self) -> u64 {
         self.id
     }
-
     pub fn db(&self) -> Arc<RedDB> {
         self.inner.db.read_noncausal()
     }
-
     pub fn scan_collection(
         &self,
         collection: &str,

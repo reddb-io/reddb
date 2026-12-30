@@ -19,7 +19,6 @@ pub(super) fn retained_rows(
     let ts_column = resolve_timestamp_column(contract)?;
     let now_ms = current_unix_ms();
     let cutoff = now_ms.saturating_sub(retention_ms as u128);
-
     Some(move |record: &UnifiedRecord| match record.get(&ts_column) {
         Some(value) => envelope_as_unix_ms(&ts_column, value)
             .or_else(|| value_as_unix_ms(value))
@@ -112,10 +111,9 @@ mod tests {
     use crate::physical::{CollectionContract, ContractOrigin, DeclaredColumnContract};
     use crate::storage::query::unified::{sys_key_created_at, UnifiedRecord};
     use std::sync::Arc;
-
     #[test]
     fn explicit_retention_sweeps_at_the_deadline() {
-        let runtime = crate::RedDBRuntime::in_memory().unwrap();
+        let runtime = crate::RedDBRuntime::mem();
         let now_ms = super::current_unix_ms() as u64;
         let event_time = now_ms + 3_600_000;
         for sql in [
@@ -128,15 +126,14 @@ mod tests {
         }
         let select = "SELECT id FROM retention_boundary";
         runtime.sweep_retention_tick_at(1024, event_time + 1_499);
-        assert_eq!(runtime.exec(select).result.records.len(), 1);
+        assert_eq!(runtime.rows(select).len(), 1);
         runtime.sweep_retention_tick_at(1024, event_time + 1_500);
         runtime.exec("ALTER COLLECTION retention_boundary UNSET RETENTION");
-        assert!(runtime.exec(select).result.records.is_empty());
+        assert!(runtime.rows(select).is_empty());
     }
-
     #[test]
     fn explicit_retention_rechecks_each_locked_candidate_in_a_mixed_batch() {
-        let runtime = crate::RedDBRuntime::in_memory().unwrap();
+        let runtime = crate::RedDBRuntime::mem();
         let event = super::current_unix_ms() as u64 + 3_600_000;
         for sql in [
             "CREATE TABLE deadlines (id INT, at_ms TIMESTAMPMS NOT NULL)".to_string(),
@@ -151,14 +148,13 @@ mod tests {
         }
         runtime.sweep_retention_tick_at(1024, event + 1_500);
         runtime.exec("ALTER COLLECTION deadlines UNSET RETENTION");
-        let rows = runtime.exec("SELECT id FROM deadlines").result.records;
+        let rows = runtime.rows("SELECT id FROM deadlines");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(3)));
     }
-
     #[test]
     fn per_row_ttl_sweeps_at_the_projected_deadline() {
-        let runtime = crate::RedDBRuntime::in_memory().unwrap();
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE ttl_boundary (id INT)");
         let before_ms = super::current_unix_ms() as u64;
         runtime.exec("INSERT INTO ttl_boundary (id) VALUES (1) WITH TTL 1 h");
@@ -173,7 +169,7 @@ mod tests {
         assert!(
             deadline >= before_ms.saturating_add(3_600_000)
                 && deadline <= after_ms.saturating_add(3_600_000),
-            "expected authoritative millisecond deadline in [{}, {}], got {deadline}",
+            "{} {} {deadline}",
             before_ms.saturating_add(3_600_000),
             after_ms.saturating_add(3_600_000)
         );
@@ -185,14 +181,13 @@ mod tests {
             .unwrap());
         assert_eq!(runtime.sweep_individual_ttl_tick_at(1024, deadline - 1), 0);
         assert_eq!(runtime.sweep_individual_ttl_tick_at(1024, deadline), 1);
-        let rows = runtime.exec("SELECT id FROM ttl_boundary").result.records;
+        let rows = runtime.rows("SELECT id FROM ttl_boundary");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("id"), Some(&Value::Integer(2)));
     }
-
     #[test]
     fn a_stream_shows_the_events_that_carry_no_time_of_their_own() {
-        let runtime = crate::RedDBRuntime::in_memory().unwrap();
+        let runtime = crate::RedDBRuntime::mem();
         for sql in [
             "CREATE COLLECTION clicks KIND stream",
             "INSERT INTO clicks (page) VALUES ('a'), ('b')",
@@ -200,7 +195,7 @@ mod tests {
         ] {
             runtime.exec(sql);
         }
-        let rows = |sql: &str| runtime.exec(sql).result.records.len();
+        let rows = |sql: &str| runtime.rows(sql).len();
         assert_eq!(rows("SELECT * FROM clicks"), 2);
         assert_eq!(rows("SELECT page FROM clicks"), 2);
         assert_eq!(rows("SELECT page FROM clicks WHERE page = 'a'"), 1);
@@ -210,7 +205,6 @@ mod tests {
         runtime.exec("ALTER COLLECTION clicks UNSET RETENTION");
         assert_eq!(rows("SELECT * FROM clicks"), 0);
     }
-
     #[test]
     fn the_envelope_time_is_read_in_seconds() {
         let contract = base_contract();
@@ -226,7 +220,6 @@ mod tests {
         apply(&mut records, Some(&contract));
         assert_eq!(records.len(), 2);
     }
-
     fn base_contract() -> CollectionContract {
         CollectionContract {
             name: "events".to_string(),
@@ -237,16 +230,13 @@ mod tests {
             vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
             timestamps_enabled: true,
             retention_duration_ms: Some(60_000),
-
             ..Default::default()
         }
     }
-
     fn record_with_created_at(ts_ms: i64) -> UnifiedRecord {
         let schema = Arc::new(vec![sys_key_created_at()]);
         UnifiedRecord::with_schema(schema, vec![Value::BigInt(ts_ms)])
     }
-
     #[test]
     fn drops_expired_keeps_fresh() {
         let contract = base_contract();
@@ -256,9 +246,8 @@ mod tests {
             record_with_created_at(now - 120_000),
         ];
         apply(&mut records, Some(&contract));
-        assert_eq!(records.len(), 1, "exactly the fresh row should survive");
+        assert_eq!(records.len(), 1);
     }
-
     #[test]
     fn no_policy_leaves_records_alone() {
         let mut contract = base_contract();
@@ -267,7 +256,6 @@ mod tests {
         apply(&mut records, Some(&contract));
         assert_eq!(records.len(), 2);
     }
-
     #[test]
     fn missing_column_does_not_filter() {
         let mut contract = base_contract();
@@ -282,7 +270,6 @@ mod tests {
         apply(&mut records, Some(&contract));
         assert_eq!(records.len(), 1);
     }
-
     #[test]
     fn resolves_declared_temporal_column_name() {
         let mut contract = base_contract();

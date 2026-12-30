@@ -114,7 +114,6 @@ impl ConfigRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn register(
         &self,
         auth: &AuthStore,
@@ -130,7 +129,6 @@ impl ConfigRegistry {
                 resource: format!("{}:{}", RESOURCE_KIND, draft.id),
             });
         }
-
         let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
         if active.contains_key(&draft.id) {
             return Err(RegistryError::AlreadyRegistered(draft.id));
@@ -152,7 +150,6 @@ impl ConfigRegistry {
         active.insert(draft.id, entry.clone());
         Ok(entry)
     }
-
     pub fn register_with_control_events(
         &self,
         auth: &AuthStore,
@@ -189,7 +186,6 @@ impl ConfigRegistry {
             }
         }
     }
-
     pub fn supersede(
         &self,
         auth: &AuthStore,
@@ -206,7 +202,6 @@ impl ConfigRegistry {
                 resource: format!("{}:{}", RESOURCE_KIND, draft.id),
             });
         }
-
         let mut active = self.active.write().unwrap_or_else(|e| e.into_inner());
         let prev = active
             .get(&draft.id)
@@ -215,7 +210,6 @@ impl ConfigRegistry {
         if prev.mutability == Mutability::Immutable {
             return Err(RegistryError::Immutable(draft.id));
         }
-
         let next = ConfigRegistryEntry {
             id: draft.id.clone(),
             version: prev.version + 1,
@@ -231,7 +225,6 @@ impl ConfigRegistry {
             updated_at_ms: now_ms,
         };
         active.insert(draft.id.clone(), next.clone());
-
         let record = ConfigRegistryHistoryRecord {
             entry: prev,
             superseded_at_ms: now_ms,
@@ -246,7 +239,6 @@ impl ConfigRegistry {
             .push(record);
         Ok(next)
     }
-
     pub fn supersede_with_control_events(
         &self,
         auth: &AuthStore,
@@ -288,11 +280,9 @@ impl ConfigRegistry {
             }
         }
     }
-
     pub fn get_active(&self, id: &str) -> Option<ConfigRegistryEntry> {
         self.active.read().ok().and_then(|m| m.get(id).cloned())
     }
-
     pub fn list_active(&self) -> Vec<ConfigRegistryEntry> {
         let map = match self.active.read() {
             Ok(g) => g,
@@ -302,7 +292,6 @@ impl ConfigRegistry {
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
     }
-
     pub fn history(&self, id: &str) -> Vec<ConfigRegistryHistoryRecord> {
         self.history
             .read()
@@ -310,7 +299,6 @@ impl ConfigRegistry {
             .and_then(|m| m.get(id).cloned())
             .unwrap_or_default()
     }
-
     pub(crate) fn restore_bootstrap_entry(
         &self,
         entry: ConfigRegistryEntry,
@@ -325,14 +313,12 @@ impl ConfigRegistry {
         active.insert(entry.id.clone(), entry);
         Ok(())
     }
-
     fn rollback_register(&self, id: &str) {
         self.active
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
     }
-
     fn rollback_supersede(&self, previous: ConfigRegistryEntry, history_len: usize) {
         let id = previous.id.clone();
         self.active
@@ -489,14 +475,12 @@ mod tests {
     use super::*;
     use crate::auth::policies::Policy;
     use crate::auth::{AuthConfig, Role};
-
     fn store_with_admin() -> (std::sync::Arc<AuthStore>, UserId) {
         let store = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
         store.create_user("ops", "p", Role::Admin).unwrap();
         let uid = UserId::platform("ops");
         (store, uid)
     }
-
     fn ctx() -> EvalContext {
         EvalContext {
             now_ms: 1_700_000_000_000,
@@ -505,7 +489,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn allow_all_registry(id: &str) -> Policy {
         Policy::from_json_str(&format!(
             r#"{{
@@ -520,7 +503,6 @@ mod tests {
         ))
         .unwrap()
     }
-
     fn deny_all_registry(id: &str) -> Policy {
         Policy::from_json_str(&format!(
             r#"{{
@@ -535,7 +517,6 @@ mod tests {
         ))
         .unwrap()
     }
-
     fn sample_draft(id: &str) -> ConfigRegistryDraft {
         ConfigRegistryDraft {
             id: id.to_string(),
@@ -549,7 +530,6 @@ mod tests {
             evidence_requirement: EvidenceRequirement::Metadata,
         }
     }
-
     #[test]
     fn register_then_get_active_returns_v1() {
         let (store, uid) = store_with_admin();
@@ -561,7 +541,6 @@ mod tests {
             )
             .unwrap();
         let reg = ConfigRegistry::new();
-
         let entry = reg
             .register(
                 &store,
@@ -570,14 +549,12 @@ mod tests {
                 sample_draft("red.config.audit.enabled"),
                 1_000,
             )
-            .expect("register");
+            .expect("");
         assert_eq!(entry.version, 1);
-
         let got = reg.get_active("red.config.audit.enabled").unwrap();
         assert_eq!(got, entry);
         assert!(reg.history("red.config.audit.enabled").is_empty());
     }
-
     #[test]
     fn supersede_promotes_v2_and_records_history() {
         let (store, uid) = store_with_admin();
@@ -589,7 +566,6 @@ mod tests {
             )
             .unwrap();
         let reg = ConfigRegistry::new();
-
         let v1 = reg
             .register(&store, &uid, &ctx(), sample_draft("k"), 1_000)
             .unwrap();
@@ -600,7 +576,6 @@ mod tests {
             .unwrap();
         assert_eq!(v2.version, 2);
         assert_eq!(reg.get_active("k").unwrap(), v2);
-
         let hist = reg.history("k");
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].entry, v1);
@@ -608,7 +583,6 @@ mod tests {
         assert_eq!(hist[0].superseded_by, uid.to_string());
         assert_eq!(hist[0].change_reason, "tightened schema");
     }
-
     #[test]
     fn explicit_deny_blocks_mutation_even_for_admin() {
         let (store, uid) = store_with_admin();
@@ -627,17 +601,12 @@ mod tests {
             )
             .unwrap();
         let reg = ConfigRegistry::new();
-
         let err = reg
             .register(&store, &uid, &ctx(), sample_draft("k"), 1_000)
             .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::Unauthorized { .. }),
-            "got {err:?}"
-        );
+        assert!(matches!(err, RegistryError::Unauthorized { .. }));
         assert!(reg.get_active("k").is_none());
     }
-
     #[test]
     fn ordinary_user_without_registry_policy_is_denied() {
         let store = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
@@ -657,12 +626,8 @@ mod tests {
         let err = reg
             .register(&store, &uid, &c, sample_draft("k"), 1_000)
             .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::Unauthorized { .. }),
-            "got {err:?}"
-        );
+        assert!(matches!(err, RegistryError::Unauthorized { .. }));
     }
-
     #[test]
     fn immutable_entries_reject_supersede() {
         let (store, uid) = store_with_admin();
@@ -674,11 +639,9 @@ mod tests {
             )
             .unwrap();
         let reg = ConfigRegistry::new();
-
         let mut draft = sample_draft("k");
         draft.mutability = Mutability::Immutable;
         reg.register(&store, &uid, &ctx(), draft, 1_000).unwrap();
-
         let err = reg
             .supersede(
                 &store,
@@ -689,11 +652,10 @@ mod tests {
                 2_000,
             )
             .unwrap_err();
-        assert!(matches!(err, RegistryError::Immutable(_)), "got {err:?}");
+        assert!(matches!(err, RegistryError::Immutable(_)));
         assert_eq!(reg.get_active("k").unwrap().version, 1);
         assert!(reg.history("k").is_empty());
     }
-
     #[test]
     fn register_twice_is_already_registered() {
         let (store, uid) = store_with_admin();
@@ -710,9 +672,6 @@ mod tests {
         let err = reg
             .register(&store, &uid, &ctx(), sample_draft("k"), 1_500)
             .unwrap_err();
-        assert!(
-            matches!(err, RegistryError::AlreadyRegistered(_)),
-            "got {err:?}"
-        );
+        assert!(matches!(err, RegistryError::AlreadyRegistered(_)));
     }
 }

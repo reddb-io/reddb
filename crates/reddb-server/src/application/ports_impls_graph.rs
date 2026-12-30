@@ -9,7 +9,6 @@ impl RuntimeGraphPort for RedDBRuntime {
     ) -> RedDBResult<Option<RuntimeGraphProjection>> {
         RedDBRuntime::resolve_graph_projection(self, name, inline)
     }
-
     fn graph_neighborhood(
         &self,
         node: &str,
@@ -21,7 +20,6 @@ impl RuntimeGraphPort for RedDBRuntime {
         self.authorize_graph_traversal()?;
         RedDBRuntime::graph_neighborhood(self, node, direction, max_depth, edge_labels, projection)
     }
-
     fn graph_traverse(
         &self,
         source: &str,
@@ -42,7 +40,6 @@ impl RuntimeGraphPort for RedDBRuntime {
             projection,
         )
     }
-
     fn graph_shortest_path(
         &self,
         source: &str,
@@ -63,7 +60,6 @@ impl RuntimeGraphPort for RedDBRuntime {
             projection,
         )
     }
-
     fn graph_components(
         &self,
         mode: RuntimeGraphComponentsMode,
@@ -73,7 +69,6 @@ impl RuntimeGraphPort for RedDBRuntime {
         self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_components(self, mode, min_size, projection)
     }
-
     fn graph_centrality(
         &self,
         algorithm: RuntimeGraphCentralityAlgorithm,
@@ -96,7 +91,6 @@ impl RuntimeGraphPort for RedDBRuntime {
             projection,
         )
     }
-
     fn graph_communities(
         &self,
         algorithm: crate::runtime::RuntimeGraphCommunityAlgorithm,
@@ -115,7 +109,6 @@ impl RuntimeGraphPort for RedDBRuntime {
             projection,
         )
     }
-
     fn graph_clustering(
         &self,
         top_k: usize,
@@ -125,7 +118,6 @@ impl RuntimeGraphPort for RedDBRuntime {
         self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_clustering(self, top_k, include_triangles, projection)
     }
-
     fn graph_personalized_pagerank(
         &self,
         seeds: Vec<String>,
@@ -146,7 +138,6 @@ impl RuntimeGraphPort for RedDBRuntime {
             projection,
         )
     }
-
     fn graph_hits(
         &self,
         top_k: usize,
@@ -157,7 +148,6 @@ impl RuntimeGraphPort for RedDBRuntime {
         self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_hits(self, top_k, epsilon, max_iterations, projection)
     }
-
     fn graph_cycles(
         &self,
         max_length: usize,
@@ -167,7 +157,6 @@ impl RuntimeGraphPort for RedDBRuntime {
         self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_cycles(self, max_length, max_cycles, projection)
     }
-
     fn graph_topological_sort(
         &self,
         projection: Option<RuntimeGraphProjection>,
@@ -175,7 +164,6 @@ impl RuntimeGraphPort for RedDBRuntime {
         self.authorize_graph_command(GraphCommand::TopologicalSort)?;
         RedDBRuntime::graph_topological_sort(self, projection)
     }
-
     fn graph_properties(
         &self,
         projection: Option<RuntimeGraphProjection>,

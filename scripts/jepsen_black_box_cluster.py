@@ -6,9 +6,7 @@ HTTP, injects process kill/restart plus replica-primary message isolation via a
 local TCP proxy, and checks the black-box safety envelope captured by the
 replication model tests.
 """
-
 from __future__ import annotations
-
 import argparse
 import http.client
 import json
@@ -25,59 +23,40 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-
-
 NODE_COUNT = 3
 DEFAULT_OPS = 12
-
-
 class HarnessError(RuntimeError):
     pass
-
-
 class InvariantViolation(HarnessError):
     pass
-
-
 def reserve_port() -> int:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     sock.close()
     return port
-
-
 def now_ms() -> int:
     return int(time.time() * 1000)
-
-
 def write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-
-
 @dataclass
 class OperationHistory:
     path: Path
     events: list[dict[str, Any]] = field(default_factory=list)
-
     def append(self, event: dict[str, Any]) -> None:
         event = {"time_ms": now_ms(), **event}
         self.events.append(event)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(event, sort_keys=True) + "\n")
-
-
 class SafetyChecker:
     def __init__(self, expected_writer: str) -> None:
         self.expected_writer = expected_writer
-
     def check(self, history: OperationHistory, final_write_ids: set[int]) -> None:
         self._check_no_acknowledged_write_lost(history, final_write_ids)
         self._check_no_stale_writer_accepted(history)
         self._check_single_writer_per_window(history)
-
     def _check_no_acknowledged_write_lost(
         self, history: OperationHistory, final_write_ids: set[int]
     ) -> None:
@@ -92,7 +71,6 @@ class SafetyChecker:
                 "committed-write-loss: acknowledged writes absent after recovery: "
                 + ",".join(str(write_id) for write_id in missing)
             )
-
     def _check_no_stale_writer_accepted(self, history: OperationHistory) -> None:
         for event in history.events:
             if event.get("op") != "write" or event.get("phase") != "ok":
@@ -103,7 +81,6 @@ class SafetyChecker:
                     "stale-leader: non-writer accepted write "
                     f"{event.get('write_id')} on {accepted_by}"
                 )
-
     def _check_single_writer_per_window(self, history: OperationHistory) -> None:
         writers_by_window: dict[str, set[str]] = {}
         for event in history.events:
@@ -117,11 +94,8 @@ class SafetyChecker:
                     f"single-writer: multiple writers accepted in window {window}: "
                     + ",".join(sorted(writers))
                 )
-
-
 class TcpProxy:
     """Small local TCP proxy that can reject traffic to model message isolation."""
-
     def __init__(self, listen_port: int, target_port: int, name: str) -> None:
         self.listen_port = listen_port
         self.target_port = target_port
@@ -134,17 +108,13 @@ class TcpProxy:
         self._server.bind(("127.0.0.1", listen_port))
         self._server.listen()
         self._thread = threading.Thread(target=self._accept_loop, name=name, daemon=True)
-
     def start(self) -> None:
         self._thread.start()
-
     def isolate(self) -> None:
         self._isolated.set()
         self._close_active()
-
     def heal(self) -> None:
         self._isolated.clear()
-
     def close(self) -> None:
         self._closed.set()
         self._close_active()
@@ -153,7 +123,6 @@ class TcpProxy:
         except OSError:
             pass
         self._server.close()
-
     def _accept_loop(self) -> None:
         while not self._closed.is_set():
             try:
@@ -170,7 +139,6 @@ class TcpProxy:
                 continue
             self._active.extend([client, upstream])
             threading.Thread(target=self._pipe_pair, args=(client, upstream), daemon=True).start()
-
     def _pipe_pair(self, left: socket.socket, right: socket.socket) -> None:
         threads = [
             threading.Thread(target=self._pipe, args=(left, right), daemon=True),
@@ -178,7 +146,6 @@ class TcpProxy:
         ]
         for thread in threads:
             thread.start()
-
     def _pipe(self, src: socket.socket, dst: socket.socket) -> None:
         try:
             while not self._closed.is_set() and not self._isolated.is_set():
@@ -194,7 +161,6 @@ class TcpProxy:
                     sock.close()
                 except OSError:
                     pass
-
     def _close_active(self) -> None:
         for sock in self._active:
             try:
@@ -206,8 +172,6 @@ class TcpProxy:
             except OSError:
                 pass
         self._active.clear()
-
-
 @dataclass
 class RedNode:
     name: str
@@ -218,7 +182,6 @@ class RedNode:
     log_path: Path
     primary_proxy_port: int | None = None
     process: subprocess.Popen[bytes] | None = None
-
     def command(self, red_bin: Path) -> list[str]:
         cmd = [
             str(red_bin),
@@ -242,7 +205,6 @@ class RedNode:
                 raise HarnessError(f"{self.name} replica missing primary proxy")
             cmd.extend(["--primary-addr", f"http://127.0.0.1:{self.primary_proxy_port}"])
         return cmd
-
     def start(self, red_bin: Path) -> None:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         log = self.log_path.open("ab")
@@ -254,7 +216,6 @@ class RedNode:
             stderr=subprocess.STDOUT,
             env=env,
         )
-
     def stop(self) -> None:
         if self.process is None or self.process.poll() is not None:
             return
@@ -264,14 +225,11 @@ class RedNode:
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait(timeout=5)
-
     def kill(self) -> None:
         if self.process is None or self.process.poll() is not None:
             return
         self.process.kill()
         self.process.wait(timeout=5)
-
-
 class ClusterHarness:
     def __init__(self, args: argparse.Namespace) -> None:
         self.red_bin = Path(args.red_bin).resolve()
@@ -286,7 +244,6 @@ class ClusterHarness:
         self.schedule: list[dict[str, Any]] = []
         self.nodes: dict[str, RedNode] = {}
         self.proxies: dict[str, TcpProxy] = {}
-
     def run(self) -> None:
         if not self.red_bin.exists():
             raise HarnessError(f"red binary not found: {self.red_bin}")
@@ -304,7 +261,6 @@ class ClusterHarness:
             raise
         finally:
             self._stop_cluster()
-
     def _create_cluster(self) -> None:
         primary_grpc = reserve_port()
         self.nodes["primary"] = RedNode(
@@ -328,7 +284,6 @@ class ClusterHarness:
                 log_path=self.logs_dir / f"{name}.log",
                 primary_proxy_port=proxy_port,
             )
-
     def _start_cluster(self) -> None:
         for proxy in self.proxies.values():
             proxy.start()
@@ -337,13 +292,11 @@ class ClusterHarness:
             self.nodes[name].start(self.red_bin)
         for node in self.nodes.values():
             self._wait_health(node)
-
     def _stop_cluster(self) -> None:
         for node in self.nodes.values():
             node.stop()
         for proxy in self.proxies.values():
             proxy.close()
-
     def _drive_workload(self) -> None:
         self._query("primary", "CREATE TABLE jepsen_ops (id INT, token TEXT)", op="ddl")
         write_id = 1
@@ -364,7 +317,6 @@ class ClusterHarness:
                 write_id += 1
             if step % 4 == 3:
                 self._query("primary", "SELECT * FROM jepsen_ops", op="read")
-
     def _query(self, node_name: str, query: str, op: str) -> tuple[int, str]:
         node = self.nodes[node_name]
         body = json.dumps({"query": query})
@@ -381,7 +333,6 @@ class ClusterHarness:
         if not (200 <= status < 300):
             raise HarnessError(f"{node_name} query failed status={status}: {text[:500]}")
         return status, text
-
     def _write(self, write_id: int, node_name: str, window: str, expect_ok: bool = True) -> None:
         query = (
             "INSERT INTO jepsen_ops (id, token) "
@@ -416,11 +367,9 @@ class ClusterHarness:
                 f"expected {node_name} to {expectation} write {write_id}; "
                 f"status={status} body={text[:500]}"
             )
-
     def _read_final_write_ids(self) -> set[int]:
         _status, text = self._query("primary", "SELECT * FROM jepsen_ops", op="final-read")
         return {int(value) for value in re.findall(r"jepsen-(\d+)", text)}
-
     def _kill_restart(self, node_name: str) -> None:
         self._record_schedule({"action": "process-kill", "node": node_name})
         self.history.append({"phase": "fault", "op": "process-kill", "node": node_name})
@@ -430,17 +379,14 @@ class ClusterHarness:
         self.history.append({"phase": "fault", "op": "process-restart", "node": node_name})
         self.nodes[node_name].start(self.red_bin)
         self._wait_health(self.nodes[node_name])
-
     def _isolate(self, node_name: str) -> None:
         self._record_schedule({"action": "message-isolate", "node": node_name})
         self.history.append({"phase": "fault", "op": "message-isolate", "node": node_name})
         self.proxies[node_name].isolate()
-
     def _heal(self, node_name: str) -> None:
         self._record_schedule({"action": "message-heal", "node": node_name})
         self.history.append({"phase": "fault", "op": "message-heal", "node": node_name})
         self.proxies[node_name].heal()
-
     def _wait_health(self, node: RedNode) -> None:
         deadline = time.time() + 20
         while time.time() < deadline:
@@ -454,12 +400,10 @@ class ClusterHarness:
                 pass
             time.sleep(0.1)
         raise HarnessError(f"{node.name} did not become healthy; see {node.log_path}")
-
     def _record_schedule(self, action: dict[str, Any]) -> None:
         action = {"time_ms": now_ms(), **action}
         self.schedule.append(action)
         write_json(self.schedule_path, self.schedule)
-
     def _preserve_failure(self, err: Exception) -> None:
         write_json(
             self.run_dir / "repro.json",
@@ -477,8 +421,6 @@ class ClusterHarness:
             },
         )
         print(f"failed seed=0x{self.seed:016x} artifacts={self.run_dir}", file=sys.stderr)
-
-
 def http_request(
     method: str, port: int, path: str, body: str | None, timeout: float = 5
 ) -> tuple[int, str]:
@@ -491,8 +433,6 @@ def http_request(
         return response.status, text
     finally:
         conn.close()
-
-
 def self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="reddb-jepsen-selftest-") as tmp:
         run_dir = Path(tmp)
@@ -505,7 +445,6 @@ def self_test() -> int:
         ]
         schedule_path = run_dir / "schedule.json"
         write_json(schedule_path, schedule)
-
         history.append(
             {
                 "phase": "ok",
@@ -528,7 +467,6 @@ def self_test() -> int:
         history.append({"phase": "fault", "op": "process-kill", "node": "replica-2"})
         history.append({"phase": "fault", "op": "process-restart", "node": "replica-2"})
         SafetyChecker(expected_writer="primary").check(history, {1})
-
         bad_history = OperationHistory(run_dir / "bad-history.jsonl")
         bad_history.append(
             {
@@ -554,7 +492,6 @@ def self_test() -> int:
             )
         else:
             raise AssertionError("self-test must exercise failure artifact preservation")
-
         print("seed=0x0000000000005eed")
         print(f"history_jsonl={history.path}")
         print(f"schedule_json={schedule_path}")
@@ -564,15 +501,11 @@ def self_test() -> int:
         print("stale_leader_checker=true")
         print("single_writer_checker=true")
     return 0
-
-
 def default_red_bin() -> str:
     env = os.environ.get("REDDB_JEPSEN_RED_BIN")
     if env:
         return env
     return str(Path("target/debug/red"))
-
-
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true", help="exercise checkers without red")
@@ -590,16 +523,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help="preserve successful run artifacts as well as failing runs",
     )
     return parser.parse_args(argv)
-
-
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.self_test:
         return self_test()
     ClusterHarness(args).run()
     return 0
-
-
 if __name__ == "__main__":
     try:
         raise SystemExit(main(sys.argv[1:]))

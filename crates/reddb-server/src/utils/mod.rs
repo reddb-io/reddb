@@ -53,7 +53,6 @@ pub(crate) fn contains_ascii_ci(text: &[u8], word: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{contains_ascii_ci, server_of_address};
-
     #[test]
     fn only_the_server_of_an_address_is_named() {
         for address in [
@@ -63,14 +62,9 @@ mod tests {
             "https://images.example:8443#made-up@other",
             "images.example:8443/made-up",
         ] {
-            assert_eq!(
-                server_of_address(address),
-                "images.example:8443",
-                "{address}"
-            );
+            assert_eq!(server_of_address(address), "images.example:8443");
         }
     }
-
     #[test]
     fn contains_ascii_ci_finds_the_same_words_as_a_plain_search() {
         let letters = ['a', 'S', 's', 'K', 'k', ' ', 'é'];
@@ -91,7 +85,7 @@ mod tests {
                     .to_ascii_lowercase()
                     .contains(&word.to_ascii_lowercase());
                 let found = contains_ascii_ci(text.as_bytes(), word.as_bytes());
-                assert_eq!(found, plain, "{word:?} in {text:?}");
+                assert_eq!(found, plain);
             }
         }
     }

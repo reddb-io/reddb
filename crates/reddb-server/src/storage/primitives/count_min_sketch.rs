@@ -14,11 +14,9 @@ impl CountMinSketch {
             total: 0,
         }
     }
-
     pub fn default_size() -> Self {
         Self::new(1000, 5)
     }
-
     pub fn add(&mut self, key: &[u8], count: u64) {
         for i in 0..self.depth {
             let idx = self.hash(key, i) % self.width;
@@ -26,7 +24,6 @@ impl CountMinSketch {
         }
         self.total = self.total.saturating_add(count);
     }
-
     pub fn estimate(&self, key: &[u8]) -> u64 {
         let mut min = u64::MAX;
         for i in 0..self.depth {
@@ -35,7 +32,6 @@ impl CountMinSketch {
         }
         min
     }
-
     pub fn merge(&mut self, other: &CountMinSketch) -> bool {
         if self.width != other.width || self.depth != other.depth {
             return false;
@@ -48,19 +44,15 @@ impl CountMinSketch {
         self.total = self.total.saturating_add(other.total);
         true
     }
-
     pub fn total(&self) -> u64 {
         self.total
     }
-
     pub fn width(&self) -> usize {
         self.width
     }
-
     pub fn depth(&self) -> usize {
         self.depth
     }
-
     pub fn clear(&mut self) {
         for row in &mut self.counters {
             for cell in row.iter_mut() {
@@ -69,13 +61,11 @@ impl CountMinSketch {
         }
         self.total = 0;
     }
-
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.depth * self.width * std::mem::size_of::<u64>()
             + self.depth * std::mem::size_of::<Vec<u64>>()
     }
-
     pub fn as_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(16 + self.depth * self.width * 8);
         buf.extend_from_slice(&(self.width as u32).to_le_bytes());
@@ -88,7 +78,6 @@ impl CountMinSketch {
         }
         buf
     }
-
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 8 {
             return None;
@@ -124,7 +113,6 @@ impl CountMinSketch {
             total,
         })
     }
-
     fn hash(&self, key: &[u8], row: usize) -> usize {
         let seed = match row {
             0 => 0xcbf29ce484222325u64,
@@ -155,19 +143,16 @@ impl Default for CountMinSketch {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_cms_basic() {
         let mut cms = CountMinSketch::new(1000, 5);
         cms.add(b"apple", 3);
         cms.add(b"banana", 1);
         cms.add(b"apple", 2);
-
         assert!(cms.estimate(b"apple") >= 5);
         assert!(cms.estimate(b"banana") >= 1);
         assert_eq!(cms.total(), 6);
     }
-
     #[test]
     fn test_cms_never_underestimates() {
         let mut cms = CountMinSketch::new(500, 4);
@@ -178,10 +163,9 @@ mod tests {
         }
         for i in 0..n {
             let key = format!("key_{}", i);
-            assert!(cms.estimate(key.as_bytes()) >= 1, "key_{i} underestimated");
+            assert!(cms.estimate(key.as_bytes()) >= 1);
         }
     }
-
     #[test]
     fn test_cms_accuracy() {
         let mut cms = CountMinSketch::new(2000, 7);
@@ -191,49 +175,40 @@ mod tests {
         for i in 0..5000 {
             cms.add(format!("noise_{}", i).as_bytes(), 1);
         }
-
         let hot_est = cms.estimate(b"hot");
         let warm_est = cms.estimate(b"warm");
         let cold_est = cms.estimate(b"cold");
-        assert!(hot_est >= 1000, "hot: {hot_est}");
-        assert!(hot_est < 1100, "hot overestimate too high: {hot_est}");
-        assert!(warm_est >= 100, "warm: {warm_est}");
-        assert!(cold_est >= 10, "cold: {cold_est}");
+        assert!(hot_est >= 1000);
+        assert!(hot_est < 1100);
+        assert!(warm_est >= 100);
+        assert!(cold_est >= 10);
     }
-
     #[test]
     fn test_cms_merge() {
         let mut cms1 = CountMinSketch::new(500, 3);
         let mut cms2 = CountMinSketch::new(500, 3);
-
         cms1.add(b"x", 10);
         cms2.add(b"x", 20);
-
         assert!(cms1.merge(&cms2));
         assert!(cms1.estimate(b"x") >= 30);
     }
-
     #[test]
     fn test_cms_merge_incompatible() {
         let mut cms1 = CountMinSketch::new(500, 3);
         let cms2 = CountMinSketch::new(1000, 3);
         assert!(!cms1.merge(&cms2));
     }
-
     #[test]
     fn test_cms_serialization() {
         let mut cms = CountMinSketch::new(100, 3);
         cms.add(b"test", 42);
-
         let bytes = cms.as_bytes();
         let restored = CountMinSketch::from_bytes(&bytes).unwrap();
-
         assert_eq!(restored.width(), 100);
         assert_eq!(restored.depth(), 3);
         assert!(restored.estimate(b"test") >= 42);
         assert_eq!(restored.total(), 42);
     }
-
     #[test]
     fn test_cms_memory() {
         let cms = CountMinSketch::new(1000, 5);
@@ -241,13 +216,11 @@ mod tests {
         assert!(mem >= 40_000);
         assert!(mem < 50_000);
     }
-
     #[test]
     fn test_cms_clear() {
         let mut cms = CountMinSketch::new(100, 3);
         cms.add(b"key", 100);
         assert!(cms.estimate(b"key") >= 100);
-
         cms.clear();
         assert_eq!(cms.estimate(b"key"), 0);
         assert_eq!(cms.total(), 0);

@@ -11,7 +11,7 @@ fn run(runtime: &RedDBRuntime, statements: &str) {
 }
 
 fn runtime(statements: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     run(&runtime, statements);
     runtime
 }
@@ -24,7 +24,7 @@ fn in_the_middle(runtime: &RedDBRuntime, statements: &'static str) {
             run(&runtime, statements);
         })
         .join()
-        .expect("the other client");
+        .expect("");
     })));
 }
 
@@ -33,10 +33,7 @@ fn error(runtime: &RedDBRuntime, sql: &str) -> String {
         Ok(_) => panic!("{sql} says that it has stored its rows"),
         Err(error) => error.to_string(),
     };
-    assert!(
-        BEFORE_STORING.take().is_none(),
-        "{sql} never came to the middle"
-    );
+    assert!(BEFORE_STORING.take().is_none());
     error
 }
 
@@ -45,10 +42,7 @@ fn exists(runtime: &RedDBRuntime, name: &str) -> bool {
 }
 
 fn messages(runtime: &RedDBRuntime, queue: &str) -> u64 {
-    let result = runtime
-        .execute_query(&format!("QUEUE LEN {queue}"))
-        .expect("length")
-        .result;
+    let result = runtime.exec(&format!("QUEUE LEN {queue}")).result;
     match result.records[0].get("len") {
         Some(reddb_types::Value::UnsignedInteger(len)) => *len,
         other => panic!("{other:?}"),
@@ -73,14 +67,14 @@ fn a_message_does_not_bring_a_dropped_queue_back() {
             }
             in_the_middle(&runtime, "DROP QUEUE q");
             let reason = error(&runtime, push);
-            assert!(reason.contains("queue 'q' not found"), "{push}: {reason}");
+            assert!(reason.contains("queue 'q' not found"));
             if in_transaction {
                 run(&runtime, "ROLLBACK");
             }
-            assert!(!exists(&runtime, "q"), "{push}, {in_transaction}");
-            assert_eq!(messages(&runtime, "waiting"), 1, "{push}, {in_transaction}");
+            assert!(!exists(&runtime, "q"));
+            assert_eq!(messages(&runtime, "waiting"), 1);
             run(&runtime, "CREATE QUEUE q;QUEUE PUSH q 'new'");
-            assert_eq!(messages(&runtime, "q"), 1, "{push}, {in_transaction}");
+            assert_eq!(messages(&runtime, "q"), 1);
         }
     }
 }
@@ -91,32 +85,30 @@ fn a_message_for_a_dropped_queue_is_not_for_the_next_one_with_its_name() {
         let runtime = runtime("CREATE QUEUE q;CREATE QUEUE waiting;QUEUE PUSH waiting 'moved'");
         in_the_middle(&runtime, "DROP QUEUE q;CREATE QUEUE q");
         let reason = error(&runtime, push);
-        assert!(reason.contains("queue 'q' not found"), "{push}: {reason}");
-        assert_eq!(messages(&runtime, "q"), 0, "{push}");
-        assert_eq!(messages(&runtime, "waiting"), 1, "{push}");
+        assert!(reason.contains("queue 'q' not found"));
+        assert_eq!(messages(&runtime, "q"), 0);
+        assert_eq!(messages(&runtime, "waiting"), 1);
     }
 }
 
 const ROWS: usize = 5_000;
 
 fn copy(runtime: &RedDBRuntime, statements: &'static str) -> Result<(), String> {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("rows.csv");
     let rows: String = (0..ROWS).map(|id| format!("{id},x\n")).collect();
-    std::fs::write(&path, format!("id,v\n{rows}")).expect("file");
+    std::fs::write(&path, format!("id,v\n{rows}")).expect("");
     in_the_middle(runtime, statements);
     let copied = runtime.execute_query(&format!(
         "COPY t FROM '{}' WITH (FORMAT csv, HEADER true)",
         path.display()
     ));
-    assert!(BEFORE_STORING.take().is_none(), "one batch only");
+    assert!(BEFORE_STORING.take().is_none());
     copied.map(|_| ()).map_err(|error| error.to_string())
 }
 
 fn rows(runtime: &RedDBRuntime, table: &str) -> usize {
-    let result = runtime
-        .execute_query(&format!("SELECT id FROM {table}"))
-        .expect("rows");
+    let result = runtime.exec(&format!("SELECT id FROM {table}"));
     result.result.records.len()
 }
 
@@ -126,7 +118,7 @@ const TABLE: &str = "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)";
 fn copy_does_not_bring_a_dropped_table_back() {
     let runtime = runtime(TABLE);
     let reason = copy(&runtime, "DROP TABLE t").expect_err("no table");
-    assert!(reason.contains("the table was dropped"), "{reason}");
+    assert!(reason.contains("the table was dropped"));
     assert!(!exists(&runtime, "t"));
     run(&runtime, TABLE);
     assert_eq!(rows(&runtime, "t"), 0);
@@ -140,7 +132,7 @@ fn copy_does_not_go_on_in_another_table_with_the_same_name() {
         "DROP TABLE t;CREATE TABLE t (id INT PRIMARY KEY, v TEXT)",
     )
     .expect_err("another table");
-    assert!(reason.contains("the table was dropped"), "{reason}");
+    assert!(reason.contains("the table was dropped"));
     assert_eq!(rows(&runtime, "t"), 0);
 }
 
@@ -148,10 +140,7 @@ fn copy_does_not_go_on_in_another_table_with_the_same_name() {
 fn copy_stops_when_truncate_removes_its_first_rows() {
     let runtime = runtime(TABLE);
     let reason = copy(&runtime, "TRUNCATE TABLE t").expect_err("half of the file");
-    assert!(
-        reason.contains("TRUNCATE removed the first 2000 rows"),
-        "{reason}"
-    );
+    assert!(reason.contains("TRUNCATE removed the first 2000 rows"));
     assert_eq!(rows(&runtime, "t"), 0);
 }
 
@@ -162,16 +151,14 @@ fn copy_goes_on_beside_changes_of_other_tables() {
         &runtime,
         "CREATE TABLE other (id INT);CREATE TABLE gone (id INT)",
     );
-    copy(&runtime, "TRUNCATE TABLE other;DROP TABLE gone").expect("all rows");
+    copy(&runtime, "TRUNCATE TABLE other;DROP TABLE gone").expect("");
     assert_eq!(rows(&runtime, "t"), ROWS);
 }
 
 #[test]
 fn copy_gives_later_rows_the_default_of_a_new_column() {
     let runtime = runtime(TABLE);
-    copy(&runtime, "ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'd'").expect("all rows");
-    let filled = runtime
-        .execute_query("SELECT id FROM t WHERE w = 'd'")
-        .expect("rows");
+    copy(&runtime, "ALTER TABLE t ADD COLUMN w TEXT DEFAULT 'd'").expect("");
+    let filled = runtime.exec("SELECT id FROM t WHERE w = 'd'");
     assert_eq!(filled.result.records.len(), ROWS);
 }

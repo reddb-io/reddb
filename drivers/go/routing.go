@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"context"
 	"encoding/json"
@@ -14,76 +13,62 @@ import (
 	"strings"
 	"sync"
 	"time"
-
 	"github.com/reddb-io/reddb-go/httpx"
 	contract "github.com/reddb-io/reddb-go/internal/routing"
 	"github.com/reddb-io/reddb-go/redwire"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
-
 type ReadConsistency string
-
 const (
 	ReadStrong           ReadConsistency = "strong"
 	ReadLocal            ReadConsistency = "local"
 	ReadBoundedStaleness ReadConsistency = "bounded_staleness"
 )
-
 type ReadOptions struct {
 	Consistency ReadConsistency
 	MaxLag      time.Duration
 }
-
 type ReadConn interface {
 	QueryWithOptions(context.Context, string, ReadOptions, ...any) ([]byte, error)
 }
-
 type KeyRoutedConn interface {
 	QueryForKey(ctx context.Context, collection string, shardKey []byte, sql string, params ...any) ([]byte, error)
 }
-
 type RoutedMetadataConn interface {
 	ConnectionMode() ConnectionMode
 	EffectiveRoutingMode() RoutingMode
 }
-
 func QueryWithOptions(ctx context.Context, client Conn, sql string, options ReadOptions, params ...any) ([]byte, error) {
 	if reader, ok := client.(ReadConn); ok {
 		return reader.QueryWithOptions(ctx, sql, options, params...)
 	}
 	return nil, NewError("CONSISTENCY_UNSUPPORTED", "this connection cannot enforce read consistency")
 }
-
 func QueryForKey(ctx context.Context, client Conn, collection string, shardKey []byte, sql string, params ...any) ([]byte, error) {
 	if keyed, ok := client.(KeyRoutedConn); ok {
 		return keyed.QueryForKey(ctx, collection, shardKey, sql, params...)
 	}
 	return client.Query(ctx, sql, params...)
 }
-
 func ConnectionModeOf(client Conn) ConnectionMode {
 	if meta, ok := client.(RoutedMetadataConn); ok {
 		return meta.ConnectionMode()
 	}
 	return ModeReadWrite
 }
-
 func EffectiveRoutingModeOf(client Conn) RoutingMode {
 	if meta, ok := client.(RoutedMetadataConn); ok {
 		return meta.EffectiveRoutingMode()
 	}
 	return RoutingDirect
 }
-
 type topologySource interface {
 	topology(context.Context, string) (*contract.Topology, error)
 }
-
 type clusterTopologySource interface {
 	clusterTopology(context.Context) (map[string]any, error)
 }
-
 type clusterRangeRoute struct {
 	collection            string
 	rangeID               uint64
@@ -96,12 +81,10 @@ type clusterRangeRoute struct {
 	catalogVersion        uint64
 	shardColumn           string
 }
-
 type clusterRoutingCache struct {
 	slotRanges    map[string][]clusterRangeRoute
 	hasUnsafePeer bool
 }
-
 func (c *clusterRoutingCache) size() int {
 	total := 0
 	for _, ranges := range c.slotRanges {
@@ -109,11 +92,9 @@ func (c *clusterRoutingCache) size() int {
 	}
 	return total
 }
-
 func isTLSProtocol(protocol string) bool {
 	return protocol == "reds" || protocol == "https" || protocol == "grpcs" || protocol == "wss"
 }
-
 func normalizeEndpointForProtocol(raw, protocol string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -131,7 +112,6 @@ func normalizeEndpointForProtocol(raw, protocol string) string {
 	}
 	return contract.Address(protocol+"://"+trimmed, protocol)
 }
-
 func numberFromAny(v any, fallback uint64) uint64 {
 	switch n := v.(type) {
 	case float64:
@@ -155,14 +135,12 @@ func numberFromAny(v any, fallback uint64) uint64 {
 	}
 	return fallback
 }
-
 func stringFromAny(v any) string {
 	if s, ok := v.(string); ok {
 		return s
 	}
 	return ""
 }
-
 func (c *clusterRoutingCache) applyTopology(obj map[string]any, protocol string) int {
 	if obj == nil {
 		return 0
@@ -173,7 +151,6 @@ func (c *clusterRoutingCache) applyTopology(obj map[string]any, protocol string)
 	isHTTP := protocol == "http" || protocol == "https"
 	peerAddrByID := map[string]string{}
 	sawUnsafe := false
-
 	if peers, ok := obj["peers"].([]any); ok {
 		for _, rawPeer := range peers {
 			peer, ok := rawPeer.(map[string]any)
@@ -200,7 +177,6 @@ func (c *clusterRoutingCache) applyTopology(obj map[string]any, protocol string)
 			}
 		}
 	}
-
 	byColl := map[string][]clusterRangeRoute{}
 	count := 0
 	if ranges, ok := obj["ranges"].([]any); ok {
@@ -228,7 +204,6 @@ func (c *clusterRoutingCache) applyTopology(obj map[string]any, protocol string)
 				sawUnsafe = true
 				continue
 			}
-
 			var mirrors []string
 			if rawMirrors, ok := r["hot_mirror_replicas"].([]any); ok {
 				for _, rm := range rawMirrors {
@@ -256,7 +231,6 @@ func (c *clusterRoutingCache) applyTopology(obj map[string]any, protocol string)
 					}
 				}
 			}
-
 			shardCol := stringFromAny(r["shard_column"])
 			if shardCol == "" {
 				shardCol = "id"
@@ -276,7 +250,6 @@ func (c *clusterRoutingCache) applyTopology(obj map[string]any, protocol string)
 			count++
 		}
 	}
-
 	for coll, routes := range byColl {
 		sort.Slice(routes, func(i, j int) bool {
 			if routes[i].slotStart != routes[j].slotStart {
@@ -289,7 +262,6 @@ func (c *clusterRoutingCache) applyTopology(obj map[string]any, protocol string)
 	c.hasUnsafePeer = sawUnsafe
 	return count
 }
-
 func (c *clusterRoutingCache) applyMoved(moved *redwire.MovedRedirectError, protocol string) bool {
 	if moved == nil || moved.Collection == "" {
 		return false
@@ -312,7 +284,6 @@ func (c *clusterRoutingCache) applyMoved(moved *redwire.MovedRedirectError, prot
 	}
 	return updated
 }
-
 func (c *clusterRoutingCache) routeKey(collection string, shardKey []byte) *clusterRangeRoute {
 	routes := c.slotRanges[collection]
 	if len(routes) == 0 {
@@ -327,7 +298,6 @@ func (c *clusterRoutingCache) routeKey(collection string, shardKey []byte) *clus
 	}
 	return nil
 }
-
 func parseConnectionMode(raw string) (ConnectionMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "read-write", "read_write", "readwrite", "rw":
@@ -338,7 +308,6 @@ func parseConnectionMode(raw string) (ConnectionMode, error) {
 		return "", NewError(CodeInvalidArgument, fmt.Sprintf("invalid connection mode %q (expected read-only or read-write)", raw))
 	}
 }
-
 func parseRoutingMode(raw string) (RoutingMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "auto":
@@ -351,7 +320,6 @@ func parseRoutingMode(raw string) (RoutingMode, error) {
 		return "", NewError(CodeInvalidArgument, fmt.Sprintf("invalid routing mode %q (expected auto, direct, or single-endpoint)", raw))
 	}
 }
-
 func parseBoolParam(key, raw string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "true", "1", "on", "yes":
@@ -362,7 +330,6 @@ func parseBoolParam(key, raw string) (bool, error) {
 		return false, NewError(CodeInvalidArgument, fmt.Sprintf("invalid boolean value %q for %s", raw, key))
 	}
 }
-
 type resolvedRoutingConfig struct {
 	mode                    ConnectionMode
 	routing                 RoutingMode
@@ -372,7 +339,6 @@ type resolvedRoutingConfig struct {
 	clusterHTTPSeed         string
 	forcePrimary            bool
 }
-
 func resolveRoutingConfig(params url.Values, o *Options, protocol string) (resolvedRoutingConfig, error) {
 	getParam := func(a, b string) string {
 		if params == nil {
@@ -386,7 +352,6 @@ func resolveRoutingConfig(params url.Values, o *Options, protocol string) (resol
 		}
 		return ""
 	}
-
 	rawMode := string(o.Mode)
 	if rawMode == "" {
 		rawMode = getParam("mode", "")
@@ -395,7 +360,6 @@ func resolveRoutingConfig(params url.Values, o *Options, protocol string) (resol
 	if err != nil {
 		return resolvedRoutingConfig{}, err
 	}
-
 	rawRouting := string(o.Routing)
 	if rawRouting == "" {
 		rawRouting = getParam("routing", "")
@@ -404,7 +368,6 @@ func resolveRoutingConfig(params url.Values, o *Options, protocol string) (resol
 	if err != nil {
 		return resolvedRoutingConfig{}, err
 	}
-
 	var maxLag time.Duration
 	hasMaxLag := false
 	if o.HasMaxLag {
@@ -421,7 +384,6 @@ func resolveRoutingConfig(params url.Values, o *Options, protocol string) (resol
 		maxLag = time.Duration(ms) * time.Millisecond
 		hasMaxLag = true
 	}
-
 	allowFallback := mode != ModeReadOnly
 	if o.AllowPrimaryFallback != nil {
 		allowFallback = *o.AllowPrimaryFallback
@@ -432,7 +394,6 @@ func resolveRoutingConfig(params url.Values, o *Options, protocol string) (resol
 		}
 		allowFallback = parsedFallback
 	}
-
 	seedRaw := strings.TrimSpace(o.ClusterHTTPSeed)
 	if seedRaw == "" {
 		seedRaw = strings.TrimSpace(getParam("clusterHttpSeed", "cluster_http_seed"))
@@ -452,7 +413,6 @@ func resolveRoutingConfig(params url.Values, o *Options, protocol string) (resol
 		}
 		clusterSeed = strings.TrimRight(parsedSeed.String(), "/")
 	}
-
 	return resolvedRoutingConfig{
 		mode:                    mode,
 		routing:                 routing,
@@ -463,7 +423,6 @@ func resolveRoutingConfig(params url.Values, o *Options, protocol string) (resol
 		forcePrimary:            strings.EqualFold(getParam("route", ""), "primary"),
 	}, nil
 }
-
 func isReadOnlyAllowedSQL(sql string) bool {
 	_, safe := contract.SQLPolicy(sql)
 	if safe {
@@ -498,7 +457,6 @@ func isReadOnlyAllowedSQL(sql string) bool {
 	}
 	return false
 }
-
 type routedConn struct {
 	mu                                    sync.Mutex
 	seed, primary, protocol, pinned       string
@@ -520,25 +478,21 @@ type routedConn struct {
 	refreshAt                             time.Time
 	dial                                  func(context.Context, string) (Conn, error)
 }
-
 func (r *routedConn) ConnectionMode() ConnectionMode {
 	if r.mode == ModeReadOnly {
 		return ModeReadOnly
 	}
 	return ModeReadWrite
 }
-
 func (r *routedConn) EffectiveRoutingMode() RoutingMode {
 	if r.effectiveRouting == RoutingSingleEndpoint {
 		return RoutingSingleEndpoint
 	}
 	return RoutingDirect
 }
-
 func (r *routedConn) isSingleEndpoint() bool {
 	return r.effectiveRouting == RoutingSingleEndpoint
 }
-
 func connectRouted(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) {
 	protocol := map[Kind]string{KindRedWire: "red", KindRedWires: "reds", KindHTTP: "http", KindHTTPS: "https", KindGRPC: "grpc", KindGRPCS: "grpcs"}[p.Kind]
 	cfg, err := resolveRoutingConfig(p.Params, o, protocol)
@@ -551,7 +505,6 @@ func connectRouted(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) 
 	optsCopy.MaxLag = cfg.maxLag
 	optsCopy.HasMaxLag = cfg.hasMaxLag
 	optsCopy.ClusterHTTPSeed = cfg.clusterHTTPSeed
-
 	seed := contract.Address(protocol+"://"+net.JoinHostPort(p.Host, strconv.Itoa(p.Port))+p.Path, protocol)
 	initial, err := connectDirect(ctx, p, &optsCopy)
 	if err != nil {
@@ -599,7 +552,6 @@ func connectRouted(ctx context.Context, p *ParsedURI, o *Options) (Conn, error) 
 	}
 	return router, nil
 }
-
 func (r *routedConn) endpoint(ctx context.Context, address string) (Conn, error) {
 	if r.isSingleEndpoint() && address != r.seed {
 		return nil, NewError(CodeProtocol, fmt.Sprintf("single-endpoint mode refuses to dial peer %q", address))
@@ -620,7 +572,6 @@ func (r *routedConn) endpoint(ctx context.Context, address string) (Conn, error)
 	r.clients[address] = client
 	return client, nil
 }
-
 func authError(err error) bool {
 	var refusal *httpx.ResponseError
 	if errors.As(err, &refusal) && (refusal.Status == 401 || refusal.Status == 403) {
@@ -629,7 +580,6 @@ func authError(err error) bool {
 	var driver *Error
 	return errors.As(err, &driver) && driver.Code == CodeAuthRefused || status.Code(err) == codes.Unauthenticated || status.Code(err) == codes.PermissionDenied
 }
-
 func networkError(err error) bool {
 	var network net.Error
 	var driver *Error
@@ -638,7 +588,6 @@ func networkError(err error) bool {
 		errors.As(err, &driver) && driver.Code == CodeNetwork ||
 		status.Code(err) == codes.Unavailable || status.Code(err) == codes.DeadlineExceeded
 }
-
 func (r *routedConn) discover(ctx context.Context, address string) (*contract.Topology, error) {
 	bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -653,7 +602,6 @@ func (r *routedConn) discover(ctx context.Context, address string) (*contract.To
 	}
 	return source.topology(bounded, r.protocol)
 }
-
 func (r *routedConn) refresh(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -749,7 +697,6 @@ func (r *routedConn) refresh(ctx context.Context) error {
 	}
 	return ctx.Err()
 }
-
 func (r *routedConn) fetchClusterTopologyPayload(ctx context.Context) map[string]any {
 	if r.clusterHTTPSeed != "" {
 		httpc := r.clusterHTTPClient
@@ -792,7 +739,6 @@ func (r *routedConn) fetchClusterTopologyPayload(ctx context.Context) map[string
 	}
 	return nil
 }
-
 func (r *routedConn) refreshClusterTopology(ctx context.Context, probeReachability bool) int {
 	if r.isSingleEndpoint() {
 		return 0
@@ -847,7 +793,6 @@ func (r *routedConn) refreshClusterTopology(ctx context.Context, probeReachabili
 	}
 	return count
 }
-
 func (r *routedConn) eligibleReplicas(options *ReadOptions, exclude string) []contract.Replica {
 	if r.forcePrimary || (options != nil && options.Consistency == ReadStrong) {
 		return nil
@@ -873,7 +818,6 @@ func (r *routedConn) eligibleReplicas(options *ReadOptions, exclude string) []co
 	}
 	return out
 }
-
 func invokeRouted[T any](r *routedConn, ctx context.Context, sql string, read bool, options *ReadOptions, operation func(Conn) (T, error)) (T, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -918,7 +862,6 @@ func invokeRouted[T any](r *routedConn, ctx context.Context, sql string, read bo
 	}
 	read = read || (safe && (options != nil || r.mode == ModeReadOnly))
 	eligible := r.eligibleReplicas(options, "")
-
 	address := r.primary
 	if r.pinned != "" {
 		address = r.pinned
@@ -979,7 +922,6 @@ func invokeRouted[T any](r *routedConn, ctx context.Context, sql string, read bo
 	}
 	return operation(client)
 }
-
 func (r *routedConn) QueryForKey(ctx context.Context, collection string, shardKey []byte, sql string, params ...any) ([]byte, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -1026,7 +968,6 @@ func (r *routedConn) QueryForKey(ctx context.Context, collection string, shardKe
 		}
 		return client.Query(ctx, sql, params...)
 	}
-
 	pickTarget := func(cur *clusterRangeRoute) (string, bool, error) {
 		if r.mode == ModeReadOnly {
 			if len(cur.hotMirrorReplicaAddrs) > 0 {
@@ -1040,7 +981,6 @@ func (r *routedConn) QueryForKey(ctx context.Context, collection string, shardKe
 		}
 		return cur.ownerAddr, false, nil
 	}
-
 	const maxMovedRetries = 4
 	attempt := 0
 	for {
@@ -1109,7 +1049,6 @@ func (r *routedConn) QueryForKey(ctx context.Context, collection string, shardKe
 		route = refreshed
 	}
 }
-
 func (r *routedConn) Query(ctx context.Context, sql string, params ...any) ([]byte, error) {
 	return invokeRouted(r, ctx, sql, false, nil, func(c Conn) ([]byte, error) { return c.Query(ctx, sql, params...) })
 }
@@ -1152,7 +1091,6 @@ func (r *routedConn) Close() error {
 	r.clients = map[string]Conn{}
 	return errors.Join(errs...)
 }
-
 func (r *redwireFacade) topology(ctx context.Context, protocol string) (*contract.Topology, error) {
 	data, err := r.conn.Topology(ctx, protocol)
 	if err != nil || data == nil {

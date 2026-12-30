@@ -1,16 +1,8 @@
 <?php
-
 declare(strict_types=1);
-
 namespace Reddb\Tests;
-
 use PHPUnit\Framework\TestCase;
 use Reddb\Reddb;
-
-/**
- * End-to-end smoke against a freshly-spawned RedDB binary. Gated on
- * `RED_SMOKE=1` so normal test runs don't drag in a cargo build.
- */
 final class SmokeTest extends TestCase
 {
     protected function setUp(): void
@@ -19,7 +11,6 @@ final class SmokeTest extends TestCase
             $this->markTestSkipped('RED_SMOKE=1 not set — skipping engine smoke');
         }
     }
-
     public function test_runs_against_real_engine(): void
     {
         $repoRoot = $this->findRepoRoot();
@@ -82,8 +73,6 @@ final class SmokeTest extends TestCase
             proc_close($proc);
         }
     }
-
-    /** @return list<string> */
     private function redCommand(string $dataPath, int $port): array
     {
         $redBin = getenv('RED_BIN');
@@ -95,7 +84,6 @@ final class SmokeTest extends TestCase
             'server', '--path', $dataPath, '--bind', "127.0.0.1:{$port}",
         ];
     }
-
     private function waitForConnect(string $uri, int $timeoutSec): \Reddb\Conn
     {
         $deadline = microtime(true) + $timeoutSec;
@@ -121,7 +109,6 @@ final class SmokeTest extends TestCase
         }
         $this->fail($message);
     }
-
     private function freePort(): int
     {
         $socket = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
@@ -135,7 +122,6 @@ final class SmokeTest extends TestCase
         }
         return (int) $m[1];
     }
-
     private function findRepoRoot(): string
     {
         $dir = __DIR__;

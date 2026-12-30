@@ -7,25 +7,14 @@ fn mock_ai_provider_serves_openai_compatible_embeddings_and_counts_inputs() {
         dup_text_count: 1,
         ..MockAiProviderConfig::default()
     })
-    .expect("mock provider should start");
-
+    .expect("");
     let response = post_json(
         &format!("{}/embeddings", provider.api_base()),
         r#"{"model":"mock-embed","input":["same","same","different"]}"#,
     );
-
     assert_eq!(response.status, 200);
-    assert!(
-        response.body.contains(r#""object":"list""#),
-        "{}",
-        response.body
-    );
-    assert!(
-        response.body.contains(r#""embedding""#),
-        "{}",
-        response.body
-    );
-
+    assert!(response.body.contains(r#""object":"list""#));
+    assert!(response.body.contains(r#""embedding""#));
     let counters = provider.counters();
     assert_eq!(counters.total_requests, 1);
     assert_eq!(counters.total_inputs, 3);
@@ -44,13 +33,11 @@ fn mock_ai_provider_can_return_rate_limit_and_server_errors() {
             error_kind: kind,
             ..MockAiProviderConfig::default()
         })
-        .expect("mock provider should start");
-
+        .expect("");
         let response = post_json(
             &format!("{}/embeddings", provider.api_base()),
             r#"{"model":"mock-embed","input":"hello"}"#,
         );
-
         assert_eq!(response.status, status);
         assert!(response.body.contains("mock"));
         assert_eq!(provider.counters().total_requests, 1);
@@ -64,7 +51,6 @@ fn nonblocking_accept_waits_for_the_complete_body_and_rejects_truncation() {
     use std::net::{TcpListener, TcpStream};
     use std::thread;
     use std::time::Duration;
-
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     for complete in [true, false] {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -73,7 +59,6 @@ fn nonblocking_accept_waits_for_the_complete_body_and_rejects_truncation() {
         client
             .write_all(b"POST /embeddings HTTP/1.1\r\nContent-Length: 2\r\n\r\n{")
             .unwrap();
-
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = thread::spawn(move || tx.send(read_request(&mut server)).unwrap());
         if complete {
@@ -108,13 +93,10 @@ fn post_json(url: &str, body: &str) -> HttpResponse {
         .post(url)
         .header("content-type", "application/json")
         .send(body)
-        .expect("mock request should complete");
+        .expect("");
     HttpResponse {
         status: response.status().as_u16(),
-        body: response
-            .body_mut()
-            .read_to_string()
-            .expect("response body should read"),
+        body: response.body_mut().read_to_string().expect(""),
     }
 }
 

@@ -48,7 +48,6 @@ impl StoreStep {
             values: Arc::new(RwLock::new(Vec::new())),
         }
     }
-
     pub fn values(&self) -> Vec<Value> {
         sideeffect_read(&self.values).clone()
     }
@@ -56,21 +55,17 @@ impl StoreStep {
 
 impl Step for StoreStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "StoreStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Sack];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         self.side_effect(&traverser);
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {
         sideeffect_write(&self.values).clear();
     }
@@ -114,7 +109,6 @@ impl AggregateStep {
             values: Arc::new(RwLock::new(Vec::new())),
         }
     }
-
     pub fn local(key: String) -> Self {
         Self {
             id: format!("aggregate_local_{}", key),
@@ -124,7 +118,6 @@ impl AggregateStep {
             values: Arc::new(RwLock::new(Vec::new())),
         }
     }
-
     pub fn values(&self) -> Vec<Value> {
         sideeffect_read(&self.values).clone()
     }
@@ -132,7 +125,6 @@ impl AggregateStep {
 
 impl Step for AggregateStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         if self.global {
             "AggregateGlobalStep"
@@ -140,7 +132,6 @@ impl Step for AggregateStep {
             "AggregateLocalStep"
         }
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         if self.global {
             static REQS: &[TraverserRequirement] =
@@ -151,12 +142,10 @@ impl Step for AggregateStep {
             REQS
         }
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         self.side_effect(&traverser);
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {
         sideeffect_write(&self.values).clear();
     }
@@ -197,7 +186,6 @@ impl PropertyStep {
             cardinality: PropertyCardinality::Single,
         }
     }
-
     pub fn with_traversal(key: String, traversal: BasicTraversal) -> Self {
         Self {
             id: format!("property_{}_traversal", key),
@@ -208,12 +196,10 @@ impl PropertyStep {
             cardinality: PropertyCardinality::Single,
         }
     }
-
     pub fn cardinality(mut self, cardinality: PropertyCardinality) -> Self {
         self.cardinality = cardinality;
         self
     }
-
     pub fn key(&self) -> &str {
         &self.key
     }
@@ -221,21 +207,17 @@ impl PropertyStep {
 
 impl Step for PropertyStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "PropertyStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Mutates];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         self.side_effect(&traverser);
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {
         if let Some(ref mut t) = self.value_traversal {
             t.reset();
@@ -270,7 +252,6 @@ impl SackStep {
             operation: SackOperation::Set(value),
         }
     }
-
     pub fn sum() -> Self {
         Self {
             id: "sack_sum_0".to_string(),
@@ -278,7 +259,6 @@ impl SackStep {
             operation: SackOperation::Sum,
         }
     }
-
     pub fn mult() -> Self {
         Self {
             id: "sack_mult_0".to_string(),
@@ -286,7 +266,6 @@ impl SackStep {
             operation: SackOperation::Mult,
         }
     }
-
     pub fn merge() -> Self {
         Self {
             id: "sack_merge_0".to_string(),
@@ -298,16 +277,13 @@ impl SackStep {
 
 impl Step for SackStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "SackStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Sack];
         REQS
     }
-
     fn process_traverser(&self, mut traverser: Traverser) -> StepResult {
         match &self.operation {
             SackOperation::Set(value) => {
@@ -335,7 +311,6 @@ impl Step for SackStep {
         }
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {}
 }
 
@@ -378,7 +353,6 @@ impl ProfileStep {
             metrics: Arc::new(RwLock::new(ProfileMetrics::default())),
         }
     }
-
     pub fn with_key(key: String) -> Self {
         Self {
             id: format!("profile_{}", key),
@@ -387,7 +361,6 @@ impl ProfileStep {
             metrics: Arc::new(RwLock::new(ProfileMetrics::default())),
         }
     }
-
     pub fn metrics(&self) -> ProfileMetrics {
         sideeffect_read(&self.metrics).clone()
     }
@@ -401,20 +374,16 @@ impl Default for ProfileStep {
 
 impl Step for ProfileStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "ProfileStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         self.side_effect(&traverser);
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {
         *sideeffect_write(&self.metrics) = ProfileMetrics::default();
     }
@@ -430,102 +399,77 @@ impl SideEffectStep for ProfileStep {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_store_step() {
         let step = StoreStep::new("x".to_string());
-
         step.side_effect(&Traverser::new("v1"));
         step.side_effect(&Traverser::new("v2"));
-
         let values = step.values();
         assert_eq!(values.len(), 2);
     }
-
     #[test]
     fn test_aggregate_step() {
         let step = AggregateStep::global("x".to_string());
         assert_eq!(step.name(), "AggregateGlobalStep");
-
         step.side_effect(&Traverser::new("v1"));
         assert_eq!(step.values().len(), 1);
     }
-
     #[test]
     fn test_aggregate_local() {
         let step = AggregateStep::local("x".to_string());
         assert_eq!(step.name(), "AggregateLocalStep");
     }
-
     #[test]
     fn test_property_step() {
         let step = PropertyStep::with_value("status".to_string(), json!("active"));
         assert_eq!(step.key(), "status");
     }
-
     #[test]
     fn test_property_cardinality() {
         let step = PropertyStep::with_value("tags".to_string(), json!("new"))
             .cardinality(PropertyCardinality::List);
-
         assert!(matches!(step.cardinality, PropertyCardinality::List));
     }
-
     #[test]
     fn test_sack_step_set() {
         let step = SackStep::set(json!(0));
-
         let traverser = Traverser::new("v1");
         let result = step.process_traverser(traverser);
-
         if let StepResult::Emit(t) = result {
             assert_eq!(t[0].sack(), Some(&json!(0)));
         }
     }
-
     #[test]
     fn test_profile_step() {
         let step = ProfileStep::new();
-
         step.side_effect(&Traverser::new("v1"));
         step.side_effect(&Traverser::new("v2"));
-
         let metrics = step.metrics();
         assert_eq!(metrics.traverser_count, 2);
     }
-
     #[test]
     fn test_store_step_recovers_after_values_lock_poisoning() {
         let step = StoreStep::new("x".to_string());
         let poison_target = step.clone();
         let _ = std::thread::spawn(move || {
-            let _guard = poison_target
-                .values
-                .write()
-                .expect("store values lock should be acquired");
-            panic!("poison store values lock");
+            let _guard = poison_target.values.write().expect("");
+            panic!();
         })
         .join();
-
         step.side_effect(&Traverser::new("v1"));
         let values = step.values();
         assert_eq!(values.len(), 1);
         assert_eq!(values[0]["id"], json!("v1"));
     }
-
     #[test]
     fn test_profile_step_recovers_after_metrics_lock_poisoning() {
         let step = ProfileStep::new();
         let poison_target = step.clone();
         let _ = std::thread::spawn(move || {
-            let _guard = poison_target
-                .metrics
-                .write()
-                .expect("profile metrics lock should be acquired");
-            panic!("poison profile metrics lock");
+            let _guard = poison_target.metrics.write().expect("");
+            panic!();
         })
         .join();
-
         step.side_effect(&Traverser::new("v1"));
         assert_eq!(step.metrics().traverser_count, 1);
     }

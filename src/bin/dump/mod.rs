@@ -53,7 +53,6 @@ pub(super) fn run(flags: &HashMap<String, FlagValue>) -> Result<Summary, String>
     }
     let targets = definitions::parents_first(&rt, targets);
     let definitions = Definitions::of(&rt, &targets)?;
-
     let mut summary = Summary {
         path: super::flag_string(flags, "output").filter(|path| !path.is_empty()),
         collections: targets.len(),
@@ -482,7 +481,6 @@ pub(super) fn entity_type(line: &Map<String, JsonValue>) -> Result<InsertEntityT
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn values_that_json_would_change_come_back_the_same() {
         let values = [
@@ -497,13 +495,12 @@ mod tests {
         ];
         for value in values {
             let line = encode_value(&value, &[]).to_string_compact();
-            let json: JsonValue = reddb::json::from_str(&line).expect("valid JSON");
-            assert_eq!(decode_value(&json), Ok(value), "{line}");
+            let json: JsonValue = reddb::json::from_str(&line).expect("");
+            assert_eq!(decode_value(&json), Ok(value));
         }
         let nan = decode_value(&encode_value(&Value::Float(f64::NAN), &[]));
         assert!(matches!(nan, Ok(Value::Float(number)) if number.is_nan()));
     }
-
     #[test]
     fn the_numbers_of_a_document_stay_numbers() {
         let fields = [
@@ -513,16 +510,14 @@ mod tests {
         ];
         let mut body = Vec::new();
         let named: Vec<_> = fields.iter().map(|(name, value)| (*name, value)).collect();
-        reddb_types::document_body_codec::encode(&named, &mut body).expect("a document");
-
+        reddb_types::document_body_codec::encode(&named, &mut body).expect("");
         let line = encode_value(&Value::Json(body), &[]).to_string_compact();
         let expected = r#"{"n":18446744073709551615,"safe":9007199254740993,"small":7}"#;
         assert_eq!(line, expected);
-        let json: JsonValue = reddb::json::from_str(&line).expect("valid JSON");
-        let restored = decode_value(&json).expect("a value");
+        let json: JsonValue = reddb::json::from_str(&line).expect("");
+        let restored = decode_value(&json).expect("");
         assert_eq!(restored, Value::Json(expected.as_bytes().to_vec()));
     }
-
     #[test]
     fn a_secret_is_only_marked_and_comes_back_empty() {
         let secret = || Value::Secret(b"hidden".to_vec());
@@ -531,16 +526,15 @@ mod tests {
         let line = encode_value(&value, &[]);
         assert_eq!(secrets::marks(&line), 2);
         let line = line.to_string_compact();
-        assert!(!line.contains("hidden") && !line.contains("hash"), "{line}");
-        let json: JsonValue = reddb::json::from_str(&line).expect("valid JSON");
+        assert!(!line.contains("hidden") && !line.contains("hash"));
+        let json: JsonValue = reddb::json::from_str(&line).expect("");
         let empty = Value::Array(vec![Value::text("***"), Value::Null, Value::Null]);
         assert_eq!(decode_value(&json), Ok(empty));
         assert_eq!(decode_value(&encode_value(&secret(), &[])), Ok(Value::Null));
     }
-
     #[test]
     fn a_failed_dump_leaves_the_earlier_file() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("dump.jsonl");
         let dump = |text: &str, result: Result<(), String>| {
             write_file(&path, |out| {
@@ -549,12 +543,12 @@ mod tests {
             })
         };
         assert!(dump("first", Err("disk".into())).is_err());
-        assert_eq!(fs::read_dir(directory.path()).expect("list").count(), 0);
-        dump("second", Ok(())).expect("write");
+        assert_eq!(fs::read_dir(directory.path()).expect("").count(), 0);
+        dump("second", Ok(())).expect("");
         assert!(dump("third", Err("disk".into())).is_err());
-        dump("fourth", Ok(())).expect("write again");
+        dump("fourth", Ok(())).expect("");
         assert!(dump("fifth", Err("disk".into())).is_err());
-        assert_eq!(fs::read_to_string(&path).expect("dump"), "fourth");
-        assert_eq!(fs::read_dir(directory.path()).expect("list").count(), 1);
+        assert_eq!(fs::read_to_string(&path).expect(""), "fourth");
+        assert_eq!(fs::read_dir(directory.path()).expect("").count(), 1);
     }
 }

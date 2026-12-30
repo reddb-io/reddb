@@ -4,15 +4,12 @@ impl UnifiedStore {
     pub fn new() -> Self {
         Self::with_config(UnifiedStoreConfig::default())
     }
-
     pub fn format_version(&self) -> u32 {
         self.format_version.load(Ordering::SeqCst)
     }
-
     pub(crate) fn set_format_version(&self, version: u32) {
         self.format_version.store(version, Ordering::SeqCst);
     }
-
     pub fn next_entity_id(&self) -> EntityId {
         self.resident.next_entity_id()
     }
@@ -20,11 +17,9 @@ impl UnifiedStore {
     pub(crate) fn next_entity_id_snapshot(&self) -> u64 {
         self.resident.next_entity_id.load(Ordering::Acquire)
     }
-
     pub fn reserve_entity_ids(&self, n: u64) -> std::ops::Range<u64> {
         self.resident.reserve_entity_ids(n)
     }
-
     pub(crate) fn reserve_user_id_floor(&self) {
         if self.is_paged()
             && !self.is_read_only()
@@ -35,23 +30,18 @@ impl UnifiedStore {
         }
         self.register_entity_id(EntityId::new(crate::storage::FIRST_USER_ENTITY_ID - 1));
     }
-
     pub(crate) fn register_entity_id(&self, id: EntityId) {
         self.resident.register_entity_id(id)
     }
-
     pub(crate) fn register_entity_ids(&self, ids: &[EntityId]) {
         self.resident.register_entity_ids(ids)
     }
-
     pub(crate) fn observe_cluster_entity_seq(&self, seq_next: u64) {
         self.resident.observe_cluster_entity_seq(seq_next)
     }
-
     pub fn set_cluster_entity_id_prefix(&self, node_tag: u16) {
         self.resident.set_cluster_entity_id_prefix(node_tag);
     }
-
     pub fn load_from_file(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let file = File::open(path)?;
         let mut reader = BufReader::new(file);
@@ -59,11 +49,9 @@ impl UnifiedStore {
         reader.read_to_end(&mut buf)?;
         Self::load_from_bytes(&buf)
     }
-
     pub(crate) fn load_from_bytes(buf: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
         Self::load_from_bytes_with_config(buf, UnifiedStoreConfig::default())
     }
-
     pub(crate) fn load_from_bytes_with_config(
         buf: &[u8],
         mut config: UnifiedStoreConfig,
@@ -81,31 +69,25 @@ impl UnifiedStore {
         store.note_result_cache_snapshot_version(version);
         store.set_format_version(STORE_VERSION_CURRENT);
         store.load_result_cache_epoch()?;
-
         Ok(store)
     }
-
     pub fn save_to_file(&self, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         let buf = self.to_binary_dump_bytes()?;
         reddb_file::write_native_store_bytes_atomically(path, &buf)?;
         Ok(())
     }
-
     pub(crate) fn to_binary_dump_bytes(&self) -> Result<Vec<u8>, StoreError> {
         self.snapshot_with_catalog(None)
     }
-
     pub(crate) fn snapshot_with_catalog(
         &self,
         catalog: Option<&[u8]>,
     ) -> Result<Vec<u8>, StoreError> {
         self.encode_binary_dump(catalog, || self.set_format_version(STORE_VERSION_CURRENT))
     }
-
     pub(crate) fn basebackup_dump_bytes(&self) -> Result<Vec<u8>, StoreError> {
         self.encode_binary_dump(None, || {})
     }
-
     fn encode_binary_dump(
         &self,
         catalog: Option<&[u8]>,
@@ -133,7 +115,6 @@ impl UnifiedStore {
             before_footer,
         )
     }
-
     pub(crate) fn read_entity_binary(
         buf: &[u8],
         pos: &mut usize,
@@ -145,7 +126,6 @@ impl UnifiedStore {
             format_version,
         )?)
     }
-
     pub(crate) fn write_entity_binary(
         buf: &mut Vec<u8>,
         entity: &UnifiedEntity,
@@ -159,18 +139,16 @@ impl UnifiedStore {
 mod aux_metadata_dump_tests {
     use super::*;
     use std::collections::HashMap;
-
     #[test]
     fn snapshot_load_preserves_existing_wal_and_restores_future_appends() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("snapshot.rdb");
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
         let old =
             UnifiedEntity::table_row(EntityId::new(1), "rows", 1, vec![Value::text("snapshot")]);
-        store.insert_auto("rows", old).expect("snapshot row");
-        let snapshot = store.to_binary_dump_bytes().expect("encode test snapshot");
-        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot)
-            .expect("artifact");
+        store.insert_auto("rows", old).expect("");
+        let snapshot = store.to_binary_dump_bytes().expect("");
+        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&path, &snapshot).expect("");
         let newer = UnifiedEntity::table_row(
             EntityId::new(1),
             "rows",
@@ -180,22 +158,21 @@ mod aux_metadata_dump_tests {
         let action = StoreWalAction::upsert_entity("rows", &newer, None, STORE_VERSION_CURRENT);
         UnifiedStore::with_config(UnifiedStoreConfig::default().with_embedded_wal_path(&path))
             .finish_paged_write([action])
-            .expect("durable update after snapshot");
-        let before = std::fs::read(&path).expect("original artifact bytes");
+            .expect("");
+        let before = std::fs::read(&path).expect("");
         let loaded = UnifiedStore::load_from_bytes_with_config(
             &snapshot,
             UnifiedStoreConfig::default().with_embedded_wal_path(&path),
         )
-        .expect("reconstruct snapshot");
-        assert_eq!(std::fs::read(&path).expect("artifact after load"), before);
+        .expect("");
+        assert_eq!(std::fs::read(&path).expect(""), before);
         assert_eq!(
             loaded.config().embedded_wal_path.as_deref(),
             Some(path.as_path())
         );
-
         let log = || {
-            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("open artifact");
-            crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("read WAL")
+            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("");
+            crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("")
         };
         assert_eq!(log().len(), 1);
         loaded
@@ -208,23 +185,20 @@ mod aux_metadata_dump_tests {
                     vec![Value::text("future write")],
                 ),
             )
-            .expect("future writes still append WAL");
-
+            .expect("");
         let payloads = log();
-        assert_eq!(payloads.len(), 2, "the write is one more WAL frame");
-        let recovered = UnifiedStore::load_from_bytes(&snapshot).expect("snapshot");
+        assert_eq!(payloads.len(), 2);
+        let recovered = UnifiedStore::load_from_bytes(&snapshot).expect("");
         for payload in &payloads {
-            recovered
-                .apply_encoded_store_wal_action(payload)
-                .expect("replay");
+            recovered.apply_encoded_store_wal_action(payload).expect("");
         }
         let mut rows: Vec<_> = recovered
             .get_collection("rows")
-            .expect("rows")
+            .expect("")
             .query_all(|_| true)
             .into_iter()
             .map(|entity| {
-                let columns = entity.data.as_row().expect("table row").columns.clone();
+                let columns = entity.data.as_row().expect("").columns.clone();
                 (entity.id, columns)
             })
             .collect();
@@ -237,28 +211,22 @@ mod aux_metadata_dump_tests {
             ]
         );
     }
-
     #[test]
     fn aux_metadata_round_trips_through_binary_dump() {
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
-        store.create_collection("k").expect("create collection");
+        store.create_collection("k").expect("");
         store.set_aux_metadata(b"contract-blob".to_vec());
-
-        let bytes = store.to_binary_dump_bytes().expect("encode test snapshot");
-        let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("reload dump");
-
+        let bytes = store.to_binary_dump_bytes().expect("");
+        let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("");
         assert_eq!(reloaded.aux_metadata(), b"contract-blob".to_vec());
     }
-
     #[test]
     fn empty_aux_metadata_round_trips_as_empty() {
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
-        let bytes = store.to_binary_dump_bytes().expect("encode test snapshot");
-        let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("reload dump");
-
+        let bytes = store.to_binary_dump_bytes().expect("");
+        let reloaded = UnifiedStore::load_from_bytes(&bytes).expect("");
         assert!(reloaded.aux_metadata().is_empty());
     }
-
     #[test]
     fn legacy_system_collection_snapshot_loads_and_republishes_canonical_name() {
         let store = UnifiedStore::with_config(UnifiedStoreConfig::default());
@@ -272,8 +240,8 @@ mod aux_metadata_dump_tests {
                     vec![Value::text("preserved")],
                 ),
             )
-            .expect("config row");
-        let mut legacy = store.to_binary_dump_bytes().expect("encode test snapshot");
+            .expect("");
+        let mut legacy = store.to_binary_dump_bytes().expect("");
         let canonical = b"red.queue.meta";
         let old = b"red_queue_meta";
         let mut replacements = 0;
@@ -283,14 +251,10 @@ mod aux_metadata_dump_tests {
                 replacements += 1;
             }
         }
-        assert!(
-            replacements >= 2,
-            "snapshot carries catalog and entity names"
-        );
+        assert!(replacements >= 2);
         legacy.truncate(legacy.len() - 4);
         reddb_file::append_native_store_crc32_footer(&mut legacy);
-
-        let migrated = UnifiedStore::load_from_bytes(&legacy).expect("legacy snapshot");
+        let migrated = UnifiedStore::load_from_bytes(&legacy).expect("");
         assert_eq!(
             migrated.list_collections(),
             vec!["red.queue.meta".to_string()]
@@ -298,23 +262,17 @@ mod aux_metadata_dump_tests {
         assert_eq!(
             migrated
                 .get("red.queue.meta", EntityId::new(1))
-                .expect("preserved row")
+                .expect("")
                 .kind
                 .collection(),
             "red.queue.meta"
         );
-        let republished = migrated
-            .to_binary_dump_bytes()
-            .expect("republish migrated rows");
-        assert!(
-            republished.windows(old.len()).all(|window| window != old),
-            "new snapshots must not republish legacy identities"
-        );
+        let republished = migrated.to_binary_dump_bytes().expect("");
+        assert!(republished.windows(old.len()).all(|window| window != old));
         assert!(republished
             .windows(canonical.len())
             .any(|window| window == canonical));
     }
-
     #[test]
     fn interned_timeseries_series_reduces_repeated_tag_storage() {
         let tags = HashMap::from([
@@ -345,7 +303,6 @@ mod aux_metadata_dump_tests {
                     .len()
             })
             .sum();
-
         let mut dictionary_fields = HashMap::new();
         dictionary_fields.insert("collection".to_string(), Value::text("cpu_metrics"));
         dictionary_fields.insert("series_id".to_string(), Value::UnsignedInteger(0));
@@ -396,10 +353,6 @@ mod aux_metadata_dump_tests {
                     UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11).len()
                 })
                 .sum::<usize>();
-
-        assert!(
-            interned_bytes < inline_bytes,
-            "interned series storage should shrink repeated tags: inline={inline_bytes}, interned={interned_bytes}"
-        );
+        assert!(interned_bytes < inline_bytes);
     }
 }

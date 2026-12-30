@@ -8,8 +8,6 @@ import math
 from pathlib import Path
 from statistics import median
 import sys
-
-
 def validate_sample(row, count, require_http=False):
     if row["verified"] != count:
         raise ValueError("Incomplete reply count")
@@ -24,8 +22,6 @@ def validate_sample(row, count, require_http=False):
             raise ValueError("Incomplete HTTP accounting")
     if row["ops_s"] <= 0 or row["evictions"] < 0 or (row["tier"] == "l1" and row["evictions"]):
         raise ValueError("Invalid throughput or cache state")
-
-
 def summarize(config, rows):
     if type(config["smoke"]) is not bool or config["control"] not in ("A", "B"):
         raise ValueError("Invalid mode or control")
@@ -51,7 +47,6 @@ def summarize(config, rows):
         raise ValueError(f"Missing {len(expected)} samples")
     if http_samples not in (0, len(slots)):
         raise ValueError("Mixed HTTP accounting modes")
-
     summary = {}
     for tier, rate in itertools.product(("l1", "l2"), (1536, 0)):
         groups = [grouped[tier, rate, i] for i in range(blocks)]
@@ -94,8 +89,6 @@ def summarize(config, rows):
             cell[metric] = result
         summary[f"{tier}-{rate}"] = cell
     return summary
-
-
 def write_sweep(path, config, rows):
     smoke = config["smoke"]
     if type(smoke) is not bool or set(config["artifacts"]) != {"A"}:
@@ -140,13 +133,11 @@ def write_sweep(path, config, rows):
         ]
         for case in cases:
             tier, rate, clients = case
-
             def pair(metric, digits):
                 return " → ".join(
                     f"{median(samples[case, b, w][metric] for b in blocks):.{digits}f}"
                     for w in (2, 3)
                 )
-
             throttled = sum(
                 any(samples[case, b, w]["throttled_us"] for w in (2, 3)) for b in blocks
             )
@@ -158,8 +149,6 @@ def write_sweep(path, config, rows):
             )
     (path / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"{total:,} replies verified. See {path / 'report.md'}")
-
-
 def write_report(path):
     config = json.loads((path / "run.json").read_bytes())
     rows = [json.loads(line) for line in (path / "samples.jsonl").read_bytes().splitlines()]
@@ -192,10 +181,8 @@ def write_report(path):
             ]
         )
         for key, cell in summary.items():
-
             def pair(metric, places=3):
                 return " → ".join(f"{cell[metric][a]:.{places}f}" for a in "AB")
-
             tier, rate = key.split("-")
             lines.append(
                 f"| {tier.upper()} / {rate if rate != '0' else 'max'} | {pair('p50')} | "
@@ -228,8 +215,6 @@ def write_report(path):
             )
     (path / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"{total:,} replies verified. See {path / 'report.md'}")
-
-
 def history(directory, output):
     reports = [json.loads(file.read_bytes()) for file in directory.glob("*/summary.json")]
     writer = None
@@ -277,8 +262,6 @@ def history(directory, output):
                 writer = csv.DictWriter(output, fieldnames=list(row), lineterminator="\n")
                 writer.writeheader()
             writer.writerow(row)
-
-
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("directory", type=Path)

@@ -2,15 +2,10 @@
 
 Mirrors :mod:`test_redwire_smoke` but speaks REST. Same skip rules.
 """
-
 from __future__ import annotations
-
 import pytest
-
 from reddb_asyncio import HttpClient, connect
-
 pytestmark = pytest.mark.asyncio
-
 async def test_health_endpoint(running_server):
     base = running_server["http_url"]
     client = HttpClient(base_url=base)
@@ -19,7 +14,6 @@ async def test_health_endpoint(running_server):
         assert body is not None
     finally:
         await client.close()
-
 async def test_query_via_http(running_server):
     base = running_server["http_url"]
     async with await connect(base) as db:
@@ -28,7 +22,6 @@ async def test_query_via_http(running_server):
             assert isinstance(result, (dict, list)) or result is None
         except Exception as exc:
             pytest.skip(f"http /query disagrees with this build: {exc}")
-
 async def test_insert_get_delete_via_http(running_server):
     base = running_server["http_url"]
     async with await connect(base) as db:
@@ -38,17 +31,14 @@ async def test_insert_get_delete_via_http(running_server):
             )
         except Exception:
             pass
-
         try:
             await db.insert("smoke_http", {"id": "h1", "name": "alice"})
         except Exception as exc:
             pytest.skip(f"http /collections insert unsupported in this build: {exc}")
-
         try:
             await db.get("smoke_http", "h1")
         except Exception:
             pass
-
         try:
             await db.delete("smoke_http", "h1")
         except Exception:

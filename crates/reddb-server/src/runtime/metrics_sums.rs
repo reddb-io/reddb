@@ -52,28 +52,25 @@ pub(crate) fn policies(specs: &[String]) -> RedDBResult<Vec<DownsamplePolicy>> {
     let mut tiers = Vec::with_capacity(specs.len());
     for spec in specs {
         let policy = DownsamplePolicy::parse(spec)
-            .ok_or_else(|| RedDBError::Query(format!("invalid metrics rollup policy '{spec}'")))?;
-        if policy.bucket_ns == 0 || policy.source != "raw" {
-            return Err(RedDBError::Query(format!(
-                "metrics rollup '{spec}' requires a positive duration and raw source"
-            )));
-        }
-        if !matches!(
+            .ok_or_else(|| crate::err!(Query, "invalid metrics rollup policy '{spec}'"))?;
+        crate::bail_if!(
+            policy.bucket_ns == 0 || policy.source != "raw",
+            Query,
+            "metrics rollup '{spec}' requires a positive duration and raw source"
+        );
+        crate::bail_if!(!matches!(
             policy.aggregation.as_str(),
             "avg" | "sum" | "min" | "max" | "count"
-        ) {
-            return Err(RedDBError::Query(format!(
-                "invalid metrics rollup policy '{spec}': supported aggregations are avg, sum, min, max, count"
-            )));
-        }
+        ), Query, "invalid metrics rollup policy '{spec}': supported aggregations are avg, sum, min, max, count");
         let target = physical_name("", &policy.target, 0);
         if let Some(previous) = targets.insert(target, spec) {
             if previous == spec {
                 continue;
             }
-            return Err(RedDBError::Query(format!(
+            crate::bail!(
+                Query,
                 "metrics rollups '{previous}' and '{spec}' share the same target"
-            )));
+            );
         }
         tiers.push(policy);
     }
@@ -97,9 +94,7 @@ fn saved_generation(store: &UnifiedStore, raw: &str) -> RedDBResult<Option<u64>>
     match store.try_get_storage_metadata(&generation_key(raw))? {
         None => Ok(None),
         Some(Value::UnsignedInteger(n)) => Ok(Some(n)),
-        _ => Err(RedDBError::Internal(format!(
-            "invalid rollup generation for {raw}"
-        ))),
+        _ => Err(crate::err!(Internal, "invalid rollup generation for {raw}")),
     }
 }
 
@@ -119,7 +114,7 @@ pub(super) fn next_generation(
     let previous = saved_generation(store, &contract.name)?;
     let advance = |n: u64| {
         n.checked_add(1)
-            .ok_or_else(|| RedDBError::Internal("rollup generation exhausted".into()))
+            .ok_or_else(|| RedDBError::internal("rollup generation exhausted"))
     };
     let mut next = if creating && previous.is_none() {
         0
@@ -147,12 +142,12 @@ pub(super) fn check_unused_targets(
     next: u64,
 ) -> RedDBResult<()> {
     let tiers = policies(&contract.metrics_rollup_policies)?;
-    if occupied(store, &contract.name, &tiers, next) {
-        return Err(RedDBError::InvalidOperation(format!(
-            "occupied metrics target for {}",
-            contract.name
-        )));
-    }
+    crate::bail_if!(
+        occupied(store, &contract.name, &tiers, next),
+        InvalidOperation,
+        "occupied metrics target for {}",
+        contract.name
+    );
     Ok(())
 }
 
@@ -196,7 +191,6 @@ impl Total {
         };
         self.count += 1;
     }
-
     fn append(&mut self, delta: Self, op: &str) {
         self.value = match op {
             "min" => self.value.min(delta.value),
@@ -205,7 +199,6 @@ impl Total {
         };
         self.count += delta.count;
     }
-
     fn result(self, op: &str) -> f64 {
         if op == "avg" {
             self.value / self.count as f64
@@ -243,7 +236,6 @@ impl Bucket {
             self.restore(*before, *count, *value);
         }
     }
-
     fn restore(&mut self, before: u64, count: u64, value: f64) {
         self.tracked = true;
         if before > self.retired_before {
@@ -252,7 +244,6 @@ impl Bucket {
             self.total = self.retired;
         }
     }
-
     fn load_metadata(&mut self, sums: &SegmentManager) -> RedDBResult<()> {
         for i in 0..self.previous.len() {
             if let Some(meta) = sums.try_get_metadata(self.previous[i], usize::MAX)? {
@@ -268,7 +259,7 @@ impl Bucket {
                     self.restore(
                         *before,
                         u64::try_from(*count)
-                            .map_err(|_| RedDBError::Internal("negative retired count".into()))?,
+                            .map_err(|_| RedDBError::internal("negative retired count"))?,
                         *value,
                     );
                 }
@@ -276,7 +267,6 @@ impl Bucket {
         }
         Ok(())
     }
-
     fn metadata(&self) -> RedDBResult<Metadata> {
         let mut meta = Metadata::new();
         meta.set(
@@ -287,13 +277,12 @@ impl Bucket {
             "retired_count",
             MetadataValue::Int(
                 i64::try_from(self.retired.count)
-                    .map_err(|_| RedDBError::Internal("retired count overflow".into()))?,
+                    .map_err(|_| RedDBError::internal("retired count overflow"))?,
             ),
         );
         meta.set("retired_value", MetadataValue::Float(self.retired.value));
         Ok(meta)
     }
-
     fn row(&self, key: Key, name: &str, op: &str, fields_supported: bool) -> UnifiedEntity {
         let mut fields = HashMap::new();
         if fields_supported {
@@ -354,7 +343,6 @@ impl RetentionHolds {
             keys.contains(&Key::of(point, Rollups::start(point.timestamp_ns, width)))
         })
     }
-
     pub(super) fn error(&self, raw: &str) -> Option<RedDBError> {
         self.0
             .values()
@@ -376,7 +364,6 @@ impl Rollups {
             })
             .collect())
     }
-
     pub(crate) fn touch(&mut self, point: &TimeSeriesData) {
         if point.value.is_finite() {
             let start = Self::start(point.timestamp_ns, self.policy.bucket_ns);
@@ -387,17 +374,14 @@ impl Rollups {
                 .push(point.value, &self.policy.aggregation);
         }
     }
-
     fn start(timestamp: u64, width: u64) -> u64 {
         timestamp / width * width
     }
-
     fn touches_expired_period(&self) -> bool {
         self.buckets
             .first_key_value()
             .is_some_and(|(key, _)| key.start < self.keep_from)
     }
-
     fn prepare_late(&self, runtime: &RedDBRuntime, raw: &str) -> RedDBResult<()> {
         let keep_from = self.keep_from;
         let pending = Self {
@@ -419,7 +403,6 @@ impl Rollups {
             &mut Refreshed::default(),
         )
     }
-
     fn add_to_known_totals(&mut self) -> bool {
         let Some(recent) = &self.recent else {
             return false;
@@ -438,7 +421,6 @@ impl Rollups {
         }
         true
     }
-
     fn refresh(
         mut self,
         runtime: &RedDBRuntime,
@@ -543,9 +525,10 @@ impl Rollups {
                 if bucket.total.count != 0 && bucket.tracked {
                     continue;
                 }
-                if bucket.total.count != 0 || end > keep_from || bucket.previous.len() != 1 {
-                    return Err(ambiguous(raw, key.start));
-                }
+                crate::bail_if!(
+                    bucket.total.count != 0 || end > keep_from || bucket.previous.len() != 1,
+                    ambiguous(raw, key.start)
+                );
                 bucket.retired = Total {
                     count: 1,
                     value: bucket.previous_value,
@@ -610,9 +593,7 @@ impl Rollups {
 }
 
 fn ambiguous(raw: &str, start: u64) -> RedDBError {
-    RedDBError::InvalidOperation(format!(
-        "legacy rollup for {raw} at {start} needs reconciliation before expiring or replacing samples"
-    ))
+    crate::err!(InvalidOperation, "legacy rollup for {raw} at {start} needs reconciliation before expiring or replacing samples")
 }
 
 pub(crate) fn visit(
@@ -697,7 +678,6 @@ impl RedDBRuntime {
         }
         Ok(tiers)
     }
-
     pub(crate) fn refresh_metrics(
         &self,
         raw: &str,

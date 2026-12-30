@@ -7,7 +7,6 @@ fn test_evaluate_metadata_field_compare_entity_type_is_case_insensitive() {
         table: "any".to_string(),
         column: "red_entity_type".to_string(),
     };
-
     assert_eq!(
         evaluate_metadata_field_compare(
             &field,
@@ -17,7 +16,6 @@ fn test_evaluate_metadata_field_compare_entity_type_is_case_insensitive() {
         ),
         Some(true)
     );
-
     assert_eq!(
         evaluate_metadata_field_compare(
             &field,
@@ -35,7 +33,6 @@ fn test_evaluate_metadata_field_in_entity_type_is_case_insensitive() {
         table: "any".to_string(),
         column: "red_entity_type".to_string(),
     };
-
     assert_eq!(
         evaluate_metadata_field_in(
             &field,
@@ -48,7 +45,6 @@ fn test_evaluate_metadata_field_in_entity_type_is_case_insensitive() {
         ),
         Some(true)
     );
-
     assert_eq!(
         evaluate_metadata_field_in(
             &field,
@@ -68,7 +64,6 @@ fn test_evaluate_metadata_field_compare_entity_type_unsupported_op_is_false() {
         table: "any".to_string(),
         column: "red_entity_type".to_string(),
     };
-
     assert_eq!(
         evaluate_metadata_field_compare(
             &field,
@@ -95,7 +90,6 @@ fn test_resolve_runtime_field_node_property_from_node_properties() {
         properties: node_properties,
     };
     record.set_node("svc", node);
-
     let field = FieldRef::node_prop("svc", "nginx_version");
     assert_eq!(
         resolve_runtime_field(&record, &field, None, None),
@@ -107,7 +101,6 @@ fn test_resolve_runtime_field_node_property_from_node_properties() {
 fn test_compare_runtime_values_preserves_integer_unsigned_boundaries() {
     let above_i64_max = Value::UnsignedInteger(i64::MAX as u64 + 1);
     let max_i64 = Value::Integer(i64::MAX);
-
     assert!(compare_runtime_values(
         &above_i64_max,
         &max_i64,
@@ -123,7 +116,6 @@ fn test_compare_runtime_values_preserves_integer_unsigned_boundaries() {
         &max_i64,
         CompareOp::Eq
     ));
-
     assert!(compare_runtime_values(
         &Value::Integer(-1),
         &Value::UnsignedInteger(0),
@@ -229,7 +221,7 @@ fn topk_asc_smaller_k_matches_sort_truncate() {
     for k in [1usize, 3, 5, 9] {
         let expected = reference_sort_truncate(rows.clone(), &ob, k);
         let actual = topk_via(rows.clone(), &ob, k);
-        assert_eq!(extract_i(&actual, "a"), extract_i(&expected, "a"), "k={k}");
+        assert_eq!(extract_i(&actual, "a"), extract_i(&expected, "a"));
     }
 }
 
@@ -243,7 +235,7 @@ fn topk_desc_matches_sort_truncate() {
     for k in [1usize, 3, 5, 9] {
         let expected = reference_sort_truncate(rows.clone(), &ob, k);
         let actual = topk_via(rows.clone(), &ob, k);
-        assert_eq!(extract_i(&actual, "a"), extract_i(&expected, "a"), "k={k}");
+        assert_eq!(extract_i(&actual, "a"), extract_i(&expected, "a"));
     }
 }
 
@@ -260,11 +252,7 @@ fn topk_ties_preserve_stable_order() {
     for k in [1usize, 2, 3, 4] {
         let expected = reference_sort_truncate(rows.clone(), &ob, k);
         let actual = topk_via(rows.clone(), &ob, k);
-        assert_eq!(
-            extract_t(&actual, "tag"),
-            extract_t(&expected, "tag"),
-            "k={k}"
-        );
+        assert_eq!(extract_t(&actual, "tag"), extract_t(&expected, "tag"));
     }
 }
 
@@ -284,16 +272,8 @@ fn topk_multi_key_mixed_asc_desc() {
     for k in [1usize, 2, 3, 4] {
         let expected = reference_sort_truncate(rows.clone(), &ob, k);
         let actual = topk_via(rows.clone(), &ob, k);
-        assert_eq!(
-            extract_i(&actual, "a"),
-            extract_i(&expected, "a"),
-            "k={k} a"
-        );
-        assert_eq!(
-            extract_i(&actual, "b"),
-            extract_i(&expected, "b"),
-            "k={k} b"
-        );
+        assert_eq!(extract_i(&actual, "a"), extract_i(&expected, "a"));
+        assert_eq!(extract_i(&actual, "b"), extract_i(&expected, "b"));
     }
 }
 
@@ -321,7 +301,7 @@ fn topk_nulls_first_and_last() {
             let actual = topk_via(rows.clone(), &ob, k);
             let exp_i = extract_i(&expected, "a");
             let act_i = extract_i(&actual, "a");
-            assert_eq!(act_i, exp_i, "nulls_first={nulls_first} k={k}");
+            assert_eq!(act_i, exp_i);
         }
     }
 }
@@ -338,13 +318,10 @@ fn topk_nan_float_count_and_subset() {
     let ob = vec![order_by_col("a", true, false)];
     for k in [1usize, 2, 3, 4, 5] {
         let actual = topk_via(rows.clone(), &ob, k);
-        assert_eq!(actual.len(), k.min(rows.len()), "k={k}");
+        assert_eq!(actual.len(), k.min(rows.len()));
         for rec in &actual {
             let v = extract_f(std::slice::from_ref(rec), "a").pop().flatten();
-            assert!(
-                matches!(v, Some(f) if f.is_nan() || [0.5_f64, 1.5, 2.5].contains(&f)),
-                "k={k} value not from input: {v:?}"
-            );
+            assert!(matches!(v, Some(f) if f.is_nan() || [0.5_f64, 1.5, 2.5].contains(&f)));
         }
     }
 }
@@ -381,7 +358,7 @@ fn topk_text_abbrev_path_matches_sort() {
     for k in [1usize, 2, 3, 4, 5, 6] {
         let expected = reference_sort_truncate(rows.clone(), &ob, k);
         let actual = topk_via(rows.clone(), &ob, k);
-        assert_eq!(extract_t(&actual, "a"), extract_t(&expected, "a"), "k={k}");
+        assert_eq!(extract_t(&actual, "a"), extract_t(&expected, "a"));
     }
 }
 
@@ -401,11 +378,7 @@ fn topk_property_random_matches_sort() {
         for k in [1usize, 10, 50, 100, 199] {
             let expected = reference_sort_truncate(rows.clone(), &ob, k);
             let actual = topk_via(rows.clone(), &ob, k);
-            assert_eq!(
-                extract_i(&actual, "a"),
-                extract_i(&expected, "a"),
-                "asc={asc} k={k}"
-            );
+            assert_eq!(extract_i(&actual, "a"), extract_i(&expected, "a"));
         }
     }
 }
@@ -528,12 +501,11 @@ fn both_join_count(
 ) {
     let tq = left_tq();
     let nl = nested_loop_join(&tq, left, None, None, lf, right, None, None, rf, join_type)
-        .unwrap_or_else(|e| panic!("nested_loop {label}: {e}"));
-    assert_eq!(nl.len(), expected, "nested_loop {label}");
-
+        .unwrap_or_else(|e| panic!("{label} {e}"));
+    assert_eq!(nl.len(), expected);
     let hj = hash_join(&tq, left, None, None, lf, right, None, None, rf, join_type)
-        .unwrap_or_else(|e| panic!("hash_join {label}: {e}"));
-    assert_eq!(hj.len(), expected, "hash_join {label}");
+        .unwrap_or_else(|e| panic!("{label} {e}"));
+    assert_eq!(hj.len(), expected);
 }
 
 #[test]
@@ -654,12 +626,8 @@ fn join_semantics_null_both_sides_inner() {
         JoinType::Inner,
     )
     .unwrap();
-    assert_eq!(nl.len(), 2, "nested_loop null=null inner");
-    assert_eq!(
-        nl.len(),
-        hj.len(),
-        "nested_loop and hash_join must agree on null semantics"
-    );
+    assert_eq!(nl.len(), 2);
+    assert_eq!(nl.len(), hj.len());
 }
 
 #[test]
@@ -682,11 +650,7 @@ fn join_semantics_missing_field_nested_loop_no_inner_match() {
         JoinType::Inner,
     )
     .unwrap();
-    assert_eq!(
-        nl.len(),
-        0,
-        "nested_loop: absent join field → no inner match"
-    );
+    assert_eq!(nl.len(), 0);
 }
 
 #[test]
@@ -820,7 +784,7 @@ fn join_semantics_result_columns_preserved_after_join() {
         JoinType::LeftOuter,
     )
     .unwrap();
-    assert_eq!(nl.len(), 1, "left outer must emit the unmatched left row");
+    assert_eq!(nl.len(), 1);
     assert_eq!(nl[0].get("l_id"), Some(&Value::Integer(7)));
 }
 
@@ -837,7 +801,6 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
     let tq = left_tq();
     let lf = jfield("k");
     let rf = jfield("k");
-
     let indexed_inner = indexed_join(
         &tq,
         &left,
@@ -850,7 +813,7 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
         &rf,
         JoinType::Inner,
     )
-    .expect("indexed inner join");
+    .expect("");
     let hashed_inner = hash_join(
         &tq,
         &left,
@@ -863,13 +826,9 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
         &rf,
         JoinType::Inner,
     )
-    .expect("hash inner join");
-    assert_eq!(indexed_inner.len(), 5, "indexed inner many-to-many fan-out");
-    assert_eq!(
-        indexed_inner.len(),
-        hashed_inner.len(),
-        "indexed inner row count must match hash join after borrow change"
-    );
+    .expect("");
+    assert_eq!(indexed_inner.len(), 5);
+    assert_eq!(indexed_inner.len(), hashed_inner.len());
     let indexed_left = indexed_join(
         &tq,
         &left,
@@ -882,12 +841,8 @@ fn indexed_join_borrowed_candidate_list_matches_hash_join() {
         &rf,
         JoinType::LeftOuter,
     )
-    .expect("indexed left outer join");
-    assert_eq!(
-        indexed_left.len(),
-        6,
-        "indexed left outer must pad the unmatched left row"
-    );
+    .expect("");
+    assert_eq!(indexed_left.len(), 6);
 }
 
 fn indexed_count(

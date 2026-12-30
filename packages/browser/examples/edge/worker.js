@@ -1,6 +1,5 @@
 import { connectMemory } from '@reddb-io/browser/portable'
 import engine from '@reddb-io/browser/engine.wasm'
-
 const worker = {
   async fetch(request) {
     const seats = Number(new URL(request.url).searchParams.get('seats'))
@@ -16,9 +15,7 @@ const worker = {
     } finally { await db.close() }
   },
 }
-
 export default worker
-
 export const quote = {
   async test() {
     const response = await worker.fetch(new Request('https://example.test/?seats=2'))

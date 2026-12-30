@@ -6,31 +6,24 @@ is left out without a word when no test command switches `x` on, and the run is
 green without it. This check reads the test commands of the workflows and asks
 for each such test whether one of them compiles it.
 """
-
 import pathlib
 import re
 import sys
 import tomllib
-
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-
 ON_PURPOSE = {
     "crates/reddb-server/tests/s3_conditional_writes_live.rs": "needs a real S3 account",
 }
-
 WITH_VALUE = {
     *("-p", "--package", "-F", "--features", "--test", "--bin", "--partition", "--profile"),
     *("-E", "--filter-expr", "--target", "--manifest-path", "-j", "--jobs", "--retries"),
 }
-
 CFG = re.compile(r"#(!?)\[cfg\((.*?)\)\]", re.S)
 TEST = re.compile(r"#\[(?:tokio::)?test\b|proptest!")
-
 def holds(condition, features):
     """The value of a `cfg` condition. What isn't a feature counts as true."""
     tokens = re.findall(r'[\w-]+\s*=\s*"[^"]*"|\w+|[(),]', condition)
     at = 0
-
     def one():
         nonlocal at
         word = tokens[at]
@@ -51,16 +44,13 @@ def holds(condition, features):
                 return True
             return {"all": all, "any": any, "not": lambda v: not v[0]}[word](known)
         return word.split('"')[1] in features if word.startswith("feature") else None
-
     return one() is not False
-
 def packages():
     """Name, folder and manifest of each package of the workspace."""
     folders = [ROOT, *(manifest.parent for manifest in sorted(ROOT.glob("crates/*/Cargo.toml")))]
     for folder in folders:
         manifest = tomllib.loads((folder / "Cargo.toml").read_text(encoding="utf-8"))
         yield manifest["package"]["name"], folder, manifest
-
 def with_implied(features, manifest):
     table, todo, done = manifest.get("features", {}), list(features), set()
     while todo:
@@ -69,7 +59,6 @@ def with_implied(features, manifest):
             done.add(feature)
             todo += [name for name in table.get(feature, []) if name in table]
     return done
-
 def commands():
     """The test commands of the workflows and of the scripts they call."""
     for source in [*ROOT.glob(".github/**/*.yml"), *ROOT.glob("scripts/nextest-*.sh")]:
@@ -78,10 +67,8 @@ def commands():
             words = call.replace('"', " ").replace("=", " ").split()
             if "--doc" in words or "--manifest-path" in words:
                 continue
-
             def after(*flags):
                 return [words[n + 1] for n, word in enumerate(words[:-1]) if word in flags]
-
             yield {
                 "packages": after("-p", "--package"),
                 "workspace": "--workspace" in words or "--all" in words,
@@ -94,7 +81,6 @@ def commands():
                 "no targets": "--lib" in words or "--bins" in words,
                 "names": names_in(words),
             }
-
 def names_in(words):
     """The names that a command asks for. Without any it runs every test."""
     start = next(n for n, word in enumerate(words) if word in ("test", "run")) + 1
@@ -103,14 +89,12 @@ def names_in(words):
         for before, word in zip(words[start - 1 :], words[start:])
         if re.fullmatch(r"[\w:]+", word) and before not in WITH_VALUE
     ]
-
 def asks_for(run, names):
     """Whether a command with names of tests means one with these parts of a path."""
     return not run["names"] or any(
         all(any(part in name for name in names) for part in wanted.split("::") if part)
         for wanted in run["names"]
     )
-
 def switched_on_by_others(name, every):
     """The features of `name` that other packages of the workspace ask for."""
     shared, on = every[0][2]["workspace"]["dependencies"], set()
@@ -123,7 +107,6 @@ def switched_on_by_others(name, every):
                     if common.get("package", dependency) == name:
                         on.update(common.get("features", []), options.get("features", []))
     return on
-
 def tests_behind_features(folder, manifest):
     """File, line, target, condition and the parts of the path of each test.
 
@@ -135,7 +118,6 @@ def tests_behind_features(folder, manifest):
             path = folder / target.get("path", f"tests/{target['name']}.rs")
             names = re.findall(r"\b(?:mod|fn) (\w+)", path.read_text(encoding="utf-8"))
             yield path, 1, target["name"], f"all({needed})", names
-
     tops = {top: top.stem for top in folder.glob("tests/*.rs")}
     for target in manifest.get("test", []):
         tops[folder / target.get("path", f"tests/{target['name']}.rs")] = target["name"]
@@ -149,7 +131,6 @@ def tests_behind_features(folder, manifest):
                 child = (file.parent / name).resolve()
                 if child.exists() and name_of_top not in target_of.get(child, set()):
                     todo.append(child)
-
     for file in [*folder.glob("tests/**/*.rs"), *folder.glob("src/**/*.rs")]:
         text = file.read_text(encoding="utf-8")
         in_src = file.is_relative_to(folder / "src")
@@ -180,7 +161,6 @@ def tests_behind_features(folder, manifest):
                 names += [module[1]] if module else []
                 for target in targets:
                     yield file, line, target, found[2], names
-
 def compiles(run, name, root, target, condition, names, manifest, others):
     if not (run["workspace"] or name in run["packages"] or (root and not run["packages"])):
         return False
@@ -197,7 +177,6 @@ def compiles(run, name, root, target, condition, names, manifest, others):
     if run["workspace"]:
         features |= others
     return holds(condition, with_implied(features, manifest))
-
 def main():
     every, runs, faults = list(packages()), list(commands()), set()
     assert runs, "no test command found in the workflows"
@@ -214,6 +193,5 @@ def main():
     if faults:
         sys.exit("\n".join(sorted(faults)))
     print("A workflow compiles every test behind a feature.")
-
 if __name__ == "__main__":
     main()

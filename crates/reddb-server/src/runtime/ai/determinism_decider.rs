@@ -76,7 +76,6 @@ pub fn derive_seed(question: &str, sources_fingerprint: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn full_caps() -> Capabilities {
         Capabilities {
             supports_citations: true,
@@ -85,7 +84,6 @@ mod tests {
             supports_streaming: true,
         }
     }
-
     fn no_seed_caps() -> Capabilities {
         Capabilities {
             supports_citations: true,
@@ -94,7 +92,6 @@ mod tests {
             supports_streaming: true,
         }
     }
-
     fn no_temp_caps() -> Capabilities {
         Capabilities {
             supports_citations: false,
@@ -103,14 +100,12 @@ mod tests {
             supports_streaming: false,
         }
     }
-
     fn inputs() -> Inputs<'static> {
         Inputs {
             question: "what is the meaning of life?",
             sources_fingerprint: "abc123",
         }
     }
-
     #[test]
     fn default_temperature_is_zero() {
         let out = decide(
@@ -121,7 +116,6 @@ mod tests {
         );
         assert_eq!(out.temperature, Some(0.0));
     }
-
     #[test]
     fn default_seed_is_derived_from_question_and_fingerprint() {
         let out = decide(
@@ -133,7 +127,6 @@ mod tests {
         let expected = derive_seed(inputs().question, inputs().sources_fingerprint);
         assert_eq!(out.seed, Some(expected));
     }
-
     #[test]
     fn default_seed_fits_provider_signed_32_bit_range() {
         for index in 0..1024 {
@@ -151,7 +144,6 @@ mod tests {
             assert!(out.seed.unwrap() <= i32::MAX as u64);
         }
     }
-
     #[test]
     fn explicit_seed_above_portable_range_is_not_reinterpreted() {
         let seed = i32::MAX as u64 + 1;
@@ -166,7 +158,6 @@ mod tests {
         );
         assert_eq!(out.seed, Some(seed));
     }
-
     #[test]
     fn temperature_override_wins_over_default() {
         let out = decide(
@@ -180,7 +171,6 @@ mod tests {
         );
         assert_eq!(out.temperature, Some(0.7));
     }
-
     #[test]
     fn seed_override_wins_over_derivation() {
         let out = decide(
@@ -194,7 +184,6 @@ mod tests {
         );
         assert_eq!(out.seed, Some(42));
     }
-
     #[test]
     fn settings_default_temperature_honored_when_no_override() {
         let out = decide(
@@ -207,7 +196,6 @@ mod tests {
         );
         assert_eq!(out.temperature, Some(0.3));
     }
-
     #[test]
     fn override_temperature_beats_settings_default() {
         let out = decide(
@@ -223,7 +211,6 @@ mod tests {
         );
         assert_eq!(out.temperature, Some(0.9));
     }
-
     #[test]
     fn no_seed_capability_drops_derived_seed() {
         let out = decide(
@@ -235,7 +222,6 @@ mod tests {
         assert_eq!(out.seed, None);
         assert_eq!(out.temperature, Some(0.0));
     }
-
     #[test]
     fn no_seed_capability_drops_override_seed_too() {
         let out = decide(
@@ -249,7 +235,6 @@ mod tests {
         );
         assert_eq!(out.seed, None);
     }
-
     #[test]
     fn no_temperature_capability_drops_temperature() {
         let out = decide(
@@ -261,7 +246,6 @@ mod tests {
         assert_eq!(out.temperature, None);
         assert_eq!(out.seed, None);
     }
-
     #[test]
     fn no_temperature_capability_drops_override_temperature() {
         let out = decide(
@@ -275,7 +259,6 @@ mod tests {
         );
         assert_eq!(out.temperature, None);
     }
-
     #[test]
     fn conservative_capabilities_drop_seed_keep_temperature() {
         let out = decide(
@@ -287,35 +270,30 @@ mod tests {
         assert_eq!(out.temperature, Some(0.0));
         assert_eq!(out.seed, None);
     }
-
     #[test]
     fn derive_seed_is_deterministic_across_calls() {
         let a = derive_seed("question", "fp");
         let b = derive_seed("question", "fp");
         assert_eq!(a, b);
     }
-
     #[test]
     fn derive_seed_differs_on_question_change() {
         let a = derive_seed("question A", "fp");
         let b = derive_seed("question B", "fp");
         assert_ne!(a, b);
     }
-
     #[test]
     fn derive_seed_differs_on_fingerprint_change() {
         let a = derive_seed("question", "fp1");
         let b = derive_seed("question", "fp2");
         assert_ne!(a, b);
     }
-
     #[test]
     fn derive_seed_is_injective_across_field_boundary() {
         let a = derive_seed("ab", "c");
         let b = derive_seed("a", "bc");
         assert_ne!(a, b);
     }
-
     #[test]
     fn decide_is_deterministic_across_calls() {
         let a = decide(
@@ -332,7 +310,6 @@ mod tests {
         );
         assert_eq!(a, b);
     }
-
     #[test]
     fn applied_carries_both_knobs_when_provider_supports_both() {
         let out = decide(
@@ -344,7 +321,6 @@ mod tests {
         assert!(out.temperature.is_some());
         assert!(out.seed.is_some());
     }
-
     #[test]
     fn override_zero_temperature_is_preserved_not_treated_as_missing() {
         let out = decide(
@@ -360,7 +336,6 @@ mod tests {
         );
         assert_eq!(out.temperature, Some(0.0));
     }
-
     #[test]
     fn override_zero_seed_is_preserved() {
         let out = decide(

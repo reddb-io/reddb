@@ -22,7 +22,6 @@ impl RowFormat {
             _ => None,
         }
     }
-
     pub fn vocabulary() -> &'static str {
         "table, json, ndjson, csv, tsv, toon"
     }
@@ -110,7 +109,6 @@ fn format_table(result: &QueryResult) -> String {
         }
         return out;
     }
-
     let mut widths: Vec<usize> = columns.iter().map(|column| column.len()).collect();
     for row in &result.rows {
         for (index, column) in columns.iter().enumerate() {
@@ -120,7 +118,6 @@ fn format_table(result: &QueryResult) -> String {
             widths[index] = widths[index].max(value.len());
         }
     }
-
     let mut out = String::new();
     write_table_line(&mut out, &columns, &widths);
     let separator: Vec<String> = widths.iter().map(|width| "-".repeat(*width)).collect();
@@ -338,7 +335,6 @@ fn table_value(value: &ValueOut) -> String {
         .replace('\r', "\\r")
         .replace('\t', "\\t")
 }
-
 fn raw_value(value: &ValueOut) -> String {
     match value {
         ValueOut::Null => String::new(),
@@ -348,7 +344,6 @@ fn raw_value(value: &ValueOut) -> String {
         ValueOut::String(value) => value.clone(),
     }
 }
-
 fn write_json_value(out: &mut String, value: &ValueOut) {
     match value {
         ValueOut::Null => out.push_str("null"),
@@ -358,7 +353,6 @@ fn write_json_value(out: &mut String, value: &ValueOut) {
         ValueOut::String(value) => write_json_string(out, value),
     }
 }
-
 fn write_json_string(out: &mut String, value: &str) {
     out.push('"');
     for c in value.chars() {
@@ -374,11 +368,9 @@ fn write_json_string(out: &mut String, value: &str) {
     }
     out.push('"');
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn sample() -> QueryResult {
         QueryResult {
             statement: "select".to_string(),
@@ -405,7 +397,6 @@ mod tests {
             notice: None,
         }
     }
-
     #[test]
     fn formats_table_byte_exact() {
         assert_eq!(
@@ -413,7 +404,6 @@ mod tests {
             b"id  name   note\n--  -----  ---------------\n1   Ada    quote \" comma ,\n2   Linus  tab\\tline\\nend\n"
         );
     }
-
     #[test]
     fn formats_json_byte_exact() {
         assert_eq!(
@@ -422,7 +412,6 @@ mod tests {
 "#
         );
     }
-
     #[test]
     fn formats_ndjson_one_object_per_row() {
         assert_eq!(
@@ -432,7 +421,6 @@ mod tests {
 "#
         );
     }
-
     #[test]
     fn formats_csv_byte_exact() {
         assert_eq!(
@@ -440,7 +428,6 @@ mod tests {
             b"id,name,note\n1,Ada,\"quote \"\" comma ,\"\n2,Linus,\"tab\tline\nend\"\n"
         );
     }
-
     #[test]
     fn formats_tsv_byte_exact() {
         assert_eq!(
@@ -448,7 +435,6 @@ mod tests {
             b"id\tname\tnote\n1\tAda\t\"quote \"\" comma ,\"\n2\tLinus\t\"tab\tline\nend\"\n"
         );
     }
-
     #[test]
     fn formats_toon_byte_exact() {
         assert_eq!(
@@ -459,7 +445,6 @@ mod tests {
 "#
         );
     }
-
     #[test]
     fn formats_toon_quotes_delimiters_and_scalar_like_strings() {
         let result = QueryResult {
@@ -485,7 +470,6 @@ mod tests {
             ]],
             notice: None,
         };
-
         assert_eq!(
             format_query_result(&result, RowFormat::Toon),
             br#"[1]{label,empty,dash,truthy,nullable,count,enabled}:
@@ -493,7 +477,6 @@ mod tests {
 "#
         );
     }
-
     #[test]
     fn ask_displays_only_answer_unless_verbose() {
         let result = QueryResult::from_envelope(serde_json::json!({
@@ -515,7 +498,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn csv_and_tsv_round_trip_through_standard_parser() {
         for (format, delimiter) in [(RowFormat::Csv, b','), (RowFormat::Tsv, b'\t')] {

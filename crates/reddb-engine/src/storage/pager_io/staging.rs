@@ -18,22 +18,23 @@ impl StagedPageBatch {
         page_id: u32,
         page: &Page,
     ) -> Result<(), PagerIoError> {
-        if page_id == 0
-            || (DWB_ZONE_START_PAGE..FIRST_ALLOCATABLE_PAGE).contains(&page_id)
-            || page.page_id() != page_id
-        {
-            return Err(PagerIoError::InvalidDatabase(
+        crate::bail_if!(
+            page_id == 0
+                || (DWB_ZONE_START_PAGE..FIRST_ALLOCATABLE_PAGE).contains(&page_id)
+                || page.page_id() != page_id,
+            PagerIoError::InvalidDatabase(
                 "prepared page aliases a reserved zone or has the wrong identity".into(),
-            ));
-        }
+            )
+        );
         let index = match self.pages.iter().position(|id| *id == page_id) {
             Some(index) => index,
             None => {
-                if self.pages.len() == DWB_MAX_PAGES_PER_FRAME {
-                    return Err(PagerIoError::InvalidDatabase(
+                crate::bail_if!(
+                    self.pages.len() == DWB_MAX_PAGES_PER_FRAME,
+                    PagerIoError::InvalidDatabase(
                         "write batch exceeds native double-write frame capacity".into(),
-                    ));
-                }
+                    )
+                );
                 self.pages.push(page_id);
                 self.pages.len() - 1
             }
@@ -43,7 +44,6 @@ impl StagedPageBatch {
         file.write_all(page.as_bytes())?;
         Ok(())
     }
-
     pub(crate) fn read<F: VfsFile>(
         &self,
         file: &mut F,
@@ -54,7 +54,6 @@ impl StagedPageBatch {
         };
         read_entry(file, index).map(|(_, page)| Some(page))
     }
-
     pub(crate) fn publish<F: VfsFile>(self, file: &mut F) -> Result<(), PagerIoError> {
         if self.pages.is_empty() {
             return Ok(());
@@ -67,9 +66,7 @@ impl StagedPageBatch {
         if required > length {
             let reservation = file.reserve(length, required - length);
             if let Err(cause) = reservation {
-                if cause.kind() != io::ErrorKind::Unsupported {
-                    return Err(cause.into());
-                }
+                crate::bail_if!(cause.kind() != io::ErrorKind::Unsupported, cause.into());
             }
             file.set_len(required)?;
         }
@@ -165,10 +162,9 @@ pub(super) fn read_pages<F: VfsFile>(file: &mut F) -> Result<Vec<(u32, Page)>, P
     let Some(count) = validated_count(file)? else {
         return Ok(Vec::new());
     };
-    if count.saturating_mul(PAGE_SIZE) > file.max_read_buffer_bytes() {
-        return Err(PagerIoError::InvalidDatabase(
-            "double-write recovery exceeds the owned read budget".into(),
-        ));
-    }
+    crate::bail_if!(
+        count.saturating_mul(PAGE_SIZE) > file.max_read_buffer_bytes(),
+        PagerIoError::InvalidDatabase("double-write recovery exceeds the owned read budget".into(),)
+    );
     (0..count).map(|index| read_entry(file, index)).collect()
 }

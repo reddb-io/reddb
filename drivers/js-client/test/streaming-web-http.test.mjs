@@ -2,14 +2,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-
 import { RedDB as CoreRedDB } from '../src/core/index.js'
 import { HttpRpcClient } from '../src/http.js'
 import { createSelectStream, createInputStream } from '../src/streaming-web.js'
 import { RedDBError } from '../src/protocol.js'
-
 const WEB_STREAMING = { createSelectStream, createInputStream }
-
 async function startHttpServer(routes = {}) {
   const seen = { aborted: false }
   const server = createServer((req, res) => {
@@ -45,22 +42,18 @@ async function startHttpServer(routes = {}) {
     },
   }
 }
-
 function ndjson(...frames) {
   return frames.map((f) => JSON.stringify(f)).join('\n') + '\n'
 }
-
 function streamHead(res) {
   res.writeHead(200, {
     'content-type': 'application/x-ndjson',
     'transfer-encoding': 'chunked',
   })
 }
-
 function webDb(baseUrl) {
   return new CoreRedDB(new HttpRpcClient({ baseUrl }), WEB_STREAMING)
 }
-
 test('web/http: SELECT over fetch response.body yields typed frames in order', async () => {
   const srv = await startHttpServer({
     'POST /query/stream': (_req, res) => {
@@ -79,10 +72,8 @@ test('web/http: SELECT over fetch response.body yields typed frames in order', a
     const cursors = []
     stream.on('descriptor', (d) => descriptors.push(d))
     stream.on('cursor', (c) => cursors.push(c))
-
     const rows = []
     for await (const row of stream) rows.push(row)
-
     assert.deepEqual(rows, [
       { id: 1, name: 'alice' },
       { id: 2, name: 'bob' },
@@ -96,7 +87,6 @@ test('web/http: SELECT over fetch response.body yields typed frames in order', a
     await srv.close()
   }
 })
-
 test('web/http: a mid-stream error frame rejects the iteration', async () => {
   const srv = await startHttpServer({
     'POST /query/stream': (_req, res) => {
@@ -124,7 +114,6 @@ test('web/http: a mid-stream error frame rejects the iteration', async () => {
     await srv.close()
   }
 })
-
 test('web/http: a non-read-only refusal rejects before any frame', async () => {
   const srv = await startHttpServer({
     'POST /query/stream': (_req, res) => {
@@ -147,7 +136,6 @@ test('web/http: a non-read-only refusal rejects before any frame', async () => {
     await srv.close()
   }
 })
-
 test('web/http: cancel() aborts the underlying fetch and rejects the iteration', async () => {
   let timer = null
   const srv = await startHttpServer({
@@ -186,7 +174,6 @@ test('web/http: cancel() aborts the underlying fetch and rejects the iteration',
     await srv.close()
   }
 })
-
 test('web/http: inputStream ingests rows and resolves completion() with the terminal envelope', async () => {
   let received = null
   const srv = await startHttpServer({
@@ -206,7 +193,6 @@ test('web/http: inputStream ingests rows and resolves completion() with the term
     sink.write({ id: 2, name: 'b' })
     sink.end()
     const end = await sink.completion()
-
     assert.equal(end.row_count, 2)
     assert.equal(end.committed_rid, 100)
     assert.deepEqual(received.open, { target: 'events', columns: ['id', 'name'] })

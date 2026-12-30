@@ -44,7 +44,6 @@ impl StorageSalvageReport {
             RdbFileError::InvalidOperation(format!("serialize salvage report: {err}"))
         })
     }
-
     pub fn human_summary(&self) -> String {
         let mode = match self.mode {
             StorageSalvageMode::Manifest => "manifest",
@@ -87,9 +86,7 @@ pub fn salvage_embedded_store(
             destination.display()
         )));
     }
-
     crate::scrub::reject_paged_store(&mut fs::File::open(source)?, "embedded salvage")?;
-
     let open = match EmbeddedRdbArtifact::open_strict_manifest(source) {
         Ok(open) => open,
         Err(_) => return salvage_by_carving(source, destination),
@@ -146,7 +143,6 @@ pub fn salvage_embedded_store(
         EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(destination, &snapshot, wal_bytes)?;
         EmbeddedRdbArtifact::append_wal_payloads(destination, &wal_payloads)?;
     }
-
     Ok(StorageSalvageReport {
         schema_version: 1,
         mode: StorageSalvageMode::Manifest,
@@ -173,7 +169,6 @@ fn salvage_by_carving(source: &Path, destination: &Path) -> RdbFileResult<Storag
             "salvage carving found no checksum-valid embedded snapshot".to_string(),
         )
     })?;
-
     EmbeddedRdbArtifact::create_with_snapshot(destination, &snapshot)?;
     Ok(StorageSalvageReport {
         schema_version: 1,

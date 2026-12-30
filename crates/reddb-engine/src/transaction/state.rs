@@ -45,11 +45,9 @@ impl TransactionState {
             local_tenants_count: AtomicUsize::new(0),
         }
     }
-
     pub fn begin(&self, connection_id: u64, isolation: IsolationLevel) -> Xid {
         self.begin_with_access_mode(connection_id, isolation, false)
     }
-
     pub fn begin_with_access_mode(
         &self,
         connection_id: u64,
@@ -74,7 +72,6 @@ impl TransactionState {
         self.contexts_count.store(contexts.len(), Ordering::Release);
         xid
     }
-
     pub fn characteristics(&self, connection_id: u64) -> Option<(IsolationLevel, bool)> {
         if self.contexts_count.load(Ordering::Acquire) == 0 {
             return None;
@@ -84,7 +81,6 @@ impl TransactionState {
             .get(&connection_id)
             .map(|context| (context.isolation, context.read_only))
     }
-
     pub fn commit<E, Publication>(
         &self,
         connection_id: u64,
@@ -115,7 +111,6 @@ impl TransactionState {
                 return Err(error);
             }
         };
-
         for (_, xid) in &context.savepoints {
             self.snapshot_manager.commit(*xid);
         }
@@ -125,7 +120,6 @@ impl TransactionState {
         self.snapshot_manager.commit(context.xid);
         Ok(Some(context))
     }
-
     pub fn rollback(&self, connection_id: u64) -> Option<TxnContext> {
         {
             let mut tenants = self.local_tenants.write();
@@ -145,7 +139,6 @@ impl TransactionState {
         self.rollback_context(&context);
         Some(context)
     }
-
     fn rollback_context(&self, context: &TxnContext) {
         for (_, xid) in &context.savepoints {
             self.snapshot_manager.rollback(*xid);
@@ -155,7 +148,6 @@ impl TransactionState {
         }
         self.snapshot_manager.rollback(context.xid);
     }
-
     pub fn has_savepoint(&self, connection_id: u64, name: &str) -> bool {
         self.contexts
             .read()
@@ -167,7 +159,6 @@ impl TransactionState {
                     .any(|(existing, _)| existing == name)
             })
     }
-
     pub fn savepoint(&self, connection_id: u64, name: &str) -> Option<Xid> {
         let mut contexts = self.contexts.write();
         let context = contexts.get_mut(&connection_id)?;
@@ -175,7 +166,6 @@ impl TransactionState {
         context.savepoints.push((name.to_string(), xid));
         Some(xid)
     }
-
     pub fn release_savepoint(
         &self,
         connection_id: u64,
@@ -202,7 +192,6 @@ impl TransactionState {
         );
         Ok(Some(released))
     }
-
     pub fn rollback_to_savepoint(
         &self,
         connection_id: u64,
@@ -211,7 +200,6 @@ impl TransactionState {
         self.rollback_to_savepoint_with(connection_id, name, |_| Ok::<_, SavepointError>(()))
             .map(|rollback| rollback.map(|(rollback, ())| rollback))
     }
-
     pub fn restart_savepoint_with<T, E: From<SavepointError>>(
         &self,
         connection_id: u64,
@@ -224,7 +212,6 @@ impl TransactionState {
         }
         Ok(undone)
     }
-
     pub fn rollback_to_savepoint_with<T, E: From<SavepointError>>(
         &self,
         connection_id: u64,
@@ -257,7 +244,6 @@ impl TransactionState {
             false
         });
         drop(contexts);
-
         let rollback = RollbackToSavepoint {
             savepoint_xid,
             aborted_xids,
@@ -268,19 +254,16 @@ impl TransactionState {
         }
         prepared.map(|prepared| Some((rollback, prepared)))
     }
-
     pub fn context(&self, connection_id: u64) -> Option<TxnContext> {
         if self.contexts_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         self.contexts.read().get(&connection_id).cloned()
     }
-
     #[inline]
     pub fn has_active_transactions(&self) -> bool {
         self.contexts_count.load(Ordering::Acquire) != 0
     }
-
     pub fn is_open(&self, xid: Xid) -> bool {
         if self.contexts_count.load(Ordering::Acquire) == 0 {
             return false;
@@ -291,14 +274,12 @@ impl TransactionState {
                 || context.released_sub_xids.contains(&xid)
         })
     }
-
     pub fn in_transaction(&self, connection_id: u64) -> bool {
         if self.contexts_count.load(Ordering::Acquire) == 0 {
             return false;
         }
         self.contexts.read().contains_key(&connection_id)
     }
-
     pub fn current_snapshot(&self, connection_id: u64) -> Snapshot {
         if let Some(context) = self.context(connection_id) {
             if context.isolation == IsolationLevel::ReadCommitted {
@@ -308,7 +289,6 @@ impl TransactionState {
         }
         self.snapshot_manager.fresh_read_snapshot()
     }
-
     pub fn retained_current_snapshot(
         &self,
         connection_id: u64,
@@ -320,7 +300,6 @@ impl TransactionState {
         }
         self.snapshot_manager.fresh_retained_snapshot()
     }
-
     pub fn writer_xid(&self, connection_id: u64) -> Option<Xid> {
         if self.contexts_count.load(Ordering::Acquire) == 0 {
             return None;
@@ -330,7 +309,6 @@ impl TransactionState {
             .get(&connection_id)
             .map(TxnContext::writer_xid)
     }
-
     pub fn own_xids(&self, connection_id: u64) -> HashSet<Xid> {
         let mut xids = HashSet::new();
         if let Some(context) = self.context(connection_id) {
@@ -340,21 +318,18 @@ impl TransactionState {
         }
         xids
     }
-
     pub fn set_local_tenant(&self, connection_id: u64, tenant: Option<String>) {
         let mut tenants = self.local_tenants.write();
         tenants.insert(connection_id, tenant);
         self.local_tenants_count
             .store(tenants.len(), Ordering::Release);
     }
-
     pub fn local_tenant(&self, connection_id: u64) -> Option<Option<String>> {
         if self.local_tenants_count.load(Ordering::Acquire) == 0 {
             return None;
         }
         self.local_tenants.read().get(&connection_id).cloned()
     }
-
     pub fn snapshot_manager(&self) -> Arc<SnapshotManager> {
         Arc::clone(&self.snapshot_manager)
     }
@@ -363,43 +338,32 @@ impl TransactionState {
 #[cfg(test)]
 mod tests {
     use super::SavepointError;
-    use crate::transaction::IsolationLevel;
-
     use super::TransactionState;
-
+    use crate::transaction::IsolationLevel;
     #[test]
     fn begin_commit_and_rollback_update_snapshot_state() {
         let state = TransactionState::new();
-
         let committed_xid = state.begin(11, IsolationLevel::SnapshotIsolation);
         assert!(state.in_transaction(11));
         assert_eq!(state.writer_xid(11), Some(committed_xid));
         assert!(state.snapshot_manager().is_active(committed_xid));
-
-        let committed = state
-            .commit(11, |_| Ok::<_, ()>(()))
-            .expect("commit preparation should succeed")
-            .expect("connection should have an active transaction");
+        let committed = state.commit(11, |_| Ok::<_, ()>(())).expect("").expect("");
         assert_eq!(committed.xid, committed_xid);
         assert!(!state.in_transaction(11));
         assert!(!state.snapshot_manager().is_active(committed_xid));
         assert!(!state.snapshot_manager().is_aborted(committed_xid));
-
         let aborted_xid = state.begin(11, IsolationLevel::ReadCommitted);
-        let aborted = state
-            .rollback(11)
-            .expect("connection should have an active transaction");
+        let aborted = state.rollback(11).expect("");
         assert_eq!(aborted.xid, aborted_xid);
         assert!(!state.in_transaction(11));
         assert!(state.snapshot_manager().is_aborted(aborted_xid));
     }
-
     #[test]
     fn savepoint_undo_retains_active_xids_until_preparation_finishes_even_on_error() {
         for fail in [false, true] {
             let state = TransactionState::new();
             state.begin(21, IsolationLevel::SnapshotIsolation);
-            let xid = state.savepoint(21, "undo").expect("savepoint");
+            let xid = state.savepoint(21, "undo").expect("");
             let result = state.rollback_to_savepoint_with(21, "undo", |rollback| {
                 assert_eq!(rollback.aborted_xids, vec![xid]);
                 assert!(state.snapshot_manager().is_active(xid));
@@ -418,35 +382,21 @@ mod tests {
             assert!(state.in_transaction(21));
         }
     }
-
     #[test]
     fn savepoint_release_and_rollback_follow_nested_sequence() {
         let state = TransactionState::new();
         let parent_xid = state.begin(21, IsolationLevel::SnapshotIsolation);
         let prior = state.savepoint(21, "prior").unwrap();
         state.release_savepoint(21, "prior").unwrap();
-        let outer_xid = state
-            .savepoint(21, "outer")
-            .expect("transaction should accept a savepoint");
-        let released_xid = state
-            .savepoint(21, "released")
-            .expect("transaction should accept a nested savepoint");
-
-        assert_eq!(
-            state
-                .release_savepoint(21, "released")
-                .expect("savepoint should exist"),
-            Some(1)
-        );
+        let outer_xid = state.savepoint(21, "outer").expect("");
+        let released_xid = state.savepoint(21, "released").expect("");
+        assert_eq!(state.release_savepoint(21, "released").expect(""), Some(1));
         assert_eq!(state.writer_xid(21), Some(outer_xid));
-
-        let nested_xid = state
-            .savepoint(21, "nested")
-            .expect("transaction should accept another nested savepoint");
+        let nested_xid = state.savepoint(21, "nested").expect("");
         let rolled_back = state
             .rollback_to_savepoint(21, "outer")
-            .expect("savepoint should exist")
-            .expect("connection should have an active transaction");
+            .expect("")
+            .expect("");
         assert_eq!(rolled_back.savepoint_xid, outer_xid);
         assert_eq!(
             rolled_back.aborted_xids,
@@ -455,32 +405,23 @@ mod tests {
         assert_eq!(state.writer_xid(21), Some(parent_xid));
         assert!(state.snapshot_manager().is_aborted(outer_xid));
         assert!(state.snapshot_manager().is_aborted(nested_xid));
-
-        state
-            .commit(21, |_| Ok::<_, ()>(()))
-            .expect("commit preparation should succeed")
-            .expect("connection should have an active transaction");
+        state.commit(21, |_| Ok::<_, ()>(())).expect("").expect("");
         assert!(!state.snapshot_manager().is_active(parent_xid));
         assert!(!state.snapshot_manager().is_active(released_xid));
         assert!(state.snapshot_manager().is_aborted(released_xid));
         assert!(!state.snapshot_manager().is_aborted(prior));
         assert!(!state.snapshot_manager().is_active(prior));
     }
-
     #[test]
     fn connections_keep_transaction_and_local_tenant_state_isolated() {
         let state = TransactionState::new();
         let first_xid = state.begin(31, IsolationLevel::SnapshotIsolation);
         let second_xid = state.begin(32, IsolationLevel::ReadCommitted);
-        let first_savepoint = state
-            .savepoint(31, "first_only")
-            .expect("first connection should have an active transaction");
-
+        let first_savepoint = state.savepoint(31, "first_only").expect("");
         assert_eq!(state.writer_xid(31), Some(first_savepoint));
         assert_eq!(state.writer_xid(32), Some(second_xid));
-        assert_eq!(state.context(31).expect("first context").xid, first_xid);
-        assert_eq!(state.context(32).expect("second context").xid, second_xid);
-
+        assert_eq!(state.context(31).expect("").xid, first_xid);
+        assert_eq!(state.context(32).expect("").xid, second_xid);
         state.set_local_tenant(31, Some("tenant-a".to_string()));
         state.set_local_tenant(32, Some("tenant-b".to_string()));
         assert_eq!(
@@ -491,10 +432,7 @@ mod tests {
             state.local_tenant(32).flatten().as_deref(),
             Some("tenant-b")
         );
-
-        state
-            .rollback(31)
-            .expect("first transaction should roll back");
+        state.rollback(31).expect("");
         assert!(!state.in_transaction(31));
         assert!(state.in_transaction(32));
         assert_eq!(state.local_tenant(31), None);
@@ -502,11 +440,7 @@ mod tests {
             state.local_tenant(32).flatten().as_deref(),
             Some("tenant-b")
         );
-
-        state
-            .commit(32, |_| Ok::<_, ()>(()))
-            .expect("commit preparation should succeed")
-            .expect("connection should have an active transaction");
+        state.commit(32, |_| Ok::<_, ()>(())).expect("").expect("");
         assert_eq!(state.local_tenant(32), None);
     }
 }

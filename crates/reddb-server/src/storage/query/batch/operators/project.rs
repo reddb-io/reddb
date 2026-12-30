@@ -9,7 +9,6 @@ mod tests {
     use super::super::super::column_batch::{ColumnKind, ColumnVector, Field, Schema, ValueRef};
     use super::*;
     use std::sync::Arc;
-
     fn wide_batch() -> ColumnBatch {
         let schema = Arc::new(Schema::new(vec![
             Field {
@@ -46,7 +45,6 @@ mod tests {
             ],
         )
     }
-
     #[test]
     fn projection_keeps_ordering() {
         let b = wide_batch();
@@ -56,7 +54,6 @@ mod tests {
         assert_eq!(p.value(1, 0), ValueRef::Text("y"));
         assert_eq!(p.value(1, 1), ValueRef::Int64(2));
     }
-
     #[test]
     fn projection_drops_out_of_range_indices() {
         let b = wide_batch();

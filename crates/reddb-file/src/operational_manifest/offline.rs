@@ -2,24 +2,21 @@ use super::*;
 
 impl<V: Vfs> OperationalManifest<V> {
     pub fn verify_owned_for_copy(&self) -> io::Result<()> {
-        if self.vfs.exists(&self.root.join(FORKS_DIR)) {
-            return Err(invalid_data(
-                "store forks require separate compaction qualification",
-            ));
-        }
+        crate::bail_if!(
+            self.vfs.exists(&self.root.join(FORKS_DIR)),
+            invalid_data("store forks require separate compaction qualification",)
+        );
         let manifest = self
             .load_current()?
             .ok_or_else(|| invalid_data("missing operational manifest"))?;
-        if manifest.fork_origin.is_some()
-            || manifest
-                .collections
-                .values()
-                .any(|entry| entry.source.is_some())
-        {
-            return Err(invalid_data(
-                "external operational owners require separate qualification",
-            ));
-        }
+        crate::bail_if!(
+            manifest.fork_origin.is_some()
+                || manifest
+                    .collections
+                    .values()
+                    .any(|entry| entry.source.is_some()),
+            invalid_data("external operational owners require separate qualification",)
+        );
         for path in manifest
             .collections
             .values()
@@ -31,17 +28,16 @@ impl<V: Vfs> OperationalManifest<V> {
                     .map(|entry| &entry.path),
             )
         {
-            if Path::new(path).is_absolute()
-                || !Path::new(path)
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-            {
-                return Err(invalid_data("operational path escapes its directory"));
-            }
+            crate::bail_if!(
+                Path::new(path).is_absolute()
+                    || !Path::new(path)
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                invalid_data("operational path escapes its directory")
+            );
         }
         Ok(())
     }
-
     pub fn remove_old_row_copies(&self) -> io::Result<()> {
         let Some(mut manifest) = self.load_current()? else {
             return Ok(());
@@ -67,36 +63,35 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     pub fn verify_marker_only_for_recovery(&self) -> io::Result<()> {
-        if self.vfs.exists(&self.root.join(NEXT_MANIFEST_FILE)) {
-            return Err(invalid_data("pending operational manifest"));
-        }
+        crate::bail_if!(
+            self.vfs.exists(&self.root.join(NEXT_MANIFEST_FILE)),
+            invalid_data("pending operational manifest")
+        );
         let manifest = self
             .load_current()?
             .ok_or_else(|| invalid_data("missing operational manifest"))?;
-        if manifest.fork_origin.is_some() || !manifest.append_only_segments.is_empty() {
-            return Err(invalid_data(
-                "operational segments or forks require separate recovery",
-            ));
-        }
+        crate::bail_if!(
+            manifest.fork_origin.is_some() || !manifest.append_only_segments.is_empty(),
+            invalid_data("operational segments or forks require separate recovery",)
+        );
         for entry in manifest.collections.values() {
-            if entry.state != CollectionState::Active || entry.source.is_some() {
-                return Err(invalid_data("pending or shared operational collection"));
-            }
+            crate::bail_if!(
+                entry.state != CollectionState::Active || entry.source.is_some(),
+                invalid_data("pending or shared operational collection")
+            );
             let mut components = Path::new(&entry.path).components();
-            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
-                || components.next().is_some()
-            {
-                return Err(invalid_data("invalid operational collection path"));
-            }
+            crate::bail_if!(
+                !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                    || components.next().is_some(),
+                invalid_data("invalid operational collection path")
+            );
             let path = self.collections_dir().join(&entry.path);
             let mut file = self.vfs.open(&path, OpenMode::read_only())?;
-            if file.read(&mut [0u8; 1])? != 0 {
-                return Err(invalid_data(
-                    "nonempty operational collection requires separate recovery",
-                ));
-            }
+            crate::bail_if!(
+                file.read(&mut [0u8; 1])? != 0,
+                invalid_data("nonempty operational collection requires separate recovery",)
+            );
         }
         Ok(())
     }

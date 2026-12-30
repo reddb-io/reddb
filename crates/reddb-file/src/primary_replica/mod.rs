@@ -75,71 +75,56 @@ impl PrimaryReplicaFilePlan {
             append_cache: None,
         }
     }
-
     pub fn with_segment_bytes(mut self, bytes: u64) -> Self {
         self.segment_bytes = bytes.max(1024);
         self
     }
-
     pub fn with_retention(mut self, retention: WalRetentionPolicy) -> Self {
         self.retention = retention;
         self
     }
-
     pub fn with_append_cache(mut self, cache: Arc<Mutex<PrimaryWalAppendCache>>) -> Self {
         self.append_cache = Some(cache);
         self
     }
-
     pub fn timeline_dir(&self) -> PathBuf {
         self.root.join(format!("timeline-{:020}", self.timeline.0))
     }
-
     pub fn wal_dir(&self) -> PathBuf {
         self.timeline_dir().join("wal")
     }
-
     pub fn basebackup_dir(&self) -> PathBuf {
         self.timeline_dir().join("basebackup")
     }
-
     pub fn slots_path(&self) -> PathBuf {
         self.timeline_dir().join("replication-slots.redslots")
     }
-
     pub fn relay_dir(&self, replica_id: &str) -> PathBuf {
         self.timeline_dir().join("relay").join(replica_id)
     }
-
     pub fn relay_manifest_path(&self, replica_id: &str) -> PathBuf {
         self.relay_dir(replica_id).join("relay.redmanifest")
     }
-
     pub fn timeline_history_path(&self) -> PathBuf {
         self.root.join("timeline-history.redtimeline")
     }
-
     pub fn wal_segment_index(&self, lsn: u64) -> u64 {
         lsn / self.segment_bytes
     }
-
     pub fn wal_segment_start_lsn(&self, segment_index: u64) -> u64 {
         segment_index.saturating_mul(self.segment_bytes)
     }
-
     pub fn wal_segment_end_lsn(&self, segment_index: u64) -> u64 {
         segment_index
             .saturating_add(1)
             .saturating_mul(self.segment_bytes)
     }
-
     pub fn wal_segment_path(&self, lsn: u64) -> PathBuf {
         self.wal_dir()
             .join(crate::layout::primary_wal_segment_file_name(
                 self.wal_segment_index(lsn),
             ))
     }
-
     pub fn basebackup_path(&self, backup: &BaseBackupPlan) -> PathBuf {
         self.basebackup_dir().join(format!(
             "base-{:020}-{:020}.redbase",
@@ -203,11 +188,12 @@ fn verify_checksum(bytes: &[u8], artifact: &str) -> RdbFileResult<()> {
     };
     let stored = u32::from_le_bytes(bytes[checksum_offset..].try_into().unwrap());
     let computed = crc32(&bytes[..checksum_offset]);
-    if stored != computed {
-        return Err(RdbFileError::InvalidOperation(format!(
+    crate::bail_if!(
+        stored != computed,
+        RdbFileError::InvalidOperation(format!(
             "{artifact} checksum mismatch: stored {stored:#010x}, computed {computed:#010x}"
-        )));
-    }
+        ))
+    );
     Ok(())
 }
 
@@ -225,11 +211,10 @@ fn expect_magic(
     artifact: &str,
 ) -> RdbFileResult<()> {
     let actual = take_bytes(bytes, cursor, payload_end, magic.len())?;
-    if actual != magic {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "invalid {artifact} magic"
-        )));
-    }
+    crate::bail_if!(
+        actual != magic,
+        RdbFileError::InvalidOperation(format!("invalid {artifact} magic"))
+    );
     Ok(())
 }
 
@@ -283,11 +268,10 @@ fn take_bytes<'a>(
     let end = cursor
         .checked_add(len)
         .ok_or_else(|| RdbFileError::InvalidOperation("primary-replica cursor overflow".into()))?;
-    if end > payload_end {
-        return Err(RdbFileError::InvalidOperation(
-            "primary-replica artifact truncated".into(),
-        ));
-    }
+    crate::bail_if!(
+        end > payload_end,
+        RdbFileError::InvalidOperation("primary-replica artifact truncated".into(),)
+    );
     let value = &bytes[*cursor..end];
     *cursor = end;
     Ok(value)
@@ -371,18 +355,16 @@ fn reject_trailing_bytes(
     payload_end: usize,
     artifact: &str,
 ) -> RdbFileResult<()> {
-    if cursor != payload_end || payload_end + CHECKSUM_LEN != bytes.len() {
-        return Err(RdbFileError::InvalidOperation(format!(
-            "{artifact} has trailing bytes"
-        )));
-    }
+    crate::bail_if!(
+        cursor != payload_end || payload_end + CHECKSUM_LEN != bytes.len(),
+        RdbFileError::InvalidOperation(format!("{artifact} has trailing bytes"))
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn wal_segment_paths_are_timeline_scoped() {
         let plan = PrimaryReplicaFilePlan::new("/var/lib/reddb", TimelineId(3))
@@ -394,7 +376,6 @@ mod tests {
             )
         );
     }
-
     #[test]
     fn catchup_mode_uses_retention_floor() {
         let plan = PrimaryReplicaFilePlan::new("/var/lib/reddb", TimelineId::initial());
@@ -404,7 +385,6 @@ mod tests {
             ReplicaCatchupMode::BaseBackupThenWal
         );
     }
-
     #[test]
     fn catchup_mode_uses_basebackup_or_reclone_when_wal_gap_exists() {
         let plan = PrimaryReplicaFilePlan::new("/var/lib/reddb", TimelineId(1));
@@ -414,22 +394,21 @@ mod tests {
             10,
             0x01,
         )
-        .expect("stale backup");
+        .expect("");
         let usable = PrimaryReplicaBaseBackupManifest::new(
             BaseBackupPlan::new(TimelineId(1), 100, 1_100),
             "usable.rdb",
             10,
             0x02,
         )
-        .expect("usable backup");
+        .expect("");
         let wrong_timeline = PrimaryReplicaBaseBackupManifest::new(
             BaseBackupPlan::new(TimelineId(2), 100, 2_000),
             "wrong.rdb",
             10,
             0x03,
         )
-        .expect("wrong timeline backup");
-
+        .expect("");
         assert_eq!(
             plan.catchup_mode_with_basebackups(1_000, 1_000, &[usable.clone()]),
             ReplicaCatchupMode::WalOnly
@@ -451,21 +430,17 @@ mod tests {
             ReplicaCatchupMode::Reclone
         );
     }
-
     #[test]
     fn timeline_history_round_trips_and_tracks_forks() {
         let mut history = TimelineHistory::new(10);
         history
             .fork(TimelineId(2), TimelineId(1), 1_500, 20, "promote replica-a")
-            .expect("fork timeline");
-
+            .expect("");
         assert_eq!(history.current(), Some(TimelineId(2)));
         assert_eq!(history.ancestor_lsn(TimelineId(2)), Some(1_500));
-
-        let decoded = TimelineHistory::decode(&history.encode()).expect("decode timeline history");
+        let decoded = TimelineHistory::decode(&history.encode()).expect("");
         assert_eq!(decoded, history);
     }
-
     #[test]
     fn timeline_history_rejects_semantically_invalid_but_checksummed_payloads() {
         let mut empty = Vec::new();
@@ -478,7 +453,6 @@ mod tests {
             .expect_err("empty timeline history must be rejected")
             .to_string()
             .contains("initial entry"));
-
         let mut wrong_initial = Vec::new();
         wrong_initial.extend_from_slice(TIMELINE_HISTORY_MAGIC);
         put_u16(&mut wrong_initial, PRIMARY_REPLICA_ARTIFACT_VERSION);
@@ -495,7 +469,6 @@ mod tests {
             .expect_err("timeline history must start at timeline 1")
             .to_string()
             .contains("initial timeline"));
-
         let mut non_increasing = TimelineHistory::new(10).encode();
         non_increasing.truncate(non_increasing.len() - CHECKSUM_LEN);
         non_increasing[10..14].copy_from_slice(&2u32.to_le_bytes());
@@ -512,7 +485,6 @@ mod tests {
             .to_string()
             .contains("must be greater"));
     }
-
     #[test]
     fn timeline_history_writes_and_reads_from_disk() {
         let root = temp_root("timeline-history");
@@ -520,36 +492,27 @@ mod tests {
         let mut history = TimelineHistory::new(10);
         history
             .fork(TimelineId(2), TimelineId(1), 1_500, 20, "promote replica-a")
-            .expect("fork timeline");
-
+            .expect("");
         history
             .write_to_path(plan.timeline_history_path())
-            .expect("write timeline history");
+            .expect("");
         assert_eq!(
-            TimelineHistory::read_from_path(plan.timeline_history_path())
-                .expect("read timeline history"),
+            TimelineHistory::read_from_path(plan.timeline_history_path()).expect(""),
             history
         );
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn promotion_candidate_selects_most_applied_replica() {
         let acks = vec![
-            ReplicaAck::with_positions("replica-b", TimelineId(1), 500, 500, 500, 300)
-                .expect("ack"),
-            ReplicaAck::with_positions("replica-a", TimelineId(1), 700, 650, 650, 450)
-                .expect("ack"),
-            ReplicaAck::with_positions("replica-c", TimelineId(2), 900, 900, 900, 900)
-                .expect("ack"),
+            ReplicaAck::with_positions("replica-b", TimelineId(1), 500, 500, 500, 300).expect(""),
+            ReplicaAck::with_positions("replica-a", TimelineId(1), 700, 650, 650, 450).expect(""),
+            ReplicaAck::with_positions("replica-c", TimelineId(2), 900, 900, 900, 900).expect(""),
         ];
-
-        let candidate =
-            PromotionCandidate::select(TimelineId(1), &acks).expect("promotion candidate");
+        let candidate = PromotionCandidate::select(TimelineId(1), &acks).expect("");
         assert_eq!(candidate.replica_id, "replica-a");
         assert_eq!(candidate.applied_lsn, 450);
     }
-
     #[test]
     fn promotion_history_forks_from_candidate_apply_lsn() {
         let history = TimelineHistory::new(10);
@@ -560,36 +523,28 @@ mod tests {
             flushed_lsn: 650,
             applied_lsn: 450,
         };
-
         let promoted = history
             .promotion_history(&candidate, TimelineId(2), 20)
-            .expect("promotion history");
+            .expect("");
         assert_eq!(promoted.current(), Some(TimelineId(2)));
         assert_eq!(promoted.ancestor_lsn(TimelineId(2)), Some(450));
     }
-
     #[test]
     fn timeline_history_returns_descendant_chain_after_multiple_promotions() {
         let mut history = TimelineHistory::new(10);
         history
             .fork(TimelineId(2), TimelineId(1), 1_000, 20, "promote replica-a")
-            .expect("first promotion");
+            .expect("");
         history
             .fork(TimelineId(3), TimelineId(2), 1_500, 30, "promote replica-b")
-            .expect("second promotion");
-
-        let from_initial = history
-            .descendant_chain_from(TimelineId(1))
-            .expect("chain from initial timeline");
+            .expect("");
+        let from_initial = history.descendant_chain_from(TimelineId(1)).expect("");
         assert_eq!(from_initial.len(), 2);
         assert_eq!(from_initial[0].timeline, TimelineId(2));
         assert_eq!(from_initial[0].fork_lsn, 1_000);
         assert_eq!(from_initial[1].timeline, TimelineId(3));
         assert_eq!(from_initial[1].fork_lsn, 1_500);
-
-        let from_second = history
-            .descendant_chain_from(TimelineId(2))
-            .expect("chain from second timeline");
+        let from_second = history.descendant_chain_from(TimelineId(2)).expect("");
         assert_eq!(from_second.len(), 1);
         assert_eq!(from_second[0].timeline, TimelineId(3));
         assert_eq!(
@@ -598,14 +553,12 @@ mod tests {
         );
         assert_eq!(history.descendant_chain_from(TimelineId(99)), None);
     }
-
     #[test]
     fn rejoin_decision_handles_rewind_follow_and_reclone() {
         let mut history = TimelineHistory::new(10);
         history
             .fork(TimelineId(2), TimelineId(1), 1_000, 20, "promote replica-a")
-            .expect("fork timeline");
-
+            .expect("");
         assert_eq!(
             history.rejoin_decision(TimelineId(2), 1_200, 900),
             RejoinDecision::AlreadyCurrent
@@ -629,43 +582,37 @@ mod tests {
             RejoinDecision::Reclone
         );
     }
-
     #[test]
     fn rejoin_decision_targets_current_timeline_across_multiple_promotions() {
         let mut history = TimelineHistory::new(10);
         history
             .fork(TimelineId(2), TimelineId(1), 1_000, 20, "promote replica-a")
-            .expect("first promotion");
+            .expect("");
         history
             .fork(TimelineId(3), TimelineId(2), 1_500, 30, "promote replica-b")
-            .expect("second promotion");
-
+            .expect("");
         assert_eq!(
             history.rejoin_decision(TimelineId(1), 1_200, 900),
             RejoinDecision::Rewind {
                 target_timeline: TimelineId(3),
                 rewind_to_lsn: 1_000
-            },
-            "old timeline node rewinds at the first fork but rejoins the current timeline"
+            }
         );
         assert_eq!(
             history.rejoin_decision(TimelineId(1), 950, 900),
             RejoinDecision::FollowNewTimeline {
                 target_timeline: TimelineId(3),
                 start_lsn: 950
-            },
-            "node before the first fork follows WAL toward the current timeline"
+            }
         );
         assert_eq!(
             history.rejoin_decision(TimelineId(2), 1_600, 900),
             RejoinDecision::Rewind {
                 target_timeline: TimelineId(3),
                 rewind_to_lsn: 1_500
-            },
-            "intermediate timeline node uses the fork from its own timeline"
+            }
         );
     }
-
     #[test]
     fn basebackup_names_include_start_and_checkpoint_lsn() {
         let plan = PrimaryReplicaFilePlan::new("/var/lib/reddb", TimelineId(2));
@@ -678,41 +625,36 @@ mod tests {
             )
         );
     }
-
     #[test]
     fn wal_segment_round_trips_with_crc_chain() {
         let mut segment = PrimaryReplicaWalSegment::new(TimelineId(7), 3, 1_000);
         segment
             .push(PrimaryReplicaWalRecord::new(10, 1_000, b"first".to_vec()))
-            .expect("push first record");
+            .expect("");
         segment
             .push(PrimaryReplicaWalRecord::new(11, 1_005, b"second".to_vec()))
-            .expect("push second record");
-
-        let encoded = segment.encode().expect("encode segment");
-        let decoded = PrimaryReplicaWalSegment::decode(&encoded).expect("decode segment");
+            .expect("");
+        let encoded = segment.encode().expect("");
+        let decoded = PrimaryReplicaWalSegment::decode(&encoded).expect("");
         assert_eq!(decoded, segment);
-
         let mut corrupt = encoded;
         let last_payload_byte = corrupt.len() - CHECKSUM_LEN - 1;
         corrupt[last_payload_byte] ^= 0x01;
         let err =
             PrimaryReplicaWalSegment::decode(&corrupt).expect_err("checksum catches corruption");
-        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert!(err.to_string().contains("checksum mismatch"));
     }
-
     #[test]
     fn wal_segment_rejects_non_monotonic_sequence() {
         let mut segment = PrimaryReplicaWalSegment::new(TimelineId::initial(), 0, 0);
         segment
             .push(PrimaryReplicaWalRecord::new(1, 0, b"a".to_vec()))
-            .expect("push first record");
+            .expect("");
         let err = segment
             .push(PrimaryReplicaWalRecord::new(3, 1, b"b".to_vec()))
             .expect_err("sequence gap rejected");
-        assert!(err.to_string().contains("does not follow"), "{err}");
+        assert!(err.to_string().contains("does not follow"));
     }
-
     #[test]
     fn wal_segment_writes_and_reads_from_disk() {
         let root = temp_root("primary-wal");
@@ -721,18 +663,15 @@ mod tests {
         let mut segment = PrimaryReplicaWalSegment::new(TimelineId(5), 0, 0);
         segment
             .push(PrimaryReplicaWalRecord::new(1, 0, b"commit".to_vec()))
-            .expect("push wal record");
-
+            .expect("");
         let path = plan.wal_segment_path(0);
-        segment.write_to_path(&path).expect("write wal segment");
-
+        segment.write_to_path(&path).expect("");
         assert_eq!(
-            PrimaryReplicaWalSegment::read_from_path(&path).expect("read wal segment"),
+            PrimaryReplicaWalSegment::read_from_path(&path).expect(""),
             segment
         );
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn wal_segment_accepts_logical_lsn_sequence_independent_of_payload_size() {
         let mut segment = PrimaryReplicaWalSegment::new(TimelineId::initial(), 0, 0);
@@ -742,18 +681,16 @@ mod tests {
                 1,
                 b"payload-larger-than-one".to_vec(),
             ))
-            .expect("push first logical lsn");
+            .expect("");
         segment
             .push(PrimaryReplicaWalRecord::new(1, 2, b"next".to_vec()))
-            .expect("push next logical lsn");
-
+            .expect("");
         assert_eq!(segment.end_lsn, 3);
         assert_eq!(segment.records.len(), 2);
     }
-
     #[test]
     fn wal_batch_preserves_bytes_across_segments_and_retries() {
-        let root = tempfile::tempdir().expect("fixture");
+        let root = tempfile::tempdir().expect("");
         let batch = PrimaryReplicaFilePlan::new(root.path().join("batch"), TimelineId(1));
         let single = PrimaryReplicaFilePlan::new(root.path().join("single"), TimelineId(1));
         let boundary = batch.wal_segment_end_lsn(0);
@@ -761,17 +698,11 @@ mod tests {
             .map(|lsn| (lsn, b"value".as_slice()))
             .collect();
         for &(lsn, payload) in &rows {
-            single
-                .append_wal_record(lsn, payload)
-                .expect("single append");
+            single.append_wal_record(lsn, payload).expect("");
         }
-        batch
-            .append_wal_records(&rows[..2])
-            .expect("durable prefix");
-        batch
-            .append_wal_records(&rows)
-            .expect("retry and cross boundary");
-        batch.append_wal_records(&rows).expect("idempotent repeat");
+        batch.append_wal_records(&rows[..2]).expect("");
+        batch.append_wal_records(&rows).expect("");
+        batch.append_wal_records(&rows).expect("");
         let conflicting = [
             (boundary + 9, b"new".as_slice()),
             (boundary, b"conflict".as_slice()),
@@ -779,50 +710,38 @@ mod tests {
         assert!(batch.append_wal_records(&conflicting).is_err());
         for lsn in [boundary - 1, boundary] {
             assert_eq!(
-                fs::read(batch.wal_segment_path(lsn)).expect("batched bytes"),
-                fs::read(single.wal_segment_path(lsn)).expect("reference bytes")
+                fs::read(batch.wal_segment_path(lsn)).expect(""),
+                fs::read(single.wal_segment_path(lsn)).expect("")
             );
         }
     }
-
     #[test]
     fn file_plan_appends_logical_wal_records_to_existing_segment() {
         let root = temp_root("primary-wal-append");
         let plan =
             PrimaryReplicaFilePlan::new(&root, TimelineId(1)).with_segment_bytes(1024 * 1024);
-
         let path = plan
             .append_wal_record(1, b"payload-larger-than-one")
-            .expect("append first record");
-        assert_eq!(
-            path,
-            plan.wal_segment_path(1),
-            "append returns the segment path"
-        );
-        plan.append_wal_record(2, b"next")
-            .expect("append second record");
+            .expect("");
+        assert_eq!(path, plan.wal_segment_path(1));
+        plan.append_wal_record(2, b"next").expect("");
         plan.append_wal_record(1, b"payload-larger-than-one")
-            .expect("replaying the same record is idempotent");
-
+            .expect("");
         let conflict = plan
             .append_wal_record(1, b"conflicting-payload")
             .expect_err("the same lsn cannot name different payloads");
         assert!(conflict
             .to_string()
             .contains("already exists with a different payload"));
-
-        let segment = PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(1))
-            .expect("read appended wal segment");
+        let segment = PrimaryReplicaWalSegment::read_from_path(plan.wal_segment_path(1)).expect("");
         assert_eq!(segment.timeline, TimelineId(1));
         assert_eq!(segment.records.len(), 2);
         assert_eq!(segment.records[0].sequence, 0);
         assert_eq!(segment.records[0].lsn, 1);
         assert_eq!(segment.records[1].sequence, 1);
         assert_eq!(segment.records[1].lsn, 2);
-
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn wal_retention_prunes_segments_below_slot_floor_and_keeps_min_segments() {
         let root = temp_root("primary-wal-retention");
@@ -835,7 +754,7 @@ mod tests {
             });
         for index in 0..5 {
             let path = plan.wal_segment_path(index * plan.segment_bytes);
-            write_bytes_atomically(&path, &[index as u8]).expect("write fake redwal");
+            write_bytes_atomically(&path, &[index as u8]).expect("");
         }
         let mut catalog = ReplicationSlotCatalog::new(TimelineId(1));
         let mut slot = ReplicationSlot::new("replica-a", TimelineId(1), 0);
@@ -848,41 +767,28 @@ mod tests {
                 3 * plan.segment_bytes,
                 3 * plan.segment_bytes,
             )
-            .expect("ack"),
+            .expect(""),
         )
-        .expect("update slot");
-        catalog.upsert(slot).expect("upsert slot");
-
+        .expect("");
+        catalog.upsert(slot).expect("");
         let current_lsn = 5 * plan.segment_bytes;
-        let retention = plan
-            .plan_wal_retention(&catalog, current_lsn)
-            .expect("plan retention");
+        let retention = plan.plan_wal_retention(&catalog, current_lsn).expect("");
         assert_eq!(retention.oldest_required_lsn, Some(3 * plan.segment_bytes));
         assert_eq!(retention.retained_bytes_before_prune, 5);
         assert_eq!(retention.retained_bytes_after_prune, 2);
         assert_eq!(retention.removable_segments.len(), 3);
-
-        let pruned = plan
-            .prune_wal_segments(&catalog, current_lsn)
-            .expect("prune wal");
+        let pruned = plan.prune_wal_segments(&catalog, current_lsn).expect("");
         assert_eq!(pruned.removed_segments, retention.removable_segments);
         assert_eq!(pruned.retained_bytes_before_prune, 5);
         assert_eq!(pruned.retained_bytes_after_prune, 2);
         for index in 0..3 {
-            assert!(
-                !plan.wal_segment_path(index * plan.segment_bytes).exists(),
-                "segment {index} should be pruned"
-            );
+            assert!(!plan.wal_segment_path(index * plan.segment_bytes).exists());
         }
         for index in 3..5 {
-            assert!(
-                plan.wal_segment_path(index * plan.segment_bytes).exists(),
-                "segment {index} should be retained"
-            );
+            assert!(plan.wal_segment_path(index * plan.segment_bytes).exists());
         }
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn wal_retention_keeps_segments_needed_by_slowest_replica() {
         let root = temp_root("primary-wal-retention-slow");
@@ -895,7 +801,7 @@ mod tests {
             });
         for index in 0..4 {
             let path = plan.wal_segment_path(index * plan.segment_bytes);
-            write_bytes_atomically(&path, &[index as u8]).expect("write fake redwal");
+            write_bytes_atomically(&path, &[index as u8]).expect("");
         }
         let mut catalog = ReplicationSlotCatalog::new(TimelineId(1));
         let mut fast = ReplicationSlot::new("fast", TimelineId(1), 0);
@@ -908,9 +814,9 @@ mod tests {
                 4 * plan.segment_bytes,
                 4 * plan.segment_bytes,
             )
-            .expect("fast ack"),
+            .expect(""),
         )
-        .expect("update fast");
+        .expect("");
         let mut slow = ReplicationSlot::new("slow", TimelineId(1), 0);
         slow.update_ack(
             &ReplicaAck::with_positions(
@@ -921,23 +827,20 @@ mod tests {
                 plan.segment_bytes,
                 plan.segment_bytes,
             )
-            .expect("slow ack"),
+            .expect(""),
         )
-        .expect("update slow");
-        catalog.upsert(fast).expect("upsert fast");
-        catalog.upsert(slow).expect("upsert slow");
-
+        .expect("");
+        catalog.upsert(fast).expect("");
+        catalog.upsert(slow).expect("");
         let retention = plan
             .plan_wal_retention(&catalog, 4 * plan.segment_bytes)
-            .expect("plan retention");
+            .expect("");
         assert_eq!(retention.oldest_required_lsn, Some(plan.segment_bytes));
         assert_eq!(retention.retained_bytes_before_prune, 4);
         assert_eq!(retention.retained_bytes_after_prune, 3);
         assert_eq!(retention.removable_segments, vec![plan.wal_segment_path(0)]);
-
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn wal_retention_max_bytes_prunes_slot_released_segments_inside_min_window() {
         let root = temp_root("primary-wal-retention-max-bytes");
@@ -950,7 +853,7 @@ mod tests {
             });
         for index in 0..5 {
             let path = plan.wal_segment_path(index * plan.segment_bytes);
-            write_bytes_atomically(&path, &[index as u8]).expect("write fake redwal");
+            write_bytes_atomically(&path, &[index as u8]).expect("");
         }
         let mut catalog = ReplicationSlotCatalog::new(TimelineId(1));
         let mut slot = ReplicationSlot::new("replica-a", TimelineId(1), 0);
@@ -963,14 +866,13 @@ mod tests {
                 5 * plan.segment_bytes,
                 5 * plan.segment_bytes,
             )
-            .expect("ack"),
+            .expect(""),
         )
-        .expect("update slot");
-        catalog.upsert(slot).expect("upsert slot");
-
+        .expect("");
+        catalog.upsert(slot).expect("");
         let retention = plan
             .plan_wal_retention(&catalog, 5 * plan.segment_bytes)
-            .expect("plan retention");
+            .expect("");
         assert_eq!(retention.oldest_required_lsn, Some(5 * plan.segment_bytes));
         assert_eq!(retention.retained_bytes_before_prune, 5);
         assert_eq!(retention.retained_bytes_after_prune, 3);
@@ -981,30 +883,25 @@ mod tests {
                 plan.wal_segment_path(plan.segment_bytes)
             ]
         );
-
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn basebackup_manifest_round_trips_with_checksum() {
         let backup = BaseBackupPlan::new(TimelineId(9), 100, 200);
         let manifest =
             PrimaryReplicaBaseBackupManifest::new(backup, "snapshot.rdb", 4096, 0x1122_3344)
-                .expect("manifest");
-
+                .expect("");
         let encoded = manifest.encode();
         assert_eq!(
-            PrimaryReplicaBaseBackupManifest::decode(&encoded).expect("decode manifest"),
+            PrimaryReplicaBaseBackupManifest::decode(&encoded).expect(""),
             manifest
         );
-
         let mut corrupt = encoded;
         corrupt[16] ^= 0x01;
         let err = PrimaryReplicaBaseBackupManifest::decode(&corrupt)
             .expect_err("checksum catches corruption");
-        assert!(err.to_string().contains("checksum mismatch"), "{err}");
+        assert!(err.to_string().contains("checksum mismatch"));
     }
-
     #[test]
     fn basebackup_manifest_writes_and_reads_from_disk() {
         let root = temp_root("primary-basebackup");
@@ -1012,17 +909,15 @@ mod tests {
         let backup = BaseBackupPlan::new(TimelineId(4), 10, 50);
         let manifest =
             PrimaryReplicaBaseBackupManifest::new(backup, "snapshot.rdb", 8192, 0xCAFE_BABE)
-                .expect("manifest");
-
+                .expect("");
         let path = plan.basebackup_path(&backup);
-        manifest.write_to_path(&path).expect("write manifest");
+        manifest.write_to_path(&path).expect("");
         assert_eq!(
-            PrimaryReplicaBaseBackupManifest::read_from_path(&path).expect("read manifest"),
+            PrimaryReplicaBaseBackupManifest::read_from_path(&path).expect(""),
             manifest
         );
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn basebackup_manifest_ignores_leftover_tmp_file_after_crash() {
         let root = temp_root("primary-basebackup-crash-tmp");
@@ -1030,23 +925,20 @@ mod tests {
         let backup = BaseBackupPlan::new(TimelineId(4), 10, 50);
         let manifest =
             PrimaryReplicaBaseBackupManifest::new(backup, "snapshot.rdb", 8192, 0xCAFE_BABE)
-                .expect("manifest");
+                .expect("");
         let path = plan.basebackup_path(&backup);
-
-        manifest.write_to_path(&path).expect("write manifest");
+        manifest.write_to_path(&path).expect("");
         std::fs::write(
             crate::layout::atomic_temp_path(&path),
             b"torn-basebackup-manifest",
         )
-        .expect("write leftover tmp");
-
+        .expect("");
         assert_eq!(
-            PrimaryReplicaBaseBackupManifest::read_from_path(&path).expect("read manifest"),
+            PrimaryReplicaBaseBackupManifest::read_from_path(&path).expect(""),
             manifest
         );
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn basebackup_list_reads_manifests_sorted_by_checkpoint_lsn() {
         let root = temp_root("primary-basebackup-list");
@@ -1059,13 +951,12 @@ mod tests {
                 128,
                 checkpoint as u32,
             )
-            .expect("manifest");
+            .expect("");
             manifest
                 .write_to_path(plan.basebackup_path(&backup))
-                .expect("write manifest");
+                .expect("");
         }
-
-        let manifests = plan.list_basebackups().expect("list basebackups");
+        let manifests = plan.list_basebackups().expect("");
         assert_eq!(
             manifests
                 .iter()
@@ -1073,20 +964,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![50, 90]
         );
-
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn basebackup_writes_chunked_snapshot_parts_and_validates_them() {
         let root = temp_root("primary-basebackup-chunked");
         let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(4));
         let backup = BaseBackupPlan::new(TimelineId(4), 10, 50);
         let snapshot = b"abcdefghijklmnopqrstuvwxyz";
-
         let manifest = plan
             .write_basebackup_snapshot_parts(backup, snapshot, 8)
-            .expect("write chunked snapshot");
+            .expect("");
         assert_eq!(manifest.snapshot_bytes, snapshot.len() as u64);
         assert_eq!(manifest.chunks.len(), 4);
         assert_eq!(manifest.chunks[0].snapshot_offset, 0);
@@ -1095,24 +983,21 @@ mod tests {
         assert_eq!(manifest.chunks[3].snapshot_offset, 24);
         manifest
             .verify_snapshot_parts(plan.basebackup_dir())
-            .expect("verify parts");
+            .expect("");
         assert_eq!(
             manifest
                 .read_snapshot_parts(plan.basebackup_dir())
-                .expect("read snapshot parts"),
+                .expect(""),
             snapshot
         );
-
         let path = plan.basebackup_path(&backup);
-        manifest.write_to_path(&path).expect("write manifest");
+        manifest.write_to_path(&path).expect("");
         assert_eq!(
-            PrimaryReplicaBaseBackupManifest::read_from_path(&path).expect("read manifest"),
+            PrimaryReplicaBaseBackupManifest::read_from_path(&path).expect(""),
             manifest
         );
-
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn basebackup_chunk_validation_catches_corrupt_part() {
         let root = temp_root("primary-basebackup-corrupt-chunk");
@@ -1120,24 +1005,20 @@ mod tests {
         let backup = BaseBackupPlan::new(TimelineId(4), 10, 50);
         let mut manifest = plan
             .write_basebackup_snapshot_parts(backup, b"chunk-one-chunk-two", 9)
-            .expect("write chunked snapshot");
-
+            .expect("");
         let corrupt_path = plan
             .basebackup_dir()
             .join(&manifest.chunks[1].relative_path);
-        std::fs::write(&corrupt_path, b"corrupt!!").expect("overwrite chunk");
+        std::fs::write(&corrupt_path, b"corrupt!!").expect("");
         let err = manifest
             .verify_snapshot_parts(plan.basebackup_dir())
             .expect_err("corrupt chunk rejected");
-        assert!(err.to_string().contains("checksum mismatch"), "{err}");
-
+        assert!(err.to_string().contains("checksum mismatch"));
         manifest.chunks[1].relative_path = PathBuf::from("../escape.redchunk");
         let err = manifest.validate().expect_err("path escape rejected");
-        assert!(err.to_string().contains("parent components"), "{err}");
-
+        assert!(err.to_string().contains("parent components"));
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn basebackup_staged_chunk_parts_recover_and_prune_corruption() {
         let root = temp_root("primary-basebackup-stage-chunk");
@@ -1172,36 +1053,28 @@ mod tests {
                 ),
             ],
         )
-        .expect("manifest");
-
+        .expect("");
         manifest
             .stage_chunk_part(plan.basebackup_dir(), 0, b"chunk-one")
-            .expect("stage chunk 0");
+            .expect("");
         manifest
             .stage_chunk_part(plan.basebackup_dir(), 1, b"-chunk-tw")
-            .expect("stage chunk 1");
-
+            .expect("");
         let recovered = manifest
             .recover_staged_chunk_parts(plan.basebackup_dir())
-            .expect("recover staged chunks");
+            .expect("");
         assert_eq!(recovered.into_iter().collect::<Vec<_>>(), vec![0, 1]);
-
         let corrupt_path = plan
             .basebackup_dir()
             .join(&manifest.chunks[1].relative_path);
-        std::fs::write(&corrupt_path, b"corrupt!!").expect("overwrite chunk");
+        std::fs::write(&corrupt_path, b"corrupt!!").expect("");
         let recovered = manifest
             .recover_staged_chunk_parts(plan.basebackup_dir())
-            .expect("recover after corruption");
+            .expect("");
         assert_eq!(recovered.into_iter().collect::<Vec<_>>(), vec![0]);
-        assert!(
-            !corrupt_path.exists(),
-            "corrupt staged basebackup chunk should be pruned"
-        );
-
+        assert!(!corrupt_path.exists());
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn basebackup_manifest_rejects_incomplete_snapshot_parts() {
         let root = temp_root("primary-basebackup-incomplete");
@@ -1209,37 +1082,29 @@ mod tests {
         let backup = BaseBackupPlan::new(TimelineId(4), 10, 50);
         let manifest = plan
             .write_basebackup_snapshot_parts(backup, b"chunk-one-chunk-two", 9)
-            .expect("write chunked snapshot");
-
+            .expect("");
         let missing_path = plan
             .basebackup_dir()
             .join(&manifest.chunks[1].relative_path);
-        std::fs::remove_file(&missing_path).expect("remove chunk");
+        std::fs::remove_file(&missing_path).expect("");
         let err = manifest
             .verify_snapshot_parts(plan.basebackup_dir())
             .expect_err("missing chunk rejected");
-        assert!(
-            matches!(&err, RdbFileError::Io(io) if io.kind() == std::io::ErrorKind::NotFound),
-            "{err}"
-        );
-
+        assert!(matches!(&err, RdbFileError::Io(io) if io.kind() == std::io::ErrorKind::NotFound));
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn replication_durability_requires_selected_ack_stage() {
         let acks = vec![
-            ReplicaAck::with_positions("r1", TimelineId(1), 120, 120, 120, 90).expect("ack"),
-            ReplicaAck::with_positions("r2", TimelineId(1), 120, 120, 80, 80).expect("ack"),
+            ReplicaAck::with_positions("r1", TimelineId(1), 120, 120, 120, 90).expect(""),
+            ReplicaAck::with_positions("r2", TimelineId(1), 120, 120, 80, 80).expect(""),
         ];
-
         assert!(ReplicationDurability::Async.is_satisfied(100, &[]));
         assert!(ReplicationDurability::RemoteWrite { quorum: 2 }.is_satisfied(100, &acks));
         assert!(!ReplicationDurability::RemoteFlush { quorum: 2 }.is_satisfied(100, &acks));
         assert!(!ReplicationDurability::RemoteApply { quorum: 1 }.is_satisfied(100, &acks));
         assert!(ReplicationDurability::RemoteApply { quorum: 1 }.is_satisfied(80, &acks));
     }
-
     #[test]
     fn replication_slot_catalog_round_trips_and_tracks_retention_floor() {
         let mut catalog = ReplicationSlotCatalog::new(TimelineId(1));
@@ -1247,26 +1112,22 @@ mod tests {
         slot_a
             .update_ack(
                 &ReplicaAck::with_positions("replica-a", TimelineId(1), 500, 500, 400, 300)
-                    .expect("ack"),
+                    .expect(""),
             )
-            .expect("update slot");
+            .expect("");
         let mut slot_b = ReplicationSlot::new("replica-b", TimelineId(1), 0);
         slot_b
             .update_ack(
                 &ReplicaAck::with_positions("replica-b", TimelineId(1), 500, 500, 250, 250)
-                    .expect("ack"),
+                    .expect(""),
             )
-            .expect("update slot");
-
-        catalog.upsert(slot_a).expect("upsert slot a");
-        catalog.upsert(slot_b).expect("upsert slot b");
-
+            .expect("");
+        catalog.upsert(slot_a).expect("");
+        catalog.upsert(slot_b).expect("");
         assert_eq!(catalog.retention_floor_lsn(), Some(250));
-        let decoded = ReplicationSlotCatalog::decode(&catalog.encode().expect("encode catalog"))
-            .expect("decode catalog");
+        let decoded = ReplicationSlotCatalog::decode(&catalog.encode().expect("")).expect("");
         assert_eq!(decoded, catalog);
     }
-
     #[test]
     fn replication_slot_catalog_writes_and_reads_from_disk() {
         let root = temp_root("primary-slots");
@@ -1274,19 +1135,14 @@ mod tests {
         let mut catalog = ReplicationSlotCatalog::new(TimelineId(8));
         catalog
             .upsert(ReplicationSlot::new("replica-a", TimelineId(8), 100))
-            .expect("upsert slot");
-
-        catalog
-            .write_to_path(plan.slots_path())
-            .expect("write catalog");
-
+            .expect("");
+        catalog.write_to_path(plan.slots_path()).expect("");
         assert_eq!(
-            ReplicationSlotCatalog::read_from_path(plan.slots_path()).expect("read catalog"),
+            ReplicationSlotCatalog::read_from_path(plan.slots_path()).expect(""),
             catalog
         );
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn replication_slot_catalog_reads_and_writes_legacy_json_store() {
         let root = temp_root("primary-slots-legacy-json");
@@ -1297,20 +1153,13 @@ mod tests {
         slot.confirmed_flush_lsn = 10;
         slot.confirmed_apply_lsn = 10;
         slot.last_seen_at_unix_ms = 1234;
-        catalog.upsert(slot).expect("upsert slot");
-
-        catalog
-            .write_legacy_json_to_path(&path)
-            .expect("write legacy json");
-
-        let decoded =
-            ReplicationSlotCatalog::read_legacy_json_from_path(&path, 9999).expect("read legacy");
+        catalog.upsert(slot).expect("");
+        catalog.write_legacy_json_to_path(&path).expect("");
+        let decoded = ReplicationSlotCatalog::read_legacy_json_from_path(&path, 9999).expect("");
         assert_eq!(decoded, catalog);
         assert!(!crate::layout::legacy_logical_slots_temp_path(&path).exists());
-
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn replication_slot_catalog_ignores_leftover_tmp_file_after_crash() {
         let root = temp_root("primary-slots-crash");
@@ -1318,49 +1167,37 @@ mod tests {
         let mut catalog = ReplicationSlotCatalog::new(TimelineId(8));
         catalog
             .upsert(ReplicationSlot::new("replica-a", TimelineId(8), 100))
-            .expect("upsert slot");
-        catalog
-            .write_to_path(plan.slots_path())
-            .expect("write catalog");
-
-        std::fs::write(crate::layout::atomic_temp_path(&plan.slots_path()), b"torn")
-            .expect("write leftover tmp");
+            .expect("");
+        catalog.write_to_path(plan.slots_path()).expect("");
+        std::fs::write(crate::layout::atomic_temp_path(&plan.slots_path()), b"torn").expect("");
         assert_eq!(
-            ReplicationSlotCatalog::read_from_path(plan.slots_path()).expect("read catalog"),
+            ReplicationSlotCatalog::read_from_path(plan.slots_path()).expect(""),
             catalog
         );
-
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn relay_log_manifest_round_trips_and_builds_ack() {
         let mut manifest = ReplicaRelayLogManifest::new("replica-a", TimelineId(2));
         manifest
             .push_segment(
-                RelayLogSegmentRef::new("00000000000000000000.redwal", 0, 100, 0xAA)
-                    .expect("segment"),
+                RelayLogSegmentRef::new("00000000000000000000.redwal", 0, 100, 0xAA).expect(""),
             )
-            .expect("push segment");
+            .expect("");
         manifest
             .push_segment(
-                RelayLogSegmentRef::new("00000000000000000001.redwal", 100, 180, 0xBB)
-                    .expect("segment"),
+                RelayLogSegmentRef::new("00000000000000000001.redwal", 100, 180, 0xBB).expect(""),
             )
-            .expect("push segment");
-        manifest.mark_applied(120).expect("mark applied");
-
-        let ack = manifest.ack().expect("ack");
+            .expect("");
+        manifest.mark_applied(120).expect("");
+        let ack = manifest.ack().expect("");
         assert_eq!(ack.received_lsn, 180);
         assert_eq!(ack.written_lsn, 180);
         assert_eq!(ack.flushed_lsn, 180);
         assert_eq!(ack.applied_lsn, 120);
-
-        let decoded = ReplicaRelayLogManifest::decode(&manifest.encode().expect("encode manifest"))
-            .expect("decode manifest");
+        let decoded = ReplicaRelayLogManifest::decode(&manifest.encode().expect("")).expect("");
         assert_eq!(decoded, manifest);
     }
-
     #[test]
     fn relay_log_segment_round_trips_and_checksums_payloads() {
         let segment = ReplicaRelayLogSegment::from_records(
@@ -1370,19 +1207,15 @@ mod tests {
                 ReplicaRelayLogRecord::new(11, b"eleven".to_vec()),
             ],
         )
-        .expect("relay segment");
-
+        .expect("");
         assert_eq!(segment.start_lsn, 10);
         assert_eq!(segment.end_lsn, 11);
-        let checksum = segment.checksum().expect("checksum");
+        let checksum = segment.checksum().expect("");
         assert_ne!(checksum, 0);
-
-        let decoded = ReplicaRelayLogSegment::decode(&segment.encode().expect("encode segment"))
-            .expect("decode segment");
+        let decoded = ReplicaRelayLogSegment::decode(&segment.encode().expect("")).expect("");
         assert_eq!(decoded, segment);
-        assert_eq!(decoded.checksum().expect("decoded checksum"), checksum);
+        assert_eq!(decoded.checksum().expect(""), checksum);
     }
-
     #[test]
     fn relay_manifest_validates_referenced_segments() {
         let root = temp_root("primary-relay-validate-segments");
@@ -1393,11 +1226,10 @@ mod tests {
             TimelineId(6),
             vec![ReplicaRelayLogRecord::new(10, b"ten".to_vec())],
         )
-        .expect("relay segment");
+        .expect("");
         segment
             .write_to_path(relay_dir.join(&relative_path))
-            .expect("write segment");
-
+            .expect("");
         let mut manifest = ReplicaRelayLogManifest::new("replica-a", TimelineId(6));
         manifest
             .push_segment(
@@ -1405,27 +1237,20 @@ mod tests {
                     relative_path,
                     segment.start_lsn,
                     segment.end_lsn,
-                    segment.checksum().expect("checksum"),
+                    segment.checksum().expect(""),
                 )
-                .expect("segment ref"),
+                .expect(""),
             )
-            .expect("push segment");
-        manifest
-            .validate_segments(&relay_dir)
-            .expect("validate segments");
-
+            .expect("");
+        manifest.validate_segments(&relay_dir).expect("");
         std::fs::write(
             relay_dir.join(&manifest.segments[0].relative_path),
             b"corrupt",
         )
-        .expect("corrupt segment");
-        assert!(
-            manifest.validate_segments(&relay_dir).is_err(),
-            "corrupt relay segment must fail validation"
-        );
+        .expect("");
+        assert!(manifest.validate_segments(&relay_dir).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn relay_log_manifest_writes_and_reads_from_disk() {
         let root = temp_root("primary-relay");
@@ -1433,69 +1258,61 @@ mod tests {
         let mut manifest = ReplicaRelayLogManifest::new("replica-a", TimelineId(6));
         manifest
             .push_segment(
-                RelayLogSegmentRef::new("00000000000000000000.redwal", 0, 32, 0xCC)
-                    .expect("segment"),
+                RelayLogSegmentRef::new("00000000000000000000.redwal", 0, 32, 0xCC).expect(""),
             )
-            .expect("push segment");
-
+            .expect("");
         manifest
             .write_to_path(plan.relay_manifest_path("replica-a"))
-            .expect("write relay manifest");
+            .expect("");
         assert_eq!(
             ReplicaRelayLogManifest::read_from_path(plan.relay_manifest_path("replica-a"))
-                .expect("read relay manifest"),
+                .expect(""),
             manifest
         );
         let _ = std::fs::remove_dir_all(root);
     }
-
     #[test]
     fn relay_and_timeline_manifests_ignore_leftover_tmp_files_after_crash() {
         let root = temp_root("primary-relay-timeline-crash");
         let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(6));
-
         let mut relay = ReplicaRelayLogManifest::new("replica-a", TimelineId(6));
         relay
             .push_segment(
-                RelayLogSegmentRef::new("00000000000000000000.redwal", 0, 32, 0xCC)
-                    .expect("segment"),
+                RelayLogSegmentRef::new("00000000000000000000.redwal", 0, 32, 0xCC).expect(""),
             )
-            .expect("push");
-        relay.mark_applied(32).expect("mark applied");
+            .expect("");
+        relay.mark_applied(32).expect("");
         relay
             .write_to_path(plan.relay_manifest_path("replica-a"))
-            .expect("write relay");
+            .expect("");
         std::fs::write(
             crate::layout::atomic_temp_path(&plan.relay_manifest_path("replica-a")),
             b"torn-relay",
         )
-        .expect("write relay tmp");
+        .expect("");
         assert_eq!(
             ReplicaRelayLogManifest::read_from_path(plan.relay_manifest_path("replica-a"))
-                .expect("read relay"),
+                .expect(""),
             relay
         );
-
         let mut timeline = TimelineHistory::new(10);
         timeline
             .fork(TimelineId(2), TimelineId::initial(), 42, 11, "promote")
-            .expect("fork timeline");
+            .expect("");
         timeline
             .write_to_path(plan.timeline_history_path())
-            .expect("write timeline");
+            .expect("");
         std::fs::write(
             crate::layout::atomic_temp_path(&plan.timeline_history_path()),
             b"torn-timeline",
         )
-        .expect("write timeline tmp");
+        .expect("");
         assert_eq!(
-            TimelineHistory::read_from_path(plan.timeline_history_path()).expect("read timeline"),
+            TimelineHistory::read_from_path(plan.timeline_history_path()).expect(""),
             timeline
         );
-
         let _ = std::fs::remove_dir_all(root);
     }
-
     fn temp_root(label: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "reddb-file-{label}-{}-{}",

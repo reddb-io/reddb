@@ -61,11 +61,9 @@ impl BackupScheduler {
             first_look: FIRST_LOOK,
         }
     }
-
     fn schedule(&self) -> MutexGuard<'_, Schedule> {
         self.schedule.0.lock().unwrap_or_else(|e| e.into_inner())
     }
-
     pub(crate) fn start<N, F>(&self, newest_age: N, backup: F)
     where
         N: Fn() -> Option<Duration> + Send + 'static,
@@ -80,7 +78,6 @@ impl BackupScheduler {
             }
             schedule.thread = true;
         }
-
         let schedule = Arc::clone(&self.schedule);
         let last_backup = Arc::clone(&self.last_backup);
         let total_backups = Arc::clone(&self.total_backups);
@@ -88,7 +85,6 @@ impl BackupScheduler {
         let history = Arc::clone(&self.history);
         let max_history = self.max_history;
         let first_look = self.first_look;
-
         let started = std::thread::Builder::new()
             .name("reddb-backup-scheduler".into())
             .stack_size(crate::utils::BACKGROUND_THREAD_STACK_BYTES)
@@ -135,17 +131,14 @@ impl BackupScheduler {
             schedule.thread = false;
         }
     }
-
     pub fn stop(&self) {
         self.schedule().running = false;
         self.schedule.1.notify_all();
     }
-
     pub fn set_interval(&self, secs: u64) {
         self.schedule().interval = Duration::from_secs(secs.max(1));
         self.schedule.1.notify_all();
     }
-
     pub fn record_backup(&self, result: BackupResult) {
         *self.last_backup.write().unwrap_or_else(|e| e.into_inner()) = Some(result.clone());
         *self
@@ -158,7 +151,6 @@ impl BackupScheduler {
             hist.remove(0);
         }
     }
-
     pub fn status(&self) -> BackupStatus {
         let (running, interval_secs) = {
             let schedule = self.schedule();
@@ -184,7 +176,6 @@ impl BackupScheduler {
                 .clone(),
         }
     }
-
     pub fn is_running(&self) -> bool {
         self.schedule().running
     }
@@ -259,9 +250,7 @@ fn report(result: &ScheduledBackup, reported: &mut Option<String>) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
     const HOUR: Duration = Duration::from_secs(3600);
-
     fn done() -> ScheduledBackup {
         let result = BackupResult {
             snapshot_id: 1,
@@ -272,7 +261,6 @@ mod tests {
         };
         Ok((result, None))
     }
-
     fn backups_after_start(newest_age: Option<Duration>) -> usize {
         let mut scheduler = BackupScheduler::new(HOUR.as_secs());
         scheduler.first_look = Duration::from_millis(10);
@@ -289,20 +277,16 @@ mod tests {
                 Some(done())
             },
         );
-        looked
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the scheduler looks for the newest backup");
+        looked.recv_timeout(Duration::from_secs(30)).expect("");
         std::thread::sleep(Duration::from_millis(300));
         made.load(Ordering::SeqCst)
     }
-
     #[test]
     fn the_first_backup_is_due_one_interval_after_the_newest_one() {
-        assert_eq!(backups_after_start(None), 1, "there is no backup");
-        assert_eq!(backups_after_start(Some(2 * HOUR)), 1, "the newest is old");
-        assert_eq!(backups_after_start(Some(HOUR / 2)), 0, "it is new enough");
+        assert_eq!(backups_after_start(None), 1);
+        assert_eq!(backups_after_start(Some(2 * HOUR)), 1);
+        assert_eq!(backups_after_start(Some(HOUR / 2)), 0);
     }
-
     #[test]
     fn a_shorter_interval_and_a_stop_work_at_once() {
         let mut scheduler = BackupScheduler::new(HOUR.as_secs());
@@ -317,9 +301,7 @@ mod tests {
         );
         assert!(backups.recv_timeout(Duration::from_millis(300)).is_err());
         scheduler.set_interval(1);
-        backups
-            .recv_timeout(Duration::from_secs(30))
-            .expect("the new interval counts at once");
+        backups.recv_timeout(Duration::from_secs(30)).expect("");
         scheduler.stop();
         assert!(!scheduler.is_running());
         while backups.recv_timeout(Duration::from_secs(30)).is_ok() {}
@@ -328,7 +310,6 @@ mod tests {
             Err(std::sync::mpsc::TryRecvError::Disconnected)
         ));
     }
-
     #[test]
     fn the_same_problem_is_reported_once() {
         let mut reported = None;

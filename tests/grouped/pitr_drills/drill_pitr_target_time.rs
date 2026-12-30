@@ -65,30 +65,15 @@ fn restore_to_target_time_skips_records_after_t() {
     }
     let m1 = archive_change_records(&LocalBackend, &wal_prefix, &all_records[..5], prev.clone())
         .unwrap()
-        .expect("seg1");
+        .expect("");
     prev = m1.sha256;
     let _m2 = archive_change_records(&LocalBackend, &wal_prefix, &all_records[5..], prev)
         .unwrap()
-        .expect("seg2");
-
+        .expect("");
     let target_time = 600u64;
-
     let recovery = PointInTimeRecovery::new(Arc::new(LocalBackend), snapshot_prefix, wal_prefix);
-    let result = recovery
-        .restore_to(target_time, &restore_path)
-        .expect("restore");
-    assert_eq!(
-        result.records_applied, 5,
-        "only records with timestamp <= {target_time} must apply"
-    );
-    assert_eq!(
-        result.recovered_to_lsn, 5,
-        "recovered LSN reflects last applied record, not archive tip"
-    );
-    assert!(
-        result.recovered_to_time <= target_time,
-        "recovered_to_time {} must not exceed target {}",
-        result.recovered_to_time,
-        target_time
-    );
+    let result = recovery.restore_to(target_time, &restore_path).expect("");
+    assert_eq!(result.records_applied, 5);
+    assert_eq!(result.recovered_to_lsn, 5);
+    assert!(result.recovered_to_time <= target_time);
 }

@@ -8,7 +8,6 @@ import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { after, before, test } from 'node:test'
 import { chromium, firefox } from 'playwright'
-
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const output = resolve(root, 'dist')
 const prefix = '/reddb/browser/'
@@ -17,7 +16,6 @@ let server
 let origin = process.env.REDDB_BROWSER_EXAMPLE_URL
 let requests = 0
 let updateRevision = false
-
 before(async () => {
   temporary = await mkdtemp(resolve(tmpdir(), 'reddb-browser-example-'))
   if (origin) return
@@ -44,12 +42,10 @@ before(async () => {
   await once(server, 'listening')
   origin = `http://127.0.0.1:${server.address().port}${prefix}`
 })
-
 after(async () => {
   if (server?.listening) await new Promise(resolve => server.close(resolve))
   if (temporary) await rm(temporary, { recursive: true, force: true })
 })
-
 async function ready(page) {
   await page.goto(origin)
   await page.waitForFunction(() => document.querySelector('#engine-state').textContent.includes('WASM ativo'))
@@ -59,11 +55,9 @@ async function ready(page) {
   assert.deepEqual(result.columns, ['id', 'body'])
   assert.equal(Array.isArray(result.rows), true)
 }
-
 async function response(page) {
   return JSON.parse(await page.locator('#query-result code').filter({ hasText: /^\s*\{/ }).textContent())
 }
-
 async function execute(page, sql, fails = false, parameters = []) {
   await page.getByRole('textbox', { name: 'Consulta RQL' }).fill(sql)
   await page.getByRole('textbox', { name: 'Parâmetros (JSON)', exact: true }).fill(JSON.stringify(parameters))
@@ -72,19 +66,16 @@ async function execute(page, sql, fails = false, parameters = []) {
   assert.equal(await page.locator('#error').isVisible(), fails, await page.locator('#error').textContent())
   return fails ? await page.locator('#error').textContent() : await response(page)
 }
-
 async function preset(page, label) {
   await page.getByRole('button', { name: label, exact: true }).click()
   return execute(page, await page.locator('#sql').inputValue(), false, JSON.parse(await page.locator('#parameters').inputValue()))
 }
-
 async function transaction(page, command, fails = false) {
   await page.getByRole('button', { name: command, exact: true }).click()
   await page.waitForFunction(() => !document.querySelector('#execute').disabled)
   assert.equal(await page.locator('#error').isVisible(), fails, await page.locator('#error').textContent())
   return fails ? await page.locator('#error').textContent() : await response(page)
 }
-
 for (const [name, browser] of Object.entries({ chromium, firefox })) {
   test(`${name}: local REST shares the SQL file and protects active transactions`, { timeout: 180000 }, async () => {
     const instance = await browser.launch()
@@ -131,7 +122,6 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
       assert.equal(await page.evaluate(async () => (await fetch('/rest/v1/notes')).status), 404)
     } finally { await instance.close() }
   })
-
   test(`${name}: local SQL CRUD, transactions, ownership and two full offline restarts`, async () => {
     const profile = resolve(temporary, `${name}-profile`)
     let context = await browser.launchPersistentContext(profile, { headless: true })
@@ -157,13 +147,11 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
       await preset(page, 'Excluir')
       assert.deepEqual((await preset(page, 'Ler')).rows, [])
       await preset(page, 'Inserir')
-
       await transaction(page, 'BEGIN')
       await execute(page, 'CREATE TABLE history (id INTEGER PRIMARY KEY, body TEXT NOT NULL)')
       await execute(page, "INSERT INTO history VALUES (1, 'Catálogo offline')")
       await transaction(page, 'COMMIT')
       assert.deepEqual((await execute(page, 'SELECT id, body FROM history')).rows, [[1, 'Catálogo offline']])
-
       await transaction(page, 'BEGIN')
       await execute(page, "INSERT INTO notes VALUES (2, 'Pendente')")
       assert.equal((await preset(page, 'Ler')).rows.length, 2)
@@ -173,13 +161,11 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
       await execute(page, "UPDATE notes SET body = 'Confirmada offline' WHERE id = 1")
       await transaction(page, 'COMMIT')
       assert.match(await page.locator('#storage-status').textContent(), /confirmadas no OPFS/)
-
       await transaction(page, 'BEGIN')
       await execute(page, "UPDATE notes SET body = 'Descartar ao reabrir' WHERE id = 1")
       await page.getByRole('button', { name: 'Reabrir banco' }).click()
       await page.waitForFunction(() => document.querySelector('#storage-status').textContent.includes('Banco reaberto'))
       assert.deepEqual((await response(page)).rows, [[1, 'Confirmada offline']])
-
       await transaction(page, 'BEGIN')
       await execute(page, "INSERT INTO notes VALUES (1, 'Duplicada')", true)
       assert.match(await transaction(page, 'COMMIT', true), /ROLLBACK/)
@@ -188,7 +174,6 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
       assert.deepEqual((await preset(page, 'Ler')).rows, [[1, 'Confirmada offline']])
       assert.match(await execute(page, 'SELECT FROM WHERE', true), /QUERY_PARSE_ERROR/)
       await preset(page, 'Ler')
-
       const second = await context.newPage()
       await second.goto(origin)
       await second.waitForFunction(() => !document.querySelector('#error').hidden)
@@ -231,7 +216,6 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
       }
     } finally { await context.close() }
   })
-
   test(`${name}: parameter editing preserves text, validates arguments and recovers commits after refresh`, async () => {
     const context = await browser.launchPersistentContext(resolve(temporary, `${name}-parameters`), { headless: true })
     try {
@@ -256,7 +240,6 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
     } finally { await context.close() }
   })
 }
-
 for (const [name, browser] of Object.entries({ chromium, firefox })) {
   test(`${name}: downloaded backups restore to new files and survive offline refresh`, async () => {
     const context = await browser.launchPersistentContext(resolve(temporary, `${name}-backup`), { headless: true })
@@ -301,7 +284,6 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
     } finally { await context.close() }
   })
 }
-
 test('a backup can recover a corrupt default database without overwriting its file', async () => {
   const browser = await chromium.launch({ headless: true })
   try {
@@ -341,7 +323,6 @@ test('a backup can recover a corrupt default database without overwriting its fi
     assert.deepEqual(original, Array(32).fill(0))
   } finally { await browser.close() }
 })
-
 test('storage retention reports the browser decision and origin quota without promising a grant', async () => {
   const browser = await chromium.launch({ headless: true })
   try {
@@ -370,7 +351,6 @@ test('storage retention reports the browser decision and origin quota without pr
     }
   } finally { await browser.close() }
 })
-
 test('unsupported storage remains explicit and does not enable write controls', async () => {
   const browser = await chromium.launch({ headless: true })
   try {
@@ -387,7 +367,6 @@ test('unsupported storage remains explicit and does not enable write controls', 
     assert.equal(await page.locator('#restore-backup').isDisabled(), true)
   } finally { await browser.close() }
 })
-
 test('official DS marks/fonts remain byte-identical and light/dark layouts pass WCAG AA', async () => {
   const browser = await chromium.launch({ headless: true })
   try {
@@ -431,7 +410,6 @@ test('official DS marks/fonts remain byte-identical and light/dark layouts pass 
     }
   } finally { await browser.close() }
 })
-
 test('quick preferences follow the system, allow overrides and reset on reload', async () => {
   const browser = await chromium.launch()
   try {
@@ -459,7 +437,6 @@ test('quick preferences follow the system, allow overrides and reset on reload',
     assert.equal(await root.getAttribute('data-density'), 'compact')
   } finally { await browser.close() }
 })
-
 test('query workspace follows the DS reference with a code editor, real result grid and keyboard execution', async () => {
   const browser = await chromium.launch({ headless: true })
   try {
@@ -533,11 +510,9 @@ test('query workspace follows the DS reference with a code editor, real result g
     assert.ok(containedFile.y >= containedResults.y + containedResults.height, 'the layout follows its own container on a wide viewport')
   } finally { await browser.close() }
 })
-
 for (const [name, browserType] of Object.entries({ chromium, firefox })) {
   test(`${name}: an installed update waits for explicit activation, retains OPFS and supports a versioned URL offline`, { skip: !!process.env.REDDB_BROWSER_EXAMPLE_URL }, () => installedUpdate(browserType))
 }
-
 async function installedUpdate(browserType) {
   const browser = await browserType.launch({ headless: true })
   try {

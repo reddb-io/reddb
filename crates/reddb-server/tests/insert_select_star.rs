@@ -11,7 +11,7 @@ const SETUP: &[&str] = &[
 const BOTH: [&str; 2] = ["ann|c1|1", "bob|c2|2"];
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in SETUP {
         run(&runtime, sql);
     }
@@ -27,7 +27,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> u64 {
 
 fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
     match runtime.execute_query(sql) {
-        Ok(_) => panic!("{sql} must be refused"),
+        Ok(_) => panic!("{sql}"),
         Err(error) => error.to_string(),
     }
 }
@@ -54,7 +54,7 @@ fn rows(runtime: &RedDBRuntime, table: &str, columns: &[&str]) -> Vec<String> {
 fn stored(runtime: &RedDBRuntime, sql: &str) -> Vec<String> {
     let affected = run(runtime, sql);
     let stored = rows(runtime, "b", &["x", "y", "z"]);
-    assert_eq!(affected, stored.len() as u64, "{sql}");
+    assert_eq!(affected, stored.len() as u64);
     run(runtime, "DELETE FROM b");
     stored
 }
@@ -69,7 +69,7 @@ fn a_table_gives_its_declared_columns_in_their_order() {
         "INSERT INTO b SELECT DISTINCT * FROM a",
         "INSERT INTO b SELECT * FROM a WHERE id < 10 LIMIT 5",
     ] {
-        assert_eq!(stored(&runtime, sql), BOTH, "{sql}");
+        assert_eq!(stored(&runtime, sql), BOTH);
     }
     assert_eq!(
         stored(
@@ -107,7 +107,7 @@ fn a_select_in_from_a_with_and_a_view_give_their_own_columns() {
         "INSERT INTO b SELECT * FROM every",
         "INSERT INTO b SELECT * FROM every WHERE id > 0",
     ] {
-        assert_eq!(stored(&runtime, sql), BOTH, "{sql}");
+        assert_eq!(stored(&runtime, sql), BOTH);
     }
 }
 
@@ -119,11 +119,7 @@ fn computed_columns_keep_their_places() {
         "INSERT INTO b (x, y) SELECT * FROM (SELECT name, UPPER(name) FROM a) q",
         "INSERT INTO b (x, y) SELECT * FROM (SELECT a.name, UPPER(a.name) AS big FROM a) q",
     ] {
-        assert_eq!(
-            stored(&runtime, sql),
-            ["ann|ANN|null", "bob|BOB|null"],
-            "{sql}"
-        );
+        assert_eq!(stored(&runtime, sql), ["ann|ANN|null", "bob|BOB|null"]);
     }
     assert_eq!(
         stored(
@@ -156,7 +152,7 @@ fn a_union_needs_the_names_of_the_columns() {
         "INSERT INTO b SELECT * FROM (SELECT * FROM a UNION ALL SELECT * FROM a) q",
     ] {
         let error = refused(&runtime, sql);
-        assert!(error.contains("name the columns"), "{sql}: {error}");
+        assert!(error.contains("name the columns"));
     }
 }
 
@@ -181,7 +177,7 @@ fn a_value_without_a_declared_column_is_refused_by_name() {
             let expected = format!(
                 "column \"{field}\" is not declared in \"a\"; name the columns in the SELECT"
             );
-            assert!(error.contains(&expected), "{sql}: {error}");
+            assert!(error.contains(&expected));
         }
         assert!(rows(&runtime, "b", &["x", "y", "z"]).is_empty());
         for sql in [
@@ -189,10 +185,10 @@ fn a_value_without_a_declared_column_is_refused_by_name() {
             "INSERT INTO b SELECT name, code, id FROM a WHERE id < 3",
             "INSERT INTO b SELECT * FROM (SELECT name, code, id FROM a) q WHERE id < 3",
         ] {
-            assert_eq!(stored(&runtime, sql), BOTH, "{field}: {sql}");
+            assert_eq!(stored(&runtime, sql), BOTH);
         }
         let named = "INSERT INTO b SELECT * FROM (SELECT name, code, id FROM a) q";
-        assert_eq!(stored(&runtime, named).len(), 3, "{field}");
+        assert_eq!(stored(&runtime, named).len(), 3);
         run(&runtime, "DELETE FROM a WHERE id = 3");
     }
 }
@@ -214,7 +210,7 @@ fn a_table_with_timestamps_and_changed_rows_can_be_copied() {
         "INSERT INTO b SELECT * FROM timed",
         "INSERT INTO b SELECT * FROM a",
     ] {
-        assert_eq!(stored(&runtime, sql), BOTH, "{sql}");
+        assert_eq!(stored(&runtime, sql), BOTH);
     }
     run(
         &runtime,
@@ -271,10 +267,7 @@ fn another_number_of_columns_is_refused() {
         "INSERT INTO narrow SELECT * FROM a WHERE id > 99",
     ] {
         let error = refused(&runtime, sql);
-        assert!(
-            error.contains("INSERT column count (2) does not match SELECT column count (3)"),
-            "{sql}: {error}"
-        );
+        assert!(error.contains("INSERT column count (2) does not match SELECT column count (3)"));
     }
     assert!(rows(&runtime, "narrow", &["x", "y"]).is_empty());
 }
@@ -287,7 +280,7 @@ fn a_source_without_rows_inserts_nothing() {
         "INSERT INTO b (x, y, z) SELECT * FROM a WHERE id > 99",
         "INSERT INTO b SELECT * FROM (SELECT name, code, id FROM a) q WHERE id > 99",
     ] {
-        assert!(stored(&runtime, sql).is_empty(), "{sql}");
+        assert!(stored(&runtime, sql).is_empty());
     }
 }
 
@@ -297,7 +290,7 @@ fn a_source_without_a_known_order_is_refused() {
     run(&runtime, "CREATE DOCUMENT papers");
     let papers = "INSERT INTO b SELECT * FROM papers";
     let empty = refused(&runtime, papers);
-    assert!(empty.contains("name the columns"), "{empty}");
+    assert!(empty.contains("name the columns"));
     run(
         &runtime,
         r#"INSERT INTO papers DOCUMENT VALUES ({"name": "ann", "code": "c1", "id": 1})"#,
@@ -310,7 +303,7 @@ fn a_source_without_a_known_order_is_refused() {
         "INSERT INTO b SELECT * FROM (SELECT * FROM a JOIN other ON a.id = other.num) q",
     ] {
         let error = refused(&runtime, sql);
-        assert!(error.contains("name the columns"), "{sql}: {error}");
+        assert!(error.contains("name the columns"));
     }
     assert!(rows(&runtime, "b", &["x", "y", "z"]).is_empty());
     assert_eq!(

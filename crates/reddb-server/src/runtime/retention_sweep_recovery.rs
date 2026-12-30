@@ -35,32 +35,15 @@ fn make_rows_expired(rt: &RedDBRuntime) {
 #[test]
 fn sweep_limit_does_not_leak_into_user_deletes() {
     let rt = open(RedDBOptions::temporary());
-    rt.execute_query("CREATE TABLE events (id INTEGER) WITH timestamps = true")
-        .unwrap();
-    rt.execute_query("INSERT INTO events (id) VALUES (1), (2), (3), (4)")
-        .unwrap();
+    rt.exec("CREATE TABLE events (id INTEGER) WITH timestamps = true");
+    rt.exec("INSERT INTO events (id) VALUES (1), (2), (3), (4)");
     make_rows_expired(&rt);
-    rt.execute_query("INSERT INTO events (id) VALUES (5)")
-        .unwrap();
-    rt.execute_query("ALTER COLLECTION events SET RETENTION 1 d")
-        .unwrap();
+    rt.exec("INSERT INTO events (id) VALUES (5)");
+    rt.exec("ALTER COLLECTION events SET RETENTION 1 d");
     rt.sweep_retention_tick(1);
-    rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
-        .unwrap();
-    assert_eq!(
-        rt.execute_query("DELETE FROM events WHERE id < 5")
-            .unwrap()
-            .affected_rows,
-        3
-    );
-    assert_eq!(
-        rt.execute_query("SELECT id FROM events")
-            .unwrap()
-            .result
-            .records
-            .len(),
-        1
-    );
+    rt.exec("ALTER COLLECTION events UNSET RETENTION");
+    assert_eq!(rt.exec("DELETE FROM events WHERE id < 5").affected_rows, 3);
+    assert_eq!(rt.rows("SELECT id FROM events").len(), 1);
 }
 
 #[test]
@@ -79,13 +62,10 @@ fn bounded_sweep_replays_committed_deletes_after_process_exit() {
     let path = dir.path().join("unclean.rdb");
     {
         let rt = open(RedDBOptions::persistent(&path));
-        rt.execute_query("CREATE TABLE events (id INTEGER) WITH timestamps = true")
-            .unwrap();
-        rt.execute_query("INSERT INTO events (id) VALUES (1), (2), (3), (4), (5)")
-            .unwrap();
+        rt.exec("CREATE TABLE events (id INTEGER) WITH timestamps = true");
+        rt.exec("INSERT INTO events (id) VALUES (1), (2), (3), (4), (5)");
         make_rows_expired(&rt);
-        rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
-            .unwrap();
+        rt.exec("ALTER COLLECTION events SET RETENTION 1 s");
         rt.flush().unwrap();
     }
     let status = std::process::Command::new(std::env::current_exe().unwrap())
@@ -100,31 +80,14 @@ fn bounded_sweep_replays_committed_deletes_after_process_exit() {
     assert_eq!(status.code(), Some(SWEEP_COMPLETE));
     {
         let rt = open(RedDBOptions::persistent(&path));
-        rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
-            .unwrap();
-        assert_eq!(
-            rt.execute_query("SELECT id FROM events")
-                .unwrap()
-                .result
-                .records
-                .len(),
-            3
-        );
-        rt.execute_query("ALTER COLLECTION events SET RETENTION 1 s")
-            .unwrap();
+        rt.exec("ALTER COLLECTION events UNSET RETENTION");
+        assert_eq!(rt.rows("SELECT id FROM events").len(), 3);
+        rt.exec("ALTER COLLECTION events SET RETENTION 1 s");
         for _ in 0..10 {
             rt.sweep_retention_tick(2);
         }
     }
     let rt = open(RedDBOptions::persistent(&path));
-    rt.execute_query("ALTER COLLECTION events UNSET RETENTION")
-        .unwrap();
-    assert_eq!(
-        rt.execute_query("SELECT id FROM events")
-            .unwrap()
-            .result
-            .records
-            .len(),
-        0
-    );
+    rt.exec("ALTER COLLECTION events UNSET RETENTION");
+    assert_eq!(rt.rows("SELECT id FROM events").len(), 0);
 }

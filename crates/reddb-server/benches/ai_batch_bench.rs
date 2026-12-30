@@ -13,11 +13,9 @@ const DUP_TEXT_COUNT: usize = 100;
 
 fn ai_batch_foundation(c: &mut Criterion) {
     let inputs = MockAiProvider::duplicate_bench_inputs(ROWS_PER_INSERT, DUP_TEXT_COUNT);
-
     let mut group = c.benchmark_group("ai-batch-foundation");
     group.throughput(Throughput::Elements(ROWS_PER_INSERT as u64));
     group.sample_size(10);
-
     group.bench_function("legacy-per-row-insert-1000-auto-embed-mock", |b| {
         b.iter_custom(|iters| {
             let provider = MockAiProvider::start(MockAiProviderConfig {
@@ -31,7 +29,6 @@ fn ai_batch_foundation(c: &mut Criterion) {
                 .build()
                 .expect("bench runtime should start");
             let transport = AiTransport::new(AiTransportConfig::default());
-
             let started = Instant::now();
             for _ in 0..iters {
                 for input in &inputs {
@@ -48,7 +45,6 @@ fn ai_batch_foundation(c: &mut Criterion) {
                 }
             }
             let elapsed = started.elapsed();
-
             let counters = provider.counters();
             let latency = provider.latency();
             let inserts = iters.max(1);
@@ -62,11 +58,9 @@ fn ai_batch_foundation(c: &mut Criterion) {
                 counters.total_inputs,
                 counters.unique_inputs
             );
-
             elapsed
         });
     });
-
     group.finish();
 }
 

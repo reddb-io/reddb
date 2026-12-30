@@ -37,7 +37,6 @@ impl ServerShape {
             (false, false) => None,
         }
     }
-
     const fn thread_name(self) -> &'static str {
         match self {
             Self::Router => "red-server-router",
@@ -150,7 +149,6 @@ impl BootedNode {
         for bound in &mut front {
             bound.starting = bound.listener.as_ref().and_then(StartingPort::answer);
         }
-
         let db_options = config.to_db_options()?;
         let rt_config = detect_runtime_config();
         let worker_threads = config.workers.unwrap_or(rt_config.suggested_workers);
@@ -169,7 +167,6 @@ impl BootedNode {
         ) {
             spawn_admin_metrics_listeners(&runtime, &auth_store);
         }
-
         Ok(Self {
             config,
             http_tls_profile,
@@ -185,7 +182,6 @@ impl BootedNode {
             _telemetry_guard: telemetry_guard,
         })
     }
-
     pub fn run(mut self) -> Result<(), String> {
         let signal_runtime = self.runtime.clone();
         let http_tls_profile = self.http_tls_profile;
@@ -201,7 +197,6 @@ impl BootedNode {
             worker_threads: self.worker_threads,
             grpc_server: None,
         };
-
         self.tokio_runtime.block_on(async move {
             spawn_lifecycle_signal_handler(signal_runtime).await;
             let mut transports = front;
@@ -234,7 +229,6 @@ impl BootedNode {
                     }
                 }
             }
-
             let Some(primary) = primary else {
                 return Err("no server transport started".to_string());
             };
@@ -247,7 +241,6 @@ pub fn transport_set(config: &ServerCommandConfig) -> TransportSet {
     let Some(shape) = ServerShape::detect(config) else {
         return TransportSet::default();
     };
-
     let mut descriptors = Vec::new();
     match shape {
         ServerShape::Router => push(
@@ -384,7 +377,6 @@ pub fn run_server(config: ServerCommandConfig) -> Result<(), String> {
         .stack_size(8 * 1024 * 1024)
         .spawn(move || bootstrap_server(config)?.run())
         .map_err(|err| format!("failed to spawn server thread: {err}"))?;
-
     match handle.join() {
         Ok(result) => result,
         Err(_) => Err("server thread panicked".to_string()),
@@ -439,7 +431,6 @@ fn resolve_degraded_front_binds(
     };
     let http_bound = bound(TransportKind::Http);
     let grpc_bound = bound(TransportKind::Grpc);
-
     match shape {
         ServerShape::Http if !http_bound => {
             return Err(format!(
@@ -465,7 +456,6 @@ fn resolve_degraded_front_binds(
         }
         _ => {}
     }
-
     front.retain(|transport| transport.listener.is_some());
     Ok(())
 }
@@ -540,7 +530,6 @@ fn bind_deferred_transport(
         TransportKind::Postgres => PreparedTransport::Postgres(resolve_pg_wire_tls(config)),
         _ => PreparedTransport::Plain,
     };
-
     #[cfg(unix)]
     if descriptor.kind == TransportKind::Wire
         && (descriptor.bind_addr.starts_with("unix://") || descriptor.bind_addr.starts_with('/'))
@@ -553,7 +542,6 @@ fn bind_deferred_transport(
             starting: None,
         }));
     }
-
     let policy =
         if descriptor.kind == TransportKind::Https && http_tls_profile != HttpTlsProfile::Default {
             BindPolicy::Fatal
@@ -738,7 +726,6 @@ fn attach_env_supervisor(
             );
         }
     }
-
     Ok(
         match crate::replication::supervisor::SupervisorConfig::from_env(
             &default_node_id,
@@ -800,7 +787,6 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
         }
         _ => None,
     };
-
     let default_node_id = format!("witness-{}", std::process::id());
     let default_advertise = format!(
         "{}://{bind_addr}",
@@ -837,13 +823,11 @@ fn run_witness_server(config: ServerCommandConfig) -> Result<(), String> {
             tls,
         },
     );
-
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(config.workers.unwrap_or(2).clamp(1, 4))
         .build()
         .map_err(|err| format!("witness tokio runtime: {err}"))?;
-
     tracing::info!(
         target: "reddb::replication::witness",
         bind = %bound_addr,
@@ -871,7 +855,6 @@ fn build_witness_supervisor_config(
     let managed = std::env::var("REDDB_CLUSTER_VOTERS").is_ok_and(|v| !v.trim().is_empty());
     let has_cluster_peers =
         std::env::var("REDDB_CLUSTER_PEERS").is_ok_and(|v| !v.trim().is_empty());
-
     if managed || has_cluster_peers {
         let Some(mut cluster_cfg) =
             crate::cluster::ClusterConfig::from_env(default_node_id, advertise_addr, "", "")?
@@ -891,7 +874,6 @@ fn build_witness_supervisor_config(
         };
         return Ok((sup_cfg, inventory_id));
     }
-
     let mut sup_cfg = crate::replication::supervisor::SupervisorConfig::from_env(
         default_node_id,
         advertise_addr,
@@ -964,28 +946,24 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
         wire_bind_addr.clone(),
     )?;
     let router = crate::cluster::StatelessRouterNode::new(router_cfg)?;
-
     let tokio_runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .worker_threads(config.workers.unwrap_or(2).clamp(1, 8))
         .thread_stack_size(crate::storage::query::nesting::STATEMENT_STACK_BYTES)
         .build()
         .map_err(|err| format!("stateless router tokio runtime: {err}"))?;
-
     let result = tokio_runtime.block_on(async move {
         #[cfg(unix)]
         let shutdown = router_shutdown_signal()
             .map_err(|err| format!("install stateless router signal handlers: {err}"))?;
         #[cfg(not(unix))]
         let shutdown = tokio::signal::ctrl_c();
-
         let http_listener = tokio::net::TcpListener::bind(&http_bind_addr)
             .await
             .map_err(|err| format!("bind stateless router HTTP {http_bind_addr}: {err}"))?;
         let wire_listener = tokio::net::TcpListener::bind(&wire_bind_addr)
             .await
             .map_err(|err| format!("bind stateless router RedWire {wire_bind_addr}: {err}"))?;
-
         tracing::info!(
             target: "reddb::cluster::stateless_router",
             node_id = %router.config().node_id,
@@ -993,7 +971,6 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
             wire = %bound_addr(&wire_bind_addr, wire_listener.local_addr()),
             "stateless cluster router online (zero local storage)"
         );
-
         serve_stateless_router(router, http_listener, wire_listener, shutdown).await
     });
     tokio_runtime.shutdown_timeout(Duration::from_secs(2));
@@ -1003,7 +980,6 @@ fn run_stateless_router_server(config: ServerCommandConfig) -> Result<(), String
 #[cfg(unix)]
 fn router_shutdown_signal() -> std::io::Result<impl Future<Output = std::io::Result<()>>> {
     use tokio::signal::unix::{signal, SignalKind};
-
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     Ok(async move {
@@ -1062,7 +1038,6 @@ fn serve_transport(
     } = context;
     let bind_addr = bound.descriptor.bind_addr.clone();
     let kept = bound.starting.map(StartingPort::finish).unwrap_or_default();
-
     match (bound.descriptor.kind, bound.listener, bound.prepared) {
         (TransportKind::Router, Some(listener), PreparedTransport::Plain) => {
             let http_server =
@@ -1447,27 +1422,22 @@ fn keep_owners_for_their_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test]
     async fn b139_router_terminates_during_stalled_topology_poll() {
         check_router_shutdown(false).await;
     }
-
     #[tokio::test]
     async fn b139_router_interrupts_when_seed_stops() {
         check_router_shutdown(true).await;
     }
-
     async fn check_router_shutdown(stop_seed: bool) {
         use crate::cluster::live_coordinator::ClusterPeerInfo;
         use crate::cluster::{StatelessRouterConfig, StatelessRouterNode};
         use tokio::net::TcpListener;
-
         #[cfg(unix)]
         if crate::ran_with_test_env(&[]) {
             return;
         }
-
         let bind = "127.0.0.1:0";
         let seed = TcpListener::bind(bind).await.expect("bind seed");
         let http = TcpListener::bind(bind).await.expect("bind HTTP");
@@ -1523,7 +1493,6 @@ mod tests {
         drop(stalled_peer);
         assert!(weak.upgrade().is_none(), "topology watcher still running");
     }
-
     fn b97_attach_unmanaged_supervisor(auth_enabled: bool) -> Result<RedDBGrpcServer, String> {
         let mut options = RedDBOptions::in_memory();
         options.auth.enabled = auth_enabled;
@@ -1536,7 +1505,6 @@ mod tests {
         );
         attach_env_supervisor(grpc, &runtime, "127.0.0.1:55055", "", "")
     }
-
     #[test]
     fn b97_auth_enabled_unmanaged_supervisor_without_secret_fails_startup() {
         if crate::ran_with_test_env(&[
@@ -1552,7 +1520,6 @@ mod tests {
             .expect("authenticated supervisor must fail closed");
         assert!(error.contains("REDDB_SUPERVISOR_SHARED_SECRET"), "{error}");
     }
-
     #[test]
     fn b97_auth_enabled_unmanaged_supervisor_with_secret_starts() {
         if crate::ran_with_test_env(&[
@@ -1565,7 +1532,6 @@ mod tests {
         }
         assert!(b97_attach_unmanaged_supervisor(true).is_ok());
     }
-
     #[test]
     fn b97_no_auth_unmanaged_supervisor_without_secret_starts() {
         if crate::ran_with_test_env(&[
@@ -1578,7 +1544,6 @@ mod tests {
         }
         assert!(b97_attach_unmanaged_supervisor(false).is_ok());
     }
-
     #[test]
     fn b97_witness_secret_guard_preserves_explicit_no_auth() {
         let config = crate::replication::supervisor::SupervisorConfig::from_failover_profile(
@@ -1593,7 +1558,6 @@ mod tests {
             require_supervisor_secret(true, &config.with_shared_secret("b97-test-secret")).is_ok()
         );
     }
-
     #[test]
     fn plaintext_listener_warnings_are_independent_of_parallel_tls() {
         for (kind, bind, expected) in [
@@ -1611,13 +1575,11 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn a_dead_owner_is_replaced_soon_after_the_election_timeout() {
         use crate::cluster::ClusterConfig;
         use crate::replication::supervisor::SupervisorConfig;
         use crate::replication::FailoverProfile;
-
         for (profile, lease_ms, failover_ms) in [
             (FailoverProfile::CONSERVATIVE, 30_000, 45_000),
             (FailoverProfile::BALANCED, 10_000, 15_000),
@@ -1638,13 +1600,11 @@ mod tests {
             assert!(sup_cfg.heartbeat_interval_ms * 2 <= sup_cfg.lease_safety_margin_ms);
         }
     }
-
     #[test]
     fn an_owner_is_replaced_only_after_its_lease() {
         use crate::cluster::ClusterConfig;
         use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
         use crate::replication::FailoverProfile;
-
         for profile in [
             FailoverProfile::CONSERVATIVE,
             FailoverProfile::BALANCED,
@@ -1679,13 +1639,11 @@ mod tests {
             assert_eq!(limit(Some(lease + 1)), lease + 1);
         }
     }
-
     #[test]
     fn b31_managed_cluster_default_timings_satisfy_invariants_for_all_profiles() {
         use crate::cluster::ClusterConfig;
         use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
         use crate::replication::FailoverProfile;
-
         for profile in [
             FailoverProfile::CONSERVATIVE,
             FailoverProfile::BALANCED,
@@ -1706,9 +1664,7 @@ mod tests {
                 profile,
             )
             .with_mode(SupervisorMode::ShardedCluster);
-
             apply_managed_cluster_default_timings(&mut cluster_cfg, &mut sup_cfg, false, false);
-
             assert!(sup_cfg.heartbeat_interval_ms < sup_cfg.lease_safety_margin_ms);
             assert!(sup_cfg.lease_safety_margin_ms < sup_cfg.lease_window_ms);
             assert!(sup_cfg.lease_window_ms < cluster_cfg.failover_unreachable_ms);
@@ -1731,19 +1687,16 @@ mod tests {
         )
         .with_mode(SupervisorMode::ShardedCluster);
         sup_cfg.election_timeout_base_ms = 1_000;
-
         apply_managed_cluster_default_timings(&mut cluster_cfg, &mut sup_cfg, true, true);
         assert_eq!(cluster_cfg.failover_unreachable_ms, 600);
         assert_eq!(sup_cfg.election_timeout_base_ms, 1_000);
     }
-
     #[test]
     fn wave9d_validate_sharded_cluster_timings_accepts_all_shipped_profiles_and_rejects_unsafe_overrides(
     ) {
         use crate::cluster::ClusterConfig;
         use crate::replication::supervisor::{SupervisorConfig, SupervisorMode};
         use crate::replication::FailoverProfile;
-
         for &profile in FailoverProfile::shipped() {
             let mut unmanaged_cluster = ClusterConfig::new(
                 "cluster-1",
@@ -1767,7 +1720,6 @@ mod tests {
                 unmanaged_cluster.failover_unreachable_ms,
             )
             .expect("normalized unmanaged profile timings must pass");
-
             let mut managed_cluster = ClusterConfig::new(
                 "cluster-1",
                 "n1",
@@ -1792,7 +1744,6 @@ mod tests {
             validate_sharded_cluster_timings(&managed_sup, managed_cluster.failover_unreachable_ms)
                 .expect("normalized managed profile timings must pass");
         }
-
         let mut base_cluster = ClusterConfig::new(
             "cluster-1",
             "n1",
@@ -1811,36 +1762,28 @@ mod tests {
         end_lease_with_the_election_timeout(&mut base_sup);
         keep_owners_for_their_lease(&mut base_cluster, &base_sup);
         let base_failover = base_cluster.failover_unreachable_ms;
-
         let mut election_before_lease = base_sup.clone();
         election_before_lease.election_timeout_base_ms = election_before_lease.lease_window_ms - 1;
         assert!(validate_sharded_cluster_timings(&election_before_lease, base_failover).is_err());
-
         let mut margin_equals_lease = base_sup.clone();
         margin_equals_lease.lease_safety_margin_ms = margin_equals_lease.lease_window_ms;
         assert!(validate_sharded_cluster_timings(&margin_equals_lease, base_failover).is_err());
-
         let mut margin_above_lease = base_sup.clone();
         margin_above_lease.lease_safety_margin_ms = margin_above_lease.lease_window_ms + 1;
         assert!(validate_sharded_cluster_timings(&margin_above_lease, base_failover).is_err());
-
         assert!(validate_sharded_cluster_timings(&base_sup, base_sup.lease_window_ms).is_err());
         assert!(validate_sharded_cluster_timings(&base_sup, base_sup.lease_window_ms - 1).is_err());
-
         let mut heartbeat_equals_margin = base_sup.clone();
         heartbeat_equals_margin.heartbeat_interval_ms =
             heartbeat_equals_margin.lease_safety_margin_ms;
         assert!(validate_sharded_cluster_timings(&heartbeat_equals_margin, base_failover).is_err());
-
         let mut zero_heartbeat = base_sup;
         zero_heartbeat.heartbeat_interval_ms = 0;
         assert!(validate_sharded_cluster_timings(&zero_heartbeat, base_failover).is_err());
     }
-
     #[test]
     fn wave9d_witness_peer_normalization_preserves_cluster_peers_without_corrupting_data_peers() {
         use crate::cluster::ClusterConfig;
-
         let peers_env = "n1=grpc=http://n1:55055;http=http://n1:5000;wire=n1:5050,\
             n2=grpc=http://n2:55055;http=http://n2:5000;wire=n2:5050,\
             w1=grpc=http://w1:55055;role=witness";
@@ -1858,12 +1801,10 @@ mod tests {
         ]) {
             return;
         }
-
         let data_cfg =
             ClusterConfig::from_env("n1", "http://n1:55055", "http://n1:5000", "n1:5050")
                 .expect("parse data cluster config")
                 .expect("data cluster config present");
-
         let mut witness_cfg = ClusterConfig::from_env("w1", "http://w1:55055", "", "")
             .expect("parse witness cluster config")
             .expect("witness cluster config present");
@@ -1874,9 +1815,7 @@ mod tests {
             local.http_addr = "http://polluted:5000".to_string();
             local.redwire_addr = "polluted:5050".to_string();
         }
-
         normalize_witness_cluster_config(&mut witness_cfg);
-
         assert_eq!(witness_cfg.peers, data_cfg.peers);
         assert!(witness_cfg.http_advertise_addr.is_empty());
         assert!(witness_cfg.redwire_advertise_addr.is_empty());
@@ -1898,18 +1837,15 @@ mod tests {
                 .map(String::as_str),
             Some("az-c")
         );
-
         let mut missing_self_cfg = witness_cfg.clone();
         missing_self_cfg.peers.retain(|peer| peer.node_id != "w1");
         normalize_witness_cluster_config(&mut missing_self_cfg);
         assert_eq!(missing_self_cfg.peers, data_cfg.peers);
     }
-
     #[test]
     fn wave9d_witness_unmanaged_sharded_cluster_uses_cluster_peers() {
         use crate::replication::supervisor::SupervisorMode;
         use crate::replication::MemberKind;
-
         if crate::ran_with_test_env(&[
             ("REDDB_TOPOLOGY", ""),
             ("REDDB_NODE_ID", "w1"),
@@ -1936,7 +1872,6 @@ mod tests {
         ]) {
             return;
         }
-
         let (sup_cfg, inventory_id) =
             build_witness_supervisor_config("witness-default", "http://127.0.0.1:6103")
                 .expect("unmanaged sharded witness config must succeed");
@@ -1959,7 +1894,6 @@ mod tests {
         assert!(sup_cfg.heartbeat_interval_ms < sup_cfg.lease_safety_margin_ms);
         assert!(sup_cfg.lease_safety_margin_ms < sup_cfg.lease_window_ms);
     }
-
     #[test]
     fn wave9d_witness_unmanaged_sharded_cluster_rejects_election_before_lease() {
         if crate::ran_with_test_env(&[
@@ -1985,12 +1919,10 @@ mod tests {
         ]) {
             return;
         }
-
         let err = build_witness_supervisor_config("witness-default", "http://127.0.0.1:6103")
             .expect_err("election timeout shorter than lease window must fail closed");
         assert!(err.contains("election timeout"), "{err}");
     }
-
     #[test]
     fn wave9d_witness_managed_voters_without_cluster_peers_fails_closed() {
         if crate::ran_with_test_env(&[
@@ -2002,16 +1934,13 @@ mod tests {
         ]) {
             return;
         }
-
         let err = build_witness_supervisor_config("witness-default", "http://127.0.0.1:6103")
             .expect_err("managed witness without REDDB_CLUSTER_PEERS must fail closed");
         assert!(err.contains("REDDB_CLUSTER_PEERS"), "{err}");
     }
-
     #[test]
     fn wave9d_witness_legacy_primary_replica_bootstrap_preserved() {
         use crate::replication::supervisor::SupervisorMode;
-
         if crate::ran_with_test_env(&[
             ("REDDB_TOPOLOGY", ""),
             ("REDDB_NODE_ID", "w1"),
@@ -2023,7 +1952,6 @@ mod tests {
         ]) {
             return;
         }
-
         let (sup_cfg, inventory_id) =
             build_witness_supervisor_config("witness-default", "http://127.0.0.1:6103")
                 .expect("legacy witness config must succeed");

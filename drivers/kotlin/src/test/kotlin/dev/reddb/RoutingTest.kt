@@ -1,5 +1,4 @@
 package dev.reddb
-
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import kotlinx.coroutines.runBlocking
@@ -8,7 +7,6 @@ import org.junit.jupiter.api.Assertions.*
 import java.nio.file.Path
 import java.nio.file.Files
 import java.util.HexFormat
-
 class RoutingTest {
     private val json = ObjectMapper()
     private fun fixtures(): Path {

@@ -36,7 +36,7 @@ fn open_runtime(
             .with_remote_backend(remote_backend, remote_key.to_string_lossy())
             .with_atomic_remote_backend(atomic_backend),
     )
-    .expect("serverless runtime boots")
+    .expect("")
 }
 
 fn attach_lease(
@@ -61,10 +61,7 @@ fn attach_lease(
         DATABASE_KEY.to_string(),
         ttl_ms,
     ));
-    assert!(
-        runtime.set_lease_lifecycle(lifecycle.clone()).is_ok(),
-        "one lease lifecycle per runtime"
-    );
+    assert!(runtime.set_lease_lifecycle(lifecycle.clone()).is_ok());
     lifecycle
 }
 
@@ -82,14 +79,12 @@ fn open_fenced_runtime(
         atomic_backend.clone(),
         remote_key_string.clone(),
     ));
-    let bootstrap_key = publication
-        .observe_for_boot()
-        .expect("observe serverless snapshot head");
+    let bootstrap_key = publication.observe_for_boot().expect("");
     let mut options = RedDBOptions::persistent(local_path)
         .with_remote_backend(remote_backend, remote_key_string)
         .with_atomic_remote_backend(atomic_backend.clone());
     options.remote_bootstrap_key = bootstrap_key;
-    let runtime = RedDBRuntime::with_options(options).expect("fenced serverless runtime boots");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     let prefix = format!(
         "{}{}",
         root.join("leases").display(),
@@ -115,13 +110,13 @@ fn open_fenced_runtime(
 fn wait_for(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while !path.exists() {
-        assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 
 fn spawn_child(test: &str, root: &Path) -> Command {
-    let mut command = Command::new(std::env::current_exe().expect("current test executable"));
+    let mut command = Command::new(std::env::current_exe().expect(""));
     command
         .arg("--exact")
         .arg(test)
@@ -133,8 +128,8 @@ fn spawn_child(test: &str, root: &Path) -> Command {
 
 fn wait_for_children(children: Vec<Child>) {
     for mut child in children {
-        let status = child.wait().expect("wait for contender child");
-        assert!(status.success(), "contender child failed: {status}");
+        let status = child.wait().expect("");
+        assert!(status.success());
     }
 }
 
@@ -153,35 +148,31 @@ fn independent_processes_elect_one_writer_and_fence_loser_flushes() {
     if std::env::var(CHILD_MODE_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
-    let root = tempfile::tempdir().expect("private serverless process directory");
+    let root = tempfile::tempdir().expect("");
     let mut children = Vec::with_capacity(CONTENDERS);
     for contender in 0..CONTENDERS {
         let child = spawn_child("serverless_multiprocess_contender_child", root.path())
             .env(CONTENDER_ENV, contender.to_string())
             .spawn()
-            .expect("spawn contender child");
+            .expect("");
         children.push(child);
     }
-
     for contender in 0..CONTENDERS {
         wait_for(
             &root.path().join(format!("ready-{contender}")),
             Duration::from_secs(20),
         );
     }
-    fs::write(root.path().join("start"), b"go").expect("release contenders");
+    fs::write(root.path().join("start"), b"go").expect("");
     for contender in 0..CONTENDERS {
         wait_for(
             &root.path().join(format!("result-{contender}")),
             Duration::from_secs(20),
         );
     }
-
     let results: Vec<_> = (0..CONTENDERS)
         .map(|contender| {
-            fs::read_to_string(root.path().join(format!("result-{contender}")))
-                .expect("read contender result")
+            fs::read_to_string(root.path().join(format!("result-{contender}"))).expect("")
         })
         .collect();
     assert_eq!(
@@ -189,21 +180,17 @@ fn independent_processes_elect_one_writer_and_fence_loser_flushes() {
             .iter()
             .filter(|result| result.as_str() == "winner")
             .count(),
-        1,
-        "exactly one process must hold the writer lease: {results:?}"
+        1
     );
     assert_eq!(
         results
             .iter()
             .filter(|result| result.as_str() == "loser")
             .count(),
-        CONTENDERS - 1,
-        "all other processes must be fenced: {results:?}"
+        CONTENDERS - 1
     );
-
-    fs::write(root.path().join("release"), b"done").expect("release winner");
+    fs::write(root.path().join("release"), b"done").expect("");
     wait_for_children(children);
-
     let remote_key = root.path().join("remote").join("main.rdb");
     let observer = open_runtime(
         &root.path().join("observer").join("data.rdb"),
@@ -216,8 +203,7 @@ fn independent_processes_elect_one_writer_and_fence_loser_flushes() {
             .exec("SELECT * FROM serverless_process_writes")
             .result
             .len(),
-        1,
-        "loser flushes must remain local and never replace the winner snapshot"
+        1
     );
 }
 
@@ -226,11 +212,8 @@ fn serverless_multiprocess_contender_child() -> ExitCode {
     if std::env::var(CHILD_MODE_ENV).ok().as_deref() != Some("1") {
         return ExitCode::SUCCESS;
     }
-    let root = PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
-    let contender: usize = std::env::var(CONTENDER_ENV)
-        .expect("contender env")
-        .parse()
-        .expect("numeric contender");
+    let root = PathBuf::from(std::env::var(ROOT_ENV).expect(""));
+    let contender: usize = std::env::var(CONTENDER_ENV).expect("").parse().expect("");
     let remote_key = root.join("remote").join("main.rdb");
     let runtime = open_runtime(
         &root.join(format!("contender-{contender}")).join("data.rdb"),
@@ -239,36 +222,28 @@ fn serverless_multiprocess_contender_child() -> ExitCode {
         &remote_key,
     );
     let lease = attach_lease(&runtime, &root, format!("writer-{contender}"), 10_000);
-    fs::write(root.join(format!("ready-{contender}")), b"ready").expect("publish ready");
+    fs::write(root.join(format!("ready-{contender}")), b"ready").expect("");
     wait_for(&root.join("start"), Duration::from_secs(20));
-
     if lease.try_acquire().is_ok() {
         runtime
             .exec(&format!(
                 "INSERT INTO serverless_process_writes (id, holder) VALUES ({contender}, 'writer-{contender}')"
             ));
-        runtime.flush().expect("lease winner publishes snapshot");
-        fs::write(root.join("winner-published"), b"published").expect("publish winner marker");
-        fs::write(root.join(format!("result-{contender}")), b"winner")
-            .expect("publish winner result");
+        runtime.flush().expect("");
+        fs::write(root.join("winner-published"), b"published").expect("");
+        fs::write(root.join(format!("result-{contender}")), b"winner").expect("");
         wait_for(&root.join("release"), Duration::from_secs(20));
-        lease.release().expect("winner releases lease");
+        lease.release().expect("");
     } else {
         let error = runtime
             .exec_err(&format!(
                 "INSERT INTO serverless_process_writes (id, holder) VALUES ({contender}, 'writer-{contender}')"
             ))
             .to_string();
-        assert!(
-            error.contains("writer lease not held"),
-            "unexpected fence: {error}"
-        );
+        assert!(error.contains("writer lease not held"));
         wait_for(&root.join("winner-published"), Duration::from_secs(20));
-        runtime
-            .flush()
-            .expect("loser flush persists locally without remote publication");
-        fs::write(root.join(format!("result-{contender}")), b"loser")
-            .expect("publish loser result");
+        runtime.flush().expect("");
+        fs::write(root.join(format!("result-{contender}")), b"loser").expect("");
     }
     ExitCode::SUCCESS
 }
@@ -288,11 +263,9 @@ impl RemoteBackend for BlockingUploadBackend {
     fn name(&self) -> &str {
         "blocking-local"
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         LocalBackend.download(remote_key, local_path)
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         if matches!(self.phase, BlockPhase::AfterUpload) {
             LocalBackend.upload(local_path, remote_key)?;
@@ -303,15 +276,12 @@ impl RemoteBackend for BlockingUploadBackend {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         LocalBackend.exists(remote_key)
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         LocalBackend.delete(remote_key)
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         LocalBackend.list(prefix)
     }
@@ -326,23 +296,18 @@ impl RemoteBackend for PausedGenerationUploadBackend {
     fn name(&self) -> &str {
         "paused-generation-local"
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         LocalBackend.download(remote_key, local_path)
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         LocalBackend.upload(local_path, remote_key)
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         LocalBackend.exists(remote_key)
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         LocalBackend.delete(remote_key)
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         LocalBackend.list(prefix)
     }
@@ -355,7 +320,6 @@ impl AtomicRemoteBackend for PausedGenerationUploadBackend {
     ) -> Result<Option<BackendObjectVersion>, BackendError> {
         LocalBackend.object_version(remote_key)
     }
-
     fn upload_conditional(
         &self,
         local_path: &Path,
@@ -369,7 +333,6 @@ impl AtomicRemoteBackend for PausedGenerationUploadBackend {
         }
         LocalBackend.upload_conditional(local_path, remote_key, condition)
     }
-
     fn delete_conditional(
         &self,
         remote_key: &str,
@@ -384,15 +347,14 @@ fn successor_epoch_fences_an_old_upload_that_resumes_after_takeover() {
     if std::env::var(CHILD_MODE_ENV).ok().as_deref() == Some("1") {
         return;
     }
-    let root = tempfile::tempdir().expect("private delayed-publication directory");
+    let root = tempfile::tempdir().expect("");
     let mut stale = spawn_child("serverless_delayed_stale_publication_child", root.path())
         .spawn()
-        .expect("spawn stale publication child");
+        .expect("");
     wait_for(
         &root.path().join("stale-upload-paused"),
         Duration::from_secs(20),
     );
-
     let successor_path = root.path().join("successor-fenced").join("data.rdb");
     let (successor, successor_lease) = open_fenced_runtime(
         &successor_path,
@@ -407,35 +369,23 @@ fn successor_epoch_fences_an_old_upload_that_resumes_after_takeover() {
         if successor_lease.try_acquire().is_ok() {
             break;
         }
-        assert!(
-            Instant::now() < acquire_deadline,
-            "successor did not acquire after stale writer lease expiry"
-        );
+        assert!(Instant::now() < acquire_deadline);
         std::thread::sleep(Duration::from_millis(50));
     }
-
-    fs::write(root.path().join("resume-stale-upload"), b"resume").expect("resume stale upload");
+    fs::write(root.path().join("resume-stale-upload"), b"resume").expect("");
     wait_for(
         &root.path().join("stale-upload-result"),
         Duration::from_secs(20),
     );
     assert_eq!(
-        fs::read_to_string(root.path().join("stale-upload-result"))
-            .expect("read stale upload result"),
+        fs::read_to_string(root.path().join("stale-upload-result")).expect(""),
         "fenced"
     );
-    assert!(
-        stale.wait().expect("reap stale writer").success(),
-        "stale child handles fencing without crashing"
-    );
-
+    assert!(stale.wait().expect("").success());
     successor.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (2, 'successor')");
-    successor
-        .checkpoint()
-        .expect("successor advances the canonical head");
-    successor_lease.release().expect("successor releases lease");
+    successor.checkpoint().expect("");
+    successor_lease.release().expect("");
     drop(successor);
-
     let observer_path = root.path().join("fenced-observer").join("data.rdb");
     let remote_key = root.path().join("remote").join("main.rdb");
     let publication = SnapshotPublicationStore::new(
@@ -445,36 +395,33 @@ fn successor_epoch_fences_an_old_upload_that_resumes_after_takeover() {
     let mut observer_options = RedDBOptions::persistent(&observer_path)
         .with_remote_backend(Arc::new(LocalBackend), remote_key.to_string_lossy())
         .with_atomic_remote_backend(Arc::new(LocalBackend));
-    observer_options.remote_bootstrap_key = publication
-        .observe_for_boot()
-        .expect("observe final snapshot head");
-    let observer = RedDBRuntime::with_options(observer_options)
-        .expect("cold observer hydrates canonical head");
+    observer_options.remote_bootstrap_key = publication.observe_for_boot().expect("");
+    let observer = RedDBRuntime::with_options(observer_options).expect("");
     assert!(row_exists(&observer, 2));
     assert!(!row_exists(&observer, 1));
 }
 
 #[test]
 fn lease_only_profiles_preserve_native_files() {
-    let root = tempfile::tempdir().expect("lease-only boot directory");
+    let root = tempfile::tempdir().expect("");
     let mut child = spawn_child("lease_only_native_boot_child", root.path())
         .env("RED_LEASE_REQUIRED", "true")
         .env("REDDB_LOCAL_BACKEND_ROOT", root.path())
         .spawn()
-        .expect("run lease-only preparation child");
+        .expect("");
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
-        if let Some(status) = child.try_wait().expect("lease-only child status") {
+        if let Some(status) = child.try_wait().expect("") {
             break status;
         }
         if Instant::now() >= deadline {
-            child.kill().expect("stop stalled lease-only preparation");
-            child.wait().expect("join stopped lease-only child");
-            panic!("lease-only preparation exceeded 60 seconds");
+            child.kill().expect("");
+            child.wait().expect("");
+            panic!();
         }
         std::thread::sleep(Duration::from_millis(10));
     };
-    assert!(status.success(), "lease-only preparation failed: {status}");
+    assert!(status.success());
 }
 
 #[test]
@@ -485,46 +432,40 @@ fn lease_only_native_boot_child() -> ExitCode {
     use reddb_server::runtime::lease_loop::prepare_lease_loop_if_required;
     use reddb_server::storage::engine::{page::PageType, pager::Pager};
     use reddb_server::StorageDeployPreset;
-
-    let root = PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
+    let root = PathBuf::from(std::env::var(ROOT_ENV).expect(""));
     for preset in [
         StorageDeployPreset::PrimaryReplicaDev,
         StorageDeployPreset::Cluster,
     ] {
         let local = root.join(format!("{}.rdb", preset.as_str()));
-        let pager = Pager::open_default(&local).expect("native authoritative file");
-        let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("data page");
+        let pager = Pager::open_default(&local).expect("");
+        let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
         let page_id = page.page_id();
-        page.insert_cell(b"owned", b"local-authority")
-            .expect("native data");
-        pager.write_page(page_id, page).expect("write data");
-        pager.sync().expect("durable native data");
+        page.insert_cell(b"owned", b"local-authority").expect("");
+        pager.write_page(page_id, page).expect("");
+        pager.sync().expect("");
         drop(pager);
-        let original = fs::read(&local).expect("preserved native image");
-
+        let original = fs::read(&local).expect("");
         let remote_key = format!("{}/remote.rdb", preset.as_str());
         let head = root.join(reddb_file::serverless_snapshot_head_key(&remote_key));
-        fs::create_dir_all(head.parent().expect("head directory")).expect("remote directory");
+        fs::create_dir_all(head.parent().expect("")).expect("");
         let unrelated = b"lease-only preparation must not decode this serverless head";
-        fs::write(&head, unrelated).expect("unrelated serverless head");
+        fs::write(&head, unrelated).expect("");
         let mut options = RedDBOptions::persistent(&local)
             .with_storage_profile(preset.selection())
-            .expect("valid local profile")
+            .expect("")
             .with_remote_backend(Arc::new(LocalBackend), remote_key)
             .with_atomic_remote_backend(Arc::new(LocalBackend));
-        let boot = prepare_lease_loop_if_required(&mut options).expect("lease-only boot plan");
-        assert!(boot.is_some(), "ownership fencing remains required");
+        let boot = prepare_lease_loop_if_required(&mut options).expect("");
+        assert!(boot.is_some());
         assert_eq!(options.data_path.as_ref(), Some(&local));
         assert!(options.remote_bootstrap_key.is_none());
+        assert_eq!(fs::read(&local).expect(""), original);
+        assert_eq!(fs::read(&head).expect(""), unrelated);
+        let pager = Pager::open_default(&local).expect("");
+        let page = pager.read_page(page_id).expect("");
         assert_eq!(
-            fs::read(&local).expect("local image after preparation"),
-            original
-        );
-        assert_eq!(fs::read(&head).expect("unrelated head remains"), unrelated);
-        let pager = Pager::open_default(&local).expect("cold native reopen");
-        let page = pager.read_page(page_id).expect("cold native data");
-        assert_eq!(
-            page.read_cell(0).expect("owned cell"),
+            page.read_cell(0).expect(""),
             (b"owned".to_vec(), b"local-authority".to_vec())
         );
     }
@@ -533,18 +474,15 @@ fn lease_only_native_boot_child() -> ExitCode {
 
 #[test]
 fn operational_serverless_boot_recovers_canonical_snapshots() {
-    let root = tempfile::tempdir().expect("operational boot directory");
+    let root = tempfile::tempdir().expect("");
     let status = spawn_child("operational_serverless_boot_child", root.path())
         .env("RED_LEASE_REQUIRED", "true")
         .env("RED_LEASE_TTL_SECS", "6")
         .env("RED_LEASE_PREFIX", "leases/")
         .env("REDDB_LOCAL_BACKEND_ROOT", root.path())
         .status()
-        .expect("run production boot child");
-    assert!(
-        status.success(),
-        "production serverless boot failed: {status}"
-    );
+        .expect("");
+    assert!(status.success());
 }
 
 #[test]
@@ -559,27 +497,27 @@ fn operational_serverless_boot_child() -> ExitCode {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("reddb::lifecycle=debug,reddb::serverless=debug")
         .try_init();
-    let root = PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
+    let root = PathBuf::from(std::env::var(ROOT_ENV).expect(""));
     let base_path = root.join("writer").join("data.rdb");
     let remote_key = "remote/main.rdb";
     for id in 1..=4 {
         let mut options = RedDBOptions::persistent(&base_path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("serverless preset")
+            .expect("")
             .with_remote_backend(Arc::new(LocalBackend), remote_key)
             .with_atomic_remote_backend(Arc::new(LocalBackend));
-        let boot = prepare_lease_loop_if_required(&mut options).expect("prepare production boot");
+        let boot = prepare_lease_loop_if_required(&mut options).expect("");
         assert_eq!(options.data_path.as_ref(), Some(&base_path));
         assert!(options.remote_bootstrap_key.is_none());
-        let runtime = RedDBRuntime::with_options(options).expect("open native serverless cache");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         assert!(runtime.db().is_paged());
         eprintln!("operational boot {id}, path {:?}", runtime.db().path());
-        start_prepared_lease_loop(&runtime, boot).expect("claim observed head before serving");
+        start_prepared_lease_loop(&runtime, boot).expect("");
         for previous in 1..id {
             assert!(row_exists(&runtime, previous));
         }
         if id == 4 {
-            runtime.graceful_shutdown(false).expect("close observer");
+            runtime.graceful_shutdown(false).expect("");
             break;
         }
         runtime.exec(&format!(
@@ -588,26 +526,20 @@ fn operational_serverless_boot_child() -> ExitCode {
         assert!(row_exists(&runtime, id));
         runtime.lifecycle().mark_draining();
         std::thread::sleep(Duration::from_secs(3));
-        runtime
-            .graceful_shutdown(false)
-            .expect("publish final native snapshot");
+        runtime.graceful_shutdown(false).expect("");
         let head = reddb_file::decode_serverless_snapshot_head_json(
-            &fs::read(root.join(reddb_file::serverless_snapshot_head_key(remote_key)))
-                .expect("head after shutdown"),
+            &fs::read(root.join(reddb_file::serverless_snapshot_head_key(remote_key))).expect(""),
         )
-        .expect("decode shutdown head");
+        .expect("");
         eprintln!("operational shutdown {id}, head {head:?}");
-        assert!(
-            head.publication_sequence >= id * 2,
-            "shutdown must advance the canonical snapshot"
-        );
+        assert!(head.publication_sequence >= id * 2);
     }
     ExitCode::SUCCESS
 }
 
 #[test]
 fn clean_restarts_preserve_snapshots_and_shutdown_publication() {
-    let root = tempfile::tempdir().expect("restart directory");
+    let root = tempfile::tempdir().expect("");
     let local = root.path().join("writer").join("data.rdb");
     let remote_key = root.path().join("remote").join("main.rdb");
     let head_key = reddb_file::serverless_snapshot_head_key(&remote_key.to_string_lossy());
@@ -621,8 +553,8 @@ fn clean_restarts_preserve_snapshots_and_shutdown_publication() {
             Arc::new(LocalBackend),
             Arc::new(LocalBackend),
         );
-        lease.try_acquire().expect("claim after clean release");
-        assert_eq!(lease.current_lease().expect("held lease").generation, 1);
+        lease.try_acquire().expect("");
+        assert_eq!(lease.current_lease().expect("").generation, 1);
         for previous in 1..id {
             assert!(row_exists(&runtime, previous));
         }
@@ -630,23 +562,20 @@ fn clean_restarts_preserve_snapshots_and_shutdown_publication() {
             "INSERT INTO serverless_process_writes (id, holder) VALUES ({id}, 'restart')"
         ));
         match id {
-            1 => runtime.flush().expect("flush publishes"),
-            2 => runtime.checkpoint().expect("checkpoint publishes"),
+            1 => runtime.flush().expect(""),
+            2 => runtime.checkpoint().expect(""),
             _ => {
-                runtime
-                    .graceful_shutdown(false)
-                    .expect("shutdown publishes");
+                runtime.graceful_shutdown(false).expect("");
             }
         }
-        let head = reddb_file::decode_serverless_snapshot_head_json(
-            &fs::read(&head_key).expect("read head"),
-        )
-        .expect("decode head");
+        let head =
+            reddb_file::decode_serverless_snapshot_head_json(&fs::read(&head_key).expect(""))
+                .expect("");
         published.push((
             head.snapshot_key.clone(),
-            fs::read(&head.snapshot_key).expect("payload"),
+            fs::read(&head.snapshot_key).expect(""),
         ));
-        lease.release().expect("release deletes lease object");
+        lease.release().expect("");
         drop(lease);
         drop(runtime);
     }
@@ -662,13 +591,13 @@ fn clean_restarts_preserve_snapshots_and_shutdown_publication() {
         assert!(row_exists(&observer, id));
     }
     for (key, original) in published {
-        assert_eq!(fs::read(key).expect("old payload remains"), original);
+        assert_eq!(fs::read(key).expect(""), original);
     }
 }
 
 #[test]
 fn hydration_cannot_overwrite_a_live_local_writer() {
-    let root = tempfile::tempdir().expect("local fence directory");
+    let root = tempfile::tempdir().expect("");
     let local = root.path().join("writer.rdb");
     let (runtime, lease) = open_fenced_runtime(
         &local,
@@ -678,24 +607,19 @@ fn hydration_cannot_overwrite_a_live_local_writer() {
         Arc::new(LocalBackend),
         Arc::new(LocalBackend),
     );
-    lease.try_acquire().expect("first writer acquires");
+    lease.try_acquire().expect("");
     runtime.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (1, 'local')");
-    let before = fs::read(&local).expect("local artifact before hydration attempt");
+    let before = fs::read(&local).expect("");
     let remote_key = root.path().join("remote").join("main.rdb");
     let publication =
         SnapshotPublicationStore::new(Arc::new(LocalBackend), remote_key.to_string_lossy());
     let mut options = RedDBOptions::persistent(&local)
         .with_remote_backend(Arc::new(LocalBackend), remote_key.to_string_lossy());
-    options.remote_bootstrap_key = publication
-        .observe_for_boot()
-        .expect("observe old snapshot");
+    options.remote_bootstrap_key = publication.observe_for_boot().expect("");
     assert!(RedDBRuntime::with_options(options).is_err());
-    assert_eq!(
-        fs::read(&local).expect("local artifact after rejection"),
-        before
-    );
+    assert_eq!(fs::read(&local).expect(""), before);
     assert!(row_exists(&runtime, 1));
-    lease.release().expect("release writer");
+    lease.release().expect("");
 }
 
 #[test]
@@ -703,7 +627,7 @@ fn serverless_delayed_stale_publication_child() -> ExitCode {
     if std::env::var(CHILD_MODE_ENV).ok().as_deref() != Some("1") {
         return ExitCode::SUCCESS;
     }
-    let root = PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
+    let root = PathBuf::from(std::env::var(ROOT_ENV).expect(""));
     let backend = Arc::new(PausedGenerationUploadBackend {
         marker: root.join("stale-upload-paused"),
         resume: root.join("resume-stale-upload"),
@@ -717,19 +641,17 @@ fn serverless_delayed_stale_publication_child() -> ExitCode {
         backend.clone(),
         backend,
     );
-    lease
-        .try_acquire()
-        .expect("stale writer acquires first epoch");
+    lease.try_acquire().expect("");
     runtime.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (1, 'stale')");
     let result = runtime.checkpoint();
     let outcome = match result {
         Err(err) if err.to_string().contains("publication") => "fenced",
-        Err(err) => panic!("unexpected stale publication error: {err}"),
+        Err(err) => panic!("{err}"),
         Ok(()) => "published",
     };
     let pending = root.join("stale-upload-result.tmp");
-    fs::write(&pending, outcome).expect("write stale upload result");
-    fs::rename(pending, root.join("stale-upload-result")).expect("publish stale upload result");
+    fs::write(&pending, outcome).expect("");
+    fs::rename(pending, root.join("stale-upload-result")).expect("");
     ExitCode::SUCCESS
 }
 
@@ -738,9 +660,8 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
     if std::env::var(CHILD_MODE_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for (phase, crashed_row_is_remote) in [("before", false), ("after", true)] {
-        let root = tempfile::tempdir().expect("private crash drill directory");
+        let root = tempfile::tempdir().expect("");
         let remote_key = root.path().join("remote").join("main.rdb");
         let seed = open_runtime(
             &root.path().join("seed").join("data.rdb"),
@@ -749,24 +670,19 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
             &remote_key,
         );
         seed.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (0, 'seed')");
-        seed.checkpoint().expect("publish seed snapshot");
+        seed.checkpoint().expect("");
         drop(seed);
-
         let mut crashed = spawn_child("serverless_checkpoint_crash_child", root.path())
             .env(CRASH_PHASE_ENV, phase)
             .spawn()
-            .expect("spawn checkpoint child");
+            .expect("");
         wait_for(
             &root.path().join("upload-boundary"),
             Duration::from_secs(20),
         );
-        crashed.kill().expect("kill writer during checkpoint");
-        let status = crashed.wait().expect("reap killed checkpoint writer");
-        assert!(
-            !status.success(),
-            "checkpoint writer must be killed: {status}"
-        );
-
+        crashed.kill().expect("");
+        let status = crashed.wait().expect("");
+        assert!(!status.success());
         let successor = open_runtime(
             &root.path().join("successor").join("data.rdb"),
             Arc::new(LocalBackend),
@@ -779,39 +695,22 @@ fn killed_checkpoint_recovers_at_atomic_upload_boundaries_after_lease_expiry() {
             "writer-successor",
             SUCCESSOR_TTL_MS,
         );
-        assert!(
-            successor_lease.try_acquire().is_err(),
-            "successor must remain fenced before the killed writer's lease expires"
-        );
+        assert!(successor_lease.try_acquire().is_err());
         let acquire_deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if successor_lease.try_acquire().is_ok() {
                 break;
             }
-            assert!(
-                Instant::now() < acquire_deadline,
-                "successor did not acquire after lease expiry"
-            );
+            assert!(Instant::now() < acquire_deadline);
             std::thread::sleep(Duration::from_millis(50));
         }
-
-        assert!(
-            row_exists(&successor, 0),
-            "seed row must survive {phase} crash"
-        );
-        assert_eq!(
-            row_exists(&successor, 1),
-            crashed_row_is_remote,
-            "remote snapshot must be all-old or all-new at {phase} boundary"
-        );
+        assert!(row_exists(&successor, 0));
+        assert_eq!(row_exists(&successor, 1), crashed_row_is_remote);
         successor
             .exec("INSERT INTO serverless_process_writes (id, holder) VALUES (2, 'successor')");
-        successor
-            .checkpoint()
-            .expect("successor publishes snapshot");
-        successor_lease.release().expect("successor releases lease");
+        successor.checkpoint().expect("");
+        successor_lease.release().expect("");
         drop(successor);
-
         let observer = open_runtime(
             &root.path().join("observer").join("data.rdb"),
             Arc::new(LocalBackend),
@@ -829,11 +728,11 @@ fn serverless_checkpoint_crash_child() -> ExitCode {
     if std::env::var(CHILD_MODE_ENV).ok().as_deref() != Some("1") {
         return ExitCode::SUCCESS;
     }
-    let root = PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
+    let root = PathBuf::from(std::env::var(ROOT_ENV).expect(""));
     let phase = match std::env::var(CRASH_PHASE_ENV).as_deref() {
         Ok("before") => BlockPhase::BeforeUpload,
         Ok("after") => BlockPhase::AfterUpload,
-        other => panic!("unexpected crash phase: {other:?}"),
+        other => panic!("{other:?}"),
     };
     let remote_key = root.join("remote").join("main.rdb");
     let runtime = open_runtime(
@@ -846,10 +745,8 @@ fn serverless_checkpoint_crash_child() -> ExitCode {
         &remote_key,
     );
     let lease = attach_lease(&runtime, &root, "writer-crashed", CRASHED_WRITER_TTL_MS);
-    lease.try_acquire().expect("crashed writer acquires lease");
+    lease.try_acquire().expect("");
     runtime.exec("INSERT INTO serverless_process_writes (id, holder) VALUES (1, 'crashed')");
-    runtime
-        .checkpoint()
-        .expect("parent kills process before checkpoint returns");
+    runtime.checkpoint().expect("");
     ExitCode::from(1)
 }

@@ -19,7 +19,6 @@ impl CapabilityState {
             Self::Preview => "preview",
         }
     }
-
     pub(crate) fn from_enabled(enabled: bool) -> Self {
         if enabled {
             Self::Supported
@@ -60,20 +59,11 @@ pub(crate) struct SystemCapabilitiesInputs {
 }
 
 pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> JsonValue {
-    let mut object = Map::new();
-
-    object.insert(
-        "snapshot_at_unix_ms".to_string(),
-        JsonValue::Number(inputs.snapshot_at_unix_ms as f64),
-    );
-    object.insert(
-        "version".to_string(),
-        JsonValue::String(inputs.version.clone()),
-    );
-    object.insert(
-        "discovery_version".to_string(),
-        JsonValue::Number(DISCOVERY_VERSION as f64),
-    );
+    let mut object = crate::json_map!({
+        "snapshot_at_unix_ms": inputs.snapshot_at_unix_ms as f64,
+        "version": inputs.version.clone(),
+        "discovery_version": DISCOVERY_VERSION as f64,
+    });
     let mut build = Map::new();
     for (name, enabled) in &inputs.build {
         build.insert(
@@ -85,35 +75,29 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
     let mut vector = Map::new();
     let simd = match &inputs.simd_level {
         Some(level) => {
-            let mut o = Map::new();
-            o.insert(
-                "state".to_string(),
-                JsonValue::String(CapabilityState::Supported.as_str().to_string()),
-            );
-            o.insert("level".to_string(), JsonValue::String(level.clone()));
-            JsonValue::Object(o)
+            crate::json!({
+                "state": CapabilityState::Supported.as_str().to_string(),
+                "level": level.clone(),
+            })
         }
         None => state_json(CapabilityState::Unavailable, Some("simd_probe_unavailable")),
     };
     vector.insert("simd".to_string(), simd);
     object.insert("vector".to_string(), JsonValue::Object(vector));
     let mut ai = Map::new();
-    let mut models = Map::new();
-    models.insert(
-        "count".to_string(),
-        JsonValue::Number(inputs.ai_model_names.len() as f64),
+    ai.insert(
+        "models".to_string(),
+        crate::json!({
+            "count": inputs.ai_model_names.len() as f64,
+            "names": JsonValue::Array(
+                inputs
+                    .ai_model_names
+                    .iter()
+                    .map(|n| JsonValue::String(n.clone()))
+                    .collect(),
+            ),
+        }),
     );
-    models.insert(
-        "names".to_string(),
-        JsonValue::Array(
-            inputs
-                .ai_model_names
-                .iter()
-                .map(|n| JsonValue::String(n.clone()))
-                .collect(),
-        ),
-    );
-    ai.insert("models".to_string(), JsonValue::Object(models));
     let mut providers = Map::new();
     for provider in &inputs.ai_providers {
         providers.insert(
@@ -131,17 +115,14 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
     }
     auth.insert("methods".to_string(), JsonValue::Object(methods));
     object.insert("auth".to_string(), JsonValue::Object(auth));
-    let mut replication = Map::new();
-    replication.insert(
-        "role".to_string(),
-        JsonValue::String(inputs.replication_role.clone()),
+    object.insert(
+        "replication".to_string(),
+        crate::json!({
+            "role": inputs.replication_role.clone(),
+            "commit_policy": inputs.commit_policy.clone(),
+            "read_only": inputs.read_only,
+        }),
     );
-    replication.insert(
-        "commit_policy".to_string(),
-        JsonValue::String(inputs.commit_policy.clone()),
-    );
-    replication.insert("read_only".to_string(), JsonValue::Bool(inputs.read_only));
-    object.insert("replication".to_string(), JsonValue::Object(replication));
     let mut contracts = Map::new();
     for transport in &inputs.transports_active {
         contracts.insert(
@@ -161,7 +142,6 @@ pub(crate) fn system_capabilities_json(inputs: &SystemCapabilitiesInputs) -> Jso
         preview.insert(name.clone(), state_json(*state, None));
     }
     object.insert("preview_features".to_string(), JsonValue::Object(preview));
-
     JsonValue::Object(object)
 }
 
@@ -180,39 +160,20 @@ pub(crate) struct PrincipalCapabilitiesInputs {
 }
 
 pub(crate) fn principal_capabilities_json(inputs: &PrincipalCapabilitiesInputs) -> JsonValue {
-    let mut object = Map::new();
-
-    object.insert(
-        "snapshot_at_unix_ms".to_string(),
-        JsonValue::Number(inputs.snapshot_at_unix_ms as f64),
-    );
-    object.insert(
-        "auth_enabled".to_string(),
-        JsonValue::Bool(inputs.auth_enabled),
-    );
-    object.insert(
-        "authenticated".to_string(),
-        JsonValue::Bool(inputs.authenticated),
-    );
-    object.insert(
-        "principal".to_string(),
-        JsonValue::String(inputs.principal.clone()),
-    );
-    object.insert(
-        "tenant".to_string(),
-        match &inputs.tenant {
+    let mut object = crate::json_map!({
+        "snapshot_at_unix_ms": inputs.snapshot_at_unix_ms as f64,
+        "auth_enabled": inputs.auth_enabled,
+        "authenticated": inputs.authenticated,
+        "principal": inputs.principal.clone(),
+        "tenant": match &inputs.tenant {
             Some(t) => JsonValue::String(t.clone()),
             None => JsonValue::Null,
         },
-    );
-    object.insert(
-        "role".to_string(),
-        match &inputs.role {
+        "role": match &inputs.role {
             Some(r) => JsonValue::String(r.clone()),
             None => JsonValue::Null,
         },
-    );
-
+    });
     let mut effective = Map::new();
     effective.insert(
         "read".to_string(),
@@ -245,29 +206,26 @@ pub(crate) fn principal_capabilities_json(inputs: &PrincipalCapabilitiesInputs) 
         ),
     );
     object.insert("effective".to_string(), JsonValue::Object(effective));
-
     JsonValue::Object(object)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn obj(v: &JsonValue) -> &Map<String, JsonValue> {
-        v.as_object().expect("expected JSON object")
+        v.as_object().expect("")
     }
     fn s<'a>(v: &'a JsonValue, key: &str) -> &'a str {
         obj(v)
             .get(key)
             .and_then(JsonValue::as_str)
             .unwrap_or_else(|| {
-                panic!("expected string at `{key}`");
+                panic!("{key}");
             })
     }
     fn state_of<'a>(section: &'a JsonValue, key: &str) -> &'a str {
-        s(obj(section).get(key).expect("missing capability"), "state")
+        s(obj(section).get(key).expect(""), "state")
     }
-
     fn baseline_inputs() -> SystemCapabilitiesInputs {
         SystemCapabilitiesInputs {
             snapshot_at_unix_ms: 1_700_000_000_000,
@@ -294,7 +252,6 @@ mod tests {
             preview_features: vec![],
         }
     }
-
     #[test]
     fn capability_state_strings_are_the_four_documented_tokens() {
         assert_eq!(CapabilityState::Supported.as_str(), "supported");
@@ -308,13 +265,11 @@ mod tests {
             CapabilityState::Preview.as_str(),
         ];
         let unique: std::collections::BTreeSet<_> = all.iter().collect();
-        assert_eq!(unique.len(), 4, "states must be distinct tokens");
+        assert_eq!(unique.len(), 4);
     }
-
     #[test]
     fn system_capabilities_baseline_standalone_shape() {
         let json = system_capabilities_json(&baseline_inputs());
-
         assert_eq!(s(&json, "version"), "9.9.9");
         assert_eq!(
             obj(&json)
@@ -322,42 +277,42 @@ mod tests {
                 .and_then(JsonValue::as_u64),
             Some(DISCOVERY_VERSION)
         );
-        let build = obj(&json).get("build").expect("build");
+        let build = obj(&json).get("build").expect("");
         assert_eq!(state_of(build, "table"), "supported");
         assert_eq!(state_of(build, "graph"), "supported");
         assert_eq!(state_of(build, "security"), "disabled");
-        let simd = obj(obj(&json).get("vector").expect("vector"))
+        let simd = obj(obj(&json).get("vector").expect(""))
             .get("simd")
-            .expect("simd");
+            .expect("");
         assert_eq!(s(simd, "state"), "supported");
         assert_eq!(s(simd, "level"), "avx_fma");
-        let repl = obj(&json).get("replication").expect("replication");
+        let repl = obj(&json).get("replication").expect("");
         assert_eq!(s(repl, "role"), "standalone");
         assert_eq!(s(repl, "commit_policy"), "local");
         assert_eq!(
             obj(repl).get("read_only").and_then(JsonValue::as_bool),
             Some(false)
         );
-        let auth = obj(&json).get("auth").expect("auth");
+        let auth = obj(&json).get("auth").expect("");
         assert_eq!(
             obj(auth).get("enabled").and_then(JsonValue::as_bool),
             Some(false)
         );
         assert_eq!(
-            state_of(obj(auth).get("methods").expect("methods"), "bearer"),
+            state_of(obj(auth).get("methods").expect(""), "bearer"),
             "disabled"
         );
-        let contracts = obj(&json).get("api_contracts").expect("api_contracts");
+        let contracts = obj(&json).get("api_contracts").expect("");
         assert_eq!(state_of(contracts, "http"), "supported");
-        let ai = obj(&json).get("ai").expect("ai");
+        let ai = obj(&json).get("ai").expect("");
         assert_eq!(
-            obj(obj(ai).get("models").expect("models"))
+            obj(obj(ai).get("models").expect(""))
                 .get("count")
                 .and_then(JsonValue::as_u64),
             Some(0)
         );
         assert_eq!(
-            state_of(obj(ai).get("providers").expect("providers"), "openai"),
+            state_of(obj(ai).get("providers").expect(""), "openai"),
             "supported"
         );
         assert!(matches!(
@@ -365,7 +320,6 @@ mod tests {
             Some(JsonValue::Object(_))
         ));
     }
-
     #[test]
     fn system_capabilities_auth_enabled_marks_methods_supported() {
         let mut inputs = baseline_inputs();
@@ -376,54 +330,46 @@ mod tests {
             ("mtls".to_string(), CapabilityState::Disabled),
         ];
         let json = system_capabilities_json(&inputs);
-
-        let auth = obj(&json).get("auth").expect("auth");
+        let auth = obj(&json).get("auth").expect("");
         assert_eq!(
             obj(auth).get("enabled").and_then(JsonValue::as_bool),
             Some(true)
         );
-        let methods = obj(auth).get("methods").expect("methods");
+        let methods = obj(auth).get("methods").expect("");
         assert_eq!(state_of(methods, "bearer"), "supported");
         assert_eq!(state_of(methods, "oauth_jwt"), "supported");
         assert_eq!(state_of(methods, "mtls"), "disabled");
     }
-
     #[test]
     fn system_capabilities_unavailable_transport_carries_reason() {
         let mut inputs = baseline_inputs();
         inputs.transports_failed = vec![("grpc".to_string(), "address in use".to_string())];
         let json = system_capabilities_json(&inputs);
-
-        let contracts = obj(&json).get("api_contracts").expect("api_contracts");
-        let grpc = obj(contracts).get("grpc").expect("grpc contract");
+        let contracts = obj(&json).get("api_contracts").expect("");
+        let grpc = obj(contracts).get("grpc").expect("");
         assert_eq!(s(grpc, "state"), "unavailable");
         assert_eq!(s(grpc, "reason"), "address in use");
     }
-
     #[test]
     fn system_capabilities_no_simd_probe_is_unavailable() {
         let mut inputs = baseline_inputs();
         inputs.simd_level = None;
         let json = system_capabilities_json(&inputs);
-        let simd = obj(obj(&json).get("vector").expect("vector"))
+        let simd = obj(obj(&json).get("vector").expect(""))
             .get("simd")
-            .expect("simd");
+            .expect("");
         assert_eq!(s(simd, "state"), "unavailable");
         assert_eq!(s(simd, "reason"), "simd_probe_unavailable");
     }
-
     #[test]
     fn system_capabilities_preview_feature_renders_preview_state() {
         let mut inputs = baseline_inputs();
         inputs.preview_features =
             vec![("binary_quantization".to_string(), CapabilityState::Preview)];
         let json = system_capabilities_json(&inputs);
-        let preview = obj(&json)
-            .get("preview_features")
-            .expect("preview_features");
+        let preview = obj(&json).get("preview_features").expect("");
         assert_eq!(state_of(preview, "binary_quantization"), "preview");
     }
-
     #[test]
     fn principal_capabilities_anonymous_read_only_access() {
         let json = principal_capabilities_json(&PrincipalCapabilitiesInputs {
@@ -441,12 +387,11 @@ mod tests {
         assert_eq!(s(&json, "principal"), "anon");
         assert!(matches!(obj(&json).get("tenant"), Some(JsonValue::Null)));
         assert!(matches!(obj(&json).get("role"), Some(JsonValue::Null)));
-        let eff = obj(&json).get("effective").expect("effective");
+        let eff = obj(&json).get("effective").expect("");
         assert_eq!(state_of(eff, "read"), "supported");
         assert_eq!(state_of(eff, "write"), "disabled");
         assert_eq!(state_of(eff, "admin"), "disabled");
     }
-
     #[test]
     fn principal_capabilities_writer_on_readonly_node_is_unavailable() {
         let json = principal_capabilities_json(&PrincipalCapabilitiesInputs {
@@ -464,14 +409,13 @@ mod tests {
         assert_eq!(s(&json, "principal"), "acme/alice");
         assert_eq!(s(&json, "tenant"), "acme");
         assert_eq!(s(&json, "role"), "write");
-        let eff = obj(&json).get("effective").expect("effective");
+        let eff = obj(&json).get("effective").expect("");
         assert_eq!(state_of(eff, "read"), "supported");
-        let write = obj(eff).get("write").expect("write");
+        let write = obj(eff).get("write").expect("");
         assert_eq!(s(write, "state"), "unavailable");
         assert_eq!(s(write, "reason"), "node_read_only");
         assert_eq!(state_of(eff, "admin"), "disabled");
     }
-
     #[test]
     fn principal_capabilities_admin_has_full_effective_access() {
         let json = principal_capabilities_json(&PrincipalCapabilitiesInputs {
@@ -486,7 +430,7 @@ mod tests {
             can_write: true,
             can_admin: true,
         });
-        let eff = obj(&json).get("effective").expect("effective");
+        let eff = obj(&json).get("effective").expect("");
         assert_eq!(state_of(eff, "read"), "supported");
         assert_eq!(state_of(eff, "write"), "supported");
         assert_eq!(state_of(eff, "admin"), "supported");

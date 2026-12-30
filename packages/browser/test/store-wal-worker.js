@@ -1,5 +1,4 @@
 import init, { storeWalFixtureCount, storeWalFixtureAction, StoreWalRecoveryFixture } from './wasm/conformance.js'
-
 self.onmessage = async ({ data: payloads }) => {
   try {
     await init()

@@ -88,7 +88,6 @@ impl CanonicalKey {
             Self::PairI32I32(family, _, _) => *family,
         }
     }
-
     pub fn into_value(self) -> Value {
         match self {
             Self::Null => Value::Null,
@@ -417,26 +416,22 @@ fn ipaddr_to_bytes(value: IpAddr) -> [u8; 16] {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
     #[test]
     fn canonical_keys_are_ordered_inside_their_family() {
         let low = value_to_canonical_key(&Value::Integer(-5)).unwrap();
         let high = value_to_canonical_key(&Value::Integer(20)).unwrap();
         assert!(low < high);
     }
-
     #[test]
     fn float_keys_reject_nan() {
         assert!(value_to_canonical_key(&Value::Float(f64::NAN)).is_none());
     }
-
     #[test]
     fn text_and_email_use_different_families() {
         let text = value_to_canonical_key(&Value::text("alice".to_string())).unwrap();
         let email = value_to_canonical_key(&Value::Email("alice@example.com".to_string())).unwrap();
         assert_ne!(text.family(), email.family());
     }
-
     #[test]
     fn value_to_canonical_key_covers_supported_families() {
         let samples = [
@@ -538,13 +533,11 @@ mod tests {
                 CanonicalKeyFamily::Password,
             ),
         ];
-
         for (value, family) in samples {
-            let key = value_to_canonical_key(&value).expect("indexable value");
-            assert_eq!(key.family(), family, "{value:?}");
+            let key = value_to_canonical_key(&value).expect("");
+            assert_eq!(key.family(), family);
         }
     }
-
     #[test]
     fn canonical_keys_round_trip_to_values_by_shape() {
         let keys = vec![
@@ -605,14 +598,12 @@ mod tests {
             CanonicalKey::PairU32U32(CanonicalKeyFamily::Subnet, 10 << 24, 0xff000000),
             CanonicalKey::PairI32I32(CanonicalKeyFamily::GeoPoint, -1, 2),
         ];
-
         for key in keys {
             let value = key.clone().into_value();
-            let recovered = value_to_canonical_key(&value).expect("round-tripped key is indexable");
-            assert_eq!(recovered.family(), key.family(), "{key:?}");
+            let recovered = value_to_canonical_key(&value).expect("");
+            assert_eq!(recovered.family(), key.family());
         }
     }
-
     #[test]
     fn non_indexable_values_do_not_produce_canonical_keys() {
         let values = [
@@ -622,12 +613,10 @@ mod tests {
             Value::money("USD", 100, 2),
             Value::Secret(vec![1, 2, 3]),
         ];
-
         for value in values {
-            assert!(value_to_canonical_key(&value).is_none(), "{value:?}");
+            assert!(value_to_canonical_key(&value).is_none());
         }
     }
-
     #[test]
     fn pair_key_ordering_uses_secondary_components() {
         assert!(

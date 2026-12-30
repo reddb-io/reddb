@@ -141,7 +141,6 @@ impl SelectReads {
         }
         reads
     }
-
     fn add<'a>(&mut self, exprs: impl IntoIterator<Item = &'a Expr>, after_grouping: bool) {
         for expr in exprs {
             visit_expr(expr, &mut |part| match part {
@@ -207,11 +206,10 @@ fn names_scope(query: &QueryExpr, outer_scopes: &[String], or_own_rows: bool) ->
 pub(super) fn first_column_values(
     result: crate::storage::query::unified::UnifiedResult,
 ) -> RedDBResult<Vec<Value>> {
-    if result.columns.len() > 1 {
-        return Err(RedDBError::Query(
-            "expression subquery must return exactly one column".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        result.columns.len() > 1,
+        RedDBError::query("expression subquery must return exactly one column")
+    );
     let fallback_column = result
         .records
         .first()

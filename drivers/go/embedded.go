@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"context"
 	"encoding/json"
@@ -8,29 +7,24 @@ import (
 	"runtime"
 	"sync"
 	"unsafe"
-
 	"github.com/ebitengine/purego"
 )
-
 const (
 	embeddedABIVersion = uint32(1)
 	maxABIStringBytes  = 256 * 1024 * 1024
 )
-
 type nativeABI struct {
 	open       func(string, *uintptr, *uintptr) int32
 	invoke     func(uintptr, string, string, *uintptr, *uintptr) int32
 	close      func(uintptr, *uintptr) int32
 	stringFree func(uintptr)
 }
-
 var loadNativeABI = sync.OnceValues(func() (_ *nativeABI, err error) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = fmt.Errorf("bind RedDB embedded ABI: %v", recovered)
 		}
 	}()
-
 	name := os.Getenv("REDDB_FFI_LIBRARY")
 	if name == "" {
 		switch runtime.GOOS {
@@ -46,7 +40,6 @@ var loadNativeABI = sync.OnceValues(func() (_ *nativeABI, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("load %s: %w", name, err)
 	}
-
 	var version func() uint32
 	purego.RegisterLibFunc(&version, library, "reddb_abi_version")
 	if got := version(); got != embeddedABIVersion {
@@ -56,7 +49,6 @@ var loadNativeABI = sync.OnceValues(func() (_ *nativeABI, err error) {
 			got,
 		)
 	}
-
 	abi := &nativeABI{}
 	purego.RegisterLibFunc(&abi.open, library, "reddb_open")
 	purego.RegisterLibFunc(&abi.invoke, library, "reddb_invoke")
@@ -64,7 +56,6 @@ var loadNativeABI = sync.OnceValues(func() (_ *nativeABI, err error) {
 	purego.RegisterLibFunc(&abi.stringFree, library, "reddb_string_free")
 	return abi, nil
 })
-
 func (a *nativeABI) takeString(pointer uintptr) (string, error) {
 	if pointer == 0 {
 		return "", nil
@@ -78,7 +69,6 @@ func (a *nativeABI) takeString(pointer uintptr) (string, error) {
 	}
 	return "", NewError(CodeProtocol, "native ABI returned an unterminated string")
 }
-
 func (a *nativeABI) openHandle(path string) (uintptr, error) {
 	var handle uintptr
 	var errorPointer uintptr
@@ -98,7 +88,6 @@ func (a *nativeABI) openHandle(path string) (uintptr, error) {
 	}
 	return handle, nil
 }
-
 func (a *nativeABI) call(handle uintptr, method string, params []byte) ([]byte, error) {
 	var resultPointer uintptr
 	var errorPointer uintptr
@@ -122,13 +111,11 @@ func (a *nativeABI) call(handle uintptr, method string, params []byte) ([]byte, 
 	result, err := a.takeString(resultPointer)
 	return []byte(result), err
 }
-
 type embeddedConn struct {
 	mu     sync.Mutex
 	abi    *nativeABI
 	handle uintptr
 }
-
 func connectEmbedded(path string) (Conn, error) {
 	abi, err := loadNativeABI()
 	if err != nil {
@@ -140,7 +127,6 @@ func connectEmbedded(path string) (Conn, error) {
 	}
 	return &embeddedConn{abi: abi, handle: handle}, nil
 }
-
 func (c *embeddedConn) invoke(ctx context.Context, method string, params any) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -156,7 +142,6 @@ func (c *embeddedConn) invoke(ctx context.Context, method string, params any) ([
 	}
 	return c.abi.call(c.handle, method, body)
 }
-
 func (c *embeddedConn) Query(ctx context.Context, sql string, params ...any) ([]byte, error) {
 	body := map[string]any{"sql": sql}
 	if len(params) > 0 {
@@ -164,7 +149,6 @@ func (c *embeddedConn) Query(ctx context.Context, sql string, params ...any) ([]
 	}
 	return c.invoke(ctx, "query", body)
 }
-
 func (c *embeddedConn) Exec(ctx context.Context, sql string, params ...any) (Result, error) {
 	body, err := c.Query(ctx, sql, params...)
 	if err != nil {
@@ -172,7 +156,6 @@ func (c *embeddedConn) Exec(ctx context.Context, sql string, params ...any) (Res
 	}
 	return execResultFromJSON(body)
 }
-
 func (c *embeddedConn) Insert(ctx context.Context, collection string, payload any) error {
 	_, err := c.invoke(ctx, "insert", map[string]any{
 		"collection": collection,
@@ -180,7 +163,6 @@ func (c *embeddedConn) Insert(ctx context.Context, collection string, payload an
 	})
 	return err
 }
-
 func (c *embeddedConn) BulkInsert(
 	ctx context.Context,
 	collection string,
@@ -199,21 +181,17 @@ func (c *embeddedConn) BulkInsert(
 	}
 	return &result, nil
 }
-
 func (c *embeddedConn) Get(ctx context.Context, collection, id string) ([]byte, error) {
 	return c.invoke(ctx, "get", map[string]any{"collection": collection, "id": id})
 }
-
 func (c *embeddedConn) Delete(ctx context.Context, collection, id string) error {
 	_, err := c.invoke(ctx, "delete", map[string]any{"collection": collection, "id": id})
 	return err
 }
-
 func (c *embeddedConn) Ping(ctx context.Context) error {
 	_, err := c.invoke(ctx, "health", map[string]any{})
 	return err
 }
-
 func (c *embeddedConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

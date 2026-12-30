@@ -3,10 +3,7 @@ from datetime import datetime
 import json
 import os
 import subprocess
-
 from release_artifacts import api, require, selection, verify_source
-
-
 def elapsed(jobs, end):
     starts = [j["started_at"] for j in jobs if j["conclusion"] != "skipped" and j["started_at"]
               and j["name"].startswith(("Build linux-", "Build windows-", "Build macos-", "Build Node addon ",
@@ -15,15 +12,11 @@ def elapsed(jobs, end):
     seconds = (datetime.fromisoformat(end) - min(map(datetime.fromisoformat, starts))).total_seconds()
     require(seconds >= 0, "Build started after publication")
     return int(seconds)
-
-
 def jobs_for(run_id):
     repo = os.environ["GITHUB_REPOSITORY"]
     pages = subprocess.check_output(["gh", "api", "--paginate", "--slurp",
                                      f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=100"])
     return [job for page in json.loads(pages) for job in page["jobs"]]
-
-
 def measure(run_id):
     run = api(f"runs/{run_id}")
     require(run["path"] == ".github/workflows/release.yml" and run["event"] in ("push", "workflow_dispatch")
@@ -42,8 +35,6 @@ def measure(run_id):
         verify_source(api(f"runs/{source_id}"), source, os.environ["GITHUB_REPOSITORY"], sha, run["head_branch"][1:])
         jobs.extend(source)
     return elapsed(jobs, run["updated_at"])
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("run_id", type=int)

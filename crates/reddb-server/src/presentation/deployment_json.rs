@@ -11,55 +11,33 @@ pub(crate) fn deployment_profile_json(profile: DeploymentProfileView) -> JsonVal
     let name = deployment_profile_name(profile);
     let (label, description, allowed, forbidden, opaque, mandatory, warmup, recommended) =
         deployment_profile_contract(profile);
-
-    let mut object = Map::new();
-    object.insert("name".to_string(), JsonValue::String(name.to_string()));
-    object.insert("label".to_string(), JsonValue::String(label.to_string()));
-    object.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    object.insert("allowed_endpoints".to_string(), string_array_json(allowed));
-    object.insert(
-        "forbidden_endpoints".to_string(),
-        string_array_json(forbidden),
-    );
-    object.insert(
-        "host_opaque_endpoints".to_string(),
-        string_array_json(opaque),
-    );
-    object.insert(
-        "mandatory_bootstrap_apis".to_string(),
-        string_array_json(mandatory),
-    );
-    object.insert(
-        "mandatory_warmup_scopes".to_string(),
-        string_array_json(warmup),
-    );
-    object.insert(
-        "recommended_before_traffic".to_string(),
-        string_array_json(recommended),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "name": name.to_string(),
+        "label": label.to_string(),
+        "description": description.to_string(),
+        "allowed_endpoints": string_array_json(allowed),
+        "forbidden_endpoints": string_array_json(forbidden),
+        "host_opaque_endpoints": string_array_json(opaque),
+        "mandatory_bootstrap_apis": string_array_json(mandatory),
+        "mandatory_warmup_scopes": string_array_json(warmup),
+        "recommended_before_traffic": string_array_json(recommended),
+    })
 }
 
 pub(crate) fn deployment_profiles_catalog_json(
     profiles: &[DeploymentProfileView],
     note: &str,
 ) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "profiles".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "profiles": JsonValue::Array(
             profiles
                 .iter()
                 .copied()
                 .map(deployment_profile_json)
                 .collect(),
         ),
-    );
-    object.insert("note".to_string(), JsonValue::String(note.to_string()));
-    JsonValue::Object(object)
+        "note": note.to_string(),
+    })
 }
 
 fn deployment_profile_name(profile: DeploymentProfileView) -> &'static str {

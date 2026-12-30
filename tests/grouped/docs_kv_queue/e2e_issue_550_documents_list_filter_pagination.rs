@@ -14,7 +14,7 @@ use serde_json::{json, Value as JsonValue};
 fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text {field}, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -23,15 +23,15 @@ fn number_field(row: &UnifiedRecord, field: &str) -> f64 {
         Some(Value::Integer(value)) => *value as f64,
         Some(Value::Float(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as f64,
-        other => panic!("expected number {field}, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
 fn spawn_http_server() -> (support::TempDbFile, RedDBRuntime, String) {
     let (db, rt) = support::persistent_runtime("documents-list-http");
     let server = RedDBServer::new(rt.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr").to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("").to_string();
     server.serve_in_background_on(listener);
     (db, rt, addr)
 }
@@ -55,12 +55,7 @@ fn sql_select_with_where_limit_offset_returns_expected_slice() {
         "SELECT event_type, seq FROM issue550_sql_basic \
              WHERE event_type = 'login' ORDER BY seq LIMIT 2 OFFSET 1",
     );
-    assert_eq!(
-        page.result.records.len(),
-        2,
-        "LIMIT 2 should bound the page to 2 rows; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 2);
     assert_eq!(text_field(&page.result.records[0], "event_type"), "login");
     assert_eq!(number_field(&page.result.records[0], "seq"), 2.0);
     assert_eq!(number_field(&page.result.records[1], "seq"), 4.0);
@@ -70,9 +65,7 @@ fn sql_select_with_where_limit_offset_returns_expected_slice() {
 fn sql_create_index_on_document_attribute_registers_and_filters() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_indexed", 10);
-
     rt.exec("CREATE INDEX idx_issue550_event_type ON issue550_sql_indexed (event_type)");
-
     let indices = rt.exec(
         "SELECT name, collection, columns FROM red.indices \
              WHERE collection = 'issue550_sql_indexed'",
@@ -82,7 +75,6 @@ fn sql_create_index_on_document_attribute_registers_and_filters() {
         text_field(&indices.result.records[0], "name"),
         "idx_issue550_event_type"
     );
-
     let page = rt.exec(
         "SELECT event_type, seq FROM issue550_sql_indexed \
              WHERE event_type = 'logout' ORDER BY seq LIMIT 2 OFFSET 1",
@@ -97,32 +89,22 @@ fn sql_create_index_on_document_attribute_registers_and_filters() {
 fn sql_select_with_filter_that_matches_nothing_returns_empty_page() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_empty_filter", 4);
-
     let page = rt.exec(
         "SELECT event_type, seq FROM issue550_sql_empty_filter \
              WHERE event_type = 'never_inserted' LIMIT 5 OFFSET 0",
     );
-    assert!(
-        page.result.records.is_empty(),
-        "non-matching filter should yield zero rows; got {:?}",
-        page.result.records
-    );
+    assert!(page.result.records.is_empty());
 }
 
 #[test]
 fn sql_select_beyond_end_offset_returns_empty_page() {
     let rt = runtime();
     seed_documents(&rt, "issue550_sql_beyond_end", 3);
-
     let page = rt.exec(
         "SELECT event_type, seq FROM issue550_sql_beyond_end \
              ORDER BY seq LIMIT 10 OFFSET 100",
     );
-    assert!(
-        page.result.records.is_empty(),
-        "OFFSET past the end should return zero rows; got {:?}",
-        page.result.records
-    );
+    assert!(page.result.records.is_empty());
 }
 
 #[test]
@@ -135,27 +117,18 @@ fn http_scan_offset_and_limit_paginates_documents() {
         "/collections/issue550_http_scan/scan?offset=0&limit=2",
         None,
     );
-    assert_eq!(status, 200, "first={first}");
-    let items = first["items"].as_array().expect("items array");
-    assert_eq!(
-        items.len(),
-        2,
-        "first page should hold 2 items; got {first}"
-    );
+    assert_eq!(status, 200);
+    let items = first["items"].as_array().expect("");
+    assert_eq!(items.len(), 2);
     let (status, second) = http_request(
         &addr,
         "GET",
         "/collections/issue550_http_scan/scan?offset=2&limit=2",
         None,
     );
-    assert_eq!(status, 200, "second={second}");
-    let second_items = second["items"].as_array().expect("items array");
-    assert_eq!(
-        second_items.len(),
-        2,
-        "second page should hold 2 items; got {second}"
-    );
-
+    assert_eq!(status, 200);
+    let second_items = second["items"].as_array().expect("");
+    assert_eq!(second_items.len(), 2);
     let collect_ids = |array: &[JsonValue]| -> Vec<u64> {
         array
             .iter()
@@ -165,10 +138,7 @@ fn http_scan_offset_and_limit_paginates_documents() {
     let first_ids = collect_ids(items);
     let second_ids = collect_ids(second_items);
     for id in &first_ids {
-        assert!(
-            !second_ids.contains(id),
-            "second page must not repeat first-page ids: first={first_ids:?}, second={second_ids:?}"
-        );
+        assert!(!second_ids.contains(id));
     }
 }
 
@@ -176,19 +146,15 @@ fn http_scan_offset_and_limit_paginates_documents() {
 fn http_scan_beyond_end_offset_returns_empty_page() {
     let (_db, rt, addr) = spawn_http_server();
     seed_documents(&rt, "issue550_http_beyond", 3);
-
     let (status, page) = http_request(
         &addr,
         "GET",
         "/collections/issue550_http_beyond/scan?offset=100&limit=10",
         None,
     );
-    assert_eq!(status, 200, "page={page}");
-    let items = page["items"].as_array().expect("items array");
-    assert!(
-        items.is_empty(),
-        "offset past the end should yield zero items; got {page}"
-    );
+    assert_eq!(status, 200);
+    let items = page["items"].as_array().expect("");
+    assert!(items.is_empty());
 }
 
 #[test]
@@ -205,34 +171,30 @@ fn http_query_with_where_limit_offset_filters_and_paginates() {
                  WHERE event_type = 'login' ORDER BY seq LIMIT 2 OFFSET 1"
         })),
     );
-    assert_eq!(status, 200, "body={body}");
+    assert_eq!(status, 200);
     let records = body["result"]["records"]
         .as_array()
         .or_else(|| body["records"].as_array())
-        .unwrap_or_else(|| panic!("expected records array in {body}"));
-    assert_eq!(
-        records.len(),
-        2,
-        "filtered page should hold 2 rows; got {body}"
-    );
+        .unwrap_or_else(|| panic!("{body}"));
+    assert_eq!(records.len(), 2);
     let field = |record: &JsonValue, name: &str| -> JsonValue {
         record
             .get("values")
             .and_then(|values| values.get(name))
             .cloned()
             .or_else(|| record.get(name).cloned())
-            .unwrap_or_else(|| panic!("expected field {name} in {record}"))
+            .unwrap_or_else(|| panic!("{name} {record}"))
     };
     let seq_value = |record: &JsonValue| -> f64 {
         field(record, "seq")
             .as_f64()
-            .unwrap_or_else(|| panic!("expected numeric seq in {record}"))
+            .unwrap_or_else(|| panic!("{record}"))
     };
     let event_type = |record: &JsonValue| -> String {
         field(record, "event_type")
             .as_str()
             .map(|value| value.to_string())
-            .unwrap_or_else(|| panic!("expected event_type string in {record}"))
+            .unwrap_or_else(|| panic!("{record}"))
     };
     assert_eq!(event_type(&records[0]), "login");
     assert_eq!(seq_value(&records[0]), 2.0);

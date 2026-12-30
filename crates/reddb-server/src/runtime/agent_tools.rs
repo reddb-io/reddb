@@ -88,7 +88,6 @@ impl RedToolCall {
             } => FINAL_QUERY_TOOL,
         }
     }
-
     pub fn arguments_json(&self) -> JsonValue {
         let mut arguments = Map::new();
         match self {
@@ -135,20 +134,12 @@ pub enum ToolExecutionProfile {
 }
 
 fn string_schema(description: &str) -> JsonValue {
-    let mut schema = Map::new();
-    schema.insert("type".to_string(), JsonValue::String("string".to_string()));
-    schema.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(schema)
+    crate::json!({ "type": "string", "description": description.to_string() })
 }
 
 fn params_schema() -> JsonValue {
-    let mut item = Map::new();
-    item.insert(
-        "anyOf".to_string(),
-        JsonValue::Array(
+    let item = crate::json_map!({
+        "anyOf": JsonValue::Array(
             ["null", "boolean", "number", "string", "array", "object"]
                 .into_iter()
                 .map(|kind| {
@@ -158,24 +149,13 @@ fn params_schema() -> JsonValue {
                 })
                 .collect(),
         ),
-    );
-    item.insert(
-        "description".to_string(),
-        JsonValue::String(
-            "Bind value for the matching $N placeholder. Accepts null, boolean, number, string, array, or object."
-                .to_string(),
-        ),
-    );
-    let mut schema = Map::new();
-    schema.insert("type".to_string(), JsonValue::String("array".to_string()));
-    schema.insert("items".to_string(), JsonValue::Object(item));
-    schema.insert(
-        "description".to_string(),
-        JsonValue::String(
-            "Positional bind values for `$1`, `$2`, ... in `sql`. Index 0 binds `$1`.".to_string(),
-        ),
-    );
-    JsonValue::Object(schema)
+        "description": "Bind value for the matching $N placeholder. Accepts null, boolean, number, string, array, or object.",
+    });
+    crate::json!({
+        "type": "array",
+        "items": JsonValue::Object(item),
+        "description": "Positional bind values for `$1`, `$2`, ... in `sql`. Index 0 binds `$1`.",
+    })
 }
 
 fn object_schema(properties: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonValue {
@@ -183,41 +163,29 @@ fn object_schema(properties: Vec<(&str, JsonValue)>, required: &[&str]) -> JsonV
     for (name, schema) in properties {
         property_map.insert(name.to_string(), schema);
     }
-    let mut schema = Map::new();
-    schema.insert("type".to_string(), JsonValue::String("object".to_string()));
-    schema.insert("properties".to_string(), JsonValue::Object(property_map));
-    schema.insert(
-        "required".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "type": "object",
+        "properties": JsonValue::Object(property_map),
+        "required": JsonValue::Array(
             required
                 .iter()
                 .map(|name| JsonValue::String((*name).to_string()))
                 .collect(),
         ),
-    );
-    schema.insert("additionalProperties".to_string(), JsonValue::Bool(false));
-    JsonValue::Object(schema)
+        "additionalProperties": false,
+    })
 }
 
 fn format_schema() -> JsonValue {
-    let mut schema = Map::new();
-    schema.insert("type".to_string(), JsonValue::String("string".to_string()));
-    schema.insert(
-        "enum".to_string(),
-        JsonValue::Array(vec![
-            JsonValue::String("json".to_string()),
-            JsonValue::String("toon".to_string()),
-            JsonValue::String("toonl".to_string()),
+    crate::json!({
+        "type": "string",
+        "enum": JsonValue::Array(vec![
+            JsonValue::String("json".into()),
+            JsonValue::String("toon".into()),
+            JsonValue::String("toonl".into()),
         ]),
-    );
-    schema.insert(
-        "description".to_string(),
-        JsonValue::String(
-            "Output format (`json` default, `toon` compact tabular TOON, or `toonl` line-oriented streaming TOON)."
-                .to_string(),
-        ),
-    );
-    JsonValue::Object(schema)
+        "description": "Output format (`json` default, `toon` compact tabular TOON, or `toonl` line-oriented streaming TOON).",
+    })
 }
 
 fn query_schema(require_agent_fields: bool) -> JsonValue {
@@ -339,9 +307,9 @@ pub fn parse_call(
     arguments: &JsonValue,
     mode: ToolParseMode,
 ) -> RedDBResult<RedToolCall> {
-    let arguments = arguments.as_object().ok_or_else(|| {
-        RedDBError::Query(format!("tool `{name}` arguments must be a JSON object"))
-    })?;
+    let arguments = arguments
+        .as_object()
+        .ok_or_else(|| crate::err!(Query, "tool `{name}` arguments must be a JSON object"))?;
     match name {
         CATALOG_TOOL => Ok(RedToolCall::Catalog),
         DESCRIBE_COLLECTION_TOOL => Ok(RedToolCall::DescribeCollection {
@@ -382,9 +350,10 @@ pub fn parse_call(
                         "explore" => QueryPhase::Explore,
                         "final" => QueryPhase::Final,
                         other => {
-                            return Err(RedDBError::Query(format!(
+                            crate::bail!(
+                                Query,
                                 "tool query phase must be `explore` or `final`, got `{other}`"
-                            )))
+                            )
                         }
                     }
                 }
@@ -397,7 +366,7 @@ pub fn parse_call(
                 phase,
             })
         }
-        other => Err(RedDBError::Query(format!("unsupported tool `{other}`"))),
+        other => Err(crate::err!(Query, "unsupported tool `{other}`")),
     }
 }
 
@@ -411,16 +380,16 @@ fn optional_bounded_string(
     };
     let value = value
         .as_str()
-        .ok_or_else(|| RedDBError::Query(format!("tool argument `{name}` must be a string")))?;
+        .ok_or_else(|| crate::err!(Query, "tool argument `{name}` must be a string"))?;
     let value = value.trim();
     if value.is_empty() {
         return Ok(None);
     }
-    if value.len() > bytes_max {
-        return Err(RedDBError::Query(format!(
-            "tool argument `{name}` exceeds {bytes_max} bytes"
-        )));
-    }
+    crate::bail_if!(
+        value.len() > bytes_max,
+        Query,
+        "tool argument `{name}` exceeds {bytes_max} bytes"
+    );
     Ok(Some(value.to_string()))
 }
 
@@ -430,7 +399,7 @@ fn bounded_string(
     bytes_max: usize,
 ) -> RedDBResult<String> {
     optional_bounded_string(arguments, name, bytes_max)?
-        .ok_or_else(|| RedDBError::Query(format!("tool is missing string argument `{name}`")))
+        .ok_or_else(|| crate::err!(Query, "tool is missing string argument `{name}`"))
 }
 
 fn parse_params(arguments: &Map<String, JsonValue>, bounded: bool) -> RedDBResult<Vec<JsonValue>> {
@@ -439,25 +408,24 @@ fn parse_params(arguments: &Map<String, JsonValue>, bounded: bool) -> RedDBResul
     };
     let params = value
         .as_array()
-        .ok_or_else(|| RedDBError::Query("tool `params` must be an array".to_string()))?;
-    if bounded && params.len() > ASK_QUERY_PARAMETER_COUNT_MAX {
-        return Err(RedDBError::Query(format!(
-            "tool `params` exceeds {ASK_QUERY_PARAMETER_COUNT_MAX} values"
-        )));
-    }
+        .ok_or_else(|| RedDBError::query("tool `params` must be an array"))?;
+    crate::bail_if!(
+        bounded && params.len() > ASK_QUERY_PARAMETER_COUNT_MAX,
+        Query,
+        "tool `params` exceeds {ASK_QUERY_PARAMETER_COUNT_MAX} values"
+    );
     if bounded {
-        let encoded = crate::json::to_vec(value).map_err(|error| {
-            RedDBError::Query(format!("tool `params` cannot be serialized: {error}"))
-        })?;
-        if encoded.len() > ASK_QUERY_PARAMETER_BYTES_MAX {
-            return Err(RedDBError::Query(format!(
-                "tool `params` exceeds {ASK_QUERY_PARAMETER_BYTES_MAX} bytes"
-            )));
-        }
+        let encoded = crate::json::to_vec(value)
+            .map_err(|error| crate::err!(Query, "tool `params` cannot be serialized: {error}"))?;
+        crate::bail_if!(
+            encoded.len() > ASK_QUERY_PARAMETER_BYTES_MAX,
+            Query,
+            "tool `params` exceeds {ASK_QUERY_PARAMETER_BYTES_MAX} bytes"
+        );
     }
     for param in params {
         ParamValue::decode_json(param)
-            .map_err(|error| RedDBError::Query(format!("invalid tool parameter: {error}")))?;
+            .map_err(|error| crate::err!(Query, "invalid tool parameter: {error}"))?;
     }
     Ok(params.to_vec())
 }
@@ -489,7 +457,6 @@ impl<'a> RedToolExecutor<'a> {
             profile,
         }
     }
-
     pub fn execute(&self, call: &RedToolCall) -> RedDBResult<RuntimeQueryResult> {
         let _scope_guard =
             crate::runtime::ask_pipeline::AskScopeGuard::install(self.runtime, self.scope);
@@ -533,11 +500,7 @@ impl<'a> RedToolExecutor<'a> {
             RedToolCall::Query { rql, params, .. } => {
                 let rql = if self.profile == ToolExecutionProfile::Ask {
                     let candidate = validate_candidate(rql)?;
-                    if candidate.disposition != CandidateDisposition::ReadOnly {
-                        return Err(RedDBError::Query(
-                            "ASK common query tool accepts read-only RQL only".to_string(),
-                        ));
-                    }
+                    crate::bail_if!(candidate.disposition != CandidateDisposition::ReadOnly, RedDBError::query("ASK common query tool accepts read-only RQL only"));
                     candidate.rql
                 } else {
                     rql.clone()
@@ -546,7 +509,6 @@ impl<'a> RedToolExecutor<'a> {
             }
         }
     }
-
     fn execute_query(&self, query: &str, params: &[Value]) -> RedDBResult<RuntimeQueryResult> {
         if params.is_empty() {
             self.runtime.execute_query(query)
@@ -559,7 +521,6 @@ impl<'a> RedToolExecutor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
         let mut map = Map::new();
         for (name, value) in entries {
@@ -567,7 +528,6 @@ mod tests {
         }
         JsonValue::Object(map)
     }
-
     #[test]
     fn all_surfaces_share_the_common_read_tool_names() {
         for name in [
@@ -576,28 +536,27 @@ mod tests {
             FIND_FIELD_TOOL,
             QUERY_TOOL,
         ] {
-            assert!(definition(ToolSurface::Ask, name).is_some(), "ASK: {name}");
-            assert!(definition(ToolSurface::Mcp, name).is_some(), "MCP: {name}");
-            assert!(definition(ToolSurface::Acp, name).is_some(), "ACP: {name}");
+            assert!(definition(ToolSurface::Ask, name).is_some());
+            assert!(definition(ToolSurface::Mcp, name).is_some());
+            assert!(definition(ToolSurface::Acp, name).is_some());
         }
         assert!(definition(ToolSurface::Ask, FINAL_QUERY_TOOL).is_some());
         assert!(definition(ToolSurface::Mcp, FINAL_QUERY_TOOL).is_none());
         assert!(definition(ToolSurface::Acp, FINAL_QUERY_TOOL).is_none());
     }
-
     #[test]
     fn native_query_cannot_smuggle_the_final_phase() {
         let call = parse_call(
             QUERY_TOOL,
             &object(vec![
-                ("sql", JsonValue::String("SELECT 1".to_string())),
+                ("sql", JsonValue::String("SELECT 1".into())),
                 ("params", JsonValue::Array(Vec::new())),
-                ("purpose", JsonValue::String("inspect".to_string())),
-                ("phase", JsonValue::String("final".to_string())),
+                ("purpose", JsonValue::String("inspect".into())),
+                ("phase", JsonValue::String("final".into())),
             ]),
             ToolParseMode::AskNative,
         )
-        .expect("native tool call");
+        .expect("");
         assert!(matches!(
             call,
             RedToolCall::Query {
@@ -606,20 +565,19 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn legacy_final_tool_cannot_smuggle_an_exploratory_phase() {
         let call = parse_call(
             FINAL_QUERY_TOOL,
             &object(vec![
-                ("sql", JsonValue::String("SELECT 1".to_string())),
+                ("sql", JsonValue::String("SELECT 1".into())),
                 ("params", JsonValue::Array(Vec::new())),
-                ("purpose", JsonValue::String("answer".to_string())),
-                ("phase", JsonValue::String("explore".to_string())),
+                ("purpose", JsonValue::String("answer".into())),
+                ("phase", JsonValue::String("explore".into())),
             ]),
             ToolParseMode::AskLegacy,
         )
-        .expect("legacy final tool call");
+        .expect("");
         assert!(matches!(
             call,
             RedToolCall::Query {

@@ -117,7 +117,6 @@ fn prepare(
             replay_log,
         } => (reason, set_aside, replay_log),
     };
-
     if let Some(parent) = data_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|err| folder(format!("create {}: {err}", parent.display())))?;
@@ -146,7 +145,6 @@ fn prepare(
             }
         }
     })?;
-
     let name = format!(
         "{}.set-aside-{}-{}",
         reddb_file::layout::data_file_name(data_path),

@@ -1,8 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-
 import { QueueClient, QueueConsumer, RedDBError } from '../src/index.js'
-
 function fakeQueue(responder) {
   const calls = []
   const client = {
@@ -13,14 +11,12 @@ function fakeQueue(responder) {
   }
   return { queue: new QueueClient(client), calls }
 }
-
 test('queue exposes push SQL for string number JSON object priority key and dedup', async () => {
   const { queue, calls } = fakeQueue()
   await queue.push('jobs', 'hello')
   await queue.push('jobs', 42)
   await queue.push('jobs', { task: 'ship', retries: 2 }, { priority: 7 })
   await queue.push('jobs', { task: 'settle' }, { key: "acct'42", dedup: "retry'1" })
-
   assert.deepEqual(calls.map((call) => call.params.sql), [
     "QUEUE PUSH jobs 'hello'",
     'QUEUE PUSH jobs 42',
@@ -28,14 +24,12 @@ test('queue exposes push SQL for string number JSON object priority key and dedu
     `QUEUE PUSH jobs {"task":"settle"} KEY 'acct''42' DEDUP 'retry''1'`,
   ])
 })
-
 test('queue pop and peek return payload arrays with expected count clauses', async () => {
   const { queue, calls } = fakeQueue((_, params) => {
     if (params.sql === 'QUEUE POP jobs') return { rows: [{ payload: 'a' }] }
     if (params.sql === 'QUEUE POP jobs COUNT 0') return { rows: [] }
     return { rows: [{ payload: 'b' }, { payload: 'c' }] }
   })
-
   assert.deepEqual(await queue.pop('jobs'), ['a'])
   assert.deepEqual(await queue.pop('jobs', 0), [])
   assert.deepEqual(await queue.peek('jobs', 2), ['b', 'c'])
@@ -45,13 +39,11 @@ test('queue pop and peek return payload arrays with expected count clauses', asy
     'QUEUE PEEK jobs COUNT 2',
   ])
 })
-
 test('queue len normalizes scalar result and purge returns query result', async () => {
   const { queue, calls } = fakeQueue((_, params) => {
     if (params.sql === 'QUEUE LEN jobs') return { rows: [{ len: 3 }] }
     return { affected: 0, rows: [{ message: "3 messages purged from queue 'jobs'" }] }
   })
-
   assert.equal(await queue.len('jobs'), 3)
   assert.deepEqual(await queue.purge('jobs'), {
     affected: 0,
@@ -62,7 +54,6 @@ test('queue len normalizes scalar result and purge returns query result', async 
     'QUEUE PURGE jobs',
   ])
 })
-
 test('queue readWait uses the native live wait when the transport supports it', async () => {
   const calls = []
   const queue = new QueueClient({
@@ -79,7 +70,6 @@ test('queue readWait uses the native live wait when the transport supports it', 
       }
     },
   })
-
   assert.deepEqual(
     await queue.readWait('jobs', 'worker1', { waitMs: 30000, group: 'workers' }),
     [{ task: 'ship' }],
@@ -95,7 +85,6 @@ test('queue readWait uses the native live wait when the transport supports it', 
     },
   }])
 })
-
 test('queue readWaitEntries preserves delivery metadata for ACK/NACK', async () => {
   const message = {
     message_id: '42',
@@ -104,13 +93,11 @@ test('queue readWaitEntries preserves delivery metadata for ACK/NACK', async () 
     delivery_count: 2,
   }
   const { queue } = fakeQueue(() => ({ rows: [message] }))
-
   assert.deepEqual(
     await queue.readWaitEntries('jobs', 'worker1', { waitMs: 1000 }),
     [message],
   )
 })
-
 test('queue readWait keeps SQL fallback for transports without native wait and COUNT != 1', async () => {
   const calls = []
   const client = {
@@ -121,11 +108,9 @@ test('queue readWait keeps SQL fallback for transports without native wait and C
     },
   }
   const queue = new QueueClient(client)
-
   await queue.readWait('jobs', 'worker1', { waitMs: 5000, count: 4 })
   client.nativeQueueWait = false
   await queue.readWait('jobs', 'worker1', { waitMs: 5000 })
-
   assert.deepEqual(calls, [
     {
       method: 'query',
@@ -137,7 +122,6 @@ test('queue readWait keeps SQL fallback for transports without native wait and C
     },
   ])
 })
-
 test('queue readWait requires explicit non-negative integer waitMs', async () => {
   const { queue, calls } = fakeQueue()
   await assert.rejects(
@@ -154,7 +138,6 @@ test('queue readWait requires explicit non-negative integer waitMs', async () =>
   )
   assert.equal(calls.length, 0)
 })
-
 test('queue rejects invalid names counts and priorities before query', async () => {
   const { queue, calls } = fakeQueue()
   assert.throws(() => queue.push('bad-name', 'x'), (err) => {
@@ -166,7 +149,6 @@ test('queue rejects invalid names counts and priorities before query', async () 
   assert.throws(() => queue.push('jobs', 'x', { priority: 1.5 }), /priority must be an integer/)
   assert.equal(calls.length, 0)
 })
-
 test('queue rejects ordering key with delayed availability before query', () => {
   const { queue, calls } = fakeQueue()
   assert.throws(
@@ -188,20 +170,17 @@ test('queue rejects ordering key with delayed availability before query', () => 
   )
   assert.equal(calls.length, 0)
 })
-
 test('scoped queue binds the queue name once', async () => {
   const { queue, calls } = fakeQueue((_, params) => {
     if (params.sql === 'QUEUE LEN jobs') return { rows: [{ len: 2 }] }
     return { rows: [] }
   })
   const jobs = queue.scope('jobs')
-
   await jobs.push({ task: 'ship' })
   assert.equal(await jobs.len(), 2)
   await jobs.ack("delivery'1")
   await jobs.nack('delivery-2', { delay: '5s' })
   await jobs.extend('delivery-3')
-
   assert.deepEqual(calls.map((call) => call.params.sql), [
     'QUEUE PUSH jobs {"task":"ship"}',
     'QUEUE LEN jobs',
@@ -210,7 +189,6 @@ test('scoped queue binds the queue name once', async () => {
     "QUEUE EXTEND jobs WITH delivery_id = 'delivery-3'",
   ])
 })
-
 test('scoped queue rejects missing scope and invalid retry delay', async () => {
   const { queue, calls } = fakeQueue()
   assert.throws(() => queue.scope(''), /non-empty queue name/)
@@ -220,7 +198,6 @@ test('scoped queue rejects missing scope and invalid retry delay', async () => {
   )
   assert.equal(calls.length, 0)
 })
-
 test('queue consumer waits, handles, ACKs, and stops gracefully', async () => {
   const calls = []
   let waits = 0
@@ -248,10 +225,8 @@ test('queue consumer waits, handles, ACKs, and stops gracefully', async () => {
       worker.requestStop()
     },
   })
-
   worker.start()
   await worker.finished()
-
   assert.deepEqual(handled, [{ task: 'ship' }])
   assert.equal(worker.status.isRunning, false)
   assert.deepEqual(calls, [
@@ -267,7 +242,6 @@ test('queue consumer waits, handles, ACKs, and stops gracefully', async () => {
     },
   ])
 })
-
 test('queue consumer NACKs handler failures and reports them', async () => {
   const calls = []
   const errors = []
@@ -298,17 +272,14 @@ test('queue consumer NACKs handler failures and reports them', async () => {
       errors.push(error.message)
     },
   })
-
   worker.start()
   await worker.finished()
-
   assert.deepEqual(errors, ['handler failed'])
   assert.deepEqual(calls.at(-1), {
     method: 'query',
     params: { sql: "QUEUE NACK jobs WITH delivery_id = 'd1' WITH DELAY 2s" },
   })
 })
-
 test('queue consumer reports ACK failure without issuing NACK', async () => {
   const calls = []
   const errors = []
@@ -336,14 +307,11 @@ test('queue consumer reports ACK failure without issuing NACK', async () => {
       errors.push(error.message)
     },
   })
-
   worker.start()
   await worker.finished()
-
   assert.deepEqual(errors, ['ACK response lost'])
   assert.equal(calls.some((call) => call.params?.sql?.startsWith('QUEUE NACK')), false)
 })
-
 test('queue consumer backs off after receive failures instead of hot-looping', async () => {
   const attempts = []
   const errors = []
@@ -367,15 +335,12 @@ test('queue consumer backs off after receive failures instead of hot-looping', a
       errors.push(error.message)
     },
   })
-
   worker.start()
   await worker.finished()
-
   assert.deepEqual(errors, ['receive failed'])
   assert.equal(attempts.length, 2)
   assert.ok(attempts[1] - attempts[0] >= 15)
 })
-
 test('queue consumer pause waits before starting another receive', async () => {
   let releaseFirst
   const firstReceive = new Promise((resolve) => { releaseFirst = resolve })
@@ -396,7 +361,6 @@ test('queue consumer pause waits before starting another receive', async () => {
     waitMs: 1000,
     async handleMessage() {},
   })
-
   worker.start()
   worker.pause()
   releaseFirst()
@@ -405,12 +369,10 @@ test('queue consumer pause waits before starting another receive', async () => {
   assert.deepEqual(worker.status, {
     state: 'paused', isRunning: true, isPaused: true, inFlight: 0, concurrency: 1,
   })
-
   worker.resume()
   await worker.finished()
   assert.equal(receives, 2)
 })
-
 test('queue consumer extends the lease while a handler is active', async () => {
   const calls = []
   let releaseHandler
@@ -440,10 +402,8 @@ test('queue consumer extends the lease while a handler is active', async () => {
       void worker.stop()
     },
   })
-
   worker.start()
   await worker.finished()
-
   assert.equal(
     calls.some((call) => call.params?.sql === "QUEUE EXTEND jobs WITH delivery_id = 'd1'"),
     true,
@@ -453,7 +413,6 @@ test('queue consumer extends the lease while a handler is active', async () => {
     true,
   )
 })
-
 test('queue consumer never ACKs or NACKs after losing the delivery lease', async () => {
   const calls = []
   const errors = []
@@ -485,15 +444,12 @@ test('queue consumer never ACKs or NACKs after losing the delivery lease', async
       void worker.stop()
     },
   })
-
   worker.start()
   await worker.finished()
-
   assert.deepEqual(errors, ['lease lost'])
   assert.equal(calls.some((call) => call.params?.sql?.startsWith('QUEUE ACK')), false)
   assert.equal(calls.some((call) => call.params?.sql?.startsWith('QUEUE NACK')), false)
 })
-
 test('queue consumer timeout aborts cooperatively before NACK', async () => {
   const calls = []
   const errors = []
@@ -524,17 +480,14 @@ test('queue consumer timeout aborts cooperatively before NACK', async () => {
       void worker.stop()
     },
   })
-
   worker.start()
   await worker.finished()
-
   assert.deepEqual(errors, [{ code: 'QUEUE_HANDLER_TIMEOUT', abortedBeforeReport: true }])
   assert.equal(
     calls.some((call) => call.params?.sql === "QUEUE NACK jobs WITH delivery_id = 'd1'"),
     true,
   )
 })
-
 test('queue consumer processes up to the configured concurrency', async () => {
   let nextDelivery = 1
   let active = 0
@@ -575,10 +528,8 @@ test('queue consumer processes up to the configured concurrency', async () => {
       }
     },
   })
-
   worker.start()
   await worker.finished()
-
   assert.equal(maxActive, 2)
   assert.equal(handled, 2)
   assert.equal(worker.status.concurrency, 2)

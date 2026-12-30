@@ -5,7 +5,6 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import { wasiSdk } from './wasi-sdk.mjs'
-
 const root = fileURLToPath(new URL('../../../', import.meta.url))
 const out = resolve(root, 'packages/browser/src/wasm')
 const toolchain = readFileSync(join(root, 'rust-toolchain.toml'), 'utf8').match(/channel\s*=\s*"([^"]+)"/)[1]

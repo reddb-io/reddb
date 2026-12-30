@@ -67,7 +67,6 @@ impl Definitions {
         }
         Ok(definitions)
     }
-
     pub(crate) fn to_line(&self) -> JsonValue {
         let collections: Vec<JsonValue> = self
             .collections
@@ -95,7 +94,6 @@ impl Definitions {
             "definitions": definitions,
         })
     }
-
     fn from_json(value: &JsonValue) -> Option<Self> {
         let texts = |value: &JsonValue| -> Option<Vec<String>> {
             value
@@ -172,11 +170,9 @@ impl Contents {
             }
         }
     }
-
     pub(crate) fn has_definitions(&self) -> bool {
         self.definitions.is_some()
     }
-
     pub(crate) fn prepare(
         self,
         rt: &RedDBRuntime,
@@ -192,7 +188,6 @@ impl Contents {
         if let Some(new_name) = rename {
             definitions.rename(new_name)?;
         }
-
         let defined: BTreeSet<&str> = definitions
             .collections
             .iter()
@@ -268,7 +263,6 @@ impl Contents {
                 unprotected.join("; ")
             ));
         }
-
         for (definition, statements) in &parsed {
             let name = definition.collection.as_str();
             if !exists(name) {

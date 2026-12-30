@@ -13,21 +13,18 @@ use reddb_types::Value;
 
 fn scalar(rt: &RedDBRuntime, sql: &str) -> Value {
     let result = exec(rt, sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     result.result.records[0]
         .get("value")
-        .unwrap_or_else(|| panic!("missing value column for {sql}: {result:?}"))
+        .unwrap_or_else(|| panic!("{sql} {result:?}"))
         .clone()
 }
 
 fn assert_float(actual: &Value, expected: f64, sql: &str) {
     let Value::Float(actual) = actual else {
-        panic!("expected float {expected} for {sql}, got {actual:?}");
+        panic!("{expected} {sql} {actual:?}");
     };
-    assert!(
-        (actual - expected).abs() < 1e-12,
-        "expected {expected} for {sql}, got {actual}"
-    );
+    assert!((actual - expected).abs() < 1e-12);
 }
 
 #[rustfmt::skip]
@@ -52,7 +49,7 @@ macro_rules! exact_function_cases {
             "CRON",
             "SELECT CRON('0 9 * * *', 'UTC') AS value",
             Value::Cron(std::sync::Arc::new(
-                reddb_types::CronSchedule::new("0 9 * * *", "UTC").expect("schedule")
+                reddb_types::CronSchedule::new("0 9 * * *", "UTC").expect("")
             ))
         );
         $case!(
@@ -91,7 +88,7 @@ macro_rules! exact_function_cases {
         $case!("MONEY_ASSET", "SELECT MONEY_ASSET(MONEY('USD 12.34')) AS value", Value::AssetCode("USD".to_string()));
         $case!("MONEY_MINOR", "SELECT MONEY_MINOR(MONEY('USD 12.34')) AS value", Value::BigInt(1_234));
         $case!("MONEY_SCALE", "SELECT MONEY_SCALE(MONEY('USD 12.34')) AS value", Value::Integer(2));
-        $case!("TEMPERATURE", "SELECT TEMPERATURE('20 C') AS value", Value::Temperature(reddb_types::Temperature::new(20, 0, reddb_types::TemperatureUnit::Celsius).expect("valid temperature")));
+        $case!("TEMPERATURE", "SELECT TEMPERATURE('20 C') AS value", Value::Temperature(reddb_types::Temperature::new(20, 0, reddb_types::TemperatureUnit::Celsius).expect("")));
         $case!("TEMPERATURE_UNIT", "SELECT TEMPERATURE_UNIT(TEMPERATURE('20 C')) AS value", Value::text("C"));
         $case!("JSON_PARSE", "SELECT JSON_PARSE('{\"a\":1}') AS value", Value::Json(br#"{"a":1}"#.to_vec()));
         $case!("JSON_EXTRACT", "SELECT JSON_EXTRACT('{\"a\":\"x\"}', '$.a') AS value", Value::text("\"x\""));
@@ -148,7 +145,7 @@ fn pure_native_functions_return_their_documented_values() {
     let rt = runtime();
     macro_rules! exact_case {
         ($name:expr, $sql:expr, $expected:expr) => {
-            assert_eq!(scalar(&rt, $sql), $expected, "{}", $name)
+            assert_eq!(scalar(&rt, $sql), $expected)
         };
     }
     macro_rules! float_case {
@@ -190,8 +187,7 @@ fn json_paths_preserve_keys_and_distinguish_json_null_from_sql_null() {
     ] {
         assert_eq!(
             scalar(&rt, &format!("SELECT {expression} AS value")),
-            expected,
-            "{expression}"
+            expected
         );
     }
     for call in [
@@ -201,11 +197,9 @@ fn json_paths_preserve_keys_and_distinguish_json_null_from_sql_null() {
         "JSON_EXTRACT_PATH_TEXT('{}')",
         "JSONB_TYPEOF('1', '2')",
     ] {
-        assert!(
-            rt.execute_query(&format!("SELECT {call} AS value"))
-                .is_err(),
-            "{call}"
-        );
+        assert!(rt
+            .execute_query(&format!("SELECT {call} AS value"))
+            .is_err());
     }
 }
 
@@ -301,8 +295,8 @@ fn null_json_paths_never_match_negated_comparisons_in_writes() {
             ] {
                 let sql = format!("{prefix} WHERE {query}");
                 let answer = exec(&rt, &sql);
-                assert!(answer.result.records.is_empty(), "{sql}");
-                assert_eq!(answer.affected_rows, 0, "{sql}");
+                assert!(answer.result.records.is_empty());
+                assert_eq!(answer.affected_rows, 0);
             }
         }
     }
@@ -328,7 +322,7 @@ fn json_keys_and_path_types_are_checked_before_mutations() {
             format!("UPDATE orders SET name = 'changed' WHERE {expression} IS NULL"),
             format!("DELETE FROM orders WHERE {expression} IS NULL"),
         ] {
-            assert!(rt.execute_query(&sql).is_err(), "{sql}");
+            assert!(rt.execute_query(&sql).is_err());
         }
     }
     assert_eq!(
@@ -359,7 +353,7 @@ fn json_array_projection_keeps_nested_lengths_and_types() {
         .iter()
         .map(|r| {
             let Some(Value::Json(bytes)) = r.get("v") else {
-                panic!("expected array")
+                panic!()
             };
             bytes.as_slice()
         })
@@ -378,10 +372,10 @@ fn document_json_paths_keep_numbers_distinct_from_tagged_objects() {
         r#"INSERT INTO docs DOCUMENT VALUES ({"n":18446744073709551615,"a":[18446744073709551615],"obj":{"$decimal":"18446744073709551615"}})"#,
     );
     let Value::Json(wire) = scalar(&rt, "SELECT body AS value FROM docs") else {
-        panic!("expected a JSON body");
+        panic!();
     };
     let text = std::str::from_utf8(&wire).unwrap();
-    assert_eq!(text.matches("$decimal").count(), 2, "{text}");
+    assert_eq!(text.matches("$decimal").count(), 2);
     for input in [
         "CAST(body AS JSONB)",
         "COALESCE(body,body)",
@@ -421,11 +415,7 @@ fn extract_calendar_fields_preserve_dates_before_and_after_the_epoch() {
         ("EPOCH", "TIMESTAMP '1969-12-31 23:59:59.999'", "-0.001000"),
     ] {
         let sql = format!("SELECT EXTRACT({field} FROM {input}) AS value");
-        assert_eq!(
-            scalar(&rt, &sql),
-            Value::DecimalText(expected.into()),
-            "{sql}"
-        );
+        assert_eq!(scalar(&rt, &sql), Value::DecimalText(expected.into()));
     }
     assert_eq!(
         scalar(&rt, "SELECT EXTRACT(YEAR FROM NULL) AS value"),
@@ -478,7 +468,6 @@ fn aggregate_functions_fold_real_rows_and_ignore_nulls() {
         "INSERT INTO samples (id, n, label) VALUES \
          (1, 1.0, 'a'), (2, 2.0, 'b'), (3, 3.0, 'c'), (4, NULL, NULL)",
     );
-
     let result = exec(
         &rt,
         "SELECT COUNT(*) AS row_count, COUNT(n) AS present, SUM(n) AS total, AVG(n) AS mean, \
@@ -493,13 +482,9 @@ fn aggregate_functions_fold_real_rows_and_ignore_nulls() {
     assert_eq!(row.get("mean"), Some(&Value::Float(2.0)));
     assert_eq!(row.get("least"), Some(&Value::Float(1.0)));
     assert_eq!(row.get("greatest"), Some(&Value::text("c")));
+    assert_float(row.get("variance").expect(""), 2.0 / 3.0, "VARIANCE(n)");
     assert_float(
-        row.get("variance").expect("variance"),
-        2.0 / 3.0,
-        "VARIANCE(n)",
-    );
-    assert_float(
-        row.get("stddev").expect("stddev"),
+        row.get("stddev").expect(""),
         (2.0_f64 / 3.0).sqrt(),
         "STDDEV(n)",
     );
@@ -515,7 +500,6 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
         &rt,
         "INSERT INTO places (id, loc) VALUES (1, '38.76,-77.15')",
     );
-
     let cell = reddb::geo::h3::lat_lng_to_cell(38.76, -77.15, 9);
     assert_eq!(
         scalar(&rt, "SELECT H3_INDEX(38.76, -77.15, 9) AS value"),
@@ -525,7 +509,6 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
         scalar(&rt, "SELECT H3_CELL(loc, 9) AS value FROM places"),
         Value::UnsignedInteger(cell)
     );
-
     let parent = reddb::geo::h3::cell_to_parent(cell, 4);
     assert_eq!(
         scalar(
@@ -534,35 +517,31 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
         ),
         Value::UnsignedInteger(parent)
     );
-
     let centre = scalar(&rt, &format!("SELECT H3_TO_LATLNG({cell}) AS value"));
     let Value::Array(centre) = centre else {
-        panic!("H3_TO_LATLNG must return [lat, lon]");
+        panic!();
     };
     assert_eq!(centre.len(), 2);
     let Value::Float(lat) = &centre[0] else {
-        panic!("latitude")
+        panic!()
     };
     let Value::Float(lon) = &centre[1] else {
-        panic!("longitude")
+        panic!()
     };
-    assert!((lat - 38.76).abs() < 0.01, "cell latitude {lat}");
-    assert!((lon + 77.15).abs() < 0.01, "cell longitude {lon}");
-
+    assert!((lat - 38.76).abs() < 0.01);
+    assert!((lon + 77.15).abs() < 0.01);
     let ring = scalar(&rt, &format!("SELECT H3_RING({cell}, 1) AS value"));
     let Value::Array(ring) = ring else {
-        panic!("H3_RING must return cells");
+        panic!();
     };
     assert_eq!(ring.len(), 7);
     assert!(ring.contains(&Value::UnsignedInteger(cell)));
-
     let inside = exec(
         &rt,
         "SELECT id FROM places WHERE GEO_WITHIN(loc, \
          POLYGON((38.70 -77.20), (38.80 -77.20), (38.80 -77.05), (38.70 -77.05)))",
     );
     assert_eq!(inside.result.records.len(), 1);
-
     let distance = scalar(
         &rt,
         "SELECT GEO_DISTANCE(48.8566, 2.3522, 51.5074, -0.1278) AS value",
@@ -573,25 +552,17 @@ fn geographic_and_h3_functions_preserve_spatial_relationships() {
     );
     assert_eq!(distance, haversine);
     let Value::Float(distance) = distance else {
-        panic!("distance")
+        panic!()
     };
-    assert!(
-        (340.0..350.0).contains(&distance),
-        "Paris-London: {distance}"
-    );
-
+    assert!((340.0..350.0).contains(&distance));
     let vincenty = scalar(
         &rt,
         "SELECT VINCENTY(48.8566, 2.3522, 51.5074, -0.1278) AS value",
     );
     let Value::Float(vincenty) = vincenty else {
-        panic!("vincenty")
+        panic!()
     };
-    assert!(
-        (340.0..350.0).contains(&vincenty),
-        "Paris-London: {vincenty}"
-    );
-
+    assert!((340.0..350.0).contains(&vincenty));
     let bearing = scalar(&rt, "SELECT GEO_BEARING(0.0, 0.0, 1.0, 0.0) AS value");
     assert_float(&bearing, 0.0, "GEO_BEARING north");
 }
@@ -633,8 +604,7 @@ fn session_names_without_parentheses_return_one_value() {
     ] {
         assert_eq!(
             scalar(&rt, &format!("SELECT {name} AS value")),
-            Value::text(expected),
-            "{name}"
+            Value::text(expected)
         );
     }
     let both = exec(&rt, "SELECT CURRENT_USER, current_role");
@@ -659,26 +629,24 @@ fn volatile_session_and_password_functions_use_runtime_context() {
     clear_current_tenant();
     clear_current_auth_identity();
     let rt = runtime();
-
     let before_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("system clock")
+        .expect("")
         .as_millis() as i64;
     for name in ["NOW", "CURRENT_TIMESTAMP"] {
         let Value::TimestampMs(value) = scalar(&rt, &format!("SELECT {name}() AS value")) else {
-            panic!("{name} must return TimestampMs");
+            panic!("{name}");
         };
         let after_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("system clock")
+            .expect("")
             .as_millis() as i64;
-        assert!((before_ms..=after_ms).contains(&value), "{name}: {value}");
+        assert!((before_ms..=after_ms).contains(&value));
     }
     assert!(matches!(
         scalar(&rt, "SELECT CURRENT_DATE() AS value"),
         Value::Date(_)
     ));
-
     exec(&rt, "SET TENANT 'native-functions'");
     exec(
         &rt,
@@ -705,7 +673,6 @@ fn volatile_session_and_password_functions_use_runtime_context() {
         scalar(&rt, "SELECT CURRENT_ROLE() AS value"),
         Value::text("read")
     );
-
     assert_eq!(
         scalar(
             &rt,
@@ -728,9 +695,9 @@ fn uuid_functions_return_a_new_uuid_each_time() {
     for name in UUID_FUNCTIONS {
         let sql = format!("SELECT {name}() AS value");
         let (first, second) = (scalar(&rt, &sql), scalar(&rt, &sql));
-        assert!(matches!(first, Value::Uuid(_)), "{name}: {first:?}");
-        assert!(matches!(second, Value::Uuid(_)), "{name}: {second:?}");
-        assert_ne!(first, second, "{name}");
+        assert!(matches!(first, Value::Uuid(_)));
+        assert!(matches!(second, Value::Uuid(_)));
+        assert_ne!(first, second);
     }
 }
 
@@ -785,7 +752,6 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         "INSERT INTO rounded (id, f, d, n) VALUES
          (1, 2.345, 2.345, 1250), (2, 2.341, 2.341, 1249), (3, NULL, NULL, NULL)",
     );
-
     for (sql, expected) in [
         ("SELECT ROUND(2.345, 2) AS value", Value::Float(2.35)),
         ("SELECT ROUND(1234, -2) AS value", Value::Integer(1200)),
@@ -828,7 +794,7 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
             Value::Float(2.35),
         ),
     ] {
-        assert_eq!(scalar(&rt, sql), expected, "{sql}");
+        assert_eq!(scalar(&rt, sql), expected);
     }
     let sql = "SELECT id FROM rounded WHERE id < 3 ORDER BY ROUND(f, 1), id DESC";
     let ids: Vec<_> = exec(&rt, sql)
@@ -837,12 +803,7 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         .iter()
         .map(|row| row.get("id").cloned())
         .collect();
-    assert_eq!(
-        ids,
-        [Some(Value::Integer(2)), Some(Value::Integer(1))],
-        "{sql}"
-    );
-
+    assert_eq!(ids, [Some(Value::Integer(2)), Some(Value::Integer(1))]);
     for sql in [
         "SELECT ROUND(2.345, 1.5) AS value",
         "SELECT ROUND(f, 1.5) AS value FROM rounded",
@@ -851,10 +812,7 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         "SELECT ROUND(a.f, 1.5) AS value FROM rounded a JOIN rounded b ON a.id = b.id",
     ] {
         let error = rt.execute_query(sql).expect_err(sql).to_string();
-        assert!(
-            error.contains("ROUND: the second argument must be a whole number"),
-            "{sql}: {error}"
-        );
+        assert!(error.contains("ROUND: the second argument must be a whole number"));
     }
     exec(&rt, "CREATE TABLE labels (id INTEGER, label TEXT)");
     exec(&rt, "INSERT INTO labels (id, label) VALUES (1, 'low')");
@@ -863,10 +821,7 @@ fn round_keeps_the_given_places_in_every_part_of_a_query() {
         "CREATE VIEW rounded_labels AS SELECT ROUND(label, 2) AS value FROM labels",
     );
     let error = rt.exec_err("SELECT * FROM rounded_labels").to_string();
-    assert!(
-        error.contains("ROUND: the first argument must be a number"),
-        "{error}"
-    );
+    assert!(error.contains("ROUND: the first argument must be a number"));
 }
 
 #[test]
@@ -877,7 +832,6 @@ fn json_build_array_preserves_document_numbers_qualified_by_table_or_alias() {
         &rt,
         r#"INSERT INTO docs DOCUMENT VALUES ({"id":2,"docs":0,"d":0,"items":[1],"n":18446744073709551615})"#,
     );
-
     for sql in [
         "SELECT JSON_BUILD_ARRAY(docs.body.n,JSON_ARRAY_LENGTH(body.items)) AS value \
          FROM docs WHERE id=2",
@@ -886,18 +840,13 @@ fn json_build_array_preserves_document_numbers_qualified_by_table_or_alias() {
     ] {
         assert_eq!(
             scalar(&rt, sql),
-            Value::Json(b"[18446744073709551615,1]".to_vec()),
-            "{sql}"
+            Value::Json(b"[18446744073709551615,1]".to_vec())
         );
     }
     let sql = "SELECT JSON_EXTRACT_PATH_TEXT(\
         JSON_BUILD_ARRAY(docs.body.n,JSON_ARRAY_LENGTH(body.items)), '0') AS value \
         FROM docs WHERE id=2";
-    assert_eq!(
-        scalar(&rt, sql),
-        Value::text("18446744073709551615"),
-        "{sql}"
-    );
+    assert_eq!(scalar(&rt, sql), Value::text("18446744073709551615"));
 }
 
 #[test]
@@ -922,14 +871,12 @@ fn json_builders_keep_dotted_document_numbers_distinct_from_objects() {
         JSON_EXTRACT_PATH_TEXT(JSON_BUILD_OBJECT('v',docs.body.n),'v') = '18446744073709551615' \
         AND JSONB_EXTRACT_PATH_TEXT(JSON_BUILD_ARRAY(body.obj),'0','$decimal') = '18446744073709551615'";
     assert_eq!(exec(&rt, delete_number).affected_rows, 1);
-
     exec(
         &rt,
         r#"INSERT INTO docs DOCUMENT VALUES ({"N":18446744073709551615,"OBJ":18446744073709551615,"obj":{"$decimal":"18446744073709551615"}})"#,
     );
     assert_eq!(exec(&rt, delete_tag).affected_rows, 0);
     assert_eq!(exec(&rt, delete_number).affected_rows, 1);
-
     exec(
         &rt,
         r#"INSERT INTO docs DOCUMENT VALUES ({"n":18446744073709551615,"body.n":{"$decimal":"18446744073709551615"}})"#,
@@ -1116,11 +1063,11 @@ fn wrapped_document_numbers_and_numeric_strings_keep_their_types() {
         for (id, expected) in [(1, "number"), (2, "string")] {
             for expr in [kind, "body.kind"] {
                 let sql = format!("SELECT {expr} AS value FROM docs WHERE id = {id}");
-                assert_eq!(scalar(&rt, &sql), Value::text(expected), "{sql}");
+                assert_eq!(scalar(&rt, &sql), Value::text(expected));
             }
         }
         let sql = format!("DELETE FROM docs WHERE {kind} = 'number'");
-        assert_eq!(exec(&rt, &sql).affected_rows, 1, "{sql}");
+        assert_eq!(exec(&rt, &sql).affected_rows, 1);
         assert_eq!(
             scalar(&rt, "SELECT id AS value FROM docs"),
             Value::Integer(2)
@@ -1139,18 +1086,18 @@ fn json_paths_do_not_reparse_document_strings_as_arrays() {
         for (id, expected) in [(1, Value::text("1")), (2, Value::Null)] {
             for path in ["body.items,'0'", "body,'items','0'"] {
                 let sql = format!("SELECT {name}({path}) AS value FROM docs WHERE id = {id}");
-                assert_eq!(scalar(&rt, &sql), expected, "{sql}");
+                assert_eq!(scalar(&rt, &sql), expected);
             }
         }
         let predicate = format!("{name}(body.items,'0') = '1'");
         let update = format!("UPDATE docs SET id = 3 WHERE {predicate}");
-        assert_eq!(exec(&rt, &update).affected_rows, 1, "{update}");
+        assert_eq!(exec(&rt, &update).affected_rows, 1);
         let select = format!("SELECT id AS value FROM docs WHERE {predicate}");
-        assert_eq!(scalar(&rt, &select), Value::Integer(3), "{select}");
+        assert_eq!(scalar(&rt, &select), Value::Integer(3));
         let delete = format!("DELETE FROM docs WHERE {predicate}");
-        assert_eq!(exec(&rt, &delete).affected_rows, 1, "{delete}");
+        assert_eq!(exec(&rt, &delete).affected_rows, 1);
         let invalid = format!("DELETE FROM docs WHERE {name}(body.items,body.id) IS NULL");
-        assert!(rt.execute_query(&invalid).is_err(), "{invalid}");
+        assert!(rt.execute_query(&invalid).is_err());
         assert_eq!(
             scalar(&rt, "SELECT id AS value FROM docs"),
             Value::Integer(2)
@@ -1175,12 +1122,12 @@ fn json_functions_parse_identical_text_only_from_the_selected_sql_literal() {
         let path = format!("JSONB_EXTRACT_PATH_TEXT({input},'0')");
         for (id, kind, item) in [(1, "string", Value::Null), (2, "array", Value::text("1"))] {
             let sql = format!("SELECT JSON_TYPEOF({input}) AS value FROM docs WHERE id = {id}");
-            assert_eq!(scalar(&rt, &sql), Value::text(kind), "{sql}");
+            assert_eq!(scalar(&rt, &sql), Value::text(kind));
             let sql = format!("SELECT {path} AS value FROM docs WHERE id = {id}");
-            assert_eq!(scalar(&rt, &sql), item, "{sql}");
+            assert_eq!(scalar(&rt, &sql), item);
         }
         let sql = format!("DELETE FROM docs WHERE {path} = '1'");
-        assert_eq!(exec(&rt, &sql).affected_rows, 1, "{sql}");
+        assert_eq!(exec(&rt, &sql).affected_rows, 1);
         assert_eq!(
             scalar(&rt, "SELECT id AS value FROM docs"),
             Value::Integer(1)
@@ -1203,8 +1150,7 @@ fn native_json_projection_keeps_array_like_document_strings_as_text() {
         );
         assert_eq!(
             scalar(&rt, &sql),
-            Value::Json(br#"["string",null,1]"#.to_vec()),
-            "{sql}"
+            Value::Json(br#"["string",null,1]"#.to_vec())
         );
     }
 }
@@ -1225,9 +1171,8 @@ fn document_assignments_keep_json_strings_distinct_from_sql_text_columns() {
     assert_eq!(exec(&rt, update).affected_rows, 2);
     for (id, expected) in [(1, Value::Null), (2, Value::text("1"))] {
         let sql = format!("SELECT body.first_item AS value FROM docs WHERE id = {id}");
-        assert_eq!(scalar(&rt, &sql), expected, "{sql}");
+        assert_eq!(scalar(&rt, &sql), expected);
     }
-
     exec(
         &rt,
         "CREATE TABLE plain (id INTEGER, body JSON, n TEXT, label TEXT)",
@@ -1274,15 +1219,14 @@ fn document_json_functions_do_not_substitute_row_metadata_for_missing_fields() {
         (5, "old", r#"["boolean",1]"#),
     ] {
         let sql = format!("SELECT label AS value FROM docs WHERE id = {id}");
-        assert_eq!(scalar(&rt, &sql), Value::text(label), "{sql}");
+        assert_eq!(scalar(&rt, &sql), Value::text(label));
         let sql = format!(
             "SELECT id, body, JSON_BUILD_ARRAY(JSONB_TYPEOF(body.kind), \
                            JSON_ARRAY_LENGTH(body.items)) AS value FROM docs WHERE id = {id}"
         );
         assert_eq!(
             scalar(&rt, &sql),
-            Value::Json(projected.as_bytes().to_vec()),
-            "{sql}"
+            Value::Json(projected.as_bytes().to_vec())
         );
     }
     let update = "UPDATE docs SET label = JSON_TYPEOF(COALESCE(docs.body.kind, '[1]'))";
@@ -1295,7 +1239,7 @@ fn document_json_functions_do_not_substitute_row_metadata_for_missing_fields() {
         (5, "boolean"),
     ] {
         let sql = format!("SELECT label AS value FROM docs WHERE id = {id}");
-        assert_eq!(scalar(&rt, &sql), Value::text(kind), "{sql}");
+        assert_eq!(scalar(&rt, &sql), Value::text(kind));
     }
     exec(
         &rt,
@@ -1309,7 +1253,7 @@ fn document_json_functions_do_not_substitute_row_metadata_for_missing_fields() {
     assert_eq!(exec(&rt, delete).affected_rows, 1);
     for id in [1, 3, 4, 5] {
         let sql = format!("SELECT id AS value FROM docs WHERE id = {id}");
-        assert_eq!(scalar(&rt, &sql), Value::Integer(id), "{sql}");
+        assert_eq!(scalar(&rt, &sql), Value::Integer(id));
     }
 }
 
@@ -1330,13 +1274,9 @@ fn native_json_typeof_distinguishes_missing_fields_from_explicit_null() {
         (2, r#"["null",1]"#, Value::text("null")),
     ] {
         let sql = format!("SELECT {projection} AS value FROM docs WHERE id = {id}");
-        assert_eq!(
-            scalar(&rt, &sql),
-            Value::Json(json.as_bytes().to_vec()),
-            "{sql}"
-        );
+        assert_eq!(scalar(&rt, &sql), Value::Json(json.as_bytes().to_vec()));
         let sql = format!("SELECT body.kind AS value FROM docs WHERE id = {id}");
-        assert_eq!(scalar(&rt, &sql), kind, "{sql}");
+        assert_eq!(scalar(&rt, &sql), kind);
     }
     let delete = "DELETE FROM docs WHERE JSON_TYPEOF(body.n) = 'null'";
     assert_eq!(exec(&rt, delete).affected_rows, 1);
@@ -1366,11 +1306,7 @@ fn every_catalog_function_has_a_public_sql_contract() {
     covered.extend(GEOGRAPHIC_FUNCTIONS);
     covered.extend(CONTEXT_FUNCTIONS);
     covered.extend(UUID_FUNCTIONS);
-
-    assert_eq!(
-        covered, catalog,
-        "update the public-SQL journey whenever the native catalog changes"
-    );
+    assert_eq!(covered, catalog);
 }
 
 #[test]
@@ -1490,7 +1426,6 @@ fn missing_json_paths_stay_unknown_in_negated_ranges_and_assignments() {
         "DELETE FROM t WHERE JSON_EXTRACT_PATH_TEXT(p,'9') NOT BETWEEN 'a' AND JSON_TYPEOF(p)",
     );
     assert_eq!(deleted.affected_rows, 0);
-
     for (predicate, expected) in [
         ("JSON_EXTRACT_PATH_TEXT(p,'9') <> 'a'", Value::Null),
         ("'a' = JSON_EXTRACT_PATH_TEXT(p,'9')", Value::Null),
@@ -1511,12 +1446,11 @@ fn missing_json_paths_stay_unknown_in_negated_ranges_and_assignments() {
         let sql = format!("UPDATE t SET flag = {predicate}");
         exec(&rt, &sql);
         let rows = exec(&rt, "SELECT flag FROM t");
-        assert_eq!(rows.result.records.len(), 2, "{sql}");
+        assert_eq!(rows.result.records.len(), 2);
         for row in &rows.result.records {
-            assert_eq!(row.get("flag"), Some(&expected), "{sql}");
+            assert_eq!(row.get("flag"), Some(&expected));
         }
     }
-
     exec(
         &rt,
         r#"INSERT INTO t (id,p,flag) VALUES (3,'["abc"]',TRUE)"#,
@@ -1540,9 +1474,9 @@ fn missing_json_paths_stay_unknown_in_negated_ranges_and_assignments() {
         );
         exec(&rt, &sql);
         let rows = exec(&rt, "SELECT id, flag FROM t ORDER BY id");
-        assert_eq!(rows.result.records.len(), expected.len(), "{sql}");
+        assert_eq!(rows.result.records.len(), expected.len());
         for (row, flag) in rows.result.records.iter().zip(expected) {
-            assert_eq!(row.get("flag"), Some(&flag), "{sql}");
+            assert_eq!(row.get("flag"), Some(&flag));
         }
     }
 }

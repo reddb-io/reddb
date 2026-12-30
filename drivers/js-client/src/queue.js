@@ -1,57 +1,47 @@
 import { RedDBError } from './protocol.js'
-
 export class QueueClient {
   static [Symbol.hasInstance](value) {
     const candidate = value?.__reddbClientInstance ?? value
     return this.prototype.isPrototypeOf(candidate)
   }
-
   constructor(client) {
     this.client = client
   }
-
   scope(queue) {
     return new ScopedQueueClient(this, requiredQueueName(queue))
   }
-
   push(queue, value, options = {}) {
     const suffix = queuePushOptions(options)
     return this.client.call('query', {
       sql: `QUEUE PUSH ${queueIdentifier(queue)} ${queueValueLiteral(value)}${suffix}`,
     })
   }
-
   async pop(queue, count) {
     const result = await this.client.call('query', {
       sql: `QUEUE POP ${queueIdentifier(queue)}${queueCount(count)}`,
     })
     return queuePayloads(result)
   }
-
   async peek(queue, count) {
     const result = await this.client.call('query', {
       sql: `QUEUE PEEK ${queueIdentifier(queue)}${queueCount(count)}`,
     })
     return queuePayloads(result)
   }
-
   async len(queue) {
     const result = await this.client.call('query', {
       sql: `QUEUE LEN ${queueIdentifier(queue)}`,
     })
     return Number(result?.rows?.[0]?.len ?? 0)
   }
-
   purge(queue) {
     return this.client.call('query', {
       sql: `QUEUE PURGE ${queueIdentifier(queue)}`,
     })
   }
-
   async readWait(queue, consumer, options = {}) {
     return queuePayloads({ rows: await this.readWaitEntries(queue, consumer, options) })
   }
-
   async readWaitEntries(queue, consumer, options = {}) {
     const request = buildQueueReadWaitRequest(queue, consumer, options)
     if (this.client.nativeQueueWait === true && request.count === 1) {
@@ -63,65 +53,52 @@ export class QueueClient {
     return queueRows(result)
   }
 }
-
 export class ScopedQueueClient {
   constructor(queueClient, queue) {
     this.queueClient = queueClient
     this.name = queue
   }
-
   push(value, options = {}) {
     return this.queueClient.push(this.name, value, options)
   }
-
   pop(count) {
     return this.queueClient.pop(this.name, count)
   }
-
   peek(count) {
     return this.queueClient.peek(this.name, count)
   }
-
   len() {
     return this.queueClient.len(this.name)
   }
-
   purge() {
     return this.queueClient.purge(this.name)
   }
-
   readWait(consumer, options = {}) {
     return this.queueClient.readWait(this.name, consumer, options)
   }
-
   readWaitEntries(consumer, options = {}) {
     return this.queueClient.readWaitEntries(this.name, consumer, options)
   }
-
   ack(deliveryId) {
     return this.queueClient.client.call('query', {
       sql: `QUEUE ACK ${this.name} WITH delivery_id = ${queueStringLiteral(requiredDeliveryId(deliveryId))}`,
     })
   }
-
   nack(deliveryId, options = {}) {
     const delay = queueRetryDelay(options.delay)
     return this.queueClient.client.call('query', {
       sql: `QUEUE NACK ${this.name} WITH delivery_id = ${queueStringLiteral(requiredDeliveryId(deliveryId))}${delay}`,
     })
   }
-
   extend(deliveryId) {
     return this.queueClient.client.call('query', {
       sql: `QUEUE EXTEND ${this.name} WITH delivery_id = ${queueStringLiteral(requiredDeliveryId(deliveryId))}`,
     })
   }
-
   consumer(options) {
     return new QueueConsumer(this, options)
   }
 }
-
 export class QueueConsumer {
   constructor(queue, options = {}) {
     if (!(queue instanceof ScopedQueueClient)) {
@@ -165,7 +142,6 @@ export class QueueConsumer {
     this.pauseWaiters = new Set()
     this.sleepWaiters = new Set()
   }
-
   get status() {
     return {
       state: this.state,
@@ -175,7 +151,6 @@ export class QueueConsumer {
       concurrency: this.concurrency,
     }
   }
-
   start() {
     if (this.state === 'running' || this.state === 'paused' || this.state === 'stopping') return this
     this.stopRequested = false
@@ -190,7 +165,6 @@ export class QueueConsumer {
     )
     return this
   }
-
   stop() {
     if (this.state === 'idle' || this.state === 'stopped' || this.state === 'failed') {
       return this.finished()
@@ -198,7 +172,6 @@ export class QueueConsumer {
     this.requestStop()
     return this.finished()
   }
-
   requestStop() {
     if (this.state === 'idle' || this.state === 'stopped' || this.state === 'failed') return this
     this.stopRequested = true
@@ -208,14 +181,12 @@ export class QueueConsumer {
     this.#wake(this.sleepWaiters)
     return this
   }
-
   pause() {
     if (this.state !== 'running') return this
     this.paused = true
     this.state = 'paused'
     return this
   }
-
   resume() {
     if (this.state !== 'paused') return this
     this.paused = false
@@ -223,11 +194,9 @@ export class QueueConsumer {
     this.#wake(this.pauseWaiters)
     return this
   }
-
   finished() {
     return this.loopPromise ?? Promise.resolve()
   }
-
   async #run() {
     let firstError = null
     const lanes = Array.from({ length: this.concurrency }, () => this.#runLane().catch((error) => {
@@ -240,7 +209,6 @@ export class QueueConsumer {
     await Promise.all(lanes)
     if (firstError != null) throw firstError
   }
-
   async #runLane() {
     let receiveFailures = 0
     while (!this.stopRequested) {
@@ -274,7 +242,6 @@ export class QueueConsumer {
       await this.#processMessage(message, String(deliveryId))
     }
   }
-
   async #processMessage(message, deliveryId) {
     this.inFlight += 1
     const controller = new AbortController()
@@ -316,7 +283,6 @@ export class QueueConsumer {
       await heartbeat
       this.inFlight -= 1
     }
-
     if (leaseError != null) {
       await this.#reportError(leaseError, message)
       return
@@ -339,7 +305,6 @@ export class QueueConsumer {
       await this.#reportError(error, message)
     }
   }
-
   async #heartbeat(deliveryId, controller, finished, isSettled, setLeaseError) {
     if (this.leaseHeartbeatMs == null) return
     while (!isSettled()) {
@@ -354,13 +319,11 @@ export class QueueConsumer {
       }
     }
   }
-
   async #waitWhilePaused() {
     while (this.paused && !this.stopRequested) {
       await new Promise((resolve) => { this.pauseWaiters.add(resolve) })
     }
   }
-
   #sleep(milliseconds) {
     if (milliseconds === 0 || this.stopRequested) return Promise.resolve()
     return new Promise((resolve) => {
@@ -374,12 +337,10 @@ export class QueueConsumer {
       this.sleepWaiters.add(done)
     })
   }
-
   #wake(waiters) {
     for (const resolve of [...waiters]) resolve()
     waiters.clear()
   }
-
   async #reportError(error, message) {
     if (this.onError != null) {
       await this.onError(error, message)
@@ -388,7 +349,6 @@ export class QueueConsumer {
     throw error
   }
 }
-
 function receiveBackoffOptions(value) {
   if (value != null && (typeof value !== 'object' || Array.isArray(value))) {
     throw new TypeError('queue consumer receiveBackoff must be an object')
@@ -414,7 +374,6 @@ function receiveBackoffOptions(value) {
   }
   return result
 }
-
 function receiveBackoffDelay(options, failures) {
   const unjittered = Math.min(
     options.maxMs,
@@ -422,7 +381,6 @@ function receiveBackoffDelay(options, failures) {
   )
   return options.jitter ? Math.floor(Math.random() * (unjittered + 1)) : unjittered
 }
-
 function optionalPositiveInteger(value, name) {
   if (value == null) return null
   if (!Number.isInteger(value) || value <= 0) {
@@ -430,7 +388,6 @@ function optionalPositiveInteger(value, name) {
   }
   return value
 }
-
 function intervalOrFinished(milliseconds, finished) {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, milliseconds)
@@ -440,7 +397,6 @@ function intervalOrFinished(milliseconds, finished) {
     })
   })
 }
-
 function buildQueueReadWaitRequest(queue, consumer, options) {
   const { waitMs, group = null, count = null } = options ?? {}
   if (!Number.isInteger(waitMs) || waitMs < 0) {
@@ -462,7 +418,6 @@ function buildQueueReadWaitRequest(queue, consumer, options) {
     sql: `QUEUE READ ${q}${g} CONSUMER ${c}${n} WAIT ${waitMs}ms`,
   }
 }
-
 function queueIdentifier(value) {
   const ident = String(value)
   if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ident)) {
@@ -473,14 +428,12 @@ function queueIdentifier(value) {
   }
   return ident
 }
-
 function requiredQueueName(value, kind = 'queue') {
   if (typeof value !== 'string' || value.length === 0) {
     throw new RedDBError('INVALID_QUEUE_NAME', `${kind} scope requires a non-empty ${kind} name`)
   }
   return queueIdentifier(value)
 }
-
 function requiredDeliveryId(value) {
   const deliveryId = String(value ?? '')
   if (deliveryId.length === 0) {
@@ -488,7 +441,6 @@ function requiredDeliveryId(value) {
   }
   return deliveryId
 }
-
 function queueRetryDelay(value) {
   if (value == null) return ''
   const delay = String(value)
@@ -497,7 +449,6 @@ function queueRetryDelay(value) {
   }
   return ` WITH DELAY ${delay}`
 }
-
 function queueCount(count) {
   if (count == null) return ''
   if (!Number.isInteger(count) || count < 0) {
@@ -505,14 +456,12 @@ function queueCount(count) {
   }
   return ` COUNT ${count}`
 }
-
 function queuePriority(priority) {
   if (!Number.isInteger(priority)) {
     throw new RedDBError('INVALID_QUEUE_PRIORITY', 'queue priority must be an integer')
   }
   return String(priority)
 }
-
 function queuePushOptions(options) {
   if (options.key != null && (options.delay != null || options.at != null)) {
     throw new RedDBError(
@@ -528,22 +477,18 @@ function queuePushOptions(options) {
   if (options.at != null) suffix += ` AVAILABLE AT ${options.at}`
   return suffix
 }
-
 function queueValueLiteral(value) {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   if (value == null) return 'NULL'
   if (typeof value === 'string') return queueStringLiteral(value)
   return JSON.stringify(value)
 }
-
 function queueStringLiteral(value) {
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }
-
 function queuePayloads(result) {
   return queueRows(result).map((row) => row.payload)
 }
-
 function queueRows(result) {
   return Array.isArray(result?.rows) ? result.rows : []
 }

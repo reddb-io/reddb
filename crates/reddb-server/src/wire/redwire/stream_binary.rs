@@ -45,15 +45,12 @@ impl StreamSubscriptionState {
             cancel_notify: Notify::new(),
         }
     }
-
     fn credit_paced(&self) -> bool {
         self.credit_paced
     }
-
     fn available_credits(&self) -> u32 {
         self.credits.load(Ordering::Acquire)
     }
-
     fn consume_credits(&self, n: u32) {
         if !self.credit_paced || n == 0 {
             return;
@@ -70,7 +67,6 @@ impl StreamSubscriptionState {
             }
         }
     }
-
     fn refill_credits(&self, add: u32) {
         if !self.credit_paced || add == 0 {
             return;
@@ -88,11 +84,9 @@ impl StreamSubscriptionState {
         }
         self.credit_notify.notify_one();
     }
-
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.cancel_notify.notify_waiters();
@@ -108,7 +102,6 @@ impl StreamSubscriptionRegistry {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
     pub(crate) fn register(
         &self,
         stream_id: u16,
@@ -122,7 +115,6 @@ impl StreamSubscriptionRegistry {
         map.insert(stream_id, Arc::clone(&state));
         Some(state)
     }
-
     pub(crate) fn refill_credits(&self, stream_id: u16, count: u32) {
         if stream_id == 0 || count == 0 {
             return;
@@ -131,7 +123,6 @@ impl StreamSubscriptionRegistry {
             state.refill_credits(count);
         }
     }
-
     pub(crate) fn cancel(&self, stream_id: u16) -> bool {
         if let Some(state) = self.active.lock().remove(&stream_id) {
             state.cancel();
@@ -140,7 +131,6 @@ impl StreamSubscriptionRegistry {
             false
         }
     }
-
     pub(crate) fn remove(&self, stream_id: u16) {
         self.active.lock().remove(&stream_id);
     }
@@ -391,7 +381,6 @@ pub(crate) async fn run_stream_subscribe_task(
         }
         return;
     }
-
     let req = match decode_stream_subscribe(&frame.payload) {
         Ok(req) => req,
         Err(err) => {
@@ -406,7 +395,6 @@ pub(crate) async fn run_stream_subscribe_task(
             return;
         }
     };
-
     if req.auto_commit && req.group.is_none() {
         if let Ok(ef) = qw::build_queue_wait_error_frame(
             corr_id,
@@ -433,7 +421,6 @@ pub(crate) async fn run_stream_subscribe_task(
         })
     })
     .await;
-
     let (wait_scope, mut cursors): (String, BTreeMap<u32, u64>) = match init_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
@@ -459,7 +446,6 @@ pub(crate) async fn run_stream_subscribe_task(
             return;
         }
     };
-
     let Some(state) = subs.register(sid, req.prefetch_credits) else {
         if let Ok(ef) = qw::build_queue_wait_error_frame(
             corr_id,
@@ -471,7 +457,6 @@ pub(crate) async fn run_stream_subscribe_task(
         }
         return;
     };
-
     if let Ok(ack) = build_stream_frame(
         corr_id,
         sid,
@@ -483,15 +468,12 @@ pub(crate) async fn run_stream_subscribe_task(
             return;
         }
     }
-
     let coordinator = runtime.stream_coordinator();
     let max_batch = usize::from(req.max_batch).clamp(1, STREAM_BINARY_MAX_BATCH);
-
     loop {
         if state.is_cancelled() || coordinator.wait_registry.is_cancelled() {
             break;
         }
-
         if state.credit_paced() && state.available_credits() == 0 {
             let credit_fut = state.credit_notify.notified();
             let cancel_fut = state.cancel_notify.notified();
@@ -514,7 +496,6 @@ pub(crate) async fn run_stream_subscribe_task(
         } else {
             max_batch
         };
-
         let poll_runtime = Arc::clone(&runtime);
         let poll_ctx = operation_context.clone();
         let poll_stream = req.stream.clone();
@@ -524,7 +505,6 @@ pub(crate) async fn run_stream_subscribe_task(
         let poll_max_bytes = req.max_bytes;
         let poll_auto_commit = req.auto_commit;
         let poll_cursors = cursors.clone();
-
         let poll_res = tokio::task::spawn_blocking(move || {
             super::session::execute_with_redwire_context(&poll_ctx, role, || {
                 poll_runtime.stream_subscribe_poll_batch(
@@ -540,7 +520,6 @@ pub(crate) async fn run_stream_subscribe_task(
             })
         })
         .await;
-
         let (fetch_out, next_cursors) = match poll_res {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
@@ -561,7 +540,6 @@ pub(crate) async fn run_stream_subscribe_task(
             }
         };
         cursors = next_cursors;
-
         if !fetch_out.events.is_empty() {
             let delivered = fetch_out.events.len() as u32;
             state.consume_credits(delivered);
@@ -589,7 +567,6 @@ pub(crate) async fn run_stream_subscribe_task(
             }
             continue;
         }
-
         let cancel_fut = state.cancel_notify.notified();
         tokio::pin!(cancel_fut);
         if state.is_cancelled() {
@@ -604,7 +581,6 @@ pub(crate) async fn run_stream_subscribe_task(
             _ = &mut cancel_fut => break,
         }
     }
-
     subs.remove(sid);
     if let Ok(end) = build_stream_frame(
         corr_id,

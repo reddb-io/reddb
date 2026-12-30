@@ -14,7 +14,7 @@ fn metric(result: &reddb_server::RuntimeQueryResult, name: &str) -> u64 {
 
 #[test]
 fn concurrent_counts_report_only_their_own_scan() {
-    let runtime = RedDBRuntime::memory_only().expect("runtime");
+    let runtime = RedDBRuntime::memory_only().expect("");
     for (table, n) in [("short_scan", 35), ("long_scan", 149)] {
         runtime.exec(&format!("CREATE TABLE {table} (bucket INT)"));
         let values: Vec<_> = (0..n).map(|i| format!("({})", i % 3)).collect();
@@ -53,7 +53,7 @@ fn concurrent_counts_report_only_their_own_scan() {
 
 #[test]
 fn row_security_hides_physical_scan_counts() {
-    let runtime = RedDBRuntime::memory_only().expect("runtime");
+    let runtime = RedDBRuntime::memory_only().expect("");
     for sql in [
         "CREATE TABLE scoped_rows (bucket INT)",
         "INSERT INTO scoped_rows (bucket) VALUES (1),(2),(2)",
@@ -73,13 +73,13 @@ fn row_security_hides_physical_scan_counts() {
         "page_cache_hits",
         "file_page_reads",
     ] {
-        assert_eq!(r.result.records[0].get(name), Some(&Value::Null), "{name}");
+        assert_eq!(r.result.records[0].get(name), Some(&Value::Null));
     }
 }
 
 #[test]
 fn filtered_count_rechecks_expiry_after_insert_and_reopen() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     for paged in [false, true] {
         let options = RedDBOptions::persistent(directory.path().join(format!("ttl-{paged}.rdb")))
             .with_bounded_disk_residency(paged);
@@ -88,22 +88,22 @@ fn filtered_count_rechecks_expiry_after_insert_and_reopen() {
             metric(&result, "rows_matched")
         };
         {
-            let rt = RedDBRuntime::with_options(options.clone()).expect("create");
+            let rt = RedDBRuntime::with_options(options.clone()).expect("");
             rt.exec("CREATE TABLE events (bucket INT)");
             rt.exec("INSERT INTO events (bucket) VALUES (7),(8)");
             assert_eq!(count(&rt), 1);
             rt.exec("INSERT INTO events (bucket, _expires_at) VALUES (7,1),(7,4102444800000)");
             assert_eq!(count(&rt), 2);
-            rt.flush().expect("flush");
+            rt.flush().expect("");
         }
-        let rt = RedDBRuntime::with_options(options).expect("reopen");
+        let rt = RedDBRuntime::with_options(options).expect("");
         assert_eq!(count(&rt), 2);
     }
 }
 
 #[test]
 fn indexed_count_skips_expired_candidates() {
-    let rt = RedDBRuntime::memory_only().expect("runtime");
+    let rt = RedDBRuntime::memory_only().expect("");
     for stmt in [
         "CREATE TABLE events (id INT PRIMARY KEY, bucket INT)",
         "INSERT INTO events (id,bucket) VALUES (1,7)",
@@ -124,17 +124,17 @@ fn indexed_count_skips_expired_candidates() {
 
 #[test]
 fn reopened_paged_count_reports_decodes_even_on_cache_hits() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("paged.rdb"))
         .with_bounded_disk_residency(true)
         .with_memory_budget(64 << 20);
     {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         runtime.exec("CREATE TABLE counts (bucket INT)");
         runtime.exec("INSERT INTO counts (bucket) VALUES (1),(2),(1),(NULL)");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
     }
-    let runtime = RedDBRuntime::with_options(options).expect("reopen");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     for attempt in 0..2 {
         let r = runtime.exec("EXPLAIN ANALYZE SELECT COUNT(*) FROM counts WHERE bucket = 1");
         assert_eq!(metric(&r, "rows_examined"), 4);
@@ -157,24 +157,21 @@ fn reopened_paged_count_reports_decodes_even_on_cache_hits() {
 fn pager_attributes_one_file_read_and_one_cache_hit_to_separate_scopes() {
     use reddb_engine::storage::scan_metrics::capture;
     use reddb_server::storage::engine::{pager::Pager, PageType};
-
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let file = directory.path().join("pages.rdb");
     let id = {
-        let pager = Pager::open_default(&file).expect("create pager");
-        let page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate leaf");
+        let pager = Pager::open_default(&file).expect("");
+        let page = pager.allocate_page(PageType::BTreeLeaf).expect("");
         let id = page.page_id();
-        pager.write_page(id, page).expect("initialize leaf");
-        pager.flush().expect("flush new page");
+        pager.write_page(id, page).expect("");
+        pager.flush().expect("");
         id
     };
-    std::fs::remove_file(directory.path().join("pages.rdb.warmup")).expect("remove warmup list");
-    let pager = Pager::open_default(&file).expect("reopen pager with a new cache");
+    std::fs::remove_file(directory.path().join("pages.rdb.warmup")).expect("");
+    let pager = Pager::open_default(&file).expect("");
     let (warm, cold) = capture(|| {
-        pager.read_page(id).expect("cold leaf");
-        let (_, inner) = capture(|| pager.read_page(id).expect("cached leaf"));
+        pager.read_page(id).expect("");
+        let (_, inner) = capture(|| pager.read_page(id).expect(""));
         inner
     });
     assert_eq!(
@@ -198,7 +195,7 @@ fn pager_attributes_one_file_read_and_one_cache_hit_to_separate_scopes() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn sealed_counts_keep_sql_visibility_and_fallback() {
-    let rt = RedDBRuntime::memory_only().expect("runtime");
+    let rt = RedDBRuntime::memory_only().expect("");
     rt.exec("CREATE TABLE events (id INT, bucket INT)");
     let manager = rt.db().store().get_collection("events").unwrap();
     for start in [0, 3] {

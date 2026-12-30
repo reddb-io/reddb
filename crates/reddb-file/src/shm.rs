@@ -27,7 +27,6 @@ impl ShmHeader {
             last_heartbeat_ms,
         }
     }
-
     pub fn encode(&self) -> [u8; SHM_HEADER_SIZE] {
         let mut buf = [0u8; SHM_HEADER_SIZE];
         buf[0..8].copy_from_slice(SHM_MAGIC);
@@ -40,22 +39,17 @@ impl ShmHeader {
         buf[56..64].copy_from_slice(&checksum.to_le_bytes());
         buf
     }
-
     pub fn decode(buf: &[u8; SHM_HEADER_SIZE]) -> io::Result<Self> {
-        if &buf[0..8] != SHM_MAGIC {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "shm magic mismatch",
-            ));
-        }
+        crate::bail_if!(
+            &buf[0..8] != SHM_MAGIC,
+            io::Error::new(io::ErrorKind::InvalidData, "shm magic mismatch",)
+        );
         let stored_checksum = u64::from_le_bytes(buf[56..64].try_into().unwrap());
         let computed = fold_checksum(&buf[..56]);
-        if stored_checksum != computed {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "shm checksum mismatch",
-            ));
-        }
+        crate::bail_if!(
+            stored_checksum != computed,
+            io::Error::new(io::ErrorKind::InvalidData, "shm checksum mismatch",)
+        );
         Ok(Self {
             version: u32::from_le_bytes(buf[8..12].try_into().unwrap()),
             owner_pid: u32::from_le_bytes(buf[12..16].try_into().unwrap()),
@@ -98,33 +92,27 @@ fn fold_checksum(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn shm_header_round_trips() {
         let header = ShmHeader::new(42, 7, 3, 99);
-
         let encoded = header.encode();
         assert_eq!(&encoded[0..8], SHM_MAGIC);
         assert_eq!(encoded.len(), SHM_HEADER_SIZE);
-
-        let decoded = ShmHeader::decode(&encoded).expect("decode");
+        let decoded = ShmHeader::decode(&encoded).expect("");
         assert_eq!(decoded.version, header.version);
         assert_eq!(decoded.owner_pid, header.owner_pid);
         assert_eq!(decoded.generation, header.generation);
         assert_eq!(decoded.reader_count, header.reader_count);
         assert_eq!(decoded.last_heartbeat_ms, header.last_heartbeat_ms);
     }
-
     #[test]
     fn shm_header_rejects_checksum_mismatch() {
         let header = ShmHeader::new(1, 1, 0, 1);
         let mut encoded = header.encode();
         encoded[20] ^= 0xff;
-
         let err = ShmHeader::decode(&encoded).expect_err("checksum must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
-
     #[test]
     fn shm_file_helpers_initialize_and_rewrite_header() {
         let path = std::env::temp_dir().join(format!(
@@ -138,38 +126,29 @@ mod tests {
             .create(true)
             .truncate(true)
             .open(&path)
-            .expect("create shm file");
-
+            .expect("");
         let header = ShmHeader::new(11, 2, 3, 4);
-        initialize_shm_file(&mut file, &header).expect("initialize");
-        assert_eq!(
-            file.metadata().expect("metadata").len(),
-            SHM_FILE_SIZE,
-            "helper owns the fixed shm file size"
-        );
-
-        let decoded = read_shm_header_from_file(&mut file).expect("read initialized header");
+        initialize_shm_file(&mut file, &header).expect("");
+        assert_eq!(file.metadata().expect("").len(), SHM_FILE_SIZE);
+        let decoded = read_shm_header_from_file(&mut file).expect("");
         assert_eq!(decoded.owner_pid, 11);
         assert_eq!(decoded.generation, 2);
         assert_eq!(decoded.reader_count, 3);
         assert_eq!(decoded.last_heartbeat_ms, 4);
-
         let next = ShmHeader::new(12, 3, 0, 9);
-        write_shm_header_to_file(&mut file, &next).expect("rewrite");
-        let decoded = read_shm_header_from_file(&mut file).expect("read rewritten header");
+        write_shm_header_to_file(&mut file, &next).expect("");
+        let decoded = read_shm_header_from_file(&mut file).expect("");
         assert_eq!(decoded.owner_pid, 12);
         assert_eq!(decoded.generation, 3);
         assert_eq!(decoded.reader_count, 0);
         assert_eq!(decoded.last_heartbeat_ms, 9);
-
         drop(file);
         let _ = std::fs::remove_file(path);
     }
-
     fn unique_test_suffix() -> u128 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock")
+            .expect("")
             .as_nanos()
     }
 }

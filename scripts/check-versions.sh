@@ -1,23 +1,9 @@
 #!/usr/bin/env bash
-# Workspace version consistency check.
-# Fails if engine version drifts from any driver/SDK that should track it in lock-step.
-#
-# Run: bash scripts/check-versions.sh
-# CI:  add to release-pipeline preflight.
-
 set -euo pipefail
 cd "$(dirname "$0")/.."
-
 ENGINE=$(grep -m1 '^version' Cargo.toml | sed -E 's/version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')
 echo "engine: $ENGINE"
-
 fail=0
-
-# A workspace member that a lockfile no longer references is not drift: the
-# consumer legitimately dropped the dependency (e.g. the python driver moved
-# off the deprecated connector onto the canonical client). Absent means the
-# package is not in that dependency graph at all; a PRESENT-but-stale version
-# still fails.
 check_optional() {
   local label=$1
   local actual=$2
@@ -27,7 +13,6 @@ check_optional() {
   fi
   check "$label" "$actual"
 }
-
 check() {
   local label=$1
   local actual=$2
@@ -39,7 +24,6 @@ check() {
     echo "  ✓ $label = $actual"
   fi
 }
-
 lock_version() {
   local lockfile=$1
   local package=$2
@@ -53,8 +37,6 @@ lock_version() {
     }
   ' "$lockfile"
 }
-
-# Lock-step with engine: publishable workspace member crates, drivers, npm package
 check "crates/reddb-types"       "$(grep -m1 '^version' crates/reddb-types/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "crates/reddb-crypto"      "$(grep -m1 '^version' crates/reddb-crypto/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 check "crates/reddb-file"        "$(grep -m1 '^version' crates/reddb-file/Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
@@ -108,25 +90,15 @@ check "drivers/bun (@reddb-io/client-bun)"  "$(grep -m1 '"version"' drivers/bun/
 check "packages/internal-asset-fetcher" "$(grep -m1 '"version"' packages/internal-asset-fetcher/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
 check "packages/internal-bin-resolver"  "$(grep -m1 '"version"' packages/internal-bin-resolver/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
 check "packages/mcp (@reddb-io/mcp)" "$(grep -m1 '"version"' packages/mcp/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
-# drivers/js-client is being introduced by Lane T (#136) in parallel.
-# Skip gracefully if the manifest isn't on this branch yet — the line
-# becomes load-bearing once both lanes merge.
 if [[ -f drivers/js-client/package.json ]]; then
   check "drivers/js-client (@reddb-io/client)" "$(grep -m1 '"version"' drivers/js-client/package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
 else
   echo "  · drivers/js-client (@reddb-io/client) — not present yet, skipping (Lane T #136)"
 fi
 check "@reddb-io/cli"               "$(grep -m1 '"version"' package.json | sed -E 's/.*"([0-9][^"]+)".*/\1/')"
-
 node scripts/check-registry-names.mjs
 node scripts/check-contract-authorities.mjs
 node scripts/check-changeset-workspace.mjs
-
-# Drift guard: the committed version must never be BEHIND the latest published
-# stable tag. Catches the failure mode where a release was cut without the
-# version bump landing back on main (e.g. a manual release.yml dispatch instead
-# of merging the Changesets "Version Packages" PR), leaving every committed
-# manifest stale — exactly the 1.2.0-vs-v1.2.5 drift this guard was added for.
 echo
 latest_tag=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname 2>/dev/null \
   | { grep -vE -- '-' || true; } | head -1 | sed 's/^v//')
@@ -141,13 +113,10 @@ elif [[ "$(printf '%s\n%s\n' "$latest_tag" "$ENGINE" | sort -V | tail -1)" != "$
 else
   echo "  ✓ committed $ENGINE is at or ahead of latest published tag v$latest_tag"
 fi
-
-# Independent versions (informational only)
 echo
 echo "independent (no lock-step):"
 echo "  · drivers/python-asyncio = $(grep -m1 '^version' drivers/python-asyncio/pyproject.toml | sed -E 's/.*"([^"]+)".*/\1/')"
 echo "  · charts/reddb           = $(grep -m1 '^version:' charts/reddb/Chart.yaml | awk '{print $2}')"
-
 if (( fail )); then
   echo
   echo "version drift detected — bump together or document the divergence."

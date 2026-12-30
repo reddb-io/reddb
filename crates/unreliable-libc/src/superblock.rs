@@ -18,7 +18,6 @@ impl Superblock {
         slot[24..28].copy_from_slice(&crc.to_le_bytes());
         slot
     }
-
     pub fn decode(slot: &[u8]) -> Option<Self> {
         if slot.len() < 28 || &slot[0..8] != MAGIC {
             return None;
@@ -66,7 +65,6 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn roundtrip_decodes() {
         let sb = Superblock {
@@ -76,7 +74,6 @@ mod tests {
         let bytes = sb.encode();
         assert_eq!(Superblock::decode(&bytes), Some(sb));
     }
-
     #[test]
     fn torn_slot_rejected() {
         let sb = Superblock {
@@ -87,7 +84,6 @@ mod tests {
         bytes[20] ^= 0xFF;
         assert_eq!(Superblock::decode(&bytes), None);
     }
-
     #[test]
     fn slots_alternate() {
         assert_eq!(slot_offset(0), 0);
@@ -95,7 +91,6 @@ mod tests {
         assert_eq!(slot_offset(2), 0);
         assert_eq!(slot_offset(3), SLOT_BYTES as u64);
     }
-
     #[test]
     fn recover_picks_highest_intact_generation() {
         let mut img = vec![0u8; SUPERBLOCK_BYTES];
@@ -113,7 +108,6 @@ mod tests {
         img[SLOT_BYTES + 18] ^= 0xFF;
         assert_eq!(recover(&img), Some(gen0));
     }
-
     #[test]
     fn recover_none_when_empty() {
         assert_eq!(recover(&[0u8; SUPERBLOCK_BYTES]), None);

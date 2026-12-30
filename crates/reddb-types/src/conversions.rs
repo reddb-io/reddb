@@ -45,7 +45,6 @@ impl From<bool> for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn primitive_conversions_construct_expected_value_variants() {
         assert_eq!(Value::from("red"), Value::text("red"));

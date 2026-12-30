@@ -28,10 +28,8 @@ where
     if total_k == 0 {
         return Vec::new();
     }
-
     let k_f = f64::from(k);
     let mut scores: HashMap<Id, f64> = HashMap::new();
-
     for bucket in buckets {
         let mut rank: u32 = 0;
         for cand in &bucket.candidates {
@@ -48,7 +46,6 @@ where
                 .or_insert(contribution);
         }
     }
-
     let mut fused: Vec<FusedItem<Id>> = scores
         .into_iter()
         .map(|(id, rrf_score)| FusedItem { id, rrf_score })
@@ -59,7 +56,6 @@ where
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.id.cmp(&b.id))
     });
-
     fused.truncate(total_k);
     fused
 }
@@ -67,18 +63,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn cand<Id>(id: Id, score: f64) -> Candidate<Id> {
         Candidate { id, score }
     }
-
     fn bucket_no_floor<Id: Clone>(cs: Vec<Candidate<Id>>) -> Bucket<Id> {
         Bucket {
             candidates: cs,
             min_score: None,
         }
     }
-
     #[test]
     fn rrf_single_list_matches_reference() {
         let bucket = bucket_no_floor(vec![cand("a", 1.0), cand("b", 0.5), cand("c", 0.1)]);
@@ -91,7 +84,6 @@ mod tests {
         assert_eq!(out[1].id, "b");
         assert_eq!(out[2].id, "c");
     }
-
     #[test]
     fn rrf_two_lists_sums_contributions() {
         let b1 = bucket_no_floor(vec![cand("a", 1.0), cand("b", 0.9), cand("c", 0.8)]);
@@ -108,19 +100,16 @@ mod tests {
         assert_eq!(out[2].id, "c");
         assert_eq!(out[3].id, "d");
     }
-
     #[test]
     fn rrf_k_default_is_60() {
         assert_eq!(RRF_K_DEFAULT, 60);
     }
-
     #[test]
     fn alternate_k_changes_scores() {
         let bucket = bucket_no_floor(vec![cand("a", 1.0)]);
         let out = fuse(&[bucket], 1, 10);
         assert!((out[0].rrf_score - 0.5).abs() < 1e-12);
     }
-
     #[test]
     fn total_k_caps_output() {
         let bucket = bucket_no_floor(vec![
@@ -134,21 +123,18 @@ mod tests {
         assert_eq!(out[0].id, "a");
         assert_eq!(out[1].id, "b");
     }
-
     #[test]
     fn total_k_zero_returns_empty() {
         let bucket = bucket_no_floor(vec![cand("a", 1.0)]);
         let out = fuse(&[bucket], 60, 0);
         assert!(out.is_empty());
     }
-
     #[test]
     fn total_k_larger_than_candidates_returns_all() {
         let bucket = bucket_no_floor(vec![cand("a", 1.0), cand("b", 0.5)]);
         let out = fuse(&[bucket], 60, 100);
         assert_eq!(out.len(), 2);
     }
-
     #[test]
     fn min_score_drops_items_before_ranking() {
         let bucket = Bucket {
@@ -162,7 +148,6 @@ mod tests {
         assert_eq!(out[1].id, "c");
         assert!((out[1].rrf_score - 1.0 / 62.0).abs() < 1e-12);
     }
-
     #[test]
     fn min_score_independent_per_bucket() {
         let bm25 = Bucket {
@@ -178,14 +163,12 @@ mod tests {
         assert_eq!(out[0].id, "x");
         assert!((out[0].rrf_score - 2.0 / 61.0).abs() < 1e-12);
     }
-
     #[test]
     fn min_score_none_keeps_everything() {
         let bucket = bucket_no_floor(vec![cand("a", -10.0), cand("b", 0.0)]);
         let out = fuse(&[bucket], 60, 10);
         assert_eq!(out.len(), 2);
     }
-
     #[test]
     fn tie_break_is_id_ascending() {
         let b1 = bucket_no_floor(vec![cand("zebra", 1.0)]);
@@ -197,7 +180,6 @@ mod tests {
             vec!["apple", "mango", "zebra"]
         );
     }
-
     #[test]
     fn fuse_is_deterministic_across_calls() {
         let b1 = bucket_no_floor(vec![cand("a", 1.0), cand("b", 0.5)]);
@@ -206,7 +188,6 @@ mod tests {
         let c = fuse(&[b1, b2], 60, 10);
         assert_eq!(a, c);
     }
-
     #[test]
     fn fuse_is_order_independent_across_buckets() {
         let b1 = bucket_no_floor(vec![cand("a", 1.0), cand("b", 0.5)]);
@@ -215,14 +196,12 @@ mod tests {
         let reverse = fuse(&[b2, b1], 60, 10);
         assert_eq!(forward, reverse);
     }
-
     #[test]
     fn empty_buckets_returns_empty() {
         let buckets: Vec<Bucket<&'static str>> = vec![];
         let out = fuse(&buckets, 60, 10);
         assert!(out.is_empty());
     }
-
     #[test]
     fn all_empty_buckets_returns_empty() {
         let buckets: Vec<Bucket<&'static str>> =
@@ -230,7 +209,6 @@ mod tests {
         let out = fuse(&buckets, 60, 10);
         assert!(out.is_empty());
     }
-
     #[test]
     fn duplicate_id_within_one_bucket_keeps_both_ranks() {
         let bucket = bucket_no_floor(vec![cand("a", 1.0), cand("a", 0.5)]);
@@ -238,7 +216,6 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert!((out[0].rrf_score - (1.0 / 61.0 + 1.0 / 62.0)).abs() < 1e-12);
     }
-
     #[test]
     fn integer_ids_supported() {
         let b1 = bucket_no_floor(vec![cand(1u64, 1.0), cand(2u64, 0.5)]);

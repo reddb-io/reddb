@@ -2,14 +2,9 @@ use reddb_rql::ast::{AsOfClause, QueryExpr};
 use reddb_rql::parser::parse;
 
 fn as_of_of(sql: &str) -> AsOfClause {
-    match parse(sql)
-        .unwrap_or_else(|e| panic!("parse `{sql}`: {e:?}"))
-        .query
-    {
-        QueryExpr::Table(q) => q
-            .as_of
-            .unwrap_or_else(|| panic!("expected as_of to be Some for `{sql}`")),
-        other => panic!("expected Table, got {:?}", other),
+    match parse(sql).unwrap_or_else(|e| panic!("{sql} {e:?}")).query {
+        QueryExpr::Table(q) => q.as_of.unwrap_or_else(|| panic!("{sql}")),
+        other => panic!("{:?}", other),
     }
 }
 
@@ -61,9 +56,9 @@ fn as_of_snapshot_integer() {
 #[test]
 fn as_of_coexists_with_where_and_limit() {
     let sql = "SELECT * FROM users AS OF BRANCH 'main' WHERE age > 21 LIMIT 5";
-    let expr = parse(sql).expect("parse mixed clauses");
+    let expr = parse(sql).expect("");
     let QueryExpr::Table(q) = expr.query else {
-        panic!("expected Table");
+        panic!();
     };
     assert!(matches!(q.as_of, Some(AsOfClause::Branch(_))));
     assert_eq!(q.limit, Some(5));
@@ -72,18 +67,18 @@ fn as_of_coexists_with_where_and_limit() {
 
 #[test]
 fn no_as_of_leaves_field_none() {
-    let expr = parse("SELECT * FROM users WHERE age > 18").expect("plain select");
+    let expr = parse("SELECT * FROM users WHERE age > 18").expect("");
     let QueryExpr::Table(q) = expr.query else {
-        panic!("expected Table");
+        panic!();
     };
     assert!(q.as_of.is_none());
 }
 
 #[test]
 fn select_alias_with_as_still_works() {
-    let expr = parse("SELECT name AS full_name FROM users").expect("alias");
+    let expr = parse("SELECT name AS full_name FROM users").expect("");
     let QueryExpr::Table(q) = expr.query else {
-        panic!("expected Table");
+        panic!();
     };
     assert!(q.as_of.is_none());
     assert_eq!(q.select_items.len(), 1);

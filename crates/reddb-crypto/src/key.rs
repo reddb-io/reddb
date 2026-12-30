@@ -72,7 +72,6 @@ fn decode_base64(s: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
     use reddb_types::encoding::base64_encode;
-
     #[test]
     fn parse_key_accepts_hex() {
         let hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
@@ -80,19 +79,16 @@ mod tests {
         assert_eq!(key[0], 0x01);
         assert_eq!(key[31], 0x20);
     }
-
     #[test]
     fn parse_key_accepts_hex_with_whitespace() {
         let hex = "  0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\n";
         assert!(parse_key(hex).is_ok());
     }
-
     #[test]
     fn parse_key_rejects_wrong_length() {
         assert!(parse_key("ab").is_err());
         assert!(parse_key("zz".repeat(32).as_str()).is_err());
     }
-
     #[test]
     fn parse_key_accepts_base64() {
         let raw = vec![0xAB_u8; 32];
@@ -100,21 +96,18 @@ mod tests {
         let key = parse_key(&out).unwrap();
         assert_eq!(key, [0xABu8; 32]);
     }
-
     #[test]
     fn decode_base64_accepts_symbols_whitespace_and_padding() {
         assert_eq!(decode_base64(" +/+/==\n").unwrap(), vec![251, 255, 191]);
     }
-
     #[test]
     fn decode_base64_rejects_invalid_chars_by_position() {
         for input in [
             "!AAA", "A!AA", "AA!A", "AAA!", "!A", "A!", "!AA", "A!A", "AA!",
         ] {
-            assert!(decode_base64(input).is_err(), "{input}");
+            assert!(decode_base64(input).is_err());
         }
     }
-
     #[test]
     fn decode_base64_rejects_single_char_remainder() {
         let err = decode_base64("A").unwrap_err();

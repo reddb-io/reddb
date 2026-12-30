@@ -37,7 +37,7 @@ fn without_policies(runtime: &RedDBRuntime, statement: &str) -> String {
 fn setup(create: &[&str], insert: &str) -> RedDBRuntime {
     let (runtime, auth) = setup_auth_runtime();
     auth.create_user("trusted", "trusted-pw", Role::Write)
-        .expect("create trusted");
+        .expect("");
     for statement in create {
         ok(&runtime, "admin", statement);
     }
@@ -103,14 +103,8 @@ fn check_reads(runtime: &RedDBRuntime, policies: &[&str], joins: bool) {
         for user in ["writer", "trusted"] {
             let check = |statement: &str, shown: &str, hidden: &str| {
                 let rows = ok(runtime, user, statement);
-                assert!(
-                    rows.contains(shown) && !rows.contains(hidden),
-                    "{user}, {policy}, {statement}: {rows}"
-                );
-                assert!(
-                    user == "trusted" || !rows.contains(RAW),
-                    "{policy}, {statement}: {rows}"
-                );
+                assert!(rows.contains(shown) && !rows.contains(hidden));
+                assert!(user == "trusted" || !rows.contains(RAW));
             };
             for statement in [
                 "SELECT name FROM t",
@@ -160,14 +154,14 @@ fn check_reads(runtime: &RedDBRuntime, policies: &[&str], joins: bool) {
                 format!("SELECT name FROM t WHERE email = '{guess}'"),
                 format!("SELECT name FROM t WHERE email IN ('{guess}')"),
             ] {
-                assert_eq!(ok(runtime, "writer", &statement), "", "{policy}");
+                assert_eq!(ok(runtime, "writer", &statement), "");
             }
         }
         let emails = ok(runtime, "writer", "SELECT email FROM t");
-        assert!(emails.contains(MASKED), "{policy}: {emails}");
+        assert!(emails.contains(MASKED));
         ok(runtime, "admin", "DROP POLICY own ON t");
         let all = without_policies(runtime, "SELECT name FROM t");
-        assert!(all.contains("Ana") && all.contains("Boss"), "{all}");
+        assert!(all.contains("Ana") && all.contains("Boss"));
     }
 }
 
@@ -185,10 +179,7 @@ fn a_row_policy_on_a_masked_column_of_a_table_tests_the_stored_value() {
                     "SELECT tag FROM side WHERE {exists} (SELECT 1 FROM t WHERE t.n = side.n)"
                 );
                 let tags = ok(&runtime, user, &statement);
-                assert!(
-                    tags.contains(shown) && !tags.contains(hidden),
-                    "{user}, {policy}, {statement}: {tags}"
-                );
+                assert!(tags.contains(shown) && !tags.contains(hidden));
             }
         }
         ok(&runtime, "admin", "DROP POLICY own ON t");
@@ -207,7 +198,7 @@ fn a_row_policy_on_a_masked_field_of_a_document_tests_the_stored_value() {
     );
     let exists = "SELECT tag FROM side WHERE EXISTS (SELECT 1 FROM t WHERE t.n = side.n)";
     let answer = run(&runtime, "writer", exists).unwrap_or_else(|error| error);
-    assert!(!answer.contains("one"), "{answer}");
+    assert!(!answer.contains("one"));
 }
 
 #[test]
@@ -221,14 +212,14 @@ fn a_row_policy_on_a_plain_json_document_never_shows_too_much() {
         );
         for statement in ["SELECT * FROM t", "SELECT body FROM t"] {
             let rows = ok(&runtime, "writer", statement);
-            assert!(!rows.contains("Boss"), "{field}, {statement}: {rows}");
+            assert!(!rows.contains("Boss"));
         }
         let count = ok(&runtime, "writer", "SELECT COUNT(*) AS total FROM t");
-        assert!(!count.contains("total=2 "), "{field}: {count}");
+        assert!(!count.contains("total=2 "));
         for statement in ["UPDATE t SET name = 'Eva'", "DELETE FROM t"] {
             let _ = run(&runtime, "writer", statement);
             let rows = without_policies(&runtime, "SELECT * FROM t");
-            assert!(rows.contains("Boss"), "{field}, {statement}: {rows}");
+            assert!(rows.contains("Boss"));
         }
     }
 }
@@ -245,10 +236,10 @@ fn a_row_policy_on_a_masked_property_of_a_node_tests_the_stored_value() {
     for user in ["writer", "trusted"] {
         for statement in ["SELECT name FROM t", "SELECT name FROM t WHERE n > 0"] {
             let rows = ok(&runtime, user, statement);
-            assert!(!rows.contains("Boss"), "{user}, {statement}: {rows}");
+            assert!(!rows.contains("Boss"));
         }
         let count = ok(&runtime, user, "SELECT COUNT(*) AS total FROM t");
-        assert!(!count.contains("total=2 "), "{user}: {count}");
+        assert!(!count.contains("total=2 "));
     }
 }
 
@@ -276,10 +267,7 @@ fn a_row_policy_on_a_masked_field_of_the_other_models_tests_the_stored_value() {
         "SELECT metric, COUNT(*) FROM readings GROUP BY metric",
     ] {
         let rows = ok(&runtime, "writer", statement);
-        assert!(
-            rows.contains("cpu") && !rows.contains("hidden"),
-            "{statement}: {rows}"
-        );
+        assert!(rows.contains("cpu") && !rows.contains("hidden"));
     }
     for statement in [
         "SELECT COUNT(*) AS total FROM readings",
@@ -287,7 +275,7 @@ fn a_row_policy_on_a_masked_field_of_the_other_models_tests_the_stored_value() {
         "SELECT COUNT(*) AS total FROM vecs WHERE dimension = 2",
     ] {
         let count = ok(&runtime, "writer", statement);
-        assert!(count.contains("total=1 "), "{statement}: {count}");
+        assert!(count.contains("total=1 "));
     }
 }
 
@@ -303,7 +291,7 @@ fn check_changes(runtime: &RedDBRuntime, policy: &str) {
         "UPDATE side SET tag = t.name FROM t WHERE side.n = t.n",
     );
     let tags = ok(runtime, "admin", "SELECT tag FROM side");
-    assert!(tags.contains("one") && tags.contains("Ana"), "{tags}");
+    assert!(tags.contains("one") && tags.contains("Ana"));
     for statement in [
         "MERGE INTO t USING side ON t.n = side.n WHEN MATCHED THEN UPDATE SET name = 'merged'",
         "INSERT INTO t (n, name, email) VALUES (1, 'taken', 'x@example.com') ON CONFLICT (n) DO UPDATE SET name = 'taken'",
@@ -313,7 +301,7 @@ fn check_changes(runtime: &RedDBRuntime, policy: &str) {
     ] {
         let _ = run(runtime, "writer", statement);
         let rows = without_policies(runtime, "SELECT name FROM t WHERE n = 1");
-        assert!(rows.contains("\"Boss\""), "{policy}, {statement}: {rows}");
+        assert!(rows.contains("\"Boss\""));
     }
     ok(
         runtime,
@@ -325,17 +313,11 @@ fn check_changes(runtime: &RedDBRuntime, policy: &str) {
         ok(runtime, "writer", "UPDATE t SET n = n + 10 WHERE n > 0");
     }
     let rows = without_policies(runtime, "SELECT name, n FROM t");
-    assert!(
-        rows.contains("\"Boss\"") && rows.contains("n=1 "),
-        "{policy}: {rows}"
-    );
-    assert!(
-        rows.contains("\"Ana!\"") && rows.contains("n=12 ") == renumber,
-        "{policy}: {rows}"
-    );
+    assert!(rows.contains("\"Boss\"") && rows.contains("n=1 "));
+    assert!(rows.contains("\"Ana!\"") && rows.contains("n=12 ") == renumber);
     ok(runtime, "writer", "DELETE FROM t WHERE n > 0");
     let rows = without_policies(runtime, "SELECT name FROM t");
-    assert!(rows.contains("Boss") && !rows.contains("Ana"), "{rows}");
+    assert!(rows.contains("Boss") && !rows.contains("Ana"));
 }
 
 #[test]
@@ -350,10 +332,10 @@ fn a_change_reaches_only_the_rows_that_a_policy_on_a_masked_column_admits() {
         );
         ok(&runtime, "writer", "UPDATE t SET name = 'Eva' WHERE n > 0");
         let rows = without_policies(&runtime, "SELECT name FROM t");
-        assert!(rows.contains("Boss") && rows.contains("Eva"), "{rows}");
+        assert!(rows.contains("Boss") && rows.contains("Eva"));
         ok(&runtime, "writer", "DELETE FROM t WHERE n > 0");
         let rows = without_policies(&runtime, "SELECT name FROM t");
-        assert!(rows.contains("Boss") && !rows.contains("Eva"), "{rows}");
+        assert!(rows.contains("Boss") && !rows.contains("Eva"));
     }
 }
 
@@ -379,10 +361,7 @@ fn a_subquery_of_a_row_policy_reads_stored_values() {
     check_reads(&runtime, &policies, true);
     check_reads(&with_marks(setup_documents(true)), &policies, true);
     let mails = ok(&runtime, "writer", "SELECT mail FROM marks");
-    assert!(
-        mails.contains(MASKED) && !mails.contains(RAW) && !mails.contains("boss@"),
-        "{mails}"
-    );
+    assert!(mails.contains(MASKED) && !mails.contains(RAW) && !mails.contains("boss@"));
     ok(
         &runtime,
         "admin",
@@ -390,7 +369,7 @@ fn a_subquery_of_a_row_policy_reads_stored_values() {
     );
     let both = "SELECT t.name, marks.mail FROM t JOIN marks ON t.n = marks.n";
     let rows = ok(&runtime, "writer", both);
-    assert!(rows.contains(MASKED) && !rows.contains(RAW), "{rows}");
+    assert!(rows.contains(MASKED) && !rows.contains(RAW));
     for policy in policies {
         check_changes(&with_marks(setup_rows()), policy);
     }
@@ -402,10 +381,7 @@ fn a_subquery_of_a_row_policy_reads_stored_values() {
     );
     for statement in ["SELECT name FROM t", "UPDATE t SET name = 'x' WHERE n > 0"] {
         let answer = run(&runtime, "writer", statement).unwrap_or_else(|error| error);
-        assert!(
-            !answer.contains("boss@") && !answer.contains(RAW),
-            "{statement}: {answer}"
-        );
+        assert!(!answer.contains("boss@") && !answer.contains(RAW));
     }
 }
 
@@ -431,10 +407,7 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
         .flat_map(|statement| [statement, statement])
         {
             let rows = ok(&runtime, "writer", statement);
-            assert!(
-                rows.contains("Ana") && !rows.contains("Boss"),
-                "{statement}: {rows}"
-            );
+            assert!(rows.contains("Ana") && !rows.contains("Boss"));
         }
         for (statement, value, expected) in [
             ("SELECT name FROM t WHERE n > $1", 0, true),
@@ -448,10 +421,7 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
             })
             .expect(statement);
             let rows = seen(&result);
-            assert!(
-                rows.contains("Ana") == expected && !rows.contains("Boss"),
-                "{statement}, {value}: {rows}"
-            );
+            assert!(rows.contains("Ana") == expected && !rows.contains("Boss"));
         }
         for statement in [
             "EXPLAIN SELECT name FROM t",
@@ -460,10 +430,7 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
             "EXPLAIN ANALYZE SELECT COUNT(*) FROM t",
         ] {
             let answer = run(&runtime, "writer", statement).unwrap_or_else(|error| error);
-            assert!(
-                !answer.contains("boss@") && !answer.contains("Boss"),
-                "{statement}: {answer}"
-            );
+            assert!(!answer.contains("boss@") && !answer.contains("Boss"));
         }
         let (plan, found, context) = as_user("writer", Role::Write, || {
             (
@@ -477,20 +444,17 @@ fn the_other_reads_follow_a_row_policy_on_a_masked_column() {
                 }),
             )
         });
-        assert!(!format!("{:?}", plan.expect("plan")).contains("boss@"));
-        assert!(found.expect("text search").matches.is_empty());
-        let context = format!("{:?}", context.expect("context search"));
-        assert!(!context.contains("Boss"), "{context}");
+        assert!(!format!("{:?}", plan.expect("")).contains("boss@"));
+        assert!(found.expect("").matches.is_empty());
+        let context = format!("{:?}", context.expect(""));
+        assert!(!context.contains("Boss"));
         ok(
             &runtime,
             "writer",
             "INSERT INTO side (n, tag) SELECT n + 10, name FROM t",
         );
         let copied = ok(&runtime, "admin", "SELECT tag FROM side");
-        assert!(
-            copied.contains("Ana") && !copied.contains("Boss"),
-            "{copied}"
-        );
+        assert!(copied.contains("Ana") && !copied.contains("Boss"));
     }
 }
 
@@ -512,7 +476,7 @@ fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
             let place = format!("{policy}, binary {binary}");
             let runtime = setup_documents(binary);
             let mut boss = None;
-            let manager = runtime.db().store().get_collection("t").expect("t");
+            let manager = runtime.db().store().get_collection("t").expect("");
             manager
                 .try_scan_for_each(None, usize::MAX, |entity| {
                     let id = entity.logical_id();
@@ -521,8 +485,8 @@ fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
                     }
                     true
                 })
-                .expect("scan");
-            let boss = boss.expect("the first document");
+                .expect("");
+            let boss = boss.expect("");
             ok(
                 &runtime,
                 "admin",
@@ -530,52 +494,40 @@ fn b846_every_rule_finds_the_fields_of_a_document_saved_as_text() {
             );
             let expected = usize::from(admits_ana);
             let writer = |work: &dyn Fn()| as_user("writer", Role::Write, work);
-
             let rows = ok(&runtime, "writer", "SELECT name FROM t");
-            assert!(!rows.contains("Boss"), "query, {place}: {rows}");
-            assert_eq!(rows.contains("Ana"), admits_ana, "query, {place}: {rows}");
+            assert!(!rows.contains("Boss"));
+            assert_eq!(rows.contains("Ana"), admits_ana);
             writer(&|| {
-                let page = runtime.scan_collection("t", None, 10).expect("scan");
-                assert_eq!(
-                    (page.total, page.items.len()),
-                    (expected, expected),
-                    "{place}"
-                );
-                let one = runtime.get_collection_entity("t", boss).expect("get");
-                assert!(one.is_none(), "one document, {place}");
+                let page = runtime.scan_collection("t", None, 10).expect("");
+                assert_eq!((page.total, page.items.len()), (expected, expected));
+                let one = runtime.get_collection_entity("t", boss).expect("");
+                assert!(one.is_none());
                 let changed = runtime.patch_entity(PatchEntityInput {
                     collection: "t".into(),
                     id: boss,
                     payload: crate::json::Value::Object(Default::default()),
                     operations: Vec::new(),
                 });
-                assert!(
-                    matches!(changed, Err(crate::RedDBError::NotFound(_))),
-                    "change, {place}"
-                );
+                assert!(matches!(changed, Err(crate::RedDBError::NotFound(_))));
                 let removed = runtime
                     .delete_entity(DeleteEntityInput {
                         collection: "t".into(),
                         id: boss,
                     })
-                    .expect("delete");
-                assert!(!removed.deleted, "delete, {place}");
+                    .expect("");
+                assert!(!removed.deleted);
             });
             let hidden = r#"{"n":1,"name":"Copy","email":"boss@example.com"}"#;
             let insert = format!("INSERT INTO t DOCUMENT VALUES ({hidden})");
-            assert!(run(&runtime, "writer", &insert).is_err(), "insert, {place}");
+            assert!(run(&runtime, "writer", &insert).is_err());
             let all = without_policies(&runtime, "SELECT * FROM t");
-            assert!(
-                all.contains("Boss") && !all.contains("Copy"),
-                "{place}: {all}"
-            );
-
+            assert!(all.contains("Boss") && !all.contains("Copy"));
             ok(&runtime, "admin", "ALTER TABLE t ENABLE EVENTS TO changes");
             let sent = as_user("admin", Role::Admin, || {
                 runtime.execute_query("EVENTS BACKFILL t TO changes")
             });
-            let sent = sent.unwrap_or_else(|error| panic!("backfill, {place}: {error}"));
-            assert_eq!(sent.affected_rows as usize, expected, "backfill, {place}");
+            let sent = sent.unwrap_or_else(|error| panic!("{place} {error}"));
+            assert_eq!(sent.affected_rows as usize, expected);
         }
     }
 }
@@ -590,15 +542,12 @@ fn b846_a_json_column_named_body_of_a_table_gives_a_policy_no_fields() {
         "ALTER TABLE t ENABLE ROW LEVEL SECURITY",
     ] {
         if let Err(error) = run(&runtime, "admin", statement) {
-            assert!(
-                statement.starts_with("CREATE POLICY"),
-                "{statement}: {error}"
-            );
+            assert!(statement.starts_with("CREATE POLICY"));
             return;
         }
     }
     as_user("writer", Role::Write, || {
-        let page = runtime.scan_collection("t", None, 10).expect("scan");
+        let page = runtime.scan_collection("t", None, 10).expect("");
         assert_eq!(page.total, 0);
     });
 }
@@ -607,17 +556,16 @@ fn b846_a_json_column_named_body_of_a_table_gives_a_policy_no_fields() {
 fn b846_no_policy_admits_a_document_that_cannot_be_read() {
     use crate::runtime::rls_injection::entity_passes_rls_action;
     use crate::storage::EntityData;
-
     let runtime = setup_documents(false);
-    let manager = runtime.db().store().get_collection("t").expect("t");
+    let manager = runtime.db().store().get_collection("t").expect("");
     let mut document = None;
     manager
         .try_scan_for_each(None, usize::MAX, |entity| {
             document = Some(entity.clone());
             false
         })
-        .expect("scan");
-    let mut document = document.expect("a document");
+        .expect("");
+    let mut document = document.expect("");
     for policy in ["n IS NULL", "NOT (n = 1)", "COALESCE(n, 2) = 2"] {
         ok(
             &runtime,
@@ -633,15 +581,15 @@ fn b846_no_policy_admits_a_document_that_cannot_be_read() {
             ("", false),
         ] {
             let EntityData::Row(row) = &mut document.data else {
-                panic!("a document is a row");
+                panic!();
             };
-            let fields = row.named.as_mut().expect("named fields");
+            let fields = row.named.as_mut().expect("");
             fields.insert("body".into(), Value::Json(body.as_bytes().to_vec()));
             let passes = as_user("writer", Role::Write, || {
                 let action = reddb_rql::ast::PolicyAction::Select;
                 entity_passes_rls_action(&runtime, "t", action, &document)
             });
-            assert_eq!(passes.expect("test"), admitted, "{policy}: {body}");
+            assert_eq!(passes.expect(""), admitted);
         }
         ok(&runtime, "admin", "DROP POLICY own ON t");
     }
@@ -674,13 +622,10 @@ fn b846_an_update_cannot_store_a_document_that_the_policy_forbids() {
             );
             let update = format!("UPDATE t SET {change} WHERE name = 'Ana'");
             let answer = run(&runtime, "trusted", &update);
-            assert!(answer.is_err(), "{place}: {answer:?}");
+            assert!(answer.is_err());
             let stored =
                 without_policies(&runtime, "SELECT name, n, email, note FROM t WHERE n = 2");
-            assert!(
-                stored.contains("Ana") && stored.contains(RAW) && stored.contains("seen"),
-                "{place}: {stored}"
-            );
+            assert!(stored.contains("Ana") && stored.contains(RAW) && stored.contains("seen"));
         }
     }
 }
@@ -713,7 +658,7 @@ fn b846_a_conflict_does_not_change_a_hidden_document() {
             );
             ok(&runtime, "trusted", insert);
             let stored = ok(&runtime, "admin", "SELECT n, name, note FROM t");
-            assert!(stored.contains("taken"), "{place}: {stored}");
+            assert!(stored.contains("taken"));
         }
     }
 }
@@ -762,7 +707,6 @@ fn b911_a_policy_that_joins_a_view_admits_only_its_rows() {
         ids.sort_unstable();
         ids
     };
-
     let (runtime, _auth) = setup_auth_runtime();
     for statement in [
         "CREATE TABLE base (o_id INT, n INT)",
@@ -813,12 +757,5 @@ fn b911_a_policy_that_joins_a_view_admits_only_its_rows() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{}",
-        wrong.join(
-            "
-"
-        )
-    );
+    assert!(wrong.is_empty());
 }

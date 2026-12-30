@@ -33,7 +33,7 @@ const LISTS: &[&str] = &[
 ];
 
 fn setup() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     for name in ["hid", "open"] {
         for sql in [
             format!("CREATE TABLE {name}_rows (id INT, word TEXT)"),
@@ -59,15 +59,11 @@ fn setup() -> RedDBRuntime {
 }
 
 fn install_users(runtime: &RedDBRuntime, denied: &[&str]) {
-    let auth = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     for user in [ROOT, LIMITED, CHIEF, CLERK] {
         let (name, tenant, role) = user;
         auth.create_user_in_tenant(tenant, name, "password", role)
-            .expect("user");
+            .expect("");
         let mut statements =
             vec![r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#.to_string()];
         if name != "root" {
@@ -79,13 +75,13 @@ fn install_users(runtime: &RedDBRuntime, denied: &[&str]) {
             r#"{{"id":"p_{name}","version":1,"statements":[{}]}}"#,
             statements.join(",")
         );
-        auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("install policy");
+        auth.put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         auth.attach_policy(
             PrincipalRef::User(UserId::from_parts(tenant, name)),
             &format!("p_{name}"),
         )
-        .expect("attach policy");
+        .expect("");
     }
     runtime.set_auth_store(auth);
 }
@@ -128,16 +124,12 @@ fn lists_leave_out_denied_objects() {
         shown += usize::from(all.contains("hid_"));
         for user in [LIMITED, CHIEF, CLERK] {
             let answer = run(&runtime, user, &statement).unwrap_or_default();
-            assert!(!answer.contains("hid_"), "{list}, {}: {answer}", user.0);
+            assert!(!answer.contains("hid_"));
         }
         let part = run(&runtime, LIMITED, &statement).expect(list);
-        assert_eq!(
-            all.contains("open_"),
-            part.contains("open_"),
-            "{list}: {part}"
-        );
+        assert_eq!(all.contains("open_"), part.contains("open_"));
     }
-    assert!(shown >= 12, "only {shown} lists showed the objects to root");
+    assert!(shown >= 12);
 }
 
 #[test]
@@ -153,14 +145,14 @@ fn a_queue_goes_with_the_table_whose_events_it_takes() {
     for list in ["red.collections", "red.queues", "red.stats"] {
         let statement = format!("SELECT * FROM {list}");
         let all = run(&runtime, ROOT, &statement).expect(list);
-        assert!(all.contains("news_of_hid"), "{list}: {all}");
+        assert!(all.contains("news_of_hid"));
         let answer = run(&runtime, LIMITED, &statement).expect(list);
-        assert!(!answer.contains("news_of_hid"), "{list}: {answer}");
-        assert!(answer.contains("news_of_open"), "{list}: {answer}");
+        assert!(!answer.contains("news_of_hid"));
+        assert!(answer.contains("news_of_open"));
     }
     let one = "SELECT * FROM red.collections WHERE name = 'news_of_hid'";
     assert_eq!(run(&runtime, LIMITED, one).expect(one), "");
-    run(&runtime, LIMITED, "QUEUE LEN news_of_hid").expect("length");
+    run(&runtime, LIMITED, "QUEUE LEN news_of_hid").expect("");
 }
 
 #[test]
@@ -188,10 +180,10 @@ fn a_denied_list_is_closed_under_both_names() {
             run(&runtime, ROOT, statement).expect(statement);
             for user in [LIMITED, CHIEF, CLERK] {
                 let refusal = run(&runtime, user, statement);
-                assert!(refusal.is_err(), "{denied}, {}: {statement}", user.0);
+                assert!(refusal.is_err());
             }
         }
-        run(&runtime, LIMITED, "SELECT * FROM open_rows").expect("another table");
+        run(&runtime, LIMITED, "SELECT * FROM open_rows").expect("");
     }
 }
 
@@ -252,7 +244,7 @@ fn a_denied_column_of_a_list_is_refused_as_in_a_table() {
             }
         }
         if denied != "column:*.role" {
-            run(&runtime, LIMITED, "SELECT * FROM red.collections").expect("another list");
+            run(&runtime, LIMITED, "SELECT * FROM red.collections").expect("");
         }
     }
 }
@@ -271,14 +263,14 @@ fn counts_do_not_tell_of_denied_objects() {
                 .records
                 .len()
         };
-        assert!(rows(LIMITED) < rows(ROOT), "{list}");
+        assert!(rows(LIMITED) < rows(ROOT));
         for user in [ROOT, LIMITED] {
             let count = format!("SELECT COUNT(*) AS n FROM ({statement}) a");
             let counted = run(&runtime, user, &count).expect(list);
-            assert_eq!(counted, rows(user).to_string(), "{list}, {}", user.0);
+            assert_eq!(counted, rows(user).to_string());
             let count = format!("SELECT COUNT(*) AS n FROM {list}");
             let counted = run(&runtime, user, &count).expect(list);
-            assert_eq!(counted, rows(user).to_string(), "{list}, {}", user.0);
+            assert_eq!(counted, rows(user).to_string());
         }
     }
 }
@@ -294,27 +286,15 @@ fn the_catalog_without_sql_follows_the_same_rule() {
             .iter()
             .map(|collection| collection.name.as_str())
             .collect();
-        assert_eq!(names.contains(&"hid_rows"), all, "{}: {names:?}", user.0);
-        assert!(names.contains(&"open_rows"), "{}: {names:?}", user.0);
+        assert_eq!(names.contains(&"hid_rows"), all);
+        assert!(names.contains(&"open_rows"));
         assert_eq!(
             catalog.summary.stats_by_collection.contains_key("hid_rows"),
-            all,
-            "{}",
-            user.0
+            all
         );
-        assert_eq!(
-            act(user, || runtime.caller_may_see_layout()),
-            all,
-            "{}",
-            user.0
-        );
-        let indexes = act(user, || runtime.indexes_for_caller()).expect("indexes");
-        assert_eq!(
-            format!("{indexes:?}").contains("hid_index"),
-            all,
-            "{}",
-            user.0
-        );
+        assert_eq!(act(user, || runtime.caller_may_see_layout()), all);
+        let indexes = act(user, || runtime.indexes_for_caller()).expect("");
+        assert_eq!(format!("{indexes:?}").contains("hid_index"), all);
     }
 }
 
@@ -335,19 +315,16 @@ fn the_lists_of_series_need_every_time_series() {
         ] {
             let statement = format!("SELECT * FROM {list}");
             let all = run(&runtime, ROOT, &statement).expect(list);
-            assert!(all.contains("hid_"), "{list}: {all}");
+            assert!(all.contains("hid_"));
             for user in [LIMITED, CHIEF, CLERK] {
                 let refusal = run(&runtime, user, &statement).expect_err(list);
-                assert!(refusal.contains("permission denied"), "{list}: {refusal}");
-                assert!(!refusal.contains("hid_"), "{list}: {refusal}");
+                assert!(refusal.contains("permission denied"));
+                assert!(!refusal.contains("hid_"));
             }
         }
         for search in ["SEARCH TEXT 'hid_metric'", "SEARCH CONTEXT 'hid_metric'"] {
             let answer = run(&runtime, LIMITED, search).unwrap_or_default();
-            assert!(
-                !answer.contains("hid_place"),
-                "{denied}: {search}: {answer}"
-            );
+            assert!(!answer.contains("hid_place"));
         }
     }
 }
@@ -358,7 +335,7 @@ fn the_lists_of_series_stay_open_without_a_denial() {
     install_users(&runtime, &["table:other"]);
     for list in ["red.timeseries.series", "red.timeseries.tag_index"] {
         let answer = run(&runtime, LIMITED, &format!("SELECT * FROM {list}")).expect(list);
-        assert!(answer.contains("open_points"), "{list}: {answer}");
+        assert!(answer.contains("open_points"));
     }
 }
 
@@ -369,11 +346,11 @@ fn lists_leave_out_denied_labels() {
     for list in ["red.graphs", "red.stats"] {
         let statement = format!("SELECT * FROM {list}");
         let all = run(&runtime, ROOT, &statement).expect(list);
-        assert!(all.contains("hid_label"), "{list}: {all}");
+        assert!(all.contains("hid_label"));
         for user in [LIMITED, CHIEF] {
             let answer = run(&runtime, user, &statement).expect(list);
-            assert!(!answer.contains("hid_label"), "{list}: {answer}");
-            assert!(answer.contains("open_label"), "{list}: {answer}");
+            assert!(!answer.contains("hid_label"));
+            assert!(answer.contains("open_label"));
         }
     }
 }
@@ -428,23 +405,19 @@ fn statistics_show_no_values_that_a_policy_denies() {
             run(&runtime, ROOT, statement).expect(statement);
             for user in [LIMITED, CHIEF, CLERK] {
                 let answer = run(&runtime, user, statement).unwrap_or_default();
-                assert!(
-                    !marks.iter().any(|mark| answer.contains(mark)),
-                    "{denied:?}, {}: {statement}: {answer}",
-                    user.0
-                );
+                assert!(!marks.iter().any(|mark| answer.contains(mark)));
             }
         }
-        let all = run(&runtime, ROOT, "SELECT * FROM red.stats").expect("all");
+        let all = run(&runtime, ROOT, "SELECT * FROM red.stats").expect("");
         for mark in ["MARKWORD", "MARKPAPER", "MARKOTHER"] {
-            assert!(all.contains(mark), "{mark}: {all}");
+            assert!(all.contains(mark));
         }
-        let part = run(&runtime, LIMITED, "SELECT * FROM red.stats").expect("part");
-        assert_eq!(part.contains("MARKOTHER"), open, "{denied:?}: {part}");
+        let part = run(&runtime, LIMITED, "SELECT * FROM red.stats").expect("");
+        assert_eq!(part.contains("MARKOTHER"), open);
         if !denied.contains(&"table:secrets") {
-            let numbers = run(&runtime, LIMITED, "SHOW STATS secrets").expect("numbers");
+            let numbers = run(&runtime, LIMITED, "SHOW STATS secrets").expect("");
             for metric in ["null_count", "distinct_count", "row_count"] {
-                assert!(numbers.contains(metric), "{metric}: {numbers}");
+                assert!(numbers.contains(metric));
             }
         }
     }
@@ -463,15 +436,11 @@ fn statistics_show_no_values_where_a_row_policy_applies() {
     for statement in VALUES {
         for user in [ROOT, LIMITED, CHIEF, CLERK] {
             let answer = run(&runtime, user, statement).unwrap_or_default();
-            assert!(
-                !answer.contains("MARKWORD"),
-                "{}: {statement}: {answer}",
-                user.0
-            );
+            assert!(!answer.contains("MARKWORD"));
         }
     }
-    let answer = run(&runtime, ROOT, "SELECT * FROM red.stats").expect("statistics");
-    assert!(answer.contains("MARKOTHER"), "{answer}");
+    let answer = run(&runtime, ROOT, "SELECT * FROM red.stats").expect("");
+    assert!(answer.contains("MARKOTHER"));
 }
 
 #[test]
@@ -486,7 +455,7 @@ fn the_stored_lists_of_names_need_every_collection() {
         let statement = format!("SELECT * FROM {list}");
         run(&runtime, ROOT, &statement).expect(list);
         let refusal = run(&runtime, LIMITED, &statement).expect_err(list);
-        assert!(refusal.contains("permission denied"), "{list}: {refusal}");
-        assert!(!refusal.contains("hid_"), "{list}: {refusal}");
+        assert!(refusal.contains("permission denied"));
+        assert!(!refusal.contains("hid_"));
     }
 }

@@ -16,11 +16,9 @@ impl AStar {
                 nodes_visited: 1,
             };
         }
-
         let mut g_costs: HashMap<String, f64> = HashMap::new();
         let mut heap: BinaryHeap<AStarState> = BinaryHeap::new();
         let mut nodes_visited = 0;
-
         let h = heuristic(source, target);
         g_costs.insert(source.to_string(), 0.0);
         heap.push(AStarState {
@@ -29,13 +27,11 @@ impl AStar {
             f_cost: h,
             path: Path::start(source),
         });
-
         while let Some(AStarState {
             node, g_cost, path, ..
         }) = heap.pop()
         {
             nodes_visited += 1;
-
             if node == target {
                 return ShortestPathResult {
                     path: Some(path),
@@ -47,14 +43,11 @@ impl AStar {
                     continue;
                 }
             }
-
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&node) {
                 let new_g = g_cost + weight as f64;
-
                 if !g_costs.contains_key(&neighbor) || new_g < g_costs[&neighbor] {
                     let h = heuristic(&neighbor, target);
                     let new_f = new_g + h;
-
                     g_costs.insert(neighbor.clone(), new_g);
                     heap.push(AStarState {
                         node: neighbor.clone(),
@@ -65,13 +58,11 @@ impl AStar {
                 }
             }
         }
-
         ShortestPathResult {
             path: None,
             nodes_visited,
         }
     }
-
     pub fn shortest_path_no_heuristic(
         graph: &GraphStore,
         source: &str,

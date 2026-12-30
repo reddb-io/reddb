@@ -1,10 +1,7 @@
 import { fareHistorySql } from './fare-series'
-
 type CollectionView = 'table' | 'graph' | 'documents' | 'kv' | 'fareHistory' | 'coordinates'
 export type ExplorerCollection = { name: string; model: string; view: CollectionView; sql: string }
-
 const identifier = (name: string) => '"' + name.replaceAll('"', '""') + '"'
-
 export async function explorerCollections(
   rows: unknown[][], describe: (table: string) => Promise<{ rows: unknown[][] }>,
 ): Promise<ExplorerCollection[]> {

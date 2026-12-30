@@ -2,15 +2,11 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:typed_data';
-
 import 'package:ffi/ffi.dart';
-
 import '../conn.dart';
 import '../errors.dart';
 import '../url.dart';
-
 const int _expectedAbiVersion = 1;
-
 typedef _AbiVersionNative = Uint32 Function();
 typedef _AbiVersion = int Function();
 typedef _OpenNative = Int32 Function(
@@ -44,13 +40,11 @@ typedef _CloseNative = Int32 Function(
 typedef _Close = int Function(Pointer<Void>, Pointer<Pointer<Utf8>>);
 typedef _StringFreeNative = Void Function(Pointer<Utf8>);
 typedef _StringFree = void Function(Pointer<Utf8>);
-
 Future<Conn> openEmbedded(ParsedUri uri) async {
   final abi = _NativeAbi.load();
   final path = uri.path;
   return _EmbeddedConn(abi, abi.open(path));
 }
-
 class _NativeAbi {
   _NativeAbi(this._library)
       : _open = _library.lookupFunction<_OpenNative, _Open>('reddb_open'),
@@ -70,13 +64,11 @@ class _NativeAbi {
       );
     }
   }
-
   final DynamicLibrary _library;
   final _Open _open;
   final _Invoke _invoke;
   final _Close _close;
   final _StringFree _stringFree;
-
   static _NativeAbi load() {
     final configured = Platform.environment['REDDB_FFI_LIBRARY'];
     if (configured != null && configured.isNotEmpty) {
@@ -95,7 +87,6 @@ class _NativeAbi {
       );
     }
   }
-
   Pointer<Void> open(String? path) {
     final outHandle = calloc<Pointer<Void>>();
     final outError = calloc<Pointer<Utf8>>();
@@ -122,7 +113,6 @@ class _NativeAbi {
       calloc.free(outError);
     }
   }
-
   Uint8List invoke(
     Pointer<Void> handle,
     String method,
@@ -158,7 +148,6 @@ class _NativeAbi {
       calloc.free(outError);
     }
   }
-
   void close(Pointer<Void> handle) {
     final outError = calloc<Pointer<Utf8>>();
     try {
@@ -173,7 +162,6 @@ class _NativeAbi {
       calloc.free(outError);
     }
   }
-
   String _take(Pointer<Utf8> value) {
     if (value == nullptr) return '';
     try {
@@ -183,47 +171,38 @@ class _NativeAbi {
     }
   }
 }
-
 class _EmbeddedConn implements Conn {
   _EmbeddedConn(this._abi, this._handle);
-
   final _NativeAbi _abi;
   Pointer<Void> _handle;
-
   @override
   Future<Uint8List> query(String sql, {List<Object?>? params}) async {
     final body = <String, Object?>{'sql': sql};
     if (params != null && params.isNotEmpty) body['params'] = params;
     return _invoke('query', body);
   }
-
   @override
   Future<Uint8List> insert(
     String collection,
     Map<String, dynamic> payload,
   ) async =>
       _invoke('insert', {'collection': collection, 'payload': payload});
-
   @override
   Future<Uint8List> bulkInsert(
     String collection,
     List<Map<String, dynamic>> rows,
   ) async =>
       _invoke('bulk_insert', {'collection': collection, 'payloads': rows});
-
   @override
   Future<Uint8List> get(String collection, String id) async =>
       _invoke('get', {'collection': collection, 'id': id});
-
   @override
   Future<Uint8List> delete(String collection, String id) async =>
       _invoke('delete', {'collection': collection, 'id': id});
-
   @override
   Future<void> ping() async {
     _invoke('health', const {});
   }
-
   @override
   Future<void> close() async {
     if (_handle == nullptr) return;
@@ -231,7 +210,6 @@ class _EmbeddedConn implements Conn {
     _handle = nullptr;
     _abi.close(handle);
   }
-
   Uint8List _invoke(String method, Map<String, Object?> parameters) {
     if (_handle == nullptr) {
       throw StateError('embedded RedDB connection is closed');

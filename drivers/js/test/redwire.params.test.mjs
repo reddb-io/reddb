@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-
 import {
   Features,
   ValueTag,
@@ -10,16 +9,13 @@ import {
   encodeValue,
   encodeQueryWithParams,
 } from '../src/redwire.js'
-
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PARAM_FIXTURES = JSON.parse(readFileSync(
   resolve(HERE, '../../../testdata/conformance/redwire/params/manifest.json'),
   'utf8',
 ))
-
 let passed = 0
 let failed = 0
-
 function test(name, fn) {
   try {
     fn()
@@ -30,34 +26,28 @@ function test(name, fn) {
     failed++
   }
 }
-
 process.on('beforeExit', () => {
   console.log(`redwire params codec: ${passed} passed, ${failed} failed`)
   if (failed > 0) process.exitCode = 1
 })
-
 test('catalog: QueryWithParams discriminant pinned to 0x28', () => {
   assert.equal(MessageKind.QueryWithParams, 0x28)
 })
-
 test('catalog: FEATURE_PARAMS bit pinned to 0x01', () => {
   assert.equal(Features.PARAMS, 0x01)
 })
-
 test('catalog: ValueTag table pinned', () => {
   assert.deepEqual(ValueTag, Object.freeze({
     Null: 0x00, Bool: 0x01, Int: 0x02, Float: 0x03, Text: 0x04,
     Bytes: 0x05, Vector: 0x06, Json: 0x07, Timestamp: 0x08, Uuid: 0x09,
   }))
 })
-
 test('fixtures: manifest value encodings match JS RedWire codec', () => {
   for (const fixture of PARAM_FIXTURES.values) {
     const input = jsFixtureValue(fixture.name)
     assert.equal(hex(encodeValue(input)), fixture.redwire_hex, fixture.name)
   }
 })
-
 test('fixtures: manifest query encodings match JS RedWire codec', () => {
   for (const fixture of PARAM_FIXTURES.queries) {
     assert.equal(
@@ -67,53 +57,44 @@ test('fixtures: manifest query encodings match JS RedWire codec', () => {
     )
   }
 })
-
 test('encodeValue: null → tag-only', () => {
   assert.deepEqual(Array.from(encodeValue(null)), [0x00])
 })
-
 test('encodeValue: undefined coerces to null', () => {
   assert.deepEqual(Array.from(encodeValue(undefined)), [0x00])
 })
-
 test('encodeValue: bool', () => {
   assert.deepEqual(Array.from(encodeValue(true)), [0x01, 1])
   assert.deepEqual(Array.from(encodeValue(false)), [0x01, 0])
 })
-
 test('encodeValue: integer number → Int (i64 LE)', () => {
   assert.deepEqual(Array.from(encodeValue(1)), [0x02, 1, 0, 0, 0, 0, 0, 0, 0])
   assert.deepEqual(Array.from(encodeValue(-1)), [0x02, ...new Array(8).fill(0xff)])
 })
-
 test('encodeValue: bigint always Int', () => {
   const enc = encodeValue(1n << 53n)
   assert.equal(enc[0], ValueTag.Int)
   const view = new DataView(enc.buffer, enc.byteOffset + 1, 8)
   assert.equal(view.getBigInt64(0, true), 1n << 53n)
 })
-
 test('encodeValue: $int exact envelope unwraps to Int', () => {
   const enc = encodeValue({ $int: '9007199254740993' })
   assert.equal(enc[0], ValueTag.Int)
   const view = new DataView(enc.buffer, enc.byteOffset + 1, 8)
   assert.equal(view.getBigInt64(0, true), 9007199254740993n)
 })
-
 test('encodeValue: exact decimal envelope rejects on binary RedWire', () => {
   assert.throws(
     () => encodeValue({ $decimal: '1.25' }),
     (e) => e.code === 'UNSUPPORTED_PARAM',
   )
 })
-
 test('encodeValue: non-integer number → Float (f64 LE)', () => {
   const enc = encodeValue(3.14)
   assert.equal(enc[0], ValueTag.Float)
   const view = new DataView(enc.buffer, enc.byteOffset + 1, 8)
   assert.equal(view.getFloat64(0, true), 3.14)
 })
-
 test('encodeValue: text utf-8 with u32 LE length', () => {
   const enc = encodeValue('héllo')
   assert.equal(enc[0], ValueTag.Text)
@@ -123,24 +104,20 @@ test('encodeValue: text utf-8 with u32 LE length', () => {
   const body = new TextDecoder().decode(enc.subarray(5, 5 + len))
   assert.equal(body, 'héllo')
 })
-
 test('encodeValue: Uint8Array → Bytes', () => {
   const enc = encodeValue(new Uint8Array([0xde, 0xad, 0xbe, 0xef]))
   assert.deepEqual(Array.from(enc), [0x05, 4, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef])
 })
-
 test('encodeValue: $bytes envelope → Bytes', () => {
   const enc = encodeValue({ $bytes: 'SGVsbG8=' })
   assert.deepEqual(Array.from(enc), [0x05, 5, 0, 0, 0, 0x48, 0x65, 0x6c, 0x6c, 0x6f])
 })
-
 test('encodeValue: $ts envelope → Timestamp (i64 LE seconds)', () => {
   const enc = encodeValue({ $ts: 1700000000 })
   assert.equal(enc[0], ValueTag.Timestamp)
   const view = new DataView(enc.buffer, enc.byteOffset + 1, 8)
   assert.equal(view.getBigInt64(0, true), 1700000000n)
 })
-
 test('encodeValue: $uuid envelope → Uuid (16 bytes)', () => {
   const enc = encodeValue({ $uuid: '00112233-4455-6677-8899-aabbccddeeff' })
   assert.equal(enc[0], ValueTag.Uuid)
@@ -150,11 +127,9 @@ test('encodeValue: $uuid envelope → Uuid (16 bytes)', () => {
       0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff],
   )
 })
-
 test('encodeValue: bad uuid rejects', () => {
   assert.throws(() => encodeValue({ $uuid: 'not-a-uuid' }), (e) => e.code === 'UUID_INVALID')
 })
-
 test('encodeValue: Float32Array → Vector (count + count*4 LE f32)', () => {
   const enc = encodeValue(new Float32Array([1, 2, -0.5]))
   assert.equal(enc[0], ValueTag.Vector)
@@ -164,13 +139,11 @@ test('encodeValue: Float32Array → Vector (count + count*4 LE f32)', () => {
   assert.equal(view.getFloat32(8, true), 2)
   assert.equal(view.getFloat32(12, true), -0.5)
 })
-
 test('encodeValue: number array → Vector (matches Float32Array path)', () => {
   const a = encodeValue([1, 2, 3])
   const b = encodeValue(Float32Array.from([1, 2, 3]))
   assert.deepEqual(Array.from(a), Array.from(b))
 })
-
 test('encodeValue: plain object → canonical Json', () => {
   const enc = encodeValue({ b: 2, a: 1 })
   assert.equal(enc[0], ValueTag.Json)
@@ -179,16 +152,13 @@ test('encodeValue: plain object → canonical Json', () => {
   const body = new TextDecoder().decode(enc.subarray(5, 5 + len))
   assert.equal(body, '{"a":1,"b":2}')
 })
-
 test('encodeValue: multi-key envelope falls through to Json', () => {
   const enc = encodeValue({ $bytes: 'AA==', foo: 1 })
   assert.equal(enc[0], ValueTag.Json)
 })
-
 test('encodeValue: Symbol rejects', () => {
   assert.throws(() => encodeValue(Symbol('x')), (e) => e.code === 'UNSUPPORTED_PARAM')
 })
-
 test('encodeQueryWithParams: empty params', () => {
   const sql = 'SELECT 1'
   const enc = encodeQueryWithParams(sql, [])
@@ -200,7 +170,6 @@ test('encodeQueryWithParams: empty params', () => {
   assert.deepEqual(Array.from(enc.subarray(12, 16)), [0, 0, 0, 0])
   assert.equal(enc.length, 16)
 })
-
 test('encodeQueryWithParams: mixed params encoded back-to-back', () => {
   const enc = encodeQueryWithParams('Q', [42, 'x', null])
   assert.deepEqual(Array.from(enc.subarray(0, 4)), [1, 0, 0, 0])
@@ -215,7 +184,6 @@ test('encodeQueryWithParams: mixed params encoded back-to-back', () => {
   assert.equal(enc[24], ValueTag.Null)
   assert.equal(enc.length, 25)
 })
-
 test('encodeQueryWithParams: param_count over limit rejects', () => {
   const arr = new Array(65_537).fill(null)
   assert.throws(
@@ -223,19 +191,15 @@ test('encodeQueryWithParams: param_count over limit rejects', () => {
     (e) => e.code === 'PARAM_COUNT_OVER_LIMIT',
   )
 })
-
 test('encodeQueryWithParams: rejects non-array params', () => {
   assert.throws(() => encodeQueryWithParams('q', 'oops'), /TypeError/)
 })
-
 test('encodeQueryWithParams: rejects non-string sql', () => {
   assert.throws(() => encodeQueryWithParams(42, []), /TypeError/)
 })
-
 function hex(bytes) {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
-
 function jsFixtureValue(name) {
   switch (name) {
     case 'null':

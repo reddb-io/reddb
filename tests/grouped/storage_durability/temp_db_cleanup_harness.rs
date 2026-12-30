@@ -9,7 +9,7 @@ use reddb::RedDBRuntime;
 use support::{temp_db, TestDb};
 
 fn create_db(path: &Path) {
-    let rt = RedDBRuntime::with_options(reddb::RedDBOptions::persistent(path)).expect("open db");
+    let rt = RedDBRuntime::with_options(reddb::RedDBOptions::persistent(path)).expect("");
     rt.exec("CREATE TABLE cleanup_harness (id INT)");
     rt.exec("INSERT INTO cleanup_harness (id) VALUES (1)");
     drop(rt);
@@ -19,7 +19,6 @@ fn create_db(path: &Path) {
 fn temp_db_returns_unique_isolated_paths() {
     let (first_dir, first_path) = temp_db();
     let (second_dir, second_path) = temp_db();
-
     assert_ne!(first_dir.path(), second_dir.path());
     assert_ne!(first_path, second_path);
     assert!(first_path.starts_with(first_dir.path()));
@@ -32,46 +31,26 @@ fn test_db_guard_removes_dir_on_success() {
         let db = TestDb::new();
         let dir = db.dir().to_path_buf();
         create_db(db.path());
-        assert!(dir.exists(), "test DB dir should exist before guard drop");
-        assert!(
-            std::fs::read_dir(&dir)
-                .expect("read test DB dir")
-                .next()
-                .is_some(),
-            "DB creation should leave artifacts before guard drop"
-        );
+        assert!(dir.exists());
+        assert!(std::fs::read_dir(&dir).expect("").next().is_some());
         dir
     };
-
-    assert!(
-        !dir.exists(),
-        "TempDir-backed test DB guard should remove its directory on drop"
-    );
+    assert!(!dir.exists());
 }
 
 #[test]
 fn test_db_guard_removes_dir_during_panic_unwind() {
     let created_dir = Arc::new(Mutex::new(None));
     let created_dir_for_panic = Arc::clone(&created_dir);
-
     let result = std::panic::catch_unwind(move || {
         let db = TestDb::new();
         let dir = db.dir().to_path_buf();
-        *created_dir_for_panic.lock().expect("record created dir") = Some(dir.clone());
-
+        *created_dir_for_panic.lock().expect("") = Some(dir.clone());
         create_db(db.path());
-        assert!(dir.exists(), "test DB dir should exist before panic");
-        panic!("exercise TestDb cleanup during unwind");
+        assert!(dir.exists());
+        panic!();
     });
-
-    assert!(result.is_err(), "test closure should panic");
-    let dir = created_dir
-        .lock()
-        .expect("created dir lock")
-        .clone()
-        .expect("created dir recorded");
-    assert!(
-        !dir.exists(),
-        "TempDir-backed test DB guard should remove its directory during panic unwind"
-    );
+    assert!(result.is_err());
+    let dir = created_dir.lock().expect("").clone().expect("");
+    assert!(!dir.exists());
 }

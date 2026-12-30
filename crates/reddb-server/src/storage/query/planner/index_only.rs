@@ -80,12 +80,10 @@ pub fn evaluate_covering_eligibility(input: &CoveringEligibilityInput<'_>) -> In
     {
         return IndexOnlyDecision::NotCovering;
     }
-
     let mut filter_and_order: Vec<String> =
         Vec::with_capacity(input.filter_columns.len() + input.order_columns.len());
     filter_and_order.extend(input.filter_columns.iter().cloned());
     filter_and_order.extend(input.order_columns.iter().cloned());
-
     let all_visible_fraction = if input.dirty_overlay_rows == 0 {
         1.0
     } else if input.total_rows == 0 {
@@ -94,7 +92,6 @@ pub fn evaluate_covering_eligibility(input: &CoveringEligibilityInput<'_>) -> In
         let clean = input.total_rows.saturating_sub(input.dirty_overlay_rows);
         (clean as f64 / input.total_rows as f64).clamp(0.0, 1.0)
     };
-
     match decide(
         input.projected_columns,
         &filter_and_order,
@@ -326,7 +323,6 @@ pub fn decide(
     let mut required: Vec<String> = Vec::with_capacity(projected.len() + filter_cols.len());
     required.extend(projected.iter().cloned());
     required.extend(filter_cols.iter().cloned());
-
     if !index.covers(&required) {
         return IndexOnlyDecision::NotCovering;
     }
@@ -348,7 +344,6 @@ pub fn speedup_factor(decision: IndexOnlyDecision, all_visible_fraction: f64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn eligibility_clamps_any_dirty_overlay_row_to_partial_cover() {
         let index = CoveringIndex {
@@ -357,7 +352,6 @@ mod tests {
         };
         let projected = vec!["id".into(), "updated_at".into()];
         let order = vec!["updated_at".into()];
-
         let clean = evaluate_covering_eligibility(&CoveringEligibilityInput {
             projected_columns: &projected,
             filter_columns: &[],
@@ -383,7 +377,6 @@ mod tests {
         });
         assert_eq!(one_dirty, IndexOnlyDecision::PartialCover);
     }
-
     #[test]
     fn eligibility_fails_closed_on_mvcc_masking_or_missing_column() {
         let index = CoveringIndex {
@@ -392,7 +385,6 @@ mod tests {
         };
         let projected = vec!["id".into(), "updated_at".into()];
         let unindexed_filter = vec!["tenant_id".into()];
-
         assert_eq!(
             evaluate_covering_eligibility(&CoveringEligibilityInput {
                 projected_columns: &projected,
@@ -450,7 +442,6 @@ mod tests {
             IndexOnlyDecision::NotCovering
         );
     }
-
     #[test]
     fn lossless_data_types_exclude_floats_and_coerced_types() {
         for allowed in [
@@ -462,7 +453,7 @@ mod tests {
             DataType::Timestamp,
             DataType::TimestampMs,
         ] {
-            assert!(is_lossless_covering_data_type(allowed), "{allowed:?}");
+            assert!(is_lossless_covering_data_type(allowed));
         }
         for rejected in [
             DataType::Float,
@@ -475,7 +466,7 @@ mod tests {
             DataType::Array,
             DataType::Vector,
         ] {
-            assert!(!is_lossless_covering_data_type(rejected), "{rejected:?}");
+            assert!(!is_lossless_covering_data_type(rejected));
         }
         assert!(is_reserved_envelope_column("rid"));
         assert!(is_reserved_envelope_column("rtenant"));
@@ -483,7 +474,6 @@ mod tests {
         assert!(!is_reserved_envelope_column("updated_at"));
         assert!(!is_reserved_envelope_column("id"));
     }
-
     #[test]
     fn select_best_covering_index_prefers_narrowest_covering_index() {
         let wide = CoveringIndex {
@@ -512,16 +502,14 @@ mod tests {
                 is_historical_snapshot: false,
             },
         )
-        .expect("narrow covering index selected");
+        .expect("");
         assert_eq!(picked.name, "idx_z_narrow");
         assert_eq!(decision, IndexOnlyDecision::FullCover);
     }
-
     #[test]
     fn lossless_ordered_key_decode_round_trips_all_supported_types_and_rejects_unsafe() {
         use reddb_engine::storage::ordered_secondary_key::encode_ordered_key;
         use reddb_types::value_to_canonical_key;
-
         let lossless_values = vec![
             Value::Null,
             Value::Boolean(false),
@@ -547,19 +535,14 @@ mod tests {
             Value::TimestampMs(i64::MIN),
             Value::TimestampMs(i64::MAX),
         ];
-
         let mut buf = [0u8; 512];
         let mut decoded = Vec::new();
         for value in &lossless_values {
-            let key = value_to_canonical_key(value).expect("invariant: canonical key");
-            let written = encode_ordered_key(&key, &mut buf).expect("invariant: fits in scratch");
-            decode_lossless_ordered_tuple(&buf[..written], 1, &mut decoded)
-                .expect("invariant: lossless round-trip");
+            let key = value_to_canonical_key(value).expect("");
+            let written = encode_ordered_key(&key, &mut buf).expect("");
+            decode_lossless_ordered_tuple(&buf[..written], 1, &mut decoded).expect("");
             assert_eq!(decoded.as_slice(), std::slice::from_ref(value));
-            assert!(
-                value_sorts_alone_for_covering(value),
-                "expected value to sort alone: {value:?}"
-            );
+            assert!(value_sorts_alone_for_covering(value));
         }
         let tuple = vec![
             Value::text("proj\0alpha"),
@@ -570,11 +553,10 @@ mod tests {
         ];
         let mut len = 0usize;
         for value in &tuple {
-            let key = value_to_canonical_key(value).expect("invariant: canonical key");
-            len += encode_ordered_key(&key, &mut buf[len..]).expect("invariant: fits");
+            let key = value_to_canonical_key(value).expect("");
+            len += encode_ordered_key(&key, &mut buf[len..]).expect("");
         }
-        decode_lossless_ordered_tuple(&buf[..len], tuple.len(), &mut decoded)
-            .expect("invariant: composite tuple round-trip");
+        decode_lossless_ordered_tuple(&buf[..len], tuple.len(), &mut decoded).expect("");
         assert_eq!(decoded, tuple);
         assert!(
             decode_lossless_ordered_tuple(&buf[..len - 1], tuple.len(), &mut decoded).is_none()
@@ -592,14 +574,10 @@ mod tests {
         assert!(decode_lossless_ordered_tuple(&[1, 2], 1, &mut decoded).is_none());
         assert!(decode_lossless_ordered_tuple(&[6, b'a', 0, 1, 0, 0], 1, &mut decoded).is_none());
         assert!(decode_lossless_ordered_tuple(&[6, b'a', b'b'], 1, &mut decoded).is_none());
-
         for float_val in [Value::Float(0.0), Value::Float(-0.0), Value::Float(1.5)] {
-            let key = value_to_canonical_key(&float_val).expect("invariant: finite float key");
-            let written = encode_ordered_key(&key, &mut buf).expect("invariant: fits");
-            assert!(
-                decode_lossless_ordered_tuple(&buf[..written], 1, &mut decoded).is_none(),
-                "float must fail closed: {float_val:?}"
-            );
+            let key = value_to_canonical_key(&float_val).expect("");
+            let written = encode_ordered_key(&key, &mut buf).expect("");
+            assert!(decode_lossless_ordered_tuple(&buf[..written], 1, &mut decoded).is_none());
             assert!(!value_sorts_alone_for_covering(&float_val));
         }
         assert!(!value_sorts_alone_for_covering(&Value::Float(f64::NAN)));

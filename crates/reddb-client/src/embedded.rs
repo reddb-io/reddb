@@ -25,7 +25,6 @@ impl EmbeddedClient {
             .map_err(|e| ClientError::new(ErrorCode::IoError, e.to_string()))?;
         Self::open_with_options(options)
     }
-
     pub fn open_with_options(options: RedDBOptions) -> Result<Self> {
         let runtime = RedDBRuntime::with_options(options)
             .map_err(|e| ClientError::new(ErrorCode::IoError, e.to_string()))?;
@@ -33,15 +32,12 @@ impl EmbeddedClient {
             runtime: Arc::new(runtime),
         })
     }
-
     pub fn in_memory() -> Result<Self> {
         Self::open_with_options(RedDBOptions::memory_only())
     }
-
     pub fn temporary() -> Result<Self> {
         Self::open_with_options(RedDBOptions::temporary())
     }
-
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         let qr = self
             .runtime
@@ -49,7 +45,6 @@ impl EmbeddedClient {
             .map_err(|e| ClientError::new(ErrorCode::QueryError, e.to_string()))?;
         Ok(query_result_from_runtime(&qr))
     }
-
     pub fn query_with<P: IntoParams>(&self, sql: &str, params: P) -> Result<QueryResult> {
         let params = params.into_params();
         if params.is_empty() {
@@ -65,11 +60,9 @@ impl EmbeddedClient {
             .map_err(|e| ClientError::new(ErrorCode::QueryError, e.to_string()))?;
         Ok(query_result_from_runtime(&qr))
     }
-
     pub fn execute_with<P: IntoParams>(&self, sql: &str, params: P) -> Result<QueryResult> {
         self.query_with(sql, params)
     }
-
     pub fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         let object = payload.as_object().ok_or_else(|| {
             ClientError::new(
@@ -96,7 +89,6 @@ impl EmbeddedClient {
             id: rid,
         })
     }
-
     pub fn bulk_insert(
         &self,
         collection: &str,
@@ -164,7 +156,6 @@ impl EmbeddedClient {
             ids,
         })
     }
-
     pub fn delete(&self, collection: &str, rid: &str) -> Result<u64> {
         let rid = rid.replace('\'', "''");
         let sql = format!("DELETE FROM {collection} WHERE rid = '{rid}'");
@@ -174,13 +165,11 @@ impl EmbeddedClient {
             .map_err(|e| ClientError::new(ErrorCode::QueryError, e.to_string()))?;
         Ok(qr.affected_rows)
     }
-
     pub fn close(&self) -> Result<()> {
         self.runtime
             .checkpoint()
             .map_err(|e| ClientError::new(ErrorCode::IoError, e.to_string()))
     }
-
     pub fn version() -> &'static str {
         env!("CARGO_PKG_VERSION")
     }
@@ -240,7 +229,6 @@ pub fn query_result_from_runtime(qr: &reddb_server::runtime::RuntimeQueryResult)
     } else {
         qr.result.columns.clone()
     };
-
     let rows = qr
         .result
         .records
@@ -258,7 +246,6 @@ pub fn query_result_from_runtime(qr: &reddb_server::runtime::RuntimeQueryResult)
                 .collect()
         })
         .collect();
-
     QueryResult {
         statement: qr.statement_type.to_string(),
         affected: qr.affected_rows,
@@ -303,7 +290,6 @@ fn schema_value_to_value_out(v: &SchemaValue) -> ValueOut {
 #[cfg(test)]
 mod value_out_tests {
     use super::*;
-
     #[test]
     fn conversion_preserves_the_arms_the_cli_relied_on() {
         assert_eq!(

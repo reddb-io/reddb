@@ -102,7 +102,6 @@ fn unchanged_checkpoint_reuses_the_published_tree_without_growing_the_file() {
         assert_eq!(stable_length, initial_length + PAGE_SIZE as u64);
     }
     drop(store);
-
     let store = open(&path);
     for _ in 0..3 {
         store.persist().unwrap();
@@ -113,43 +112,40 @@ fn unchanged_checkpoint_reuses_the_published_tree_without_growing_the_file() {
 
 #[test]
 fn repeated_changed_checkpoints_reuse_retired_pages() {
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     seed(&path);
     let store = open(&path);
-    let manager = store.get_collection("rows").expect("rows");
-    let initial_bytes = std::fs::metadata(&path).expect("database file").len();
+    let manager = store.get_collection("rows").expect("");
+    let initial_bytes = std::fs::metadata(&path).expect("").len();
     for revision in 1..=24 {
-        let mut entity = manager.get(EntityId::new(1)).expect("seeded row");
+        let mut entity = manager.get(EntityId::new(1)).expect("");
         entity.updated_at += 1;
-        manager.update(entity).expect("same-sized update");
-        store.persist().expect("changed checkpoint");
-        let bytes = std::fs::metadata(&path).expect("database file").len();
-        assert!(
-            bytes <= initial_bytes * 4,
-            "checkpoint {revision} grew a fixed dataset from {initial_bytes} to {bytes} bytes"
-        );
+        manager.update(entity).expect("");
+        store.persist().expect("");
+        let bytes = std::fs::metadata(&path).expect("").len();
+        assert!(bytes <= initial_bytes * 4);
     }
     drop(manager);
     drop(store);
     let recovered = open(&path);
-    assert_eq!(recovered.get_collection("rows").expect("rows").count(), 400);
+    assert_eq!(recovered.get_collection("rows").expect("").count(), 400);
 }
 
 #[test]
 fn retired_generations_are_reused_across_restarts() {
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     seed(&path);
-    let initial_bytes = std::fs::metadata(&path).expect("database file").len();
+    let initial_bytes = std::fs::metadata(&path).expect("").len();
     for _ in 0..12 {
         let store = open(&path);
-        let manager = store.get_collection("rows").expect("rows");
-        let mut entity = manager.get(EntityId::new(1)).expect("seeded row");
+        let manager = store.get_collection("rows").expect("");
+        let mut entity = manager.get(EntityId::new(1)).expect("");
         entity.updated_at += 1;
-        manager.update(entity).expect("same-sized update");
-        store.persist().expect("checkpoint before restart");
-        assert!(std::fs::metadata(&path).expect("database file").len() <= initial_bytes * 4);
+        manager.update(entity).expect("");
+        store.persist().expect("");
+        assert!(std::fs::metadata(&path).expect("").len() <= initial_bytes * 4);
         assert_eq!(manager.count(), 400);
     }
 }
@@ -165,15 +161,8 @@ fn checkpoint_retains_the_previously_published_tree_generation() {
     let old_bytes = pager.read_page(old_root).unwrap().as_bytes().to_vec();
     insert_unpublished_row(&store);
     store.persist().unwrap();
-    assert_ne!(
-        root(&store),
-        old_root,
-        "checkpoint must publish a replacement tree"
-    );
-    assert!(
-        pager.read_page(old_root).unwrap().as_bytes().as_slice() == old_bytes.as_slice(),
-        "previous checkpoint root was overwritten"
-    );
+    assert_ne!(root(&store), old_root);
+    assert!(pager.read_page(old_root).unwrap().as_bytes().as_slice() == old_bytes.as_slice());
     let old = BTree::with_root(pager, old_root);
     let mut cursor = old.cursor_first().unwrap();
     let mut count = 0;
@@ -186,80 +175,69 @@ fn checkpoint_retains_the_previously_published_tree_generation() {
 #[test]
 fn physical_metadata_fingerprint_changes_after_an_update_without_a_row_count_change() {
     use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let options = RedDBOptions::persistent(&path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("paged profile");
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     runtime.exec("CREATE TABLE checkpoint_rows (value INT)");
     runtime.exec("INSERT INTO checkpoint_rows (value) VALUES (1)");
-    runtime.checkpoint().expect("initial checkpoint");
+    runtime.checkpoint().expect("");
     let physical_root = || {
         runtime
             .db()
             .physical_metadata()
-            .expect("metadata")
+            .expect("")
             .superblock
             .collection_roots["checkpoint_rows"]
     };
     let before = physical_root();
-    runtime.checkpoint().expect("reuse fingerprint");
+    runtime.checkpoint().expect("");
     assert_eq!(physical_root(), before);
-
     let manager = runtime
         .db()
         .store()
         .get_collection("checkpoint_rows")
-        .expect("rows");
+        .expect("");
     let mut entity = manager.query_all(|_| true).remove(0);
     entity.updated_at += 1;
-    manager.update(entity).expect("same-sized mutation");
-    runtime.checkpoint().expect("invalidate fingerprint");
-    assert_ne!(
-        physical_root(),
-        before,
-        "a cached root must not hide a same-sized update"
-    );
+    manager.update(entity).expect("");
+    runtime.checkpoint().expect("");
+    assert_ne!(physical_root(), before);
     let after = physical_root();
-    runtime.checkpoint().expect("reuse updated fingerprint");
+    runtime.checkpoint().expect("");
     assert_eq!(physical_root(), after);
 }
 
 #[test]
 fn physical_metadata_inspection_does_not_publish_native_ahead_metadata() {
     use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let options = RedDBOptions::persistent(&path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("paged profile");
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     runtime.exec("CREATE TABLE inspection_rows (value INT)");
     runtime.exec("INSERT INTO inspection_rows (value) VALUES (1)");
-    runtime.checkpoint().expect("initial checkpoint");
-
+    runtime.checkpoint().expect("");
     let sidecar = reddb_server::physical::PhysicalMetadataFile::metadata_binary_path_for(&path);
     assert!(!sidecar.exists());
     let metadata_before = runtime
         .db()
         .store()
         .try_get_storage_metadata("physical")
-        .expect("internal metadata");
+        .expect("");
     let store = runtime.db().store();
-    let pager = store.pager().expect("paged store");
-    let mut physical = pager.header().expect("header").physical;
+    let pager = store.pager().expect("");
+    let mut physical = pager.header().expect("").physical;
     physical.sequence += 1;
-    pager
-        .update_physical_header(physical)
-        .expect("advance native authority");
-    pager.sync().expect("publish native authority");
+    pager.update_physical_header(physical).expect("");
+    pager.sync().expect("");
     let before = published_file_bytes(&store);
     for _ in 0..3 {
-        let metadata = runtime
-            .db()
-            .physical_metadata()
-            .expect("native metadata view");
+        let metadata = runtime.db().physical_metadata().expect("");
         assert!(metadata
             .superblock
             .collection_roots
@@ -271,85 +249,64 @@ fn physical_metadata_inspection_does_not_publish_native_ahead_metadata() {
                 .db()
                 .store()
                 .try_get_storage_metadata("physical")
-                .expect("internal metadata")
-                == metadata_before,
-            "inspection published metadata"
+                .expect("")
+                == metadata_before
         );
         assert!(published_file_bytes(&store) == before);
     }
-
-    runtime
-        .db()
-        .run_maintenance()
-        .expect("explicit maintenance");
+    runtime.db().run_maintenance().expect("");
     assert!(
         runtime
             .db()
             .store()
             .try_get_storage_metadata("physical")
-            .expect("maintained metadata")
-            != metadata_before,
-        "explicit maintenance did not publish metadata"
+            .expect("")
+            != metadata_before
     );
 }
 
 #[test]
 fn metadata_inspection_reads_a_journal_without_healing_the_primary() {
     use reddb_server::{PhysicalMetadataFile, RedDBOptions, RedDBRuntime, StorageDeployPreset};
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile"),
+            .expect(""),
     )
-    .expect("runtime");
+    .expect("");
     runtime.exec("CREATE TABLE journal_rows (value INT)");
-    runtime.checkpoint().expect("checkpoint");
-    let metadata = runtime.db().physical_metadata().expect("metadata");
+    runtime.checkpoint().expect("");
+    let metadata = runtime.db().physical_metadata().expect("");
     let primary = PhysicalMetadataFile::metadata_binary_path_for(&path);
     let journal =
         PhysicalMetadataFile::metadata_journal_path_for(&path, metadata.superblock.sequence);
     runtime
         .db()
         .delete_kv("red.storage.metadata", "physical")
-        .expect("legacy representation");
-    metadata
-        .save_to_binary_path(&journal)
-        .expect("legacy recovery journal");
-    let bytes = std::fs::read(&journal).expect("recovery journal");
-    std::fs::write(&primary, b"damaged primary").expect("damage test metadata");
+        .expect("");
+    metadata.save_to_binary_path(&journal).expect("");
+    let bytes = std::fs::read(&journal).expect("");
+    std::fs::write(&primary, b"damaged primary").expect("");
     let before = published_file_bytes(&runtime.db().store());
-
     for _ in 0..3 {
-        let inspected = runtime
-            .db()
-            .physical_metadata()
-            .expect("journal metadata view");
+        let inspected = runtime.db().physical_metadata().expect("");
         assert_eq!(inspected.superblock.sequence, metadata.superblock.sequence);
         let _health = runtime.db().health();
         let _authority = runtime.db().physical_authority_status();
-        assert!(
-            std::fs::read(&primary).expect("primary") == b"damaged primary",
-            "inspection healed the primary metadata"
-        );
-        assert!(std::fs::read(&journal).expect("journal") == bytes);
+        assert!(std::fs::read(&primary).expect("") == b"damaged primary");
+        assert!(std::fs::read(&journal).expect("") == bytes);
         assert!(published_file_bytes(&runtime.db().store()) == before);
     }
-    runtime.db().run_maintenance().expect("explicit repair");
-    assert!(
-        !primary.exists(),
-        "maintenance must import, not heal a sidecar"
-    );
-    assert!(
-        !journal.exists(),
-        "checkpointed import retires legacy journals"
-    );
+    runtime.db().run_maintenance().expect("");
+    assert!(!primary.exists());
+    assert!(!journal.exists());
     assert!(runtime
         .db()
         .store()
         .try_get_storage_metadata("physical")
-        .expect("internal metadata")
+        .expect("")
         .is_some());
 }
 
@@ -390,10 +347,7 @@ fn failed_checkpoint_preserves_all_previously_committed_rows() {
         .env(CHILD, &path)
         .status()
         .unwrap();
-    assert!(
-        result.success(),
-        "child must hit the checkpoint I/O failure: {result}"
-    );
+    assert!(result.success());
     let recovered = open(&path);
     assert_eq!(recovered.get_collection("rows").unwrap().count(), 400);
     for id in 1..=400 {
@@ -420,18 +374,18 @@ fn crash_during_freelist_reuse_preserves_allocator() {
                 ..Default::default()
             },
         )
-        .expect("pager")
+        .expect("")
     };
     if let Some(path) = std::env::var_os(CHILD) {
         let pager = open_pager(Path::new(&path));
         for _ in 0..2048 {
             pager
                 .allocate_page(reddb_server::storage::engine::PageType::BTreeLeaf)
-                .expect("reuse");
+                .expect("");
         }
         std::process::exit(0);
     }
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let pager = open_pager(&path);
     let mut pages = Vec::new();
@@ -439,42 +393,41 @@ fn crash_during_freelist_reuse_preserves_allocator() {
         pages.push(
             pager
                 .allocate_page(reddb_server::storage::engine::PageType::BTreeLeaf)
-                .expect("allocate")
+                .expect("")
                 .page_id(),
         );
     }
-    pager.sync().expect("seed");
+    pager.sync().expect("");
     for id in pages {
-        pager.free_page(id).expect("free");
+        pager.free_page(id).expect("");
     }
-    pager.sync().expect("publish free list");
+    pager.sync().expect("");
     drop(pager);
     assert!(
-        std::process::Command::new(std::env::current_exe().expect("self"))
+        std::process::Command::new(std::env::current_exe().expect(""))
             .args(["--exact", "crash_during_freelist_reuse_preserves_allocator"])
             .env(CHILD, &path)
             .status()
-            .expect("crash child")
+            .expect("")
             .success()
     );
     let pager = open_pager(&path);
     pager
         .allocate_page(reddb_server::storage::engine::PageType::BTreeLeaf)
-        .expect("a crash during page reuse must not destroy the allocator");
+        .expect("");
 }
 
 #[test]
 fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery() {
     use reddb_server::{RedDBOptions, RedDBRuntime, RuntimeQueryResult, StorageDeployPreset};
-
     const CHILD: &str = "REDDB_TEST_INDEX_RECOVERY_PATH";
     let runtime = |path: &Path| {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_storage_profile(StorageDeployPreset::Serverless.selection())
-                .expect("paged profile"),
+                .expect(""),
         )
-        .expect("persistent runtime")
+        .expect("")
     };
     let names = |result: RuntimeQueryResult| {
         result
@@ -483,7 +436,7 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
             .iter()
             .map(|row| match row.get("name") {
                 Some(Value::Text(name)) => name.to_string(),
-                other => panic!("expected document name, got {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect::<Vec<_>>()
     };
@@ -494,7 +447,7 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
                 "UPDATE indexed_docs SET score = {} WHERE name = 'bob'",
                 100 + revision
             ));
-            rt.checkpoint().expect("changed checkpoint");
+            rt.checkpoint().expect("");
             assert_eq!(
                 names(rt.exec("SELECT name FROM indexed_docs WHERE score > 40 ORDER BY score ASC")),
                 vec!["carol", "bob"]
@@ -503,8 +456,7 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
         rt.exec("UPDATE indexed_docs SET score = 200 WHERE name = 'alice'");
         std::process::exit(0);
     }
-
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("indexes.rdb");
     {
         let rt = runtime(&path);
@@ -516,18 +468,17 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
         }
         rt.exec("CREATE INDEX idx_score ON indexed_docs (score) USING BTREE");
         rt.exec("CREATE INDEX idx_name ON indexed_docs (name) USING HASH");
-        rt.checkpoint().expect("seed checkpoint");
+        rt.checkpoint().expect("");
     }
-    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+    let status = std::process::Command::new(std::env::current_exe().expect(""))
         .args([
             "--exact",
             "document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery",
         ])
         .env(CHILD, &path)
         .status()
-        .expect("crash child");
-    assert!(status.success(), "checkpoint child failed: {status}");
-
+        .expect("");
+    assert!(status.success());
     let rt = runtime(&path);
     assert!(rt
         .index_store_ref()
@@ -549,7 +500,7 @@ fn document_indexes_survive_reused_checkpoints_and_uncheckpointed_wal_recovery()
 
 #[test]
 fn malformed_entity_payload_fails_open_instead_of_silently_losing_the_row() {
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("payload.rdb");
     seed(&path);
     let root_page = {
@@ -561,57 +512,50 @@ fn malformed_entity_payload_fails_open_instead_of_silently_losing_the_row() {
             &path,
             reddb_server::storage::engine::PagerConfig::default(),
         )
-        .expect("pager"),
+        .expect(""),
     );
     let tree = BTree::with_root(Arc::clone(&pager), root_page);
-    tree.upsert(&1_u64.to_be_bytes(), &[0xff])
-        .expect("checksum-valid page with an invalid entity payload");
-    pager.sync().expect("publish diagnostic damage");
+    tree.upsert(&1_u64.to_be_bytes(), &[0xff]).expect("");
+    pager.sync().expect("");
     drop(tree);
     drop(pager);
-
-    let damaged = std::fs::read(&path).expect("damaged fixture");
-    let error = UnifiedStore::open(&path)
-        .err()
-        .expect("invalid entity bytes must not become a successfully opened partial collection");
-    assert!(error.to_string().contains("rows"), "{error}");
-    assert_eq!(std::fs::read(&path).expect("preserved fixture"), damaged);
+    let damaged = std::fs::read(&path).expect("");
+    let error = UnifiedStore::open(&path).err().expect("");
+    assert!(error.to_string().contains("rows"));
+    assert_eq!(std::fs::read(&path).expect(""), damaged);
 }
 
 #[test]
 fn embedded_options_preserve_document_contracts_when_opening_an_existing_paged_store() {
     use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
-
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("existing.rdb");
     let options = |preset: StorageDeployPreset| {
         RedDBOptions::persistent(&path)
             .with_storage_profile(preset.selection())
-            .expect("storage profile")
+            .expect("")
     };
     {
-        let runtime = RedDBRuntime::with_options(options(StorageDeployPreset::Serverless))
-            .expect("create paged database");
-        runtime.checkpoint().expect("initial paged checkpoint");
+        let runtime =
+            RedDBRuntime::with_options(options(StorageDeployPreset::Serverless)).expect("");
+        runtime.checkpoint().expect("");
     }
     {
-        let runtime = RedDBRuntime::with_options(options(StorageDeployPreset::Embedded))
-            .expect("open existing paged database with embedded options");
+        let runtime = RedDBRuntime::with_options(options(StorageDeployPreset::Embedded)).expect("");
         assert!(runtime.db().is_paged());
         runtime.exec("CREATE DOCUMENT reopened_docs");
         runtime
             .exec("INSERT INTO reopened_docs DOCUMENT VALUES ({\"name\":\"alice\",\"score\":1})");
         runtime.exec("CREATE INDEX idx_reopened_name ON reopened_docs (name) USING HASH");
-        runtime.checkpoint().expect("checkpoint document contract");
+        runtime.checkpoint().expect("");
     }
-    let runtime = RedDBRuntime::with_options(options(StorageDeployPreset::Embedded))
-        .expect("reopen existing paged database");
+    let runtime = RedDBRuntime::with_options(options(StorageDeployPreset::Embedded)).expect("");
     assert!(runtime.db().is_paged());
     assert_eq!(
         runtime
             .db()
             .collection_contract("reopened_docs")
-            .expect("durable document contract")
+            .expect("")
             .declared_model,
         reddb_server::catalog::CollectionModel::Document,
     );
@@ -629,57 +573,55 @@ fn embedded_options_preserve_document_contracts_when_opening_an_existing_paged_s
     runtime
         .db()
         .remove_collection_contract("reopened_docs")
-        .expect("remove document contract")
-        .expect("existing contract");
-    runtime.checkpoint().expect("checkpoint contract removal");
+        .expect("")
+        .expect("");
+    runtime.checkpoint().expect("");
     drop(runtime);
-    let runtime = RedDBRuntime::with_options(options(StorageDeployPreset::Embedded))
-        .expect("reopen after contract removal");
+    let runtime = RedDBRuntime::with_options(options(StorageDeployPreset::Embedded)).expect("");
     assert!(runtime.db().collection_contract("reopened_docs").is_none());
 }
 
 #[test]
 fn legacy_paged_document_definition_survives_exit_without_checkpoint() {
     use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
-
     const CHILD: &str = "REDDB_LEGACY_PAGED_CONTRACT_CHILD";
     let options = |path: &Path, preset: StorageDeployPreset| {
         RedDBOptions::persistent(path)
             .with_storage_profile(preset.selection())
-            .expect("storage profile")
+            .expect("")
     };
     if let Some(path) = std::env::var_os(CHILD) {
         let runtime =
             RedDBRuntime::with_options(options(Path::new(&path), StorageDeployPreset::Embedded))
-                .expect("legacy paged child");
+                .expect("");
         assert!(runtime.db().is_paged());
         runtime.exec("CREATE DOCUMENT acknowledged_docs");
         runtime.exec("INSERT INTO acknowledged_docs DOCUMENT VALUES ({\"score\":7})");
         std::process::exit(0);
     }
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("legacy.rdb");
     {
-        let runtime = RedDBRuntime::with_options(options(&path, StorageDeployPreset::Serverless))
-            .expect("create paged store");
-        runtime.checkpoint().expect("initial paged checkpoint");
+        let runtime =
+            RedDBRuntime::with_options(options(&path, StorageDeployPreset::Serverless)).expect("");
+        runtime.checkpoint().expect("");
     }
-    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+    let status = std::process::Command::new(std::env::current_exe().expect(""))
         .args([
             "--exact",
             "legacy_paged_document_definition_survives_exit_without_checkpoint",
         ])
         .env(CHILD, &path)
         .status()
-        .expect("crash child");
-    assert!(status.success(), "child failed: {status}");
-    let runtime = RedDBRuntime::with_options(options(&path, StorageDeployPreset::Embedded))
-        .expect("recover acknowledged DDL and write");
+        .expect("");
+    assert!(status.success());
+    let runtime =
+        RedDBRuntime::with_options(options(&path, StorageDeployPreset::Embedded)).expect("");
     assert_eq!(
         runtime
             .db()
             .collection_contract("acknowledged_docs")
-            .expect("durable definition before checkpoint")
+            .expect("")
             .declared_model,
         reddb_server::catalog::CollectionModel::Document,
     );
@@ -692,15 +634,15 @@ fn legacy_paged_document_definition_survives_exit_without_checkpoint() {
 
 #[test]
 fn malformed_collection_name_fails_open_instead_of_truncating_the_catalog() {
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("catalog.rdb");
     seed(&path);
     let pager = reddb_server::storage::engine::Pager::open(
         &path,
         reddb_server::storage::engine::PagerConfig::default(),
     )
-    .expect("pager");
-    let mut page = pager.read_manifest_page().expect("catalog page");
+    .expect("");
+    let mut page = pager.read_manifest_page().expect("");
     let name = reddb_file::METADATA_HEADER_BYTES + 4;
     assert_eq!(&page.content()[name..name + 4], b"rows");
     page.content_mut()[name] = 0xff;
@@ -709,77 +651,62 @@ fn malformed_collection_name_fails_open_instead_of_truncating_the_catalog() {
         page_id: page.page_id(),
         digest: reddb_file::page_proof::page_digest(page.as_bytes()),
     };
-    pager
-        .write_page(reference.page_id, page)
-        .expect("write diagnostic damage");
-    pager.sync().expect("sync catalog page");
-    pager
-        .publish_manifest_reference(reference)
-        .expect("publish the malformed name with a valid digest");
+    pager.write_page(reference.page_id, page).expect("");
+    pager.sync().expect("");
+    pager.publish_manifest_reference(reference).expect("");
     drop(pager);
-
-    let damaged = std::fs::read(&path).expect("damaged fixture");
-    let error = UnifiedStore::open(&path)
-        .err()
-        .expect("a malformed collection root must fail instead of opening an empty catalog");
-    assert!(error.to_string().contains("utf-8"), "{error}");
-    assert_eq!(std::fs::read(&path).expect("preserved fixture"), damaged);
+    let damaged = std::fs::read(&path).expect("");
+    let error = UnifiedStore::open(&path).err().expect("");
+    assert!(error.to_string().contains("utf-8"));
+    assert_eq!(std::fs::read(&path).expect(""), damaged);
 }
 
 #[test]
 fn existing_unique_index_if_not_exists_does_not_revalidate_legacy_duplicates() {
     use reddb_server::RedDBRuntime;
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE TABLE lease_rows (id TEXT, holder TEXT)");
     rt.exec("INSERT INTO lease_rows (id,holder) VALUES ('worker','first')");
     rt.exec("CREATE UNIQUE INDEX idx_lease_rows_id ON lease_rows (id)");
     let store = rt.db().store();
-    let manager = store.get_collection("lease_rows").expect("manager");
+    let manager = store.get_collection("lease_rows").expect("");
     let mut duplicate = manager.query_all(|_| true).remove(0);
     duplicate.id = EntityId::new(100_000);
     duplicate.set_logical_id(duplicate.id);
-    manager.insert(duplicate).expect("legacy duplicate fixture");
-    let registry = store
-        .get_collection("red_index_registry")
-        .expect("index registry");
+    manager.insert(duplicate).expect("");
+    let registry = store.get_collection("red_index_registry").expect("");
     let before = registry.count();
     for _ in 0..3 {
         rt.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_lease_rows_id ON lease_rows (id)");
     }
-    assert_eq!(
-        registry.count(),
-        before,
-        "no-op DDL must not append registry history"
-    );
-    assert_eq!(manager.count(), 2, "legacy rows must be preserved");
-    assert!(
-        rt.execute_query("CREATE UNIQUE INDEX another_lease_id ON lease_rows (id)")
-            .is_err(),
-        "a genuinely new unique index must still reject duplicate live keys"
-    );
+    assert_eq!(registry.count(), before);
+    assert_eq!(manager.count(), 2);
+    assert!(rt
+        .execute_query("CREATE UNIQUE INDEX another_lease_id ON lease_rows (id)")
+        .is_err());
 }
 
 #[test]
 fn catalog_observation_does_not_publish_missing_metadata() {
     use reddb_server::{PhysicalMetadataFile, RedDBOptions, RedDBRuntime, StorageDeployPreset};
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("catalog.rdb");
     let rt = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile"),
+            .expect(""),
     )
-    .expect("runtime");
+    .expect("");
     rt.exec("CREATE TABLE observed_rows (id INT)");
     rt.exec("INSERT INTO observed_rows (id) VALUES (1)");
-    rt.checkpoint().expect("checkpoint");
+    rt.checkpoint().expect("");
     let metadata_paths = [
         PhysicalMetadataFile::metadata_path_for(&path),
         PhysicalMetadataFile::metadata_binary_path_for(&path),
     ];
     for metadata_path in &metadata_paths {
         if metadata_path.exists() {
-            std::fs::remove_file(metadata_path).expect("remove fixture sidecar");
+            std::fs::remove_file(metadata_path).expect("");
         }
     }
     let before = published_file_bytes(&rt.db().store());
@@ -788,31 +715,24 @@ fn catalog_observation_does_not_publish_missing_metadata() {
         .collections
         .iter()
         .any(|collection| collection.name == "observed_rows"));
-    assert!(
-        metadata_paths.iter().all(|path| !path.exists()),
-        "catalog reads must not recreate metadata sidecars"
-    );
-    assert_eq!(
-        published_file_bytes(&rt.db().store()),
-        before,
-        "catalog reads must not publish native artifacts"
-    );
+    assert!(metadata_paths.iter().all(|path| !path.exists()));
+    assert_eq!(published_file_bytes(&rt.db().store()), before);
 }
 
 #[test]
 fn metadata_only_health_detects_artifact_descriptor_drift() {
     use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let rt = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("health.rdb"))
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile")
+            .expect("")
             .with_capability(reddb_server::api::Capability::FullText),
     )
-    .expect("runtime");
+    .expect("");
     rt.exec("CREATE TABLE artifact_rows (body TEXT)");
     rt.exec("INSERT INTO artifact_rows (body) VALUES ('searchable text')");
-    rt.checkpoint().expect("checkpoint");
+    rt.checkpoint().expect("");
     let db = rt.db();
     let before = db.health();
     assert_eq!(
@@ -827,21 +747,18 @@ fn metadata_only_health_detects_artifact_descriptor_drift() {
         .iter()
         .any(|issue| issue.component == "native_vector_artifacts"));
     let store = db.store();
-    let mut header = store.physical_file_header().expect("header");
+    let mut header = store.physical_file_header().expect("");
     let mut registry = store
         .read_native_registry_summary(header.registry_page)
-        .expect("registry");
-    assert!(
-        !registry.vector_artifacts.is_empty(),
-        "fixture must publish artifacts"
-    );
+        .expect("");
+    assert!(!registry.vector_artifacts.is_empty());
     registry.vector_artifacts[0].checksum ^= 1;
     let (page, checksum) = store
         .write_native_registry_summary(&registry, Some(header.registry_page))
-        .expect("alter fixture descriptor");
+        .expect("");
     header.registry_page = page;
     header.registry_checksum = checksum;
-    store.update_physical_file_header(header).expect("header");
+    store.update_physical_file_header(header).expect("");
     let after = db.health();
     assert!(after
         .issues

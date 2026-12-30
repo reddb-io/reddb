@@ -42,7 +42,6 @@ impl RedDBRuntime {
             self.enqueue_collection_description(collection.clone());
         }
     }
-
     pub(super) fn finish_collection_description_transaction(
         &self,
         result: &RedDBResult<RuntimeQueryResult>,
@@ -66,7 +65,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn enqueue_collection_description(&self, collection: String) {
         let Some(tasks) = &self.background_tasks else {
             return;
@@ -96,7 +94,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn generate_collection_descriptions(&self, collection: &str) -> RedDBResult<()> {
         if !self.config_bool(CONFIG_KEY, false) {
             return Ok(());
@@ -131,8 +128,8 @@ impl RedDBRuntime {
             "description": contract.description,
             "columns": columns,
         });
-        let schema_json = crate::serde_json::to_string(&schema)
-            .map_err(|error| crate::RedDBError::Internal(error.to_string()))?;
+        let schema_json =
+            crate::serde_json::to_string(&schema).map_err(crate::RedDBError::internal)?;
         if schema_json.len() > 32 * 1024 {
             tracing::warn!(
                 collection,
@@ -161,9 +158,7 @@ impl RedDBRuntime {
             None,
         )?;
         let value: crate::serde_json::Value = crate::serde_json::from_str(&response.output_text)
-            .map_err(|error| {
-                crate::RedDBError::Internal(format!("invalid description response: {error}"))
-            })?;
+            .map_err(|error| crate::err!(Internal, "invalid description response: {error}"))?;
         let description = value
             .get("collection")
             .and_then(crate::serde_json::Value::as_str)
@@ -194,7 +189,7 @@ impl RedDBRuntime {
                 description,
                 &suggested_columns,
             )
-            .map_err(|error| crate::RedDBError::Internal(error.to_string()))?
+            .map_err(crate::RedDBError::internal)?
         {
             self.invalidate_result_cache();
             self.schema_vocabulary_sync_descriptions(collection);
@@ -215,10 +210,9 @@ mod tests {
     use crate::auth::AuthConfig;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
-
     #[test]
     fn rollback_discards_schema_enrichment_event() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         runtime
             .inner
             .db
@@ -244,10 +238,9 @@ mod tests {
             .get(&connection)
             .is_none());
     }
-
     #[test]
     fn commit_releases_schema_enrichment_event() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         runtime
             .inner
             .db
@@ -262,71 +255,63 @@ mod tests {
         assert!(state.pending.get(&connection).is_none());
         assert!(state.sender.is_some());
     }
-
     fn read_provider_request(mut input: impl BufRead) {
         let mut line = String::new();
-        input.read_line(&mut line).expect("request line");
-        assert!(line.contains("/chat/completions"), "{line}");
+        input.read_line(&mut line).expect("");
+        assert!(line.contains("/chat/completions"));
         let mut length = None;
         loop {
             line.clear();
-            assert_ne!(input.read_line(&mut line).unwrap(), 0, "incomplete headers");
+            assert_ne!(input.read_line(&mut line).unwrap(), 0);
             if line == "\r\n" {
                 break;
             }
             if let Some((key, value)) = line.split_once(':') {
                 if key.eq_ignore_ascii_case("content-length") {
-                    length = Some(value.trim().parse::<usize>().expect("content length"));
+                    length = Some(value.trim().parse::<usize>().expect(""));
                 }
             }
         }
         let mut body = [0; 8192];
-        let len = length.expect("JSON request length");
+        let len = length.expect("");
         assert!((1..=body.len()).contains(&len));
-        input.read_exact(&mut body[..len]).expect("request body");
+        input.read_exact(&mut body[..len]).expect("");
     }
-
     #[test]
     fn provider_reads_the_complete_request_across_short_reads() {
         let mut data = &b"POST /v1/chat/completions HTTP/1.1\r\ncontent-length: 2\r\n\r\n{}"[..];
         read_provider_request(BufReader::with_capacity(1, &mut data));
         assert!(data.is_empty());
     }
-
     #[test]
     fn configured_inference_provider_enriches_missing_descriptions() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("mock provider");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        listener.set_nonblocking(true).expect("");
         let api_base = format!("http://{}", listener.local_addr().unwrap());
         let provider = std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream.set_nonblocking(false).expect("blocking provider");
+                        stream.set_nonblocking(false).expect("");
                         stream
                             .set_read_timeout(Some(Duration::from_secs(2)))
                             .unwrap();
                         read_provider_request(BufReader::new((&stream).take(8192)));
                         let body = r#"{"choices":[{"message":{"content":"{\"collection\":\"Reading contacts\",\"columns\":{\"email\":\"Contact email\",\"amount\":\"Suggested amount\"}}"}}],"model":"gpt-test"}"#;
                         let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                        stream
-                            .write_all(response.as_bytes())
-                            .expect("provider response");
+                        stream.write_all(response.as_bytes()).expect("");
                         return;
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    Err(error) => panic!("provider accept: {error}"),
+                    Err(error) => panic!("{error}"),
                 }
             }
-            panic!("no enrichment request reached the provider");
+            panic!();
         });
-
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         runtime.exec(
             "CREATE TABLE contacts_for_ai (email EMAIL, amount MONEY DESCRIPTION 'Manual amount')",
         );
@@ -348,7 +333,7 @@ mod tests {
             .set_config_tree(CONFIG_KEY, &crate::serde_json::Value::Bool(true));
         runtime.schema_vocabulary_apply(
             super::super::schema_vocabulary::DdlEvent::AlterCollection {
-                collection: "contacts_for_ai".to_string(),
+                collection: "contacts_for_ai".into(),
                 columns: vec!["email".to_string(), "amount".to_string()],
                 type_tags: Vec::new(),
                 description: None,
@@ -376,12 +361,9 @@ mod tests {
                 assert!(!contract.declared_columns[1].description_generated);
                 break;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "description was not generated"
-            );
+            assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(20));
         }
-        provider.join().expect("provider thread");
+        provider.join().expect("");
     }
 }

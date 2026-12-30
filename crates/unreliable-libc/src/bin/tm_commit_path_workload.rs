@@ -17,9 +17,7 @@ fn main() -> ExitCode {
         }
         None => TmCommitPathScenario::WalAppendBeforeFinalize,
     };
-
     println!("SEED={seed} scenario={}", scenario.name());
-
     let dir = match std::env::var_os("UNRELIABLE_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => {
@@ -27,7 +25,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-
     match run_tm_commit_path_workload(&dir, seed, scenario) {
         Ok(model) => {
             println!(

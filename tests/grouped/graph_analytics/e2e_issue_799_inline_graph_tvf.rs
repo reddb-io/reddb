@@ -24,20 +24,17 @@ fn insert_edge(rt: &RedDBRuntime, src: i64, dst: i64) {
 
 fn run_inline(rt: &RedDBRuntime, sql: &str, value_col: &str) -> BTreeMap<String, i64> {
     let result = rt.exec(sql);
-    assert_eq!(
-        result.engine, "runtime-graph-tvf-inline",
-        "inline form must route through the inline TVF executor"
-    );
+    assert_eq!(result.engine, "runtime-graph-tvf-inline");
     let unified = result.result;
     let mut map = BTreeMap::new();
     for rec in &unified.records {
-        let node = match rec.get("node_id").expect("node_id present") {
+        let node = match rec.get("node_id").expect("") {
             Value::Text(s) => s.to_string(),
-            other => panic!("node_id should be Text, got {other:?}"),
+            other => panic!("{other:?}"),
         };
-        let value = match rec.get(value_col).expect("value column present") {
+        let value = match rec.get(value_col).expect("") {
             Value::Integer(n) => *n,
-            other => panic!("{value_col} should be Integer, got {other:?}"),
+            other => panic!("{value_col} {other:?}"),
         };
         map.insert(node, value);
     }
@@ -56,21 +53,19 @@ fn components_inline_over_plain_tables_recovers_two_islands() {
     insert_edge(&rt, 2, 3);
     insert_edge(&rt, 4, 5);
     insert_edge(&rt, 5, 6);
-
     let map = run_inline(
         &rt,
         "SELECT * FROM components(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges))",
         "island_id",
     );
-
-    assert_eq!(map.len(), 6, "all nodes assigned: {map:?}");
+    assert_eq!(map.len(), 6);
     let islands: BTreeSet<i64> = map.values().copied().collect();
-    assert_eq!(islands.len(), 2, "two islands: {islands:?}");
+    assert_eq!(islands.len(), 2);
     assert_eq!(map["1"], map["2"]);
     assert_eq!(map["2"], map["3"]);
     assert_eq!(map["4"], map["5"]);
     assert_eq!(map["5"], map["6"]);
-    assert_ne!(map["1"], map["4"], "the two components are distinct");
+    assert_ne!(map["1"], map["4"]);
 }
 
 #[test]
@@ -88,16 +83,14 @@ fn louvain_inline_over_plain_tables_recovers_two_communities() {
     insert_edge(&rt, 4, 6);
     insert_edge(&rt, 5, 6);
     insert_edge(&rt, 3, 4);
-
     let map = run_inline(
         &rt,
         "SELECT * FROM louvain(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges))",
         "community_id",
     );
-
     assert_eq!(map.len(), 6);
     let communities: BTreeSet<i64> = map.values().copied().collect();
-    assert_eq!(communities.len(), 2, "two communities: {communities:?}");
+    assert_eq!(communities.len(), 2);
     assert_eq!(map["1"], map["2"]);
     assert_eq!(map["2"], map["3"]);
     assert_eq!(map["4"], map["5"]);
@@ -108,7 +101,7 @@ fn louvain_inline_over_plain_tables_recovers_two_communities() {
         "SELECT * FROM louvain(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges), resolution => 1.0)",
         "community_id",
     );
-    assert_eq!(map, map2, "resolution => 1.0 matches the default");
+    assert_eq!(map, map2);
 }
 
 #[test]
@@ -121,14 +114,12 @@ fn degree_centrality_inline_over_plain_tables_counts_endpoints() {
     }
     insert_edge(&rt, 1, 2);
     insert_edge(&rt, 1, 3);
-
     let map = run_inline(
         &rt,
         "SELECT * FROM degree_centrality(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges))",
         "degree",
     );
-
-    assert_eq!(map["1"], 2, "hub has degree 2");
+    assert_eq!(map["1"], 2);
     assert_eq!(map["2"], 1);
     assert_eq!(map["3"], 1);
 }
@@ -146,10 +137,7 @@ fn inline_edges_wrong_shape_is_a_clear_error() {
             "SELECT * FROM components(nodes => (SELECT id FROM gnodes), edges => (SELECT src FROM gedges))",
         );
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("two columns") || msg.contains("source, target"),
-        "error should name the edges shape, got: {msg}"
-    );
+    assert!(msg.contains("two columns") || msg.contains("source, target"));
 }
 
 #[test]
@@ -162,19 +150,14 @@ fn inline_result_cache_is_scoped_to_source_collections() {
     }
     insert_edge(&rt, 1, 2);
     insert_edge(&rt, 3, 4);
-
     let sql = "SELECT * FROM components(nodes => (SELECT id FROM gnodes), edges => (SELECT src, dst FROM gedges))";
     let first = run_inline(&rt, sql, "island_id");
     let islands: BTreeSet<i64> = first.values().copied().collect();
-    assert_eq!(islands.len(), 2, "two components before the merge");
+    assert_eq!(islands.len(), 2);
     let repeat = run_inline(&rt, sql, "island_id");
-    assert_eq!(first, repeat, "identical input yields identical output");
+    assert_eq!(first, repeat);
     insert_edge(&rt, 2, 3);
     let merged = run_inline(&rt, sql, "island_id");
     let merged_islands: BTreeSet<i64> = merged.values().copied().collect();
-    assert_eq!(
-        merged_islands.len(),
-        1,
-        "after merging, all four nodes share one component: {merged:?}"
-    );
+    assert_eq!(merged_islands.len(), 1);
 }

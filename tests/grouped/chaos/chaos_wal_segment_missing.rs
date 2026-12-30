@@ -24,7 +24,6 @@ fn restore_fails_closed_on_missing_middle_segment() {
     let restore_path = work.join("restore").join("data.rdb");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
-
     let snapshot = snapshot_dir.join("1-100.snapshot");
     RedDB::open(&snapshot).unwrap().flush().unwrap();
     publish_snapshot_manifest(
@@ -41,7 +40,6 @@ fn restore_fails_closed_on_missing_middle_segment() {
         },
     )
     .unwrap();
-
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let mut metas = Vec::new();
@@ -54,7 +52,7 @@ fn restore_fails_closed_on_missing_middle_segment() {
             prev.clone(),
         )
         .unwrap()
-        .expect("archived");
+        .expect("");
         prev = m.sha256.clone();
         metas.push(m);
     }
@@ -62,7 +60,6 @@ fn restore_fails_closed_on_missing_middle_segment() {
     let seg2_sidecar = wal_segment_manifest_key(&metas[1].key);
     let _ = std::fs::remove_file(seg2_path);
     let _ = std::fs::remove_file(&seg2_sidecar);
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),
@@ -72,8 +69,5 @@ fn restore_fails_closed_on_missing_middle_segment() {
         .restore_to(0, &restore_path)
         .expect_err("missing middle segment must fail closed");
     let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("chain"),
-        "error must mention chain; got: {msg}"
-    );
+    assert!(msg.contains("chain"));
 }

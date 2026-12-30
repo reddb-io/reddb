@@ -6,9 +6,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
-
 from netbird_management import MANAGEMENT, POSTGRES, qualify
-
 def query_templates(path):
     statements = Counter()
     for line in path.read_text(encoding="utf-8").splitlines():
@@ -17,7 +15,6 @@ def query_templates(path):
             sql = re.sub(r"'(?:''|[^'])*'", "'?'", sql)
             statements[" ".join(sql.split())] += 1
     return dict(sorted(statements.items()))
-
 def observe(red, workload, trace):
     runs, errors = qualify(red, exercise=workload, query_log=trace)
     templates = query_templates(trace)
@@ -25,7 +22,6 @@ def observe(red, workload, trace):
         raise RuntimeError("expected two Management lifecycles and a non-empty PGWire trace")
     return {"runs": [json.loads(result) for result in runs], "query_templates": templates,
             "database_errors": errors}
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--red", type=Path, required=True, help="Linux red executable")
@@ -66,6 +62,5 @@ def main():
                   "postgres": control, "reddb": red}
         args.report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     return int(bool(differences))
-
 if __name__ == "__main__":
     raise SystemExit(main())

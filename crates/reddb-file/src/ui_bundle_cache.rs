@@ -1,6 +1,5 @@
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use serde_json::Value as JsonValue;
 
@@ -150,7 +149,6 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn ui_bundle_manifest_round_trips() {
         let m = UiBundleManifest {
@@ -159,14 +157,13 @@ mod tests {
             tgz_size_bytes: 42_000,
             cached_at_unix_ms: 1_000_000,
         };
-        let bytes = encode_ui_bundle_manifest_json(&m).expect("encode");
-        let decoded = decode_ui_bundle_manifest_json(&bytes).expect("decode");
+        let bytes = encode_ui_bundle_manifest_json(&m).expect("");
+        let decoded = decode_ui_bundle_manifest_json(&bytes).expect("");
         assert_eq!(decoded, m);
         assert!(String::from_utf8(bytes)
             .unwrap()
             .contains("\"sha256\":\"deadbeef\""));
     }
-
     #[test]
     fn ui_bundle_cache_paths_are_canonical() {
         let root = Path::new("/tmp/reddb");
@@ -187,7 +184,6 @@ mod tests {
             Path::new("/tmp/reddb/ui/.purge/1.2.3-abc")
         );
     }
-
     #[test]
     fn ui_bundle_manifest_rejects_invalid_json_and_missing_fields() {
         assert!(decode_ui_bundle_manifest_json(b"not json").is_err());
@@ -202,21 +198,18 @@ mod tests {
         )
         .is_err());
     }
-
     #[test]
     fn ui_bundle_manifest_write_and_promote_staging_are_atomic() {
         let dir = tempfile::tempdir().unwrap();
         let cache_root = ui_bundle_cache_root(dir.path());
         let version_dir = ui_bundle_version_dir(&cache_root, "1.2.3");
         fs::create_dir_all(&version_dir).unwrap();
-
         write_ui_bundle_manifest(&version_dir, br#"{"ok":true}"#).unwrap();
         assert_eq!(
             fs::read(ui_bundle_manifest_path(&version_dir)).unwrap(),
             br#"{"ok":true}"#
         );
         assert!(!ui_bundle_manifest_temp_path(&version_dir).exists());
-
         let staging = ui_bundle_staging_dir(&cache_root, "1.2.3", "new");
         fs::create_dir_all(&staging).unwrap();
         fs::write(staging.join("bundle.js"), b"new").unwrap();
@@ -225,7 +218,6 @@ mod tests {
         assert_eq!(fs::read(version_dir.join("bundle.js")).unwrap(), b"new");
         assert!(!ui_bundle_purge_dir(&cache_root, "1.2.3", "new").exists());
     }
-
     #[test]
     fn promote_ui_bundle_staging_rolls_back_existing_version_on_failure() {
         let dir = tempfile::tempdir().unwrap();
@@ -233,7 +225,6 @@ mod tests {
         let version_dir = ui_bundle_version_dir(&cache_root, "1.2.3");
         fs::create_dir_all(&version_dir).unwrap();
         fs::write(version_dir.join("bundle.js"), b"old").unwrap();
-
         let missing_staging = ui_bundle_staging_dir(&cache_root, "1.2.3", "missing");
         assert!(promote_ui_bundle_staging(
             &cache_root,
@@ -243,7 +234,6 @@ mod tests {
             &version_dir
         )
         .is_err());
-
         assert_eq!(fs::read(version_dir.join("bundle.js")).unwrap(), b"old");
         assert!(!missing_staging.exists());
     }

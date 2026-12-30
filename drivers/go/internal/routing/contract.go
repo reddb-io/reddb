@@ -1,5 +1,4 @@
 package routing
-
 import (
 	"encoding/binary"
 	"errors"
@@ -8,11 +7,9 @@ import (
 	"strings"
 	"unicode/utf8"
 )
-
 const TopologyKind byte = 0x32
 const TopologyFeature uint32 = 2
 const MetadataKey = "x-reddb-topology-transport"
-
 type Endpoint struct {
 	Addr   string `json:"addr"`
 	Region string `json:"region"`
@@ -30,7 +27,6 @@ type Topology struct {
 	Primary  Endpoint  `json:"primary"`
 	Replicas []Replica `json:"replicas"`
 }
-
 func Decode(data []byte) (*Topology, error) {
 	malformed := errors.New("invalid topology payload")
 	if len(data) < 5 {
@@ -110,7 +106,6 @@ func Decode(data []byte) (*Topology, error) {
 	}
 	return topology, nil
 }
-
 func Address(address, protocol string) string {
 	if address == "" || len(address) > 4096 {
 		return ""
@@ -124,7 +119,6 @@ func Address(address, protocol string) string {
 	}
 	return strings.TrimRight(parsed.String(), "/")
 }
-
 func Tokens(sql string) []string {
 	if len(sql) > 1_048_576 {
 		return nil
@@ -218,7 +212,6 @@ func contains(tokens []string, word string) bool {
 	}
 	return false
 }
-
 func SQLPolicy(sql string) (string, bool) {
 	tokens := Tokens(sql)
 	if len(tokens) == 0 || contains(tokens, ";") {

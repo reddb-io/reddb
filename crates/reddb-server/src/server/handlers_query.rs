@@ -1,11 +1,40 @@
 use super::*;
+use crate::application::query_payload::{self, UnifiedSearchInput};
+use crate::json_field::SerializedJsonField;
+use crate::presentation::entity_json::entity_json;
+use crate::presentation::query_json::{self, dsl_query_result_json, scored_match_json};
+use crate::presentation::query_result_json::{
+    stream_query_descriptor_json, unified_record_json, write_http_query_json_with_metadata,
+    write_runtime_query_json_with_metadata,
+};
+use crate::presentation::query_result_toon::{
+    write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
+};
+use crate::presentation::query_view::{filter_query_records, search_selection_json};
+use crate::runtime::ai::sse_frame_encoder::{
+    self, AuditSummary, Frame, SourceRow, ValidationWarning,
+};
+use crate::runtime::integrity_tombstone::{TombstoneRange, VerifyMode};
 use crate::runtime::query_request::{
     PreparedId, PreparedRegistry, QueryRequest, QueryRequestExecutor,
 };
+use crate::runtime::{
+    QueryEnvelopeMetadata, QueryExecutionMetadataScope, QueryRequestOptions, RuntimeQueryResult,
+};
+use crate::server::header_escape_guard::HeaderEscapeGuard;
+use crate::server::output_stream::{
+    self, ChunkProducer, Clock, CloseReason, CursorReject, LeaseLookup, OpenStreamError,
+    PrefixHasher, StreamConfig, StreamLease, SystemClock,
+};
+use crate::storage::query::unified::UnifiedRecord;
+use crate::storage::unified::dsl::QueryResult as DslQueryResult;
+use crate::transport::execution_admission::ExecutionPermit;
 use std::collections::VecDeque;
 
 const HTTP_PREPARED_CACHE_CAPACITY: usize = 512;
 const HTTP_PREPARED_MAX_SQL_BYTES: usize = 4_096;
+const SNAPSHOT_EXPIRED_MSG: &str = "stream snapshot pin TTL elapsed";
+const PREFIX_MISMATCH_MSG: &str = "client prefix_hash does not match server re-execution";
 
 #[derive(Debug, Clone, Copy)]
 struct CachedHttpPrepared {
@@ -34,11 +63,9 @@ impl HttpPreparedPlanCache {
     pub(crate) fn new() -> Arc<Self> {
         Self::with_capacity(HTTP_PREPARED_CACHE_CAPACITY)
     }
-
     pub(crate) fn with_capacity(capacity: usize) -> Arc<Self> {
         let capacity = capacity.max(1);
-        let registry_capacity = capacity.saturating_mul(2).max(2);
-        let registry = PreparedRegistry::with_capacity(registry_capacity)
+        let registry = PreparedRegistry::with_capacity(capacity.saturating_mul(2).max(2))
             .expect("invariant: HTTP prepared cache capacity is non-zero");
         Arc::new(Self {
             registry,
@@ -50,38 +77,30 @@ impl HttpPreparedPlanCache {
             misses: AtomicU64::new(0),
         })
     }
-
     pub(crate) fn registry(&self) -> &PreparedRegistry {
         &self.registry
     }
-
     fn lookup_or_prepare(&self, runtime: &RedDBRuntime, sql: &str) -> Option<CachedHttpPrepared> {
         if !self.registry.is_enabled() {
             return None;
         }
         let current_epoch = runtime.ddl_epoch();
-        {
-            let index = self.index.read();
-            if let Some(&entry) = index.by_sql.get(sql) {
-                if entry.ddl_epoch == current_epoch {
-                    #[cfg(test)]
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    return Some(entry);
-                }
+        if let Some(&entry) = self.index.read().by_sql.get(sql) {
+            if entry.ddl_epoch == current_epoch {
+                #[cfg(test)]
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(entry);
             }
         }
-
         let prepared = self.registry.prepare(runtime, sql).ok()?;
-        let prepared_epoch = self
-            .registry
-            .ddl_epoch(prepared.id)
-            .unwrap_or(current_epoch);
         let new_entry = CachedHttpPrepared {
             id: prepared.id,
-            ddl_epoch: prepared_epoch,
+            ddl_epoch: self
+                .registry
+                .ddl_epoch(prepared.id)
+                .unwrap_or(current_epoch),
             parameter_count: prepared.parameter_count,
         };
-
         let mut index = self.index.write();
         if let Some(&existing) = index.by_sql.get(sql) {
             if existing.ddl_epoch >= new_entry.ddl_epoch
@@ -94,26 +113,18 @@ impl HttpPreparedPlanCache {
             }
             self.registry.release(existing.id);
         }
-
         while index.by_sql.len() >= self.capacity {
             let Some((old_id, old_sql)) = index.fifo.pop_front() else {
                 break;
             };
-            let should_remove = index
-                .by_sql
-                .get(&old_sql)
-                .is_some_and(|entry| entry.id == old_id);
-            if should_remove {
+            if index.by_sql.get(&old_sql).is_some_and(|e| e.id == old_id) {
                 index.by_sql.remove(&old_sql);
             }
         }
         if index.fifo.len() > self.capacity.saturating_mul(4) {
             let HttpPreparedIndex { by_sql, fifo } = &mut *index;
-            fifo.retain(|(id, cached_sql)| {
-                by_sql.get(cached_sql).is_some_and(|entry| entry.id == *id)
-            });
+            fifo.retain(|(id, s)| by_sql.get(s).is_some_and(|e| e.id == *id));
         }
-
         let owned_sql = sql.to_string();
         index.by_sql.insert(owned_sql.clone(), new_entry);
         index.fifo.push_back((new_entry.id, owned_sql));
@@ -121,19 +132,15 @@ impl HttpPreparedPlanCache {
         self.misses.fetch_add(1, Ordering::Relaxed);
         Some(new_entry)
     }
-
     fn invalidate(&self, sql: &str) {
-        let mut index = self.index.write();
-        if let Some(old) = index.by_sql.remove(sql) {
+        if let Some(old) = self.index.write().by_sql.remove(sql) {
             self.registry.release(old.id);
         }
     }
-
     #[cfg(test)]
     fn len(&self) -> usize {
         self.index.read().by_sql.len()
     }
-
     #[cfg(test)]
     fn stats(&self) -> (u64, u64) {
         (
@@ -153,37 +160,335 @@ fn is_http_prepared_cache_eligible(
         return false;
     }
     let trimmed = sql.trim_start();
-    let first_word = trimmed
+    let first = trimmed
         .split(|c: char| !c.is_ascii_alphabetic())
         .next()
         .unwrap_or("");
-    let is_select = first_word.eq_ignore_ascii_case("SELECT");
-    if !is_select
-        && !first_word.eq_ignore_ascii_case("INSERT")
-        && !first_word.eq_ignore_ascii_case("UPDATE")
-        && !first_word.eq_ignore_ascii_case("DELETE")
-    {
-        return false;
-    }
-    if !clustered && is_select && params_len == 1 {
+    let is_select = first.eq_ignore_ascii_case("SELECT");
+    let dml = ["SELECT", "INSERT", "UPDATE", "DELETE"]
+        .iter()
+        .any(|kw| first.eq_ignore_ascii_case(kw));
+    if !dml || (!clustered && is_select && params_len == 1) {
         return false;
     }
     let bytes = trimmed.as_bytes();
-    if bytes.contains(&b'$') {
-        let contains_ci = |needle: &[u8]| {
-            bytes
-                .windows(needle.len())
-                .any(|window| window.eq_ignore_ascii_case(needle))
-        };
-        if contains_ci(b"$config")
-            || contains_ci(b"$secret")
-            || contains_ci(b"$red.secret")
-            || contains_ci(b"$kv")
-        {
-            return false;
+    let blocked: &[&[u8]] = &[b"$config", b"$secret", b"$red.secret", b"$kv"];
+    !bytes.contains(&b'$')
+        || !blocked
+            .iter()
+            .any(|n| bytes.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+}
+
+fn ok_query_response(body: bytes::Bytes, format: QueryResponseFormat) -> HttpResponse {
+    let extra_headers = if format != QueryResponseFormat::Json {
+        HeaderEscapeGuard::header_value("Accept")
+            .map(|v| vec![("Vary", v)])
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    HttpResponse {
+        status: 200,
+        body,
+        content_type: format.content_type(),
+        extra_headers,
+    }
+}
+
+fn write_query_format(
+    format: QueryResponseFormat,
+    result: &RuntimeQueryResult,
+    entity_types: &Option<Vec<String>>,
+    capabilities: &Option<Vec<String>>,
+    metadata: Option<&QueryEnvelopeMetadata>,
+    http_select: bool,
+    out: &mut dyn std::fmt::Write,
+) -> std::fmt::Result {
+    match format {
+        QueryResponseFormat::Json if http_select => {
+            write_http_query_json_with_metadata(result, entity_types, capabilities, metadata, out)
+        }
+        QueryResponseFormat::Json => write_runtime_query_json_with_metadata(
+            result,
+            entity_types,
+            capabilities,
+            metadata,
+            out,
+        ),
+        QueryResponseFormat::Toon => {
+            write_runtime_query_toon(result, entity_types, capabilities, out)
+        }
+        QueryResponseFormat::Toonl => {
+            write_runtime_query_toonl(result, entity_types, capabilities, out)
         }
     }
-    true
+}
+
+fn validation_error_response(message: &str, validation: &JsonValue) -> HttpResponse {
+    json_response(
+        422,
+        crate::json!({
+            "ok": false,
+            "error": SerializedJsonField::tainted(message),
+            "validation": validation.clone(),
+        }),
+    )
+}
+
+fn map_query_exec_error(err: &RedDBError) -> HttpResponse {
+    if let RedDBError::Validation {
+        message,
+        validation,
+    } = err
+    {
+        return if validation.get("code").and_then(JsonValue::as_str) == Some("INVALID_PARAMS") {
+            json_error_code(400, "INVALID_PARAMS", message.clone())
+        } else {
+            validation_error_response(message, validation)
+        };
+    }
+    if let Some(resp) = map_cluster_query_error(err) {
+        return resp;
+    }
+    match err {
+        RedDBError::MovedRedirect(moved) => {
+            let encoded =
+                String::from_utf8(reddb_wire::encode_moved_redirect(moved)).unwrap_or_default();
+            let moved_val = crate::json::from_str(&encoded).unwrap_or(JsonValue::Null);
+            let mut resp = json_response(
+                421,
+                crate::json!({
+                    "ok": false,
+                    "code": reddb_wire::MOVED_CODE.to_string(),
+                    "error": SerializedJsonField::tainted(&err.to_string()),
+                    "moved": moved_val,
+                }),
+            );
+            if let Ok(hdr) = HeaderEscapeGuard::header_value(&encoded) {
+                resp.extra_headers.push(("X-RedDB-Moved", hdr));
+            }
+            resp
+        }
+        RedDBError::MaterializationLimitExceeded {
+            executor,
+            limit,
+            current,
+        } => {
+            let code = if *executor == crate::runtime::owned_query_result::SHARED_RESULT_EXECUTOR {
+                "memory_limit_exceeded"
+            } else {
+                "materialization_limit_exceeded"
+            };
+            let error_obj = crate::json_map!({
+                "code": code.to_string(),
+                "executor": (*executor).to_string(),
+                "limit": *limit as f64,
+                "current": *current as f64,
+                "message": SerializedJsonField::tainted(&err.to_string()),
+            });
+            json_response(
+                507,
+                crate::json!({ "ok": false, "error": JsonValue::Object(error_obj) }),
+            )
+        }
+        _ => {
+            let (status, msg) = map_runtime_error(err);
+            json_error(status, msg)
+        }
+    }
+}
+
+fn json_query_handler<T>(
+    body: &[u8],
+    parse: impl FnOnce(&JsonValue) -> RedDBResult<T>,
+    run: impl FnOnce(T) -> RedDBResult<JsonValue>,
+) -> HttpResponse {
+    let payload = match parse_json_body(body) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    match parse(&payload).and_then(run) {
+        Ok(value) => json_response(200, value),
+        Err(err) => json_error(400, err.to_string()),
+    }
+}
+
+fn dsl_search_json(
+    selection: JsonValue,
+    res: RedDBResult<DslQueryResult>,
+) -> RedDBResult<JsonValue> {
+    res.map(|r| dsl_query_result_json(&r, selection, |item| scored_match_json(item, entity_json)))
+}
+
+macro_rules! dsl_run {
+    ($rt:expr, $method:ident, $input:expr) => {{
+        let sel = search_selection_json(&$input.entity_types, &$input.capabilities);
+        dsl_search_json(sel, $rt.$method($input))
+    }};
+}
+
+macro_rules! or_write {
+    ($expr:expr, $w:expr) => {
+        match $expr {
+            Ok(v) => v,
+            Err(r) => return write_response(r, $w),
+        }
+    };
+}
+
+fn write_response<W: Write>(response: HttpResponse, writer: &mut W) -> io::Result<()> {
+    response.write_to(writer)?;
+    writer.flush()
+}
+
+struct StreamStatus {
+    err: Option<(String, String)>,
+    close: CloseReason,
+}
+
+impl StreamStatus {
+    fn ok() -> Self {
+        Self {
+            err: None,
+            close: CloseReason::Ok,
+        }
+    }
+    fn is_ok(&self) -> bool {
+        self.err.is_none()
+    }
+    fn fail(&mut self, code: &str, msg: impl Into<String>) {
+        self.fail_with(code, msg, CloseReason::Error);
+    }
+    fn expire(&mut self) {
+        self.fail_with(
+            "snapshot_expired",
+            SNAPSHOT_EXPIRED_MSG,
+            CloseReason::SnapshotExpired,
+        );
+    }
+    fn fail_with(&mut self, code: &str, msg: impl Into<String>, close: CloseReason) {
+        self.err = Some((code.to_string(), msg.into()));
+        self.close = close;
+    }
+}
+
+struct NdjsonSink<'a, W: Write> {
+    producer: ChunkProducer<'a>,
+    writer: &'a mut W,
+}
+
+impl<'a, W: Write> NdjsonSink<'a, W> {
+    fn new(config: &StreamConfig, clock: &'a dyn Clock, writer: &'a mut W) -> Self {
+        Self {
+            producer: ChunkProducer::new(config, clock),
+            writer,
+        }
+    }
+    fn line(&mut self, mut line: String) -> io::Result<()> {
+        line.push('\n');
+        self.producer
+            .push_line(line.as_bytes(), &mut |b| {
+                output_stream::write_chunk(self.writer, b)
+            })
+            .map(|_| ())
+    }
+    fn frame(&mut self, key: &str, payload: JsonValue) -> io::Result<()> {
+        let mut map = Map::new();
+        map.insert(key.to_string(), payload);
+        self.line(JsonValue::Object(map).to_string_compact())
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.producer
+            .finish(&mut |b| output_stream::write_chunk(self.writer, b))
+    }
+    fn finish_and_audit(
+        mut self,
+        rt: &RedDBRuntime,
+        lease: &StreamLease,
+        principal: &str,
+        close: CloseReason,
+        rows: u64,
+        count_bytes: bool,
+    ) -> io::Result<()> {
+        self.finish()?;
+        let bytes = if count_bytes {
+            self.producer.total_bytes()
+        } else {
+            0
+        };
+        output_stream::audit_stream_closed(rt, &lease.lease_handle, principal, close, rows, bytes);
+        output_stream::write_chunked_terminator(self.writer)
+    }
+}
+
+struct IngestAcc {
+    pending: Vec<Vec<JsonValue>>,
+    committed_rid: u64,
+    row_count: u64,
+    chunk_seq: u64,
+    ranges: Vec<TombstoneRange>,
+}
+
+impl IngestAcc {
+    fn new(snapshot_lsn: u64) -> Self {
+        Self {
+            pending: Vec::new(),
+            committed_rid: snapshot_lsn,
+            row_count: 0,
+            chunk_seq: 0,
+            ranges: Vec::new(),
+        }
+    }
+    fn commit(
+        &mut self,
+        rt: &RedDBRuntime,
+        target: &str,
+        cols: &[String],
+        verify: VerifyMode,
+        st: &mut StreamStatus,
+    ) -> bool {
+        if self.pending.is_empty() {
+            return true;
+        }
+        let mut sql = match build_insert_sql(target, cols, &self.pending) {
+            Ok(s) => s,
+            Err(m) => {
+                st.fail("invalid_row", m);
+                return false;
+            }
+        };
+        if verify.is_enabled() {
+            sql.push_str(" RETURNING rid");
+        }
+        match rt.execute_client_query_under_commit_policy(&sql) {
+            Ok(result) => {
+                self.row_count += self.pending.len() as u64;
+                self.committed_rid = rt.cdc_current_lsn();
+                self.chunk_seq += 1;
+                if verify.is_enabled() {
+                    let recs = &result.result.records;
+                    if recs.len() != self.pending.len()
+                        || recs.iter().any(|r| record_rid(r).is_none())
+                    {
+                        let msg = "verified INSERT did not return every committed row identity";
+                        st.fail("integrity_identity_unavailable", msg);
+                        return false;
+                    }
+                    for rec in recs {
+                        let rid = record_rid(rec)
+                            .expect("invariant: returned identities validated above");
+                        retain_integrity_rid(&mut self.ranges, target, rid);
+                    }
+                }
+                self.pending.clear();
+                true
+            }
+            Err(err) => {
+                st.fail(ndjson_error_code(&err), map_runtime_error(&err).1);
+                false
+            }
+        }
+    }
 }
 
 fn is_causal_bookmark_timeout_message(msg: &str) -> bool {
@@ -317,306 +622,143 @@ fn resolve_query_request_with_options(
 
 impl RedDBServer {
     pub(crate) fn handle_query(&self, body: Vec<u8>) -> HttpResponse {
-        self.handle_query_with_format(
-            body,
-            crate::presentation::query_result_toon::QueryResponseFormat::Json,
-        )
+        self.handle_query_with_format(body, QueryResponseFormat::Json)
     }
-
     pub(crate) fn handle_query_with_format(
         &self,
         body: Vec<u8>,
-        format: crate::presentation::query_result_toon::QueryResponseFormat,
+        format: QueryResponseFormat,
     ) -> HttpResponse {
-        let empty_headers = BTreeMap::new();
-        let empty_query = BTreeMap::new();
-        self.handle_query_with_http_context(body, format, &empty_headers, &empty_query)
+        let empty = BTreeMap::new();
+        self.handle_query_with_http_context(body, format, &empty, &empty)
     }
-
     pub(crate) fn handle_query_with_http_context(
         &self,
         body: Vec<u8>,
-        format: crate::presentation::query_result_toon::QueryResponseFormat,
+        format: QueryResponseFormat,
         headers: &BTreeMap<String, String>,
         query_params: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let (request, request_options) =
-            match resolve_query_request_with_options(&body, headers, query_params) {
-                Ok(parsed) => parsed,
-                Err(response) => return response,
-            };
-        let ParsedQueryRequest {
-            query,
-            entity_types,
-            capabilities,
-            commit_policy,
-            params,
-            ..
-        } = request;
-        let stream_ask = is_stream_ask_query(&query);
-        let params = params.unwrap_or_default();
-
+        let (req, options) = match resolve_query_request_with_options(&body, headers, query_params)
+        {
+            Ok(parsed) => parsed,
+            Err(resp) => return resp,
+        };
+        let (query, et, caps, policy) = (
+            req.query,
+            req.entity_types,
+            req.capabilities,
+            req.commit_policy,
+        );
+        let (stream_ask, params) = (is_stream_ask_query(&query), req.params.unwrap_or_default());
         let started = tracing::enabled!(target: "reddb::http::query", tracing::Level::TRACE)
-            .then(std::time::Instant::now);
-        let metadata_scope =
-            crate::runtime::QueryExecutionMetadataScope::enter(request_options.clone());
+            .then(Instant::now);
+        let metadata_scope = QueryExecutionMetadataScope::enter(options.clone());
         let executor =
             QueryRequestExecutor::new(&self.runtime, self.http_prepared_cache.registry());
-
         #[cfg(not(target_family = "wasm"))]
         let clustered = self.runtime.cluster_coordinator().is_some();
         #[cfg(target_family = "wasm")]
         let clustered = false;
-
-        let exec_result =
-            if is_http_prepared_cache_eligible(&query, params.len(), stream_ask, clustered) {
-                if let Some(cached) = self
-                    .http_prepared_cache
-                    .lookup_or_prepare(&self.runtime, &query)
-                {
-                    if cached.parameter_count == params.len() {
-                        let mut prepared_req = QueryRequest::prepared(cached.id, params);
-                        if let Some(commit_policy) = commit_policy {
-                            prepared_req = prepared_req.with_commit_policy(commit_policy);
-                        }
-                        match executor.bind(prepared_req) {
-                            Ok(bound) => executor.execute_bound(bound),
-                            Err(bind_err) => {
-                                if matches!(
-                                    &bind_err,
-                                    RedDBError::Query(msg)
-                                        if msg == "prepared_needs_replan"
-                                            || msg == "prepared statement not found or expired"
-                                ) {
-                                    self.http_prepared_cache.invalidate(&query);
-                                }
-                                let retry_params = extract_query_request(&body)
-                                    .ok()
-                                    .and_then(|req| req.params)
-                                    .unwrap_or_default();
-                                let mut sql_req = QueryRequest::sql(query, retry_params);
-                                if let Some(commit_policy) = commit_policy {
-                                    sql_req = sql_req.with_commit_policy(commit_policy);
-                                }
-                                executor.execute(sql_req)
-                            }
-                        }
-                    } else {
-                        let mut sql_req = QueryRequest::sql(query, params);
-                        if let Some(commit_policy) = commit_policy {
-                            sql_req = sql_req.with_commit_policy(commit_policy);
-                        }
-                        executor.execute(sql_req)
+        let run_sql = |sql: String, sql_params| {
+            let mut r = QueryRequest::sql(sql, sql_params);
+            if let Some(p) = policy {
+                r = r.with_commit_policy(p);
+            }
+            executor.execute(r)
+        };
+        let eligible = is_http_prepared_cache_eligible(&query, params.len(), stream_ask, clustered);
+        let cache = &self.http_prepared_cache;
+        let cached = eligible
+            .then(|| cache.lookup_or_prepare(&self.runtime, &query))
+            .flatten()
+            .filter(|e| e.parameter_count == params.len());
+        let exec_result = if let Some(cached) = cached {
+            let mut r = QueryRequest::prepared(cached.id, params);
+            if let Some(p) = policy {
+                r = r.with_commit_policy(p);
+            }
+            match executor.bind(r) {
+                Ok(bound) => executor.execute_bound(bound),
+                Err(bind_err) => {
+                    if matches!(
+                        &bind_err,
+                        RedDBError::Query(m)
+                            if m == "prepared_needs_replan"
+                                || m == "prepared statement not found or expired"
+                    ) {
+                        cache.invalidate(&query);
                     }
-                } else {
-                    let mut sql_req = QueryRequest::sql(query, params);
-                    if let Some(commit_policy) = commit_policy {
-                        sql_req = sql_req.with_commit_policy(commit_policy);
-                    }
-                    executor.execute(sql_req)
+                    let retry = extract_query_request(&body)
+                        .ok()
+                        .and_then(|r| r.params)
+                        .unwrap_or_default();
+                    run_sql(query, retry)
                 }
-            } else {
-                let mut sql_req = QueryRequest::sql(query, params);
-                if let Some(commit_policy) = commit_policy {
-                    sql_req = sql_req.with_commit_policy(commit_policy);
-                }
-                executor.execute(sql_req)
-            };
+            }
+        } else {
+            run_sql(query, params)
+        };
         if let Some(started) = started {
-            let active_operation_id = crate::runtime::current_query_request_options()
-                .and_then(|options| options.operation_id);
+            let op_id =
+                crate::runtime::current_query_request_options().and_then(|o| o.operation_id);
             tracing::trace!(
                 target: "reddb::http::query",
                 engine_us = started.elapsed().as_micros() as u64,
-                operation_id = active_operation_id.as_deref().unwrap_or(""),
+                operation_id = op_id.as_deref().unwrap_or(""),
                 "query execution finished"
             );
         }
-        let mut envelope_metadata = metadata_scope.finish();
-        if !request_options.range_trace {
-            envelope_metadata.range_trace = None;
+        let mut meta = metadata_scope.finish();
+        if !options.range_trace {
+            meta.range_trace = None;
         }
-        let envelope_metadata_ref = (!envelope_metadata.is_empty()).then_some(&envelope_metadata);
-
-        match exec_result {
-            Ok(result) => {
-                if stream_ask {
-                    let response = ask_sse_response(&result);
-                    if self
-                        .runtime
-                        .resource_limits()
-                        .max_result_bytes
-                        .is_some_and(|limit| limit > 0 && response.body.len() as u64 > limit)
-                    {
-                        return json_error(413, "query result exceeds max_result_bytes");
-                    }
-                    return response;
-                }
-                self.encode_query_ok_response(
-                    &result,
-                    &entity_types,
-                    &capabilities,
-                    format,
-                    envelope_metadata_ref,
-                )
-            }
+        let meta_ref = (!meta.is_empty()).then_some(&meta);
+        let result = match exec_result {
+            Ok(result) => result,
             Err(err) => {
-                if stream_ask {
-                    return ask_sse_error_response(&err);
-                }
-                if let crate::api::RedDBError::Validation {
-                    message,
-                    validation,
-                } = &err
-                {
-                    if validation
-                        .get("code")
-                        .and_then(crate::json::Value::as_str)
-                        .is_some_and(|code| code == "INVALID_PARAMS")
-                    {
-                        return json_error_code(400, "INVALID_PARAMS", message.clone());
-                    }
-                }
-                if let crate::api::RedDBError::Validation {
-                    message,
-                    validation,
-                } = &err
-                {
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert(
-                        "error".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(message),
-                    );
-                    object.insert("validation".to_string(), validation.clone());
-                    return json_response(422, crate::json::Value::Object(object));
-                }
-                if let Some(response) = map_cluster_query_error(&err) {
-                    return response;
-                }
-                if let RedDBError::MovedRedirect(moved) = &err {
-                    let encoded_bytes = reddb_wire::encode_moved_redirect(moved);
-                    let encoded_str = String::from_utf8(encoded_bytes).unwrap_or_default();
-                    let moved_val =
-                        crate::json::from_str(&encoded_str).unwrap_or(crate::json::Value::Null);
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert(
-                        "code".to_string(),
-                        crate::json::Value::String(reddb_wire::MOVED_CODE.to_string()),
-                    );
-                    object.insert(
-                        "error".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(&err.to_string()),
-                    );
-                    object.insert("moved".to_string(), moved_val);
-                    let mut response = json_response(421, crate::json::Value::Object(object));
-                    if let Ok(header_val) =
-                        crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
-                            &encoded_str,
-                        )
-                    {
-                        response.extra_headers.push(("X-RedDB-Moved", header_val));
-                    }
-                    return response;
-                }
-                if let crate::api::RedDBError::MaterializationLimitExceeded {
-                    executor,
-                    limit,
-                    current,
-                } = &err
-                {
-                    let mut error_obj = crate::json::Map::new();
-                    error_obj.insert(
-                        "code".to_string(),
-                        crate::json::Value::String(
-                            if *executor
-                                == crate::runtime::owned_query_result::SHARED_RESULT_EXECUTOR
-                            {
-                                "memory_limit_exceeded"
-                            } else {
-                                "materialization_limit_exceeded"
-                            }
-                            .to_string(),
-                        ),
-                    );
-                    error_obj.insert(
-                        "executor".to_string(),
-                        crate::json::Value::String((*executor).to_string()),
-                    );
-                    error_obj.insert(
-                        "limit".to_string(),
-                        crate::json::Value::Number(*limit as f64),
-                    );
-                    error_obj.insert(
-                        "current".to_string(),
-                        crate::json::Value::Number(*current as f64),
-                    );
-                    error_obj.insert(
-                        "message".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(&err.to_string()),
-                    );
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert("error".to_string(), crate::json::Value::Object(error_obj));
-                    return json_response(507, crate::json::Value::Object(object));
-                }
-                let (status, msg) = map_runtime_error(&err);
-                json_error(status, msg)
+                return if stream_ask {
+                    ask_sse_error_response(&err)
+                } else {
+                    map_query_exec_error(&err)
+                };
             }
+        };
+        if stream_ask {
+            let resp = ask_sse_response(&result);
+            let lim = self.runtime.resource_limits().max_result_bytes;
+            return if lim.is_some_and(|l| l > 0 && resp.body.len() as u64 > l) {
+                json_error(413, "query result exceeds max_result_bytes")
+            } else {
+                resp
+            };
         }
+        self.encode_query_ok_response(&result, &et, &caps, format, meta_ref)
     }
-
     fn encode_query_ok_response(
         &self,
         result: &crate::runtime::RuntimeQueryResult,
         entity_types: &Option<Vec<String>>,
         capabilities: &Option<Vec<String>>,
-        format: crate::presentation::query_result_toon::QueryResponseFormat,
+        format: QueryResponseFormat,
         envelope_metadata: Option<&crate::runtime::QueryEnvelopeMetadata>,
     ) -> HttpResponse {
-        use crate::presentation::query_result_json::{
-            write_http_query_json_with_metadata, write_runtime_query_json_with_metadata,
-        };
-        use crate::presentation::query_result_toon::{
-            write_runtime_query_toon, write_runtime_query_toonl, QueryResponseFormat,
-        };
-        use crate::runtime::memory_buffers::QueryBufferError;
-
-        let extra_headers = if format != QueryResponseFormat::Json {
-            crate::server::header_escape_guard::HeaderEscapeGuard::header_value("Accept")
-                .map(|v| vec![("Vary", v)])
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
         if result.statement_type == "select" {
-            return match self.runtime.serialize_query_json_with(|out| match format {
-                QueryResponseFormat::Json => write_http_query_json_with_metadata(
+            use crate::runtime::memory_buffers::QueryBufferError as Qbe;
+            return match self.runtime.serialize_query_json_with(|out| {
+                write_query_format(
+                    format,
                     result,
                     entity_types,
                     capabilities,
                     envelope_metadata,
+                    true,
                     out,
-                ),
-                QueryResponseFormat::Toon => {
-                    write_runtime_query_toon(result, entity_types, capabilities, out)
-                }
-                QueryResponseFormat::Toonl => {
-                    write_runtime_query_toonl(result, entity_types, capabilities, out)
-                }
+                )
             }) {
-                Ok(body) => HttpResponse {
-                    status: 200,
-                    body,
-                    content_type: format.content_type(),
-                    extra_headers,
-                },
-                Err(QueryBufferError::ResultLimit) => {
-                    json_error(413, "query result exceeds max_result_bytes")
-                }
-                Err(QueryBufferError::MemoryBudget) => HttpResponse {
+                Ok(body) => ok_query_response(body, format),
+                Err(Qbe::ResultLimit) => json_error(413, "query result exceeds max_result_bytes"),
+                Err(Qbe::MemoryBudget) => HttpResponse {
                     status: 507,
                     body: bytes::Bytes::from_static(
                         br#"{"ok":false,"error":{"code":"memory_limit_exceeded","message":"query response exceeds the shared memory budget"}}"#,
@@ -626,1313 +768,642 @@ impl RedDBServer {
                 },
             };
         }
-
-        let mut body = String::with_capacity(match format {
-            QueryResponseFormat::Json => 384,
-            QueryResponseFormat::Toon | QueryResponseFormat::Toonl => 128,
-        });
-        match format {
-            QueryResponseFormat::Json => write_runtime_query_json_with_metadata(
-                result,
-                entity_types,
-                capabilities,
-                envelope_metadata,
-                &mut body,
-            ),
-            QueryResponseFormat::Toon => {
-                write_runtime_query_toon(result, entity_types, capabilities, &mut body)
-            }
-            QueryResponseFormat::Toonl => {
-                write_runtime_query_toonl(result, entity_types, capabilities, &mut body)
-            }
-        }
+        let cap = if format == QueryResponseFormat::Json {
+            384
+        } else {
+            128
+        };
+        let mut body = String::with_capacity(cap);
+        write_query_format(
+            format,
+            result,
+            entity_types,
+            capabilities,
+            envelope_metadata,
+            false,
+            &mut body,
+        )
         .expect("writing query response to String cannot fail");
-        HttpResponse {
-            status: 200,
-            body: body.into_bytes().into(),
-            content_type: format.content_type(),
-            extra_headers,
-        }
+        ok_query_response(body.into_bytes().into(), format)
     }
-
     pub(crate) fn handle_query_explain(&self, body: Vec<u8>) -> HttpResponse {
         let query = match extract_query(&body) {
             Ok(query) => query,
-            Err(response) => return response,
+            Err(resp) => return resp,
         };
-
         match self.runtime.explain(ExplainQueryInput { query }) {
-            Ok(result) => {
-                let universal_mode =
-                    crate::presentation::query_plan_json::logical_plan_uses_universal_mode(
-                        &result.logical_plan.root,
-                    );
-                let query_capability = if universal_mode {
+            Ok(res) => {
+                use crate::presentation::{query_plan_json as qpj, query_result_json as qrj};
+                let uni = qpj::logical_plan_uses_universal_mode(&res.logical_plan.root);
+                let cap = if uni {
                     "multi"
                 } else {
-                    crate::presentation::query_result_json::query_mode_capability(result.mode)
+                    qrj::query_mode_capability(res.mode)
                 };
                 json_response(
                     200,
-                    crate::presentation::query_plan_json::query_explain_json(
-                        &result,
-                        crate::presentation::query_result_json::query_mode_name(result.mode),
-                        Some(query_capability),
+                    qpj::query_explain_json(
+                        &res,
+                        qrj::query_mode_name(res.mode),
+                        Some(cap),
                         true,
-                        universal_mode,
+                        uni,
                     ),
                 )
             }
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_similar(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::query_payload::parse_similar_search_input(
-            collection.to_string(),
-            &payload,
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
-        let response_collection = input.collection.clone();
-        let k = input.k;
-        let min_score = input.min_score;
-
-        match self.runtime.search_similar_input(input) {
-            Ok(results) => json_response(
-                200,
-                crate::presentation::query_json::similar_results_json(
-                    &response_collection,
-                    k,
-                    min_score,
-                    &results,
-                    crate::presentation::entity_json::entity_json,
-                ),
-            ),
-            Err(err) => json_error(400, err.to_string()),
-        }
+        json_query_handler(
+            &body,
+            |p| query_payload::parse_similar_search_input(collection.into(), p),
+            |i| {
+                let (c, k, m) = (i.collection.clone(), i.k, i.min_score);
+                self.runtime
+                    .search_similar_input(i)
+                    .map(|r| query_json::similar_results_json(&c, k, m, &r, entity_json))
+            },
+        )
     }
-
     pub(crate) fn handle_ivf_search(&self, collection: &str, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::query_payload::parse_ivf_search_input(
-            collection.to_string(),
-            &payload,
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
-
-        match self.runtime.search_ivf_input(input) {
-            Ok(result) => json_response(
-                200,
-                crate::presentation::query_json::runtime_ivf_json(
-                    &result,
-                    crate::presentation::entity_json::entity_json,
-                ),
-            ),
-            Err(err) => json_error(400, err.to_string()),
-        }
+        json_query_handler(
+            &body,
+            |p| query_payload::parse_ivf_search_input(collection.into(), p),
+            |i| {
+                self.runtime
+                    .search_ivf_input(i)
+                    .map(|r| query_json::runtime_ivf_json(&r, entity_json))
+            },
+        )
     }
-
     pub(crate) fn handle_hybrid_search(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::query_payload::parse_hybrid_search_input(
-            &payload,
-            "hybrid search",
-        ) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
-        let selection = crate::presentation::query_view::search_selection_json(
-            &input.entity_types,
-            &input.capabilities,
-        );
-
-        match self.runtime.search_hybrid_input(input) {
-            Ok(result) => json_response(
-                200,
-                crate::presentation::query_json::dsl_query_result_json(
-                    &result,
-                    selection,
-                    |item| {
-                        crate::presentation::query_json::scored_match_json(
-                            item,
-                            crate::presentation::entity_json::entity_json,
-                        )
-                    },
-                ),
-            ),
-            Err(err) => json_error(400, err.to_string()),
-        }
+        json_query_handler(
+            &body,
+            |p| query_payload::parse_hybrid_search_input(p, "hybrid search"),
+            |i| dsl_run!(self.runtime, search_hybrid_input, i),
+        )
     }
-
     pub(crate) fn handle_universal_search(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::query_payload::parse_unified_search_input(&payload) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
-
-        match input {
-            crate::application::query_payload::UnifiedSearchInput::Hybrid(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                match self.runtime.search_hybrid_input(input) {
-                    Ok(result) => json_response(
-                        200,
-                        crate::presentation::query_json::dsl_query_result_json(
-                            &result,
-                            selection,
-                            |item| {
-                                crate::presentation::query_json::scored_match_json(
-                                    item,
-                                    crate::presentation::entity_json::entity_json,
-                                )
-                            },
-                        ),
-                    ),
-                    Err(err) => json_error(400, err.to_string()),
+        json_query_handler(
+            &body,
+            query_payload::parse_unified_search_input,
+            |input| match input {
+                UnifiedSearchInput::Hybrid(i) => dsl_run!(self.runtime, search_hybrid_input, i),
+                UnifiedSearchInput::Multimodal(i) => {
+                    dsl_run!(self.runtime, search_multimodal_input, i)
                 }
-            }
-            crate::application::query_payload::UnifiedSearchInput::Multimodal(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                match self.runtime.search_multimodal_input(input) {
-                    Ok(result) => json_response(
-                        200,
-                        crate::presentation::query_json::dsl_query_result_json(
-                            &result,
-                            selection,
-                            |item| {
-                                crate::presentation::query_json::scored_match_json(
-                                    item,
-                                    crate::presentation::entity_json::entity_json,
-                                )
-                            },
-                        ),
-                    ),
-                    Err(err) => json_error(400, err.to_string()),
-                }
-            }
-            crate::application::query_payload::UnifiedSearchInput::Index(input) => {
-                let selection = crate::presentation::query_view::search_selection_json(
-                    &input.entity_types,
-                    &input.capabilities,
-                );
-                match self.runtime.search_index_input(input) {
-                    Ok(result) => json_response(
-                        200,
-                        crate::presentation::query_json::dsl_query_result_json(
-                            &result,
-                            selection,
-                            |item| {
-                                crate::presentation::query_json::scored_match_json(
-                                    item,
-                                    crate::presentation::entity_json::entity_json,
-                                )
-                            },
-                        ),
-                    ),
-                    Err(err) => json_error(400, err.to_string()),
-                }
-            }
-        }
+                UnifiedSearchInput::Index(i) => dsl_run!(self.runtime, search_index_input, i),
+            },
+        )
     }
-
     pub(crate) fn handle_text_search(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::query_payload::parse_text_search_input(&payload) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
-        let selection = crate::presentation::query_view::search_selection_json(
-            &input.entity_types,
-            &input.capabilities,
-        );
-
-        match self.runtime.search_text_input(input) {
-            Ok(result) => json_response(
-                200,
-                crate::presentation::query_json::dsl_query_result_json(
-                    &result,
-                    selection,
-                    |item| {
-                        crate::presentation::query_json::scored_match_json(
-                            item,
-                            crate::presentation::entity_json::entity_json,
-                        )
-                    },
-                ),
-            ),
-            Err(err) => json_error(400, err.to_string()),
-        }
+        json_query_handler(&body, query_payload::parse_text_search_input, |i| {
+            dsl_run!(self.runtime, search_text_input, i)
+        })
     }
-
     pub(crate) fn handle_context_search(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::query_payload::parse_context_search_input(&payload) {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
-
-        match self.runtime.search_context_input(input) {
-            Ok(result) => json_response(
-                200,
-                crate::presentation::query_json::context_search_result_json(&result),
-            ),
-            Err(err) => json_error(400, err.to_string()),
-        }
+        json_query_handler(&body, query_payload::parse_context_search_input, |i| {
+            self.runtime
+                .search_context_input(i)
+                .map(|r| query_json::context_search_result_json(&r))
+        })
     }
-
     pub(crate) fn handle_multimodal_search(&self, body: Vec<u8>) -> HttpResponse {
-        let payload = match parse_json_body(&body) {
-            Ok(payload) => payload,
-            Err(response) => return response,
-        };
-        let input = match crate::application::query_payload::parse_multimodal_search_input(&payload)
-        {
-            Ok(input) => input,
-            Err(err) => return json_error(400, err.to_string()),
-        };
-        let selection = crate::presentation::query_view::search_selection_json(
-            &input.entity_types,
-            &input.capabilities,
-        );
-
-        match self.runtime.search_multimodal_input(input) {
-            Ok(result) => json_response(
-                200,
-                crate::presentation::query_json::dsl_query_result_json(
-                    &result,
-                    selection,
-                    |item| {
-                        crate::presentation::query_json::scored_match_json(
-                            item,
-                            crate::presentation::entity_json::entity_json,
-                        )
-                    },
-                ),
-            ),
-            Err(err) => json_error(400, err.to_string()),
-        }
+        json_query_handler(&body, query_payload::parse_multimodal_search_input, |i| {
+            dsl_run!(self.runtime, search_multimodal_input, i)
+        })
     }
-
+    fn stream_reject_in_tx(&self) -> Option<HttpResponse> {
+        let conn_id = crate::runtime::impl_core::current_connection_id();
+        self.runtime.connection_in_transaction(conn_id).then(|| {
+            let err = OpenStreamError::TransactionActive;
+            json_error_code(409, err.code(), err.message())
+        })
+    }
+    fn load_stream_config(&self) -> Result<StreamConfig, HttpResponse> {
+        StreamConfig::load(&self.runtime).map_err(|err| {
+            let (status, msg) = map_runtime_error(&err);
+            json_error_code(status, "stream_config_unavailable", msg)
+        })
+    }
+    fn acquire_query_budget(
+        &self,
+    ) -> Result<crate::runtime::query_budget::Scope<'_>, HttpResponse> {
+        self.runtime.query_budget_scope().map_err(|cause| {
+            let (status, msg) = map_runtime_error(&cause);
+            json_error(status, msg)
+        })
+    }
+    fn open_ndjson_stream_lease<W: Write>(
+        &self,
+        config: StreamConfig,
+        snapshot_lsn: u64,
+        clock: &SystemClock,
+        ctx: &crate::server::routing::StreamAuditCtx,
+        query_repr: &str,
+        writer: &mut W,
+    ) -> io::Result<StreamLease> {
+        let lease = output_stream::open_stream(config, snapshot_lsn, false, clock)
+            .expect("OpenStream succeeds once the in-transaction gate has passed");
+        let hash = query_hash_prefix(query_repr);
+        output_stream::audit_stream_opened(
+            &self.runtime,
+            &lease.lease_handle,
+            ctx.principal,
+            snapshot_lsn,
+            &hash,
+        );
+        let _ = maybe_audit_token_expired_during_lease(&self.runtime, ctx, &lease, clock.now_ms());
+        output_stream::write_chunked_response_header(writer, 200, "application/x-ndjson")?;
+        Ok(lease)
+    }
     pub(crate) fn handle_query_ndjson_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
         ctx: &crate::server::routing::StreamAuditCtx,
-        mut execution_permit: Option<crate::transport::execution_admission::ExecutionPermit>,
+        mut execution_permit: Option<ExecutionPermit>,
         writer: &mut W,
     ) -> io::Result<()> {
-        use crate::server::output_stream::{
-            self, ChunkProducer, Clock, LeaseLookup, OpenStreamError, PrefixHasher, StreamConfig,
-            SystemClock,
-        };
-
-        let request = match extract_query_request(&body) {
-            Ok(req) => req,
-            Err(response) => {
-                response.write_to(writer)?;
-                return writer.flush();
-            }
-        };
         let ParsedQueryRequest {
             query,
             entity_types,
             capabilities,
             ..
-        } = request;
-        let limits = self.runtime.resource_limits();
-        let enabled = limits.read_execution_limits_enabled()
-            || limits.max_result_bytes.is_some_and(|value| value > 0);
-        let _query_budget = if enabled && is_budgeted_stream_read(&query) {
-            match self.runtime.query_budget_scope() {
-                Ok(scope) => Some(scope),
-                Err(cause) => {
-                    let (status, message) = map_runtime_error(&cause);
-                    json_error(status, message).write_to(writer)?;
-                    return writer.flush();
-                }
-            }
+        } = or_write!(extract_query_request(&body), writer);
+        let lim = self.runtime.resource_limits();
+        let budgeted =
+            lim.read_execution_limits_enabled() || lim.max_result_bytes.is_some_and(|v| v > 0);
+        let _budget = if budgeted && is_budgeted_stream_read(&query) {
+            Some(or_write!(self.acquire_query_budget(), writer))
         } else {
             None
         };
-        let resume_params = parse_resume_params(&body);
-        let conn_id = crate::runtime::impl_core::current_connection_id();
-        if self.runtime.connection_in_transaction(conn_id) {
-            let err = OpenStreamError::TransactionActive;
-            let response = json_error_code(409, err.code(), err.message());
-            response.write_to(writer)?;
-            return writer.flush();
+        let resume = parse_resume_params(&body);
+        if let Some(resp) = self.stream_reject_in_tx() {
+            return write_response(resp, writer);
         }
-
         let clock = SystemClock;
-        let config = match StreamConfig::load(&self.runtime) {
-            Ok(config) => config,
-            Err(error) => {
-                let (status, message) = map_runtime_error(&error);
-                json_error_code(status, "stream_config_unavailable", message).write_to(writer)?;
-                return writer.flush();
-            }
-        };
+        let config = or_write!(self.load_stream_config(), writer);
         let resumable = output_stream::assess_resumability(&query);
-        let snapshot_lsn = resume_params
+        let lsn = resume
             .as_ref()
-            .map(|r| r.snapshot_lsn)
-            .unwrap_or_else(|| self.runtime.cdc_current_lsn());
-        let lease = output_stream::open_stream(config, snapshot_lsn, false, &clock)
-            .expect("OpenStream succeeds once the in-transaction gate has passed");
-        let query_hash = query_hash_prefix(&query);
-        crate::server::output_stream::audit_stream_opened(
-            &self.runtime,
-            &lease.lease_handle,
-            ctx.principal,
-            snapshot_lsn,
-            &query_hash,
-        );
-        let token_expiry_emitted =
-            maybe_audit_token_expired_during_lease(&self.runtime, ctx, &lease, clock.now_ms());
-
-        output_stream::write_chunked_response_header(writer, 200, "application/x-ndjson")?;
-
-        let mut producer = ChunkProducer::new(&config, &clock);
-        let mut row_count: u64 = 0;
-        let mut stream_error: Option<(String, String)> = None;
-        let mut close_reason = crate::server::output_stream::CloseReason::Ok;
-        let _ = token_expiry_emitted;
-        if resume_params.is_none() {
+            .map_or_else(|| self.runtime.cdc_current_lsn(), |r| r.snapshot_lsn);
+        let lease = self.open_ndjson_stream_lease(config, lsn, &clock, ctx, &query, writer)?;
+        if resume.is_none() {
             self.lease_registry
-                .record(snapshot_lsn, lease.opened_at_ms, config.snapshot_ttl_ms);
+                .record(lsn, lease.opened_at_ms, config.snapshot_ttl_ms);
         }
-        {
-            let mut flush = |bytes: &[u8]| -> io::Result<()> {
-                crate::server::output_stream::write_chunk(writer, bytes)
-            };
-            {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "lease_id".to_string(),
-                    crate::json::Value::Number(lease.id as f64),
-                );
-                payload.insert(
-                    "snapshot_lsn".to_string(),
-                    crate::json::Value::Number(lease.snapshot_lsn as f64),
-                );
-                payload.insert("resumable".to_string(), crate::json::Value::Bool(resumable));
-                envelope.insert("open_ack".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
+        let mut sink = NdjsonSink::new(&config, &clock, writer);
+        let (mut row_count, mut st) = (0_u64, StreamStatus::ok());
+        sink.frame("open_ack", crate::json!({ "lease_id": lease.id as f64, "snapshot_lsn": lease.snapshot_lsn as f64, "resumable": resumable }))?;
+        if let Some(rp) = resume.as_ref() {
+            if !resumable {
+                st.fail("not_resumable", "query plan is not resumable");
+            } else if matches!(
+                self.lease_registry.lookup(rp.snapshot_lsn, clock.now_ms()),
+                LeaseLookup::Expired | LeaseLookup::Unknown
+            ) {
+                st.expire();
             }
-            if let Some(rp) = resume_params.as_ref() {
-                if !resumable {
-                    stream_error = Some((
-                        "not_resumable".to_string(),
-                        "query plan is not resumable".to_string(),
-                    ));
-                    close_reason = crate::server::output_stream::CloseReason::Error;
-                } else {
-                    match self.lease_registry.lookup(rp.snapshot_lsn, clock.now_ms()) {
-                        LeaseLookup::Expired | LeaseLookup::Unknown => {
-                            stream_error = Some((
-                                "snapshot_expired".to_string(),
-                                "stream snapshot pin TTL elapsed".to_string(),
-                            ));
-                            close_reason =
-                                crate::server::output_stream::CloseReason::SnapshotExpired;
-                        }
-                        LeaseLookup::Live => {}
+        }
+        let mut prefix_hash_emit = PrefixHasher::new();
+        if st.is_ok() {
+            let exec = self
+                .runtime
+                .execute_query_under_commit_policy(&query)
+                .and_then(|res| self.runtime.refuse_open_transaction().map(|()| res));
+            drop(execution_permit.take());
+            match exec {
+                Ok(result) => {
+                    let mut recs =
+                        filter_query_records(&result.result.records, &entity_types, &capabilities);
+                    let cols = &result.result.columns;
+                    if resumable {
+                        recs.to_mut()
+                            .sort_by_key(|r| record_rid(r).unwrap_or(u64::MAX));
                     }
-                }
-            }
-
-            let mut prefix_hash_emit = PrefixHasher::new();
-
-            if stream_error.is_none() {
-                let exec = self
-                    .runtime
-                    .execute_query_under_commit_policy(&query)
-                    .and_then(|result| self.runtime.refuse_open_transaction().map(|()| result));
-                drop(execution_permit.take());
-                match exec {
-                    Ok(result) => {
-                        let mut records = crate::presentation::query_view::filter_query_records(
-                            &result.result.records,
-                            &entity_types,
-                            &capabilities,
-                        );
-                        let columns = &result.result.columns;
-                        if resumable {
-                            records
-                                .to_mut()
-                                .sort_by_key(|r| record_rid(r).unwrap_or(u64::MAX));
+                    let (mut check, mut crossed, mut mismatch) =
+                        (PrefixHasher::new(), false, false);
+                    for rec in recs.iter() {
+                        if resume.is_none() && lease.snapshot_expired(clock.now_ms()) {
+                            st.expire();
+                            break;
                         }
-                        if let Some(rp) = resume_params.as_ref() {
-                            let mut prefix_hash_check = PrefixHasher::new();
-                            let mut crossed = false;
-                            let mut hash_mismatch = false;
-                            for record in records.iter() {
-                                let rid = record_rid(record).unwrap_or(0);
-                                let values =
-                                    crate::presentation::query_result_json::unified_record_json(
-                                        record, columns,
-                                    );
-                                let mut wrapper = crate::json::Map::new();
-                                wrapper.insert("row".to_string(), values);
-                                let line = crate::json::Value::Object(wrapper).to_string_compact();
-                                if !crossed && rid <= rp.resume_after_rid {
-                                    prefix_hash_check.update(line.as_bytes());
-                                    continue;
-                                }
-                                if !crossed {
-                                    let computed = std::mem::replace(
-                                        &mut prefix_hash_check,
-                                        PrefixHasher::new(),
-                                    )
+                        let line = crate::json!({ "row": unified_record_json(rec, cols) })
+                            .to_string_compact();
+                        if let Some(rp) = resume.as_ref() {
+                            if !crossed && record_rid(rec).unwrap_or(0) <= rp.resume_after_rid {
+                                check.update(line.as_bytes());
+                                continue;
+                            }
+                            if !crossed {
+                                let got = std::mem::replace(&mut check, PrefixHasher::new())
                                     .finalize_hex();
-                                    if !constant_time_str_eq(&computed, &rp.prefix_hash) {
-                                        hash_mismatch = true;
-                                        break;
-                                    }
-                                    crossed = true;
-                                }
-                                let mut line_nl = line;
-                                line_nl.push('\n');
-                                producer.push_line(line_nl.as_bytes(), &mut flush)?;
-                                prefix_hash_emit.update(line_nl.trim_end().as_bytes());
-                                row_count += 1;
-                            }
-                            if hash_mismatch {
-                                row_count = 0;
-                                stream_error = Some((
-                                    "prefix_hash_mismatch".to_string(),
-                                    "client prefix_hash does not match server re-execution"
-                                        .to_string(),
-                                ));
-                                close_reason =
-                                    crate::server::output_stream::CloseReason::IntegrityFailed;
-                            } else if !crossed {
-                                let computed = prefix_hash_check.finalize_hex();
-                                if !constant_time_str_eq(&computed, &rp.prefix_hash) {
-                                    row_count = 0;
-                                    stream_error = Some((
-                                        "prefix_hash_mismatch".to_string(),
-                                        "client prefix_hash does not match server re-execution"
-                                            .to_string(),
-                                    ));
-                                    close_reason =
-                                        crate::server::output_stream::CloseReason::IntegrityFailed;
-                                }
-                            }
-                        } else {
-                            for record in records.iter() {
-                                if lease.snapshot_expired(clock.now_ms()) {
-                                    stream_error = Some((
-                                        "snapshot_expired".to_string(),
-                                        "stream snapshot pin TTL elapsed".to_string(),
-                                    ));
-                                    close_reason =
-                                        crate::server::output_stream::CloseReason::SnapshotExpired;
+                                if !constant_time_str_eq(&got, &rp.prefix_hash) {
+                                    mismatch = true;
                                     break;
                                 }
-                                let values =
-                                    crate::presentation::query_result_json::unified_record_json(
-                                        record, columns,
-                                    );
-                                let mut wrapper = crate::json::Map::new();
-                                wrapper.insert("row".to_string(), values);
-                                let line = crate::json::Value::Object(wrapper).to_string_compact();
-                                prefix_hash_emit.update(line.as_bytes());
-                                let mut line_nl = line;
-                                line_nl.push('\n');
-                                producer.push_line(line_nl.as_bytes(), &mut flush)?;
-                                row_count += 1;
+                                crossed = true;
                             }
                         }
+                        prefix_hash_emit.update(line.trim_end().as_bytes());
+                        sink.line(line)?;
+                        row_count += 1;
                     }
-                    Err(err) => {
-                        let (_status, message) = map_runtime_error(&err);
-                        stream_error = Some((ndjson_error_code(&err).to_string(), message));
-                        close_reason = crate::server::output_stream::CloseReason::Error;
+                    if let Some(rp) = resume.as_ref() {
+                        if mismatch
+                            || (!crossed
+                                && !constant_time_str_eq(&check.finalize_hex(), &rp.prefix_hash))
+                        {
+                            row_count = 0;
+                            st.fail_with(
+                                "prefix_hash_mismatch",
+                                PREFIX_MISMATCH_MSG,
+                                CloseReason::IntegrityFailed,
+                            );
+                        }
                     }
                 }
+                Err(err) => st.fail(ndjson_error_code(&err), map_runtime_error(&err).1),
             }
-            drop(execution_permit.take());
-
-            if let Some((code, message)) = stream_error.as_ref() {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert("code".to_string(), crate::json::Value::String(code.clone()));
-                payload.insert(
-                    "message".to_string(),
-                    crate::json_field::SerializedJsonField::tainted(message),
-                );
-                envelope.insert("error".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
-            }
-            let mut envelope = crate::json::Map::new();
-            let mut payload = crate::json::Map::new();
-            payload.insert(
-                "row_count".to_string(),
-                crate::json::Value::Number(row_count as f64),
-            );
-            payload.insert(
-                "lease_handle".to_string(),
-                crate::json::Value::String(lease.lease_handle.clone()),
-            );
-            payload.insert(
-                "snapshot_lsn".to_string(),
-                crate::json::Value::Number(lease.snapshot_lsn as f64),
-            );
-            payload.insert(
-                "prefix_hash".to_string(),
-                crate::json::Value::String(prefix_hash_emit.finalize_hex()),
-            );
-            envelope.insert("end".to_string(), crate::json::Value::Object(payload));
-            let mut line = crate::json::Value::Object(envelope).to_string_compact();
-            line.push('\n');
-            producer.push_line(line.as_bytes(), &mut flush)?;
-            producer.finish(&mut flush)?;
         }
-
-        let bytes_written = producer.total_bytes();
-        crate::server::output_stream::audit_stream_closed(
+        drop(execution_permit.take());
+        if let Some((code, msg)) = st.err.as_ref() {
+            sink.frame("error", crate::json!({ "code": code.clone(), "message": SerializedJsonField::tainted(msg) }))?;
+        }
+        sink.frame(
+            "end",
+            crate::json!({
+                "row_count": row_count as f64,
+                "lease_handle": lease.lease_handle.clone(),
+                "snapshot_lsn": lease.snapshot_lsn as f64,
+                "prefix_hash": prefix_hash_emit.finalize_hex(),
+            }),
+        )?;
+        sink.finish_and_audit(
             &self.runtime,
-            &lease.lease_handle,
+            &lease,
             ctx.principal,
-            close_reason,
+            st.close,
             row_count,
-            bytes_written,
-        );
-
-        crate::server::output_stream::write_chunked_terminator(writer)
+            true,
+        )
     }
-
     pub(crate) fn handle_query_ndjson_input_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
         ctx: &crate::server::routing::StreamAuditCtx,
-        mut execution_permit: Option<crate::transport::execution_admission::ExecutionPermit>,
+        mut execution_permit: Option<ExecutionPermit>,
         writer: &mut W,
     ) -> io::Result<()> {
-        use crate::server::output_stream::{
-            self, ChunkProducer, Clock, OpenStreamError, StreamConfig, SystemClock,
-        };
-        let conn_id = crate::runtime::impl_core::current_connection_id();
-        if self.runtime.connection_in_transaction(conn_id) {
-            let err = OpenStreamError::TransactionActive;
-            let response = json_error_code(409, err.code(), err.message());
-            response.write_to(writer)?;
-            return writer.flush();
+        if let Some(resp) = self.stream_reject_in_tx() {
+            return write_response(resp, writer);
         }
         let mut lines = ndjson_split(&body);
         let open_line = match lines.next() {
             Some(b) if !b.is_empty() => b,
             _ => {
-                let response = json_error(400, "input stream requires open frame as line 0");
-                response.write_to(writer)?;
-                return writer.flush();
+                return write_response(
+                    json_error(400, "input stream requires open frame as line 0"),
+                    writer,
+                )
             }
         };
-        let (target, columns) = match parse_open_frame(open_line) {
-            Ok(parsed) => parsed,
-            Err(message) => {
-                let response = json_error(400, message);
-                response.write_to(writer)?;
-                return writer.flush();
-            }
-        };
-
+        let (target, columns) = or_write!(
+            parse_open_frame(open_line).map_err(|m| json_error(400, m)),
+            writer
+        );
         let clock = SystemClock;
-        let config = match StreamConfig::load(&self.runtime) {
-            Ok(config) => config,
-            Err(error) => {
-                let (status, message) = map_runtime_error(&error);
-                json_error_code(status, "stream_config_unavailable", message).write_to(writer)?;
-                return writer.flush();
-            }
-        };
+        let config = or_write!(self.load_stream_config(), writer);
         let verify_mode = parse_open_verify(open_line, config.default_verify);
         if verify_mode.is_enabled() {
-            if let Err(error) = self.runtime.ensure_integrity_tombstones_loaded() {
-                let (status, message) = map_runtime_error(&error);
-                json_error_code(status, "integrity_state_unavailable", message).write_to(writer)?;
-                return writer.flush();
-            }
+            or_write!(
+                self.runtime
+                    .ensure_integrity_tombstones_loaded()
+                    .map_err(|e| {
+                        let (s, m) = map_runtime_error(&e);
+                        json_error_code(s, "integrity_state_unavailable", m)
+                    }),
+                writer
+            );
         }
-        let snapshot_lsn = self.runtime.cdc_current_lsn();
-        let lease = output_stream::open_stream(config, snapshot_lsn, false, &clock)
-            .expect("OpenStream succeeds once the in-transaction gate has passed");
-        let open_query_repr = format!("INSERT INTO {target}");
-        let query_hash = query_hash_prefix(&open_query_repr);
-        crate::server::output_stream::audit_stream_opened(
-            &self.runtime,
-            &lease.lease_handle,
-            ctx.principal,
-            snapshot_lsn,
-            &query_hash,
-        );
-        let _ = maybe_audit_token_expired_during_lease(&self.runtime, ctx, &lease, clock.now_ms());
-
-        output_stream::write_chunked_response_header(writer, 200, "application/x-ndjson")?;
-
-        let mut row_count: u64 = 0;
-        let mut chunk_seq: u64 = 0;
-        let mut committed_rid: u64 = snapshot_lsn;
-        let mut pending: Vec<Vec<crate::json::Value>> = Vec::new();
+        let lsn = self.runtime.cdc_current_lsn();
+        let open_q = format!("INSERT INTO {target}");
+        let lease = self.open_ndjson_stream_lease(config, lsn, &clock, ctx, &open_q, writer)?;
         let chunk_size = config.chunk_max_rows.max(1);
-        let mut stream_error: Option<(String, String)> = None;
-        let mut close_reason = crate::server::output_stream::CloseReason::Ok;
-        let mut hasher = verify_mode
-            .is_enabled()
-            .then(crate::server::output_stream::PrefixHasher::new);
-        let mut expected_digest: Option<String> = None;
-        let mut committed_ranges =
-            Vec::<crate::runtime::integrity_tombstone::TombstoneRange>::new();
-
-        let mut producer = ChunkProducer::new(&config, &clock);
-        {
-            let mut flush = |bytes: &[u8]| -> io::Result<()> {
-                crate::server::output_stream::write_chunk(writer, bytes)
-            };
-
-            let commit_chunk = |runtime: &crate::runtime::RedDBRuntime,
-                                rows: &mut Vec<Vec<crate::json::Value>>,
-                                committed_rid: &mut u64,
-                                row_count: &mut u64,
-                                chunk_seq: &mut u64,
-                                committed_ranges: &mut Vec<
-                crate::runtime::integrity_tombstone::TombstoneRange,
-            >|
-             -> Result<(), (String, String)> {
-                if rows.is_empty() {
-                    return Ok(());
-                }
-                let mut sql = match build_insert_sql(&target, &columns, rows) {
-                    Ok(sql) => sql,
-                    Err(message) => return Err(("invalid_row".to_string(), message)),
-                };
-                if verify_mode.is_enabled() {
-                    sql.push_str(" RETURNING rid");
-                }
-                match runtime.execute_client_query_under_commit_policy(&sql) {
-                    Ok(result) => {
-                        *row_count += rows.len() as u64;
-                        *committed_rid = runtime.cdc_current_lsn();
-                        *chunk_seq += 1;
-                        if verify_mode.is_enabled() {
-                            if result.result.records.len() != rows.len()
-                                || result
-                                    .result
-                                    .records
-                                    .iter()
-                                    .any(|record| record_rid(record).is_none())
-                            {
-                                return Err((
-                                    "integrity_identity_unavailable".to_string(),
-                                    "verified INSERT did not return every committed row identity"
-                                        .to_string(),
-                                ));
-                            }
-                            for record in &result.result.records {
-                                let rid = record_rid(record)
-                                    .expect("invariant: returned identities validated above");
-                                retain_integrity_rid(committed_ranges, &target, rid);
-                            }
-                        }
-                        rows.clear();
-                        Ok(())
-                    }
-                    Err(err) => {
-                        let (_status, message) = map_runtime_error(&err);
-                        Err((ndjson_error_code(&err).to_string(), message))
-                    }
-                }
-            };
-
-            for (idx, raw) in lines.enumerate() {
-                if raw.is_empty() {
-                    continue;
-                }
-                if lease.snapshot_expired(clock.now_ms()) {
-                    stream_error = Some((
-                        "snapshot_expired".to_string(),
-                        "stream snapshot pin TTL elapsed".to_string(),
-                    ));
-                    close_reason = crate::server::output_stream::CloseReason::SnapshotExpired;
+        let (mut acc, mut st) = (IngestAcc::new(lsn), StreamStatus::ok());
+        let mut hasher = verify_mode.is_enabled().then(PrefixHasher::new);
+        let mut expected_digest = None;
+        for (idx, raw) in lines.enumerate() {
+            if raw.is_empty() {
+                continue;
+            }
+            if lease.snapshot_expired(clock.now_ms()) {
+                st.expire();
+                break;
+            }
+            if verify_mode.is_enabled() {
+                if let Some(d) = parse_client_end_digest(raw) {
+                    expected_digest = Some(d);
                     break;
                 }
-                if verify_mode.is_enabled() {
-                    if let Some(digest) = parse_client_end_digest(raw) {
-                        expected_digest = Some(digest);
-                        break;
+            }
+            match parse_row_frame(raw, &columns) {
+                Ok(vals) => {
+                    if let Some(h) = hasher.as_mut() {
+                        h.update(raw);
                     }
+                    acc.pending.push(vals);
                 }
-                match parse_row_frame(raw, &columns) {
-                    Ok(row_values) => {
-                        if let Some(h) = hasher.as_mut() {
-                            h.update(raw);
-                        }
-                        pending.push(row_values);
-                    }
-                    Err(message) => {
-                        stream_error = Some((
-                            "invalid_row".to_string(),
-                            format!("line {}: {}", idx + 1, message),
-                        ));
-                        close_reason = crate::server::output_stream::CloseReason::Error;
-                        break;
-                    }
-                }
-                if pending.len() >= chunk_size {
-                    if let Err(err) = commit_chunk(
-                        &self.runtime,
-                        &mut pending,
-                        &mut committed_rid,
-                        &mut row_count,
-                        &mut chunk_seq,
-                        &mut committed_ranges,
-                    ) {
-                        stream_error = Some(err);
-                        close_reason = crate::server::output_stream::CloseReason::Error;
-                        break;
-                    }
+                Err(msg) => {
+                    st.fail("invalid_row", format!("line {}: {msg}", idx + 1));
+                    break;
                 }
             }
-            if stream_error.is_none() {
-                if let Err(err) = commit_chunk(
-                    &self.runtime,
-                    &mut pending,
-                    &mut committed_rid,
-                    &mut row_count,
-                    &mut chunk_seq,
-                    &mut committed_ranges,
-                ) {
-                    stream_error = Some(err);
-                    close_reason = crate::server::output_stream::CloseReason::Error;
-                }
+            if acc.pending.len() >= chunk_size
+                && !acc.commit(&self.runtime, &target, &columns, verify_mode, &mut st)
+            {
+                break;
             }
-            let mut integrity_ok = false;
-            let mut integrity_failure: Option<(String, String)> = None;
-            if stream_error.is_none() && verify_mode.is_enabled() {
-                match (expected_digest.take(), hasher.take()) {
-                    (Some(expected), Some(h)) => {
-                        let actual = h.finalize_hex();
-                        if constant_time_str_eq(&expected, &actual) {
-                            integrity_ok = true;
-                        } else {
-                            match self.runtime.record_integrity_tombstones(&committed_ranges) {
-                                Ok(()) => {
-                                    close_reason =
-                                        crate::server::output_stream::CloseReason::IntegrityFailed;
-                                    integrity_failure = Some((expected, actual));
-                                }
-                                Err(error) => {
-                                    stream_error = Some((
-                                        "integrity_tombstone_persistence_failed".to_string(),
-                                        error.to_string(),
-                                    ));
-                                    close_reason = crate::server::output_stream::CloseReason::Error;
-                                }
-                            }
-                        }
-                    }
-                    _ => {
-                        stream_error = Some((
-                            "integrity_missing_digest".to_string(),
-                            "verify=sha256 requested but no terminal digest frame was sent"
-                                .to_string(),
-                        ));
-                        close_reason = crate::server::output_stream::CloseReason::Error;
-                    }
-                }
-            }
-
-            drop(execution_permit.take());
-
-            if let Some((code, message)) = stream_error.as_ref() {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert("code".to_string(), crate::json::Value::String(code.clone()));
-                payload.insert(
-                    "message".to_string(),
-                    crate::json_field::SerializedJsonField::tainted(message),
-                );
-                payload.insert(
-                    "chunk_seq".to_string(),
-                    crate::json::Value::Number(chunk_seq as f64),
-                );
-                payload.insert(
-                    "recoverable_rid".to_string(),
-                    crate::json::Value::Number(committed_rid as f64),
-                );
-                envelope.insert("error".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
-            } else if let Some((expected, actual)) = integrity_failure.as_ref() {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "code".to_string(),
-                    crate::json::Value::String("integrity_failed".to_string()),
-                );
-                payload.insert(
-                    "expected".to_string(),
-                    crate::json::Value::String(expected.clone()),
-                );
-                payload.insert(
-                    "actual".to_string(),
-                    crate::json::Value::String(actual.clone()),
-                );
-                let ranges: Vec<_> = committed_ranges
-                    .iter()
-                    .map(|range| {
-                        crate::json::Value::Array(vec![
-                            crate::json::Value::Decimal(range.lo.to_string()),
-                            crate::json::Value::Decimal(range.hi.to_string()),
-                        ])
-                    })
-                    .collect();
-                let range_value = if ranges.len() == 1 {
-                    ranges[0].clone()
-                } else {
-                    crate::json::Value::Null
-                };
-                payload.insert("tombstoned_rid_range".to_string(), range_value);
-                payload.insert(
-                    "tombstoned_rid_ranges".to_string(),
-                    crate::json::Value::Array(ranges),
-                );
-                envelope.insert("error".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
-            } else {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "row_count".to_string(),
-                    crate::json::Value::Number(row_count as f64),
-                );
-                payload.insert(
-                    "committed_rid".to_string(),
-                    crate::json::Value::Number(committed_rid as f64),
-                );
-                payload.insert(
-                    "chunk_count".to_string(),
-                    crate::json::Value::Number(chunk_seq as f64),
-                );
-                payload.insert(
-                    "lease_handle".to_string(),
-                    crate::json::Value::String(lease.lease_handle.clone()),
-                );
-                payload.insert(
-                    "snapshot_lsn".to_string(),
-                    crate::json::Value::Number(lease.snapshot_lsn as f64),
-                );
-                if integrity_ok {
-                    payload.insert(
-                        "integrity".to_string(),
-                        crate::json::Value::String("ok".to_string()),
-                    );
-                }
-                envelope.insert("end".to_string(), crate::json::Value::Object(payload));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
-            }
-            producer.finish(&mut flush)?;
         }
-
-        crate::server::output_stream::audit_stream_closed(
+        if st.is_ok() {
+            acc.commit(&self.runtime, &target, &columns, verify_mode, &mut st);
+        }
+        let (mut integrity_ok, mut integrity_failure) = (false, None);
+        if st.is_ok() && verify_mode.is_enabled() {
+            match (expected_digest.take(), hasher.take()) {
+                (Some(expected), Some(h)) => {
+                    let actual = h.finalize_hex();
+                    if constant_time_str_eq(&expected, &actual) {
+                        integrity_ok = true;
+                    } else if let Err(err) = self.runtime.record_integrity_tombstones(&acc.ranges) {
+                        st.fail("integrity_tombstone_persistence_failed", err.to_string());
+                    } else {
+                        st.close = CloseReason::IntegrityFailed;
+                        integrity_failure = Some((expected, actual));
+                    }
+                }
+                _ => st.fail(
+                    "integrity_missing_digest",
+                    "verify=sha256 requested but no terminal digest frame was sent",
+                ),
+            }
+        }
+        drop(execution_permit.take());
+        let mut sink = NdjsonSink::new(&config, &clock, writer);
+        if let Some((code, msg)) = st.err.as_ref() {
+            sink.frame(
+                "error",
+                crate::json!({
+                    "code": code.clone(),
+                    "message": SerializedJsonField::tainted(msg),
+                    "chunk_seq": acc.chunk_seq as f64,
+                    "recoverable_rid": acc.committed_rid as f64,
+                }),
+            )?;
+        } else if let Some((expected, actual)) = integrity_failure.as_ref() {
+            let dec = |n: u64| JsonValue::Decimal(n.to_string());
+            let ranges: Vec<_> = acc
+                .ranges
+                .iter()
+                .map(|r| JsonValue::Array(vec![dec(r.lo), dec(r.hi)]))
+                .collect();
+            let single = if ranges.len() == 1 {
+                ranges[0].clone()
+            } else {
+                JsonValue::Null
+            };
+            sink.frame(
+                "error",
+                crate::json!({
+                    "code": "integrity_failed",
+                    "expected": expected.clone(),
+                    "actual": actual.clone(),
+                    "tombstoned_rid_range": single,
+                    "tombstoned_rid_ranges": JsonValue::Array(ranges),
+                }),
+            )?;
+        } else {
+            let mut payload = crate::json_map!({
+                "row_count": acc.row_count as f64,
+                "committed_rid": acc.committed_rid as f64,
+                "chunk_count": acc.chunk_seq as f64,
+                "lease_handle": lease.lease_handle.clone(),
+                "snapshot_lsn": lease.snapshot_lsn as f64,
+            });
+            if integrity_ok {
+                payload.insert("integrity".into(), JsonValue::String("ok".into()));
+            }
+            sink.frame("end", JsonValue::Object(payload))?;
+        }
+        sink.finish_and_audit(
             &self.runtime,
-            &lease.lease_handle,
+            &lease,
             ctx.principal,
-            close_reason,
-            row_count,
-            0,
-        );
-
-        crate::server::output_stream::write_chunked_terminator(writer)
+            st.close,
+            acc.row_count,
+            false,
+        )
     }
-
     pub(crate) fn handle_query_sse_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
-        execution_permit: Option<crate::transport::execution_admission::ExecutionPermit>,
+        execution_permit: Option<ExecutionPermit>,
         writer: &mut W,
     ) -> io::Result<()> {
-        let _query_budget = match self.runtime.query_budget_scope() {
-            Ok(scope) => scope,
-            Err(cause) => {
-                let (status, message) = map_runtime_error(&cause);
-                json_error(status, message).write_to(writer)?;
-                return writer.flush();
-            }
+        let _budget = or_write!(self.acquire_query_budget(), writer);
+        let ParsedQueryRequest { query, params, .. } = match extract_query_request(&body) {
+            Ok(req) => req,
+            Err(resp) => return write_sse_http_response(&resp, writer),
         };
-
-        let request = match extract_query_request(&body) {
-            Ok(request) => request,
-            Err(response) => return write_sse_http_response(&response, writer),
-        };
-        let ParsedQueryRequest { query, params, .. } = request;
         if params.is_some() {
-            let response = self.handle_query(body);
-            return write_sse_http_response(&response, writer);
+            return write_sse_http_response(&self.handle_query(body), writer);
         }
-
         let ask = match reddb_rql::modes::parse_multi(&query) {
             Ok(reddb_rql::ast::QueryExpr::Ask(ask)) if ask.stream => ask,
             Ok(_) => {
-                let response = json_error(400, "query is not ASK ... STREAM");
-                return write_sse_http_response(&response, writer);
+                return write_sse_http_response(
+                    &json_error(400, "query is not ASK ... STREAM"),
+                    writer,
+                )
             }
-            Err(err) => {
-                let response = json_error(400, err.to_string());
-                return write_sse_http_response(&response, writer);
-            }
+            Err(err) => return write_sse_http_response(&json_error(400, err.to_string()), writer),
         };
-
         write_sse_response_header(200, writer)?;
-        let emitted_answer_tokens = std::cell::Cell::new(0_usize);
-        let mut emit =
-            |frame: crate::runtime::ai::sse_frame_encoder::Frame| -> crate::RedDBResult<()> {
-                if matches!(
-                    frame,
-                    crate::runtime::ai::sse_frame_encoder::Frame::AnswerToken { .. }
-                ) {
-                    emitted_answer_tokens.set(emitted_answer_tokens.get().saturating_add(1));
-                }
-                let encoded = crate::runtime::ai::sse_frame_encoder::encode(&frame);
-                crate::runtime::query_budget::charge_output(encoded.len())?;
-                writer
-                    .write_all(encoded.as_bytes())
-                    .and_then(|_| writer.flush())
-                    .map_err(|err| crate::api::RedDBError::Query(err.to_string()))
-            };
-
+        let emitted = std::cell::Cell::new(0_usize);
+        let mut emit = |frame: Frame| -> RedDBResult<()> {
+            if matches!(frame, Frame::AnswerToken { .. }) {
+                emitted.set(emitted.get().saturating_add(1));
+            }
+            let encoded = sse_frame_encoder::encode(&frame);
+            crate::runtime::query_budget::charge_output(encoded.len())?;
+            writer
+                .write_all(encoded.as_bytes())
+                .and_then(|_| writer.flush())
+                .map_err(RedDBError::query)
+        };
         match self
             .runtime
             .execute_ask_streaming_frames(&query, &ask, &mut emit)
         {
             Ok(result) => {
-                if emitted_answer_tokens.get() == 0 {
+                if emitted.get() == 0 {
                     if let Some(row) = result.result.records.first() {
-                        for token in ask_answer_tokens(row).unwrap_or_else(|| {
-                            vec![schema_text_field(row, "answer").unwrap_or_default()]
-                        }) {
-                            emit(crate::runtime::ai::sse_frame_encoder::Frame::AnswerToken {
-                                text: token,
-                            })
-                            .map_err(reddb_error_to_io)?;
+                        for text in ask_tokens(row) {
+                            emit(Frame::AnswerToken { text }).map_err(reddb_error_to_io)?;
                         }
                     }
                 }
-                if let Some(frame) = ask_sse_validation_frame(&result) {
-                    emit(frame).map_err(reddb_error_to_io)?;
-                } else {
-                    emit(crate::runtime::ai::sse_frame_encoder::Frame::Error {
-                        code: 500,
-                        message: "ASK STREAM result missing ASK row".to_string(),
-                    })
-                    .map_err(reddb_error_to_io)?;
-                }
+                let frame = ask_sse_validation_frame(&result).unwrap_or_else(|| Frame::Error {
+                    code: 500,
+                    message: "ASK STREAM result missing ASK row".into(),
+                });
+                emit(frame).map_err(reddb_error_to_io)?;
             }
             Err(err) => {
-                let (code, message) = match &err {
-                    crate::api::RedDBError::Validation { message, .. } => (422, message.clone()),
-                    _ => map_runtime_error(&err),
-                };
-                emit(crate::runtime::ai::sse_frame_encoder::Frame::Error { code, message })
-                    .map_err(reddb_error_to_io)?;
+                let (code, message) = ask_error_code_and_message(&err);
+                emit(Frame::Error { code, message }).map_err(reddb_error_to_io)?;
             }
         }
         drop(execution_permit);
         Ok(())
     }
-
     pub(crate) fn handle_query_select_stream<W: std::io::Write>(
         &self,
         body: Vec<u8>,
         principal: &str,
         tenant: &str,
-        mut execution_permit: Option<crate::transport::execution_admission::ExecutionPermit>,
+        mut execution_permit: Option<ExecutionPermit>,
         writer: &mut W,
     ) -> io::Result<()> {
-        let _query_budget = match self.runtime.query_budget_scope() {
-            Ok(scope) => scope,
-            Err(cause) => {
-                let (status, message) = map_runtime_error(&cause);
-                json_error(status, message).write_to(writer)?;
-                return writer.flush();
-            }
-        };
-
-        use crate::server::output_stream::{self, ChunkProducer, Clock, StreamConfig, SystemClock};
-
+        let _budget = or_write!(self.acquire_query_budget(), writer);
         let clock = SystemClock;
-        let config = match StreamConfig::load(&self.runtime) {
-            Ok(config) => config,
-            Err(error) => {
-                let (status, message) = map_runtime_error(&error);
-                json_error_code(status, "stream_config_unavailable", message).write_to(writer)?;
-                return writer.flush();
-            }
+        let config = or_write!(self.load_stream_config(), writer);
+        let (query, et, caps, lsn, token, exp) = if let Some(tok) = parse_cursor_token(&body) {
+            let r = or_write!(
+                self.cursor_registry
+                    .resolve(&tok, tenant, principal, clock.now_ms())
+                    .map_err(|rej| cursor_reject_response(&rej)),
+                writer
+            );
+            (
+                r.query,
+                r.entity_types,
+                r.capabilities,
+                r.snapshot_lsn,
+                tok,
+                r.expires_at_ms,
+            )
+        } else {
+            let ParsedQueryRequest {
+                query,
+                entity_types,
+                capabilities,
+                ..
+            } = or_write!(extract_query_request(&body), writer);
+            let (lsn, opened, ttl) = (
+                self.runtime.cdc_current_lsn(),
+                clock.now_ms(),
+                config.snapshot_ttl_ms,
+            );
+            let tok = self.cursor_registry.register(
+                lsn,
+                tenant,
+                principal,
+                &query,
+                entity_types.clone(),
+                capabilities.clone(),
+                opened,
+                ttl,
+            );
+            (
+                query,
+                entity_types,
+                capabilities,
+                lsn,
+                tok,
+                opened.saturating_add(ttl),
+            )
         };
-        let resume_token = parse_cursor_token(&body);
-        let (query, entity_types, capabilities, snapshot_lsn, cursor_token, expires_at_ms) =
-            if let Some(token) = resume_token {
-                match self
-                    .cursor_registry
-                    .resolve(&token, tenant, principal, clock.now_ms())
-                {
-                    Ok(resume) => (
-                        resume.query,
-                        resume.entity_types,
-                        resume.capabilities,
-                        resume.snapshot_lsn,
-                        token,
-                        resume.expires_at_ms,
-                    ),
-                    Err(reject) => {
-                        let response = cursor_reject_response(&reject);
-                        response.write_to(writer)?;
-                        return writer.flush();
-                    }
-                }
-            } else {
-                let request = match extract_query_request(&body) {
-                    Ok(req) => req,
-                    Err(response) => {
-                        response.write_to(writer)?;
-                        return writer.flush();
-                    }
-                };
-                let ParsedQueryRequest {
-                    query,
-                    entity_types,
-                    capabilities,
-                    ..
-                } = request;
-                let snapshot_lsn = self.runtime.cdc_current_lsn();
-                let opened_at_ms = clock.now_ms();
-                let ttl_ms = config.snapshot_ttl_ms;
-                let token = self.cursor_registry.register(
-                    snapshot_lsn,
-                    tenant,
-                    principal,
-                    &query,
-                    entity_types.clone(),
-                    capabilities.clone(),
-                    opened_at_ms,
-                    ttl_ms,
-                );
-                (
-                    query,
-                    entity_types,
-                    capabilities,
-                    snapshot_lsn,
-                    token,
-                    opened_at_ms.saturating_add(ttl_ms),
-                )
-            };
-        match reddb_rql::modes::parse_multi(&query) {
-            Ok(expr) => {
-                if let Err((kind, hint)) = classify_stream_read_only(&expr) {
-                    let response = with_statement_kind(
-                        json_error_code(
-                            400,
-                            "stream_unsupported_statement",
-                            format!(
-                                "/query/stream accepts only read-only SELECT queries; \
-                                 '{kind}' statements are not supported on this transport — \
-                                 use {hint}"
-                            ),
-                        ),
-                        kind,
-                    );
-                    response.write_to(writer)?;
-                    return writer.flush();
-                }
-            }
-            Err(err) => {
-                let response = json_error_code(400, "query_error", err.to_string());
-                response.write_to(writer)?;
-                return writer.flush();
-            }
-        }
-        let result = match self.runtime.execute(ExecuteQueryInput { query }) {
-            Ok(result) => result,
-            Err(err) => {
-                if let crate::api::RedDBError::Validation {
-                    message,
-                    validation,
-                } = &err
-                {
-                    let mut object = crate::json::Map::new();
-                    object.insert("ok".to_string(), crate::json::Value::Bool(false));
-                    object.insert(
-                        "error".to_string(),
-                        crate::json_field::SerializedJsonField::tainted(message),
-                    );
-                    object.insert("validation".to_string(), validation.clone());
-                    let response = json_response(422, crate::json::Value::Object(object));
-                    response.write_to(writer)?;
-                    return writer.flush();
-                }
-                let (status, msg) = map_runtime_error(&err);
-                let response = json_error(status, msg);
-                response.write_to(writer)?;
-                return writer.flush();
-            }
-        };
-        drop(execution_permit.take());
-
-        let records = crate::presentation::query_view::filter_query_records(
-            &result.result.records,
-            &entity_types,
-            &capabilities,
+        let expr = or_write!(
+            reddb_rql::modes::parse_multi(&query).map_err(|e| json_error_code(
+                400,
+                "query_error",
+                e.to_string()
+            )),
+            writer
         );
+        if let Err((kind, hint)) = classify_stream_read_only(&expr) {
+            let msg = format!("/query/stream accepts only read-only SELECT queries; '{kind}' statements are not supported on this transport — use {hint}");
+            let resp = with_statement_kind(
+                json_error_code(400, "stream_unsupported_statement", msg),
+                kind,
+            );
+            return write_response(resp, writer);
+        }
+        let result = or_write!(
+            self.runtime
+                .execute(ExecuteQueryInput { query })
+                .map_err(|err| match &err {
+                    RedDBError::Validation {
+                        message,
+                        validation,
+                    } => validation_error_response(message, validation),
+                    _ => {
+                        let (status, msg) = map_runtime_error(&err);
+                        json_error(status, msg)
+                    }
+                }),
+            writer
+        );
+        drop(execution_permit.take());
+        let records = filter_query_records(&result.result.records, &et, &caps);
         let columns = &result.result.columns;
-        let cancel = self.cursor_registry.cancel_token_for(&cursor_token);
-
+        let cancel = self.cursor_registry.cancel_token_for(&token);
         output_stream::write_chunked_response_header(writer, 200, "application/x-ndjson")?;
-
-        let mut producer = ChunkProducer::new(&config, &clock);
-        let mut row_count: u64 = 0;
-        let mut cancelled_midstream = false;
-        let emit: io::Result<()> = (|| -> io::Result<()> {
-            let mut flush = |bytes: &[u8]| -> io::Result<()> {
-                crate::server::output_stream::write_chunk(writer, bytes)
-            };
-            {
-                let descriptor =
-                    crate::presentation::query_result_json::stream_query_descriptor_json(
-                        &result.result,
-                        &records,
-                    );
-                let mut envelope = crate::json::Map::new();
-                envelope.insert("descriptor".to_string(), descriptor);
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
-            }
-            {
-                let mut cursor = crate::json::Map::new();
-                cursor.insert(
-                    "token".to_string(),
-                    crate::json::Value::String(cursor_token.clone()),
-                );
-                cursor.insert(
-                    "snapshot_lsn".to_string(),
-                    crate::json::Value::Number(snapshot_lsn as f64),
-                );
-                cursor.insert(
-                    "ttl_ms".to_string(),
-                    crate::json::Value::Number(config.snapshot_ttl_ms as f64),
-                );
-                cursor.insert(
-                    "expires_at_ms".to_string(),
-                    crate::json::Value::Number(expires_at_ms as f64),
-                );
-                cursor.insert("resumable".to_string(), crate::json::Value::Bool(true));
-                let mut envelope = crate::json::Map::new();
-                envelope.insert("cursor".to_string(), crate::json::Value::Object(cursor));
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
-            }
-            for record in records.iter() {
+        let (mut row_count, mut cancelled_midstream) = (0_u64, false);
+        let emit: io::Result<()> = (|| {
+            let mut sink = NdjsonSink::new(&config, &clock, writer);
+            sink.frame(
+                "descriptor",
+                stream_query_descriptor_json(&result.result, &records),
+            )?;
+            sink.frame(
+                "cursor",
+                crate::json!({
+                    "token": token.clone(),
+                    "snapshot_lsn": lsn as f64,
+                    "ttl_ms": config.snapshot_ttl_ms as f64,
+                    "expires_at_ms": exp as f64,
+                    "resumable": true,
+                }),
+            )?;
+            for rec in records.iter() {
                 if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                     cancelled_midstream = true;
                     break;
                 }
-                let values =
-                    crate::presentation::query_result_json::unified_record_json(record, columns);
-                let mut wrapper = crate::json::Map::new();
-                wrapper.insert("row".to_string(), values);
-                let mut line = crate::json::Value::Object(wrapper).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
+                sink.frame("row", unified_record_json(rec, columns))?;
                 row_count += 1;
             }
-            {
-                let mut envelope = crate::json::Map::new();
-                let mut payload = crate::json::Map::new();
-                payload.insert(
-                    "row_count".to_string(),
-                    crate::json::Value::Number(row_count as f64),
-                );
-                if cancelled_midstream {
-                    payload.insert(
-                        "reason".to_string(),
-                        crate::json::Value::String(
-                            crate::server::output_stream::CloseReason::Cancelled
-                                .as_str()
-                                .to_string(),
-                        ),
-                    );
-                    envelope.insert("cancelled".to_string(), crate::json::Value::Object(payload));
-                } else {
-                    envelope.insert("end".to_string(), crate::json::Value::Object(payload));
-                }
-                let mut line = crate::json::Value::Object(envelope).to_string_compact();
-                line.push('\n');
-                producer.push_line(line.as_bytes(), &mut flush)?;
+            if cancelled_midstream {
+                sink.frame("cancelled", crate::json!({ "row_count": row_count as f64, "reason": CloseReason::Cancelled.as_str().to_string() }))?;
+            } else {
+                sink.frame("end", crate::json!({ "row_count": row_count as f64 }))?;
             }
-
-            producer.finish(&mut flush)?;
-            Ok(())
+            sink.finish()
         })();
-
+        let disconnected = matches!(&emit, Err(e) if is_client_disconnect(e));
+        if cancelled_midstream || disconnected {
+            let _ = self.cursor_registry.cancel(&token, tenant, principal);
+        }
         match emit {
-            Ok(()) => {
-                if cancelled_midstream {
-                    let _ = self
-                        .cursor_registry
-                        .cancel(&cursor_token, tenant, principal);
-                }
-                output_stream::write_chunked_terminator(writer)
-            }
-            Err(err) if is_client_disconnect(&err) => {
-                let _ = self
-                    .cursor_registry
-                    .cancel(&cursor_token, tenant, principal);
-                Ok(())
-            }
+            Ok(()) => output_stream::write_chunked_terminator(writer),
+            Err(_) if disconnected => Ok(()),
             Err(err) => Err(err),
         }
     }
-
     pub(crate) fn handle_query_stream_cancel(
         &self,
         body: &[u8],
@@ -1947,15 +1418,7 @@ impl RedDBServer {
             );
         };
         match self.cursor_registry.cancel(&token, tenant, principal) {
-            Ok(_token) => {
-                let mut object = crate::json::Map::new();
-                object.insert("ok".to_string(), crate::json::Value::Bool(true));
-                object.insert(
-                    "status".to_string(),
-                    crate::json::Value::String("cancelled".to_string()),
-                );
-                json_response(200, crate::json::Value::Object(object))
-            }
+            Ok(_token) => json_response(200, crate::json!({ "ok": true, "status": "cancelled" })),
             Err(reject) => cursor_reject_response(&reject),
         }
     }
@@ -1998,23 +1461,28 @@ fn classify_stream_read_only(
     }
 }
 
-fn with_statement_kind(response: HttpResponse, kind: &str) -> HttpResponse {
-    let Ok(text) = std::str::from_utf8(&response.body) else {
+fn with_statement_kind(mut response: HttpResponse, kind: &str) -> HttpResponse {
+    let Some(mut value) = std::str::from_utf8(&response.body)
+        .ok()
+        .and_then(|text| parse_json(text).ok())
+        .map(JsonValue::from)
+    else {
         return response;
     };
-    let Ok(parsed) = crate::json::parse_json(text) else {
-        return response;
-    };
-    let mut value = crate::json::Value::from(parsed);
-    if let crate::json::Value::Object(map) = &mut value {
+    if let JsonValue::Object(map) = &mut value {
         map.insert(
             "statement_kind".to_string(),
-            crate::json::Value::String(kind.to_string()),
+            JsonValue::String(kind.to_string()),
         );
     }
-    let mut updated = response;
-    updated.body = value.to_string_compact().into_bytes().into();
-    updated
+    response.body = value.to_string_compact().into_bytes().into();
+    response
+}
+
+fn parse_trimmed_json(body: &[u8]) -> Option<JsonValue> {
+    parse_json(std::str::from_utf8(body).ok()?.trim())
+        .ok()
+        .map(JsonValue::from)
 }
 
 #[derive(Debug, Clone)]
@@ -2025,36 +1493,25 @@ pub(crate) struct ResumeParams {
 }
 
 pub(crate) fn parse_resume_params(body: &[u8]) -> Option<ResumeParams> {
-    let text = std::str::from_utf8(body).ok()?;
-    let parsed = crate::json::parse_json(text.trim()).ok()?;
-    let json = crate::json::Value::from(parsed);
-    let resume = json.get("resume")?;
-    let snapshot_lsn = resume.get("snapshot_lsn").and_then(|v| v.as_u64())?;
-    let resume_after_rid = resume.get("resume_after_rid").and_then(|v| v.as_u64())?;
-    let prefix_hash = resume
-        .get("prefix_hash")
-        .and_then(|v| v.as_str())
-        .map(str::to_string)?;
+    let json = parse_trimmed_json(body)?;
+    let r = json.get("resume")?;
     Some(ResumeParams {
-        snapshot_lsn,
-        resume_after_rid,
-        prefix_hash,
+        snapshot_lsn: r.get("snapshot_lsn")?.as_u64()?,
+        resume_after_rid: r.get("resume_after_rid")?.as_u64()?,
+        prefix_hash: r.get("prefix_hash")?.as_str()?.to_string(),
     })
 }
 
 pub(crate) fn parse_cursor_token(body: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(body).ok()?;
-    let parsed = crate::json::parse_json(text.trim()).ok()?;
-    let json = crate::json::Value::from(parsed);
-    let token = json.get("cursor").and_then(|v| v.as_str())?.trim();
-    if token.is_empty() {
-        return None;
-    }
-    Some(token.to_string())
+    let token = parse_trimmed_json(body)?
+        .get("cursor")?
+        .as_str()?
+        .trim()
+        .to_string();
+    (!token.is_empty()).then_some(token)
 }
 
-fn cursor_reject_response(reject: &crate::server::output_stream::CursorReject) -> HttpResponse {
-    use crate::server::output_stream::CursorReject;
+fn cursor_reject_response(reject: &CursorReject) -> HttpResponse {
     match reject {
         CursorReject::NotFound => {
             json_error_code(404, "cursor_not_found", "no live cursor for this token")
@@ -2072,8 +1529,7 @@ fn cursor_reject_response(reject: &crate::server::output_stream::CursorReject) -
     }
 }
 
-pub(crate) fn record_rid(record: &crate::storage::query::unified::UnifiedRecord) -> Option<u64> {
-    use reddb_types::types::Value;
+pub(crate) fn record_rid(record: &UnifiedRecord) -> Option<u64> {
     match record.get("rid")? {
         Value::Integer(v) if *v >= 0 => Some(*v as u64),
         Value::UnsignedInteger(v) => Some(*v),
@@ -2085,8 +1541,8 @@ pub(crate) fn constant_time_str_eq(a: &str, b: &str) -> bool {
     crate::crypto::constant_time_eq(a.as_bytes(), b.as_bytes())
 }
 
-pub(crate) fn ndjson_error_code(err: &crate::api::RedDBError) -> &'static str {
-    use crate::api::RedDBError::*;
+pub(crate) fn ndjson_error_code(err: &RedDBError) -> &'static str {
+    use RedDBError::*;
     match err {
         CommitUncertain { .. } => "commit_uncertain",
         MovedRedirect(_) => "moved",
@@ -2106,176 +1562,128 @@ pub(crate) fn ndjson_error_code(err: &crate::api::RedDBError) -> &'static str {
 }
 
 pub(crate) fn ndjson_split(body: &[u8]) -> impl Iterator<Item = &[u8]> {
-    body.split(|b| *b == b'\n').map(|line| {
-        if line.last() == Some(&b'\r') {
-            &line[..line.len() - 1]
-        } else {
-            line
-        }
-    })
+    body.split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
 }
 
 pub(crate) fn parse_open_frame(line: &[u8]) -> Result<(String, Vec<String>), String> {
-    let value: crate::json::Value =
-        crate::json::from_slice(line).map_err(|err| format!("open frame is not JSON: {err}"))?;
-    let open = value
-        .get("open")
-        .ok_or_else(|| "open frame missing 'open' field".to_string())?;
+    let val: JsonValue =
+        crate::json::from_slice(line).map_err(|e| format!("open frame is not JSON: {e}"))?;
+    let open = val.get("open").ok_or("open frame missing 'open' field")?;
     let target = open
         .get("target")
-        .and_then(crate::json::Value::as_str)
-        .ok_or_else(|| "open.target missing or not a string".to_string())?
+        .and_then(JsonValue::as_str)
+        .ok_or("open.target missing or not a string")?
         .to_string();
-    if !is_safe_sql_identifier(&target) {
-        return Err(format!("open.target is not a safe identifier: {target}"));
-    }
-    let columns_v = open
+    crate::bail_if!(
+        !is_safe_sql_identifier(&target),
+        format!("open.target is not a safe identifier: {target}")
+    );
+    let cols = open
         .get("columns")
-        .and_then(crate::json::Value::as_array)
-        .ok_or_else(|| "open.columns missing or not an array".to_string())?;
-    if columns_v.is_empty() {
-        return Err("open.columns must be a non-empty array".to_string());
-    }
-    let mut columns = Vec::with_capacity(columns_v.len());
-    for c in columns_v {
-        let name = c
-            .as_str()
-            .ok_or_else(|| "open.columns entry is not a string".to_string())?;
-        if !is_safe_sql_identifier(name) {
-            return Err(format!("column name is not a safe identifier: {name}"));
-        }
+        .and_then(JsonValue::as_array)
+        .ok_or("open.columns missing or not an array")?;
+    crate::bail_if!(
+        cols.is_empty(),
+        "open.columns must be a non-empty array".to_string()
+    );
+    let mut columns = Vec::with_capacity(cols.len());
+    for c in cols {
+        let name = c.as_str().ok_or("open.columns entry is not a string")?;
+        crate::bail_if!(
+            !is_safe_sql_identifier(name),
+            format!("column name is not a safe identifier: {name}")
+        );
         columns.push(name.to_string());
     }
     Ok((target, columns))
 }
 
-pub(crate) fn parse_open_verify(
-    line: &[u8],
-    default: crate::runtime::integrity_tombstone::VerifyMode,
-) -> crate::runtime::integrity_tombstone::VerifyMode {
-    let Ok(value) = crate::json::from_slice::<crate::json::Value>(line) else {
-        return default;
-    };
-    match value
-        .get("open")
-        .and_then(|open| open.get("verify"))
-        .and_then(crate::json::Value::as_str)
-    {
-        Some(token) => crate::runtime::integrity_tombstone::VerifyMode::parse(token),
-        None => default,
-    }
+pub(crate) fn parse_open_verify(line: &[u8], default: VerifyMode) -> VerifyMode {
+    crate::json::from_slice::<JsonValue>(line)
+        .ok()
+        .and_then(|v| {
+            v.get("open")?
+                .get("verify")?
+                .as_str()
+                .map(VerifyMode::parse)
+        })
+        .unwrap_or(default)
 }
 
 pub(crate) fn parse_client_end_digest(line: &[u8]) -> Option<String> {
-    let value: crate::json::Value = crate::json::from_slice(line).ok()?;
-    value
-        .get("end")?
-        .get("sha256")
-        .and_then(crate::json::Value::as_str)
-        .map(str::to_string)
+    let v: JsonValue = crate::json::from_slice(line).ok()?;
+    v.get("end")?.get("sha256")?.as_str().map(str::to_string)
 }
 
-fn retain_integrity_rid(
-    ranges: &mut Vec<crate::runtime::integrity_tombstone::TombstoneRange>,
-    table: &str,
-    rid: u64,
-) {
+fn retain_integrity_rid(ranges: &mut Vec<TombstoneRange>, table: &str, rid: u64) {
     if let Some(last) = ranges.last_mut() {
         if last.table == table && last.hi.checked_add(1) == Some(rid) {
             last.hi = rid;
             return;
         }
     }
-    ranges.push(crate::runtime::integrity_tombstone::TombstoneRange::new(
-        table, rid, rid,
-    ));
+    ranges.push(TombstoneRange::new(table, rid, rid));
 }
 
-pub(crate) fn parse_row_frame(
-    line: &[u8],
-    columns: &[String],
-) -> Result<Vec<crate::json::Value>, String> {
-    let value: crate::json::Value =
+pub(crate) fn parse_row_frame(line: &[u8], columns: &[String]) -> Result<Vec<JsonValue>, String> {
+    let value: JsonValue =
         crate::json::from_slice(line).map_err(|err| format!("row is not JSON: {err}"))?;
-    let row = value
+    let obj = value
         .get("row")
-        .ok_or_else(|| "row frame missing 'row' field".to_string())?;
-    let obj = row
+        .ok_or("row frame missing 'row' field")?
         .as_object()
-        .ok_or_else(|| "row.row must be an object".to_string())?;
-    let mut out = Vec::with_capacity(columns.len());
-    for col in columns {
-        out.push(obj.get(col).cloned().unwrap_or(crate::json::Value::Null));
-    }
-    Ok(out)
+        .ok_or("row.row must be an object")?;
+    Ok(columns
+        .iter()
+        .map(|col| obj.get(col).cloned().unwrap_or(JsonValue::Null))
+        .collect())
 }
 
 pub(crate) use reddb_wire::redwire::stream::is_safe_sql_identifier;
 
-pub(crate) fn render_sql_literal(value: &crate::json::Value) -> String {
-    use crate::json::Value;
+pub(crate) fn render_sql_literal(value: &JsonValue) -> String {
     match value {
-        Value::Null => "NULL".to_string(),
-        Value::Bool(true) => "TRUE".to_string(),
-        Value::Bool(false) => "FALSE".to_string(),
-        Value::Integer(n) => n.to_string(),
-        Value::Number(n) => {
-            if n.is_finite() {
-                if n.fract() == 0.0 && n.abs() < 1e18 {
-                    format!("{}", *n as i64)
-                } else {
-                    format!("{n}")
-                }
+        JsonValue::Null => "NULL".to_string(),
+        JsonValue::Bool(true) => "TRUE".to_string(),
+        JsonValue::Bool(false) => "FALSE".to_string(),
+        JsonValue::Integer(n) => n.to_string(),
+        JsonValue::Number(n) if n.is_finite() => {
+            if n.fract() == 0.0 && n.abs() < 1e18 {
+                format!("{}", *n as i64)
             } else {
-                "NULL".to_string()
+                format!("{n}")
             }
         }
-        Value::String(s) => sql_quote(s),
+        JsonValue::Number(_) => "NULL".to_string(),
+        JsonValue::String(s) => sql_quote(s),
         other => sql_quote(&other.to_string_compact()),
     }
 }
 
 fn sql_quote(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push_str("''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 pub(crate) fn build_insert_sql(
     table: &str,
     columns: &[String],
-    rows: &[Vec<crate::json::Value>],
+    rows: &[Vec<JsonValue>],
 ) -> Result<String, String> {
-    if rows.is_empty() {
-        return Err("cannot build INSERT for an empty chunk".to_string());
-    }
-    let mut sql = String::with_capacity(64 + rows.len() * 32);
-    sql.push_str("INSERT INTO ");
-    sql.push_str(table);
-    sql.push_str(" (");
-    for (i, c) in columns.iter().enumerate() {
-        if i > 0 {
-            sql.push_str(", ");
-        }
-        sql.push_str(c);
-    }
-    sql.push_str(") VALUES ");
+    crate::bail_if!(
+        rows.is_empty(),
+        "cannot build INSERT for an empty chunk".to_string()
+    );
+    let mut sql = format!("INSERT INTO {table} ({}) VALUES ", columns.join(", "));
     for (ri, row) in rows.iter().enumerate() {
-        if row.len() != columns.len() {
-            return Err(format!(
+        crate::bail_if!(
+            row.len() != columns.len(),
+            format!(
                 "row {ri} has {} values, expected {}",
                 row.len(),
                 columns.len()
-            ));
-        }
+            )
+        );
         if ri > 0 {
             sql.push_str(", ");
         }
@@ -2292,27 +1700,23 @@ pub(crate) fn build_insert_sql(
 }
 
 pub(crate) fn query_hash_prefix(query: &str) -> String {
-    let digest = crate::crypto::sha256(query.as_bytes());
-    crate::utils::to_hex_prefix(&digest, 8)
+    crate::utils::to_hex_prefix(&crate::crypto::sha256(query.as_bytes()), 8)
 }
 
 pub(crate) fn maybe_audit_token_expired_during_lease(
-    runtime: &crate::runtime::RedDBRuntime,
+    runtime: &RedDBRuntime,
     ctx: &crate::server::routing::StreamAuditCtx,
-    lease: &crate::server::output_stream::StreamLease,
+    lease: &StreamLease,
     now_ms: u64,
 ) -> bool {
-    let Some(token) = ctx.token else {
-        return false;
-    };
-    let Some(exp_ms) = crate::server::output_stream::parse_jwt_exp_ms(token) else {
+    let Some(exp_ms) = ctx.token.and_then(output_stream::parse_jwt_exp_ms) else {
         return false;
     };
     let deadline = lease
         .opened_at_ms
         .saturating_add(lease.config.snapshot_ttl_ms);
     if exp_ms <= now_ms || exp_ms < deadline {
-        crate::server::output_stream::audit_token_expired_during_lease(
+        output_stream::audit_token_expired_during_lease(
             runtime,
             &lease.lease_handle,
             ctx.principal,
@@ -2324,49 +1728,37 @@ pub(crate) fn maybe_audit_token_expired_during_lease(
     }
 }
 
+fn has_ask_and_stream_tokens(bytes: &[u8]) -> bool {
+    bytes.len() >= 10
+        && bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"ask"))
+        && bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"stream"))
+}
+
 pub(crate) fn is_stream_ask_query_body(body: &[u8]) -> bool {
-    if body.len() < 10
-        || !body.windows(3).any(|w| w.eq_ignore_ascii_case(b"ask"))
-        || !body.windows(6).any(|w| w.eq_ignore_ascii_case(b"stream"))
-    {
-        return false;
-    }
-    extract_query_request(body)
-        .map(|request| is_stream_ask_query(&request.query))
-        .unwrap_or(false)
+    has_ask_and_stream_tokens(body)
+        && extract_query_request(body).is_ok_and(|req| is_stream_ask_query(&req.query))
 }
 
 fn is_stream_ask_query(query: &str) -> bool {
-    let bytes = query.as_bytes();
-    if bytes.len() < 10
-        || !bytes.windows(3).any(|w| w.eq_ignore_ascii_case(b"ask"))
-        || !bytes.windows(6).any(|w| w.eq_ignore_ascii_case(b"stream"))
-    {
-        return false;
-    }
-    matches!(
-        reddb_rql::modes::parse_multi(query),
-        Ok(reddb_rql::ast::QueryExpr::Ask(ask)) if ask.stream
-    )
+    has_ask_and_stream_tokens(query.as_bytes())
+        && matches!(
+            reddb_rql::modes::parse_multi(query),
+            Ok(reddb_rql::ast::QueryExpr::Ask(ask)) if ask.stream
+        )
 }
 
-fn write_sse_http_response<W: std::io::Write>(
-    response: &HttpResponse,
-    writer: &mut W,
-) -> io::Result<()> {
+fn write_sse_http_response<W: Write>(response: &HttpResponse, writer: &mut W) -> io::Result<()> {
     if response.content_type != "text/event-stream" {
         response.write_to(writer)?;
-        writer.flush()?;
-        return Ok(());
+        return writer.flush();
     }
-
-    let header = format!(
+    write!(
+        writer,
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n",
         response.status,
         status_text(response.status),
         response.content_type
-    );
-    writer.write_all(header.as_bytes())?;
+    )?;
     for (name, value) in &response.extra_headers {
         writer.write_all(name.as_bytes())?;
         writer.write_all(b": ")?;
@@ -2377,22 +1769,19 @@ fn write_sse_http_response<W: std::io::Write>(
     flush_sse_frames(&response.body, writer)
 }
 
-fn write_sse_response_header<W: std::io::Write>(status: u16, writer: &mut W) -> io::Result<()> {
-    let header = format!(
+fn write_sse_response_header<W: Write>(status: u16, writer: &mut W) -> io::Result<()> {
+    write!(
+        writer,
         "HTTP/1.1 {} {}\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         status,
         status_text(status),
-    );
-    writer.write_all(header.as_bytes())?;
+    )?;
     writer.flush()
 }
 
-fn flush_sse_frames<W: std::io::Write>(body: &[u8], writer: &mut W) -> io::Result<()> {
+fn flush_sse_frames<W: Write>(body: &[u8], writer: &mut W) -> io::Result<()> {
     let mut start = 0;
-    while let Some(offset) = body[start..]
-        .windows(2)
-        .position(|window| window == b"\n\n")
-    {
+    while let Some(offset) = body[start..].windows(2).position(|w| w == b"\n\n") {
         let end = start + offset + 2;
         writer.write_all(&body[start..end])?;
         writer.flush()?;
@@ -2405,191 +1794,140 @@ fn flush_sse_frames<W: std::io::Write>(body: &[u8], writer: &mut W) -> io::Resul
     Ok(())
 }
 
-fn ask_sse_response(result: &crate::runtime::RuntimeQueryResult) -> HttpResponse {
-    match ask_sse_body(result) {
-        Some(body) => HttpResponse {
-            status: 200,
-            body: body.into_bytes().into(),
-            content_type: "text/event-stream",
-            extra_headers: Vec::new(),
-        },
-        None => HttpResponse {
-            status: 500,
-            body: crate::runtime::ai::sse_frame_encoder::encode(
-                &crate::runtime::ai::sse_frame_encoder::Frame::Error {
-                    code: 500,
-                    message: "ASK STREAM result missing ASK row".to_string(),
-                },
-            )
-            .into_bytes()
-            .into(),
-            content_type: "text/event-stream",
-            extra_headers: Vec::new(),
-        },
-    }
-}
-
-fn ask_sse_error_response(err: &crate::api::RedDBError) -> HttpResponse {
-    let (code, message) = match err {
-        crate::api::RedDBError::Validation { message, .. } => (422, message.clone()),
-        _ => map_runtime_error(err),
-    };
+fn sse_response(status: u16, body: String) -> HttpResponse {
     HttpResponse {
-        status: 200,
-        body: crate::runtime::ai::sse_frame_encoder::encode(
-            &crate::runtime::ai::sse_frame_encoder::Frame::Error { code, message },
-        )
-        .into_bytes()
-        .into(),
+        status,
+        body: body.into_bytes().into(),
         content_type: "text/event-stream",
         extra_headers: Vec::new(),
     }
 }
 
-fn ask_sse_body(result: &crate::runtime::RuntimeQueryResult) -> Option<String> {
-    use crate::runtime::ai::sse_frame_encoder::{
-        encode, AuditSummary, Frame, SourceRow, ValidationWarning,
-    };
+fn ask_error_code_and_message(err: &RedDBError) -> (u16, String) {
+    match err {
+        RedDBError::Validation { message, .. } => (422, message.clone()),
+        _ => map_runtime_error(err),
+    }
+}
 
+fn ask_sse_response(result: &RuntimeQueryResult) -> HttpResponse {
+    match ask_sse_body(result) {
+        Some(body) => sse_response(200, body),
+        None => sse_response(
+            500,
+            sse_frame_encoder::encode(&Frame::Error {
+                code: 500,
+                message: "ASK STREAM result missing ASK row".into(),
+            }),
+        ),
+    }
+}
+
+fn ask_sse_error_response(err: &RedDBError) -> HttpResponse {
+    let (code, message) = ask_error_code_and_message(err);
+    sse_response(
+        200,
+        sse_frame_encoder::encode(&Frame::Error { code, message }),
+    )
+}
+
+fn ask_validation_frame_from_row(row: &UnifiedRecord) -> Frame {
+    let val = schema_json_field(row, "validation").unwrap_or(JsonValue::Object(Map::new()));
+    let warnings = val
+        .get("warnings")
+        .and_then(JsonValue::as_array)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|w| {
+            Some(ValidationWarning {
+                kind: w.get("kind")?.as_str()?.to_string(),
+                detail: w
+                    .get("detail")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            })
+        })
+        .collect();
+    Frame::Validation {
+        ok: val.get("ok").and_then(JsonValue::as_bool).unwrap_or(true),
+        warnings,
+        audit: AuditSummary {
+            provider: schema_text_field(row, "provider").unwrap_or_default(),
+            model: schema_text_field(row, "model").unwrap_or_default(),
+            prompt_tokens: schema_u32_field(row, "prompt_tokens").unwrap_or(0),
+            completion_tokens: schema_u32_field(row, "completion_tokens").unwrap_or(0),
+            cache_hit: schema_bool_field(row, "cache_hit").unwrap_or(false),
+        },
+    }
+}
+
+fn ask_sse_body(result: &RuntimeQueryResult) -> Option<String> {
     if result.statement != "ask" {
         return None;
     }
     let row = result.result.records.first()?;
     let sources_json = schema_json_field(row, "sources_flat").unwrap_or(JsonValue::Array(vec![]));
-    let validation_json =
-        schema_json_field(row, "validation").unwrap_or(JsonValue::Object(Map::new()));
-
     let sources_flat = sources_json
         .as_array()
         .unwrap_or(&[])
         .iter()
-        .filter_map(|source| {
-            let urn = source.get("urn").and_then(JsonValue::as_str)?.to_string();
-            let payload = source
+        .filter_map(|s| {
+            let urn = s.get("urn")?.as_str()?.to_string();
+            let payload = s
                 .get("payload")
                 .and_then(JsonValue::as_str)
                 .map(ToString::to_string)
-                .unwrap_or_else(|| source.to_string_compact());
+                .unwrap_or_else(|| s.to_string_compact());
             Some(SourceRow { urn, payload })
         })
         .collect();
-
-    let warnings = validation_json
-        .get("warnings")
-        .and_then(JsonValue::as_array)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|warning| {
-            Some(ValidationWarning {
-                kind: warning.get("kind").and_then(JsonValue::as_str)?.to_string(),
-                detail: warning
-                    .get("detail")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            })
-        })
-        .collect();
-
-    let audit = AuditSummary {
-        provider: schema_text_field(row, "provider").unwrap_or_default(),
-        model: schema_text_field(row, "model").unwrap_or_default(),
-        prompt_tokens: schema_u32_field(row, "prompt_tokens").unwrap_or(0),
-        completion_tokens: schema_u32_field(row, "completion_tokens").unwrap_or(0),
-        cache_hit: schema_bool_field(row, "cache_hit").unwrap_or(false),
-    };
-
-    let mut body = String::new();
-    body.push_str(&encode(&Frame::Sources { sources_flat }));
-    for token in ask_answer_tokens(row)
-        .unwrap_or_else(|| vec![schema_text_field(row, "answer").unwrap_or_default()])
-    {
-        body.push_str(&encode(&Frame::AnswerToken { text: token }));
+    let mut body = sse_frame_encoder::encode(&Frame::Sources { sources_flat });
+    for text in ask_tokens(row) {
+        body.push_str(&sse_frame_encoder::encode(&Frame::AnswerToken { text }));
     }
-    body.push_str(&encode(&Frame::Validation {
-        ok: validation_json
-            .get("ok")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(true),
-        warnings,
-        audit,
-    }));
+    body.push_str(&sse_frame_encoder::encode(&ask_validation_frame_from_row(
+        row,
+    )));
     Some(body)
 }
 
-fn ask_sse_validation_frame(
-    result: &crate::runtime::RuntimeQueryResult,
-) -> Option<crate::runtime::ai::sse_frame_encoder::Frame> {
-    use crate::runtime::ai::sse_frame_encoder::{AuditSummary, Frame, ValidationWarning};
-
-    if result.statement != "ask" {
-        return None;
-    }
-    let row = result.result.records.first()?;
-    let validation_json =
-        schema_json_field(row, "validation").unwrap_or(JsonValue::Object(Map::new()));
-    let warnings = validation_json
-        .get("warnings")
-        .and_then(JsonValue::as_array)
-        .unwrap_or(&[])
-        .iter()
-        .filter_map(|warning| {
-            Some(ValidationWarning {
-                kind: warning.get("kind").and_then(JsonValue::as_str)?.to_string(),
-                detail: warning
-                    .get("detail")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            })
-        })
-        .collect();
-    let audit = AuditSummary {
-        provider: schema_text_field(row, "provider").unwrap_or_default(),
-        model: schema_text_field(row, "model").unwrap_or_default(),
-        prompt_tokens: schema_u32_field(row, "prompt_tokens").unwrap_or(0),
-        completion_tokens: schema_u32_field(row, "completion_tokens").unwrap_or(0),
-        cache_hit: schema_bool_field(row, "cache_hit").unwrap_or(false),
-    };
-    Some(Frame::Validation {
-        ok: validation_json
-            .get("ok")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(true),
-        warnings,
-        audit,
-    })
+fn ask_sse_validation_frame(result: &RuntimeQueryResult) -> Option<Frame> {
+    (result.statement == "ask")
+        .then(|| result.result.records.first())
+        .flatten()
+        .map(ask_validation_frame_from_row)
 }
 
-fn reddb_error_to_io(err: crate::api::RedDBError) -> io::Error {
+fn reddb_error_to_io(err: RedDBError) -> io::Error {
     io::Error::other(err.to_string())
 }
 
-fn ask_answer_tokens(
-    record: &crate::storage::query::unified::UnifiedRecord,
-) -> Option<Vec<String>> {
-    let value = schema_json_field(record, "answer_tokens")?;
-    let tokens = value
-        .as_array()?
-        .iter()
-        .filter_map(|token| token.as_str().map(ToString::to_string))
-        .collect::<Vec<_>>();
-    (!tokens.is_empty()).then_some(tokens)
+fn ask_tokens(row: &UnifiedRecord) -> Vec<String> {
+    let tokens: Vec<String> = schema_json_field(row, "answer_tokens")
+        .and_then(|v| {
+            Some(
+                v.as_array()?
+                    .iter()
+                    .filter_map(|t| t.as_str().map(ToString::to_string))
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    if tokens.is_empty() {
+        vec![schema_text_field(row, "answer").unwrap_or_default()]
+    } else {
+        tokens
+    }
 }
 
-fn schema_field<'a>(
-    record: &'a crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<&'a Value> {
+fn schema_field<'a>(record: &'a UnifiedRecord, name: &str) -> Option<&'a Value> {
     record
         .iter_fields()
-        .find_map(|(key, value)| (key.as_ref() == name).then_some(value))
+        .find_map(|(k, v)| (k.as_ref() == name).then_some(v))
 }
 
-fn schema_text_field(
-    record: &crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<String> {
+fn schema_text_field(record: &UnifiedRecord, name: &str) -> Option<String> {
     match schema_field(record, name)? {
         Value::Text(s) => Some(s.to_string()),
         Value::Email(s) | Value::Url(s) | Value::NodeRef(s) | Value::EdgeRef(s) => Some(s.clone()),
@@ -2597,37 +1935,28 @@ fn schema_text_field(
     }
 }
 
-fn schema_u32_field(
-    record: &crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<u32> {
+fn schema_u32_field(record: &UnifiedRecord, name: &str) -> Option<u32> {
     match schema_field(record, name)? {
-        Value::Integer(n) => (*n >= 0).then_some((*n).min(u32::MAX as i64) as u32),
-        Value::UnsignedInteger(n) => Some((*n).min(u32::MAX as u64) as u32),
-        Value::BigInt(n)
+        Value::Integer(n)
+        | Value::BigInt(n)
         | Value::TimestampMs(n)
         | Value::Timestamp(n)
         | Value::Duration(n)
         | Value::Decimal(n) => (*n >= 0).then_some((*n).min(u32::MAX as i64) as u32),
+        Value::UnsignedInteger(n) => Some((*n).min(u32::MAX as u64) as u32),
         Value::Float(n) => (*n >= 0.0).then_some((*n).min(u32::MAX as f64) as u32),
         _ => None,
     }
 }
 
-fn schema_bool_field(
-    record: &crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<bool> {
+fn schema_bool_field(record: &UnifiedRecord, name: &str) -> Option<bool> {
     match schema_field(record, name)? {
         Value::Boolean(value) => Some(*value),
         _ => None,
     }
 }
 
-fn schema_json_field(
-    record: &crate::storage::query::unified::UnifiedRecord,
-    name: &str,
-) -> Option<JsonValue> {
+fn schema_json_field(record: &UnifiedRecord, name: &str) -> Option<JsonValue> {
     match schema_field(record, name)? {
         Value::Json(bytes) => crate::document_body::decode_container_to_json(bytes)
             .or_else(|| crate::json::from_slice(bytes).ok()),
@@ -2638,1247 +1967,1121 @@ fn schema_json_field(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::net::{Shutdown, SocketAddr};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+    use std::thread::JoinHandle;
+    static ASK_ENV_LOCK: Mutex<()> = Mutex::new(());
+    const VERIFIED_INGEST: &[u8] = b"{\"open\":{\"target\":\"cold_ingest\",\"columns\":[\"value\"],\"verify\":\"sha256\"}}\n{\"row\":{\"value\":1}}\n{\"end\":{\"sha256\":\"incorrect\"}}\n";
+    fn make_server() -> RedDBServer {
+        RedDBServer::new(RedDBRuntime::mem())
+    }
+    fn run_sqls(s: &RedDBServer, qs: &[&str]) {
+        for q in qs {
+            assert_ok(post_sql(s, q));
+        }
+    }
+    fn assert_ask_guard(s: &RedDBServer, cfg: &str, status: u16, limit: &str) {
+        s.runtime.exec(&format!("SET CONFIG ask.{cfg}"));
+        let r = post_sql(s, "ASK 'why did login fail?'");
+        assert_eq!(r.status, status, "{}", body_str(&r));
+        assert!(body_str(&r).contains(limit));
+    }
+    fn write_http(s: &mut TcpStream, status: &str, ct: &str, body: &str) {
+        let resp = format!("HTTP/1.1 {status}\r\ncontent-type: {ct}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        s.write_all(resp.as_bytes()).expect("");
+    }
+    fn body_str(resp: &HttpResponse) -> String {
+        String::from_utf8_lossy(&resp.body).to_string()
+    }
+    fn post_raw(server: &RedDBServer, body: &str) -> HttpResponse {
+        server.handle_query(body.as_bytes().to_vec())
+    }
+    fn post_sql(server: &RedDBServer, sql: &str) -> HttpResponse {
+        server.handle_query(
+            crate::json!({ "query": sql })
+                .to_string_compact()
+                .into_bytes(),
+        )
+    }
+    fn assert_ok(resp: HttpResponse) -> String {
+        let text = body_str(&resp);
+        assert_eq!(resp.status, 200, "{text}");
+        text
+    }
+    fn assert_has(text: &str, pipes: &str) {
+        for n in pipes.split('|') {
+            assert!(text.contains(n), "missing {n}");
+        }
+    }
+    fn has_col(rt: &RedDBRuntime, name: &str) -> bool {
+        rt.db().store().get_collection(name).is_some()
+    }
+    fn col_count(rt: &RedDBRuntime, name: &str) -> usize {
+        rt.db().store().get_collection(name).expect("").count()
+    }
+    fn raw_post(server: RedDBServer, body: &[u8]) -> String {
+        let (mut client, handle) = start_raw_post(server, body);
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).expect("");
+        handle.join().expect("");
+        resp
+    }
+    fn post_route(
+        server: &RedDBServer,
+        path: &str,
+        extra: &[(&str, &str)],
+        q: &[(&str, &str)],
+        body: &[u8],
+    ) -> HttpResponse {
+        let mut headers = BTreeMap::from([("content-type".into(), "application/json".into())]);
+        headers.extend(extra.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        let query = q.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+        server.route(HttpRequest {
+            method: "POST".into(),
+            path: path.into(),
+            query,
+            headers,
+            body: body.to_vec(),
+        })
+    }
+    fn fixture_audit() -> crate::server::routing::StreamAuditCtx<'static> {
+        crate::server::routing::StreamAuditCtx {
+            principal: "fixture",
+            token: None,
+        }
+    }
+    fn run_ndjson_ingest(server: &RedDBServer, body: &[u8]) -> String {
+        let mut out = Vec::new();
+        server
+            .handle_query_ndjson_input_stream(body.to_vec(), &fixture_audit(), None, &mut out)
+            .expect("");
+        String::from_utf8(out).expect("")
+    }
+    fn start_raw_post(server: RedDBServer, body: &[u8]) -> (TcpStream, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let addr = listener.local_addr().expect("");
+        let handle = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("");
+            server.handle_connection(stream).expect("");
+        });
+        let req = format!(
+            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            std::str::from_utf8(body).expect("")
+        );
+        let mut client = TcpStream::connect(addr).expect("");
+        client.write_all(req.as_bytes()).expect("");
+        client.shutdown(Shutdown::Write).expect("");
+        (client, handle)
+    }
+    fn ask_audit_rows(server: &RedDBServer) -> Vec<BTreeMap<String, JsonValue>> {
+        let store = server.runtime.db().store();
+        let mgr = store.get_collection("red.ask.audit").expect("");
+        mgr.query_all(|e| e.data.as_row().is_some())
+            .into_iter()
+            .map(|e| {
+                let row = e.data.as_row().expect("");
+                row.iter_fields()
+                    .map(|(k, v)| {
+                        (
+                            k.into(),
+                            crate::presentation::entity_json::storage_value_to_json(v),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+    struct EnvGuardBag {
+        saved: Vec<(&'static str, Option<String>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for EnvGuardBag {
+        fn drop(&mut self) {
+            for (k, prev) in self.saved.drain(..).rev() {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+    fn env_server(
+        vars: &[(&'static str, Option<String>)],
+        planner: Option<bool>,
+        no_retry: bool,
+    ) -> (RedDBServer, EnvGuardBag) {
+        let lock = ASK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = vars
+            .iter()
+            .map(|(k, v)| {
+                let prev = std::env::var(k).ok();
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+                (*k, prev)
+            })
+            .collect();
+        let s = make_server();
+        if let Some(p) = planner {
+            s.runtime.exec(&format!("SET CONFIG ai.ask.planner = {p}"));
+        }
+        if no_retry {
+            s.runtime
+                .exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
+        }
+        (s, EnvGuardBag { saved, _lock: lock })
+    }
+    struct MockHttpStub {
+        addr: SocketAddr,
+        shutdown: Arc<AtomicBool>,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        bodies: Arc<Mutex<Vec<String>>>,
+        handle: Option<JoinHandle<()>>,
+    }
+    impl MockHttpStub {
+        fn start(mut handler: impl FnMut(&mut TcpStream, usize) + Send + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("");
+            listener.set_nonblocking(true).expect("");
+            let addr = listener.local_addr().expect("");
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let (sd, rq, bs) = (
+                Arc::clone(&shutdown),
+                Arc::clone(&requests),
+                Arc::clone(&bodies),
+            );
+            let handle = thread::spawn(move || {
+                while !sd.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            bs.lock()
+                                .expect("")
+                                .push(read_stub_request_text(&mut stream));
+                            let idx = rq.fetch_add(1, Ordering::Relaxed);
+                            handler(&mut stream, idx);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                shutdown,
+                requests,
+                bodies,
+                handle: Some(handle),
+            }
+        }
+        fn slow(delay: Duration, completion_tokens: u64) -> Self {
+            Self::start(move |s, _| {
+                thread::sleep(delay);
+                write_openai_json(s, "login failed [^1]", completion_tokens, false);
+            })
+        }
+        fn sequence(outputs: &[&'static str], gate: Option<std::sync::mpsc::Receiver<()>>) -> Self {
+            let outputs = outputs.to_vec();
+            Self::start(move |s, idx| {
+                if idx == 1 {
+                    if let Some(g) = &gate {
+                        g.recv_timeout(Duration::from_secs(10)).expect("");
+                    }
+                }
+                let out = outputs
+                    .get(idx)
+                    .or_else(|| outputs.last())
+                    .copied()
+                    .unwrap_or("");
+                write_openai_json(s, out, 3, true);
+            })
+        }
+        fn streaming(chunks: &[&'static str], gate: Option<std::sync::mpsc::Receiver<()>>) -> Self {
+            let chunks = chunks.to_vec();
+            Self::start(move |s, _| write_openai_streaming_response(s, &chunks, gate.as_ref()))
+        }
+        fn status(status: u16, body: &'static str, output: Option<&'static str>) -> Self {
+            Self::start(move |s, _| match output {
+                Some(out) => write_openai_json(s, out, 3, true),
+                None => write_http(s, &format!("{status} Test"), "text/plain", body),
+            })
+        }
+        fn addr(&self) -> SocketAddr {
+            self.addr
+        }
+        fn count(&self) -> usize {
+            self.requests.load(Ordering::Relaxed)
+        }
+        fn request_body(&self, index: usize) -> String {
+            self.bodies
+                .lock()
+                .expect("")
+                .get(index)
+                .cloned()
+                .unwrap_or_default()
+        }
+    }
+    impl Drop for MockHttpStub {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::Relaxed);
+            let _ = TcpStream::connect(self.addr);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+    struct AskTestEnv {
+        server: RedDBServer,
+        stub: MockHttpStub,
+        _bag: EnvGuardBag,
+    }
+    impl AskTestEnv {
+        fn init(stub: MockHttpStub, planner: Option<bool>) -> Self {
+            let url = format!("http://{}", stub.addr());
+            let (server, bag) = env_server(
+                &[
+                    ("REDDB_OPENAI_API_BASE", Some(url)),
+                    ("REDDB_OPENAI_API_KEY", Some("sk-test".into())),
+                ],
+                planner,
+                true,
+            );
+            Self {
+                server,
+                stub,
+                _bag: bag,
+            }
+        }
+        fn openai_raw(stub: MockHttpStub) -> Self {
+            Self::init(stub, None)
+        }
+        fn openai(stub: MockHttpStub) -> Self {
+            Self::init(stub, Some(false))
+        }
+        fn seq(outputs: &[&'static str]) -> Self {
+            Self::openai(MockHttpStub::sequence(outputs, None))
+        }
+        fn stream(chunks: &[&'static str]) -> Self {
+            Self::openai(MockHttpStub::streaming(chunks, None))
+        }
+        fn exec(&self, sql: &str) {
+            self.server.runtime.exec(sql);
+        }
+        fn ask(&self, sql: &str) -> HttpResponse {
+            post_sql(&self.server, sql)
+        }
+        fn ask_ok(&self, sql: &str) -> String {
+            assert_ok(self.ask(sql))
+        }
+        fn count(&self) -> usize {
+            self.stub.count()
+        }
+        fn audit_rows(&self) -> Vec<BTreeMap<String, JsonValue>> {
+            ask_audit_rows(&self.server)
+        }
+    }
+    struct FailoverEnv {
+        server: RedDBServer,
+        groq: MockHttpStub,
+        openai: MockHttpStub,
+        _bag: EnvGuardBag,
+    }
+    impl FailoverEnv {
+        fn new(groq: MockHttpStub, openai: MockHttpStub) -> Self {
+            let (g, o) = (
+                format!("http://{}", groq.addr()),
+                format!("http://{}", openai.addr()),
+            );
+            let (server, bag) = env_server(
+                &[
+                    ("REDDB_GROQ_API_BASE", Some(g)),
+                    ("REDDB_OPENAI_API_BASE", Some(o)),
+                    ("REDDB_GROQ_API_KEY", Some("sk-groq".into())),
+                    ("REDDB_OPENAI_API_KEY", Some("sk-test".into())),
+                ],
+                Some(false),
+                true,
+            );
+            Self {
+                server,
+                groq,
+                openai,
+                _bag: bag,
+            }
+        }
+    }
+    fn read_stub_request_text(stream: &mut TcpStream) -> String {
+        stream.set_nonblocking(false).expect("");
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let (mut out, mut buf) = (Vec::new(), [0_u8; 4096]);
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+            if out.len() > 256 * 1024 {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+    fn write_openai_json(s: &mut TcpStream, output: &str, completion_tokens: u64, drain: bool) {
+        let esc = output.replace('\\', "\\\\").replace('"', "\\\"");
+        let body = format!(
+            r#"{{"model":"test-model","choices":[{{"message":{{"content":"{esc}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{completion_tokens},"total_tokens":{}}}}}"#,
+            12 + completion_tokens
+        );
+        write_http(s, "200 OK", "application/json", &body);
+        if drain {
+            let _ = s.shutdown(Shutdown::Write);
+            let _ = s.read(&mut [0u8; 1]);
+        }
+    }
+    fn write_openai_streaming_response(
+        s: &mut TcpStream,
+        chunks: &[&str],
+        gate: Option<&std::sync::mpsc::Receiver<()>>,
+    ) {
+        let frame = |c: &str| {
+            let esc = c.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("data: {{\"model\":\"test-model\",\"choices\":[{{\"delta\":{{\"content\":\"{esc}\"}},\"finish_reason\":null}}]}}\n\n")
+        };
+        let tail = format!(
+            "data: {{\"model\":\"test-model\",\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+            chunks.len(),
+            12 + chunks.len()
+        );
+        if let Some(gate) = gate {
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            )
+            .expect("");
+            for (i, c) in chunks.iter().enumerate() {
+                s.write_all(frame(c).as_bytes())
+                    .and_then(|_| s.flush())
+                    .expect("");
+                if i == 0 {
+                    gate.recv_timeout(Duration::from_secs(15)).expect("");
+                }
+            }
+            s.write_all(tail.as_bytes())
+                .and_then(|_| s.flush())
+                .expect("");
+        } else {
+            let mut body: String = chunks.iter().copied().map(frame).collect();
+            body.push_str(&tail);
+            write_http(s, "200 OK", "text/event-stream", &body);
+        }
+    }
+    fn read_until_contains(stream: &mut TcpStream, out: &mut String, needle: &str) {
+        let mut buf = [0_u8; 256];
+        while !out.contains(needle) {
+            let n = stream.read(&mut buf).expect("");
+            assert!(n > 0);
+            out.push_str(std::str::from_utf8(&buf[..n]).expect(""));
+        }
+    }
+    fn cold_integrity_ingest_runtime(read_bytes_max: usize) -> (tempfile::TempDir, RedDBRuntime) {
+        use crate::runtime::integrity_tombstone::TOMBSTONE_KEY;
+        use reddb_engine::storage::collection_read::PagedCollection;
+        use reddb_engine::storage::metadata_codec::serialize_entity_record;
+        let dir = tempfile::tempdir().expect("");
+        let profile = crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection();
+        let opts = RedDBOptions::persistent(dir.path().join("ingest.rdb"))
+            .with_memory_budget(128 * 1024 * 1024)
+            .with_storage_profile(profile)
+            .expect("");
+        let rt = RedDBRuntime::with_options(opts).expect("");
+        rt.exec("CREATE TABLE cold_ingest (value INT)");
+        let store = rt.db().store();
+        for (k, v) in [
+            (TOMBSTONE_KEY, "[]"),
+            ("stream.integrity.default_verify", "sha256"),
+        ] {
+            store
+                .try_set_config_tree(k, &JsonValue::String(v.into()))
+                .expect("");
+        }
+        store.persist().expect("");
+        let mgr = store.get_collection("red.config").expect("");
+        let data = Arc::new(crate::storage::engine::BTree::new(Arc::clone(
+            store.pager().expect(""),
+        )));
+        let ver = store.format_version();
+        mgr.try_for_each_entity(usize::MAX, |e| {
+            let bytes = serialize_entity_record(e, None, ver);
+            data.insert(&e.id.raw().to_be_bytes(), &bytes).expect("");
+            true
+        })
+        .expect("");
+        let root = data.root_page_id();
+        mgr.install_backing(
+            Arc::new(PagedCollection::new(data)),
+            root,
+            ver,
+            read_bytes_max,
+            mgr.count() as u64,
+        );
+        (dir, rt)
+    }
     #[test]
     fn stream_read_budget_classifies_scoped_reads_and_excludes_mutation_acks() {
         assert!(super::is_budgeted_stream_read("SELECT id FROM t"));
         assert!(super::is_budgeted_stream_read(
             "WITHIN TENANT 'acme' SELECT id FROM t"
         ));
-        assert!(!super::is_budgeted_stream_read(
-            "INSERT INTO t (id) VALUES (1)"
-        ));
-        assert!(!super::is_budgeted_stream_read(
-            "CREATE TABLE t (id INTEGER)"
-        ));
-        assert!(!super::is_budgeted_stream_read("not a query"));
+        for sql in [
+            "INSERT INTO t (id) VALUES (1)",
+            "CREATE TABLE t (id INTEGER)",
+            "not a query",
+        ] {
+            assert!(!super::is_budgeted_stream_read(sql));
+        }
     }
-    use super::*;
-    use crate::api::RedDBOptions;
-    use crate::runtime::RedDBRuntime;
-    use std::collections::BTreeMap;
-    use std::io::{Read, Write};
-    use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::thread::{self, JoinHandle};
-    use std::time::Duration;
-
-    static ASK_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    const VERIFIED_INGEST: &[u8] = b"{\"open\":{\"target\":\"cold_ingest\",\"columns\":[\"value\"],\"verify\":\"sha256\"}}\n{\"row\":{\"value\":1}}\n{\"end\":{\"sha256\":\"incorrect\"}}\n";
-
-    fn cold_integrity_ingest_runtime(read_bytes_max: usize) -> (tempfile::TempDir, RedDBRuntime) {
-        let directory = tempfile::tempdir().expect("cold integrity fixture");
-        let runtime = RedDBRuntime::with_options(
-            RedDBOptions::persistent(directory.path().join("ingest.rdb"))
-                .with_memory_budget(128 * 1024 * 1024)
-                .with_storage_profile(
-                    crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                )
-                .expect("profile"),
-        )
-        .expect("runtime");
-        runtime.exec("CREATE TABLE cold_ingest (value INT)");
-        let store = runtime.db().store();
-        store
-            .try_set_config_tree(
-                crate::runtime::integrity_tombstone::TOMBSTONE_KEY,
-                &crate::serde_json::Value::String("[]".to_string()),
-            )
-            .expect("tombstones");
-        store
-            .try_set_config_tree(
-                "stream.integrity.default_verify",
-                &crate::serde_json::Value::String("sha256".into()),
-            )
-            .expect("persisted verification default");
-        store.persist().expect("publish tombstones");
-        let manager = store.get_collection("red.config").expect("config");
-        let pager = Arc::clone(store.pager().expect("pager"));
-        let data = Arc::new(crate::storage::engine::BTree::new(pager));
-        manager
-            .try_for_each_entity(usize::MAX, |entity| {
-                let bytes = reddb_engine::storage::metadata_codec::serialize_entity_record(
-                    entity,
-                    None,
-                    store.format_version(),
-                );
-                data.insert(&entity.id.raw().to_be_bytes(), &bytes)
-                    .expect("private native config");
-                true
-            })
-            .expect("copy native config");
-        let root = data.root_page_id();
-        manager.install_backing(
-            Arc::new(reddb_engine::storage::collection_read::PagedCollection::new(data)),
-            root,
-            store.format_version(),
-            read_bytes_max,
-            manager.count() as u64,
-        );
-        (directory, runtime)
-    }
-
     #[test]
     fn cold_integrity_unavailable_refuses_verified_ingest_before_commit() {
-        let (_directory, runtime) = cold_integrity_ingest_runtime(1);
-        let store = runtime.db().store();
-        let server = crate::RedDBServer::new(runtime.clone());
-        let mut response = Vec::new();
-        server
-            .handle_query_ndjson_input_stream(
-                VERIFIED_INGEST.to_vec(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
-                None,
-                &mut response,
-            )
-            .expect("HTTP response");
-        let response = String::from_utf8(response).expect("HTTP text");
-        assert!(response.contains("stream_config_unavailable"), "{response}");
-        assert!(
-            !response.starts_with("HTTP/1.1 200"),
-            "unavailable integrity state must reject ingress"
-        );
-        assert_eq!(
-            store.get_collection("cold_ingest").expect("table").count(),
-            0,
-            "no rows can commit after failed pre-ingest integrity read"
-        );
+        let (_dir, rt) = cold_integrity_ingest_runtime(1);
+        let resp = run_ndjson_ingest(&RedDBServer::new(rt.clone()), VERIFIED_INGEST);
+        assert!(resp.contains("stream_config_unavailable") && !resp.starts_with("HTTP/1.1 200"));
+        assert_eq!(col_count(&rt, "cold_ingest"), 0);
     }
-
     #[test]
     fn cold_integrity_failed_digest_quarantines_committed_rows_and_persists_ranges() {
-        let (_directory, runtime) = cold_integrity_ingest_runtime(128 * 1024);
-        let store = runtime.db().store();
-        let server = RedDBServer::new(runtime.clone());
-        let mut response = Vec::new();
-        server
-            .handle_query_ndjson_input_stream(
-                VERIFIED_INGEST.to_vec(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
-                None,
-                &mut response,
-            )
-            .expect("HTTP response");
-        let response = String::from_utf8(response).expect("HTTP text");
-        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
-        assert!(response.contains("integrity_failed"), "{response}");
-        assert!(
-            !response.contains("integrity_tombstone_persistence_failed"),
-            "{response}"
-        );
-        assert_eq!(
-            store.get_collection("cold_ingest").expect("table").count(),
-            1,
-            "quarantine must preserve the physical row"
-        );
-        assert!(runtime
-            .exec("SELECT * FROM cold_ingest")
-            .result
-            .records
-            .is_empty());
+        let (_dir, rt) = cold_integrity_ingest_runtime(128 * 1024);
+        let resp = run_ndjson_ingest(&RedDBServer::new(rt.clone()), VERIFIED_INGEST);
+        assert!(resp.starts_with("HTTP/1.1 200") && resp.contains("integrity_failed"));
+        assert!(!resp.contains("integrity_tombstone_persistence_failed"));
+        assert_eq!(col_count(&rt, "cold_ingest"), 1);
+        assert!(rt.rows("SELECT * FROM cold_ingest").is_empty());
         let persisted =
-            crate::runtime::integrity_tombstone::load_ranges(&store).expect("durable ranges");
+            crate::runtime::integrity_tombstone::load_ranges(&rt.db().store()).expect("");
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].table, "cold_ingest");
         assert_eq!(persisted[0].lo, persisted[0].hi);
     }
-
     #[test]
     fn cold_integrity_quarantine_does_not_hide_interleaved_rows() {
         struct InterleavedWriter {
-            runtime: RedDBRuntime,
-            response: Vec<u8>,
+            rt: RedDBRuntime,
+            resp: Vec<u8>,
             inserted: bool,
         }
         impl Write for InterleavedWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
                 if !self.inserted {
                     self.inserted = true;
-                    self.runtime
-                        .exec("INSERT INTO cold_ingest (value) VALUES (99)");
+                    self.rt.exec("INSERT INTO cold_ingest (value) VALUES (99)");
                 }
-                self.response.extend_from_slice(bytes);
+                self.resp.extend_from_slice(bytes);
                 Ok(bytes.len())
             }
-            fn flush(&mut self) -> std::io::Result<()> {
+            fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
-        let (_directory, runtime) = cold_integrity_ingest_runtime(128 * 1024);
-        let server = RedDBServer::new(runtime.clone());
-        let mut writer = InterleavedWriter {
-            runtime: runtime.clone(),
-            response: Vec::new(),
+        let (_dir, rt) = cold_integrity_ingest_runtime(128 * 1024);
+        let server = RedDBServer::new(rt.clone());
+        let mut w = InterleavedWriter {
+            rt: rt.clone(),
+            resp: Vec::new(),
             inserted: false,
         };
         server
             .handle_query_ndjson_input_stream(
                 VERIFIED_INGEST.to_vec(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
+                &fixture_audit(),
                 None,
-                &mut writer,
+                &mut w,
             )
-            .expect("HTTP response");
-        let response = String::from_utf8(writer.response).expect("HTTP text");
-        assert!(response.contains("integrity_failed"), "{response}");
-        runtime.invalidate_result_cache();
-        let visible = runtime.exec("SELECT * FROM cold_ingest");
+            .expect("");
+        assert!(String::from_utf8(w.resp)
+            .expect("")
+            .contains("integrity_failed"));
+        rt.invalidate_result_cache();
+        let vis = rt.exec("SELECT * FROM cold_ingest");
+        assert_eq!(vis.result.records.len(), 1);
         assert_eq!(
-            visible.result.records.len(),
-            1,
-            "quarantine must exclude the other writer's committed row"
-        );
-        assert_eq!(
-            visible.result.records[0].get("value"),
-            Some(&reddb_types::Value::Integer(99))
+            vis.result.records[0].get("value"),
+            Some(&Value::Integer(99))
         );
     }
-
     #[test]
     fn cold_integrity_exact_large_ids_survive_the_terminal_envelope() {
-        let (_directory, runtime) = cold_integrity_ingest_runtime(128 * 1024);
-        let store = runtime.db().store();
-        let high_water = 1_u64 << 60;
-        store.register_entity_id(crate::storage::EntityId::new(high_water));
-        let server = RedDBServer::new(runtime);
-        let mut response = Vec::new();
-        server
-            .handle_query_ndjson_input_stream(
-                VERIFIED_INGEST.to_vec(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
-                None,
-                &mut response,
-            )
-            .expect("HTTP response");
-        let ranges =
-            crate::runtime::integrity_tombstone::load_ranges(&store).expect("durable exact range");
+        let (_dir, rt) = cold_integrity_ingest_runtime(128 * 1024);
+        let store = rt.db().store();
+        let high = 1_u64 << 60;
+        store.register_entity_id(EntityId::new(high));
+        let resp = run_ndjson_ingest(&RedDBServer::new(rt), VERIFIED_INGEST);
+        let ranges = crate::runtime::integrity_tombstone::load_ranges(&store).expect("");
         assert_eq!(ranges.len(), 1);
-        let range = &ranges[0];
-        assert!(
-            range.lo > high_water && range.lo < high_water + 128,
-            "insert identity near seeded high water: {}",
-            range.lo
-        );
-        let response = String::from_utf8(response).expect("HTTP text");
-        let expected = format!("\"tombstoned_rid_range\":[{},{}]", range.lo, range.hi);
-        assert!(
-            response.contains(&expected),
-            "large quarantine IDs must not round through f64: {response}"
-        );
+        let r = &ranges[0];
+        assert!(r.lo > high && r.lo < high + 128);
+        assert!(resp.contains(&format!("\"tombstoned_rid_range\":[{},{}]", r.lo, r.hi)));
     }
-
     #[test]
     fn cold_stream_config_http_ingest_honors_persisted_verification_default() {
-        let (_directory, runtime) = cold_integrity_ingest_runtime(128 * 1024);
-        let server = RedDBServer::new(runtime.clone());
+        let (_dir, rt) = cold_integrity_ingest_runtime(128 * 1024);
         let body = String::from_utf8(VERIFIED_INGEST.to_vec())
-            .expect("fixture text")
+            .expect("")
             .replace(",\"verify\":\"sha256\"", "");
-        let mut response = Vec::new();
-        server
-            .handle_query_ndjson_input_stream(
-                body.into_bytes(),
-                &crate::server::routing::StreamAuditCtx {
-                    principal: "fixture",
-                    token: None,
-                },
-                None,
-                &mut response,
-            )
-            .expect("HTTP response");
-        let response = String::from_utf8(response).expect("HTTP text");
-        assert!(
-            response.contains("integrity_failed"),
-            "cold persisted default must enable digest verification: {response}"
-        );
-        assert_eq!(
-            runtime
-                .db()
-                .store()
-                .get_collection("cold_ingest")
-                .expect("table")
-                .count(),
-            1,
-            "quarantine preserves the committed physical row"
-        );
-        assert!(runtime
-            .exec("SELECT * FROM cold_ingest")
-            .result
-            .records
-            .is_empty());
+        let resp = run_ndjson_ingest(&RedDBServer::new(rt.clone()), body.as_bytes());
+        assert!(resp.contains("integrity_failed"));
+        assert_eq!(col_count(&rt, "cold_ingest"), 1);
+        assert!(rt.rows("SELECT * FROM cold_ingest").is_empty());
     }
-
-    fn make_server() -> RedDBServer {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
-        RedDBServer::new(rt)
-    }
-
-    fn body_str(resp: &HttpResponse) -> String {
-        String::from_utf8_lossy(&resp.body).to_string()
-    }
-
     #[test]
     fn http_query_unique_rejections_preserve_client_error_and_batch_atomicity() {
         for method in ["HASH", "BTREE"] {
             let server = make_server();
-            for query in [
+            for q in [
                 "CREATE TABLE unique_http (id INTEGER, payload TEXT)".to_string(),
                 format!("CREATE UNIQUE INDEX unique_http_id ON unique_http (id) USING {method}"),
                 "INSERT INTO unique_http (id, payload) VALUES (1, 'original')".to_string(),
             ] {
-                let body = format!(r#"{{"query":"{query}"}}"#);
-                let response = server.handle_query(body.into_bytes());
-                assert_eq!(response.status, 200, "{}", body_str(&response));
+                assert_ok(post_sql(&server, &q));
             }
-
             for body in [
                 r#"{"query":"INSERT INTO unique_http (id,payload) VALUES (1,'duplicate')"}"#,
                 r#"{"query":"INSERT INTO unique_http (id,payload) VALUES ($1,$2)","params":[1,"duplicate"]}"#,
                 r#"{"query":"INSERT INTO unique_http (id,payload) VALUES (2,'new'),(1,'duplicate')"}"#,
                 r#"{"query":"INSERT INTO unique_http (id,payload) VALUES ($1,$2),($3,$4)","params":[2,"new",2,"duplicate"]}"#,
             ] {
-                let response = server.handle_query(body.as_bytes().to_vec());
-                assert_eq!(response.status, 400, "{method}: {}", body_str(&response));
-                assert!(body_str(&response).contains("duplicate key violates unique index"));
-                let rows = server
-                    .runtime
-                    .exec("SELECT id, payload FROM unique_http")
-                    .result
-                    .records;
-                assert_eq!(
-                    rows.len(),
-                    1,
-                    "a rejected batch must not install its prefix"
-                );
+                let r = post_raw(&server, body);
+                assert_eq!(r.status, 400, "{method}: {}", body_str(&r));
+                assert!(body_str(&r).contains("duplicate key violates unique index"));
+                let rows = server.runtime.rows("SELECT id, payload FROM unique_http");
+                assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].get("id"), Some(&Value::Integer(1)));
                 assert_eq!(rows[0].get("payload"), Some(&Value::text("original")));
             }
-
-            let response = server.handle_query(
-                br#"{"query":"INSERT INTO unique_http (id,payload) VALUES (2,'retry')"}"#.to_vec(),
-            );
-            assert_eq!(response.status, 200, "{}", body_str(&response));
+            assert_ok(post_raw(
+                &server,
+                r#"{"query":"INSERT INTO unique_http (id,payload) VALUES (2,'retry')"}"#,
+            ));
         }
     }
-
     #[test]
     fn http_query_prevalidated_unique_rejection_preserves_native_error() {
         use crate::application::ports::RuntimeEntityPort;
-        use crate::application::{CreateRowInput, CreateRowsBatchInput};
-
+        use crate::application::CreateRowsBatchInput;
         let server = make_server();
-        for query in [
+        for q in [
             "CREATE TABLE unique_prevalidated (id INTEGER)",
             "CREATE UNIQUE INDEX unique_prevalidated_id ON unique_prevalidated (id) USING BTREE",
             "INSERT INTO unique_prevalidated (id) VALUES (1)",
         ] {
-            server.runtime.exec(query);
+            server.runtime.exec(q);
         }
-        let error = server
+        let err = server
             .runtime
             .create_rows_batch_prevalidated_with_outputs(CreateRowsBatchInput {
-                collection: "unique_prevalidated".to_string(),
+                collection: "unique_prevalidated".into(),
                 rows: vec![CreateRowInput {
-                    collection: "unique_prevalidated".to_string(),
-                    fields: vec![("id".to_string(), Value::Integer(1))],
+                    collection: "unique_prevalidated".into(),
+                    fields: vec![("id".into(), Value::Integer(1))],
                     ..Default::default()
                 }],
                 suppress_events: false,
             })
             .err()
-            .expect("prevalidated input must still enforce standalone UNIQUE indexes");
-        assert!(matches!(error, crate::RedDBError::Query(_)), "{error}");
-        assert_eq!(map_runtime_error(&error).0, 400);
+            .expect("");
+        assert!(matches!(err, RedDBError::Query(_)));
+        assert_eq!(map_runtime_error(&err).0, 400);
     }
-
     #[test]
     fn http_query_buffers_share_the_budget_until_the_last_transport_owner_drops() {
         assert_http_query_buffer_ownership(1024 * 1024, false);
     }
-
     #[test]
     fn http_query_buffers_compete_with_storage_growth_and_release_it_for_retry() {
         assert_http_query_buffer_ownership(2 * 1024 * 1024, true);
     }
-
     fn assert_http_query_buffer_ownership(budget: u64, check_writes: bool) {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
-                .expect("runtime");
-        runtime.exec("CREATE TABLE response_buffers (payload TEXT)");
+        let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(budget))
+            .expect("");
+        rt.exec("CREATE TABLE response_buffers (payload TEXT)");
         let payload = "x".repeat(64 * 1024);
-        runtime.exec_params(
-            "INSERT INTO response_buffers (payload) VALUES ($1)",
-            &[Value::text(payload.clone())],
-        );
-        let servers = [
-            RedDBServer::new(runtime.clone()),
-            RedDBServer::new(runtime.clone()),
-        ];
-        let request = br#"{"query":"SELECT payload FROM response_buffers"}"#;
-        assert_eq!(servers[0].handle_query(request.to_vec()).status, 200);
-        let mut responses = Vec::new();
-        let mut refused = false;
-        for request_id in 0..32 {
-            let response = servers[request_id % 2].handle_query(request.to_vec());
-            if response.status != 200 {
-                assert_eq!(response.status, 507, "{}", body_str(&response));
-                assert!(body_str(&response).contains("memory_limit_exceeded"));
+        let insert = "INSERT INTO response_buffers (payload) VALUES ($1)";
+        rt.exec_params(insert, &[Value::text(payload.clone())]);
+        let servers = [RedDBServer::new(rt.clone()), RedDBServer::new(rt.clone())];
+        let req = r#"{"query":"SELECT payload FROM response_buffers"}"#;
+        assert_eq!(post_raw(&servers[0], req).status, 200);
+        let (mut resps, mut refused) = (Vec::new(), false);
+        for i in 0..32 {
+            let r = post_raw(&servers[i % 2], req);
+            if r.status != 200 {
+                assert_eq!(r.status, 507, "{}", body_str(&r));
+                assert!(body_str(&r).contains("memory_limit_exceeded"));
                 refused = true;
                 break;
             }
-            responses.push(response);
+            resps.push(r);
         }
-        assert!(
-            refused,
-            "retained responses must compete for the shared runtime budget"
-        );
-        assert!(
-            !responses.is_empty(),
-            "a fitting response must succeed first"
-        );
-        runtime.refresh_memory_accounting();
-        assert!(runtime.memory_accounting().total_used_bytes() <= budget);
-
-        let copies: Vec<_> = responses
-            .iter()
-            .map(|response| response.body.clone())
-            .collect();
-        for (response, copy) in responses.iter().zip(&copies) {
-            assert_eq!(
-                response.body.as_ptr(),
-                copy.as_ptr(),
-                "transport clones share their allocation"
-            );
+        assert!(refused && !resps.is_empty());
+        rt.refresh_memory_accounting();
+        assert!(rt.memory_accounting().total_used_bytes() <= budget);
+        let copies: Vec<_> = resps.iter().map(|r| r.body.clone()).collect();
+        for (r, copy) in resps.iter().zip(&copies) {
+            assert_eq!(r.body.as_ptr(), copy.as_ptr());
         }
-        let outgoing: Vec<_> = responses
+        let outgoing: Vec<_> = resps
             .into_iter()
             .map(super::super::axum_edge::buffered_response_to_axum)
             .collect();
-        assert_eq!(servers[0].handle_query(request.to_vec()).status, 507);
-        let competing_payload = Value::text("y".repeat(256 * 1024));
-        let insert = "INSERT INTO response_buffers (payload) VALUES ($1)";
+        assert_eq!(post_raw(&servers[0], req).status, 507);
+        let competing = Value::text("y".repeat(256 * 1024));
         if check_writes {
-            let refused_write = runtime
-                .execute_query_with_params(insert, std::slice::from_ref(&competing_payload))
+            let err = rt
+                .execute_query_with_params(insert, std::slice::from_ref(&competing))
                 .expect_err("retained responses and writes compete for the same budget");
-            assert!(
-                refused_write.to_string().contains("over budget"),
-                "{refused_write}"
-            );
+            assert!(err.to_string().contains("over budget"));
         }
         drop(copies);
-        assert_eq!(
-            servers[0].handle_query(request.to_vec()).status,
-            507,
-            "queued transport still owns responses"
-        );
-        assert_eq!(
-            servers[1]
-                .handle_query(br#"{"query":"SELECT 1 AS healthy"}"#.to_vec())
-                .status,
-            200
-        );
+        assert_eq!(post_raw(&servers[0], req).status, 507);
+        assert_eq!(post_sql(&servers[1], "SELECT 1 AS healthy").status, 200);
         drop(outgoing);
-
-        let retried = servers[0].handle_query(request.to_vec());
-        assert_eq!(retried.status, 200, "last owner returns headroom");
-        assert!(
-            body_str(&retried).contains(&payload),
-            "response retains the complete value"
-        );
-        assert_eq!(
-            runtime
-                .exec("SELECT COUNT(*) AS n FROM response_buffers")
-                .result
-                .records[0]
-                .get("n"),
-            Some(&Value::Integer(1))
-        );
+        let retried = post_raw(&servers[0], req);
+        assert_eq!(retried.status, 200);
+        assert!(body_str(&retried).contains(&payload));
+        let count_q = "SELECT COUNT(*) AS n FROM response_buffers";
+        assert_eq!(rt.rows(count_q)[0].get("n"), Some(&Value::Integer(1)));
         drop(retried);
         if check_writes {
-            runtime.exec_params(insert, &[competing_payload]);
-            assert_eq!(
-                runtime
-                    .exec("SELECT COUNT(*) AS n FROM response_buffers")
-                    .result
-                    .records[0]
-                    .get("n"),
-                Some(&Value::Integer(2))
-            );
+            rt.exec_params(insert, &[competing]);
+            assert_eq!(rt.rows(count_q)[0].get("n"), Some(&Value::Integer(2)));
         }
     }
-
     #[test]
     fn http_query_params_select_round_trip() {
-        let server = make_server();
-        let ddl = br#"{"query": "CREATE TABLE p (id INTEGER, name TEXT)"}"#;
-        let r = server.handle_query(ddl.to_vec());
-        assert_eq!(r.status, 200, "ddl: {}", body_str(&r));
-
-        for ins in [
-            br#"{"query": "INSERT INTO p (id, name) VALUES (1, 'Alice')"}"# as &[u8],
-            br#"{"query": "INSERT INTO p (id, name) VALUES (2, 'Bob')"}"#,
-        ] {
-            let r = server.handle_query(ins.to_vec());
-            assert_eq!(r.status, 200, "insert: {}", body_str(&r));
-        }
-
-        let sel = br#"{"query": "SELECT id, name FROM p WHERE id = $1 AND name = $2", "params": [1, "Alice"]}"#;
-        let r = server.handle_query(sel.to_vec());
-        assert_eq!(r.status, 200, "select: {}", body_str(&r));
-        let text = body_str(&r);
-        assert!(
-            text.contains("\"Alice\""),
-            "expected Alice in response: {text}"
+        let s = make_server();
+        run_sqls(
+            &s,
+            &[
+                "CREATE TABLE p (id INTEGER, name TEXT)",
+                "INSERT INTO p (id, name) VALUES (1, 'Alice')",
+                "INSERT INTO p (id, name) VALUES (2, 'Bob')",
+            ],
         );
-        assert!(
-            !text.contains("\"Bob\""),
-            "Bob should be filtered out: {text}"
-        );
+        let q = r#"{"query": "SELECT id, name FROM p WHERE id = $1 AND name = $2", "params": [1, "Alice"]}"#;
+        let text = assert_ok(post_raw(&s, q));
+        assert!(text.contains("\"Alice\"") && !text.contains("\"Bob\""));
     }
-
     #[test]
     fn http_query_params_typed_json_values_round_trip() {
-        let server = make_server();
-        let ddl = br#"{"query": "CREATE TABLE value_params (ok BOOLEAN, score FLOAT, payload BLOB, body JSON, seen_at TIMESTAMP, ident UUID)"}"#;
-        let r = server.handle_query(ddl.to_vec());
-        assert_eq!(r.status, 200, "ddl: {}", body_str(&r));
-
-        let insert = br#"{"query": "INSERT INTO value_params (ok, score, payload, body, seen_at, ident) VALUES ($1, $2, $3, $4, $5, $6)", "params": [true, 1.5, {"$bytes":"3q2+7w=="}, {"z":[1,{"a":true}],"a":null}, {"$ts":"1700000000"}, {"$uuid":"00112233-4455-6677-8899-aabbccddeeff"}]}"#;
-        let r = server.handle_query(insert.to_vec());
-        assert_eq!(r.status, 200, "insert: {}", body_str(&r));
-
-        let r = server.handle_query(br#"{"query": "SELECT * FROM value_params"}"#.to_vec());
-        assert_eq!(r.status, 200, "select: {}", body_str(&r));
-        let text = body_str(&r);
-        assert!(text.contains("true"), "bool missing: {text}");
-        assert!(text.contains("1.5"), "float missing: {text}");
-        assert!(text.contains("deadbeef"), "blob missing: {text}");
-        assert!(text.contains("\"a\":null"), "json missing: {text}");
-        assert!(text.contains("1700000000"), "timestamp missing: {text}");
-        assert!(
-            text.contains("00112233445566778899aabbccddeeff"),
-            "uuid missing: {text}"
+        let s = make_server();
+        assert_ok(post_sql(&s, "CREATE TABLE value_params (ok BOOLEAN, score FLOAT, payload BLOB, body JSON, seen_at TIMESTAMP, ident UUID)"));
+        let ins = r#"{"query": "INSERT INTO value_params (ok, score, payload, body, seen_at, ident) VALUES ($1, $2, $3, $4, $5, $6)", "params": [true, 1.5, {"$bytes":"3q2+7w=="}, {"z":[1,{"a":true}],"a":null}, {"$ts":"1700000000"}, {"$uuid":"00112233-4455-6677-8899-aabbccddeeff"}]}"#;
+        assert_ok(post_raw(&s, ins));
+        let text = assert_ok(post_sql(&s, "SELECT * FROM value_params"));
+        assert_has(
+            &text,
+            "true|1.5|deadbeef|\"a\":null|1700000000|00112233445566778899aabbccddeeff",
         );
     }
-
     #[test]
     fn http_query_params_arity_mismatch_returns_400() {
-        let server = make_server();
-        let ddl = br#"{"query": "CREATE TABLE pa (id INTEGER)"}"#;
-        assert_eq!(server.handle_query(ddl.to_vec()).status, 200);
-
-        let body = br#"{"query": "SELECT * FROM pa WHERE id = $1", "params": [1, 2]}"#;
-        let r = server.handle_query(body.to_vec());
+        let s = make_server();
+        assert_ok(post_sql(&s, "CREATE TABLE pa (id INTEGER)"));
+        let r = post_raw(
+            &s,
+            r#"{"query": "SELECT * FROM pa WHERE id = $1", "params": [1, 2]}"#,
+        );
         assert_eq!(r.status, 400, "body: {}", body_str(&r));
         let text = body_str(&r).to_lowercase();
-        assert!(text.contains(r#""code":"invalid_params""#), "got: {text}");
         assert!(
-            text.contains("param") || text.contains("arity"),
-            "got: {text}"
+            text.contains(r#""code":"invalid_params""#)
+                && (text.contains("param") || text.contains("arity"))
         );
     }
-
     #[test]
     fn http_query_params_must_be_array() {
-        let server = make_server();
-        let body = br#"{"query": "SELECT 1", "params": "not-an-array"}"#;
-        let r = server.handle_query(body.to_vec());
+        let r = post_raw(
+            &make_server(),
+            r#"{"query": "SELECT 1", "params": "not-an-array"}"#,
+        );
         assert_eq!(r.status, 400);
-        let text = body_str(&r);
-        assert!(text.contains(r#""code":"INVALID_PARAMS""#), "got: {text}");
-        assert!(text.contains("params"), "got: {text}");
+        assert_has(&body_str(&r), r#""code":"INVALID_PARAMS"|params"#);
     }
-
     #[test]
     fn http_query_malformed_json_returns_json_error_instead_of_sql_parse_error() {
-        let server = make_server();
-        let r = server.handle_query(br#"{"query": "#.to_vec());
-
+        let r = post_raw(&make_server(), r#"{"query": "#);
         assert_eq!(r.status, 400, "{}", body_str(&r));
         let text = body_str(&r);
-        assert!(text.contains("invalid JSON body"), "got: {text}");
         assert!(
-            !text.to_lowercase().contains("unexpected token"),
-            "malformed JSON should not fall through to SQL parsing: {text}"
+            text.contains("invalid JSON body") && !text.to_lowercase().contains("unexpected token")
         );
     }
-
     #[test]
     fn http_query_projected_values_do_not_include_internal_metadata() {
-        let server = make_server();
+        let s = make_server();
+        run_sqls(
+            &s,
+            &[
+                "CREATE TABLE products (id INTEGER, name TEXT, price INTEGER)",
+                "INSERT INTO products (id, name, price) VALUES (1, 'Red Cloud', 99)",
+            ],
+        );
+        let text = assert_ok(post_sql(
+            &s,
+            "SELECT name, price FROM products WHERE id = 1",
+        ));
+        let json: JsonValue = crate::json::from_str(&text).expect("");
+        let cols = json["result"]["columns"].as_array().expect("");
+        assert_eq!(cols, &vec![crate::json!("name"), crate::json!("price")]);
+        let vals = json["result"]["records"].as_array().expect("")[0]["values"]
+            .as_object()
+            .expect("");
         assert_eq!(
-            server
-                .handle_query(
-                    br#"{"query": "CREATE TABLE products (id INTEGER, name TEXT, price INTEGER)"}"#
-                        .to_vec()
-                )
-                .status,
-            200
+            vals.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["name", "price"]
         );
-        assert_eq!(
-            server
-                .handle_query(br#"{"query": "INSERT INTO products (id, name, price) VALUES (1, 'Red Cloud', 99)"}"#.to_vec())
-                .status,
-            200
-        );
-
-        let r = server.handle_query(
-            br#"{"query": "SELECT name, price FROM products WHERE id = 1"}"#.to_vec(),
-        );
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        let json: crate::json::Value = crate::json::from_str(&body_str(&r)).expect("query json");
-        let columns = json
-            .get("result")
-            .and_then(|value| value.get("columns"))
-            .and_then(crate::json::Value::as_array)
-            .expect("columns");
-        assert_eq!(columns, &vec![crate::json!("name"), crate::json!("price")]);
-        let values = json
-            .get("result")
-            .and_then(|value| value.get("records"))
-            .and_then(crate::json::Value::as_array)
-            .and_then(|records| records.first())
-            .and_then(|record| record.get("values"))
-            .and_then(crate::json::Value::as_object)
-            .expect("record values");
-        let keys: Vec<&str> = values.keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["name", "price"], "values: {values:?}");
         assert!(
-            !values.contains_key("rid")
-                && !values.contains_key("collection")
-                && !values.contains_key("kind"),
-            "internal metadata leaked into values: {values:?}"
+            !vals.contains_key("rid")
+                && !vals.contains_key("collection")
+                && !vals.contains_key("kind")
         );
     }
-
     #[test]
     fn http_query_no_params_keeps_legacy_path() {
-        let server = make_server();
-        let ddl = br#"{"query": "CREATE TABLE legacy (id INTEGER)"}"#;
-        assert_eq!(server.handle_query(ddl.to_vec()).status, 200);
-        let r = server.handle_query(br#"{"query": "SELECT * FROM legacy"}"#.to_vec());
-        assert_eq!(r.status, 200, "{}", body_str(&r));
+        run_sqls(
+            &make_server(),
+            &["CREATE TABLE legacy (id INTEGER)", "SELECT * FROM legacy"],
+        );
     }
-
     #[test]
     fn http_query_ask_prompt_token_guard_returns_413_with_limit_name() {
-        let server = make_server();
-        server.runtime.exec("SET CONFIG ask.max_prompt_tokens = 1");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 413, "{}", body_str(&r));
-        let text = body_str(&r);
-        assert!(
-            text.contains("max_prompt_tokens"),
-            "missing limit name: {text}"
+        assert_ask_guard(
+            &make_server(),
+            "max_prompt_tokens = 1",
+            413,
+            "max_prompt_tokens",
         );
     }
-
     #[test]
     fn http_query_ask_provider_timeout_guard_returns_504_with_limit_name() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SlowOpenAiStub::start(Duration::from_millis(25));
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        server.runtime.exec("SET CONFIG ask.timeout_ms = 1");
-        server
-            .runtime
-            .exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
-        std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 504, "{}", body_str(&r));
-        let text = body_str(&r);
-        assert!(text.contains("timeout_ms"), "missing limit name: {text}");
+        let env = AskTestEnv::openai_raw(MockHttpStub::slow(Duration::from_millis(25), 3));
+        assert_ask_guard(&env.server, "timeout_ms = 1", 504, "timeout_ms");
     }
-
     #[test]
     fn http_query_ask_completion_token_guard_returns_413_with_limit_name() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SlowOpenAiStub::start_with_completion(Duration::ZERO, 3);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        server
-            .runtime
-            .exec("SET CONFIG ask.max_completion_tokens = 1");
-        server
-            .runtime
-            .exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
-        std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 413, "{}", body_str(&r));
-        let text = body_str(&r);
-        assert!(
-            text.contains("max_completion_tokens"),
-            "missing limit name: {text}"
+        let env = AskTestEnv::openai_raw(MockHttpStub::slow(Duration::ZERO, 3));
+        assert_ask_guard(
+            &env.server,
+            "max_completion_tokens = 1",
+            413,
+            "max_completion_tokens",
         );
     }
-
     #[test]
     fn http_query_ask_daily_cost_guard_returns_413_with_limit_name() {
-        let server = make_server();
-        server.runtime.exec("SET CONFIG ask.daily_cost_cap_usd = 0");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 413, "{}", body_str(&r));
-        let text = body_str(&r);
-        assert!(
-            text.contains("daily_cost_cap_usd"),
-            "missing limit name: {text}"
+        assert_ask_guard(
+            &make_server(),
+            "daily_cost_cap_usd = 0",
+            413,
+            "daily_cost_cap_usd",
         );
     }
-
     #[test]
     fn http_ai_ask_queries_only_users_in_the_callers_tenant() {
-        use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-        use crate::runtime::mvcc::{
-            clear_current_auth_identity, clear_current_tenant, set_current_auth_principal,
-            set_current_tenant,
-        };
-
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec![
-            r#"{"intent":"factual","query":"SELECT username, tenant_id FROM red.users"}"#,
-            "Alice pertence ao tenant acme [^1]",
-        ]);
-        let _provider = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
-        let _url = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _key = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
-        let server = make_server();
-        let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
-        for (tenant, user) in [("acme", "alice"), ("other", "hidden_user")] {
-            auth.create_user_in_tenant(Some(tenant), user, "test-password", Role::Read)
-                .expect("tenant user");
+        use crate::auth::{AuthConfig, AuthStore, Role};
+        let stub = MockHttpStub::sequence(
+            &[
+                r#"{"intent":"factual","query":"SELECT username, tenant_id FROM red.users"}"#,
+                "Alice pertence ao tenant acme [^1]",
+            ],
+            None,
+        );
+        let (server, _bag) = env_server(
+            &[
+                ("REDDB_AI_PROVIDER", Some("openai".into())),
+                (
+                    "REDDB_OPENAI_API_BASE",
+                    Some(format!("http://{}", stub.addr())),
+                ),
+                ("REDDB_OPENAI_API_KEY", Some("sk-test-mock".into())),
+            ],
+            None,
+            false,
+        );
+        let auth = Arc::new(AuthStore::new(AuthConfig::default()));
+        for (t, u) in [("acme", "alice"), ("other", "hidden_user")] {
+            auth.create_user_in_tenant(Some(t), u, "test-password", Role::Read)
+                .expect("");
         }
         server.runtime.set_auth_store(auth);
-        set_current_tenant("acme".to_string());
-        set_current_auth_principal(UserId::scoped("acme", "alice"), Role::Read);
-        let response = server.handle_ai_ask(
-            br#"{"question":"Quem sao os usuarios do meu tenant?","thread":"new"}"#.to_vec(),
-        );
-        clear_current_auth_identity();
-        clear_current_tenant();
-
-        let body = body_str(&response);
-        assert_eq!(response.status, 200, "{body}");
-        let row: crate::json::Value = crate::json::from_str(&body).expect("ASK response");
+        fn as_user<R>(t: &str, u: &str, f: impl FnOnce() -> R) -> R {
+            use crate::auth::{Role, UserId};
+            use crate::runtime::mvcc::{
+                clear_current_auth_identity, clear_current_tenant, set_current_auth_principal,
+                set_current_tenant,
+            };
+            set_current_tenant(t.into());
+            set_current_auth_principal(UserId::scoped(t, u), Role::Read);
+            let out = f();
+            clear_current_auth_identity();
+            clear_current_tenant();
+            out
+        }
+        let resp = as_user("acme", "alice", || {
+            server.handle_ai_ask(
+                br#"{"question":"Quem sao os usuarios do meu tenant?","thread":"new"}"#.to_vec(),
+            )
+        });
+        let body = assert_ok(resp);
+        let row: JsonValue = crate::json::from_str(&body).expect("");
         assert_eq!(
             row["final_query"].as_str(),
             Some("SELECT username, tenant_id FROM red.users")
         );
         assert!(row["sources"].as_object().is_some());
-        let rows = row["sources_flat"].as_array().expect("grounding rows");
+        let rows = row["sources_flat"].as_array().expect("");
         assert_eq!(rows.len(), 1);
-        let content = rows[0]["content"].as_str().expect("text for RedUI");
-        let evidence: crate::json::Value = crate::json::from_str(content).expect("cited row");
-        assert_eq!(evidence["username"].as_str(), Some("alice"));
-        let citations = row["citations"].as_array().expect("citations");
-        assert_eq!(rows[0]["urn"], citations[0]["urn"]);
-        assert!(rows[0].get("payload").is_none());
-        assert!(!body.contains("hidden_user"));
-        let token = row["continuation"]
-            .as_str()
-            .expect("server-issued continuation");
-        for (tenant, user) in [("acme", "bob"), ("other", "alice")] {
-            set_current_tenant(tenant.into());
-            set_current_auth_principal(UserId::scoped(tenant, user), Role::Read);
-            let sql = format!("ASK 'e a segunda?' THREAD '{token}'");
-            let denied = server.runtime.exec_err(&sql);
-            clear_current_auth_identity();
-            clear_current_tenant();
-            assert!(denied.to_string().contains("conversation unavailable"));
+        let ev: JsonValue =
+            crate::json::from_str(rows[0]["content"].as_str().expect("")).expect("");
+        assert_eq!(ev["username"].as_str(), Some("alice"));
+        assert_eq!(
+            rows[0]["urn"],
+            row["citations"].as_array().expect("")[0]["urn"]
+        );
+        assert!(rows[0].get("payload").is_none() && !body.contains("hidden_user"));
+        let tok = row["continuation"].as_str().expect("");
+        for (t, u) in [("acme", "bob"), ("other", "alice")] {
+            as_user(t, u, || {
+                let err = server
+                    .runtime
+                    .exec_err(&format!("ASK 'e a segunda?' THREAD '{tok}'"));
+                assert!(err.to_string().contains("conversation unavailable"));
+            });
         }
-        assert_eq!(stub.request_count(), 2);
+        assert_eq!(stub.count(), 2);
     }
-
     #[test]
     fn http_query_ask_writes_five_audit_rows_with_fields() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec![
+        let env = AskTestEnv::seq(&[
             "answer one",
             "answer two",
             "answer three",
             "answer four",
             "answer five",
         ]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        assert!(server
-            .runtime
-            .db()
-            .store()
-            .get_collection("red.ask.audit")
-            .is_none());
-
+        assert!(!has_col(&env.server.runtime, "red.ask.audit"));
         for _ in 0..5 {
-            let response =
-                server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-            assert_eq!(response.status, 200, "{}", body_str(&response));
+            env.ask_ok("ASK 'why did login fail?'");
         }
-
-        assert_eq!(stub.request_count(), 5);
-        let rows = ask_audit_rows(&server);
+        assert_eq!(env.count(), 5);
+        let rows = env.audit_rows();
         assert_eq!(rows.len(), 5);
         let row = &rows[0];
-        for key in [
-            "ts",
-            "tenant",
-            "user",
-            "role",
-            "question",
-            "sources_urns",
-            "provider",
-            "model",
-            "prompt_tokens",
-            "completion_tokens",
-            "cost_usd",
-            "answer_hash",
-            "citations",
-            "cache_hit",
-            "mode",
-            "temperature",
-            "seed",
-            "validation_ok",
-            "retry_count",
-            "errors",
-        ] {
-            assert!(row.contains_key(key), "audit row missing `{key}`: {row:?}");
+        let keys = "ts tenant user role question sources_urns provider model prompt_tokens \
+                    completion_tokens cost_usd answer_hash citations cache_hit mode temperature \
+                    seed validation_ok retry_count errors";
+        for k in keys.split_whitespace() {
+            assert!(row.contains_key(k));
         }
-        assert!(
-            !row.contains_key("answer"),
-            "answer should be redacted by default"
-        );
-        assert_eq!(row["question"], crate::json!("why did login fail?"));
-        assert_eq!(row["provider"], crate::json!("openai"));
-        assert_eq!(row["model"], crate::json!("gpt-4.1-mini"));
-        assert_eq!(row["prompt_tokens"], crate::json::Value::Integer(12));
-        assert_eq!(row["completion_tokens"], crate::json::Value::Integer(3));
-        assert_eq!(row["cache_hit"], crate::json!(false));
-        assert_eq!(row["mode"], crate::json!("strict"));
-        assert_eq!(row["validation_ok"], crate::json!(true));
-        assert_eq!(row["retry_count"], crate::json::Value::Integer(0));
+        assert!(!row.contains_key("answer"));
+        for (k, v) in [
+            ("question", crate::json!("why did login fail?")),
+            ("provider", crate::json!("openai")),
+            ("model", crate::json!("gpt-4.1-mini")),
+            ("prompt_tokens", JsonValue::Integer(12)),
+            ("completion_tokens", JsonValue::Integer(3)),
+            ("cache_hit", crate::json!(false)),
+            ("mode", crate::json!("strict")),
+            ("validation_ok", crate::json!(true)),
+            ("retry_count", JsonValue::Integer(0)),
+        ] {
+            assert_eq!(row[k], v);
+        }
     }
-
     #[test]
     fn http_query_ask_audit_include_answer_toggle_changes_shape() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["redacted answer", "visible answer"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let response = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-        assert_eq!(response.status, 200, "{}", body_str(&response));
-        let rows = ask_audit_rows(&server);
+        let env = AskTestEnv::seq(&["redacted answer", "visible answer"]);
+        env.ask_ok("ASK 'why did login fail?'");
+        let rows = env.audit_rows();
         assert_eq!(rows.len(), 1);
-        assert!(!rows[0].contains_key("answer"), "{:?}", rows[0]);
-        assert!(rows[0].contains_key("answer_hash"), "{:?}", rows[0]);
-
-        server
-            .runtime
-            .exec("SET CONFIG ask.audit.include_answer = true");
-        let response = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-        assert_eq!(response.status, 200, "{}", body_str(&response));
-        let rows = ask_audit_rows(&server);
+        assert!(!rows[0].contains_key("answer") && rows[0].contains_key("answer_hash"));
+        env.exec("SET CONFIG ask.audit.include_answer = true");
+        env.ask_ok("ASK 'why did login fail?'");
+        let rows = env.audit_rows();
         assert_eq!(rows.len(), 2);
         let row = rows
             .iter()
-            .find(|row| row.get("answer") == Some(&crate::json!("visible answer")))
-            .expect("visible answer audit row");
-        assert_eq!(
-            row["answer_hash"],
-            crate::json!(crate::runtime::ai::audit_record_builder::answer_hash(
-                "visible answer"
-            ))
-        );
+            .find(|r| r.get("answer") == Some(&crate::json!("visible answer")))
+            .expect("");
+        let hash = crate::runtime::ai::audit_record_builder::answer_hash("visible answer");
+        assert_eq!(row["answer_hash"], crate::json!(hash));
     }
-
     #[test]
     fn http_query_ask_cache_ttl_hits_and_writes_cache_hit_audit() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["cached answer"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let first = server
-            .handle_query(br#"{"query": "ASK 'why did login fail?' CACHE TTL '5m'"}"#.to_vec());
-        assert_eq!(first.status, 200, "{}", body_str(&first));
-        let second = server
-            .handle_query(br#"{"query": "ASK 'why did login fail?' CACHE TTL '5m'"}"#.to_vec());
-        assert_eq!(second.status, 200, "{}", body_str(&second));
-
-        assert_eq!(stub.request_count(), 1);
-        let text = body_str(&second);
-        assert!(text.contains(r#""cache_hit":true"#), "{text}");
-        assert!(text.contains(r#""prompt_tokens":0"#), "{text}");
-        assert!(text.contains(r#""completion_tokens":0"#), "{text}");
-        assert!(text.contains(r#""cost_usd":0"#), "{text}");
-
-        let rows = ask_audit_rows(&server);
+        let env = AskTestEnv::seq(&["cached answer"]);
+        let sql = "ASK 'why did login fail?' CACHE TTL '5m'";
+        env.ask_ok(sql);
+        let text = env.ask_ok(sql);
+        assert_eq!(env.count(), 1);
+        assert_has(
+            &text,
+            r#""cache_hit":true|"prompt_tokens":0|"completion_tokens":0|"cost_usd":0"#,
+        );
+        let rows = env.audit_rows();
         assert_eq!(rows.len(), 2);
         let hits = rows
             .iter()
-            .filter(|row| row.get("cache_hit") == Some(&crate::json!(true)))
+            .filter(|r| r.get("cache_hit") == Some(&crate::json!(true)))
             .count();
         assert_eq!(hits, 1);
     }
-
     #[test]
     fn http_query_ask_cache_default_enabled_and_nocache_bypasses() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["default cached", "nocache fresh"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        server.runtime.exec("SET CONFIG ask.cache.enabled = true");
-        server
-            .runtime
-            .exec("SET CONFIG ask.cache.default_ttl = '5m'");
-
-        let first = server.handle_query(br#"{"query": "ASK 'cache by default?'"}"#.to_vec());
-        assert_eq!(first.status, 200, "{}", body_str(&first));
-        let second = server.handle_query(br#"{"query": "ASK 'cache by default?'"}"#.to_vec());
-        assert_eq!(second.status, 200, "{}", body_str(&second));
-        assert_eq!(stub.request_count(), 1);
-        assert!(body_str(&second).contains(r#""cache_hit":true"#));
-
-        let bypass =
-            server.handle_query(br#"{"query": "ASK 'cache by default?' NOCACHE"}"#.to_vec());
-        assert_eq!(bypass.status, 200, "{}", body_str(&bypass));
-        assert_eq!(stub.request_count(), 2);
-        let text = body_str(&bypass);
-        assert!(text.contains("nocache fresh"), "{text}");
-        assert!(text.contains(r#""cache_hit":false"#), "{text}");
+        let env = AskTestEnv::seq(&["default cached", "nocache fresh"]);
+        env.exec("SET CONFIG ask.cache.enabled = true");
+        env.exec("SET CONFIG ask.cache.default_ttl = '5m'");
+        env.ask_ok("ASK 'cache by default?'");
+        let second = env.ask_ok("ASK 'cache by default?'");
+        assert_eq!(env.count(), 1);
+        assert!(second.contains(r#""cache_hit":true"#));
+        let text = env.ask_ok("ASK 'cache by default?' NOCACHE");
+        assert_eq!(env.count(), 2);
+        assert_has(&text, r#"nocache fresh|"cache_hit":false"#);
     }
-
     #[test]
     fn http_query_ask_cache_invalidates_on_source_mutation() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["before mutation", "after mutation"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        server
-            .runtime
-            .exec("CREATE TABLE incidents (id INTEGER, notes TEXT)");
-        server
-            .runtime
-            .exec("INSERT INTO incidents (id, notes) VALUES (1, 'login failed FDD-1')");
-
-        let query =
-            br#"{"query": "ASK 'login failed FDD-1' STRICT OFF CACHE TTL '5m' LIMIT 1 MIN_SCORE 0"}"#;
-        let first = server.handle_query(query.to_vec());
-        assert_eq!(first.status, 200, "{}", body_str(&first));
-        let second = server.handle_query(query.to_vec());
-        assert_eq!(second.status, 200, "{}", body_str(&second));
-        assert_eq!(stub.request_count(), 1);
-        assert!(body_str(&second).contains(r#""cache_hit":true"#));
-
-        server
-            .runtime
-            .exec("INSERT INTO incidents (id, notes) VALUES (2, 'login failed FDD-2')");
-        let third = server.handle_query(query.to_vec());
-        assert_eq!(third.status, 200, "{}", body_str(&third));
-        assert_eq!(stub.request_count(), 2);
-        let text = body_str(&third);
-        assert!(text.contains("after mutation"), "{text}");
-        assert!(text.contains(r#""cache_hit":false"#), "{text}");
+        let env = AskTestEnv::seq(&["before mutation", "after mutation"]);
+        env.exec("CREATE TABLE incidents (id INTEGER, notes TEXT)");
+        env.exec("INSERT INTO incidents (id, notes) VALUES (1, 'login failed FDD-1')");
+        let sql = "ASK 'login failed FDD-1' STRICT OFF CACHE TTL '5m' LIMIT 1 MIN_SCORE 0";
+        env.ask_ok(sql);
+        let second = env.ask_ok(sql);
+        assert_eq!(env.count(), 1);
+        assert!(second.contains(r#""cache_hit":true"#));
+        env.exec("INSERT INTO incidents (id, notes) VALUES (2, 'login failed FDD-2')");
+        let third = env.ask_ok(sql);
+        assert_eq!(env.count(), 2);
+        assert_has(&third, r#"after mutation|"cache_hit":false"#);
     }
-
     #[test]
     fn http_query_ask_retries_once_when_strict_citation_is_invalid() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["first invalid [^1]", "retry ok"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(stub.request_count(), 2);
-        let text = body_str(&r);
-        assert!(text.contains("retry ok"), "{text}");
+        let env = AskTestEnv::seq(&["first invalid [^1]", "retry ok"]);
+        let text = env.ask_ok("ASK 'why did login fail?'");
+        assert_eq!(env.count(), 2);
+        assert!(text.contains("retry ok"));
     }
-
     #[test]
     fn http_query_ask_retry_exhaustion_returns_422_validation_errors() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["first invalid [^1]", "still invalid [^1]"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
+        let env = AskTestEnv::seq(&["first invalid [^1]", "still invalid [^1]"]);
+        let r = env.ask("ASK 'why did login fail?'");
         assert_eq!(r.status, 422, "{}", body_str(&r));
-        assert_eq!(stub.request_count(), 2);
-        let text = body_str(&r);
-        assert!(text.contains(r#""validation""#), "{text}");
-        assert!(text.contains(r#""ok":false"#), "{text}");
-        assert!(text.contains(r#""errors""#), "{text}");
-        assert!(text.contains("out_of_range"), "{text}");
+        assert_eq!(env.count(), 2);
+        assert_has(
+            &body_str(&r),
+            r#""validation"|"ok":false|"errors"|out_of_range"#,
+        );
     }
-
     #[test]
     fn http_query_ask_strict_off_surfaces_warning_without_retry() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["lenient invalid [^1]"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let r =
-            server.handle_query(br#"{"query": "ASK 'why did login fail?' STRICT OFF"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(stub.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("lenient invalid"), "{text}");
-        assert!(text.contains(r#""warnings""#), "{text}");
-        assert!(text.contains("out_of_range"), "{text}");
+        let env = AskTestEnv::seq(&["lenient invalid [^1]"]);
+        let text = env.ask_ok("ASK 'why did login fail?' STRICT OFF");
+        assert_eq!(env.count(), 1);
+        assert_has(&text, r#"lenient invalid|"warnings"|out_of_range"#);
     }
-
     #[test]
     fn http_query_ask_strict_falls_back_for_non_citing_provider() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["ollama invalid [^1]"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OLLAMA_API_BASE", &format!("http://{}", stub.addr()));
-
-        let server = make_server();
-        server.runtime.exec("SET CONFIG ai.ask.planner = false");
-        server
-            .runtime
-            .exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
-
-        let r =
-            server.handle_query(br#"{"query": "ASK 'why did login fail?' USING ollama"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(stub.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("ollama invalid"), "{text}");
-        assert!(text.contains(r#""mode":"lenient""#), "{text}");
-        assert!(text.contains("mode_fallback"), "{text}");
-        assert!(text.contains("out_of_range"), "{text}");
+        let stub = MockHttpStub::sequence(&["ollama invalid [^1]"], None);
+        let url = format!("http://{}", stub.addr());
+        let (server, _bag) = env_server(&[("REDDB_OLLAMA_API_BASE", Some(url))], Some(false), true);
+        let text = assert_ok(post_sql(&server, "ASK 'why did login fail?' USING ollama"));
+        assert_eq!(stub.count(), 1);
+        assert_has(
+            &text,
+            r#"ollama invalid|"mode":"lenient"|mode_fallback|out_of_range"#,
+        );
     }
-
     #[test]
     fn http_query_ask_capability_setting_can_downgrade_provider() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["override invalid [^1]"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        server
-            .runtime
-            .exec("SET CONFIG ask.providers.capabilities.openai.supports_citations = false");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(stub.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("override invalid"), "{text}");
-        assert!(text.contains(r#""mode":"lenient""#), "{text}");
-        assert!(text.contains("mode_fallback"), "{text}");
+        let env = AskTestEnv::seq(&["override invalid [^1]"]);
+        env.exec("SET CONFIG ask.providers.capabilities.openai.supports_citations = false");
+        let text = env.ask_ok("ASK 'why did login fail?'");
+        assert_eq!(env.count(), 1);
+        assert_has(&text, r#"override invalid|"mode":"lenient"|mode_fallback"#);
     }
-
     #[test]
     fn http_query_ask_using_provider_list_fails_over_to_second_provider() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let groq = StatusOpenAiStub::start(502, "groq unavailable", None);
-        let openai = StatusOpenAiStub::start(200, "", Some("openai answered"));
-        let _groq_api_base =
-            EnvVarGuard::set("REDDB_GROQ_API_BASE", &format!("http://{}", groq.addr()));
-        let _openai_api_base = EnvVarGuard::set(
-            "REDDB_OPENAI_API_BASE",
-            &format!("http://{}", openai.addr()),
+        let env = FailoverEnv::new(
+            MockHttpStub::status(502, "groq unavailable", None),
+            MockHttpStub::status(200, "", Some("openai answered")),
         );
-        let _groq_api_key = EnvVarGuard::unset("REDDB_GROQ_API_KEY");
-        let _openai_api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
-
-        let r = server.handle_query(
-            br#"{"query": "ASK 'why did login fail?' USING 'groq,openai' TEMPERATURE 0.7 SEED 42"}"#.to_vec(),
-        );
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(groq.request_count(), 1);
-        assert_eq!(openai.request_count(), 1);
-        for body in [groq.request_body(0), openai.request_body(0)] {
-            let payload = body.split("\r\n\r\n").nth(1).expect("request payload");
-            let parsed: crate::json::Value =
-                crate::json::from_str(payload).expect("request payload json");
-            let temperature = parsed
-                .get("temperature")
-                .and_then(crate::json::Value::as_f64)
-                .expect("temperature");
-            assert!((temperature - 0.7).abs() < 0.000_001, "{body}");
-            assert_eq!(
-                parsed.get("seed").and_then(crate::json::Value::as_u64),
-                Some(42)
-            );
+        let text = assert_ok(post_sql(
+            &env.server,
+            "ASK 'why did login fail?' USING 'groq,openai' TEMPERATURE 0.7 SEED 42",
+        ));
+        assert_eq!((env.groq.count(), env.openai.count()), (1, 1));
+        for body in [env.groq.request_body(0), env.openai.request_body(0)] {
+            let p: JsonValue =
+                crate::json::from_str(body.split("\r\n\r\n").nth(1).expect("")).expect("");
+            assert!((p["temperature"].as_f64().expect("") - 0.7).abs() < 0.000_001);
+            assert_eq!(p["seed"].as_u64(), Some(42));
         }
-        let text = body_str(&r);
-        assert!(text.contains("openai answered"), "{text}");
-        assert!(text.contains(r#""provider":"openai""#), "{text}");
-        let rows = ask_audit_rows(&server);
+        assert_has(&text, r#"openai answered|"provider":"openai""#);
+        let rows = ask_audit_rows(&env.server);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["provider"], crate::json!("openai"));
-        let audit_temperature = rows[0]["temperature"].as_f64().expect("audit temperature");
-        assert!((audit_temperature - 0.7).abs() < 0.000_001);
-        assert_eq!(rows[0]["seed"], crate::json::Value::Integer(42));
+        assert!((rows[0]["temperature"].as_f64().expect("") - 0.7).abs() < 0.000_001);
+        assert_eq!(rows[0]["seed"], JsonValue::Integer(42));
     }
-
     #[test]
     fn http_query_ask_global_provider_fallback_is_used_when_query_has_no_using() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let groq = StatusOpenAiStub::start(502, "groq unavailable", None);
-        let openai = StatusOpenAiStub::start(200, "", Some("global fallback answered"));
-        let _groq_api_base =
-            EnvVarGuard::set("REDDB_GROQ_API_BASE", &format!("http://{}", groq.addr()));
-        let _openai_api_base = EnvVarGuard::set(
-            "REDDB_OPENAI_API_BASE",
-            &format!("http://{}", openai.addr()),
+        let env = FailoverEnv::new(
+            MockHttpStub::status(502, "groq unavailable", None),
+            MockHttpStub::status(200, "", Some("global fallback answered")),
         );
-        let _groq_api_key = EnvVarGuard::unset("REDDB_GROQ_API_KEY");
-        let _openai_api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
-        server
+        env.server
             .runtime
             .exec("SET CONFIG ask.providers.fallback = 'groq,openai'");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?'"}"#.to_vec());
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(groq.request_count(), 1);
-        assert_eq!(openai.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("global fallback answered"), "{text}");
-        assert!(text.contains(r#""provider":"openai""#), "{text}");
+        let text = assert_ok(post_sql(&env.server, "ASK 'why did login fail?'"));
+        assert_eq!((env.groq.count(), env.openai.count()), (1, 1));
+        assert_has(&text, r#"global fallback answered|"provider":"openai""#);
     }
-
     #[test]
     fn http_query_ask_all_retryable_providers_failed_returns_503_with_attempts() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let groq = StatusOpenAiStub::start(502, "groq unavailable", None);
-        let openai = StatusOpenAiStub::start(503, "openai unavailable", None);
-        let _groq_api_base =
-            EnvVarGuard::set("REDDB_GROQ_API_BASE", &format!("http://{}", groq.addr()));
-        let _openai_api_base = EnvVarGuard::set(
-            "REDDB_OPENAI_API_BASE",
-            &format!("http://{}", openai.addr()),
+        let env = FailoverEnv::new(
+            MockHttpStub::status(502, "groq unavailable", None),
+            MockHttpStub::status(503, "openai unavailable", None),
         );
-        let _groq_api_key = EnvVarGuard::unset("REDDB_GROQ_API_KEY");
-        let _openai_api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        std::env::set_var("REDDB_GROQ_API_KEY", "sk-groq");
-
-        let r = server.handle_query(
-            br#"{"query": "ASK 'why did login fail?' USING 'groq,openai'"}"#.to_vec(),
-        );
-
+        let r = post_sql(&env.server, "ASK 'why did login fail?' USING 'groq,openai'");
         assert_eq!(r.status, 503, "{}", body_str(&r));
-        assert_eq!(groq.request_count(), 1);
-        assert_eq!(openai.request_count(), 1);
-        let text = body_str(&r);
-        assert!(text.contains("ask_provider_failover_exhausted"), "{text}");
-        assert!(text.contains("groq"), "{text}");
-        assert!(text.contains("openai"), "{text}");
-        assert!(text.contains("502"), "{text}");
-        assert!(text.contains("503"), "{text}");
+        assert_eq!((env.groq.count(), env.openai.count()), (1, 1));
+        assert_has(
+            &body_str(&r),
+            "ask_provider_failover_exhausted|groq|openai|502|503",
+        );
     }
-
     #[test]
     fn http_ask_progress_precedes_result_and_budget_blocks_provider() {
-        use std::io::{BufRead, BufReader, Read};
-        let _guard = ASK_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use std::io::{BufRead, BufReader};
         let (release, gate) = std::sync::mpsc::channel();
-        let stub = SequenceOpenAiStub::with_second_call_gate(
-            vec![
+        let env = AskTestEnv::openai(MockHttpStub::sequence(
+            &[
                 r#"{"intent":"factual","query":null,"tool":{"name":"reddb_catalog","arguments":{}},"rationale":"inspect"}"#,
                 r#"{"intent":"how_to","answer":"Read the catalog.","suggestion":[{"rql":"SHOW COLLECTIONS","rationale":"size"}],"rationale":"guide"}"#,
             ],
             Some(gate),
-        );
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-        let server = make_server().with_handler_timeout(Duration::from_millis(150));
-        configure_ask_stub_runtime(&server);
+        ));
+        let server = env
+            .server
+            .clone()
+            .with_handler_timeout(Duration::from_millis(150));
         server.runtime.exec("SET CONFIG ai.ask.planner = true");
         let post = |path: &str, body: &str, pause: bool| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             thread::scope(|scope| {
                 let edge = scope.spawn(|| server.serve_one_on(listener));
-                let mut response = ureq::post(format!("http://{addr}{path}"))
+                let mut resp = ureq::post(format!("http://{addr}{path}"))
                     .config()
                     .timeout_global(Some(Duration::from_secs(15)))
                     .build()
@@ -3887,12 +3090,12 @@ mod tests {
                     .header("accept", "text/event-stream")
                     .send(body)
                     .unwrap();
-                assert_eq!(response.headers()["content-type"], "text/event-stream");
-                let mut reader = BufReader::new(response.body_mut().as_reader());
+                assert_eq!(resp.headers()["content-type"], "text/event-stream");
+                let mut reader = BufReader::new(resp.body_mut().as_reader());
                 let mut events = String::new();
                 if pause {
                     while !events.contains("data: reddb_catalog") {
-                        assert_ne!(reader.read_line(&mut events).unwrap(), 0, "{events}");
+                        assert_ne!(reader.read_line(&mut events).unwrap(), 0);
                     }
                     assert!(!events.contains("event: result"));
                     thread::sleep(Duration::from_millis(250));
@@ -3908,1052 +3111,282 @@ mod tests {
             r#"{"question":"Which collections hold the most rows?","thread":"new","provider":"openai","effort":"xxhigh","budget_usd":"1.000001"}"#,
             true,
         );
-        assert!(events.contains("event: stage\ndata: planning"), "{events}");
-        assert!(
-            events.contains("event: tool\ndata: reddb_catalog"),
-            "{events}"
+        assert_has(
+            &events,
+            "event: stage\ndata: planning|event: tool\ndata: reddb_catalog",
         );
-        let answer = events
-            .split_once("event: result\ndata: ")
-            .expect("final answer")
-            .1;
-        let result = crate::json::from_str::<crate::json::Value>(answer.trim()).unwrap();
-        assert!(result
-            .get("continuation")
-            .and_then(|v| v.as_str())
-            .is_some());
-        assert_eq!(
-            result.get("budget_usd").and_then(|v| v.as_f64()),
-            Some(1.000001)
-        );
-        assert!(
-            result
-                .get("budget_used_usd")
-                .and_then(|v| v.as_f64())
-                .unwrap()
-                > 0.0
-        );
-        let before = stub.request_count();
+        let ans = events.split_once("event: result\ndata: ").expect("").1;
+        let res = crate::json::from_str::<JsonValue>(ans.trim()).unwrap();
+        assert!(res["continuation"].as_str().is_some());
+        assert_eq!(res["budget_usd"].as_f64(), Some(1.000001));
+        assert!(res["budget_used_usd"].as_f64().unwrap() > 0.0);
+        let before = env.count();
         let events = post(
             "/v1/ai/ask",
             r#"{"question":"another","thread":"new","provider":"openai","budget_usd":"0"}"#,
             false,
         );
-        assert!(events.contains("event: error"), "{events}");
-        assert!(!events.contains("event: result"));
-        assert_eq!(stub.request_count(), before);
+        assert!(events.contains("event: error") && !events.contains("event: result"));
+        assert_eq!(env.count(), before);
         let mut metrics = String::new();
         server
             .http_metrics()
             .render(&mut metrics, server.http_limiter());
         assert!(metrics.contains(r#"reddb_http_ask_stream_errors_total{transport="http"} 1"#));
-        let requests = server.http_request_metrics().snapshot();
-        assert_eq!(requests.len(), 1, "{requests:?}");
-        assert_eq!(requests[0].1, 2, "{requests:?}");
+        let reqs = server.http_request_metrics().snapshot();
+        assert_eq!((reqs.len(), reqs[0].1), (1, 2));
     }
-
     #[test]
     fn http_query_ask_how_to_returns_statements_and_runs_none() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec![
+        let env = AskTestEnv::seq(&[
             r#"{"intent":"how_to","answer":"Create a queue.","suggestion":[{"rql":"CREATE QUEUE jobs;","rationale":"the queue"},{"rql":"not a statement","rationale":"dropped"}],"rationale":"guide"}"#,
             r#"{"intent":"how_to","answer":"","suggestion":[],"rationale":"guide"}"#,
         ]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        server.runtime.exec("SET CONFIG ai.ask.planner = true");
-
-        let r = server.handle_query(br#"{"query": "ASK 'how do I make a queue?'"}"#.to_vec());
-        let text = body_str(&r);
-        assert_eq!(r.status, 200, "{text}");
-        assert!(
-            text.contains(r#""answer":"Create a queue.\n\nCREATE QUEUE jobs;""#),
-            "{text}"
+        env.exec("SET CONFIG ai.ask.planner = true");
+        let text = env.ask_ok("ASK 'how do I make a queue?'");
+        assert_has(
+            &text,
+            r#""answer":"Create a queue.\n\nCREATE QUEUE jobs;"|"rql":"CREATE QUEUE jobs""#,
         );
-        assert!(text.contains(r#""rql":"CREATE QUEUE jobs""#), "{text}");
-        assert!(!text.contains("not a statement"), "{text}");
-        assert!(server.runtime.db().store().get_collection("jobs").is_none());
-
-        let r = server.handle_query(br#"{"query": "ASK 'how do I make a table?'"}"#.to_vec());
-        let text = body_str(&r);
-        assert_eq!(r.status, 200, "{text}");
-        assert!(text.contains("could not confirm a statement"), "{text}");
+        assert!(!text.contains("not a statement") && !has_col(&env.server.runtime, "jobs"));
+        assert!(env
+            .ask_ok("ASK 'how do I make a table?'")
+            .contains("could not confirm a statement"));
     }
-
     #[test]
     fn http_query_ask_stream_returns_ordered_sse_frames() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = StreamingOpenAiStub::start(vec!["streamed ", "answer"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?' STREAM"}"#.to_vec());
-
+        let env = AskTestEnv::stream(&["streamed ", "answer"]);
+        let r = env.ask("ASK 'why did login fail?' STREAM");
         assert_eq!(r.status, 200, "{}", body_str(&r));
         assert_eq!(r.content_type, "text/event-stream");
-        assert_eq!(stub.request_count(), 1);
+        assert_eq!(env.count(), 1);
         let text = body_str(&r);
-        let sources_pos = text.find("event: sources\n").expect("sources frame");
-        let token_pos = text
-            .find("event: answer_token\n")
-            .expect("answer_token frame");
-        let validation_pos = text.find("event: validation\n").expect("validation frame");
-        assert!(sources_pos < token_pos, "{text}");
-        assert!(token_pos < validation_pos, "{text}");
-        assert!(text.contains(r#"data: {"sources_flat":[]}"#), "{text}");
-        assert!(text.contains(r#"data: {"text":"streamed "}"#), "{text}");
-        assert!(text.contains(r#"data: {"text":"answer"}"#), "{text}");
-        assert_eq!(text.matches("event: answer_token\n").count(), 2, "{text}");
-        assert_eq!(text.matches("event: validation\n").count(), 1, "{text}");
-        assert!(text.contains(r#""audit":{"cache_hit":false"#), "{text}");
-        assert!(text.contains(r#""ok":true"#), "{text}");
-        assert!(!text.contains("event: error\n"), "{text}");
-        assert_eq!(ask_audit_rows(&server).len(), 1);
+        let s = text.find("event: sources\n").expect("");
+        let t = text.find("event: answer_token\n").expect("");
+        let v = text.find("event: validation\n").expect("");
+        assert!(s < t && t < v);
+        assert_has(
+            &text,
+            r#"data: {"sources_flat":[]}|data: {"text":"streamed "}|data: {"text":"answer"}|"audit":{"cache_hit":false|"ok":true"#,
+        );
+        assert_eq!(text.matches("event: answer_token\n").count(), 2);
+        assert_eq!(text.matches("event: validation\n").count(), 1);
+        assert!(!text.contains("event: error\n"));
+        assert_eq!(env.audit_rows().len(), 1);
     }
-
     #[test]
     fn http_query_ask_stream_socket_uses_sse_without_content_length() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = StreamingOpenAiStub::start(vec!["streamed ", "answer"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
-        let addr = listener.local_addr().expect("server addr");
-        let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept request");
-            server.handle_connection(stream).expect("handle request");
-        });
-
-        let body = br#"{"query": "ASK 'why did login fail?' STREAM"}"#;
-        let request = format!(
-            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            std::str::from_utf8(body).expect("utf8 body")
+        let env = AskTestEnv::stream(&["streamed ", "answer"]);
+        let resp = raw_post(
+            env.server.clone(),
+            br#"{"query": "ASK 'why did login fail?' STREAM"}"#,
         );
-        let mut client = TcpStream::connect(addr).expect("connect server");
-        client.write_all(request.as_bytes()).expect("write request");
-        client.shutdown(Shutdown::Write).expect("shutdown request");
-
-        let mut response = String::new();
-        client.read_to_string(&mut response).expect("read response");
-        handle.join().expect("server thread");
-
-        assert_eq!(stub.request_count(), 1);
-        let (headers, body) = response.split_once("\r\n\r\n").expect("http response");
-        let lower_headers = headers.to_ascii_lowercase();
-        assert!(headers.starts_with("HTTP/1.1 200 OK"), "{headers}");
-        assert!(
-            lower_headers.contains("content-type: text/event-stream"),
-            "{headers}"
+        assert_eq!(env.count(), 1);
+        let (headers, body) = resp.split_once("\r\n\r\n").expect("");
+        let lower = headers.to_ascii_lowercase();
+        assert!(headers.starts_with("HTTP/1.1 200 OK") && !lower.contains("content-length:"));
+        assert_has(
+            &lower,
+            "content-type: text/event-stream|cache-control: no-cache",
         );
-        assert!(
-            lower_headers.contains("cache-control: no-cache"),
-            "{headers}"
+        assert_has(
+            body,
+            r#"data: {"text":"streamed "}|data: {"text":"answer"}"#,
         );
-        assert!(!lower_headers.contains("content-length:"), "{headers}");
-        assert!(body.contains(r#"data: {"text":"streamed "}"#), "{body}");
-        assert!(body.contains(r#"data: {"text":"answer"}"#), "{body}");
-        assert_eq!(body.matches("event: answer_token\n").count(), 2, "{body}");
-        assert_eq!(body.matches("event: validation\n").count(), 1, "{body}");
+        assert_eq!(body.matches("event: answer_token\n").count(), 2);
+        assert_eq!(body.matches("event: validation\n").count(), 1);
     }
-
     #[test]
     fn http_query_ask_stream_socket_flushes_provider_tokens_before_completion() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
         let (resume, paused) = std::sync::mpsc::channel();
-        let stub = StreamingOpenAiStub::start_with_gate(vec!["streamed ", "answer"], Some(paused));
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        let audit_server = server.clone();
-        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
-        let addr = listener.local_addr().expect("server addr");
-        let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept request");
-            server.handle_connection(stream).expect("handle request");
-        });
-
-        let body = br#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#;
-        let request = format!(
-            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            std::str::from_utf8(body).expect("utf8 body")
-        );
-        let mut client = TcpStream::connect(addr).expect("connect server");
-        client.write_all(request.as_bytes()).expect("write request");
-        client.shutdown(Shutdown::Write).expect("shutdown request");
+        let env = AskTestEnv::openai(MockHttpStub::streaming(
+            &["streamed ", "answer"],
+            Some(paused),
+        ));
+        let q = br#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#;
+        let (mut client, handle) = start_raw_post(env.server.clone(), q);
         client
             .set_read_timeout(Some(Duration::from_secs(15)))
-            .expect("set read timeout");
-
-        let mut response = String::new();
-        read_until_contains(&mut client, &mut response, r#"data: {"text":"streamed "}"#);
-        assert!(response.contains("event: sources\n"), "{response}");
+            .expect("");
+        let mut resp = String::new();
+        read_until_contains(&mut client, &mut resp, r#"data: {"text":"streamed "}"#);
+        assert_has(&resp, "event: sources\n|data: {\"text\":\"streamed \"}");
         assert!(
-            response.contains(r#"data: {"text":"streamed "}"#),
-            "{response}"
+            !resp.contains(r#"data: {"text":"answer"}"#) && !resp.contains("event: validation\n")
         );
-        assert!(
-            !response.contains(r#"data: {"text":"answer"}"#),
-            "{response}"
-        );
-        assert!(!response.contains("event: validation\n"), "{response}");
-
-        resume.send(()).expect("release second provider token");
-        client.read_to_string(&mut response).expect("read response");
-        handle.join().expect("server thread");
-
-        assert_eq!(stub.request_count(), 1);
-        assert!(
-            response.contains(r#"data: {"text":"answer"}"#),
-            "{response}"
-        );
-        assert_eq!(
-            response.matches("event: answer_token\n").count(),
-            2,
-            "{response}"
-        );
-        assert_eq!(
-            response.matches("event: validation\n").count(),
-            1,
-            "{response}"
-        );
-        assert_eq!(ask_audit_rows(&audit_server).len(), 1);
+        resume.send(()).expect("");
+        client.read_to_string(&mut resp).expect("");
+        handle.join().expect("");
+        assert_eq!(env.count(), 1);
+        assert!(resp.contains(r#"data: {"text":"answer"}"#));
+        assert_eq!(resp.matches("event: answer_token\n").count(), 2);
+        assert_eq!(resp.matches("event: validation\n").count(), 1);
+        assert_eq!(env.audit_rows().len(), 1);
     }
-
     #[test]
     fn http_query_ask_stream_midstream_cost_guard_emits_error_after_partial_token() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = StreamingOpenAiStub::start(vec!["abcd", "efgh"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        configure_ask_stub_runtime(&server);
-        server
-            .runtime
-            .exec("SET CONFIG ask.max_completion_tokens = 1");
-        let listener = TcpListener::bind("127.0.0.1:0").expect("server bind");
-        let addr = listener.local_addr().expect("server addr");
-        let handle = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept request");
-            server.handle_connection(stream).expect("handle request");
-        });
-
-        let body = br#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#;
-        let request = format!(
-            "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            body.len(),
-            std::str::from_utf8(body).expect("utf8 body")
+        let env = AskTestEnv::stream(&["abcd", "efgh"]);
+        env.exec("SET CONFIG ask.max_completion_tokens = 1");
+        let q = br#"{"query": "ASK 'why did login fail?' STREAM STRICT OFF"}"#;
+        let resp = raw_post(env.server.clone(), q);
+        assert_eq!(env.count(), 1);
+        assert_has(&resp, "event: sources\n|data: {\"text\":\"abcd\"}|event: error\n|\"code\":413|max_completion_tokens");
+        assert!(
+            !resp.contains(r#"data: {"text":"efgh"}"#) && !resp.contains("event: validation\n")
         );
-        let mut client = TcpStream::connect(addr).expect("connect server");
-        client.write_all(request.as_bytes()).expect("write request");
-        client.shutdown(Shutdown::Write).expect("shutdown request");
-
-        let mut response = String::new();
-        client.read_to_string(&mut response).expect("read response");
-        handle.join().expect("server thread");
-
-        assert_eq!(stub.request_count(), 1);
-        assert!(response.contains("event: sources\n"), "{response}");
-        assert!(response.contains(r#"data: {"text":"abcd"}"#), "{response}");
-        assert!(!response.contains(r#"data: {"text":"efgh"}"#), "{response}");
-        assert!(response.contains("event: error\n"), "{response}");
-        assert!(response.contains(r#""code":413"#), "{response}");
-        assert!(response.contains("max_completion_tokens"), "{response}");
-        assert!(!response.contains("event: validation\n"), "{response}");
     }
-
     #[test]
     fn http_query_ask_stream_cost_guard_returns_sse_error_frame() {
         let server = make_server();
         server.runtime.exec("SET CONFIG ask.max_prompt_tokens = 1");
-
-        let r = server.handle_query(br#"{"query": "ASK 'why did login fail?' STREAM"}"#.to_vec());
-
+        let r = post_sql(&server, "ASK 'why did login fail?' STREAM");
         assert_eq!(r.status, 200, "{}", body_str(&r));
         assert_eq!(r.content_type, "text/event-stream");
         let text = body_str(&r);
-        assert!(text.starts_with("event: error\n"), "{text}");
-        assert!(text.contains(r#""code":413"#), "{text}");
-        assert!(text.contains("max_prompt_tokens"), "{text}");
-        assert!(!text.contains("event: validation\n"), "{text}");
+        assert!(text.starts_with("event: error\n") && !text.contains("event: validation\n"));
+        assert_has(&text, r#""code":413|max_prompt_tokens"#);
     }
-
     #[test]
     fn http_query_explain_ask_returns_plan_without_llm_call() {
-        let _guard = ASK_ENV_LOCK.lock().expect("env lock");
-        let stub = SequenceOpenAiStub::start(vec!["should not be called"]);
-        let _api_base =
-            EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
-        let _api_key = EnvVarGuard::unset("REDDB_OPENAI_API_KEY");
-
-        let server = make_server();
-        server.runtime.exec("SET CONFIG ai.ask.planner = false");
-        assert_eq!(
-            server
-                .handle_query(br#"{"query": "CREATE TABLE incidents (body TEXT)"}"#.to_vec())
-                .status,
-            200
+        let stub = MockHttpStub::sequence(&["should not be called"], None);
+        let url = format!("http://{}", stub.addr());
+        let (server, _bag) = env_server(
+            &[
+                ("REDDB_OPENAI_API_BASE", Some(url)),
+                ("REDDB_OPENAI_API_KEY", None),
+            ],
+            Some(false),
+            false,
         );
-        assert_eq!(
-            server
-                .handle_query(
-                    br#"{"query": "INSERT INTO incidents (body) VALUES ('login failed FDD-12313')"}"#.to_vec(),
-                )
-                .status,
-            200
+        run_sqls(
+            &server,
+            &[
+                "CREATE TABLE incidents (body TEXT)",
+                "INSERT INTO incidents (body) VALUES ('login failed FDD-12313')",
+            ],
         );
-
-        let r = server.handle_query(
-            br#"{"query": "EXPLAIN ASK 'incidents FDD-12313' USING openai LIMIT 3 MIN_SCORE 0.7 DEPTH 2"}"#.to_vec(),
+        let sql = "EXPLAIN ASK 'incidents FDD-12313' USING openai LIMIT 3 MIN_SCORE 0.7 DEPTH 2";
+        let text = assert_ok(post_sql(&server, sql));
+        assert_eq!(stub.count(), 0);
+        assert_has(
+            &text,
+            r#""statement":"explain_ask"|"retrieval"|"bucket":"bm25"|"bucket":"vector"|"bucket":"graph"|"limit":3|"depth":2|"provider":{"model":|"name":"openai"|"prompt_tokens"|reddb:incidents/"#,
         );
-
-        assert_eq!(r.status, 200, "{}", body_str(&r));
-        assert_eq!(stub.request_count(), 0);
-        let text = body_str(&r);
-        assert!(text.contains(r#""statement":"explain_ask""#), "{text}");
-        assert!(text.contains(r#""retrieval""#), "{text}");
-        assert!(text.contains(r#""bucket":"bm25""#), "{text}");
-        assert!(text.contains(r#""bucket":"vector""#), "{text}");
-        assert!(text.contains(r#""bucket":"graph""#), "{text}");
-        assert!(text.contains(r#""limit":3"#), "{text}");
-        assert!(text.contains(r#""depth":2"#), "{text}");
-        assert!(text.contains(r#""provider":{"model":"#), "{text}");
-        assert!(text.contains(r#""name":"openai""#), "{text}");
-        assert!(text.contains(r#""prompt_tokens""#), "{text}");
-        assert!(text.contains("reddb:incidents/"), "{text}");
-        assert!(!text.contains("should not be called"), "{text}");
+        assert!(!text.contains("should not be called"));
     }
-
-    fn configure_ask_stub_runtime(server: &RedDBServer) {
-        server.runtime.exec("SET CONFIG ai.ask.planner = false");
-        server
-            .runtime
-            .exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
-        std::env::set_var("REDDB_OPENAI_API_KEY", "sk-test");
-    }
-
-    fn ask_audit_rows(server: &RedDBServer) -> Vec<BTreeMap<String, crate::json::Value>> {
-        let manager = server
-            .runtime
-            .db()
-            .store()
-            .get_collection("red.ask.audit")
-            .expect("red.ask.audit collection");
-        manager
-            .query_all(|entity| entity.data.as_row().is_some())
-            .into_iter()
-            .map(|entity| {
-                let row = entity.data.as_row().expect("audit row");
-                row.iter_fields()
-                    .map(|(key, value)| {
-                        (
-                            key.to_string(),
-                            crate::presentation::entity_json::storage_value_to_json(value),
-                        )
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    struct EnvVarGuard {
-        name: &'static str,
-        previous: Option<String>,
-    }
-
-    impl EnvVarGuard {
-        fn set(name: &'static str, value: &str) -> Self {
-            let previous = std::env::var(name).ok();
-            std::env::set_var(name, value);
-            Self { name, previous }
-        }
-
-        fn unset(name: &'static str) -> Self {
-            let previous = std::env::var(name).ok();
-            std::env::remove_var(name);
-            Self { name, previous }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            if let Some(value) = &self.previous {
-                std::env::set_var(self.name, value);
-            } else {
-                std::env::remove_var(self.name);
-            }
-        }
-    }
-
-    struct SlowOpenAiStub {
-        addr: SocketAddr,
-        shutdown: Arc<AtomicBool>,
-        handle: Option<JoinHandle<()>>,
-    }
-
-    impl SlowOpenAiStub {
-        fn start(delay: Duration) -> Self {
-            Self::start_with_completion(delay, 3)
-        }
-
-        fn start_with_completion(delay: Duration, completion_tokens: u64) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let server_shutdown = Arc::clone(&shutdown);
-            let handle = thread::spawn(move || {
-                while !server_shutdown.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            read_stub_request(&mut stream);
-                            thread::sleep(delay);
-                            write_openai_response(&mut stream, completion_tokens);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            Self {
-                addr,
-                shutdown,
-                handle: Some(handle),
-            }
-        }
-
-        fn addr(&self) -> SocketAddr {
-            self.addr
-        }
-    }
-
-    impl Drop for SlowOpenAiStub {
-        fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn read_stub_request(stream: &mut TcpStream) {
-        let _ = read_stub_request_text(stream);
-    }
-
-    fn read_stub_request_text(stream: &mut TcpStream) -> String {
-        stream
-            .set_nonblocking(false)
-            .expect("blocking mock request");
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-        let mut out = Vec::new();
-        let mut buffer = [0_u8; 4096];
-        loop {
-            match stream.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => {
-                    out.extend_from_slice(&buffer[..n]);
-                    if out.len() > 256 * 1024 {
-                        break;
-                    }
-                }
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::WouldBlock
-                        || err.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    break
-                }
-                Err(_) => break,
-            }
-        }
-        String::from_utf8_lossy(&out).to_string()
-    }
-
-    fn write_openai_response(stream: &mut TcpStream, completion_tokens: u64) {
-        let total_tokens = 12 + completion_tokens;
-        let body = format!(
-            r#"{{"model":"test-model","choices":[{{"message":{{"content":"login failed [^1]"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{completion_tokens},"total_tokens":{total_tokens}}}}}"#
-        );
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
-    }
-
-    fn read_until_contains(stream: &mut TcpStream, out: &mut String, needle: &str) {
-        let mut buffer = [0_u8; 256];
-        while !out.contains(needle) {
-            let read = stream.read(&mut buffer).expect("read response chunk");
-            assert!(read > 0, "connection closed before {needle}: {out}");
-            out.push_str(std::str::from_utf8(&buffer[..read]).expect("utf8 response"));
-        }
-    }
-
-    struct SequenceOpenAiStub {
-        addr: SocketAddr,
-        shutdown: Arc<AtomicBool>,
-        requests: Arc<std::sync::atomic::AtomicUsize>,
-        handle: Option<JoinHandle<()>>,
-    }
-
-    impl SequenceOpenAiStub {
-        fn start(outputs: Vec<&'static str>) -> Self {
-            Self::with_second_call_gate(outputs, None)
-        }
-
-        fn with_second_call_gate(
-            outputs: Vec<&'static str>,
-            gate: Option<std::sync::mpsc::Receiver<()>>,
-        ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let server_shutdown = Arc::clone(&shutdown);
-            let server_requests = Arc::clone(&requests);
-            let handle = thread::spawn(move || {
-                while !server_shutdown.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            read_stub_request(&mut stream);
-                            let index = server_requests.fetch_add(1, Ordering::Relaxed);
-                            if index == 1 {
-                                if let Some(gate) = &gate {
-                                    gate.recv_timeout(Duration::from_secs(10))
-                                        .expect("client saw tool event");
-                                }
-                            }
-                            let output = outputs
-                                .get(index)
-                                .or_else(|| outputs.last())
-                                .copied()
-                                .unwrap_or("");
-                            write_openai_text_response(&mut stream, output);
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            Self {
-                addr,
-                shutdown,
-                requests,
-                handle: Some(handle),
-            }
-        }
-
-        fn addr(&self) -> SocketAddr {
-            self.addr
-        }
-
-        fn request_count(&self) -> usize {
-            self.requests.load(Ordering::Relaxed)
-        }
-    }
-
-    impl Drop for SequenceOpenAiStub {
-        fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    struct StreamingOpenAiStub {
-        addr: SocketAddr,
-        shutdown: Arc<AtomicBool>,
-        requests: Arc<std::sync::atomic::AtomicUsize>,
-        handle: Option<JoinHandle<()>>,
-    }
-
-    impl StreamingOpenAiStub {
-        fn start(chunks: Vec<&'static str>) -> Self {
-            Self::start_with_gate(chunks, None)
-        }
-
-        fn start_with_gate(
-            chunks: Vec<&'static str>,
-            gate: Option<std::sync::mpsc::Receiver<()>>,
-        ) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let server_shutdown = Arc::clone(&shutdown);
-            let server_requests = Arc::clone(&requests);
-            let handle = thread::spawn(move || {
-                while !server_shutdown.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            read_stub_request(&mut stream);
-                            server_requests.fetch_add(1, Ordering::Relaxed);
-                            write_openai_streaming_response(&mut stream, &chunks, gate.as_ref());
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            Self {
-                addr,
-                shutdown,
-                requests,
-                handle: Some(handle),
-            }
-        }
-
-        fn addr(&self) -> SocketAddr {
-            self.addr
-        }
-
-        fn request_count(&self) -> usize {
-            self.requests.load(Ordering::Relaxed)
-        }
-    }
-
-    impl Drop for StreamingOpenAiStub {
-        fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn write_openai_text_response(stream: &mut TcpStream, output: &str) {
-        let escaped = output.replace('\\', "\\\\").replace('"', "\\\"");
-        let body = format!(
-            r#"{{"model":"test-model","choices":[{{"message":{{"content":"{escaped}"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}}}"#
-        );
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
-        let _ = stream.shutdown(std::net::Shutdown::Write);
-        let _ = stream.read(&mut [0u8; 1]);
-    }
-
-    fn write_openai_streaming_response(
-        stream: &mut TcpStream,
-        chunks: &[&str],
-        gate: Option<&std::sync::mpsc::Receiver<()>>,
-    ) {
-        if let Some(gate) = gate {
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
-                )
-                .expect("write stub streaming headers");
-            for (index, chunk) in chunks.iter().enumerate() {
-                let escaped = chunk.replace('\\', "\\\\").replace('"', "\\\"");
-                let frame = format!(
-                    r#"data: {{"model":"test-model","choices":[{{"delta":{{"content":"{escaped}"}},"finish_reason":null}}]}}"#
-                );
-                stream
-                    .write_all(frame.as_bytes())
-                    .and_then(|_| stream.write_all(b"\n\n"))
-                    .and_then(|_| stream.flush())
-                    .expect("write delayed provider chunk");
-                if index == 0 {
-                    gate.recv_timeout(Duration::from_secs(15))
-                        .expect("client received first token");
-                }
-            }
-            let usage = format!(
-                r#"data: {{"model":"test-model","choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{},"total_tokens":{}}}}}"#,
-                chunks.len(),
-                12 + chunks.len()
-            );
-            stream
-                .write_all(usage.as_bytes())
-                .and_then(|_| stream.write_all(b"\n\ndata: [DONE]\n\n"))
-                .and_then(|_| stream.flush())
-                .expect("write delayed provider terminal chunk");
-            return;
-        }
-
-        let mut body = String::new();
-        for chunk in chunks {
-            let escaped = chunk.replace('\\', "\\\\").replace('"', "\\\"");
-            body.push_str(&format!(
-                r#"data: {{"model":"test-model","choices":[{{"delta":{{"content":"{escaped}"}},"finish_reason":null}}]}}"#
-            ));
-            body.push_str("\n\n");
-        }
-        body.push_str(&format!(
-            r#"data: {{"model":"test-model","choices":[{{"delta":{{}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":12,"completion_tokens":{},"total_tokens":{}}}}}"#,
-            chunks.len(),
-            12 + chunks.len()
-        ));
-        body.push_str("\n\ndata: [DONE]\n\n");
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub streaming response");
-    }
-
-    struct StatusOpenAiStub {
-        addr: SocketAddr,
-        shutdown: Arc<AtomicBool>,
-        requests: Arc<std::sync::atomic::AtomicUsize>,
-        request_bodies: Arc<Mutex<Vec<String>>>,
-        handle: Option<JoinHandle<()>>,
-    }
-
-    impl StatusOpenAiStub {
-        fn start(status: u16, body: &'static str, output: Option<&'static str>) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-            listener
-                .set_nonblocking(true)
-                .expect("nonblocking listener");
-            let addr = listener.local_addr().expect("local addr");
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let request_bodies = Arc::new(Mutex::new(Vec::new()));
-            let server_shutdown = Arc::clone(&shutdown);
-            let server_requests = Arc::clone(&requests);
-            let server_request_bodies = Arc::clone(&request_bodies);
-            let handle = thread::spawn(move || {
-                while !server_shutdown.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((mut stream, _)) => {
-                            let request_body = read_stub_request_text(&mut stream);
-                            server_requests.fetch_add(1, Ordering::Relaxed);
-                            server_request_bodies
-                                .lock()
-                                .expect("request bodies lock")
-                                .push(request_body);
-                            if let Some(output) = output {
-                                write_openai_text_response(&mut stream, output);
-                            } else {
-                                write_status_response(&mut stream, status, body);
-                            }
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-
-            Self {
-                addr,
-                shutdown,
-                requests,
-                request_bodies,
-                handle: Some(handle),
-            }
-        }
-
-        fn addr(&self) -> SocketAddr {
-            self.addr
-        }
-
-        fn request_count(&self) -> usize {
-            self.requests.load(Ordering::Relaxed)
-        }
-
-        fn request_body(&self, index: usize) -> String {
-            self.request_bodies
-                .lock()
-                .expect("request bodies lock")
-                .get(index)
-                .cloned()
-                .unwrap_or_default()
-        }
-    }
-
-    impl Drop for StatusOpenAiStub {
-        fn drop(&mut self) {
-            self.shutdown.store(true, Ordering::Relaxed);
-            let _ = TcpStream::connect(self.addr);
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-
-    fn write_status_response(stream: &mut TcpStream, status: u16, body: &str) {
-        let response = format!(
-            "HTTP/1.1 {status} Test\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write stub response");
-    }
-
     #[test]
     fn http_prepared_plan_cache_reuses_parameterized_statements_and_invalidates_on_ddl() {
-        let server = make_server();
-        assert_eq!(
-            server
-                .handle_query(
-                    br#"{"query": "CREATE TABLE items (id INTEGER, category TEXT, qty INTEGER)"}"#
-                        .to_vec()
-                )
-                .status,
-            200
-        );
-
-        let insert_sql = "INSERT INTO items (id, category, qty) VALUES ($1, $2, $3)";
-        let req1 = format!(r#"{{"query": "{insert_sql}", "params": [1, "books", 10]}}"#);
-        let req2 = format!(r#"{{"query": "{insert_sql}", "params": [2, "books", 25]}}"#);
-        assert_eq!(server.handle_query(req1.into_bytes()).status, 200);
-        assert_eq!(server.http_prepared_cache.stats(), (0, 1));
-        assert_eq!(server.handle_query(req2.into_bytes()).status, 200);
-        assert_eq!(server.http_prepared_cache.stats(), (1, 1));
-
-        let select_sql = "SELECT id, qty FROM items WHERE category = $1 AND qty >= $2";
-        let q1 = format!(r#"{{"query": "{select_sql}", "params": ["books", 20]}}"#);
-        let q2 = format!(r#"{{"query": "{select_sql}", "params": ["books", 5]}}"#);
-        let r1 = server.handle_query(q1.into_bytes());
-        assert_eq!(r1.status, 200, "{}", body_str(&r1));
-        assert_eq!(server.http_prepared_cache.stats(), (1, 2));
-        let r2 = server.handle_query(q2.into_bytes());
-        assert_eq!(r2.status, 200, "{}", body_str(&r2));
-        assert_eq!(server.http_prepared_cache.stats(), (2, 2));
-        assert_eq!(
-            server
-                .handle_query(
-                    br#"{"query": "CREATE TABLE other_ddl_trigger (id INTEGER)"}"#.to_vec()
-                )
-                .status,
-            200
-        );
-        let req3 = format!(r#"{{"query": "{insert_sql}", "params": [3, "books", 30]}}"#);
-        assert_eq!(server.handle_query(req3.into_bytes()).status, 200);
-        assert_eq!(server.http_prepared_cache.stats(), (2, 3));
-        let req4 = format!(r#"{{"query": "{insert_sql}", "params": [4, "books", 40]}}"#);
-        assert_eq!(server.handle_query(req4.into_bytes()).status, 200);
-        assert_eq!(server.http_prepared_cache.stats(), (3, 3));
+        let s = make_server();
+        assert_ok(post_sql(
+            &s,
+            "CREATE TABLE items (id INTEGER, category TEXT, qty INTEGER)",
+        ));
+        let ins = "INSERT INTO items (id, category, qty) VALUES ($1, $2, $3)";
+        let sel = "SELECT id, qty FROM items WHERE category = $1 AND qty >= $2";
+        let run = |sql: &str, p: &str, stats: (u64, u64)| {
+            assert_ok(post_raw(
+                &s,
+                &format!(r#"{{"query": "{sql}", "params": {p}}}"#),
+            ));
+            assert_eq!(s.http_prepared_cache.stats(), stats);
+        };
+        run(ins, r#"[1, "books", 10]"#, (0, 1));
+        run(ins, r#"[2, "books", 25]"#, (1, 1));
+        run(sel, r#"["books", 20]"#, (1, 2));
+        run(sel, r#"["books", 5]"#, (2, 2));
+        assert_ok(post_sql(&s, "CREATE TABLE other_ddl_trigger (id INTEGER)"));
+        run(ins, r#"[3, "books", 30]"#, (2, 3));
+        run(ins, r#"[4, "books", 40]"#, (3, 3));
     }
-
     #[test]
     fn http_prepared_plan_cache_is_strictly_bounded() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::mem();
         let cache = HttpPreparedPlanCache::with_capacity(4);
         for i in 0..10 {
             let sql = format!("SELECT * FROM t_{i} WHERE a = $1 AND b = $2");
-            assert!(cache.lookup_or_prepare(&runtime, &sql).is_some());
-            assert!(cache.len() <= 4, "cache exceeded capacity: {}", cache.len());
+            assert!(cache.lookup_or_prepare(&rt, &sql).is_some() && cache.len() <= 4);
         }
         assert_eq!(cache.len(), 4);
     }
-
     #[test]
     fn http_query_content_negotiation_serves_direct_toon_and_toonl() {
-        let server = make_server();
-        assert_eq!(
-            server
-                .handle_query(
-                    br#"{"query": "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, note TEXT)"}"#
-                        .to_vec()
-                )
-                .status,
-            200
+        let s = make_server();
+        run_sqls(&s, &[
+            "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT, note TEXT)",
+            "INSERT INTO users (id, name, note) VALUES (1, 'Ada', 'hello, world'), (2, 'Linus', 'fast')",
+        ]);
+        let sel = br#"{"query": "SELECT id, name, note FROM users ORDER BY id"}"#;
+        let check = |r: &HttpResponse, ct: &str| {
+            assert_eq!((r.status, r.content_type), (200, ct));
+        };
+        let toon = post_route(
+            &s,
+            "/v1/query",
+            &[("accept", "text/toon, application/json;q=0.8")],
+            &[],
+            sel,
         );
-        assert_eq!(
-            server
-                .handle_query(
-                    br#"{"query": "INSERT INTO users (id, name, note) VALUES (1, 'Ada', 'hello, world'), (2, 'Linus', 'fast')"}"#
-                        .to_vec()
-                )
-                .status,
-            200
-        );
-
-        let select_body = br#"{"query": "SELECT id, name, note FROM users ORDER BY id"}"#.to_vec();
-        let mut toon_headers = std::collections::BTreeMap::new();
-        toon_headers.insert("content-type".to_string(), "application/json".to_string());
-        toon_headers.insert(
-            "accept".to_string(),
-            "text/toon, application/json;q=0.8".to_string(),
-        );
-        let toon_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/v1/query".to_string(),
-            query: std::collections::BTreeMap::new(),
-            headers: toon_headers,
-            body: select_body.clone(),
-        });
-        assert_eq!(toon_resp.status, 200);
-        assert_eq!(toon_resp.content_type, "text/toon; charset=utf-8");
-        assert!(toon_resp
+        check(&toon, "text/toon; charset=utf-8");
+        assert!(toon
             .extra_headers
             .iter()
             .any(|(k, v)| *k == "Vary" && v.to_str().ok() == Some("Accept")));
         assert_eq!(
-            body_str(&toon_resp),
+            body_str(&toon),
             "[2]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
         );
-        let mut toonl_headers = std::collections::BTreeMap::new();
-        toonl_headers.insert("content-type".to_string(), "application/json".to_string());
-        toonl_headers.insert("accept".to_string(), "application/toonl".to_string());
-        let toonl_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/query".to_string(),
-            query: std::collections::BTreeMap::new(),
-            headers: toonl_headers,
-            body: select_body.clone(),
-        });
-        assert_eq!(toonl_resp.status, 200);
-        assert_eq!(toonl_resp.content_type, "application/toonl; charset=utf-8");
+        let toonl = post_route(&s, "/query", &[("accept", "application/toonl")], &[], sel);
+        check(&toonl, "application/toonl; charset=utf-8");
         assert_eq!(
-            body_str(&toonl_resp),
+            body_str(&toonl),
             "[]{id,name,note}:\n  1,Ada,\"hello, world\"\n  2,Linus,fast\n"
         );
-        let json_resp = server.handle_query(select_body);
-        assert_eq!(json_resp.status, 200);
-        assert_eq!(json_resp.content_type, "application/json");
-        assert!(body_str(&json_resp).starts_with('{'));
+        let json = s.handle_query(sel.to_vec());
+        check(&json, "application/json");
+        assert!(body_str(&json).starts_with('{'));
     }
-
     #[test]
     fn http_query_route_accepts_additive_headers_query_and_fails_closed_on_invalid_inputs() {
-        let server = make_server();
-        let json_headers = || {
-            let mut h = BTreeMap::new();
-            h.insert("content-type".to_string(), "application/json".to_string());
-            h
-        };
-        let default_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/v1/query".to_string(),
-            query: BTreeMap::new(),
-            headers: json_headers(),
-            body: br#"{"query":"SELECT 1 AS n"}"#.to_vec(),
-        });
-        assert_eq!(default_resp.status, 200, "{}", body_str(&default_resp));
-        let default_body = body_str(&default_resp);
-        assert!(!default_body.contains("\"range_trace\""));
-        assert!(!default_body.contains("\"freshness\""));
+        let s = make_server();
+        let post = |p, h, q, b| post_route(&s, p, h, q, b);
+        let def = assert_ok(post("/v1/query", &[], &[], br#"{"query":"SELECT 1 AS n"}"#));
+        assert!(!def.contains("\"range_trace\"") && !def.contains("\"freshness\""));
         assert!(crate::runtime::current_query_request_options().is_none());
-        let mut headers = json_headers();
-        headers.insert("x-reddb-operation-id".to_string(), "op-http-1".to_string());
-        headers.insert(
-            "x-reddb-allow-partial-regions".to_string(),
-            "true".to_string(),
-        );
-        headers.insert("x-reddb-range-trace".to_string(), "true".to_string());
-        headers.insert("x-reddb-min-bookmark".to_string(), "rbm2:hdr".to_string());
-        let mut query = BTreeMap::new();
-        query.insert("range_trace".to_string(), "true".to_string());
-
+        let hdrs = [
+            ("x-reddb-operation-id", "op-http-1"),
+            ("x-reddb-allow-partial-regions", "true"),
+            ("x-reddb-range-trace", "true"),
+            ("x-reddb-min-bookmark", "rbm2:hdr"),
+        ];
+        let body = br#"{"query":"SELECT 1 AS n","operation_created_at_ms":1700000000000,"bookmark_wait_timeout_ms":90000,"causal_fallback":"fail_closed"}"#;
         for path in ["/query", "/v1/query"] {
-            let ok_resp = server.route(HttpRequest {
-                method: "POST".to_string(),
-                path: path.to_string(),
-                query: query.clone(),
-                headers: headers.clone(),
-                body: br#"{
-                    "query": "SELECT 1 AS n",
-                    "operation_created_at_ms": 1700000000000,
-                    "bookmark_wait_timeout_ms": 90000,
-                    "causal_fallback": "fail_closed"
-                }"#
-                .to_vec(),
-            });
-            assert_eq!(ok_resp.status, 200, "{path}: {}", body_str(&ok_resp));
+            assert_ok(post(path, &hdrs, &[("range_trace", "true")], body));
             assert!(crate::runtime::current_query_request_options().is_none());
         }
-        let mut bad_headers = json_headers();
-        bad_headers.insert("x-reddb-range-trace".to_string(), "not-a-bool".to_string());
-        let bad_header_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/v1/query".to_string(),
-            query: BTreeMap::new(),
-            headers: bad_headers,
-            body: br#"{"query":"SELECT 1"}"#.to_vec(),
-        });
+        let s1 = br#"{"query":"SELECT 1"}"#;
+        let bad = br#"{"query":"SELECT 1","causal_fallback":"silently_ignore"}"#;
         assert_eq!(
-            bad_header_resp.status,
-            400,
-            "{}",
-            body_str(&bad_header_resp)
+            post(
+                "/v1/query",
+                &[("x-reddb-range-trace", "not-a-bool")],
+                &[],
+                s1
+            )
+            .status,
+            400
         );
-
-        let mut bad_query = BTreeMap::new();
-        bad_query.insert("range_trace".to_string(), "maybe".to_string());
-        let bad_query_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/query".to_string(),
-            query: bad_query,
-            headers: json_headers(),
-            body: br#"{"query":"SELECT 1"}"#.to_vec(),
-        });
-        assert_eq!(bad_query_resp.status, 400, "{}", body_str(&bad_query_resp));
-
-        let bad_fallback_resp = server.route(HttpRequest {
-            method: "POST".to_string(),
-            path: "/v1/query".to_string(),
-            query: BTreeMap::new(),
-            headers: json_headers(),
-            body: br#"{"query":"SELECT 1","causal_fallback":"silently_ignore"}"#.to_vec(),
-        });
         assert_eq!(
-            bad_fallback_resp.status,
-            400,
-            "{}",
-            body_str(&bad_fallback_resp)
+            post("/query", &[], &[("range_trace", "maybe")], s1).status,
+            400
         );
+        assert_eq!(post("/v1/query", &[], &[], bad).status, 400);
     }
-
     #[test]
     fn http_query_maps_causal_bookmark_timeout_and_scatter_unavailability_to_503() {
         use crate::cluster::live_coordinator::{
             CAUSAL_BOOKMARK_TIMEOUT, CLUSTER_NOT_READY, FORWARD_UNCERTAIN,
             MIRROR_QUORUM_UNAVAILABLE, OWNER_UNAVAILABLE, SCATTER_UNAVAILABLE,
         };
-
         for msg in [
             CAUSAL_BOOKMARK_TIMEOUT.to_string(),
             format!("{CAUSAL_BOOKMARK_TIMEOUT}: range 7 behind lsn 42"),
@@ -4979,7 +3412,6 @@ mod tests {
                 Some(msg.as_str())
             );
         }
-
         for err in [
             RedDBError::ReadOnly(CLUSTER_NOT_READY.to_string()),
             RedDBError::Query(OWNER_UNAVAILABLE.to_string()),
@@ -5006,12 +3438,10 @@ mod tests {
                 "{err}"
             );
         }
-
         let uncertain =
             super::map_cluster_query_error(&RedDBError::Query(FORWARD_UNCERTAIN.to_string()))
                 .expect("forward uncertain maps to 504");
         assert_eq!(uncertain.status, 504, "{}", body_str(&uncertain));
-
         for client_msg in [
             "invalid causal bookmark: invalid prefix",
             "table not found: cluster causal bookmark timeout",
@@ -5024,7 +3454,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn http_query_resolves_partial_regions_and_causal_options_from_body_and_headers() {
         let mut headers = BTreeMap::new();
@@ -5045,7 +3474,6 @@ mod tests {
             "fail_closed".to_string(),
         );
         let empty_query = BTreeMap::new();
-
         for body in [
             br#"{"query":"SELECT 1"}"#.as_slice(),
             b"SELECT 1".as_slice(),
@@ -5066,7 +3494,6 @@ mod tests {
             );
             assert_eq!(opts.causal_fallback.as_deref(), Some("fail_closed"));
         }
-
         let body_override = br#"{
             "query": "SELECT 1",
             "allow_partial_regions": false,
@@ -5092,7 +3519,6 @@ mod tests {
             body_opts.causal_fallback.as_deref(),
             Some("wait_then_forward")
         );
-
         let valid_body = br#"{"query":"SELECT 1"}"#;
         for (name, val, expected_code) in [
             (
@@ -5152,7 +3578,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn http_query_routes_sql_vector_and_hybrid_with_causal_and_partial_options() {
         let server = make_server();
@@ -5170,7 +3595,6 @@ mod tests {
                 .status,
             200
         );
-
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_string(), "application/json".to_string());
         headers.insert(
@@ -5189,7 +3613,6 @@ mod tests {
             "x-reddb-causal-fallback".to_string(),
             "wait_then_forward".to_string(),
         );
-
         let queries = [
             ("SELECT id FROM docs_http", "table"),
             (
@@ -5201,7 +3624,6 @@ mod tests {
                 "hybrid",
             ),
         ];
-
         for path in ["/query", "/v1/query"] {
             for (query, expected_statement) in queries {
                 let body = format!(
@@ -5240,7 +3662,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn http_query_envelope_serializes_rbm2_bookmark_and_freshness_only_when_populated() {
         use crate::cluster::scatter_partial::{
@@ -5248,7 +3669,6 @@ mod tests {
         };
         use crate::presentation::query_result_toon::QueryResponseFormat;
         use reddb_wire::replication::{RangeBookmarkEntry, RangeCausalBookmark};
-
         let server = make_server();
         let rbm2_token = RangeCausalBookmark::single(
             7,
@@ -5257,7 +3677,6 @@ mod tests {
         .expect("valid rbm2 bookmark")
         .encode_token();
         assert!(rbm2_token.starts_with("rbm2."), "{rbm2_token}");
-
         let mut regions = BTreeMap::new();
         regions.insert(
             "us-east".to_string(),
@@ -5275,7 +3694,6 @@ mod tests {
         }];
         let report =
             build_scatter_report(true, 7, regions, omitted).expect("opt-in partial scatter report");
-
         let scope = crate::runtime::QueryExecutionMetadataScope::enter(
             crate::runtime::QueryRequestOptions {
                 allow_partial_regions: true,
@@ -5290,7 +3708,6 @@ mod tests {
         let envelope_metadata = scope.finish();
         assert!(crate::runtime::current_query_request_options().is_none());
         assert!(!envelope_metadata.is_empty());
-
         let mut select_result = crate::runtime::RuntimeQueryResult::ok_records(
             "SELECT id FROM memories".to_string(),
             vec!["id".to_string()],
@@ -5298,7 +3715,6 @@ mod tests {
             "select",
         );
         select_result.bookmark = Some(rbm2_token.clone());
-
         let mut insert_result = crate::runtime::RuntimeQueryResult::dml_result(
             "INSERT INTO memories (id) VALUES (7)".to_string(),
             1,
@@ -5306,7 +3722,6 @@ mod tests {
             "cluster-coordinator",
         );
         insert_result.bookmark = Some(rbm2_token.clone());
-
         for result in [&select_result, &insert_result] {
             let resp = server.encode_query_ok_response(
                 result,
@@ -5356,7 +3771,6 @@ mod tests {
             );
             assert!(parsed.get("range_trace").is_none());
         }
-
         let plain_select = crate::runtime::RuntimeQueryResult::ok_records(
             "SELECT id FROM memories".to_string(),
             vec!["id".to_string()],

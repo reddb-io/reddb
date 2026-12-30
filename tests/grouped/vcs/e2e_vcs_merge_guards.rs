@@ -19,24 +19,24 @@ fn author() -> Author {
 }
 
 fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str>) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = if model == CollectionModel::VAULT {
         let options = reddb::RedDBOptions::persistent(directory.path().join("vault.rdb"))
             .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-            .expect("paged vault profile");
-        let runtime = RedDBRuntime::with_options(options).expect("vault runtime");
-        let pager = std::sync::Arc::clone(runtime.db().store().pager().expect("pager"));
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options).expect("");
+        let pager = std::sync::Arc::clone(runtime.db().store().pager().expect(""));
         let auth = reddb::auth::AuthStore::with_vault_certificate(
             reddb::auth::AuthConfig::default(),
             pager,
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("synthetic vault certificate");
+        .expect("");
         auth.ensure_vault_secret_key();
         runtime.set_auth_store(std::sync::Arc::new(auth));
         runtime
     } else {
-        RedDBRuntime::in_memory().expect("runtime")
+        RedDBRuntime::in_memory().expect("")
     };
     set_current_connection_id(8201);
     runtime.exec(create);
@@ -44,11 +44,11 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
         runtime
             .db()
             .collection_contract("items")
-            .expect("model")
+            .expect("")
             .declared_model,
         model
     );
-    runtime.vcs_set_versioned("items", true).expect("versioned");
+    runtime.vcs_set_versioned("items", true).expect("");
     let commit = |message: &str| {
         runtime
             .vcs_commit(CreateCommitInput {
@@ -58,7 +58,7 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
                 allow_empty: true,
                 ..Default::default()
             })
-            .expect("commit")
+            .expect("")
     };
     let base = commit("base");
     runtime
@@ -67,7 +67,7 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
             from: None,
             connection_id: 8201,
         })
-        .expect("branch");
+        .expect("");
     let checkout = |branch: &str| {
         runtime
             .vcs_checkout(CheckoutInput {
@@ -75,7 +75,7 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
                 target: CheckoutTarget::Branch(branch.into()),
                 force: false,
             })
-            .expect("checkout")
+            .expect("")
     };
     checkout("agent");
     if let Some(mutation) = mutation {
@@ -88,7 +88,7 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
                 target: CheckoutTarget::Branch("agent".into()),
                 force: false,
             })
-            .expect("HTTP branch");
+            .expect("");
         let request = prometheus::WriteRequest {
             timeseries: vec![prometheus::TimeSeries {
                 labels: vec![prometheus::label("__name__", "requests_total")],
@@ -96,40 +96,35 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
             }],
         };
         let (status, body) = prometheus::post_remote_write(runtime.clone(), "items", &request);
-        assert_eq!(status, 204, "metrics sample: {body}");
+        assert_eq!(status, 204);
         runtime
             .vcs_checkout(CheckoutInput {
                 connection_id: 0,
                 target: CheckoutTarget::Branch("main".into()),
                 force: false,
             })
-            .expect("restore HTTP branch");
+            .expect("");
         let samples = runtime.exec("SELECT value FROM items WHERE metric = 'requests_total'");
         assert_eq!(samples.result.records.len(), 1);
     }
     let source = commit("source");
     checkout("main");
-    let read_state = || {
-        runtime
-            .scan_collection("items", None, 10)
-            .expect("data scan")
-            .total
-    };
+    let read_state = || runtime.scan_collection("items", None, 10).expect("").total;
     let source_value = 1;
     let assert_head = || {
         let status = runtime
             .vcs_status(StatusInput {
                 connection_id: 8201,
             })
-            .expect("status");
+            .expect("");
         assert_eq!(status.head_commit.as_deref(), Some(base.hash.as_str()));
         assert!(status.merge_state_id.is_none());
         let main = runtime
             .vcs_list_refs(None)
-            .expect("refs")
+            .expect("")
             .into_iter()
             .find(|reference| reference.name == "refs/heads/main")
-            .expect("main");
+            .expect("");
         assert_eq!(main.target, base.hash);
     };
     for strategy in [MergeStrategy::Auto, MergeStrategy::NoFastForward] {
@@ -142,7 +137,7 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
             },
             author: author(),
         });
-        let outcome = result.expect("fast-forward applies source data");
+        let outcome = result.expect("");
         assert_eq!(outcome.fast_forward, strategy == MergeStrategy::Auto);
         assert_eq!(read_state(), source_value);
         runtime
@@ -151,19 +146,17 @@ fn check_merge_guard(model: CollectionModel, create: &str, mutation: Option<&str
                 target: base.hash.clone(),
                 mode: ResetMode::Hard,
             })
-            .expect("hard reset restores base data");
+            .expect("");
         assert_eq!(read_state(), 0);
         assert_head();
     }
     let picked = runtime
         .vcs_cherry_pick(8201, &source.hash, author())
-        .expect("cherry-pick applies data")
+        .expect("")
         .merge_commit
-        .expect("pick commit");
+        .expect("");
     assert_eq!(read_state(), source_value);
-    runtime
-        .vcs_revert(8201, &picked.hash, author())
-        .expect("revert applies inverse delta");
+    runtime.vcs_revert(8201, &picked.hash, author()).expect("");
     assert_eq!(read_state(), 0);
     assert!(runtime
         .exec_err("DROP COLLECTION items")

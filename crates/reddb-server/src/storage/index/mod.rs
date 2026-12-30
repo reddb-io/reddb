@@ -39,11 +39,8 @@ impl std::error::Error for IndexError {}
 
 pub trait IndexBase: Send + Sync {
     fn name(&self) -> &str;
-
     fn kind(&self) -> IndexKind;
-
     fn stats(&self) -> IndexStats;
-
     fn definitely_absent(&self, _key_bytes: &[u8]) -> bool {
         false
     }
@@ -51,11 +48,8 @@ pub trait IndexBase: Send + Sync {
 
 pub trait PointIndex<K: ?Sized, V>: IndexBase {
     fn insert(&mut self, key: &K, value: V) -> Result<(), IndexError>;
-
     fn remove(&mut self, key: &K) -> Result<usize, IndexError>;
-
     fn lookup(&self, key: &K) -> Vec<V>;
-
     fn contains(&self, key: &K) -> bool {
         !self.lookup(key).is_empty()
     }
@@ -63,7 +57,6 @@ pub trait PointIndex<K: ?Sized, V>: IndexBase {
 
 pub trait RangeIndex<K: ?Sized, V>: PointIndex<K, V> {
     fn range(&self, start: Option<&K>, end: Option<&K>) -> Vec<(Vec<u8>, V)>;
-
     fn distinct_keys(&self) -> usize;
 }
 
@@ -72,13 +65,11 @@ mod tests {
     use super::*;
     use crate::storage::index::BloomSegment;
     use std::collections::BTreeMap;
-
     struct TestBTree {
         name: String,
         map: BTreeMap<Vec<u8>, Vec<u64>>,
         bloom: BloomSegment,
     }
-
     impl TestBTree {
         fn new(name: &str) -> Self {
             Self {
@@ -88,7 +79,6 @@ mod tests {
             }
         }
     }
-
     impl IndexBase for TestBTree {
         fn name(&self) -> &str {
             &self.name
@@ -110,7 +100,6 @@ mod tests {
             self.bloom.definitely_absent(key_bytes)
         }
     }
-
     impl PointIndex<[u8], u64> for TestBTree {
         fn insert(&mut self, key: &[u8], value: u64) -> Result<(), IndexError> {
             self.bloom.insert(key);
@@ -124,7 +113,6 @@ mod tests {
             self.map.get(key).cloned().unwrap_or_default()
         }
     }
-
     impl RangeIndex<[u8], u64> for TestBTree {
         fn range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Vec<(Vec<u8>, u64)> {
             use std::ops::Bound;
@@ -139,19 +127,16 @@ mod tests {
             self.map.len()
         }
     }
-
     #[test]
     fn point_index_roundtrip() {
         let mut idx = TestBTree::new("test");
         idx.insert(b"alpha", 1).unwrap();
         idx.insert(b"alpha", 2).unwrap();
         idx.insert(b"beta", 3).unwrap();
-
         assert_eq!(idx.lookup(b"alpha"), vec![1, 2]);
         assert!(idx.contains(b"beta"));
         assert!(!idx.contains(b"gamma"));
     }
-
     #[test]
     fn bloom_prunes_absent_keys() {
         let mut idx = TestBTree::new("test");
@@ -159,7 +144,6 @@ mod tests {
         assert!(!idx.definitely_absent(b"alpha"));
         assert!(idx.lookup(b"not-there").is_empty());
     }
-
     #[test]
     fn range_iteration() {
         let mut idx = TestBTree::new("test");
@@ -170,7 +154,6 @@ mod tests {
         let keys: Vec<&[u8]> = out.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(keys, vec![b"b".as_slice(), b"c".as_slice()]);
     }
-
     #[test]
     fn stats_surface_cardinality() {
         let mut idx = TestBTree::new("test");

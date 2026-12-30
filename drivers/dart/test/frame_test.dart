@@ -1,9 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
-
 import 'package:reddb/reddb.dart';
 import 'package:test/test.dart';
-
 void main() {
   group('frame round-trip', () {
     test('encode + decode plain Query frame', () {
@@ -21,7 +19,6 @@ void main() {
       expect(decoded.frame.correlationId, 42);
       expect(utf8.decode(decoded.frame.payload), 'SELECT 1');
     });
-
     test('decode returns null on truncated header', () {
       final wire = encodeFrame(Frame(
         kind: MessageKind.ping,
@@ -31,7 +28,6 @@ void main() {
       final partial = Uint8List.sublistView(wire, 0, 8);
       expect(decodeFrame(partial), isNull);
     });
-
     test('decode returns null on truncated payload', () {
       final wire = encodeFrame(Frame(
         kind: MessageKind.query,
@@ -41,7 +37,6 @@ void main() {
       final partial = Uint8List.sublistView(wire, 0, wire.length - 4);
       expect(decodeFrame(partial), isNull);
     });
-
     test('rejects unknown flag bits', () {
       final buf = Uint8List(FRAME_HEADER_SIZE);
       final view = ByteData.sublistView(buf);
@@ -52,7 +47,6 @@ void main() {
       view.setUint64(8, 1, Endian.little);
       expect(() => decodeFrame(buf), throwsA(isA<UnknownFlags>()));
     });
-
     test('rejects too-large encode', () {
       final huge = Uint8List(MAX_FRAME_SIZE);
       final f = Frame(
@@ -62,7 +56,6 @@ void main() {
       );
       expect(() => encodeFrame(f), throwsA(isA<FrameTooLarge>()));
     });
-
     test('rejects too-large length on decode', () {
       final buf = Uint8List(FRAME_HEADER_SIZE);
       final view = ByteData.sublistView(buf);
@@ -71,7 +64,6 @@ void main() {
       buf[5] = 0;
       expect(() => decodeFrame(buf), throwsA(isA<ProtocolError>()));
     });
-
     test('header layout is little-endian as documented', () {
       final f = Frame(
         kind: MessageKind.helloAck,
@@ -97,7 +89,6 @@ void main() {
       expect(wire[14], 0x02);
       expect(wire[15], 0x01);
     });
-
     test('compressed flag without zstd → falls back to plaintext on encode', () {
       final f = Frame(
         kind: MessageKind.query,
@@ -110,7 +101,6 @@ void main() {
       final decoded = decodeFrame(wire)!;
       expect(utf8.decode(decoded.frame.payload), 'hello');
     });
-
     test('compressed flag without zstd → throws on decode', () {
       final payload = Uint8List.fromList(utf8.encode('x'));
       final length = FRAME_HEADER_SIZE + payload.length;
@@ -124,7 +114,6 @@ void main() {
       buf.setRange(FRAME_HEADER_SIZE, length, payload);
       expect(() => decodeFrame(buf), throwsA(isA<CompressedButNoZstd>()));
     });
-
     test('FrameHeader.fromBytes parses fields', () {
       final wire = encodeFrame(Frame(
         kind: MessageKind.bye,

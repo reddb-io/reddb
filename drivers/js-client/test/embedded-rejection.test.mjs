@@ -1,6 +1,5 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-
 import {
   EMBEDDED_REJECTION_MESSAGE,
   EmbeddedNotSupported,
@@ -8,7 +7,6 @@ import {
   rejectEmbeddedUri,
 } from '../src/embedded-rejection.js'
 import { connect, RedDBError } from '../src/index.js'
-
 const EMBEDDED_URIS = [
   'memory://',
   'memory:',
@@ -23,12 +21,10 @@ const EMBEDDED_URIS = [
   'red://',
   'red:',
 ]
-
 for (const uri of EMBEDDED_URIS) {
   test(`isEmbeddedUri('${uri}') === true`, () => {
     assert.equal(isEmbeddedUri(uri), true)
   })
-
   test(`rejectEmbeddedUri('${uri}') throws EmbeddedNotSupported`, () => {
     assert.throws(
       () => rejectEmbeddedUri(uri),
@@ -42,7 +38,6 @@ for (const uri of EMBEDDED_URIS) {
       },
     )
   })
-
   test(`connect('${uri}') rejects with EmbeddedNotSupported`, async () => {
     await assert.rejects(
       () => connect(uri),
@@ -55,7 +50,6 @@ for (const uri of EMBEDDED_URIS) {
     )
   })
 }
-
 const REMOTE_URIS = [
   'red://localhost:5050',
   'reds://reddb.example.com:5050',
@@ -66,17 +60,14 @@ const REMOTE_URIS = [
   'red://user:pass@host:5050',
   'grpc://host:55055?token=sk-abc',
 ]
-
 for (const uri of REMOTE_URIS) {
   test(`isEmbeddedUri('${uri}') === false`, () => {
     assert.equal(isEmbeddedUri(uri), false)
   })
-
   test(`rejectEmbeddedUri('${uri}') passes through`, () => {
     assert.equal(rejectEmbeddedUri(uri), uri.trim())
   })
 }
-
 test('EMBEDDED_REJECTION_MESSAGE matches the Rust binary wording', () => {
   assert.match(EMBEDDED_REJECTION_MESSAGE, /embedded schemes/)
   assert.match(
@@ -84,7 +75,6 @@ test('EMBEDDED_REJECTION_MESSAGE matches the Rust binary wording', () => {
     /Use the full `red` binary for in-memory or file-backed engines\./,
   )
 })
-
 test('connect() with empty/non-string URI throws TypeError', async () => {
   await assert.rejects(() => connect(''), TypeError)
   await assert.rejects(() => connect(undefined), TypeError)

@@ -9,10 +9,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
-
 from native_type_disk_audit import allocation
-
-
 def inputs():
     rng = random.Random(5483)
     def f32(x):
@@ -21,14 +18,11 @@ def inputs():
         "repeating": json.dumps([(i % 17 - 8) / 64 for i in range(128)], separators=(",", ":")),
         "irregular": "[" + ",".join(format(f32(rng.uniform(-1, 1)), ".9g") for _ in range(128)) + "]",
     }
-
-
 def run(exe, action, arm, sample, path):
     result = subprocess.run([exe, action, arm, sample, path], capture_output=True, text=True)
     if result.returncode:
         raise RuntimeError(f"{action} {arm}: {result.stderr[-2000:]}")
     return json.loads(result.stdout)
-
 def leaf_cells(path, field_bytes):
     """Count 8-byte row-key slots whose decoded size fits this known fixture."""
     cells = Counter()
@@ -49,8 +43,6 @@ def leaf_cells(path, field_bytes):
                 if field_bytes+32 <= decoded <= field_bytes+90:
                     cells[(flag,size)] += 1
     return [dict(flag=k[0],size=k[1],count=v) for k,v in sorted(cells.items())]
-
-
 def trial(root, builds, label, arm, sample, round_no):
     with tempfile.TemporaryDirectory(dir=root) as temp:
         work = Path(temp)
@@ -70,8 +62,6 @@ def trial(root, builds, label, arm, sample, round_no):
             run(builds["baseline"],"read",kind,sample,copy / db.name)
         item["read"] = run(exe,"read",kind,sample,db)
         return item
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline",type=Path)
@@ -90,7 +80,5 @@ def main():
                     sample = trial(root,builds,label,arm,samples[arm],i+1)
                     print(json.dumps(sample,separators=(",",":")),file=out,flush=True)
             print(f"finished round {i+1}",flush=True)
-
-
 if __name__ == "__main__":
     main()

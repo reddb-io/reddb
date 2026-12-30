@@ -93,7 +93,6 @@ fn aggregates_cover(spec: &[ProjectionAggregate], query: &[ProjectionAggregate])
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn base_spec() -> ProjectionSpec {
         ProjectionSpec {
             name: "daily_by_user".into(),
@@ -103,7 +102,6 @@ mod tests {
             filter_signature: None,
         }
     }
-
     fn narrower_spec() -> ProjectionSpec {
         ProjectionSpec {
             name: "daily_total".into(),
@@ -113,7 +111,6 @@ mod tests {
             filter_signature: None,
         }
     }
-
     fn filtered_spec() -> ProjectionSpec {
         ProjectionSpec {
             name: "prod_daily".into(),
@@ -123,7 +120,6 @@ mod tests {
             filter_signature: Some("env = 'production'".into()),
         }
     }
-
     #[test]
     fn picks_matching_projection_when_query_is_a_subset() {
         let query = ProjectionQuery {
@@ -135,7 +131,6 @@ mod tests {
         let pick = pick_projection(&query, &[base_spec()]).unwrap();
         assert_eq!(pick.projection_name, "daily_by_user");
     }
-
     #[test]
     fn prefers_narrower_projection_when_both_match() {
         let query = ProjectionQuery {
@@ -147,7 +142,6 @@ mod tests {
         let pick = pick_projection(&query, &[base_spec(), narrower_spec()]).unwrap();
         assert_eq!(pick.projection_name, "daily_total");
     }
-
     #[test]
     fn rejects_projection_when_query_requests_unknown_aggregate() {
         let query = ProjectionQuery {
@@ -158,7 +152,6 @@ mod tests {
         };
         assert!(pick_projection(&query, &[base_spec()]).is_none());
     }
-
     #[test]
     fn rejects_projection_when_query_key_not_in_projection() {
         let query = ProjectionQuery {
@@ -169,7 +162,6 @@ mod tests {
         };
         assert!(pick_projection(&query, &[base_spec(), narrower_spec()]).is_none());
     }
-
     #[test]
     fn filtered_projection_matches_only_when_filters_match() {
         let query_without_filter = ProjectionQuery {
@@ -179,7 +171,6 @@ mod tests {
             filter_signature: None,
         };
         assert!(pick_projection(&query_without_filter, &[filtered_spec()]).is_none());
-
         let query_with_filter = ProjectionQuery {
             table: "events".into(),
             group_keys: vec![1],
@@ -189,7 +180,6 @@ mod tests {
         let pick = pick_projection(&query_with_filter, &[filtered_spec()]).unwrap();
         assert_eq!(pick.projection_name, "prod_daily");
     }
-
     #[test]
     fn different_table_never_matches() {
         let query = ProjectionQuery {
@@ -200,7 +190,6 @@ mod tests {
         };
         assert!(pick_projection(&query, &[base_spec()]).is_none());
     }
-
     #[test]
     fn empty_candidate_list_returns_none() {
         let query = ProjectionQuery {

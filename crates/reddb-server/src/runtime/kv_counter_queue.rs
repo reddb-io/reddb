@@ -22,19 +22,17 @@ mod tests {
     use reddb_types::Value;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
-
     #[test]
     fn replicated_counter_queue_flushes_at_eight_and_returns_each_receipt() {
         assert_counter_receipts::<8>();
         assert_counter_receipts::<{ reddb_file::PrimaryReplicaFilePlan::WAL_APPEND_BATCH_LIMIT }>();
     }
-
     fn assert_counter_receipts<const LIMIT: usize>() {
         let runtime = RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("open");
+        .expect("");
         runtime.exec("CREATE KV counts");
         let base = runtime.primary_logical_head_lsn();
         let row = runtime.inner.rmw_locks.lock_for("counts", "hot");
@@ -51,8 +49,8 @@ mod tests {
                     head = rt.primary_logical_head_lsn();
                     KvAtomicOps::new(&rt).incr_locked(CollectionModel::KV, "counts", "hot", 1, None)
                 })
-                .expect("published");
-                (value, receipt.lsn().expect("individual receipt"), head)
+                .expect("");
+                (value, receipt.lsn().expect(""), head)
             }));
         }
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -62,7 +60,7 @@ mod tests {
             .map(|w| w.1.entering.load(Ordering::Relaxed))
             != Some(9)
         {
-            assert!(Instant::now() < deadline, "writers did not enter the queue");
+            assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
         drop(gate);
@@ -75,7 +73,6 @@ mod tests {
         }
         assert_eq!(runtime.primary_logical_head_lsn(), base + 9);
     }
-
     #[test]
     fn a_command_that_waited_for_its_key_reads_what_was_stored_meanwhile() {
         let commands: [(&str, &str, fn(i64) -> Option<i64>); 8] = [
@@ -101,7 +98,7 @@ mod tests {
                 Some(primary) => crate::RedDBOptions::in_memory().with_replication(primary),
                 None => crate::RedDBOptions::in_memory(),
             };
-            let runtime = RedDBRuntime::with_options(options).expect("open");
+            let runtime = RedDBRuntime::with_options(options).expect("");
             runtime.exec("CREATE KV counts");
             let ops = KvAtomicOps::new(&runtime);
             for round in 1..=2 {
@@ -115,7 +112,7 @@ mod tests {
                             None,
                             false,
                         )
-                        .expect("known key");
+                        .expect("");
                     }
                     execution_context::set_current_connection_id(6861);
                     runtime.exec("BEGIN");
@@ -132,43 +129,35 @@ mod tests {
                     };
                     let until = Instant::now() + Duration::from_secs(10);
                     while std::sync::Arc::strong_count(&lock) == idle {
-                        assert!(Instant::now() < until, "{command} never reached its key");
+                        assert!(Instant::now() < until);
                         std::thread::sleep(Duration::from_millis(1));
                     }
                     let stored = ops
                         .incr_locked(CollectionModel::KV, "counts", key, 10, None)
-                        .expect("the writer in front");
+                        .expect("");
                     drop(gate);
-                    waiter.join().expect("thread").expect(command);
+                    waiter.join().expect("").expect(command);
                     execution_context::set_current_connection_id(6861);
                     runtime.exec("COMMIT");
                     let expected = expected(stored);
                     assert_eq!(
-                        ops.get(CollectionModel::KV, "counts", key).expect("read"),
-                        expected.map(Value::Integer),
-                        "{command}, round {round}"
+                        ops.get(CollectionModel::KV, "counts", key).expect(""),
+                        expected.map(Value::Integer)
                     );
                     let rows = runtime
-                        .exec(&format!("SELECT key FROM counts WHERE key = '{key}'"))
-                        .result
-                        .records
+                        .rows(&format!("SELECT key FROM counts WHERE key = '{key}'"))
                         .len();
-                    assert_eq!(
-                        rows,
-                        usize::from(expected.is_some()),
-                        "rows of {command}, round {round}"
-                    );
+                    assert_eq!(rows, usize::from(expected.is_some()));
                 }
             }
         }
     }
-
     #[test]
     fn a_group_of_increments_continues_from_the_value_stored_before_it() {
-        let dir = tempfile::tempdir().expect("database directory");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("group.rdb"))
             .with_bounded_disk_residency(false);
-        let runtime = RedDBRuntime::with_options(options).expect("open");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.exec("CREATE KV rate");
         execution_context::set_current_connection_id(6864);
         runtime.exec("BEGIN");
@@ -190,30 +179,29 @@ mod tests {
             .and_then(|waiters| waiters.0.lock().as_ref().map(|group| group.requests.len()))
             != Some(writers.len())
         {
-            assert!(Instant::now() < until, "the writers did not form a group");
+            assert!(Instant::now() < until);
             std::thread::sleep(Duration::from_millis(1));
         }
         let ops = KvAtomicOps::new(&runtime);
         execution_context::set_current_connection_id(6865);
         ops.incr_locked(CollectionModel::KV, "rate", "token", 10, None)
-            .expect("the writer in front");
+            .expect("");
         drop(gate);
         for writer in writers {
-            writer.join().expect("thread").expect("increment");
+            writer.join().expect("").expect("");
         }
         assert_eq!(
-            ops.get(CollectionModel::KV, "rate", "token").expect("read"),
+            ops.get(CollectionModel::KV, "rate", "token").expect(""),
             Some(Value::Integer(18))
         );
     }
-
     #[test]
     fn overflow_leaves_the_valid_prefix_on_the_scalar_path() {
-        let dir = tempfile::tempdir().expect("database directory");
+        let dir = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(crate::RedDBOptions::persistent(
             dir.path().join("overflow.rdb"),
         ))
-        .expect("open");
+        .expect("");
         let ops = KvAtomicOps::new(&runtime);
         ops.set(
             CollectionModel::KV,
@@ -223,36 +211,34 @@ mod tests {
             None,
             false,
         )
-        .expect("seed");
+        .expect("");
         let key = runtime.inner.rmw_locks.lock_for("rate", "token");
         {
             let _guard = key.lock();
             assert!(ops
                 .try_increment_group("rate", "token", Some(120000), &[1, 1])
-                .expect("preflight")
+                .expect("")
                 .is_none());
         }
         assert_eq!(
             ops.incr(CollectionModel::KV, "rate", "token", 1, Some(120000))
-                .expect("last valid value"),
+                .expect(""),
             i64::MAX
         );
         assert!(ops
             .incr(CollectionModel::KV, "rate", "token", 1, Some(120000))
             .is_err());
         assert_eq!(
-            ops.get(CollectionModel::KV, "rate", "token")
-                .expect("preserved"),
+            ops.get(CollectionModel::KV, "rate", "token").expect(""),
             Some(Value::Integer(i64::MAX))
         );
     }
-
     #[test]
     fn contended_increments_keep_each_result_and_watch_event_and_rollback_together() {
-        let dir = tempfile::tempdir().expect("database directory");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("rate.rdb"))
             .with_bounded_disk_residency(false);
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         assert!(runtime.db().store().config().embedded_wal_path.is_some());
         runtime.exec("CREATE KV rate");
         let ops = KvAtomicOps::new(&runtime);
@@ -264,7 +250,7 @@ mod tests {
             &["api".into()],
             false,
         )
-        .expect("tagged counter");
+        .expect("");
         for fail in [true, false] {
             let lock = runtime.inner.rmw_locks.lock_for("rate", "token");
             let gate = lock.lock();
@@ -300,26 +286,19 @@ mod tests {
                 .store(fail, Ordering::Release);
             drop(gate);
             assert_eq!(registered, writers.len());
-            let results: Vec<_> = writers
-                .into_iter()
-                .map(|t| t.join().expect("writer"))
-                .collect();
+            let results: Vec<_> = writers.into_iter().map(|t| t.join().expect("")).collect();
             let events = runtime
                 .kv_watch_events_since("rate", "token", 0, 128)
-                .expect("watch events");
+                .expect("");
             if fail {
                 assert!(results.iter().all(Result::is_err));
                 assert_eq!(events.len(), 1);
                 assert_eq!(
-                    ops.get(CollectionModel::KV, "rate", "token")
-                        .expect("original"),
+                    ops.get(CollectionModel::KV, "rate", "token").expect(""),
                     Some(Value::Integer(98))
                 );
             } else {
-                let mut returned: Vec<_> = results
-                    .into_iter()
-                    .collect::<Result<_, _>>()
-                    .expect("durable results");
+                let mut returned: Vec<_> = results.into_iter().collect::<Result<_, _>>().expect("");
                 returned.sort_unstable();
                 assert_eq!(returned, (99..=106).collect::<Vec<_>>());
                 assert_eq!(events.len(), 9);
@@ -330,11 +309,11 @@ mod tests {
             }
         }
         drop(runtime);
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             KvAtomicOps::new(&reopened)
                 .get(CollectionModel::KV, "rate", "token")
-                .expect("read"),
+                .expect(""),
             Some(Value::Integer(106))
         );
         assert_eq!(
@@ -342,23 +321,18 @@ mod tests {
             vec!["api".to_owned()]
         );
     }
-
     #[test]
     fn b47_paged_operational_directory_coalesces_plain_incr_and_decr_in_grouped_and_strict_modes() {
         use crate::api::DurabilityMode;
         use crate::storage::profile::StorageDeployPreset;
-
         for mode in [DurabilityMode::WalDurableGrouped, DurabilityMode::Strict] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let options = crate::RedDBOptions::persistent(dir.path().join("paged_counter.rdb"))
                 .with_storage_profile(StorageDeployPreset::Serverless.selection())
-                .expect("paged operational directory profile")
+                .expect("")
                 .with_durability_mode(mode);
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("open paged runtime");
-            assert!(
-                runtime.db().store().wal_lane_count() > 0,
-                "paged profile must expose WAL lanes"
-            );
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
+            assert!(runtime.db().store().wal_lane_count() > 0);
             runtime.exec("CREATE KV counters");
             let ops = KvAtomicOps::new(&runtime);
             ops.set(
@@ -369,7 +343,7 @@ mod tests {
                 None,
                 false,
             )
-            .expect("seed counter");
+            .expect("");
             let lock = runtime.inner.rmw_locks.lock_for("counters", "hot");
             for fail in [true, false] {
                 let gate = lock.lock();
@@ -399,7 +373,7 @@ mod tests {
                     }
                     std::thread::sleep(Duration::from_millis(1));
                 };
-                assert_eq!(registered, deltas.len(), "all 8 writers must coalesce");
+                assert_eq!(registered, deltas.len());
                 let fsyncs_before = runtime.db().store().wal_fsync_count();
                 runtime
                     .db()
@@ -407,26 +381,19 @@ mod tests {
                     .test_fail_deferred_wal_append
                     .store(fail, Ordering::Release);
                 drop(gate);
-                let results: Vec<_> = writers
-                    .into_iter()
-                    .map(|t| t.join().expect("writer"))
-                    .collect();
+                let results: Vec<_> = writers.into_iter().map(|t| t.join().expect("")).collect();
                 if fail {
                     assert!(results.iter().all(Result::is_err));
                     assert_eq!(
-                        ops.get(CollectionModel::KV, "counters", "hot")
-                            .expect("preserved after rollback"),
+                        ops.get(CollectionModel::KV, "counters", "hot").expect(""),
                         Some(Value::Integer(100))
                     );
                 } else {
-                    let returned: Vec<i64> = results
-                        .into_iter()
-                        .collect::<Result<_, _>>()
-                        .expect("coalesced results");
+                    let returned: Vec<i64> =
+                        results.into_iter().collect::<Result<_, _>>().expect("");
                     assert_eq!(returned.len(), deltas.len());
                     assert_eq!(
-                        ops.get(CollectionModel::KV, "counters", "hot")
-                            .expect("final value"),
+                        ops.get(CollectionModel::KV, "counters", "hot").expect(""),
                         Some(Value::Integer(108))
                     );
                     let fsyncs_used = runtime
@@ -434,25 +401,18 @@ mod tests {
                         .store()
                         .wal_fsync_count()
                         .saturating_sub(fsyncs_before);
-                    assert_eq!(
-                        fsyncs_used, 1,
-                        "8 coalesced paged KV INCR/DECR waiters in {mode:?} must share 1 WAL fsync, got {fsyncs_used}"
-                    );
+                    assert_eq!(fsyncs_used, 1);
                     if let Some(pager) = runtime.db().store().pager() {
-                        assert_eq!(
-                            pager.dirty_page_count(),
-                            0,
-                            "WAL-only coalesced counter chain must dirty 0 pager pages"
-                        );
+                        assert_eq!(pager.dirty_page_count(), 0);
                     }
                 }
             }
             drop(runtime);
-            let reopened = RedDBRuntime::with_options(options).expect("reopen paged runtime");
+            let reopened = RedDBRuntime::with_options(options).expect("");
             assert_eq!(
                 KvAtomicOps::new(&reopened)
                     .get(CollectionModel::KV, "counters", "hot")
-                    .expect("read after cold reopen"),
+                    .expect(""),
                 Some(Value::Integer(108))
             );
         }
@@ -491,7 +451,6 @@ fn replicated_increment_with_limit<const LIMIT: usize>(
 ) -> RedDBResult<i64> {
     use super::transactional_replication::CommitReceiptScope;
     use std::sync::atomic::Ordering;
-
     let waiters = &row.counter_waiters.get_or_init(Default::default).1;
     waiters.entering.fetch_add(1, Ordering::Relaxed);
     let guard = row.lock();
@@ -588,7 +547,7 @@ pub(super) fn increment(
     if !leader {
         return receive
             .recv()
-            .map_err(|_| RedDBError::Internal("counter publication was interrupted".into()))?
+            .map_err(|_| RedDBError::internal("counter publication was interrupted"))?
             .map_err(RedDBError::Internal);
     }
     let _key = row.lock();

@@ -5,7 +5,7 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
-        .expect("crates/reddb-rql has workspace root two levels up")
+        .expect("")
         .to_path_buf()
 }
 
@@ -22,10 +22,9 @@ fn rust_files_under(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(path) = stack.pop() {
-        let entries =
-            fs::read_dir(&path).unwrap_or_else(|err| panic!("read_dir {}: {err}", path.display()));
+        let entries = fs::read_dir(&path).unwrap_or_else(|err| panic!("{} {err}", path.display()));
         for entry in entries {
-            let path = entry.expect("dir entry").path();
+            let path = entry.expect("").path();
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
@@ -52,101 +51,51 @@ fn declares_fn(text: &str, name: &str) -> bool {
 fn rql_crate_owns_the_query_front_end() {
     let root = repo_root();
     let src = root.join("crates/reddb-rql/src");
-
     let lexer_rs = read(src.join("lexer.rs"));
     for name in ["Token", "Spanned", "LexerError"] {
-        assert!(
-            declares_type(&lexer_rs, name),
-            "reddb-rql/src/lexer.rs must declare the `{name}` lexer type"
-        );
+        assert!(declares_type(&lexer_rs, name));
     }
-    assert!(
-        declares_type(&lexer_rs, "Lexer"),
-        "reddb-rql/src/lexer.rs must declare the `Lexer` struct"
-    );
-
+    assert!(declares_type(&lexer_rs, "Lexer"));
     let error_rs = read(src.join("parser/error.rs"));
     for name in ["ParseErrorKind", "SafeTokenDisplay"] {
-        assert!(
-            declares_type(&error_rs, name),
-            "reddb-rql/src/parser/error.rs must declare the `{name}` parser type"
-        );
+        assert!(declares_type(&error_rs, name));
     }
-
     let core_rs = read(src.join("core.rs"));
-    assert!(
-        declares_type(&core_rs, "QueryExpr"),
-        "reddb-rql/src/core.rs must declare the `QueryExpr` AST enum"
-    );
+    assert!(declares_type(&core_rs, "QueryExpr"));
     let ast_rs = read(src.join("ast.rs"));
-    assert!(
-        declares_type(&ast_rs, "ExprSubquery"),
-        "reddb-rql/src/ast.rs must declare the `ExprSubquery` struct"
-    );
-
+    assert!(declares_type(&ast_rs, "ExprSubquery"));
     let sql_rs = read(src.join("sql.rs"));
     for name in ["SqlCommand", "FrontendStatement"] {
-        assert!(
-            declares_type(&sql_rs, name),
-            "reddb-rql/src/sql.rs must declare the `{name}` enum"
-        );
+        assert!(declares_type(&sql_rs, name));
     }
-    assert!(
-        declares_fn(&sql_rs, "parse_frontend"),
-        "reddb-rql/src/sql.rs must declare the `parse_frontend` entry point"
-    );
-
+    assert!(declares_fn(&sql_rs, "parse_frontend"));
     let analyzer_rs = read(src.join("analyzer.rs"));
     for name in [
         "analyze_create_table",
         "resolve_sql_type_name",
         "resolve_declared_data_type",
     ] {
-        assert!(
-            declares_fn(&analyzer_rs, name),
-            "reddb-rql/src/analyzer.rs must declare the `{name}` analyzer entry point"
-        );
+        assert!(declares_fn(&analyzer_rs, name));
     }
-
     let typing_rs = read(src.join("expr_typing.rs"));
     for name in ["TypedExpr", "TypedExprKind"] {
-        assert!(
-            declares_type(&typing_rs, name),
-            "reddb-rql/src/expr_typing.rs must declare the `{name}` type"
-        );
+        assert!(declares_type(&typing_rs, name));
     }
-    assert!(
-        declares_fn(&typing_rs, "type_expr"),
-        "reddb-rql/src/expr_typing.rs must declare the `type_expr` entry point"
-    );
-
+    assert!(declares_fn(&typing_rs, "type_expr"));
     let lowering_rs = read(src.join("sql_lowering.rs"));
     for name in ["filter_to_expr", "expr_to_filter"] {
-        assert!(
-            declares_fn(&lowering_rs, name),
-            "reddb-rql/src/sql_lowering.rs must declare the `{name}` lowering entry point"
-        );
+        assert!(declares_fn(&lowering_rs, name));
     }
-
     let filter_rank_rs = read(src.join("optimizer/filter_rank.rs"));
     for name in ["FilterRanker", "RankedFilter", "RankingConfig"] {
-        assert!(
-            declares_type(&filter_rank_rs, name),
-            "reddb-rql/src/optimizer/filter_rank.rs must declare the `{name}` struct"
-        );
+        assert!(declares_type(&filter_rank_rs, name));
     }
     let decorrelate_rs = read(src.join("optimizer/decorrelate.rs"));
     for name in ["Decorrelator", "SubqueryAnalysis"] {
-        assert!(
-            declares_type(&decorrelate_rs, name),
-            "reddb-rql/src/optimizer/decorrelate.rs must declare the `{name}` struct"
-        );
+        assert!(declares_type(&decorrelate_rs, name));
     }
     let stats_rs = read(src.join("optimizer/stats.rs"));
-    assert!(
-        declares_type(&stats_rs, "StatsCollector"),
-        "reddb-rql/src/optimizer/stats.rs must declare the `StatsCollector` struct"
-    );
+    assert!(declares_type(&stats_rs, "StatsCollector"));
 }
 
 #[test]
@@ -181,25 +130,15 @@ fn server_must_not_redeclare_the_query_front_end() {
         "filter_to_expr",
         "expr_to_filter",
     ];
-
     for path in rust_files_under(&server_src) {
         let raw = read(&path);
         let text = non_test_source(&raw);
         let rel = path.strip_prefix(&root).unwrap_or(path.as_path());
-
         for name in TYPE_NAMES {
-            assert!(
-                !declares_type(text, name),
-                "{} declares `{name}`; re-export `reddb_rql::{name}` instead of redeclaring it",
-                rel.display()
-            );
+            assert!(!declares_type(text, name));
         }
         for name in FRONT_END_FNS {
-            assert!(
-                !declares_fn(text, name),
-                "{} declares front-end entry point `{name}`; call `reddb_rql::{name}` instead",
-                rel.display()
-            );
+            assert!(!declares_fn(text, name));
         }
     }
 }
@@ -225,12 +164,8 @@ fn server_has_no_query_front_end_shims() {
         "planner/projections.rs",
         "planner/rewriter.rs",
     ] {
-        assert!(
-            !query.join(shim).exists(),
-            "storage/query/{shim} is a retired query-front-end shim"
-        );
+        assert!(!query.join(shim).exists());
     }
-
     let retired_modules = [
         "analyzer",
         "ast",
@@ -278,17 +213,9 @@ fn server_has_no_query_front_end_shims() {
             }
         }
     }
-    assert!(
-        violations.is_empty(),
-        "call sites still name retired storage::query front-end paths:\n{}",
-        violations.join("\n")
-    );
-
+    assert!(violations.is_empty());
     let query_mod = read(query.join("mod.rs"));
     for retired_module in retired_modules {
-        assert!(
-            !query_mod.contains(&format!("pub mod {retired_module};")),
-            "storage/query/mod.rs still exposes retired front-end module `{retired_module}`"
-        );
+        assert!(!query_mod.contains(&format!("pub mod {retired_module};")));
     }
 }

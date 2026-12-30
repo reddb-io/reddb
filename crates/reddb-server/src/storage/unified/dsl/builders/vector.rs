@@ -35,14 +35,12 @@ impl VectorQueryBuilder {
             expand_depth: 1,
         }
     }
-
     pub fn in_collection(mut self, name: impl Into<String>) -> Self {
         self.collections
             .get_or_insert_with(Vec::new)
             .push(name.into());
         self
     }
-
     pub fn in_collections(mut self, names: &[&str]) -> Self {
         let cols = self.collections.get_or_insert_with(Vec::new);
         for name in names {
@@ -50,36 +48,29 @@ impl VectorQueryBuilder {
         }
         self
     }
-
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
-
     pub fn min_similarity(mut self, threshold: f32) -> Self {
         self.min_similarity = threshold;
         self
     }
-
     pub fn in_slot(mut self, slot: impl Into<String>) -> Self {
         self.embedding_slot = Some(slot.into());
         self
     }
-
     pub fn vectors_only(mut self) -> Self {
         self.include_embeddings = false;
         self
     }
-
     pub fn expand_via(mut self, ref_type: RefType) -> Self {
         self.expand_refs = Some(ref_type);
         self
     }
-
     pub fn depth(mut self, depth: u32) -> Self {
         self.expand_depth = depth;
         self
     }
-
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_vector_query(self, store)
     }

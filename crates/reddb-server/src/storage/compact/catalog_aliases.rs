@@ -256,7 +256,6 @@ impl CanonicalCatalogPlan {
     pub(super) fn imported_count(&self) -> usize {
         self.aliases.iter().map(|a| a.missing.len()).sum::<usize>()
     }
-
     pub(super) fn restore(&self, store: &UnifiedStore) -> Result<()> {
         for alias in &self.aliases {
             let manager = store

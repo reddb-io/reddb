@@ -19,7 +19,6 @@ impl<P: PageStore> BTree<P> {
             writer: parking_lot::ReentrantMutex::new(()),
         }
     }
-
     pub fn with_root(pager: Arc<P>, root_page_id: u32) -> Self {
         Self {
             retirement_pin: Arc::new(()),
@@ -33,39 +32,32 @@ impl<P: PageStore> BTree<P> {
     pub fn root_page_id(&self) -> u32 {
         self.root_page_id.load(AtomicOrdering::Acquire)
     }
-
     pub fn new_verified(pager: Arc<P>) -> BTreeResult<Self> {
         Self::with_verified_root(pager, 0, reddb_file::page_proof::PageProofRoot::default())
     }
-
     pub fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
         let _writer = self.writer.lock();
         Some((self.root_page_id(), self.pager.sealed_digest()?))
     }
-
     fn change(&self) -> super::page_proofs::TreeChange<'_, P> {
         super::page_proofs::TreeChange::begin(&self.pager, &self.writer)
     }
-
     pub fn has_page_proofs(&self) -> bool {
         self.pager.has_page_proofs()
     }
-
     pub fn with_verified_root(
         pager: Arc<P>,
         root_page_id: u32,
         proof: reddb_file::page_proof::PageProofRoot,
     ) -> BTreeResult<Self> {
-        if root_page_id != 0 && proof.reference.page_id == 0 {
-            return Err(BTreeError::Corrupted(
-                "missing published page generation proof".into(),
-            ));
-        }
-        if root_page_id == 0 && proof.reference.page_id != 0 {
-            return Err(BTreeError::Corrupted(
-                "empty tree retains a published page generation proof".into(),
-            ));
-        }
+        crate::bail_if!(
+            root_page_id != 0 && proof.reference.page_id == 0,
+            BTreeError::Corrupted("missing published page generation proof".into(),)
+        );
+        crate::bail_if!(
+            root_page_id == 0 && proof.reference.page_id != 0,
+            BTreeError::Corrupted("empty tree retains a published page generation proof".into(),)
+        );
         Ok(Self {
             retirement_pin: Arc::new(()),
             pager: Arc::new(super::page_proofs::TreePageStore::verified(pager, proof)?),
@@ -74,27 +66,22 @@ impl<P: PageStore> BTree<P> {
             writer: parking_lot::ReentrantMutex::new(()),
         })
     }
-
     pub fn seal_page_proofs(
         &self,
     ) -> BTreeResult<Option<(u32, reddb_file::page_proof::PageProofRoot)>> {
         let _writer = self.writer.lock();
         Ok(self.pager.seal()?.map(|proof| (self.root_page_id(), proof)))
     }
-
     pub fn attach_prewritten_page_proofs(&self, proofs: &[(u32, [u8; 32])]) -> BTreeResult<()> {
         let _writer = self.writer.lock();
         Ok(self.pager.attach_prewritten_page_proofs(proofs)?)
     }
-
     pub fn is_empty(&self) -> bool {
         self.root_page_id() == 0
     }
-
     pub fn get(&self, key: &[u8]) -> BTreeResult<Option<Vec<u8>>> {
         self.get_with_budget(key, usize::MAX)
     }
-
     pub fn sorted_probe(&self) -> SortedProbe<'_, P> {
         SortedProbe {
             tree: self,
@@ -102,7 +89,6 @@ impl<P: PageStore> BTree<P> {
             last: Vec::new(),
         }
     }
-
     pub(super) fn leaf_for(&self, key: &[u8]) -> BTreeResult<Option<Page>> {
         let root_id = self.root_page_id();
         if root_id == 0 {
@@ -125,7 +111,6 @@ impl<P: PageStore> BTree<P> {
         let (_, page) = self.find_leaf_page(self.root_page_id(), key)?;
         Ok(Some(page))
     }
-
     pub fn get_with_budget(&self, key: &[u8], limit_bytes: usize) -> BTreeResult<Option<Vec<u8>>> {
         let root_id = self.root_page_id();
         if root_id == 0 {
@@ -163,7 +148,6 @@ impl<P: PageStore> BTree<P> {
             BorrowedLeafLookup::FollowRight(_) | BorrowedLeafLookup::NotFound => Ok(None),
         }
     }
-
     fn descend_and_probe_borrowed(
         &self,
         page_id: u32,
@@ -197,16 +181,12 @@ impl<P: PageStore> BTree<P> {
             "B-tree descent exceeds maximum depth".into(),
         ))
     }
-
     pub fn insert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let _change = self.change();
-        if key.len() > MAX_KEY_SIZE {
-            return Err(BTreeError::KeyTooLarge(key.len()));
-        }
+        crate::bail_if!(key.len() > MAX_KEY_SIZE, BTreeError::KeyTooLarge(key.len()));
         let stored = value_layout::encode(self.pager.as_ref(), value)?;
         self.insert_encoded(key, &stored)
     }
-
     pub(crate) fn insert_encoded(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let _change = self.change();
         let root_id = self.root_page_id();
@@ -215,7 +195,6 @@ impl<P: PageStore> BTree<P> {
         }
         self.insert_encoded_existing_root(root_id, key, value)
     }
-
     fn insert_encoded_new_root(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let mut page = self.pager.allocate_page(PageType::BTreeLeaf)?;
         clear_leaf_cells(&mut page);
@@ -227,7 +206,6 @@ impl<P: PageStore> BTree<P> {
         self.root_page_id.store(new_root, AtomicOrdering::Release);
         Ok(())
     }
-
     fn insert_encoded_existing_root(
         &self,
         root_id: u32,
@@ -287,20 +265,15 @@ impl<P: PageStore> BTree<P> {
         self.pager.write_page(page_id, page.clone())?;
         self.cache_rightmost_leaf(&new_leaf)?;
         self.insert_into_parent(path, page_id, &separator_key, new_leaf_id)?;
-
         Ok(())
     }
-
     pub fn upsert(&self, key: &[u8], value: &[u8]) -> BTreeResult<()> {
         let _change = self.change();
-        if key.len() > MAX_KEY_SIZE {
-            return Err(BTreeError::KeyTooLarge(key.len()));
-        }
+        crate::bail_if!(key.len() > MAX_KEY_SIZE, BTreeError::KeyTooLarge(key.len()));
         let root_id = self.root_page_id();
         if root_id == 0 {
             return self.insert(key, value);
         }
-
         let stored = value_layout::encode(self.pager.as_ref(), value)?;
         let (leaf_id, mut page, _) = self.find_leaf_for_write(root_id, key)?;
         let placed = self.upsert_in_leaf(&mut page, key, &stored)?;
@@ -310,7 +283,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(())
     }
-
     fn upsert_in_leaf(&self, page: &mut Page, key: &[u8], stored: &[u8]) -> BTreeResult<bool> {
         if let SearchResult::Found(pos) = search_leaf(page, key)? {
             let (_, old) = read_leaf_cell_borrowed(page, pos)?;
@@ -325,7 +297,6 @@ impl<P: PageStore> BTree<P> {
         }
         place_in_leaf(page, key, stored)
     }
-
     pub fn upsert_batch_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
         let _change = self.change();
         if let Some((key, _)) = items.iter().find(|(key, _)| key.len() > MAX_KEY_SIZE) {
@@ -340,7 +311,6 @@ impl<P: PageStore> BTree<P> {
             }
             return Ok(());
         }
-
         let mut current_leaf: Option<(u32, Page)> = None;
         for (key, value) in items {
             let stored = value_layout::encode(self.pager.as_ref(), value)?;
@@ -364,13 +334,11 @@ impl<P: PageStore> BTree<P> {
                 self.insert_encoded(key, &stored)?;
             }
         }
-
         if let Some((id, page)) = current_leaf.take() {
             self.write_batch_leaf(id, page)?;
         }
         Ok(())
     }
-
     fn write_batch_leaf(&self, id: u32, page: Page) -> BTreeResult<()> {
         if leaf_right_sibling(&page) == 0 {
             self.cache_rightmost_leaf(&page)?;
@@ -378,7 +346,6 @@ impl<P: PageStore> BTree<P> {
         self.pager.write_page(id, page)?;
         Ok(())
     }
-
     pub fn change_sorted(
         &self,
         removed: &[&[u8]],
@@ -464,16 +431,13 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(true)
     }
-
     pub fn bulk_insert_sorted(&self, items: &[(Vec<u8>, Vec<u8>)]) -> BTreeResult<()> {
         let _change = self.change();
         if items.is_empty() {
             return Ok(());
         }
         for (key, _) in items {
-            if key.len() > MAX_KEY_SIZE {
-                return Err(BTreeError::KeyTooLarge(key.len()));
-            }
+            crate::bail_if!(key.len() > MAX_KEY_SIZE, BTreeError::KeyTooLarge(key.len()));
         }
         let values: Vec<&[u8]> = items.iter().map(|(_, v)| v.as_slice()).collect();
         let (encoded_cells, first_oversize) =
@@ -482,14 +446,12 @@ impl<P: PageStore> BTree<P> {
             .iter()
             .map(|(idx, stored)| (items[*idx].0.as_slice(), stored.as_slice()))
             .collect();
-
         self.bulk_insert_encoded_sorted_locked(&encoded_items)?;
         if let Some(n) = first_oversize {
             return Err(BTreeError::ValueTooLarge(n));
         }
         Ok(())
     }
-
     pub fn bulk_insert_preencoded_sorted(
         &self,
         encoded_items: &[(&[u8], &[u8])],
@@ -499,13 +461,10 @@ impl<P: PageStore> BTree<P> {
             return Ok(());
         }
         for (key, _) in encoded_items {
-            if key.len() > MAX_KEY_SIZE {
-                return Err(BTreeError::KeyTooLarge(key.len()));
-            }
+            crate::bail_if!(key.len() > MAX_KEY_SIZE, BTreeError::KeyTooLarge(key.len()));
         }
         self.bulk_insert_encoded_sorted_locked(encoded_items)
     }
-
     fn bulk_insert_encoded_sorted_locked(&self, items: &[(&[u8], &[u8])]) -> BTreeResult<()> {
         let mut write_ring = (items.len() >= 64).then(RingBufferContext::bulk_write);
         let mut last_filled_leaf: Option<u32> = None;
@@ -540,7 +499,6 @@ impl<P: PageStore> BTree<P> {
             } else {
                 None
             };
-
             let (leaf_id, mut page, path) = match hint_leaf_id {
                 Some(id) => (id, self.pager.read_page(id)?, Vec::new()),
                 None => self.find_leaf_for_write(root_id, items[i].0)?,
@@ -575,7 +533,6 @@ impl<P: PageStore> BTree<P> {
                 if slot_end_after + cell_size > cells_start {
                     break;
                 }
-
                 let cell_offset = append_leaf_cell(&mut page, key, value, slot_end_after, None)?;
                 let new_slot_index = page.cell_count() as usize + inserted;
                 let slot_pos = leaf_slot_offset_for(new_slot_index);
@@ -584,11 +541,9 @@ impl<P: PageStore> BTree<P> {
                     data[slot_pos..slot_pos + 2]
                         .copy_from_slice(&(cell_offset as u16).to_le_bytes());
                 }
-
                 last_key_in_leaf = Some(key.to_vec());
                 inserted += 1;
             }
-
             if inserted > 0 {
                 let new_count = page.cell_count() as usize + inserted;
                 page.set_cell_count(new_count as u16);
@@ -608,10 +563,8 @@ impl<P: PageStore> BTree<P> {
                 last_filled_leaf = None;
             }
         }
-
         Ok(())
     }
-
     pub fn delete(&self, key: &[u8]) -> BTreeResult<bool> {
         let _change = self.change();
         let root_id = self.root_page_id();
@@ -645,7 +598,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(false)
     }
-
     fn finish_leaf_delete(
         &self,
         page: Page,
@@ -657,12 +609,10 @@ impl<P: PageStore> BTree<P> {
         let empty_root = page.cell_count() == 0 && page_id == root_id;
         let settled = first_key_kept && reference_dictionary::full_enough(&page, leaf_min_bytes())?;
         self.pager.write_page(page_id, page)?;
-
         *self
             .rightmost_leaf
             .write()
             .unwrap_or_else(|e| e.into_inner()) = None;
-
         if empty_root {
             self.pager.free_page(root_id)?;
             self.pager.reset_empty()?;
@@ -672,11 +622,9 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(())
     }
-
     pub fn cursor_first_frozen(&self) -> BTreeResult<BTreeCursor<P>> {
         Ok(self.cursor_first()?.with_immutable_leaves())
     }
-
     pub fn cursor_first(&self) -> BTreeResult<BTreeCursor<P>> {
         let root_id = self.root_page_id();
         if root_id == 0 {
@@ -692,7 +640,6 @@ impl<P: PageStore> BTree<P> {
             });
         }
         let first_leaf = self.find_first_leaf(root_id)?;
-
         Ok(BTreeCursor {
             _retirement_pin: Arc::clone(&self.retirement_pin),
             leaf_page_id: first_leaf,
@@ -704,7 +651,6 @@ impl<P: PageStore> BTree<P> {
             scan_ring: Some(RingBufferContext::bulk_read()),
         })
     }
-
     pub fn cursor_seek(&self, key: &[u8]) -> BTreeResult<BTreeCursor<P>> {
         let root_id = self.root_page_id();
         if root_id == 0 {
@@ -719,9 +665,7 @@ impl<P: PageStore> BTree<P> {
                 scan_ring: None,
             });
         }
-
         let (leaf_id, position) = self.find_leaf_and_position(root_id, key)?;
-
         Ok(BTreeCursor {
             _retirement_pin: Arc::clone(&self.retirement_pin),
             leaf_page_id: leaf_id,
@@ -733,36 +677,29 @@ impl<P: PageStore> BTree<P> {
             scan_ring: None,
         })
     }
-
     pub fn range(&self, start_key: &[u8], end_key: &[u8]) -> BTreeResult<Vec<(Vec<u8>, Vec<u8>)>> {
         let mut results = Vec::new();
         let mut cursor = self.cursor_seek(start_key)?;
-
         while let Some((key, value)) = cursor.next()? {
             if key.as_slice() > end_key {
                 break;
             }
             results.push((key, value));
         }
-
         Ok(results)
     }
-
     pub fn count(&self) -> BTreeResult<usize> {
         let root_id = self.root_page_id();
         if root_id == 0 {
             return Ok(0);
         }
-
         let mut count = 0;
         let mut cursor = self.cursor_first()?;
         while cursor.next()?.is_some() {
             count += 1;
         }
-
         Ok(count)
     }
-
     fn cache_rightmost_leaf(&self, page: &Page) -> BTreeResult<()> {
         let cached = if leaf_right_sibling(page) == 0 {
             leaf_high_key(page)?.map(|high| (page.page_id(), high))
@@ -774,14 +711,12 @@ impl<P: PageStore> BTree<P> {
         })? = cached;
         Ok(())
     }
-
     fn next_leaf_floor(&self, page: &Page) -> BTreeResult<Option<Vec<u8>>> {
         match next_occupied_leaf(self.pager.as_ref(), page)? {
             Some((_, following)) => Ok(Some(read_leaf_cell(&following, 0)?.0)),
             None => Ok(None),
         }
     }
-
     fn leaf_ceiling(
         &self,
         leaf_id: u32,
@@ -796,7 +731,6 @@ impl<P: PageStore> BTree<P> {
             None => self.next_leaf_floor(page),
         }
     }
-
     fn leaf_upper_bound(&self, leaf_id: u32, path: &[u32]) -> BTreeResult<Option<Vec<u8>>> {
         let mut child_id = leaf_id;
         for &parent_id in path.iter().rev() {
@@ -817,7 +751,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(None)
     }
-
     fn find_leaf_and_position(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, usize)> {
         let mut current_id = page_id;
         for _ in 0..64 {
@@ -849,7 +782,6 @@ impl<P: PageStore> BTree<P> {
             "B-tree descent exceeds maximum depth".into(),
         ))
     }
-
     #[cfg(feature = "full")]
     pub(crate) fn visit_keys_descending<E>(
         &self,
@@ -863,11 +795,10 @@ impl<P: PageStore> BTree<P> {
         }
         let mut pending = vec![(root_id, 1usize)];
         while let Some((page_id, depth)) = pending.pop() {
-            if depth > MAX_TREE_DEPTH {
-                return Err(BTreeError::Corrupted(
-                    "B-tree descent exceeds maximum depth".into(),
-                ));
-            }
+            crate::bail_if!(
+                depth > MAX_TREE_DEPTH,
+                BTreeError::Corrupted("B-tree descent exceeds maximum depth".into(),)
+            );
             let step = self
                 .pager
                 .with_read_page(page_id, |page| match page.page_type()? {
@@ -912,19 +843,16 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(Ok(()))
     }
-
     pub(crate) fn try_visit_keys_from_borrowed<E>(
         &self,
         seek_key: &[u8],
         mut visit: impl FnMut(&[u8]) -> Result<std::ops::ControlFlow<()>, E>,
     ) -> BTreeResult<Result<bool, E>> {
         const MAX_BORROWED_LEAF_HOPS: usize = 4;
-
         let root_id = self.root_page_id();
         if root_id == 0 {
             return Ok(Ok(true));
         }
-
         enum Step<E> {
             Child(u32),
             Done,
@@ -932,13 +860,11 @@ impl<P: PageStore> BTree<P> {
             NeedsFallback,
             Hop { next_leaf: u32, high_key: Vec<u8> },
         }
-
         let mut current_id = root_id;
         let mut visited_leaves = [0u32; MAX_BORROWED_LEAF_HOPS + 1];
         let mut visited_len = 0usize;
         let mut next_hop: Option<(u32, Vec<u8>)> = None;
         let mut reached_leaf = false;
-
         for _ in 0..64 {
             let step =
                 self.pager
@@ -980,7 +906,6 @@ impl<P: PageStore> BTree<P> {
                             other
                         ))),
                     })??;
-
             match step {
                 Step::Child(child_id) => current_id = child_id,
                 Step::Done => return Ok(Ok(true)),
@@ -998,31 +923,27 @@ impl<P: PageStore> BTree<P> {
                 }
             }
         }
-
-        if !reached_leaf {
-            return Err(BTreeError::Corrupted(
-                "B-tree descent exceeds maximum depth".into(),
-            ));
-        }
-
+        crate::bail_if!(
+            !reached_leaf,
+            BTreeError::Corrupted("B-tree descent exceeds maximum depth".into(),)
+        );
         let mut hops = 0usize;
         while let Some((leaf_id, prev_high_key)) = next_hop.take() {
             if hops >= MAX_BORROWED_LEAF_HOPS {
                 return Ok(Ok(false));
             }
-            if visited_leaves[..visited_len].contains(&leaf_id) {
-                return Err(BTreeError::Corrupted("leaf chain contains a cycle".into()));
-            }
+            crate::bail_if!(
+                visited_leaves[..visited_len].contains(&leaf_id),
+                BTreeError::Corrupted("leaf chain contains a cycle".into())
+            );
             visited_leaves[visited_len] = leaf_id;
             visited_len += 1;
             hops += 1;
-
             let step = self.pager.with_read_page(leaf_id, |page| {
-                if page.page_type()? != PageType::BTreeLeaf {
-                    return Err(BTreeError::Corrupted(
-                        "cursor reached a non-leaf page".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    page.page_type()? != PageType::BTreeLeaf,
+                    BTreeError::Corrupted("cursor reached a non-leaf page".into(),)
+                );
                 let cells = usize::from(page.cell_count());
                 let next_leaf = leaf_right_sibling(page);
                 if cells == 0 {
@@ -1033,11 +954,10 @@ impl<P: PageStore> BTree<P> {
                     });
                 }
                 let (first_key, _) = read_leaf_cell_borrowed(page, 0)?;
-                if first_key <= prev_high_key.as_slice() {
-                    return Err(BTreeError::Corrupted(
-                        "leaf chain does not advance its key range".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    first_key <= prev_high_key.as_slice(),
+                    BTreeError::Corrupted("leaf chain does not advance its key range".into(),)
+                );
                 for pos in 0..cells {
                     let (cell_key, _) = read_leaf_cell_borrowed(page, pos)?;
                     match visit(cell_key) {
@@ -1056,7 +976,6 @@ impl<P: PageStore> BTree<P> {
                     })
                 }
             })??;
-
             match step {
                 Step::Child(_) => unreachable!("leaf hop never returns Child"),
                 Step::Done => return Ok(Ok(true)),
@@ -1070,10 +989,8 @@ impl<P: PageStore> BTree<P> {
                 }
             }
         }
-
         Ok(Ok(true))
     }
-
     fn find_leaf_page(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Page)> {
         let mut current_id = page_id;
         for _ in 0..64 {
@@ -1100,16 +1017,13 @@ impl<P: PageStore> BTree<P> {
             "B-tree descent exceeds maximum depth".into(),
         ))
     }
-
     fn find_leaf(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Vec<u32>)> {
         let (leaf_id, (), path) = self.descend(page_id, key, |_| ())?;
         Ok((leaf_id, path))
     }
-
     fn find_leaf_for_write(&self, page_id: u32, key: &[u8]) -> BTreeResult<(u32, Page, Vec<u32>)> {
         self.descend(page_id, key, Page::clone)
     }
-
     fn descend<R>(
         &self,
         page_id: u32,
@@ -1145,7 +1059,6 @@ impl<P: PageStore> BTree<P> {
             "B-tree descent exceeds maximum depth".into(),
         ))
     }
-
     pub(crate) fn find_first_leaf(&self, page_id: u32) -> BTreeResult<u32> {
         let mut current_id = page_id;
         for _ in 0..64 {
@@ -1165,7 +1078,6 @@ impl<P: PageStore> BTree<P> {
             "leftmost-leaf descent exceeds maximum depth".into(),
         ))
     }
-
     fn split_leaf(
         &self,
         page: &mut Page,
@@ -1191,7 +1103,6 @@ impl<P: PageStore> BTree<P> {
             }
         }
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-
         for i in 0..cell_count {
             entries.push(read_leaf_cell(page, i)?);
         }
@@ -1222,23 +1133,21 @@ impl<P: PageStore> BTree<P> {
         write_leaf_entries(page, &entries[..mid])?;
         write_leaf_entries(&mut new_page, &entries[mid..])?;
         let separator = entries[mid].0.clone();
-
         new_page.update_checksum();
         let new_page_id = new_page.page_id();
         self.pager.write_page(new_page_id, new_page.clone())?;
         if old_next != 0 {
             let mut successor = self.pager.read_page(old_next)?;
-            if successor.page_type()? != PageType::BTreeLeaf {
-                return Err(BTreeError::Corrupted("invalid split successor type".into()));
-            }
+            crate::bail_if!(
+                successor.page_type()? != PageType::BTreeLeaf,
+                BTreeError::Corrupted("invalid split successor type".into())
+            );
             set_prev_leaf(&mut successor, new_page_id);
             successor.update_checksum();
             self.pager.write_page(old_next, successor)?;
         }
-
         Ok((new_page, separator))
     }
-
     fn insert_into_parent(
         &self,
         mut path: Vec<u32>,
@@ -1274,7 +1183,6 @@ impl<P: PageStore> BTree<P> {
             key = std::borrow::Cow::Owned(separator);
         }
     }
-
     fn split_interior(
         &self,
         page: &mut Page,
@@ -1288,23 +1196,18 @@ impl<P: PageStore> BTree<P> {
             .iter()
             .position(|child| *child == left_child)
             .unwrap_or(key_insert_pos);
-
         keys.insert(key_insert_pos, new_key.to_vec());
         children.insert(child_insert_pos + 1, right_child);
         let mid = interior_split_point(&keys)?;
         let separator = keys[mid].clone();
         let mut new_page = self.pager.allocate_page(PageType::BTreeInterior)?;
-
         write_interior_entries(page, &keys[..mid], &children[..mid + 1])?;
         write_interior_entries(&mut new_page, &keys[mid + 1..], &children[mid + 1..])?;
-
         new_page.update_checksum();
         let new_page_id = new_page.page_id();
         self.pager.write_page(new_page_id, new_page)?;
-
         Ok((new_page_id, separator))
     }
-
     fn rebalance_leaf(&self, leaf_id: u32, mut path: Vec<u32>) -> BTreeResult<()> {
         if let Some(parent_id) = self.rebalance_leaf_step(leaf_id, &path)? {
             path.pop();
@@ -1312,20 +1215,16 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(())
     }
-
     fn rebalance_leaf_step(&self, leaf_id: u32, path: &[u32]) -> BTreeResult<Option<u32>> {
         if path.is_empty() {
             return Ok(None);
         }
-
         let root_id = self.root_page_id();
         if leaf_id == root_id {
             return Ok(None);
         }
-
         let mut leaf = self.pager.read_page(leaf_id)?;
         let min_bytes = leaf_min_bytes();
-
         let parent_id = *path.last().ok_or_else(|| {
             BTreeError::Corrupted("rebalance_leaf: path unexpectedly empty".into())
         })?;
@@ -1344,7 +1243,6 @@ impl<P: PageStore> BTree<P> {
         }
         let mut leaf_entries = read_leaf_entries(&leaf)?;
         let (mut parent_keys, mut parent_children) = read_interior_keys_children(&parent)?;
-
         let child_index = parent_children
             .iter()
             .position(|&id| id == leaf_id)
@@ -1366,7 +1264,6 @@ impl<P: PageStore> BTree<P> {
                 }
             }
         }
-
         if full_enough {
             return Ok(None);
         }
@@ -1391,27 +1288,22 @@ impl<P: PageStore> BTree<P> {
                 moved.append(&mut leaf_entries);
                 leaf_entries = moved;
             }
-
             if borrowed {
                 write_leaf_entries(&mut left, &left_entries)?;
                 left.update_checksum();
                 self.pager.write_page(left_id, left)?;
-
                 write_leaf_entries(&mut leaf, &leaf_entries)?;
                 leaf.update_checksum();
                 self.pager.write_page(leaf_id, leaf)?;
-
                 if let Some((first_key, _)) = leaf_entries.first() {
                     parent_keys[child_index - 1] = first_key.clone();
                     write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
                     parent.update_checksum();
                     self.pager.write_page(parent_id, parent)?;
                 }
-
                 return Ok(None);
             }
         }
-
         if child_index + 1 < parent_children.len() {
             let right_id = parent_children[child_index + 1];
             let mut right = self.pager.read_page(right_id)?;
@@ -1429,23 +1321,19 @@ impl<P: PageStore> BTree<P> {
             if borrowed {
                 leaf_entries.extend(right_entries.drain(..taken));
             }
-
             if borrowed {
                 write_leaf_entries(&mut right, &right_entries)?;
                 right.update_checksum();
                 self.pager.write_page(right_id, right)?;
-
                 write_leaf_entries(&mut leaf, &leaf_entries)?;
                 leaf.update_checksum();
                 self.pager.write_page(leaf_id, leaf)?;
-
                 if let Some((first_key, _)) = right_entries.first() {
                     parent_keys[child_index] = first_key.clone();
                     write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
                     parent.update_checksum();
                     self.pager.write_page(parent_id, parent)?;
                 }
-
                 return Ok(None);
             }
         }
@@ -1459,7 +1347,6 @@ impl<P: PageStore> BTree<P> {
                 leaf_entries = left_entries.split_off(kept);
             } else {
                 write_leaf_entries(&mut left, &left_entries)?;
-
                 let next_leaf = read_next_leaf(&leaf);
                 set_next_leaf(&mut left, next_leaf);
                 if next_leaf != 0 {
@@ -1468,32 +1355,26 @@ impl<P: PageStore> BTree<P> {
                     next.update_checksum();
                     self.pager.write_page(next_leaf, next)?;
                 }
-
                 left.update_checksum();
                 self.pager.write_page(left_id, left)?;
                 self.pager.free_page(leaf_id)?;
-
                 parent_keys.remove(child_index - 1);
                 parent_children.remove(child_index);
                 write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
                 parent.update_checksum();
                 self.pager.write_page(parent_id, parent)?;
-
                 return Ok(Some(parent_id));
             }
         }
-
         if child_index + 1 < parent_children.len() {
             let right_id = parent_children[child_index + 1];
             let right = self.pager.read_page(right_id)?;
             let right_entries = read_leaf_entries(&right)?;
-
             leaf_entries.extend(right_entries);
             if !leaf_entries_fit(&leaf_entries) {
                 return Ok(None);
             }
             write_leaf_entries(&mut leaf, &leaf_entries)?;
-
             let next_leaf = read_next_leaf(&right);
             set_next_leaf(&mut leaf, next_leaf);
             if next_leaf != 0 {
@@ -1502,30 +1383,24 @@ impl<P: PageStore> BTree<P> {
                 next.update_checksum();
                 self.pager.write_page(next_leaf, next)?;
             }
-
             leaf.update_checksum();
             self.pager.write_page(leaf_id, leaf)?;
             self.pager.free_page(right_id)?;
-
             parent_keys.remove(child_index);
             parent_children.remove(child_index + 1);
             write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
             parent.update_checksum();
             self.pager.write_page(parent_id, parent)?;
-
             return Ok(Some(parent_id));
         }
-
         Ok(None)
     }
-
     fn rebalance_interior(&self, mut node_id: u32, mut path: Vec<u32>) -> BTreeResult<()> {
         while let Some(parent_id) = self.rebalance_interior_step(node_id, &mut path)? {
             node_id = parent_id;
         }
         Ok(())
     }
-
     fn rebalance_interior_step(
         &self,
         node_id: u32,
@@ -1535,7 +1410,6 @@ impl<P: PageStore> BTree<P> {
         let mut node = self.pager.read_page(node_id)?;
         let (mut node_keys, mut node_children) = read_interior_keys_children(&node)?;
         let min_bytes = interior_min_bytes();
-
         if node_id == root_id {
             if node_keys.is_empty() {
                 let next_root = node_children.first().copied().unwrap_or(0);
@@ -1544,28 +1418,22 @@ impl<P: PageStore> BTree<P> {
             }
             return Ok(None);
         }
-
         if interior_entries_size(&node_keys) >= min_bytes {
             return Ok(None);
         }
-
-        let parent_id = match path.pop() {
-            Some(id) => id,
-            None => return Ok(None),
+        let Some(parent_id) = path.pop() else {
+            return Ok(None);
         };
         let mut parent = self.pager.read_page(parent_id)?;
         let (mut parent_keys, mut parent_children) = read_interior_keys_children(&parent)?;
-
         let child_index = parent_children
             .iter()
             .position(|&id| id == node_id)
             .ok_or_else(|| BTreeError::Corrupted("Interior missing from parent".into()))?;
-
         if child_index > 0 {
             let left_id = parent_children[child_index - 1];
             let mut left = self.pager.read_page(left_id)?;
             let (mut left_keys, mut left_children) = read_interior_keys_children(&left)?;
-
             if let Some(borrow_key) = left_keys.last().cloned() {
                 let borrow_size = interior_key_size(&borrow_key);
                 if interior_entries_size(&left_keys).saturating_sub(borrow_size) >= min_bytes
@@ -1580,33 +1448,26 @@ impl<P: PageStore> BTree<P> {
                     let borrowed_child = left_children.pop().ok_or_else(|| {
                         BTreeError::Corrupted("rebalance_interior: left_children empty".into())
                     })?;
-
                     node_keys.insert(0, parent_key);
                     node_children.insert(0, borrowed_child);
                     parent_keys[child_index - 1] = borrowed_key;
-
                     write_interior_entries(&mut left, &left_keys, &left_children)?;
                     left.update_checksum();
                     self.pager.write_page(left_id, left)?;
-
                     write_interior_entries(&mut node, &node_keys, &node_children)?;
                     node.update_checksum();
                     self.pager.write_page(node_id, node)?;
-
                     write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
                     parent.update_checksum();
                     self.pager.write_page(parent_id, parent)?;
-
                     return Ok(None);
                 }
             }
         }
-
         if child_index + 1 < parent_children.len() {
             let right_id = parent_children[child_index + 1];
             let mut right = self.pager.read_page(right_id)?;
             let (mut right_keys, mut right_children) = read_interior_keys_children(&right)?;
-
             if let Some(borrow_key) = right_keys.first().cloned() {
                 let borrow_size = interior_key_size(&borrow_key);
                 if interior_entries_size(&right_keys).saturating_sub(borrow_size) >= min_bytes
@@ -1615,23 +1476,18 @@ impl<P: PageStore> BTree<P> {
                     let parent_key = parent_keys[child_index].clone();
                     let new_parent_key = right_keys.remove(0);
                     let borrowed_child = right_children.remove(0);
-
                     node_keys.push(parent_key);
                     node_children.push(borrowed_child);
                     parent_keys[child_index] = new_parent_key;
-
                     write_interior_entries(&mut right, &right_keys, &right_children)?;
                     right.update_checksum();
                     self.pager.write_page(right_id, right)?;
-
                     write_interior_entries(&mut node, &node_keys, &node_children)?;
                     node.update_checksum();
                     self.pager.write_page(node_id, node)?;
-
                     write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
                     parent.update_checksum();
                     self.pager.write_page(parent_id, parent)?;
-
                     return Ok(None);
                 }
             }
@@ -1654,23 +1510,18 @@ impl<P: PageStore> BTree<P> {
         if let Some((left_id, mut left, mut left_keys, mut left_children)) = left_merge {
             let parent_key = parent_keys.remove(child_index - 1);
             parent_children.remove(child_index);
-
             left_keys.push(parent_key);
             left_keys.extend(node_keys);
             left_children.extend(node_children);
-
             write_interior_entries(&mut left, &left_keys, &left_children)?;
             left.update_checksum();
             self.pager.write_page(left_id, left)?;
             self.pager.free_page(node_id)?;
-
             write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
             parent.update_checksum();
             self.pager.write_page(parent_id, parent)?;
-
             return Ok(Some(parent_id));
         }
-
         if child_index + 1 < parent_children.len() {
             let right_id = parent_children[child_index + 1];
             let right = self.pager.read_page(right_id)?;
@@ -1683,24 +1534,19 @@ impl<P: PageStore> BTree<P> {
             ) {
                 let parent_key = parent_keys.remove(child_index);
                 parent_children.remove(child_index + 1);
-
                 node_keys.push(parent_key);
                 node_keys.extend(right_keys);
                 node_children.extend(right_children);
-
                 write_interior_entries(&mut node, &node_keys, &node_children)?;
                 node.update_checksum();
                 self.pager.write_page(node_id, node)?;
                 self.pager.free_page(right_id)?;
-
                 write_interior_entries(&mut parent, &parent_keys, &parent_children)?;
                 parent.update_checksum();
                 self.pager.write_page(parent_id, parent)?;
-
                 return Ok(Some(parent_id));
             }
         }
-
         if node_keys.is_empty() {
             self.lend_to_keyless_interior(
                 node,
@@ -1762,19 +1608,15 @@ impl<P: PageStore> BTree<P> {
             (key, [only_child, child])
         };
         parent_keys[separator_index] = lent_key;
-
         write_interior_entries(&mut sibling, &sibling_keys, &sibling_children)?;
         sibling.update_checksum();
         self.pager.write_page(sibling_id, sibling)?;
-
         write_interior_entries(&mut node, &[pulled_down], &node_children)?;
         node.update_checksum();
         let node_id = node.page_id();
         self.pager.write_page(node_id, node)?;
-
         self.write_interior_or_split(parent, &parent_keys, parent_children, path)
     }
-
     fn write_interior_or_split(
         &self,
         mut page: Page,
@@ -1800,7 +1642,6 @@ impl<P: PageStore> BTree<P> {
         self.pager.write_page(page_id, page)?;
         self.insert_into_parent(path.to_vec(), page_id, &keys[mid], right_id)
     }
-
     fn chain_predecessor(&self, leaf_id: u32, path: &[u32]) -> BTreeResult<u32> {
         let mut child = leaf_id;
         for &ancestor in path.iter().rev() {
@@ -1842,7 +1683,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(0)
     }
-
     fn remove_leaf_under_keyless_parent(
         &self,
         leaf_id: u32,
@@ -1864,7 +1704,6 @@ impl<P: PageStore> BTree<P> {
             self.pager.write_page(next, page)?;
         }
         self.pager.free_page(leaf_id)?;
-
         let mut child = leaf_id;
         for depth in (0..path.len()).rev() {
             let page_id = path[depth];

@@ -86,33 +86,24 @@ fn verify_recovery(path: &Path) {
 fn sealed_resident_native_base_replays_commits_after_process_death() {
     if let Some(path) = std::env::var_os(CHILD) {
         let path = Path::new(&path);
-        if std::env::var("REDDB_RESIDENT_GENERATION_PHASE").expect("phase") == "verify" {
+        if std::env::var("REDDB_RESIDENT_GENERATION_PHASE").expect("") == "verify" {
             verify_recovery(path);
             return;
         }
-        let store = UnifiedStore::open(path).expect("resident writer");
+        let store = UnifiedStore::open(path).expect("");
         insert(&store, 3, "inserted");
-        assert!(store
-            .delete("records", EntityId::new(2))
-            .expect("committed delete"));
+        assert!(store.delete("records", EntityId::new(2)).expect(""));
         std::process::exit(0);
     }
-    let directory = tempfile::tempdir().expect("isolated native file");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("resident.rdb");
     {
-        let store = UnifiedStore::open(&path).expect("resident store");
+        let store = UnifiedStore::open(&path).expect("");
         insert(&store, 1, "original");
         insert(&store, 2, "deleted");
-        store.persist().expect("seal resident base");
-        let header = store
-            .pager()
-            .expect("native pager")
-            .header()
-            .expect("header");
-        assert!(
-            !header.requires_disk_residency(),
-            "exercise the native resident path"
-        );
+        store.persist().expect("");
+        let header = store.pager().expect("").header().expect("");
+        assert!(!header.requires_disk_residency());
         assert_ne!(
             header.required_capabilities & reddb_file::file_format::FILE_CAPABILITY_TREE_PROOFS,
             0
@@ -121,11 +112,7 @@ fn sealed_resident_native_base_replays_commits_after_process_death() {
     let (root, original) = collection_root(&path, "records");
     run_child(&path, "write");
     let (after_root, after) = collection_root(&path, "records");
-    assert_eq!(after_root, root, "commits must retain the published base");
-    assert_eq!(
-        after.as_bytes(),
-        original.as_bytes(),
-        "a sealed base must stay immutable"
-    );
+    assert_eq!(after_root, root);
+    assert_eq!(after.as_bytes(), original.as_bytes());
     run_child(&path, "verify");
 }

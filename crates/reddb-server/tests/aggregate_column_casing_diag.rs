@@ -10,19 +10,16 @@ fn col_names(r: &RuntimeQueryResult) -> Vec<String> {
 
 fn seed(rt: &RedDBRuntime) {
     rt.execute_query("CREATE TABLE t (id INT, amount INT)")
-        .expect("create t");
+        .expect("");
     rt.execute_query("INSERT INTO t (id, amount) VALUES (1, 10), (2, 20), (3, 30)")
-        .expect("insert t");
+        .expect("");
 }
 
 fn run(rt: &RedDBRuntime, label: &str, sql: &str) -> Vec<String> {
     let r = rt
         .execute_query(sql)
-        .unwrap_or_else(|e| panic!("query failed [{label}]: {sql}\n  err: {e}"));
-    assert!(
-        !r.result.records.is_empty(),
-        "no rows returned for [{label}]: {sql}"
-    );
+        .unwrap_or_else(|e| panic!("{label} {sql} {e}"));
+    assert!(!r.result.records.is_empty());
     let names = col_names(&r);
     println!("[{label:<28}] {sql}\n    -> columns: {names:?}");
     names
@@ -30,9 +27,8 @@ fn run(rt: &RedDBRuntime, label: &str, sql: &str) -> Vec<String> {
 
 #[test]
 fn aggregate_column_name_casing_diag() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     seed(&rt);
-
     println!("\n===== AGGREGATE COLUMN-NAME CASING DIAGNOSTIC =====\n");
     let count_lower_plain = run(&rt, "count-lower-plain", "SELECT count(*) FROM t");
     let count_upper_plain = run(&rt, "COUNT-upper-plain", "SELECT COUNT(*) FROM t");
@@ -74,7 +70,6 @@ fn aggregate_column_name_casing_diag() {
         "SUM-upper-multi",
         "SELECT COUNT(*), SUM(amount) FROM t",
     );
-
     println!("\n===== SUMMARY =====");
     println!("COUNT plain : lower={count_lower_plain:?}  upper={count_upper_plain:?}");
     println!("SUM   plain : lower={sum_lower_plain:?}  upper={sum_upper_plain:?}");
@@ -92,7 +87,6 @@ fn aggregate_column_name_casing_diag() {
     };
     let count_of = |n: &[String]| agg_of(n, "count(");
     let sum_of = |n: &[String]| agg_of(n, "sum(");
-
     let observed = [
         ("count-lower-plain", count_of(&count_lower_plain)),
         ("COUNT-upper-plain", count_of(&count_upper_plain)),
@@ -107,7 +101,6 @@ fn aggregate_column_name_casing_diag() {
         ("COUNT-upper-multi", count_of(&sum_lower_mixed)),
         ("SUM-upper-multi", sum_of(&sum_lower_mixed)),
     ];
-
     println!("AGGREGATE COLUMN KEY PER FORM:");
     for (label, name) in &observed {
         println!("  {label:<24} -> {name:?}");
@@ -123,14 +116,9 @@ fn aggregate_column_name_casing_diag() {
         .filter(|(l, _)| l.to_ascii_lowercase().contains("sum"))
         .map(|(_, n)| n)
         .collect();
-
     let count_consistent = count_keys.windows(2).all(|w| w[0] == w[1]);
     let sum_consistent = sum_keys.windows(2).all(|w| w[0] == w[1]);
-
     println!("COUNT keys consistent across all forms? {count_consistent} ({count_keys:?})");
     println!("SUM   keys consistent across all forms? {sum_consistent} ({sum_keys:?})");
-    assert!(
-        count_consistent && sum_consistent,
-        "INCONSISTENT aggregate column-name casing reproduced. See per-form keys above."
-    );
+    assert!(count_consistent && sum_consistent);
 }

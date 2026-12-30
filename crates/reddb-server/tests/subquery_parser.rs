@@ -22,20 +22,16 @@ fn dos_limit_deeply_nested_select_subquery_does_not_overflow_stack() {
         .spawn(|| {
             let input = subquery_grammar::nested_scalar_subquery(200);
             let err = parser::parse(&input).expect_err("must error, not panic");
-            assert!(
-                matches!(
-                    err.kind,
-                    ParseErrorKind::DepthLimit {
-                        limit_name: "max_depth",
-                        ..
-                    } | ParseErrorKind::Syntax
-                ),
-                "expected DepthLimit or Syntax (Phase A), got: {:?}",
-                err.kind
-            );
+            assert!(matches!(
+                err.kind,
+                ParseErrorKind::DepthLimit {
+                    limit_name: "max_depth",
+                    ..
+                } | ParseErrorKind::Syntax
+            ));
         })
-        .expect("spawn deep-SELECT thread");
-    handle.join().expect("deep-SELECT thread must not panic");
+        .expect("");
+    handle.join().expect("");
 }
 
 #[test]
@@ -53,22 +49,16 @@ fn dos_limit_deeply_nested_from_subquery_returns_depth_limit() {
                 s.push_str(&format!(") AS a{}", i));
             }
             let err = parser::parse(&s).expect_err("must error, not panic");
-            assert!(
-                matches!(
-                    err.kind,
-                    ParseErrorKind::DepthLimit {
-                        limit_name: "max_depth",
-                        ..
-                    } | ParseErrorKind::Syntax
-                ),
-                "expected DepthLimit or Syntax (Phase A), got: {:?}",
-                err.kind
-            );
+            assert!(matches!(
+                err.kind,
+                ParseErrorKind::DepthLimit {
+                    limit_name: "max_depth",
+                    ..
+                } | ParseErrorKind::Syntax
+            ));
         })
-        .expect("spawn deep-FROM-subquery thread");
-    handle
-        .join()
-        .expect("deep-FROM-subquery thread must not panic");
+        .expect("");
+    handle.join().expect("");
 }
 
 proptest! {
@@ -77,28 +67,24 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_where_in_subquery_no_panic(
         s in subquery_grammar::where_in_subquery_stmt(),
     ) {
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_where_exists_subquery_no_panic(
         s in subquery_grammar::where_exists_subquery_stmt(),
     ) {
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_scalar_subquery_no_panic(
         s in subquery_grammar::scalar_subquery_stmt(),
     ) {
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_from_aliased_subquery_roundtrips(
         s in subquery_grammar::from_aliased_subquery_stmt(),
@@ -109,14 +95,12 @@ proptest! {
             "FROM (SELECT …) AS sub did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_correlated_subquery_no_panic(
         s in subquery_grammar::correlated_subquery_stmt(),
     ) {
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_subquery_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -131,7 +115,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<SubqueryParser>(&s);
     }
-
     #[test]
     fn proptest_subquery_depth_limit_enforced(
         depth in 40usize..120,

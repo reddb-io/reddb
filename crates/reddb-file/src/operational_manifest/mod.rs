@@ -40,7 +40,6 @@ impl CollectionState {
             Self::PendingDrop => "pending_drop",
         }
     }
-
     fn parse(value: &str) -> io::Result<Self> {
         match value {
             "active" => Ok(Self::Active),
@@ -81,7 +80,6 @@ impl AppendOnlySegmentState {
             Self::PendingDrop => "pending_drop",
         }
     }
-
     fn parse(value: &str) -> io::Result<Self> {
         match value {
             "active" => Ok(Self::Active),
@@ -162,7 +160,6 @@ impl<V: Vfs> OperationalManifest<V> {
             cache: Default::default(),
         }
     }
-
     pub fn recover_or_bootstrap(&self, existing_collections: &[String]) -> io::Result<Vec<String>> {
         self.recover_interrupted_fork_promotions()?;
         self.ensure_dirs()?;
@@ -192,12 +189,10 @@ impl<V: Vfs> OperationalManifest<V> {
                 manifest
             }
         };
-
         let protected_paths = self.protected_collection_paths(&manifest)?;
         self.quarantine_unreferenced_collection_files(&protected_paths)?;
         self.quarantine_unreferenced_append_only_segments(&manifest)?;
         self.validate_manifest_artifacts(&manifest)?;
-
         let pending_drops = manifest
             .collections
             .iter()
@@ -247,16 +242,13 @@ impl<V: Vfs> OperationalManifest<V> {
             self.quarantine_unreferenced_append_only_segments(&manifest)?;
             self.validate_manifest_artifacts(&manifest)?;
         }
-
         Ok(completed_pending_drops)
     }
-
     pub fn read_only_pending_drops(&self) -> io::Result<Vec<String>> {
         Ok(self
             .read_only_pending_drops_if_present()?
             .unwrap_or_default())
     }
-
     pub fn read_only_pending_drops_if_present(&self) -> io::Result<Option<Vec<String>>> {
         let Some(manifest) = self.load_current()? else {
             return Ok(None);
@@ -271,11 +263,9 @@ impl<V: Vfs> OperationalManifest<V> {
                 .collect(),
         ))
     }
-
     pub fn create_collection(&self, name: &str) -> io::Result<()> {
         self.prepare_collection_create(name)?.publish()
     }
-
     pub fn rename_collections(&self, names: &[(&str, &str)]) -> io::Result<()> {
         let Some(mut manifest) = self.load_current()? else {
             return Ok(());
@@ -290,7 +280,6 @@ impl<V: Vfs> OperationalManifest<V> {
         if sources.iter().any(|name| targets.contains(name)) {
             return Err(invalid_data("overlapping collection rename mappings"));
         }
-
         for &(source, target) in names {
             let source_exists = manifest.collections.contains_key(source)
                 || manifest
@@ -313,7 +302,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 )));
             }
         }
-
         let mut changed = false;
         for &(source, target) in names {
             if let Some(entry) = manifest.collections.remove(source) {
@@ -342,7 +330,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     pub fn reconcile_collection_collisions(
         &self,
         collisions: &[(&str, &str, &str)],
@@ -369,7 +356,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 )));
             }
         }
-
         let mut changed = false;
         for &(survivor, loser, canonical) in collisions {
             if survivor == canonical {
@@ -384,7 +370,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 changed |= manifest.append_only_retired.remove(loser).is_some();
                 continue;
             }
-
             let source_present = manifest.collections.contains_key(survivor)
                 || manifest
                     .append_only_segments
@@ -394,7 +379,6 @@ impl<V: Vfs> OperationalManifest<V> {
             if !source_present {
                 continue;
             }
-
             if manifest.collections.remove(loser).is_some() {
                 changed = true;
             }
@@ -404,7 +388,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 .retain(|segment| segment.collection != loser);
             changed |= before != manifest.append_only_segments.len();
             changed |= manifest.append_only_retired.remove(loser).is_some();
-
             if let Some(entry) = manifest.collections.remove(survivor) {
                 manifest.collections.insert(canonical.to_string(), entry);
                 changed = true;
@@ -422,7 +405,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 changed = true;
             }
         }
-
         if changed {
             manifest.generation = manifest
                 .generation
@@ -436,7 +418,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     pub fn prepare_collection_create(&self, name: &str) -> io::Result<PreparedCollectionCreate<V>> {
         self.ensure_dirs()?;
         let manifest = self.load_current()?.unwrap_or_else(empty_manifest);
@@ -449,7 +430,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 name: name.to_string(),
             });
         }
-
         let path = self.collection_file_name(name);
         if manifest
             .collections
@@ -467,7 +447,6 @@ impl<V: Vfs> OperationalManifest<V> {
             name: name.to_string(),
         })
     }
-
     fn publish_collection_create(&self, name: &str) -> io::Result<()> {
         let mut manifest = self.load_current()?.unwrap_or_else(empty_manifest);
         if matches!(
@@ -498,7 +477,6 @@ impl<V: Vfs> OperationalManifest<V> {
         manifest.generation += 1;
         self.publish(&manifest)
     }
-
     pub fn prepare_collection_drop(&self, name: &str) -> io::Result<PreparedCollectionDrop<V>> {
         self.ensure_dirs()?;
         let mut manifest = match self.load_current()? {
@@ -520,7 +498,6 @@ impl<V: Vfs> OperationalManifest<V> {
             name: name.to_string(),
         })
     }
-
     fn finish_drop_collection(&self, name: &str) -> io::Result<()> {
         self.ensure_dirs()?;
         let mut manifest = match self.load_current()? {
@@ -541,27 +518,22 @@ impl<V: Vfs> OperationalManifest<V> {
         manifest.generation += 1;
         self.publish(&manifest)
     }
-
     pub fn store_identity(&self) -> String {
         self.root.to_string_lossy().into_owned()
     }
-
     fn protected_collection_paths(&self, manifest: &Manifest) -> io::Result<BTreeSet<String>> {
         let mut paths = active_collection_paths(manifest);
         paths.extend(self.fork_referenced_collection_paths()?);
         Ok(paths)
     }
-
     pub fn read_generation_for_test(&self) -> io::Result<u64> {
         self.load_current()?
             .map(|manifest| manifest.generation)
             .ok_or_else(|| invalid_data("manifest is missing"))
     }
-
     pub fn collection_path_for_test(&self, name: &str) -> PathBuf {
         self.collections_dir().join(self.collection_file_name(name))
     }
-
     pub fn legacy_manifest_bytes_for_test(&self) -> io::Result<Vec<u8>> {
         manifest_to_bytes(
             &self
@@ -569,19 +541,15 @@ impl<V: Vfs> OperationalManifest<V> {
                 .ok_or_else(|| invalid_data("missing manifest"))?,
         )
     }
-
     pub fn current_manifest_path_for_test(&self) -> PathBuf {
         self.root.join(MANIFEST_FILE)
     }
-
     pub fn quarantine_path_for_test(&self, file_name: &str) -> PathBuf {
         self.quarantine_dir().join(file_name)
     }
-
     pub fn append_only_segment_path_for_test(&self, file_name: &str) -> PathBuf {
         self.append_only_segments_dir().join(file_name)
     }
-
     pub fn write_next_manifest_for_test(&self, name: &str) -> io::Result<()> {
         self.ensure_dirs()?;
         let mut manifest = self.load_current()?.unwrap_or_else(empty_manifest);
@@ -597,7 +565,6 @@ impl<V: Vfs> OperationalManifest<V> {
         let bytes = manifest_to_bytes(&manifest)?;
         self.write_file(&self.root.join(NEXT_MANIFEST_FILE), &bytes, false)
     }
-
     fn ensure_dirs(&self) -> io::Result<()> {
         self.vfs.create_dir_all(&self.collections_dir())?;
         self.vfs.create_dir_all(&self.append_only_segments_dir())?;
@@ -605,7 +572,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.vfs.sync_dir(&self.root)?;
         Ok(())
     }
-
     fn load_current(&self) -> io::Result<Option<Manifest>> {
         let Some(mut reader) = self.begin_incremental_read()? else {
             return Ok(None);
@@ -613,7 +579,6 @@ impl<V: Vfs> OperationalManifest<V> {
         while !reader.step(64 * 1024)?.complete {}
         Ok(Some(reader.snapshot()?.clone()))
     }
-
     fn load_current_bounded(&self, limit: usize) -> io::Result<Option<Manifest>> {
         let Some(mut reader) = self.begin_incremental_read()? else {
             return Ok(None);
@@ -623,25 +588,21 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(Some(reader.snapshot()?.clone()))
     }
-
     fn publish(&self, manifest: &Manifest) -> io::Result<()> {
         self.publish_journal(manifest)
     }
-
     fn prepare_collection_file_by_name(&self, file_name: &str) -> io::Result<()> {
         let path = self.collections_dir().join(file_name);
         let file = self.vfs.open(&path, OpenMode::create_keep_write())?;
         file.sync_all()?;
         self.vfs.sync_dir(&self.collections_dir())
     }
-
     fn quarantine_unreferenced_collection_files(
         &self,
         active_paths: &BTreeSet<String>,
     ) -> io::Result<()> {
         self.quarantine_unreferenced_files_in(&self.collections_dir(), active_paths)
     }
-
     fn quarantine_unreferenced_append_only_segments(&self, manifest: &Manifest) -> io::Result<()> {
         let active_paths = manifest
             .append_only_segments
@@ -650,7 +611,6 @@ impl<V: Vfs> OperationalManifest<V> {
             .collect::<BTreeSet<_>>();
         self.quarantine_unreferenced_files_in(&self.append_only_segments_dir(), &active_paths)
     }
-
     fn quarantine_unreferenced_files_in(
         &self,
         dir: &Path,
@@ -673,7 +633,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.vfs.sync_dir(dir)?;
         self.vfs.sync_dir(&self.quarantine_dir())
     }
-
     fn validate_manifest_artifacts(&self, manifest: &Manifest) -> io::Result<()> {
         for (name, entry) in &manifest.collections {
             if entry.state != CollectionState::Active {
@@ -711,7 +670,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     fn read_file(&self, path: &Path) -> io::Result<Vec<u8>> {
         let mut file = self.vfs.open(path, OpenMode::read_only())?;
         file.seek(SeekFrom::Start(0))?;
@@ -726,7 +684,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(bytes)
     }
-
     fn write_file(&self, path: &Path, bytes: &[u8], sync: bool) -> io::Result<()> {
         let mut file = self.vfs.open(path, OpenMode::create_truncate())?;
         file.write_all(bytes)?;
@@ -735,7 +692,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     fn copy_file_durable(&self, source: &Path, dest: &Path) -> io::Result<()> {
         let bytes = self.read_file(source)?;
         self.write_file(dest, &bytes, true)?;
@@ -744,7 +700,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     fn unique_quarantine_path(&self, file_name: &str) -> PathBuf {
         let mut candidate = self.quarantine_dir().join(file_name);
         if !self.vfs.exists(&candidate) {
@@ -758,19 +713,15 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         unreachable!()
     }
-
     fn collections_dir(&self) -> PathBuf {
         self.root.join(COLLECTIONS_DIR)
     }
-
     fn append_only_segments_dir(&self) -> PathBuf {
         self.root.join(APPEND_ONLY_SEGMENTS_DIR)
     }
-
     fn quarantine_dir(&self) -> PathBuf {
         self.root.join(QUARANTINE_DIR)
     }
-
     fn collection_file_name(&self, name: &str) -> String {
         let mut out = String::with_capacity(name.len() + 5);
         for byte in name.as_bytes() {
@@ -784,7 +735,6 @@ impl<V: Vfs> OperationalManifest<V> {
         out.push_str(".rcol");
         out
     }
-
     fn append_only_segment_file_name(&self, collection: &str, segment_id: u64) -> String {
         format!("{}-{segment_id:012}.raos", sanitize_component(collection))
     }
@@ -869,7 +819,6 @@ impl io::Write for ManifestChecksumWriter {
         self.0.update(bytes);
         Ok(bytes.len())
     }
-
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -1229,7 +1178,6 @@ fn manifest_body_json(manifest: &Manifest) -> Map<String, Value> {
         .iter()
         .map(append_only_segment_to_value)
         .collect::<Vec<_>>();
-
     let mut object = Map::new();
     object.insert("format_version".to_string(), Value::from(FORMAT_VERSION));
     object.insert("generation".to_string(), Value::from(manifest.generation));

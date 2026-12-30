@@ -14,41 +14,37 @@ fn cascading_deletes_fit_a_two_mib_worker_stack() {
     const CHILD: &str = "REDDB_BTREE_STACK_TEST_CHILD";
     const DIRECTORY: &str = "REDDB_BTREE_STACK_TEST_DIRECTORY";
     if let Ok(order) = std::env::var(CHILD) {
-        let directory =
-            std::path::PathBuf::from(std::env::var_os(DIRECTORY).expect("child fixture path"));
+        let directory = std::path::PathBuf::from(std::env::var_os(DIRECTORY).expect(""));
         assert_eq!(
-            std::fs::read(directory.join("owned-stack-fixture")).expect("fixture owner marker"),
+            std::fs::read(directory.join("owned-stack-fixture")).expect(""),
             b"btree-stack-v1"
         );
         let path = directory.join("tree.rdb");
         let (pager, tree) = std::thread::Builder::new()
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                let pager = Arc::new(Pager::open_default(&path).expect("fixture pager opens"));
+                let pager = Arc::new(Pager::open_default(&path).expect(""));
                 let tree = BTree::new(pager.clone());
                 let rows = (0..32768)
                     .map(|id| (fixture_key(id), id.to_be_bytes().to_vec()))
                     .collect::<Vec<_>>();
-                tree.bulk_insert_sorted(&rows).expect("seed a deep tree");
+                tree.bulk_insert_sorted(&rows).expect("");
                 let mut page = tree.root_page_id();
                 let mut levels = 0;
                 for _ in 0..16 {
-                    let current = pager.read_page(page).expect("read fixture level");
+                    let current = pager.read_page(page).expect("");
                     levels += 1;
-                    if current.page_type().expect("valid page type") == PageType::BTreeLeaf {
+                    if current.page_type().expect("") == PageType::BTreeLeaf {
                         break;
                     }
                     page = current.right_child();
                 }
-                assert!(
-                    levels >= 5,
-                    "fixture must exercise cascading interior merges"
-                );
+                assert!(levels >= 5);
                 (pager, tree)
             })
-            .expect("seed worker starts")
+            .expect("")
             .join()
-            .expect("seed worker completes");
+            .expect("");
         std::thread::Builder::new()
             .name("small-stack-delete".to_string())
             .stack_size(2 * 1024 * 1024)
@@ -59,37 +55,32 @@ fn cascading_deletes_fit_a_two_mib_worker_stack() {
                     (1..32768).rev().collect()
                 };
                 for id in ids {
-                    assert!(tree
-                        .delete(&fixture_key(id))
-                        .expect("cascading delete succeeds"));
+                    assert!(tree.delete(&fixture_key(id)).expect(""));
                 }
                 let remaining = if order == "ascending" { 32767u32 } else { 0u32 };
-                assert_eq!(tree.count().expect("count remaining keys"), 1);
+                assert_eq!(tree.count().expect(""), 1);
                 assert_eq!(
-                    tree.get(&fixture_key(remaining))
-                        .expect("read remaining key"),
+                    tree.get(&fixture_key(remaining)).expect(""),
                     Some(remaining.to_be_bytes().to_vec())
                 );
-                assert!(tree
-                    .delete(&fixture_key(remaining))
-                    .expect("remove final root"));
+                assert!(tree.delete(&fixture_key(remaining)).expect(""));
                 assert!(tree.is_empty());
                 drop(tree);
                 drop(pager);
             })
-            .expect("small-stack worker starts")
+            .expect("")
             .join()
-            .expect("small-stack worker completes");
+            .expect("");
         return;
     }
     for order in ["ascending", "descending"] {
-        let directory = tempfile::tempdir().expect("isolated fixture directory");
+        let directory = tempfile::tempdir().expect("");
         std::fs::write(
             directory.path().join("owned-stack-fixture"),
             b"btree-stack-v1",
         )
-        .expect("mark fixture owner");
-        let result = Command::new(std::env::current_exe().expect("test executable"))
+        .expect("");
+        let result = Command::new(std::env::current_exe().expect(""))
             .args([
                 "--exact",
                 "cascading_deletes_fit_a_two_mib_worker_stack",
@@ -98,12 +89,8 @@ fn cascading_deletes_fit_a_two_mib_worker_stack() {
             .env(CHILD, order)
             .env(DIRECTORY, directory.path())
             .output()
-            .expect("run isolated stack regression");
+            .expect("");
         drop(directory);
-        assert!(
-            result.status.success(),
-            "{order} deletion failed: {}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert!(result.status.success());
     }
 }

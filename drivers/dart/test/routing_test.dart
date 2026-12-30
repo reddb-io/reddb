@@ -4,7 +4,6 @@ import 'dart:typed_data';
 import 'package:test/test.dart';
 import 'package:reddb/src/routing.dart';
 import 'package:reddb/src/conn.dart';
-
 class Peer implements Conn, TopologySource {
   Peer(this.address, this.calls, this.membership);
   final String address;
@@ -20,7 +19,6 @@ class Peer implements Conn, TopologySource {
     }
     return Uint8List.fromList(utf8.encode(address));
   }
-
   @override
   Future<void> ping() async {}
   @override
@@ -35,7 +33,6 @@ class Peer implements Conn, TopologySource {
   @override
   Future<Uint8List> delete(String c, String id) => query('delete');
 }
-
 void main() {
   final fixtures = Directory('../../testdata/conformance/topology');
   test('canonical topology and SQL fixtures', () {

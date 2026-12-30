@@ -12,7 +12,6 @@ impl FieldOverride {
     pub fn is_active(&self) -> bool {
         !matches!(self, Self::Inherit)
     }
-
     pub fn resolve(&self, inherited: Option<String>) -> Option<String> {
         match self {
             Self::Inherit => inherited,
@@ -44,13 +43,10 @@ pub fn try_strip_within_prefix(input: &str) -> Result<Option<(ScopeOverride, &st
     if !first_word.eq_ignore_ascii_case("WITHIN") {
         return Ok(None);
     }
-
     let mut lexer = Lexer::new(input);
     expect_ident(&mut lexer, "WITHIN")?;
-
     let mut scope = ScopeOverride::default();
     let mut tenant_seen = false;
-
     loop {
         let spanned = lexer.next_token().map_err(|e| e.to_string())?;
         match spanned.token {
@@ -129,7 +125,6 @@ fn parse_value(lexer: &mut Lexer<'_>) -> Result<FieldOverride, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn no_within_prefix_returns_none() {
         assert!(try_strip_within_prefix("SELECT * FROM x")
@@ -139,7 +134,6 @@ mod tests {
             .unwrap()
             .is_none());
     }
-
     #[test]
     fn parses_tenant_only() {
         let (scope, inner) = try_strip_within_prefix("WITHIN TENANT 'acme' SELECT * FROM x")
@@ -150,7 +144,6 @@ mod tests {
         assert_eq!(scope.role, FieldOverride::Inherit);
         assert_eq!(inner, "SELECT * FROM x");
     }
-
     #[test]
     fn parses_full_clause() {
         let (scope, inner) = try_strip_within_prefix(
@@ -163,7 +156,6 @@ mod tests {
         assert_eq!(scope.role, FieldOverride::Set("admin".into()));
         assert_eq!(inner, "SELECT * FROM x");
     }
-
     #[test]
     fn null_tenant_clears() {
         let (scope, _) = try_strip_within_prefix("WITHIN TENANT NULL SELECT 1")
@@ -171,17 +163,14 @@ mod tests {
             .unwrap();
         assert_eq!(scope.tenant, FieldOverride::Clear);
     }
-
     #[test]
     fn rejects_missing_tenant() {
         assert!(try_strip_within_prefix("WITHIN USER 'x' SELECT 1").is_err());
     }
-
     #[test]
     fn rejects_duplicate_clause() {
         assert!(try_strip_within_prefix("WITHIN TENANT 'a' TENANT 'b' SELECT 1").is_err());
     }
-
     #[test]
     fn case_insensitive() {
         let (scope, inner) = try_strip_within_prefix("within tenant 'acme' select * from x")

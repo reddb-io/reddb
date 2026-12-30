@@ -8,9 +8,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.request import Request
-
 from api import LOCAL_HTTP, Problem, query, request
-
 def check_rate_limit(origin, sessions, db, admin):
     statuses = []
     def send(token, method="GET", path="leads", body=None):
@@ -24,7 +22,6 @@ def check_rate_limit(origin, sessions, db, admin):
         with result:
             statuses.append(result.status)
             return result.status, int(result.headers.get("Retry-After", 0))
-
     _, key = request(db, "POST", "/auth/api-keys", {"username": "reader", "tenant_id": "acme",
                      "role": "read", "name": "rest-check", "expires_in_secs": 600}, admin)
     reader, writer, worker = (sessions["acme." + name] for name in ("reader", "capture", "worker"))
@@ -59,7 +56,6 @@ def check_rate_limit(origin, sessions, db, admin):
     assert send(reader) == (200, 0)
     assert request(origin, "GET", "/rest/v1/leads?email=eq.blocked%40example.test", token=reader)[1] == []
     return len(statuses) + 1
-
 def check(origin, sessions, db, admin):
     checks = 0
     def call(actor, method, path, status=200, body=None):
@@ -73,7 +69,6 @@ def check(origin, sessions, db, admin):
         checks += 1
         print(f"{actual}  {actor:13s} {method:6s} {path}", flush=True)
         return result
-
     sales, other, writer, worker = "acme.sales", "orbit.sales", "acme.capture", "acme.worker"
     def raw(actor, method, path, status, data=None, prefer=None):
         nonlocal checks
@@ -97,7 +92,6 @@ def check(origin, sessions, db, admin):
             elif prefer:
                 assert response.headers["Preference-Applied"] == prefer
             return json.loads(payload) if payload else None
-
     def page(path, actor=sales):
         nonlocal checks
         req = Request(origin + "/rest/v1/" + path,
@@ -111,7 +105,6 @@ def check(origin, sessions, db, admin):
         match = re.fullmatch(r'</rest/v1/([^>]+)>; rel="next"', link)
         assert match, link
         return rows, match.group(1)
-
     call(sales, "GET", "leads", 404)  # no rest.enabled key
     try:
         query(db, sessions[writer], "SET CONFIG rest.enabled = true")
@@ -131,7 +124,6 @@ def check(origin, sessions, db, admin):
         with LOCAL_HTTP.open(req, timeout=20) as response:
             checks += 1
             return response.headers["X-RedDB-Cache"], json.load(response), response.headers.get("Link")
-
     joined = "leads/L42?include=form,tags"
     assert cached_get(reader, joined)[0] == "bypass"
     query(db, admin, "SET CONFIG rest.cache.enabled = 'true'")
@@ -150,7 +142,6 @@ def check(origin, sessions, db, admin):
     call(other, "GET", joined, 404)
     def acme_sql(sql):
         query(db, sessions["acme.maintainer"], sql)
-
     acme_sql("UPDATE tags SET label='Priority' WHERE id='vip'")
     assert any(t["label"] == "Priority" for t in cached_get(reader, joined)[1]["tags"])
     acme_sql("DELETE FROM lead_tags WHERE lead_id='L42' AND tag_id='vip'")
@@ -179,7 +170,6 @@ def check(origin, sessions, db, admin):
     query(db, admin, "CREATE POLICY visible ON policy_probe FOR SELECT USING (id=CURRENT_USER())")
     assert cached_get(reader, "policy_probe") == ("bypass", [{"id": "reader"}], None)
     assert cached_get(reader, "settings/language")[0] == "bypass"
-
     key_path = "reports/daily"
     call("anonymous", "GET", key_path, 401)
     call(writer, "GET", key_path, 403)
@@ -362,7 +352,6 @@ def check(origin, sessions, db, admin):
     call(sales, "DELETE", "owned_notes/n1", 404)
     assert call(sales, "GET", "owned_notes/n1")["owner"] == "sales"
     print(f"Passed {checks} HTTP checks.")
-
 def check_visitor(db, sessions, admin):
     def send(method, path, status, body=None, headers=None):
         req = Request(db + path, method=method,
@@ -376,7 +365,6 @@ def check_visitor(db, sessions, admin):
             payload = response.read()
             assert response.status == status, (method, path, status, response.status, payload)
             return payload, response.headers
-
     leads = "/rest/v1/leads"
     link = "/admin/groups/__rest_visitor__/policies/public_capture"
     submission = {"form_id": "site", "email": "visitor@example.test"}
@@ -384,7 +372,6 @@ def check_visitor(db, sessions, admin):
     def rows(user):
         return request(db, "GET", leads + "?email=eq.visitor%40example.test",
                        token=sessions[user])[1]
-
     with ThreadPoolExecutor(max_workers=4) as pool:
         receipts = list(pool.map(lambda _: send("POST", leads, 201, submission,
                                                 {"X-RedDB-Tenant": "orbit"}), range(4)))
@@ -440,21 +427,17 @@ def check_visitor(db, sessions, admin):
     send("POST", leads, 201, submission, {"X-Forwarded-For": "192.0.2.1"})
     send("POST", leads, 429, submission, {"X-Forwarded-For": "192.0.2.2"})
     print("Visitor INSERT passed for duplicate receipts, form tenancy, revocation, warm includes and SQL.", flush=True)
-
 def check_publications(db, sessions, admin, exe):
     """Exercise the public CLI and server on a catalog created by SET CONFIG."""
     env = {**os.environ, "REDDB_HTTP_URL": db, "REDDB_API_KEY": admin}
     env.pop("REDDB_API_KEY_FILE", None)
-
     def cli(*args, success=True):
         run = subprocess.run([exe, "rest", *args], env=env, capture_output=True,
                              text=True, encoding="utf-8", timeout=40)
         assert (run.returncode == 0) == success, (args, run.stdout, run.stderr)
         return run.stdout if success else run.stderr
-
     def publication(name):
         return json.loads(cli("describe", name, "--tenant", "acme", "--json"))
-
     def denied(method, path, body=None, token=None, statuses=(401, 403)):
         try:
             request(db, method, path, body, token)
@@ -462,7 +445,6 @@ def check_publications(db, sessions, admin, exe):
             assert problem.status in statuses, (method, path, problem.status)
         else:
             raise AssertionError((method, path, "unexpected success"))
-
     query(db, admin, "SET CONFIG rest.enabled = true")
     query(db, admin, "SET CONFIG rest.rate_limit.visitor_per_ip = 0")
     query(db, admin, "SET CONFIG rest.cache.enabled = true")
@@ -478,7 +460,6 @@ def check_publications(db, sessions, admin, exe):
         list(pool.map(lambda n: cli("publish", n, "--fields", "id,email"), names))
     for name in names:
         assert publication(name)["key"] == "id"
-
     before = publication("leads")
     assert "422" in cli("publish", "leads", "--fields", "id,unknown", success=False)
     assert "422" in cli("publish", "leads", "--fields", "id,email", "--key", "email", success=False)
@@ -489,7 +470,6 @@ def check_publications(db, sessions, admin, exe):
         denied("GET", "/collections/leads/rest-publication", token=token)
         denied("PUT", "/collections/leads/rest-publication", {"fields": ["id"]}, token)
         denied("DELETE", "/collections/leads/rest-publication/visitor", token=token)
-
     request(db, "DELETE", "/admin/groups/__rest_visitor__/policies/public_capture", token=admin)
     cli("publish", "leads", "--fields", "id,form_id,email,status", "--generate-key",
         "--insert", "form_id,email", "--update", "status", "--delete",
@@ -543,11 +523,9 @@ def check_publications(db, sessions, admin, exe):
     assert request(db, "GET", path, token=sessions["acme.sales"])[1] == lead
     assert publication("forms") == legacy_forms
     print("REST CLI publication, concurrent edits, validation, visitor policies and revocation passed.", flush=True)
-
 def check_policy_restart(database, seed, exe):
     route = "/rest/v1/leads"
     data = {"form_id": "site", "email": "cold@example.test"}
-
     def rejected(db, method, path, status, body=None):
         try:
             request(db, method, path, body)
@@ -555,7 +533,6 @@ def check_policy_restart(database, seed, exe):
             assert err.status == status, (method, path, err.status)
         else:
             raise AssertionError((method, path, "unexpected success"))
-
     with tempfile.TemporaryDirectory(prefix="reddb-rest-cold-") as directory:
         with database(exe, directory=directory) as (db, admin, _):
             seed(db, admin)
@@ -573,7 +550,6 @@ def check_policy_restart(database, seed, exe):
             rejected(db, "POST", route, 403, data)
             rejected(db, "POST", route, 403, {**data, "email": "after-drop@example.test"})
     print("Cold REST workers restored visitor row policies and their revocation.", flush=True)
-
 def check_shared_meter(database, exe, writer, admin):
     query(writer, admin, "CREATE KV rest_counters")
     rule = {"effect": "allow", "actions": ["select", "insert"], "resources": ["collection:rest_counters"]}

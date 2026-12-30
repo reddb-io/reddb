@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
 TEAM="${1:-github:reddb-io:crates-owners}"
 CRATES=(
   reddb-io
@@ -16,7 +15,6 @@ CRATES=(
   reddb-io-types
   reddb-io-wire
 )
-
 cat <<EOF
 Configuring crates.io team owner:
   team: ${TEAM}
@@ -27,7 +25,6 @@ Requirements:
   - GitHub org reddb-io allows the crates.io OAuth app.
 
 EOF
-
 for crate in "${CRATES[@]}"; do
   echo "==> ${crate}"
   if cargo owner --list "${crate}" >/tmp/reddb-crate-owners.$$ 2>/tmp/reddb-crate-owners.err.$$; then

@@ -39,7 +39,7 @@ pub fn entities() -> Vec<UnifiedEntity> {
         ],
         &mut body,
     )
-    .expect("record document");
+    .expect("");
     add(RowData::with_names(
         vec![Value::Json(body), Value::Integer(999)],
         vec!["body".into(), "answer".into()],

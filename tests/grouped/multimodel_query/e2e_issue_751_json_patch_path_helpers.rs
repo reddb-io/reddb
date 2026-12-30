@@ -11,8 +11,8 @@ use serde_json::{json, Value as JsonValue};
 fn spawn_http_server() -> (support::TempDbFile, RedDBRuntime, String) {
     let (db, rt) = support::persistent_runtime("json-patch-http");
     let server = RedDBServer::new(rt.clone());
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr").to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("").to_string();
     server.serve_in_background_on(listener);
     (db, rt, addr)
 }
@@ -24,7 +24,7 @@ fn ddl(addr: &str, sql: &str) {
         "/query",
         Some(json!({ "query": sql.to_string() })),
     );
-    assert_eq!(status, 200, "{sql}: {body}");
+    assert_eq!(status, 200);
 }
 
 fn insert_document(addr: &str, collection: &str, body: JsonValue) -> u64 {
@@ -34,8 +34,8 @@ fn insert_document(addr: &str, collection: &str, body: JsonValue) -> u64 {
         &format!("/collections/{collection}/documents"),
         Some(json!({ "body": body })),
     );
-    assert_eq!(status, 200, "POST document should succeed: {created}");
-    created["id"].as_u64().expect("created id")
+    assert_eq!(status, 200);
+    created["id"].as_u64().expect("")
 }
 
 fn fetch_document_body(addr: &str, collection: &str, id: u64) -> JsonValue {
@@ -45,7 +45,7 @@ fn fetch_document_body(addr: &str, collection: &str, id: u64) -> JsonValue {
         &format!("/collections/{collection}/entities/{id}"),
         None,
     );
-    assert_eq!(status, 200, "GET entity should succeed: {fetched}");
+    assert_eq!(status, 200);
     fetched["data"]["named"]["body"].clone()
 }
 
@@ -55,7 +55,6 @@ fn document_patch_dry_run_validates_without_mutation() {
     ddl(&addr, "CREATE DOCUMENT issue751_docs_dry");
     let id = insert_document(&addr, "issue751_docs_dry", json!({ "event_type": "login" }));
     let before = fetch_document_body(&addr, "issue751_docs_dry", id);
-
     let (status, body) = http_request(
         &addr,
         "PATCH",
@@ -67,16 +66,12 @@ fn document_patch_dry_run_validates_without_mutation() {
             ]
         })),
     );
-    assert_eq!(status, 200, "dry_run should succeed: {body}");
+    assert_eq!(status, 200);
     assert_eq!(body["ok"], json!(true));
     assert_eq!(body["dry_run"], json!(true));
     assert_eq!(body["operations"], json!(1));
-
     let after = fetch_document_body(&addr, "issue751_docs_dry", id);
-    assert_eq!(
-        after, before,
-        "dry_run must not mutate the document: before={before} after={after}"
-    );
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -84,7 +79,6 @@ fn document_patch_invalid_path_returns_structured_error_with_pointer() {
     let (_db, _rt, addr) = spawn_http_server();
     ddl(&addr, "CREATE DOCUMENT issue751_docs_err");
     let id = insert_document(&addr, "issue751_docs_err", json!({ "event_type": "login" }));
-
     let (status, body) = http_request(
         &addr,
         "PATCH",
@@ -95,14 +89,11 @@ fn document_patch_invalid_path_returns_structured_error_with_pointer() {
             ]
         })),
     );
-    assert_eq!(status, 400, "empty path must reject: {body}");
+    assert_eq!(status, 400);
     assert_eq!(body["ok"], json!(false));
     assert_eq!(body["code"], json!("PATCH_PATH_INVALID"));
     assert_eq!(body["op_index"], json!(0));
-    assert!(
-        body["message"].as_str().unwrap_or("").contains("path"),
-        "message should mention path: {body}"
-    );
+    assert!(body["message"].as_str().unwrap_or("").contains("path"));
 }
 
 #[test]
@@ -114,7 +105,6 @@ fn document_patch_set_then_unset_nested_path() {
         "issue751_docs_nested",
         json!({ "event_type": "login" }),
     );
-
     let (status, _) = http_request(
         &addr,
         "PATCH",
@@ -127,7 +117,6 @@ fn document_patch_set_then_unset_nested_path() {
         })),
     );
     assert_eq!(status, 200);
-
     let (status, _) = http_request(
         &addr,
         "PATCH",
@@ -139,17 +128,9 @@ fn document_patch_set_then_unset_nested_path() {
         })),
     );
     assert_eq!(status, 200);
-
     let after = fetch_document_body(&addr, "issue751_docs_nested", id);
-    assert!(
-        after["meta"].get("ip").is_none(),
-        "unset must remove the leaf: {after}"
-    );
-    assert_eq!(
-        after["meta"]["agent"],
-        json!("ui"),
-        "unset must leave siblings untouched: {after}"
-    );
+    assert!(after["meta"].get("ip").is_none());
+    assert_eq!(after["meta"]["agent"], json!("ui"));
 }
 
 #[test]
@@ -162,8 +143,7 @@ fn kv_patch_set_nested_path_preserves_siblings() {
         "/collections/issue751_kv/kvs/session:42",
         Some(json!({ "value": { "user": "hansel", "prefs": { "theme": "dark" } } })),
     );
-    assert!(status == 200 || status == 201, "PUT failed");
-
+    assert!(status == 200 || status == 201);
     let (status, body) = http_request(
         &addr,
         "PATCH",
@@ -174,7 +154,7 @@ fn kv_patch_set_nested_path_preserves_siblings() {
             ]
         })),
     );
-    assert_eq!(status, 200, "PATCH should succeed: {body}");
+    assert_eq!(status, 200);
     assert_eq!(body["ok"], json!(true));
     let value = &body["value"];
     assert_eq!(value["user"], json!("hansel"));
@@ -201,7 +181,6 @@ fn kv_patch_unset_nested_path_removes_leaf() {
         Some(json!({ "value": { "a": 1, "b": 2 } })),
     );
     assert!(status == 200 || status == 201);
-
     let (status, body) = http_request(
         &addr,
         "PATCH",
@@ -210,9 +189,9 @@ fn kv_patch_unset_nested_path_removes_leaf() {
             "operations": [ { "op": "unset", "path": "/a" } ]
         })),
     );
-    assert_eq!(status, 200, "PATCH unset should succeed: {body}");
+    assert_eq!(status, 200);
     assert_eq!(body["value"]["b"], json!(2));
-    assert!(body["value"].get("a").is_none(), "{body}");
+    assert!(body["value"].get("a").is_none());
 }
 
 #[test]
@@ -226,7 +205,6 @@ fn kv_patch_rejects_non_json_value_with_structured_error() {
         Some(json!({ "value": 42 })),
     );
     assert!(status == 200 || status == 201);
-
     let (status, body) = http_request(
         &addr,
         "PATCH",
@@ -235,7 +213,7 @@ fn kv_patch_rejects_non_json_value_with_structured_error() {
             "operations": [ { "op": "set", "path": "/a", "value": 1 } ]
         })),
     );
-    assert_eq!(status, 400, "scalar KV must reject nested patch: {body}");
+    assert_eq!(status, 400);
     assert_eq!(body["ok"], json!(false));
     assert_eq!(body["code"], json!("KV_VALUE_NOT_JSON"));
 }
@@ -244,7 +222,6 @@ fn kv_patch_rejects_non_json_value_with_structured_error() {
 fn kv_patch_missing_key_returns_structured_not_found() {
     let (_db, _rt, addr) = spawn_http_server();
     ddl(&addr, "CREATE KV issue751_kv_missing");
-
     let (status, body) = http_request(
         &addr,
         "PATCH",
@@ -253,7 +230,7 @@ fn kv_patch_missing_key_returns_structured_not_found() {
             "operations": [ { "op": "set", "path": "/a", "value": 1 } ]
         })),
     );
-    assert_eq!(status, 404, "{body}");
+    assert_eq!(status, 404);
     assert_eq!(body["code"], json!("KV_KEY_NOT_FOUND"));
 }
 
@@ -268,7 +245,6 @@ fn kv_patch_dry_run_validates_without_mutation() {
         Some(json!({ "value": { "theme": "dark" } })),
     );
     assert!(status == 200 || status == 201);
-
     let (status, body) = http_request(
         &addr,
         "PATCH",
@@ -278,7 +254,7 @@ fn kv_patch_dry_run_validates_without_mutation() {
             "operations": [ { "op": "set", "path": "/theme", "value": "light" } ]
         })),
     );
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200);
     assert_eq!(body["dry_run"], json!(true));
     let (_, got) = http_request(&addr, "GET", "/collections/issue751_kv_dry/kvs/cfg", None);
     assert_eq!(got["value"]["theme"], json!("dark"));

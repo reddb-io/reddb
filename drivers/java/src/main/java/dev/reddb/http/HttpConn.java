@@ -1,5 +1,4 @@
 package dev.reddb.http;
-
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -8,7 +7,6 @@ import dev.reddb.Options;
 import dev.reddb.RedDBException;
 import dev.reddb.Url;
 import dev.reddb.redwire.ValueCodec;
-
 import javax.net.ssl.SSLContext;
 import java.io.IOException;
 import java.net.URI;
@@ -18,30 +16,19 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
-
-/**
- * HTTP transport. Mirrors the Rust / JS HTTP drivers: a single
- * {@link HttpClient} talking JSON to the RedDB REST endpoints,
- * carrying a bearer token in {@code Authorization}. Login is
- * automatic when {@link Options} carries username + password.
- */
 public final class HttpConn implements Conn, dev.reddb.TopologySource {
     private static final ObjectMapper MAPPER = new ObjectMapper();
-
     private final HttpClient client;
     private final String baseUrl;
     private volatile String token;
     private final Duration timeout;
     private volatile boolean closed;
-
     public HttpConn(HttpClient client, String baseUrl, String token, Duration timeout) {
         this.client = client;
         this.baseUrl = stripTrailingSlash(baseUrl);
         this.token = token;
         this.timeout = timeout == null ? Duration.ofSeconds(30) : timeout;
     }
-
-    /** Open a fresh client, log in if credentials were supplied, and return a ready connection. */
     public static HttpConn connect(Url url, Options opts) {
         String scheme = url.kind() == Url.Kind.HTTPS ? "https" : "http";
         String host = url.host().contains(":") && !url.host().startsWith("[") ? "[" + url.host() + "]" : url.host();
@@ -57,11 +44,8 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
             }
         }
         HttpClient client = b.build();
-
         String token = opts.token() != null ? opts.token() : url.token();
         HttpConn conn = new HttpConn(client, baseUrl, token, opts.timeout());
-
-        // Auto-login when the URL / options carry credentials but no token.
         if (token == null) {
             String user = opts.username() != null ? opts.username() : url.username();
             String pass = opts.password() != null ? opts.password() : url.password();
@@ -71,8 +55,6 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
         }
         return conn;
     }
-
-    /** POST /auth/login → updates this connection's bearer token. */
     public void login(String username, String password) {
         ObjectNode body = MAPPER.createObjectNode();
         body.put("username", username);
@@ -82,7 +64,6 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
             JsonNode j = MAPPER.readTree(resp);
             JsonNode tok = j.get("token");
             if (tok == null || !tok.isTextual()) {
-                // Some envelopes wrap as { ok, result: { token } }
                 JsonNode inner = j.get("result");
                 if (inner != null && inner.isObject()) tok = inner.get("token");
             }
@@ -94,12 +75,10 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
             throw new RedDBException.ProtocolError("auth/login: invalid JSON: " + e.getMessage(), e);
         }
     }
-
     @Override
     public byte[] query(String sql) {
         return query(sql, new Object[0]);
     }
-
     @Override
     public byte[] query(String sql, Object... params) {
         ObjectNode body = MAPPER.createObjectNode();
@@ -109,7 +88,6 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
         }
         return post("/query", body, true);
     }
-
     @Override
     public void insert(String collection, Object payload) {
         ObjectNode body = MAPPER.createObjectNode();
@@ -117,7 +95,6 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
         body.set("payload", MAPPER.valueToTree(payload));
         post("/insert", body, true);
     }
-
     @Override
     public void bulkInsert(String collection, List<?> rows) {
         ObjectNode body = MAPPER.createObjectNode();
@@ -125,7 +102,6 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
         body.set("payloads", MAPPER.valueToTree(rows));
         post("/bulk_insert", body, true);
     }
-
     @Override
     public byte[] get(String collection, String id) {
         ObjectNode body = MAPPER.createObjectNode();
@@ -133,7 +109,6 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
         body.put("id", id);
         return post("/get", body, true);
     }
-
     @Override
     public void delete(String collection, String id) {
         ObjectNode body = MAPPER.createObjectNode();
@@ -141,10 +116,8 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
         body.put("id", id);
         post("/delete", body, true);
     }
-
     @Override
     public void ping() {
-        // GET /admin/health — anything 2xx counts as healthy.
         HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(baseUrl + "/admin/health"))
             .timeout(timeout)
             .header("accept", "application/json")
@@ -163,16 +136,12 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
             throw new RedDBException.ProtocolError("ping I/O: " + e.getMessage(), e);
         }
     }
-
     @Override
     public void close() {
-        // HttpClient is stateless; nothing to release.
         closed = true;
     }
-
     public String token() { return token; }
     public boolean isClosed() { return closed; }
-
     @Override public ObjectNode topology(String protocol) {
         try {
             HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(baseUrl + "/v1/topology?transport=" + protocol))
@@ -185,8 +154,6 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
         } catch (IOException error) { throw new RedDBException.ProtocolError("topology I/O", error); }
         catch (InterruptedException error) { Thread.currentThread().interrupt(); throw new RedDBException.ProtocolError("topology interrupted", error); }
     }
-
-    /** POST a JSON body and return the raw response bytes. */
     private byte[] post(String path, ObjectNode body, boolean requireAuthHeader) {
         try {
             byte[] payload = MAPPER.writeValueAsBytes(body);
@@ -216,7 +183,6 @@ public final class HttpConn implements Conn, dev.reddb.TopologySource {
             throw new RedDBException.ProtocolError(path + " interrupted", e);
         }
     }
-
     private static String stripTrailingSlash(String s) {
         if (s == null) return null;
         return s.endsWith("/") ? s.substring(0, s.length() - 1) : s;

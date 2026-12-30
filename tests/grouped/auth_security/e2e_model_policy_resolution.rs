@@ -356,25 +356,25 @@ fn document_graph_vector_policy_corpus() -> Result<(), Box<dyn std::error::Error
         .iter()
         .filter(|case| case.get("valid") != Some(&Json::Bool(true)))
         .collect();
-    assert!(failures.is_empty(), "policy corpus failures: {failures:?}");
+    assert!(failures.is_empty());
     Ok(())
 }
 
 #[test]
 fn graph_policy_changes_invalidate_cached_paths() {
-    let directory = tempfile::tempdir().expect("persistent fixture");
+    let directory = tempfile::tempdir().expect("");
     for options in [
         RedDBOptions::in_memory(),
         RedDBOptions::persistent(directory.path().join("policy.rdb")),
     ] {
-        let rt = RedDBRuntime::with_options(options).expect("runtime");
+        let rt = RedDBRuntime::with_options(options).expect("");
         for sql in [
             "CREATE GRAPH links",
             "INSERT INTO links NODE (label,node_type) VALUES ('alice','Paper')",
         ] {
             rt.exec(sql);
         }
-        let id = node_rid(&rt, "alice").expect("node rid");
+        let id = node_rid(&rt, "alice").expect("");
         rt.exec(&format!(
             "INSERT INTO links EDGE (label,from,to,visible) VALUES ('provided_by',{id},{id},true)"
         ));
@@ -387,27 +387,27 @@ fn graph_policy_changes_invalidate_cached_paths() {
         }
         let query = "MATCH (p:Paper)-[:provided_by]->(n:Paper) RETURN n.label";
         for _ in 0..2 {
-            assert_eq!(rt.exec(query).result.records.len(), 1);
+            assert_eq!(rt.rows(query).len(), 1);
         }
         rt.exec("DROP POLICY edges ON links");
         let revoked = rt.exec(query);
         assert!(
             revoked.result.records.is_empty(),
-            "revoked paths: {:?}, cache: {:?}",
+            "{:?} {:?}",
             revoked.result.records,
             rt.result_cache_metrics()
         );
         rt.exec("CREATE POLICY edges ON EDGES OF links USING (false)");
-        assert!(rt.exec(query).result.records.is_empty());
+        assert!(rt.rows(query).is_empty());
         rt.exec("DROP POLICY edges ON links");
         rt.exec("CREATE POLICY edges ON EDGES OF links USING (true)");
-        assert_eq!(rt.exec(query).result.records.len(), 1);
+        assert_eq!(rt.rows(query).len(), 1);
     }
 }
 
 #[test]
 fn typed_policy_targets_preserve_kind_and_role_boundaries() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     for target in [
         "NODES",
         "EDGES",
@@ -437,13 +437,13 @@ fn typed_policy_targets_preserve_kind_and_role_boundaries() {
     let table = rt.execute_query("SELECT name FROM private_rows");
     let docs = rt.execute_query("SELECT name FROM docs");
     clear_current_auth_identity();
-    assert!(table.expect("wrong model denied").result.records.is_empty());
-    assert!(docs.expect("wrong role denied").result.records.is_empty());
+    assert!(table.expect("").result.records.is_empty());
+    assert!(docs.expect("").result.records.is_empty());
 }
 
 #[test]
 fn graph_property_namespace_matches_static_and_dynamic_predicates() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE GRAPH links",
         "INSERT INTO links NODE (label,node_type,owner,visible) VALUES ('alice','Paper','alice',true)",
@@ -452,7 +452,7 @@ fn graph_property_namespace_matches_static_and_dynamic_predicates() {
     ] {
         rt.exec(sql);
     }
-    let id = node_rid(&rt, "alice").expect("visible endpoint");
+    let id = node_rid(&rt, "alice").expect("");
     rt.exec("ALTER TABLE links ENABLE ROW LEVEL SECURITY");
     for visible in [true, false] {
         rt.exec(&format!(
@@ -467,7 +467,7 @@ fn graph_property_namespace_matches_static_and_dynamic_predicates() {
         "n.label",
         &["alice"],
     );
-    assert_eq!(result.get("valid"), Some(&Json::Bool(true)), "{result:?}");
+    assert_eq!(result.get("valid"), Some(&Json::Bool(true)));
     let result = capture(
         &rt,
         "static node namespace",
@@ -475,7 +475,7 @@ fn graph_property_namespace_matches_static_and_dynamic_predicates() {
         "n.label",
         &["alice"],
     );
-    assert_eq!(result.get("valid"), Some(&Json::Bool(true)), "{result:?}");
+    assert_eq!(result.get("valid"), Some(&Json::Bool(true)));
     rt.exec("DROP POLICY nodes ON links");
     rt.exec("CREATE POLICY nodes ON NODES OF links USING (properties.owner=CURRENT_USER())");
     set_current_auth_identity("bob".into(), Role::Read);
@@ -487,5 +487,5 @@ fn graph_property_namespace_matches_static_and_dynamic_predicates() {
         &["bob"],
     );
     clear_current_auth_identity();
-    assert_eq!(result.get("valid"), Some(&Json::Bool(true)), "{result:?}");
+    assert_eq!(result.get("valid"), Some(&Json::Bool(true)));
 }

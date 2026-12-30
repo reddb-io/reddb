@@ -1,11 +1,9 @@
 import type { Database, QueryParameter } from '@reddb-io/browser'
-
 type Airport = [code: string, name: string, id: number, lat: number, lon: number, continent: string]
 type City = [country: string, capital: boolean, airports: Airport[]]
 export type Directory = { countries: Record<string, string>; cities: Record<string, City> }
 type Row = QueryParameter[]
 type SeedDatabase = Pick<Database, 'query'>
-
 const hubs = { MAD: 'Madrid', JFK: 'New York · US-NY', GRU: 'São Paulo · BR-SP', MEX: 'Mexico City · MX-DIF' }
 const originalAirports = new Set(['LIS', 'MAD', 'CIA', 'FCO', 'CDG'])
 const originalRoutes: Row[] = [
@@ -13,7 +11,6 @@ const originalRoutes: Row[] = [
   [4,'LIS','CDG',150,12500], [5,'MAD','CDG',125,7000], [6,'CDG','FCO',125,10000],
   [7,'FCO','LIS',190,15000], [8,'CIA','MAD',145,6500], [9,'MAD','LIS',85,4500], [10,'CDG','MAD',125,6200],
 ]
-
 export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, readDirectory: () => Promise<Directory>) {
   const hasMarker = tables.has('flight_sample_import')
   const done = hasMarker ? new Set((await db.query('SELECT step FROM flight_sample_import')).rows.map(row => row[0])) : new Set()
@@ -64,7 +61,6 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
       routes.push([-10 - i * 2, a, b, minutes, cents], [-11 - i * 2, b, a, minutes, cents])
     }
   }
-
   if (!done.has('places-v1')) {
     await db.query('BEGIN')
     try {
@@ -98,7 +94,6 @@ export async function populateFlights(db: SeedDatabase, tables: Set<unknown>, re
     await db.query('COMMIT')
   } catch (error) { await db.query('ROLLBACK'); throw error }
 }
-
 async function writeAirportLocales(db: SeedDatabase) {
   await db.query('CREATE TABLE IF NOT EXISTS flight_airport_locales (airport_code TEXT PRIMARY KEY, alpha2 COUNTRY2 NOT NULL, alpha3 COUNTRY3 NOT NULL, local_currency CURRENCY NOT NULL)')
   const rows = [
@@ -113,7 +108,6 @@ async function writeAirportLocales(db: SeedDatabase) {
   await insertMissing(db, 'flight_airport_locales', 'airport_code, alpha2, alpha3, local_currency', locales)
   await db.query("INSERT INTO flight_sample_import (step) VALUES ('airport-locales-v1')")
 }
-
 async function writeNativeValues(db: SeedDatabase, hasLocations: boolean, hasQuotes: boolean, previouslySeeded: boolean) {
   await db.query('CREATE TABLE IF NOT EXISTS flight_prices (quoted_at_ms INTEGER PRIMARY KEY, route TEXT NOT NULL, fare MONEY NOT NULL)')
   const fares = [108000, 110000, 106000, 112000, 105800, 109000, 112800]
@@ -138,7 +132,6 @@ async function writeNativeValues(db: SeedDatabase, hasLocations: boolean, hasQuo
   }
   await db.query("INSERT INTO flight_sample_import (step) VALUES ('native-flight-values-v1')")
 }
-
 async function writeAirportGuides(db: SeedDatabase, hasOriginalGuides: boolean) {
   const originalGuides = [
     { airport_code: 'LIS', arrival: { meeting_point: 'Blue desk', languages: ['pt', 'en'] }, services: ['rail', 'information'] },
@@ -166,7 +159,6 @@ async function writeAirportGuides(db: SeedDatabase, hasOriginalGuides: boolean) 
   if (!hasOriginalGuides) await db.query("INSERT INTO flight_sample_import (step) VALUES ('airport-guides-v1')")
   await db.query("INSERT INTO flight_sample_import (step) VALUES ('airport-guides-v2')")
 }
-
 async function insertMissing(db: SeedDatabase, table: string, columns: string, rows: Row[]) {
   const key = columns.split(',')[0]
   const present = new Set((await db.query('SELECT ' + key + ' FROM ' + table)).rows.map(row => row[0]))
@@ -178,7 +170,6 @@ async function insertMissing(db: SeedDatabase, table: string, columns: string, r
     await db.query('INSERT INTO ' + table + ' (' + columns + ') VALUES ' + values.join(','), batch.flat())
   }
 }
-
 export async function seedStations(db: SeedDatabase) {
   await db.query('BEGIN')
   try {

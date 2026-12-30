@@ -16,12 +16,11 @@ use free_port::free_port;
 async fn start_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let handle = tokio::spawn(async move {
         start_redwire_listener_on(listener, runtime)
             .await
-            .expect("RedWire server");
+            .expect("");
     });
     (addr, handle)
 }
@@ -33,11 +32,11 @@ async fn handshake_query_close_round_trip() {
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous),
     )
     .await
-    .expect("connect");
-    let result = client.query("SELECT 1").await.expect("query");
-    assert!(!result.statement.is_empty(), "server populated statement");
-    client.ping().await.expect("ping");
-    client.close().await.expect("close");
+    .expect("");
+    let result = client.query("SELECT 1").await.expect("");
+    assert!(!result.statement.is_empty());
+    client.ping().await.expect("");
+    client.close().await.expect("");
 }
 
 #[tokio::test]
@@ -47,19 +46,19 @@ async fn insert_dispatch_round_trip() {
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous),
     )
     .await
-    .expect("connect");
+    .expect("");
     client
         .query("CREATE TABLE smoke_users (name TEXT, age INTEGER)")
         .await
-        .expect("create");
+        .expect("");
     let mut row = serde_json::Map::new();
     row.insert("name".into(), serde_json::Value::String("alice".into()));
     row.insert("age".into(), serde_json::Value::Number(30.into()));
     let affected = client
         .insert("smoke_users", serde_json::Value::Object(row))
         .await
-        .expect("insert");
-    assert!(affected >= 1, "single insert affected at least one row");
+        .expect("");
+    assert!(affected >= 1);
     let mut rows = Vec::new();
     for n in 0..3 {
         let mut r = serde_json::Map::new();
@@ -67,13 +66,9 @@ async fn insert_dispatch_round_trip() {
         r.insert("age".into(), serde_json::Value::Number((20 + n).into()));
         rows.push(serde_json::Value::Object(r));
     }
-    let result = client
-        .bulk_insert("smoke_users", rows)
-        .await
-        .expect("bulk_insert");
-    assert!(result.affected >= 3, "bulk insert affected at least 3 rows");
-
-    client.close().await.expect("close");
+    let result = client.bulk_insert("smoke_users", rows).await.expect("");
+    assert!(result.affected >= 3);
+    client.close().await.expect("");
 }
 
 #[tokio::test]
@@ -83,27 +78,26 @@ async fn query_with_params_round_trip() {
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous),
     )
     .await
-    .expect("connect");
+    .expect("");
     client
         .query("CREATE TABLE qwp_users (id INT, name TEXT)")
         .await
-        .expect("create");
+        .expect("");
     let insert = client
         .query_with(
             "INSERT INTO qwp_users (id, name) VALUES ($1, $2)",
             &[Value::Int(7), Value::Text("ana".into())],
         )
         .await
-        .expect("insert");
+        .expect("");
     assert_eq!(insert.affected, 1);
-
     let result = client
         .query_with(
             "SELECT id, name FROM qwp_users WHERE id = $1",
             &[Value::Int(7)],
         )
         .await
-        .expect("select");
+        .expect("");
     assert_eq!(result.columns, vec!["id".to_string(), "name".to_string()]);
     assert_eq!(
         result
@@ -121,8 +115,7 @@ async fn query_with_params_round_trip() {
             .map(|(_, v)| v),
         Some(&ValueOut::String("ana".to_string()))
     );
-
-    client.close().await.expect("close");
+    client.close().await.expect("");
 }
 
 #[tokio::test]
@@ -132,11 +125,11 @@ async fn binary_bulk_insert_fast_path() {
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous),
     )
     .await
-    .expect("connect");
+    .expect("");
     client
         .query("CREATE TABLE bin_users (name TEXT, age INTEGER)")
         .await
-        .expect("create");
+        .expect("");
     let columns = ["name", "age"];
     let rows = vec![
         vec![BinaryValue::Text("alice".into()), BinaryValue::I64(30)],
@@ -146,10 +139,9 @@ async fn binary_bulk_insert_fast_path() {
     let affected = client
         .bulk_insert_binary("bin_users", &columns, &rows)
         .await
-        .expect("binary bulk insert");
-    assert_eq!(affected, 3, "binary path inserted all rows");
-
-    client.close().await.expect("close");
+        .expect("");
+    assert_eq!(affected, 3);
+    client.close().await.expect("");
 }
 
 #[tokio::test]
@@ -167,26 +159,22 @@ async fn frame_round_trip_with_zstd_compression() {
 #[tokio::test]
 async fn scram_sha_256_end_to_end() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
     let store = Arc::new(reddb::auth::store::AuthStore::new(auth));
     store
         .create_user("alice", "hunter2", reddb::auth::Role::Write)
-        .expect("create user");
+        .expect("");
     let cfg = reddb::wire::redwire::RedWireConfig {
         bind_addr: addr.to_string(),
         auth_store: Some(store),
         oauth: None,
     };
     tokio::spawn(async move {
-        start_redwire_listener(cfg, runtime)
-            .await
-            .expect("RedWire server");
+        start_redwire_listener(cfg, runtime).await.expect("");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
     let mut client = RedWireClient::connect(
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Basic {
             user: "alice".to_string(),
@@ -194,16 +182,15 @@ async fn scram_sha_256_end_to_end() {
         }),
     )
     .await
-    .expect("Rust RedWire client should complete SCRAM");
-    let result = client.query("SELECT 1").await.expect("authenticated query");
+    .expect("");
+    let result = client.query("SELECT 1").await.expect("");
     assert!(!result.statement.is_empty());
-    client.close().await.expect("close");
+    client.close().await.expect("");
 }
 
 #[tokio::test]
 async fn bearer_required_when_anonymous_unsupported() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
@@ -214,12 +201,9 @@ async fn bearer_required_when_anonymous_unsupported() {
         oauth: None,
     };
     tokio::spawn(async move {
-        start_redwire_listener(cfg, runtime)
-            .await
-            .expect("RedWire server");
+        start_redwire_listener(cfg, runtime).await.expect("");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
     let err = RedWireClient::connect(
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous),
     )
@@ -231,7 +215,6 @@ async fn bearer_required_when_anonymous_unsupported() {
 #[tokio::test]
 async fn configured_listener_cannot_bypass_runtime_authentication() {
     let addr = SocketAddr::from(([127, 0, 0, 1], free_port()));
-
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let mut auth = reddb::auth::AuthConfig::default();
     auth.enabled = true;
@@ -247,9 +230,7 @@ async fn configured_listener_cannot_bypass_runtime_authentication() {
     };
     let server_runtime = Arc::clone(&runtime);
     let handle = tokio::spawn(async move {
-        start_redwire_listener(cfg, server_runtime)
-            .await
-            .expect("RedWire server");
+        start_redwire_listener(cfg, server_runtime).await.expect("");
     });
     let mut ready = false;
     for _ in 0..100 {
@@ -259,24 +240,19 @@ async fn configured_listener_cannot_bypass_runtime_authentication() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(ready, "configured listener did not start");
-
+    assert!(ready);
     let options = || ConnectOptions::new(addr.ip().to_string(), addr.port());
     let anonymous = RedWireClient::connect(options().with_auth(Auth::Anonymous)).await;
-    assert!(
-        anonymous.is_err(),
-        "enabled runtime authentication must reject anonymous access"
-    );
+    assert!(anonymous.is_err());
     let mut client = RedWireClient::connect(options().with_auth(Auth::Basic {
         user: "runtime-user".into(),
         pass: "runtime-password".into(),
     }))
     .await
-    .expect("runtime credentials must work");
-    client.query("SELECT 1").await.expect("authenticated query");
-    client.close().await.expect("close");
+    .expect("");
+    client.query("SELECT 1").await.expect("");
+    client.close().await.expect("");
     handle.abort();
-
     for enabled in [false, true] {
         let mut alternate = reddb::auth::AuthConfig::default();
         alternate.enabled = enabled;
@@ -285,11 +261,8 @@ async fn configured_listener_cannot_bypass_runtime_authentication() {
             auth_store: Some(Arc::new(reddb::auth::store::AuthStore::new(alternate))),
             oauth: None,
         };
-        assert!(
-            start_redwire_listener(conflicting, Arc::clone(&runtime))
-                .await
-                .is_err(),
-            "an explicit different or disabled authority must fail closed"
-        );
+        assert!(start_redwire_listener(conflicting, Arc::clone(&runtime))
+            .await
+            .is_err());
     }
 }

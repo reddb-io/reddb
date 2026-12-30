@@ -51,7 +51,6 @@ impl TypeCode {
             _ => None,
         }
     }
-
     pub fn name(&self) -> &'static str {
         match self {
             TypeCode::Custom => "Custom",
@@ -110,7 +109,6 @@ impl TypeInfo {
             version,
         }
     }
-
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         let name_bytes = self.name.as_bytes();
@@ -119,20 +117,16 @@ impl TypeInfo {
         buf.extend(&self.version.to_le_bytes());
         buf
     }
-
     pub fn from_bytes(data: &[u8]) -> Option<(Self, usize)> {
         if data.len() < 4 {
             return None;
         }
-
         let name_len = u16::from_le_bytes([data[0], data[1]]) as usize;
         if data.len() < 4 + name_len {
             return None;
         }
-
         let name = String::from_utf8(data[2..2 + name_len].to_vec()).ok()?;
         let version = u16::from_le_bytes([data[2 + name_len], data[3 + name_len]]);
-
         Some((Self { name, version }, 4 + name_len))
     }
 }
@@ -202,7 +196,6 @@ impl BinaryValue {
             BinaryValue::Custom { .. } => TypeCode::Custom,
         }
     }
-
     pub fn is_null(&self) -> bool {
         matches!(self, BinaryValue::Null)
     }
@@ -221,11 +214,9 @@ impl Bytecode {
             steps: Vec::new(),
         }
     }
-
     pub fn add_source(&mut self, name: &str, args: Vec<BinaryValue>) {
         self.sources.push(Instruction::new(name, args));
     }
-
     pub fn add_step(&mut self, name: &str, args: Vec<BinaryValue>) {
         self.steps.push(Instruction::new(name, args));
     }
@@ -260,10 +251,8 @@ impl BinarySerializer {
         Self::write_value(&mut buf, value);
         buf
     }
-
     fn write_value(buf: &mut Vec<u8>, value: &BinaryValue) {
         buf.push(value.type_code() as u8);
-
         match value {
             BinaryValue::Null => {
                 buf.push(ValueFlag::Null as u8);
@@ -360,13 +349,11 @@ impl BinarySerializer {
             }
         }
     }
-
     fn write_string(buf: &mut Vec<u8>, s: &str) {
         let bytes = s.as_bytes();
         buf.extend(&(bytes.len() as u32).to_le_bytes());
         buf.extend(bytes);
     }
-
     fn write_bytecode(buf: &mut Vec<u8>, bc: &Bytecode) {
         buf.extend(&(bc.sources.len() as u32).to_le_bytes());
         for inst in &bc.sources {
@@ -377,7 +364,6 @@ impl BinarySerializer {
             Self::write_instruction(buf, inst);
         }
     }
-
     fn write_instruction(buf: &mut Vec<u8>, inst: &Instruction) {
         Self::write_string(buf, &inst.name);
         buf.extend(&(inst.args.len() as u32).to_le_bytes());
@@ -393,20 +379,16 @@ impl BinaryDeserializer {
     pub fn deserialize(data: &[u8]) -> Option<(BinaryValue, usize)> {
         Self::read_value(data)
     }
-
     fn read_value(data: &[u8]) -> Option<(BinaryValue, usize)> {
         if data.len() < 2 {
             return None;
         }
-
         let type_code = TypeCode::from_byte(data[0])?;
         let flag = ValueFlag::from_byte(data[1]);
         if flag == ValueFlag::Null {
             return Some((BinaryValue::Null, 2));
         }
-
         let mut offset = 2;
-
         let value = match type_code {
             TypeCode::Null => BinaryValue::Null,
             TypeCode::Boolean => {
@@ -473,7 +455,6 @@ impl BinaryDeserializer {
                 }
                 let count = u32::from_le_bytes(data[offset..offset + 4].try_into().ok()?) as usize;
                 offset += 4;
-
                 let mut items = Vec::with_capacity(count);
                 for _ in 0..count {
                     let (item, len) = Self::read_value(&data[offset..])?;
@@ -488,7 +469,6 @@ impl BinaryDeserializer {
                 }
                 let count = u32::from_le_bytes(data[offset..offset + 4].try_into().ok()?) as usize;
                 offset += 4;
-
                 let mut pairs = Vec::with_capacity(count);
                 for _ in 0..count {
                     let (key, len1) = Self::read_value(&data[offset..])?;
@@ -528,10 +508,8 @@ impl BinaryDeserializer {
             }
             _ => return None,
         };
-
         Some((value, offset))
     }
-
     fn read_string(data: &[u8]) -> Option<(String, usize)> {
         if data.len() < 4 {
             return None;
@@ -543,7 +521,6 @@ impl BinaryDeserializer {
         let s = String::from_utf8(data[4..4 + len].to_vec()).ok()?;
         Some((s, 4 + len))
     }
-
     fn read_bytecode(data: &[u8]) -> Option<(Bytecode, usize)> {
         let mut offset = 0;
         if data.len() < 4 {
@@ -551,7 +528,6 @@ impl BinaryDeserializer {
         }
         let source_count = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
         offset += 4;
-
         let mut sources = Vec::with_capacity(source_count);
         for _ in 0..source_count {
             let (inst, len) = Self::read_instruction(&data[offset..])?;
@@ -563,36 +539,29 @@ impl BinaryDeserializer {
         }
         let step_count = u32::from_le_bytes(data[offset..offset + 4].try_into().ok()?) as usize;
         offset += 4;
-
         let mut steps = Vec::with_capacity(step_count);
         for _ in 0..step_count {
             let (inst, len) = Self::read_instruction(&data[offset..])?;
             offset += len;
             steps.push(inst);
         }
-
         Some((Bytecode { sources, steps }, offset))
     }
-
     fn read_instruction(data: &[u8]) -> Option<(Instruction, usize)> {
         let mut offset = 0;
-
         let (name, len) = Self::read_string(data)?;
         offset += len;
-
         if data.len() < offset + 4 {
             return None;
         }
         let arg_count = u32::from_le_bytes(data[offset..offset + 4].try_into().ok()?) as usize;
         offset += 4;
-
         let mut args = Vec::with_capacity(arg_count);
         for _ in 0..arg_count {
             let (arg, len) = Self::read_value(&data[offset..])?;
             offset += len;
             args.push(arg);
         }
-
         Some((Instruction::new(name, args), offset))
     }
 }
@@ -600,7 +569,6 @@ impl BinaryDeserializer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_type_code_roundtrip() {
         for code in [
@@ -613,31 +581,26 @@ mod tests {
             assert_eq!(TypeCode::from_byte(code as u8), Some(code));
         }
     }
-
     #[test]
     fn test_serialize_int32() {
         let value = BinaryValue::Int32(42);
         let bytes = BinarySerializer::serialize(&value);
-
         let (decoded, _) = BinaryDeserializer::deserialize(&bytes).unwrap();
         match decoded {
             BinaryValue::Int32(i) => assert_eq!(i, 42),
-            _ => panic!("Expected Int32"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn test_serialize_string() {
         let value = BinaryValue::String("hello".to_string());
         let bytes = BinarySerializer::serialize(&value);
-
         let (decoded, _) = BinaryDeserializer::deserialize(&bytes).unwrap();
         match decoded {
             BinaryValue::String(s) => assert_eq!(s, "hello"),
-            _ => panic!("Expected String"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn test_serialize_list() {
         let value = BinaryValue::List(vec![
@@ -646,25 +609,21 @@ mod tests {
             BinaryValue::Int32(3),
         ]);
         let bytes = BinarySerializer::serialize(&value);
-
         let (decoded, _) = BinaryDeserializer::deserialize(&bytes).unwrap();
         match decoded {
             BinaryValue::List(items) => {
                 assert_eq!(items.len(), 3);
             }
-            _ => panic!("Expected List"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn test_serialize_null() {
         let value = BinaryValue::Null;
         let bytes = BinarySerializer::serialize(&value);
-
         let (decoded, _) = BinaryDeserializer::deserialize(&bytes).unwrap();
         assert!(decoded.is_null());
     }
-
     #[test]
     fn test_serialize_traverser() {
         let value = BinaryValue::Traverser {
@@ -672,14 +631,12 @@ mod tests {
             bulk: 5,
         };
         let bytes = BinarySerializer::serialize(&value);
-
         let (decoded, _) = BinaryDeserializer::deserialize(&bytes).unwrap();
         match decoded {
             BinaryValue::Traverser { bulk, .. } => assert_eq!(bulk, 5),
-            _ => panic!("Expected Traverser"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn test_bytecode_serialization() {
         let mut bc = Bytecode::new();
@@ -692,10 +649,8 @@ mod tests {
                 BinaryValue::String("alice".to_string()),
             ],
         );
-
         let value = BinaryValue::Bytecode(bc);
         let bytes = BinarySerializer::serialize(&value);
-
         let (decoded, _) = BinaryDeserializer::deserialize(&bytes).unwrap();
         match decoded {
             BinaryValue::Bytecode(bc) => {
@@ -705,15 +660,13 @@ mod tests {
                 assert_eq!(bc.steps[0].name, "out");
                 assert_eq!(bc.steps[1].name, "has");
             }
-            _ => panic!("Expected Bytecode"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn test_type_info() {
         let info = TypeInfo::new("MyCustomType", 1);
         let bytes = info.to_bytes();
-
         let (decoded, _) = TypeInfo::from_bytes(&bytes).unwrap();
         assert_eq!(decoded.name, "MyCustomType");
         assert_eq!(decoded.version, 1);

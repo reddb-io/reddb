@@ -33,7 +33,6 @@ async fn authenticate(with_store: bool, method: &str, valid_token: bool) -> Mess
         .authenticate("pilot", "synthetic-test-password")
         .unwrap();
     assert!(store.validate_token_full(&session.token).is_some());
-
     let directory = tempfile::tempdir().unwrap();
     let (cert, key) = generate_self_signed_cert("localhost").unwrap();
     let cert_path = directory.path().join("cert.pem");

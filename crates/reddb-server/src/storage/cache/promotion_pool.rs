@@ -50,7 +50,6 @@ pub struct AsyncPromotionPool {
     queue: Arc<ArrayQueue<PromotionRequest>>,
     executor: PromotionExecutor,
     shutdown: Arc<AtomicBool>,
-
     queued_total: AtomicU64,
     dropped_total: AtomicU64,
     completed_total: AtomicU64,
@@ -61,11 +60,9 @@ impl AsyncPromotionPool {
     pub fn new(opts: PoolOpts) -> Arc<Self> {
         Self::new_with_executor(opts, Arc::new(|_| Ok(())))
     }
-
     pub fn new_with_executor(opts: PoolOpts, executor: PromotionExecutor) -> Arc<Self> {
         let capacity = opts.queue_capacity.max(1);
         let workers = opts.worker_count.max(1);
-
         let pool = Arc::new(Self {
             queue: Arc::new(ArrayQueue::new(capacity)),
             executor,
@@ -75,17 +72,14 @@ impl AsyncPromotionPool {
             completed_total: AtomicU64::new(0),
             drain_budget: capacity,
         });
-
         for _ in 0..workers {
             let pool_for_worker = Arc::clone(&pool);
             tokio::spawn(async move {
                 worker_loop(pool_for_worker).await;
             });
         }
-
         pool
     }
-
     pub fn schedule(&self, request: PromotionRequest) -> ScheduleOutcome {
         if self.shutdown.load(Ordering::Acquire) {
             self.dropped_total.fetch_add(1, Ordering::Relaxed);
@@ -93,7 +87,6 @@ impl AsyncPromotionPool {
                 evicted_oldest: false,
             };
         }
-
         match self.queue.push(request) {
             Ok(()) => {
                 self.queued_total.fetch_add(1, Ordering::Relaxed);
@@ -125,11 +118,9 @@ impl AsyncPromotionPool {
             }
         }
     }
-
     pub fn shutdown(self: Arc<Self>) {
         self.shutdown.store(true, Ordering::Release);
     }
-
     pub fn metrics(&self) -> PromotionMetrics {
         PromotionMetrics {
             queued_total: self.queued_total.load(Ordering::Relaxed),
@@ -178,7 +169,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
     use std::time::Instant;
-
     fn req(key: &str) -> PromotionRequest {
         PromotionRequest {
             namespace: "ns".to_string(),
@@ -187,7 +177,6 @@ mod tests {
             policy: BlobCachePolicy::default(),
         }
     }
-
     fn pool_no_workers(capacity: usize) -> Arc<AsyncPromotionPool> {
         Arc::new(AsyncPromotionPool {
             queue: Arc::new(ArrayQueue::new(capacity)),
@@ -199,7 +188,6 @@ mod tests {
             drain_budget: capacity,
         })
     }
-
     #[test]
     fn schedule_returns_queued_when_capacity_available() {
         let pool = pool_no_workers(4);
@@ -208,13 +196,11 @@ mod tests {
         assert_eq!(pool.metrics().queued_total, 2);
         assert_eq!(pool.metrics().queue_depth, 2);
     }
-
     #[test]
     fn schedule_drops_oldest_when_saturated() {
         let pool = pool_no_workers(2);
         assert_eq!(pool.schedule(req("a")), ScheduleOutcome::Queued);
         assert_eq!(pool.schedule(req("b")), ScheduleOutcome::Queued);
-
         let outcome = pool.schedule(req("c"));
         assert_eq!(
             outcome,
@@ -225,12 +211,10 @@ mod tests {
         assert_eq!(pool.metrics().dropped_total, 1);
         assert_eq!(pool.metrics().queue_depth, 2);
     }
-
     #[test]
     fn drop_oldest_semantics_preserve_newest() {
         let cap = 3;
         let pool = pool_no_workers(cap);
-
         for k in ["a", "b", "c"] {
             assert_eq!(pool.schedule(req(k)), ScheduleOutcome::Queued);
         }
@@ -249,7 +233,6 @@ mod tests {
             vec!["b".to_string(), "c".to_string(), "d".to_string()]
         );
     }
-
     #[tokio::test]
     async fn worker_executes_injected_closure() {
         let counter = Arc::new(AtomicUsize::new(0));
@@ -258,7 +241,6 @@ mod tests {
             counter_for_exec.fetch_add(1, Ordering::Relaxed);
             Ok(())
         });
-
         let pool = AsyncPromotionPool::new_with_executor(
             PoolOpts {
                 queue_capacity: 16,
@@ -266,7 +248,6 @@ mod tests {
             },
             executor,
         );
-
         for k in 0..5 {
             pool.schedule(req(&format!("k{k}")));
         }
@@ -274,13 +255,10 @@ mod tests {
         while counter.load(Ordering::Relaxed) < 5 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-
         assert_eq!(counter.load(Ordering::Relaxed), 5);
         assert_eq!(pool.metrics().completed_total, 5);
-
         Arc::clone(&pool).shutdown();
     }
-
     #[tokio::test]
     async fn shutdown_drains_queue_within_budget() {
         let executed = Arc::new(AtomicUsize::new(0));
@@ -289,7 +267,6 @@ mod tests {
             executed_for_exec.fetch_add(1, Ordering::Relaxed);
             Ok(())
         });
-
         let pool = AsyncPromotionPool::new_with_executor(
             PoolOpts {
                 queue_capacity: 32,
@@ -297,17 +274,14 @@ mod tests {
             },
             executor,
         );
-
         for k in 0..20 {
             pool.schedule(req(&format!("k{k}")));
         }
-
         Arc::clone(&pool).shutdown();
         let deadline = Instant::now() + Duration::from_secs(2);
         while executed.load(Ordering::Relaxed) < 20 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-
         assert_eq!(executed.load(Ordering::Relaxed), 20);
         let outcome = pool.schedule(req("late"));
         assert_eq!(
@@ -318,7 +292,6 @@ mod tests {
         );
         assert!(pool.metrics().dropped_total >= 1);
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_schedulers_no_deadlock_all_completions_counted() {
         let executed = Arc::new(AtomicUsize::new(0));
@@ -327,7 +300,6 @@ mod tests {
             executed_for_exec.fetch_add(1, Ordering::Relaxed);
             Ok(())
         });
-
         let pool = AsyncPromotionPool::new_with_executor(
             PoolOpts {
                 queue_capacity: 64,
@@ -335,7 +307,6 @@ mod tests {
             },
             executor,
         );
-
         let producers = 8;
         let per_producer = 200;
         let outright_drops = Arc::new(AtomicUsize::new(0));
@@ -367,7 +338,6 @@ mod tests {
             h.await.unwrap();
         }
         let submitted = (producers * per_producer) as u64;
-
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let m = pool.metrics();
@@ -380,16 +350,14 @@ mod tests {
             }
             if Instant::now() > deadline {
                 panic!(
-                    "did not converge: submitted={submitted} queued={} dropped={} completed={} depth={} outright={}",
+                    "{submitted} {} {} {} {} {}",
                     m.queued_total, m.dropped_total, m.completed_total, m.queue_depth, outright
                 );
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-
         Arc::clone(&pool).shutdown();
     }
-
     #[test]
     fn metrics_snapshot_is_consistent_under_simple_load() {
         let pool = pool_no_workers(8);
@@ -402,7 +370,6 @@ mod tests {
         assert_eq!(m.completed_total, 0);
         assert_eq!(m.queue_depth, 5);
     }
-
     #[tokio::test]
     async fn executor_receives_unmodified_request() {
         let captured: Arc<Mutex<Vec<(String, String, usize)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -414,7 +381,6 @@ mod tests {
                 .push((req.namespace, req.key, req.bytes.len()));
             Ok(())
         });
-
         let pool = AsyncPromotionPool::new_with_executor(
             PoolOpts {
                 queue_capacity: 4,
@@ -422,22 +388,18 @@ mod tests {
             },
             executor,
         );
-
         pool.schedule(PromotionRequest {
             namespace: "users".to_string(),
             key: "42".to_string(),
             bytes: Arc::from(vec![1u8, 2, 3, 4, 5].into_boxed_slice()),
             policy: BlobCachePolicy::default(),
         });
-
         let deadline = Instant::now() + Duration::from_secs(2);
         while captured.lock().unwrap().is_empty() && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-
         let seen = captured.lock().unwrap().clone();
         assert_eq!(seen, vec![("users".to_string(), "42".to_string(), 5)]);
-
         Arc::clone(&pool).shutdown();
     }
 }

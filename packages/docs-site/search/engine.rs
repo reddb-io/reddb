@@ -29,7 +29,6 @@ impl Model {
         data.truncate(TABLE);
         Self { rows: data, tokens }
     }
-
     fn encode(&self, text: &str) -> Vector {
         let mut vector = [0.0; DIM];
         let mut tokens = Vec::new();
@@ -124,7 +123,6 @@ impl Index {
         self.vectors
             .push(normalize(std::array::from_fn(|i| bytes[i] as i8 as f32)));
     }
-
     fn search(&self, query: &str, model: Option<&Model>) -> Vec<u32> {
         let n = self.lengths.len();
         let mut scores = vec![0.0_f32; n];

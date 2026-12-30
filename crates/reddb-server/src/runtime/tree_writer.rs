@@ -22,7 +22,6 @@ impl TreeWriter<'_> {
         let locks = &runtime.inner.rmw_locks;
         locks.lock_for(self.collection, &key).lock_owned()
     }
-
     pub(super) fn change_in_place(
         &self,
         edge_id: EntityId,
@@ -37,7 +36,6 @@ impl TreeWriter<'_> {
             .set_metadata(self.collection, edge_id, after)
             .map_err(|error| RedDBError::Internal(error.to_string()))
     }
-
     pub(super) fn finish(&self, stored: bool) {
         let before = std::mem::take(&mut *self.before.borrow_mut());
         if !stored {

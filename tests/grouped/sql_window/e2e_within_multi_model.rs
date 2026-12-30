@@ -12,13 +12,10 @@ fn within_filters_queue_messages() {
          USING (payload.tenant = CURRENT_TENANT())",
     );
     exec(&rt, "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY");
-
     exec(&rt, "QUEUE PUSH jobs {tenant: 'acme', task: 'ship'}");
     exec(&rt, "QUEUE PUSH jobs {tenant: 'globex', task: 'audit'}");
     exec(&rt, "QUEUE PUSH jobs {tenant: 'acme', task: 'invoice'}");
-
     set_current_connection_id(801);
-
     let acme = rt.exec("WITHIN TENANT 'acme' QUEUE LEN jobs");
     let n = acme
         .result
@@ -27,12 +24,7 @@ fn within_filters_queue_messages() {
         .and_then(|r| r.get("len"))
         .cloned()
         .unwrap();
-    assert_eq!(
-        n,
-        reddb_types::Value::UnsignedInteger(2),
-        "acme should see 2 messages"
-    );
-
+    assert_eq!(n, reddb_types::Value::UnsignedInteger(2));
     let globex = rt.exec("WITHIN TENANT 'globex' QUEUE LEN jobs");
     let n = globex
         .result
@@ -41,11 +33,7 @@ fn within_filters_queue_messages() {
         .and_then(|r| r.get("len"))
         .cloned()
         .unwrap();
-    assert_eq!(
-        n,
-        reddb_types::Value::UnsignedInteger(1),
-        "globex should see 1 message"
-    );
+    assert_eq!(n, reddb_types::Value::UnsignedInteger(1));
     let unbound = rt.exec("QUEUE LEN jobs");
     let n = unbound
         .result
@@ -55,7 +43,6 @@ fn within_filters_queue_messages() {
         .cloned()
         .unwrap();
     assert_eq!(n, reddb_types::Value::UnsignedInteger(0));
-
     clear_current_connection_id();
 }
 
@@ -69,7 +56,6 @@ fn within_filters_timeseries_points() {
          USING (tags.tenant = CURRENT_TENANT())",
     );
     exec(&rt, "ALTER TABLE metrics ENABLE ROW LEVEL SECURITY");
-
     exec(
         &rt,
         "INSERT INTO metrics (metric, value, tags, timestamp) VALUES \
@@ -85,27 +71,17 @@ fn within_filters_timeseries_points() {
         "INSERT INTO metrics (metric, value, tags, timestamp) VALUES \
          ('cpu', 60.0, {tenant: 'acme', host: 'a2'}, 1704067202000000000)",
     );
-
     set_current_connection_id(804);
-
     let acme = rt.exec("WITHIN TENANT 'acme' SELECT metric, value FROM metrics");
-    assert_eq!(
-        acme.result.records.len(),
-        2,
-        "acme should see 2 points, got {:?}",
-        acme.result.records
-    );
-
+    assert_eq!(acme.result.records.len(), 2);
     let globex = rt.exec("WITHIN TENANT 'globex' SELECT metric, value FROM metrics");
     assert_eq!(globex.result.records.len(), 1);
-
     clear_current_connection_id();
 }
 
 #[test]
 fn within_typed_api_works_with_queue() {
     use reddb::runtime::within_clause::{FieldOverride, ScopeOverride};
-
     let rt = open_runtime();
     exec(&rt, "CREATE QUEUE notifications");
     exec(
@@ -114,7 +90,6 @@ fn within_typed_api_works_with_queue() {
          USING (payload.tenant = CURRENT_TENANT())",
     );
     exec(&rt, "ALTER TABLE notifications ENABLE ROW LEVEL SECURITY");
-
     exec(
         &rt,
         "QUEUE PUSH notifications {tenant: 'acme', text: 'hello'}",
@@ -123,9 +98,7 @@ fn within_typed_api_works_with_queue() {
         &rt,
         "QUEUE PUSH notifications {tenant: 'wonka', text: 'sweet'}",
     );
-
     set_current_connection_id(802);
-
     let acme_scope = ScopeOverride {
         tenant: FieldOverride::Set("acme".into()),
         ..Default::default()
@@ -141,6 +114,5 @@ fn within_typed_api_works_with_queue() {
         .cloned()
         .unwrap();
     assert_eq!(n, reddb_types::Value::UnsignedInteger(1));
-
     clear_current_connection_id();
 }

@@ -53,7 +53,6 @@ impl RedDBRuntime {
         })?;
         Ok(())
     }
-
     pub fn dump_definition(&self, collection: &str) -> RedDBResult<Option<TableDefinition>> {
         let Some(contract) = self.db().collection_contract(collection) else {
             return Ok(Some(TableDefinition::default()));
@@ -72,13 +71,11 @@ impl RedDBRuntime {
         }
         Ok(Some(definition))
     }
-
     pub fn view_names(&self) -> Vec<String> {
         let mut names: Vec<_> = self.inner.views.read().keys().cloned().collect();
         names.sort();
         names
     }
-
     pub fn create_undeclared_table(&self, table: &str) -> RedDBResult<()> {
         let db = self.db();
         db.store()
@@ -86,7 +83,6 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         CollectionContractWriteEnforcer::new(self, &db, table).ensure_model(CollectionModel::TABLE)
     }
-
     pub fn vector_lengths(&self, table: &str) -> Vec<(String, usize)> {
         let contract = self.db().collection_contract(table);
         contract
@@ -96,7 +92,6 @@ impl RedDBRuntime {
             .filter_map(|column| Some((column.name, column.vector_dimension?)))
             .collect()
     }
-
     pub fn advance_identity(&self, table: &str, column: &str, last: i64) -> RedDBResult<()> {
         let current = self.identity_values(table)?;
         if !current
@@ -112,7 +107,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn identity_keys(&self, table: &str) -> Vec<(String, String)> {
         let contract = self.db().collection_contract(table);
         contract
@@ -125,10 +119,8 @@ impl RedDBRuntime {
             })
             .collect()
     }
-
     pub fn dump_owners(&self, left_out: &mut Vec<String>) -> RedDBResult<Vec<(String, String)>> {
         use super::control_events::CONTROL_EVENTS_COLLECTION;
-
         let db = self.inner.db.snapshot();
         let store = db.store();
         let mut records = Vec::new();
@@ -202,7 +194,6 @@ struct LegacyOwner {
 impl LegacyOwner {
     fn observe(owners: &mut BTreeMap<String, Self>, event: &UnifiedEntity) {
         use super::control_events::{EventKind, Outcome};
-
         let Some(row) = event.data.as_row() else {
             return;
         };
@@ -265,7 +256,6 @@ impl RestoredOwners {
             };
         }
     }
-
     pub fn store(&self, runtime: &RedDBRuntime) -> RedDBResult<()> {
         let db = runtime.inner.db.snapshot();
         let store = db.store();
@@ -284,13 +274,11 @@ impl RestoredOwners {
 mod tests {
     use super::*;
     use crate::RedDBOptions;
-
     #[test]
     fn legacy_hypertable_owners_survive_only_with_current_creation_evidence() {
         use crate::runtime::control_events::{EventKind, Outcome};
         use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
-
-        let source = RedDBRuntime::in_memory().expect("source");
+        let source = RedDBRuntime::mem();
         let create = |rt: &RedDBRuntime, name: &str| {
             rt.exec(&format!(
                 "CREATE HYPERTABLE {name} TIME_COLUMN ts CHUNK_INTERVAL '1s'"
@@ -311,10 +299,7 @@ mod tests {
             .db()
             .store()
             .set_config_tree(&creator_key("ordinary"), &crate::json!(null));
-        assert!(source
-            .dump_definition("ordinary")
-            .expect("definition")
-            .is_none());
+        assert!(source.dump_definition("ordinary").expect("").is_none());
         source
             .emit_control_event(
                 EventKind::SchemaDdl,
@@ -324,13 +309,12 @@ mod tests {
                 None,
                 Vec::new(),
             )
-            .expect("retired name");
+            .expect("");
         let mut omitted = Vec::new();
-        let records = source.dump_owners(&mut omitted).expect("legacy export");
+        let records = source.dump_owners(&mut omitted).expect("");
         assert_eq!(records, [(creator_key("ht_stable"), "0 acme".to_string())]);
         assert!(omitted.iter().any(|s| s.contains("ht_reused")));
-
-        let target = RedDBRuntime::in_memory().expect("target");
+        let target = RedDBRuntime::mem();
         let mut restored = RestoredOwners::default();
         for name in names {
             create(&target, name);
@@ -344,30 +328,25 @@ mod tests {
         for (key, record) in &records {
             restored.note(key, &Value::text(record.as_str()));
         }
-        restored.store(&target).expect("restore owners");
+        restored.store(&target).expect("");
         assert_eq!(
             collection_creator(&target.db(), "ht_stable"),
             Some(Some("acme".into()))
         );
         assert_eq!(collection_creator(&target.db(), "ht_reused"), Some(None));
         omitted.clear();
-        assert_eq!(
-            target.dump_owners(&mut omitted).expect("re-export"),
-            records
-        );
+        assert_eq!(target.dump_owners(&mut omitted).expect(""), records);
         assert_eq!(omitted.len(), 1);
         assert!(omitted[0].contains("ht_reused"));
     }
-
     #[test]
     fn legacy_dump_requires_creation_evidence_that_survives_compaction() {
         use crate::runtime::control_events::{EventKind, Outcome};
         use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
-
-        let dir = tempfile::tempdir().expect("database folder");
+        let dir = tempfile::tempdir().expect("");
         let open = || {
             RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("owners.rdb")))
-                .expect("open")
+                .expect("")
         };
         let rt = open();
         set_current_tenant("acme".into());
@@ -387,7 +366,7 @@ mod tests {
                 None,
                 Vec::new(),
             )
-            .expect("drop event");
+            .expect("");
         }
         rt.emit_control_event(
             EventKind::SchemaDdl,
@@ -397,21 +376,18 @@ mod tests {
             None,
             Vec::new(),
         )
-        .expect("server create");
+        .expect("");
         let key = "collection_tenants.unlogged";
         rt.db()
             .store()
             .set_config_tree(key, &crate::json!("globex"));
         let check = |rt: &RedDBRuntime| {
             let mut missing = Vec::new();
-            let records = rt.dump_owners(&mut missing).expect("dump");
+            let records = rt.dump_owners(&mut missing).expect("");
             assert_eq!(records, [(creator_key("stable"), "0 acme".to_string())]);
             assert_eq!(missing.len(), 2);
             for name in ["reused", "unlogged"] {
-                assert!(
-                    missing.iter().any(|line| line.contains(name)),
-                    "{missing:?}"
-                );
+                assert!(missing.iter().any(|line| line.contains(name)));
             }
             assert_eq!(
                 rt.db()
@@ -424,15 +400,14 @@ mod tests {
         };
         check(&rt);
         rt.exec("VACUUM");
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         drop(rt);
         check(&open());
     }
-
     #[test]
     fn a_restored_owner_counts_only_with_its_record() {
         use crate::runtime::mvcc::{clear_current_tenant, set_current_tenant};
-        let open = || RedDBRuntime::in_memory().expect("runtime");
+        let open = || RedDBRuntime::mem();
         let tables = ["certain", "older", "wrong"];
         let source = open();
         set_current_tenant("acme".into());
@@ -445,13 +420,12 @@ mod tests {
         store.set_config_tree(&creator_key("wrong"), &crate::json!("1 acme"));
         store.set_config_tree(&creator_key("older"), &crate::json!(null));
         let mut left_out = Vec::new();
-        let mut dumped = source.dump_owners(&mut left_out).expect("dump owners");
+        let mut dumped = source.dump_owners(&mut left_out).expect("");
         assert_eq!(left_out.len(), 1);
         assert!(left_out[0].contains("'wrong'"));
         dumped.sort();
         let expected = ["certain", "older"].map(|name| (creator_key(name), "0 acme".to_string()));
         assert_eq!(dumped, expected);
-
         let target = open();
         let store = target.db().store();
         let mut owners = RestoredOwners::default();
@@ -464,34 +438,32 @@ mod tests {
             let create = format!("CREATE TABLE {name} (id INT)");
             target.exec(&create);
         }
-        owners.store(&target).expect("owners");
+        owners.store(&target).expect("");
         let creator = |name| collection_creator(&target.db(), name);
         assert_eq!(creator("certain"), Some(Some("acme".to_string())));
         assert_eq!(creator("older"), Some(Some("acme".to_string())));
         assert_eq!(creator("wrong"), Some(None));
         left_out.clear();
-        let mut again = target.dump_owners(&mut left_out).expect("re-export");
+        let mut again = target.dump_owners(&mut left_out).expect("");
         again.sort();
         assert_eq!(again, expected);
         assert_eq!(left_out.len(), 1);
         assert!(left_out[0].contains("'wrong'"));
     }
-
     fn rows(runtime: &RedDBRuntime) -> Vec<(i64, String)> {
         let mut rows = Vec::new();
         runtime
             .for_each_dump_row("notes", |entity, _| {
-                let row = entity.data.as_row().expect("a table row");
+                let row = entity.data.as_row().expect("");
                 let id = row.get_field("id").and_then(Value::as_integer);
                 let body = row.get_field("body").and_then(Value::as_text);
-                rows.push((id.expect("id"), body.expect("body").to_string()));
+                rows.push((id.expect(""), body.expect("").to_string()));
                 true
             })
-            .expect("read every row");
+            .expect("");
         rows.sort_unstable();
         rows
     }
-
     fn change_rows(runtime: &RedDBRuntime, between: impl Fn()) {
         let run = |sql: &str| {
             runtime.exec(sql);
@@ -509,51 +481,44 @@ mod tests {
         run("DELETE FROM notes WHERE id = 5");
         run("ROLLBACK");
     }
-
     fn expected() -> Vec<(i64, String)> {
         [(1, "A"), (2, "B"), (5, "e")]
             .map(|(id, body)| (id, body.to_string()))
             .to_vec()
     }
-
     #[test]
     fn b321_dump_rows_are_the_current_ones_on_disk_and_in_memory() {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let open = || {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(directory.path().join("dump.rdb"))
                     .with_memory_budget(64 * 1024 * 1024)
                     .with_bounded_disk_residency(true),
             )
-            .expect("runtime")
+            .expect("")
         };
         let runtime = open();
         change_rows(&runtime, || {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             let store = runtime.db().store();
-            let manager = store.get_collection("notes").expect("notes");
-            assert!(
-                manager.query_all(|_| true).is_empty(),
-                "the checkpoint must move the rows to disk for this test"
-            );
+            let manager = store.get_collection("notes").expect("");
+            assert!(manager.query_all(|_| true).is_empty());
         });
         assert_eq!(rows(&runtime), expected());
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         assert_eq!(rows(&runtime), expected());
         drop(runtime);
         assert_eq!(rows(&open()), expected());
     }
-
     #[test]
     fn b321_dump_rows_without_a_database_file() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         change_rows(&runtime, || {});
         assert_eq!(rows(&runtime), expected());
     }
-
     #[test]
     fn b321_dump_rows_leave_out_expired_ones_and_can_stop() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)",
             "INSERT INTO notes (id, body) VALUES (1, 'a')",
@@ -570,7 +535,7 @@ mod tests {
                 visited += 1;
                 false
             })
-            .expect("stop after one row");
+            .expect("");
         assert_eq!(visited, 1);
         assert!(runtime.for_each_dump_row("missing", |_, _| true).is_err());
     }

@@ -59,22 +59,18 @@ impl DictEncodedColumn {
             validity: validity.map(|v| v.to_vec()),
         }
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.codes.len()
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.codes.is_empty()
     }
-
     #[inline]
     pub fn cardinality(&self) -> usize {
         self.dict.len()
     }
-
     #[inline]
     pub fn is_valid(&self, row: usize) -> bool {
         self.validity
@@ -285,7 +281,6 @@ pub fn aggregate_morsel_into_with_stats(
             }
         }
     }
-
     if let Some(s) = stats {
         s.hash_fallback_morsels += 1;
     }
@@ -319,7 +314,6 @@ pub fn aggregate_dict_column_into(
     let selection_is_local = selection.is_some_and(|mask| mask.len() == morsel_len);
     let num_specs = specs.len();
     let card = dict_col.cardinality();
-
     if card <= DENSE_DIRECT_GROUP_MAX_DOMAIN {
         let mut occupied = vec![false; card];
         let mut flat: Vec<PartialAggregateState> = Vec::with_capacity(card * num_specs);
@@ -329,7 +323,6 @@ pub fn aggregate_dict_column_into(
             }
         }
         let mut null_accs: Option<Vec<PartialAggregateState>> = None;
-
         for row in start..end {
             if !row_selected(selection, selection_is_local, start, row) {
                 continue;
@@ -351,7 +344,6 @@ pub fn aggregate_dict_column_into(
                 }
             }
         }
-
         for (code, &present) in occupied.iter().enumerate() {
             if !present {
                 continue;
@@ -368,7 +360,6 @@ pub fn aggregate_dict_column_into(
         }
         return;
     }
-
     if let Some(s) = stats {
         s.hash_fallback_morsels += 1;
     }
@@ -488,7 +479,6 @@ fn try_aggregate_dense_int64(
     let mut max_k = i64::MIN;
     let mut any_non_null = false;
     let mut any_selected = false;
-
     for (row, &v) in data[..end].iter().enumerate().skip(start) {
         if !row_selected(selection, selection_is_local, start, row) {
             continue;
@@ -510,11 +500,9 @@ fn try_aggregate_dense_int64(
             }
         }
     }
-
     if !any_selected {
         return true;
     }
-
     if !any_non_null {
         let accs = groups
             .entry(vec![GroupKeyPart::Null])
@@ -529,12 +517,10 @@ fn try_aggregate_dense_int64(
         }
         return true;
     }
-
     let span_i128 = i128::from(max_k) - i128::from(min_k) + 1;
     if span_i128 <= 0 || span_i128 > DENSE_DIRECT_GROUP_MAX_DOMAIN as i128 {
         return false;
     }
-
     let domain = span_i128 as usize;
     let num_specs = specs.len();
     let mut occupied = vec![false; domain];
@@ -545,7 +531,6 @@ fn try_aggregate_dense_int64(
         }
     }
     let mut null_accs: Option<Vec<PartialAggregateState>> = None;
-
     for (row, &value) in data[..end].iter().enumerate().skip(start) {
         if !row_selected(selection, selection_is_local, start, row) {
             continue;
@@ -566,7 +551,6 @@ fn try_aggregate_dense_int64(
             flat[base + s_idx].observe_batch_row(batch, row, spec);
         }
     }
-
     for (idx, &present) in occupied.iter().enumerate() {
         if !present {
             continue;
@@ -647,7 +631,6 @@ fn aggregate_dense_text_dict<'a>(
     let mut flat: Vec<PartialAggregateState> = Vec::new();
     let mut null_accs: Option<Vec<PartialAggregateState>> = None;
     let mut spilled_at: Option<usize> = None;
-
     for (row, value) in data[..end].iter().enumerate().skip(start) {
         if !row_selected(selection, selection_is_local, start, row) {
             continue;
@@ -682,7 +665,6 @@ fn aggregate_dense_text_dict<'a>(
             flat[base + s_idx].observe_batch_row(batch, row, spec);
         }
     }
-
     for (code, key_str) in dict_keys.into_iter().enumerate() {
         let base = code * num_specs;
         merge_flat_slice_into_groups(
@@ -695,7 +677,6 @@ fn aggregate_dense_text_dict<'a>(
     if let Some(accs) = null_accs {
         merge_flat_slice_into_groups(groups, vec![GroupKeyPart::Null], &accs, specs);
     }
-
     if let Some(resume_row) = spilled_at {
         for (row, value) in data[..end].iter().enumerate().skip(resume_row) {
             if !row_selected(selection, selection_is_local, start, row) {
@@ -802,7 +783,6 @@ impl PartialAggregateState {
             any_observed: false,
         }
     }
-
     #[inline]
     fn add_f64_neumaier(&mut self, value: f64) {
         let t = self.sum + value;
@@ -813,7 +793,6 @@ impl PartialAggregateState {
         }
         self.sum = t;
     }
-
     #[inline]
     fn effective_sum(&self) -> f64 {
         if self.all_exact_int {
@@ -822,7 +801,6 @@ impl PartialAggregateState {
             self.sum + self.sum_comp
         }
     }
-
     #[inline]
     pub fn observe_batch_row(&mut self, batch: &ColumnBatch, row: usize, spec: &AggregateSpec) {
         match spec.op {
@@ -876,7 +854,6 @@ impl PartialAggregateState {
             }
         }
     }
-
     pub fn merge(&mut self, other: &Self) {
         self.count += other.count;
         if !other.any_observed {
@@ -905,7 +882,6 @@ impl PartialAggregateState {
         }
         self.any_observed = true;
     }
-
     pub fn finalize(self, spec: &AggregateSpec) -> AggregateResult {
         let sum = self.effective_sum();
         let value = match spec.op {
@@ -974,7 +950,6 @@ mod tests {
     use super::super::super::column_batch::{ColumnKind, Field, Schema};
     use super::*;
     use std::sync::Arc;
-
     fn batch() -> ColumnBatch {
         let schema = Arc::new(Schema::new(vec![
             Field {
@@ -1008,7 +983,6 @@ mod tests {
             ],
         )
     }
-
     #[test]
     fn count_star_over_whole_batch() {
         let b = batch();
@@ -1023,7 +997,6 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].results[0].value, 5.0);
     }
-
     #[test]
     fn sum_grouped_by_region() {
         let b = batch();
@@ -1041,7 +1014,6 @@ mod tests {
         assert_eq!(out[1].key[0], GroupKeyPart::Text("us".into()));
         assert_eq!(out[1].results[0].value, 80.0);
     }
-
     #[test]
     fn avg_handles_empty_group_cleanly() {
         let b = batch();
@@ -1064,7 +1036,6 @@ mod tests {
             .unwrap();
         assert!((us_row.results[0].value - (80.0 / 3.0)).abs() < 1e-6);
     }
-
     #[test]
     fn min_and_max_agree_on_shape() {
         let b = batch();
@@ -1089,7 +1060,6 @@ mod tests {
         assert_eq!(us.results[0].value, 10.0);
         assert_eq!(us.results[1].value, 40.0);
     }
-
     #[test]
     fn empty_batch_returns_empty() {
         let b = batch();
@@ -1104,7 +1074,6 @@ mod tests {
         );
         assert!(out.is_empty());
     }
-
     #[test]
     fn multi_key_grouping_preserves_combinations() {
         let schema = Arc::new(Schema::new(vec![
@@ -1164,9 +1133,8 @@ mod tests {
         assert_eq!(find("a", 2), 20.0);
         assert_eq!(find("b", 1), 30.0);
     }
-
     fn assert_agg_rows_identical(expected: &[AggregateRow], actual: &[AggregateRow]) {
-        assert_eq!(expected.len(), actual.len(), "group count mismatch");
+        assert_eq!(expected.len(), actual.len());
         for (e, a) in expected.iter().zip(actual.iter()) {
             assert_eq!(e.key, a.key);
             assert_eq!(e.results.len(), a.results.len());
@@ -1177,7 +1145,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn dense_direct_address_int64_and_unbounded_fallback_match_hash() {
         let specs = [
@@ -1232,7 +1199,6 @@ mod tests {
                 },
             ],
         );
-
         let mut dense_map = IndexMap::new();
         let mut dense_stats = DenseGroupStats::default();
         aggregate_morsel_into_with_stats(
@@ -1246,7 +1212,6 @@ mod tests {
         );
         assert_eq!(dense_stats.direct_int_morsels, 1);
         assert_eq!(dense_stats.hash_fallback_morsels, 0);
-
         let mut hash_map = IndexMap::new();
         aggregate_hash_fallback(&b, 0, b.len(), None, false, &[0], &specs, &mut hash_map);
         assert_agg_rows_identical(
@@ -1284,7 +1249,6 @@ mod tests {
         assert_eq!(rows[0].key[0], GroupKeyPart::Int64(i64::MIN));
         assert_eq!(rows[0].results[1].value, 50.0);
     }
-
     #[test]
     fn dense_bool_text_and_dict_encoded_accumulators_match_hash() {
         let specs = [
@@ -1324,7 +1288,6 @@ mod tests {
         let text_valid: Vec<bool> = (0..n).map(|i| i % 17 != 0).collect();
         let dict_col = DictEncodedColumn::from_text_slice(&text_data, Some(&text_valid));
         assert_eq!(dict_col.cardinality(), regions.len());
-
         let b = ColumnBatch::new(
             schema,
             vec![
@@ -1372,7 +1335,6 @@ mod tests {
             Some(&mut text_stats),
         );
         assert_eq!(text_stats.direct_dict_morsels, 1);
-
         let mut dict_map = IndexMap::new();
         let mut dict_stats = DenseGroupStats::default();
         aggregate_dict_column_into(
@@ -1385,7 +1347,6 @@ mod tests {
             Some(&mut dict_stats),
         );
         assert_eq!(dict_stats.direct_dict_morsels, 1);
-
         let mut text_hash = IndexMap::new();
         aggregate_hash_fallback(&b, 0, n, None, false, &[1], &specs, &mut text_hash);
         let expected = finalize_group_map(text_hash, &specs);

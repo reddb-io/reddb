@@ -25,7 +25,6 @@ impl LimitedMemoryFile {
         file.incremental_sync = true;
         Self(file)
     }
-
     fn reboot(self) -> Self {
         Self(MemoryFile::from_bytes(self.0.durable.into_inner()))
     }
@@ -36,16 +35,14 @@ fn thirty_days_of_minute_measurements_stream_after_reboot() {
     const DAYS: u64 = 30;
     const ROWS: u64 = DAYS * 24 * 60;
     const BATCH: u64 = 128;
-
-    let mut database = PagedLocalDatabase::create(LimitedMemoryFile::empty())
-        .expect("create bounded paged history");
+    let mut database = PagedLocalDatabase::create(LimitedMemoryFile::empty()).expect("");
     database
         .query(
             "CREATE TABLE measurements (recorded_at BIGINT NOT NULL, temperature DOUBLE NOT NULL)",
             1_000,
         )
-        .expect("create measurement table");
-    for start in (0..ROWS).step_by(usize::try_from(BATCH).expect("batch fits usize")) {
+        .expect("");
+    for start in (0..ROWS).step_by(usize::try_from(BATCH).expect("")) {
         let end = (start + BATCH).min(ROWS);
         let values = (start..end)
             .map(|minute| format!("({minute}, {})", 18.0 + (minute % 100) as f64 / 10.0))
@@ -56,12 +53,11 @@ fn thirty_days_of_minute_measurements_stream_after_reboot() {
                 &format!("INSERT INTO measurements VALUES {values}"),
                 2_000 + start,
             )
-            .unwrap_or_else(|error| panic!("insert minute batch {start}..{end}: {error}"));
+            .unwrap_or_else(|error| panic!("{start} {end} {error}"));
     }
-
     let file = database.into_inner();
-    let logical_bytes = file.file_len().expect("logical .rdb bytes");
-    let reopened = PagedLocalDatabase::open(file.reboot()).expect("reopen 30-day history");
+    let logical_bytes = file.file_len().expect("");
+    let reopened = PagedLocalDatabase::open(file.reboot()).expect("");
     assert_eq!(reopened.cache_pages(), 1);
     let mut expected_minute = 0u64;
     let summary = reopened
@@ -75,7 +71,7 @@ fn thirty_days_of_minute_measurements_stream_after_reboot() {
                 Ok(true)
             },
         )
-        .expect("stream every recovered measurement");
+        .expect("");
     assert_eq!(summary.rows, ROWS);
     assert!(summary.complete);
     assert_eq!(expected_minute, ROWS);
@@ -86,36 +82,28 @@ impl VfsFile for LimitedMemoryFile {
     fn max_read_buffer_bytes(&self) -> usize {
         PAGE_SIZE
     }
-
     fn try_clone(&self) -> io::Result<Self> {
         self.0.try_clone().map(Self)
     }
-
     fn file_len(&self) -> io::Result<u64> {
         self.0.file_len()
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.0.set_len(len)
     }
-
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         let required = offset.checked_add(len).ok_or(io::ErrorKind::InvalidInput)?;
         self.0.set_len(required)
     }
-
     fn write_all(&mut self, buffer: &[u8]) -> io::Result<()> {
         self.0.write_all(buffer)
     }
-
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         self.0.read(buffer)
     }
-
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         self.0.seek(position)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         self.0.sync_all()
     }
@@ -123,30 +111,28 @@ impl VfsFile for LimitedMemoryFile {
 
 #[test]
 fn canonical_sql_round_trips_with_one_page_cache_and_bounded_reads() {
-    let mut database = PagedLocalDatabase::create(LimitedMemoryFile::empty())
-        .expect("create canonical paged database");
+    let mut database = PagedLocalDatabase::create(LimitedMemoryFile::empty()).expect("");
     assert_eq!(database.cache_pages(), 1);
     database
         .query(
             "CREATE TABLE measurements (recorded_at BIGINT PRIMARY KEY, temperature DOUBLE NOT NULL)",
             1_000,
         )
-        .expect("create through canonical SQL");
-
+        .expect("");
     let values = (0..32)
         .map(|minute| format!("({minute}, {})", 20.0 + f64::from(minute) / 10.0))
         .collect::<Vec<_>>()
         .join(", ");
     database
         .query(&format!("INSERT INTO measurements VALUES {values}"), 2_000)
-        .expect("insert through canonical SQL");
+        .expect("");
     assert_eq!(
         database
             .query(
                 "SELECT recorded_at, temperature FROM measurements ORDER BY recorded_at DESC LIMIT 2",
                 3_000,
             )
-            .expect("select through canonical SQL")
+            .expect("")
             .rows,
         [
             vec![Value::BigInt(31), Value::Float(23.1)],
@@ -163,7 +149,7 @@ fn canonical_sql_round_trips_with_one_page_cache_and_bounded_reads() {
                 Ok(true)
             },
         )
-        .expect("stream canonical filter and projection");
+        .expect("");
     assert_eq!(summary.columns, ["recorded_at", "temperature"]);
     assert_eq!(summary.rows, 2);
     assert!(summary.complete);
@@ -188,9 +174,8 @@ fn canonical_sql_round_trips_with_one_page_cache_and_bounded_reads() {
             3_000,
         )
         .is_err());
-
     let file = database.into_inner().reboot();
-    let mut reopened = PagedLocalDatabase::open(file).expect("recover after simulated reboot");
+    let mut reopened = PagedLocalDatabase::open(file).expect("");
     assert_eq!(reopened.cache_pages(), 1);
     assert_eq!(
         reopened
@@ -198,7 +183,7 @@ fn canonical_sql_round_trips_with_one_page_cache_and_bounded_reads() {
                 "SELECT recorded_at FROM measurements ORDER BY recorded_at",
                 4_000
             )
-            .expect("query recovered rows")
+            .expect("")
             .rows
             .len(),
         32
@@ -209,7 +194,7 @@ fn canonical_sql_round_trips_with_one_page_cache_and_bounded_reads() {
                 "SELECT recorded_at FROM measurements ORDER BY recorded_at DESC LIMIT 1",
                 4_000,
             )
-            .expect("ordered recovered rows")
+            .expect("")
             .rows,
         [vec![Value::BigInt(31)]]
     );
@@ -217,13 +202,11 @@ fn canonical_sql_round_trips_with_one_page_cache_and_bounded_reads() {
 
 #[test]
 fn bounded_writer_rejects_catalog_extensions_it_cannot_preserve() {
-    let mut database = PagedLocalDatabase::create(LimitedMemoryFile::empty())
-        .expect("create bounded paged database");
+    let mut database = PagedLocalDatabase::create(LimitedMemoryFile::empty()).expect("");
     database
         .query("CREATE TABLE samples (id BIGINT PRIMARY KEY)", 1_000)
-        .expect("create sample table");
+        .expect("");
     let file = database.into_inner();
-
     let pager = Pager::open_owned(
         file,
         "extended.rdb".into(),
@@ -234,16 +217,13 @@ fn bounded_writer_rejects_catalog_extensions_it_cannot_preserve() {
         NoWal,
         false,
     )
-    .expect("open canonical pager");
-    let mut catalog = pager.read_manifest_page().expect("read catalog");
+    .expect("");
+    let mut catalog = pager.read_manifest_page().expect("");
     catalog.as_bytes_mut()[PAGE_SIZE - 1] = 1;
-    pager.write_page(1, catalog).expect("write extension byte");
-    pager.sync().expect("publish extended catalog");
+    pager.write_page(1, catalog).expect("");
+    pager.sync().expect("");
     let file = pager.into_inner().reboot();
-
-    let error = PagedLocalDatabase::open(file)
-        .err()
-        .expect("bounded writer must reject unknown catalog extensions");
+    let error = PagedLocalDatabase::open(file).err().expect("");
     assert!(error.to_string().contains("cannot preserve"));
 }
 
@@ -256,10 +236,10 @@ fn bounded_hosts_reject_guarded_recovery_that_exceeds_their_read_budget() {
         NoWal,
         true,
     )
-    .expect("create canonical file");
+    .expect("");
     pager
         .fence_required_capabilities(reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION)
-        .expect("enable guarded recovery before dependent writes");
+        .expect("");
     let baseline = pager.into_inner().0.durable.into_inner();
     for read_only in [true, false] {
         let file = LimitedMemoryFile(MemoryFile::from_bytes(baseline.clone()));
@@ -275,8 +255,8 @@ fn bounded_hosts_reject_guarded_recovery_that_exceeds_their_read_budget() {
             false,
         )
         .err()
-        .expect("host cannot allocate the guarded recovery buffer");
-        assert!(error.to_string().contains("owned read budget"), "{error}");
+        .expect("");
+        assert!(error.to_string().contains("owned read budget"));
         assert!(operations.borrow().is_empty());
     }
 }

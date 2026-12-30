@@ -76,12 +76,10 @@ impl<'a> SparqlParser<'a> {
     pub fn new(input: &'a str) -> Self {
         Self { input, pos: 0 }
     }
-
     pub fn parse(input: &str) -> Result<SparqlQuery, SparqlError> {
         let mut parser = SparqlParser::new(input);
         parser.parse_query()
     }
-
     fn parse_query(&mut self) -> Result<SparqlQuery, SparqlError> {
         let mut query = SparqlQuery {
             prefixes: HashMap::new(),
@@ -121,15 +119,12 @@ impl<'a> SparqlParser<'a> {
         self.consume_keyword("WHERE")?;
         self.expect('{')?;
         self.parse_where_body(&mut query)?;
-
         self.expect('}')?;
         while !self.is_at_end() {
             self.skip_whitespace();
-
             if self.peek_keyword("ORDER") {
                 self.consume_keyword("ORDER")?;
                 self.consume_keyword("BY")?;
-
                 loop {
                     self.skip_whitespace();
                     let ascending = if self.peek_keyword("DESC") {
@@ -169,14 +164,11 @@ impl<'a> SparqlParser<'a> {
                 break;
             }
         }
-
         Ok(query)
     }
-
     fn parse_where_body(&mut self, query: &mut SparqlQuery) -> Result<(), SparqlError> {
         loop {
             self.skip_whitespace();
-
             if self.peek() == Some('}') {
                 break;
             }
@@ -207,14 +199,11 @@ impl<'a> SparqlParser<'a> {
                 break;
             }
         }
-
         Ok(())
     }
-
     fn parse_patterns(&mut self, patterns: &mut Vec<TriplePattern>) -> Result<(), SparqlError> {
         loop {
             self.skip_whitespace();
-
             if self.peek() == Some('}') {
                 break;
             }
@@ -232,24 +221,19 @@ impl<'a> SparqlParser<'a> {
         }
         Ok(())
     }
-
     fn parse_triple_pattern(&mut self) -> Result<TriplePattern, SparqlError> {
         self.skip_whitespace();
         let subject = self.parse_term()?;
-
         self.skip_whitespace();
         let predicate = self.parse_term()?;
-
         self.skip_whitespace();
         let object = self.parse_term()?;
-
         Ok(TriplePattern {
             subject,
             predicate,
             object,
         })
     }
-
     fn parse_term(&mut self) -> Result<SparqlTerm, SparqlError> {
         self.skip_whitespace();
         if self.peek() == Some('?') || self.peek() == Some('$') {
@@ -267,7 +251,6 @@ impl<'a> SparqlParser<'a> {
                     return Ok(SparqlTerm::TypedLiteral(lit, dt.clone()));
                 }
             }
-
             return Ok(SparqlTerm::Literal(lit));
         }
         if self
@@ -310,7 +293,6 @@ impl<'a> SparqlParser<'a> {
         }
         Ok(SparqlTerm::PrefixedName(String::new(), prefix))
     }
-
     fn parse_filter(&mut self) -> Result<SparqlFilter, SparqlError> {
         self.skip_whitespace();
         self.expect('(')?;
@@ -318,7 +300,6 @@ impl<'a> SparqlParser<'a> {
         self.expect(')')?;
         Ok(filter)
     }
-
     fn parse_filter_expr(&mut self) -> Result<SparqlFilter, SparqlError> {
         self.skip_whitespace();
         if self.peek() == Some('!') {
@@ -333,7 +314,6 @@ impl<'a> SparqlParser<'a> {
             self.expect(')')?;
             return Ok(SparqlFilter::Bound(var));
         }
-
         if self.peek_keyword("isIRI") || self.peek_keyword("isURI") {
             self.skip_identifier();
             self.expect('(')?;
@@ -392,7 +372,6 @@ impl<'a> SparqlParser<'a> {
         if self.peek() == Some('?') || self.peek() == Some('$') {
             let var = self.parse_variable()?;
             self.skip_whitespace();
-
             let op = if self.consume_if("=") {
                 CompareOp::Eq
             } else if self.consume_if("!=") {
@@ -408,16 +387,12 @@ impl<'a> SparqlParser<'a> {
             } else {
                 return Err(self.error("Expected comparison operator"));
             };
-
             self.skip_whitespace();
             let value = self.parse_term()?;
-
             return Ok(SparqlFilter::Compare(var, op, value));
         }
-
         Err(self.error("Invalid filter expression"))
     }
-
     fn skip_whitespace(&mut self) {
         while let Some(c) = self.peek() {
             if c.is_whitespace() {
@@ -434,15 +409,12 @@ impl<'a> SparqlParser<'a> {
             }
         }
     }
-
     fn peek(&self) -> Option<char> {
         self.input.get(self.pos..)?.chars().next()
     }
-
     fn is_at_end(&self) -> bool {
         self.pos >= self.input.len()
     }
-
     fn consume_if(&mut self, s: &str) -> bool {
         self.skip_whitespace();
         if self.input[self.pos..].starts_with(s) {
@@ -452,7 +424,6 @@ impl<'a> SparqlParser<'a> {
             false
         }
     }
-
     fn expect(&mut self, c: char) -> Result<(), SparqlError> {
         self.skip_whitespace();
         if self.peek() == Some(c) {
@@ -462,7 +433,6 @@ impl<'a> SparqlParser<'a> {
             Err(self.error(&format!("Expected '{}', found {:?}", c, self.peek())))
         }
     }
-
     fn peek_keyword(&self, keyword: &str) -> bool {
         let remaining = &self.input[self.pos..].trim_start();
         match remaining.get(..keyword.len()) {
@@ -477,7 +447,6 @@ impl<'a> SparqlParser<'a> {
             None => false,
         }
     }
-
     fn consume_keyword(&mut self, keyword: &str) -> Result<(), SparqlError> {
         self.skip_whitespace();
         if self.peek_keyword(keyword) {
@@ -488,7 +457,6 @@ impl<'a> SparqlParser<'a> {
             Err(self.error(&format!("Expected keyword '{}'", keyword)))
         }
     }
-
     fn skip_identifier(&mut self) {
         while let Some(c) = self.peek() {
             if c.is_alphanumeric() || c == '_' {
@@ -498,14 +466,12 @@ impl<'a> SparqlParser<'a> {
             }
         }
     }
-
     fn parse_variable(&mut self) -> Result<String, SparqlError> {
         self.skip_whitespace();
         if self.peek() != Some('?') && self.peek() != Some('$') {
             return Err(self.error("Expected variable starting with ? or $"));
         }
         self.pos += 1;
-
         let start = self.pos;
         while let Some(c) = self.peek() {
             if c.is_alphanumeric() || c == '_' {
@@ -514,10 +480,8 @@ impl<'a> SparqlParser<'a> {
                 break;
             }
         }
-
         Ok(self.input[start..self.pos].to_string())
     }
-
     fn parse_prefix_name(&mut self) -> Result<String, SparqlError> {
         self.skip_whitespace();
         let start = self.pos;
@@ -530,7 +494,6 @@ impl<'a> SparqlParser<'a> {
         }
         Ok(self.input[start..self.pos].to_string())
     }
-
     fn parse_local_name(&mut self) -> Result<String, SparqlError> {
         let start = self.pos;
         while let Some(c) = self.peek() {
@@ -542,7 +505,6 @@ impl<'a> SparqlParser<'a> {
         }
         Ok(self.input[start..self.pos].to_string())
     }
-
     fn parse_iri(&mut self) -> Result<String, SparqlError> {
         self.skip_whitespace();
         self.expect('<')?;
@@ -557,7 +519,6 @@ impl<'a> SparqlParser<'a> {
         }
         Err(self.error("Unterminated IRI"))
     }
-
     fn parse_string(&mut self) -> Result<String, SparqlError> {
         self.skip_whitespace();
         let quote = self.peek();
@@ -565,7 +526,6 @@ impl<'a> SparqlParser<'a> {
             return Err(self.error("Expected string"));
         }
         self.pos += 1;
-
         let start = self.pos;
         while let Some(c) = self.peek() {
             if Some(c) == quote {
@@ -582,7 +542,6 @@ impl<'a> SparqlParser<'a> {
         }
         Err(self.error("Unterminated string"))
     }
-
     fn parse_integer(&mut self) -> Result<i64, SparqlError> {
         self.skip_whitespace();
         let start = self.pos;
@@ -600,7 +559,6 @@ impl<'a> SparqlParser<'a> {
         s.parse()
             .map_err(|_| self.error(&format!("Invalid integer: {}", s)))
     }
-
     fn parse_number(&mut self) -> Result<f64, SparqlError> {
         self.skip_whitespace();
         let start = self.pos;
@@ -618,7 +576,6 @@ impl<'a> SparqlParser<'a> {
         s.parse()
             .map_err(|_| self.error(&format!("Invalid number: {}", s)))
     }
-
     fn error(&self, message: &str) -> SparqlError {
         SparqlError {
             message: message.to_string(),
@@ -626,7 +583,6 @@ impl<'a> SparqlParser<'a> {
         }
     }
 }
-
 impl SparqlQuery {
     pub fn to_query_expr(&self) -> QueryExpr {
         let mut nodes: Vec<NodePattern> = Vec::new();
@@ -654,7 +610,6 @@ impl SparqlQuery {
                 SparqlTerm::Variable(v) => get_alias(v),
                 _ => continue,
             };
-
             let predicate_label = match &pattern.predicate {
                 SparqlTerm::PrefixedName(_, local) => Some(local.clone()),
                 SparqlTerm::A => Some("type".to_string()),
@@ -680,7 +635,6 @@ impl SparqlQuery {
                     _ => lower,
                 }
             });
-
             match &pattern.object {
                 SparqlTerm::Variable(v) => {
                     let object_alias = get_alias(v);
@@ -742,7 +696,6 @@ impl SparqlQuery {
             let first = iter.next().unwrap();
             Some(iter.fold(first, |acc, f| Filter::And(Box::new(acc), Box::new(f))))
         };
-
         QueryExpr::Graph(GraphQuery {
             alias: None,
             pattern: GraphPattern { nodes, edges },
@@ -752,7 +705,6 @@ impl SparqlQuery {
         })
     }
 }
-
 fn convert_sparql_filter(filter: &SparqlFilter) -> Option<Filter> {
     let var_to_field = |var: &str| -> FieldRef {
         let clean = var.trim_start_matches('?');
@@ -761,7 +713,6 @@ fn convert_sparql_filter(filter: &SparqlFilter) -> Option<Filter> {
             property: "value".to_string(),
         }
     };
-
     match filter {
         SparqlFilter::Compare(var, op, term) => {
             let value = match term {
@@ -807,11 +758,9 @@ fn convert_sparql_filter(filter: &SparqlFilter) -> Option<Filter> {
         _ => None,
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn multibyte_input_never_panics_the_keyword_matcher() {
         for pad in 0..24 {
@@ -823,7 +772,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_character_no_branch_recognises_is_not_a_term() {
         for junk in [";", "!", ",", "(", ")", "😀", "\u{00A0}x;"] {
@@ -833,13 +781,9 @@ mod tests {
             };
             let before = p.pos;
             let term = p.parse_term();
-            assert!(
-                term.is_err() || p.pos > before,
-                "parse_term({junk:?}) succeeded without consuming input: {term:?}"
-            );
+            assert!(term.is_err() || p.pos > before);
         }
     }
-
     #[test]
     fn unrecognised_characters_end_the_pattern_list_instead_of_spinning() {
         for junk in [";", "!", ",", "😀"] {
@@ -849,20 +793,17 @@ mod tests {
             let _ = SparqlParser::parse(&q);
         }
     }
-
     #[test]
     fn keywords_still_match_case_insensitively_before_multibyte_text() {
         let q = SparqlParser::parse("select ?x where { ?x :p \"héllo\" }").unwrap();
         assert_eq!(q.select, vec!["x"]);
     }
-
     #[test]
     fn test_parse_simple_select() {
         let q = SparqlParser::parse("SELECT ?host WHERE { ?host :hasIP ?ip }").unwrap();
         assert_eq!(q.select, vec!["host"]);
         assert_eq!(q.where_patterns.len(), 1);
     }
-
     #[test]
     fn test_parse_with_prefix() {
         let q = SparqlParser::parse(
@@ -872,7 +813,6 @@ mod tests {
         assert!(q.prefixes.contains_key("ex"));
         assert_eq!(q.select, vec!["x"]);
     }
-
     #[test]
     fn test_parse_multiple_patterns() {
         let q = SparqlParser::parse(
@@ -881,26 +821,22 @@ mod tests {
         .unwrap();
         assert_eq!(q.where_patterns.len(), 2);
     }
-
     #[test]
     fn test_parse_with_limit() {
         let q = SparqlParser::parse("SELECT ?x WHERE { ?x :type ?t } LIMIT 10").unwrap();
         assert_eq!(q.limit, Some(10));
     }
-
     #[test]
     fn test_parse_with_filter() {
         let q = SparqlParser::parse("SELECT ?host WHERE { ?host :port ?p } FILTER (?p > 1000)")
             .unwrap();
         assert_eq!(q.filters.len(), 1);
     }
-
     #[test]
     fn test_parse_select_star() {
         let q = SparqlParser::parse("SELECT * WHERE { ?s ?p ?o }").unwrap();
         assert!(q.select.contains(&"*".to_string()));
     }
-
     #[test]
     fn test_to_query_expr() {
         let q = SparqlParser::parse("SELECT ?host ?ip WHERE { ?host :hasIP ?ip }").unwrap();
@@ -936,7 +872,6 @@ mod tests {
             "#,
         )
         .unwrap();
-
         assert!(q.distinct);
         assert_eq!(
             q.prefixes.get("ex").map(String::as_str),
@@ -955,7 +890,6 @@ mod tests {
         );
         assert_eq!(q.limit, Some(5));
         assert_eq!(q.offset, Some(2));
-
         assert!(matches!(
             &q.optionals[0][0].object,
             SparqlTerm::TypedLiteral(value, datatype)
@@ -963,7 +897,6 @@ mod tests {
                     && datatype == "http://www.w3.org/2001/XMLSchema#string"
         ));
     }
-
     #[test]
     fn test_to_query_expr_normalizes_edges_literals_and_star_projection() {
         let q = SparqlParser::parse(
@@ -971,9 +904,8 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::Graph(graph) = q.to_query_expr() else {
-            panic!("SPARQL should lower to GraphQuery");
+            panic!();
         };
-
         assert_eq!(graph.limit, Some(3));
         assert_eq!(graph.pattern.edges.len(), 2);
         assert!(graph
@@ -989,7 +921,6 @@ mod tests {
         assert_eq!(graph.return_.len(), graph.pattern.nodes.len());
         assert!(graph.filter.is_some());
     }
-
     #[test]
     fn test_convert_sparql_filter_variants() {
         assert!(matches!(

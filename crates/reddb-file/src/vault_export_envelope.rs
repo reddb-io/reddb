@@ -78,7 +78,6 @@ pub fn decode(blob_hex: &str) -> Result<VaultExportEnvelope, VaultExportEnvelope
     if version != VAULT_LOGICAL_EXPORT_VERSION {
         return Err(VaultExportEnvelopeError::UnsupportedVersion(version));
     }
-
     let mut off = MAGIC_SIZE + VERSION_SIZE;
     let mut salt = [0u8; VAULT_EXPORT_SALT_SIZE];
     salt.copy_from_slice(&blob[off..off + VAULT_EXPORT_SALT_SIZE]);
@@ -96,32 +95,26 @@ pub fn decode(blob_hex: &str) -> Result<VaultExportEnvelope, VaultExportEnvelope
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn encode_lays_out_frozen_header() {
         let salt = [0xABu8; VAULT_EXPORT_SALT_SIZE];
         let nonce = [0xCDu8; VAULT_EXPORT_NONCE_SIZE];
         let ciphertext = vec![0xEFu8; GCM_TAG_SIZE + 8];
-
         let hexed = encode(&salt, &nonce, &ciphertext);
         let raw = hex::decode(&hexed).unwrap();
-
         assert_eq!(&raw[0..4], b"RDVX");
         assert_eq!(raw[4], 1);
         assert_eq!(&raw[5..21], &salt);
         assert_eq!(&raw[21..33], &nonce);
         assert_eq!(&raw[33..], &ciphertext[..]);
     }
-
     #[test]
     fn round_trip_is_byte_identical() {
         let salt = [7u8; VAULT_EXPORT_SALT_SIZE];
         let nonce = [9u8; VAULT_EXPORT_NONCE_SIZE];
         let ciphertext: Vec<u8> = (0..(GCM_TAG_SIZE as u8 + 40)).collect();
-
         let hexed = encode(&salt, &nonce, &ciphertext);
         let decoded = decode(&hexed).unwrap();
-
         assert_eq!(decoded.salt, salt);
         assert_eq!(decoded.nonce, nonce);
         assert_eq!(decoded.ciphertext, ciphertext);
@@ -130,7 +123,6 @@ mod tests {
             hexed
         );
     }
-
     #[test]
     fn decodes_pinned_legacy_blob() {
         let salt = [0x11u8; VAULT_EXPORT_SALT_SIZE];
@@ -143,24 +135,20 @@ mod tests {
         raw.extend_from_slice(&nonce);
         raw.extend_from_slice(&ciphertext);
         let pinned = hex::encode(&raw);
-
         let decoded = decode(&pinned).unwrap();
         assert_eq!(decoded.salt, salt);
         assert_eq!(decoded.nonce, nonce);
         assert_eq!(decoded.ciphertext, ciphertext);
     }
-
     #[test]
     fn rejects_bad_hex() {
         assert_eq!(decode("zz not hex"), Err(VaultExportEnvelopeError::BadHex));
     }
-
     #[test]
     fn rejects_short_blob() {
         let short = hex::encode(b"RDVX\x01tooshort");
         assert_eq!(decode(&short), Err(VaultExportEnvelopeError::TooShort));
     }
-
     #[test]
     fn rejects_bad_magic() {
         let salt = [0u8; VAULT_EXPORT_SALT_SIZE];
@@ -177,7 +165,6 @@ mod tests {
             Err(VaultExportEnvelopeError::BadMagic)
         );
     }
-
     #[test]
     fn rejects_unsupported_version() {
         let salt = [0u8; VAULT_EXPORT_SALT_SIZE];

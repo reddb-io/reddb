@@ -22,7 +22,7 @@ async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
         .unwrap()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5));
-    RedDbClient::new(endpoint.connect().await.expect("client connect"))
+    RedDbClient::new(endpoint.connect().await.expect(""))
 }
 
 fn install_replication_policy(store: &AuthStore, username: &str) {
@@ -31,11 +31,11 @@ fn install_replication_policy(store: &AuthStore, username: &str) {
         r#"{{"id":"{policy_id}","version":1,"statements":[{{"effect":"allow","actions":["cluster:replication:stream","cluster:replication:ack"],"resources":["cluster:replication"]}}]}}"#
     );
     store
-        .put_policy(Policy::from_json_str(&policy_json).expect("policy parses"))
-        .expect("put policy");
+        .put_policy(Policy::from_json_str(&policy_json).expect(""))
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform(username)), &policy_id)
-        .expect("attach policy");
+        .expect("");
 }
 
 fn bearer_request(message: JsonPayloadRequest, token: &str) -> tonic::Request<JsonPayloadRequest> {
@@ -78,10 +78,10 @@ fn metric_value(body: &str, prefix: &str) -> u64 {
             return value
                 .trim()
                 .parse::<u64>()
-                .unwrap_or_else(|_| panic!("invalid metric value for {prefix:?}: {line}"));
+                .unwrap_or_else(|_| panic!("{prefix:?} {line}"));
         }
     }
-    panic!("metric line not found: {prefix:?}\n{body}");
+    panic!("{prefix:?} {body}");
 }
 
 #[tokio::test]
@@ -90,12 +90,11 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         RedDBOptions::in_memory()
             .with_replication(ReplicationConfig::primary().with_quorum(QuorumConfig::sync(1))),
     )
-    .expect("runtime");
+    .expect("");
     runtime
         .write_gate()
         .flow_control()
         .configure_soft_target(1024);
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -106,7 +105,6 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         .create_api_key("replica_a", "replication-a", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_a");
-
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = RedDBGrpcServer::with_options(
@@ -118,13 +116,13 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         store,
     );
     let handle = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("serve gRPC");
+        server.serve_on(listener).await.expect("");
     });
     let mut client = connect_client(port).await;
     client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
-        .expect("replica_a registers");
+        .expect("");
     runtime.exec("CREATE TABLE issue_826_flow (id INTEGER, name TEXT)");
     let (_, metrics) = get(runtime.clone(), "/metrics");
     assert_eq!(
@@ -143,31 +141,26 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
         metric_value(&metrics, "reddb_replication_flow_control_soft_target_lsn "),
         2
     );
-    assert_eq!(status, 200, "unexpected /metrics response: {metrics}");
+    assert_eq!(status, 200);
     assert_eq!(
         metric_value(&metrics, "reddb_replication_flow_control_throttled "),
-        1,
-        "in-quorum replica lag should engage throttle:\n{metrics}"
+        1
     );
     assert!(
         metric_value(
             &metrics,
             "reddb_replication_flow_control_in_quorum_lag_lsn "
-        ) > 2,
-        "observed in-quorum lag should exceed soft target:\n{metrics}"
+        ) > 2
     );
     let throttled = runtime.execute_query("INSERT INTO issue_826_flow (id, name) VALUES (99, 'x')");
-    assert!(
-        throttled.is_err(),
-        "write must be throttled while in-quorum replica lags: {throttled:?}"
-    );
+    assert!(throttled.is_err());
     let pull = client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
-        .expect("replica_a pulls WAL")
+        .expect("")
         .into_inner();
-    let pull_body: serde_json::Value = serde_json::from_str(&pull.payload).expect("pull JSON");
-    let current_lsn = pull_body["current_lsn"].as_u64().expect("current_lsn");
+    let pull_body: serde_json::Value = serde_json::from_str(&pull.payload).expect("");
+    let current_lsn = pull_body["current_lsn"].as_u64().expect("");
     client
         .ack_replica_lsn(ack_request(
             "replica_a",
@@ -176,18 +169,13 @@ async fn flow_control_throttles_on_in_quorum_lag_and_releases_on_recovery() {
             &replica_a_key.key,
         ))
         .await
-        .expect("replica_a acks current LSN");
-    assert!(
-        !runtime.write_gate().is_flow_throttled(),
-        "throttle must release once the in-quorum replica catches up"
-    );
+        .expect("");
+    assert!(!runtime.write_gate().is_flow_throttled());
     let (_, metrics) = get(runtime.clone(), "/metrics");
     assert_eq!(
         metric_value(&metrics, "reddb_replication_flow_control_throttled "),
-        0,
-        "throttle metric should clear after recovery:\n{metrics}"
+        0
     );
     runtime.exec("INSERT INTO issue_826_flow (id, name) VALUES (100, 'ok')");
-
     handle.abort();
 }

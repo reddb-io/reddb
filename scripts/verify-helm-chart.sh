@@ -1,19 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CHART="${ROOT}/charts/reddb"
 K8S_EXAMPLES="${ROOT}/examples/kubernetes"
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
-
 require() {
   if ! command -v "$1" >/dev/null 2>&1; then
     echo "missing required command: $1" >&2
     exit 1
   fi
 }
-
 assert_grep() {
   local pattern="$1"
   local file="$2"
@@ -22,7 +19,6 @@ assert_grep() {
     exit 1
   fi
 }
-
 assert_not_grep() {
   local pattern="$1"
   local file="$2"
@@ -31,10 +27,6 @@ assert_not_grep() {
     exit 1
   fi
 }
-
-# Render must fail (helm template returns non-zero) AND the captured stderr must
-# contain the expected operator-facing pattern. Used to prove a fail-closed gate
-# rejects an unsupported value combination with a precise message.
 assert_template_fails() {
   local pattern="$1"
   shift
@@ -49,18 +41,14 @@ assert_template_fails() {
     exit 1
   fi
 }
-
 require helm
-
 VAULT=(--set auth.vaultPassphrase.existingSecret=reddb-vault)
-
 helm lint "${CHART}" "${VAULT[@]}"
 helm lint "${CHART}" -f "${CHART}/ci/standalone-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/primary-replica-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/serverless-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml"
 helm lint "${CHART}" -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true --set router.autoscaling.enabled=true
-
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" >"${TMP}/standalone.yaml"
 helm template smoke "${CHART}" --namespace reddb-test "${VAULT[@]}" \
   --set primary.persistence.existingClaim=restored.data >"${TMP}/existing-claim.yaml"
@@ -104,13 +92,10 @@ helm template smoke "${CHART}" --namespace reddb-test \
   --set 'primary.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].operator=In' \
   --set 'primary.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms[0].matchExpressions[0].values[0]=db' \
   --set 'replica.allowedHostnames={worker-03,worker-06,worker-07}' >"${TMP}/primary-replica-pinned.yaml"
-
-# --- Core topology assertions -------------------------------------------------
 assert_grep 'value: "embedded"' "${TMP}/standalone.yaml"
 assert_grep 'value: "primary-replica-production-ha"' "${TMP}/primary-replica.yaml"
 assert_grep 'name: smoke-reddb-replica' "${TMP}/primary-replica.yaml"
 assert_not_grep 'app.kubernetes.io/component: replica' "${TMP}/primary-replica-zero.yaml"
-
 assert_grep 'volumeClaimTemplates:' "${TMP}/standalone.yaml"
 assert_grep 'claimName: "restored.data"' "${TMP}/existing-claim.yaml"
 assert_not_grep 'volumeClaimTemplates:|kind: PersistentVolumeClaim' "${TMP}/existing-claim.yaml"
@@ -136,7 +121,6 @@ done
 for name in 'bad/name' 'bad..name' '-claim' 'Claim' ' ' "$(printf '%0254d' 0)"; do
   assert_template_fails 'existingClaim' "${VAULT[@]}" --set-string "primary.persistence.existingClaim=${name}"
 done
-
 assert_grep 'kind: ConfigMap' "${TMP}/serverless.yaml"
 assert_grep 'name: REDDB_CONFIG_FILE' "${TMP}/serverless.yaml"
 assert_grep 'value: "serverless"' "${TMP}/serverless.yaml"
@@ -144,7 +128,6 @@ assert_grep 'name: RED_BACKEND' "${TMP}/serverless.yaml"
 assert_grep 'name: RED_LEASE_REQUIRED' "${TMP}/serverless.yaml"
 assert_grep 'name: RED_SHUTDOWN_TIMEOUT_SECS' "${TMP}/serverless.yaml"
 assert_grep 'name: RED_DRAIN_TIMEOUT_SECS' "${TMP}/serverless.yaml"
-
 assert_template_fails 'cluster.persistence.enabled' \
   -f "${CHART}/ci/cluster-values.yaml" --set cluster.persistence.enabled=false
 assert_template_fails 'cluster.persistence.enabled' \
@@ -161,7 +144,6 @@ for field in preset profile; do
   assert_template_fails 'cluster and serverless' \
     -f "${CHART}/ci/serverless-values.yaml" --set "storage.${field}=cluster"
 done
-
 for key in REDDB_TOPOLOGY REDDB_STORAGE_PRESET REDDB_STORAGE_PROFILE REDDB_DEPLOY_PROFILE; do
   assert_template_fails 'cluster and serverless' \
     -f "${CHART}/ci/cluster-values.yaml" \
@@ -182,7 +164,6 @@ assert_template_fails 'cluster and serverless' \
   -f "${CHART}/ci/cluster-values.yaml" --set 'config.extraArgs[0]=--topology=serverless'
 assert_template_fails 'cluster and serverless' \
   -f "${CHART}/ci/serverless-values.yaml" --set 'config.extraArgs={--storage-profile,cluster}'
-
 assert_grep 'name: smoke-reddb-cluster' "${TMP}/cluster.yaml"
 assert_grep 'name: REDDB_CLUSTER_PEERS' "${TMP}/cluster.yaml"
 assert_grep 'name: REDDB_SUPERVISOR_PEERS' "${TMP}/cluster.yaml"
@@ -191,8 +172,6 @@ assert_grep 'name: REDDB_CLUSTER_REPLICATION_FACTOR' "${TMP}/cluster.yaml"
 assert_grep 'value: "cluster"' "${TMP}/cluster.yaml"
 assert_grep 'name: RED_CLUSTER_HA_INTENT' "${TMP}/cluster.yaml"
 assert_grep 'smoke-reddb-cluster-0=http://smoke-reddb-cluster-0.smoke-reddb-cluster-headless.reddb-test.svc.cluster.local:55055' "${TMP}/cluster.yaml"
-
-# --- Regional failure-domain provisioning & fail-closed layout checks ---------
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" \
   --set cluster.replicaCount=3 \
@@ -202,7 +181,6 @@ helm template smoke "${CHART}" --namespace reddb-test \
   --set 'cluster.zones={us-east-1a,us-east-1b,us-east-1c}' \
   --set 'cluster.voters={smoke-reddb-cluster-0,smoke-reddb-cluster-1,smoke-reddb-cluster-2}' \
   --set cluster.topologySpreadPreset=zone >"${TMP}/cluster-regional.yaml"
-
 assert_grep 'name: REDDB_CLUSTER_SPREAD_KEY' "${TMP}/cluster-regional.yaml"
 assert_grep 'value: "zone"' "${TMP}/cluster-regional.yaml"
 assert_grep 'name: REDDB_CLUSTER_FAILURE_DOMAINS' "${TMP}/cluster-regional.yaml"
@@ -212,14 +190,11 @@ assert_grep 'value: "smoke-reddb-cluster-0,smoke-reddb-cluster-1,smoke-reddb-clu
 assert_grep 'topologyKey: topology.kubernetes.io/zone' "${TMP}/cluster-regional.yaml"
 assert_grep 'whenUnsatisfiable: DoNotSchedule' "${TMP}/cluster-regional.yaml"
 assert_grep 'maxSkew: 1' "${TMP}/cluster-regional.yaml"
-
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" \
   --set cluster.topologySpreadPreset=hostname >"${TMP}/cluster-host-spread.yaml"
 assert_grep 'topologyKey: kubernetes.io/hostname' "${TMP}/cluster-host-spread.yaml"
 assert_grep 'whenUnsatisfiable: DoNotSchedule' "${TMP}/cluster-host-spread.yaml"
-
-# Impossible regional / quorum layouts must fail closed at template time:
 assert_template_fails 'cluster.replicationFactor .* cannot exceed cluster.replicaCount' \
   -f "${CHART}/ci/cluster-values.yaml" \
   --set cluster.replicaCount=3 \
@@ -254,35 +229,24 @@ assert_template_fails 'requires cluster.zones' \
   --set cluster.replicaCount=3 \
   --set cluster.replicationFactor=3 \
   --set cluster.spreadKey=zone
-
-# Optional PGWire + explicit REDDB_MEMORY_BUDGET
 assert_grep '--pg-bind' "${TMP}/cluster-pgwire.yaml"
 assert_grep '0.0.0.0:5432' "${TMP}/cluster-pgwire.yaml"
 assert_grep 'name: pgwire' "${TMP}/cluster-pgwire.yaml"
 assert_grep 'name: REDDB_MEMORY_BUDGET' "${TMP}/cluster-pgwire.yaml"
 assert_grep 'value: "1536MiB"' "${TMP}/cluster-pgwire.yaml"
-
-# --- Probes & Reliability defaults --------------------------------------------
 for mode_yaml in standalone serverless primary-replica cluster; do
   assert_grep 'path: /health/ready' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'path: /health/live' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'path: /health/startup' "${TMP}/${mode_yaml}.yaml"
-  # A long recovery and a long last save must be able to finish.
   assert_grep 'failureThreshold: 360' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'terminationGracePeriodSeconds: 600' "${TMP}/${mode_yaml}.yaml"
   assert_grep 'kind: NetworkPolicy' "${TMP}/${mode_yaml}.yaml"
 done
-
-# Required pod anti-affinity & PDB in cluster and primary-replica modes
 assert_grep 'requiredDuringSchedulingIgnoredDuringExecution' "${TMP}/cluster.yaml"
 assert_grep 'kind: PodDisruptionBudget' "${TMP}/cluster.yaml"
 assert_grep 'requiredDuringSchedulingIgnoredDuringExecution' "${TMP}/primary-replica.yaml"
 assert_grep 'kind: PodDisruptionBudget' "${TMP}/primary-replica.yaml"
-
-# Primary-replica streams over the primary's PRIVATE headless gRPC Service
 assert_grep 'value: "http://smoke-reddb-primary-0.smoke-reddb-primary-headless.reddb-test.svc.cluster.local:55055"' "${TMP}/primary-replica.yaml"
-
-# --- Mandatory supervisor shared secret (B-97) --------------------------------
 assert_grep 'name: REDDB_SUPERVISOR_SHARED_SECRET' "${TMP}/cluster.yaml"
 assert_grep 'name: REDDB_SUPERVISOR_SHARED_SECRET' "${TMP}/primary-replica.yaml"
 assert_template_fails 'REDDB_SUPERVISOR_SHARED_SECRET' \
@@ -292,19 +256,13 @@ assert_template_fails 'REDDB_SUPERVISOR_SHARED_SECRET' \
   -f "${CHART}/ci/primary-replica-values.yaml" \
   --set auth.enabled=true \
   --set supervisor.sharedSecret.autoGenerate=false
-
-# Ingress rejects internal gRPC/headless backends fail-closed
 assert_template_fails 'internal gRPC/replication services must never be exposed via Ingress' \
   -f "${CHART}/ci/cluster-values.yaml" \
   --set ingress.enabled=true \
   --set 'ingress.hosts[0].host=reddb.example.com' \
   --set 'ingress.hosts[0].paths[0].path=/' \
   --set 'ingress.hosts[0].paths[0].backend=grpc'
-
-# --- Optional stateless router tier (`B-118e`) --------------------------------
-# Disabled by default in cluster mode:
 assert_not_grep 'app.kubernetes.io/component: router' "${TMP}/cluster.yaml"
-# Enabled in cluster-router: zero-PVC Deployment, HPA, --role router, REDDB_SUPERVISOR_SHARED_SECRET
 assert_grep 'kind: Deployment' "${TMP}/cluster-router.yaml"
 assert_grep 'kind: HorizontalPodAutoscaler' "${TMP}/cluster-router.yaml"
 assert_grep 'name: smoke-reddb-router' "${TMP}/cluster-router.yaml"
@@ -315,7 +273,6 @@ assert_template_fails 'router.autoscaling.minReplicas must not exceed maxReplica
   --set router.autoscaling.enabled=true --set router.autoscaling.maxReplicas=1
 assert_template_fails 'router HTTP and RedWire ports must be distinct' \
   -f "${CHART}/ci/cluster-values.yaml" --set router.enabled=true --set router.service.httpPort=5050
-# Fail-closed gates: router rejected on standalone and without REDDB_SUPERVISOR_SHARED_SECRET
 assert_template_fails 'router.enabled=true is only supported in mode=cluster' \
   "${VAULT[@]}" \
   --set mode=standalone \
@@ -327,24 +284,13 @@ assert_template_fails 'router.enabled=true requires REDDB_SUPERVISOR_SHARED_SECR
   --set router.enabled=true \
   --set supervisor.sharedSecret.required=false \
   --set supervisor.sharedSecret.autoGenerate=false
-
-# --- Cluster bootstrap contract (issue #1234) ---------------------------------
-# Symmetric cluster members are non-owners: they must never receive auth
-# bootstrap credentials, because a member that is not the reserved global system
-# range owner must not mutate global auth state (ADR 0058 / first-boot.md).
 assert_grep 'value: "cluster-member"' "${TMP}/cluster.yaml"
 assert_not_grep 'name: REDDB_PRESET' "${TMP}/cluster.yaml"
 assert_not_grep 'name: REDDB_USERNAME' "${TMP}/cluster.yaml"
 assert_not_grep 'name: REDDB_PASSWORD' "${TMP}/cluster.yaml"
 assert_not_grep 'name: REDDB_BOOTSTRAP_MANIFEST' "${TMP}/cluster.yaml"
-
-# Chart-managed auth bootstrap stays fail-closed in cluster mode until the
-# runtime reserved-range owner path lands (PRD #1227).
 assert_template_fails 'reserved global system range owner' \
   -f "${CHART}/ci/cluster-values.yaml" --set auth.enabled=true
-
-# Certificate handling: a cluster member may still receive the vault certificate
-# (to unseal an already-bootstrapped store), even though it never bootstraps.
 helm template smoke "${CHART}" --namespace reddb-test \
   -f "${CHART}/ci/cluster-values.yaml" \
   --set auth.vault.enabled=true \
@@ -352,11 +298,6 @@ helm template smoke "${CHART}" --namespace reddb-test \
   >"${TMP}/cluster-vault.yaml"
 assert_grep 'name: REDDB_CERTIFICATE' "${TMP}/cluster-vault.yaml"
 assert_not_grep 'name: REDDB_PASSWORD' "${TMP}/cluster-vault.yaml"
-
-# --- Release image auth defaults (`B-135`) -------------------------------------
-# Release images bake REDDB_BOOTSTRAP_PRESET=production and required auth.
-# Anonymous pods must override them; anything that hints at operator-managed auth
-# must keep them.
 ANONYMOUS=(--set auth.enabled=false)
 assert_env_count() {
   local file="$1" var="$2" expected="$3" want="$4" count
@@ -388,8 +329,6 @@ assert_keeps_image_auth "${ANONYMOUS[@]}" --set 'config.extraEnv[0].name=REDDB_P
 assert_keeps_image_auth "${ANONYMOUS[@]}" --set 'config.extraEnvFrom[0].secretRef.name=reddb-credentials'
 assert_keeps_image_auth "${ANONYMOUS[@]}" --set 'config.extraArgs[0]=--require-auth'
 assert_keeps_image_auth -f "${CHART}/ci/cluster-values.yaml" --set auth.vault.enabled=true --set auth.vault.certificate.existingSecret=reddb-cluster-cert
-
-# Auth is on by default and needs a vault key. Clusters must opt out explicitly.
 assert_template_fails 'auth.vaultPassphrase.existingSecret'
 assert_template_fails 'mode=cluster needs auth.enabled=false' --set mode=cluster
 assert_keeps_image_auth --set 'config.extraEnv[0].name=REDDB_VAULT_PASSPHRASE' --set 'config.extraEnv[0].value=x'
@@ -397,8 +336,6 @@ assert_keeps_image_auth "${VAULT[@]}"
 assert_grep 'name: REDDB_PASSWORD$' "${TMP}/image-auth.yaml"
 assert_env_count "${TMP}/image-auth.yaml" REDDB_VAULT '"true"' 1
 assert_not_grep 'name: REDDB_BOOTSTRAP_PRESET$' "${TMP}/image-auth.yaml"
-
-# Replicas clear the preset, keep required auth, and get their own credentials.
 assert_keeps_image_auth -f "${CHART}/ci/primary-replica-values.yaml" --set replication.commitPolicy=quorum
 assert_env_count "${TMP}/image-auth.yaml" REDDB_BOOTSTRAP_PRESET '""' 1
 assert_env_count "${TMP}/image-auth.yaml" REDDB_VAULT '"true"' 2
@@ -406,8 +343,6 @@ assert_env_count "${TMP}/image-auth.yaml" REDDB_REPLICATION_USERNAME '"$(POD_NAM
 assert_env_count "${TMP}/image-auth.yaml" REDDB_REPLICATION_API_KEY_FILE '"/run/secrets/reddb-replication/$(POD_NAME)"' 1
 assert_env_count "${TMP}/image-auth.yaml" RED_REPLICATION_QUORUM_MIN_REPLICAS '"2"' 2
 assert_grep 'secretName: smoke-reddb-replication$' "${TMP}/image-auth.yaml"
-
-# The commit policy and its limits reach the server under the names it reads.
 commit_policy=(-f "${CHART}/ci/primary-replica-values.yaml" --set replication.commitDeadlineMs=1200)
 for policy in "--set replication.commitPolicy=ack_n --set replication.commitAckN=2"   "--set-string replication.commitPolicy=ack_n=2"; do
   # shellcheck disable=SC2086
@@ -419,15 +354,12 @@ done
 assert_template_fails 'commitPolicy=ack_n needs replication.commitAckN' "${commit_policy[@]}" --set replication.commitPolicy=ack_n
 assert_template_fails 'commitAckN needs replication.commitPolicy=ack_n' "${commit_policy[@]}" --set replication.commitAckN=2
 assert_template_fails 'commitPolicy' "${commit_policy[@]}" --set replication.commitPolicy=remote_wal
-# REDDB_NODE_ROLE alone leaves releases up to 1.62.22 in the standalone role.
 for role in primary replica; do
   if [ "$(grep -A1 -E '^ +- --role$' "${TMP}/image-auth.yaml" | grep -cE "^ +- ${role}\$")" != 1 ]; then
     echo "expected --role ${role} exactly once" >&2
     exit 1
   fi
 done
-
-# --- Structural YAML validation (Services, NetworkPolicy, Examples) -----------
 PYTHON_BIN=""
 for candidate in python3 python; do
   if command -v "${candidate}" >/dev/null 2>&1 && "${candidate}" -c 'import sys' >/dev/null 2>&1; then
@@ -691,15 +623,8 @@ for required_doc in (
 print("structural Kubernetes YAML, network-separation, anti-affinity, and example checks passed")
 PY
 fi
-
-# --- Compose cluster bootstrap contract (issue #1234) -------------------------
-# The Compose cluster example mirrors the Helm contract: symmetric members carry
-# no bootstrap credentials, and the vault example documents the supported
-# single-owner bootstrap path (`red bootstrap` against the real volume).
 COMPOSE_CLUSTER="${ROOT}/examples/docker-compose.cluster.yml"
 COMPOSE_VAULT="${ROOT}/examples/docker-compose.vault.yml"
-# Match the Compose env-assignment form (`KEY:`) so the contract check ignores
-# the explanatory header comment, which names these vars in prose.
 assert_grep 'REDDB_NODE_ROLE: cluster-member' "${COMPOSE_CLUSTER}"
 assert_not_grep 'REDDB_USERNAME:' "${COMPOSE_CLUSTER}"
 assert_not_grep 'REDDB_PASSWORD:' "${COMPOSE_CLUSTER}"
@@ -707,5 +632,4 @@ assert_not_grep 'REDDB_PRESET:' "${COMPOSE_CLUSTER}"
 assert_not_grep 'REDDB_BOOTSTRAP_MANIFEST:' "${COMPOSE_CLUSTER}"
 assert_grep 'print-certificate' "${COMPOSE_VAULT}"
 assert_grep 'Bootstrap the same Docker volume the server will use' "${COMPOSE_VAULT}"
-
 echo "helm chart topology verification passed"

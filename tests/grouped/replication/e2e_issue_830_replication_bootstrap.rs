@@ -1,5 +1,4 @@
-use crate::runtime_ext::bind_port;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{bind_port, RuntimeTestExt};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -27,7 +26,7 @@ async fn wait_for_port(port: u16) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("gRPC server never came up on port {port}");
+    panic!("{port}");
 }
 
 async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
@@ -35,7 +34,7 @@ async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
         .unwrap()
         .timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(5));
-    RedDbClient::new(endpoint.connect().await.expect("client connect"))
+    RedDbClient::new(endpoint.connect().await.expect(""))
 }
 
 fn install_replication_policy(store: &AuthStore, username: &str) {
@@ -43,14 +42,14 @@ fn install_replication_policy(store: &AuthStore, username: &str) {
         r#"{{"id":"p_{username}_replication","version":1,"statements":[{{"effect":"allow","actions":["cluster:replication:stream"],"resources":["cluster:replication"]}}]}}"#
     );
     store
-        .put_policy(Policy::from_json_str(&policy_json).expect("policy parses"))
-        .expect("put policy");
+        .put_policy(Policy::from_json_str(&policy_json).expect(""))
+        .expect("");
     store
         .attach_policy(
             PrincipalRef::User(UserId::platform(username)),
             &format!("p_{username}_replication"),
         )
-        .expect("attach policy");
+        .expect("");
 }
 
 fn bearer_empty(token: &str) -> tonic::Request<Empty> {
@@ -100,10 +99,9 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
     let primary = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("primary runtime");
+    .expect("");
     primary.exec("CREATE TABLE issue_830_bootstrap (id INTEGER, name TEXT)");
     primary.exec("INSERT INTO issue_830_bootstrap (id, name) VALUES (1, 'one')");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -114,7 +112,6 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         .create_api_key("replica_a", "replication-a", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_a");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
@@ -125,21 +122,17 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         store,
     );
     let handle = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let snapshot = client
         .replication_snapshot(bearer_empty(&replica_key.key))
         .await
-        .expect("replication snapshot starts bootstrap")
+        .expect("")
         .into_inner();
-    let snapshot_body: serde_json::Value =
-        serde_json::from_str(&snapshot.payload).expect("snapshot body");
-    let snapshot_lsn = snapshot_body["snapshot_lsn"]
-        .as_u64()
-        .expect("snapshot_lsn");
+    let snapshot_body: serde_json::Value = serde_json::from_str(&snapshot.payload).expect("");
+    let snapshot_lsn = snapshot_body["snapshot_lsn"].as_u64().expect("");
     assert_eq!(snapshot_body["replica_id"], "replica_a");
     assert_eq!(
         snapshot_body["slot_restart_lsn"].as_u64(),
@@ -150,48 +143,38 @@ async fn replication_snapshot_pins_authenticated_replica_slot_at_bootstrap_start
         snapshot_body["basebackup_checkpoint_lsn"].as_u64(),
         Some(snapshot_lsn)
     );
-    assert!(
-        snapshot_body["basebackup_manifest_hex"]
-            .as_str()
-            .map(|value| !value.is_empty())
-            .unwrap_or(false),
-        "basebackup manifest must be shipped in snapshot payload: {snapshot_body}"
-    );
-    assert!(
-        snapshot_body["basebackup_chunks"]
-            .as_array()
-            .map(|chunks| !chunks.is_empty())
-            .unwrap_or(false),
-        "basebackup chunks must be advertised: {snapshot_body}"
-    );
-
+    assert!(snapshot_body["basebackup_manifest_hex"]
+        .as_str()
+        .map(|value| !value.is_empty())
+        .unwrap_or(false));
+    assert!(snapshot_body["basebackup_chunks"]
+        .as_array()
+        .map(|chunks| !chunks.is_empty())
+        .unwrap_or(false));
     let status = client
         .replication_status(bearer_empty(&replica_key.key))
         .await
-        .expect("replication status")
+        .expect("")
         .into_inner();
-    let status_body: serde_json::Value = serde_json::from_str(&status.payload).expect("status");
-    let slots = status_body["slots"].as_array().expect("slots array");
+    let status_body: serde_json::Value = serde_json::from_str(&status.payload).expect("");
+    let slots = status_body["slots"].as_array().expect("");
     let slot = slots
         .iter()
         .find(|slot| slot["id"] == "replica_a")
-        .expect("bootstrap slot registered");
+        .expect("");
     assert_eq!(slot["restart_lsn"].as_u64(), Some(snapshot_lsn));
     assert_eq!(slot["invalidated"].as_bool(), Some(false));
-
     handle.abort();
 }
 
 #[tokio::test]
 async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot() {
     let data_path = support::temp_db_file("issue-830-catchup-mode");
-
     let primary = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path)
             .with_replication(ReplicationConfig::primary().with_slot_retention_max_lag_lsn(1)),
     )
-    .expect("primary runtime");
-
+    .expect("");
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -202,7 +185,6 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
         .create_api_key("replica_c", "replication-c", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_c");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
@@ -213,10 +195,9 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
         store,
     );
     let handle = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let initial = client
         .pull_wal_records(bearer_payload(
@@ -224,12 +205,10 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
             r#"{"replica_id":"replica_c","since_lsn":0,"max_count":10}"#,
         ))
         .await
-        .expect("initial pull registers replica")
+        .expect("")
         .into_inner();
-    let initial_body: serde_json::Value =
-        serde_json::from_str(&initial.payload).expect("initial pull body");
+    let initial_body: serde_json::Value = serde_json::from_str(&initial.payload).expect("");
     assert_ne!(initial_body["needs_rebootstrap"].as_bool(), Some(true));
-
     primary.exec("CREATE TABLE issue_830_catchup (id INTEGER, name TEXT)");
     for id in 0..5 {
         primary.exec(&format!(
@@ -238,34 +217,25 @@ async fn pull_wal_records_reports_basebackup_catchup_mode_for_invalidated_slot()
     }
     let manifest = primary
         .create_primary_replica_basebackup(64)
-        .expect("create basebackup")
-        .expect("basebackup manifest");
+        .expect("")
+        .expect("");
     assert!(manifest.checkpoint_lsn > 1);
     let invalidated = primary.enforce_primary_replica_retention_limits();
-    assert!(
-        invalidated
-            .iter()
-            .any(|(replica, _)| replica == "replica_c"),
-        "replica_c slot should be invalidated after falling behind retention"
-    );
-
+    assert!(invalidated
+        .iter()
+        .any(|(replica, _)| replica == "replica_c"));
     let response = client
         .pull_wal_records(bearer_payload(
             &replica_key.key,
             r#"{"replica_id":"replica_c","since_lsn":0,"max_count":10}"#,
         ))
         .await
-        .expect("pull wal")
+        .expect("")
         .into_inner();
-    let body: serde_json::Value = serde_json::from_str(&response.payload).expect("pull body");
+    let body: serde_json::Value = serde_json::from_str(&response.payload).expect("");
     assert_eq!(body["needs_rebootstrap"].as_bool(), Some(true));
     assert_eq!(body["invalidation_reason"].as_str(), Some("horizon"));
-    assert_eq!(
-        body["catchup_mode"].as_str(),
-        Some("basebackup-then-wal"),
-        "invalidated replica should be directed to basebackup then WAL when a usable basebackup exists: {body}"
-    );
-
+    assert_eq!(body["catchup_mode"].as_str(), Some("basebackup-then-wal"));
     handle.abort();
 }
 
@@ -274,14 +244,13 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
     let primary = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("primary runtime");
+    .expect("");
     primary.exec("CREATE TABLE issue_830_snapshot_resume (id INTEGER, name TEXT)");
     for id in 0..8 {
         primary.exec(&format!(
             "INSERT INTO issue_830_snapshot_resume (id, name) VALUES ({id}, 'row-{id}')"
         ));
     }
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -292,7 +261,6 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
         .create_api_key("replica_b", "replication-b", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_b");
-
     let (listener, port) = bind_port();
     let primary_for_server = primary.clone();
     let server = RedDBGrpcServer::with_options(
@@ -304,46 +272,32 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
         store,
     );
     let handle = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let first = client
         .replication_snapshot(bearer_snapshot_chunk(&replica_key.key, 64, 0, None))
         .await
-        .expect("first snapshot chunk")
+        .expect("")
         .into_inner();
-    let first_body: serde_json::Value = serde_json::from_str(&first.payload).expect("first body");
-    let snapshot_token = first_body["snapshot_token"]
-        .as_str()
-        .expect("snapshot token")
-        .to_string();
-    let next_offset = first_body["next_snapshot_offset"]
-        .as_u64()
-        .expect("next offset");
+    let first_body: serde_json::Value = serde_json::from_str(&first.payload).expect("");
+    let snapshot_token = first_body["snapshot_token"].as_str().expect("").to_string();
+    let next_offset = first_body["next_snapshot_offset"].as_u64().expect("");
     assert_eq!(first_body["snapshot_offset"].as_u64(), Some(0));
     assert_eq!(first_body["basebackup_available"].as_bool(), Some(true));
     assert_eq!(first_body["basebackup_chunk_ordinal"].as_u64(), Some(0));
     let first_manifest_hex = first_body["basebackup_manifest_hex"]
         .as_str()
-        .expect("first basebackup manifest")
+        .expect("")
         .to_string();
-    assert!(
-        first_body["basebackup_chunk_hex"]
-            .as_str()
-            .map(|chunk| !chunk.is_empty())
-            .unwrap_or(false),
-        "first response must carry matching basebackup chunk"
-    );
-    assert!(
-        next_offset > 0,
-        "first chunk must advance the resumable offset"
-    );
+    assert!(first_body["basebackup_chunk_hex"]
+        .as_str()
+        .map(|chunk| !chunk.is_empty())
+        .unwrap_or(false));
+    assert!(next_offset > 0);
     assert_eq!(first_body["snapshot_complete"].as_bool(), Some(false));
-
     primary.exec("INSERT INTO issue_830_snapshot_resume (id, name) VALUES (99, 'after-token')");
-
     let resumed = client
         .replication_snapshot(bearer_snapshot_chunk(
             &replica_key.key,
@@ -352,10 +306,9 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
             Some(&snapshot_token),
         ))
         .await
-        .expect("resumed snapshot chunk")
+        .expect("")
         .into_inner();
-    let resumed_body: serde_json::Value =
-        serde_json::from_str(&resumed.payload).expect("resumed body");
+    let resumed_body: serde_json::Value = serde_json::from_str(&resumed.payload).expect("");
     assert_eq!(
         resumed_body["snapshot_token"].as_str(),
         Some(snapshot_token.as_str())
@@ -364,17 +317,12 @@ async fn replication_snapshot_resumes_from_checkpoint_token_offset() {
     assert_eq!(resumed_body["basebackup_available"].as_bool(), Some(true));
     assert_eq!(
         resumed_body["basebackup_manifest_hex"].as_str(),
-        Some(first_manifest_hex.as_str()),
-        "resumed basebackup must reuse the token-pinned manifest"
+        Some(first_manifest_hex.as_str())
     );
     assert_eq!(resumed_body["basebackup_chunk_ordinal"].as_u64(), Some(1));
-    assert!(
-        resumed_body["snapshot_chunk_hex"]
-            .as_str()
-            .map(|chunk| !chunk.is_empty())
-            .unwrap_or(false),
-        "resumed chunk must carry snapshot bytes from the checkpoint"
-    );
-
+    assert!(resumed_body["snapshot_chunk_hex"]
+        .as_str()
+        .map(|chunk| !chunk.is_empty())
+        .unwrap_or(false));
     handle.abort();
 }

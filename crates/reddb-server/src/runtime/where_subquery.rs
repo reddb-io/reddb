@@ -300,11 +300,10 @@ impl RedDBRuntime {
         for subquery in subqueries {
             let body = self.rewrite_view_refs((**subquery).clone())?;
             self.check_query_privilege(&body)
-                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+                .map_err(|error| crate::err!(Query, "permission denied: {error}"))?;
         }
         Ok(())
     }
-
     pub(super) fn refuse_wrong_subqueries(
         &self,
         predicate: &Expr,
@@ -321,22 +320,13 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn refuse_wrong_select(&self, query: &QueryExpr, outer: &[String]) -> RedDBResult<()> {
         let query = &self.rewrite_view_refs(query.clone())?;
         if let QueryExpr::Table(table) = query {
-            if table.as_of.is_some() {
-                return Err(RedDBError::Query(
-                    "NOT_YET_SUPPORTED: AS OF in the subquery of an UPDATE or ON CONFLICT; run SELECT id ... AS OF ... first, then UPDATE ... WHERE id IN (...) with the values it returned".to_string(),
-                ));
-            }
+            crate::bail_if!(table.as_of.is_some(), RedDBError::query("NOT_YET_SUPPORTED: AS OF in the subquery of an UPDATE or ON CONFLICT; run SELECT id ... AS OF ... first, then UPDATE ... WHERE id IN (...) with the values it returned"));
         }
         let is_window = |part: &Expr| matches!(part, Expr::WindowFunctionCall { .. });
-        if sort_keys(query).any(|key| any_part(key, is_window)) {
-            return Err(RedDBError::Query(
-                "NOT_YET_SUPPORTED: a window function in the ORDER BY of this subquery; select it in FROM (SELECT ..., ROW_NUMBER() OVER (...) AS r ...) and write ORDER BY r".to_string(),
-            ));
-        }
+        crate::bail_if!(sort_keys(query).any(|key| any_part(key, is_window)), RedDBError::query("NOT_YET_SUPPORTED: a window function in the ORDER BY of this subquery; select it in FROM (SELECT ..., ROW_NUMBER() OVER (...) AS r ...) and write ORDER BY r"));
         let tables = [outer, &relation_scopes_for_query(query)].concat();
         if let Some(field) = sorts_by_unknown_table(query, &tables) {
             let table = match query {
@@ -350,15 +340,11 @@ impl RedDBRuntime {
                 }) => table,
                 _ => "<table>",
             };
-            return Err(RedDBError::Query(format!(
-                "NOT_YET_SUPPORTED: ORDER BY {field} with LIMIT or OFFSET in the subquery of an UPDATE or ON CONFLICT; write the name or alias of its table first: ORDER BY {table}.{field}"
-            )));
+            crate::bail!(Query, "NOT_YET_SUPPORTED: ORDER BY {field} with LIMIT or OFFSET in the subquery of an UPDATE or ON CONFLICT; write the name or alias of its table first: ORDER BY {table}.{field}");
         }
         if let QueryExpr::Join(join) = query {
             if let Some((field, advice)) = joins_by_unknown_table(join, &tables) {
-                return Err(RedDBError::Query(format!(
-                    "NOT_YET_SUPPORTED: {field} with a JOIN in the subquery of an UPDATE or ON CONFLICT; write the name or alias of its table first, in the same case as in FROM: {advice}"
-                )));
+                crate::bail!(Query, "NOT_YET_SUPPORTED: {field} with a JOIN in the subquery of an UPDATE or ON CONFLICT; write the name or alias of its table first, in the same case as in FROM: {advice}");
             }
         }
         for select in selects_in_from(query) {
@@ -369,7 +355,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn resolve_where_subqueries(
         &self,
         expr: Expr,
@@ -399,7 +384,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn resolve_join_subqueries(
         &self,
         join: &mut JoinQuery,
@@ -434,7 +418,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn refuse_outer_names_in_joined_selects(&self, join: &JoinQuery) -> RedDBResult<()> {
         let mut inputs = Vec::new();
         join_inputs(join, &mut inputs);
@@ -456,7 +439,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn refuse_unqualified_outer_columns(
         &self,
         query: &QueryExpr,
@@ -483,11 +465,8 @@ impl RedDBRuntime {
                 }
                 _ => "the tables of the subquery, so it is one of the outer row".to_string(),
             };
-            return Err(RedDBError::Query(format!(
-                "NOT_YET_SUPPORTED: correlated subqueries are not supported yet: column '{name}' is not in {place}"
-            )));
+            crate::bail!(Query, "NOT_YET_SUPPORTED: correlated subqueries are not supported yet: column '{name}' is not in {place}");
         }
-
         let around = match query {
             QueryExpr::Join(join) if join.lateral => &visible[..],
             _ => enclosing,
@@ -500,7 +479,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn names_from_outside(&self, inner: &TableQuery) -> BTreeSet<String> {
         let db = self.inner.db.snapshot();
         let inner = QueryExpr::Table(inner.clone());
@@ -508,19 +486,16 @@ impl RedDBRuntime {
         names.retain(|name| !is_row_field(name) && !may_read(&db, &inner, name));
         names
     }
-
     pub(super) fn names_from_around(&self, query: &QueryExpr) -> BTreeSet<String> {
         let db = self.inner.db.snapshot();
         let mut names = unqualified_names(query);
         names.retain(|name| name != "*" && !is_row_field(name) && !surely_reads(&db, query, name));
         names
     }
-
     pub(super) fn may_have_column(&self, table: &TableQuery, name: &str) -> bool {
         let table = QueryExpr::Table(table.clone());
         is_row_field(name) || may_read(&self.inner.db.snapshot(), &table, name)
     }
-
     pub(super) fn reads_outer_row(&self, expr: &Expr, scopes: &[String]) -> bool {
         any_part(expr, |part| match part {
             Expr::FunctionCall { name, .. } => name == EXISTS_EXPR,
@@ -532,7 +507,6 @@ impl RedDBRuntime {
             _ => false,
         })
     }
-
     pub(super) fn bind_outer_row(
         &self,
         expr: &mut Expr,
@@ -555,14 +529,14 @@ impl RedDBRuntime {
             let subquery = match part {
                 Expr::FunctionCall { args, .. } if exists => match args.as_mut_slice() {
                     [Expr::Subquery { query, .. }] => query,
-                    _ => return Err(RedDBError::Query("EXISTS requires a SELECT".into())),
+                    _ => return Err(RedDBError::query("EXISTS requires a SELECT")),
                 },
                 Expr::Subquery { query, .. } => query,
                 _ => return Ok(false),
             };
             let QueryExpr::Table(inner) = subquery.query.as_mut() else {
-                return Err(RedDBError::Query(
-                    "correlated subqueries of derived rows require a single inner table".into(),
+                return Err(RedDBError::query(
+                    "correlated subqueries of derived rows require a single inner table",
                 ));
             };
             let from_outside = self.names_from_outside(inner);
@@ -578,7 +552,7 @@ impl RedDBRuntime {
                     };
                     let index = if table == relation && !is_own_name {
                         Some(value(column).ok_or_else(|| {
-                            RedDBError::Query(format!("unknown column {relation}.{column}"))
+                            crate::err!(Query, "unknown column {relation}.{column}")
                         })?)
                     } else if table.is_empty() && from_outside.contains(column) {
                         value(column)
@@ -602,16 +576,17 @@ impl RedDBRuntime {
                 .iter()
                 .find(|name| value(name).is_some())
             {
-                return Err(RedDBError::Query(format!(
+                crate::bail!(
+                    Query,
                     "a subquery can read the outer column '{name}' only in WHERE"
-                )));
+                );
             }
             if exists {
                 inner.limit = Some(inner.limit.unwrap_or(1).min(1));
             }
             let select = self.rewrite_view_refs((*subquery.query).clone())?;
             self.check_query_privilege(&select)
-                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+                .map_err(|error| crate::err!(Query, "permission denied: {error}"))?;
             if exists {
                 let outer = derived_row(relation, columns);
                 let outer = OuterScope::of([&outer]);

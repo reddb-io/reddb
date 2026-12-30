@@ -6,11 +6,8 @@ use std::collections::HashMap;
 
 pub trait BarrierStep: Step {
     fn add_to_barrier(&mut self, traverser: Traverser);
-
     fn flush_barrier(&mut self) -> Vec<Traverser>;
-
     fn has_data(&self) -> bool;
-
     fn is_ready(&self) -> bool;
 }
 
@@ -48,20 +45,16 @@ impl Default for FoldStep {
 
 impl Step for FoldStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "FoldStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Barrier];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::Hold(vec![traverser])
     }
-
     fn reset(&mut self) {
         self.values.clear();
     }
@@ -73,20 +66,16 @@ impl BarrierStep for FoldStep {
             self.values.push(traverser.value().to_json());
         }
     }
-
     fn flush_barrier(&mut self) -> Vec<Traverser> {
         if self.values.is_empty() {
             return vec![Traverser::with_value(TraverserValue::List(vec![]))];
         }
-
         let result = std::mem::take(&mut self.values);
         vec![Traverser::with_value(TraverserValue::List(result))]
     }
-
     fn has_data(&self) -> bool {
         !self.values.is_empty()
     }
-
     fn is_ready(&self) -> bool {
         true
     }
@@ -116,7 +105,6 @@ impl CollectingBarrierStep {
             container: ContainerType::List,
         }
     }
-
     pub fn to_set() -> Self {
         Self {
             id: "toSet_0".to_string(),
@@ -125,7 +113,6 @@ impl CollectingBarrierStep {
             container: ContainerType::Set,
         }
     }
-
     pub fn to_bulk_map() -> Self {
         Self {
             id: "toBulkSet_0".to_string(),
@@ -138,7 +125,6 @@ impl CollectingBarrierStep {
 
 impl Step for CollectingBarrierStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         match self.container {
             ContainerType::List => "ToListStep",
@@ -146,16 +132,13 @@ impl Step for CollectingBarrierStep {
             ContainerType::BulkMap => "ToBulkSetStep",
         }
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Barrier];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::Hold(vec![traverser])
     }
-
     fn reset(&mut self) {
         self.values.clear();
     }
@@ -164,7 +147,6 @@ impl Step for CollectingBarrierStep {
 impl BarrierStep for CollectingBarrierStep {
     fn add_to_barrier(&mut self, traverser: Traverser) {
         let value = traverser.value().to_json();
-
         match self.container {
             ContainerType::List => {
                 for _ in 0..traverser.bulk() {
@@ -181,16 +163,13 @@ impl BarrierStep for CollectingBarrierStep {
             }
         }
     }
-
     fn flush_barrier(&mut self) -> Vec<Traverser> {
         let result = std::mem::take(&mut self.values);
         vec![Traverser::with_value(TraverserValue::List(result))]
     }
-
     fn has_data(&self) -> bool {
         !self.values.is_empty()
     }
-
     fn is_ready(&self) -> bool {
         true
     }
@@ -223,20 +202,16 @@ impl Default for GroupStep {
 
 impl Step for GroupStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "GroupStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Barrier];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::Hold(vec![traverser])
     }
-
     fn reset(&mut self) {
         self.groups.clear();
         self.state = 'k';
@@ -250,27 +225,22 @@ impl BarrierStep for GroupStep {
             TraverserValue::Vertex(id) => id.clone(),
             other => format!("{:?}", other),
         };
-
         self.groups
             .entry(key)
             .or_default()
             .push(traverser.value().to_json());
     }
-
     fn flush_barrier(&mut self) -> Vec<Traverser> {
         let result: HashMap<String, Value> = self
             .groups
             .drain()
             .map(|(k, v)| (k, Value::Array(v)))
             .collect();
-
         vec![Traverser::with_value(TraverserValue::Map(result))]
     }
-
     fn has_data(&self) -> bool {
         !self.groups.is_empty()
     }
-
     fn is_ready(&self) -> bool {
         true
     }
@@ -301,21 +271,17 @@ impl Default for GroupCountStep {
 
 impl Step for GroupCountStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "GroupCountStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
             &[TraverserRequirement::Barrier, TraverserRequirement::Bulk];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::Hold(vec![traverser])
     }
-
     fn reset(&mut self) {
         self.counts.clear();
     }
@@ -328,21 +294,16 @@ impl BarrierStep for GroupCountStep {
             TraverserValue::Vertex(id) => id.clone(),
             other => format!("{:?}", other),
         };
-
         *self.counts.entry(key).or_insert(0) += traverser.bulk();
     }
-
     fn flush_barrier(&mut self) -> Vec<Traverser> {
         let result: HashMap<String, Value> =
             self.counts.drain().map(|(k, v)| (k, json!(v))).collect();
-
         vec![Traverser::with_value(TraverserValue::Map(result))]
     }
-
     fn has_data(&self) -> bool {
         !self.counts.is_empty()
     }
-
     fn is_ready(&self) -> bool {
         true
     }
@@ -365,7 +326,6 @@ impl OrderStep {
             ascending: true,
         }
     }
-
     pub fn descending() -> Self {
         Self {
             id: "order_desc_0".to_string(),
@@ -384,20 +344,16 @@ impl Default for OrderStep {
 
 impl Step for OrderStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "OrderStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] = &[TraverserRequirement::Barrier];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::Hold(vec![traverser])
     }
-
     fn reset(&mut self) {
         self.traversers.clear();
     }
@@ -407,7 +363,6 @@ impl BarrierStep for OrderStep {
     fn add_to_barrier(&mut self, traverser: Traverser) {
         self.traversers.push(traverser);
     }
-
     fn flush_barrier(&mut self) -> Vec<Traverser> {
         let ascending = self.ascending;
         self.traversers.sort_by(|a, b| {
@@ -419,14 +374,11 @@ impl BarrierStep for OrderStep {
                 b_str.cmp(&a_str)
             }
         });
-
         std::mem::take(&mut self.traversers)
     }
-
     fn has_data(&self) -> bool {
         !self.traversers.is_empty()
     }
-
     fn is_ready(&self) -> bool {
         true
     }
@@ -457,21 +409,17 @@ impl Default for SumStep {
 
 impl Step for SumStep {
     super::step_common_methods!();
-
     fn name(&self) -> &str {
         "SumStep"
     }
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
             &[TraverserRequirement::Barrier, TraverserRequirement::Bulk];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::Hold(vec![traverser])
     }
-
     fn reset(&mut self) {
         self.sum = 0.0;
     }
@@ -486,17 +434,14 @@ impl BarrierStep for SumStep {
         };
         self.sum += value * traverser.bulk() as f64;
     }
-
     fn flush_barrier(&mut self) -> Vec<Traverser> {
         let result = self.sum;
         self.sum = 0.0;
         vec![Traverser::with_value(TraverserValue::Float(result))]
     }
-
     fn has_data(&self) -> bool {
         self.sum != 0.0
     }
-
     fn is_ready(&self) -> bool {
         true
     }
@@ -505,43 +450,34 @@ impl BarrierStep for SumStep {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_fold_step() {
         let mut step = FoldStep::new();
-
         step.add_to_barrier(Traverser::new("v1"));
         step.add_to_barrier(Traverser::new("v2"));
         step.add_to_barrier(Traverser::new("v3"));
-
         let result = step.flush_barrier();
         assert_eq!(result.len(), 1);
-
         if let TraverserValue::List(list) = result[0].value() {
             assert_eq!(list.len(), 3);
         } else {
-            panic!("Expected list");
+            panic!();
         }
     }
-
     #[test]
     fn test_fold_with_bulk() {
         let mut step = FoldStep::new();
-
         let mut t = Traverser::new("v1");
         t.set_bulk(3);
         step.add_to_barrier(t);
-
         let result = step.flush_barrier();
         if let TraverserValue::List(list) = result[0].value() {
             assert_eq!(list.len(), 3);
         }
     }
-
     #[test]
     fn test_group_step() {
         let mut step = GroupStep::new();
-
         step.add_to_barrier(Traverser::with_value(TraverserValue::String(
             "a".to_string(),
         )));
@@ -551,41 +487,33 @@ mod tests {
         step.add_to_barrier(Traverser::with_value(TraverserValue::String(
             "a".to_string(),
         )));
-
         let result = step.flush_barrier();
         assert_eq!(result.len(), 1);
-
         if let TraverserValue::Map(map) = result[0].value() {
             assert_eq!(map.len(), 2);
         }
     }
-
     #[test]
     fn test_group_count_step() {
         let mut step = GroupCountStep::new();
-
         step.add_to_barrier(Traverser::with_value(TraverserValue::String(
             "a".to_string(),
         )));
         step.add_to_barrier(Traverser::with_value(TraverserValue::String(
             "b".to_string(),
         )));
-
         let mut t = Traverser::with_value(TraverserValue::String("a".to_string()));
         t.set_bulk(2);
         step.add_to_barrier(t);
-
         let result = step.flush_barrier();
         if let TraverserValue::Map(map) = result[0].value() {
             assert_eq!(map.get("a"), Some(&json!(3)));
             assert_eq!(map.get("b"), Some(&json!(1)));
         }
     }
-
     #[test]
     fn test_order_step() {
         let mut step = OrderStep::new();
-
         step.add_to_barrier(Traverser::with_value(TraverserValue::String(
             "c".to_string(),
         )));
@@ -595,29 +523,23 @@ mod tests {
         step.add_to_barrier(Traverser::with_value(TraverserValue::String(
             "b".to_string(),
         )));
-
         let result = step.flush_barrier();
         assert_eq!(result.len(), 3);
     }
-
     #[test]
     fn test_sum_step() {
         let mut step = SumStep::new();
-
         step.add_to_barrier(Traverser::with_value(TraverserValue::Integer(10)));
         step.add_to_barrier(Traverser::with_value(TraverserValue::Integer(20)));
         step.add_to_barrier(Traverser::with_value(TraverserValue::Integer(30)));
-
         let result = step.flush_barrier();
         if let TraverserValue::Float(sum) = result[0].value() {
             assert_eq!(*sum, 60.0);
         }
     }
-
     #[test]
     fn test_collecting_to_set() {
         let mut step = CollectingBarrierStep::to_set();
-
         step.add_to_barrier(Traverser::with_value(TraverserValue::String(
             "a".to_string(),
         )));
@@ -627,7 +549,6 @@ mod tests {
         step.add_to_barrier(Traverser::with_value(TraverserValue::String(
             "b".to_string(),
         )));
-
         let result = step.flush_barrier();
         if let TraverserValue::List(list) = result[0].value() {
             assert_eq!(list.len(), 2);

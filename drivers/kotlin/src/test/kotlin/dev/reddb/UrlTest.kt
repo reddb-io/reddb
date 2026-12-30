@@ -1,5 +1,4 @@
 package dev.reddb
-
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -11,9 +10,7 @@ import org.junit.jupiter.params.provider.Arguments
 import org.junit.jupiter.params.provider.MethodSource
 import org.junit.jupiter.params.provider.ValueSource
 import java.util.stream.Stream
-
 class UrlTest {
-
     @ParameterizedTest
     @MethodSource("remoteCases")
     fun parsesRemoteShapes(uri: String, kind: Url.Kind, host: String, port: Int) {
@@ -23,7 +20,6 @@ class UrlTest {
         assertEquals(port, u.port)
         assertEquals(uri, u.original)
     }
-
     @Test
     fun extractsUserInfoFromAuthority() {
         val u = Url.parse("red://alice:secret@host:5050")
@@ -32,14 +28,12 @@ class UrlTest {
         assertEquals("host", u.host)
         assertEquals(5050, u.port)
     }
-
     @Test
     fun decodesPercentEscapesInUserInfo() {
         val u = Url.parse("red://al%40ice:p%2Fass@host")
         assertEquals("al@ice", u.username)
         assertEquals("p/ass", u.password)
     }
-
     @Test
     fun sslmodeMeansTheTlsScheme() {
         for (mode in listOf("require", "verify-ca", "Verify-Full")) {
@@ -59,7 +53,6 @@ class UrlTest {
             assertThrows(IllegalArgumentException::class.java) { Url.parse(uri) }
         }
     }
-
     @Test
     fun tlsParameterMeansTheTlsScheme() {
         for (value in listOf("true", "TRUE", "1")) {
@@ -76,14 +69,12 @@ class UrlTest {
             assertThrows(IllegalArgumentException::class.java) { Url.parse("red://host:1?tls=$value") }
         }
     }
-
     @Test
     fun parsesUserOnlyWithoutPassword() {
         val u = Url.parse("red://alice@host")
         assertEquals("alice", u.username)
         assertNull(u.password)
     }
-
     @Test
     fun parsesQueryParamsTokenAndApiKey() {
         val u = Url.parse("red://host?token=tok-abc&apiKey=ak-xyz")
@@ -91,19 +82,16 @@ class UrlTest {
         assertEquals("ak-xyz", u.apiKey)
         assertEquals("tok-abc", u.params["token"])
     }
-
     @Test
     fun apiKeyAcceptsSnakeCaseFallback() {
         val u = Url.parse("red://host?api_key=ak-xyz")
         assertEquals("ak-xyz", u.apiKey)
     }
-
     @Test
     fun decodesPercentEscapesInQuery() {
         val u = Url.parse("red://host?token=a%20b%2Bc")
         assertEquals("a b+c", u.token)
     }
-
     @Test
     fun recognisesEmbeddedInMemoryAliases() {
         for (s in arrayOf("memory://", "red:", "red:/", "red://", "red://memory", "red://memory/", "red://:memory", "red://:memory:")) {
@@ -112,21 +100,18 @@ class UrlTest {
             assertTrue(u.isEmbedded())
         }
     }
-
     @Test
     fun recognisesEmbeddedFileTriple() {
         val u = Url.parse("red:///var/lib/reddb/data.rdb")
         assertEquals(Url.Kind.EMBEDDED_FILE, u.kind)
         assertEquals("/var/lib/reddb/data.rdb", u.path)
     }
-
     @Test
     fun recognisesCanonicalEmbeddedFile() {
         val u = Url.parse("file:///var/lib/reddb/data.rdb")
         assertEquals(Url.Kind.EMBEDDED_FILE, u.kind)
         assertEquals("/var/lib/reddb/data.rdb", u.path)
     }
-
     @Test
     fun explainsHowToOpenAnAndroidDocument() {
         val error = assertThrows(IllegalArgumentException::class.java) {
@@ -135,38 +120,31 @@ class UrlTest {
         assertTrue(error.message.orEmpty().contains("ContentResolver"))
         assertTrue(error.message.orEmpty().contains("file://"))
     }
-
     @ParameterizedTest
     @ValueSource(strings = ["mongodb://localhost", "ftp://host", "grpc://host", "tcp://host"])
     fun rejectsUnsupportedSchemes(uri: String) {
         assertThrows(IllegalArgumentException::class.java) { Url.parse(uri) }
     }
-
     @Test
     fun rejectsEmpty() {
         assertThrows(IllegalArgumentException::class.java) { Url.parse("") }
         assertThrows(IllegalArgumentException::class.java) { Url.parse(null) }
     }
-
     @Test
     fun redSchemeWithExplicitEmptyAuthorityIsEmbeddedMemory() {
-        // `red://` alone is the canonical "embedded in-memory" shortcut.
         assertEquals(Url.Kind.EMBEDDED_MEMORY, Url.parse("red://").kind)
     }
-
     @Test
     fun schemeIsCaseInsensitive() {
         val u = Url.parse("RED://host:1")
         assertEquals(Url.Kind.REDWIRE, u.kind)
     }
-
     @Test
     fun isRedwireFlagsCorrectly() {
         assertTrue(Url.parse("red://h").isRedwire())
         assertTrue(Url.parse("reds://h").isRedwire())
         assertFalse(Url.parse("http://h").isRedwire())
     }
-
     @Test
     fun isTlsFlagsCorrectly() {
         assertTrue(Url.parse("reds://h").isTls())
@@ -174,7 +152,6 @@ class UrlTest {
         assertFalse(Url.parse("red://h").isTls())
         assertFalse(Url.parse("http://h").isTls())
     }
-
     @Test
     fun portDefaultsTo5050() {
         assertEquals(5050, Url.parse("red://h").port)
@@ -182,26 +159,22 @@ class UrlTest {
         assertEquals(5000, Url.parse("http://h").port)
         assertEquals(55555, Url.parse("https://h").port)
     }
-
     @Test
     fun preservesOriginalUri() {
         val s = "red://user:pw@host:5050?token=t"
         assertEquals(s, Url.parse(s).original)
     }
-
     @Test
     fun ipv4HostParses() {
         val u = Url.parse("red://10.0.0.1:1234")
         assertEquals("10.0.0.1", u.host)
         assertEquals(1234, u.port)
     }
-
     @Test
     fun multipleQueryParamsKeepInsertionOrder() {
         val u = Url.parse("red://h?a=1&b=2&c=3")
         assertEquals(listOf("a", "b", "c"), u.params.keys.toList())
     }
-
     companion object {
         @JvmStatic
         fun remoteCases(): Stream<Arguments> = Stream.of(

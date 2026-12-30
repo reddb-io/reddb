@@ -166,7 +166,6 @@ pub fn column_batch_from_block(
     projection: &[u32],
 ) -> Result<ColumnBatch, ColumnarScanError> {
     let mut decoded = read_column_block_projected_typed(bytes, projection)?;
-
     let mut fields = Vec::with_capacity(projection.len());
     let mut columns = Vec::with_capacity(projection.len());
     for &id in projection {
@@ -190,7 +189,6 @@ pub fn column_batch_from_block(
         });
         columns.push(vector);
     }
-
     let schema = Arc::new(Schema::new(fields));
     Ok(ColumnBatch::new(schema, columns))
 }
@@ -221,7 +219,6 @@ pub fn column_batch_from_block_lazy(
         });
     }
     let full_schema = Arc::new(Schema::new(fields));
-
     let Some(pred) = predicate else {
         let batch = column_batch_from_block(bytes, projection)?;
         let len = batch.len();
@@ -236,7 +233,6 @@ pub fn column_batch_from_block_lazy(
             },
         ));
     };
-
     if matches!(pred, Predicate::All) {
         let batch = column_batch_from_block(bytes, projection)?;
         let len = batch.len();
@@ -251,7 +247,6 @@ pub fn column_batch_from_block_lazy(
             },
         ));
     }
-
     let pred_pos: Vec<usize> = pred
         .referenced_columns()
         .into_iter()
@@ -293,7 +288,6 @@ pub fn column_batch_from_block_lazy(
         };
         mapping[pos] = Some(sub_idx);
     }
-
     let pred_batch = column_batch_from_block(bytes, &pred_col_ids)?;
     let remapped_pred = pred
         .remap_columns(&mapping)
@@ -328,7 +322,6 @@ pub fn column_batch_from_block_lazy(
         };
         payload_map[pos] = Some(sub_idx);
     }
-
     let payload_batch = column_batch_from_block(bytes, &payload_col_ids)?;
     let all_survive = sel.len() == pred_batch.len();
     let keep_indices = if all_survive {
@@ -336,7 +329,6 @@ pub fn column_batch_from_block_lazy(
     } else {
         sel.to_usize_indices()
     };
-
     let mut out_columns = Vec::with_capacity(projection.len());
     for pos in 0..projection.len() {
         let src_vec = if let Some(sub_idx) = mapping[pos] {
@@ -351,7 +343,6 @@ pub fn column_batch_from_block_lazy(
             out_columns.push(src_vec.take_indices(&keep_indices));
         }
     }
-
     Ok((
         ColumnBatch::new(full_schema, out_columns),
         LazyScanStats {
@@ -398,7 +389,6 @@ pub fn columnar_top_k_blocks(
             LazyScanStats::default(),
         ));
     }
-
     let lead_key = spec.order_by[0];
     let lead_col_id = *projection
         .get(lead_key.column)
@@ -424,16 +414,13 @@ pub fn columnar_top_k_blocks(
         });
     }
     let schema = Arc::new(Schema::new(fields));
-
     let mut zones: Vec<Option<ChunkZoneMap>> = Vec::with_capacity(blocks.len());
     for &bytes in blocks {
         zones.push(rdcc_block_zone_map(bytes, lead_col_id)?);
     }
-
     let order = best_first_block_order(&zones, &lead_key);
     let mut heap = TopKHeap::new(spec);
     let mut lazy_stats = LazyScanStats::default();
-
     for block_idx in order {
         if let Some(zone) = &zones[block_idx] {
             if heap.can_occlude(zone) {
@@ -446,7 +433,6 @@ pub fn columnar_top_k_blocks(
         lazy_stats.merge(block_lazy);
         heap.push_chunk(&batch, block_idx, 0..batch.len(), None);
     }
-
     let (result_batch, top_k_stats) = heap.finish(schema);
     Ok((result_batch, top_k_stats, lazy_stats))
 }
@@ -465,16 +451,14 @@ pub fn morsel_scan_and_aggregate_blocks(
     ),
     ColumnarScanError,
 > {
-    use indexmap::IndexMap;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use super::operators::aggregate::{
         aggregate_morsel_into, finalize_group_map, GroupKeyPart, PartialAggregateState,
     };
     use super::parallel::{
         merge_partial_group_maps, morsel_parallel_aggregate, MorselAggregateStats,
     };
-
+    use indexmap::IndexMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     if blocks.is_empty() {
         return Ok((
             Vec::new(),
@@ -486,7 +470,6 @@ pub fn morsel_scan_and_aggregate_blocks(
             },
         ));
     }
-
     if blocks.len() == 1 {
         let (batch, lazy) = column_batch_from_block_lazy(blocks[0], projection, predicate)?;
         let (rows, mut stats) = morsel_parallel_aggregate(
@@ -500,7 +483,6 @@ pub fn morsel_scan_and_aggregate_blocks(
         stats.total_rows = lazy.rows_scanned;
         return Ok((rows, stats));
     }
-
     if cfg!(target_family = "wasm") || plan.workers <= 1 {
         let mut local: IndexMap<Vec<GroupKeyPart>, Vec<PartialAggregateState>> = IndexMap::new();
         let mut total_rows = 0usize;
@@ -528,7 +510,6 @@ pub fn morsel_scan_and_aggregate_blocks(
             },
         ));
     }
-
     #[cfg(not(target_family = "wasm"))]
     {
         let active_workers = plan.workers.min(blocks.len()).max(1);
@@ -571,7 +552,6 @@ pub fn morsel_scan_and_aggregate_blocks(
                 .map(|h| h.join().expect("columnar block morsel worker panicked"))
                 .collect()
         });
-
         let mut partials = Vec::with_capacity(worker_results.len());
         for res in worker_results {
             partials.push(res?);
@@ -587,7 +567,6 @@ pub fn morsel_scan_and_aggregate_blocks(
             },
         ))
     }
-
     #[cfg(target_family = "wasm")]
     {
         unreachable!("wasm branch returns above")
@@ -600,7 +579,6 @@ mod tests {
     use crate::storage::timeseries::chunk::{
         points_from_column_block, TimeSeriesChunk, COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID,
     };
-
     fn sealed_columnar_chunk(n: usize) -> Vec<u8> {
         let mut chunk = TimeSeriesChunk::with_max_points("cpu.idle", Default::default(), n.max(1));
         for i in 0..n {
@@ -609,29 +587,26 @@ mod tests {
                 95.0 + (i % 7) as f64 * 0.25
             ));
         }
-        chunk.seal_columnar(7, 1).expect("seal columnar chunk")
+        chunk.seal_columnar(7, 1).expect("")
     }
-
     #[test]
     fn scan_produces_results_through_the_column_batch_path() {
         let block = sealed_columnar_chunk(300);
         let batch =
             column_batch_from_block(&block, &[COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID])
-                .expect("decode into ColumnBatch");
+                .expect("");
         assert_eq!(batch.len(), 300);
         assert_eq!(batch.schema.len(), 2);
         assert!(matches!(batch.columns[0], ColumnVector::Int64 { .. }));
         assert!(matches!(batch.columns[1], ColumnVector::Float64 { .. }));
     }
-
     #[test]
     fn batch_path_is_value_for_value_identical_to_the_row_path() {
         let block = sealed_columnar_chunk(257);
-        let row_points = points_from_column_block(&block).expect("row path");
+        let row_points = points_from_column_block(&block).expect("");
         let batch =
             column_batch_from_block(&block, &[COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID])
-                .expect("batch path");
-
+                .expect("");
         assert_eq!(batch.len(), row_points.len());
         for (i, p) in row_points.iter().enumerate() {
             let ts = match &batch.columns[0] {
@@ -642,27 +617,22 @@ mod tests {
                 ColumnVector::Float64 { data, .. } => data[i],
                 _ => unreachable!(),
             };
-            assert_eq!(ts, p.timestamp_ns, "timestamp parity at row {i}");
-            assert_eq!(val, p.value, "value parity at row {i}");
+            assert_eq!(ts, p.timestamp_ns);
+            assert_eq!(val, p.value);
         }
     }
-
     #[test]
     fn projection_decodes_only_referenced_columns() {
         let block = sealed_columnar_chunk(128);
-        let ts_only =
-            column_batch_from_block(&block, &[COLUMNAR_TS_COLUMN_ID]).expect("ts-only projection");
+        let ts_only = column_batch_from_block(&block, &[COLUMNAR_TS_COLUMN_ID]).expect("");
         assert_eq!(ts_only.schema.len(), 1);
         assert_eq!(ts_only.columns.len(), 1);
         assert_eq!(ts_only.schema.index_of("col_0"), Some(0));
         assert_eq!(ts_only.schema.index_of("col_1"), None);
-
-        let val_only = column_batch_from_block(&block, &[COLUMNAR_VALUE_COLUMN_ID])
-            .expect("value-only projection");
+        let val_only = column_batch_from_block(&block, &[COLUMNAR_VALUE_COLUMN_ID]).expect("");
         assert_eq!(val_only.schema.len(), 1);
         assert!(matches!(val_only.columns[0], ColumnVector::Float64 { .. }));
     }
-
     #[test]
     fn missing_column_is_an_error() {
         let block = sealed_columnar_chunk(16);
@@ -671,17 +641,14 @@ mod tests {
             ColumnarScanError::MissingColumn(42)
         );
     }
-
     #[test]
     fn measured_row_vs_batch_decode_comparison() {
         use std::time::Instant;
-
         let n = 50_000;
         let block = sealed_columnar_chunk(n);
         let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
         let _ = points_from_column_block(&block).unwrap();
         let _ = column_batch_from_block(&block, &projection).unwrap();
-
         let reps = 20;
         let t_row = Instant::now();
         let mut row_rows = 0usize;
@@ -689,7 +656,6 @@ mod tests {
             row_rows = points_from_column_block(&block).unwrap().len();
         }
         let row_elapsed = t_row.elapsed();
-
         let t_batch = Instant::now();
         let mut batch_rows = 0usize;
         for _ in 0..reps {
@@ -698,7 +664,6 @@ mod tests {
         let batch_elapsed = t_batch.elapsed();
         assert_eq!(row_rows, n);
         assert_eq!(batch_rows, n);
-
         let row_ns = row_elapsed.as_nanos() as f64 / reps as f64;
         let batch_ns = batch_elapsed.as_nanos() as f64 / reps as f64;
         eprintln!(
@@ -708,13 +673,11 @@ mod tests {
             batch_ns / row_ns
         );
     }
-
     #[test]
     fn morsel_scan_and_aggregate_blocks_matches_single_threaded() {
         use super::super::operators::aggregate::{AggregateOp, AggregateSpec};
         use super::super::operators::filter::{Literal, Predicate};
         use crate::utils::hardware_envelope::MorselExecutionPlan;
-
         let owned_blocks: Vec<Vec<u8>> = (0..8).map(|_| sealed_columnar_chunk(2_048)).collect();
         let block_refs: Vec<&[u8]> = owned_blocks.iter().map(Vec::as_slice).collect();
         let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
@@ -744,7 +707,6 @@ mod tests {
             column: 1,
             value: Literal::Float64(95.5),
         };
-
         let (seq_rows, seq_stats) = morsel_scan_and_aggregate_blocks(
             &block_refs,
             &projection,
@@ -753,10 +715,9 @@ mod tests {
             Some(&pred),
             MorselExecutionPlan::single_threaded(),
         )
-        .expect("single-threaded block scan ok");
+        .expect("");
         assert!(seq_stats.fell_back_single_threaded);
         assert_eq!(seq_stats.total_rows, 8 * 2_048);
-
         let (par_rows, par_stats) = morsel_scan_and_aggregate_blocks(
             &block_refs,
             &projection,
@@ -765,7 +726,7 @@ mod tests {
             Some(&pred),
             MorselExecutionPlan::new(4, 2_048, 8_192),
         )
-        .expect("parallel block scan ok");
+        .expect("");
         assert!(!par_stats.fell_back_single_threaded);
         assert_eq!(par_stats.workers_used, 4);
         assert_eq!(par_stats.total_rows, seq_stats.total_rows);
@@ -778,11 +739,9 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn lazy_decoding_skips_payload_columns_on_empty_blocks_and_matches_eager() {
         use super::super::operators::filter::{batch_filter, Literal};
-
         let block = sealed_columnar_chunk(1_024);
         let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
         let empty_pred = Predicate::Lt {
@@ -790,8 +749,7 @@ mod tests {
             value: Literal::Int64(1_000),
         };
         let (empty_batch, empty_stats) =
-            column_batch_from_block_lazy(&block, &projection, Some(&empty_pred))
-                .expect("lazy scan empty");
+            column_batch_from_block_lazy(&block, &projection, Some(&empty_pred)).expect("");
         assert!(empty_batch.is_empty());
         assert_eq!(empty_batch.schema.len(), 2);
         assert_eq!(empty_stats.blocks_pruned_empty, 1);
@@ -805,9 +763,8 @@ mod tests {
             value: Literal::Float64(96.25),
         };
         let (lazy_batch, lazy_stats) =
-            column_batch_from_block_lazy(&block, &projection, Some(&selective_pred))
-                .expect("lazy scan selective");
-        let eager_full = column_batch_from_block(&block, &projection).expect("eager decode");
+            column_batch_from_block_lazy(&block, &projection, Some(&selective_pred)).expect("");
+        let eager_full = column_batch_from_block(&block, &projection).expect("");
         let eager_filtered = batch_filter(&eager_full, &selective_pred);
         assert_eq!(lazy_batch.len(), eager_filtered.len());
         assert_eq!(lazy_stats.rows_surviving, eager_filtered.len());
@@ -818,7 +775,6 @@ mod tests {
             assert_eq!(lazy_batch.value(row, 1), eager_filtered.value(row, 1));
         }
     }
-
     #[test]
     fn columnar_top_k_blocks_occludes_dominated_rdcc_blocks_without_decoding() {
         use super::super::operators::top_k::{batch_top_k_with_zones, SortKeySpec};
@@ -830,20 +786,15 @@ mod tests {
                 let ts = 1_700_000_000_000 + (band * 10_000 + i) * 1_000;
                 assert!(chunk.append(ts, (band as f64) * 10.0 + (i % 7) as f64));
             }
-            owned_blocks.push(chunk.seal_columnar(band, 1).expect("seal block"));
+            owned_blocks.push(chunk.seal_columnar(band, 1).expect(""));
         }
         let block_refs: Vec<&[u8]> = owned_blocks.iter().map(Vec::as_slice).collect();
         let projection = [COLUMNAR_TS_COLUMN_ID, COLUMNAR_VALUE_COLUMN_ID];
-
         let spec = TopKSpec::new(vec![SortKeySpec::desc(0)], 15);
         let (actual, topk_stats, lazy_stats) =
-            columnar_top_k_blocks(&block_refs, &projection, None, &spec)
-                .expect("columnar top-k ok");
+            columnar_top_k_blocks(&block_refs, &projection, None, &spec).expect("");
         assert_eq!(topk_stats.chunks_total, 10);
-        assert_eq!(
-            topk_stats.chunks_occluded, 9,
-            "9 of 10 RDCC blocks must be occluded via GranuleIndex without decompressing!"
-        );
+        assert_eq!(topk_stats.chunks_occluded, 9);
         assert_eq!(topk_stats.chunks_scanned, 1);
         assert_eq!(lazy_stats.blocks_scanned, 1);
         assert_eq!(actual.len(), 15);

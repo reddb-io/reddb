@@ -17,7 +17,7 @@ use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 fn runtime(statements: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in statements {
         run(&runtime, sql);
     }
@@ -30,7 +30,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 
 fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
     match runtime.execute_query(sql) {
-        Ok(_) => panic!("{sql} must be refused"),
+        Ok(_) => panic!("{sql}"),
         Err(error) => error.to_string(),
     }
 }
@@ -60,7 +60,7 @@ fn level(runtime: &RedDBRuntime, id: i64) -> (Option<String>, Option<String>) {
         &format!(r#"SELECT "LEVEL" FROM t WHERE id = {id}"#),
         "LEVEL",
     );
-    assert_eq!((declared.len(), beside.len()), (1, 1), "row {id}");
+    assert_eq!((declared.len(), beside.len()), (1, 1));
     (declared[0].clone(), beside[0].clone())
 }
 
@@ -85,7 +85,7 @@ fn every_insert_writes_to_the_declared_column() {
         (8, r#"INSERT INTO t (id, "level") VALUES (8, 'a')"#),
     ] {
         run(&rt, sql);
-        assert_eq!(level(&rt, id), stored("a"), "{sql}");
+        assert_eq!(level(&rt, id), stored("a"));
     }
     run(
         &rt,
@@ -108,13 +108,13 @@ fn parameters_and_prepared_statements_write_to_the_declared_column() {
         executor
             .execute(QueryRequest::sql(sql, values(id)))
             .expect(sql);
-        assert_eq!(level(&rt, id), stored("a"), "{sql}");
+        assert_eq!(level(&rt, id), stored("a"));
         let prepared = registry.prepare(&rt, sql).expect(sql);
         for id in [id + 10, id + 20] {
             executor
                 .execute(QueryRequest::prepared(prepared.id, values(id)))
                 .expect(sql);
-            assert_eq!(level(&rt, id), stored("a"), "prepared {sql}");
+            assert_eq!(level(&rt, id), stored("a"));
         }
     }
 }
@@ -132,7 +132,7 @@ fn the_rules_of_the_column_see_the_value() {
             &rt,
             &format!("INSERT INTO t (id, level) VALUES (1, '{first}') RETURNING id"),
         );
-        assert_eq!(level(&rt, 1), stored(first), "{rule}");
+        assert_eq!(level(&rt, 1), stored(first));
         if let Some(second) = second {
             refused(
                 &rt,
@@ -140,7 +140,6 @@ fn the_rules_of_the_column_see_the_value() {
             );
         }
     }
-
     let rt = runtime(&[
         r#"CREATE TABLE t (id INT, "level" TEXT)"#,
         r#"CREATE UNIQUE INDEX one ON t ("level") USING HASH"#,
@@ -155,7 +154,6 @@ fn the_rules_of_the_column_see_the_value() {
         "INSERT INTO t (id, level) VALUES (3, 'same') ON CONFLICT (level) DO NOTHING",
     );
     assert_eq!(texts(&rt, "SELECT id FROM t", "id").len(), 1);
-
     for strict in ["", " STRICT"] {
         let rt = runtime(&[&format!(r#"CREATE TABLE t (id INT, "level" INT){strict}"#)]);
         refused(
@@ -179,7 +177,7 @@ fn returning_and_merge_use_the_declared_column() {
         "UPDATE t SET id = 3 WHERE id = 1 RETURNING level",
         "DELETE FROM t WHERE id = 3 RETURNING level",
     ] {
-        assert_eq!(texts(&rt, sql, "level"), [Some("a".to_owned())], "{sql}");
+        assert_eq!(texts(&rt, sql, "level"), [Some("a".to_owned())]);
     }
     run(
         &rt,
@@ -209,7 +207,6 @@ fn other_names_stay_as_they_are() {
         [Some("q".to_owned())]
     );
     assert_eq!(level(&rt, 4), (None, Some("q".to_owned())));
-
     let rt = runtime(&[
         "CREATE TABLE plain (id INT, Color TEXT)",
         "INSERT INTO plain (id, level) VALUES (1, 'a')",
@@ -238,9 +235,7 @@ fn a_denied_or_masked_column_stays_so_in_every_spelling() {
         r#"INSERT INTO src (id, "level") VALUES (9, 'm')"#,
     ]);
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    store
-        .create_user("clerk", "p", Role::Write)
-        .expect("create user");
+    store.create_user("clerk", "p", Role::Write).expect("");
     store
         .put_policy(
             Policy::from_json_str(
@@ -249,15 +244,14 @@ fn a_denied_or_masked_column_stays_so_in_every_spelling() {
                      "resources":["database:*","table:*","collection:*"]},
                     {"effect":"deny","actions":["insert"],"resources":["column:t.level"]}]}"#,
             )
-            .expect("policy"),
+            .expect(""),
         )
-        .expect("store policy");
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform("clerk")), "clerk")
-        .expect("attach policy");
+        .expect("");
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     rt.set_auth_store(store);
-
     set_current_auth_identity("clerk".to_string(), Role::Write);
     let errors: Vec<String> = [
         "INSERT INTO t (id, level) VALUES (1, 'a')",
@@ -280,24 +274,20 @@ fn a_denied_or_masked_column_stays_so_in_every_spelling() {
     let masked = texts(&rt, "SELECT level FROM m", "level");
     let beside = texts(&rt, r#"SELECT "LEVEL" FROM m"#, "LEVEL");
     clear_current_auth_identity();
-
     for error in errors {
-        assert!(error.contains("denie"), "{error}");
+        assert!(error.contains("denie"));
     }
     assert_eq!(texts(&rt, "SELECT id FROM t", "id"), [Some("2".to_owned())]);
     assert_eq!(beside, [None]);
-    assert!(
-        masked[0].is_some() && masked[0].as_deref() != Some("ada@example.com"),
-        "{masked:?}"
-    );
+    assert!(masked[0].is_some() && masked[0].as_deref() != Some("ada@example.com"));
 }
 
 #[test]
 fn a_tenant_column_has_its_declared_name() {
-    let dir = tempfile::tempdir().expect("folder");
+    let dir = tempfile::tempdir().expect("");
     let options = || RedDBOptions::persistent(dir.path().join("tenants.rdb"));
     let tables = ["made", "changed", "old"];
-    let rt = RedDBRuntime::with_options(options()).expect("runtime");
+    let rt = RedDBRuntime::with_options(options()).expect("");
     for sql in [
         r#"CREATE TABLE made (id INT, "key" TEXT) TENANT BY (key)"#,
         r#"CREATE TABLE changed (id INT, "key" TEXT)"#,
@@ -311,17 +301,16 @@ fn a_tenant_column_has_its_declared_name() {
         rt.db().store().get_config(&key)
     };
     for table in tables {
-        assert_eq!(saved(&rt, table), Some(Value::text("key")), "{table}");
+        assert_eq!(saved(&rt, table), Some(Value::text("key")));
     }
     rt.db()
         .store()
         .set_config_tree("tenant_tables.old.column", &reddb_server::json!("KEY"));
-    rt.flush().expect("flush");
+    rt.flush().expect("");
     drop(rt);
-
-    let rt = RedDBRuntime::with_options(options()).expect("open again");
+    let rt = RedDBRuntime::with_options(options()).expect("");
     for table in tables {
-        assert_eq!(rt.tenant_column(table).as_deref(), Some("key"), "{table}");
+        assert_eq!(rt.tenant_column(table).as_deref(), Some("key"));
         set_current_auth_identity("clerk".into(), Role::Write);
         for (id, tenant) in [(1, "acme"), (2, "globex")] {
             set_current_tenant(tenant.into());
@@ -331,7 +320,7 @@ fn a_tenant_column_has_its_declared_name() {
             set_current_tenant(tenant.into());
             for (column, value) in [("id", id), ("key", tenant)] {
                 let sql = format!(r#"SELECT "{column}" FROM {table}"#);
-                assert_eq!(texts(&rt, &sql, column), [Some(value.to_owned())], "{sql}");
+                assert_eq!(texts(&rt, &sql, column), [Some(value.to_owned())]);
             }
         }
         clear_current_tenant();

@@ -9,12 +9,9 @@ import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
-
 import compare
 import local_matrix
 import summarize
-
-
 class ArtifactStateTests(unittest.TestCase):
     def test_torn_root_is_rejected_and_only_checksummed_generation_is_selected(self):
         def root(copy, generation):
@@ -24,7 +21,6 @@ class ArtifactStateTests(unittest.TestCase):
             struct.pack_into("<QQQQQQI", block, 45, 16384, 1048576, 16400, 16, 1064960, 4, generation)
             struct.pack_into("<I", block, 4092, zlib.crc32(block[:-4]))
             return block
-
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "data.rdb"
             def write(first, second, body=b"row0"):
@@ -46,8 +42,6 @@ class ArtifactStateTests(unittest.TestCase):
             write(first, second)
             with self.assertRaises(compare.ProtocolError):
                 compare.artifact_state(path)
-
-
 def resp(raw, fence=False):
     connection = compare.RespClient.__new__(compare.RespClient)
     connection.reader = io.BytesIO(raw)
@@ -55,8 +49,6 @@ def resp(raw, fence=False):
     connection.collection = "fixture"
     connection.fence_writes = fence
     return connection
-
-
 def arguments(out=None, **changes):
     values = dict(engine="redis", host="fixture", port=6379, collection="fixture", keys=5,
                   value_bytes=100, operations=11, workers=3, warmup=2, rounds=2, pipeline=2,
@@ -65,16 +57,12 @@ def arguments(out=None, **changes):
     values["verification_workers"] = 8
     values.update(changes)
     return SimpleNamespace(**values)
-
-
 class FakeClient:
     def __init__(self, values, discard_writes=False):
         self.values = values
         self.discard_writes = discard_writes
-
     def close(self):
         pass
-
     def batch(self, operation, indices, size, generation=0):
         for index in indices:
             expected = compare.payload(index, size, generation)
@@ -83,8 +71,6 @@ class FakeClient:
                     self.values[index] = expected
             elif self.values[index] != expected:
                 raise compare.ProtocolError("readback mismatch")
-
-
 class CompareTests(unittest.TestCase):
     def test_matrix_waits_for_listener_readiness(self):
         import run_batch_matrix as matrix
@@ -92,14 +78,12 @@ class CompareTests(unittest.TestCase):
                 patch.object(matrix.time, "sleep"):
             matrix.wait_ready("client", "server", 5000)
         self.assertEqual(command.call_count, 2)
-
     def test_matrix_readiness_timeout_fails_the_capture(self):
         import run_batch_matrix as matrix
         with patch.object(matrix, "command", side_effect=RuntimeError("unavailable")), \
                 patch.object(matrix.time, "monotonic", side_effect=[0, 61]):
             with self.assertRaisesRegex(RuntimeError, "unavailable"):
                 matrix.wait_ready("client", "server", 5000)
-
     def test_queue_verification_rejects_loss_duplicates_and_wrong_payloads(self):
         from queue_compare import payload, validate
         validate([payload(1, 100), payload(0, 100)], [0, 1], 100)
@@ -107,7 +91,6 @@ class CompareTests(unittest.TestCase):
                        [payload(0, 100), "wrong"]):
             with self.assertRaises(ValueError):
                 validate(values, [0, 1], 100)
-
     def test_http_pipeline_preserves_prefetched_responses_and_checks_every_value(self):
         import socket
         for query in (False, True):
@@ -135,7 +118,6 @@ class CompareTests(unittest.TestCase):
                 finally:
                     client.close()
                     server.close()
-
     def test_zero_only_cpu_telemetry_does_not_claim_zero_cpu_under_load(self):
         sample = dict(started_unix_ms=1000, finished_unix_ms=3000, operations=10000,
                       throughput_ops_s=5000, batch_p50_us=100, batch_p95_us=200, batch_p99_us=300)
@@ -147,52 +129,43 @@ class CompareTests(unittest.TestCase):
         self.assertIsNone(result["server_median_cpu_percent"])
         self.assertTrue(result["server_cpu_zero_only_samples"])
         self.assertEqual(result["server_peak_working_set_mib"], 1)
-
     def test_parallel_verification_checks_every_key_once(self):
         args = arguments(keys=31)
         values = {index: compare.payload(index, 100) for index in range(args.keys)}
         visited = []
         lock = threading.Lock()
-
         class TrackingClient(FakeClient):
             def batch(self, operation, indices, size, generation=0):
                 super().batch(operation, indices, size, generation)
                 with lock:
                     visited.extend(indices)
-
         with patch("compare.client", side_effect=lambda _: TrackingClient(values)):
             result = compare.verify(args)
         self.assertEqual(sorted(visited), list(range(args.keys)))
         self.assertEqual(result["keys_checked"], args.keys)
         self.assertEqual(result["verification_workers"], 8)
-
     def test_failed_partial_samples_cannot_be_aggregated_as_success(self):
         case = {"engine": "redis", "operation": "get", "status": "invalid",
                 "config": vars(arguments()), "rounds": [{"throughput_ops_s": 999999}]}
         result = summarize.summarize_case(case, [], "server", "client")
         self.assertEqual(result["status"], "invalid")
         self.assertNotIn("median_throughput_ops_s", result)
-
     def test_resource_samples_accept_windows_docker_cursor_escapes(self):
         sample = local_matrix.resource_sample('\x1b[H{"CPUPerc":"12.5%"}\x1b[K\n')
         self.assertEqual(sample["CPUPerc"], "12.5%")
-
     def test_resp_errors_and_eof_are_failures(self):
         for raw in [b"-ERR unsupported\r\n", b"", b"$8\r\nshort\r\n", b"$-2\r\n"]:
             with self.subTest(raw=raw), self.assertRaises(compare.ProtocolError):
                 resp(raw).read()
-
     def test_wrong_read_value_is_not_a_success(self):
         with self.assertRaises(compare.ProtocolError):
             resp(b"$5\r\nwrong\r\n").batch("get", [0], 100)
-
     def test_fenced_write_requires_local_fsync_confirmation(self):
         connection = resp(b"+OK\r\n*2\r\n:1\r\n:0\r\n", fence=True)
         connection.batch("put", [0], 100)
         self.assertIn(b"WAITAOF", connection.socket.sendall.call_args.args[0])
         with self.assertRaises(compare.ProtocolError):
             resp(b"+OK\r\n*2\r\n:0\r\n:0\r\n", fence=True).batch("put", [0], 100)
-
     def test_http_errors_and_connection_closure_are_failures(self):
         connection = compare.RedClient.__new__(compare.RedClient)
         connection.connection = Mock()
@@ -206,7 +179,6 @@ class CompareTests(unittest.TestCase):
         response.read.return_value = b'{"ok": true}'
         with self.assertRaises(compare.ProtocolError):
             connection.request("GET", "/fixture")
-
     def test_query_reads_use_the_actual_record_envelope(self):
         connection = compare.RedClient.__new__(compare.RedClient)
         connection.collection = "fixture"
@@ -217,7 +189,6 @@ class CompareTests(unittest.TestCase):
         connection.request.return_value["result"]["records"][0]["values"]["value"] = "wrong"
         with self.assertRaises(compare.ProtocolError):
             connection.batch("get", [0], 100)
-
     def test_uneven_worker_and_pipeline_quotas_count_actual_operations(self):
         args = arguments()
         values = {index: compare.payload(index, 100) for index in range(args.keys)}
@@ -226,7 +197,6 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(sample["operations"], 11)
         self.assertGreater(sample["seconds"], 0)
         self.assertGreaterEqual(sample["batch_p99_us"], sample["batch_p50_us"])
-
     def test_duration_mode_is_not_truncated_to_the_operation_quota(self):
         class SlowClient(FakeClient):
             def batch(self, *args):
@@ -238,7 +208,6 @@ class CompareTests(unittest.TestCase):
             sample = compare.measure(args, 0, [0] * args.keys)
         self.assertGreater(sample["operations"], 3)
         self.assertGreaterEqual(sample["seconds"], .05)
-
     def test_acknowledged_but_discarded_writes_invalidate_saved_run(self):
         with tempfile.TemporaryDirectory() as directory:
             args = arguments(Path(directory) / "result.json", operation="put")
@@ -251,7 +220,5 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(result["status"], "invalid")
             self.assertIn("readback mismatch", result["error"])
             self.assertNotIn("median_throughput_ops_s", result)
-
-
 if __name__ == "__main__":
     unittest.main()

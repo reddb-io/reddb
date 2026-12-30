@@ -18,7 +18,6 @@ impl HttpTransport {
             HttpTransport::Https => "https",
         }
     }
-
     fn index(self) -> usize {
         match self {
             HttpTransport::Http => 0,
@@ -48,7 +47,6 @@ impl HttpRejectReason {
             HttpRejectReason::PrincipalCapExhausted => "principal_cap_exhausted",
         }
     }
-
     fn index(self) -> usize {
         match self {
             HttpRejectReason::CapExhausted => 0,
@@ -58,7 +56,6 @@ impl HttpRejectReason {
             HttpRejectReason::PrincipalCapExhausted => 4,
         }
     }
-
     fn all() -> [HttpRejectReason; REJECT_REASONS] {
         [
             HttpRejectReason::CapExhausted,
@@ -101,7 +98,6 @@ impl TransportHistogram {
             sum_micros: AtomicU64::new(0),
         }
     }
-
     fn observe_seconds(&self, value: f64) {
         let micros = (value * 1_000_000.0).round().clamp(0.0, u64::MAX as f64) as u64;
         self.sum_micros.fetch_add(micros, Ordering::Relaxed);
@@ -144,15 +140,12 @@ impl HttpHandlerMetrics {
             }),
         }
     }
-
     pub fn record_reject(&self, transport: HttpTransport, reason: HttpRejectReason) {
         self.inner.rejected[transport.index()][reason.index()].fetch_add(1, Ordering::Relaxed);
     }
-
     pub(super) fn record_ask_stream_error(&self, transport: HttpTransport) {
         self.inner.ask_stream_errors[transport.index()].fetch_add(1, Ordering::Relaxed);
     }
-
     pub(super) fn record_edge_response(&self, transport: HttpTransport, status: u16) {
         let index = match status / 100 {
             class @ 1..=5 => usize::from(class),
@@ -160,41 +153,34 @@ impl HttpHandlerMetrics {
         };
         self.inner.responses[transport.index()][index].fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn record_duration(&self, transport: HttpTransport, seconds: f64) {
         if !seconds.is_finite() || seconds < 0.0 {
             return;
         }
         self.inner.duration[transport.index()].observe_seconds(seconds);
     }
-
     pub fn record_queue_wait(&self, transport: HttpTransport, seconds: f64) {
         if !seconds.is_finite() || seconds < 0.0 {
             return;
         }
         self.inner.queue_wait[transport.index()].observe_seconds(seconds);
     }
-
     pub fn rejected_count(&self, transport: HttpTransport, reason: HttpRejectReason) -> u64 {
         self.inner.rejected[transport.index()][reason.index()].load(Ordering::Relaxed)
     }
-
     pub fn duration_sample_count(&self, transport: HttpTransport) -> u64 {
         self.inner.duration[transport.index()]
             .inf
             .load(Ordering::Relaxed)
     }
-
     pub fn queue_wait_sample_count(&self, transport: HttpTransport) -> u64 {
         self.inner.queue_wait[transport.index()]
             .inf
             .load(Ordering::Relaxed)
     }
-
     pub fn render(&self, body: &mut String, limiter: &HttpConnectionLimiter) {
         self.render_inner(body, limiter, None);
     }
-
     pub(crate) fn render_with_execution(
         &self,
         body: &mut String,
@@ -203,7 +189,6 @@ impl HttpHandlerMetrics {
     ) {
         self.render_inner(body, limiter, Some(execution));
     }
-
     fn render_inner(
         &self,
         body: &mut String,
@@ -222,7 +207,6 @@ impl HttpHandlerMetrics {
         }
         let cap = limiter.cap();
         let current = limiter.current();
-
         let _ = writeln!(
             body,
             "# HELP reddb_http_edge_responses_total HTTP edge responses ready to send, by transport and status class."
@@ -261,7 +245,6 @@ impl HttpHandlerMetrics {
         let _ = writeln!(body, "# TYPE http_handler_cap gauge");
         let _ = writeln!(body, "http_handler_cap{{transport=\"http\"}} {}", cap);
         let _ = writeln!(body, "http_handler_cap{{transport=\"https\"}} {}", cap);
-
         if let Some(execution) = execution {
             let execution_active = execution.active();
             let execution_queued = execution.queued();
@@ -433,7 +416,6 @@ fn format_bucket_le(le: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn rejected_counters_isolated_by_label() {
         let m = HttpHandlerMetrics::new();
@@ -457,7 +439,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn duration_histogram_buckets_are_cumulative() {
         let m = HttpHandlerMetrics::new();
@@ -465,7 +446,6 @@ mod tests {
         m.record_duration(HttpTransport::Http, 0.04);
         m.record_duration(HttpTransport::Http, 3.0);
         assert_eq!(m.duration_sample_count(HttpTransport::Http), 3);
-
         let limiter = HttpConnectionLimiter::new(4);
         let execution = ExecutionAdmission::new(2, 2);
         let mut body = String::new();
@@ -481,7 +461,6 @@ mod tests {
         assert!(body
             .contains("http_handler_duration_seconds_bucket{transport=\"https\",le=\"+Inf\"} 0"));
     }
-
     #[test]
     fn render_includes_cap_and_current_from_limiter() {
         let limiter = HttpConnectionLimiter::new(7);
@@ -499,7 +478,6 @@ mod tests {
         assert!(body.contains("reddb_execution_active_limit 2"));
         assert!(body.contains("reddb_execution_queue_limit 5"));
     }
-
     #[test]
     fn render_emits_all_rejection_labels() {
         let m = HttpHandlerMetrics::new();
@@ -518,11 +496,10 @@ mod tests {
                 let expected = format!(
                     "http_handler_rejected_total{{transport=\"{transport}\",reason=\"{reason}\"}} 0"
                 );
-                assert!(body.contains(&expected), "missing line: {expected}");
+                assert!(body.contains(&expected));
             }
         }
     }
-
     #[test]
     fn negative_or_nan_durations_are_ignored() {
         let m = HttpHandlerMetrics::new();
@@ -531,14 +508,12 @@ mod tests {
         m.record_duration(HttpTransport::Http, f64::INFINITY);
         assert_eq!(m.duration_sample_count(HttpTransport::Http), 0);
     }
-
     #[test]
     fn queue_wait_histogram_is_distinct_from_handler_duration() {
         let metrics = HttpHandlerMetrics::new();
         metrics.record_queue_wait(HttpTransport::Http, 0.04);
         assert_eq!(metrics.queue_wait_sample_count(HttpTransport::Http), 1);
         assert_eq!(metrics.duration_sample_count(HttpTransport::Http), 0);
-
         let limiter = HttpConnectionLimiter::new(4);
         let execution = ExecutionAdmission::new(1, 3);
         let mut body = String::new();

@@ -13,7 +13,6 @@ import { typeGuides } from './type-guides.mjs'
 import { typeNames } from './type-names.mjs'
 import { functionGroups } from './functions.mjs'
 import { sections, collectionGroups, typeGroups, families, examples, exampleFor, graphActions } from './catalog.mjs'
-
 const repo = fileURLToPath(new URL('../../', import.meta.url))
 const docs = resolve(repo, 'docs')
 const output = resolve(process.argv[2] ?? resolve(repo, 'dist/docs'))
@@ -69,13 +68,10 @@ for (const [family, slugs] of Object.entries(families)) {
     pages.push({ path, section: family === 'types' ? 'types' : 'engine', title, summary: family === 'types' ? typeGuides[slug].task : title + ' reference for RedDB.', family, slug, body })
   }
 }
-
 function headingId(text) {
   return text.toLowerCase().replace(/[^\p{L}\p{N} -]/gu, '').trim().replace(/\s+/g, '-')
 }
-
 const typePages = new Map(pages.filter(page => page.family === 'types').map(page => [page.slug, page]))
-
 function typeIndex(href) {
   const groups = Object.entries(typeGroups).map(([label, slugs]) => {
     const rows = slugs.map(slug => {
@@ -91,7 +87,6 @@ function typeIndex(href) {
   })
   return '<div class="type-index">' + groups.join('') + '</div>'
 }
-
 function typeNameTable(href) {
   const links = new Map([...typePages.values()].flatMap(({ path, body }) =>
     [...body.matchAll(/^## ([A-Z]\w*)\r?$/gm)].map(([, name]) => [name, href(path) + '#' + headingId(name)])))
@@ -102,7 +97,6 @@ function typeNameTable(href) {
   return '<div class="table-scroll"><table><thead><tr><th scope="col">If you write</th><th scope="col">RedDB uses</th></tr></thead><tbody>'
     + rows.join('') + '</tbody></table></div>'
 }
-
 function functionReference() {
   return functionGroups.map(({ id, title, intro, run, sql, functions }) => {
     const rows = functions.map(([call, text, result, names = []]) => '<tr><td><code>' + escape(call) + '</code>'
@@ -114,13 +108,11 @@ function functionReference() {
       + rows.join('') + '</tbody></table></div>'
   }).join('')
 }
-
 const routeById = new Map(pages.map(page => [page.file ?? page.path, page.path]))
 function pagePath(id) {
   if (!routeById.has(id)) throw new Error('Unknown documentation page: ' + id)
   return routeById.get(id)
 }
-
 function example(id, [name, sql, trips] = examples[id]) {
   const action = Object.hasOwn(graphActions, id) ? ` data-graph="${graphActions[id]}"` : ''
   const native = id === 'coordinates' ? 'Load airport map' : id === 'fareHistory' ? 'Load daily quotes' : ''
@@ -130,7 +122,6 @@ function example(id, [name, sql, trips] = examples[id]) {
   return `<figure class="example" data-example="${id}"${action}><figcaption><span>${escape(name)}</span><small>SQL</small></figcaption><pre><code class="language-sql">${escape(sql)}</code></pre><div class="example-actions">${id === 'distance' ? '' : '<span>RedDB · WebAssembly</span>'}${native ? '<button class="' + controls.button + '" data-native-load disabled>' + native + '</button>' : ''}${buttons}</div></figure>`
     + (native ? `<div data-native-values="${id}"></div>` : '')
 }
-
 const footerNotices = `<button type="button" data-cookie-settings hidden>Cookie settings</button>
   <small class="recaptcha-disclosure">This site is protected by reCAPTCHA and the Google
     <a href="https://policies.google.com/privacy">Privacy Policy</a> and
@@ -141,7 +132,6 @@ const docsearch = [process.env.DOCSEARCH_APP_ID, process.env.DOCSEARCH_SEARCH_KE
 if (docsearch.some(Boolean) && !docsearch.every(Boolean)) throw new Error('Set DOCSEARCH_APP_ID, DOCSEARCH_SEARCH_KEY and DOCSEARCH_INDEX together.')
 const searchConfig = docsearch.every(Boolean)
   ? `data-app-id="${escape(docsearch[0])}" data-search-key="${escape(docsearch[1])}" data-index="${escape(docsearch[2])}"` : hybrid ? 'data-hybrid' : ''
-
 const hero = await renderDocsHero({ getStarted: './' + pagePath('getting-started') + '/', signup })
 const { editorial, sidebarHeading, controls } = hero
 const attributes = frame => Object.entries(frame).map(([name, value]) => `${name}="${escape(value)}"`).join(' ')
@@ -149,7 +139,6 @@ const railFrame = attributes(hero.railFrame)
 const panelFrame = attributes(hero.panelFrame)
 const navGroup = (title, links) => '<div class="nav-group"><h3 class="' + sidebarHeading + '">' + escape(title) + '</h3>' + links + '</div>'
 const alertTones = { NOTE: 'neutral', TIP: 'success', IMPORTANT: 'info', WARNING: 'warning', CAUTION: 'danger' }
-
 for (const page of pages) {
   const sectionPath = page.path.split('/')[0]
   const section = sections.find(item => item.id === page.section)
@@ -302,7 +291,6 @@ for (const page of pages) {
   const fullText = ['types', 'algorithms', 'guide', 'reference'].includes(sectionPath) || ['engine', 'deployment'].includes(page.file)
   searchPages.push({ path: page.path, title: escape(page.title), article, fullText })
 }
-
 for (const page of pages.filter(page => page.path.startsWith('guide/') && !page.path.startsWith('guide/collection-models/'))) {
   const oldPath = page.file === 'getting-started' ? 'getting-started' : page.path.replace('guide/', 'getting-started/')
   const aliases = page.file === 'getting-started' ? [oldPath, 'guide'] : [oldPath]
@@ -318,7 +306,6 @@ for (const page of pages.filter(page => page.path.startsWith('guide/') && !page.
 <body><a href="${to}">${escape(page.title)}</a></body></html>`)
   }
 }
-
 const locations = pages.map(page => `  <url><loc>${escape(canonical(page))}</loc></url>`)
 await writeFile(resolve(output, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
@@ -330,7 +317,6 @@ Allow: /
 
 Sitemap: ${docsOrigin}sitemap.xml
 `)
-
 await writeSearchIndex(searchPages.filter(page => page.fullText), output)
 if (hybrid) await buildHybridSearch(searchPages, output)
 await cp(resolve(docs, 'site'), output, { recursive: true })

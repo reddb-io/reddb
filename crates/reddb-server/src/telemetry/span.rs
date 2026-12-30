@@ -28,7 +28,6 @@ impl ConnectionLog {
     pub(crate) fn enter(log: Option<Arc<Self>>) -> ConnectionLogGuard {
         ConnectionLogGuard(CONNECTION_LOG.with(|current| current.replace(log)))
     }
-
     fn span(&self) -> Span {
         let (conn_id, tenant) = (current_connection_id(), current_tenant());
         let mut kept = self.kept.lock();
@@ -92,11 +91,9 @@ mod tests {
     use crate::runtime::execution_context as context;
     use crate::RedDBRuntime;
     use std::collections::HashMap;
-
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id};
     use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
-
     #[derive(Default)]
     struct Log {
         names: HashMap<u64, String>,
@@ -105,10 +102,8 @@ mod tests {
     }
     #[derive(Clone, Default)]
     struct Seen(Arc<Mutex<Log>>);
-
     #[derive(Default)]
     struct Fields(HashMap<&'static str, String>);
-
     impl Visit for Fields {
         fn record_str(&mut self, field: &Field, value: &str) {
             self.0.insert(field.name(), value.to_string());
@@ -117,7 +112,6 @@ mod tests {
             self.0.insert(field.name(), format!("{value:?}"));
         }
     }
-
     impl<S: tracing::Subscriber> Layer<S> for Seen {
         fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id, _: Context<'_, S>) {
             if attributes.metadata().name() != "query" {
@@ -137,7 +131,6 @@ mod tests {
             }
         }
     }
-
     impl Seen {
         fn take(&self) -> (Vec<String>, usize) {
             let mut log = self.0.lock();
@@ -147,9 +140,8 @@ mod tests {
             )
         }
     }
-
     fn logged(test: impl FnOnce(&RedDBRuntime, &Seen)) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let seen = Seen::default();
         let subscriber = tracing_subscriber::registry().with(seen.clone());
         tracing::subscriber::with_default(subscriber, || {
@@ -161,13 +153,11 @@ mod tests {
             context::clear_current_connection_id();
         });
     }
-
     fn run(runtime: &RedDBRuntime, statements: &[&str]) {
         for sql in statements {
             runtime.execute_query(sql).expect(sql);
         }
     }
-
     #[test]
     fn a_local_tenant_counts_until_the_end_of_its_transaction() {
         logged(|runtime, seen| {
@@ -182,7 +172,6 @@ mod tests {
             assert_eq!(seen.take().0, ["7/a"]);
         });
     }
-
     #[test]
     fn another_tenant_and_role_count_for_their_statement_only() {
         logged(|runtime, seen| {
@@ -198,7 +187,6 @@ mod tests {
             assert_eq!(seen.take().0, ["7/a"]);
         });
     }
-
     #[test]
     fn another_login_or_connection_never_gets_the_span_of_the_last_one() {
         logged(|runtime, seen| {

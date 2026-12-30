@@ -216,14 +216,12 @@ fn evaluate_automatic_regional_failover_inner(
 ) -> RegionalFailoverVerdict {
     check_supervisor_quorum(supervisor_voters_by_region, removed_regions)?;
     validate_input_specs(current_spec, joint_new_spec)?;
-
     let target_spec = joint_new_spec.unwrap_or(current_spec);
     let required_data_regions = 1usize.saturating_add(target_spec.remote_write_regions_min);
     assert!(
         required_data_regions >= MIN_SURVIVING_STRICT_DATA_REGIONS,
         "invariant: strict cross-region durability requires >= 2 distinct data regions"
     );
-
     let cached_client = CachingFilteredProbeClient::new(
         current_spec,
         joint_new_spec,
@@ -240,7 +238,6 @@ fn evaluate_automatic_regional_failover_inner(
             &cached_client,
         );
     }
-
     let plan = plan_permitted_recovery(
         range_id,
         old_epoch,
@@ -252,7 +249,6 @@ fn evaluate_automatic_regional_failover_inner(
         removed_regions,
         &cached_client,
     )?;
-
     let target_eligible_ids: BTreeSet<&str> = target_spec
         .eligible_remote_replicas()
         .into_iter()
@@ -269,7 +265,6 @@ fn evaluate_automatic_regional_failover_inner(
         })
         .map(|p| p.region.clone())
         .collect();
-
     assert!(
         !surviving_data_regions.is_empty(),
         "invariant: recovery successor belongs to a surviving FullDurable data region"
@@ -283,7 +278,6 @@ fn evaluate_automatic_regional_failover_inner(
         old_epoch + 1,
         "invariant: bump epoch by 1"
     );
-
     if config.require_surviving_strict_post_loss_capacity
         && surviving_data_regions.len() < required_data_regions
     {
@@ -295,7 +289,6 @@ fn evaluate_automatic_regional_failover_inner(
             sealed_read_only_plan: Some(plan),
         });
     }
-
     Ok(RegionalFailoverDecision::PromoteAndResumeStrict {
         plan,
         new_spec_regions: surviving_data_regions,
@@ -359,11 +352,9 @@ impl RegionalFailoverController {
                 .require_surviving_strict_post_loss_capacity,
         }
     }
-
     pub fn enabled_for_qualification() -> Self {
         Self::from_config(RegionalFailoverConfig::enabled_for_qualification())
     }
-
     pub fn config(&self) -> RegionalFailoverConfig {
         RegionalFailoverConfig {
             automatic_regional_failover_enabled: self.automatic_regional_failover_enabled,
@@ -372,11 +363,9 @@ impl RegionalFailoverController {
                 .require_surviving_strict_post_loss_capacity,
         }
     }
-
     pub fn should_allow_auto_failback(&self, policy_is_regional: bool) -> bool {
         should_allow_auto_failback(policy_is_regional)
     }
-
     pub fn plan_returning_owner_rejoin(
         &self,
         policy_is_regional: bool,
@@ -399,7 +388,6 @@ impl RegionalFailoverController {
         }
         Ok(plan)
     }
-
     pub fn evaluate_and_plan_promotion(
         &self,
         range_id: u64,
@@ -520,7 +508,6 @@ fn resolve_required_sibling_donor(
         .iter()
         .find(|probe| probe.node_id == candidate)
         .expect("invariant: selected promotion candidate must appear in probed evidence");
-
     if let Some(directive) = &plan.tail_copy_needed {
         if directive.from_node_id != candidate {
             assert_eq!(
@@ -530,7 +517,6 @@ fn resolve_required_sibling_donor(
             return Some((directive.from_node_id.clone(), directive.through_lsn));
         }
     }
-
     let leading_sibling = plan
         .evidence
         .probed_nodes
@@ -551,7 +537,6 @@ fn resolve_required_sibling_donor(
     if let Some(donor) = leading_sibling {
         return Some((donor.node_id.clone(), donor.durable_lsn));
     }
-
     assert_eq!(
         (candidate_probe.term, candidate_probe.durable_lsn),
         (plan.epoch_seal.sealed_term, plan.epoch_seal.sealed_lsn),
@@ -580,7 +565,6 @@ pub fn build_post_failover_spec(
             excluded_ineligible_count: 1,
         });
     }
-
     let mut local_replicas = Vec::new();
     let mut remote_replicas = Vec::new();
     for replica in surviving_replicas {
@@ -600,7 +584,6 @@ pub fn build_post_failover_spec(
     let local_write_quorum = previous_spec
         .local_write_quorum
         .clamp(1, 1usize.saturating_add(eligible_local));
-
     let mut spec = StrictQuorumSpec {
         owner_id: promoted.node_id.clone(),
         owner_region: promoted.region.clone(),
@@ -764,7 +747,6 @@ pub fn evaluate_returning_owner_rejoin(
             local_lsn: returning.local_lsn,
         });
     }
-
     let sync_action = select_returning_sync_action(returning, active);
     let authority_action = if config.allow_auto_failback_on_return {
         ReturnAuthorityAction::EligibleForExplicitFailbackAfterVerification
@@ -782,7 +764,6 @@ pub fn evaluate_returning_owner_rejoin(
         counts_toward_strict_quorum_immediately: false,
         authority_action,
     };
-
     assert!(plan.stale_epoch_fenced, "invariant: returning owner fenced");
     assert!(
         plan.adopted_epoch > plan.fenced_old_epoch,
@@ -882,7 +863,6 @@ fn check_supervisor_quorum(
     let mut total_voters = 0usize;
     let mut surviving_voters = 0usize;
     let mut surviving_non_witness = 0usize;
-
     for (region, voters) in supervisor_voters_by_region {
         if region.trim().is_empty() {
             return Err(FailoverBlocked::InvalidSupervisorVoters {
@@ -910,7 +890,6 @@ fn check_supervisor_quorum(
             }
         }
     }
-
     let required_quorum = if total_voters == 0 {
         1
     } else {
@@ -925,7 +904,6 @@ fn check_supervisor_quorum(
         );
         req
     };
-
     if total_voters == 0 || surviving_voters < required_quorum || surviving_non_witness == 0 {
         return Err(FailoverBlocked::NoSupervisorQuorum {
             total_voters,
@@ -1039,7 +1017,6 @@ fn plan_permitted_recovery(
         )
         .map_err(FailoverBlocked::RecoveryRejected);
     }
-
     let initial = plan_manual_strict_recovery(
         range_id,
         old_epoch,
@@ -1049,7 +1026,6 @@ fn plan_permitted_recovery(
         cached_client,
     )
     .map_err(FailoverBlocked::RecoveryRejected)?;
-
     let initial_succ = initial
         .evidence
         .probed_nodes
@@ -1061,7 +1037,6 @@ fn plan_permitted_recovery(
     {
         return Ok(initial);
     }
-
     let eligible_ids: BTreeSet<&str> = target_spec
         .eligible_remote_replicas()
         .into_iter()
@@ -1076,7 +1051,6 @@ fn plan_permitted_recovery(
         })
         .collect();
     let surviving_candidate_regions = candidates.iter().map(|p| p.region.clone()).collect();
-
     let Some(best) = candidates
         .into_iter()
         .filter(|p| permitted_owner_regions.contains(&p.region))
@@ -1093,7 +1067,6 @@ fn plan_permitted_recovery(
             surviving_candidate_regions,
         });
     };
-
     plan_manual_strict_recovery(
         range_id,
         old_epoch,
@@ -1175,28 +1148,23 @@ mod controller_tests {
     use super::super::manual_recovery::TailCopyDirective;
     use super::super::strict_durability::ReplicaDurabilityClass;
     use super::*;
-
     struct StaticProbeClient {
         probes: BTreeMap<String, Result<ReplicaCursorProbe, String>>,
     }
-
     impl StaticProbeClient {
         fn new() -> Self {
             Self {
                 probes: BTreeMap::new(),
             }
         }
-
         fn insert_ok(&mut self, probe: ReplicaCursorProbe) {
             self.probes.insert(probe.node_id.clone(), Ok(probe));
         }
-
         fn insert_err(&mut self, node_id: &str, reason: &str) {
             self.probes
                 .insert(node_id.to_owned(), Err(reason.to_owned()));
         }
     }
-
     impl RecoveryProbeClient for StaticProbeClient {
         fn probe_replica(
             &self,
@@ -1209,15 +1177,12 @@ mod controller_tests {
                 .unwrap_or_else(|| Err(format!("node {node_id} unreachable")))
         }
     }
-
     fn region_set(regions: &[&str]) -> BTreeSet<String> {
         regions.iter().copied().map(str::to_owned).collect()
     }
-
     fn lsn_hash(lsn: u64) -> [u8; 32] {
         *blake3::hash(&lsn.to_le_bytes()).as_bytes()
     }
-
     fn make_probe(
         node_id: &str,
         region: &str,
@@ -1239,7 +1204,6 @@ mod controller_tests {
             gap_free: true,
         }
     }
-
     fn three_region_rf3_fixture() -> (
         StrictQuorumSpec,
         BTreeMap<String, Vec<(String, bool)>>,
@@ -1268,17 +1232,14 @@ mod controller_tests {
         client.insert_ok(make_probe("c1", "region-c", full, 3, 7, 41));
         (spec, voters, client)
     }
-
     #[test]
     fn controller_opt_in_default_false_blocks_automatic_promotion() {
         let controller = RegionalFailoverController::default();
         assert!(!controller.automatic_regional_failover_enabled);
         assert!(controller.require_surviving_strict_post_loss_capacity);
-
         let (spec, voters, client) = three_region_rf3_fixture();
         let permitted = region_set(&["region-a", "region-b", "region-c"]);
         let removed = region_set(&["region-a"]);
-
         let blocked = controller
             .evaluate_and_plan_promotion(
                 10, 3, &spec, None, &permitted, None, &voters, &removed, &client,
@@ -1287,13 +1248,11 @@ mod controller_tests {
         assert_eq!(blocked, FailoverBlocked::AutoFailoverDisabled);
         assert!(!blocked.to_string().is_empty());
     }
-
     #[test]
     fn controller_two_region_plus_witness_halts_when_data_region_lost() {
         let controller = RegionalFailoverController::enabled_for_qualification();
         let full = ReplicaDurabilityClass::FullDurable;
         let witness = ReplicaDurabilityClass::Witness;
-
         let spec = StrictQuorumSpec {
             owner_id: "a1".to_owned(),
             owner_region: "region-a".to_owned(),
@@ -1312,7 +1271,6 @@ mod controller_tests {
             ("region-w".to_owned(), vec![("w1".to_owned(), true)]),
         ]);
         let permitted = region_set(&["region-a", "region-b"]);
-
         let mut client = StaticProbeClient::new();
         client.insert_ok(make_probe("b1", "region-b", full, 2, 4, 20));
         client.insert_ok(make_probe("w1", "region-w", witness, 2, 4, 20));
@@ -1328,7 +1286,7 @@ mod controller_tests {
                 &region_set(&["region-a"]),
                 &client,
             )
-            .expect("voting quorum exists so controller emits explicit Halt plan");
+            .expect("");
         assert_eq!(
             plan_a_lost.decision,
             FailoverDecision::Halt {
@@ -1354,7 +1312,7 @@ mod controller_tests {
                 &region_set(&["region-b"]),
                 &client,
             )
-            .expect("voting quorum exists so controller emits explicit Halt plan");
+            .expect("");
         assert_eq!(
             plan_b_lost.decision,
             FailoverDecision::Halt {
@@ -1369,7 +1327,6 @@ mod controller_tests {
             region_set(&["region-a"])
         );
     }
-
     #[test]
     fn controller_three_region_primary_lost_b42_c41_plans_sibling_tail_fetch_and_preserves_lsn42() {
         let controller = RegionalFailoverController::enabled_for_qualification();
@@ -1388,7 +1345,7 @@ mod controller_tests {
                 &removed,
                 &client,
             )
-            .expect("3-region RF=3 with B=42, C=41 plans promotion with sibling tail-fetch");
+            .expect("");
         assert_eq!(
             plan_c.decision,
             FailoverDecision::Promote {
@@ -1402,10 +1359,7 @@ mod controller_tests {
             plan_c.surviving_data_regions,
             region_set(&["region-b", "region-c"])
         );
-        let recovery = plan_c
-            .recovery_plan
-            .as_ref()
-            .expect("promotion plan carries recovery proof");
+        let recovery = plan_c.recovery_plan.as_ref().expect("");
         assert_eq!(recovery.epoch_seal.sealed_lsn, 42);
         assert_eq!(
             recovery.tail_copy_needed,
@@ -1428,7 +1382,7 @@ mod controller_tests {
                 &removed,
                 &client,
             )
-            .expect("policy-pinned C promotion flags B -> C tail-fetch");
+            .expect("");
         assert_eq!(
             plan_c_policy.decision,
             FailoverDecision::Promote {
@@ -1450,7 +1404,7 @@ mod controller_tests {
                 &removed,
                 &client,
             )
-            .expect("auto selection promotes leading sibling B=42 directly");
+            .expect("");
         assert_eq!(
             plan_b.decision,
             FailoverDecision::Promote {
@@ -1483,7 +1437,6 @@ mod controller_tests {
             })
         );
     }
-
     #[test]
     fn controller_dead_region_returning_online_forbids_auto_failback() {
         let controller = RegionalFailoverController::enabled_for_qualification();
@@ -1491,7 +1444,6 @@ mod controller_tests {
         assert!(!controller.should_allow_auto_failback(true));
         assert!(should_allow_auto_failback(false));
         assert!(controller.should_allow_auto_failback(false));
-
         let returning_a = ReturningOwnerState {
             node_id: "a1".to_owned(),
             region: "region-a".to_owned(),
@@ -1508,10 +1460,9 @@ mod controller_tests {
             current_lsn: 45,
             tail_hash_blake3: lsn_hash(45),
         };
-
         let rejoin = controller
             .plan_returning_owner_rejoin(true, &returning_a, &active_b)
-            .expect("dead region A returning online plans fenced mirror rejoin");
+            .expect("");
         assert!(rejoin.stale_epoch_fenced);
         assert_eq!(rejoin.fenced_old_epoch, 3);
         assert_eq!(rejoin.adopted_epoch, 4);

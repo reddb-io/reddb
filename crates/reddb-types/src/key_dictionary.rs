@@ -44,15 +44,12 @@ impl KeyDictionary {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn len(&self) -> usize {
         self.names.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.names.is_empty()
     }
-
     pub fn intern(&mut self, name: &str) -> u32 {
         if let Some(&id) = self.ids.get(name) {
             return id;
@@ -62,15 +59,12 @@ impl KeyDictionary {
         self.ids.insert(name.to_string(), id);
         id
     }
-
     pub fn id_of(&self, name: &str) -> Option<u32> {
         self.ids.get(name).copied()
     }
-
     pub fn name_of(&self, id: u32) -> Option<&str> {
         self.names.get(id as usize).map(String::as_str)
     }
-
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(MAGIC);
         out.push(VERSION);
@@ -81,22 +75,16 @@ impl KeyDictionary {
             out.extend_from_slice(bytes);
         }
     }
-
     pub fn decode(data: &[u8]) -> Result<Self, KeyDictError> {
-        if data.len() < 5 {
-            return Err(KeyDictError::TruncatedData);
-        }
-        if &data[0..4] != MAGIC.as_slice() {
-            return Err(KeyDictError::BadMagic);
-        }
-        if data[4] != VERSION {
-            return Err(KeyDictError::UnsupportedVersion(data[4]));
-        }
-
+        crate::bail_if!(data.len() < 5, KeyDictError::TruncatedData);
+        crate::bail_if!(&data[0..4] != MAGIC.as_slice(), KeyDictError::BadMagic);
+        crate::bail_if!(
+            data[4] != VERSION,
+            KeyDictError::UnsupportedVersion(data[4])
+        );
         let mut cursor = 5;
         let (count, n) = read_varint(&data[cursor..])?;
         cursor += n;
-
         let mut dict = KeyDictionary::new();
         for _ in 0..count {
             let (len, n) = read_varint(&data[cursor..])?;
@@ -104,15 +92,12 @@ impl KeyDictionary {
             let end = cursor
                 .checked_add(len as usize)
                 .ok_or(KeyDictError::TruncatedData)?;
-            if end > data.len() {
-                return Err(KeyDictError::TruncatedData);
-            }
+            crate::bail_if!(end > data.len(), KeyDictError::TruncatedData);
             let name =
                 std::str::from_utf8(&data[cursor..end]).map_err(|_| KeyDictError::InvalidName)?;
             dict.intern(name);
             cursor = end;
         }
-
         Ok(dict)
     }
 }
@@ -120,7 +105,6 @@ impl KeyDictionary {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn empty_dictionary() {
         let dict = KeyDictionary::new();
@@ -129,7 +113,6 @@ mod tests {
         assert_eq!(dict.id_of("anything"), None);
         assert_eq!(dict.name_of(0), None);
     }
-
     #[test]
     fn intern_assigns_dense_ids_in_order() {
         let mut dict = KeyDictionary::new();
@@ -138,7 +121,6 @@ mod tests {
         assert_eq!(dict.intern("active"), 2);
         assert_eq!(dict.len(), 3);
     }
-
     #[test]
     fn intern_is_idempotent_and_append_only() {
         let mut dict = KeyDictionary::new();
@@ -148,7 +130,6 @@ mod tests {
         assert_eq!(first, again);
         assert_eq!(dict.len(), 2);
     }
-
     #[test]
     fn id_of_does_not_mutate() {
         let mut dict = KeyDictionary::new();
@@ -157,7 +138,6 @@ mod tests {
         assert_eq!(dict.id_of("b"), None);
         assert_eq!(dict.len(), 1);
     }
-
     #[test]
     fn name_of_round_trips_ids() {
         let mut dict = KeyDictionary::new();
@@ -167,7 +147,6 @@ mod tests {
         assert_eq!(dict.name_of(1), Some("second"));
         assert_eq!(dict.name_of(2), None);
     }
-
     #[test]
     fn encode_decode_round_trip() {
         let mut dict = KeyDictionary::new();
@@ -176,21 +155,19 @@ mod tests {
         }
         let mut buf = Vec::new();
         dict.encode(&mut buf);
-        let restored = KeyDictionary::decode(&buf).expect("decode");
+        let restored = KeyDictionary::decode(&buf).expect("");
         assert_eq!(restored, dict);
         assert_eq!(restored.id_of("país"), Some(3));
         assert_eq!(restored.name_of(4), Some("🔑"));
     }
-
     #[test]
     fn empty_dictionary_round_trips() {
         let dict = KeyDictionary::new();
         let mut buf = Vec::new();
         dict.encode(&mut buf);
-        let restored = KeyDictionary::decode(&buf).expect("decode");
+        let restored = KeyDictionary::decode(&buf).expect("");
         assert!(restored.is_empty());
     }
-
     #[test]
     fn decode_rejects_bad_magic_and_version() {
         let mut buf = Vec::new();
@@ -205,7 +182,6 @@ mod tests {
             Err(KeyDictError::UnsupportedVersion(0x99))
         );
     }
-
     #[test]
     fn decode_rejects_truncated() {
         assert_eq!(KeyDictionary::decode(&[]), Err(KeyDictError::TruncatedData));

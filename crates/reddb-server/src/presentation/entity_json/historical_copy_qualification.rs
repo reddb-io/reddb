@@ -21,7 +21,6 @@ impl PhaseResources {
             std::fs::read_to_string("/proc/self/io").ok().as_deref(),
         )
     }
-
     fn parse(cpu: Option<&str>, io: Option<&str>) -> Self {
         Self {
             cpu_usage_us: cpu.and_then(|text| resource_counter(text, "usage_usec")),
@@ -31,7 +30,6 @@ impl PhaseResources {
             write_bytes: io.and_then(|text| resource_counter(text, "write_bytes")),
         }
     }
-
     fn delta(&self, after: &Self) -> JsonValue {
         let difference = |before: Option<u64>, after: Option<u64>| {
             before
@@ -52,7 +50,6 @@ impl PhaseResources {
             "process_write_bytes": difference(self.write_bytes, after.write_bytes),
         })
     }
-
     fn report(&self, step: &str, pass: usize, name: &str) {
         let after = Self::capture();
         eprintln!("runtime qualification phase=resources step={step} pass={pass} name={name:?} counters={}",
@@ -87,8 +84,7 @@ fn historical_resource_observations_preserve_unknown_and_reset_counters() {
         Some("rchar: 300\nsyscr: 12\nread_bytes: 8192\nwrite_bytes: 4096\n"),
     );
     assert_eq!(
-        crate::json::from_str::<JsonValue>(&before.delta(&after).to_string_compact())
-            .expect("resource JSON"),
+        crate::json::from_str::<JsonValue>(&before.delta(&after).to_string_compact()).expect(""),
         crate::json::from_str::<JsonValue>(
             r#"{
             "cgroup_cpu_usage_us": 60,
@@ -98,7 +94,7 @@ fn historical_resource_observations_preserve_unknown_and_reset_counters() {
             "process_write_bytes": 4096
         }"#
         )
-        .expect("independent counters")
+        .expect("")
     );
     assert_eq!(after.delta(&before)["process_read_bytes"], JsonValue::Null);
     assert_eq!(
@@ -118,8 +114,8 @@ fn historical_resource_observations_preserve_unknown_and_reset_counters() {
         read_bytes: Some(0),
         ..Default::default()
     };
-    let parsed: JsonValue = crate::json::from_str(&zero.delta(&large).to_string_compact())
-        .expect("lossless u64 counter");
+    let parsed: JsonValue =
+        crate::json::from_str(&zero.delta(&large).to_string_compact()).expect("");
     assert_eq!(parsed["process_read_bytes"].as_u64(), Some(u64::MAX));
     for invalid in [
         "read_bytes: -1",
@@ -139,17 +135,16 @@ fn sql_projection(result: &crate::storage::query::unified::UnifiedResult) -> Jso
     let rows = JsonValue::Array(
         rendered["records"]
             .as_array()
-            .expect("rendered records")
+            .expect("")
             .iter()
             .map(|record| record["values"].clone())
             .collect(),
     );
-    crate::json::from_str(&rows.to_string_compact()).expect("rendered SQL values")
+    crate::json::from_str(&rows.to_string_compact()).expect("")
 }
 
 fn runtime_index_descriptors(runtime: &crate::runtime::RedDBRuntime) -> JsonValue {
     use crate::runtime::QualificationIndexMethodKind as IndexMethodKind;
-
     let mut indices = Vec::new();
     for collection in runtime.db().store().list_collections() {
         for index in runtime.index_store_ref().list_indices(&collection) {
@@ -182,15 +177,11 @@ fn historical_index_reference_preserves_unique_method_and_column_order() {
     let runtime = crate::runtime::RedDBRuntime::with_options(
         crate::api::RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
     )
-    .expect("index reference runtime");
-    runtime
-        .execute_query("CREATE TABLE reference_rows (account_id INTEGER, item TEXT)")
-        .expect("table");
-    runtime
-        .execute_query(
-            "CREATE UNIQUE INDEX reference_tuple ON reference_rows (item, account_id) USING BTREE",
-        )
-        .expect("composite unique index");
+    .expect("");
+    runtime.exec("CREATE TABLE reference_rows (account_id INTEGER, item TEXT)");
+    runtime.exec(
+        "CREATE UNIQUE INDEX reference_tuple ON reference_rows (item, account_id) USING BTREE",
+    );
     assert_eq!(
         runtime_index_descriptors(&runtime),
         crate::json::from_str::<JsonValue>(
@@ -203,7 +194,7 @@ fn historical_index_reference_preserves_unique_method_and_column_order() {
             "resolution": 0
         }]"#
         )
-        .expect("independent descriptor JSON")
+        .expect("")
     );
 }
 
@@ -212,13 +203,10 @@ fn historical_sql_reference_matches_projected_http_values() {
     let runtime = crate::runtime::RedDBRuntime::with_options(
         crate::api::RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
     )
-    .expect("reference-format runtime");
-    let result = runtime
-        .execute_query("SELECT 178120 AS n, 'reference' AS id, NULL AS optional")
-        .expect("reference projection");
+    .expect("");
+    let result = runtime.exec("SELECT 178120 AS n, 'reference' AS id, NULL AS optional");
     let expected: JsonValue =
-        crate::json::from_str(r#"[{"n":178120,"id":"reference","optional":null}]"#)
-            .expect("independent flat SQL reference");
+        crate::json::from_str(r#"[{"n":178120,"id":"reference","optional":null}]"#).expect("");
     assert_eq!(sql_projection(&result.result), expected);
 }
 
@@ -228,41 +216,29 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
     use crate::api::RedDBOptions;
     use crate::runtime::RedDBRuntime;
     use crate::storage::profile::StorageDeployPreset;
-
-    let root = std::env::var_os("REDDB_QUALIFICATION_COPY_DIR").expect("owned copy directory");
-    let root = std::fs::canonicalize(root).expect("existing copy");
-    let marker = std::fs::read_to_string(root.join(".reddb-owned-qualification-copy"))
-        .expect("explicit ownership marker before opening mutable native files");
+    let root = std::env::var_os("REDDB_QUALIFICATION_COPY_DIR").expect("");
+    let root = std::fs::canonicalize(root).expect("");
+    let marker = std::fs::read_to_string(root.join(".reddb-owned-qualification-copy")).expect("");
     assert_eq!(marker.trim(), "disk-residency-historical-qualification-v1");
     let path = root.join("reddb.rdb");
-    assert!(path.is_file(), "never create an empty substitute database");
-    let reference = std::env::var_os("REDDB_QUALIFICATION_SQL_REFERENCE")
-        .expect("independent SQL reference path");
-    let reference = std::fs::read_to_string(reference).expect("SQL reference");
-    let reference: JsonValue = crate::json::from_str(&reference).expect("reference JSON");
-    let cases = reference.as_array().expect("SQL cases");
-    assert_eq!(cases.len(), 10, "complete Platform diagnostic workload");
-    let index_reference = std::env::var_os("REDDB_QUALIFICATION_INDEX_REFERENCE")
-        .expect("independent index descriptor reference path");
-    let index_reference = std::fs::read_to_string(index_reference).expect("index reference");
-    let index_reference: JsonValue =
-        crate::json::from_str(&index_reference).expect("index reference JSON");
-    assert!(
-        !index_reference["indices"]
-            .as_array()
-            .expect("expected index descriptors")
-            .is_empty(),
-        "a zero-index substitute cannot qualify the real historical database"
-    );
+    assert!(path.is_file());
+    let reference = std::env::var_os("REDDB_QUALIFICATION_SQL_REFERENCE").expect("");
+    let reference = std::fs::read_to_string(reference).expect("");
+    let reference: JsonValue = crate::json::from_str(&reference).expect("");
+    let cases = reference.as_array().expect("");
+    assert_eq!(cases.len(), 10);
+    let index_reference = std::env::var_os("REDDB_QUALIFICATION_INDEX_REFERENCE").expect("");
+    let index_reference = std::fs::read_to_string(index_reference).expect("");
+    let index_reference: JsonValue = crate::json::from_str(&index_reference).expect("");
+    assert!(!index_reference["indices"].as_array().expect("").is_empty());
     let eager_control = match std::env::var("REDDB_QUALIFICATION_RESIDENCY_MODE").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("bounded") => false,
         Ok("eager-control") => true,
-        _ => panic!("explicit bounded or eager-control qualification mode required"),
+        _ => panic!(),
     };
     let memory_budget = if eager_control {
-        let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
-            .expect("eager control requires an external cgroup limit");
-        assert_eq!(limit.trim(), "5368709120", "eager control requires 5 GiB");
+        let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max").expect("");
+        assert_eq!(limit.trim(), "5368709120");
         3584 * 1024 * 1024
     } else {
         768 * 1024 * 1024
@@ -273,7 +249,7 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
     let options = RedDBOptions::persistent(path)
         .with_memory_budget(memory_budget)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-        .expect("profile");
+        .expect("");
     for pass in 1..=2 {
         let resources = PhaseResources::capture();
         let started = Instant::now();
@@ -284,7 +260,7 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
                 RedDBRuntime::with_options(options.clone())
             })
         }
-        .expect("complete runtime opens the historical copy");
+        .expect("");
         assert_eq!(
             runtime
                 .db()
@@ -292,8 +268,7 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
                 .config()
                 .resident_memory_bytes_max
                 .is_some(),
-            !eager_control,
-            "the eager control must not open an already migrated bounded base"
+            !eager_control
         );
         eprintln!(
             "runtime qualification phase=open pass={pass} open_ms={} resident_segment_bytes={}",
@@ -306,61 +281,40 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
             runtime.lifecycle().cold_start_phases().durations_ms(),
         );
         let store = runtime.db().store();
-        let source_collections = index_reference["sourceCollections"]
-            .as_array()
-            .expect("independent complete physical collection list");
-        assert!(
-            !source_collections.is_empty(),
-            "never qualify a partial substitute"
-        );
+        let source_collections = index_reference["sourceCollections"].as_array().expect("");
+        assert!(!source_collections.is_empty());
         for collection in source_collections {
-            let name = collection.as_str().expect("source collection name");
-            assert!(
-                store.get_collection(name).is_some(),
-                "source collection {name} survives"
-            );
+            let name = collection.as_str().expect("");
+            assert!(store.get_collection(name).is_some());
         }
-        for orphan in index_reference["orphanedDescriptors"]
-            .as_array()
-            .expect("explicitly audited orphan descriptor list")
-        {
-            let name = orphan["collection"]
-                .as_str()
-                .expect("absent original collection");
-            assert!(
-                store.get_collection(name).is_none(),
-                "orphan reference cannot hide a live collection {name}"
-            );
+        for orphan in index_reference["orphanedDescriptors"].as_array().expect("") {
+            let name = orphan["collection"].as_str().expect("");
+            assert!(store.get_collection(name).is_none());
         }
         let indices = runtime_index_descriptors(&runtime);
-        assert_eq!(
-            indices, index_reference["indices"],
-            "all declared index descriptors survive runtime construction, pass {pass}"
-        );
+        assert_eq!(indices, index_reference["indices"]);
         eprintln!(
             "runtime qualification phase=indices pass={pass} restored_indices={} index_memory_bytes={}",
-            indices.as_array().expect("restored indices").len(),
+            indices.as_array().expect("").len(),
             runtime.index_store_ref().memory_bytes(),
         );
         for case in cases {
             runtime.invalidate_result_cache();
             let resources = PhaseResources::capture();
             let started = Instant::now();
-            let result = runtime
-                .execute_query(case["sql"].as_str().expect("SQL"))
-                .expect("historical SQL succeeds");
+            let result = runtime.exec(case["sql"].as_str().expect(""));
             let actual = sql_projection(&result.result);
-            assert_eq!(actual, case["rows"], "pass {pass}, {}", case["name"]);
+            assert_eq!(actual, case["rows"]);
             eprintln!(
                 "runtime qualification phase=query pass={pass} name={} elapsed_ms={}",
                 case["name"],
                 started.elapsed().as_millis(),
             );
-            resources.report("query", pass, case["name"].as_str().expect("case name"));
+            resources.report("query", pass, case["name"].as_str().expect(""));
         }
         let resources = PhaseResources::capture();
         let started = Instant::now();
-        runtime.flush().expect("historical runtime checkpoint");
+        runtime.flush().expect("");
         eprintln!(
             "runtime qualification phase=checkpoint pass={pass} checkpoint_ms={} resident_segment_bytes={}",
             started.elapsed().as_millis(),
@@ -373,24 +327,19 @@ fn complete_runtime_historical_copy_preserves_sql_results() {
 
 fn fingerprint(store: &UnifiedStore, expected: &JsonValue) -> u64 {
     let capture = std::env::var_os("REDDB_QUALIFICATION_MISMATCH_CAPTURE");
-    let collections = expected["collections"]
-        .as_array()
-        .expect("reference collections");
+    let collections = expected["collections"].as_array().expect("");
     let mut actual_names = store.list_collections();
     actual_names.sort();
     let mut expected_names: Vec<_> = collections
         .iter()
-        .map(|item| item["name"].as_str().expect("collection name").to_string())
+        .map(|item| item["name"].as_str().expect("").to_string())
         .collect();
     expected_names.sort();
-    assert_eq!(
-        actual_names, expected_names,
-        "all physical collections survive"
-    );
+    assert_eq!(actual_names, expected_names);
     let mut total = 0;
     for (index, reference) in collections.iter().enumerate() {
-        let name = reference["name"].as_str().expect("collection");
-        let manager = store.get_collection(name).expect("physical manager");
+        let name = reference["name"].as_str().expect("");
+        let manager = store.get_collection(name).expect("");
         let mut count = 0u64;
         let mut sum = [0u8; 32];
         let mut xor = [0u8; 32];
@@ -418,9 +367,9 @@ fn fingerprint(store: &UnifiedStore, expected: &JsonValue) -> u64 {
                 count += 1;
                 true
             })
-            .expect("every physical read succeeds; no truncated prefix");
-        assert_eq!(count, reference["count"].as_u64().expect("count"), "{name}");
-        if hex::encode(sum) != reference["sha256Sum"].as_str().expect("sum") {
+            .expect("");
+        assert_eq!(count, reference["count"].as_u64().expect(""));
+        if hex::encode(sum) != reference["sha256Sum"].as_str().expect("") {
             if let Some(path) = &capture {
                 use std::io::Write;
                 let mut options = std::fs::OpenOptions::new();
@@ -432,44 +381,35 @@ fn fingerprint(store: &UnifiedStore, expected: &JsonValue) -> u64 {
                 }
                 options
                     .open(path)
-                    .expect("new private mismatch capture")
+                    .expect("")
                     .write_all(samples.as_bytes())
-                    .expect("bounded private mismatch capture");
+                    .expect("");
             }
         }
-        assert_eq!(
-            hex::encode(sum),
-            reference["sha256Sum"].as_str().expect("sum"),
-            "{name}"
-        );
-        assert_eq!(
-            hex::encode(xor),
-            reference["sha256Xor"].as_str().expect("xor"),
-            "{name}"
-        );
+        assert_eq!(hex::encode(sum), reference["sha256Sum"].as_str().expect(""));
+        assert_eq!(hex::encode(xor), reference["sha256Xor"].as_str().expect(""));
         total += count;
         println!(
             "qualification verified_collections={} verified_entities={total}",
             index + 1
         );
     }
-    assert_eq!(total, expected["rows"].as_u64().expect("reference total"));
+    assert_eq!(total, expected["rows"].as_u64().expect(""));
     total
 }
 
 #[test]
 #[ignore = "requires an owned historical copy, its independent native fingerprint and an external cgroup limit"]
 fn disk_resident_historical_copy_preserves_every_exported_entity() {
-    let root = std::env::var_os("REDDB_QUALIFICATION_COPY_DIR").expect("owned copy directory");
-    let root = std::fs::canonicalize(root).expect("existing copy");
-    let marker = std::fs::read_to_string(root.join(".reddb-owned-qualification-copy"))
-        .expect("explicit ownership marker is required before opening mutable native files");
+    let root = std::env::var_os("REDDB_QUALIFICATION_COPY_DIR").expect("");
+    let root = std::fs::canonicalize(root).expect("");
+    let marker = std::fs::read_to_string(root.join(".reddb-owned-qualification-copy")).expect("");
     assert_eq!(marker.trim(), "disk-residency-historical-qualification-v1");
     let path = root.join("reddb.rdb");
-    assert!(path.is_file(), "never create an empty substitute database");
-    let reference = std::env::var_os("REDDB_QUALIFICATION_REFERENCE").expect("reference path");
-    let reference = std::fs::read_to_string(reference).expect("independently exported reference");
-    let expected: JsonValue = crate::json::from_str(&reference).expect("reference JSON");
+    assert!(path.is_file());
+    let reference = std::env::var_os("REDDB_QUALIFICATION_REFERENCE").expect("");
+    let reference = std::fs::read_to_string(reference).expect("");
+    let expected: JsonValue = crate::json::from_str(&reference).expect("");
     assert_eq!(expected["complete"].as_bool(), Some(true));
     let config = UnifiedStoreConfig {
         page_cache_slots: Some(8192),
@@ -478,8 +418,7 @@ fn disk_resident_historical_copy_preserves_every_exported_entity() {
     };
     for phase in ["initial", "prepared"] {
         let started = Instant::now();
-        let store =
-            UnifiedStore::open_with_config(&path, config.clone()).expect("cold native open");
+        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
         println!(
             "qualification phase={phase} open_ms={}",
             started.elapsed().as_millis()
@@ -487,7 +426,7 @@ fn disk_resident_historical_copy_preserves_every_exported_entity() {
         let rows = fingerprint(&store, &expected);
         assert!(store.segment_memory_bytes() <= 256 * 1024 * 1024);
         let checkpoint = Instant::now();
-        store.persist().expect("durable generation publication");
+        store.persist().expect("");
         println!(
             "qualification phase={phase} verified_entities={rows} resident_segment_bytes={} checkpoint_ms={}",
             store.segment_memory_bytes(),

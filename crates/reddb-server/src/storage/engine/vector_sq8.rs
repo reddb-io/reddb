@@ -222,12 +222,10 @@ impl Sq8Builder {
             aborted: dim == 0 || max_bytes == 0,
         }
     }
-
     #[inline]
     pub fn is_aborted(&self) -> bool {
         self.aborted
     }
-
     pub fn push(&mut self, entity_id: EntityId, vector: &[f32]) {
         if self.aborted {
             return;
@@ -242,7 +240,6 @@ impl Sq8Builder {
             self.aborted = true;
             return;
         }
-
         let mut min_v = f32::INFINITY;
         let mut max_v = f32::NEG_INFINITY;
         for &x in vector {
@@ -262,7 +259,6 @@ impl Sq8Builder {
             self.aborted = true;
             return;
         }
-
         let span = max_v - min_v;
         let (scale, inv_scale) = if span > 0.0 && span.is_finite() {
             let s = span / 255.0;
@@ -270,7 +266,6 @@ impl Sq8Builder {
         } else {
             (0.0, 0.0)
         };
-
         let mut err_sq = 0.0f64;
         self.codes.reserve(self.dim);
         for &x in vector {
@@ -289,7 +284,6 @@ impl Sq8Builder {
             self.aborted = true;
             return;
         }
-
         self.meta.push(Sq8Meta {
             entity_id,
             min: min_v,
@@ -298,7 +292,6 @@ impl Sq8Builder {
             err_l2,
         });
     }
-
     pub fn finish(mut self, generation: VectorCollectionGeneration) -> Option<Sq8Index> {
         if self.aborted || self.meta.is_empty() {
             return None;
@@ -339,37 +332,30 @@ impl Sq8Index {
         }
         builder.finish(generation)
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.meta.len()
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.meta.is_empty()
     }
-
     #[inline]
     pub fn dim(&self) -> usize {
         self.dim
     }
-
     #[inline]
     pub fn payload_bytes(&self) -> usize {
         self.payload_bytes
     }
-
     fn worth_using(&self, changed: usize) -> bool {
         let few = (self.len() / 64).max(64);
         changed <= few || (changed <= few * 8 && self.replacing.swap(true, AtomicOrdering::AcqRel))
     }
-
     #[inline]
     pub fn generation(&self) -> &VectorCollectionGeneration {
         &self.generation
     }
-
     pub fn prepare<'q>(&self, query: &'q [f32], metric: DistanceMetric) -> Option<Sq8Query<'q>> {
         if query.len() != self.dim {
             return None;
@@ -396,7 +382,6 @@ impl Sq8Index {
             norm_sq,
         })
     }
-
     pub fn score_rows(
         &self,
         query: &Sq8Query<'_>,
@@ -426,7 +411,6 @@ impl Sq8Index {
             out.push(finalize_sq8_candidate(self.meta[row], raw_dot, query));
         }
     }
-
     pub fn nearest_after(
         &self,
         query: &Sq8Query<'_>,
@@ -468,7 +452,6 @@ fn finalize_sq8_candidate(meta: Sq8Meta, raw_dot: f32, query: &Sq8Query<'_>) -> 
     let fp_slack = (q_norm * v_norm + (meta.min.abs() as f64) * query.l1) * 1.5e-5 + 1.0e-5;
     let eps = q_norm * (meta.err_l2 as f64) + fp_slack;
     let upper_dot = approx_dot + eps;
-
     let (approx_distance, lower_bound) = match query.metric {
         DistanceMetric::InnerProduct => (-(approx_dot as f32), -(upper_dot as f32)),
         DistanceMetric::Cosine => {
@@ -487,7 +470,6 @@ fn finalize_sq8_candidate(meta: Sq8Meta, raw_dot: f32, query: &Sq8Query<'_>) -> 
             (approx_l2 as f32, lower_l2 as f32)
         }
     };
-
     Sq8Candidate {
         entity_id: meta.entity_id,
         approx_distance,
@@ -577,40 +559,33 @@ unsafe fn hsum256_ps(v: std::arch::x86_64::__m256) -> f32 {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn sq8_dot_tile4_avx2_fma(query: &[f32], codes: [&[u8]; 4]) -> [f32; 4] {
     use std::arch::x86_64::*;
-
     let len = query.len();
     let chunks = len / 8;
     let mut acc0 = _mm256_setzero_ps();
     let mut acc1 = _mm256_setzero_ps();
     let mut acc2 = _mm256_setzero_ps();
     let mut acc3 = _mm256_setzero_ps();
-
     let qp = query.as_ptr();
     let p0 = codes[0].as_ptr();
     let p1 = codes[1].as_ptr();
     let p2 = codes[2].as_ptr();
     let p3 = codes[3].as_ptr();
-
     for i in 0..chunks {
         let idx = i * 8;
         let vq = _mm256_loadu_ps(qp.add(idx));
-
         let b0 = _mm_loadl_epi64(p0.add(idx) as *const __m128i);
         let b1 = _mm_loadl_epi64(p1.add(idx) as *const __m128i);
         let b2 = _mm_loadl_epi64(p2.add(idx) as *const __m128i);
         let b3 = _mm_loadl_epi64(p3.add(idx) as *const __m128i);
-
         let f0 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b0));
         let f1 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b1));
         let f2 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b2));
         let f3 = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b3));
-
         acc0 = _mm256_fmadd_ps(vq, f0, acc0);
         acc1 = _mm256_fmadd_ps(vq, f1, acc1);
         acc2 = _mm256_fmadd_ps(vq, f2, acc2);
         acc3 = _mm256_fmadd_ps(vq, f3, acc3);
     }
-
     let mut out = [
         hsum256_ps(acc0),
         hsum256_ps(acc1),
@@ -631,7 +606,6 @@ unsafe fn sq8_dot_tile4_avx2_fma(query: &[f32], codes: [&[u8]; 4]) -> [f32; 4] {
 #[target_feature(enable = "avx2,fma")]
 unsafe fn sq8_dot_one_avx2_fma(query: &[f32], codes: &[u8]) -> f32 {
     use std::arch::x86_64::*;
-
     let len = query.len();
     let chunks = len / 8;
     let mut acc = _mm256_setzero_ps();
@@ -654,30 +628,25 @@ unsafe fn sq8_dot_one_avx2_fma(query: &[f32], codes: &[u8]) -> f32 {
 #[cfg(target_arch = "aarch64")]
 unsafe fn sq8_dot_tile4_neon(query: &[f32], codes: [&[u8]; 4]) -> [f32; 4] {
     use std::arch::aarch64::*;
-
     let len = query.len();
     let chunks = len / 8;
     let mut acc0 = vdupq_n_f32(0.0);
     let mut acc1 = vdupq_n_f32(0.0);
     let mut acc2 = vdupq_n_f32(0.0);
     let mut acc3 = vdupq_n_f32(0.0);
-
     let qp = query.as_ptr();
     let p0 = codes[0].as_ptr();
     let p1 = codes[1].as_ptr();
     let p2 = codes[2].as_ptr();
     let p3 = codes[3].as_ptr();
-
     for i in 0..chunks {
         let idx = i * 8;
         let vq_lo = vld1q_f32(qp.add(idx));
         let vq_hi = vld1q_f32(qp.add(idx + 4));
-
         let u0 = vmovl_u8(vld1_u8(p0.add(idx)));
         let u1 = vmovl_u8(vld1_u8(p1.add(idx)));
         let u2 = vmovl_u8(vld1_u8(p2.add(idx)));
         let u3 = vmovl_u8(vld1_u8(p3.add(idx)));
-
         acc0 = vfmaq_f32(acc0, vq_lo, vcvtq_f32_u32(vmovl_u16(vget_low_u16(u0))));
         acc0 = vfmaq_f32(acc0, vq_hi, vcvtq_f32_u32(vmovl_u16(vget_high_u16(u0))));
         acc1 = vfmaq_f32(acc1, vq_lo, vcvtq_f32_u32(vmovl_u16(vget_low_u16(u1))));
@@ -687,7 +656,6 @@ unsafe fn sq8_dot_tile4_neon(query: &[f32], codes: [&[u8]; 4]) -> [f32; 4] {
         acc3 = vfmaq_f32(acc3, vq_lo, vcvtq_f32_u32(vmovl_u16(vget_low_u16(u3))));
         acc3 = vfmaq_f32(acc3, vq_hi, vcvtq_f32_u32(vmovl_u16(vget_high_u16(u3))));
     }
-
     let mut out = [
         vaddvq_f32(acc0),
         vaddvq_f32(acc1),
@@ -707,7 +675,6 @@ unsafe fn sq8_dot_tile4_neon(query: &[f32], codes: [&[u8]; 4]) -> [f32; 4] {
 #[cfg(target_arch = "aarch64")]
 unsafe fn sq8_dot_one_neon(query: &[f32], codes: &[u8]) -> f32 {
     use std::arch::aarch64::*;
-
     let len = query.len();
     let chunks = len / 8;
     let mut acc = vdupq_n_f32(0.0);
@@ -781,22 +748,18 @@ impl VectorSq8Cache {
             vectors_count: AtomicU64::new(0),
         }
     }
-
     #[inline]
     pub fn bytes_in_use(&self) -> u64 {
         self.bytes_in_use.load(AtomicOrdering::Relaxed)
     }
-
     #[inline]
     pub fn entries_count(&self) -> u64 {
         self.entries_count.load(AtomicOrdering::Relaxed)
     }
-
     #[inline]
     pub fn vectors_count(&self) -> u64 {
         self.vectors_count.load(AtomicOrdering::Relaxed)
     }
-
     fn recompute_counters_locked(&self, inner: &VectorSq8CacheInner) {
         let mut bytes = 0u64;
         let mut vectors = 0u64;
@@ -809,7 +772,6 @@ impl VectorSq8Cache {
             .store(inner.entries.len() as u64, AtomicOrdering::Relaxed);
         self.vectors_count.store(vectors, AtomicOrdering::Relaxed);
     }
-
     pub fn get_usable(
         &self,
         collection: &str,
@@ -846,7 +808,6 @@ impl VectorSq8Cache {
         }
         None
     }
-
     pub fn allowed_build_budget(&self, collection: &str, global_budget: usize) -> usize {
         if !vector_sq8_enabled() || global_budget == 0 {
             return 0;
@@ -872,7 +833,6 @@ impl VectorSq8Cache {
             remaining
         }
     }
-
     pub fn publish(&self, collection: &str, index: Sq8Index, global_budget: usize) {
         if !vector_sq8_enabled() || global_budget == 0 || index.is_empty() {
             return;
@@ -893,7 +853,6 @@ impl VectorSq8Cache {
         if guard.entries.remove(collection).is_some() {
             VECTOR_SQ8_EVICTIONS_TOTAL.fetch_add(1, AtomicOrdering::Relaxed);
         }
-
         let mut used: usize = guard
             .entries
             .values()
@@ -917,7 +876,6 @@ impl VectorSq8Cache {
             self.recompute_counters_locked(&guard);
             return;
         }
-
         guard.clock = guard.clock.wrapping_add(1);
         let tick = guard.clock;
         guard.entries.insert(
@@ -930,7 +888,6 @@ impl VectorSq8Cache {
         self.recompute_counters_locked(&guard);
         VECTOR_SQ8_BUILDS_TOTAL.fetch_add(1, AtomicOrdering::Relaxed);
     }
-
     pub fn shed_under_pressure(&self, quarters: u64) -> usize {
         let q = quarters.min(4) as u8;
         let mut guard = self.inner.lock();
@@ -984,7 +941,6 @@ mod tests {
     use crate::runtime::RedDBRuntime;
     use crate::storage::engine::simd_distance::PreparedQuery;
     use crate::storage::memory_pools::MemoryPool;
-
     fn make_synthetic_vectors(n: usize, dim: usize, seed: u64) -> Vec<(EntityId, Vec<f32>)> {
         let mut s = seed;
         let mut next_f32 = || -> f32 {
@@ -1010,7 +966,6 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn sq8_exact_bound_matches_fp32_oracle_100_percent_and_cuts_memory_by_nearly_4x() {
         for dim in [16, 63, 128, 384, 768] {
@@ -1029,16 +984,15 @@ mod tests {
                 8 << 20,
                 dataset.iter().map(|(id, v)| (*id, v.as_slice())),
             )
-            .expect("sq8 index");
+            .expect("");
             if dim >= 128 {
                 let raw_fp32_bytes = n * dim * std::mem::size_of::<f32>();
                 assert!(
                     idx.payload_bytes() * 3 < raw_fp32_bytes,
-                    "dim={dim}: SQ8 bytes ({}) should be well below 1/3 of raw FP32 ({raw_fp32_bytes})",
+                    "{dim} {} {raw_fp32_bytes}",
                     idx.payload_bytes()
                 );
             }
-
             let queries = [
                 dataset[7].1.clone(),
                 dataset[0].1.clone(),
@@ -1046,7 +1000,6 @@ mod tests {
                     .map(|j| ((j * 13 % 31) as f32) / 15.0 - 1.0)
                     .collect::<Vec<f32>>(),
             ];
-
             for metric in [
                 DistanceMetric::Cosine,
                 DistanceMetric::L2,
@@ -1061,8 +1014,7 @@ mod tests {
                     oracle.sort_by(|a, b| {
                         a.1.total_cmp(&b.1).then_with(|| a.0.raw().cmp(&b.0.raw()))
                     });
-
-                    let sq8_query = idx.prepare(query, metric).expect("prepare");
+                    let sq8_query = idx.prepare(query, metric).expect("");
                     let mut candidates = Vec::new();
                     for rows in [0..1, 1..7, 7..n] {
                         idx.score_rows(&sq8_query, rows, &mut candidates);
@@ -1071,12 +1023,7 @@ mod tests {
                     for cand in &candidates {
                         let exact =
                             prepared.distance(&dataset[(cand.entity_id.raw() - 1) as usize].1);
-                        assert!(
-                            exact + 1e-6 >= cand.lower_bound,
-                            "lower bound violation dim={dim} metric={metric:?} id={:?}: exact={exact} < lb={}",
-                            cand.entity_id,
-                            cand.lower_bound
-                        );
+                        assert!(exact + 1e-6 >= cand.lower_bound);
                     }
                     let k = 10usize;
                     candidates.sort_by(cmp_sq8_candidate);
@@ -1099,20 +1046,15 @@ mod tests {
                     }
                     assert_eq!(
                         top.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                        oracle[..k].iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-                        "exact-bound top-{k} mismatch dim={dim} metric={metric:?}"
+                        oracle[..k].iter().map(|(id, _)| *id).collect::<Vec<_>>()
                     );
                     if dim >= 128 && query != &dataset[0].1 {
-                        assert!(
-                            pruned > n / 2,
-                            "expected >50% exact-bound pruning at dim={dim} metric={metric:?}, got pruned={pruned}/{n}"
-                        );
+                        assert!(pruned > n / 2);
                     }
                 }
             }
         }
     }
-
     #[test]
     fn sq8_nearest_matches_a_full_sort_over_several_blocks() {
         let (n, dim) = (SQ8_SCORE_BLOCK * 2 + 777, 8);
@@ -1128,7 +1070,7 @@ mod tests {
             segment_revisions: vec![(1, n as u64)],
         };
         let rows = dataset.iter().map(|(id, v)| (*id, v.as_slice()));
-        let idx = Sq8Index::build_from_iter(dim, generation, 8 << 20, rows).expect("sq8 index");
+        let idx = Sq8Index::build_from_iter(dim, generation, 8 << 20, rows).expect("");
         let order = |candidates: &[Sq8Candidate]| -> Vec<u64> {
             candidates.iter().map(|c| c.entity_id.raw()).collect()
         };
@@ -1138,7 +1080,7 @@ mod tests {
             DistanceMetric::InnerProduct,
         ] {
             for row in [SQ8_SCORE_BLOCK + 1, n - 1, 2] {
-                let query = idx.prepare(&dataset[row].1, metric).expect("prepare");
+                let query = idx.prepare(&dataset[row].1, metric).expect("");
                 let mut all = Vec::new();
                 idx.score_rows(&query, 0..n, &mut all);
                 all.sort_by(cmp_sq8_candidate);
@@ -1156,17 +1098,12 @@ mod tests {
                         let after = start.checked_sub(1).map(|last| &all[last]);
                         let mut nearest = idx.nearest_after(&query, after, count);
                         nearest.sort_by(cmp_sq8_candidate);
-                        assert_eq!(
-                            order(&nearest),
-                            order(&all[start..(start + count).min(n)]),
-                            "{metric:?}, row {row}, start {start}, count {count}"
-                        );
+                        assert_eq!(order(&nearest), order(&all[start..(start + count).min(n)]));
                     }
                 }
             }
         }
     }
-
     #[test]
     fn b288_one_search_replaces_a_copy_with_many_changes() {
         let generation = VectorCollectionGeneration {
@@ -1178,17 +1115,13 @@ mod tests {
         };
         let row = [1.0f32];
         let ids = (1..=6400).map(|id| (EntityId::new(id), row.as_slice()));
-        let copy = Sq8Index::build_from_iter(1, generation, 8 << 20, ids).expect("sq8 index");
+        let copy = Sq8Index::build_from_iter(1, generation, 8 << 20, ids).expect("");
         assert!(copy.worth_using(100));
-        assert!(!copy.worth_using(101), "the first search makes a new copy");
-        assert!(copy.worth_using(101), "the others don't wait for it");
+        assert!(!copy.worth_using(101));
+        assert!(copy.worth_using(101));
         assert!(copy.worth_using(800));
-        assert!(
-            !copy.worth_using(801),
-            "too many rows to compare one by one"
-        );
+        assert!(!copy.worth_using(801));
     }
-
     #[test]
     fn sq8_tiled_dot_matches_scalar_reference() {
         for dim in [0, 1, 3, 7, 8, 9, 15, 16, 17, 63, 128, 384] {
@@ -1206,32 +1139,20 @@ mod tests {
             let scalar = sq8_dot_tile4_scalar(&query, refs);
             for lane in 0..4 {
                 let one = sq8_dot_one(&query, refs[lane]);
-                assert!(
-                    (tiled[lane] - scalar[lane]).abs() < 1e-2,
-                    "dim={dim} lane={lane}: tiled={} scalar={}",
-                    tiled[lane],
-                    scalar[lane]
-                );
-                assert!(
-                    (one - scalar[lane]).abs() < 1e-2,
-                    "dim={dim} lane={lane}: one={} scalar={}",
-                    one,
-                    scalar[lane]
-                );
+                assert!((tiled[lane] - scalar[lane]).abs() < 1e-2);
+                assert!((one - scalar[lane]).abs() < 1e-2);
             }
         }
     }
-
     #[test]
     fn live_sql_vector_sq8_exact_approx_invalidation_pressure_and_rollback() {
         let _lock = vector_sq8_override_lock();
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
         )
-        .expect("runtime");
+        .expect("");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec("CREATE VECTOR embeddings DIM 64 METRIC cosine");
-
         const N: usize = 96;
         const DIM: usize = 64;
         let vecs = make_synthetic_vectors(N, DIM, 0xCAFE_BABE);
@@ -1245,7 +1166,6 @@ mod tests {
                 "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([{lit}], 'doc_{idx}')"
             ));
         }
-
         let query_lit = vecs[11]
             .1
             .iter()
@@ -1265,7 +1185,6 @@ mod tests {
                 .collect()
         };
         assert_eq!(baseline_ids.len(), 5);
-
         let before = vector_sq8_stats_snapshot();
         let r1 = rt.exec(&exact_sql);
         let ids1: Vec<String> = r1
@@ -1309,10 +1228,7 @@ mod tests {
             "INSERT INTO embeddings VECTOR (embedding, content) VALUES ([{query_lit}], 'exact_twin')"
         ));
         let r3 = rt.exec(&exact_sql);
-        assert!(
-            vector_sq8_stats_snapshot().evictions_total > pre_evict,
-            "insert must invalidate stale SQ8 cache entry"
-        );
+        assert!(vector_sq8_stats_snapshot().evictions_total > pre_evict);
         assert_eq!(rt.db().vector_sq8_cache_vectors(), (N + 1) as u64);
         assert_eq!(r3.result.records.len(), 5);
         let freed = rt.db().shed_vector_sq8_cache_under_pressure(1);

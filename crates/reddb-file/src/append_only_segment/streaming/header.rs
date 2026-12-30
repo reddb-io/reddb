@@ -71,7 +71,6 @@ impl HeaderDecoder {
             worker: Some(worker),
         })
     }
-
     pub fn push(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.sender
             .as_ref()
@@ -79,7 +78,6 @@ impl HeaderDecoder {
             .send(bytes)
             .map_err(|_| invalid("invalid streaming segment header"))
     }
-
     pub fn finish(mut self) -> io::Result<SegmentHeader> {
         self.sender.take();
         self.worker

@@ -29,7 +29,6 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
             confirmed: confirmed(&open),
         })
     }
-
     pub fn open(mut file: F, name: impl Into<PathBuf>) -> RdbFileResult<Self> {
         let path = name.into();
         let open = EmbeddedRdbArtifact::open_inner_with_file(&mut file, &path, true)?;
@@ -42,7 +41,6 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
             confirmed: confirmed(&open),
         })
     }
-
     pub fn state(&mut self) -> RdbFileResult<EmbeddedRdbOpen> {
         self.check_healthy()?;
         let result = EmbeddedRdbArtifact::open_inner_with_file(&mut self.file, &self.path, true)
@@ -60,13 +58,11 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
             });
         self.finish(result)
     }
-
     pub fn read_snapshot(&mut self) -> RdbFileResult<Option<Vec<u8>>> {
         let open = self.state()?;
         let result = read_snapshot_file(&mut self.file, &open);
         self.finish(result)
     }
-
     pub fn read_wal_payloads(&mut self) -> RdbFileResult<Vec<Vec<u8>>> {
         let open = self.state()?;
         let result = (|| {
@@ -76,7 +72,6 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         })();
         self.finish(result)
     }
-
     pub fn append_wal_payloads(&mut self, payloads: &[Vec<u8>]) -> RdbFileResult<EmbeddedRdbOpen> {
         let open = self.state()?;
         if payloads.is_empty() {
@@ -97,7 +92,6 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         })();
         self.finish_publication(result)
     }
-
     pub fn write_snapshot(
         &mut self,
         snapshot: &[u8],
@@ -108,11 +102,9 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         let result = checkpoint_file(&mut self.file, &self.path, snapshot, min_wal_bytes);
         self.finish_publication(result)
     }
-
     pub fn into_inner(self) -> F {
         self.file
     }
-
     fn check_healthy(&self) -> RdbFileResult<()> {
         if self.failed {
             return Err(RdbFileError::InvalidOperation(
@@ -121,7 +113,6 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         }
         Ok(())
     }
-
     fn finish_publication(
         &mut self,
         result: RdbFileResult<EmbeddedRdbOpen>,
@@ -131,7 +122,6 @@ impl<F: VfsFile> EmbeddedRdbFile<F> {
         }
         self.finish(result)
     }
-
     fn finish<T>(&mut self, result: RdbFileResult<T>) -> RdbFileResult<T> {
         if result.is_err() {
             self.failed = true;

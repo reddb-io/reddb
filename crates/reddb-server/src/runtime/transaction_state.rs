@@ -1,24 +1,19 @@
+use crate::storage::transaction::IsolationLevel;
 use reddb_engine::transaction::state::SavepointError;
 pub(crate) use reddb_engine::transaction::state::TransactionState;
 
 impl super::RedDBRuntime {
-    pub(crate) fn transaction_characteristics(
-        &self,
-    ) -> Option<(crate::storage::transaction::IsolationLevel, bool)> {
+    pub(crate) fn transaction_characteristics(&self) -> Option<(IsolationLevel, bool)> {
         self.inner
             .transaction_state
             .characteristics(super::execution_context::current_connection_id())
     }
-
     pub(crate) fn check_transaction_write(&self) -> crate::RedDBResult<()> {
-        if self
-            .transaction_characteristics()
-            .is_some_and(|(_, read_only)| read_only)
-        {
-            return Err(crate::RedDBError::ReadOnly(
-                "cannot execute a write in a read-only transaction".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.transaction_characteristics()
+                .is_some_and(|(_, read_only)| read_only),
+            crate::RedDBError::read_only("cannot execute a write in a read-only transaction")
+        );
         Ok(())
     }
 }
@@ -34,7 +29,6 @@ mod tests {
     use super::*;
     use crate::api::RedDBError;
     use crate::storage::transaction::IsolationLevel;
-
     #[test]
     fn missing_savepoints_preserve_native_error_classification() {
         let state = TransactionState::new();
@@ -43,7 +37,7 @@ mod tests {
             state.release_savepoint(1, "missing").err(),
             state.rollback_to_savepoint(1, "missing").err(),
         ] {
-            let native: RedDBError = error.expect("missing savepoint fails").into();
+            let native: RedDBError = error.expect("").into();
             assert!(
                 matches!(native, RedDBError::Query(message) if message == "savepoint missing does not exist")
             );

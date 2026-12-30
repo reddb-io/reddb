@@ -39,22 +39,18 @@ macro_rules! for_each_kind {
     ($($test:ident),+ $(,)?) => {$(
         mod $test {
             use super::Kind;
-
             #[test]
             fn embedded() {
                 super::$test(Kind::Embedded);
             }
-
             #[test]
             fn embedded_paged() {
                 super::$test(Kind::EmbeddedPaged);
             }
-
             #[test]
             fn serverless() {
                 super::$test(Kind::Serverless);
             }
-
             #[test]
             fn archive() {
                 super::$test(Kind::Archive);
@@ -89,7 +85,7 @@ struct Run {
 
 impl Run {
     fn ok(self) -> Self {
-        assert_eq!(self.code, Some(0), "{}", self.log);
+        assert_eq!(self.code, Some(0));
         self
     }
 }
@@ -99,11 +95,10 @@ const LEASE_SECONDS: &str = if cfg!(windows) { "8" } else { "2" };
 impl Store {
     fn new(kind: Kind) -> Self {
         Self {
-            root: tempfile::tempdir().expect("test folder"),
+            root: tempfile::tempdir().expect(""),
             kind,
         }
     }
-
     fn data(&self, server: &str) -> PathBuf {
         let name = if server == OTHER_NAME {
             "main.rdb"
@@ -112,31 +107,28 @@ impl Store {
         };
         self.root.path().join(server).join(name)
     }
-
     fn generations(&self) -> usize {
         fn manifests(path: &Path) -> usize {
             if path.is_dir() {
                 return fs::read_dir(path)
-                    .expect("remote folder")
-                    .map(|entry| manifests(&entry.expect("entry").path()))
+                    .expect("")
+                    .map(|entry| manifests(&entry.expect("").path()))
                     .sum();
             }
             usize::from(path.ends_with("MANIFEST.json"))
         }
         manifests(&self.root.path().join("remote"))
     }
-
     fn run(&self, server: &str, steps: &[&str]) -> Run {
         self.run_with(server, steps, &[])
     }
-
     fn run_with(&self, server: &str, steps: &[&str], env: &[(&str, &str)]) -> Run {
         let output = self
             .root
             .path()
             .join(format!("rows-{server}-{}.txt", steps.len()));
         let _ = fs::remove_file(&output);
-        let mut command = Command::new(std::env::current_exe().expect("test program"));
+        let mut command = Command::new(std::env::current_exe().expect(""));
         command
             .args(["--exact", "lease_start_child", "--nocapture"])
             .env(CHILD, format!("{:?}", self.kind))
@@ -158,7 +150,7 @@ impl Store {
         for (name, value) in env {
             command.env(name, value);
         }
-        let done = command.output().expect("run a server");
+        let done = command.output().expect("");
         Run {
             code: done.status.code(),
             rows: fs::read_to_string(&output)
@@ -173,20 +165,18 @@ impl Store {
             ),
         }
     }
-
     fn set_aside(&self, server: &str) -> Vec<PathBuf> {
         let mut folders: Vec<PathBuf> = fs::read_dir(self.root.path().join(server))
-            .expect("server folder")
-            .map(|entry| entry.expect("entry").path())
+            .expect("")
+            .map(|entry| entry.expect("").path())
             .filter(|path| path.to_string_lossy().contains(".set-aside-"))
             .collect();
         folders.sort();
         folders
     }
-
     fn rows_set_aside(&self, server: &str) -> Vec<String> {
         let folders = self.set_aside(server);
-        assert_eq!(folders.len(), 1, "one set of former files: {folders:?}");
+        assert_eq!(folders.len(), 1);
         let copy = self.root.path().join("reader");
         let _ = fs::remove_dir_all(&copy);
         copy_tree(&folders[0], &copy);
@@ -194,7 +184,6 @@ impl Store {
             .ok()
             .rows
     }
-
     fn killed_with_unpublished_rows(&self) {
         let run = self
             .run(
@@ -213,7 +202,6 @@ impl Store {
             .ok();
         assert_eq!(run.rows, [ROWS_OF_A]);
     }
-
     fn taken_over(&self, end: &str) {
         let run = self
             .run(
@@ -230,29 +218,28 @@ impl Store {
             .ok();
         assert_eq!(run.rows, ["1=start 2=start 3=start", ROWS_OF_B]);
     }
-
     fn forget_claims(&self, server: &str) {
         let head = self
             .root
             .path()
             .join(format!("{REMOTE}.serverless/HEAD.json"));
         let mut value: serde_json::Value =
-            serde_json::from_slice(&fs::read(&head).expect("head")).expect("head JSON");
-        value.as_object_mut().expect("object").remove("claim_id");
-        fs::write(&head, serde_json::to_vec(&value).expect("encode")).expect("write head");
+            serde_json::from_slice(&fs::read(&head).expect("")).expect("");
+        value.as_object_mut().expect("").remove("claim_id");
+        fs::write(&head, serde_json::to_vec(&value).expect("")).expect("");
         let _ = fs::remove_file(self.root.path().join(server).join("data.rdb.lease.json"));
     }
 }
 
 fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).expect("create folder");
-    for entry in fs::read_dir(from).expect("read folder") {
-        let entry = entry.expect("entry");
+    fs::create_dir_all(to).expect("");
+    for entry in fs::read_dir(from).expect("") {
+        let entry = entry.expect("");
         let target = to.join(entry.file_name());
         if entry.path().is_dir() {
             copy_tree(&entry.path(), &target);
         } else {
-            fs::copy(entry.path(), target).expect("copy file");
+            fs::copy(entry.path(), target).expect("");
         }
     }
 }
@@ -265,7 +252,7 @@ fn options(kind: Kind, data: &Path) -> RedDBOptions {
     };
     let options = RedDBOptions::persistent(data)
         .with_storage_profile(preset.selection())
-        .expect("preset");
+        .expect("");
     match kind {
         Kind::Primary => options.with_replication(ReplicationConfig::primary()),
         _ => options,
@@ -285,7 +272,7 @@ fn boot(kind: Kind, data: &Path) -> Result<RedDBRuntime, String> {
 fn rows(runtime: &RedDBRuntime) -> String {
     let result = runtime
         .execute_query("SELECT id, v FROM t ORDER BY id")
-        .expect("read rows")
+        .expect("")
         .result;
     let text = |value: Option<&reddb_types::Value>| match value {
         Some(reddb_types::Value::Text(text)) => text.to_string(),
@@ -312,16 +299,16 @@ fn lease_start_child() -> ExitCode {
         Some("Primary") => Kind::Primary,
         _ => return ExitCode::SUCCESS,
     };
-    let data = PathBuf::from(std::env::var("LEASE_START_DATA").expect("data path"));
+    let data = PathBuf::from(std::env::var("LEASE_START_DATA").expect(""));
     let leased = std::env::var("RED_LEASE_REQUIRED").as_deref() == Ok("true");
-    let head = PathBuf::from(std::env::var("REDDB_LOCAL_BACKEND_ROOT").expect("root"))
+    let head = PathBuf::from(std::env::var("REDDB_LOCAL_BACKEND_ROOT").expect(""))
         .join(format!("{REMOTE}.serverless/HEAD.json"));
     if matches!(kind, Kind::EmbeddedPaged) && !data.exists() && !head.exists() {
         let mut first = options(kind, &data);
         first.storage_profile.packaging = StoragePackaging::OperationalDirectory;
         first.automatic_disk_residency = false;
-        let runtime = RedDBRuntime::with_options(first).expect("create a paged database");
-        assert!(runtime.db().is_paged(), "a paged database");
+        let runtime = RedDBRuntime::with_options(first).expect("");
+        assert!(runtime.db().is_paged());
         drop(runtime);
     }
     let runtime = if leased {
@@ -330,7 +317,7 @@ fn lease_start_child() -> ExitCode {
             match boot(kind, &data) {
                 Ok(runtime) => break runtime,
                 Err(err) if err.contains("acquire writer lease") => {
-                    assert!(Instant::now() < deadline, "no lease: {err}");
+                    assert!(Instant::now() < deadline);
                     std::thread::sleep(Duration::from_millis(300));
                 }
                 Err(err) => {
@@ -340,10 +327,10 @@ fn lease_start_child() -> ExitCode {
             }
         }
     } else {
-        RedDBRuntime::with_options(options(kind, &data)).expect("open without a lease")
+        RedDBRuntime::with_options(options(kind, &data)).expect("")
     };
     let mut output = String::new();
-    for step in std::env::var("LEASE_START_STEPS").expect("steps").lines() {
+    for step in std::env::var("LEASE_START_STEPS").expect("").lines() {
         match step {
             "rows" => output.push_str(&format!("{}\n", rows(&runtime))),
             "health" => {
@@ -355,14 +342,14 @@ fn lease_start_child() -> ExitCode {
                     .map_or("nothing waits", String::as_str);
                 output.push_str(&format!("{path}\n"));
             }
-            "checkpoint" => runtime.checkpoint().expect("publish"),
+            "checkpoint" => runtime.checkpoint().expect(""),
             "stop" => {
-                runtime.graceful_shutdown(true).expect("clean stop");
+                runtime.graceful_shutdown(true).expect("");
             }
             "kill" => {}
             "hold" => {
-                let root = data.parent().and_then(Path::parent).expect("test folder");
-                fs::write(root.join("holding"), "").expect("say that it is open");
+                let root = data.parent().and_then(Path::parent).expect("");
+                fs::write(root.join("holding"), "").expect("");
                 let deadline = Instant::now() + Duration::from_secs(120);
                 while !root.join("release").exists() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(50));
@@ -372,11 +359,7 @@ fn lease_start_child() -> ExitCode {
                 runtime.execute_query(sql).expect(sql);
             }
         }
-        fs::write(
-            std::env::var("LEASE_START_OUTPUT").expect("output"),
-            &output,
-        )
-        .expect("rows");
+        fs::write(std::env::var("LEASE_START_OUTPUT").expect(""), &output).expect("");
     }
     std::process::exit(0);
 }
@@ -387,18 +370,14 @@ fn confirmed_rows_are_there_after_a_crash(kind: Kind) {
     let second = store
         .run("a", &["rows", "INSERT INTO t (id, v) VALUES (6, 'A')"])
         .ok();
-    assert_eq!(second.rows, [ROWS_OF_A], "{kind:?}: {}", second.log);
+    assert_eq!(second.rows, [ROWS_OF_A]);
     let third = store.run("a", &["rows"]).ok();
-    assert_eq!(third.rows, [format!("{ROWS_OF_A} 6=A")], "{kind:?}");
-    assert!(store.set_aside("a").is_empty(), "{kind:?}");
-    assert!(
-        third.log.contains("started with the local data"),
-        "{}",
-        third.log
-    );
+    assert_eq!(third.rows, [format!("{ROWS_OF_A} 6=A")]);
+    assert!(store.set_aside("a").is_empty());
+    assert!(third.log.contains("started with the local data"));
     store.run("a", &["checkpoint"]).ok();
     let new = store.run("b", &["rows"]).ok();
-    assert_eq!(new.rows, [format!("{ROWS_OF_A} 6=A")], "{kind:?}");
+    assert_eq!(new.rows, [format!("{ROWS_OF_A} 6=A")]);
 }
 
 fn an_old_server_does_not_bring_its_rows_back_after_a_takeover(kind: Kind) {
@@ -407,21 +386,20 @@ fn an_old_server_does_not_bring_its_rows_back_after_a_takeover(kind: Kind) {
         store.killed_with_unpublished_rows();
         store.taken_over(end);
         let back = store.run("a", &["rows"]).ok();
-        assert_eq!(back.rows, [ROWS_OF_B], "{kind:?} {end}: {}", back.log);
-        assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{kind:?} {end}");
+        assert_eq!(back.rows, [ROWS_OF_B]);
+        assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A]);
         let folder = store.set_aside("a")[0].display().to_string();
-        assert!(back.log.contains(&folder), "{}", back.log);
-
+        assert!(back.log.contains(&folder));
         let again = store
             .run(
                 "a",
                 &["rows", "INSERT INTO t (id, v) VALUES (200, 'A')", "stop"],
             )
             .ok();
-        assert_eq!(again.rows, [ROWS_OF_B], "{kind:?} {end}");
-        assert_eq!(store.set_aside("a").len(), 1, "{kind:?} {end}");
+        assert_eq!(again.rows, [ROWS_OF_B]);
+        assert_eq!(store.set_aside("a").len(), 1);
         let third = store.run("c", &["rows"]).ok();
-        assert_eq!(third.rows, [format!("{ROWS_OF_B} 200=A")], "{kind:?} {end}");
+        assert_eq!(third.rows, [format!("{ROWS_OF_B} 200=A")]);
     }
 }
 
@@ -431,10 +409,10 @@ fn a_claim_without_a_publication_counts_as_a_takeover() {
         let store = Store::new(kind);
         store.killed_with_unpublished_rows();
         let other = store.run("b", &["rows", "kill"]).ok();
-        assert_eq!(other.rows, ["1=start 2=start 3=start"], "{kind:?}");
+        assert_eq!(other.rows, ["1=start 2=start 3=start"]);
         let back = store.run("a", &["rows"]).ok();
-        assert_eq!(back.rows, ["1=start 2=start 3=start"], "{kind:?}");
-        assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{kind:?}");
+        assert_eq!(back.rows, ["1=start 2=start 3=start"]);
+        assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A]);
     }
 }
 
@@ -448,8 +426,8 @@ fn a_clean_stop_leaves_nothing_to_set_aside() {
             .run("b", &["INSERT INTO t (id, v) VALUES (100, 'B')", "stop"])
             .ok();
         let back = store.run("a", &["rows"]).ok();
-        assert_eq!(back.rows, [format!("{ROWS_OF_A} 100=B")], "{kind:?}");
-        assert!(store.set_aside("a").is_empty(), "{kind:?}: {}", back.log);
+        assert_eq!(back.rows, [format!("{ROWS_OF_A} 100=B")]);
+        assert!(store.set_aside("a").is_empty());
     }
 }
 
@@ -465,8 +443,8 @@ fn the_first_start_after_an_upgrade_shows_what_the_old_version_showed() {
         };
         for _ in 0..2 {
             let start = store.run("a", &["rows"]).ok();
-            assert_eq!(start.rows, [expected], "{kind:?}: {}", start.log);
-            assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{kind:?}");
+            assert_eq!(start.rows, [expected]);
+            assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A]);
         }
     }
 }
@@ -501,15 +479,11 @@ fn kill_at_any_step(kind: Kind, upgrade: bool) {
         };
         for _ in 0..2 {
             let killed = store.run_with("a", &["rows"], &[(CRASH, point)]);
-            assert!(
-                killed.code == Some(CRASHED) || matches!(point, "sidecar_set_aside" | "done"),
-                "{case}: {}",
-                killed.log
-            );
+            assert!(killed.code == Some(CRASHED) || matches!(point, "sidecar_set_aside" | "done"));
         }
         let back = store.run("a", &["rows"]).ok();
-        assert_eq!(back.rows, [expected], "{case}: {}", back.log);
-        assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{case}");
+        assert_eq!(back.rows, [expected]);
+        assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A]);
     }
 }
 
@@ -571,12 +545,12 @@ fn an_archive_keeps_the_rows_of_every_crash() {
     for id in 3..6 {
         let insert = format!("INSERT INTO t (id, v) VALUES ({id}, 'A')");
         let start = store.run("a", &["rows", &insert]).ok();
-        assert_eq!(start.rows, [expected.as_str()], "{}", start.log);
-        assert!(start.log.contains("s ago"), "{}", start.log);
+        assert_eq!(start.rows, [expected.as_str()]);
+        assert!(start.log.contains("s ago"));
         expected.push_str(&format!(" {id}=A"));
     }
     let other = store.run("b", &["rows"]).ok();
-    assert_eq!(other.rows, ["1=A 2=A 3=A 4=A"], "{}", other.log);
+    assert_eq!(other.rows, ["1=A 2=A 3=A 4=A"]);
 }
 
 #[test]
@@ -588,25 +562,25 @@ fn a_kill_during_the_upload_leaves_the_former_generation_valid() {
         .root
         .path()
         .join(format!("{REMOTE}.serverless/HEAD.json"));
-    let head = fs::read(&head_path).expect("head");
+    let head = fs::read(&head_path).expect("");
     for _ in 0..3 {
         let killed = store.run_with("a", &["rows"], &upload);
-        assert_eq!(killed.code, Some(CRASHED), "{}", killed.log);
-        assert_eq!(fs::read(&head_path).expect("head"), head);
+        assert_eq!(killed.code, Some(CRASHED));
+        assert_eq!(fs::read(&head_path).expect(""), head);
     }
     let back = store.run("a", &["rows"]).ok();
-    assert_eq!(back.rows, [ROWS_OF_A], "{}", back.log);
-    assert!(store.set_aside("a").is_empty(), "{}", back.log);
+    assert_eq!(back.rows, [ROWS_OF_A]);
+    assert!(store.set_aside("a").is_empty());
     assert_eq!(store.run("b", &["rows"]).ok().rows, [ROWS_OF_A]);
     let store = Store::new(Kind::Archive);
     store.killed_with_unpublished_rows();
     for _ in 0..3 {
         let killed = store.run_with("a", &["rows"], &upload);
-        assert_eq!(killed.code, Some(CRASHED), "{}", killed.log);
+        assert_eq!(killed.code, Some(CRASHED));
     }
-    fs::remove_dir_all(store.root.path().join("a")).expect("lose the disk");
+    fs::remove_dir_all(store.root.path().join("a")).expect("");
     let other = store.run("b", &["rows"]).ok();
-    assert_eq!(other.rows, ["1=start 2=start 3=start"], "{}", other.log);
+    assert_eq!(other.rows, ["1=start 2=start 3=start"]);
 }
 
 #[test]
@@ -617,8 +591,8 @@ fn a_set_aside_folder_is_never_replaced() {
         store.run("b", &["rows", "stop"]).ok();
         let own = format!("INSERT INTO t (id, v) VALUES (4{round}, 'own')");
         let back = store.run("a", &["rows", &own]).ok();
-        assert_eq!(store.set_aside("a").len(), folders, "{}", back.log);
-        assert!(back.log.contains(" bytes)"), "{}", back.log);
+        assert_eq!(store.set_aside("a").len(), folders);
+        assert!(back.log.contains(" bytes)"));
     }
     store.run("a", &["stop"]).ok();
     for _ in 0..2 {
@@ -646,22 +620,22 @@ fn a_clean_restart_continues_the_archive() {
     for id in 2..4 {
         let insert = format!("INSERT INTO t (id, v) VALUES ({id}, 'A')");
         let start = store.run("a", &["rows", &insert, "stop"]).ok();
-        assert_eq!(start.rows, [expected.as_str()], "{}", start.log);
+        assert_eq!(start.rows, [expected.as_str()]);
         expected.push_str(&format!(" {id}=A"));
     }
-    assert_eq!(store.generations(), generations, "no upload of everything");
+    assert_eq!(store.generations(), generations);
     let other = store
         .run(
             OTHER_NAME,
             &["rows", "INSERT INTO t (id, v) VALUES (4, 'A')"],
         )
         .ok();
-    assert_eq!(other.rows, [expected.as_str()], "{}", other.log);
+    assert_eq!(other.rows, [expected.as_str()]);
     let again = store.run(OTHER_NAME, &["rows"]).ok();
-    assert_eq!(again.rows, [format!("{expected} 4=A")], "{}", again.log);
+    assert_eq!(again.rows, [format!("{expected} 4=A")]);
     let back = store.run("a", &["rows"]).ok();
-    assert_eq!(back.rows, [format!("{expected} 4=A")], "{}", back.log);
-    assert!(store.set_aside("a").is_empty(), "{}", back.log);
+    assert_eq!(back.rows, [format!("{expected} 4=A")]);
+    assert!(store.set_aside("a").is_empty());
 }
 
 #[test]
@@ -692,13 +666,13 @@ fn a_loaded_copy_is_loaded_again_when_more_was_archived() {
             std::thread::sleep(Duration::from_millis(50));
         }
         let loaded = store.run_with("b", &["rows"], &[(CRASH, "done")]);
-        fs::write(store.root.path().join("release"), "").expect("release");
-        assert_eq!(loaded.code, Some(CRASHED), "{}", loaded.log);
-        writer.join().expect("writer").ok();
+        fs::write(store.root.path().join("release"), "").expect("");
+        assert_eq!(loaded.code, Some(CRASHED));
+        writer.join().expect("").ok();
     });
     let start = store.run("b", &["rows"]).ok();
-    assert_eq!(start.rows, ["1=A 2=A"], "{}", start.log);
-    assert!(store.set_aside("b").is_empty(), "{}", start.log);
+    assert_eq!(start.rows, ["1=A 2=A"]);
+    assert!(store.set_aside("b").is_empty());
 }
 
 #[test]
@@ -707,8 +681,7 @@ fn a_damaged_copy_changes_nothing() {
         let store = Store::new(kind);
         store.killed_with_unpublished_rows();
         store.taken_over("stop");
-        let before = fs::read(store.data("a")).expect("local data");
-
+        let before = fs::read(store.data("a")).expect("");
         let head: serde_json::Value = serde_json::from_slice(
             &fs::read(
                 store
@@ -716,23 +689,22 @@ fn a_damaged_copy_changes_nothing() {
                     .path()
                     .join(format!("{REMOTE}.serverless/HEAD.json")),
             )
-            .expect("head"),
+            .expect(""),
         )
-        .expect("head JSON");
+        .expect("");
         let copy = store
             .root
             .path()
-            .join(head["snapshot_key"].as_str().expect("snapshot key"));
-        let whole = fs::read(&copy).expect("remote copy");
-        fs::write(&copy, vec![7u8; whole.len()]).expect("damage the copy");
+            .join(head["snapshot_key"].as_str().expect(""));
+        let whole = fs::read(&copy).expect("");
+        fs::write(&copy, vec![7u8; whole.len()]).expect("");
         let refused = store.run("a", &["rows"]);
-        assert_eq!(refused.code, Some(3), "{kind:?}: {}", refused.log);
-        assert!(refused.log.contains("were not changed"), "{}", refused.log);
-        assert_eq!(fs::read(store.data("a")).expect("local data"), before);
-        assert!(store.set_aside("a").is_empty(), "{kind:?}");
-
-        fs::write(&copy, whole).expect("repair the copy");
-        assert_eq!(store.run("a", &["rows"]).ok().rows, [ROWS_OF_B], "{kind:?}");
+        assert_eq!(refused.code, Some(3));
+        assert!(refused.log.contains("were not changed"));
+        assert_eq!(fs::read(store.data("a")).expect(""), before);
+        assert!(store.set_aside("a").is_empty());
+        fs::write(&copy, whole).expect("");
+        assert_eq!(store.run("a", &["rows"]).ok().rows, [ROWS_OF_B]);
     }
 }
 
@@ -748,13 +720,10 @@ fn a_start_without_a_lease_is_as_before() {
     assert_eq!(store.run_with("a", &steps, &off).ok().rows, ["1=A"]);
     assert_eq!(store.run_with("a", &["rows"], &off).ok().rows, ["1=A"]);
     let names: Vec<String> = fs::read_dir(store.root.path().join("a"))
-        .expect("folder")
-        .map(|entry| entry.expect("entry").file_name().to_string_lossy().into())
+        .expect("")
+        .map(|entry| entry.expect("").file_name().to_string_lossy().into())
         .collect();
-    assert!(
-        !names.iter().any(|name| name.contains("lease")),
-        "{names:?}"
-    );
+    assert!(!names.iter().any(|name| name.contains("lease")));
 }
 
 #[test]
@@ -773,7 +742,7 @@ fn a_primary_keeps_its_own_data() {
     store.kind = Kind::Primary;
     for _ in 0..2 {
         let start = store.run("a", &["rows"]).ok();
-        assert_eq!(start.rows, [ROWS_OF_A], "{}", start.log);
+        assert_eq!(start.rows, [ROWS_OF_A]);
     }
     assert!(store.set_aside("a").is_empty());
     assert!(!store
@@ -795,34 +764,34 @@ fn without_room_only_a_serverless_server_starts_elsewhere(kind: Kind) {
         } else {
             "1=start 2=start 3=start"
         };
-        let before = fs::read(store.data("a")).expect("local data");
+        let before = fs::read(store.data("a")).expect("");
         let blocked = store.root.path().join("a").join("data.rdb.lease-incoming");
-        fs::create_dir(&blocked).expect("block the download");
+        fs::create_dir(&blocked).expect("");
         let blocked_files = store.root.path().join("a/data.rdb.lease-incoming-files");
-        fs::write(&blocked_files, "").expect("block a download of several files");
+        fs::write(&blocked_files, "").expect("");
         let start = store.run("a", &["rows", "health"]);
         match (kind, takeover) {
             (Kind::Serverless | Kind::Archive, _) => {
                 let start = start.ok();
                 let data = store.data("a").display().to_string();
-                assert_eq!(start.rows, [published, &data], "{case}: {}", start.log);
-                assert!(start.log.contains("NEWER CONFIRMED ROWS"), "{}", start.log);
-                assert!(start.log.contains("in a temporary folder"), "{}", start.log);
+                assert_eq!(start.rows, [published, &data]);
+                assert!(start.log.contains("NEWER CONFIRMED ROWS"));
+                assert!(start.log.contains("in a temporary folder"));
             }
             (_, true) => {
-                assert_eq!(start.code, Some(3), "{case}: {}", start.log);
-                assert!(start.log.contains("were not changed"), "{}", start.log);
+                assert_eq!(start.code, Some(3));
+                assert!(start.log.contains("were not changed"));
             }
-            (_, false) => assert_eq!(start.ok().rows, [ROWS_OF_A, "nothing waits"], "{case}"),
+            (_, false) => assert_eq!(start.ok().rows, [ROWS_OF_A, "nothing waits"]),
         }
-        assert!(store.set_aside("a").is_empty(), "{case}");
+        assert!(store.set_aside("a").is_empty());
         if takeover || matches!(kind, Kind::Serverless | Kind::Archive) {
-            assert_eq!(fs::read(store.data("a")).expect("local data"), before);
-            fs::remove_dir(&blocked).expect("make room");
-            fs::remove_file(&blocked_files).expect("make room");
+            assert_eq!(fs::read(store.data("a")).expect(""), before);
+            fs::remove_dir(&blocked).expect("");
+            fs::remove_file(&blocked_files).expect("");
             let back = store.run("a", &["rows"]).ok();
-            assert_eq!(back.rows, [published], "{case}: {}", back.log);
-            assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{case}");
+            assert_eq!(back.rows, [published]);
+            assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A]);
         }
     }
 }
@@ -833,22 +802,22 @@ fn a_kill_during_a_claim_is_not_a_takeover(kind: Kind, point: &str) {
     store.killed_with_unpublished_rows();
     for _ in 0..3 {
         let killed = store.run_with("a", &["rows"], &[(CRASH, point)]);
-        assert_eq!(killed.code, Some(CRASHED), "{case}: {}", killed.log);
+        assert_eq!(killed.code, Some(CRASHED));
     }
     let back = store.run("a", &["rows"]).ok();
-    assert_eq!(back.rows, [ROWS_OF_A], "{case}: {}", back.log);
-    assert!(store.set_aside("a").is_empty(), "{case}");
+    assert_eq!(back.rows, [ROWS_OF_A]);
+    assert!(store.set_aside("a").is_empty());
     let killed = store.run_with("b", &["rows"], &[(CRASH, point)]);
-    assert_eq!(killed.code, Some(CRASHED), "{case}: {}", killed.log);
+    assert_eq!(killed.code, Some(CRASHED));
     let new = store.run("b", &["rows"]).ok();
     let published = match kind {
         Kind::Archive => ROWS_OF_A,
         _ => "1=start 2=start 3=start",
     };
-    assert_eq!(new.rows, [published], "{case}");
-    assert!(store.set_aside("b").is_empty(), "{case}");
+    assert_eq!(new.rows, [published]);
+    assert!(store.set_aside("b").is_empty());
     store.run("a", &["rows"]).ok();
-    assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{case}");
+    assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A]);
 }
 
 fn a_kill_after_the_claim_is_noted_is_not_a_takeover(kind: Kind) {
@@ -880,20 +849,13 @@ fn of_two_copies_of_a_data_folder_the_first_claim_wins(kind: Kind) {
         .ok();
     let published = format!("{ROWS_OF_A} 300=C");
     let own = format!("{published} 301=C");
-    assert_eq!(first.rows, [ROWS_OF_A, own.as_str()], "{kind:?}");
-
+    assert_eq!(first.rows, [ROWS_OF_A, own.as_str()]);
     let second = store.run("a", &["rows"]).ok();
-    assert_eq!(
-        second.rows,
-        [published.as_str()],
-        "{kind:?}: {}",
-        second.log
-    );
-    assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A], "{kind:?}");
-
+    assert_eq!(second.rows, [published.as_str()]);
+    assert_eq!(store.rows_set_aside("a"), [ROWS_OF_A]);
     let back = store.run("copy", &["rows"]).ok();
-    assert_eq!(back.rows, [published.as_str()], "{kind:?}: {}", back.log);
-    assert_eq!(store.rows_set_aside("copy"), [own.as_str()], "{kind:?}");
+    assert_eq!(back.rows, [published.as_str()]);
+    assert_eq!(store.rows_set_aside("copy"), [own.as_str()]);
 }
 
 fn two_running_servers_never_share_a_data_folder(kind: Kind) {
@@ -914,22 +876,22 @@ fn two_running_servers_never_share_a_data_folder(kind: Kind) {
             });
             let deadline = Instant::now() + Duration::from_secs(60);
             while !store.root.path().join("holding").exists() {
-                assert!(Instant::now() < deadline && !holder.is_finished(), "{case}");
+                assert!(Instant::now() < deadline && !holder.is_finished());
                 std::thread::sleep(Duration::from_millis(50));
             }
             let refused = store.run("a", &["rows", "rows"]);
-            fs::write(store.root.path().join("release"), "").expect("release");
-            assert_eq!(refused.code, Some(3), "{case}: {}", refused.log);
-            let held = holder.join().expect("holder").ok();
-            assert_eq!(held.rows, [format!("{ROWS_OF_A} 7=H")], "{case}");
+            fs::write(store.root.path().join("release"), "").expect("");
+            assert_eq!(refused.code, Some(3));
+            let held = holder.join().expect("").ok();
+            assert_eq!(held.rows, [format!("{ROWS_OF_A} 7=H")]);
         });
-        assert!(store.set_aside("a").is_empty(), "{case}");
+        assert!(store.set_aside("a").is_empty());
         let after = store.run("a", &["rows"]).ok();
         if takeover {
-            assert_eq!(after.rows, [ROWS_OF_B], "{case}: {}", after.log);
+            assert_eq!(after.rows, [ROWS_OF_B]);
             assert_eq!(store.rows_set_aside("a"), [format!("{ROWS_OF_A} 7=H")]);
         } else {
-            assert_eq!(after.rows, [format!("{ROWS_OF_A} 7=H")], "{case}");
+            assert_eq!(after.rows, [format!("{ROWS_OF_A} 7=H")]);
         }
     }
 }
@@ -950,23 +912,18 @@ fn a_new_process_waits_for_the_end_of_the_old_one(kind: Kind) {
             });
             let deadline = Instant::now() + Duration::from_secs(60);
             while !store.root.path().join("holding").exists() {
-                assert!(Instant::now() < deadline && !old.is_finished(), "{case}");
+                assert!(Instant::now() < deadline && !old.is_finished());
                 std::thread::sleep(Duration::from_millis(50));
             }
             let new = scope.spawn(|| store.run_with("a", &["rows"], &ttl));
             std::thread::sleep(Duration::from_secs(2));
-            assert!(!new.is_finished(), "{case}: it did not wait");
-            fs::write(store.root.path().join("release"), "").expect("release");
-            old.join().expect("old").ok();
-            let new = new.join().expect("new").ok();
-            assert_eq!(
-                new.rows,
-                [format!("{ROWS_OF_A} 6=A")],
-                "{case}: {}",
-                new.log
-            );
-            assert!(new.log.contains("Waiting for its end"), "{}", new.log);
+            assert!(!new.is_finished());
+            fs::write(store.root.path().join("release"), "").expect("");
+            old.join().expect("").ok();
+            let new = new.join().expect("").ok();
+            assert_eq!(new.rows, [format!("{ROWS_OF_A} 6=A")]);
+            assert!(new.log.contains("Waiting for its end"));
         });
-        assert!(store.set_aside("a").is_empty(), "{case}");
+        assert!(store.set_aside("a").is_empty());
     }
 }

@@ -30,11 +30,7 @@ fn limit_memory() {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        assert!(
-            !job.is_null(),
-            "create memory limit: {}",
-            std::io::Error::last_os_error()
-        );
+        assert!(!job.is_null(), "{}", std::io::Error::last_os_error());
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PROCESS_MEMORY;
         info.ProcessMemoryLimit = MEMORY_LIMIT;
@@ -46,13 +42,13 @@ fn limit_memory() {
                 std::mem::size_of_val(&info) as u32
             ),
             0,
-            "set memory limit: {}",
+            "{}",
             std::io::Error::last_os_error()
         );
         assert_ne!(
             AssignProcessToJobObject(job, GetCurrentProcess()),
             0,
-            "apply memory limit: {}",
+            "{}",
             std::io::Error::last_os_error()
         );
     }
@@ -165,7 +161,7 @@ fn populated_startup_child() {
     let phase = std::env::var("REDDB_POPULATED_STARTUP_PHASE").unwrap();
     let start = Instant::now();
     if phase == "seed" {
-        let store = UnifiedStore::open(path).expect("create fixture");
+        let store = UnifiedStore::open(path).expect("");
         store.create_collection("rows").unwrap();
         let payload = Value::text("x".repeat(VALUE_BYTES));
         store
@@ -183,8 +179,8 @@ fn populated_startup_child() {
                     })
                     .collect(),
             )
-            .expect("insert fixture rows");
-        store.persist().expect("persist fixture");
+            .expect("");
+        store.persist().expect("");
     } else {
         let runtime = if phase.starts_with("runtime") {
             Some(
@@ -193,16 +189,14 @@ fn populated_startup_child() {
                         .with_memory_budget(64 * 1024 * 1024)
                         .with_bounded_disk_residency(true),
                 )
-                .expect("start runtime with populated fixture"),
+                .expect(""),
             )
         } else {
             None
         };
         let store = match &runtime {
             Some(runtime) => runtime.db().store(),
-            None => std::sync::Arc::new(
-                UnifiedStore::open_with_config(path, config()).expect("open populated fixture"),
-            ),
+            None => std::sync::Arc::new(UnifiedStore::open_with_config(path, config()).expect("")),
         };
         let ready = start.elapsed();
         assert_eq!(store.get_collection("rows").unwrap().count() as u64, rows);
@@ -220,14 +214,12 @@ fn populated_startup_child() {
         }
         let first_samples = start.elapsed();
         if phase == "prepare" {
-            store.persist().expect("publish derived roots");
+            store.persist().expect("");
         }
         eprintln!("phase={phase} ready={ready:?} first_samples={first_samples:?} resident_segment_bytes={} peak_working_set_bytes={}", store.segment_memory_bytes(), peak_memory());
         if phase == "runtime" {
             let build_started = Instant::now();
-            store
-                .create_collection("fixture_writes")
-                .expect("collection during projection");
+            store.create_collection("fixture_writes").expect("");
             if rows >= 1024 {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
@@ -249,8 +241,7 @@ fn populated_startup_child() {
                 }
                 assert!(
                     build_started.elapsed()
-                        < std::time::Duration::from_secs(if rows <= 1024 { 60 } else { 1800 }),
-                    "count projection did not complete"
+                        < std::time::Duration::from_secs(if rows <= 1024 { 60 } else { 1800 })
                 );
                 if samples >= 4096 {
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -268,7 +259,7 @@ fn populated_startup_child() {
                             vec![Value::text("concurrent")],
                         ),
                     )
-                    .expect("write during projection");
+                    .expect("");
                 max_write = max_write.max(write_started.elapsed());
                 let read_started = Instant::now();
                 assert!(store
@@ -287,33 +278,22 @@ fn populated_startup_child() {
                 "projection_elapsed={:?} projection_prepared_during_migration={projection_prepared_during_migration} concurrent_samples={samples} max_write={max_write:?} max_read={max_read:?} max_projection_probe={max_projection_probe:?}", build_started.elapsed()
             );
             let checkpoint = Instant::now();
-            runtime
-                .as_ref()
-                .unwrap()
-                .flush()
-                .expect("checkpoint completed projection");
+            runtime.as_ref().unwrap().flush().expect("");
             eprintln!("visibility_checkpoint={:?}", checkpoint.elapsed());
         }
         if phase == "runtime-reopen" {
-            assert_eq!(
-                saved_count(&store),
-                Some(rows),
-                "completed projection survives reopen"
-            );
+            assert_eq!(saved_count(&store), Some(rows));
             let samples = store.get_collection("fixture_writes").unwrap().count() as u64;
             assert!(samples > 0);
             for sample in 1..=samples {
-                assert!(
-                    store
-                        .try_get(
-                            "fixture_writes",
-                            EntityId::new(rows + sample),
-                            64 * 1024 * 1024
-                        )
-                        .unwrap()
-                        .is_some(),
-                    "concurrent write survives reopen"
-                );
+                assert!(store
+                    .try_get(
+                        "fixture_writes",
+                        EntityId::new(rows + sample),
+                        64 * 1024 * 1024
+                    )
+                    .unwrap()
+                    .is_some());
             }
         }
     }
@@ -350,41 +330,32 @@ fn run_fixture(rows: u64) {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .expect("run fixture child");
+            .expect("");
         loop {
             if fixture_bytes(directory.path()) > DISK_LIMIT {
-                child.kill().expect("stop oversized fixture child");
+                child.kill().expect("");
                 let _ = child.wait();
-                panic!("fixture exceeded the 1 GiB total file-size guard");
+                panic!();
             }
-            if child.try_wait().expect("poll fixture child").is_some() {
+            if child.try_wait().expect("").is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let result = child
-            .wait_with_output()
-            .expect("collect fixture child output");
+        let result = child.wait_with_output().expect("");
         eprint!(
             "{}{}",
             String::from_utf8_lossy(&result.stdout),
             String::from_utf8_lossy(&result.stderr)
         );
-        assert!(
-            result.status.success(),
-            "{phase} child failed: {}",
-            result.status
-        );
-        assert!(
-            fixture_bytes(directory.path()) <= DISK_LIMIT,
-            "fixture exceeded 1 GiB on disk"
-        );
+        assert!(result.status.success());
+        assert!(fixture_bytes(directory.path()) <= DISK_LIMIT);
         if phase == "seed" {
             assert!(
                 fixture_bytes(directory.path()) + std::fs::metadata(&path).unwrap().len()
                     <= DISK_LIMIT
             );
-            std::fs::copy(&path, &legacy_runtime_path).expect("copy legacy checkpoint");
+            std::fs::copy(&path, &legacy_runtime_path).expect("");
         }
     }
     eprintln!(

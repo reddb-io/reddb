@@ -1,7 +1,13 @@
 use super::*;
 use crate::runtime::vector_index::VectorTopK;
 use crate::storage::engine::distance::DistanceMetric;
+use crate::storage::engine::simd_distance::PreparedQuery;
+use crate::storage::engine::vector_sq8::{Sq8Builder, VectorCollectionGeneration};
+use crate::storage::memory_pools::MemoryPool;
+use crate::storage::query::planner::CanonicalLogicalNode;
+use crate::storage::query::unified::VectorOperatorStats;
 use crate::storage::query::unified::{QueryStats, VectorQueryStats};
+use crate::storage::unified::SegmentManager;
 use reddb_rql::ast::VectorSearchMode;
 use reddb_rql::sql_lowering::effective_vector_filter;
 use reddb_types::vector_metadata::{all_true, any_true, MetadataValueRef};
@@ -17,7 +23,6 @@ pub(crate) fn execute_runtime_vector_query(
     let plan = CanonicalPlanner::new(db).build(&QueryExpr::Vector(query.clone()));
     let records =
         execute_runtime_canonical_vector_node(runtime, &plan.root, query, &mut vector_stats)?;
-
     vector_stats.rows_returned = records.len() as u64;
     if crate::runtime::rls_injection::caller_reads_a_part(runtime, &query.collection) {
         vector_stats = VectorQueryStats {
@@ -47,7 +52,7 @@ pub(crate) fn execute_runtime_vector_query(
 
 pub(crate) fn execute_runtime_canonical_vector_node(
     runtime: &RedDBRuntime,
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     query: &VectorQuery,
     stats: &mut VectorQueryStats,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
@@ -108,34 +113,31 @@ pub(crate) fn execute_runtime_canonical_vector_node(
             Ok(records)
         }
         other => {
-            return Err(RedDBError::Query(format!(
-                "unsupported canonical vector operator {other}"
-            )))
+            crate::bail!(Query, "unsupported canonical vector operator {other}")
         }
     };
     let records = records?;
-    stats
-        .operators
-        .push(crate::storage::query::unified::VectorOperatorStats {
-            operator: node.operator.clone(),
-            input_rows,
-            output_rows: records.len() as u64,
-            inclusive_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
-        });
+    stats.operators.push(VectorOperatorStats {
+        operator: node.operator.clone(),
+        input_rows,
+        output_rows: records.len() as u64,
+        inclusive_time_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+    });
     Ok(records)
 }
 
 pub(crate) fn execute_runtime_canonical_vector_child(
     runtime: &RedDBRuntime,
-    node: &crate::storage::query::planner::CanonicalLogicalNode,
+    node: &CanonicalLogicalNode,
     query: &VectorQuery,
     stats: &mut VectorQueryStats,
 ) -> RedDBResult<Vec<UnifiedRecord>> {
     let child = node.children.first().ok_or_else(|| {
-        RedDBError::Query(format!(
+        crate::err!(
+            Query,
             "canonical vector operator {} is missing its child plan",
             node.operator
-        ))
+        )
     })?;
     execute_runtime_canonical_vector_node(runtime, child, query, stats)
 }
@@ -193,12 +195,8 @@ pub(crate) fn runtime_vector_matches(
         };
         if !state.wait_until_ready(std::time::Duration::from_millis(wait_ms)) {
             state.ensure_populated(&db.store(), &query.collection)?;
-            if !state.is_ready() {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "NOT_READY: vector.turbo collection '{}' is rebuilding (turbo index recovery); retry shortly",
-                    query.collection
-                )));
-            }
+            crate::bail_if!(!state.is_ready(), InvalidOperation, "NOT_READY: vector.turbo collection '{}' is rebuilding (turbo index recovery); retry shortly",
+                    query.collection);
         }
         const RERANK_OVERFETCH: usize = 32;
         let k = query.k.max(1);
@@ -228,8 +226,7 @@ pub(crate) fn runtime_vector_matches(
         let mut visited = std::collections::HashSet::new();
         let mut top = VectorTopK::new(k);
         let filter = effective_vector_filter(query);
-        let prepared_query =
-            crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
+        let prepared_query = PreparedQuery::new(vector, metric);
         let needs_metadata = rls_enabled || filter.is_some();
         loop {
             for hit in &raw {
@@ -324,10 +321,9 @@ pub(crate) fn runtime_vector_matches(
         stats.peak_topk_entries = top.len() as u64;
         return Ok(top.finish());
     }
-
     let snapshot = crate::runtime::impl_core::capture_current_snapshot();
     let filter = effective_vector_filter(query);
-    let prepared_query = crate::storage::engine::simd_distance::PreparedQuery::new(vector, metric);
+    let prepared_query = PreparedQuery::new(vector, metric);
     let k = query.k.max(1);
     let mut top = VectorTopK::new(k);
     let snapshot_blocks_sq8 = snapshot.as_ref().is_some_and(|ctx| {
@@ -352,7 +348,7 @@ pub(crate) fn runtime_vector_matches(
     };
     let sq8_generation = sq8_eligible.then(|| {
         let backing = backing_state();
-        crate::storage::engine::vector_sq8::VectorCollectionGeneration {
+        VectorCollectionGeneration {
             source: std::sync::Arc::downgrade(&manager),
             dim: vector.len(),
             count: manager.count(),
@@ -360,7 +356,6 @@ pub(crate) fn runtime_vector_matches(
             segment_revisions: manager.checkpoint_revisions(),
         }
     });
-
     if let Some(ref generation) = sq8_generation {
         if let Some((sq8_index, changed)) =
             db.vector_sq8_cache()
@@ -376,7 +371,6 @@ pub(crate) fn runtime_vector_matches(
                     DistanceMetric::Cosine => (1.0 - t) + 1e-6,
                     DistanceMetric::InnerProduct => (-t) + 1e-6,
                 });
-
                 let rows = sq8_index.len();
                 let mut examined = 0u64;
                 let mut reranked = 0u64;
@@ -568,7 +562,6 @@ pub(crate) fn runtime_vector_matches(
             }
         }
     }
-
     stats.access_path = "vector_exact_scan".to_string();
     stats.mode_executed = "exact".to_string();
     if query.mode == VectorSearchMode::Approximate {
@@ -581,12 +574,11 @@ pub(crate) fn runtime_vector_matches(
             .to_string(),
         );
     }
-
     let sq8_global_budget = if sq8_generation.is_some() {
         crate::storage::engine::vector_sq8::default_vector_sq8_budget_bytes(
             runtime
                 .memory_accounting()
-                .share_bytes(crate::storage::memory_pools::MemoryPool::IndexMemory),
+                .share_bytes(MemoryPool::IndexMemory),
         )
     } else {
         0
@@ -595,13 +587,7 @@ pub(crate) fn runtime_vector_matches(
         let build_budget = db
             .vector_sq8_cache()
             .allowed_build_budget(&query.collection, sq8_global_budget);
-        (build_budget > 0).then(|| {
-            crate::storage::engine::vector_sq8::Sq8Builder::new(
-                generation.dim,
-                generation.count,
-                build_budget,
-            )
-        })
+        (build_budget > 0).then(|| Sq8Builder::new(generation.dim, generation.count, build_budget))
     });
     let physical = sq8_builder.is_some();
     let mut consider = |entity: &UnifiedEntity,
@@ -725,7 +711,7 @@ enum VectorCandidate {
 }
 
 fn visit_vector_candidate(
-    manager: &crate::storage::unified::SegmentManager,
+    manager: &SegmentManager,
     id: EntityId,
     filter: Option<&VectorMetadataFilter>,
     visible: impl Fn(&UnifiedEntity) -> bool,
@@ -776,11 +762,9 @@ pub(crate) fn runtime_vector_record_matches_filter(
             Value::Integer(value) if *value >= 0 => Some(EntityId::new(*value as u64)),
             _ => None,
         });
-
     let Some(entity_id) = entity_id else {
         return Ok(false);
     };
-
     let metadata = db
         .store()
         .try_get_metadata(collection, entity_id, usize::MAX)?;
@@ -922,14 +906,14 @@ fn validate_vector_query_shape(db: &RedDB, query: &VectorQuery, vector: &[f32]) 
         .collection_contract(&query.collection)
         .and_then(|contract| contract.vector_dimension)
     {
-        if expected != vector.len() {
-            return Err(RedDBError::Query(format!(
-                "vector dimension mismatch for collection '{}': expected {}, got {}",
-                query.collection,
-                expected,
-                vector.len()
-            )));
-        }
+        crate::bail_if!(
+            expected != vector.len(),
+            Query,
+            "vector dimension mismatch for collection '{}': expected {}, got {}",
+            query.collection,
+            expected,
+            vector.len()
+        );
     }
     Ok(())
 }
@@ -956,7 +940,6 @@ mod b50_cold_vector_metadata_tests {
     use crate::runtime::RedDBRuntime;
     use crate::storage::unified::{EntityId, MetadataValue};
     use reddb_types::Value;
-
     fn extract_contents(result: &crate::runtime::RuntimeQueryResult) -> Vec<String> {
         result
             .result
@@ -968,7 +951,6 @@ mod b50_cold_vector_metadata_tests {
             })
             .collect()
     }
-
     #[test]
     fn b50_filtered_vector_search_preserves_metadata_across_checkpoint_and_cold_reopen() {
         for (label, paged, explicit_checkpoint) in [
@@ -976,7 +958,7 @@ mod b50_cold_vector_metadata_tests {
             ("bounded_paged_wal_replay", true, false),
             ("embedded_ckpt", false, true),
         ] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join(format!("b50_{label}.rdb"));
             let open_opts = || -> RedDBOptions {
                 if paged {
@@ -985,13 +967,12 @@ mod b50_cold_vector_metadata_tests {
                     opts.bounded_disk_residency = true;
                     opts
                 } else {
-                    RedDBOptions::embedded_single_file(&path).expect("embedded options")
+                    RedDBOptions::embedded_single_file(&path).expect("")
                 }
             };
-
             let mut tech_ids = Vec::new();
             {
-                let rt = RedDBRuntime::with_options(open_opts()).expect("open initial");
+                let rt = RedDBRuntime::with_options(open_opts()).expect("");
                 rt.exec("CREATE VECTOR emb DIM 4 METRIC cosine");
                 for i in 0..6usize {
                     let y = 0.01 * (i as f32 + 1.0);
@@ -1035,160 +1016,110 @@ mod b50_cold_vector_metadata_tests {
                     "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                          WHERE category = 'tech' MODE EXACT LIMIT 12",
                 );
-                assert_eq!(
-                    live_exact.result.records.len(),
-                    12,
-                    "{label}: live exact filtered search should return all 12 tech vectors"
-                );
+                assert_eq!(live_exact.result.records.len(), 12);
                 assert_eq!(
                     live_exact
                         .result
                         .stats
                         .vector
                         .as_ref()
-                        .expect("vector stats")
+                        .expect("")
                         .metadata_rejected,
-                    60,
-                    "{label}: live exact should reject only the 60 non-tech vectors"
+                    60
                 );
-
                 if explicit_checkpoint {
-                    rt.checkpoint().expect("checkpoint");
+                    rt.checkpoint().expect("");
                 }
             }
-            let rt = RedDBRuntime::with_options(open_opts()).expect("cold reopen");
+            let rt = RedDBRuntime::with_options(open_opts()).expect("");
             if paged && explicit_checkpoint {
-                let mgr = rt
-                    .db()
-                    .store()
-                    .get_collection("emb")
-                    .expect("reopened collection");
-                assert!(
-                    mgr.has_backing(),
-                    "{label}: reopened bounded collection must be cold-backed on disk"
-                );
+                let mgr = rt.db().store().get_collection("emb").expect("");
+                assert!(mgr.has_backing());
             }
             let cold_exact_1 = rt.exec(
                 "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                      WHERE category = 'tech' MODE EXACT LIMIT 12",
             );
             let contents_1 = extract_contents(&cold_exact_1);
-            assert_eq!(
-                contents_1.len(),
-                12,
-                "{label}: cold exact #1 lost vector metadata after reopen: got {contents_1:?}"
-            );
+            assert_eq!(contents_1.len(), 12);
             assert_eq!(
                 contents_1
                     .iter()
                     .filter(|c| c.starts_with("json-tech-"))
                     .count(),
-                6,
-                "{label}: all 6 JSON-column metadata vectors must survive cold reopen"
+                6
             );
             assert_eq!(
                 contents_1
                     .iter()
                     .filter(|c| c.starts_with("with-tech-"))
                     .count(),
-                6,
-                "{label}: all 6 WITH METADATA vectors must survive cold reopen"
+                6
             );
-            let stats_1 = cold_exact_1
-                .result
-                .stats
-                .vector
-                .as_ref()
-                .expect("vector stats");
-            assert_eq!(
-                stats_1.metadata_rejected, 60,
-                "{label}: cold exact #1 metadata_rejected should be 60, not 72"
-            );
+            let stats_1 = cold_exact_1.result.stats.vector.as_ref().expect("");
+            assert_eq!(stats_1.metadata_rejected, 60);
             let cold_exact_2 = rt.exec(
                 "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                      WHERE category = 'tech' AND tier = 2 MODE EXACT LIMIT 10",
             );
             let contents_2 = extract_contents(&cold_exact_2);
-            assert_eq!(
-                contents_2.len(),
-                6,
-                "{label}: SQ8 cold exact search should return all 6 tier=2 tech vectors"
-            );
-            assert!(
-                contents_2.iter().all(|c| c.starts_with("with-tech-")),
-                "{label}: unexpected SQ8 cold results: {contents_2:?}"
-            );
+            assert_eq!(contents_2.len(), 6);
+            assert!(contents_2.iter().all(|c| c.starts_with("with-tech-")));
             let cold_approx = rt.exec(
                 "VECTOR SEARCH emb SIMILAR TO [1.0, 0.0, 0.0, 0.0] \
                      WHERE category = 'tech' MODE APPROXIMATE LIMIT 12",
             );
             let contents_approx = extract_contents(&cold_approx);
-            assert_eq!(
-                contents_approx.len(),
-                12,
-                "{label}: TurboQuant approximate cold search lost vector metadata: got {contents_approx:?}"
-            );
+            assert_eq!(contents_approx.len(), 12);
             assert_eq!(
                 cold_approx
                     .result
                     .stats
                     .vector
                     .as_ref()
-                    .expect("vector stats")
+                    .expect("")
                     .metadata_rejected,
-                60,
-                "{label}: TurboQuant approximate metadata_rejected should be 60"
+                60
             );
             for id in &tech_ids {
-                let md = rt
-                    .db()
-                    .store()
-                    .get_metadata("emb", *id)
-                    .expect("store.get_metadata must read cold backing");
+                let md = rt.db().store().get_metadata("emb", *id).expect("");
                 assert_eq!(
                     md.get("category"),
-                    Some(&MetadataValue::String("tech".to_string()))
+                    Some(&MetadataValue::String("tech".into()))
                 );
                 let (entity, md2) = rt
                     .db()
                     .store()
                     .try_get_with_metadata("emb", *id, usize::MAX)
-                    .expect("try_get_with_metadata")
-                    .expect("entity exists");
+                    .expect("")
+                    .expect("");
                 assert_eq!(entity.id, *id);
                 assert_eq!(
                     md2.as_ref().and_then(|m| m.get("category")),
-                    Some(&MetadataValue::String("tech".to_string()))
+                    Some(&MetadataValue::String("tech".into()))
                 );
             }
             let ivf = rt
                 .search_ivf("emb", &[1.0, 0.0, 0.0, 0.0], 5, 4, Some(2))
-                .expect("search_ivf must scan cold-backed vectors");
-            assert_eq!(
-                ivf.matches.len(),
-                5,
-                "{label}: search_ivf should return top 5"
-            );
+                .expect("");
+            assert_eq!(ivf.matches.len(), 5);
         }
     }
-
     #[test]
     fn b50_vector_rls_preserves_metadata_after_cold_reopen() {
         use crate::auth::Role;
         use crate::runtime::authorized_search::AuthorizedSearch;
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
         use crate::runtime::statement_frame::test_support::FakeReadFrame;
-
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("b50_rls.rdb");
         let open_opts = || {
             let mut opts = RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024);
             opts.bounded_disk_residency = true;
             opts
         };
-
         {
-            let rt = RedDBRuntime::with_options(open_opts()).expect("open");
+            let rt = RedDBRuntime::with_options(open_opts()).expect("");
             for sql in [
                 "CREATE VECTOR rls_vecs DIM 2 METRIC cosine",
                 "INSERT INTO rls_vecs VECTOR (dense, content) VALUES ([1.0, 0.0], 'bob-secret') \
@@ -1201,18 +1132,15 @@ mod b50_cold_vector_metadata_tests {
             ] {
                 rt.execute_query(sql).expect(sql);
             }
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(open_opts()).expect("reopen");
-        assert!(
-            rt.db()
-                .store()
-                .get_collection("rls_vecs")
-                .expect("collection")
-                .has_backing(),
-            "rls_vecs must be cold-backed after reopen"
-        );
-
+        let rt = RedDBRuntime::with_options(open_opts()).expect("");
+        assert!(rt
+            .db()
+            .store()
+            .get_collection("rls_vecs")
+            .expect("")
+            .has_backing());
         let mut frame = FakeReadFrame::with_visible(["rls_vecs".to_string()].into_iter().collect());
         frame.snapshot = rt.current_snapshot();
         with_snapshot_bundle(
@@ -1223,10 +1151,10 @@ mod b50_cold_vector_metadata_tests {
             || {
                 let hits =
                     AuthorizedSearch::execute_similar(&rt, &frame, "rls_vecs", &[1.0, 0.0], 2, 0.0)
-                        .expect("cold vector RLS search");
-                assert_eq!(hits.len(), 1, "alice should see only her cold vector");
+                        .expect("");
+                assert_eq!(hits.len(), 1);
                 let crate::storage::EntityData::Vector(data) = &hits[0].entity.data else {
-                    panic!("expected vector entity");
+                    panic!();
                 };
                 assert_eq!(data.content.as_deref(), Some("alice-visible"));
             },
@@ -1238,10 +1166,8 @@ mod b50_cold_vector_metadata_tests {
 mod b144_vector_topk_tests {
     use super::*;
     use crate::storage::engine::vector_sq8::{vector_sq8_override_lock, ScopedVectorSq8Override};
-
     const ROWS: usize = 1500;
     const DIM: usize = 8;
-
     fn values(row: usize) -> Vec<f32> {
         let seed = if row % 5 == 0 { 0 } else { row };
         (0..DIM)
@@ -1251,19 +1177,16 @@ mod b144_vector_topk_tests {
             })
             .collect()
     }
-
     fn vector(row: usize) -> String {
         let values: Vec<String> = values(row).iter().map(|x| format!("{x:.4}")).collect();
         format!("[{}]", values.join(", "))
     }
-
     fn runtime(metric: &str) -> RedDBRuntime {
         let rt = RedDBRuntime::in_memory().expect("runtime");
         rt.exec(&format!("CREATE VECTOR v DIM {DIM} METRIC {metric}"));
         insert_rows(&rt);
         rt
     }
-
     fn insert_rows(rt: &RedDBRuntime) {
         for row in 0..ROWS {
             let metadata = if row % 11 == 0 {
@@ -1281,9 +1204,7 @@ mod b144_vector_topk_tests {
             ));
         }
     }
-
     type Hit = (u64, u64, u64, Option<Value>);
-
     fn search(rt: &RedDBRuntime, sql: &str) -> (Vec<Hit>, VectorQueryStats) {
         rt.invalidate_result_cache();
         let result = rt.execute_query(sql).expect(sql).result;
@@ -1310,7 +1231,6 @@ mod b144_vector_topk_tests {
         assert!(!stats.cache_hit, "the result cache answered: {sql}");
         (hits, stats)
     }
-
     #[test]
     fn b144_cached_search_is_bit_identical_to_the_full_scan() {
         let _lock = vector_sq8_override_lock();
@@ -1338,7 +1258,7 @@ mod b144_vector_topk_tests {
                         search(&rt, &sql);
                         for _ in 0..5 {
                             let (hits, stats) = search(&rt, &sql);
-                            assert_eq!(hits, full, "{metric}: {sql}");
+                            assert_eq!(hits, full);
                             if filter.is_empty() && limit == 10 {
                                 cached += usize::from(stats.candidates_examined < ROWS as u64);
                             }
@@ -1346,10 +1266,9 @@ mod b144_vector_topk_tests {
                     }
                 }
             }
-            assert_eq!(cached, 10, "{metric}: pruned searches must use the cache");
+            assert_eq!(cached, 10);
         }
     }
-
     #[test]
     fn b144_exact_search_survives_quantization_error() {
         let _lock = vector_sq8_override_lock();
@@ -1392,7 +1311,6 @@ mod b144_vector_topk_tests {
             }
         }
     }
-
     #[test]
     fn b945_a_search_finds_all_it_can_behind_uncommitted_vectors() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -1407,14 +1325,14 @@ mod b144_vector_topk_tests {
         };
         let direct = || {
             rt.search_similar("v", &query, 10, -1.0)
-                .expect("similar vectors")
+                .expect("")
                 .into_iter()
                 .map(|found| found.entity_id.raw())
                 .collect::<Vec<_>>()
         };
         let lists = || {
             rt.search_ivf("v", &query, 10, 1, Some(1))
-                .expect("vector lists")
+                .expect("")
                 .matches
                 .len()
         };
@@ -1441,10 +1359,9 @@ mod b144_vector_topk_tests {
             }
             clear_current_connection_id();
             let after = (nearest("EXACT"), nearest("APPROXIMATE"), direct(), lists());
-            assert_eq!(after, before, "{copies} vectors, {end:?}");
+            assert_eq!(after, before);
         }
     }
-
     #[test]
     fn approximate_search_finds_the_rest_after_deletes() {
         let rt = runtime("cosine");
@@ -1480,13 +1397,11 @@ mod b144_vector_topk_tests {
             }
         }
     }
-
     #[test]
     fn b144_approximate_cached_search_reranks_like_the_exact_scan() {
         use crate::storage::engine::vector_sq8::SQ8_APPROX_OVERFETCH;
-
         let _lock = vector_sq8_override_lock();
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::mem();
         insert_rows(&rt);
         for filter in ["", "WHERE bucket = 7", "WHERE bucket < 50 AND tag != 't3'"] {
             for limit in [1, 10, 64, 300] {
@@ -1511,18 +1426,16 @@ mod b144_vector_topk_tests {
                             ROWS
                         };
                         assert_eq!(stats.candidates_examined, visited as u64);
-                        assert_eq!(hits, full, "{filter} {limit}");
+                        assert_eq!(hits, full);
                     }
                 }
             }
         }
     }
-
     #[test]
     fn b228_search_over_several_blocks_matches_the_full_scan() {
         use crate::storage::engine::vector_sq8::{SQ8_APPROX_OVERFETCH, SQ8_SCORE_BLOCK};
         const MANY: usize = SQ8_SCORE_BLOCK * 2 + 777;
-
         let _lock = vector_sq8_override_lock();
         let rt = RedDBRuntime::in_memory().expect("runtime");
         rt.exec(&format!(
@@ -1571,13 +1484,11 @@ mod b144_vector_topk_tests {
             }
         }
     }
-
     #[test]
     fn b144_filter_reads_match_the_full_metadata_entry() {
         use UnifiedMetadataValue as M;
         use VectorMetadataFilter as F;
         use VectorMetadataValue as V;
-
         let values = [
             None,
             Some(M::Null),
@@ -1640,8 +1551,7 @@ mod b144_vector_topk_tests {
                 ] {
                     assert_eq!(
                         runtime_metadata_matches_vector_filter(&|key| metadata.get(key), &filter),
-                        expected,
-                        "{filter:?} on {value:?}"
+                        expected
                     );
                 }
             }
@@ -1660,7 +1570,6 @@ mod b234_vector_cache_snapshot_tests {
     use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
     use crate::storage::engine::vector_sq8::{vector_sq8_override_lock, ScopedVectorSq8Override};
     use crate::RedDBOptions;
-
     const ROWS: usize = 200;
     const READER: u64 = 20;
     const WRITER: u64 = 10;
@@ -1669,9 +1578,7 @@ mod b234_vector_cache_snapshot_tests {
         "VECTOR SEARCH v SIMILAR TO [1.0, 0.0, 0.0, 0.0] MODE APPROXIMATE LIMIT 5";
     const INSERT_BEST: &str =
         "INSERT INTO v VECTOR (dense, content) VALUES ([1.0, 0.0, 0.0, 0.0], 'best')";
-
     struct Connection(u64);
-
     impl Connection {
         fn enter(id: u64) -> Self {
             let previous = current_connection_id();
@@ -1679,13 +1586,11 @@ mod b234_vector_cache_snapshot_tests {
             Self(previous)
         }
     }
-
     impl Drop for Connection {
         fn drop(&mut self) {
             set_current_connection_id(self.0);
         }
     }
-
     fn seed(rt: &RedDBRuntime) {
         for row in 0..ROWS {
             let angle = 0.2 + row as f32 * 0.005;
@@ -1696,11 +1601,9 @@ mod b234_vector_cache_snapshot_tests {
             ));
         }
     }
-
     fn frame(rt: &RedDBRuntime) -> StatementExecutionFrame {
-        StatementExecutionFrame::build(rt, StatementIdentity::Text(EXACT)).expect("frame")
+        StatementExecutionFrame::build(rt, StatementIdentity::Text(EXACT)).expect("")
     }
-
     fn search(
         rt: &RedDBRuntime,
         frame: &StatementExecutionFrame,
@@ -1709,19 +1612,19 @@ mod b234_vector_cache_snapshot_tests {
     ) -> (Vec<(u64, u32, String)>, VectorQueryStats) {
         let _switch = ScopedVectorSq8Override::force(sq8);
         let _guards = frame.install(rt);
-        let QueryExpr::Vector(query) = reddb_rql::modes::parse_multi(sql).expect("parse") else {
-            panic!("expected a vector query");
+        let QueryExpr::Vector(query) = reddb_rql::modes::parse_multi(sql).expect("") else {
+            panic!();
         };
         let reddb_rql::ast::VectorSource::Literal(vector) = &query.query_vector else {
-            panic!("expected a literal vector");
+            panic!();
         };
         let mut stats = VectorQueryStats::default();
         let hits = runtime_vector_matches(rt, &query, vector, &mut stats)
-            .expect("search")
+            .expect("")
             .into_iter()
             .map(|hit| {
                 let EntityData::Vector(data) = &hit.entity.data else {
-                    panic!("expected a vector");
+                    panic!();
                 };
                 (
                     hit.entity_id.raw(),
@@ -1732,29 +1635,27 @@ mod b234_vector_cache_snapshot_tests {
             .collect();
         (hits, stats)
     }
-
     fn database(paged: bool) -> (tempfile::TempDir, RedDBRuntime) {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let mut rt = if paged {
             let options = options(&dir);
             {
-                let first = RedDBRuntime::with_options(options.clone()).expect("runtime");
+                let first = RedDBRuntime::with_options(options.clone()).expect("");
                 seed(&first);
-                first.checkpoint().expect("checkpoint");
+                first.checkpoint().expect("");
             }
-            RedDBRuntime::with_options(options).expect("reopen")
+            RedDBRuntime::with_options(options).expect("")
         } else {
-            let rt = RedDBRuntime::in_memory().expect("runtime");
+            let rt = RedDBRuntime::mem();
             seed(&rt);
             rt
         };
         rt.stop_background_tasks_for_test();
-        let manager = rt.db().store().get_collection("v").expect("collection");
+        let manager = rt.db().store().get_collection("v").expect("");
         assert_eq!(manager.has_backing(), paged);
         drop(manager);
         (dir, rt)
     }
-
     fn write_in_the_gap(
         paged: bool,
         write: impl Fn(&RedDBRuntime),
@@ -1769,50 +1670,33 @@ mod b234_vector_cache_snapshot_tests {
         }
         let stored = search(&rt, &early, EXACT, true).0;
         let early_hits = search(&rt, &early, EXACT, false).0;
-        assert_eq!(stored, early_hits, "the search that stores the cache");
-
+        assert_eq!(stored, early_hits);
         {
             let _writer = Connection::enter(WRITER);
             settle(&rt);
         }
         let late = frame(&rt);
         let late_hits = search(&rt, &late, EXACT, false).0;
-        assert_eq!(
-            search(&rt, &late, EXACT, true).0,
-            late_hits,
-            "first search after the write"
-        );
+        assert_eq!(search(&rt, &late, EXACT, true).0, late_hits);
         let (hits, stats) = search(&rt, &late, EXACT, true);
-        assert_eq!(hits, late_hits, "cached search after the write");
-        assert!(
-            stats.candidates_examined < ROWS as u64,
-            "this search must use the cache, examined {}",
-            stats.candidates_examined
-        );
+        assert_eq!(hits, late_hits);
+        assert!(stats.candidates_examined < ROWS as u64);
         let (hits, stats) = search(&rt, &late, APPROXIMATE, true);
         assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
-        assert_eq!(hits, late_hits, "approximate search after the write");
-        assert_eq!(
-            search(&rt, &early, EXACT, true).0,
-            early_hits,
-            "an earlier statement on a newer cache"
-        );
+        assert_eq!(hits, late_hits);
+        assert_eq!(search(&rt, &early, EXACT, true).0, early_hits);
         let contents = |hits: Vec<(u64, u32, String)>| hits.into_iter().map(|hit| hit.2).collect();
         (contents(early_hits), contents(late_hits))
     }
-
     fn sql(statement: &'static str) -> impl Fn(&RedDBRuntime) {
         move |rt| {
             rt.execute_query(statement).expect(statement);
         }
     }
-
     fn nothing(_: &RedDBRuntime) {}
-
     const SEEDED: [&str; 5] = ["c0", "c1", "c2", "c3", "c4"];
     const WITH_BEST: [&str; 5] = ["best", "c0", "c1", "c2", "c3"];
     const WITHOUT_C0: [&str; 5] = ["c1", "c2", "c3", "c4", "c5"];
-
     #[test]
     fn b306_recreated_collection_does_not_reuse_the_dropped_copy() {
         let _lock = vector_sq8_override_lock();
@@ -1823,9 +1707,9 @@ mod b234_vector_cache_snapshot_tests {
                     rt.exec("DROP VECTOR v");
                     seed(&rt);
                     if paged {
-                        rt.checkpoint().expect("checkpoint");
+                        rt.checkpoint().expect("");
                     }
-                    let manager = rt.db().store().get_collection("v").expect("collection");
+                    let manager = rt.db().store().get_collection("v").expect("");
                     (
                         manager.count(),
                         manager.backing_revision(),
@@ -1834,16 +1718,15 @@ mod b234_vector_cache_snapshot_tests {
                 };
                 let dropped = recreate();
                 search(&rt, &frame(&rt), sql, true);
-                assert_eq!(recreate(), dropped, "this case needs equal counters");
+                assert_eq!(recreate(), dropped);
                 let found = search(&rt, &frame(&rt), sql, true).0;
                 let full_scan = search(&rt, &frame(&rt), sql, false).0;
-                assert_eq!(found, full_scan, "paged {paged}: {sql}");
+                assert_eq!(found, full_scan);
                 let contents: Vec<&str> = found.iter().map(|hit| hit.2.as_str()).collect();
-                assert_eq!(contents, SEEDED, "paged {paged}: {sql}");
+                assert_eq!(contents, SEEDED);
             }
         }
     }
-
     #[test]
     fn b234_transaction_committed_in_the_gap_is_found_later() {
         let _lock = vector_sq8_override_lock();
@@ -1854,20 +1737,18 @@ mod b234_vector_cache_snapshot_tests {
                 }
             };
             let (early, late) = write_in_the_gap(paged, commit, nothing);
-            assert_eq!(early, SEEDED, "paged={paged}");
-            assert_eq!(late, WITH_BEST, "paged={paged}");
+            assert_eq!(early, SEEDED);
+            assert_eq!(late, WITH_BEST);
         }
     }
-
     #[test]
     fn b234_autocommit_insert_in_the_gap_is_found_later() {
         let _lock = vector_sq8_override_lock();
         for paged in [false, true] {
             let (_, late) = write_in_the_gap(paged, sql(INSERT_BEST), nothing);
-            assert_eq!(late, WITH_BEST, "paged={paged}");
+            assert_eq!(late, WITH_BEST);
         }
     }
-
     #[test]
     fn b234_transaction_open_in_the_gap_is_found_after_commit() {
         let _lock = vector_sq8_override_lock();
@@ -1877,11 +1758,10 @@ mod b234_vector_cache_snapshot_tests {
                 rt.exec(INSERT_BEST);
             };
             let (early, late) = write_in_the_gap(paged, begin, sql("COMMIT"));
-            assert_eq!(early, SEEDED, "paged={paged}");
-            assert_eq!(late, WITH_BEST, "paged={paged}");
+            assert_eq!(early, SEEDED);
+            assert_eq!(late, WITH_BEST);
         }
     }
-
     #[test]
     fn b234_rolled_back_insert_in_the_gap_is_never_found() {
         let _lock = vector_sq8_override_lock();
@@ -1891,11 +1771,10 @@ mod b234_vector_cache_snapshot_tests {
                 rt.exec(INSERT_BEST);
             };
             let (early, late) = write_in_the_gap(paged, begin, sql("ROLLBACK"));
-            assert_eq!(early, SEEDED, "paged={paged}");
-            assert_eq!(late, SEEDED, "paged={paged}");
+            assert_eq!(early, SEEDED);
+            assert_eq!(late, SEEDED);
         }
     }
-
     #[test]
     fn b234_newer_rows_do_not_crowd_out_an_earlier_approximate_search() {
         let _lock = vector_sq8_override_lock();
@@ -1913,30 +1792,26 @@ mod b234_vector_cache_snapshot_tests {
             }
             let late = frame(&rt);
             search(&rt, &late, EXACT, true);
-
             let (hits, stats) = search(&rt, &early, APPROXIMATE, true);
             assert_eq!(stats.access_path, "vector_sq8_approx_rerank");
             let exact = search(&rt, &early, EXACT, false).0;
-            assert_eq!(hits, exact, "paged={paged}");
+            assert_eq!(hits, exact);
         }
     }
-
     #[test]
     fn b234_delete_in_the_gap_hides_the_row_later() {
         let _lock = vector_sq8_override_lock();
         for paged in [false, true] {
             let (_, late) =
                 write_in_the_gap(paged, sql("DELETE FROM v WHERE content = 'c0'"), nothing);
-            assert_eq!(late, WITHOUT_C0, "paged={paged}");
+            assert_eq!(late, WITHOUT_C0);
         }
     }
-
     fn move_row(rt: &RedDBRuntime, content: &str, vector: &str) {
-        assert!(try_move_row(rt, content, vector), "move {content}");
+        assert!(try_move_row(rt, content, vector));
     }
-
     fn try_move_row(rt: &RedDBRuntime, content: &str, vector: &str) -> bool {
-        let manager = rt.db().store().get_collection("v").expect("collection");
+        let manager = rt.db().store().get_collection("v").expect("");
         let mut id = None;
         manager
             .try_for_each_entity(usize::MAX, |entity| {
@@ -1947,23 +1822,22 @@ mod b234_vector_cache_snapshot_tests {
                 }
                 true
             })
-            .expect("find the row");
+            .expect("");
         let Some(id) = id else {
             return false;
         };
         rt.patch_entity(PatchEntityInput {
-            collection: "v".to_string(),
+            collection: "v".into(),
             id,
             payload: crate::json::Value::Null,
             operations: vec![PatchEntityOperation {
                 op: PatchEntityOperationType::Set,
                 path: vec!["fields".to_string(), "dense".to_string()],
-                value: Some(crate::json::from_str(vector).expect("vector")),
+                value: Some(crate::json::from_str(vector).expect("")),
             }],
         })
         .is_ok()
     }
-
     #[test]
     fn b234_update_in_the_gap_is_found_later() {
         let _lock = vector_sq8_override_lock();
@@ -1971,25 +1845,23 @@ mod b234_vector_cache_snapshot_tests {
             let last = format!("c{}", ROWS - 1);
             let move_last = |rt: &RedDBRuntime| move_row(rt, &last, "[1.0, 0.0, 0.0, 0.0]");
             let (_, late) = write_in_the_gap(paged, move_last, nothing);
-            assert_eq!(late[0], last, "paged={paged}");
-            assert_eq!(late[1..], SEEDED[..4], "paged={paged}");
+            assert_eq!(late[0], last);
+            assert_eq!(late[1..], SEEDED[..4]);
         }
     }
-
     fn check(rt: &RedDBRuntime, step: &str) -> (Vec<String>, u64) {
         let _reader = Connection::enter(READER);
         let now = frame(rt);
         let expected = search(rt, &now, EXACT, false).0;
         let (hits, stats) = search(rt, &now, EXACT, true);
-        assert_eq!(hits, expected, "exact search after: {step}");
+        assert_eq!(hits, expected);
         let approximate = search(rt, &now, APPROXIMATE, true).0;
-        assert_eq!(approximate, expected, "approximate search after: {step}");
+        assert_eq!(approximate, expected);
         (
             expected.into_iter().map(|hit| hit.2).collect(),
             stats.candidates_examined,
         )
     }
-
     #[test]
     fn b288_searches_keep_the_copy_after_a_few_writes() {
         let _lock = vector_sq8_override_lock();
@@ -1997,7 +1869,6 @@ mod b234_vector_cache_snapshot_tests {
         let copied = || rt.db().vector_sq8_cache_vectors();
         assert_eq!(check(&rt, "the first search").0, SEEDED);
         assert_eq!(copied(), ROWS as u64);
-
         let _writer = Connection::enter(WRITER);
         let run = |statement: &str| {
             rt.execute_query(statement).expect(statement);
@@ -2055,20 +1926,19 @@ mod b234_vector_cache_snapshot_tests {
         for (step, write, expected) in steps {
             write();
             let (found, examined) = check(&rt, step);
-            assert_eq!(found, expected, "{step}");
-            assert_eq!(copied(), ROWS as u64, "new copy after: {step}");
-            assert!(examined < ROWS as u64, "{step}: read {examined} rows");
+            assert_eq!(found, expected);
+            assert_eq!(copied(), ROWS as u64);
+            assert!(examined < ROWS as u64);
         }
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         run("DELETE FROM v WHERE content = 'c2'");
         let (found, examined) = check(&rt, "checkpoint and delete");
         assert_eq!(found, ["best", "c3", "c4", "c5", "c6"]);
-        assert!(examined >= ROWS as u64 - 3, "read only {examined} rows");
+        assert!(examined >= ROWS as u64 - 3);
         let (found, examined) = check(&rt, "the search after it");
         assert_eq!(found, ["best", "c3", "c4", "c5", "c6"]);
-        assert!(examined < ROWS as u64 - 3, "read {examined} rows");
+        assert!(examined < ROWS as u64 - 3);
     }
-
     #[test]
     fn b288_many_writes_make_one_new_copy() {
         let _lock = vector_sq8_override_lock();
@@ -2077,22 +1947,19 @@ mod b234_vector_cache_snapshot_tests {
         check(&rt, "the first search");
         let _writer = Connection::enter(WRITER);
         for row in 0..65 {
-            assert_eq!(copied(), ROWS as u64, "{row} new rows");
+            assert_eq!(copied(), ROWS as u64);
             rt.exec(INSERT_BEST);
             check(&rt, "insert");
         }
         assert_eq!(copied(), ROWS as u64 + 65);
     }
-
     fn options(dir: &tempfile::TempDir) -> RedDBOptions {
         RedDBOptions::persistent(dir.path().join("vectors.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true)
             .with_auto_checkpoint(0)
     }
-
     struct Random(u64);
-
     impl Random {
         fn below(&mut self, limit: u64) -> u64 {
             self.0 = self
@@ -2101,33 +1968,27 @@ mod b234_vector_cache_snapshot_tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             (self.0 >> 33) % limit
         }
-
         fn vector(&mut self) -> String {
             let angle = self.below(64) as f32 * std::f32::consts::TAU / 64.0;
             format!("[{:.5}, {:.5}, 0.0, 0.0]", angle.cos(), angle.sin())
         }
     }
-
     #[test]
     fn b288_random_writes_match_a_full_scan_1() {
         random_writes_match_a_full_scan(0..2);
     }
-
     #[test]
     fn b288_random_writes_match_a_full_scan_2() {
         random_writes_match_a_full_scan(2..4);
     }
-
     #[test]
     fn b288_random_writes_match_a_full_scan_3() {
         random_writes_match_a_full_scan(4..6);
     }
-
     #[test]
     fn b288_random_writes_match_a_full_scan_4() {
         random_writes_match_a_full_scan(6..8);
     }
-
     fn random_writes_match_a_full_scan(cases: std::ops::Range<u64>) {
         let _lock = vector_sq8_override_lock();
         for case in cases {
@@ -2193,7 +2054,7 @@ mod b234_vector_cache_snapshot_tests {
                     23..=24 if paged => {
                         early.clear();
                         drop(rt);
-                        rt = RedDBRuntime::with_options(options(&dir)).expect("reopen");
+                        rt = RedDBRuntime::with_options(options(&dir)).expect("");
                         rt.stop_background_tasks_for_test();
                         ("reopen", true)
                     }
@@ -2208,7 +2069,6 @@ mod b234_vector_cache_snapshot_tests {
                 };
                 *done.entry(action.0).or_default() += usize::from(action.1);
                 drop(writer);
-
                 let query = random.vector();
                 let filter = ["", "", "WHERE bucket = 2"][random.below(3) as usize];
                 let mut compare = |frame: &StatementExecutionFrame, who: &str| {
@@ -2218,10 +2078,7 @@ mod b234_vector_cache_snapshot_tests {
                     let (expected, full) = search(&rt, frame, &sql("EXACT"), false);
                     for mode in ["EXACT", "EXACT", "APPROXIMATE"] {
                         let (hits, stats) = search(&rt, frame, &sql(mode), true);
-                        assert_eq!(
-                            hits, expected,
-                            "case {case}, step {step} ({action:?}), {who}, {mode} {filter}"
-                        );
+                        assert_eq!(hits, expected);
                         with_copy +=
                             usize::from(stats.candidates_examined < full.candidates_examined / 2);
                     }
@@ -2244,11 +2101,11 @@ mod b234_vector_cache_snapshot_tests {
                     }
                 }
             }
-            assert!(found > 500, "case {case}: found {found}");
-            assert!(with_copy > 50, "case {case}: {with_copy} used the copy");
-            assert_eq!(refused > 0, policy, "case {case}: refused {refused}");
+            assert!(found > 500);
+            assert!(with_copy > 50);
+            assert_eq!(refused > 0, policy);
             for action in ["insert", "move", "delete", "commit", "rollback"] {
-                assert!(done.get(action) > Some(&1), "case {case}: {done:?}");
+                assert!(done.get(action) > Some(&1));
             }
         }
     }

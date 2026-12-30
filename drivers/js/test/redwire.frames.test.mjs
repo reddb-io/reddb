@@ -3,7 +3,6 @@ import { EventEmitter } from 'node:events'
 import test from 'node:test'
 import { FrameReader, MessageKind } from '../src/redwire.js'
 import { countFrameCopies } from '../../js-client/test/fixtures/frame-reader.mjs'
-
 function frame(size) {
   const bytes = new Uint8Array(size)
   new DataView(bytes.buffer).setUint32(0, size, true)
@@ -11,7 +10,6 @@ function frame(size) {
   bytes.fill(42, 16)
   return bytes
 }
-
 test('the legacy reader waits for a complete frame before joining fragments', async () => {
   const socket = new EventEmitter()
   const reader = new FrameReader(socket)
@@ -25,7 +23,6 @@ test('the legacy reader waits for a complete frame before joining fragments', as
   assert.deepEqual((await pending).payload, bytes.subarray(16))
   assert.ok(copied <= 2 * bytes.length, `copied ${copied} bytes`)
 })
-
 test('the legacy reader drains complete frames and rejects a truncated tail', async () => {
   const socket = new EventEmitter()
   const reader = new FrameReader(socket)

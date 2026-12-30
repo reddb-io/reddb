@@ -5,14 +5,14 @@ use reddb_types::Value;
 use runtime_ext::RuntimeTestExt;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn uint_at(result: &RuntimeQueryResult, row: usize, column: &str) -> u64 {
     match result.result.records[row].get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) => *value as u64,
-        other => panic!("expected integer at row {row} column {column}, got {other:?}"),
+        other => panic!("{row} {column} {other:?}"),
     }
 }
 
@@ -31,17 +31,12 @@ fn seed(n: usize) -> RedDBRuntime {
 fn unfiltered_scan_streams_every_row_through_the_channel() {
     const N: usize = 300;
     let rt = seed(N);
-
     let result = rt.exec("SELECT * FROM t");
     assert_eq!(result.result.records.len(), N);
-
     let mut ids: Vec<u64> = (0..N).map(|i| uint_at(&result, i, "id")).collect();
     ids.sort_unstable();
     let expected: Vec<u64> = (0..N as u64).collect();
-    assert_eq!(
-        ids, expected,
-        "every id appears exactly once across the chunks"
-    );
+    assert_eq!(ids, expected);
 }
 
 #[test]
@@ -74,7 +69,7 @@ fn aggregate_count_is_preserved_after_streaming_reroute() {
             Value::Integer(v) => Some(*v as u64),
             _ => None,
         })
-        .expect("count column present");
+        .expect("");
     assert_eq!(count, 123);
 }
 
@@ -87,7 +82,6 @@ fn join_ordering_is_preserved_after_streaming_reroute() {
     rt.exec(
         "INSERT INTO orders (id, user_id, total) VALUES (10, 1, 100), (11, 2, 200), (12, 1, 50)",
     );
-
     let result = rt.exec(
         "SELECT orders.id AS oid FROM orders \
              JOIN users ON orders.user_id = users.id \
@@ -96,7 +90,7 @@ fn join_ordering_is_preserved_after_streaming_reroute() {
     let ids: Vec<u64> = (0..result.result.records.len())
         .map(|i| uint_at(&result, i, "oid"))
         .collect();
-    assert_eq!(ids, vec![10, 11, 12], "join output stays in ORDER BY order");
+    assert_eq!(ids, vec![10, 11, 12]);
 }
 
 #[test]
@@ -104,12 +98,7 @@ fn snapshot_is_stable_across_a_streamed_scan() {
     let rt = seed(200);
     let before = rt.exec("SELECT * FROM t");
     assert_eq!(before.result.records.len(), 200);
-
     rt.exec("INSERT INTO t (id, name) VALUES (200, 'row200')");
     let after = rt.exec("SELECT * FROM t");
-    assert_eq!(
-        after.result.records.len(),
-        201,
-        "later snapshot sees the new row"
-    );
+    assert_eq!(after.result.records.len(), 201);
 }

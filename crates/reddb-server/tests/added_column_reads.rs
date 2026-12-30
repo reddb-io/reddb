@@ -23,7 +23,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str, columns: &[&str]) -> Vec<Row> {
                 .map(|column| match record.get(column) {
                     None | Some(Value::Null) => None,
                     Some(Value::Integer(value) | Value::BigInt(value)) => Some(*value),
-                    other => panic!("{sql}: expected an integer {column}, found {other:?}"),
+                    other => panic!("{sql} {column} {other:?}"),
                 })
                 .collect()
         })
@@ -44,12 +44,12 @@ fn assert_reads(runtime: &RedDBRuntime, table: &str, columns: &[&str], expected:
         "WHERE id >= 1 AND id < 100000",
     ] {
         let sql = format!("SELECT {list} FROM {table} {form}");
-        assert_eq!(rows(runtime, &sql, columns), expected, "{sql}");
+        assert_eq!(rows(runtime, &sql, columns), expected);
     }
     for row in expected.iter().take(20) {
-        let id = row[0].expect("id");
+        let id = row[0].expect("");
         let sql = format!("SELECT {list} FROM {table} WHERE id = {id}");
-        assert_eq!(rows(runtime, &sql, columns), [row.clone()], "{sql}");
+        assert_eq!(rows(runtime, &sql, columns), [row.clone()]);
         for (column, value) in columns.iter().zip(row) {
             let condition = match value {
                 Some(value) => format!("{column} = {value}"),
@@ -57,7 +57,7 @@ fn assert_reads(runtime: &RedDBRuntime, table: &str, columns: &[&str], expected:
             };
             let condition = format!("{condition} AND id BETWEEN {id} AND {id}");
             let sql = format!("SELECT {list} FROM {table} WHERE {condition}");
-            assert_eq!(rows(runtime, &sql, columns), [row.clone()], "{sql}");
+            assert_eq!(rows(runtime, &sql, columns), [row.clone()]);
         }
     }
     let copy = format!("copy_of_{table}");
@@ -74,15 +74,15 @@ fn assert_reads(runtime: &RedDBRuntime, table: &str, columns: &[&str], expected:
         ],
     );
     let sql = format!("SELECT * FROM {copy}");
-    assert_eq!(rows(runtime, &sql, columns), expected, "copy of {table}");
+    assert_eq!(rows(runtime, &sql, columns), expected);
     run(runtime, &[&format!("DROP TABLE {copy}")]);
 }
 
 #[test]
 fn a_row_shows_every_added_column_before_and_after_a_restart() {
-    let directory = tempfile::tempdir().expect("database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("added.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let columns = ["id", "a", "b", "c"];
     let runtime = open();
     run(
@@ -103,7 +103,6 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
         vec![Some(5), Some(50), Some(500)],
     ];
     assert_reads(&runtime, "t", &columns[..3], &expected);
-
     run(
         &runtime,
         &[
@@ -132,8 +131,7 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
     expected[0][3] = Some(1000);
     expected.remove(6);
     assert_reads(&runtime, "t", &columns, &expected);
-
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     drop(runtime);
     let runtime = open();
     assert_reads(&runtime, "t", &columns, &expected);
@@ -159,7 +157,7 @@ fn a_row_shows_every_added_column_before_and_after_a_restart() {
 
 #[test]
 fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(
         &runtime,
         &[
@@ -197,7 +195,7 @@ fn a_row_keeps_its_columns_after_another_one_is_dropped_or_renamed() {
 #[test]
 fn an_index_on_an_added_column_finds_the_rows_and_their_values() {
     for kind in ["BTREE", "HASH"] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         run(
             &runtime,
             &[
@@ -223,11 +221,7 @@ fn an_index_on_an_added_column_finds_the_rows_and_their_values() {
             "SELECT id, a, b FROM t WHERE b IN (300, 400, 500)",
             "SELECT id, a, b FROM t WHERE b > 0 ORDER BY b DESC LIMIT 3",
         ] {
-            assert_eq!(
-                rows(&runtime, sql, &["id", "a", "b"]),
-                expected[2..],
-                "{kind}: {sql}"
-            );
+            assert_eq!(rows(&runtime, sql, &["id", "a", "b"]), expected[2..]);
         }
         run(
             &runtime,
@@ -244,7 +238,7 @@ fn an_index_on_an_added_column_finds_the_rows_and_their_values() {
 
 #[test]
 fn another_connection_reads_the_added_column() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let columns = ["id", "a", "b"];
     set_current_connection_id(1);
     run(
@@ -273,10 +267,10 @@ fn another_connection_reads_the_added_column() {
 
 #[test]
 fn a_large_table_shows_the_added_column() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let insert = |columns: &str, values: Vec<String>| {
         let sql = format!("INSERT INTO t ({columns}) VALUES {}", values.join(", "));
-        runtime.execute_query(&sql).expect("insert rows");
+        runtime.execute_query(&sql).expect("");
     };
     run(&runtime, &["CREATE TABLE t (id INT, a INT)"]);
     for start in (1..=12_000).step_by(1_000) {

@@ -55,14 +55,12 @@ impl RedDb for SlowMock {
     type AskStreamStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<AskStreamEvent, Status>> + Send + 'static>,
     >;
-
     type StreamWalRecordsStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
     >;
     type StreamWalBidiStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
     >;
-
     async fn stream_wal_records(
         &self,
         _request: Request<WalStreamRequest>,
@@ -71,7 +69,6 @@ impl RedDb for SlowMock {
             "topology mock does not serve WAL records",
         ))
     }
-
     async fn stream_wal_bidi(
         &self,
         _request: Request<tonic::Streaming<WalStreamBidiRequest>>,
@@ -80,7 +77,6 @@ impl RedDb for SlowMock {
             "topology mock does not serve bidi WAL records",
         ))
     }
-
     async fn kv_watch(
         &self,
         _request: Request<KvWatchRequest>,
@@ -89,7 +85,6 @@ impl RedDb for SlowMock {
             std::iter::empty::<Result<KvWatchEvent, Status>>(),
         ))))
     }
-
     async fn ask_stream(
         &self,
         _request: Request<AskRequest>,
@@ -98,7 +93,6 @@ impl RedDb for SlowMock {
             std::iter::empty::<Result<AskStreamEvent, Status>>(),
         ))))
     }
-
     async fn query(&self, _request: Request<QueryRequest>) -> Result<Response<QueryReply>, Status> {
         tokio::time::sleep(RTT).await;
         Ok(Response::new(QueryReply {
@@ -115,7 +109,6 @@ impl RedDb for SlowMock {
             affected_rows: 0,
         }))
     }
-
     async fn query_causal(
         &self,
         request: Request<CausalQueryRequest>,
@@ -127,14 +120,13 @@ impl RedDb for SlowMock {
                 "mock replica has not replayed the bookmark",
             ));
         }
-        let query = request.query.expect("causal RPC carries SQL");
+        let query = request.query.expect("");
         let reply = self.query(Request::new(query)).await?.into_inner();
         Ok(Response::new(CausalQueryReply {
             query: Some(reply),
             ..Default::default()
         }))
     }
-
     async fn create_row(
         &self,
         _request: Request<JsonCreateRequest>,
@@ -145,9 +137,7 @@ impl RedDb for SlowMock {
             ..EntityReply::default()
         }))
     }
-
     stub_rpc!(create_row_typed, TypedCreateRowRequest, EntityReply);
-
     async fn batch_insert(
         &self,
         _request: Request<tonic::Streaming<BatchInsertChunk>>,
@@ -326,8 +316,8 @@ async fn spawn_labeled_tracking_mock(
 ) -> (SocketAddr, oneshot::Sender<()>, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind mock gRPC listener");
-    let addr = listener.local_addr().expect("mock listener address");
+        .expect("");
+    let addr = listener.local_addr().expect("");
     let incoming = TcpListenerStream::new(listener);
     let (tx, rx) = oneshot::channel::<()>();
     let write_calls = Arc::new(AtomicUsize::new(0));
@@ -349,14 +339,11 @@ async fn spawn_labeled_tracking_mock(
 }
 
 fn endpoint_label(result: &reddb_client::QueryResult) -> &str {
-    let row = result.rows.first().expect("one row");
-    let (_, value) = row
-        .iter()
-        .find(|(name, _)| name == "endpoint")
-        .expect("endpoint column");
+    let row = result.rows.first().expect("");
+    let (_, value) = row.iter().find(|(name, _)| name == "endpoint").expect("");
     match value {
         ValueOut::String(s) => s,
-        other => panic!("endpoint should be a string, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -368,9 +355,7 @@ async fn drive_pooled(client: Arc<GrpcClient>) -> Duration {
         handles.push(tokio::spawn(async move { c.query("select 1").await }));
     }
     for h in handles {
-        h.await
-            .expect("task join")
-            .expect("query should succeed against the slow mock");
+        h.await.expect("").expect("");
     }
     start.elapsed()
 }
@@ -389,9 +374,7 @@ async fn drive_legacy_mutex(client: Arc<Mutex<RedDBClient>>) -> Duration {
         }));
     }
     for h in handles {
-        h.await
-            .expect("task join")
-            .expect("query should succeed against the slow mock");
+        h.await.expect("").expect("");
     }
     start.elapsed()
 }
@@ -403,47 +386,24 @@ async fn pool_runs_queries_in_parallel_vs_legacy_mutex_baseline() {
     let pooled_client = Arc::new(
         GrpcClient::connect_with_pool_size(url.clone(), 4)
             .await
-            .expect("connect pooled"),
+            .expect(""),
     );
     let pooled_elapsed = drive_pooled(pooled_client).await;
     let legacy_client = Arc::new(Mutex::new(
-        RedDBClient::connect(&url, None)
-            .await
-            .expect("connect legacy"),
+        RedDBClient::connect(&url, None).await.expect(""),
     ));
     let legacy_elapsed = drive_legacy_mutex(legacy_client).await;
-    let single_pool_client = Arc::new(
-        GrpcClient::connect_with_pool_size(url, 1)
-            .await
-            .expect("connect pool=1"),
-    );
+    let single_pool_client = Arc::new(GrpcClient::connect_with_pool_size(url, 1).await.expect(""));
     let single_pool_elapsed = drive_pooled(single_pool_client).await;
-
     eprintln!(
         "concurrency: pool=4={:?} pool=1={:?} legacy_mutex={:?} (RTT={:?}, N={N})",
         pooled_elapsed, single_pool_elapsed, legacy_elapsed, RTT
     );
-
     let _ = shutdown.send(());
-    assert!(
-        pooled_elapsed < RTT * 5,
-        "pooled run took {:?}; expected close to {:?}",
-        pooled_elapsed,
-        RTT
-    );
+    assert!(pooled_elapsed < RTT * 5);
     let serial_floor = RTT * (N as u32) * 4 / 5;
-    assert!(
-        legacy_elapsed >= serial_floor,
-        "legacy mutex baseline took {:?}; expected >= {:?}",
-        legacy_elapsed,
-        serial_floor
-    );
-    assert!(
-        pooled_elapsed * 2 < legacy_elapsed,
-        "pool_size=4 ({:?}) should be << legacy mutex ({:?})",
-        pooled_elapsed,
-        legacy_elapsed
-    );
+    assert!(legacy_elapsed >= serial_floor);
+    assert!(pooled_elapsed * 2 < legacy_elapsed);
     let _ = single_pool_elapsed;
 }
 
@@ -453,7 +413,6 @@ async fn generic_query_stays_on_primary_and_causal_query_rejects_a_stale_replica
     let (replica_addr, replica_shutdown) = spawn_labeled_mock("replica").await;
     let primary_url = format!("http://{primary_addr}");
     let replica_url = format!("http://{replica_addr}");
-
     let client = GrpcClient::connect_cluster_with_pool_size(
         primary_url.clone(),
         vec![replica_url.clone()],
@@ -461,22 +420,13 @@ async fn generic_query_stays_on_primary_and_causal_query_rejects_a_stale_replica
         1,
     )
     .await
-    .expect("connect cluster");
+    .expect("");
     client.update_membership(ClusterMembership::from_uri_addresses(
         primary_url.clone(),
         vec![replica_url.clone()],
     ));
-
-    let generic = client
-        .query("select endpoint")
-        .await
-        .expect("generic query");
-    assert_eq!(
-        endpoint_label(&generic),
-        "primary",
-        "arbitrary SQL stays on the primary because SELECT may be effectful"
-    );
-
+    let generic = client.query("select endpoint").await.expect("");
+    assert_eq!(endpoint_label(&generic), "primary");
     let causal = client
         .query_causal(
             "select endpoint",
@@ -484,13 +434,8 @@ async fn generic_query_stays_on_primary_and_causal_query_rejects_a_stale_replica
             CausalReadOptions::with_deadline(Duration::from_millis(1)),
         )
         .await
-        .expect("causal read");
-    assert_eq!(
-        endpoint_label(&causal),
-        "primary",
-        "stale replica must not serve a read carrying a causal token"
-    );
-
+        .expect("");
+    assert_eq!(endpoint_label(&causal), "primary");
     let _ = primary_shutdown.send(());
     let _ = replica_shutdown.send(());
 }
@@ -503,7 +448,6 @@ async fn query_options_route_each_read_consistency_level_with_lagging_replica() 
     let primary_url = format!("http://{primary_addr}");
     let stale_url = format!("http://{stale_addr}");
     let fresh_url = format!("http://{fresh_addr}");
-
     let client = GrpcClient::connect_cluster_with_pool_size(
         primary_url.clone(),
         vec![stale_url.clone(), fresh_url.clone()],
@@ -511,7 +455,7 @@ async fn query_options_route_each_read_consistency_level_with_lagging_replica() 
         1,
     )
     .await
-    .expect("connect cluster");
+    .expect("");
     client.update_membership(ClusterMembership {
         primary: WireEndpoint {
             addr: primary_url.clone(),
@@ -536,17 +480,11 @@ async fn query_options_route_each_read_consistency_level_with_lagging_replica() 
         ],
         epoch: 1,
     });
-
     let strong = client
         .query_with_options("select endpoint", QueryOptions::strong())
         .await
-        .expect("strong read");
-    assert_eq!(
-        endpoint_label(&strong),
-        "primary",
-        "strong reads must route to the primary/range-owner path"
-    );
-
+        .expect("");
+    assert_eq!(endpoint_label(&strong), "primary");
     let causal = client
         .query_with_options(
             "select endpoint",
@@ -556,38 +494,25 @@ async fn query_options_route_each_read_consistency_level_with_lagging_replica() 
             ),
         )
         .await
-        .expect("causal read");
-    assert_eq!(
-        endpoint_label(&causal),
-        "primary",
-        "causal reads must not use replicas behind the session token"
-    );
-
+        .expect("");
+    assert_eq!(endpoint_label(&causal), "primary");
     let bounded = client
         .query_with_options(
             "select endpoint",
             QueryOptions::bounded_staleness(Duration::from_millis(50)),
         )
         .await
-        .expect("bounded-staleness read");
-    assert_eq!(
-        endpoint_label(&bounded),
-        "fresh",
-        "bounded-staleness reads must skip replicas outside the lag bound"
-    );
+        .expect("");
+    assert_eq!(endpoint_label(&bounded), "fresh");
     let mut seen = std::collections::BTreeSet::new();
     for _ in 0..8 {
         let local = client
             .query_with_options("select endpoint", QueryOptions::local())
             .await
-            .expect("local read");
+            .expect("");
         seen.insert(endpoint_label(&local).to_string());
     }
-    assert!(
-        seen.contains("stale") && !seen.contains("primary"),
-        "local reads may use any healthy replica without blocking on freshness: {seen:?}"
-    );
-
+    assert!(seen.contains("stale") && !seen.contains("primary"));
     let _ = primary_shutdown.send(());
     let _ = stale_shutdown.send(());
     let _ = fresh_shutdown.send(());
@@ -599,7 +524,6 @@ async fn topology_promotion_moves_strong_reads_and_writes_to_the_new_primary() {
     let (new_addr, new_shutdown, new_writes) = spawn_labeled_tracking_mock("new-primary").await;
     let old_url = format!("http://{old_addr}");
     let new_url = format!("http://{new_addr}");
-
     let client = GrpcClient::connect_cluster_with_pool_size(
         old_url.clone(),
         vec![new_url.clone()],
@@ -607,8 +531,7 @@ async fn topology_promotion_moves_strong_reads_and_writes_to_the_new_primary() {
         1,
     )
     .await
-    .expect("connect initial topology");
-
+    .expect("");
     client
         .apply_membership(&ClusterMembership {
             primary: WireEndpoint {
@@ -625,32 +548,24 @@ async fn topology_promotion_moves_strong_reads_and_writes_to_the_new_primary() {
             epoch: 2,
         })
         .await
-        .expect("apply promoted topology");
-
-    assert_eq!(
-        client.endpoint(),
-        old_url,
-        "URI seed remains diagnostic history"
-    );
+        .expect("");
+    assert_eq!(client.endpoint(), old_url);
     assert_eq!(client.active_endpoint(), new_url);
     assert_eq!(client.replica_endpoints(), [old_url]);
-
     let strong = client
         .query_with_options("select endpoint", QueryOptions::strong())
         .await
-        .expect("strong read after promotion");
+        .expect("");
     assert_eq!(endpoint_label(&strong), "new-primary");
-
     client
         .insert(
             "items",
             &JsonValue::object([("name", JsonValue::string("after-promotion"))]),
         )
         .await
-        .expect("write after promotion");
+        .expect("");
     assert_eq!(new_writes.load(Ordering::Acquire), 1);
     assert_eq!(old_writes.load(Ordering::Acquire), 0);
-
     let _ = old_shutdown.send(());
     let _ = new_shutdown.send(());
 }

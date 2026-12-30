@@ -20,7 +20,6 @@ impl AllShortestPaths {
         };
         let mut paths: Vec<Path> = Vec::new();
         let mut nodes_visited = 0;
-
         fn find_all(
             graph: &GraphStore,
             current_path: Path,
@@ -32,14 +31,12 @@ impl AllShortestPaths {
         ) {
             let current = current_path.nodes.last().unwrap().clone();
             *nodes_visited += 1;
-
             if remaining_depth == 0 {
                 if current == target {
                     paths.push(current_path);
                 }
                 return;
             }
-
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&current) {
                 if !visited_in_path.contains(&neighbor) {
                     visited_in_path.insert(neighbor.clone());
@@ -57,7 +54,6 @@ impl AllShortestPaths {
                 }
             }
         }
-
         let mut visited_in_path: HashSet<String> = HashSet::new();
         visited_in_path.insert(source.to_string());
         find_all(
@@ -69,7 +65,6 @@ impl AllShortestPaths {
             &mut paths,
             &mut nodes_visited,
         );
-
         AllPathsResult {
             paths,
             nodes_visited,

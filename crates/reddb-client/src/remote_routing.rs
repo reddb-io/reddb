@@ -25,12 +25,10 @@ const MAX_MOVED_RETRIES: usize = 4;
 type SharedTransport = Arc<dyn Transport>;
 
 pub(crate) fn check_moved_redirect(moved: &reddb_wire::MovedRedirect) -> Result<()> {
-    if moved.reason.trim().eq_ignore_ascii_case("transaction") {
-        return Err(ClientError::new(
-            ErrorCode::Protocol,
-            "MOVED (transaction) is non-retryable",
-        ));
-    }
+    crate::bail_if!(
+        moved.reason.trim().eq_ignore_ascii_case("transaction"),
+        ClientError::new(ErrorCode::Protocol, "MOVED (transaction) is non-retryable",)
+    );
     Ok(())
 }
 
@@ -48,7 +46,6 @@ impl ConnectionMode {
             Self::ReadOnly => "read-only",
         }
     }
-
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "read-write" | "read_write" | "readwrite" | "rw" => Ok(Self::ReadWrite),
@@ -77,7 +74,6 @@ impl RoutingMode {
             Self::SingleEndpoint => "single-endpoint",
         }
     }
-
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
@@ -91,7 +87,6 @@ impl RoutingMode {
             )),
         }
     }
-
     fn to_u8(self) -> u8 {
         match self {
             Self::Auto => 0,
@@ -99,7 +94,6 @@ impl RoutingMode {
             Self::SingleEndpoint => 2,
         }
     }
-
     fn from_u8(raw: u8) -> Self {
         match raw {
             1 => Self::Direct,
@@ -122,32 +116,26 @@ impl ClientConnectOptions {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_mode(mut self, mode: ConnectionMode) -> Self {
         self.mode = Some(mode);
         self
     }
-
     pub fn with_routing(mut self, routing: RoutingMode) -> Self {
         self.routing = Some(routing);
         self
     }
-
     pub fn with_max_lag_ms(mut self, max_lag_ms: u64) -> Self {
         self.max_lag_ms = Some(max_lag_ms);
         self
     }
-
     pub fn with_allow_primary_fallback(mut self, allow: bool) -> Self {
         self.allow_primary_fallback = Some(allow);
         self
     }
-
     pub fn with_cluster_http_seed(mut self, seed: impl Into<String>) -> Self {
         self.cluster_http_seed = Some(seed.into());
         self
     }
-
     pub fn effective_allow_primary_fallback(&self) -> bool {
         self.allow_primary_fallback
             .unwrap_or(self.mode.unwrap_or_default() != ConnectionMode::ReadOnly)
@@ -577,18 +565,16 @@ impl RemoteRouter {
     fn current_routing_mode(&self) -> RoutingMode {
         RoutingMode::from_u8(self.effective_routing.load(Ordering::Acquire))
     }
-
     fn is_single_endpoint(&self) -> bool {
         self.current_routing_mode() == RoutingMode::SingleEndpoint
     }
-
     fn reject_if_read_only_mutation(&self, reason: &str) -> Result<()> {
-        if self.mode == ConnectionMode::ReadOnly {
-            return Err(ClientError::new(ErrorCode::ReadOnly, reason));
-        }
+        crate::bail_if!(
+            self.mode == ConnectionMode::ReadOnly,
+            ClientError::new(ErrorCode::ReadOnly, reason)
+        );
         Ok(())
     }
-
     fn check_sql_for_connection_mode(&self, sql: &str) -> Result<()> {
         if self.mode != ConnectionMode::ReadOnly {
             return Ok(());
@@ -608,11 +594,9 @@ impl RemoteRouter {
             "read-only connection rejected mutating or read-write SQL statement",
         ))
     }
-
     fn supports_causal_queries(&self) -> bool {
         matches!(self.template.protocol.as_str(), "grpc" | "grpcs")
     }
-
     fn ensure_causal_supported(&self, options: Option<&QueryOptions>) -> Result<()> {
         if let Some(QueryOptions {
             consistency: ReadConsistency::Causal { .. },
@@ -631,12 +615,10 @@ impl RemoteRouter {
         Ok(())
     }
     async fn endpoint(&self, state: &mut RoutingState, address: &str) -> Result<SharedTransport> {
-        if state.closed {
-            return Err(ClientError::new(
-                ErrorCode::ClientClosed,
-                "connection is closed",
-            ));
-        }
+        crate::bail_if!(
+            state.closed,
+            ClientError::new(ErrorCode::ClientClosed, "connection is closed",)
+        );
         if let Some(client) = state.clients.get(address) {
             return Ok(Arc::clone(client));
         }
@@ -648,7 +630,6 @@ impl RemoteRouter {
             .insert(address.to_string(), Arc::clone(&client));
         Ok(client)
     }
-
     async fn refresh(&self, state: &mut RoutingState) {
         if self.is_single_endpoint()
             || state.closed
@@ -663,7 +644,6 @@ impl RemoteRouter {
             let _ = self.refresh_cluster_topology(state).await;
         }
     }
-
     async fn probe_auto_routing(&self, state: &mut RoutingState) {
         state.last_refresh = Some(Instant::now());
         let pr_probe = self.refresh_membership(state).await;
@@ -677,7 +657,6 @@ impl RemoteRouter {
             pr_probe.advertised_remote_peers + cluster_probe.advertised_remote_peers;
         let reachable_remote =
             pr_probe.reachable_remote_peers + cluster_probe.reachable_remote_peers;
-
         if !saw_any || (advertised_remote > 0 && reachable_remote == 0) {
             self.effective_routing
                 .store(RoutingMode::SingleEndpoint.to_u8(), Ordering::Release);
@@ -693,7 +672,6 @@ impl RemoteRouter {
                 .store(RoutingMode::Direct.to_u8(), Ordering::Release);
         }
     }
-
     async fn refresh_membership(&self, state: &mut RoutingState) -> ProbeSummary {
         let mut summary = ProbeSummary::default();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -803,7 +781,6 @@ impl RemoteRouter {
         }
         summary
     }
-
     async fn fetch_cluster_topology_json(&self, state: &RoutingState) -> Option<serde_json::Value> {
         let protocol = self.template.protocol.as_str();
         if matches!(protocol, "http" | "https") {
@@ -844,7 +821,6 @@ impl RemoteRouter {
         .await
         .ok()?
     }
-
     async fn refresh_cluster_topology(&self, state: &mut RoutingState) -> ProbeSummary {
         let mut summary = ProbeSummary::default();
         let Some(json) = self.fetch_cluster_topology_json(state).await else {
@@ -868,7 +844,6 @@ impl RemoteRouter {
             "grpc" | "grpcs" => "owner_grpc_addr",
             _ => "owner_redwire_addr",
         };
-
         let mut peer_addr_by_id = HashMap::new();
         if let Some(peers) = json.get("peers").and_then(serde_json::Value::as_array) {
             for p in peers {
@@ -882,11 +857,9 @@ impl RemoteRouter {
                 }
             }
         }
-
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut parsed_routes = Vec::with_capacity(ranges.len());
         let mut probed_addrs: HashMap<String, bool> = HashMap::new();
-
         for r in ranges {
             let raw_owner = r
                 .get(owner_addr_field)
@@ -923,7 +896,6 @@ impl RemoteRouter {
                     continue;
                 }
             }
-
             let mut hot_mirror_replica_addrs = Vec::new();
             if let Some(reps) = r
                 .get("hot_mirror_replicas")
@@ -969,7 +941,6 @@ impl RemoteRouter {
                     hot_mirror_replica_addrs.push(rep_addr);
                 }
             }
-
             let Ok(parsed_route) =
                 parse_topology_range_json(r, owner_addr, hot_mirror_replica_addrs)
             else {
@@ -977,25 +948,21 @@ impl RemoteRouter {
             };
             parsed_routes.push(parsed_route);
         }
-
         if !parsed_routes.is_empty() {
             state.cluster_cache.apply_topology_ranges(parsed_routes);
         }
         summary
     }
-
     async fn select(
         &self,
         route: SqlRoute,
         options: Option<&QueryOptions>,
     ) -> Result<SelectedEndpoint> {
         let mut state = self.state.lock().await;
-        if state.closed {
-            return Err(ClientError::new(
-                ErrorCode::ClientClosed,
-                "connection is closed",
-            ));
-        }
+        crate::bail_if!(
+            state.closed,
+            ClientError::new(ErrorCode::ClientClosed, "connection is closed",)
+        );
         self.ensure_causal_supported(options)?;
         if !self.is_single_endpoint()
             && state
@@ -1095,15 +1062,12 @@ impl RemoteRouter {
                     picked_replica = true;
                 }
             }
-            if !picked_replica
+            crate::bail_if!(!picked_replica
                 && self.mode == ConnectionMode::ReadOnly
-                && !self.allow_primary_fallback
-            {
-                return Err(ClientError::new(
+                && !self.allow_primary_fallback, ClientError::new(
                     ErrorCode::ReadOnly,
                     "no healthy replica satisfies read-only routing policy and allowPrimaryFallback=false",
                 ));
-            }
         }
         if route == SqlRoute::Begin {
             state.transaction = Some(address.clone());
@@ -1132,14 +1096,12 @@ impl RemoteRouter {
                     .replicas
                     .retain(|replica| replica.addr != address);
                 if forbid_primary_fallback {
-                    if self.mode == ConnectionMode::ReadOnly {
-                        return Err(ClientError::new(
+                    crate::bail_if!(self.mode == ConnectionMode::ReadOnly, ClientError::new(
                             ErrorCode::ReadOnly,
                             format!(
                                 "replica `{address}` unavailable and allowPrimaryFallback=false: {error}"
                             ),
                         ));
-                    }
                     return Err(error);
                 }
                 self.refresh(&mut state).await;
@@ -1157,7 +1119,6 @@ impl RemoteRouter {
             fell_back,
         })
     }
-
     async fn write_result<T>(&self, address: &str, result: Result<T>) -> Result<T> {
         if result
             .as_ref()
@@ -1171,7 +1132,6 @@ impl RemoteRouter {
         }
         result
     }
-
     async fn query_routed(
         &self,
         sql: &str,
@@ -1190,7 +1150,6 @@ impl RemoteRouter {
         })
         .await
     }
-
     fn grpc_causal_options(
         &self,
         options: Option<&QueryOptions>,
@@ -1208,7 +1167,6 @@ impl RemoteRouter {
         }
         Some(QueryOptions::causal(*bookmark, opts))
     }
-
     async fn query_operation<T, F, Fut>(
         &self,
         sql: &str,
@@ -1221,12 +1179,10 @@ impl RemoteRouter {
     {
         {
             let state = self.state.lock().await;
-            if state.closed {
-                return Err(ClientError::new(
-                    ErrorCode::ClientClosed,
-                    "connection is closed",
-                ));
-            }
+            crate::bail_if!(
+                state.closed,
+                ClientError::new(ErrorCode::ClientClosed, "connection is closed",)
+            );
         }
         self.check_sql_for_connection_mode(sql)?;
         self.ensure_causal_supported(options)?;
@@ -1276,21 +1232,17 @@ impl RemoteRouter {
                         .health
                         .observe_url(&selected.address, Outcome::Timeout);
                 }
-                if self.is_single_endpoint()
-                    || state.transaction.is_some()
-                    || state.session.is_some()
-                {
-                    return Err(error);
-                }
+                crate::bail_if!(
+                    self.is_single_endpoint()
+                        || state.transaction.is_some()
+                        || state.session.is_some(),
+                    error
+                );
                 if is_network {
                     state.clients.remove(&selected.address);
                 }
-                if route != SqlRoute::Replica {
-                    return Err(error);
-                }
-                if causal_fail_closed {
-                    return Err(error);
-                }
+                crate::bail_if!(route != SqlRoute::Replica, error);
+                crate::bail_if!(causal_fail_closed, error);
                 if !selected.is_primary {
                     state
                         .membership
@@ -1298,25 +1250,22 @@ impl RemoteRouter {
                         .retain(|replica| replica.addr != selected.address);
                 }
                 if !self.allow_primary_fallback {
-                    if self.mode == ConnectionMode::ReadOnly {
-                        return Err(ClientError::new(
+                    crate::bail_if!(
+                        self.mode == ConnectionMode::ReadOnly,
+                        ClientError::new(
                             ErrorCode::ReadOnly,
                             format!(
                                 "replica `{}` failed and allowPrimaryFallback=false: {error}",
                                 selected.address
                             ),
-                        ));
-                    }
+                        )
+                    );
                     return Err(error);
                 }
-                if selected.fell_back {
-                    return Err(error);
-                }
+                crate::bail_if!(selected.fell_back, error);
                 self.refresh(&mut state).await;
                 let primary = state.membership.primary.addr.clone();
-                if selected.is_primary && primary == selected.address {
-                    return Err(error);
-                }
+                crate::bail_if!(selected.is_primary && primary == selected.address, error);
                 let endpoint = self.endpoint(&mut state, &primary).await?;
                 drop(state);
                 operation(endpoint, true).await
@@ -1324,7 +1273,6 @@ impl RemoteRouter {
             Err(error) => Err(error),
         }
     }
-
     async fn query_for_key_routed(
         &self,
         collection: &str,
@@ -1347,26 +1295,21 @@ impl RemoteRouter {
                         % route.hot_mirror_replica_addrs.len();
                     return Ok(Some(route.hot_mirror_replica_addrs[idx].clone()));
                 }
-                if !self.allow_primary_fallback {
-                    return Err(ClientError::new(
+                crate::bail_if!(!self.allow_primary_fallback, ClientError::new(
                         ErrorCode::ReadOnly,
                         format!(
                             "no hot_mirror_replicas available for collection `{collection}` and allowPrimaryFallback=false"
                         ),
                     ));
-                }
             }
             Ok(Some(route.owner_addr.clone()))
         };
-
         let mut target = {
             let mut state = self.state.lock().await;
-            if state.closed {
-                return Err(ClientError::new(
-                    ErrorCode::ClientClosed,
-                    "connection is closed",
-                ));
-            }
+            crate::bail_if!(
+                state.closed,
+                ClientError::new(ErrorCode::ClientClosed, "connection is closed",)
+            );
             if state
                 .cluster_cache
                 .ranges_for_collection(collection)
@@ -1382,7 +1325,6 @@ impl RemoteRouter {
                 }
             }
         };
-
         let mut attempts = 0usize;
         loop {
             attempts += 1;
@@ -1402,12 +1344,13 @@ impl RemoteRouter {
                             .to_string();
                         routing_endpoint(&self.template.protocol, &updated)
                     };
-                    if attempts > MAX_MOVED_RETRIES {
-                        return Err(ClientError::new(
+                    crate::bail_if!(
+                        attempts > MAX_MOVED_RETRIES,
+                        ClientError::new(
                             ErrorCode::Protocol,
                             format!("MOVED retry budget exhausted (owner {})", moved.owner_addr),
-                        ));
-                    }
+                        )
+                    );
                     if self.mode == ConnectionMode::ReadOnly && !self.allow_primary_fallback {
                         let mut state = self.state.lock().await;
                         let _ = self.refresh_cluster_topology(&mut state).await;
@@ -1446,9 +1389,10 @@ impl RemoteRouter {
                         let mut state = self.state.lock().await;
                         state.clients.remove(&target);
                     }
-                    if !is_safe_read || !is_network || attempts > MAX_MOVED_RETRIES {
-                        return Err(error);
-                    }
+                    crate::bail_if!(
+                        !is_safe_read || !is_network || attempts > MAX_MOVED_RETRIES,
+                        error
+                    );
                     let mut state = self.state.lock().await;
                     let _ = self.refresh_cluster_topology(&mut state).await;
                     match pick_target(&state)? {
@@ -1607,7 +1551,6 @@ impl Transport for RemoteRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn parse_topology_range_json_defaults_legacy_fields_and_decodes_ordered_hex_bounds() {
         let legacy = serde_json::json!({
@@ -1622,12 +1565,11 @@ mod tests {
         });
         let route =
             parse_topology_range_json(&legacy, "http://127.0.0.1:8001".to_string(), Vec::new())
-                .expect("legacy range parses");
+                .expect("");
         assert_eq!(route.shard_key_mode, "hash");
         assert_eq!(route.lower_bound, None);
         assert_eq!(route.upper_bound, None);
         assert_eq!(route.logical_partition_id, None);
-
         let ordered = serde_json::json!({
             "collection": "telemetry",
             "range_id": 42,
@@ -1645,7 +1587,7 @@ mod tests {
             "http://127.0.0.1:8002".to_string(),
             vec!["http://127.0.0.1:8003".to_string()],
         )
-        .expect("ordered range parses");
+        .expect("");
         assert!(ordered_route.is_ordered());
         assert_eq!(ordered_route.lower_bound, Some(Vec::new()));
         assert_eq!(
@@ -1664,7 +1606,6 @@ mod tests {
             parse_topology_range_json(&bad_odd, "http://127.0.0.1:8002".to_string(), Vec::new())
                 .expect_err("odd-length hex must fail closed");
         assert_eq!(err.code, ErrorCode::Protocol);
-
         let bad_chars = serde_json::json!({
             "collection": "telemetry",
             "shard_key_mode": "ordered",

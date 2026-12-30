@@ -7,14 +7,14 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn plain(value: Option<&Value>) -> String {
-    match value.expect("a value") {
+    match value.expect("") {
         Value::Text(text) => text.to_string(),
         value => value.display_string(),
     }
 }
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn run(rt: &RedDBRuntime, sql: &str) {
@@ -25,9 +25,9 @@ fn run(rt: &RedDBRuntime, sql: &str) {
 fn script(rt: &RedDBRuntime, table: &str) -> String {
     let shown = rt
         .execute_query(&format!("SHOW CREATE TABLE {table}"))
-        .expect("SHOW CREATE TABLE");
+        .expect("");
     let Some(Value::Text(ddl)) = shown.result.records[0].get("ddl") else {
-        panic!("DDL text")
+        panic!()
     };
     ddl.to_string()
 }
@@ -102,12 +102,11 @@ fn columns_and_options_survive() {
         "durability = 'async_window(250)'",
         "PARTITION BY RANGE (\"count\")",
     ] {
-        assert!(ddl.contains(part), "{part} is missing in {ddl}");
+        assert!(ddl.contains(part));
     }
-    assert!(!ddl.contains("__pk_idx_"), "{ddl}");
+    assert!(!ddl.contains("__pk_idx_"));
     let ddl = ddl.replace(";\n", "; ");
-    assert!(!ddl.contains("created_at"), "{ddl}");
-
+    assert!(!ddl.contains("created_at"));
     let copy = copy(&rt, "t");
     run(&copy, "INSERT INTO t (short, checked) VALUES ('a', 1)");
     for (column, expected) in [
@@ -120,7 +119,7 @@ fn columns_and_options_survive() {
         ("computed", "-3"),
     ] {
         let sql = format!("SELECT {column} FROM t");
-        assert_eq!(text(&copy, &sql, column), expected, "{column}");
+        assert_eq!(text(&copy, &sql, column), expected);
     }
     for refused in [
         "INSERT INTO t (short, checked) VALUES ('a', 1)",
@@ -128,7 +127,7 @@ fn columns_and_options_survive() {
         "INSERT INTO t (short, checked, always) VALUES ('b', 1, 9)",
         "UPDATE t SET checked = 2",
     ] {
-        assert!(copy.execute_query(refused).is_err(), "{refused}");
+        assert!(copy.execute_query(refused).is_err());
     }
 }
 
@@ -154,7 +153,7 @@ fn indexes_versions_and_retention_survive() {
         "ALTER TABLE t SET VERSIONED = true",
         "ALTER TABLE t SET RETENTION 86400000 ms ON at",
     ] {
-        assert!(ddl.contains(part), "{part} is missing in {ddl}");
+        assert!(ddl.contains(part));
     }
     copy(&rt, "t");
 }
@@ -183,13 +182,13 @@ fn a_hypertable_stays_a_hypertable() {
         "ALTER TABLE complete SET APPEND_ONLY = false",
         "CREATE INDEX hosts ON complete (host) USING HASH",
     ] {
-        assert!(ddl.contains(part), "{part} is missing in {ddl}");
+        assert!(ddl.contains(part));
     }
     for table in ["plain", "complete"] {
         let made = copy(&rt, table);
         let (made, own) = (made.db(), rt.db());
-        let spec = made.hypertables().get(table).expect("a hypertable");
-        let own = own.hypertables().get(table).expect("a hypertable");
+        let spec = made.hypertables().get(table).expect("");
+        let own = own.hypertables().get(table).expect("");
         assert_eq!(spec.time_column, own.time_column);
         assert_eq!(spec.chunk_interval_ns, own.chunk_interval_ns);
         assert_eq!(spec.default_ttl_ns, own.default_ttl_ns);
@@ -203,10 +202,10 @@ fn a_hypertable_stays_a_hypertable() {
 
 #[test]
 fn a_dropped_hypertable_stays_dropped_after_a_restart() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(folder.path().join("data.rdb"));
     {
-        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         run(
             &rt,
             "CREATE HYPERTABLE plain TIME_COLUMN ts CHUNK_INTERVAL '1h'",
@@ -215,9 +214,9 @@ fn a_dropped_hypertable_stays_dropped_after_a_restart() {
         run(&rt, "DROP TABLE plain");
         run(&rt, "CREATE TABLE plain (id INT)");
         run(&rt, "INSERT INTO plain (id) VALUES (7)");
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
     }
-    let rt = RedDBRuntime::with_options(options).expect("restart");
+    let rt = RedDBRuntime::with_options(options).expect("");
     assert!(rt.db().hypertables().get("plain").is_none());
     assert_eq!(script(&rt, "plain"), "CREATE TABLE plain (id INT);");
     assert_eq!(text(&rt, "SELECT id FROM plain", "id"), "7");
@@ -225,11 +224,11 @@ fn a_dropped_hypertable_stays_dropped_after_a_restart() {
 
 #[test]
 fn a_hypertable_dropped_by_an_earlier_version_is_forgotten() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(folder.path().join("data.rdb"));
     let hypertable = |rt: &RedDBRuntime, name: &str| rt.db().hypertables().get(name).is_some();
     {
-        let rt = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         for name in ["dropped", "replaced", "altered", "kept", "kept_altered"] {
             run(
                 &rt,
@@ -239,7 +238,7 @@ fn a_hypertable_dropped_by_an_earlier_version_is_forgotten() {
         run(&rt, "ALTER TABLE kept_altered ADD COLUMN host TEXT");
         run(&rt, "ALTER TABLE kept_altered SET APPEND_ONLY = false");
         for name in ["dropped", "replaced", "altered"] {
-            let spec = rt.db().hypertables().get(name).expect("a hypertable");
+            let spec = rt.db().hypertables().get(name).expect("");
             run(&rt, &format!("DROP TABLE {name}"));
             rt.db().hypertables().register(spec);
         }
@@ -256,10 +255,10 @@ fn a_hypertable_dropped_by_an_earlier_version_is_forgotten() {
             }
         }
         run(&rt, "ALTER TABLE altered ADD COLUMN note TEXT");
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
     }
     for _ in 0..2 {
-        let rt = RedDBRuntime::with_options(options.clone()).expect("restart");
+        let rt = RedDBRuntime::with_options(options.clone()).expect("");
         assert!(!hypertable(&rt, "dropped"));
         assert!(!hypertable(&rt, "replaced"));
         assert!(hypertable(&rt, "altered"));
@@ -267,14 +266,14 @@ fn a_hypertable_dropped_by_an_earlier_version_is_forgotten() {
         assert!(hypertable(&rt, "kept_altered"));
         for name in ["replaced", "altered"] {
             let sql = format!("SELECT COUNT(*) AS n, SUM(id) AS total FROM {name}");
-            assert_eq!(text(&rt, &sql, "n"), "5", "{name}");
-            assert_eq!(text(&rt, &sql, "total"), "15", "{name}");
+            assert_eq!(text(&rt, &sql, "n"), "5");
+            assert_eq!(text(&rt, &sql, "total"), "15");
             let sql = format!("SELECT id FROM {name} WHERE ts = 7200000000000");
-            assert_eq!(text(&rt, &sql, "id"), "2", "{name}");
+            assert_eq!(text(&rt, &sql, "id"), "2");
         }
         run(&rt, "CREATE TABLE IF NOT EXISTS dropped (id INT)");
         assert_eq!(script(&rt, "dropped"), "CREATE TABLE dropped (id INT);");
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
     }
 }
 
@@ -286,11 +285,11 @@ fn a_new_hypertable_does_not_keep_the_chunks_of_a_dropped_one() {
             &rt,
             "CREATE HYPERTABLE h TIME_COLUMN ts CHUNK_INTERVAL '1h'",
         );
-        assert_eq!(rt.db().hypertables().show_chunks("h").len(), 0, "{drop}");
+        assert_eq!(rt.db().hypertables().show_chunks("h").len(), 0);
         run(&rt, "INSERT INTO h (ts, v) VALUES (3600000000000, 1)");
-        assert_eq!(rt.db().hypertables().show_chunks("h").len(), 1, "{drop}");
+        assert_eq!(rt.db().hypertables().show_chunks("h").len(), 1);
         run(&rt, drop);
-        assert_eq!(rt.db().hypertables().show_chunks("h").len(), 0, "{drop}");
+        assert_eq!(rt.db().hypertables().show_chunks("h").len(), 0);
     }
 }
 
@@ -311,7 +310,6 @@ fn protections_survive_and_only_an_administrator_sees_them() {
         "INSERT INTO t (id, org, email, card) VALUES (1, 'acme', 'ana@x.io', '12345678'), \
          (2, 'other', 'bob@x.io', '12345678'), (20, 'acme', 'eva@x.io', '12345678')",
     );
-
     let as_reader = |rt: &RedDBRuntime, sql: &str| {
         set_current_tenant("acme".to_string());
         set_current_auth_identity("ana".to_string(), Role::Read);
@@ -320,21 +318,20 @@ fn protections_survive_and_only_an_administrator_sees_them() {
         clear_current_tenant();
         result
     };
-    let rows = as_reader(&copy, "SELECT id, email FROM t").expect("read");
+    let rows = as_reader(&copy, "SELECT id, email FROM t").expect("");
     assert_eq!(rows.result.records.len(), 1);
     assert_eq!(plain(rows.result.records[0].get("email")), "a***@x.io");
-
-    let ddl = as_reader(&copy, "SHOW CREATE TABLE t").expect("definition");
+    let ddl = as_reader(&copy, "SHOW CREATE TABLE t").expect("");
     let ddl = plain(ddl.result.records[0].get("ddl"));
-    let (notice, statement) = ddl.split_once('\n').expect("notice");
+    let (notice, statement) = ddl.split_once('\n').expect("");
     assert_eq!(
         statement,
         "CREATE TABLE t (id INT, org TEXT, email TEXT, card TEXT);"
     );
     run(&copy, "CREATE TABLE plain (id INT)");
-    let other = as_reader(&copy, "SHOW CREATE TABLE plain").expect("definition");
+    let other = as_reader(&copy, "SHOW CREATE TABLE plain").expect("");
     let other = plain(other.result.records[0].get("ddl"));
-    assert_eq!(other.split_once('\n').expect("notice").0, notice);
+    assert_eq!(other.split_once('\n').expect("").0, notice);
 }
 
 #[test]
@@ -342,9 +339,6 @@ fn what_is_missing_is_named() {
     let rt = runtime();
     run(&rt, "CREATE TABLE t (id INT) WITH EVENTS TO changes");
     let ddl = script(&rt, "t");
-    assert!(
-        ddl.starts_with("-- Not included: event subscriptions\nCREATE TABLE t (id INT);"),
-        "{ddl}"
-    );
+    assert!(ddl.starts_with("-- Not included: event subscriptions\nCREATE TABLE t (id INT);"));
     run(&runtime(), ddl.trim_end_matches(';'));
 }

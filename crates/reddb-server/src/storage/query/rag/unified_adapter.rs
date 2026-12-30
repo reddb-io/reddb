@@ -21,15 +21,12 @@ impl UnifiedQueryResult {
             stats: UnifiedQueryStats::default(),
         }
     }
-
     pub fn push(&mut self, entity: MatchedEntity) {
         self.entities.push(entity);
     }
-
     pub fn len(&self) -> usize {
         self.entities.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.entities.is_empty()
     }
@@ -58,7 +55,6 @@ impl MatchedEntity {
             via_refs: Vec::new(),
         }
     }
-
     pub fn with_refs(mut self, refs: Vec<CrossRef>) -> Self {
         self.via_refs = refs;
         self
@@ -91,7 +87,6 @@ impl UnifiedStoreAdapter {
     pub fn new(store: Arc<Store>) -> Self {
         Self { store }
     }
-
     pub fn vector_search(
         &self,
         query_vector: &[f32],
@@ -107,9 +102,8 @@ impl UnifiedStoreAdapter {
             self.store.list_collections()
         };
         for col_name in &collection_names {
-            let manager = match self.store.get_collection(col_name) {
-                Some(m) => m,
-                None => continue,
+            let Some(manager) = self.store.get_collection(col_name) else {
+                continue;
             };
             let entities = manager.query_all(|_| true);
             for entity in entities {
@@ -144,11 +138,9 @@ impl UnifiedStoreAdapter {
                 .then_with(|| a.entity.id.cmp(&b.entity.id))
         });
         result.entities.truncate(k);
-
         result.stats.execution_time_us = start.elapsed().as_micros() as u64;
         Ok(result)
     }
-
     pub fn find_by_cross_ref(
         &self,
         source_id: EntityId,
@@ -159,7 +151,6 @@ impl UnifiedStoreAdapter {
         let mut result = UnifiedQueryResult::new();
         let mut visited = std::collections::HashSet::new();
         let mut frontier = vec![(source_id, 0u32, vec![])];
-
         while let Some((current_id, depth, path)) = frontier.pop() {
             if depth > max_depth || visited.contains(&current_id) {
                 continue;
@@ -189,15 +180,12 @@ impl UnifiedStoreAdapter {
                         frontier.push((target_id, depth + 1, new_path));
                     }
                 }
-
                 result.stats.cross_refs_followed += 1;
             }
         }
-
         result.stats.execution_time_us = start.elapsed().as_micros() as u64;
         Ok(result)
     }
-
     pub fn multi_modal_query(
         &self,
         query: MultiModalQuery,
@@ -226,10 +214,8 @@ impl UnifiedStoreAdapter {
                     continue;
                 }
             }
-
-            let manager = match self.store.get_collection(col_name) {
-                Some(m) => m,
-                None => continue,
+            let Some(manager) = self.store.get_collection(col_name) else {
+                continue;
             };
             let entities = manager.query_all(|_| true);
             for entity in entities {
@@ -255,7 +241,6 @@ impl UnifiedStoreAdapter {
                     } else {
                         sources.first().copied().unwrap_or(MatchSource::Hybrid)
                     };
-
                     result.push(MatchedEntity::new(entity, score, source));
                 }
             }
@@ -269,11 +254,9 @@ impl UnifiedStoreAdapter {
         if let Some(limit) = query.limit {
             result.entities.truncate(limit);
         }
-
         result.stats.execution_time_us = start.elapsed().as_micros() as u64;
         Ok(result)
     }
-
     pub fn expand_entity_context(
         &self,
         entity_id: EntityId,
@@ -303,10 +286,8 @@ impl UnifiedStoreAdapter {
                 }
             }
         }
-
         Ok(context)
     }
-
     fn matches_metadata(&self, entity: &UnifiedEntity, filter: &MetadataQuery) -> bool {
         let properties: HashMap<String, Value> = match &entity.data {
             EntityData::Node(node) => node.properties.clone(),
@@ -316,7 +297,6 @@ impl UnifiedStoreAdapter {
             EntityData::TimeSeries(_) => HashMap::new(),
             EntityData::QueueMessage(_) => HashMap::new(),
         };
-
         for (key, expected) in &filter.conditions {
             let prop_val = properties.get(key);
             let matches = match (prop_val, expected) {
@@ -351,16 +331,14 @@ impl UnifiedStoreAdapter {
         }
         true
     }
-
     fn match_graph_pattern(
         &self,
         pattern: &GraphQueryPattern,
         matches: &mut std::collections::HashSet<EntityId>,
     ) -> Result<(), ExecutionError> {
         for col_name in &self.store.list_collections() {
-            let manager = match self.store.get_collection(col_name) {
-                Some(m) => m,
-                None => continue,
+            let Some(manager) = self.store.get_collection(col_name) else {
+                continue;
             };
             let entities = manager.query_all(|_| true);
             for entity in entities {
@@ -377,13 +355,11 @@ impl UnifiedStoreAdapter {
                     (_, None) => true,
                     _ => false,
                 };
-
                 if is_match {
                     matches.insert(entity.id);
                 }
             }
         }
-
         Ok(())
     }
 }
@@ -406,30 +382,25 @@ impl MultiModalQuery {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_vector(mut self, vector: Vec<f32>, k: usize) -> Self {
         self.query_vector = Some(vector);
         self.vector_k = Some(k);
         self
     }
-
     pub fn with_graph_pattern(mut self, pattern: GraphQueryPattern) -> Self {
         self.graph_pattern = Some(pattern);
         self
     }
-
     pub fn with_metadata(mut self, filter: MetadataQuery) -> Self {
         self.metadata_filter = Some(filter);
         self
     }
-
     pub fn with_weights(mut self, vector: f32, graph: f32, table: f32) -> Self {
         self.vector_weight = Some(vector);
         self.graph_weight = Some(graph);
         self.table_weight = Some(table);
         self
     }
-
     pub fn with_limit(mut self, limit: usize) -> Self {
         self.limit = Some(limit);
         self
@@ -470,25 +441,21 @@ impl MetadataQuery {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn eq(mut self, key: impl Into<String>, value: impl Into<QueryValue>) -> Self {
         self.conditions
             .insert(key.into(), QueryCondition::Equals(value.into()));
         self
     }
-
     pub fn gt(mut self, key: impl Into<String>, value: impl Into<QueryValue>) -> Self {
         self.conditions
             .insert(key.into(), QueryCondition::GreaterThan(value.into()));
         self
     }
-
     pub fn lt(mut self, key: impl Into<String>, value: impl Into<QueryValue>) -> Self {
         self.conditions
             .insert(key.into(), QueryCondition::LessThan(value.into()));
         self
     }
-
     pub fn contains(mut self, key: impl Into<String>, substr: impl Into<String>) -> Self {
         self.conditions
             .insert(key.into(), QueryCondition::Contains(substr.into()));
@@ -546,17 +513,14 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
-
     let mut dot = 0.0f32;
     let mut norm_a = 0.0f32;
     let mut norm_b = 0.0f32;
-
     for i in 0..a.len() {
         dot += a[i] * b[i];
         norm_a += a[i] * a[i];
         norm_b += b[i] * b[i];
     }
-
     let denom = norm_a.sqrt() * norm_b.sqrt();
     if denom > 0.0 {
         dot / denom
@@ -604,7 +568,6 @@ fn entity_to_chunk(entity: &UnifiedEntity, _collection: &str, score: f32) -> Con
             )
         }
     };
-
     let (source, entity_type) = match &entity.kind {
         EntityKind::TableRow { table, .. } => (
             ChunkSource::Table(table.to_string()),
@@ -641,7 +604,6 @@ fn entity_to_chunk(entity: &UnifiedEntity, _collection: &str, score: f32) -> Con
             Some(super::EntityType::Unknown),
         ),
     };
-
     ContextChunk {
         content,
         source,
@@ -657,38 +619,31 @@ fn entity_to_chunk(entity: &UnifiedEntity, _collection: &str, score: f32) -> Con
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_cosine_similarity() {
         let a = vec![1.0, 0.0, 0.0];
         let b = vec![1.0, 0.0, 0.0];
         assert!((cosine_similarity(&a, &b) - 1.0).abs() < 0.001);
-
         let c = vec![0.0, 1.0, 0.0];
         assert!(cosine_similarity(&a, &c).abs() < 0.001);
-
         let d = vec![1.0, 1.0, 0.0];
         let sim = cosine_similarity(&a, &d);
         assert!(sim > 0.7 && sim < 0.72);
     }
-
     #[test]
     fn test_metadata_query_builder() {
         let query = MetadataQuery::new()
             .eq("type", "host")
             .gt("score", 0.5f64)
             .contains("name", "server");
-
         assert_eq!(query.conditions.len(), 3);
     }
-
     #[test]
     fn test_multi_modal_query_builder() {
         let query = MultiModalQuery::new()
             .with_vector(vec![1.0, 0.0, 0.0], 10)
             .with_weights(0.6, 0.3, 0.1)
             .with_limit(20);
-
         assert!(query.query_vector.is_some());
         assert_eq!(query.vector_k, Some(10));
         assert_eq!(query.limit, Some(20));

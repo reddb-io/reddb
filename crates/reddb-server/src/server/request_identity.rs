@@ -19,7 +19,6 @@ impl RequestIdentityGuard {
         set_anonymous_request(anonymous);
         guard
     }
-
     pub(crate) fn install(caller: Option<(UserId, Role)>) -> Self {
         let previous_anonymous = set_anonymous_request(false);
         let previous_identity = current_auth_identity();
@@ -67,7 +66,6 @@ impl Drop for RequestIdentityGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn guard_installs_identity_and_tenant_then_restores() {
         clear_current_auth_identity();
@@ -86,7 +84,6 @@ mod tests {
         assert_eq!(current_auth_identity(), None);
         assert_eq!(current_tenant(), None);
     }
-
     #[test]
     fn anonymous_request_clears_leaked_tenant_and_identity() {
         crate::runtime::execution_context::set_current_auth_identity(

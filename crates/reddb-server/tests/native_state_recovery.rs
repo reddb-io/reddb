@@ -3,8 +3,7 @@ use reddb_types::Value;
 use std::path::Path;
 
 fn open(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path))
-        .expect("persistent synthetic runtime")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
 }
 
 fn query(
@@ -13,7 +12,7 @@ fn query(
 ) -> reddb_server::storage::query::unified::UnifiedResult {
     runtime
         .execute_query(sql)
-        .unwrap_or_else(|error| panic!("native query {sql:?}: {error:?}"))
+        .unwrap_or_else(|error| panic!("{sql:?} {error:?}"))
         .result
 }
 
@@ -23,7 +22,7 @@ fn message_id(
 ) -> String {
     match result.records[index].get("message_id") {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected message identity, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -47,7 +46,7 @@ fn copy_directory(source: &Path, destination: &Path) {
     for entry in std::fs::read_dir(source).unwrap() {
         let entry = entry.unwrap();
         let kind = entry.file_type().unwrap();
-        assert!(!kind.is_symlink(), "synthetic store cannot contain links");
+        assert!(!kind.is_symlink());
         let target = destination.join(entry.file_name());
         if kind.is_dir() {
             copy_directory(&entry.path(), &target);
@@ -94,31 +93,19 @@ fn unexpired_pending_delivery_and_ack_survive_reopen_and_offline_restore() {
     }
     {
         let reopened = open(&path);
-        assert_eq!(
-            pending(&reopened),
-            expected,
-            "reopen must preserve pending ownership and delivery metadata"
-        );
+        assert_eq!(pending(&reopened), expected);
     }
     let destination = directory.path().join("destination");
     copy_directory(&source, &destination);
     let restored_path = destination.join("data.rdb");
     {
         let restored = open(&restored_path);
-        assert_eq!(
-            pending(&restored),
-            expected,
-            "offline copy must preserve pending ownership"
-        );
+        assert_eq!(pending(&restored), expected);
         let available = query(
             &restored,
             "QUEUE READ restore_jobs GROUP workers CONSUMER restored COUNT 10",
         );
-        assert_eq!(
-            available.len(),
-            1,
-            "acked and still-locked work must not redeliver"
-        );
+        assert_eq!(available.len(), 1);
         query(
             &restored,
             &format!("QUEUE ACK restore_jobs GROUP workers '{pending_id}'"),
@@ -198,11 +185,7 @@ fn expired_pending_delivery_remains_reclaimable_after_reopen() {
         &reopened,
         "QUEUE READ restore_jobs GROUP workers CONSUMER replacement COUNT 1",
     );
-    assert_eq!(
-        redelivered.len(),
-        1,
-        "expired ownership must not strand a message"
-    );
+    assert_eq!(redelivered.len(), 1);
     assert_eq!(message_id(&redelivered, 0), original_id);
     assert_eq!(
         redelivered.records[0].get("delivery_count"),
@@ -223,10 +206,7 @@ fn native_vector_sequence_identity_survives_reopen() {
         .records
         .iter()
         .map(|record| {
-            assert!(
-                record.get("red_sequence_id").is_some(),
-                "sequence must be exposed by the query seam"
-            );
+            assert!(record.get("red_sequence_id").is_some());
             [
                 record.get("content").cloned(),
                 record.get("rid").cloned(),
@@ -244,9 +224,5 @@ fn native_vector_sequence_identity_survives_reopen() {
         assert_eq!(expected.len(), 32);
     }
     let reopened = open(&path);
-    assert_eq!(
-        identities(&reopened),
-        expected,
-        "snapshot iteration order must not assign new sequence identities"
-    );
+    assert_eq!(identities(&reopened), expected);
 }

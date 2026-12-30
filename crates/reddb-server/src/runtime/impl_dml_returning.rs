@@ -11,6 +11,7 @@ use crate::storage::query::unified::{
     sys_key_rid, sys_key_rkind, sys_key_rtenant, sys_key_rupdated_at, sys_key_tenant,
     sys_key_updated_at,
 };
+use crate::storage::EntityKind;
 use reddb_rql::ast::ReturningItem;
 
 pub(super) fn build_patch_operations_from_materialized_assignments(
@@ -24,7 +25,6 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
             + assignments.dynamic_field_assignments.len()
             + assignments.dynamic_metadata_assignments.len(),
     );
-
     for (column, value) in &compiled_plan.static_field_assignments {
         operations.push(PatchEntityOperation {
             op: PatchEntityOperationType::Set,
@@ -32,7 +32,6 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
             value: Some(value.to_stored_json()),
         });
     }
-
     for (column, value) in assignments.dynamic_field_assignments {
         operations.push(PatchEntityOperation {
             op: PatchEntityOperationType::Set,
@@ -40,7 +39,6 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
             value: Some(value.to_stored_json()),
         });
     }
-
     for (key, value) in &compiled_plan.static_metadata_assignments {
         operations.push(PatchEntityOperation {
             op: PatchEntityOperationType::Set,
@@ -48,7 +46,6 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
             value: Some(metadata_value_to_json(value)),
         });
     }
-
     for (key, value) in assignments.dynamic_metadata_assignments {
         operations.push(PatchEntityOperation {
             op: PatchEntityOperationType::Set,
@@ -56,27 +53,20 @@ pub(super) fn build_patch_operations_from_materialized_assignments(
             value: Some(metadata_value_to_json(&value)),
         });
     }
-
     operations
 }
 
 pub(super) fn update_patch_path_for_entity(entity: &UnifiedEntity, column: &str) -> Vec<String> {
     if matches!(
         (&entity.kind, &entity.data),
-        (
-            crate::storage::EntityKind::GraphNode(_),
-            EntityData::Node(_)
-        )
+        (EntityKind::GraphNode(_), EntityData::Node(_))
     ) && column.eq_ignore_ascii_case("node_type")
     {
         return vec!["node_type".to_string()];
     }
     if matches!(
         (&entity.kind, &entity.data),
-        (
-            crate::storage::EntityKind::GraphEdge(_),
-            EntityData::Edge(_)
-        )
+        (EntityKind::GraphEdge(_), EntityData::Edge(_))
     ) && column.eq_ignore_ascii_case("weight")
     {
         return vec!["weight".to_string()];
@@ -136,7 +126,6 @@ pub(super) fn build_returning_result(
             .and_then(|out| out.entity.as_ref())
             .is_some_and(|entity| public_returning_item_kind(entity).is_some())
     });
-
     let mut columns: Vec<String> = if project_all {
         let mut cols: Vec<String> = Vec::new();
         if public_item_outputs {
@@ -174,7 +163,6 @@ pub(super) fn build_returning_result(
         let mut seen = std::collections::HashSet::new();
         columns.retain(|c| seen.insert(c.clone()));
     }
-
     let mut records: Vec<UnifiedRecord> = Vec::with_capacity(snapshots.len());
     for (idx, snap) in snapshots.iter().enumerate() {
         let mut values: HashMap<Arc<str>, Value> = HashMap::with_capacity(columns.len());
@@ -242,7 +230,6 @@ pub(super) fn build_returning_result(
         }
         records.push(rec);
     }
-
     UnifiedResult {
         columns,
         records,
@@ -261,7 +248,6 @@ impl ChangedConflicts {
         add_columns(&mut self.columns, updated.columns);
         self.records.extend(updated.records);
     }
-
     pub(super) fn put_before(self, inserted: &mut UnifiedResult) {
         add_columns(&mut inserted.columns, self.columns);
         inserted.records.splice(0..0, self.records);
@@ -280,12 +266,8 @@ pub(super) fn public_returning_item_kind(
     entity: &crate::storage::UnifiedEntity,
 ) -> Option<&'static str> {
     match (&entity.kind, &entity.data) {
-        (crate::storage::EntityKind::GraphNode(_), crate::storage::EntityData::Node(_)) => {
-            Some("node")
-        }
-        (crate::storage::EntityKind::GraphEdge(_), crate::storage::EntityData::Edge(_)) => {
-            Some("edge")
-        }
+        (EntityKind::GraphNode(_), crate::storage::EntityData::Node(_)) => Some("node"),
+        (EntityKind::GraphEdge(_), crate::storage::EntityData::Edge(_)) => Some("edge"),
         (_, crate::storage::EntityData::Row(_)) => Some(public_returning_row_kind(entity)),
         (_, crate::storage::EntityData::Vector(_)) => Some("vector"),
         _ => None,
@@ -296,11 +278,9 @@ pub(super) fn public_returning_row_kind(entity: &crate::storage::UnifiedEntity) 
     let Some(row) = entity.data.as_row() else {
         return "row";
     };
-
     if row.has_kv_shape() {
         return "kv";
     }
-
     let is_document = row
         .named
         .as_ref()
@@ -342,7 +322,6 @@ pub(super) fn graph_insert_returning_snapshots(
     let Some(manager) = store.get_collection(collection) else {
         return Vec::new();
     };
-
     ids.iter()
         .filter_map(|id| manager.get(*id))
         .filter_map(|entity| {
@@ -368,7 +347,6 @@ pub(super) fn graph_update_returning_snapshots(
     let Some(manager) = store.get_collection(collection) else {
         return Vec::new();
     };
-
     manager
         .get_many(ids)
         .into_iter()
@@ -393,7 +371,6 @@ pub(super) fn restore_kv_returning_keys(
     if ids.is_empty() || snapshots.is_empty() {
         return;
     }
-
     let store = runtime.db().store();
     for (idx, id) in ids.iter().enumerate() {
         let Some(snapshot) = snapshots.get_mut(idx) else {

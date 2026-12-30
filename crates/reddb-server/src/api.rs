@@ -1,9 +1,14 @@
+use crate::storage::backend::{AtomicRemoteBackend, RemoteBackend};
+use crate::storage::layout::TieredLayoutPaths;
+use crate::storage::unified::devx::DevXError;
+use crate::storage::StoreError;
+use reddb_engine::catalog::enforcement::ContractError;
+use reddb_engine::catalog::schema::ContractExpressionError;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{fmt, io};
 
 use crate::auth::AuthConfig;
 use crate::replication::ReplicationConfig;
@@ -53,7 +58,6 @@ impl DurabilityMode {
             Self::Async => "async",
         }
     }
-
     pub fn parse_spec(value: &str) -> Option<(Self, Option<u64>)> {
         let normalized = value.trim().to_ascii_lowercase();
         match normalized.as_str() {
@@ -90,7 +94,6 @@ impl DurabilityMode {
             }
         }
     }
-
     pub fn from_str(value: &str) -> Option<Self> {
         Self::parse_spec(value).map(|(mode, _)| mode)
     }
@@ -149,28 +152,25 @@ impl CapabilitySet {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with(mut self, capability: Capability) -> Self {
         self.items.insert(capability);
         self
     }
-
     pub fn with_all(mut self, capabilities: &[Capability]) -> Self {
         capabilities.iter().copied().for_each(|capability| {
             self.items.insert(capability);
         });
         self
     }
-
     pub fn has(&self, capability: Capability) -> bool {
         self.items.contains(&capability)
     }
-
     pub fn as_slice(&self) -> Vec<Capability> {
         self.items.iter().copied().collect()
     }
 }
 
+#[derive(Clone)]
 pub struct RedDBOptions {
     pub mode: StorageMode,
     pub data_path: Option<PathBuf>,
@@ -189,8 +189,8 @@ pub struct RedDBOptions {
     pub feature_gates: CapabilitySet,
     pub force_create: bool,
     pub metadata: BTreeMap<String, String>,
-    pub remote_backend: Option<Arc<dyn crate::storage::backend::RemoteBackend>>,
-    pub remote_backend_atomic: Option<Arc<dyn crate::storage::backend::AtomicRemoteBackend>>,
+    pub remote_backend: Option<Arc<dyn RemoteBackend>>,
+    pub remote_backend_atomic: Option<Arc<dyn AtomicRemoteBackend>>,
     pub remote_key: Option<String>,
     #[doc(hidden)]
     pub remote_bootstrap_key: Option<String>,
@@ -263,53 +263,6 @@ impl fmt::Debug for RedDBOptions {
     }
 }
 
-impl Clone for RedDBOptions {
-    fn clone(&self) -> Self {
-        Self {
-            mode: self.mode,
-            data_path: self.data_path.clone(),
-            read_only: self.read_only,
-            create_if_missing: self.create_if_missing,
-            verify_checksums: self.verify_checksums,
-            durability_mode: self.durability_mode,
-            group_commit: self.group_commit,
-            auto_checkpoint_pages: self.auto_checkpoint_pages,
-            checkpoint_columnar_emission_budget_chunks: self
-                .checkpoint_columnar_emission_budget_chunks,
-            columnar_projection_size_floor_rows: self.columnar_projection_size_floor_rows,
-            cache_pages: self.cache_pages,
-            cache_pages_explicit: self.cache_pages_explicit,
-            snapshot_retention: self.snapshot_retention,
-            export_retention: self.export_retention,
-            feature_gates: self.feature_gates.clone(),
-            force_create: self.force_create,
-            metadata: self.metadata.clone(),
-            remote_backend: self.remote_backend.clone(),
-            remote_backend_atomic: self.remote_backend_atomic.clone(),
-            remote_key: self.remote_key.clone(),
-            remote_bootstrap_key: self.remote_bootstrap_key.clone(),
-            replication: self.replication.clone(),
-            replica_loop_enabled: self.replica_loop_enabled,
-            background_work: self.background_work,
-            auth: self.auth.clone(),
-            control_events: self.control_events,
-            query_audit: self.query_audit.clone(),
-            auto_index_id: self.auto_index_id,
-            layout: self.layout,
-            layout_overrides: self.layout_overrides.clone(),
-            storage_profile: self.storage_profile,
-            layout_explicit: self.layout_explicit,
-            memory_budget_bytes: self.memory_budget_bytes,
-            bounded_disk_residency: self.bounded_disk_residency,
-            automatic_disk_residency: self.automatic_disk_residency,
-            scratch_dir: self.scratch_dir.clone(),
-            cdc_buffer_capacity: self.cdc_buffer_capacity,
-            wal_lanes: self.wal_lanes,
-            wal_prealloc_bytes: self.wal_prealloc_bytes,
-        }
-    }
-}
-
 impl Default for RedDBOptions {
     fn default() -> Self {
         Self {
@@ -370,7 +323,6 @@ impl RedDBOptions {
             .get(NO_AUTH_META)
             .is_some_and(|value| value == "true")
     }
-
     pub fn persistent<P: Into<PathBuf>>(path: P) -> Self {
         Self {
             mode: StorageMode::Persistent,
@@ -378,7 +330,6 @@ impl RedDBOptions {
             ..Default::default()
         }
     }
-
     pub fn embedded_single_file(path: impl Into<PathBuf>) -> io::Result<Self> {
         let path = path.into();
         let automatic_disk_residency = path.try_exists()?;
@@ -387,7 +338,6 @@ impl RedDBOptions {
             ..Self::persistent(path)
         })
     }
-
     pub fn memory_only() -> Self {
         Self {
             mode: StorageMode::InMemory,
@@ -395,15 +345,12 @@ impl RedDBOptions {
             ..Default::default()
         }
     }
-
     pub fn in_memory() -> Self {
         Self::temporary()
     }
-
     pub fn temporary() -> Self {
         static NEXT_EPHEMERAL_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
-
         let now_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
@@ -439,12 +386,10 @@ impl RedDBOptions {
             ..Default::default()
         }
     }
-
     pub fn with_mode(mut self, mode: StorageMode) -> Self {
         self.mode = mode;
         self
     }
-
     pub fn with_data_path<P: Into<PathBuf>>(mut self, path: P) -> Self {
         if let Some(old) = self.data_path.take() {
             let tmp = reddb_file::host::temp_dir();
@@ -462,64 +407,52 @@ impl RedDBOptions {
         self.data_path = Some(path.into());
         self
     }
-
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
     }
-
     pub fn with_auto_checkpoint(mut self, pages: u32) -> Self {
         self.auto_checkpoint_pages = pages;
         self
     }
-
     pub fn with_checkpoint_columnar_emission_budget_chunks(mut self, chunks: usize) -> Self {
         self.checkpoint_columnar_emission_budget_chunks = chunks;
         self
     }
-
     pub fn with_columnar_projection_size_floor_rows(mut self, rows: usize) -> Self {
         self.columnar_projection_size_floor_rows = rows;
         self
     }
-
     pub fn with_durability_mode(mut self, mode: DurabilityMode) -> Self {
         self.durability_mode = mode;
         self
     }
-
     pub fn with_group_commit_window_ms(mut self, window_ms: u64) -> Self {
         self.group_commit.window_ms = window_ms;
         self
     }
-
     pub fn with_group_commit_max_statements(mut self, max_statements: usize) -> Self {
         self.group_commit.max_statements = max_statements.max(1);
         self
     }
-
     pub fn with_group_commit_max_wal_bytes(mut self, max_wal_bytes: u64) -> Self {
         self.group_commit.max_wal_bytes = max_wal_bytes.max(1);
         self
     }
-
     pub fn with_async_window_ms(mut self, window_ms: u64) -> Self {
         self.durability_mode = DurabilityMode::Async;
         self.group_commit.window_ms = window_ms.clamp(1, MAX_ASYNC_WINDOW_MS);
         self
     }
-
     pub fn with_async_ring_max_bytes(mut self, bytes: u64) -> Self {
         self.group_commit.async_ring_max_bytes = bytes.max(64 * 1024);
         self
     }
-
     pub fn with_cache_pages(mut self, pages: usize) -> Self {
         self.cache_pages = pages.max(2);
         self.cache_pages_explicit = true;
         self
     }
-
     pub(crate) fn explicit_cache_pages(&self) -> Option<usize> {
         if self.cache_pages_explicit {
             return Some(self.cache_pages.max(2));
@@ -531,81 +464,64 @@ impl RedDBOptions {
         let sentinel = if is_temporary { 2_000 } else { 10_000 };
         (self.cache_pages != sentinel).then_some(self.cache_pages.max(2))
     }
-
     pub fn with_snapshot_retention(mut self, limit: usize) -> Self {
         self.snapshot_retention = limit.max(1);
         self
     }
-
     pub fn with_export_retention(mut self, limit: usize) -> Self {
         self.export_retention = limit.max(1);
         self
     }
-
     pub fn with_cdc_buffer_capacity(mut self, capacity: usize) -> Self {
         self.cdc_buffer_capacity = Some(capacity);
         self
     }
-
     pub fn with_metadata<K: Into<String>, V: Into<String>>(mut self, key: K, value: V) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
-
     pub fn with_auto_index_id(mut self, enabled: bool) -> Self {
         self.auto_index_id = enabled;
         self
     }
-
     pub fn with_capability(mut self, capability: Capability) -> Self {
         self.feature_gates = self.feature_gates.with(capability);
         self
     }
-
     pub fn with_remote_backend(
         mut self,
-        backend: Arc<dyn crate::storage::backend::RemoteBackend>,
+        backend: Arc<dyn RemoteBackend>,
         key: impl Into<String>,
     ) -> Self {
         self.remote_backend = Some(backend);
         self.remote_key = Some(key.into());
         self
     }
-
-    pub fn with_atomic_remote_backend(
-        mut self,
-        backend: Arc<dyn crate::storage::backend::AtomicRemoteBackend>,
-    ) -> Self {
+    pub fn with_atomic_remote_backend(mut self, backend: Arc<dyn AtomicRemoteBackend>) -> Self {
         self.remote_backend_atomic = Some(backend);
         self
     }
-
     pub fn with_replication(mut self, config: ReplicationConfig) -> Self {
         self.replication = config;
         self
     }
-
     pub fn with_replica_loop_enabled(mut self, enabled: bool) -> Self {
         self.replica_loop_enabled = enabled;
         self
     }
-
     pub fn with_background_work(mut self, enabled: bool) -> Self {
         self.background_work = enabled;
         self
     }
-
     pub fn with_auth(mut self, config: AuthConfig) -> Self {
         self.auth = config;
         self
     }
-
     pub fn resolved_path(&self, fallback: impl AsRef<Path>) -> PathBuf {
         self.data_path
             .clone()
             .unwrap_or_else(|| fallback.as_ref().to_path_buf())
     }
-
     pub fn remote_namespace_prefix(&self) -> String {
         let Some(remote_key) = &self.remote_key else {
             return String::new();
@@ -616,7 +532,6 @@ impl RedDBOptions {
             .is_some_and(|backend| backend.local_path(remote_key).is_some());
         reddb_file::remote_key_folder(remote_key, keys_are_paths).to_string()
     }
-
     pub(crate) fn misplaced_backups(&self) -> Option<String> {
         let backend = self.remote_backend.as_ref()?;
         let remote_key = self.remote_key.as_ref()?;
@@ -646,38 +561,32 @@ impl RedDBOptions {
             place.display()
         ))
     }
-
     pub fn default_backup_head_key(&self) -> String {
         if let Some(value) = self.metadata.get("red.config.backup.head_key") {
             return value.clone();
         }
         reddb_file::backup_head_key(&self.remote_namespace_prefix())
     }
-
     pub fn default_snapshot_prefix(&self) -> String {
         if let Some(value) = self.metadata.get("red.config.backup.snapshot_prefix") {
             return value.clone();
         }
         reddb_file::backup_snapshot_prefix(&self.remote_namespace_prefix())
     }
-
     pub fn default_wal_archive_prefix(&self) -> String {
         if let Some(value) = self.metadata.get("red.config.wal.archive.prefix") {
             return value.clone();
         }
         reddb_file::backup_wal_prefix(&self.remote_namespace_prefix())
     }
-
     pub fn has_capability(&self, capability: Capability) -> bool {
         self.feature_gates.has(capability)
     }
-
     pub fn with_layout(mut self, layout: crate::storage::layout::StorageLayout) -> Self {
         self.layout = layout;
         self.layout_explicit = true;
         self
     }
-
     pub fn with_layout_overrides(
         mut self,
         overrides: crate::storage::layout::LayoutOverrides,
@@ -685,18 +594,15 @@ impl RedDBOptions {
         self.layout_overrides = overrides;
         self
     }
-
     pub fn with_memory_budget(mut self, bytes: u64) -> Self {
         self.memory_budget_bytes = Some(bytes);
         self
     }
-
     pub fn with_bounded_disk_residency(mut self, enabled: bool) -> Self {
         self.automatic_disk_residency = false;
         self.bounded_disk_residency = enabled;
         self
     }
-
     pub(crate) fn supports_disk_residency(&self) -> bool {
         self.mode == StorageMode::Persistent
             && self.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
@@ -705,11 +611,9 @@ impl RedDBOptions {
             && self.remote_backend.is_none()
             && self.remote_backend_atomic.is_none()
     }
-
     pub(crate) fn supports_sql_projection(&self) -> bool {
         use crate::replication::ReplicationRole;
         use crate::storage::DeployProfile;
-
         self.mode == StorageMode::Persistent
             && self.remote_backend.is_none()
             && self.remote_backend_atomic.is_none()
@@ -722,7 +626,6 @@ impl RedDBOptions {
                     )
             )
     }
-
     pub fn with_storage_profile(
         mut self,
         selection: crate::storage::profile::StorageProfileSelection,
@@ -730,19 +633,11 @@ impl RedDBOptions {
         self.storage_profile = selection.validate()?;
         Ok(self)
     }
-
-    pub fn resolve_tiered_layout(
-        &self,
-    ) -> Option<(PathBuf, crate::storage::layout::TieredLayoutPaths)> {
+    pub fn resolve_tiered_layout(&self) -> Option<(PathBuf, TieredLayoutPaths)> {
         let data_path = self.data_path.clone()?;
-        let paths = crate::storage::layout::TieredLayoutPaths::new(
-            &data_path,
-            self.layout,
-            self.layout_overrides.clone(),
-        );
+        let paths = TieredLayoutPaths::new(&data_path, self.layout, self.layout_overrides.clone());
         Some((data_path, paths))
     }
-
     pub fn apply_tier_defaults(&self) {
         use crate::storage::layout::StorageLayout;
         if !self.layout_explicit {
@@ -751,7 +646,6 @@ impl RedDBOptions {
             }
             return;
         }
-
         let layout = self.layout;
         crate::physical::set_meta_json_sidecar_enabled(matches!(layout, StorageLayout::Max));
         crate::physical::set_seqn_journal_enabled(matches!(layout, StorageLayout::Max));
@@ -771,25 +665,20 @@ impl RedDBOptions {
 }
 
 pub mod tier_wiring {
-    use std::sync::Mutex;
-
     use crate::storage::layout::{LogDestination, TieredLayoutPaths};
-
+    use std::sync::Mutex;
     static CURRENT_LAYOUT_PATHS: Mutex<Option<TieredLayoutPaths>> = Mutex::new(None);
-
     pub fn stash_layout_paths(paths: TieredLayoutPaths) {
         if let Ok(mut slot) = CURRENT_LAYOUT_PATHS.lock() {
             *slot = Some(paths);
         }
     }
-
     pub fn current_layout_paths() -> Option<TieredLayoutPaths> {
         CURRENT_LAYOUT_PATHS
             .lock()
             .ok()
             .and_then(|slot| slot.clone())
     }
-
     pub fn current_log_destinations() -> (LogDestination, LogDestination) {
         match current_layout_paths() {
             Some(p) => (p.audit_log_destination, p.slow_log_destination),
@@ -956,6 +845,36 @@ impl fmt::Display for RedDBError {
 
 impl std::error::Error for RedDBError {}
 
+impl RedDBError {
+    pub(crate) fn query(msg: impl fmt::Display) -> Self {
+        Self::Query(msg.to_string())
+    }
+    pub(crate) fn internal(msg: impl fmt::Display) -> Self {
+        Self::Internal(msg.to_string())
+    }
+    pub(crate) fn engine(msg: impl fmt::Display) -> Self {
+        Self::Engine(msg.to_string())
+    }
+    pub(crate) fn catalog(msg: impl fmt::Display) -> Self {
+        Self::Catalog(msg.to_string())
+    }
+    pub(crate) fn not_found(msg: impl fmt::Display) -> Self {
+        Self::NotFound(msg.to_string())
+    }
+    pub(crate) fn invalid_op(msg: impl fmt::Display) -> Self {
+        Self::InvalidOperation(msg.to_string())
+    }
+    pub(crate) fn invalid_config(msg: impl fmt::Display) -> Self {
+        Self::InvalidConfig(msg.to_string())
+    }
+    pub(crate) fn read_only(msg: impl fmt::Display) -> Self {
+        Self::ReadOnly(msg.to_string())
+    }
+    pub(crate) fn quota(msg: impl fmt::Display) -> Self {
+        Self::QuotaExceeded(msg.to_string())
+    }
+}
+
 impl From<io::Error> for RedDBError {
     fn from(err: io::Error) -> Self {
         Self::Io(err)
@@ -974,43 +893,37 @@ impl From<crate::storage::wal::TxError> for RedDBError {
     }
 }
 
-impl From<reddb_engine::catalog::enforcement::ContractError> for RedDBError {
+impl From<ContractError> for RedDBError {
     fn from(error: reddb_engine::catalog::enforcement::ContractError) -> Self {
         match error {
-            reddb_engine::catalog::enforcement::ContractError::Query(message) => {
-                Self::Query(message)
-            }
-            reddb_engine::catalog::enforcement::ContractError::InvalidOperation(message) => {
-                Self::InvalidOperation(message)
-            }
+            ContractError::Query(message) => Self::Query(message),
+            ContractError::InvalidOperation(message) => Self::InvalidOperation(message),
         }
     }
 }
 
-impl From<reddb_engine::catalog::schema::ContractExpressionError> for RedDBError {
+impl From<ContractExpressionError> for RedDBError {
     fn from(error: reddb_engine::catalog::schema::ContractExpressionError) -> Self {
         Self::Query(error.message)
     }
 }
 
-impl From<crate::storage::StoreError> for RedDBError {
+impl From<StoreError> for RedDBError {
     fn from(err: crate::storage::StoreError) -> Self {
         match err {
-            crate::storage::StoreError::StorageIntegrity(err) => Self::StorageIntegrity(err),
-            err @ crate::storage::StoreError::TooLargeToReplicate { .. } => {
-                Self::InvalidOperation(err.to_string())
-            }
+            StoreError::StorageIntegrity(err) => Self::StorageIntegrity(err),
+            err @ StoreError::TooLargeToReplicate { .. } => Self::InvalidOperation(err.to_string()),
             other => Self::Catalog(other.to_string()),
         }
     }
 }
 
-impl From<crate::storage::unified::devx::DevXError> for RedDBError {
+impl From<DevXError> for RedDBError {
     fn from(err: crate::storage::unified::devx::DevXError) -> Self {
         match err {
-            crate::storage::unified::devx::DevXError::Validation(msg) => Self::InvalidConfig(msg),
-            crate::storage::unified::devx::DevXError::Storage(msg) => Self::Engine(msg),
-            crate::storage::unified::devx::DevXError::NotFound(msg) => Self::NotFound(msg),
+            DevXError::Validation(msg) => Self::InvalidConfig(msg),
+            DevXError::Storage(msg) => Self::Engine(msg),
+            DevXError::NotFound(msg) => Self::NotFound(msg),
         }
     }
 }
@@ -1043,7 +956,6 @@ mod remote_folder_tests;
 #[cfg(test)]
 mod client_facing_message_tests {
     use super::{client_facing_message, RedDBError};
-
     #[test]
     fn client_facing_message_hides_io_and_internal_detail() {
         let io = RedDBError::Io(std::io::Error::new(
@@ -1051,27 +963,26 @@ mod client_facing_message_tests {
             "/var/lib/reddb/data.rdb: No such file",
         ));
         assert_eq!(client_facing_message(&io), "io error: NotFound");
-        let internal = RedDBError::Internal("pager invariant broke at /srv/db.wal".to_string());
+        let internal = RedDBError::Internal("pager invariant broke at /srv/db.wal".into());
         assert!(!client_facing_message(&internal).contains("/srv"));
         let stored = RedDBError::CommitUncertain {
             lsn: 7,
-            detail: "observed=0 required=1".to_string(),
+            detail: "observed=0 required=1".into(),
         };
         assert_eq!(
             client_facing_message(&stored),
             "commit_uncertain: the write at lsn 7 is stored on this server, but not confirmed for replicas: observed=0 required=1; do not simply repeat it"
         );
-        let query = RedDBError::Query("unknown column `x`".to_string());
+        let query = RedDBError::Query("unknown column `x`".into());
         assert_eq!(client_facing_message(&query), query.to_string());
     }
-
     fn capture_log(filter: &str, run: impl FnOnce()) -> String {
         use std::sync::{Arc, Mutex};
         #[derive(Clone, Default)]
         struct Log(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Log {
             fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("log").write(bytes)
+                self.0.lock().expect("").write(bytes)
             }
             fn flush(&mut self) -> std::io::Result<()> {
                 Ok(())
@@ -1087,10 +998,9 @@ mod client_facing_message_tests {
         let _keep_multiple_dispatches =
             tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(subscriber, run);
-        let bytes = log.0.lock().expect("log").clone();
-        String::from_utf8(bytes).expect("text")
+        let bytes = log.0.lock().expect("").clone();
+        String::from_utf8(bytes).expect("")
     }
-
     fn check_error_log(target: &str, other: &str, show: impl Fn(RedDBError) -> String) {
         let respond = || {
             assert_eq!(
@@ -1110,21 +1020,19 @@ mod client_facing_message_tests {
             "off,reddb::grpc=error,reddb::wire=error".to_string(),
         ] {
             let text = capture_log(&filter, respond);
-            assert_eq!(text.lines().count(), 2, "{filter}: {text}");
-            assert!(text.contains("broken at /srv/db.wal"), "{text}");
-            assert!(text.contains("bad disk"), "{text}");
+            assert_eq!(text.lines().count(), 2);
+            assert!(text.contains("broken at /srv/db.wal"));
+            assert!(text.contains("bad disk"));
         }
         let other_only = capture_log(&format!("off,{other}=error"), respond);
-        assert!(other_only.is_empty(), "{other_only}");
+        assert!(other_only.is_empty());
     }
-
     #[test]
     fn client_facing_message_logs_what_it_hides() {
         check_error_log("reddb::wire", "reddb::grpc", |err| {
             client_facing_message(&err)
         });
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn grpc_status_logs_hidden_details_only_on_its_own_target() {

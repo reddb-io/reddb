@@ -114,12 +114,10 @@ pub fn try_compare_runtime_order_with_host<H: FallibleOrderingHost>(
             clause.ascending,
             clause.nulls_first,
         );
-
         if ordering != Ordering::Equal {
             return Ok(ordering);
         }
     }
-
     Ok(host
         .record_identity_key(left)
         .cmp(&host.record_identity_key(right)))
@@ -219,7 +217,6 @@ pub fn try_sort_records_by_order_by_with_host<H: FallibleOrderingHost>(
         Ordering::Equal
     };
     idxs.sort_by(|&a, &b| cmp_keys(a, b));
-
     take_ordered_records(records, idxs);
     Ok(())
 }
@@ -238,7 +235,7 @@ fn take_ordered_records(records: &mut Vec<UnifiedRecord>, indices: Vec<usize>) {
 fn ordered_records_move_selected_payloads_without_cloning() {
     let payload = |row: &UnifiedRecord| match row.get("payload") {
         Some(Value::Blob(bytes)) => bytes.as_ptr(),
-        _ => panic!("missing payload"),
+        _ => panic!(),
     };
     for order in [vec![2, 0, 3, 1], vec![1, 3], vec![0, 1]] {
         let mut rows = (0..4)
@@ -394,12 +391,10 @@ pub fn try_top_k_records_by_order_by_with_host<H: FallibleOrderingHost>(
         }
         Ordering::Equal
     };
-
     let mut idxs: Vec<usize> = (0..n).collect();
     idxs.select_nth_unstable_by(k - 1, |&a, &b| row_cmp(a, b).then_with(|| a.cmp(&b)));
     idxs.truncate(k);
     idxs.sort_by(|&a, &b| row_cmp(a, b).then_with(|| a.cmp(&b)));
-
     take_ordered_records(records, idxs);
     Ok(())
 }

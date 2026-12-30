@@ -1,5 +1,8 @@
 use super::*;
+use crate::runtime::execution_watchdog::OverdueExecution;
 use crate::runtime::lifecycle::Phase;
+use crate::storage::wal::PointInTimeRecovery;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn runtime_state_path(data_path: &Path) -> PathBuf {
@@ -9,9 +12,7 @@ pub(crate) fn runtime_state_path(data_path: &Path) -> PathBuf {
 
 pub(crate) fn persist_runtime_readonly(state_path: &Path, enabled: bool) -> std::io::Result<()> {
     use std::io::Write;
-    let mut object = crate::json::Map::new();
-    object.insert("read_only".to_string(), crate::json::Value::Bool(enabled));
-    let body = crate::serde_json::to_string_pretty(&crate::json::Value::Object(object))
+    let body = crate::serde_json::to_string_pretty(&crate::json!({ "read_only": enabled }))
         .map_err(|err| std::io::Error::other(err.to_string()))?;
     if let Some(parent) = state_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -52,7 +53,6 @@ pub(crate) fn sanitize_label(value: &str) -> String {
 fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
     let input = input.trim_end_matches('=');
     let mut buf = Vec::with_capacity(input.len() * 3 / 4 + 1);
-
     let lookup = |c: u8| -> Result<u32, String> {
         match c {
             b'A'..=b'Z' => Ok((c - b'A') as u32),
@@ -63,7 +63,6 @@ fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
             other => Err(format!("invalid base64 character: {}", other as char)),
         }
     };
-
     let bytes: Vec<u8> = input.bytes().collect();
     for chunk in bytes.chunks(4) {
         let v: Vec<u32> = chunk.iter().map(|&b| lookup(b)).collect::<Result<_, _>>()?;
@@ -116,53 +115,33 @@ impl RedDBServer {
             .ok()
             .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
             .unwrap_or(true);
-
         match self.runtime.graceful_shutdown(backup_on_shutdown) {
             Ok(report) => {
-                let mut details = Map::new();
-                details.insert(
-                    "backup_uploaded".to_string(),
-                    JsonValue::Bool(report.backup_uploaded),
-                );
-                details.insert(
-                    "duration_ms".to_string(),
-                    JsonValue::Number(report.duration_ms as f64),
-                );
                 self.runtime.audit_log().record(
                     "admin/shutdown",
                     "operator",
                     "instance",
                     "ok",
-                    JsonValue::Object(details),
+                    crate::json!({
+                        "backup_uploaded": report.backup_uploaded,
+                        "duration_ms": report.duration_ms as f64,
+                    }),
                 );
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "phase".to_string(),
-                    JsonValue::String(self.runtime.lifecycle().phase().as_str().to_string()),
-                );
-                object.insert(
-                    "flushed_wal".to_string(),
-                    JsonValue::Bool(report.flushed_wal),
-                );
-                object.insert(
-                    "final_checkpoint".to_string(),
-                    JsonValue::Bool(report.final_checkpoint),
-                );
-                object.insert(
-                    "backup_uploaded".to_string(),
-                    JsonValue::Bool(report.backup_uploaded),
-                );
-                object.insert(
-                    "duration_ms".to_string(),
-                    JsonValue::Number(report.duration_ms as f64),
-                );
-                json_response(200, JsonValue::Object(object))
+                json_response(
+                    200,
+                    crate::json!({
+                        "ok": true,
+                        "phase": self.runtime.lifecycle().phase().as_str().to_string(),
+                        "flushed_wal": report.flushed_wal,
+                        "final_checkpoint": report.final_checkpoint,
+                        "backup_uploaded": report.backup_uploaded,
+                        "duration_ms": report.duration_ms as f64,
+                    }),
+                )
             }
             Err(err) => json_error(500, err.to_string()),
         }
     }
-
     pub(crate) fn handle_admin_restore(&self, body: Vec<u8>) -> HttpResponse {
         if !self.runtime.write_gate().is_read_only() {
             return json_error(
@@ -198,33 +177,18 @@ impl RedDBServer {
                 Err(err) => return json_error(400, format!("invalid JSON body: {err}")),
             }
         };
-        let recovery =
-            crate::storage::wal::PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix)
-                .with_head_key(db.options().default_backup_head_key())
-                .allow_incomplete(allow_incomplete);
+        let recovery = PointInTimeRecovery::new(backend, snapshot_prefix, wal_prefix)
+            .with_head_key(db.options().default_backup_head_key())
+            .allow_incomplete(allow_incomplete);
         match recovery.restore_to(target_time_ms, &local_path) {
             Ok(report) => {
-                let mut details = Map::new();
-                details.insert(
-                    "snapshot_used".to_string(),
-                    JsonValue::Number(report.snapshot_used as f64),
-                );
-                details.insert(
-                    "wal_segments_replayed".to_string(),
-                    JsonValue::Number(report.wal_segments_replayed as f64),
-                );
-                details.insert(
-                    "records_applied".to_string(),
-                    JsonValue::Number(report.records_applied as f64),
-                );
-                details.insert(
-                    "recovered_to_lsn".to_string(),
-                    JsonValue::Number(report.recovered_to_lsn as f64),
-                );
-                details.insert(
-                    "recovered_to_time".to_string(),
-                    JsonValue::Number(report.recovered_to_time as f64),
-                );
+                let mut details = crate::json_map!({
+                    "snapshot_used": report.snapshot_used as f64,
+                    "wal_segments_replayed": report.wal_segments_replayed as f64,
+                    "records_applied": report.records_applied as f64,
+                    "recovered_to_lsn": report.recovered_to_lsn as f64,
+                    "recovered_to_time": report.recovered_to_time as f64,
+                });
                 if let Some(warning) = report.warning {
                     details.insert("warning".to_string(), JsonValue::String(warning));
                 }
@@ -254,19 +218,13 @@ impl RedDBServer {
             }
         }
     }
-
-    pub(crate) fn handle_admin_backup(
-        &self,
-        _query: &std::collections::BTreeMap<String, String>,
-    ) -> HttpResponse {
+    pub(crate) fn handle_admin_backup(&self, _query: &BTreeMap<String, String>) -> HttpResponse {
         match self.runtime.trigger_backup() {
             Ok(result) => {
-                let mut details = Map::new();
-                details.insert(
-                    "snapshot_id".to_string(),
-                    JsonValue::Number(result.snapshot_id as f64),
-                );
-                details.insert("uploaded".to_string(), JsonValue::Bool(result.uploaded));
+                let mut details = crate::json_map!({
+                    "snapshot_id": result.snapshot_id as f64,
+                    "uploaded": result.uploaded,
+                });
                 if let Some(place) = result.uploaded_to {
                     details.insert("uploaded_to".to_string(), JsonValue::String(place));
                 }
@@ -307,10 +265,8 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_admin_blob_cache_sweep(&self, body: Vec<u8>) -> HttpResponse {
         use crate::storage::cache::sweeper::{BlobCacheSweeper, SweepLimit};
-
         let (limit_entries, limit_millis) = if body.is_empty() {
             (None, None)
         } else {
@@ -329,7 +285,6 @@ impl RedDBServer {
                 Err(err) => return json_error(400, format!("invalid JSON body: {err}")),
             }
         };
-
         let limit = match (limit_entries, limit_millis) {
             (None, None) => SweepLimit::Either {
                 entries: usize::MAX,
@@ -342,58 +297,30 @@ impl RedDBServer {
                 millis: m,
             },
         };
-
         let report = BlobCacheSweeper::sweep_expired(self.runtime.result_blob_cache(), limit);
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "entries_scanned".to_string(),
-            JsonValue::Number(report.entries_scanned as f64),
-        );
-        object.insert(
-            "entries_evicted".to_string(),
-            JsonValue::Number(report.entries_evicted as f64),
-        );
-        object.insert(
-            "bytes_reclaimed".to_string(),
-            JsonValue::Number(report.bytes_reclaimed as f64),
-        );
-        object.insert(
-            "elapsed_ms".to_string(),
-            JsonValue::Number(report.elapsed_ms as f64),
-        );
-        object.insert(
-            "truncated_due_to_limit".to_string(),
-            JsonValue::Bool(report.truncated_due_to_limit),
-        );
-        let mut details = Map::new();
-        details.insert(
-            "entries_evicted".to_string(),
-            JsonValue::Number(report.entries_evicted as f64),
-        );
-        details.insert(
-            "bytes_reclaimed".to_string(),
-            JsonValue::Number(report.bytes_reclaimed as f64),
-        );
-        details.insert(
-            "elapsed_ms".to_string(),
-            JsonValue::Number(report.elapsed_ms as f64),
-        );
+        let object = crate::json_map!({
+            "ok": true,
+            "entries_scanned": report.entries_scanned as f64,
+            "entries_evicted": report.entries_evicted as f64,
+            "bytes_reclaimed": report.bytes_reclaimed as f64,
+            "elapsed_ms": report.elapsed_ms as f64,
+            "truncated_due_to_limit": report.truncated_due_to_limit,
+        });
         self.runtime.audit_log().record(
             "admin/blob_cache/sweep",
             "operator",
             "instance",
             "ok",
-            JsonValue::Object(details),
+            crate::json!({
+                "entries_evicted": report.entries_evicted as f64,
+                "bytes_reclaimed": report.bytes_reclaimed as f64,
+                "elapsed_ms": report.elapsed_ms as f64,
+            }),
         );
-
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_admin_blob_cache_flush_namespace(&self, body: Vec<u8>) -> HttpResponse {
         use crate::storage::cache::sweeper::BlobCacheSweeper;
-
         if body.is_empty() {
             return json_error(400, "missing JSON body with required `namespace` field");
         }
@@ -425,51 +352,29 @@ impl RedDBServer {
                 _ => {}
             }
         }
-
         let report =
             BlobCacheSweeper::flush_namespace(self.runtime.result_blob_cache(), &namespace);
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "namespace".to_string(),
-            crate::json_field::SerializedJsonField::tainted(&report.namespace),
-        );
-        object.insert(
-            "generation_before".to_string(),
-            JsonValue::Number(report.generation_before as f64),
-        );
-        object.insert(
-            "generation_after".to_string(),
-            JsonValue::Number(report.generation_after as f64),
-        );
-        object.insert(
-            "elapsed_micros".to_string(),
-            JsonValue::Number(report.elapsed_micros as f64),
-        );
-        let mut details = Map::new();
-        details.insert(
-            "namespace".to_string(),
-            crate::json_field::SerializedJsonField::tainted(&report.namespace),
-        );
-        details.insert(
-            "elapsed_micros".to_string(),
-            JsonValue::Number(report.elapsed_micros as f64),
-        );
+        let object = crate::json_map!({
+            "ok": true,
+            "namespace": crate::json_field::SerializedJsonField::tainted(&report.namespace),
+            "generation_before": report.generation_before as f64,
+            "generation_after": report.generation_after as f64,
+            "elapsed_micros": report.elapsed_micros as f64,
+        });
         self.runtime.audit_log().record(
             "admin/blob_cache/flush_namespace",
             "operator",
             "instance",
             "ok",
-            JsonValue::Object(details),
+            crate::json!({
+                "namespace": crate::json_field::SerializedJsonField::tainted(&report.namespace),
+                "elapsed_micros": report.elapsed_micros as f64,
+            }),
         );
-
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_admin_blob_cache_compare_and_set(&self, body: Vec<u8>) -> HttpResponse {
         use crate::storage::cache::blob::{BlobCachePolicy, BlobCachePut, CacheError};
-
         if body.is_empty() {
             return json_error(400, "missing JSON body");
         }
@@ -477,7 +382,6 @@ impl RedDBServer {
             Ok(v) => v,
             Err(err) => return json_error(400, format!("invalid JSON body: {err}")),
         };
-
         let namespace = match parsed.get("namespace").and_then(|v| v.as_str()) {
             Some(n) if !n.is_empty() => n.to_string(),
             Some(_) => return json_error(400, "field `namespace` must not be empty"),
@@ -497,14 +401,11 @@ impl RedDBServer {
                 )
             }
         };
-        let new_version = match parsed.get("new_version").and_then(|v| v.as_u64()) {
-            Some(v) => v,
-            None => {
-                return json_error(
-                    400,
-                    "field `new_version` is required and must be a non-negative integer",
-                )
-            }
+        let Some(new_version) = parsed.get("new_version").and_then(|v| v.as_u64()) else {
+            return json_error(
+                400,
+                "field `new_version` is required and must be a non-negative integer",
+            );
         };
         if let Some(ev) = parsed.get("expected_version") {
             if ev.as_u64().is_none() {
@@ -531,168 +432,74 @@ impl RedDBServer {
             BlobCachePolicy::default().version(new_version)
         };
         let put = BlobCachePut::new(bytes).with_policy(policy);
-
         match self.runtime.result_blob_cache().put(&namespace, &key, put) {
             Ok(()) => {
-                let mut obj = Map::new();
-                obj.insert("committed".to_string(), JsonValue::Bool(true));
-                obj.insert(
-                    "current_version".to_string(),
-                    JsonValue::Number(new_version as f64),
-                );
-                let mut details = Map::new();
-                details.insert(
-                    "namespace".to_string(),
-                    crate::json_field::SerializedJsonField::tainted(&namespace),
-                );
-                details.insert(
-                    "key".to_string(),
-                    crate::json_field::SerializedJsonField::tainted(&key),
-                );
-                details.insert(
-                    "new_version".to_string(),
-                    JsonValue::Number(new_version as f64),
-                );
+                let obj =
+                    crate::json_map!({ "committed": true, "current_version": new_version as f64 });
                 self.runtime.audit_log().record(
                     "admin/cache/compare_and_set",
                     "operator",
                     "instance",
                     "ok",
-                    JsonValue::Object(details),
+                    crate::json!({
+                        "namespace": crate::json_field::SerializedJsonField::tainted(&namespace),
+                        "key": crate::json_field::SerializedJsonField::tainted(&key),
+                        "new_version": new_version as f64,
+                    }),
                 );
-
                 json_response(200, JsonValue::Object(obj))
             }
-            Err(CacheError::VersionMismatch { existing, .. }) => {
-                let mut obj = Map::new();
-                obj.insert("committed".to_string(), JsonValue::Bool(false));
-                obj.insert(
-                    "current_version".to_string(),
-                    JsonValue::Number(existing as f64),
-                );
-                obj.insert(
-                    "reason".to_string(),
-                    JsonValue::String("VersionMismatch".to_string()),
-                );
-                json_response(409, JsonValue::Object(obj))
-            }
+            Err(CacheError::VersionMismatch { existing, .. }) => json_response(
+                409,
+                crate::json!({
+                    "committed": false,
+                    "current_version": existing as f64,
+                    "reason": "VersionMismatch",
+                }),
+            ),
             Err(err) => json_error(500, format!("cache put failed: {err:?}")),
         }
     }
-
     pub(crate) fn handle_admin_blob_cache_stats(
         &self,
-        _query: &std::collections::BTreeMap<String, String>,
+        _query: &BTreeMap<String, String>,
     ) -> HttpResponse {
         let s = self.runtime.result_blob_cache().stats();
-        let mut obj = Map::new();
-        obj.insert("ok".to_string(), JsonValue::Bool(true));
-        obj.insert("hits".to_string(), JsonValue::Number(s.hits() as f64));
-        obj.insert("misses".to_string(), JsonValue::Number(s.misses() as f64));
-        obj.insert(
-            "insertions".to_string(),
-            JsonValue::Number(s.insertions() as f64),
-        );
-        obj.insert(
-            "evictions".to_string(),
-            JsonValue::Number(s.evictions() as f64),
-        );
-        obj.insert(
-            "expirations".to_string(),
-            JsonValue::Number(s.expirations() as f64),
-        );
-        obj.insert(
-            "invalidations".to_string(),
-            JsonValue::Number(s.invalidations() as f64),
-        );
-        obj.insert(
-            "namespace_flushes".to_string(),
-            JsonValue::Number(s.namespace_flushes() as f64),
-        );
-        obj.insert(
-            "version_mismatches".to_string(),
-            JsonValue::Number(s.version_mismatches() as f64),
-        );
-        obj.insert("entries".to_string(), JsonValue::Number(s.entries() as f64));
-        obj.insert(
-            "bytes_in_use".to_string(),
-            JsonValue::Number(s.bytes_in_use() as f64),
-        );
-        obj.insert(
-            "l1_bytes_max".to_string(),
-            JsonValue::Number(s.l1_bytes_max() as f64),
-        );
-        obj.insert(
-            "namespace_bytes_max".to_string(),
-            JsonValue::Number(s.namespace_bytes_max() as f64),
-        );
-        obj.insert(
-            "l2_bytes_in_use".to_string(),
-            JsonValue::Number(s.l2_bytes_in_use() as f64),
-        );
-        obj.insert(
-            "l2_bytes_max".to_string(),
-            JsonValue::Number(s.l2_bytes_max() as f64),
-        );
-        obj.insert(
-            "l2_full_rejections".to_string(),
-            JsonValue::Number(s.l2_full_rejections() as f64),
-        );
-        obj.insert(
-            "l2_metadata_reads".to_string(),
-            JsonValue::Number(s.l2_metadata_reads() as f64),
-        );
-        obj.insert(
-            "l2_negative_skips".to_string(),
-            JsonValue::Number(s.l2_negative_skips() as f64),
-        );
-        obj.insert(
-            "synopsis_metadata_reads".to_string(),
-            JsonValue::Number(s.synopsis_metadata_reads() as f64),
-        );
-        obj.insert(
-            "synopsis_bytes".to_string(),
-            JsonValue::Number(s.synopsis_bytes() as f64),
-        );
-        obj.insert(
-            "namespaces".to_string(),
-            JsonValue::Number(s.namespaces() as f64),
-        );
-        obj.insert(
-            "max_namespaces".to_string(),
-            JsonValue::Number(s.max_namespaces() as f64),
-        );
-        obj.insert(
-            "promotion_queued".to_string(),
-            JsonValue::Number(s.promotion_queued() as f64),
-        );
-        obj.insert(
-            "promotion_dropped".to_string(),
-            JsonValue::Number(s.promotion_dropped() as f64),
-        );
-        obj.insert(
-            "promotion_completed".to_string(),
-            JsonValue::Number(s.promotion_completed() as f64),
-        );
-        obj.insert(
-            "promotion_queue_depth".to_string(),
-            JsonValue::Number(s.promotion_queue_depth() as f64),
-        );
-        obj.insert(
-            "l2_compression_ratio_observed".to_string(),
-            JsonValue::Number(s.l2_compression_ratio_observed()),
-        );
-        obj.insert(
-            "l2_compression_skipped_total".to_string(),
-            JsonValue::Number(s.l2_compression_skipped_total() as f64),
-        );
-        obj.insert(
-            "l2_bytes_saved_total".to_string(),
-            JsonValue::Number(s.l2_bytes_saved_total() as f64),
-        );
-        json_response(200, JsonValue::Object(obj))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "hits": s.hits() as f64,
+                "misses": s.misses() as f64,
+                "insertions": s.insertions() as f64,
+                "evictions": s.evictions() as f64,
+                "expirations": s.expirations() as f64,
+                "invalidations": s.invalidations() as f64,
+                "namespace_flushes": s.namespace_flushes() as f64,
+                "version_mismatches": s.version_mismatches() as f64,
+                "entries": s.entries() as f64,
+                "bytes_in_use": s.bytes_in_use() as f64,
+                "l1_bytes_max": s.l1_bytes_max() as f64,
+                "namespace_bytes_max": s.namespace_bytes_max() as f64,
+                "l2_bytes_in_use": s.l2_bytes_in_use() as f64,
+                "l2_bytes_max": s.l2_bytes_max() as f64,
+                "l2_full_rejections": s.l2_full_rejections() as f64,
+                "l2_metadata_reads": s.l2_metadata_reads() as f64,
+                "l2_negative_skips": s.l2_negative_skips() as f64,
+                "synopsis_metadata_reads": s.synopsis_metadata_reads() as f64,
+                "synopsis_bytes": s.synopsis_bytes() as f64,
+                "namespaces": s.namespaces() as f64,
+                "max_namespaces": s.max_namespaces() as f64,
+                "promotion_queued": s.promotion_queued() as f64,
+                "promotion_dropped": s.promotion_dropped() as f64,
+                "promotion_completed": s.promotion_completed() as f64,
+                "promotion_queue_depth": s.promotion_queue_depth() as f64,
+                "l2_compression_ratio_observed": s.l2_compression_ratio_observed(),
+                "l2_compression_skipped_total": s.l2_compression_skipped_total() as f64,
+                "l2_bytes_saved_total": s.l2_bytes_saved_total() as f64,
+            }),
+        )
     }
-
     pub(crate) fn handle_admin_readonly(&self, body: Vec<u8>) -> HttpResponse {
         let enabled = if body.is_empty() {
             true
@@ -702,7 +509,6 @@ impl RedDBServer {
                 Err(err) => return json_error(400, format!("invalid JSON body: {err}")),
             }
         };
-
         let previous = self.runtime.write_gate().set_read_only(enabled);
         if let Some(data_path) = self.runtime.db().path() {
             let state_path = runtime_state_path(data_path);
@@ -714,33 +520,26 @@ impl RedDBServer {
                 );
             }
         }
-
-        let mut details = Map::new();
-        details.insert("enabled".to_string(), JsonValue::Bool(enabled));
-        details.insert("previous".to_string(), JsonValue::Bool(previous));
         self.runtime.audit_log().record(
             "admin/readonly",
             "operator",
             "instance",
             "ok",
-            JsonValue::Object(details),
+            crate::json!({ "enabled": enabled, "previous": previous }),
         );
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("read_only".to_string(), JsonValue::Bool(enabled));
-        object.insert("previous".to_string(), JsonValue::Bool(previous));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({ "ok": true, "read_only": enabled, "previous": previous }),
+        )
     }
-
     pub(crate) fn handle_admin_audit_query(
         &self,
-        query: &std::collections::BTreeMap<String, String>,
+        query: &BTreeMap<String, String>,
     ) -> HttpResponse {
         use crate::runtime::audit_log::Outcome;
         use crate::runtime::audit_query::{
             events_to_json_array, parse_time_arg, run_query, AuditQuery,
         };
-
         let mut q = AuditQuery::new();
         if let Some(s) = query.get("since") {
             q.since_ms = parse_time_arg(s);
@@ -787,15 +586,12 @@ impl RedDBServer {
         } else {
             q.limit = 100;
         }
-
         let format = query
             .get("format")
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-
         let path = self.runtime.audit_log().path().to_path_buf();
         let events = run_query(&path, &q);
-
         if format == "jsonl" || format == "ndjson" {
             let mut body = String::new();
             for ev in &events {
@@ -809,10 +605,8 @@ impl RedDBServer {
                 extra_headers: Vec::new(),
             };
         }
-
         json_response(200, events_to_json_array(&events))
     }
-
     pub(crate) fn handle_admin_drain(&self) -> HttpResponse {
         self.runtime.lifecycle().mark_draining();
         self.runtime.audit_log().record(
@@ -822,39 +616,32 @@ impl RedDBServer {
             "ok",
             JsonValue::Null,
         );
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "phase".to_string(),
-            JsonValue::String(self.runtime.lifecycle().phase().as_str().to_string()),
-        );
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "phase": self.runtime.lifecycle().phase().as_str().to_string(),
+            }),
+        )
     }
-
     pub(crate) fn handle_health_live(&self) -> HttpResponse {
         let phase = self.runtime.lifecycle().phase();
         let alive = !matches!(phase, Phase::Stopped);
         let status = if alive { 200 } else { 503 };
-        let mut object = Map::new();
-        object.insert(
-            "status".to_string(),
-            JsonValue::String(if alive { "alive" } else { "stopped" }.to_string()),
-        );
-        object.insert(
-            "phase".to_string(),
-            JsonValue::String(phase.as_str().to_string()),
-        );
-        json_response(status, JsonValue::Object(object))
+        json_response(
+            status,
+            crate::json!({
+                "status": if alive { "alive" } else { "stopped" }.to_string(),
+                "phase": phase.as_str().to_string(),
+            }),
+        )
     }
-
     pub(crate) fn handle_health_ready(&self) -> HttpResponse {
         self.health_ready_response("ready")
     }
-
     pub(crate) fn handle_health_startup(&self) -> HttpResponse {
         self.health_ready_response("startup")
     }
-
     fn health_ready_response(&self, probe: &str) -> HttpResponse {
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
@@ -864,27 +651,18 @@ impl RedDBServer {
             .unwrap_or(0);
         let started_at = lifecycle.started_at_ms();
         let since_secs = (now.saturating_sub(started_at) as f64) / 1000.0;
-        let mut object = Map::new();
-        object.insert("probe".to_string(), JsonValue::String(probe.to_string()));
-        object.insert(
-            "transport_listeners".to_string(),
-            self.transport_readiness_json(),
-        );
-        object.insert(
-            "phase".to_string(),
-            JsonValue::String(phase.as_str().to_string()),
-        );
-        object.insert(
-            "since_secs".to_string(),
-            JsonValue::Number((since_secs * 1000.0).round() / 1000.0),
-        );
+        let mut object = crate::json_map!({
+            "probe": probe.to_string(),
+            "transport_listeners": self.transport_readiness_json(),
+            "phase": phase.as_str().to_string(),
+            "since_secs": (since_secs * 1000.0).round() / 1000.0,
+        });
         if let Some(ready_at) = lifecycle.ready_at_ms() {
             object.insert(
                 "ready_at_unix_ms".to_string(),
                 JsonValue::Number(ready_at as f64),
             );
         }
-
         let startup = probe == "startup";
         let watchdog = self.runtime.execution_watchdog();
         let mut execution_ready = true;
@@ -926,10 +704,7 @@ impl RedDBServer {
             let halted = is_replica_halted_state(&state);
             let resyncing = is_replica_resyncing_state(&state);
             let consistent_reads_ready = !halted && !resyncing && lag_lsn == 0;
-
-            let mut rep_obj = Map::new();
-            rep_obj.insert("role".to_string(), JsonValue::String("replica".to_string()));
-            rep_obj.insert("state".to_string(), JsonValue::String(state.clone()));
+            let mut rep_obj = crate::json_map!({ "role": "replica", "state": state.clone() });
             if !last_error.is_empty() {
                 rep_obj.insert("last_error".to_string(), JsonValue::String(last_error));
             }
@@ -952,7 +727,6 @@ impl RedDBServer {
                 JsonValue::Bool(consistent_reads_ready),
             );
             object.insert("replication".to_string(), JsonValue::Object(rep_obj));
-
             if halted && !startup {
                 replica_halted_reason = Some(format!("replica_{state}"));
             }
@@ -960,38 +734,19 @@ impl RedDBServer {
         let mut cluster_unready_reason: Option<&'static str> = None;
         if let Some(coord) = self.runtime.cluster_coordinator() {
             let snap = coord.readiness_snapshot();
-            let mut cluster_obj = Map::new();
-            cluster_obj.insert("node_id".to_string(), JsonValue::String(snap.node_id));
-            cluster_obj.insert(
-                "has_quorum_lease".to_string(),
-                JsonValue::Bool(snap.has_quorum_lease),
+            object.insert(
+                "cluster".to_string(),
+                crate::json!({
+                    "node_id": snap.node_id,
+                    "has_quorum_lease": snap.has_quorum_lease,
+                    "catalog_version": snap.catalog_version as f64,
+                    "applied_cp_index": snap.applied_cp_index as f64,
+                    "owned_ranges": snap.owned_ranges as f64,
+                    "mirror_ranges": snap.mirror_ranges as f64,
+                    "incomplete_snapshot_installs": snap.incomplete_snapshot_installs as f64,
+                    "data_complete": snap.data_complete,
+                }),
             );
-            cluster_obj.insert(
-                "catalog_version".to_string(),
-                JsonValue::Number(snap.catalog_version as f64),
-            );
-            cluster_obj.insert(
-                "applied_cp_index".to_string(),
-                JsonValue::Number(snap.applied_cp_index as f64),
-            );
-            cluster_obj.insert(
-                "owned_ranges".to_string(),
-                JsonValue::Number(snap.owned_ranges as f64),
-            );
-            cluster_obj.insert(
-                "mirror_ranges".to_string(),
-                JsonValue::Number(snap.mirror_ranges as f64),
-            );
-            cluster_obj.insert(
-                "incomplete_snapshot_installs".to_string(),
-                JsonValue::Number(snap.incomplete_snapshot_installs as f64),
-            );
-            cluster_obj.insert(
-                "data_complete".to_string(),
-                JsonValue::Bool(snap.data_complete),
-            );
-            object.insert("cluster".to_string(), JsonValue::Object(cluster_obj));
-
             if startup {
             } else if !snap.start_copies_done {
                 cluster_unready_reason = Some("cluster_snapshot_install_in_progress");
@@ -999,13 +754,12 @@ impl RedDBServer {
                 cluster_unready_reason = Some("cluster_quorum_lease_unavailable");
             }
         }
-
         if phase.accepts_queries()
             && execution_ready
             && replica_halted_reason.is_none()
             && cluster_unready_reason.is_none()
         {
-            object.insert("status".to_string(), JsonValue::String("ready".to_string()));
+            object.insert("status".to_string(), JsonValue::String("ready".into()));
             json_response(200, JsonValue::Object(object))
         } else {
             object.insert(
@@ -1025,7 +779,7 @@ impl RedDBServer {
             if !execution_ready {
                 object.insert(
                     "reason".to_string(),
-                    JsonValue::String("handler_deadline_exceeded".to_string()),
+                    JsonValue::String("handler_deadline_exceeded".into()),
                 );
             } else if let Some(reason) = replica_halted_reason {
                 object.insert("reason".to_string(), JsonValue::String(reason));
@@ -1072,17 +826,10 @@ fn is_replica_resyncing_state(state: &str) -> bool {
     )
 }
 
-fn overdue_executions_json(
-    (count, listed): (
-        usize,
-        Vec<crate::runtime::execution_watchdog::OverdueExecution>,
-    ),
-) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("count".to_string(), JsonValue::Number(count as f64));
-    object.insert(
-        "longest_running".to_string(),
-        JsonValue::Array(
+fn overdue_executions_json((count, listed): (usize, Vec<OverdueExecution>)) -> JsonValue {
+    crate::json!({
+        "count": count as f64,
+        "longest_running": JsonValue::Array(
             listed
                 .into_iter()
                 .map(|execution| {
@@ -1102,32 +849,27 @@ fn overdue_executions_json(
                 })
                 .collect(),
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn metrics_expose_result_blob_cache_label_set() {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         runtime
             .db()
             .store()
             .set_config_tree("runtime.result_cache.backend", &crate::json!("blob_cache"));
-
         runtime.exec("SELECT 1");
         runtime.exec("SELECT 1");
         runtime.invalidate_result_cache();
-
         let server = RedDBServer::new(runtime);
         let response = server.handle_metrics();
-        let body = String::from_utf8(response.body.to_vec()).expect("utf8 metrics");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         for needle in [
             "reddb_cache_blob_get_total{namespace=\"__all__\",result=\"hit_l1\"}",
             "reddb_cache_blob_get_total{namespace=\"__all__\",result=\"hit_l2\"}",
@@ -1148,58 +890,45 @@ mod tests {
             "reddb_cache_blob_l2_full_rejections_total{namespace=\"__all__\"}",
             "reddb_cache_blob_version_mismatch_total{namespace=\"__all__\"}",
         ] {
-            assert!(
-                body.contains(needle),
-                "missing metric line for {needle}\n{body}"
-            );
+            assert!(body.contains(needle));
         }
     }
-
     #[test]
     fn metrics_expose_replication_resync_alert_counters() {
         let runtime = crate::runtime::RedDBRuntime::with_options(
             crate::api::RedDBOptions::in_memory()
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("runtime");
-
+        .expect("");
         let server = RedDBServer::new(runtime);
         let response = server.handle_metrics();
-        let body = String::from_utf8(response.body.to_vec()).expect("utf8 metrics");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         for needle in [
             "# TYPE reddb_replication_full_resync_total counter",
             "reddb_replication_full_resync_total 0",
             "# TYPE reddb_replication_partial_resync_total counter",
             "reddb_replication_partial_resync_total 0",
         ] {
-            assert!(
-                body.contains(needle),
-                "missing metric line for {needle}\n{body}"
-            );
+            assert!(body.contains(needle));
         }
     }
-
     fn test_server() -> RedDBServer {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         RedDBServer::new(runtime)
     }
-
     fn parse_body(resp: &HttpResponse) -> JsonValue {
-        let s = std::str::from_utf8(&resp.body).expect("utf8 body");
-        crate::serde_json::from_str::<JsonValue>(s).expect("JSON body")
+        let s = std::str::from_utf8(&resp.body).expect("");
+        crate::serde_json::from_str::<JsonValue>(s).expect("")
     }
-
     fn cap_state<'a>(section: &'a JsonValue, key: &str) -> &'a str {
         section
             .get(key)
             .and_then(|c| c.get("state"))
             .and_then(JsonValue::as_str)
-            .unwrap_or_else(|| panic!("missing capability state for `{key}`"))
+            .unwrap_or_else(|| panic!("{key}"))
     }
-
     #[test]
     fn capabilities_baseline_standalone_reports_supported_contract() {
         let server = test_server();
@@ -1211,7 +940,7 @@ mod tests {
             .and_then(JsonValue::as_u64)
             .is_some());
         assert!(body.get("version").and_then(JsonValue::as_str).is_some());
-        let repl = body.get("replication").expect("replication");
+        let repl = body.get("replication").expect("");
         assert_eq!(
             repl.get("role").and_then(JsonValue::as_str),
             Some("standalone")
@@ -1220,22 +949,19 @@ mod tests {
             .get("commit_policy")
             .and_then(JsonValue::as_str)
             .is_some());
-        let simd = body
-            .get("vector")
-            .and_then(|v| v.get("simd"))
-            .expect("simd");
+        let simd = body.get("vector").and_then(|v| v.get("simd")).expect("");
         assert_eq!(
             simd.get("state").and_then(JsonValue::as_str),
             Some("supported")
         );
         assert!(simd.get("level").and_then(JsonValue::as_str).is_some());
-        let auth = body.get("auth").expect("auth");
+        let auth = body.get("auth").expect("");
         assert_eq!(
             auth.get("enabled").and_then(JsonValue::as_bool),
             Some(false)
         );
         assert_eq!(
-            cap_state(auth.get("methods").expect("methods"), "bearer"),
+            cap_state(auth.get("methods").expect(""), "bearer"),
             "disabled"
         );
         for section in [
@@ -1247,20 +973,16 @@ mod tests {
             "api_contracts",
             "preview_features",
         ] {
-            assert!(body.get(section).is_some(), "missing section `{section}`");
+            assert!(body.get(section).is_some());
         }
-        let providers = body
-            .get("ai")
-            .and_then(|a| a.get("providers"))
-            .expect("providers");
+        let providers = body.get("ai").and_then(|a| a.get("providers")).expect("");
         assert_eq!(cap_state(providers, "anthropic"), "supported");
     }
-
     #[test]
     fn capabilities_auth_enabled_marks_password_and_bearer_supported() {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(
             crate::auth::AuthConfig {
                 enabled: true,
@@ -1268,47 +990,42 @@ mod tests {
             },
         ));
         let server = RedDBServer::new(runtime).with_auth(auth);
-
         let resp = server.handle_capabilities();
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
-
-        let auth = body.get("auth").expect("auth");
+        let auth = body.get("auth").expect("");
         assert_eq!(auth.get("enabled").and_then(JsonValue::as_bool), Some(true));
-        let methods = auth.get("methods").expect("methods");
+        let methods = auth.get("methods").expect("");
         assert_eq!(cap_state(methods, "password"), "supported");
         assert_eq!(cap_state(methods, "bearer"), "supported");
         assert_eq!(cap_state(methods, "mtls"), "disabled");
     }
-
     #[test]
     fn capabilities_failed_transport_is_unavailable_with_reason() {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         let mut options = crate::server::ServerOptions::default();
         options.transport_readiness = crate::service_cli::TransportReadiness {
             active: vec![crate::service_cli::TransportListenerState {
-                transport: "http".to_string(),
-                bind_addr: "127.0.0.1:5055".to_string(),
+                transport: "http".into(),
+                bind_addr: "127.0.0.1:5055".into(),
                 explicit: false,
             }],
             failed: vec![crate::service_cli::TransportListenerFailure {
-                transport: "grpc".to_string(),
-                bind_addr: "127.0.0.1:50051".to_string(),
+                transport: "grpc".into(),
+                bind_addr: "127.0.0.1:50051".into(),
                 explicit: true,
-                reason: "address in use".to_string(),
+                reason: "address in use".into(),
             }],
         };
         let server = RedDBServer::with_options(runtime, options);
-
         let resp = server.handle_capabilities();
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
-
-        let contracts = body.get("api_contracts").expect("api_contracts");
+        let contracts = body.get("api_contracts").expect("");
         assert_eq!(cap_state(contracts, "http"), "supported");
-        let grpc = contracts.get("grpc").expect("grpc contract");
+        let grpc = contracts.get("grpc").expect("");
         assert_eq!(
             grpc.get("state").and_then(JsonValue::as_str),
             Some("unavailable")
@@ -1318,7 +1035,6 @@ mod tests {
             Some("address in use")
         );
     }
-
     #[test]
     fn auth_capabilities_anonymous_no_auth_grants_open_access() {
         let server = test_server();
@@ -1326,7 +1042,6 @@ mod tests {
         let resp = server.handle_auth_capabilities(&headers);
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
-
         assert_eq!(
             body.get("auth_enabled").and_then(JsonValue::as_bool),
             Some(false)
@@ -1335,16 +1050,15 @@ mod tests {
             body.get("authenticated").and_then(JsonValue::as_bool),
             Some(false)
         );
-        let eff = body.get("effective").expect("effective");
+        let eff = body.get("effective").expect("");
         assert_eq!(cap_state(eff, "read"), "supported");
         assert_eq!(cap_state(eff, "write"), "supported");
     }
-
     #[test]
     fn auth_capabilities_enabled_anonymous_is_unauthenticated() {
         let runtime =
             crate::runtime::RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory())
-                .expect("runtime");
+                .expect("");
         let auth = std::sync::Arc::new(crate::auth::store::AuthStore::new(
             crate::auth::AuthConfig {
                 enabled: true,
@@ -1352,12 +1066,10 @@ mod tests {
             },
         ));
         let server = RedDBServer::new(runtime).with_auth(auth);
-
         let headers = std::collections::BTreeMap::new();
         let resp = server.handle_auth_capabilities(&headers);
         assert_eq!(resp.status, 200);
         let body = parse_body(&resp);
-
         assert_eq!(
             body.get("auth_enabled").and_then(JsonValue::as_bool),
             Some(true)
@@ -1366,12 +1078,11 @@ mod tests {
             body.get("authenticated").and_then(JsonValue::as_bool),
             Some(false)
         );
-        let eff = body.get("effective").expect("effective");
+        let eff = body.get("effective").expect("");
         assert_eq!(cap_state(eff, "read"), "supported");
         assert_eq!(cap_state(eff, "write"), "disabled");
         assert_eq!(cap_state(eff, "admin"), "disabled");
     }
-
     #[test]
     fn admin_blob_cache_sweep_happy_path_returns_well_formed_report() {
         let server = test_server();
@@ -1387,13 +1098,9 @@ mod tests {
             "elapsed_ms",
             "truncated_due_to_limit",
         ] {
-            assert!(
-                parsed.get(field).is_some(),
-                "missing field {field} in response: {parsed:?}"
-            );
+            assert!(parsed.get(field).is_some());
         }
     }
-
     #[test]
     fn admin_blob_cache_stats_exposes_global_and_namespace_memory_limits() {
         let server = test_server();
@@ -1403,7 +1110,6 @@ mod tests {
         assert!(parsed.get("l1_bytes_max").is_some());
         assert!(parsed.get("namespace_bytes_max").is_some());
     }
-
     #[test]
     fn admin_blob_cache_sweep_empty_body_uses_unbounded_default() {
         let server = test_server();
@@ -1412,14 +1118,12 @@ mod tests {
         let parsed = parse_body(&resp);
         assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
     }
-
     #[test]
     fn admin_blob_cache_sweep_invalid_json_returns_400() {
         let server = test_server();
         let resp = server.handle_admin_blob_cache_sweep(b"not json".to_vec());
         assert_eq!(resp.status, 400);
     }
-
     #[test]
     fn admin_blob_cache_flush_namespace_happy_path() {
         let server = test_server();
@@ -1436,7 +1140,6 @@ mod tests {
         assert!(parsed.get("generation_before").is_some());
         assert!(parsed.get("generation_after").is_some());
     }
-
     #[test]
     fn admin_blob_cache_flush_namespace_missing_body_returns_400() {
         let server = test_server();
@@ -1449,7 +1152,6 @@ mod tests {
             .map(|s| s.contains("namespace"))
             .unwrap_or(false));
     }
-
     #[test]
     fn admin_blob_cache_flush_namespace_missing_field_returns_400() {
         let server = test_server();
@@ -1457,7 +1159,6 @@ mod tests {
         let resp = server.handle_admin_blob_cache_flush_namespace(body);
         assert_eq!(resp.status, 400);
     }
-
     #[test]
     fn admin_blob_cache_flush_namespace_empty_string_returns_400() {
         let server = test_server();
@@ -1465,7 +1166,6 @@ mod tests {
         let resp = server.handle_admin_blob_cache_flush_namespace(body);
         assert_eq!(resp.status, 400);
     }
-
     #[test]
     fn admin_blob_cache_flush_namespace_rejects_crlf_smuggling_attempt() {
         let server = test_server();
@@ -1477,9 +1177,8 @@ mod tests {
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        assert!(msg.contains("CR/LF"), "unexpected error: {msg}");
+        assert!(msg.contains("CR/LF"));
     }
-
     #[test]
     fn admin_blob_cache_flush_namespace_rejects_nul_byte() {
         let server = test_server();
@@ -1491,9 +1190,8 @@ mod tests {
             .get("error")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        assert!(msg.contains("NUL"), "unexpected error: {msg}");
+        assert!(msg.contains("NUL"));
     }
-
     #[test]
     fn admin_blob_cache_flush_namespace_response_round_trips_unicode() {
         let server = test_server();
@@ -1506,7 +1204,6 @@ mod tests {
             Some("日本語-ns-🦀")
         );
     }
-
     fn cas_body(namespace: &str, key: &str, new_value: &[u8], new_version: u64) -> Vec<u8> {
         let b64 = {
             let mut s = String::new();
@@ -1537,7 +1234,6 @@ mod tests {
         )
         .into_bytes()
     }
-
     #[test]
     fn cas_happy_first_write() {
         let server = test_server();
@@ -1554,7 +1250,6 @@ mod tests {
             Some(1)
         );
     }
-
     #[test]
     fn cas_happy_update_increments_version() {
         let server = test_server();
@@ -1571,7 +1266,6 @@ mod tests {
             Some(2)
         );
     }
-
     #[test]
     fn cas_conflict_same_version_returns_409() {
         let server = test_server();
@@ -1588,7 +1282,6 @@ mod tests {
             Some("VersionMismatch")
         );
     }
-
     #[test]
     fn cas_stale_expected_version_returns_409() {
         let server = test_server();
@@ -1601,7 +1294,6 @@ mod tests {
             Some(10)
         );
     }
-
     #[test]
     fn cas_crlf_in_namespace_returns_400() {
         let server = test_server();
@@ -1610,9 +1302,8 @@ mod tests {
         assert_eq!(resp.status, 400);
         let parsed = parse_body(&resp);
         let msg = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        assert!(msg.contains("CR/LF"), "expected CR/LF error, got: {msg}");
+        assert!(msg.contains("CR/LF"));
     }
-
     #[test]
     fn cas_nul_in_key_returns_400() {
         let server = test_server();
@@ -1621,9 +1312,8 @@ mod tests {
         assert_eq!(resp.status, 400);
         let parsed = parse_body(&resp);
         let msg = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        assert!(msg.contains("NUL"), "expected NUL error, got: {msg}");
+        assert!(msg.contains("NUL"));
     }
-
     #[test]
     fn cas_bad_base64_returns_400() {
         let server = test_server();
@@ -1632,31 +1322,27 @@ mod tests {
         assert_eq!(resp.status, 400);
         let parsed = parse_body(&resp);
         let msg = parsed.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        assert!(msg.contains("base64"), "expected base64 error, got: {msg}");
+        assert!(msg.contains("base64"));
     }
-
     #[test]
     fn cas_missing_bearer_returns_401_via_route() {
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-
         let prev = std::env::var("RED_ADMIN_TOKEN").ok();
         unsafe {
             std::env::set_var("RED_ADMIN_TOKEN", "test-token-195");
         }
-
         let server = test_server();
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/cache/compare-and-set".to_string(),
+            method: "POST".into(),
+            path: "/admin/cache/compare-and-set".into(),
             query: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::new(),
             body: cas_body("ns", "k", b"v", 1),
         };
         let resp = server.route(req);
         assert_eq!(resp.status, 401);
-
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("RED_ADMIN_TOKEN", v),
@@ -1664,18 +1350,15 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn cas_wrong_bearer_returns_401_via_route() {
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-
         let prev = std::env::var("RED_ADMIN_TOKEN").ok();
         unsafe {
             std::env::set_var("RED_ADMIN_TOKEN", "correct-token");
         }
-
         let server = test_server();
         let mut headers = std::collections::BTreeMap::new();
         headers.insert(
@@ -1683,15 +1366,14 @@ mod tests {
             "Bearer wrong-token".to_string(),
         );
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/cache/compare-and-set".to_string(),
+            method: "POST".into(),
+            path: "/admin/cache/compare-and-set".into(),
             query: std::collections::BTreeMap::new(),
             headers,
             body: cas_body("ns", "k", b"v", 1),
         };
         let resp = server.route(req);
         assert_eq!(resp.status, 401);
-
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("RED_ADMIN_TOKEN", v),
@@ -1699,14 +1381,12 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn cas_concurrent_race_exactly_one_commits() {
         use std::sync::{Arc, Mutex};
         let server = Arc::new(Mutex::new(test_server()));
         let committed = Arc::new(Mutex::new(0u32));
         let conflicted = Arc::new(Mutex::new(0u32));
-
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let server = Arc::clone(&server);
@@ -1721,67 +1401,58 @@ mod tests {
                     match resp.status {
                         200 => *committed.lock().unwrap() += 1,
                         409 => *conflicted.lock().unwrap() += 1,
-                        s => panic!("unexpected status {s}"),
+                        s => panic!("{s}"),
                     }
                 })
             })
             .collect();
-
         for h in handles {
-            h.join().expect("thread panicked");
+            h.join().expect("");
         }
-
-        assert_eq!(
-            *committed.lock().unwrap(),
-            1,
-            "exactly one CAS should commit (version 1 can only be written once)"
-        );
+        assert_eq!(*committed.lock().unwrap(), 1);
     }
-
     #[test]
     fn admin_blob_cache_routes_reject_unauth_when_admin_token_set() {
         let _guard = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-
         let prev = std::env::var("RED_ADMIN_TOKEN").ok();
         unsafe {
             std::env::set_var("RED_ADMIN_TOKEN", "test-token-148");
         }
-
         let server = test_server();
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/blob_cache/sweep".to_string(),
+            method: "POST".into(),
+            path: "/admin/blob_cache/sweep".into(),
             query: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::new(),
             body: br#"{"limit_entries":1}"#.to_vec(),
         };
         let resp = server.route(req);
-        assert_eq!(resp.status, 401, "sweep without admin token must be 401");
+        assert_eq!(resp.status, 401);
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/blob_cache/flush_namespace".to_string(),
+            method: "POST".into(),
+            path: "/admin/blob_cache/flush_namespace".into(),
             query: std::collections::BTreeMap::new(),
             headers: std::collections::BTreeMap::new(),
             body: br#"{"namespace":"x"}"#.to_vec(),
         };
         let resp = server.route(req);
-        assert_eq!(resp.status, 401, "flush without admin token must be 401");
+        assert_eq!(resp.status, 401);
         let mut headers = std::collections::BTreeMap::new();
         headers.insert(
             "authorization".to_string(),
             "Bearer test-token-148".to_string(),
         );
         let req = crate::server::transport::HttpRequest {
-            method: "POST".to_string(),
-            path: "/admin/blob_cache/flush_namespace".to_string(),
+            method: "POST".into(),
+            path: "/admin/blob_cache/flush_namespace".into(),
             query: std::collections::BTreeMap::new(),
             headers,
             body: br#"{"namespace":"ok"}"#.to_vec(),
         };
         let resp = server.route(req);
-        assert_eq!(resp.status, 200, "flush with admin token must be 200");
+        assert_eq!(resp.status, 200);
         unsafe {
             match prev {
                 Some(v) => std::env::set_var("RED_ADMIN_TOKEN", v),
@@ -1789,11 +1460,10 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn b08_replica_health_ready_distinguishes_lag_and_fails_503_when_halted() {
-        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory runtime");
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         runtime
             .write_gate()
             .set_role(crate::replication::ReplicationRole::Replica {
@@ -1810,10 +1480,10 @@ mod tests {
                     "last_seen_primary_lsn": 108
                 }),
             )
-            .expect("seed lagging replica config");
+            .expect("");
         let resp = server.handle_health_ready();
         assert_eq!(resp.status, 200);
-        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("");
         assert_eq!(
             body["replication"]["state"],
             JsonValue::String("healthy".into())
@@ -1833,10 +1503,10 @@ mod tests {
                     "last_seen_primary_lsn": 108
                 }),
             )
-            .expect("seed caught-up replica config");
+            .expect("");
         let resp = server.handle_health_ready();
         assert_eq!(resp.status, 200);
-        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("");
         assert_eq!(body["replication"]["lag_lsn"], JsonValue::Integer(0));
         assert_eq!(
             body["replication"]["consistent_reads_ready"],
@@ -1852,10 +1522,10 @@ mod tests {
                     "last_seen_primary_lsn": 120
                 }),
             )
-            .expect("seed diverged replica config");
+            .expect("");
         let resp = server.handle_health_ready();
         assert_eq!(resp.status, 503);
-        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("");
         assert_eq!(body["status"], JsonValue::String("unready".into()));
         assert_eq!(
             body["reason"],
@@ -1877,10 +1547,10 @@ mod tests {
                     "last_seen_primary_lsn": 125
                 }),
             )
-            .expect("seed replica with a storage error");
+            .expect("");
         let resp = server.handle_health_ready();
         assert_eq!(resp.status, 200);
-        let body: JsonValue = crate::json::from_slice(&resp.body).expect("json");
+        let body: JsonValue = crate::json::from_slice(&resp.body).expect("");
         assert_eq!(
             body["replication"]["state"],
             JsonValue::String("relay_error".into())
@@ -1891,34 +1561,31 @@ mod tests {
             JsonValue::Bool(false)
         );
     }
-
     #[test]
     fn late_statements_take_the_server_out_only_when_no_place_is_free() {
-        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory runtime");
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         let server =
             crate::server::RedDBServer::new(runtime.clone()).with_http_execution_workers(3);
         let answer = |response: HttpResponse| {
-            let body: JsonValue = crate::json::from_slice(&response.body).expect("json");
+            let body: JsonValue = crate::json::from_slice(&response.body).expect("");
             (response.status, body)
         };
         let (status, body) = answer(server.handle_health_ready());
         assert_eq!(status, 200);
         assert_eq!(body["overdue_executions"], JsonValue::Null);
-
         let tickets: Vec<_> = (0..3)
             .map(|_| runtime.execution_watchdog().start())
             .collect();
         for (late, ticket) in (1..).zip(&tickets) {
             assert!(ticket.mark_timed_out());
             let (status, body) = answer(server.handle_health_ready());
-            assert_eq!(status, if late < 3 { 200 } else { 503 }, "{late} late");
+            assert_eq!(status, if late < 3 { 200 } else { 503 });
             assert_eq!(
                 body["overdue_executions"]["count"],
-                JsonValue::Integer(late),
-                "{body:?}"
+                JsonValue::Integer(late)
             );
-            assert_eq!(server.handle_health_startup().status, 200, "{late} late");
+            assert_eq!(server.handle_health_startup().status, 200);
         }
         let (_, body) = answer(server.handle_health_ready());
         assert_eq!(

@@ -17,14 +17,14 @@ use tokio::{
 async fn cancelled_reply_cannot_be_returned_for_the_next_query() {
     tokio::time::timeout(Duration::from_secs(15), cancellation_scenario(false))
         .await
-        .expect("bounded cancellation regression");
+        .expect("");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_committed_write_is_not_replayed_or_misattributed() {
     tokio::time::timeout(Duration::from_secs(15), cancellation_scenario(true))
         .await
-        .expect("bounded write cancellation regression");
+        .expect("");
 }
 
 async fn cancellation_scenario(write: bool) {
@@ -35,38 +35,32 @@ async fn cancellation_scenario(write: bool) {
                 ..Default::default()
             },
         ))
-        .expect("disposable runtime"),
+        .expect(""),
     );
     runtime
         .execute_query("CREATE TABLE cancellation (id INT, payload TEXT)")
-        .expect("schema");
+        .expect("");
     runtime
         .execute_query("INSERT INTO cancellation (id, payload) VALUES (7, 'old reply')")
-        .expect("seed");
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("isolated listener");
-    let server_address = listener.local_addr().expect("server address");
+        .expect("");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let server_address = listener.local_addr().expect("");
     let server_runtime = Arc::clone(&runtime);
     let server = tokio::spawn(async move {
         reddb_server::wire::redwire::start_redwire_listener_on(listener, server_runtime)
             .await
-            .expect("serve");
+            .expect("");
     });
-    let proxy_listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("proxy listener");
-    let proxy_address = proxy_listener.local_addr().expect("proxy address");
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let proxy_address = proxy_listener.local_addr().expect("");
     let armed = Arc::new(AtomicBool::new(false));
     let received = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let (proxy_armed, proxy_received, proxy_release) =
         (armed.clone(), received.clone(), release.clone());
     let proxy = tokio::spawn(async move {
-        let (client, _) = proxy_listener.accept().await.expect("accept client");
-        let upstream = TcpStream::connect(server_address)
-            .await
-            .expect("connect upstream");
+        let (client, _) = proxy_listener.accept().await.expect("");
+        let upstream = TcpStream::connect(server_address).await.expect("");
         let (mut client_read, mut client_write) = client.into_split();
         let (mut server_read, mut server_write) = upstream.into_split();
         let responses = async {
@@ -92,7 +86,7 @@ async fn cancellation_scenario(write: bool) {
     let client = Arc::new(
         Reddb::connect(&format!("red://{proxy_address}"))
             .await
-            .expect("connect"),
+            .expect(""),
     );
     armed.store(true, Ordering::SeqCst);
     let first_client = Arc::clone(&client);
@@ -117,7 +111,7 @@ async fn cancellation_scenario(write: bool) {
         assert_eq!(
             runtime
                 .execute_query("SELECT id FROM cancellation WHERE id = 8")
-                .expect("inspect committed write")
+                .expect("")
                 .result
                 .records
                 .len(),
@@ -128,20 +122,16 @@ async fn cancellation_scenario(write: bool) {
     server.abort();
     match next {
         Ok(result) => {
-            assert_eq!(
-                result.columns,
-                ["id"],
-                "cancelled reply was assigned to a different query"
-            );
+            assert_eq!(result.columns, ["id"]);
             if !write {
                 assert_eq!(result.rows, [vec![("id".to_owned(), ValueOut::Integer(7))]]);
             } else {
                 assert_eq!(result.rows.len(), 2);
             }
         }
-        Err(error) => assert!(
-            matches!(error.code, ErrorCode::Network | ErrorCode::Protocol),
-            "unsafe stream must be rejected explicitly: {error}"
-        ),
+        Err(error) => assert!(matches!(
+            error.code,
+            ErrorCode::Network | ErrorCode::Protocol
+        )),
     }
 }

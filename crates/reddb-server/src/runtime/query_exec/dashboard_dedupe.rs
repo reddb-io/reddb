@@ -46,12 +46,10 @@ impl DashboardDedupeMode {
             _ => Self::Off,
         }
     }
-
     #[inline]
     pub(crate) fn as_u8(self) -> u8 {
         self as u8
     }
-
     pub(crate) fn parse_config_value(key: &str, value: &Value) -> Result<Self, String> {
         let raw = match value {
             Value::Text(text) => text.as_ref(),
@@ -63,7 +61,6 @@ impl DashboardDedupeMode {
         };
         Self::parse_str(key, raw)
     }
-
     pub(crate) fn parse_str(key: &str, raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" => Ok(Self::Off),
@@ -109,7 +106,6 @@ impl SharedError {
             _ => None,
         }
     }
-
     fn into_reddb_error(self) -> RedDBError {
         match self {
             Self::Query(msg) => RedDBError::Query(msg),
@@ -201,16 +197,13 @@ impl DashboardDedupeCoordinator {
             test_leader_hook: Mutex::new(None),
         }
     }
-
     #[inline]
     pub(crate) fn mode(&self) -> DashboardDedupeMode {
         DashboardDedupeMode::from_u8(self.mode.load(Ordering::Acquire))
     }
-
     pub(crate) fn set_mode(&self, mode: DashboardDedupeMode) {
         self.mode.store(mode.as_u8(), Ordering::Release);
     }
-
     pub(crate) fn metrics_snapshot(&self) -> DashboardDedupeMetricsSnapshot {
         let active_inflight = self.inflight.lock().len();
         DashboardDedupeMetricsSnapshot {
@@ -223,16 +216,13 @@ impl DashboardDedupeCoordinator {
             active_inflight,
         }
     }
-
     pub(crate) fn render_metrics(&self, body: &mut String) {
         render_metrics_snapshot(self.metrics_snapshot(), body);
     }
-
     #[cfg(test)]
     pub(crate) fn set_test_leader_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.test_leader_hook.lock() = hook;
     }
-
     #[cfg(test)]
     fn fire_test_leader_hook(&self) {
         let hook = self.test_leader_hook.lock().clone();
@@ -240,7 +230,6 @@ impl DashboardDedupeCoordinator {
             hook();
         }
     }
-
     fn remove_slot(&self, key: &DashboardDedupeKey, slot_id: u64) {
         let mut map = self.inflight.lock();
         if map.get(key).is_some_and(|slot| slot.id == slot_id) {
@@ -251,14 +240,12 @@ impl DashboardDedupeCoordinator {
 
 pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body: &mut String) {
     use std::fmt::Write as _;
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_mode Opt-in same-cut aggregate dedupe mode (0=off, 1=shadow, 2=enabled)."
     );
     let _ = writeln!(body, "# TYPE reddb_dashboard_dedupe_mode gauge");
     let _ = writeln!(body, "reddb_dashboard_dedupe_mode {}", snap.mode.as_u8());
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_physical_executions_total Cumulative physical aggregate executions observed by the dashboard dedupe coordinator."
@@ -272,7 +259,6 @@ pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body
         "reddb_dashboard_dedupe_physical_executions_total {}",
         snap.physical_executions_total
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_shared_hits_total Cumulative follower queries served from an in-flight same-cut leader execution."
@@ -286,7 +272,6 @@ pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body
         "reddb_dashboard_dedupe_shared_hits_total {}",
         snap.shared_hits_total
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_shadow_proposed_total Cumulative same-cut sharing opportunities detected in shadow mode without sharing results."
@@ -300,7 +285,6 @@ pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body
         "reddb_dashboard_dedupe_shadow_proposed_total {}",
         snap.shadow_proposed_total
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_discards_total Cumulative in-flight leader slots discarded due to cancellation, drop, panic, or non-shareable failure."
@@ -311,7 +295,6 @@ pub(crate) fn render_metrics_snapshot(snap: DashboardDedupeMetricsSnapshot, body
         "reddb_dashboard_dedupe_discards_total {}",
         snap.discards_total
     );
-
     let _ = writeln!(
         body,
         "# HELP reddb_dashboard_dedupe_bypassed_total Cumulative aggregate queries that bypassed dashboard dedupe due to scope, transaction, volatility, or TTL safety gates."
@@ -393,7 +376,6 @@ pub(crate) fn enter_runtime_scope(
             previous,
         };
     }
-
     let conn_id = current_connection_id();
     let in_transaction =
         runtime.inner.transaction_state.in_transaction(conn_id) || runtime.current_xid().is_some();
@@ -416,7 +398,6 @@ pub(crate) fn enter_runtime_scope(
         [0u8; 32]
     };
     let raw_sql_volatile = may_answer_anew(raw_sql);
-
     let scope = ActiveDedupeScope {
         coordinator,
         in_transaction,
@@ -451,7 +432,6 @@ impl LeaderGuard {
         }
         self.finished = true;
     }
-
     fn finish_err(mut self, err: &RedDBError) {
         self.coordinator.remove_slot(&self.key, self.slot.id);
         if !self.shadow_only {
@@ -527,16 +507,13 @@ where
         let _restore = ScopeRestoreGuard(Some(scope));
         return execute_fn();
     }
-
     let coordinator = Arc::clone(&scope.coordinator);
     let key = build_eligible_dedupe_key(db, query, index_store, has_exists_evaluator, &scope);
     let _restore = ScopeRestoreGuard(Some(scope));
-
     let Some(key) = key else {
         coordinator.bypassed_total.fetch_add(1, Ordering::Relaxed);
         return execute_fn();
     };
-
     match mode {
         DashboardDedupeMode::Off => execute_fn(),
         DashboardDedupeMode::Shadow => {
@@ -589,7 +566,6 @@ where
                     Ok(slot)
                 }
             };
-
             match maybe_wait_slot {
                 Ok(slot) => {
                     let guard = LeaderGuard {
@@ -669,16 +645,13 @@ fn build_eligible_dedupe_key(
     {
         return None;
     }
-
     match &query.source {
         None | Some(TableSource::Name(_)) => {}
         Some(_) => return None,
     }
-
     if table_query_has_volatile_or_unsupported_expr(query) {
         return None;
     }
-
     let snap_ctx = capture_current_snapshot()?;
     if !snap_ctx.own_xids.is_empty()
         || snap_ctx.branch.is_some()
@@ -686,7 +659,6 @@ fn build_eligible_dedupe_key(
     {
         return None;
     }
-
     let manager = db.store().get_collection(&query.table)?;
     if db.collection_default_ttl_ms(&query.table).is_some() {
         return None;
@@ -702,17 +674,13 @@ fn build_eligible_dedupe_key(
             return None;
         }
     }
-
     let mut in_progress_xids: Vec<u64> = snap_ctx.snapshot.in_progress.iter().copied().collect();
     in_progress_xids.sort_unstable();
-
     let mut checkpoint_revisions = manager.checkpoint_revisions();
     checkpoint_revisions.sort_unstable();
-
     let collection_mutation_gen = index_store
         .map(|store| store.indexed_mutation_generation_for(&query.table))
         .unwrap_or(0);
-
     let masking_fingerprint = {
         let mut h = blake3::Hasher::new();
         h.update(b"mask:v1:");
@@ -723,11 +691,9 @@ fn build_eligible_dedupe_key(
         }
         *h.finalize().as_bytes()
     };
-
     let mut query_hasher = blake3::Hasher::new();
     hash_table_query(&mut query_hasher, query);
     let query_digest = *query_hasher.finalize().as_bytes();
-
     Some(DashboardDedupeKey {
         query_digest,
         table_name: query.table.clone(),
@@ -1194,7 +1160,6 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
     hash_str(h, &query.table);
     hash_opt_str(h, query.alias.as_deref());
     h.update(&[u8::from(query.distinct)]);
-
     h.update(&(query.select_items.len() as u64).to_le_bytes());
     for item in &query.select_items {
         match item {
@@ -1208,12 +1173,10 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
             }
         }
     }
-
     h.update(&(query.columns.len() as u64).to_le_bytes());
     for col in &query.columns {
         hash_projection(h, col);
     }
-
     match &query.where_expr {
         Some(expr) => {
             h.update(&[1]);
@@ -1232,7 +1195,6 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
             h.update(&[0]);
         }
     }
-
     h.update(&(query.group_by_exprs.len() as u64).to_le_bytes());
     for expr in &query.group_by_exprs {
         hash_expr(h, expr);
@@ -1241,7 +1203,6 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
     for col in &query.group_by {
         hash_str(h, col);
     }
-
     match &query.having_expr {
         Some(expr) => {
             h.update(&[1]);
@@ -1260,12 +1221,10 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
             h.update(&[0]);
         }
     }
-
     h.update(&(query.order_by.len() as u64).to_le_bytes());
     for o in &query.order_by {
         hash_order_by(h, o);
     }
-
     match query.limit {
         Some(lim) => {
             h.update(&[1]);
@@ -1284,12 +1243,10 @@ fn hash_table_query(h: &mut blake3::Hasher, query: &TableQuery) {
             h.update(&[0]);
         }
     }
-
     h.update(&(query.distinct_on.len() as u64).to_le_bytes());
     for expr in &query.distinct_on {
         hash_expr(h, expr);
     }
-
     h.update(&(query.grouping_sets.len() as u64).to_le_bytes());
     for set in &query.grouping_sets {
         h.update(&(set.len() as u64).to_le_bytes());
@@ -1311,15 +1268,13 @@ mod tests {
     use crate::runtime::query_budget::RequestCancellation;
     use std::sync::atomic::AtomicBool;
     use std::sync::Barrier;
-
     fn extract_i64(res: &crate::runtime::RuntimeQueryResult, col: &str) -> i64 {
         match res.result.records[0].get(col) {
             Some(Value::Integer(n)) | Some(Value::BigInt(n)) => *n,
             Some(Value::Float(f)) => *f as i64,
-            other => panic!("expected numeric '{col}', got {other:?}"),
+            other => panic!("{col} {other:?}"),
         }
     }
-
     fn seed_metrics_table(rt: &RedDBRuntime, table: &str, rows: usize) {
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec(&format!(
@@ -1340,34 +1295,24 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn b84a_default_off_set_config_validation_boot_reload_and_metrics() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("b84a_cfg.rdb");
         let make_opts = || RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
-
         {
-            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
+            let rt = RedDBRuntime::with_options(make_opts()).expect("");
             let coord = coordinator_for_store(&rt.db().store());
-            assert_eq!(
-                coord.mode(),
-                DashboardDedupeMode::Off,
-                "dashboard dedupe must default to OFF"
-            );
+            assert_eq!(coord.mode(), DashboardDedupeMode::Off);
             for bad in ["'on'", "'true'", "'invalid'", "''", "1", "true"] {
                 let err = rt.exec_err(&format!(
                     "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = {bad}"
                 ));
-                assert!(
-                    matches!(err, RedDBError::Query(_)),
-                    "expected Query error for {bad}, got {err:?}"
-                );
+                assert!(matches!(err, RedDBError::Query(_)));
             }
             assert_eq!(
                 rt.db().store().get_config(DASHBOARD_DEDUPE_MODE_CONFIG_KEY),
-                None,
-                "invalid SET CONFIG must never persist"
+                None
             );
             seed_metrics_table(&rt, "off_tbl", 40);
             let r = rt.exec("SELECT COUNT(*) AS n, SUM(amount) AS s FROM off_tbl");
@@ -1391,33 +1336,27 @@ mod tests {
                 "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
             ));
             assert_eq!(coord.mode(), DashboardDedupeMode::Enabled);
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
+        let rt = RedDBRuntime::with_options(make_opts()).expect("");
         let coord = coordinator_for_store(&rt.db().store());
-        assert_eq!(
-            coord.mode(),
-            DashboardDedupeMode::Enabled,
-            "persisted enabled mode must reload on boot"
-        );
+        assert_eq!(coord.mode(), DashboardDedupeMode::Enabled);
         let mut metrics_body = String::new();
         rt.execution_admission()
             .render_gate_metrics(&mut metrics_body);
         assert!(metrics_body.contains("reddb_dashboard_dedupe_mode 2"));
     }
-
     #[test]
     fn b84a_same_cut_concurrent_dedupe_enabled_vs_shadow_exact_parity() {
         let rt = Arc::new(
             RedDBRuntime::with_options(
                 RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
             )
-            .expect("runtime"),
+            .expect(""),
         );
         seed_metrics_table(&rt, "dash_orders", 200);
         let sql = "SELECT region, COUNT(*) AS n, SUM(amount) AS s FROM dash_orders GROUP BY region ORDER BY region";
         let expected = rt.exec(sql).result;
-
         let coord = coordinator_for_store(&rt.db().store());
         rt.exec(&format!(
             "SET CONFIG {DASHBOARD_DEDUPE_MODE_CONFIG_KEY} = 'enabled'"
@@ -1439,7 +1378,6 @@ mod tests {
                 }
             })));
         }
-
         let before = coord.metrics_snapshot();
         let mut handles = Vec::new();
         {
@@ -1452,10 +1390,7 @@ mod tests {
                 let res = leader_entered
                     .1
                     .wait_for(&mut entered, Duration::from_secs(5));
-                assert!(
-                    *entered && !res.timed_out(),
-                    "baseline leader must enter in-flight dedupe hook (not bypass)"
-                );
+                assert!(*entered && !res.timed_out());
             }
         }
         let follower_start = Arc::new(Barrier::new(8));
@@ -1475,7 +1410,7 @@ mod tests {
             release.1.notify_all();
         }
         for h in handles {
-            let res = h.join().expect("thread join");
+            let res = h.join().expect("");
             assert_eq!(res.result.columns, expected.columns);
             assert_eq!(res.result.records.len(), expected.records.len());
             for (got, exp) in res.result.records.iter().zip(expected.records.iter()) {
@@ -1487,13 +1422,11 @@ mod tests {
         let after_enabled = coord.metrics_snapshot();
         assert_eq!(
             after_enabled.physical_executions_total - before.physical_executions_total,
-            1,
-            "8 concurrent identical queries in enabled mode must execute physically once"
+            1
         );
         assert_eq!(
             after_enabled.shared_hits_total - before.shared_hits_total,
-            7,
-            "7 concurrent followers in enabled mode must hit shared in-flight result"
+            7
         );
         assert_eq!(after_enabled.active_inflight, 0);
         rt.exec(&format!(
@@ -1516,7 +1449,6 @@ mod tests {
                 }
             })));
         }
-
         let before_shadow = coord.metrics_snapshot();
         let mut shadow_handles = Vec::new();
         {
@@ -1537,10 +1469,7 @@ mod tests {
         while coord.metrics_snapshot().shadow_proposed_total - before_shadow.shadow_proposed_total
             < 7
         {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "shadow followers must not wait on leader"
-            );
+            assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
         }
         {
@@ -1549,35 +1478,29 @@ mod tests {
             release2.1.notify_all();
         }
         for h in shadow_handles {
-            let res = h.join().expect("shadow join");
+            let res = h.join().expect("");
             assert_eq!(res.result.records.len(), expected.records.len());
         }
         coord.set_test_leader_hook(None);
         let after_shadow = coord.metrics_snapshot();
         assert_eq!(
             after_shadow.physical_executions_total - before_shadow.physical_executions_total,
-            8,
-            "shadow mode must execute all 8 queries independently"
+            8
         );
         assert_eq!(
             after_shadow.shared_hits_total - before_shadow.shared_hits_total,
-            0,
-            "shadow mode must never share results"
+            0
         );
-        assert!(
-            after_shadow.shadow_proposed_total - before_shadow.shadow_proposed_total >= 7,
-            "shadow mode must record >= 7 proposed sharing opportunities"
-        );
+        assert!(after_shadow.shadow_proposed_total - before_shadow.shadow_proposed_total >= 7);
         assert_eq!(after_shadow.active_inflight, 0);
     }
-
     #[test]
     fn b84a_eight_way_negative_isolation_controls_zero_cross_scope_leaks() {
         let rt = Arc::new(
             RedDBRuntime::with_options(
                 RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
             )
-            .expect("runtime"),
+            .expect(""),
         );
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec(&format!(
@@ -1597,7 +1520,6 @@ mod tests {
         rt.exec(
             "CREATE POLICY tenant_iso ON iso_tbl FOR SELECT USING (tenant_id = CURRENT_TENANT())",
         );
-
         let coord = coordinator_for_store(&rt.db().store());
         let start_hits = coord.metrics_snapshot().shared_hits_total;
         let release = Arc::new((Mutex::new(false), Condvar::new()));
@@ -1622,7 +1544,6 @@ mod tests {
                 }
             })));
         }
-
         let base_sql = "SELECT COUNT(*) AS n, SUM(amount) AS s FROM iso_tbl WHERE region = $1";
         let leader_rt = Arc::clone(&rt);
         let leader_handle = std::thread::spawn(move || {
@@ -1635,17 +1556,13 @@ mod tests {
             clear_current_connection_id();
             res
         });
-
         {
             let mut entered = leader_entered.0.lock();
             if !*entered {
                 let res = leader_entered
                     .1
                     .wait_for(&mut entered, Duration::from_secs(5));
-                assert!(
-                    *entered && !res.timed_out(),
-                    "baseline leader must enter in-flight dedupe hook (not bypass)"
-                );
+                assert!(*entered && !res.timed_out());
             }
         }
         set_current_connection_id(102);
@@ -1668,8 +1585,7 @@ mod tests {
             rt.exec("SELECT MIN(secret_code) AS sc FROM iso_tbl WHERE region = 'us'");
         assert_ne!(
             r_mask_reader.result.records[0].get("sc"),
-            r_mask_admin.result.records[0].get("sc"),
-            "masked Reader and unmasked Admin must see distinct values"
+            r_mask_admin.result.records[0].get("sc")
         );
         set_current_connection_id(103);
         set_current_tenant("t1".to_string());
@@ -1679,18 +1595,12 @@ mod tests {
         let r_tx = rt.exec_params(base_sql, &[Value::text("us")]);
         assert_eq!(extract_i64(&r_tx, "s"), 10);
         rt.exec("ROLLBACK");
-        assert!(
-            coord.metrics_snapshot().bypassed_total > bypassed_before_tx,
-            "explicit BEGIN transaction must bypass dashboard dedupe"
-        );
+        assert!(coord.metrics_snapshot().bypassed_total > bypassed_before_tx);
         set_current_connection_id(104);
         let bypassed_before_vol = coord.metrics_snapshot().bypassed_total;
         let _ = rt.exec("SELECT COUNT(*) AS n, MAX(NOW()) AS t FROM iso_tbl");
         let _ = rt.exec("SELECT COUNT(*) AS n, MAX(GEN_RANDOM_UUID()) AS u FROM iso_tbl");
-        assert!(
-            coord.metrics_snapshot().bypassed_total >= bypassed_before_vol + 2,
-            "volatile NOW() and GEN_RANDOM_UUID() queries must bypass dashboard dedupe"
-        );
+        assert!(coord.metrics_snapshot().bypassed_total >= bypassed_before_vol + 2);
         clear_current_auth_identity();
         clear_current_tenant();
         set_current_connection_id(105);
@@ -1711,15 +1621,12 @@ mod tests {
             *open = true;
             release.1.notify_all();
         }
-        let r_leader = leader_handle.join().expect("leader join");
+        let r_leader = leader_handle.join().expect("");
         assert_eq!(extract_i64(&r_leader, "n"), 1);
         assert_eq!(extract_i64(&r_leader, "s"), 10);
         let ddl_before = rt.ddl_epoch();
         rt.exec("ALTER TABLE iso_tbl ADD COLUMN extra_tag TEXT");
-        assert!(
-            rt.ddl_epoch() > ddl_before,
-            "ALTER TABLE must advance ddl_epoch"
-        );
+        assert!(rt.ddl_epoch() > ddl_before);
         set_current_connection_id(106);
         set_current_tenant("t1".to_string());
         set_current_auth_principal(UserId::platform("alice".to_string()), Role::Read);
@@ -1728,23 +1635,18 @@ mod tests {
         clear_current_auth_identity();
         clear_current_tenant();
         clear_current_connection_id();
-
         coord.set_test_leader_hook(None);
         let end_snap = coord.metrics_snapshot();
-        assert_eq!(
-            end_snap.shared_hits_total, start_hits,
-            "all 8 negative isolation controls must produce ZERO shared hits"
-        );
+        assert_eq!(end_snap.shared_hits_total, start_hits);
         assert_eq!(end_snap.active_inflight, 0);
     }
-
     #[test]
     fn b84a_concurrent_same_table_writes_anti_livelock_and_valid_prefix_sums() {
         let rt = Arc::new(
             RedDBRuntime::with_options(
                 RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
             )
-            .expect("runtime"),
+            .expect(""),
         );
         seed_metrics_table(&rt, "live_tbl", 50);
         rt.exec(&format!(
@@ -1752,7 +1654,6 @@ mod tests {
         ));
         let coord = coordinator_for_store(&rt.db().store());
         let before = coord.metrics_snapshot();
-
         let stop_writer = Arc::new(AtomicBool::new(false));
         let writes_done = Arc::new(AtomicU64::new(0));
         let writer_rt = Arc::clone(&rt);
@@ -1784,40 +1685,29 @@ mod tests {
                 }));
             }
             for r in readers {
-                let (n, s) = r.join().expect("reader join");
-                assert!(n >= 50, "prefix count must be >= initial 50, got {n}");
-                assert_eq!(s, n * 10, "exact prefix sum invariant s == n * 10");
+                let (n, s) = r.join().expect("");
+                assert!(n >= 50);
+                assert_eq!(s, n * 10);
             }
         }
-
         stop_writer.store(true, Ordering::Release);
-        writer.join().expect("writer join");
-        assert!(
-            writes_done.load(Ordering::Acquire) > 0,
-            "writer must have committed concurrent writes during reader waves"
-        );
-
+        writer.join().expect("");
+        assert!(writes_done.load(Ordering::Acquire) > 0);
         let final_rows = 50 + writes_done.load(Ordering::Acquire) as i64;
         let final_res = rt.exec(sql);
         assert_eq!(extract_i64(&final_res, "n"), final_rows);
         assert_eq!(extract_i64(&final_res, "s"), final_rows * 10);
-
         let after = coord.metrics_snapshot();
-        assert_eq!(
-            after.discards_total - before.discards_total,
-            0,
-            "anti-livelock: concurrent same-table writes must never discard or abort active leaders"
-        );
+        assert_eq!(after.discards_total - before.discards_total, 0);
         assert_eq!(after.active_inflight, 0);
     }
-
     #[test]
     fn b84a_leader_cancellation_error_and_drop_raii_cleanup_zero_deadlock() {
         let rt = Arc::new(
             RedDBRuntime::with_options(
                 RedDBOptions::in_memory().with_memory_budget(64 * 1024 * 1024),
             )
-            .expect("runtime"),
+            .expect(""),
         );
         seed_metrics_table(&rt, "cancel_tbl", 100);
         rt.exec(&format!(
@@ -1848,7 +1738,6 @@ mod tests {
                 }
             })));
         }
-
         let cancel_token = RequestCancellation::new();
         let leader_cancel = cancel_token.clone();
         let leader_rt = Arc::clone(&rt);
@@ -1862,10 +1751,7 @@ mod tests {
                 let res = leader_entered
                     .1
                     .wait_for(&mut entered, Duration::from_secs(5));
-                assert!(
-                    *entered && !res.timed_out(),
-                    "baseline leader must enter in-flight dedupe hook (not bypass)"
-                );
+                assert!(*entered && !res.timed_out());
             }
         }
         let follower_rt = Arc::clone(&rt);
@@ -1877,15 +1763,9 @@ mod tests {
             *open = true;
             release.1.notify_all();
         }
-        let leader_res = leader_h.join().expect("leader join");
-        assert!(
-            matches!(leader_res, Err(RedDBError::QuotaExceeded(_))),
-            "cancelled leader must observe QuotaExceeded, got {leader_res:?}"
-        );
-        let follower_res = follower_h
-            .join()
-            .expect("follower join")
-            .expect("follower must NOT inherit leader cancellation");
+        let leader_res = leader_h.join().expect("");
+        assert!(matches!(leader_res, Err(RedDBError::QuotaExceeded(_))));
+        let follower_res = follower_h.join().expect("").expect("");
         assert_eq!(extract_i64(&follower_res, "n"), 100);
         assert_eq!(extract_i64(&follower_res, "s"), 1000);
         let after_cancel = coord.metrics_snapshot();
@@ -1912,7 +1792,7 @@ mod tests {
                 while !*open {
                     release2.1.wait(&mut open);
                 }
-                panic!("simulated leader drop/panic");
+                panic!();
             })));
         }
         let leader_rt2 = Arc::clone(&rt);
@@ -1935,11 +1815,8 @@ mod tests {
             *open = true;
             release2.1.notify_all();
         }
-        assert!(leader_h2.join().expect("outer join").is_err());
-        let follower_res2 = follower_h2
-            .join()
-            .expect("follower2 join")
-            .expect("follower must recover cleanly after leader panic/drop");
+        assert!(leader_h2.join().expect("").is_err());
+        let follower_res2 = follower_h2.join().expect("").expect("");
         assert_eq!(extract_i64(&follower_res2, "n"), 100);
         let after_panic = coord.metrics_snapshot();
         assert!(after_panic.discards_total > before_panic.discards_total);
@@ -1983,9 +1860,8 @@ mod tests {
             *open = true;
             release3.1.notify_all();
         }
-        assert!(leader_h3.join().expect("leader3 join").is_err());
-        assert!(follower_h3.join().expect("follower3 join").is_err());
-
+        assert!(leader_h3.join().expect("").is_err());
+        assert!(follower_h3.join().expect("").is_err());
         coord.set_test_leader_hook(None);
         assert_eq!(coord.metrics_snapshot().active_inflight, 0);
     }

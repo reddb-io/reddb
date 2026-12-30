@@ -24,17 +24,14 @@ impl QueryLut {
         let mut float_luts = vec![0.0f32; n_byte_groups * 32];
         let mut max_span = 0.0f32;
         let mut bias = 0.0f32;
-
         for group in 0..n_byte_groups {
             let lo_term = query_terms[group * 2];
             let hi_term = query_terms.get(group * 2 + 1).copied().unwrap_or(0.0);
             let group_base = group * 32;
-
             for code in 0..16 {
                 float_luts[group_base + code] = hi_term * centroids[code] as f32;
                 float_luts[group_base + 16 + code] = lo_term * centroids[code] as f32;
             }
-
             let hi = &float_luts[group_base..group_base + 16];
             let lo = &float_luts[group_base + 16..group_base + 32];
             let hi_min = hi.iter().copied().fold(f32::INFINITY, f32::min);
@@ -44,7 +41,6 @@ impl QueryLut {
             bias += hi_min + lo_min;
             max_span = max_span.max((hi_max - hi_min).max(lo_max - lo_min));
         }
-
         let scale = if max_span > 1e-10 {
             max_span / MAX_LUT
         } else {
@@ -52,7 +48,6 @@ impl QueryLut {
         };
         let inv_scale = 1.0 / scale;
         let mut bytes = vec![0u8; n_byte_groups * 32];
-
         for group in 0..n_byte_groups {
             let group_base = group * 32;
             let hi_min = float_luts[group_base..group_base + 16]
@@ -73,7 +68,6 @@ impl QueryLut {
                     .clamp(0.0, MAX_LUT) as u8;
             }
         }
-
         Self {
             bytes,
             n_byte_groups,
@@ -85,7 +79,6 @@ impl QueryLut {
 
 pub trait PerBlockScorer: Sync + Send {
     fn kernel(&self) -> ScoreKernel;
-
     fn score_block(
         &self,
         lut: &QueryLut,
@@ -102,7 +95,6 @@ impl PerBlockScorer for ScalarScorer {
     fn kernel(&self) -> ScoreKernel {
         ScoreKernel::Scalar
     }
-
     fn score_block(
         &self,
         lut: &QueryLut,
@@ -114,7 +106,6 @@ impl PerBlockScorer for ScalarScorer {
         debug_assert_eq!(n_byte_groups, lut.n_byte_groups);
         debug_assert!(block_codes.len() >= n_byte_groups * BLOCK_LANES);
         debug_assert!(n_vectors <= BLOCK_LANES);
-
         for (lane, slot) in out.iter_mut().enumerate() {
             if lane >= n_vectors {
                 *slot = 0.0;
@@ -171,7 +162,6 @@ impl PerBlockScorer for Avx2Scorer {
     fn kernel(&self) -> ScoreKernel {
         ScoreKernel::Avx2
     }
-
     fn score_block(
         &self,
         lut: &QueryLut,
@@ -204,10 +194,8 @@ unsafe fn score_block_avx2_inner(
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
-
     let mut accum = [_mm256_setzero_si256(); 4];
     let nibble_mask = _mm256_set1_epi8(0x0f);
-
     for g in 0..n_byte_groups {
         let codes = _mm256_loadu_si256(block_codes.as_ptr().add(g * BLOCK_LANES) as *const __m256i);
         let clo = _mm256_and_si256(codes, nibble_mask);
@@ -215,16 +203,13 @@ unsafe fn score_block_avx2_inner(
         let table = _mm256_loadu_si256(lut.bytes.as_ptr().add(g * 32) as *const __m256i);
         let lo_scores = _mm256_shuffle_epi8(table, clo);
         let hi_scores = _mm256_shuffle_epi8(table, chi);
-
         accum[0] = _mm256_add_epi16(accum[0], lo_scores);
         accum[1] = _mm256_add_epi16(accum[1], _mm256_srli_epi16(lo_scores, 8));
         accum[2] = _mm256_add_epi16(accum[2], hi_scores);
         accum[3] = _mm256_add_epi16(accum[3], _mm256_srli_epi16(hi_scores, 8));
     }
-
     accum[0] = _mm256_sub_epi16(accum[0], _mm256_slli_epi16(accum[1], 8));
     accum[2] = _mm256_sub_epi16(accum[2], _mm256_slli_epi16(accum[3], 8));
-
     let dis0 = _mm256_add_epi16(
         _mm256_permute2x128_si256(accum[0], accum[1], 0x21),
         _mm256_blend_epi32(accum[0], accum[1], 0xf0),
@@ -233,7 +218,6 @@ unsafe fn score_block_avx2_inner(
         _mm256_permute2x128_si256(accum[2], accum[3], 0x21),
         _mm256_blend_epi32(accum[2], accum[3], 0xf0),
     );
-
     let sums = [
         _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_castsi256_si128(dis0))),
         _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm256_extracti128_si256(dis0, 1))),
@@ -242,7 +226,6 @@ unsafe fn score_block_avx2_inner(
     ];
     let v_scale = _mm256_set1_ps(lut.scale);
     let v_bias = _mm256_set1_ps(lut.bias);
-
     for (chunk, sum) in sums.iter().enumerate() {
         let lane_start = chunk * 8;
         let score = _mm256_fmadd_ps(v_scale, *sum, v_bias);
@@ -261,7 +244,6 @@ impl PerBlockScorer for Avx512BwScorer {
     fn kernel(&self) -> ScoreKernel {
         ScoreKernel::Avx512Bw
     }
-
     fn score_block(
         &self,
         lut: &QueryLut,
@@ -297,7 +279,6 @@ unsafe fn score_block_avx512bw_inner(
     use std::arch::x86_64::*;
     let mut accum = [_mm512_setzero_si512(); 4];
     let nibble_mask = _mm512_set1_epi8(0x0f);
-
     let mut g = 0;
     while g + 2 <= n_byte_groups {
         let codes = _mm512_loadu_si512(block_codes.as_ptr().add(g * BLOCK_LANES) as *const _);
@@ -306,12 +287,10 @@ unsafe fn score_block_avx512bw_inner(
         let table = _mm512_loadu_si512(lut.bytes.as_ptr().add(g * 32) as *const _);
         let lo_scores = _mm512_shuffle_epi8(table, clo);
         let hi_scores = _mm512_shuffle_epi8(table, chi);
-
         accum[0] = _mm512_add_epi16(accum[0], lo_scores);
         accum[1] = _mm512_add_epi16(accum[1], _mm512_srli_epi16(lo_scores, 8));
         accum[2] = _mm512_add_epi16(accum[2], hi_scores);
         accum[3] = _mm512_add_epi16(accum[3], _mm512_srli_epi16(hi_scores, 8));
-
         g += 2;
     }
     let mut accum256 = [
@@ -340,7 +319,6 @@ unsafe fn score_block_avx512bw_inner(
         let table = _mm256_loadu_si256(lut.bytes.as_ptr().add(g * 32) as *const __m256i);
         let lo_scores = _mm256_shuffle_epi8(table, clo);
         let hi_scores = _mm256_shuffle_epi8(table, chi);
-
         accum256[0] = _mm256_add_epi16(accum256[0], lo_scores);
         accum256[1] = _mm256_add_epi16(accum256[1], _mm256_srli_epi16(lo_scores, 8));
         accum256[2] = _mm256_add_epi16(accum256[2], hi_scores);
@@ -356,13 +334,11 @@ unsafe fn score_block_avx512bw_inner(
         _mm256_permute2x128_si256(accum256[2], accum256[3], 0x21),
         _mm256_blend_epi32(accum256[2], accum256[3], 0xf0),
     );
-
     let v_scale = _mm512_set1_ps(lut.scale);
     let v_bias = _mm512_set1_ps(lut.bias);
     let sum0 = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(dis0));
     let scores0 = _mm512_fmadd_ps(v_scale, sum0, v_bias);
     _mm512_storeu_ps(out.as_mut_ptr(), scores0);
-
     let sum1 = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(dis1));
     let scores1 = _mm512_fmadd_ps(v_scale, sum1, v_bias);
     _mm512_storeu_ps(out.as_mut_ptr().add(16), scores1);
@@ -379,7 +355,6 @@ impl PerBlockScorer for NeonScorer {
     fn kernel(&self) -> ScoreKernel {
         ScoreKernel::Neon
     }
-
     fn score_block(
         &self,
         lut: &QueryLut,
@@ -412,7 +387,6 @@ unsafe fn score_block_neon_inner(
     let mut acc_h1_lo = vdupq_n_u16(0);
     let mut acc_h1_hi = vdupq_n_u16(0);
     let nibble_mask = vdupq_n_u8(0x0f);
-
     for g in 0..n_byte_groups {
         let base = g * BLOCK_LANES;
         let hi_pair = vld1q_u8(block_codes.as_ptr().add(base));
@@ -444,7 +418,6 @@ unsafe fn score_block_neon_inner(
             vaddl_u8(vget_high_u8(s_lo_h1), vget_high_u8(s_hi_h1)),
         );
     }
-
     let scale = vdupq_n_f32(lut.scale);
     let bias = vdupq_n_f32(lut.bias);
     let conv = |acc_u16: uint16x8_t| -> [f32; 8] {
@@ -459,7 +432,6 @@ unsafe fn score_block_neon_inner(
         vst1q_f32(tmp.as_mut_ptr().add(4), hi_score);
         tmp
     };
-
     let h0_lo = conv(acc_h0_lo);
     let h0_hi = conv(acc_h0_hi);
     let h1_lo = conv(acc_h1_lo);
@@ -470,7 +442,6 @@ unsafe fn score_block_neon_inner(
     scores_h0[8..].copy_from_slice(&h0_hi);
     scores_h1[..8].copy_from_slice(&h1_lo);
     scores_h1[8..].copy_from_slice(&h1_hi);
-
     for perm_pos in 0..16 {
         let lane = PERM0[perm_pos];
         out[lane] = scores_h0[perm_pos];
@@ -503,7 +474,6 @@ fn decode_perm0_byte(block_codes: &[u8], group: usize, lane: usize) -> (u8, u8) 
 mod tests {
     use super::*;
     use crate::storage::engine::turboquant::storage::BlockedCodeStorage;
-
     fn centroids_for(bits: u8) -> Vec<f64> {
         let levels = 1usize << bits;
         let step = 2.0 / levels as f64;
@@ -511,7 +481,6 @@ mod tests {
             .map(|i| -1.0 + (i as f64 + 0.5) * step)
             .collect()
     }
-
     #[test]
     fn scalar_block_score_is_zero_when_query_is_zero() {
         let lut = QueryLut::build(&[0.0f32; 4], &centroids_for(4));
@@ -521,23 +490,19 @@ mod tests {
         ScalarScorer.score_block(&lut, storage.block_codes(0), 2, 1, &mut out);
         assert_eq!(out[0], 0.0);
     }
-
     #[test]
     fn scalar_block_score_matches_per_vector_scalar_lut() {
         let centroids = centroids_for(4);
         let query = vec![0.2f32, -0.3, 0.4, -0.5];
         let lut = QueryLut::build(&query, &centroids);
-
         let n_byte_groups = 2;
         let mut storage = BlockedCodeStorage::new(n_byte_groups);
         let packed_a = vec![0xa3u8, 0x5c];
         let packed_b = vec![0x71u8, 0xfe];
         storage.append(&packed_a, 1.0);
         storage.append(&packed_b, 1.0);
-
         let mut out = [0.0f32; BLOCK_LANES];
         ScalarScorer.score_block(&lut, storage.block_codes(0), n_byte_groups, 2, &mut out);
-
         for (lane, packed) in [&packed_a, &packed_b].iter().enumerate() {
             let mut expected = 0u32;
             for (g, byte) in packed.iter().enumerate() {
@@ -547,17 +512,12 @@ mod tests {
                 expected += lut.bytes[g * 32 + 16 + lo] as u32;
             }
             let expected_f = lut.scale.mul_add(expected as f32, lut.bias);
-            assert_eq!(
-                out[lane], expected_f,
-                "lane {lane} matches per-vector LUT scoring",
-            );
+            assert_eq!(out[lane], expected_f);
         }
-
         for lane in 2..BLOCK_LANES {
-            assert_eq!(out[lane], 0.0, "unused lane {lane} stays 0");
+            assert_eq!(out[lane], 0.0);
         }
     }
-
     #[test]
     fn select_scorer_matches_host_capability() {
         let kernel = select_scorer().kernel();
@@ -585,7 +545,6 @@ mod tests {
             assert_eq!(kernel, ScoreKernel::Scalar);
         }
     }
-
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn avx2_scorer_matches_scalar_oracle_across_dataset_sizes() {
@@ -599,7 +558,6 @@ mod tests {
             vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
         ];
-
         for query in &queries {
             let lut = QueryLut::build(query, &centroids);
             let n_byte_groups = lut.n_byte_groups;
@@ -615,7 +573,6 @@ mod tests {
                         .collect();
                     storage.append(&packed, 1.0);
                 }
-
                 for b in 0..storage.n_blocks() {
                     let filled = storage.block_lanes_filled(b);
                     let mut scalar_out = [0.0f32; BLOCK_LANES];
@@ -635,17 +592,12 @@ mod tests {
                         &mut avx2_out,
                     );
                     for lane in 0..BLOCK_LANES {
-                        assert_eq!(
-                            avx2_out[lane].to_bits(),
-                            scalar_out[lane].to_bits(),
-                            "AVX2 diverges from scalar at N={n}, block {b}, lane {lane}",
-                        );
+                        assert_eq!(avx2_out[lane].to_bits(), scalar_out[lane].to_bits());
                     }
                 }
             }
         }
     }
-
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[test]
     fn avx512bw_scorer_matches_scalar_oracle_across_dataset_sizes() {
@@ -663,7 +615,6 @@ mod tests {
             vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
             vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8, 0.9, -1.0],
         ];
-
         for query in &queries {
             let lut = QueryLut::build(query, &centroids);
             let n_byte_groups = lut.n_byte_groups;
@@ -679,7 +630,6 @@ mod tests {
                         .collect();
                     storage.append(&packed, 1.0);
                 }
-
                 for b in 0..storage.n_blocks() {
                     let filled = storage.block_lanes_filled(b);
                     let mut scalar_out = [0.0f32; BLOCK_LANES];
@@ -699,17 +649,12 @@ mod tests {
                         &mut avx512_out,
                     );
                     for lane in 0..BLOCK_LANES {
-                        assert_eq!(
-                            avx512_out[lane].to_bits(),
-                            scalar_out[lane].to_bits(),
-                            "AVX-512BW diverges from scalar at N={n}, block {b}, lane {lane}",
-                        );
+                        assert_eq!(avx512_out[lane].to_bits(), scalar_out[lane].to_bits());
                     }
                 }
             }
         }
     }
-
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn neon_scorer_matches_scalar_oracle_across_dataset_sizes() {
@@ -721,7 +666,6 @@ mod tests {
             vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
             vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8, 0.9, -1.0],
         ];
-
         for query in &queries {
             let lut = QueryLut::build(query, &centroids);
             let n_byte_groups = lut.n_byte_groups;
@@ -737,7 +681,6 @@ mod tests {
                         .collect();
                     storage.append(&packed, 1.0);
                 }
-
                 for b in 0..storage.n_blocks() {
                     let filled = storage.block_lanes_filled(b);
                     let mut scalar_out = [0.0f32; BLOCK_LANES];
@@ -757,11 +700,7 @@ mod tests {
                         &mut neon_out,
                     );
                     for lane in 0..BLOCK_LANES {
-                        assert_eq!(
-                            neon_out[lane].to_bits(),
-                            scalar_out[lane].to_bits(),
-                            "NEON diverges from scalar at N={n}, block {b}, lane {lane}",
-                        );
+                        assert_eq!(neon_out[lane].to_bits(), scalar_out[lane].to_bits());
                     }
                 }
             }

@@ -1,6 +1,5 @@
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use serde_json::Value as JsonValue;
 
@@ -269,7 +268,6 @@ fn invalid(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn ai_model_cache_manifest_round_trips() {
         let manifest = AiModelCacheManifest {
@@ -287,15 +285,13 @@ mod tests {
                 size_bytes: 11,
             }],
         };
-
-        let bytes = encode_ai_model_cache_manifest_json(&manifest).expect("encode");
-        let decoded = decode_ai_model_cache_manifest_json(&bytes).expect("decode");
+        let bytes = encode_ai_model_cache_manifest_json(&manifest).expect("");
+        let decoded = decode_ai_model_cache_manifest_json(&bytes).expect("");
         assert_eq!(decoded, manifest);
         assert!(String::from_utf8(bytes)
             .unwrap()
             .contains("\"sha256\":\"00ff\""));
     }
-
     #[test]
     fn ai_model_cache_paths_are_canonical() {
         let root = Path::new("/tmp/reddb");

@@ -32,21 +32,18 @@ impl<'a> DirectResultBuffer<'a> {
             error,
         }
     }
-
     pub(super) fn workspace(
         &self,
         bytes: usize,
     ) -> Result<QueryBufferReservation, QueryBufferError> {
         self.buffer.reserve_workspace(bytes)
     }
-
     pub(super) fn fail(&mut self, error: QueryBufferError) {
         self.error.get_or_insert(error);
     }
     pub(super) fn failed(&self) -> bool {
         self.error.is_some()
     }
-
     pub(super) fn header<'b>(&mut self, columns: impl ExactSizeIterator<Item = &'b str> + Clone) {
         if self.failed() {
             return;
@@ -72,7 +69,6 @@ impl<'a> DirectResultBuffer<'a> {
             Err(error) => self.fail(error),
         }
     }
-
     pub(super) fn row(
         &mut self,
         entity: &UnifiedEntity,
@@ -87,7 +83,6 @@ impl<'a> DirectResultBuffer<'a> {
         }
         !self.failed()
     }
-
     pub(super) fn encoded_row(
         &self,
         entity: &UnifiedEntity,
@@ -103,7 +98,6 @@ impl<'a> DirectResultBuffer<'a> {
         })?;
         Ok(buffer)
     }
-
     pub(super) fn append_encoded(&mut self, bytes: &[u8]) -> bool {
         if self.failed() {
             return false;
@@ -116,7 +110,6 @@ impl<'a> DirectResultBuffer<'a> {
         }
         !self.failed()
     }
-
     pub(super) fn finish(mut self, rows: u32) -> BinaryQueryResponse {
         if let Some(error) = self.error {
             return buffer_error(error);
@@ -232,10 +225,9 @@ pub(super) fn query_columns_bytes(
 mod tests {
     use super::*;
     use crate::storage::memory_pools::MemoryPool;
-
     #[test]
     fn unrepresentable_column_headers_return_errors_without_partial_results() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let name = "x".repeat(u16::MAX as usize + 1);
         let mut body = DirectResultBuffer::new(&runtime);
         body.header([name.as_str()].into_iter());
@@ -250,13 +242,12 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn sparse_wildcard_metadata_counts_names_instead_of_available_values() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let query = reddb_rql::modes::parse_multi("SELECT * FROM sparse LIMIT 1").unwrap();
         let QueryExpr::Table(query) = query else {
-            panic!("table query")
+            panic!()
         };
         let row = RowData {
             columns: vec![Value::Integer(7)],

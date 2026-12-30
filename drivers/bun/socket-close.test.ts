@@ -7,7 +7,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect, connectTls } from './index'
 import { frame } from './test/frame-fixture'
-
 async function peer(immediateClose = false) {
   const sockets = new Set<Socket>()
   const server = createServer(socket => {
@@ -56,7 +55,6 @@ async function peer(immediateClose = false) {
     },
   }
 }
-
 test('actual Bun TCP preserves a large query result', async () => {
   const server = await peer()
   let db: Awaited<ReturnType<typeof connect>> | undefined
@@ -65,7 +63,6 @@ test('actual Bun TCP preserves a large query result', async () => {
     assert.deepEqual(await db.queryParsed('large'), { data: 'r'.repeat(512 * 1024) })
   } finally { db?.close(); await server.close() }
 })
-
 for (const sql of ['peer-close', 'partial', 'malformed']) {
   test(`actual Bun TCP rejects ${sql} without replay`, async () => {
     const server = await peer()
@@ -79,13 +76,11 @@ for (const sql of ['peer-close', 'partial', 'malformed']) {
     } finally { db?.close(); await server.close() }
   })
 }
-
 test('actual Bun TCP rejects a peer that closes before authentication', async () => {
   const server = await peer(true)
   try { await assert.rejects(connect(server.endpoint)) }
   finally { await server.close() }
 })
-
 test('an address for TLS starts with a TLS handshake', async () => {
   let first: number | undefined
   const server = createServer(socket => {
@@ -114,7 +109,6 @@ test('an address for TLS starts with a TLS handshake', async () => {
     await new Promise<void>(resolve => server.close(() => resolve()))
   }
 })
-
 test('a token is sent only after the certificate was accepted', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'reddb-bun-tls-'))
   const certificate = (host: string) => {
@@ -169,7 +163,6 @@ test('a token is sent only after the certificate was accepted', async () => {
     const unknown = listen(own)
     const wrong = listen(other)
     const opts = { ca: own.cert, token: 'test-token' }
-
     for (const open of [() => connect(`reds://${right.host}`, opts), () => connectTls(right.host, opts)]) {
       const db = await open()
       const size = 4 * 1024 * 1024
@@ -177,7 +170,6 @@ test('a token is sent only after the certificate was accepted', async () => {
       db.close()
     }
     assert(right.seen().includes('test-token'))
-
     await assert.rejects(connect(`reds://${unknown.host}`, { token: 'test-token' }), { code: 'TLS_REFUSED' })
     await assert.rejects(connect(`reds://${wrong.host}`, { ...opts, ca: other.cert }), { code: 'TLS_REFUSED' })
     await assert.rejects(connect(`red://${unknown.host}?tls=yes`, opts), { code: 'INVALID_URI' })

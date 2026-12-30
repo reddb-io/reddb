@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -22,11 +22,7 @@ fn delayed_message_is_not_returned_by_read_before_due() {
     exec(&rt, "QUEUE GROUP CREATE qdelay_read workers");
     exec(&rt, "QUEUE PUSH qdelay_read 'late' DELAY 5s");
     let read = rt.exec("QUEUE READ qdelay_read GROUP workers CONSUMER c1 COUNT 1");
-    assert!(
-        read.result.records.is_empty(),
-        "delayed message must not be deliverable before its due time, got {:?}",
-        read.result.records
-    );
+    assert!(read.result.records.is_empty());
 }
 
 #[test]
@@ -34,13 +30,8 @@ fn delayed_message_is_not_returned_by_pop_before_due() {
     let rt = runtime();
     exec(&rt, "CREATE QUEUE qdelay_pop");
     exec(&rt, "QUEUE PUSH qdelay_pop 'late' DELAY 5s");
-
     let pop = rt.exec("QUEUE POP qdelay_pop");
-    assert!(
-        pop.result.records.is_empty(),
-        "delayed message must not be POP-able before due, got {:?}",
-        pop.result.records
-    );
+    assert!(pop.result.records.is_empty());
 }
 
 #[test]
@@ -51,12 +42,7 @@ fn immediate_message_is_still_deliverable_alongside_delayed_one() {
     exec(&rt, "QUEUE PUSH qdelay_mix 'now'");
     exec(&rt, "QUEUE PUSH qdelay_mix 'later' DELAY 10s");
     let read = rt.exec("QUEUE READ qdelay_mix GROUP workers CONSUMER c1 COUNT 10");
-    assert_eq!(
-        read.result.records.len(),
-        1,
-        "only the immediate message should be delivered, got {:?}",
-        read.result.records
-    );
+    assert_eq!(read.result.records.len(), 1);
 }
 
 #[test]
@@ -86,12 +72,12 @@ fn delayed_messages_do_not_hide_the_ones_behind_them() {
                 if answer.result.records.is_empty() {
                     break;
                 }
-                assert!(answer.result.records.len() <= count, "{create}");
+                assert!(answer.result.records.len() <= count);
                 read.extend(answer.result.records.iter().map(|record| {
                     record
                         .get("payload")
                         .and_then(|value| value.as_text())
-                        .expect("payload")
+                        .expect("")
                         .to_string()
                 }));
             }
@@ -102,7 +88,7 @@ fn delayed_messages_do_not_hide_the_ones_behind_them() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -113,15 +99,9 @@ fn delayed_message_becomes_deliverable_after_due() {
     exec(&rt, "QUEUE PUSH qdelay_due 'soon' DELAY 150ms");
     let read = rt.exec("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1");
     assert!(read.result.records.is_empty());
-
     thread::sleep(Duration::from_millis(220));
     let read = rt.exec("QUEUE READ qdelay_due GROUP workers CONSUMER c1 COUNT 1");
-    assert_eq!(
-        read.result.records.len(),
-        1,
-        "delayed message should be deliverable after its due time, got {:?}",
-        read.result.records
-    );
+    assert_eq!(read.result.records.len(), 1);
 }
 
 #[test]
@@ -131,12 +111,7 @@ fn absolute_available_at_in_the_past_delivers_immediately() {
     exec(&rt, "QUEUE GROUP CREATE qdelay_past workers");
     exec(&rt, "QUEUE PUSH qdelay_past 'historic' AVAILABLE AT 1");
     let read = rt.exec("QUEUE READ qdelay_past GROUP workers CONSUMER c1 COUNT 1");
-    assert_eq!(
-        read.result.records.len(),
-        1,
-        "AVAILABLE AT in the past should deliver immediately, got {:?}",
-        read.result.records
-    );
+    assert_eq!(read.result.records.len(), 1);
 }
 
 #[test]
@@ -145,25 +120,12 @@ fn wait_wakes_when_delayed_message_becomes_due() {
     exec(&rt, "CREATE QUEUE qdelay_wait");
     exec(&rt, "QUEUE GROUP CREATE qdelay_wait workers");
     exec(&rt, "QUEUE PUSH qdelay_wait 'pending' DELAY 200ms");
-
     let started = Instant::now();
     let read = rt.exec("QUEUE READ qdelay_wait GROUP workers CONSUMER c1 COUNT 1 WAIT 5s");
     let elapsed = started.elapsed();
-
-    assert_eq!(
-        read.result.records.len(),
-        1,
-        "WAIT must deliver the delayed message once it becomes due, got {:?}",
-        read.result.records
-    );
-    assert!(
-        elapsed >= Duration::from_millis(180),
-        "WAIT should not deliver before the message is due (elapsed={elapsed:?})"
-    );
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "WAIT should wake near the due time, not after the full budget (elapsed={elapsed:?})"
-    );
+    assert_eq!(read.result.records.len(), 1);
+    assert!(elapsed >= Duration::from_millis(180));
+    assert!(elapsed < Duration::from_secs(2));
 }
 
 #[test]
@@ -172,30 +134,21 @@ fn projection_exposes_available_at_for_delayed_message() {
     exec(&rt, "CREATE QUEUE qdelay_proj");
     exec(&rt, "QUEUE PUSH qdelay_proj 'visible' DELAY 30s");
     let select = rt.exec("SELECT id, available_at, enqueued_at FROM QUEUE qdelay_proj");
-    assert_eq!(
-        select.result.records.len(),
-        1,
-        "delayed message must be inspectable before its due time"
-    );
+    assert_eq!(select.result.records.len(), 1);
     let record = &select.result.records[0];
     let enqueued_at = record_field(record, "enqueued_at");
     let available_at = record_field(record, "available_at");
-    assert!(
-        available_at > enqueued_at,
-        "available_at ({available_at}) must be > enqueued_at ({enqueued_at}) for a delayed message"
-    );
+    assert!(available_at > enqueued_at);
 }
 
 fn record_field(
     record: &reddb_server::storage::query::unified::UnifiedRecord,
     column: &str,
 ) -> u64 {
-    let value = record
-        .get(column)
-        .unwrap_or_else(|| panic!("column '{column}' missing from record"));
+    let value = record.get(column).unwrap_or_else(|| panic!("{column}"));
     match value {
         Value::UnsignedInteger(v) => *v,
         Value::Integer(v) => *v as u64,
-        other => panic!("expected unsigned integer for '{column}', got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }

@@ -29,14 +29,9 @@ fn fault_free_run_recovers_every_committed_value() {
     for seed in seeds() {
         let dir = tempfile::tempdir().unwrap();
         let model = run_typed_workload(dir.path(), seed).unwrap();
-        recover_and_check(dir.path())
-            .unwrap_or_else(|err| panic!("structural oracle failed for SEED={seed}: {err}"));
+        recover_and_check(dir.path()).unwrap_or_else(|err| panic!("{seed} {err}"));
         let recovered = recover_committed_values(dir.path()).unwrap();
-        assert_eq!(
-            recovered,
-            model.all_committed(),
-            "value equivalence failed for SEED={seed}; reproduce with SEED={seed}"
-        );
+        assert_eq!(recovered, model.all_committed());
     }
 }
 
@@ -48,11 +43,7 @@ fn truncated_crash_recovers_exactly_the_committed_prefix() {
         let wal_bytes = std::fs::read(dir.path().join("wal.log")).unwrap();
         for cut in crash_offsets(&model, &wal_bytes, seed) {
             let recovered = recover_truncated(&wal_bytes[..cut]);
-            assert_eq!(
-                recovered,
-                model.committed_through(cut as u64),
-                "value equivalence broke at SEED={seed} cut={cut}; reproduce with SEED={seed}"
-            );
+            assert_eq!(recovered, model.committed_through(cut as u64));
         }
     }
 }
@@ -85,7 +76,6 @@ mod powercut {
     use std::process::{Command, Stdio};
     const SHIM_SO: &str = env!("UNRELIABLE_LIBC_SO");
     const WORKLOAD_BIN: &str = env!("CARGO_BIN_EXE_typed_workload");
-
     fn spawn_powercut(seed: u64, dir: &Path) -> std::process::ExitStatus {
         Command::new(WORKLOAD_BIN)
             .arg(seed.to_string())
@@ -98,32 +88,20 @@ mod powercut {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .unwrap_or_else(|e| panic!("failed to spawn typed_workload for SEED={seed}: {e}"))
+            .unwrap_or_else(|e| panic!("{seed} {e}"))
     }
-
     #[test]
     fn power_cut_recovers_a_committed_value_prefix() {
         for seed in seeds() {
             let model_dir = tempfile::tempdir().unwrap();
             let model = run_typed_workload(model_dir.path(), seed).unwrap();
             let full = model.all_committed();
-
             let crashed = tempfile::tempdir().unwrap();
             let _status = spawn_powercut(seed, crashed.path());
-            recover_and_check(crashed.path())
-                .unwrap_or_else(|err| panic!("structural oracle failed for SEED={seed}: {err}"));
-
+            recover_and_check(crashed.path()).unwrap_or_else(|err| panic!("{seed} {err}"));
             let recovered = recover_committed_values(crashed.path()).unwrap();
-            assert!(
-                recovered.len() <= full.len(),
-                "recovered more committed txs than the model for SEED={seed}"
-            );
-            assert_eq!(
-                recovered.as_slice(),
-                &full[..recovered.len()],
-                "recovered committed values are not a prefix of the model for SEED={seed}; \
-                 reproduce with SEED={seed}"
-            );
+            assert!(recovered.len() <= full.len());
+            assert_eq!(recovered.as_slice(), &full[..recovered.len()]);
         }
     }
 }

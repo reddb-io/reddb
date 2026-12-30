@@ -4,11 +4,9 @@ use super::Role;
 pub const ENFORCEMENT_MODE_CONFIG_KEY: &str = "policy.enforcement_mode";
 
 pub(crate) fn check_setting(key: &str) -> Result<(), String> {
-    if key.eq_ignore_ascii_case(ENFORCEMENT_MODE_CONFIG_KEY) {
-        return Err(format!(
+    crate::bail_if!(key.eq_ignore_ascii_case(ENFORCEMENT_MODE_CONFIG_KEY), format!(
             "`{ENFORCEMENT_MODE_CONFIG_KEY}` can't be set this way; use MIGRATE POLICY MODE TO 'policy_only'"
         ));
-    }
     Ok(())
 }
 
@@ -27,7 +25,6 @@ impl PolicyEnforcementMode {
             Self::PolicyOnly => "policy_only",
         }
     }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "legacy_rbac" => Some(Self::LegacyRbac),
@@ -35,11 +32,9 @@ impl PolicyEnforcementMode {
             _ => None,
         }
     }
-
     pub const fn default_fresh_bootstrap() -> Self {
         Self::PolicyOnly
     }
-
     pub const fn default_existing_install() -> Self {
         Self::LegacyRbac
     }
@@ -95,7 +90,6 @@ fn required_role_for_action(action: &str) -> Role {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn parse_accepts_both_modes() {
         assert_eq!(
@@ -107,7 +101,6 @@ mod tests {
             Some(PolicyEnforcementMode::PolicyOnly)
         );
     }
-
     #[test]
     fn parse_rejects_invalid_values() {
         for bad in &[
@@ -118,13 +111,9 @@ mod tests {
             "off",
             " policy_only",
         ] {
-            assert!(
-                PolicyEnforcementMode::parse(bad).is_none(),
-                "parse should reject {bad:?}"
-            );
+            assert!(PolicyEnforcementMode::parse(bad).is_none());
         }
     }
-
     #[test]
     fn defaults_documented_for_fresh_vs_existing() {
         assert_eq!(
@@ -136,7 +125,6 @@ mod tests {
             PolicyEnforcementMode::LegacyRbac
         );
     }
-
     #[test]
     fn display_round_trip() {
         for m in &[
@@ -147,32 +135,20 @@ mod tests {
             assert_eq!(PolicyEnforcementMode::parse(&s), Some(*m));
         }
     }
-
     #[test]
     fn legacy_rbac_select_requires_only_read() {
         assert!(legacy_rbac_decision(Role::Read, "select"));
         assert!(legacy_rbac_decision(Role::Write, "select"));
         assert!(legacy_rbac_decision(Role::Admin, "select"));
     }
-
     #[test]
     fn legacy_rbac_dml_write_requires_write() {
         for action in &["insert", "update", "delete", "truncate", "write"] {
-            assert!(
-                !legacy_rbac_decision(Role::Read, action),
-                "Read must not satisfy {action}",
-            );
-            assert!(
-                legacy_rbac_decision(Role::Write, action),
-                "Write must satisfy {action}",
-            );
-            assert!(
-                legacy_rbac_decision(Role::Admin, action),
-                "Admin must satisfy {action}",
-            );
+            assert!(!legacy_rbac_decision(Role::Read, action));
+            assert!(legacy_rbac_decision(Role::Write, action));
+            assert!(legacy_rbac_decision(Role::Admin, action));
         }
     }
-
     #[test]
     fn legacy_rbac_admin_categories_require_admin() {
         for action in &[
@@ -187,37 +163,23 @@ mod tests {
             "vault:read",
             "*",
         ] {
-            assert!(
-                !legacy_rbac_decision(Role::Read, action),
-                "Read must not satisfy {action}",
-            );
-            assert!(
-                !legacy_rbac_decision(Role::Write, action),
-                "Write must not satisfy {action}",
-            );
-            assert!(
-                legacy_rbac_decision(Role::Admin, action),
-                "Admin must satisfy {action}",
-            );
+            assert!(!legacy_rbac_decision(Role::Read, action));
+            assert!(!legacy_rbac_decision(Role::Write, action));
+            assert!(legacy_rbac_decision(Role::Admin, action));
         }
     }
-
     #[test]
     fn legacy_rbac_unknown_action_requires_admin() {
         assert!(!legacy_rbac_decision(Role::Read, "made-up:verb"));
         assert!(!legacy_rbac_decision(Role::Write, "made-up:verb"));
         assert!(legacy_rbac_decision(Role::Admin, "made-up:verb"));
     }
-
     #[test]
     fn hard_version_constant_is_well_formed() {
         let v = POLICY_ONLY_HARD_VERSION;
-        assert!(v.contains('.'), "hard version must look like x.y[.z]");
+        assert!(v.contains('.'));
         for ch in v.chars() {
-            assert!(
-                ch.is_ascii_digit() || ch == '.',
-                "hard version must contain only digits and dots, got {ch:?}"
-            );
+            assert!(ch.is_ascii_digit() || ch == '.');
         }
     }
 }

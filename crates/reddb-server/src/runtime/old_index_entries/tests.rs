@@ -1,4 +1,5 @@
 use super::{OldIndexCheck, Progress};
+use crate::storage::profile::StorageDeployPreset;
 use crate::{RedDBOptions, RedDBRuntime};
 use reddb_rql::ast::{CompareOp, FieldRef, Filter};
 use reddb_types::Value;
@@ -30,24 +31,21 @@ struct Store {
 
 impl Store {
     fn new() -> Self {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("rows.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
-            .with_storage_profile(
-                crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .expect("profile");
+            .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
+            .expect("");
         Self {
             _directory: directory,
             options,
         }
     }
-
     fn open(&self) -> RedDBRuntime {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(self.options.clone())
         })
-        .expect("open")
+        .expect("")
     }
 }
 
@@ -79,7 +77,7 @@ fn found(runtime: &RedDBRuntime, table: &str, filter: &Filter) -> Option<usize> 
     runtime
         .index_store_ref()
         .paged_btree_lookup(table, filter)
-        .expect("lookup")
+        .expect("")
         .map(|ids| ids.len())
 }
 
@@ -100,15 +98,13 @@ fn assert_tree(runtime: &RedDBRuntime, table: &str, index: &str) {
         .db()
         .store()
         .verify_persisted_secondary_index(table, index, 1024 * 1024)
-        .expect("read");
-    assert_eq!(finding, None, "{table}.{index}");
+        .expect("");
+    assert_eq!(finding, None);
 }
 
 fn root_page(runtime: &RedDBRuntime, table: &str, index: &str) -> u32 {
     let store = runtime.db().store();
-    store
-        .secondary_index_root(table, index)
-        .expect("published tree")
+    store.secondary_index_root(table, index).expect("")
 }
 
 fn provider(
@@ -118,7 +114,7 @@ fn provider(
 ) -> std::sync::Arc<super::RuntimeBtreeIndex> {
     let key = (table.to_string(), index.to_string());
     let providers = runtime.index_store_ref().paged_btrees.read();
-    std::sync::Arc::clone(providers.get(&key).expect("paged index"))
+    std::sync::Arc::clone(providers.get(&key).expect(""))
 }
 
 fn is_old(runtime: &RedDBRuntime, table: &str, index: &str) -> bool {
@@ -130,11 +126,11 @@ fn check_old_indexes(runtime: &RedDBRuntime) {
     for _ in 0..1000 {
         match check.step(runtime) {
             Progress::More => {}
-            Progress::SaveRuns => panic!("no save runs"),
+            Progress::SaveRuns => panic!(),
             Progress::Finished => return,
         }
     }
-    panic!("the check does not end");
+    panic!();
 }
 
 const INDEXES: [(&str, &str); 6] = [
@@ -196,7 +192,7 @@ fn same_answers(runtime: &RedDBRuntime, when: &str) {
         };
         let right = of("plain");
         for (table, columns) in INDEXES {
-            assert_eq!(of(table), right, "{when}: {question}, index {columns}");
+            assert_eq!(of(table), right);
         }
     }
 }
@@ -227,19 +223,15 @@ fn an_index_finds_the_rows_that_lack_its_column() {
         [2, 3, 4, 5, 6, 7]
     );
     let from_the_index = |runtime: &RedDBRuntime, when: &str| {
-        assert_eq!(
-            found(runtime, "on_n", &is_null("on_n", "n")),
-            Some(6),
-            "{when}"
-        );
+        assert_eq!(found(runtime, "on_n", &is_null("on_n", "n")), Some(6));
         let a = compare("on_a_n", "a", CompareOp::Eq, 1);
-        assert_eq!(found(runtime, "on_a_n", &a), Some(8), "{when}");
+        assert_eq!(found(runtime, "on_a_n", &a), Some(8));
         let n = compare("on_n", "n", CompareOp::Lt, 9);
-        assert_eq!(found(runtime, "on_n", &n), Some(1), "{when}");
+        assert_eq!(found(runtime, "on_n", &n), Some(1));
     };
     same_answers(&runtime, "in memory");
     from_the_index(&runtime, "in memory");
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     same_answers(&runtime, "saved");
     from_the_index(&runtime, "saved");
     drop(runtime);
@@ -267,7 +259,7 @@ fn update_and_delete_reach_the_rows_that_lack_the_column() {
             let runtime = store.open();
             filled(&runtime);
             if saved {
-                runtime.checkpoint().expect("save");
+                runtime.checkpoint().expect("");
             }
             let changed: Vec<_> = std::iter::once("plain")
                 .chain(INDEXES.map(|(table, _)| table))
@@ -279,12 +271,9 @@ fn update_and_delete_reach_the_rows_that_lack_the_column() {
                 })
                 .collect();
             let right = if change.ends_with("a = 1") { 8 } else { 6 };
-            assert!(
-                changed.iter().all(|rows| *rows == right),
-                "{change}, saved: {saved}: {changed:?}"
-            );
+            assert!(changed.iter().all(|rows| *rows == right));
             same_answers(&runtime, change);
-            runtime.checkpoint().expect("save");
+            runtime.checkpoint().expect("");
             same_answers(&runtime, change);
             for (table, _) in INDEXES {
                 assert_tree(&runtime, table, &format!("{table}_i"));
@@ -313,14 +302,14 @@ fn a_row_without_any_indexed_column_keeps_one_entry() {
         run(&runtime, "UPDATE t SET note = 'b' WHERE id = 1");
         run(&runtime, "UPDATE t SET note = 'c'");
         run(&runtime, "UPDATE t SET m = 7 WHERE id = 2");
-        assert_eq!(found(&runtime, "t", &nulls), Some(3), "round {round}");
+        assert_eq!(found(&runtime, "t", &nulls), Some(3));
         let both = Filter::And(
             Box::new(nulls.clone()),
             Box::new(compare("t", "m", CompareOp::Eq, 7)),
         );
-        assert_eq!(found(&runtime, "t", &both), Some(1), "round {round}");
+        assert_eq!(found(&runtime, "t", &both), Some(1));
         assert_eq!(ids(&runtime, "SELECT id FROM t WHERE n IS NULL"), [1, 2, 3]);
-        runtime.checkpoint().expect("save");
+        runtime.checkpoint().expect("");
         assert_tree(&runtime, "t", "t_n");
         assert_tree(&runtime, "t", "t_n_m");
     }
@@ -330,7 +319,7 @@ fn a_row_without_any_indexed_column_keeps_one_entry() {
     assert_eq!(ids(&runtime, "SELECT id FROM t WHERE n IS NULL"), [1, 2, 3]);
     run(&runtime, "DELETE FROM t WHERE id = 1");
     assert_eq!(ids(&runtime, "SELECT id FROM t WHERE n IS NULL"), [2, 3]);
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     assert_tree(&runtime, "t", "t_n");
     drop(runtime);
     let runtime = store.open();
@@ -344,7 +333,7 @@ fn a_column_added_later_is_found_as_missing() {
     run(&runtime, "CREATE TABLE t (id BIGINT, a INT)");
     run(&runtime, "CREATE INDEX t_a ON t (a) USING BTREE");
     run(&runtime, "INSERT INTO t (id, a) VALUES (1, 1), (2, 1)");
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     run(&runtime, "ALTER TABLE t ADD COLUMN n INT");
     run(&runtime, "CREATE INDEX t_n ON t (n) USING BTREE");
     run(&runtime, "CREATE INDEX t_a_n ON t (a, n) USING BTREE");
@@ -355,7 +344,7 @@ fn a_column_added_later_is_found_as_missing() {
         assert_eq!(ids(runtime, "SELECT id FROM t WHERE n = 5"), [3]);
     };
     check(&runtime);
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     check(&runtime);
     drop(runtime);
     check(&store.open());
@@ -383,7 +372,7 @@ fn old_store() -> Store {
             );
         }
         run(&runtime, "INSERT INTO gaps (id, a) VALUES (3, 1)");
-        runtime.checkpoint().expect("save");
+        runtime.checkpoint().expect("");
     });
     store
 }
@@ -403,13 +392,12 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
             op: CompareOp::Eq,
             value: Value::BigInt(1),
         };
-        assert_eq!(found(&runtime, table, &id), Some(1), "{table}");
-        assert_eq!(found(&runtime, table, &one(table)), Some(1), "{table}");
+        assert_eq!(found(&runtime, table, &id), Some(1));
+        assert_eq!(found(&runtime, table, &one(table)), Some(1));
         assert_eq!(found(&runtime, table, &is_null(table, "n")), None);
         assert_eq!(found(&runtime, table, &prefix(table)), None);
     }
     let root = root_page(&runtime, "whole", "whole_a_n");
-
     check_old_indexes(&runtime);
     assert!(is_old(&runtime, "gaps", "gaps_n"));
     assert!(!is_old(&runtime, "gaps", "gaps_id"));
@@ -428,14 +416,14 @@ fn an_older_tree_answers_what_it_can_and_counts_as_complete_after_a_check() {
     let check = |runtime: &RedDBRuntime, when: &str| {
         for (table, nulls) in [("gaps", vec![2, 3, 9]), ("whole", vec![2, 9])] {
             let sql = format!("SELECT id FROM {table} WHERE n IS NULL");
-            assert_eq!(ids(runtime, &sql), nulls, "{when}");
+            assert_eq!(ids(runtime, &sql), nulls);
             let sql = format!("SELECT id FROM {table} WHERE a = 1");
-            assert_eq!(ids(runtime, &sql).len(), nulls.len() + 1, "{when}");
+            assert_eq!(ids(runtime, &sql).len(), nulls.len() + 1);
             assert_tree(runtime, table, &format!("{table}_a_n"));
         }
-        assert_eq!(found(runtime, "whole", &prefix("whole")), Some(3), "{when}");
+        assert_eq!(found(runtime, "whole", &prefix("whole")), Some(3));
     };
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     check(&runtime, "saved");
     drop(runtime);
     let runtime = store.open();
@@ -474,7 +462,7 @@ fn an_older_tree_over_not_null_columns_is_checked_too() {
                 &format!("CREATE INDEX {table}_i ON {table} (a, n) USING BTREE"),
             );
         }
-        runtime.checkpoint().expect("save");
+        runtime.checkpoint().expect("");
     });
     let runtime = store.open();
     let prefix = |table: &str| compare(table, "a", CompareOp::Eq, 1);
@@ -483,19 +471,15 @@ fn an_older_tree_over_not_null_columns_is_checked_too() {
     let check = |runtime: &RedDBRuntime, when: &str| {
         for table in ["gaps", "whole"] {
             let sql = format!("SELECT id FROM {table} WHERE a = 1");
-            assert_eq!(ids(runtime, &sql), [1, 2], "{table}, {when}");
+            assert_eq!(ids(runtime, &sql), [1, 2]);
         }
-        assert_eq!(
-            ids(runtime, "SELECT id FROM gaps WHERE n IS NULL"),
-            [2],
-            "{when}"
-        );
-        assert!(is_old(runtime, "gaps", "gaps_i"), "{when}");
-        assert!(!is_old(runtime, "whole", "whole_i"), "{when}");
-        assert_eq!(found(runtime, "whole", &prefix("whole")), Some(2), "{when}");
+        assert_eq!(ids(runtime, "SELECT id FROM gaps WHERE n IS NULL"), [2]);
+        assert!(is_old(runtime, "gaps", "gaps_i"));
+        assert!(!is_old(runtime, "whole", "whole_i"));
+        assert_eq!(found(runtime, "whole", &prefix("whole")), Some(2));
     };
     check(&runtime, "checked");
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     drop(runtime);
     let runtime = store.open();
     check_old_indexes(&runtime);
@@ -512,19 +496,19 @@ fn a_tree_that_an_older_server_made_after_the_check_is_checked_again() {
     let runtime = store.open();
     check_old_indexes(&runtime);
     assert!(!is_old(&runtime, "whole", "whole_n"));
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     drop(runtime);
     before_the_change(|| {
         let runtime = store.open();
         run(&runtime, "INSERT INTO whole (id, a) VALUES (9, 1)");
-        runtime.checkpoint().expect("save");
+        runtime.checkpoint().expect("");
     });
     let runtime = store.open();
     let check = |when: &str| {
-        assert!(is_old(&runtime, "whole", "whole_n"), "{when}");
+        assert!(is_old(&runtime, "whole", "whole_n"));
         for (condition, right) in [("n IS NULL", vec![2, 9]), ("a = 1", vec![1, 2, 9])] {
             let sql = format!("SELECT id FROM whole WHERE {condition}");
-            assert_eq!(ids(&runtime, &sql), right, "{when}: {condition}");
+            assert_eq!(ids(&runtime, &sql), right);
         }
     };
     check("before the check");
@@ -540,7 +524,7 @@ fn a_change_of_an_older_tree_is_saved_without_a_new_one() {
         run(runtime, "UPDATE gaps SET n = 6 WHERE id = 1");
         run(runtime, "UPDATE gaps SET a = 1 WHERE id = 3");
         run(runtime, "DELETE FROM gaps WHERE id = 2");
-        runtime.checkpoint().expect("save");
+        runtime.checkpoint().expect("");
         assert_eq!(ids(runtime, "SELECT id FROM gaps WHERE n = 6"), [1]);
         assert_eq!(ids(runtime, "SELECT id FROM gaps WHERE n IS NULL"), [3]);
         assert_tree(runtime, "gaps", "gaps_n");
@@ -552,7 +536,7 @@ fn a_change_of_an_older_tree_is_saved_without_a_new_one() {
     run(&runtime, "CREATE INDEX gaps_n ON gaps (n) USING BTREE");
     assert!(!is_old(&runtime, "gaps", "gaps_n"));
     assert_eq!(found(&runtime, "gaps", &is_null("gaps", "n")), Some(1));
-    runtime.checkpoint().expect("save");
+    runtime.checkpoint().expect("");
     drop(runtime);
     let runtime = store.open();
     assert!(!is_old(&runtime, "gaps", "gaps_n"));
@@ -571,7 +555,7 @@ fn a_row_saved_during_the_check_is_noticed() {
         let _copies = runtime.index_store_ref().tree_copies.read();
         assert!(matches!(check.step(&runtime), Progress::SaveRuns));
         run(&runtime, "INSERT INTO whole (id, a) VALUES (9, 1)");
-        runtime.checkpoint().expect("save");
+        runtime.checkpoint().expect("");
     }
     while !matches!(check.step(&runtime), Progress::Finished) {}
     assert!(is_old(&runtime, "whole", "whole_n"));
@@ -588,13 +572,13 @@ fn a_kill_after_the_check_leaves_right_answers() {
     let runtime = store.open();
     check_old_indexes(&runtime);
     run(&runtime, "INSERT INTO whole (id, a) VALUES (9, 1)");
-    let copy = tempfile::tempdir().expect("copy");
-    let from = store.options.data_path.clone().expect("path");
-    let folder = from.parent().expect("folder");
-    for entry in std::fs::read_dir(folder).expect("folder") {
-        let entry = entry.expect("entry");
-        if entry.file_type().expect("type").is_file() {
-            std::fs::copy(entry.path(), copy.path().join(entry.file_name())).expect("copy");
+    let copy = tempfile::tempdir().expect("");
+    let from = store.options.data_path.clone().expect("");
+    let folder = from.parent().expect("");
+    for entry in std::fs::read_dir(folder).expect("") {
+        let entry = entry.expect("");
+        if entry.file_type().expect("").is_file() {
+            std::fs::copy(entry.path(), copy.path().join(entry.file_name())).expect("");
         }
     }
     let mut options = store.options.clone();
@@ -672,9 +656,9 @@ fn an_index_of_a_time_series_changes_no_answer() {
         let mut store = Store::new();
         store.options = store.options.with_bounded_disk_residency(false);
         let open = |store: &Store| match place {
-            "memory" => RedDBRuntime::in_memory().expect("runtime"),
+            "memory" => RedDBRuntime::mem(),
             "a file" => store.open(),
-            _ => RedDBRuntime::with_options(store.options.clone()).expect("open"),
+            _ => RedDBRuntime::with_options(store.options.clone()).expect(""),
         };
         let mut runtime = open(&store);
         run(&runtime, "CREATE TIMESERIES plain");
@@ -710,7 +694,7 @@ fn an_index_of_a_time_series_changes_no_answer() {
         }
         for when in ["new", "saved", "after a restart"] {
             if on_disk && when == "saved" {
-                runtime.checkpoint().expect("save");
+                runtime.checkpoint().expect("");
             }
             if on_disk && when == "after a restart" {
                 drop(runtime);
@@ -731,5 +715,5 @@ fn an_index_of_a_time_series_changes_no_answer() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }

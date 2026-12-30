@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import { connect } from '../../../drivers/js-client/src/index.browser.js'
-
 async function endpoints() {
   const reservations = []
   try {
@@ -21,7 +20,6 @@ async function endpoints() {
     await Promise.all(reservations.map(socket => new Promise(done => socket.close(done))))
   }
 }
-
 export async function startCluster(t, binary) {
   const ports = await endpoints()
   const hosts = ports.slice(0, 3)

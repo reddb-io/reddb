@@ -1,5 +1,14 @@
 use super::*;
+use crate::replication::cdc::ChangeOperation;
+use crate::replication::logical::{ApplyMode, LogicalChangeApplier, ReplicaProgressPublisher};
+use crate::replication::primary::PrimaryReplication;
+use crate::replication::replica::ReplicaBootstrapper;
+use crate::replication::request_auth::ReplicaRequestAuth;
+use crate::storage::unified::store::StoreWalAction;
+use crate::storage::unified::{DeferredStoreWalActions, UnifiedStoreConfig};
+use crate::telemetry::admin_intent_log::AdminIntentLog;
 use reddb_types::encoding::hex;
+use reddb_wire::replication::BaseBackupChunk;
 
 const DEFAULT_REPLICA_RELAY_MAX_SEGMENTS: usize = 64;
 const COALESCED_RELAY_MAX_RECORDS: usize = 8;
@@ -75,7 +84,6 @@ impl StageRelayBookmark {
         out[52..56].copy_from_slice(&crc.to_le_bytes());
         out
     }
-
     pub(super) fn decode(bytes: &[u8]) -> Option<Self> {
         if bytes.len() != STAGE_RELAY_BOOKMARK_LEN || &bytes[0..4] != STAGE_RELAY_BOOKMARK_MAGIC {
             return None;
@@ -106,7 +114,6 @@ impl StageRelayBookmark {
             record_count,
         })
     }
-
     pub(super) fn is_seal_ready(&self) -> bool {
         self.record_count >= STAGE_RELAY_SEAL_RECORDS
             || self
@@ -181,7 +188,6 @@ fn append_stage_wal_sector_pad(scratch: &mut Vec<u8>, batch_max_lsn: u64, sector
     hasher.update(&batch_max_lsn.to_le_bytes());
     hasher.update(&pad_body_len.to_le_bytes());
     let crc = hasher.finalize();
-
     scratch.extend_from_slice(REPLICA_STAGE_WAL_PAD_MAGIC);
     scratch.extend_from_slice(&batch_max_lsn.to_le_bytes());
     scratch.extend_from_slice(&pad_body_len.to_le_bytes());
@@ -192,7 +198,6 @@ fn append_stage_wal_sector_pad(scratch: &mut Vec<u8>, batch_max_lsn: u64, sector
 
 fn scan_stage_wal_valid_end(file: &mut std::fs::File) -> std::io::Result<u64> {
     use std::io::{Read, Seek};
-
     file.seek(std::io::SeekFrom::Start(0))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
@@ -258,7 +263,6 @@ fn scan_stage_wal_valid_end(file: &mut std::fs::File) -> std::io::Result<u64> {
 
 fn zero_fill_file_to(file: &mut std::fs::File, target_len: u64) -> std::io::Result<u64> {
     use std::io::{Seek, Write};
-
     let current_len = file.seek(std::io::SeekFrom::End(0))?;
     if current_len >= target_len {
         return Ok(current_len);
@@ -278,7 +282,6 @@ fn zero_fill_file_to(file: &mut std::fs::File, target_len: u64) -> std::io::Resu
 impl ReplicaStageWal {
     pub(super) fn open(path: &std::path::Path, initial_lsn: u64) -> std::io::Result<Self> {
         use std::io::Seek;
-
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -341,7 +344,6 @@ impl ReplicaStageWal {
             max_staged_lsn: initial_lsn,
         })
     }
-
     fn ensure_preallocated(&mut self, needed_end: u64) -> std::io::Result<()> {
         if needed_end <= self.preallocated_bytes {
             return Ok(());
@@ -354,7 +356,6 @@ impl ReplicaStageWal {
         self.preallocated_bytes = zero_fill_file_to(&mut self.file, target)?;
         Ok(())
     }
-
     pub(super) fn append_batch_and_sync(
         &mut self,
         records: &[(u64, u64, &[u8])],
@@ -386,7 +387,6 @@ impl ReplicaStageWal {
             hasher.update(&len_bytes);
             hasher.update(payload);
             let crc = hasher.finalize();
-
             self.scratch.extend_from_slice(REPLICA_STAGE_WAL_MAGIC);
             self.scratch.extend_from_slice(&lsn_bytes);
             self.scratch.extend_from_slice(&term_bytes);
@@ -453,7 +453,6 @@ impl ReplicaStageWal {
         self.max_staged_lsn = batch_max;
         Ok((batch_max, start_offset, end_offset))
     }
-
     pub(super) fn rewind_before_write_if_caught_up(&mut self, safe_reset_lsn: u64) -> bool {
         if safe_reset_lsn >= self.max_staged_lsn
             && self.write_offset >= REPLICA_STAGE_WAL_RESET_THRESHOLD_BYTES
@@ -467,10 +466,8 @@ impl ReplicaStageWal {
         }
         false
     }
-
     pub(super) fn truncate_all(&mut self) -> std::io::Result<()> {
         use std::io::Seek;
-
         self.file.set_len(0)?;
         self.file.seek(std::io::SeekFrom::Start(0))?;
         self.file.sync_all()?;
@@ -492,13 +489,13 @@ pub(super) fn read_staged_wal_range(
     expected_end_lsn: u64,
 ) -> std::io::Result<Vec<(u64, Vec<u8>)>> {
     use std::io::{Read, Seek};
-
-    if end_offset <= start_offset {
-        return Err(std::io::Error::new(
+    crate::bail_if!(
+        end_offset <= start_offset,
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "empty replica stage WAL byte range",
-        ));
-    }
+        )
+    );
     let slice_len = usize::try_from(end_offset - start_offset).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -509,7 +506,6 @@ pub(super) fn read_staged_wal_range(
     file.seek(std::io::SeekFrom::Start(start_offset))?;
     let mut bytes = vec![0u8; slice_len];
     file.read_exact(&mut bytes)?;
-
     let mut out = Vec::new();
     let mut cursor = 0usize;
     let mut prev_lsn = 0u64;
@@ -524,14 +520,14 @@ pub(super) fn read_staged_wal_range(
             cursor = pad_end;
             continue;
         }
-        if cursor + REPLICA_STAGE_WAL_HEADER_LEN > bytes.len()
-            || &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC
-        {
-            return Err(std::io::Error::new(
+        crate::bail_if!(
+            cursor + REPLICA_STAGE_WAL_HEADER_LEN > bytes.len()
+                || &bytes[cursor..cursor + 4] != REPLICA_STAGE_WAL_MAGIC,
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "corrupt header inside replica stage WAL bookmark range",
-            ));
-        }
+            )
+        );
         let lsn = u64::from_le_bytes(
             bytes[cursor + 4..cursor + 12]
                 .try_into()
@@ -556,30 +552,33 @@ pub(super) fn read_staged_wal_range(
         let payload_end = payload_start.checked_add(len).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "stage WAL length overflow")
         })?;
-        if payload_end > bytes.len() {
-            return Err(std::io::Error::new(
+        crate::bail_if!(
+            payload_end > bytes.len(),
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "truncated payload inside replica stage WAL bookmark range",
-            ));
-        }
+            )
+        );
         let payload = &bytes[payload_start..payload_end];
         let mut hasher = crc32fast::Hasher::new();
         hasher.update(&lsn.to_le_bytes());
         hasher.update(&term.to_le_bytes());
         hasher.update(&(len as u32).to_le_bytes());
         hasher.update(payload);
-        if hasher.finalize() != expected_crc {
-            return Err(std::io::Error::new(
+        crate::bail_if!(
+            hasher.finalize() != expected_crc,
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "CRC32 mismatch inside replica stage WAL bookmark range",
-            ));
-        }
-        if lsn <= prev_lsn {
-            return Err(std::io::Error::new(
+            )
+        );
+        crate::bail_if!(
+            lsn <= prev_lsn,
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "non-monotonic LSN inside replica stage WAL bookmark range",
-            ));
-        }
+            )
+        );
         prev_lsn = lsn;
         out.push((lsn, payload.to_vec()));
         cursor = payload_end;
@@ -591,14 +590,12 @@ pub(super) fn read_staged_wal_range(
         ));
     };
     let last_lsn = out.last().map(|(lsn, _)| *lsn).unwrap_or(0);
-    if *first_lsn != expected_start_lsn || last_lsn != expected_end_lsn {
-        return Err(std::io::Error::new(
+    crate::bail_if!(*first_lsn != expected_start_lsn || last_lsn != expected_end_lsn, std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
                 "replica stage WAL bookmark range LSN mismatch: expected {expected_start_lsn}..={expected_end_lsn}, got {first_lsn}..={last_lsn}"
             ),
         ));
-    }
     Ok(out)
 }
 
@@ -723,8 +720,8 @@ impl PendingReplicaRelay {
         match std::fs::read(&self.path) {
             Ok(bytes) if bytes == self.bytes => return Ok(()),
             Ok(_) => {
-                return Err(RedDBError::Internal(
-                    "replica relay file differs from its WAL-backed segment".into(),
+                return Err(RedDBError::internal(
+                    "replica relay file differs from its WAL-backed segment",
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -732,7 +729,7 @@ impl PendingReplicaRelay {
         }
         self.segment
             .write_verified_to_path(&self.path)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         Ok(())
     }
 }
@@ -742,7 +739,6 @@ impl RedDBRuntime {
         let plan = self.primary_replica_file_plan()?;
         Some(plan.relay_manifest_path(replica_id))
     }
-
     pub fn replica_relay_manifest(
         &self,
         replica_id: &str,
@@ -750,12 +746,12 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let key = format!("replication.relay.{}", hex::encode(replica_id));
-        if let Some(bytes) = crate::replication::metadata::read(&store, &key)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?
+        if let Some(bytes) =
+            crate::replication::metadata::read(&store, &key).map_err(RedDBError::internal)?
         {
             return reddb_file::ReplicaRelayLogManifest::decode(&bytes)
                 .map(Some)
-                .map_err(|err| RedDBError::Internal(err.to_string()));
+                .map_err(RedDBError::internal);
         }
         let Some(path) = self.replica_relay_manifest_path(replica_id) else {
             return Ok(None);
@@ -770,7 +766,6 @@ impl RedDBRuntime {
             Err(error) => Err(RedDBError::Internal(error.to_string())),
         }
     }
-
     fn current_replica_relay_manifest(
         &self,
         replica_id: &str,
@@ -780,27 +775,26 @@ impl RedDBRuntime {
             Some(manifest) => manifest,
             None => reddb_file::ReplicaRelayLogManifest::new(replica_id, timeline),
         };
-        if manifest.replica_id != replica_id {
-            return Err(RedDBError::Internal(format!(
-                "relay manifest replica_id {} does not match {}",
-                manifest.replica_id, replica_id
-            )));
-        }
-        if manifest.timeline != timeline {
-            return Err(RedDBError::Internal(format!(
-                "relay manifest timeline {} is not current timeline {}",
-                manifest.timeline.0, timeline.0
-            )));
-        }
-
+        crate::bail_if!(
+            manifest.replica_id != replica_id,
+            Internal,
+            "relay manifest replica_id {} does not match {}",
+            manifest.replica_id,
+            replica_id
+        );
+        crate::bail_if!(
+            manifest.timeline != timeline,
+            Internal,
+            "relay manifest timeline {} is not current timeline {}",
+            manifest.timeline.0,
+            timeline.0
+        );
         Ok(manifest)
     }
-
     pub(super) fn replica_stage_wal_path(&self, replica_id: &str) -> Option<std::path::PathBuf> {
         let plan = self.primary_replica_file_plan()?;
         Some(plan.relay_dir(replica_id).join("wal_stage.bin"))
     }
-
     pub(crate) fn recover_replica_stage_wal(&self, replica_id: &str) -> RedDBResult<u64> {
         let _relay = self.inner.replica_relay_materialization.lock();
         let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
@@ -810,7 +804,7 @@ impl RedDBRuntime {
         let stage_path = plan.relay_dir(replica_id).join("wal_stage.bin");
         let applied_before = self.config_u64("replication.last_applied_lsn", 0);
         let staged = read_staged_wal_records_after(&stage_path, applied_before)
-            .map_err(|err| RedDBError::Internal(format!("read replica stage WAL: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "read replica stage WAL: {err}"))?;
         if staged.is_empty() {
             if stage_path.is_file() {
                 if let Ok(mut wal) = ReplicaStageWal::open(&stage_path, applied_before) {
@@ -825,19 +819,17 @@ impl RedDBRuntime {
         let starting_term = replayed_wal
             .map_or(crate::replication::DEFAULT_REPLICATION_TERM, |w| w.term)
             .max(self.current_replication_term());
-        let applier =
-            crate::replication::logical::LogicalChangeApplier::with_watermark_and_term_store(
-                applied_before,
-                starting_term,
-                self.shared_term_store(),
-                self.inner.replica_apply_metrics.clone(),
-            );
+        let applier = LogicalChangeApplier::with_watermark_and_term_store(
+            applied_before,
+            starting_term,
+            self.shared_term_store(),
+            self.inner.replica_apply_metrics.clone(),
+        );
         let range_authority = self.inner.write_gate.primary_replica_range_authority();
         let mut changes = Vec::with_capacity(staged.len());
         for (_, raw) in &staged {
-            let change = crate::replication::cdc::ChangeRecord::decode(raw).map_err(|err| {
-                RedDBError::Internal(format!("decode staged replica WAL record: {err}"))
-            })?;
+            let change = crate::replication::cdc::ChangeRecord::decode(raw)
+                .map_err(|err| crate::err!(Internal, "decode staged replica WAL record: {err}"))?;
             changes.push(change);
         }
         let primary_lsn = changes
@@ -850,9 +842,7 @@ impl RedDBRuntime {
         let all_plain = changes.iter().all(|c| {
             matches!(
                 c.operation,
-                crate::replication::cdc::ChangeOperation::Insert
-                    | crate::replication::cdc::ChangeOperation::Update
-                    | crate::replication::cdc::ChangeOperation::Delete
+                ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
             )
         });
         let waves = std::iter::once(0..changes.len());
@@ -876,30 +866,26 @@ impl RedDBRuntime {
             let cursor =
                 Self::replica_cursor_config(last_lsn, replayed_wal, primary_lsn, oldest_opt)?;
             if all_plain {
-                let mut publish_progress =
-                    |actions: crate::storage::unified::DeferredStoreWalActions| {
-                        self.record_replica_relay_batch_with_cursor(
-                            replica_id,
-                            relay_records,
-                            last_lsn,
-                            Some(&cursor),
-                            actions,
-                            true,
-                        )
-                        .map(|_| ())
-                    };
+                let mut publish_progress = |actions: DeferredStoreWalActions| {
+                    self.record_replica_relay_batch_with_cursor(
+                        replica_id,
+                        relay_records,
+                        last_lsn,
+                        Some(&cursor),
+                        actions,
+                        true,
+                    )
+                    .map(|_| ())
+                };
                 applier
                     .apply_replica_batch_with_progress(
                         self.inner.db.snapshot().as_ref(),
                         changes,
                         range_authority.as_ref(),
-                        Some(
-                            &mut publish_progress
-                                as &mut crate::replication::logical::ReplicaProgressPublisher<'_>,
-                        ),
+                        Some(&mut publish_progress as &mut ReplicaProgressPublisher<'_>),
                     )
                     .map_err(|err| {
-                        RedDBError::Internal(format!("replay staged replica WAL batch: {err}"))
+                        crate::err!(Internal, "replay staged replica WAL batch: {err}")
                     })?;
                 for change in changes {
                     self.sync_replicated_aux_state(
@@ -916,12 +902,12 @@ impl RedDBRuntime {
                         .apply_fenced_with_progress(
                             self.inner.db.snapshot().as_ref(),
                             change,
-                            crate::replication::logical::ApplyMode::Replica,
+                            ApplyMode::Replica,
                             range_authority.as_ref(),
                             None,
                         )
                         .map_err(|err| {
-                            RedDBError::Internal(format!("replay staged replica WAL record: {err}"))
+                            crate::err!(Internal, "replay staged replica WAL record: {err}")
                         })?;
                     self.sync_replicated_aux_state(
                         &change.collection,
@@ -936,7 +922,7 @@ impl RedDBRuntime {
                     relay_records,
                     last_lsn,
                     Some(&cursor),
-                    crate::storage::unified::DeferredStoreWalActions::default(),
+                    DeferredStoreWalActions::default(),
                     false,
                 )?;
             }
@@ -947,7 +933,6 @@ impl RedDBRuntime {
         }
         Ok(last_lsn)
     }
-
     pub(crate) fn validate_replica_relay_history(&self, replica_id: &str) -> RedDBResult<()> {
         let _relay = self.inner.replica_relay_materialization.lock();
         self.recover_replica_stage_wal(replica_id)?;
@@ -962,12 +947,12 @@ impl RedDBRuntime {
         self.current_replica_relay_manifest(replica_id, plan.timeline)?
             .validate_segments(plan.relay_dir(replica_id))
             .map_err(|err| {
-                RedDBError::Internal(format!(
+                crate::err!(
+                    Internal,
                     "validate replica {replica_id} relay history: {err}"
-                ))
+                )
             })
     }
-
     pub(super) fn materialize_pending_replica_relay(&self, replica_id: &str) -> RedDBResult<()> {
         let _relay = self.inner.replica_relay_materialization.lock();
         let _ = self.seal_stage_backed_replica_relay_locked(replica_id)?;
@@ -976,12 +961,10 @@ impl RedDBRuntime {
         };
         pending.materialize()
     }
-
     pub(super) fn seal_stage_backed_replica_relay(&self, replica_id: &str) -> RedDBResult<u64> {
         let _relay = self.inner.replica_relay_materialization.lock();
         self.seal_stage_backed_replica_relay_locked(replica_id)
     }
-
     fn seal_stage_backed_replica_relay_locked(&self, replica_id: &str) -> RedDBResult<u64> {
         let store = self.inner.db.snapshot().store();
         let pending_key = replica_relay_wal_key(replica_id);
@@ -996,16 +979,17 @@ impl RedDBRuntime {
             bm
         };
         let Some(plan) = self.primary_replica_file_plan_result()? else {
-            return Err(RedDBError::Internal(
-                "stage-backed relay bookmark requires a primary-replica file plan".into(),
+            return Err(RedDBError::internal(
+                "stage-backed relay bookmark requires a primary-replica file plan",
             ));
         };
-        if bookmark.timeline != plan.timeline.0 {
-            return Err(RedDBError::Internal(format!(
-                "stage-backed relay bookmark timeline {} does not match current timeline {}",
-                bookmark.timeline, plan.timeline.0
-            )));
-        }
+        crate::bail_if!(
+            bookmark.timeline != plan.timeline.0,
+            Internal,
+            "stage-backed relay bookmark timeline {} does not match current timeline {}",
+            bookmark.timeline,
+            plan.timeline.0
+        );
         let stage_path = plan.relay_dir(replica_id).join("wal_stage.bin");
         let staged_records = read_staged_wal_range(
             &stage_path,
@@ -1014,25 +998,24 @@ impl RedDBRuntime {
             bookmark.start_lsn,
             bookmark.end_lsn,
         )
-        .map_err(|err| RedDBError::Internal(format!("seal stage-backed relay bookmark: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "seal stage-backed relay bookmark: {err}"))?;
         let relay_records: Vec<reddb_file::ReplicaRelayLogRecord> = staged_records
             .into_iter()
             .map(|(lsn, payload)| reddb_file::ReplicaRelayLogRecord::new(lsn, payload))
             .collect();
         let segment =
             reddb_file::ReplicaRelayLogSegment::from_records(plan.timeline, relay_records)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         let start_lsn = segment.start_lsn;
         let end_lsn = segment.end_lsn;
         let relative_path = reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
         let seg_path = plan.relay_dir(replica_id).join(&relative_path);
         let checksum = segment
             .write_verified_to_path(&seg_path)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let segment_ref =
             reddb_file::RelayLogSegmentRef::new(relative_path, start_lsn, end_lsn, checksum)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-
+                .map_err(RedDBError::internal)?;
         let applied_lsn = self
             .config_u64("replication.last_applied_lsn", 0)
             .max(end_lsn);
@@ -1051,11 +1034,11 @@ impl RedDBRuntime {
             if end_lsn > manifest.flushed_lsn {
                 manifest
                     .push_segment(segment_ref)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
             manifest
                 .mark_applied(applied_lsn.min(manifest.flushed_lsn))
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             while manifest.segments.len() > max_segments
                 && manifest
                     .segments
@@ -1065,9 +1048,7 @@ impl RedDBRuntime {
                 let removed = manifest.segments.remove(0);
                 pruned_segment_paths.push(relay_dir.join(removed.relative_path));
             }
-            let manifest_bytes = manifest
-                .encode()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            let manifest_bytes = manifest.encode().map_err(RedDBError::internal)?;
             crate::replication::metadata::write_many(
                 &store,
                 &[
@@ -1075,7 +1056,7 @@ impl RedDBRuntime {
                     (pending_key.as_str(), &[]),
                 ],
             )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         }
         remove_pruned_relay_segments(&pruned_segment_paths);
         if let Err(error) = crate::replication::metadata::retire_legacy(&manifest_path) {
@@ -1162,7 +1143,6 @@ impl RedDBRuntime {
             Ok(RelayDeferral::Buffered)
         }
     }
-
     fn pending_replica_relay(&self, replica_id: &str) -> RedDBResult<Option<PendingReplicaRelay>> {
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
@@ -1176,9 +1156,9 @@ impl RedDBRuntime {
         }
         let plan = self
             .primary_replica_file_plan_result()?
-            .ok_or_else(|| RedDBError::Internal("WAL-backed relay requires a file plan".into()))?;
-        let segment = reddb_file::ReplicaRelayLogSegment::decode(&bytes)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .ok_or_else(|| RedDBError::internal("WAL-backed relay requires a file plan"))?;
+        let segment =
+            reddb_file::ReplicaRelayLogSegment::decode(&bytes).map_err(RedDBError::internal)?;
         let manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
         if segment.timeline == manifest.timeline
             && !segment.records.is_empty()
@@ -1199,9 +1179,7 @@ impl RedDBRuntime {
                     && entry.checksum == crc32fast::hash(&bytes)
             })
             .filter(|_| segment.timeline == manifest.timeline && !segment.records.is_empty())
-            .ok_or_else(|| {
-                RedDBError::Internal("WAL-backed relay does not match its manifest".into())
-            })?
+            .ok_or_else(|| RedDBError::internal("WAL-backed relay does not match its manifest"))?
             .relative_path
             .clone();
         Ok(Some(PendingReplicaRelay {
@@ -1210,17 +1188,14 @@ impl RedDBRuntime {
             segment,
         }))
     }
-
     pub fn primary_replica_file_plan(&self) -> Option<reddb_file::PrimaryReplicaFilePlan> {
         self.primary_replica_file_plan_result().ok().flatten()
     }
-
     fn primary_replica_root(&self) -> Option<std::path::PathBuf> {
         let db = self.db();
         let data_path = db.options().data_path.as_ref()?;
-        Some(crate::replication::primary::PrimaryReplication::primary_replica_root_for(data_path))
+        Some(PrimaryReplication::primary_replica_root_for(data_path))
     }
-
     pub fn primary_replica_file_plan_result(
         &self,
     ) -> RedDBResult<Option<reddb_file::PrimaryReplicaFilePlan>> {
@@ -1232,7 +1207,6 @@ impl RedDBRuntime {
             root, timeline,
         )))
     }
-
     fn primary_replica_current_timeline(
         &self,
         root: &std::path::Path,
@@ -1245,9 +1219,8 @@ impl RedDBRuntime {
                     .current()
                     .unwrap_or_else(reddb_file::TimelineId::initial)
             })
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
-
     pub fn create_primary_replica_basebackup(
         &self,
         chunk_bytes: usize,
@@ -1257,7 +1230,7 @@ impl RedDBRuntime {
         };
         if let Some(repl) = self.primary_replication() {
             repl.sync_durable_projections()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
@@ -1269,20 +1242,18 @@ impl RedDBRuntime {
         let path = plan.basebackup_path(&backup);
         if self.primary_replication().is_some() && path.try_exists()? {
             let manifest = reddb_file::PrimaryReplicaBaseBackupManifest::read_from_path(&path)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            if (
-                manifest.timeline,
-                manifest.start_lsn,
-                manifest.checkpoint_lsn,
-            ) != (backup.timeline, backup.start_lsn, backup.checkpoint_lsn)
-            {
-                return Err(RedDBError::Internal(
-                    "basebackup manifest frontier mismatch".into(),
-                ));
-            }
+                .map_err(RedDBError::internal)?;
+            crate::bail_if!(
+                (
+                    manifest.timeline,
+                    manifest.start_lsn,
+                    manifest.checkpoint_lsn,
+                ) != (backup.timeline, backup.start_lsn, backup.checkpoint_lsn),
+                RedDBError::internal("basebackup manifest frontier mismatch")
+            );
             manifest
                 .verify_snapshot_parts(plan.basebackup_dir())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             return Ok(Some(manifest));
         }
         if store.is_paged() && self.primary_replication().is_some() {
@@ -1295,13 +1266,10 @@ impl RedDBRuntime {
         let snapshot = store.basebackup_dump_bytes()?;
         let manifest = plan
             .write_basebackup_snapshot_parts(backup, &snapshot, chunk_bytes)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        manifest
-            .write_to_path(path)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
+        manifest.write_to_path(path).map_err(RedDBError::internal)?;
         Ok(Some(manifest))
     }
-
     pub fn materialize_primary_replica_basebackup_snapshot(
         &self,
         manifest: &reddb_file::PrimaryReplicaBaseBackupManifest,
@@ -1316,7 +1284,6 @@ impl RedDBRuntime {
             None,
         )
     }
-
     fn materialize_primary_replica_basebackup_snapshot_for_replica(
         &self,
         manifest: &reddb_file::PrimaryReplicaBaseBackupManifest,
@@ -1327,12 +1294,12 @@ impl RedDBRuntime {
     ) -> RedDBResult<u64> {
         let snapshot = manifest
             .read_snapshot_parts(parts_root)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let loaded = crate::storage::unified::UnifiedStore::load_from_bytes_with_config(
             &snapshot,
-            crate::storage::unified::UnifiedStoreConfig::default(),
+            UnifiedStoreConfig::default(),
         )
-        .map_err(|err| RedDBError::Internal(format!("validate basebackup snapshot: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "validate basebackup snapshot: {err}"))?;
         loaded
             .normalize_red_config_keys()
             .map_err(RedDBError::from)?;
@@ -1370,19 +1337,16 @@ impl RedDBRuntime {
         crate::storage::EmbeddedRdbArtifact::create_with_snapshot(destination, &snapshot)?;
         Ok(manifest.checkpoint_lsn)
     }
-
     pub fn replica_rebootstrap_staging_root(&self) -> Option<std::path::PathBuf> {
         let db = self.db();
         let data_path = db.options().data_path.as_ref()?;
         Some(reddb_file::layout::rebootstrap_staging_root(data_path))
     }
-
     pub fn replica_rebootstrap_pending_path(&self) -> Option<std::path::PathBuf> {
         let db = self.db();
         let data_path = db.options().data_path.as_ref()?;
         Some(reddb_file::layout::rebootstrap_pending_path(data_path))
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub(crate) async fn stage_primary_replica_rebootstrap_from_snapshot(
         &self,
@@ -1400,7 +1364,6 @@ impl RedDBRuntime {
         }
         staged
     }
-
     #[cfg(not(target_family = "wasm"))]
     async fn fetch_and_stage_new_copy(
         &self,
@@ -1418,16 +1381,13 @@ impl RedDBRuntime {
             .options()
             .data_path
             .clone()
-            .ok_or_else(|| RedDBError::Internal("replica data path unavailable".into()))?;
+            .ok_or_else(|| RedDBError::internal("replica data path unavailable"))?;
         let intent_log_path = reddb_file::layout::rebootstrap_intent_log_path(&data_path);
-        let intent_log = crate::telemetry::admin_intent_log::AdminIntentLog::open(intent_log_path)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let intent_log = AdminIntentLog::open(intent_log_path).map_err(RedDBError::internal)?;
         let replica_id = self.resolve_replica_id();
-        let bootstrapper =
-            crate::replication::replica::ReplicaBootstrapper::new(replica_id.clone());
+        let bootstrapper = ReplicaBootstrapper::new(replica_id.clone());
         let source_lsn = self.config_u64("replication.last_applied_lsn", 0);
         let _ = std::fs::remove_file(&pending_path);
-
         let chunk_bytes = chunk_bytes.max(1);
         let (resume, mut bootstrap_handle) = match bootstrapper.resume(&intent_log) {
             Some((resume, handle)) => (Some(resume), handle),
@@ -1435,7 +1395,7 @@ impl RedDBRuntime {
                 None,
                 bootstrapper
                     .begin(&intent_log, source_lsn, 0)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                    .map_err(RedDBError::internal)?,
             ),
         };
         let mut token: Option<String> = resume
@@ -1447,8 +1407,7 @@ impl RedDBRuntime {
             .as_ref()
             .map(|resume| resume.snapshot_offset)
             .unwrap_or(0);
-
-        let request_auth = crate::replication::request_auth::ReplicaRequestAuth::from_env()
+        let request_auth = ReplicaRequestAuth::from_env()
             .map_err(|message| RedDBError::InvalidOperation(message.into()))?;
         loop {
             let mut request = tonic::Request::new(crate::grpc::proto::Empty {});
@@ -1457,48 +1416,45 @@ impl RedDBRuntime {
                 "x-reddb-replica-id",
                 replica_id
                     .parse()
-                    .map_err(|err| RedDBError::Internal(format!("replica id metadata: {err}")))?,
+                    .map_err(|err| crate::err!(Internal, "replica id metadata: {err}"))?,
             );
             request.metadata_mut().insert(
                 "x-reddb-snapshot-max-bytes",
                 chunk_bytes
                     .to_string()
                     .parse()
-                    .map_err(|err| RedDBError::Internal(format!("snapshot max bytes: {err}")))?,
+                    .map_err(|err| crate::err!(Internal, "snapshot max bytes: {err}"))?,
             );
             request.metadata_mut().insert(
                 "x-reddb-snapshot-offset",
                 offset
                     .to_string()
                     .parse()
-                    .map_err(|err| RedDBError::Internal(format!("snapshot offset: {err}")))?,
+                    .map_err(|err| crate::err!(Internal, "snapshot offset: {err}"))?,
             );
             if let Some(token) = &token {
                 request.metadata_mut().insert(
                     "x-reddb-snapshot-token",
-                    token.parse().map_err(|err| {
-                        RedDBError::Internal(format!("snapshot token metadata: {err}"))
-                    })?,
+                    token
+                        .parse()
+                        .map_err(|err| crate::err!(Internal, "snapshot token metadata: {err}"))?,
                 );
             }
-
             let response = client
                 .replication_snapshot(request)
                 .await
                 .map_err(|err| NewCopyError::Interrupted(err.to_string()))?;
-            let payload = reddb_wire::replication::BaseBackupChunk::decode_json(
-                response.into_inner().payload.as_bytes(),
-            )
-            .map_err(|err| RedDBError::Internal(format!("parse replication snapshot: {err}")))?;
+            let payload = BaseBackupChunk::decode_json(response.into_inner().payload.as_bytes())
+                .map_err(|err| crate::err!(Internal, "parse replication snapshot: {err}"))?;
             if token.is_none() {
                 token = payload.snapshot_token.clone();
             }
             let staged =
                 crate::replication::replica::stage_basebackup_snapshot_chunk(&payload, &parts_root)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                    .map_err(RedDBError::internal)?
                     .ok_or_else(|| {
-                        RedDBError::Internal(
-                            "replication snapshot did not include basebackup payload".into(),
+                        RedDBError::internal(
+                            "replication snapshot did not include basebackup payload",
                         )
                     })?;
             if let (0, Ok(Some(part))) = (staged.snapshot_offset, payload.basebackup_chunk_part()) {
@@ -1507,12 +1463,13 @@ impl RedDBRuntime {
                 }
             }
             if let Some(existing) = &manifest {
-                if existing != &staged.manifest {
-                    return Err(RedDBError::Internal(
-                        "replication snapshot basebackup manifest changed while downloading".into(),
+                crate::bail_if!(
+                    existing != &staged.manifest,
+                    RedDBError::internal(
+                        "replication snapshot basebackup manifest changed while downloading"
                     )
-                    .into());
-                }
+                    .into()
+                );
             } else {
                 manifest = Some(staged.manifest.clone());
                 written.extend(
@@ -1520,7 +1477,7 @@ impl RedDBRuntime {
                         &staged.manifest,
                         &parts_root,
                     )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                    .map_err(RedDBError::internal)?,
                 );
             }
             if let Some(ordinal) = staged.chunk_ordinal {
@@ -1536,11 +1493,9 @@ impl RedDBRuntime {
             {
                 current
                     .verify_snapshot_parts(&parts_root)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 let snapshot_token = token.as_deref().ok_or_else(|| {
-                    RedDBError::Internal(
-                        "replication snapshot omitted its installation token".into(),
-                    )
+                    RedDBError::internal("replication snapshot omitted its installation token")
                 })?;
                 let checkpoint_lsn = self
                     .materialize_primary_replica_basebackup_snapshot_for_replica(
@@ -1550,10 +1505,12 @@ impl RedDBRuntime {
                         Some(&replica_id),
                         Some(snapshot_token),
                     )?;
-                let data_path =
-                    self.db().options().data_path.clone().ok_or_else(|| {
-                        RedDBError::Internal("replica data path unavailable".into())
-                    })?;
+                let data_path = self
+                    .db()
+                    .options()
+                    .data_path
+                    .clone()
+                    .ok_or_else(|| RedDBError::internal("replica data path unavailable"))?;
                 reddb_file::write_rebootstrap_ready_marker(
                     &data_path,
                     &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -1562,7 +1519,7 @@ impl RedDBRuntime {
                         timeline: current.timeline,
                     },
                 )
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
                 self.inner.db.snapshot().store().set_config_tree(
                     "replication",
                     &crate::json!({
@@ -1574,14 +1531,14 @@ impl RedDBRuntime {
                 );
                 bootstrap_handle
                     .complete(current.chunks.len() as u64, 0)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 return Ok(Some(checkpoint_lsn));
             }
             let next = current
                 .chunks
                 .iter()
                 .find(|chunk| !written.contains(&chunk.ordinal))
-                .ok_or_else(|| RedDBError::Internal("basebackup chunk tracking stalled".into()))?;
+                .ok_or_else(|| RedDBError::internal("basebackup chunk tracking stalled"))?;
             offset = next.snapshot_offset;
             if let Some(snapshot_token) = token.as_deref() {
                 bootstrap_handle
@@ -1591,23 +1548,22 @@ impl RedDBRuntime {
                         source_lsn,
                         written.len() as u64,
                     )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
         }
     }
-
     pub fn primary_replica_slot_catalog(
         &self,
     ) -> RedDBResult<Option<reddb_file::ReplicationSlotCatalog>> {
         if let Some(primary) = self.primary_replication() {
             primary
                 .ensure_slot_metadata_durable()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             if primary.has_dirty_slots() {
                 primary.flush_dirty_slots();
                 primary
                     .ensure_slot_metadata_durable()
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
         }
         let store = self.inner.db.snapshot().store();
@@ -1615,17 +1571,17 @@ impl RedDBRuntime {
         if let Some(primary) = self.primary_replication() {
             primary
                 .ensure_slot_metadata_durable()
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         if let Some(bytes) = crate::replication::metadata::read(
             &self.inner.db.snapshot().store(),
             crate::replication::metadata::SLOTS,
         )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?
+        .map_err(RedDBError::internal)?
         {
             return reddb_file::ReplicationSlotCatalog::decode(&bytes)
                 .map(Some)
-                .map_err(|err| RedDBError::Internal(err.to_string()));
+                .map_err(RedDBError::internal);
         }
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(None);
@@ -1640,7 +1596,6 @@ impl RedDBRuntime {
             Err(err) => Err(RedDBError::Internal(err.to_string())),
         }
     }
-
     fn primary_replica_fork_lsns(&self) -> RedDBResult<Vec<u64>> {
         let db = self.db();
         let Some(data_path) = db.options().data_path.as_ref() else {
@@ -1650,9 +1605,8 @@ impl RedDBRuntime {
             .operational_manifest_for_path(data_path)
             .list_forks()
             .map(|forks| forks.into_iter().map(|fork| fork.fork_lsn).collect())
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
-
     pub fn primary_replica_wal_retention_plan(
         &self,
     ) -> RedDBResult<Option<reddb_file::WalRetentionPlan>> {
@@ -1668,10 +1622,9 @@ impl RedDBRuntime {
         let fork_lsns = self.primary_replica_fork_lsns()?;
         Ok(Some(
             plan.plan_wal_retention_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                .map_err(RedDBError::internal)?,
         ))
     }
-
     pub fn primary_replica_catchup_mode(
         &self,
         available_from_lsn: u64,
@@ -1680,16 +1633,13 @@ impl RedDBRuntime {
         let Some(plan) = self.primary_replica_file_plan_result()? else {
             return Ok(None);
         };
-        let basebackups = plan
-            .list_basebackups()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let basebackups = plan.list_basebackups().map_err(RedDBError::internal)?;
         Ok(Some(plan.catchup_mode_with_basebackups(
             available_from_lsn,
             replica_lsn,
             &basebackups,
         )))
     }
-
     pub fn primary_replica_timeline_history_path(&self) -> Option<std::path::PathBuf> {
         let root = self.primary_replica_root()?;
         Some(
@@ -1697,7 +1647,6 @@ impl RedDBRuntime {
                 .timeline_history_path(),
         )
     }
-
     pub fn primary_replica_timeline_history(
         &self,
     ) -> RedDBResult<Option<reddb_file::TimelineHistory>> {
@@ -1706,9 +1655,8 @@ impl RedDBRuntime {
         };
         crate::replication::metadata::timeline(&self.inner.db.snapshot().store(), &path)
             .map(Some)
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
-
     pub fn primary_replica_rejoin_decision(
         &self,
         node_timeline: reddb_file::TimelineId,
@@ -1724,7 +1672,6 @@ impl RedDBRuntime {
             available_from_lsn,
         )))
     }
-
     pub fn persist_primary_replica_rejoin_plan(
         &self,
         node_timeline: reddb_file::TimelineId,
@@ -1739,7 +1686,6 @@ impl RedDBRuntime {
         else {
             return Ok(None);
         };
-
         let (state, target_timeline, rewind_to_lsn, start_lsn) = match decision {
             reddb_file::RejoinDecision::AlreadyCurrent => {
                 ("timeline_current", node_timeline.0, 0, node_flushed_lsn)
@@ -1777,10 +1723,8 @@ impl RedDBRuntime {
                 "rejoin_rewind_confirmed_lsn": 0,
             }),
         )?;
-
         Ok(Some(decision))
     }
-
     pub fn prune_primary_replica_wal_segments(
         &self,
     ) -> RedDBResult<Option<reddb_file::WalPruneResult>> {
@@ -1789,7 +1733,6 @@ impl RedDBRuntime {
             .max(self.replication_commit_lsn());
         self.prune_primary_replica_wal_segments_at(current_lsn)
     }
-
     fn prune_primary_replica_wal_segments_at(
         &self,
         current_lsn: u64,
@@ -1803,7 +1746,7 @@ impl RedDBRuntime {
         let fork_lsns = self.primary_replica_fork_lsns()?;
         let retention = plan
             .plan_wal_retention_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if retention.removable_segments.is_empty() {
             return Ok(Some(reddb_file::WalPruneResult {
                 oldest_required_lsn: retention.oldest_required_lsn,
@@ -1817,10 +1760,9 @@ impl RedDBRuntime {
         }
         Ok(Some(
             plan.prune_wal_segments_with_fork_lsns(&catalog, &fork_lsns, current_lsn)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                .map_err(RedDBError::internal)?,
         ))
     }
-
     pub fn ack_primary_replica_lsn_and_prune(
         &self,
         replica_id: &str,
@@ -1851,10 +1793,9 @@ impl RedDBRuntime {
         }
         Ok(result)
     }
-
     pub(crate) fn ack_primary_replica_lsn_from_rpc(
         &self,
-        repl: &crate::replication::primary::PrimaryReplication,
+        repl: &PrimaryReplication,
         replica_id: &str,
         applied_lsn: u64,
         durable_lsn: u64,
@@ -1883,7 +1824,6 @@ impl RedDBRuntime {
             });
         }
     }
-
     pub(crate) fn prune_archived_replication_log(&self, archived_lsn: u64) -> RedDBResult<()> {
         let Some(repl) = self.primary_replication() else {
             return Ok(());
@@ -1891,10 +1831,9 @@ impl RedDBRuntime {
         let forks = self.primary_replica_fork_lsns()?;
         let released = forks.into_iter().fold(archived_lsn, u64::min);
         repl.prune_archived_wal_through(released)
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         Ok(())
     }
-
     pub(crate) fn clean_replication_log(
         &self,
         due: crate::replication::primary::DueLogCleanup,
@@ -1918,7 +1857,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub fn record_failover_timeline_promotion(
         &self,
         replica_id: &str,
@@ -1931,7 +1869,6 @@ impl RedDBRuntime {
         self.validate_replica_relay_history(replica_id)?;
         self.record_verified_failover_timeline_promotion(replica_id, applied_lsn.max(recovered_lsn))
     }
-
     pub(crate) fn record_verified_failover_timeline_promotion(
         &self,
         replica_id: &str,
@@ -1962,29 +1899,26 @@ impl RedDBRuntime {
         };
         let promoted = history
             .promotion_history(&candidate, parent.next(), now_ms)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         if let Some(mut catalog) = self.primary_replica_slot_catalog()? {
-            if !history
-                .entries
-                .iter()
-                .any(|entry| entry.timeline == catalog.timeline)
-            {
-                return Err(RedDBError::Internal(format!(
-                    "slot catalog timeline {} is outside the promotion history",
-                    catalog.timeline.0
-                )));
-            }
+            crate::bail_if!(
+                !history
+                    .entries
+                    .iter()
+                    .any(|entry| entry.timeline == catalog.timeline),
+                Internal,
+                "slot catalog timeline {} is outside the promotion history",
+                catalog.timeline.0
+            );
             let previous_count = catalog.slots.len();
             catalog.slots.retain(|slot| slot.replica_id != replica_id);
             if catalog.slots.len() != previous_count {
                 crate::replication::metadata::write(
                     &store,
                     crate::replication::metadata::SLOTS,
-                    &catalog
-                        .encode()
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?,
+                    &catalog.encode().map_err(RedDBError::internal)?,
                 )
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
             }
         }
         crate::replication::metadata::write(
@@ -1992,14 +1926,12 @@ impl RedDBRuntime {
             crate::replication::metadata::TIMELINE,
             &promoted.encode(),
         )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
         if let Some(path) = self.primary_replica_timeline_history_path() {
-            crate::replication::metadata::retire_legacy(&path)
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            crate::replication::metadata::retire_legacy(&path).map_err(RedDBError::internal)?;
         }
         Ok(promoted)
     }
-
     pub fn record_replica_relay_batch<T: AsRef<[u8]>>(
         &self,
         replica_id: &str,
@@ -2011,12 +1943,11 @@ impl RedDBRuntime {
             records,
             applied_lsn,
             None,
-            crate::storage::unified::DeferredStoreWalActions::default(),
+            DeferredStoreWalActions::default(),
             false,
         )
         .map(|_| ())
     }
-
     pub(super) fn record_replica_relay_batch_with_cursor<T: AsRef<[u8]>>(
         &self,
         replica_id: &str,
@@ -2050,7 +1981,6 @@ impl RedDBRuntime {
         let mut manifest = self.current_replica_relay_manifest(replica_id, plan.timeline)?;
         let mut pending: Option<reddb_types::Value> = None;
         let mut deferral = RelayDeferral::Synced;
-
         if end_lsn > manifest.flushed_lsn {
             let new_records = records
                 .iter()
@@ -2089,10 +2019,8 @@ impl RedDBRuntime {
                             plan.timeline,
                             merged_records,
                         )
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                        let bytes = merged
-                            .encode()
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
+                        let bytes = merged.encode().map_err(RedDBError::internal)?;
                         let checksum = crc32fast::hash(&bytes);
                         let rel = reddb_file::layout::relay_segment_relative_path(
                             merged.start_lsn,
@@ -2104,7 +2032,7 @@ impl RedDBRuntime {
                             merged.end_lsn,
                             checksum,
                         )
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                         if let Some(last) = manifest.segments.last_mut() {
                             *last = updated_ref;
                         }
@@ -2128,14 +2056,12 @@ impl RedDBRuntime {
                         plan.timeline,
                         new_records,
                     )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                     let start_lsn = segment.start_lsn;
                     let end_lsn = segment.end_lsn;
                     let relative_path =
                         reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
-                    let bytes = segment
-                        .encode()
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    let bytes = segment.encode().map_err(RedDBError::internal)?;
                     let checksum = crc32fast::hash(&bytes);
                     let ready = force_seal
                         || segment.records.len() >= COALESCED_RELAY_MAX_RECORDS
@@ -2147,10 +2073,10 @@ impl RedDBRuntime {
                         end_lsn,
                         checksum,
                     )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                     manifest
                         .push_segment(segment_ref)
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                     deferral = if ready {
                         RelayDeferral::SealReady
                     } else {
@@ -2163,29 +2089,29 @@ impl RedDBRuntime {
                 }
                 let segment =
                     reddb_file::ReplicaRelayLogSegment::from_records(plan.timeline, new_records)
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        .map_err(RedDBError::internal)?;
                 let start_lsn = segment.start_lsn;
                 let end_lsn = segment.end_lsn;
                 let relative_path =
                     reddb_file::layout::relay_segment_relative_path(start_lsn, end_lsn);
                 let checksum = segment
                     .write_verified_to_path(&plan.relay_dir(replica_id).join(&relative_path))
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 let segment_ref = reddb_file::RelayLogSegmentRef::new(
                     relative_path,
                     start_lsn,
                     end_lsn,
                     checksum,
                 )
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
                 manifest
                     .push_segment(segment_ref)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
         }
         manifest
             .mark_applied(applied_lsn.min(manifest.flushed_lsn))
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+            .map_err(RedDBError::internal)?;
         let max_segments = replica_relay_max_segments();
         let relay_dir = plan.relay_dir(replica_id);
         let mut pruned_segment_paths = Vec::new();
@@ -2198,9 +2124,7 @@ impl RedDBRuntime {
             let removed = manifest.segments.remove(0);
             pruned_segment_paths.push(relay_dir.join(removed.relative_path));
         }
-        let bytes = manifest
-            .encode()
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let bytes = manifest.encode().map_err(RedDBError::internal)?;
         let key = format!("replication.relay.{}", hex::encode(replica_id));
         if let Some(cursor) = cursor {
             super::impl_replica_loop::maybe_crash_replica_loop(
@@ -2220,11 +2144,9 @@ impl RedDBRuntime {
             }
             return Ok(deferral);
         }
-        crate::replication::metadata::write(&store, &key, &bytes)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        crate::replication::metadata::write(&store, &key, &bytes).map_err(RedDBError::internal)?;
         remove_pruned_relay_segments(&pruned_segment_paths);
-        crate::replication::metadata::retire_legacy(&path)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        crate::replication::metadata::retire_legacy(&path).map_err(RedDBError::internal)?;
         Ok(RelayDeferral::Synced)
     }
 }
@@ -2284,21 +2206,19 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
     let replica = "replica-coalesced";
     let plan = runtime.primary_replica_file_plan().unwrap();
     let dummy_action = || {
-        let mut actions = crate::storage::unified::DeferredStoreWalActions::default();
+        let mut actions = DeferredStoreWalActions::default();
         let row = UnifiedEntity::table_row(
             EntityId::new(1),
             "test_coalesced",
             1,
             vec![Value::Integer(1)],
         );
-        actions.push(
-            crate::storage::unified::store::StoreWalAction::upsert_entity(
-                "test_coalesced",
-                &row,
-                None,
-                runtime.db().store().format_version(),
-            ),
-        );
+        actions.push(StoreWalAction::upsert_entity(
+            "test_coalesced",
+            &row,
+            None,
+            runtime.db().store().format_version(),
+        ));
         actions
     };
     let cursor1 = crate::json!({ "last_applied_lsn": 2 });
@@ -2311,9 +2231,8 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
             dummy_action(),
             true,
         )
-        .expect("first deferred batch");
+        .expect("");
     assert_eq!(d1, RelayDeferral::Buffered);
-
     let cursor2 = crate::json!({ "last_applied_lsn": 4 });
     let d2 = runtime
         .record_replica_relay_batch_with_cursor(
@@ -2324,29 +2243,22 @@ fn coalesced_wal_backed_relay_batches_and_recovers_via_validate_history() {
             dummy_action(),
             true,
         )
-        .expect("second deferred batch");
+        .expect("");
     assert_eq!(d2, RelayDeferral::Buffered);
-
     let manifest = runtime
         .replica_relay_manifest(replica)
-        .expect("manifest read")
-        .expect("manifest present");
+        .expect("")
+        .expect("");
     assert_eq!(manifest.segments.len(), 1);
     assert_eq!(manifest.segments[0].start_lsn, 1);
     assert_eq!(manifest.segments[0].end_lsn, 4);
     let seg_path = plan
         .relay_dir(replica)
         .join(&manifest.segments[0].relative_path);
-    assert!(
-        !seg_path.exists(),
-        "buffered WAL-backed relay segment should not create a file before sealing"
-    );
-    runtime
-        .validate_replica_relay_history(replica)
-        .expect("validate_replica_relay_history materializes coalesced tail");
+    assert!(!seg_path.exists());
+    runtime.validate_replica_relay_history(replica).expect("");
     assert!(seg_path.is_file());
-    let decoded = reddb_file::ReplicaRelayLogSegment::read_from_path(&seg_path)
-        .expect("read materialized coalesced segment");
+    let decoded = reddb_file::ReplicaRelayLogSegment::read_from_path(&seg_path).expect("");
     assert_eq!(decoded.records.len(), 4);
     assert_eq!(decoded.start_lsn, 1);
     assert_eq!(decoded.end_lsn, 4);
@@ -2360,45 +2272,39 @@ mod tests {
     use crate::storage::StorageDeployPreset;
     use crate::{GrpcServerOptions, RedDBGrpcServer, RedDBOptions};
     use std::time::Duration;
-
     #[test]
     fn basebackup_preserves_existing_v11_primary_across_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("primary.rdb");
-        let store = UnifiedStore::open(&path).expect("legacy store");
+        let store = UnifiedStore::open(&path).expect("");
         let row = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![Value::Integer(7)]);
-        let id = store.insert_auto("items", row).expect("seed row");
-        store.persist().expect("persist legacy data");
+        let id = store.insert_auto("items", row).expect("");
+        store.persist().expect("");
         let legacy = reddb_file::STORE_VERSION_V11;
         assert_eq!(store.format_version(), legacy);
         drop(store);
-
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-            .expect("primary/replica profile")
+            .expect("")
             .with_replication(ReplicationConfig::primary());
-        let primary = RedDBRuntime::with_options(options.clone()).expect("primary");
+        let primary = RedDBRuntime::with_options(options.clone()).expect("");
         assert_eq!(primary.db().store().format_version(), legacy);
         let backup = primary
             .create_primary_replica_basebackup(64 * 1024)
-            .expect("basebackup")
-            .expect("manifest");
-        let plan = primary.primary_replica_file_plan().expect("plan");
-        let bytes = backup
-            .read_snapshot_parts(plan.basebackup_dir())
-            .expect("dump");
-        let restored = UnifiedStore::load_from_bytes(&bytes).expect("load dump");
+            .expect("")
+            .expect("");
+        let plan = primary.primary_replica_file_plan().expect("");
+        let bytes = backup.read_snapshot_parts(plan.basebackup_dir()).expect("");
+        let restored = UnifiedStore::load_from_bytes(&bytes).expect("");
         assert_eq!(restored.format_version(), reddb_file::STORE_VERSION_CURRENT);
         assert!(restored.get("items", id).is_some());
         assert_eq!(primary.db().store().format_version(), legacy);
-        primary.checkpoint().expect("checkpoint");
+        primary.checkpoint().expect("");
         drop(primary);
-
-        let reopened = RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(reopened.db().store().format_version(), legacy);
         assert!(reopened.db().store().get("items", id).is_some());
     }
-
     #[test]
     fn paged_basebackup_restore_preserves_timeseries_fields() {
         let dir = tempfile::tempdir().unwrap();
@@ -2451,46 +2357,40 @@ mod tests {
             primary.db().store().format_version()
         );
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn paged_replica_bootstrap_preserves_timeseries_fields_on_both_followers() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = |name: &str| {
             RedDBOptions::persistent(dir.path().join(name))
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-                .expect("primary/replica profile")
+                .expect("")
         };
         let primary = RedDBRuntime::with_options(
             options("primary.rdb").with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
         primary.exec("CREATE TIMESERIES latency");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let server = RedDBGrpcServer::with_options(
             primary.clone(),
             GrpcServerOptions {
                 bind_addr: address.to_string(),
                 tls: None,
             },
-            Arc::new(AuthStore::new(AuthConfig {
-                enabled: false,
-                require_auth: false,
-                ..AuthConfig::default()
-            })),
+            Arc::new(AuthStore::new(AuthConfig::default())),
         );
         let task = tokio::spawn(async move {
-            server.serve_on(listener).await.expect("gRPC server");
+            server.serve_on(listener).await.expect("");
         });
         let mut replicas = Vec::new();
         for name in ["first.rdb", "second.rdb"] {
             let config = ReplicationConfig::replica(format!("http://{address}"));
             let opts = options(name).with_replication(config);
-            let replica = tokio::task::spawn_blocking(move || {
-                RedDBRuntime::with_options(opts).expect("bootstrap replica")
-            })
-            .await
-            .expect("bootstrap task");
+            let replica =
+                tokio::task::spawn_blocking(move || RedDBRuntime::with_options(opts).expect(""))
+                    .await
+                    .expect("");
             replicas.push(replica);
         }
         let id = primary
@@ -2503,7 +2403,7 @@ mod tests {
                 ],
                 vec![],
             )
-            .expect("insert point");
+            .expect("");
         let head = primary.primary_logical_head_lsn();
         assert!(head > 0);
         for replica in &replicas {
@@ -2518,20 +2418,19 @@ mod tests {
             .await;
             assert!(
                 ready.is_ok() && replica.config_u64("replication.last_applied_lsn", 0) == head,
-                "primary v{}, replica v{}: {}",
+                "{} {} {}",
                 primary.db().store().format_version(),
                 replica.db().store().format_version(),
                 replica.config_string("replication.last_error", "")
             );
-            let point = replica.db().store().get("latency", id).expect("point");
+            let point = replica.db().store().get("latency", id).expect("");
             let EntityData::TimeSeries(data) = &point.data else {
-                panic!("expected a time-series point");
+                panic!();
             };
             assert_eq!(data.fields.get("region"), Some(&Value::text("south")));
         }
         task.abort();
     }
-
     fn create_logged_rows(runtime: &RedDBRuntime) {
         let rows: Vec<String> = (0..100)
             .map(|id| format!("({id}, {id}, 'v-{id}', 0)"))
@@ -2549,7 +2448,6 @@ mod tests {
         }
         runtime.checkpoint().expect("publish the table");
     }
-
     fn during_a_logged_update(runtime: &RedDBRuntime, during: impl FnOnce()) {
         use crate::runtime::MutationTestPhase;
         use std::sync::{mpsc, Mutex};
@@ -2584,7 +2482,6 @@ mod tests {
         });
         hooks.set_mutation_test_hook(None);
     }
-
     fn check_logged_rows(runtime: &RedDBRuntime, allowed: &[i64], when: &str) {
         for (condition, rows) in [
             ("", 100),
@@ -2605,7 +2502,6 @@ mod tests {
             }
         }
     }
-
     fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
         std::fs::create_dir_all(to).expect("folder");
         for entry in std::fs::read_dir(from).expect("list files") {
@@ -2618,7 +2514,6 @@ mod tests {
             }
         }
     }
-
     fn serve(primary: &RedDBRuntime) -> (tokio::runtime::Runtime, std::net::SocketAddr) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = listener.local_addr().expect("address");
@@ -2628,11 +2523,7 @@ mod tests {
                 bind_addr: address.to_string(),
                 tls: None,
             },
-            Arc::new(AuthStore::new(AuthConfig {
-                enabled: false,
-                require_auth: false,
-                ..AuthConfig::default()
-            })),
+            Arc::new(AuthStore::new(AuthConfig::default())),
         );
         let io = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -2642,7 +2533,6 @@ mod tests {
         io.spawn(async move { server.serve_on(listener).await.expect("gRPC server") });
         (io, address)
     }
-
     fn catch_up(primary: &RedDBRuntime, replica: &RedDBRuntime) {
         let head = primary.primary_logical_head_lsn();
         let start = std::time::Instant::now();
@@ -2652,20 +2542,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-
     #[test]
     fn a_replica_gets_the_repaired_index_of_the_primary() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = |name: &str| {
             let folder = dir.path().join(name);
-            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::create_dir_all(&folder).expect("");
             RedDBOptions::persistent(folder.join("data.rdb"))
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-                .expect("primary/replica profile")
+                .expect("")
         };
         let columns = |runtime: &RedDBRuntime| {
             let indexes = runtime.index_store_ref().list_indices("t");
-            assert_eq!(indexes.len(), 1, "one index");
+            assert_eq!(indexes.len(), 1);
             indexes[0].columns.clone()
         };
         let insert = |no: i64, level: &str| {
@@ -2674,7 +2563,7 @@ mod tests {
         let primary = RedDBRuntime::with_options(
             options("primary").with_replication(ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
         for sql in [
             "CREATE DOCUMENT t",
             "CREATE UNIQUE INDEX i ON t (\"LEVEL\") USING HASH",
@@ -2688,18 +2577,18 @@ mod tests {
             options("replica")
                 .with_replication(ReplicationConfig::replica(format!("http://{address}"))),
         )
-        .expect("replica");
+        .expect("");
         catch_up(&primary, &replica);
         assert_eq!(columns(&replica), ["LEVEL"]);
         primary.repair_keyword_indexes();
         primary.exec(&insert(3, "c"));
         catch_up(&primary, &replica);
         for (name, runtime) in [("primary", &primary), ("replica", &replica)] {
-            assert_eq!(columns(runtime), ["level"], "{name}");
+            assert_eq!(columns(runtime), ["level"]);
             for level in ["a", "b", "c"] {
                 let sql = format!("SELECT no FROM t WHERE level = '{level}'");
                 let found = runtime.execute_query(&sql).expect(&sql).result.records;
-                assert_eq!(found.len(), 1, "{name}: {level}");
+                assert_eq!(found.len(), 1);
             }
         }
         assert!(primary.execute_query(&insert(4, "a")).is_err());
@@ -2708,10 +2597,9 @@ mod tests {
             options("replica")
                 .with_replication(ReplicationConfig::replica(format!("http://{address}"))),
         )
-        .expect("replica after a restart");
+        .expect("");
         assert_eq!(columns(&replica), ["level"]);
     }
-
     #[test]
     fn a_primary_repairs_an_old_index_at_its_start() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2744,31 +2632,29 @@ mod tests {
         );
         assert!(primary.execute_query(insert).is_err());
     }
-
     #[test]
     fn a_checkpoint_saves_a_logged_update_of_a_primary() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let open = |folder: &std::path::Path| {
             let options = RedDBOptions::persistent(folder.join("data.rdb"))
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-                .expect("primary/replica profile")
+                .expect("")
                 .with_replication(ReplicationConfig::primary());
-            let mut runtime = RedDBRuntime::with_options(options).expect("primary");
+            let mut runtime = RedDBRuntime::with_options(options).expect("");
             runtime.stop_background_tasks_for_test();
             runtime
         };
         let (live, killed) = (dir.path().join("live"), dir.path().join("killed"));
-        std::fs::create_dir_all(&live).expect("folder");
+        std::fs::create_dir_all(&live).expect("");
         let primary = open(&live);
         create_logged_rows(&primary);
         during_a_logged_update(&primary, || {
-            primary.checkpoint().expect("checkpoint in between");
+            primary.checkpoint().expect("");
             copy_folder(&live, &killed);
         });
         check_logged_rows(&primary, &[1], "running primary");
         check_logged_rows(&open(&killed), &[1], "primary after a kill");
     }
-
     #[test]
     fn a_replica_made_during_a_logged_update_gets_it_once() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2804,14 +2690,13 @@ mod tests {
         replica.checkpoint().expect("replica checkpoint");
         check_logged_rows(&replica, &[2], "replica after its checkpoint");
     }
-
     #[test]
     fn a_backup_made_during_a_logged_update_has_every_row() {
         use crate::storage::{backend::LocalBackend, wal::PointInTimeRecovery};
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let folder = |name: &str| {
             let folder = dir.path().join(name);
-            std::fs::create_dir_all(&folder).expect("folder");
+            std::fs::create_dir_all(&folder).expect("");
             folder
         };
         let remote = folder("remote");
@@ -2829,23 +2714,21 @@ mod tests {
                 "red.config.backup.head_key",
                 remote.join("HEAD.json").to_string_lossy(),
             );
-        let runtime = RedDBRuntime::with_options(options).expect("source");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         create_logged_rows(&runtime);
         let restore_a_backup = |name: &str, allowed: &[i64]| {
-            let backup = runtime.trigger_backup().expect("backup");
-            assert!(backup.uploaded, "{name}");
+            let backup = runtime.trigger_backup().expect("");
+            assert!(backup.uploaded);
             let path = folder(name).join("data.rdb");
             PointInTimeRecovery::new(Arc::new(LocalBackend), &snapshots, &wal)
                 .restore_to(0, &path)
-                .expect("restore");
-            let restored =
-                RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("restored");
+                .expect("");
+            let restored = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
             check_logged_rows(&restored, allowed, name);
         };
         during_a_logged_update(&runtime, || restore_a_backup("during", &[0, 1]));
         restore_a_backup("after", &[1]);
     }
-
     #[test]
     fn replica_relay_control_records_store_raw_blob_and_read_legacy_hex() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2919,33 +2802,28 @@ mod tests {
         assert!(runtime.replica_relay_manifest(replica).unwrap().is_some());
         runtime.validate_replica_relay_history(replica).unwrap();
     }
-
     #[test]
     fn replica_stage_wal_recovers_torn_tail_and_replays_unapplied_records_on_validate() {
         use std::io::Write;
-
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let primary_path = dir.path().join("primary.rdb");
         let replica_path = dir.path().join("replica.rdb");
-
         let primary = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path)
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
         primary.exec("CREATE TABLE stage_t (id INTEGER PRIMARY KEY, v TEXT)");
         for i in 1..=4i64 {
             primary.exec(&format!("INSERT INTO stage_t (id, v) VALUES ({i}, 'v{i}')"));
         }
-        let repl = primary.primary_replication().expect("primary repl");
-        repl.sync_durable_projections()
-            .expect("sync primary projections");
+        let repl = primary.primary_replication().expect("");
+        repl.sync_durable_projections().expect("");
         let head = primary.primary_logical_head_lsn();
         assert!(head >= 5);
         assert!(repl.durable_projection_lsn() >= head);
         let records = repl.wal_buffer.read_since(0, 64);
         assert_eq!(records.len() as u64, head);
-
         let replica = RedDBRuntime::with_options(
             RedDBOptions::persistent(&replica_path)
                 .with_replication(crate::replication::ReplicationConfig::replica(
@@ -2953,20 +2831,16 @@ mod tests {
                 ))
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
+        .expect("");
         let replica_id = replica.resolve_replica_id();
-        let stage_path = replica
-            .replica_stage_wal_path(&replica_id)
-            .expect("stage wal path");
+        let stage_path = replica.replica_stage_wal_path(&replica_id).expect("");
         {
-            let mut stage_wal = ReplicaStageWal::open(&stage_path, 0).expect("open stage wal");
+            let mut stage_wal = ReplicaStageWal::open(&stage_path, 0).expect("");
             let refs: Vec<(u64, u64, &[u8])> = records
                 .iter()
                 .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
                 .collect();
-            let (staged, start_off, end_off) = stage_wal
-                .append_batch_and_sync(&refs)
-                .expect("stage records");
+            let (staged, start_off, end_off) = stage_wal.append_batch_and_sync(&refs).expect("");
             assert_eq!(staged, head);
             assert_eq!(start_off, 0);
             assert!(end_off > 0);
@@ -2977,43 +2851,29 @@ mod tests {
                 .read(true)
                 .write(true)
                 .open(&stage_path)
-                .expect("open stage wal for torn tail");
-            let valid_end = scan_stage_wal_valid_end(&mut f).expect("scan valid end");
-            f.seek(std::io::SeekFrom::Start(valid_end))
-                .expect("seek valid end");
+                .expect("");
+            let valid_end = scan_stage_wal_valid_end(&mut f).expect("");
+            f.seek(std::io::SeekFrom::Start(valid_end)).expect("");
             f.write_all(b"RRW1\x99\x00\x00\x00\x00\x00\x00\x00truncated-tail")
-                .expect("write torn tail");
+                .expect("");
         }
-        let decoded_staged =
-            read_staged_wal_records_after(&stage_path, 0).expect("read staged wal");
-        assert_eq!(
-            decoded_staged.len(),
-            records.len(),
-            "torn tail must be ignored while all valid CRC frames recover"
-        );
+        let decoded_staged = read_staged_wal_records_after(&stage_path, 0).expect("");
+        assert_eq!(decoded_staged.len(), records.len());
         replica
             .validate_replica_relay_history(&replica_id)
-            .expect("validate + recover staged WAL");
+            .expect("");
         assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), head);
         let count_res = replica.exec("SELECT COUNT(*) AS cnt FROM stage_t");
         assert_eq!(
             count_res.result.records[0].get("cnt"),
             Some(&Value::Integer(4))
         );
-        assert_eq!(
-            std::fs::metadata(&stage_path)
-                .expect("stage metadata")
-                .len(),
-            0,
-            "stage WAL must be truncated after durable recovery"
-        );
+        assert_eq!(std::fs::metadata(&stage_path).expect("").len(), 0);
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn staged_recovery_commits_only_complete_waves_before_a_gap_and_resumes_on_reopen() {
         use crate::replication::cdc::{change_record_from_entity, ChangeOperation};
-
         let dir = tempfile::tempdir().unwrap();
         let open = || {
             RedDBRuntime::with_options(
@@ -3057,7 +2917,6 @@ mod tests {
         let mut wal = ReplicaStageWal::open(&path, 0).unwrap();
         wal.append_batch_and_sync(&with_gap).unwrap();
         drop(wal);
-
         let error = replica.recover_replica_stage_wal(&id).unwrap_err();
         assert!(error.to_string().contains("LSN gap"), "{error}");
         assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), 1_024);
@@ -3070,7 +2929,6 @@ mod tests {
             1
         );
         drop(replica);
-
         let mut wal = ReplicaStageWal::open(&path, 1_024).unwrap();
         wal.truncate_all().unwrap();
         wal.append_batch_and_sync(&frames[1_024..]).unwrap();
@@ -3092,7 +2950,6 @@ mod tests {
         );
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
     }
-
     #[test]
     fn a_replica_starts_after_a_staged_change_that_removes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3153,7 +3010,6 @@ mod tests {
             .append_batch_and_sync(&staged)
             .expect("stage the removal");
         drop(replica);
-
         for round in 1..=2 {
             let replica = start();
             assert_eq!(
@@ -3169,18 +3025,16 @@ mod tests {
                 .is_empty());
         }
     }
-
     #[test]
     fn stage_backed_rrp1_bookmark_stays_56_bytes_and_recovers_with_later_staged_frames() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let primary_path = dir.path().join("primary_rrp1.rdb");
         let replica_path = dir.path().join("replica_rrp1.rdb");
-
         let primary = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path)
                 .with_replication(crate::replication::ReplicationConfig::primary()),
         )
-        .expect("primary");
+        .expect("");
         primary.exec("CREATE TABLE rrp_t (id INTEGER PRIMARY KEY, v TEXT)");
         let ddl_lsn = primary.primary_logical_head_lsn();
         for i in 1..=20i64 {
@@ -3188,15 +3042,13 @@ mod tests {
                 "INSERT INTO rrp_t (id, v) VALUES ({i}, 'row-{i}')"
             ));
         }
-        let repl = primary.primary_replication().expect("primary repl");
-        repl.sync_durable_projections()
-            .expect("sync primary projections");
+        let repl = primary.primary_replication().expect("");
+        repl.sync_durable_projections().expect("");
         let head = primary.primary_logical_head_lsn();
         let all_records = repl.wal_buffer.read_since(0, 64);
         assert_eq!(all_records.len() as u64, head);
-        assert_eq!(head, ddl_lsn + 20, "each INSERT is one record");
-        let (ddl, dml) = all_records.split_at(usize::try_from(ddl_lsn).expect("ddl records"));
-
+        assert_eq!(head, ddl_lsn + 20);
+        let (ddl, dml) = all_records.split_at(usize::try_from(ddl_lsn).expect(""));
         let replica = RedDBRuntime::with_options(
             RedDBOptions::persistent(&replica_path)
                 .with_replication(crate::replication::ReplicationConfig::replica(
@@ -3204,16 +3056,13 @@ mod tests {
                 ))
                 .with_replica_loop_enabled(false),
         )
-        .expect("replica");
+        .expect("");
         let replica_id = replica.resolve_replica_id();
-        let stage_path = replica
-            .replica_stage_wal_path(&replica_id)
-            .expect("stage wal path");
-        let plan = replica.primary_replica_file_plan().expect("plan");
+        let stage_path = replica.replica_stage_wal_path(&replica_id).expect("");
+        let plan = replica.primary_replica_file_plan().expect("");
         let applier = crate::replication::logical::LogicalChangeApplier::new(0);
         for (_, raw) in ddl {
-            let ddl_change =
-                crate::replication::cdc::ChangeRecord::decode(raw).expect("decode ddl");
+            let ddl_change = crate::replication::cdc::ChangeRecord::decode(raw).expect("");
             applier
                 .apply_fenced_with_progress(
                     replica.inner.db.snapshot().as_ref(),
@@ -3222,7 +3071,7 @@ mod tests {
                     None,
                     None,
                 )
-                .expect("apply ddl");
+                .expect("");
         }
         let ddl_records: Vec<(u64, &[u8])> = ddl
             .iter()
@@ -3238,12 +3087,11 @@ mod tests {
                 crate::storage::unified::DeferredStoreWalActions::default(),
                 false,
             )
-            .expect("record ddl relay");
-        let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("open stage wal");
+            .expect("");
+        let mut stage_wal = ReplicaStageWal::open(&stage_path, ddl_lsn).expect("");
         assert_eq!(
-            std::fs::metadata(&stage_path).expect("prealloc meta").len(),
-            REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES,
-            "fresh wal_stage.bin must preallocate fixed extent to avoid ext4 i_size journal commits"
+            std::fs::metadata(&stage_path).expect("").len(),
+            REPLICA_STAGE_WAL_INITIAL_PREALLOC_BYTES
         );
         let mut prev_end_off = 0u64;
         for wave in dml[..15].chunks(5) {
@@ -3252,10 +3100,9 @@ mod tests {
                 .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
                 .collect();
             let (staged_lsn, start_off, end_off) =
-                stage_wal.append_batch_and_sync(&refs).expect("stage wave");
+                stage_wal.append_batch_and_sync(&refs).expect("");
             assert_eq!(start_off, prev_end_off);
             prev_end_off = end_off;
-
             let wave_first = wave.first().unwrap().0;
             let wave_last = wave.last().unwrap().0;
             assert_eq!(staged_lsn, wave_last);
@@ -3288,19 +3135,15 @@ mod tests {
                             as &mut crate::replication::logical::ReplicaProgressPublisher<'_>,
                     ),
                 )
-                .expect("apply staged wave");
+                .expect("");
             let pending_bytes = crate::replication::metadata::read(
                 &replica.inner.db.snapshot().store(),
                 &replica_relay_wal_key(&replica_id),
             )
-            .expect("read pending")
-            .expect("pending present");
-            assert_eq!(
-                pending_bytes.len(),
-                STAGE_RELAY_BOOKMARK_LEN,
-                "stage-backed relay pending entry must stay constant 56-byte RRP1 bookmark"
-            );
-            let bm = StageRelayBookmark::decode(&pending_bytes).expect("decode RRP1");
+            .expect("")
+            .expect("");
+            assert_eq!(pending_bytes.len(), STAGE_RELAY_BOOKMARK_LEN);
+            let bm = StageRelayBookmark::decode(&pending_bytes).expect("");
             assert_eq!(bm.start_lsn, ddl_lsn + 1);
             assert_eq!(bm.end_lsn, wave_last);
             assert_eq!(bm.stage_start_offset, 0);
@@ -3311,14 +3154,12 @@ mod tests {
             .iter()
             .map(|(lsn, raw)| (*lsn, 1u64, raw.as_slice()))
             .collect();
-        let (tail_lsn, _, _) = stage_wal
-            .append_batch_and_sync(&tail_refs)
-            .expect("stage tail");
+        let (tail_lsn, _, _) = stage_wal.append_batch_and_sync(&tail_refs).expect("");
         assert_eq!(tail_lsn, head);
         drop(stage_wal);
         replica
             .validate_replica_relay_history(&replica_id)
-            .expect("validate_replica_relay_history must seal RRP1 and replay staged tail");
+            .expect("");
         assert_eq!(replica.config_u64("replication.last_applied_lsn", 0), head);
         let count_res = replica.exec("SELECT COUNT(*) AS cnt FROM rrp_t");
         assert_eq!(
@@ -3327,22 +3168,17 @@ mod tests {
         );
         let manifest = replica
             .replica_relay_manifest(&replica_id)
-            .expect("manifest")
-            .expect("manifest present");
+            .expect("")
+            .expect("");
         assert_eq!(manifest.applied_lsn, head);
-        assert!(
-            manifest
-                .segments
-                .iter()
-                .any(|s| s.start_lsn == ddl_lsn + 1 && s.end_lsn == ddl_lsn + 15),
-            "expected one sealed RRP1 segment with the 15 records after {ddl_lsn}: {:?}",
-            manifest.segments
-        );
+        assert!(manifest
+            .segments
+            .iter()
+            .any(|s| s.start_lsn == ddl_lsn + 1 && s.end_lsn == ddl_lsn + 15));
         manifest
             .validate_segments(plan.relay_dir(&replica_id))
-            .expect("all materialized relay segments must pass CRC32 validation");
+            .expect("");
     }
-
     #[test]
     fn replica_stage_wal_wrap_without_rezeroing_stops_at_lower_lsn_tail() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3360,7 +3196,6 @@ mod tests {
         assert!(!wal.rewind_before_write_if_caught_up(4));
         assert!(wal.rewind_before_write_if_caught_up(5));
         assert_eq!(wal.write_offset, 0);
-
         let small = b"post-wrap-payload";
         let (staged, start, end) = wal
             .append_batch_and_sync(&[(6, 1, small.as_slice())])
@@ -3379,11 +3214,9 @@ mod tests {
         let reopened = ReplicaStageWal::open(&path, 6).expect("reopen after wrap");
         assert_eq!(reopened.write_offset, end);
     }
-
     #[test]
     fn replica_stage_wal_sector_padded_waves_and_stale_pad_rejection() {
         use std::io::Write;
-
         let dir = tempfile::tempdir().expect("tempdir");
         for align in [
             reddb_file::WAL_DIRECT_MIN_SECTOR_BYTES,
@@ -3405,8 +3238,6 @@ mod tests {
                 buf.extend_from_slice(&hasher.finalize().to_le_bytes());
                 buf.extend_from_slice(payload);
             };
-
-            // Wave 1: size chosen so remaining bytes in sector < REPLICA_STAGE_WAL_PAD_HEADER_LEN (20)
             let tight_payload = vec![b'x'; align - REPLICA_STAGE_WAL_HEADER_LEN - 8];
             let wave1_start = 0u64;
             push_rrw1(&mut raw, 10, 1, &tight_payload);
@@ -3414,27 +3245,21 @@ mod tests {
             let wave1_end = raw.len() as u64;
             assert_eq!(wave1_end % (align as u64), 0);
             assert_eq!(wave1_end, (align * 2) as u64);
-
-            // Wave 2: two records in one sector-aligned wave
             push_rrw1(&mut raw, 11, 1, b"rec-11");
             let mid_end = raw.len() as u64;
             push_rrw1(&mut raw, 12, 1, b"rec-12");
             append_stage_wal_sector_pad(&mut raw, 12, align);
             let wave2_end = raw.len() as u64;
             assert_eq!(wave2_end % (align as u64), 0);
-
-            // Append a stale RRW0 belonging to an older LSN (must be rejected after wave 2!)
             let stale_start = raw.len();
             let mut stale = vec![0u8; 4];
             append_stage_wal_sector_pad(&mut stale, 3, align);
             raw.extend_from_slice(&stale[4..]);
-
             {
                 let mut f = std::fs::File::create(&path).expect("create");
                 f.write_all(&raw).expect("write");
                 f.sync_all().expect("sync");
             }
-
             let mut f = std::fs::File::open(&path).expect("open");
             assert_eq!(
                 scan_stage_wal_valid_end(&mut f).expect("scan"),
@@ -3446,8 +3271,6 @@ mod tests {
             assert_eq!(all[0].0, 10);
             assert_eq!(all[1], (11, b"rec-11".to_vec()));
             assert_eq!(all[2], (12, b"rec-12".to_vec()));
-
-            // Both full coalesced range and intra-batch split range must decode cleanly
             let ranged =
                 read_staged_wal_range(&path, wave1_start, wave2_end, 10, 12).expect("range all");
             assert_eq!(ranged.len(), 3);
@@ -3457,14 +3280,10 @@ mod tests {
             let split2 =
                 read_staged_wal_range(&path, mid_end, wave2_end, 12, 12).expect("range split2");
             assert_eq!(split2, vec![(12, b"rec-12".to_vec())]);
-
-            // Stale RRW0 included in bookmark range must fail closed
             assert!(
                 read_staged_wal_range(&path, wave1_start, raw.len() as u64, 10, 12).is_err(),
                 "stale RRW0 must fail closed inside bookmark range"
             );
-
-            // Flip a byte in wave1's RRW0 CRC and verify scanner stops before corrupt pad
             let mut corrupt = raw[..stale_start].to_vec();
             let pad_crc_offset = REPLICA_STAGE_WAL_HEADER_LEN + tight_payload.len() + 16;
             corrupt[pad_crc_offset] ^= 0xff;
@@ -3481,7 +3300,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn replica_stage_wal_extends_in_4mib_chunks() {
         let dir = tempfile::tempdir().expect("tempdir");

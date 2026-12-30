@@ -4,23 +4,19 @@ export function syncTable(local, { table, drafts }) {
       throw new TypeError('Expected a simple lowercase table name')
     }
   }
-
   async function prepare() {
     await local.query(`CREATE TABLE IF NOT EXISTS ${drafts} (id TEXT PRIMARY KEY, base_rev TEXT NOT NULL, revision TEXT NOT NULL, body TEXT)`)
   }
-
   async function read(id) {
     const { rows } = await local.query(`SELECT id, base_rev, revision, body FROM ${drafts} WHERE id = $1`, id)
     return rows[0]
   }
-
   async function pending(after = '') {
     const { rows } = await local.query(
       `SELECT id FROM ${drafts} WHERE revision <> base_rev AND id > $1 ORDER BY id LIMIT 100`, after,
     )
     return rows.map(row => row.id)
   }
-
   async function replace(previous, base, revision, body) {
     if (body !== null && typeof body !== 'string') throw new TypeError('Choose text or an explicit deletion')
     const result = await local.query(
@@ -29,17 +25,14 @@ export function syncTable(local, { table, drafts }) {
     )
     if (result.affected !== 1) throw new Error('The local row changed. Reload before retrying.')
   }
-
   function edit(draft, body) {
     return replace(draft, draft.base_rev, crypto.randomUUID(), body)
   }
-
   function resolve({ draft, server }, body) {
     if (draft.id !== server.id) throw new TypeError('Expected a conflict for the same row')
     const revision = body === server.body ? server.revision : crypto.randomUUID()
     return replace(draft, server.revision, revision, body)
   }
-
   async function sync(remote, id) {
     const draft = await read(id)
     async function reconcile() {
@@ -61,6 +54,5 @@ export function syncTable(local, { table, drafts }) {
     if (confirmed.status === 'upload') throw new Error('Remote write was not confirmed')
     return confirmed
   }
-
   return { prepare, read, pending, edit, sync, resolve }
 }

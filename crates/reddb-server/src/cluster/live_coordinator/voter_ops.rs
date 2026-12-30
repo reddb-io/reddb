@@ -1,10 +1,3 @@
-//! Live control-plane voter reconfiguration coordinator methods
-//! (Wave 2 — Step 2 PR 3, ADR 0052 / ADR 0089 Step 5).
-//!
-//! Orchestrates single-server voter add/remove (`+/- 1`), two-phase Raft Joint
-//! Consensus (`C_old -> C_old,new -> C_new`), learner catch-up gating on
-//! `FileControlPlaneLog`, and regional voting-vs-data survival reporting.
-
 use super::*;
 use crate::cluster::failure_domain::FailureDomainMap;
 use crate::cluster::voter_reconfig::{
@@ -19,7 +12,6 @@ use crate::replication::supervisor::{
 
 const VOTER_SYNC_WAIT_MS: u64 = 5_000;
 
-/// Result of a live control-plane voter reconfiguration or status inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoterStatusReport {
     pub active_config: VoterConfig,
@@ -49,12 +41,9 @@ fn classify_voter_proposal_rejection(context: &str, reply_error: String) -> RedD
 }
 
 impl LiveClusterCoordinator {
-    /// Snapshot the current live control-plane voter state (active config,
-    /// phase, indices, policy, and non-voting learners).
     pub fn voter_status_report(&self) -> VoterStatusReport {
         self.sync_from_supervisor_log();
         self.supervisor.sync_voter_config_from_log();
-
         if let Some(snap) = self.supervisor.voter_reconfig_snapshot() {
             let pending_learners = self.compute_pending_learners(&snap.active_config, snap.policy);
             return VoterStatusReport {
@@ -67,7 +56,6 @@ impl LiveClusterCoordinator {
                 warnings: Vec::new(),
             };
         }
-
         let default_policy = VoterReconfigPolicy::default();
         let active_config = match self.bootstrap_voter_members(default_policy) {
             Ok((initial_voters, _)) => VoterConfig::Single(initial_voters),
@@ -84,10 +72,6 @@ impl LiveClusterCoordinator {
             warnings: Vec::new(),
         }
     }
-
-    /// JSON representation of the cluster's control-plane voter configuration,
-    /// reconfiguration phase, pending learners, and ADR 0089 regional survival
-    /// assessment (when `region` failure-domain labels are present).
     pub fn voter_status_json(&self) -> serde_json::Value {
         let report = self.voter_status_report();
         let active_voter_ids: Vec<String> = report
@@ -110,16 +94,10 @@ impl LiveClusterCoordinator {
             "regional_survival": regional_survival,
         })
     }
-
-    /// Promote a caught-up cluster member into the active control-plane voter
-    /// set via single-server `AddSingleVoter` (`DurableControlPlaneKind::MembershipChange`).
     pub async fn add_voter(self: &Arc<Self>, node_id: &str) -> RedDBResult<VoterStatusReport> {
         let policy = self.current_voter_policy();
         self.add_voter_with_policy(node_id, policy).await
     }
-
-    /// Promote a caught-up cluster member into the active control-plane voter
-    /// set while enforcing an explicit [`VoterReconfigPolicy`].
     pub async fn add_voter_with_policy(
         self: &Arc<Self>,
         node_id: &str,
@@ -133,7 +111,6 @@ impl LiveClusterCoordinator {
         }
         self.sync_from_supervisor_log();
         self.supervisor.sync_voter_config_from_log();
-
         let peer = self.peer_info(node_id).ok_or_else(|| {
             RedDBError::InvalidOperation(format!("member `{node_id}` is not a cluster member"))
         })?;
@@ -150,7 +127,6 @@ impl LiveClusterCoordinator {
             ));
         }
         self.verify_learner_caught_up_if_leader(node_id)?;
-
         let mut staged = self.staged_machine_from_snapshot(&snapshot, policy)?;
         let learner = self.voter_member_for_peer(&peer, policy, true)?;
         staged
@@ -164,7 +140,6 @@ impl LiveClusterCoordinator {
                 node_id: node_id.to_owned(),
             })
             .map_err(voter_reconfig_err_to_reddb)?;
-
         let log_entry = VoterReconfigLogEntry {
             peer_addrs: self.collect_voter_peer_addrs(&outcome.active_config, &snapshot.peer_addrs),
             config: outcome.active_config,
@@ -179,16 +154,10 @@ impl LiveClusterCoordinator {
         report.warnings = outcome.warnings;
         Ok(report)
     }
-
-    /// Demote/remove one active control-plane voter via single-server
-    /// `RemoveSingleVoter` (`DurableControlPlaneKind::MembershipChange`).
     pub async fn remove_voter(self: &Arc<Self>, node_id: &str) -> RedDBResult<VoterStatusReport> {
         let policy = self.current_voter_policy();
         self.remove_voter_with_policy(node_id, policy).await
     }
-
-    /// Demote/remove one active control-plane voter while enforcing an explicit
-    /// [`VoterReconfigPolicy`].
     pub async fn remove_voter_with_policy(
         self: &Arc<Self>,
         node_id: &str,
@@ -202,7 +171,6 @@ impl LiveClusterCoordinator {
         }
         self.sync_from_supervisor_log();
         self.supervisor.sync_voter_config_from_log();
-
         let snapshot = self.ensure_voter_snapshot(policy)?;
         if snapshot.committed_index < snapshot.config_index
             || snapshot.phase != VoterReconfigPhase::Stable
@@ -215,14 +183,12 @@ impl LiveClusterCoordinator {
                 },
             ));
         }
-
         let mut staged = self.staged_machine_from_snapshot(&snapshot, policy)?;
         let outcome = staged
             .propose(VoterReconfigTransition::RemoveSingleVoter {
                 node_id: node_id.to_owned(),
             })
             .map_err(voter_reconfig_err_to_reddb)?;
-
         let log_entry = VoterReconfigLogEntry {
             peer_addrs: self.collect_voter_peer_addrs(&outcome.active_config, &snapshot.peer_addrs),
             config: outcome.active_config,
@@ -237,11 +203,6 @@ impl LiveClusterCoordinator {
         report.warnings = outcome.warnings;
         Ok(report)
     }
-
-    /// Phase 1 of two-phase Raft Joint Consensus (`C_old -> C_old,new`):
-    /// validates every newly promoted peer is caught up on `FileControlPlaneLog`
-    /// and commits `VoterConfig::Joint` (`phase == JointCommitted`) without yet
-    /// proposing Phase 2 (`C_new`).
     pub async fn replace_voters_joint_phase1(
         self: &Arc<Self>,
         new_voter_ids: BTreeSet<String>,
@@ -250,9 +211,6 @@ impl LiveClusterCoordinator {
         self.replace_voters_joint_phase1_with_policy(new_voter_ids, policy)
             .await
     }
-
-    /// Phase 1 of two-phase Raft Joint Consensus with an explicit
-    /// [`VoterReconfigPolicy`].
     pub async fn replace_voters_joint_phase1_with_policy(
         self: &Arc<Self>,
         new_voter_ids: BTreeSet<String>,
@@ -263,7 +221,6 @@ impl LiveClusterCoordinator {
         }
         self.sync_from_supervisor_log();
         self.supervisor.sync_voter_config_from_log();
-
         let snapshot = self.ensure_voter_snapshot(policy)?;
         if snapshot.committed_index < snapshot.config_index
             || snapshot.phase != VoterReconfigPhase::Stable
@@ -276,7 +233,6 @@ impl LiveClusterCoordinator {
                 },
             ));
         }
-
         let old_active_ids = snapshot.active_config.active_voter_ids();
         let mut new_voters = BTreeMap::new();
         for id in &new_voter_ids {
@@ -295,7 +251,6 @@ impl LiveClusterCoordinator {
             let member = self.voter_member_for_id(trimmed, &snapshot.active_config, policy)?;
             new_voters.insert(trimmed.to_owned(), member);
         }
-
         let mut staged = self.staged_machine_from_snapshot(&snapshot, policy)?;
         for (id, member) in &new_voters {
             if !old_active_ids.contains(id) {
@@ -314,7 +269,6 @@ impl LiveClusterCoordinator {
         let outcome = staged
             .propose(VoterReconfigTransition::ReplaceJoint { new_voters })
             .map_err(voter_reconfig_err_to_reddb)?;
-
         let log_entry = VoterReconfigLogEntry {
             peer_addrs: self.collect_voter_peer_addrs(&outcome.active_config, &snapshot.peer_addrs),
             config: outcome.active_config,
@@ -329,13 +283,9 @@ impl LiveClusterCoordinator {
         report.warnings = outcome.warnings;
         Ok(report)
     }
-
-    /// Phase 2 of two-phase Raft Joint Consensus (`C_old,new -> C_new`):
-    /// commits the final single-config `C_new` once `C_old,new` is committed.
     pub async fn finalize_joint_voters(self: &Arc<Self>) -> RedDBResult<VoterStatusReport> {
         self.sync_from_supervisor_log();
         self.supervisor.sync_voter_config_from_log();
-
         let snapshot = self.supervisor.voter_reconfig_snapshot().ok_or_else(|| {
             voter_reconfig_err_to_reddb(VoterReconfigError::InvalidTransition {
                 reason: "no committed joint config to finalize".to_owned(),
@@ -345,7 +295,6 @@ impl LiveClusterCoordinator {
         let outcome = staged
             .finalize_joint_to_new()
             .map_err(voter_reconfig_err_to_reddb)?;
-
         let log_entry = VoterReconfigLogEntry {
             peer_addrs: self.collect_voter_peer_addrs(&outcome.active_config, &snapshot.peer_addrs),
             config: outcome.active_config,
@@ -360,9 +309,6 @@ impl LiveClusterCoordinator {
         report.warnings = outcome.warnings;
         Ok(report)
     }
-
-    /// Atomically replace the active control-plane voter set via two-phase Raft
-    /// Joint Consensus (`C_old -> C_old,new -> C_new`).
     pub async fn replace_voters_joint(
         self: &Arc<Self>,
         new_voter_ids: BTreeSet<String>,
@@ -371,9 +317,6 @@ impl LiveClusterCoordinator {
         self.replace_voters_joint_with_policy(new_voter_ids, policy)
             .await
     }
-
-    /// Atomically replace the active control-plane voter set via two-phase Raft
-    /// Joint Consensus while enforcing an explicit [`VoterReconfigPolicy`].
     pub async fn replace_voters_joint_with_policy(
         self: &Arc<Self>,
         new_voter_ids: BTreeSet<String>,
@@ -388,11 +331,9 @@ impl LiveClusterCoordinator {
         }
         Ok(phase2)
     }
-
     pub fn add_voter_blocking(self: &Arc<Self>, node_id: &str) -> RedDBResult<VoterStatusReport> {
         self.block_on_cluster(self.add_voter(node_id))?
     }
-
     pub fn add_voter_with_policy_blocking(
         self: &Arc<Self>,
         node_id: &str,
@@ -400,14 +341,12 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<VoterStatusReport> {
         self.block_on_cluster(self.add_voter_with_policy(node_id, policy))?
     }
-
     pub fn remove_voter_blocking(
         self: &Arc<Self>,
         node_id: &str,
     ) -> RedDBResult<VoterStatusReport> {
         self.block_on_cluster(self.remove_voter(node_id))?
     }
-
     pub fn remove_voter_with_policy_blocking(
         self: &Arc<Self>,
         node_id: &str,
@@ -415,14 +354,12 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<VoterStatusReport> {
         self.block_on_cluster(self.remove_voter_with_policy(node_id, policy))?
     }
-
     pub fn replace_voters_joint_blocking(
         self: &Arc<Self>,
         new_voter_ids: BTreeSet<String>,
     ) -> RedDBResult<VoterStatusReport> {
         self.block_on_cluster(self.replace_voters_joint(new_voter_ids))?
     }
-
     pub fn replace_voters_joint_with_policy_blocking(
         self: &Arc<Self>,
         new_voter_ids: BTreeSet<String>,
@@ -430,16 +367,12 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<VoterStatusReport> {
         self.block_on_cluster(self.replace_voters_joint_with_policy(new_voter_ids, policy))?
     }
-
-    // --- Internal helpers ---
-
     fn current_voter_policy(&self) -> VoterReconfigPolicy {
         self.supervisor
             .voter_reconfig_snapshot()
             .map(|snap| snap.policy)
             .unwrap_or_default()
     }
-
     fn verify_learner_caught_up_if_leader(&self, node_id: &str) -> RedDBResult<()> {
         if !self.supervisor.is_control_leader() {
             return Ok(());
@@ -455,7 +388,6 @@ impl LiveClusterCoordinator {
         }
         Ok(())
     }
-
     fn ensure_voter_snapshot(
         &self,
         policy: VoterReconfigPolicy,
@@ -472,7 +404,6 @@ impl LiveClusterCoordinator {
             )
             .map_err(voter_reconfig_err_to_reddb)
     }
-
     fn staged_machine_from_snapshot(
         &self,
         snapshot: &VoterReconfigSnapshot,
@@ -495,7 +426,6 @@ impl LiveClusterCoordinator {
         )
         .map_err(voter_reconfig_err_to_reddb)
     }
-
     fn bootstrap_voter_members(
         &self,
         policy: VoterReconfigPolicy,
@@ -503,7 +433,6 @@ impl LiveClusterCoordinator {
         let peers_map = self.peers.read();
         let mut voters = BTreeMap::new();
         let mut addrs = BTreeMap::new();
-
         if !self.config.peers.is_empty() {
             for static_peer in &self.config.peers {
                 let Some(live_peer) = peers_map.get(&static_peer.node_id) else {
@@ -527,7 +456,6 @@ impl LiveClusterCoordinator {
         }
         Ok((voters, addrs))
     }
-
     fn voter_member_for_id(
         &self,
         node_id: &str,
@@ -551,7 +479,6 @@ impl LiveClusterCoordinator {
             RedDBError::InvalidOperation(format!("member `{node_id}` is not a cluster member"))
         })
     }
-
     fn voter_member_for_peer(
         &self,
         peer: &ClusterPeerInfo,
@@ -591,7 +518,6 @@ impl LiveClusterCoordinator {
             Ok(VoterMember::data_voter(peer.node_id.as_str(), region))
         }
     }
-
     fn collect_voter_peer_addrs(
         &self,
         config: &VoterConfig,
@@ -615,7 +541,6 @@ impl LiveClusterCoordinator {
         }
         out
     }
-
     fn compute_pending_learners(
         &self,
         active_config: &VoterConfig,
@@ -642,7 +567,6 @@ impl LiveClusterCoordinator {
         }
         learners
     }
-
     fn evaluate_live_regional_survival(&self, active_config: &VoterConfig) -> serde_json::Value {
         let active_ids = active_config.active_voter_ids();
         if active_ids.is_empty() {
@@ -651,9 +575,6 @@ impl LiveClusterCoordinator {
         let domains = self.failure_domains.read();
         let peers = self.peers.read();
         let draining = self.draining_peers.read();
-
-        // Only emit regional survival assessment when every active voter has an
-        // explicit `region` failure-domain label.
         let mut regions = BTreeSet::new();
         for id in &active_ids {
             let explicit_region =
@@ -670,7 +591,6 @@ impl LiveClusterCoordinator {
             };
             regions.insert(region.to_owned());
         }
-
         let mut regional_members = Vec::new();
         for peer in peers.values() {
             let fd_opt = domains
@@ -700,7 +620,6 @@ impl LiveClusterCoordinator {
         if regional_members.is_empty() {
             return serde_json::Value::Null;
         }
-
         let by_region = group_regional_data_members(&regional_members);
         let baseline = evaluate_regional_survival(active_config, &by_region, &BTreeSet::new());
         let mut single_region_loss: BTreeMap<String, RegionalSurvivalAssessment> = BTreeMap::new();
@@ -716,7 +635,6 @@ impl LiveClusterCoordinator {
             && single_region_loss
                 .values()
                 .all(|a| a.strict_writes_verdict == StrictWritesVerdict::ResumeStrict);
-
         serde_json::json!({
             "regions": regions,
             "baseline": baseline,
@@ -724,7 +642,6 @@ impl LiveClusterCoordinator {
             "can_survive_any_single_region_loss": can_survive_any_single_region_loss,
         })
     }
-
     async fn propose_voter_log_entry(
         self: &Arc<Self>,
         context: &str,
@@ -742,7 +659,6 @@ impl LiveClusterCoordinator {
         }
         Ok(reply.index)
     }
-
     async fn wait_for_voter_cp_index(&self, target_index: u64) -> RedDBResult<()> {
         let deadline = Instant::now() + Duration::from_millis(VOTER_SYNC_WAIT_MS);
         loop {

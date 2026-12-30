@@ -25,7 +25,6 @@ fn archived_snapshot_manifest_carries_sha256() {
     let work = temp_dir("manifest-sha");
     let snapshot = write_dummy_snapshot(&work, "000001-100.snapshot", b"snapshot bytes v1");
     let snapshot_prefix = work.join("snapshots/").to_string_lossy().to_string();
-
     let key = archive_snapshot(&LocalBackend, &snapshot, 1, &snapshot_prefix).unwrap();
     let computed = SnapshotManifest::compute_snapshot_sha256(&snapshot).unwrap();
     let manifest = SnapshotManifest {
@@ -39,10 +38,9 @@ fn archived_snapshot_manifest_carries_sha256() {
         snapshot_sha256: Some(computed.clone()),
     };
     publish_snapshot_manifest(&LocalBackend, &manifest).unwrap();
-
     let loaded = reddb::storage::wal::load_snapshot_manifest(&LocalBackend, &key)
         .unwrap()
-        .expect("manifest");
+        .expect("");
     assert_eq!(loaded.snapshot_sha256.as_deref(), Some(computed.as_str()));
 }
 
@@ -57,7 +55,6 @@ fn pitr_restore_succeeds_from_clean_snapshot() {
         .unwrap()
         .flush()
         .unwrap();
-
     let computed = SnapshotManifest::compute_snapshot_sha256(&snapshot).unwrap();
     publish_snapshot_manifest(
         &LocalBackend,
@@ -73,17 +70,14 @@ fn pitr_restore_succeeds_from_clean_snapshot() {
         },
     )
     .unwrap();
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),
         work.join("wal").to_string_lossy().to_string(),
     );
-    let result = recovery
-        .restore_to(150, &restore_path)
-        .expect("clean restore must succeed");
+    let result = recovery.restore_to(150, &restore_path).expect("");
     assert_eq!(result.snapshot_used, 1);
-    assert!(restore_path.exists(), "restore destination must exist");
+    assert!(restore_path.exists());
 }
 
 #[test]
@@ -112,7 +106,6 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
         },
     )
     .unwrap();
-
     {
         let mut f = OpenOptions::new()
             .read(true)
@@ -129,7 +122,6 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
         f.write_all(&[byte[0] ^ 0x55]).unwrap();
         f.sync_all().unwrap();
     }
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),
@@ -139,10 +131,7 @@ fn pitr_restore_fails_closed_when_snapshot_bytes_corrupted() {
         .restore_to(150, &restore_path)
         .expect_err("corrupted snapshot must fail closed");
     let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("integrity") || msg.contains("sha256") || msg.contains("checksum"),
-        "expected integrity error, got: {msg}"
-    );
+    assert!(msg.contains("integrity") || msg.contains("sha256") || msg.contains("checksum"));
 }
 
 #[test]
@@ -156,7 +145,6 @@ fn pitr_restore_proceeds_when_manifest_predates_checksum_field() {
         .unwrap()
         .flush()
         .unwrap();
-
     publish_snapshot_manifest(
         &LocalBackend,
         &SnapshotManifest {
@@ -171,14 +159,11 @@ fn pitr_restore_proceeds_when_manifest_predates_checksum_field() {
         },
     )
     .unwrap();
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),
         work.join("wal").to_string_lossy().to_string(),
     );
-    let result = recovery
-        .restore_to(150, &restore_path)
-        .expect("legacy manifest must restore with warning, not fail");
+    let result = recovery.restore_to(150, &restore_path).expect("");
     assert_eq!(result.snapshot_used, 1);
 }

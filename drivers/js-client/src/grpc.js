@@ -1,14 +1,11 @@
 import { connect as connectHttp2 } from 'node:http2'
 import { Buffer } from 'node:buffer'
 import { readFile } from 'node:fs/promises'
-
 import { RedDBError } from './protocol.js'
 import { normalizeQueryResult } from './core/result.js'
 import { normalizeExactNumbers, serializeJsonValue } from './core/serialization.js'
 import { decodeTopology, TOPOLOGY_TRANSPORT_METADATA_KEY } from './core/topology.js'
-
 const SERVICE = '/reddb.v1.RedDb'
-
 export class GrpcRpcClient {
   static async connect(options) {
     const tls = { ...options.tls }
@@ -18,7 +15,6 @@ export class GrpcRpcClient {
     }
     return new GrpcRpcClient({ ...options, tls })
   }
-
   constructor({ baseUrl, token, tls }) {
     if (typeof baseUrl !== 'string' || baseUrl.length === 0) {
       throw new TypeError('GrpcRpcClient: baseUrl required')
@@ -28,15 +24,12 @@ export class GrpcRpcClient {
     this.session = connectHttp2(this.baseUrl, tls)
     this.session.on('error', () => {})
   }
-
   setToken(token) {
     this.token = token
   }
-
   async close() {
     this.session.close()
   }
-
   async call(method, params = {}) {
     switch (method) {
       case 'topology':
@@ -78,7 +71,6 @@ export class GrpcRpcClient {
         )
     }
   }
-
   #rpc(name, payload, decode, metadata = {}, signal) {
     return new Promise((resolve, reject) => {
       const headers = {
@@ -89,7 +81,6 @@ export class GrpcRpcClient {
         ...metadata,
       }
       if (this.token) headers.authorization = `Bearer ${this.token}`
-
       const req = this.session.request(headers)
       const abort = () => req.destroy(new RedDBError('ETIMEDOUT', 'topology refresh cancelled'))
       if (signal?.aborted) abort()
@@ -98,7 +89,6 @@ export class GrpcRpcClient {
       const chunks = []
       let responseHeaders = null
       let trailers = null
-
       req.on('response', (headers) => {
         responseHeaders = headers
       })
@@ -136,7 +126,6 @@ export class GrpcRpcClient {
     })
   }
 }
-
 function writeGrpcMessage(payload) {
   const out = new Uint8Array(5 + payload.length)
   const view = new DataView(out.buffer)
@@ -145,7 +134,6 @@ function writeGrpcMessage(payload) {
   out.set(payload, 5)
   return out
 }
-
 function readGrpcMessage(body) {
   if (body.length < 5) {
     throw new RedDBError('GRPC_PROTOCOL', 'gRPC response missing message header')
@@ -159,7 +147,6 @@ function readGrpcMessage(body) {
   }
   return body.subarray(5, 5 + len)
 }
-
 function parseQueryJson(text) {
   if (!/\d{16}/.test(text)) return JSON.parse(text)
   return JSON.parse(text, (_, value, context) => {
@@ -169,7 +156,6 @@ function parseQueryJson(text) {
     return value
   })
 }
-
 function normalizeQueryReply(reply) {
   let parsed = {}
   if (reply.result_json) {
@@ -199,7 +185,6 @@ function normalizeQueryReply(reply) {
     rows,
   }
 }
-
 function normalizeEntityReply(reply) {
   const rid = safeBigIntToJs(reply.id)
   return {
@@ -210,7 +195,6 @@ function normalizeEntityReply(reply) {
     entity: normalizeExactNumbers(parseJsonOrNull(reply.entity_json)),
   }
 }
-
 function normalizeBulkEntityReply(reply) {
   const rids = reply.items.map((item) => safeBigIntToJs(item.id))
   return {
@@ -220,11 +204,9 @@ function normalizeBulkEntityReply(reply) {
     ids: rids,
   }
 }
-
 function normalizeOperationReply(reply) {
   return { ok: reply.ok, affected: reply.ok ? 1 : 0, message: reply.message }
 }
-
 function normalizeHealthReply(reply) {
   return {
     ok: reply.healthy,
@@ -232,7 +214,6 @@ function normalizeHealthReply(reply) {
     checked_at_unix_ms: safeBigIntToJs(reply.checked_at_unix_ms),
   }
 }
-
 function parseJsonOrNull(text) {
   if (!text) return null
   try {
@@ -241,7 +222,6 @@ function parseJsonOrNull(text) {
     return null
   }
 }
-
 function encodeQueryRequest(sql, params) {
   const fields = [stringField(1, sql)]
   if (Array.isArray(params)) {
@@ -249,7 +229,6 @@ function encodeQueryRequest(sql, params) {
   }
   return concat(fields)
 }
-
 function encodeQueryValue(value) {
   if (value == null) return bytesField(1, new Uint8Array())
   if (typeof value === 'boolean') return boolField(2, value)
@@ -290,21 +269,18 @@ function encodeQueryValue(value) {
   }
   throw new RedDBError('UNSUPPORTED_PARAM', `cannot encode gRPC query parameter of type ${typeof value}`)
 }
-
 function encodeQueryVector(values) {
   const packed = new Uint8Array(values.length * 4)
   const view = new DataView(packed.buffer)
   values.forEach((value, index) => view.setFloat32(index * 4, Number(value), true))
   return bytesField(1, packed)
 }
-
 function encodeJsonCreateRequest(collection, payload) {
   return concat([
     stringField(1, collection ?? ''),
     stringField(2, JSON.stringify(serializeJsonValue(payload ?? {}))),
   ])
 }
-
 function encodeJsonBulkCreateRequest(collection, payloads) {
   const fields = [stringField(1, collection ?? '')]
   for (const payload of payloads ?? []) {
@@ -312,14 +288,12 @@ function encodeJsonBulkCreateRequest(collection, payloads) {
   }
   return concat(fields)
 }
-
 function encodeDeleteEntityRequest(collection, id) {
   return concat([
     stringField(1, collection ?? ''),
     uint64Field(2, BigInt(id ?? 0)),
   ])
 }
-
 function decodeQueryReply(bytes) {
   const out = { ok: false, mode: '', statement: '', engine: '', columns: [], record_count: 0, result_json: '' }
   for (const field of readFields(bytes)) {
@@ -333,7 +307,6 @@ function decodeQueryReply(bytes) {
   }
   return out
 }
-
 function decodeEntityReply(bytes) {
   const out = { ok: false, id: 0n, entity_json: '' }
   for (const field of readFields(bytes)) {
@@ -343,7 +316,6 @@ function decodeEntityReply(bytes) {
   }
   return out
 }
-
 function decodeBulkEntityReply(bytes) {
   const out = { ok: false, count: 0n, items: [] }
   for (const field of readFields(bytes)) {
@@ -353,7 +325,6 @@ function decodeBulkEntityReply(bytes) {
   }
   return out
 }
-
 function decodeOperationReply(bytes) {
   const out = { ok: false, message: '' }
   for (const field of readFields(bytes)) {
@@ -362,7 +333,6 @@ function decodeOperationReply(bytes) {
   }
   return out
 }
-
 function decodeHealthReply(bytes) {
   const out = { healthy: false, state: '', checked_at_unix_ms: 0n }
   for (const field of readFields(bytes)) {
@@ -372,7 +342,6 @@ function decodeHealthReply(bytes) {
   }
   return out
 }
-
 function readFields(bytes) {
   let pos = 0
   const fields = []
@@ -403,24 +372,19 @@ function readFields(bytes) {
   }
   return fields
 }
-
 function stringField(no, value) {
   return bytesField(no, new TextEncoder().encode(String(value)))
 }
-
 function bytesField(no, value) {
   const bytes = value instanceof Uint8Array ? value : new Uint8Array(value)
   return concat([varint((BigInt(no) << 3n) | 2n), varint(BigInt(bytes.length)), bytes])
 }
-
 function boolField(no, value) {
   return concat([varint((BigInt(no) << 3n) | 0n), varint(value ? 1n : 0n)])
 }
-
 function uint64Field(no, value) {
   return concat([varint((BigInt(no) << 3n) | 0n), varint(BigInt(value))])
 }
-
 function int64Field(no, value) {
   const raw = BigInt(value)
   if (raw < -(1n << 63n) || raw > (1n << 63n) - 1n) {
@@ -428,13 +392,11 @@ function int64Field(no, value) {
   }
   return concat([varint((BigInt(no) << 3n) | 0n), varint(BigInt.asUintN(64, raw))])
 }
-
 function doubleField(no, value) {
   const bytes = new Uint8Array(8)
   new DataView(bytes.buffer).setFloat64(0, Number(value), true)
   return concat([varint((BigInt(no) << 3n) | 1n), bytes])
 }
-
 function varint(value) {
   let n = BigInt(value)
   const bytes = []
@@ -445,7 +407,6 @@ function varint(value) {
   bytes.push(Number(n))
   return Uint8Array.from(bytes)
 }
-
 function readVarint(bytes, start) {
   let shift = 0n
   let value = 0n
@@ -459,7 +420,6 @@ function readVarint(bytes, start) {
   }
   throw new RedDBError('GRPC_PROTOCOL', 'truncated protobuf varint')
 }
-
 function concat(parts) {
   const total = parts.reduce((sum, part) => sum + part.length, 0)
   const out = new Uint8Array(total)
@@ -470,11 +430,9 @@ function concat(parts) {
   }
   return out
 }
-
 function text(bytes) {
   return new TextDecoder().decode(bytes)
 }
-
 function uuidBytes(value) {
   const hex = value.replace(/-/g, '')
   if (!/^[0-9a-f]{32}$/i.test(hex)) {
@@ -482,7 +440,6 @@ function uuidBytes(value) {
   }
   return Uint8Array.from(hex.match(/../g).map((pair) => Number.parseInt(pair, 16)))
 }
-
 function safeBigIntToJs(value) {
   if (
     value >= BigInt(Number.MIN_SAFE_INTEGER)

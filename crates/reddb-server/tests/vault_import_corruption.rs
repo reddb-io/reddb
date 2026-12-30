@@ -13,12 +13,11 @@ const CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191
 fn runtime(directory: &std::path::Path, name: &str) -> (RedDBRuntime, Arc<AuthStore>) {
     let options = RedDBOptions::persistent(directory.join(name))
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("persistent storage profile");
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
     let auth = Arc::new(
-        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE)
-            .expect("vault"),
+        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE).expect(""),
     );
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(Arc::clone(&auth));
@@ -38,35 +37,31 @@ fn framed_with_names(entity: &[u8], metadata: Option<&[u8]>, names: &[u8]) -> St
 }
 
 fn reject(runtime: &RedDBRuntime, record: String, collection: &str) {
-    assert!(
-        runtime
-            .import_vault_collection_records(
-                collection,
-                &[record],
-                runtime.db().store().format_version(),
-            )
-            .is_err(),
-        "malformed record must return an error for {collection}",
-    );
+    assert!(runtime
+        .import_vault_collection_records(
+            collection,
+            &[record],
+            runtime.db().store().format_version(),
+        )
+        .is_err());
     assert!(runtime.db().store().get_collection(collection).is_none());
 }
 
 #[test]
 fn native_vault_import_rejects_truncated_frames_and_every_entity_prefix() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (source, source_auth) = runtime(directory.path(), "source.rdb");
     source.exec("CREATE VAULT app");
     source.exec("VAULT PUT app.token = 'backup-value' TAGS ['backup-tag']");
-    let records = source.export_vault_collection_records("app").expect("dump");
-    let bytes = hex::decode(&records[0]).expect("record bytes");
+    let records = source.export_vault_collection_records("app").expect("");
+    let bytes = hex::decode(&records[0]).expect("");
     let frame = reddb_file::decode_native_entity_record_frame(&bytes)
-        .expect("frame")
-        .expect("native frame");
+        .expect("")
+        .expect("");
     let (destination, destination_auth) = runtime(directory.path(), "destination.rdb");
     destination_auth
         .vault_kv_try_import(source_auth.vault_kv_snapshot())
-        .expect("keys");
-
+        .expect("");
     for size in 0..bytes.len() {
         reject(&destination, hex::encode(&bytes[..size]), "truncated");
     }
@@ -102,7 +97,7 @@ fn native_vault_import_rejects_truncated_frames_and_every_entity_prefix() {
     assert_eq!(
         destination
             .import_vault_collection_records("app", &records, source.db().store().format_version())
-            .expect("valid native import"),
+            .expect(""),
         1,
     );
     let revealed = destination.exec("VAULT REVEAL app.token");
@@ -116,7 +111,7 @@ fn native_vault_import_rejects_truncated_frames_and_every_entity_prefix() {
 
 #[test]
 fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, _) = runtime(directory.path(), "corruption.rdb");
     reject(&runtime, framed(&[0x80, 0x00], None), "id_without_kind");
     reject(&runtime, framed(&[0xff; 10], None), "id_overflow");
@@ -146,16 +141,13 @@ fn native_vault_import_bounds_varints_lengths_counts_and_metadata_depth() {
     }
     nested_value.push(0);
     reject(&runtime, framed(&nested_value, None), "value_depth");
-
     runtime.exec("CREATE VAULT app");
     runtime.exec("VAULT PUT app.token = 'value'");
-    let record = runtime
-        .export_vault_collection_records("app")
-        .expect("dump");
-    let bytes = hex::decode(&record[0]).expect("bytes");
+    let record = runtime.export_vault_collection_records("app").expect("");
+    let bytes = hex::decode(&record[0]).expect("");
     let frame = reddb_file::decode_native_entity_record_frame(&bytes)
-        .expect("frame")
-        .expect("native frame");
+        .expect("")
+        .expect("");
     for tag in [4, 6, 7, 11] {
         let mut metadata = vec![1, 0, 0, 0, 1, 0, 0, 0, b'k', tag];
         metadata.extend_from_slice(&u32::MAX.to_le_bytes());

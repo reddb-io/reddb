@@ -69,13 +69,13 @@ fn numbers(records: &[reddb_server::storage::query::UnifiedRecord]) -> Vec<i64> 
         .iter()
         .map(|row| match row.get("v") {
             Some(Value::Integer(n) | Value::BigInt(n)) => *n,
-            other => panic!("no whole number: {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
 
 fn runtime(numbers: &[i64]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     change(&runtime, "CREATE TABLE n (id INT, big BIGINT, same BIGINT)");
     change(&runtime, "CREATE DOCUMENT docs");
     for (id, n) in numbers.iter().enumerate() {
@@ -114,7 +114,7 @@ fn check(numbers: &[i64], calculations: &[Calculation]) {
                 let result = runtime.exec_params(&sql, &[Value::Integer(wanted)]);
                 let mut found = self::numbers(&result.result.records);
                 found.sort_unstable();
-                assert_eq!(found, equal, "{sql} with {wanted}");
+                assert_eq!(found, equal);
                 if wanted == i64::MIN {
                     continue;
                 }
@@ -126,12 +126,12 @@ fn check(numbers: &[i64], calculations: &[Calculation]) {
                     format!("NOT ({expr} <> {wanted})"),
                 ] {
                     let (found, sql) = find(condition);
-                    assert_eq!(found, equal, "{sql}");
+                    assert_eq!(found, equal);
                 }
                 let (found, sql) = find(format!("{expr} > {wanted}"));
-                assert_eq!(found, ids(&|n| n > wanted), "{sql}");
+                assert_eq!(found, ids(&|n| n > wanted));
                 let (found, sql) = find(format!("{expr} <= {wanted}"));
-                assert_eq!(found, ids(&|n| n <= wanted), "{sql}");
+                assert_eq!(found, ids(&|n| n <= wanted));
             }
         }
     }
@@ -143,9 +143,9 @@ fn check(numbers: &[i64], calculations: &[Calculation]) {
             )
             .len()
         };
-        assert_eq!(count("big + 1 > same"), numbers.len(), "{from}");
-        assert_eq!(count("big + 1 = same + 1"), numbers.len(), "{from}");
-        assert_eq!(count("big - 1 = same"), 0, "{from}");
+        assert_eq!(count("big + 1 > same"), numbers.len());
+        assert_eq!(count("big + 1 = same + 1"), numbers.len());
+        assert_eq!(count("big - 1 = same"), 0);
     }
 }
 
@@ -168,7 +168,7 @@ fn delete_and_update_meet_only_the_right_row() {
             let sql = format!("UPDATE {from} SET same = {mark} WHERE big + 1 = {}", n + 1);
             change(&runtime, &sql);
             let sql = format!("SELECT id AS v FROM {from} WHERE same = {mark}");
-            assert_eq!(run(&runtime, &sql), [id as i64], "{sql}");
+            assert_eq!(run(&runtime, &sql), [id as i64]);
         }
         for (id, n) in NUMBERS.iter().enumerate() {
             let sql = format!("DELETE FROM {from} WHERE big - 1 = {}", n - 1);
@@ -176,7 +176,7 @@ fn delete_and_update_meet_only_the_right_row() {
             let mut left = run(&runtime, &format!("SELECT id AS v FROM {from}"));
             left.sort_unstable();
             let expected: Vec<i64> = (id as i64 + 1..NUMBERS.len() as i64).collect();
-            assert_eq!(left, expected, "after {sql}");
+            assert_eq!(left, expected);
         }
     }
 }
@@ -189,27 +189,27 @@ fn join_having_and_order_by_calculate_exactly() {
         let sql = format!("SELECT a.id AS v FROM {from} a JOIN n b ON a.big + 1 = b.big + 1");
         let mut found = run(&runtime, &sql);
         found.sort_unstable();
-        assert_eq!(found, all, "{sql}");
+        assert_eq!(found, all);
         let sql = format!(
             "SELECT a.id AS v FROM {from} a JOIN n b ON a.id = b.id WHERE a.big + 1 = {}",
             EDGE + 2
         );
-        assert_eq!(run(&runtime, &sql), [12], "{sql}");
+        assert_eq!(run(&runtime, &sql), [12]);
         let sql = format!("SELECT id AS v FROM {from} ORDER BY big + 1");
-        assert_eq!(run(&runtime, &sql), all, "{sql}");
+        assert_eq!(run(&runtime, &sql), all);
         let sql = format!("SELECT id AS v FROM {from} ORDER BY 0 - big LIMIT 3");
-        assert_eq!(run(&runtime, &sql), [14, 13, 12], "{sql}");
+        assert_eq!(run(&runtime, &sql), [14, 13, 12]);
         let sql = format!(
             "SELECT id AS v FROM {from} GROUP BY id HAVING MAX(big) + 1 = {}",
             EDGE + 2
         );
-        assert_eq!(run(&runtime, &sql), [12], "{sql}");
+        assert_eq!(run(&runtime, &sql), [12]);
     }
 }
 
 #[test]
 fn a_condition_that_overflows_is_refused_and_changes_nothing() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE n (id INT, big BIGINT, small BIGINT)",
         "INSERT INTO n (id, big, small) VALUES (1, 9223372036854775807, -9223372036854775807)",
@@ -231,16 +231,16 @@ fn a_condition_that_overflows_is_refused_and_changes_nothing() {
             let sql = format!("{statement} WHERE {condition}");
             let error = runtime.execute_query(&sql).err();
             let error = error.map(|error| error.to_string()).unwrap_or_default();
-            assert!(error.contains("overflow"), "{sql}: {error:?}");
+            assert!(error.contains("overflow"));
         }
         let left = run(&runtime, "SELECT id AS v FROM n ORDER BY id");
-        assert_eq!(left, [1, 2], "{condition}");
+        assert_eq!(left, [1, 2]);
     }
 }
 
 #[test]
 fn unsigned_numbers_are_compared_exactly_too() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE u (id INT, n UNSIGNED)",
         "INSERT INTO u (id, n) VALUES (1, 9007199254740992), (2, 9007199254740993)",
@@ -266,6 +266,6 @@ fn unsigned_numbers_are_compared_exactly_too() {
         ("n - 1 > 9007199254740992", 3),
     ] {
         let sql = format!("SELECT id AS v FROM u WHERE {condition}");
-        assert_eq!(run(&runtime, &sql), [expected], "{sql}");
+        assert_eq!(run(&runtime, &sql), [expected]);
     }
 }

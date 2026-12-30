@@ -1,17 +1,13 @@
 import { RedDBError } from './core/errors.js'
 import { classifyNdjsonFrame } from './core/ndjson.js'
-
 export { classifyNdjsonFrame }
-
 function cancelError(reason) {
   const suffix = typeof reason === 'string' && reason.length > 0 ? `: ${reason}` : ''
   return new RedDBError('STREAM_CANCELLED', `stream cancelled${suffix}`)
 }
-
 function toError(err) {
   return err instanceof Error ? err : new RedDBError('STREAM_ERROR', String(err))
 }
-
 function deferred() {
   let resolve
   let reject
@@ -21,14 +17,12 @@ function deferred() {
   })
   return { promise, resolve, reject }
 }
-
 function abortReason(signal) {
   const reason = signal?.reason
   if (typeof reason === 'string') return reason
   if (reason && typeof reason.message === 'string') return reason.message
   return 'aborted'
 }
-
 function attachEvents(target) {
   const listeners = new Map()
   target.on = (event, fn) => {
@@ -62,7 +56,6 @@ function attachEvents(target) {
     }
   }
 }
-
 export class RowReadable {
   constructor(sessionPromise, { signal } = {}) {
     this._sessionPromise = sessionPromise
@@ -77,7 +70,6 @@ export class RowReadable {
     this.cursor = null
     this.endInfo = null
     this._emit = attachEvents(this)
-
     this._stream = new ReadableStream({
       start: (controller) => {
         this._controller = controller
@@ -85,7 +77,6 @@ export class RowReadable {
       pull: (controller) => this._pull(controller),
       cancel: (reason) => this._forwardCancel(reason),
     })
-
     if (signal) {
       if (signal.aborted) {
         queueMicrotask(() => this.cancel(abortReason(signal)))
@@ -94,14 +85,12 @@ export class RowReadable {
       }
     }
   }
-
   async _resolveIter() {
     if (this._iter) return this._iter
     this._session = await this._sessionPromise
     this._iter = this._session[Symbol.asyncIterator]()
     return this._iter
   }
-
   async _pull(controller) {
     if (this._cancelled) return
     let iter
@@ -154,13 +143,11 @@ export class RowReadable {
       return
     }
   }
-
   _forwardCancel(reason) {
     return Promise.resolve(this._sessionPromise)
       .then((session) => (session && session.cancel ? session.cancel(reason) : undefined))
       .catch(() => {})
   }
-
   async *[Symbol.asyncIterator]() {
     const reader = this._stream.getReader()
     try {
@@ -173,7 +160,6 @@ export class RowReadable {
       reader.releaseLock()
     }
   }
-
   cancel(reason) {
     if (this._cancelled || this._ended) return this._cancelDone ?? Promise.resolve()
     this._cancelled = true
@@ -187,7 +173,6 @@ export class RowReadable {
     return this._cancelDone
   }
 }
-
 export class RowWritable {
   constructor(sessionPromise, { signal } = {}) {
     this._sessionPromise = sessionPromise
@@ -198,13 +183,11 @@ export class RowWritable {
     this._cancelDone = null
     this.endInfo = null
     this._emit = attachEvents(this)
-
     const completion = deferred()
     this._completionPromise = completion.promise
     this._resolveCompletion = completion.resolve
     this._rejectCompletion = completion.reject
     this._completionPromise.catch(() => {})
-
     this._stream = new WritableStream({
       write: async (row) => {
         const session = await this._resolveSession()
@@ -237,7 +220,6 @@ export class RowWritable {
         if (!this._cancelled) this._emit('error', e)
       },
     )
-
     if (signal) {
       if (signal.aborted) {
         queueMicrotask(() => this.cancel(abortReason(signal)))
@@ -246,30 +228,25 @@ export class RowWritable {
       }
     }
   }
-
   async _resolveSession() {
     if (!this._sessionResolved) {
       this._sessionResolved = await this._sessionPromise
     }
     return this._sessionResolved
   }
-
   write(row) {
     const p = this._writer.write(row)
     p.catch(() => {})
     return p
   }
-
   end() {
     const p = this._writer.close()
     p.catch(() => {})
     return p
   }
-
   completion() {
     return this._completionPromise
   }
-
   cancel(reason) {
     if (this._cancelled || this._finished) return this._cancelDone ?? Promise.resolve()
     this._cancelled = true
@@ -280,7 +257,6 @@ export class RowWritable {
     return this._cancelDone
   }
 }
-
 export function createSelectStream(client, sql, opts = {}) {
   if (typeof client.streamSelect !== 'function') {
     throw new RedDBError(
@@ -296,7 +272,6 @@ export function createSelectStream(client, sql, opts = {}) {
   )
   return new RowReadable(sessionPromise, { signal: opts.signal })
 }
-
 export function createInputStream(client, target, opts = {}) {
   if (typeof client.streamInput !== 'function') {
     throw new RedDBError(

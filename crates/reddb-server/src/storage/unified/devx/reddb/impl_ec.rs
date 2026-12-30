@@ -15,7 +15,6 @@ impl RedDB {
             })
             .transpose()
     }
-
     pub fn ec_add(
         &self,
         collection: &str,
@@ -25,7 +24,6 @@ impl RedDB {
     ) -> Result<EntityId, Box<dyn std::error::Error>> {
         self.ec_mutate(collection, field, target_id, value, EcOperation::Add)
     }
-
     pub fn ec_sub(
         &self,
         collection: &str,
@@ -35,7 +33,6 @@ impl RedDB {
     ) -> Result<EntityId, Box<dyn std::error::Error>> {
         self.ec_mutate(collection, field, target_id, value, EcOperation::Sub)
     }
-
     pub fn ec_set(
         &self,
         collection: &str,
@@ -45,7 +42,6 @@ impl RedDB {
     ) -> Result<EntityId, Box<dyn std::error::Error>> {
         self.ec_mutate(collection, field, target_id, value, EcOperation::Set)
     }
-
     fn ec_mutate(
         &self,
         collection: &str,
@@ -67,7 +63,6 @@ impl RedDB {
         let config = self.ec_config_or_default(collection, field);
         let tx_collection = config.tx_collection_name();
         consolidation::counter_row(&self.store, &config, target_id.raw())?;
-
         let id = transactions::create_transaction(
             &self.store,
             &tx_collection,
@@ -77,7 +72,6 @@ impl RedDB {
             operation,
             None,
         )?;
-
         if config.mode == EcMode::Sync {
             let result = consolidation::consolidate(&self.store, &config, Some(target_id.raw()))?;
             if let Some(error) = result.error {
@@ -87,10 +81,8 @@ impl RedDB {
                 .into());
             }
         }
-
         Ok(id)
     }
-
     pub fn ec_consolidate(
         &self,
         collection: &str,
@@ -104,7 +96,6 @@ impl RedDB {
         consolidation::consolidate(&self.store, &config, target_id)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
     }
-
     pub fn ec_consolidate_all(&self) -> Result<u64, Box<dyn std::error::Error>> {
         if let Some(runtime) = self.counter_runtime()? {
             return Ok(runtime.ec_consolidate_all()?);
@@ -114,7 +105,6 @@ impl RedDB {
             |config| consolidation::consolidate(&self.store, config, None),
         )?)
     }
-
     pub fn ec_status(&self, collection: &str, field: &str, target_id: u64) -> EcStatus {
         if let Some(runtime) = self.runtime.get().and_then(|owner| owner.upgrade()) {
             return runtime.ec_status(collection, field, target_id);
@@ -122,7 +112,6 @@ impl RedDB {
         let config = self.ec_config_or_default(collection, field);
         consolidation::get_ec_status(&self.store, &config, target_id)
     }
-
     pub fn ec_register(&self, config: EcFieldConfig) {
         if let Some(owner) = self.runtime.get() {
             if let Some(runtime) = owner.upgrade() {
@@ -132,7 +121,6 @@ impl RedDB {
             self.ec_registry.register(config);
         }
     }
-
     fn ec_config_or_default(&self, collection: &str, field: &str) -> EcFieldConfig {
         self.ec_registry
             .get(collection, field)

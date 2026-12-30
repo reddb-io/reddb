@@ -36,7 +36,6 @@ impl ReddbKvSlot {
             current_value: None,
         })
     }
-
     fn upgrade_engine(&self) -> Result<Arc<OpenEngine>, (ReddbStatus, String)> {
         let engine = self.engine.upgrade().ok_or_else(|| {
             (
@@ -52,7 +51,6 @@ impl ReddbKvSlot {
         }
         Ok(engine)
     }
-
     fn refresh_token_if_needed(
         &mut self,
         engine: &OpenEngine,
@@ -74,14 +72,12 @@ impl ReddbKvSlot {
         }
         Ok(())
     }
-
     fn get(&mut self, key: &str) -> Result<c_int, (ReddbStatus, String)> {
         self.current_value = None;
         let engine = self.upgrade_engine()?;
         self.refresh_token_if_needed(&engine)?;
         let token = self.token.as_ref().map(Arc::clone);
         let collection = self.collection.as_str();
-
         let run_inline = || -> Result<Option<Value>, (ReddbStatus, String)> {
             let exec = || {
                 engine
@@ -95,7 +91,6 @@ impl ReddbKvSlot {
                 exec()
             }
         };
-
         #[cfg(not(target_family = "wasm"))]
         let found =
             if !crate::stack::has_sufficient_stack(crate::stack::MIN_QUERY_INLINE_STACK_BYTES) {
@@ -126,10 +121,8 @@ impl ReddbKvSlot {
             } else {
                 run_inline()?
             };
-
         #[cfg(target_family = "wasm")]
         let found = run_inline()?;
-
         match found {
             Some(val) => {
                 self.current_value = Some(val);
@@ -138,7 +131,6 @@ impl ReddbKvSlot {
             None => Ok(REDDB_DONE),
         }
     }
-
     fn put(
         &mut self,
         key: &str,
@@ -150,7 +142,6 @@ impl ReddbKvSlot {
         self.refresh_token_if_needed(&engine)?;
         let token = self.token.as_ref().map(Arc::clone);
         let collection = self.collection.as_str();
-
         let run_inline = |val: Value| -> Result<bool, (ReddbStatus, String)> {
             let exec = || {
                 engine
@@ -164,7 +155,6 @@ impl ReddbKvSlot {
                 exec()
             }
         };
-
         #[cfg(not(target_family = "wasm"))]
         {
             if !crate::stack::has_sufficient_stack(crate::stack::MIN_QUERY_INLINE_STACK_BYTES) {
@@ -199,26 +189,22 @@ impl ReddbKvSlot {
                 run_inline(value)?;
             }
         }
-
         #[cfg(target_family = "wasm")]
         {
             run_inline(value)?;
         }
-
         engine.mark_dirty();
         if !self.has_manager {
             self.token = None;
         }
         Ok(())
     }
-
     fn delete(&mut self, key: &str) -> Result<bool, (ReddbStatus, String)> {
         self.current_value = None;
         let engine = self.upgrade_engine()?;
         self.refresh_token_if_needed(&engine)?;
         let token = self.token.as_ref().map(Arc::clone);
         let collection = self.collection.as_str();
-
         let run_inline = || -> Result<bool, (ReddbStatus, String)> {
             let exec = || {
                 engine
@@ -232,7 +218,6 @@ impl ReddbKvSlot {
                 exec()
             }
         };
-
         #[cfg(not(target_family = "wasm"))]
         let deleted =
             if !crate::stack::has_sufficient_stack(crate::stack::MIN_QUERY_INLINE_STACK_BYTES) {
@@ -263,10 +248,8 @@ impl ReddbKvSlot {
             } else {
                 run_inline()?
             };
-
         #[cfg(target_family = "wasm")]
         let deleted = run_inline()?;
-
         if deleted {
             engine.mark_dirty();
         }

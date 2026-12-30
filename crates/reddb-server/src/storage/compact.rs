@@ -1,9 +1,17 @@
+use crate::physical::PhysicalMetadataFile;
 use crate::storage::engine::{Page, PageType, Pager, PagerConfig, HEADER_SIZE, PAGE_SIZE};
+use crate::storage::unified::{UnifiedStore, UnifiedStoreConfig};
+use crate::storage::{EntityData, EntityId};
+use reddb_engine::storage::btree::BTreeError;
+use reddb_engine::storage::page::PageError;
+use reddb_engine::storage::pager::PagerError;
+use reddb_engine::storage::resident_store::ResidentStore;
 use reddb_engine::storage::{
     btree::BTree,
     pager_io::{DWB_ZONE_PAGES, DWB_ZONE_START_PAGE, FIRST_ALLOCATABLE_PAGE},
 };
 use reddb_file as f;
+use std::collections::HashMap;
 use std::{
     collections::BTreeMap,
     fs::{File, OpenOptions},
@@ -185,7 +193,7 @@ fn recover_paged_wal_inner(
     copy_sidecars(&source, &staged_source, true)?;
     copy_physical_metadata_files(&source, &staged_source)?;
     let preserved_audit = detach_recovery_audit_logs(&staged_source, &stage)?;
-    let config = crate::storage::unified::UnifiedStoreConfig {
+    let config = UnifiedStoreConfig {
         resident_memory_bytes_max: guard
             .header
             .requires_disk_residency()
@@ -227,7 +235,7 @@ fn recover_paged_wal_inner(
     let probabilistic_deltas;
     let mut has_vector_cache = false;
     {
-        let store = crate::storage::unified::UnifiedStore::open_with_config_for_recovery(
+        let store = UnifiedStore::open_with_config_for_recovery(
             &staged_source,
             config,
             Some(&catalog_plan),
@@ -255,9 +263,7 @@ fn recover_paged_wal_inner(
                     high = high.max(entity.max_transaction_id());
                     let raw = entity.id.raw();
                     max_entity = max_entity.max(raw);
-                    max_cluster_seq = max_cluster_seq.max(
-                        raw & reddb_engine::storage::resident_store::ResidentStore::CLUSTER_SEQ_MASK,
-                    );
+                    max_cluster_seq = max_cluster_seq.max(raw & ResidentStore::CLUSTER_SEQ_MASK);
                     max_sequence = max_sequence.max(entity.sequence_id);
                     if let crate::storage::EntityKind::TableRow { row_id, .. } = &entity.kind {
                         max_row = max_row.max(*row_id);
@@ -278,7 +284,7 @@ fn recover_paged_wal_inner(
                     .ok_or("recovered sequence IDs are exhausted")?;
                 manager.restore_identity_counters(entity_next, row_next);
                 manager.restore_sequence_id_next(sequence_next);
-                store.register_entity_id(crate::storage::EntityId::new(max_entity));
+                store.register_entity_id(EntityId::new(max_entity));
                 store.observe_cluster_entity_seq(max_cluster_seq.saturating_add(1));
             }
             ensure(
@@ -292,18 +298,14 @@ fn recover_paged_wal_inner(
             .ok()
             .flatten()
             .and_then(|value| match value {
-                reddb_types::Value::Text(document) => {
-                    crate::physical::PhysicalMetadataFile::from_document_json(
-                        &document,
-                        "invalid internal physical metadata record",
-                    )
-                    .ok()
-                }
+                reddb_types::Value::Text(document) => PhysicalMetadataFile::from_document_json(
+                    &document,
+                    "invalid internal physical metadata record",
+                )
+                .ok(),
                 _ => None,
             })
-            .or_else(|| {
-                crate::physical::PhysicalMetadataFile::load_for_data_path(&staged_source).ok()
-            })
+            .or_else(|| PhysicalMetadataFile::load_for_data_path(&staged_source).ok())
             .map(|meta| meta.collection_contracts)
             .unwrap_or_default();
         for (collection, records) in store.replayed_turbo_inserts.lock().iter() {
@@ -318,13 +320,9 @@ fn recover_paged_wal_inner(
             )?;
             for (id, vector) in records {
                 let entity = store
-                    .try_get(
-                        collection,
-                        crate::storage::EntityId::new(*id),
-                        32 * 1024 * 1024,
-                    )?
+                    .try_get(collection, EntityId::new(*id), 32 * 1024 * 1024)?
                     .ok_or("WAL vector has no recovered entity")?;
-                let crate::storage::EntityData::Vector(data) = entity.data else {
+                let EntityData::Vector(data) = entity.data else {
                     return Err("WAL vector points to a non-vector entity".into());
                 };
                 ensure(
@@ -412,7 +410,7 @@ fn verify_wal_recovery_records(wal: &Path) -> Result<bool> {
 fn verify_turbo_snapshots(
     path: &Path,
     contracts: &[crate::physical::CollectionContract],
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
 ) -> Result<bool> {
     let snapshots = f::support_dir_for(path).join("snapshots");
     if !snapshots.exists() {
@@ -459,9 +457,9 @@ fn verify_turbo_snapshots(
         )?;
         for (id, vector) in payload.vectors {
             let entity = store
-                .try_get(name, crate::storage::EntityId::new(id), 32 * 1024 * 1024)?
+                .try_get(name, EntityId::new(id), 32 * 1024 * 1024)?
                 .ok_or("snapshot vector has no recovered entity")?;
-            let crate::storage::EntityData::Vector(data) = entity.data else {
+            let EntityData::Vector(data) = entity.data else {
                 return Err("snapshot points to a non-vector entity".into());
             };
             ensure(
@@ -529,7 +527,7 @@ fn wal_has_records(path: &Path) -> Result<bool> {
 
 fn replay_engine_wal_on_copy(pager: &Pager, path: &Path) -> Result<u64> {
     use crate::storage::wal::{WalReader, WalRecord};
-    let mut transactions = std::collections::HashMap::new();
+    let mut transactions = HashMap::new();
     let mut last_lsn = 0;
     let mut highest_tx = 0u64;
     let header = pager.header()?;
@@ -559,7 +557,7 @@ fn replay_engine_wal_on_copy(pager: &Pager, path: &Path) -> Result<u64> {
         target_seen,
         "engine WAL does not contain the interrupted checkpoint target",
     )?;
-    let mut latest = std::collections::HashMap::new();
+    let mut latest = HashMap::new();
     for item in WalReader::open(path)?.iter() {
         let (lsn, record) = item?;
         if let WalRecord::PageWrite { tx_id, page_id, .. } = record {
@@ -849,11 +847,9 @@ fn compact_paged_inner(
                             let tree = source.tree(index.root_page)?;
                             let skipped = tree.visit_recoverable_leaves(
                                 |id| {
-                                    source.claim(id).map_err(|error| {
-                                        reddb_engine::storage::btree::BTreeError::Corrupted(
-                                            error.to_string(),
-                                        )
-                                    })
+                                    source
+                                        .claim(id)
+                                        .map_err(|error| BTreeError::Corrupted(error.to_string()))
                                 },
                                 |_, _| Ok(()),
                             )?;
@@ -865,10 +861,8 @@ fn compact_paged_inner(
                         Err(error) => {
                             ensure(
                                 matches!(
-                                    error.downcast_ref::<reddb_engine::storage::page::PageError>(),
-                                    Some(
-                                        reddb_engine::storage::page::PageError::ChecksumMismatch { .. }
-                                    )
+                                    error.downcast_ref::<PageError>(),
+                                    Some(PageError::ChecksumMismatch { .. })
                                 ),
                                 "index root failure is not a checksum mismatch",
                             )?;
@@ -921,14 +915,12 @@ fn compact_paged_inner(
     target.sync()?;
     for _ in 0..2 {
         target.commit_superblock(|slot| {
-            let mut header = f::decode_published_database_header(slot).map_err(|error| {
-                reddb_engine::storage::pager::PagerError::InvalidDatabase(error.to_string())
-            })?;
+            let mut header = f::decode_published_database_header(slot)
+                .map_err(|error| PagerError::InvalidDatabase(error.to_string()))?;
             header.schema_version = source.header.schema_version;
             header.checkpoint_lsn = source.header.checkpoint_lsn;
-            f::encode_database_header(slot, &header).map_err(|error| {
-                reddb_engine::storage::pager::PagerError::InvalidDatabase(error.to_string())
-            })
+            f::encode_database_header(slot, &header)
+                .map_err(|error| PagerError::InvalidDatabase(error.to_string()))
         })?;
     }
     if lost_collections.is_some() || source.header.is_recovery_read_only() {
@@ -1104,9 +1096,9 @@ fn rewrite_recoverable_tree(
     let mut size = 0usize;
     let skipped = original.visit_recoverable_leaves(
         |id| {
-            source.claim(id).map_err(|error| {
-                reddb_engine::storage::btree::BTreeError::Corrupted(error.to_string())
-            })
+            source
+                .claim(id)
+                .map_err(|error| BTreeError::Corrupted(error.to_string()))
         },
         |key, value| {
             hash_record(&mut hash, &key, &value);

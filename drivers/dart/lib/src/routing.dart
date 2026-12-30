@@ -5,19 +5,15 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'conn.dart';
 import 'errors.dart';
-
 enum ReadConsistency { strong, local, boundedStaleness }
-
 class ReadOptions {
   const ReadOptions(this.consistency, {this.maxLag = Duration.zero});
   final ReadConsistency consistency;
   final Duration maxLag;
 }
-
 abstract interface class TopologySource {
   Future<Map<String, dynamic>?> topology(String protocol);
 }
-
 const topologyKind = 0x32;
 const topologyFeature = 2;
 Map<String, dynamic>? decodeTopology(Uint8List bytes) {
@@ -35,7 +31,6 @@ Map<String, dynamic>? decodeTopology(Uint8List bytes) {
     offset += size;
     return Uint8List.sublistView(bytes, start, offset);
   }
-
   int u32() => ByteData.sublistView(take(4)).getUint32(0, Endian.little);
   String u64() {
     final value = take(8);
@@ -45,7 +40,6 @@ Map<String, dynamic>? decodeTopology(Uint8List bytes) {
     }
     return integer.toString();
   }
-
   String text() {
     final size = u32();
     if (size > 4096) throw ProtocolError('topology string too long');
@@ -55,7 +49,6 @@ Map<String, dynamic>? decodeTopology(Uint8List bytes) {
       throw ProtocolError('invalid topology UTF-8');
     }
   }
-
   final epoch = u64();
   final primary = {'addr': text(), 'region': text()};
   final count = u32();
@@ -83,7 +76,6 @@ Map<String, dynamic>? decodeTopology(Uint8List bytes) {
     'replicas': replicas
   };
 }
-
 String? topologyAddress(Object? address, String protocol) {
   if (address is! String || address.isEmpty || address.length > 4096) {
     return null;
@@ -103,7 +95,6 @@ String? topologyAddress(Object? address, String protocol) {
     return null;
   }
 }
-
 (String, bool) sqlRoutingPolicy(String sql) {
   final tokens = _tokens(sql);
   if (tokens == null || tokens.isEmpty || tokens.contains(';')) {
@@ -142,7 +133,6 @@ String? topologyAddress(Object? address, String protocol) {
   }
   return ('primary', read);
 }
-
 List<String>? _tokens(String sql) {
   if (sql.length > 1048576) return null;
   final tokens = <String>[];
@@ -207,7 +197,6 @@ List<String>? _tokens(String sql) {
   if (tokens.isNotEmpty && tokens.last == ';') tokens.removeLast();
   return tokens;
 }
-
 class RoutedConn implements Conn {
   RoutedConn(
       this.seed, Conn initial, this.protocol, this.forcePrimary, this.dial)
@@ -225,7 +214,6 @@ class RoutedConn implements Conn {
   final Stopwatch clock = Stopwatch()..start();
   int refreshAt = 0;
   Future<void> _tail = Future.value();
-
   Future<T> _locked<T>(Future<T> Function() operation) async {
     final previous = _tail;
     final done = Completer<void>();
@@ -237,7 +225,6 @@ class RoutedConn implements Conn {
       done.complete();
     }
   }
-
   Future<Conn> _dialBounded(String address) async {
     var abandoned = false;
     final pending = dial(address).then((client) async {
@@ -255,7 +242,6 @@ class RoutedConn implements Conn {
       rethrow;
     }
   }
-
   Future<Conn> _endpoint(String address) async {
     if (clients.containsKey(address)) return clients[address]!;
     final client = await _dialBounded(address);
@@ -271,7 +257,6 @@ class RoutedConn implements Conn {
     }
     return clients[address] = client;
   }
-
   Future<void> refresh() async {
     if (pinned != null || closed) return;
     refreshAt = clock.elapsedMilliseconds + 30000;
@@ -330,7 +315,6 @@ class RoutedConn implements Conn {
       }
     }
   }
-
   bool _network(Object error) =>
       error is IOException ||
       error is TimeoutException ||

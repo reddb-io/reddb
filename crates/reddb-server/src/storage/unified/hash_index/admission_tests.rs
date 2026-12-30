@@ -30,16 +30,10 @@ struct ReplacingAdmission {
 impl HashCandidateAdmission for ReplacingAdmission {
     fn sample(&self) -> Result<(), HashIndexError> {
         let manager = self.manager.upgrade().unwrap();
-        let guard = manager
-            .indices
-            .try_write()
-            .expect("sampling must run outside the index lock");
+        let guard = manager.indices.try_write().expect("");
         drop(guard);
         let handle = manager.get_index_handle("table", "index").unwrap();
-        assert!(
-            handle.shard_for(b"key").try_write().is_some(),
-            "sampling must release the posting shard before replacing the index"
-        );
+        assert!(handle.shard_for(b"key").try_write().is_some());
         assert_eq!(self.samples.fetch_add(1, Ordering::SeqCst), 0);
         let prepared = HashIndexManager::new();
         match self.replacement {
@@ -62,14 +56,10 @@ impl HashCandidateAdmission for ReplacingAdmission {
         manager.replace_collection_from("table", prepared);
         Ok(())
     }
-
     fn reserve(&self, bytes: usize) -> Result<Box<dyn Send + Sync>, HashIndexError> {
         let manager = self.manager.upgrade().unwrap();
         let handle = manager.get_index_handle("table", "index").unwrap();
-        assert!(
-            handle.shard_for(b"key").try_write().is_none(),
-            "posting lengths must stay frozen through admission"
-        );
+        assert!(handle.shard_for(b"key").try_write().is_none());
         assert_eq!(bytes, 2 * std::mem::size_of::<EntityId>());
         self.reservations.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(()))

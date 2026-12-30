@@ -54,7 +54,6 @@ fn run_cases(measure: Measure) {
         .collect::<Vec<_>>()
         .join(", ");
     let batch = format!("INSERT INTO products (id, title, price) VALUES {rows}");
-
     for (name, sql) in [
         ("literal", "SELECT 1"),
         ("lookup", "SELECT name FROM users WHERE id = $1"),
@@ -91,7 +90,6 @@ fn run_cases(measure: Measure) {
             };
             assert!(valid, "unexpected query shape for {name}");
         }
-
         measure(name, sql, "detect_mode", &mut |s| {
             black_box(detect_mode(s));
         });

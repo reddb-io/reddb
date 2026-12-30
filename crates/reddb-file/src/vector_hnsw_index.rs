@@ -50,10 +50,8 @@ impl std::error::Error for HnswIndexFrameError {}
 
 pub fn encode_hnsw_index_frame(frame: &HnswIndexFrame) -> Vec<u8> {
     let mut bytes = Vec::new();
-
     bytes.extend_from_slice(&HNSW_INDEX_MAGIC);
     bytes.extend_from_slice(&HNSW_INDEX_VERSION_V1.to_le_bytes());
-
     bytes.extend_from_slice(&frame.dimension.to_le_bytes());
     bytes.extend_from_slice(&frame.m.to_le_bytes());
     bytes.extend_from_slice(&frame.m_max0.to_le_bytes());
@@ -61,7 +59,6 @@ pub fn encode_hnsw_index_frame(frame: &HnswIndexFrame) -> Vec<u8> {
     bytes.extend_from_slice(&frame.ef_search.to_le_bytes());
     bytes.extend_from_slice(&frame.ml.to_le_bytes());
     bytes.push(frame.metric);
-
     bytes.extend_from_slice(&frame.max_layer.to_le_bytes());
     bytes.extend_from_slice(
         &frame
@@ -69,17 +66,13 @@ pub fn encode_hnsw_index_frame(frame: &HnswIndexFrame) -> Vec<u8> {
             .unwrap_or(HNSW_INDEX_NO_ENTRY_POINT)
             .to_le_bytes(),
     );
-
     bytes.extend_from_slice(&(frame.nodes.len() as u64).to_le_bytes());
-
     for node in &frame.nodes {
         bytes.extend_from_slice(&node.id.to_le_bytes());
         bytes.extend_from_slice(&node.max_layer.to_le_bytes());
-
         for &val in &node.vector {
             bytes.extend_from_slice(&val.to_le_bytes());
         }
-
         for conns in &node.connections {
             bytes.extend_from_slice(&(conns.len() as u32).to_le_bytes());
             for &conn in conns {
@@ -87,7 +80,6 @@ pub fn encode_hnsw_index_frame(frame: &HnswIndexFrame) -> Vec<u8> {
             }
         }
     }
-
     bytes
 }
 
@@ -102,7 +94,6 @@ pub fn decode_hnsw_index_frame(bytes: &[u8]) -> Result<HnswIndexFrame, HnswIndex
     if version != HNSW_INDEX_VERSION_V1 {
         return Err(HnswIndexFrameError::UnsupportedVersion(version));
     }
-
     let mut pos = 8;
     let dimension = read_u32(bytes, &mut pos, "dimension")?;
     let m = read_u32(bytes, &mut pos, "m")?;
@@ -111,7 +102,6 @@ pub fn decode_hnsw_index_frame(bytes: &[u8]) -> Result<HnswIndexFrame, HnswIndex
     let ef_search = read_u32(bytes, &mut pos, "ef_search")?;
     let ml = read_f64(bytes, &mut pos, "ml")?;
     let metric = read_u8(bytes, &mut pos, "metric")?;
-
     let max_layer = read_u32(bytes, &mut pos, "max_layer")?;
     let ep_value = read_u64(bytes, &mut pos, "entry_point")?;
     let entry_point = if ep_value == HNSW_INDEX_NO_ENTRY_POINT {
@@ -119,7 +109,6 @@ pub fn decode_hnsw_index_frame(bytes: &[u8]) -> Result<HnswIndexFrame, HnswIndex
     } else {
         Some(ep_value)
     };
-
     let node_count = read_u64(bytes, &mut pos, "node_count")?;
     let dim = usize::try_from(dimension).map_err(|_| HnswIndexFrameError::Truncated {
         offset: pos,
@@ -129,12 +118,10 @@ pub fn decode_hnsw_index_frame(bytes: &[u8]) -> Result<HnswIndexFrame, HnswIndex
     for _ in 0..node_count {
         let id = read_u64(bytes, &mut pos, "node id")?;
         let node_max_layer = read_u32(bytes, &mut pos, "node max_layer")?;
-
         let mut vector = Vec::new();
         for _ in 0..dim {
             vector.push(read_f32(bytes, &mut pos, "node vector")?);
         }
-
         let layer_count = node_max_layer
             .checked_add(1)
             .ok_or(HnswIndexFrameError::Truncated {
@@ -150,7 +137,6 @@ pub fn decode_hnsw_index_frame(bytes: &[u8]) -> Result<HnswIndexFrame, HnswIndex
             }
             connections.push(conn_list);
         }
-
         nodes.push(HnswNodeFrame {
             id,
             max_layer: node_max_layer,
@@ -158,7 +144,6 @@ pub fn decode_hnsw_index_frame(bytes: &[u8]) -> Result<HnswIndexFrame, HnswIndex
             connections,
         });
     }
-
     Ok(HnswIndexFrame {
         dimension,
         m,
@@ -268,7 +253,6 @@ fn read_f64(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn sample_frame() -> HnswIndexFrame {
         HnswIndexFrame {
             dimension: 3,
@@ -296,7 +280,6 @@ mod tests {
             ],
         }
     }
-
     #[test]
     fn hnsw_index_frame_round_trips() {
         let frame = sample_frame();
@@ -305,7 +288,6 @@ mod tests {
         assert_eq!(decoded, frame);
         assert_eq!(encode_hnsw_index_frame(&decoded), encoded);
     }
-
     #[test]
     fn hnsw_index_frame_pins_byte_layout() {
         let frame = sample_frame();
@@ -316,7 +298,6 @@ mod tests {
         let metric_off = 8 + 4 * 5 + 8;
         assert_eq!(encoded[metric_off], 1);
     }
-
     #[test]
     fn hnsw_index_frame_encodes_missing_entry_point_as_sentinel() {
         let mut frame = sample_frame();
@@ -331,7 +312,6 @@ mod tests {
         let decoded = decode_hnsw_index_frame(&encoded).unwrap();
         assert_eq!(decoded.entry_point, None);
     }
-
     #[test]
     fn hnsw_index_frame_rejects_bad_input() {
         assert_eq!(
@@ -356,7 +336,6 @@ mod tests {
             Err(HnswIndexFrameError::Truncated { .. })
         ));
     }
-
     #[test]
     fn hnsw_index_frame_does_not_preallocate_untrusted_counts() {
         let mut frame = sample_frame();
@@ -364,7 +343,6 @@ mod tests {
         let mut encoded = encode_hnsw_index_frame(&frame);
         let node_count_off = HNSW_INDEX_HEADER_LEN - 8;
         encoded[node_count_off..node_count_off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
-
         assert!(matches!(
             decode_hnsw_index_frame(&encoded),
             Err(HnswIndexFrameError::Truncated { .. })

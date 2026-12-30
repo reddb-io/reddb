@@ -9,13 +9,10 @@ impl GraphStore {
     pub fn new() -> Self {
         Self::with_registry(Arc::new(LabelRegistry::with_legacy_seed()))
     }
-
     pub fn with_registry(registry: Arc<LabelRegistry>) -> Self {
         const SHARD_COUNT: usize = 16;
-
         let initial_node_page = Page::new(PageType::GraphNode, 0);
         let initial_edge_page = Page::new(PageType::GraphEdge, 0);
-
         Self {
             node_index: ShardedIndex::new(SHARD_COUNT),
             edge_index: EdgeIndex::new(SHARD_COUNT),
@@ -30,26 +27,22 @@ impl GraphStore {
             edge_count: AtomicU64::new(0),
         }
     }
-
     pub fn intern_node_label(&self, label: &str) -> Result<LabelId, GraphStoreError> {
         self.registry
             .intern(Namespace::Node, label)
             .map_err(|e| GraphStoreError::InvalidData(e.to_string()))
     }
-
     pub fn intern_edge_label(&self, label: &str) -> Result<LabelId, GraphStoreError> {
         self.registry
             .intern(Namespace::Edge, label)
             .map_err(|e| GraphStoreError::InvalidData(e.to_string()))
     }
-
     pub fn publish_indexes(&self, registry: &IndexRegistry, collection: &str) {
         registry.register(
             IndexScope::graph(collection),
             Arc::clone(&self.node_secondary) as Arc<dyn crate::storage::index::IndexBase>,
         );
     }
-
     pub fn add_node_with_label(
         &self,
         id: &str,
@@ -79,7 +72,6 @@ impl GraphStore {
         self.node_count.fetch_add(1, Ordering::Relaxed);
         Ok(location)
     }
-
     pub fn add_edge_with_label(
         &self,
         source_id: &str,
@@ -109,7 +101,6 @@ impl GraphStore {
         self.edge_count.fetch_add(1, Ordering::Relaxed);
         Ok(location)
     }
-
     fn write_node_record(
         &self,
         id: &str,
@@ -142,7 +133,6 @@ impl GraphStore {
             }
         }
     }
-
     fn write_edge_record(
         &self,
         source_id: &str,
@@ -178,7 +168,6 @@ impl GraphStore {
             }
         }
     }
-
     pub fn add_node_linked(
         &self,
         id: &str,
@@ -204,24 +193,19 @@ impl GraphStore {
             table_ref: Some(TableRef::new(table_id, row_id)),
             vector_ref: None,
         };
-
         let location = self.write_node_record(id, &node)?;
         self.node_index.insert(id.to_string(), location);
         self.node_secondary.insert(id, label_id, label);
         self.node_count.fetch_add(1, Ordering::Relaxed);
         Ok(location)
     }
-
     pub fn get_node_table_ref(&self, node_id: &str) -> Option<TableRef> {
         self.get_node(node_id).and_then(|n| n.table_ref)
     }
-
     pub fn get_node(&self, id: &str) -> Option<StoredNode> {
         let location = self.node_index.get(id)?;
-
         let pages = self.node_pages.read().ok()?;
         let page = pages.get(location.page_id as usize)?;
-
         let (_, value) = page.read_cell(location.slot as usize).ok()?;
         StoredNode::decode_with_registry(
             &value,
@@ -254,7 +238,6 @@ impl GraphStore {
     pub fn edge_count(&self) -> u64 {
         self.edge_count.load(Ordering::Relaxed)
     }
-
     pub fn iter_nodes(&self) -> NodeIterator<'_> {
         NodeIterator {
             store: self,
@@ -262,10 +245,8 @@ impl GraphStore {
             cell_idx: 0,
         }
     }
-
     pub fn iter_all_edges(&self) -> Vec<StoredEdge> {
         let mut edges = Vec::new();
-
         for node in self.iter_nodes() {
             for (edge_label, target_id, weight) in self.outgoing_edges(&node.id) {
                 let label_id = self
@@ -283,10 +264,8 @@ impl GraphStore {
                 });
             }
         }
-
         edges
     }
-
     pub fn nodes_of_label(&self, label_id: LabelId) -> Vec<StoredNode> {
         self.node_secondary
             .nodes_by_type(label_id)
@@ -294,7 +273,6 @@ impl GraphStore {
             .filter_map(|id| self.get_node(&id))
             .collect()
     }
-
     pub fn nodes_by_label(&self, label: &str) -> Vec<StoredNode> {
         self.node_secondary
             .nodes_by_label(label)
@@ -302,22 +280,18 @@ impl GraphStore {
             .filter_map(|id| self.get_node(&id))
             .collect()
     }
-
     pub fn nodes_with_category(&self, category: &str) -> Vec<StoredNode> {
         let Some(label_id) = self.registry.lookup(Namespace::Node, category) else {
             return Vec::new();
         };
         self.nodes_of_label(label_id)
     }
-
     pub fn may_contain_label(&self, label: &str) -> bool {
         self.node_secondary.may_contain_label(label)
     }
-
     pub fn node_secondary_index(&self) -> &NodeSecondaryIndex {
         &self.node_secondary
     }
-
     pub fn stats(&self) -> GraphStats {
         let mut stats = GraphStats {
             node_count: self.node_count.load(Ordering::Relaxed),
@@ -331,10 +305,8 @@ impl GraphStore {
                 stats.nodes_by_label.insert(label, count);
             }
         }
-
         stats
     }
-
     pub fn serialize(&self) -> Vec<u8> {
         let registry_bytes = self.registry.encode().unwrap_or_default();
         let node_pages = self
@@ -347,7 +319,6 @@ impl GraphStore {
             .read()
             .map(|pages| pages.iter().map(|page| page.as_bytes().to_vec()).collect())
             .unwrap_or_default();
-
         reddb_file::encode_graph_store_frame(&reddb_file::GraphStoreFrame {
             version: reddb_file::GRAPH_STORE_VERSION_V2,
             node_count: self.node_count.load(Ordering::Relaxed),
@@ -358,7 +329,6 @@ impl GraphStore {
         })
         .expect("in-memory graph store should encode")
     }
-
     pub fn deserialize(data: &[u8]) -> Result<Self, GraphStoreError> {
         let frame = reddb_file::decode_graph_store_frame(data, PAGE_SIZE)
             .map_err(|e| GraphStoreError::InvalidData(e.to_string()))?;
@@ -379,14 +349,12 @@ impl GraphStore {
                 )));
             }
         };
-
         let mut node_pages = Vec::with_capacity(frame.node_pages.len());
         for page_bytes in &frame.node_pages {
             let page = Page::from_slice(page_bytes)
                 .map_err(|_| GraphStoreError::InvalidData("Invalid page".to_string()))?;
             node_pages.push(page);
         }
-
         let mut edge_pages = Vec::with_capacity(frame.edge_pages.len());
         for page_bytes in &frame.edge_pages {
             let page = Page::from_slice(page_bytes)
@@ -430,7 +398,6 @@ impl GraphStore {
             let _ = (frame.node_count, frame.edge_count);
             return Ok(store);
         }
-
         let store = Self {
             node_index: ShardedIndex::new(16),
             edge_index: EdgeIndex::new(16),
@@ -444,12 +411,9 @@ impl GraphStore {
             node_count: AtomicU64::new(frame.node_count),
             edge_count: AtomicU64::new(frame.edge_count),
         };
-
         store.rebuild_indexes(frame.version)?;
-
         Ok(store)
     }
-
     fn rebuild_indexes(&self, version: u32) -> Result<(), GraphStoreError> {
         let decode_node = |bytes: &[u8], page_idx: u32, slot: u16| match version {
             1 => StoredNode::decode_v1(bytes, page_idx, slot),
@@ -479,7 +443,6 @@ impl GraphStore {
                     }
                 }
             }
-
             if !pages.is_empty() {
                 self.current_node_page
                     .store((pages.len() - 1) as u32, Ordering::Release);
@@ -501,13 +464,11 @@ impl GraphStore {
                     }
                 }
             }
-
             if !pages.is_empty() {
                 self.current_edge_page
                     .store((pages.len() - 1) as u32, Ordering::Release);
             }
         }
-
         Ok(())
     }
 }

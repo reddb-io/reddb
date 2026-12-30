@@ -16,12 +16,12 @@ fn number(runtime: &RedDBRuntime, sql: &str) -> Result<Option<i64>, String> {
 
 #[test]
 fn a_failed_read_fails_one_statement_only() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("reads.rdb");
     let options = RedDBOptions::persistent(&path)
         .with_memory_budget(1024 * 1024 * 1024)
         .with_bounded_disk_residency(true);
-    let runtime = RedDBRuntime::with_options(options.clone()).expect("open");
+    let runtime = RedDBRuntime::with_options(options.clone()).expect("");
     runtime.exec("CREATE TABLE numbers (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)");
     let note = "x".repeat(200);
     for start in (0..ROWS).step_by(1_000) {
@@ -34,45 +34,41 @@ fn a_failed_read_fails_one_statement_only() {
         );
         runtime.exec(&sql);
     }
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     drop(runtime);
     let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
         &path,
     ));
-    let mut runtime = RedDBRuntime::with_options(options).expect("reopen");
+    let mut runtime = RedDBRuntime::with_options(options).expect("");
     runtime.stop_background_tasks_for_test();
-
     let mut failed = 0;
     for id in (0..ROWS).step_by(397) {
         let sql = format!("SELECT n FROM numbers WHERE id = {id}");
         let (first, failed_read) = with_failed_pager_reads(0, 1, || number(&runtime, &sql));
         failed += usize::from(failed_read);
         match first {
-            Ok(n) => assert_eq!(n, Some(id * 3), "{sql}"),
-            Err(error) => assert!(error.contains("injected failed read"), "{sql}: {error}"),
+            Ok(n) => assert_eq!(n, Some(id * 3)),
+            Err(error) => assert!(error.contains("injected failed read")),
         }
-        assert_eq!(number(&runtime, &sql), Ok(Some(id * 3)), "again: {sql}");
+        assert_eq!(number(&runtime, &sql), Ok(Some(id * 3)));
     }
-    assert!(failed > 0, "no statement needed the disk");
+    assert!(failed > 0);
     let count = "SELECT COUNT(*) AS n FROM numbers WHERE n >= 0";
     let (first, _) = with_failed_pager_reads(0, 1, || number(&runtime, count));
     if let Ok(n) = first {
         assert_eq!(n, Some(ROWS));
     }
     assert_eq!(number(&runtime, count), Ok(Some(ROWS)));
-
     for id in (100..ROWS).step_by(1_999) {
         let update = format!("UPDATE numbers SET n = -1 WHERE id = {id}");
         let read = format!("SELECT n FROM numbers WHERE id = {id}");
         let (first, _) = with_failed_pager_reads(0, 1, || runtime.execute_query(&update));
         let expected = if first.is_ok() { -1 } else { id * 3 };
-        assert_eq!(number(&runtime, &read), Ok(Some(expected)), "{update}");
+        assert_eq!(number(&runtime, &read), Ok(Some(expected)));
         runtime.exec(&update);
         assert_eq!(number(&runtime, &read), Ok(Some(-1)));
     }
-    runtime
-        .checkpoint()
-        .expect("checkpoint after the failed reads");
+    runtime.checkpoint().expect("");
     assert_eq!(
         number(&runtime, "SELECT n FROM numbers WHERE id = 99"),
         Ok(Some(297))
@@ -81,14 +77,14 @@ fn a_failed_read_fails_one_statement_only() {
 
 #[test]
 fn a_failed_read_does_not_stop_the_checkpoints() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let first = directory.path().join("first");
-    std::fs::create_dir(&first).expect("folder");
+    std::fs::create_dir(&first).expect("");
     let open = |folder: &std::path::Path| {
         let options = RedDBOptions::persistent(folder.join("reads.rdb"))
             .with_memory_budget(1024 * 1024 * 1024)
             .with_bounded_disk_residency(true);
-        let mut runtime = RedDBRuntime::with_options(options).expect("open");
+        let mut runtime = RedDBRuntime::with_options(options).expect("");
         runtime.stop_background_tasks_for_test();
         runtime
     };
@@ -112,12 +108,11 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
     for start in (0..ROWS).step_by(1_000) {
         insert(&runtime, start..start + 1_000);
     }
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     drop(runtime);
     let _ = std::fs::remove_file(crate::storage::engine::pager_warmup::warmup_manifest_path(
         &first.join("reads.rdb"),
     ));
-
     let check = |runtime: &RedDBRuntime, may_fail: bool, step: &str| {
         for (condition, expected) in [
             ("id >= 0", ROWS + 50),
@@ -127,8 +122,8 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
         ] {
             let sql = format!("SELECT COUNT(*) AS n FROM numbers WHERE {condition}");
             match number(runtime, &sql) {
-                Ok(n) => assert_eq!(n, Some(expected), "{step}: {sql}"),
-                Err(error) => assert!(may_fail, "{step}: {sql}: {error}"),
+                Ok(n) => assert_eq!(n, Some(expected)),
+                Err(error) => assert!(may_fail),
             }
         }
     };
@@ -138,11 +133,11 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
         for times in [1, 4] {
             let step = format!("{times} failed after {before} reads");
             let folder = directory.path().join("copy");
-            std::fs::create_dir(&folder).expect("folder");
-            for file in std::fs::read_dir(&first).expect("files") {
-                let file = file.expect("file");
-                if file.file_type().expect("type").is_file() {
-                    std::fs::copy(file.path(), folder.join(file.file_name())).expect("copy");
+            std::fs::create_dir(&folder).expect("");
+            for file in std::fs::read_dir(&first).expect("") {
+                let file = file.expect("");
+                if file.file_type().expect("").is_file() {
+                    std::fs::copy(file.path(), folder.join(file.file_name())).expect("");
                 }
             }
             let runtime = open(&folder);
@@ -160,7 +155,7 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
                 match result {
                     Ok(()) => survived += usize::from(failed),
                     Err(error) => {
-                        assert!(failed, "{step}: {error}");
+                        assert!(failed);
                         refused += 1;
                     }
                 }
@@ -169,7 +164,7 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
                 runtime.exec(&format!("DELETE FROM numbers WHERE id = {}", ROWS + 100));
                 runtime
                     .checkpoint()
-                    .unwrap_or_else(|error| panic!("{step}, the next checkpoint: {error}"));
+                    .unwrap_or_else(|error| panic!("{step} {error}"));
                 check(&runtime, false, &step);
             } else {
                 stopped += usize::from(result.is_err());
@@ -177,7 +172,7 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
             }
             drop(runtime);
             check(&open(&folder), false, &format!("{step}, reopened"));
-            std::fs::remove_dir_all(&folder).expect("remove");
+            std::fs::remove_dir_all(&folder).expect("");
         }
         if last {
             break;
@@ -185,5 +180,5 @@ fn a_failed_read_does_not_stop_the_checkpoints() {
     }
     let seen = format!("{survived} went on, {refused} failed before a change, {stopped} stopped");
     println!("checkpoints: {seen}");
-    assert!(survived > 0 && stopped > 0, "{seen}");
+    assert!(survived > 0 && stopped > 0);
 }

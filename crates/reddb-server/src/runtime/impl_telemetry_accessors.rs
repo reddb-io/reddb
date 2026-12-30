@@ -1,4 +1,19 @@
 use super::*;
+use crate::runtime::audit_log::AuditLogger;
+use crate::runtime::lease_lifecycle::LeaseLifecycle;
+use crate::runtime::lifecycle::ShutdownReport;
+use crate::runtime::mutation::MutationEngine;
+use crate::runtime::node_load_telemetry::NodeLoadSnapshot;
+use crate::runtime::occupancy_sampler::OccupancySample;
+use crate::runtime::query_latency_telemetry::QueryLatencyHistogram;
+use crate::runtime::queue_telemetry::{QueueTelemetryCounters, QueueTelemetrySnapshot};
+use crate::runtime::quota_bucket::QuotaBucket;
+use crate::runtime::resource_limits::ResourceLimits;
+use crate::runtime::write_gate::WriteGate;
+use crate::runtime::{ClaimTelemetrySnapshot, MetricsTenantActivityStats};
+use crate::storage::queue::presence::{ConsumerPresence, ConsumerPresenceRegistry};
+use crate::storage::vector::introspection::VectorIntrospection;
+use crate::telemetry::slow_query_store::SlowQueryStore;
 
 fn folder_bytes(folder: &std::path::Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(folder) else {
@@ -17,7 +32,6 @@ fn folder_bytes(folder: &std::path::Path) -> u64 {
 impl RedDBRuntime {
     pub(crate) fn disk_used_bytes(&self) -> Vec<(&'static str, u64)> {
         use reddb_file::layout;
-
         let db = self.db();
         let Some(path) = db.path() else {
             return Vec::new();
@@ -52,7 +66,6 @@ impl RedDBRuntime {
             ("exports", exports),
         ]
     }
-
     pub(crate) fn local_volume_bytes(&self) -> Option<(u64, u64)> {
         #[cfg(not(target_family = "wasm"))]
         {
@@ -66,14 +79,12 @@ impl RedDBRuntime {
         #[cfg(target_family = "wasm")]
         None
     }
-
     pub(crate) fn query_budget_scope(&self) -> crate::RedDBResult<super::query_budget::Scope<'_>> {
         super::query_budget::Scope::enter(self.resource_limits(), &self.inner.query_budget_slots)
     }
-    pub(crate) fn mutation_engine(&self) -> crate::runtime::mutation::MutationEngine<'_> {
-        crate::runtime::mutation::MutationEngine::new(self)
+    pub(crate) fn mutation_engine(&self) -> MutationEngine<'_> {
+        MutationEngine::new(self)
     }
-
     pub fn check_write(&self, kind: crate::runtime::write_gate::WriteKind) -> RedDBResult<()> {
         self.check_transaction_write()?;
         self.refresh_replication_flow_control();
@@ -83,41 +94,30 @@ impl RedDBRuntime {
             .snapshot()
             .store()
             .ensure_pager_writeback_available()
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            .map_err(RedDBError::internal)?;
         self.check_room_on_disk(kind)?;
         self.validated_request_commit_policy(None).map(|_| ())
     }
-
-    pub fn write_gate(&self) -> &crate::runtime::write_gate::WriteGate {
+    pub fn write_gate(&self) -> &WriteGate {
         &self.inner.write_gate
     }
-
     pub fn lifecycle(&self) -> &crate::runtime::lifecycle::Lifecycle {
         &self.inner.lifecycle
     }
-
-    pub fn resource_limits(&self) -> &crate::runtime::resource_limits::ResourceLimits {
+    pub fn resource_limits(&self) -> &ResourceLimits {
         &self.inner.resource_limits
     }
-
-    pub fn audit_log(&self) -> &crate::runtime::audit_log::AuditLogger {
+    pub fn audit_log(&self) -> &AuditLogger {
         &self.inner.audit_log
     }
-
-    pub fn audit_log_arc(&self) -> Arc<crate::runtime::audit_log::AuditLogger> {
+    pub fn audit_log_arc(&self) -> Arc<AuditLogger> {
         Arc::clone(&self.inner.audit_log)
     }
-
-    pub(crate) fn queue_telemetry(
-        &self,
-    ) -> &crate::runtime::queue_telemetry::QueueTelemetryCounters {
+    pub(crate) fn queue_telemetry(&self) -> &QueueTelemetryCounters {
         &self.inner.queue_telemetry
     }
-
-    pub fn queue_telemetry_snapshot(
-        &self,
-    ) -> crate::runtime::queue_telemetry::QueueTelemetrySnapshot {
-        crate::runtime::queue_telemetry::QueueTelemetrySnapshot {
+    pub fn queue_telemetry_snapshot(&self) -> QueueTelemetrySnapshot {
+        QueueTelemetrySnapshot {
             delivered: self.inner.queue_telemetry.delivered_snapshot(),
             acked: self.inner.queue_telemetry.acked_snapshot(),
             nacked: self.inner.queue_telemetry.nacked_snapshot(),
@@ -128,54 +128,36 @@ impl RedDBRuntime {
             wait_duration: self.inner.queue_telemetry.wait_duration_snapshot(),
         }
     }
-
-    pub fn claim_telemetry_snapshot(&self) -> crate::runtime::ClaimTelemetrySnapshot {
+    pub fn claim_telemetry_snapshot(&self) -> ClaimTelemetrySnapshot {
         self.inner.claim_telemetry.snapshot()
     }
-
-    pub fn query_latency_snapshot(
-        &self,
-    ) -> Vec<crate::runtime::query_latency_telemetry::QueryLatencyHistogram> {
+    pub fn query_latency_snapshot(&self) -> Vec<QueryLatencyHistogram> {
         self.inner.query_latency_telemetry.snapshot()
     }
-
-    pub fn query_latency_rollup(
-        &self,
-    ) -> crate::runtime::query_latency_telemetry::QueryLatencyHistogram {
+    pub fn query_latency_rollup(&self) -> QueryLatencyHistogram {
         self.inner.query_latency_telemetry.rollup()
     }
-
-    pub fn sample_occupancy(&self) -> crate::runtime::occupancy_sampler::OccupancySample {
+    pub fn sample_occupancy(&self) -> OccupancySample {
         self.inner.occupancy_sampler.sample()
     }
-
-    pub fn node_load_snapshot(&self) -> crate::runtime::node_load_telemetry::NodeLoadSnapshot {
+    pub fn node_load_snapshot(&self) -> NodeLoadSnapshot {
         self.inner.node_load_telemetry.snapshot()
     }
-
     pub(crate) fn node_load_telemetry(
         &self,
     ) -> &std::sync::Arc<super::node_load_telemetry::NodeLoadTelemetry> {
         &self.inner.node_load_telemetry
     }
-
-    pub(crate) fn queue_presence(
-        &self,
-    ) -> &std::sync::Arc<crate::storage::queue::presence::ConsumerPresenceRegistry> {
+    pub(crate) fn queue_presence(&self) -> &std::sync::Arc<ConsumerPresenceRegistry> {
         &self.inner.queue_presence
     }
-
-    pub fn queue_consumer_presence_snapshot(
-        &self,
-        ttl_ms: u64,
-    ) -> Vec<crate::storage::queue::presence::ConsumerPresence> {
+    pub fn queue_consumer_presence_snapshot(&self, ttl_ms: u64) -> Vec<ConsumerPresence> {
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
         self.inner.queue_presence.snapshot(now_ns, ttl_ms)
     }
-
     pub fn queue_active_consumer_counts(
         &self,
         ttl_ms: u64,
@@ -188,56 +170,40 @@ impl RedDBRuntime {
             .queue_presence
             .count_active_by_group(now_ns, ttl_ms)
     }
-
-    pub fn vector_introspection_snapshot(
-        &self,
-    ) -> Vec<crate::storage::vector::introspection::VectorIntrospection> {
+    pub fn vector_introspection_snapshot(&self) -> Vec<VectorIntrospection> {
         self.inner.vector_introspection.snapshot()
     }
-
-    pub fn vector_introspection_get(
-        &self,
-        collection: &str,
-    ) -> Option<crate::storage::vector::introspection::VectorIntrospection> {
+    pub fn vector_introspection_get(&self, collection: &str) -> Option<VectorIntrospection> {
         self.inner.vector_introspection.get(collection)
     }
-
-    pub fn slow_query_store(&self) -> &Arc<crate::telemetry::slow_query_store::SlowQueryStore> {
+    pub fn slow_query_store(&self) -> &Arc<SlowQueryStore> {
         &self.inner.slow_query_store
     }
-
     pub fn queue_pending_counts(&self) -> Vec<((String, String), u64)> {
         let store = self.inner.db.snapshot().store();
         crate::runtime::impl_queue::pending_counts_by_group(store.as_ref())
             .into_iter()
             .collect()
     }
-
-    pub fn write_gate_arc(&self) -> Arc<crate::runtime::write_gate::WriteGate> {
+    pub fn write_gate_arc(&self) -> Arc<WriteGate> {
         Arc::clone(&self.inner.write_gate)
     }
-
-    pub fn lease_lifecycle(&self) -> Option<&Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>> {
+    pub fn lease_lifecycle(&self) -> Option<&Arc<LeaseLifecycle>> {
         self.inner.lease_lifecycle.get()
     }
-
     pub fn set_lease_lifecycle(
         &self,
-        lifecycle: Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>,
-    ) -> Result<(), Arc<crate::runtime::lease_lifecycle::LeaseLifecycle>> {
+        lifecycle: Arc<LeaseLifecycle>,
+    ) -> Result<(), Arc<LeaseLifecycle>> {
         self.inner.lease_lifecycle.set(lifecycle)
     }
-
     pub fn check_batch_size(&self, requested: usize) -> RedDBResult<()> {
         if self.inner.resource_limits.batch_size_exceeded(requested) {
             let max = self.inner.resource_limits.max_batch_size.unwrap_or(0);
-            return Err(RedDBError::QuotaExceeded(format!(
-                "payload:max_batch_size:{requested}:{max}"
-            )));
+            crate::bail!(QuotaExceeded, "payload:max_batch_size:{requested}:{max}");
         }
         Ok(())
     }
-
     pub fn check_db_size(&self) -> RedDBResult<()> {
         let Some(limit) = self.inner.resource_limits.max_db_size_bytes else {
             return Ok(());
@@ -250,27 +216,22 @@ impl RedDBRuntime {
             return Ok(());
         };
         let current = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        if current > limit {
-            return Err(RedDBError::QuotaExceeded(format!(
-                "storage:max_db_size_bytes:{current}:{limit}"
-            )));
-        }
+        crate::bail_if!(
+            current > limit,
+            QuotaExceeded,
+            "storage:max_db_size_bytes:{current}:{limit}"
+        );
         Ok(())
     }
-
-    pub fn graceful_shutdown(
-        &self,
-        backup_on_shutdown: bool,
-    ) -> RedDBResult<crate::runtime::lifecycle::ShutdownReport> {
+    pub fn graceful_shutdown(&self, backup_on_shutdown: bool) -> RedDBResult<ShutdownReport> {
         if !self.inner.lifecycle.begin_shutdown() {
             return Ok(self.inner.lifecycle.shutdown_report().unwrap_or_default());
         }
-
         let started_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let mut report = crate::runtime::lifecycle::ShutdownReport {
+        let mut report = ShutdownReport {
             started_at_ms: started_ms,
             ..Default::default()
         };
@@ -282,7 +243,6 @@ impl RedDBRuntime {
         if let Some(background_tasks) = &self.background_tasks {
             background_tasks.shutdown();
         }
-
         tracing::info!(
             target: "reddb::lifecycle",
             phase = "stop_workers",
@@ -368,7 +328,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         if let Some(lease) = self.lease_lifecycle() {
             let still_held = lease.is_held();
             if let Some(archive) = self.serverless_wal_archive().filter(|_| still_held) {
@@ -390,15 +349,12 @@ impl RedDBRuntime {
             .unwrap_or(started_ms);
         report.completed_at_ms = completed_ms;
         report.duration_ms = completed_ms.saturating_sub(started_ms);
-
         self.inner.lifecycle.finish_shutdown(report.clone());
         Ok(report)
     }
-
-    pub fn quota_bucket(&self) -> &crate::runtime::quota_bucket::QuotaBucket {
+    pub fn quota_bucket(&self) -> &QuotaBucket {
         &self.inner.quota_bucket
     }
-
     pub fn encryption_at_rest_status(&self) -> (&'static str, Option<String>) {
         match crate::crypto::page_encryption::key_from_env() {
             Ok(Some(_)) => (
@@ -413,7 +369,6 @@ impl RedDBRuntime {
             Err(err) => ("error", Some(err)),
         }
     }
-
     pub fn replica_apply_health(&self) -> Option<String> {
         let state = self.config_string("replication.state", "");
         if state.is_empty() {
@@ -422,7 +377,6 @@ impl RedDBRuntime {
             Some(state)
         }
     }
-
     pub(crate) fn record_metrics_ingest(
         &self,
         accepted_samples: u64,
@@ -437,13 +391,11 @@ impl RedDBRuntime {
             rejected_series,
         );
     }
-
     pub(crate) fn record_metrics_cardinality_budget_rejections(&self, rejected_series: u64) {
         self.inner
             .metrics_ingest_stats
             .record_cardinality_budget_rejections(rejected_series);
     }
-
     pub(crate) fn record_metrics_tenant_activity(
         &self,
         tenant: &str,
@@ -454,10 +406,7 @@ impl RedDBRuntime {
             .metrics_tenant_activity_stats
             .record(tenant, namespace, operation);
     }
-
-    pub(crate) fn metrics_tenant_activity_snapshot(
-        &self,
-    ) -> Vec<crate::runtime::MetricsTenantActivityStats> {
+    pub(crate) fn metrics_tenant_activity_snapshot(&self) -> Vec<MetricsTenantActivityStats> {
         self.inner.metrics_tenant_activity_stats.snapshot()
     }
 }
@@ -466,12 +415,11 @@ impl RedDBRuntime {
 mod tests {
     use crate::runtime::resource_limits::ResourceLimits;
     use crate::{RedDBOptions, RedDBRuntime};
-
     #[test]
     fn metrics_show_the_disk_and_what_uses_it() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let path = folder.path().join("data.rdb");
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         for sql in [
             "CREATE TABLE t (id INTEGER)",
             "INSERT INTO t (id) VALUES (1)",
@@ -479,22 +427,21 @@ mod tests {
             runtime.execute_query(sql).expect(sql);
         }
         let export = reddb_file::layout::physical_export_data_path(&path, "monday");
-        std::fs::write(export, [0; 1000]).expect("export");
-        std::fs::write(folder.path().join("other.export.monday.rdb"), [0; 9]).expect("other");
-        std::fs::write(reddb_file::layout::logical_wal_path(&path), [0; 300]).expect("log");
+        std::fs::write(export, [0; 1000]).expect("");
+        std::fs::write(folder.path().join("other.export.monday.rdb"), [0; 9]).expect("");
+        std::fs::write(reddb_file::layout::logical_wal_path(&path), [0; 300]).expect("");
         let segments = reddb_file::layout::primary_replica_root(&path).join("wal");
-        std::fs::create_dir_all(&segments).expect("segments");
-        std::fs::write(segments.join("1"), [0; 40]).expect("segment");
-
+        std::fs::create_dir_all(&segments).expect("");
+        std::fs::write(segments.join("1"), [0; 40]).expect("");
         let metrics = crate::server::RedDBServer::new(runtime).handle_metrics();
-        let metrics = String::from_utf8(metrics.body.to_vec()).expect("text");
+        let metrics = String::from_utf8(metrics.body.to_vec()).expect("");
         let value = |name: &str| {
             metrics
                 .lines()
                 .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
-                .unwrap_or_else(|| panic!("{name} is missing in {metrics}"))
+                .unwrap_or_else(|| panic!("{name} {metrics}"))
                 .parse::<u64>()
-                .expect("number")
+                .expect("")
         };
         assert_eq!(value("reddb_disk_used_bytes{kind=\"exports\"}"), 1000);
         assert_eq!(
@@ -508,10 +455,9 @@ mod tests {
         );
         assert!(value("reddb_volume_available_bytes") <= value("reddb_volume_total_bytes"));
     }
-
     #[test]
     fn a_database_above_its_size_limit_answers_507() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_pool_and_limits(
             RedDBOptions::persistent(folder.path().join("data.rdb")),
             crate::runtime::ConnectionPoolConfig::default(),
@@ -520,16 +466,15 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE t (id INTEGER)");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         let answer = crate::server::RedDBServer::new(runtime)
             .handle_query(br#"{"query":"INSERT INTO t (id) VALUES (1)"}"#.to_vec());
         let text = String::from_utf8_lossy(&answer.body);
-        assert_eq!(answer.status, 507, "{text}");
-        assert!(text.contains("max_db_size_bytes"), "{text}");
+        assert_eq!(answer.status, 507);
+        assert!(text.contains("max_db_size_bytes"));
     }
-
     #[test]
     fn an_insert_above_the_batch_limit_answers_413() {
         let runtime = RedDBRuntime::with_pool_and_limits(
@@ -540,7 +485,7 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE t (id INTEGER)");
         let server = crate::server::RedDBServer::new(runtime);
         let insert = |rows: &str| {
@@ -550,7 +495,7 @@ mod tests {
         assert_eq!(insert("(1), (2)").status, 200);
         let answer = insert("(3), (4), (5)");
         let text = String::from_utf8_lossy(&answer.body);
-        assert_eq!(answer.status, 413, "{text}");
-        assert!(text.contains("max_batch_size"), "{text}");
+        assert_eq!(answer.status, 413);
+        assert!(text.contains("max_batch_size"));
     }
 }

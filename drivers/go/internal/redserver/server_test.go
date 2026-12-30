@@ -1,5 +1,4 @@
 package redserver
-
 import (
 	"bytes"
 	"context"
@@ -11,10 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
-
 	reddb "github.com/reddb-io/reddb-go"
 )
-
 func TestSmoke_AgainstRealServer(t *testing.T) {
 	if os.Getenv("RED_SKIP_SMOKE") == "1" {
 		t.Skip("RED_SKIP_SMOKE=1 set")
@@ -22,7 +19,6 @@ func TestSmoke_AgainstRealServer(t *testing.T) {
 	if os.Getenv("RED_SMOKE") != "1" {
 		t.Skip("set RED_SMOKE=1 to enable the engine smoke; off by default")
 	}
-
 	bin := os.Getenv("RED_BIN")
 	if bin == "" {
 		t.Skip("set RED_BIN=/path/to/red to run the engine smoke")
@@ -30,15 +26,12 @@ func TestSmoke_AgainstRealServer(t *testing.T) {
 	if _, err := os.Stat(bin); err != nil {
 		t.Skipf("RED_BIN %q not found: %v", bin, err)
 	}
-
 	tmpdir := t.TempDir()
 	dataPath := filepath.Join(tmpdir, "data.db")
-
 	port, err := pickFreePort()
 	if err != nil {
 		t.Fatalf("pick free port: %v", err)
 	}
-
 	var logs bytes.Buffer
 	cmd := exec.Command(bin, "server",
 		"--path", dataPath,
@@ -53,18 +46,14 @@ func TestSmoke_AgainstRealServer(t *testing.T) {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	})
-
 	uri := fmt.Sprintf("red://127.0.0.1:%d", port)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
 	c, err := waitForConnect(ctx, uri)
 	if err != nil {
 		t.Fatalf("connect: %v\nserver logs:\n%s", err, logs.String())
 	}
 	defer c.Close()
-
 	if err := c.Ping(ctx); err != nil {
 		t.Errorf("ping: %v", err)
 	}
@@ -88,7 +77,6 @@ func TestSmoke_AgainstRealServer(t *testing.T) {
 	} else if !strings.Contains(string(body), "Ada") {
 		t.Errorf("parameterized query body missing row: %s", body)
 	}
-
 	row := map[string]any{"id": "k1", "v": "hello"}
 	if err := c.Insert(ctx, "smoke_kv", row); err != nil {
 		t.Errorf("insert: %v", err)
@@ -100,7 +88,6 @@ func TestSmoke_AgainstRealServer(t *testing.T) {
 		t.Errorf("delete: %v", err)
 	}
 }
-
 func pickFreePort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -109,7 +96,6 @@ func pickFreePort() (int, error) {
 	defer ln.Close()
 	return ln.Addr().(*net.TCPAddr).Port, nil
 }
-
 func waitForConnect(ctx context.Context, uri string) (reddb.Conn, error) {
 	var lastErr error
 	for {

@@ -157,7 +157,6 @@ fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn substitution_apply_returns_bound_or_concrete_types() {
         let sub = Substitution {
@@ -191,7 +190,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn resolve_accepts_concrete_and_poly_slots() {
         let sub = resolve(
@@ -213,7 +211,6 @@ mod tests {
         assert_eq!(sub.any_array, Some(DataType::Array));
         assert_eq!(sub.any_nonarray, Some(DataType::Boolean));
     }
-
     #[test]
     fn resolve_reports_arity_and_kind_errors() {
         assert!(matches!(
@@ -239,7 +236,6 @@ mod tests {
             Err(ResolveError::Conflict { .. })
         ));
     }
-
     #[test]
     fn repeated_pseudo_slots_must_be_consistent() {
         let ok = resolve(
@@ -251,7 +247,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok.any_element, Some(DataType::Integer));
-
         let err = resolve(
             &[
                 ArgSlot::Poly(PseudoType::AnyElement),
@@ -270,7 +265,6 @@ mod tests {
         ));
         assert!(err.to_string().contains("AnyElement"));
     }
-
     #[test]
     fn anycompatible_uses_cast_catalog_to_resolve_binding() {
         let int_then_float = resolve(
@@ -282,7 +276,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(int_then_float.any_compatible, Some(DataType::Integer));
-
         let float_then_int = resolve(
             &[
                 ArgSlot::Poly(PseudoType::AnyCompatible),
@@ -292,7 +285,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(float_then_int.any_compatible, Some(DataType::Float));
-
         assert!(matches!(
             resolve(
                 &[

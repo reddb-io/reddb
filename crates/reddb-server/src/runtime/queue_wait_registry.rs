@@ -51,15 +51,12 @@ impl QueueWaitRegistry {
             cancel_mu: Mutex::new(()),
         }
     }
-
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-
     pub fn reset_cancelled(&self) {
         self.cancelled.store(false, Ordering::Release);
     }
-
     pub fn live_waiters(&self, scope: &str, queue: &str) -> usize {
         let slots = self.slots.lock();
         slots
@@ -67,7 +64,6 @@ impl QueueWaitRegistry {
             .map(|slot| Arc::strong_count(slot).saturating_sub(1))
             .unwrap_or(0)
     }
-
     fn slot(&self, scope: &str, queue: &str) -> Arc<Slot> {
         let mut slots = self.slots.lock();
         if let Some(existing) = slots.get(&(scope.to_string(), queue.to_string())) {
@@ -77,7 +73,6 @@ impl QueueWaitRegistry {
         slots.insert((scope.to_string(), queue.to_string()), fresh.clone());
         fresh
     }
-
     pub fn snapshot(&self, scope: &str, queue: &str) -> Snapshot {
         let slot = self.slot(scope, queue);
         let gen = *slot.state.lock();
@@ -88,7 +83,6 @@ impl QueueWaitRegistry {
             parked: None,
         }
     }
-
     pub fn wait_until(&self, snapshot: &Snapshot, deadline: Instant) -> WaitOutcome {
         if self.is_cancelled() {
             return WaitOutcome::Cancelled;
@@ -124,7 +118,6 @@ impl QueueWaitRegistry {
             }
         }
     }
-
     pub fn notify(&self, scope: &str, queue: &str) {
         let slot = self.slot(scope, queue);
         let mut guard = slot.state.lock();
@@ -133,7 +126,6 @@ impl QueueWaitRegistry {
         slot.cond.notify_all();
         slot.notify.notify_waiters();
     }
-
     pub fn notify_queue_all_scopes(&self, queue: &str) {
         let matching: Vec<Arc<Slot>> = {
             let slots = self.slots.lock();
@@ -151,7 +143,6 @@ impl QueueWaitRegistry {
             slot.notify.notify_waiters();
         }
     }
-
     pub fn cancel_all(&self) {
         self.cancelled.store(true, Ordering::Release);
         let slots = self.slots.lock();
@@ -184,7 +175,6 @@ impl QueueWaitRegistry {
         let gen = *slot.state.lock();
         AsyncWaiter { slot, gen }
     }
-
     pub async fn wait_until_async(&self, waiter: &AsyncWaiter, deadline: Instant) -> WaitOutcome {
         if self.is_cancelled() {
             return WaitOutcome::Cancelled;
@@ -193,7 +183,6 @@ impl QueueWaitRegistry {
             let notified = waiter.slot.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-
             if self.is_cancelled() {
                 return WaitOutcome::Cancelled;
             }
@@ -232,7 +221,6 @@ impl QueueWaitRegistry {
 mod tests {
     use super::*;
     use std::thread;
-
     #[test]
     fn notify_wakes_parked_waiter() {
         let reg = Arc::new(QueueWaitRegistry::new());
@@ -246,7 +234,6 @@ mod tests {
         t.join().unwrap();
         assert_eq!(outcome, WaitOutcome::Woken);
     }
-
     #[test]
     fn timeout_returns_when_no_notify() {
         let reg = QueueWaitRegistry::new();
@@ -255,9 +242,8 @@ mod tests {
         let outcome = reg.wait_until(&snap, start + Duration::from_millis(120));
         assert_eq!(outcome, WaitOutcome::Timeout);
         let elapsed = start.elapsed();
-        assert!(elapsed >= Duration::from_millis(100), "elapsed={elapsed:?}");
+        assert!(elapsed >= Duration::from_millis(100));
     }
-
     #[test]
     fn cancel_returns_cancelled_to_parked_waiters() {
         let reg = Arc::new(QueueWaitRegistry::new());
@@ -271,7 +257,6 @@ mod tests {
         t.join().unwrap();
         assert_eq!(outcome, WaitOutcome::Cancelled);
     }
-
     #[test]
     fn notify_before_wait_is_observed_through_generation() {
         let reg = QueueWaitRegistry::new();
@@ -280,7 +265,6 @@ mod tests {
         let outcome = reg.wait_until(&snap, Instant::now() + Duration::from_secs(5));
         assert_eq!(outcome, WaitOutcome::Woken);
     }
-
     #[test]
     fn notify_on_unrelated_queue_does_not_wake() {
         let reg = QueueWaitRegistry::new();
@@ -289,11 +273,9 @@ mod tests {
         let outcome = reg.wait_until(&snap, Instant::now() + Duration::from_millis(60));
         assert_eq!(outcome, WaitOutcome::Timeout);
     }
-
     #[tokio::test]
     async fn notify_wakes_both_sync_and_async_waiter_for_same_key() {
         let reg = Arc::new(QueueWaitRegistry::new());
-
         let (tx, rx) = std::sync::mpsc::channel();
         let sync_reg = reg.clone();
         let sync_park = tokio::task::spawn_blocking(move || {
@@ -301,8 +283,7 @@ mod tests {
             snap.parked = Some(tx);
             sync_reg.wait_until(&snap, Instant::now() + Duration::from_secs(5))
         });
-        rx.recv_timeout(Duration::from_secs(2))
-            .expect("sync waiter parked");
+        rx.recv_timeout(Duration::from_secs(2)).expect("");
         let waiter = reg.async_waiter("t", "q");
         let (outcome, ()) = tokio::join!(
             biased;
@@ -312,7 +293,6 @@ mod tests {
         assert_eq!(outcome, WaitOutcome::Woken);
         assert_eq!(sync_park.await.unwrap(), WaitOutcome::Woken);
     }
-
     #[tokio::test]
     async fn async_waiter_times_out_without_notify() {
         let reg = QueueWaitRegistry::new();
@@ -324,7 +304,6 @@ mod tests {
         assert_eq!(outcome, WaitOutcome::Timeout);
         assert!(start.elapsed() >= Duration::from_millis(100));
     }
-
     #[tokio::test]
     async fn async_notify_before_wait_is_observed_through_generation() {
         let reg = QueueWaitRegistry::new();
@@ -335,7 +314,6 @@ mod tests {
             .await;
         assert_eq!(outcome, WaitOutcome::Woken);
     }
-
     #[tokio::test]
     async fn cancel_all_wakes_async_waiter_with_cancelled() {
         let reg = Arc::new(QueueWaitRegistry::new());
@@ -351,7 +329,6 @@ mod tests {
         canceller.await.unwrap();
         assert_eq!(outcome, WaitOutcome::Cancelled);
     }
-
     #[tokio::test]
     async fn cancelled_async_waiter_releases_its_slot_reference() {
         let reg = Arc::new(QueueWaitRegistry::new());
@@ -364,20 +341,15 @@ mod tests {
                 .wait_until_async(&waiter, Instant::now() + Duration::from_secs(30))
                 .await
         });
-        registered.await.expect("async waiter registered");
-        assert_eq!(reg.live_waiters("t", "q"), 1, "waiter should be parked");
+        registered.await.expect("");
+        assert_eq!(reg.live_waiters("t", "q"), 1);
         park.abort();
         let result = tokio::time::timeout(Duration::from_secs(2), park)
             .await
-            .expect("aborted waiter stopped");
+            .expect("");
         assert!(result.unwrap_err().is_cancelled());
-        assert_eq!(
-            reg.live_waiters("t", "q"),
-            0,
-            "aborted waiter must release its slot"
-        );
+        assert_eq!(reg.live_waiters("t", "q"), 0);
     }
-
     #[test]
     fn wake_all_releases_every_parked_waiter() {
         let reg = Arc::new(QueueWaitRegistry::new());
@@ -394,30 +366,22 @@ mod tests {
             }));
         }
         for _ in 0..WAITERS {
-            rx.recv_timeout(Duration::from_secs(2))
-                .expect("waiter parked");
+            rx.recv_timeout(Duration::from_secs(2)).expect("");
         }
         reg.notify("default", "q");
         for h in handles {
             assert_eq!(h.join().unwrap(), WaitOutcome::Woken);
         }
     }
-
     #[tokio::test]
     async fn notify_queue_all_scopes_wakes_matching_scopes_without_allocating_unwatched() {
         let reg = Arc::new(QueueWaitRegistry::new());
         reg.notify_queue_all_scopes("unwatched_q");
-        assert!(
-            reg.slots.lock().is_empty(),
-            "unwatched queue notify must not allocate a slot"
-        );
-
+        assert!(reg.slots.lock().is_empty());
         let w_default = reg.async_waiter("", "orders");
         let w_tenant = reg.async_waiter("tenant-a", "orders");
         let w_other = reg.async_waiter("", "other_q");
-
         reg.notify_queue_all_scopes("orders");
-
         assert_eq!(
             reg.wait_until_async(&w_default, Instant::now() + Duration::from_secs(1))
                 .await,

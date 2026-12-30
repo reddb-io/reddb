@@ -3,20 +3,14 @@ import json
 import statistics
 import sys
 from pathlib import Path
-
-
 WORKLOADS = ("put", "get", "incr")
 METRICS = ("p50_us", "p99_us", "throughput_ops_s")
 MIN_SAMPLES = 3
-
-
 def coefficient_of_variation(values):
     mean = statistics.fmean(values)
     if mean == 0:
         return 0.0
     return round(statistics.pstdev(values) / mean, 6)
-
-
 def metric_summary(values):
     return {
         "median": round(statistics.median(values), 6),
@@ -24,8 +18,6 @@ def metric_summary(values):
         "max": round(max(values), 6),
         "cv": coefficient_of_variation(values),
     }
-
-
 def validate_samples(samples):
     if len(samples) < MIN_SAMPLES:
         raise ValueError(f"expected at least {MIN_SAMPLES} samples, got {len(samples)}")
@@ -43,8 +35,6 @@ def validate_samples(samples):
         if config != expected_config:
             raise ValueError(f"sample {index} config differs from the first sample")
     return expected_config
-
-
 def aggregate_engine(samples, engine):
     result = {}
     for workload in WORKLOADS:
@@ -61,8 +51,6 @@ def aggregate_engine(samples, engine):
             workload_result["variation"][f"{metric}_cv"] = summary["cv"]
         result[workload] = workload_result
     return result
-
-
 def aggregate_normalized(samples):
     result = {}
     for workload in WORKLOADS:
@@ -86,8 +74,6 @@ def aggregate_normalized(samples):
             "throughput_ratio_cv": throughput["cv"],
         }
     return result
-
-
 def aggregate_watch(samples):
     watches = [sample["watch_delivery_lag"] for sample in samples]
     p50 = metric_summary([float(watch["p50_ms"]) for watch in watches])
@@ -111,8 +97,6 @@ def aggregate_watch(samples):
             "p99_ms_cv": p99["cv"],
         },
     }
-
-
 def aggregate_samples(samples, source_files):
     config = validate_samples(samples)
     return {
@@ -126,8 +110,6 @@ def aggregate_samples(samples, source_files):
         "normalized": aggregate_normalized(samples),
         "watch_delivery_lag": aggregate_watch(samples),
     }
-
-
 def main():
     if len(sys.argv) < MIN_SAMPLES + 2:
         raise SystemExit("usage: aggregate.py <output.json> <sample.json> <sample.json> <sample.json> [...]")
@@ -141,8 +123,6 @@ def main():
     with open(output, "w", encoding="utf-8") as file:
         json.dump(result, file, indent=2, sort_keys=True)
         file.write("\n")
-
-
 if __name__ == "__main__":
     try:
         main()

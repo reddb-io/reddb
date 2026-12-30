@@ -27,9 +27,8 @@ fn update_during_a_rollback(
         values.join(",")
     ));
     if saved {
-        runtime.flush().expect("save");
+        runtime.flush().expect("");
     }
-
     let (rollback, wait_rollback) = mpsc::channel::<()>();
     let (update, wait_update) = mpsc::channel::<()>();
     let (updated, wait_updated) = mpsc::channel::<()>();
@@ -50,17 +49,15 @@ fn update_during_a_rollback(
             && at == phase
             && current_connection_id() == PEER
         {
-            let gate = gate.lock().expect("gate");
+            let gate = gate.lock().expect("");
             let _ = gate.2.send(());
             let _ = gate.3.recv_timeout(Duration::from_millis(500));
         } else if at == phase && current_connection_id() == OTHER {
-            let mut gate = gate.lock().expect("gate");
+            let mut gate = gate.lock().expect("");
             gate.0 += 1;
             if at == MutationTestPhase::DmlTargetsSelected {
-                gate.1.send(()).expect("rollback after selection");
-                gate.4
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("rollback before locking rows");
+                gate.1.send(()).expect("");
+                gate.4.recv_timeout(Duration::from_secs(10)).expect("");
             } else if gate.0 == ROWS / 2 {
                 let _ = gate.1.send(());
                 let _ = gate.4.recv_timeout(Duration::from_millis(500));
@@ -70,7 +67,6 @@ fn update_during_a_rollback(
     runtime
         .index_store_ref()
         .set_mutation_test_hook(Some(Arc::new(hook)));
-
     let affected = std::thread::scope(|scope| {
         set_current_connection_id(OTHER);
         run("BEGIN");
@@ -79,18 +75,18 @@ fn update_during_a_rollback(
             set_current_connection_id(PEER);
             run("BEGIN");
             run(&format!("UPDATE {table} SET n = n + 1 WHERE id = 11"));
-            changed.send(()).expect("changed");
+            changed.send(()).expect("");
             wait_rollback
                 .recv_timeout(Duration::from_secs(15))
-                .expect("rollback");
+                .expect("");
             run("ROLLBACK");
             let _ = undone.send(());
             clear_current_connection_id();
         });
-        wait_changed.recv().expect("the other transaction's change");
+        wait_changed.recv().expect("");
         if phase == MutationTestPhase::UndoVersionRemoved {
-            rollback.send(()).expect("rollback");
-            wait_update.recv().expect("the rollback's stop");
+            rollback.send(()).expect("");
+            wait_update.recv().expect("");
         }
         let affected = run(&format!("UPDATE {table} SET n = n + 10 {condition}")).affected_rows;
         let _ = updated.send(());
@@ -106,10 +102,10 @@ fn update_during_a_rollback(
 
 #[test]
 fn an_update_keeps_a_row_whose_other_change_is_rolled_back() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("data.rdb")))
-            .expect("runtime");
+            .expect("");
     let mut wrong = Vec::new();
     let mut number = 0;
     for (key, saved) in [("", false), ("", true), ("PRIMARY KEY", false)] {
@@ -134,5 +130,5 @@ fn an_update_keeps_a_row_whose_other_change_is_rolled_back() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }

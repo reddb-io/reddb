@@ -32,7 +32,6 @@ impl Random {
         self.0 ^= self.0 << 17;
         self.0 % end
     }
-
     fn vector(&mut self) -> Vec<f32> {
         (0..8)
             .map(|_| self.below(2001) as f32 / 1000.0 - 1.0)
@@ -46,7 +45,7 @@ fn text(vector: &[f32]) -> String {
 }
 
 fn open(path: &std::path::Path) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
     runtime.exec("CREATE VECTOR v DIM 8 METRIC cosine");
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
     for i in 0..300 {
@@ -135,13 +134,10 @@ fn a_search_with_parameters_finds_the_same_vectors() {
                 .execute_query_with_params(&sql, &params)
                 .expect(&sql),
         );
-        assert_eq!(got, expected, "{sql} against {same}");
+        assert_eq!(got, expected);
         with_results += usize::from(!got.is_empty());
     }
-    assert!(
-        with_results > 250,
-        "too many searches without a result: {with_results}"
-    );
+    assert!(with_results > 250);
 }
 
 #[test]
@@ -169,10 +165,7 @@ fn an_answer_belongs_to_its_values() {
             seen.extend(got);
         }
     }
-    assert!(
-        seen.len() > 10,
-        "the same text must not give the same answer: {seen:?}"
-    );
+    assert!(seen.len() > 10);
 }
 
 #[test]
@@ -199,7 +192,7 @@ fn wrong_or_missing_values_are_refused() {
             .execute_query_with_params(sql, &params)
             .expect_err(sql)
             .to_string();
-        assert!(error.contains(message), "{sql} {params:?}: {error}");
+        assert!(error.contains(message));
     }
     let two = "VECTOR SEARCH v SIMILAR TO [1, 0, 0, 0, 0, 0, 0, 0] LIMIT $1";
     let found = runtime
@@ -212,6 +205,6 @@ fn wrong_or_missing_values_are_refused() {
         "VECTOR SEARCH v SIMILAR TO [1, 0, 0, 0, 0, 0, 0, 0] LIMIT $1",
     ] {
         let error = runtime.execute_query(sql).expect_err(sql).to_string();
-        assert!(error.contains("expects 1, got 0"), "{sql}: {error}");
+        assert!(error.contains("expects 1, got 0"));
     }
 }

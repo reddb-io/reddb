@@ -32,17 +32,14 @@ unsafe impl GlobalAlloc for CountingAllocator {
         COUNTER.with(|counter| counter.borrow_mut().record_alloc(layout.size()));
         unsafe { System.alloc(layout) }
     }
-
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         COUNTER.with(|counter| counter.borrow_mut().record_dealloc(layout.size()));
         unsafe { System.dealloc(ptr, layout) }
     }
-
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         COUNTER.with(|counter| counter.borrow_mut().record_alloc(layout.size()));
         unsafe { System.alloc_zeroed(layout) }
     }
-
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         COUNTER.with(|counter| counter.borrow_mut().record_alloc(new_size));
         let result = unsafe { System.realloc(ptr, layout, new_size) };
@@ -87,7 +84,6 @@ impl AllocationCounter {
             deallocs: Cell::new(0),
         }
     }
-
     fn record_alloc(&mut self, bytes: usize) {
         if self.enabled.get() {
             self.allocs.set(self.allocs.get() + 1);
@@ -101,14 +97,12 @@ impl AllocationCounter {
                 .set(self.allocated_bytes.get().saturating_add(bytes));
         }
     }
-
     fn record_dealloc(&mut self, bytes: usize) {
         if self.enabled.get() {
             self.deallocs.set(self.deallocs.get() + 1);
             self.record_released_bytes(bytes);
         }
     }
-
     fn record_released_bytes(&mut self, bytes: usize) {
         if self.enabled.get() {
             self.deallocated_bytes
@@ -117,12 +111,8 @@ impl AllocationCounter {
                 .set(self.live_bytes.get().saturating_sub(bytes));
         }
     }
-
     fn begin(&self) {
-        assert!(
-            !self.enabled.replace(true),
-            "allocation counter cannot be nested"
-        );
+        assert!(!self.enabled.replace(true));
         self.allocs.set(0);
         self.allocated_bytes.set(0);
         self.largest_allocation_bytes.set(0);
@@ -131,7 +121,6 @@ impl AllocationCounter {
         self.deallocated_bytes.set(0);
         self.deallocs.set(0);
     }
-
     fn finish(&self) -> AllocationCount {
         let count = AllocationCount {
             allocs: self.allocs.get(),
@@ -144,7 +133,6 @@ impl AllocationCounter {
         self.enabled.set(false);
         count
     }
-
     fn disable(&self) {
         self.enabled.set(false);
     }
@@ -286,15 +274,8 @@ fn counting_allocator_measures_a_known_allocating_fixture() {
         let value = Box::new(7_u64);
         assert_eq!(*value, 7);
     });
-
-    assert_eq!(
-        count.allocs, 1,
-        "Box::new should register exactly one allocation"
-    );
-    assert_eq!(
-        count.deallocs, 1,
-        "dropping the Box inside the measured closure should register exactly one deallocation"
-    );
+    assert_eq!(count.allocs, 1);
+    assert_eq!(count.deallocs, 1);
     assert_eq!(count.allocated_bytes, count.deallocated_bytes);
     assert_eq!(count.peak_live_bytes, 8);
 }
@@ -316,28 +297,16 @@ fn counting_allocator_accounts_for_released_bytes_during_resize() {
 fn covered_storage_hot_paths_do_not_exceed_the_manifest_floor() {
     for op in COVERED_OPERATIONS {
         if op.allowed_allocs == 0 {
-            assert!(
-                op.exception.is_none(),
-                "{} has a zero floor and must not carry an exception",
-                op.name
-            );
+            assert!(op.exception.is_none());
         } else {
             let exception = op
                 .exception
                 .as_ref()
-                .unwrap_or_else(|| panic!("{} has a nonzero floor without an exception", op.name));
-            assert!(
-                !exception.reason.is_empty() && exception.follow_up_issue > 0,
-                "{} has an incomplete allocation-floor exception",
-                op.name
-            );
+                .unwrap_or_else(|| panic!("{}", op.name));
+            assert!(!exception.reason.is_empty() && exception.follow_up_issue > 0);
         }
         let count = (op.measure)();
-        assert_eq!(
-            count.allocs, op.allowed_allocs,
-            "{} allocated {} times; manifest floor is {}",
-            op.name, count.allocs, op.allowed_allocs
-        );
+        assert_eq!(count.allocs, op.allowed_allocs);
     }
 }
 
@@ -345,9 +314,7 @@ fn measure_hash_index_point_read_hit() -> AllocationCount {
     let mut index = HashIndex::new(false);
     index.insert(b"id:42".to_vec(), EntityId::new(42)).unwrap();
     let key = b"id:42";
-
     let (ids, count) = measure_allocations(|| index.get(key));
-
     assert_eq!(ids, &[EntityId::new(42)]);
     count
 }
@@ -360,7 +327,7 @@ fn measure_segment_key_lookup_hit() -> AllocationCount {
         vec![reddb_types::Value::text("wanted")],
         vec!["key".into()],
     ));
-    segment.insert(entity).expect("keyed row");
+    segment.insert(entity).expect("");
     let (entity, count) =
         measure_allocations(|| segment.find_key_entity("wanted", true, &mut |_| true));
     assert_eq!(entity.map(|entity| entity.id), Some(EntityId::new(1)));
@@ -381,7 +348,7 @@ fn measure_manager_key_lookup_projection_hit() -> AllocationCount {
         vec![Value::text("wanted"), Value::Integer(42)],
         vec!["key".into(), "value".into()],
     ));
-    manager.insert(entity).expect("row");
+    manager.insert(entity).expect("");
     let (value, count) = measure_allocations(|| {
         manager.project_key_entity("wanted", None, false, |entity| {
             let super::unified::EntityData::Row(row) = &entity.data else {
@@ -404,8 +371,7 @@ fn runtime_key_lookup_hit_avoids_row_clone() {
     use crate::catalog::CollectionModel;
     use crate::runtime::impl_kv::KvAtomicOps;
     use reddb_types::Value;
-
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+    let runtime = crate::RedDBRuntime::mem();
     let ops = KvAtomicOps::new(&runtime);
     for expected in [
         Value::Integer(42),
@@ -423,16 +389,16 @@ fn runtime_key_lookup_hit_avoids_row_clone() {
             None,
             false,
         )
-        .expect("seed");
+        .expect("");
         for _ in 0..3 {
             assert_eq!(
                 ops.get(CollectionModel::KV, "lookup_allocations", "wanted")
-                    .expect("hit"),
+                    .expect(""),
                 Some(expected.clone())
             );
             assert_eq!(
                 ops.get(CollectionModel::KV, "lookup_allocations", "absent")
-                    .expect("miss"),
+                    .expect(""),
                 None
             );
         }
@@ -442,12 +408,9 @@ fn runtime_key_lookup_hit_avoids_row_clone() {
             measure_allocations(|| ops.get(CollectionModel::KV, "lookup_allocations", "absent"));
         let (_, value_count) = measure_allocations(|| expected.clone());
         eprintln!("KV GET allocations: hit={hit_count:?}, miss={miss_count:?}, returned value={value_count:?}");
-        assert_eq!(hit.expect("hit"), Some(expected));
-        assert_eq!(miss.expect("miss"), None);
-        assert_eq!(
-        hit_count.allocs, miss_count.allocs + value_count.allocs,
-        "hits must allocate only their returned value: hit={hit_count:?}, miss={miss_count:?}, value={value_count:?}"
-    );
+        assert_eq!(hit.expect(""), Some(expected));
+        assert_eq!(miss.expect(""), None);
+        assert_eq!(hit_count.allocs, miss_count.allocs + value_count.allocs);
     }
 }
 
@@ -456,16 +419,10 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
     use crate::catalog::CollectionModel;
     use reddb_rql::ast::KvCommand;
     use reddb_types::Value;
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("KV PUT projected.item = 'payload'")
-        .expect("seed");
-    let manager = runtime
-        .db()
-        .store()
-        .get_collection("projected")
-        .expect("collection");
-    let original = manager.query_all(|_| true).pop().expect("row");
+    let runtime = crate::RedDBRuntime::mem();
+    runtime.exec("KV PUT projected.item = 'payload'");
+    let manager = runtime.db().store().get_collection("projected").expect("");
+    let original = manager.query_all(|_| true).pop().expect("");
     let command = KvCommand::Get {
         model: CollectionModel::KV,
         collection: "projected".into(),
@@ -475,7 +432,7 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
     for extra_values in [0, 128] {
         let mut entity = original.clone();
         let crate::storage::EntityData::Row(row) = &mut entity.data else {
-            panic!("row");
+            panic!();
         };
         let extra = Value::Array(
             (0..extra_values)
@@ -485,12 +442,12 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
         if let Some(named) = &mut row.named {
             named.insert("not_returned".into(), extra);
         } else {
-            let schema = row.schema.as_mut().expect("keyed row schema");
+            let schema = row.schema.as_mut().expect("");
             std::sync::Arc::make_mut(schema).push("not_returned".into());
             row.columns.push(extra);
         }
-        manager.update(entity).expect("update");
-        let stored = manager.query_all(|_| true).pop().expect("updated row");
+        manager.update(entity).expect("");
+        let stored = manager.query_all(|_| true).pop().expect("");
         assert!(matches!(
             stored.data.as_row().unwrap().get_field("not_returned"),
             Some(Value::Array(values)) if values.len() == extra_values
@@ -498,14 +455,11 @@ fn rql_get_projection_does_not_clone_unreturned_fields() {
         let (result, count) =
             measure_allocations(|| runtime.execute_kv_command("KV GET projected.item", &command));
         assert_eq!(
-            result.expect("GET").result.records[0].get("value"),
+            result.expect("").result.records[0].get("value"),
             Some(&Value::text("payload"))
         );
         if let Some(expected) = baseline {
-            assert_eq!(
-                count.allocs, expected,
-                "unprojected data must not allocate on GET"
-            );
+            assert_eq!(count.allocs, expected);
         } else {
             baseline = Some(count.allocs);
         }
@@ -523,10 +477,8 @@ fn measure_growing_segment_flat_row_insert() -> AllocationCount {
         )])
         .unwrap();
     let entity = UnifiedEntity::table_row(EntityId::new(2), "orders", 2, Vec::new());
-
     let (ids, count) = measure_allocations(|| segment.bulk_insert(vec![entity]));
     let ids = ids.unwrap();
-
     assert_eq!(ids, vec![EntityId::new(2)]);
     count
 }
@@ -535,9 +487,7 @@ fn measure_page_cache_hit() -> AllocationCount {
     let cache = PageCacheShard::new(8);
     let page = Page::new(PageType::BTreeLeaf, 7);
     cache.insert(7, page);
-
     let (hit, count) = measure_allocations(|| cache.with_page(7, |page| page.as_bytes()[0]));
-
     assert!(hit.is_some());
     count
 }
@@ -545,9 +495,7 @@ fn measure_page_cache_hit() -> AllocationCount {
 fn measure_page_cache_hit_with_an_owned_copy() -> AllocationCount {
     let cache = PageCacheShard::new(8);
     cache.insert(7, Page::new(PageType::BTreeLeaf, 7));
-
     let (hit, count) = measure_allocations(|| cache.get(7));
-
     assert!(hit.is_some());
     count
 }
@@ -557,15 +505,13 @@ fn measure_blob_cache_l1_hit() -> AllocationCount {
     cache
         .put("sessions", "abc", BlobCachePut::new(b"payload".to_vec()))
         .unwrap();
-
     let (hit, count) = measure_allocations(|| cache.get("sessions", "abc"));
-
     assert_eq!(hit.unwrap().value(), b"payload");
     count
 }
 
 fn measure_blob_cache_promote_on_second_hit_l1_hit() -> AllocationCount {
-    let tmp = tempfile::tempdir().expect("blob cache l2 tempdir");
+    let tmp = tempfile::tempdir().expect("");
     let cache = BlobCache::open_with_l2(
         BlobCacheConfig::default()
             .with_l1_bytes_max(4 * 1024)
@@ -573,7 +519,7 @@ fn measure_blob_cache_promote_on_second_hit_l1_hit() -> AllocationCount {
             .with_max_namespaces(4)
             .with_l2_path(tmp.path().join("cache.rdb")),
     )
-    .expect("blob cache l2");
+    .expect("");
     cache
         .put(
             "sessions",
@@ -584,14 +530,8 @@ fn measure_blob_cache_promote_on_second_hit_l1_hit() -> AllocationCount {
         .unwrap();
     assert!(cache.get("sessions", "abc").is_some());
     assert!(cache.get("sessions", "abc").is_some());
-    assert_eq!(
-        cache.stats().entries(),
-        1,
-        "second L2 hit must remain in L1"
-    );
-
+    assert_eq!(cache.stats().entries(), 1);
     let (hit, count) = measure_allocations(|| cache.get("sessions", "abc"));
-
     assert_eq!(hit.unwrap().value(), b"payload");
     count
 }
@@ -599,9 +539,7 @@ fn measure_blob_cache_promote_on_second_hit_l1_hit() -> AllocationCount {
 fn measure_wal_record_encode_into_group_commit_buffer() -> AllocationCount {
     let record = WalRecord::Commit { tx_id: 9 };
     let mut group_commit_buffer = Vec::with_capacity(128);
-
     let ((), count) = measure_allocations(|| record.encode_into(&mut group_commit_buffer));
-
     assert!(!group_commit_buffer.is_empty());
     count
 }
@@ -613,9 +551,7 @@ fn measure_wal_pagewrite_encode() -> AllocationCount {
         data: vec![7u8; 200],
     };
     let mut group_commit_buffer = Vec::with_capacity(1024);
-
     let ((), count) = measure_allocations(|| record.encode_into(&mut group_commit_buffer));
-
     assert!(!group_commit_buffer.is_empty());
     count
 }
@@ -627,9 +563,7 @@ fn measure_wal_pagewrite_encode_compressed() -> AllocationCount {
         data: vec![7u8; 4096],
     };
     let mut group_commit_buffer = Vec::with_capacity(8192);
-
     let ((), count) = measure_allocations(|| record.encode_into(&mut group_commit_buffer));
-
     assert!(!group_commit_buffer.is_empty());
     count
 }
@@ -640,9 +574,7 @@ fn measure_wal_tx_commit_batch_encode() -> AllocationCount {
         actions: vec![b"insert:orders:1".to_vec(), b"update:orders:2".to_vec()],
     };
     let mut group_commit_buffer = Vec::with_capacity(512);
-
     let ((), count) = measure_allocations(|| record.encode_into(&mut group_commit_buffer));
-
     assert!(!group_commit_buffer.is_empty());
     count
 }
@@ -652,16 +584,11 @@ fn measure_hash_join_probe_key_lookup() -> AllocationCount {
     let keys = [Var::new("x"), Var::new("y")];
     let build_key = join_extract_key(&binding, &keys);
     let hash_state = std::collections::hash_map::RandomState::new();
-
     let (hit, count) = measure_allocations(|| {
         let hash = join_key_hash(&hash_state, &binding, &keys);
         (hash, join_key_matches(&build_key, &binding, &keys))
     });
-
-    assert!(
-        hit.1,
-        "probe key must match the build key it was derived from"
-    );
+    assert!(hit.1);
     count
 }
 
@@ -679,12 +606,10 @@ fn measure_group_by_existing_group_key_write() -> AllocationCount {
     let group_vars = [Var::new("x"), Var::new("y")];
     let mut key = String::with_capacity(64);
     write_group_key(&binding, &group_vars, &mut key);
-
     let ((), count) = measure_allocations(|| {
         key.clear();
         write_group_key(&binding, &group_vars, &mut key);
     });
-
     assert!(!key.is_empty());
     count
 }
@@ -704,9 +629,7 @@ fn measure_plan_cache_hit() -> AllocationCount {
     let mut cache = PlanCache::new(8);
     cache.insert("q".to_string(), CachedPlan::new(tiny_query_plan()));
     assert!(cache.get("q").is_some());
-
     let (hit, count) = measure_allocations(|| cache.get("q").is_some());
-
     assert!(hit);
     count
 }
@@ -715,13 +638,11 @@ fn measure_plan_cache_hit() -> AllocationCount {
 fn measure_hash_join_probe_key_extract() -> AllocationCount {
     let binding = two_var_binding();
     let keys = [Var::new("x"), Var::new("y")];
-
     let (key, count) = measure_allocations(|| {
         keys.iter()
             .map(|v| binding.get(v).cloned())
             .collect::<Vec<Option<BindingValue>>>()
     });
-
     assert_eq!(key.len(), 2);
     count
 }
@@ -730,9 +651,7 @@ fn measure_hash_join_probe_key_extract() -> AllocationCount {
 fn measure_binding_merge_per_joined_row() -> AllocationCount {
     let left = Binding::one(Var::new("x"), BindingValue::String("alpha".to_string()));
     let right = Binding::one(Var::new("y"), BindingValue::Integer(7));
-
     let (merged, count) = measure_allocations(|| left.merge(&right));
-
     assert!(merged.is_some());
     count
 }
@@ -747,7 +666,6 @@ fn measure_columnar_transpose_variants() -> (AllocationCount, AllocationCount) {
             .collect()
     }
     let row_count = 8;
-
     let clone_columns = columns();
     let ((), clone_count) = measure_allocations(|| {
         let mut out: Vec<Vec<String>> = Vec::new();
@@ -760,7 +678,6 @@ fn measure_columnar_transpose_variants() -> (AllocationCount, AllocationCount) {
         }
         assert_eq!(out.len(), row_count);
     });
-
     let move_columns = columns();
     let ((), move_count) = measure_allocations(|| {
         let mut out: Vec<Vec<String>> = Vec::new();
@@ -775,14 +692,12 @@ fn measure_columnar_transpose_variants() -> (AllocationCount, AllocationCount) {
         }
         assert_eq!(out.len(), row_count);
     });
-
     (clone_count, move_count)
 }
 
 #[test]
 fn structural_hot_path_report() {
     use std::time::Instant;
-
     fn time_ns(iters: u32, mut op: impl FnMut()) -> f64 {
         let start = Instant::now();
         for _ in 0..iters {
@@ -790,11 +705,9 @@ fn structural_hot_path_report() {
         }
         start.elapsed().as_nanos() as f64 / iters as f64
     }
-
     let iters = 2_000u32;
     eprintln!("\n[structural hot-path baseline #2011]");
     eprintln!("operation,allocations_per_op,ns_per_op,note");
-
     let merge = measure_binding_merge_per_joined_row();
     let binding = two_var_binding();
     let group_vars = [Var::new("x"), Var::new("y")];
@@ -809,7 +722,6 @@ fn structural_hot_path_report() {
             let _ = std::hint::black_box(left.merge(&right));
         })
     );
-
     let probe = measure_hash_join_probe_key_extract();
     eprintln!(
         "hash-join-probe-key-extract(old),{},{:.1},#2013 before: key cloned into an owned HashKey (clone only; the map then hashed it too)",
@@ -823,7 +735,6 @@ fn structural_hot_path_report() {
             );
         })
     );
-
     let probe_lookup = measure_hash_join_probe_key_lookup();
     let build_key = join_extract_key(&binding, &group_vars);
     let hash_state = std::collections::hash_map::RandomState::new();
@@ -836,7 +747,6 @@ fn structural_hot_path_report() {
             std::hint::black_box((hash, hit));
         })
     );
-
     let gbk = measure_group_by_existing_group_key_write();
     eprintln!(
         "group-by-existing-group-key-write,{},{:.1},steady-state buffer reuse (0-alloc, ratcheted)",
@@ -847,7 +757,6 @@ fn structural_hot_path_report() {
             std::hint::black_box(&scratch);
         })
     );
-
     let plan_hit = measure_plan_cache_hit();
     let mut cache = PlanCache::new(8);
     cache.insert("q".to_string(), CachedPlan::new(tiny_query_plan()));
@@ -859,7 +768,6 @@ fn structural_hot_path_report() {
             let _ = std::hint::black_box(cache.get("q").is_some());
         })
     );
-
     let wal = measure_wal_record_encode_into_group_commit_buffer();
     eprintln!(
         "wal-commit-encode-into,{},{:.1},0-alloc, ratcheted",
@@ -896,7 +804,6 @@ fn structural_hot_path_report() {
         "wal-tx-commit-batch-encode,{},-,#2013 after: actions borrowed (0-alloc, ratcheted)",
         commit_batch.allocs
     );
-
     let (clone_count, move_count) = measure_columnar_transpose_variants();
     eprintln!(
         "columnar-transpose-clone(old),{},-,item-5 before: per-cell clone",
@@ -906,31 +813,22 @@ fn structural_hot_path_report() {
         "columnar-transpose-move(new),{},-,item-5 after: move via lockstep drain",
         move_count.allocs
     );
-    assert!(
-        move_count.allocs < clone_count.allocs,
-        "columnar transpose move ({}) must allocate less than clone ({})",
-        move_count.allocs,
-        clone_count.allocs
-    );
+    assert!(move_count.allocs < clone_count.allocs);
 }
 
 #[test]
 fn row_index_growth_estimation_does_not_allocate_for_stored_fields() {
     use reddb_types::Value;
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE estimate_rows (id INT, payload BLOB)")
-        .expect("table");
+    let runtime = crate::RedDBRuntime::mem();
+    runtime.exec("CREATE TABLE estimate_rows (id INT, payload BLOB)");
     for (name, method) in [
         ("estimate_hash", "HASH"),
         ("estimate_sorted", "BTREE"),
         ("estimate_bitmap", "BITMAP"),
     ] {
-        runtime
-            .execute_query(&format!(
-                "CREATE INDEX {name} ON estimate_rows (payload) USING {method}"
-            ))
-            .expect("index");
+        runtime.exec(&format!(
+            "CREATE INDEX {name} ON estimate_rows (payload) USING {method}"
+        ));
     }
     let store = runtime.index_store_ref();
     let fields = vec![
@@ -941,16 +839,13 @@ fn row_index_growth_estimation_does_not_allocate_for_stored_fields() {
         store.estimate_insert_growth("estimate_rows", std::iter::once(fields.as_slice()), true)
     });
     assert!(estimate > 3 * 1024);
-    assert_eq!(
-        count.allocs, 0,
-        "sizing keys must not allocate encoded copies"
-    );
+    assert_eq!(count.allocs, 0);
     assert_eq!(count.deallocs, 0);
 }
 
 #[test]
 fn row_topology_lock_reuse_does_not_allocate() {
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+    let runtime = crate::RedDBRuntime::mem();
     let indexes = runtime.index_store_ref();
     let warm = indexes.collection_topology_lock("topology_records");
     drop(warm.read());
@@ -959,22 +854,17 @@ fn row_topology_lock_reuse_does_not_allocate() {
         let _guard = lock.read();
         assert!(warm.same_as(&lock));
     });
-    assert_eq!(
-        count.allocs, 0,
-        "warmed row topology must not allocate per batch"
-    );
+    assert_eq!(count.allocs, 0);
     assert_eq!(count.deallocs, 0);
 }
 
 #[test]
 fn catalog_snapshot_allocations_do_not_scale_with_collection_rows() {
-    let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+    let runtime = crate::RedDBRuntime::mem();
     let db = runtime.db();
     let store = db.store();
-    store
-        .create_collection("catalog_payloads")
-        .expect("collection");
-    let manager = store.get_collection("catalog_payloads").expect("manager");
+    store.create_collection("catalog_payloads").expect("");
+    let manager = store.get_collection("catalog_payloads").expect("");
     let insert = |id: u64| {
         manager
             .insert(UnifiedEntity::table_row(
@@ -983,7 +873,7 @@ fn catalog_snapshot_allocations_do_not_scale_with_collection_rows() {
                 id,
                 (0..64).map(reddb_types::Value::Integer).collect(),
             ))
-            .expect("row");
+            .expect("");
     };
     for id in 0..100 {
         insert(id);
@@ -999,30 +889,22 @@ fn catalog_snapshot_allocations_do_not_scale_with_collection_rows() {
         2_000
     );
     assert_eq!(large.stats_by_collection["catalog_payloads"].cross_refs, 0);
-    assert!(
-        measured.allocs <= baseline.allocs + 128,
-        "catalog observation must allocate by collection count, not payload rows: {baseline:?} -> {measured:?}"
-    );
+    assert!(measured.allocs <= baseline.allocs + 128);
 }
 
 #[test]
 fn health_observation_does_not_rebuild_artifacts_from_collection_rows() {
     use crate::{RedDBOptions, StorageDeployPreset};
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let runtime = crate::RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("health.rdb"))
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile"),
+            .expect(""),
     )
-    .expect("runtime");
-    runtime
-        .execute_query("CREATE TABLE health_payloads (value INT)")
-        .expect("table");
+    .expect("");
+    runtime.exec("CREATE TABLE health_payloads (value INT)");
     let db = runtime.db();
-    let manager = db
-        .store()
-        .get_collection("health_payloads")
-        .expect("manager");
+    let manager = db.store().get_collection("health_payloads").expect("");
     let insert = |id: u64| {
         manager
             .insert(UnifiedEntity::table_row(
@@ -1031,19 +913,16 @@ fn health_observation_does_not_rebuild_artifacts_from_collection_rows() {
                 id,
                 (0..64).map(reddb_types::Value::Integer).collect(),
             ))
-            .expect("row");
+            .expect("");
     };
     for id in 0..100 {
         insert(id);
     }
-    runtime.checkpoint().expect("published metadata");
+    runtime.checkpoint().expect("");
     let (_, baseline) = measure_allocations(|| db.health());
     for id in 100..2_000 {
         insert(id);
     }
     let (_, measured) = measure_allocations(|| db.health());
-    assert!(
-        measured.allocs <= baseline.allocs + 128,
-        "health observation must not rebuild artifacts from payload rows: {baseline:?} -> {measured:?}"
-    );
+    assert!(measured.allocs <= baseline.allocs + 128);
 }

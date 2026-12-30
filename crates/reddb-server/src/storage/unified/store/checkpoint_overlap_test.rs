@@ -18,9 +18,7 @@ pub(super) fn after_primary_batch(records: &[(Vec<u8>, Vec<u8>)]) {
         if row.kind.collection() == "checkpoint_a" {
             let (_, ready, resume) = slot.take().unwrap();
             ready.send(()).unwrap();
-            resume
-                .recv_timeout(Duration::from_secs(60))
-                .expect("resume checkpoint");
+            resume.recv_timeout(Duration::from_secs(60)).expect("");
         }
     });
 }
@@ -41,24 +39,16 @@ fn open_with_budget(path: &Path, bytes: u64) -> RedDBRuntime {
 
 #[test]
 fn checkpoint_publishes_data_and_metadata_in_one_catalog() {
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let db = open(&directory.path().join("catalog-count.rdb"));
     db.exec("CREATE TABLE catalog_count (v INTEGER)");
-    db.checkpoint().expect("initialize data and metadata");
+    db.checkpoint().expect("");
     db.exec("INSERT INTO catalog_count (v) VALUES (42)");
     let store = db.db().store();
     let _publication = store.vault_publication_lock.lock();
-    let before = store
-        .published_ownership_epoch()
-        .expect("read initial catalog");
-    db.checkpoint()
-        .expect("checkpoint row and physical metadata");
-    assert_eq!(
-        store
-            .published_ownership_epoch()
-            .expect("read final catalog"),
-        before + 1
-    );
+    let before = store.published_ownership_epoch().expect("");
+    db.checkpoint().expect("");
+    assert_eq!(store.published_ownership_epoch().expect(""), before + 1);
 }
 
 #[test]
@@ -67,9 +57,7 @@ fn cold_primary_cut_preserves_later_sql_rows_and_recovers() {
     const CHILD: &str = "REDDB_TEST_COLD_PRIMARY_CUT_PATH";
     const CHECKPOINT: &str = "REDDB_TEST_COLD_PRIMARY_CUT_FINISH";
     let values = |db: &RedDBRuntime| -> Vec<_> {
-        db.exec("SELECT v FROM cut_rows ORDER BY v")
-            .result
-            .records
+        db.rows("SELECT v FROM cut_rows ORDER BY v")
             .iter()
             .map(|r| r.get("v").unwrap().clone())
             .collect()
@@ -81,7 +69,7 @@ fn cold_primary_cut_preserves_later_sql_rows_and_recovers() {
         let manager = store.get_collection("cut_rows").unwrap();
         let (cut, tree, source, limit) = {
             let _publication = store.vault_publication_lock.lock();
-            let cut = manager.clean_backing_cut().expect("clean primary");
+            let cut = manager.clean_backing_cut().expect("");
             let tree = store.btree_indices.read()["cut_rows"].clone();
             let keys = store.key_indices.read();
             let index = &keys["cut_rows"];
@@ -146,12 +134,7 @@ fn cold_primary_cut_preserves_later_sql_rows_and_recovers() {
             child.env(CHECKPOINT, "1");
         }
         let result = child.output().unwrap();
-        assert_eq!(
-            result.status.code(),
-            Some(72),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+        assert_eq!(result.status.code(), Some(72));
         assert_eq!(values(&open(&path)), expected);
     }
 }
@@ -193,20 +176,15 @@ fn checkpoint_keeps_the_read_source_of_an_untouched_cold_table() {
         scope.spawn(move || done.send(checkpoint.checkpoint()).unwrap());
         let result = finished.recv_timeout(Duration::from_secs(30));
         resume.send(()).unwrap();
-        result
-            .expect("checkpoint waited for an unchanged table's reader")
-            .unwrap();
+        result.expect("").unwrap();
     });
     let (after, overlay) = manager.current_backing_overlay().unwrap();
     assert!(overlay.is_empty());
-    assert!(
-        Arc::ptr_eq(&before, &after),
-        "checkpoint replaced table B's read source"
-    );
+    assert!(Arc::ptr_eq(&before, &after));
     drop((before, after, manager, db));
     let db = open(&path);
     for (table, expected) in [("untouched_table", 42), ("changed_table", 2)] {
-        let rows = db.exec(&format!("SELECT v FROM {table}")).result.records;
+        let rows = db.rows(&format!("SELECT v FROM {table}"));
         assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].get("v"),
@@ -240,9 +218,7 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
             PAUSE.with_borrow_mut(|slot| *slot = Some((version, ready, can_resume)));
             checkpoint.checkpoint().unwrap();
         });
-        paused
-            .recv_timeout(Duration::from_secs(60))
-            .expect("checkpoint did not write table A");
+        paused.recv_timeout(Duration::from_secs(60)).expect("");
         let (committed, ack) = mpsc::channel();
         let mutate_a = mode == "changed";
         thread::spawn(move || {
@@ -266,7 +242,7 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
                 std::process::exit(ACKNOWLEDGED);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => std::process::exit(BLOCKED),
-            Err(error) => panic!("writer failed: {error}"),
+            Err(error) => panic!("{error}"),
         }
     }
     for mode in ["interrupted", "completed", "changed"] {
@@ -294,29 +270,17 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
             .env("REDDB_TEST_PAUSED_PRIMARY_MODE", mode)
             .output()
             .unwrap();
-        assert_ne!(
-            child.status.code(),
-            Some(BLOCKED),
-            "table B waited for the paused checkpoint on A"
-        );
-        assert_eq!(
-            child.status.code(),
-            Some(ACKNOWLEDGED),
-            "{}",
-            String::from_utf8_lossy(&child.stderr)
-        );
+        assert_ne!(child.status.code(), Some(BLOCKED));
+        assert_eq!(child.status.code(), Some(ACKNOWLEDGED));
         let db = open(&path);
-        let rows = db.exec("SELECT v FROM checkpoint_b").result.records;
+        let rows = db.rows("SELECT v FROM checkpoint_b");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("v"), Some(&reddb_types::Value::Integer(42)));
         let mut expected: Vec<i64> = (0..ROWS as i64).collect();
         if mode != "interrupted" {
             expected.insert(0, if mode == "changed" { -2 } else { -1 });
         }
-        let rows = db
-            .exec("SELECT v FROM checkpoint_a ORDER BY v LIMIT 20000")
-            .result
-            .records;
+        let rows = db.rows("SELECT v FROM checkpoint_a ORDER BY v LIMIT 20000");
         let actual: Vec<_> = rows
             .iter()
             .map(|row| row.get("v").unwrap().clone())
@@ -326,20 +290,14 @@ fn unrelated_insert_commits_and_recovers_during_primary_checkpoint() {
             expected
                 .into_iter()
                 .map(reddb_types::Value::Integer)
-                .collect::<Vec<_>>(),
-            "{mode}"
+                .collect::<Vec<_>>()
         );
-        db.graceful_shutdown(false)
-            .expect("quiesce workers before offline scrub");
+        db.graceful_shutdown(false).expect("");
         drop(db);
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("offline verification");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "{mode}: {:?}",
-            scrub.trees.findings
-        );
+        let scrub = crate::storage::compact::scrub_paged(&path).expect("");
+        assert!(scrub.trees.findings.is_empty());
         assert!(scrub.assets_verified);
-        assert_eq!(scrub.unclassified_pages, 0, "{mode}: leaked pages");
+        assert_eq!(scrub.unclassified_pages, 0);
     }
 }
 
@@ -414,9 +372,7 @@ fn sparse_catalog_recovery(
             PAUSE_CATALOG.with_borrow_mut(|slot| *slot = Some(ready));
             checkpoint.checkpoint().unwrap();
         });
-        paused
-            .recv_timeout(Duration::from_secs(60))
-            .expect("catalog never reached publication");
+        paused.recv_timeout(Duration::from_secs(60)).expect("");
         let (committed, ack) = mpsc::channel();
         thread::spawn(move || {
             write(&db);
@@ -425,7 +381,7 @@ fn sparse_catalog_recovery(
         match ack.recv_timeout(Duration::from_secs(5)) {
             Ok(()) => std::process::exit(72),
             Err(mpsc::RecvTimeoutError::Timeout) => std::process::exit(73),
-            Err(error) => panic!("writer failed: {error}"),
+            Err(error) => panic!("{error}"),
         }
     }
     let dir = tempfile::tempdir().unwrap();
@@ -459,19 +415,16 @@ fn sparse_catalog_recovery(
         ),
     };
     let db = open(&path);
-    let written = db.exec("SELECT v FROM sparse_b").result.records;
+    let written = db.rows("SELECT v FROM sparse_b");
     if committed {
         assert_eq!(
             written.first().and_then(|row| row.get("v")),
             Some(&reddb_types::Value::Integer(42))
         );
     } else {
-        assert!(
-            written.is_empty(),
-            "{test_name}: an unreturned write recovered"
-        );
+        assert!(written.is_empty());
     }
-    let rows = db.exec("SELECT v FROM sparse_a ORDER BY v").result.records;
+    let rows = db.rows("SELECT v FROM sparse_a ORDER BY v");
     let actual: Vec<_> = rows
         .iter()
         .map(|row| row.get("v").unwrap().clone())

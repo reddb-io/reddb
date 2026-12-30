@@ -178,27 +178,22 @@ pub fn parse_decimal_modifier(sql_type: &SqlTypeName) -> Result<(u8, u8), Parame
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn validate_varchar_rejects_or_truncates_by_mode() {
         let value = Value::text("abcdef");
         let err = validate_varchar(&value, 3, VarcharMode::Reject).unwrap_err();
         assert_eq!(err.to_string(), "string of length 6 exceeds VARCHAR(3)");
-
         let truncated = validate_varchar(&value, 3, VarcharMode::Truncate).unwrap();
         assert_eq!(truncated, Value::text("abc"));
-
         let non_text = validate_varchar(&Value::Integer(123), 3, VarcharMode::Reject).unwrap();
         assert_eq!(non_text, Value::text("123"));
     }
-
     #[test]
     fn validate_decimal_checks_precision_scale_and_syntax() {
         assert_eq!(
             validate_decimal(&Value::Decimal(12_3400), 6, 4).unwrap(),
             Value::Decimal(12_3400)
         );
-
         assert!(matches!(
             validate_decimal(&Value::Decimal(12_3400), 5, 4),
             Err(ParametricError::DecimalPrecisionOverflow { .. })
@@ -212,7 +207,6 @@ mod tests {
             Err(ParametricError::NotADecimal(_))
         ));
     }
-
     #[test]
     fn varchar_modifier_parses_defaults_and_errors() {
         assert_eq!(
@@ -241,7 +235,6 @@ mod tests {
             Err(ParametricError::BadModifier(_))
         ));
     }
-
     #[test]
     fn decimal_modifier_parses_defaults_and_errors() {
         assert_eq!(
@@ -263,7 +256,6 @@ mod tests {
             .unwrap(),
             (10, 2)
         );
-
         for modifiers in [
             vec![
                 TypeModifier::Number(1),

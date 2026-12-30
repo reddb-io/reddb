@@ -51,12 +51,10 @@ pub fn analyze_create_table(
 ) -> Result<AnalyzedCreateTableQuery, AnalysisError> {
     let mut seen = HashSet::new();
     let mut columns = Vec::with_capacity(query.columns.len());
-
     for column in &query.columns {
         if !seen.insert(column.name.to_ascii_lowercase()) {
             return Err(AnalysisError::DuplicateColumn(column.name.clone()));
         }
-
         columns.push(AnalyzedColumnDef {
             name: column.name.clone(),
             declared_type: column.sql_type.clone(),
@@ -67,7 +65,6 @@ pub fn analyze_create_table(
             unique: column.unique,
         });
     }
-
     Ok(AnalyzedCreateTableQuery {
         name: query.name.clone(),
         columns,
@@ -188,7 +185,6 @@ mod tests {
     use super::*;
     use crate::ast::{CreateColumnDef, CreateTableQuery};
     use reddb_types::catalog::CollectionModel;
-
     fn column(name: &str, declared: &str) -> CreateColumnDef {
         CreateColumnDef {
             name: name.to_string(),
@@ -197,7 +193,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn create_table(columns: Vec<CreateColumnDef>) -> CreateTableQuery {
         CreateTableQuery {
             collection_model: CollectionModel::TABLE,
@@ -211,7 +206,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn table_unique_constraints_validate_references_and_generate_stable_names() {
         use crate::ast::CreateUniqueConstraint;
@@ -228,7 +222,7 @@ mod tests {
                 columns: vec!["RightKey".into(), "LeftKey".into()],
             },
         ];
-        let analyzed = analyze_create_table(&query).expect("constraints");
+        let analyzed = analyze_create_table(&query).expect("");
         assert_eq!(
             analyzed.unique_constraints[0].name,
             "uniq_LeftKey_RightKey_2"
@@ -249,20 +243,16 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn analyze_create_table_resolves_columns_and_preserves_options() {
         let mut id = column("id", "INTEGER");
         id.primary_key = true;
         id.not_null = true;
-
         let mut description = column("description", "VARCHAR");
         description.default = Some("'new'".to_string());
         description.unique = true;
-
         let query = create_table(vec![id, description]);
         let analyzed = analyze_create_table(&query).unwrap();
-
         assert_eq!(analyzed.name, "orders");
         assert!(analyzed.if_not_exists);
         assert_eq!(analyzed.default_ttl_ms, Some(60_000));
@@ -278,27 +268,22 @@ mod tests {
         assert_eq!(analyzed.columns[1].default.as_deref(), Some("'new'"));
         assert!(analyzed.columns[1].unique);
     }
-
     #[test]
     fn duplicate_columns_are_case_insensitive() {
         let query = create_table(vec![column("Id", "INT"), column("id", "INT")]);
         let err = analyze_create_table(&query).unwrap_err();
-
         assert!(matches!(err, AnalysisError::DuplicateColumn(ref name) if name == "id"));
         assert_eq!(err.to_string(), "duplicate column name: id");
     }
-
     #[test]
     fn unsupported_type_is_reported_with_normalized_name() {
         let query = create_table(vec![column("mystery", "not_a_real_type")]);
         let err = analyze_create_table(&query).unwrap_err();
-
         assert!(
             matches!(err, AnalysisError::UnsupportedType(ref name) if name == "NOT_A_REAL_TYPE")
         );
         assert_eq!(err.to_string(), "unsupported SQL type: NOT_A_REAL_TYPE");
     }
-
     #[test]
     fn resolve_declared_data_type_accepts_sql_aliases() {
         assert_eq!(

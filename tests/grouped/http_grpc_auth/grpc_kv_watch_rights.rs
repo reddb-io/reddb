@@ -19,8 +19,8 @@ const PASSWORD: &str = "test-password";
 async fn next(watch: &mut Streaming<KvWatchEvent>) -> Result<String, Status> {
     let item = tokio::time::timeout(Duration::from_secs(10), watch.message())
         .await
-        .expect("the watch sends a change or ends");
-    item.map(|event| event.expect("no silent end").key)
+        .expect("");
+    item.map(|event| event.expect("").key)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -30,7 +30,6 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
         runtime.execute_query(sql).expect(sql);
     };
     run("KV PUT cache.old = 'a'");
-
     let auth = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -41,20 +40,19 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
         r#"{"id":"may_call","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["command:*"]}]}"#,
         r#"{"id":"may_read","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["collection:cache"]}]}"#,
     ] {
-        auth.put_policy(Policy::from_json_str(policy).expect("policy"))
-            .expect("put policy");
+        auth.put_policy(Policy::from_json_str(policy).expect(""))
+            .expect("");
     }
     let user = |name: &str| PrincipalRef::User(UserId::platform(name));
     for name in ["loses_right", "gets_deleted", "stays"] {
-        auth.create_user(name, PASSWORD, Role::Read).expect("user");
+        auth.create_user(name, PASSWORD, Role::Read).expect("");
         for policy in ["may_call", "may_read"] {
-            auth.attach_policy(user(name), policy).expect("attach");
+            auth.attach_policy(user(name), policy).expect("");
         }
     }
     runtime.set_auth_store(Arc::clone(&auth));
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+    let port = listener.local_addr().expect("").port();
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions {
@@ -64,10 +62,9 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
         Arc::clone(&auth),
     );
     let server = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     let mut client = connect(port).await;
-
     let mut watches = Vec::new();
     for (name, key) in [
         ("loses_right", "open"),
@@ -75,20 +72,19 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
         ("loses_right", ".*"),
         ("stays", ".*"),
     ] {
-        let token = auth.authenticate(name, PASSWORD).expect("login").token;
+        let token = auth.authenticate(name, PASSWORD).expect("").token;
         let request = KvWatchRequest {
             collection: "cache".to_string(),
             key: key.to_string(),
             from_lsn: 0,
         };
         let watch = client.kv_watch(with_token(request, &token)).await;
-        watches.push(watch.expect("open the watch").into_inner());
+        watches.push(watch.expect("").into_inner());
     }
-    let mut stays = watches.pop().expect("watch");
-    let mut loses_right_all = watches.pop().expect("watch");
-    let mut gets_deleted = watches.pop().expect("watch");
-    let mut loses_right_one = watches.pop().expect("watch");
-
+    let mut stays = watches.pop().expect("");
+    let mut loses_right_all = watches.pop().expect("");
+    let mut gets_deleted = watches.pop().expect("");
+    let mut loses_right_one = watches.pop().expect("");
     run("KV PUT cache.open = 'before'");
     for watch in [
         &mut stays,
@@ -96,24 +92,23 @@ async fn an_open_kv_watch_follows_the_rights_of_its_user() {
         &mut gets_deleted,
         &mut loses_right_one,
     ] {
-        assert_eq!(next(watch).await.expect("a change"), "open");
+        assert_eq!(next(watch).await.expect(""), "open");
     }
     auth.detach_policy(user("loses_right"), "may_read")
-        .expect("detach");
-    auth.delete_user("gets_deleted").expect("delete");
+        .expect("");
+    auth.delete_user("gets_deleted").expect("");
     run("KV PUT cache.open = 'after'");
     for watch in [&mut loses_right_all, &mut loses_right_one] {
         let error = next(watch).await.expect_err("no change");
-        assert!(error.message().contains("denied by IAM policy"), "{error}");
+        assert!(error.message().contains("denied by IAM policy"));
     }
     let error = next(&mut gets_deleted).await.expect_err("no change");
-    assert_eq!(error.code(), Code::Unauthenticated, "{error}");
-    assert_eq!(next(&mut stays).await.expect("a change"), "open");
+    assert_eq!(error.code(), Code::Unauthenticated);
+    assert_eq!(next(&mut stays).await.expect(""), "open");
     run("CREATE POLICY only_open ON cache USING (key = 'open')");
     run("ALTER TABLE cache ENABLE ROW LEVEL SECURITY");
     run("KV PUT cache.secret = 'hidden'");
     run("KV PUT cache.open = 'shown'");
-    assert_eq!(next(&mut stays).await.expect("a change"), "open");
-
+    assert_eq!(next(&mut stays).await.expect(""), "open");
     server.abort();
 }

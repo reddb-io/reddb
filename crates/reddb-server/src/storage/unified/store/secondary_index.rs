@@ -54,10 +54,7 @@ impl Drop for LegacyRuntimeSecondaryIndexIdentityGuard {
 #[cfg(test)]
 pub(crate) fn use_legacy_runtime_secondary_index_identity(
 ) -> LegacyRuntimeSecondaryIndexIdentityGuard {
-    assert!(
-        !LEGACY_RUNTIME_SECONDARY_INDEX_IDENTITY.with(|legacy| legacy.replace(true)),
-        "legacy runtime secondary-index identity is already active"
-    );
+    assert!(!LEGACY_RUNTIME_SECONDARY_INDEX_IDENTITY.with(|legacy| legacy.replace(true)));
     LegacyRuntimeSecondaryIndexIdentityGuard
 }
 
@@ -83,10 +80,7 @@ pub(crate) fn checkpoint_secondary_indices_without_entity(
             UnifiedStore::canonical_collection(collection).to_string(),
             entity_id,
         ));
-        assert!(
-            previous.is_none(),
-            "secondary-index checkpoint skip is already active"
-        );
+        assert!(previous.is_none());
     });
     CheckpointSecondaryIndexSkipEntityGuard
 }
@@ -163,19 +157,13 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         let removed = {
             let mut generations = self.key_indices.write();
-            let generation = generations
-                .get_mut(collection)
-                .expect("secondary-index checkpoint fixture generation");
+            let generation = generations.get_mut(collection).expect("");
             names
                 .iter()
                 .filter_map(|name| generation.secondary.remove(*name))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            removed.len(),
-            names.len(),
-            "secondary-index checkpoint fixture must remove every requested artifact"
-        );
+        assert_eq!(removed.len(), names.len());
         for index in removed {
             self.retire_btree(index.tree);
         }
@@ -184,7 +172,6 @@ impl UnifiedStore {
             .paged_registry_dirty
             .store(true, Ordering::Release);
     }
-
     pub(crate) fn verify_persisted_secondary_index(
         &self,
         collection: &str,
@@ -220,11 +207,10 @@ impl UnifiedStore {
             let Some(length) = spec.projector.project(&entity, &mut key)? else {
                 continue;
             };
-            if length > key.len() {
-                return Err(StoreError::Serialization(
-                    "secondary key exceeds its bounded buffer".into(),
-                ));
-            }
+            crate::bail_if!(
+                length > key.len(),
+                StoreError::Serialization("secondary key exceeds its bounded buffer".into(),)
+            );
             let mut posting = [0; SECONDARY_KEY_BYTES_MAX + 8];
             posting[..length].copy_from_slice(&key[..length]);
             posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
@@ -253,10 +239,6 @@ impl UnifiedStore {
         Ok((actual != expected)
             .then(|| format!("posting count mismatch: expected {expected}, found {actual}")))
     }
-
-    /// Fast read-only check whether a secondary index specification is already
-    /// registered for `(collection, name)`, avoiding `vault_publication_lock`
-    /// and spec-map write locks on hot idempotent ensure paths.
     pub(crate) fn has_secondary_index_spec(&self, collection: &str, name: &str) -> bool {
         let collection = Self::canonical_collection(collection);
         self.secondary_index_specs
@@ -273,7 +255,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, false)
     }
-
     pub(super) fn register_secondary_index_after(
         &self,
         collection: &str,
@@ -284,7 +265,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.register_secondary_index_as(collection, name, identity, predecessors, projector, false)
     }
-
     pub fn register_optional_secondary_index(
         &self,
         collection: &str,
@@ -294,7 +274,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.register_secondary_index_as(collection, name, identity, Vec::new(), projector, true)
     }
-
     pub fn register_optional_secondary_index_after(
         &self,
         collection: &str,
@@ -305,7 +284,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.register_secondary_index_as(collection, name, identity, predecessors, projector, true)
     }
-
     fn register_secondary_index_as(
         &self,
         collection: &str,
@@ -316,29 +294,28 @@ impl UnifiedStore {
         optional: bool,
     ) -> Result<(), StoreError> {
         let collection = Self::canonical_collection(collection);
-        if name.is_empty() || name.len() > 1024 || identity.codec_version == 0 {
-            return Err(StoreError::Serialization(
-                "invalid secondary index identity".into(),
-            ));
-        }
+        crate::bail_if!(
+            name.is_empty() || name.len() > 1024 || identity.codec_version == 0,
+            StoreError::Serialization("invalid secondary index identity".into(),)
+        );
         let _publication = self.vault_publication_lock.lock();
-        if self.config.resident_memory_bytes_max.is_none()
-            || (self.commit.is_none() && !self.is_read_only())
-        {
-            return Err(StoreError::Serialization(
+        crate::bail_if!(
+            self.config.resident_memory_bytes_max.is_none()
+                || (self.commit.is_none() && !self.is_read_only()),
+            StoreError::Serialization(
                 "secondary trees require disk residency and durable page ownership".into(),
-            ));
-        }
-        if !self.resident.collections.read().contains_key(collection) {
-            return Err(StoreError::CollectionNotFound(collection.into()));
-        }
+            )
+        );
+        crate::bail_if!(
+            !self.resident.collections.read().contains_key(collection),
+            StoreError::CollectionNotFound(collection.into())
+        );
         let mut specs = self.secondary_index_specs.write();
         let indices = specs.entry(collection.to_owned()).or_default();
-        if !indices.contains_key(name) && indices.len() >= 4096 {
-            return Err(StoreError::Serialization(
-                "too many secondary indexes".into(),
-            ));
-        }
+        crate::bail_if!(
+            !indices.contains_key(name) && indices.len() >= 4096,
+            StoreError::Serialization("too many secondary indexes".into(),)
+        );
         indices.insert(
             name.to_owned(),
             SecondaryIndexSpec {
@@ -352,7 +329,6 @@ impl UnifiedStore {
         bump_secondary_index_mutation_epoch();
         Ok(())
     }
-
     pub(crate) fn checkpoint_missing_secondary_indices(&self) -> Result<(), StoreError> {
         let missing = {
             let _publication = self.vault_publication_lock.lock();
@@ -372,7 +348,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn publish_secondary_indices_missed_by_replay(&self) {
         if self.replay_checkpoint_flushes() == 0 {
             return;
@@ -384,7 +359,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn publish_collection_secondary_indices(
         &self,
         collection: &str,
@@ -480,7 +454,6 @@ impl UnifiedStore {
             Ok(())
         })
     }
-
     pub fn secondary_index(
         &self,
         collection: &str,
@@ -507,7 +480,6 @@ impl UnifiedStore {
         };
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
-
     pub(crate) fn published_secondary_identity(
         &self,
         collection: &str,
@@ -518,14 +490,12 @@ impl UnifiedStore {
         let index = generations.get(collection)?.secondary.get(name)?;
         Some(index.identity.clone())
     }
-
     #[cfg(test)]
     pub(crate) fn secondary_index_root(&self, collection: &str, name: &str) -> Option<u32> {
         let generations = self.key_indices.read();
         let index = generations.get(collection)?.secondary.get(name)?;
         Some(index.tree.root_page_id())
     }
-
     pub(crate) fn relabel_secondary_index(
         &self,
         collection: &str,
@@ -567,12 +537,10 @@ impl UnifiedStore {
             .store(true, Ordering::Release);
         true
     }
-
     pub(crate) fn empty_secondary_index(&self) -> Option<SecondaryIndexRead> {
         let tree = Self::new_derived_btree(self.pager.as_ref()?).ok()?;
         Some(SecondaryIndexRead::new(tree))
     }
-
     pub(crate) fn secondary_index_unfenced(
         &self,
         collection: &str,
@@ -596,7 +564,6 @@ impl UnifiedStore {
             .is_none_or(|published| self.reads_earlier(collection, name, identity, &published));
         readable.then(|| SecondaryIndexRead::with_source(tree, data))
     }
-
     fn reads_earlier(
         &self,
         collection: &str,
@@ -610,7 +577,6 @@ impl UnifiedStore {
             .and_then(|indices| indices.get(name))
             .is_some_and(|spec| spec.identity == *identity && spec.predecessors.contains(published))
     }
-
     pub(crate) fn resolve_secondary_index_unfenced_handles(
         &self,
         collection: &str,
@@ -635,7 +601,6 @@ impl UnifiedStore {
             Arc::downgrade(data),
         ))
     }
-
     pub fn unregister_secondary_index(&self, collection: &str, name: &str) {
         let collection = Self::canonical_collection(collection);
         let _publication = self.vault_publication_lock.lock();
@@ -655,7 +620,6 @@ impl UnifiedStore {
         }
         bump_secondary_index_mutation_epoch();
     }
-
     pub(super) fn checkpoint_secondary_indices(
         &self,
         collection: &str,
@@ -731,11 +695,10 @@ impl UnifiedStore {
                 let Some(length) = spec.projector.project(&entity, &mut key)? else {
                     continue;
                 };
-                if length > key.len() {
-                    return Err(StoreError::Serialization(
-                        "secondary key exceeds its bounded buffer".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    length > key.len(),
+                    StoreError::Serialization("secondary key exceeds its bounded buffer".into(),)
+                );
                 let mut posting = [0; SECONDARY_KEY_BYTES_MAX + 8];
                 posting[..length].copy_from_slice(&key[..length]);
                 posting[length..length + 8].copy_from_slice(&entity.id.raw().to_be_bytes());
@@ -777,11 +740,9 @@ impl PostingRun {
             .push((self.bytes.len() as u32, posting.len() as u16));
         self.bytes.extend_from_slice(posting);
     }
-
     pub(super) fn bytes(&self) -> usize {
         self.bytes.len() + self.spans.len() * std::mem::size_of::<(u32, u16)>()
     }
-
     pub(super) fn spill(&mut self, pager: &Arc<Pager>) -> Result<(), StoreError> {
         if self.spans.is_empty() {
             return Ok(());
@@ -793,7 +754,6 @@ impl PostingRun {
         POSTING_RUNS_SPILLED.with(|spilled| spilled.set(spilled.get() + 1));
         Ok(())
     }
-
     pub(super) fn finish(
         mut self,
         store: &UnifiedStore,
@@ -832,13 +792,11 @@ impl PostingRun {
         self.discard(store);
         Ok(())
     }
-
     pub(super) fn discard(self, store: &UnifiedStore) {
         for spilled in self.spilled {
             store.retire_btree(spilled);
         }
     }
-
     fn write_sorted(&mut self, tree: &BTree) -> Result<(), StoreError> {
         let failed = |error: reddb_engine::storage::btree::BTreeError| {
             StoreError::Io(std::io::Error::other(error.to_string()))
@@ -876,19 +834,16 @@ mod tests;
 mod weak_ptr_match_tests {
     use super::weak_matches_arc;
     use std::sync::{Arc, Weak};
-
     #[test]
     fn weak_matches_arc_parity_without_bouncing_weak_count() {
         let a = Arc::new(11u64);
         let b = Arc::new(11u64);
         let weak_a = Arc::downgrade(&a);
         let weak_empty: Weak<u64> = Weak::new();
-
         assert!(weak_matches_arc(&weak_a, &a));
         assert!(!weak_matches_arc(&weak_a, &b));
         assert!(!weak_matches_arc(&weak_empty, &a));
         assert_eq!(Arc::weak_count(&a), 1);
-
         let c = Arc::new(22u64);
         let weak_c = Arc::downgrade(&c);
         drop(c);

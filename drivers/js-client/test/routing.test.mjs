@@ -4,7 +4,6 @@ import { RoutingClient } from '../src/core/routing.js'
 import { isReplicaQuery, transactionCommand, topologyAddress, decodeTopology } from '../src/core/topology.js'
 import { RedDB as NodeRedDB } from '../src/index.js'
 import { RedDB as BrowserRedDB } from '../src/index.browser.js'
-
 for (const protocol of ['red', 'reds', 'grpc', 'grpcs', 'http', 'https', 'ws', 'wss']) {
   test(`${protocol}: discovers replicas, routes SQL mutations and pins transactions`, async () => {
     const primary = `${protocol}://primary:5000`
@@ -43,7 +42,6 @@ for (const protocol of ['red', 'reds', 'grpc', 'grpcs', 'http', 'https', 'ws', '
     await assert.rejects(client.call('get', {}), { code: 'CLOSED' })
   })
 }
-
 test('read failure falls back; an ambiguous write is never replayed', async () => {
   const primary = 'http://primary:5000'
   const replica = 'http://replica:5000'
@@ -69,7 +67,6 @@ test('read failure falls back; an ambiguous write is never replayed', async () =
   assert.equal(writes, 1)
   await client.close()
 })
-
 test('TLS, unhealthy and rebootstrap replicas are excluded', async () => {
   const primary = 'https://primary:5000'
   const transport = {
@@ -90,7 +87,6 @@ test('TLS, unhealthy and rebootstrap replicas are excluded', async () => {
   assert.equal(topologyAddress('https://user:secret@host', 'https'), null)
   await client.close()
 })
-
 test('legacy server without discovery keeps a working seed connection', async () => {
   const transport = {
     async call(method) {
@@ -103,7 +99,6 @@ test('legacy server without discovery keeps a working seed connection', async ()
   assert.equal(await client.call('query', { sql: 'SELECT 1' }), 'legacy result')
   await client.close()
 })
-
 test('routing preserves native queue-wait capability and sends waits to the primary', async () => {
   const primary = 'red://primary:5050'
   const calls = []
@@ -120,7 +115,6 @@ test('routing preserves native queue-wait capability and sends waits to the prim
     async close() {},
   }
   const client = await new RoutingClient(primary, transport, async () => transport, 'red').initialize()
-
   assert.equal(client.nativeQueueWait, true)
   assert.deepEqual(
     await client.call('queue_wait', {
@@ -131,7 +125,6 @@ test('routing preserves native queue-wait capability and sends waits to the prim
   assert.equal(calls.at(-1).method, 'queue_wait')
   await client.close()
 })
-
 test('SQL classification is conservative around comments, statements and functions', () => {
   for (const sql of ["SELECT 'UPDATE; DELETE' AS text", '/* a /* b */ c */ SELECT * FROM users;', 'SELECT COUNT(*) FROM users']) {
     assert.equal(isReplicaQuery(sql), true, sql)
@@ -144,12 +137,10 @@ test('SQL classification is conservative around comments, statements and functio
   assert.equal(transactionCommand('/* begin */ BEGIN TRANSACTION;'), 'BEGIN')
   assert.equal(transactionCommand('ROLLBACK TO SAVEPOINT point'), null)
 })
-
 test('topology decoder rejects corrupt payloads and tolerates future versions', () => {
   assert.throws(() => decodeTopology(new Uint8Array([1, 0])))
   assert.equal(decodeTopology(new Uint8Array([2, 0, 0, 0, 0])), null)
 })
-
 test('new streams refresh membership and failed input is never replayed', async () => {
   let now = 1
   let primary = 'http://old:5000'
@@ -188,7 +179,6 @@ test('new streams refresh membership and failed input is never replayed', async 
   assert.deepEqual(await Array.fromAsync(next), [primary])
   await client.close()
 })
-
 test('transaction streams hold the pinned binary connection until completion', async () => {
   const primary = 'red://primary:5050'
   const transport = {
@@ -213,7 +203,6 @@ test('transaction streams hold the pinned binary connection until completion', a
   await pending
   await client.close()
 })
-
 for (const RedDB of [NodeRedDB, BrowserRedDB]) {
   test(`${RedDB === NodeRedDB ? 'Node' : 'browser'} stream terminal frame releases the transaction connection`, { timeout: 1000 }, async () => {
     const primary = 'red://primary:5050'
@@ -243,7 +232,6 @@ for (const RedDB of [NodeRedDB, BrowserRedDB]) {
     await db.close()
   })
 }
-
 test('cancelled pinned binary stream cannot leave stale frames for a later query', async () => {
   const primary = 'red://primary:5050'
   let queries = 0
@@ -276,7 +264,6 @@ test('cancelled pinned binary stream cannot leave stale frames for a later query
   assert.ok(closed >= 1, 'the interrupted session was closed')
   await client.close()
 })
-
 test('explicit reads enforce consistency and generic SQL stays on the primary', async () => {
   const primary = 'https://primary:5000'
   const replica = 'https://replica:5000'
@@ -308,7 +295,6 @@ test('explicit reads enforce consistency and generic SQL stays on the primary', 
   const raw = new NodeRedDB({ call() { assert.fail('consistency must not be dropped') } })
   assert.throws(() => raw.queryWithOptions('SELECT 1', { consistency: 'strong' }), { code: 'CONSISTENCY_UNSUPPORTED' })
 })
-
 test('unreachable replica is excluded before publishing routing membership', async () => {
   const primary = 'http://primary:5000'
   const dead = 'http://dead:5000'
@@ -328,7 +314,6 @@ test('unreachable replica is excluded before publishing routing membership', asy
   assert.equal(await client.queryWithOptions('SELECT 1', { consistency: 'local' }), primary)
   await client.close()
 })
-
  test('shared conservative SQL policy', async () => {
   const { readFile } = await import('node:fs/promises')
   const cases = JSON.parse(await readFile(new URL('../../../testdata/conformance/topology/sql-policy.json', import.meta.url), 'utf8'))

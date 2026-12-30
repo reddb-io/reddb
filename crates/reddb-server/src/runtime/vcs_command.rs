@@ -102,10 +102,10 @@ fn parse_vcs_quoted(input: &str) -> RedDBResult<(String, &str)> {
     let trimmed = input.trim_start();
     let rest = trimmed
         .strip_prefix('\'')
-        .ok_or_else(|| RedDBError::Query("expected quoted string".to_string()))?;
+        .ok_or_else(|| RedDBError::query("expected quoted string"))?;
     let end = rest
         .find('\'')
-        .ok_or_else(|| RedDBError::Query("unterminated quoted string".to_string()))?;
+        .ok_or_else(|| RedDBError::query("unterminated quoted string"))?;
     Ok((rest[..end].to_string(), rest[end + 1..].trim_start()))
 }
 
@@ -115,9 +115,7 @@ fn parse_vcs_atom(input: &str) -> RedDBResult<(String, &str)> {
         return parse_vcs_quoted(trimmed);
     }
     let end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-    if end == 0 {
-        return Err(RedDBError::Query("expected VCS argument".to_string()));
-    }
+    crate::bail_if!(end == 0, RedDBError::query("expected VCS argument"));
     Ok((trimmed[..end].to_string(), trimmed[end..].trim_start()))
 }
 
@@ -125,10 +123,11 @@ fn expect_vcs_end(rest: &str) -> RedDBResult<()> {
     if rest.trim().is_empty() {
         Ok(())
     } else {
-        Err(RedDBError::Query(format!(
+        Err(crate::err!(
+            Query,
             "unexpected token after VCS command: {}",
             rest.trim()
-        )))
+        ))
     }
 }
 
@@ -175,7 +174,7 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
                 RuntimeVcsResetMode::Mixed
             };
             let rest = strip_keyword_ci(rest, "TO")
-                .ok_or_else(|| RedDBError::Query("expected TO in RESET".to_string()))?;
+                .ok_or_else(|| RedDBError::query("expected TO in RESET"))?;
             let (target, rest) = parse_vcs_atom(rest)?;
             expect_vcs_end(rest)?;
             Ok(RuntimeVcsCommand::Reset { mode, target })
@@ -201,7 +200,7 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
     if let Some(rest) = strip_keyword_ci(trimmed, "CHERRY") {
         return Some((|| {
             let rest = strip_keyword_ci(rest, "PICK")
-                .ok_or_else(|| RedDBError::Query("expected PICK in CHERRY PICK".to_string()))?;
+                .ok_or_else(|| RedDBError::query("expected PICK in CHERRY PICK"))?;
             let (commit, rest) = parse_vcs_atom(rest)?;
             expect_vcs_end(rest)?;
             Ok(RuntimeVcsCommand::CherryPick { commit })
@@ -219,15 +218,13 @@ pub(crate) fn parse_runtime_vcs_command(query: &str) -> Option<RedDBResult<Runti
         return Some((|| {
             let (key, rest) = parse_vcs_quoted(rest)?;
             let rest = strip_keyword_ci(rest, "USING")
-                .ok_or_else(|| RedDBError::Query("expected USING in RESOLVE".to_string()))?;
+                .ok_or_else(|| RedDBError::query("expected USING in RESOLVE"))?;
             let (resolution, rest) = if let Some(rest) = strip_keyword_ci(rest, "OURS") {
                 (RuntimeVcsConflictResolution::Ours, rest)
             } else if let Some(rest) = strip_keyword_ci(rest, "THEIRS") {
                 (RuntimeVcsConflictResolution::Theirs, rest)
             } else {
-                return Err(RedDBError::Query(
-                    "expected OURS or THEIRS in RESOLVE".to_string(),
-                ));
+                return Err(RedDBError::query("expected OURS or THEIRS in RESOLVE"));
             };
             expect_vcs_end(rest)?;
             Ok(RuntimeVcsCommand::ResolveConflict { key, resolution })
@@ -335,14 +332,12 @@ impl RedDBRuntime {
             ResetInput, ResetMode,
         };
         use crate::application::VcsUseCases;
-
         let conn_id = super::request_connection::lasting_connection_id();
         let vcs = VcsUseCases::new(self);
         let default_author = || Author {
-            name: "rql".to_string(),
-            email: "rql@reddb.io".to_string(),
+            name: "rql".into(),
+            email: "rql@reddb.io".into(),
         };
-
         match cmd {
             RuntimeVcsCommand::Checkpoint { message, author } => {
                 let author = author
@@ -457,11 +452,9 @@ impl RedDBRuntime {
             }
             RuntimeVcsCommand::ResolveConflict { key, resolution } => {
                 let value = match resolution {
-                    RuntimeVcsConflictResolution::Ours => {
-                        crate::json::Value::String("ours".to_string())
-                    }
+                    RuntimeVcsConflictResolution::Ours => crate::json::Value::String("ours".into()),
                     RuntimeVcsConflictResolution::Theirs => {
-                        crate::json::Value::String("theirs".to_string())
+                        crate::json::Value::String("theirs".into())
                     }
                 };
                 vcs.conflict_resolve(&key, value)?;
@@ -473,7 +466,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn execute_vcs_diff_tvf(
         &self,
         args: &[String],
@@ -482,19 +474,16 @@ impl RedDBRuntime {
         use crate::application::vcs::{DiffChange, DiffInput};
         use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
         use reddb_types::Value;
-
-        if !named_args.is_empty() {
-            return Err(RedDBError::Query(
-                "red.diff takes only positional commit arguments".to_string(),
-            ));
-        }
-        if args.len() != 2 {
-            return Err(RedDBError::Query(format!(
-                "red.diff takes exactly 2 commit arguments, got {}",
-                args.len()
-            )));
-        }
-
+        crate::bail_if!(
+            !named_args.is_empty(),
+            RedDBError::query("red.diff takes only positional commit arguments")
+        );
+        crate::bail_if!(
+            args.len() != 2,
+            Query,
+            "red.diff takes exactly 2 commit arguments, got {}",
+            args.len()
+        );
         let diff = self.vcs_diff(DiffInput {
             from: args[0].clone(),
             to: args[1].clone(),
@@ -539,7 +528,6 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn multibyte_text_never_panics_the_vcs_keyword_matcher() {
         for pad in 0..24 {
@@ -554,7 +542,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn vcs_keywords_still_match_case_insensitively() {
         assert!(parse_runtime_vcs_command("checkpoint 'msg'").is_some());
@@ -563,7 +550,7 @@ mod tests {
         for (sql, abort) in [("merge abort", true), ("MERGE 'abort'", false)] {
             let command = parse_runtime_vcs_command(sql).expect(sql).expect(sql);
             let is_abort = matches!(command, RuntimeVcsCommand::AbortMerge);
-            assert_eq!(is_abort, abort, "{sql}");
+            assert_eq!(is_abort, abort);
         }
     }
 }

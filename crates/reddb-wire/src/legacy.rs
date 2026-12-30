@@ -187,7 +187,6 @@ fn encode_text(buf: &mut Vec<u8>, write: impl FnOnce(&mut TextBytes<'_>) -> fmt:
 
 impl TryFrom<WireValue> for Value {
     type Error = &'static str;
-
     fn try_from(value: WireValue) -> Result<Self, Self::Error> {
         match value {
             WireValue::Null => Ok(Value::Null),
@@ -240,9 +239,7 @@ pub fn build_legacy_result_frame_with(
 }
 
 pub fn build_legacy_result_frame_in_place(out: &mut [u8]) -> Result<(), &'static str> {
-    if out.len() < 5 {
-        return Err("truncated legacy result buffer");
-    }
+    crate::bail_if!(out.len() < 5, "truncated legacy result buffer");
     let total = u32::try_from(out.len() - 4).map_err(|_| "legacy result exceeds frame length")?;
     out[..4].copy_from_slice(&total.to_le_bytes());
     out[4] = MSG_RESULT;
@@ -359,13 +356,9 @@ pub fn decode_value(data: &[u8], pos: &mut usize) -> WireValue {
 
 #[inline]
 pub fn try_decode_value(data: &[u8], pos: &mut usize) -> Result<WireValue, &'static str> {
-    if *pos >= data.len() {
-        return Err("missing value tag");
-    }
-
+    crate::bail_if!(*pos >= data.len(), "missing value tag");
     let tag = data[*pos];
     *pos += 1;
-
     match tag {
         VAL_NULL => Ok(WireValue::Null),
         VAL_I64 => Ok(WireValue::I64(i64::from_le_bytes(read_array::<8>(
@@ -406,9 +399,7 @@ fn read_bytes<'a>(
     err: &'static str,
 ) -> Result<&'a [u8], &'static str> {
     let end = pos.saturating_add(len);
-    if end > data.len() {
-        return Err(err);
-    }
+    crate::bail_if!(end > data.len(), err);
     let bytes = &data[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -454,9 +445,10 @@ pub fn set_result_payload_row_count(
     row_count: u32,
 ) -> Result<(), &'static str> {
     let end = row_count_offset.saturating_add(4);
-    if end > buf.len() {
-        return Err("result payload row-count offset out of bounds");
-    }
+    crate::bail_if!(
+        end > buf.len(),
+        "result payload row-count offset out of bounds"
+    );
     buf[row_count_offset..end].copy_from_slice(&row_count.to_le_bytes());
     Ok(())
 }
@@ -464,7 +456,6 @@ pub fn set_result_payload_row_count(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn admitted_in_place_result_matches_canonical_envelope() {
         for payload in [b"".as_slice(), b"hello", &[0, 255, 1, 2]] {
@@ -479,7 +470,6 @@ mod tests {
             assert!(build_legacy_result_frame_in_place(&mut truncated).is_err());
         }
     }
-
     #[test]
     fn borrowed_native_encoding_matches_owned_conversion_and_exact_length() {
         let values = [
@@ -505,7 +495,6 @@ mod tests {
             assert_eq!(actual.len(), actual.capacity());
         }
     }
-
     fn shown(value: &Value) -> WireValue {
         use reddb_types::json::Value as Json;
         match value.to_json() {
@@ -517,9 +506,9 @@ mod tests {
             json => {
                 let tagged = |tag: &str| Some(json.get(tag)?.as_str()?.to_string());
                 if let Some(number) = tagged("$int") {
-                    WireValue::I64(number.parse().expect("integer"))
+                    WireValue::I64(number.parse().expect(""))
                 } else if let Some(number) = tagged("$uint") {
-                    WireValue::U64(number.parse().expect("integer"))
+                    WireValue::U64(number.parse().expect(""))
                 } else {
                     let json = || json.to_string_compact();
                     WireValue::Text(tagged("$decimal").unwrap_or_else(json))
@@ -527,7 +516,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn every_type_has_the_value_of_the_json_answer() {
         let values = [
@@ -596,22 +584,21 @@ mod tests {
         for value in values {
             let mut bytes = Vec::new();
             encode_native_value(&mut bytes, &value);
-            assert_eq!(bytes.len(), native_value_encoded_len(&value), "{value:?}");
-            assert!(!bytes.windows(6).any(|part| part == b"hidden"), "{value:?}");
+            assert_eq!(bytes.len(), native_value_encoded_len(&value));
+            assert!(!bytes.windows(6).any(|part| part == b"hidden"));
             let mut position = 0;
-            let decoded = match try_decode_value(&bytes, &mut position).expect("decode") {
+            let decoded = match try_decode_value(&bytes, &mut position).expect("") {
                 WireValue::U64(number) if i64::try_from(number).is_ok() => {
                     WireValue::I64(number as i64)
                 }
                 decoded => decoded,
             };
-            assert_eq!(position, bytes.len(), "{value:?}");
-            assert_eq!(decoded, shown(&value), "{value:?}");
+            assert_eq!(position, bytes.len());
+            assert_eq!(decoded, shown(&value));
             let mut converted = Vec::new();
             encode_value(&mut converted, &WireValue::from(&value));
-            assert_eq!(converted, bytes, "{value:?}");
+            assert_eq!(converted, bytes);
         }
-
         let mut bytes = Vec::new();
         let list = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(Value::Float);
         encode_native_value(&mut bytes, &Value::Array(list.to_vec()));
@@ -622,7 +609,6 @@ mod tests {
             ))
         );
     }
-
     #[test]
     fn value_wirevalue_field_mapping_round_trips() {
         let cases = [
@@ -641,7 +627,6 @@ mod tests {
             assert_eq!(Value::try_from(wire.clone()), Ok(value));
         }
     }
-
     #[test]
     fn wirevalue_timestamp_rejects_i64_overflow() {
         let overflow = WireValue::Timestamp(u64::MAX);
@@ -650,14 +635,12 @@ mod tests {
             Err("timestamp exceeds i64 range")
         );
     }
-
     #[test]
     fn frame_header_keeps_legacy_length_shape() {
         let mut out = Vec::new();
         write_frame_header(&mut out, MSG_RESULT, 10);
         assert_eq!(out, [11, 0, 0, 0, MSG_RESULT]);
     }
-
     #[test]
     fn legacy_frame_builders_wrap_payloads() {
         assert_eq!(
@@ -689,7 +672,6 @@ mod tests {
             [2, 0, 0, 0, MSG_CURSOR_BATCH, b'b']
         );
     }
-
     #[test]
     fn direct_result_frame_encoder_matches_legacy_bytes_across_growth() {
         for size in [0, 1, 255, 1024, 192 * 1024] {
@@ -701,7 +683,6 @@ mod tests {
             assert_eq!(frame, build_legacy_result_frame(&payload));
         }
     }
-
     #[test]
     fn wire_values_round_trip_legacy_tags() {
         let values = [
@@ -713,12 +694,10 @@ mod tests {
             WireValue::Bool(true),
             WireValue::Timestamp(1234),
         ];
-
         let mut bytes = Vec::new();
         for value in &values {
             encode_value(&mut bytes, value);
         }
-
         let mut pos = 0;
         assert_eq!(try_decode_value(&bytes, &mut pos), Ok(WireValue::Null));
         assert_eq!(try_decode_value(&bytes, &mut pos), Ok(WireValue::I64(-7)));
@@ -735,12 +714,10 @@ mod tests {
         assert_eq!(try_decode_value(&bytes, &mut pos), Ok(WireValue::U64(1234)));
         assert_eq!(pos, bytes.len());
     }
-
     #[test]
     fn result_payload_header_encodes_columns_and_row_count() {
         let mut bytes = Vec::new();
         let row_count_offset = encode_result_payload_header(&mut bytes, ["id", "name"], 3);
-
         assert_eq!(
             bytes,
             [2, 0, 2, 0, b'i', b'd', 4, 0, b'n', b'a', b'm', b'e', 3, 0, 0, 0,]
@@ -757,20 +734,18 @@ mod tests {
 #[cfg(test)]
 mod temperature_wire_tests {
     use super::*;
-
     #[test]
     fn temperature_uses_existing_text_tag_in_legacy_wire() {
         let value = Value::Temperature(
             reddb_types::Temperature::new(29_315, 2, reddb_types::TemperatureUnit::Kelvin)
-                .expect("temperature"),
+                .expect(""),
         );
         let expected = WireValue::Text("293.15 K".into());
         assert_eq!(WireValue::from(&value), expected);
         assert_eq!(WireValue::from(value.clone()), expected);
-
         let mut bytes = Vec::new();
         encode_native_value(&mut bytes, &value);
         assert_eq!(bytes.len(), native_value_encoded_len(&value));
-        assert_eq!(try_decode_value(&bytes, &mut 0).expect("decode"), expected);
+        assert_eq!(try_decode_value(&bytes, &mut 0).expect(""), expected);
     }
 }

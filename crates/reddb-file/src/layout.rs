@@ -79,7 +79,6 @@ impl LogDestination {
             Self::File(path) => format!("file:{}", path.display()),
         }
     }
-
     pub fn file_path(&self) -> Option<&Path> {
         match self {
             Self::File(path) => Some(path.as_path()),
@@ -113,7 +112,6 @@ impl StorageLayout {
             Self::Minimal | Self::Standard => LogDestination::Stderr,
         }
     }
-
     pub fn default_slow_log_in(self, support_dir: &Path) -> LogDestination {
         match self {
             Self::Performance | Self::Max => {
@@ -122,7 +120,6 @@ impl StorageLayout {
             Self::Minimal | Self::Standard => LogDestination::Stderr,
         }
     }
-
     pub fn expand(self, overrides: &LayoutOverrides) -> LayoutToggles {
         let mut toggles = match self {
             Self::Minimal => LayoutToggles {
@@ -157,7 +154,6 @@ impl StorageLayout {
                 dedicated_metrics_dir: true,
             },
         };
-
         if let Some(value) = overrides.dedicated_wal_dir {
             toggles.dedicated_wal_dir = value;
         }
@@ -179,7 +175,6 @@ impl StorageLayout {
         if let Some(value) = overrides.dedicated_metrics_dir {
             toggles.dedicated_metrics_dir = value;
         }
-
         toggles
     }
 }
@@ -211,7 +206,6 @@ impl TieredLayoutPaths {
         let toggles = layout.expand(&overrides);
         let data_file = data_path.to_path_buf();
         let support_dir = support_dir_for(data_path);
-
         let wal_file = if toggles.dedicated_wal_dir {
             unified_wal_path_in(&support_dir, data_path)
         } else {
@@ -227,7 +221,6 @@ impl TieredLayoutPaths {
         } else {
             temp_path(data_path)
         };
-
         let audit_log_destination = overrides
             .logs
             .audit_log
@@ -245,7 +238,6 @@ impl TieredLayoutPaths {
             (None, None) => None,
             _ => Some(support_dir.join("logs")),
         };
-
         TieredLayoutPaths {
             data_file,
             support_dir: support_dir.clone(),
@@ -273,7 +265,6 @@ impl TieredLayoutPaths {
             toggles,
         }
     }
-
     pub fn dirs_to_create(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         push_parent(&mut dirs, &self.data_file);
@@ -296,14 +287,12 @@ impl TieredLayoutPaths {
         dirs.dedup();
         dirs
     }
-
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
         for dir in self.dirs_to_create() {
             std::fs::create_dir_all(dir)?;
         }
         Ok(())
     }
-
     pub fn turbo_snapshot_path(&self, collection: &str) -> Option<PathBuf> {
         if !self.toggles.dedicated_snapshot_dir {
             return None;
@@ -571,31 +560,24 @@ pub mod retired {
     pub const PAGER_HEADER_EXTENSION_V0: &str = "rdb-hdr";
     pub const PAGER_META_EXTENSION_V0: &str = "rdb-meta";
     pub const PAGER_DWB_EXTENSION_V0: &str = "rdb-dwb";
-
     pub fn pager_header_path_v0(data_path: &Path) -> PathBuf {
         data_path.with_extension(PAGER_HEADER_EXTENSION_V0)
     }
-
     pub fn pager_meta_path_v0(data_path: &Path) -> PathBuf {
         data_path.with_extension(PAGER_META_EXTENSION_V0)
     }
-
     pub fn pager_dwb_path_v0(data_path: &Path) -> PathBuf {
         data_path.with_extension(PAGER_DWB_EXTENSION_V0)
     }
-
     pub fn pager_header_shadow_path_v0(data_path: &Path) -> PathBuf {
         path_with_dash_suffix(data_path, "hdr")
     }
-
     pub fn pager_meta_shadow_path_v0(data_path: &Path) -> PathBuf {
         path_with_dash_suffix(data_path, "meta")
     }
-
     pub fn pager_dwb_shadow_path_v0(data_path: &Path) -> PathBuf {
         path_with_dash_suffix(data_path, "dwb")
     }
-
     pub fn phase1_sidecar_paths(data_path: &Path) -> [PathBuf; 4] {
         [
             pager_header_path_v0(data_path),
@@ -604,20 +586,17 @@ pub mod retired {
             pager_meta_shadow_path_v0(data_path),
         ]
     }
-
     pub fn first_present_phase1_sidecar(data_path: &Path) -> Option<PathBuf> {
         phase1_sidecar_paths(data_path)
             .into_iter()
             .find(|path| path.exists())
     }
-
     pub fn phase3_dwb_sidecar_paths(data_path: &Path) -> [PathBuf; 2] {
         [
             pager_dwb_path_v0(data_path),
             pager_dwb_shadow_path_v0(data_path),
         ]
     }
-
     pub fn first_present_phase3_dwb_sidecar(data_path: &Path) -> Option<PathBuf> {
         phase3_dwb_sidecar_paths(data_path)
             .into_iter()
@@ -861,11 +840,9 @@ fn sanitize_export_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn derives_standard_sidecars_next_to_database() {
         let path = Path::new("/var/lib/reddb/main.rdb");
-
         assert_eq!(
             support_dir_for(path),
             PathBuf::from("/var/lib/reddb/main.rdb.red")
@@ -1055,12 +1032,10 @@ mod tests {
             PathBuf::from("/var/lib/reddb/main.serverless/main/cache")
         );
     }
-
     #[test]
     fn derives_dedicated_support_sidecars() {
         let path = Path::new("/var/lib/reddb/main.rdb");
         let support = support_dir_for(path);
-
         assert_eq!(
             unified_wal_path_in(&support, path),
             PathBuf::from("/var/lib/reddb/main.rdb.red/wal/main.rdb-uwal")
@@ -1074,7 +1049,6 @@ mod tests {
             PathBuf::from("/var/lib/reddb/main.rdb.red/tmp/main.rdb-tmp")
         );
     }
-
     #[test]
     fn derives_primary_replica_segment_names() {
         assert_eq!(
@@ -1086,14 +1060,12 @@ mod tests {
             PathBuf::from("relay-00000000000000000010-00000000000000000020.redwal")
         );
     }
-
     #[test]
     fn the_live_pager_sidecar_set_is_empty_after_phase3() {
         let path = Path::new("/var/lib/reddb/main.rdb");
         let expected: [PathBuf; 0] = [];
         assert_eq!(pager_shadow_sidecar_paths(path), expected);
     }
-
     #[test]
     fn retired_phase1_and_phase3_names_stay_reachable_only_for_migration_and_refusal() {
         let path = Path::new("/var/lib/reddb/main.rdb");

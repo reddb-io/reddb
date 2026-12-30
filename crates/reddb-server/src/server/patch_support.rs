@@ -21,12 +21,10 @@ impl PatchValidationError {
             message: message.into(),
         }
     }
-
     pub(crate) fn at(mut self, op_index: usize) -> Self {
         self.op_index = Some(op_index);
         self
     }
-
     pub(crate) fn with_pointer(mut self, pointer: String) -> Self {
         self.pointer = Some(pointer);
         self
@@ -64,7 +62,6 @@ pub(crate) fn parse_patch_payload(
             ));
         }
     };
-
     let operations = parse_patch_operations_inner(payload)?;
     Ok(ParsedPatchPayload {
         operations,
@@ -78,7 +75,6 @@ fn parse_patch_operations_inner(
     let Some(value) = payload.get("operations") else {
         return Ok(Vec::new());
     };
-
     let operations = match value {
         JsonValue::Null => return Ok(Vec::new()),
         JsonValue::Array(operations) => operations,
@@ -89,11 +85,9 @@ fn parse_patch_operations_inner(
             ));
         }
     };
-
     if operations.is_empty() {
         return Ok(Vec::new());
     }
-
     let mut parsed = Vec::with_capacity(operations.len());
     for (index, operation) in operations.iter().enumerate() {
         let JsonValue::Object(operation) = operation else {
@@ -103,7 +97,6 @@ fn parse_patch_operations_inner(
             )
             .at(index));
         };
-
         let op_raw = operation
             .get("op")
             .and_then(JsonValue::as_str)
@@ -115,7 +108,6 @@ fn parse_patch_operations_inner(
                 .at(index)
             })?;
         let op = parse_patch_operation_type(op_raw).map_err(|err| err.at(index))?;
-
         let path_raw = operation
             .get("path")
             .and_then(JsonValue::as_str)
@@ -128,7 +120,6 @@ fn parse_patch_operations_inner(
             })?;
         let path = parse_patch_path(path_raw).map_err(|err| err.at(index))?;
         let pointer = pointer_string(&path);
-
         match op {
             PatchOperationType::Set | PatchOperationType::Replace => {
                 let value = operation.get("value").cloned().ok_or_else(|| {
@@ -146,14 +137,15 @@ fn parse_patch_operations_inner(
                 });
             }
             PatchOperationType::Unset => {
-                if operation.contains_key("value") {
-                    return Err(PatchValidationError::new(
+                crate::bail_if!(
+                    operation.contains_key("value"),
+                    PatchValidationError::new(
                         "PATCH_OP_INVALID",
                         "unset operations must not include a 'value' field",
                     )
                     .at(index)
-                    .with_pointer(pointer));
-                }
+                    .with_pointer(pointer)
+                );
                 parsed.push(PatchOperation {
                     op,
                     path,
@@ -162,7 +154,6 @@ fn parse_patch_operations_inner(
             }
         }
     }
-
     Ok(parsed)
 }
 
@@ -180,45 +171,36 @@ fn parse_patch_operation_type(raw: &str) -> Result<PatchOperationType, PatchVali
 
 fn parse_patch_path(path: &str) -> Result<Vec<String>, PatchValidationError> {
     let value = path.trim();
-    if value.is_empty() {
-        return Err(
-            PatchValidationError::new("PATCH_PATH_INVALID", "patch path cannot be empty")
-                .with_pointer(String::new()),
-        );
-    }
+    crate::bail_if!(
+        value.is_empty(),
+        PatchValidationError::new("PATCH_PATH_INVALID", "patch path cannot be empty")
+            .with_pointer(String::new())
+    );
     let normalized = value.strip_prefix('/').unwrap_or(value);
-    if normalized.is_empty() {
-        return Err(
-            PatchValidationError::new("PATCH_PATH_INVALID", "patch path cannot be empty")
-                .with_pointer(String::from("/")),
-        );
-    }
+    crate::bail_if!(
+        normalized.is_empty(),
+        PatchValidationError::new("PATCH_PATH_INVALID", "patch path cannot be empty")
+            .with_pointer(String::from("/"))
+    );
     let mut out = Vec::new();
     for raw_segment in normalized.split('/') {
-        if raw_segment.is_empty() {
-            return Err(PatchValidationError::new(
-                "PATCH_PATH_INVALID",
-                "patch path contains empty segment",
-            )
-            .with_pointer(value.to_string()));
-        }
+        crate::bail_if!(
+            raw_segment.is_empty(),
+            PatchValidationError::new("PATCH_PATH_INVALID", "patch path contains empty segment",)
+                .with_pointer(value.to_string())
+        );
         out.push(raw_segment.replace("~1", "/").replace("~0", "~"));
     }
     Ok(out)
 }
 
 pub(crate) fn patch_error_response(status: u16, err: &PatchValidationError) -> HttpResponse {
-    let mut object = Map::new();
-    object.insert("ok".to_string(), JsonValue::Bool(false));
-    object.insert("code".to_string(), JsonValue::String(err.code.to_string()));
-    object.insert(
-        "error".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&err.message),
-    );
-    object.insert(
-        "message".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&err.message),
-    );
+    let mut object = crate::json_map!({
+        "ok": false,
+        "code": err.code.to_string(),
+        "error": crate::json_field::SerializedJsonField::tainted(&err.message),
+        "message": crate::json_field::SerializedJsonField::tainted(&err.message),
+    });
     if let Some(index) = err.op_index {
         object.insert("op_index".to_string(), JsonValue::Number(index as f64));
     }
@@ -229,14 +211,10 @@ pub(crate) fn patch_error_response(status: u16, err: &PatchValidationError) -> H
 }
 
 pub(crate) fn patch_dry_run_response(operations: usize) -> HttpResponse {
-    let mut object = Map::new();
-    object.insert("ok".to_string(), JsonValue::Bool(true));
-    object.insert("dry_run".to_string(), JsonValue::Bool(true));
-    object.insert(
-        "operations".to_string(),
-        JsonValue::Number(operations as f64),
-    );
-    json_response(200, JsonValue::Object(object))
+    json_response(
+        200,
+        crate::json!({ "ok": true, "dry_run": true, "operations": operations as f64 }),
+    )
 }
 
 pub(crate) fn kv_value_to_json_value(

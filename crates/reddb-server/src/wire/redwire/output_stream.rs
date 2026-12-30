@@ -48,20 +48,14 @@ impl StreamRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub async fn register(&self, stream_id: u16) -> Result<oneshot::Receiver<()>, RegisterError> {
-        if stream_id == 0 {
-            return Err(RegisterError::ReservedStreamId);
-        }
+        crate::bail_if!(stream_id == 0, RegisterError::ReservedStreamId);
         let mut guard = self.inner.lock().await;
-        if guard.contains_key(&stream_id) {
-            return Err(RegisterError::StreamInUse);
-        }
+        crate::bail_if!(guard.contains_key(&stream_id), RegisterError::StreamInUse);
         let (tx, rx) = oneshot::channel();
         guard.insert(stream_id, tx);
         Ok(rx)
     }
-
     pub async fn cancel(&self, stream_id: u16) -> bool {
         let mut guard = self.inner.lock().await;
         match guard.remove(&stream_id) {
@@ -72,12 +66,10 @@ impl StreamRegistry {
             None => false,
         }
     }
-
     pub async fn unregister(&self, stream_id: u16) {
         let mut guard = self.inner.lock().await;
         guard.remove(&stream_id);
     }
-
     pub async fn active_count(&self) -> usize {
         self.inner.lock().await.len()
     }
@@ -151,7 +143,6 @@ pub async fn run_output_stream(
         }
     };
     let snapshot_lsn = runtime.cdc_current_lsn();
-
     let lease = match outs::open_stream(config, snapshot_lsn, in_transaction, &clock) {
         Ok(l) => l,
         Err(OpenStreamError::TransactionActive) => {
@@ -169,15 +160,14 @@ pub async fn run_output_stream(
             return;
         }
     };
-    let ack = match reddb_wire::redwire::stream::build_open_ack_frame(
+    let Ok(ack) = reddb_wire::redwire::stream::build_open_ack_frame(
         correlation_id,
         stream_id,
         lease.id,
         lease.snapshot_lsn,
         false,
-    ) {
-        Ok(f) => f,
-        Err(_) => return,
+    ) else {
+        return;
     };
     if send.send_frame(ack).await.is_err() {
         return;
@@ -208,7 +198,6 @@ pub async fn run_output_stream(
     let mut row_count: u64 = 0;
     let mut cancelled = false;
     let mut had_error: Option<(String, String)> = None;
-
     match result {
         Ok(qr) => {
             for record in &qr.result.records {
@@ -258,7 +247,6 @@ pub async fn run_output_stream(
             had_error = Some(("query_failed".to_string(), err.to_string()));
         }
     }
-
     if let Some((code, message)) = had_error {
         if let Ok(frame) = reddb_wire::redwire::stream::build_stream_error_frame(
             correlation_id,
@@ -297,7 +285,6 @@ impl FrameTx {
             failure: tokio::sync::watch::channel(false).0,
         }
     }
-
     pub(crate) fn spawn_writer<W>(
         &self,
         mut receiver: tokio::sync::mpsc::Receiver<bytes::Bytes>,
@@ -339,11 +326,9 @@ impl FrameTx {
             }
         })
     }
-
     pub(crate) async fn failed(&self) {
         let _ = self.failure.subscribe().wait_for(|value| *value).await;
     }
-
     pub async fn send_frame(&self, frame: Frame) -> std::io::Result<()> {
         let result = self.send_frame_inner(frame).await;
         if result.is_err() {
@@ -351,7 +336,6 @@ impl FrameTx {
         }
         result
     }
-
     pub(crate) async fn send_legacy_response(
         &self,
         response: crate::wire::listener::LegacyQueryResponse,
@@ -365,16 +349,16 @@ impl FrameTx {
         }
         result
     }
-
     async fn send_legacy_response_inner(
         &self,
         response: crate::wire::listener::LegacyQueryResponse,
         correlation_id: u64,
     ) -> std::io::Result<()> {
         use reddb_wire::redwire::builder::BorrowedLegacyReply;
-        if *self.failure.borrow() {
-            return Err(std::io::Error::other("redwire: write channel failed"));
-        }
+        crate::bail_if!(
+            *self.failure.borrow(),
+            std::io::Error::other("redwire: write channel failed")
+        );
         let capacity = BorrowedLegacyReply::new(&response, correlation_id)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?
             .encoded_len();
@@ -394,12 +378,12 @@ impl FrameTx {
             })?;
         self.send_bytes(bytes).await
     }
-
     async fn send_frame_inner(&self, mut frame: Frame) -> std::io::Result<()> {
         use reddb_wire::redwire::{Flags, FRAME_HEADER_SIZE, MAX_FRAME_SIZE};
-        if *self.failure.borrow() {
-            return Err(std::io::Error::other("redwire: write channel failed"));
-        }
+        crate::bail_if!(
+            *self.failure.borrow(),
+            std::io::Error::other("redwire: write channel failed")
+        );
         frame.flags = Flags::from_bits(frame.flags.bits() & !Flags::COMPRESSED.bits());
         let capacity = frame
             .payload
@@ -426,7 +410,6 @@ impl FrameTx {
             })?;
         self.send_bytes(bytes).await
     }
-
     async fn send_bytes(&self, bytes: bytes::Bytes) -> std::io::Result<()> {
         tokio::select! {
             biased;
@@ -443,42 +426,39 @@ mod memory_tests;
 mod tests {
     use super::*;
     use reddb_wire::redwire::MessageKind;
-
     #[tokio::test]
     async fn outbound_memory_survives_queue_receive_and_response_clones() {
         use crate::storage::memory_pools::MemoryPool;
         let runtime = RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory().with_memory_budget(1024 * 1024),
         )
-        .expect("bounded runtime");
+        .expect("");
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let runtime = Arc::new(runtime);
         let sender = FrameTx::new(tx, Arc::clone(&runtime));
         sender
             .send_frame(
                 reddb_wire::redwire::build_reply_frame(7, MessageKind::Result, vec![1; 128 * 1024])
-                    .expect("reply fixture"),
+                    .expect(""),
             )
             .await
-            .expect("admitted response");
+            .expect("");
         assert!(
             runtime
                 .memory_accounting()
                 .used_bytes(MemoryPool::QueryBuffers)
-                >= 128 * 1024,
-            "queued encoded responses must remain charged to the runtime budget"
+                >= 128 * 1024
         );
-        let bytes = rx.recv().await.expect("queued response");
+        let bytes = rx.recv().await.expect("");
         let copy = bytes.clone();
         drop(bytes);
         assert!(
             runtime
                 .memory_accounting()
                 .used_bytes(MemoryPool::QueryBuffers)
-                >= copy.len() as u64,
-            "socket ownership and clones must retain admission after dequeue"
+                >= copy.len() as u64
         );
-        let (frame, consumed) = reddb_wire::redwire::decode_frame(&copy).expect("wire bytes");
+        let (frame, consumed) = reddb_wire::redwire::decode_frame(&copy).expect("");
         assert_eq!(consumed, copy.len());
         assert_eq!(frame.correlation_id, 7);
         assert_eq!(frame.payload, vec![1; 128 * 1024]);
@@ -490,14 +470,12 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn parse_open_stream_accepts_minimal_payload() {
         let req = parse_open_stream(br#"{"sql":"SELECT 1"}"#).unwrap();
         assert_eq!(req.sql, "SELECT 1");
         assert!(req.opts_raw.is_empty());
     }
-
     #[test]
     fn parse_open_stream_captures_opts_opaque() {
         let req =
@@ -505,7 +483,6 @@ mod tests {
         assert_eq!(req.sql, "SELECT 1");
         assert!(!req.opts_raw.is_empty());
     }
-
     #[test]
     fn parse_open_stream_rejects_non_object() {
         assert!(matches!(
@@ -513,7 +490,6 @@ mod tests {
             Err(OpenStreamParseError::NotObject)
         ));
     }
-
     #[test]
     fn parse_open_stream_rejects_missing_sql() {
         assert!(matches!(
@@ -521,7 +497,6 @@ mod tests {
             Err(OpenStreamParseError::MissingSql)
         ));
     }
-
     #[test]
     fn parse_open_stream_rejects_empty_sql() {
         assert!(matches!(
@@ -529,7 +504,6 @@ mod tests {
             Err(OpenStreamParseError::EmptySql)
         ));
     }
-
     #[test]
     fn parse_open_stream_rejects_invalid_json() {
         assert!(matches!(
@@ -537,19 +511,16 @@ mod tests {
             Err(OpenStreamParseError::NotJson)
         ));
     }
-
     #[test]
     fn parse_stream_cancel_with_reason() {
         let r = parse_stream_cancel(br#"{"reason":"client-abort"}"#);
         assert_eq!(r.reason.as_deref(), Some("client-abort"));
     }
-
     #[test]
     fn parse_stream_cancel_empty_payload_is_default() {
         assert_eq!(parse_stream_cancel(b""), StreamCancelRequest::default());
         assert_eq!(parse_stream_cancel(b"{}"), StreamCancelRequest::default());
     }
-
     #[tokio::test]
     async fn registry_rejects_reserved_id_and_duplicates() {
         let r = StreamRegistry::new();
@@ -564,7 +535,6 @@ mod tests {
         ));
         assert_eq!(r.active_count().await, 1);
     }
-
     #[tokio::test]
     async fn registry_cancel_signals_named_stream_only() {
         let r = StreamRegistry::new();
@@ -574,17 +544,15 @@ mod tests {
         assert!(rx1.await.is_ok());
         match rx2.try_recv() {
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-            other => panic!("stream 2 should not be cancelled: {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert_eq!(r.active_count().await, 1);
     }
-
     #[tokio::test]
     async fn registry_cancel_unknown_returns_false() {
         let r = StreamRegistry::new();
         assert!(!r.cancel(99).await);
     }
-
     #[tokio::test]
     async fn registry_unregister_is_idempotent() {
         let r = StreamRegistry::new();
@@ -593,7 +561,6 @@ mod tests {
         r.unregister(1).await;
         assert_eq!(r.active_count().await, 0);
     }
-
     #[test]
     fn build_stream_error_frame_carries_stream_id_and_correlation() {
         let frame = build_stream_error_frame(99, 7, "unknown_stream", "no such stream").unwrap();

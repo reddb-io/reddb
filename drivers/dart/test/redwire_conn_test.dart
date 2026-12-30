@@ -2,21 +2,16 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
-
 import 'package:reddb/reddb.dart';
 import 'package:reddb/src/redwire/conn.dart';
 import 'package:reddb/src/redwire/frame.dart' as f;
 import 'package:reddb/src/redwire/value_codec.dart';
 import 'package:test/test.dart';
-
 class _FakeServer {
   _FakeServer._(this._sock);
-
   final ServerSocket _sock;
-
   String get host => _sock.address.address;
   int get port => _sock.port;
-
   static Future<_FakeServer> start(
     Future<void> Function(Socket s, _FrameReader r) handler,
   ) async {
@@ -33,10 +28,8 @@ class _FakeServer {
     });
     return fake;
   }
-
   Future<void> close() => _sock.close();
 }
-
 class _FrameReader {
   _FrameReader(Socket sock) {
     _sub = sock.listen((data) {
@@ -50,27 +43,23 @@ class _FrameReader {
       _drainErrors(StateError('eof'));
     });
   }
-
   late final StreamSubscription<Uint8List> _sub;
   final BytesBuilder _buf = BytesBuilder(copy: false);
   final List<_Pending> _waiters = [];
   bool _eof = false;
   Object? _err;
-
   Future<Uint8List> readPreamble() {
     final c = Completer<Uint8List>();
     _waiters.add(_Pending.preamble(c));
     _drain();
     return c.future;
   }
-
   Future<f.Frame> readFrame() {
     final c = Completer<f.Frame>();
     _waiters.add(_Pending.frame(c));
     _drain();
     return c.future;
   }
-
   void _drain() {
     while (_waiters.isNotEmpty && _buf.length > 0) {
       final w = _waiters.first;
@@ -109,7 +98,6 @@ class _FrameReader {
       _drainErrors(_err ?? StateError('eof'));
     }
   }
-
   void _drainErrors(Object err) {
     while (_waiters.isNotEmpty) {
       final w = _waiters.removeAt(0);
@@ -124,14 +112,11 @@ class _FrameReader {
       }
     }
   }
-
   Future<void> close() async {
     await _sub.cancel();
   }
 }
-
 enum _PendingKind { preamble, frame }
-
 class _Pending {
   _Pending.preamble(Completer<Uint8List> c)
       : kind = _PendingKind.preamble,
@@ -141,12 +126,10 @@ class _Pending {
       : kind = _PendingKind.frame,
         preambleCompleter = null,
         frameCompleter = c;
-
   final _PendingKind kind;
   final Completer<Uint8List>? preambleCompleter;
   final Completer<f.Frame>? frameCompleter;
 }
-
 Future<void> _writeFrameOnSocket(
   Socket s,
   int kind,
@@ -157,7 +140,6 @@ Future<void> _writeFrameOnSocket(
   s.add(f.encodeFrame(frame));
   await s.flush();
 }
-
 void main() {
   group('RedwireConn handshake', () {
     test('anonymous handshake → query → ping → close', () async {
@@ -165,27 +147,22 @@ void main() {
         final preamble = await reader.readPreamble();
         expect(preamble[0], MAGIC);
         expect(preamble[1], SUPPORTED_VERSION);
-
         final hello = await reader.readFrame();
         expect(hello.kind, MessageKind.hello);
-
         await _writeFrameOnSocket(
           sock,
           MessageKind.helloAck,
           hello.correlationId,
           Uint8List.fromList(utf8.encode(jsonEncode({'auth': 'anonymous'}))),
         );
-
         final authResp = await reader.readFrame();
         expect(authResp.kind, MessageKind.authResponse);
-
         await _writeFrameOnSocket(
           sock,
           MessageKind.authOk,
           authResp.correlationId,
           Uint8List.fromList(utf8.encode(jsonEncode({'session_id': 'sess-1'}))),
         );
-
         try {
           while (true) {
             final req = await reader.readFrame();
@@ -214,7 +191,6 @@ void main() {
         } catch (_) {
         }
       });
-
       try {
         final conn = await RedwireConn.connect(host: server.host, port: server.port);
         final raw = await conn.query('SELECT 1');
@@ -226,7 +202,6 @@ void main() {
         await server.close();
       }
     });
-
     test('query with params uses QueryWithParams frame', () async {
       final server = await _FakeServer.start((sock, reader) async {
         await reader.readPreamble();
@@ -242,7 +217,6 @@ void main() {
             })),
           ),
         );
-
         final authResp = await reader.readFrame();
         await _writeFrameOnSocket(
           sock,
@@ -255,7 +229,6 @@ void main() {
             })),
           ),
         );
-
         final req = await reader.readFrame();
         expect(req.kind, MessageKind.queryWithParams);
         final payload = req.payload;
@@ -280,7 +253,6 @@ void main() {
         expect(payload[offset], ValueCodec.tagNull);
         offset += 1;
         expect(payload[offset], ValueCodec.tagVector);
-
         await _writeFrameOnSocket(
           sock,
           MessageKind.result,
@@ -288,7 +260,6 @@ void main() {
           Uint8List.fromList(utf8.encode(jsonEncode({'records': <Object?>[]}))),
         );
       });
-
       try {
         final conn = await RedwireConn.connect(host: server.host, port: server.port);
         expect(conn.supportsParams, isTrue);
@@ -305,7 +276,6 @@ void main() {
         await server.close();
       }
     });
-
     test('query with params requires FeatureParams', () async {
       final server = await _FakeServer.start((sock, reader) async {
         await reader.readPreamble();
@@ -316,7 +286,6 @@ void main() {
           hello.correlationId,
           Uint8List.fromList(utf8.encode(jsonEncode({'auth': 'anonymous'}))),
         );
-
         final authResp = await reader.readFrame();
         await _writeFrameOnSocket(
           sock,
@@ -327,7 +296,6 @@ void main() {
           ),
         );
       });
-
       try {
         final conn = await RedwireConn.connect(host: server.host, port: server.port);
         expect(conn.supportsParams, isFalse);
@@ -340,7 +308,6 @@ void main() {
         await server.close();
       }
     });
-
     test('empty params use full-result envelope on capable servers', () async {
       final server = await _FakeServer.start((sock, reader) async {
         await reader.readPreamble();
@@ -356,7 +323,6 @@ void main() {
             })),
           ),
         );
-
         final authResp = await reader.readFrame();
         await _writeFrameOnSocket(
           sock,
@@ -366,7 +332,6 @@ void main() {
             utf8.encode(jsonEncode({'session_id': 'sess-legacy'})),
           ),
         );
-
         final req = await reader.readFrame();
         expect(req.kind, MessageKind.queryWithParams);
         expect(req.payload, ValueCodec.encodeQueryWithParams('SELECT 1', []));
@@ -377,7 +342,6 @@ void main() {
           Uint8List.fromList(utf8.encode('{}')),
         );
       });
-
       try {
         final conn = await RedwireConn.connect(host: server.host, port: server.port);
         await conn.query('SELECT 1', params: const []);
@@ -386,7 +350,6 @@ void main() {
         await server.close();
       }
     });
-
     test('bearer handshake', () async {
       const expectedToken = 'sk-test-token';
       final server = await _FakeServer.start((sock, reader) async {
@@ -425,7 +388,6 @@ void main() {
         await server.close();
       }
     });
-
     test('AuthFail at HelloAck surfaces AuthRefused', () async {
       final server = await _FakeServer.start((sock, reader) async {
         await reader.readPreamble();
@@ -446,7 +408,6 @@ void main() {
         await server.close();
       }
     });
-
     test('AuthFail at AuthOk surfaces AuthRefused', () async {
       final server = await _FakeServer.start((sock, reader) async {
         await reader.readPreamble();

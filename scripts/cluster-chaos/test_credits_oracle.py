@@ -1,7 +1,5 @@
 """Fast offline unit tests for ADR 0089 AI credits escrow oracle & workload discovery."""
-
 from __future__ import annotations
-
 from contextlib import redirect_stdout
 import io
 import json
@@ -10,11 +8,9 @@ import re
 import sys
 import tempfile
 import unittest
-
 _CHAOS_DIR = Path(__file__).resolve().parent
 if str(_CHAOS_DIR) not in sys.path:
     sys.path.insert(0, str(_CHAOS_DIR))
-
 from harness.journal import Journal
 from harness.runner import discover_scenarios, select_scenarios
 from oracles.credits_oracle import (
@@ -38,7 +34,6 @@ from oracles.credits_oracle import (
 )
 import qualify
 from scenarios.workload_credits import ClusterAllocationStore
-
 class CreditsEscrowOracleTest(unittest.TestCase):
     def test_adr0089_exact_arithmetic_and_failover_fencing(self):
         t0 = 1_000_000
@@ -49,26 +44,21 @@ class CreditsEscrowOracleTest(unittest.TestCase):
         )
         self.assertEqual(oracle.free_pool(), 100)
         self.assertEqual(oracle.account().version, 0)
-
         g1 = oracle.issue_grant("g1", "sa-east-1", "holder-a", 60, expires_at_ms=t0 + 60_000)
         g2 = oracle.issue_grant("g2", "us-east-1", "holder-b", 25, expires_at_ms=t0 + 30_000)
         self.assertEqual(g1.holder_epoch, 1)
         self.assertEqual(g2.holder_epoch, 1)
         self.assertEqual(oracle.free_pool(), 15)
         self.assertEqual(oracle.account().version, 2)
-
         same_g1 = oracle.issue_grant("g1", "sa-east-1", "holder-a", 60, expires_at_ms=t0 + 60_000)
         self.assertIs(same_g1, g1)
         self.assertEqual(oracle.free_pool(), 15)
         self.assertEqual(oracle.account().version, 2)
-
         with self.assertRaises(GrantConflictError):
             oracle.issue_grant("g1", "sa-east-1", "holder-a", 50, expires_at_ms=t0 + 60_000)
-
         with self.assertRaises(CapExceededError):
             oracle.issue_grant("g3", "eu-west-1", "holder-c", 16, expires_at_ms=t0 + 60_000)
         self.assertEqual(oracle.free_pool(), 15)
-
         oracle.reserve("g1", "holder-a", 1, "req-1", 50, now_ms=t0 + 100)
         self.assertEqual(oracle.grant("g1").remaining_spendable(), 10)
         ver_after_reserve = oracle.account().version
@@ -76,38 +66,31 @@ class CreditsEscrowOracleTest(unittest.TestCase):
         self.assertEqual(oracle.account().version, ver_after_reserve)
         with self.assertRaises(ReservationConflictError):
             oracle.reserve("g1", "holder-a", 1, "req-1", 55, now_ms=t0 + 100)
-
         with self.assertRaises(InvalidAmountError):
             oracle.settle("g1", "holder-a", 1, "req-1", 51)
-
         oracle.settle("g1", "holder-a", 1, "req-1", 40)
         self.assertEqual(oracle.grant("g1").settled, 40)
         self.assertEqual(oracle.grant("g1").remaining_spendable(), 20)
         self.assertEqual(oracle.account().settled_total, 40)
         self.assertEqual(oracle.free_pool(), 15)
-
         ver_after_settle = oracle.account().version
         oracle.settle("g1", "holder-a", 1, "req-1", 40)
         self.assertEqual(oracle.account().version, ver_after_settle)
         self.assertEqual(oracle.grant("g1").settled, 40)
         self.assertEqual(oracle.account().settled_total, 40)
         self.assertEqual(oracle.free_pool(), 15)
-
         with self.assertRaises(ConflictingSettlementError):
             oracle.settle("g1", "holder-a", 1, "req-1", 41)
         with self.assertRaises(ConflictingSettlementError):
             oracle.settle("g1", "holder-a", 1, "req-1", 39)
-
         with self.assertRaises(ReservationNotFoundError):
             oracle.settle("g1", "holder-a", 1, "req-missing", 5)
-
         oracle.begin_return("g1", "holder-a", 1, 20)
         self.assertEqual(oracle.grant("g1").state, "returning")
         self.assertEqual(oracle.grant("g1").holder_epoch, 2)
         self.assertEqual(oracle.grant("g1").pending_return, 20)
         self.assertEqual(oracle.grant("g1").remaining_spendable(), 0)
         self.assertEqual(oracle.free_pool(), 15)
-
         with self.assertRaises(StaleHolderError):
             oracle.reserve("g1", "holder-a", 1, "req-stale", 1, now_ms=t0 + 200)
         with self.assertRaises(StaleHolderError):
@@ -116,16 +99,13 @@ class CreditsEscrowOracleTest(unittest.TestCase):
             oracle.begin_return("g1", "holder-a", 1, 5)
         with self.assertRaises(GrantStateError):
             oracle.reserve("g1", "holder-a", 2, "req-during-return", 1, now_ms=t0 + 200)
-
         oracle.complete_return("g1", 20)
         self.assertEqual(oracle.grant("g1").state, "closed")
         self.assertEqual(oracle.grant("g1").allocated, 40)
         self.assertEqual(oracle.grant("g1").pending_return, 0)
         self.assertEqual(oracle.free_pool(), 35)
-
         with self.assertRaises(GrantStateError):
             oracle.complete_return("g1", 20)
-
     def test_expiry_stops_spending_and_holds_uncertain_until_reconciled(self):
         t0 = 2_000_000
         oracle = CreditsEscrowOracle(org_id="org-exp", billing_window="2026-12", cap=100)
@@ -136,36 +116,27 @@ class CreditsEscrowOracleTest(unittest.TestCase):
         oracle.begin_return("g1", "holder-a", 1, 20)
         oracle.complete_return("g1", 20)
         self.assertEqual(oracle.free_pool(), 35)
-
         oracle.reserve("g2", "holder-b", 1, "req-g2-inflight", 10, now_ms=t0 + 10_000)
-
         with self.assertRaises(GrantStateError):
             oracle.expire_without_final_report("g2", now_ms=t0 + 29_999)
-
         with self.assertRaises(GrantExpiredError):
             oracle.reserve("g2", "holder-b", 1, "req-g2-late", 1, now_ms=t0 + 30_000)
-
         oracle.expire_without_final_report("g2", now_ms=t0 + 30_000)
         self.assertEqual(oracle.grant("g2").state, "expired_unreconciled")
         self.assertEqual(oracle.grant("g2").holder_epoch, 2)
         self.assertEqual(oracle.grant("g2").uncertain_amount, 25)
         self.assertEqual(oracle.free_pool(), 35)
-
         ver = oracle.account().version
         oracle.expire_without_final_report("g2", now_ms=t0 + 31_000)
         self.assertEqual(oracle.account().version, ver)
-
         with self.assertRaises(CapExceededError):
             oracle.issue_grant("g3", "sa-east-1", "holder-a", 36, expires_at_ms=t0 + 90_000)
-
         with self.assertRaises(StaleHolderError):
             oracle.reserve("g2", "holder-b", 1, "req-after", 1, now_ms=t0 + 31_000)
         with self.assertRaises(GrantExpiredError):
             oracle.reserve("g2", "holder-b", 2, "req-after", 1, now_ms=t0 + 31_000)
-
         with self.assertRaises(InvalidAmountError):
             oracle.reconcile_expired_grant("g2", 26)
-
         oracle.reconcile_expired_grant("g2", 7)
         self.assertEqual(oracle.grant("g2").state, "closed")
         self.assertEqual(oracle.grant("g2").settled, 7)
@@ -173,35 +144,28 @@ class CreditsEscrowOracleTest(unittest.TestCase):
         self.assertEqual(oracle.grant("g2").uncertain_amount, 0)
         self.assertEqual(oracle.account().settled_total, 47)
         self.assertEqual(oracle.free_pool(), 53)
-
         with self.assertRaises(GrantStateError):
             oracle.reconcile_expired_grant("g2", 0)
-
     def test_zero_charge_settlement_partial_return_and_cas_version_guard(self):
         t0 = 3_000_000
         oracle = CreditsEscrowOracle(org_id="org-edge", billing_window="2026-12", cap=50)
         oracle.issue_grant("g1", "sa-east-1", "holder-a", 30, expires_at_ms=t0 + 60_000)
-
         oracle.reserve("g1", "holder-a", 1, "req-cancel", 20, now_ms=t0 + 100)
         self.assertEqual(oracle.grant("g1").remaining_spendable(), 10)
         oracle.settle("g1", "holder-a", 1, "req-cancel", 0)
         self.assertEqual(oracle.grant("g1").remaining_spendable(), 30)
         self.assertEqual(oracle.account().settled_total, 0)
-
         oracle.reserve("g1", "holder-a", 1, "req-active", 10, now_ms=t0 + 200)
         with self.assertRaises(InsufficientGrantBalanceError):
             oracle.begin_return("g1", "holder-a", 1, 21)
-
         oracle.begin_return("g1", "holder-a", 1, 10)
         oracle.complete_return("g1", 10)
         self.assertEqual(oracle.grant("g1").state, "active")
         self.assertEqual(oracle.grant("g1").holder_epoch, 2)
         self.assertEqual(oracle.grant("g1").allocated, 20)
         self.assertEqual(oracle.free_pool(), 30)
-
         with self.assertRaises(OptimisticCasError):
             oracle.settle("g1", "holder-a", 2, "req-active", 10, expected_version=0)
-
         oracle.settle(
             "g1",
             "holder-a",
@@ -211,47 +175,38 @@ class CreditsEscrowOracleTest(unittest.TestCase):
             expected_version=oracle.account().version,
         )
         self.assertEqual(oracle.account().settled_total, 10)
-
     def test_versioned_directory_freshness_rejects_stale_grant_authorization(self):
         t0 = 4_000_000
         directory = VersionedAccountDirectory(max_freshness_ms=2_000)
         directory.register_account("org-sp", "sa-east-1", version=1)
-
         oracle = CreditsEscrowOracle(
             org_id="org-sp",
             billing_window="2026-12",
             cap=100,
             directory=directory,
         )
-
         with self.assertRaises(StaleDirectoryError):
             oracle.issue_grant("g1", "sa-east-1", "holder-a", 20, t0 + 60_000, now_ms=t0)
-
         directory.fetch("org-sp", now_ms=t0)
         oracle.issue_grant("g1", "sa-east-1", "holder-a", 20, t0 + 60_000, now_ms=t0 + 2_000)
         self.assertEqual(oracle.free_pool(), 80)
-
         with self.assertRaises(StaleDirectoryError):
             oracle.issue_grant("g2", "sa-east-1", "holder-a", 20, t0 + 60_000, now_ms=t0 + 2_001)
         self.assertEqual(oracle.free_pool(), 80)
-
         directory.fetch("org-sp", now_ms=t0 + 2_500)
         directory.update_home("org-sp", "us-east-1")
         with self.assertRaises(StaleDirectoryError):
             oracle.issue_grant("g2", "us-east-1", "holder-b", 20, t0 + 60_000, now_ms=t0 + 2_600)
-
         directory.put_cached(
             DirectoryEntry("org-sp", "us-east-1", directory_version=2, fetched_at_ms=t0 + 9_000)
         )
         with self.assertRaises(StaleDirectoryError):
             oracle.issue_grant("g2", "us-east-1", "holder-b", 20, t0 + 60_000, now_ms=t0 + 3_000)
-
         refreshed = directory.fetch("org-sp", now_ms=t0 + 3_000)
         self.assertEqual(refreshed.home_region, "us-east-1")
         self.assertEqual(refreshed.directory_version, 2)
         oracle.issue_grant("g2", "us-east-1", "holder-b", 20, t0 + 60_000, now_ms=t0 + 3_100)
         self.assertEqual(oracle.free_pool(), 60)
-
     def test_negative_controls_and_persisted_parity_checks(self):
         results = CreditsEscrowOracle.verify_negative_controls()
         expected_controls = {
@@ -264,21 +219,17 @@ class CreditsEscrowOracleTest(unittest.TestCase):
         }
         self.assertEqual(set(results.keys()), expected_controls)
         self.assertTrue(all(results.values()))
-
         oracle = CreditsEscrowOracle(org_id="org-ser", billing_window="2026-12", cap=100)
         oracle.issue_grant("g1", "sa-east-1", "holder-a", 60, expires_at_ms=60_000)
         persisted = AllocationRecord.from_json(oracle.account().to_json())
         oracle.verify_persisted_account(persisted)
-
         tampered = AllocationRecord.from_json(oracle.account().to_json())
         tampered.free_pool = 55
         with self.assertRaises(InvariantViolationError):
             oracle.verify_persisted_account(tampered)
-
     def test_cluster_allocation_store_sql_cas_protocol_offline(self):
         """Exercise ClusterAllocationStore SQL INSERT/UPDATE-CAS/SELECT against an in-memory mock."""
         rows: dict[int, tuple[int, str]] = {}
-
         class _MockNodeClient:
             def sql(self, query: str):
                 ins = re.match(
@@ -292,7 +243,6 @@ class CreditsEscrowOracleTest(unittest.TestCase):
                         return {"ok": True, "affected_rows": 0, "result": {"records": []}}
                     rows[key] = (ver, payload)
                     return {"ok": True, "affected_rows": 1, "result": {"records": []}}
-
                 upd = re.match(
                     r"^UPDATE credit_allocations SET version = (\d+), payload = '(.*)' "
                     r"WHERE id = (\d+) AND version = (\d+) RETURNING id, version$",
@@ -312,7 +262,6 @@ class CreditsEscrowOracleTest(unittest.TestCase):
                         "affected_rows": 1,
                         "result": {"records": [{"values": {"id": key, "version": next_ver}}]},
                     }
-
                 sel = re.match(
                     r"^SELECT id, version, payload FROM credit_allocations WHERE id = (\d+)$",
                     query,
@@ -331,13 +280,11 @@ class CreditsEscrowOracleTest(unittest.TestCase):
                         },
                     }
                 raise AssertionError(f"unexpected SQL: {query}")
-
         with tempfile.TemporaryDirectory() as tmp:
             journal = Journal(Path(tmp) / "client.jsonl")
             store = ClusterAllocationStore({"node-1": _MockNodeClient()}, journal=journal)
             oracle = CreditsEscrowOracle(org_id="org-mock", billing_window="2026-12", cap=100)
             store.insert_initial("node-1", 42, oracle.account(), op_id="init")
-
             oracle.issue_grant("g1", "sa-east-1", "holder-a", 60, expires_at_ms=60_000)
             self.assertTrue(
                 store.cas_update("node-1", 42, 0, oracle.account(), op_id="cas-1")
@@ -350,24 +297,19 @@ class CreditsEscrowOracleTest(unittest.TestCase):
             loaded = store.read_account("node-1", 42)
             oracle.verify_persisted_account(loaded)
             journal.check([(42, loaded.to_json())])
-
 class CreditsScenarioDiscoveryTest(unittest.TestCase):
     def test_qualify_discovers_workload_credits_without_affecting_step01_or_ci(self):
         scenarios = discover_scenarios()
         names = [s.name for s in scenarios]
         self.assertIn("workload_credits.escrow", names)
-
         step01 = select_scenarios(scenarios, suites=["step01"])
         self.assertEqual([s.name for s in step01], ["step01.old", "step01.blank", "step01.partition"])
         self.assertTrue(all(s.ci for s in step01))
-
         credits_suite = select_scenarios(scenarios, suites=["workload_credits"])
         self.assertEqual([s.name for s in credits_suite], ["workload_credits.escrow"])
         self.assertFalse(credits_suite[0].ci)
-
         ci_selected = select_scenarios(scenarios, ci_only=True)
         self.assertNotIn("workload_credits.escrow", [s.name for s in ci_selected])
-
         plain_buf = io.StringIO()
         with redirect_stdout(plain_buf):
             rc = qualify.main(["--list"])
@@ -375,7 +317,6 @@ class CreditsScenarioDiscoveryTest(unittest.TestCase):
         plain_out = plain_buf.getvalue()
         self.assertIn("workload_credits.escrow", plain_out)
         self.assertIn("step01.old", plain_out)
-
         json_buf = io.StringIO()
         with redirect_stdout(json_buf):
             rc_json = qualify.main(["--list", "--json", "--suite", "workload_credits"])
@@ -385,6 +326,5 @@ class CreditsScenarioDiscoveryTest(unittest.TestCase):
         self.assertEqual(parsed[0]["name"], "workload_credits.escrow")
         self.assertEqual(parsed[0]["suite"], "workload_credits")
         self.assertFalse(parsed[0]["ci"])
-
 if __name__ == "__main__":
     unittest.main()

@@ -75,7 +75,6 @@ impl RuntimeSchemaPort for RedDBRuntime {
         };
         RedDBRuntime::execute_create_table(self, &raw_query, &query)
     }
-
     fn drop_table(&self, input: DropTableInput) -> RedDBResult<RuntimeQueryResult> {
         let raw_query = api_query("drop_table", &input.name);
         let query = DropTableQuery {
@@ -84,7 +83,6 @@ impl RuntimeSchemaPort for RedDBRuntime {
         };
         RedDBRuntime::execute_drop_table(self, &raw_query, &query)
     }
-
     fn create_timeseries(&self, input: CreateTimeSeriesInput) -> RedDBResult<RuntimeQueryResult> {
         let CreateTimeSeriesInput {
             name,
@@ -107,7 +105,6 @@ impl RuntimeSchemaPort for RedDBRuntime {
         };
         RedDBRuntime::execute_create_timeseries(self, &raw_query, &query)
     }
-
     fn drop_timeseries(&self, input: DropTimeSeriesInput) -> RedDBResult<RuntimeQueryResult> {
         let raw_query = api_query("drop_timeseries", &input.name);
         let query = DropTimeSeriesQuery {

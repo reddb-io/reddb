@@ -13,76 +13,35 @@ use crate::runtime::{
 };
 
 pub(crate) fn graph_neighborhood_json(result: &RuntimeGraphNeighborhoodResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "source".to_string(),
-        JsonValue::String(result.source.clone()),
-    );
-    object.insert(
-        "direction".to_string(),
-        JsonValue::String(graph_direction_to_str(result.direction).to_string()),
-    );
-    object.insert(
-        "max_depth".to_string(),
-        JsonValue::Number(result.max_depth as f64),
-    );
-    object.insert(
-        "nodes".to_string(),
-        JsonValue::Array(result.nodes.iter().map(graph_visit_json).collect()),
-    );
-    object.insert(
-        "edges".to_string(),
-        JsonValue::Array(result.edges.iter().map(graph_edge_json).collect()),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "source": result.source.clone(),
+        "direction": graph_direction_to_str(result.direction).to_string(),
+        "max_depth": result.max_depth as f64,
+        "nodes": JsonValue::Array(result.nodes.iter().map(graph_visit_json).collect()),
+        "edges": JsonValue::Array(result.edges.iter().map(graph_edge_json).collect()),
+    })
 }
 
 pub(crate) fn graph_traversal_json(result: &RuntimeGraphTraversalResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "source".to_string(),
-        JsonValue::String(result.source.clone()),
-    );
-    object.insert(
-        "direction".to_string(),
-        JsonValue::String(graph_direction_to_str(result.direction).to_string()),
-    );
-    object.insert(
-        "strategy".to_string(),
-        JsonValue::String(graph_traversal_strategy_to_str(result.strategy).to_string()),
-    );
-    object.insert(
-        "max_depth".to_string(),
-        JsonValue::Number(result.max_depth as f64),
-    );
-    object.insert(
-        "visits".to_string(),
-        JsonValue::Array(result.visits.iter().map(graph_visit_json).collect()),
-    );
-    object.insert(
-        "edges".to_string(),
-        JsonValue::Array(result.edges.iter().map(graph_edge_json).collect()),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "source": result.source.clone(),
+        "direction": graph_direction_to_str(result.direction).to_string(),
+        "strategy": graph_traversal_strategy_to_str(result.strategy).to_string(),
+        "max_depth": result.max_depth as f64,
+        "visits": JsonValue::Array(result.visits.iter().map(graph_visit_json).collect()),
+        "edges": JsonValue::Array(result.edges.iter().map(graph_edge_json).collect()),
+    })
 }
 
 pub(crate) fn graph_path_result_json(
     result: &RuntimeGraphPathResult,
     bidirectional: bool,
 ) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "source".to_string(),
-        JsonValue::String(result.source.clone()),
-    );
-    object.insert(
-        "target".to_string(),
-        JsonValue::String(result.target.clone()),
-    );
-    object.insert(
-        "direction".to_string(),
-        JsonValue::String(graph_direction_to_str(result.direction).to_string()),
-    );
+    let mut object = crate::json_map!({
+        "source": result.source.clone(),
+        "target": result.target.clone(),
+        "direction": graph_direction_to_str(result.direction).to_string(),
+    });
     let algorithm = if bidirectional {
         "bidirectional_bfs"
     } else {
@@ -118,15 +77,10 @@ pub(crate) fn graph_path_result_json(
 }
 
 pub(crate) fn graph_components_json(result: &RuntimeGraphComponentsResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "mode".to_string(),
-        JsonValue::String(graph_components_mode_to_str(result.mode).to_string()),
-    );
-    object.insert("count".to_string(), JsonValue::Number(result.count as f64));
-    object.insert(
-        "components".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "mode": graph_components_mode_to_str(result.mode).to_string(),
+        "count": result.count as f64,
+        "components": JsonValue::Array(
             result
                 .components
                 .iter()
@@ -149,40 +103,25 @@ pub(crate) fn graph_components_json(result: &RuntimeGraphComponentsResult) -> Js
                 })
                 .collect(),
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn graph_centrality_json(result: &RuntimeGraphCentralityResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "algorithm".to_string(),
-        JsonValue::String(graph_centrality_algorithm_to_str(result.algorithm).to_string()),
-    );
-    object.insert(
-        "normalized".to_string(),
-        result
+    crate::json!({
+        "algorithm": graph_centrality_algorithm_to_str(result.algorithm).to_string(),
+        "normalized": result
             .normalized
             .map(JsonValue::Bool)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "iterations".to_string(),
-        result
+        "iterations": result
             .iterations
             .map(|value| JsonValue::Number(value as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "converged".to_string(),
-        result
+        "converged": result
             .converged
             .map(JsonValue::Bool)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "scores".to_string(),
-        JsonValue::Array(
+        "scores": JsonValue::Array(
             result
                 .scores
                 .iter()
@@ -194,10 +133,7 @@ pub(crate) fn graph_centrality_json(result: &RuntimeGraphCentralityResult) -> Js
                 })
                 .collect(),
         ),
-    );
-    object.insert(
-        "degree_scores".to_string(),
-        JsonValue::Array(
+        "degree_scores": JsonValue::Array(
             result
                 .degree_scores
                 .iter()
@@ -220,48 +156,30 @@ pub(crate) fn graph_centrality_json(result: &RuntimeGraphCentralityResult) -> Js
                 })
                 .collect(),
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn graph_community_json(result: &RuntimeGraphCommunityResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "algorithm".to_string(),
-        JsonValue::String(graph_community_algorithm_to_str(result.algorithm).to_string()),
-    );
-    object.insert("count".to_string(), JsonValue::Number(result.count as f64));
-    object.insert(
-        "iterations".to_string(),
-        result
+    crate::json!({
+        "algorithm": graph_community_algorithm_to_str(result.algorithm).to_string(),
+        "count": result.count as f64,
+        "iterations": result
             .iterations
             .map(|value| JsonValue::Number(value as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "converged".to_string(),
-        result
+        "converged": result
             .converged
             .map(JsonValue::Bool)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "modularity".to_string(),
-        result
+        "modularity": result
             .modularity
             .map(JsonValue::Number)
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "passes".to_string(),
-        result
+        "passes": result
             .passes
             .map(|value| JsonValue::Number(value as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    object.insert(
-        "communities".to_string(),
-        JsonValue::Array(
+        "communities": JsonValue::Array(
             result
                 .communities
                 .iter()
@@ -284,16 +202,13 @@ pub(crate) fn graph_community_json(result: &RuntimeGraphCommunityResult) -> Json
                 })
                 .collect(),
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn graph_clustering_json(result: &RuntimeGraphClusteringResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("global".to_string(), JsonValue::Number(result.global));
-    object.insert(
-        "local".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "global": result.global,
+        "local": JsonValue::Array(
             result
                 .local
                 .iter()
@@ -305,27 +220,18 @@ pub(crate) fn graph_clustering_json(result: &RuntimeGraphClusteringResult) -> Js
                 })
                 .collect(),
         ),
-    );
-    object.insert(
-        "triangle_count".to_string(),
-        result
+        "triangle_count": result
             .triangle_count
             .map(|value| JsonValue::Number(value as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn graph_hits_json(result: &RuntimeGraphHitsResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "iterations".to_string(),
-        JsonValue::Number(result.iterations as f64),
-    );
-    object.insert("converged".to_string(), JsonValue::Bool(result.converged));
-    object.insert(
-        "hubs".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "iterations": result.iterations as f64,
+        "converged": result.converged,
+        "hubs": JsonValue::Array(
             result
                 .hubs
                 .iter()
@@ -337,10 +243,7 @@ pub(crate) fn graph_hits_json(result: &RuntimeGraphHitsResult) -> JsonValue {
                 })
                 .collect(),
         ),
-    );
-    object.insert(
-        "authorities".to_string(),
-        JsonValue::Array(
+        "authorities": JsonValue::Array(
             result
                 .authorities
                 .iter()
@@ -352,154 +255,75 @@ pub(crate) fn graph_hits_json(result: &RuntimeGraphHitsResult) -> JsonValue {
                 })
                 .collect(),
         ),
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn graph_cycles_json(result: &RuntimeGraphCyclesResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "limit_reached".to_string(),
-        JsonValue::Bool(result.limit_reached),
-    );
-    object.insert(
-        "cycles".to_string(),
-        JsonValue::Array(result.cycles.iter().map(graph_path_json).collect()),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "limit_reached": result.limit_reached,
+        "cycles": JsonValue::Array(result.cycles.iter().map(graph_path_json).collect()),
+    })
 }
 
 pub(crate) fn graph_topological_sort_json(result: &RuntimeGraphTopologicalSortResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("acyclic".to_string(), JsonValue::Bool(result.acyclic));
-    object.insert(
-        "ordered_nodes".to_string(),
-        JsonValue::Array(result.ordered_nodes.iter().map(graph_node_json).collect()),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "acyclic": result.acyclic,
+        "ordered_nodes": JsonValue::Array(result.ordered_nodes.iter().map(graph_node_json).collect()),
+    })
 }
 
 pub(crate) fn graph_properties_json(result: &RuntimeGraphPropertiesResult) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "node_count".to_string(),
-        JsonValue::Number(result.node_count as f64),
-    );
-    object.insert(
-        "edge_count".to_string(),
-        JsonValue::Number(result.edge_count as f64),
-    );
-    object.insert(
-        "self_loop_count".to_string(),
-        JsonValue::Number(result.self_loop_count as f64),
-    );
-    object.insert(
-        "negative_edge_count".to_string(),
-        JsonValue::Number(result.negative_edge_count as f64),
-    );
-    object.insert(
-        "connected_component_count".to_string(),
-        JsonValue::Number(result.connected_component_count as f64),
-    );
-    object.insert(
-        "weak_component_count".to_string(),
-        JsonValue::Number(result.weak_component_count as f64),
-    );
-    object.insert(
-        "strong_component_count".to_string(),
-        JsonValue::Number(result.strong_component_count as f64),
-    );
-    object.insert("is_empty".to_string(), JsonValue::Bool(result.is_empty));
-    object.insert(
-        "is_connected".to_string(),
-        JsonValue::Bool(result.is_connected),
-    );
-    object.insert(
-        "is_weakly_connected".to_string(),
-        JsonValue::Bool(result.is_weakly_connected),
-    );
-    object.insert(
-        "is_strongly_connected".to_string(),
-        JsonValue::Bool(result.is_strongly_connected),
-    );
-    object.insert(
-        "is_complete".to_string(),
-        JsonValue::Bool(result.is_complete),
-    );
-    object.insert(
-        "is_complete_directed".to_string(),
-        JsonValue::Bool(result.is_complete_directed),
-    );
-    object.insert("is_cyclic".to_string(), JsonValue::Bool(result.is_cyclic));
-    object.insert(
-        "is_circular".to_string(),
-        JsonValue::Bool(result.is_circular),
-    );
-    object.insert("is_acyclic".to_string(), JsonValue::Bool(result.is_acyclic));
-    object.insert("is_tree".to_string(), JsonValue::Bool(result.is_tree));
-    object.insert("density".to_string(), JsonValue::Number(result.density));
-    object.insert(
-        "density_directed".to_string(),
-        JsonValue::Number(result.density_directed),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "node_count": result.node_count as f64,
+        "edge_count": result.edge_count as f64,
+        "self_loop_count": result.self_loop_count as f64,
+        "negative_edge_count": result.negative_edge_count as f64,
+        "connected_component_count": result.connected_component_count as f64,
+        "weak_component_count": result.weak_component_count as f64,
+        "strong_component_count": result.strong_component_count as f64,
+        "is_empty": result.is_empty,
+        "is_connected": result.is_connected,
+        "is_weakly_connected": result.is_weakly_connected,
+        "is_strongly_connected": result.is_strongly_connected,
+        "is_complete": result.is_complete,
+        "is_complete_directed": result.is_complete_directed,
+        "is_cyclic": result.is_cyclic,
+        "is_circular": result.is_circular,
+        "is_acyclic": result.is_acyclic,
+        "is_tree": result.is_tree,
+        "density": result.density,
+        "density_directed": result.density_directed,
+    })
 }
 
 fn graph_visit_json(visit: &RuntimeGraphVisit) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("depth".to_string(), JsonValue::Number(visit.depth as f64));
-    object.insert("node".to_string(), graph_node_json(&visit.node));
-    JsonValue::Object(object)
+    crate::json!({ "depth": visit.depth as f64, "node": graph_node_json(&visit.node) })
 }
 
 fn graph_node_json(node: &RuntimeGraphNode) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::String(node.id.clone()));
-    object.insert("label".to_string(), JsonValue::String(node.label.clone()));
-    object.insert(
-        "node_type".to_string(),
-        JsonValue::String(node.node_type.clone()),
-    );
-    object.insert(
-        "out_edge_count".to_string(),
-        JsonValue::Number(node.out_edge_count as f64),
-    );
-    object.insert(
-        "in_edge_count".to_string(),
-        JsonValue::Number(node.in_edge_count as f64),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "id": node.id.clone(),
+        "label": node.label.clone(),
+        "node_type": node.node_type.clone(),
+        "out_edge_count": node.out_edge_count as f64,
+        "in_edge_count": node.in_edge_count as f64,
+    })
 }
 
 fn graph_edge_json(edge: &RuntimeGraphEdge) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("source".to_string(), JsonValue::String(edge.source.clone()));
-    object.insert("target".to_string(), JsonValue::String(edge.target.clone()));
-    object.insert(
-        "edge_type".to_string(),
-        JsonValue::String(edge.edge_type.clone()),
-    );
-    object.insert("weight".to_string(), JsonValue::Number(edge.weight as f64));
-    JsonValue::Object(object)
+    crate::json!({
+        "source": edge.source.clone(),
+        "target": edge.target.clone(),
+        "edge_type": edge.edge_type.clone(),
+        "weight": edge.weight as f64,
+    })
 }
 
 fn graph_path_json(path: &RuntimeGraphPath) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "hop_count".to_string(),
-        JsonValue::Number(path.hop_count as f64),
-    );
-    object.insert(
-        "total_weight".to_string(),
-        JsonValue::Number(path.total_weight),
-    );
-    object.insert(
-        "nodes".to_string(),
-        JsonValue::Array(path.nodes.iter().map(graph_node_json).collect()),
-    );
-    object.insert(
-        "edges".to_string(),
-        JsonValue::Array(path.edges.iter().map(graph_edge_json).collect()),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "hop_count": path.hop_count as f64,
+        "total_weight": path.total_weight,
+        "nodes": JsonValue::Array(path.nodes.iter().map(graph_node_json).collect()),
+        "edges": JsonValue::Array(path.edges.iter().map(graph_edge_json).collect()),
+    })
 }

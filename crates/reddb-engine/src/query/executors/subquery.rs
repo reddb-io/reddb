@@ -45,7 +45,6 @@ impl SubqueryDef {
             is_correlated: false,
         }
     }
-
     pub fn exists(id: usize, negated: bool) -> Self {
         Self {
             id,
@@ -60,7 +59,6 @@ impl SubqueryDef {
             is_correlated: false,
         }
     }
-
     pub fn in_list(id: usize, compare_var: Var, negated: bool) -> Self {
         Self {
             id,
@@ -75,7 +73,6 @@ impl SubqueryDef {
             is_correlated: false,
         }
     }
-
     pub fn with_outer_refs(mut self, refs: Vec<Var>) -> Self {
         self.outer_refs = refs;
         self.is_correlated = !self.outer_refs.is_empty();
@@ -124,7 +121,6 @@ impl SubqueryExecutor {
             cache: vec![SubqueryCache::Unevaluated; num_subqueries],
         }
     }
-
     pub fn eval_exists<F>(
         &mut self,
         def: &SubqueryDef,
@@ -145,14 +141,12 @@ impl SubqueryExecutor {
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::Boolean(exists);
         }
-
         if negated {
             !exists
         } else {
             exists
         }
     }
-
     pub fn eval_scalar<F>(
         &mut self,
         def: &SubqueryDef,
@@ -173,10 +167,8 @@ impl SubqueryExecutor {
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::Scalar(value.clone());
         }
-
         value
     }
-
     pub fn eval_in<F>(
         &mut self,
         def: &SubqueryDef,
@@ -202,20 +194,17 @@ impl SubqueryExecutor {
             .filter_map(|b| b.get(result_var))
             .map(ValueHash::from)
             .collect();
-
         let hash = ValueHash::from(check_value);
         let in_set = set.contains(&hash);
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::ValueSet(set);
         }
-
         if negated {
             !in_set
         } else {
             in_set
         }
     }
-
     pub fn eval_any<F>(
         &mut self,
         def: &SubqueryDef,
@@ -238,15 +227,12 @@ impl SubqueryExecutor {
             .iter()
             .filter_map(|b| b.get(result_var).cloned())
             .collect();
-
         let result = list.iter().any(|v| compare_with_op(check_value, v, op));
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::ValueList(list);
         }
-
         result
     }
-
     pub fn eval_all<F>(
         &mut self,
         def: &SubqueryDef,
@@ -280,16 +266,13 @@ impl SubqueryExecutor {
         if !def.is_correlated {
             self.cache[def.id] = SubqueryCache::ValueList(list);
         }
-
         result
     }
-
     pub fn reset(&mut self) {
         for cache in &mut self.cache {
             *cache = SubqueryCache::Unevaluated;
         }
     }
-
     pub fn is_cached(&self, id: usize) -> bool {
         !matches!(self.cache.get(id), Some(SubqueryCache::Unevaluated) | None)
     }
@@ -334,22 +317,17 @@ fn compare_with_op(left: &Value, right: &Value, op: CompareOp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn make_binding(pairs: &[(&str, Value)]) -> Binding {
         if pairs.is_empty() {
             return Binding::empty();
         }
-
         let mut result = Binding::one(Var::new(pairs[0].0), pairs[0].1.clone());
-
         for (k, v) in pairs.iter().skip(1) {
             let next = Binding::one(Var::new(k), v.clone());
             result = result.merge(&next).unwrap_or(result);
         }
-
         result
     }
-
     #[test]
     fn test_exists_uncorrelated() {
         let mut executor = SubqueryExecutor::new(1);
@@ -360,28 +338,23 @@ mod tests {
         });
         assert!(result);
         let result2 = executor.eval_exists(&def, &outer, |_| {
-            panic!("Should use cache!");
+            panic!();
         });
         assert!(result2);
     }
-
     #[test]
     fn test_not_exists() {
         let mut executor = SubqueryExecutor::new(1);
         let def = SubqueryDef::exists(0, true);
-
         let result = executor.eval_exists(&def, &Binding::empty(), |_| vec![]);
         assert!(result);
     }
-
     #[test]
     fn test_in_subquery() {
         let mut executor = SubqueryExecutor::new(1);
         let def = SubqueryDef::in_list(0, Var::new("x"), false);
-
         let check = Value::Integer(2);
         let result_var = Var::new("y");
-
         let in_set = executor.eval_in(&def, &Binding::empty(), &check, &result_var, |_| {
             vec![
                 make_binding(&[("y", Value::Integer(1))]),
@@ -392,24 +365,20 @@ mod tests {
         assert!(in_set);
         let check2 = Value::Integer(5);
         let not_in = executor.eval_in(&def, &Binding::empty(), &check2, &result_var, |_| {
-            panic!("Should use cache!");
+            panic!();
         });
         assert!(!not_in);
     }
-
     #[test]
     fn test_scalar_subquery() {
         let mut executor = SubqueryExecutor::new(1);
         let def = SubqueryDef::scalar(0, Var::new("result"));
         let result_var = Var::new("max_val");
-
         let value = executor.eval_scalar(&def, &Binding::empty(), &result_var, |_| {
             vec![make_binding(&[("max_val", Value::Integer(100))])]
         });
-
         assert_eq!(value, Some(Value::Integer(100)));
     }
-
     #[test]
     fn test_any_subquery() {
         let mut executor = SubqueryExecutor::new(1);
@@ -421,7 +390,6 @@ mod tests {
             outer_refs: Vec::new(),
             is_correlated: false,
         };
-
         let check = Value::Integer(5);
         let result_var = Var::new("y");
         let result = executor.eval_any(
@@ -440,7 +408,6 @@ mod tests {
         );
         assert!(result);
     }
-
     #[test]
     fn test_all_subquery() {
         let mut executor = SubqueryExecutor::new(1);
@@ -452,7 +419,6 @@ mod tests {
             outer_refs: Vec::new(),
             is_correlated: false,
         };
-
         let check = Value::Integer(5);
         let result_var = Var::new("y");
         let result = executor.eval_all(
@@ -487,12 +453,10 @@ mod tests {
         );
         assert!(!result2);
     }
-
     #[test]
     fn test_correlated_no_cache() {
         let mut executor = SubqueryExecutor::new(1);
         let def = SubqueryDef::exists(0, false).with_outer_refs(vec![Var::new("outer_id")]);
-
         let mut call_count = 0;
         let outer1 = make_binding(&[("outer_id", Value::Integer(1))]);
         let _ = executor.eval_exists(&def, &outer1, |_| {
@@ -504,15 +468,12 @@ mod tests {
             call_count += 1;
             vec![]
         });
-
         assert_eq!(call_count, 2);
     }
-
     #[test]
     fn test_correlation_detection() {
         let subquery_vars = vec![Var::new("x"), Var::new("outer_id"), Var::new("y")];
         let outer_vars = vec![Var::new("outer_id"), Var::new("z")];
-
         let refs = detect_correlation(&subquery_vars, &outer_vars);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].name(), "outer_id");

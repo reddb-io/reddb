@@ -1,5 +1,4 @@
-use crate::runtime_ext::as_user;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{as_user, RuntimeTestExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -21,38 +20,32 @@ fn rt() -> RedDBRuntime {
 fn open_runtime_with_vault(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
     let options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless storage profile should expose pager");
+        .expect("");
     let rt = crate::config_tier_shared::open_runtime_with_options(options, "runtime should open");
-    let pager = Arc::clone(
-        rt.db()
-            .store()
-            .pager()
-            .expect("persistent runtime should expose pager"),
-    );
+    let pager = Arc::clone(rt.db().store().pager().expect(""));
     let auth = Arc::new(
         AuthStore::with_vault_certificate(AuthConfig::default(), pager, TEST_CERTIFICATE)
-            .expect("vault should open"),
+            .expect(""),
     );
     rt.set_auth_store(Arc::clone(&auth));
     (rt, auth)
 }
 
 fn field<'a>(row: &'a reddb::storage::query::unified::UnifiedRecord, name: &str) -> &'a Value {
-    row.get(name)
-        .unwrap_or_else(|| panic!("missing field {name}: {row:?}"))
+    row.get(name).unwrap_or_else(|| panic!("{name} {row:?}"))
 }
 
 fn text(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> String {
     match field(row, name) {
         Value::Text(value) => value.to_string(),
-        other => panic!("expected text field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn integer(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> i64 {
     match field(row, name) {
         Value::Integer(value) => *value,
-        other => panic!("expected integer field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
@@ -62,10 +55,10 @@ fn tags(row: &reddb::storage::query::unified::UnifiedRecord) -> Vec<String> {
             .iter()
             .map(|value| match value {
                 Value::Text(text) => text.to_string(),
-                other => panic!("expected text tag, got {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect(),
-        other => panic!("expected tag array, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -89,11 +82,9 @@ fn attach_alice_policy(auth: &AuthStore, id: &str, statements: &str) {
 #[test]
 fn list_config_prefix_paginates_values_and_tags() {
     let rt = rt();
-
     rt.exec("PUT CONFIG app feature_a = 'alpha' TAGS [scope:prod]");
     rt.exec("PUT CONFIG app feature_b = 'beta' TAGS [scope:dev]");
     rt.exec("PUT CONFIG app other = 'ignored'");
-
     let listed = rt.exec("LIST CONFIG app PREFIX feature LIMIT 1 OFFSET 1");
     assert_eq!(listed.result.records.len(), 1);
     let row = &listed.result.records[0];
@@ -102,11 +93,10 @@ fn list_config_prefix_paginates_values_and_tags() {
     assert_eq!(field(row, "value"), &Value::text("beta"));
     assert_eq!(integer(row, "version"), 1);
     assert_eq!(tags(row), vec!["scope:dev".to_string()]);
-
     let err = rt
         .exec_err("INVALIDATE TAGS [scope:prod] FROM app")
         .to_string();
-    assert!(err.contains("expected kv, got config"), "{err}");
+    assert!(err.contains("expected kv, got config"));
 }
 
 #[test]
@@ -115,11 +105,9 @@ fn watch_config_events_include_values_only_when_read_is_allowed() {
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user("alice", "p", Role::Write).unwrap();
     rt.set_auth_store(Arc::clone(&auth));
-
     let start = rt.cdc_current_lsn();
     rt.exec("PUT CONFIG app flag = 'off'");
     rt.exec("ROTATE CONFIG app flag = 'on'");
-
     let anonymous = rt.config_watch_events_since("app", "flag", start, 10);
     assert_eq!(anonymous.len(), 2);
     assert_eq!(anonymous[0].op, ChangeOperation::Insert);
@@ -139,7 +127,6 @@ fn watch_config_events_include_values_only_when_read_is_allowed() {
         anonymous[1].after.as_ref().and_then(|value| value.as_str()),
         Some("on")
     );
-
     attach_alice_policy(
         &auth,
         "unrelated-config-read",
@@ -153,7 +140,6 @@ fn watch_config_events_include_values_only_when_read_is_allowed() {
     assert_eq!(denied.len(), 2);
     assert!(denied.iter().all(|event| event.before.is_none()));
     assert!(denied.iter().all(|event| event.after.is_none()));
-
     attach_alice_policy(
         &auth,
         "config-read-flag",
@@ -175,7 +161,6 @@ fn list_and_watch_vault_are_metadata_only() {
     let path = support::temp_db_file("config-vault-observation");
     let secret = "vault_plaintext_observation_probe";
     let (rt, _auth) = open_runtime_with_vault(path.path());
-
     rt.exec("CREATE VAULT secrets WITH OWN MASTER KEY");
     let start = rt.cdc_current_lsn();
     rt.exec(&format!(
@@ -183,7 +168,6 @@ fn list_and_watch_vault_are_metadata_only() {
     ));
     rt.exec("ROTATE VAULT secrets.api_key = 'next_secret' TAGS [scope:prod]");
     rt.exec("VAULT PUT secrets.api_other = 'other_secret' TAGS [scope:dev]");
-
     let listed = rt.exec("LIST VAULT secrets PREFIX api_ LIMIT 1 OFFSET 1");
     assert_eq!(listed.result.records.len(), 1);
     let row = &listed.result.records[0];
@@ -192,20 +176,10 @@ fn list_and_watch_vault_are_metadata_only() {
     assert!(!listed.result.columns.contains(&"value".to_string()));
     assert!(listed.result.columns.contains(&"fingerprint".to_string()));
     assert_eq!(tags(row), vec!["scope:dev".to_string()]);
-
     let events = rt.vault_watch_events_since("secrets", "api_key", start, 10);
     assert_eq!(events.len(), 2);
     let debug = format!("{events:?}");
-    assert!(
-        !debug.contains(secret),
-        "vault watch exposed plaintext: {debug}"
-    );
-    assert!(
-        !debug.contains("next_secret"),
-        "vault watch exposed plaintext: {debug}"
-    );
-    assert!(
-        debug.contains("fingerprint"),
-        "vault watch lacks metadata: {debug}"
-    );
+    assert!(!debug.contains(secret));
+    assert!(!debug.contains("next_secret"));
+    assert!(debug.contains("fingerprint"));
 }

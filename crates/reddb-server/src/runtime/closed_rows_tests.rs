@@ -10,7 +10,7 @@ fn read(server: &Server, connection: u64, condition: &str) -> (Vec<i64>, bool) {
     let found = rows(server, connection, condition);
     let listed = LISTED_READS.get() > before;
     let full = condition.replace("id ", "id + 0 ").replace("v ", "v + 0 ");
-    assert_eq!(found, rows(server, connection, &full), "{condition}");
+    assert_eq!(found, rows(server, connection, &full));
     (found.into_iter().map(|row| row.0).collect(), listed)
 }
 
@@ -23,13 +23,12 @@ fn check_five(server: &Server, connection: u64, expected: &[i64], listed: bool, 
         let listed = listed && !(is_range && step.starts_with("HASH"));
         assert_eq!(
             read(server, connection, condition),
-            (expected.to_vec(), listed),
-            "{step}: {condition}"
+            (expected.to_vec(), listed)
         );
     }
     let (found, by_list) = read(server, connection, "id = 5");
-    assert!(!expected.contains(&5) || found == [5], "{step}: {found:?}");
-    assert_eq!(by_list, listed, "{step}: id = 5");
+    assert!(!expected.contains(&5) || found == [5]);
+    assert_eq!(by_list, listed);
 }
 
 #[test]
@@ -57,15 +56,8 @@ fn an_old_snapshot_finds_the_closed_rows_through_an_index() {
         server.runtime.try_reclaim_history_tick();
         check(&first, "after a cleanup");
         let before = LISTED_READS.get();
-        assert_eq!(
-            server.run(1, "UPDATE items SET v = 6 WHERE id = 125"),
-            1,
-            "{method}"
-        );
-        assert!(
-            LISTED_READS.get() > before,
-            "{method}, on disk: {on_disk}: the target of an UPDATE was looked for in the table"
-        );
+        assert_eq!(server.run(1, "UPDATE items SET v = 6 WHERE id = 125"), 1);
+        assert!(LISTED_READS.get() > before);
         server.run(1, "SAVEPOINT s");
         server.run(1, "UPDATE items SET v = 6 WHERE v = 5 AND id > 200");
         let own: Vec<i64> = first
@@ -78,7 +70,6 @@ fn an_old_snapshot_finds_the_closed_rows_through_an_index() {
         let own: Vec<i64> = first.iter().copied().filter(|id| *id != 125).collect();
         check(&own, "a part of them undone");
         server.run(1, "ROLLBACK");
-
         server.run(1, "BEGIN");
         let now: Vec<i64> = first
             .iter()
@@ -133,7 +124,6 @@ fn a_change_of_the_whole_table_is_not_listed() {
         assert_eq!(read(&server, 1, "v = 5").0, first_rows(5));
         assert_eq!(server.run(2, "UPDATE items SET owner = owner + 1"), 5_300);
         check_five(&server, 1, &first_rows(5), false, &step);
-
         server.run(3, "BEGIN");
         assert_eq!(read(&server, 3, "v = 5").0, first_rows(5));
         server.run(2, "UPDATE items SET v = 50 WHERE id = 35");
@@ -163,17 +153,15 @@ fn a_row_closed_between_the_index_and_the_list_is_found() {
                 }
             });
             INDEX_READ.set(Some(Box::new(move || {
-                paused.send(()).expect("the writer waits");
-                may_go_on
-                    .recv_timeout(Duration::from_secs(20))
-                    .expect("the UPDATE does not wait for the reader");
+                paused.send(()).expect("");
+                may_go_on.recv_timeout(Duration::from_secs(20)).expect("");
             })));
             let found = rows(server, 1, "v = 5");
-            assert!(INDEX_READ.take().is_none(), "{step}: no list was read");
+            assert!(INDEX_READ.take().is_none());
             found
         });
         let ids: Vec<i64> = found.into_iter().map(|row| row.0).collect();
-        assert_eq!(ids, first_rows(5), "{step}");
+        assert_eq!(ids, first_rows(5));
         server.run(1, "COMMIT");
     }
 }
@@ -191,23 +179,21 @@ fn a_new_version_is_found_before_its_index_entry_is_there() {
             let server = &server;
             scope.spawn(move || {
                 UPDATE_COMMITTED.set(Some(Box::new(move || {
-                    paused.send(()).expect("test waits");
+                    paused.send(()).expect("");
                     let _ = may_go_on.recv_timeout(Duration::from_secs(20));
                 })));
                 server.run(2, "UPDATE items SET v = 5 WHERE id = 6");
             });
-            is_paused
-                .recv_timeout(Duration::from_secs(20))
-                .expect("the UPDATE is committed");
+            is_paused.recv_timeout(Duration::from_secs(20)).expect("");
             server.run(3, "BEGIN");
             let mut now = first_rows(5);
             now.insert(1, 6);
-            assert_eq!(read(server, 3, "v = 5").0, now, "{step}: new snapshot");
-            assert_eq!(read(server, 3, "id = 6").0, [6], "{step}: new snapshot");
+            assert_eq!(read(server, 3, "v = 5").0, now);
+            assert_eq!(read(server, 3, "id = 6").0, [6]);
             check_five(server, 1, &first_rows(5), true, &step);
             let _ = go_on.send(());
         });
-        assert_eq!(read(&server, 3, "v = 5").0.len(), 11, "{step}");
+        assert_eq!(read(&server, 3, "v = 5").0.len(), 11);
         server.run(3, "COMMIT");
         server.run(1, "COMMIT");
     }
@@ -225,7 +211,7 @@ fn an_emptied_table_is_not_read_through_the_list() {
         server.run(2, "INSERT INTO items (id, v, owner) VALUES (5, 5, 1)");
         read(&server, 1, "v = 5");
         server.run(1, "COMMIT");
-        assert_eq!(read(&server, 1, "v = 5").0, [5], "{method}: {on_disk}");
+        assert_eq!(read(&server, 1, "v = 5").0, [5]);
     }
 }
 
@@ -238,19 +224,19 @@ fn an_index_that_lacks_a_stored_row_is_not_used() {
         server.run(2, "UPDATE items SET v = 50 WHERE id = 65");
         FAIL_INDEX_ENTRY.set(true);
         let error = server.try_run(1, "UPDATE items SET v = 5 WHERE id IN (6, 7)");
-        assert!(error.is_err(), "{step}");
+        assert!(error.is_err());
         server.run(1, "BEGIN");
         let mut now = first_rows(5);
         now.splice(1..1, [6, 7]);
         for _ in 0..2 {
-            assert_eq!(read(&server, 1, "v = 5"), (now.clone(), false), "{step}");
+            assert_eq!(read(&server, 1, "v = 5"), (now.clone(), false));
             server.runtime.refresh_runtime_index_queryability();
         }
         server.run(1, "COMMIT");
         server.run(2, "ROLLBACK");
         now.push(300);
         server.run(1, "INSERT INTO items (id, v, owner) VALUES (300, 5, 1)");
-        assert_eq!(read(&server, 1, "v = 5").0, now, "{step}: later");
+        assert_eq!(read(&server, 1, "v = 5").0, now);
     }
 }
 
@@ -258,16 +244,15 @@ fn an_index_that_lacks_a_stored_row_is_not_used() {
 fn an_error_in_a_candidate_is_an_error_of_the_query() {
     use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use reddb_types::Value;
-
     let runtime = crate::RedDBRuntime::with_options(
         crate::RedDBOptions::in_memory().with_memory_budget(128 * 1024),
     )
-    .expect("runtime");
+    .expect("");
     let auth = std::sync::Arc::new(crate::auth::AuthStore::new(
         crate::auth::AuthConfig::default(),
     ));
     auth.ensure_vault_secret_key();
-    let key = auth.vault_secret_key().expect("key");
+    let key = auth.vault_secret_key().expect("");
     runtime.set_auth_store(auth);
     let encoded = Value::text("x".repeat(512 * 1024)).to_bytes();
     let nonce = [7u8; 12];
@@ -295,17 +280,17 @@ fn an_error_in_a_candidate_is_an_error_of_the_query() {
         "INSERT INTO sealed (id, v, note) VALUES (1, 5, $1), (2, 6, $1)",
         &[Value::Secret(secret)],
     )
-    .expect("rows");
+    .expect("");
     let query = "SELECT id FROM sealed WHERE v = 5 AND note IN ('x', 'y')";
-    run(1, "BEGIN", &[]).expect("BEGIN");
+    run(1, "BEGIN", &[]).expect("");
     for listed in [false, true] {
         let before = LISTED_READS.get();
         let error = run(1, query, &[]).expect_err(query).to_string();
-        assert!(error.contains("read memory limit"), "{error}");
-        assert_eq!(LISTED_READS.get() > before, listed, "{query}");
-        run(2, "UPDATE sealed SET v = 7 WHERE id = 2", &[]).expect("UPDATE");
+        assert!(error.contains("read memory limit"));
+        assert_eq!(LISTED_READS.get() > before, listed);
+        run(2, "UPDATE sealed SET v = 7 WHERE id = 2", &[]).expect("");
     }
-    run(1, "COMMIT", &[]).expect("COMMIT");
+    run(1, "COMMIT", &[]).expect("");
 }
 
 #[test]
@@ -344,10 +329,10 @@ fn an_answer_with_the_list_looks_like_that_of_a_full_read() {
             let (listed, by_list) = answer(&server, &sql("v"));
             let (full, by_table) = answer(&server, &sql("v + 0"));
             let step = format!("{method}, on disk: {on_disk}: {}", sql("v"));
-            assert_eq!(by_list, !columns.contains('+'), "{step}");
-            assert!(!by_table, "{step}");
-            assert!(!full.1.is_empty(), "{step}");
-            assert_eq!(listed, full, "{step}");
+            assert_eq!(by_list, !columns.contains('+'));
+            assert!(!by_table);
+            assert!(!full.1.is_empty());
+            assert_eq!(listed, full);
         }
         server.run(1, "COMMIT");
     }

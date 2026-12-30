@@ -36,12 +36,10 @@ impl UiBundleFetcher for HttpFetcher {
             .timeout_recv_body(Some(Duration::from_secs(600)))
             .build()
             .into();
-
         let mut resp = agent
             .get(url)
             .call()
             .map_err(|err| io::Error::other(format!("HTTP GET {url}: {err}")))?;
-
         let status = resp.status().as_u16();
         if status != 200 {
             return Err(io::Error::new(
@@ -49,7 +47,6 @@ impl UiBundleFetcher for HttpFetcher {
                 format!("HTTP GET {url}: status {status}"),
             ));
         }
-
         resp.body_mut()
             .read_to_vec()
             .map_err(|err| io::Error::other(format!("read response body from {url}: {err}")))
@@ -82,7 +79,6 @@ pub fn resolve_ui_bundle(
 ) -> io::Result<PathBuf> {
     let version = RED_UI_PINNED_VERSION;
     let expected_sha256 = RED_UI_PINNED_SHA256;
-
     let cache_root = ui_bundle_cache_root(reddb_cache_root);
     let version_dir = ui_bundle_version_dir(&cache_root, version);
     let manifest_path = ui_bundle_manifest_path(&version_dir);
@@ -123,7 +119,6 @@ pub fn resolve_ui_bundle(
             .unwrap_or_default()
             .subsec_nanos()
     );
-
     let staging_dir = ui_bundle_staging_dir(&cache_root, version, &unique);
     if staging_dir.exists() {
         let _ = fs::remove_dir_all(&staging_dir);
@@ -143,18 +138,15 @@ pub fn resolve_ui_bundle(
     write_ui_bundle_manifest(&staging_dir, &manifest_bytes)?;
     fs::create_dir_all(&cache_root)?;
     promote_ui_bundle_staging(&cache_root, version, &unique, &staging_dir, &version_dir)?;
-
     Ok(version_dir)
 }
 
 fn extract_tgz(tgz_bytes: &[u8], dest: &Path) -> io::Result<()> {
     fs::create_dir_all(dest)?;
     let strip_prefix = detect_common_root(tgz_bytes)?;
-
     let cursor = std::io::Cursor::new(tgz_bytes);
     let gz = flate2::read::GzDecoder::new(cursor);
     let mut archive = tar::Archive::new(gz);
-
     for entry in archive.entries()? {
         let mut entry = entry?;
         let raw_path = entry.path()?.into_owned();
@@ -178,9 +170,7 @@ fn extract_tgz(tgz_bytes: &[u8], dest: &Path) -> io::Result<()> {
                 ),
             ));
         }
-
         let out_path = dest.join(&rel);
-
         match entry.header().entry_type() {
             tar::EntryType::Directory => {
                 fs::create_dir_all(&out_path)?;
@@ -202,13 +192,11 @@ fn detect_common_root(tgz_bytes: &[u8]) -> io::Result<bool> {
     let cursor = std::io::Cursor::new(tgz_bytes);
     let gz = flate2::read::GzDecoder::new(cursor);
     let mut archive = tar::Archive::new(gz);
-
     let mut common: Option<String> = None;
     for entry in archive.entries()? {
         let entry = entry?;
         let path = entry.path()?.into_owned();
         let is_dir = matches!(entry.header().entry_type(), tar::EntryType::Directory);
-
         let first = match path.components().next() {
             Some(c) => match c.as_os_str().to_str() {
                 Some(s) => s.to_string(),
@@ -216,12 +204,10 @@ fn detect_common_root(tgz_bytes: &[u8]) -> io::Result<bool> {
             },
             None => continue,
         };
-
         let component_count = path.components().count();
         if component_count == 1 && !is_dir {
             return Ok(false);
         }
-
         match &common {
             None => common = Some(first),
             Some(prev) if prev != &first => return Ok(false),
@@ -241,7 +227,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-
     fn make_tgz(files: &[(&str, &[u8])]) -> Vec<u8> {
         let buf = Vec::new();
         let gz = flate2::write::GzEncoder::new(buf, flate2::Compression::default());
@@ -263,12 +248,10 @@ mod tests {
         let gz = tb.into_inner().unwrap();
         gz.finish().unwrap()
     }
-
     struct FakeFetcher {
         bytes: Vec<u8>,
         call_count: std::sync::Mutex<usize>,
     }
-
     impl FakeFetcher {
         fn new(bytes: Vec<u8>) -> Self {
             Self {
@@ -276,21 +259,17 @@ mod tests {
                 call_count: std::sync::Mutex::new(0),
             }
         }
-
         fn calls(&self) -> usize {
             *self.call_count.lock().unwrap()
         }
     }
-
     impl UiBundleFetcher for FakeFetcher {
         fn fetch_bytes(&self, _url: &str) -> io::Result<Vec<u8>> {
             *self.call_count.lock().unwrap() += 1;
             Ok(self.bytes.clone())
         }
     }
-
     struct OfflineFetcher;
-
     impl UiBundleFetcher for OfflineFetcher {
         fn fetch_bytes(&self, url: &str) -> io::Result<Vec<u8>> {
             Err(io::Error::new(
@@ -299,7 +278,6 @@ mod tests {
             ))
         }
     }
-
     fn resolve_with_pin(
         reddb_cache_root: &Path,
         fetcher: &dyn UiBundleFetcher,
@@ -320,7 +298,6 @@ mod tests {
         }
         let url = release_asset_url(version);
         let tgz_bytes = fetcher.fetch_bytes(&url)?;
-
         let actual = sha256_hex(&tgz_bytes);
         if actual != expected_sha256 {
             return Err(io::Error::new(
@@ -328,7 +305,6 @@ mod tests {
                 format!("red-ui bundle SHA-256 mismatch: expected {expected_sha256}, got {actual}"),
             ));
         }
-
         let unique = format!("{}", tgz_bytes.len());
         let staging_dir = ui_bundle_staging_dir(&cache_root, version, &unique);
         if staging_dir.exists() {
@@ -349,10 +325,8 @@ mod tests {
         write_ui_bundle_manifest(&staging_dir, &manifest_bytes)?;
         fs::create_dir_all(&cache_root)?;
         promote_ui_bundle_staging(&cache_root, version, &unique, &staging_dir, &version_dir)?;
-
         Ok(version_dir)
     }
-
     #[test]
     fn pin_to_url_resolution() {
         assert_eq!(
@@ -364,7 +338,6 @@ mod tests {
             "https://github.com/reddb-io/red-ui/releases/download/v0.0.0-dev/ui-dist.tgz"
         );
     }
-
     #[test]
     fn checksum_match_produces_cached_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -374,9 +347,7 @@ mod tests {
         ]);
         let sha256 = sha256_hex(&tgz);
         let fetcher = FakeFetcher::new(tgz);
-
-        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "1.0.0", &sha256).expect("resolve");
-
+        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "1.0.0", &sha256).expect("");
         assert!(bundle_dir.exists());
         assert!(bundle_dir.join("index.html").exists());
         assert!(bundle_dir.join("app.js").exists());
@@ -385,22 +356,18 @@ mod tests {
             "<html></html>"
         );
     }
-
     #[test]
     fn checksum_mismatch_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let tgz = make_tgz(&[("index.html", b"<html></html>")]);
         let wrong_sha256 = "aaaa000000000000000000000000000000000000000000000000000000000000";
         let fetcher = FakeFetcher::new(tgz);
-
         let err = resolve_with_pin(dir.path(), &fetcher, "1.0.0", wrong_sha256)
             .expect_err("should reject mismatched checksum");
-
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("SHA-256 mismatch"), "{err}");
-        assert!(err.to_string().contains(wrong_sha256), "{err}");
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert!(err.to_string().contains(wrong_sha256));
     }
-
     #[test]
     fn cache_hit_skips_fetch() {
         let dir = tempfile::tempdir().unwrap();
@@ -410,14 +377,12 @@ mod tests {
         resolve_with_pin(dir.path(), &fetcher, "2.0.0", &sha256).unwrap();
         assert_eq!(fetcher.calls(), 1);
         resolve_with_pin(dir.path(), &fetcher, "2.0.0", &sha256).unwrap();
-        assert_eq!(fetcher.calls(), 1, "cache hit must not call the fetcher");
+        assert_eq!(fetcher.calls(), 1);
     }
-
     #[test]
     fn offline_first_run_fails_with_clear_message() {
         let dir = tempfile::tempdir().unwrap();
         let fetcher = OfflineFetcher;
-
         let err = resolve_with_pin(
             dir.path(),
             &fetcher,
@@ -425,14 +390,9 @@ mod tests {
             "0000000000000000000000000000000000000000000000000000000000000000",
         )
         .expect_err("offline should fail");
-
         let msg = err.to_string();
-        assert!(
-            msg.contains("no network"),
-            "error should name the cause: {msg}"
-        );
+        assert!(msg.contains("no network"));
     }
-
     #[test]
     fn tgz_with_top_level_dir_is_stripped() {
         let dir = tempfile::tempdir().unwrap();
@@ -443,15 +403,10 @@ mod tests {
         ]);
         let sha256 = sha256_hex(&tgz);
         let fetcher = FakeFetcher::new(tgz);
-
-        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "3.0.0", &sha256).expect("resolve");
-        assert!(
-            bundle_dir.join("index.html").exists(),
-            "index.html should be at bundle root after stripping"
-        );
+        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "3.0.0", &sha256).expect("");
+        assert!(bundle_dir.join("index.html").exists());
         assert!(bundle_dir.join("app.js").exists());
     }
-
     #[test]
     fn extracted_file_set_matches_archive() {
         let dir = tempfile::tempdir().unwrap();
@@ -463,13 +418,11 @@ mod tests {
         let tgz = make_tgz(files);
         let sha256 = sha256_hex(&tgz);
         let fetcher = FakeFetcher::new(tgz);
-
-        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "4.0.0", &sha256).expect("resolve");
-
+        let bundle_dir = resolve_with_pin(dir.path(), &fetcher, "4.0.0", &sha256).expect("");
         let expected: HashSet<&str> = files.iter().map(|(n, _)| *n).collect();
         for name in &expected {
             let p = bundle_dir.join(name);
-            assert!(p.exists(), "expected {name} at {}", p.display());
+            assert!(p.exists());
         }
     }
 }

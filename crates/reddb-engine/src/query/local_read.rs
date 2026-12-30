@@ -117,16 +117,14 @@ impl<F: VfsFile> LocalReadDatabase<F> {
                 .map_err(|error| LocalReadError::Catalog(error.to_string()))?
             {
                 let name = contract.name.clone();
-                if contracts.insert(name.clone(), contract).is_some() {
-                    return Err(LocalReadError::Catalog(format!(
-                        "duplicate collection contract: {name}"
-                    )));
-                }
+                crate::bail_if!(
+                    contracts.insert(name.clone(), contract).is_some(),
+                    LocalReadError::Catalog(format!("duplicate collection contract: {name}"))
+                );
             }
         }
         Ok(Self { store, contracts })
     }
-
     pub fn query(&self, sql: &str) -> Result<ScalarResult, LocalReadError> {
         query_resident(self.store.committed_resident()?, &self.contracts, sql)
     }
@@ -173,14 +171,14 @@ pub(crate) fn query_store_stream(
             query.table
         ))
     })?;
-    if contract.declared_model != CollectionModel::TABLE
-        || contract.default_ttl_ms.is_some()
-        || contract.retention_duration_ms.is_some()
-    {
-        return Err(LocalReadError::Unsupported(
+    crate::bail_if!(
+        contract.declared_model != CollectionModel::TABLE
+            || contract.default_ttl_ms.is_some()
+            || contract.retention_duration_ms.is_some(),
+        LocalReadError::Unsupported(
             "local SELECT currently requires a table without TTL or retention",
-        ));
-    }
+        )
+    );
     let columns = crate::catalog::schema::resolved_contract_columns(contract)
         .map_err(|error| LocalReadError::Catalog(error.to_string()))?;
     admission::expressions(&query, &columns)?;
@@ -192,14 +190,12 @@ pub(crate) fn query_store_stream(
         allow_materialization: false,
     };
     let projections = reddb_rql::sql_lowering::effective_table_projections(&query);
-    if projections
-        .iter()
-        .any(|projection| matches!(projection, reddb_rql::ast::Projection::All))
-    {
-        return Err(LocalReadError::Unsupported(
-            "streaming SELECT requires explicit output columns",
-        ));
-    }
+    crate::bail_if!(
+        projections
+            .iter()
+            .any(|projection| matches!(projection, reddb_rql::ast::Projection::All)),
+        LocalReadError::Unsupported("streaming SELECT requires explicit output columns",)
+    );
     let names = projected_columns(&[], &projections);
     let host = host::ReadHost::with_source(&query, &columns, &projections, &source);
     let plan = build_table_plan_with_host(&host, &query);
@@ -241,22 +237,21 @@ fn execute_resident_query(
             query.table
         ))
     })?;
-    if contract.declared_model != CollectionModel::TABLE
-        || contract.default_ttl_ms.is_some()
-        || contract.retention_duration_ms.is_some()
-    {
-        return Err(LocalReadError::Unsupported(
+    crate::bail_if!(
+        contract.declared_model != CollectionModel::TABLE
+            || contract.default_ttl_ms.is_some()
+            || contract.retention_duration_ms.is_some(),
+        LocalReadError::Unsupported(
             "local SELECT currently requires a table without TTL or retention",
-        ));
-    }
+        )
+    );
     let columns = crate::catalog::schema::resolved_contract_columns(contract)
         .map_err(|error| LocalReadError::Catalog(error.to_string()))?;
     admission::expressions(&query, &columns)?;
-    if scope.is_some_and(|scope| !columns.iter().any(|column| column.name == scope.field)) {
-        return Err(LocalReadError::Catalog(
-            "inspection scope column is missing".into(),
-        ));
-    }
+    crate::bail_if!(
+        scope.is_some_and(|scope| !columns.iter().any(|column| column.name == scope.field)),
+        LocalReadError::Catalog("inspection scope column is missing".into(),)
+    );
     let schema = std::sync::Arc::new(columns.iter().map(|column| column.name.clone()).collect());
     let mut entities = Vec::new();
     let mut exceeded = false;
@@ -284,21 +279,17 @@ fn execute_resident_query(
         entities.push((entity.clone(), has_ttl));
         true
     })?;
-    if exceeded {
-        return Err(LocalReadError::ResourceLimit);
-    }
+    crate::bail_if!(exceeded, LocalReadError::ResourceLimit);
     let mut records = Vec::with_capacity(entities.len());
     for (entity, has_ttl) in entities {
-        if !matches!(entity.data, EntityData::Row(_)) {
-            return Err(LocalReadError::Unsupported(
-                "local table contains non-row entities",
-            ));
-        }
-        if has_ttl {
-            return Err(LocalReadError::Unsupported(
-                "local SELECT does not yet admit row TTL metadata",
-            ));
-        }
+        crate::bail_if!(
+            !matches!(entity.data, EntityData::Row(_)),
+            LocalReadError::Unsupported("local table contains non-row entities",)
+        );
+        crate::bail_if!(
+            has_ttl,
+            LocalReadError::Unsupported("local SELECT does not yet admit row TTL metadata",)
+        );
         if let Some(record) =
             super::records::runtime_table_record_from_entity_ref_with_schema(&entity, Some(&schema))
         {

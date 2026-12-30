@@ -22,7 +22,7 @@ fn canonical_json_bytes(raw: &str) -> Vec<u8> {
     let parsed = reddb_types::utils::json::parse_json(raw)
         .unwrap_or_else(|err| panic!("parse_json failed for `{}`: {}", raw, err));
     let canonical = reddb_types::serde_json::Value::from(parsed);
-    reddb_types::json::to_vec(&canonical).expect("to_vec must succeed for valid JSON")
+    reddb_types::json::to_vec(&canonical).expect("")
 }
 
 fn assert_bytewise_equivalent(raw: &str) {
@@ -32,7 +32,7 @@ fn assert_bytewise_equivalent(raw: &str) {
         panic!("expected Value::Json for `{}`, got {:?}", raw, v);
     };
     let expected = canonical_json_bytes(raw);
-    assert_eq!(bare_bytes, expected, "bytewise mismatch for `{}`", raw);
+    assert_eq!(bare_bytes, expected);
 }
 
 #[test]
@@ -217,7 +217,7 @@ fn ctx_queue_push() {
 #[test]
 fn err_unbalanced_open_brace() {
     let r = parse(r#"INSERT INTO t (body) VALUES ({"a":1)"#);
-    assert!(r.is_err(), "expected error for unbalanced `{{`");
+    assert!(r.is_err());
 }
 
 #[test]
@@ -229,16 +229,13 @@ fn err_unbalanced_close_brace() {
 #[test]
 fn err_trailing_comma() {
     let r = parse(r#"INSERT INTO t (body) VALUES ({"a":1,})"#);
-    assert!(r.is_err(), "trailing comma must error");
+    assert!(r.is_err());
 }
 
 #[test]
 fn err_single_quotes_inside_object() {
     let r = parse(r#"INSERT INTO t (body) VALUES ({"a":'x'})"#);
-    assert!(
-        r.is_err(),
-        "single-quoted value inside JSON literal must error"
-    );
+    assert!(r.is_err());
 }
 
 #[test]
@@ -251,7 +248,7 @@ fn err_missing_key_quotes() {
 fn duplicate_keys_last_wins() {
     let v = parse_first_value(r#"INSERT INTO t (body) VALUES ({"a":1,"a":2})"#);
     let Value::Json(bytes) = v else {
-        panic!("expected Json");
+        panic!();
     };
     let s = std::str::from_utf8(&bytes).unwrap();
     assert!(s.contains("\"a\""));
@@ -295,7 +292,7 @@ fn legacy_literal_is_canonical_before_storage_and_external_json_stays_strict() {
     let raw = "{\"nested\":{\"x\":0,\"\\u0078\":1},\"text\":\"a\r\nb\"}";
     let sql = format!("INSERT INTO t (body) VALUES ({raw})");
     let Value::Json(bytes) = parse_first_value(&sql) else {
-        panic!("expected a JSON literal");
+        panic!();
     };
     assert_eq!(bytes, br#"{"nested":{"x":1},"text":"a\r\nb"}"#);
     assert!(reddb_types::utils::json::parse_json(raw).is_err());
@@ -324,8 +321,8 @@ fn quoted_document_body_is_rejected() {
     let err = parse(r#"INSERT INTO logs DOCUMENT VALUES ('{"a":1}')"#)
         .expect_err("quoted document body should be rejected");
     let msg = err.to_string();
-    assert!(msg.contains("inline JSON literal"), "{msg}");
-    assert!(msg.contains("JSON_PARSE"), "{msg}");
+    assert!(msg.contains("inline JSON literal"));
+    assert!(msg.contains("JSON_PARSE"));
 }
 
 #[test]
@@ -359,11 +356,11 @@ fn cypher_property_bag_still_works() {
 fn bare_and_quoted_produce_equivalent_bytes() {
     let bare_v = parse_first_value(r#"INSERT INTO t (body) VALUES ({"a":1})"#);
     let Value::Json(bare_bytes) = bare_v else {
-        panic!("expected Json");
+        panic!();
     };
     let quoted_text = r#"{"a":1}"#;
     let expected = canonical_json_bytes(quoted_text);
-    assert_eq!(bare_bytes, expected, "bytewise on-disk mismatch");
+    assert_eq!(bare_bytes, expected);
 }
 
 #[test]
@@ -380,10 +377,7 @@ fn dos_recursion_depth_exceeded() {
     let r = parse(&sql);
     let err = r.expect_err("expected depth-limit error");
     let message = err.to_string();
-    assert!(
-        message.contains("depth") && message.contains("128"),
-        "expected a nesting-depth error naming the limit, got: {message}"
-    );
+    assert!(message.contains("depth") && message.contains("128"));
 }
 
 #[test]
@@ -397,7 +391,7 @@ fn dos_recursion_depth_exactly_at_limit_passes() {
         s.push('}');
     }
     let sql = format!("INSERT INTO t (body) VALUES ({})", s);
-    parse(&sql).expect("64 levels must parse");
+    parse(&sql).expect("");
 }
 
 #[test]
@@ -427,9 +421,7 @@ fn dos_payload_size_exceeded() {
     assert!(
         msg.contains("JSON_LITERAL_MAX_BYTES")
             || msg.contains("InputTooLarge")
-            || msg.contains("max_input_bytes"),
-        "expected size-limit error, got: {}",
-        err
+            || msg.contains("max_input_bytes")
     );
 }
 

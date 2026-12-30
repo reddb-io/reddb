@@ -54,7 +54,6 @@ impl ServerlessSecondaryIndex {
             entries: Vec::new(),
         }
     }
-
     pub fn from_extent_index(index: &ServerlessExtentIndex) -> Self {
         let mut secondary = Self::new(index.generation);
         for extent in &index.extents {
@@ -62,7 +61,6 @@ impl ServerlessSecondaryIndex {
         }
         secondary
     }
-
     pub fn push(&mut self, entry: ServerlessSecondaryIndexEntry) {
         self.entries.push(entry);
         self.entries.sort_by(|left, right| {
@@ -82,14 +80,12 @@ impl ServerlessSecondaryIndex {
                 ))
         });
     }
-
     pub fn entries_for_collection(&self, collection: &str) -> Vec<&ServerlessSecondaryIndexEntry> {
         self.entries
             .iter()
             .filter(|entry| entry.collection == collection)
             .collect()
     }
-
     pub fn hydration_plan_for_collection(&self, collection: &str) -> ServerlessHydrationPlan {
         ServerlessHydrationPlan {
             generation: self.generation,
@@ -100,15 +96,12 @@ impl ServerlessSecondaryIndex {
                 .collect(),
         }
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes(path, &self.encode())
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(SERVERLESS_SECONDARY_INDEX_MAGIC);
@@ -130,7 +123,6 @@ impl ServerlessSecondaryIndex {
         put_u32(&mut out, checksum);
         out
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes)?;
         let mut cursor = 0usize;

@@ -55,7 +55,6 @@ fn physical_metadata_journal_paths_are_listed_and_pruned_by_file_contract() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let data_path = root.join("main.rdb");
-
     for sequence in [1, 2, 3] {
         fs::write(
             crate::layout::physical_metadata_journal_path(&data_path, sequence),
@@ -64,17 +63,14 @@ fn physical_metadata_journal_paths_are_listed_and_pruned_by_file_contract() {
         .unwrap();
     }
     fs::write(root.join("main.rdb.meta.rdbx.not-a-journal"), b"{}").unwrap();
-
     let paths = list_physical_metadata_journal_paths(&data_path).unwrap();
     assert_eq!(paths.len(), 3);
     assert!(paths[0].ends_with("main.rdb.meta.rdbx.seq-00000000000000000001"));
-
     prune_physical_metadata_journal_paths(&data_path, 1).unwrap();
     let paths = list_physical_metadata_journal_paths(&data_path).unwrap();
     assert_eq!(paths.len(), 1);
     assert!(paths[0].ends_with("main.rdb.meta.rdbx.seq-00000000000000000003"));
     assert!(root.join("main.rdb.meta.rdbx.not-a-journal").exists());
-
     let _ = fs::remove_dir_all(root);
 }
 
@@ -92,7 +88,6 @@ fn journal_paths_of_a_bare_file_name_are_looked_up_in_the_current_folder() {
 fn physical_metadata_saves_are_atomic_for_concurrent_readers() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-
     let root =
         std::env::temp_dir().join(format!("reddb-file-physical-atomic-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -103,7 +98,6 @@ fn physical_metadata_saves_are_atomic_for_concurrent_readers() {
     let large = format!(r#"{{"sequence":2,"pad":"{}"}}"#, "x".repeat(256 * 1024));
     write_physical_metadata_binary_document(&binary_path, &small).unwrap();
     write_physical_metadata_json_document(&json_path, &small).unwrap();
-
     let stop = Arc::new(AtomicBool::new(false));
     let readers: Vec<_> = [binary_path.clone(), json_path.clone()]
         .into_iter()
@@ -128,10 +122,9 @@ fn physical_metadata_saves_are_atomic_for_concurrent_readers() {
     stop.store(true, Ordering::Release);
     let torn_reads: usize = readers
         .into_iter()
-        .map(|reader| reader.join().expect("reader thread"))
+        .map(|reader| reader.join().expect(""))
         .sum();
-    assert_eq!(torn_reads, 0, "readers observed a torn metadata document");
-
+    assert_eq!(torn_reads, 0);
     let mut leftovers: Vec<_> = fs::read_dir(&root)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -142,10 +135,8 @@ fn physical_metadata_saves_are_atomic_for_concurrent_readers() {
         vec![
             "main.rdb.meta.json".to_string(),
             "main.rdb.meta.rdbx".to_string()
-        ],
-        "no temporary file may outlive a save"
+        ]
     );
-
     let _ = fs::remove_dir_all(root);
 }
 
@@ -173,12 +164,10 @@ fn physical_metadata_document_root_envelope_round_trips() {
         superblock_json: r#"{"sequence":"9"}"#.to_string(),
         snapshots_json: vec![r#"{"snapshot_id":"9"}"#.to_string()],
     };
-
     let json = encode_physical_metadata_document_root_json(&document, false).unwrap();
     assert!(json.contains("\"protocol_version\""));
     assert!(json.contains("\"manifest_events\""));
     assert!(json.contains("\"collection_ttl_defaults_ms\""));
-
     let decoded = decode_physical_metadata_document_root_json(&json).unwrap();
     assert_eq!(decoded.protocol_version, document.protocol_version);
     assert_eq!(decoded.generated_at_unix_ms, 123);
@@ -200,10 +189,7 @@ fn physical_metadata_document_root_envelope_round_trips() {
         let mut document = document.clone();
         document.collection_contracts_json.push(broken.into());
         let error = encode_physical_metadata_document_root_json(&document, false).unwrap_err();
-        assert!(
-            error.to_string().contains("collection_contracts"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("collection_contracts"));
     }
 }
 
@@ -235,11 +221,9 @@ fn physical_schema_manifest_round_trips() {
             metadata,
         },
     };
-
     let json = encode_physical_schema_manifest_json(&manifest).unwrap();
     assert!(json.contains("\"capabilities\""));
     assert!(json.contains("\"group_commit_window_ms\""));
-
     let decoded = decode_physical_schema_manifest_json(&json).unwrap();
     assert_eq!(decoded, manifest);
 }
@@ -262,7 +246,6 @@ fn physical_catalog_snapshot_round_trips() {
         updated_at_unix_ms: 123,
         stats_by_collection: stats,
     };
-
     let json = encode_physical_catalog_snapshot_json(&catalog).unwrap();
     assert!(json.contains("\"stats_by_collection\""));
     assert_eq!(
@@ -278,7 +261,6 @@ fn physical_analytical_storage_round_trips() {
         time_key: "ts".to_string(),
         order_by_key: Some("tenant_id".to_string()),
     };
-
     let json = encode_physical_analytical_storage_json(&config).unwrap();
     assert!(json.contains("\"columnar\""));
     assert_eq!(
@@ -300,7 +282,6 @@ fn physical_subscription_descriptor_round_trips() {
         enabled: true,
         all_tenants: false,
     };
-
     let json = encode_physical_subscription_descriptor_json(&subscription).unwrap();
     assert!(json.contains("\"target_queue\""));
     assert_eq!(
@@ -318,7 +299,6 @@ fn physical_analytics_view_descriptor_round_trips() {
         max_iterations: Some(42),
         tolerance: Some(0.0001),
     };
-
     let json = encode_physical_analytics_view_descriptor_json(&view).unwrap();
     assert!(json.contains("\"max_iterations\""));
     assert_eq!(
@@ -352,7 +332,6 @@ fn physical_declared_column_contract_round_trips() {
         decimal_precision: Some(12),
         ..Default::default()
     };
-
     let json = encode_physical_declared_column_contract_json(&column).unwrap();
     assert!(json.contains("\"enum_variants\""));
     assert_eq!(
@@ -425,7 +404,6 @@ fn physical_collection_contract_round_trips() {
         }),
         ..Default::default()
     };
-
     let json = encode_physical_collection_contract_json(&contract).unwrap();
     assert!(json.contains("\"context_index_enabled\""));
     assert_eq!(
@@ -476,11 +454,10 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
         }),
         ..Default::default()
     };
-
-    let json = encode_physical_collection_contract_json(&contract).expect("encode ai policy");
+    let json = encode_physical_collection_contract_json(&contract).expect("");
     assert!(json.contains("\"hard_delete_on_reject\""));
     assert_eq!(
-        decode_physical_collection_contract_json(&json).expect("decode ai policy"),
+        decode_physical_collection_contract_json(&json).expect(""),
         contract
     );
     let bare = PhysicalCollectionContract {
@@ -492,9 +469,9 @@ fn physical_collection_contract_with_ai_policy_round_trips() {
         }),
         ..contract
     };
-    let json = encode_physical_collection_contract_json(&bare).expect("encode bare policy");
+    let json = encode_physical_collection_contract_json(&bare).expect("");
     assert_eq!(
-        decode_physical_collection_contract_json(&json).expect("decode bare policy"),
+        decode_physical_collection_contract_json(&json).expect(""),
         bare
     );
 }
@@ -524,14 +501,8 @@ fn physical_metadata_core_contracts_round_trip() {
         collection_roots: roots,
     };
     let json = encode_physical_superblock_json(&superblock).unwrap();
-    assert!(
-        json.contains(&format!("\"sequence\":\"{}\"", u64::MAX)),
-        "large u64 values stay string-encoded for legacy compatibility: {json}"
-    );
-    assert!(
-        json.contains(&format!("\"checksum\":\"{}\"", u128::MAX)),
-        "large u128 values stay string-encoded for legacy compatibility: {json}"
-    );
+    assert!(json.contains(&format!("\"sequence\":\"{}\"", u64::MAX)));
+    assert!(json.contains(&format!("\"checksum\":\"{}\"", u128::MAX)));
     assert_eq!(
         decode_physical_superblock_json(&json)
             .unwrap()
@@ -540,7 +511,6 @@ fn physical_metadata_core_contracts_round_trip() {
             .checksum,
         u128::MAX
     );
-
     let event = ManifestEvent {
         collection: "docs".to_string(),
         object_key: "a".to_string(),
@@ -557,7 +527,6 @@ fn physical_metadata_core_contracts_round_trip() {
     assert_eq!(decoded.collection, "docs");
     assert_eq!(decoded.kind, ManifestEventKind::Checkpoint);
     assert_eq!(decoded.snapshot_max, Some(10));
-
     let reference = physical_manifest_block_reference(7, 9);
     assert_eq!(reference.index, 7);
     assert_eq!(reference.checksum, ((7u128) << 64) | 9u128);
@@ -567,7 +536,6 @@ fn physical_metadata_core_contracts_round_trip() {
     assert_eq!(checkpoint.object_key, "superblock:9");
     assert_eq!(checkpoint.kind, ManifestEventKind::Checkpoint);
     assert_eq!(checkpoint.block, physical_manifest_block_reference(9, 9));
-
     let snapshot = SnapshotDescriptor {
         snapshot_id: 11,
         created_at_unix_ms: 12,
@@ -582,7 +550,6 @@ fn physical_metadata_core_contracts_round_trip() {
             .snapshot_id,
         11
     );
-
     let export = ExportDescriptor {
         name: "daily".to_string(),
         created_at_unix_ms: 16,
@@ -597,7 +564,6 @@ fn physical_metadata_core_contracts_round_trip() {
     let decoded_export = decode_physical_export_descriptor_json(&export_json).unwrap();
     assert_eq!(decoded_export.name, "daily");
     assert_eq!(decoded_export.snapshot_id, Some(17));
-
     let projection = PhysicalGraphProjection {
         name: "g".to_string(),
         created_at_unix_ms: 21,
@@ -613,7 +579,6 @@ fn physical_metadata_core_contracts_round_trip() {
     let decoded_projection = decode_physical_graph_projection_json(&projection_json).unwrap();
     assert_eq!(decoded_projection.node_labels, vec!["Person"]);
     assert_eq!(decoded_projection.last_materialized_sequence, Some(23));
-
     let mut metadata = BTreeMap::new();
     metadata.insert("k".to_string(), "v".to_string());
     let job = PhysicalAnalyticsJob {
@@ -630,7 +595,6 @@ fn physical_metadata_core_contracts_round_trip() {
     let decoded_job = decode_physical_analytics_job_json(&job_json).unwrap();
     assert_eq!(decoded_job.projection.as_deref(), Some("g"));
     assert_eq!(decoded_job.metadata.get("k").map(String::as_str), Some("v"));
-
     let tree = PhysicalTreeDefinition {
         collection: "docs".to_string(),
         name: "comments".to_string(),
@@ -646,7 +610,6 @@ fn physical_metadata_core_contracts_round_trip() {
     let decoded_tree = decode_physical_tree_definition_json(&tree_json).unwrap();
     assert_eq!(decoded_tree.root_id, 27);
     assert!(decoded_tree.ordered_children);
-
     let index = PersistedPhysicalIndexState {
         name: "idx_docs".to_string(),
         kind: "btree".to_string(),
@@ -665,7 +628,6 @@ fn physical_metadata_core_contracts_round_trip() {
     let decoded_index = decode_persisted_physical_index_state_json(&index_json).unwrap();
     assert_eq!(decoded_index.kind, "btree");
     assert_eq!(decoded_index.artifact_checksum, Some(35));
-
     let hypertable = PersistedPhysicalHypertable {
         name: "metrics".to_string(),
         time_column: "ts".to_string(),
@@ -741,19 +703,17 @@ fn physical_column_expressions_roundtrip_and_legacy_absence() {
         masking: Some("partial(0, \"***-**-\", 4)".into()),
         ..Default::default()
     };
-    let encoded =
-        encode_physical_declared_column_contract_json(&column).expect("encode expressions");
+    let encoded = encode_physical_declared_column_contract_json(&column).expect("");
     assert!(encoded.contains("\"masking\""));
     assert_eq!(
-        decode_physical_declared_column_contract_json(&encoded).expect("decode expressions"),
+        decode_physical_declared_column_contract_json(&encoded).expect(""),
         column
     );
-    let mut legacy: serde_json::Value = serde_json::from_str(&encoded).expect("metadata object");
-    let object = legacy.as_object_mut().expect("object");
+    let mut legacy: serde_json::Value = serde_json::from_str(&encoded).expect("");
+    let object = legacy.as_object_mut().expect("");
     object.remove("generated");
     object.remove("check");
     object.remove("masking");
-    let decoded = decode_physical_declared_column_contract_json(&legacy.to_string())
-        .expect("legacy metadata");
+    let decoded = decode_physical_declared_column_contract_json(&legacy.to_string()).expect("");
     assert!(decoded.generated.is_none() && decoded.check.is_none() && decoded.masking.is_none());
 }

@@ -1,3 +1,5 @@
+use reddb_engine::query::local_database::LocalDatabase;
+use reddb_engine::query::local_read::ReadScope;
 use std::io::{self, SeekFrom};
 
 use js_sys::{Array, Error, Uint8Array};
@@ -31,7 +33,6 @@ pub fn runtime_info() -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 extern "C" {
     pub type SyncFile;
-
     #[wasm_bindgen(method, catch, js_name = readAt)]
     fn read_at(this: &SyncFile, buffer: &mut [u8], offset: f64) -> Result<u32, JsValue>;
     #[wasm_bindgen(method, catch, js_name = writeAt)]
@@ -101,15 +102,12 @@ impl VfsFile for BrowserFile {
             "OPFS handles have one owner",
         ))
     }
-
     fn file_len(&self) -> io::Result<u64> {
         exact_integer(self.handle.get_size().map_err(io_error)?)
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.handle.truncate(exact_offset(len)?).map_err(io_error)
     }
-
     fn write_all(&mut self, mut buffer: &[u8]) -> io::Result<()> {
         while !buffer.is_empty() {
             let count = self
@@ -130,7 +128,6 @@ impl VfsFile for BrowserFile {
         }
         Ok(())
     }
-
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let count = self
             .handle
@@ -148,7 +145,6 @@ impl VfsFile for BrowserFile {
             .ok_or(io::ErrorKind::InvalidInput)?;
         Ok(count)
     }
-
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let position = match pos {
             SeekFrom::Start(offset) => Some(offset),
@@ -160,7 +156,6 @@ impl VfsFile for BrowserFile {
         self.position = position;
         Ok(position)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         self.handle.flush().map_err(io_error)
     }
@@ -245,7 +240,6 @@ impl BrowserDatabase {
     pub fn vault_initialized(&self) -> Result<bool, JsValue> {
         self.database.vault_initialized().map_err(local_query_error)
     }
-
     #[wasm_bindgen(js_name = vaultUnlock)]
     pub fn vault_unlock(
         &mut self,
@@ -257,7 +251,6 @@ impl BrowserDatabase {
             .map(|key| BrowserVaultKey { key })
             .map_err(local_query_error)
     }
-
     #[wasm_bindgen(js_name = vaultKeys)]
     pub fn vault_keys(&self, key: &BrowserVaultKey) -> Result<Array, JsValue> {
         Ok(self
@@ -268,7 +261,6 @@ impl BrowserDatabase {
             .map(|key| JsValue::from_str(key))
             .collect())
     }
-
     #[wasm_bindgen(js_name = vaultReveal)]
     pub fn vault_reveal(
         &self,
@@ -279,7 +271,6 @@ impl BrowserDatabase {
             .vault_reveal(&key.key, name)
             .map_err(local_query_error)
     }
-
     #[wasm_bindgen(js_name = vaultPut)]
     pub fn vault_put(
         &mut self,
@@ -291,12 +282,10 @@ impl BrowserDatabase {
             .vault_put(&key.key, name, value.as_deref())
             .map_err(local_query_error)
     }
-
     pub fn catalog(&self) -> Result<JsValue, JsValue> {
         let result = self.database.catalog().map_err(local_query_error)?;
         js_sys::JSON::parse(&result.to_json().to_string_compact())
     }
-
     #[wasm_bindgen(js_name = readQuery)]
     pub fn read_query(&self, sql: &str, params: Array, scopes: Array) -> Result<JsValue, JsValue> {
         if params.length() as usize > reddb_engine::query::local_database::MAX_QUERY_PARAMETERS
@@ -325,7 +314,7 @@ impl BrowserDatabase {
                             )
                         })
                 };
-                Ok(reddb_engine::query::local_read::ReadScope {
+                Ok(ReadScope {
                     table: text("table")?,
                     field: text("field")?,
                     value: query_parameter(js_sys::Reflect::get(
@@ -341,28 +330,21 @@ impl BrowserDatabase {
             .map_err(local_query_error)?;
         js_sys::JSON::parse(&result.to_json().to_string_compact())
     }
-
     #[wasm_bindgen(js_name = inTransaction)]
     pub fn in_transaction(&self) -> bool {
         self.database.in_transaction()
     }
-
     #[wasm_bindgen(js_name = checkHealthy)]
     pub fn check_healthy(&self) -> Result<(), JsValue> {
         self.database.check_healthy().map_err(local_query_error)
     }
-
     pub fn open(handle: SyncFile, name: &str) -> Result<BrowserDatabase, JsValue> {
-        let database = reddb_engine::query::local_database::LocalDatabase::open(
-            BrowserFile::new(handle),
-            name,
-        )
-        .map_err(local_query_error)?;
+        let database =
+            LocalDatabase::open(BrowserFile::new(handle), name).map_err(local_query_error)?;
         Ok(Self { database })
     }
-
     pub fn create(handle: SyncFile, name: &str, now_ms: f64) -> Result<BrowserDatabase, JsValue> {
-        let database = reddb_engine::query::local_database::LocalDatabase::create(
+        let database = LocalDatabase::create(
             BrowserFile::new(handle),
             name,
             exact_integer(now_ms).map_err(js_error)?,
@@ -370,7 +352,6 @@ impl BrowserDatabase {
         .map_err(local_query_error)?;
         Ok(Self { database })
     }
-
     pub fn query(&mut self, sql: &str, now_ms: f64) -> Result<JsValue, JsValue> {
         let result = self
             .database
@@ -378,7 +359,6 @@ impl BrowserDatabase {
             .map_err(local_query_error)?;
         js_sys::JSON::parse(&result.to_json().to_string_compact())
     }
-
     #[wasm_bindgen(js_name = queryWithParams)]
     pub fn query_with_params(
         &mut self,
@@ -410,7 +390,6 @@ impl BrowserArtifact {
         let file = EmbeddedRdbFile::open(BrowserFile::new(handle), name).map_err(js_error)?;
         Ok(Self { file })
     }
-
     pub fn create(
         handle: SyncFile,
         name: &str,
@@ -426,7 +405,6 @@ impl BrowserArtifact {
         .map_err(js_error)?;
         Ok(Self { file })
     }
-
     pub fn append(&mut self, payloads: Array) -> Result<(), JsValue> {
         let payloads: Vec<Vec<u8>> = payloads
             .iter()
@@ -440,7 +418,6 @@ impl BrowserArtifact {
         self.file.append_wal_payloads(&payloads).map_err(js_error)?;
         Ok(())
     }
-
     #[wasm_bindgen(js_name = readWal)]
     pub fn read_wal(&mut self) -> Result<Array, JsValue> {
         let payloads = self.file.read_wal_payloads().map_err(js_error)?;
@@ -449,19 +426,16 @@ impl BrowserArtifact {
             .map(|bytes| JsValue::from(Uint8Array::from(bytes.as_slice())))
             .collect())
     }
-
     pub fn checkpoint(&mut self, snapshot: &[u8], min_wal_bytes: u32) -> Result<(), JsValue> {
         self.file
             .write_snapshot(snapshot, u64::from(min_wal_bytes))
             .map_err(js_error)?;
         Ok(())
     }
-
     #[wasm_bindgen(js_name = readSnapshot)]
     pub fn read_snapshot(&mut self) -> Result<Option<Vec<u8>>, JsValue> {
         self.file.read_snapshot().map_err(js_error)
     }
-
     pub fn generation(&mut self) -> Result<String, JsValue> {
         Ok(self
             .file
@@ -481,7 +455,6 @@ pub fn validate_query(sql: &str) -> Result<(), JsValue> {
 #[wasm_bindgen(js_name = executeScalar)]
 pub fn execute_scalar(sql: &str) -> Result<JsValue, JsValue> {
     use reddb_engine::query::scalar::{execute, ScalarError};
-
     let result = execute(sql).map_err(|failure| {
         let code = match failure {
             ScalarError::Parse(_) => "QUERY_PARSE_ERROR",

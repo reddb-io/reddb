@@ -1,8 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-
 import { RedDB } from '../src/index.js'
-
 test('db.query ASK round-trips the full response object', async () => {
   const ask = {
     answer: 'Deploy failed [^1].',
@@ -30,9 +28,7 @@ test('db.query ASK round-trips the full response object', async () => {
       return Promise.resolve(ask)
     },
   })
-
   const result = await db.query("ASK 'why did deploy fail?'")
-
   assert.equal(calls.length, 1)
   assert.deepEqual(calls[0], {
     method: 'query',

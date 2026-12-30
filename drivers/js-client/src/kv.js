@@ -1,15 +1,12 @@
 import { RedDBError } from './protocol.js'
-
 const MAX_LSN = (1n << 64n) - 1n
 const WATCH_NUMERIC_FIELDS = ['lsn', 'committed_at', 'dropped_event_count']
 const WATCH_FIELDS = ['key', 'op', 'before', 'after', ...WATCH_NUMERIC_FIELDS]
-
 export class KvClient {
   constructor(client, collection = 'kv_default') {
     this.client = client
     this.collection = collection
   }
-
   put(key, value, options = {}) {
     const collection = options.collection ?? this.collection
     const tags = Array.isArray(options.tags) && options.tags.length > 0
@@ -20,7 +17,6 @@ export class KvClient {
       sql: `KV PUT ${kvPath(collection, key)} = ${kvValueLiteral(value)}${expire}${tags}`,
     })
   }
-
   async incr(key, { collection = this.collection, by = 1, expireMs } = {}) {
     if (!Number.isSafeInteger(by) || by < 1) {
       throw new RedDBError('INVALID_ARGUMENT', 'kv.incr by must be a positive safe integer')
@@ -37,7 +33,6 @@ export class KvClient {
     if (typeof value === 'bigint' || Number.isSafeInteger(value)) return value
     throw new RedDBError('INVALID_RESPONSE', 'kv.incr expected an integer counter')
   }
-
   async get(key, options = {}) {
     const collection = options.collection ?? this.collection
     const result = await this.client.call('query', {
@@ -45,17 +40,14 @@ export class KvClient {
     })
     return result?.rows?.[0]?.value ?? null
   }
-
   async getMany(keys, options = {}) {
     const values = []
     for (const key of keys) values.push(await this.get(key, options))
     return values
   }
-
   async exists(key, options = {}) {
     return { exists: (await this.get(key, options)) !== null }
   }
-
   async delete(key, options = {}) {
     const collection = options.collection ?? this.collection
     const result = await this.client.call('query', {
@@ -63,7 +55,6 @@ export class KvClient {
     })
     return { affected: result.affected ?? result.affected_rows ?? 0 }
   }
-
   async list(options = {}) {
     const collection = options.collection ?? this.collection
     const limit = options.limit == null ? 100 : Number(options.limit)
@@ -80,7 +71,6 @@ export class KvClient {
       : rows
     return { items }
   }
-
   async invalidateTags(tags, options = {}) {
     const collection = options.collection ?? this.collection
     const result = await this.client.call('query', {
@@ -88,7 +78,6 @@ export class KvClient {
     })
     return result.affected ?? result.affected_rows ?? result.rows?.[0]?.invalidated ?? 0
   }
-
   watch(key, options = {}) {
     const controller = new AbortController()
     const page = this.#watchPage(key, options, controller.signal)
@@ -105,7 +94,6 @@ export class KvClient {
       },
     }
   }
-
   async *#watchPage(key, options, cancel) {
     const closed = this.client.kvWatchSignal
     closed?.throwIfAborted()
@@ -149,7 +137,6 @@ export class KvClient {
     }
     if (nextLsn != null) await onCursor(nextLsn)
   }
-
   async #readWatchPage(key, options, signal) {
     const collection = options.collection ?? this.collection
     const params = new URLSearchParams()
@@ -197,12 +184,10 @@ export class KvClient {
     const text = (await response.text()).replace(/\r\n?/g, '\n')
     return { text, nextLsn, onCursor }
   }
-
   watchPrefix(prefix, options = {}) {
     return this.watch(`${prefix}.*`, options)
   }
 }
-
 function isWatchEvent(event, checkpoint) {
   if (!event || typeof event !== 'object' || Array.isArray(event)) return false
   if (checkpoint && !WATCH_FIELDS.every(name => Object.hasOwn(event, name))) return false
@@ -216,11 +201,9 @@ function isWatchEvent(event, checkpoint) {
   }
   return 'lsn' in event || 'before' in event || 'after' in event
 }
-
 function kvPath(collection, key) {
   return `${kvIdentifier(collection)}.${kvKeySegment(key)}`
 }
-
 function kvIdentifier(value) {
   const ident = String(value)
   const invalid = ident.match(/[^A-Za-z0-9_]/)
@@ -232,20 +215,17 @@ function kvIdentifier(value) {
   }
   return ident
 }
-
 function kvKeySegment(value) {
   const key = String(value)
   if (/^[A-Za-z0-9_]+$/.test(key)) return key
   return `'${key.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }
-
 function kvValueLiteral(value) {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   if (value == null) return 'NULL'
   if (typeof value === 'object') return `'${JSON.stringify(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }
-
 function kvTagLiteral(value) {
   return `'${String(value).replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }

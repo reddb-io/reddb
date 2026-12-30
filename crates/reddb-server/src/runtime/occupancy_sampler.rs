@@ -29,7 +29,6 @@ impl OccupancySampler {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn sample(&self) -> OccupancySample {
         let sample = self.measure();
         *self
@@ -38,14 +37,12 @@ impl OccupancySampler {
             .unwrap_or_else(|poison| poison.into_inner()) = Some(sample);
         sample
     }
-
     pub fn latest(&self) -> OccupancySample {
         self.latest
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .unwrap_or_else(unsampled_baseline)
     }
-
     #[cfg(target_os = "linux")]
     fn measure(&self) -> OccupancySample {
         let ram = std::fs::read_to_string("/proc/meminfo")
@@ -53,11 +50,9 @@ impl OccupancySampler {
             .and_then(|c| parse_meminfo_used_ratio(&c))
             .map(Occupancy::Measured)
             .unwrap_or(Occupancy::NotSampled);
-
         let current = std::fs::read_to_string("/proc/stat")
             .ok()
             .and_then(|c| parse_proc_stat_cpu(&c));
-
         let mut prev = self
             .prev_cpu
             .lock()
@@ -73,7 +68,6 @@ impl OccupancySampler {
         }
         OccupancySample { cpu, ram }
     }
-
     #[cfg(not(target_os = "linux"))]
     fn measure(&self) -> OccupancySample {
         OccupancySample {
@@ -146,7 +140,6 @@ fn parse_meminfo_used_ratio(contents: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn parse_proc_stat_sums_total_and_idle() {
         let stat = "cpu  100 0 50 800 40 0 10 0 0 0\ncpu0 ...\n";
@@ -154,14 +147,12 @@ mod tests {
         assert_eq!(times.idle, 840);
         assert_eq!(times.total, 1000);
     }
-
     #[test]
     fn parse_proc_stat_rejects_malformed() {
         assert!(parse_proc_stat_cpu("").is_none());
         assert!(parse_proc_stat_cpu("notcpu 1 2 3 4\n").is_none());
         assert!(parse_proc_stat_cpu("cpu 1 2\n").is_none());
     }
-
     #[test]
     fn cpu_ratio_is_busy_over_total() {
         let prev = CpuTimes {
@@ -175,7 +166,6 @@ mod tests {
         let ratio = cpu_busy_ratio(prev, current).unwrap();
         assert!((ratio - 0.75).abs() < 1e-9);
     }
-
     #[test]
     fn cpu_ratio_none_when_no_time_elapsed() {
         let t = CpuTimes {
@@ -184,7 +174,6 @@ mod tests {
         };
         assert_eq!(cpu_busy_ratio(t, t), None);
     }
-
     #[test]
     fn cpu_ratio_none_on_counter_reset() {
         let prev = CpuTimes {
@@ -197,7 +186,6 @@ mod tests {
         };
         assert_eq!(cpu_busy_ratio(prev, current), None);
     }
-
     #[test]
     fn cpu_ratio_clamps_to_unit_interval() {
         let prev = CpuTimes {
@@ -211,32 +199,24 @@ mod tests {
         let ratio = cpu_busy_ratio(prev, current).unwrap();
         assert!((0.0..=1.0).contains(&ratio));
     }
-
     #[test]
     fn meminfo_used_ratio_is_one_minus_available() {
         let meminfo = "MemTotal:       16000 kB\nMemFree:  1000 kB\nMemAvailable:    4000 kB\n";
         let ratio = parse_meminfo_used_ratio(meminfo).unwrap();
         assert!((ratio - 0.75).abs() < 1e-9);
     }
-
     #[test]
     fn meminfo_none_when_fields_missing() {
         assert!(parse_meminfo_used_ratio("MemTotal: 16000 kB\n").is_none());
         assert!(parse_meminfo_used_ratio("MemAvailable: 4000 kB\n").is_none());
         assert!(parse_meminfo_used_ratio("MemTotal: 0 kB\nMemAvailable: 0 kB\n").is_none());
     }
-
     #[test]
     fn first_sample_establishes_baseline_only() {
         let sampler = OccupancySampler::new();
         let first = sampler.sample();
-        assert!(
-            !matches!(first.cpu, Occupancy::Measured(_)),
-            "first CPU sample must not be a measured value, got {:?}",
-            first.cpu
-        );
+        assert!(!matches!(first.cpu, Occupancy::Measured(_)));
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn second_sample_returns_measured_cpu_on_linux() {
@@ -248,24 +228,15 @@ mod tests {
         }
         std::hint::black_box(acc);
         std::thread::sleep(std::time::Duration::from_millis(50));
-
         let second = sampler.sample();
         match second.cpu {
             Occupancy::Measured(ratio) => {
-                assert!(
-                    (0.0..=1.0).contains(&ratio),
-                    "cpu ratio {ratio} must be in 0..=1"
-                );
+                assert!((0.0..=1.0).contains(&ratio));
             }
-            other => panic!("expected a measured CPU ratio on the second sample, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-        assert!(
-            matches!(second.ram, Occupancy::Measured(r) if (0.0..=1.0).contains(&r)),
-            "expected a measured RAM ratio on Linux, got {:?}",
-            second.ram
-        );
+        assert!(matches!(second.ram, Occupancy::Measured(r) if (0.0..=1.0).contains(&r)));
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_baseline_is_not_sampled_before_first_sample() {
@@ -273,7 +244,6 @@ mod tests {
         assert!(matches!(sampler.latest().cpu, Occupancy::NotSampled));
         assert!(matches!(sampler.latest().ram, Occupancy::NotSampled));
     }
-
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_is_unsupported() {

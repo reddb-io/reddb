@@ -61,21 +61,17 @@ impl OrderedEnd {
     pub(in crate::runtime) fn index_name(&self) -> &str {
         &self.index.name
     }
-
     pub(in crate::runtime) fn current(&self) -> bool {
         let overlay = self.index.overlay.read();
         overlay.revision == self.revision
             && self.index.generation.load(Ordering::Acquire) == self.generation
     }
-
     pub(in crate::runtime) fn limit(&self) -> usize {
         self.budget.limit
     }
-
     pub(in crate::runtime) fn spent(&self) -> usize {
         self.budget.spent
     }
-
     pub(in crate::runtime) fn passes(&self) -> bool {
         let Some(conditions) = self.conditions else {
             return false;
@@ -90,7 +86,6 @@ impl OrderedEnd {
         }
         true
     }
-
     pub(in crate::runtime) fn looked_in_vain(&self) {
         if let Some(conditions) = self.conditions {
             let mut in_vain = self.index.ends_in_vain.lock();
@@ -100,7 +95,6 @@ impl OrderedEnd {
             in_vain.insert(conditions, PAGES_WITHOUT_LOOKUP);
         }
     }
-
     pub(in crate::runtime) fn promises(
         &self,
         matches: usize,
@@ -111,7 +105,6 @@ impl OrderedEnd {
             && matches.saturating_mul(target.min(self.budget.limit))
                 >= wanted.saturating_mul(self.budget.spent)
     }
-
     pub(in crate::runtime) fn reserve(
         &self,
         bytes: usize,
@@ -122,7 +115,6 @@ impl OrderedEnd {
         }
         .try_reserve_query_buffer_for_result(bytes)
     }
-
     pub(in crate::runtime) fn read(&mut self, target: usize) -> Option<EndRows> {
         let runtime = RedDBRuntime {
             inner: self.index.runtime.upgrade()?,
@@ -176,12 +168,10 @@ impl OrderedEnd {
             exhausted: whole,
         })
     }
-
     #[cfg(test)]
     pub(in crate::runtime) fn invalidate_for_test(&self) {
         self.index.generation.fetch_add(1, Ordering::AcqRel);
     }
-
     fn walk(
         &self,
         store: &crate::storage::unified::UnifiedStore,
@@ -215,7 +205,6 @@ impl OrderedEnd {
         } else {
             Included(self.prefix.as_slice())
         };
-
         let mut family = published
             .ordered_range(Included(prefix_first.as_slice()), prefix_upper)?
             .next_posting(&mut posting)?
@@ -256,7 +245,6 @@ impl OrderedEnd {
             published.highest_postings(lower, upper, wanted)?
         };
         drop(published);
-
         let overlay = self.index.overlay.read();
         if !overlay.scan_required.is_empty() {
             return Ok(Walk::Refused);
@@ -292,7 +280,6 @@ impl OrderedEnd {
         if compared.is_some_and(|compared| family.is_some_and(|family| family != compared)) {
             return Ok(Walk::Refused);
         }
-
         let mut last = postings.last().filter(|_| !all).map(|(key, _)| key.clone());
         let mut keys: Vec<_> = postings
             .into_iter()
@@ -397,7 +384,6 @@ impl RuntimeBtreeIndex {
         }
         Ok(None)
     }
-
     fn names_at_most(
         &self,
         store: &crate::storage::unified::UnifiedStore,
@@ -492,7 +478,6 @@ impl IndexStore {
         self.collection_indexes_queryable(collection)
             .then_some(highest)
     }
-
     pub(in crate::runtime) fn ordered_end(
         &self,
         manager: &crate::storage::unified::SegmentManager,
@@ -581,7 +566,6 @@ impl IndexStore {
                     .then_with(|| right.order_filtered.cmp(&left.order_filtered))
                     .then_with(|| left.index.name.cmp(&right.index.name))
             })?;
-
         let Candidate {
             index,
             prefix,
@@ -589,7 +573,6 @@ impl IndexStore {
             range,
             order_filtered,
         } = chosen;
-
         if let Some(filter) = filter {
             let others: Vec<_> = self
                 .registry
@@ -622,7 +605,6 @@ impl IndexStore {
                 }
             }
         }
-
         let filtered = order_filtered;
         let prefix_len = prefix.len();
         let prefix_families: Vec<ScopedFamily> = range
@@ -908,7 +890,6 @@ impl CoveringBounds {
             prefix.extend_from_slice(&key);
             exact_cols += 1;
         }
-
         let trailing_range = columns.get(exact_cols).and_then(|range_column| {
             leaves
                 .iter()
@@ -918,7 +899,6 @@ impl CoveringBounds {
                 })
                 .reduce(covering_narrow_range)
         });
-
         if let Some(range) = trailing_range {
             let family = range.families[0].family;
             if family != ANY_NON_NULL_FAMILY {
@@ -943,7 +923,6 @@ impl CoveringBounds {
                 range_family: Some(family),
             });
         }
-
         if exact_cols > 0 {
             let upper = successor(prefix.clone()).map(Excluded).unwrap_or(Unbounded);
             return Some(Self {
@@ -957,7 +936,6 @@ impl CoveringBounds {
                 range_family: None,
             });
         }
-
         Some(Self {
             exact_prefix: Vec::new(),
             lower: Unbounded,
@@ -979,7 +957,6 @@ fn select_covering_mode(
     if req.order_by.is_empty() {
         return (bounds.matched_cols > 0).then_some(CoveringMode::UnorderedRange);
     }
-
     let first_order = &req.order_by[0];
     let aligns_leading_order = columns
         .get(bounds.order_start)
@@ -1036,7 +1013,6 @@ fn select_covering_candidate(
         if touches_uuid {
             continue;
         }
-
         let dirty_overlay_rows = provider.overlay.read().touched.len();
         let covering_index = CoveringIndex {
             name: provider.name.clone(),
@@ -1056,14 +1032,12 @@ fn select_covering_candidate(
         if decision == IndexOnlyDecision::NotCovering {
             continue;
         }
-
         let Some(bounds) = CoveringBounds::for_index(cols, req.filter) else {
             continue;
         };
         let Some(mode) = select_covering_mode(cols, &bounds, req) else {
             continue;
         };
-
         let replace = match &best {
             None => true,
             Some((best_provider, best_bounds, best_mode)) => {
@@ -1094,7 +1068,6 @@ fn reconcile_covering_overlay(
     let mut drop_from_postings: Vec<(EntityId, Vec<u8>)> = Vec::new();
     let mut scratch = [0u8; SECONDARY_KEY_BYTES_MAX];
     let mut reconciled = 0u64;
-
     for (&entity_id, &(_rev, ref key_opt)) in &delta.touched {
         if (reconciled & 63) == 0 {
             crate::runtime::query_budget::charge(0)?;
@@ -1131,7 +1104,6 @@ fn reconcile_covering_overlay(
             }
         }
     }
-
     for (entity_id, key) in drop_from_postings {
         if let Some(ids) = delta.postings.get_mut(&key) {
             ids.remove(&entity_id);
@@ -1157,7 +1129,6 @@ fn verify_covering_families(
             return Ok(false);
         }
     }
-
     if let CoveringMode::Ordered { .. } = mode {
         let needs_order_family_probe =
             !bounds.has_range_col || bounds.range_family == Some(ANY_NON_NULL_FAMILY);
@@ -1297,7 +1268,6 @@ fn stream_covering_segment_desc(
     let mut batch_size = initial_batch.clamp(COVERING_DESC_BATCH_MIN, COVERING_DESC_BATCH_INIT_MAX);
     let has_touched = !delta_overlay.touched.is_empty();
     let has_live = !delta_overlay.postings.is_empty();
-
     loop {
         if !admits_a_key(as_slices(lower), as_slices(&cur_upper)) {
             return Ok(VisitControl::Continue);
@@ -1305,7 +1275,6 @@ fn stream_covering_segment_desc(
         let (mut base_chunk, base_all) = published
             .highest_postings(as_slices(lower), as_slices(&cur_upper), batch_size)
             .map_err(crate::RedDBError::from)?;
-
         let (slice_lower, next_upper) = if base_all {
             (lower.clone(), None)
         } else {
@@ -1329,7 +1298,6 @@ fn stream_covering_segment_desc(
             }
             (Excluded(last_key.clone()), Some(Included(last_key)))
         };
-
         if !has_live {
             for (key, entity_id) in &base_chunk {
                 if has_touched && delta_overlay.touched.contains_key(entity_id) {
@@ -1357,7 +1325,6 @@ fn stream_covering_segment_desc(
                         .map(move |entity_id| (key.as_slice(), entity_id))
                 })
                 .peekable();
-
             loop {
                 let take_base = match (base_iter.peek(), live_iter.peek()) {
                     (Some(&(bk, bid)), Some(&(lk, lid))) => (bk, bid) >= (lk, lid),
@@ -1380,7 +1347,6 @@ fn stream_covering_segment_desc(
                 }
             }
         }
-
         let Some(next) = next_upper else {
             return Ok(VisitControl::Continue);
         };
@@ -1406,7 +1372,6 @@ fn normalize_covering_tie_groups(
             Some((slot, clause.ascending, clause.nulls_first))
         })
         .collect();
-
     let mut run_start = 0usize;
     while run_start < rows.len() {
         let mut run_end = run_start + 1;
@@ -1483,7 +1448,6 @@ impl IndexStore {
         {
             return Ok(None);
         }
-
         let Some((provider, bounds, mode)) = select_covering_candidate(self, req, manager.count())
         else {
             return Ok(None);
@@ -1498,7 +1462,6 @@ impl IndexStore {
         if runtime.inner.transaction_state.has_active_transactions() {
             return Ok(None);
         }
-
         let mut_gen0 = self.indexed_mutation_generation_for(req.table);
         let gen0 = provider.generation.load(Ordering::Acquire);
         let Some(published) = provider.postings(&store, &manager, false) else {
@@ -1507,7 +1470,6 @@ impl IndexStore {
         if !published.covers_source(backing_source.as_ref()) {
             return Ok(None);
         }
-
         let (rev0, mut delta_overlay) = {
             let overlay = provider.overlay.read();
             if !overlay.scan_required.is_empty()
@@ -1531,14 +1493,12 @@ impl IndexStore {
             };
             (rev, cloned)
         };
-
         let mut unfiled_scratch = [0u8; SECONDARY_KEY_BYTES_MAX];
         if RuntimeBtreeIndex::has_unfiled_row(&published, &mut unfiled_scratch)
             .map_err(crate::RedDBError::from)?
         {
             return Ok(None);
         }
-
         let read_limit = usize::try_from(runtime.memory_budget().resolved_bytes / 16)
             .unwrap_or(usize::MAX)
             .clamp(1, 16 * 1024 * 1024);
@@ -1553,17 +1513,14 @@ impl IndexStore {
         else {
             return Ok(None);
         };
-
         if provider.generation.load(Ordering::Acquire) != gen0 {
             return Ok(None);
         }
-
         if !verify_covering_families(&published, &delta_overlay, &bounds, mode)
             .map_err(crate::RedDBError::from)?
         {
             return Ok(None);
         }
-
         let Some(segments) = build_covering_segments(&bounds, mode) else {
             return Ok(None);
         };
@@ -1594,7 +1551,6 @@ impl IndexStore {
         let mut admitted_bytes = 0usize;
         let mut reservations = Vec::new();
         let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
-
         for (seg_lower, seg_upper, seg_ascending) in &segments {
             if !admits_a_key(as_slices(seg_lower), as_slices(seg_upper)) {
                 continue;
@@ -1607,7 +1563,6 @@ impl IndexStore {
             let desc_initial_batch = top
                 .map(|target| target.saturating_sub(accepted.len()).saturating_add(2))
                 .unwrap_or(COVERING_DESC_BATCH_INIT_MAX);
-
             let visit = |raw_key: &[u8], entity_id: EntityId| -> crate::RedDBResult<VisitControl> {
                 if (postings_visited & 255) == 0 {
                     crate::runtime::query_budget::charge(0)?;
@@ -1635,11 +1590,9 @@ impl IndexStore {
                         }
                     }
                 }
-
                 if !residual_match(&index_schema, &decoded_buf)? {
                     return Ok(VisitControl::Continue);
                 }
-
                 if accepted.len() >= rows_max {
                     return Ok(VisitControl::Refused);
                 }
@@ -1669,7 +1622,6 @@ impl IndexStore {
                 }
                 let values = std::mem::replace(&mut decoded_buf, Vec::with_capacity(col_count));
                 accepted.push(CoveringKeyRow { entity_id, values });
-
                 match mode {
                     CoveringMode::Ordered {
                         order_col_start, ..
@@ -1695,7 +1647,6 @@ impl IndexStore {
                 }
                 Ok(VisitControl::Continue)
             };
-
             let control = if *seg_ascending {
                 stream_covering_segment_asc(
                     &published,
@@ -1714,7 +1665,6 @@ impl IndexStore {
                     visit,
                 )?
             };
-
             match control {
                 VisitControl::Continue => {}
                 VisitControl::Stop => break,
@@ -1730,7 +1680,6 @@ impl IndexStore {
         if !linearizable {
             return Ok(None);
         }
-
         let order_satisfied = match mode {
             CoveringMode::Ordered {
                 order_col_start, ..
@@ -1768,7 +1717,6 @@ impl IndexStore {
             }
             CoveringMode::UnalignedRange => false,
         };
-
         Ok(Some(CoveringScanOutput {
             index_name: provider.name.clone(),
             index_columns: provider.projection.columns.clone(),

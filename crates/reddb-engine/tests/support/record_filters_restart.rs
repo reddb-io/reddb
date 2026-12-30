@@ -27,7 +27,7 @@ fn contract() -> CollectionContract {
                 data_type: data_type.into(),
                 ..Default::default()
             })
-            .expect("nullable fixture column"),
+            .expect(""),
         );
     }
     contract
@@ -94,10 +94,9 @@ fn verify<F: VfsFile>(
         .map(|id| {
             let (entity, _) = store
                 .get("orders", EntityId::new(*id))
-                .expect("healthy store")
-                .expect("fixture row");
-            reddb_engine::query::records::runtime_table_record_from_entity(entity)
-                .expect("canonical record")
+                .expect("")
+                .expect("");
+            reddb_engine::query::records::runtime_table_record_from_entity(entity).expect("")
         })
         .collect();
     super::record_ordering::verify_recovered(&records, contract, updated);
@@ -118,20 +117,16 @@ fn verify<F: VfsFile>(
         let count = records
             .iter()
             .filter(|record| {
-                super::record_filters::matches_where(record, &query, Some(contract))
-                    .expect("WHERE evaluation")
+                super::record_filters::matches_where(record, &query, Some(contract)).expect("")
             })
             .count();
-        counts.push(u32::try_from(count).expect("fixture count fits u32"));
+        counts.push(u32::try_from(count).expect(""));
     }
     let query = super::record_filters::table_query("SELECT * FROM orders WHERE total / 0 > 1");
-    assert!(
-        matches!(
-            super::record_filters::matches_where(&records[0], &query, Some(contract)),
-            Err(reddb_engine::query::evaluator::EvalError::DivisionByZero)
-        ),
-        "data errors cannot become an empty result"
-    );
+    assert!(matches!(
+        super::record_filters::matches_where(&records[0], &query, Some(contract)),
+        Err(reddb_engine::query::evaluator::EvalError::DivisionByZero)
+    ));
     counts
 }
 
@@ -145,7 +140,7 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<Vec<u32>, Box<dyn Error>> 
     } else {
         EmbeddedRdbFile::open(file, "record-filters.rdb")?
     };
-    let snapshot = artifact.read_snapshot()?.expect("schema snapshot");
+    let snapshot = artifact.read_snapshot()?.expect("");
     let (resident, _) =
         ResidentStore::from_snapshot(&snapshot, &ManagerConfig::default(), true, 1000)
             .map_err(std::io::Error::other)?;
@@ -165,11 +160,9 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<Vec<u32>, Box<dyn Error>> 
         }
         1 => {
             assert_eq!(verify(&store, contract, false), [1, 1, 1, 4, 4, 2, 2]);
-            let (entity, metadata) = store
-                .get("orders", EntityId::new(IDS[0]))?
-                .expect("row to update");
+            let (entity, metadata) = store.get("orders", EntityId::new(IDS[0]))?.expect("");
             let EntityData::Row(row) = entity.data else {
-                panic!("fixture row")
+                panic!()
             };
             let mut fields: Vec<_> = row
                 .iter_fields()
@@ -178,7 +171,7 @@ pub fn run<F: VfsFile>(file: F, phase: u32) -> Result<Vec<u32>, Box<dyn Error>> 
             fields
                 .iter_mut()
                 .find(|(name, _)| name == "quantity")
-                .expect("quantity")
+                .expect("")
                 .1 = Value::Integer(5);
             let fields =
                 CollectionContractEnforcer::new(contract).normalize_update_at(fields, 124)?;

@@ -43,7 +43,6 @@ impl StrictRangeWriteConfig {
             None => self.spec.validate().map_err(map_strict_quorum_error),
         }
     }
-
     pub fn track_write(&self, target_lsn: u64) -> RedDBResult<WriteAckProgress> {
         match &self.joint_new_spec {
             Some(new_spec) => {
@@ -61,7 +60,6 @@ impl StrictRangeWriteConfig {
                 .map_err(map_strict_quorum_error),
         }
     }
-
     pub fn is_strict(&self) -> bool {
         self.durability_floor == DurabilityFloor::GlobalStrict
     }
@@ -87,14 +85,12 @@ impl StrictWriteHaltReason {
             regional: None,
         }
     }
-
     pub fn from_regional(regional: RegionalStrictWriteHaltReason) -> Self {
         Self {
             reason: regional.to_string(),
             regional: Some(regional),
         }
     }
-
     pub fn as_str(&self) -> &str {
         &self.reason
     }
@@ -136,7 +132,6 @@ impl StrictAckVerdict {
     pub fn is_satisfied(&self) -> bool {
         matches!(self, Self::Satisfied { .. })
     }
-
     pub fn is_not_configured(&self) -> bool {
         matches!(self, Self::NotConfigured)
     }
@@ -154,7 +149,6 @@ impl StrictWriteRegistryState {
             .get(collection)
             .and_then(|ranges| ranges.get(&range_id))
     }
-
     fn halt(&self, collection: &str, range_id: u64) -> Option<&StrictWriteHaltReason> {
         self.halts
             .get(collection)
@@ -179,7 +173,6 @@ impl StrictWriteRegistry {
             state: RwLock::new(StrictWriteRegistryState::default()),
         }
     }
-
     pub fn configure_range(
         &self,
         collection: impl Into<String>,
@@ -201,7 +194,6 @@ impl StrictWriteRegistry {
             .insert(range_id, config);
         Ok(())
     }
-
     pub fn remove_range(&self, collection: &str, range_id: u64) -> Option<StrictRangeWriteConfig> {
         let mut state = self.state.write();
         let removed = state
@@ -213,11 +205,9 @@ impl StrictWriteRegistry {
         }
         removed
     }
-
     pub fn range_config(&self, collection: &str, range_id: u64) -> Option<StrictRangeWriteConfig> {
         self.state.read().config(collection, range_id).cloned()
     }
-
     pub fn set_joint_new_spec(
         &self,
         collection: &str,
@@ -240,21 +230,18 @@ impl StrictWriteRegistry {
         *existing = candidate;
         Ok(())
     }
-
     pub fn is_strict_range(&self, collection: &str, range_id: u64) -> bool {
         self.state
             .read()
             .config(collection, range_id)
             .is_some_and(StrictRangeWriteConfig::is_strict)
     }
-
     pub fn allows_auto_failover(&self, collection: &str, range_id: u64) -> bool {
         self.state
             .read()
             .config(collection, range_id)
             .is_none_or(|cfg| cfg.allow_auto_failover)
     }
-
     pub fn halt_range(&self, collection: &str, range_id: u64, reason: String) {
         let halt = StrictWriteHaltReason::new(reason);
         let mut state = self.state.write();
@@ -264,7 +251,6 @@ impl StrictWriteRegistry {
             .or_default()
             .insert(range_id, halt);
     }
-
     pub fn halt_range_regional(
         &self,
         collection: &str,
@@ -279,7 +265,6 @@ impl StrictWriteRegistry {
             .or_default()
             .insert(range_id, halt);
     }
-
     pub fn clear_halt(&self, collection: &str, range_id: u64) -> Option<StrictWriteHaltReason> {
         let mut state = self.state.write();
         let removed = state
@@ -291,15 +276,12 @@ impl StrictWriteRegistry {
         }
         removed
     }
-
     pub fn halt_reason(&self, collection: &str, range_id: u64) -> Option<StrictWriteHaltReason> {
         self.state.read().halt(collection, range_id).cloned()
     }
-
     pub fn is_halted(&self, collection: &str, range_id: u64) -> bool {
         self.state.read().halt(collection, range_id).is_some()
     }
-
     pub fn check_write_admitted(&self, collection: &str, range_id: u64) -> RedDBResult<()> {
         let state = self.state.read();
         if let Some(halt) = state.halt(collection, range_id) {
@@ -309,7 +291,6 @@ impl StrictWriteRegistry {
         }
         Ok(())
     }
-
     pub fn begin_write_progress(
         &self,
         collection: &str,
@@ -327,7 +308,6 @@ impl StrictWriteRegistry {
         };
         config.track_write(target_lsn).map(Some)
     }
-
     pub fn evaluate_write_acks(
         &self,
         collection: &str,
@@ -347,13 +327,11 @@ impl StrictWriteRegistry {
             };
             config.clone()
         };
-
         let mut progress = config.track_write(EVALUATION_SYNTHETIC_LSN)?;
         let joint_checked = config.joint_new_spec.is_some();
         let mut acked_full_durable_nodes = BTreeSet::new();
         let mut acked_remote_regions = BTreeSet::new();
         let mut rejected_ineligible_acks = Vec::new();
-
         for replica in std::iter::once(owner_replica).chain(acked_peers.iter()) {
             record_replica_ack(
                 &config,
@@ -364,7 +342,6 @@ impl StrictWriteRegistry {
                 &mut rejected_ineligible_acks,
             );
         }
-
         let decision = progress.evaluate();
         match decision {
             WriteDurabilityDecision::ConfirmedStrict => {
@@ -434,7 +411,6 @@ impl LiveOpDedupCoordinator {
             tables: RwLock::new(HashMap::new()),
         }
     }
-
     pub fn precheck_operation(
         &self,
         store: &UnifiedStore,
@@ -454,7 +430,6 @@ impl LiveOpDedupCoordinator {
                 return lookup_op_dedup_precheck(table, &operation, payload_hash);
             }
         }
-
         let hydrated = store.load_range_op_dedup_table(collection, range_id)?;
         let mut tables = self.tables.write();
         let table = tables
@@ -464,7 +439,6 @@ impl LiveOpDedupCoordinator {
             .or_insert(hydrated);
         lookup_op_dedup_precheck(table, &operation, payload_hash)
     }
-
     pub fn stage_and_build_change_record(
         &self,
         store: &UnifiedStore,
@@ -493,7 +467,6 @@ impl LiveOpDedupCoordinator {
             result_digest_blake3,
         )
     }
-
     pub fn stage_and_build_change_record_with_outcome(
         &self,
         store: &UnifiedStore,
@@ -522,7 +495,6 @@ impl LiveOpDedupCoordinator {
         record.validate().map_err(map_op_dedup_error)?;
         let encoded = encode_record(&record).map_err(map_op_dedup_error)?;
         store.stage_op_dedup_record(collection, range_id, &record)?;
-
         let change_record = ChangeRecord::for_op_dedup(
             lsn,
             created_at_ms,
@@ -533,7 +505,6 @@ impl LiveOpDedupCoordinator {
         )
         .with_range_authority(range_id, epoch)
         .with_term(term);
-
         assert!(
             change_record.is_op_dedup(),
             "invariant: staged op-dedup change record must carry op-dedup markers"
@@ -544,7 +515,6 @@ impl LiveOpDedupCoordinator {
         );
         Ok((record, change_record))
     }
-
     pub fn advance_floor(
         &self,
         store: &UnifiedStore,
@@ -562,7 +532,6 @@ impl LiveOpDedupCoordinator {
         }
         Ok(persisted_floor)
     }
-
     pub fn collect_garbage(
         &self,
         store: &UnifiedStore,
@@ -587,7 +556,6 @@ impl LiveOpDedupCoordinator {
             store.stage_op_dedup_floor(collection, range_id, outcome.new_floor_ts_ms)?;
         table.advance_floor(persisted_floor);
         outcome.new_floor_ts_ms = table.dedup_floor_ts_ms();
-
         let mut tables = self.tables.write();
         tables
             .entry(collection.to_owned())
@@ -595,7 +563,6 @@ impl LiveOpDedupCoordinator {
             .insert(range_id, table);
         Ok(outcome)
     }
-
     pub fn record_committed(&self, collection: &str, range_id: u64, record: OpDedupRecord) {
         let mut tables = self.tables.write();
         let should_invalidate = {
@@ -611,7 +578,6 @@ impl LiveOpDedupCoordinator {
             remove_cached_range(&mut tables, collection, range_id);
         }
     }
-
     pub fn invalidate_range(&self, collection: &str, range_id: u64) {
         let mut tables = self.tables.write();
         remove_cached_range(&mut tables, collection, range_id);
@@ -646,7 +612,6 @@ fn record_replica_ack(
         });
         return;
     }
-
     if let Some(expected_region) = configured_region_for_node(config, &replica.node_id) {
         if replica.region.as_str() != expected_region {
             rejected_ineligible_acks.push(RejectedAck {
@@ -660,7 +625,6 @@ fn record_replica_ack(
             return;
         }
     }
-
     match progress.record_ack(
         &replica.node_id,
         replica.durability_class,
@@ -861,11 +825,9 @@ mod tests {
     use crate::cluster::op_dedup::{compute_request_fingerprint, decode_record};
     use crate::storage::unified::store::StoreWalCaptureGuard;
     use crate::storage::UnifiedStoreConfig;
-
     fn full_replica(node_id: &str, region: &str) -> ReplicaDescriptor {
         ReplicaDescriptor::new(node_id, region, ReplicaDurabilityClass::FullDurable)
     }
-
     fn sample_three_region_spec() -> StrictQuorumSpec {
         StrictQuorumSpec {
             owner_id: "us-1".to_owned(),
@@ -880,7 +842,6 @@ mod tests {
             remote_recovery_quorum_min: 2,
         }
     }
-
     fn sample_strict_config(
         spec: StrictQuorumSpec,
         joint_new_spec: Option<StrictQuorumSpec>,
@@ -892,7 +853,6 @@ mod tests {
             allow_auto_failover: false,
         }
     }
-
     #[test]
     fn strict_quorum_satisfied_across_regions_and_fails_on_shortfall() {
         let registry = StrictWriteRegistry::new();
@@ -900,11 +860,9 @@ mod tests {
         registry
             .configure_range("credit_accounts", 1, sample_strict_config(spec, None))
             .expect("invariant: valid 3-region strict spec configures cleanly");
-
         let owner = full_replica("us-1", "us-east");
         let local_mirror = full_replica("us-2", "us-east");
         let eu_mirror = full_replica("eu-1", "eu-west");
-
         let satisfied = registry
             .evaluate_write_acks(
                 "credit_accounts",
@@ -927,7 +885,6 @@ mod tests {
                 joint_checked: false,
             }
         );
-
         let missing_remote = registry
             .evaluate_write_acks("credit_accounts", 1, &owner, &[local_mirror])
             .expect("evaluate missing remote region");
@@ -939,19 +896,16 @@ mod tests {
                 ..
             }
         ));
-
         let missing_local_quorum = registry
             .evaluate_write_acks("credit_accounts", 1, &owner, &[eu_mirror])
             .expect("evaluate missing local mirror");
         assert!(!missing_local_quorum.is_satisfied());
-
         let unconfigured = registry
             .evaluate_write_acks("other_table", 99, &owner, &[])
             .expect("unconfigured range returns NotConfigured");
         assert!(unconfigured.is_not_configured());
         assert!(!unconfigured.is_satisfied());
     }
-
     #[test]
     fn joint_quorum_requires_both_old_and_new_configurations() {
         let registry = StrictWriteRegistry::new();
@@ -986,13 +940,11 @@ mod tests {
                 sample_strict_config(old_spec, Some(new_spec)),
             )
             .expect("invariant: valid joint quorum configures cleanly");
-
         let owner = full_replica("us-1", "us-east");
         let us2 = full_replica("us-2", "us-east");
         let us3 = full_replica("us-3", "us-east");
         let eu1 = full_replica("eu-1", "eu-west");
         let sa1 = full_replica("sa-1", "sa-east");
-
         let only_old = registry
             .evaluate_write_acks("credit_ledger", 4, &owner, &[us2.clone(), eu1.clone()])
             .expect("evaluate C_old only");
@@ -1003,7 +955,6 @@ mod tests {
                 ..
             }
         ));
-
         let only_new = registry
             .evaluate_write_acks("credit_ledger", 4, &owner, &[us3.clone(), sa1.clone()])
             .expect("evaluate C_new only");
@@ -1014,7 +965,6 @@ mod tests {
                 ..
             }
         ));
-
         let both_joint = registry
             .evaluate_write_acks("credit_ledger", 4, &owner, &[us2, us3, eu1, sa1])
             .expect("evaluate C_old + C_new");
@@ -1026,7 +976,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn strict_quorum_rejects_async_wal_in_memory_and_witness_acks() {
         let registry = StrictWriteRegistry::new();
@@ -1049,7 +998,6 @@ mod tests {
         registry
             .configure_range("credit_holds", 2, sample_strict_config(spec, None))
             .expect("invariant: spec with eligible + ineligible replicas validates");
-
         let owner = full_replica("us-1", "us-east");
         let in_memory_peer =
             ReplicaDescriptor::new("us-mem", "us-east", ReplicaDurabilityClass::InMemory);
@@ -1057,7 +1005,6 @@ mod tests {
             ReplicaDescriptor::new("eu-async", "eu-west", ReplicaDurabilityClass::AsyncWal);
         let witness_peer =
             ReplicaDescriptor::new("ap-wit", "ap-south", ReplicaDurabilityClass::Witness);
-
         let rejected = registry
             .evaluate_write_acks(
                 "credit_holds",
@@ -1077,7 +1024,6 @@ mod tests {
             }
             other => panic!("expected Unsatisfied verdict for ineligible peers, got {other:?}"),
         }
-
         let spoofed_async_as_full = full_replica("eu-async", "eu-west");
         let local_full = full_replica("us-2", "us-east");
         let spoofed_verdict = registry
@@ -1095,7 +1041,6 @@ mod tests {
                 ..
             } if rejected_ineligible_acks.len() == 1
         ));
-
         let ineligible_owner =
             ReplicaDescriptor::new("us-1", "us-east", ReplicaDurabilityClass::AsyncWal);
         let remote_full = full_replica("eu-1", "eu-west");
@@ -1109,7 +1054,6 @@ mod tests {
             .expect("evaluate ineligible owner");
         assert!(!owner_rejected.is_satisfied());
     }
-
     #[test]
     fn halt_range_fails_closed_writes_and_gates_auto_failover() {
         let registry = StrictWriteRegistry::new();
@@ -1117,13 +1061,11 @@ mod tests {
         registry
             .configure_range("credit_accounts", 7, sample_strict_config(spec, None))
             .expect("configure strict range");
-
         assert!(registry.is_strict_range("credit_accounts", 7));
         assert!(!registry.allows_auto_failover("credit_accounts", 7));
         assert!(!registry.is_strict_range("credit_accounts", 8));
         assert!(registry.allows_auto_failover("credit_accounts", 8));
         assert!(registry.check_write_admitted("credit_accounts", 7).is_ok());
-
         registry.halt_range(
             "credit_accounts",
             7,
@@ -1134,7 +1076,6 @@ mod tests {
             .check_write_admitted("credit_accounts", 7)
             .expect_err("halted range must fail closed");
         assert!(matches!(err, RedDBError::ReadOnly(ref msg) if msg.contains("dropped below 2")));
-
         let owner = full_replica("us-1", "us-east");
         let acks = [
             full_replica("us-2", "us-east"),
@@ -1144,7 +1085,6 @@ mod tests {
             .evaluate_write_acks("credit_accounts", 7, &owner, &acks)
             .expect_err("halted range must fail closed in evaluate_write_acks too");
         assert!(matches!(eval_err, RedDBError::ReadOnly(_)));
-
         let cleared = registry
             .clear_halt("credit_accounts", 7)
             .expect("halt reason returned on clear");
@@ -1156,7 +1096,6 @@ mod tests {
             .expect("unhalted range evaluates normally")
             .is_satisfied());
     }
-
     #[test]
     fn op_dedup_survives_crash_reopen_idempotent_replay_and_conflict_rejection() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1165,18 +1104,15 @@ mod tests {
             durability_mode: DurabilityMode::WalDurableGrouped,
             ..UnifiedStoreConfig::default()
         };
-
         let payload_escrow = compute_request_fingerprint("credit_accounts", 7, b"hold:100:acct-42");
         let payload_conflict =
             compute_request_fingerprint("credit_accounts", 7, b"hold:999:acct-42");
         let payload_aborted =
             compute_request_fingerprint("credit_accounts", 7, b"hold:250:acct-99");
         let committed_record;
-
         {
             let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open store");
             let dedup = LiveOpDedupCoordinator::new();
-
             assert_eq!(
                 dedup
                     .precheck_operation(
@@ -1190,7 +1126,6 @@ mod tests {
                     .expect("initial precheck"),
                 OpDedupPrecheck::New
             );
-
             {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let capture = StoreWalCaptureGuard::begin(None);
@@ -1221,7 +1156,6 @@ mod tests {
                     decode_record(wire_bytes).expect("decode wire record"),
                     record
                 );
-
                 let actions = capture.finish();
                 store
                     .append_deferred_store_wal_actions(actions)
@@ -1229,7 +1163,6 @@ mod tests {
                 dedup.record_committed("credit_accounts", 7, record.clone());
                 committed_record = record;
             }
-
             assert_eq!(
                 dedup
                     .precheck_operation(
@@ -1246,7 +1179,6 @@ mod tests {
                     result_summary: committed_record.outcome,
                 }
             );
-
             {
                 let _pub_lock = store.vault_publication_lock.lock();
                 let _aborted_capture = StoreWalCaptureGuard::begin(None);
@@ -1265,10 +1197,8 @@ mod tests {
                     .expect("stage aborted op-dedup before simulated crash");
             }
         }
-
         let reopened = UnifiedStore::open_with_config(&path, config.clone()).expect("reopen 1");
         let cold_dedup = LiveOpDedupCoordinator::new();
-
         assert_eq!(
             cold_dedup
                 .precheck_operation(
@@ -1285,7 +1215,6 @@ mod tests {
                 result_summary: committed_record.outcome,
             }
         );
-
         assert_eq!(
             cold_dedup
                 .precheck_operation(
@@ -1299,7 +1228,6 @@ mod tests {
                 .expect("post-crash conflict detection"),
             OpDedupPrecheck::ConflictPayloadMismatch
         );
-
         assert_eq!(
             cold_dedup
                 .precheck_operation(
@@ -1313,7 +1241,6 @@ mod tests {
                 .expect("aborted write must not persist across crash"),
             OpDedupPrecheck::New
         );
-
         {
             let _pub_lock = reopened.vault_publication_lock.lock();
             let capture = StoreWalCaptureGuard::begin(None);
@@ -1328,7 +1255,6 @@ mod tests {
         }
         reopened.persist().expect("checkpoint to paged base");
         drop(reopened);
-
         let reopened2 = UnifiedStore::open_with_config(&path, config).expect("reopen 2");
         let post_checkpoint_dedup = LiveOpDedupCoordinator::new();
         assert_eq!(

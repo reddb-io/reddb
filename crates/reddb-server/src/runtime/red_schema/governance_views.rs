@@ -147,7 +147,6 @@ pub(super) fn api_keys_snapshot(
 
 pub(super) fn control_capabilities_snapshot() -> Vec<UnifiedRecord> {
     use crate::auth::action_catalog::{ActionCategory, ACTIONS};
-
     let schema = Arc::new(
         CONTROL_CAPABILITY_COLUMNS
             .iter()
@@ -188,7 +187,6 @@ pub(super) fn control_capabilities_snapshot() -> Vec<UnifiedRecord> {
 
 pub(super) fn policy_actions_snapshot() -> Vec<UnifiedRecord> {
     use crate::auth::action_catalog::{LifecycleState, ACTIONS};
-
     let schema = Arc::new(
         POLICY_ACTION_COLUMNS
             .iter()
@@ -335,7 +333,6 @@ pub(super) fn policies_snapshot(
             .collect::<Vec<_>>(),
     );
     let mut records = Vec::new();
-
     let enabled = runtime.inner.rls_enabled_tables.read().clone();
     let rls_policies = runtime.inner.rls_policies.read();
     let mut rls_entries: Vec<_> = rls_policies.iter().collect();
@@ -363,7 +360,6 @@ pub(super) fn policies_snapshot(
         ));
     }
     drop(rls_policies);
-
     let auth_store = runtime.inner.auth_store.read().clone();
     if let Some(auth_store) = auth_store {
         for policy in auth_store.list_policies() {
@@ -397,7 +393,6 @@ pub(super) fn policies_snapshot(
             }
         }
     }
-
     records
 }
 

@@ -48,7 +48,6 @@ impl MlRuntime {
             MlRuntimeConfig::default(),
         )
     }
-
     pub fn with_backend(
         backend: Arc<dyn MlPersistence>,
         worker_fn: MlWorkFn,
@@ -63,19 +62,15 @@ impl MlRuntime {
             backend,
         }
     }
-
     pub fn registry(&self) -> &ModelRegistry {
         &self.registry
     }
-
     pub fn queue(&self) -> &MlJobQueue {
         &self.queue
     }
-
     pub fn backend(&self) -> &Arc<dyn MlPersistence> {
         &self.backend
     }
-
     pub fn shutdown(&self) {
         self.queue.shutdown();
     }
@@ -86,7 +81,6 @@ mod tests {
     use super::super::jobs::{MlJobKind, MlJobStatus};
     use super::*;
     use std::time::{Duration, Instant};
-
     fn wait_until<F: Fn() -> bool>(predicate: F, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -97,7 +91,6 @@ mod tests {
         }
         predicate()
     }
-
     #[test]
     fn in_memory_runtime_runs_a_training_job() {
         let rt = MlRuntime::in_memory(Arc::new(|_| Ok("{\"ok\":true}".to_string())));
@@ -112,7 +105,6 @@ mod tests {
         ));
         rt.shutdown();
     }
-
     #[test]
     fn runtime_exposes_registry() {
         let rt = MlRuntime::in_memory(Arc::new(|_| Ok("{}".to_string())));

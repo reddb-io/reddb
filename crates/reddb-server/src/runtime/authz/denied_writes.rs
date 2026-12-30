@@ -28,7 +28,6 @@ impl RedDBRuntime {
         }
         denied.check_written(self, &written, &copied)
     }
-
     pub(in crate::runtime) fn denied_in_results(
         &self,
         update: &UpdateQuery,
@@ -43,7 +42,6 @@ impl RedDBRuntime {
         }
         self.denied_columns_for("update", &update.table)
     }
-
     pub(in crate::runtime) fn values_need_check<'a>(
         &self,
         statement: &QueryExpr,
@@ -60,7 +58,6 @@ impl RedDBRuntime {
             _ => false,
         }) && self.denied_columns_for(action, table).is_some()
     }
-
     pub(in crate::runtime) fn check_fields_replaced(
         &self,
         collection: &str,
@@ -71,7 +68,6 @@ impl RedDBRuntime {
             None => Ok(()),
         }
     }
-
     pub(crate) fn check_fields_inserted<'a>(
         &self,
         collection: &str,
@@ -92,7 +88,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn check_wire_fields_inserted(
         &self,
         collection: &str,
@@ -119,7 +114,6 @@ impl RedDBRuntime {
             values.iter().map(|(name, value)| (*name, value)),
         )
     }
-
     pub(crate) fn check_document_inserted(
         &self,
         collection: &str,
@@ -138,7 +132,6 @@ impl DeniedColumns {
         self.container
             .is_some_and(|container| name.eq_ignore_ascii_case(container))
     }
-
     pub(in crate::runtime) fn check_results(&self, values: &[(String, Value)]) -> RedDBResult<()> {
         for (name, value) in values {
             let json = as_json(value);
@@ -148,7 +141,6 @@ impl DeniedColumns {
         }
         Ok(())
     }
-
     fn check_written(
         &self,
         runtime: &RedDBRuntime,

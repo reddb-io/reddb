@@ -20,13 +20,11 @@ impl TableRowMvccReadResolver {
             snapshot: TableRowReadSnapshot::CurrentThread,
         }
     }
-
     pub(crate) fn captured(snapshot: Option<super::impl_core::SnapshotContext>) -> Self {
         Self {
             snapshot: TableRowReadSnapshot::Captured(snapshot),
         }
     }
-
     pub(crate) fn resolve_candidate<'a>(
         &self,
         candidate: &'a UnifiedEntity,
@@ -40,7 +38,6 @@ impl TableRowMvccReadResolver {
             None
         }
     }
-
     pub(crate) fn resolve_read_candidate<'a>(
         &self,
         candidate: &'a UnifiedEntity,
@@ -54,7 +51,6 @@ impl TableRowMvccReadResolver {
             None
         }
     }
-
     pub(crate) fn try_resolve_logical_id(
         &self,
         store: &UnifiedStore,
@@ -73,7 +69,6 @@ impl TableRowMvccReadResolver {
         }
         Ok(selected)
     }
-
     pub(crate) fn try_resolve_version(
         &self,
         store: &UnifiedStore,
@@ -92,7 +87,6 @@ impl TableRowMvccReadResolver {
         }
         Ok(live)
     }
-
     fn needs_version_selection(&self) -> bool {
         match &self.snapshot {
             TableRowReadSnapshot::CurrentThread => {
@@ -101,7 +95,6 @@ impl TableRowMvccReadResolver {
             TableRowReadSnapshot::Captured(snapshot) => snapshot.is_some(),
         }
     }
-
     fn visible(&self, candidate: &UnifiedEntity) -> bool {
         match &self.snapshot {
             TableRowReadSnapshot::CurrentThread => {
@@ -138,7 +131,6 @@ impl<'a> OtherRowVersions<'a> {
             found: HashMap::new(),
         }
     }
-
     pub(crate) fn resolve(
         &mut self,
         logical_id: EntityId,
@@ -169,7 +161,6 @@ impl<'a> OtherRowVersions<'a> {
         self.resolver
             .try_resolve_logical_id(self.store, self.collection, logical_id)
     }
-
     fn walk(&mut self, rows: roaring::RoaringTreemap) -> crate::RedDBResult<()> {
         self.walks += 1;
         let snapshot = match &self.resolver.snapshot {
@@ -206,7 +197,6 @@ impl<'a> OtherRowVersions<'a> {
         self.walked |= rows;
         Ok(())
     }
-
     fn with_schema(&self, entity: UnifiedEntity) -> UnifiedEntity {
         let mut entity = [entity];
         if let Some(manager) = self.store.get_collection(self.collection) {
@@ -225,7 +215,6 @@ impl reddb_engine::transaction::read::TableRowVersionStore for UnifiedStore {
     ) -> Vec<UnifiedEntity> {
         UnifiedStore::table_row_versions_by_logical_id(self, collection, logical_id)
     }
-
     fn get_table_row_by_logical_id(
         &self,
         collection: &str,
@@ -237,7 +226,6 @@ impl reddb_engine::transaction::read::TableRowVersionStore for UnifiedStore {
 
 impl reddb_engine::transaction::read::FallibleTableRowVersionStore for UnifiedStore {
     type Error = crate::storage::StoreError;
-
     fn try_get_table_row_by_logical_id(
         &self,
         collection: &str,
@@ -245,7 +233,6 @@ impl reddb_engine::transaction::read::FallibleTableRowVersionStore for UnifiedSt
     ) -> Result<Option<UnifiedEntity>, Self::Error> {
         UnifiedStore::try_get_table_row_by_logical_id(self, collection, logical_id)
     }
-
     fn try_for_each_table_row_version(
         &self,
         collection: &str,
@@ -254,7 +241,6 @@ impl reddb_engine::transaction::read::FallibleTableRowVersionStore for UnifiedSt
     ) -> Result<(), Self::Error> {
         UnifiedStore::try_for_each_table_row_version(self, collection, logical_id, visit)
     }
-
     fn try_live_table_row_head(
         &self,
         collection: &str,
@@ -266,14 +252,12 @@ impl reddb_engine::transaction::read::FallibleTableRowVersionStore for UnifiedSt
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::sync::Arc;
-
     use super::*;
     use crate::storage::transaction::snapshot::{Snapshot, SnapshotManager};
     use crate::storage::unified::entity::{EntityId, UnifiedEntity};
     use reddb_types::Value;
-
+    use std::collections::HashSet;
+    use std::sync::Arc;
     fn row_with_xids(xmin: u64, xmax: u64) -> UnifiedEntity {
         let mut row =
             UnifiedEntity::table_row(EntityId::new(1), "accounts", 1, vec![Value::Integer(1)]);
@@ -281,7 +265,6 @@ mod tests {
         row.set_xmax(xmax);
         row
     }
-
     fn snapshot_context(xid: u64) -> super::super::impl_core::SnapshotContext {
         super::super::impl_core::SnapshotContext {
             branch: None,
@@ -296,39 +279,31 @@ mod tests {
             serializable_reader: None,
         }
     }
-
     #[test]
     fn current_row_fallback_keeps_live_legacy_rows_visible() {
         super::super::impl_core::clear_current_snapshot();
         let resolver = TableRowMvccReadResolver::current_statement();
         let row = row_with_xids(0, 0);
-
         assert!(resolver.resolve_candidate(&row).is_some());
     }
-
     #[test]
     fn current_row_fallback_hides_tombstoned_rows() {
         super::super::impl_core::clear_current_snapshot();
         let resolver = TableRowMvccReadResolver::current_statement();
         let row = row_with_xids(0, 4);
-
         assert!(resolver.resolve_candidate(&row).is_none());
     }
-
     #[test]
     fn captured_snapshot_applies_xmin_and_xmax_visibility() {
         let resolver = TableRowMvccReadResolver::captured(Some(snapshot_context(10)));
-
         assert!(resolver.resolve_candidate(&row_with_xids(5, 0)).is_some());
         assert!(resolver.resolve_candidate(&row_with_xids(11, 0)).is_none());
         assert!(resolver.resolve_candidate(&row_with_xids(5, 9)).is_none());
         assert!(resolver.resolve_candidate(&row_with_xids(5, 11)).is_some());
     }
-
     #[test]
     fn read_candidate_uses_same_snapshot_gate_for_table_rows() {
         let resolver = TableRowMvccReadResolver::captured(Some(snapshot_context(10)));
-
         assert!(resolver
             .resolve_read_candidate(&row_with_xids(5, 11))
             .is_some());

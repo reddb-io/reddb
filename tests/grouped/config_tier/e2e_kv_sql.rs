@@ -1,5 +1,4 @@
-use crate::runtime_ext::as_user;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{as_user, RuntimeTestExt};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -18,7 +17,7 @@ const TEST_CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f1011121314151617
 fn pager_backed_options(path: &std::path::Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless storage profile should expose pager")
+        .expect("")
 }
 
 fn open_runtime_with_auth(name: &str) -> (TempDbFile, RedDBRuntime, Arc<AuthStore>) {
@@ -29,14 +28,10 @@ fn open_runtime_with_auth(name: &str) -> (TempDbFile, RedDBRuntime, Arc<AuthStor
     );
     let db = rt.db();
     let store = db.store();
-    let pager = Arc::clone(
-        store
-            .pager()
-            .expect("persistent runtime should expose pager"),
-    );
+    let pager = Arc::clone(store.pager().expect(""));
     let auth = Arc::new(
         AuthStore::with_vault_certificate(AuthConfig::default(), pager, TEST_CERTIFICATE)
-            .expect("vault should open"),
+            .expect(""),
     );
     rt.set_auth_store(Arc::clone(&auth));
     (path, rt, auth)
@@ -81,7 +76,6 @@ fn attach_policy_to_user(
 #[test]
 fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
     let (_path, rt, auth) = open_runtime_with_auth("kv_sql_set_and_resolve");
-
     rt.exec("CREATE TABLE items (id INT, val TEXT)");
     rt.exec("INSERT INTO items (id, val) VALUES (1, 'plain-val'), (2, 'other')");
     rt.exec("SET KV acme.key = 'plain-val'");
@@ -103,10 +97,8 @@ fn set_kv_stores_plain_entry_and_dollar_kv_resolves_verbatim() {
 #[test]
 fn delete_kv_removes_entry() {
     let (_path, rt, auth) = open_runtime_with_auth("kv_sql_delete");
-
     rt.exec("SET KV acme.key = 'v'");
     assert_eq!(auth.plain_kv_get("acme.key").as_deref(), Some("v"));
-
     rt.exec("DELETE KV acme.key");
     assert!(auth.plain_kv_get("acme.key").is_none());
 }
@@ -115,7 +107,6 @@ fn delete_kv_removes_entry() {
 fn dollar_kv_reference_requires_kv_read_policy_in_policy_only_mode() {
     let (_path, rt, auth) = open_runtime_with_auth("kv_sql_iam_read_policy_only");
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
-
     auth.plain_kv_set("acme.key".to_string(), "match-me".to_string());
     rt.exec("CREATE TABLE items (id INT, val TEXT)");
     rt.exec("INSERT INTO items (id, val) VALUES (1, 'match-me')");
@@ -129,15 +120,13 @@ fn dollar_kv_reference_requires_kv_read_policy_in_policy_only_mode() {
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id FROM items WHERE val = $kv.acme.key")
     })
-    .expect("denied kv reads resolve as missing values");
+    .expect("");
     assert!(denied.result.records.is_empty());
-
     attach_policy_to_user(&auth, "alice", "kv-read-acme", &["kv:read"], &["kv:acme.*"]);
-
     let allowed = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id FROM items WHERE val = $kv.acme.key")
     })
-    .expect("kv:read policy should allow the kv reference");
+    .expect("");
     assert_eq!(allowed.result.records.len(), 1);
     assert_eq!(
         allowed.result.records[0].get("id"),
@@ -149,14 +138,12 @@ fn dollar_kv_reference_requires_kv_read_policy_in_policy_only_mode() {
 fn kv_writes_require_kv_write_policy_in_policy_only_mode() {
     let (_path, rt, auth) = open_runtime_with_auth("kv_sql_iam_write_policy_only");
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
-
     let denied_set = as_user("alice", Role::Write, || {
         rt.execute_query("SET KV acme.key = 'val'")
     })
     .expect_err("SET KV should require kv:write");
     assert!(denied_set.to_string().contains("kv:write"));
     assert!(auth.plain_kv_get("acme.key").is_none());
-
     attach_policy_to_user(
         &auth,
         "alice",
@@ -167,19 +154,17 @@ fn kv_writes_require_kv_write_policy_in_policy_only_mode() {
     as_user("alice", Role::Write, || {
         rt.execute_query("SET KV acme.key = 'val'")
     })
-    .expect("kv:write should allow SET KV");
+    .expect("");
     assert_eq!(auth.plain_kv_get("acme.key").as_deref(), Some("val"));
-
     let denied_delete = as_user("bob", Role::Write, || {
         rt.execute_query("DELETE KV acme.key")
     })
     .expect_err("DELETE KV should require kv:write");
     assert!(denied_delete.to_string().contains("kv:write"));
-
     as_user("alice", Role::Write, || {
         rt.execute_query("DELETE KV acme.key")
     })
-    .expect("kv:write should allow DELETE KV");
+    .expect("");
     assert!(auth.plain_kv_get("acme.key").is_none());
 }
 
@@ -187,28 +172,24 @@ fn kv_writes_require_kv_write_policy_in_policy_only_mode() {
 fn legacy_rbac_admin_can_read_and_write_plain_kv_without_policy() {
     let (_path, rt, auth) = open_runtime_with_auth("kv_sql_iam_legacy_admin");
     auth.set_enforcement_mode(PolicyEnforcementMode::LegacyRbac);
-
     as_user("admin", Role::Admin, || {
         rt.execute_query("SET KV acme.key = 'legacy'")
     })
-    .expect("legacy admin should write plain KV");
+    .expect("");
     assert_eq!(auth.plain_kv_get("acme.key").as_deref(), Some("legacy"));
-
     auth.create_user("admin", "p", Role::Admin).unwrap();
     attach_policy_to_user(&auth, "admin", "select-any", &["select"], &["table:any"]);
-
     let read = as_user("admin", Role::Admin, || {
         rt.execute_query("SELECT $kv.acme.key AS s")
     })
-    .expect("legacy admin should read plain KV");
+    .expect("");
     assert_eq!(
         read.result.records[0].get("s"),
         Some(&Value::Text("legacy".into()))
     );
-
     as_user("admin", Role::Admin, || {
         rt.execute_query("DELETE KV acme.key")
     })
-    .expect("legacy admin should delete plain KV");
+    .expect("");
     assert!(auth.plain_kv_get("acme.key").is_none());
 }

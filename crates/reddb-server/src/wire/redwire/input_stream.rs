@@ -61,7 +61,6 @@ impl InputStreamState {
             snapshot_lsn,
         }
     }
-
     pub fn commit_chunk(
         &mut self,
         runtime: &RedDBRuntime,
@@ -125,34 +124,28 @@ impl InputStreamRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn register(
         &mut self,
         stream_id: u16,
         state: InputStreamState,
     ) -> Result<(), RegisterError> {
-        if stream_id == 0 {
-            return Err(RegisterError::ReservedStreamId);
-        }
-        if self.inner.contains_key(&stream_id) {
-            return Err(RegisterError::StreamInUse);
-        }
+        crate::bail_if!(stream_id == 0, RegisterError::ReservedStreamId);
+        crate::bail_if!(
+            self.inner.contains_key(&stream_id),
+            RegisterError::StreamInUse
+        );
         self.inner.insert(stream_id, state);
         Ok(())
     }
-
     pub fn get_mut(&mut self, stream_id: u16) -> Option<&mut InputStreamState> {
         self.inner.get_mut(&stream_id)
     }
-
     pub fn contains(&self, stream_id: u16) -> bool {
         self.inner.contains_key(&stream_id)
     }
-
     pub fn remove(&mut self, stream_id: u16) -> Option<InputStreamState> {
         self.inner.remove(&stream_id)
     }
-
     pub fn active_count(&self) -> usize {
         self.inner.len()
     }
@@ -210,7 +203,6 @@ pub fn open_input_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn detects_input_direction() {
         assert!(open_stream_is_input(
@@ -221,7 +213,6 @@ mod tests {
         assert!(!open_stream_is_input(br#"{"direction":"out"}"#));
         assert!(!open_stream_is_input(b"not json"));
     }
-
     #[test]
     fn parse_open_input_accepts_target_and_columns() {
         let req =
@@ -230,7 +221,6 @@ mod tests {
         assert_eq!(req.target, "events");
         assert_eq!(req.columns, vec!["id".to_string(), "name".to_string()]);
     }
-
     #[test]
     fn parse_open_input_rejects_missing_target() {
         assert!(matches!(
@@ -238,7 +228,6 @@ mod tests {
             Err(OpenInputParseError::MissingTarget)
         ));
     }
-
     #[test]
     fn parse_open_input_rejects_unsafe_target() {
         assert!(matches!(
@@ -246,7 +235,6 @@ mod tests {
             Err(OpenInputParseError::UnsafeTarget)
         ));
     }
-
     #[test]
     fn parse_open_input_rejects_empty_or_missing_columns() {
         assert!(matches!(
@@ -258,7 +246,6 @@ mod tests {
             Err(OpenInputParseError::MissingColumns)
         ));
     }
-
     #[test]
     fn parse_open_input_rejects_unsafe_column() {
         assert!(matches!(
@@ -266,7 +253,6 @@ mod tests {
             Err(OpenInputParseError::UnsafeColumn)
         ));
     }
-
     #[test]
     fn parse_chunk_extracts_rows_seq_terminal() {
         let chunk =
@@ -275,7 +261,6 @@ mod tests {
         assert_eq!(chunk.rows.len(), 2);
         assert!(chunk.terminal);
     }
-
     #[test]
     fn parse_chunk_allows_bare_terminal() {
         let chunk = parse_input_chunk(br#"{"terminal":true}"#).unwrap();
@@ -283,7 +268,6 @@ mod tests {
         assert!(chunk.terminal);
         assert_eq!(chunk.seq, 0);
     }
-
     #[test]
     fn parse_chunk_rejects_non_array_rows() {
         assert!(matches!(
@@ -291,13 +275,12 @@ mod tests {
             Err(ChunkParseError::RowsNotArray)
         ));
     }
-
     #[test]
     fn registry_register_rejects_reserved_and_duplicate() {
         let mut reg = InputStreamRegistry::new();
         let lease = StreamLease {
             id: 1,
-            lease_handle: "h".to_string(),
+            lease_handle: "h".into(),
             snapshot_lsn: 10,
             opened_at_ms: 0,
             config: StreamConfig::default(),
@@ -308,7 +291,7 @@ mod tests {
                 InputStreamState::new(
                     StreamLease {
                         id: 2,
-                        lease_handle: "h2".to_string(),
+                        lease_handle: "h2".into(),
                         snapshot_lsn: 10,
                         opened_at_ms: 0,
                         config: StreamConfig::default(),
@@ -331,7 +314,7 @@ mod tests {
                 InputStreamState::new(
                     StreamLease {
                         id: 3,
-                        lease_handle: "h3".to_string(),
+                        lease_handle: "h3".into(),
                         snapshot_lsn: 10,
                         opened_at_ms: 0,
                         config: StreamConfig::default(),

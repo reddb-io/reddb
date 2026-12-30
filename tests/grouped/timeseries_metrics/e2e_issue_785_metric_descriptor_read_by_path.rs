@@ -30,7 +30,6 @@ fn paths(result: &reddb::runtime::RuntimeQueryResult) -> Vec<String> {
 fn exact_path_read_returns_only_matching_descriptor() {
     let rt = runtime();
     seed_descriptors(&rt);
-
     let result = exec(
         &rt,
         "SELECT path, kind, role FROM red.analytics.metrics \
@@ -47,7 +46,6 @@ fn exact_path_read_returns_only_matching_descriptor() {
 fn exact_path_read_for_unknown_path_returns_empty() {
     let rt = runtime();
     seed_descriptors(&rt);
-
     let result = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics \
@@ -60,7 +58,6 @@ fn exact_path_read_for_unknown_path_returns_empty() {
 fn prefix_read_with_starts_with_lists_namespace_descriptors() {
     let rt = runtime();
     seed_descriptors(&rt);
-
     let result = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics \
@@ -79,7 +76,6 @@ fn prefix_read_with_starts_with_lists_namespace_descriptors() {
 fn prefix_read_with_like_pattern_matches_starts_with() {
     let rt = runtime();
     seed_descriptors(&rt);
-
     let starts_with = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics \
@@ -105,7 +101,6 @@ fn prefix_read_with_like_pattern_matches_starts_with() {
 fn prefix_read_only_exposes_stable_taxonomy_columns() {
     let rt = runtime();
     seed_descriptors(&rt);
-
     let result = exec(
         &rt,
         "SELECT * FROM red.analytics.metrics \
@@ -126,15 +121,10 @@ fn prefix_read_only_exposes_stable_taxonomy_columns() {
             "time_field",
         ]
         .into_iter()
-        .collect::<std::collections::HashSet<_>>(),
-        "prefix reads must only expose stable descriptor columns, got {:?}",
-        result.result.columns
+        .collect::<std::collections::HashSet<_>>()
     );
     for forbidden in ["dimensions", "labels", "host", "instance", "value"] {
-        assert!(
-            !columns.contains(forbidden),
-            "prefix read leaked high-cardinality column `{forbidden}`"
-        );
+        assert!(!columns.contains(forbidden));
     }
 }
 
@@ -142,7 +132,6 @@ fn prefix_read_only_exposes_stable_taxonomy_columns() {
 fn prefix_read_with_no_match_returns_empty_not_error() {
     let rt = runtime();
     seed_descriptors(&rt);
-
     let result = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics \
@@ -155,7 +144,6 @@ fn prefix_read_with_no_match_returns_empty_not_error() {
 fn empty_string_prefix_matches_every_descriptor() {
     let rt = runtime();
     seed_descriptors(&rt);
-
     let result = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics WHERE path STARTS WITH ''",

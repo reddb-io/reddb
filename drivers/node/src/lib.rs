@@ -68,27 +68,22 @@ impl OpenEngine {
             closed: AtomicBool::new(false),
         }
     }
-
     #[inline]
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
-
     #[inline]
     fn sql_tx_active(&self) -> bool {
         self.sql_tx_active.load(Ordering::Acquire)
     }
-
     #[inline]
     fn tx_active(&self) -> bool {
         self.sql_tx_active() || self.rpc_tx_active.load(Ordering::Acquire)
     }
-
     fn call_rpc(&self, request: &str) -> Result<(String, bool)> {
         let mut guard = self.session.lock().map_err(|_| closed_error())?;
         let session = guard.as_mut().ok_or_else(closed_error)?;
         let (response, closed) = session.handle(request);
-
         let active = self.runtime.connection_in_transaction(self.sql_tx_conn_id);
         self.sql_tx_active.store(active, Ordering::Release);
         if request.contains("\"tx.") && !response.contains("\"error\"") {
@@ -98,10 +93,8 @@ impl OpenEngine {
                 self.rpc_tx_active.store(false, Ordering::Release);
             }
         }
-
         Ok((response, closed))
     }
-
     fn with_sql_tx_connection<R>(&self, operation: impl FnOnce() -> Result<R>) -> Result<R> {
         let guard = self.session.lock().map_err(|_| closed_error())?;
         if guard.is_none() || self.is_closed() {
@@ -113,7 +106,6 @@ impl OpenEngine {
         self.sql_tx_active.store(active, Ordering::Release);
         result
     }
-
     fn query_direct(&self, sql: &str, params: &[Value]) -> Result<DirectQueryOutcome> {
         let entry = self.plan_cache.get_or_resolve(&self.runtime, sql);
         let tx_active = self.tx_active();
@@ -126,12 +118,10 @@ impl OpenEngine {
             execute_with_cached_plan(&self.runtime, &entry, sql, params, false)
         }
     }
-
     fn prepare(&self, sql: &str) -> Result<u32> {
         self.prepared_table
             .prepare(&self.runtime, &self.prepared, sql)
     }
-
     fn execute_prepared(&self, stmt_id: u32, params: &[Value]) -> Result<DirectQueryOutcome> {
         let handle = self
             .prepared_table
@@ -146,11 +136,9 @@ impl OpenEngine {
             execute_prepared_handle(&self.runtime, &self.prepared, &handle, params, false)
         }
     }
-
     fn release_prepared(&self, stmt_id: u32) -> Result<bool> {
         self.prepared_table.release(&self.prepared, stmt_id)
     }
-
     fn shutdown(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -176,7 +164,6 @@ impl EngineSlot {
             open: RwLock::new(Some(Arc::new(engine))),
         }
     }
-
     fn get_open(&self) -> Result<Arc<OpenEngine>> {
         let guard = self.open.read().map_err(|_| closed_error())?;
         let engine = guard.as_ref().ok_or_else(closed_error)?;
@@ -185,7 +172,6 @@ impl EngineSlot {
         }
         Ok(Arc::clone(engine))
     }
-
     fn call_rpc(&self, request: &str) -> Result<String> {
         let engine = self.get_open()?;
         let (response, closed) = engine.call_rpc(request)?;
@@ -195,17 +181,14 @@ impl EngineSlot {
         }
         Ok(response)
     }
-
     fn query_direct(&self, sql: &str, params: &[Value]) -> Result<DirectQueryOutcome> {
         let engine = self.get_open()?;
         engine.query_direct(sql, params)
     }
-
     fn execute_prepared(&self, stmt_id: u32, params: &[Value]) -> Result<DirectQueryOutcome> {
         let engine = self.get_open()?;
         engine.execute_prepared(stmt_id, params)
     }
-
     fn in_transaction(&self) -> bool {
         self.open
             .read()
@@ -213,7 +196,6 @@ impl EngineSlot {
             .and_then(|guard| guard.as_ref().map(|engine| engine.tx_active()))
             .unwrap_or(false)
     }
-
     fn shutdown(&self) {
         let taken = self.open.write().ok().and_then(|mut guard| guard.take());
         if let Some(engine) = taken {
@@ -374,11 +356,9 @@ pub struct CallTask {
 impl Task for CallTask {
     type Output = String;
     type JsValue = String;
-
     fn compute(&mut self) -> Result<Self::Output> {
         self.slot.call_rpc(&self.request)
     }
-
     fn resolve(&mut self, _env: Env, output: Self::Output) -> Result<Self::JsValue> {
         Ok(output)
     }
@@ -393,11 +373,9 @@ pub struct DirectQueryTask {
 impl<'task> ScopedTask<'task> for DirectQueryTask {
     type Output = DirectQueryOutcome;
     type JsValue = Unknown<'task>;
-
     fn compute(&mut self) -> Result<Self::Output> {
         self.slot.query_direct(&self.sql, &self.params)
     }
-
     fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
         outcome_to_napi(env.raw(), output)
     }
@@ -412,11 +390,9 @@ pub struct PreparedQueryTask {
 impl<'task> ScopedTask<'task> for PreparedQueryTask {
     type Output = DirectQueryOutcome;
     type JsValue = Unknown<'task>;
-
     fn compute(&mut self) -> Result<Self::Output> {
         self.slot.execute_prepared(self.stmt_id, &self.params)
     }
-
     fn resolve(&mut self, env: &'task Env, output: Self::Output) -> Result<Self::JsValue> {
         outcome_to_napi(env.raw(), output)
     }

@@ -157,16 +157,14 @@ fn assert_rows(runtime: &RedDBRuntime, progress: bool) {
 #[test]
 fn catalog_generation_publication_survives_crash_and_replays_confirmed_rows() {
     if let Some(path) = std::env::var_os(CHILD) {
-        let phase = std::env::var("REDDB_CATALOG_PUBLICATION_PHASE").expect("crash phase");
+        let phase = std::env::var("REDDB_CATALOG_PUBLICATION_PHASE").expect("");
         if phase == "recover-release" {
             std::env::set_var("REDDB_EXPERIMENTAL_EXIT_DURING_OWNERSHIP_RECOVERY", "1");
-            let _ = open(Path::new(&path)).expect("crash after recovery release");
-            panic!("ownership recovery crash was not reached");
+            let _ = open(Path::new(&path)).expect("");
+            panic!();
         }
-        let runtime = open(Path::new(&path)).expect("healthy writer before publication crash");
-        runtime
-            .execute_query("UPDATE records SET payload = 'committed' WHERE id = 1")
-            .expect("confirmed MVCC update");
+        let runtime = open(Path::new(&path)).expect("");
+        runtime.exec("UPDATE records SET payload = 'committed' WHERE id = 1");
         std::env::set_var(
             if phase == "before" {
                 "REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION"
@@ -175,13 +173,11 @@ fn catalog_generation_publication_survives_crash_and_replays_confirmed_rows() {
             },
             "1",
         );
-        runtime
-            .graceful_shutdown(false)
-            .expect("injected process exit");
-        panic!("catalog publication crash was not reached");
+        runtime.graceful_shutdown(false).expect("");
+        panic!();
     }
     for phase in ["before", "after", "one-slot"] {
-        let directory = tempfile::tempdir().expect("isolated publication fault");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("catalog-publication.rdb");
         seed(&path);
         let previous = reference(&path);
@@ -193,22 +189,19 @@ fn catalog_generation_publication_survives_crash_and_replays_confirmed_rows() {
         if phase == "one-slot" {
             let selected = publish_one_slot(&path);
             run_child(&path, "recover-release", 187);
-            let mut bytes = std::fs::read(&path).expect("interrupted allocator recovery");
+            let mut bytes = std::fs::read(&path).expect("");
             for copy in 0..reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
                 let start = copy * reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE;
                 let slot = &bytes[start..start + reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE];
                 assert!(reddb_file::paged_superblock_slot_generation(slot, copy).is_some());
                 assert_eq!(
-                    reddb_file::file_format::database_header_manifest_reference(slot)
-                        .expect("fenced recovery slot"),
-                    selected,
-                    "old catalog must be unreachable before allocator release"
+                    reddb_file::file_format::database_header_manifest_reference(slot).expect(""),
+                    selected
                 );
             }
-            let newest =
-                reddb_file::select_paged_superblock(&bytes).expect("newest recovered slot");
+            let newest = reddb_file::select_paged_superblock(&bytes).expect("");
             bytes[newest.copy_index * reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE] ^= 1;
-            std::fs::write(&path, bytes).expect("damage newest slot after another crash");
+            std::fs::write(&path, bytes).expect("");
         }
         if phase == "before" {
             assert_eq!(reference(&path), previous);
@@ -217,23 +210,14 @@ fn catalog_generation_publication_survives_crash_and_replays_confirmed_rows() {
         }
         for round in 0..2 {
             let started = Instant::now();
-            let runtime = open(&path).expect("reopen with complete catalog authority");
+            let runtime = open(&path).expect("");
             assert_rows(&runtime, round != 0);
             if round == 0 {
-                runtime
-                    .execute_query("INSERT INTO records (id,payload) VALUES (1,'duplicate')")
-                    .expect_err("UNIQUE must survive publication recovery");
-                runtime
-                    .execute_query("INSERT INTO records (id,payload) VALUES (3,'progress')")
-                    .expect("writer progresses after recovery");
+                runtime.exec_err("INSERT INTO records (id,payload) VALUES (1,'duplicate')");
+                runtime.exec("INSERT INTO records (id,payload) VALUES (3,'progress')");
             }
-            runtime
-                .graceful_shutdown(false)
-                .expect("checkpoint recovered generation");
-            assert!(
-                started.elapsed() < Duration::from_secs(60),
-                "recovery must make bounded progress"
-            );
+            runtime.graceful_shutdown(false).expect("");
+            assert!(started.elapsed() < Duration::from_secs(60));
         }
     }
 }

@@ -3,46 +3,39 @@ use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_i
 use reddb::RedDBRuntime;
 
 fn check_pending_insert(create: &str, insert: &str) {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(8101);
     runtime.exec(create);
-    runtime.vcs_set_versioned("items", true).expect("versioned");
+    runtime.vcs_set_versioned("items", true).expect("");
     runtime.exec("BEGIN");
     runtime.exec(insert);
-    let own_page = runtime.scan_collection("items", None, 1).expect("own scan");
+    let own_page = runtime.scan_collection("items", None, 1).expect("");
     assert_eq!(own_page.total, 1);
     assert_eq!(own_page.items.len(), 1);
     let id = own_page.items[0].logical_id();
     assert!(runtime
         .get_collection_entity("items", id)
-        .expect("own get")
+        .expect("")
         .is_some());
-
     set_current_connection_id(8102);
-    let peer_page = runtime
-        .scan_collection("items", None, 1)
-        .expect("peer scan");
-    assert_eq!(peer_page.total, 0, "pending writes must not affect totals");
+    let peer_page = runtime.scan_collection("items", None, 1).expect("");
+    assert_eq!(peer_page.total, 0);
     assert!(peer_page.items.is_empty());
     assert!(peer_page.next.is_none());
     assert!(runtime
         .get_collection_entity("items", id)
-        .expect("peer get")
+        .expect("")
         .is_none());
-
     set_current_connection_id(8101);
     runtime.exec("COMMIT");
     set_current_connection_id(8102);
     assert_eq!(
-        runtime
-            .scan_collection("items", None, 1)
-            .expect("committed scan")
-            .total,
+        runtime.scan_collection("items", None, 1).expect("").total,
         1
     );
     assert!(runtime
         .get_collection_entity("items", id)
-        .expect("committed get")
+        .expect("")
         .is_some());
     clear_current_connection_id();
 }
@@ -90,16 +83,14 @@ fn native_snapshot_filters_tenant_rows_before_pagination() {
         clear_current_auth_identity, clear_current_tenant, set_current_auth_identity,
         set_current_tenant,
     };
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(8103);
     runtime.exec("CREATE TABLE items (name TEXT, tenant_id TEXT) TENANT BY (tenant_id)");
-    runtime.vcs_set_versioned("items", true).expect("versioned");
+    runtime.vcs_set_versioned("items", true).expect("");
     runtime.exec(
         "INSERT INTO items (name, tenant_id) VALUES ('first','acme'),('hidden','globex'),('last','acme')",
     );
-    let all = runtime
-        .scan_collection("items", None, 10)
-        .expect("platform scan");
+    let all = runtime.scan_collection("items", None, 10).expect("");
     let foreign = all
         .items
         .iter()
@@ -107,29 +98,24 @@ fn native_snapshot_filters_tenant_rows_before_pagination() {
             entity.data.as_row().and_then(|row| row.get_field("name"))
                 == Some(&reddb_types::Value::text("hidden"))
         })
-        .expect("foreign row")
+        .expect("")
         .logical_id();
     runtime.exec("BEGIN");
     runtime.exec("INSERT INTO items (name, tenant_id) VALUES ('pending','acme')");
-
     set_current_connection_id(8104);
     set_current_tenant("acme".into());
     set_current_auth_identity("alice".into(), reddb::auth::Role::Read);
-    let first = runtime
-        .scan_collection("items", None, 1)
-        .expect("first page");
+    let first = runtime.scan_collection("items", None, 1).expect("");
     assert_eq!(first.total, 2);
     assert_eq!(first.items.len(), 1);
-    let next = first.next.expect("next visible page");
-    let last = runtime
-        .scan_collection("items", Some(next), 1)
-        .expect("last page");
+    let next = first.next.expect("");
+    let last = runtime.scan_collection("items", Some(next), 1).expect("");
     assert_eq!(last.total, 2);
     assert_eq!(last.items.len(), 1);
     assert!(last.next.is_none());
     assert!(runtime
         .get_collection_entity("items", foreign)
-        .expect("foreign get")
+        .expect("")
         .is_none());
     clear_current_auth_identity();
     clear_current_tenant();
@@ -141,7 +127,7 @@ fn native_snapshot_filters_tenant_rows_before_pagination() {
 #[test]
 fn native_snapshot_applies_graph_and_document_policies() {
     use reddb::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for query in [
         "CREATE GRAPH links",
         "INSERT INTO links NODE (label,node_type,visible) VALUES ('shown','Item',true),('hidden','Item',false)",
@@ -157,7 +143,7 @@ fn native_snapshot_applies_graph_and_document_policies() {
     let ids = ["links", "papers"].map(|collection| {
         runtime
             .scan_collection(collection, None, 10)
-            .expect("platform rows")
+            .expect("")
             .items
             .into_iter()
             .map(|entity| entity.logical_id())
@@ -165,9 +151,7 @@ fn native_snapshot_applies_graph_and_document_policies() {
     });
     set_current_auth_identity("alice".into(), reddb::auth::Role::Read);
     for (collection, ids) in ["links", "papers"].into_iter().zip(ids) {
-        let page = runtime
-            .scan_collection(collection, None, 1)
-            .expect("policy page");
+        let page = runtime.scan_collection(collection, None, 1).expect("");
         assert_eq!(page.total, 1);
         assert_eq!(page.items.len(), 1);
         assert!(page.next.is_none());
@@ -176,7 +160,7 @@ fn native_snapshot_applies_graph_and_document_policies() {
             .filter(|id| {
                 runtime
                     .get_collection_entity(collection, *id)
-                    .expect("policy get")
+                    .expect("")
                     .is_some()
             })
             .count();

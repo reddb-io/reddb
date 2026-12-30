@@ -1,5 +1,4 @@
 package redwire
-
 import (
 	"crypto/hmac"
 	"crypto/rand"
@@ -12,11 +11,8 @@ import (
 	"strconv"
 	"strings"
 )
-
 const DefaultIter = 16384
-
 const MinIter = 4096
-
 func HMACSHA256(key, data []byte) [32]byte {
 	mac := hmac.New(sha256.New, key)
 	mac.Write(data)
@@ -24,11 +20,9 @@ func HMACSHA256(key, data []byte) [32]byte {
 	copy(out[:], mac.Sum(nil))
 	return out
 }
-
 func SHA256(data []byte) [32]byte {
 	return sha256.Sum256(data)
 }
-
 func PBKDF2SHA256(password, salt []byte, iter uint32) [32]byte {
 	salted := make([]byte, 0, len(salt)+4)
 	salted = append(salted, salt...)
@@ -45,7 +39,6 @@ func PBKDF2SHA256(password, salt []byte, iter uint32) [32]byte {
 	}
 	return out
 }
-
 func XOR(a, b []byte) []byte {
 	if len(a) != len(b) {
 		return nil
@@ -56,11 +49,9 @@ func XOR(a, b []byte) []byte {
 	}
 	return out
 }
-
 func AuthMessage(clientFirstBare, serverFirst, clientFinalNoProof string) []byte {
 	return []byte(clientFirstBare + "," + serverFirst + "," + clientFinalNoProof)
 }
-
 func ClientProof(password, salt []byte, iter uint32, authMessage []byte) []byte {
 	salted := PBKDF2SHA256(password, salt, iter)
 	clientKey := HMACSHA256(salted[:], []byte("Client Key"))
@@ -68,7 +59,6 @@ func ClientProof(password, salt []byte, iter uint32, authMessage []byte) []byte 
 	sig := HMACSHA256(storedKey[:], authMessage)
 	return XOR(clientKey[:], sig[:])
 }
-
 func VerifyServerSignature(password, salt []byte, iter uint32, authMessage, presented []byte) bool {
 	if len(presented) != 32 {
 		return false
@@ -78,7 +68,6 @@ func VerifyServerSignature(password, salt []byte, iter uint32, authMessage, pres
 	expected := HMACSHA256(serverKey[:], authMessage)
 	return subtle.ConstantTimeCompare(expected[:], presented) == 1
 }
-
 func NewClientNonce() (string, error) {
 	var raw [18]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -86,14 +75,12 @@ func NewClientNonce() (string, error) {
 	}
 	return base64.StdEncoding.EncodeToString(raw[:]), nil
 }
-
 type ScramServerFirst struct {
 	CombinedNonce string
 	Salt          []byte
 	Iter          uint32
 	Raw           string
 }
-
 func ParseServerFirst(raw []byte) (*ScramServerFirst, error) {
 	s := string(raw)
 	out := &ScramServerFirst{Raw: s}
@@ -126,25 +113,21 @@ func ParseServerFirst(raw []byte) (*ScramServerFirst, error) {
 	}
 	return out, nil
 }
-
 func EncodeBase64Std(input []byte) string {
 	return base64.StdEncoding.EncodeToString(input)
 }
-
 func DecodeBase64Std(input string) ([]byte, error) {
 	if strings.HasSuffix(input, "=") {
 		return base64.StdEncoding.DecodeString(input)
 	}
 	return base64.RawStdEncoding.DecodeString(input)
 }
-
 type ScramSession struct {
 	Username        string
 	Password        []byte
 	ClientNonce     string
 	ClientFirstBare string
 }
-
 func NewScramSession(username, password string) (*ScramSession, error) {
 	nonce, err := NewClientNonce()
 	if err != nil {
@@ -157,11 +140,9 @@ func NewScramSession(username, password string) (*ScramSession, error) {
 		ClientFirstBare: "n=" + username + ",r=" + nonce,
 	}, nil
 }
-
 func (s *ScramSession) ClientFirstMessage() string {
 	return "n,," + s.ClientFirstBare
 }
-
 func (s *ScramSession) BuildClientFinal(sf *ScramServerFirst) (final string, authMessage []byte, err error) {
 	if !strings.HasPrefix(sf.CombinedNonce, s.ClientNonce) {
 		return "", nil, errors.New("redwire scram: server combined nonce does not include our client nonce")

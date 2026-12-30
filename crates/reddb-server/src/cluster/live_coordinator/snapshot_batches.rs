@@ -49,19 +49,14 @@ impl SnapshotBatchStream {
             DEFAULT_CHANGE_BATCH_COMPRESS_THRESHOLD,
         );
         let size = request.encoded_len();
-        if size > message_limit {
-            return Err(RedDBError::InvalidOperation(format!(
-                "snapshot {}/{} chunk {chunk_index} (1 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
-                request.collection, request.range_id
-            )));
-        }
+        crate::bail_if!(size > message_limit, InvalidOperation, "snapshot {}/{} chunk {chunk_index} (1 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
+                request.collection, request.range_id);
         Ok(())
     }
 }
 
 impl Iterator for SnapshotBatchStream {
     type Item = RedDBResult<ClusterRangeBatchRequest>;
-
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
             return None;
@@ -105,14 +100,12 @@ impl Iterator for SnapshotBatchStream {
         let size = request.encoded_len();
         if size > self.message_limit {
             self.done = true;
-            return Some(Err(RedDBError::InvalidOperation(format!(
-                "snapshot {}/{} chunk {} ({} records) requires {size} bytes, gRPC limit is {} bytes",
+            return Some(Err(crate::err!(InvalidOperation, "snapshot {}/{} chunk {} ({} records) requires {size} bytes, gRPC limit is {} bytes",
                 request.collection,
                 request.range_id,
                 self.chunk_index,
                 fragments.len(),
-                self.message_limit
-            ))));
+                self.message_limit)));
         }
         self.chunk_index += 1;
         self.done = request.snapshot_final;
@@ -132,12 +125,8 @@ pub(super) fn stream(
         request.reset_range_before_apply = true;
         request.snapshot_final = true;
         let size = request.encoded_len();
-        if size > message_limit {
-            return Err(RedDBError::InvalidOperation(format!(
-                "snapshot {}/{} chunk 0 (0 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
-                request.collection, request.range_id
-            )));
-        }
+        crate::bail_if!(size > message_limit, InvalidOperation, "snapshot {}/{} chunk 0 (0 records) requires {size} bytes, gRPC limit is {message_limit} bytes",
+                request.collection, request.range_id);
     } else {
         let mut scratch = Vec::new();
         let mut chunk_index = 0usize;
@@ -192,7 +181,6 @@ mod tests {
     use reddb_wire::replication::{
         decode_change_batch_binary, encode_change_batch_binary, ChangeOperation,
     };
-
     fn header() -> ClusterRangeBatchRequest {
         ClusterRangeBatchRequest {
             collection: "attachments".into(),
@@ -204,7 +192,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn row(lsn: u64, bytes: usize) -> ChangeRecord {
         ChangeRecord {
             term: 3,
@@ -220,10 +207,9 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn empty_snapshot_still_sends_one_reset_and_final() {
-        let batches = prepare(vec![], header(), 1024).expect("empty snapshot fits");
+        let batches = prepare(vec![], header(), 1024).expect("");
         assert_eq!(batches.len(), 1);
         let req = &batches[0];
         assert!(req.is_range_snapshot && req.reset_range_before_apply && req.snapshot_final);
@@ -231,7 +217,6 @@ mod tests {
         assert_eq!(req.snapshot_watermark_lsn, 10_000);
         assert!(prepare(vec![], header(), req.encoded_len() - 1).is_err());
     }
-
     #[test]
     fn limit_includes_protobuf_envelope_and_actual_compressed_payload() {
         for size in [512, TARGET_BYTES + 1] {
@@ -244,17 +229,16 @@ mod tests {
                 ..header()
             };
             let limit = expected.encode_to_vec().len();
-            let batches = prepare(rows.clone(), header(), limit).expect("exact fit");
+            let batches = prepare(rows.clone(), header(), limit).expect("");
             assert_eq!(batches, [expected]);
             let error = prepare(rows, header(), limit - 1).expect_err("one byte over");
             assert!(error.to_string().contains("attachments/42 chunk 0"));
         }
     }
-
     #[test]
     fn split_before_limit_preserves_order_and_flags_on_retry() {
         let rows: Vec<_> = (1..=5).map(|lsn| row(lsn, 256)).collect();
-        let batches = prepare(rows.clone(), header(), 1024).expect("bounded messages");
+        let batches = prepare(rows.clone(), header(), 1024).expect("");
         assert_eq!(batches.len(), 3);
         let mut received = Vec::new();
         for (index, request) in batches.iter().enumerate() {
@@ -263,20 +247,18 @@ mod tests {
             assert_eq!(request.snapshot_final, index + 1 == batches.len());
             assert!(request.is_range_snapshot);
             assert_eq!(request.snapshot_watermark_lsn, 10_000);
-            let chunk = decode_change_batch_binary(&request.change_records_binary).expect("RDCB");
+            let chunk = decode_change_batch_binary(&request.change_records_binary).expect("");
             received.extend(chunk.into_iter().map(|record| record.lsn));
         }
         assert_eq!(received, [1, 2, 3, 4, 5]);
-        assert_eq!(prepare(rows, header(), 1024).expect("retry"), batches);
+        assert_eq!(prepare(rows, header(), 1024).expect(""), batches);
     }
-
     #[test]
     fn oversized_late_row_rejects_entire_snapshot_before_reset() {
         let error = prepare(vec![row(1, 20), row(2, 1024)], header(), 1024)
             .expect_err("last row does not fit");
         assert!(error.to_string().contains("attachments/42 chunk 1"));
     }
-
     #[test]
     fn large_rows_use_fewer_round_trips_only_when_the_envelope_allows() {
         let rows: Vec<_> = (1..=90).map(|lsn| row(lsn, 100_000)).collect();
@@ -286,38 +268,36 @@ mod tests {
         assert_eq!(narrow.len(), 9);
         assert!(narrow.iter().all(|req| req.encoded_len() <= 1024 * 1024));
     }
-
     #[test]
     fn bound_both_row_count_and_uncompressed_apply_work() {
         let mut rows: Vec<_> = (1..=513).map(|lsn| row(lsn, 1)).collect();
         rows.push(row(514, TARGET_BYTES / 2));
         rows.push(row(515, TARGET_BYTES / 2));
-        let batches = prepare(rows, header(), 32 * 1024 * 1024).expect("compressed snapshots");
+        let batches = prepare(rows, header(), 32 * 1024 * 1024).expect("");
         let sizes: Vec<_> = batches
             .iter()
             .map(|req| {
                 decode_change_batch_binary(&req.change_records_binary)
-                    .expect("RDCB")
+                    .expect("")
                     .len()
             })
             .collect();
         assert_eq!(sizes, [512, 2, 1]);
     }
-
     #[test]
     fn lazy_stream_matches_prepare_and_validates_before_first_chunk() {
         let rows: Vec<_> = (1..=515).map(|lsn| row(lsn, 32)).collect();
-        let expected = prepare(rows.clone(), header(), 64 * 1024).expect("prepare");
-        let mut iter = stream(rows, header(), 64 * 1024).expect("stream");
+        let expected = prepare(rows.clone(), header(), 64 * 1024).expect("");
+        let mut iter = stream(rows, header(), 64 * 1024).expect("");
         let mut streamed = Vec::new();
         while let Some(batch) = iter.next() {
-            streamed.push(batch.expect("chunk"));
+            streamed.push(batch.expect(""));
         }
         assert_eq!(streamed, expected);
         assert!(iter.next().is_none());
         let err = stream(vec![row(1, 20), row(2, 1024)], header(), 1024)
             .err()
-            .expect("oversized late row must reject before chunk 0");
+            .expect("");
         assert!(err.to_string().contains("attachments/42 chunk 1"));
     }
 }

@@ -3,7 +3,7 @@ use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn database() -> RedDBRuntime {
-    let db = RedDBRuntime::in_memory().expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE g (id INTEGER PRIMARY KEY, n INTEGER, \
          virt INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL, \
@@ -48,8 +48,8 @@ fn a_statement_that_names_one_is_refused() {
         for column in ["virt", "stored"] {
             let sql = sql.replace("COLUMN", column);
             let error = db.execute_query(&sql).map(|_| ()).expect_err(&sql);
-            assert!(error.to_string().contains(column), "{sql}: {error}");
-            assert_eq!(rows(&db), before, "{sql}");
+            assert!(error.to_string().contains(column));
+            assert_eq!(rows(&db), before);
         }
     }
 }
@@ -67,10 +67,9 @@ fn computed<const N: usize>(rows: [(i64, i64); N]) -> Vec<String> {
 fn a_dump_and_a_file_with_their_values_still_load() {
     let db = database();
     let sql = "INSERT INTO g (id, n, virt, stored) VALUES (3, 3, NULL, 9)";
-    let reddb_rql::ast::QueryExpr::Insert(mut row) =
-        reddb_rql::parser::parse(sql).expect("insert").query
+    let reddb_rql::ast::QueryExpr::Insert(mut row) = reddb_rql::parser::parse(sql).expect("").query
     else {
-        panic!("not an insert");
+        panic!();
     };
     row.value_exprs = Vec::new();
     row.values = vec![vec![
@@ -79,10 +78,10 @@ fn a_dump_and_a_file_with_their_values_still_load() {
         Value::Null,
         Value::Integer(9),
     ]];
-    db.import_dump_row(row, false).expect("a dumped row");
-    let folder = tempfile::tempdir().expect("folder");
+    db.import_dump_row(row, false).expect("");
+    let folder = tempfile::tempdir().expect("");
     let file = folder.path().join("g.csv");
-    std::fs::write(&file, "id,n,virt,stored\n4,4,8,12\n").expect("file");
+    std::fs::write(&file, "id,n,virt,stored\n4,4,8,12\n").expect("");
     let path = file.display();
     let copy = format!("COPY g FROM '{path}' WITH (FORMAT csv, HEADER true)");
     db.execute_query(&copy).expect(&copy);
@@ -104,11 +103,7 @@ fn a_select_may_bring_their_values_without_a_column_list() {
         ] {
             db.execute_query(sql).expect(sql);
         }
-        assert_eq!(
-            rows(&db),
-            computed([(1, 1), (2, 2), (3, 3), (4, 4)]),
-            "{items}"
-        );
+        assert_eq!(rows(&db), computed([(1, 1), (2, 2), (3, 3), (4, 4)]));
     }
 }
 

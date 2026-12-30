@@ -57,7 +57,6 @@ impl FakeClock {
             inner: Mutex::new(Instant::now()),
         }
     }
-
     pub fn advance(&self, d: Duration) {
         let mut guard = self.inner.lock().unwrap();
         *guard += d;
@@ -99,7 +98,6 @@ impl EndpointHealth {
             current_weight: 0,
         }
     }
-
     fn record_rtt(&mut self, rtt: Duration) {
         let secs = rtt.as_secs_f64().max(1e-6);
         self.ewma_rtt_secs = Some(match self.ewma_rtt_secs {
@@ -109,14 +107,12 @@ impl EndpointHealth {
         self.samples = self.samples.saturating_add(1);
         self.consecutive_timeouts = 0;
     }
-
     fn record_timeout(&mut self, threshold: u32) {
         self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
         if self.consecutive_timeouts >= threshold {
             self.healthy = false;
         }
     }
-
     fn admit(&mut self) {
         self.healthy = true;
         self.consecutive_timeouts = 0;
@@ -163,18 +159,15 @@ impl HealthAwareRouter {
     pub fn new(membership: ClusterMembership) -> Self {
         Self::with_config(membership, RouterConfig::default(), Box::new(SystemClock))
     }
-
     pub fn with_force_primary(membership: ClusterMembership, force_primary: bool) -> Self {
         let mut r = Self::new(membership);
         r.force_primary = force_primary;
         r
     }
-
     pub fn with_phase_offset(mut self, phase_offset: usize) -> Self {
         self.phase_offset = phase_offset;
         self
     }
-
     pub fn with_config(
         membership: ClusterMembership,
         config: RouterConfig,
@@ -193,23 +186,18 @@ impl HealthAwareRouter {
             phase_offset: next_phase_offset(),
         }
     }
-
     pub fn len(&self) -> usize {
         self.endpoints.lock().unwrap().len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
-
     pub fn force_primary(&self) -> bool {
         self.force_primary
     }
-
     pub fn pick_read_index(&self) -> usize {
         self.pick_read_index_where(|_| true)
     }
-
     pub fn pick_read_index_where<F>(&self, eligible: F) -> usize
     where
         F: FnMut(&str) -> bool,
@@ -217,7 +205,6 @@ impl HealthAwareRouter {
         let mut endpoints = self.endpoints.lock().unwrap();
         self.pick_read_index_locked(&mut endpoints, eligible)
     }
-
     pub fn pick_read_url_where<F>(&self, eligible: F) -> Option<String>
     where
         F: FnMut(&str) -> bool,
@@ -230,7 +217,6 @@ impl HealthAwareRouter {
             endpoints.get(idx).map(|ep| ep.url.clone())
         }
     }
-
     fn pick_read_index_locked<F>(&self, endpoints: &mut [EndpointHealth], mut eligible: F) -> usize
     where
         F: FnMut(&str) -> bool,
@@ -247,7 +233,6 @@ impl HealthAwareRouter {
         if eligible_indices.len() == 1 {
             return eligible_indices[0];
         }
-
         let (eff_weights, total_weight) = scaled_effective_weights(endpoints, &eligible_indices);
         let count = eligible_indices.len();
         let start = self.phase_offset % count;
@@ -287,7 +272,6 @@ impl HealthAwareRouter {
         }
         chosen_idx
     }
-
     pub fn observe_index(&self, index: usize, outcome: Outcome) {
         let mut endpoints = self.endpoints.lock().unwrap();
         if let Some(ep) = endpoints.get_mut(index) {
@@ -297,7 +281,6 @@ impl HealthAwareRouter {
             }
         }
     }
-
     pub fn observe_url(&self, url: &str, outcome: Outcome) {
         let mut endpoints = self.endpoints.lock().unwrap();
         if let Some(ep) = endpoints.iter_mut().find(|ep| ep.url == url) {
@@ -307,7 +290,6 @@ impl HealthAwareRouter {
             }
         }
     }
-
     pub fn endpoints_due_for_probe(&self) -> Vec<ProbeTarget> {
         let endpoints = self.endpoints.lock().unwrap();
         let now = self.clock.now();
@@ -325,7 +307,6 @@ impl HealthAwareRouter {
             })
             .collect()
     }
-
     pub fn record_probe_result(&self, index: usize, success: bool) {
         let mut endpoints = self.endpoints.lock().unwrap();
         if let Some(ep) = endpoints.get_mut(index) {
@@ -335,7 +316,6 @@ impl HealthAwareRouter {
             }
         }
     }
-
     pub fn update_membership(&mut self, new_membership: ClusterMembership) {
         let mut endpoints = self.endpoints.lock().unwrap();
         let new_urls = new_membership.endpoint_addrs();
@@ -349,7 +329,6 @@ impl HealthAwareRouter {
         }
         *endpoints = next;
     }
-
     pub fn endpoint_url(&self, index: usize) -> Option<String> {
         self.endpoints
             .lock()
@@ -357,7 +336,6 @@ impl HealthAwareRouter {
             .get(index)
             .map(|ep| ep.url.clone())
     }
-
     #[cfg(test)]
     fn snapshot(&self, index: usize) -> Option<EndpointHealth> {
         self.endpoints.lock().unwrap().get(index).cloned()
@@ -423,14 +401,12 @@ fn apply_floor(weights: &[f64]) -> Vec<f64> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
-
     fn membership(primary: &str, replicas: &[&str]) -> ClusterMembership {
         ClusterMembership::from_uri_addresses(
             primary.to_string(),
             replicas.iter().map(|s| s.to_string()).collect(),
         )
     }
-
     #[test]
     fn single_endpoint_always_returns_primary() {
         let router = HealthAwareRouter::new(membership("primary", &[]));
@@ -438,7 +414,6 @@ mod tests {
             assert_eq!(router.pick_read_index(), 0);
         }
     }
-
     #[test]
     fn force_primary_short_circuits() {
         let router = HealthAwareRouter::with_force_primary(membership("p", &["r1", "r2"]), true);
@@ -446,7 +421,6 @@ mod tests {
             assert_eq!(router.pick_read_index(), 0);
         }
     }
-
     #[test]
     fn cold_start_distributes_across_replicas() {
         let router = HealthAwareRouter::new(membership("p", &["r1", "r2", "r3"]));
@@ -457,10 +431,9 @@ mod tests {
         assert_eq!(hits.get(&0).copied().unwrap_or(0), 0);
         for idx in 1..=3 {
             let n = hits.get(&idx).copied().unwrap_or(0);
-            assert!(n > 800 && n < 1200, "replica {idx} got {n} hits");
+            assert!(n > 800 && n < 1200);
         }
     }
-
     #[test]
     fn circuit_breaker_opens_after_k_consecutive_timeouts() {
         let router = HealthAwareRouter::new(membership("p", &["r1", "r2"]));
@@ -474,7 +447,6 @@ mod tests {
         assert!(!snap.healthy);
         assert_eq!(snap.consecutive_timeouts, DEFAULT_TIMEOUT_THRESHOLD);
     }
-
     #[test]
     fn rtt_observation_resets_consecutive_timeouts() {
         let router = HealthAwareRouter::new(membership("p", &["r1"]));
@@ -485,7 +457,6 @@ mod tests {
         assert_eq!(snap.consecutive_timeouts, 0);
         assert!(snap.healthy);
     }
-
     #[test]
     fn all_unhealthy_replicas_fall_back_to_primary() {
         let router = HealthAwareRouter::new(membership("p", &["r1", "r2"]));
@@ -497,7 +468,6 @@ mod tests {
             assert_eq!(router.pick_read_index(), 0);
         }
     }
-
     #[test]
     fn probe_readmits_endpoint() {
         let clock = std::sync::Arc::new(FakeClock::new());
@@ -517,7 +487,6 @@ mod tests {
         let snap = router.snapshot(1).unwrap();
         assert!(snap.healthy);
     }
-
     #[test]
     fn probe_cadence_respects_interval_under_fake_clock() {
         let clock = std::sync::Arc::new(FakeClock::new());
@@ -538,20 +507,17 @@ mod tests {
         clock.advance(Duration::from_secs(6));
         assert_eq!(router.endpoints_due_for_probe().len(), 1);
     }
-
     #[test]
     fn membership_update_preserves_known_endpoints() {
         let mut router = HealthAwareRouter::new(membership("p", &["r1", "r2"]));
         router.observe_index(1, Outcome::Rtt(Duration::from_millis(10)));
         let prev_samples = router.snapshot(1).unwrap().samples;
         assert_eq!(prev_samples, 1);
-
         router.update_membership(membership("p", &["r1", "r3"]));
         assert_eq!(router.snapshot(1).unwrap().samples, 1);
         assert_eq!(router.snapshot(2).unwrap().samples, 0);
         assert_eq!(router.snapshot(2).unwrap().url, "r3");
     }
-
     #[test]
     fn weighted_distribution_favours_faster_replicas() {
         let router = HealthAwareRouter::new(membership("p", &["fast", "slow"]));
@@ -566,19 +532,15 @@ mod tests {
         let fast = hits.get(&1).copied().unwrap_or(0) as f64;
         let slow = hits.get(&2).copied().unwrap_or(0) as f64;
         let ratio = fast / slow;
-        assert!(
-            (9.0..=11.0).contains(&ratio),
-            "expected ~10:1 fast/slow ratio, got {ratio}"
-        );
+        assert!((9.0..=11.0).contains(&ratio));
     }
-
     fn run_stats(picks: &[usize], replica_count: usize) -> (Vec<usize>, usize, usize) {
         let mut counts = vec![0usize; replica_count];
         let mut last = 0usize;
         let mut run = 0usize;
         let mut max_run = 0usize;
         for &id in picks {
-            assert!(id >= 1 && id <= replica_count, "unexpected index {id}");
+            assert!(id >= 1 && id <= replica_count);
             counts[id - 1] += 1;
             run = if id == last { run + 1 } else { 1 };
             last = id;
@@ -587,7 +549,6 @@ mod tests {
         let first64_r1 = picks.iter().take(64).filter(|&&id| id == 1).count();
         (counts, max_run, first64_r1)
     }
-
     #[test]
     fn b61_warm_equal_latencies_balanced_with_max_run_one() {
         for us in [250u64, 1_000, 5_000] {
@@ -602,12 +563,11 @@ mod tests {
                 picks.push(idx);
             }
             let (counts, max_run, first64_r1) = run_stats(&picks, 2);
-            assert_eq!(counts, vec![5_000, 5_000], "warm_{us}us counts");
-            assert_eq!(max_run, 1, "warm_{us}us max_run");
-            assert_eq!(first64_r1, 32, "warm_{us}us first64");
+            assert_eq!(counts, vec![5_000, 5_000]);
+            assert_eq!(max_run, 1);
+            assert_eq!(first64_r1, 32);
         }
     }
-
     #[test]
     fn b61_cold_start_explores_all_replicas_without_skew() {
         let router = HealthAwareRouter::new(membership("p", &["r1", "r2"])).with_phase_offset(0);
@@ -618,9 +578,9 @@ mod tests {
             picks.push(idx);
         }
         let (counts, max_run, first64_r1) = run_stats(&picks, 2);
-        assert_eq!(counts, vec![128, 128], "cold_1000us must split 128/128");
-        assert_eq!(max_run, 1, "cold_1000us max_run must be 1");
-        assert_eq!(first64_r1, 32, "cold_1000us first64");
+        assert_eq!(counts, vec![128, 128]);
+        assert_eq!(max_run, 1);
+        assert_eq!(first64_r1, 32);
         let router3 =
             HealthAwareRouter::new(membership("p", &["r1", "r2", "r3"])).with_phase_offset(0);
         let mut picks3 = Vec::with_capacity(300);
@@ -633,7 +593,6 @@ mod tests {
         assert_eq!(counts3, vec![100, 100, 100]);
         assert_eq!(max_run3, 1);
     }
-
     #[test]
     fn b61_asymmetric_1ms_2ms_proportional_and_smooth() {
         let router = HealthAwareRouter::new(membership("p", &["r1", "r2"])).with_phase_offset(0);
@@ -647,11 +606,10 @@ mod tests {
             picks.push(idx);
         }
         let (counts, max_run, first64_r1) = run_stats(&picks, 2);
-        assert_eq!(counts, vec![4_000, 2_000], "warm_1ms_2ms must split 2:1");
-        assert!(max_run <= 2, "warm_1ms_2ms max_run={max_run} must be <= 2");
-        assert_eq!(first64_r1, 43, "warm_1ms_2ms first64");
+        assert_eq!(counts, vec![4_000, 2_000]);
+        assert!(max_run <= 2);
+        assert_eq!(first64_r1, 43);
     }
-
     #[test]
     fn b61_jitter_1ms_stays_balanced_without_burst_runs() {
         let router = HealthAwareRouter::new(membership("p", &["r1", "r2"])).with_phase_offset(0);
@@ -669,17 +627,10 @@ mod tests {
         }
         let (counts, max_run, first64_r1) = run_stats(&picks, 2);
         let diff = counts[0].abs_diff(counts[1]);
-        assert!(
-            diff <= 200,
-            "jitter_1ms should stay balanced: counts={counts:?}"
-        );
-        assert!(max_run <= 2, "jitter_1ms max_run={max_run} must be <= 2");
-        assert!(
-            (28..=36).contains(&first64_r1),
-            "jitter_1ms first64_r1={first64_r1}"
-        );
+        assert!(diff <= 200);
+        assert!(max_run <= 2);
+        assert!((28..=36).contains(&first64_r1));
     }
-
     #[test]
     fn preferred_pair_tracks_inverse_rtt_over_sixty_reads() {
         for (east_1, east_2, expected, longest) in [
@@ -698,12 +649,11 @@ mod tests {
                     .map(|_| router.pick_read_index_where(|url| matches!(url, "r1" | "r2")))
                     .collect();
                 let (counts, max_run, _) = run_stats(&picks, 3);
-                assert_eq!(counts, expected, "RTTs {east_1}/{east_2}, phase {phase}");
-                assert_eq!(max_run, longest, "RTTs {east_1}/{east_2}, phase {phase}");
+                assert_eq!(counts, expected);
+                assert_eq!(max_run, longest);
             }
         }
     }
-
     #[test]
     fn b61_eligible_subset_two_of_three_one_of_two_and_zero_eligible() {
         let router =
@@ -718,13 +668,9 @@ mod tests {
             picks.push(idx);
         }
         let (counts, max_run, first64_r1) = run_stats(&picks, 3);
-        assert_eq!(
-            counts,
-            vec![3_000, 3_000, 0],
-            "two_of_three must split 50/50 without remapping skew"
-        );
-        assert_eq!(max_run, 1, "two_of_three max_run must be 1");
-        assert_eq!(first64_r1, 32, "two_of_three first64");
+        assert_eq!(counts, vec![3_000, 3_000, 0]);
+        assert_eq!(max_run, 1);
+        assert_eq!(first64_r1, 32);
         let router2 = HealthAwareRouter::new(membership("p", &["r1", "r2"])).with_phase_offset(0);
         router2.observe_index(1, Outcome::Rtt(Duration::from_micros(1_000)));
         router2.observe_index(2, Outcome::Rtt(Duration::from_micros(1_000)));
@@ -755,7 +701,6 @@ mod tests {
             Some("r3")
         );
     }
-
     #[test]
     fn b61_independent_router_instances_phase_offset_initial_picks() {
         let mut det_two = [0usize; 2];
@@ -776,11 +721,7 @@ mod tests {
             assert!(first == 1 || first == 2);
             two_counts[first - 1] += 1;
         }
-        assert!(
-            two_counts[0] >= 5 && two_counts[1] >= 5,
-            "independent routers must stagger initial picks across 2 replicas: {two_counts:?}"
-        );
-
+        assert!(two_counts[0] >= 5 && two_counts[1] >= 5);
         let mut four_counts = [0usize; 4];
         for _ in 0..16 {
             let r = HealthAwareRouter::new(membership("p", &["r1", "r2", "r3", "r4"]));
@@ -788,12 +729,8 @@ mod tests {
             assert!((1..=4).contains(&first));
             four_counts[first - 1] += 1;
         }
-        assert!(
-            four_counts.iter().all(|&c| c >= 2),
-            "independent routers must stagger initial picks across 4 replicas: {four_counts:?}"
-        );
+        assert!(four_counts.iter().all(|&c| c >= 2));
     }
-
     struct FakeClockHandle(std::sync::Arc<FakeClock>);
     impl Clock for FakeClockHandle {
         fn now(&self) -> Instant {
@@ -807,7 +744,6 @@ mod proptest_router {
     use super::*;
     use proptest::prelude::*;
     use std::collections::HashMap;
-
     proptest! {
         #[test]
         fn weighted_distribution_tracks_inverse_rtt(
@@ -846,7 +782,6 @@ mod proptest_router {
                 );
             }
         }
-
         #[test]
         fn circuit_breaker_open_on_k_consecutive(
             seq in proptest::collection::vec(any::<bool>(), 1..40usize),

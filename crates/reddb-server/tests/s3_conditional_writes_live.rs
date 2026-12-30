@@ -33,11 +33,10 @@ struct StaticCredentials {
 }
 
 fn fixture() -> LiveFixture {
-    let path = std::env::var("REDDB_S3_CAS_FIXTURE").expect("explicit fixture path");
-    let fixture: LiveFixture =
-        serde_json::from_slice(&fs::read(path).expect("fixture")).expect("fixture schema");
+    let path = std::env::var("REDDB_S3_CAS_FIXTURE").expect("");
+    let fixture: LiveFixture = serde_json::from_slice(&fs::read(path).expect("")).expect("");
     assert!(fixture.endpoint.starts_with("https://"));
-    assert!(fixture.bucket.contains("-stg-"), "staging buckets only");
+    assert!(fixture.bucket.contains("-stg-"));
     assert!(fixture.prefix.ends_with('/'));
     assert!(fixture.credentials_file.is_some() != fixture.static_credentials_file.is_some());
     fixture
@@ -47,8 +46,7 @@ fn live_backend(fixture: &LiveFixture) -> S3Backend {
     let (access_key, secret_key) = match &fixture.static_credentials_file {
         Some(path) => {
             let keys: StaticCredentials =
-                serde_json::from_slice(&fs::read(path).expect("static credentials"))
-                    .expect("static credentials schema");
+                serde_json::from_slice(&fs::read(path).expect("")).expect("");
             (keys.access_key_id, keys.secret_access_key)
         }
         None => (String::new(), String::new()),
@@ -65,34 +63,28 @@ fn live_backend(fixture: &LiveFixture) -> S3Backend {
 fn run_key(name: &str) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("clock")
+        .expect("")
         .as_nanos();
     format!("cas-live-{}-{nanos}/{name}", std::process::id())
 }
 
 fn write_payload(dir: &Path, name: &str, body: &[u8]) -> PathBuf {
     let path = dir.join(name);
-    fs::write(&path, body).expect("payload");
+    fs::write(&path, body).expect("");
     path
 }
 
 fn read_remote(backend: &S3Backend, key: &str, dir: &Path) -> Vec<u8> {
     let path = dir.join("readback");
-    assert!(
-        backend.download(key, &path).expect("download"),
-        "{key} exists"
-    );
-    fs::read(path).expect("readback")
+    assert!(backend.download(key, &path).expect(""));
+    fs::read(path).expect("")
 }
 
 fn delete_run(backend: &S3Backend, run_prefix: &str) {
-    for key in backend.list(run_prefix).expect("list run objects") {
-        backend.delete(&key).expect("delete run object");
+    for key in backend.list(run_prefix).expect("") {
+        backend.delete(&key).expect("");
     }
-    assert!(backend
-        .list(run_prefix)
-        .expect("list after cleanup")
-        .is_empty());
+    assert!(backend.list(run_prefix).expect("").is_empty());
 }
 
 #[test]
@@ -100,52 +92,40 @@ fn delete_run(backend: &S3Backend, run_prefix: &str) {
 fn conditional_put_and_delete_follow_the_cas_contract() {
     let fixture = fixture();
     let backend = live_backend(&fixture);
-    let dir = tempfile::tempdir().expect("local directory");
+    let dir = tempfile::tempdir().expect("");
     let key = run_key("object");
-    let run_prefix = key.split('/').next().expect("run prefix").to_string() + "/";
-
+    let run_prefix = key.split('/').next().expect("").to_string() + "/";
     let first = write_payload(dir.path(), "first", b"first");
     let v1 = backend
         .upload_conditional(&first, &key, ConditionalPut::IfAbsent)
-        .expect("create-only PUT on an absent key");
-    assert_eq!(
-        backend.object_version(&key).expect("HEAD"),
-        Some(v1.clone())
-    );
+        .expect("");
+    assert_eq!(backend.object_version(&key).expect(""), Some(v1.clone()));
     let second = write_payload(dir.path(), "second", b"second");
     assert!(matches!(
         backend.upload_conditional(&second, &key, ConditionalPut::IfAbsent),
         Err(BackendError::PreconditionFailed(_))
     ));
     assert_eq!(read_remote(&backend, &key, dir.path()), b"first");
-
     let v2 = backend
         .upload_conditional(&second, &key, ConditionalPut::IfVersion(v1.clone()))
-        .expect("CAS with the current version");
+        .expect("");
     assert_ne!(v1, v2);
-    assert_eq!(
-        backend.object_version(&key).expect("HEAD"),
-        Some(v2.clone())
-    );
+    assert_eq!(backend.object_version(&key).expect(""), Some(v2.clone()));
     let stale = write_payload(dir.path(), "stale", b"stale");
     assert!(matches!(
         backend.upload_conditional(&stale, &key, ConditionalPut::IfVersion(v1.clone())),
         Err(BackendError::PreconditionFailed(_))
     ));
     assert_eq!(read_remote(&backend, &key, dir.path()), b"second");
-
     assert!(matches!(
         backend.delete_conditional(&key, ConditionalDelete::IfVersion(v1)),
         Err(BackendError::PreconditionFailed(_))
     ));
-    assert!(
-        backend.exists(&key).expect("HEAD"),
-        "a stale conditional DELETE must not remove the object"
-    );
+    assert!(backend.exists(&key).expect(""));
     backend
         .delete_conditional(&key, ConditionalDelete::IfVersion(v2))
-        .expect("conditional DELETE with the current version");
-    assert!(!backend.exists(&key).expect("HEAD"));
+        .expect("");
+    assert!(!backend.exists(&key).expect(""));
     delete_run(&backend, &run_prefix);
 }
 
@@ -154,16 +134,15 @@ fn conditional_put_and_delete_follow_the_cas_contract() {
 fn concurrent_conditional_puts_have_exactly_one_winner() {
     let fixture = Arc::new(fixture());
     let backend = live_backend(&fixture);
-    let dir = tempfile::tempdir().expect("local directory");
+    let dir = tempfile::tempdir().expect("");
     let base_key = run_key("race");
-    let run_prefix = base_key.split('/').next().expect("run prefix").to_string() + "/";
-
+    let run_prefix = base_key.split('/').next().expect("").to_string() + "/";
     for round in 0..ROUNDS {
         let key = format!("{base_key}-{round}");
         let base = write_payload(dir.path(), "base", b"base");
         let base_version = backend
             .upload_conditional(&base, &key, ConditionalPut::IfAbsent)
-            .expect("base object");
+            .expect("");
         let create_key = format!("{key}-create");
         for (target, condition) in [
             (key.clone(), ConditionalPut::IfVersion(base_version)),
@@ -190,14 +169,14 @@ fn concurrent_conditional_puts_have_exactly_one_winner() {
                 .collect();
             let outcomes: Vec<_> = handles
                 .into_iter()
-                .map(|handle| handle.join().expect("contender thread"))
+                .map(|handle| handle.join().expect(""))
                 .collect();
             let winners: Vec<_> = outcomes
                 .iter()
                 .enumerate()
                 .filter_map(|(contender, outcome)| outcome.as_ref().ok().map(|v| (contender, v)))
                 .collect();
-            assert_eq!(winners.len(), 1, "round {round} {target}: {outcomes:?}");
+            assert_eq!(winners.len(), 1);
             assert!(outcomes.iter().all(|outcome| matches!(
                 outcome,
                 Ok(_) | Err(BackendError::PreconditionFailed(_))
@@ -208,7 +187,7 @@ fn concurrent_conditional_puts_have_exactly_one_winner() {
                 format!("contender-{winner}-round-{round}").as_bytes()
             );
             assert_eq!(
-                backend.object_version(&target).expect("HEAD").as_ref(),
+                backend.object_version(&target).expect("").as_ref(),
                 Some(version)
             );
         }
@@ -223,7 +202,6 @@ fn lease_store_elects_one_writer_and_fences_a_stale_release() {
     let backend = live_backend(&fixture);
     let run_prefix = run_key("leases").replace("/leases", "/");
     let database = "cas-live-database";
-
     let barrier = Arc::new(Barrier::new(CONTENDERS));
     let handles: Vec<_> = (0..CONTENDERS)
         .map(|contender| {
@@ -240,28 +218,20 @@ fn lease_store_elects_one_writer_and_fences_a_stale_release() {
         .collect();
     let outcomes: Vec<_> = handles
         .into_iter()
-        .map(|handle| handle.join().expect("contender thread"))
+        .map(|handle| handle.join().expect(""))
         .collect();
     let winners: Vec<_> = outcomes.iter().filter_map(|o| o.as_ref().ok()).collect();
-    assert_eq!(winners.len(), 1, "{outcomes:?}");
+    assert_eq!(winners.len(), 1);
     let lease = winners[0].clone();
-
     let store = LeaseStore::new(Arc::new(live_backend(&fixture))).with_prefix(run_prefix.clone());
     std::thread::sleep(Duration::from_millis(ELECTED_TTL_MS + 500));
-    let successor = store
-        .try_acquire(database, "successor", 60_000)
-        .expect("successor takes the expired lease");
+    let successor = store.try_acquire(database, "successor", 60_000).expect("");
     assert!(matches!(
         store.release(&lease),
         Err(LeaseError::Stale { .. })
     ));
-    assert_eq!(
-        store
-            .current(database)
-            .expect("lease survives stale release"),
-        Some(successor.clone())
-    );
-    store.release(&successor).expect("current holder release");
-    assert!(store.current(database).expect("lease read").is_none());
+    assert_eq!(store.current(database).expect(""), Some(successor.clone()));
+    store.release(&successor).expect("");
+    assert!(store.current(database).expect("").is_none());
     delete_run(&backend, &run_prefix);
 }

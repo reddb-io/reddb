@@ -1,79 +1,194 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex};
-
 use crate::api::{RedDBError, RedDBResult};
 use crate::application::entity::metadata_from_json;
+use crate::cluster::op_dedup::OpDedupRecord;
+use crate::physical::CollectionContract;
 use crate::replication::cdc::{
-    change_record_from_entity, wire_json_to_server_json, ChangeOperation, ChangeRecord,
-    RangeAdmitError, RangeAuthority,
+    wire_json_to_server_json, ChangeOperation, ChangeRecord, RangeAdmitError, RangeAuthority,
 };
 use crate::replication::fence::{FenceVerdict, SharedTermStore, TermFence};
-use crate::runtime::continuous_materialized_view as materialized_view;
-use crate::runtime::keyword_columns;
+use crate::runtime::{
+    continuous_materialized_view as materialized_view, keyword_columns, TimeseriesBatchInterner,
+    WeakRuntime,
+};
 use crate::storage::timeseries::hypertable::RowTime;
-use crate::storage::unified::store::RangeCursor;
+use crate::storage::transaction::SnapshotManager;
+use crate::storage::unified::store::{RangeCursor, StoreWalCaptureGuard};
 use crate::storage::unified::{DeferredStoreWalActions, Metadata};
 use crate::storage::{EntityId, EntityKind, RedDB, UnifiedEntity, UnifiedStore};
+use crate::RedDBRuntime;
 use reddb_engine::storage::store_wal::StoreWalAction;
+use reddb_types::Value;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 pub(crate) use reddb_wire::replication::change_record::{
     OP_DEDUP_SYSTEM_COLLECTION, RANGE_METRICS_KIND,
 };
 pub(crate) const RANGE_METRICS_FORMAT: u32 = reddb_file::native_store::STORE_VERSION_V14;
 
-fn decode_and_verify_op_dedup_record<'a>(
-    record: &'a ChangeRecord,
-    range_fence: Option<&RangeAuthority>,
-) -> RedDBResult<(&'a str, u64, crate::cluster::op_dedup::OpDedupRecord)> {
-    let (target_collection, range_id, bytes) = record.op_dedup_payload().ok_or_else(|| {
-        RedDBError::InvalidOperation("invalid op-dedup replication record payload or key".into())
-    })?;
-    if let Some(fence) = range_fence {
-        if fence.range_id != range_id {
-            return Err(RedDBError::InvalidOperation(format!(
-                "op-dedup record range {range_id} does not match range fence {}",
-                fence.range_id
-            )));
+fn err_int(e: impl fmt::Display) -> RedDBError {
+    RedDBError::internal(e)
+}
+
+fn err_op(e: impl fmt::Display) -> RedDBError {
+    RedDBError::invalid_op(e)
+}
+
+fn apply_err(lsn: u64, source: RedDBError) -> LogicalApplyError {
+    LogicalApplyError::Apply { lsn, source }
+}
+
+fn apply_xids(st: &UnifiedStore, xids: &[u64], f: impl Fn(&SnapshotManager, u64)) {
+    if let Some(m) = st.snapshot_manager.get() {
+        for &x in xids {
+            f(m, x);
         }
     }
-    let decoded = crate::cluster::op_dedup::decode_record(bytes).map_err(|err| {
-        RedDBError::InvalidOperation(format!("invalid op-dedup record checksum or codec: {err}"))
-    })?;
-    let expected_key = format!(
-        "{range_id}/{target_collection}/op/{}",
-        decoded.operation_id.client_op_id
-    );
-    if record.metadata.as_ref().and_then(|value| value.as_str()) != Some(expected_key.as_str()) {
-        return Err(RedDBError::InvalidOperation(
-            "op-dedup replication key does not match decoded client_op_id".into(),
+}
+
+fn check_writable_user_coll(db: &RedDB, c: &str, err: RedDBError) -> RedDBResult<()> {
+    if db.options().read_only || c.is_empty() || crate::runtime::is_system_schema_name(c) {
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn log_delete_miss(lsn: u64, c: &str, entity_id: u64, msg: &str) {
+    tracing::warn!(target: "reddb::replication::apply", lsn, collection = %c, entity_id, "{msg}");
+}
+
+fn decode_and_verify_op_dedup_record<'a>(
+    rec: &'a ChangeRecord,
+    fence: Option<&RangeAuthority>,
+) -> RedDBResult<(&'a str, u64, OpDedupRecord)> {
+    let (target, rid, bytes) = rec
+        .op_dedup_payload()
+        .ok_or_else(|| err_op("invalid op-dedup replication record payload or key"))?;
+    if let Some(f) = fence.filter(|f| f.range_id != rid) {
+        return Err(err_op(format!(
+            "op-dedup record range {rid} does not match range fence {}",
+            f.range_id
+        )));
+    }
+    let dec = crate::cluster::op_dedup::decode_record(bytes)
+        .map_err(|e| err_op(format!("invalid op-dedup record checksum or codec: {e}")))?;
+    let expected = format!("{rid}/{target}/op/{}", dec.operation_id.client_op_id);
+    if rec.metadata.as_ref().and_then(|v| v.as_str()) != Some(expected.as_str()) {
+        return Err(err_op(
+            "op-dedup replication key does not match decoded client_op_id",
         ));
     }
-    Ok((target_collection, range_id, decoded))
+    Ok((target, rid, dec))
+}
+
+fn op_dedup_collection(rec: &ChangeRecord) -> Option<&str> {
+    (rec.collection == OP_DEDUP_SYSTEM_COLLECTION)
+        .then(|| rec.op_dedup_payload().map(|(c, _, _)| c))
+        .flatten()
 }
 
 fn range_cursor_collection_for_record<'a>(
-    record: &'a ChangeRecord,
+    rec: &'a ChangeRecord,
     tx_members: Option<&'a [ChangeRecord]>,
 ) -> &'a str {
-    if record.collection == OP_DEDUP_SYSTEM_COLLECTION {
-        if let Some((target_collection, _, _)) = record.op_dedup_payload() {
-            return target_collection;
+    if let Some(t) = op_dedup_collection(rec) {
+        return t;
+    }
+    if rec.operation == ChangeOperation::Transaction && rec.collection.is_empty() {
+        if let Some(t) = tx_members.into_iter().flatten().find_map(|m| {
+            op_dedup_collection(m)
+                .or_else(|| (!m.collection.is_empty()).then_some(m.collection.as_str()))
+        }) {
+            return t;
         }
     }
-    if record.operation == ChangeOperation::Transaction && record.collection.is_empty() {
-        if let Some(members) = tx_members {
-            for member in members {
-                if member.collection == OP_DEDUP_SYSTEM_COLLECTION {
-                    if let Some((target_collection, _, _)) = member.op_dedup_payload() {
-                        return target_collection;
-                    }
-                } else if !member.collection.is_empty() {
-                    return member.collection.as_str();
-                }
+    rec.collection.as_str()
+}
+
+fn unique_colls<'a>(it: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut c: Vec<_> = it.collect();
+    c.sort_unstable();
+    c.dedup();
+    c
+}
+
+fn drop_collection_indexes(rt: &RedDBRuntime, c: &str) {
+    let idx = rt.index_store_ref();
+    for i in idx.list_indices(c) {
+        idx.drop_index(&i.name, c);
+    }
+}
+
+fn invalidate_tables(rt: Option<&RedDBRuntime>, colls: &[&str]) {
+    if let Some(rt) = rt {
+        for &c in colls {
+            rt.invalidate_result_cache_for_table(c);
+        }
+    }
+}
+
+fn replace_indexed_entities(
+    rt: &RedDBRuntime,
+    c: &str,
+    removed: &[UnifiedEntity],
+    added: &[UnifiedEntity],
+) -> Result<(), String> {
+    let idx = rt.index_store_ref();
+    for r in removed {
+        idx.index_entity_delete(c, r.id, &crate::runtime::index_fields_snapshot(r))?;
+    }
+    for r in added {
+        idx.index_entity_insert(c, r.id, &crate::runtime::index_fields_snapshot(r))?;
+    }
+    Ok(())
+}
+
+fn persist_updated(st: &UnifiedStore, c: &str, entities: &[UnifiedEntity]) -> RedDBResult<()> {
+    let mgr = st
+        .get_collection(c)
+        .ok_or_else(|| RedDBError::NotFound(c.to_owned()))?;
+    for e in entities {
+        mgr.update(e.clone()).map_err(err_int)?;
+    }
+    st.persist_entities_to_pager(c, entities).map_err(err_int)
+}
+
+fn classify_lsn(
+    last: u64,
+    last_term: u64,
+    rec: &ChangeRecord,
+    prior_hash: impl FnOnce() -> Option<[u8; 32]>,
+) -> Result<ApplyOutcome, LogicalApplyError> {
+    if last == 0 && rec.lsn > 0 {
+        return Ok(ApplyOutcome::Applied);
+    }
+    if rec.lsn == last {
+        if let Some(prior) = prior_hash() {
+            let got = record_payload_hash(rec);
+            if prior != got {
+                return Err(LogicalApplyError::Divergence {
+                    expected_term: last_term,
+                    got_term: rec.term,
+                    lsn: rec.lsn,
+                    expected: hex_digest(&prior),
+                    got: hex_digest(&got),
+                });
             }
         }
+        return Ok(ApplyOutcome::Idempotent);
     }
-    record.collection.as_str()
+    if rec.lsn < last {
+        return Ok(ApplyOutcome::Skipped);
+    }
+    if rec.lsn > last + 1 {
+        return Err(LogicalApplyError::Gap {
+            last,
+            next: rec.lsn,
+        });
+    }
+    Ok(ApplyOutcome::Applied)
 }
 
 pub(crate) type ReplicaProgressPublisher<'a> =
@@ -94,96 +209,59 @@ impl ReplayUndo {
             UnifiedStore::without_deferred_fsyncs(publish)
         }
     }
-
-    fn remember(
-        &mut self,
-        store: &UnifiedStore,
-        collection: &str,
-        row: &UnifiedEntity,
-    ) -> RedDBResult<()> {
-        let metadata = store.try_get_metadata(collection, row.id, usize::MAX)?;
-        self.replacements
-            .push((collection.to_owned(), row.clone(), metadata));
+    fn remember(&mut self, st: &UnifiedStore, c: &str, row: &UnifiedEntity) -> RedDBResult<()> {
+        let meta = st.try_get_metadata(c, row.id, usize::MAX)?;
+        self.replacements.push((c.to_owned(), row.clone(), meta));
         Ok(())
     }
-
-    fn restore(self, db: &RedDB, runtime: Option<&crate::RedDBRuntime>) -> RedDBResult<()> {
-        let store = db.store();
-        let mut failure = None;
-        for (collection, row, metadata) in self.replacements.into_iter().rev() {
-            let before = StoreWalAction::upsert_entity(
-                &collection,
-                &row,
-                metadata.as_ref(),
-                store.format_version(),
-            );
-            match store.rollback_staged_keyed_row(&collection, row.id, Some(&before)) {
-                Ok(()) => db.refresh_turbo_vector(&collection, &row),
-                Err(error) => {
-                    if let Some(runtime) = runtime {
-                        let indexes = runtime.index_store_ref();
-                        for index in indexes.list_indices(&collection) {
-                            indexes.drop_index(&index.name, &collection);
-                        }
+    fn restore(self, db: &RedDB, rt: Option<&RedDBRuntime>) -> RedDBResult<()> {
+        let st = db.store();
+        let fv = st.format_version();
+        let mut fail = None;
+        for (c, row, meta) in self.replacements.into_iter().rev() {
+            let before = StoreWalAction::upsert_entity(&c, &row, meta.as_ref(), fv);
+            match st.rollback_staged_keyed_row(&c, row.id, Some(&before)) {
+                Ok(()) => db.refresh_turbo_vector(&c, &row),
+                Err(e) => {
+                    if let Some(rt) = rt {
+                        drop_collection_indexes(rt, &c);
                     }
-                    failure.get_or_insert(RedDBError::from(error));
+                    fail.get_or_insert(RedDBError::from(e));
                 }
             }
         }
-        if let Some(runtime) = runtime {
-            let indexes = runtime.index_store_ref();
-            for (collection, previous, current) in self.indexes.into_iter().rev() {
-                let restored = current
-                    .iter()
-                    .try_for_each(|row| {
-                        indexes.index_entity_delete(
-                            &collection,
-                            row.id,
-                            &crate::runtime::index_fields_snapshot(row),
-                        )
-                    })
-                    .and_then(|()| {
-                        previous.iter().try_for_each(|row| {
-                            indexes.index_entity_insert(
-                                &collection,
-                                row.id,
-                                &crate::runtime::index_fields_snapshot(row),
-                            )
-                        })
-                    });
-                if let Err(error) = restored {
-                    for index in indexes.list_indices(&collection) {
-                        indexes.drop_index(&index.name, &collection);
-                    }
-                    failure.get_or_insert(RedDBError::Internal(error));
+        if let Some(rt) = rt {
+            for (c, prev, cur) in self.indexes.into_iter().rev() {
+                if let Err(e) = replace_indexed_entities(rt, &c, &cur, &prev) {
+                    drop_collection_indexes(rt, &c);
+                    fail.get_or_insert(RedDBError::Internal(e));
                 }
             }
         }
-        failure.map_or(Ok(()), Err)
+        fail.map_or(Ok(()), Err)
     }
-
     fn remove_insertions(
-        store: &UnifiedStore,
-        collections: &[&str],
+        st: &UnifiedStore,
+        colls: &[&str],
         inserted: Vec<(String, Vec<EntityId>)>,
     ) -> RedDBResult<()> {
-        let mut failure = None;
-        for (collection, ids) in inserted {
-            if collections.binary_search(&collection.as_str()).is_err() {
+        let mut fail = None;
+        for (c, ids) in inserted {
+            if colls.binary_search(&c.as_str()).is_err() {
                 continue;
             }
             for id in ids {
-                if let Err(error) = store.rollback_staged_keyed_row(&collection, id, None) {
-                    failure.get_or_insert(RedDBError::from(error));
+                if let Err(e) = st.rollback_staged_keyed_row(&c, id, None) {
+                    fail.get_or_insert(RedDBError::from(e));
                 }
             }
-            if let Some(manager) = store.get_collection(&collection) {
-                if let Err(error) = manager.force_seal() {
-                    failure.get_or_insert_with(|| RedDBError::Internal(error.to_string()));
+            if let Some(mgr) = st.get_collection(&c) {
+                if let Err(e) = mgr.force_seal() {
+                    fail.get_or_insert_with(|| err_int(e));
                 }
             }
         }
-        failure.map_or(Ok(()), Err)
+        fail.map_or(Ok(()), Err)
     }
 }
 
@@ -207,24 +285,21 @@ pub(crate) struct ReplicatedIndexSpec {
     pub drop: bool,
 }
 
-fn decode_replicated_index(db: &RedDB, record: &ChangeRecord) -> RedDBResult<ReplicatedIndexSpec> {
-    let invalid = || {
-        RedDBError::InvalidOperation(format!(
-            "invalid replicated {} payload",
-            record.operation.as_wire_str()
-        ))
-    };
-    if db.options().read_only
-        || record.collection.is_empty()
-        || crate::runtime::is_system_schema_name(&record.collection)
-    {
-        return Err(invalid());
-    }
-    let metadata = record.metadata.clone().ok_or_else(invalid)?;
-    let spec: ReplicatedIndexSpec = ::serde_json::from_value(metadata).map_err(|_| invalid())?;
+fn bad_catalog(rec: &ChangeRecord, what: &str) -> RedDBError {
+    err_op(format!(
+        "invalid replicated {} {what}",
+        rec.operation.as_wire_str()
+    ))
+}
+
+fn decode_replicated_index(db: &RedDB, rec: &ChangeRecord) -> RedDBResult<ReplicatedIndexSpec> {
+    let invalid = || bad_catalog(rec, "payload");
+    check_writable_user_coll(db, &rec.collection, invalid())?;
+    let m = rec.metadata.clone().ok_or_else(invalid)?;
+    let spec: ReplicatedIndexSpec = ::serde_json::from_value(m).map_err(|_| invalid())?;
     if spec.name.is_empty()
         || spec.table.is_empty()
-        || spec.table != record.collection
+        || spec.table != rec.collection
         || (!spec.drop && spec.columns.is_empty())
     {
         return Err(invalid());
@@ -234,88 +309,66 @@ fn decode_replicated_index(db: &RedDB, record: &ChangeRecord) -> RedDBResult<Rep
 
 fn decode_catalog_create(
     db: &RedDB,
-    record: &ChangeRecord,
-) -> RedDBResult<(crate::physical::CollectionContract, CatalogCreateOptions)> {
-    use crate::catalog::CollectionModel;
-
-    let invalid = || {
-        RedDBError::InvalidOperation(format!(
-            "invalid replicated {} contract",
-            record.operation.as_wire_str()
-        ))
-    };
-    if db.options().read_only
-        || record.collection.is_empty()
-        || crate::runtime::is_system_schema_name(&record.collection)
-    {
-        return Err(invalid());
-    }
-    let (expect_table, model, options) = match record.operation {
-        ChangeOperation::CreateKv => {
-            let owner = record
+    rec: &ChangeRecord,
+) -> RedDBResult<(CollectionContract, CatalogCreateOptions)> {
+    use ChangeOperation as Op;
+    let invalid = || bad_catalog(rec, "contract");
+    check_writable_user_coll(db, &rec.collection, invalid())?;
+    let (expect_table, opts) = match rec.operation {
+        Op::CreateKv => {
+            let owner = rec
                 .metadata
                 .as_ref()
-                .map(|value| {
-                    value
-                        .as_str()
-                        .filter(|text| !text.is_empty())
+                .map(|v| {
+                    v.as_str()
+                        .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                         .ok_or_else(invalid)
                 })
                 .transpose()?;
             (
                 false,
-                CollectionModel::KV,
                 CatalogCreateOptions {
                     owner,
                     ..Default::default()
                 },
             )
         }
-        ChangeOperation::CreateTenantTable => {
-            let metadata = record.metadata.clone().ok_or_else(invalid)?;
-            let options: CatalogCreateOptions =
-                ::serde_json::from_value(metadata).map_err(|_| invalid())?;
-            if options.tenant_column.as_deref().is_none_or(str::is_empty)
-                || options.owner.as_deref().is_some_and(str::is_empty)
-                || options.partition.as_ref().is_some_and(|(kind, column)| {
-                    !matches!(kind.as_str(), "range" | "list" | "hash") || column.is_empty()
-                })
-            {
-                return Err(invalid());
-            }
-            (true, CollectionModel::TABLE, options)
-        }
-        ChangeOperation::CreateTable => {
-            let options: CatalogCreateOptions = match record.metadata.clone() {
-                Some(metadata) => ::serde_json::from_value(metadata).map_err(|_| invalid())?,
-                None => CatalogCreateOptions::default(),
+        Op::CreateTenantTable | Op::CreateTable => {
+            let req_t = rec.operation == Op::CreateTenantTable;
+            let opts: CatalogCreateOptions = match rec.metadata.clone() {
+                Some(m) => ::serde_json::from_value(m).map_err(|_| invalid())?,
+                None if !req_t => CatalogCreateOptions::default(),
+                None => return Err(invalid()),
             };
-            if options.owner.as_deref().is_some_and(str::is_empty)
-                || options.tenant_column.as_deref().is_some_and(str::is_empty)
-                || options.partition.as_ref().is_some_and(|(kind, column)| {
-                    !matches!(kind.as_str(), "range" | "list" | "hash") || column.is_empty()
-                })
-            {
+            let bad_t = if req_t {
+                opts.tenant_column.as_deref().is_none_or(str::is_empty)
+            } else {
+                opts.tenant_column.as_deref().is_some_and(str::is_empty)
+            };
+            let bad_p = opts.partition.as_ref().is_some_and(|(k, c)| {
+                !matches!(k.as_str(), "range" | "list" | "hash") || c.is_empty()
+            });
+            if bad_t || opts.owner.as_deref().is_some_and(str::is_empty) || bad_p {
                 return Err(invalid());
             }
-            (true, CollectionModel::TABLE, options)
+            (true, opts)
         }
         _ => return Err(invalid()),
     };
-    let bytes = record.entity_bytes.as_deref().ok_or_else(invalid)?;
-    let mut contracts =
+    let bytes = rec.entity_bytes.as_deref().ok_or_else(invalid)?;
+    let mut list =
         crate::physical::deserialize_collection_contracts(bytes).map_err(|_| invalid())?;
-    let contract = contracts.pop().ok_or_else(invalid)?;
-    let model_ok = if expect_table {
-        contract.declared_model.is_table()
+    let c = list.pop().ok_or_else(invalid)?;
+    let ok = if expect_table {
+        c.declared_model.is_table()
     } else {
-        contract.declared_model == model
+        c.declared_model == crate::catalog::CollectionModel::KV
     };
-    if !contracts.is_empty() || contract.name != record.collection || !model_ok {
+    if !list.is_empty() || c.name != rec.collection || !ok {
         return Err(invalid());
     }
-    Ok((contract, options))
+    Ok((c, opts))
 }
 
 pub(crate) fn validate_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBResult<()> {
@@ -323,8 +376,8 @@ pub(crate) fn validate_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedD
         let _ = decode_replicated_index(db, record)?;
         return Ok(());
     }
-    let (contract, options) = decode_catalog_create(db, record)?;
-    catalog_already_installed(db, &contract, &options)?;
+    let (c, opts) = decode_catalog_create(db, record)?;
+    catalog_already_installed(db, &c, &opts)?;
     Ok(())
 }
 
@@ -332,138 +385,119 @@ pub(crate) fn apply_catalog_create(db: &RedDB, record: &ChangeRecord) -> RedDBRe
     if record.operation == ChangeOperation::AccessRules {
         return crate::runtime::access_rules::apply(db, record);
     }
+    let rt = db.runtime.get().and_then(WeakRuntime::upgrade);
     if record.operation == ChangeOperation::CreateIndex {
         let spec = decode_replicated_index(db, record)?;
-        if let Some(runtime) = db
-            .runtime
-            .get()
-            .and_then(crate::runtime::WeakRuntime::upgrade)
-        {
-            if runtime.primary_replication().is_none() {
-                if spec.drop {
-                    runtime.apply_replicated_drop_index(&spec)?;
-                } else {
-                    runtime.apply_replicated_create_index(&spec)?;
-                }
+        if let Some(rt) = rt.filter(|rt| rt.primary_replication().is_none()) {
+            if spec.drop {
+                rt.apply_replicated_drop_index(&spec)?;
+            } else {
+                rt.apply_replicated_create_index(&spec)?;
             }
         }
         return Ok(());
     }
-    let (contract, options) = decode_catalog_create(db, record)?;
-    let pk_columns = contract
+    let (c, opts) = decode_catalog_create(db, record)?;
+    let pk = c
         .table_def
         .as_ref()
-        .map(|table| table.primary_key.clone())
-        .unwrap_or_default();
-    let tenant_column = options.tenant_column.clone();
-    let runtime = db
-        .runtime
-        .get()
-        .and_then(crate::runtime::WeakRuntime::upgrade);
+        .map_or_else(Vec::new, |t| t.primary_key.clone());
+    let tcol = opts.tenant_column.clone();
+    let name = &record.collection;
     {
-        let store = db.store();
-        let _publication = store.vault_publication_lock.lock();
-        let name = &record.collection;
-        let exists = catalog_already_installed(db, &contract, &options)?;
-        if let Some(column) = &options.tenant_column {
+        let st = db.store();
+        let _pub = st.vault_publication_lock.lock();
+        let exists = catalog_already_installed(db, &c, &opts)?;
+        if let Some(col) = &opts.tenant_column {
             if !exists {
-                store.try_set_config_tree(
+                st.try_set_config_tree(
                     &format!("tenant_tables.{name}.column"),
-                    &crate::json!(column),
+                    &crate::json!(col),
                 )?;
             }
-            if let Some(runtime) = &runtime {
-                let declared = keyword_columns::column_names(&contract);
-                let column = keyword_columns::declared_tenant_column(declared, column);
-                runtime.install_tenant_policy(name, &column);
+            if let Some(rt) = &rt {
+                let decl = keyword_columns::column_names(&c);
+                rt.install_tenant_policy(name, &keyword_columns::declared_tenant_column(decl, col));
             }
         }
         if !exists {
-            if let Some(runtime) = &runtime {
-                runtime.sync_table_masking_from_contract(&contract);
+            if let Some(rt) = &rt {
+                rt.sync_table_masking_from_contract(&c);
             }
-            let created_at = contract.created_at_unix_ms;
-            crate::runtime::set_collection_tenant(&store, name, options.owner, created_at)?;
-            if let Some((kind, column)) = options.partition {
-                store.try_set_config_tree(
+            crate::runtime::set_collection_tenant(&st, name, opts.owner, c.created_at_unix_ms)?;
+            if let Some((k, col)) = opts.partition {
+                st.try_set_config_tree(
                     &format!("partition.{name}"),
-                    &crate::json!({"by": kind, "column": column}),
+                    &crate::json!({"by": k, "column": col}),
                 )?;
             }
-            if let Some(default_ttl_ms) = options.default_ttl_ms {
-                db.set_collection_default_ttl_ms(name, default_ttl_ms);
+            if let Some(ttl) = opts.default_ttl_ms {
+                db.set_collection_default_ttl_ms(name, ttl);
             }
-            let columns: Vec<_> = contract
+            let cols: Vec<_> = c
                 .declared_columns
                 .iter()
-                .map(|column| column.name.clone())
+                .map(|col| col.name.clone())
                 .collect();
-            db.save_received_contract(contract)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
-            store
-                .create_collection(name)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
-            if !columns.is_empty() {
-                store
-                    .get_collection(name)
+            db.save_received_contract(c).map_err(err_int)?;
+            st.create_collection(name).map_err(err_int)?;
+            if !cols.is_empty() {
+                st.get_collection(name)
                     .expect("created collection")
-                    .set_column_schema_if_empty(columns);
+                    .set_column_schema_if_empty(cols);
             }
         }
-        db.persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        db.persist_metadata().map_err(err_int)?;
     }
-    if let Some(runtime) = runtime {
-        if runtime.primary_replication().is_none() {
-            if !pk_columns.is_empty() {
-                runtime.ensure_primary_key_index(&record.collection, &pk_columns);
+    if let Some(rt) = rt {
+        if rt.primary_replication().is_none() {
+            if !pk.is_empty() {
+                rt.ensure_primary_key_index(name, &pk);
             }
-            if let Some(column) = &tenant_column {
-                runtime.ensure_tenant_index(&record.collection, column);
+            if let Some(col) = &tcol {
+                rt.ensure_tenant_index(name, col);
             }
         }
-        runtime.invalidate_result_cache_process_only();
+        rt.invalidate_result_cache_process_only();
     }
     Ok(())
 }
 
 fn catalog_already_installed(
     db: &RedDB,
-    contract: &crate::physical::CollectionContract,
-    options: &CatalogCreateOptions,
+    c: &CollectionContract,
+    opts: &CatalogCreateOptions,
 ) -> RedDBResult<bool> {
-    use reddb_engine::catalog::codec::collection_contract_to_json;
-    let name = &contract.name;
-    let exists = db.store().get_collection(name).is_some();
+    use reddb_engine::catalog::codec::collection_contract_to_json as to_json;
+    let name = &c.name;
+    let st = db.store();
+    let exists = st.get_collection(name).is_some();
     let saved = db.collection_contract(name);
     if exists
-        && saved.as_ref().is_some_and(|saved| {
-            (saved.created_at_unix_ms, saved.version)
-                > (contract.created_at_unix_ms, contract.version)
-        })
+        && saved
+            .as_ref()
+            .is_some_and(|s| (s.created_at_unix_ms, s.version) > (c.created_at_unix_ms, c.version))
     {
         return Ok(true);
     }
-    let owner = db
-        .store()
-        .try_get_config(&format!("collection_tenants.{name}"))?
-        .filter(|value| !matches!(value, reddb_types::Value::Null));
-    let mut tenant_conflict = false;
-    if let Some(column) = &options.tenant_column {
-        let marker = db
-            .store()
-            .try_get_config(&format!("tenant_tables.{name}.column"))?
-            .filter(|value| !matches!(value, reddb_types::Value::Null));
-        tenant_conflict = (exists || marker.is_some())
-            && marker != Some(reddb_types::Value::text(column.as_str()));
-    }
-    if saved.as_ref().is_some_and(|saved| {
-        collection_contract_to_json(saved) != collection_contract_to_json(contract)
-    }) || (exists && saved.is_none())
-        || (exists && owner != options.owner.as_deref().map(reddb_types::Value::text))
-        || tenant_conflict
+    let cfg = |k: String| -> RedDBResult<Option<Value>> {
+        Ok(st.try_get_config(&k)?.filter(|v| !matches!(v, Value::Null)))
+    };
+    let owner = cfg(format!("collection_tenants.{name}"))?;
+    let t_conflict = match &opts.tenant_column {
+        Some(col) => {
+            let m = cfg(format!("tenant_tables.{name}.column"))?;
+            (exists || m.is_some()) && m != Some(Value::text(col.as_str()))
+        }
+        None => false,
+    };
+    let diff = saved.as_ref().is_some_and(|s| to_json(s) != to_json(c));
+    if diff
+        || (exists && saved.is_none())
+        || (exists && owner != opts.owner.as_deref().map(Value::text))
+        || t_conflict
     {
-        return Err(RedDBError::InvalidOperation(format!(
+        return Err(err_op(format!(
             "replicated collection creation conflicts with {name}"
         )));
     }
@@ -481,65 +515,45 @@ pub struct ReplicaApplyMetrics {
     #[cfg(test)]
     bulk_insert_waves: AtomicU64,
     #[cfg(test)]
-    transaction_member_barrier: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
-    pub gap_total: std::sync::atomic::AtomicU64,
-    pub divergence_total: std::sync::atomic::AtomicU64,
-    pub apply_error_total: std::sync::atomic::AtomicU64,
-    pub decode_error_total: std::sync::atomic::AtomicU64,
-    pub apply_miss_total: std::sync::atomic::AtomicU64,
-    pub fenced_total: std::sync::atomic::AtomicU64,
-    pub bytes_applied_total: std::sync::atomic::AtomicU64,
-    pub records_applied_total: std::sync::atomic::AtomicU64,
+    transaction_member_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
+    pub gap_total: AtomicU64,
+    pub divergence_total: AtomicU64,
+    pub apply_error_total: AtomicU64,
+    pub decode_error_total: AtomicU64,
+    pub apply_miss_total: AtomicU64,
+    pub fenced_total: AtomicU64,
+    pub bytes_applied_total: AtomicU64,
+    pub records_applied_total: AtomicU64,
 }
 
 impl ReplicaApplyMetrics {
-    pub fn record(&self, kind: ApplyErrorKind) {
-        use std::sync::atomic::Ordering::Relaxed;
+    fn counter(&self, kind: ApplyErrorKind) -> &AtomicU64 {
         match kind {
-            ApplyErrorKind::Gap => {
-                self.gap_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Divergence => {
-                self.divergence_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Apply => {
-                self.apply_error_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Decode => {
-                self.decode_error_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Miss => {
-                self.apply_miss_total.fetch_add(1, Relaxed);
-            }
-            ApplyErrorKind::Fenced => {
-                self.fenced_total.fetch_add(1, Relaxed);
-            }
+            ApplyErrorKind::Gap => &self.gap_total,
+            ApplyErrorKind::Divergence => &self.divergence_total,
+            ApplyErrorKind::Apply => &self.apply_error_total,
+            ApplyErrorKind::Decode => &self.decode_error_total,
+            ApplyErrorKind::Miss => &self.apply_miss_total,
+            ApplyErrorKind::Fenced => &self.fenced_total,
         }
     }
-
-    pub fn snapshot(&self) -> [(ApplyErrorKind, u64); 6] {
-        use std::sync::atomic::Ordering::Relaxed;
-        [
-            (ApplyErrorKind::Gap, self.gap_total.load(Relaxed)),
-            (
-                ApplyErrorKind::Divergence,
-                self.divergence_total.load(Relaxed),
-            ),
-            (ApplyErrorKind::Apply, self.apply_error_total.load(Relaxed)),
-            (
-                ApplyErrorKind::Decode,
-                self.decode_error_total.load(Relaxed),
-            ),
-            (ApplyErrorKind::Miss, self.apply_miss_total.load(Relaxed)),
-            (ApplyErrorKind::Fenced, self.fenced_total.load(Relaxed)),
-        ]
+    fn record_applied(&self, payload_bytes: u64) {
+        self.bytes_applied_total
+            .fetch_add(payload_bytes, Ordering::Relaxed);
+        self.records_applied_total.fetch_add(1, Ordering::Relaxed);
     }
-
+    pub fn record(&self, kind: ApplyErrorKind) {
+        self.counter(kind).fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn snapshot(&self) -> [(ApplyErrorKind, u64); 6] {
+        use ApplyErrorKind::*;
+        [Gap, Divergence, Apply, Decode, Miss, Fenced]
+            .map(|k| (k, self.counter(k).load(Ordering::Relaxed)))
+    }
     pub fn snapshot_throughput(&self) -> (u64, u64) {
-        use std::sync::atomic::Ordering::Relaxed;
         (
-            self.bytes_applied_total.load(Relaxed),
-            self.records_applied_total.load(Relaxed),
+            self.bytes_applied_total.load(Ordering::Relaxed),
+            self.records_applied_total.load(Ordering::Relaxed),
         )
     }
 }
@@ -573,8 +587,7 @@ impl LogicalApplyError {
             Self::Gap { .. } => ApplyErrorKind::Gap,
             Self::Divergence { .. } => ApplyErrorKind::Divergence,
             Self::Apply { .. } => ApplyErrorKind::Apply,
-            Self::StaleTermFenced { .. } => ApplyErrorKind::Fenced,
-            Self::RangeFenced { .. } => ApplyErrorKind::Fenced,
+            Self::StaleTermFenced { .. } | Self::RangeFenced { .. } => ApplyErrorKind::Fenced,
         }
     }
 }
@@ -615,45 +628,25 @@ pub enum LogicalApplyError {
     },
 }
 
-impl std::fmt::Display for LogicalApplyError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for LogicalApplyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Gap { last, next } => write!(f, "LSN gap on apply: last={last} next={next}"),
-            Self::StaleTermFenced {
-                record_term,
-                current_term,
-                lsn,
-            } => write!(
+            Self::StaleTermFenced { record_term, current_term, lsn } => write!(
                 f,
                 "stale-term record fenced at lsn={lsn}: record term {record_term} is behind current term {current_term}"
             ),
-            Self::RangeFenced {
-                range_id,
-                lsn,
-                reason,
-            } => match reason {
-                RangeAdmitError::StaleTerm {
-                    record_term,
-                    accepted_term,
-                } => write!(
+            Self::RangeFenced { range_id, lsn, reason } => match reason {
+                RangeAdmitError::StaleTerm { record_term, accepted_term } => write!(
                     f,
                     "range-stale record fenced at lsn={lsn} for range {range_id}: record term {record_term} is behind accepted term {accepted_term}"
                 ),
-                RangeAdmitError::StaleOwnershipEpoch {
-                    record_epoch,
-                    accepted_epoch,
-                } => write!(
+                RangeAdmitError::StaleOwnershipEpoch { record_epoch, accepted_epoch } => write!(
                     f,
                     "range-stale record fenced at lsn={lsn} for range {range_id}: ownership epoch {record_epoch} is behind accepted epoch {accepted_epoch}"
                 ),
             },
-            Self::Divergence {
-                expected_term,
-                got_term,
-                lsn,
-                expected,
-                got,
-            } => write!(
+            Self::Divergence { expected_term, got_term, lsn, expected, got } => write!(
                 f,
                 "LSN divergence on apply at term/lsn=({got_term},{lsn}): expected term {expected_term} payload hash {expected}, got {got}"
             ),
@@ -687,20 +680,14 @@ impl BookmarkWaitError {
     }
 }
 
-impl std::fmt::Display for BookmarkWaitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for BookmarkWaitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Timeout {
-                target_lsn,
-                applied_lsn,
-            } => write!(
+            Self::Timeout { target_lsn, applied_lsn } => write!(
                 f,
                 "timed out waiting for causal bookmark lsn {target_lsn}; applied={applied_lsn}"
             ),
-            Self::TermMismatch {
-                target_term,
-                applied_term,
-            } => write!(
+            Self::TermMismatch { target_term, applied_term } => write!(
                 f,
                 "causal bookmark term mismatch: target={target_term} applied={applied_term}"
             ),
@@ -714,238 +701,6 @@ impl std::fmt::Display for BookmarkWaitError {
 
 impl std::error::Error for BookmarkWaitError {}
 
-pub struct LogicalChangeApplier {
-    last_applied_term: AtomicU64,
-    term_fence: TermFence<crate::replication::fence::SharedTermStore>,
-    last_applied_lsn: AtomicU64,
-    received_frontier_lsn: AtomicU64,
-    last_payload_hash: Mutex<Option<[u8; 32]>>,
-    apply_wait: (Mutex<()>, Condvar),
-    apply_lock: Mutex<()>,
-    metrics: std::sync::Arc<ReplicaApplyMetrics>,
-}
-
-impl LogicalChangeApplier {
-    pub fn new(starting_lsn: u64) -> Self {
-        Self::with_metrics(
-            starting_lsn,
-            std::sync::Arc::new(ReplicaApplyMetrics::default()),
-        )
-    }
-
-    pub fn with_metrics(starting_lsn: u64, metrics: std::sync::Arc<ReplicaApplyMetrics>) -> Self {
-        Self::with_watermark(
-            starting_lsn,
-            crate::replication::DEFAULT_REPLICATION_TERM,
-            metrics,
-        )
-    }
-
-    pub(crate) fn with_watermark(
-        starting_lsn: u64,
-        starting_term: u64,
-        metrics: std::sync::Arc<ReplicaApplyMetrics>,
-    ) -> Self {
-        Self::with_watermark_and_term_store(
-            starting_lsn,
-            starting_term,
-            crate::replication::fence::SharedTermStore::memory(starting_term),
-            metrics,
-        )
-    }
-
-    pub(crate) fn with_watermark_and_term_store(
-        starting_lsn: u64,
-        starting_term: u64,
-        term_store: crate::replication::fence::SharedTermStore,
-        metrics: std::sync::Arc<ReplicaApplyMetrics>,
-    ) -> Self {
-        let effective_term = starting_term.max(term_store.cached_term());
-        Self {
-            last_applied_term: AtomicU64::new(effective_term),
-            term_fence: TermFence::new(term_store),
-            last_applied_lsn: AtomicU64::new(starting_lsn),
-            received_frontier_lsn: AtomicU64::new(starting_lsn),
-            last_payload_hash: Mutex::new(None),
-            apply_wait: (Mutex::new(()), Condvar::new()),
-            apply_lock: Mutex::new(()),
-            metrics,
-        }
-    }
-
-    pub fn metrics(&self) -> &std::sync::Arc<ReplicaApplyMetrics> {
-        &self.metrics
-    }
-
-    pub fn last_applied_lsn(&self) -> u64 {
-        self.last_applied_lsn.load(Ordering::Acquire)
-    }
-
-    pub fn received_frontier_lsn(&self) -> u64 {
-        self.received_frontier_lsn.load(Ordering::Acquire)
-    }
-
-    pub fn last_applied_term(&self) -> u64 {
-        self.last_applied_term.load(Ordering::Acquire)
-    }
-
-    pub fn set_snapshot_watermark(&self, term: u64, lsn: u64) {
-        self.last_applied_term.store(term, Ordering::Release);
-        self.last_applied_lsn.store(lsn, Ordering::Release);
-        self.received_frontier_lsn.store(lsn, Ordering::Release);
-        let _guard = self.apply_wait.0.lock().expect("apply wait mutex");
-        self.apply_wait.1.notify_all();
-    }
-
-    pub fn wait_for_bookmark(
-        &self,
-        bookmark: &crate::replication::CausalBookmark,
-        timeout: std::time::Duration,
-    ) -> Result<(), BookmarkWaitError> {
-        let deadline = std::time::Instant::now() + timeout;
-        let target_lsn = bookmark.commit_lsn();
-        let target_term = bookmark.term();
-
-        let mut guard = self.apply_wait.0.lock().expect("apply wait mutex");
-        loop {
-            let applied_lsn = self.last_applied_lsn();
-            let applied_term = self.last_applied_term();
-            if applied_lsn >= target_lsn {
-                if applied_term == target_term {
-                    return Ok(());
-                }
-                return Err(BookmarkWaitError::TermMismatch {
-                    target_term,
-                    applied_term,
-                });
-            }
-
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return Err(BookmarkWaitError::Timeout {
-                    target_lsn,
-                    applied_lsn,
-                });
-            }
-            let remaining = deadline.saturating_duration_since(now);
-            let (next_guard, wait_result) = self
-                .apply_wait
-                .1
-                .wait_timeout(guard, remaining)
-                .expect("apply wait condvar");
-            guard = next_guard;
-            if wait_result.timed_out() {
-                return Err(BookmarkWaitError::Timeout {
-                    target_lsn,
-                    applied_lsn: self.last_applied_lsn(),
-                });
-            }
-        }
-    }
-
-    pub fn apply(
-        &self,
-        db: &RedDB,
-        record: &ChangeRecord,
-        mode: ApplyMode,
-    ) -> Result<ApplyOutcome, LogicalApplyError> {
-        self.apply_fenced(db, record, mode, None)
-    }
-
-    pub fn apply_fenced(
-        &self,
-        db: &RedDB,
-        record: &ChangeRecord,
-        mode: ApplyMode,
-        range_fence: Option<&RangeAuthority>,
-    ) -> Result<ApplyOutcome, LogicalApplyError> {
-        self.apply_fenced_with_progress(db, record, mode, range_fence, None)
-    }
-
-    pub(crate) fn apply_fenced_with_progress(
-        &self,
-        db: &RedDB,
-        record: &ChangeRecord,
-        mode: ApplyMode,
-        range_fence: Option<&RangeAuthority>,
-        publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
-    ) -> Result<ApplyOutcome, LogicalApplyError> {
-        let _apply = self.apply_lock.lock().expect("apply mutex");
-        let last = self.last_applied_lsn.load(Ordering::Acquire);
-        let last_term = self.last_applied_term.load(Ordering::Acquire);
-        if let Some(fence) = range_fence {
-            if let Err(reason) = fence.admit(record) {
-                self.metrics.record(ApplyErrorKind::Fenced);
-                return Err(LogicalApplyError::RangeFenced {
-                    range_id: fence.range_id,
-                    lsn: record.lsn,
-                    reason,
-                });
-            }
-        }
-        if let FenceVerdict::Fenced(rejection) = self
-            .term_fence
-            .admit_record(record.term)
-            .expect("in-memory term store")
-        {
-            self.metrics.record(ApplyErrorKind::Fenced);
-            return Err(LogicalApplyError::StaleTermFenced {
-                record_term: rejection.incoming_term,
-                current_term: rejection.current_term,
-                lsn: record.lsn,
-            });
-        }
-
-        let payload_hash = record_payload_hash(record);
-        self.received_frontier_lsn
-            .fetch_max(record.lsn, Ordering::AcqRel);
-
-        if last == 0 && record.lsn > 0 {
-            self.do_apply(db, record, mode, publish_progress)?;
-            self.publish_applied(record, payload_hash);
-            return Ok(ApplyOutcome::Applied);
-        }
-
-        if record.lsn == last {
-            let prior = *self.last_payload_hash.lock().expect("payload hash mutex");
-            return match prior {
-                Some(p) if p == payload_hash => Ok(ApplyOutcome::Idempotent),
-                Some(p) => Err(LogicalApplyError::Divergence {
-                    expected_term: last_term,
-                    got_term: record.term,
-                    lsn: record.lsn,
-                    expected: hex_digest(&p),
-                    got: hex_digest(&payload_hash),
-                }),
-                None => Ok(ApplyOutcome::Idempotent),
-            };
-        }
-        if record.lsn < last {
-            return Ok(ApplyOutcome::Skipped);
-        }
-        if record.lsn > last + 1 {
-            return Err(LogicalApplyError::Gap {
-                last,
-                next: record.lsn,
-            });
-        }
-
-        self.do_apply(db, record, mode, publish_progress)?;
-        self.publish_applied(record, payload_hash);
-        Ok(ApplyOutcome::Applied)
-    }
-
-    pub fn apply_fenced_batch(
-        &self,
-        db: &RedDB,
-        records: &[ChangeRecord],
-        mode: ApplyMode,
-        range_fence: Option<&RangeAuthority>,
-    ) -> Result<usize, LogicalApplyError> {
-        self.apply_batch(db, records, mode, range_fence, false)
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PendingRangeAppliedPublish {
     term: u64,
@@ -953,608 +708,532 @@ pub(crate) struct PendingRangeAppliedPublish {
     payload_hash: [u8; 32],
 }
 
+pub struct LogicalChangeApplier {
+    last_applied_term: AtomicU64,
+    term_fence: TermFence<SharedTermStore>,
+    last_applied_lsn: AtomicU64,
+    received_frontier_lsn: AtomicU64,
+    last_payload_hash: Mutex<Option<[u8; 32]>>,
+    apply_wait: (Mutex<()>, Condvar),
+    apply_lock: Mutex<()>,
+    metrics: Arc<ReplicaApplyMetrics>,
+}
+
 impl LogicalChangeApplier {
+    pub fn new(lsn: u64) -> Self {
+        Self::with_metrics(lsn, Arc::new(ReplicaApplyMetrics::default()))
+    }
+    pub fn with_metrics(lsn: u64, metrics: Arc<ReplicaApplyMetrics>) -> Self {
+        Self::with_watermark(lsn, crate::replication::DEFAULT_REPLICATION_TERM, metrics)
+    }
+    pub(crate) fn with_watermark(lsn: u64, term: u64, metrics: Arc<ReplicaApplyMetrics>) -> Self {
+        Self::with_watermark_and_term_store(lsn, term, SharedTermStore::memory(term), metrics)
+    }
+    pub(crate) fn with_watermark_and_term_store(
+        lsn: u64,
+        term: u64,
+        term_store: SharedTermStore,
+        metrics: Arc<ReplicaApplyMetrics>,
+    ) -> Self {
+        Self {
+            last_applied_term: AtomicU64::new(term.max(term_store.cached_term())),
+            term_fence: TermFence::new(term_store),
+            last_applied_lsn: AtomicU64::new(lsn),
+            received_frontier_lsn: AtomicU64::new(lsn),
+            last_payload_hash: Mutex::new(None),
+            apply_wait: (Mutex::new(()), Condvar::new()),
+            apply_lock: Mutex::new(()),
+            metrics,
+        }
+    }
+    pub fn metrics(&self) -> &Arc<ReplicaApplyMetrics> {
+        &self.metrics
+    }
+    pub fn last_applied_lsn(&self) -> u64 {
+        self.last_applied_lsn.load(Ordering::Acquire)
+    }
+    pub fn received_frontier_lsn(&self) -> u64 {
+        self.received_frontier_lsn.load(Ordering::Acquire)
+    }
+    pub fn last_applied_term(&self) -> u64 {
+        self.last_applied_term.load(Ordering::Acquire)
+    }
+    pub fn set_snapshot_watermark(&self, term: u64, lsn: u64) {
+        self.last_applied_term.store(term, Ordering::Release);
+        self.last_applied_lsn.store(lsn, Ordering::Release);
+        self.received_frontier_lsn.store(lsn, Ordering::Release);
+        let _guard = self.apply_wait.0.lock().expect("apply wait mutex");
+        self.apply_wait.1.notify_all();
+    }
+    pub fn wait_for_bookmark(
+        &self,
+        bookmark: &crate::replication::CausalBookmark,
+        timeout: Duration,
+    ) -> Result<(), BookmarkWaitError> {
+        let deadline = Instant::now() + timeout;
+        let (target_lsn, target_term) = (bookmark.commit_lsn(), bookmark.term());
+        let (mu, cv) = &self.apply_wait;
+        let mut g = mu.lock().expect("apply wait mutex");
+        loop {
+            let (applied_lsn, applied_term) = (self.last_applied_lsn(), self.last_applied_term());
+            if applied_lsn >= target_lsn {
+                if applied_term != target_term {
+                    return Err(BookmarkWaitError::TermMismatch {
+                        target_term,
+                        applied_term,
+                    });
+                }
+                return Ok(());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(BookmarkWaitError::Timeout {
+                    target_lsn,
+                    applied_lsn,
+                });
+            }
+            let (next, res) = cv
+                .wait_timeout(g, deadline.saturating_duration_since(now))
+                .expect("apply wait condvar");
+            g = next;
+            if res.timed_out() {
+                return Err(BookmarkWaitError::Timeout {
+                    target_lsn,
+                    applied_lsn: self.last_applied_lsn(),
+                });
+            }
+        }
+    }
+    fn admit_fences(
+        &self,
+        rec: &ChangeRecord,
+        fence: Option<&RangeAuthority>,
+    ) -> Result<(), LogicalApplyError> {
+        if let Some(f) = fence {
+            if let Err(reason) = f.admit(rec) {
+                self.metrics.record(ApplyErrorKind::Fenced);
+                return Err(LogicalApplyError::RangeFenced {
+                    range_id: f.range_id,
+                    lsn: rec.lsn,
+                    reason,
+                });
+            }
+        }
+        if let FenceVerdict::Fenced(r) = self
+            .term_fence
+            .admit_record(rec.term)
+            .expect("in-memory term store")
+        {
+            self.metrics.record(ApplyErrorKind::Fenced);
+            return Err(LogicalApplyError::StaleTermFenced {
+                record_term: r.incoming_term,
+                current_term: r.current_term,
+                lsn: rec.lsn,
+            });
+        }
+        Ok(())
+    }
+    pub fn apply(
+        &self,
+        db: &RedDB,
+        r: &ChangeRecord,
+        m: ApplyMode,
+    ) -> Result<ApplyOutcome, LogicalApplyError> {
+        self.apply_fenced_with_progress(db, r, m, None, None)
+    }
+    pub fn apply_fenced(
+        &self,
+        db: &RedDB,
+        r: &ChangeRecord,
+        m: ApplyMode,
+        f: Option<&RangeAuthority>,
+    ) -> Result<ApplyOutcome, LogicalApplyError> {
+        self.apply_fenced_with_progress(db, r, m, f, None)
+    }
+    pub(crate) fn apply_fenced_with_progress(
+        &self,
+        db: &RedDB,
+        rec: &ChangeRecord,
+        mode: ApplyMode,
+        fence: Option<&RangeAuthority>,
+        progress: Option<&mut ReplicaProgressPublisher<'_>>,
+    ) -> Result<ApplyOutcome, LogicalApplyError> {
+        let _apply = self.apply_lock.lock().expect("apply mutex");
+        let (last, last_term) = (self.last_applied_lsn(), self.last_applied_term());
+        self.admit_fences(rec, fence)?;
+        self.received_frontier_lsn
+            .fetch_max(rec.lsn, Ordering::AcqRel);
+        let outcome = classify_lsn(last, last_term, rec, || {
+            *self.last_payload_hash.lock().expect("payload hash mutex")
+        })?;
+        if outcome == ApplyOutcome::Applied {
+            let hash = record_payload_hash(rec);
+            self.do_apply(db, rec, mode, progress)?;
+            self.publish_applied(rec, hash);
+        }
+        Ok(outcome)
+    }
+    pub fn apply_fenced_batch(
+        &self,
+        db: &RedDB,
+        rs: &[ChangeRecord],
+        m: ApplyMode,
+        f: Option<&RangeAuthority>,
+    ) -> Result<usize, LogicalApplyError> {
+        self.apply_batch_sync(db, rs, m, f, false, None)
+    }
     pub(crate) fn apply_range_batch(
         &self,
         db: &RedDB,
-        records: &[ChangeRecord],
+        rs: &[ChangeRecord],
         range: &RangeAuthority,
     ) -> Result<usize, LogicalApplyError> {
-        let (applied, pending) = self.apply_batch_inner(
-            db,
-            records,
-            ApplyMode::Replica,
-            Some(range),
-            true,
-            None,
-            false,
-        )?;
-        debug_assert!(pending.is_none());
-        Ok(applied)
+        self.apply_batch_sync(db, rs, ApplyMode::Replica, Some(range), true, None)
     }
-
     pub(crate) fn apply_range_batch_staged(
         &self,
         db: &RedDB,
-        records: &[ChangeRecord],
+        rs: &[ChangeRecord],
         range: &RangeAuthority,
     ) -> Result<(usize, Option<PendingRangeAppliedPublish>), LogicalApplyError> {
-        self.apply_batch_inner(
-            db,
-            records,
-            ApplyMode::Replica,
-            Some(range),
-            true,
-            None,
-            true,
-        )
+        self.apply_batch_inner(db, rs, ApplyMode::Replica, Some(range), true, None, true)
     }
-
-    pub(crate) fn commit_pending_applied(&self, pending: PendingRangeAppliedPublish) {
+    pub(crate) fn commit_pending_applied(&self, p: PendingRangeAppliedPublish) {
         let _wait = self.apply_wait.0.lock().expect("apply wait mutex");
-        self.last_applied_term
-            .store(pending.term, Ordering::Release);
-        self.last_applied_lsn.store(pending.lsn, Ordering::Release);
-        *self.last_payload_hash.lock().expect("payload hash mutex") = Some(pending.payload_hash);
+        self.last_applied_term.store(p.term, Ordering::Release);
+        self.last_applied_lsn.store(p.lsn, Ordering::Release);
+        *self.last_payload_hash.lock().expect("payload hash mutex") = Some(p.payload_hash);
         self.apply_wait.1.notify_all();
     }
-
     pub(crate) fn apply_replica_batch(
         &self,
         db: &RedDB,
-        records: &[ChangeRecord],
-        range_fence: Option<&RangeAuthority>,
+        rs: &[ChangeRecord],
+        f: Option<&RangeAuthority>,
     ) -> Result<usize, LogicalApplyError> {
-        self.apply_batch(db, records, ApplyMode::Replica, range_fence, false)
+        self.apply_batch_sync(db, rs, ApplyMode::Replica, f, false, None)
     }
-
     pub(crate) fn apply_replica_batch_with_progress(
         &self,
         db: &RedDB,
-        records: &[ChangeRecord],
-        range_fence: Option<&RangeAuthority>,
-        publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
+        rs: &[ChangeRecord],
+        f: Option<&RangeAuthority>,
+        p: Option<&mut ReplicaProgressPublisher<'_>>,
     ) -> Result<usize, LogicalApplyError> {
-        let (applied, pending) = self.apply_batch_inner(
-            db,
-            records,
-            ApplyMode::Replica,
-            range_fence,
-            false,
-            publish_progress,
-            false,
-        )?;
-        debug_assert!(pending.is_none());
-        Ok(applied)
+        self.apply_batch_sync(db, rs, ApplyMode::Replica, f, false, p)
     }
-
-    fn apply_batch(
+    fn apply_batch_sync(
         &self,
         db: &RedDB,
-        records: &[ChangeRecord],
-        mode: ApplyMode,
-        range_fence: Option<&RangeAuthority>,
-        position: bool,
+        rs: &[ChangeRecord],
+        m: ApplyMode,
+        f: Option<&RangeAuthority>,
+        pos: bool,
+        p: Option<&mut ReplicaProgressPublisher<'_>>,
     ) -> Result<usize, LogicalApplyError> {
-        let (applied, pending) =
-            self.apply_batch_inner(db, records, mode, range_fence, position, None, false)?;
+        let (n, pending) = self.apply_batch_inner(db, rs, m, f, pos, p, false)?;
         debug_assert!(pending.is_none());
-        Ok(applied)
+        Ok(n)
     }
-
     #[allow(clippy::too_many_arguments)]
     fn apply_batch_inner(
         &self,
         db: &RedDB,
-        records: &[ChangeRecord],
+        recs: &[ChangeRecord],
         mode: ApplyMode,
-        range_fence: Option<&RangeAuthority>,
-        position: bool,
-        publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
-        defer_publish: bool,
+        fence: Option<&RangeAuthority>,
+        pos_on: bool,
+        prog: Option<&mut ReplicaProgressPublisher<'_>>,
+        defer: bool,
     ) -> Result<(usize, Option<PendingRangeAppliedPublish>), LogicalApplyError> {
-        let Some(tail) = records.last() else {
+        use ChangeOperation as Op;
+        let Some(tail) = recs.last() else {
             return Ok((0, None));
         };
-        let position = range_fence.filter(|_| position).map(|range| range.range_id);
-        let has_barrier_hook = {
-            #[cfg(test)]
-            {
-                self.metrics
-                    .transaction_member_barrier
-                    .lock()
-                    .expect("test barrier mutex")
-                    .is_some()
-            }
-            #[cfg(not(test))]
-            {
-                false
-            }
+        let pos = fence.filter(|_| pos_on).map(|r| r.range_id);
+        #[cfg(test)]
+        let has_barrier = {
+            let b = self
+                .metrics
+                .transaction_member_barrier
+                .lock()
+                .expect("test barrier mutex");
+            b.is_some()
         };
-        let has_catalog_envelope = records.iter().any(|rec| {
-            if rec.operation.is_catalog_create() {
-                return true;
-            }
-            if rec.operation == ChangeOperation::Transaction {
-                if rec.metadata.is_some() {
-                    return true;
-                }
-                return match rec.refresh_records.as_ref() {
-                    Some(encoded) if encoded.len() == 1 => ChangeRecord::decode(&encoded[0])
-                        .is_ok_and(|member| member.operation.is_catalog_create()),
-                    _ => false,
-                };
-            }
-            false
+        #[cfg(not(test))]
+        let has_barrier = false;
+        let has_cat = recs.iter().any(|r| {
+            r.operation.is_catalog_create()
+                || (r.operation == Op::Transaction
+                    && (r.metadata.is_some()
+                        || matches!(r.refresh_records.as_deref(), Some([s]) if ChangeRecord::decode(s).is_ok_and(|m| m.operation.is_catalog_create()))))
         });
-        if has_barrier_hook
-            || has_catalog_envelope
-            || (records.len() == 1 && position.is_none() && publish_progress.is_none())
-        {
-            if let Some(range_id) = position {
-                let tail_collection = range_cursor_collection_for_record(tail, None);
-                db.store()
-                    .stage_range_cursor(tail_collection, range_id, None)
-                    .map_err(|error| LogicalApplyError::Apply {
-                        lsn: tail.lsn,
-                        source: RedDBError::Internal(error.to_string()),
-                    })?;
+        if has_barrier || has_cat || (recs.len() == 1 && pos.is_none() && prog.is_none()) {
+            if let Some(rid) = pos {
+                let cc = range_cursor_collection_for_record(tail, None);
+                let st = db.store();
+                st.stage_range_cursor(cc, rid, None)
+                    .map_err(|e| apply_err(tail.lsn, err_int(e)))?;
             }
             let mut applied = 0usize;
-            for rec in records {
-                if matches!(
-                    self.apply_fenced(db, rec, mode, range_fence)?,
-                    ApplyOutcome::Applied
-                ) {
-                    applied += 1;
-                }
+            for r in recs {
+                let out = self.apply_fenced(db, r, mode, fence)?;
+                applied += usize::from(out == ApplyOutcome::Applied);
             }
             return Ok((applied, None));
         }
-
         let _apply = self.apply_lock.lock().expect("apply mutex");
-        let initial_last = self.last_applied_lsn.load(Ordering::Acquire);
-        let last_term = self.last_applied_term.load(Ordering::Acquire);
-        let initial_hash = *self.last_payload_hash.lock().expect("payload hash mutex");
-        let mut expected_last = initial_last;
-        let mut expected_hash = initial_hash;
-        let mut expected_record: Option<&ChangeRecord> = None;
-        let mut to_apply: Vec<&ChangeRecord> = Vec::with_capacity(records.len());
-
-        for record in records {
-            if let Some(fence) = range_fence {
-                if let Err(reason) = fence.admit(record) {
-                    self.metrics.record(ApplyErrorKind::Fenced);
-                    return Err(LogicalApplyError::RangeFenced {
-                        range_id: fence.range_id,
-                        lsn: record.lsn,
-                        reason,
-                    });
-                }
-            }
-            if let FenceVerdict::Fenced(rejection) = self
-                .term_fence
-                .admit_record(record.term)
-                .expect("in-memory term store")
-            {
-                self.metrics.record(ApplyErrorKind::Fenced);
-                return Err(LogicalApplyError::StaleTermFenced {
-                    record_term: rejection.incoming_term,
-                    current_term: rejection.current_term,
-                    lsn: record.lsn,
-                });
-            }
-
+        let last_term = self.last_applied_term();
+        let mut exp_last = self.last_applied_lsn();
+        let mut exp_hash = *self.last_payload_hash.lock().expect("payload hash mutex");
+        let mut exp_rec: Option<&ChangeRecord> = None;
+        let mut to_apply = Vec::with_capacity(recs.len());
+        for r in recs {
+            self.admit_fences(r, fence)?;
             self.received_frontier_lsn
-                .fetch_max(record.lsn, Ordering::AcqRel);
-
-            if expected_last == 0 && record.lsn > 0 {
-                expected_last = record.lsn;
-                expected_hash = None;
-                expected_record = Some(record);
-                to_apply.push(record);
-                continue;
-            }
-            if record.lsn == expected_last {
-                let payload_hash = record_payload_hash(record);
-                let prior = expected_hash.or_else(|| expected_record.map(record_payload_hash));
-                if let Some(prior) = prior {
-                    expected_hash = Some(prior);
-                    if prior != payload_hash {
-                        return Err(LogicalApplyError::Divergence {
-                            expected_term: last_term,
-                            got_term: record.term,
-                            lsn: record.lsn,
-                            expected: hex_digest(&prior),
-                            got: hex_digest(&payload_hash),
-                        });
-                    }
+                .fetch_max(r.lsn, Ordering::AcqRel);
+            let out = classify_lsn(exp_last, last_term, r, || {
+                let p = exp_hash.or_else(|| exp_rec.map(record_payload_hash));
+                if p.is_some() {
+                    exp_hash = p;
                 }
-                continue;
+                p
+            })?;
+            if out == ApplyOutcome::Applied {
+                (exp_last, exp_hash, exp_rec) = (r.lsn, None, Some(r));
+                to_apply.push(r);
             }
-            if record.lsn < expected_last {
-                continue;
-            }
-            if record.lsn > expected_last + 1 {
-                return Err(LogicalApplyError::Gap {
-                    last: expected_last,
-                    next: record.lsn,
-                });
-            }
-            expected_last = record.lsn;
-            expected_hash = None;
-            expected_record = Some(record);
-            to_apply.push(record);
         }
-
         if to_apply.is_empty() {
             return Ok((0, None));
         }
-
-        let store = db.store();
+        let st = db.store();
         let last_rec = *to_apply.last().expect("non-empty batch");
-        let last_hash = expected_hash.unwrap_or_else(|| record_payload_hash(last_rec));
-        let mut decoded_txs: Vec<Option<Vec<ChangeRecord>>> = Vec::with_capacity(to_apply.len());
-        let mut all_members_plain = true;
-        let mut has_op_dedup = false;
-        for rec in &to_apply {
-            if rec.operation.is_catalog_create() {
-                all_members_plain = false;
-                decoded_txs.push(None);
-            } else if rec.collection == OP_DEDUP_SYSTEM_COLLECTION {
-                decode_and_verify_op_dedup_record(rec, range_fence).map_err(|source| {
-                    LogicalApplyError::Apply {
-                        lsn: rec.lsn,
-                        source,
-                    }
-                })?;
-                has_op_dedup = true;
-                decoded_txs.push(None);
-            } else if rec.operation == ChangeOperation::Transaction {
-                match Self::decode_plain_dml_transaction_members(&store, rec, range_fence) {
-                    Ok(Some(members)) => {
-                        has_op_dedup |= members
+        let last_lsn = last_rec.lsn;
+        let ae = |s| apply_err(last_lsn, s);
+        let aei = |e: crate::storage::StoreError| apply_err(last_lsn, err_int(e));
+        let last_hash = exp_hash.unwrap_or_else(|| record_payload_hash(last_rec));
+        let mut decoded_txs = Vec::with_capacity(to_apply.len());
+        let (mut all_plain, mut has_dedup) = (true, false);
+        for r in &to_apply {
+            let tx = if r.operation.is_catalog_create() {
+                all_plain = false;
+                None
+            } else if r.collection == OP_DEDUP_SYSTEM_COLLECTION {
+                decode_and_verify_op_dedup_record(r, fence).map_err(|s| apply_err(r.lsn, s))?;
+                has_dedup = true;
+                None
+            } else if r.operation == Op::Transaction {
+                let dec = Self::decode_transaction_members(&st, r, fence);
+                match dec.map_err(|s| apply_err(r.lsn, s))? {
+                    DecodedTransaction::Dml(ms) => {
+                        has_dedup |= ms
                             .iter()
-                            .any(|member| member.collection == OP_DEDUP_SYSTEM_COLLECTION);
-                        decoded_txs.push(Some(members));
+                            .any(|m| m.collection == OP_DEDUP_SYSTEM_COLLECTION);
+                        Some(ms)
                     }
-                    Ok(None) => {
-                        all_members_plain = false;
-                        decoded_txs.push(None);
-                    }
-                    Err(source) => {
-                        return Err(LogicalApplyError::Apply {
-                            lsn: rec.lsn,
-                            source,
-                        });
+                    DecodedTransaction::Catalog(_) => {
+                        all_plain = false;
+                        None
                     }
                 }
             } else {
-                decoded_txs.push(None);
+                None
+            };
+            decoded_txs.push(tx);
+        }
+        if !all_plain {
+            return Err(ae(err_int("a batch of rows contains a catalog change")));
+        }
+        let rt = db.runtime.get().and_then(WeakRuntime::upgrade);
+        let idx = rt.as_ref().map(RedDBRuntime::index_store_ref);
+        let _pub = idx.map(|i| i.begin_unscoped_indexed_mutation());
+        let mut raw_colls = Vec::with_capacity(to_apply.len());
+        let (mut has_tx, mut has_ins) = (false, false);
+        for (r, txs) in to_apply.iter().zip(&decoded_txs) {
+            if let Some(ms) = txs {
+                has_tx = true;
+                raw_colls.extend(ms.iter().map(|m| m.collection.as_str()));
+            } else {
+                has_ins |= matches!(r.operation, Op::Insert | Op::Update);
+                raw_colls.push(r.collection.as_str());
             }
         }
-        if all_members_plain {
-            let runtime = db
-                .runtime
-                .get()
-                .and_then(crate::runtime::WeakRuntime::upgrade);
-            let indexes = runtime.as_ref().map(|rt| rt.index_store_ref());
-            let _publication = indexes.map(|idx| idx.begin_unscoped_indexed_mutation());
-            let mut collections: Vec<&str> = Vec::with_capacity(to_apply.len());
-            let mut has_transaction = false;
-            let mut has_plain_upsert = false;
-            for (rec, tx_members) in to_apply.iter().zip(decoded_txs.iter()) {
-                if let Some(members) = tx_members {
-                    has_transaction = true;
-                    for member in members {
-                        collections.push(member.collection.as_str());
-                    }
-                } else {
-                    has_plain_upsert |= matches!(
-                        rec.operation,
-                        ChangeOperation::Insert | ChangeOperation::Update
-                    );
-                    collections.push(rec.collection.as_str());
-                }
-            }
-            collections.sort_unstable();
-            collections.dedup();
-            let topology: Vec<_> = indexes
-                .map(|idx| {
-                    collections
-                        .iter()
-                        .map(|c| idx.collection_topology_lock(c))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let _topology: Vec<_> = topology.iter().map(|lock| lock.read()).collect();
-            let _storage_publication = store.vault_publication_lock.lock();
-            let indexed_collections: Vec<(&str, bool)> = collections
-                .iter()
-                .map(|&c| {
-                    (
-                        c,
-                        indexes.is_some_and(|idx| idx.has_any_index_for_collection(c)),
+        let colls = unique_colls(raw_colls.into_iter());
+        let mut topo = Vec::new();
+        if let Some(i) = idx {
+            topo.extend(colls.iter().map(|c| i.collection_topology_lock(c)));
+        }
+        let _topo: Vec<_> = topo.iter().map(|l| l.read()).collect();
+        let _sp = st.vault_publication_lock.lock();
+        let indexed: Vec<_> = colls
+            .iter()
+            .map(|&c| (c, idx.is_some_and(|i| i.has_any_index_for_collection(c))))
+            .collect();
+        let snap = st.snapshot_manager.get();
+        let mut tx_xids = Vec::new();
+        let mut undo = ReplayUndo {
+            track_insertions: has_ins && (has_tx || has_dedup || prog.is_some()),
+            ..Default::default()
+        };
+        let last_tx = decoded_txs.last().and_then(|m| m.as_deref());
+        let ccoll = range_cursor_collection_for_record(last_rec, last_tx);
+        let mut prior_cursor = None;
+        let cap = StoreWalCaptureGuard::begin(None);
+        invalidate_tables(rt.as_ref(), &colls);
+        let apply_res = (|| -> Result<(), LogicalApplyError> {
+            if let (Some(_), Some(rt), [(_, has_indexes)]) =
+                (prog.as_ref(), rt.as_ref(), indexed.as_slice())
+            {
+                if self
+                    .try_apply_replica_inserts(
+                        db,
+                        rt,
+                        &to_apply,
+                        *has_indexes,
+                        &mut undo,
+                        &mut tx_xids,
                     )
-                })
-                .collect();
-            let snapshot_manager = store.snapshot_manager.get();
-            let mut tx_xids: Vec<u64> = Vec::new();
-            let mut undo = ReplayUndo {
-                track_insertions: has_plain_upsert
-                    && (has_transaction || has_op_dedup || publish_progress.is_some()),
-                ..Default::default()
-            };
-            let cursor_collection = range_cursor_collection_for_record(
-                last_rec,
-                decoded_txs.last().and_then(|members| members.as_deref()),
-            );
-            let mut prior_cursor = None;
-            let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-            if let Some(rt) = &runtime {
-                for &coll in &collections {
-                    rt.invalidate_result_cache_for_table(coll);
-                }
-            }
-            let apply_res = (|| -> Result<(), LogicalApplyError> {
-                if let (Some(_), Some(rt), [(_, has_indexes)]) = (
-                    publish_progress.as_ref(),
-                    runtime.as_ref(),
-                    indexed_collections.as_slice(),
-                ) {
-                    if self
-                        .try_apply_replica_inserts(
-                            db,
-                            rt,
-                            &to_apply,
-                            *has_indexes,
-                            &mut undo,
-                            &mut tx_xids,
-                        )
-                        .map_err(|source| LogicalApplyError::Apply {
-                            lsn: last_rec.lsn,
-                            source,
-                        })?
-                    {
-                        return Ok(());
-                    }
-                }
-                let mut ts_interner = crate::runtime::TimeseriesBatchInterner::default();
-                for (rec, tx_members) in to_apply.iter().zip(decoded_txs.iter()) {
-                    if let Some(members) = tx_members {
-                        let tx_xid = snapshot_manager.map(|manager| manager.begin());
-                        if let Some(xid) = tx_xid {
-                            tx_xids.push(xid);
-                        }
-                        for member in members {
-                            let has_idx = indexed_collections
-                                .binary_search_by_key(&member.collection.as_str(), |(c, _)| *c)
-                                .map(|i| indexed_collections[i].1)
-                                .unwrap_or(false);
-                            Self::apply_member_inner(
-                                db,
-                                member,
-                                &self.metrics,
-                                tx_xid,
-                                None,
-                                Some((runtime.as_ref(), has_idx, &mut ts_interner)),
-                                Some(&mut undo),
-                            )
-                            .map_err(|source| {
-                                LogicalApplyError::Apply {
-                                    lsn: rec.lsn,
-                                    source,
-                                }
-                            })?;
-                        }
-                    } else {
-                        let has_idx = indexed_collections
-                            .binary_search_by_key(&rec.collection.as_str(), |(c, _)| *c)
-                            .map(|i| indexed_collections[i].1)
-                            .unwrap_or(false);
-                        Self::apply_member_inner(
-                            db,
-                            rec,
-                            &self.metrics,
-                            None,
-                            None,
-                            Some((runtime.as_ref(), has_idx, &mut ts_interner)),
-                            Some(&mut undo),
-                        )
-                        .map_err(|source| LogicalApplyError::Apply {
-                            lsn: rec.lsn,
-                            source,
-                        })?;
-                    }
-                }
-                if let Some(range_id) = position {
-                    if !undo.replacements.is_empty() || undo.track_insertions {
-                        let previous = store
-                            .range_cursor_with_committed_lsn(cursor_collection, range_id)
-                            .map_err(|error| LogicalApplyError::Apply {
-                                lsn: last_rec.lsn,
-                                source: error.into(),
-                            })?;
-                        prior_cursor = Some((cursor_collection, range_id, previous));
-                    }
-                    let cursor = last_rec.ownership_epoch.map(|epoch| RangeCursor {
-                        epoch,
-                        term: last_rec.term,
-                        lsn: last_rec.lsn,
-                        tail: Some(range_position_hash(last_rec)),
-                    });
-                    store
-                        .stage_range_cursor(cursor_collection, range_id, cursor)
-                        .map_err(|error| LogicalApplyError::Apply {
-                            lsn: last_rec.lsn,
-                            source: RedDBError::Internal(error.to_string()),
-                        })?;
-                }
-                Ok(())
-            })();
-            let mut wal_actions = capture.finish();
-            let inserted = if undo.track_insertions {
-                wal_actions.take_inserted()
-            } else {
-                Vec::new()
-            };
-            let commit_under_lock = publish_progress.is_some() || !undo.replacements.is_empty();
-            let published = apply_res.and_then(|()| {
-                let result = undo.publish(|| {
-                    if let Some(publish) = publish_progress {
-                        return publish(wal_actions).map(|()| None);
-                    }
-                    if commit_under_lock {
-                        store
-                            .append_deferred_store_wal_actions(wal_actions)
-                            .map(|()| None)
-                    } else {
-                        store.enqueue_deferred_store_wal_actions(wal_actions)
-                    }
-                    .map_err(|error| RedDBError::Internal(error.to_string()))
-                });
-                result.map_err(|source| LogicalApplyError::Apply {
-                    lsn: last_rec.lsn,
-                    source,
-                })
-            });
-            let pending_wal = match published {
-                Ok(pending) => pending,
-                Err(error) => {
-                    if let Some(manager) = snapshot_manager {
-                        for xid in tx_xids {
-                            manager.rollback(xid);
-                        }
-                    }
-                    let restored = undo.restore(db, runtime.as_ref());
-                    let removed = ReplayUndo::remove_insertions(&store, &collections, inserted);
-                    if let Some(rt) = &runtime {
-                        for &coll in &collections {
-                            rt.invalidate_result_cache_for_table(coll);
-                        }
-                    }
-                    if let Some((cursor_collection, range_id, cursor)) = prior_cursor {
-                        let _discard =
-                            crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-                        store
-                            .stage_range_cursor_with_committed_lsn(
-                                cursor_collection,
-                                range_id,
-                                cursor,
-                            )
-                            .map_err(|error| LogicalApplyError::Apply {
-                                lsn: last_rec.lsn,
-                                source: error.into(),
-                            })?;
-                    }
-                    restored
-                        .and(removed)
-                        .map_err(|source| LogicalApplyError::Apply {
-                            lsn: last_rec.lsn,
-                            source,
-                        })?;
-                    return Err(error);
-                }
-            };
-            if let Some(manager) = snapshot_manager {
-                for &xid in &tx_xids {
-                    if commit_under_lock {
-                        manager.commit(xid);
-                    } else {
-                        manager.note_logged(xid);
-                    }
-                }
-            }
-            drop(_storage_publication);
-            drop(_topology);
-            drop(_publication);
-            if let Some((mut pending, fallback_actions)) = pending_wal {
-                if let Err(error) = store.complete_grouped_actions(&mut pending, &fallback_actions)
+                    .map_err(|s| apply_err(last_rec.lsn, s))?
                 {
-                    if let Some(manager) = snapshot_manager {
-                        for xid in tx_xids {
-                            manager.rollback(xid);
+                    return Ok(());
+                }
+            }
+            {
+                let mut ts = TimeseriesBatchInterner::default();
+                let mut apply_one = |m: &ChangeRecord, xid: Option<u64>, lsn: u64| {
+                    let k = m.collection.as_str();
+                    let hi = indexed
+                        .binary_search_by_key(&k, |(c, _)| *c)
+                        .is_ok_and(|i| indexed[i].1);
+                    let ctx = Some((rt.as_ref(), hi, &mut ts));
+                    Self::apply_member_inner(db, m, &self.metrics, xid, None, ctx, Some(&mut undo))
+                        .map_err(|s| apply_err(lsn, s))
+                };
+                for (r, txs) in to_apply.iter().zip(&decoded_txs) {
+                    if let Some(ms) = txs {
+                        let xid = snap.map(|m| m.begin());
+                        tx_xids.extend(xid);
+                        for m in ms {
+                            apply_one(m, xid, r.lsn)?;
                         }
+                    } else {
+                        apply_one(r, None, r.lsn)?;
                     }
-                    return Err(LogicalApplyError::Apply {
-                        lsn: last_rec.lsn,
-                        source: RedDBError::Internal(error.to_string()),
-                    });
                 }
             }
-            #[cfg(test)]
-            if let Some(rt) = runtime.as_ref().filter(|_| !commit_under_lock) {
-                rt.index_store_ref()
-                    .mutation_test_hook("", crate::runtime::MutationTestPhase::LoggedBeforeCommit);
-            }
-            if let Some(manager) = snapshot_manager.filter(|_| !commit_under_lock) {
-                for xid in tx_xids {
-                    manager.commit(xid);
+            if let Some(rid) = pos {
+                if !undo.replacements.is_empty() || undo.track_insertions {
+                    let prev = st
+                        .range_cursor_with_committed_lsn(ccoll, rid)
+                        .map_err(|e| ae(e.into()))?;
+                    prior_cursor = Some((ccoll, rid, prev));
                 }
+                let cur = last_rec.ownership_epoch.map(|epoch| RangeCursor {
+                    epoch,
+                    term: last_rec.term,
+                    lsn: last_lsn,
+                    tail: Some(range_position_hash(last_rec)),
+                });
+                st.stage_range_cursor(ccoll, rid, cur).map_err(aei)?;
             }
-            if let Some(rt) = &runtime {
-                for &coll in &collections {
-                    rt.invalidate_result_cache_for_table(coll);
+            Ok(())
+        })();
+        let mut wal = cap.finish();
+        let inserted = if undo.track_insertions {
+            wal.take_inserted()
+        } else {
+            Vec::new()
+        };
+        let under_lock = prog.is_some() || !undo.replacements.is_empty();
+        let published = apply_res.and_then(|()| {
+            undo.publish(|| {
+                if let Some(pub_fn) = prog {
+                    return pub_fn(wal).map(|()| None);
                 }
+                if under_lock {
+                    st.append_deferred_store_wal_actions(wal).map(|()| None)
+                } else {
+                    st.enqueue_deferred_store_wal_actions(wal)
+                }
+                .map_err(err_int)
+            })
+            .map_err(ae)
+        });
+        let pending_wal = match published {
+            Ok(p) => p,
+            Err(error) => {
+                apply_xids(&st, &tx_xids, SnapshotManager::rollback);
+                let restored = undo.restore(db, rt.as_ref());
+                let removed = ReplayUndo::remove_insertions(&st, &colls, inserted);
+                invalidate_tables(rt.as_ref(), &colls);
+                if let Some((cc, rid, cur)) = prior_cursor {
+                    let _discard = StoreWalCaptureGuard::begin(None);
+                    st.stage_range_cursor_with_committed_lsn(cc, rid, cur)
+                        .map_err(|e| ae(e.into()))?;
+                }
+                restored.and(removed).map_err(ae)?;
+                return Err(error);
             }
-            if defer_publish {
-                return Ok((
-                    to_apply.len(),
-                    Some(PendingRangeAppliedPublish {
-                        term: last_rec.term,
-                        lsn: last_rec.lsn,
-                        payload_hash: last_hash,
-                    }),
-                ));
+        };
+        let on_xid: fn(&SnapshotManager, u64) = if under_lock {
+            SnapshotManager::commit
+        } else {
+            SnapshotManager::note_logged
+        };
+        apply_xids(&st, &tx_xids, on_xid);
+        drop((_sp, _topo, _pub));
+        if let Some((mut p, fb)) = pending_wal {
+            if let Err(e) = st.complete_grouped_actions(&mut p, &fb) {
+                apply_xids(&st, &tx_xids, SnapshotManager::rollback);
+                return Err(aei(e));
             }
-            self.publish_applied(last_rec, last_hash);
-            return Ok((to_apply.len(), None));
         }
-        Err(LogicalApplyError::Apply {
-            lsn: last_rec.lsn,
-            source: RedDBError::Internal("a batch of rows contains a catalog change".into()),
-        })
+        #[cfg(test)]
+        if let Some(rt) = rt.as_ref().filter(|_| !under_lock) {
+            let phase = crate::runtime::MutationTestPhase::LoggedBeforeCommit;
+            rt.index_store_ref().mutation_test_hook("", phase);
+        }
+        if !under_lock {
+            apply_xids(&st, &tx_xids, SnapshotManager::commit);
+        }
+        invalidate_tables(rt.as_ref(), &colls);
+        if defer {
+            let p = PendingRangeAppliedPublish {
+                term: last_rec.term,
+                lsn: last_lsn,
+                payload_hash: last_hash,
+            };
+            return Ok((to_apply.len(), Some(p)));
+        }
+        self.publish_applied(last_rec, last_hash);
+        Ok((to_apply.len(), None))
     }
-
-    fn publish_applied(&self, record: &ChangeRecord, payload_hash: [u8; 32]) {
-        let _wait = self.apply_wait.0.lock().expect("apply wait mutex");
-        self.last_applied_term.store(record.term, Ordering::Release);
-        self.last_applied_lsn.store(record.lsn, Ordering::Release);
-        *self.last_payload_hash.lock().expect("payload hash mutex") = Some(payload_hash);
-        self.apply_wait.1.notify_all();
+    fn publish_applied(&self, rec: &ChangeRecord, payload_hash: [u8; 32]) {
+        self.commit_pending_applied(PendingRangeAppliedPublish {
+            term: rec.term,
+            lsn: rec.lsn,
+            payload_hash,
+        });
     }
-
     fn do_apply(
         &self,
         db: &RedDB,
-        record: &ChangeRecord,
+        rec: &ChangeRecord,
         mode: ApplyMode,
-        publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
+        prog: Option<&mut ReplicaProgressPublisher<'_>>,
     ) -> Result<(), LogicalApplyError> {
-        let result = if let Some(publish_progress) = publish_progress {
-            assert_eq!(record.operation, ChangeOperation::Insert);
-            Self::apply_member_inner(
-                db,
-                record,
-                &self.metrics,
-                None,
-                Some(publish_progress),
-                None,
-                None,
-            )
+        let res = if let Some(p) = prog {
+            assert_eq!(rec.operation, ChangeOperation::Insert);
+            Self::apply_member_inner(db, rec, &self.metrics, None, Some(p), None, None)
         } else {
-            Self::apply_record_with_metrics(db, record, mode, &self.metrics)
+            Self::apply_record_with_metrics(db, rec, mode, &self.metrics)
         };
-        result.map_err(|source| LogicalApplyError::Apply {
-            lsn: record.lsn,
-            source,
-        })
+        res.map_err(|s| apply_err(rec.lsn, s))
     }
-
     pub fn apply_record(db: &RedDB, record: &ChangeRecord, mode: ApplyMode) -> RedDBResult<()> {
         Self::apply_record_with_metrics(db, record, mode, &ReplicaApplyMetrics::default())
     }
-
     pub fn apply_record_with_metrics(
         db: &RedDB,
         record: &ChangeRecord,
@@ -1565,13 +1244,12 @@ impl LogicalChangeApplier {
             return Self::apply_transaction(db, record, mode, metrics);
         }
         if record.operation.is_catalog_create() {
-            return Err(RedDBError::InvalidOperation(
-                "replicated catalog creation requires a transaction envelope".into(),
+            return Err(err_op(
+                "replicated catalog creation requires a transaction envelope",
             ));
         }
         Self::apply_member_inner(db, record, metrics, None, None, None, None)
     }
-
     fn decode_replica_inserts(
         records: &[&ChangeRecord],
         schema: &[String],
@@ -1579,7 +1257,6 @@ impl LogicalChangeApplier {
         budget: usize,
     ) -> Option<(Vec<UnifiedEntity>, usize)> {
         use reddb_types::Value;
-
         let mut rows = Vec::with_capacity(records.len());
         let mut payload_bytes = 0usize;
         let mut resident_bytes = 0usize;
@@ -1633,13 +1310,11 @@ impl LogicalChangeApplier {
         }
         Some((rows, payload_bytes))
     }
-
     fn fresh_replica_inserts(
         db: &RedDB,
         records: &[&ChangeRecord],
     ) -> RedDBResult<Option<(Vec<UnifiedEntity>, usize)>> {
         use reddb_engine::storage::segment::UnifiedSegment;
-
         const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
         let [first, _, ..] = records else {
             return Ok(None);
@@ -1662,7 +1337,6 @@ impl LogicalChangeApplier {
         {
             return Ok(None);
         }
-
         let store = db.store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(None);
@@ -1686,7 +1360,6 @@ impl LogicalChangeApplier {
         if existing {
             return Ok(None);
         }
-
         let config = manager.config();
         let limits = &config.segment_config;
         let (count, bytes, seal) = manager
@@ -1711,7 +1384,6 @@ impl LogicalChangeApplier {
             budget,
         ))
     }
-
     fn try_apply_replica_inserts(
         &self,
         db: &RedDB,
@@ -1765,811 +1437,501 @@ impl LogicalChangeApplier {
             .fetch_add(records.len() as u64, Ordering::Relaxed);
         Ok(true)
     }
-
     fn apply_member_inner(
         db: &RedDB,
-        record: &ChangeRecord,
+        rec: &ChangeRecord,
         metrics: &ReplicaApplyMetrics,
-        transaction_xid: Option<u64>,
-        publish_progress: Option<&mut ReplicaProgressPublisher<'_>>,
-        mut batch_ctx: Option<(
-            Option<&crate::RedDBRuntime>,
-            bool,
-            &mut crate::runtime::TimeseriesBatchInterner,
-        )>,
+        tx_xid: Option<u64>,
+        progress: Option<&mut ReplicaProgressPublisher<'_>>,
+        batch_ctx: Option<(Option<&RedDBRuntime>, bool, &mut TimeseriesBatchInterner)>,
         mut undo: Option<&mut ReplayUndo>,
     ) -> RedDBResult<()> {
+        use ChangeOperation as Op;
+        const ENTITY_MISS: &str =
+            "replica delete found no matching entity; recorded apply miss (non-fatal divergence signal)";
+        const COLL_MISS: &str =
+            "replica delete against missing collection; recorded apply miss (non-fatal divergence signal)";
         if db.options().read_only {
-            return Err(RedDBError::InvalidOperation(
-                "cannot apply logical changes to a read-only database".into(),
+            return Err(err_op(
+                "cannot apply logical changes to a read-only database",
             ));
         }
-        if record.collection == OP_DEDUP_SYSTEM_COLLECTION {
-            let (target_collection, range_id, decoded) =
-                decode_and_verify_op_dedup_record(record, None)?;
-            let payload_bytes = record.entity_bytes.as_ref().map_or(0, |bytes| {
-                u64::try_from(bytes.len()).expect("invariant: usize fits u64")
-            });
-            let store = db.store();
-            let _storage_publication = if batch_ctx.is_none() {
-                Some(store.vault_publication_lock.lock())
-            } else {
-                None
-            };
-            if let Some(publish_progress) = publish_progress {
-                let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-                store.stage_op_dedup_record(target_collection, range_id, &decoded)?;
-                let actions = capture.finish();
-                publish_progress(actions)?;
-            } else {
-                store.stage_op_dedup_record(target_collection, range_id, &decoded)?;
-            }
-            metrics
-                .bytes_applied_total
-                .fetch_add(payload_bytes, Ordering::Relaxed);
-            metrics
-                .records_applied_total
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        let payload_bytes: u64 = match record.operation {
-            ChangeOperation::Insert | ChangeOperation::Update => record
+        let (st, c, solo) = (db.store(), &rec.collection, batch_ctx.is_none());
+        let fv = st.format_version();
+        if c == OP_DEDUP_SYSTEM_COLLECTION {
+            let (target, rid, dec) = decode_and_verify_op_dedup_record(rec, None)?;
+            let n = rec
                 .entity_bytes
                 .as_ref()
-                .map(|b| b.len() as u64)
-                .unwrap_or(0),
-            ChangeOperation::Refresh => record
+                .map_or(0, |b| u64::try_from(b.len()).expect("usize fits u64"));
+            let _sp = solo.then(|| st.vault_publication_lock.lock());
+            if let Some(pub_fn) = progress {
+                let cap = StoreWalCaptureGuard::begin(None);
+                st.stage_op_dedup_record(target, rid, &dec)?;
+                pub_fn(cap.finish())?;
+            } else {
+                st.stage_op_dedup_record(target, rid, &dec)?;
+            }
+            metrics.record_applied(n);
+            return Ok(());
+        }
+        let payload_bytes: u64 = match rec.operation {
+            Op::Insert | Op::Update => rec.entity_bytes.as_ref().map_or(0, |b| b.len() as u64),
+            Op::Refresh => rec
                 .refresh_records
                 .as_ref()
-                .map(|recs| recs.iter().map(|r| r.len() as u64).sum())
-                .unwrap_or(0),
-            ChangeOperation::Delete => 0,
-            ChangeOperation::CreateKv
-            | ChangeOperation::CreateTenantTable
-            | ChangeOperation::CreateTable
-            | ChangeOperation::CreateIndex
-            | ChangeOperation::AccessRules
-            | ChangeOperation::Transaction => {
-                unreachable!("transaction members are validated")
-            }
+                .map_or(0, |rs| rs.iter().map(|r| r.len() as u64).sum()),
+            Op::Delete => 0,
+            _ => unreachable!("transaction members are validated"),
         };
-        let store = db.store();
-        let owned_runtime = if batch_ctx.is_none() {
-            db.runtime
-                .get()
-                .and_then(crate::runtime::WeakRuntime::upgrade)
+        let owned_rt = solo
+            .then(|| db.runtime.get().and_then(WeakRuntime::upgrade))
+            .flatten();
+        let (rt, batch_idx, ts_int) = match batch_ctx {
+            Some((r, h, t)) => (r, Some(h), Some(t)),
+            None => (owned_rt.as_ref(), None, None),
+        };
+        let idx = rt.map(RedDBRuntime::index_store_ref);
+        let _pub = solo.then(|| idx.map(|i| i.begin_unscoped_indexed_mutation()));
+        let topo = solo
+            .then(|| idx.map(|i| i.collection_topology_lock(c)))
+            .flatten();
+        let _topo = topo.as_ref().map(|l| l.read());
+        let _sp = solo.then(|| st.vault_publication_lock.lock());
+        let has_idx =
+            batch_idx.unwrap_or_else(|| idx.is_some_and(|i| i.has_any_index_for_collection(c)));
+        let ver = if rec.range_id.is_some() && rec.entity_kind == RANGE_METRICS_KIND {
+            RANGE_METRICS_FORMAT
         } else {
-            None
+            fv
         };
-        let runtime: Option<&crate::RedDBRuntime> = match &batch_ctx {
-            Some((rt, _, _)) => *rt,
-            None => owned_runtime.as_ref(),
-        };
-        let indexes = runtime.map(|runtime| runtime.index_store_ref());
-        let _publication = if batch_ctx.is_none() {
-            indexes.map(|indexes| indexes.begin_unscoped_indexed_mutation())
-        } else {
-            None
-        };
-        let topology = if batch_ctx.is_none() {
-            indexes.map(|indexes| indexes.collection_topology_lock(&record.collection))
-        } else {
-            None
-        };
-        let _topology = topology.as_ref().map(|lock| lock.read());
-        let _storage_publication = if batch_ctx.is_none() {
-            Some(store.vault_publication_lock.lock())
-        } else {
-            None
-        };
-        let has_indexes = match &batch_ctx {
-            Some((_, has_idx, _)) => *has_idx,
-            None => indexes.is_some_and(|idx| idx.has_any_index_for_collection(&record.collection)),
-        };
-        let mut incoming = record
+        let mut inc = rec
             .entity_bytes
             .as_ref()
-            .map(|bytes| {
-                let version =
-                    if record.range_id.is_some() && record.entity_kind == RANGE_METRICS_KIND {
-                        RANGE_METRICS_FORMAT
-                    } else {
-                        store.format_version()
-                    };
-                UnifiedStore::deserialize_entity(bytes, version)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))
-            })
+            .map(|b| UnifiedStore::deserialize_entity(b, ver).map_err(err_int))
             .transpose()?;
-        if incoming
-            .as_ref()
-            .is_some_and(|entity| entity.id.raw() != record.entity_id)
-        {
-            return Err(RedDBError::Internal(
-                "replication entity identity does not match its payload".into(),
+        if inc.as_ref().is_some_and(|e| e.id.raw() != rec.entity_id) {
+            return Err(err_int(
+                "replication entity identity does not match its payload",
             ));
         }
-        if record.range_id.is_some() && record.entity_kind != RANGE_METRICS_KIND {
-            if let Some(crate::storage::EntityData::TimeSeries(point)) =
-                incoming.as_mut().map(|entity| &mut entity.data)
+        if rec.range_id.is_some() && rec.entity_kind != RANGE_METRICS_KIND {
+            if let Some(crate::storage::EntityData::TimeSeries(pt)) =
+                inc.as_mut().map(|e| &mut e.data)
             {
-                if point.series_id.is_some() {
-                    return Err(RedDBError::InvalidOperation(
-                        "range replication requires inline time series tags".into(),
-                    ));
+                if pt.series_id.is_some() {
+                    return Err(err_op("range replication requires inline time series tags"));
                 }
-                point.series_id = Some(if let Some((_, _, interner)) = batch_ctx.as_mut() {
-                    interner.intern(&store, &record.collection, &point.metric, &point.tags)?
+                let sid = if let Some(it) = ts_int {
+                    it.intern(&st, c, &pt.metric, &pt.tags)?
                 } else {
-                    crate::runtime::intern_timeseries_series(
-                        &store,
-                        &record.collection,
-                        &point.metric,
-                        &point.tags,
-                    )?
-                });
-                point.tags.clear();
+                    crate::runtime::intern_timeseries_series(&st, c, &pt.metric, &pt.tags)?
+                };
+                pt.series_id = Some(sid);
+                pt.tags.clear();
             }
         }
-        let publish_progress = publish_progress.filter(|_| {
-            incoming
-                .as_ref()
-                .is_some_and(|entity| matches!(entity.kind, EntityKind::TableRow { .. }))
-        });
-        let metadata = record
+        let is_row = |e: &UnifiedEntity| matches!(e.kind, EntityKind::TableRow { .. });
+        let prog = progress.filter(|_| inc.as_ref().is_some_and(is_row));
+        let meta = rec
             .metadata
             .as_ref()
-            .map(|json| metadata_from_json(&wire_json_to_server_json(json)))
+            .map(|j| metadata_from_json(&wire_json_to_server_json(j)))
             .transpose()?;
-        let mut previous = match record.operation {
-            ChangeOperation::Refresh => store
-                .get_collection(&record.collection)
-                .map(|manager| manager.query_all(|_| true))
+        let eid = EntityId::new(rec.entity_id);
+        let mut prev = match rec.operation {
+            Op::Refresh => st
+                .get_collection(c)
+                .map(|m| m.query_all(|_| true))
                 .unwrap_or_default(),
-            _ if publish_progress.is_some() || undo.is_some() => store
-                .try_get(
-                    &record.collection,
-                    EntityId::new(record.entity_id),
-                    usize::MAX,
-                )
-                .map_err(|error| RedDBError::Internal(error.to_string()))?
+            _ if prog.is_some() || undo.is_some() => st
+                .try_get(c, eid, usize::MAX)
+                .map_err(err_int)?
                 .into_iter()
                 .collect(),
-            _ => store
-                .get(&record.collection, EntityId::new(record.entity_id))
-                .into_iter()
-                .collect(),
+            _ => st.get(c, eid).into_iter().collect(),
         };
-        if transaction_xid.is_none() {
-            let track_insert = undo.as_ref().is_some_and(|undo| undo.track_insertions);
-            if (previous.is_empty() && !track_insert)
-                || !matches!(
-                    record.operation,
-                    ChangeOperation::Insert | ChangeOperation::Update
-                )
-            {
-                undo = None;
-            }
+        if tx_xid.is_none()
+            && ((prev.is_empty() && !undo.as_ref().is_some_and(|u| u.track_insertions))
+                || !matches!(rec.operation, Op::Insert | Op::Update))
+        {
+            undo = None;
         }
-        let is_open = |xid: u64| {
-            xid != 0
-                && transaction_xid != Some(xid)
-                && runtime.is_some_and(|runtime| runtime.snapshot_manager().is_active(xid))
+        let snap = rt.map(RedDBRuntime::snapshot_manager);
+        let is_open =
+            |x| x != 0 && tx_xid != Some(x) && snap.as_ref().is_some_and(|s| s.is_active(x));
+        let is_aborted = |x| snap.as_ref().is_some_and(|s| s.is_aborted(x));
+        let can_close = |x| x == 0 || is_aborted(x) || is_open(x);
+        let live_xid = |x| snap.is_some() && !is_aborted(x);
+        let note_contested = |v: &UnifiedEntity| {
+            if let Some(s) = snap.as_ref().filter(|_| is_open(v.xmax)) {
+                s.record_contested_predecessor(v.id, None, v.xmax);
+            }
         };
-        let is_aborted =
-            |xid: u64| runtime.is_some_and(|runtime| runtime.snapshot_manager().is_aborted(xid));
-        let can_close = |xmax: u64| xmax == 0 || is_aborted(xmax) || is_open(xmax);
-        let note_contested = |version: &UnifiedEntity| {
-            if let Some(runtime) = runtime.filter(|_| is_open(version.xmax)) {
-                runtime.snapshot_manager().record_contested_predecessor(
-                    version.id,
-                    None,
-                    version.xmax,
+        if let Some(e) = inc
+            .as_ref()
+            .filter(|e| is_row(e) && (rec.operation == Op::Update || e.logical_id() != e.id))
+        {
+            let mut sup = st
+                .try_superseded_open_versions(c, |x| is_aborted(x) || is_open(x))
+                .map_err(err_int)?;
+            if !sup.is_empty() {
+                tracing::warn!(
+                    target: "reddb::replication::apply", collection = %c, versions = sup.len(),
+                    "closed older versions of rows that were visible more than once"
                 );
             }
-        };
-        if let Some(entity) = &incoming {
-            if matches!(entity.kind, EntityKind::TableRow { .. })
-                && (record.operation == ChangeOperation::Update || entity.logical_id() != entity.id)
-            {
-                let mut superseded = store
-                    .try_superseded_open_versions(&record.collection, |xid| {
-                        is_aborted(xid) || is_open(xid)
-                    })
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                if !superseded.is_empty() {
-                    tracing::warn!(
-                        target: "reddb::replication::apply",
-                        collection = %record.collection,
-                        versions = superseded.len(),
-                        "closed older versions of rows that were visible more than once"
-                    );
+            let found = sup.len();
+            sup.retain(|v| v.logical_id() != e.logical_id());
+            let one_ver = sup.len() == found;
+            prev.append(&mut sup);
+            let head = st
+                .try_live_table_row_head(c, e.logical_id())
+                .map_err(err_int)?
+                .filter(|h| {
+                    one_ver
+                        && (h.id != e.id || h.id == e.logical_id())
+                        && !is_aborted(h.xmin)
+                        && !is_open(h.xmin)
+                });
+            if let Some(h) = head {
+                if h.id != e.id {
+                    prev.push(h);
                 }
-                let found = superseded.len();
-                superseded.retain(|version| version.logical_id() != entity.logical_id());
-                let one_version = superseded.len() == found;
-                previous.append(&mut superseded);
-                let head = store
-                    .try_live_table_row_head(&record.collection, entity.logical_id())
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
-                    .filter(|head| {
-                        one_version
-                            && (head.id != entity.id || head.id == entity.logical_id())
-                            && !is_aborted(head.xmin)
-                            && !is_open(head.xmin)
-                    });
-                if let Some(head) = head {
-                    if head.id != entity.id {
-                        previous.push(head);
+            } else {
+                st.try_for_each_table_row_version(c, e.logical_id(), |v| {
+                    if v.id != e.id && can_close(v.xmax) {
+                        prev.push(v.clone());
                     }
-                } else {
-                    store
-                        .try_for_each_table_row_version(
-                            &record.collection,
-                            entity.logical_id(),
-                            |version| {
-                                if version.id != entity.id && can_close(version.xmax) {
-                                    previous.push(version.clone());
-                                }
-                                true
-                            },
-                        )
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                }
+                    true
+                })
+                .map_err(err_int)?;
             }
         }
-        let publish_progress = publish_progress.filter(|_| {
-            record.entity_id != 0
-                && previous.is_empty()
-                && store.get_collection(&record.collection).is_some()
-        });
-        let discard_prepared_insert = || -> RedDBResult<()> {
-            store
-                .apply_replayed_action(
-                    &StoreWalAction::DeleteEntityRecord {
-                        collection: record.collection.clone(),
-                        entity_id: record.entity_id,
-                    },
-                    true,
-                )
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
-            store
-                .get_collection(&record.collection)
-                .expect("prepared insert has an existing collection")
-                .force_seal()
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
-            Ok(())
+        let prog = prog
+            .filter(|_| rec.entity_id != 0 && prev.is_empty() && st.get_collection(c).is_some());
+        let discard_ins = || -> RedDBResult<()> {
+            let del = StoreWalAction::DeleteEntityRecord {
+                collection: c.clone(),
+                entity_id: rec.entity_id,
+            };
+            st.apply_replayed_action(&del, true).map_err(err_int)?;
+            let mgr = st
+                .get_collection(c)
+                .expect("prepared insert has an existing collection");
+            mgr.force_seal().map(|_| ()).map_err(err_int)
         };
-        let mut capture = (!UnifiedStore::deferred_store_wal_capture_active())
-            .then(|| crate::storage::unified::store::StoreWalCaptureGuard::begin(None));
-        let mut replayed_xid = 0;
-        match record.operation {
-            ChangeOperation::Delete => {
-                let deletion =
-                    if let (Some(runtime), Some(entity)) = (
-                        runtime.as_ref(),
-                        previous
-                            .first()
-                            .filter(|entity| matches!(entity.kind, EntityKind::TableRow { .. })),
-                    ) {
-                        let mut tombstone = entity.clone();
-                        if can_close(tombstone.xmax) {
-                            note_contested(&tombstone);
-                            tombstone.set_xmax(transaction_xid.unwrap_or_else(|| {
-                                runtime.snapshot_manager().allocate_replayed_xid()
-                            }));
-                            let manager = store
-                                .get_collection(&record.collection)
-                                .expect("existing row collection");
-                            manager
-                                .update(tombstone.clone())
-                                .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                            store
-                                .persist_entities_to_pager(&record.collection, &[tombstone])
-                                .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                        }
-                        Ok(true)
-                    } else {
-                        store.delete(&record.collection, EntityId::new(record.entity_id))
-                    };
-                match deletion {
+        let mut cap = (!UnifiedStore::deferred_store_wal_capture_active())
+            .then(|| StoreWalCaptureGuard::begin(None));
+        let mut rxid = 0;
+        match rec.operation {
+            Op::Delete => {
+                let del = if let (Some(s), Some(e)) =
+                    (snap.as_ref(), prev.first().filter(|e| is_row(e)))
+                {
+                    let mut tomb = e.clone();
+                    if can_close(tomb.xmax) {
+                        note_contested(&tomb);
+                        tomb.set_xmax(tx_xid.unwrap_or_else(|| s.allocate_replayed_xid()));
+                        persist_updated(&st, c, &[tomb])?;
+                    }
+                    Ok(true)
+                } else {
+                    st.delete(c, eid)
+                };
+                match del {
                     Ok(true) => {}
                     Ok(false) => {
                         metrics.record(ApplyErrorKind::Miss);
-                        if record.entity_kind != "queue_message" {
-                            tracing::warn!(
-                                target: "reddb::replication::apply",
-                                lsn = record.lsn,
-                                collection = %record.collection,
-                                entity_id = record.entity_id,
-                                "replica delete found no matching entity; recorded apply miss (non-fatal divergence signal)"
-                            );
+                        if rec.entity_kind != "queue_message" {
+                            log_delete_miss(rec.lsn, c, rec.entity_id, ENTITY_MISS);
                         }
                     }
                     Err(crate::storage::StoreError::CollectionNotFound(name)) => {
                         metrics.record(ApplyErrorKind::Miss);
-                        tracing::warn!(
-                            target: "reddb::replication::apply",
-                            lsn = record.lsn,
-                            collection = %name,
-                            entity_id = record.entity_id,
-                            "replica delete against missing collection; recorded apply miss (non-fatal divergence signal)"
-                        );
+                        log_delete_miss(rec.lsn, &name, rec.entity_id, COLL_MISS);
                     }
-                    Err(err) => {
-                        return Err(RedDBError::Internal(err.to_string()));
-                    }
+                    Err(err) => return Err(err_int(err)),
                 }
             }
-            ChangeOperation::Refresh => {
-                let records = record.refresh_records.clone().ok_or_else(|| {
-                    RedDBError::Internal(
-                        "replication refresh record missing refresh_records payload".to_string(),
-                    )
+            Op::Refresh => {
+                let recs = rec.refresh_records.clone().ok_or_else(|| {
+                    err_int("replication refresh record missing refresh_records payload")
                 })?;
-                for bytes in &records {
-                    let (entity, _) =
-                        UnifiedStore::deserialize_entity_record(bytes, store.format_version())
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                    replayed_xid = replayed_xid.max(entity.max_transaction_id());
+                for b in &recs {
+                    let (e, _) = UnifiedStore::deserialize_entity_record(b, fv).map_err(err_int)?;
+                    rxid = rxid.max(e.max_transaction_id());
                 }
-                let view = materialized_view::of_refresh(record)?;
+                let view = materialized_view::of_refresh(rec)?;
                 let owner = match &view {
-                    Some(view) => view.owner.as_ref().map(|owner| owner.tenant()),
-                    None => record
+                    Some(v) => v.owner.as_ref().map(|o| o.tenant()),
+                    None => rec
                         .metadata
                         .as_ref()
-                        .and_then(|metadata| metadata.get("owner_tenant"))
-                        .map(|tenant| tenant.as_str()),
+                        .and_then(|m| m.get("owner_tenant"))
+                        .map(|t| t.as_str()),
                 };
-                if let Some(Some(tenant)) = owner {
-                    materialized_view::record_owner_tenant(&store, &record.collection, tenant)?;
+                if let Some(Some(t)) = owner {
+                    materialized_view::record_owner_tenant(&st, c, t)?;
                 }
-                store
-                    .refresh_collection_from_records(&record.collection, records)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                if let Some(view) = &view {
-                    materialized_view::follow_descriptor(&store, view)?;
-                } else if let Some(tenant) = owner {
-                    materialized_view::forget_other_owners(&store, &record.collection, tenant)?;
+                st.refresh_collection_from_records(c, recs)
+                    .map_err(err_int)?;
+                if let Some(v) = &view {
+                    materialized_view::follow_descriptor(&st, v)?;
+                } else if let Some(t) = owner {
+                    materialized_view::forget_other_owners(&st, c, t)?;
                 }
             }
-            ChangeOperation::Insert | ChangeOperation::Update => {
-                let mut entity = if has_indexes {
-                    incoming.clone()
-                } else {
-                    incoming.take()
-                }
-                .ok_or_else(|| {
-                    RedDBError::Internal("replication record missing entity payload".to_string())
-                })?;
-                if let Some(xid) = transaction_xid {
-                    let existing = previous.iter().find(|old| {
-                        old.id == entity.id
-                            && runtime.is_some_and(|runtime| {
-                                !runtime.snapshot_manager().is_aborted(old.xmin)
-                            })
-                    });
-                    entity.set_xmin(existing.map(|old| old.xmin).unwrap_or(xid));
-                    if entity.xmax != 0 {
-                        entity.set_xmax(
-                            existing
-                                .filter(|old| {
-                                    old.xmax != 0
-                                        && runtime.is_some_and(|runtime| {
-                                            !runtime.snapshot_manager().is_aborted(old.xmax)
-                                        })
-                                })
-                                .map(|old| old.xmax)
-                                .unwrap_or(xid),
+            Op::Insert | Op::Update => {
+                let mut e = if has_idx { inc.clone() } else { inc.take() }
+                    .ok_or_else(|| err_int("replication record missing entity payload"))?;
+                if let Some(xid) = tx_xid {
+                    let ex = prev.iter().find(|o| o.id == e.id && live_xid(o.xmin));
+                    e.set_xmin(ex.map_or(xid, |o| o.xmin));
+                    if e.xmax != 0 {
+                        let keep = ex.filter(|o| o.xmax != 0 && live_xid(o.xmax));
+                        e.set_xmax(keep.map_or(xid, |o| o.xmax));
+                    } else if let Some(o) = ex {
+                        e.set_xmax(o.xmax);
+                    }
+                } else if is_row(&e) && e.xmax == 0 {
+                    if let Some(s) = &snap {
+                        let old = prev.iter().find(|o| o.id == e.id);
+                        e.set_xmin(
+                            old.map_or_else(|| e.xmin.max(s.allocate_replayed_xid()), |o| o.xmin),
                         );
-                    } else if let Some(existing) = existing {
-                        entity.set_xmax(existing.xmax);
-                    }
-                } else if matches!(entity.kind, EntityKind::TableRow { .. }) && entity.xmax == 0 {
-                    if let Some(runtime) = runtime {
-                        if let Some(existing) = previous.iter().find(|old| old.id == entity.id) {
-                            entity.set_xmin(existing.xmin);
-                        } else {
-                            entity.set_xmin(
-                                entity
-                                    .xmin
-                                    .max(runtime.snapshot_manager().allocate_replayed_xid()),
-                            );
-                        }
                     }
                 }
-
-                let replaced = previous.iter().find(|old| old.id == entity.id);
-                if matches!(entity.kind, EntityKind::TableRow { .. })
-                    && (record.operation == ChangeOperation::Update
-                        || entity.logical_id() != entity.id)
-                {
-                    let new_id = entity.id;
-                    let superseding_xid = if entity.xmin != 0 { entity.xmin } else { 1 };
-                    let stale: Vec<_> = previous
+                let replaced = prev.iter().find(|o| o.id == e.id);
+                if is_row(&e) && (rec.operation == Op::Update || e.logical_id() != e.id) {
+                    let sup_xid = if e.xmin != 0 { e.xmin } else { 1 };
+                    let mut stale: Vec<_> = prev
                         .iter()
-                        .filter(|version| version.id != new_id && can_close(version.xmax))
+                        .filter(|v| v.id != e.id && can_close(v.xmax))
                         .cloned()
                         .collect();
                     if !stale.is_empty() {
-                        let manager = store
-                            .get_collection(&record.collection)
-                            .ok_or_else(|| RedDBError::NotFound(record.collection.clone()))?;
-                        let mut changed = Vec::with_capacity(stale.len());
-                        for mut version in stale {
-                            if let Some(undo) = undo.as_deref_mut().filter(|undo| {
-                                replaced.is_some()
-                                    || (undo.track_insertions && transaction_xid.is_none())
+                        if st.get_collection(c).is_none() {
+                            return Err(RedDBError::NotFound(c.clone()));
+                        }
+                        for v in &mut stale {
+                            if let Some(u) = undo.as_deref_mut().filter(|u| {
+                                replaced.is_some() || (u.track_insertions && tx_xid.is_none())
                             }) {
-                                undo.remember(&store, &record.collection, &version)?;
+                                u.remember(&st, c, v)?;
                             }
-                            note_contested(&version);
-                            version.set_xmax(superseding_xid);
-                            manager
-                                .update(version.clone())
-                                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                            changed.push(version);
+                            note_contested(v);
+                            v.set_xmax(sup_xid);
                         }
-                        store
-                            .persist_entities_to_pager(&record.collection, &changed)
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                        persist_updated(&st, c, &stale)?;
                     }
                 }
-
-                crate::runtime::chunk_list::list_chunks_of_new_rows(
-                    db,
-                    &record.collection,
-                    [&entity],
-                );
-                if let Some(replaced) = replaced {
-                    if let Some(undo) = undo.as_deref_mut() {
-                        undo.remember(&store, &record.collection, replaced)?;
+                crate::runtime::chunk_list::list_chunks_of_new_rows(db, c, [&e]);
+                if let Some(r) = replaced {
+                    if let Some(u) = undo.as_deref_mut() {
+                        u.remember(&st, c, r)?;
                     }
-                    let manager = store
-                        .get_collection(&record.collection)
-                        .ok_or_else(|| RedDBError::NotFound(record.collection.clone()))?;
-                    manager
-                        .update(entity.clone())
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                    store
-                        .persist_entities_to_pager(
-                            &record.collection,
-                            std::slice::from_ref(&entity),
-                        )
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    persist_updated(&st, c, std::slice::from_ref(&e))?;
                 } else {
-                    store
-                        .insert_auto(&record.collection, entity.clone())
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    st.insert_auto(c, e.clone()).map_err(err_int)?;
                 }
-                if let Some(metadata) = metadata {
-                    if let Err(error) = store.set_metadata(&record.collection, entity.id, metadata)
-                    {
-                        if publish_progress.is_some() {
-                            drop(capture.take());
-                            discard_prepared_insert()?;
+                if let Some(meta) = meta {
+                    if let Err(err) = st.set_metadata(c, e.id, meta) {
+                        if prog.is_some() {
+                            drop(cap.take());
+                            discard_ins()?;
                         }
-                        return Err(RedDBError::Internal(error.to_string()));
+                        return Err(err_int(err));
                     }
                 }
-                store
-                    .context_index()
-                    .index_entity(&record.collection, &entity);
-                db.refresh_turbo_vector(&record.collection, &entity);
-                if let Some(spec) = db.hypertables().get(&record.collection) {
-                    if let RowTime::At(time) = spec.time_of(&entity, None) {
-                        let _ = db.hypertables().route(&record.collection, time);
+                st.context_index().index_entity(c, &e);
+                db.refresh_turbo_vector(c, &e);
+                if let Some(spec) = db.hypertables().get(c) {
+                    if let RowTime::At(t) = spec.time_of(&e, None) {
+                        let _ = db.hypertables().route(c, t);
                     }
                 }
-                replayed_xid = entity.max_transaction_id();
+                rxid = e.max_transaction_id();
             }
-            ChangeOperation::CreateKv
-            | ChangeOperation::CreateTenantTable
-            | ChangeOperation::CreateTable
-            | ChangeOperation::CreateIndex
-            | ChangeOperation::AccessRules
-            | ChangeOperation::Transaction => {
-                unreachable!("transaction members are validated")
-            }
+            _ => unreachable!("transaction members are validated"),
         }
-        let observe_committed_xid = || {
-            if transaction_xid.is_none() {
-                if let Some(manager) = store.snapshot_manager.get() {
-                    manager.observe_committed_xid(replayed_xid);
+        let observe_xid = || {
+            if tx_xid.is_none() {
+                if let Some(m) = st.snapshot_manager.get() {
+                    m.observe_committed_xid(rxid);
                 }
             }
         };
-        if publish_progress.is_none() {
-            if let Some(capture) = capture.take() {
-                store
-                    .append_deferred_store_wal_actions(capture.finish())
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        if prog.is_none() {
+            if let Some(c) = cap.take() {
+                st.append_deferred_store_wal_actions(c.finish())
+                    .map_err(err_int)?;
             }
-            observe_committed_xid();
+            observe_xid();
         }
-        if let Some(indexes) = indexes {
-            let publish = if has_indexes {
-                (|| -> Result<(), String> {
-                    for entity in &previous {
-                        indexes.index_entity_delete(
-                            &record.collection,
-                            entity.id,
-                            &crate::runtime::index_fields_snapshot(entity),
-                        )?;
+        if let Some(rt) = rt {
+            let publish = if has_idx {
+                let cur = match rec.operation {
+                    Op::Refresh => st
+                        .get_collection(c)
+                        .map(|m| m.query_all(|e| e.xmax == 0))
+                        .unwrap_or_default(),
+                    Op::Insert | Op::Update => inc.into_iter().filter(|e| e.xmax == 0).collect(),
+                    Op::Delete => Vec::new(),
+                    _ => unreachable!("transaction members are validated"),
+                };
+                replace_indexed_entities(rt, c, &prev, &cur).map(|()| {
+                    if let Some(u) = undo {
+                        prev.retain(|o| !is_aborted(o.xmin) && (o.xmax == 0 || is_aborted(o.xmax)));
+                        u.indexes.push((c.clone(), prev, cur));
                     }
-                    let current = match record.operation {
-                        ChangeOperation::Refresh => store
-                            .get_collection(&record.collection)
-                            .map(|manager| manager.query_all(|entity| entity.xmax == 0))
-                            .unwrap_or_default(),
-                        ChangeOperation::Insert | ChangeOperation::Update => incoming
-                            .into_iter()
-                            .filter(|entity| entity.xmax == 0)
-                            .collect(),
-                        ChangeOperation::Delete => Vec::new(),
-                        ChangeOperation::CreateKv
-                        | ChangeOperation::CreateTenantTable
-                        | ChangeOperation::CreateTable
-                        | ChangeOperation::CreateIndex
-                        | ChangeOperation::AccessRules
-                        | ChangeOperation::Transaction => {
-                            unreachable!("transaction members are validated")
-                        }
-                    };
-                    for entity in &current {
-                        indexes.index_entity_insert(
-                            &record.collection,
-                            entity.id,
-                            &crate::runtime::index_fields_snapshot(entity),
-                        )?;
-                    }
-                    if let Some(undo) = undo {
-                        previous.retain(|old| {
-                            !is_aborted(old.xmin) && (old.xmax == 0 || is_aborted(old.xmax))
-                        });
-                        undo.indexes
-                            .push((record.collection.clone(), previous, current));
-                    }
-                    Ok(())
-                })()
+                })
             } else {
                 Ok(())
             };
-            if batch_ctx.is_none() {
-                if let Some(runtime) = runtime {
-                    runtime.invalidate_result_cache_for_table(&record.collection);
-                }
+            if solo {
+                rt.invalidate_result_cache_for_table(c);
             }
-            if let Err(error) = publish {
-                for index in indexes.list_indices(&record.collection) {
-                    indexes.drop_index(&index.name, &record.collection);
+            if let Err(err) = publish {
+                drop_collection_indexes(rt, c);
+                if prog.is_some() {
+                    drop(cap.take());
+                    discard_ins()?;
                 }
-                if publish_progress.is_some() {
-                    drop(capture.take());
-                    discard_prepared_insert()?;
-                }
-                return Err(RedDBError::Internal(error));
+                return Err(RedDBError::Internal(err));
             }
         }
-        if let Some(publish_progress) = publish_progress {
-            let actions = capture
+        if let Some(pub_fn) = prog {
+            let actions = cap
                 .expect("replica insert takes its own WAL capture")
                 .finish();
-            if let Err(error) = publish_progress(actions) {
-                if let Some(indexes) = indexes {
-                    for index in indexes.list_indices(&record.collection) {
-                        indexes.drop_index(&index.name, &record.collection);
-                    }
+            if let Err(err) = pub_fn(actions) {
+                if let Some(rt) = rt {
+                    drop_collection_indexes(rt, c);
                 }
-                discard_prepared_insert()?;
-                return Err(error);
+                discard_ins()?;
+                return Err(err);
             }
-            observe_committed_xid();
+            observe_xid();
         }
-        metrics
-            .bytes_applied_total
-            .fetch_add(payload_bytes, Ordering::Relaxed);
-        metrics
-            .records_applied_total
-            .fetch_add(1, Ordering::Relaxed);
+        metrics.record_applied(payload_bytes);
         Ok(())
     }
-
-    fn decode_plain_dml_transaction_members(
-        store: &UnifiedStore,
-        record: &ChangeRecord,
-        range_fence: Option<&RangeAuthority>,
-    ) -> RedDBResult<Option<Vec<ChangeRecord>>> {
-        let encoded = record
+    fn decode_transaction_members(
+        st: &UnifiedStore,
+        rec: &ChangeRecord,
+        fence: Option<&RangeAuthority>,
+    ) -> RedDBResult<DecodedTransaction> {
+        use ChangeOperation as Op;
+        let enc = rec
             .refresh_records
             .as_ref()
-            .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
-        if encoded.is_empty()
-            || encoded.len() > 65_536
-            || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes()
-        {
-            return Err(RedDBError::InvalidOperation(
-                "invalid replication transaction size".into(),
-            ));
+            .ok_or_else(|| err_int("replication transaction has no members"))?;
+        let total: usize = enc.iter().map(Vec::len).sum();
+        if enc.is_empty() || enc.len() > 65_536 || total > max_transaction_bytes() {
+            return Err(err_op("invalid replication transaction size"));
         }
-        let members = encoded
+        let mut ms = enc
             .iter()
-            .map(|bytes| ChangeRecord::decode(bytes))
+            .map(|b| ChangeRecord::decode(b))
             .collect::<Result<Vec<_>, _>>()
             .map_err(RedDBError::Internal)?;
-        if let [member] = members.as_slice() {
-            if member.operation.is_catalog_create() {
-                return Ok(None);
-            }
+        if ms.len() == 1 && ms[0].operation.is_catalog_create() {
+            return Ok(DecodedTransaction::Catalog(Box::new(
+                ms.pop().expect("single member"),
+            )));
         }
-        for member in &members {
-            if member.collection == OP_DEDUP_SYSTEM_COLLECTION {
-                let _ = decode_and_verify_op_dedup_record(member, range_fence)?;
+        let fv = st.format_version();
+        for m in &ms {
+            if m.collection == OP_DEDUP_SYSTEM_COLLECTION {
+                let _ = decode_and_verify_op_dedup_record(m, fence)?;
                 continue;
             }
-            if !matches!(
-                member.operation,
-                ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
-            ) {
-                return Err(RedDBError::InvalidOperation(
-                    "unsupported replication transaction member".into(),
-                ));
+            if !matches!(m.operation, Op::Insert | Op::Update | Op::Delete) {
+                return Err(err_op("unsupported replication transaction member"));
             }
-            if let Some(bytes) = &member.entity_bytes {
-                let entity = UnifiedStore::deserialize_entity(bytes, store.format_version())
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                if entity.id.raw() != member.entity_id {
-                    return Err(RedDBError::Internal(
-                        "replication member identity mismatch".into(),
-                    ));
+            if let Some(b) = &m.entity_bytes {
+                let e = UnifiedStore::deserialize_entity(b, fv).map_err(err_int)?;
+                if e.id.raw() != m.entity_id {
+                    return Err(err_int("replication member identity mismatch"));
                 }
-            } else if member.operation != ChangeOperation::Delete {
-                return Err(RedDBError::Internal(
-                    "replication member missing entity".into(),
-                ));
+            } else if m.operation != Op::Delete {
+                return Err(err_int("replication member missing entity"));
             }
-            if let Some(metadata) = &member.metadata {
-                metadata_from_json(&wire_json_to_server_json(metadata))?;
+            if let Some(meta) = &m.metadata {
+                metadata_from_json(&wire_json_to_server_json(meta))?;
             }
         }
-        Ok(Some(members))
+        Ok(DecodedTransaction::Dml(ms))
     }
-
     fn apply_transaction(
         db: &RedDB,
-        record: &ChangeRecord,
+        rec: &ChangeRecord,
         _mode: ApplyMode,
         metrics: &ReplicaApplyMetrics,
     ) -> RedDBResult<()> {
-        let encoded = record
-            .refresh_records
-            .as_ref()
-            .ok_or_else(|| RedDBError::Internal("replication transaction has no members".into()))?;
-        if encoded.is_empty()
-            || encoded.len() > 65_536
-            || encoded.iter().map(Vec::len).sum::<usize>() > max_transaction_bytes()
-        {
-            return Err(RedDBError::InvalidOperation(
-                "invalid replication transaction size".into(),
-            ));
-        }
-        let members = encoded
-            .iter()
-            .map(|bytes| ChangeRecord::decode(bytes))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(RedDBError::Internal)?;
-        if let [member] = members.as_slice() {
-            if member.operation.is_catalog_create() {
-                apply_catalog_create(db, member)?;
-                metrics.bytes_applied_total.fetch_add(
-                    member
-                        .entity_bytes
-                        .as_ref()
-                        .map_or(0, |bytes| bytes.len() as u64),
-                    Ordering::Relaxed,
-                );
-                metrics
-                    .records_applied_total
-                    .fetch_add(1, Ordering::Relaxed);
+        let st = db.store();
+        let ms = match Self::decode_transaction_members(&st, rec, None)? {
+            DecodedTransaction::Catalog(m) => {
+                apply_catalog_create(db, &m)?;
+                metrics.record_applied(m.entity_bytes.as_ref().map_or(0, |b| b.len() as u64));
                 return Ok(());
             }
+            DecodedTransaction::Dml(ms) => ms,
+        };
+        let rt = db.runtime.get().and_then(WeakRuntime::upgrade);
+        let idx = rt.as_ref().map(RedDBRuntime::index_store_ref);
+        let _pub = idx.map(|i| i.begin_unscoped_indexed_mutation());
+        let colls = unique_colls(ms.iter().map(|m| m.collection.as_str()));
+        let mut topo = Vec::new();
+        if let Some(i) = idx {
+            topo.extend(colls.iter().map(|c| i.collection_topology_lock(c)));
         }
-        let store = db.store();
-        for member in &members {
-            if member.collection == OP_DEDUP_SYSTEM_COLLECTION {
-                let _ = decode_and_verify_op_dedup_record(member, None)?;
-                continue;
-            }
-            if !matches!(
-                member.operation,
-                ChangeOperation::Insert | ChangeOperation::Update | ChangeOperation::Delete
-            ) {
-                return Err(RedDBError::InvalidOperation(
-                    "unsupported replication transaction member".into(),
-                ));
-            }
-            if let Some(bytes) = &member.entity_bytes {
-                let entity = UnifiedStore::deserialize_entity(bytes, store.format_version())
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
-                if entity.id.raw() != member.entity_id {
-                    return Err(RedDBError::Internal(
-                        "replication member identity mismatch".into(),
-                    ));
-                }
-            } else if member.operation != ChangeOperation::Delete {
-                return Err(RedDBError::Internal(
-                    "replication member missing entity".into(),
-                ));
-            }
-            if let Some(metadata) = &member.metadata {
-                metadata_from_json(&wire_json_to_server_json(metadata))?;
-            }
-        }
-        let runtime = db
-            .runtime
-            .get()
-            .and_then(crate::runtime::WeakRuntime::upgrade);
-        let indexes = runtime.as_ref().map(|runtime| runtime.index_store_ref());
-        let _indexes = indexes.map(|indexes| indexes.begin_unscoped_indexed_mutation());
-        let mut collections: Vec<_> = members.iter().map(|member| &member.collection).collect();
-        collections.sort_unstable();
-        collections.dedup();
-        let topology: Vec<_> = indexes
-            .map(|indexes| {
-                collections
-                    .iter()
-                    .map(|collection| indexes.collection_topology_lock(collection))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let _topology: Vec<_> = topology.iter().map(|lock| lock.read()).collect();
-        let _storage = store.vault_publication_lock.lock();
-        let manager = store.snapshot_manager.get();
-        let xid = manager.map(|manager| manager.begin());
+        let _topo: Vec<_> = topo.iter().map(|l| l.read()).collect();
+        let _sp = st.vault_publication_lock.lock();
+        let xid = st.snapshot_manager.get().map(|m| m.begin());
         let mut undo = ReplayUndo::default();
-        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
-        let applied = (|| -> RedDBResult<()> {
-            for member in &members {
-                Self::apply_member_inner(db, member, metrics, xid, None, None, Some(&mut undo))?;
+        let cap = StoreWalCaptureGuard::begin(None);
+        let res = (|| -> RedDBResult<()> {
+            for m in &ms {
+                Self::apply_member_inner(db, m, metrics, xid, None, None, Some(&mut undo))?;
                 #[cfg(test)]
-                if std::ptr::eq(member, &members[0]) {
-                    let barrier = metrics
+                if std::ptr::eq(m, &ms[0]) {
+                    if let Some(b) = metrics
                         .transaction_member_barrier
                         .lock()
                         .expect("test barrier mutex")
-                        .clone();
-                    if let Some(barrier) = barrier {
-                        barrier.wait();
-                        barrier.wait();
+                        .clone()
+                    {
+                        b.wait();
+                        b.wait();
                     }
                 }
             }
-            let actions = capture.finish();
-            undo.publish(|| store.append_deferred_store_wal_actions(actions))
-                .map_err(|error| RedDBError::Internal(error.to_string()))
+            let actions = cap.finish();
+            undo.publish(|| st.append_deferred_store_wal_actions(actions))
+                .map_err(err_int)
         })();
-        match applied {
+        let xids: Vec<_> = xid.into_iter().collect();
+        match res {
             Ok(()) => {
-                if let (Some(manager), Some(xid)) = (manager, xid) {
-                    manager.commit(xid);
-                }
+                apply_xids(&st, &xids, SnapshotManager::commit);
                 Ok(())
             }
             Err(error) => {
-                if let (Some(manager), Some(xid)) = (manager, xid) {
-                    manager.rollback(xid);
-                }
-                let restored = undo.restore(db, runtime.as_ref());
-                if let Some(runtime) = &runtime {
-                    for collection in collections {
-                        runtime.invalidate_result_cache_for_table(collection);
-                    }
-                }
+                apply_xids(&st, &xids, SnapshotManager::rollback);
+                let restored = undo.restore(db, rt.as_ref());
+                invalidate_tables(rt.as_ref(), &colls);
                 restored?;
                 Err(error)
             }
         }
     }
+}
+
+enum DecodedTransaction {
+    Catalog(Box<ChangeRecord>),
+    Dml(Vec<ChangeRecord>),
 }
 
 pub(crate) fn range_position_hash(record: &ChangeRecord) -> [u8; 32] {
@@ -2616,318 +1978,1446 @@ fn hex_digest(bytes: &[u8; 32]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replication::cdc::ChangeOperation;
-    use crate::storage::{EntityData, EntityId, EntityKind, RedDB, RowData, UnifiedEntity};
-    use reddb_types::Value;
-    use std::sync::Arc;
-
+    use crate::application::entity::metadata_to_json;
+    use crate::ec::{config::EcFieldConfig, consolidation};
+    use crate::replication::cdc::{change_record_from_entity, ChangeOperation as Op};
+    use crate::replication::ReplicationConfig;
+    use crate::storage::unified::store::ROW_VERSION_WALKS;
+    use crate::storage::{EntityData, RowData};
+    use crate::RedDBOptions;
+    use std::path::{Path, PathBuf};
+    use ApplyMode as Mode;
+    use ApplyOutcome as Out;
+    use LogicalApplyError as Lae;
+    fn eid(id: u64) -> EntityId {
+        EntityId::new(id)
+    }
+    fn ap(lsn: u64) -> LogicalChangeApplier {
+        LogicalChangeApplier::new(lsn)
+    }
+    fn mem_rt() -> RedDBRuntime {
+        RedDBRuntime::with_options(RedDBOptions::in_memory()).unwrap()
+    }
+    fn open_db() -> (RedDB, tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logical.rdb");
+        (RedDB::open(&path).unwrap(), dir, path)
+    }
+    fn get_row(st: &UnifiedStore, c: &str, id: u64) -> Option<UnifiedEntity> {
+        st.try_get(c, eid(id), usize::MAX).unwrap()
+    }
+    fn get_meta(st: &UnifiedStore, c: &str, id: u64) -> Option<Metadata> {
+        st.try_get_metadata(c, eid(id), usize::MAX).unwrap()
+    }
+    fn row_applied(row: &UnifiedEntity) -> Option<&Value> {
+        row.data.as_row().unwrap().get_field("applied")
+    }
+    fn walks() -> usize {
+        ROW_VERSION_WALKS.with(|w| w.get())
+    }
+    fn reset_walks() {
+        ROW_VERSION_WALKS.with(|w| w.set(0));
+    }
+    fn rows_n(rt: &RedDBRuntime, sql: &str) -> usize {
+        rt.rows(sql).len()
+    }
+    struct TestApplier {
+        db: RedDB,
+        _dir: tempfile::TempDir,
+        ap: LogicalChangeApplier,
+    }
+    impl TestApplier {
+        fn new() -> Self {
+            let (db, _dir, _) = open_db();
+            Self {
+                db,
+                _dir,
+                ap: ap(0),
+            }
+        }
+        fn with_metrics() -> (Self, Arc<ReplicaApplyMetrics>) {
+            let (db, _dir, _) = open_db();
+            let m = Arc::new(ReplicaApplyMetrics::default());
+            (
+                Self {
+                    db,
+                    _dir,
+                    ap: LogicalChangeApplier::with_metrics(0, Arc::clone(&m)),
+                },
+                m,
+            )
+        }
+        fn ok(&self, r: &ChangeRecord) -> Out {
+            self.ap.apply(&self.db, r, Mode::Replica).unwrap()
+        }
+        fn err(&self, r: &ChangeRecord) -> Lae {
+            self.ap.apply(&self.db, r, Mode::Replica).unwrap_err()
+        }
+        fn fok(&self, r: &ChangeRecord, a: &RangeAuthority) -> Out {
+            self.ap
+                .apply_fenced(&self.db, r, Mode::Replica, Some(a))
+                .unwrap()
+        }
+        fn ferr(&self, r: &ChangeRecord, m: Mode, a: &RangeAuthority) -> Lae {
+            self.ap.apply_fenced(&self.db, r, m, Some(a)).unwrap_err()
+        }
+        fn batch(&self, rs: &[ChangeRecord], a: &RangeAuthority) -> Result<usize, Lae> {
+            self.ap
+                .apply_fenced_batch(&self.db, rs, Mode::Replica, Some(a))
+        }
+        fn lsn(&self) -> u64 {
+            self.ap.last_applied_lsn()
+        }
+        fn term(&self) -> u64 {
+            self.ap.last_applied_term()
+        }
+        fn frontier(&self) -> u64 {
+            self.ap.received_frontier_lsn()
+        }
+        fn fenced_n(&self) -> u64 {
+            self.ap.metrics().fenced_total.load(Ordering::Relaxed)
+        }
+    }
+    fn dev_opts(path: PathBuf) -> RedDBOptions {
+        RedDBOptions::persistent(path)
+            .with_storage_profile(
+                crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
+            )
+            .unwrap()
+            .with_background_work(false)
+            .with_replica_loop_enabled(false)
+            .with_auto_checkpoint(0)
+    }
+    fn row_entity(
+        table: &str,
+        id: u64,
+        lid: u64,
+        ts: u64,
+        seq: u64,
+        cols: &[(&str, Value)],
+    ) -> UnifiedEntity {
+        let (ns, vs): (Vec<_>, Vec<_>) = cols
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .unzip();
+        let mut e = UnifiedEntity::new(
+            eid(id),
+            EntityKind::TableRow {
+                table: Arc::from(table),
+                row_id: lid,
+            },
+            EntityData::Row(RowData::with_names(vs, ns)),
+        );
+        if lid != id {
+            e.set_logical_id(eid(lid));
+        }
+        (e.created_at, e.updated_at, e.sequence_id) = (ts, ts, seq);
+        e
+    }
+    fn row_rec(
+        lsn: u64,
+        op: Op,
+        coll: &str,
+        kind: &str,
+        e: &UnifiedEntity,
+        fv: u32,
+    ) -> ChangeRecord {
+        change_record_from_entity(lsn, 100 + lsn, op, coll, kind, e, fv, None)
+    }
+    fn record(lsn: u64, payload: &[u8]) -> ChangeRecord {
+        let cols = [
+            ("id", Value::UnsignedInteger(lsn)),
+            ("payload", Value::Blob(payload.to_vec())),
+        ];
+        let e = row_entity("users", lsn, lsn, 100 + lsn, lsn, &cols);
+        row_rec(
+            lsn,
+            Op::Insert,
+            "users",
+            "row",
+            &e,
+            crate::api::REDDB_FORMAT_VERSION,
+        )
+    }
+    fn del_rec(lsn: u64, coll: &str, entity_id: u64) -> ChangeRecord {
+        ChangeRecord {
+            term: crate::replication::DEFAULT_REPLICATION_TERM,
+            lsn,
+            timestamp: 100 + lsn,
+            operation: Op::Delete,
+            collection: coll.to_string(),
+            entity_id,
+            entity_kind: "row".into(),
+            ..Default::default()
+        }
+    }
+    fn kv_ins(lsn: u64, id: u64, k: &str, v: &str, fv: u32) -> ChangeRecord {
+        let cols = [("key", Value::text(k)), ("value", Value::text(v))];
+        let e = row_entity("cache", id, id, 100 + lsn, lsn, &cols);
+        row_rec(lsn, Op::Insert, "cache", "kv", &e, fv)
+    }
+    fn kv_rep(lsn: u64, old: u64, new: u64, k: &str, v: &str, fv: u32) -> ChangeRecord {
+        let members = vec![
+            del_rec(lsn, "cache", old).encode_compact(),
+            kv_ins(lsn, new, k, v, fv).encode_compact(),
+        ];
+        let mut env = ChangeRecord::for_refresh(lsn, 100 + lsn, "", members);
+        (env.operation, env.entity_kind) = (Op::Transaction, "transaction".into());
+        env
+    }
+    fn fence(range_id: u64, min_term: u64, min_ownership_epoch: u64) -> RangeAuthority {
+        RangeAuthority {
+            range_id,
+            min_term,
+            min_ownership_epoch,
+        }
+    }
+    fn stamped(lsn: u64, term: u64, rid: u64, epoch: u64, payload: &[u8]) -> ChangeRecord {
+        record(lsn, payload)
+            .with_range_authority(rid, epoch)
+            .with_term(term)
+    }
+    fn apply_ok(a: &LogicalChangeApplier, db: &RedDB, r: &ChangeRecord) -> Out {
+        a.apply(db, r, Mode::Replica).unwrap()
+    }
+    fn fail_wal(db: &RedDB) {
+        db.store()
+            .test_fail_deferred_wal_append
+            .store(true, Ordering::Release);
+    }
+    fn wal_fail_flag(rt: &RedDBRuntime) -> bool {
+        rt.db()
+            .store()
+            .test_fail_deferred_wal_append
+            .load(Ordering::Acquire)
+    }
+    fn publish_lsn<'a>(
+        st: &'a UnifiedStore,
+        lsn: u64,
+    ) -> impl FnMut(DeferredStoreWalActions) -> RedDBResult<()> + 'a {
+        move |actions| {
+            let ctrl = crate::json!({"last_applied_lsn": lsn});
+            st.publish_replica_control_with_wal(&[], &ctrl, actions)
+                .map_err(RedDBError::from)
+        }
+    }
+    fn batch_with_lsn(
+        a: &LogicalChangeApplier,
+        rt: &RedDBRuntime,
+        rs: &[ChangeRecord],
+    ) -> Result<usize, Lae> {
+        let db = rt.db();
+        let st = db.store();
+        let mut p = publish_lsn(&st, rs.last().unwrap().lsn);
+        a.apply_replica_batch_with_progress(&db, rs, None, Some(&mut p))
+    }
+    fn seed_wallet(rt: &RedDBRuntime) -> EntityId {
+        rt.db()
+            .row("wallets", vec![("balance", Value::Float(10.0))])
+            .save()
+            .unwrap()
+    }
+    fn ec_pair(rt: &RedDBRuntime, id: EntityId) -> (f64, u64) {
+        let s = rt.ec_status("wallets", "balance", id.raw());
+        (s.consolidated, s.pending_transactions)
+    }
+    fn consolidate_updates(
+        st: &UnifiedStore,
+        cfg: &EcFieldConfig,
+        id: u64,
+        lsn: u64,
+        meta: Option<crate::json::Value>,
+    ) -> (u64, Vec<ChangeRecord>) {
+        let mut ms = Vec::new();
+        let fv = st.format_version();
+        let res = consolidation::consolidate_with(st, cfg, Some(id), |rows| {
+            for (c, row, _) in rows.replacements {
+                ms.push(change_record_from_entity(
+                    lsn,
+                    100 + lsn,
+                    Op::Update,
+                    c,
+                    "row",
+                    &row,
+                    fv,
+                    meta.clone(),
+                ));
+            }
+            Ok(())
+        })
+        .unwrap();
+        (res.errors, ms)
+    }
+    fn ts_point(
+        id: u64,
+        metric: &str,
+        series_id: Option<u64>,
+        timestamp_ns: u64,
+        value: f64,
+        fields: std::collections::HashMap<String, Value>,
+    ) -> UnifiedEntity {
+        let kind = crate::storage::TimeSeriesPointKind {
+            series: "samples".into(),
+            metric: metric.into(),
+        };
+        let data = crate::storage::TimeSeriesData {
+            metric: metric.into(),
+            series_id,
+            timestamp_ns,
+            value,
+            fields,
+            ..Default::default()
+        };
+        UnifiedEntity::new(
+            eid(id),
+            EntityKind::TimeSeriesPoint(Box::new(kind)),
+            EntityData::TimeSeries(Box::new(data)),
+        )
+    }
+    fn apply_del_miss(db: &RedDB, coll: &str, id: u64) -> u64 {
+        let m = ReplicaApplyMetrics::default();
+        LogicalChangeApplier::apply_record_with_metrics(
+            db,
+            &del_rec(1, coll, id),
+            Mode::Replica,
+            &m,
+        )
+        .unwrap();
+        m.apply_miss_total.load(Ordering::Relaxed)
+    }
     #[test]
     fn b196_a_refresh_tells_the_replica_whose_rows_it_holds() {
         use crate::runtime::continuous_materialized_view::view_ownership;
-
-        let db = RedDB::new();
-        let applier = LogicalChangeApplier::new(0);
-        let apply = |lsn: u64, metadata: Option<serde_json::Value>| {
-            let mut refresh = ChangeRecord::for_refresh(lsn, 1, "b196_mv", Vec::new());
-            refresh.metadata = metadata;
-            let refresh = ChangeRecord::decode(&refresh.encode()).expect("round trip");
-            applier
-                .apply(&db, &refresh, ApplyMode::Replica)
-                .expect("apply");
+        let (db, a) = (RedDB::new(), ap(0));
+        let apply = |lsn, meta| {
+            let mut r = ChangeRecord::for_refresh(lsn, 1, "b196_mv", Vec::new());
+            r.metadata = meta;
+            apply_ok(&a, &db, &ChangeRecord::decode(&r.encode()).unwrap());
         };
-        let store = db.store();
+        let st = db.store();
         let owners = || {
-            view_ownership(&store, Some(&["b196_mv"]))
-                .expect("owners")
+            view_ownership(&st, Some(&["b196_mv"]))
+                .unwrap()
                 .into_iter()
-                .map(|view| view.tenant)
+                .map(|v| v.tenant)
                 .collect::<Vec<_>>()
         };
         let acme = vec![Some("acme".to_string())];
-        let owned_by = |tenant: Option<&str>| Some(serde_json::json!({ "owner_tenant": tenant }));
+        let owned = |t: Option<&str>| Some(serde_json::json!({ "owner_tenant": t }));
         apply(1, None);
         assert!(owners().is_empty());
-        apply(2, owned_by(Some("acme")));
+        apply(2, owned(Some("acme")));
         assert_eq!(owners(), acme);
         apply(3, None);
         assert_eq!(owners(), acme);
-        apply(4, owned_by(Some("acme")));
+        apply(4, owned(Some("acme")));
         assert_eq!(owners(), acme);
-        apply(5, owned_by(Some("victim")));
+        apply(5, owned(Some("victim")));
         assert_eq!(owners(), [Some("victim".to_string())]);
-        apply(6, owned_by(None));
+        apply(6, owned(None));
         assert!(owners().is_empty());
     }
-
     #[test]
     fn a_table_with_a_primary_key_can_arrive_twice() {
-        let primary =
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("primary");
-        let replica = RedDB::new();
+        let (pri, rep) = (mem_rt(), RedDB::new());
         for turn in 0..20 {
             let name = format!("made{turn}");
-            primary.exec(&format!(
+            pri.exec(&format!(
                 "CREATE TABLE {name} (id INTEGER PRIMARY KEY, note TEXT)"
             ));
-            let contract = primary.db().collection_contract(&name).expect("contract");
-            let record = |contract: crate::physical::CollectionContract| {
-                let mut record = record(1, b"");
-                record.operation = ChangeOperation::CreateTable;
-                record.collection = name.clone();
-                record.entity_id = 0;
-                record.entity_bytes =
-                    Some(crate::physical::serialize_collection_contracts(&[contract]));
-                record.metadata = None;
-                record
+            let contract = pri.db().collection_contract(&name).unwrap();
+            let rec = |c: CollectionContract| ChangeRecord {
+                operation: Op::CreateTable,
+                collection: name.clone(),
+                entity_id: 0,
+                entity_bytes: Some(crate::physical::serialize_collection_contracts(&[c])),
+                metadata: None,
+                ..record(1, b"")
             };
             for _ in 0..2 {
-                apply_catalog_create(&replica, &record(contract.clone())).expect("same table");
+                apply_catalog_create(&rep, &rec(contract.clone())).unwrap();
             }
             let mut other = contract;
             other.append_only = !other.append_only;
-            let refused = apply_catalog_create(&replica, &record(other)).expect_err("another one");
-            assert!(refused.to_string().contains("conflicts with"), "{refused}");
+            let err = apply_catalog_create(&rep, &rec(other))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("conflicts with"));
         }
     }
-
     #[test]
     fn transaction_members_become_visible_together() {
-        let replica =
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
-        replica.exec("CREATE TABLE users (id INT, payload BLOB)");
-        assert!(replica
-            .exec("SELECT id FROM users")
-            .result
-            .records
-            .is_empty());
-        let applier = Arc::new(LogicalChangeApplier::new(0));
-        let barrier = Arc::new(std::sync::Barrier::new(2));
-        *applier
-            .metrics()
-            .transaction_member_barrier
-            .lock()
-            .expect("barrier mutex") = Some(barrier.clone());
-        let transaction =
-            ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
-        let writer = replica.clone();
-        let worker = std::thread::spawn(move || {
-            applier.apply(writer.db().as_ref(), &transaction, ApplyMode::Replica)
-        });
-        barrier.wait();
-        let during = replica.execute_query("SELECT id FROM users");
-        barrier.wait();
-        worker
-            .join()
-            .expect("apply worker")
-            .expect("apply transaction");
-        assert!(during.expect("concurrent query").result.records.is_empty());
-        assert_eq!(replica.exec("SELECT id FROM users").result.records.len(), 2);
+        let rep = mem_rt();
+        rep.exec("CREATE TABLE users (id INT, payload BLOB)");
+        assert_eq!(rows_n(&rep, "SELECT id FROM users"), 0);
+        let a = Arc::new(ap(0));
+        let bar = Arc::new(std::sync::Barrier::new(2));
+        *a.metrics().transaction_member_barrier.lock().unwrap() = Some(bar.clone());
+        let tx = ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
+        let w = rep.clone();
+        let h = std::thread::spawn(move || a.apply(w.db().as_ref(), &tx, Mode::Replica));
+        bar.wait();
+        let during = rep.execute_query("SELECT id FROM users");
+        bar.wait();
+        h.join().unwrap().unwrap();
+        assert!(during.unwrap().result.records.is_empty());
+        assert_eq!(rows_n(&rep, "SELECT id FROM users"), 2);
     }
-
     #[test]
     fn a_large_row_can_be_replaced_in_one_transaction() {
-        let replica =
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("replica");
-        let applier = LogicalChangeApplier::new(0);
+        let (rep, a) = (mem_rt(), ap(0));
         let large = vec![7; 17 * 1024 * 1024];
         let replace = |lsn: u64| {
-            let mut deletion = record(lsn, b"");
-            deletion.operation = ChangeOperation::Delete;
-            deletion.entity_id = lsn - 1;
-            deletion.entity_bytes = None;
-            ChangeRecord::for_transaction(lsn, 1, vec![deletion, record(lsn, &large)])
+            let del = ChangeRecord {
+                operation: Op::Delete,
+                entity_id: lsn - 1,
+                entity_bytes: None,
+                ..record(lsn, b"")
+            };
+            ChangeRecord::for_transaction(lsn, 1, vec![del, record(lsn, &large)])
         };
-        let db = replica.db();
-        applier
-            .apply(db.as_ref(), &record(1, b"small"), ApplyMode::Replica)
-            .expect("row");
-        applier
-            .apply(db.as_ref(), &replace(2), ApplyMode::Replica)
-            .expect("replacement alone");
-        applier
-            .apply_replica_batch(db.as_ref(), &[replace(3), record(4, b"small")], None)
-            .expect("replacement in a batch");
-        let rows = db.store().get_collection("users").expect("rows");
-        let live = rows.query_all(|row| row.xmax == 0);
-        let mut ids: Vec<_> = live.iter().map(|row| row.id.raw()).collect();
+        let db = rep.db();
+        apply_ok(&a, db.as_ref(), &record(1, b"small"));
+        apply_ok(&a, db.as_ref(), &replace(2));
+        a.apply_replica_batch(db.as_ref(), &[replace(3), record(4, b"small")], None)
+            .unwrap();
+        let mgr = db.store().get_collection("users").unwrap();
+        let mut ids: Vec<_> = mgr
+            .query_all(|r| r.xmax == 0)
+            .iter()
+            .map(|r| r.id.raw())
+            .collect();
         ids.sort_unstable();
         assert_eq!(ids, [3, 4]);
     }
-
     #[test]
     fn transaction_retry_supersedes_versions_from_aborted_apply() {
-        let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory replica should open");
-        replica.exec("CREATE TABLE users (id INT, payload BLOB)");
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(
-                replica.db().as_ref(),
-                &record(1, b"old"),
-                ApplyMode::Replica,
-            )
-            .expect("initial record should apply");
-        let mut update = record(2, b"new");
-        let mut entity = UnifiedStore::deserialize_entity(
-            update
-                .entity_bytes
-                .as_ref()
-                .expect("update record should contain an entity"),
-            crate::api::REDDB_FORMAT_VERSION,
-        )
-        .expect("update entity should deserialize");
-        entity.set_logical_id(EntityId::new(1));
-        update.entity_bytes = Some(UnifiedStore::serialize_entity(
-            &entity,
-            replica.db().store().format_version(),
+        let (rep, a) = (mem_rt(), ap(0));
+        rep.exec("CREATE TABLE users (id INT, payload BLOB)");
+        let db = rep.db();
+        apply_ok(&a, db.as_ref(), &record(1, b"old"));
+        let mut upd = record(2, b"new");
+        let b = upd.entity_bytes.as_ref().unwrap();
+        let mut e = UnifiedStore::deserialize_entity(b, crate::api::REDDB_FORMAT_VERSION).unwrap();
+        e.set_logical_id(eid(1));
+        upd.entity_bytes = Some(UnifiedStore::serialize_entity(
+            &e,
+            db.store().format_version(),
         ));
-        update.operation = ChangeOperation::Update;
-        let transaction = ChangeRecord::for_transaction(2, 1, vec![update]);
-        replica
-            .db()
-            .store()
-            .test_fail_deferred_wal_append
-            .store(true, Ordering::Release);
-        assert!(applier
-            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .is_err());
-        assert_eq!(replica.exec("SELECT * FROM users").result.records.len(), 1);
-        applier
-            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .expect("transaction retry should apply");
-        let versions = replica
-            .db()
+        upd.operation = Op::Update;
+        let tx = ChangeRecord::for_transaction(2, 1, vec![upd]);
+        fail_wal(db.as_ref());
+        assert!(a.apply(db.as_ref(), &tx, Mode::Replica).is_err());
+        assert_eq!(rows_n(&rep, "SELECT * FROM users"), 1);
+        apply_ok(&a, db.as_ref(), &tx);
+        let vs = db
             .store()
             .get_collection("users")
-            .expect("users collection should exist")
+            .unwrap()
             .query_all(|_| true);
-        assert_eq!(
-            replica.exec("SELECT * FROM users").result.records.len(),
-            1,
-            "versions: {:?}",
-            versions
-                .iter()
-                .map(|row| (row.id, row.logical_id(), row.xmin, row.xmax))
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(applier.last_applied_lsn(), 2);
+        let dbg: Vec<_> = vs
+            .iter()
+            .map(|r| (r.id, r.logical_id(), r.xmin, r.xmax))
+            .collect();
+        assert_eq!(rows_n(&rep, "SELECT * FROM users"), 1, "versions: {dbg:?}");
+        assert_eq!(a.last_applied_lsn(), 2);
     }
-
     #[test]
     fn updates_do_not_read_the_whole_table_for_each_row() {
-        use crate::storage::unified::store::ROW_VERSION_WALKS;
-
         const ROWS: u64 = 40;
-        let (db, path) = open_db();
-        let version = |db: &RedDB, lsn: u64, id: u64, row: u64| {
-            let mut entity = table_row_entity(row);
-            entity.id = EntityId::new(id);
-            entity.set_logical_id(EntityId::new(row));
-            entity.set_xmin(lsn);
-            entity.sequence_id = lsn;
-            let operation = if id == row {
-                ChangeOperation::Insert
-            } else {
-                ChangeOperation::Update
-            };
-            change_record_from_entity(
-                lsn,
-                100 + lsn,
-                operation,
-                "users",
-                "row",
-                &entity,
-                db.store().format_version(),
-                None,
-            )
-        };
+        let (db, _dir, path) = open_db();
         let live = |db: &RedDB| {
             let mut rows = Vec::new();
-            db.store()
-                .get_collection("users")
-                .expect("users")
-                .try_for_each_entity(usize::MAX, |row| {
-                    if row.xmax == 0 {
-                        rows.push((row.logical_id().raw(), row.id.raw()));
-                    }
-                    true
-                })
-                .expect("read");
+            let mgr = db.store().get_collection("users").unwrap();
+            mgr.try_for_each_entity(usize::MAX, |r| {
+                if r.xmax == 0 {
+                    rows.push((r.logical_id().raw(), r.id.raw()));
+                }
+                true
+            })
+            .unwrap();
             rows.sort_unstable();
             rows
         };
-        let apply = |db: &RedDB, applier: &LogicalChangeApplier, lsn: u64, id: u64, row: u64| {
-            applier
-                .apply(db, &version(db, lsn, id, row), ApplyMode::Replica)
-                .expect("apply");
-        };
-        let applier = LogicalChangeApplier::new(0);
-        for row in 1..=ROWS {
-            apply(&db, &applier, row, row, row);
-        }
-        ROW_VERSION_WALKS.with(|walks| walks.set(0));
-        let mut lsn = ROWS;
-        for round in 1..=3 {
+        let exp = |base: u64| -> Vec<_> { (1..=ROWS).map(|r| (r, base + r)).collect() };
+        let run = |db: &RedDB, a: &LogicalChangeApplier, lsn: &mut u64, base: u64, each: bool| {
+            let fv = db.store().format_version();
             for row in 1..=ROWS {
-                lsn += 1;
-                apply(&db, &applier, lsn, round * 1000 + row, row);
+                *lsn += 1;
+                let id = base + row;
+                let mut e = row_entity(
+                    "users",
+                    id,
+                    row,
+                    100 + row,
+                    *lsn,
+                    &[("id", Value::UnsignedInteger(row))],
+                );
+                e.set_xmin(*lsn);
+                let op = if id == row { Op::Insert } else { Op::Update };
+                apply_ok(a, db, &row_rec(*lsn, op, "users", "row", &e, fv));
+                if each {
+                    assert_eq!(live(db).len(), ROWS as usize);
+                }
+            }
+        };
+        let (a, mut lsn) = (ap(0), 0);
+        run(&db, &a, &mut lsn, 0, false);
+        reset_walks();
+        for round in 1..=3 {
+            run(&db, &a, &mut lsn, round * 1000, false);
+        }
+        assert_eq!(walks(), 1);
+        assert_eq!(live(&db), exp(3000));
+        reset_walks();
+        db.flush().unwrap();
+        drop(db);
+        let db = RedDB::open(&path).unwrap();
+        run(&db, &ap(lsn), &mut lsn, 4000, false);
+        assert_eq!(walks(), 1);
+        assert_eq!(live(&db), exp(4000));
+        db.flush().unwrap();
+        drop(db);
+        let db = RedDB::open(&path).unwrap();
+        assert_eq!(live(&db), exp(4000));
+        reset_walks();
+        run(&db, &ap(lsn), &mut lsn, 5000, true);
+        assert_eq!(walks(), 1);
+        assert_eq!(live(&db), exp(5000));
+        let mut replay = lsn - ROWS;
+        run(&db, &ap(replay), &mut replay, 5000, false);
+        assert_eq!(live(&db), exp(5000));
+    }
+    #[test]
+    fn failed_same_id_replay_restores_the_secondary_index() {
+        let rx = RedDBRuntime::mem();
+        rx.exec("CREATE TABLE users (balance INT)");
+        rx.exec("CREATE INDEX by_balance ON users (balance) USING BTREE");
+        let db = rx.db();
+        let chg = |lsn, op, val| {
+            let r = row_entity("users", 1, 1, 101, 1, &[("balance", Value::Integer(val))]);
+            row_rec(lsn, op, "users", "row", &r, db.store().format_version())
+        };
+        let check = |exp: [usize; 2]| {
+            let idxs = rx.index_store_ref().list_indices("users");
+            assert!(idxs.iter().any(|i| i.name == "by_balance"));
+            let q = |v| {
+                rows_n(
+                    &rx,
+                    &format!("SELECT balance FROM users WHERE balance = {v}"),
+                )
+            };
+            assert_eq!([q(10), q(17)], exp);
+        };
+        apply_ok(&ap(0), &db, &chg(1, Op::Insert, 10));
+        check([1, 0]);
+        let tx = ChangeRecord::for_transaction(2, 102, vec![chg(2, Op::Update, 17)]);
+        fail_wal(&db);
+        ap(1).apply(&db, &tx, Mode::Replica).expect_err("refuse");
+        check([1, 0]);
+        apply_ok(&ap(1), &db, &tx);
+        check([0, 1]);
+    }
+    fn assert_refused_wal(rx: &RedDBRuntime, a: &LogicalChangeApplier, prior: u64) {
+        assert!(!wal_fail_flag(rx));
+        assert_eq!(a.last_applied_lsn(), 1);
+        assert_eq!(rx.current_durable_logical_lsn(), prior);
+    }
+    fn reopen_rx(opts: &RedDBOptions, rx: RedDBRuntime, cp: bool) -> RedDBRuntime {
+        if cp {
+            rx.checkpoint().unwrap();
+        }
+        drop(rx);
+        RedDBRuntime::with_options(opts.clone()).unwrap()
+    }
+    #[test]
+    fn failed_same_id_counter_replay_restores_rows_and_progress_after_restart() {
+        for (batch, prog) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let opts = dev_opts(dir.path().join("receiver.rdb"));
+            let cfg = EcFieldConfig::new("wallets", "balance");
+            let log = cfg.tx_collection_name();
+            let seed = RedDBRuntime::with_options(opts.clone()).unwrap();
+            let id = seed_wallet(&seed);
+            let tx = seed
+                .ec_add("wallets", "balance", id.raw(), 7.0, None)
+                .unwrap();
+            let st = seed.db().store();
+            let before_m = metadata_from_json(&crate::json!({"source":"before"})).unwrap();
+            st.set_metadata("wallets", id, before_m).unwrap();
+            let after_j = crate::json!({"source":"after"});
+            let (errs, ms) = consolidate_updates(&st, &cfg, id.raw(), 2, Some(after_j.clone()));
+            assert_eq!((errs, ms.len()), (0, 2));
+            let wave = [
+                ChangeRecord::for_transaction(2, 102, ms.clone()),
+                ChangeRecord::for_transaction(3, 103, ms),
+            ];
+            seed.checkpoint().unwrap();
+            drop((st, seed));
+            let ropts = opts.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
+            let check = |rt: &RedDBRuntime, ok: bool| {
+                assert_eq!(ec_pair(rt, id), if ok { (17.0, 0) } else { (10.0, 1) });
+                let st = rt.db().store();
+                let (m, meta) = st
+                    .try_get_with_metadata(&log, eid(tx), usize::MAX)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(row_applied(&m), Some(&Value::Boolean(ok)));
+                let exp_m = if ok {
+                    after_j.clone()
+                } else {
+                    crate::json!({})
+                };
+                assert_eq!(metadata_to_json(&meta.unwrap_or_default()), exp_m);
+                let wm = get_meta(&st, "wallets", id.raw()).unwrap();
+                let src = if ok { "after" } else { "before" };
+                assert_eq!(metadata_to_json(&wm), crate::json!({"source": src}));
+            };
+            let replay = |rt: &RedDBRuntime, a: &LogicalChangeApplier| {
+                if !batch {
+                    return a.apply(&rt.db(), &wave[0], Mode::Replica).map(|_| ());
+                }
+                if prog {
+                    return batch_with_lsn(a, rt, &wave).map(|_| ());
+                }
+                a.apply_replica_batch_with_progress(&rt.db(), &wave, None, None)
+                    .map(|_| ())
+            };
+            let rx = RedDBRuntime::with_options(ropts.clone()).unwrap();
+            check(&rx, false);
+            let prior = rx.current_durable_logical_lsn();
+            let a = ap(1);
+            fail_wal(&rx.db());
+            replay(&rx, &a).expect_err("refuse");
+            assert_refused_wal(&rx, &a, prior);
+            check(&rx, false);
+            let rx = reopen_rx(&ropts, rx, true);
+            check(&rx, false);
+            assert_eq!(rx.current_durable_logical_lsn(), prior);
+            for _ in 0..2 {
+                let a = ap(1);
+                replay(&rx, &a).unwrap();
+                assert_eq!(a.last_applied_lsn(), if batch { 3 } else { 2 });
+                check(&rx, true);
+            }
+            let rx = reopen_rx(&ropts, rx, false);
+            check(&rx, true);
+            if prog {
+                assert_eq!(rx.current_durable_logical_lsn(), 3);
             }
         }
-        assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
-        let expected: Vec<_> = (1..=ROWS).map(|row| (row, 3000 + row)).collect();
-        assert_eq!(live(&db), expected);
-        ROW_VERSION_WALKS.with(|walks| walks.set(0));
-        db.flush().expect("flush");
-        drop(db);
-        let db = RedDB::open(&path).expect("reopen");
-        let applier = LogicalChangeApplier::new(lsn);
-        for row in 1..=ROWS {
-            lsn += 1;
-            apply(&db, &applier, lsn, 4000 + row, row);
-        }
-        assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
-        let expected: Vec<_> = (1..=ROWS).map(|row| (row, 4000 + row)).collect();
-        assert_eq!(live(&db), expected);
-        db.flush().expect("flush");
-        drop(db);
-        let db = RedDB::open(&path).expect("reopen");
-        assert_eq!(live(&db), expected);
-        ROW_VERSION_WALKS.with(|walks| walks.set(0));
-        let applier = LogicalChangeApplier::new(lsn);
-        for row in 1..=ROWS {
-            lsn += 1;
-            apply(&db, &applier, lsn, 5000 + row, row);
-            assert_eq!(live(&db).len(), expected.len());
-        }
-        assert_eq!(ROW_VERSION_WALKS.with(|walks| walks.get()), 1);
-        let expected: Vec<_> = (1..=ROWS).map(|row| (row, 5000 + row)).collect();
-        assert_eq!(live(&db), expected);
-        let applier = LogicalChangeApplier::new(lsn - ROWS);
-        for row in 1..=ROWS {
-            apply(&db, &applier, lsn - ROWS + row, 5000 + row, row);
-        }
-        assert_eq!(live(&db), expected);
-        drop(db);
-        let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
     }
-
+    #[test]
+    fn failed_mixed_replay_restores_the_predecessor_of_a_new_version() {
+        check_failed_version_replay(true);
+    }
+    #[test]
+    fn failed_update_only_replay_restores_the_predecessor_of_a_new_version() {
+        check_failed_version_replay(false);
+    }
+    fn check_failed_version_replay(mixed: bool) {
+        let rx = RedDBRuntime::mem();
+        let db = rx.db();
+        let st = db.store();
+        let fv = st.format_version();
+        let chg = |id, lid| {
+            let cols = [("id", Value::UnsignedInteger(id))];
+            let r = row_entity("users", id, lid, 100 + id, id, &cols);
+            let op = if id == lid { Op::Insert } else { Op::Update };
+            row_rec(id, op, "users", "row", &r, fv)
+        };
+        let a = ap(0);
+        apply_ok(&a, &db, &chg(1, 1));
+        let wave = if mixed {
+            vec![
+                chg(2, 2),
+                chg(3, 1),
+                ChangeRecord::for_transaction(4, 104, vec![chg(4, 4)]),
+            ]
+        } else {
+            vec![chg(2, 1)]
+        };
+        let mut refused = false;
+        let mut pub_fn = |_: DeferredStoreWalActions| {
+            refused = true;
+            Err(err_int("refused progress"))
+        };
+        a.apply_replica_batch_with_progress(&db, &wave, None, Some(&mut pub_fn))
+            .expect_err("refuse");
+        assert!(refused);
+        assert_eq!(a.last_applied_lsn(), 1);
+        assert_eq!(get_row(&st, "users", 1).unwrap().xmax, 0);
+        for id in 2..=4 {
+            assert!(get_row(&st, "users", id).is_none());
+        }
+        let mut pub_fn = |_| Ok(());
+        a.apply_replica_batch_with_progress(&db, &wave, None, Some(&mut pub_fn))
+            .unwrap();
+        assert_eq!(a.last_applied_lsn(), wave.last().unwrap().lsn);
+        let head = st
+            .get_table_row_by_logical_id("users", EntityId::new(1))
+            .unwrap();
+        assert_eq!(head.id.raw(), if mixed { 3 } else { 2 });
+        assert_eq!(head.xmax, 0);
+    }
+    #[test]
+    fn failed_mixed_counter_replay_removes_new_marker_before_restart_and_retry() {
+        check_counter_replay_after_refused_progress(2);
+    }
+    #[test]
+    fn failed_plain_counter_replay_removes_new_marker_before_restart_and_retry() {
+        check_counter_replay_after_refused_progress(1);
+    }
+    fn check_counter_replay_after_refused_progress(batch_len: usize) {
+        use crate::ec::transactions::{set_applied, transaction_row, EcOperation};
+        use crate::storage::unified::store::RowPublication;
+        let dir = tempfile::tempdir().unwrap();
+        let opts = dev_opts(dir.path().join("receiver.rdb"));
+        let seed = RedDBRuntime::with_options(opts.clone()).unwrap();
+        let id = seed_wallet(&seed);
+        let st = seed.db().store();
+        let cfg = EcFieldConfig::new("wallets", "balance");
+        let log = cfg.tx_collection_name();
+        let marker = transaction_row(&st, &log, id.raw(), "balance", 7.0, EcOperation::Add, None);
+        let wallet = get_row(&st, "wallets", id.raw()).unwrap();
+        let mut applied = marker.clone();
+        set_applied(&mut applied, true, true).unwrap();
+        let mut rows = RowPublication {
+            replacements: vec![(log.clone(), applied, None)],
+            ..Default::default()
+        };
+        consolidation::set_counter_value(&mut rows, &st, &cfg, wallet, 17.0).unwrap();
+        let fv = st.format_version();
+        let ms = rows
+            .replacements
+            .iter()
+            .map(|(c, r, _)| row_rec(3, Op::Update, c, "row", r, fv))
+            .collect();
+        let wave = [
+            row_rec(2, Op::Insert, &log, "row", &marker, fv),
+            ChangeRecord::for_transaction(3, 103, ms),
+        ];
+        let batch = &wave[..batch_len];
+        seed.checkpoint().unwrap();
+        drop((st, seed));
+        let ropts = opts.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
+        let check = |rt: &RedDBRuntime, bal: f64, pend: u64, ok: Option<bool>| {
+            assert_eq!(ec_pair(rt, id), (bal, pend));
+            let row = get_row(&rt.db().store(), &log, marker.id.raw());
+            if let Some(a) = ok {
+                assert_eq!(row_applied(&row.unwrap()), Some(&Value::Boolean(a)));
+            } else {
+                assert!(row.is_none());
+            }
+        };
+        let rx = RedDBRuntime::with_options(ropts.clone()).unwrap();
+        check(&rx, 10.0, 0, None);
+        let prior = rx.current_durable_logical_lsn();
+        for _ in 0..2 {
+            let a = ap(1);
+            fail_wal(&rx.db());
+            batch_with_lsn(&a, &rx, batch).expect_err("refuse");
+            assert_refused_wal(&rx, &a, prior);
+            check(&rx, 10.0, 0, None);
+        }
+        let rx = reopen_rx(&ropts, rx, true);
+        assert_eq!(rx.current_durable_logical_lsn(), prior);
+        check(&rx, 10.0, 0, None);
+        let a = ap(1);
+        assert_eq!(batch_with_lsn(&a, &rx, batch).unwrap(), batch_len);
+        if batch_len == 1 {
+            assert_eq!(a.last_applied_lsn(), 2);
+            check(&rx, 10.0, 1, Some(false));
+            assert_eq!(batch_with_lsn(&a, &rx, &wave[1..]).unwrap(), 1);
+        }
+        assert_eq!(a.last_applied_lsn(), 3);
+        check(&rx, 17.0, 0, Some(true));
+        let rx = reopen_rx(&ropts, rx, false);
+        assert_eq!(rx.current_durable_logical_lsn(), 3);
+        check(&rx, 17.0, 0, Some(true));
+    }
+    #[test]
+    fn replay_of_existing_counter_markers_walks_versions_once_per_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
+            .with_background_work(false)
+            .with_auto_checkpoint(0);
+        let seed = RedDBRuntime::with_options(opts.clone()).unwrap();
+        let id = seed_wallet(&seed);
+        let add = || {
+            for _ in 0..100 {
+                seed.ec_add("wallets", "balance", id.raw(), 1.0, None)
+                    .unwrap();
+            }
+        };
+        add();
+        let c = seed
+            .ec_consolidate("wallets", "balance", Some(id.raw()))
+            .unwrap();
+        assert_eq!(c.transactions_applied, 100);
+        add();
+        let cfg = EcFieldConfig::new("wallets", "balance");
+        let st = seed.db().store();
+        let (_, ms) = consolidate_updates(&st, &cfg, id.raw(), 1, None);
+        assert_eq!(ms.len(), 101);
+        let tx = ChangeRecord::for_transaction(1, 101, ms);
+        seed.checkpoint().unwrap();
+        drop((st, seed));
+        let rx = RedDBRuntime::with_options(opts).unwrap();
+        reset_walks();
+        apply_ok(&ap(0), &rx.db(), &tx);
+        assert!(walks() <= 2);
+        assert_eq!(ec_pair(&rx, id), (210.0, 0));
+    }
+    #[test]
+    fn failed_replay_cannot_hide_an_already_committed_transaction() {
+        let rep = mem_rt();
+        rep.exec("CREATE TABLE users (id INT, payload BLOB)");
+        let tx = ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
+        let db = rep.db();
+        apply_ok(&ap(0), db.as_ref(), &tx);
+        fail_wal(db.as_ref());
+        assert!(ap(0).apply(db.as_ref(), &tx, Mode::Replica).is_err());
+        assert_eq!(rows_n(&rep, "SELECT * FROM users"), 2);
+    }
+    #[test]
+    fn a_replica_refuses_an_insert_without_its_row() {
+        let t = TestApplier::new();
+        for op in [Op::Insert, Op::Update] {
+            let mut r = del_rec(1, "users", 50);
+            r.operation = op;
+            t.err(&r);
+        }
+        assert_eq!(t.lsn(), 0);
+        t.ok(&del_rec(1, "users", 50));
+        assert_eq!(t.lsn(), 1);
+    }
+    #[test]
+    fn delete_against_missing_collection_records_apply_miss() {
+        let (db, _dir, _) = open_db();
+        assert_eq!(apply_del_miss(&db, "no_such_collection", 42), 1);
+    }
+    #[test]
+    fn delete_against_missing_entity_records_apply_miss() {
+        let (db, _dir, _) = open_db();
+        let _ = db.store().get_or_create_collection("users");
+        assert_eq!(apply_del_miss(&db, "users", 9999), 1);
+    }
+    #[test]
+    fn delete_of_present_target_records_no_apply_miss() {
+        let (db, _dir, _) = open_db();
+        let st = db.store();
+        let _ = st.get_or_create_collection("users");
+        let e = row_entity("users", 1, 1, 101, 1, &[("id", Value::UnsignedInteger(1))]);
+        let id = st.insert_auto("users", e).unwrap();
+        assert_eq!(apply_del_miss(&db, "users", id.raw()), 0);
+        assert!(st.get("users", id).is_none());
+    }
+    #[test]
+    fn stateful_apply_surfaces_delete_miss_via_metrics_handle() {
+        let (t, m) = TestApplier::with_metrics();
+        t.ok(&del_rec(1, "ghost", 7));
+        assert_eq!(m.apply_miss_total.load(Ordering::Relaxed), 1);
+        assert_eq!(t.lsn(), 1);
+    }
+    #[test]
+    fn throughput_counters_reflect_applied_bytes_and_records() {
+        let (t, m) = TestApplier::with_metrics();
+        let recs = [
+            record(1, b"hello"),
+            record(2, b"world-longer-payload"),
+            record(3, b"x"),
+        ];
+        let exp: u64 = recs
+            .iter()
+            .map(|r| r.entity_bytes.as_ref().map_or(0, |b| b.len() as u64))
+            .sum();
+        assert!(exp > 0);
+        for r in &recs {
+            assert_eq!(t.ok(r), Out::Applied);
+        }
+        assert_eq!(m.snapshot_throughput(), (exp, 3));
+        assert_eq!(t.ok(&recs[2]), Out::Idempotent);
+        assert_eq!(m.snapshot_throughput(), (exp, 3));
+        t.ok(&del_rec(4, "ghost_collection", 999));
+        assert_eq!(m.snapshot_throughput(), (exp, 4));
+    }
+    #[test]
+    fn apply_advances_on_monotonic_lsn() {
+        let t = TestApplier::new();
+        assert_eq!(t.ok(&record(1, b"a")), Out::Applied);
+        assert_eq!(t.lsn(), 1);
+        assert_eq!(t.ok(&record(2, b"b")), Out::Applied);
+        assert_eq!(t.lsn(), 2);
+    }
+    #[test]
+    fn replay_publication_error_discards_the_prepared_insert_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = RedDBOptions::persistent(dir.path().join("replica.rdb"));
+        let db = RedDB::open_with_options(&opts).unwrap();
+        let st = db.store();
+        st.create_collection("users").unwrap();
+        let a = ap(0);
+        let mut r = record(1, b"row for retry");
+        let meta = crate::json!({"source": "primary"});
+        r.metadata = Some(crate::replication::cdc::server_json_to_wire_json(
+            meta.clone(),
+        ));
+        let mut fail = |actions: DeferredStoreWalActions| {
+            assert!(!actions.is_empty());
+            Err(err_int("injected relay write failure"))
+        };
+        assert!(a
+            .apply_fenced_with_progress(&db, &r, Mode::Replica, None, Some(&mut fail))
+            .is_err());
+        assert_eq!(a.last_applied_lsn(), 0);
+        assert!(get_row(&st, "users", r.entity_id).is_none());
+        let mut ok = publish_lsn(&st, 1);
+        let out = a
+            .apply_fenced_with_progress(&db, &r, Mode::Replica, None, Some(&mut ok))
+            .unwrap();
+        assert_eq!(out, Out::Applied);
+        assert_eq!(a.last_applied_lsn(), 1);
+        assert!(get_row(&st, "users", r.entity_id).is_some());
+        assert_eq!(
+            metadata_to_json(&st.get_metadata("users", eid(r.entity_id)).unwrap()),
+            meta
+        );
+    }
+    #[test]
+    fn bookmark_timeout_does_not_wait_for_inflight_apply_lock() {
+        let a = Arc::new(ap(0));
+        let lock = a.apply_lock.lock().unwrap();
+        let r = Arc::clone(&a);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let bm = crate::replication::CausalBookmark::new(1, 1);
+            tx.send(r.wait_for_bookmark(&bm, Duration::from_millis(20)))
+                .unwrap();
+        });
+        let res = rx.recv_timeout(Duration::from_secs(2));
+        drop(lock);
+        h.join().unwrap();
+        assert!(matches!(
+            res.unwrap(),
+            Err(BookmarkWaitError::Timeout { .. })
+        ));
+    }
+    #[test]
+    fn apply_idempotent_on_duplicate_lsn_same_payload() {
+        let t = TestApplier::new();
+        let r = record(5, b"same");
+        t.ok(&r);
+        assert_eq!(t.ok(&r), Out::Idempotent);
+        assert_eq!(t.lsn(), 5);
+    }
+    #[test]
+    fn apply_fails_closed_on_lsn_collision_diff_payload() {
+        let t = TestApplier::new();
+        t.ok(&record(7, b"first"));
+        assert!(matches!(
+            t.err(&record(7, b"different")),
+            Lae::Divergence { lsn: 7, .. }
+        ));
+    }
+    #[test]
+    fn apply_fails_closed_on_same_lsn_different_term() {
+        let t = TestApplier::new();
+        t.ok(&record(7, b"same").with_term(1));
+        let err = t.err(&record(7, b"same").with_term(2));
+        assert!(matches!(
+            err,
+            Lae::Divergence {
+                lsn: 7,
+                expected_term: 1,
+                got_term: 2,
+                ..
+            }
+        ));
+        assert_eq!((t.term(), t.lsn()), (1, 7));
+    }
+    #[test]
+    fn apply_fences_stale_term_record() {
+        let t = TestApplier::new();
+        t.ok(&record(1, b"a").with_term(5));
+        assert_eq!((t.term(), t.lsn()), (5, 1));
+        let before = t.fenced_n();
+        let err = t.err(&record(2, b"b").with_term(4));
+        assert!(matches!(
+            err,
+            Lae::StaleTermFenced {
+                record_term: 4,
+                current_term: 5,
+                lsn: 2
+            }
+        ));
+        assert_eq!(err.kind(), ApplyErrorKind::Fenced);
+        assert_eq!(t.fenced_n(), before + 1);
+        assert_eq!((t.lsn(), t.term(), t.frontier()), (1, 5, 1));
+    }
+    #[test]
+    fn apply_admits_same_term_and_adopts_higher_term() {
+        let t = TestApplier::new();
+        t.ok(&record(1, b"a").with_term(3));
+        t.ok(&record(2, b"b").with_term(3));
+        assert_eq!(t.term(), 3);
+        t.ok(&record(3, b"c").with_term(7));
+        assert_eq!((t.term(), t.lsn()), (7, 3));
+        assert!(matches!(
+            t.err(&record(4, b"d").with_term(3)),
+            Lae::StaleTermFenced { .. }
+        ));
+    }
+    #[test]
+    fn apply_fenced_rejects_stale_ownership_epoch() {
+        let t = TestApplier::new();
+        let before = t.fenced_n();
+        let r = record(1, b"a").with_range_authority(7, 4);
+        let err = t.ferr(&r, Mode::Replica, &fence(7, 1, 5));
+        assert!(matches!(
+            err,
+            Lae::RangeFenced {
+                range_id: 7,
+                lsn: 1,
+                reason: RangeAdmitError::StaleOwnershipEpoch {
+                    record_epoch: 4,
+                    accepted_epoch: 5
+                },
+            }
+        ));
+        assert_eq!(err.kind(), ApplyErrorKind::Fenced);
+        assert_eq!((t.fenced_n(), t.lsn(), t.frontier()), (before + 1, 0, 0));
+    }
+    #[test]
+    fn apply_fenced_rejects_stale_range_term_on_restore() {
+        let t = TestApplier::new();
+        let err = t.ferr(&stamped(1, 4, 3, 9, b"a"), Mode::Restore, &fence(3, 6, 1));
+        assert!(matches!(
+            err,
+            Lae::RangeFenced {
+                range_id: 3,
+                reason: RangeAdmitError::StaleTerm {
+                    record_term: 4,
+                    accepted_term: 6
+                },
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn apply_fenced_admits_current_and_ignores_other_ranges() {
+        let (t, auth) = (TestApplier::new(), fence(7, 1, 5));
+        t.fok(&record(1, b"a").with_range_authority(7, 5), &auth);
+        assert_eq!(t.lsn(), 1);
+        t.fok(&record(2, b"b").with_range_authority(99, 1), &auth);
+        assert_eq!(t.lsn(), 2);
+    }
+    #[test]
+    fn range_catchup_plan_applies_only_its_range_through_the_fence() {
+        use crate::replication::cdc::{plan_range_catchup, RangeStreamPosition, RangeStreamReject};
+        let t = TestApplier::new();
+        let stream = [
+            record(1, b"a").with_range_authority(7, 5),
+            record(2, b"b").with_range_authority(7, 5),
+            record(3, b"c").with_range_authority(7, 5),
+            record(4, b"d").with_range_authority(9, 2),
+            record(5, b"e").with_range_authority(9, 2),
+            record(6, b"f").with_range_authority(7, 4),
+        ];
+        let pos = RangeStreamPosition::new(7, 0, 1, 5);
+        let plan = plan_range_catchup(&pos, &stream);
+        assert_eq!(plan.apply, vec![0, 1, 2]);
+        let exp_err = RangeAdmitError::StaleOwnershipEpoch {
+            record_epoch: 4,
+            accepted_epoch: 5,
+        };
+        assert_eq!(
+            plan.rejected,
+            vec![RangeStreamReject {
+                lsn: 6,
+                error: exp_err
+            }]
+        );
+        assert_eq!(plan.resume.applied_lsn, 3);
+        let auth = pos.authority();
+        for &i in &plan.apply {
+            t.fok(&stream[i], &auth);
+        }
+        assert_eq!(t.lsn(), 3);
+        assert!(matches!(
+            t.ferr(&stream[5], Mode::Replica, &auth),
+            Lae::RangeFenced { range_id: 7, .. }
+        ));
+        assert_eq!(t.lsn(), 3);
+    }
+    #[test]
+    fn apply_skips_older_lsn() {
+        let t = TestApplier::new();
+        t.ok(&record(1, b"a"));
+        t.ok(&record(2, b"b"));
+        assert_eq!(t.ok(&record(1, b"a")), Out::Skipped);
+        assert_eq!(t.lsn(), 2);
+    }
+    #[test]
+    fn apply_returns_gap_on_future_lsn() {
+        let t = TestApplier::new();
+        t.ok(&record(1, b"a"));
+        assert!(matches!(
+            t.err(&record(5, b"e")),
+            Lae::Gap { last: 1, next: 5 }
+        ));
+        assert_eq!(t.lsn(), 1);
+    }
+    #[test]
+    fn apply_fenced_batch_commits_atomically_and_enforces_fencing_and_gaps() {
+        let (t, auth) = (TestApplier::new(), fence(4, 2, 3));
+        let b: Vec<_> = (1..=5)
+            .map(|i| stamped(i, 2, 4, 3, format!("r{i}").as_bytes()))
+            .collect();
+        assert_eq!(t.batch(&b, &auth).unwrap(), 5);
+        assert_eq!(t.lsn(), 5);
+        assert_eq!(t.batch(&b, &auth).unwrap(), 0);
+        assert_eq!(t.lsn(), 5);
+        let bad = [stamped(6, 2, 4, 3, b"r6"), stamped(7, 2, 4, 2, b"stale")];
+        assert!(matches!(
+            t.batch(&bad, &auth).unwrap_err(),
+            Lae::RangeFenced { range_id: 4, .. }
+        ));
+        assert_eq!(t.lsn(), 5);
+        let gap = [stamped(6, 2, 4, 3, b"r6"), stamped(8, 2, 4, 3, b"gap")];
+        assert!(matches!(
+            t.batch(&gap, &auth).unwrap_err(),
+            Lae::Gap { last: 6, next: 8 }
+        ));
+        assert_eq!(t.lsn(), 5);
+    }
+    #[test]
+    fn range_batches_reject_foreign_series_ids_before_publishing_progress() {
+        let rep = RedDBRuntime::mem();
+        rep.exec("CREATE TIMESERIES samples");
+        let db = rep.db();
+        let st = db.store();
+        let tags = std::collections::HashMap::from([("host".into(), "west".into())]);
+        let id = crate::runtime::intern_timeseries_series(&st, "samples", "cpu", &tags).unwrap();
+        let pt = ts_point(42, "cpu", Some(id), 1, 42.0, Default::default());
+        let chg = row_rec(1, Op::Insert, "samples", "row", &pt, st.format_version())
+            .with_range_authority(4, 3);
+        let (auth, a) = (fence(4, chg.term, 3), ap(0));
+        let rs = std::slice::from_ref(&chg);
+        for snap in [true, false] {
+            let res = if snap {
+                a.apply_fenced_batch(&db, rs, Mode::Replica, Some(&auth))
+            } else {
+                a.apply_range_batch(&db, rs, &auth)
+            };
+            assert!(matches!(
+                res,
+                Err(Lae::Apply {
+                    source: RedDBError::InvalidOperation(_),
+                    ..
+                })
+            ));
+            assert_eq!(a.last_applied_lsn(), 0);
+            assert!(st.range_cursor("samples", 4).unwrap().is_none());
+            assert!(st.get("samples", pt.id).is_none());
+        }
+    }
+    #[test]
+    fn a_replica_finds_the_points_through_an_index() {
+        let pt = |id: u64, m: &str| {
+            let f =
+                std::collections::HashMap::from([("region".into(), Value::text(format!("r{id}")))]);
+            ts_point(id, m, None, id * 100, id as f64, f)
+        };
+        let pts = [pt(41, "cpu"), pt(42, "ram"), pt(43, "cpu")];
+        let conds = ["metric = 'cpu'", "timestamp_ns > 4150", "region = 'r42'"];
+        for idx in [
+            "",
+            "metric) USING BTREE",
+            "metric) USING HASH",
+            "timestamp_ns) USING BTREE",
+            "region) USING HASH",
+        ] {
+            let rep = RedDBRuntime::mem();
+            rep.exec("CREATE TIMESERIES samples");
+            if !idx.is_empty() {
+                rep.exec(&format!("CREATE INDEX i ON samples ({idx}"));
+            }
+            let (db, a) = (rep.db(), ap(0));
+            let fv = db.store().format_version();
+            for (lsn, p) in (1..).zip(&pts) {
+                apply_ok(&a, &db, &row_rec(lsn, Op::Insert, "samples", "row", p, fv));
+            }
+            let got = conds.map(|c| rows_n(&rep, &format!("SELECT metric FROM samples WHERE {c}")));
+            assert_eq!(got, [2, 2, 1]);
+        }
+    }
+    #[test]
+    fn range_batch_position_survives_a_reopen_and_never_passes_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("range.rdb");
+        let auth = fence(4, 2, 3);
+        let rec = |lsn| stamped(lsn, 2, 4, 3, b"row");
+        let pos = |db: &RedDB| db.store().range_cursor("users", 4).unwrap();
+        let rows = |db: &RedDB| {
+            (1..=5)
+                .take_while(|l| db.store().get("users", eid(*l)).is_some())
+                .count() as u64
+        };
+        {
+            let (db, a) = (RedDB::open(&path).unwrap(), ap(0));
+            assert_eq!(pos(&db), None);
+            a.apply_range_batch(&db, &[rec(1), rec(2)], &auth).unwrap();
+            a.apply_range_batch(&db, &[rec(3)], &auth).unwrap();
+            let exp = RangeCursor {
+                epoch: 3,
+                term: 2,
+                lsn: 3,
+                tail: Some(range_position_hash(&rec(3))),
+            };
+            assert_eq!(pos(&db), Some(exp));
+            fail_wal(&db);
+            a.apply_range_batch(&db, &[rec(4), rec(5)], &auth)
+                .expect_err("wal");
+        }
+        let db = RedDB::open(&path).unwrap();
+        let c = pos(&db).unwrap();
+        assert_eq!((c.epoch, c.term, c.lsn), (3, 2, rows(&db)));
+        assert!(c.lsn >= 3);
+    }
+    #[test]
+    fn apply_fenced_batch_fresh_inserts_skip_mvcc_scan_updates_supersede_and_lazy_hash_catches_divergence(
+    ) {
+        let rep = mem_rt();
+        rep.exec("CREATE TABLE metrics (id INT, val INT)");
+        let db = rep.db();
+        let fv = db.store().format_version();
+        let (a, auth) = (ap(0), fence(9, 1, 1));
+        let mk = |lsn, op, id, lid, val| {
+            let cols = [
+                ("id", Value::Integer(lid as i64)),
+                ("val", Value::Integer(val)),
+            ];
+            let mut r = row_entity("metrics", id, lid, 100 + lsn, lsn, &cols);
+            r.set_logical_id(eid(lid));
+            row_rec(lsn, op, "metrics", "row", &r, fv)
+                .with_range_authority(9, 1)
+                .with_term(1)
+        };
+        let batch =
+            |rs: &[ChangeRecord]| a.apply_fenced_batch(db.as_ref(), rs, Mode::Replica, Some(&auth));
+        let ins: Vec<_> = (1..=64)
+            .map(|i| mk(i, Op::Insert, i, i, i as i64 * 10))
+            .collect();
+        assert_eq!(batch(&ins).unwrap(), 64);
+        assert_eq!(a.last_applied_lsn(), 64);
+        assert_eq!(rows_n(&rep, "SELECT id FROM metrics"), 64);
+        let div1 = batch(&[mk(64, Op::Insert, 64, 64, 999_999)]).unwrap_err();
+        assert!(matches!(div1, Lae::Divergence { lsn: 64, .. }));
+        let div2 = batch(&[
+            mk(65, Op::Insert, 65, 65, 650),
+            mk(65, Op::Insert, 65, 65, 651),
+        ])
+        .unwrap_err();
+        assert!(matches!(div2, Lae::Divergence { lsn: 65, .. }));
+        assert_eq!(a.last_applied_lsn(), 64);
+        assert_eq!(batch(&[mk(65, Op::Update, 1001, 1, 42_000)]).unwrap(), 1);
+        assert_eq!(a.last_applied_lsn(), 65);
+        assert_eq!(rows_n(&rep, "SELECT id, val FROM metrics WHERE id = 1"), 1);
+        assert_eq!(rows_n(&rep, "SELECT id FROM metrics"), 64);
+    }
+    #[test]
+    fn a_checkpoint_saves_a_logged_transaction_of_a_replica() {
+        use crate::runtime::MutationTestPhase;
+        let dir = tempfile::tempdir().unwrap();
+        let open = |p: &Path| {
+            let o = RedDBOptions::persistent(p)
+                .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
+                .with_auto_checkpoint(0)
+                .with_replication(ReplicationConfig::replica("http://127.0.0.1:1"))
+                .with_replica_loop_enabled(false);
+            RedDBRuntime::with_options(o).unwrap()
+        };
+        let rep = open(&dir.path().join("replica.rdb"));
+        let fv = rep.db().store().format_version();
+        let a = Arc::new(ap(0));
+        apply_ok(&a, rep.db().as_ref(), &kv_ins(1, 400, "alpha", "old", fv));
+        rep.checkpoint().unwrap();
+        let batch = [
+            kv_rep(2, 400, 401, "alpha", "new", fv),
+            kv_ins(3, 402, "beta", "second", fv),
+        ];
+        let (logged, is_logged) = std::sync::mpsc::channel();
+        let (go, may_go) = std::sync::mpsc::channel::<()>();
+        let may_go = Mutex::new(may_go);
+        rep.index_store_ref()
+            .set_mutation_test_hook(Some(Arc::new(move |_, ph| {
+                if ph == MutationTestPhase::LoggedBeforeCommit {
+                    logged.send(()).unwrap();
+                    let _ = may_go.lock().unwrap().recv_timeout(Duration::from_secs(60));
+                }
+            })));
+        let copy = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            let w = s.spawn(|| a.apply_replica_batch(rep.db().as_ref(), &batch, None));
+            is_logged.recv_timeout(Duration::from_secs(60)).unwrap();
+            rep.checkpoint().unwrap();
+            copy_files(dir.path(), copy.path());
+            go.send(()).unwrap();
+            w.join().unwrap().unwrap();
+        });
+        rep.index_store_ref().set_mutation_test_hook(None);
+        for rt in [&rep, &open(&copy.path().join("replica.rdb"))] {
+            let rows = rt.rows("SELECT value FROM cache ORDER BY key");
+            let vals: Vec<_> = rows.iter().map(|r| r.get("value").cloned()).collect();
+            assert_eq!(
+                vals,
+                [Some(Value::text("new")), Some(Value::text("second"))]
+            );
+        }
+    }
+    fn copy_files(from: &Path, to: &Path) {
+        for f in std::fs::read_dir(from).unwrap() {
+            let f = f.unwrap();
+            if f.file_type().unwrap().is_file() {
+                std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+            }
+        }
+    }
+    #[test]
+    fn b48_batched_dml_transactions_coalesce_in_single_wave_and_rollback_cleanly() {
+        let o = RedDBOptions::in_memory()
+            .with_replication(ReplicationConfig::replica("http://127.0.0.1:1"))
+            .with_replica_loop_enabled(false);
+        let rep = RedDBRuntime::with_options(o).unwrap();
+        let db = rep.db();
+        let (fv, a) = (db.store().format_version(), ap(0));
+        let kv = |k: &str| {
+            rep.rows(&format!("KV GET cache.{k}"))[0]
+                .get("value")
+                .cloned()
+        };
+        apply_ok(&a, db.as_ref(), &kv_ins(1, 400, "alpha", "v0", fv));
+        assert_eq!(kv("alpha"), Some(Value::text("v0")));
+        let wave = [
+            kv_ins(2, 500, "beta", "b0", fv),
+            kv_rep(3, 400, 501, "alpha", "v1", fv),
+            kv_rep(4, 501, 502, "alpha", "v2", fv),
+        ];
+        let mut fail_p = |_: DeferredStoreWalActions| Err(err_int("injected progress failure"));
+        let res = a.apply_replica_batch_with_progress(db.as_ref(), &wave, None, Some(&mut fail_p));
+        assert!(res.is_err());
+        assert_eq!(a.last_applied_lsn(), 1);
+        assert_eq!(kv("alpha"), Some(Value::text("v0")));
+        let mut calls = 0usize;
+        let mut ok_p = |acts: DeferredStoreWalActions| {
+            calls += 1;
+            db.store()
+                .append_deferred_store_wal_actions(acts)
+                .map_err(err_int)
+        };
+        let n = a
+            .apply_replica_batch_with_progress(db.as_ref(), &wave, None, Some(&mut ok_p))
+            .unwrap();
+        assert_eq!((n, calls, a.last_applied_lsn()), (3, 1, 4));
+        assert_eq!(kv("alpha"), Some(Value::text("v2")));
+        assert_eq!(kv("beta"), Some(Value::text("b0")));
+        assert_eq!(rows_n(&rep, "SELECT key, value FROM cache"), 2);
+    }
+    #[test]
+    fn range_batch_atomically_applies_op_dedup_records_and_rejects_tampered_payloads() {
+        use crate::cluster::op_dedup::{
+            compute_request_fingerprint, encode_record, OpOutcomeSummary, OperationId,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mirror_op_dedup.rdb");
+        let auth = fence(4, 2, 3);
+        let stamp = |r: ChangeRecord| r.with_range_authority(4, 3).with_term(2);
+        let urow = |lsn: u64, id: u64, fv: u32| {
+            let cols = [("id", Value::Integer(id as i64))];
+            let e = row_entity("users", id, id, 10_000 + lsn, lsn, &cols);
+            stamp(row_rec(lsn, Op::Insert, "users", "row", &e, fv))
+        };
+        let mk_op = |id: &str, lsn: u64, p: &[u8]| OpDedupRecord {
+            operation_id: OperationId::new(id, 10_000 + lsn).unwrap(),
+            request_fingerprint_blake3: compute_request_fingerprint("users", 4, p),
+            outcome: OpOutcomeSummary {
+                applied_lsn: lsn,
+                ownership_epoch: 3,
+                affected_rows: 1,
+                result_digest_blake3: *blake3::hash(&lsn.to_le_bytes()).as_bytes(),
+            },
+        };
+        let dedup = |lsn, id, b| {
+            stamp(ChangeRecord::for_op_dedup(
+                lsn,
+                10_000 + lsn,
+                "users",
+                4,
+                id,
+                b,
+            ))
+        };
+        let tx = |lsn, ms| stamp(ChangeRecord::for_transaction(lsn, 10_000 + lsn, ms));
+        let enc = |o: &OpDedupRecord| encode_record(o).unwrap();
+        let has = |db: &RedDB, id| db.store().get("users", eid(id)).is_some();
+        let ops = |db: &RedDB| db.store().load_range_op_dedup_table("users", 4).unwrap();
+        let clsns = |db: &RedDB| {
+            let r = db
+                .store()
+                .range_cursor_with_committed_lsn("users", 4)
+                .unwrap();
+            r.map(|(c, cl)| (c.lsn, cl))
+        };
+        let op1 = mk_op("op-top-level", 2, b"row1");
+        let op2 = mk_op("op-tx-envelope", 3, b"row2");
+        let op3 = mk_op("op-tampered", 5, b"row3");
+        {
+            let (db, a) = (RedDB::open(&path).unwrap(), ap(0));
+            let fv = db.store().format_version();
+            let rb = |rs: &[ChangeRecord]| a.apply_range_batch(&db, rs, &auth);
+            let n = rb(&[urow(1, 101, fv), dedup(2, "op-top-level", enc(&op1))]).unwrap();
+            assert_eq!((n, a.last_applied_lsn()), (2, 2));
+            assert!(has(&db, 101));
+            assert_eq!(ops(&db).get("op-top-level"), Some(&op1));
+            assert_eq!(
+                db.store().stage_range_committed_lsn("users", 4, 2).unwrap(),
+                2
+            );
+            let env = tx(
+                3,
+                vec![urow(3, 102, fv), dedup(3, "op-tx-envelope", enc(&op2))],
+            );
+            assert_eq!(rb(&[env]).unwrap(), 1);
+            assert_eq!(a.last_applied_lsn(), 3);
+            assert!(has(&db, 102));
+            assert_eq!(clsns(&db), Some((3, 2)));
+            let r3 = urow(4, 103, fv);
+            let mut bad = enc(&op3);
+            *bad.last_mut().unwrap() ^= 0x01;
+            assert!(rb(&[r3.clone(), dedup(5, "op-tampered", bad.clone())]).is_err());
+            assert_eq!(a.last_applied_lsn(), 3);
+            assert!(!has(&db, 103));
+            assert!(rb(&[tx(4, vec![r3, dedup(4, "op-tampered", bad)])]).is_err());
+            assert_eq!(a.last_applied_lsn(), 3);
+            assert!(!has(&db, 103));
+        }
+        let db = RedDB::open(&path).unwrap();
+        assert!(has(&db, 101) && has(&db, 102) && !has(&db, 103));
+        let tbl = ops(&db);
+        assert_eq!(tbl.len(), 2);
+        assert_eq!(tbl.get("op-top-level"), Some(&op1));
+        assert_eq!(tbl.get("op-tx-envelope"), Some(&op2));
+        assert_eq!(clsns(&db), Some((3, 2)));
+    }
     #[test]
     fn replica_batch_rejects_incomparable_columns_and_oversized_rows() {
-        let db = crate::RedDBRuntime::in_memory().unwrap();
+        let db = RedDBRuntime::mem();
         let version = db.db().store().format_version();
         let insert = |id, value| {
-            let mut row = table_row_entity(id);
-            row.data = EntityData::Row(RowData::with_names(vec![value], vec!["id".to_owned()]));
-            change_record_from_entity(
-                id,
-                100,
-                ChangeOperation::Insert,
-                "users",
-                "row",
-                &row,
-                version,
-                None,
-            )
+            let cols = [("id", value)];
+            let row = row_entity("users", id, id, 100, id, &cols);
+            change_record_from_entity(id, 100, Op::Insert, "users", "row", &row, version, None)
         };
         let fits = |left, right, budget| {
             LogicalChangeApplier::decode_replica_inserts(
@@ -2943,32 +3433,20 @@ mod tests {
         assert!(!fits(Value::Integer(1), Value::text("2"), 4096));
         assert!(!fits(Value::Float(f64::NAN), Value::Float(9.0), 4096));
     }
-
     #[test]
     fn replica_inserts_publish_indexed_rows_and_progress_together() {
         check_replica_inserts(false);
         check_replica_inserts(true);
     }
-
     fn check_replica_inserts(refuse_first: bool) {
         use crate::replication::ReplicationConfig;
-        use crate::{RedDBOptions, RedDBRuntime};
-
         let dir = tempfile::tempdir().unwrap();
-        let options = RedDBOptions::persistent(dir.path().join("replica.rdb"))
-            .with_storage_profile(
-                crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .unwrap()
-            .with_background_work(false)
-            .with_replica_loop_enabled(false)
-            .with_auto_checkpoint(0);
+        let options = dev_opts(dir.path().join("replica.rdb"));
         let seed = RedDBRuntime::with_options(options.clone()).unwrap();
         seed.exec("CREATE TABLE users (id INT)");
         seed.exec("CREATE INDEX users_id ON users (id) USING HASH");
         seed.checkpoint().unwrap();
         drop(seed);
-
         let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
         let open = || RedDBRuntime::with_options(options.clone()).unwrap();
         let receiver = open();
@@ -2979,15 +3457,12 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, id)| {
-                let mut row = table_row_entity(start + id);
-                row.data = EntityData::Row(RowData::with_names(
-                    vec![Value::Integer(id as i64)],
-                    vec!["id".to_owned()],
-                ));
+                let cols = [("id", Value::Integer(id as i64))];
+                let row = row_entity("users", start + id, start + id, 100, id, &cols);
                 change_record_from_entity(
                     i as u64 + 1,
                     100,
-                    ChangeOperation::Insert,
+                    Op::Insert,
                     "users",
                     "row",
                     &row,
@@ -3089,24 +3564,20 @@ mod tests {
         assert_eq!(receiver.current_durable_logical_lsn(), 4);
         check(&receiver, 4);
     }
-
     #[test]
     fn replica_inserts_with_repeated_or_existing_ids_keep_replacement_order() {
-        let rt = crate::RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE users (id INT)");
         rt.exec("CREATE INDEX users_id ON users (id) USING HASH");
         let db = rt.db();
         let applier = LogicalChangeApplier::new(0);
         let insert = |lsn, id, value| {
-            let mut row = table_row_entity(id);
-            row.data = EntityData::Row(RowData::with_names(
-                vec![Value::Integer(value)],
-                vec!["id".to_owned()],
-            ));
+            let cols = [("id", Value::Integer(value))];
+            let row = row_entity("users", id, id, 100, id, &cols);
             change_record_from_entity(
                 lsn,
                 100,
-                ChangeOperation::Insert,
+                Op::Insert,
                 "users",
                 "row",
                 &row,
@@ -3129,1996 +3600,5 @@ mod tests {
             let result = rt.exec(&format!("SELECT id FROM users WHERE id = {id}"));
             assert_eq!(result.result.records.len(), usize::from(id >= 3));
         }
-    }
-
-    #[test]
-    fn failed_same_id_replay_restores_the_secondary_index() {
-        let receiver = crate::RedDBRuntime::in_memory().expect("receiver");
-        receiver.exec("CREATE TABLE users (balance INT)");
-        receiver.exec("CREATE INDEX by_balance ON users (balance) USING BTREE");
-        let db = receiver.db();
-        let change = |lsn, operation, value| {
-            let mut row = table_row_entity(1);
-            row.data = EntityData::Row(RowData::with_names(
-                vec![Value::Integer(value)],
-                vec!["balance".to_owned()],
-            ));
-            change_record_from_entity(
-                lsn,
-                100 + lsn,
-                operation,
-                "users",
-                "row",
-                &row,
-                db.store().format_version(),
-                None,
-            )
-        };
-        let check = |expected: [usize; 2]| {
-            assert!(receiver
-                .index_store_ref()
-                .list_indices("users")
-                .iter()
-                .any(|index| index.name == "by_balance"));
-            let counts = [10, 17].map(|value| {
-                receiver
-                    .exec(&format!(
-                        "SELECT balance FROM users WHERE balance = {value}"
-                    ))
-                    .result
-                    .records
-                    .len()
-            });
-            assert_eq!(counts, expected);
-        };
-        LogicalChangeApplier::new(0)
-            .apply(
-                &db,
-                &change(1, ChangeOperation::Insert, 10),
-                ApplyMode::Replica,
-            )
-            .expect("original row");
-        check([1, 0]);
-        let tx =
-            ChangeRecord::for_transaction(2, 102, vec![change(2, ChangeOperation::Update, 17)]);
-        db.store()
-            .test_fail_deferred_wal_append
-            .store(true, Ordering::Release);
-        LogicalChangeApplier::new(1)
-            .apply(&db, &tx, ApplyMode::Replica)
-            .expect_err("refuse publication");
-        check([1, 0]);
-        LogicalChangeApplier::new(1)
-            .apply(&db, &tx, ApplyMode::Replica)
-            .expect("retry");
-        check([0, 1]);
-    }
-
-    #[test]
-    fn failed_same_id_counter_replay_restores_rows_and_progress_after_restart() {
-        use crate::ec::{config::EcFieldConfig, consolidation};
-        use crate::replication::ReplicationConfig;
-        use crate::{RedDBOptions, RedDBRuntime};
-
-        for (batch, progress) in [(false, false), (true, false), (true, true)] {
-            let dir = tempfile::tempdir().expect("directory");
-            let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
-                .with_storage_profile(
-                    crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
-                )
-                .expect("replication profile")
-                .with_background_work(false)
-                .with_replica_loop_enabled(false)
-                .with_auto_checkpoint(0);
-            let config = EcFieldConfig::new("wallets", "balance");
-            let log = config.tx_collection_name();
-            let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-            let id = seed
-                .db()
-                .row("wallets", vec![("balance", Value::Float(10.0))])
-                .save()
-                .expect("wallet");
-            let tx = seed
-                .ec_add("wallets", "balance", id.raw(), 7.0, None)
-                .expect("add");
-            let store = seed.db().store();
-            store
-                .set_metadata(
-                    "wallets",
-                    id,
-                    metadata_from_json(&crate::json!({"source":"before"})).expect("metadata"),
-                )
-                .expect("old metadata");
-            let mut members = Vec::new();
-            let prepared =
-                consolidation::consolidate_with(&store, &config, Some(id.raw()), |rows| {
-                    for (collection, row, _) in rows.replacements {
-                        members.push(change_record_from_entity(
-                            2,
-                            102,
-                            ChangeOperation::Update,
-                            collection,
-                            "row",
-                            &row,
-                            store.format_version(),
-                            Some(crate::json!({"source":"after"})),
-                        ));
-                    }
-                    Ok(())
-                })
-                .expect("prepare changes");
-            assert_eq!(prepared.errors, 0);
-            assert_eq!(members.len(), 2);
-            let first = ChangeRecord::for_transaction(2, 102, members.clone());
-            let second = ChangeRecord::for_transaction(3, 103, members);
-            let wave = [first, second];
-            seed.checkpoint().expect("save pending amount");
-            drop(store);
-            drop(seed);
-
-            let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
-            let open = || RedDBRuntime::with_options(options.clone()).expect("receiver");
-            let check = |receiver: &RedDBRuntime, applied: bool| {
-                let status = receiver.ec_status("wallets", "balance", id.raw());
-                assert_eq!(
-                    (status.consolidated, status.pending_transactions),
-                    if applied { (17.0, 0) } else { (10.0, 1) }
-                );
-                let store = receiver.db().store();
-                let (marker, metadata) = store
-                    .try_get_with_metadata(&log, EntityId::new(tx), usize::MAX)
-                    .expect("read amount")
-                    .expect("amount");
-                assert_eq!(
-                    marker.data.as_row().expect("row").get_field("applied"),
-                    Some(&Value::Boolean(applied))
-                );
-                let expected = if applied {
-                    crate::json!({"source":"after"})
-                } else {
-                    crate::json!({})
-                };
-                assert_eq!(
-                    crate::application::entity::metadata_to_json(&metadata.unwrap_or_default()),
-                    expected,
-                    "marker metadata: batch={batch}, progress={progress}, applied={applied}"
-                );
-                let metadata = store
-                    .try_get_metadata("wallets", id, usize::MAX)
-                    .expect("read metadata")
-                    .expect("wallet metadata");
-                let source = if applied { "after" } else { "before" };
-                assert_eq!(
-                    crate::application::entity::metadata_to_json(&metadata),
-                    crate::json!({"source": source})
-                );
-            };
-            let replay = |receiver: &RedDBRuntime, applier: &LogicalChangeApplier| {
-                let db = receiver.db();
-                if !batch {
-                    return applier.apply(&db, &wave[0], ApplyMode::Replica).map(|_| ());
-                }
-                let mut publish = |actions| {
-                    db.store()
-                        .publish_replica_control_with_wal(
-                            &[],
-                            &crate::json!({"last_applied_lsn": 3}),
-                            actions,
-                        )
-                        .map_err(RedDBError::from)
-                };
-                let publish = progress.then_some(&mut publish as &mut ReplicaProgressPublisher<'_>);
-                applier
-                    .apply_replica_batch_with_progress(&db, &wave, None, publish)
-                    .map(|_| ())
-            };
-
-            let receiver = open();
-            check(&receiver, false);
-            let prior = receiver.current_durable_logical_lsn();
-            let applier = LogicalChangeApplier::new(1);
-            receiver
-                .db()
-                .store()
-                .test_fail_deferred_wal_append
-                .store(true, Ordering::Release);
-            replay(&receiver, &applier).expect_err("refuse publication");
-            assert!(!receiver
-                .db()
-                .store()
-                .test_fail_deferred_wal_append
-                .load(Ordering::Acquire));
-            assert_eq!(applier.last_applied_lsn(), 1);
-            assert_eq!(receiver.current_durable_logical_lsn(), prior);
-            check(&receiver, false);
-            receiver.checkpoint().expect("save after failed replay");
-            drop(receiver);
-            let receiver = open();
-            check(&receiver, false);
-            assert_eq!(receiver.current_durable_logical_lsn(), prior);
-            for _ in 0..2 {
-                let applier = LogicalChangeApplier::new(1);
-                replay(&receiver, &applier).expect("retry with a fresh applier");
-                assert_eq!(applier.last_applied_lsn(), if batch { 3 } else { 2 });
-                check(&receiver, true);
-            }
-            drop(receiver);
-            let receiver = open();
-            check(&receiver, true);
-            if progress {
-                assert_eq!(receiver.current_durable_logical_lsn(), 3);
-            }
-        }
-    }
-
-    #[test]
-    fn failed_mixed_replay_restores_the_predecessor_of_a_new_version() {
-        check_failed_version_replay(true);
-    }
-
-    #[test]
-    fn failed_update_only_replay_restores_the_predecessor_of_a_new_version() {
-        check_failed_version_replay(false);
-    }
-
-    fn check_failed_version_replay(mixed: bool) {
-        let receiver = crate::RedDBRuntime::in_memory().expect("receiver");
-        let db = receiver.db();
-        let store = db.store();
-        let change = |id, logical_id| {
-            let mut row = table_row_entity(id);
-            row.set_logical_id(EntityId::new(logical_id));
-            let op = if id == logical_id {
-                ChangeOperation::Insert
-            } else {
-                ChangeOperation::Update
-            };
-            change_record_from_entity(
-                id,
-                100 + id,
-                op,
-                "users",
-                "row",
-                &row,
-                store.format_version(),
-                None,
-            )
-        };
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &change(1, 1), ApplyMode::Replica)
-            .expect("original");
-        let wave = if mixed {
-            vec![
-                change(2, 2),
-                change(3, 1),
-                ChangeRecord::for_transaction(4, 104, vec![change(4, 4)]),
-            ]
-        } else {
-            vec![change(2, 1)]
-        };
-        let mut refused = false;
-        let mut publish = |_: DeferredStoreWalActions| {
-            refused = true;
-            Err(RedDBError::Internal("refused progress".into()))
-        };
-        applier
-            .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
-            .expect_err("refuse publication");
-        assert!(refused);
-        assert_eq!(applier.last_applied_lsn(), 1);
-        let original = store
-            .try_get("users", EntityId::new(1), usize::MAX)
-            .expect("read")
-            .expect("original");
-        assert_eq!(original.xmax, 0);
-        for id in 2..=4 {
-            assert!(store
-                .try_get("users", EntityId::new(id), usize::MAX)
-                .expect("read")
-                .is_none());
-        }
-        let mut publish = |_| Ok(());
-        applier
-            .apply_replica_batch_with_progress(&db, &wave, None, Some(&mut publish))
-            .expect("retry");
-        assert_eq!(applier.last_applied_lsn(), wave.last().unwrap().lsn);
-        let head = store
-            .get_table_row_by_logical_id("users", EntityId::new(1))
-            .unwrap();
-        assert_eq!(head.id.raw(), if mixed { 3 } else { 2 });
-        assert_eq!(head.xmax, 0);
-    }
-
-    #[test]
-    fn failed_mixed_counter_replay_removes_new_marker_before_restart_and_retry() {
-        check_counter_replay_after_refused_progress(2);
-    }
-
-    #[test]
-    fn failed_plain_counter_replay_removes_new_marker_before_restart_and_retry() {
-        check_counter_replay_after_refused_progress(1);
-    }
-
-    fn check_counter_replay_after_refused_progress(batch_len: usize) {
-        use crate::ec::transactions::{set_applied, transaction_row, EcOperation};
-        use crate::ec::{config::EcFieldConfig, consolidation};
-        use crate::replication::ReplicationConfig;
-        use crate::storage::unified::store::RowPublication;
-        use crate::{RedDBOptions, RedDBRuntime};
-
-        let dir = tempfile::tempdir().expect("directory");
-        let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
-            .with_storage_profile(
-                crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
-            )
-            .expect("replication profile")
-            .with_background_work(false)
-            .with_replica_loop_enabled(false)
-            .with_auto_checkpoint(0);
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        let id = seed
-            .db()
-            .row("wallets", vec![("balance", Value::Float(10.0))])
-            .save()
-            .expect("wallet");
-        let store = seed.db().store();
-        let config = EcFieldConfig::new("wallets", "balance");
-        let log = config.tx_collection_name();
-        let marker = transaction_row(
-            &store,
-            &log,
-            id.raw(),
-            "balance",
-            7.0,
-            EcOperation::Add,
-            None,
-        );
-        let wallet = store
-            .try_get("wallets", id, usize::MAX)
-            .expect("read wallet")
-            .expect("wallet");
-        let mut applied = marker.clone();
-        set_applied(&mut applied, true, true).expect("mark applied");
-        let mut rows = RowPublication {
-            replacements: vec![(log.clone(), applied, None)],
-            ..Default::default()
-        };
-        consolidation::set_counter_value(&mut rows, &store, &config, wallet, 17.0)
-            .expect("prepare consolidation");
-        let change = |lsn, op, collection: &str, row: &UnifiedEntity| {
-            change_record_from_entity(
-                lsn,
-                100 + lsn,
-                op,
-                collection,
-                "row",
-                row,
-                store.format_version(),
-                None,
-            )
-        };
-        let members = rows
-            .replacements
-            .iter()
-            .map(|(collection, row, _)| change(3, ChangeOperation::Update, collection, row))
-            .collect();
-        let wave = [
-            change(2, ChangeOperation::Insert, &log, &marker),
-            ChangeRecord::for_transaction(3, 103, members),
-        ];
-        let batch = &wave[..batch_len];
-        seed.checkpoint().expect("save wallet");
-        drop(store);
-        drop(seed);
-
-        let options = options.with_replication(ReplicationConfig::replica("127.0.0.1:1"));
-        let open = || RedDBRuntime::with_options(options.clone()).expect("receiver");
-        let check = |receiver: &RedDBRuntime, balance: f64, pending: u64, applied: Option<bool>| {
-            let status = receiver.ec_status("wallets", "balance", id.raw());
-            assert_eq!(status.consolidated, balance);
-            assert_eq!(status.pending_transactions, pending);
-            let row = receiver
-                .db()
-                .store()
-                .try_get(&log, marker.id, usize::MAX)
-                .expect("read marker");
-            if let Some(applied) = applied {
-                assert_eq!(
-                    row.expect("marker")
-                        .data
-                        .as_row()
-                        .expect("row")
-                        .get_field("applied"),
-                    Some(&Value::Boolean(applied))
-                );
-            } else {
-                assert!(row.is_none());
-            }
-        };
-        let replay =
-            |receiver: &RedDBRuntime, applier: &LogicalChangeApplier, records: &[ChangeRecord]| {
-                let db = receiver.db();
-                let last_lsn = records.last().expect("nonempty batch").lsn;
-                let mut publish = |actions| {
-                    db.store()
-                        .publish_replica_control_with_wal(
-                            &[],
-                            &crate::json!({"last_applied_lsn": last_lsn}),
-                            actions,
-                        )
-                        .map_err(RedDBError::from)
-                };
-                applier.apply_replica_batch_with_progress(&db, records, None, Some(&mut publish))
-            };
-
-        let receiver = open();
-        check(&receiver, 10.0, 0, None);
-        let prior = receiver.current_durable_logical_lsn();
-        for _ in 0..2 {
-            let applier = LogicalChangeApplier::new(1);
-            let store = receiver.db().store();
-            store
-                .test_fail_deferred_wal_append
-                .store(true, Ordering::Release);
-            replay(&receiver, &applier, batch).expect_err("refuse progress publication");
-            assert!(!store.test_fail_deferred_wal_append.load(Ordering::Acquire));
-            assert_eq!(applier.last_applied_lsn(), 1);
-            assert_eq!(receiver.current_durable_logical_lsn(), prior);
-            check(&receiver, 10.0, 0, None);
-        }
-        receiver
-            .checkpoint()
-            .expect("save after refused publication");
-        drop(receiver);
-        let receiver = open();
-        assert_eq!(receiver.current_durable_logical_lsn(), prior);
-        check(&receiver, 10.0, 0, None);
-        let applier = LogicalChangeApplier::new(1);
-        assert_eq!(
-            replay(&receiver, &applier, batch).expect("retry"),
-            batch_len
-        );
-        if batch_len == 1 {
-            assert_eq!(applier.last_applied_lsn(), 2);
-            check(&receiver, 10.0, 1, Some(false));
-            assert_eq!(
-                replay(&receiver, &applier, &wave[1..]).expect("consolidate"),
-                1
-            );
-        }
-        assert_eq!(applier.last_applied_lsn(), 3);
-        check(&receiver, 17.0, 0, Some(true));
-        drop(receiver);
-        let receiver = open();
-        assert_eq!(receiver.current_durable_logical_lsn(), 3);
-        check(&receiver, 17.0, 0, Some(true));
-    }
-
-    #[test]
-    fn replay_of_existing_counter_markers_walks_versions_once_per_collection() {
-        use crate::ec::{config::EcFieldConfig, consolidation};
-        use crate::storage::unified::store::ROW_VERSION_WALKS;
-        use crate::{RedDBOptions, RedDBRuntime};
-
-        let dir = tempfile::tempdir().expect("directory");
-        let options = RedDBOptions::persistent(dir.path().join("receiver.rdb"))
-            .with_background_work(false)
-            .with_auto_checkpoint(0);
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
-        let id = seed
-            .db()
-            .row("wallets", vec![("balance", Value::Float(10.0))])
-            .save()
-            .expect("wallet");
-        let add = || {
-            for _ in 0..100 {
-                seed.ec_add("wallets", "balance", id.raw(), 1.0, None)
-                    .expect("add");
-            }
-        };
-        add();
-        let history = seed
-            .ec_consolidate("wallets", "balance", Some(id.raw()))
-            .expect("history");
-        assert_eq!(history.transactions_applied, 100);
-        add();
-        let config = EcFieldConfig::new("wallets", "balance");
-        let store = seed.db().store();
-        let mut members = Vec::new();
-        consolidation::consolidate_with(&store, &config, Some(id.raw()), |rows| {
-            for (collection, row, _) in rows.replacements {
-                members.push(change_record_from_entity(
-                    1,
-                    101,
-                    ChangeOperation::Update,
-                    collection,
-                    "row",
-                    &row,
-                    store.format_version(),
-                    None,
-                ));
-            }
-            Ok(())
-        })
-        .expect("prepare consolidation");
-        assert_eq!(members.len(), 101);
-        let tx = ChangeRecord::for_transaction(1, 101, members);
-        seed.checkpoint().expect("save history and pending markers");
-        drop(store);
-        drop(seed);
-
-        let receiver = RedDBRuntime::with_options(options).expect("receiver");
-        ROW_VERSION_WALKS.with(|walks| walks.set(0));
-        LogicalChangeApplier::new(0)
-            .apply(&receiver.db(), &tx, ApplyMode::Replica)
-            .expect("apply consolidation");
-        let walks = ROW_VERSION_WALKS.with(|walks| walks.get());
-        assert!(walks <= 2, "{walks} walks for two collections");
-        let status = receiver.ec_status("wallets", "balance", id.raw());
-        assert_eq!(
-            (status.consolidated, status.pending_transactions),
-            (210.0, 0)
-        );
-    }
-
-    #[test]
-    fn failed_replay_cannot_hide_an_already_committed_transaction() {
-        let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory replica should open");
-        replica.exec("CREATE TABLE users (id INT, payload BLOB)");
-        let transaction =
-            ChangeRecord::for_transaction(1, 1, vec![record(1, b"a"), record(2, b"b")]);
-        LogicalChangeApplier::new(0)
-            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .expect("transaction should apply initially");
-        replica
-            .db()
-            .store()
-            .test_fail_deferred_wal_append
-            .store(true, Ordering::Release);
-        assert!(LogicalChangeApplier::new(0)
-            .apply(replica.db().as_ref(), &transaction, ApplyMode::Replica)
-            .is_err());
-        assert_eq!(replica.exec("SELECT * FROM users").result.records.len(), 2);
-    }
-
-    #[test]
-    fn a_replica_refuses_an_insert_without_its_row() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        for operation in [ChangeOperation::Insert, ChangeOperation::Update] {
-            let mut change = delete_record(1, "users", 50);
-            change.operation = operation;
-            applier
-                .apply(&db, &change, ApplyMode::Replica)
-                .expect_err("the replica must stop");
-        }
-        assert_eq!(applier.last_applied_lsn(), 0);
-        applier
-            .apply(&db, &delete_record(1, "users", 50), ApplyMode::Replica)
-            .expect("the repaired record");
-        assert_eq!(applier.last_applied_lsn(), 1);
-        let _ = std::fs::remove_dir_all(path.parent().expect("folder"));
-    }
-
-    fn open_db() -> (RedDB, std::path::PathBuf) {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "reddb_logical_apply_{}_{}_{}",
-            std::process::id(),
-            seq,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("logical.rdb");
-        let db = RedDB::open(&path).unwrap();
-        (db, path)
-    }
-
-    fn record(lsn: u64, payload: &[u8]) -> ChangeRecord {
-        let timestamp = 100 + lsn;
-        let mut entity = UnifiedEntity::new(
-            EntityId::new(lsn),
-            EntityKind::TableRow {
-                table: Arc::from("users"),
-                row_id: lsn,
-            },
-            EntityData::Row(RowData::with_names(
-                vec![Value::UnsignedInteger(lsn), Value::Blob(payload.to_vec())],
-                vec!["id".to_string(), "payload".to_string()],
-            )),
-        );
-        entity.created_at = timestamp;
-        entity.updated_at = timestamp;
-        entity.sequence_id = lsn;
-        change_record_from_entity(
-            lsn,
-            timestamp,
-            ChangeOperation::Insert,
-            "users",
-            "row",
-            &entity,
-            crate::api::REDDB_FORMAT_VERSION,
-            None,
-        )
-    }
-
-    fn delete_record(lsn: u64, collection: &str, entity_id: u64) -> ChangeRecord {
-        ChangeRecord {
-            term: crate::replication::DEFAULT_REPLICATION_TERM,
-            lsn,
-            timestamp: 100 + lsn,
-            operation: ChangeOperation::Delete,
-            collection: collection.to_string(),
-            entity_id,
-            entity_kind: "row".to_string(),
-            ..Default::default()
-        }
-    }
-
-    fn table_row_entity(id: u64) -> UnifiedEntity {
-        let mut entity = UnifiedEntity::new(
-            EntityId::new(id),
-            EntityKind::TableRow {
-                table: Arc::from("users"),
-                row_id: id,
-            },
-            EntityData::Row(RowData::with_names(
-                vec![Value::UnsignedInteger(id)],
-                vec!["id".to_string()],
-            )),
-        );
-        entity.created_at = 100 + id;
-        entity.updated_at = 100 + id;
-        entity.sequence_id = id;
-        entity
-    }
-
-    #[test]
-    fn delete_against_missing_collection_records_apply_miss() {
-        let (db, path) = open_db();
-        let metrics = ReplicaApplyMetrics::default();
-        let before = metrics.apply_miss_total.load(Ordering::Relaxed);
-
-        LogicalChangeApplier::apply_record_with_metrics(
-            &db,
-            &delete_record(1, "no_such_collection", 42),
-            ApplyMode::Replica,
-            &metrics,
-        )
-        .expect("missing-target delete is non-fatal");
-
-        assert_eq!(
-            metrics.apply_miss_total.load(Ordering::Relaxed),
-            before + 1,
-            "delete against a missing collection must bump the apply-miss signal"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn delete_against_missing_entity_records_apply_miss() {
-        let (db, path) = open_db();
-        let _ = db.store().get_or_create_collection("users");
-        let metrics = ReplicaApplyMetrics::default();
-
-        LogicalChangeApplier::apply_record_with_metrics(
-            &db,
-            &delete_record(1, "users", 9999),
-            ApplyMode::Replica,
-            &metrics,
-        )
-        .expect("missing-entity delete is non-fatal");
-
-        assert_eq!(
-            metrics.apply_miss_total.load(Ordering::Relaxed),
-            1,
-            "delete of an absent entity must bump the apply-miss signal"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn delete_of_present_target_records_no_apply_miss() {
-        let (db, path) = open_db();
-        let store = db.store();
-        let _ = store.get_or_create_collection("users");
-        let id = store
-            .insert_auto("users", table_row_entity(1))
-            .expect("insert entity");
-        let metrics = ReplicaApplyMetrics::default();
-
-        LogicalChangeApplier::apply_record_with_metrics(
-            &db,
-            &delete_record(1, "users", id.raw()),
-            ApplyMode::Replica,
-            &metrics,
-        )
-        .expect("present-target delete applies");
-
-        assert_eq!(
-            metrics.apply_miss_total.load(Ordering::Relaxed),
-            0,
-            "deleting a present target must not fire the apply-miss signal"
-        );
-        assert!(
-            store.get("users", id).is_none(),
-            "the entity must actually be removed on the normal path"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn stateful_apply_surfaces_delete_miss_via_metrics_handle() {
-        let (db, path) = open_db();
-        let applier =
-            LogicalChangeApplier::with_metrics(0, Arc::new(ReplicaApplyMetrics::default()));
-
-        applier
-            .apply(&db, &delete_record(1, "ghost", 7), ApplyMode::Replica)
-            .expect("missing-target delete advances the chain");
-
-        assert_eq!(
-            applier.metrics().apply_miss_total.load(Ordering::Relaxed),
-            1,
-            "the applier's shared metrics handle must record the miss"
-        );
-        assert_eq!(
-            applier.last_applied_lsn(),
-            1,
-            "a non-fatal miss still advances the LSN chain"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn throughput_counters_reflect_applied_bytes_and_records() {
-        let (db, path) = open_db();
-        let metrics = Arc::new(ReplicaApplyMetrics::default());
-        let applier = LogicalChangeApplier::with_metrics(0, Arc::clone(&metrics));
-        let r1 = record(1, b"hello");
-        let r2 = record(2, b"world-longer-payload");
-        let r3 = record(3, b"x");
-        let expected_bytes: u64 = [&r1, &r2, &r3]
-            .iter()
-            .map(|r| r.entity_bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0))
-            .sum();
-        assert!(expected_bytes > 0, "test records must carry entity payload");
-
-        for r in [&r1, &r2, &r3] {
-            assert_eq!(
-                applier.apply(&db, r, ApplyMode::Replica).unwrap(),
-                ApplyOutcome::Applied
-            );
-        }
-
-        assert_eq!(
-            metrics.records_applied_total.load(Ordering::Relaxed),
-            3,
-            "three applied records must increment records counter by 3"
-        );
-        assert_eq!(
-            metrics.bytes_applied_total.load(Ordering::Relaxed),
-            expected_bytes,
-            "bytes counter must match the sum of entity_bytes across applied records"
-        );
-        assert_eq!(
-            applier.apply(&db, &r3, ApplyMode::Replica).unwrap(),
-            ApplyOutcome::Idempotent
-        );
-        assert_eq!(
-            metrics.records_applied_total.load(Ordering::Relaxed),
-            3,
-            "idempotent replay must not increment the records counter"
-        );
-        assert_eq!(
-            metrics.bytes_applied_total.load(Ordering::Relaxed),
-            expected_bytes,
-            "idempotent replay must not increment the bytes counter"
-        );
-        let del = delete_record(4, "ghost_collection", 999);
-        applier
-            .apply(&db, &del, ApplyMode::Replica)
-            .expect("delete miss is non-fatal and still advances the chain");
-        assert_eq!(
-            metrics.records_applied_total.load(Ordering::Relaxed),
-            4,
-            "a delete (including a miss) must increment the records counter"
-        );
-        assert_eq!(
-            metrics.bytes_applied_total.load(Ordering::Relaxed),
-            expected_bytes,
-            "a delete contributes 0 bytes to the bytes counter"
-        );
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_advances_on_monotonic_lsn() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        assert_eq!(
-            applier
-                .apply(&db, &record(1, b"a"), ApplyMode::Replica)
-                .unwrap(),
-            ApplyOutcome::Applied
-        );
-        assert_eq!(applier.last_applied_lsn(), 1);
-        assert_eq!(
-            applier
-                .apply(&db, &record(2, b"b"), ApplyMode::Replica)
-                .unwrap(),
-            ApplyOutcome::Applied
-        );
-        assert_eq!(applier.last_applied_lsn(), 2);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn replay_publication_error_discards_the_prepared_insert_for_retry() {
-        let directory = tempfile::tempdir().expect("temporary replica directory");
-        let db = RedDB::open_with_options(&crate::RedDBOptions::persistent(
-            directory.path().join("replica.rdb"),
-        ))
-        .expect("open native replica");
-        let store = db.store();
-        store
-            .create_collection("users")
-            .expect("create target table");
-        let applier = LogicalChangeApplier::new(0);
-        let mut change = record(1, b"row for retry");
-        change.metadata = Some(crate::replication::cdc::server_json_to_wire_json(
-            crate::json!({"source": "primary"}),
-        ));
-        let id = EntityId::new(change.entity_id);
-        let mut fail = |actions: DeferredStoreWalActions| {
-            assert!(!actions.is_empty());
-            Err(RedDBError::Internal("injected relay write failure".into()))
-        };
-        assert!(applier
-            .apply_fenced_with_progress(&db, &change, ApplyMode::Replica, None, Some(&mut fail))
-            .is_err());
-        assert_eq!(applier.last_applied_lsn(), 0);
-        assert!(store.try_get("users", id, usize::MAX).unwrap().is_none());
-
-        let mut publish = |actions| {
-            store
-                .publish_replica_control_with_wal(
-                    &[],
-                    &crate::json!({"last_applied_lsn": 1}),
-                    actions,
-                )
-                .map_err(RedDBError::from)
-        };
-        assert_eq!(
-            applier
-                .apply_fenced_with_progress(
-                    &db,
-                    &change,
-                    ApplyMode::Replica,
-                    None,
-                    Some(&mut publish)
-                )
-                .expect("retry the same WAL record"),
-            ApplyOutcome::Applied
-        );
-        assert_eq!(applier.last_applied_lsn(), 1);
-        assert!(store.try_get("users", id, usize::MAX).unwrap().is_some());
-        let metadata = store.get_metadata("users", id).expect("replayed metadata");
-        assert_eq!(
-            crate::application::entity::metadata_to_json(&metadata),
-            crate::json!({"source": "primary"})
-        );
-    }
-
-    #[test]
-    fn bookmark_timeout_does_not_wait_for_inflight_apply_lock() {
-        let applier = std::sync::Arc::new(LogicalChangeApplier::new(0));
-        let apply = applier.apply_lock.lock().expect("inflight apply");
-        let reader = std::sync::Arc::clone(&applier);
-        let (send, receive) = std::sync::mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            send.send(reader.wait_for_bookmark(
-                &crate::replication::CausalBookmark::new(1, 1),
-                std::time::Duration::from_millis(20),
-            ))
-            .expect("send result");
-        });
-        let result = receive.recv_timeout(std::time::Duration::from_secs(2));
-        drop(apply);
-        thread.join().expect("waiter");
-        assert!(matches!(
-            result.expect("bookmark respects its deadline during apply"),
-            Err(BookmarkWaitError::Timeout { .. })
-        ));
-    }
-
-    #[test]
-    fn apply_idempotent_on_duplicate_lsn_same_payload() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        let r = record(5, b"same");
-        applier.apply(&db, &r, ApplyMode::Replica).unwrap();
-        assert_eq!(
-            applier.apply(&db, &r, ApplyMode::Replica).unwrap(),
-            ApplyOutcome::Idempotent
-        );
-        assert_eq!(applier.last_applied_lsn(), 5);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_fails_closed_on_lsn_collision_diff_payload() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(7, b"first"), ApplyMode::Replica)
-            .unwrap();
-        let err = applier
-            .apply(&db, &record(7, b"different"), ApplyMode::Replica)
-            .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Divergence { lsn: 7, .. }),
-            "got {err:?}"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_fails_closed_on_same_lsn_different_term() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(7, b"same").with_term(1), ApplyMode::Replica)
-            .unwrap();
-        let err = applier
-            .apply(&db, &record(7, b"same").with_term(2), ApplyMode::Replica)
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LogicalApplyError::Divergence {
-                    lsn: 7,
-                    expected_term: 1,
-                    got_term: 2,
-                    ..
-                }
-            ),
-            "got {err:?}"
-        );
-        assert_eq!(applier.last_applied_term(), 1);
-        assert_eq!(applier.last_applied_lsn(), 7);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_fences_stale_term_record() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(1, b"a").with_term(5), ApplyMode::Replica)
-            .unwrap();
-        assert_eq!(applier.last_applied_term(), 5);
-        assert_eq!(applier.last_applied_lsn(), 1);
-        let before = applier.metrics().fenced_total.load(Ordering::Relaxed);
-        let err = applier
-            .apply(&db, &record(2, b"b").with_term(4), ApplyMode::Replica)
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LogicalApplyError::StaleTermFenced {
-                    record_term: 4,
-                    current_term: 5,
-                    lsn: 2,
-                }
-            ),
-            "got {err:?}"
-        );
-        assert_eq!(err.kind(), ApplyErrorKind::Fenced);
-        assert_eq!(
-            applier.metrics().fenced_total.load(Ordering::Relaxed),
-            before + 1,
-            "the fence must leave a metrics trail"
-        );
-        assert_eq!(applier.last_applied_lsn(), 1, "watermark must not advance");
-        assert_eq!(applier.last_applied_term(), 5);
-        assert_eq!(
-            applier.received_frontier_lsn(),
-            1,
-            "a fenced record must not even advance the received frontier"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_admits_same_term_and_adopts_higher_term() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(1, b"a").with_term(3), ApplyMode::Replica)
-            .unwrap();
-        applier
-            .apply(&db, &record(2, b"b").with_term(3), ApplyMode::Replica)
-            .unwrap();
-        assert_eq!(applier.last_applied_term(), 3);
-        applier
-            .apply(&db, &record(3, b"c").with_term(7), ApplyMode::Replica)
-            .unwrap();
-        assert_eq!(applier.last_applied_term(), 7);
-        assert_eq!(applier.last_applied_lsn(), 3);
-        let err = applier
-            .apply(&db, &record(4, b"d").with_term(3), ApplyMode::Replica)
-            .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::StaleTermFenced { .. }),
-            "got {err:?}"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_fenced_rejects_stale_ownership_epoch() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 7,
-            min_term: 1,
-            min_ownership_epoch: 5,
-        };
-
-        let stale = record(1, b"a").with_range_authority(7, 4);
-        let before = applier.metrics().fenced_total.load(Ordering::Relaxed);
-        let err = applier
-            .apply_fenced(&db, &stale, ApplyMode::Replica, Some(&fence))
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LogicalApplyError::RangeFenced {
-                    range_id: 7,
-                    lsn: 1,
-                    reason: RangeAdmitError::StaleOwnershipEpoch {
-                        record_epoch: 4,
-                        accepted_epoch: 5,
-                    },
-                }
-            ),
-            "got {err:?}"
-        );
-        assert_eq!(err.kind(), ApplyErrorKind::Fenced);
-        assert_eq!(
-            applier.metrics().fenced_total.load(Ordering::Relaxed),
-            before + 1
-        );
-        assert_eq!(applier.last_applied_lsn(), 0, "watermark must not advance");
-        assert_eq!(
-            applier.received_frontier_lsn(),
-            0,
-            "a range-fenced record must not advance the received frontier"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_fenced_rejects_stale_range_term_on_restore() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 3,
-            min_term: 6,
-            min_ownership_epoch: 1,
-        };
-
-        let stale = record(1, b"a").with_term(4).with_range_authority(3, 9);
-        let err = applier
-            .apply_fenced(&db, &stale, ApplyMode::Restore, Some(&fence))
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LogicalApplyError::RangeFenced {
-                    range_id: 3,
-                    reason: RangeAdmitError::StaleTerm {
-                        record_term: 4,
-                        accepted_term: 6,
-                    },
-                    ..
-                }
-            ),
-            "got {err:?}"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_fenced_admits_current_and_ignores_other_ranges() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 7,
-            min_term: 1,
-            min_ownership_epoch: 5,
-        };
-        applier
-            .apply_fenced(
-                &db,
-                &record(1, b"a").with_range_authority(7, 5),
-                ApplyMode::Replica,
-                Some(&fence),
-            )
-            .expect("current record applies");
-        assert_eq!(applier.last_applied_lsn(), 1);
-        applier
-            .apply_fenced(
-                &db,
-                &record(2, b"b").with_range_authority(99, 1),
-                ApplyMode::Replica,
-                Some(&fence),
-            )
-            .expect("other-range record bypasses this fence");
-        assert_eq!(applier.last_applied_lsn(), 2);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn range_catchup_plan_applies_only_its_range_through_the_fence() {
-        use crate::replication::cdc::{plan_range_catchup, RangeStreamPosition, RangeStreamReject};
-
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        let stream = vec![
-            record(1, b"a").with_range_authority(7, 5),
-            record(2, b"b").with_range_authority(7, 5),
-            record(3, b"c").with_range_authority(7, 5),
-            record(4, b"d").with_range_authority(9, 2),
-            record(5, b"e").with_range_authority(9, 2),
-            record(6, b"f").with_range_authority(7, 4),
-        ];
-        let position = RangeStreamPosition::new(7, 0, 1, 5);
-        let plan = plan_range_catchup(&position, &stream);
-        assert_eq!(plan.apply, vec![0, 1, 2]);
-        assert_eq!(
-            plan.rejected,
-            vec![RangeStreamReject {
-                lsn: 6,
-                error: RangeAdmitError::StaleOwnershipEpoch {
-                    record_epoch: 4,
-                    accepted_epoch: 5,
-                },
-            }]
-        );
-        assert_eq!(plan.resume.applied_lsn, 3);
-        let fence = position.authority();
-        for index in &plan.apply {
-            applier
-                .apply_fenced(&db, &stream[*index], ApplyMode::Replica, Some(&fence))
-                .expect("planned record applies through the fence");
-        }
-        assert_eq!(applier.last_applied_lsn(), 3);
-        let stale = &stream[5];
-        let err = applier
-            .apply_fenced(&db, stale, ApplyMode::Replica, Some(&fence))
-            .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::RangeFenced { range_id: 7, .. }),
-            "got {err:?}"
-        );
-        assert_eq!(
-            applier.last_applied_lsn(),
-            3,
-            "stale write must not advance"
-        );
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_skips_older_lsn() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(1, b"a"), ApplyMode::Replica)
-            .unwrap();
-        applier
-            .apply(&db, &record(2, b"b"), ApplyMode::Replica)
-            .unwrap();
-        assert_eq!(
-            applier
-                .apply(&db, &record(1, b"a"), ApplyMode::Replica)
-                .unwrap(),
-            ApplyOutcome::Skipped
-        );
-        assert_eq!(applier.last_applied_lsn(), 2);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_returns_gap_on_future_lsn() {
-        let (db, path) = open_db();
-        let applier = LogicalChangeApplier::new(0);
-        applier
-            .apply(&db, &record(1, b"a"), ApplyMode::Replica)
-            .unwrap();
-        let err = applier
-            .apply(&db, &record(5, b"e"), ApplyMode::Replica)
-            .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Gap { last: 1, next: 5 }),
-            "got {err:?}"
-        );
-        assert_eq!(applier.last_applied_lsn(), 1);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn apply_fenced_batch_commits_atomically_and_enforces_fencing_and_gaps() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("batch.rdb");
-        let db = RedDB::open(&path).expect("open db");
-        let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 4,
-            min_term: 2,
-            min_ownership_epoch: 3,
-        };
-        let stamped = |lsn: u64, term: u64, epoch: u64, payload: &[u8]| {
-            let mut rec = record(lsn, payload);
-            rec.term = term;
-            rec.range_id = Some(4);
-            rec.ownership_epoch = Some(epoch);
-            rec
-        };
-        let batch = vec![
-            stamped(1, 2, 3, b"r1"),
-            stamped(2, 2, 3, b"r2"),
-            stamped(3, 2, 3, b"r3"),
-            stamped(4, 2, 3, b"r4"),
-            stamped(5, 2, 3, b"r5"),
-        ];
-        let applied = applier
-            .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
-            .expect("valid batch applies");
-        assert_eq!(applied, 5);
-        assert_eq!(applier.last_applied_lsn(), 5);
-        let replayed = applier
-            .apply_fenced_batch(&db, &batch, ApplyMode::Replica, Some(&fence))
-            .expect("idempotent batch replay");
-        assert_eq!(replayed, 0);
-        assert_eq!(applier.last_applied_lsn(), 5);
-        let poisoned = vec![stamped(6, 2, 3, b"r6"), stamped(7, 2, 2, b"stale")];
-        let err = applier
-            .apply_fenced_batch(&db, &poisoned, ApplyMode::Replica, Some(&fence))
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            LogicalApplyError::RangeFenced { range_id: 4, .. }
-        ));
-        assert_eq!(applier.last_applied_lsn(), 5);
-        let gapped = vec![stamped(6, 2, 3, b"r6"), stamped(8, 2, 3, b"gap")];
-        let err = applier
-            .apply_fenced_batch(&db, &gapped, ApplyMode::Replica, Some(&fence))
-            .unwrap_err();
-        assert!(matches!(err, LogicalApplyError::Gap { last: 6, next: 8 }));
-        assert_eq!(applier.last_applied_lsn(), 5);
-    }
-
-    #[test]
-    fn range_batches_reject_foreign_series_ids_before_publishing_progress() {
-        let replica = crate::RedDBRuntime::in_memory().unwrap();
-        replica.exec("CREATE TIMESERIES samples");
-        let db = replica.db();
-        let store = db.store();
-        let id = crate::runtime::intern_timeseries_series(
-            &store,
-            "samples",
-            "cpu",
-            &std::collections::HashMap::from([("host".into(), "west".into())]),
-        )
-        .unwrap();
-        let point = UnifiedEntity::new(
-            EntityId::new(42),
-            EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
-                series: "samples".into(),
-                metric: "cpu".into(),
-            })),
-            EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
-                metric: "cpu".into(),
-                series_id: Some(id),
-                timestamp_ns: 1,
-                value: 42.0,
-                ..Default::default()
-            })),
-        );
-        let change = change_record_from_entity(
-            1,
-            1,
-            ChangeOperation::Insert,
-            "samples",
-            "row",
-            &point,
-            store.format_version(),
-            None,
-        )
-        .with_range_authority(4, 3);
-        let fence = RangeAuthority {
-            range_id: 4,
-            min_term: change.term,
-            min_ownership_epoch: 3,
-        };
-        let applier = LogicalChangeApplier::new(0);
-        let records = std::slice::from_ref(&change);
-        for snapshot in [true, false] {
-            let result = if snapshot {
-                applier.apply_fenced_batch(&db, records, ApplyMode::Replica, Some(&fence))
-            } else {
-                applier.apply_range_batch(&db, records, &fence)
-            };
-            assert!(matches!(
-                result,
-                Err(LogicalApplyError::Apply {
-                    source: RedDBError::InvalidOperation(_),
-                    ..
-                })
-            ));
-            assert_eq!(applier.last_applied_lsn(), 0);
-            assert!(store.range_cursor("samples", 4).unwrap().is_none());
-            assert!(store.get("samples", point.id).is_none());
-        }
-    }
-
-    #[test]
-    fn a_replica_finds_the_points_through_an_index() {
-        let point = |id: u64, metric: &str| {
-            UnifiedEntity::new(
-                EntityId::new(id),
-                EntityKind::TimeSeriesPoint(Box::new(crate::storage::TimeSeriesPointKind {
-                    series: "samples".into(),
-                    metric: metric.into(),
-                })),
-                EntityData::TimeSeries(Box::new(crate::storage::TimeSeriesData {
-                    metric: metric.into(),
-                    timestamp_ns: id * 100,
-                    value: id as f64,
-                    fields: std::collections::HashMap::from([(
-                        "region".to_string(),
-                        reddb_types::Value::text(format!("r{id}")),
-                    )]),
-                    ..Default::default()
-                })),
-            )
-        };
-        let points = [point(41, "cpu"), point(42, "ram"), point(43, "cpu")];
-        let conditions = ["metric = 'cpu'", "timestamp_ns > 4150", "region = 'r42'"];
-        let indexes = [
-            "",
-            "metric) USING BTREE",
-            "metric) USING HASH",
-            "timestamp_ns) USING BTREE",
-            "region) USING HASH",
-        ];
-        for index in indexes {
-            let replica = crate::RedDBRuntime::in_memory().unwrap();
-            replica.exec("CREATE TIMESERIES samples");
-            if !index.is_empty() {
-                let sql = format!("CREATE INDEX i ON samples ({index}");
-                replica.exec(&sql);
-            }
-            let db = replica.db();
-            let applier = LogicalChangeApplier::new(0);
-            for (lsn, point) in (1..).zip(&points) {
-                let change = change_record_from_entity(
-                    lsn,
-                    1,
-                    ChangeOperation::Insert,
-                    "samples",
-                    "row",
-                    point,
-                    db.store().format_version(),
-                    None,
-                );
-                applier.apply(&db, &change, ApplyMode::Replica).unwrap();
-            }
-            let found = conditions.map(|condition| {
-                let sql = format!("SELECT metric FROM samples WHERE {condition}");
-                replica.exec(&sql).result.records.len()
-            });
-            assert_eq!(found, [2, 2, 1], "index ({index}");
-        }
-    }
-
-    #[test]
-    fn range_batch_position_survives_a_reopen_and_never_passes_its_rows() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("range.rdb");
-        let fence = RangeAuthority {
-            range_id: 4,
-            min_term: 2,
-            min_ownership_epoch: 3,
-        };
-        let stamped = |lsn: u64| {
-            let mut rec = record(lsn, b"row");
-            rec.term = 2;
-            rec.range_id = Some(4);
-            rec.ownership_epoch = Some(3);
-            rec
-        };
-        let position = |db: &RedDB| db.store().range_cursor("users", 4).expect("position");
-        let rows = |db: &RedDB| {
-            (1..=5)
-                .take_while(|lsn| db.store().get("users", EntityId::new(*lsn)).is_some())
-                .count() as u64
-        };
-        {
-            let db = RedDB::open(&path).expect("open db");
-            let applier = LogicalChangeApplier::new(0);
-            assert_eq!(position(&db), None);
-            applier
-                .apply_range_batch(&db, &[stamped(1), stamped(2)], &fence)
-                .expect("batch applies");
-            applier
-                .apply_range_batch(&db, &[stamped(3)], &fence)
-                .expect("single record applies");
-            let reached = RangeCursor {
-                epoch: 3,
-                term: 2,
-                lsn: 3,
-                tail: Some(range_position_hash(&stamped(3))),
-            };
-            assert_eq!(position(&db), Some(reached));
-            db.store()
-                .test_fail_deferred_wal_append
-                .store(true, Ordering::Release);
-            applier
-                .apply_range_batch(&db, &[stamped(4), stamped(5)], &fence)
-                .expect_err("injected WAL failure");
-        }
-        let db = RedDB::open(&path).expect("reopen db");
-        let reached = position(&db).expect("durable position");
-        assert_eq!((reached.epoch, reached.term), (3, 2));
-        assert_eq!(reached.lsn, rows(&db));
-        assert!(reached.lsn >= 3, "acknowledged batches must survive");
-    }
-
-    #[test]
-    fn apply_fenced_batch_fresh_inserts_skip_mvcc_scan_updates_supersede_and_lazy_hash_catches_divergence(
-    ) {
-        let replica = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory replica");
-        replica.exec("CREATE TABLE metrics (id INT, val INT)");
-        let db = replica.db();
-        let format_version = db.store().format_version();
-        let applier = LogicalChangeApplier::new(0);
-        let fence = RangeAuthority {
-            range_id: 9,
-            min_term: 1,
-            min_ownership_epoch: 1,
-        };
-
-        let make_row_record =
-            |lsn: u64, op: ChangeOperation, entity_id: u64, logical_id: u64, val: i64| {
-                let mut row = UnifiedEntity::new(
-                    EntityId::new(entity_id),
-                    EntityKind::TableRow {
-                        table: Arc::from("metrics"),
-                        row_id: logical_id,
-                    },
-                    EntityData::Row(RowData::with_names(
-                        vec![Value::Integer(logical_id as i64), Value::Integer(val)],
-                        vec!["id".to_string(), "val".to_string()],
-                    )),
-                );
-                row.set_logical_id(EntityId::new(logical_id));
-                let mut rec = change_record_from_entity(
-                    lsn,
-                    100 + lsn,
-                    op,
-                    "metrics",
-                    "row",
-                    &row,
-                    format_version,
-                    None,
-                );
-                rec.term = 1;
-                rec.range_id = Some(9);
-                rec.ownership_epoch = Some(1);
-                rec
-            };
-        let inserts: Vec<ChangeRecord> = (1..=64)
-            .map(|i| make_row_record(i, ChangeOperation::Insert, i, i, i as i64 * 10))
-            .collect();
-        let applied = applier
-            .apply_fenced_batch(db.as_ref(), &inserts, ApplyMode::Replica, Some(&fence))
-            .expect("fresh insert batch applies");
-        assert_eq!(applied, 64);
-        assert_eq!(applier.last_applied_lsn(), 64);
-        assert_eq!(
-            replica.exec("SELECT id FROM metrics").result.records.len(),
-            64
-        );
-        let divergent_cross = vec![make_row_record(
-            64,
-            ChangeOperation::Insert,
-            64,
-            64,
-            999_999,
-        )];
-        let err = applier
-            .apply_fenced_batch(
-                db.as_ref(),
-                &divergent_cross,
-                ApplyMode::Replica,
-                Some(&fence),
-            )
-            .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Divergence { lsn: 64, .. }),
-            "expected cross-batch divergence at LSN 64, got {err:?}"
-        );
-        let divergent_in_batch = vec![
-            make_row_record(65, ChangeOperation::Insert, 65, 65, 650),
-            make_row_record(65, ChangeOperation::Insert, 65, 65, 651),
-        ];
-        let err = applier
-            .apply_fenced_batch(
-                db.as_ref(),
-                &divergent_in_batch,
-                ApplyMode::Replica,
-                Some(&fence),
-            )
-            .unwrap_err();
-        assert!(
-            matches!(err, LogicalApplyError::Divergence { lsn: 65, .. }),
-            "expected in-batch divergence at LSN 65, got {err:?}"
-        );
-        assert_eq!(applier.last_applied_lsn(), 64);
-        let update_batch = vec![make_row_record(
-            65,
-            ChangeOperation::Update,
-            1001,
-            1,
-            42_000,
-        )];
-        let applied_upd = applier
-            .apply_fenced_batch(db.as_ref(), &update_batch, ApplyMode::Replica, Some(&fence))
-            .expect("mvcc update applies");
-        assert_eq!(applied_upd, 1);
-        assert_eq!(applier.last_applied_lsn(), 65);
-        let live_after = replica
-            .exec("SELECT id, val FROM metrics WHERE id = 1")
-            .result
-            .records;
-        assert_eq!(
-            live_after.len(),
-            1,
-            "MVCC update must supersede old physical version, leaving exactly 1 live row for id=1"
-        );
-        assert_eq!(
-            replica.exec("SELECT id FROM metrics").result.records.len(),
-            64
-        );
-    }
-
-    #[test]
-    fn a_checkpoint_saves_a_logged_transaction_of_a_replica() {
-        use crate::runtime::MutationTestPhase;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let open = |path: &std::path::Path| {
-            crate::RedDBRuntime::with_options(
-                crate::RedDBOptions::persistent(path)
-                    .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
-                    .with_auto_checkpoint(0)
-                    .with_replication(crate::replication::ReplicationConfig::replica(
-                        "http://127.0.0.1:1",
-                    ))
-                    .with_replica_loop_enabled(false),
-            )
-            .expect("replica")
-        };
-        let replica = open(&dir.path().join("replica.rdb"));
-        let insert = |lsn: u64, id: u64, key: &str, value: &str| {
-            let mut entity = UnifiedEntity::new(
-                EntityId::new(id),
-                EntityKind::TableRow {
-                    table: Arc::from("cache"),
-                    row_id: id,
-                },
-                EntityData::Row(RowData::with_names(
-                    vec![Value::text(key), Value::text(value)],
-                    vec!["key".into(), "value".into()],
-                )),
-            );
-            entity.created_at = 100 + lsn;
-            entity.updated_at = 100 + lsn;
-            entity.sequence_id = lsn;
-            change_record_from_entity(
-                lsn,
-                100 + lsn,
-                ChangeOperation::Insert,
-                "cache",
-                "kv",
-                &entity,
-                replica.db().store().format_version(),
-                None,
-            )
-        };
-        let applier = Arc::new(LogicalChangeApplier::new(0));
-        applier
-            .apply(
-                replica.db().as_ref(),
-                &insert(1, 400, "alpha", "old"),
-                ApplyMode::Replica,
-            )
-            .expect("first value");
-        replica.checkpoint().expect("save the first value");
-        let mut replace = ChangeRecord::for_refresh(
-            2,
-            102,
-            "",
-            vec![
-                delete_record(2, "cache", 400).encode_compact(),
-                insert(2, 401, "alpha", "new").encode_compact(),
-            ],
-        );
-        replace.operation = ChangeOperation::Transaction;
-        replace.entity_kind = "transaction".into();
-        let batch = [replace, insert(3, 402, "beta", "second")];
-
-        let (logged, is_logged) = std::sync::mpsc::channel();
-        let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
-        let may_go_on = std::sync::Mutex::new(may_go_on);
-        replica
-            .index_store_ref()
-            .set_mutation_test_hook(Some(Arc::new(move |_, phase| {
-                if phase == MutationTestPhase::LoggedBeforeCommit {
-                    logged.send(()).expect("test waits");
-                    let wait = std::time::Duration::from_secs(60);
-                    let _ = may_go_on.lock().expect("receiver").recv_timeout(wait);
-                }
-            })));
-        let copy = tempfile::tempdir().expect("copy directory");
-        std::thread::scope(|scope| {
-            let writer =
-                scope.spawn(|| applier.apply_replica_batch(replica.db().as_ref(), &batch, None));
-            is_logged
-                .recv_timeout(std::time::Duration::from_secs(60))
-                .expect("the transaction is logged");
-            replica.checkpoint().expect("checkpoint in between");
-            copy_files(dir.path(), copy.path());
-            go_on.send(()).expect("writer waits");
-            writer.join().expect("writer").expect("transaction");
-        });
-        replica.index_store_ref().set_mutation_test_hook(None);
-        for runtime in [&replica, &open(&copy.path().join("replica.rdb"))] {
-            let rows = runtime
-                .exec("SELECT value FROM cache ORDER BY key")
-                .result
-                .records;
-            let values: Vec<_> = rows.iter().map(|row| row.get("value").cloned()).collect();
-            assert_eq!(
-                values,
-                [Some(Value::text("new")), Some(Value::text("second"))]
-            );
-        }
-    }
-
-    fn copy_files(from: &std::path::Path, to: &std::path::Path) {
-        for file in std::fs::read_dir(from).expect("list files") {
-            let file = file.expect("file");
-            if file.file_type().expect("file type").is_file() {
-                std::fs::copy(file.path(), to.join(file.file_name())).expect("copy");
-            }
-        }
-    }
-
-    #[test]
-    fn b48_batched_dml_transactions_coalesce_in_single_wave_and_rollback_cleanly() {
-        let replica = crate::RedDBRuntime::with_options(
-            crate::RedDBOptions::in_memory()
-                .with_replication(crate::replication::ReplicationConfig::replica(
-                    "http://127.0.0.1:1",
-                ))
-                .with_replica_loop_enabled(false),
-        )
-        .expect("replica");
-
-        let make_kv_insert = |lsn: u64, entity_id: u64, key: &str, val: &str| {
-            let mut entity = UnifiedEntity::new(
-                EntityId::new(entity_id),
-                EntityKind::TableRow {
-                    table: Arc::from("cache"),
-                    row_id: entity_id,
-                },
-                EntityData::Row(RowData::with_names(
-                    vec![Value::text(key), Value::text(val)],
-                    vec!["key".into(), "value".into()],
-                )),
-            );
-            entity.created_at = 100 + lsn;
-            entity.updated_at = 100 + lsn;
-            entity.sequence_id = lsn;
-            change_record_from_entity(
-                lsn,
-                100 + lsn,
-                ChangeOperation::Insert,
-                "cache",
-                "kv",
-                &entity,
-                replica.db().store().format_version(),
-                None,
-            )
-        };
-        let make_compact_kv_replace = |lsn: u64, old_id: u64, new_id: u64, key: &str, val: &str| {
-            let del = delete_record(lsn, "cache", old_id);
-            let ins = make_kv_insert(lsn, new_id, key, val);
-            let mut env = ChangeRecord::for_refresh(
-                lsn,
-                100 + lsn,
-                "",
-                vec![del.encode_compact(), ins.encode_compact()],
-            );
-            env.operation = ChangeOperation::Transaction;
-            env.entity_kind = "transaction".into();
-            env
-        };
-        let applier = LogicalChangeApplier::new(0);
-        let seed_id = 400u64;
-        applier
-            .apply(
-                replica.db().as_ref(),
-                &make_kv_insert(1, seed_id, "alpha", "v0"),
-                ApplyMode::Replica,
-            )
-            .expect("seed insert applies");
-        assert_eq!(
-            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
-            Some(&Value::text("v0"))
-        );
-        let wave = vec![
-            make_kv_insert(2, 500, "beta", "b0"),
-            make_compact_kv_replace(3, seed_id, 501, "alpha", "v1"),
-            make_compact_kv_replace(4, 501, 502, "alpha", "v2"),
-        ];
-        let mut fail_progress = |_actions: crate::storage::unified::DeferredStoreWalActions| {
-            Err(RedDBError::Internal("injected progress failure".into()))
-        };
-        let err = applier.apply_replica_batch_with_progress(
-            replica.db().as_ref(),
-            &wave,
-            None,
-            Some(&mut fail_progress as &mut ReplicaProgressPublisher<'_>),
-        );
-        assert!(err.is_err());
-        assert_eq!(applier.last_applied_lsn(), 1);
-        assert_eq!(
-            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
-            Some(&Value::text("v0")),
-            "failed wave must roll back transaction XIDs and preserve prior live value"
-        );
-        let mut publish_calls = 0usize;
-        let mut ok_progress = |actions: crate::storage::unified::DeferredStoreWalActions| {
-            publish_calls += 1;
-            replica
-                .db()
-                .store()
-                .append_deferred_store_wal_actions(actions)
-                .map_err(|e| RedDBError::Internal(e.to_string()))
-        };
-        let applied = applier
-            .apply_replica_batch_with_progress(
-                replica.db().as_ref(),
-                &wave,
-                None,
-                Some(&mut ok_progress as &mut ReplicaProgressPublisher<'_>),
-            )
-            .expect("retry wave succeeds");
-        assert_eq!(applied, 3);
-        assert_eq!(
-            publish_calls, 1,
-            "plain DML transactions must share ONE progress publication per wave"
-        );
-        assert_eq!(applier.last_applied_lsn(), 4);
-        assert_eq!(
-            replica.exec("KV GET cache.alpha").result.records[0].get("value"),
-            Some(&Value::text("v2"))
-        );
-        assert_eq!(
-            replica.exec("KV GET cache.beta").result.records[0].get("value"),
-            Some(&Value::text("b0"))
-        );
-        assert_eq!(
-            replica
-                .exec("SELECT key, value FROM cache")
-                .result
-                .records
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn range_batch_atomically_applies_op_dedup_records_and_rejects_tampered_payloads() {
-        use crate::cluster::op_dedup::{
-            compute_request_fingerprint, encode_record, OpDedupRecord, OpOutcomeSummary,
-            OperationId,
-        };
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("mirror_op_dedup.rdb");
-        let fence = RangeAuthority {
-            range_id: 4,
-            min_term: 2,
-            min_ownership_epoch: 3,
-        };
-        let make_user_row = |lsn: u64, entity_id: u64, format_version: u32| {
-            let mut entity = UnifiedEntity::new(
-                EntityId::new(entity_id),
-                EntityKind::TableRow {
-                    table: Arc::from("users"),
-                    row_id: entity_id,
-                },
-                EntityData::Row(RowData::with_names(
-                    vec![Value::Integer(
-                        i64::try_from(entity_id).expect("test id fits i64"),
-                    )],
-                    vec!["id".to_string()],
-                )),
-            );
-            entity.sequence_id = lsn;
-            change_record_from_entity(
-                lsn,
-                10_000 + lsn,
-                ChangeOperation::Insert,
-                "users",
-                "row",
-                &entity,
-                format_version,
-                None,
-            )
-            .with_range_authority(4, 3)
-            .with_term(2)
-        };
-        let make_op_dedup = |op_id: &str, lsn: u64, payload: &[u8]| OpDedupRecord {
-            operation_id: OperationId::new(op_id, 10_000 + lsn).expect("valid test op"),
-            request_fingerprint_blake3: compute_request_fingerprint("users", 4, payload),
-            outcome: OpOutcomeSummary {
-                applied_lsn: lsn,
-                ownership_epoch: 3,
-                affected_rows: 1,
-                result_digest_blake3: *blake3::hash(&lsn.to_le_bytes()).as_bytes(),
-            },
-        };
-
-        let op1 = make_op_dedup("op-top-level", 2, b"row1");
-        let op2 = make_op_dedup("op-tx-envelope", 3, b"row2");
-        let op3_bad = make_op_dedup("op-tampered", 5, b"row3");
-
-        {
-            let db = RedDB::open(&path).expect("open db");
-            let fv = db.store().format_version();
-            let applier = LogicalChangeApplier::new(0);
-            let row1 = make_user_row(1, 101, fv);
-            let dedup1 = ChangeRecord::for_op_dedup(
-                2,
-                10_002,
-                "users",
-                4,
-                "op-top-level",
-                encode_record(&op1).expect("encode op1"),
-            )
-            .with_range_authority(4, 3)
-            .with_term(2);
-            let applied = applier
-                .apply_range_batch(&db, &[row1, dedup1], &fence)
-                .expect("top-level user_row + op_dedup batch applies");
-            assert_eq!(applied, 2);
-            assert_eq!(applier.last_applied_lsn(), 2);
-            assert!(db.store().get("users", EntityId::new(101)).is_some());
-            assert_eq!(
-                db.store()
-                    .load_range_op_dedup_table("users", 4)
-                    .expect("load op dedup")
-                    .get("op-top-level"),
-                Some(&op1)
-            );
-            assert_eq!(
-                db.store()
-                    .stage_range_committed_lsn("users", 4, 2)
-                    .expect("advance committed_lsn"),
-                2
-            );
-            let row2 = make_user_row(3, 102, fv);
-            let dedup2 = ChangeRecord::for_op_dedup(
-                3,
-                10_003,
-                "users",
-                4,
-                "op-tx-envelope",
-                encode_record(&op2).expect("encode op2"),
-            )
-            .with_range_authority(4, 3)
-            .with_term(2);
-            let tx_env = ChangeRecord::for_transaction(3, 10_003, vec![row2, dedup2])
-                .with_range_authority(4, 3)
-                .with_term(2);
-            let applied_tx = applier
-                .apply_range_batch(&db, &[tx_env], &fence)
-                .expect("transaction envelope with op_dedup applies");
-            assert_eq!(applied_tx, 1);
-            assert_eq!(applier.last_applied_lsn(), 3);
-            assert!(db.store().get("users", EntityId::new(102)).is_some());
-            assert_eq!(
-                db.store()
-                    .range_cursor_with_committed_lsn("users", 4)
-                    .expect("read v2 cursor")
-                    .map(|(cursor, committed)| (cursor.lsn, committed)),
-                Some((3, 2))
-            );
-            let row3 = make_user_row(4, 103, fv);
-            let mut tampered_bytes = encode_record(&op3_bad).expect("encode op3");
-            let last_idx = tampered_bytes.len() - 1;
-            tampered_bytes[last_idx] ^= 0x01;
-            let tampered_top = ChangeRecord::for_op_dedup(
-                5,
-                10_005,
-                "users",
-                4,
-                "op-tampered",
-                tampered_bytes.clone(),
-            )
-            .with_range_authority(4, 3)
-            .with_term(2);
-            assert!(
-                applier
-                    .apply_range_batch(&db, &[row3.clone(), tampered_top], &fence)
-                    .is_err(),
-                "tampered top-level op_dedup must fail closed"
-            );
-            assert_eq!(applier.last_applied_lsn(), 3);
-            assert!(
-                db.store().get("users", EntityId::new(103)).is_none(),
-                "failed batch must not apply accompanying user row"
-            );
-
-            let tampered_member =
-                ChangeRecord::for_op_dedup(4, 10_004, "users", 4, "op-tampered", tampered_bytes)
-                    .with_range_authority(4, 3)
-                    .with_term(2);
-            let tampered_tx = ChangeRecord::for_transaction(4, 10_004, vec![row3, tampered_member])
-                .with_range_authority(4, 3)
-                .with_term(2);
-            assert!(
-                applier
-                    .apply_range_batch(&db, &[tampered_tx], &fence)
-                    .is_err(),
-                "tampered op_dedup inside Transaction envelope must fail closed"
-            );
-            assert_eq!(applier.last_applied_lsn(), 3);
-            assert!(db.store().get("users", EntityId::new(103)).is_none());
-        }
-        let reopened = RedDB::open(&path).expect("reopen db");
-        assert!(reopened.store().get("users", EntityId::new(101)).is_some());
-        assert!(reopened.store().get("users", EntityId::new(102)).is_some());
-        assert!(reopened.store().get("users", EntityId::new(103)).is_none());
-        let table = reopened
-            .store()
-            .load_range_op_dedup_table("users", 4)
-            .expect("reload op dedup table");
-        assert_eq!(table.len(), 2);
-        assert_eq!(table.get("op-top-level"), Some(&op1));
-        assert_eq!(table.get("op-tx-envelope"), Some(&op2));
-        assert_eq!(
-            reopened
-                .store()
-                .range_cursor_with_committed_lsn("users", 4)
-                .expect("read reopened cursor")
-                .map(|(cursor, committed)| (cursor.lsn, committed)),
-            Some((3, 2))
-        );
     }
 }

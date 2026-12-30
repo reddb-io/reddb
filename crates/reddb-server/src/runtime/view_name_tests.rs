@@ -12,9 +12,9 @@ fn with_large_stack(test: fn()) {
     std::thread::Builder::new()
         .stack_size(stack)
         .spawn(test)
-        .expect("test thread")
+        .expect("")
         .join()
-        .expect("test");
+        .expect("");
 }
 
 fn ok(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
@@ -23,7 +23,7 @@ fn ok(runtime: &RedDBRuntime, sql: &str) -> RuntimeQueryResult {
 
 fn refused(runtime: &RedDBRuntime, sql: &str, reason: &str) {
     let error = runtime.execute_query(sql).expect_err(sql).to_string();
-    assert!(error.contains(reason), "{sql}: {error}");
+    assert!(error.contains(reason));
 }
 
 fn count(runtime: &RedDBRuntime, table: &str) -> usize {
@@ -34,7 +34,7 @@ fn count(runtime: &RedDBRuntime, table: &str) -> usize {
 }
 
 fn with_table_t() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     ok(&runtime, "CREATE TABLE t (id INTEGER, note TEXT)");
     ok(
         &runtime,
@@ -63,7 +63,7 @@ fn chains_of_views_work_up_to_the_limit() {
                 previous = format!("v{n}");
             }
             let rows = count(&runtime, &previous);
-            assert!(rows == 3 || body.contains("JOIN"), "{body}: {rows} rows");
+            assert!(rows == 3 || body.contains("JOIN"));
             let body = body.replace("{p}", &previous);
             refused(
                 &runtime,
@@ -78,7 +78,7 @@ fn chains_of_views_work_up_to_the_limit() {
 #[test]
 fn joins_and_conditions_work_up_to_the_limit() {
     with_large_stack(|| {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         ok(&runtime, "CREATE TABLE t (id INTEGER, note TEXT)");
         ok(&runtime, "INSERT INTO t (id, note) VALUES (1, 'a')");
         let joins = |count: usize, join: &str| -> String {
@@ -96,7 +96,7 @@ fn joins_and_conditions_work_up_to_the_limit() {
                 .result
                 .records
                 .len();
-            assert_eq!(rows, 1, "{join}");
+            assert_eq!(rows, 1);
             refused(
                 &runtime,
                 &select(MAX_CHAINED_JOINS + 1),
@@ -303,7 +303,6 @@ fn a_view_and_a_collection_cannot_share_a_name() {
 fn a_view_takes_no_writes() {
     use crate::application::entity::{CreateRowInput, CreateRowsBatchInput, DeleteEntityInput};
     use crate::application::ports::RuntimeEntityPort;
-
     with_large_stack(|| {
         let runtime = with_table_t();
         ok(&runtime, "CREATE VIEW v AS SELECT * FROM t");
@@ -328,7 +327,7 @@ fn a_view_takes_no_writes() {
                 ..Default::default()
             };
             let one = runtime.create_row(row()).expect_err("one row");
-            assert!(one.to_string().contains(&reason), "{one}");
+            assert!(one.to_string().contains(&reason));
             let batch = runtime
                 .create_rows_batch(CreateRowsBatchInput {
                     collection: view.to_string(),
@@ -336,7 +335,7 @@ fn a_view_takes_no_writes() {
                     suppress_events: false,
                 })
                 .expect_err("rows");
-            assert!(batch.to_string().contains(&reason), "{batch}");
+            assert!(batch.to_string().contains(&reason));
             let columns = runtime
                 .create_rows_batch_columnar(
                     view.to_string(),
@@ -344,15 +343,15 @@ fn a_view_takes_no_writes() {
                     vec![vec![reddb_types::Value::Integer(4)]],
                 )
                 .expect_err("columns");
-            assert!(columns.to_string().contains(&reason), "{columns}");
+            assert!(columns.to_string().contains(&reason));
             let delete = runtime
                 .delete_entity(DeleteEntityInput {
                     collection: view.to_string(),
                     id: crate::storage::EntityId::new(1),
                 })
                 .expect_err("delete");
-            assert!(delete.to_string().contains(&reason), "{delete}");
-            assert_eq!(count(&runtime, view), 3, "{view}");
+            assert!(delete.to_string().contains(&reason));
+            assert_eq!(count(&runtime, view), 3);
         }
         assert!(runtime.db().store().get_collection("v").is_none());
         ok(&runtime, "INSERT INTO t (id, note) VALUES (4, 'd')");
@@ -373,11 +372,11 @@ fn a_view_stored_over_a_table_by_an_older_version_leaves_the_table_alone() {
                 "CREATE TABLE t (id INTEGER, note TEXT)",
                 "INSERT INTO t (id, note) VALUES (0, 'x')",
             ] {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let options = RedDBOptions::persistent(directory.path().join("views.rdb"))
                     .with_bounded_disk_residency(bounded);
                 let rows = {
-                    let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+                    let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                     ok(&runtime, table);
                     ok(
                         &runtime,
@@ -399,35 +398,33 @@ fn a_view_stored_over_a_table_by_an_older_version_leaves_the_table_alone() {
                             owner: None,
                         },
                     )
-                    .expect("definition");
-                    runtime.checkpoint().expect("checkpoint");
+                    .expect("");
+                    runtime.checkpoint().expect("");
                     count(&runtime, "t")
                 };
-
-                let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 ok(&runtime, "DELETE FROM t WHERE id = 3");
                 runtime.refresh_due_materialized_views();
-                assert_eq!(count(&runtime, "t"), rows - 1, "{table}");
-                assert_eq!(count(&runtime, "good"), rows - 1, "{table}");
+                assert_eq!(count(&runtime, "t"), rows - 1);
+                assert_eq!(count(&runtime, "good"), rows - 1);
                 for sql in [
                     "REFRESH MATERIALIZED VIEW t",
                     "CREATE OR REPLACE MATERIALIZED VIEW t AS SELECT * FROM t WHERE id = 1",
                 ] {
-                    assert!(runtime.execute_query(sql).is_err(), "{sql}");
-                    assert_eq!(count(&runtime, "t"), rows - 1, "{sql}");
+                    assert!(runtime.execute_query(sql).is_err());
+                    assert_eq!(count(&runtime, "t"), rows - 1);
                 }
                 ok(
                     &runtime,
                     "CREATE TABLE IF NOT EXISTS t (id INTEGER, note TEXT)",
                 );
-                assert_eq!(count(&runtime, "t"), rows - 1, "{table}");
+                assert_eq!(count(&runtime, "t"), rows - 1);
                 ok(&runtime, "DROP MATERIALIZED VIEW t");
-                assert_eq!(count(&runtime, "t"), rows - 1, "{table}");
+                assert_eq!(count(&runtime, "t"), rows - 1);
                 drop(runtime);
-
-                let runtime = RedDBRuntime::with_options(options).expect("open again");
-                assert_eq!(count(&runtime, "t"), rows - 1, "{table}");
+                let runtime = RedDBRuntime::with_options(options).expect("");
+                assert_eq!(count(&runtime, "t"), rows - 1);
                 let views = runtime.materialized_view_metadata();
                 assert_eq!(views.len(), 1);
                 assert_eq!(views[0].name, "good");
@@ -443,11 +440,11 @@ fn a_view_stored_over_a_collection_without_a_contract_leaves_its_rows_alone() {
     with_large_stack(|| {
         for bounded in [false, true] {
             for contract_of_a_view in [false, true] {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let options = RedDBOptions::persistent(directory.path().join("views.rdb"))
                     .with_bounded_disk_residency(bounded);
                 {
-                    let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+                    let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                     ok(&runtime, "INSERT INTO source (id) VALUES (1)");
                     let store = runtime.db().store();
                     for id in 1..=3 {
@@ -458,13 +455,11 @@ fn a_view_stored_over_a_collection_without_a_contract_leaves_its_rows_alone() {
                             vec![reddb_types::Value::Integer(id)],
                         );
                         row.created_at = 1_700_000_000;
-                        store.insert_auto("old", row).expect("row");
+                        store.insert_auto("old", row).expect("");
                     }
                     assert!(runtime.db().collection_contract("old").is_none());
                     if contract_of_a_view {
-                        runtime
-                            .ensure_materialized_view_backing("old")
-                            .expect("contract");
+                        runtime.ensure_materialized_view_backing("old").expect("");
                     }
                     persist_descriptor(
                         store.as_ref(),
@@ -477,30 +472,28 @@ fn a_view_stored_over_a_collection_without_a_contract_leaves_its_rows_alone() {
                             owner: None,
                         },
                     )
-                    .expect("definition");
-                    runtime.checkpoint().expect("checkpoint");
+                    .expect("");
+                    runtime.checkpoint().expect("");
                 }
-
-                let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 runtime.refresh_due_materialized_views();
                 assert_eq!(count(&runtime, "old"), 3);
                 let views = runtime.materialized_view_metadata();
                 assert_eq!(views.len(), 1);
-                let error = views[0].last_error.as_deref().expect("reason");
-                assert!(error.contains("existed first"), "{error}");
+                let error = views[0].last_error.as_deref().expect("");
+                assert!(error.contains("existed first"));
                 for sql in [
                     "REFRESH MATERIALIZED VIEW old",
                     "CREATE OR REPLACE MATERIALIZED VIEW old AS SELECT * FROM source",
                 ] {
-                    assert!(runtime.execute_query(sql).is_err(), "{sql}");
-                    assert_eq!(count(&runtime, "old"), 3, "{sql}");
+                    assert!(runtime.execute_query(sql).is_err());
+                    assert_eq!(count(&runtime, "old"), 3);
                 }
                 ok(&runtime, "DROP MATERIALIZED VIEW old");
                 assert_eq!(count(&runtime, "old"), 3);
                 drop(runtime);
-
-                let runtime = RedDBRuntime::with_options(options).expect("open again");
+                let runtime = RedDBRuntime::with_options(options).expect("");
                 assert_eq!(count(&runtime, "old"), 3);
                 assert!(runtime.materialized_view_metadata().is_empty());
             }
@@ -518,12 +511,12 @@ fn stored(runtime: &RedDBRuntime, name: &str) -> usize {
 
 fn alter_like_an_older_version(runtime: &RedDBRuntime, name: &str) {
     let db = runtime.db();
-    let mut contract = db.collection_contract(name).expect("contract");
+    let mut contract = db.collection_contract(name).expect("");
     contract
         .table_def
         .get_or_insert_with(|| reddb_types::TableDef::new(name.to_string()));
     contract.version += 1;
-    db.save_collection_contract(contract).expect("altered");
+    db.save_collection_contract(contract).expect("");
 }
 
 fn rows_of(runtime: &RedDBRuntime, name: &str) -> Vec<crate::storage::UnifiedEntity> {
@@ -546,7 +539,6 @@ fn refuses_writes(runtime: &RedDBRuntime) {
 
 fn bulk_insert(runtime: &RedDBRuntime, name: &str) {
     use crate::application::ports::RuntimeEntityPort;
-
     let inserted = runtime
         .create_rows_batch_columnar_with_outputs(
             name.to_string(),
@@ -556,7 +548,7 @@ fn bulk_insert(runtime: &RedDBRuntime, name: &str) {
                 vec![reddb_types::Value::Integer(21)],
             ],
         )
-        .expect("bulk insert");
+        .expect("");
     assert_eq!(inserted.len(), 2);
     let rows = rows_of(runtime, name);
     assert_eq!(rows.len(), 2);
@@ -572,10 +564,10 @@ fn a_materialized_view_is_refreshed_after_alter_table() {
             "ADD COLUMN extra INTEGER DEFAULT 7",
             "SET DESCRIPTION 'notes'",
         ] {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let options = RedDBOptions::persistent(directory.path().join("views.rdb"));
             {
-                let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 ok(&runtime, "CREATE TABLE t (id INTEGER, note TEXT)");
                 ok(&runtime, "INSERT INTO t (id, note) VALUES (1, 'a')");
                 ok(&runtime, "CREATE MATERIALIZED VIEW m AS SELECT * FROM t");
@@ -584,29 +576,28 @@ fn a_materialized_view_is_refreshed_after_alter_table() {
                 ok(&runtime, &format!("ALTER TABLE m {operation}"));
                 ok(&runtime, "INSERT INTO t (id, note) VALUES (2, 'b')");
                 ok(&runtime, "REFRESH MATERIALIZED VIEW m");
-                assert_eq!(stored(&runtime, "m"), 2, "{operation}");
+                assert_eq!(stored(&runtime, "m"), 2);
                 refuses_writes(&runtime);
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
-
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             refuses_writes(&runtime);
             ok(&runtime, "INSERT INTO t (id, note) VALUES (3, 'c')");
             ok(&runtime, "REFRESH MATERIALIZED VIEW m");
-            assert_eq!(stored(&runtime, "m"), 3, "{operation}");
+            assert_eq!(stored(&runtime, "m"), 3);
             let visible = if operation.starts_with("ENABLE") {
                 1
             } else {
                 3
             };
-            assert_eq!(count(&runtime, "m"), visible, "{operation}");
+            assert_eq!(count(&runtime, "m"), visible);
             refuses_writes(&runtime);
             ok(
                 &runtime,
                 "CREATE OR REPLACE MATERIALIZED VIEW m AS SELECT * FROM t WHERE id = 3",
             );
             ok(&runtime, "REFRESH MATERIALIZED VIEW m");
-            assert_eq!(stored(&runtime, "m"), 1, "{operation}");
+            assert_eq!(stored(&runtime, "m"), 1);
             ok(&runtime, "DROP MATERIALIZED VIEW m");
             refused(&runtime, "SELECT * FROM m", "not found");
         }
@@ -618,10 +609,10 @@ fn a_view_altered_by_an_older_version_is_refreshed_again() {
     with_large_stack(|| {
         for (refreshed, write_first) in [(false, false), (false, true), (true, false), (true, true)]
         {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let options = RedDBOptions::persistent(directory.path().join("views.rdb"));
             {
-                let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 ok(&runtime, "CREATE TABLE t (id INTEGER, note TEXT)");
                 ok(&runtime, "INSERT INTO t (id, note) VALUES (1, 'a')");
                 ok(&runtime, "CREATE MATERIALIZED VIEW m AS SELECT * FROM t");
@@ -634,10 +625,9 @@ fn a_view_altered_by_an_older_version_is_refreshed_again() {
                     "REFRESH MATERIALIZED VIEW m",
                     "that existed first",
                 );
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
-
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             let is_unread = || runtime.inner.altered_views.lock().contains("m");
             assert!(is_unread());
             if write_first {
@@ -650,8 +640,7 @@ fn a_view_altered_by_an_older_version_is_refreshed_again() {
             assert_eq!(count(&runtime, "m"), 2);
             refuses_writes(&runtime);
             drop(runtime);
-
-            let runtime = RedDBRuntime::with_options(options).expect("open again");
+            let runtime = RedDBRuntime::with_options(options).expect("");
             ok(&runtime, "REFRESH MATERIALIZED VIEW m");
             ok(&runtime, "DROP MATERIALIZED VIEW m");
             refused(&runtime, "SELECT * FROM m", "not found");
@@ -670,13 +659,13 @@ fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
             "table before the view, bulk insert",
             "table after DROP TABLE, bulk insert",
         ] {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let options = RedDBOptions::persistent(directory.path().join("views.rdb"));
             let sql = "CREATE MATERIALIZED VIEW m AS SELECT * FROM source";
             let bulk = case.ends_with("bulk insert");
             let wait = || std::thread::sleep(std::time::Duration::from_millis(2_100));
             let rows = {
-                let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 ok(&runtime, "INSERT INTO source (id) VALUES (1)");
                 if case.starts_with("table before") || case.starts_with("table without") {
                     ok(&runtime, "INSERT INTO m (id) VALUES (10), (11)");
@@ -694,7 +683,7 @@ fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
                             owner: None,
                         },
                     )
-                    .expect("definition");
+                    .expect("");
                     if case.starts_with("table without") {
                         ok(&runtime, "DELETE FROM m");
                         ok(&runtime, "INSERT INTO m (id) VALUES (12)");
@@ -703,7 +692,7 @@ fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
                         let old = rows_of(&runtime, "m");
                         let old = old.iter().map(|row| row.id).collect::<Vec<_>>();
                         let store = runtime.db().store();
-                        store.delete_batch("m", &old).expect("remove old rows");
+                        store.delete_batch("m", &old).expect("");
                         bulk_insert(&runtime, "m");
                     }
                 } else {
@@ -722,28 +711,27 @@ fn an_altered_table_with_the_name_of_a_view_keeps_its_rows() {
                     }
                 }
                 alter_like_an_older_version(&runtime, "m");
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
                 count(&runtime, "m")
             };
-            assert!(rows > 0, "{case}");
-
+            assert!(rows > 0);
             for _ in 0..2 {
-                let runtime = RedDBRuntime::with_options(options.clone()).expect("reopen");
+                let runtime = RedDBRuntime::with_options(options.clone()).expect("");
                 refused(
                     &runtime,
                     "REFRESH MATERIALIZED VIEW m",
                     "that existed first",
                 );
-                assert_eq!(count(&runtime, "m"), rows, "{case}");
+                assert_eq!(count(&runtime, "m"), rows);
             }
-            let runtime = RedDBRuntime::with_options(options).expect("open again");
+            let runtime = RedDBRuntime::with_options(options).expect("");
             ok(&runtime, "DROP MATERIALIZED VIEW m");
-            assert_eq!(count(&runtime, "m"), rows, "{case}");
+            assert_eq!(count(&runtime, "m"), rows);
             ok(&runtime, "DROP TABLE m");
             ok(&runtime, sql);
             ok(&runtime, "REFRESH MATERIALIZED VIEW m");
             ok(&runtime, "REFRESH MATERIALIZED VIEW m");
-            assert_eq!(count(&runtime, "m"), 1, "{case}");
+            assert_eq!(count(&runtime, "m"), 1);
         }
     });
 }

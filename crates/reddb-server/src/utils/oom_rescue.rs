@@ -153,12 +153,10 @@ impl OomRescue {
             reserve_buf: Mutex::new(buf),
         }
     }
-
     pub fn configure_for_budget(&self, memory_budget_bytes: u64, profile: DeployProfile) {
         let target = compute_rescue_reserve_bytes(memory_budget_bytes, profile);
         self.configured_reserve_bytes
             .store(target, Ordering::Relaxed);
-
         if target == 0 {
             let mut guard = self.reserve_buf.lock();
             if let Some(mut old) = guard.take() {
@@ -167,7 +165,6 @@ impl OomRescue {
             self.reserve_armed.store(false, Ordering::Release);
             return;
         }
-
         #[cfg(not(test))]
         {
             let mut guard = self.reserve_buf.lock();
@@ -184,7 +181,6 @@ impl OomRescue {
     pub fn is_armed(&self) -> bool {
         self.reserve_armed.load(Ordering::Acquire)
     }
-
     pub fn release_reserve(&self) -> usize {
         if !self.reserve_armed.load(Ordering::Acquire) {
             return 0;
@@ -205,7 +201,6 @@ impl OomRescue {
         );
         freed
     }
-
     pub fn rearm_reserve(&self) -> bool {
         let target = self.configured_reserve_bytes.load(Ordering::Relaxed);
         if target == 0 || self.reserve_armed.load(Ordering::Acquire) {
@@ -224,7 +219,6 @@ impl OomRescue {
         self.rescue_rearms_total.fetch_add(1, Ordering::Relaxed);
         true
     }
-
     pub fn condemn_statement(&self, token: &StatementCondemnationToken) -> bool {
         if token.condemn() {
             self.statements_condemned_total
@@ -234,7 +228,6 @@ impl OomRescue {
             false
         }
     }
-
     pub fn snapshot(&self) -> OomRescueSnapshot {
         let configured = self.configured_reserve_bytes.load(Ordering::Relaxed);
         let armed = self.reserve_armed.load(Ordering::Acquire);
@@ -275,10 +268,8 @@ fn allocate_and_touch_reserve(bytes: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-
     #[test]
     fn rescue_reserve_sizing_obeys_budget_and_skips_serverless() {
         assert_eq!(
@@ -302,7 +293,6 @@ mod tests {
             MAX_OOM_RESCUE_RESERVE_BYTES
         );
     }
-
     #[test]
     fn rescue_reserve_arms_releases_and_rearms_cleanly() {
         let rescue = OomRescue::with_reserve_bytes(64 * 1024);
@@ -310,17 +300,14 @@ mod tests {
         assert!(s0.reserve_armed);
         assert_eq!(s0.armed_reserve_bytes, 64 * 1024);
         assert_eq!(s0.rescue_releases_total, 0);
-
         let freed = rescue.release_reserve();
         assert_eq!(freed, 64 * 1024);
         assert!(!rescue.is_armed());
         assert_eq!(rescue.release_reserve(), 0);
-
         let s1 = rescue.snapshot();
         assert!(!s1.reserve_armed);
         assert_eq!(s1.armed_reserve_bytes, 0);
         assert_eq!(s1.rescue_releases_total, 1);
-
         assert!(rescue.rearm_reserve());
         assert!(!rescue.rearm_reserve());
         let s2 = rescue.snapshot();
@@ -328,7 +315,6 @@ mod tests {
         assert_eq!(s2.armed_reserve_bytes, 64 * 1024);
         assert_eq!(s2.rescue_rearms_total, 1);
     }
-
     #[test]
     fn statement_condemnation_isolates_single_runaway_query_from_siblings() {
         let rescue = OomRescue::with_reserve_bytes(0);
@@ -341,7 +327,6 @@ mod tests {
             assert!(!is_current_statement_condemned());
             check_current_statement_not_condemned().is_ok()
         });
-
         assert!(rescue.condemn_statement(&token_a));
         assert!(!rescue.condemn_statement(&token_a));
         assert!(guard_a.is_condemned());
@@ -349,13 +334,11 @@ mod tests {
         let err = check_current_statement_not_condemned().expect_err("condemned must fail");
         assert!(matches!(err, RedDBError::QuotaExceeded(_)));
         assert_eq!(rescue.snapshot().statements_condemned_total, 1);
-
-        assert!(sibling_ok.join().expect("sibling thread"));
+        assert!(sibling_ok.join().expect(""));
         drop(guard_a);
         assert!(!is_current_statement_condemned());
         assert!(check_current_statement_not_condemned().is_ok());
     }
-
     #[test]
     fn release_reserve_invokes_pmd_safe_pagegive_on_multi_pmd_buffer() {
         let before = reddb_file::pagegive_stats_snapshot();
@@ -365,21 +348,11 @@ mod tests {
         assert_eq!(freed, size);
         let after = reddb_file::pagegive_stats_snapshot();
         assert!(after.enabled);
-
         #[cfg(target_os = "linux")]
         {
-            assert!(
-                after.calls_total > before.calls_total,
-                "OomRescue::release_reserve must invoke PMD-safe pagegive on Linux"
-            );
-            assert!(
-                after.pmd_splits_total > before.pmd_splits_total,
-                "4 MiB reserve release must split >= 1 full 2 MiB PMD at 1 MiB"
-            );
-            assert!(
-                after.bytes_advised_total >= before.bytes_advised_total + (2 * 1024 * 1024),
-                "expected >= 2 MiB advised back to Linux"
-            );
+            assert!(after.calls_total > before.calls_total);
+            assert!(after.pmd_splits_total > before.pmd_splits_total);
+            assert!(after.bytes_advised_total >= before.bytes_advised_total + (2 * 1024 * 1024));
         }
         #[cfg(not(target_os = "linux"))]
         {

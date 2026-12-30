@@ -22,11 +22,9 @@ impl RangeStreamPosition {
             accepted_epoch,
         }
     }
-
     pub fn at_origin(range_id: u64) -> Self {
         Self::new(range_id, 0, 0, 0)
     }
-
     pub fn authority(&self) -> RangeAuthority {
         RangeAuthority {
             range_id: self.range_id,
@@ -34,7 +32,6 @@ impl RangeStreamPosition {
             min_ownership_epoch: self.accepted_epoch,
         }
     }
-
     pub fn advance(&mut self, record: &ChangeRecord) {
         if record.range_id != Some(self.range_id) || record.lsn <= self.applied_lsn {
             return;
@@ -49,7 +46,6 @@ impl RangeStreamPosition {
             }
         }
     }
-
     pub fn encode_json(&self) -> Vec<u8> {
         let mut obj = serde_json::Map::new();
         obj.insert(
@@ -70,7 +66,6 @@ impl RangeStreamPosition {
         );
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -125,7 +120,6 @@ impl RangeCatchupPlan {
     pub fn apply_count(&self) -> usize {
         self.apply.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.apply.is_empty()
     }
@@ -177,23 +171,18 @@ impl RangeStreamProgress {
             primary_lsn: 0,
         }
     }
-
     pub fn apply_lag(&self) -> u64 {
         self.primary_lsn.saturating_sub(self.applied_lsn)
     }
-
     pub fn stream_lag(&self) -> u64 {
         self.primary_lsn.saturating_sub(self.streamed_lsn)
     }
-
     pub fn is_caught_up(&self) -> bool {
         self.primary_lsn > 0 && self.applied_lsn >= self.primary_lsn
     }
-
     pub fn failover_eligible(&self, max_lag: u64) -> bool {
         self.primary_lsn > 0 && self.apply_lag() <= max_lag
     }
-
     pub fn encode_json(&self) -> Vec<u8> {
         let mut obj = serde_json::Map::new();
         obj.insert(
@@ -214,7 +203,6 @@ impl RangeStreamProgress {
         );
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -235,13 +223,11 @@ impl RangeProgressTracker {
     pub fn new() -> Self {
         Self::default()
     }
-
     fn slot(&mut self, range_id: u64) -> &mut RangeStreamProgress {
         self.ranges
             .entry(range_id)
             .or_insert_with(|| RangeStreamProgress::new(range_id))
     }
-
     pub fn index_record(&mut self, record: &ChangeRecord) {
         let Some(range_id) = record.range_id else {
             return;
@@ -251,7 +237,6 @@ impl RangeProgressTracker {
             slot.primary_lsn = record.lsn;
         }
     }
-
     pub fn note_streamed(&mut self, range_id: u64, lsn: u64) {
         let slot = self.slot(range_id);
         if lsn > slot.streamed_lsn {
@@ -261,7 +246,6 @@ impl RangeProgressTracker {
             slot.primary_lsn = lsn;
         }
     }
-
     pub fn note_applied(&mut self, range_id: u64, lsn: u64) {
         let slot = self.slot(range_id);
         if lsn > slot.applied_lsn {
@@ -274,33 +258,26 @@ impl RangeProgressTracker {
             slot.primary_lsn = lsn;
         }
     }
-
     pub fn observe_position(&mut self, position: &RangeStreamPosition) {
         self.note_applied(position.range_id, position.applied_lsn);
     }
-
     pub fn progress(&self, range_id: u64) -> Option<&RangeStreamProgress> {
         self.ranges.get(&range_id)
     }
-
     pub fn apply_lag(&self, range_id: u64) -> Option<u64> {
         self.ranges
             .get(&range_id)
             .map(RangeStreamProgress::apply_lag)
     }
-
     pub fn iter(&self) -> impl Iterator<Item = &RangeStreamProgress> {
         self.ranges.values()
     }
-
     pub fn len(&self) -> usize {
         self.ranges.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.ranges.is_empty()
     }
-
     pub fn failover_eligible(&self, max_lag: u64) -> Vec<u64> {
         self.ranges
             .values()
@@ -314,7 +291,6 @@ impl RangeProgressTracker {
 mod tests {
     use super::*;
     use crate::replication::change_record::ChangeOperation;
-
     fn record(range_id: Option<u64>, lsn: u64, term: u64, epoch: Option<u64>) -> ChangeRecord {
         ChangeRecord {
             term,
@@ -330,7 +306,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn position_round_trips_on_the_json_wire() {
         let pos = RangeStreamPosition::new(7, 42, 3, 5);
@@ -339,7 +314,6 @@ mod tests {
             pos
         );
     }
-
     #[test]
     fn classify_routes_by_range_identity() {
         let pos = RangeStreamPosition::at_origin(7);
@@ -356,7 +330,6 @@ mod tests {
             RangeStreamDecision::SkipOtherRange
         );
     }
-
     #[test]
     fn plan_filters_one_range_out_of_a_shared_stream() {
         let stream = vec![
@@ -373,7 +346,6 @@ mod tests {
         assert_eq!(plan.resume.applied_lsn, 5);
         assert_eq!(plan.apply_count(), 3);
     }
-
     #[test]
     fn plan_resumes_from_a_known_range_position() {
         let stream = vec![
@@ -386,7 +358,6 @@ mod tests {
         assert_eq!(plan.apply, vec![2]);
         assert_eq!(plan.resume.applied_lsn, 5);
     }
-
     #[test]
     fn plan_rejects_stale_ownership_epoch_and_term() {
         let pos = RangeStreamPosition::new(7, 0, 3, 4);
@@ -419,7 +390,6 @@ mod tests {
         assert_eq!(plan.resume.applied_lsn, 3);
         assert_eq!(plan.resume.accepted_epoch, 4);
     }
-
     #[test]
     fn position_advance_ratchets_authority_so_a_later_stale_write_is_fenced() {
         let mut pos = RangeStreamPosition::new(7, 0, 1, 1);
@@ -435,7 +405,6 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn progress_round_trips_and_reports_lag() {
         let mut progress = RangeStreamProgress::new(7);
@@ -452,7 +421,6 @@ mod tests {
             progress
         );
     }
-
     #[test]
     fn tracker_reports_independent_lag_for_multiple_ranges() {
         let mut tracker = RangeProgressTracker::new();
@@ -468,7 +436,6 @@ mod tests {
         }
         tracker.note_applied(7, 3);
         tracker.note_applied(9, 2);
-
         assert_eq!(tracker.len(), 2);
         assert_eq!(tracker.apply_lag(7), Some(0));
         assert!(tracker.progress(7).unwrap().is_caught_up());
@@ -478,7 +445,6 @@ mod tests {
         assert_eq!(tracker.failover_eligible(0), vec![7]);
         assert_eq!(tracker.failover_eligible(10), vec![7, 9]);
     }
-
     #[test]
     fn tracker_frontiers_are_monotonic() {
         let mut tracker = RangeProgressTracker::new();
@@ -491,7 +457,6 @@ mod tests {
         assert_eq!(progress.streamed_lsn, 50);
         assert_eq!(progress.primary_lsn, 50);
     }
-
     #[test]
     fn observe_position_adopts_follower_applied_frontier() {
         let mut tracker = RangeProgressTracker::new();

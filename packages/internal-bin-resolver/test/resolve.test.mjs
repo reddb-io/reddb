@@ -1,12 +1,9 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-
 import { resolveBin } from '../src/index.js'
-
 let passed = 0
 let failed = 0
-
 function test(name, fn) {
   try {
     fn()
@@ -17,17 +14,14 @@ function test(name, fn) {
     failed++
   }
 }
-
 function assert(cond, msg) {
   if (!cond) throw new Error(`assertion failed: ${msg}`)
 }
-
 function assertEqual(actual, expected, msg) {
   if (actual !== expected) {
     throw new Error(`${msg}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
   }
 }
-
 function assertThrows(fn, predicate, msg) {
   try {
     fn()
@@ -39,7 +33,6 @@ function assertThrows(fn, predicate, msg) {
   }
   throw new Error(`${msg}: expected throw`)
 }
-
 function withTempPkg(setup) {
   const root = mkdtempSync(join(tmpdir(), 'binres-'))
   try {
@@ -48,7 +41,6 @@ function withTempPkg(setup) {
     rmSync(root, { recursive: true, force: true })
   }
 }
-
 const SAVED_ENV = { ...process.env }
 function withEnv(extra, fn) {
   for (const k of Object.keys(extra)) {
@@ -64,9 +56,7 @@ function withEnv(extra, fn) {
     }
   }
 }
-
 console.log('@reddb-io/internal-bin-resolver tests')
-
 test('env override is returned verbatim without existence probe', () => {
   withTempPkg((root) => {
     withEnv({ FAKE_BIN: '/nonexistent/path/to/red' }, () => {
@@ -75,7 +65,6 @@ test('env override is returned verbatim without existence probe', () => {
     })
   })
 })
-
 test('env unset falls through to <packageRoot>/bin/<name>', () => {
   withTempPkg((root) => {
     const binDir = join(root, 'bin')
@@ -88,7 +77,6 @@ test('env unset falls through to <packageRoot>/bin/<name>', () => {
     })
   })
 })
-
 test('missing local binary throws actionable error', () => {
   withTempPkg((root) => {
     withEnv({ FAKE_BIN: undefined }, () => {
@@ -107,7 +95,6 @@ test('missing local binary throws actionable error', () => {
     })
   })
 })
-
 test('empty env value falls through to local', () => {
   withTempPkg((root) => {
     const binDir = join(root, 'bin')
@@ -120,7 +107,6 @@ test('empty env value falls through to local', () => {
     })
   })
 })
-
 test('rejects missing required arg', () => {
   assertThrows(
     () => resolveBin({ packageRoot: '/x', envVar: 'X' }),
@@ -138,7 +124,6 @@ test('rejects missing required arg', () => {
     'missing envVar throws',
   )
 })
-
 test('PATH is never consulted', () => {
   withTempPkg((root) => {
     const pathDir = mkdtempSync(join(tmpdir(), 'binres-path-'))
@@ -156,6 +141,5 @@ test('PATH is never consulted', () => {
     }
   })
 })
-
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed > 0 ? 1 : 0)

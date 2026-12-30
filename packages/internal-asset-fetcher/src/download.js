@@ -1,17 +1,13 @@
 import { request as httpsRequest } from 'node:https'
 import { request as httpRequest } from 'node:http'
-
 const MAX_REDIRECTS = 5
-
 const ALLOWED_HOSTS = new Set([
   'github.com',
   'objects.githubusercontent.com',
   'release-assets.githubusercontent.com',
   'raw.githubusercontent.com',
 ])
-
 const MAX_BODY_BYTES = 512 * 1024 * 1024
-
 export class DisallowedHostError extends Error {
   constructor(url) {
     super(`refusing to download from a non-allowlisted host: ${url}`)
@@ -20,7 +16,6 @@ export class DisallowedHostError extends Error {
     this.url = url
   }
 }
-
 export class ResponseTooLargeError extends Error {
   constructor(url, limit) {
     super(`response from ${url} exceeds the ${limit}-byte limit`)
@@ -30,7 +25,6 @@ export class ResponseTooLargeError extends Error {
     this.limit = limit
   }
 }
-
 export function assertDownloadableUrl(url, allowedHosts = ALLOWED_HOSTS) {
   let parsed
   try {
@@ -47,7 +41,6 @@ export function assertDownloadableUrl(url, allowedHosts = ALLOWED_HOSTS) {
   }
   return parsed
 }
-
 export class AssetNotFoundError extends Error {
   constructor(url) {
     super(`asset not found (HTTP 404) at ${url}`)
@@ -56,7 +49,6 @@ export class AssetNotFoundError extends Error {
     this.url = url
   }
 }
-
 export class HttpError extends Error {
   constructor(status, url) {
     super(`HTTP ${status} fetching ${url}`)
@@ -66,7 +58,6 @@ export class HttpError extends Error {
     this.url = url
   }
 }
-
 export class TooManyRedirectsError extends Error {
   constructor(url) {
     super(`too many redirects (>${MAX_REDIRECTS}) starting at ${url}`)
@@ -75,12 +66,10 @@ export class TooManyRedirectsError extends Error {
     this.url = url
   }
 }
-
 function resolveLocation(currentUrl, location) {
   if (/^https?:\/\//i.test(location)) return location
   return new URL(location, currentUrl).toString()
 }
-
 export function downloadFollowingRedirects(
   url,
   { userAgent, originalUrl, allowedHosts } = {},

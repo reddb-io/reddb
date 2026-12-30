@@ -1,7 +1,5 @@
 syntax = "proto3";
-
 package reddb.v1;
-
 service RedDb {
   rpc Health(Empty) returns (HealthReply);
   rpc Ready(Empty) returns (HealthReply);
@@ -117,15 +115,12 @@ service RedDb {
   rpc ApplyRetention(Empty) returns (OperationReply);
   rpc DeleteEntity(DeleteEntityRequest) returns (OperationReply);
   rpc Checkpoint(Empty) returns (OperationReply);
-
   rpc ReplicationStatus(Empty) returns (PayloadReply);
   rpc PullWalRecords(JsonPayloadRequest) returns (PayloadReply);
   rpc ReplicationSnapshot(Empty) returns (PayloadReply);
-
   rpc CreateCollection(JsonPayloadRequest) returns (PayloadReply);
   rpc DropCollection(JsonPayloadRequest) returns (OperationReply);
   rpc DescribeCollection(CollectionRequest) returns (PayloadReply);
-
   rpc AuthBootstrap(JsonPayloadRequest) returns (PayloadReply);
   rpc AuthLogin(JsonPayloadRequest) returns (PayloadReply);
   rpc AuthCreateUser(JsonPayloadRequest) returns (PayloadReply);
@@ -136,19 +131,15 @@ service RedDb {
   rpc AuthChangePassword(JsonPayloadRequest) returns (PayloadReply);
   rpc AuthWhoAmI(Empty) returns (PayloadReply);
 }
-
 message Empty {}
-
 message DeploymentProfileRequest {
   string profile = 1;
 }
-
 message HealthReply {
   bool healthy = 1;
   string state = 2;
   uint64 checked_at_unix_ms = 3;
 }
-
 message StatsReply {
   uint64 collection_count = 1;
   uint64 total_entities = 2;
@@ -160,58 +151,48 @@ message StatsReply {
   bool paged_mode = 8;
   uint64 started_at_unix_ms = 9;
 }
-
 message CollectionsReply {
   repeated string collections = 1;
 }
-
 message CollectionRequest {
   string collection = 1;
   string artifact_kind = 2;
 }
-
 message IndexNameRequest {
   string name = 1;
 }
-
 message IndexToggleRequest {
   string name = 1;
   bool enabled = 2;
 }
-
 message ManifestRequest {
   string collection = 1;
   string kind = 2;
   optional uint64 since_snapshot = 3;
 }
-
 message ScanRequest {
   string collection = 1;
   uint64 offset = 2;
   uint64 limit = 3;
 }
-
 message ScanEntity {
   uint64 id = 1;
   string kind = 2;
   string collection = 3;
   string json = 4;
 }
-
 message ScanReply {
   string collection = 1;
   uint64 total = 2;
   optional uint64 next_offset = 3;
   repeated ScanEntity items = 4;
 }
-
 message QueryRequest {
   string query = 1;
   repeated string entity_types = 2;
   repeated string capabilities = 3;
   repeated QueryValue params = 4;
 }
-
 message QueryValue {
   oneof kind {
     QueryNull null_value = 1;
@@ -226,42 +207,33 @@ message QueryValue {
     bytes uuid_value = 10;
   }
 }
-
 message QueryNull {}
-
 message QueryVector {
   repeated float values = 1;
 }
-
 message JsonPayloadRequest {
   string payload_json = 1;
 }
-
 message JsonCreateRequest {
   string collection = 1;
   string payload_json = 2;
 }
-
 message JsonBulkCreateRequest {
   string collection = 1;
   repeated string payload_json = 2;
 }
-
 message UpdateEntityRequest {
   string collection = 1;
   uint64 id = 2;
   string payload_json = 3;
 }
-
 message DeleteEntityRequest {
   string collection = 1;
   uint64 id = 2;
 }
-
 message ExportRequest {
   string name = 1;
 }
-
 message GraphProjectionUpsertRequest {
   string name = 1;
   string source = 2;
@@ -269,7 +241,6 @@ message GraphProjectionUpsertRequest {
   repeated string node_types = 4;
   repeated string edge_labels = 5;
 }
-
 message QueryReply {
   bool ok = 1;
   string mode = 2;
@@ -279,27 +250,22 @@ message QueryReply {
   uint64 record_count = 6;
   string result_json = 7;
 }
-
 message BatchQueryRequest {
   repeated string queries = 1;
 }
-
 message BatchQueryReply {
   repeated QueryReply results = 1;
 }
-
 message EntityReply {
   bool ok = 1;
   uint64 id = 2;
   string entity_json = 3;
 }
-
 message KvWatchRequest {
   string collection = 1;
   string key = 2;
   uint64 from_lsn = 3;
 }
-
 message KvWatchEvent {
   string key = 1;
   string op = 2;
@@ -309,33 +275,27 @@ message KvWatchEvent {
   uint64 committed_at = 6;
   uint64 dropped_event_count = 7;
 }
-
 message BulkEntityReply {
   bool ok = 1;
   uint64 count = 2;
   repeated EntityReply items = 3;
 }
-
 message PayloadReply {
   bool ok = 1;
   string payload = 2;
 }
-
 message OperationReply {
   bool ok = 1;
   string message = 2;
 }
-
 message BinaryBulkInsertRequest {
   string collection = 1;
   repeated string field_names = 2;
   repeated BinaryRow rows = 3;
 }
-
 message BinaryRow {
   repeated BinaryValue values = 1;
 }
-
 message BinaryValue {
   oneof kind {
     string text_value = 1;
@@ -345,7 +305,6 @@ message BinaryValue {
     bytes blob_value = 5;
   }
 }
-
 message BulkInsertReply {
   bool ok = 1;
   uint64 count = 2;

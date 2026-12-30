@@ -164,7 +164,6 @@ fn catalog_to_persisted(catalog: &CatalogSnapshot) -> reddb_file::PhysicalCatalo
             },
         );
     }
-
     reddb_file::PhysicalCatalogSnapshot {
         name: catalog.name.clone(),
         total_entities: catalog.total_entities,
@@ -195,7 +194,6 @@ fn catalog_from_persisted(
             )
         })
         .collect();
-
     Ok(CatalogSnapshot {
         name: catalog.name,
         total_entities: catalog.total_entities,
@@ -461,22 +459,18 @@ pub(super) fn export_descriptor_from_json(value: &JsonValue) -> io::Result<Expor
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn minimal_contract_object(with_ctx_enabled: Option<bool>) -> JsonValue {
         let mut obj = Map::new();
-        obj.insert("name".to_string(), JsonValue::String("docs".to_string()));
+        obj.insert("name".to_string(), JsonValue::String("docs".into()));
         obj.insert(
             "declared_model".to_string(),
-            JsonValue::String("table".to_string()),
+            JsonValue::String("table".into()),
         );
         obj.insert(
             "schema_mode".to_string(),
-            JsonValue::String("dynamic".to_string()),
+            JsonValue::String("dynamic".into()),
         );
-        obj.insert(
-            "origin".to_string(),
-            JsonValue::String("explicit".to_string()),
-        );
+        obj.insert("origin".to_string(), JsonValue::String("explicit".into()));
         obj.insert("version".to_string(), JsonValue::Number(1.0));
         obj.insert("created_at_unix_ms".to_string(), JsonValue::Number(0.0));
         obj.insert("updated_at_unix_ms".to_string(), JsonValue::Number(0.0));
@@ -493,31 +487,24 @@ mod tests {
         }
         JsonValue::Object(obj)
     }
-
     #[test]
     fn legacy_sidecar_missing_context_index_defaults_true() {
         let value = minimal_contract_object(None);
-        let contract = collection_contract_from_json(&value).expect("decode");
-        assert!(
-            contract.context_index_enabled,
-            "missing key must default to true to preserve pre-PR behavior on upgrade"
-        );
+        let contract = collection_contract_from_json(&value).expect("");
+        assert!(contract.context_index_enabled);
     }
-
     #[test]
     fn explicit_context_index_false_is_respected() {
         let value = minimal_contract_object(Some(false));
-        let contract = collection_contract_from_json(&value).expect("decode");
+        let contract = collection_contract_from_json(&value).expect("");
         assert!(!contract.context_index_enabled);
     }
-
     #[test]
     fn explicit_context_index_true_is_respected() {
         let value = minimal_contract_object(Some(true));
-        let contract = collection_contract_from_json(&value).expect("decode");
+        let contract = collection_contract_from_json(&value).expect("");
         assert!(contract.context_index_enabled);
     }
-
     #[test]
     fn columnar_page_round_trips_through_chunk_json() {
         let chunk = PhysicalHypertableChunk {
@@ -531,8 +518,7 @@ mod tests {
             columnar_page: Some(crate::storage::engine::PageLocation::new(7, 0, 1234)),
             columnar_derived: true,
         };
-        let decoded =
-            hypertable_chunk_from_json(&hypertable_chunk_to_json(&chunk)).expect("decode");
+        let decoded = hypertable_chunk_from_json(&hypertable_chunk_to_json(&chunk)).expect("");
         assert_eq!(
             decoded.columnar_page,
             Some(crate::storage::engine::PageLocation::new(7, 0, 1234))
@@ -541,7 +527,6 @@ mod tests {
         assert!(decoded.sealed);
         assert_eq!(decoded.ttl_override_ns, Some(99));
     }
-
     #[test]
     fn legacy_chunk_without_columnar_page_decodes_none() {
         let mut obj = Map::new();
@@ -550,39 +535,33 @@ mod tests {
         obj.insert("row_count".to_string(), JsonValue::Number(0.0));
         obj.insert("min_ts_ns".to_string(), JsonValue::Number(0.0));
         obj.insert("max_ts_ns".to_string(), JsonValue::Number(0.0));
-        let decoded = hypertable_chunk_from_json(&JsonValue::Object(obj)).expect("decode");
+        let decoded = hypertable_chunk_from_json(&JsonValue::Object(obj)).expect("");
         assert_eq!(decoded.columnar_page, None);
         assert!(!decoded.columnar_derived);
     }
-
     #[test]
     fn analytical_storage_round_trips_and_defaults_none() {
-        let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
+        let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("");
         assert!(contract.analytical_storage.is_none());
         let JsonValue::Object(mut obj) = minimal_contract_object(None) else {
             unreachable!()
         };
         let mut cfg = Map::new();
         cfg.insert("columnar".to_string(), JsonValue::Bool(true));
-        cfg.insert("time_key".to_string(), JsonValue::String("ts".to_string()));
-        cfg.insert(
-            "order_by_key".to_string(),
-            JsonValue::String("host".to_string()),
-        );
+        cfg.insert("time_key".to_string(), JsonValue::String("ts".into()));
+        cfg.insert("order_by_key".to_string(), JsonValue::String("host".into()));
         obj.insert("analytical_storage".to_string(), JsonValue::Object(cfg));
-        let contract = collection_contract_from_json(&JsonValue::Object(obj)).expect("dec");
-        let cfg = contract.analytical_storage.expect("present");
+        let contract = collection_contract_from_json(&JsonValue::Object(obj)).expect("");
+        let cfg = contract.analytical_storage.expect("");
         assert!(cfg.columnar);
         assert_eq!(cfg.time_key, "ts");
         assert_eq!(cfg.order_by_key.as_deref(), Some("host"));
     }
-
     #[test]
     fn ai_policy_round_trips_and_defaults_none() {
-        let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
+        let contract = collection_contract_from_json(&minimal_contract_object(None)).expect("");
         assert!(contract.ai_policy.is_none());
-        let mut contract =
-            collection_contract_from_json(&minimal_contract_object(None)).expect("dec");
+        let mut contract = collection_contract_from_json(&minimal_contract_object(None)).expect("");
         contract.ai_policy = Some(crate::catalog::AiPolicy {
             embed: Some(crate::catalog::EmbedPolicy {
                 fields: vec!["title".to_string(), "body".to_string()],
@@ -605,9 +584,8 @@ mod tests {
                 model: "gpt-4o".to_string(),
             }),
         });
-
         let encoded = collection_contract_to_json(&contract);
-        let decoded = collection_contract_from_json(&encoded).expect("decode round-trip");
+        let decoded = collection_contract_from_json(&encoded).expect("");
         assert_eq!(decoded.ai_policy, contract.ai_policy);
     }
 }

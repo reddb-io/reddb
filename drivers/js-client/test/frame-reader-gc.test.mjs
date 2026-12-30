@@ -1,6 +1,5 @@
 import test from 'node:test'
 import { execFileSync } from 'node:child_process'
-
 test('an idle reader releases consumed frame buffers and ignores empty views', () => {
   execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', `
     import assert from 'node:assert/strict'

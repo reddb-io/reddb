@@ -33,7 +33,6 @@ pub fn verify_server_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn hmac_sha256_known_vector() {
         let key = [0x0bu8; 20];
@@ -46,7 +45,6 @@ mod tests {
         ];
         assert_eq!(mac, expected);
     }
-
     #[test]
     fn pbkdf2_smoke() {
         let a = pbkdf2_sha256(b"password", b"salt", 1024);
@@ -55,18 +53,15 @@ mod tests {
         let c = pbkdf2_sha256(b"different", b"salt", 1024);
         assert_ne!(a, c);
     }
-
     #[test]
     fn proof_round_trip_via_client_function() {
         let salt = b"reddb-test";
         let iter = 4096;
         let password = b"hunter2";
         let auth_message = b"client-first-bare,server-first,client-final-no-proof";
-
         let proof_a = client_proof(password, salt, iter, auth_message);
         let proof_b = client_proof(password, salt, iter, auth_message);
         assert_eq!(proof_a, proof_b);
-
         let proof_wrong = client_proof(b"wrong", salt, iter, auth_message);
         assert_ne!(proof_a, proof_wrong);
     }

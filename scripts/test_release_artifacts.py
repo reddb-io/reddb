@@ -1,5 +1,4 @@
 """Exercise the tag handoff without a network, registry or Rust build."""
-
 import hashlib
 import io
 import json
@@ -11,19 +10,14 @@ import tomllib
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
-
 import release_artifacts as release
 import release_time
-
-
 class NativePackage(unittest.TestCase):
     def test_node_addon_uses_size_optimized_release_profile(self):
         manifest = Path(__file__).resolve().parents[1] / "drivers/node/Cargo.toml"
         profile = tomllib.loads(manifest.read_text(encoding="utf-8"))["profile"]["release"]
         self.assertEqual(profile["opt-level"], "z",
                          "Recheck the 95 MiB CLI + addon budget on every native platform before changing this profile")
-
-
 class ReleaseTime(unittest.TestCase):
     def test_first_build_includes_failed_attempts_and_excludes_planning(self):
         jobs = [
@@ -36,7 +30,6 @@ class ReleaseTime(unittest.TestCase):
         self.assertEqual(release_time.elapsed(jobs, "2026-12-29T09:22:01Z"), 1201)
         with self.assertRaises(ValueError):
             release_time.elapsed(jobs[:2], "2026-12-29T09:22:00Z")
-
     def test_promoted_build_keeps_the_handoff_on_the_clock(self):
         source = [dict(name="Build Node addon windows-x86_64", conclusion="success",
                        started_at="2026-12-25T13:28:58Z"),
@@ -55,14 +48,11 @@ class ReleaseTime(unittest.TestCase):
               patch.object(release_time, "selection", return_value=("123", "c" * 64)),
               patch("subprocess.check_output", return_value=run["head_sha"])):
             self.assertEqual(release_time.measure(456), 7502)
-
     def test_unsuccessful_release_never_counts_as_on_time(self):
         run = dict(path=".github/workflows/release.yml", status="completed",
                    event="push", head_branch="v1.2.3", conclusion="cancelled")
         with patch.object(release_time, "api", return_value=run), self.assertRaises(ValueError):
             release_time.measure(456)
-
-
 class Promotion(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -94,23 +84,19 @@ class Promotion(unittest.TestCase):
         Path("package.json").write_text('{"version":"1.2.3"}')
         release.main("record")
         self.trailer = Path("summary").read_text().splitlines()[-1].strip()
-
     def plan(self, body=None):
         with patch.object(subprocess, "check_output", return_value=body or "tag\n" + self.trailer):
             release.main("plan")
-
     def test_roundtrip(self):
         self.assets.reverse()
         self.plan()
         archives = json.loads(Path("outputs").read_text().removeprefix("archives="))
         self.assertEqual(archives["addon-windows-x86_64"]["id"], 3)
         self.assertEqual(len(archives), 3)
-
     def test_ordinary_tags_build_from_source(self):
         self.plan("commit\n" + self.trailer)
         self.plan("tag\nRelease v1.2.3")
         self.assertFalse(Path("outputs").exists())
-
     def test_incomplete_optional_platform_does_not_offer_promotion(self):
         Path("summary").unlink()
         self.rows[1]["optional"] = True
@@ -118,12 +104,10 @@ class Promotion(unittest.TestCase):
         with patch.dict(os.environ, MATRIX=json.dumps({"include": self.rows})):
             release.main("record")
         self.assertFalse(Path("summary").exists())
-
     def test_bad_selection_cannot_fall_back(self):
         for marker in ("RedDB-Build: bad", self.trailer + "\n" + self.trailer, self.trailer.swapcase()):
             with self.assertRaises(ValueError):
                 self.plan("tag\n" + marker)
-
     def test_wrong_run_or_failed_qualification(self):
         for key, value in dict(event="push", status="in_progress", conclusion="failure",
                                head_sha="c" * 40, run_attempt=2, path="other.yml",
@@ -133,7 +117,6 @@ class Promotion(unittest.TestCase):
         for update in ({"name": "Record native release artifacts for v1.2.4"}, {"conclusion": "skipped"}):
             with patch.dict(self.job, update), self.assertRaises(ValueError):
                 self.plan()
-
     def test_stale_matrix_or_changed_archives(self):
         with patch.dict(os.environ, MATRIX=json.dumps({"include": self.rows[:1]})), self.assertRaises(ValueError):
             self.plan()
@@ -146,7 +129,6 @@ class Promotion(unittest.TestCase):
         self.assets.clear()
         with self.assertRaises(ValueError):
             self.plan()
-
     def test_restore_only_exact_files_after_hash_check(self):
         name = "addon-windows-x86_64"
         module = "reddb-node-windows-x86_64.node"
@@ -159,11 +141,9 @@ class Promotion(unittest.TestCase):
                     z.writestr("../extra", b"unexpected")
             raw = data.getvalue()
             archive = dict(id=3, digest="sha256:" + hashlib.sha256(raw).hexdigest())
-
             def download(args, stdout, check):
                 self.assertEqual(args[-1], "repos/org/repo/actions/artifacts/3/zip")
                 stdout.write(raw + b"changed" if tamper else raw)
-
             with patch.object(subprocess, "run", side_effect=download):
                 if extra or tamper:
                     with self.assertRaises(ValueError):
@@ -172,7 +152,5 @@ class Promotion(unittest.TestCase):
                 else:
                     release.restore(name, archive)
                     self.assertEqual(Path(module).read_bytes(), b"module")
-
-
 if __name__ == "__main__":
     unittest.main()

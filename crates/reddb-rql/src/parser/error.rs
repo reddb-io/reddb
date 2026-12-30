@@ -48,7 +48,6 @@ impl ParseError {
             kind: ParseErrorKind::Syntax,
         }
     }
-
     pub fn expected(expected: Vec<&str>, found: &Token, position: Position) -> Self {
         Self {
             message: format!("Unexpected token: {}", SafeTokenDisplay(found)),
@@ -57,7 +56,6 @@ impl ParseError {
             kind: ParseErrorKind::Syntax,
         }
     }
-
     pub fn unsupported_recognized_token(found: &Token, position: Position) -> Option<Self> {
         let token = recognized_keyword_name(found)?;
         Some(Self {
@@ -67,7 +65,6 @@ impl ParseError {
             kind: ParseErrorKind::UnsupportedToken { token },
         })
     }
-
     pub fn function_call(message: String, position: Position) -> Self {
         Self {
             message,
@@ -76,7 +73,6 @@ impl ParseError {
             kind: ParseErrorKind::FunctionCall,
         }
     }
-
     pub fn depth_limit(limit_name: &'static str, value: usize, position: Position) -> Self {
         Self {
             message: format!(
@@ -88,7 +84,6 @@ impl ParseError {
             kind: ParseErrorKind::DepthLimit { limit_name, value },
         }
     }
-
     pub fn input_too_large(limit_name: &'static str, value: usize, position: Position) -> Self {
         Self {
             message: format!(
@@ -100,7 +95,6 @@ impl ParseError {
             kind: ParseErrorKind::InputTooLarge { limit_name, value },
         }
     }
-
     pub fn identifier_too_long(limit_name: &'static str, value: usize, position: Position) -> Self {
         Self {
             message: format!(
@@ -112,7 +106,6 @@ impl ParseError {
             kind: ParseErrorKind::IdentifierTooLong { limit_name, value },
         }
     }
-
     pub fn token_limit(limit_name: &'static str, value: usize, position: Position) -> Self {
         let advice = match limit_name {
             "max_values_cells" => "split the VALUES rows into several statements",
@@ -126,7 +119,6 @@ impl ParseError {
             kind: ParseErrorKind::TokenLimit { limit_name, value },
         }
     }
-
     pub fn value_out_of_range(
         field: &'static str,
         constraint: &'static str,
@@ -139,7 +131,6 @@ impl ParseError {
             kind: ParseErrorKind::ValueOutOfRange { field, constraint },
         }
     }
-
     pub fn document_create_table(position: Position) -> Self {
         Self {
             message: "documents are schemaless: write `CREATE DOCUMENT <name>` \
@@ -151,7 +142,6 @@ impl ParseError {
             kind: ParseErrorKind::Syntax,
         }
     }
-
     pub fn document_insert_column_list(position: Position) -> Self {
         Self {
             message: "the document INSERT column list is removed: write \
@@ -163,7 +153,6 @@ impl ParseError {
             kind: ParseErrorKind::Syntax,
         }
     }
-
     pub fn document_insert_ttl_column(position: Position) -> Self {
         Self {
             message: "legacy `_ttl` metadata columns are removed from document INSERT: \
@@ -175,7 +164,6 @@ impl ParseError {
             kind: ParseErrorKind::Syntax,
         }
     }
-
     pub fn document_insert_quoted_body(position: Position) -> Self {
         Self {
             message: "document INSERT no longer coerces a quoted string to JSON: write the \

@@ -60,7 +60,6 @@ impl PoolWorker {
             join: Some(join),
         })
     }
-
     fn shutdown(mut self) {
         drop(self.sender);
         if let Some(join) = self.join.take() {
@@ -86,7 +85,6 @@ impl SmallStackPool {
             max_idle,
         }
     }
-
     pub(crate) fn run<R: Send + 'static>(
         &self,
         min_stack_bytes: usize,
@@ -123,7 +121,6 @@ impl SmallStackPool {
             }
         }
     }
-
     fn take_or_spawn_worker(&self) -> Result<PoolWorker, String> {
         let existing = self
             .idle
@@ -135,7 +132,6 @@ impl SmallStackPool {
             None => PoolWorker::spawn(),
         }
     }
-
     fn return_worker(&self, worker: PoolWorker) {
         if let Ok(mut idle) = self.idle.lock() {
             if idle.len() < self.max_idle {
@@ -145,7 +141,6 @@ impl SmallStackPool {
         }
         worker.shutdown();
     }
-
     pub(crate) fn shutdown(&self) {
         let workers = match self.idle.lock() {
             Ok(mut idle) => std::mem::take(&mut *idle),
@@ -209,7 +204,6 @@ fn remaining_stack_bytes() -> Option<usize> {
     struct RawPthreadAttr {
         words: [usize; 16],
     }
-
     extern "C" {
         fn pthread_self() -> usize;
         fn pthread_getattr_np(thread: usize, attr: *mut RawPthreadAttr) -> c_int;
@@ -220,11 +214,9 @@ fn remaining_stack_bytes() -> Option<usize> {
         ) -> c_int;
         fn pthread_attr_destroy(attr: *mut RawPthreadAttr) -> c_int;
     }
-
     thread_local! {
         static STACK_BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
-
     let (low, high) = STACK_BOUNDS.with(|cell| {
         let bounds = cell.get();
         if bounds != (0, 0) {
@@ -250,7 +242,6 @@ fn remaining_stack_bytes() -> Option<usize> {
         cell.set(computed);
         computed
     });
-
     if low >= high {
         return None;
     }
@@ -264,17 +255,14 @@ fn remaining_stack_bytes() -> Option<usize> {
 fn remaining_stack_bytes() -> Option<usize> {
     use std::cell::Cell;
     use std::ffi::c_void;
-
     extern "C" {
         fn pthread_self() -> *mut c_void;
         fn pthread_get_stackaddr_np(thread: *mut c_void) -> *mut c_void;
         fn pthread_get_stacksize_np(thread: *mut c_void) -> usize;
     }
-
     thread_local! {
         static STACK_BOUNDS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
-
     let (low, high) = STACK_BOUNDS.with(|cell| {
         let bounds = cell.get();
         if bounds != (0, 0) {
@@ -293,7 +281,6 @@ fn remaining_stack_bytes() -> Option<usize> {
         cell.set(computed);
         computed
     });
-
     if low >= high {
         return None;
     }

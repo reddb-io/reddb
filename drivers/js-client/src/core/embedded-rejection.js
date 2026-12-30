@@ -1,9 +1,7 @@
 import { RedDBError } from './errors.js'
-
 export const EMBEDDED_REJECTION_MESSAGE =
   'embedded schemes (memory:// / tmp:// / file://) are not supported.\n'
   + 'Use the full `red` binary for in-memory or file-backed engines.'
-
 export class EmbeddedNotSupported extends RedDBError {
   constructor(uri) {
     super('EmbeddedNotSupported', EMBEDDED_REJECTION_MESSAGE, { uri })
@@ -11,7 +9,6 @@ export class EmbeddedNotSupported extends RedDBError {
     this.uri = uri
   }
 }
-
 export function isEmbeddedUri(uri) {
   if (typeof uri !== 'string') return false
   const trimmed = uri.trim()
@@ -30,7 +27,6 @@ export function isEmbeddedUri(uri) {
   if (trimmed.startsWith('file://')) return true
   return false
 }
-
 export function rejectEmbeddedUri(uri) {
   if (typeof uri !== 'string' || uri.length === 0) {
     throw new TypeError(

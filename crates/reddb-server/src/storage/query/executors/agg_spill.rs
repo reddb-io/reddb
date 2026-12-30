@@ -123,7 +123,6 @@ impl SpillDecodeBudget {
 pub trait SpillCodec: Sized {
     fn encode<W: Write>(&self, w: &mut W) -> Result<usize, SpillError>;
     fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError>;
-
     fn decode_with_budget<R: Read>(
         _r: &mut R,
         _budget: &mut SpillDecodeBudget,
@@ -243,7 +242,6 @@ where
             avg_entry_bytes,
         )
     }
-
     pub(crate) fn temporary(mem_limit_bytes: usize, avg_entry_bytes: usize) -> Self {
         Self::with_directory(
             SpillDirectory::Temporary(None),
@@ -251,7 +249,6 @@ where
             avg_entry_bytes,
         )
     }
-
     fn with_directory(
         spill_dir: SpillDirectory,
         mem_limit_bytes: usize,
@@ -270,7 +267,6 @@ where
             spill_count: 0,
         }
     }
-
     pub fn accumulate(&mut self, key: K, increment: S) -> Result<(), SpillError> {
         use std::collections::hash_map::Entry;
         if self.partitions.is_empty() {
@@ -289,7 +285,6 @@ where
         }
         Ok(())
     }
-
     fn should_spill(&self) -> bool {
         if self.mem_limit_bytes == 0 {
             return false;
@@ -297,11 +292,9 @@ where
         let estimated = self.groups.saturating_mul(self.avg_entry_bytes);
         estimated > self.mem_limit_bytes
     }
-
     fn partition_index(hash: &RandomState, key: &K) -> usize {
         (hash.hash_one(key) % PARTITION_COUNT as u64) as usize
     }
-
     pub fn spill_partition(&mut self) -> Result<(), SpillError> {
         if self.groups == 0 {
             return Ok(());
@@ -354,7 +347,6 @@ where
         self.spilled_batches.push(batch);
         Ok(())
     }
-
     pub fn drain(self) -> Result<HashMap<K, S>, SpillError> {
         let mut groups = HashMap::with_capacity(self.groups);
         self.drain_partitions(
@@ -367,7 +359,6 @@ where
         )?;
         Ok(groups)
     }
-
     pub fn try_drain_partitions<E>(
         self,
         groups_max: usize,
@@ -379,7 +370,6 @@ where
         }
         self.drain_partitions(Some(groups_max), visit, spill_error)
     }
-
     fn drain_partitions<E>(
         self,
         groups_max: Option<usize>,
@@ -401,11 +391,10 @@ where
         }
         let mut buffer = Vec::new();
         for (index, mut groups) in self.partitions.into_iter().enumerate() {
-            if groups.len() > groups_max {
-                return Err(spill_error(SpillError::PartitionTooLarge {
-                    limit: groups_max,
-                }));
-            }
+            crate::bail_if!(
+                groups.len() > groups_max,
+                spill_error(SpillError::PartitionTooLarge { limit: groups_max })
+            );
             for (batch_index, batch) in self.spilled_batches.iter().enumerate() {
                 let mut range_budget = SpillDecodeBudget::new(decode_limit);
                 let budget = batch_budgets
@@ -417,12 +406,13 @@ where
                     batch.bytes
                 };
                 let size = usize::try_from(size).unwrap_or(usize::MAX);
-                if self.mem_limit_bytes > 0 && size > self.mem_limit_bytes {
-                    return Err(spill_error(SpillError::BatchTooLarge {
+                crate::bail_if!(
+                    self.mem_limit_bytes > 0 && size > self.mem_limit_bytes,
+                    spill_error(SpillError::BatchTooLarge {
                         size,
                         limit: self.mem_limit_bytes,
-                    }));
-                }
+                    })
+                );
                 Self::merge_range(batch, index, groups_max, budget, &mut groups, &mut buffer)
                     .map_err(&spill_error)?;
             }
@@ -432,7 +422,6 @@ where
         }
         Ok(())
     }
-
     fn merge_range(
         batch: &SpillBatch,
         index: usize,
@@ -447,11 +436,10 @@ where
         }
         let mut file = File::open(&batch.path)?;
         let file_bytes = file.metadata()?.len();
-        if file_bytes != batch.bytes {
-            return Err(SpillError::Codec(
-                "spill batch length changed after publication".into(),
-            ));
-        }
+        crate::bail_if!(
+            file_bytes != batch.bytes,
+            SpillError::Codec("spill batch length changed after publication".into(),)
+        );
         file.seek(SeekFrom::Start(range.offset))?;
         if range.bytes <= 512 * 1024 {
             buffer.resize(range.bytes as usize, 0);
@@ -467,7 +455,6 @@ where
         let reader = BufReader::with_capacity(64 * 1024, file.take(range.bytes));
         Self::merge_entries(reader, range.entries, groups_max, budget, groups)
     }
-
     fn merge_entries(
         mut reader: impl Read,
         entries: usize,
@@ -476,7 +463,6 @@ where
         groups: &mut HashMap<K, S>,
     ) -> Result<(), SpillError> {
         use std::collections::hash_map::Entry;
-
         for _ in 0..entries {
             let key = K::decode_with_budget(&mut reader, budget)?.ok_or_else(|| {
                 SpillError::Codec("spill batch ended before its published entry count".into())
@@ -495,16 +481,15 @@ where
                 }
             }
         }
-        if read_spill_header::<_, 1>(&mut reader)?.is_some() {
-            return Err(SpillError::Codec("spill batch has trailing entries".into()));
-        }
+        crate::bail_if!(
+            read_spill_header::<_, 1>(&mut reader)?.is_some(),
+            SpillError::Codec("spill batch has trailing entries".into())
+        );
         Ok(())
     }
-
     pub fn spilled_batch_count(&self) -> usize {
         self.spilled_batches.len()
     }
-
     pub fn in_memory_groups(&self) -> usize {
         self.groups
     }
@@ -644,17 +629,13 @@ impl SpillCodec for AvgState {
         Ok(a + b)
     }
     fn decode<R: Read>(r: &mut R) -> Result<Option<Self>, SpillError> {
-        let sum = match f64::decode(r)? {
-            Some(v) => v,
-            None => return Ok(None),
+        let Some(sum) = f64::decode(r)? else {
+            return Ok(None);
         };
-        let count = match u64::decode(r)? {
-            Some(v) => v,
-            None => {
-                return Err(SpillError::Codec(
-                    "AvgState ended after sum: count missing".to_string(),
-                ))
-            }
+        let Some(count) = u64::decode(r)? else {
+            return Err(SpillError::Codec(
+                "AvgState ended after sum: count missing".to_string(),
+            ));
         };
         Ok(Some(AvgState { sum, count }))
     }
@@ -687,7 +668,6 @@ where
 #[cfg(test)]
 mod temporary_directory_tests {
     use super::*;
-
     #[test]
     fn partition_drain_admits_a_batch_larger_than_its_decoded_window() {
         let mut agg = SpilledHashAgg::<u64, CountState>::temporary(16, 1);
@@ -722,21 +702,19 @@ mod temporary_directory_tests {
         assert_eq!(rows, [(1, 10), (2, 20)]);
         assert!(!path.exists());
     }
-
     #[test]
     fn creates_directory_only_on_spill_and_removes_it_after_drain() {
         let mut agg = SpilledHashAgg::<i64, CountState>::temporary(1024, 600);
-        agg.spill_partition().expect("empty partition");
-        agg.accumulate(1, CountState(2)).expect("in-memory group");
+        agg.spill_partition().expect("");
+        agg.accumulate(1, CountState(2)).expect("");
         assert!(matches!(agg.spill_dir, SpillDirectory::Temporary(None)));
-        agg.accumulate(2, CountState(1)).expect("first spill");
+        agg.accumulate(2, CountState(1)).expect("");
         let path = agg.spilled_batches[0].path.clone();
         assert!(path.is_file());
-        agg.accumulate(1, CountState(5))
-            .expect("merge with spilled group");
-        let groups = agg.drain().expect("drain spilled and resident groups");
+        agg.accumulate(1, CountState(5)).expect("");
+        let groups = agg.drain().expect("");
         assert_eq!(groups[&1].0, 7);
         assert_eq!(groups[&2].0, 1);
-        assert!(!path.parent().expect("spill directory").exists());
+        assert!(!path.parent().expect("").exists());
     }
 }

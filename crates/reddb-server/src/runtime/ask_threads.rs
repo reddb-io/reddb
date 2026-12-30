@@ -40,11 +40,10 @@ impl AskThreads {
         scope: &EffectiveScope,
         question: &str,
     ) -> RedDBResult<History> {
-        if question.len() > MAX_QUESTION_BYTES {
-            return Err(RedDBError::Query(
-                "ASK thread question exceeds 4096 bytes".into(),
-            ));
-        }
+        crate::bail_if!(
+            question.len() > MAX_QUESTION_BYTES,
+            RedDBError::query("ASK thread question exceeds 4096 bytes")
+        );
         let owner = Owner {
             principal: scope.auth_principal.clone(),
             identity: scope.identity.clone(),
@@ -64,11 +63,10 @@ impl AskThreads {
         {
             return Ok(entries.get(token).unwrap().clone());
         }
-        Err(RedDBError::Query(
-            "ASK conversation unavailable for this session; start a new conversation".into(),
+        Err(RedDBError::query(
+            "ASK conversation unavailable for this session; start a new conversation",
         ))
     }
-
     pub(super) fn finish(&self, mut history: History, question: &str) -> String {
         if history.questions.len() == MAX_TURNS {
             history.questions.remove(0);
@@ -106,7 +104,6 @@ impl History {
 mod tests {
     use super::*;
     use crate::storage::transaction::snapshot::Snapshot;
-
     fn alice() -> EffectiveScope {
         EffectiveScope {
             tenant: Some("acme".into()),
@@ -120,7 +117,6 @@ mod tests {
             visible_collections: None,
         }
     }
-
     #[test]
     fn continuation_requires_the_credential_principal_effective_tenant_and_sql_identity() {
         let threads = AskThreads::default();
@@ -164,10 +160,7 @@ mod tests {
                 ..alice()
             },
         ] {
-            let err = threads
-                .open(&token, &foreign, follow_up)
-                .err()
-                .expect("foreign scope");
+            let err = threads.open(&token, &foreign, follow_up).err().expect("");
             assert_eq!(err.to_string(), denial);
         }
         let history = threads.open(&token, &owner, follow_up).unwrap();

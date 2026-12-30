@@ -33,14 +33,14 @@ fn existing_header_api_supports_publication_aware_updates() {
         physical: PhysicalFileHeader::default(),
     };
     let mut slot = vec![0; PAGED_PAGE_SIZE];
-    encode_database_header(&mut slot, &header).expect("existing client creates header");
+    encode_database_header(&mut slot, &header).expect("");
     header = decode_database_header(&slot)
         .map_err(classify_header_error)
-        .expect("existing client reads its legacy file");
+        .expect("");
     header.checkpoint_lsn = 8;
-    encode_database_header(&mut slot, &header).expect("existing client updates its legacy file");
+    encode_database_header(&mut slot, &header).expect("");
     header.required_capabilities = FILE_CAPABILITY_CATALOG_ROOT | FILE_CAPABILITY_DWB_PUBLICATION;
-    encode_database_header(&mut slot, &header).expect("new owner declares publication protocols");
+    encode_database_header(&mut slot, &header).expect("");
     let reference = PageReference {
         page_id: 70,
         digest: [3; 32],
@@ -50,22 +50,18 @@ fn existing_header_api_supports_publication_aware_updates() {
         frame_bytes: (PAGED_DWB_HEADER_SIZE + PAGED_DWB_ENTRY_SIZE) as u32,
         digest: [4; 32],
     };
-    set_database_header_manifest_reference(&mut slot, reference).expect("publish catalog");
-    set_database_header_dwb_publication(&mut slot, Some(publication)).expect("publish recovery");
-    header = decode_published_database_header(&slot)
-        .expect("participating owner validates publication before updating fields");
+    set_database_header_manifest_reference(&mut slot, reference).expect("");
+    set_database_header_dwb_publication(&mut slot, Some(publication)).expect("");
+    header = decode_published_database_header(&slot).expect("");
     header.checkpoint_lsn = 9;
-    encode_database_header(&mut slot, &header).expect("participating owner updates checkpoint");
+    encode_database_header(&mut slot, &header).expect("");
+    assert_eq!(decode_published_database_header(&slot).expect(""), header);
     assert_eq!(
-        decode_published_database_header(&slot).expect("updated header"),
-        header
-    );
-    assert_eq!(
-        database_header_manifest_reference(&slot).expect("catalog authority"),
+        database_header_manifest_reference(&slot).expect(""),
         reference
     );
     assert_eq!(
-        database_header_dwb_publication(&slot).expect("recovery authority"),
+        database_header_dwb_publication(&slot).expect(""),
         Some(publication)
     );
     slot[256..292].fill(0);
@@ -98,17 +94,14 @@ fn legacy_decoder_rejects_publication_capabilities_it_cannot_expose() {
                 ..DatabaseHeader::default()
             },
         )
-        .expect("new file protocol declaration");
-        assert!(
-            matches!(
-                decode_database_header(&slot),
-                Err(DatabaseHeaderError::UnsupportedRequiredCapabilities(bits)) if bits == capability
-            ),
-            "legacy decoder accepted unrepresented capability {capability:#x}"
-        );
+        .expect("");
+        assert!(matches!(
+            decode_database_header(&slot),
+            Err(DatabaseHeaderError::UnsupportedRequiredCapabilities(bits)) if bits == capability
+        ));
         assert_eq!(
             decode_published_database_header(&slot)
-                .expect("participating reader admits a conservatively declared capability")
+                .expect("")
                 .required_capabilities,
             capability
         );
@@ -122,7 +115,7 @@ fn legacy_decoder_rejects_publication_capabilities_it_cannot_expose() {
             ..DatabaseHeader::default()
         },
     )
-    .expect("future capability declaration");
+    .expect("");
     assert!(matches!(decode_published_database_header(&slot),
         Err(HeaderPublicationError::Header(DatabaseHeaderError::UnsupportedRequiredCapabilities(bits)))
         if bits == 1 << 63

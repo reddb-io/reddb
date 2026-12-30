@@ -1,13 +1,10 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-
 import { binaryName, tryResolveBinary, ensureBinary, DEFAULT_REPO } from '../src/binary.js'
 import { spawnMcp, redMcpArgs } from '../src/spawn.js'
-
 let passed = 0
 let failed = 0
-
 function test(name, fn) {
   try {
     const r = fn()
@@ -30,17 +27,14 @@ function test(name, fn) {
     failed++
   }
 }
-
 function assert(cond, msg) {
   if (!cond) throw new Error(`assertion failed: ${msg}`)
 }
-
 function assertEqual(actual, expected, msg) {
   if (actual !== expected) {
     throw new Error(`${msg}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
   }
 }
-
 function withTempPkg(fn) {
   const root = mkdtempSync(join(tmpdir(), 'reddb-mcp-'))
   try {
@@ -49,7 +43,6 @@ function withTempPkg(fn) {
     rmSync(root, { recursive: true, force: true })
   }
 }
-
 const SAVED_ENV = { ...process.env }
 function withEnv(extra, fn) {
   for (const k of Object.keys(extra)) {
@@ -65,17 +58,13 @@ function withEnv(extra, fn) {
     }
   }
 }
-
 console.log('@reddb-io/mcp launcher tests')
-
 const run = async () => {
-
   await test('binaryName is platform-specific', () => {
     assertEqual(binaryName('linux'), 'red', 'unix → red')
     assertEqual(binaryName('darwin'), 'red', 'macos → red')
     assertEqual(binaryName('win32'), 'red.exe', 'windows → red.exe')
   })
-
   await test('REDDB_BIN override is resolved verbatim (no download)', () =>
     withTempPkg((root) =>
       withEnv({ REDDB_BIN: '/opt/custom/red' }, () => {
@@ -83,7 +72,6 @@ const run = async () => {
         assertEqual(resolved, '/opt/custom/red', 'env override returned verbatim')
       }),
     ))
-
   await test('local bin/red is resolved when present', () =>
     withTempPkg((root) =>
       withEnv({ REDDB_BIN: undefined }, () => {
@@ -94,14 +82,12 @@ const run = async () => {
         assertEqual(tryResolveBinary({ packageRoot: root, platform: 'linux' }), local, 'local resolved')
       }),
     ))
-
   await test('tryResolveBinary returns null when nothing is available', () =>
     withTempPkg((root) =>
       withEnv({ REDDB_BIN: undefined }, () => {
         assertEqual(tryResolveBinary({ packageRoot: root, platform: 'linux' }), null, 'null when absent')
       }),
     ))
-
   await test('ensureBinary returns the override without fetching', () =>
     withTempPkg((root) =>
       withEnv({ REDDB_BIN: '/opt/custom/red', REDDB_MCP_VERSION: undefined }, async () => {
@@ -120,7 +106,6 @@ const run = async () => {
         assert(!fetched, 'fetcher must not be called when override is set')
       }),
     ))
-
   await test('ensureBinary downloads + writes the binary when missing', () =>
     withTempPkg((root) =>
       withEnv({ REDDB_BIN: undefined, REDDB_MCP_VERSION: undefined, REDDB_MCP_REPO: undefined }, async () => {
@@ -147,7 +132,6 @@ const run = async () => {
         assertEqual(readFileSync(expected, 'utf8'), 'FAKE-RED-BINARY', 'downloaded body persisted')
       }),
     ))
-
   await test('ensureBinary honours REDDB_MCP_VERSION / REDDB_MCP_REPO overrides', () =>
     withTempPkg((root) =>
       withEnv({ REDDB_BIN: undefined, REDDB_MCP_VERSION: '2.0.0', REDDB_MCP_REPO: 'me/fork' }, async () => {
@@ -166,7 +150,6 @@ const run = async () => {
         assertEqual(seen.repo, 'me/fork', 'REDDB_MCP_REPO wins over default')
       }),
     ))
-
   await test('ensureBinary requires a version', () =>
     withTempPkg(async (root) => {
       let threw = false
@@ -177,7 +160,6 @@ const run = async () => {
       }
       assert(threw, 'missing version throws TypeError mentioning version')
     }))
-
   await test('spawnMcp execs `red mcp` over inherited stdio', () => {
     withEnv({ REDDB_MCP_URI: undefined }, () => {
       const calls = []
@@ -194,7 +176,6 @@ const run = async () => {
       assertEqual(calls[0].opts.stdio, 'inherit', 'stdio inherited')
     })
   })
-
   await test('spawnMcp forwards extra args after the mcp subcommand', () => {
     withEnv({ REDDB_MCP_URI: undefined }, () => {
       const calls = []
@@ -210,7 +191,6 @@ const run = async () => {
       )
     })
   })
-
   await test('redMcpArgs forwards REDDB_MCP_URI as the connection URI', () =>
     withEnv({ REDDB_MCP_URI: 'file:///tmp/reddb-agent.rdb' }, () => {
       assertEqual(
@@ -219,7 +199,6 @@ const run = async () => {
         'env URI becomes --uri',
       )
     }))
-
   await test('redMcpArgs lets explicit --uri beat REDDB_MCP_URI', () =>
     withEnv({ REDDB_MCP_URI: 'red://env.example:5050' }, () => {
       assertEqual(
@@ -228,7 +207,6 @@ const run = async () => {
         'explicit URI is preserved',
       )
     }))
-
   await test('spawnMcp rejects an empty binary path', () => {
     let threw = false
     try {
@@ -238,9 +216,7 @@ const run = async () => {
     }
     assert(threw, 'empty binary throws')
   })
-
   console.log(`\n${passed} passed, ${failed} failed`)
   process.exit(failed > 0 ? 1 : 0)
 }
-
 run()

@@ -71,42 +71,38 @@ fn message(res: &RuntimeQueryResult) -> String {
         .and_then(|record| record.get("message"))
     {
         Some(Value::Text(message)) => message.to_string(),
-        other => panic!("missing message row: {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 fn fresh() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("open in-memory RedDB")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn assert_guide_quotes(text: &str) {
     let markdown = guide();
-    assert!(
-        markdown.contains(text),
-        "docs/legacy/guides/spatial-search.md does not quote the engine's own string:\n  {text}\n\
-         The engine changed and the guide did not. Update the guide."
-    );
+    assert!(markdown.contains(text));
 }
 
 fn indexed_count_for(body: &str, column: &str) -> usize {
     let rt = fresh();
-    rt.execute_query("CREATE DOCUMENT probe").expect("create");
+    rt.execute_query("CREATE DOCUMENT probe").expect("");
     rt.execute_query(&format!("INSERT INTO probe DOCUMENT VALUES ({body})"))
-        .unwrap_or_else(|err| panic!("insert {body}: {err:?}"));
+        .unwrap_or_else(|err| panic!("{body} {err:?}"));
     let res = rt
         .execute_query(&format!(
             "CREATE INDEX idx_probe ON probe ({column}) USING H3"
         ))
-        .expect("create index");
+        .expect("");
     let msg = message(&res);
     let marker = " using H3 (";
-    let tail = &msg[msg.find(marker).expect("coverage detail") + marker.len()..];
+    let tail = &msg[msg.find(marker).expect("") + marker.len()..];
     let k: usize = tail
         .split_whitespace()
         .next()
-        .expect("K")
+        .expect("")
         .parse()
-        .unwrap_or_else(|_| panic!("unparsable coverage in {msg}"));
+        .unwrap_or_else(|_| panic!("{msg}"));
     k
 }
 
@@ -114,12 +110,7 @@ fn indexed_count_for(body: &str, column: &str) -> usize {
 fn every_sql_example_in_the_guide_executes() {
     let markdown = guide();
     let fences = sql_fences(&markdown);
-    assert!(
-        fences.len() >= 8,
-        "expected the guide to carry its worked examples, found {} sql fences",
-        fences.len()
-    );
-
+    assert!(fences.len() >= 8);
     let rt = fresh();
     let mut executed = 0usize;
     let mut produced_row = false;
@@ -128,17 +119,17 @@ fn every_sql_example_in_the_guide_executes() {
             continue;
         }
         for stmt in statements(fence) {
-            let result = rt.execute_query(&stmt).unwrap_or_else(|err| {
-                panic!("guide statement is not runnable:\n  {stmt}\n-> {err:?}")
-            });
+            let result = rt
+                .execute_query(&stmt)
+                .unwrap_or_else(|err| panic!("{stmt} {err:?}"));
             executed += 1;
             if !result.result.records.is_empty() {
                 produced_row = true;
             }
         }
     }
-    assert!(executed >= 15, "only {executed} runnable statements");
-    assert!(produced_row, "no statement in the guide returned a row");
+    assert!(executed >= 15);
+    assert!(produced_row);
 }
 
 #[test]
@@ -174,10 +165,7 @@ fn guide_quotes_the_real_coverage_messages() {
         .execute_query("CREATE INDEX idx_sensors_spot ON sensors (spot) USING H3")
         .unwrap();
     assert_guide_quotes(&message(&res));
-    assert!(
-        message(&res).contains(reddb::geo::RECOGNIZED_GEO_SHAPES),
-        "the coverage hint no longer names the recognized shapes"
-    );
+    assert!(message(&res).contains(reddb::geo::RECOGNIZED_GEO_SHAPES));
 }
 
 #[test]
@@ -195,15 +183,14 @@ fn guide_quotes_the_real_zero_geo_notice() {
         .execute_query("SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION sensors COLUMN spot")
         .unwrap();
     assert!(res.result.records.is_empty());
-    let notice = res.notice.expect("shape mismatch must carry a notice");
+    let notice = res.notice.expect("");
     assert_guide_quotes(&notice);
     let empty = fresh();
     empty.execute_query("CREATE DOCUMENT sensors").unwrap();
     let res = empty
         .execute_query("SEARCH SPATIAL RADIUS 38.76 -77.15 10.0 COLLECTION sensors COLUMN spot")
         .unwrap();
-    assert_eq!(res.notice, None, "an empty collection must not be nagged");
-
+    assert_eq!(res.notice, None);
     let miss = fresh();
     miss.execute_query("CREATE DOCUMENT sensors").unwrap();
     miss.execute_query(
@@ -213,7 +200,7 @@ fn guide_quotes_the_real_zero_geo_notice() {
     let res = miss
         .execute_query("SEARCH SPATIAL RADIUS 38.76 -77.15 1.0 COLLECTION sensors COLUMN spot")
         .unwrap();
-    assert_eq!(res.notice, None, "an out-of-range hit is not a mismatch");
+    assert_eq!(res.notice, None);
 }
 
 #[test]
@@ -225,18 +212,12 @@ fn guide_quotes_the_real_rtree_removal_error() {
         .execute_query("CREATE INDEX idx_loc ON stores (location) USING RTREE")
         .expect_err("USING RTREE must be rejected");
     let rendered = format!("{err:?}");
-    assert!(
-        rendered.contains("USING RTREE was removed"),
-        "unexpected rejection: {rendered}"
-    );
+    assert!(rendered.contains("USING RTREE was removed"));
     for fragment in [
         "USING RTREE was removed: the in-RAM R-tree indexed nothing and served no queries.",
         "Use USING H3 — same SEARCH SPATIAL surface, disk-resident, maintained on every write.",
     ] {
-        assert!(
-            rendered.contains(fragment),
-            "engine message lost {fragment:?}: {rendered}"
-        );
+        assert!(rendered.contains(fragment));
         assert_guide_quotes(fragment);
     }
 }
@@ -254,8 +235,7 @@ fn guide_recognized_shapes_table_matches_the_seam() {
         assert_guide_quotes(body);
         assert_eq!(
             indexed_count_for(&format!(r#"{{"spot":{body}}}"#), "spot"),
-            1,
-            "guide lists {body} as recognized, the seam rejects it"
+            1
         );
     }
     let rt = fresh();
@@ -282,21 +262,18 @@ fn guide_rejected_shapes_table_matches_the_seam() {
         assert_guide_quotes(body);
         assert_eq!(
             indexed_count_for(&format!(r#"{{"spot":{body}}}"#), "spot"),
-            0,
-            "guide lists {body} as rejected, the seam accepts it"
+            0
         );
     }
     for body in [r#""38.76,-77.15""#, r#"[38.76,-77.15]"#] {
         assert_eq!(
             indexed_count_for(&format!(r#"{{"spot":{body}}}"#), "spot"),
-            0,
-            "guide lists {body} as rejected, the seam accepts it"
+            0
         );
     }
     assert_eq!(
         indexed_count_for(r#"{"spot":{"Lat":38.76,"Lon":-77.15}}"#, "spot"),
-        0,
-        "guide states key matching is case-sensitive"
+        0
     );
 }
 
@@ -306,10 +283,7 @@ fn guide_resolution_table_matches_h3_edge_lengths() {
     for &(res, shown) in ROWS {
         let actual = reddb::geo::h3::edge_length_km(res);
         let tolerance = shown * 0.06;
-        assert!(
-            (actual - shown).abs() <= tolerance,
-            "guide prints ~{shown} km for resolution {res}, the grid says {actual}"
-        );
+        assert!((actual - shown).abs() <= tolerance);
     }
     assert_guide_quotes("| `9` (default) | ~0.20 km |");
     let rt = fresh();
@@ -318,9 +292,9 @@ fn guide_resolution_table_matches_h3_edge_lengths() {
     rt.execute_query("INSERT INTO places (id, location) VALUES (1, '48.8606,2.3376')")
         .unwrap();
     rt.execute_query("CREATE INDEX idx_default ON places (location) USING H3")
-        .expect("default resolution");
+        .expect("");
     rt.execute_query("CREATE INDEX idx_explicit ON places (location) USING H3 (9)")
-        .expect("explicit resolution 9");
+        .expect("");
     rt.execute_query("CREATE INDEX idx_bad ON places (location) USING H3 (16)")
         .expect_err("resolution 16 is out of range");
 }
@@ -329,12 +303,8 @@ fn guide_resolution_table_matches_h3_edge_lengths() {
 fn guide_is_cross_linked_both_ways() {
     let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/legacy");
     let link = "/guides/spatial-search.md";
-
-    let sidebar = fs::read_to_string(docs.join("_sidebar.md")).expect("read _sidebar.md");
-    assert!(
-        sidebar.contains(link),
-        "docs/legacy/_sidebar.md must link the spatial guide"
-    );
+    let sidebar = fs::read_to_string(docs.join("_sidebar.md")).expect("");
+    assert!(sidebar.contains(link));
     for (page, back_link) in [
         ("data-models/documents.md", "/data-models/documents.md"),
         ("query/create-index.md", "/query/create-index.md"),
@@ -342,11 +312,8 @@ fn guide_is_cross_linked_both_ways() {
     ] {
         let contents =
             fs::read_to_string(docs.join(page)).unwrap_or_else(|e| panic!("{page}: {e}"));
-        assert!(contents.contains(link), "docs/{page} must link the guide");
-        assert!(
-            guide().contains(back_link),
-            "the guide must link back to docs/{page}"
-        );
+        assert!(contents.contains(link));
+        assert!(guide().contains(back_link));
     }
 }
 
@@ -371,7 +338,7 @@ fn seeded_stores() -> (RedDBRuntime, [u64; 4]) {
             .unwrap();
         rids[offset] = match inserted.result.records[0].get("rid") {
             Some(Value::UnsignedInteger(rid)) => *rid,
-            other => panic!("RETURNING rid: {other:?}"),
+            other => panic!("{other:?}"),
         };
     }
     (rt, rids)
@@ -387,12 +354,12 @@ fn rows(rt: &RedDBRuntime, query: &str) -> Vec<(u64, Option<f64>)> {
         .map(|record| {
             let id = match record.get("entity_id") {
                 Some(Value::UnsignedInteger(id)) => *id,
-                other => panic!("entity_id: {other:?}"),
+                other => panic!("{other:?}"),
             };
             let dist = match record.get("distance_km") {
                 Some(Value::Float(d)) => Some(*d),
                 None => None,
-                other => panic!("distance_km: {other:?}"),
+                other => panic!("{other:?}"),
             };
             (id, dist)
         })
@@ -404,20 +371,18 @@ fn guide_worked_example_prints_the_real_output() {
     let (rt, rids) = seeded_stores();
     rt.execute_query("CREATE INDEX idx_stores_loc ON stores (location) USING H3")
         .unwrap();
-
     let radius = rows(
         &rt,
         "SEARCH SPATIAL RADIUS 48.8566 2.3522 3.0 COLLECTION stores COLUMN location",
     );
     assert_eq!(
         radius.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-        vec![rids[0], rids[3]],
-        "the radius hits must be Louvre then Gare de Lyon"
+        vec![rids[0], rids[3]]
     );
     for (_, dist) in &radius {
-        assert_guide_quotes(&dist.expect("RADIUS returns a distance").to_string());
+        assert_guide_quotes(&dist.expect("").to_string());
     }
-    assert_eq!(radius.len(), 2, "the guide shows two hits within 3 km");
+    assert_eq!(radius.len(), 2);
     assert!(!radius
         .iter()
         .any(|(id, _)| *id == rids[1] || *id == rids[2]));
@@ -435,10 +400,7 @@ fn guide_worked_example_prints_the_real_output() {
     bbox_ids.sort_unstable();
     let mut expected_bbox_ids = vec![rids[2], rids[0]];
     expected_bbox_ids.sort_unstable();
-    assert_eq!(
-        bbox_ids, expected_bbox_ids,
-        "the bounding box must contain Sacre-Coeur and Louvre"
-    );
+    assert_eq!(bbox_ids, expected_bbox_ids);
 }
 
 #[test]
@@ -448,13 +410,11 @@ fn guide_promise_that_the_index_is_a_pure_optimization_holds() {
         "SEARCH SPATIAL NEAREST 48.8566 2.3522 K 3 COLLECTION stores COLUMN location",
         "SEARCH SPATIAL BBOX 48.85 2.30 48.89 2.40 COLLECTION stores COLUMN location",
     ];
-
     let (scan, _) = seeded_stores();
     let (indexed, _) = seeded_stores();
     indexed
         .execute_query("CREATE INDEX idx_stores_loc ON stores (location) USING H3")
         .unwrap();
-
     for query in QUERIES {
         let mut without = rows(&scan, query);
         let mut with = rows(&indexed, query);
@@ -462,14 +422,10 @@ fn guide_promise_that_the_index_is_a_pure_optimization_holds() {
             without.sort_by_key(|row| row.0);
             with.sort_by_key(|row| row.0);
         }
-        assert_eq!(without.len(), with.len(), "{query}: row count diverged");
+        assert_eq!(without.len(), with.len());
         for (a, b) in without.iter().zip(with.iter()) {
-            assert_eq!(a.0, b.0, "{query}: entity_id or ordering diverged");
-            assert_eq!(
-                a.1.map(f64::to_bits),
-                b.1.map(f64::to_bits),
-                "{query}: distance diverged"
-            );
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.map(f64::to_bits), b.1.map(f64::to_bits));
         }
     }
 }

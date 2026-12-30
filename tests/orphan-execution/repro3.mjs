@@ -1,12 +1,9 @@
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
-
 const host = process.argv[2] ?? '127.0.0.1'
 const port = Number(process.argv[3] ?? 15050)
 const durSecs = Number(process.argv[4] ?? 300)
 const KEY = 'stg:api-queue-worker:organization-usage-delivery'
-
 const sleep = ms => new Promise(r => setTimeout(r, ms))
-
 async function killerLoop(stats) {
   while (stats.kills < 100000) {
     let client
@@ -24,7 +21,6 @@ async function killerLoop(stats) {
     await sleep(20)
   }
 }
-
 async function fillerLoop(id, stats, deadline) {
   let client
   try { client = await connectRedwire({ host, port, clientName: `filler${id}` }) }
@@ -39,12 +35,9 @@ async function fillerLoop(id, stats, deadline) {
     client.socket.end()
   } catch (e) { stats.errors++; try { client.socket.destroy() } catch {} }
 }
-
 const stats = { kills: 0, puts: 0, putMs: [], errors: 0, connectFails: 0 }
 const deadline = Date.now() + durSecs * 1000
 console.log(`repro3: killers + 1 filler por ${durSecs}s`)
-
 const jobs = [fillerLoop(1, stats, deadline), killerLoop(stats)]
 await Promise.allSettled(jobs)
-
 console.log(`final: kills=${stats.kills} puts=${stats.puts} err=${stats.errors}`)

@@ -1,6 +1,5 @@
 import test from 'node:test'
 import { execFileSync } from 'node:child_process'
-
 test('a pending RedWire query does not retain the caller backing buffer after encoding', () => {
   execFileSync(process.execPath, ['--expose-gc', '--input-type=module', '-e', `
     import assert from 'node:assert/strict'

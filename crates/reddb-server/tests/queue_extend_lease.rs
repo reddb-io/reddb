@@ -5,13 +5,13 @@ use reddb_types::Value;
 use runtime_ext::RuntimeTestExt;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn delivery_id(result: &reddb_server::RuntimeQueryResult) -> String {
     match result.result.records[0].get("delivery_id") {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text delivery_id, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -35,7 +35,7 @@ fn lock_deadline_ns(runtime: &RedDBRuntime, delivery_id: &str) -> u64 {
                 _ => None,
             }
         })
-        .expect("pending delivery has a lock deadline")
+        .expect("")
 }
 
 #[test]
@@ -46,17 +46,12 @@ fn queue_extend_uses_current_queue_lock_policy() {
     let read = runtime.exec("QUEUE READ jobs CONSUMER worker COUNT 1");
     let delivery_id = delivery_id(&read);
     let deadline_before = lock_deadline_ns(&runtime, &delivery_id);
-
     runtime.exec("ALTER QUEUE jobs SET LOCK_DEADLINE_MS 60000");
     runtime.exec(&format!(
         "QUEUE EXTEND jobs WITH delivery_id = '{delivery_id}'"
     ));
     let deadline_after = lock_deadline_ns(&runtime, &delivery_id);
-
-    assert!(
-        deadline_after > deadline_before.saturating_add(30_000_000_000),
-        "extend must refresh from the queue's current lock policy"
-    );
+    assert!(deadline_after > deadline_before.saturating_add(30_000_000_000));
 }
 
 #[test]
@@ -67,16 +62,12 @@ fn queue_extend_rejects_a_delivery_from_another_queue() {
     runtime.exec("QUEUE PUSH jobs 'job-1'");
     let read = runtime.exec("QUEUE READ jobs CONSUMER worker COUNT 1");
     let delivery_id = delivery_id(&read);
-
     let error = runtime.exec_err(&format!(
         "QUEUE EXTEND other WITH delivery_id = '{delivery_id}'"
     ));
-    assert!(
-        error
-            .to_string()
-            .contains("does not belong to queue 'other'"),
-        "unexpected error: {error}"
-    );
+    assert!(error
+        .to_string()
+        .contains("does not belong to queue 'other'"));
 }
 
 #[test]
@@ -86,16 +77,11 @@ fn queue_extend_rejects_a_delivery_after_ack() {
     runtime.exec("QUEUE PUSH jobs 'job-1'");
     let read = runtime.exec("QUEUE READ jobs CONSUMER worker COUNT 1");
     let delivery_id = delivery_id(&read);
-
     runtime.exec(&format!(
         "QUEUE ACK jobs WITH delivery_id = '{delivery_id}'"
     ));
     let error = runtime.exec_err(&format!(
         "QUEUE EXTEND jobs WITH delivery_id = '{delivery_id}'"
     ));
-
-    assert!(
-        error.to_string().contains("live pending delivery"),
-        "unexpected error: {error}"
-    );
+    assert!(error.to_string().contains("live pending delivery"));
 }

@@ -1,25 +1,20 @@
 import type { RedDB } from './wasm/embedded-driver.js'
-
 export interface SyncRow {
   id: string
   revision: string
   body: string | null
 }
-
 export interface SyncDraft extends SyncRow {
   base_rev: string
 }
-
 export interface SyncConflict {
   status: 'conflict'
   draft: SyncDraft
   server: SyncRow
 }
-
 interface Remote {
   query(sql: string, ...params: (string | null)[]): Promise<{ rows: Record<string, unknown>[] }>
 }
-
 export function syncTable(local: RedDB, options: { table: string, drafts: string }): {
   prepare(): Promise<void>
   read(id: string): Promise<SyncDraft | undefined>

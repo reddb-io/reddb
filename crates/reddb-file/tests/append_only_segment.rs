@@ -19,17 +19,15 @@ fn append_only_segment_frame_round_trips_metadata_and_checksums() {
             payload: b"{\"id\":2,\"v\":\"b\"}".to_vec(),
         },
     ];
-
     let encoded = encode_append_only_segment(AppendOnlySegmentCodec::None, &rows).unwrap();
     let decoded = decode_append_only_segment(&encoded).unwrap();
-
     assert_eq!(decoded.version, 1);
     assert_eq!(decoded.codec, AppendOnlySegmentCodec::None);
     assert_eq!(decoded.chunk_size, APPEND_ONLY_SEGMENT_CHUNK_BYTES);
     assert_eq!(decoded.rows, rows);
     assert_eq!(decoded.primary_min.as_deref(), Some(&b"0001"[..]));
     assert_eq!(decoded.primary_max.as_deref(), Some(&b"0002"[..]));
-    let bloom = decoded.primary_bloom.as_ref().expect("primary bloom");
+    let bloom = decoded.primary_bloom.as_ref().expect("");
     assert!(append_only_segment_primary_bloom_might_contain(
         bloom, b"0001"
     ));
@@ -52,7 +50,6 @@ fn operational_manifest_publishes_closed_append_only_segment_once() {
     let db_path = dir.path().join("data.rdb");
     let manifest = OperationalManifest::for_db_path(&db_path);
     manifest.recover_or_bootstrap(&[]).unwrap();
-
     let rows = vec![AppendOnlySegmentRow {
         primary_key: b"42".to_vec(),
         payload: b"{\"id\":42}".to_vec(),
@@ -61,7 +58,6 @@ fn operational_manifest_publishes_closed_append_only_segment_once() {
     let segment = manifest
         .publish_append_only_segment("events", 7, AppendOnlySegmentCodec::None, &encoded)
         .unwrap();
-
     assert_eq!(segment.collection, "events");
     assert_eq!(segment.segment_id, 7);
     assert_eq!(segment.codec, AppendOnlySegmentCodec::None);
@@ -75,18 +71,13 @@ fn operational_manifest_publishes_closed_append_only_segment_once() {
     assert!(manifest
         .append_only_segment_path_for_test(&segment.path)
         .exists());
-
     let republish = manifest.publish_append_only_segment(
         "events",
         7,
         AppendOnlySegmentCodec::None,
         b"different bytes",
     );
-    assert!(
-        republish.is_err(),
-        "closed append-only segment path must not be modified in place"
-    );
-
+    assert!(republish.is_err());
     let loaded = manifest.append_only_segments_for_test().unwrap();
     assert_eq!(loaded, vec![segment]);
 }
@@ -183,7 +174,6 @@ fn historical_manifest_without_segment_state_or_retirement_data_recovers() {
     body["checksum"] = serde_json::Value::String(format!("{checksum:08x}"));
     fs::write(&path, serde_json::to_vec_pretty(&body).unwrap()).unwrap();
     drop(manifest);
-
     let reopened = OperationalManifest::for_db_path(&db_path);
     reopened.recover_or_bootstrap(&[]).unwrap();
     let entries = reopened.append_only_segments().unwrap();
@@ -404,7 +394,6 @@ fn legacy_bounds_and_changed_timestamp_column_do_not_retire_segments() {
         .unwrap();
     let path = manifest.append_only_segment_path_for_test(&legacy.path);
     drop(manifest);
-
     let reopened = OperationalManifest::for_db_path(&db_path);
     reopened.recover_or_bootstrap(&[]).unwrap();
     assert!(path.exists());
@@ -438,7 +427,6 @@ fn operational_manifest_renames_append_only_identity_without_moving_segment() {
         .publish_append_only_segment("red_ask_audit", 1, AppendOnlySegmentCodec::None, &encoded)
         .unwrap();
     let path = manifest.append_only_segment_path_for_test(&segment.path);
-
     manifest
         .rename_collections(&[("red_ask_audit", "red.ask.audit")])
         .unwrap();
@@ -469,9 +457,7 @@ fn unpublished_append_only_segment_files_are_quarantined_on_recover() {
     manifest.recover_or_bootstrap(&[]).unwrap();
     let orphan = manifest.append_only_segment_path_for_test("events-000000000009.raos");
     fs::write(&orphan, b"unpublished").unwrap();
-
     manifest.recover_or_bootstrap(&[]).unwrap();
-
     assert!(!orphan.exists());
     assert!(manifest
         .quarantine_path_for_test("events-000000000009.raos")
@@ -484,7 +470,6 @@ fn interrupted_append_only_segment_retirement_recovers_without_orphaning_live_se
     let db_path = dir.path().join("data.rdb");
     let manifest = OperationalManifest::for_db_path(&db_path);
     manifest.recover_or_bootstrap(&[]).unwrap();
-
     let expired = encode_append_only_segment(
         AppendOnlySegmentCodec::None,
         &[AppendOnlySegmentRow {
@@ -509,27 +494,18 @@ fn interrupted_append_only_segment_retirement_recovers_without_orphaning_live_se
         .unwrap();
     let expired_path = manifest.append_only_segment_path_for_test(&expired_segment.path);
     let live_path = manifest.append_only_segment_path_for_test(&live_segment.path);
-
     assert!(manifest
         .begin_retire_append_only_segment("events", 1)
         .unwrap());
-    assert!(
-        expired_path.exists(),
-        "begin phase must not remove bytes yet"
-    );
+    assert!(expired_path.exists());
     let pending = manifest
         .append_only_segments_with_pending_for_test()
         .unwrap();
     assert_eq!(pending[0].state, AppendOnlySegmentState::PendingDrop);
     assert_eq!(pending[1].state, AppendOnlySegmentState::Active);
-
     manifest.recover_or_bootstrap(&[]).unwrap();
-
-    assert!(
-        !expired_path.exists(),
-        "recovery completes pending retirement"
-    );
-    assert!(live_path.exists(), "live segment must not be touched");
+    assert!(!expired_path.exists());
+    assert!(live_path.exists());
     assert!(!manifest
         .quarantine_path_for_test(&expired_segment.path)
         .exists());

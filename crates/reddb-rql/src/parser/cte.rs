@@ -27,7 +27,6 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-
             Ok(QueryWithCte::with_ctes(with_clause, query))
         } else {
             let query = self.parse_query_expr()?;
@@ -40,19 +39,15 @@ impl<'a> Parser<'a> {
                     self.position(),
                 ));
             }
-
             Ok(QueryWithCte::simple(query))
         }
     }
-
     fn is_with_filter_context(&self) -> bool {
         false
     }
-
     fn parse_with_clause(&mut self) -> Result<WithClause, ParseError> {
         self.expect(Token::With)?;
         let is_recursive = self.consume(&Token::Recursive)?;
-
         let mut with_clause = WithClause::new();
         loop {
             let cte = self.parse_cte_definition(is_recursive)?;
@@ -62,10 +57,8 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(with_clause)
     }
-
     fn parse_cte_definition(&mut self, is_recursive: bool) -> Result<CteDefinition, ParseError> {
         let name = self.expect_ident()?;
         let mut columns = if self.consume(&Token::LParen)? {
@@ -148,17 +141,14 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect(Token::RParen)?;
-
         let mut cte = if is_recursive {
             CteDefinition::recursive(&name, query)
         } else {
             CteDefinition::new(&name, query)
         };
-
         if !columns.is_empty() {
             cte = cte.with_columns(columns);
         }
-
         cte.recursive_term = recursive_term;
         Ok(cte)
     }
@@ -167,28 +157,21 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use crate::parser::parse;
-
     #[test]
     fn cte_as_materialized_and_not_materialized_parse() {
         let materialized =
             parse("WITH active AS MATERIALIZED (SELECT id FROM users) SELECT * FROM active")
-                .expect("AS MATERIALIZED should parse");
-        let with = materialized
-            .with_clause
-            .expect("with_clause should be present");
+                .expect("");
+        let with = materialized.with_clause.expect("");
         assert_eq!(with.ctes.len(), 1);
         assert_eq!(with.ctes[0].name, "active");
         assert!(!with.ctes[0].recursive);
-
         let not_materialized =
             parse("WITH active AS NOT MATERIALIZED (SELECT id FROM users) SELECT * FROM active")
-                .expect("AS NOT MATERIALIZED should parse");
-        let with = not_materialized
-            .with_clause
-            .expect("with_clause should be present");
+                .expect("");
+        let with = not_materialized.with_clause.expect("");
         assert_eq!(with.ctes.len(), 1);
         assert_eq!(with.ctes[0].name, "active");
-
         let recursive = parse(
             "WITH RECURSIVE retained_checkpoint_threads AS MATERIALIZED ( \
              SELECT id FROM threads WHERE id = 1 \
@@ -196,32 +179,25 @@ mod tests {
              SELECT t.id FROM threads t JOIN retained_checkpoint_threads r ON t.parent_id = r.id \
              ) SELECT * FROM retained_checkpoint_threads",
         )
-        .expect("WITH RECURSIVE ... AS MATERIALIZED should parse");
-        let with = recursive
-            .with_clause
-            .expect("with_clause should be present");
+        .expect("");
+        let with = recursive.with_clause.expect("");
         assert!(with.has_recursive);
         assert_eq!(with.ctes.len(), 1);
         assert_eq!(with.ctes[0].name, "retained_checkpoint_threads");
         assert!(with.ctes[0].recursive);
         assert!(with.ctes[0].recursive_term.is_some());
-
         let multi = parse(
             "WITH a(x, y) AS MATERIALIZED (VALUES (1, 2)), \
              b AS NOT MATERIALIZED (SELECT x FROM a) \
              SELECT * FROM b",
         )
-        .expect("multiple CTEs with materialization hints should parse");
-        let with = multi.with_clause.expect("with_clause should be present");
+        .expect("");
+        let with = multi.with_clause.expect("");
         assert_eq!(with.ctes.len(), 2);
         assert_eq!(with.ctes[0].columns, vec!["x".to_string(), "y".to_string()]);
         assert_eq!(with.ctes[1].name, "b");
-
         let err = parse("WITH bad AS NOT (SELECT 1) SELECT * FROM bad")
             .expect_err("AS NOT without MATERIALIZED must fail");
-        assert!(
-            err.to_string().contains("MATERIALIZED"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("MATERIALIZED"));
     }
 }

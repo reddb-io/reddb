@@ -13,41 +13,25 @@ fn issue_704_rebuild_preserves_value_above_overflow_threshold() {
         payload.extend_from_slice(&pattern);
     }
     let hex_value: String = payload.iter().map(|b| format!("{b:02x}")).collect();
-    assert!(
-        hex_value.len() > 1024,
-        "payload must exceed the inline overflow threshold to exercise spill"
-    );
-
+    assert!(hex_value.len() > 1024);
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
-            .expect("runtime boots persistent");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         rt.exec("CREATE TABLE big_rows (tag TEXT, blob TEXT)");
         rt.exec(&format!(
             "INSERT INTO big_rows (tag, blob) VALUES ('legacy', '{hex_value}')"
         ));
-        rt.checkpoint().expect("checkpoint succeeds");
+        rt.checkpoint().expect("");
         drop(rt);
     }
-
-    let rt2 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path))
-        .expect("runtime reopens persistent");
-
+    let rt2 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
     let result = rt2.exec("SELECT tag, blob FROM big_rows WHERE tag = 'legacy'");
-
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "oversized row must survive rebuild instead of being dropped"
-    );
+    assert_eq!(result.result.records.len(), 1);
     let row = &result.result.records[0];
-    let blob_value = row.get("blob").expect("blob cell present in returned row");
+    let blob_value = row.get("blob").expect("");
     let blob_str = blob_value.to_string();
     let trimmed = blob_str
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
         .unwrap_or(blob_str.as_str());
-    assert_eq!(
-        trimmed, hex_value,
-        "rebuilt blob must round-trip byte-identical through the spill ladder"
-    );
+    assert_eq!(trimmed, hex_value);
 }

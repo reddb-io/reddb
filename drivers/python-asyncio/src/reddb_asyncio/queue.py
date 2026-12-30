@@ -2,9 +2,7 @@
 
 Mirrors the SDK Helper Spec ``queue.*`` surface: push/pop/peek/len/purge.
 """
-
 from __future__ import annotations
-
 import json as _json
 import asyncio
 import contextlib
@@ -12,26 +10,17 @@ import inspect
 import random
 import re
 from typing import Any
-
 from .errors import RedDBError
 from .sqlutil import sql_identifier
-
-
 __all__ = ["QueueClient", "ScopedQueueClient", "QueueConsumer"]
-
-
 class QueueClient:
     """Queue namespace bound to a single underlying transport."""
-
     def __init__(self, transport: Any) -> None:
         self._t = transport
-
     def __call__(self, queue: str) -> "ScopedQueueClient":
         return self.scope(queue)
-
     def scope(self, queue: str) -> "ScopedQueueClient":
         return ScopedQueueClient(self, sql_identifier(queue))
-
     async def push(self, queue: str, value: Any, **opts: Any) -> dict[str, Any]:
         priority = opts.pop("priority", None)
         priority_clause = (
@@ -42,27 +31,22 @@ class QueueClient:
             f"{_queue_value_literal(value)}{priority_clause}"
         )
         return await self._t.query(sql)
-
     async def pop(self, queue: str, count: int | None = None) -> list[Any]:
         sql = f"QUEUE POP {sql_identifier(queue)}{_queue_count(count)}"
         result = await self._t.query(sql)
         return _queue_payloads(result)
-
     async def peek(self, queue: str, count: int | None = None) -> list[Any]:
         sql = f"QUEUE PEEK {sql_identifier(queue)}{_queue_count(count)}"
         result = await self._t.query(sql)
         return _queue_payloads(result)
-
     async def len(self, queue: str) -> int:
         result = await self._t.query(f"QUEUE LEN {sql_identifier(queue)}")
         rows = result.get("rows") if isinstance(result, dict) else None
         if rows:
             return int(rows[0].get("len", 0))
         return 0
-
     async def purge(self, queue: str) -> dict[str, Any]:
         return await self._t.query(f"QUEUE PURGE {sql_identifier(queue)}")
-
     async def read_wait(
         self,
         queue: str,
@@ -85,7 +69,6 @@ class QueueClient:
             queue, consumer, wait_ms=wait_ms, group=group, count=count
         )
         return [row.get("payload") for row in rows]
-
     async def read_wait_entries(
         self,
         queue: str,
@@ -102,28 +85,22 @@ class QueueClient:
         result = await self._t.query(sql)
         rows = result.get("rows") if isinstance(result, dict) else None
         return [row for row in rows or [] if isinstance(row, dict)]
-
-
 class ScopedQueueClient:
     def __init__(self, queue: QueueClient, name: str) -> None:
         self._queue = queue
         self.name = name
-
     async def push(self, value: Any, **opts: Any) -> dict[str, Any]:
         return await self._queue.push(self.name, value, **opts)
-
     async def read_wait_entries(
         self, consumer: str, *, wait_ms: int, group: str | None = None
     ) -> list[dict[str, Any]]:
         return await self._queue.read_wait_entries(
             self.name, consumer, wait_ms=wait_ms, group=group, count=1
         )
-
     async def ack(self, delivery_id: str) -> dict[str, Any]:
         return await self._queue._t.query(
             f"QUEUE ACK {self.name} WITH delivery_id = {_queue_string_literal(_delivery_id(delivery_id))}"
         )
-
     async def nack(
         self, delivery_id: str, *, delay: str | None = None
     ) -> dict[str, Any]:
@@ -132,17 +109,13 @@ class ScopedQueueClient:
             f"QUEUE NACK {self.name} WITH delivery_id = "
             f"{_queue_string_literal(_delivery_id(delivery_id))}{delay_clause}"
         )
-
     async def extend(self, delivery_id: str) -> dict[str, Any]:
         return await self._queue._t.query(
             f"QUEUE EXTEND {self.name} WITH delivery_id = "
             f"{_queue_string_literal(_delivery_id(delivery_id))}"
         )
-
     def consumer(self, **options: Any) -> "QueueConsumer":
         return QueueConsumer(self, **options)
-
-
 class QueueConsumer:
     def __init__(
         self,
@@ -217,11 +190,9 @@ class QueueConsumer:
         self._resume.set()
         self._stopping = asyncio.Event()
         self._in_flight = 0
-
     @property
     def is_running(self) -> bool:
         return self._state in {"running", "paused"}
-
     @property
     def status(self) -> dict[str, Any]:
         return {
@@ -231,7 +202,6 @@ class QueueConsumer:
             "in_flight": self._in_flight,
             "concurrency": self.concurrency,
         }
-
     def start(self) -> "QueueConsumer":
         if self._state in {"running", "paused", "stopping"}:
             return self
@@ -240,7 +210,6 @@ class QueueConsumer:
         self._resume.set()
         self._task = asyncio.create_task(self._run())
         return self
-
     async def stop(self) -> None:
         if self._state in {"idle", "stopped", "failed"}:
             return
@@ -255,23 +224,19 @@ class QueueConsumer:
             and current not in self._handlers
         ):
             await self._task
-
     def pause(self) -> "QueueConsumer":
         if self._state == "running":
             self._state = "paused"
             self._resume.clear()
         return self
-
     def resume(self) -> "QueueConsumer":
         if self._state == "paused":
             self._state = "running"
             self._resume.set()
         return self
-
     async def wait(self) -> None:
         if self._task is not None:
             await self._task
-
     async def _run(self) -> None:
         try:
             self._lanes = [
@@ -290,7 +255,6 @@ class QueueConsumer:
             raise
         finally:
             self._lanes = []
-
     async def _run_lane(self) -> None:
         receive_failures = 0
         while not self._stopping.is_set():
@@ -312,7 +276,6 @@ class QueueConsumer:
             if not rows:
                 continue
             await self._process_message(rows[0])
-
     async def _process_message(self, message: dict[str, Any]) -> None:
         delivery_id = _delivery_id(message.get("delivery_id"))
         self._in_flight += 1
@@ -356,7 +319,6 @@ class QueueConsumer:
                 except Exception as error:
                     await self._report_error(error, message)
                 return
-
             if heartbeat is not None and heartbeat in done:
                 lease_error = heartbeat.exception()
                 if lease_error is not None:
@@ -367,7 +329,6 @@ class QueueConsumer:
                         timeout.cancel()
                     await self._report_error(lease_error, message)
                     return
-
             handler.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await handler
@@ -387,12 +348,10 @@ class QueueConsumer:
                 if task is not None and not task.done():
                     task.cancel()
             self._in_flight -= 1
-
     async def _invoke_handler(self, message: dict[str, Any]) -> None:
         result = self.handle_message(message)
         if inspect.isawaitable(result):
             await result
-
     async def _heartbeat(self, delivery_id: str, completed: asyncio.Event) -> None:
         assert self.lease_heartbeat_ms is not None
         while not completed.is_set():
@@ -403,7 +362,6 @@ class QueueConsumer:
                 return
             except asyncio.TimeoutError:
                 await self.queue.extend(delivery_id)
-
     async def _backoff(self, failures: int) -> None:
         delay_ms = min(
             self._backoff_max,
@@ -417,7 +375,6 @@ class QueueConsumer:
             await asyncio.wait_for(self._stopping.wait(), timeout=delay_ms / 1000)
         except asyncio.TimeoutError:
             pass
-
     async def _report_error(
         self, error: Exception, message: dict[str, Any] | None
     ) -> None:
@@ -426,22 +383,16 @@ class QueueConsumer:
         result = self.on_error(error, message)
         if inspect.isawaitable(result):
             await result
-
-
 def _non_negative_int(value: Any, name: str) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise TypeError(f"queue consumer {name} must be a non-negative integer")
     return value
-
-
 def _optional_positive_int(value: Any, name: str) -> int | None:
     if value is None:
         return None
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         raise TypeError(f"queue consumer {name} must be a positive integer")
     return value
-
-
 def _build_read_wait_sql(
     queue: str,
     consumer: str,
@@ -460,8 +411,6 @@ def _build_read_wait_sql(
     g = f" GROUP {sql_identifier(group)}" if group is not None else ""
     n = _queue_count(count) if count is not None else ""
     return f"QUEUE READ {q}{g} CONSUMER {c}{n} WAIT {wait_ms}ms"
-
-
 def _queue_count(count: Any) -> str:
     if count is None:
         return ""
@@ -471,8 +420,6 @@ def _queue_count(count: Any) -> str:
             code="INVALID_ARGUMENT",
         )
     return f" COUNT {count}"
-
-
 def _queue_priority(priority: Any) -> str:
     if not isinstance(priority, int) or isinstance(priority, bool):
         raise RedDBError(
@@ -480,8 +427,6 @@ def _queue_priority(priority: Any) -> str:
             code="INVALID_ARGUMENT",
         )
     return str(priority)
-
-
 def _queue_value_literal(value: Any) -> str:
     if value is None:
         return "NULL"
@@ -492,12 +437,8 @@ def _queue_value_literal(value: Any) -> str:
     if isinstance(value, str):
         return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
     return _json.dumps(value, separators=(",", ":"))
-
-
 def _queue_string_literal(value: Any) -> str:
     return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
-
-
 def _delivery_id(value: Any) -> str:
     delivery_id = "" if value is None else str(value)
     if not delivery_id:
@@ -505,21 +446,15 @@ def _delivery_id(value: Any) -> str:
             "queue delivery is missing delivery_id", code="INVALID_RESPONSE"
         )
     return delivery_id
-
-
 _RETRY_DELAY = re.compile(
     r"^(?:\d+(?:\.\d+)?)(?:ms|s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)?$"
 )
-
-
 def _retry_delay(value: str | None) -> str:
     if value is None:
         return ""
     if _RETRY_DELAY.fullmatch(value) is None:
         raise RedDBError("invalid queue retry delay", code="INVALID_ARGUMENT")
     return f" WITH DELAY {value}"
-
-
 def _queue_payloads(result: Any) -> list[Any]:
     if not isinstance(result, dict):
         return []

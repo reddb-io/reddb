@@ -1,12 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-
 import { CacheClient, RedDB } from '../src/index.js'
-
 function b64(str) {
   return Buffer.from(str).toString('base64')
 }
-
 function fakeCache(responder) {
   const calls = []
   const client = {
@@ -17,19 +14,16 @@ function fakeCache(responder) {
   }
   return { cache: new CacheClient(client, 'http'), calls }
 }
-
 test('cache.get returns Uint8Array on hit', async () => {
   const { cache } = fakeCache(() => ({ value: b64('hello') }))
   const result = await cache.get('my-ns', 'my-key')
   assert.ok(result instanceof Uint8Array)
   assert.equal(Buffer.from(result).toString('utf8'), 'hello')
 })
-
 test('cache.get returns null on miss', async () => {
   const { cache } = fakeCache(() => ({ value: null }))
   assert.equal(await cache.get('my-ns', 'missing'), null)
 })
-
 test('cache.put sends base64-encoded string value', async () => {
   const { cache, calls } = fakeCache()
   await cache.put('ns1', 'k1', 'world', { ttl_ms: 5000, tags: ['t1'] })
@@ -44,23 +38,19 @@ test('cache.put sends base64-encoded string value', async () => {
     },
   })
 })
-
 test('cache.put encodes Uint8Array value', async () => {
   const { cache, calls } = fakeCache()
   await cache.put('ns1', 'k2', new Uint8Array([1, 2, 3, 4]))
   assert.deepEqual(Array.from(Buffer.from(calls[0].params.value, 'base64')), [1, 2, 3, 4])
 })
-
 test('cache.exists returns present', async () => {
   const { cache } = fakeCache(() => ({ status: 'present' }))
   assert.equal(await cache.exists('ns1', 'k1'), 'present')
 })
-
 test('cache.exists returns absent', async () => {
   const { cache } = fakeCache(() => ({ status: 'absent' }))
   assert.equal(await cache.exists('ns1', 'gone'), 'absent')
 })
-
 test('cache.invalidate dispatches cache.invalidate', async () => {
   const { cache, calls } = fakeCache()
   await cache.invalidate('ns1', 'k1')
@@ -69,7 +59,6 @@ test('cache.invalidate dispatches cache.invalidate', async () => {
     params: { namespace: 'ns1', key: 'k1' },
   })
 })
-
 test('cache.invalidatePrefix returns removed count', async () => {
   const { cache, calls } = fakeCache(() => ({ removed: 7 }))
   assert.equal(await cache.invalidatePrefix('ns1', 'usr:'), 7)
@@ -78,7 +67,6 @@ test('cache.invalidatePrefix returns removed count', async () => {
     params: { namespace: 'ns1', prefix: 'usr:' },
   })
 })
-
 test('cache.invalidateTags sends tags', async () => {
   const { cache, calls } = fakeCache(() => ({ removed: 2 }))
   assert.equal(await cache.invalidateTags('ns1', ['alpha', 'beta']), 2)
@@ -87,7 +75,6 @@ test('cache.invalidateTags sends tags', async () => {
     params: { namespace: 'ns1', tags: ['alpha', 'beta'] },
   })
 })
-
 test('cache.flushNamespace dispatches cache.flush_namespace', async () => {
   const { cache, calls } = fakeCache()
   await cache.flushNamespace('ns1')
@@ -96,14 +83,12 @@ test('cache.flushNamespace dispatches cache.flush_namespace', async () => {
     params: { namespace: 'ns1' },
   })
 })
-
 test('embedded cache methods use the same native RPC contract', async () => {
   const calls = []
   const db = new RedDB({ call(method, params) { calls.push([method, params]) } }, { transport: 'embedded' })
   await db.cache('fares').invalidate('GIG-LHR')
   assert.deepEqual(calls, [['cache.invalidate', { namespace: 'fares', key: 'GIG-LHR' }]])
 })
-
 test('db.cache is a CacheClient instance', () => {
   const db = new RedDB({ call() {}, close() {} }, { transport: 'embedded' })
   assert.ok(db.cache instanceof CacheClient)

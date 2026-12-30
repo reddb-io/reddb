@@ -49,7 +49,6 @@ impl VectorTopK {
             entries: BinaryHeap::new(),
         }
     }
-
     pub(crate) fn consider(&mut self, entity: &UnifiedEntity, score: f32, distance: f32) {
         if self.limit == 0 {
             return;
@@ -68,7 +67,6 @@ impl VectorTopK {
             entity: entity.clone(),
         }));
     }
-
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -78,7 +76,6 @@ impl VectorTopK {
             .then(|| self.entries.peek().map(|entry| entry.0.distance))
             .flatten()
     }
-
     pub(crate) fn finish(self) -> Vec<SimilarResult> {
         self.entries
             .into_sorted_vec()

@@ -8,14 +8,9 @@ import secrets
 import subprocess
 import tempfile
 import time
-
 from reddb_native_metrics_pilot import wait_for
 from reddb_native_metrics_smoke import loopback_ports, request
-
-
 CONFIG = Path(__file__).resolve().parents[1] / "examples/otlp-metrics/collector.yaml"
-
-
 @contextmanager
 def running(command, env, state):
     process = subprocess.Popen(command, env=env, cwd=state)
@@ -28,8 +23,6 @@ def running(command, env, state):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-
-
 def metrics(now):
     start = str(now - 5_000_000_000)
     point = {
@@ -51,14 +44,10 @@ def metrics(now):
         "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "checkout"}}]},
         "scopeMetrics": [{"scope": {"name": "demo"}, "metrics": [gauge, counter, histogram]}],
     }]}
-
-
 def check_series(http, admin, process, name, expected, expected_ms):
     path = f"/api/v1/query?query={name}"
-
     def read():
         return json.loads(request(http, path, token=admin), parse_float=Decimal)["data"]["result"]
-
     wait_for(read, process, name)
     rows = read()
     for row in rows:
@@ -71,12 +60,9 @@ def check_series(http, admin, process, name, expected, expected_ms):
     if len(rows) != len(expected) or values != expected:
         raise AssertionError(f"Unexpected {name} samples: {values}")
     print(name, values if len(values) > 1 else values[None])
-
-
 def round_trip(http, receiver, collector, env, state, admin):
     def post(path, payload, expected=200):
         return request(http, path, payload=payload, token=admin, expected=expected)
-
     post("/query", {"query": "CREATE METRICS telemetry"})
     user = "otel_writer"
     post("/auth/users", {"username": user, "password": secrets.token_urlsafe(24),
@@ -104,8 +90,6 @@ def round_trip(http, receiver, collector, env, state, admin):
             ("checkout_latency_bucket", {"0.1": 2, "0.5": 4, "+Inf": 5}),
         ]:
             check_series(http, admin, process, name, expected, expected_ms)
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("red", type=Path)
@@ -132,7 +116,5 @@ def main():
             }))["token"]
             round_trip(http, receiver, args.collector.resolve(), env, state, admin)
     print("OTLP metric round trip passed")
-
-
 if __name__ == "__main__":
     main()

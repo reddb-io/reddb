@@ -43,15 +43,12 @@ impl<'a> Relation<'a> {
             select,
         })
     }
-
     pub(super) fn is_select(&self) -> bool {
         self.select.is_some()
     }
-
     pub(super) fn has_known_columns(&self) -> bool {
         self.is_select() || has_known_columns(&self.runtime.inner.db.snapshot(), &self.table)
     }
-
     pub(super) fn has(&self, name: &str) -> Has {
         let db = self.runtime.inner.db.snapshot();
         match &self.select {
@@ -60,7 +57,6 @@ impl<'a> Relation<'a> {
             None => Has::No,
         }
     }
-
     pub(super) fn leaves_to(&self, outer: &Relation, field: &FieldRef) -> RedDBResult<bool> {
         let FieldRef::TableColumn { table, column } = field else {
             return Err(query_error("EXISTS requires relational columns"));
@@ -88,14 +84,12 @@ impl<'a> Relation<'a> {
             )))
         }
     }
-
     fn columns_read(&self, query: &TableQuery) -> RedDBResult<BTreeSet<String>> {
         let reads = SelectReads::of(&QueryExpr::Table(query.clone()));
-        if !reads.subqueries.is_empty() {
-            return Err(query_error(
-                "nested subqueries are unsupported in a correlated subquery",
-            ));
-        }
+        crate::bail_if!(
+            !reads.subqueries.is_empty(),
+            query_error("nested subqueries are unsupported in a correlated subquery",)
+        );
         let is_output = |name: &str| {
             query.select_items.iter().any(
                 |item| matches!(item, SelectItem::Expr { alias: Some(alias), .. } if alias == name),
@@ -113,20 +107,17 @@ impl<'a> Relation<'a> {
                     "a correlated subquery requires relational columns",
                 ));
             };
-            if !table.is_empty() && *table != self.name {
-                return Err(query_error(format!(
-                    "relation {table} does not exist in the subquery"
-                )));
-            }
+            crate::bail_if!(
+                !table.is_empty() && *table != self.name,
+                query_error(format!("relation {table} does not exist in the subquery"))
+            );
             if column == "*" || after_grouping && table.is_empty() && is_output(column) {
                 continue;
             }
-            if self.has(column) == Has::No {
-                return Err(query_error(format!(
-                    "unknown column {}.{column}",
-                    self.name
-                )));
-            }
+            crate::bail_if!(
+                self.has(column) == Has::No,
+                query_error(format!("unknown column {}.{column}", self.name))
+            );
             columns.insert(column.clone());
         }
         Ok(columns)
@@ -264,7 +255,6 @@ impl RedDBRuntime {
             && !self.runs_as_statement(&QueryExpr::Table(behind.clone()));
         Ok(plain.then_some(behind))
     }
-
     pub(super) fn rows_for_subquery(
         &self,
         relation: &Relation,
@@ -277,11 +267,9 @@ impl RedDBRuntime {
         read.alias = query.alias.clone();
         if let Some(TableSource::Subquery(select)) = &read.source {
             let scope = OuterScope::of([outer]);
-            if names_outer_scope(select, &scope.names) {
-                return Err(query_error(
+            crate::bail_if!(names_outer_scope(select, &scope.names), query_error(
                     "NOT_YET_SUPPORTED: a SELECT in the FROM of a subquery that reads the outer row",
                 ));
-            }
             let select = self.rewrite_view_refs((**select).clone())?;
             self.refuse_unqualified_outer_columns(&select, &scope, &[])?;
         }

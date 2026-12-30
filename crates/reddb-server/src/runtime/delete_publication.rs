@@ -210,7 +210,6 @@ impl DeletePublication {
             _admission: admission,
         }
     }
-
     pub(super) fn apply(&mut self) -> RedDBResult<Vec<UnifiedEntity>> {
         let store = self.runtime.db().store();
         let _publication = store.vault_publication_lock.lock();
@@ -231,7 +230,6 @@ impl DeletePublication {
                 .mutation_hook
                 .lock()
                 .is_none();
-
         if can_fast_stamp {
             let ids: Vec<EntityId> = self.preimages.iter().map(|e| e.id).collect();
             let stamped = self
@@ -271,13 +269,12 @@ impl DeletePublication {
                 }
                 self.manager
                     .update(entity.clone())
-                    .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 self.published += 1;
                 postimages.push(entity);
             }
             return Ok(postimages);
         }
-
         for original in &self.preimages {
             let mut entity = self
                 .manager
@@ -307,7 +304,7 @@ impl DeletePublication {
             }
             self.manager
                 .update(entity.clone())
-                .map_err(|e| RedDBError::Internal(e.to_string()))?;
+                .map_err(RedDBError::internal)?;
             self.published += 1;
             #[cfg(test)]
             self.runtime.index_store_ref().mutation_test_hook(
@@ -318,7 +315,6 @@ impl DeletePublication {
         }
         Ok(postimages)
     }
-
     pub(super) fn finish_transaction(mut self, connection_id: u64) {
         for original in &self.preimages {
             let previous = self
@@ -341,7 +337,6 @@ impl DeletePublication {
         }
         self.finished = true;
     }
-
     pub(super) fn finish_autocommit(self) -> RedDBResult<()> {
         DEFERRED_DELETES.with(|slot| {
             if let Some(pending) = slot.borrow_mut().as_mut() {
@@ -352,7 +347,6 @@ impl DeletePublication {
             }
         })
     }
-
     fn prepare(&mut self) -> RedDBResult<()> {
         let snapshots = self.runtime.snapshot_manager();
         for original in &self.preimages[..self.published] {
@@ -366,13 +360,10 @@ impl DeletePublication {
                         self.stamp,
                     )
                 })?;
-            if current.xmin != original.xmin || current.logical_id() != original.logical_id() {
-                return Err(RedDBRuntime::conflict_error(
-                    &self.collection,
-                    original.logical_id(),
-                    current.xmin,
-                ));
-            }
+            crate::bail_if!(
+                current.xmin != original.xmin || current.logical_id() != original.logical_id(),
+                RedDBRuntime::conflict_error(&self.collection, original.logical_id(), current.xmin,)
+            );
             let original_xmax = self
                 .branch_epoch
                 .map_or(original.xmax, |epoch| original.branch_xmax(epoch));
@@ -380,13 +371,10 @@ impl DeletePublication {
                 .branch_epoch
                 .map_or(current.xmax, |epoch| current.branch_xmax(epoch));
             for xid in [original_xmax, current_xmax] {
-                if xid != 0 && xid != self.stamp && !snapshots.is_aborted(xid) {
-                    return Err(RedDBRuntime::conflict_error(
-                        &self.collection,
-                        original.logical_id(),
-                        xid,
-                    ));
-                }
+                crate::bail_if!(
+                    xid != 0 && xid != self.stamp && !snapshots.is_aborted(xid),
+                    RedDBRuntime::conflict_error(&self.collection, original.logical_id(), xid,)
+                );
             }
             if current_xmax != self.stamp {
                 if let Some(epoch) = self.branch_epoch {
@@ -394,14 +382,11 @@ impl DeletePublication {
                 } else {
                     current.set_xmax(self.stamp);
                 }
-                self.manager
-                    .update(current)
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                self.manager.update(current).map_err(RedDBError::internal)?;
             }
         }
         Ok(())
     }
-
     fn commit(mut self) -> RedDBResult<()> {
         let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
@@ -433,7 +418,6 @@ impl DeletePublication {
         }
         failure.map_or(Ok(()), Err)
     }
-
     pub(super) fn abort(&mut self) -> RedDBResult<()> {
         let _indexed_mutation = self.runtime.begin_row_mutation(&self.collection);
         let store = self.runtime.db().store();
@@ -467,9 +451,7 @@ impl DeletePublication {
                 let mut restored = original.clone();
                 restored.set_xmax(self.runtime.mark_before(original.xmax));
                 if let Err(error) = self.manager.update(restored) {
-                    failure.get_or_insert(RedDBError::Internal(format!(
-                        "delete rollback failed: {error}"
-                    )));
+                    failure.get_or_insert(crate::err!(Internal, "delete rollback failed: {error}"));
                 }
             }
         }
@@ -503,7 +485,6 @@ impl DeletePublicationScope {
         });
         Self { active: true }
     }
-
     pub(super) fn has_pending(&self) -> bool {
         DEFERRED_DELETES.with(|slot| {
             slot.borrow()
@@ -511,7 +492,6 @@ impl DeletePublicationScope {
                 .is_some_and(|pending| !pending.is_empty())
         })
     }
-
     pub(super) fn publish(
         self,
         runtime: &RedDBRuntime,
@@ -552,7 +532,6 @@ impl DeletePublicationScope {
             self.commit()
         })()
     }
-
     fn commit(mut self) -> RedDBResult<()> {
         let pending =
             DEFERRED_DELETES.with(|slot| slot.borrow_mut().take().expect("delete WAL scope"));

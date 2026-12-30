@@ -6,26 +6,26 @@ fn field<'a>(row: &'a [(String, ValueOut)], name: &str) -> &'a ValueOut {
     row.iter()
         .find(|(column, _)| column == name)
         .map(|(_, value)| value)
-        .unwrap_or_else(|| panic!("missing column {name}: {row:?}"))
+        .unwrap_or_else(|| panic!("{name} {row:?}"))
 }
 
 async fn case_generic_query_quoted_identifiers(db: &Reddb) {
     db.query(r#"CREATE TABLE "select" ("key name" INT, "text value" TEXT)"#)
         .await
-        .expect("quoted schema");
+        .expect("");
     db.execute_with(
         r#"INSERT INTO "select" ("key name", "text value") VALUES ($1,$2)"#,
         (1i64, "hello"),
     )
     .await
-    .expect("bound values");
+    .expect("");
     let result = db
         .query_with(
             r#"SELECT "text value" FROM "select" WHERE "key name"=$1"#,
             (1i64,),
         )
         .await
-        .expect("quoted query");
+        .expect("");
     assert_eq!(
         field(&result.rows[0], "text value"),
         &ValueOut::String("hello".into())
@@ -35,14 +35,11 @@ async fn case_generic_query_quoted_identifiers(db: &Reddb) {
 async fn case_generic_query_no_params(db: &Reddb) {
     db.query("CREATE TABLE generic_q (id INTEGER, name TEXT)")
         .await
-        .expect("create");
+        .expect("");
     db.query("INSERT INTO generic_q (id, name) VALUES (1, 'a')")
         .await
-        .expect("insert");
-    let r = db
-        .query("SELECT id, name FROM generic_q")
-        .await
-        .expect("select");
+        .expect("");
+    let r = db.query("SELECT id, name FROM generic_q").await.expect("");
     assert_eq!(r.rows.len(), 1);
     assert_eq!(field(&r.rows[0], "name"), &ValueOut::String("a".into()));
 }
@@ -50,17 +47,17 @@ async fn case_generic_query_no_params(db: &Reddb) {
 async fn case_generic_query_with_params(db: &Reddb) {
     db.query("CREATE TABLE generic_p (id INTEGER, name TEXT)")
         .await
-        .expect("create");
+        .expect("");
     db.execute_with(
         "INSERT INTO generic_p (id, name) VALUES ($1, $2)",
         (42i64, "alice"),
     )
     .await
-    .expect("insert with");
+    .expect("");
     let r = db
         .query_with("SELECT name FROM generic_p WHERE id = $1", (42i64,))
         .await
-        .expect("select with");
+        .expect("");
     assert_eq!(r.rows.len(), 1);
     assert_eq!(field(&r.rows[0], "name"), &ValueOut::String("alice".into()));
 }
@@ -72,17 +69,16 @@ async fn case_generic_insert_rid(db: &Reddb) {
             &JsonValue::object([("name", JsonValue::string("eve"))]),
         )
         .await
-        .expect("insert");
-    assert_eq!(r.affected, 1, "InsertResult.affected must be 1");
-    let rid = r.rid.expect("InsertResult.rid must be present");
-    assert!(!rid.is_empty(), "InsertResult.rid must be non-empty");
+        .expect("");
+    assert_eq!(r.affected, 1);
+    let rid = r.rid.expect("");
+    assert!(!rid.is_empty());
 }
 
 async fn case_generic_bulk_insert_rids(db: &Reddb) {
-    let empty = db.bulk_insert("generic_bulk", &[]).await.expect("empty");
+    let empty = db.bulk_insert("generic_bulk", &[]).await.expect("");
     assert_eq!(empty.affected, 0);
     assert!(empty.rids.is_empty());
-
     bulk_insert_three_rows(db).await;
 }
 
@@ -92,16 +88,13 @@ async fn bulk_insert_three_rows(db: &Reddb) {
         JsonValue::object([("idx", JsonValue::number(1.0))]),
         JsonValue::object([("idx", JsonValue::number(2.0))]),
     ];
-    let r = db
-        .bulk_insert("generic_bulk", &payloads)
-        .await
-        .expect("bulk");
+    let r = db.bulk_insert("generic_bulk", &payloads).await.expect("");
     assert_eq!(r.affected, 3);
     assert_eq!(r.rids.len(), 3);
     let mut s = r.rids.clone();
     s.sort();
     s.dedup();
-    assert_eq!(s.len(), 3, "rids must be unique");
+    assert_eq!(s.len(), 3);
 }
 
 async fn case_generic_delete(db: &Reddb) {
@@ -111,15 +104,14 @@ async fn case_generic_delete(db: &Reddb) {
             &JsonValue::object([("name", JsonValue::string("k"))]),
         )
         .await
-        .expect("insert");
-    let rid = ins.rid.expect("rid present");
-    let n = db.delete("generic_del", &rid).await.expect("delete");
-    assert_eq!(n, 1, "delete must report 1 affected for an existing rid");
+        .expect("");
+    let rid = ins.rid.expect("");
+    let n = db.delete("generic_del", &rid).await.expect("");
+    assert_eq!(n, 1);
 }
 
 async fn case_documents_crud_nested_patch(db: &Reddb) {
     let docs = db.documents();
-
     let inserted = docs
         .insert(
             "events",
@@ -130,19 +122,16 @@ async fn case_documents_crud_nested_patch(db: &Reddb) {
             ]),
         )
         .await
-        .expect("insert");
+        .expect("");
     assert!(!inserted.rid.is_empty());
-
-    let fetched = docs.get("events", &inserted.rid).await.expect("get");
+    let fetched = docs.get("events", &inserted.rid).await.expect("");
     assert_eq!(fetched.rid, inserted.rid);
     assert_eq!(
         field(&fetched.fields, "event_type"),
         &ValueOut::String("login".into())
     );
-
-    let listed = docs.list("events", ListOptions::new()).await.expect("list");
+    let listed = docs.list("events", ListOptions::new()).await.expect("");
     assert!(!listed.items.is_empty());
-
     let patched = docs
         .patch(
             "events",
@@ -150,14 +139,12 @@ async fn case_documents_crud_nested_patch(db: &Reddb) {
             &JsonValue::object([("attempts", JsonValue::number(3.0))]),
         )
         .await
-        .expect("patch");
+        .expect("");
     assert_eq!(
         field(&patched.fields, "event_type"),
-        &ValueOut::String("login".into()),
-        "patch must preserve unrelated fields"
+        &ValueOut::String("login".into())
     );
-
-    let del = docs.delete("events", &inserted.rid).await.expect("delete");
+    let del = docs.delete("events", &inserted.rid).await.expect("");
     assert_eq!(del.affected, 1);
     assert!(del.deleted);
 }
@@ -170,16 +157,16 @@ async fn case_documents_delete_missing_no_error(db: &Reddb) {
             &JsonValue::object([("k", JsonValue::string("v"))]),
         )
         .await
-        .expect("insert");
+        .expect("");
     db.documents()
         .delete("events_missing", &ins.rid)
         .await
-        .expect("first delete");
+        .expect("");
     let r = db
         .documents()
         .delete("events_missing", "rid_that_does_not_exist")
         .await
-        .expect("delete missing must not error");
+        .expect("");
     assert_eq!(r.affected, 0);
     assert!(!r.deleted);
 }
@@ -192,7 +179,7 @@ async fn case_documents_patch_empty_rejects(db: &Reddb) {
             &JsonValue::object([("k", JsonValue::string("v"))]),
         )
         .await
-        .expect("insert");
+        .expect("");
     let err = db
         .documents()
         .patch(
@@ -208,82 +195,66 @@ async fn case_documents_patch_empty_rejects(db: &Reddb) {
 async fn case_kv_exact_key_round_trip(db: &Reddb) {
     let kv = db.kv_collection("conf_kv");
     let key = "characters:hansel";
-
-    kv.set(key, JsonValue::string("witch")).await.expect("set");
-    let got = kv.get(key).await.expect("get").expect("present");
-    assert_eq!(got.key, key, "key must round trip without normalisation");
+    kv.set(key, JsonValue::string("witch")).await.expect("");
+    let got = kv.get(key).await.expect("").expect("");
+    assert_eq!(got.key, key);
     assert_eq!(got.value, ValueOut::String("witch".into()));
 }
 
 async fn case_kv_missing_get_returns_none(db: &Reddb) {
     let kv = db.kv_collection("conf_kv_missing");
-    kv.set("seed", JsonValue::string("v")).await.expect("seed");
-    let got = kv
-        .get("never:set")
-        .await
-        .expect("missing get must not error");
-    assert!(
-        got.is_none(),
-        "kv.get on missing key must return None, not NOT_FOUND"
-    );
+    kv.set("seed", JsonValue::string("v")).await.expect("");
+    let got = kv.get("never:set").await.expect("");
+    assert!(got.is_none());
 }
 
 async fn case_kv_delete_returns_envelope(db: &Reddb) {
     let kv = db.kv_collection("conf_kv_del");
-    kv.set("k", JsonValue::string("v")).await.expect("set");
-    let r = kv.delete("k").await.expect("delete");
+    kv.set("k", JsonValue::string("v")).await.expect("");
+    let r = kv.delete("k").await.expect("");
     assert_eq!(r.affected, 1);
     assert!(r.deleted);
-    let r2 = kv.delete("k").await.expect("delete missing must not error");
+    let r2 = kv.delete("k").await.expect("");
     assert_eq!(r2.affected, 0);
     assert!(!r2.deleted);
 }
 
 async fn case_queues_fifo_peek_pop_len(db: &Reddb) {
     let q = db.queue();
-    q.create("conf_q").await.expect("create");
+    q.create("conf_q").await.expect("");
     q.push(
         "conf_q",
         &JsonValue::object([("n", JsonValue::number(1.0))]),
         QueuePushOptions::new(),
     )
     .await
-    .expect("push 1");
+    .expect("");
     q.push(
         "conf_q",
         &JsonValue::object([("n", JsonValue::number(2.0))]),
         QueuePushOptions::new(),
     )
     .await
-    .expect("push 2");
-
-    assert_eq!(q.len("conf_q").await.expect("len"), 2);
-
-    let peeked = q.peek("conf_q", Some(1)).await.expect("peek");
-    assert_eq!(peeked.items.len(), 1, "peek 1 must return one item");
-    assert_eq!(q.len("conf_q").await.expect("len after peek"), 2);
-
-    let popped = q.pop("conf_q").await.expect("pop");
+    .expect("");
+    assert_eq!(q.len("conf_q").await.expect(""), 2);
+    let peeked = q.peek("conf_q", Some(1)).await.expect("");
+    assert_eq!(peeked.items.len(), 1);
+    assert_eq!(q.len("conf_q").await.expect(""), 2);
+    let popped = q.pop("conf_q").await.expect("");
     assert_eq!(popped.items.len(), 1);
-    assert_eq!(q.len("conf_q").await.expect("len after pop"), 1);
+    assert_eq!(q.len("conf_q").await.expect(""), 1);
 }
 
 async fn case_queues_empty_pop_returns_empty(db: &Reddb) {
     let q = db.queue();
-    q.create("conf_q_empty").await.expect("create");
-    let r = q
-        .pop("conf_q_empty")
-        .await
-        .expect("pop on empty must not error");
-    assert!(
-        r.items.is_empty(),
-        "empty pop must return empty items, NOT raise"
-    );
+    q.create("conf_q_empty").await.expect("");
+    let r = q.pop("conf_q_empty").await.expect("");
+    assert!(r.items.is_empty());
 }
 
 async fn case_queues_purge_resets_len(db: &Reddb) {
     let q = db.queue();
-    q.create("conf_q_purge").await.expect("create");
+    q.create("conf_q_purge").await.expect("");
     for i in 0..3 {
         q.push(
             "conf_q_purge",
@@ -291,28 +262,27 @@ async fn case_queues_purge_resets_len(db: &Reddb) {
             QueuePushOptions::new(),
         )
         .await
-        .expect("push");
+        .expect("");
     }
-    assert_eq!(q.len("conf_q_purge").await.expect("len"), 3);
-    q.purge("conf_q_purge").await.expect("purge");
-    assert_eq!(q.len("conf_q_purge").await.expect("len after purge"), 0);
+    assert_eq!(q.len("conf_q_purge").await.expect(""), 3);
+    q.purge("conf_q_purge").await.expect("");
+    assert_eq!(q.len("conf_q_purge").await.expect(""), 0);
 }
 
 async fn case_queues_push_key_dedup_and_combined(db: &Reddb) {
     let q = db.queue();
-    q.create("conf_q_push_ids").await.expect("create");
-
+    q.create("conf_q_push_ids").await.expect("");
     q.push(
         "conf_q_push_ids",
         &JsonValue::string("keyed"),
         QueuePushOptions::new().key("account-a"),
     )
     .await
-    .expect("keyed push");
+    .expect("");
     let keyed = db
         .query("SELECT payload, key FROM QUEUE conf_q_push_ids")
         .await
-        .expect("inspect keyed push");
+        .expect("");
     assert_eq!(
         field(&keyed.rows[0], "payload"),
         &ValueOut::String("keyed".into())
@@ -321,11 +291,10 @@ async fn case_queues_push_key_dedup_and_combined(db: &Reddb) {
         field(&keyed.rows[0], "key"),
         &ValueOut::String("account-a".into())
     );
-
-    q.create("conf_q_push_dedup").await.expect("create dedup");
+    q.create("conf_q_push_dedup").await.expect("");
     db.query("ALTER QUEUE conf_q_push_dedup SET DEDUP_WINDOW 1 min")
         .await
-        .expect("set dedup window");
+        .expect("");
     let first = q
         .push(
             "conf_q_push_dedup",
@@ -333,7 +302,7 @@ async fn case_queues_push_key_dedup_and_combined(db: &Reddb) {
             QueuePushOptions::new().dedup("retry-1"),
         )
         .await
-        .expect("first dedup push");
+        .expect("");
     let duplicate = q
         .push(
             "conf_q_push_dedup",
@@ -341,24 +310,23 @@ async fn case_queues_push_key_dedup_and_combined(db: &Reddb) {
             QueuePushOptions::new().dedup("retry-1"),
         )
         .await
-        .expect("duplicate dedup push");
+        .expect("");
     assert_eq!(
         field(&first.rows[0], "message_id"),
         field(&duplicate.rows[0], "message_id")
     );
-    assert_eq!(q.len("conf_q_push_dedup").await.expect("dedup len"), 1);
-
+    assert_eq!(q.len("conf_q_push_dedup").await.expect(""), 1);
     q.push(
         "conf_q_push_ids",
         &JsonValue::string("combined"),
         QueuePushOptions::new().key("account-b").dedup("retry-2"),
     )
     .await
-    .expect("combined push");
+    .expect("");
     let combined = db
         .query("SELECT payload, key FROM QUEUE conf_q_push_ids WHERE payload = 'combined'")
         .await
-        .expect("inspect combined push");
+        .expect("");
     assert_eq!(
         field(&combined.rows[0], "key"),
         &ValueOut::String("account-b".into())
@@ -367,7 +335,7 @@ async fn case_queues_push_key_dedup_and_combined(db: &Reddb) {
 
 async fn case_queues_push_key_rejects_delay(db: &Reddb) {
     let q = db.queue();
-    q.create("conf_q_push_key_delay").await.expect("create");
+    q.create("conf_q_push_key_delay").await.expect("");
     let err = q
         .push(
             "conf_q_push_key_delay",
@@ -377,43 +345,41 @@ async fn case_queues_push_key_rejects_delay(db: &Reddb) {
         .await
         .expect_err("key plus delay must fail client-side");
     assert_eq!(err.code, ErrorCode::InvalidArgument);
-    assert!(
-        err.message
-            .contains("QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT"),
-        "unexpected error: {err:?}"
-    );
+    assert!(err
+        .message
+        .contains("QUEUE PUSH KEY cannot be combined with DELAY / AVAILABLE AT"));
 }
 
 async fn case_tx_commit_persists(db: &Reddb) {
     db.query("CREATE TABLE conf_tx_commit (name TEXT)")
         .await
-        .expect("create");
-    db.begin().await.expect("begin");
+        .expect("");
+    db.begin().await.expect("");
     db.query("INSERT INTO conf_tx_commit (name) VALUES ('keep')")
         .await
-        .expect("insert");
-    db.commit().await.expect("commit");
+        .expect("");
+    db.commit().await.expect("");
     let r = db
         .query("SELECT name FROM conf_tx_commit WHERE name = 'keep'")
         .await
-        .expect("select");
-    assert_eq!(r.rows.len(), 1, "commit must persist the row");
+        .expect("");
+    assert_eq!(r.rows.len(), 1);
 }
 
 async fn case_tx_rollback_discards(db: &Reddb) {
     db.query("CREATE TABLE conf_tx_rb (name TEXT)")
         .await
-        .expect("create");
-    db.begin().await.expect("begin");
+        .expect("");
+    db.begin().await.expect("");
     db.query("INSERT INTO conf_tx_rb (name) VALUES ('drop')")
         .await
-        .expect("insert");
-    db.rollback().await.expect("rollback");
+        .expect("");
+    db.rollback().await.expect("");
     let r = db
         .query("SELECT name FROM conf_tx_rb WHERE name = 'drop'")
         .await
-        .expect("select");
-    assert!(r.rows.is_empty(), "rollback must discard the row");
+        .expect("");
+    assert!(r.rows.is_empty());
 }
 
 async fn case_errors_invalid_argument_empty_sql(db: &Reddb) {
@@ -434,11 +400,11 @@ async fn case_errors_not_found_document_get(db: &Reddb) {
             &JsonValue::object([("k", JsonValue::string("v"))]),
         )
         .await
-        .expect("insert");
+        .expect("");
     db.documents()
         .delete("errors_nf", &ins.rid)
         .await
-        .expect("delete to clear");
+        .expect("");
     let err = db
         .documents()
         .get("errors_nf", "rid_definitely_missing")
@@ -450,59 +416,55 @@ async fn case_errors_not_found_document_get(db: &Reddb) {
 async fn case_wire_vectors_sql_round_trip(db: &Reddb) {
     db.query("INSERT INTO conf_vec VECTOR (dense, content) VALUES ([1.0, 0.0], 'match-a')")
         .await
-        .expect("insert vector a");
+        .expect("");
     db.query("INSERT INTO conf_vec VECTOR (dense, content) VALUES ([0.0, 1.0], 'match-b')")
         .await
-        .expect("insert vector b");
+        .expect("");
     let r = db
         .query("VECTOR SEARCH conf_vec SIMILAR TO [1.0, 0.0] LIMIT 1")
         .await
-        .expect("vector search");
-    assert_eq!(r.rows.len(), 1, "top-1 vector search must return one row");
+        .expect("");
+    assert_eq!(r.rows.len(), 1);
     assert_eq!(
         field(&r.rows[0], "content"),
-        &ValueOut::String("match-a".into()),
-        "nearest vector must be the co-linear one"
+        &ValueOut::String("match-a".into())
     );
 }
 
 async fn case_wire_graph_sql_round_trip(db: &Reddb) {
     db.query("INSERT INTO conf_graph NODE (label, name) VALUES ('alice', 'Alice')")
         .await
-        .expect("insert node alice");
+        .expect("");
     db.query("INSERT INTO conf_graph NODE (label, name) VALUES ('bob', 'Bob')")
         .await
-        .expect("insert node bob");
+        .expect("");
     db.query(
         "INSERT INTO conf_graph EDGE (label, from_rid, to_rid) VALUES ('knows', 'alice', 'bob')",
     )
     .await
-    .expect("insert edge");
+    .expect("");
     let r = db
         .query("SELECT * FROM conf_graph WHERE label = 'alice' WITH EXPAND GRAPH DEPTH 1")
         .await
-        .expect("expand graph");
-    assert!(
-        !r.rows.is_empty(),
-        "WITH EXPAND GRAPH must return at least the anchor row"
-    );
+        .expect("");
+    assert!(!r.rows.is_empty());
 }
 
 async fn case_wire_timeseries_sql_round_trip(db: &Reddb) {
     db.query("CREATE TIMESERIES conf_ts RETENTION 7 d")
         .await
-        .expect("create timeseries");
+        .expect("");
     db.query(
         "INSERT INTO conf_ts (metric, value, tags, timestamp) \
          VALUES ('cpu.idle', 94.8, {host: 'srv1'}, 1704067200000000000)",
     )
     .await
-    .expect("insert point");
+    .expect("");
     let r = db
         .query("SELECT metric, value, timestamp FROM conf_ts WHERE metric = 'cpu.idle'")
         .await
-        .expect("select point");
-    assert_eq!(r.rows.len(), 1, "time-series point must round trip");
+        .expect("");
+    assert_eq!(r.rows.len(), 1);
     assert_eq!(
         field(&r.rows[0], "metric"),
         &ValueOut::String("cpu.idle".into())
@@ -510,26 +472,21 @@ async fn case_wire_timeseries_sql_round_trip(db: &Reddb) {
 }
 
 async fn case_wire_probabilistic_hll_round_trip(db: &Reddb) {
-    db.query("CREATE HLL conf_visitors")
-        .await
-        .expect("create hll");
+    db.query("CREATE HLL conf_visitors").await.expect("");
     db.query("HLL ADD conf_visitors 'alice' 'bob' 'alice'")
         .await
-        .expect("hll add");
-    let r = db
-        .query("HLL COUNT conf_visitors")
-        .await
-        .expect("hll count");
-    assert!(!r.rows.is_empty(), "HLL COUNT must return a row");
+        .expect("");
+    let r = db.query("HLL COUNT conf_visitors").await.expect("");
+    assert!(!r.rows.is_empty());
     let count_col = r.rows[0]
         .iter()
         .find(|(c, _)| c == "count" || c == "cardinality")
         .map(|(_, v)| v)
-        .expect("HLL COUNT must return a count/cardinality column");
+        .expect("");
     match count_col {
-        ValueOut::Integer(n) => assert!(*n >= 1, "count must be at least 1"),
-        ValueOut::Float(n) => assert!(*n >= 1.0, "count must be at least 1"),
-        other => panic!("HLL COUNT must be numeric, got {other:?}"),
+        ValueOut::Integer(n) => assert!(*n >= 1),
+        ValueOut::Float(n) => assert!(*n >= 1.0),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -567,9 +524,7 @@ macro_rules! embedded_case {
     ($name:ident) => {
         #[tokio::test]
         async fn $name() {
-            let db = Reddb::connect("memory://")
-                .await
-                .expect("connect memory://");
+            let db = Reddb::connect("memory://").await.expect("");
             super::$name(&db).await;
         }
     };
@@ -577,7 +532,6 @@ macro_rules! embedded_case {
 
 mod embedded {
     use super::Reddb;
-
     conformance_cases!(embedded_case);
 }
 
@@ -592,7 +546,6 @@ mod redwire {
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-
     macro_rules! redwire_case {
         ($name:ident) => {
             #[tokio::test]
@@ -603,21 +556,17 @@ mod redwire {
             }
         };
     }
-
     conformance_cases!(redwire_case);
-
     #[cfg(feature = "http")]
     #[tokio::test]
     async fn insert_calls_over_http() {
         insert_calls("http", "--http-bind").await;
     }
-
     #[cfg(feature = "grpc")]
     #[tokio::test]
     async fn insert_calls_over_grpc() {
         insert_calls("grpc", "--grpc-bind").await;
     }
-
     #[cfg(any(feature = "http", feature = "grpc"))]
     async fn insert_calls(scheme: &str, bind: &str) {
         let fixture = RedWireFixture::start_over(scheme, bind).await;
@@ -628,35 +577,27 @@ mod redwire {
             ("SELECT idx FROM generic_bulk WHERE idx < 3", 3),
         ] {
             let stored = fixture.db.query(sql).await.expect(sql);
-            assert_eq!(stored.rows.len(), count, "{sql}");
+            assert_eq!(stored.rows.len(), count);
         }
         fixture.close().await;
     }
-
     struct RedWireFixture {
         db: Reddb,
         server: std::process::Child,
         _data_dir: tempfile::TempDir,
     }
-
     impl RedWireFixture {
         async fn start() -> Self {
             Self::start_over("red", "--wire-bind").await
         }
-
         async fn start_over(scheme: &str, bind: &str) -> Self {
             let bin = red_bin();
-            assert!(
-                bin.is_file(),
-                "RedWire conformance requires the red binary at {}; run cargo build --bin red or set RED_BIN",
-                bin.display()
-            );
-
+            assert!(bin.is_file());
             let port = free_port();
             let data_dir = tempfile::Builder::new()
                 .prefix("reddb-test-rust-conformance-")
                 .tempdir()
-                .expect("scratch dir");
+                .expect("");
             let mut server = Command::new(&bin)
                 .arg("server")
                 .arg(bind)
@@ -666,48 +607,42 @@ mod redwire {
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .expect("spawn red server");
+                .expect("");
             let db = match wait_for_connection(scheme, port, &mut server).await {
                 Ok(db) => db,
                 Err(error) => {
                     let _ = server.kill();
                     let _ = server.wait();
-                    panic!("connect to RedWire conformance server: {error}");
+                    panic!("{error}");
                 }
             };
-
             Self {
                 db,
                 server,
                 _data_dir: data_dir,
             }
         }
-
         async fn close(self) {
             let _ = self.db.close().await;
         }
     }
-
     impl Drop for RedWireFixture {
         fn drop(&mut self) {
             let _ = self.server.kill();
             let _ = self.server.wait();
         }
     }
-
     fn red_bin() -> PathBuf {
         if let Some(path) = std::env::var_os("RED_BIN") {
             return PathBuf::from(path);
         }
-
-        let test_binary = std::env::current_exe().expect("resolve conformance test binary");
+        let test_binary = std::env::current_exe().expect("");
         let profile_dir = test_binary
             .parent()
             .and_then(|deps| deps.parent())
-            .expect("conformance test binary must live under target/<profile>/deps");
+            .expect("");
         profile_dir.join(format!("red{}", std::env::consts::EXE_SUFFIX))
     }
-
     async fn wait_for_connection(
         scheme: &str,
         port: u16,

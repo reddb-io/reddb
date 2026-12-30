@@ -17,7 +17,7 @@ fn reject(runtime: &RedDBRuntime, key: i64) {
 
 #[test]
 fn primary_key_lookup_tracks_bulk_update_delete_and_rollback() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("CREATE TABLE records (payload TEXT, id INT PRIMARY KEY)");
     runtime.exec("INSERT INTO records (payload,id) VALUES ('one',1),('two',2),('three',3)");
     reject(&runtime, 2);
@@ -31,38 +31,28 @@ fn primary_key_lookup_tracks_bulk_update_delete_and_rollback() {
     insert(&runtime, 5);
     reject(&runtime, 5);
     runtime.exec("ROLLBACK");
-    assert!(runtime
-        .exec("SELECT * FROM records WHERE id=5")
-        .result
-        .records
-        .is_empty());
+    assert!(runtime.rows("SELECT * FROM records WHERE id=5").is_empty());
     insert(&runtime, 6);
     reject(&runtime, 6);
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        5
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 5);
 }
 
 #[test]
 fn primary_key_lookup_rebuilds_after_reopen() {
-    let directory = tempfile::tempdir().expect("temporary database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("keys.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         runtime.exec("CREATE TABLE records (payload TEXT, id INT PRIMARY KEY)");
         for key in 1..=64 {
             insert(&runtime, key);
         }
         reject(&runtime, 64);
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     reject(&runtime, 1);
     reject(&runtime, 64);
     insert(&runtime, 65);
     reject(&runtime, 65);
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        65
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 65);
 }

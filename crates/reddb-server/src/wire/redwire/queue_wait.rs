@@ -54,7 +54,6 @@ pub fn build_queue_wait_error_frame(
 mod tests {
     use super::*;
     use reddb_wire::redwire::MessageKind;
-
     #[test]
     fn parse_minimal_request_applies_defaults() {
         let req = parse_queue_wait_open(br#"{"queue":"jobs","consumer":"w1"}"#).unwrap();
@@ -64,7 +63,6 @@ mod tests {
         assert_eq!(req.count, 1);
         assert_eq!(req.wait_ms, 0);
     }
-
     #[test]
     fn parse_full_request() {
         let req = parse_queue_wait_open(
@@ -75,7 +73,6 @@ mod tests {
         assert_eq!(req.count, 3);
         assert_eq!(req.wait_ms, 5000);
     }
-
     #[test]
     fn parse_rejects_missing_queue_and_consumer() {
         assert_eq!(
@@ -87,7 +84,6 @@ mod tests {
             QueueWaitParseError::MissingConsumer
         );
     }
-
     #[test]
     fn parse_rejects_non_json() {
         assert_eq!(
@@ -95,7 +91,6 @@ mod tests {
             QueueWaitParseError::NotJson
         );
     }
-
     #[test]
     fn event_push_frame_echoes_correlation_and_stream() {
         let mut obj = serde_json::Map::new();
@@ -105,21 +100,19 @@ mod tests {
         assert_eq!(frame.correlation_id, 99);
         assert_eq!(frame.stream_id, 7);
     }
-
     #[test]
     fn timeout_frame_is_distinct_kind_echoing_open() {
         let frame = build_queue_wait_timeout_frame(99, 7, "jobs", 5000).unwrap();
         assert_eq!(frame.kind, MessageKind::QueueWaitTimeout);
         assert_ne!(frame.kind, MessageKind::QueueEventPush);
         assert_ne!(frame.kind, MessageKind::StreamError);
-        assert_eq!(frame.correlation_id, 99, "echoes the open correlation");
-        assert_eq!(frame.stream_id, 7, "echoes the open stream_id");
+        assert_eq!(frame.correlation_id, 99);
+        assert_eq!(frame.stream_id, 7);
         let body: JsonValue = serde_json::from_slice(&frame.payload).unwrap();
         assert_eq!(body["outcome"], JsonValue::String("timeout".into()));
         assert_eq!(body["queue"], JsonValue::String("jobs".into()));
         assert_eq!(body["wait_ms"].as_i64(), Some(5000));
     }
-
     #[test]
     fn cancellation_and_cap_codes_are_distinct() {
         assert_ne!(WAIT_CANCELLED_CODE, WAIT_FAILED_CODE);

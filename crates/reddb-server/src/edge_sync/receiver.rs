@@ -149,20 +149,16 @@ pub trait EdgeStreamStore {
         records: &[SampleRecord],
         now_ms: u64,
     ) -> Result<CommitBatchOutcome, EdgeReceiverError>;
-
     fn stream_status(&self, stream: &StreamIdentity) -> Result<StreamStatus, EdgeReceiverError>;
-
     fn stream_snapshot(
         &self,
         stream: &StreamIdentity,
     ) -> Result<StreamStoreSnapshot, EdgeReceiverError>;
-
     fn reject_cloud_write_to_device_stream(&self, stream: &StreamIdentity) -> EdgeReceiverError {
         EdgeReceiverError::DeviceStreamReadOnly {
             stream: stream.clone(),
         }
     }
-
     fn committed_samples(&self, stream: &StreamIdentity) -> Vec<SampleRecord>;
 }
 
@@ -191,7 +187,6 @@ impl InMemoryEdgeStore {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn arm_fail_after_commit_before_reply(&self) {
         let mut guard = self
             .inner
@@ -199,7 +194,6 @@ impl InMemoryEdgeStore {
             .expect("invariant: in-memory edge store mutex not poisoned");
         guard.fail_after_commit_before_reply = true;
     }
-
     pub fn set_offline(&self, offline: bool) {
         let mut guard = self
             .inner
@@ -207,7 +201,6 @@ impl InMemoryEdgeStore {
             .expect("invariant: in-memory edge store mutex not poisoned");
         guard.offline = offline;
     }
-
     pub fn is_offline(&self) -> bool {
         let guard = self
             .inner
@@ -215,7 +208,6 @@ impl InMemoryEdgeStore {
             .expect("invariant: in-memory edge store mutex not poisoned");
         guard.offline
     }
-
     pub(crate) fn reclaim_payloads_through(
         &self,
         stream: &StreamIdentity,
@@ -251,7 +243,6 @@ impl EdgeStreamStore for InMemoryEdgeStore {
         now_ms: u64,
     ) -> Result<CommitBatchOutcome, EdgeReceiverError> {
         validate_commit_inputs(stream, records)?;
-
         let mut guard = self
             .inner
             .lock()
@@ -263,25 +254,20 @@ impl EdgeStreamStore for InMemoryEdgeStore {
                 reason: "edge stream store is offline".to_string(),
             });
         }
-
         let mut candidate = guard.streams.get(stream).cloned().unwrap_or_default();
         let outcome = apply_records_to_state(&mut candidate, records, now_ms)?;
         guard.streams.insert(stream.clone(), candidate);
-
         if guard.fail_after_commit_before_reply {
             guard.fail_after_commit_before_reply = false;
             return Err(EdgeReceiverError::StoreUnavailable {
                 reason: "simulated crash after atomic commit before receipt reply".to_string(),
             });
         }
-
         Ok(outcome)
     }
-
     fn stream_status(&self, stream: &StreamIdentity) -> Result<StreamStatus, EdgeReceiverError> {
         Ok(self.stream_snapshot(stream)?.into_stream_status())
     }
-
     fn stream_snapshot(
         &self,
         stream: &StreamIdentity,
@@ -316,7 +302,6 @@ impl EdgeStreamStore for InMemoryEdgeStore {
             committed_sample_count: state.samples.len(),
         })
     }
-
     fn committed_samples(&self, stream: &StreamIdentity) -> Vec<SampleRecord> {
         let guard = self
             .inner
@@ -359,15 +344,12 @@ impl<S: EdgeStreamStore> EdgeReceiver<S> {
             durable_replica_count,
         })
     }
-
     pub const fn store(&self) -> &S {
         &self.store
     }
-
     pub const fn authority(&self) -> &CustodyAuthority {
         &self.authority
     }
-
     pub fn stream_status(
         &self,
         caller_tenant: &str,
@@ -377,14 +359,12 @@ impl<S: EdgeStreamStore> EdgeReceiver<S> {
         ensure_tenant_matches(caller_tenant, stream)?;
         self.store.stream_status(stream)
     }
-
     pub fn reject_cloud_write_to_device_stream(
         &self,
         stream: &StreamIdentity,
     ) -> EdgeReceiverError {
         self.store.reject_cloud_write_to_device_stream(stream)
     }
-
     pub fn ingest_batch(
         &self,
         caller_tenant: &str,
@@ -393,7 +373,6 @@ impl<S: EdgeStreamStore> EdgeReceiver<S> {
     ) -> Result<IngestOutcome, EdgeReceiverError> {
         batch.validate()?;
         ensure_tenant_matches(caller_tenant, &batch.stream)?;
-
         let commit = self
             .store
             .commit_batch(&batch.stream, &batch.records, now_ms)?;
@@ -405,7 +384,6 @@ impl<S: EdgeStreamStore> EdgeReceiver<S> {
         )?;
         Ok(IngestOutcome { commit, receipt })
     }
-
     pub fn ingest_relayed(
         &self,
         caller_tenant: &str,
@@ -434,7 +412,7 @@ fn ensure_tenant_matches(
     Ok(())
 }
 
-fn validate_commit_inputs(
+pub(super) fn validate_commit_inputs(
     stream: &StreamIdentity,
     records: &[SampleRecord],
 ) -> Result<(), EdgeReceiverError> {
@@ -471,7 +449,6 @@ fn apply_records_to_state(
 ) -> Result<CommitBatchOutcome, EdgeReceiverError> {
     let mut accepted_records = 0usize;
     let mut deduplicated_records = 0usize;
-
     for record in records {
         if let Some(&expected_blake3) = state.payload_digests.get(&record.sequence) {
             if expected_blake3 == record.payload_blake3 {
@@ -484,7 +461,6 @@ fn apply_records_to_state(
                 received_blake3: record.payload_blake3,
             });
         }
-
         assert!(
             record.sequence > state.contiguous_seq,
             "invariant: every sequence <= contiguous_seq has a recorded BLAKE3 digest"
@@ -493,7 +469,6 @@ fn apply_records_to_state(
             .contiguous_seq
             .checked_add(1)
             .ok_or(EdgeReceiverError::SequenceOverflow)?;
-
         if record.sequence == next_contiguous {
             state.contiguous_seq = record.sequence;
             advance_contiguous_from_out_of_order(state)?;
@@ -512,7 +487,6 @@ fn apply_records_to_state(
                 "invariant: new sequence cannot already exist in out_of_order"
             );
         }
-
         state
             .payload_digests
             .insert(record.sequence, record.payload_blake3);
@@ -523,10 +497,8 @@ fn apply_records_to_state(
         );
         accepted_records += 1;
     }
-
     let known_gaps = compute_known_gaps(state.contiguous_seq, &state.out_of_order)?;
     state.last_contact_ms = now_ms;
-
     assert!(
         state
             .out_of_order
@@ -534,7 +506,6 @@ fn apply_records_to_state(
             .is_none_or(|&seq| seq > state.contiguous_seq),
         "invariant: every out_of_order sequence strictly exceeds contiguous_seq"
     );
-
     Ok(CommitBatchOutcome {
         accepted_records,
         deduplicated_records,
@@ -556,7 +527,7 @@ fn advance_contiguous_from_out_of_order(state: &mut StreamState) -> Result<(), E
     }
 }
 
-fn compute_known_gaps(
+pub(super) fn compute_known_gaps(
     contiguous_seq: u64,
     out_of_order: &BTreeSet<u64>,
 ) -> Result<Vec<GapRange>, EdgeReceiverError> {
@@ -567,7 +538,6 @@ fn compute_known_gaps(
     let mut expected_seq = contiguous_seq
         .checked_add(1)
         .ok_or(EdgeReceiverError::SequenceOverflow)?;
-
     for &present_seq in out_of_order {
         assert!(
             present_seq >= expected_seq,
@@ -588,6 +558,5 @@ fn compute_known_gaps(
             .checked_add(1)
             .ok_or(EdgeReceiverError::SequenceOverflow)?;
     }
-
     Ok(gaps)
 }

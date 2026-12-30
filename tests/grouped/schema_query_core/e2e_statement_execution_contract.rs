@@ -13,7 +13,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn persistent_runtime(path: &support::TempDbFile) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("persistent runtime")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
 }
 
 fn temp_db_path(label: &str) -> support::TempDbFile {
@@ -25,10 +25,7 @@ fn warm_scalar(rt: &RedDBRuntime, sql: &str, expected: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while rt.result_blob_cache().stats().insertions() == before {
         assert_eq!(selected_text(rt, sql), expected);
-        assert!(
-            std::time::Instant::now() < deadline,
-            "no L2 entry for {sql}"
-        );
+        assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(rt.result_blob_cache().stats().insertions(), before + 1);
@@ -49,15 +46,11 @@ fn wait_for_result_blob_insertions(
         exec(rt, sql);
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    assert_eq!(
-        rt.result_blob_cache().stats().insertions(),
-        expected,
-        "{message}"
-    );
+    assert_eq!(rt.result_blob_cache().stats().insertions(), expected);
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
@@ -74,7 +67,7 @@ fn selected_ids(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
                 .or_else(|| record.get("c0"))
             {
                 Some(Value::Integer(id)) => *id,
-                other => panic!("expected integer id, got {other:?} in record {record:?}"),
+                other => panic!("{other:?} {record:?}"),
             }
         })
         .collect()
@@ -86,7 +79,7 @@ fn selected_text(rt: &RedDBRuntime, sql: &str) -> String {
         .result
         .records
         .first()
-        .unwrap_or_else(|| panic!("{sql}: expected one row"));
+        .unwrap_or_else(|| panic!("{sql}"));
     match record
         .get("c0")
         .or_else(|| record.get("tenant"))
@@ -96,18 +89,16 @@ fn selected_text(rt: &RedDBRuntime, sql: &str) -> String {
         .or_else(|| record.get("CURRENT_USER()"))
     {
         Some(Value::Text(text)) => text.to_string(),
-        other => panic!("expected text scalar, got {other:?} in record {record:?}"),
+        other => panic!("{other:?} {record:?}"),
     }
 }
 
 fn text_values(rt: &RedDBRuntime, sql: &str, column: &str) -> Vec<String> {
-    rt.exec(sql)
-        .result
-        .records
+    rt.rows(sql)
         .iter()
         .map(|record| match record.get(column) {
             Some(Value::Text(text)) => text.to_string(),
-            other => panic!("expected text column {column}, got {other:?} in {record:?}"),
+            other => panic!("{column} {other:?} {record:?}"),
         })
         .collect()
 }
@@ -118,11 +109,11 @@ fn uint_value(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
         .result
         .records
         .first()
-        .unwrap_or_else(|| panic!("{sql}: expected one row"));
+        .unwrap_or_else(|| panic!("{sql}"));
     match record.get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer column {column}, got {other:?} in {record:?}"),
+        other => panic!("{column} {other:?} {record:?}"),
     }
 }
 
@@ -132,10 +123,10 @@ fn bool_value(rt: &RedDBRuntime, sql: &str, column: &str) -> bool {
         .result
         .records
         .first()
-        .unwrap_or_else(|| panic!("{sql}: expected one row"));
+        .unwrap_or_else(|| panic!("{sql}"));
     match record.get(column) {
         Some(Value::Boolean(value)) => *value,
-        other => panic!("expected boolean column {column}, got {other:?} in {record:?}"),
+        other => panic!("{column} {other:?} {record:?}"),
     }
 }
 
@@ -158,10 +149,8 @@ fn assert_update_and_delete_target_same_rows(predicate: &str, expected_ids: &[i6
     let delete_rt = runtime();
     seed_target_scan_fixture(&update_rt);
     seed_target_scan_fixture(&delete_rt);
-
     let updated = update_rt.exec(&format!("UPDATE items SET touched = 1 WHERE {predicate}"));
     let deleted = delete_rt.exec(&format!("DELETE FROM items WHERE {predicate}"));
-
     assert_eq!(updated.affected_rows, expected_ids.len() as u64);
     assert_eq!(deleted.affected_rows, expected_ids.len() as u64);
     assert_eq!(
@@ -182,7 +171,6 @@ fn assert_update_and_delete_target_same_rows(predicate: &str, expected_ids: &[i6
 #[test]
 fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
     let rt = runtime();
-
     exec(
         &rt,
         "CREATE TABLE table_matrix (id INT, status TEXT, score INT)",
@@ -199,7 +187,6 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
         ),
         vec![1, 2]
     );
-
     exec(
         &rt,
         "CREATE INDEX idx_table_matrix_status ON table_matrix (status) USING HASH",
@@ -217,11 +204,7 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
         "EXPLAIN SELECT id FROM table_matrix WHERE status = 'new'",
         "op",
     );
-    assert!(
-        explain_ops.iter().any(|op| op == "index_seek"),
-        "expected table status predicate to use index_seek, got {explain_ops:?}"
-    );
-
+    assert!(explain_ops.iter().any(|op| op == "index_seek"));
     exec(
         &rt,
         "UPDATE table_matrix SET status = 'done', score = 25 WHERE id = 2",
@@ -233,13 +216,11 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
         ),
         vec![2]
     );
-
     exec(&rt, "DELETE FROM table_matrix WHERE status = 'stale'");
     assert_eq!(
         selected_ids(&rt, "SELECT id FROM table_matrix ORDER BY id"),
         vec![1, 2]
     );
-
     exec(&rt, "ALTER TABLE table_matrix ADD COLUMN urgency INT");
     let columns = || {
         text_values(
@@ -249,7 +230,6 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
         )
     };
     assert!(columns().contains(&"urgency".to_string()));
-
     exec(
         &rt,
         "ALTER TABLE table_matrix RENAME COLUMN urgency TO rank",
@@ -257,21 +237,14 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
     let renamed = columns();
     assert!(renamed.contains(&"rank".to_string()));
     assert!(!renamed.contains(&"urgency".to_string()));
-
     exec(&rt, "ALTER TABLE table_matrix DROP COLUMN rank");
     assert!(!columns().contains(&"rank".to_string()));
-
     exec(&rt, "DROP INDEX idx_table_matrix_status ON table_matrix");
     let indexes_after_drop = text_values(&rt, "SHOW INDEXES ON table_matrix", "name");
-    assert!(
-        !indexes_after_drop.contains(&"idx_table_matrix_status".to_string()),
-        "DROP INDEX should remove the named index, got {indexes_after_drop:?}"
-    );
-
+    assert!(!indexes_after_drop.contains(&"idx_table_matrix_status".to_string()));
     exec(&rt, "TRUNCATE TABLE table_matrix");
     let ids_after_truncate = selected_ids(&rt, "SELECT id FROM table_matrix ORDER BY id");
     assert_eq!(ids_after_truncate, Vec::<i64>::new());
-
     exec(&rt, "DROP TABLE table_matrix");
     assert_eq!(
         row_count(
@@ -285,7 +258,6 @@ fn table_command_matrix_executes_ddl_dml_index_alter_truncate_and_drop() {
 #[test]
 fn graph_command_matrix_executes_core_runtime_surface() {
     let rt = runtime();
-
     exec(&rt, "CREATE GRAPH graph_matrix");
     assert_eq!(
         row_count(
@@ -314,7 +286,6 @@ fn graph_command_matrix_executes_core_runtime_surface() {
         &rt,
         "INSERT INTO graph_matrix EDGE (label, from_rid, to_rid, weight) VALUES ('CONNECTS', 'beta', 'gamma', 1.0)",
     );
-
     let matched = text_values(
         &rt,
         "MATCH (a)-[r:CONNECTS]->(b) \
@@ -323,38 +294,27 @@ fn graph_command_matrix_executes_core_runtime_surface() {
         "b.name",
     );
     assert_eq!(matched, vec!["Beta".to_string()]);
-
     assert_eq!(
         text_values(&rt, "GRAPH PROPERTIES 'alpha'", "label"),
         vec!["alpha".to_string()]
     );
-
     let neighborhood = text_values(
         &rt,
         "GRAPH NEIGHBORHOOD 'alpha' DEPTH 2 EDGES IN ('CONNECTS')",
         "label",
     );
-    assert!(
-        neighborhood.contains(&"gamma".to_string()),
-        "neighborhood should reach gamma through beta, got {neighborhood:?}"
-    );
-
+    assert!(neighborhood.contains(&"gamma".to_string()));
     let traversal = text_values(
         &rt,
         "GRAPH TRAVERSE FROM 'alpha' STRATEGY bfs DIRECTION outgoing MAX_DEPTH 2 EDGES IN ('CONNECTS')",
         "label",
     );
-    assert!(
-        traversal.contains(&"gamma".to_string()),
-        "traversal should reach gamma through beta, got {traversal:?}"
-    );
-
+    assert!(traversal.contains(&"gamma".to_string()));
     assert!(bool_value(
         &rt,
         "GRAPH SHORTEST_PATH FROM 'alpha' TO 'gamma' ALGORITHM dijkstra",
         "path_found",
     ));
-
     assert_eq!(
         row_count(&rt, "GRAPH CENTRALITY ALGORITHM degree LIMIT 3"),
         3
@@ -363,13 +323,11 @@ fn graph_command_matrix_executes_core_runtime_surface() {
     assert!(row_count(&rt, "GRAPH COMPONENTS MODE connected LIMIT 5") >= 1);
     assert!(row_count(&rt, "GRAPH CLUSTERING") >= 1);
     assert!(row_count(&rt, "GRAPH TOPOLOGICAL_SORT") >= 1);
-
     exec(
         &rt,
         "INSERT INTO graph_matrix EDGE (label, from_rid, to_rid, weight) VALUES ('CONNECTS', 'gamma', 'alpha', 1.0)",
     );
     assert!(row_count(&rt, "GRAPH CYCLES MAX_LENGTH 4") >= 1);
-
     exec(&rt, "DROP GRAPH graph_matrix");
     assert_eq!(
         row_count(
@@ -385,7 +343,6 @@ fn read_statement_context_observes_tenant_config_auth_and_policy_state() {
     clear_current_tenant();
     clear_current_auth_identity();
     let rt = runtime();
-
     exec(&rt, "CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT)");
     exec(
         &rt,
@@ -393,10 +350,8 @@ fn read_statement_context_observes_tenant_config_auth_and_policy_state() {
          (1, 'acme', 'a'), (2, 'acme', 'b'), (3, 'globex', 'g')",
     );
     exec(&rt, "ALTER TABLE docs ENABLE ROW LEVEL SECURITY");
-
     assert_eq!(row_count(&rt, "SELECT * FROM docs"), 0);
     assert_eq!(row_count(&rt, "WITHIN TENANT 'acme' SELECT * FROM docs"), 0);
-
     exec(
         &rt,
         "CREATE POLICY scoped_read ON docs FOR SELECT \
@@ -415,16 +370,12 @@ fn read_statement_context_observes_tenant_config_auth_and_policy_state() {
         ),
         2
     );
-
     set_current_auth_identity("reader".to_string(), Role::Read);
     let read = rt.execute_query("SELECT 1");
-    assert!(read.is_ok(), "Role::Read should execute SELECT: {read:?}");
+    assert!(read.is_ok());
     let write = rt.execute_query("INSERT INTO docs (id, tenant_id, body) VALUES (4, 'acme', 'x')");
     let err = write.expect_err("Role::Read must not execute INSERT");
-    assert!(
-        err.to_string().contains("permission denied") && err.to_string().contains("Write"),
-        "expected write privilege denial, got {err:?}"
-    );
+    assert!(err.to_string().contains("permission denied") && err.to_string().contains("Write"));
     clear_current_auth_identity();
 }
 
@@ -436,18 +387,17 @@ fn show_config_as_json_reconstructs_config_subtree() {
         "SET CONFIG runtime.result_cache.capacity_entries = 128",
     );
     exec(&rt, "SET CONFIG runtime.result_cache.enabled = true");
-
     let result = rt.exec("SHOW CONFIG runtime.result_cache AS JSON");
     assert_eq!(result.result.columns, vec!["key", "value"]);
-    let record = result.result.records.first().expect("config json row");
+    let record = result.result.records.first().expect("");
     assert!(matches!(
         record.get("key"),
         Some(Value::Text(key)) if key.as_ref() == "runtime.result_cache"
     ));
     let Some(Value::Json(bytes)) = record.get("value") else {
-        panic!("expected JSON value, got {record:?}");
+        panic!("{record:?}");
     };
-    let json: reddb::json::Value = reddb::json::from_slice(bytes).expect("valid config json");
+    let json: reddb::json::Value = reddb::json::from_slice(bytes).expect("");
     assert_eq!(json["capacity_entries"].as_u64(), Some(128));
     assert_eq!(json["enabled"].as_bool(), Some(true));
 }
@@ -457,7 +407,6 @@ fn blob_result_cache_rehydrates_after_restart_with_tenant_and_auth_isolation() {
     clear_current_tenant();
     clear_current_auth_identity();
     let path = temp_db_path("result-cache-warm-restart");
-
     {
         let rt = persistent_runtime(&path);
         let before = rt.result_blob_cache().stats().insertions();
@@ -471,12 +420,10 @@ fn blob_result_cache_rehydrates_after_restart_with_tenant_and_auth_isolation() {
         clear_current_tenant();
         clear_current_auth_identity();
         assert_eq!(rt.result_blob_cache().stats().insertions(), before + 3);
-        rt.checkpoint().expect("checkpoint before restart");
+        rt.checkpoint().expect("");
     }
-
     {
         let rt = persistent_runtime(&path);
-
         set_current_auth_identity("alice".to_string(), Role::Read);
         set_current_tenant("acme".to_string());
         assert_eq!(selected_text(&rt, "SELECT CURRENT_TENANT()"), "acme");
@@ -487,20 +434,10 @@ fn blob_result_cache_rehydrates_after_restart_with_tenant_and_auth_isolation() {
         assert_eq!(selected_text(&rt, "SELECT CURRENT_USER()"), "bob");
         set_current_auth_identity("alice".to_string(), Role::Read);
         assert_eq!(selected_text(&rt, "SELECT CURRENT_USER()"), "alice");
-
         let stats = rt.stats().result_blob_cache;
-        assert_eq!(
-            stats.hits(),
-            3,
-            "alice/acme, alice/globex, and alice's user scalar should be served from durable L2"
-        );
-        assert_eq!(
-            stats.misses(),
-            1,
-            "bob must not reuse alice's result-cache entry"
-        );
+        assert_eq!(stats.hits(), 3);
+        assert_eq!(stats.misses(), 1);
     }
-
     clear_current_tenant();
     clear_current_auth_identity();
 }
@@ -510,7 +447,6 @@ fn blob_result_cache_write_after_restart_invalidates_unrehydrated_l2_entries() {
     clear_current_tenant();
     clear_current_auth_identity();
     let path = temp_db_path("result-cache-restart-invalidation");
-
     {
         let rt = persistent_runtime(&path);
         exec(&rt, "CREATE TABLE items (id INT)");
@@ -527,22 +463,16 @@ fn blob_result_cache_write_after_restart_invalidates_unrehydrated_l2_entries() {
             1,
             "the table result should reach durable L2 before restart",
         );
-        rt.checkpoint().expect("checkpoint before restart");
+        rt.checkpoint().expect("");
     }
-
     {
         let rt = persistent_runtime(&path);
         exec(&rt, "INSERT INTO items (id) VALUES (2)");
         assert_eq!(
             selected_ids(&rt, "SELECT id FROM items ORDER BY id"),
-            vec![1, 2],
-            "a table write after restart must not leave stale result-cache L2 visible"
+            vec![1, 2]
         );
-        assert_eq!(
-            rt.stats().result_blob_cache.hits(),
-            0,
-            "the stale pre-restart result should have been invalidated before rehydrate"
-        );
+        assert_eq!(rt.stats().result_blob_cache.hits(), 0);
     }
 }
 
@@ -568,7 +498,7 @@ fn blob_result_cache_recovers_table_result_after_restart() {
             1,
             "the table result should reach durable L2 before restart",
         );
-        rt.checkpoint().expect("checkpoint result cache");
+        rt.checkpoint().expect("");
         fields
     };
     {
@@ -581,7 +511,7 @@ fn blob_result_cache_recovers_table_result_after_restart() {
             .collect::<std::collections::BTreeMap<_, _>>();
         assert_eq!(fields, expected);
         let after = rt.result_cache_metrics();
-        assert_eq!(after.0 - before.0, 1, "the result must rehydrate from L2");
+        assert_eq!(after.0 - before.0, 1);
         assert_eq!(after.1 - before.1, 0);
     }
 }
@@ -606,14 +536,14 @@ fn blob_result_cache_recovers_join_result_after_restart() {
         let before = rt.result_cache_metrics();
         assert_eq!(selected_ids(&rt, query), vec![1]);
         assert_eq!(rt.result_cache_metrics().0 - before.0, 1);
-        rt.checkpoint().expect("checkpoint join result");
+        rt.checkpoint().expect("");
     }
     {
         let rt = persistent_runtime(&path);
         let before = rt.result_cache_metrics();
         assert_eq!(selected_ids(&rt, query), vec![1]);
         let after = rt.result_cache_metrics();
-        assert_eq!(after.0 - before.0, 1, "the join result must rehydrate");
+        assert_eq!(after.0 - before.0, 1);
     }
 }
 
@@ -628,27 +558,18 @@ fn blob_cache_recovers_new_entry_after_namespace_flush() {
             BlobCachePut::new(b"new value".to_vec())
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never))
         };
-        cache.put("ns", "old", put()).expect("old entry");
-        cache.put("ns", "key", put()).expect("initial entry");
+        cache.put("ns", "old", put()).expect("");
+        cache.put("ns", "key", put()).expect("");
         assert!(cache.invalidate_namespace("ns"));
-        cache.put("ns", "key", put()).expect("replacement entry");
-        assert_eq!(
-            cache
-                .get("ns", "key")
-                .expect("entry before restart")
-                .value(),
-            b"new value"
-        );
+        cache.put("ns", "key", put()).expect("");
+        assert_eq!(cache.get("ns", "key").expect("").value(), b"new value");
         assert!(cache.get("ns", "old").is_none());
-        rt.checkpoint().expect("checkpoint blob cache");
+        rt.checkpoint().expect("");
     }
     {
         let rt = persistent_runtime(&path);
         assert_eq!(
-            rt.result_blob_cache()
-                .get("ns", "key")
-                .expect("entry after restart")
-                .value(),
+            rt.result_blob_cache().get("ns", "key").expect("").value(),
             b"new value"
         );
         assert!(rt.result_blob_cache().get("ns", "old").is_none());
@@ -659,29 +580,21 @@ fn blob_cache_recovers_new_entry_after_namespace_flush() {
 fn blob_cache_standalone_l2_recovers_after_namespace_flush() {
     use reddb::storage::cache::{BlobCache, BlobCacheConfig, BlobCachePut};
     let path = temp_db_path("blob-cache-standalone-flush");
-    let open = || {
-        BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(path.path()))
-            .expect("standalone blob cache")
-    };
+    let open =
+        || BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(path.path())).expect("");
     {
         let cache = open();
         cache
             .put("ns", "old", BlobCachePut::new(b"old".to_vec()))
-            .expect("old entry");
+            .expect("");
         assert!(cache.invalidate_namespace("ns"));
         cache
             .put("ns", "new", BlobCachePut::new(b"new".to_vec()))
-            .expect("new entry");
+            .expect("");
     }
     let cache = open();
     assert!(cache.get("ns", "old").is_none());
-    assert_eq!(
-        cache
-            .get("ns", "new")
-            .expect("new entry after restart")
-            .value(),
-        b"new"
-    );
+    assert_eq!(cache.get("ns", "new").expect("").value(), b"new");
 }
 
 #[test]
@@ -694,7 +607,7 @@ fn range_cache_survives_disjoint_updates_and_reloads_on_row_entry() {
 }
 
 fn check_range_cache(primary: bool, with_parameters: bool) {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let mut options = RedDBOptions::persistent(directory.path().join("range-cache.rdb"))
         .with_durability_mode(reddb::api::DurabilityMode::WalDurableGrouped)
         .with_auto_checkpoint(0)
@@ -704,7 +617,7 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
     } else {
         options.with_bounded_disk_residency(true)
     };
-    let runtime = RedDBRuntime::with_options(options).expect("file-backed runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     let update = |column: &str, value: i64, id: i64| {
         let changed = if with_parameters {
             runtime.execute_query_with_params(
@@ -716,7 +629,7 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
                 "UPDATE range_orders SET {column} = {value} WHERE id = {id}"
             ))
         };
-        assert_eq!(changed.expect("update").affected_rows, 1);
+        assert_eq!(changed.expect("").affected_rows, 1);
     };
     for sql in [
         "CREATE TABLE range_orders (id INTEGER PRIMARY KEY, store_id INTEGER, amount INTEGER)",
@@ -725,7 +638,7 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
     ] {
         runtime.execute_query(sql).expect(sql);
     }
-    runtime.checkpoint().expect("checkpoint setup");
+    runtime.checkpoint().expect("");
     let low = "SELECT id, amount FROM range_orders WHERE store_id < 15 ORDER BY id";
     let empty = "SELECT id FROM range_orders WHERE store_id > 25";
     let read = |sql| runtime.exec(sql);
@@ -742,10 +655,7 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
         update("amount", 250 + round, 2);
         hits_of_both() == 2 && warm
     });
-    assert!(
-        primary || kept,
-        "an update outside of both ranges, parameters: {with_parameters}"
-    );
+    assert!(primary || kept);
     update("amount", 150, 1);
     assert_eq!(
         read(low).result.records[0].get("amount"),
@@ -757,7 +667,6 @@ fn check_range_cache(primary: bool, with_parameters: bool) {
         read(empty).result.records[0].get("id"),
         Some(&reddb_types::Value::Integer(1))
     );
-
     runtime.exec("INSERT INTO range_orders (id, store_id, amount) VALUES (3, 3, 300)");
     assert_eq!(
         read(low).result.records[0].get("id"),
@@ -787,11 +696,7 @@ fn blob_result_cache_keeps_unrelated_entries_after_table_write() {
     let blob_hits = rt.result_blob_cache().stats().hits();
     assert_eq!(selected_ids(&rt, query), vec![1]);
     let after = rt.result_cache_metrics();
-    assert_eq!(
-        after.0 - before.0,
-        1,
-        "unrelated writes should preserve the result"
-    );
+    assert_eq!(after.0 - before.0, 1);
     assert_eq!(after.1 - before.1, 0);
     assert_eq!(rt.result_blob_cache().stats().hits() - blob_hits, 1);
     exec(&rt, "INSERT INTO items (id) VALUES (2)");
@@ -812,33 +717,22 @@ fn blob_result_cache_defers_l2_for_frequently_written_tables() {
         assert_eq!(selected_ids(&rt, query), vec![1, 2]);
         assert_eq!(
             rt.result_blob_cache().stats().insertions(),
-            stats.insertions(),
-            "a result immediately following invalidation should stay in memory"
+            stats.insertions()
         );
         exec(&rt, "INSERT INTO items (id) VALUES (3)");
         assert_eq!(
             rt.result_blob_cache().stats().namespace_flushes(),
-            stats.namespace_flushes(),
-            "an in-memory-only entry should not trigger another L2 flush"
+            stats.namespace_flushes()
         );
         assert_eq!(selected_ids(&rt, query), vec![1, 2, 3]);
-        rt.checkpoint()
-            .expect("checkpoint while result is volatile");
+        rt.checkpoint().expect("");
     }
     {
         let rt = persistent_runtime(&path);
         let before = rt.result_cache_metrics();
-        assert_eq!(
-            selected_ids(&rt, query),
-            vec![1, 2, 3],
-            "restart must recompute instead of returning an older L2 result"
-        );
+        assert_eq!(selected_ids(&rt, query), vec![1, 2, 3]);
         let after = rt.result_cache_metrics();
-        assert_eq!(
-            after.1 - before.1,
-            1,
-            "volatile result must not survive restart"
-        );
+        assert_eq!(after.1 - before.1, 1);
     }
 }
 
@@ -862,17 +756,13 @@ fn blob_result_cache_promotes_volatile_result_after_writes_stop() {
             "the background worker should publish the result after the quiet period",
         );
         assert_eq!(selected_ids(&rt, query), vec![1, 2]);
-        rt.checkpoint().expect("checkpoint promoted result");
+        rt.checkpoint().expect("");
     }
     {
         let rt = persistent_runtime(&path);
         let before = rt.result_cache_metrics();
         assert_eq!(selected_ids(&rt, query), vec![1, 2]);
-        assert_eq!(
-            rt.result_cache_metrics().0 - before.0,
-            1,
-            "promoted result should rehydrate after restart"
-        );
+        assert_eq!(rt.result_cache_metrics().0 - before.0, 1);
     }
 }
 
@@ -899,11 +789,7 @@ fn blob_result_cache_promotion_preserves_remaining_ttl() {
     std::thread::sleep(remaining);
     let before = rt.result_cache_metrics();
     assert_eq!(selected_ids(&rt, query), vec![1, 2]);
-    assert_eq!(
-        rt.result_cache_metrics().1 - before.1,
-        1,
-        "promotion must not reset the TTL of the cached result"
-    );
+    assert_eq!(rt.result_cache_metrics().1 - before.1, 1);
 }
 
 #[test]
@@ -928,19 +814,15 @@ fn blob_result_cache_invalidates_entries_evicted_from_tracking() {
 fn collection_contract_enforces_insert_and_mutation_paths_through_application_api() {
     let rt = runtime();
     let q = &rt;
-
     q.exec("CREATE TABLE audit_log (id INT, body TEXT) APPEND ONLY");
     let inserted = q.exec("INSERT INTO audit_log (id, body) VALUES (1, 'created')");
     assert_eq!(inserted.affected_rows, 1);
-
     let update = q.execute_query("UPDATE audit_log SET body = 'mutated' WHERE id = 1");
     let update_err = update.expect_err("APPEND ONLY should reject UPDATE");
     assert!(update_err.to_string().contains("APPEND ONLY"));
-
     let delete = q.execute_query("DELETE FROM audit_log WHERE id = 1");
     let delete_err = delete.expect_err("APPEND ONLY should reject DELETE");
     assert!(delete_err.to_string().contains("APPEND ONLY"));
-
     let surviving = q.exec("SELECT id FROM audit_log");
     assert_eq!(surviving.result.records.len(), 1);
 }

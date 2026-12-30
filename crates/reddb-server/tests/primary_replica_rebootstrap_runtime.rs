@@ -16,27 +16,23 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
     let source_path = primary_replica_file::temp_data_path("replica_rebootstrap_source");
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
-
     {
         let old_runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("old runtime");
+            RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         old_runtime.exec("INSERT INTO old_items (id, name) VALUES (1, 'old')");
-        old_runtime.flush().expect("flush old runtime");
+        old_runtime.flush().expect("");
     }
-
     let (checkpoint_lsn, post_checkpoint_records) = {
         let source_runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&source_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("source");
+        .expect("");
         source_runtime.exec("INSERT INTO new_items (id, name) VALUES (7, 'new')");
         let manifest = source_runtime
             .create_primary_replica_basebackup(64)
-            .expect("create source basebackup")
-            .expect("source basebackup manifest");
-        let plan = source_runtime
-            .primary_replica_file_plan()
-            .expect("source primary-replica plan");
+            .expect("")
+            .expect("");
+        let plan = source_runtime.primary_replica_file_plan().expect("");
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
         let checkpoint_lsn = source_runtime
             .materialize_primary_replica_basebackup_snapshot(
@@ -44,7 +40,7 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
                 plan.basebackup_dir(),
                 &pending_path,
             )
-            .expect("materialize pending rebootstrap");
+            .expect("");
         reddb_file::write_rebootstrap_ready_marker(
             &data_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -53,40 +49,26 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
                 timeline: manifest.timeline,
             },
         )
-        .expect("write ready marker");
+        .expect("");
         source_runtime.exec("INSERT INTO new_items (id, name) VALUES (8, 'after')");
-        source_runtime.flush().expect("flush source runtime");
+        source_runtime.flush().expect("");
         let post_checkpoint_records =
             reddb_server::replication::primary::LogicalWalSpool::open(&source_path)
-                .expect("open source logical wal spool")
+                .expect("")
                 .read_since(checkpoint_lsn, 10)
-                .expect("read post-checkpoint logical wal");
-        assert!(
-            !post_checkpoint_records.is_empty(),
-            "source primary must retain WAL records after checkpoint_lsn={checkpoint_lsn}"
-        );
+                .expect("");
+        assert!(!post_checkpoint_records.is_empty());
         (checkpoint_lsn, post_checkpoint_records)
     };
-
-    let promoted =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("promoted runtime");
+    let promoted = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = promoted.exec("SELECT id, name FROM new_items WHERE id = 7");
     assert_eq!(result.result.len(), 1);
     assert!(promoted
         .execute_query("SELECT id, name FROM old_items WHERE id = 1")
         .is_err());
-    assert!(
-        reddb_file::layout::rebootstrap_previous_path(&data_path).exists(),
-        "old active database should be retained as previous"
-    );
-    assert!(
-        !reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists(),
-        "ready marker should be consumed after promotion"
-    );
-    assert!(
-        !reddb_file::layout::rebootstrap_pending_path(&data_path).exists(),
-        "pending database should be promoted into active path"
-    );
+    assert!(reddb_file::layout::rebootstrap_previous_path(&data_path).exists());
+    assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists());
+    assert!(!reddb_file::layout::rebootstrap_pending_path(&data_path).exists());
     let config = promoted.exec("SHOW CONFIG replication.last_applied_lsn");
     let config_value = config
         .result
@@ -94,24 +76,18 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
         .first()
         .and_then(|record| record.get("value"))
         .map(|value| format!("{value:?}"))
-        .expect("last_applied_lsn config value");
-    assert!(
-        config_value.contains(&checkpoint_lsn.to_string()),
-        "promoted replica must resume WAL from checkpoint_lsn={checkpoint_lsn}, got {config_value}"
-    );
+        .expect("");
+    assert!(config_value.contains(&checkpoint_lsn.to_string()));
     let applier = LogicalChangeApplier::new(checkpoint_lsn);
     let promoted_db = promoted.db();
     let before_replay = promoted.current_snapshot();
     let mut last_applied = checkpoint_lsn;
     for (lsn, data) in post_checkpoint_records {
-        let record = ChangeRecord::decode(&data).expect("decode post-checkpoint logical WAL");
-        assert!(
-            record.lsn > checkpoint_lsn,
-            "post-checkpoint WAL record must advance beyond checkpoint"
-        );
+        let record = ChangeRecord::decode(&data).expect("");
+        assert!(record.lsn > checkpoint_lsn);
         let outcome = applier
             .apply(promoted_db.as_ref(), &record, ApplyMode::Replica)
-            .expect("apply post-checkpoint WAL after rebootstrap promotion");
+            .expect("");
         if matches!(
             outcome,
             reddb_server::replication::logical::ApplyOutcome::Applied
@@ -119,23 +95,15 @@ fn runtime_promotes_ready_rebootstrap_pending_file_on_restart() {
             last_applied = lsn;
         }
     }
-    assert_eq!(
-        applier.last_applied_lsn(),
-        last_applied,
-        "logical applier should advance from checkpoint through post-checkpoint WAL"
-    );
+    assert_eq!(applier.last_applied_lsn(), last_applied);
     let post_result = promoted.exec("SELECT id, name FROM new_items WHERE id = 8");
-    assert_eq!(
-        post_result.result.len(),
-        1,
-        "post-checkpoint WAL row should be visible after replay"
-    );
+    assert_eq!(post_result.result.len(), 1);
     let replayed = promoted_db
         .store()
         .get_collection("new_items")
-        .expect("replicated collection")
+        .expect("")
         .query_all(|entity| entity.xmin > before_replay.xid);
-    assert!(!replayed.is_empty(), "fixture must replay a future xid");
+    assert!(!replayed.is_empty());
     let after_replay = promoted.current_snapshot();
     for entity in replayed {
         assert!(!before_replay.sees(entity.xmin, entity.xmax));
@@ -154,35 +122,31 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
         primary_replica_file::temp_data_path("replica_rebootstrap_marker_after_rename_source");
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
-
     {
         let old_runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("old runtime");
+            RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         old_runtime.exec("INSERT INTO old_items (id, name) VALUES (1, 'old')");
-        old_runtime.flush().expect("flush old runtime");
+        old_runtime.flush().expect("");
     }
-
     let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
     let checkpoint_lsn = {
         let source_runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&source_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("source runtime");
+        .expect("");
         source_runtime.exec("INSERT INTO promoted_items (id, name) VALUES (7, 'promoted')");
         let manifest = source_runtime
             .create_primary_replica_basebackup(64)
-            .expect("create source basebackup")
-            .expect("source basebackup manifest");
-        let plan = source_runtime
-            .primary_replica_file_plan()
-            .expect("source primary-replica plan");
+            .expect("")
+            .expect("");
+        let plan = source_runtime.primary_replica_file_plan().expect("");
         let checkpoint_lsn = source_runtime
             .materialize_primary_replica_basebackup_snapshot(
                 &manifest,
                 plan.basebackup_dir(),
                 &pending_path,
             )
-            .expect("materialize pending rebootstrap");
+            .expect("");
         reddb_file::write_rebootstrap_ready_marker(
             &data_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -191,38 +155,22 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
                 timeline: manifest.timeline,
             },
         )
-        .expect("write ready marker");
+        .expect("");
         checkpoint_lsn
     };
-
     let previous_path = reddb_file::layout::rebootstrap_previous_path(&data_path);
     let _ = fs::remove_file(&previous_path);
-    fs::rename(&data_path, &previous_path).expect("simulate old data renamed to previous");
-    fs::rename(&pending_path, &data_path).expect("simulate pending promoted to active");
-    assert!(
-        reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists(),
-        "crash simulation leaves ready marker behind"
-    );
-
-    let reopened =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen runtime");
+    fs::rename(&data_path, &previous_path).expect("");
+    fs::rename(&pending_path, &data_path).expect("");
+    assert!(reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists());
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = reopened.exec("SELECT id, name FROM promoted_items WHERE id = 7");
     assert_eq!(result.result.len(), 1);
     let config_value =
         primary_replica_file::show_config_value(&reopened, "replication.last_applied_lsn");
-    assert!(
-        config_value.contains(&checkpoint_lsn.to_string()),
-        "active database must prove it is the checkpointed rebootstrap snapshot, got {config_value}"
-    );
-    assert!(
-        !reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists(),
-        "leftover ready marker should be consumed only after active snapshot matches checkpoint"
-    );
-    assert!(
-        previous_path.exists(),
-        "previous database should remain for operator recovery"
-    );
-
+    assert!(config_value.contains(&checkpoint_lsn.to_string()));
+    assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists());
+    assert!(previous_path.exists());
     let _ = fs::remove_file(previous_path);
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
@@ -232,16 +180,14 @@ fn runtime_consumes_leftover_rebootstrap_marker_after_completed_rename_crash() {
 fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() {
     let data_path = primary_replica_file::temp_data_path("replica_rebootstrap_missing_pending");
     primary_replica_file::cleanup(&data_path);
-
     {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
-        runtime.flush().expect("flush runtime");
+        runtime.flush().expect("");
     }
-
     let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
     let _ = fs::remove_file(&pending_path);
     reddb_file::write_rebootstrap_ready_marker(
@@ -252,39 +198,27 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
             timeline: reddb_file::TimelineId::initial(),
         },
     )
-    .expect("write ready marker");
-
+    .expect("");
     let err = match RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
     ) {
-        Ok(_) => panic!("missing pending rebootstrap must fail closed"),
+        Ok(_) => panic!(),
         Err(err) => err,
     };
     let message = err.to_string();
-    assert!(
-        message.contains("pending database is missing"),
-        "error should identify missing pending rebootstrap, got {message}"
-    );
-    assert!(data_path.exists(), "active database must remain in place");
-    assert!(
-        reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists(),
-        "failed closed path must preserve ready marker for operator recovery"
-    );
-    assert!(
-        !reddb_file::layout::rebootstrap_previous_path(&data_path).exists(),
-        "active database must not be renamed when pending file is missing"
-    );
-
+    assert!(message.contains("pending database is missing"));
+    assert!(data_path.exists());
+    assert!(reddb_file::layout::rebootstrap_ready_marker_path(&data_path).exists());
+    assert!(!reddb_file::layout::rebootstrap_previous_path(&data_path).exists());
     let _ = fs::remove_file(reddb_file::layout::rebootstrap_ready_marker_path(
         &data_path,
     ));
     let reopened = RedDBRuntime::with_options(
         RedDBOptions::persistent(&data_path).with_bounded_disk_residency(false),
     )
-    .expect("reopen active db");
+    .expect("");
     let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
-
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -292,31 +226,18 @@ fn runtime_fails_closed_on_ready_rebootstrap_marker_with_missing_pending_file() 
 fn runtime_ignores_incomplete_rebootstrap_staging_without_ready_marker() {
     let data_path = primary_replica_file::temp_data_path("replica_rebootstrap_incomplete_staging");
     primary_replica_file::cleanup(&data_path);
-
     {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
-        runtime.flush().expect("flush runtime");
+        runtime.flush().expect("");
     }
-
     let staging_root = reddb_file::layout::rebootstrap_staging_root(&data_path);
-    fs::create_dir_all(&staging_root).expect("create staging root");
-    fs::write(staging_root.join("partial.chunk"), b"incomplete").expect("write partial chunk");
-
-    let reopened =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen runtime");
+    fs::create_dir_all(&staging_root).expect("");
+    fs::write(staging_root.join("partial.chunk"), b"incomplete").expect("");
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
-    assert_eq!(
-        result.result.len(),
-        1,
-        "incomplete basebackup staging without a ready marker must not replace active data"
-    );
-    assert!(
-        !reddb_file::layout::rebootstrap_previous_path(&data_path).exists(),
-        "active database should not be renamed when ready marker is absent"
-    );
-
+    assert_eq!(result.result.len(), 1);
+    assert!(!reddb_file::layout::rebootstrap_previous_path(&data_path).exists());
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -324,16 +245,13 @@ fn runtime_ignores_incomplete_rebootstrap_staging_without_ready_marker() {
 fn runtime_fails_closed_on_corrupt_ready_rebootstrap_pending_file() {
     let data_path = primary_replica_file::temp_data_path("replica_rebootstrap_corrupt_pending");
     primary_replica_file::cleanup(&data_path);
-
     {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
-        runtime.flush().expect("flush runtime");
+        runtime.flush().expect("");
     }
-
     let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
-    fs::write(&pending_path, b"not an embedded rdb").expect("write corrupt pending rdb");
+    fs::write(&pending_path, b"not an embedded rdb").expect("");
     reddb_file::write_rebootstrap_ready_marker(
         &data_path,
         &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -342,39 +260,22 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_pending_file() {
             timeline: reddb_file::TimelineId::initial(),
         },
     )
-    .expect("write ready marker");
-
+    .expect("");
     let err = match RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)) {
-        Ok(_) => panic!("corrupt pending rebootstrap must fail closed"),
+        Ok(_) => panic!(),
         Err(err) => err,
     };
     let message = err.to_string();
-    assert!(
-        message.contains("pending replica rebootstrap"),
-        "error should identify pending rebootstrap validation/open failure, got {message}"
-    );
-    assert!(
-        data_path.exists(),
-        "active database must remain in place after corrupt pending rebootstrap"
-    );
-    assert!(
-        !reddb_file::layout::rebootstrap_previous_path(&data_path).exists(),
-        "active database must not be renamed before pending validation succeeds"
-    );
-
+    assert!(message.contains("pending replica rebootstrap"));
+    assert!(data_path.exists());
+    assert!(!reddb_file::layout::rebootstrap_previous_path(&data_path).exists());
     let _ = fs::remove_file(reddb_file::layout::rebootstrap_ready_marker_path(
         &data_path,
     ));
     let _ = fs::remove_file(&pending_path);
-    let reopened =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen active db");
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
-    assert_eq!(
-        result.result.len(),
-        1,
-        "failed rebootstrap must not corrupt active database"
-    );
-
+    assert_eq!(result.result.len(), 1);
     primary_replica_file::cleanup(&data_path);
 }
 
@@ -385,73 +286,52 @@ fn runtime_fails_closed_on_corrupt_ready_rebootstrap_marker() {
         primary_replica_file::temp_data_path("replica_rebootstrap_corrupt_marker_source");
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
-
     {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
         runtime.exec("INSERT INTO stable_items (id, name) VALUES (1, 'stable')");
-        runtime.flush().expect("flush runtime");
+        runtime.flush().expect("");
     }
-
     let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
     {
         let source_runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&source_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("source runtime");
+        .expect("");
         source_runtime.exec("INSERT INTO fresh_items (id, name) VALUES (7, 'fresh')");
         let manifest = source_runtime
             .create_primary_replica_basebackup(64)
-            .expect("create source basebackup")
-            .expect("source basebackup manifest");
-        let plan = source_runtime
-            .primary_replica_file_plan()
-            .expect("source primary-replica plan");
+            .expect("")
+            .expect("");
+        let plan = source_runtime.primary_replica_file_plan().expect("");
         source_runtime
             .materialize_primary_replica_basebackup_snapshot(
                 &manifest,
                 plan.basebackup_dir(),
                 &pending_path,
             )
-            .expect("materialize valid pending rebootstrap");
+            .expect("");
     }
     fs::write(
         reddb_file::layout::rebootstrap_ready_marker_path(&data_path),
         b"not json",
     )
-    .expect("write corrupt ready marker");
-
+    .expect("");
     let err = match RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)) {
-        Ok(_) => panic!("corrupt rebootstrap marker must fail closed"),
+        Ok(_) => panic!(),
         Err(err) => err,
     };
     let message = err.to_string();
-    assert!(
-        message.contains("pending replica rebootstrap marker"),
-        "error should identify ready marker corruption, got {message}"
-    );
-    assert!(
-        data_path.exists(),
-        "active database must remain in place after corrupt ready marker"
-    );
-    assert!(
-        pending_path.exists(),
-        "pending database must not be promoted when marker is corrupt"
-    );
-    assert!(
-        !reddb_file::layout::rebootstrap_previous_path(&data_path).exists(),
-        "active database must not be renamed before marker validation succeeds"
-    );
-
+    assert!(message.contains("pending replica rebootstrap marker"));
+    assert!(data_path.exists());
+    assert!(pending_path.exists());
+    assert!(!reddb_file::layout::rebootstrap_previous_path(&data_path).exists());
     let _ = fs::remove_file(reddb_file::layout::rebootstrap_ready_marker_path(
         &data_path,
     ));
     let _ = fs::remove_file(&pending_path);
-    let reopened =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("reopen active db");
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     let result = reopened.exec("SELECT id, name FROM stable_items WHERE id = 1");
     assert_eq!(result.result.len(), 1);
-
     primary_replica_file::cleanup(&data_path);
     primary_replica_file::cleanup(&source_path);
 }
@@ -463,7 +343,7 @@ fn a_start_after_a_failed_switch_uses_the_previous_database() {
             .with_storage_profile(
                 reddb_server::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
+            .expect("");
         options.wal_lanes = Some(4);
         options
     };
@@ -472,10 +352,10 @@ fn a_start_after_a_failed_switch_uses_the_previous_database() {
     let kinds: [(&str, &dyn Fn(&std::path::Path) -> RedDBOptions); 2] =
         [("paged", &paged_with_four_logs), ("single", &single_file)];
     for (name, options) in kinds {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let data_path = folder.path().join("data.rdb");
         {
-            let old = RedDBRuntime::with_options(options(&data_path)).expect("old database");
+            let old = RedDBRuntime::with_options(options(&data_path)).expect("");
             old.exec("CREATE TABLE items (id INT PRIMARY KEY)");
             for id in 1..=40 {
                 old.exec(&format!("INSERT INTO items (id) VALUES ({id})"));
@@ -483,7 +363,7 @@ fn a_start_after_a_failed_switch_uses_the_previous_database() {
         }
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
         reddb_file::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"RDST broken")
-            .expect("broken copy");
+            .expect("");
         reddb_file::write_rebootstrap_ready_marker(
             &data_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -492,19 +372,15 @@ fn a_start_after_a_failed_switch_uses_the_previous_database() {
                 timeline: reddb_file::TimelineId(2),
             },
         )
-        .expect("ready marker");
-        reddb_file::promote_rebootstrap_pending_database(&data_path).expect("switch the files");
-        assert!(
-            RedDBRuntime::with_options(options(&data_path)).is_err(),
-            "{name}: the copy is broken"
-        );
-        reddb_file::undo_rebootstrap_promotion(&data_path).expect("put the files back");
-
+        .expect("");
+        reddb_file::promote_rebootstrap_pending_database(&data_path).expect("");
+        assert!(RedDBRuntime::with_options(options(&data_path)).is_err());
+        reddb_file::undo_rebootstrap_promotion(&data_path).expect("");
         let started = RedDBRuntime::with_options(options(&data_path))
-            .unwrap_or_else(|error| panic!("{name}: start: {error}"));
+            .unwrap_or_else(|error| panic!("{name} {error}"));
         let rows = started
             .execute_query("SELECT id FROM items")
-            .unwrap_or_else(|error| panic!("{name}: read: {error}"));
-        assert_eq!(rows.result.records.len(), 40, "{name}");
+            .unwrap_or_else(|error| panic!("{name} {error}"));
+        assert_eq!(rows.result.records.len(), 40);
     }
 }

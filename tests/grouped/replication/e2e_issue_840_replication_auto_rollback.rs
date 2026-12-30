@@ -33,7 +33,6 @@ impl DeposedPrimary {
             role: None,
         }
     }
-
     fn frontier(&self) -> u64 {
         self.timeline.last().copied().unwrap_or(0)
     }
@@ -48,7 +47,6 @@ impl RollbackTransport for DeposedPrimary {
             .map(|(lsn, term)| TailRecord::new(*lsn, *term, lsn.to_le_bytes().to_vec()))
             .collect()
     }
-
     fn persist_rollback_file(&mut self, tail: &DivergentTail) -> Result<String, String> {
         std::fs::create_dir_all(&self.rollback_dir).map_err(|e| e.to_string())?;
         let path = self.rollback_dir.join(format!(
@@ -70,7 +68,6 @@ impl RollbackTransport for DeposedPrimary {
         std::fs::write(&path, body).map_err(|e| e.to_string())?;
         Ok(path.to_string_lossy().into_owned())
     }
-
     fn recover_to_lsn(&mut self, target_lsn: u64) -> Result<(), String> {
         let keep: Vec<usize> = self
             .timeline
@@ -83,7 +80,6 @@ impl RollbackTransport for DeposedPrimary {
         self.term_of = keep.iter().map(|i| self.term_of[*i]).collect();
         Ok(())
     }
-
     fn emit_rollback_event(&mut self, event: RollbackEvent) {
         OperatorEvent::DeposedPrimaryRollback {
             common_point_lsn: event.common_point_lsn,
@@ -96,7 +92,6 @@ impl RollbackTransport for DeposedPrimary {
         }
         .emit(&self.audit);
     }
-
     fn rejoin_as_replica(&mut self, primary_addr: &str, term: u64) {
         self.role = Some(NodeRole::Replica {
             primary_addr: primary_addr.to_string(),
@@ -113,8 +108,8 @@ fn make_audit() -> (support::TempDataDir, AuditLogger, PathBuf) {
 
 fn last_audit_line(path: &std::path::Path) -> reddb::json::Value {
     let body = std::fs::read_to_string(path).unwrap();
-    let line = body.lines().last().expect("at least one audit line");
-    reddb::json::from_str(line).expect("valid JSON")
+    let line = body.lines().last().expect("");
+    reddb::json::from_str(line).expect("")
 }
 
 #[test]
@@ -134,8 +129,7 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
         new_primary_addr: "http://node-b:55055".to_string(),
         new_term: 8,
     };
-
-    let outcome = RollbackCoordinator::run(&req, &mut node).expect("auto-rollback succeeds");
+    let outcome = RollbackCoordinator::run(&req, &mut node).expect("");
     assert_eq!(outcome.recovered_to_lsn, 200);
     assert_eq!(
         node.role,
@@ -144,33 +138,23 @@ fn deposed_primary_auto_rolls_back_divergent_tail_and_rejoins() {
             term: 8,
         }),
     );
-    assert_eq!(
-        node.timeline,
-        vec![180, 200],
-        "tail above 200 removed, history kept"
-    );
+    assert_eq!(node.timeline, vec![180, 200]);
     assert_eq!(node.frontier(), 200);
     assert_eq!(outcome.tail_lsns, 30);
-    let file = outcome.rollback_file.expect("rollback file written");
-    let saved = std::fs::read_to_string(&file).expect("rollback file readable");
+    let file = outcome.rollback_file.expect("");
+    let saved = std::fs::read_to_string(&file).expect("");
     assert!(saved.contains("lsn=210"));
     assert!(saved.contains("lsn=220"));
     assert!(saved.contains("lsn=230"));
-    assert!(
-        !saved.contains("lsn=200"),
-        "committed LSN must not be in the rollback file"
-    );
+    assert!(!saved.contains("lsn=200"));
     assert!(outcome.event_fired);
-    assert!(
-        node.audit.wait_idle(Duration::from_secs(2)),
-        "audit drain timed out"
-    );
+    assert!(node.audit.wait_idle(Duration::from_secs(2)));
     let ev = last_audit_line(&audit_path);
     assert_eq!(
         ev.get("action").and_then(|x| x.as_str()),
         Some("operator/deposed_primary_rollback"),
     );
-    let detail = ev.get("detail").expect("event detail");
+    let detail = ev.get("detail").expect("");
     assert_eq!(
         detail.get("common_point_lsn").and_then(|x| x.as_i64()),
         Some(200)
@@ -187,7 +171,6 @@ fn rollback_refuses_to_cross_the_commit_watermark() {
     let (_dir, audit, audit_path) = make_audit();
     let rollback_dir = audit_path.parent().unwrap().join("rollback");
     let mut node = DeposedPrimary::new(vec![(150, 7), (200, 7), (250, 7)], rollback_dir, audit);
-
     let req = RollbackRequest {
         local_frontier: 250,
         common_point: 150,
@@ -195,7 +178,6 @@ fn rollback_refuses_to_cross_the_commit_watermark() {
         new_primary_addr: "http://node-b:55055".to_string(),
         new_term: 8,
     };
-
     let err = RollbackCoordinator::run(&req, &mut node).expect_err("must refuse");
     assert!(matches!(err, RollbackError::WatermarkViolation { .. }));
     assert_eq!(node.timeline, vec![150, 200, 250]);
@@ -213,7 +195,6 @@ fn caught_up_ex_primary_rejoins_without_a_rollback() {
     let (_dir, audit, audit_path) = make_audit();
     let rollback_dir = audit_path.parent().unwrap().join("rollback");
     let mut node = DeposedPrimary::new(vec![(180, 7), (200, 7)], rollback_dir, audit);
-
     let req = RollbackRequest {
         local_frontier: 200,
         common_point: 200,
@@ -221,11 +202,10 @@ fn caught_up_ex_primary_rejoins_without_a_rollback() {
         new_primary_addr: "http://node-b:55055".to_string(),
         new_term: 8,
     };
-
-    let outcome = RollbackCoordinator::run(&req, &mut node).expect("clean rejoin");
+    let outcome = RollbackCoordinator::run(&req, &mut node).expect("");
     assert_eq!(outcome.tail_lsns, 0);
     assert!(!outcome.event_fired);
     assert!(outcome.rollback_file.is_none());
-    assert_eq!(node.timeline, vec![180, 200], "timeline untouched");
+    assert_eq!(node.timeline, vec![180, 200]);
     assert!(matches!(node.role, Some(NodeRole::Replica { .. })));
 }

@@ -29,14 +29,11 @@ fn red_queue_pending_exposes_ordering_key() {
         &rt,
         "QUEUE READ keyed GROUP workers CONSUMER worker1 COUNT 1",
     );
-
     let result = rt.exec("SELECT queue, key FROM red.queue_pending").result;
-
     assert_eq!(result.records.len(), 1);
     let row = &result.records[0];
     assert_eq!(row.get("queue"), Some(&Value::text("keyed")));
     assert_eq!(row.get("key"), Some(&Value::text("tenant-7")));
-
     cleanup_scope();
 }
 
@@ -60,12 +57,10 @@ fn red_queue_pending_lists_active_delivery_row() {
         &rt,
         "QUEUE READ tasks GROUP workers CONSUMER worker1 COUNT 1",
     );
-
     let result = rt.exec("SELECT * FROM red.queue_pending").result;
     let cols: Vec<&str> = result.columns.iter().map(String::as_str).collect();
     assert_eq!(cols, QUEUE_PENDING_COLUMNS);
-
-    assert_eq!(result.records.len(), 1, "one pending row after deliver");
+    assert_eq!(result.records.len(), 1);
     let row = &result.records[0];
     assert_eq!(row.get("queue"), Some(&Value::text("tasks")));
     assert_eq!(row.get("group"), Some(&Value::text("workers")));
@@ -78,13 +73,12 @@ fn red_queue_pending_lists_active_delivery_row() {
         Some(Value::Text(value)) => {
             assert!(!value.is_empty());
         }
-        other => panic!("expected delivery_id text, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     match row.get("lock_deadline") {
         Some(Value::TimestampMs(value)) => assert!(*value > 0),
-        other => panic!("expected lock_deadline TimestampMs, got {other:?}"),
+        other => panic!("{other:?}"),
     }
-
     cleanup_scope();
 }
 
@@ -95,10 +89,8 @@ fn red_queue_pending_is_empty_before_deliver() {
     exec(&rt, "CREATE QUEUE q WITH MAX_ATTEMPTS 3");
     exec(&rt, "QUEUE GROUP CREATE q g");
     exec(&rt, "QUEUE PUSH q 'msg'");
-
     let result = rt.exec("SELECT * FROM red.queue_pending").result;
     assert_eq!(result.records.len(), 0);
-
     cleanup_scope();
 }
 
@@ -116,7 +108,7 @@ fn red_queue_pending_tenant_filtering() {
     set_current_connection_id(53601);
     set_current_auth_identity("alice".to_string(), Role::Read);
     let err = rt.exec_err("SELECT * FROM red.queue_pending").to_string();
-    assert!(err.contains("active tenant"), "error was: {err}");
+    assert!(err.contains("active tenant"));
     set_current_tenant("acme".to_string());
     let result = rt.exec("SELECT * FROM red.queue_pending").result;
     assert_eq!(result.records.len(), 1);
@@ -137,13 +129,10 @@ fn red_queue_pending_is_read_only() {
         "DELETE FROM red.queue_pending WHERE queue = 'x'",
     ] {
         let err = match rt.execute_query(sql) {
-            Ok(_) => panic!("expected read-only error for {sql}"),
+            Ok(_) => panic!("{sql}"),
             Err(err) => err.to_string(),
         };
-        assert!(
-            err.contains("system schema is read-only"),
-            "{sql} returned unexpected error: {err}"
-        );
+        assert!(err.contains("system schema is read-only"));
     }
     cleanup_scope();
 }

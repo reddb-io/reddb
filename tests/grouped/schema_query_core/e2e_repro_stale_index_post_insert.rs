@@ -31,7 +31,6 @@ fn create_one_via_port(rt: &RedDBRuntime, id: u32, age: u32, city: &str) {
 fn post_create_index_inserts_via_port_visible_to_filtered_query() {
     let rt = RedDBRuntime::in_memory().unwrap();
     rt.exec("CREATE TABLE users (id INT, age INT, city TEXT)");
-
     for i in 0..50u32 {
         create_one_via_port(&rt, i, 20 + (i % 30), "NYC");
     }
@@ -48,32 +47,23 @@ fn post_create_index_inserts_via_port_visible_to_filtered_query() {
         }
     }
     let total = rt.exec("SELECT * FROM users");
-    assert_eq!(total.result.records.len(), 100, "total rows");
+    assert_eq!(total.result.records.len(), 100);
     let filtered = rt.exec("SELECT * FROM users WHERE city = 'NYC' AND age > 30");
-    assert_eq!(
-        filtered.result.records.len(),
-        expected as usize,
-        "filtered via port (with composite idx): got {}, expected {}",
-        filtered.result.records.len(),
-        expected,
-    );
+    assert_eq!(filtered.result.records.len(), expected as usize);
 }
 
 #[test]
 fn post_create_index_inserts_visible_to_filtered_query() {
     let rt = RedDBRuntime::in_memory().unwrap();
     rt.exec("CREATE TABLE users (id INT, age INT, city TEXT)");
-
     for i in 0..50u32 {
         rt.exec(&format!(
             "INSERT INTO users (id, age, city) VALUES ({i}, {}, 'NYC')",
             20 + (i % 30)
         ));
     }
-
     rt.exec("CREATE INDEX idx_city ON users (city) USING HASH");
     rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
-
     for i in 50..100u32 {
         rt.exec(&format!(
             "INSERT INTO users (id, age, city) VALUES ({i}, {}, 'NYC')",
@@ -88,27 +78,11 @@ fn post_create_index_inserts_visible_to_filtered_query() {
         }
     }
     let total = rt.exec("SELECT * FROM users");
-    assert_eq!(
-        total.result.records.len(),
-        100,
-        "all 100 rows must be present (got {})",
-        total.result.records.len()
-    );
+    assert_eq!(total.result.records.len(), 100);
     let city_only = rt.exec("SELECT * FROM users WHERE city = 'NYC'");
-    assert_eq!(
-        city_only.result.records.len(),
-        100,
-        "city = 'NYC' must match all 100 rows (got {})",
-        city_only.result.records.len()
-    );
+    assert_eq!(city_only.result.records.len(), 100);
     let filtered = rt.exec("SELECT * FROM users WHERE city = 'NYC' AND age > 30");
-    assert_eq!(
-        filtered.result.records.len(),
-        expected as usize,
-        "filtered query lost post-CREATE-INDEX rows: got {}, expected {}",
-        filtered.result.records.len(),
-        expected
-    );
+    assert_eq!(filtered.result.records.len(), expected as usize);
 }
 
 #[test]
@@ -123,42 +97,21 @@ fn post_create_index_update_keeps_index_in_sync() {
     }
     rt.exec("CREATE INDEX idx_city ON users (city) USING HASH");
     rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
-
     rt.exec("UPDATE users SET city = 'LA' WHERE id < 10");
-
     let nyc = rt.exec("SELECT * FROM users WHERE city = 'NYC'");
-    assert_eq!(
-        nyc.result.records.len(),
-        20,
-        "after UPDATE, idx_city must reflect new city values: NYC count {}",
-        nyc.result.records.len()
-    );
+    assert_eq!(nyc.result.records.len(), 20);
     let la = rt.exec("SELECT * FROM users WHERE city = 'LA'");
-    assert_eq!(
-        la.result.records.len(),
-        10,
-        "after UPDATE, idx_city must include rows that moved to 'LA': got {}",
-        la.result.records.len()
-    );
-
+    assert_eq!(la.result.records.len(), 10);
     rt.exec("UPDATE users SET age = 99 WHERE id = 0");
     let old_age = rt.exec("SELECT * FROM users WHERE age = 20");
-    assert!(
-        old_age.result.records.iter().all(|r| {
-            match r.get("id") {
-                Some(Value::Integer(n)) => *n != 0,
-                _ => true,
-            }
-        }),
-        "after UPDATE age=99 WHERE id=0, BTREE on age must drop id=0 from age=20"
-    );
+    assert!(old_age.result.records.iter().all(|r| {
+        match r.get("id") {
+            Some(Value::Integer(n)) => *n != 0,
+            _ => true,
+        }
+    }));
     let new_age = rt.exec("SELECT * FROM users WHERE age = 99");
-    assert_eq!(
-        new_age.result.records.len(),
-        1,
-        "after UPDATE, BTREE on age must surface the new key: got {}",
-        new_age.result.records.len()
-    );
+    assert_eq!(new_age.result.records.len(), 1);
 }
 
 #[test]
@@ -166,9 +119,7 @@ fn post_create_index_inserts_at_scale_keeps_index_fresh() {
     let p = support::temp_db_file("scale-repro");
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&p)).unwrap();
     rt.exec("CREATE TABLE users (id INT, age INT, city TEXT)");
-
     let schema: Arc<Vec<String>> = Arc::new(vec!["id".into(), "age".into(), "city".into()]);
-
     const N: u32 = 1000;
     const CITIES: &[&str] = &["NYC", "LA", "Chicago", "Houston", "Phoenix"];
     let city_for = |i: u32| CITIES[(i as usize) % CITIES.len()];
@@ -193,17 +144,14 @@ fn post_create_index_inserts_at_scale_keeps_index_fresh() {
         .unwrap();
         next_id = end;
     }
-
     rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
     rt.exec("CREATE INDEX idx_city ON users (city) USING HASH");
     rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
-
     for i in (N / 2)..N {
         create_one_via_port(&rt, i, age_for(i), city_for(i));
     }
-
     let total = rt.exec("SELECT * FROM users");
-    assert_eq!(total.result.records.len(), N as usize, "all rows present");
+    assert_eq!(total.result.records.len(), N as usize);
     for city in CITIES {
         let mut expected_eq = 0u32;
         let mut expected_filtered = 0u32;
@@ -216,23 +164,11 @@ fn post_create_index_inserts_at_scale_keeps_index_fresh() {
             }
         }
         let city_only = rt.exec(&format!("SELECT * FROM users WHERE city = '{city}'"));
-        assert_eq!(
-            city_only.result.records.len(),
-            expected_eq as usize,
-            "city='{city}': got {} expected {}",
-            city_only.result.records.len(),
-            expected_eq
-        );
+        assert_eq!(city_only.result.records.len(), expected_eq as usize);
         let filtered = rt.exec(&format!(
             "SELECT * FROM users WHERE city = '{city}' AND age > 30"
         ));
-        assert_eq!(
-            filtered.result.records.len(),
-            expected_filtered as usize,
-            "city='{city}' AND age > 30: got {} expected {}",
-            filtered.result.records.len(),
-            expected_filtered
-        );
+        assert_eq!(filtered.result.records.len(), expected_filtered as usize);
     }
 }
 
@@ -240,9 +176,7 @@ fn post_create_index_inserts_at_scale_keeps_index_fresh() {
 fn post_create_index_inserts_via_prevalidated_columnar_keeps_index_fresh() {
     let rt = RedDBRuntime::in_memory().unwrap();
     rt.exec("CREATE TABLE users (id INT, age INT, city TEXT)");
-
     let schema: Arc<Vec<String>> = Arc::new(vec!["id".into(), "age".into(), "city".into()]);
-
     let mut bulk_rows: Vec<Vec<Value>> = Vec::with_capacity(50);
     for i in 0..50u32 {
         bulk_rows.push(vec![
@@ -253,11 +187,9 @@ fn post_create_index_inserts_via_prevalidated_columnar_keeps_index_fresh() {
     }
     rt.create_rows_batch_prevalidated_columnar("users".to_string(), Arc::clone(&schema), bulk_rows)
         .unwrap();
-
     rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
     rt.exec("CREATE INDEX idx_city ON users (city) USING HASH");
     rt.exec("CREATE INDEX idx_city_age ON users (city, age) USING BTREE");
-
     for i in 50..100u32 {
         let row = vec![
             Value::Integer(i as i64),
@@ -278,22 +210,11 @@ fn post_create_index_inserts_via_prevalidated_columnar_keeps_index_fresh() {
         }
     }
     let total = rt.exec("SELECT * FROM users");
-    assert_eq!(total.result.records.len(), 100, "all rows present");
+    assert_eq!(total.result.records.len(), 100);
     let city_only = rt.exec("SELECT * FROM users WHERE city = 'NYC'");
-    assert_eq!(
-        city_only.result.records.len(),
-        100,
-        "city-only filter: post-CREATE-INDEX inserts must show in idx_city ({} of 100)",
-        city_only.result.records.len()
-    );
+    assert_eq!(city_only.result.records.len(), 100);
     let filtered = rt.exec("SELECT * FROM users WHERE city = 'NYC' AND age > 30");
-    assert_eq!(
-        filtered.result.records.len(),
-        expected as usize,
-        "prevalidated columnar: post-CREATE-INDEX inserts must update secondary indexes (got {}, expected {})",
-        filtered.result.records.len(),
-        expected
-    );
+    assert_eq!(filtered.result.records.len(), expected as usize);
 }
 
 #[test]
@@ -308,21 +229,9 @@ fn post_create_index_delete_keeps_index_in_sync() {
     }
     rt.exec("CREATE INDEX idx_city ON users (city) USING HASH");
     rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
-
     rt.exec("DELETE FROM users WHERE id < 5");
-
     let count_nyc = rt.exec("SELECT * FROM users WHERE city = 'NYC'");
-    assert_eq!(
-        count_nyc.result.records.len(),
-        15,
-        "after DELETE, idx_city must drop 5 rows: got {}",
-        count_nyc.result.records.len()
-    );
+    assert_eq!(count_nyc.result.records.len(), 15);
     let count_age = rt.exec("SELECT * FROM users WHERE age >= 20");
-    assert_eq!(
-        count_age.result.records.len(),
-        15,
-        "after DELETE, BTREE on age must drop 5 rows: got {}",
-        count_age.result.records.len()
-    );
+    assert_eq!(count_age.result.records.len(), 15);
 }

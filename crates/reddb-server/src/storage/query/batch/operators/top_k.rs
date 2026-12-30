@@ -50,7 +50,6 @@ impl SortKeySpec {
             nulls: NullsOrder::NullsLast,
         }
     }
-
     #[inline]
     pub const fn desc(column: usize) -> Self {
         Self {
@@ -59,7 +58,6 @@ impl SortKeySpec {
             nulls: NullsOrder::NullsFirst,
         }
     }
-
     #[inline]
     pub const fn with_nulls(mut self, nulls: NullsOrder) -> Self {
         self.nulls = nulls;
@@ -82,12 +80,10 @@ impl TopKSpec {
             offset: 0,
         }
     }
-
     pub fn with_offset(mut self, offset: usize) -> Self {
         self.offset = offset;
         self
     }
-
     #[inline]
     pub fn heap_capacity(&self) -> usize {
         self.limit.saturating_add(self.offset)
@@ -278,7 +274,6 @@ impl ChunkZoneMap {
             }
         }
     }
-
     pub fn from_rdcc_granule_index(
         logical_type: u8,
         row_count: usize,
@@ -395,12 +390,10 @@ impl SortCell {
             ValueRef::Null => Self::Null,
         }
     }
-
     #[inline]
     fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
-
     #[inline]
     fn is_nan(&self) -> bool {
         matches!(self, Self::Float64(v) if v.is_nan())
@@ -462,7 +455,6 @@ pub(crate) fn can_occlude_chunk(
     if matches!(zone.bound, Some(ZoneBound::Float64 { has_nan: true, .. })) {
         return false;
     }
-
     match lead_key.nulls {
         NullsOrder::NullsFirst => {
             if zone.null_count > 0 {
@@ -481,7 +473,6 @@ pub(crate) fn can_occlude_chunk(
             }
         }
     }
-
     let Some(bound) = &zone.bound else {
         return false;
     };
@@ -518,7 +509,6 @@ fn cmp_zones_best_first(
             _ => Ordering::Equal,
         };
     };
-
     let best_cell = |z: &ChunkZoneMap| -> SortCell {
         if lead_key.nulls == NullsOrder::NullsFirst && z.null_count > 0 {
             return SortCell::Null;
@@ -549,7 +539,6 @@ fn cmp_zones_best_first(
             },
         }
     };
-
     cmp_cell_sql(&best_cell(za), &best_cell(zb), lead_key)
 }
 
@@ -618,12 +607,10 @@ impl TopKHeap {
             stats: TopKStats::default(),
         }
     }
-
     #[inline]
     pub(crate) fn is_full(&self) -> bool {
         self.heap.len() >= self.spec.heap_capacity()
     }
-
     #[inline]
     pub(crate) fn can_occlude(&self, zone: &ChunkZoneMap) -> bool {
         let Some(lead_key) = self.spec.order_by.first() else {
@@ -640,13 +627,11 @@ impl TopKHeap {
         };
         can_occlude_chunk(zone, &worst.sort_keys[0], lead_key)
     }
-
     #[inline]
     pub(crate) fn record_occluded(&mut self) {
         self.stats.chunks_total += 1;
         self.stats.chunks_occluded += 1;
     }
-
     pub(crate) fn push_chunk(
         &mut self,
         batch: &ColumnBatch,
@@ -665,7 +650,6 @@ impl TopKHeap {
         if start >= end {
             return;
         }
-
         if let Some(pred) = predicate {
             let sel = evaluate_selection_vector(batch, start..end, pred);
             self.stats.rows_examined += end - start;
@@ -679,7 +663,6 @@ impl TopKHeap {
             }
         }
     }
-
     #[inline]
     fn observe_row(&mut self, batch: &ColumnBatch, batch_idx: usize, row: usize, cap: usize) {
         let lead_spec = &self.spec.order_by[0];
@@ -692,7 +675,6 @@ impl TopKHeap {
                 }
             }
         }
-
         let mut sort_keys = Vec::with_capacity(self.spec.order_by.len());
         sort_keys.push(lead_cell);
         for key_spec in &self.spec.order_by[1..] {
@@ -721,7 +703,6 @@ impl TopKHeap {
                 }
             }
         }
-
         let mut row_values = Vec::with_capacity(batch.columns.len());
         for col_idx in 0..batch.columns.len() {
             row_values.push(SortCell::from_value_ref(batch.value(row, col_idx)));
@@ -740,7 +721,6 @@ impl TopKHeap {
             self.heap.push(entry);
         }
     }
-
     pub(crate) fn finish(mut self, schema: Arc<Schema>) -> (ColumnBatch, TopKStats) {
         let mut entries: Vec<TopKEntry> = self.heap.into_vec();
         entries.sort_by(TopKEntry::cmp_sql);
@@ -849,7 +829,6 @@ pub fn batch_top_k_with_zones(
     if spec.limit == 0 || spec.order_by.is_empty() {
         return (ColumnBatch::empty(schema), TopKStats::default());
     }
-
     let lead_key = spec.order_by[0];
     let mut chunks: Vec<(usize, Range<usize>, Option<ChunkZoneMap>)> = Vec::new();
     let mut zone_cursor = 0usize;
@@ -876,7 +855,6 @@ pub fn batch_top_k_with_zones(
         cmp_zones_best_first(chunks[ia].2.as_ref(), chunks[ib].2.as_ref(), &lead_key)
             .then_with(|| ia.cmp(&ib))
     });
-
     let mut heap = TopKHeap::new(spec);
     for idx in order {
         let (batch_idx, ref range, ref zone) = chunks[idx];
@@ -888,7 +866,6 @@ pub fn batch_top_k_with_zones(
         }
         heap.push_chunk(&batches[batch_idx], batch_idx, range.clone(), predicate);
     }
-
     heap.finish(schema)
 }
 
@@ -909,7 +886,6 @@ mod tests {
     use super::super::super::column_batch::Field;
     use super::super::filter::Literal;
     use super::*;
-
     fn naive_top_k(
         batches: &[ColumnBatch],
         predicate: Option<&Predicate>,
@@ -946,9 +922,8 @@ mod tests {
         let kept: Vec<TopKEntry> = all.into_iter().skip(spec.offset).take(spec.limit).collect();
         materialize_entries(schema, &kept)
     }
-
     fn assert_batches_identical(expected: &ColumnBatch, actual: &ColumnBatch) {
-        assert_eq!(expected.len(), actual.len(), "row count mismatch");
+        assert_eq!(expected.len(), actual.len());
         assert_eq!(expected.columns.len(), actual.columns.len());
         for r in 0..expected.len() {
             for c in 0..expected.columns.len() {
@@ -957,17 +932,16 @@ mod tests {
                 match (&e, &a) {
                     (SortCell::Float64(ef), SortCell::Float64(af)) => {
                         if ef.is_nan() {
-                            assert!(af.is_nan(), "row {r} col {c} expected NaN got {af}");
+                            assert!(af.is_nan());
                         } else {
-                            assert_eq!(ef.to_bits(), af.to_bits(), "row {r} col {c}");
+                            assert_eq!(ef.to_bits(), af.to_bits());
                         }
                     }
-                    _ => assert_eq!(e, a, "row {r} col {c}"),
+                    _ => assert_eq!(e, a),
                 }
             }
         }
     }
-
     #[test]
     fn top_k_occludes_dominated_2048_row_chunks_with_exact_parity() {
         let schema = Arc::new(Schema::new(vec![
@@ -1026,7 +1000,6 @@ mod tests {
         assert_eq!(desc_stats.chunks_occluded, 15);
         assert_eq!(desc_stats.chunks_scanned, 1);
     }
-
     #[test]
     fn top_k_preserves_exact_sql_tie_breaking_and_nulls_first_last() {
         let schema = Arc::new(Schema::new(vec![
@@ -1052,7 +1025,6 @@ mod tests {
         let mut k2 = Vec::with_capacity(total);
         let mut k2_v = Vec::with_capacity(total);
         let mut tag = Vec::with_capacity(total);
-
         for chunk in 0..4usize {
             for r in 0..SOA_L2_CHUNK_ROWS {
                 let gid = chunk * SOA_L2_CHUNK_ROWS + r;
@@ -1092,7 +1064,6 @@ mod tests {
                 tag.push(format!("row_{gid}"));
             }
         }
-
         let batch = ColumnBatch::new(
             schema,
             vec![
@@ -1110,7 +1081,6 @@ mod tests {
                 },
             ],
         );
-
         for dir1 in [SortDirection::Asc, SortDirection::Desc] {
             for nulls1 in [NullsOrder::NullsFirst, NullsOrder::NullsLast] {
                 for dir2 in [SortDirection::Asc, SortDirection::Desc] {
@@ -1157,10 +1127,7 @@ mod tests {
             batch_top_k_with_zones(std::slice::from_ref(&batch), None, None, &asc_nulls_last);
         let expected = naive_top_k(std::slice::from_ref(&batch), None, &asc_nulls_last);
         assert_batches_identical(&expected, &actual);
-        assert!(
-            stats.chunks_occluded >= 1,
-            "all-NULL chunk must be occluded under ASC NULLS LAST when boundary is non-null"
-        );
+        assert!(stats.chunks_occluded >= 1);
         let asc_nulls_first = TopKSpec::new(
             vec![
                 SortKeySpec::asc(0).with_nulls(NullsOrder::NullsFirst),
@@ -1172,12 +1139,8 @@ mod tests {
             batch_top_k_with_zones(std::slice::from_ref(&batch), None, None, &asc_nulls_first);
         let nf_expected = naive_top_k(std::slice::from_ref(&batch), None, &asc_nulls_first);
         assert_batches_identical(&nf_expected, &nf_actual);
-        assert_eq!(
-            nf_stats.chunks_occluded, 2,
-            "both zero-NULL chunks (0 and 2) must be occluded under NULLS FIRST"
-        );
+        assert_eq!(nf_stats.chunks_occluded, 2);
     }
-
     #[test]
     fn top_k_handles_predicate_filter_and_float_nan_safely() {
         let schema = Arc::new(Schema::new(vec![

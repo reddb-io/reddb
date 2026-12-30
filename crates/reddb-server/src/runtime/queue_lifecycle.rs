@@ -84,7 +84,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
     pub(crate) fn new(store: S, config: LifecycleConfig) -> Self {
         Self::with_clock(store, config, Arc::new(SystemClock))
     }
-
     pub(crate) fn with_clock(store: S, config: LifecycleConfig, clock: Arc<dyn Clock>) -> Self {
         Self {
             store,
@@ -99,7 +98,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
         self.telemetry = Some(telemetry);
         self
     }
-
     pub(crate) fn deliver(
         &self,
         txn: &QueueTxn,
@@ -116,7 +114,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             })
             .collect())
     }
-
     pub(crate) fn group_read(
         &self,
         txn: &QueueTxn,
@@ -212,9 +209,7 @@ impl<S: QueueStore> QueueLifecycle<S> {
             }
         }
         if let Some(error) = failed {
-            if out.is_empty() {
-                return Err(error);
-            }
+            crate::bail_if!(out.is_empty(), error);
             tracing::warn!(queue, error = %error, "a queue read returns only a part of the messages");
         }
         if !out.is_empty() {
@@ -229,11 +224,9 @@ impl<S: QueueStore> QueueLifecycle<S> {
         }
         Ok(out)
     }
-
     pub(crate) fn ack(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         self.retire(txn, delivery_id)
     }
-
     pub(crate) fn extend(
         &self,
         txn: &QueueTxn,
@@ -243,18 +236,15 @@ impl<S: QueueStore> QueueLifecycle<S> {
         self.store
             .refresh_pending_deadline(txn, delivery_id, deadline)
     }
-
     fn retire(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         match self.config.mode {
             QueueMode::Work => self.store.ack_pending(txn, delivery_id),
             QueueMode::Fanout => self.store.retire_for_group(txn, delivery_id),
         }
     }
-
     pub(crate) fn nack(&self, txn: &QueueTxn, delivery_id: &str) -> Result<RetirementOutcome> {
         self.nack_with_retry_deadline(txn, delivery_id, None)
     }
-
     pub(crate) fn nack_with_retry_deadline(
         &self,
         txn: &QueueTxn,
@@ -299,14 +289,12 @@ impl<S: QueueStore> QueueLifecycle<S> {
         }
         Ok(outcome)
     }
-
     pub(crate) fn deliveries(&self, pending: &BumpedAttempt) -> u32 {
         match self.config.mode {
             QueueMode::Work => pending.attempts.max(1),
             QueueMode::Fanout => pending.attempts.saturating_add(1),
         }
     }
-
     pub(crate) fn peek(&self, queue: &str, count: usize, _txn: &QueueTxn) -> Vec<QueueMessageView> {
         if count == 0 {
             return Vec::new();
@@ -327,11 +315,9 @@ impl<S: QueueStore> QueueLifecycle<S> {
             })
             .collect()
     }
-
     pub(crate) fn read(&self, delivery_id: &str, _txn: &QueueTxn) -> Option<Value> {
         self.store.read_pending_payload(delivery_id)
     }
-
     pub(crate) fn claim(
         &self,
         queue: &str,
@@ -345,7 +331,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .map(|c| c.delivery_id)
             .collect())
     }
-
     pub(crate) fn claim_delivering(
         &self,
         queue: &str,
@@ -359,7 +344,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .map(|c| c.message)
             .collect())
     }
-
     fn claim_inner(
         &self,
         queue: &str,
@@ -377,7 +361,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             .filter(|p| self.store.admits(queue, p.message_id))
             .collect();
         candidates.sort_by_key(|p| p.deadline);
-
         let mut claimed = Vec::with_capacity(candidates.len());
         let mut failed = None;
         for entry in candidates {
@@ -387,14 +370,11 @@ impl<S: QueueStore> QueueLifecycle<S> {
             }
         }
         if let Some(error) = failed {
-            if claimed.is_empty() {
-                return Err(error);
-            }
+            crate::bail_if!(claimed.is_empty(), error);
             tracing::warn!(queue, error = %error, "a queue claim returns only a part of the messages");
         }
         Ok(claimed)
     }
-
     fn claim_one(
         &self,
         entry: PendingDeliveryView,
@@ -434,7 +414,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
             },
         }))
     }
-
     fn retire_exhausted(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         match &self.config.dlq_target {
             Some(target) => {
@@ -453,11 +432,9 @@ impl<S: QueueStore> QueueLifecycle<S> {
         }
         Ok(())
     }
-
     pub(crate) fn purge(&self, queue: &str, txn: &QueueTxn) -> Result<usize> {
         self.store.purge_queue(txn, queue)
     }
-
     pub(crate) fn pop(
         &self,
         queue: &str,
@@ -467,7 +444,6 @@ impl<S: QueueStore> QueueLifecycle<S> {
     ) -> Result<Vec<(MessageId, Value)>> {
         self.store.pop_available(txn, queue, side, count)
     }
-
     pub(crate) fn delete_with_state(
         &self,
         queue: &str,
@@ -476,19 +452,16 @@ impl<S: QueueStore> QueueLifecycle<S> {
     ) -> Result<()> {
         self.store.delete_with_state(txn, queue, message_id)
     }
-
     fn record(&self, outcome: RetirementOutcome) {
         self.outcomes
             .lock()
             .expect("outcomes poisoned")
             .push(outcome);
     }
-
     #[cfg(test)]
     pub(crate) fn recorded_outcomes(&self) -> Vec<RetirementOutcome> {
-        self.outcomes.lock().expect("outcomes poisoned").clone()
+        self.outcomes.lock().expect("").clone()
     }
-
     #[cfg(test)]
     pub(crate) fn store_ref(&self) -> &S {
         &self.store
@@ -507,7 +480,6 @@ impl TestClock {
             inner: Mutex::new(Instant::now()),
         }
     }
-
     pub(crate) fn advance(&self, by: Duration) {
         let mut now = self.inner.lock().expect("clock poisoned");
         *now += by;
@@ -525,7 +497,6 @@ impl Clock for TestClock {
 mod tests {
     use super::*;
     use crate::storage::queue::lifecycle::{InMemoryQueueStore, TombstoneRecord};
-
     fn store_with(messages: &[(MessageId, &str)]) -> InMemoryQueueStore {
         let store = InMemoryQueueStore::new();
         let ids: Vec<MessageId> = messages.iter().map(|(id, _)| *id).collect();
@@ -535,38 +506,28 @@ mod tests {
         }
         store
     }
-
     fn lifecycle(store: InMemoryQueueStore) -> QueueLifecycle<InMemoryQueueStore> {
         QueueLifecycle::new(store, LifecycleConfig::default())
     }
-
     #[test]
     fn work_deliver_returns_one_message_to_one_consumer() {
         let lc = lifecycle(store_with(&[(1, "first"), (2, "second")]));
-        let deliveries = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let deliveries = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         assert_eq!(deliveries.len(), 1);
         assert_eq!(deliveries[0].payload, Value::text("first"));
         assert!(!deliveries[0].delivery_id.is_empty());
     }
-
     #[test]
     fn work_second_consumer_gets_a_different_message() {
         let lc = lifecycle(store_with(&[(1, "first"), (2, "second")]));
-        let a = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver a");
-        let b = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver b");
+        let a = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        let b = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         assert_eq!(a.len(), 1);
         assert_eq!(b.len(), 1);
         assert_ne!(a[0].delivery_id, b[0].delivery_id);
         assert_ne!(a[0].payload, b[0].payload);
         assert_eq!(b[0].payload, Value::text("second"));
     }
-
     #[test]
     fn work_ordering_key_skip_scan_blocks_same_key_only_for_group() {
         let store = store_with(&[(1, "first-a"), (2, "second-a"), (3, "first-b")]);
@@ -574,28 +535,23 @@ mod tests {
         store.seed_ordering_key("q", 2, "a");
         store.seed_ordering_key("q", 3, "b");
         let lc = lifecycle(store);
-
         let first = lc
             .group_read(&QueueTxn::new(), "q", "workers", "alice", 1)
-            .expect("first read");
+            .expect("");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].payload, Value::text("first-a"));
-
         let second = lc
             .group_read(&QueueTxn::new(), "q", "workers", "bob", 2)
-            .expect("second read");
+            .expect("");
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].payload, Value::text("first-b"));
-
-        lc.ack(&QueueTxn::new(), &first[0].delivery_id)
-            .expect("ack first key");
+        lc.ack(&QueueTxn::new(), &first[0].delivery_id).expect("");
         let unblocked = lc
             .group_read(&QueueTxn::new(), "q", "workers", "carol", 1)
-            .expect("unblocked read");
+            .expect("");
         assert_eq!(unblocked.len(), 1);
         assert_eq!(unblocked[0].payload, Value::text("second-a"));
     }
-
     #[test]
     fn delayed_nack_keeps_ordering_key_blocked_until_retry_deadline() {
         let clock = Arc::new(TestClock::new());
@@ -608,37 +564,29 @@ mod tests {
             LifecycleConfig::default(),
             clock.clone() as Arc<dyn Clock>,
         );
-
         let first = lc
             .group_read(&QueueTxn::new(), "q", "workers", "alice", 1)
-            .expect("first read");
+            .expect("");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].payload, Value::text("first-a"));
-
         let retry_deadline = clock.now() + Duration::from_millis(100);
         lc.nack_with_retry_deadline(
             &QueueTxn::new(),
             &first[0].delivery_id,
             Some(retry_deadline),
         )
-        .expect("delayed nack");
-
+        .expect("");
         let blocked = lc
             .group_read(&QueueTxn::new(), "q", "workers", "bob", 1)
-            .expect("same-key read before retry");
-        assert!(
-            blocked.is_empty(),
-            "later same-key message must not overtake delayed retry"
-        );
-
+            .expect("");
+        assert!(blocked.is_empty());
         clock.advance(Duration::from_millis(101));
         let retry = lc
             .group_read(&QueueTxn::new(), "q", "workers", "carol", 1)
-            .expect("retry read");
+            .expect("");
         assert_eq!(retry.len(), 1);
         assert_eq!(retry[0].payload, Value::text("first-a"));
     }
-
     #[test]
     fn claim_refresh_keeps_ordering_key_blocking_later_same_key_messages() {
         let clock = Arc::new(TestClock::new());
@@ -651,28 +599,21 @@ mod tests {
             config_with_lock(Duration::from_millis(100)),
             clock.clone() as Arc<dyn Clock>,
         );
-
         let first = lc
             .group_read(&QueueTxn::new(), "q", "workers", "alice", 1)
-            .expect("first read");
+            .expect("");
         assert_eq!(first.len(), 1);
-
         clock.advance(Duration::from_millis(150));
         let claimed = lc
             .claim_delivering("q", "bob", 0, &QueueTxn::new())
-            .expect("claim expired");
+            .expect("");
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].payload, Value::text("first-a"));
-
         let blocked = lc
             .group_read(&QueueTxn::new(), "q", "workers", "carol", 1)
-            .expect("same-key read after claim");
-        assert!(
-            blocked.is_empty(),
-            "claimed delivery must keep same-key successor blocked"
-        );
+            .expect("");
+        assert!(blocked.is_empty());
     }
-
     #[test]
     fn fanout_ordering_keys_are_scoped_per_group() {
         let store = store_with(&[(1, "first"), (2, "second")]);
@@ -681,64 +622,44 @@ mod tests {
         let mut config = LifecycleConfig::default();
         config.mode = QueueMode::Fanout;
         let lc = QueueLifecycle::new(store, config);
-
         let alice = lc
             .group_read(&QueueTxn::new(), "q", "_fanout_alice", "alice", 1)
-            .expect("alice read");
+            .expect("");
         assert_eq!(alice.len(), 1);
         assert_eq!(alice[0].payload, Value::text("first"));
-
         let bob = lc
             .group_read(&QueueTxn::new(), "q", "_fanout_bob", "bob", 1)
-            .expect("bob read");
+            .expect("");
         assert_eq!(bob.len(), 1);
         assert_eq!(bob[0].payload, Value::text("first"));
-
         let alice_blocked = lc
             .group_read(&QueueTxn::new(), "q", "_fanout_alice", "alice", 1)
-            .expect("alice second read");
+            .expect("");
         assert!(alice_blocked.is_empty());
     }
-
     #[test]
     fn work_exhausted_queue_returns_empty() {
         let lc = lifecycle(store_with(&[(1, "only")]));
-        let first = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("first");
+        let first = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         assert_eq!(first.len(), 1);
-        let empty = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("empty");
-        assert!(
-            empty.is_empty(),
-            "exhausted queue should yield no deliveries"
-        );
+        let empty = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        assert!(empty.is_empty());
     }
-
     #[test]
     fn deliver_with_count_zero_is_noop() {
         let lc = lifecycle(store_with(&[(1, "first")]));
-        let got = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 0)
-            .expect("zero count");
+        let got = lc.deliver(&QueueTxn::new(), "q", "workers", 0).expect("");
         assert!(got.is_empty());
     }
-
     #[test]
     fn ack_retires_message_no_longer_redeliverable() {
         let lc = lifecycle(store_with(&[(1, "first")]));
-        let delivered = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let delivered = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         let delivery_id = delivered[0].delivery_id.clone();
-        lc.ack(&QueueTxn::new(), &delivery_id).expect("ack");
-        let again = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("redeliver attempt");
-        assert!(again.is_empty(), "acked message must not redeliver");
+        lc.ack(&QueueTxn::new(), &delivery_id).expect("");
+        let again = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        assert!(again.is_empty());
     }
-
     #[test]
     fn ack_unknown_delivery_id_errors() {
         let store = InMemoryQueueStore::new();
@@ -746,29 +667,24 @@ mod tests {
         let err = lc.ack(&QueueTxn::new(), "does-not-exist").unwrap_err();
         assert!(matches!(err, QueueStoreError::UnknownDelivery(_)));
     }
-
     #[test]
     fn deliver_count_larger_than_available_returns_all_available() {
         let lc = lifecycle(store_with(&[(1, "a"), (2, "b")]));
-        let got = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 10)
-            .expect("deliver");
+        let got = lc.deliver(&QueueTxn::new(), "q", "workers", 10).expect("");
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].payload, Value::text("a"));
         assert_eq!(got[1].payload, Value::text("b"));
         assert_ne!(got[0].delivery_id, got[1].delivery_id);
     }
-
     #[test]
     fn deliver_on_unknown_queue_returns_empty() {
         let store = InMemoryQueueStore::new();
         let lc = QueueLifecycle::new(store, LifecycleConfig::default());
         let got = lc
             .deliver(&QueueTxn::new(), "missing", "workers", 5)
-            .expect("deliver");
+            .expect("");
         assert!(got.is_empty());
     }
-
     fn config_with(
         store: &InMemoryQueueStore,
         max_attempts: u32,
@@ -780,48 +696,31 @@ mod tests {
             ..LifecycleConfig::default()
         }
     }
-
     #[test]
     fn nack_below_max_requeues_same_message() {
         let store = store_with(&[(1, "payload")]);
         let cfg = config_with(&store, 3, None);
         let lc = QueueLifecycle::new(store, cfg);
-
-        let first = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver-1");
+        let first = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         assert_eq!(first[0].payload, Value::text("payload"));
-        lc.nack(&QueueTxn::new(), &first[0].delivery_id)
-            .expect("nack-1");
-
-        let second = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver-2");
-        assert_eq!(second.len(), 1, "requeued message must redeliver");
+        lc.nack(&QueueTxn::new(), &first[0].delivery_id).expect("");
+        let second = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        assert_eq!(second.len(), 1);
         assert_eq!(second[0].payload, Value::text("payload"));
         assert_ne!(second[0].delivery_id, first[0].delivery_id);
-
         assert_eq!(lc.recorded_outcomes(), vec![RetirementOutcome::Requeued]);
     }
-
     #[test]
     fn three_nacks_at_max_three_yield_two_requeues_then_retire() {
         let store = store_with(&[(1, "payload")]);
         let cfg = config_with(&store, 3, None);
         let lc = QueueLifecycle::new(store, cfg);
-
         for _ in 0..2 {
-            let d = lc
-                .deliver(&QueueTxn::new(), "q", "workers", 1)
-                .expect("deliver");
-            lc.nack(&QueueTxn::new(), &d[0].delivery_id).expect("nack");
+            let d = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+            lc.nack(&QueueTxn::new(), &d[0].delivery_id).expect("");
         }
-        let third = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver-3");
-        lc.nack(&QueueTxn::new(), &third[0].delivery_id)
-            .expect("nack-3");
-
+        let third = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        lc.nack(&QueueTxn::new(), &third[0].delivery_id).expect("");
         assert_eq!(
             lc.recorded_outcomes(),
             vec![
@@ -835,23 +734,15 @@ mod tests {
             .unwrap()
             .is_empty());
     }
-
     #[test]
     fn nack_at_max_with_dlq_promotes_to_dlq_target() {
         let store = store_with(&[(1, "orders/42")]);
         let cfg = config_with(&store, 2, Some("orders.dlq"));
         let lc = QueueLifecycle::new(store, cfg);
-        let a = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver-a");
-        lc.nack(&QueueTxn::new(), &a[0].delivery_id)
-            .expect("nack-a");
-        let b = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver-b");
-        lc.nack(&QueueTxn::new(), &b[0].delivery_id)
-            .expect("nack-b");
-
+        let a = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        lc.nack(&QueueTxn::new(), &a[0].delivery_id).expect("");
+        let b = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        lc.nack(&QueueTxn::new(), &b[0].delivery_id).expect("");
         assert_eq!(
             lc.recorded_outcomes(),
             vec![
@@ -859,9 +750,8 @@ mod tests {
                 RetirementOutcome::MovedToDlq("orders.dlq".to_string()),
             ]
         );
-
         let dlq = lc.store.dlq_snapshot();
-        assert_eq!(dlq.len(), 1, "exactly one DLQ enqueue");
+        assert_eq!(dlq.len(), 1);
         assert_eq!(dlq[0].target, "orders.dlq");
         assert_eq!(dlq[0].original, Value::text("orders/42"));
         assert!(lc
@@ -869,29 +759,20 @@ mod tests {
             .unwrap()
             .is_empty());
     }
-
     #[test]
     fn nack_at_max_without_dlq_drops_silently() {
         let store = store_with(&[(1, "ephemeral")]);
         let cfg = config_with(&store, 1, None);
         let lc = QueueLifecycle::new(store, cfg);
-
-        let d = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
-        lc.nack(&QueueTxn::new(), &d[0].delivery_id).expect("nack");
-
+        let d = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        lc.nack(&QueueTxn::new(), &d[0].delivery_id).expect("");
         assert_eq!(lc.recorded_outcomes(), vec![RetirementOutcome::Dropped]);
-        assert!(
-            lc.store.dlq_snapshot().is_empty(),
-            "no DLQ enqueue when target unset"
-        );
+        assert!(lc.store.dlq_snapshot().is_empty());
         assert!(lc
             .deliver(&QueueTxn::new(), "q", "workers", 1)
             .unwrap()
             .is_empty());
     }
-
     #[test]
     fn nack_unknown_delivery_id_errors() {
         let store = InMemoryQueueStore::new();
@@ -901,14 +782,12 @@ mod tests {
         assert!(matches!(err, QueueStoreError::UnknownDelivery(_)));
         assert!(lc.recorded_outcomes().is_empty());
     }
-
     fn fanout_config() -> LifecycleConfig {
         LifecycleConfig {
             mode: QueueMode::Fanout,
             ..LifecycleConfig::default()
         }
     }
-
     fn fanout_config_with(
         store: &InMemoryQueueStore,
         max_attempts: u32,
@@ -921,81 +800,51 @@ mod tests {
             ..LifecycleConfig::default()
         }
     }
-
     #[test]
     fn fanout_two_groups_both_receive_same_message() {
         let lc = QueueLifecycle::new(store_with(&[(1, "shared")]), fanout_config());
-
-        let a = lc
-            .deliver(&QueueTxn::new(), "q", "subs.a", 1)
-            .expect("deliver a");
-        let b = lc
-            .deliver(&QueueTxn::new(), "q", "subs.b", 1)
-            .expect("deliver b");
-
+        let a = lc.deliver(&QueueTxn::new(), "q", "subs.a", 1).expect("");
+        let b = lc.deliver(&QueueTxn::new(), "q", "subs.b", 1).expect("");
         assert_eq!(a.len(), 1);
         assert_eq!(b.len(), 1);
         assert_eq!(a[0].payload, Value::text("shared"));
         assert_eq!(b[0].payload, Value::text("shared"));
         assert_ne!(a[0].delivery_id, b[0].delivery_id);
     }
-
     #[test]
     fn fanout_ack_by_one_group_leaves_other_pending_intact() {
         let lc = QueueLifecycle::new(store_with(&[(1, "shared")]), fanout_config());
-
-        let a = lc
-            .deliver(&QueueTxn::new(), "q", "subs.a", 1)
-            .expect("deliver a");
-        let b = lc
-            .deliver(&QueueTxn::new(), "q", "subs.b", 1)
-            .expect("deliver b");
-
-        lc.ack(&QueueTxn::new(), &a[0].delivery_id).expect("ack a");
+        let a = lc.deliver(&QueueTxn::new(), "q", "subs.a", 1).expect("");
+        let b = lc.deliver(&QueueTxn::new(), "q", "subs.b", 1).expect("");
+        lc.ack(&QueueTxn::new(), &a[0].delivery_id).expect("");
         assert!(lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .unwrap()
             .is_empty());
-        lc.ack(&QueueTxn::new(), &b[0].delivery_id)
-            .expect("ack b still valid");
+        lc.ack(&QueueTxn::new(), &b[0].delivery_id).expect("");
     }
-
     #[test]
     fn fanout_nack_by_one_group_does_not_touch_other() {
         let store = store_with(&[(1, "shared")]);
         let cfg = fanout_config_with(&store, 3, None);
         let lc = QueueLifecycle::new(store, cfg);
-        let a = lc
-            .deliver(&QueueTxn::new(), "q", "subs.a", 1)
-            .expect("deliver a");
-        let b = lc
-            .deliver(&QueueTxn::new(), "q", "subs.b", 1)
-            .expect("deliver b");
+        let a = lc.deliver(&QueueTxn::new(), "q", "subs.a", 1).expect("");
+        let b = lc.deliver(&QueueTxn::new(), "q", "subs.b", 1).expect("");
         let b_delivery = b[0].delivery_id.clone();
-
-        lc.nack(&QueueTxn::new(), &a[0].delivery_id)
-            .expect("nack a");
+        lc.nack(&QueueTxn::new(), &a[0].delivery_id).expect("");
         assert_eq!(lc.recorded_outcomes(), vec![RetirementOutcome::Requeued]);
-        let a2 = lc
-            .deliver(&QueueTxn::new(), "q", "subs.a", 1)
-            .expect("a redeliver");
+        let a2 = lc.deliver(&QueueTxn::new(), "q", "subs.a", 1).expect("");
         assert_eq!(a2.len(), 1);
         assert_eq!(a2[0].payload, Value::text("shared"));
-        lc.ack(&QueueTxn::new(), &b_delivery)
-            .expect("ack b's original delivery_id");
+        lc.ack(&QueueTxn::new(), &b_delivery).expect("");
     }
-
     #[test]
     fn fanout_terminal_nack_with_dlq_only_retires_caller_group() {
         let store = store_with(&[(1, "orders/42")]);
         let cfg = fanout_config_with(&store, 1, Some("orders.dlq"));
         let lc = QueueLifecycle::new(store, cfg);
-        let a = lc
-            .deliver(&QueueTxn::new(), "q", "subs.a", 1)
-            .expect("deliver a");
-        lc.nack(&QueueTxn::new(), &a[0].delivery_id)
-            .expect("nack a");
-
+        let a = lc.deliver(&QueueTxn::new(), "q", "subs.a", 1).expect("");
+        lc.nack(&QueueTxn::new(), &a[0].delivery_id).expect("");
         assert_eq!(
             lc.recorded_outcomes(),
             vec![RetirementOutcome::MovedToDlq("orders.dlq".to_string())]
@@ -1007,72 +856,52 @@ mod tests {
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .unwrap()
             .is_empty());
-        let b = lc
-            .deliver(&QueueTxn::new(), "q", "subs.b", 1)
-            .expect("deliver b");
+        let b = lc.deliver(&QueueTxn::new(), "q", "subs.b", 1).expect("");
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].payload, Value::text("orders/42"));
     }
-
     #[test]
     fn fanout_terminal_nack_no_dlq_drops_for_caller_group_only() {
         let store = store_with(&[(1, "p")]);
         let cfg = fanout_config_with(&store, 1, None);
         let lc = QueueLifecycle::new(store, cfg);
-        let a = lc
-            .deliver(&QueueTxn::new(), "q", "subs.a", 1)
-            .expect("deliver a");
-        lc.nack(&QueueTxn::new(), &a[0].delivery_id)
-            .expect("nack a");
-
+        let a = lc.deliver(&QueueTxn::new(), "q", "subs.a", 1).expect("");
+        lc.nack(&QueueTxn::new(), &a[0].delivery_id).expect("");
         assert_eq!(lc.recorded_outcomes(), vec![RetirementOutcome::Dropped]);
         assert!(lc.store.dlq_snapshot().is_empty());
         assert!(lc
             .deliver(&QueueTxn::new(), "q", "subs.a", 1)
             .unwrap()
             .is_empty());
-        let b = lc
-            .deliver(&QueueTxn::new(), "q", "subs.b", 1)
-            .expect("deliver b");
+        let b = lc.deliver(&QueueTxn::new(), "q", "subs.b", 1).expect("");
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].payload, Value::text("p"));
     }
-
     #[test]
     fn fanout_does_not_share_pending_across_groups_with_work_semantics() {
         let lc = QueueLifecycle::new(store_with(&[(1, "x"), (2, "y")]), fanout_config());
-
-        let a = lc
-            .deliver(&QueueTxn::new(), "q", "subs.a", 2)
-            .expect("deliver a");
-        let b = lc
-            .deliver(&QueueTxn::new(), "q", "subs.b", 2)
-            .expect("deliver b");
+        let a = lc.deliver(&QueueTxn::new(), "q", "subs.a", 2).expect("");
+        let b = lc.deliver(&QueueTxn::new(), "q", "subs.b", 2).expect("");
         assert_eq!(a.len(), 2);
         assert_eq!(b.len(), 2);
         let a_payloads: Vec<_> = a.iter().map(|d| d.payload.clone()).collect();
         let b_payloads: Vec<_> = b.iter().map(|d| d.payload.clone()).collect();
         assert_eq!(a_payloads, b_payloads);
     }
-
     #[test]
     fn nack_requeue_preserves_attempt_count_across_new_delivery_id() {
         let store = store_with(&[(1, "p")]);
         let cfg = config_with(&store, 3, Some("dlq"));
         let lc = QueueLifecycle::new(store, cfg);
-
         let mut ids = Vec::new();
         for _ in 0..3 {
-            let d = lc
-                .deliver(&QueueTxn::new(), "q", "workers", 1)
-                .expect("deliver");
-            assert_eq!(d.len(), 1, "should always redeliver until retired");
+            let d = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+            assert_eq!(d.len(), 1);
             ids.push(d[0].delivery_id.clone());
-            lc.nack(&QueueTxn::new(), &d[0].delivery_id).expect("nack");
+            lc.nack(&QueueTxn::new(), &d[0].delivery_id).expect("");
         }
         assert_ne!(ids[0], ids[1]);
         assert_ne!(ids[1], ids[2]);
-
         assert_eq!(
             lc.recorded_outcomes(),
             vec![
@@ -1083,14 +912,12 @@ mod tests {
         );
         assert_eq!(lc.store.dlq_snapshot().len(), 1);
     }
-
     fn config_with_lock(lock: Duration) -> LifecycleConfig {
         LifecycleConfig {
             lock_duration: lock,
             ..LifecycleConfig::default()
         }
     }
-
     #[test]
     fn expired_pending_is_reclaimed_lazily_on_next_deliver() {
         let clock = Arc::new(TestClock::new());
@@ -1099,39 +926,28 @@ mod tests {
             config_with_lock(Duration::from_millis(100)),
             clock.clone() as Arc<dyn Clock>,
         );
-
-        let first = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("first");
+        let first = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].payload, Value::text("only"));
         clock.advance(Duration::from_millis(50));
-        let blocked = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("still locked");
-        assert!(blocked.is_empty(), "lock still held — must not redeliver");
+        let blocked = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        assert!(blocked.is_empty());
         clock.advance(Duration::from_millis(60));
-        let second = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("after expiry");
-        assert_eq!(second.len(), 1, "expired lock must release for redelivery");
+        let second = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        assert_eq!(second.len(), 1);
         assert_eq!(second[0].payload, Value::text("only"));
         assert_ne!(second[0].delivery_id, first[0].delivery_id);
     }
-
     #[test]
     fn partial_advance_then_recreate_module_keeps_lock_held() {
         let clock = Arc::new(TestClock::new());
         let store = store_with(&[(1, "in-flight")]);
-
         let lc1 = QueueLifecycle::with_clock(
             store.clone(),
             config_with_lock(Duration::from_secs(30)),
             clock.clone() as Arc<dyn Clock>,
         );
-        let first = lc1
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let first = lc1.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         assert_eq!(first.len(), 1);
         let original_delivery_id = first[0].delivery_id.clone();
         clock.advance(Duration::from_secs(5));
@@ -1140,47 +956,32 @@ mod tests {
             config_with_lock(Duration::from_secs(30)),
             clock.clone() as Arc<dyn Clock>,
         );
-        let again = lc2
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("post-restart deliver");
-        assert!(
-            again.is_empty(),
-            "pending row must survive Module recreation while deadline holds"
-        );
-        lc2.ack(&QueueTxn::new(), &original_delivery_id)
-            .expect("original delivery still ackable");
+        let again = lc2.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
+        assert!(again.is_empty());
+        lc2.ack(&QueueTxn::new(), &original_delivery_id).expect("");
     }
-
     #[test]
     fn peek_returns_available_slice_without_mutating_state() {
         let store = store_with(&[(1, "a"), (2, "b"), (3, "c")]);
         let lc = lifecycle(store);
         let t = QueueTxn::new();
-
         let view = lc.peek("q", 2, &t);
         assert_eq!(view.len(), 2);
         assert_eq!(view[0].message_id, 1);
         assert_eq!(view[0].payload, Value::text("a"));
         assert_eq!(view[1].message_id, 2);
         assert_eq!(view[1].payload, Value::text("b"));
-        let delivered = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let delivered = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].payload, Value::text("a"));
-        assert!(
-            t.recorded_tombstones().is_empty(),
-            "peek must not tombstone"
-        );
+        assert!(t.recorded_tombstones().is_empty());
     }
-
     #[test]
     fn peek_count_zero_returns_empty() {
         let lc = lifecycle(store_with(&[(1, "a")]));
         let got = lc.peek("q", 0, &QueueTxn::new());
         assert!(got.is_empty());
     }
-
     #[test]
     fn peek_unknown_queue_returns_empty() {
         let store = InMemoryQueueStore::new();
@@ -1188,25 +989,20 @@ mod tests {
         let got = lc.peek("missing", 5, &QueueTxn::new());
         assert!(got.is_empty());
     }
-
     #[test]
     fn peek_count_larger_than_available_returns_all() {
         let lc = lifecycle(store_with(&[(1, "a"), (2, "b")]));
         let view = lc.peek("q", 10, &QueueTxn::new());
         assert_eq!(view.len(), 2);
     }
-
     #[test]
     fn peek_skips_pending_messages() {
         let lc = lifecycle(store_with(&[(1, "a"), (2, "b"), (3, "c")]));
-        let _ = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let _ = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         let view = lc.peek("q", 5, &QueueTxn::new());
         let ids: Vec<_> = view.iter().map(|v| v.message_id).collect();
         assert_eq!(ids, vec![2, 3]);
     }
-
     #[test]
     fn peek_carries_per_message_max_attempts() {
         let store = store_with(&[(1, "a"), (2, "b")]);
@@ -1218,156 +1014,121 @@ mod tests {
         assert_eq!(view[1].message_id, 2);
         assert_eq!(view[1].max_attempts, 3);
     }
-
     #[test]
     fn peek_works_on_fanout_queue_and_does_not_mutate() {
         let store = store_with(&[(1, "x"), (2, "y")]);
         let lc = QueueLifecycle::new(store, fanout_config());
-
         let view = lc.peek("q", 5, &QueueTxn::new());
         assert_eq!(view.len(), 2);
         assert_eq!(view[0].payload, Value::text("x"));
         assert_eq!(view[1].payload, Value::text("y"));
-        let a = lc
-            .deliver(&QueueTxn::new(), "q", "subs.a", 2)
-            .expect("deliver a");
-        let b = lc
-            .deliver(&QueueTxn::new(), "q", "subs.b", 2)
-            .expect("deliver b");
+        let a = lc.deliver(&QueueTxn::new(), "q", "subs.a", 2).expect("");
+        let b = lc.deliver(&QueueTxn::new(), "q", "subs.b", 2).expect("");
         assert_eq!(a.len(), 2);
         assert_eq!(b.len(), 2);
     }
-
     #[test]
     fn read_returns_payload_for_pending_delivery_without_locking() {
         let lc = lifecycle(store_with(&[(1, "payload-1")]));
         let t = QueueTxn::new();
-        let delivered = lc.deliver(&t, "q", "workers", 1).expect("deliver");
+        let delivered = lc.deliver(&t, "q", "workers", 1).expect("");
         let id = delivered[0].delivery_id.clone();
         let deadline_before = lc.store_ref().read_lock_deadline(&id);
-
         let got = lc.read(&id, &t);
         assert_eq!(got, Some(Value::text("payload-1")));
         assert_eq!(lc.store_ref().read_lock_deadline(&id), deadline_before);
-        assert!(
-            t.recorded_tombstones().is_empty(),
-            "read must not tombstone"
-        );
-        lc.ack(&QueueTxn::new(), &id)
-            .expect("delivery still ackable after read");
+        assert!(t.recorded_tombstones().is_empty());
+        lc.ack(&QueueTxn::new(), &id).expect("");
     }
-
     #[test]
     fn read_returns_none_for_unknown_delivery() {
         let lc = lifecycle(store_with(&[(1, "p")]));
         assert!(lc.read("does-not-exist", &QueueTxn::new()).is_none());
     }
-
     #[test]
     fn purge_on_empty_queue_returns_zero_and_records_no_tombstones() {
         let store = InMemoryQueueStore::new();
         let lc = QueueLifecycle::new(store, LifecycleConfig::default());
         let t = QueueTxn::new();
-        let n = lc.purge("missing", &t).expect("purge unknown");
+        let n = lc.purge("missing", &t).expect("");
         assert_eq!(n, 0);
         assert!(t.recorded_tombstones().is_empty());
     }
-
     #[test]
     fn purge_on_seeded_queue_with_no_pending_removes_all_and_returns_count() {
         let lc = lifecycle(store_with(&[(1, "a"), (2, "b"), (3, "c")]));
         let t = QueueTxn::new();
-
-        let n = lc.purge("q", &t).expect("purge");
+        let n = lc.purge("q", &t).expect("");
         assert_eq!(n, 3);
-        assert!(
-            lc.store_ref()
-                .available_messages("q", QueueSide::Left)
-                .is_empty(),
-            "no available messages after purge",
-        );
+        assert!(lc
+            .store_ref()
+            .available_messages("q", QueueSide::Left)
+            .is_empty());
         for id in [1u64, 2, 3] {
-            assert!(
-                lc.store_ref().read_message("q", id).is_none(),
-                "message {id} payload should be purged",
-            );
+            assert!(lc.store_ref().read_message("q", id).is_none());
         }
         assert_eq!(
             t.recorded_tombstones(),
             vec![
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 1
                 },
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 2
                 },
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 3
                 },
             ],
         );
     }
-
     #[test]
     fn purge_removes_pending_rows_and_records_tombstone_per_message() {
         let lc = lifecycle(store_with(&[(1, "first"), (2, "second")]));
-        let delivered = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let delivered = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         assert_eq!(delivered.len(), 1);
         let pending_id = delivered[0].delivery_id.clone();
-
         let t = QueueTxn::new();
-        let n = lc.purge("q", &t).expect("purge");
+        let n = lc.purge("q", &t).expect("");
         assert_eq!(n, 2);
-        assert!(
-            lc.store_ref().read_lock_deadline(&pending_id).is_none(),
-            "pending row should be gone after purge",
-        );
+        assert!(lc.store_ref().read_lock_deadline(&pending_id).is_none());
         let t2 = QueueTxn::new();
-        assert_eq!(lc.purge("q", &t2).expect("re-purge"), 0);
+        assert_eq!(lc.purge("q", &t2).expect(""), 0);
         assert!(t2.recorded_tombstones().is_empty());
-
         assert_eq!(
             t.recorded_tombstones(),
             vec![
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 1
                 },
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 2
                 },
             ],
         );
     }
-
     #[test]
     fn purge_on_fanout_queue_tombstones_each_message_once() {
         let lc = QueueLifecycle::new(store_with(&[(1, "shared"), (2, "other")]), fanout_config());
-        let _a = lc
-            .deliver(&QueueTxn::new(), "q", "subs.a", 2)
-            .expect("deliver a");
-        let _b = lc
-            .deliver(&QueueTxn::new(), "q", "subs.b", 2)
-            .expect("deliver b");
-
+        let _a = lc.deliver(&QueueTxn::new(), "q", "subs.a", 2).expect("");
+        let _b = lc.deliver(&QueueTxn::new(), "q", "subs.b", 2).expect("");
         let t = QueueTxn::new();
-        let n = lc.purge("q", &t).expect("purge");
-        assert_eq!(n, 2, "two unique message ids — not four pending rows");
+        let n = lc.purge("q", &t).expect("");
+        assert_eq!(n, 2);
         assert_eq!(
             t.recorded_tombstones(),
             vec![
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 1
                 },
                 TombstoneRecord {
-                    queue: "q".to_string(),
+                    queue: "q".into(),
                     message_id: 2
                 },
             ],
@@ -1381,7 +1142,6 @@ mod tests {
             .unwrap()
             .is_empty());
     }
-
     fn lifecycle_with_clock(
         store: InMemoryQueueStore,
         cfg: LifecycleConfig,
@@ -1389,20 +1149,14 @@ mod tests {
     ) -> QueueLifecycle<InMemoryQueueStore> {
         QueueLifecycle::with_clock(store, cfg, clock as Arc<dyn Clock>)
     }
-
     #[test]
     fn claim_on_queue_with_no_pending_returns_empty() {
         let lc = lifecycle(store_with(&[(1, "a")]));
-        let claimed = lc
-            .claim("q", "consumer-x", 0, &QueueTxn::new())
-            .expect("claim");
+        let claimed = lc.claim("q", "consumer-x", 0, &QueueTxn::new()).expect("");
         assert!(claimed.is_empty());
-        let claimed = lc
-            .claim("missing", "c", 0, &QueueTxn::new())
-            .expect("claim");
+        let claimed = lc.claim("missing", "c", 0, &QueueTxn::new()).expect("");
         assert!(claimed.is_empty());
     }
-
     #[test]
     fn claim_on_idle_but_not_expired_returns_empty() {
         let clock = Arc::new(TestClock::new());
@@ -1415,23 +1169,16 @@ mod tests {
             },
             clock.clone(),
         );
-
-        let d = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let d = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         let original_deadline = lc.store_ref().read_lock_deadline(&d[0].delivery_id);
-
         clock.advance(Duration::from_secs(5));
-        let claimed = lc
-            .claim("q", "consumer-x", 0, &QueueTxn::new())
-            .expect("claim");
-        assert!(claimed.is_empty(), "lock still held; nothing to claim");
+        let claimed = lc.claim("q", "consumer-x", 0, &QueueTxn::new()).expect("");
+        assert!(claimed.is_empty());
         assert_eq!(
             lc.store_ref().read_lock_deadline(&d[0].delivery_id),
             original_deadline
         );
     }
-
     #[test]
     fn claim_on_expired_delivery_reassigns_and_bumps_attempt() {
         let clock = Arc::new(TestClock::new());
@@ -1445,37 +1192,17 @@ mod tests {
             },
             clock.clone(),
         );
-
-        let d = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let d = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         let id = d[0].delivery_id.clone();
-        let pre_deadline = lc
-            .store_ref()
-            .read_lock_deadline(&id)
-            .expect("pre-deadline");
+        let pre_deadline = lc.store_ref().read_lock_deadline(&id).expect("");
         clock.advance(Duration::from_millis(500));
         let t = QueueTxn::new();
-        let claimed = lc.claim("q", "consumer-x", 100, &t).expect("claim");
-        assert_eq!(
-            claimed,
-            vec![id.clone()],
-            "expired delivery must be claimed"
-        );
-        let post_deadline = lc
-            .store_ref()
-            .read_lock_deadline(&id)
-            .expect("post-deadline");
-        assert!(
-            post_deadline > pre_deadline,
-            "deadline must move forward on claim"
-        );
-        assert!(
-            t.recorded_tombstones().is_empty(),
-            "happy-path claim must not tombstone"
-        );
+        let claimed = lc.claim("q", "consumer-x", 100, &t).expect("");
+        assert_eq!(claimed, vec![id.clone()]);
+        let post_deadline = lc.store_ref().read_lock_deadline(&id).expect("");
+        assert!(post_deadline > pre_deadline);
+        assert!(t.recorded_tombstones().is_empty());
     }
-
     #[test]
     fn claim_that_exhausts_attempts_retires_delivery() {
         let clock = Arc::new(TestClock::new());
@@ -1489,28 +1216,21 @@ mod tests {
             },
             clock.clone(),
         );
-
-        let d = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let d = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         let id = d[0].delivery_id.clone();
         clock.advance(Duration::from_millis(500));
         let c1 = lc
             .claim("q", "consumer-x", 100, &QueueTxn::new())
-            .expect("claim-1");
+            .expect("");
         assert_eq!(c1, vec![id.clone()]);
         clock.advance(Duration::from_millis(500));
         let t = QueueTxn::new();
-        let c2 = lc.claim("q", "consumer-y", 100, &t).expect("claim-2");
-        assert!(c2.is_empty(), "exhausted delivery must not be returned");
-        assert!(
-            lc.store_ref().read_lock_deadline(&id).is_none(),
-            "pending row must be gone after retirement",
-        );
+        let c2 = lc.claim("q", "consumer-y", 100, &t).expect("");
+        assert!(c2.is_empty());
+        assert!(lc.store_ref().read_lock_deadline(&id).is_none());
         assert_eq!(lc.recorded_outcomes(), vec![RetirementOutcome::Dropped],);
         assert_eq!(t.recorded_tombstones().len(), 1);
     }
-
     #[test]
     fn claim_that_exhausts_attempts_with_dlq_target_promotes_to_dlq() {
         let clock = Arc::new(TestClock::new());
@@ -1520,27 +1240,22 @@ mod tests {
             store,
             LifecycleConfig {
                 lock_duration: Duration::from_millis(100),
-                dlq_target: Some("q.dlq".to_string()),
+                dlq_target: Some("q.dlq".into()),
                 ..LifecycleConfig::default()
             },
             clock.clone(),
         );
-
-        let d = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let d = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         let _id = d[0].delivery_id.clone();
-
         clock.advance(Duration::from_millis(500));
         let _ = lc
             .claim("q", "consumer-x", 100, &QueueTxn::new())
-            .expect("claim-1");
+            .expect("");
         clock.advance(Duration::from_millis(500));
         let c2 = lc
             .claim("q", "consumer-y", 100, &QueueTxn::new())
-            .expect("claim-2");
+            .expect("");
         assert!(c2.is_empty());
-
         assert_eq!(
             lc.recorded_outcomes(),
             vec![RetirementOutcome::MovedToDlq("q.dlq".to_string())],
@@ -1550,7 +1265,6 @@ mod tests {
         assert_eq!(dlq[0].target, "q.dlq");
         assert_eq!(dlq[0].original, Value::text("payload"));
     }
-
     #[test]
     fn claim_respects_min_idle_threshold_per_delivery() {
         let clock = Arc::new(TestClock::new());
@@ -1563,44 +1277,31 @@ mod tests {
             },
             clock.clone(),
         );
-
-        let d = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 2)
-            .expect("deliver");
+        let d = lc.deliver(&QueueTxn::new(), "q", "workers", 2).expect("");
         assert_eq!(d.len(), 2);
         clock.advance(Duration::from_millis(150));
         let none = lc
             .claim("q", "consumer-x", 200, &QueueTxn::new())
-            .expect("strict");
-        assert!(
-            none.is_empty(),
-            "min_idle 200ms not yet satisfied past deadline"
-        );
-        let both = lc
-            .claim("q", "consumer-x", 0, &QueueTxn::new())
-            .expect("loose");
+            .expect("");
+        assert!(none.is_empty());
+        let both = lc.claim("q", "consumer-x", 0, &QueueTxn::new()).expect("");
         assert_eq!(both.len(), 2);
     }
-
     #[test]
     fn read_returns_none_after_ack() {
         let lc = lifecycle(store_with(&[(1, "p")]));
         let t = QueueTxn::new();
-        let delivered = lc.deliver(&t, "q", "workers", 1).expect("deliver");
+        let delivered = lc.deliver(&t, "q", "workers", 1).expect("");
         let id = delivered[0].delivery_id.clone();
-        lc.ack(&t, &id).expect("ack");
-        assert!(
-            lc.read(&id, &QueueTxn::new()).is_none(),
-            "retired delivery must not be readable",
-        );
+        lc.ack(&t, &id).expect("");
+        assert!(lc.read(&id, &QueueTxn::new()).is_none());
     }
-
     #[test]
     fn group_read_returns_legacy_projection_in_work_mode() {
         let lc = lifecycle(store_with(&[(1, "first"), (2, "second")]));
         let got = lc
             .group_read(&QueueTxn::new(), "q", "workers", "consumer-1", 2)
-            .expect("group_read");
+            .expect("");
         assert_eq!(got.len(), 2);
         assert!(!got[0].delivery_id.is_empty());
         assert!(!got[1].delivery_id.is_empty());
@@ -1611,7 +1312,7 @@ mod tests {
                 delivery_id: got[0].delivery_id.clone(),
                 message_id: 1,
                 payload: Value::text("first"),
-                consumer: "consumer-1".to_string(),
+                consumer: "consumer-1".into(),
                 delivery_count: 1,
             },
         );
@@ -1621,36 +1322,33 @@ mod tests {
                 delivery_id: got[1].delivery_id.clone(),
                 message_id: 2,
                 payload: Value::text("second"),
-                consumer: "consumer-1".to_string(),
+                consumer: "consumer-1".into(),
                 delivery_count: 1,
             },
         );
     }
-
     #[test]
     fn group_read_message_id_is_entity_id_not_opaque_delivery_id() {
         let lc = lifecycle(store_with(&[(7, "payload")]));
         let got = lc
             .group_read(&QueueTxn::new(), "q", "workers", "c", 1)
-            .expect("group_read");
+            .expect("");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].message_id, 7);
     }
-
     #[test]
     fn group_read_count_zero_and_unknown_queue_are_empty() {
         let lc = lifecycle(store_with(&[(1, "a")]));
         assert!(lc
             .group_read(&QueueTxn::new(), "q", "workers", "c", 0)
-            .expect("zero")
+            .expect("")
             .is_empty());
         let empty = QueueLifecycle::new(InMemoryQueueStore::new(), LifecycleConfig::default());
         assert!(empty
             .group_read(&QueueTxn::new(), "missing", "workers", "c", 5)
-            .expect("missing")
+            .expect("")
             .is_empty());
     }
-
     #[test]
     fn group_read_work_redelivery_bumps_delivery_count() {
         let clock = Arc::new(TestClock::new());
@@ -1661,33 +1359,25 @@ mod tests {
         );
         let first = lc
             .group_read(&QueueTxn::new(), "q", "workers", "c1", 1)
-            .expect("first");
+            .expect("");
         assert_eq!(first[0].delivery_count, 1);
-
         clock.advance(Duration::from_millis(150));
         let second = lc
             .group_read(&QueueTxn::new(), "q", "workers", "c2", 1)
-            .expect("second");
+            .expect("");
         assert_eq!(second[0].message_id, 1);
-        assert_eq!(
-            second[0].consumer, "c2",
-            "consumer echoes the latest reader"
-        );
-        assert_eq!(
-            second[0].delivery_count, 2,
-            "redelivery bumps the persistent attempt counter",
-        );
+        assert_eq!(second[0].consumer, "c2");
+        assert_eq!(second[0].delivery_count, 2);
     }
-
     #[test]
     fn group_read_fanout_delivery_count_is_one_per_group() {
         let lc = QueueLifecycle::new(store_with(&[(1, "shared")]), fanout_config());
         let a = lc
             .group_read(&QueueTxn::new(), "q", "subs.a", "c-a", 1)
-            .expect("read a");
+            .expect("");
         let b = lc
             .group_read(&QueueTxn::new(), "q", "subs.b", "c-b", 1)
-            .expect("read b");
+            .expect("");
         assert_eq!(a[0].delivery_count, 1);
         assert_eq!(a[0].consumer, "c-a");
         assert_eq!(b[0].delivery_count, 1);
@@ -1695,7 +1385,6 @@ mod tests {
         assert_eq!(a[0].message_id, 1);
         assert_eq!(b[0].message_id, 1);
     }
-
     #[test]
     fn group_read_routes_over_budget_message_to_dlq_without_returning_it() {
         let clock = Arc::new(TestClock::new());
@@ -1705,24 +1394,20 @@ mod tests {
             store,
             LifecycleConfig {
                 lock_duration: Duration::from_millis(100),
-                dlq_target: Some("q.dlq".to_string()),
+                dlq_target: Some("q.dlq".into()),
                 ..LifecycleConfig::default()
             },
             clock.clone() as Arc<dyn Clock>,
         );
         let first = lc
             .group_read(&QueueTxn::new(), "q", "workers", "c", 1)
-            .expect("first");
+            .expect("");
         assert_eq!(first[0].delivery_count, 1);
-
         clock.advance(Duration::from_millis(150));
         let second = lc
             .group_read(&QueueTxn::new(), "q", "workers", "c", 1)
-            .expect("second");
-        assert!(
-            second.is_empty(),
-            "over-budget message must not be returned"
-        );
+            .expect("");
+        assert!(second.is_empty());
         assert_eq!(
             lc.recorded_outcomes(),
             vec![RetirementOutcome::MovedToDlq("q.dlq".to_string())],
@@ -1731,7 +1416,6 @@ mod tests {
         assert_eq!(dlq.len(), 1);
         assert_eq!(dlq[0].original, Value::text("doomed"));
     }
-
     #[test]
     fn claim_delivering_returns_legacy_projection_with_new_consumer() {
         let clock = Arc::new(TestClock::new());
@@ -1745,31 +1429,24 @@ mod tests {
             },
             clock.clone(),
         );
-        let _ = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let _ = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         clock.advance(Duration::from_millis(500));
-
         let claimed = lc
             .claim_delivering("q", "consumer-z", 100, &QueueTxn::new())
-            .expect("claim_delivering");
+            .expect("");
         assert_eq!(claimed.len(), 1);
-        assert!(
-            !claimed[0].delivery_id.is_empty(),
-            "claim_delivering must preserve the lifecycle delivery identity",
-        );
+        assert!(!claimed[0].delivery_id.is_empty());
         assert_eq!(
             claimed[0],
             DeliveredMessage {
                 delivery_id: claimed[0].delivery_id.clone(),
                 message_id: 1,
                 payload: Value::text("payload"),
-                consumer: "consumer-z".to_string(),
+                consumer: "consumer-z".into(),
                 delivery_count: 2,
             },
         );
     }
-
     #[test]
     fn claim_delivering_and_claim_agree_on_which_deliveries_are_stolen() {
         let clock = Arc::new(TestClock::new());
@@ -1782,20 +1459,17 @@ mod tests {
             },
             clock.clone(),
         );
-        let _ = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let _ = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         clock.advance(Duration::from_secs(5));
         assert!(lc
             .claim("q", "x", 0, &QueueTxn::new())
-            .expect("handles")
+            .expect("")
             .is_empty());
         assert!(lc
             .claim_delivering("q", "x", 0, &QueueTxn::new())
-            .expect("projection")
+            .expect("")
             .is_empty());
     }
-
     #[test]
     fn claim_delivering_skips_exhausted_delivery() {
         let clock = Arc::new(TestClock::new());
@@ -1809,21 +1483,18 @@ mod tests {
             },
             clock.clone(),
         );
-        let _ = lc
-            .deliver(&QueueTxn::new(), "q", "workers", 1)
-            .expect("deliver");
+        let _ = lc.deliver(&QueueTxn::new(), "q", "workers", 1).expect("");
         clock.advance(Duration::from_millis(500));
         let c1 = lc
             .claim_delivering("q", "cx", 100, &QueueTxn::new())
-            .expect("claim-1");
+            .expect("");
         assert_eq!(c1.len(), 1);
         assert_eq!(c1[0].delivery_count, 2);
-
         clock.advance(Duration::from_millis(500));
         let c2 = lc
             .claim_delivering("q", "cy", 100, &QueueTxn::new())
-            .expect("claim-2");
-        assert!(c2.is_empty(), "exhausted delivery must not be returned");
+            .expect("");
+        assert!(c2.is_empty());
         assert_eq!(lc.recorded_outcomes(), vec![RetirementOutcome::Dropped]);
     }
 }

@@ -28,25 +28,20 @@ fn hypertable_chunk_metadata_survives_restart() {
     let q = &rt;
     let day0 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
+        .expect("")
         .as_nanos() as u64
         / DAY_NS
         * DAY_NS;
-
     q.exec("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d' TTL '7d'");
     {
         let db = rt.db();
         let reg = db.hypertables();
         for t in [day0 + 10, day0 + 100, day0 + DAY_NS - 1] {
-            reg.route("metrics", t).expect("route day-0");
+            reg.route("metrics", t).expect("");
         }
-        reg.route("metrics", day0 + DAY_NS + 5)
-            .expect("route day-1");
-        reg.route("metrics", day0 + 2 * DAY_NS + 9)
-            .expect("route day-2");
-        let last = reg
-            .route("metrics", day0 + 5 * DAY_NS)
-            .expect("route day-5");
+        reg.route("metrics", day0 + DAY_NS + 5).expect("");
+        reg.route("metrics", day0 + 2 * DAY_NS + 9).expect("");
+        let last = reg.route("metrics", day0 + 5 * DAY_NS).expect("");
         assert!(reg.seal_chunk(&last));
         assert!(reg.set_chunk_ttl_ns(&last, Some(3 * HOUR_NS)));
     }
@@ -57,20 +52,12 @@ fn hypertable_chunk_metadata_survives_restart() {
         .iter()
         .map(chunk_fingerprint)
         .collect();
-    assert_eq!(before.len(), 4, "four chunks allocated pre-restart");
+    assert_eq!(before.len(), 4);
     let rt = checkpoint_and_reopen(&path, rt);
-    let spec = rt
-        .db()
-        .hypertables()
-        .get("metrics")
-        .expect("hypertable spec recovered after restart");
+    let spec = rt.db().hypertables().get("metrics").expect("");
     assert_eq!(spec.time_column, "ts");
     assert_eq!(spec.chunk_interval_ns, DAY_NS);
-    assert_eq!(
-        spec.default_ttl_ns,
-        Some(7 * DAY_NS),
-        "default TTL recovered after restart"
-    );
+    assert_eq!(spec.default_ttl_ns, Some(7 * DAY_NS));
     let after: Vec<_> = rt
         .db()
         .hypertables()
@@ -78,37 +65,25 @@ fn hypertable_chunk_metadata_survives_restart() {
         .iter()
         .map(chunk_fingerprint)
         .collect();
-    assert_eq!(
-        after, before,
-        "chunk metadata must be recovered identical to pre-restart"
-    );
+    assert_eq!(after, before);
     let recovered = rt.db().hypertables().show_chunks("metrics");
     let last = recovered
         .iter()
         .find(|c| c.id.start_ns == day0 + 5 * DAY_NS)
-        .expect("day-5 chunk recovered");
-    assert!(last.sealed, "sealed flag must survive restart");
+        .expect("");
+    assert!(last.sealed);
     assert_eq!(last.ttl_override_ns, Some(3 * HOUR_NS));
     let db = rt.db();
     let reg = db.hypertables();
-    let routed = reg
-        .route("metrics", day0 + 42)
-        .expect("route after restart");
-    assert_eq!(routed.start_ns, day0, "post-restart write routes to day-0");
-    assert_eq!(
-        reg.show_chunks("metrics").len(),
-        4,
-        "post-restart write must not allocate a new chunk"
-    );
+    let routed = reg.route("metrics", day0 + 42).expect("");
+    assert_eq!(routed.start_ns, day0);
+    assert_eq!(reg.show_chunks("metrics").len(), 4);
     let first = reg
         .show_chunks("metrics")
         .into_iter()
         .find(|c| c.id.start_ns == day0)
-        .expect("day-0 chunk");
-    assert_eq!(
-        first.row_count, 4,
-        "3 pre-restart rows + 1 post-restart row in day-0 chunk"
-    );
+        .expect("");
+    assert_eq!(first.row_count, 4);
 }
 
 #[test]
@@ -117,10 +92,6 @@ fn non_hypertable_database_persists_no_hypertables() {
     let rt = path.open_runtime();
     let q = &rt;
     q.exec("CREATE TABLE plain (id INTEGER, name TEXT)");
-
     let rt = checkpoint_and_reopen(&path, rt);
-    assert!(
-        rt.db().hypertables().is_empty(),
-        "no hypertables should be registered after restart"
-    );
+    assert!(rt.db().hypertables().is_empty());
 }

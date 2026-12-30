@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
-
 import '../conn.dart';
 import '../routing.dart' show TopologySource, topologyFeature, topologyKind, decodeTopology;
 import '../errors.dart';
@@ -10,9 +9,7 @@ import '../options.dart';
 import 'codec.dart';
 import 'frame.dart';
 import 'value_codec.dart';
-
 typedef _Stream = Socket;
-
 class RedwireConn implements Conn, TopologySource {
   RedwireConn._(this._socket, this._zstd) {
     _subscription = _socket.listen(
@@ -22,21 +19,17 @@ class RedwireConn implements Conn, TopologySource {
       cancelOnError: true,
     );
   }
-
   final _Stream _socket;
   final ZstdCodec? _zstd;
   late final StreamSubscription<Uint8List> _subscription;
-
   final BytesBuilder _buffer = BytesBuilder(copy: false);
   final List<Completer<Frame>> _waiters = <Completer<Frame>>[];
   final Lock _writeLock = Lock();
-
   Object? _error;
   bool _eof = false;
   bool _closed = false;
   int _nextCorr = 1;
   int _serverFeatures = 0;
-
   static Future<RedwireConn> connect({
     required String host,
     required int port,
@@ -55,7 +48,6 @@ class RedwireConn implements Conn, TopologySource {
       timeout: timeout,
     );
     socket.setOption(SocketOption.tcpNoDelay, true);
-
     final conn = RedwireConn._(socket, zstd);
     try {
       await conn._handshake(
@@ -69,7 +61,6 @@ class RedwireConn implements Conn, TopologySource {
       rethrow;
     }
   }
-
   static Future<_Stream> _openSocket({
     required String host,
     required int port,
@@ -90,7 +81,6 @@ class RedwireConn implements Conn, TopologySource {
       timeout: timeout,
     );
   }
-
   Future<void> _handshake({
     required String? token,
     required String clientName,
@@ -98,7 +88,6 @@ class RedwireConn implements Conn, TopologySource {
   }) async {
     _socket.add([MAGIC, SUPPORTED_VERSION]);
     await _socket.flush();
-
     final methods = token != null ? ['bearer'] : ['anonymous', 'bearer'];
     final hello = utf8.encode(jsonEncode({
       'versions': [SUPPORTED_VERSION],
@@ -107,7 +96,6 @@ class RedwireConn implements Conn, TopologySource {
       'client_name': clientName,
     }));
     await _writeFrame(MessageKind.hello, _next(), Uint8List.fromList(hello));
-
     final ack = await _readFrame(timeout);
     if (ack.kind == MessageKind.authFail) {
       throw AuthRefused(_jsonReason(ack.payload) ?? 'AuthFail at HelloAck');
@@ -123,7 +111,6 @@ class RedwireConn implements Conn, TopologySource {
       throw ProtocolError('HelloAck missing `auth` field');
     }
     final helloFeatures = _featuresOf(ackParsed);
-
     Uint8List respPayload;
     if (chosen == 'anonymous') {
       respPayload = Uint8List(0);
@@ -142,7 +129,6 @@ class RedwireConn implements Conn, TopologySource {
       );
     }
     await _writeFrame(MessageKind.authResponse, _next(), respPayload);
-
     final fin = await _readFrame(timeout);
     if (fin.kind == MessageKind.authFail) {
       throw AuthRefused(_jsonReason(fin.payload) ?? 'auth refused');
@@ -154,10 +140,8 @@ class RedwireConn implements Conn, TopologySource {
     }
     _serverFeatures = helloFeatures | _featuresOf(_jsonOf(fin.payload));
   }
-
   bool get supportsParams =>
       (_serverFeatures & FEATURE_PARAMS) == FEATURE_PARAMS;
-
   @override
   Future<Uint8List> query(String sql, {List<Object?>? params}) async {
     final queryParams = params ?? const <Object?>[];
@@ -174,7 +158,6 @@ class RedwireConn implements Conn, TopologySource {
     final resp = await _request(kind, payload);
     return _expectResultOrError(resp);
   }
-
   @override
   Future<Uint8List> insert(
     String collection,
@@ -187,7 +170,6 @@ class RedwireConn implements Conn, TopologySource {
     final resp = await _request(MessageKind.bulkInsert, Uint8List.fromList(body));
     return _expectBulkOrError(resp);
   }
-
   @override
   Future<Uint8List> bulkInsert(
     String collection,
@@ -200,14 +182,12 @@ class RedwireConn implements Conn, TopologySource {
     final resp = await _request(MessageKind.bulkInsert, Uint8List.fromList(body));
     return _expectBulkOrError(resp);
   }
-
   @override
   Future<Uint8List> get(String collection, String id) async {
     final body = utf8.encode(jsonEncode({'collection': collection, 'id': id}));
     final resp = await _request(MessageKind.get, Uint8List.fromList(body));
     return _expectResultOrError(resp);
   }
-
   @override
   Future<Uint8List> delete(String collection, String id) async {
     final body = utf8.encode(jsonEncode({'collection': collection, 'id': id}));
@@ -220,7 +200,6 @@ class RedwireConn implements Conn, TopologySource {
       'expected DeleteOk/Error, got ${MessageKind.name(resp.kind)}',
     );
   }
-
   @override
   Future<void> ping() async {
     final resp = await _request(MessageKind.ping, Uint8List(0));
@@ -230,7 +209,6 @@ class RedwireConn implements Conn, TopologySource {
       );
     }
   }
-
   @override
   Future<void> close() async {
     if (_closed) return;
@@ -249,13 +227,11 @@ class RedwireConn implements Conn, TopologySource {
       _waiters.removeAt(0).completeError(err);
     }
   }
-
   int _next() {
     final c = _nextCorr;
     _nextCorr = (_nextCorr + 1) & 0x7FFFFFFFFFFFFFFF;
     return c;
   }
-
   @override
   Future<Map<String, dynamic>?> topology(String protocol) async {
     if ((_serverFeatures & topologyFeature) == 0) return null;
@@ -263,7 +239,6 @@ class RedwireConn implements Conn, TopologySource {
     if (response.kind != MessageKind.result) throw ProtocolError('invalid topology reply');
     return decodeTopology(response.payload);
   }
-
   Future<Frame> _request(int kind, Uint8List payload) async {
     if (_closed) {
       throw RedDBError('CONNECTION_CLOSED', 'connection already closed');
@@ -274,14 +249,12 @@ class RedwireConn implements Conn, TopologySource {
       return _readFrame(const Duration(seconds: 30));
     });
   }
-
   Future<void> _writeFrame(int kind, int corr, Uint8List payload) async {
     final frame = Frame(kind: kind, correlationId: corr, payload: payload);
     final bytes = encodeFrame(frame, zstd: _zstd);
     _socket.add(bytes);
     await _socket.flush();
   }
-
   Future<Frame> _readFrame(Duration timeout) {
     if (_error != null) return Future.error(_error!);
     final c = Completer<Frame>();
@@ -295,22 +268,18 @@ class RedwireConn implements Conn, TopologySource {
       throw RedDBError('TIMEOUT', 'redwire read timed out after $timeout');
     });
   }
-
   void _onData(Uint8List chunk) {
     _buffer.add(chunk);
     _tryDeliver();
   }
-
   void _onError(Object err, [StackTrace? st]) {
     _error = err;
     _flushWaitersWithError(err);
   }
-
   void _onDone() {
     _eof = true;
     _flushWaitersWithEof();
   }
-
   void _tryDeliver() {
     while (_waiters.isNotEmpty && _buffer.length >= FRAME_HEADER_SIZE) {
       final all = _buffer.toBytes();
@@ -336,7 +305,6 @@ class RedwireConn implements Conn, TopologySource {
       _waiters.removeAt(0).complete(r.frame);
     }
   }
-
   void _flushWaitersWithEof() {
     if (_waiters.isEmpty) return;
     if (_buffer.length > 0) {
@@ -346,13 +314,11 @@ class RedwireConn implements Conn, TopologySource {
     final err = _error ?? RedDBError('CONNECTION_CLOSED', 'connection closed');
     _flushWaitersWithError(err);
   }
-
   void _flushWaitersWithError(Object err) {
     while (_waiters.isNotEmpty) {
       _waiters.removeAt(0).completeError(err);
     }
   }
-
   Uint8List _expectResultOrError(Frame resp) {
     if (resp.kind == MessageKind.result) return resp.payload;
     if (resp.kind == MessageKind.error) {
@@ -362,7 +328,6 @@ class RedwireConn implements Conn, TopologySource {
       'expected Result/Error, got ${MessageKind.name(resp.kind)}',
     );
   }
-
   Uint8List _expectBulkOrError(Frame resp) {
     if (resp.kind == MessageKind.bulkOk) return resp.payload;
     if (resp.kind == MessageKind.error) {
@@ -372,7 +337,6 @@ class RedwireConn implements Conn, TopologySource {
       'expected BulkOk/Error, got ${MessageKind.name(resp.kind)}',
     );
   }
-
   static Object? _jsonOf(Uint8List bytes) {
     if (bytes.isEmpty) return null;
     try {
@@ -381,7 +345,6 @@ class RedwireConn implements Conn, TopologySource {
       return null;
     }
   }
-
   static int _featuresOf(Object? value) {
     if (value is! Map) return 0;
     final raw = value['features'];
@@ -390,17 +353,14 @@ class RedwireConn implements Conn, TopologySource {
     if (raw is String) return int.tryParse(raw) ?? 0;
     return 0;
   }
-
   static String? _jsonReason(Uint8List bytes) {
     final v = _jsonOf(bytes);
     if (v is Map && v['reason'] is String) return v['reason'] as String;
     return null;
   }
 }
-
 class Lock {
   Future<void> _last = Future.value();
-
   Future<T> synchronized<T>(Future<T> Function() body) {
     final completer = Completer<T>();
     final prev = _last;

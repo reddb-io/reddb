@@ -1,4 +1,6 @@
 use super::*;
+use crate::replication::ReplicationRole;
+use reddb_wire::replication::{RejoinRewindConfirmation, RejoinRewindConfirmationReply};
 
 impl RedDBServer {
     pub(crate) fn handle_replication_status(&self) -> HttpResponse {
@@ -10,44 +12,23 @@ impl RedDBServer {
             JsonValue::Number(self.runtime.current_replication_term() as f64),
         );
         let profile = db.options().replication.failover_profile;
-        let mut profile_json = Map::new();
-        profile_json.insert(
-            "name".to_string(),
-            JsonValue::String(profile.name_str().to_string()),
-        );
-        profile_json.insert(
-            "lease_window_ms".to_string(),
-            JsonValue::Number(profile.lease_window_ms as f64),
-        );
-        profile_json.insert(
-            "member_health_score_threshold".to_string(),
-            JsonValue::Number(profile.member_health_score_threshold as f64),
-        );
-        profile_json.insert(
-            "promotion_grace_ms".to_string(),
-            JsonValue::Number(profile.promotion_grace_ms as f64),
-        );
-        profile_json.insert(
-            "max_clock_drift_ms".to_string(),
-            JsonValue::Number(profile.max_clock_drift_ms as f64),
-        );
-        profile_json.insert(
-            "lease_safety_margin_ms".to_string(),
-            JsonValue::Number(profile.lease_safety_margin_ms() as f64),
-        );
         object.insert(
             "failover_profile".to_string(),
-            JsonValue::Object(profile_json),
+            crate::json!({
+                "name": profile.name_str().to_string(),
+                "lease_window_ms": profile.lease_window_ms as f64,
+                "member_health_score_threshold": profile.member_health_score_threshold as f64,
+                "promotion_grace_ms": profile.promotion_grace_ms as f64,
+                "max_clock_drift_ms": profile.max_clock_drift_ms as f64,
+                "lease_safety_margin_ms": profile.lease_safety_margin_ms() as f64,
+            }),
         );
         match self.runtime.replication_role() {
-            crate::replication::ReplicationRole::Standalone => {
-                object.insert(
-                    "role".to_string(),
-                    JsonValue::String("standalone".to_string()),
-                );
+            ReplicationRole::Standalone => {
+                object.insert("role".to_string(), JsonValue::String("standalone".into()));
             }
-            crate::replication::ReplicationRole::Primary => {
-                object.insert("role".to_string(), JsonValue::String("primary".to_string()));
+            ReplicationRole::Primary => {
+                object.insert("role".to_string(), JsonValue::String("primary".into()));
                 object.insert("is_leader".to_string(), JsonValue::Bool(true));
                 object.insert(
                     "leader".to_string(),
@@ -93,23 +74,12 @@ impl RedDBServer {
                         .replica_snapshots()
                         .into_iter()
                         .map(|replica| {
-                            let mut replica_json = Map::new();
-                            replica_json
-                                .insert("id".to_string(), JsonValue::String(replica.id.clone()));
-                            replica_json.insert(
-                                "last_acked_lsn".to_string(),
-                                JsonValue::Number(replica.last_acked_lsn as f64),
-                            );
-                            replica_json.insert(
-                                "last_sent_lsn".to_string(),
-                                JsonValue::Number(replica.last_sent_lsn as f64),
-                            );
-                            replica_json.insert(
-                                "lag_lsn".to_string(),
-                                JsonValue::Number(
-                                    head_lsn.saturating_sub(replica.last_acked_lsn) as f64
-                                ),
-                            );
+                            let mut replica_json = crate::json_map!({
+                                "id": replica.id.clone(),
+                                "last_acked_lsn": replica.last_acked_lsn as f64,
+                                "last_sent_lsn": replica.last_sent_lsn as f64,
+                                "lag_lsn": head_lsn.saturating_sub(replica.last_acked_lsn) as f64,
+                            });
                             let lag_ms = now_ms.saturating_sub(replica.last_seen_at_unix_ms);
                             replica_json.insert(
                                 "lag_seconds".to_string(),
@@ -175,23 +145,12 @@ impl RedDBServer {
                         .slot_snapshots()
                         .into_iter()
                         .map(|slot| {
-                            let mut slot_json = Map::new();
-                            slot_json.insert(
-                                "id".to_string(),
-                                JsonValue::String(slot.replica_id.clone()),
-                            );
-                            slot_json.insert(
-                                "restart_lsn".to_string(),
-                                JsonValue::Number(slot.restart_lsn as f64),
-                            );
-                            slot_json.insert(
-                                "confirmed_lsn".to_string(),
-                                JsonValue::Number(slot.confirmed_lsn() as f64),
-                            );
-                            slot_json.insert(
-                                "invalidated".to_string(),
-                                JsonValue::Bool(slot.invalidation_reason.is_some()),
-                            );
+                            let mut slot_json = crate::json_map!({
+                                "id": slot.replica_id.clone(),
+                                "restart_lsn": slot.restart_lsn as f64,
+                                "confirmed_lsn": slot.confirmed_lsn() as f64,
+                                "invalidated": slot.invalidation_reason.is_some(),
+                            });
                             if let Some(reason) = slot.invalidation_reason {
                                 slot_json.insert(
                                     "invalidation_reason".to_string(),
@@ -204,8 +163,8 @@ impl RedDBServer {
                     object.insert("slots".to_string(), JsonValue::Array(slots));
                 }
             }
-            crate::replication::ReplicationRole::Replica { primary_addr } => {
-                object.insert("role".to_string(), JsonValue::String("replica".to_string()));
+            ReplicationRole::Replica { primary_addr } => {
+                object.insert("role".to_string(), JsonValue::String("replica".into()));
                 object.insert("is_leader".to_string(), JsonValue::Bool(false));
                 object.insert(
                     "leader".to_string(),
@@ -279,27 +238,22 @@ impl RedDBServer {
                 );
             }
         }
-
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_admin_replication_confirm_rewind(&self, body: Vec<u8>) -> HttpResponse {
         if !matches!(
             self.runtime.write_gate().role(),
-            crate::replication::ReplicationRole::Replica { .. }
+            ReplicationRole::Replica { .. }
         ) {
             return json_error(409, "rejoin rewind confirmation only allowed on a replica");
         }
-
         if self.runtime.config_string("replication.state", "") != "rejoin_rewind_required" {
             return json_error(409, "replica is not waiting for a confirmed rejoin rewind");
         }
-
-        let confirmation =
-            match reddb_wire::replication::RejoinRewindConfirmation::decode_json(&body) {
-                Ok(confirmation) => confirmation,
-                Err(err) => return json_error(400, err.to_string()),
-            };
+        let confirmation = match RejoinRewindConfirmation::decode_json(&body) {
+            Ok(confirmation) => confirmation,
+            Err(err) => return json_error(400, err.to_string()),
+        };
         let target_timeline = confirmation.target_timeline;
         let rewind_to_lsn = confirmation.rewind_to_lsn;
         if target_timeline == 0 {
@@ -308,7 +262,6 @@ impl RedDBServer {
         if rewind_to_lsn == 0 {
             return json_error(400, "rewind_to_lsn must be a positive integer");
         }
-
         let planned_timeline = self
             .runtime
             .config_u64("replication.rejoin_target_timeline", 0);
@@ -323,37 +276,25 @@ impl RedDBServer {
                 ),
             );
         }
-
         if let Err(error) = self
             .runtime
             .mark_replica_rejoin_rewind_confirmed(target_timeline, rewind_to_lsn)
         {
             return json_error(500, error.to_string());
         }
-
-        let reply = reddb_wire::replication::RejoinRewindConfirmationReply::confirmed(
-            target_timeline,
-            rewind_to_lsn,
-        );
-        let value: JsonValue = crate::json::from_slice(&reply.encode_json()).unwrap_or_else(|_| {
-            let mut object = Map::new();
-            object.insert("ok".to_string(), JsonValue::Bool(true));
-            JsonValue::Object(object)
-        });
+        let reply = RejoinRewindConfirmationReply::confirmed(target_timeline, rewind_to_lsn);
+        let value: JsonValue = crate::json::from_slice(&reply.encode_json())
+            .unwrap_or_else(|_| crate::json!({ "ok": true }));
         json_response(200, value)
     }
-
     pub(crate) fn handle_replication_snapshot(&self) -> HttpResponse {
         crate::server::transport::run_use_case(
             || self.native_use_cases().create_snapshot(),
             |snapshot| {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "snapshot".to_string(),
-                    crate::presentation::native_json::snapshot_descriptor_json(snapshot),
-                );
-                JsonValue::Object(object)
+                crate::json!({
+                    "ok": true,
+                    "snapshot": crate::presentation::native_json::snapshot_descriptor_json(snapshot),
+                })
             },
         )
     }
@@ -367,7 +308,6 @@ mod tests {
     use crate::RedDBOptions;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
     fn temp_data_path(name: &str) -> PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -380,7 +320,6 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         dir.join("db.rdb")
     }
-
     fn cleanup_data_path(data_path: &Path) {
         let _ = std::fs::remove_file(data_path);
         let _ = std::fs::remove_file(
@@ -402,14 +341,13 @@ mod tests {
             }
         }
     }
-
     fn replica_waiting_for_rejoin_rewind() -> RedDBRuntime {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replica_loop_enabled(false)
                 .with_replication(ReplicationConfig::replica("http://primary:5050")),
         )
-        .expect("runtime");
+        .expect("");
         runtime.db().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -423,89 +361,71 @@ mod tests {
         );
         runtime
     }
-
     #[test]
     fn replica_runtime_without_loop_preserves_seeded_rejoin_rewind_state() {
         let runtime = replica_waiting_for_rejoin_rewind();
-
         std::thread::sleep(Duration::from_millis(300));
-
         assert_eq!(
             runtime.config_string("replication.state", ""),
             "rejoin_rewind_required"
         );
     }
-
     #[test]
     fn replica_runtime_starts_replica_loop_by_default() {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replication(ReplicationConfig::replica("http://127.0.0.1:1")),
         )
-        .expect("runtime");
+        .expect("");
         let deadline = Instant::now() + Duration::from_secs(5);
-
         while runtime.config_string("replication.state", "") != "connecting" {
-            assert!(Instant::now() < deadline, "replica loop did not start");
+            assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-
     #[test]
     fn replication_status_surfaces_slot_invalidation_reason() {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replication(ReplicationConfig::primary().with_slot_retention_max_lag_lsn(3)),
         )
-        .expect("runtime");
-        let primary = runtime.primary_replication().expect("primary replication");
+        .expect("");
+        let primary = runtime.primary_replication().expect("");
         let opened = primary.current_logical_lsn();
         primary.register_replica("slow".to_string());
-        let spool = primary
-            .logical_wal_spool
-            .as_ref()
-            .expect("logical WAL spool");
+        let spool = primary.logical_wal_spool.as_ref().expect("");
         for lsn in opened + 1..=opened + 4 {
             spool
                 .append_with_term_and_timestamp(1, lsn, lsn, &[lsn as u8])
-                .expect("append logical WAL");
+                .expect("");
         }
         primary.enforce_retention_limits(0);
-
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
-        let body = String::from_utf8(response.body.to_vec()).expect("status body is utf8");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200);
-        assert!(body.contains(r#""invalidated":true"#), "{body}");
-        assert!(
-            body.contains(r#""invalidation_reason":"horizon""#),
-            "{body}"
-        );
+        assert!(body.contains(r#""invalidated":true"#));
+        assert!(body.contains(r#""invalidation_reason":"horizon""#));
     }
-
     #[test]
     fn replication_status_surfaces_term_leader_watermark_and_resync_counters() {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary().with_term(7)),
         )
-        .expect("runtime");
-
+        .expect("");
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
-        let body = String::from_utf8(response.body.to_vec()).expect("status body is utf8");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200);
-        assert!(body.contains(r#""role":"primary""#), "{body}");
-        assert!(body.contains(r#""current_term":7"#), "{body}");
-        assert!(body.contains(r#""is_leader":true"#), "{body}");
-        assert!(body.contains(r#""leader":""#), "{body}");
-        assert!(!body.contains(r#""leader":"""#), "{body}");
-        assert!(body.contains(r#""commit_watermark":"#), "{body}");
-        assert!(body.contains(r#""full_resync_count":0"#), "{body}");
-        assert!(body.contains(r#""partial_resync_count":0"#), "{body}");
+        assert!(body.contains(r#""role":"primary""#));
+        assert!(body.contains(r#""current_term":7"#));
+        assert!(body.contains(r#""is_leader":true"#));
+        assert!(body.contains(r#""leader":""#));
+        assert!(!body.contains(r#""leader":"""#));
+        assert!(body.contains(r#""commit_watermark":"#));
+        assert!(body.contains(r#""full_resync_count":0"#));
+        assert!(body.contains(r#""partial_resync_count":0"#));
     }
-
     #[test]
     fn replication_status_surfaces_active_failover_profile() {
         let runtime = RedDBRuntime::with_options(
@@ -514,37 +434,28 @@ mod tests {
                     .with_failover_profile(crate::replication::FailoverProfile::CONSERVATIVE),
             ),
         )
-        .expect("runtime");
-
+        .expect("");
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
-        let body = String::from_utf8(response.body.to_vec()).expect("status body is utf8");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200);
-        assert!(body.contains(r#""failover_profile":{"#), "{body}");
-        assert!(body.contains(r#""name":"conservative""#), "{body}");
-        assert!(body.contains(r#""lease_window_ms":60000"#), "{body}");
-        assert!(
-            body.contains(r#""member_health_score_threshold":90"#),
-            "{body}"
-        );
-        assert!(body.contains(r#""promotion_grace_ms":30000"#), "{body}");
-        assert!(body.contains(r#""max_clock_drift_ms":5000"#), "{body}");
-        assert!(body.contains(r#""lease_safety_margin_ms":30000"#), "{body}");
+        assert!(body.contains(r#""failover_profile":{"#));
+        assert!(body.contains(r#""name":"conservative""#));
+        assert!(body.contains(r#""lease_window_ms":60000"#));
+        assert!(body.contains(r#""member_health_score_threshold":90"#));
+        assert!(body.contains(r#""promotion_grace_ms":30000"#));
+        assert!(body.contains(r#""max_clock_drift_ms":5000"#));
+        assert!(body.contains(r#""lease_safety_margin_ms":30000"#));
     }
-
     #[test]
     fn replication_status_surfaces_primary_replica_wal_retention_metrics() {
         let data_path = temp_data_path("wal_retention_status");
         cleanup_data_path(&data_path);
-
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("runtime");
-        let plan = runtime
-            .primary_replica_file_plan()
-            .expect("primary-replica file plan");
+        .expect("");
+        let plan = runtime.primary_replica_file_plan().expect("");
         let mut catalog =
             reddb_file::ReplicationSlotCatalog::new(reddb_file::TimelineId::initial());
         catalog
@@ -553,48 +464,34 @@ mod tests {
                 reddb_file::TimelineId::initial(),
                 0,
             ))
-            .expect("upsert slot");
-        catalog
-            .write_to_path(plan.slots_path())
-            .expect("write slot catalog");
+            .expect("");
+        catalog.write_to_path(plan.slots_path()).expect("");
         let wal_path = plan.wal_segment_path(0);
-        std::fs::create_dir_all(wal_path.parent().expect("wal parent")).expect("create wal dir");
-        std::fs::write(&wal_path, b"segment").expect("write fake wal segment");
-
+        std::fs::create_dir_all(wal_path.parent().expect("")).expect("");
+        std::fs::write(&wal_path, b"segment").expect("");
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
-        let body = String::from_utf8(response.body.to_vec()).expect("status body is utf8");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200);
-        assert!(body.contains(r#""wal_oldest_required_lsn":0"#), "{body}");
-        assert!(body.contains(r#""wal_retained_bytes":7"#), "{body}");
-        assert!(
-            body.contains(r#""wal_retained_after_prune_bytes":7"#),
-            "{body}"
-        );
-        assert!(
-            body.contains(r#""wal_removable_segment_count":0"#),
-            "{body}"
-        );
-        assert!(body.contains(r#""wal_retention_error":false"#), "{body}");
-
+        assert!(body.contains(r#""wal_oldest_required_lsn":0"#));
+        assert!(body.contains(r#""wal_retained_bytes":7"#));
+        assert!(body.contains(r#""wal_retained_after_prune_bytes":7"#));
+        assert!(body.contains(r#""wal_removable_segment_count":0"#));
+        assert!(body.contains(r#""wal_retention_error":false"#));
         cleanup_data_path(&data_path);
     }
-
     #[test]
     fn replication_apply_errors_have_one_prometheus_descriptor() {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
         )
-        .expect("runtime");
+        .expect("");
         runtime
             .primary_replication()
-            .expect("primary replication")
+            .expect("")
             .register_replica("test-replica".to_string());
-
         let response = RedDBServer::new(runtime).handle_metrics();
-        let body = String::from_utf8(response.body.to_vec()).expect("metrics body is UTF-8");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200);
         for directive in ["# HELP", "# TYPE"] {
             let prefix = format!("{directive} reddb_replica_apply_errors_total ");
@@ -608,70 +505,50 @@ mod tests {
         assert!(body.contains(r#"reddb_replica_apply_errors_total{replica_id="test-replica"} 0"#));
         assert!(body.contains("reddb_replica_apply_errors_total{kind="));
     }
-
     #[test]
     fn replication_status_surfaces_per_replica_lag_offset_and_wall_clock() {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
         )
-        .expect("runtime");
-        let primary = runtime.primary_replication().expect("primary replication");
+        .expect("");
+        let primary = runtime.primary_replication().expect("");
         primary.register_replica("r1".to_string());
-        let spool = primary
-            .logical_wal_spool
-            .as_ref()
-            .expect("logical WAL spool");
+        let spool = primary.logical_wal_spool.as_ref().expect("");
         for lsn in 1..=5 {
             spool
                 .append_with_term_and_timestamp(1, lsn, lsn, &[lsn as u8])
-                .expect("append logical WAL");
+                .expect("");
         }
         primary.note_replica_pull("r1", 5);
         primary.ack_replica("r1", 2);
-
         let server = RedDBServer::new(runtime);
         let response = server.handle_replication_status();
-        let body = String::from_utf8(response.body.to_vec()).expect("status body is utf8");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200);
-        assert!(body.contains(r#""replicas":["#), "{body}");
-        assert!(body.contains(r#""id":"r1""#), "{body}");
-        assert!(body.contains(r#""last_acked_lsn":2"#), "{body}");
-        assert!(body.contains(r#""lag_lsn":3"#), "{body}");
-        assert!(body.contains(r#""lag_seconds":"#), "{body}");
+        assert!(body.contains(r#""replicas":["#));
+        assert!(body.contains(r#""id":"r1""#));
+        assert!(body.contains(r#""last_acked_lsn":2"#));
+        assert!(body.contains(r#""lag_lsn":3"#));
+        assert!(body.contains(r#""lag_seconds":"#));
     }
-
     #[test]
     fn replication_status_surfaces_rejoin_rewind_plan_and_confirmation() {
         let runtime = replica_waiting_for_rejoin_rewind();
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_replication_status();
-        let body = String::from_utf8(response.body.to_vec()).expect("status body is utf8");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200);
-        assert!(body.contains(r#""role":"replica""#), "{body}");
-        assert!(
-            body.contains(r#""state":"rejoin_rewind_required""#),
-            "{body}"
-        );
-        assert!(body.contains(r#""rejoin_target_timeline":3"#), "{body}");
-        assert!(body.contains(r#""rejoin_rewind_to_lsn":42"#), "{body}");
-        assert!(
-            body.contains(r#""rejoin_rewind_confirmed_timeline":0"#),
-            "{body}"
-        );
-        assert!(
-            body.contains(r#""rejoin_rewind_confirmed_lsn":0"#),
-            "{body}"
-        );
+        assert!(body.contains(r#""role":"replica""#));
+        assert!(body.contains(r#""state":"rejoin_rewind_required""#));
+        assert!(body.contains(r#""rejoin_target_timeline":3"#));
+        assert!(body.contains(r#""rejoin_rewind_to_lsn":42"#));
+        assert!(body.contains(r#""rejoin_rewind_confirmed_timeline":0"#));
+        assert!(body.contains(r#""rejoin_rewind_confirmed_lsn":0"#));
     }
-
     #[test]
     fn admin_replication_confirm_rewind_records_exact_current_plan() {
         let runtime = replica_waiting_for_rejoin_rewind();
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_admin_replication_confirm_rewind(
             reddb_wire::replication::RejoinRewindConfirmation {
                 target_timeline: 3,
@@ -679,10 +556,9 @@ mod tests {
             }
             .encode_json(),
         );
-        let body = String::from_utf8(response.body.to_vec()).expect("confirm body is utf8");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200);
-        assert!(body.contains(r#""ok":true"#), "{body}");
+        assert!(body.contains(r#""ok":true"#));
         assert_eq!(
             server
                 .runtime
@@ -700,12 +576,10 @@ mod tests {
             42
         );
     }
-
     #[test]
     fn admin_replication_confirm_rewind_rejects_mismatched_plan_without_writing() {
         let runtime = replica_waiting_for_rejoin_rewind();
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_admin_replication_confirm_rewind(
             reddb_wire::replication::RejoinRewindConfirmation {
                 target_timeline: 3,
@@ -713,10 +587,9 @@ mod tests {
             }
             .encode_json(),
         );
-        let body = String::from_utf8(response.body.to_vec()).expect("confirm body is utf8");
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 409);
-        assert!(body.contains("does not match current plan"), "{body}");
+        assert!(body.contains("does not match current plan"));
         assert_eq!(
             server
                 .runtime

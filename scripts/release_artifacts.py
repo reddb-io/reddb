@@ -1,5 +1,4 @@
 """Bind a stable release tag to the native archives of one build-only run."""
-
 import hashlib
 import json
 import os
@@ -10,15 +9,12 @@ import subprocess
 import sys
 import tempfile
 from zipfile import ZipFile
-
 def require(condition, message):
     if not condition:
         raise ValueError(message)
-
 def api(path):
     repo = os.environ["GITHUB_REPOSITORY"]
     return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/actions/{path}"]))
-
 def selection(ref):
     line = subprocess.check_output(
         ["git", "for-each-ref", "--format=%(objecttype)%0a%(contents)", ref], text=True
@@ -33,7 +29,6 @@ def selection(ref):
     match = re.fullmatch(r"RedDB-Build: ([1-9][0-9]*) ([0-9a-f]{64})", markers[0])
     require(len(markers) == 1 and match, "Expected one RedDB-Build: RUN_ID SHA256 trailer")
     return match.groups()
-
 def verify_source(run, jobs, repo, sha, version):
     require(run["repository"]["full_name"] == run["head_repository"]["full_name"] == repo
             and run["head_sha"] == sha and run["path"] == ".github/workflows/release.yml"
@@ -42,7 +37,6 @@ def verify_source(run, jobs, repo, sha, version):
             "Expected a successful first-attempt Release dispatch on this repository and commit")
     require(any(j["name"] == f"Record native release artifacts for v{version}" and j["conclusion"] == "success"
                 for j in jobs), "Missing successful build-only qualification")
-
 def inventory(rows, artifacts):
     names = {row["asset_name"] for row in rows}
     names.update("addon-" + row["asset_name"] for row in rows if not row["cross"])
@@ -57,11 +51,9 @@ def inventory(rows, artifacts):
         result[name] = {"id": artifact["id"], "digest": digest}
     require(result.keys() == names, f"Missing archives: {sorted(names - result.keys())}")
     return result
-
 def fingerprint(repo, sha, version, rows, archives):
     data = json.dumps([repo, sha, version, rows, archives], sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(data.encode()).hexdigest()
-
 def restore(name, archive):
     if name.startswith("addon-"):
         files = {"reddb-node-" + name.removeprefix("addon-") + ".node"}
@@ -87,14 +79,12 @@ def restore(name, archive):
                     shutil.copyfileobj(source, dest)
                 if filename.startswith(("red-", "red_client-")) and not filename.endswith(".sha256"):
                     Path(filename).chmod(0o755)
-
 def main(mode):
     env = os.environ
     if mode == "restore":
         name = env["ARCHIVE_NAME"]
         restore(name, json.loads(env["ARCHIVES"])[name])
         return
-
     repo, sha, version = env["GITHUB_REPOSITORY"], env["GITHUB_SHA"], env["VERSION"]
     rows = json.loads(env["MATRIX"])["include"]
     if mode == "record":
@@ -110,7 +100,6 @@ def main(mode):
             return
         run_id, expected = chosen
         verify_source(api(f"runs/{run_id}"), api(f"runs/{run_id}/jobs?per_page=100")["jobs"], repo, sha, version)
-
     artifacts = api(f"runs/{run_id}/artifacts?per_page=100")["artifacts"]
     if mode == "record":
         available = {item["name"] for item in artifacts}
@@ -130,6 +119,5 @@ def main(mode):
         print(f"Promoting {len(archives)} native archives from run {run_id} at {sha}")
         with open(env["GITHUB_OUTPUT"], "a") as out:
             print("archives=" + json.dumps(archives, separators=(",", ":")), file=out)
-
 if __name__ == "__main__":
     main(sys.argv[1])

@@ -1,25 +1,13 @@
 package dev.reddb.redwire;
-
 import dev.reddb.RedDBException;
-
 import java.lang.reflect.Method;
-
-/**
- * Lazy wrapper around {@code com.github.luben:zstd-jni}. We don't
- * link against zstd-jni at compile time (the dependency is on the
- * implementation classpath but not exported) so reflection lets the
- * driver still boot when the jar is missing — only inbound
- * COMPRESSED frames will throw {@link RedDBException.CompressedButNoZstd}.
- */
 final class Codec {
     private static volatile Boolean available;
     private static volatile Method compressMethod;     // Zstd.compress(byte[], int)
     private static volatile Method decompressMethod;   // Zstd.decompress(byte[], int)
     private static volatile Method decompressedSize;   // Zstd.decompressedSize(byte[])
     private static volatile Throwable initFailure;
-
     private Codec() {}
-
     private static synchronized void init() {
         if (available != null) return;
         try {
@@ -33,13 +21,10 @@ final class Codec {
             available = Boolean.FALSE;
         }
     }
-
     static boolean isAvailable() {
         if (available == null) init();
         return Boolean.TRUE.equals(available);
     }
-
-    /** Compress a payload at level 1 (matches the engine default). */
     static byte[] compress(byte[] plaintext) {
         if (available == null) init();
         if (!Boolean.TRUE.equals(available)) {
@@ -54,8 +39,6 @@ final class Codec {
             throw new RedDBException.ProtocolError("zstd compress failed: " + t.getMessage(), t);
         }
     }
-
-    /** Decompress a payload. Throws {@link RedDBException.CompressedButNoZstd} when zstd is absent. */
     static byte[] decompress(byte[] compressed) {
         if (available == null) init();
         if (!Boolean.TRUE.equals(available)) {
@@ -76,7 +59,6 @@ final class Codec {
             throw new RedDBException.ProtocolError("zstd decompress failed: " + t.getMessage(), t);
         }
     }
-
     private static int parseLevel() {
         String env = System.getenv("RED_REDWIRE_ZSTD_LEVEL");
         if (env == null || env.isEmpty()) return 1;

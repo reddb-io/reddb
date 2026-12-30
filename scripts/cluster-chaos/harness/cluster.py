@@ -7,27 +7,21 @@ from pathlib import Path
 import secrets
 import subprocess
 import time
-
 from harness.client import HOST, ServerError, http_request, keys, port, require, wait
 from harness.journal import Journal
 from harness.relay import Relay
-
 NODES = ("node-1", "node-2", "node-3")
 TABLE = "owner_probe"
-
 @dataclass(frozen=True)
 class NodeSpec:
     """Optional per-node configuration for multi-region / witness topologies."""
-
     node_id: str
     failure_domain: str | None = None
     region: str | None = None
     is_witness: bool = False
     extra_env: dict[str, str] = field(default_factory=dict)
-
 def _default_failure_domain(index):
     return chr(ord("a") + index) if index < 26 else f"fd-{index}"
-
 class Cluster:
     def __init__(
         self,
@@ -68,7 +62,6 @@ class Cluster:
         self.election_timeout_ms = int(election_timeout_ms)
         self.workers = int(workers)
         self.extra_env = dict(extra_env or {})
-
         normalized_nodes = []
         spec_domains = {}
         spec_regions = {}
@@ -88,7 +81,6 @@ class Cluster:
                     spec_node_env.setdefault(nid, {}).update(item.extra_env)
             else:
                 normalized_nodes.append(str(item))
-
         require(len(normalized_nodes) > 0, "cluster requires at least one node")
         self.nodes = tuple(normalized_nodes)
         self.witnesses = frozenset(spec_witnesses)
@@ -99,7 +91,6 @@ class Cluster:
             if replication_factor is not None
             else len(self.data_nodes)
         )
-
         if isinstance(failure_domains, str):
             self.failure_domains_env = failure_domains
             self.failure_domains = dict(
@@ -118,13 +109,11 @@ class Cluster:
             self.failure_domains_env = ",".join(
                 f"{nid}={self.failure_domains[nid]}" for nid in self.nodes
             )
-
         merged_regions = dict(spec_regions)
         if regions:
             merged_regions.update(regions)
         self.regions = merged_regions
         self.node_env = spec_node_env
-
         self.journal = Journal(self.root / "client.jsonl")
         self.children = {}
         self.relays = {}
@@ -142,7 +131,6 @@ class Cluster:
         self.secret = secrets.token_hex(32)
         for n in self.nodes:
             stack.callback(self.stop, n)
-
     @staticmethod
     def _relay_kwargs_for(node, relay_kwargs):
         if not relay_kwargs:
@@ -152,7 +140,6 @@ class Cluster:
         if all(not isinstance(v, dict) for v in relay_kwargs.values()):
             return dict(relay_kwargs)
         return {}
-
     def topology_metadata(self):
         return {
             "cluster_id": self.cluster_id,
@@ -165,7 +152,6 @@ class Cluster:
             "failure_domains": dict(self.failure_domains),
             "regions": dict(self.regions),
         }
-
     def policy_metadata(self):
         return {
             "commit_policy": self.commit_policy,
@@ -175,7 +161,6 @@ class Cluster:
             "lease_safety_margin_ms": self.lease_safety_margin_ms,
             "election_timeout_ms": self.election_timeout_ms,
         }
-
     def start(self, n, standalone=False):
         require(n not in self.children, n)
         directory = self.root / n
@@ -245,7 +230,6 @@ class Cluster:
                 stderr=log,
             )
         self.journal.event("start", node=n, mode=role, pid=self.children[n].pid)
-
     def stop(self, n, *, require_alive=False):
         child = self.children.get(n)
         if require_alive:
@@ -256,14 +240,11 @@ class Cluster:
             code = child.wait(timeout=40)
             del self.children[n]
             self.journal.event("stop", node=n, exit=code)
-
     def request(self, n, path, sql=None):
         require(self.children[n].poll() is None, "process exited", n, self.root)
         return http_request(HOST, self.ports[n][0], n, path, sql=sql)
-
     def sql(self, n, query):
         return self.request(n, "/query", query)
-
     def topology(self, n, table=None):
         collection = table or self.table
         state = self.request(n, f"/cluster/topology?collection={collection}")
@@ -272,7 +253,6 @@ class Cluster:
             r["range_id"]: r for r in state["ranges"] if r["collection"] == collection
         }
         return state
-
     def agreed(self, members=None, copies=False, initial=False):
         members = self.nodes if members is None else members
         views = [self.topology(n) for n in members]
@@ -312,7 +292,6 @@ class Cluster:
                     if mark is None or mark != base["local_applied_lsn"]:
                         return None
         return first
-
     def converge(self):
         state = wait(
             f"RF{self.replication_factor} convergence",
@@ -320,13 +299,11 @@ class Cluster:
         )
         self.journal.event("converged", ranges=state["ranges"])
         return state
-
     def insert(self, key):
         return (
             f"INSERT INTO {self.table} (id,payload) VALUES ({key},'sample-{key}') "
             "ON CONFLICT (id) DO NOTHING"
         )
-
     def write(self, n, key, *, retry=False, expected_error=None):
         value = f"sample-{key}"
         started = time.monotonic()
@@ -351,7 +328,6 @@ class Cluster:
         self.journal.record(key, value, "ack", latency_ms=latency_ms, node=n, replay=retry)
         require(not expected_error, "isolated node confirmed a write", n, key, reply)
         require(reply.get("affected_rows", 0) == (0 if retry else 1), key, reply)
-
     def lost_reply(self, owner, span, key):
         rid = span["range_id"]
         before = int(self.topology(owner)["ranges"][rid]["local_applied_lsn"])
@@ -363,21 +339,17 @@ class Cluster:
                 json.dumps(dict(query=self.insert(key))),
                 {"Content-Type": "application/json"},
             )
-
             def replicated():
                 state = self.agreed(copies=True)
                 return state and int(state["ranges"][rid]["local_applied_lsn"]) > before
-
             wait("write replicated before dropping response", replicated)
         finally:
             con.close()
         self.journal.record(key, f"sample-{key}", "uncertain", node=owner, fault="reply lost")
         self.write(owner, key, retry=True)
-
     def read(self, n, suffix=""):
         reply = self.sql(n, f"SELECT id,payload FROM {self.table}{suffix}")
         return [(r["values"]["id"], r["values"]["payload"]) for r in reply["result"]["records"]]
-
     def verify(self, members):
         for n in members:
             rows = self.read(n)
@@ -390,7 +362,6 @@ class Cluster:
                     key,
                 )
             self.journal.event("verified", node=n, rows=rows, uncertain=uncertain)
-
     def bootstrap(self):
         for n in self.nodes:
             self.start(n)
@@ -407,7 +378,6 @@ class Cluster:
         self.converge()
         self.verify(self.data_nodes)
         return by_owner
-
     def audit(self):
         for n in self.nodes:
             self.stop(n)

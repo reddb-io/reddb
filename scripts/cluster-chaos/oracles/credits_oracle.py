@@ -5,94 +5,69 @@ fenced regional holder grants, atomic reserve/settle/return/expiry/reconcile
 transitions, versioned account directory cache freshness enforcement, global
 cap invariant verification, and negative self-test controls.
 """
-
 from __future__ import annotations
-
 import copy
 from dataclasses import dataclass, field
 import json
 from typing import Any
-
 GRANT_STATES = ("active", "returning", "expired_unreconciled", "closed")
-
 class CreditsOracleError(RuntimeError):
     """Base error for rejected AI credits escrow transitions."""
-
 class InvariantViolationError(AssertionError):
     """Raised when global cap or grant accounting invariants are violated."""
-
 class InvalidAmountError(CreditsOracleError):
     """Raised when a credit amount or timestamp argument is invalid."""
-
 class CapExceededError(CreditsOracleError):
     """Raised when issuing a grant would exceed the billing window cap."""
-
 class StaleHolderError(CreditsOracleError):
     """Raised when a request presents a stale holder ID or fenced holder epoch."""
-
 class GrantExpiredError(CreditsOracleError):
     """Raised when spending is attempted on an expired grant."""
-
 class GrantConflictError(CreditsOracleError):
     """Raised when a grant_id is reused with conflicting parameters or account."""
-
 class GrantNotFoundError(CreditsOracleError):
     """Raised when an operation references an unknown grant_id."""
-
 class GrantStateError(CreditsOracleError):
     """Raised when a grant transition is illegal in the grant's current state."""
-
 class InsufficientGrantBalanceError(CreditsOracleError):
     """Raised when a grant lacks sufficient unreserved remaining credits."""
-
 class ReservationConflictError(CreditsOracleError):
     """Raised when a request_id is reserved with conflicting max_charge or already settled."""
-
 class ReservationNotFoundError(CreditsOracleError):
     """Raised when settling a request_id that has no active reservation."""
-
 class ConflictingSettlementError(CreditsOracleError):
     """Raised when a duplicate settle carries a different actual_charge."""
-
 class StaleDirectoryError(CreditsOracleError):
     """Raised when authorizing a grant from a missing, expired, or outdated directory cache."""
-
 class OptimisticCasError(CreditsOracleError):
     """Raised when an expected allocation record version does not match current state."""
-
 def _require_int(value: Any, name: str, *, minimum: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise InvalidAmountError(f"{name} must be an int, got {type(value).__name__}")
     if minimum is not None and value < minimum:
         raise InvalidAmountError(f"{name} must be >= {minimum}, got {value}")
     return value
-
 def _require_non_empty_str(value: Any, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise InvalidAmountError(f"{name} must be a non-empty str")
     return value
-
 @dataclass(frozen=True)
 class DirectoryEntry:
     """Cached account home routing entry from the versioned account directory."""
-
     org_id: str
     home_region: str
     directory_version: int
     fetched_at_ms: int
-
 class VersionedAccountDirectory:
     """Models versioned account home routing with a strict cache freshness bound.
 
     ADR 0089: "Route through a versioned directory. A cached account read must
     obey a freshness bound, and a stale entitlement cannot authorize new grants."
     """
-
     def __init__(self, *, max_freshness_ms: int = 5_000):
         self.max_freshness_ms = _require_int(max_freshness_ms, "max_freshness_ms", minimum=0)
         self._authoritative: dict[str, tuple[str, int]] = {}
         self._cache: dict[str, DirectoryEntry] = {}
-
     def register_account(
         self,
         org_id: str,
@@ -110,7 +85,6 @@ class VersionedAccountDirectory:
             )
         self._authoritative[org_id] = (home_region, ver)
         return self._authoritative[org_id]
-
     def update_home(self, org_id: str, new_home_region: str) -> tuple[str, int]:
         _require_non_empty_str(org_id, "org_id")
         _require_non_empty_str(new_home_region, "new_home_region")
@@ -118,12 +92,10 @@ class VersionedAccountDirectory:
         next_version = 1 if existing is None else existing[1] + 1
         self._authoritative[org_id] = (new_home_region, next_version)
         return self._authoritative[org_id]
-
     def authoritative(self, org_id: str) -> tuple[str, int]:
         if org_id not in self._authoritative:
             raise StaleDirectoryError(f"org_id {org_id!r} not found in authoritative directory")
         return self._authoritative[org_id]
-
     def fetch(self, org_id: str, *, now_ms: int) -> DirectoryEntry:
         ts = _require_int(now_ms, "now_ms", minimum=0)
         home_region, version = self.authoritative(org_id)
@@ -135,17 +107,14 @@ class VersionedAccountDirectory:
         )
         self._cache[org_id] = entry
         return entry
-
     def put_cached(self, entry: DirectoryEntry) -> None:
         _require_non_empty_str(entry.org_id, "entry.org_id")
         _require_non_empty_str(entry.home_region, "entry.home_region")
         _require_int(entry.directory_version, "entry.directory_version", minimum=1)
         _require_int(entry.fetched_at_ms, "entry.fetched_at_ms", minimum=0)
         self._cache[entry.org_id] = entry
-
     def get_cached(self, org_id: str) -> DirectoryEntry | None:
         return self._cache.get(org_id)
-
     def authorize_grant(
         self,
         org_id: str,
@@ -158,7 +127,6 @@ class VersionedAccountDirectory:
         entry = self._cache.get(org_id)
         if entry is None:
             raise StaleDirectoryError(f"no cached directory entry for org {org_id!r}")
-
         age_ms = ts - entry.fetched_at_ms
         if age_ms < 0:
             raise StaleDirectoryError(
@@ -170,7 +138,6 @@ class VersionedAccountDirectory:
                 f"stale directory cache for {org_id!r}: age {age_ms}ms exceeds "
                 f"max_freshness_ms {self.max_freshness_ms}ms"
             )
-
         if org_id in self._authoritative:
             auth_region, auth_version = self._authoritative[org_id]
             if entry.directory_version < auth_version:
@@ -183,7 +150,6 @@ class VersionedAccountDirectory:
                     f"stale home_region for {org_id!r}: cached {entry.home_region!r} "
                     f"!= authoritative {auth_region!r}"
                 )
-
         if min_version is not None and entry.directory_version < min_version:
             raise StaleDirectoryError(
                 f"directory version v{entry.directory_version} below required v{min_version}"
@@ -193,11 +159,9 @@ class VersionedAccountDirectory:
                 f"account {org_id!r} homed in {entry.home_region!r}, expected {expected_region!r}"
             )
         return entry
-
 @dataclass
 class GrantRecord:
     """Disjoint regional spending grant with fenced holder epoch."""
-
     grant_id: str
     org_id: str
     billing_window: str
@@ -214,14 +178,11 @@ class GrantRecord:
     state: str = "active"
     initial_allocated: int | None = None
     reconciled_settled: int = 0
-
     def __post_init__(self) -> None:
         if self.initial_allocated is None:
             self.initial_allocated = self.allocated
-
     def reserved_total(self) -> int:
         return sum(self.reserved.values())
-
     def remaining_spendable(self) -> int:
         if self.state in ("expired_unreconciled", "closed"):
             return 0
@@ -232,14 +193,12 @@ class GrantRecord:
             - self.pending_return
             - self.uncertain_amount
         )
-
     def outstanding_rights(self) -> int:
         if self.state == "closed":
             return 0
         if self.state == "expired_unreconciled":
             return self.uncertain_amount
         return self.allocated - self.settled
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "grant_id": self.grant_id,
@@ -259,7 +218,6 @@ class GrantRecord:
             "expires_at_ms": self.expires_at_ms,
             "state": self.state,
         }
-
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> GrantRecord:
         return cls(
@@ -286,11 +244,9 @@ class GrantRecord:
             expires_at_ms=int(data["expires_at_ms"]),
             state=str(data["state"]),
         )
-
 @dataclass
 class AllocationRecord:
     """Serialized allocation record per (org_id, billing_window)."""
-
     org_id: str
     billing_window: str
     cap: int
@@ -298,17 +254,13 @@ class AllocationRecord:
     grants: dict[str, GrantRecord] = field(default_factory=dict)
     version: int = 0
     free_pool: int | None = None
-
     def __post_init__(self) -> None:
         if self.free_pool is None:
             self.free_pool = self.computed_free_pool()
-
     def outstanding_rights(self) -> int:
         return sum(grant.outstanding_rights() for grant in self.grants.values())
-
     def computed_free_pool(self) -> int:
         return self.cap - self.settled_total - self.outstanding_rights()
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "org_id": self.org_id,
@@ -321,10 +273,8 @@ class AllocationRecord:
                 gid: grant.to_dict() for gid, grant in sorted(self.grants.items())
             },
         }
-
     def to_json(self) -> str:
         return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
-
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AllocationRecord:
         grants = {
@@ -342,14 +292,11 @@ class AllocationRecord:
                 int(data["free_pool"]) if data.get("free_pool") is not None else None
             ),
         )
-
     @classmethod
     def from_json(cls, payload: str) -> AllocationRecord:
         return cls.from_dict(json.loads(payload))
-
 class CreditsEscrowOracle:
     """Bounded-counter AI credits escrow state machine & invariant checker."""
-
     def __init__(
         self,
         *,
@@ -363,7 +310,6 @@ class CreditsEscrowOracle:
         self._min_holder_epochs: dict[str, int] = {}
         self._default_account_key: tuple[str, str] | None = None
         self.directory = directory
-
         if org_id is not None or billing_window is not None or cap is not None:
             if org_id is None or billing_window is None or cap is None:
                 raise InvalidAmountError(
@@ -371,11 +317,9 @@ class CreditsEscrowOracle:
                 )
             self.create_account(org_id, billing_window, cap)
             self._default_account_key = (org_id, billing_window)
-
     def clone(self) -> CreditsEscrowOracle:
         """Return a deep copy for speculative validation prior to durable commit."""
         return copy.deepcopy(self)
-
     def create_account(
         self,
         org_id: str,
@@ -407,7 +351,6 @@ class CreditsEscrowOracle:
             self._default_account_key = key
         self.assert_invariants()
         return record
-
     def _resolve_account_key(
         self,
         org_id: str | None = None,
@@ -427,20 +370,17 @@ class CreditsEscrowOracle:
         raise InvalidAmountError(
             "org_id and billing_window are required when multiple accounts exist"
         )
-
     def account(
         self,
         org_id: str | None = None,
         billing_window: str | None = None,
     ) -> AllocationRecord:
         return self.accounts[self._resolve_account_key(org_id, billing_window)]
-
     def grant(self, grant_id: str) -> GrantRecord:
         key = self._grant_index.get(grant_id)
         if key is None or grant_id not in self.accounts[key].grants:
             raise GrantNotFoundError(f"unknown grant_id {grant_id!r}")
         return self.accounts[key].grants[grant_id]
-
     def _lookup_account_and_grant(
         self,
         grant_id: str,
@@ -451,7 +391,6 @@ class CreditsEscrowOracle:
             raise GrantNotFoundError(f"unknown grant_id {grant_id!r}")
         acct = self.accounts[key]
         return acct, acct.grants[grant_id]
-
     @staticmethod
     def _check_expected_version(
         account: AllocationRecord,
@@ -464,7 +403,6 @@ class CreditsEscrowOracle:
                     f"allocation version conflict for {(account.org_id, account.billing_window)}: "
                     f"expected {exp}, current {account.version}"
                 )
-
     @staticmethod
     def _check_holder_fence(
         grant: GrantRecord,
@@ -478,7 +416,6 @@ class CreditsEscrowOracle:
                 f"fenced holder on grant {grant.grant_id!r}: got ({holder_id!r}, epoch={epoch}), "
                 f"current ({grant.holder_id!r}, epoch={grant.holder_epoch})"
             )
-
     def free_pool(
         self,
         org_id: str | None = None,
@@ -488,7 +425,6 @@ class CreditsEscrowOracle:
         self.verify_account_invariants(acct, min_holder_epochs=self._min_holder_epochs)
         assert acct.free_pool is not None
         return acct.free_pool
-
     def issue_grant(
         self,
         grant_id: str,
@@ -510,7 +446,6 @@ class CreditsEscrowOracle:
         exp_ms = _require_int(expires_at_ms, "expires_at_ms", minimum=1)
         acct = self.account(org_id, billing_window)
         self._check_expected_version(acct, expected_version)
-
         if self.directory is not None:
             if now_ms is None:
                 raise StaleDirectoryError(
@@ -521,14 +456,12 @@ class CreditsEscrowOracle:
                 now_ms=now_ms,
                 min_version=min_directory_version,
             )
-
         if now_ms is not None:
             ts = _require_int(now_ms, "now_ms", minimum=0)
             if ts >= exp_ms:
                 raise GrantExpiredError(
                     f"grant {grant_id!r} expires_at_ms ({exp_ms}) is not after now_ms ({ts})"
                 )
-
         existing_acct_key = self._grant_index.get(grant_id)
         if existing_acct_key is not None:
             target_key = (acct.org_id, acct.billing_window)
@@ -548,7 +481,6 @@ class CreditsEscrowOracle:
             raise GrantConflictError(
                 f"conflicting re-issuance for grant_id {grant_id!r}"
             )
-
         available = acct.computed_free_pool()
         if amt > available:
             raise CapExceededError(
@@ -556,7 +488,6 @@ class CreditsEscrowOracle:
                 f"(cap={acct.cap}, settled={acct.settled_total}, "
                 f"outstanding={acct.outstanding_rights()})"
             )
-
         grant = GrantRecord(
             grant_id=grant_id,
             org_id=acct.org_id,
@@ -583,7 +514,6 @@ class CreditsEscrowOracle:
         self._min_holder_epochs[grant_id] = grant.holder_epoch
         self.assert_invariants()
         return grant
-
     def reserve(
         self,
         grant_id: str,
@@ -600,7 +530,6 @@ class CreditsEscrowOracle:
         _require_non_empty_str(request_id, "request_id")
         charge = _require_int(max_charge, "max_charge", minimum=1)
         ts = _require_int(now_ms, "now_ms", minimum=0)
-
         self._check_holder_fence(grant, holder_id, holder_epoch)
         if grant.state == "expired_unreconciled":
             raise GrantExpiredError(f"grant {grant_id!r} is expired_unreconciled")
@@ -612,7 +541,6 @@ class CreditsEscrowOracle:
             raise GrantExpiredError(
                 f"grant {grant_id!r} expired at {grant.expires_at_ms}ms (now={ts}ms)"
             )
-
         if request_id in grant.settled_requests:
             raise ReservationConflictError(
                 f"request_id {request_id!r} was already settled on grant {grant_id!r}"
@@ -625,18 +553,15 @@ class CreditsEscrowOracle:
                 f"conflicting reservation for request_id {request_id!r}: "
                 f"existing {grant.reserved[request_id]}, requested {charge}"
             )
-
         remaining = grant.remaining_spendable()
         if charge > remaining:
             raise InsufficientGrantBalanceError(
                 f"grant {grant_id!r} has only {remaining} spendable credits, cannot reserve {charge}"
             )
-
         grant.reserved[request_id] = charge
         acct.version += 1
         self.assert_invariants()
         return grant
-
     def settle(
         self,
         grant_id: str,
@@ -651,7 +576,6 @@ class CreditsEscrowOracle:
         self._check_expected_version(acct, expected_version)
         _require_non_empty_str(request_id, "request_id")
         charge = _require_int(actual_charge, "actual_charge", minimum=0)
-
         self._check_holder_fence(grant, holder_id, holder_epoch)
         if grant.state == "expired_unreconciled":
             raise GrantExpiredError(f"grant {grant_id!r} is expired_unreconciled")
@@ -659,7 +583,6 @@ class CreditsEscrowOracle:
             raise GrantStateError(
                 f"cannot settle on grant {grant_id!r} in state {grant.state!r}"
             )
-
         if request_id in grant.settled_requests:
             prior = grant.settled_requests[request_id]
             if prior == charge:
@@ -669,7 +592,6 @@ class CreditsEscrowOracle:
                 f"conflicting duplicate settle for request_id {request_id!r}: "
                 f"already settled {prior}, received {charge}"
             )
-
         if request_id not in grant.reserved:
             raise ReservationNotFoundError(
                 f"no active reservation for request_id {request_id!r} on grant {grant_id!r}"
@@ -680,7 +602,6 @@ class CreditsEscrowOracle:
                 f"actual_charge {charge} exceeds reserved max_charge {max_charge} "
                 f"for request_id {request_id!r}"
             )
-
         del grant.reserved[request_id]
         grant.settled_requests[request_id] = charge
         grant.settled += charge
@@ -688,7 +609,6 @@ class CreditsEscrowOracle:
         acct.version += 1
         self.assert_invariants()
         return grant
-
     def begin_return(
         self,
         grant_id: str,
@@ -701,7 +621,6 @@ class CreditsEscrowOracle:
         acct, grant = self._lookup_account_and_grant(grant_id)
         self._check_expected_version(acct, expected_version)
         amt = _require_int(amount, "amount", minimum=1)
-
         self._check_holder_fence(grant, holder_id, holder_epoch)
         if grant.state == "expired_unreconciled":
             raise GrantExpiredError(f"grant {grant_id!r} is expired_unreconciled")
@@ -709,13 +628,11 @@ class CreditsEscrowOracle:
             raise GrantStateError(
                 f"cannot begin_return on grant {grant_id!r} in state {grant.state!r}"
             )
-
         remaining = grant.remaining_spendable()
         if amt > remaining:
             raise InsufficientGrantBalanceError(
                 f"cannot return {amt} from grant {grant_id!r}: only {remaining} unreserved remaining"
             )
-
         grant.state = "returning"
         grant.holder_epoch += 1
         grant.pending_return += amt
@@ -723,7 +640,6 @@ class CreditsEscrowOracle:
         self._min_holder_epochs[grant_id] = grant.holder_epoch
         self.assert_invariants()
         return grant
-
     def complete_return(
         self,
         grant_id: str,
@@ -734,7 +650,6 @@ class CreditsEscrowOracle:
         acct, grant = self._lookup_account_and_grant(grant_id)
         self._check_expected_version(acct, expected_version)
         amt = _require_int(verified_amount, "verified_amount", minimum=1)
-
         if grant.state == "expired_unreconciled":
             raise GrantExpiredError(f"grant {grant_id!r} is expired_unreconciled")
         if grant.state != "returning":
@@ -745,7 +660,6 @@ class CreditsEscrowOracle:
             raise InvalidAmountError(
                 f"verified_amount {amt} exceeds pending_return {grant.pending_return}"
             )
-
         grant.allocated -= amt
         grant.pending_return -= amt
         assert acct.free_pool is not None
@@ -759,7 +673,6 @@ class CreditsEscrowOracle:
         acct.version += 1
         self.assert_invariants()
         return grant
-
     def expire_without_final_report(
         self,
         grant_id: str,
@@ -770,7 +683,6 @@ class CreditsEscrowOracle:
         acct, grant = self._lookup_account_and_grant(grant_id)
         self._check_expected_version(acct, expected_version)
         ts = _require_int(now_ms, "now_ms", minimum=0)
-
         if ts < grant.expires_at_ms:
             raise GrantStateError(
                 f"cannot expire grant {grant_id!r} at {ts}ms before expires_at_ms {grant.expires_at_ms}ms"
@@ -780,7 +692,6 @@ class CreditsEscrowOracle:
             return grant
         if grant.state == "closed":
             raise GrantStateError(f"cannot expire already closed grant {grant_id!r}")
-
         unverified_exposure = grant.allocated - grant.settled
         grant.state = "expired_unreconciled"
         grant.holder_epoch += 1
@@ -791,7 +702,6 @@ class CreditsEscrowOracle:
         self._min_holder_epochs[grant_id] = grant.holder_epoch
         self.assert_invariants()
         return grant
-
     def reconcile_expired_grant(
         self,
         grant_id: str,
@@ -802,7 +712,6 @@ class CreditsEscrowOracle:
         acct, grant = self._lookup_account_and_grant(grant_id)
         self._check_expected_version(acct, expected_version)
         delta = _require_int(final_settled_delta, "final_settled_delta", minimum=0)
-
         if grant.state != "expired_unreconciled":
             raise GrantStateError(
                 f"cannot reconcile grant {grant_id!r} in state {grant.state!r}"
@@ -811,7 +720,6 @@ class CreditsEscrowOracle:
             raise InvalidAmountError(
                 f"final_settled_delta {delta} exceeds uncertain_amount {grant.uncertain_amount}"
             )
-
         verified_unused = grant.uncertain_amount - delta
         grant.settled += delta
         grant.reconciled_settled += delta
@@ -824,7 +732,6 @@ class CreditsEscrowOracle:
         acct.version += 1
         self.assert_invariants()
         return grant
-
     @staticmethod
     def verify_account_invariants(
         account: AllocationRecord,
@@ -854,11 +761,9 @@ class CreditsEscrowOracle:
             or account.free_pool < 0
         ):
             raise InvariantViolationError(f"invalid account free_pool: {account.free_pool!r}")
-
         settled_sum = 0
         outstanding_sum = 0
         seen_grant_ids: set[str] = set()
-
         for key_gid, grant in account.grants.items():
             if grant.grant_id != key_gid:
                 raise InvariantViolationError(
@@ -867,7 +772,6 @@ class CreditsEscrowOracle:
             if grant.grant_id in seen_grant_ids:
                 raise InvariantViolationError(f"duplicate grant_id {grant.grant_id!r}")
             seen_grant_ids.add(grant.grant_id)
-
             if grant.org_id != account.org_id or grant.billing_window != account.billing_window:
                 raise InvariantViolationError(
                     f"grant {grant.grant_id!r} account mismatch: "
@@ -891,7 +795,6 @@ class CreditsEscrowOracle:
                         f"grant {grant.grant_id!r} holder_epoch regressed: "
                         f"{grant.holder_epoch} < {min_holder_epochs[grant.grant_id]}"
                     )
-
             for field_name in (
                 "allocated",
                 "settled",
@@ -904,12 +807,10 @@ class CreditsEscrowOracle:
                     raise InvariantViolationError(
                         f"grant {grant.grant_id!r} {field_name} must be non-negative int, got {val!r}"
                     )
-
             if grant.settled > grant.allocated:
                 raise InvariantViolationError(
                     f"grant {grant.grant_id!r} settled ({grant.settled}) > allocated ({grant.allocated})"
                 )
-
             for req_id, reserved_amt in grant.reserved.items():
                 if isinstance(reserved_amt, bool) or not isinstance(reserved_amt, int) or reserved_amt <= 0:
                     raise InvariantViolationError(
@@ -919,20 +820,17 @@ class CreditsEscrowOracle:
                     raise InvariantViolationError(
                         f"grant {grant.grant_id!r} request {req_id!r} is both reserved and settled"
                     )
-
             for req_id, settled_amt in grant.settled_requests.items():
                 if isinstance(settled_amt, bool) or not isinstance(settled_amt, int) or settled_amt < 0:
                     raise InvariantViolationError(
                         f"grant {grant.grant_id!r} settled request {req_id!r} must be non-negative int"
                     )
-
             expected_grant_settled = sum(grant.settled_requests.values()) + grant.reconciled_settled
             if grant.settled != expected_grant_settled:
                 raise InvariantViolationError(
                     f"grant {grant.grant_id!r} settled ({grant.settled}) != "
                     f"settled_requests + reconciled ({expected_grant_settled})"
                 )
-
             reserved_total = grant.reserved_total()
             if grant.state == "active":
                 if grant.pending_return != 0 or grant.uncertain_amount != 0:
@@ -972,15 +870,12 @@ class CreditsEscrowOracle:
                     raise InvariantViolationError(
                         f"closed grant {grant.grant_id!r} still has open exposure"
                     )
-
             if grant.remaining_spendable() < 0:
                 raise InvariantViolationError(
                     f"grant {grant.grant_id!r} has negative remaining_spendable"
                 )
-
             settled_sum += grant.settled
             outstanding_sum += grant.outstanding_rights()
-
         if account.settled_total != settled_sum:
             raise InvariantViolationError(
                 f"account settled_total ({account.settled_total}) != sum(grant.settled) ({settled_sum})"
@@ -997,7 +892,6 @@ class CreditsEscrowOracle:
             raise InvariantViolationError(
                 f"free_pool mismatch: recorded {account.free_pool} != expected {expected_free_pool}"
             )
-
     def assert_invariants(self) -> None:
         global_grant_ids: set[str] = set()
         for acct_key, acct in self.accounts.items():
@@ -1010,7 +904,6 @@ class CreditsEscrowOracle:
                 if gid in global_grant_ids:
                     raise InvariantViolationError(f"duplicate grant_id {gid!r} across accounts")
                 global_grant_ids.add(gid)
-
     def verify_persisted_account(self, persisted: AllocationRecord) -> None:
         """Verify invariants and exact field-by-field parity of a persisted record."""
         self.verify_account_invariants(persisted, min_holder_epochs=self._min_holder_epochs)
@@ -1020,12 +913,10 @@ class CreditsEscrowOracle:
                 f"persisted allocation record diverges from oracle: "
                 f"persisted={persisted.to_dict()!r} != expected={expected.to_dict()!r}"
             )
-
     @classmethod
     def verify_negative_controls(cls) -> dict[str, bool]:
         """Inject known accounting bugs and prove assert_invariants() catches every one."""
         controls: dict[str, bool] = {}
-
         def _expect_caught(name: str, mutate_fn) -> None:
             oracle = cls(org_id="org-neg", billing_window="2026-12", cap=100)
             oracle.issue_grant("g1", "sa-east-1", "holder-a", 60, expires_at_ms=60_000)
@@ -1041,13 +932,11 @@ class CreditsEscrowOracle:
                 raise AssertionError(
                     f"negative control {name!r} failed: invariant violation went undetected"
                 )
-
         def _inject_double_settle(oracle: CreditsEscrowOracle) -> None:
             acct = oracle.account()
             g1 = acct.grants["g1"]
             g1.settled += 20
             acct.settled_total += 20
-
         def _inject_over_cap_grant(oracle: CreditsEscrowOracle) -> None:
             acct = oracle.account()
             acct.grants["g3"] = GrantRecord(
@@ -1062,26 +951,21 @@ class CreditsEscrowOracle:
                 state="active",
             )
             acct.free_pool = 0
-
         def _inject_premature_return_credit(oracle: CreditsEscrowOracle) -> None:
             oracle.begin_return("g1", "holder-a", 1, 20)
             acct = oracle.account()
             assert acct.free_pool is not None
             acct.free_pool += 20
-
         def _inject_expired_grant_credit(oracle: CreditsEscrowOracle) -> None:
             oracle.expire_without_final_report("g2", now_ms=30_000)
             acct = oracle.account()
             assert acct.free_pool is not None
             acct.free_pool += 25
-
         def _inject_epoch_regression(oracle: CreditsEscrowOracle) -> None:
             oracle.begin_return("g1", "holder-a", 1, 20)
             oracle.account().grants["g1"].holder_epoch = 1
-
         def _inject_negative_grant_balance(oracle: CreditsEscrowOracle) -> None:
             oracle.account().grants["g1"].reserved["req-over"] = 25
-
         _expect_caught("double_settled_request", _inject_double_settle)
         _expect_caught("over_cap_grant", _inject_over_cap_grant)
         _expect_caught("prematurely_credited_return", _inject_premature_return_credit)

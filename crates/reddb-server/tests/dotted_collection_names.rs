@@ -15,13 +15,13 @@ fn dotted_table_names_survive_crud_indexes_and_reopen() {
         "\"app\".\"audit\".\"events\"",
         "\"app.audit.events\"",
     ] {
-        let directory = tempfile::tempdir().expect("fixture directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("names.rdb");
         let open = || {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_memory_budget(64 * 1024 * 1024),
             )
-            .expect("open")
+            .expect("")
         };
         let runtime = open();
         for sql in [
@@ -64,7 +64,7 @@ fn dotted_table_names_survive_crud_indexes_and_reopen() {
                 |record| record.get("name") == Some(&Value::text("payload_idx"))
                     && record.get("table") == Some(&Value::text("app.audit.events"))
             ));
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let runtime = open();
         let rows = runtime.exec(&format!("SELECT id,payload,note FROM {name} WHERE id=7"));
@@ -90,20 +90,20 @@ fn dotted_table_names_survive_crud_indexes_and_reopen() {
 
 #[test]
 fn dotted_names_are_shared_by_collection_models_and_reserve_red() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("models.rdb"))
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged fixture"),
+            .expect(""),
     )
-    .expect("runtime");
+    .expect("");
     let auth = Arc::new(
         AuthStore::with_vault_certificate(
             AuthConfig::default(),
-            runtime.db().store().pager().cloned().expect("pager"),
+            runtime.db().store().pager().cloned().expect(""),
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("vault"),
+        .expect(""),
     );
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(auth);
@@ -141,8 +141,8 @@ fn dotted_names_are_shared_by_collection_models_and_reserve_red() {
             if is_sketch {
                 let sketch = runtime
                     .execute_query("SELECT name FROM red.sketches WHERE name = 'app.audit.items'")
-                    .unwrap_or_else(|error| panic!("query red.sketches for {model}: {error}"));
-                assert_eq!(sketch.result.records.len(), 1, "{model}/{index}");
+                    .unwrap_or_else(|error| panic!("{model} {error}"));
+                assert_eq!(sketch.result.records.len(), 1);
             } else {
                 assert!(runtime
                     .db()
@@ -156,10 +156,7 @@ fn dotted_names_are_shared_by_collection_models_and_reserve_red() {
         }
         for name in ["red.private", "\"red\".\"private\"", "\"red.private\""] {
             let error = runtime.exec_err(&format!("CREATE {model} {name}{suffix}"));
-            assert!(
-                error.to_string().contains("system schema"),
-                "{model}/{name}: {error}"
-            );
+            assert!(error.to_string().contains("system schema"));
             assert!(runtime.db().store().get_collection("red.private").is_none());
         }
     }
@@ -167,7 +164,7 @@ fn dotted_names_are_shared_by_collection_models_and_reserve_red() {
 
 #[test]
 fn dotted_keyed_and_queue_commands_round_trip_values() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE KV app.audit.cache",
         "KV PUT \"app.audit.cache\".theme = 'dark'",
@@ -189,11 +186,7 @@ fn dotted_keyed_and_queue_commands_round_trip_values() {
         "SELECT theme FROM app.audit.docs",
     ] {
         let result = runtime.exec(sql);
-        assert_eq!(result.result.records.len(), 1, "{sql}");
-        assert!(
-            format!("{:?}", result.result.records).contains("dark"),
-            "{sql}: {:?}",
-            result.result.records
-        );
+        assert_eq!(result.result.records.len(), 1);
+        assert!(format!("{:?}", result.result.records).contains("dark"));
     }
 }

@@ -107,14 +107,14 @@ fn bounds_and_series_cardinality_are_checked_before_pagination() {
         format!("{BY_HOST} ORDER BY absent"),
         format!("{} LIMIT 1", BY_HOST.replace("1m", "1ms")),
     ] {
-        assert!(rt.execute_query(&invalid).is_err(), "{invalid}");
+        assert!(rt.execute_query(&invalid).is_err());
     }
     rt.exec("SET CONFIG stream.executor.max_materialized_rows = 9");
     let error = rt
         .execute_query(&format!("{BY_HOST} LIMIT 1"))
         .err()
-        .expect("ten output rows");
-    assert!(error.to_string().contains("time_bucket_gapfill"), "{error}");
+        .expect("");
+    assert!(error.to_string().contains("time_bucket_gapfill"));
 }
 
 #[test]
@@ -142,25 +142,20 @@ fn a_tag_named_metric_and_the_sample_metric_partition_independently() {
         ("ram", Value::text("edge"), 7.0),
     ] {
         for bucket in [0, 60_000_000_000] {
-            assert!(
-                rows.iter()
-                    .any(|row| row.get("actual_metric") == Some(&Value::text(metric))
-                        && row.get("tag_metric") == Some(&tag)
-                        && row.get("bucket") == Some(&Value::UnsignedInteger(bucket))
-                        && row.get("carried") == Some(&Value::Float(value))),
-                "{metric} {tag:?} {bucket}"
-            );
+            assert!(rows
+                .iter()
+                .any(|row| row.get("actual_metric") == Some(&Value::text(metric))
+                    && row.get("tag_metric") == Some(&tag)
+                    && row.get("bucket") == Some(&Value::UnsignedInteger(bucket))
+                    && row.get("carried") == Some(&Value::Float(value))));
         }
     }
     rt.exec("SET CONFIG stream.executor.max_materialized_rows = 2");
     let error = rt
         .execute_query_with_params(&format!("{sql} LIMIT 1"), &bounds)
         .err()
-        .expect("third sparse group");
-    assert!(
-        error
-            .to_string()
-            .contains("executor=time_bucket_gapfill current=3 limit=2"),
-        "{error}"
-    );
+        .expect("");
+    assert!(error
+        .to_string()
+        .contains("executor=time_bucket_gapfill current=3 limit=2"));
 }

@@ -1,10 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { getEventListeners } from 'node:events'
-
 import { connect, KvClient, RedDB } from '../src/index.js'
 import { connect as connectBrowser } from '../src/index.browser.js'
-
 function fakeKv(responder) {
   const calls = []
   const client = {
@@ -15,7 +13,6 @@ function fakeKv(responder) {
   }
   return { kv: new KvClient(client), calls }
 }
-
 test('kv.incr uses one query and returns the post-increment count', async () => {
   const calls = []
   const db = new RedDB({
@@ -33,7 +30,6 @@ test('kv.incr uses one query and returns the post-increment count', async () => 
     ['query', 'KV INCR custom.hits BY 5 EXPIRE 0 ms'],
   ])
 })
-
 test('kv.incr rejects invalid amounts and TTLs before issuing a write', async () => {
   const { kv, calls } = fakeKv()
   for (const by of [0, -1, 1.5, '2', null, NaN, Number.MAX_SAFE_INTEGER + 1]) {
@@ -44,28 +40,24 @@ test('kv.incr rejects invalid amounts and TTLs before issuing a write', async ()
   }
   assert.equal(calls.length, 0)
 })
-
 test('kv.incr preserves exact i64 results', async () => {
   for (const value of [{ $int: '9007199254740993' }, 9007199254740993n]) {
     const { kv } = fakeKv(() => ({ rows: [{ value }] }))
     assert.equal(await kv.incr('large'), 9007199254740993n)
   }
 })
-
 test('kv.put quotes namespaced keys without rewriting', async () => {
   const { kv, calls } = fakeKv()
   await kv.put('corpus:version', '1.0.0')
   assert.equal(calls[0].method, 'query')
   assert.equal(calls[0].params.sql, "KV PUT kv_default.'corpus:version' = '1.0.0'")
 })
-
 test('kv.put preserves supported keys in generated SQL', async () => {
   const { kv, calls } = fakeKv()
   await kv.put('corpus_version', '1.0.0')
   assert.equal(calls[0].method, 'query')
   assert.equal(calls[0].params.sql, "KV PUT kv_default.corpus_version = '1.0.0'")
 })
-
 test('kv.get returns stored value and null on miss', async () => {
   const { kv, calls } = fakeKv((_, params) => {
     if (params.sql.endsWith('.missing')) return { rows: [{ value: null }] }
@@ -78,7 +70,6 @@ test('kv.get returns stored value and null on miss', async () => {
     'KV GET kv_default.missing',
   ])
 })
-
 test('kv.get quotes namespaced keys without rewriting', async () => {
   const { kv, calls } = fakeKv(() => ({ rows: [{ value: '1.0.0' }] }))
   assert.equal(await kv.get('corpus:version'), '1.0.0')
@@ -86,7 +77,6 @@ test('kv.get quotes namespaced keys without rewriting', async () => {
     "KV GET kv_default.'corpus:version'",
   ])
 })
-
 test('kv.get supports collection instances and options collection', async () => {
   const calls = []
   const client = {
@@ -102,7 +92,6 @@ test('kv.get supports collection instances and options collection', async () => 
     'KV GET sessions.abc123',
   ])
 })
-
 test('kv.getMany preserves input order', async () => {
   const values = { a: 1, b: null, c: 3 }
   const { kv } = fakeKv((_, params) => {
@@ -111,20 +100,16 @@ test('kv.getMany preserves input order', async () => {
   })
   assert.deepEqual(await kv.getMany(['c', 'a', 'b']), [3, 1, null])
 })
-
 const insert = {
   key: 'x', op: 'insert', before: null, after: 1, lsn: 1, committed_at: 1700000000000, dropped_event_count: 0,
 }
 const update = { ...insert, op: 'update', before: 1, after: 2, lsn: 2 }
-
 function watchBody(...events) {
   return events.map(event => `event: kv\ndata: ${JSON.stringify(event)}\n\n`).join('')
 }
-
 function httpKv(kvWatchSignal) {
   return new KvClient({ baseUrl: 'https://unit.invalid', attachAuth: init => init, kvWatchSignal })
 }
-
 test('kv.watch resumes exact and prefix reads after a fully filtered page', async t => {
   const first = 9007199254740993n
   const seen = []
@@ -165,7 +150,6 @@ test('kv.watch resumes exact and prefix reads after a fully filtered page', asyn
     await assert.rejects(kv[watch](key).next(), { code: 'CLOSED' })
   }
 })
-
 test('kv.watch does not checkpoint an abandoned batch or guess a missing cursor', async t => {
   const kv = httpKv()
   const options = { onCursor: () => assert.fail('no completed cursor') }
@@ -180,7 +164,6 @@ test('kv.watch does not checkpoint an abandoned batch or guess a missing cursor'
   }
   assert.deepEqual(await Array.fromAsync(kv.watch('x', options)), [insert, update])
 })
-
 test('kv.watch without onCursor still reads legacy events and ignores the cursor header', async t => {
   const kv = httpKv()
   const events = [{ after: 1 }, { lsn: 2 }, { key: 'x', op: 'delete', before: 2 }]
@@ -189,7 +172,6 @@ test('kv.watch without onCursor still reads legacy events and ignores the cursor
   }))
   assert.deepEqual(await Array.fromAsync(kv.watch('x')), events)
 })
-
 test('kv.watch releases the close listener before yielding on older runtimes', async t => {
   const closed = new AbortController()
   const kv = httpKv(closed.signal)
@@ -211,7 +193,6 @@ test('kv.watch releases the close listener before yielding on older runtimes', a
     AbortSignal.any = any
   }
 })
-
 test('kv.watch refuses to move a local cursor to a different primary', async t => {
   const calls = []
   t.mock.method(globalThis, 'fetch', async url => {
@@ -228,7 +209,6 @@ test('kv.watch refuses to move a local cursor to a different primary', async t =
   await assert.rejects(db.kv.watch('x', { sinceLsn: 10n }).next(), { code: 'ROUTING_PINNED' })
   assert.equal(calls.some(path => path.endsWith('/watch')), false)
 })
-
 test('kv.watch rejects invalid positions without making a request', async t => {
   const kv = httpKv()
   const request = t.mock.method(globalThis, 'fetch', async () => new Response(''))
@@ -237,7 +217,6 @@ test('kv.watch rejects invalid positions without making a request', async t => {
   }
   assert.equal(request.mock.callCount(), 0)
 })
-
 test('kv.watch reads the whole CRLF page before saving the last position', async t => {
   const kv = httpKv()
   const last = (1n << 64n) - 1n
@@ -257,7 +236,6 @@ test('kv.watch reads the whole CRLF page before saving the last position', async
   for await (const event of page) received.push(event.after)
   assert.deepEqual(received, [1, null, last])
 })
-
 test('kv.watch cancels the unread body before rejecting malformed or regressing positions', async t => {
   const closed = new AbortController()
   const kv = httpKv(closed.signal)
@@ -279,7 +257,6 @@ test('kv.watch cancels the unread body before rejecting malformed or regressing 
     assert.equal(getEventListeners(closed.signal, 'abort').length, 0)
   }
 })
-
 test('kv.watch leaves a failed page unacknowledged and propagates persistence errors', async t => {
   const kv = httpKv()
   const headers = { 'X-RedDB-Next-LSN': '2' }
@@ -291,7 +268,6 @@ test('kv.watch leaves a failed page unacknowledged and propagates persistence er
   const retry = kv.watch('x', { onCursor: async () => { throw new Error('checkpoint failed') } })
   await assert.rejects(retry.next(), /checkpoint failed/)
 })
-
 test('kv.watch never checkpoints partial HTTP or unfinished SSE pages', async t => {
   const kv = httpKv()
   const headers = { 'X-RedDB-Next-LSN': '2' }
@@ -308,7 +284,6 @@ test('kv.watch never checkpoints partial HTTP or unfinished SSE pages', async t 
     await assert.rejects(page.next(), { code })
   }
 })
-
 test('kv.watch renews a rejected session once on the same HTTP page', async t => {
   let logins = 0
   const tokens = []
@@ -338,7 +313,6 @@ test('kv.watch renews a rejected session once on the same HTTP page', async t =>
   assert.deepEqual(tokens, ['Bearer session-1', 'Bearer session-2', 'Bearer session-2', 'Bearer session-3'])
   assert.deepEqual(cursors, [11n])
 })
-
 test('kv.watch reports a rejected static token without retrying or saving a cursor', async t => {
   const attempts = []
   t.mock.method(globalThis, 'fetch', async (url, init) => {
@@ -355,7 +329,6 @@ test('kv.watch reports a rejected static token without retrying or saving a curs
   await assert.rejects(page.next(), { code: 'HTTP_401' })
   assert.deepEqual(attempts, [['/collections/kv_default/kv/x/watch', 'Bearer test-token']])
 })
-
 test('kv.watch rejects malformed events without yielding or checkpointing them', async t => {
   const kv = httpKv()
   const request = t.mock.method(globalThis, 'fetch')
@@ -377,7 +350,6 @@ test('kv.watch rejects malformed events without yielding or checkpointing them',
   }
   assert.deepEqual(cursors, [])
 })
-
 test('kv.watch close during an empty response body prevents checkpointing', async t => {
   const reading = Promise.withResolvers()
   const body = Promise.withResolvers()
@@ -401,7 +373,6 @@ test('kv.watch close during an empty response body prevents checkpointing', asyn
   await pending
   assert.deepEqual(cursors, [])
 })
-
 test('kv.watch close after a yield prevents further events and the final checkpoint', async t => {
   const cursors = []
   t.mock.method(globalThis, 'fetch', async url => {
@@ -419,7 +390,6 @@ test('kv.watch close after a yield prevents further events and the final checkpo
   }
   assert.deepEqual(cursors, [])
 })
-
 for (const delay of ['401', '401 body cancellation', 'renewal']) {
   test(`kv.watch close during a delayed ${delay} prevents further logins and retries`, async t => {
     const started = Promise.withResolvers()
@@ -468,7 +438,6 @@ for (const delay of ['401', '401 body cancellation', 'renewal']) {
     assert.deepEqual(cursors, [])
   })
 }
-
 test('kv.watch return cancels a pending next without waiting for a response or checkpointing', async t => {
   const started = Promise.withResolvers()
   const response = Promise.withResolvers()

@@ -9,7 +9,7 @@ const KEY: &[u8] = b"org-a";
 
 fn open(path: &Path) -> RedDBRuntime {
     RedDBRuntime::with_options(RedDBOptions::persistent(path).with_bounded_disk_residency(false))
-        .expect("open persistent runtime")
+        .expect("")
 }
 
 fn execute(runtime: &RedDBRuntime, sql: &str) {
@@ -19,22 +19,12 @@ fn execute(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn physical_versions(runtime: &RedDBRuntime) -> (EntityId, EntityId) {
-    let manager = runtime
-        .db()
-        .store()
-        .get_collection(TABLE)
-        .expect("platform table");
+    let manager = runtime.db().store().get_collection(TABLE).expect("");
     let mut versions = manager.query_all(|_| true);
     versions.sort_unstable_by_key(|entity| entity.id.raw());
-    assert_eq!(versions.len(), 2, "fixture must retain one MVCC update");
-    let old = versions
-        .iter()
-        .find(|entity| entity.xmax != 0)
-        .expect("obsolete physical version");
-    let current = versions
-        .iter()
-        .find(|entity| entity.xmax == 0)
-        .expect("current physical version");
+    assert_eq!(versions.len(), 2);
+    let old = versions.iter().find(|entity| entity.xmax != 0).expect("");
+    let current = versions.iter().find(|entity| entity.xmax == 0).expect("");
     assert_eq!(old.logical_id(), current.logical_id());
     assert_ne!(old.id, current.id);
     (old.id, current.id)
@@ -46,7 +36,7 @@ fn equality_index_name(runtime: &RedDBRuntime) -> String {
         .list_indices(TABLE)
         .into_iter()
         .find(|index| index.columns == ["org_id"])
-        .expect("org_id index")
+        .expect("")
         .hash_lookup_name()
         .into_owned()
 }
@@ -62,52 +52,44 @@ fn replace_posting(
             .index_store_ref()
             .hash
             .remove(TABLE, index_name, KEY, *entity_id)
-            .expect("remove posting during fault injection");
+            .expect("");
     }
     runtime
         .index_store_ref()
         .hash
         .insert(TABLE, index_name, KEY.to_vec(), insert)
-        .expect("insert posting during fault injection");
-
+        .expect("");
     let candidates = runtime
         .index_store_ref()
         .hash_lookup(TABLE, index_name, KEY)
-        .expect("read injected posting");
-    assert_eq!(
-        candidates.iter().copied().collect::<Vec<_>>(),
-        [insert],
-        "fault fixture must replace the authoritative posting"
-    );
+        .expect("");
+    assert_eq!(candidates.iter().copied().collect::<Vec<_>>(), [insert]);
 }
 
 fn assert_indexed_head(runtime: &RedDBRuntime, phase: &str) {
     runtime.invalidate_result_cache();
     let indexed = runtime
         .execute_query("SELECT id,org_id,payload FROM platform_databases WHERE org_id = 'org-a'")
-        .unwrap_or_else(|error| panic!("{phase}: indexed lookup failed: {error}"));
-    assert_eq!(indexed.result.records.len(), 1, "{phase}: indexed miss");
+        .unwrap_or_else(|error| panic!("{phase} {error}"));
+    assert_eq!(indexed.result.records.len(), 1);
     assert_eq!(
         indexed.result.records[0].get("payload"),
-        Some(&Value::text("current")),
-        "{phase}: indexed lookup returned an obsolete version"
+        Some(&Value::text("current"))
     );
-
     let scan = runtime
         .execute_query("SELECT id,org_id,payload FROM platform_databases")
-        .unwrap_or_else(|error| panic!("{phase}: authoritative scan failed: {error}"));
-    assert_eq!(scan.result.records.len(), 1, "{phase}: scan lost row");
+        .unwrap_or_else(|error| panic!("{phase} {error}"));
+    assert_eq!(scan.result.records.len(), 1);
     for column in ["id", "org_id", "payload"] {
         assert_eq!(
             scan.result.records[0].get(column),
-            indexed.result.records[0].get(column),
-            "{phase}: scan and index disagree on {column}"
+            indexed.result.records[0].get(column)
         );
     }
 }
 
 fn exercise(method: &str) {
-    let directory = tempfile::tempdir().expect("fault fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join(format!("index-{method}.rdb"));
     let runtime = open(&path);
     execute(
@@ -134,42 +116,28 @@ fn exercise(method: &str) {
         "UPDATE platform_databases SET payload = 'current' WHERE org_id = 'org-a'",
     );
     execute(&runtime, "COMMIT");
-
     let (old_id, current_id) = physical_versions(&runtime);
     let index_name = equality_index_name(&runtime);
-
     replace_posting(&runtime, &index_name, &[current_id], old_id);
     assert_indexed_head(&runtime, "stale physical posting");
-
     execute(&runtime, "VACUUM platform_databases");
-    assert!(
-        runtime
-            .db()
-            .store()
-            .get_collection(TABLE)
-            .expect("platform table after vacuum")
-            .get(old_id)
-            .is_none(),
-        "VACUUM must reclaim the obsolete posting target"
-    );
+    assert!(runtime
+        .db()
+        .store()
+        .get_collection(TABLE)
+        .expect("")
+        .get(old_id)
+        .is_none());
     replace_posting(&runtime, &index_name, &[old_id, current_id], old_id);
     assert_indexed_head(&runtime, "dangling posting after vacuum");
-
-    runtime
-        .checkpoint()
-        .expect("checkpoint must rebuild derived artifacts from current rows");
+    runtime.checkpoint().expect("");
     drop(runtime);
-
     let reopened = open(&path);
     let restored = reopened
         .index_store_ref()
         .hash_lookup(TABLE, &equality_index_name(&reopened), KEY)
-        .expect("read restored index postings");
-    assert_eq!(
-        restored.iter().copied().collect::<Vec<_>>(),
-        [current_id],
-        "cold restoration must contain the current posting, not the injected one"
-    );
+        .expect("");
+    assert_eq!(restored.iter().copied().collect::<Vec<_>>(), [current_id]);
     assert_indexed_head(&reopened, "cold reopen after derived-index repair");
 }
 

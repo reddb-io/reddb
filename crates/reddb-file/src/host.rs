@@ -1,9 +1,8 @@
 use reddb_types::encoding::hex;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::RwLock;
+use std::{fs, io};
 
 use crate::AtomicU64;
 use sha2::{Digest, Sha256};
@@ -80,11 +79,9 @@ impl ScratchReservation {
         let mut used = SCRATCH_RESERVED.load(Ordering::Relaxed);
         loop {
             let next = used.saturating_add(bytes);
-            if limit != 0 && next > limit {
-                return Err(io::Error::other(format!(
+            crate::bail_if!(limit != 0 && next > limit, io::Error::other(format!(
                     "scratch space limit reached: {next} bytes requested of {limit} (raise REDDB_TEMP_MAX_BYTES)"
                 )));
-            }
             match SCRATCH_RESERVED.compare_exchange_weak(
                 used,
                 next,
@@ -129,12 +126,8 @@ impl ScratchDir {
             Err(err) => return Err(err),
         };
         if let Some(metadata) = &existing {
-            if metadata.file_type().is_symlink() {
-                return Err(refuse("it is a symlink"));
-            }
-            if !metadata.is_dir() {
-                return Err(refuse("it is not a directory"));
-            }
+            crate::bail_if!(metadata.file_type().is_symlink(), refuse("it is a symlink"));
+            crate::bail_if!(!metadata.is_dir(), refuse("it is not a directory"));
             if let Some(reason) = foreign_owner(metadata) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -158,20 +151,21 @@ impl ScratchDir {
         let scratch = resolved(&path)?;
         let data = resolved(data_path)?;
         let support = resolved(&crate::layout::support_dir_for(data_path))?;
-        if data.starts_with(&scratch) || support.starts_with(&scratch) {
-            return Err(refuse("it contains the database"));
-        }
-        if scratch.starts_with(&support) && scratch != support.join(SCRATCH_DIR_NAME) {
-            return Err(refuse("it is inside the store's support directory"));
-        }
+        crate::bail_if!(
+            data.starts_with(&scratch) || support.starts_with(&scratch),
+            refuse("it contains the database")
+        );
+        crate::bail_if!(
+            scratch.starts_with(&support) && scratch != support.join(SCRATCH_DIR_NAME),
+            refuse("it is inside the store's support directory")
+        );
         if existing.is_some() {
             let mut entries = fs::read_dir(&path)?;
             let has_marker = path.join(SCRATCH_MARKER_NAME).is_file();
-            if !has_marker && entries.next().is_some() {
-                return Err(refuse(
-                    "it is not empty and is not a RedDB scratch directory",
-                ));
-            }
+            crate::bail_if!(
+                !has_marker && entries.next().is_some(),
+                refuse("it is not empty and is not a RedDB scratch directory",)
+            );
         } else {
             create_private_dir(&path)?;
         }
@@ -212,7 +206,6 @@ impl ScratchDir {
         SCRATCH_LIMIT.store(max_bytes.unwrap_or(0), Ordering::Relaxed);
         Ok(Self { path, _lock: lock })
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -272,60 +265,48 @@ fn set_private(path: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     static CLAIMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<_> = fs::read_dir(dir)
-            .expect("list")
-            .map(|entry| {
-                entry
-                    .expect("entry")
-                    .file_name()
-                    .into_string()
-                    .expect("utf8")
-            })
+            .expect("")
+            .map(|entry| entry.expect("").file_name().into_string().expect(""))
             .collect();
         names.sort();
         names
     }
-
     #[test]
     fn claim_removes_only_engine_leftovers_and_excludes_a_second_owner() {
         let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-        let root = tempfile::tempdir().expect("fixture");
+        let root = tempfile::tempdir().expect("");
         let data = root.path().join("store.rdb");
         let dir = crate::layout::support_dir_for(&data).join(SCRATCH_DIR_NAME);
-        let first = ScratchDir::claim(&dir, &data, None).expect("first claim");
+        let first = ScratchDir::claim(&dir, &data, None).expect("");
         drop(first);
-        fs::create_dir_all(dir.join("reddb-agg-crashed")).expect("leftover dir");
-        fs::write(dir.join("reddb-agg-crashed").join("spill_0.bin"), b"x").expect("spill");
-        fs::write(dir.join("reddb-json-object-1-2-3.json"), b"{}").expect("staging");
-        fs::write(dir.join("operator-notes.txt"), b"keep").expect("foreign file");
-
-        let claimed = ScratchDir::claim(&dir, &data, None).expect("claim");
+        fs::create_dir_all(dir.join("reddb-agg-crashed")).expect("");
+        fs::write(dir.join("reddb-agg-crashed").join("spill_0.bin"), b"x").expect("");
+        fs::write(dir.join("reddb-json-object-1-2-3.json"), b"{}").expect("");
+        fs::write(dir.join("operator-notes.txt"), b"keep").expect("");
+        let claimed = ScratchDir::claim(&dir, &data, None).expect("");
         assert_eq!(names(&dir), [SCRATCH_MARKER_NAME, "operator-notes.txt"]);
         assert_eq!(scratch_dir(), dir);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&dir).expect("mode").permissions().mode();
+            let mode = fs::metadata(&dir).expect("").permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
         }
-
         let err = ScratchDir::claim(&dir, &data, None).expect_err("second owner");
         assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
-
         drop(claimed);
         assert_ne!(scratch_dir(), dir);
     }
-
     #[test]
     fn claim_refuses_the_database_directory_and_its_ancestors() {
         let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-        let root = tempfile::tempdir().expect("fixture");
+        let root = tempfile::tempdir().expect("");
         let volume = root.path().join("volume");
         let data = volume.join("store").join("reddb.rdb");
-        fs::create_dir_all(data.parent().unwrap()).expect("store dir");
-        fs::write(&data, b"database").expect("database");
+        fs::create_dir_all(data.parent().unwrap()).expect("");
+        fs::write(&data, b"database").expect("");
         let support = crate::layout::support_dir_for(&data);
         for dir in [
             data.parent().unwrap().to_path_buf(),
@@ -335,48 +316,44 @@ mod tests {
             support.join("snapshots").join("nested"),
         ] {
             let err = ScratchDir::claim(&dir, &data, None).expect_err("database directory");
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
-        assert_eq!(fs::read(&data).expect("database kept"), b"database");
+        assert_eq!(fs::read(&data).expect(""), b"database");
     }
-
     #[test]
     fn claim_refuses_a_shared_directory_with_foreign_files() {
         let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-        let root = tempfile::tempdir().expect("fixture");
+        let root = tempfile::tempdir().expect("");
         let data = root.path().join("db").join("reddb.rdb");
         let shared = root.path().join("shared");
-        fs::create_dir_all(&shared).expect("shared");
-        fs::write(shared.join("reddb-other-tool.sock"), b"x").expect("foreign");
+        fs::create_dir_all(&shared).expect("");
+        fs::write(shared.join("reddb-other-tool.sock"), b"x").expect("");
         let err = ScratchDir::claim(&shared, &data, None).expect_err("foreign dir");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(names(&shared), ["reddb-other-tool.sock"]);
     }
-
     #[cfg(unix)]
     #[test]
     fn claim_refuses_a_symlinked_directory() {
         let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-        let root = tempfile::tempdir().expect("fixture");
+        let root = tempfile::tempdir().expect("");
         let data = root.path().join("db").join("reddb.rdb");
         let target = root.path().join("elsewhere");
-        fs::create_dir_all(&target).expect("target");
-        fs::write(target.join(SCRATCH_MARKER_NAME), b"").expect("marker");
-        fs::write(target.join("reddb-agg-x"), b"x").expect("victim");
+        fs::create_dir_all(&target).expect("");
+        fs::write(target.join(SCRATCH_MARKER_NAME), b"").expect("");
+        fs::write(target.join("reddb-agg-x"), b"x").expect("");
         let link = root.path().join("scratch-link");
-        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        std::os::unix::fs::symlink(&target, &link).expect("");
         let err = ScratchDir::claim(&link, &data, None).expect_err("symlink");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(target.join("reddb-agg-x").exists());
     }
-
     #[test]
     fn a_directory_owned_by_another_user_is_refused() {
         assert_eq!(owner_mismatch(1000, 1000), None);
-        let reason = owner_mismatch(0, 1000).expect("foreign owner");
-        assert!(reason.contains("uid 0"), "{reason}");
+        let reason = owner_mismatch(0, 1000).expect("");
+        assert!(reason.contains("uid 0"));
     }
-
     #[test]
     fn env_root_gets_a_per_database_subdirectory() {
         let root = Path::new("/scratch");
@@ -386,21 +363,20 @@ mod tests {
         for dir in [&a, &b] {
             assert_eq!(dir.parent(), Some(root));
             let name = dir.file_name().unwrap().to_str().unwrap();
-            assert!(name.starts_with(SCRATCH_ENTRY_PREFIX), "{name}");
+            assert!(name.starts_with(SCRATCH_ENTRY_PREFIX));
         }
     }
-
     #[test]
     fn reservations_fail_past_the_cap_and_release_on_drop() {
         let _serial = CLAIMS.lock().unwrap_or_else(|e| e.into_inner());
-        let root = tempfile::tempdir().expect("fixture");
+        let root = tempfile::tempdir().expect("");
         let data = root.path().join("reddb.rdb");
         let dir = crate::layout::support_dir_for(&data).join(SCRATCH_DIR_NAME);
-        let claimed = ScratchDir::claim(&dir, &data, Some(100)).expect("claim");
-        let held = ScratchReservation::reserve(60).expect("within cap");
+        let claimed = ScratchDir::claim(&dir, &data, Some(100)).expect("");
+        let held = ScratchReservation::reserve(60).expect("");
         ScratchReservation::reserve(60).expect_err("past cap");
         drop(held);
-        ScratchReservation::reserve(100).expect("released");
+        ScratchReservation::reserve(100).expect("");
         drop(claimed);
     }
 }

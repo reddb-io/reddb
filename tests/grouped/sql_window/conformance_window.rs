@@ -8,23 +8,16 @@ use reddb_types::Value;
 #[test]
 fn window_conformance_corpus_matches_pg17() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/conformance/window");
-    let cases = discover_cases(&root.join("sql"), &root.join("expected"))
-        .expect("discover conformance cases");
-    assert!(
-        cases.len() >= 10,
-        "conformance corpus must have at least 10 cases (found {})",
-        cases.len()
-    );
-
+    let cases = discover_cases(&root.join("sql"), &root.join("expected")).expect("");
+    assert!(cases.len() >= 10);
     let mut failures = Vec::new();
     for case in &cases {
-        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
-        let failure = run_case(case, |sql| execute_statement(&runtime, sql)).expect("run case");
+        let runtime = RedDBRuntime::in_memory().expect("");
+        let failure = run_case(case, |sql| execute_statement(&runtime, sql)).expect("");
         if let Some(failure) = failure {
             failures.push(format!("case `{}` diff:\n{}", failure.name, failure.diff));
         }
     }
-
     if !failures.is_empty() {
         panic!("{}\n", failures.join("\n"));
     }
@@ -49,7 +42,6 @@ fn format_runtime_result(result: &RuntimeQueryResult) -> String {
             other => format!("{}\n", other.to_ascii_uppercase()),
         };
     }
-
     let columns = if !result.result.columns.is_empty() {
         result.result.columns.clone()
     } else {

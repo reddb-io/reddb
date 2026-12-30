@@ -1,5 +1,4 @@
 import { createServer } from 'node:http'
-
 import { fetchReleaseAsset } from '../src/index.js'
 import { composeAssetName, UnsupportedPlatformError } from '../src/asset-name.js'
 import { verifySha256, sha256Hex, ChecksumMismatchError } from '../src/checksum.js'
@@ -11,12 +10,9 @@ import {
   TooManyRedirectsError,
 } from '../src/download.js'
 import { sha256FromSumsFile } from '../src/index.js'
-
 const LOOPBACK = { allowedHosts: new Set(['127.0.0.1']) }
-
 let passed = 0
 let failed = 0
-
 async function test(name, fn) {
   try {
     await fn()
@@ -27,17 +23,14 @@ async function test(name, fn) {
     failed++
   }
 }
-
 function assert(cond, msg) {
   if (!cond) throw new Error(`assertion failed: ${msg}`)
 }
-
 function assertEqual(actual, expected, msg) {
   if (actual !== expected) {
     throw new Error(`${msg}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
   }
 }
-
 async function assertRejects(promise, predicate, msg) {
   try {
     await promise
@@ -49,7 +42,6 @@ async function assertRejects(promise, predicate, msg) {
   }
   throw new Error(`${msg}: expected reject`)
 }
-
 function assertThrows(fn, predicate, msg) {
   try {
     fn()
@@ -61,7 +53,6 @@ function assertThrows(fn, predicate, msg) {
   }
   throw new Error(`${msg}: expected throw`)
 }
-
 function startServer(handler) {
   return new Promise((resolve) => {
     const server = createServer(handler)
@@ -71,11 +62,9 @@ function startServer(handler) {
     })
   })
 }
-
 function stopServer(server) {
   return new Promise((resolve) => server.close(() => resolve()))
 }
-
 await test('downloadFollowingRedirects refuses non-https URLs under the default policy', async () => {
   await assertRejects(
     downloadFollowingRedirects('http://github.com/reddb-io/reddb/releases/download/v1/red'),
@@ -83,7 +72,6 @@ await test('downloadFollowingRedirects refuses non-https URLs under the default 
     'plain http is refused',
   )
 })
-
 await test('downloadFollowingRedirects refuses hosts outside the allowlist', async () => {
   await assertRejects(
     downloadFollowingRedirects('https://attacker.example/red'),
@@ -91,7 +79,6 @@ await test('downloadFollowingRedirects refuses hosts outside the allowlist', asy
     'a foreign host is refused',
   )
 })
-
 await test('a redirect off the allowlist is refused mid-chain', async () => {
   const { server, url } = await startServer((req, res) => {
     res.writeHead(302, { Location: 'https://attacker.example/evil' })
@@ -107,7 +94,6 @@ await test('a redirect off the allowlist is refused mid-chain', async () => {
     await stopServer(server)
   }
 })
-
 await test('sha256FromSumsFile finds the digest for one asset', () => {
   const sums = [
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  red-linux-aarch64',
@@ -120,7 +106,6 @@ await test('sha256FromSumsFile finds the digest for one asset', () => {
   )
   assertEqual(sha256FromSumsFile(sums, 'red-macos-x86_64'), null, 'absent asset returns null')
 })
-
 await test('fetchReleaseAsset rejects a repo that is not owner/name', async () => {
   for (const repo of ['evil.example/x/../..', 'not-a-repo', 'a/b/c', 'https://evil/x']) {
     await assertRejects(
@@ -130,9 +115,7 @@ await test('fetchReleaseAsset rejects a repo that is not owner/name', async () =
     )
   }
 })
-
 console.log('@reddb-io/internal-asset-fetcher tests')
-
 await test('composeAssetName covers every shipped platform/arch', () => {
   const cases = [
     [{ platform: 'linux', arch: 'x64', binName: 'red' }, 'red-linux-x86_64'],
@@ -144,7 +127,6 @@ await test('composeAssetName covers every shipped platform/arch', () => {
     assertEqual(composeAssetName(input), expected, `${input.platform}/${input.arch}`)
   }
 })
-
 await test('composeAssetName honours alternative binName (e.g. red_client)', () => {
   assertEqual(
     composeAssetName({ platform: 'linux', arch: 'arm64', binName: 'red_client' }),
@@ -157,7 +139,6 @@ await test('composeAssetName honours alternative binName (e.g. red_client)', () 
     'red_client windows x64',
   )
 })
-
 await test('composeAssetName throws UnsupportedPlatformError on unknown combo', () => {
   assertThrows(
     () => composeAssetName({ platform: 'freebsd', arch: 'x64', binName: 'red' }),
@@ -184,7 +165,6 @@ await test('composeAssetName throws UnsupportedPlatformError on unknown combo', 
     'linux/arm rejected (no prebuilt asset)',
   )
 })
-
 await test('composeAssetName rejects empty binName', () => {
   assertThrows(
     () => composeAssetName({ platform: 'linux', arch: 'x64', binName: '' }),
@@ -192,12 +172,10 @@ await test('composeAssetName rejects empty binName', () => {
     'empty binName',
   )
 })
-
 await test('verifySha256 accepts matching digest', () => {
   const buf = Buffer.from('hello reddb', 'utf8')
   verifySha256(buf, sha256Hex(buf))
 })
-
 await test('verifySha256 throws ChecksumMismatchError on mismatch', () => {
   const buf = Buffer.from('hello reddb', 'utf8')
   assertThrows(
@@ -210,13 +188,11 @@ await test('verifySha256 throws ChecksumMismatchError on mismatch', () => {
     'sha256 mismatch reported',
   )
 })
-
 await test('verifySha256 normalises case + whitespace on expected', () => {
   const buf = Buffer.from('hello reddb', 'utf8')
   const hex = sha256Hex(buf)
   verifySha256(buf, `  ${hex.toUpperCase()}  `)
 })
-
 await test('downloadFollowingRedirects returns 200 body as Buffer', async () => {
   const payload = Buffer.from('binary-bytes-here')
   const { server, url } = await startServer((req, res) => {
@@ -231,7 +207,6 @@ await test('downloadFollowingRedirects returns 200 body as Buffer', async () => 
     await stopServer(server)
   }
 })
-
 await test('downloadFollowingRedirects follows a 3-hop redirect chain', async () => {
   const payload = Buffer.from('final-asset-bytes')
   let hits = 0
@@ -263,7 +238,6 @@ await test('downloadFollowingRedirects follows a 3-hop redirect chain', async ()
     await stopServer(server)
   }
 })
-
 await test('downloadFollowingRedirects raises AssetNotFoundError on 404', async () => {
   const startUrl = (port) => `http://127.0.0.1:${port}/missing`
   const { server, port } = await startServer((req, res) => {
@@ -280,7 +254,6 @@ await test('downloadFollowingRedirects raises AssetNotFoundError on 404', async 
     await stopServer(server)
   }
 })
-
 await test('downloadFollowingRedirects raises HttpError on non-404 non-2xx', async () => {
   const { server, url } = await startServer((req, res) => {
     res.writeHead(503)
@@ -296,7 +269,6 @@ await test('downloadFollowingRedirects raises HttpError on non-404 non-2xx', asy
     await stopServer(server)
   }
 })
-
 await test('downloadFollowingRedirects raises TooManyRedirectsError after 5 hops', async () => {
   const { server, url } = await startServer((req, res) => {
     const n = Number(req.url.replace('/r/', ''))
@@ -313,7 +285,6 @@ await test('downloadFollowingRedirects raises TooManyRedirectsError after 5 hops
     await stopServer(server)
   }
 })
-
 await test('fetchReleaseAsset validates required fields', async () => {
   await assertRejects(
     fetchReleaseAsset({ tag: 'v1', platform: 'linux', arch: 'x64', binName: 'red' }),
@@ -336,7 +307,6 @@ await test('fetchReleaseAsset validates required fields', async () => {
     'missing arch',
   )
 })
-
 await test('fetchReleaseAsset surfaces UNSUPPORTED_PLATFORM before any network call', async () => {
   await assertRejects(
     fetchReleaseAsset({
@@ -350,6 +320,5 @@ await test('fetchReleaseAsset surfaces UNSUPPORTED_PLATFORM before any network c
     'platform check is the first failure mode',
   )
 })
-
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed > 0 ? 1 : 0)

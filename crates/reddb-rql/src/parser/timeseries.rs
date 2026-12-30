@@ -11,7 +11,6 @@ impl<'a> Parser<'a> {
     pub fn parse_create_timeseries_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-
         let mut retention_ms = None;
         let mut chunk_size = None;
         let mut downsample_policies = Vec::new();
@@ -26,13 +25,10 @@ impl<'a> Parser<'a> {
             } else if self.consume_ident_ci("CHUNK_SIZE")? || self.consume_ident_ci("CHUNKSIZE")? {
                 chunk_size = Some(self.parse_integer()? as usize);
             } else if self.consume_ident_ci("NO")? {
-                if !self.consume_ident_ci("COLUMNAR")? {
-                    return Err(ParseError::expected(
-                        vec!["COLUMNAR"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("COLUMNAR")?,
+                    ParseError::expected(vec!["COLUMNAR"], self.peek(), self.position(),)
+                );
                 columnar = false;
             } else if self.consume_ident_ci("COLUMNAR")? {
                 return Err(retired_columnar_keyword_error(self.position()));
@@ -47,7 +43,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(QueryExpr::CreateTimeSeries(CreateTimeSeriesQuery {
             name,
             retention_ms,
@@ -60,40 +55,38 @@ impl<'a> Parser<'a> {
             columnar,
         }))
     }
-
     fn parse_with_session_clause(
         &mut self,
         session_key: &mut Option<String>,
         session_gap_ms: &mut Option<u64>,
     ) -> Result<(), ParseError> {
-        if !self.consume_ident_ci("SESSION_KEY")? {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !self.consume_ident_ci("SESSION_KEY")?,
+            ParseError::new(
                 "expected SESSION_KEY after WITH on CREATE TIMESERIES".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let key = self.expect_ident()?;
-        if !self.consume_ident_ci("SESSION_GAP")? {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !self.consume_ident_ci("SESSION_GAP")?,
+            ParseError::new(
                 "WITH SESSION_KEY requires a paired SESSION_GAP <duration>".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let value = self.parse_float()?;
         let unit = self.parse_duration_unit()?;
         *session_key = Some(key);
         *session_gap_ms = Some((value * unit) as u64);
         Ok(())
     }
-
     pub fn parse_create_metrics_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-
         let mut raw_retention_ms = None;
         let mut tenant_by = None;
         let mut downsample_policies = Vec::new();
-
         loop {
             if self.consume(&Token::Retention)? {
                 let value = self.parse_float()?;
@@ -118,7 +111,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(QueryExpr::CreateTable(CreateTableQuery {
             collection_model: CollectionModel::METRICS,
             name,
@@ -130,14 +122,12 @@ impl<'a> Parser<'a> {
             ..Default::default()
         }))
     }
-
     pub fn parse_create_metric_body(&mut self) -> Result<QueryExpr, ParseError> {
         let mut path = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
             let next = self.expect_ident_or_keyword()?.to_ascii_lowercase();
             path = format!("{path}.{next}");
         }
-
         let mut kind = None;
         let mut role = None;
         let mut source: Option<String> = None;
@@ -172,7 +162,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(QueryExpr::CreateMetric(crate::ast::CreateMetricQuery {
             path,
             kind: kind.ok_or_else(|| {
@@ -193,26 +182,19 @@ impl<'a> Parser<'a> {
             time_field,
         }))
     }
-
     pub fn parse_alter_metric_body(&mut self) -> Result<QueryExpr, ParseError> {
         let mut path = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
             let next = self.expect_ident_or_keyword()?.to_ascii_lowercase();
             path = format!("{path}.{next}");
         }
-
-        if !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")? {
-            return Err(ParseError::expected(
-                vec!["SET"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-
+        crate::bail_if!(
+            !self.consume(&Token::Set)? && !self.consume_ident_ci("SET")?,
+            ParseError::expected(vec!["SET"], self.peek(), self.position(),)
+        );
         let mut set_role = None;
         let mut attempted_kind = None;
         let mut attempted_path = None;
-
         if self.consume_ident_ci("ROLE")? {
             set_role = Some(self.expect_ident_or_keyword()?.to_ascii_lowercase());
         } else if self.consume_ident_ci("KIND")? || self.consume_ident_ci("TYPE")? {
@@ -231,7 +213,6 @@ impl<'a> Parser<'a> {
                 self.position(),
             ));
         }
-
         Ok(QueryExpr::AlterMetric(crate::ast::AlterMetricQuery {
             path,
             set_role,
@@ -239,31 +220,23 @@ impl<'a> Parser<'a> {
             attempted_path,
         }))
     }
-
     pub fn parse_create_slo_body(&mut self) -> Result<QueryExpr, ParseError> {
         let mut path = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
             let next = self.expect_ident_or_keyword()?.to_ascii_lowercase();
             path = format!("{path}.{next}");
         }
-
-        if !self.consume(&Token::On)? {
-            return Err(ParseError::expected(
-                vec!["ON"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-
+        crate::bail_if!(
+            !self.consume(&Token::On)?,
+            ParseError::expected(vec!["ON"], self.peek(), self.position(),)
+        );
         let mut metric_path = self.expect_ident_or_keyword()?.to_ascii_lowercase();
         while self.consume(&Token::Dot)? {
             let next = self.expect_ident_or_keyword()?.to_ascii_lowercase();
             metric_path = format!("{metric_path}.{next}");
         }
-
         let mut target: Option<f64> = None;
         let mut window_ms: Option<u64> = None;
-
         loop {
             if self.consume_ident_ci("TARGET")? {
                 target = Some(self.parse_float()?);
@@ -275,7 +248,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(QueryExpr::CreateSlo(CreateSloQuery {
             path,
             metric_path,
@@ -293,11 +265,9 @@ impl<'a> Parser<'a> {
             })?,
         }))
     }
-
     pub fn parse_create_hypertable_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-
         let mut time_column: Option<String> = None;
         let mut chunk_interval_ns: Option<u64> = None;
         let mut ttl_ns: Option<u64> = None;
@@ -318,13 +288,10 @@ impl<'a> Parser<'a> {
                 space_column = Some(self.expect_column_ident()?);
                 self.expect(Token::RParen)?;
             } else if self.consume_ident_ci("NO")? {
-                if !self.consume_ident_ci("COLUMNAR")? {
-                    return Err(ParseError::expected(
-                        vec!["COLUMNAR"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("COLUMNAR")?,
+                    ParseError::expected(vec!["COLUMNAR"], self.peek(), self.position(),)
+                );
                 columnar = false;
             } else if self.consume_ident_ci("COLUMNAR")? {
                 return Err(retired_columnar_keyword_error(self.position()));
@@ -338,7 +305,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         let time_column = time_column.ok_or_else(|| {
             ParseError::new(
                 "CREATE HYPERTABLE requires TIME_COLUMN <ident>".to_string(),
@@ -351,7 +317,6 @@ impl<'a> Parser<'a> {
                 self.position(),
             )
         })?;
-
         Ok(QueryExpr::CreateTimeSeries(CreateTimeSeriesQuery {
             name,
             retention_ms,
@@ -369,7 +334,6 @@ impl<'a> Parser<'a> {
             columnar,
         }))
     }
-
     fn parse_duration_ns_literal(&mut self, clause: &str) -> Result<u64, ParseError> {
         let pos = self.position();
         let value = self.parse_literal_value()?;
@@ -387,7 +351,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     pub fn parse_drop_timeseries_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_exists = self.match_if_exists()?;
         let name = self.parse_drop_collection_name()?;
@@ -396,7 +359,6 @@ impl<'a> Parser<'a> {
             if_exists,
         }))
     }
-
     pub fn parse_duration_unit(&mut self) -> Result<f64, ParseError> {
         match self.peek().clone() {
             Token::Ident(ref unit) => {
@@ -430,7 +392,6 @@ impl<'a> Parser<'a> {
             _ => Ok(1_000.0),
         }
     }
-
     fn parse_downsample_policy_spec(&mut self) -> Result<String, ParseError> {
         let target = self.parse_resolution_spec()?;
         self.expect(Token::Colon)?;
@@ -442,7 +403,6 @@ impl<'a> Parser<'a> {
         };
         Ok(format!("{target}:{source}:{aggregation}"))
     }
-
     fn parse_resolution_spec(&mut self) -> Result<String, ParseError> {
         match self.peek().clone() {
             Token::Ident(value) if value.eq_ignore_ascii_case("raw") => {
@@ -488,11 +448,9 @@ fn retired_columnar_keyword_error(position: crate::lexer::Position) -> ParseErro
 mod tests {
     use super::*;
     use reddb_types::catalog::CollectionModel;
-
     fn parse_query(input: &str) -> Result<QueryExpr, ParseError> {
         crate::parser::parse(input).map(|query| query.query)
     }
-
     #[test]
     fn create_timeseries_accepts_clause_order_and_defaults_to_columnar() {
         let query = parse_query(
@@ -500,9 +458,8 @@ mod tests {
              RETENTION 2 h CHUNKSIZE 64",
         )
         .unwrap();
-
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected create timeseries");
+            panic!();
         };
         assert_eq!(timeseries.name, "readings");
         assert!(timeseries.if_not_exists);
@@ -514,16 +471,14 @@ mod tests {
         assert_eq!(timeseries.session_gap_ms, None);
         assert!(timeseries.hypertable.is_none());
     }
-
     #[test]
     fn create_timeseries_accepts_no_columnar_opt_out() {
         let query = parse_query("CREATE TIMESERIES readings NO COLUMNAR").unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected create timeseries");
+            panic!();
         };
         assert!(!timeseries.columnar);
     }
-
     #[test]
     fn create_timeseries_rejects_retired_columnar_keyword() {
         for sql in [
@@ -533,14 +488,10 @@ mod tests {
             let err = parse_query(sql)
                 .expect_err("COLUMNAR is retired")
                 .to_string();
-            assert!(
-                err.contains("COLUMNAR is no longer accepted"),
-                "{sql}: {err}"
-            );
-            assert!(err.contains("automatic"), "{sql}: {err}");
+            assert!(err.contains("COLUMNAR is no longer accepted"));
+            assert!(err.contains("automatic"));
         }
     }
-
     #[test]
     fn create_metrics_sets_collection_defaults_and_optional_clauses() {
         let query = parse_query(
@@ -548,9 +499,8 @@ mod tests {
              DOWNSAMPLE 5m:raw:max TENANT BY (ctx.tenant)",
         )
         .unwrap();
-
         let QueryExpr::CreateTable(metrics) = query else {
-            panic!("expected metrics collection");
+            panic!();
         };
         assert_eq!(metrics.collection_model, CollectionModel::METRICS);
         assert_eq!(metrics.name, "telemetry");
@@ -561,7 +511,6 @@ mod tests {
         assert!(metrics.append_only);
         assert!(metrics.columns.is_empty());
     }
-
     #[test]
     fn create_metric_alter_metric_and_slo_parse_descriptor_forms() {
         let query = parse_query(
@@ -570,7 +519,7 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::CreateMetric(metric) = query else {
-            panic!("expected create metric");
+            panic!();
         };
         assert_eq!(metric.path, "svc.latency.p99");
         assert_eq!(metric.kind, "gauge");
@@ -579,28 +528,25 @@ mod tests {
         assert_eq!(metric.query.as_deref(), Some("SELECT p99 FROM rollups"));
         assert_eq!(metric.window_ms, Some(5 * 60_000));
         assert_eq!(metric.time_field.as_deref(), Some("observed_at"));
-
         let query = parse_query("ALTER METRIC Svc.Latency.P99 SET PATH svc.latency.p95").unwrap();
         let QueryExpr::AlterMetric(alter) = query else {
-            panic!("expected alter metric");
+            panic!();
         };
         assert_eq!(alter.path, "svc.latency.p99");
         assert_eq!(alter.set_role, None);
         assert_eq!(alter.attempted_kind, None);
         assert_eq!(alter.attempted_path.as_deref(), Some("svc.latency.p95"));
-
         let query =
             parse_query("CREATE SLO Api.Availability ON Svc.Latency.P99 TARGET 0.999 WINDOW 28 d")
                 .unwrap();
         let QueryExpr::CreateSlo(slo) = query else {
-            panic!("expected create slo");
+            panic!();
         };
         assert_eq!(slo.path, "api.availability");
         assert_eq!(slo.metric_path, "svc.latency.p99");
         assert!((slo.target - 0.999).abs() < f64::EPSILON);
         assert_eq!(slo.window_ms, 28 * 86_400_000);
     }
-
     #[test]
     fn create_hypertable_and_drop_timeseries_parse_variants() {
         let query = parse_query(
@@ -609,9 +555,9 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected hypertable as timeseries");
+            panic!();
         };
-        let hypertable = timeseries.hypertable.expect("hypertable ddl");
+        let hypertable = timeseries.hypertable.expect("");
         assert_eq!(timeseries.name, "events");
         assert!(timeseries.if_not_exists);
         assert!(timeseries.columnar);
@@ -620,46 +566,41 @@ mod tests {
         assert_eq!(hypertable.chunk_interval_ns, 30 * 60 * 1_000_000_000);
         assert_eq!(hypertable.default_ttl_ns, Some(10 * 1_000_000_000));
         assert_eq!(hypertable.space_column, None);
-
         let query = parse_query(
             "CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' SPACE_COLUMN host",
         )
         .unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected hypertable with space_column");
+            panic!();
         };
         assert_eq!(
             timeseries.hypertable.unwrap().space_column.as_deref(),
             Some("host")
         );
-
         let query = parse_query(
             "CREATE HYPERTABLE telemetry TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (device_id) TTL '7d'",
         )
         .unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected hypertable with partition by hash");
+            panic!();
         };
         let ht = timeseries.hypertable.unwrap();
         assert_eq!(ht.space_column.as_deref(), Some("device_id"));
         assert_eq!(ht.default_ttl_ns, Some(7 * 86_400 * 1_000_000_000));
-
         let query = parse_query(
             "CREATE HYPERTABLE cold_events TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR",
         )
         .unwrap();
         let QueryExpr::CreateTimeSeries(timeseries) = query else {
-            panic!("expected hypertable as timeseries");
+            panic!();
         };
         assert!(!timeseries.columnar);
-
         let query = parse_query("DROP TIMESERIES IF EXISTS tenant.metrics.*").unwrap();
         assert!(matches!(
             query,
             QueryExpr::DropTimeSeries(drop) if drop.name == "tenant.metrics.*" && drop.if_exists
         ));
     }
-
     #[test]
     fn timeseries_metric_and_slo_errors_are_reported() {
         for sql in [
@@ -671,7 +612,7 @@ mod tests {
             "CREATE SLO api.availability ON svc.latency WINDOW 1 h",
             "CREATE HYPERTABLE events TIME_COLUMN ts CHUNK_INTERVAL 'not-duration'",
         ] {
-            assert!(parse_query(sql).is_err(), "{sql} should not parse");
+            assert!(parse_query(sql).is_err());
         }
     }
 }

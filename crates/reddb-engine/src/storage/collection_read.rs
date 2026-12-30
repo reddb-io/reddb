@@ -20,7 +20,6 @@ impl EncodedRecord {
     ) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
         self.decode_with_sealed_cache(version, limit_bytes, None)
     }
-
     pub fn decode_projected_with_budget(
         &self,
         version: u32,
@@ -35,7 +34,6 @@ impl EncodedRecord {
             super::entity_codec::TableRowProjectionPlan::new(needed_columns, table_schema);
         self.decode_projected_with_plan(version, limit_bytes, &mut plan, None)
     }
-
     pub(super) fn decode_projected_with_plan(
         &self,
         version: u32,
@@ -52,7 +50,6 @@ impl EncodedRecord {
             None => self.decode_with_sealed_cache(version, limit_bytes, cache),
         }
     }
-
     pub(super) fn decode_with_sealed_cache(
         &self,
         version: u32,
@@ -71,13 +68,11 @@ impl EncodedRecord {
         )?;
         self.validate_identity(record)
     }
-
     pub fn decode(&self, version: u32) -> Result<(UnifiedEntity, Option<Metadata>), StoreError> {
         let record =
             deserialize_entity_record(&self.bytes, version).map_err(StoreError::Serialization)?;
         self.validate_identity(record)
     }
-
     fn validate_identity(
         &self,
         record: (UnifiedEntity, Option<Metadata>),
@@ -118,7 +113,6 @@ fn decode_borrowed_payload_projected(
     budget
         .charge(payload.encoded_len())
         .map_err(super::metadata_codec::decode_error)?;
-
     let (entity_bytes, metadata_bytes, names) = match payload {
         BorrowedRecordPayload::Framed(data) => {
             let frame = reddb_file::decode_native_entity_record_frame(data)
@@ -148,7 +142,6 @@ fn decode_borrowed_payload_projected(
     if !metadata_bytes.is_empty() && limit_bytes != usize::MAX {
         return Ok(None);
     }
-
     budget
         .elements::<UnifiedEntity>(1)
         .map_err(super::metadata_codec::decode_error)?;
@@ -199,7 +192,6 @@ impl BorrowedRecordPayload<'_> {
             }
         }
     }
-
     #[inline]
     pub fn encoded_len(&self) -> usize {
         match self {
@@ -210,7 +202,6 @@ impl BorrowedRecordPayload<'_> {
             } => 4 + names_with_len.len() + body.len(),
         }
     }
-
     pub(super) fn decode_projected_with_plan(
         &self,
         id: EntityId,
@@ -258,7 +249,6 @@ pub trait CollectionRead {
     fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
         None
     }
-
     fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
         None
     }
@@ -317,7 +307,6 @@ impl<P: PageStore> PagedCollection<P> {
     pub fn new(tree: Arc<BTree<P>>) -> Self {
         Self { tree, keys: None }
     }
-
     pub(super) fn shares_primary_with(&self, source: &dyn CollectionRead) -> bool
     where
         P: 'static,
@@ -327,7 +316,6 @@ impl<P: PageStore> PagedCollection<P> {
             .and_then(|base| base.downcast_ref::<Self>())
             .is_some_and(|base| Arc::ptr_eq(&self.tree, &base.tree))
     }
-
     #[doc(hidden)]
     pub fn shares_trees_with(&self, source: &dyn CollectionRead) -> bool
     where
@@ -345,14 +333,12 @@ impl<P: PageStore> PagedCollection<P> {
                     }
             })
     }
-
     pub fn with_key_index(tree: Arc<BTree<P>>, keys: Arc<BTree<P>>) -> Self {
         Self {
             tree,
             keys: Some(keys),
         }
     }
-
     pub fn scan(&self) -> Result<PagedCursor<P>, StoreError> {
         Ok(PagedCursor {
             cursor: self
@@ -368,7 +354,6 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
     fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
         self.tree.sealed_primary_image()
     }
-
     fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -382,7 +367,6 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
             .map(|record| record.map(|bytes| EncodedRecord { id, bytes }))
             .map_err(read_error)
     }
-
     fn sorted_record_probe(&self) -> Option<SortedRecordProbe<'_>> {
         let mut probe = self.tree.sorted_probe();
         Some(Box::new(move |id, limit_bytes| {
@@ -392,7 +376,6 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
                 .map_err(read_error)
         }))
     }
-
     fn max_entity_id(&self) -> Option<EntityId> {
         match self.tree.last_key() {
             Ok(None) => Some(EntityId::new(0)),
@@ -403,11 +386,9 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
             _ => None,
         }
     }
-
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
         Ok(Box::new(self.scan()?))
     }
-
     fn try_visit_all_borrowed_records(
         &self,
         limit_bytes: usize,
@@ -455,14 +436,12 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
         }
         Ok(true)
     }
-
     fn collect_borrowed_leaf_page_ids(&self) -> Result<Option<Vec<u32>>, StoreError> {
         self.tree
             .collect_leaf_page_ids()
             .map(Some)
             .map_err(read_error)
     }
-
     fn try_visit_borrowed_leaf_range(
         &self,
         all_leaf_ids: &[u32],
@@ -513,18 +492,15 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
         }
         Ok(Some((keep_going, stats)))
     }
-
     fn cursor_from_id(&self, id: u64) -> Option<Box<dyn CollectionCursor + '_>> {
         let cursor = self.tree.cursor_seek(&id.to_be_bytes()).ok()?;
         Some(Box::new(PagedCursor {
             cursor: cursor.with_immutable_leaves(),
         }))
     }
-
     fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
         Ok(Box::new(self.scan()?))
     }
-
     fn key_cursor(&self, key: &str) -> Result<Option<Box<dyn CollectionCursor + '_>>, StoreError> {
         let Some(keys) = &self.keys else {
             return Ok(None);
@@ -535,7 +511,6 @@ impl<P: PageStore + 'static> CollectionRead for PagedCollection<P> {
             key,
         )?)))
     }
-
     fn owned_key_cursor(&self, key: &str) -> Result<Option<Box<dyn CollectionCursor>>, StoreError> {
         let Some(keys) = &self.keys else {
             return Ok(None);
@@ -568,7 +543,6 @@ impl<P: PageStore> CollectionCursor for PagedCursor<P> {
             Some(None) => physical_id(&[]).map(Some),
         }
     }
-
     fn next_record(&mut self, limit_bytes: usize) -> Result<Option<EncodedRecord>, StoreError> {
         self.cursor
             .next_with_budget(limit_bytes)
@@ -581,7 +555,6 @@ impl<P: PageStore> CollectionCursor for PagedCursor<P> {
             })
             .transpose()
     }
-
     fn visit_next_record_payload(
         &mut self,
         limit_bytes: usize,
@@ -619,11 +592,9 @@ impl<P: PageStore> CollectionCursor for PagedCursor<P> {
             }
         }
     }
-
     fn skip_record(&mut self) -> Result<bool, StoreError> {
         self.cursor.skip_next().map_err(read_error)
     }
-
     fn immutable_leaf_position(&mut self) -> Result<Option<(u32, usize, usize)>, StoreError> {
         self.cursor.immutable_leaf_position().map_err(read_error)
     }
@@ -660,14 +631,12 @@ impl CollectionRead for MergedCollection<'_> {
             None => self.base.get_record(id, limit_bytes),
         }
     }
-
     fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
         Ok(Box::new(MergedCursor {
             base: self.base.cursor()?,
             overlay: self.overlay.iter().peekable(),
         }))
     }
-
     fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
         let next = self
             .overlay
@@ -720,7 +689,6 @@ impl CollectionCursor for MergedCursor<'_> {
             self.overlay.next();
         }
     }
-
     fn next_record(&mut self, limit_bytes: usize) -> Result<Option<EncodedRecord>, StoreError> {
         let Some(id) = self.peek_id()? else {
             return Ok(None);
@@ -741,7 +709,6 @@ impl CollectionCursor for MergedCursor<'_> {
         }
         self.base.next_record(limit_bytes)
     }
-
     fn skip_record(&mut self) -> Result<bool, StoreError> {
         let Some(id) = self.peek_id()? else {
             return Ok(false);

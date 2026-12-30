@@ -67,89 +67,70 @@ impl BlobCacheConfig {
     pub fn builder() -> BlobCacheConfigBuilder {
         BlobCacheConfigBuilder::new()
     }
-
     pub fn with_l1_bytes_max(mut self, l1_bytes_max: usize) -> Self {
         self.l1_bytes_max = l1_bytes_max;
         self
     }
-
     pub fn with_l2_bytes_max(mut self, l2_bytes_max: u64) -> Self {
         self.l2_bytes_max = l2_bytes_max;
         self
     }
-
     pub fn with_namespace_bytes_max(mut self, namespace_bytes_max: usize) -> Self {
         self.namespace_bytes_max = namespace_bytes_max;
         self
     }
-
     pub fn with_l2_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.l2_path = Some(path.into());
         self
     }
-
     pub fn with_max_namespaces(mut self, max_namespaces: usize) -> Self {
         self.max_namespaces = max_namespaces;
         self
     }
-
     pub fn with_shard_count(mut self, shard_count: usize) -> Self {
         self.shard_count = shard_count.max(1);
         self
     }
-
     pub fn with_content_metadata_limits(mut self, keys_max: usize, bytes_max: usize) -> Self {
         self.content_metadata_keys_max = keys_max;
         self.content_metadata_bytes_max = bytes_max;
         self
     }
-
     pub fn with_l2_compression(mut self, compression: L2Compression) -> Self {
         self.l2_compression = compression;
         self
     }
-
     pub fn with_l2_promotion_policy(mut self, policy: L2PromotionPolicy) -> Self {
         self.l2_promotion_policy = policy;
         self
     }
-
     pub fn l1_bytes_max(&self) -> usize {
         self.l1_bytes_max
     }
-
     pub fn l2_bytes_max(&self) -> u64 {
         self.l2_bytes_max
     }
-
     pub fn namespace_bytes_max(&self) -> usize {
         self.namespace_bytes_max
     }
-
     pub fn l2_path(&self) -> Option<&Path> {
         self.l2_path.as_deref()
     }
-
     pub fn max_namespaces(&self) -> usize {
         self.max_namespaces
     }
-
     pub fn shard_count(&self) -> usize {
         self.shard_count
     }
-
     pub fn content_metadata_keys_max(&self) -> usize {
         self.content_metadata_keys_max
     }
-
     pub fn content_metadata_bytes_max(&self) -> usize {
         self.content_metadata_bytes_max
     }
-
     pub fn l2_compression(&self) -> L2Compression {
         self.l2_compression
     }
-
     pub fn l2_promotion_policy(&self) -> L2PromotionPolicy {
         self.l2_promotion_policy
     }
@@ -173,57 +154,46 @@ impl BlobCacheConfigBuilder {
             inner: BlobCacheConfig::default(),
         }
     }
-
     pub fn l1_bytes_max(mut self, value: usize) -> Self {
         self.inner.l1_bytes_max = value;
         self
     }
-
     pub fn l2_bytes_max(mut self, value: u64) -> Self {
         self.inner.l2_bytes_max = value;
         self
     }
-
     pub fn namespace_bytes_max(mut self, value: usize) -> Self {
         self.inner.namespace_bytes_max = value;
         self
     }
-
     pub fn l2_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.inner.l2_path = Some(path.into());
         self
     }
-
     pub fn max_namespaces(mut self, value: usize) -> Self {
         self.inner.max_namespaces = value;
         self
     }
-
     pub fn shard_count(mut self, value: usize) -> Self {
         self.inner.shard_count = value;
         self
     }
-
     pub fn content_metadata_keys_max(mut self, value: usize) -> Self {
         self.inner.content_metadata_keys_max = value;
         self
     }
-
     pub fn content_metadata_bytes_max(mut self, value: usize) -> Self {
         self.inner.content_metadata_bytes_max = value;
         self
     }
-
     pub fn l2_compression(mut self, value: L2Compression) -> Self {
         self.inner.l2_compression = value;
         self
     }
-
     pub fn l2_promotion_policy(mut self, value: L2PromotionPolicy) -> Self {
         self.inner.l2_promotion_policy = value;
         self
     }
-
     pub fn try_build(self) -> Result<BlobCacheConfig, BlobCacheConfigError> {
         if self.inner.shard_count == 0 {
             return Err(BlobCacheConfigError::ZeroShardCount);
@@ -236,7 +206,6 @@ impl BlobCacheConfigBuilder {
         }
         Ok(self.inner)
     }
-
     pub fn build(self) -> BlobCacheConfig {
         self.try_build().expect("blob cache config")
     }
@@ -245,7 +214,6 @@ impl BlobCacheConfigBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn blob_cache_config_builder_rejects_zero_shard_count() {
         let err = BlobCacheConfig::builder()
@@ -254,7 +222,6 @@ mod tests {
             .expect_err("zero shard count must be rejected");
         assert_eq!(err, BlobCacheConfigError::ZeroShardCount);
     }
-
     #[test]
     fn blob_cache_config_builder_rejects_zero_max_namespaces() {
         let err = BlobCacheConfig::builder()
@@ -263,7 +230,6 @@ mod tests {
             .expect_err("zero max_namespaces must be rejected");
         assert_eq!(err, BlobCacheConfigError::ZeroMaxNamespaces);
     }
-
     #[test]
     fn blob_cache_config_builder_rejects_zero_namespace_budget() {
         let err = BlobCacheConfig::builder()

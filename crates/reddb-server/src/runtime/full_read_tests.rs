@@ -41,10 +41,10 @@ fn check(found: &[(i64, i64)], ids: std::ops::Range<i64>, when: &str) {
     if got != expected {
         let missing: Vec<_> = ids.filter(|id| !got.contains(id)).collect();
         let twice: Vec<_> = got.windows(2).filter(|two| two[0] == two[1]).collect();
-        panic!("{when}: missing {missing:?}, more than once {twice:?}");
+        panic!("{when} {missing:?} {twice:?}");
     }
     for (id, v) in found {
-        assert_eq!(v / SCALE, *id, "{when}: value {v} of row {id}");
+        assert_eq!(v / SCALE, *id);
     }
 }
 
@@ -56,7 +56,7 @@ fn write(runtime: &RedDBRuntime, writer: i64, stop: &AtomicBool) -> BTreeMap<i64
     let ids: Vec<i64> = values.keys().copied().collect();
     let change = |sql: String| {
         let changed = run(runtime, &sql).affected_rows;
-        assert_eq!(changed, 1, "{sql}");
+        assert_eq!(changed, 1);
     };
     let mut turn = 0_usize;
     while !stop.load(Ordering::Acquire) {
@@ -118,7 +118,7 @@ fn read(runtime: &RedDBRuntime, reader: i64) {
                     number(&result.records[0], "n"),
                     number(&result.records[0], "s"),
                 );
-                assert_eq!(found, (ROWS, ROWS * (ROWS - 1) / 2), "{when}");
+                assert_eq!(found, (ROWS, ROWS * (ROWS - 1) / 2));
             }
         }
     }
@@ -131,10 +131,7 @@ fn read_again(runtime: &RedDBRuntime, stop: &AtomicBool) -> usize {
         let start = rows(runtime, "v >= 0");
         check(&start, 0..ROWS, "at the start of a transaction");
         for turn in 1..=10 {
-            assert!(
-                rows(runtime, &format!("v >= -{turn}")) == start,
-                "read {turn}"
-            );
+            assert!(rows(runtime, &format!("v >= -{turn}")) == start);
             let (low, high) = (turn * 50 * SCALE, (turn * 50 + 100) * SCALE);
             let part: Vec<_> = start
                 .iter()
@@ -142,7 +139,7 @@ fn read_again(runtime: &RedDBRuntime, stop: &AtomicBool) -> usize {
                 .filter(|(_, v)| (low..=high).contains(v))
                 .collect();
             let found = rows(runtime, &format!("v BETWEEN {low} AND {high}"));
-            assert!(found == part, "part {turn} of a transaction");
+            assert!(found == part);
         }
         run(runtime, ["COMMIT", "ROLLBACK"][transactions % 2]);
         transactions += 1;
@@ -152,9 +149,9 @@ fn read_again(runtime: &RedDBRuntime, stop: &AtomicBool) -> usize {
 
 #[test]
 fn full_reads_find_every_row_once_while_rows_and_segments_change() {
-    let directory = tempfile::tempdir().expect("folder");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
-    let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options.clone()).expect("");
     run(&runtime, "CREATE TABLE numbers (id INTEGER, v INTEGER)");
     let ids: Vec<i64> = (0..ROWS).collect();
     for part in ids.chunks(100) {
@@ -165,13 +162,8 @@ fn full_reads_find_every_row_once_while_rows_and_segments_change() {
         let sql = format!("INSERT INTO numbers (id, v) VALUES {}", values.join(", "));
         run(&runtime, &sql);
     }
-    let table = runtime
-        .db()
-        .store()
-        .get_collection("numbers")
-        .expect("numbers");
-    table.force_seal().expect("seal");
-
+    let table = runtime.db().store().get_collection("numbers").expect("");
+    table.force_seal().expect("");
     let stop = AtomicBool::new(false);
     let values = std::thread::scope(|scope| {
         let (runtime, table, stop) = (&runtime, &table, &stop);
@@ -194,11 +186,11 @@ fn full_reads_find_every_row_once_while_rows_and_segments_change() {
         let segments = scope.spawn(move || {
             let mut turn = 0;
             while !stop.load(Ordering::Acquire) {
-                table.force_seal().expect("seal");
-                table.run_maintenance().expect("merge");
+                table.force_seal().expect("");
+                table.run_maintenance().expect("");
                 turn += 1;
                 if turn % 40 == 0 {
-                    runtime.flush().expect("checkpoint");
+                    runtime.flush().expect("");
                 }
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -213,29 +205,28 @@ fn full_reads_find_every_row_once_while_rows_and_segments_change() {
             .collect();
         let read: Vec<_> = readers.into_iter().map(|reader| reader.join()).collect();
         stop.store(true, Ordering::Release);
-        segments.join().expect("seal and merge");
-        assert!(old.join().expect("transactions") > 0);
+        segments.join().expect("");
+        assert!(old.join().expect("") > 0);
         let mut values = BTreeMap::new();
         for writer in writers {
-            values.extend(writer.join().expect("writer"));
+            values.extend(writer.join().expect(""));
         }
         for reader in read {
-            reader.expect("reader");
+            reader.expect("");
         }
         values
     });
-
     let merged = table.stats().consolidation.runs_completed;
-    assert!(merged > 0, "no segments were merged meanwhile");
+    assert!(merged > 0);
     let expected: Vec<(i64, i64)> = values.into_iter().collect();
     assert!(expected.iter().any(|(id, v)| v % SCALE > 0 && *id < ROWS));
-    assert!(rows(&runtime, "v >= 0") == expected, "at the end");
-    runtime.flush().expect("checkpoint");
-    assert!(rows(&runtime, "v >= -1") == expected, "after a checkpoint");
+    assert!(rows(&runtime, "v >= 0") == expected);
+    runtime.flush().expect("");
+    assert!(rows(&runtime, "v >= -1") == expected);
     drop(table);
     drop(runtime);
-    let runtime = RedDBRuntime::with_options(options).expect("reopen");
-    assert!(rows(&runtime, "v >= -2") == expected, "after a restart");
+    let runtime = RedDBRuntime::with_options(options).expect("");
+    assert!(rows(&runtime, "v >= -2") == expected);
     check(&rows(&runtime, "v + 1 > 0"), 0..ROWS, "after a restart");
 }
 

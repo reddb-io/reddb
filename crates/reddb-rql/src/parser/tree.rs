@@ -16,7 +16,6 @@ impl<'a> Parser<'a> {
         self.expect_tree_ident("ROOT")?;
         let root = self.parse_tree_node_spec(false)?;
         let default_max_children = self.parse_tree_required_max_children()?;
-
         Ok(QueryExpr::CreateTree(CreateTreeQuery {
             collection,
             name,
@@ -25,7 +24,6 @@ impl<'a> Parser<'a> {
             if_not_exists,
         }))
     }
-
     pub fn parse_drop_tree_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_exists = self.match_if_exists()?;
         let name = self.expect_ident()?;
@@ -37,10 +35,8 @@ impl<'a> Parser<'a> {
             if_exists,
         }))
     }
-
     pub fn parse_tree_command(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Tree)?;
-
         if self.consume(&Token::Insert)? {
             self.expect(Token::Into)?;
             let (collection, tree_name) = self.parse_tree_target()?;
@@ -56,7 +52,6 @@ impl<'a> Parser<'a> {
                 position,
             }));
         }
-
         if self.consume_ident_ci("MOVE")? {
             let (collection, tree_name) = self.parse_tree_target()?;
             self.expect(Token::Node)?;
@@ -73,7 +68,6 @@ impl<'a> Parser<'a> {
                 position,
             }));
         }
-
         if self.consume(&Token::Delete)? {
             let (collection, tree_name) = self.parse_tree_target()?;
             self.expect(Token::Node)?;
@@ -84,7 +78,6 @@ impl<'a> Parser<'a> {
                 node_id,
             }));
         }
-
         if self.consume_ident_ci("VALIDATE")? {
             let (collection, tree_name) = self.parse_tree_target()?;
             return Ok(QueryExpr::TreeCommand(TreeCommand::Validate {
@@ -92,7 +85,6 @@ impl<'a> Parser<'a> {
                 tree_name,
             }));
         }
-
         if self.consume_ident_ci("REBALANCE")? {
             let (collection, tree_name) = self.parse_tree_target()?;
             let dry_run = if self.consume_ident_ci("DRY")? {
@@ -107,21 +99,18 @@ impl<'a> Parser<'a> {
                 dry_run,
             }));
         }
-
         Err(ParseError::expected(
             vec!["INSERT", "MOVE", "DELETE", "VALIDATE", "REBALANCE"],
             self.peek(),
             self.position(),
         ))
     }
-
     fn parse_tree_target(&mut self) -> Result<(String, String), ParseError> {
         let collection = self.collection_name_segment(false)?;
         self.expect(Token::Dot)?;
         let tree_name = self.expect_ident()?;
         Ok((collection, tree_name))
     }
-
     fn parse_tree_node_spec(
         &mut self,
         allow_max_children: bool,
@@ -132,7 +121,6 @@ impl<'a> Parser<'a> {
         let mut properties = Vec::new();
         let mut metadata = Vec::new();
         let mut max_children = None;
-
         loop {
             if self.consume_ident_ci("TYPE")? {
                 node_type = Some(self.parse_tree_string_like()?);
@@ -149,7 +137,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(TreeNodeSpec {
             label,
             node_type,
@@ -158,33 +145,25 @@ impl<'a> Parser<'a> {
             max_children,
         })
     }
-
     fn parse_tree_position(&mut self) -> Result<TreePosition, ParseError> {
         if !(self.consume_ident_ci("POSITION")?) {
             return Ok(TreePosition::Last);
         }
-
         if self.consume(&Token::First)? {
             return Ok(TreePosition::First);
         }
         if self.consume(&Token::Last)? {
             return Ok(TreePosition::Last);
         }
-
         Ok(TreePosition::Index(self.parse_tree_positive_usize()?))
     }
-
     fn parse_tree_required_max_children(&mut self) -> Result<usize, ParseError> {
-        if !(self.consume_ident_ci("MAX_CHILDREN")? || self.consume_ident_ci("MAXCHILDREN")?) {
-            return Err(ParseError::expected(
-                vec!["MAX_CHILDREN"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !(self.consume_ident_ci("MAX_CHILDREN")? || self.consume_ident_ci("MAXCHILDREN")?),
+            ParseError::expected(vec!["MAX_CHILDREN"], self.peek(), self.position(),)
+        );
         self.parse_tree_positive_usize()
     }
-
     fn parse_tree_entity_id(&mut self) -> Result<u64, ParseError> {
         match self.peek().clone() {
             Token::Integer(value) if value > 0 => {
@@ -204,18 +183,14 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_tree_positive_usize(&mut self) -> Result<usize, ParseError> {
         let value = self.parse_integer()?;
-        if value <= 0 {
-            return Err(ParseError::new(
-                "expected a positive integer".to_string(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            value <= 0,
+            ParseError::new("expected a positive integer".to_string(), self.position(),)
+        );
         Ok(value as usize)
     }
-
     fn parse_tree_string_like(&mut self) -> Result<String, ParseError> {
         match self.peek().clone() {
             Token::String(value) => {
@@ -225,7 +200,6 @@ impl<'a> Parser<'a> {
             _ => self.expect_ident_or_keyword(),
         }
     }
-
     fn expect_tree_ident(&mut self, expected: &str) -> Result<(), ParseError> {
         if self.consume_ident_ci(expected)? {
             return Ok(());
@@ -236,7 +210,6 @@ impl<'a> Parser<'a> {
             self.position(),
         ))
     }
-
     fn parse_tree_object_literal_entries(&mut self) -> Result<Vec<(String, Value)>, ParseError> {
         let literal = self.parse_literal_value()?;
         let Value::Json(bytes) = literal else {
@@ -298,18 +271,15 @@ fn tree_json_value_to_storage_value(value: &JsonValue) -> Result<Value, ParseErr
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn parse_query(input: &str) -> Result<QueryExpr, ParseError> {
         crate::parser::parse(input).map(|query| query.query)
     }
-
     fn entry_value<'a>(entries: &'a [(String, Value)], key: &str) -> &'a Value {
         entries
             .iter()
             .find_map(|(entry_key, value)| (entry_key == key).then_some(value))
-            .unwrap_or_else(|| panic!("missing entry {key}"))
+            .unwrap_or_else(|| panic!("{key}"))
     }
-
     #[test]
     fn create_tree_accepts_root_options_and_maxchildren_alias() {
         let query = parse_query(
@@ -317,9 +287,8 @@ mod tests {
              METADATA {active: true, rank: 3, nested: {tier: 'gold'}} MAXCHILDREN 2",
         )
         .unwrap();
-
         let QueryExpr::CreateTree(tree) = query else {
-            panic!("expected create tree");
+            panic!();
         };
         assert_eq!(tree.collection, "forest");
         assert_eq!(tree.name, "org");
@@ -338,7 +307,6 @@ mod tests {
             Value::Json(_)
         ));
     }
-
     #[test]
     fn tree_insert_defaults_to_last_and_accepts_string_entity_ids() {
         let query = parse_query(
@@ -346,7 +314,6 @@ mod tests {
              PROPERTIES {name: 'Platform'} MAX_CHILDREN 4",
         )
         .unwrap();
-
         let QueryExpr::TreeCommand(TreeCommand::Insert {
             collection,
             tree_name,
@@ -355,7 +322,7 @@ mod tests {
             position,
         }) = query
         else {
-            panic!("expected tree insert");
+            panic!();
         };
         assert_eq!(collection, "forest");
         assert_eq!(tree_name, "org");
@@ -368,7 +335,6 @@ mod tests {
         ));
         assert_eq!(position, TreePosition::Last);
     }
-
     #[test]
     fn tree_commands_cover_move_delete_validate_rebalance_and_drop() {
         let query = parse_query("TREE MOVE forest.org NODE 'e9' TO PARENT 1 POSITION 3").unwrap();
@@ -380,14 +346,13 @@ mod tests {
             position,
         }) = query
         else {
-            panic!("expected tree move");
+            panic!();
         };
         assert_eq!(collection, "forest");
         assert_eq!(tree_name, "org");
         assert_eq!(node_id, 9);
         assert_eq!(parent_id, 1);
         assert_eq!(position, TreePosition::Index(3));
-
         let query = parse_query("TREE DELETE forest.org NODE 5").unwrap();
         assert!(matches!(
             query,
@@ -397,7 +362,6 @@ mod tests {
                 node_id,
             }) if collection == "forest" && tree_name == "org" && node_id == 5
         ));
-
         let query = parse_query("TREE VALIDATE forest.org").unwrap();
         assert!(matches!(
             query,
@@ -406,7 +370,6 @@ mod tests {
                 tree_name,
             }) if collection == "forest" && tree_name == "org"
         ));
-
         let query = parse_query("TREE REBALANCE forest.org").unwrap();
         assert!(matches!(
             query,
@@ -416,7 +379,6 @@ mod tests {
                 dry_run,
             }) if collection == "forest" && tree_name == "org" && !dry_run
         ));
-
         let query = parse_query("DROP TREE IF EXISTS org IN forest").unwrap();
         assert!(matches!(
             query,
@@ -425,7 +387,6 @@ mod tests {
                 && drop.if_exists
         ));
     }
-
     #[test]
     fn tree_parser_rejects_malformed_commands() {
         for sql in [
@@ -435,7 +396,7 @@ mod tests {
             "TREE INSERT INTO forest.org PARENT 1 LABEL child PROPERTIES 'not-object'",
             "TREE UNKNOWN forest.org",
         ] {
-            assert!(parse_query(sql).is_err(), "{sql} should not parse");
+            assert!(parse_query(sql).is_err());
         }
     }
 }

@@ -41,11 +41,9 @@ impl<F: VfsFile> PagedFileStore<F> {
     pub fn create(file: F) -> io::Result<Self> {
         Self::open_inner(file, true)
     }
-
     pub fn open(file: F) -> io::Result<Self> {
         Self::open_inner(file, false)
     }
-
     fn open_inner(file: F, create: bool) -> io::Result<Self> {
         let pager = Self::open_pager(file, create)?;
         let mut store = Self {
@@ -66,7 +64,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         store.load_contracts()?;
         Ok(store)
     }
-
     #[inline(never)]
     fn open_pager(file: F, create: bool) -> io::Result<Arc<FilePager<F>>> {
         Pager::open_owned(
@@ -82,7 +79,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         .map(Arc::new)
         .map_err(error)
     }
-
     #[inline(never)]
     fn read_roots(&self) -> io::Result<Vec<reddb_file::NativePagedCollectionRoot>> {
         let page = self.pager.read_manifest_page().map_err(error)?;
@@ -119,7 +115,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         }
         Ok(roots)
     }
-
     #[inline(never)]
     fn restore_collection(
         &mut self,
@@ -172,7 +167,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         }
         Ok(())
     }
-
     pub fn check_healthy(&self) -> io::Result<()> {
         if self.failed {
             Err(error("reopen after interrupted page publication"))
@@ -180,12 +174,10 @@ impl<F: VfsFile> PagedFileStore<F> {
             Ok(())
         }
     }
-
     pub fn next_entity_id(&self) -> io::Result<u64> {
         self.check_healthy()?;
         Ok(self.next_id)
     }
-
     pub fn contract(&self, name: &str) -> io::Result<&CollectionContract> {
         self.check_healthy()?;
         self.collections
@@ -193,18 +185,15 @@ impl<F: VfsFile> PagedFileStore<F> {
             .and_then(|state| state.contract.as_ref())
             .ok_or_else(|| error("collection has no declared contract"))
     }
-
     pub fn contains_collection(&self, name: &str) -> io::Result<bool> {
         self.check_healthy()?;
         Ok(self.collections.contains_key(name))
     }
-
     pub fn contracts(&self) -> impl Iterator<Item = &CollectionContract> {
         self.collections
             .values()
             .filter_map(|state| state.contract.as_ref())
     }
-
     pub fn count(&self) -> io::Result<u64> {
         self.check_healthy()?;
         Ok(self
@@ -214,7 +203,6 @@ impl<F: VfsFile> PagedFileStore<F> {
             .map(|state| state.count)
             .sum())
     }
-
     pub fn collection(&self, name: &str) -> io::Result<PagedCollection<FilePager<F>>> {
         self.check_healthy()?;
         self.collections
@@ -222,11 +210,9 @@ impl<F: VfsFile> PagedFileStore<F> {
             .map(|state| PagedCollection::new(Arc::clone(&state.tree)))
             .ok_or_else(|| error("collection missing"))
     }
-
     pub fn cache_pages(&self) -> usize {
         self.pager.cache_capacity()
     }
-
     pub fn into_inner(mut self) -> F {
         self.collections.clear();
         match Arc::try_unwrap(self.pager) {
@@ -234,7 +220,6 @@ impl<F: VfsFile> PagedFileStore<F> {
             Err(_) => panic!("collection handles must not outlive their paged store"),
         }
     }
-
     pub fn register(&mut self, contract: CollectionContract, now_ms: u64) -> io::Result<()> {
         self.check_healthy()?;
         if self.collections.contains_key(&contract.name) {
@@ -273,7 +258,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         }
         result
     }
-
     pub fn insert_records(
         &mut self,
         name: &str,
@@ -330,7 +314,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         }
         result
     }
-
     #[inline(never)]
     fn publish_catalog(&self) -> io::Result<()> {
         let mut bytes = Vec::new();
@@ -357,7 +340,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         page.as_bytes_mut()[HEADER_SIZE..HEADER_SIZE + bytes.len()].copy_from_slice(&bytes);
         self.pager.write_page(1, page).map_err(error)
     }
-
     #[inline(never)]
     fn load_contracts(&mut self) -> io::Result<()> {
         let Some(state) = self.collections.get(METADATA_COLLECTION) else {
@@ -409,7 +391,6 @@ impl<F: VfsFile> PagedFileStore<F> {
         }
         Ok(())
     }
-
     fn store_contract_document(&mut self, document: String, now_ms: u64) -> io::Result<()> {
         let state = self
             .collections

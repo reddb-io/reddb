@@ -259,7 +259,6 @@ pub fn encode_queue_subscribe(req: &QueueSubscribeRequest) -> Result<Vec<u8>, Qu
         .map_err(|_| QueueBinaryError::LengthOverflow("consumer"))?;
     let prefetch = req.prefetch_credits.clamp(1, QUEUE_SUBSCRIBE_MAX_PREFETCH);
     let max_batch = req.max_batch.clamp(1, QUEUE_BINARY_MAX_BATCH as u16);
-
     let mut out = Vec::with_capacity(14 + req.queue.len() + req.group.len() + req.consumer.len());
     out.push(QUEUE_BINARY_VERSION);
     out.push(0);
@@ -440,7 +439,6 @@ fn ensure_eof(bytes: &[u8], pos: usize) -> Result<(), QueueBinaryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn queue_push_round_trips_text_and_bytes() {
         let req = QueuePushRequest {
@@ -453,12 +451,10 @@ mod tests {
         };
         let encoded = encode_queue_push(&req).unwrap();
         assert_eq!(decode_queue_push(&encoded).unwrap(), req);
-
         let ids = vec![101u64, 102u64];
         let ok = encode_queue_push_ok(&ids).unwrap();
         assert_eq!(decode_queue_push_ok(&ok).unwrap(), ids);
     }
-
     #[test]
     fn queue_ack_and_subscribe_round_trip() {
         let ack = QueueAckRequest {
@@ -470,7 +466,6 @@ mod tests {
         let enc = encode_queue_ack(&ack).unwrap();
         assert_eq!(decode_queue_ack(&enc).unwrap(), ack);
         assert_eq!(decode_queue_ack_ok(&encode_queue_ack_ok(3)).unwrap(), 3);
-
         let sub = QueueSubscribeRequest {
             queue: "jobs".into(),
             group: "workers".into(),
@@ -481,7 +476,6 @@ mod tests {
         let senc = encode_queue_subscribe(&sub).unwrap();
         assert_eq!(decode_queue_subscribe(&senc).unwrap(), sub);
     }
-
     #[test]
     fn queue_push_batch_event_round_trips() {
         let batch = vec![
@@ -501,7 +495,6 @@ mod tests {
         let enc = encode_queue_push_batch_event(&batch).unwrap();
         assert_eq!(decode_queue_push_batch_event(&enc).unwrap(), batch);
     }
-
     #[test]
     fn rejects_empty_and_over_limit_batches() {
         assert_eq!(

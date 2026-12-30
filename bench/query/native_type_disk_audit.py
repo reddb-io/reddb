@@ -8,21 +8,16 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-
 FIXTURES = Path(__file__).with_name("native_type_disk_fixtures.txt")
-
-
 def allocation(path):
     if os.name != "nt":
         return path.stat().st_blocks * 512
     import msvcrt
     from ctypes import wintypes
-
     class StandardInfo(ctypes.Structure):
         _fields_ = [("allocated", ctypes.c_int64), ("eof", ctypes.c_int64),
                     ("links", wintypes.DWORD), ("deleting", ctypes.c_byte),
                     ("directory", ctypes.c_byte)]
-
     get_info = ctypes.WinDLL("kernel32", use_last_error=True).GetFileInformationByHandleEx
     get_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
     info = StandardInfo()
@@ -31,8 +26,6 @@ def allocation(path):
             raise ctypes.WinError(ctypes.get_last_error())
     assert info.eof == path.stat().st_size
     return info.allocated
-
-
 def measure(exe, profile, kind, sample, n, vector_cardinality=None):
     records = {}
     with tempfile.TemporaryDirectory() as tmp:
@@ -40,7 +33,6 @@ def measure(exe, profile, kind, sample, n, vector_cardinality=None):
             folder = Path(tmp) / arm
             folder.mkdir()
             path = folder / "data.rdb"
-
             def run(action):
                 args = [exe, action, profile, kind, arm, sample, str(n), str(path)]
                 if vector_cardinality is not None:
@@ -49,7 +41,6 @@ def measure(exe, profile, kind, sample, n, vector_cardinality=None):
                 if result.returncode:
                     raise RuntimeError(f"{profile}/{kind}/{arm}/{action}: {result.stderr}")
                 return json.loads(result.stdout)
-
             expected = run("write")
             files = {f.relative_to(folder).as_posix(): {"bytes": f.stat().st_size,
                                                         "allocated": allocation(f)}
@@ -60,8 +51,6 @@ def measure(exe, profile, kind, sample, n, vector_cardinality=None):
     if vector_cardinality is not None:
         record["vector_cardinality"] = vector_cardinality
     return record
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("worker", type=Path)
@@ -92,7 +81,5 @@ def main():
                 print(exc, file=sys.stderr, flush=True)
     if failed:
         sys.exit(f"{len(failed)} case(s) failed")
-
-
 if __name__ == "__main__":
     main()

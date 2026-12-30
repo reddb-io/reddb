@@ -200,13 +200,11 @@ pub fn register(
     let candidate = validate_schema_shape(schema_json)?;
     let unavailable = |error: crate::api::RedDBError| SchemaError::Unavailable(error.to_string());
     let mut entries = load(store).map_err(unavailable)?;
-
     let previous = entries
         .iter()
         .filter(|e| e.event_name == event_name)
         .max_by_key(|e| e.version)
         .cloned();
-
     let next_version = match previous {
         None => 1,
         Some(prev) => {
@@ -227,7 +225,6 @@ pub fn register(
             prev.version + 1
         }
     };
-
     entries.push(SchemaEntry {
         event_name: event_name.to_string(),
         version: next_version,
@@ -271,11 +268,9 @@ fn schema_fields(schema: &JsonValue) -> Vec<(String, String, bool)> {
 fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<BreakingChange> {
     let prev_fields = schema_fields(prev);
     let next_fields = schema_fields(next);
-
     let mut breaks = Vec::new();
     let mut dropped: Vec<(String, String)> = Vec::new();
     let mut added: Vec<(String, String, bool)> = Vec::new();
-
     for (name, prev_type, prev_required) in &prev_fields {
         match next_fields.iter().find(|(n, _, _)| n == name) {
             Some((_, next_type, next_required)) => {
@@ -295,7 +290,6 @@ fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<Breaking
             None => dropped.push((name.clone(), prev_type.clone())),
         }
     }
-
     for (name, next_type, next_required) in &next_fields {
         if prev_fields.iter().any(|(n, _, _)| n == name) {
             continue;
@@ -322,7 +316,6 @@ fn diff_for_breaking_changes(prev: &JsonValue, next: &JsonValue) -> Vec<Breaking
             breaks.push(BreakingChange::RequiredAdd { field: name });
         }
     }
-
     breaks
 }
 
@@ -469,11 +462,9 @@ pub fn validation_error_to_reddb(err: ValidationError) -> crate::api::RedDBError
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn store() -> UnifiedStore {
         UnifiedStore::new()
     }
-
     const PAGE_VIEW_SCHEMA: &str = r#"{
         "type": "object",
         "properties": {
@@ -482,26 +473,23 @@ mod tests {
         },
         "required": ["url"]
     }"#;
-
     #[test]
     fn first_registration_is_version_1() {
         let s = store();
-        let v = register(&s, "page_view", PAGE_VIEW_SCHEMA).expect("register ok");
+        let v = register(&s, "page_view", PAGE_VIEW_SCHEMA).expect("");
         assert_eq!(v, 1);
-        let (latest_v, _) = latest(&s, "page_view").expect("latest present");
+        let (latest_v, _) = latest(&s, "page_view").expect("");
         assert_eq!(latest_v, 1);
     }
-
     #[test]
     fn re_registering_identical_schema_bumps_to_next_version() {
         let s = store();
         register(&s, "page_view", PAGE_VIEW_SCHEMA).unwrap();
-        let v = register(&s, "page_view", PAGE_VIEW_SCHEMA).expect("identical is additive");
+        let v = register(&s, "page_view", PAGE_VIEW_SCHEMA).expect("");
         assert_eq!(v, 2);
     }
     const PURCHASE_V1: &str =
         r#"{"type":"object","properties":{"amount":{"type":"number"}},"required":["amount"]}"#;
-
     #[test]
     fn additive_optional_field_is_accepted_as_v2() {
         let s = store();
@@ -514,12 +502,11 @@ mod tests {
                               "discount_code":{"type":"string"}},
                 "required":["amount"]}"#,
         )
-        .expect("optional add is additive");
+        .expect("");
         assert_eq!(v2, 2);
         let (latest_v, _) = latest(&s, "purchase").unwrap();
         assert_eq!(latest_v, 2);
     }
-
     #[test]
     fn additive_optional_field_with_default_is_accepted() {
         let s = store();
@@ -532,10 +519,9 @@ mod tests {
                               "currency":{"type":"string","default":"USD"}},
                 "required":["amount"]}"#,
         )
-        .expect("optional add with default is additive");
+        .expect("");
         assert_eq!(v2, 2);
     }
-
     #[test]
     fn widening_string_max_length_is_accepted() {
         let s = store();
@@ -550,10 +536,9 @@ mod tests {
             "ev",
             r#"{"type":"object","properties":{"name":{"type":"string","maxLength":128}},"required":["name"]}"#,
         )
-        .expect("widening maxLength is additive");
+        .expect("");
         assert_eq!(v2, 2);
     }
-
     #[test]
     fn breaking_rename_is_rejected() {
         let s = store();
@@ -572,19 +557,15 @@ mod tests {
             } => {
                 assert_eq!(event_name, "purchase");
                 assert_eq!(previous_version, 1);
-                assert!(
-                    offenders.iter().any(|b| matches!(
-                        b,
-                        BreakingChange::Rename { from, to }
-                            if from == "amount" && to == "total"
-                    )),
-                    "expected Rename(amount->total), got {offenders:?}"
-                );
+                assert!(offenders.iter().any(|b| matches!(
+                    b,
+                    BreakingChange::Rename { from, to }
+                        if from == "amount" && to == "total"
+                )));
             }
-            other => panic!("expected BreakingChange, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn breaking_retype_is_rejected() {
         let s = store();
@@ -596,7 +577,7 @@ mod tests {
         )
         .unwrap_err();
         let SchemaError::BreakingChange { offenders, .. } = err else {
-            panic!("expected BreakingChange");
+            panic!();
         };
         assert!(offenders.iter().any(|b| matches!(
             b,
@@ -604,7 +585,6 @@ mod tests {
                 if field == "amount" && from == "number" && to == "string"
         )));
     }
-
     #[test]
     fn breaking_drop_is_rejected() {
         let s = store();
@@ -623,13 +603,12 @@ mod tests {
         )
         .unwrap_err();
         let SchemaError::BreakingChange { offenders, .. } = err else {
-            panic!("expected BreakingChange");
+            panic!();
         };
         assert!(offenders
             .iter()
             .any(|b| matches!(b, BreakingChange::Drop { field } if field == "b")));
     }
-
     #[test]
     fn breaking_optional_to_required_is_rejected() {
         let s = store();
@@ -650,13 +629,12 @@ mod tests {
         )
         .unwrap_err();
         let SchemaError::BreakingChange { offenders, .. } = err else {
-            panic!("expected BreakingChange");
+            panic!();
         };
         assert!(offenders
             .iter()
             .any(|b| matches!(b, BreakingChange::RequiredAdd { field } if field == "b")));
     }
-
     #[test]
     fn multi_field_break_reports_every_offender() {
         let s = store();
@@ -681,7 +659,7 @@ mod tests {
         )
         .unwrap_err();
         let SchemaError::BreakingChange { offenders, .. } = err else {
-            panic!("expected BreakingChange");
+            panic!();
         };
         assert!(offenders
             .iter()
@@ -693,7 +671,6 @@ mod tests {
             .iter()
             .any(|b| matches!(b, BreakingChange::RequiredAdd { field } if field == "d")));
     }
-
     #[test]
     fn validate_resolves_to_latest_version_after_evolution() {
         let s = store();
@@ -707,13 +684,11 @@ mod tests {
                 "required":["amount"]}"#,
         )
         .unwrap();
-        validate(&s, "purchase", r#"{"amount":1.0}"#).expect("v1-shape still valid");
-        validate(&s, "purchase", r#"{"amount":1.0,"discount_code":"X"}"#)
-            .expect("v2-only field accepted");
+        validate(&s, "purchase", r#"{"amount":1.0}"#).expect("");
+        validate(&s, "purchase", r#"{"amount":1.0,"discount_code":"X"}"#).expect("");
         let err = validate(&s, "purchase", r#"{"amount":1.0,"mystery":1}"#).unwrap_err();
         assert!(matches!(err, ValidationError::UnknownField { version, .. } if version == 2));
     }
-
     #[test]
     fn list_returns_every_version_not_just_latest() {
         let s = store();
@@ -734,35 +709,27 @@ mod tests {
             .collect();
         let mut sorted = purchase_versions.clone();
         sorted.sort();
-        assert_eq!(
-            sorted,
-            vec![1, 2],
-            "expected both versions, got {purchase_versions:?}"
-        );
+        assert_eq!(sorted, vec![1, 2]);
     }
-
     #[test]
     fn invalid_schema_json_rejected_at_register() {
         let s = store();
         let err = register(&s, "x", "{not json").unwrap_err();
         assert!(matches!(err, SchemaError::InvalidSchemaJson(_)));
     }
-
     #[test]
     fn schema_must_be_type_object() {
         let s = store();
         let err = register(&s, "x", r#"{"type":"string"}"#).unwrap_err();
         assert!(matches!(err, SchemaError::InvalidSchemaShape(_)));
     }
-
     #[test]
     fn validate_happy_path_accepts_known_fields() {
         let s = store();
         register(&s, "page_view", PAGE_VIEW_SCHEMA).unwrap();
-        validate(&s, "page_view", r#"{"url":"/x","user_id":42}"#).expect("ok");
-        validate(&s, "page_view", r#"{"url":"/y"}"#).expect("ok without optional");
+        validate(&s, "page_view", r#"{"url":"/x","user_id":42}"#).expect("");
+        validate(&s, "page_view", r#"{"url":"/y"}"#).expect("");
     }
-
     #[test]
     fn validate_rejects_unknown_field() {
         let s = store();
@@ -770,10 +737,9 @@ mod tests {
         let err = validate(&s, "page_view", r#"{"url":"/x","mystery":1}"#).unwrap_err();
         match err {
             ValidationError::UnknownField { field, .. } => assert_eq!(field, "mystery"),
-            other => panic!("expected UnknownField, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn validate_rejects_missing_required_field() {
         let s = store();
@@ -781,10 +747,9 @@ mod tests {
         let err = validate(&s, "page_view", r#"{}"#).unwrap_err();
         match err {
             ValidationError::MissingRequiredField { field, .. } => assert_eq!(field, "url"),
-            other => panic!("expected MissingRequiredField, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn validate_rejects_type_mismatch() {
         let s = store();
@@ -801,17 +766,15 @@ mod tests {
                 assert_eq!(expected, "string");
                 assert_eq!(got, "number");
             }
-            other => panic!("expected TypeMismatch, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn validate_unknown_event_name() {
         let s = store();
         let err = validate(&s, "nope", r#"{}"#).unwrap_err();
         assert!(matches!(err, ValidationError::UnknownEventName(name) if name == "nope"));
     }
-
     #[test]
     fn validate_payload_must_be_object() {
         let s = store();
@@ -819,7 +782,6 @@ mod tests {
         let err = validate(&s, "page_view", r#""hello""#).unwrap_err();
         assert!(matches!(err, ValidationError::PayloadNotObject));
     }
-
     #[test]
     fn list_returns_every_registered_event() {
         let s = store();
@@ -836,18 +798,16 @@ mod tests {
         assert!(list(&s).iter().all(|e| e.version == 1));
         assert!(list(&s).iter().all(|e| e.registered_at_ms > 0));
     }
-
     #[test]
     fn persistence_smoke_latest_survives_restart() {
         let s = store();
         register(&s, "page_view", PAGE_VIEW_SCHEMA).unwrap();
-        let stored = definition_list::read(&s, REGISTRY_KEY).expect("stored on register");
+        let stored = definition_list::read(&s, REGISTRY_KEY).expect("");
         assert_eq!(stored.len(), 1);
-        let (v, schema) = latest(&s, "page_view").expect("latest after persist");
+        let (v, schema) = latest(&s, "page_view").expect("");
         assert_eq!(v, 1);
         assert!(schema.contains("\"url\""));
     }
-
     #[test]
     fn validation_error_maps_to_invalid_operation_with_typed_marker() {
         let err = validation_error_to_reddb(ValidationError::MissingRequiredField {
@@ -858,11 +818,10 @@ mod tests {
         match err {
             crate::api::RedDBError::InvalidOperation(body) => {
                 assert!(
-                    body.starts_with("AnalyticsSchemaError:MissingRequiredField:page_view:v1:url"),
-                    "unexpected body: {body}"
+                    body.starts_with("AnalyticsSchemaError:MissingRequiredField:page_view:v1:url")
                 );
             }
-            other => panic!("expected InvalidOperation, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 }

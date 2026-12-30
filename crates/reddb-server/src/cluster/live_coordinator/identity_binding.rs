@@ -38,7 +38,6 @@ impl LiveClusterCoordinator {
         let _ = self.bound_identity.set(bound.clone());
         Ok(bound)
     }
-
     pub fn effective_entity_id_node_tag(&self) -> u16 {
         let pinned = self.pinned_entity_id_node_tag.load(Ordering::Acquire);
         if pinned != 0 {
@@ -47,7 +46,6 @@ impl LiveClusterCoordinator {
             self.config.entity_id_node_tag()
         }
     }
-
     pub fn bound_identity(&self) -> Option<&ClusterNodeIdentityRecord> {
         self.bound_identity.get()
     }

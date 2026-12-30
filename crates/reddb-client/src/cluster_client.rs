@@ -40,25 +40,20 @@ impl ClusterHttpClient {
             failover_retry_budget: DEFAULT_FAILOVER_RETRY_BUDGET,
         }
     }
-
     pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
         self.bearer_token = Some(token.into());
         self
     }
-
     pub fn with_failover_retry_budget(mut self, budget: Duration) -> Self {
         self.failover_retry_budget = budget;
         self
     }
-
     pub fn routing_cache(&self) -> RoutingCache {
         self.cache.read().expect("routing cache lock").clone()
     }
-
     pub fn refresh_topology(&self) -> Result<usize> {
         self.refresh_topology_avoiding(None)
     }
-
     fn refresh_topology_avoiding(&self, avoid_seed: Option<&str>) -> Result<usize> {
         let mut seeds = self.seeds.read().expect("seeds lock").clone();
         if let Some(dead) = avoid_seed {
@@ -169,7 +164,6 @@ impl ClusterHttpClient {
             ),
         ))
     }
-
     pub fn target_owner_for(&self, collection: &str, shard_key: &[u8]) -> Option<String> {
         if let Some(route) = self
             .cache
@@ -181,7 +175,6 @@ impl ClusterHttpClient {
         }
         self.seeds.read().expect("seeds lock").first().cloned()
     }
-
     pub fn query_for_key(
         &self,
         collection: &str,
@@ -196,7 +189,6 @@ impl ClusterHttpClient {
                 ClientError::new(ErrorCode::InvalidUri, "no cluster seeds configured")
             })?;
         let mut attempts = 0usize;
-
         loop {
             attempts += 1;
             match self.send_query_to(&target, sql, commit_policy) {
@@ -251,11 +243,9 @@ impl ClusterHttpClient {
             }
         }
     }
-
     pub fn query_any(&self, sql: &str, commit_policy: Option<&str>) -> Result<SerdeValue> {
         self.query_seeds(sql, commit_policy, false)
     }
-
     pub fn query_any_idempotent(
         &self,
         sql: &str,
@@ -263,7 +253,6 @@ impl ClusterHttpClient {
     ) -> Result<SerdeValue> {
         self.query_seeds(sql, commit_policy, true)
     }
-
     fn query_seeds(
         &self,
         sql: &str,
@@ -306,7 +295,6 @@ impl ClusterHttpClient {
             "no cluster seeds reachable",
         ))
     }
-
     fn send_query_to(
         &self,
         base_url: &str,
@@ -321,7 +309,6 @@ impl ClusterHttpClient {
         }
         let body_str = serde_json::to_string(&SerdeValue::Object(payload))
             .map_err(|e| ClientError::new(ErrorCode::InvalidArgument, e.to_string()))?;
-
         let mut req = self
             .agent
             .post(&url)
@@ -360,7 +347,6 @@ impl ClusterHttpClient {
                 )))
             }
         };
-
         if status == 421 {
             if let Some(hdr) = moved_header {
                 if let Ok(moved) = reddb_wire::decode_moved_redirect(hdr.as_bytes()) {
@@ -435,7 +421,6 @@ impl ClusterHttpClient {
                 format!("HTTP {status} from {url}: {text}"),
             ));
         }
-
         let json: SerdeValue = serde_json::from_str(&text)
             .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("parse query json: {e}")))?;
         Ok(QueryAttempt::Ok(json))
@@ -494,7 +479,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
     #[test]
     fn retry_predicate_distinguishes_failover_from_sql_errors() {
         assert!(is_retryable_http_failover_error(&ClientError::new(
@@ -518,7 +502,6 @@ mod tests {
             "HTTP 401: unauthorized",
         )));
     }
-
     #[test]
     fn query_for_key_retries_across_failover_and_does_not_retry_syntax_errors() {
         let dead_port = {
@@ -539,7 +522,6 @@ mod tests {
         let bad_queries_srv = Arc::clone(&bad_queries);
         let live_addr_srv = live_addr.clone();
         let dead_addr_srv = dead_addr.clone();
-
         let server = std::thread::spawn(move || {
             live_listener.set_nonblocking(false).unwrap();
             for _ in 0..16 {
@@ -625,14 +607,13 @@ mod tests {
                 let _ = stream.write_all(resp.as_bytes());
             }
         });
-
         let client = ClusterHttpClient::new([&dead_addr, &live_addr])
             .with_failover_retry_budget(Duration::from_millis(1_500));
         assert_eq!(client.refresh_topology().unwrap(), 1);
         assert_eq!(client.target_owner_for("kv", b"k1").unwrap(), dead_addr);
         let ok = client
             .query_for_key("kv", b"k1", "INSERT INTO kv VALUES (1)", Some("quorum"))
-            .expect("failover retry should succeed");
+            .expect("");
         assert_eq!(ok["ok"], SerdeValue::Bool(true));
         assert!(topo_polls.load(Ordering::SeqCst) >= 2);
         let err = client
@@ -663,7 +644,6 @@ mod tests {
         assert_eq!(fenced.load(Ordering::SeqCst), 1);
         seeds.query_any_idempotent("OWNER_FENCED", None).unwrap();
         assert_eq!(fenced.load(Ordering::SeqCst), 3);
-
         drop(server);
     }
 }

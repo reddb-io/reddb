@@ -80,7 +80,6 @@ impl<V: Vfs> OperationalManifest<V> {
             cache: Default::default(),
         }
     }
-
     pub fn create_fork(&self, name: &str, fork_lsn: u64) -> io::Result<()> {
         let parent = self
             .load_current()?
@@ -93,7 +92,6 @@ impl<V: Vfs> OperationalManifest<V> {
             ));
         }
         fork.ensure_dirs()?;
-
         let mut collections = BTreeMap::new();
         for (cname, entry) in &parent.collections {
             if entry.state != CollectionState::Active {
@@ -109,7 +107,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 },
             );
         }
-
         let manifest = Manifest {
             generation: 0,
             collections,
@@ -124,7 +121,6 @@ impl<V: Vfs> OperationalManifest<V> {
         fork.publish(&manifest)?;
         self.vfs.sync_dir(&self.forks_dir())
     }
-
     pub fn hydrate_collection(&self, name: &str) -> io::Result<()> {
         let mut manifest = match self.load_current()? {
             Some(manifest) => manifest,
@@ -143,7 +139,6 @@ impl<V: Vfs> OperationalManifest<V> {
         manifest.generation += 1;
         self.publish(&manifest)
     }
-
     pub fn materialize_forks_before_write(&self, collection: &str) -> io::Result<()> {
         let parent = match self.load_current()? {
             Some(manifest) => manifest,
@@ -173,7 +168,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     pub fn list_forks(&self) -> io::Result<Vec<ForkInfo>> {
         let mut out = Vec::new();
         let entries = match self.vfs.read_dir(&self.forks_dir()) {
@@ -210,7 +204,6 @@ impl<V: Vfs> OperationalManifest<V> {
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
-
     pub fn drop_fork(&self, name: &str) -> io::Result<bool> {
         let fork = self.fork_handle(name);
         if !self.vfs.exists(&fork.root) {
@@ -225,11 +218,9 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(true)
     }
-
     pub fn detach_fork(&self, name: &str) -> io::Result<Option<Self>> {
         let fork = self.fork_handle(name);
         let detached = self.detached_fork_handle(name);
-
         if self.vfs.exists(&detached.root) {
             if self.vfs.exists(&fork.root) {
                 return Err(io::Error::new(
@@ -241,11 +232,9 @@ impl<V: Vfs> OperationalManifest<V> {
             detached.clear_fork_origin()?;
             return Ok(was_fork.then_some(detached));
         }
-
         if !self.vfs.exists(&fork.root) {
             return Ok(None);
         }
-
         fork.hydrate_shared_collections()?;
         if let Some(parent) = detached.root.parent() {
             self.vfs.create_dir_all(parent)?;
@@ -258,7 +247,6 @@ impl<V: Vfs> OperationalManifest<V> {
         detached.clear_fork_origin()?;
         Ok(Some(detached))
     }
-
     pub fn promote_fork(&self, name: &str) -> io::Result<Option<PromoteForkOutcome<V>>> {
         let fork = self.fork_handle(name);
         if !self.vfs.exists(&fork.root) {
@@ -274,7 +262,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 self.store_identity()
             )));
         }
-
         let staging = self.promoting_fork_handle(name);
         if self.vfs.exists(&staging.root) {
             return Err(io::Error::new(
@@ -289,7 +276,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 format!("retired parent store already exists for promoted fork: {name}"),
             ));
         }
-
         fork.hydrate_shared_collections()?;
         if let Some(parent) = staging.root.parent() {
             self.vfs.create_dir_all(parent)?;
@@ -299,7 +285,6 @@ impl<V: Vfs> OperationalManifest<V> {
         if let Some(parent) = staging.root.parent() {
             self.vfs.sync_dir(parent)?;
         }
-
         self.vfs.rename(&self.root, &archived_parent.root)?;
         if let Some(parent) = self.root.parent() {
             self.vfs.sync_dir(parent)?;
@@ -309,24 +294,20 @@ impl<V: Vfs> OperationalManifest<V> {
             self.vfs.sync_dir(parent)?;
         }
         self.clear_fork_origin()?;
-
         Ok(Some(PromoteForkOutcome {
             name: origin.name,
             fork_lsn: origin.fork_lsn,
             archived_parent,
         }))
     }
-
     pub fn fork_origin(&self) -> io::Result<Option<ForkOrigin>> {
         Ok(self
             .load_current()?
             .and_then(|manifest| manifest.fork_origin))
     }
-
     fn forks_dir(&self) -> PathBuf {
         self.root.join(FORKS_DIR)
     }
-
     fn fork_handles(&self) -> io::Result<Vec<Self>> {
         let mut out = Vec::new();
         let entries = match self.vfs.read_dir(&self.forks_dir()) {
@@ -345,7 +326,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(out)
     }
-
     pub(super) fn detached_fork_handle(&self, name: &str) -> Self {
         let root_name = self
             .root
@@ -360,7 +340,6 @@ impl<V: Vfs> OperationalManifest<V> {
             cache: Default::default(),
         }
     }
-
     pub(super) fn archived_parent_handle(&self, name: &str) -> Self {
         let root_name = self
             .root
@@ -376,7 +355,6 @@ impl<V: Vfs> OperationalManifest<V> {
             cache: Default::default(),
         }
     }
-
     pub(super) fn promoting_fork_handle(&self, name: &str) -> Self {
         let root_name = self
             .root
@@ -392,7 +370,6 @@ impl<V: Vfs> OperationalManifest<V> {
             cache: Default::default(),
         }
     }
-
     pub(super) fn hydrate_shared_collections(&self) -> io::Result<()> {
         let mut manifest = match self.load_current()? {
             Some(manifest) => manifest,
@@ -415,7 +392,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     pub(super) fn recover_interrupted_fork_promotions(&self) -> io::Result<()> {
         let Some(staging) = self.interrupted_promotion_staging()? else {
             self.clear_promoted_primary_origin()?;
@@ -432,7 +408,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 self.store_identity()
             )));
         }
-
         let fork = self.fork_handle(&origin.name);
         if self.vfs.exists(&fork.root) {
             return Err(io::Error::new(
@@ -443,7 +418,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 ),
             ));
         }
-
         let archived_parent = self.archived_parent_handle(&origin.name);
         if self.vfs.exists(&archived_parent.root) {
             if self.vfs.exists(&self.root) {
@@ -467,14 +441,12 @@ impl<V: Vfs> OperationalManifest<V> {
                 self.vfs.sync_dir(parent)?;
             }
         }
-
         self.vfs.rename(&staging.root, &self.root)?;
         if let Some(parent) = self.root.parent() {
             self.vfs.sync_dir(parent)?;
         }
         self.clear_fork_origin()
     }
-
     fn clear_fork_origin(&self) -> io::Result<()> {
         let mut manifest = match self.load_current()? {
             Some(manifest) => manifest,
@@ -487,7 +459,6 @@ impl<V: Vfs> OperationalManifest<V> {
         manifest.generation += 1;
         self.publish(&manifest)
     }
-
     fn clear_promoted_primary_origin(&self) -> io::Result<()> {
         let Some(origin) = self.fork_origin()? else {
             return Ok(());
@@ -501,7 +472,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(())
     }
-
     fn interrupted_promotion_staging(&self) -> io::Result<Option<Self>> {
         let Some(parent) = self.root.parent() else {
             return Ok(None);
@@ -535,7 +505,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(staging)
     }
-
     pub(super) fn fork_referenced_collection_paths(&self) -> io::Result<BTreeSet<String>> {
         let mut paths = BTreeSet::new();
         let parent_identity = self.store_identity();
@@ -563,7 +532,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(paths)
     }
-
     fn hydration_progress(&self, manifest: &Manifest) -> ForkHydrationProgress {
         let mut progress = ForkHydrationProgress::default();
         for entry in manifest.collections.values() {

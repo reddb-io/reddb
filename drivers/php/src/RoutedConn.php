@@ -1,10 +1,8 @@
 <?php
 declare(strict_types=1);
 namespace Reddb;
-
 use Reddb\RedDBException\AuthRefused;
 use Reddb\RedDBException\NetworkError;
-
 final class RoutedConn implements Conn
 {
     private array $clients;
@@ -16,7 +14,6 @@ final class RoutedConn implements Conn
     private bool $closed = false;
     private int $refreshAt = 0;
     private int $next = 0;
-
     public function __construct(private readonly string $seed, Conn $initial, private readonly string $protocol,
         private readonly bool $forcePrimary, private readonly \Closure $dial)
     {

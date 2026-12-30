@@ -6,9 +6,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
-
 import check_images
-
 def save_image(path, arch):
     """Write the metadata of a docker-format image archive."""
     files = {"manifest.json": [{"Config": "blobs/sha256/c", "Layers": []}],
@@ -20,7 +18,6 @@ def save_image(path, arch):
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     return path.resolve()
-
 class PublishedImages(unittest.TestCase):
     def test_scan_immutable_linux_manifests_and_continue_after_findings(self):
         index = {"manifests": [
@@ -50,13 +47,11 @@ class PublishedImages(unittest.TestCase):
                                ("image", "inspect", "--format", "{{.Size}}", ref)]],
             ])
             self.assertIn("| linux/amd64 | 1.50 | 2.00 |", output.call_args_list[0].args[0])
-
     def scan_files(self, *targets, exits=()):
         with patch("subprocess.run", side_effect=[Mock(returncode=code) for code in exits]) as run, \
                 patch.object(check_images, "docker", side_effect=AssertionError("registry access")), \
                 patch("builtins.print"):
             return check_images.check(list(targets)), [call.args[0] for call in run.call_args_list]
-
     def test_local_files_use_the_release_rule_and_fail_when_trivy_does(self):
         with tempfile.TemporaryDirectory() as directory:
             amd64, arm64 = [save_image(Path(directory) / f"{arch}.tar", arch) for arch in ("amd64", "arm64")]
@@ -72,7 +67,6 @@ class PublishedImages(unittest.TestCase):
             for exits in ([1, 0], [0, 1], [125, 0]):
                 status, commands = self.scan_files(*targets, exits=exits)
                 self.assertEqual((status, len(commands)), (1, 2), exits)
-
     def test_local_file_must_be_a_readable_image_for_the_requested_platform(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -90,7 +84,6 @@ class PublishedImages(unittest.TestCase):
                     self.scan_files(target)
             with patch("tarfile.open", side_effect=PermissionError), self.assertRaises(PermissionError):
                 self.scan_files(f"linux/amd64={amd64}")
-
     def test_no_platform_is_an_error(self):
         with patch.object(check_images, "docker", return_value='{"manifests": []}'):
             with self.assertRaises(ValueError):

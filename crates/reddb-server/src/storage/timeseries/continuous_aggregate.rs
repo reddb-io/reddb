@@ -39,11 +39,9 @@ impl ContinuousAggregateSpec {
             max_interval_per_job_ns: parse_duration_ns(max_interval_per_job).unwrap_or(u64::MAX),
         })
     }
-
     pub fn bucket_start(&self, ts_ns: u64) -> u64 {
         (ts_ns / self.bucket_size_ns) * self.bucket_size_ns
     }
-
     pub fn bucket_end_exclusive(&self, ts_ns: u64) -> u64 {
         self.bucket_start(ts_ns).saturating_add(self.bucket_size_ns)
     }
@@ -78,7 +76,6 @@ impl BucketState {
             any_observed: false,
         }
     }
-
     pub fn observe(&mut self, value: f64) {
         if !value.is_finite() {
             return;
@@ -97,7 +94,6 @@ impl BucketState {
         self.last = Some(value);
         self.any_observed = true;
     }
-
     pub fn merge(&mut self, other: &BucketState) {
         if !other.any_observed {
             return;
@@ -118,7 +114,6 @@ impl BucketState {
         }
         self.any_observed = true;
     }
-
     pub fn value(&self, agg: AggregationType) -> f64 {
         if !self.any_observed {
             return 0.0;
@@ -152,19 +147,15 @@ impl ContinuousAggregateState {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn last_refreshed_bucket_ns(&self) -> u64 {
         self.last_refreshed_bucket_ns
     }
-
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
-
     pub fn bucket_count(&self) -> usize {
         self.buckets.len()
     }
-
     fn replace_window(
         &mut self,
         start: u64,
@@ -181,14 +172,12 @@ impl ContinuousAggregateState {
         }
         self.buckets.extend(replacement);
     }
-
     pub fn query(&self, bucket_start_ns: u64, alias: &str, agg: AggregationType) -> Option<f64> {
         self.buckets
             .get(&bucket_start_ns)
             .and_then(|row| row.get(alias))
             .map(|state| state.value(agg))
     }
-
     pub fn buckets(&self) -> Vec<u64> {
         self.buckets.keys().copied().collect()
     }
@@ -321,7 +310,6 @@ impl ContinuousAggregateEngine {
             )),
         }
     }
-
     pub fn register(&self, mut spec: ContinuousAggregateSpec) {
         spec.bucket_size_ns = spec.bucket_size_ns.max(1);
         let (lock, cvar) = &*self.inner;
@@ -340,29 +328,24 @@ impl ContinuousAggregateEngine {
         );
         cvar.notify_all();
     }
-
     pub fn drop_aggregate(&self, name: &str) {
         let (lock, cvar) = &*self.inner;
         let mut guard = lock_inner(lock);
         guard.entries.remove(name);
         cvar.notify_all();
     }
-
     pub fn list(&self) -> Vec<ContinuousAggregateSpec> {
         let guard = lock_inner(&self.inner.0);
         guard.entries.values().map(|e| e.spec.clone()).collect()
     }
-
     pub fn spec(&self, name: &str) -> Option<ContinuousAggregateSpec> {
         let guard = lock_inner(&self.inner.0);
         guard.entries.get(name).map(|e| e.spec.clone())
     }
-
     pub fn state(&self, name: &str) -> Option<ContinuousAggregateState> {
         let guard = lock_inner(&self.inner.0);
         guard.entries.get(name).map(|e| e.state.clone())
     }
-
     pub fn summary(&self, name: &str) -> Option<(u64, usize)> {
         let guard = lock_inner(&self.inner.0);
         guard
@@ -370,7 +353,6 @@ impl ContinuousAggregateEngine {
             .get(name)
             .map(|e| (e.state.last_refreshed_bucket_ns, e.state.buckets.len()))
     }
-
     pub fn query_bucket(&self, name: &str, bucket_start_ns: u64, alias: &str) -> Option<f64> {
         let guard = lock_inner(&self.inner.0);
         let entry = guard.entries.get(name)?;
@@ -382,7 +364,6 @@ impl ContinuousAggregateEngine {
             .map(|c| c.agg)?;
         entry.state.query(bucket_start_ns, alias, agg)
     }
-
     pub fn refresh(&self, name: &str, now_ns: u64, source: &ContinuousAggregateSource) -> u64 {
         let Ok(absorbed) = self.try_refresh_with_spec_bootstrap::<std::convert::Infallible, _, _>(
             name,
@@ -392,7 +373,6 @@ impl ContinuousAggregateEngine {
         );
         absorbed
     }
-
     pub fn try_refresh<E, F>(&self, name: &str, now_ns: u64, source: F) -> Result<u64, E>
     where
         F: FnOnce(&str, u64, u64) -> Result<Vec<RefreshPoint>, E>,
@@ -404,7 +384,6 @@ impl ContinuousAggregateEngine {
             |spec, start, end| source(&spec.source, start, end),
         )
     }
-
     pub fn refresh_with_bootstrap<B>(
         &self,
         name: &str,
@@ -423,7 +402,6 @@ impl ContinuousAggregateEngine {
         );
         absorbed
     }
-
     pub fn try_refresh_with_spec_bootstrap<E, B, F>(
         &self,
         name: &str,
@@ -438,7 +416,6 @@ impl ContinuousAggregateEngine {
         self.try_refresh_with_lookback(name, now_ns, 0, earliest_ts, source, |_| true)
             .map(Option::unwrap_or_default)
     }
-
     pub(crate) fn try_refresh_with_lookback<E, B, F>(
         &self,
         name: &str,
@@ -479,7 +456,6 @@ impl ContinuousAggregateEngine {
                 );
             }
         };
-
         let mut inflight = InFlightGuard {
             inner: &self.inner,
             name: name.to_string(),
@@ -520,7 +496,6 @@ impl ContinuousAggregateEngine {
                 }
             }
         }
-
         let (end_bucket, delta_buckets, absorbed) = if skip_empty_source_scan {
             (raw_end, BTreeMap::new(), 0u64)
         } else {
@@ -534,7 +509,6 @@ impl ContinuousAggregateEngine {
                 fold_points_into_buckets(&spec, points, start_bucket, end_bucket);
             (end_bucket, delta, absorbed)
         };
-
         if lookback_ns > 0 && !can_publish(&spec) {
             return Ok(None);
         }
@@ -576,7 +550,6 @@ impl ContinuousAggregateEngine {
         cvar.notify_all();
         Ok(Some(applied))
     }
-
     pub fn refresh_window(
         &self,
         name: &str,
@@ -592,7 +565,6 @@ impl ContinuousAggregateEngine {
         );
         absorbed
     }
-
     pub fn try_refresh_window_with_spec<E, F>(
         &self,
         name: &str,
@@ -631,18 +603,15 @@ impl ContinuousAggregateEngine {
                 );
             }
         };
-
         let mut inflight = InFlightGuard {
             inner: &self.inner,
             name: name.to_string(),
             incarnation,
             active: true,
         };
-
         let points = source(&spec, aligned_start, aligned_end)?;
         let (replacement_buckets, absorbed) =
             fold_points_into_buckets(&spec, points, aligned_start, aligned_end);
-
         let mut guard = lock_inner(lock);
         let applied = match guard.entries.get_mut(name) {
             Some(entry)
@@ -680,10 +649,8 @@ impl Default for ContinuousAggregateEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const MINUTE: u64 = 60_000_000_000;
     const HOUR: u64 = 60 * MINUTE;
-
     fn spec() -> ContinuousAggregateSpec {
         ContinuousAggregateSpec {
             name: "five_min_load".into(),
@@ -705,7 +672,6 @@ mod tests {
             max_interval_per_job_ns: u64::MAX,
         }
     }
-
     fn points(values: Vec<(u64, f64)>) -> ContinuousAggregateSource {
         Arc::new(move |_source, start, end| {
             values
@@ -723,7 +689,6 @@ mod tests {
                 .collect()
         })
     }
-
     #[test]
     fn refresh_fills_buckets_until_now_minus_lag() {
         let engine = ContinuousAggregateEngine::new();
@@ -751,7 +716,6 @@ mod tests {
             15.0
         );
     }
-
     #[test]
     fn refresh_is_incremental_across_two_calls() {
         let engine = ContinuousAggregateEngine::new();
@@ -760,7 +724,6 @@ mod tests {
         engine.refresh("five_min_load", 5 * MINUTE, &source1);
         let source2 = points(vec![(6 * MINUTE, 100.0), (7 * MINUTE, 50.0)]);
         engine.refresh("five_min_load", 10 * MINUTE, &source2);
-
         let state = engine.state("five_min_load").unwrap();
         assert_eq!(state.bucket_count(), 2);
         assert_eq!(
@@ -770,7 +733,6 @@ mod tests {
             75.0
         );
     }
-
     #[test]
     fn refresh_respects_lag_window() {
         let engine = ContinuousAggregateEngine::new();
@@ -786,7 +748,6 @@ mod tests {
         let absorbed = engine.refresh("five_min_load", 12 * MINUTE, &source);
         assert_eq!(absorbed, 0);
     }
-
     #[test]
     fn lookback_discards_a_scan_that_loses_its_snapshot() {
         let engine = ContinuousAggregateEngine::new();
@@ -813,7 +774,6 @@ mod tests {
         assert_eq!(engine.refresh(name, 10 * MINUTE, &source), 0);
         assert_eq!(engine.summary(name), Some((10 * MINUTE, 1)));
     }
-
     #[test]
     fn refresh_caps_work_per_job() {
         let engine = ContinuousAggregateEngine::new();
@@ -826,14 +786,12 @@ mod tests {
         assert_eq!(state.bucket_count(), 1);
         assert_eq!(state.last_refreshed_bucket_ns(), 5 * MINUTE);
     }
-
     #[test]
     fn refresh_of_unknown_aggregate_is_a_noop() {
         let engine = ContinuousAggregateEngine::new();
         let source: ContinuousAggregateSource = Arc::new(|_, _, _| Vec::new());
         assert_eq!(engine.refresh("does_not_exist", 0, &source), 0);
     }
-
     #[test]
     fn bucket_state_merges_cumulative_counts() {
         let mut a = BucketState::new();
@@ -847,7 +805,6 @@ mod tests {
         assert_eq!(a.min, 1.0);
         assert_eq!(a.max, 5.0);
     }
-
     #[test]
     fn spec_from_durations_parses_intervals() {
         let spec = ContinuousAggregateSpec::from_durations(
@@ -866,7 +823,6 @@ mod tests {
         assert_eq!(spec.bucket_size_ns, HOUR);
         assert_eq!(spec.refresh_lag_ns, 5 * MINUTE);
     }
-
     fn b77_sum_spec(name: &str, source: &str, bucket_size_ns: u64) -> ContinuousAggregateSpec {
         ContinuousAggregateSpec {
             name: name.into(),
@@ -881,15 +837,12 @@ mod tests {
             max_interval_per_job_ns: 6000,
         }
     }
-
     #[test]
     fn b77_concurrent_overlapping_refresh_never_doubles_sum() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Barrier;
-
         let engine = ContinuousAggregateEngine::new();
         engine.register(b77_sum_spec("p", "s", 60));
-
         let start_barrier = Arc::new(Barrier::new(2));
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_cb = Arc::clone(&calls);
@@ -911,7 +864,6 @@ mod tests {
             }
             out
         });
-
         let (a1, a2) = std::thread::scope(|s| {
             let b1 = Arc::clone(&start_barrier);
             let b2 = Arc::clone(&start_barrier);
@@ -929,7 +881,7 @@ mod tests {
             });
             (t1.join().unwrap(), t2.join().unwrap())
         });
-        assert_eq!(a1 + a2, 1, "expected 1 total absorbed, got a1={a1} a2={a2}");
+        assert_eq!(a1 + a2, 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(10.0));
         assert_eq!(
@@ -963,16 +915,13 @@ mod tests {
         assert_eq!(engine.query_bucket("p", 120, "v"), Some(4.0));
         assert_eq!(engine.summary("p"), Some((180, 2)));
     }
-
     #[test]
     fn b77_drop_during_inflight_refresh_never_resurrects_state() {
         let engine = ContinuousAggregateEngine::new();
         engine.register(b77_sum_spec("p", "s", 60));
-
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release_rx = Arc::new(Mutex::new(release_rx));
-
         let source: ContinuousAggregateSource = Arc::new(move |_, _, _| {
             entered_tx.send(()).unwrap();
             release_rx.lock().unwrap().recv().unwrap();
@@ -981,7 +930,6 @@ mod tests {
                 values: [("v".into(), 10.0)].into(),
             }]
         });
-
         let absorbed = std::thread::scope(|s| {
             let worker = s.spawn(|| engine.refresh("p", 120, &source));
             entered_rx.recv().unwrap();
@@ -989,14 +937,12 @@ mod tests {
             release_tx.send(()).unwrap();
             worker.join().unwrap()
         });
-
         assert_eq!(absorbed, 0);
         assert!(engine.state("p").is_none());
         assert!(engine.summary("p").is_none());
         assert!(engine.spec("p").is_none());
         assert!(engine.query_bucket("p", 0, "v").is_none());
     }
-
     #[test]
     fn b77_reregister_during_inflight_refresh_discards_stale_worker() {
         let engine = ContinuousAggregateEngine::new();
@@ -1009,7 +955,6 @@ mod tests {
         });
         assert_eq!(engine.refresh("p", 60, &seed_source), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(99.0));
-
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release_rx = Arc::new(Mutex::new(release_rx));
@@ -1021,7 +966,6 @@ mod tests {
                 values: [("v".into(), 777.0)].into(),
             }]
         });
-
         let stale_absorbed = std::thread::scope(|s| {
             let worker = s.spawn(|| engine.refresh("p", 120, &slow_old_source));
             entered_rx.recv().unwrap();
@@ -1031,11 +975,7 @@ mod tests {
             release_tx.send(()).unwrap();
             worker.join().unwrap()
         });
-
-        assert_eq!(
-            stale_absorbed, 0,
-            "stale incarnation worker must be discarded"
-        );
+        assert_eq!(stale_absorbed, 0);
         assert_eq!(engine.summary("p"), Some((0, 0)));
         assert_eq!(engine.spec("p").unwrap().source, "s_new");
         assert_eq!(engine.spec("p").unwrap().bucket_size_ns, 120);
@@ -1050,23 +990,16 @@ mod tests {
         assert_eq!(engine.refresh("p", 120, &new_source), 1);
         assert_eq!(engine.query_bucket("p", 0, "v"), Some(42.0));
     }
-
     #[test]
     fn b77_source_panic_releases_inflight_guard_without_advancing_watermark() {
         let engine = ContinuousAggregateEngine::new();
         engine.register(b77_sum_spec("p", "s", 60));
-
-        let panicking_source: ContinuousAggregateSource =
-            Arc::new(|_, _, _| panic!("simulated source failure"));
+        let panicking_source: ContinuousAggregateSource = Arc::new(|_, _, _| panic!());
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             engine.refresh("p", 120, &panicking_source)
         }));
-        assert!(res.is_err(), "panic must propagate");
-        assert_eq!(
-            engine.summary("p"),
-            Some((0, 0)),
-            "panicking refresh must not advance watermark"
-        );
+        assert!(res.is_err());
+        assert_eq!(engine.summary("p"), Some((0, 0)));
         assert!(!engine.state("p").unwrap().is_initialized());
         let err: Result<u64, &str> = engine.try_refresh("p", 120, |_, _, _| Err("io_error"));
         assert_eq!(err, Err("io_error"));
@@ -1086,12 +1019,10 @@ mod tests {
         assert_eq!(engine.query_bucket("p", 60, "v"), Some(15.0));
         assert_eq!(engine.summary("p"), Some((120, 1)));
     }
-
     #[test]
     fn b77_late_data_bucket_recompute_replaces_without_double_counting() {
         let engine = ContinuousAggregateEngine::new();
         engine.register(b77_sum_spec("p", "s", 60));
-
         let rows = Arc::new(Mutex::new(vec![(5u64, 10.0f64)]));
         let rows_cb = Arc::clone(&rows);
         let source: ContinuousAggregateSource = Arc::new(move |_, start, end| {

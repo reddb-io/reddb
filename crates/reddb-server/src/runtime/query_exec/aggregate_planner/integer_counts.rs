@@ -27,11 +27,9 @@ impl IntegerCounts {
             pending: 0,
         }
     }
-
     pub(super) fn len(&self) -> usize {
         self.streaming.len() + self.partition_groups
     }
-
     pub(super) fn push(&mut self, key: i64, other: usize, limit: usize) -> Result<(), PlanError> {
         if self.buckets.is_empty() {
             let current = (other + self.streaming.len()).saturating_add(1);
@@ -48,7 +46,6 @@ impl IntegerCounts {
             }
             return Ok(());
         }
-
         let available = limit - other - self.partition_groups;
         if available < self.buckets.len() {
             self.flush();
@@ -66,13 +63,11 @@ impl IntegerCounts {
         }
         Ok(())
     }
-
     pub(super) fn reserve_other_group(&mut self, other: usize, limit: usize) {
         if self.pending > 0 && self.pending >= limit - other - self.partition_groups {
             self.flush();
         }
     }
-
     pub(super) fn flush(&mut self) {
         if self.pending == 0 {
             return;
@@ -89,7 +84,6 @@ impl IntegerCounts {
         }
         self.pending = 0;
     }
-
     pub(super) fn for_each(self, mut emit: impl FnMut(i64, u64)) {
         for (key, count) in self.streaming {
             emit(key, count);
@@ -109,7 +103,6 @@ fn partition(key: i64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn skewed_batches_release_their_buffers_and_keep_exact_counts() {
         let mut counts = IntegerCounts::new();

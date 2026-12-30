@@ -5,14 +5,8 @@ use reddb_types::Value;
 fn compressed_native_text_cannot_expand_past_decode_budget() {
     let mut bytes = Vec::new();
     write_native_value(&mut bytes, &Value::text("x".repeat(32 * 1024)));
-    assert!(
-        bytes.len() < 4096,
-        "exercise native value compression rather than record overflow"
-    );
-    assert!(
-        read_native_value_with_budget(&bytes, &mut 0, 4096).is_err(),
-        "reject the expanded text before allocation"
-    );
+    assert!(bytes.len() < 4096);
+    assert!(read_native_value_with_budget(&bytes, &mut 0, 4096).is_err());
 }
 
 #[test]
@@ -20,10 +14,7 @@ fn native_array_capacity_is_admitted_before_allocation() {
     let mut bytes = Vec::new();
     write_native_value(&mut bytes, &Value::Array(vec![Value::Null; 1024]));
     assert!(bytes.len() < 4096);
-    assert!(
-        read_native_value_with_budget(&bytes, &mut 0, 4096).is_err(),
-        "encoded null tags must not hide the size of the Value vector"
-    );
+    assert!(read_native_value_with_budget(&bytes, &mut 0, 4096).is_err());
 }
 
 #[test]
@@ -35,7 +26,7 @@ fn nested_native_values_roundtrip_with_sufficient_allowance() {
     let mut bytes = Vec::new();
     write_native_value(&mut bytes, &value);
     assert_eq!(
-        read_native_value_with_budget(&bytes, &mut 0, 128 * 1024).expect("bounded roundtrip"),
+        read_native_value_with_budget(&bytes, &mut 0, 128 * 1024).expect(""),
         value
     );
 }
@@ -49,7 +40,7 @@ fn budget_denial_preserves_native_value_position_for_retry() {
     assert!(read_native_value_with_budget(&bytes, &mut position, 4096).is_err());
     assert_eq!(position, 0);
     assert_eq!(
-        read_native_value_with_budget(&bytes, &mut position, 128 * 1024).expect("retry"),
+        read_native_value_with_budget(&bytes, &mut position, 128 * 1024).expect(""),
         original
     );
     assert_eq!(position, bytes.len());
@@ -90,7 +81,7 @@ fn compact_values_preserve_integer_kind_and_switch_width_only_when_smaller() {
         let read = NativeReader::new(&out, &mut pos)
             .with_reference_names(w.names())
             .value()
-            .expect("compact roundtrip");
+            .expect("");
         assert_eq!(read, value);
         assert_eq!(pos, out.len());
         for end in 0..out.len() {

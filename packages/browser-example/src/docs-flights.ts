@@ -1,28 +1,23 @@
 import type { Result, Rows } from './docs-graph'
-
 export type FlightMode = 'flight-stops' | 'flight-fare'
 export function isFlightMode(mode: string): mode is FlightMode {
   return mode === 'flight-stops' || mode === 'flight-fare'
 }
-
 const tripAirports = ['MCO', 'GRU', 'GIG', 'LHR', 'JFK', 'MAD']
 const eur = new Intl.NumberFormat('en-IE', { style: 'currency', currency: 'EUR' })
 const literal = (value: string) => "'" + value.replaceAll("'", "''") + "'"
-
 export function flightQuery(mode: FlightMode, origins: string[], destinations: string[], preset = false) {
   const sets = preset ? [origins, destinations, tripAirports] : [origins, destinations]
   const algorithm = mode === 'flight-fare' ? 'dijkstra' : 'bfs'
   return "SELECT * FROM directed_path_edges(\n  flight_network, '" + algorithm + "', " +
     sets.map(set => literal(JSON.stringify(set))).join(', ') + '\n) ORDER BY step'
 }
-
 function rid(value: unknown): string {
   const id = typeof value === 'object' && value !== null && '$uint' in value ? value.$uint : value
   if (typeof id === 'number' && Number.isSafeInteger(id) && id >= 0) return String(id)
   if (typeof id === 'string' && /^\d+$/.test(id)) return id
   throw new Error('Expected a native edge record ID.')
 }
-
 export function flightLegs(data: Rows) {
   const [id, source, target, weight] = ['edge_rid', 'from_label', 'to_label', 'weight'].map(key => data.columns.indexOf(key))
   return data.rows.map(row => {
@@ -33,21 +28,17 @@ export function flightLegs(data: Rows) {
     return { id: rid(row[id]), from, to, cents }
   })
 }
-
 type Legs = ReturnType<typeof flightLegs>
-
 export function flightDetailsQuery(legs: Legs) {
   const codes = [...new Set(legs.flatMap(leg => [leg.from, leg.to]))].map(literal).join(', ')
   return 'SELECT rid, origin, destination, minutes, weight FROM flight_network\nWHERE rid IN (' +
     legs.map(leg => leg.id).join(', ') + ") OR (label = 'flight' AND origin IN (" + codes +
     ') AND destination IN (' + codes + ')) ORDER BY rid'
 }
-
 export function flightResult(legs: Legs, details: Rows, from: string, to: string): Result {
   const columns = ['From', 'To', 'Flight (min)', 'Fare']
   if (from === to) return { columns, rows: [], summary: 'Already in ' + to + ' · 0 flights · ' + eur.format(0) }
   if (!legs.length) return { columns, rows: [], summary: 'No flight route from ' + from + ' to ' + to + ' in this dataset.' }
-
   const id = details.columns.indexOf('rid'), minutes = details.columns.indexOf('minutes')
   const indices = new Map(details.rows.map((row, index) => [rid(row[id]), index]))
   const pathEdges = legs.map(leg => {

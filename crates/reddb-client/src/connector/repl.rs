@@ -24,27 +24,22 @@ pub fn display_reply(sql: &str, json: String, verbose: bool) -> String {
 pub async fn run_repl_with_verbosity(client: &mut RedDBClient, verbose: bool) {
     let stdin = io::stdin();
     let stdout = io::stdout();
-
     println!("Connected to {}", client.addr);
     println!("Type SQL queries, or use commands: .health .collections .stats .help .quit");
     println!();
-
     loop {
         print!("red> ");
         let _ = stdout.lock().flush();
-
         let mut line = String::new();
         match stdin.lock().read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {}
             Err(_) => break,
         }
-
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-
         match trimmed {
             ".quit" | ".exit" | "\\q" => break,
             ".help" | "\\?" => print_help(),
@@ -125,7 +120,6 @@ pub async fn run_repl_with_verbosity(client: &mut RedDBClient, verbose: bool) {
             },
         }
     }
-
     println!("Bye!");
 }
 

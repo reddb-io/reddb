@@ -17,7 +17,7 @@ fn open(path: &Path) -> RedDBRuntime {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true),
     )
-    .expect("open runtime")
+    .expect("")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -25,17 +25,15 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn assert_indexes_match_the_table(runtime: &RedDBRuntime, when: &str) {
-    let findings = runtime
-        .verify_persisted_indexes(TABLE)
-        .expect("compare the indexes with the table");
-    assert!(findings.is_empty(), "{when}: {findings:?}");
+    let findings = runtime.verify_persisted_indexes(TABLE).expect("");
+    assert!(findings.is_empty());
 }
 
 #[test]
 fn neighbouring_index_entries_are_removed_together() {
     const ROWS: usize = 6_000;
     const CHANGED: usize = 2_000;
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("data.rdb"));
     run(
         &runtime,
@@ -61,23 +59,19 @@ fn neighbouring_index_entries_are_removed_together() {
             &format!("INSERT INTO entries (id,a,b,c,d,note) VALUES {rows}"),
         );
     }
-    runtime.checkpoint().expect("first checkpoint");
+    runtime.checkpoint().expect("");
     run(
         &runtime,
         &format!("DELETE FROM entries WHERE id < {CHANGED}"),
     );
-
-    let pager = runtime.db().store().pager().expect("pager").clone();
+    let pager = runtime.db().store().pager().expect("").clone();
     let before = pager.cache_stats();
-    runtime.checkpoint().expect("checkpoint of the deletions");
+    runtime.checkpoint().expect("");
     let after = pager.cache_stats();
     let reads = after.hits + after.misses - before.hits - before.misses;
     eprintln!("page reads for {CHANGED} deleted rows with four indexes: {reads}");
     assert_indexes_match_the_table(&runtime, "after the deletions");
-    assert!(
-        reads < 8 * CHANGED as u64,
-        "{reads} page reads to remove {CHANGED} rows from four indexes"
-    );
+    assert!(reads < 8 * CHANGED as u64);
 }
 
 type Row = (Option<i64>, Option<i64>, Option<String>, i64);
@@ -177,10 +171,7 @@ fn index_removal_worker() {
     let Some(path) = std::env::var_os(WORKER) else {
         return;
     };
-    let first: u64 = std::env::var(FIRST)
-        .expect("first statement")
-        .parse()
-        .expect("statement number");
+    let first: u64 = std::env::var(FIRST).expect("").parse().expect("");
     let runtime = open(Path::new(&path));
     for number in first.. {
         for sql in statement(number, None) {
@@ -189,7 +180,7 @@ fn index_removal_worker() {
         println!("\ndone {number}");
         if number % STATEMENTS_PER_CHECKPOINT == 0 {
             println!("\ncheckpoint {number}");
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
     }
 }
@@ -198,16 +189,16 @@ fn stored_rows(runtime: &RedDBRuntime) -> BTreeMap<i64, Row> {
     let number = |value: Option<&Value>| match value {
         Some(Value::Integer(value)) => Some(*value),
         Some(Value::Null) | None => None,
-        other => panic!("not a number: {other:?}"),
+        other => panic!("{other:?}"),
     };
     let text = |value: Option<&Value>| match value {
         Some(Value::Text(value)) => Some(value.to_string()),
         Some(Value::Null) | None => None,
-        other => panic!("not a text: {other:?}"),
+        other => panic!("{other:?}"),
     };
     let answer = runtime
         .execute_query("SELECT id, same, ordered, single, n FROM entries")
-        .expect("read every row");
+        .expect("");
     let count = answer.result.records.len();
     let rows: BTreeMap<i64, Row> = answer
         .result
@@ -215,17 +206,17 @@ fn stored_rows(runtime: &RedDBRuntime) -> BTreeMap<i64, Row> {
         .iter()
         .map(|row| {
             (
-                number(row.get("id")).expect("id"),
+                number(row.get("id")).expect(""),
                 (
                     number(row.get("same")),
                     number(row.get("ordered")),
                     text(row.get("single")),
-                    number(row.get("n")).expect("n"),
+                    number(row.get("n")).expect(""),
                 ),
             )
         })
         .collect();
-    assert_eq!(rows.len(), count, "a row appears twice");
+    assert_eq!(rows.len(), count);
     rows
 }
 
@@ -241,7 +232,7 @@ fn count(runtime: &RedDBRuntime, condition: &str) -> usize {
 #[test]
 fn indexes_match_the_table_after_a_stop_during_the_removals() {
     const STOPS: u32 = 4;
-    let directory = tempfile::tempdir().expect("temporary database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let runtime = open(&path);
     run(
@@ -260,31 +251,30 @@ fn indexes_match_the_table_after_a_stop_during_the_removals() {
         &runtime,
         "CREATE UNIQUE INDEX by_single ON entries (single)",
     );
-    runtime.graceful_shutdown(false).expect("close");
+    runtime.graceful_shutdown(false).expect("");
     drop(runtime);
-
     let mut expected = BTreeMap::new();
     let mut next = 1;
     let mut checkpoint_time = Duration::from_millis(20);
     for stop in 0..STOPS {
-        let mut worker = std::process::Command::new(std::env::current_exe().expect("this test"))
+        let mut worker = std::process::Command::new(std::env::current_exe().expect(""))
             .args(["--exact", "index_removal_worker", "--nocapture"])
             .env(WORKER, &path)
             .env(FIRST, next.to_string())
             .stdout(std::process::Stdio::piped())
             .spawn()
-            .expect("start the worker");
-        let mut lines = BufReader::new(worker.stdout.take().expect("output")).lines();
+            .expect("");
+        let mut lines = BufReader::new(worker.stdout.take().expect("")).lines();
         let mut done = next - 1;
         let mut checkpoints = 0;
         let mut started = Instant::now();
         let mut acknowledge = |line: &str| {
             if let Some(number) = line.strip_prefix("done ") {
-                done = number.parse().expect("statement number");
+                done = number.parse().expect("");
             }
         };
         for line in lines.by_ref() {
-            let line = line.expect("line of the worker");
+            let line = line.expect("");
             acknowledge(&line);
             if line.starts_with("done ") && checkpoints == 1 {
                 checkpoint_time = started.elapsed();
@@ -297,31 +287,24 @@ fn indexes_match_the_table_after_a_stop_during_the_removals() {
                 }
             }
         }
-        assert!(checkpoints == 3, "the worker ended by itself");
+        assert!(checkpoints == 3);
         std::thread::sleep(checkpoint_time * stop / STOPS);
-        worker.kill().expect("stop the worker");
-        worker.wait().expect("end of the worker");
+        worker.kill().expect("");
+        worker.wait().expect("");
         for line in lines.map_while(Result::ok) {
             acknowledge(&line);
         }
-
         for number in next..=done {
             statement(number, Some(&mut expected));
         }
         let mut with_the_last = expected.clone();
         statement(done + 1, Some(&mut with_the_last));
         next = done + 2;
-
         let runtime = open(&path);
         let stored = stored_rows(&runtime);
-        assert!(
-            stored == expected || stored == with_the_last,
-            "stop {stop}: {} rows stored, {} expected",
-            stored.len(),
-            expected.len()
-        );
+        assert!(stored == expected || stored == with_the_last);
         expected = stored;
-        runtime.checkpoint().expect("checkpoint after the stop");
+        runtime.checkpoint().expect("");
         assert_indexes_match_the_table(&runtime, &format!("after stop {stop}"));
         for value in [0, 7, 39] {
             let same = expected.values().filter(|row| row.0 == Some(value)).count();
@@ -331,17 +314,13 @@ fn indexes_match_the_table_after_a_stop_during_the_removals() {
             .values()
             .filter(|row| row.1.is_some_and(|value| (100..900).contains(&value)))
             .count();
-        assert_eq!(
-            count(&runtime, "ordered >= 100 AND ordered < 900"),
-            ordered,
-            "stop {stop}"
-        );
+        assert_eq!(count(&runtime, "ordered >= 100 AND ordered < 900"), ordered);
         if let Some(single) = expected.values().find_map(|row| row.2.clone()) {
             assert_eq!(count(&runtime, &format!("single = '{single}'")), 1);
             runtime.exec_err(&format!(
                 "INSERT INTO entries (id,single,n) VALUES (-1,'{single}',0)"
             ));
         }
-        runtime.graceful_shutdown(false).expect("close");
+        runtime.graceful_shutdown(false).expect("");
     }
 }

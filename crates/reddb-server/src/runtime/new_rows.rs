@@ -42,7 +42,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn announce_new_rows(
         &self,
         collection: &str,
@@ -58,7 +57,6 @@ impl RedDBRuntime {
         records.send()?;
         Ok(lsns)
     }
-
     pub(crate) fn add_row(
         &self,
         collection: &str,
@@ -70,7 +68,6 @@ impl RedDBRuntime {
         let (ids, records) = self.add_rows(collection, kind, 1, with_metadata, None, add)?;
         Ok((ids[0], records))
     }
-
     pub(crate) fn announce_new_row(
         &self,
         collection: &str,
@@ -82,7 +79,6 @@ impl RedDBRuntime {
         let lsns = self.announce_new_rows(collection, kind, &[id], records)?;
         Ok(lsns[0])
     }
-
     pub(crate) fn remove_rows(
         &self,
         collection: &str,
@@ -115,7 +111,6 @@ impl RedDBRuntime {
         store.confirm_removals_logged_elsewhere(collection, &removed);
         Ok((removed, Some(statement)))
     }
-
     pub(crate) fn announce_removed_rows(
         &self,
         collection: &str,
@@ -136,14 +131,12 @@ impl RedDBRuntime {
         self.log_changes(operation, collection, kind, ids);
         records.send()
     }
-
     fn records_of_rows(&self, count: usize) -> Option<StatementRecords<'_>> {
         if UnifiedStore::deferred_store_wal_capture_active() {
             return None;
         }
         self.statement_records(count)
     }
-
     fn insertion_records(
         &self,
         collection: &str,

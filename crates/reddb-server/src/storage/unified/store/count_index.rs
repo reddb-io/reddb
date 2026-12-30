@@ -6,6 +6,8 @@ use rayon::prelude::*;
 use reddb_engine::storage::collection_read::{
     CollectionCursor, EncodedRecord, PagedCollection, PagedCursor,
 };
+use reddb_engine::storage::scan_metrics::CountScan;
+use reddb_engine::storage::secondary_index_read::SecondaryRangeCursor;
 use reddb_engine::storage::visibility::entity_moderation_hidden;
 use reddb_engine::transaction::read::{visibility_check, SnapshotContext};
 use sha2::{Digest, Sha256};
@@ -72,7 +74,6 @@ impl CountProjectionSeedCollector {
             max_rows,
         })
     }
-
     pub(super) fn push(&mut self, entity: &UnifiedEntity) -> Result<bool, StoreError> {
         if self.postings.len() >= self.max_rows {
             return Ok(false);
@@ -95,18 +96,16 @@ impl CountProjectionSeedCollector {
             .ok_or_else(|| {
                 StoreError::Serialization("COUNT visibility projection omitted a row".into())
             })?;
-        if length != 17 {
-            return Err(StoreError::Serialization(
-                "COUNT visibility projection has an invalid key".into(),
-            ));
-        }
+        crate::bail_if!(
+            length != 17,
+            StoreError::Serialization("COUNT visibility projection has an invalid key".into(),)
+        );
         let mut posting = [0u8; 25];
         posting[..17].copy_from_slice(&projected[..17]);
         posting[17..].copy_from_slice(&entity.id.raw().to_be_bytes());
         self.postings.push(posting);
         Ok(true)
     }
-
     pub(super) fn bytes(&self) -> usize {
         self.postings.len().saturating_mul(25)
     }
@@ -186,17 +185,15 @@ impl CountBuild {
         let Some(length) = self.projector.project(&entity, &mut key)? else {
             return Ok(None);
         };
-        if length > key.len() {
-            return Err(StoreError::Serialization(
-                "count projection key too large".into(),
-            ));
-        }
+        crate::bail_if!(
+            length > key.len(),
+            StoreError::Serialization("count projection key too large".into(),)
+        );
         let mut posting = Vec::with_capacity(length + 8);
         posting.extend_from_slice(&key[..length]);
         posting.extend_from_slice(&entity.id.raw().to_be_bytes());
         Ok(Some(posting))
     }
-
     pub(crate) fn step(&mut self, store: &UnifiedStore) -> Result<bool, StoreError> {
         let limit = usize::try_from(store.config.resident_memory_bytes_max.unwrap_or(0))
             .unwrap_or(usize::MAX);
@@ -299,11 +296,12 @@ impl CountBuild {
                 }
             } else {
                 for _ in 0..consumed {
-                    if !self.cursor.skip_record()? {
-                        return Err(StoreError::Serialization(
+                    crate::bail_if!(
+                        !self.cursor.skip_record()?,
+                        StoreError::Serialization(
                             "count source cursor changed during decoding".into(),
-                        ));
-                    }
+                        )
+                    );
                 }
             }
             if scanned >= MIXED_BATCH_ROWS && mixed {
@@ -370,11 +368,10 @@ impl CountBuild {
                     "count source generation disappeared".into(),
                 ));
             };
-            if !generation.source.ptr_eq(&Arc::downgrade(&self.source)) {
-                return Err(StoreError::Serialization(
-                    "count source generation changed".into(),
-                ));
-            }
+            crate::bail_if!(
+                !generation.source.ptr_eq(&Arc::downgrade(&self.source)),
+                StoreError::Serialization("count source generation changed".into(),)
+            );
             let previous = generation.secondary.insert(
                 NAME.to_string(),
                 super::secondary_index::PublishedSecondaryIndex {
@@ -436,7 +433,6 @@ impl UnifiedStore {
             },
         );
     }
-
     pub(super) fn take_count_projection_seed(
         &self,
         collection: &str,
@@ -448,7 +444,6 @@ impl UnifiedStore {
             .remove(collection)
             .filter(|seed| seed.source_root == source_root && seed.identity == *identity)
     }
-
     pub(super) fn checkpoint_count_projection_seed(
         &self,
         collection: &str,
@@ -472,7 +467,6 @@ impl UnifiedStore {
         }
         Ok(Some(tree))
     }
-
     pub(crate) fn start_count_build(
         &self,
         collection: &str,
@@ -532,16 +526,12 @@ impl UnifiedStore {
             projector: spec.projector,
         }))
     }
-
     pub(super) fn count_visibility_cursor(
         &self,
         collection: &str,
         manager: &SegmentManager,
         after: Option<&[u8]>,
-    ) -> Result<
-        Option<reddb_engine::storage::secondary_index_read::SecondaryRangeCursor<Pager>>,
-        StoreError,
-    > {
+    ) -> Result<Option<SecondaryRangeCursor<Pager>>, StoreError> {
         let Some(root) = manager.backing_root_page() else {
             return Ok(None);
         };
@@ -557,7 +547,6 @@ impl UnifiedStore {
         .map(|index| index.resume_postings(after))
         .transpose()
     }
-
     pub(crate) fn register_count_index(&self, collection: &str) -> Result<(), StoreError> {
         let schema = self
             .get_collection(collection)
@@ -570,7 +559,6 @@ impl UnifiedStore {
             Arc::new(VisibilityProjection { schema }),
         )
     }
-
     pub(crate) fn register_count_index_deferred(&self, collection: &str) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         self.register_count_index(collection)?;
@@ -589,12 +577,11 @@ impl UnifiedStore {
             .deferred = historical;
         Ok(())
     }
-
     pub(crate) fn try_resident_row_count(
         &self,
         collection: &str,
         snapshot: Option<&SnapshotContext>,
-    ) -> Option<reddb_engine::storage::scan_metrics::CountScan> {
+    ) -> Option<CountScan> {
         let manager = self.get_collection(collection)?;
         if manager.has_backing() {
             return None;
@@ -653,11 +640,10 @@ impl UnifiedStore {
         };
         let mut count = 0u64;
         index.try_for_each(|key, id| {
-            if key.len() != 17 || key[16] > 1 {
-                return Err(StoreError::Serialization(
-                    "invalid COUNT visibility projection".into(),
-                ));
-            }
+            crate::bail_if!(
+                key.len() != 17 || key[16] > 1,
+                StoreError::Serialization("invalid COUNT visibility projection".into(),)
+            );
             if !manager.backing_row_is_shadowed(id) {
                 let xmin = u64::from_be_bytes(key[..8].try_into().expect("eight-byte xmin"));
                 let xmax = u64::from_be_bytes(key[8..16].try_into().expect("eight-byte xmax"));

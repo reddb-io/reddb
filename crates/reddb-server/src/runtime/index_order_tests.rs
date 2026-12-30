@@ -22,10 +22,10 @@ fn open(path: &Path, indexes: Indexes) -> RedDBRuntime {
     let options = match indexes {
         Indexes::InMemory => options
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("profile"),
+            .expect(""),
         Indexes::OnDisk => options.with_bounded_disk_residency(true),
     };
-    RedDBRuntime::with_options(options).expect("runtime")
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) {
@@ -96,7 +96,7 @@ fn assert_same(runtime: &RedDBRuntime, name: &str, when: &str) {
                 let sql = sql.replace("{t}", &format!("{twin}_{name}"));
                 answer(runtime, &sql)
             };
-            assert_eq!(of("x"), of("p"), "{name}, {when}: {sql}");
+            assert_eq!(of("x"), of("p"));
         }
     }
     for sql in [
@@ -106,14 +106,14 @@ fn assert_same(runtime: &RedDBRuntime, name: &str, when: &str) {
         "SELECT t.id AS id FROM wanted w JOIN {t} t ON t.v = w.v ORDER BY id",
     ] {
         let of = |twin: &str| answer(runtime, &sql.replace("{t}", &format!("{twin}_{name}")));
-        assert_eq!(of("x"), of("p"), "{name}, {when}: {sql}");
+        assert_eq!(of("x"), of("p"));
     }
 }
 
 #[test]
 fn an_index_answers_right_before_between_and_after_the_rows() {
     for indexes in PLACES {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("order.rdb");
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
@@ -143,12 +143,10 @@ fn an_index_answers_right_before_between_and_after_the_rows() {
                         .index_store_ref()
                         .sorted
                         .has_index(&format!("x_{name}"), "v"),
-                    indexes == Indexes::InMemory && kind != "hash",
-                    "{indexes:?} {name}: only an index in memory keeps its keys there"
+                    indexes == Indexes::InMemory && kind != "hash"
                 );
                 insert(&runtime, &name, before..8);
                 assert_same(&runtime, &name, "after the inserts");
-
                 both(&runtime, &name, "UPDATE {t} SET v = 5000 WHERE id = 1");
                 both(&runtime, &name, "DELETE FROM {t} WHERE id = 0");
                 assert_same(&runtime, &name, "after an update and a delete");
@@ -167,9 +165,8 @@ fn an_index_answers_right_before_between_and_after_the_rows() {
                 assert_same(&runtime, name, sql);
             }
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
-
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
         for name in &names {
@@ -186,7 +183,7 @@ fn an_index_answers_right_before_between_and_after_the_rows() {
 #[test]
 fn an_index_answers_right_for_rows_that_were_on_disk() {
     for indexes in PLACES {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("cold.rdb");
         let kinds = [
             ("btree", "INDEX", ""),
@@ -208,9 +205,8 @@ fn an_index_answers_right_for_rows_that_were_on_disk() {
             );
             insert(&runtime, name, 0..6);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
-
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
         for (name, index, method) in kinds {
@@ -236,9 +232,9 @@ fn an_index_answers_right_for_rows_that_were_on_disk() {
             );
             *runtime.index_store_ref().before_build.lock() = None;
             let readers: Vec<_> = readers.try_iter().collect();
-            assert!(!readers.is_empty(), "{indexes:?} {name}: no reader started");
+            assert!(!readers.is_empty());
             for reader in readers {
-                reader.join().expect("reader");
+                reader.join().expect("");
             }
             assert_same(&runtime, name, "after CREATE INDEX");
             insert(&runtime, name, 8..10);
@@ -257,7 +253,7 @@ fn an_index_answers_right_for_rows_that_were_on_disk() {
 #[test]
 fn an_index_replaced_under_its_name_leaves_no_keys_behind() {
     for indexes in PLACES {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("replaced.rdb");
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
@@ -293,7 +289,7 @@ fn an_index_replaced_under_its_name_leaves_no_keys_behind() {
                 names.push(name);
             }
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
@@ -306,7 +302,7 @@ fn an_index_replaced_under_its_name_leaves_no_keys_behind() {
 #[test]
 fn a_refused_replacement_keeps_the_old_index() {
     for indexes in PLACES {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("refused.rdb");
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
@@ -320,15 +316,15 @@ fn a_refused_replacement_keeps_the_old_index() {
         insert(&runtime, "rows", 0..5);
         run(&runtime, "CREATE UNIQUE INDEX i ON x_rows (v)");
         let refused = |runtime: &RedDBRuntime, sql: &str| {
-            assert!(runtime.execute_query(sql).is_err(), "{indexes:?}: {sql}");
+            assert!(runtime.execute_query(sql).is_err());
         };
         refused(&runtime, "CREATE UNIQUE INDEX i ON x_rows (g)");
         let old_index_works = |runtime: &RedDBRuntime, when: &str| {
             let mut named = runtime.index_store_ref().list_indices("x_rows");
             named.retain(|index| index.name == "i");
-            assert_eq!(named.len(), 1, "{indexes:?} {when}");
-            assert_eq!(named[0].columns, ["v"], "{indexes:?} {when}");
-            assert!(named[0].unique, "{indexes:?} {when}");
+            assert_eq!(named.len(), 1);
+            assert_eq!(named[0].columns, ["v"]);
+            assert!(named[0].unique);
             refused(runtime, "INSERT INTO x_rows (id, v, g) VALUES (99, 20, 1)");
             assert_same(runtime, "rows", when);
         };
@@ -337,7 +333,7 @@ fn a_refused_replacement_keeps_the_old_index() {
         both(&runtime, "rows", "UPDATE {t} SET v = 5000 WHERE id = 1");
         both(&runtime, "rows", "DELETE FROM {t} WHERE id = 0");
         old_index_works(&runtime, "after the writes");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
@@ -348,7 +344,7 @@ fn a_refused_replacement_keeps_the_old_index() {
 #[test]
 fn an_index_answers_right_after_a_commit_and_a_rollback() {
     for indexes in PLACES {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open(&directory.path().join("transactions.rdb"), indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
         run(&runtime, "CREATE TABLE wanted (v INTEGER)");
@@ -382,7 +378,7 @@ fn an_index_answers_right_after_a_commit_and_a_rollback() {
 #[test]
 fn a_row_written_while_its_index_is_created_is_found() {
     for indexes in PLACES {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open(&directory.path().join("writer.rdb"), indexes);
         run(&runtime, "CREATE TABLE items (id INTEGER, v INTEGER)");
         run(&runtime, "INSERT INTO items (id, v) VALUES (1, 10)");
@@ -400,14 +396,14 @@ fn a_row_written_while_its_index_is_created_is_found() {
         }));
         run(&runtime, "CREATE INDEX by_v ON items (v)");
         *runtime.index_store_ref().before_build.lock() = None;
-        writers.recv().unwrap().join().expect("writer");
+        writers.recv().unwrap().join().expect("");
         for (condition, expected) in [
             ("v IN (20, 30)", vec![1, 2]),
             ("v > 15", vec![1, 2]),
             ("v < 15", vec![]),
         ] {
             let sql = format!("SELECT id FROM items WHERE {condition}");
-            assert_eq!(ids(&runtime, &sql), expected, "{indexes:?} {condition}");
+            assert_eq!(ids(&runtime, &sql), expected);
         }
     }
 }
@@ -415,7 +411,7 @@ fn a_row_written_while_its_index_is_created_is_found() {
 #[test]
 fn dropping_one_of_two_indexes_keeps_the_answers_right() {
     for indexes in PLACES {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open(&directory.path().join("two.rdb"), indexes);
         run(&runtime, "CREATE TABLE items (id INTEGER, v INTEGER)");
         run(
@@ -428,7 +424,7 @@ fn dropping_one_of_two_indexes_keeps_the_answers_right() {
         let right = |expected: &[i64]| {
             for condition in ["v IN (10, 30, 40)", "v > 5 AND v <> 20"] {
                 let sql = format!("SELECT id FROM items WHERE {condition}");
-                assert_eq!(ids(&runtime, &sql), expected, "{indexes:?} {condition}");
+                assert_eq!(ids(&runtime, &sql), expected);
             }
         };
         right(&[1, 3]);
@@ -445,7 +441,7 @@ fn dropping_one_of_two_indexes_keeps_the_answers_right() {
 #[test]
 fn an_index_on_documents_finds_later_documents() {
     for indexes in PLACES {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = open(&directory.path().join("documents.rdb"), indexes);
         run(&runtime, "CREATE DOCUMENT docs");
         let add = |id: i64| {
@@ -460,14 +456,14 @@ fn an_index_on_documents_finds_later_documents() {
         add(2);
         for (condition, expected) in [("v IN (10, 20)", vec![1, 2]), ("v > 15", vec![2])] {
             let sql = format!("SELECT id FROM docs WHERE {condition}");
-            assert_eq!(ids(&runtime, &sql), expected, "{indexes:?} {condition}");
+            assert_eq!(ids(&runtime, &sql), expected);
         }
     }
 }
 
 #[test]
 fn a_row_is_checked_again_after_the_index_lookup() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("again.rdb"), Indexes::InMemory);
     run(&runtime, "CREATE TABLE items (id INTEGER, v INTEGER)");
     run(&runtime, "INSERT INTO items (id, v) VALUES (1, 10)");
@@ -476,16 +472,16 @@ fn a_row_is_checked_again_after_the_index_lookup() {
     let store = runtime.db().store();
     store
         .get_collection("items")
-        .expect("items")
+        .expect("")
         .for_each_entity(|row| {
             stored = Some(row.id);
             true
         });
     let sorted = &runtime.index_store_ref().sorted;
-    sorted.insert_one("items", "v", &Value::Integer(90), stored.expect("row"));
+    sorted.insert_one("items", "v", &Value::Integer(90), stored.expect(""));
     for condition in ["v > 50", "v BETWEEN 80 AND 95", "v IN (90, 91)"] {
         let sql = format!("SELECT id FROM items WHERE {condition}");
-        assert!(ids(&runtime, &sql).is_empty(), "{condition}");
+        assert!(ids(&runtime, &sql).is_empty());
     }
     assert_eq!(ids(&runtime, "SELECT id FROM items WHERE v < 50"), [1]);
 }
@@ -516,20 +512,20 @@ fn assert_same_ranges(runtime: &RedDBRuntime, name: &str, when: &str) {
         ] {
             let sql = select.replace("{c}", condition);
             let of = |twin: &str| answer(runtime, &sql.replace("{t}", &format!("{twin}_{name}")));
-            assert_eq!(of("x"), of("p"), "{name}, {when}: {sql}");
+            assert_eq!(of("x"), of("p"));
         }
         let count = |twin: &str| {
             let sql = format!("SELECT id FROM {twin}_{name} WHERE {condition} LIMIT 7");
             ids(runtime, &sql).len()
         };
-        assert_eq!(count("x"), count("p"), "{name}, {when}: {condition}");
+        assert_eq!(count("x"), count("p"));
     }
 }
 
 #[test]
 fn a_range_with_many_rows_gives_the_rows_of_the_table() {
     for indexes in PLACES {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("ranges.rdb");
         let runtime = open(&path, indexes);
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
@@ -560,7 +556,7 @@ fn a_range_with_many_rows_gives_the_rows_of_the_table() {
             clear_current_connection_id();
             assert_same_ranges(&runtime, "many", end);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         assert_same_ranges(&runtime, "many", "after the checkpoint");
         insert_repeating(&runtime, "many", 4000..4400);
         both(&runtime, "many", "UPDATE {t} SET g = 7 WHERE v < 50");

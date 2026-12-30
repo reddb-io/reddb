@@ -14,7 +14,6 @@ from pathlib import Path
 import socket
 import subprocess
 import time
-
 cli = argparse.ArgumentParser(description=__doc__)
 cli.add_argument("--binary", type=Path, required=True)
 cli.add_argument("--output", type=Path, required=True)
@@ -24,31 +23,26 @@ root = args.output.resolve()
 root.mkdir(parents=True)
 start = time.monotonic()
 failures = []
-
 def event(action, **fields):
     line = json.dumps(dict(ms=round((time.monotonic() - start) * 1000, 2), action=action, **fields))
     with (root / "events.jsonl").open("a", encoding="utf8") as f:
         print(line, file=f)
     print(line, flush=True)
-
 def expect(ok, reason):
     if not ok:
         failures.append(reason)
         event("failed", reason=reason)
-
 def ports():
     with socket.socket() as a, socket.socket() as b:
         for s in (a, b):
             s.bind(("127.0.0.1", 0))
         return a.getsockname()[1], b.getsockname()[1]
-
 class Node:
     def __init__(self, role):
         self.role = role
         self.http, self.grpc = ports()
         self.process = None
         self.boot = 0
-
     def call(self, path, sql=None, **kwargs):
         con = http.client.HTTPConnection("127.0.0.1", self.http, timeout=15)
         try:
@@ -63,7 +57,6 @@ class Node:
                 return res.status, raw[:240]
         finally:
             con.close()
-
     def launch(self, primary=None):
         if self.process is not None:
             raise RuntimeError("Node is already running")
@@ -96,7 +89,6 @@ class Node:
                 pass
             time.sleep(.05)
         raise TimeoutError(self.role)
-
     def kill(self):
         if self.process is None:
             return
@@ -106,7 +98,6 @@ class Node:
             return
         p.kill()
         event("killed", node=self.role, pid=p.pid, exit=p.wait(timeout=15))
-
     def snapshot(self, step):
         status = {path: self.call(path)[0] for path in
                   ("/health/ready", "/ready/query", "/ready/write", "/ready/serverless/write")}
@@ -122,7 +113,6 @@ class Node:
             expect(status["/ready/serverless/write"] == 503, f"serverless write at {step}")
         expect(status["/ready/write"] == (503 if self.role == "replica" else 200),
                f"{self.role} write readiness at {step}")
-
     def insert(self, key, expected=200, **options):
         code, doc = self.call("/query", f"INSERT INTO probe (id,name) VALUES ({key},'v{key}')",
                               **options)
@@ -134,7 +124,6 @@ class Node:
             raise AssertionError(("unexpected write count", doc))
         if expected == 504 and doc.get("code") != "commit_uncertain":
             raise AssertionError(("unexpected timeout", doc))
-
     def verify(self, *keys):
         deadline = time.monotonic() + 25
         expected = [(k, f"v{k}") for k in keys]
@@ -149,14 +138,12 @@ class Node:
             if self.role != "replica" or time.monotonic() >= deadline:
                 raise AssertionError((self.role, expected, code, str(result)[:450]))
             time.sleep(.1)
-
 def initialize(node):
     node.launch()
     code, result = node.call("/query", "CREATE TABLE probe (id BIGINT PRIMARY KEY, name TEXT)")
     if code != 200:
         raise AssertionError(result)
     node.insert(1)
-
 single = Node("standalone")
 try:
     initialize(single)
@@ -170,7 +157,6 @@ try:
     single.verify(1, 2)
 finally:
     single.kill()
-
 p = Node("primary")
 r = None
 try:

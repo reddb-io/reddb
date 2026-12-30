@@ -4,7 +4,7 @@ use reddb_types::Value;
 
 #[test]
 fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE VECTOR embeddings DIM 2 METRIC cosine");
     let mut vectors = Vec::new();
     for i in 0..160 {
@@ -50,20 +50,15 @@ fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
                     .iter()
                     .map(|record| match record.get("content") {
                         Some(Value::Text(text)) => text.to_string(),
-                        other => panic!("content {other:?}"),
+                        other => panic!("{other:?}"),
                     })
                     .collect::<Vec<_>>();
-                assert_eq!(contents, expected, "{query}");
-                let stats = result.result.stats.vector.expect("metrics");
+                assert_eq!(contents, expected);
+                let stats = result.result.stats.vector.expect("");
                 assert_eq!(stats.mode_executed, "exact");
                 assert!(!stats.index_used);
                 assert_eq!(stats.approximate_distance_evaluations, 0);
-                assert!(
-                    (3..=oracle.len() as u64).contains(&stats.exact_distance_evaluations),
-                    "{query}: {} of {}",
-                    stats.exact_distance_evaluations,
-                    oracle.len()
-                );
+                assert!((3..=oracle.len() as u64).contains(&stats.exact_distance_evaluations));
                 assert_eq!(stats.peak_topk_entries, 3);
             }
         }
@@ -72,7 +67,7 @@ fn vector_exact_default_matches_full_precision_oracle_beyond_rerank_window() {
 
 #[test]
 fn vector_exact_ties_and_threshold_are_stable() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE VECTOR ties DIM 2 METRIC cosine");
     for content in ["first", "second", "third"] {
         rt.exec(&format!(
@@ -102,25 +97,23 @@ fn vector_exact_stream_preserves_snapshot_across_sealed_and_growing_segments() {
         }
     }
     let _connection = ConnectionGuard;
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(99810);
     rt.exec("CREATE VECTOR stream_snapshot DIM 2 METRIC cosine");
     rt.exec("INSERT INTO stream_snapshot VECTOR (dense,content) VALUES ([0,1],'base')");
     rt.db()
         .store()
         .get_collection("stream_snapshot")
-        .expect("manager")
+        .expect("")
         .force_seal()
-        .expect("seal base segment");
+        .expect("");
     rt.exec("BEGIN ISOLATION LEVEL SNAPSHOT");
     let query = "VECTOR SEARCH stream_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 3";
-    assert_eq!(rt.exec(query).result.records.len(), 1);
-
+    assert_eq!(rt.rows(query).len(), 1);
     set_current_connection_id(99811);
     rt.exec("BEGIN");
     rt.exec("INSERT INTO stream_snapshot VECTOR (dense,content) VALUES ([1,0],'later')");
     rt.exec("COMMIT");
-
     set_current_connection_id(99810);
     let result = rt.exec("VECTOR SEARCH stream_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 4");
     assert_eq!(result.result.records.len(), 1);
@@ -133,7 +126,7 @@ fn vector_exact_stream_preserves_snapshot_across_sealed_and_growing_segments() {
             .result
             .stats
             .vector
-            .expect("stats")
+            .expect("")
             .exact_distance_evaluations,
         1
     );
@@ -149,7 +142,7 @@ fn vector_exact_stream_preserves_snapshot_across_sealed_and_growing_segments() {
             .result
             .stats
             .vector
-            .expect("stats")
+            .expect("")
             .exact_distance_evaluations,
         2
     );
@@ -160,7 +153,6 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
     use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
     use reddb::storage::UnifiedEntity;
     use std::sync::Barrier;
-
     struct ConnectionGuard;
     impl Drop for ConnectionGuard {
         fn drop(&mut self) {
@@ -168,7 +160,7 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
         }
     }
     let _connection = ConnectionGuard;
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE VECTOR publication_snapshot DIM 8 METRIC cosine");
     let store = rt.db().store();
     let mut dense = vec![0.0f32; 8];
@@ -180,7 +172,7 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
                 "publication_snapshot",
                 UnifiedEntity::vector(id, "publication_snapshot", dense.clone()),
             )
-            .expect("fixture vector");
+            .expect("");
     }
     let query_for = |value: f32| {
         let mut vector = dense.clone();
@@ -213,10 +205,9 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
                     .result
                     .stats
                     .vector
-                    .expect("vector stats")
+                    .expect("")
                     .exact_distance_evaluations,
-                32,
-                "a vector published after the snapshot became visible"
+                32
             );
         }
     });
@@ -227,20 +218,19 @@ fn vector_exact_snapshot_hides_vectors_during_transactional_insert() {
             .result
             .stats
             .vector
-            .expect("vector stats")
+            .expect("")
             .exact_distance_evaluations,
-        48,
-        "fresh reads see the 16 committed inserts and hide rollbacks"
+        48
     );
 }
 
 #[test]
 fn vector_rolled_back_inserts_stay_hidden_after_reopen() {
-    let directory = tempfile::tempdir().expect("database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("vectors.rdb");
     let query = "VECTOR SEARCH rollback_snapshot SIMILAR TO [1,0] MODE EXACT LIMIT 10";
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         for sql in [
             "CREATE VECTOR rollback_snapshot DIM 2 METRIC cosine",
             "BEGIN",
@@ -255,16 +245,12 @@ fn vector_rolled_back_inserts_stay_hidden_after_reopen() {
         ] {
             rt.exec(sql);
         }
-        assert_eq!(rt.exec(query).result.records.len(), 1);
-        rt.flush().expect("persist completed transactions");
+        assert_eq!(rt.rows(query).len(), 1);
+        rt.flush().expect("");
     }
-    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+    let reopened = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let result = reopened.exec(query);
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "rolled-back vectors must not resurrect"
-    );
+    assert_eq!(result.result.records.len(), 1);
     assert_eq!(
         result.result.records[0].get("content"),
         Some(&Value::text("committed"))
@@ -274,7 +260,7 @@ fn vector_rolled_back_inserts_stay_hidden_after_reopen() {
             .result
             .stats
             .vector
-            .expect("stats")
+            .expect("")
             .exact_distance_evaluations,
         1
     );

@@ -68,21 +68,18 @@ impl<'a> GraphMemory<'a> {
             refundable_bytes: None,
         }
     }
-
     pub(super) fn scratch(&self) -> Self {
         Self {
             credits: std::rc::Rc::clone(&self.credits),
             refundable_bytes: Some(0),
         }
     }
-
     pub(super) fn retain_for_query(mut self) {
         assert!(
             self.refundable_bytes.take().is_some(),
             "invariant: only temporary credits transfer into query ownership"
         );
     }
-
     pub(super) fn admit(&mut self, bytes: usize) -> RedDBResult<()> {
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         let mut credits = self.credits.borrow_mut();
@@ -112,7 +109,6 @@ impl<'a> GraphMemory<'a> {
         }
         Ok(())
     }
-
     pub(super) fn entry<T>(&mut self, string_bytes: usize) -> RedDBResult<()> {
         self.admit(
             std::mem::size_of::<T>()
@@ -120,7 +116,6 @@ impl<'a> GraphMemory<'a> {
                 .saturating_add(string_bytes.saturating_mul(2)),
         )
     }
-
     #[cfg(test)]
     pub(super) fn entity(
         &mut self,
@@ -130,7 +125,6 @@ impl<'a> GraphMemory<'a> {
     ) -> RedDBResult<Option<UnifiedEntity>> {
         self.entity_if(store, collection, id, |_| true)
     }
-
     pub(super) fn entity_if(
         &mut self,
         store: &UnifiedStore,

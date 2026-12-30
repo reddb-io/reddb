@@ -283,10 +283,8 @@ pub fn serialize_metadata(metadata: Option<&Metadata>) -> Vec<u8> {
     if metadata.is_empty() {
         return Vec::new();
     }
-
     let mut entries: Vec<_> = metadata.iter().collect();
     entries.sort_by_key(|(a, _)| *a);
-
     let mut buf = Vec::new();
     buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
     for (key, value) in entries {
@@ -325,7 +323,6 @@ fn write_bytes(buf: &mut Vec<u8>, value: &[u8]) {
 
 fn write_ref_target(buf: &mut Vec<u8>, target: &super::metadata::RefTarget) {
     use super::metadata::RefTarget;
-
     match target {
         RefTarget::TableRow { table, row_id } => {
             buf.push(0);
@@ -484,7 +481,6 @@ fn read_bytes(data: &[u8], pos: &mut usize) -> Result<Vec<u8>, String> {
 
 fn read_ref_target(data: &[u8], pos: &mut usize) -> Result<super::metadata::RefTarget, String> {
     use super::metadata::RefTarget;
-
     match read_u8(data, pos)? {
         0 => Ok(RefTarget::TableRow {
             table: super::system_collection_names::canonical_owned(read_string(data, pos)?),
@@ -728,7 +724,6 @@ mod m15_flat_bulk_tests {
     use crate::storage::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
     use reddb_types::Value;
     use std::sync::Arc;
-
     #[test]
     fn m15_flat_bulk_action_matches_per_row_store_wal_encoding() {
         let schema = Arc::new(vec![
@@ -763,7 +758,6 @@ mod m15_flat_bulk_tests {
             entity.set_xmin(42);
             entities.push(entity);
         }
-
         let format_version = reddb_file::native_store::STORE_VERSION_CURRENT;
         let per_row = serialize_paged_entity_records_batch(&entities, format_version);
         let expected = reddb_file::encode_store_wal_action_frame_ref(
@@ -772,8 +766,7 @@ mod m15_flat_bulk_tests {
                 records: &per_row,
             },
         )
-        .expect("reference store wal encode");
-
+        .expect("");
         let mut flat = Vec::new();
         let refs = append_paged_entity_records_bulk_action(
             &mut flat,
@@ -781,9 +774,8 @@ mod m15_flat_bulk_tests {
             &entities,
             format_version,
         )
-        .expect("flat bulk encode");
-
-        assert_eq!(flat, expected, "flat bulk action bytes must match exactly");
+        .expect("");
+        assert_eq!(flat, expected);
         assert_eq!(refs.len(), entities.len());
         let mut visited = Vec::new();
         reddb_file::visit_store_wal_entity_records(&flat, |coll, offset, rec| {
@@ -795,7 +787,7 @@ mod m15_flat_bulk_tests {
             ));
             Ok(())
         })
-        .expect("visit flat action");
+        .expect("");
         assert_eq!(visited.len(), refs.len());
         for ((r, entity), (coll, off, len, plain)) in
             refs.iter().zip(entities.iter()).zip(visited.into_iter())

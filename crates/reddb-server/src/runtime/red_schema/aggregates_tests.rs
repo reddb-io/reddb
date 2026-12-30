@@ -1,7 +1,7 @@
 use super::*;
 
 fn setup() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     for sql in [
         "CREATE TABLE list_a (id INT, word TEXT)",
         "CREATE TABLE list_b (id INT, word TEXT)",
@@ -74,7 +74,7 @@ fn a_list_can_be_counted_and_grouped() {
             wrong.push(format!("{sql}: {found:?}, not {expected:?}"));
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -95,8 +95,8 @@ fn every_list_counts_its_rows() {
     ] {
         let direct = rows(&runtime, &format!("SELECT COUNT(*) AS n FROM {list}"));
         let nested = format!("SELECT COUNT(*) AS n FROM (SELECT * FROM {list}) a");
-        assert_eq!(direct, rows(&runtime, &nested), "{list}");
-        assert_eq!(direct.len(), 1, "{list}");
+        assert_eq!(direct, rows(&runtime, &nested));
+        assert_eq!(direct.len(), 1);
     }
 }
 

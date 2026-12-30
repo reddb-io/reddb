@@ -1,5 +1,4 @@
-use crate::runtime_ext::bind_port;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{bind_port, RuntimeTestExt};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -29,7 +28,7 @@ async fn wait_for_port(port: u16) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("gRPC server never came up on port {port}");
+    panic!("{port}");
 }
 
 async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
@@ -37,7 +36,7 @@ async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
         .unwrap()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5));
-    RedDbClient::new(endpoint.connect().await.expect("client connect"))
+    RedDbClient::new(endpoint.connect().await.expect(""))
 }
 
 fn install_replication_policy(store: &AuthStore, username: &str) {
@@ -46,11 +45,11 @@ fn install_replication_policy(store: &AuthStore, username: &str) {
         r#"{{"id":"{policy_id}","version":1,"statements":[{{"effect":"allow","actions":["cluster:replication:stream","cluster:replication:ack"],"resources":["cluster:replication"]}}]}}"#
     );
     store
-        .put_policy(Policy::from_json_str(&policy_json).expect("policy parses"))
-        .expect("put policy");
+        .put_policy(Policy::from_json_str(&policy_json).expect(""))
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform(username)), &policy_id)
-        .expect("attach policy");
+        .expect("");
 }
 
 fn bearer_request(message: JsonPayloadRequest, token: &str) -> tonic::Request<JsonPayloadRequest> {
@@ -93,10 +92,10 @@ fn metric_value(body: &str, prefix: &str) -> u64 {
             return value
                 .trim()
                 .parse::<u64>()
-                .unwrap_or_else(|_| panic!("invalid metric value for {prefix:?}: {line}"));
+                .unwrap_or_else(|_| panic!("{prefix:?} {line}"));
         }
     }
-    panic!("metric line not found: {prefix:?}\n{body}");
+    panic!("{prefix:?} {body}");
 }
 
 #[tokio::test]
@@ -104,8 +103,7 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("runtime");
-
+    .expect("");
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -121,7 +119,6 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         .unwrap();
     install_replication_policy(&store, "replica_a");
     install_replication_policy(&store, "replica_b");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
@@ -132,45 +129,38 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         store,
     );
     let handle = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
     let mut client = connect_client(port).await;
-
     client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
-        .expect("replica_a registers");
+        .expect("");
     let first = client
         .pull_wal_records(pull_request("replica_b", &replica_b_key.key))
         .await
-        .expect("replica_b registers")
+        .expect("")
         .into_inner();
-    let first: serde_json::Value = serde_json::from_str(&first.payload).expect("pull JSON");
-    let received = first["current_lsn"].as_u64().expect("current_lsn");
-
+    let first: serde_json::Value = serde_json::from_str(&first.payload).expect("");
+    let received = first["current_lsn"].as_u64().expect("");
     runtime.exec("CREATE TABLE issue_817_replication_metrics (id INTEGER, name TEXT)");
     for id in 1..=3 {
         runtime.exec(&format!(
             "INSERT INTO issue_817_replication_metrics (id, name) VALUES ({id}, 'r{id}')"
         ));
     }
-
     let pull = client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
-        .expect("replica_a pulls WAL")
+        .expect("")
         .into_inner();
-    let pull_body: serde_json::Value = serde_json::from_str(&pull.payload).expect("pull JSON");
-    let current_lsn = pull_body["current_lsn"].as_u64().expect("current_lsn");
-    assert!(
-        received < current_lsn,
-        "the inserts must be new to replica_b"
-    );
-    assert!(current_lsn >= 2, "test needs nonzero lag; pull={pull_body}");
+    let pull_body: serde_json::Value = serde_json::from_str(&pull.payload).expect("");
+    let current_lsn = pull_body["current_lsn"].as_u64().expect("");
+    assert!(received < current_lsn);
+    assert!(current_lsn >= 2);
     let applied_lsn = current_lsn - 1;
     let durable_lsn = current_lsn - 2;
-
     client
         .ack_replica_lsn(ack_request(
             "replica_a",
@@ -179,11 +169,9 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
             &replica_a_key.key,
         ))
         .await
-        .expect("replica_a acks progress");
-
+        .expect("");
     let (status, metrics) = get(runtime.clone(), "/metrics");
-    assert_eq!(status, 200, "unexpected /metrics response: {metrics}");
-
+    assert_eq!(status, 200);
     assert_eq!(
         metric_value(
             &metrics,
@@ -196,8 +184,7 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
             &metrics,
             "reddb_replica_lag_records{replica_id=\"replica_b\"} "
         ),
-        received,
-        "a replica that has not pulled the new LSNs only lags by what it was sent"
+        received
     );
     assert_eq!(
         metric_value(
@@ -234,10 +221,6 @@ async fn metrics_endpoint_exports_registered_replica_progress_and_errors() {
         ),
         0
     );
-    assert!(
-        !metrics.contains("replica_id=\"ghost\""),
-        "metrics must be bounded to the registered-replica set:\n{metrics}"
-    );
-
+    assert!(!metrics.contains("replica_id=\"ghost\""));
     handle.abort();
 }

@@ -84,9 +84,7 @@ fn parse(sql: &str) -> Option<(String, u64, Vec<String>)> {
 }
 
 fn strz(out: &mut Vec<u8>, text: &str) -> Result<(), PgWireError> {
-    if text.contains('\0') {
-        return Err(invalid("NUL in published identifier"));
-    }
+    crate::bail_if!(text.contains('\0'), invalid("NUL in published identifier"));
     out.extend(text.as_bytes());
     out.push(0);
     Ok(())
@@ -307,16 +305,15 @@ pub(in crate::wire::postgres) async fn start<S: AsyncRead + AsyncWrite + Unpin>(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            if !may_stream(runtime, auth) {
-                return Err(invalid("replication permission revoked"));
-            }
+            crate::bail_if!(
+                !may_stream(runtime, auth),
+                invalid("replication permission revoked")
+            );
             let records = super::super::server::run_runtime_blocking(|| {
                 spool.read_since_bounded(pos, 32, 4 * 1024 * 1024)
             })?;
             for (lsn, payload) in records {
-                if lsn != pos + 1 {
-                    return Err(invalid("gap in retained logical WAL"));
-                }
+                crate::bail_if!(lsn != pos + 1, invalid("gap in retained logical WAL"));
                 let messages = super::super::server::run_runtime_blocking(|| {
                     transaction(runtime, lsn, &payload, &pubs)
                 })?;
@@ -346,9 +343,10 @@ pub(in crate::wire::postgres) async fn start<S: AsyncRead + AsyncWrite + Unpin>(
                 FrontendMessage::CopyData(payload) if payload.len() == 34 && payload[0] == b'r' => {
                     let flush =
                         u64::from_be_bytes(payload[9..17].try_into().unwrap()).saturating_sub(1);
-                    if flush > delivered.load(Ordering::Acquire) {
-                        return Err(invalid("acknowledgement exceeds delivered WAL"));
-                    }
+                    crate::bail_if!(
+                        flush > delivered.load(Ordering::Acquire),
+                        invalid("acknowledgement exceeds delivered WAL")
+                    );
                     if flush > ack {
                         super::super::server::run_runtime_blocking(|| slot.acknowledge(flush))?;
                         ack = flush;

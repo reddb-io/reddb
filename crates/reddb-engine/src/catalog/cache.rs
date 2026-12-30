@@ -42,11 +42,9 @@ impl CollectionContractCache {
     pub fn singleflight_coalesced_total(&self) -> u64 {
         self.singleflight_coalesced.load(Ordering::Relaxed)
     }
-
     pub fn get_or_load(&self, load: impl FnMut() -> Vec<CollectionContract>) -> Arc<ContractMap> {
         self.get_or_load_or_bypass(false, load)
     }
-
     pub fn get_or_load_or_bypass(
         &self,
         bypass_if_contended: bool,
@@ -55,7 +53,6 @@ impl CollectionContractCache {
         if let Some(contracts) = self.state.read().contracts.as_ref() {
             return Arc::clone(contracts);
         }
-
         let _build_guard = if bypass_if_contended {
             self.load_lock.try_lock()
         } else {
@@ -67,7 +64,6 @@ impl CollectionContractCache {
                 return Arc::clone(contracts);
             }
         }
-
         loop {
             let generation = {
                 let state = self.state.read();
@@ -94,7 +90,6 @@ impl CollectionContractCache {
             return contracts;
         }
     }
-
     pub fn has_foreign_keys(
         &self,
         table: Option<&str>,
@@ -102,7 +97,6 @@ impl CollectionContractCache {
     ) -> bool {
         self.has_foreign_keys_or_bypass(table, false, load)
     }
-
     pub fn has_foreign_keys_or_bypass(
         &self,
         table: Option<&str>,
@@ -142,7 +136,6 @@ impl CollectionContractCache {
             return result;
         }
     }
-
     pub fn has_graph_rules_or_bypass(
         &self,
         bypass_if_contended: bool,
@@ -164,26 +157,22 @@ impl CollectionContractCache {
             return any;
         }
     }
-
     pub fn invalidate(&self) {
         let mut state = self.state.write();
         state.advance_generation();
         state.contracts = None;
     }
-
     pub fn replace(&self, contracts: ContractMap) {
         let mut state = self.state.write();
         state.advance_generation();
         state.contracts = Some(Arc::new(contracts));
     }
-
     pub fn insert(&self, contract: CollectionContract) {
         let mut state = self.state.write();
         state.advance_generation();
         let contracts = state.contracts.get_or_insert_with(Arc::default);
         Arc::make_mut(contracts).insert(contract.name.clone(), Arc::new(contract));
     }
-
     pub fn remove(&self, name: &str) -> Option<CollectionContract> {
         let mut state = self.state.write();
         state.advance_generation();

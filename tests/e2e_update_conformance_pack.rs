@@ -26,8 +26,8 @@ fn err_string(rt: &RedDBRuntime, sql: &str) -> String {
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
         Some(Value::Integer(value)) => *value,
-        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect("u64 should fit i64"),
-        other => panic!("expected {field} integer field, got {other:?} in {record:?}"),
+        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -35,14 +35,14 @@ fn uint_field(record: &UnifiedRecord, field: &str) -> u64 {
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected {field} unsigned integer field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn text_field(record: &UnifiedRecord, field: &str) -> String {
     match record.get(field) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -74,7 +74,6 @@ fn explicit_targets_are_authorized_as_ordinary_updates() {
             {"effect":"allow","actions":["select","update"],"resources":["table:auth_graph"]}
         ]"#,
     );
-
     exec(&rt, "CREATE TABLE auth_rows (id INT, score INT)");
     exec(&rt, "INSERT INTO auth_rows (id, score) VALUES (1, 10)");
     exec(&rt, "CREATE DOCUMENT auth_docs");
@@ -104,7 +103,6 @@ fn explicit_targets_are_authorized_as_ordinary_updates() {
              VALUES ('knows', {alice_rid}, {bob_rid}, 1.0)"
         ),
     );
-
     as_user("alice", Role::Write, || {
         assert_eq!(
             exec(&rt, "UPDATE auth_rows SET score += 1 WHERE id = 1").affected_rows,
@@ -135,11 +133,10 @@ fn explicit_targets_are_authorized_as_ordinary_updates() {
             1
         );
     });
-
     let denied = as_user("alice", Role::Write, || {
         err_string(&rt, "UPDATE auth_denied SET score = 1 WHERE id = 1")
     });
-    assert!(denied.contains("table:auth_denied"), "{denied}");
+    assert!(denied.contains("table:auth_denied"));
 }
 
 #[test]
@@ -160,7 +157,7 @@ fn update_checks_every_resulting_row_before_applying_a_batch() {
     set_current_tenant("acme".into());
     for suffix in ["", " RETURNING id"] {
         let error = err_string(&rt, &format!("UPDATE scores SET score += 1{suffix}"));
-        assert!(error.contains("row-level security"), "{error}");
+        assert!(error.contains("row-level security"));
         let rows = exec(&rt, "SELECT score FROM scores ORDER BY id")
             .result
             .records;
@@ -190,7 +187,6 @@ fn update_returning_obeys_rls_and_column_policy() {
         "CREATE POLICY tenant_update ON tenant_accounts FOR UPDATE USING (tenant_id = CURRENT_TENANT())",
     );
     exec(&rt, "ALTER TABLE tenant_accounts ENABLE ROW LEVEL SECURITY");
-
     let returned = {
         set_current_tenant("acme".to_string());
         let result = exec(
@@ -205,7 +201,6 @@ fn update_returning_obeys_rls_and_column_policy() {
     assert_eq!(int_field(row, "id"), 1);
     assert_eq!(text_field(row, "tenant_id"), "acme");
     assert_eq!(int_field(row, "score"), 11);
-
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user("alice", "p", Role::Write).unwrap();
     rt.set_auth_store(Arc::clone(&auth));
@@ -225,17 +220,13 @@ fn update_returning_obeys_rls_and_column_policy() {
         &rt,
         "INSERT INTO masked_accounts (id, status, secret) VALUES (1, 'old', 's1')",
     );
-
     let denied = as_user("alice", Role::Write, || {
         err_string(
             &rt,
             "UPDATE masked_accounts SET status = 'active' WHERE id = 1 RETURNING secret",
         )
     });
-    assert!(
-        denied.contains("column `secret` of `masked_accounts`"),
-        "{denied}"
-    );
+    assert!(denied.contains("column `secret` of `masked_accounts`"));
     let unchanged = exec(&rt, "SELECT status FROM masked_accounts WHERE id = 1");
     assert_eq!(text_field(only_record(&unchanged), "status"), "old");
 }
@@ -253,11 +244,10 @@ fn insert_on_conflict_do_select_obeys_rls_and_column_policy() {
         "CREATE POLICY tenant_visibility ON accounts USING (tenant_id = CURRENT_TENANT())",
     );
     exec(&rt, "ALTER TABLE accounts ENABLE ROW LEVEL SECURITY");
-
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     auth.create_user_in_tenant(Some("acme"), "alice", "p", Role::Write)
-        .expect("create alice");
+        .expect("");
     attach_alice_policy(
         &auth,
         "accounts-insert-and-select",
@@ -273,9 +263,8 @@ fn insert_on_conflict_do_select_obeys_rls_and_column_policy() {
         )),
         "accounts-insert-and-select",
     )
-    .expect("attach tenant policy");
+    .expect("");
     rt.set_auth_store(auth);
-
     set_current_tenant("acme".to_string());
     let alice = reddb::auth::UserId::from_parts(Some("acme"), "alice");
     let results = as_login(alice, Role::Write, || {
@@ -301,12 +290,9 @@ fn insert_on_conflict_do_select_obeys_rls_and_column_policy() {
         let error = denied
             .expect_err("secret column cannot be selected")
             .to_string();
-        assert!(error.contains("column `secret` of `accounts`"), "{error}");
+        assert!(error.contains("column `secret` of `accounts`"));
     }
-    assert_eq!(
-        int_field(only_record(&visible.expect("can read own account")), "id"),
-        2
-    );
+    assert_eq!(int_field(only_record(&visible.expect("")), "id"), 2);
     assert!(exec(&rt, "SELECT id FROM accounts WHERE id = 3")
         .result
         .records
@@ -342,7 +328,6 @@ fn claim_candidate_selection_requires_read_visibility() {
         &rt,
         "ALTER TABLE claim_read_tasks ENABLE ROW LEVEL SECURITY",
     );
-
     let claimed = {
         set_current_tenant("acme".to_string());
         let result = exec(
@@ -353,7 +338,6 @@ fn claim_candidate_selection_requires_read_visibility() {
         clear_current_tenant();
         result
     };
-
     assert_eq!(claimed.affected_rows, 1);
     let row = only_record(&claimed);
     assert_eq!(int_field(row, "id"), 2);
@@ -393,7 +377,6 @@ fn claim_exact_miss_counts_only_read_visible_candidates() {
         &rt,
         "ALTER TABLE claim_exact_read_tasks ENABLE ROW LEVEL SECURITY",
     );
-
     let claimed = {
         set_current_tenant("acme".to_string());
         let result = exec(
@@ -404,7 +387,6 @@ fn claim_exact_miss_counts_only_read_visible_candidates() {
         clear_current_tenant();
         result
     };
-
     assert_eq!(claimed.affected_rows, 0);
     assert!(claimed.result.records.is_empty());
     set_current_tenant("acme".to_string());
@@ -452,7 +434,6 @@ fn claim_state_transition_requires_update_policy() {
         &rt,
         "ALTER TABLE claim_update_tasks ENABLE ROW LEVEL SECURITY",
     );
-
     let claimed = {
         set_current_tenant("acme".to_string());
         let result = exec(
@@ -463,7 +444,6 @@ fn claim_state_transition_requires_update_policy() {
         clear_current_tenant();
         result
     };
-
     assert_eq!(claimed.affected_rows, 1);
     let row = only_record(&claimed);
     assert_eq!(int_field(row, "id"), 2);
@@ -491,26 +471,23 @@ fn explicit_document_update_emits_event_and_cdc_identity() {
     assert_eq!(insert["kind"].as_str(), Some("document"));
     assert_eq!(insert["after"]["score"].as_i64(), Some(10));
     let start_lsn = rt.cdc_current_lsn();
-
     exec(
         &rt,
         "UPDATE conformance_docs SET score += 5 WHERE name = 'doc'",
     );
-
     let payload = read_event_payload(&rt, "conformance_doc_events");
     assert_eq!(payload["op"].as_str(), Some("update"));
     assert_eq!(payload["collection"].as_str(), Some("conformance_docs"));
     assert_eq!(payload["rid"].as_u64(), Some(rid));
     assert_eq!(payload["kind"].as_str(), Some("document"));
     assert_eq!(payload["after"]["score"].as_i64(), Some(15));
-
     let events = rt.cdc_poll(start_lsn, 10);
     let update = events
         .iter()
         .find(|event| {
             event.collection == "conformance_docs" && event.operation == ChangeOperation::Update
         })
-        .expect("document update CDC event");
+        .expect("");
     assert_eq!(update.rid(), rid);
     assert_eq!(update.collection, "conformance_docs");
     assert_eq!(update.kind(), "document");
@@ -518,10 +495,8 @@ fn explicit_document_update_emits_event_and_cdc_identity() {
 
 fn json_field(record: &UnifiedRecord, field: &str) -> serde_json::Value {
     match record.get(field) {
-        Some(Value::Json(bytes)) => {
-            serde_json::from_slice(bytes).expect("body field should be valid JSON")
-        }
-        other => panic!("expected {field} json field, got {other:?} in {record:?}"),
+        Some(Value::Json(bytes)) => serde_json::from_slice(bytes).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -533,7 +508,6 @@ fn document_update_keeps_body_json_in_sync_with_promoted_column() {
         &rt,
         r#"INSERT INTO body_sync_docs DOCUMENT VALUES ({"name":"doc","score":10,"keep":"me"})"#,
     );
-
     exec(
         &rt,
         "UPDATE body_sync_docs SET score = 42 WHERE name = 'doc'",
@@ -542,17 +516,9 @@ fn document_update_keeps_body_json_in_sync_with_promoted_column() {
     assert_eq!(int_field(only_record(&promoted), "score"), 42);
     let with_body = exec(&rt, "SELECT body FROM body_sync_docs WHERE name = 'doc'");
     let body = json_field(only_record(&with_body), "body");
-    assert_eq!(
-        body["score"].as_i64(),
-        Some(42),
-        "body JSON should reflect the updated promoted column, got {body:?}"
-    );
+    assert_eq!(body["score"].as_i64(), Some(42));
     assert_eq!(body["name"].as_str(), Some("doc"));
-    assert_eq!(
-        body["keep"].as_str(),
-        Some("me"),
-        "untargeted document fields must survive the UPDATE, got {body:?}"
-    );
+    assert_eq!(body["keep"].as_str(), Some("me"));
 }
 
 #[test]
@@ -564,13 +530,11 @@ fn document_path_update_keeps_nested_sibling_fields() {
         r#"INSERT INTO body_path_docs DOCUMENT
            VALUES ({"name":"doc","profile":{"address":{"city":"Porto","zip":"4000"},"active":true},"keep":"me"})"#,
     );
-
     let updated = exec(
         &rt,
         "UPDATE body_path_docs SET profile.address.city = 'Lisbon' WHERE name = 'doc'",
     );
     assert_eq!(updated.affected_rows, 1);
-
     let with_body = exec(&rt, "SELECT body FROM body_path_docs WHERE name = 'doc'");
     let body = json_field(only_record(&with_body), "body");
     assert_eq!(body["profile"]["address"]["city"].as_str(), Some("Lisbon"));
@@ -587,13 +551,11 @@ fn document_nested_set_creates_intermediate_objects() {
         &rt,
         r#"INSERT INTO body_intermediate_docs DOCUMENT VALUES ({"name":"doc","keep":"me"})"#,
     );
-
     let updated = exec(
         &rt,
         "UPDATE body_intermediate_docs SET settings.notifications.email = 'on' WHERE name = 'doc'",
     );
     assert_eq!(updated.affected_rows, 1);
-
     let with_body = exec(
         &rt,
         "SELECT body FROM body_intermediate_docs WHERE name = 'doc'",
@@ -601,10 +563,9 @@ fn document_nested_set_creates_intermediate_objects() {
     let body = json_field(only_record(&with_body), "body");
     assert_eq!(
         body["settings"]["notifications"]["email"].as_str(),
-        Some("on"),
-        "intermediate objects must be created by the nested SET, got {body:?}"
+        Some("on")
     );
-    assert_eq!(body["keep"].as_str(), Some("me"), "siblings must survive");
+    assert_eq!(body["keep"].as_str(), Some("me"));
     let promoted = exec(
         &rt,
         "SELECT settings FROM body_intermediate_docs WHERE name = 'doc'",
@@ -621,7 +582,6 @@ fn document_nested_set_rejects_reserved_top_level() {
         &rt,
         r#"INSERT INTO body_reserved_docs DOCUMENT VALUES ({"name":"doc","keep":"me"})"#,
     );
-
     exec(
         &rt,
         "UPDATE body_reserved_docs SET kind = 'custom' WHERE name = 'doc'",
@@ -630,10 +590,7 @@ fn document_nested_set_rejects_reserved_top_level() {
         &rt,
         "UPDATE body_reserved_docs SET rkind = 'nope' WHERE name = 'doc'",
     );
-    assert!(
-        error.contains("reserved") && error.contains("rkind"),
-        "reserved top-level SET must be rejected with the ADR 0066 error, got: {error}"
-    );
+    assert!(error.contains("reserved") && error.contains("rkind"));
     let with_body = exec(
         &rt,
         "SELECT body FROM body_reserved_docs WHERE name = 'doc'",
@@ -641,10 +598,7 @@ fn document_nested_set_rejects_reserved_top_level() {
     let body = json_field(only_record(&with_body), "body");
     assert_eq!(body["keep"].as_str(), Some("me"));
     assert_eq!(body["kind"].as_str(), Some("custom"));
-    assert!(
-        body.get("rkind").is_none(),
-        "reserved field must not have been written, got {body:?}"
-    );
+    assert!(body.get("rkind").is_none());
 }
 
 #[test]
@@ -655,23 +609,14 @@ fn document_nested_set_through_scalar_rejected() {
         &rt,
         r#"INSERT INTO body_scalar_docs DOCUMENT VALUES ({"name":"doc","count":5})"#,
     );
-
     let error = err_string(
         &rt,
         "UPDATE body_scalar_docs SET count.total = 9 WHERE name = 'doc'",
     );
-    assert!(
-        error.contains("not an object"),
-        "path-through-scalar must fail with a clear error, got: {error}"
-    );
-
+    assert!(error.contains("not an object"));
     let with_body = exec(&rt, "SELECT body FROM body_scalar_docs WHERE name = 'doc'");
     let body = json_field(only_record(&with_body), "body");
-    assert_eq!(
-        body["count"].as_i64(),
-        Some(5),
-        "the scalar must be untouched by the rejected SET, got {body:?}"
-    );
+    assert_eq!(body["count"].as_i64(), Some(5));
 }
 
 #[test]
@@ -682,23 +627,14 @@ fn document_nested_set_array_positional_rejected() {
         &rt,
         r#"INSERT INTO body_array_docs DOCUMENT VALUES ({"name":"doc","tags":["alpha","beta"]})"#,
     );
-
     let error = err_string(
         &rt,
         "UPDATE body_array_docs SET tags.0 = 'gamma' WHERE name = 'doc'",
     );
-    assert!(
-        !error.is_empty(),
-        "array-positional SET must be rejected, got: {error}"
-    );
-
+    assert!(!error.is_empty());
     let with_body = exec(&rt, "SELECT body FROM body_array_docs WHERE name = 'doc'");
     let body = json_field(only_record(&with_body), "body");
-    assert_eq!(
-        body["tags"],
-        serde_json::json!(["alpha", "beta"]),
-        "the array must be untouched by the rejected SET, got {body:?}"
-    );
+    assert_eq!(body["tags"], serde_json::json!(["alpha", "beta"]));
 }
 
 #[test]
@@ -709,25 +645,17 @@ fn document_nested_set_through_array_rejected() {
         &rt,
         r#"INSERT INTO body_thru_array_docs DOCUMENT VALUES ({"name":"doc","tags":["alpha"]})"#,
     );
-
     let error = err_string(
         &rt,
         "UPDATE body_thru_array_docs SET tags.label = 'x' WHERE name = 'doc'",
     );
-    assert!(
-        error.contains("not an object"),
-        "path-through-array must fail with a clear error, got: {error}"
-    );
+    assert!(error.contains("not an object"));
     let with_body = exec(
         &rt,
         "SELECT body FROM body_thru_array_docs WHERE name = 'doc'",
     );
     let body = json_field(only_record(&with_body), "body");
-    assert_eq!(
-        body["tags"],
-        serde_json::json!(["alpha"]),
-        "the array must be untouched by the rejected SET, got {body:?}"
-    );
+    assert_eq!(body["tags"], serde_json::json!(["alpha"]));
 }
 
 #[test]
@@ -739,22 +667,13 @@ fn document_nested_set_returning_reflects_merge() {
         r#"INSERT INTO body_returning_docs DOCUMENT
            VALUES ({"name":"doc","user":{"address":{"city":"Porto"},"active":true}})"#,
     );
-
     let returned = exec(
         &rt,
         "UPDATE body_returning_docs SET user.address.city = 'SP' WHERE name = 'doc' RETURNING body",
     );
     let body = json_field(only_record(&returned), "body");
-    assert_eq!(
-        body["user"]["address"]["city"].as_str(),
-        Some("SP"),
-        "RETURNING must reflect the post-merge body, got {body:?}"
-    );
-    assert_eq!(
-        body["user"]["active"].as_bool(),
-        Some(true),
-        "RETURNING must preserve siblings, got {body:?}"
-    );
+    assert_eq!(body["user"]["address"]["city"].as_str(), Some("SP"));
+    assert_eq!(body["user"]["active"].as_bool(), Some(true));
 }
 
 #[test]
@@ -765,28 +684,21 @@ fn document_compound_update_keeps_body_json_in_sync() {
         &rt,
         r#"INSERT INTO body_compound_docs DOCUMENT VALUES ({"name":"doc","score":10})"#,
     );
-
     exec(
         &rt,
         "UPDATE body_compound_docs SET score += 5 WHERE name = 'doc'",
     );
-
     let promoted = exec(
         &rt,
         "SELECT score FROM body_compound_docs WHERE name = 'doc'",
     );
     assert_eq!(int_field(only_record(&promoted), "score"), 15);
-
     let with_body = exec(
         &rt,
         "SELECT body FROM body_compound_docs WHERE name = 'doc'",
     );
     let body = json_field(only_record(&with_body), "body");
-    assert_eq!(
-        body["score"].as_i64(),
-        Some(15),
-        "body JSON should reflect the compound-updated column, got {body:?}"
-    );
+    assert_eq!(body["score"].as_i64(), Some(15));
     assert_eq!(body["name"].as_str(), Some("doc"));
 }
 
@@ -802,7 +714,6 @@ fn explicit_updates_recheck_changed_indexed_fields() {
     exec(&rt, "UPDATE indexed_rows SET score = 15 WHERE id = 1");
     let row = exec(&rt, "SELECT id, score FROM indexed_rows WHERE score = 15");
     assert_eq!(int_field(only_record(&row), "id"), 1);
-
     exec(&rt, "CREATE DOCUMENT indexed_docs");
     exec(
         &rt,
@@ -821,8 +732,7 @@ fn explicit_updates_recheck_changed_indexed_fields() {
 fn explicit_multimodel_compound_updates_survive_reopen_as_post_images() {
     let path = support::temp_db_file("update-conformance-recovery");
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-            .expect("persistent runtime");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         exec(&rt, "CREATE DOCUMENT recovery_docs");
         exec(
             &rt,
@@ -837,7 +747,6 @@ fn explicit_multimodel_compound_updates_survive_reopen_as_post_images() {
             &rt,
             "INSERT INTO recovery_graph NODE (label, node_type, score) VALUES ('node', 'item', 10)",
         );
-
         exec(
             &rt,
             "UPDATE recovery_docs SET score += 5 WHERE name = 'doc'",
@@ -851,9 +760,7 @@ fn explicit_multimodel_compound_updates_survive_reopen_as_post_images() {
             "UPDATE recovery_graph NODES SET score += 2 WHERE label = 'node'",
         );
     }
-
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-        .expect("reopened persistent runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let doc = exec(&rt, "SELECT score FROM recovery_docs WHERE name = 'doc'");
     assert_eq!(int_field(only_record(&doc), "score"), 15);
     let kv = exec(&rt, "SELECT value FROM recovery_kv WHERE key = 'counter'");

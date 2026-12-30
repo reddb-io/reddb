@@ -12,10 +12,9 @@ struct CapturedLog(Arc<Mutex<Vec<u8>>>);
 
 impl Write for CapturedLog {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().expect("log buffer").extend_from_slice(buf);
+        self.0.lock().expect("").extend_from_slice(buf);
         Ok(buf.len())
     }
-
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -28,8 +27,7 @@ fn capture_global_logs() -> Arc<Mutex<Vec<u8>>> {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("this test binary installs the only global subscriber");
+    tracing::subscriber::set_global_default(subscriber).expect("");
     buffer
 }
 
@@ -80,29 +78,24 @@ fn http_only_config(data_path: PathBuf) -> ServerCommandConfig {
 fn http_shape_boot_path_logs_listener_online() {
     let logs = capture_global_logs();
     let dir = std::env::temp_dir().join(format!("reddb-boot-path-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp data dir");
+    std::fs::create_dir_all(&dir).expect("");
     let config = http_only_config(dir.join("data.rdb"));
     let node = thread::spawn(move || bootstrap_server(config).and_then(|node| node.run()));
-
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut online = false;
     while Instant::now() < deadline {
-        let captured = String::from_utf8_lossy(&logs.lock().expect("log buffer")).to_string();
+        let captured = String::from_utf8_lossy(&logs.lock().expect("")).to_string();
         if captured.contains("listener online") && captured.contains("transport=\"http\"") {
             online = true;
             break;
         }
         if node.is_finished() {
-            let outcome = node.join().expect("server thread");
-            panic!("the HTTP boot path exited before logging readiness: {outcome:?}\n{captured}");
+            let outcome = node.join().expect("");
+            panic!("{outcome:?} {captured}");
         }
         thread::sleep(Duration::from_millis(50));
     }
-
-    let captured = String::from_utf8_lossy(&logs.lock().expect("log buffer")).to_string();
-    assert!(
-        online,
-        "the HTTP shape's boot path must log its readiness line.\ncaptured:\n{captured}"
-    );
+    let captured = String::from_utf8_lossy(&logs.lock().expect("")).to_string();
+    assert!(online);
     let _ = std::fs::remove_dir_all(&dir);
 }

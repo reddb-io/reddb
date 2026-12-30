@@ -701,7 +701,6 @@ impl AskQuery {
             .fold(0_u64, |n, b| n * 10 + u64::from(b - b'0'));
         dollars.checked_add(digits * 10_u64.pow(6 - fraction.len() as u32))
     }
-
     pub fn effort_steps(level: &str) -> Option<usize> {
         [
             ("low", 1),
@@ -727,11 +726,9 @@ impl QueryExpr {
     pub fn table(name: &str) -> TableQueryBuilder {
         TableQueryBuilder::new(name)
     }
-
     pub fn graph() -> GraphQueryBuilder {
         GraphQueryBuilder::new()
     }
-
     pub fn path(from: NodeSelector, to: NodeSelector) -> PathQueryBuilder {
         PathQueryBuilder::new(from, to)
     }
@@ -832,8 +829,6 @@ pub struct ExpandOptions {
 }
 
 impl ExpandOptions {
-    /// Returns true when graph or cross-reference row expansion is requested.
-    /// An optimizer-attached `index_hint` alone does not expand rows.
     #[inline]
     pub fn has_expansion(&self) -> bool {
         self.graph || self.cross_refs
@@ -847,14 +842,12 @@ impl TableQuery {
             .as_ref()
             .is_some_and(ExpandOptions::has_expansion)
     }
-
     pub fn new(table: &str) -> Self {
         Self {
             table: table.to_string(),
             ..Default::default()
         }
     }
-
     pub fn from_subquery(subquery: QueryExpr, alias: Option<String>) -> Self {
         let sentinel = match &alias {
             Some(a) => format!("__subq_{a}"),
@@ -897,7 +890,6 @@ impl GraphQuery {
             limit: None,
         }
     }
-
     pub fn alias(mut self, alias: &str) -> Self {
         self.alias = Some(alias.to_string());
         self
@@ -914,12 +906,10 @@ impl GraphPattern {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn node(mut self, pattern: NodePattern) -> Self {
         self.nodes.push(pattern);
         self
     }
-
     pub fn edge(mut self, pattern: EdgePattern) -> Self {
         self.edges.push(pattern);
         self
@@ -941,12 +931,10 @@ impl NodePattern {
             properties: Vec::new(),
         }
     }
-
     pub fn of_label(mut self, label: impl Into<String>) -> Self {
         self.node_label = Some(label.into());
         self
     }
-
     pub fn with_property(mut self, name: &str, op: CompareOp, value: Value) -> Self {
         self.properties.push(PropertyFilter {
             name: name.to_string(),
@@ -980,23 +968,19 @@ impl EdgePattern {
             max_hops: 1,
         }
     }
-
     pub fn of_label(mut self, label: impl Into<String>) -> Self {
         self.edge_label = Some(label.into());
         self
     }
-
     pub fn direction(mut self, dir: EdgeDirection) -> Self {
         self.direction = dir;
         self
     }
-
     pub fn hops(mut self, min: u32, max: u32) -> Self {
         self.min_hops = min;
         self.max_hops = max;
         self
     }
-
     pub fn alias(mut self, alias: &str) -> Self {
         self.alias = Some(alias.to_string());
         self
@@ -1058,7 +1042,6 @@ impl JoinQuery {
             return_: Vec::new(),
         }
     }
-
     pub fn join_type(mut self, jt: JoinType) -> Self {
         self.join_type = jt;
         self
@@ -1104,20 +1087,17 @@ impl FieldRef {
             column: column.to_string(),
         }
     }
-
     pub fn node_prop(alias: &str, property: &str) -> Self {
         Self::NodeProperty {
             alias: alias.to_string(),
             property: property.to_string(),
         }
     }
-
     pub fn node_id(alias: &str) -> Self {
         Self::NodeId {
             alias: alias.to_string(),
         }
     }
-
     pub fn edge_prop(alias: &str, property: &str) -> Self {
         Self::EdgeProperty {
             alias: alias.to_string(),
@@ -1149,12 +1129,10 @@ impl PathQuery {
             return_: Vec::new(),
         }
     }
-
     pub fn alias(mut self, alias: &str) -> Self {
         self.alias = Some(alias.to_string());
         self
     }
-
     pub fn via_label(mut self, label: impl Into<String>) -> Self {
         self.via.push(label.into());
         self
@@ -1178,14 +1156,12 @@ impl NodeSelector {
     pub fn by_id(id: &str) -> Self {
         Self::ById(id.to_string())
     }
-
     pub fn by_label(label: impl Into<String>) -> Self {
         Self::ByType {
             node_label: label.into(),
             filter: None,
         }
     }
-
     pub fn by_row(table: &str, row_id: u64) -> Self {
         Self::ByRow {
             table: table.to_string(),
@@ -1226,27 +1202,22 @@ impl VectorQuery {
             ..Default::default()
         }
     }
-
     pub fn limit(mut self, k: usize) -> Self {
         self.k = k;
         self
     }
-
     pub fn with_filter(mut self, filter: MetadataFilter) -> Self {
         self.filter = Some(filter);
         self
     }
-
     pub fn with_vectors(mut self) -> Self {
         self.include_vectors = true;
         self
     }
-
     pub fn min_similarity(mut self, threshold: f32) -> Self {
         self.threshold = Some(threshold);
         self
     }
-
     pub fn alias(mut self, alias: &str) -> Self {
         self.alias = Some(alias.to_string());
         self
@@ -1271,11 +1242,9 @@ impl VectorSource {
     pub fn literal(values: Vec<f32>) -> Self {
         Self::Literal(values)
     }
-
     pub fn text(s: &str) -> Self {
         Self::Text(s.to_string())
     }
-
     pub fn reference(collection: &str, vector_id: u64) -> Self {
         Self::Reference {
             collection: collection.to_string(),
@@ -1303,17 +1272,14 @@ impl HybridQuery {
             limit: None,
         }
     }
-
     pub fn with_fusion(mut self, fusion: FusionStrategy) -> Self {
         self.fusion = fusion;
         self
     }
-
     pub fn limit(mut self, limit: usize) -> Self {
         self.limit = Some(limit);
         self
     }
-
     pub fn alias(mut self, alias: &str) -> Self {
         self.alias = Some(alias.to_string());
         self
@@ -1771,11 +1737,9 @@ impl Projection {
     pub fn from_field(field: FieldRef) -> Self {
         Projection::Field(field, None)
     }
-
     pub fn column(name: &str) -> Self {
         Projection::Column(name.to_string())
     }
-
     pub fn with_alias(column: &str, alias: &str) -> Self {
         Projection::Alias(column.to_string(), alias.to_string())
     }
@@ -1835,11 +1799,9 @@ impl Filter {
     pub fn compare(field: FieldRef, op: CompareOp, value: Value) -> Self {
         Self::Compare { field, op, value }
     }
-
     pub fn and(self, other: Filter) -> Self {
         Self::And(Box::new(self), Box::new(other))
     }
-
     pub fn or(self, other: Filter) -> Self {
         Self::Or(Box::new(self), Box::new(other))
     }
@@ -1847,7 +1809,6 @@ impl Filter {
     pub fn not(self) -> Self {
         Self::Not(Box::new(self))
     }
-
     pub fn optimize(self) -> Self {
         crate::filter_optimizer::optimize(self)
     }
@@ -1893,7 +1854,6 @@ impl OrderByClause {
             nulls_first: false,
         }
     }
-
     pub fn desc(field: FieldRef) -> Self {
         Self {
             field,
@@ -1902,7 +1862,6 @@ impl OrderByClause {
             nulls_first: true,
         }
     }
-
     pub fn with_expr(mut self, expr: super::Expr) -> Self {
         self.expr = Some(expr);
         self
@@ -2134,7 +2093,6 @@ impl QueueLeaseDurability {
             Self::Volatile => "volatile",
         }
     }
-
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.eq_ignore_ascii_case("durable") {
             Some(Self::Durable)
@@ -2593,7 +2551,6 @@ impl ConfigValueType {
             Self::Array => "array",
         }
     }
-
     pub fn parse(input: &str) -> Option<Self> {
         match input.to_ascii_lowercase().as_str() {
             "bool" | "boolean" => Some(Self::Bool),
@@ -2662,11 +2619,9 @@ pub enum ConfigCommand {
 mod tests {
     use super::*;
     use crate::ast::{Expr, Span};
-
     fn table_expr(name: &str) -> QueryExpr {
         QueryExpr::Table(TableQuery::new(name))
     }
-
     #[test]
     fn policy_target_kind_identifiers_cover_all_variants() {
         assert_eq!(PolicyTargetKind::Table.as_ident(), "table");
@@ -2677,7 +2632,6 @@ mod tests {
         assert_eq!(PolicyTargetKind::Points.as_ident(), "points");
         assert_eq!(PolicyTargetKind::Documents.as_ident(), "documents");
     }
-
     #[test]
     fn index_method_display_names_are_sql_keywords() {
         assert_eq!(IndexMethod::BTree.to_string(), "BTREE");
@@ -2686,7 +2640,6 @@ mod tests {
         assert_eq!(IndexMethod::Spatial.to_string(), "SPATIAL");
         assert_eq!(IndexMethod::H3 { resolution: 9 }.to_string(), "H3");
     }
-
     #[test]
     fn table_query_defaults_and_subquery_source() {
         let query = TableQuery::new("hosts");
@@ -2695,18 +2648,15 @@ mod tests {
         assert!(query.alias.is_none());
         assert!(query.select_items.is_empty());
         assert!(!query.distinct);
-
         let subquery = table_expr("inner");
         let wrapped = TableQuery::from_subquery(subquery, Some("h".to_string()));
         assert_eq!(wrapped.table, "__subq_h");
         assert_eq!(wrapped.alias.as_deref(), Some("h"));
         assert!(matches!(wrapped.source, Some(TableSource::Subquery(_))));
-
         let anonymous = TableQuery::from_subquery(table_expr("inner"), None);
         assert_eq!(anonymous.table, "__subq_anon");
         assert!(anonymous.alias.is_none());
     }
-
     #[test]
     fn graph_pattern_query_and_components_builders_set_fields() {
         let node = NodePattern::new("h").of_label("Host").with_property(
@@ -2717,7 +2667,6 @@ mod tests {
         assert_eq!(node.alias, "h");
         assert_eq!(node.node_label.as_deref(), Some("Host"));
         assert_eq!(node.properties.len(), 1);
-
         let edge = EdgePattern::new("h", "s")
             .alias("r")
             .of_label("HAS_SERVICE")
@@ -2727,17 +2676,14 @@ mod tests {
         assert_eq!(edge.edge_label.as_deref(), Some("HAS_SERVICE"));
         assert_eq!(edge.direction, EdgeDirection::Incoming);
         assert_eq!((edge.min_hops, edge.max_hops), (2, 4));
-
         let pattern = GraphPattern::new().node(node).edge(edge);
         assert_eq!(pattern.nodes.len(), 1);
         assert_eq!(pattern.edges.len(), 1);
-
         let graph = GraphQuery::new(pattern).alias("g");
         assert_eq!(graph.alias.as_deref(), Some("g"));
         assert!(graph.filter.is_none());
         assert!(graph.return_.is_empty());
     }
-
     #[test]
     fn join_condition_and_join_query_defaults() {
         let left = FieldRef::column("hosts", "id");
@@ -2745,7 +2691,6 @@ mod tests {
         let condition = JoinCondition::new(left.clone(), right.clone());
         assert_eq!(condition.left_field, left);
         assert_eq!(condition.right_field, right);
-
         let join = JoinQuery::new(
             table_expr("hosts"),
             table_expr("services"),
@@ -2758,7 +2703,6 @@ mod tests {
         assert_eq!(join.on.left_field, condition.left_field);
         assert!(join.return_items.is_empty());
     }
-
     #[test]
     fn field_ref_projection_filter_and_order_builders() {
         let column = FieldRef::column("hosts", "ip");
@@ -2767,7 +2711,6 @@ mod tests {
         assert!(matches!(column, FieldRef::TableColumn { .. }));
         assert!(matches!(node_prop, FieldRef::NodeProperty { .. }));
         assert!(matches!(edge_prop, FieldRef::EdgeProperty { .. }));
-
         assert!(matches!(
             Projection::from_field(column.clone()),
             Projection::Field(_, None)
@@ -2780,31 +2723,26 @@ mod tests {
             Projection::with_alias("ip", "addr"),
             Projection::Alias(ref column, ref alias) if column == "ip" && alias == "addr"
         ));
-
         let eq = Filter::compare(column.clone(), CompareOp::Eq, Value::text("127.0.0.1"));
         let gt = Filter::compare(node_prop, CompareOp::Gt, Value::Integer(7));
         let combined = eq.clone().and(gt.clone()).or(eq.clone().not());
         assert!(matches!(combined, Filter::Or(_, _)));
         assert!(matches!(gt.optimize(), Filter::Compare { .. }));
-
         assert_eq!(CompareOp::Eq.to_string(), "=");
         assert_eq!(CompareOp::Ne.to_string(), "<>");
         assert_eq!(CompareOp::Lt.to_string(), "<");
         assert_eq!(CompareOp::Le.to_string(), "<=");
         assert_eq!(CompareOp::Gt.to_string(), ">");
         assert_eq!(CompareOp::Ge.to_string(), ">=");
-
         let asc = OrderByClause::asc(column.clone());
         assert!(asc.ascending);
         assert!(!asc.nulls_first);
         assert!(asc.expr.is_none());
-
         let desc = OrderByClause::desc(column).with_expr(Expr::lit(Value::Integer(1)));
         assert!(!desc.ascending);
         assert!(desc.nulls_first);
         assert!(desc.expr.is_some());
     }
-
     #[test]
     fn path_and_node_selector_builders_set_expected_defaults() {
         let from = NodeSelector::by_id("a");
@@ -2814,7 +2752,6 @@ mod tests {
         assert_eq!(path.via, vec!["CONNECTS_TO"]);
         assert_eq!(path.max_length, 10);
         assert!(path.filter.is_none());
-
         assert!(matches!(NodeSelector::by_id("n1"), NodeSelector::ById(id) if id == "n1"));
         assert!(matches!(
             NodeSelector::by_label("Host"),
@@ -2825,7 +2762,6 @@ mod tests {
             NodeSelector::ByRow { table, row_id } if table == "hosts" && row_id == 7
         ));
     }
-
     #[test]
     fn vector_and_hybrid_builders_set_options() {
         let literal = VectorSource::literal(vec![0.1, 0.2]);
@@ -2836,7 +2772,6 @@ mod tests {
             VectorSource::Reference { collection, vector_id }
                 if collection == "embeddings" && vector_id == 9
         ));
-
         let vector = VectorQuery::new("embeddings", VectorSource::text("ssh"))
             .limit(3)
             .with_filter(MetadataFilter::eq("source", "nmap"))
@@ -2850,7 +2785,6 @@ mod tests {
         assert!(vector.include_metadata);
         assert_eq!(vector.threshold, Some(0.8));
         assert_eq!(vector.alias.as_deref(), Some("sim"));
-
         let hybrid = HybridQuery::new(table_expr("hosts"), vector)
             .with_fusion(FusionStrategy::RRF { k: 60 })
             .limit(5)
@@ -2860,7 +2794,6 @@ mod tests {
         assert_eq!(hybrid.alias.as_deref(), Some("hy"));
         assert!(matches!(hybrid.fusion, FusionStrategy::RRF { k: 60 }));
     }
-
     #[test]
     fn window_spec_structs_are_constructible() {
         let order = WindowOrderItem {
@@ -2887,15 +2820,12 @@ mod tests {
                 ..
             })
         ));
-
         let default = WindowSpec::default();
         assert!(default.partition_by.is_empty());
         assert!(default.order_by.is_empty());
         assert!(default.frame.is_none());
-
         let _ = Span::synthetic();
     }
-
     #[test]
     fn config_value_type_aliases_and_display_names() {
         for (input, expected, as_str) in [
@@ -2909,7 +2839,7 @@ mod tests {
             ("json_object", ConfigValueType::Object, "object"),
             ("list", ConfigValueType::Array, "array"),
         ] {
-            let parsed = ConfigValueType::parse(input).expect("known type");
+            let parsed = ConfigValueType::parse(input).expect("");
             assert_eq!(parsed, expected);
             assert_eq!(parsed.as_str(), as_str);
         }

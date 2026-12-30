@@ -55,7 +55,6 @@ impl RedDB {
         let operational = self.physical_indexes_from_declarations(metadata.indexes.clone());
         Arc::new(IndexView::new(metadata.indexes, operational))
     }
-
     fn kept_index_view(&self) -> Option<Arc<IndexView>> {
         let _publication = self.store.vault_publication_lock.lock();
         let document = self.internal_metadata_document().ok()??;
@@ -71,7 +70,6 @@ impl RedDB {
         });
         Some(view)
     }
-
     fn lasting_index_view(
         &self,
         document: &str,
@@ -95,7 +93,6 @@ impl RedDB {
             IndexView::new(metadata.indexes, operational)
         })
     }
-
     pub(crate) fn collection_model(&self, name: &str) -> Option<CollectionModel> {
         let manager = self
             .store
@@ -112,58 +109,48 @@ impl RedDB {
 mod tests {
     use super::*;
     use crate::catalog::take_observed_entities_for_test;
-
     fn run(runtime: &crate::RedDBRuntime, statements: &[&str]) {
         for sql in statements {
             runtime.execute_query(sql).expect(sql);
         }
     }
-
     fn assert_as_in_the_catalog(db: &RedDB, step: &str) {
         let view = db.index_view();
         let catalog = db.catalog_model_snapshot();
         assert_eq!(
             format!("{:?}", view.statuses),
-            format!("{:?}", catalog.index_statuses),
-            "statuses after {step}"
+            format!("{:?}", catalog.index_statuses)
         );
         assert_eq!(
             format!("{:?}", view.declared),
-            format!("{:?}", catalog.declared_indexes),
-            "declared after {step}"
+            format!("{:?}", catalog.declared_indexes)
         );
         assert_eq!(
             format!("{:?}", view.operational),
-            format!("{:?}", catalog.operational_indexes),
-            "operational after {step}"
+            format!("{:?}", catalog.operational_indexes)
         );
         let counted = db.catalog_snapshot().stats_by_collection;
         for collection in &catalog.collections {
-            let manager = db.store().get_collection(&collection.name).expect("one");
+            let manager = db.store().get_collection(&collection.name).expect("");
             let mut links = 0;
             manager.for_each_entity(|entity| {
                 links += entity.cross_refs().len();
                 true
             });
-            assert_eq!(counted[&collection.name].cross_refs, links, "after {step}");
+            assert_eq!(counted[&collection.name].cross_refs, links);
             assert_eq!(
                 db.collection_model(&collection.name),
-                Some(collection.declared_model.unwrap_or(collection.model)),
-                "{} after {step}",
-                collection.name
+                Some(collection.declared_model.unwrap_or(collection.model))
             );
         }
         assert_eq!(db.collection_model("absent"), None);
     }
-
     #[test]
     fn the_index_view_follows_every_change_and_a_restart() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.rdb");
-        let open = || {
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path))
-                .expect("open runtime")
-        };
+        let open =
+            || crate::RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).expect("");
         let runtime = open();
         assert_as_in_the_catalog(&runtime.db(), "the start");
         for sql in [
@@ -178,40 +165,31 @@ mod tests {
             run(&runtime, &[sql]);
             assert_as_in_the_catalog(&runtime.db(), sql);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         assert_as_in_the_catalog(&runtime.db(), "a checkpoint");
-
         let view = runtime.db().index_view();
-        assert!(!view.declared.is_empty(), "the fixture declares indexes");
+        assert!(!view.declared.is_empty());
         run(&runtime, &["INSERT INTO one (id, name) VALUES (2, 'b')"]);
-        assert!(
-            Arc::ptr_eq(&view, &runtime.db().index_view()),
-            "a new row must not make the view again"
-        );
-
+        assert!(Arc::ptr_eq(&view, &runtime.db().index_view()));
         let name = view.declared[0].name.clone();
         for enabled in [false, true] {
-            runtime
-                .db()
-                .set_index_enabled(&name, enabled)
-                .expect("switch the index");
+            runtime.db().set_index_enabled(&name, enabled).expect("");
             assert_as_in_the_catalog(&runtime.db(), "switching an index");
-            let status = runtime.db().index_status(&name).expect("status");
+            let status = runtime.db().index_status(&name).expect("");
             assert_eq!(status.enabled, enabled);
         }
         for sql in ["DROP INDEX one_name ON one", "DROP TABLE one"] {
             run(&runtime, &[sql]);
             assert_as_in_the_catalog(&runtime.db(), sql);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         drop(runtime);
         assert_as_in_the_catalog(&open().db(), "a restart");
     }
-
     #[test]
     fn planning_a_statement_reads_no_rows() {
-        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory runtime");
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         run(
             &runtime,
             &[
@@ -237,10 +215,10 @@ mod tests {
         ] {
             take_observed_entities_for_test();
             run(&runtime, &[sql]);
-            assert_eq!(take_observed_entities_for_test(), 0, "{sql}");
+            assert_eq!(take_observed_entities_for_test(), 0);
         }
         take_observed_entities_for_test();
-        runtime.checkpoint().expect("checkpoint");
-        assert_eq!(take_observed_entities_for_test(), 0, "a checkpoint");
+        runtime.checkpoint().expect("");
+        assert_eq!(take_observed_entities_for_test(), 0);
     }
 }

@@ -15,7 +15,7 @@ fn options(path: &Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_memory_budget(64 * 1024 * 1024)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("paged profile")
+        .expect("")
 }
 
 fn execute(runtime: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQueryResult {
@@ -25,7 +25,7 @@ fn execute(runtime: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQ
 }
 
 fn seed(path: &Path) {
-    let runtime = RedDBRuntime::with_options(options(path)).expect("seed runtime");
+    let runtime = RedDBRuntime::with_options(options(path)).expect("");
     for sql in [
         "SET CONFIG runtime.mvcc.autovacuum.enabled = false",
         "CREATE TABLE apocalypse_rows (id INT, org_id TEXT, value INT)",
@@ -43,12 +43,12 @@ fn seed(path: &Path) {
     ] {
         execute(&runtime, sql);
     }
-    runtime.checkpoint().expect("baseline checkpoint");
-    runtime.graceful_shutdown(false).expect("baseline shutdown");
+    runtime.checkpoint().expect("");
+    runtime.graceful_shutdown(false).expect("");
 }
 
 fn child(path: &Path) {
-    let runtime = RedDBRuntime::with_options(options(path)).expect("writer runtime");
+    let runtime = RedDBRuntime::with_options(options(path)).expect("");
     for sql in [
         "UPDATE apocalypse_rows SET org_id = 'org-b', value = 20 WHERE id = 1",
         r#"INSERT INTO apocalypse_docs DOCUMENT VALUES ({"name":"survivor","generation":2})"#,
@@ -73,7 +73,7 @@ fn child(path: &Path) {
         .get("rid")
     {
         Some(Value::UnsignedInteger(value)) => *value,
-        value => panic!("graph rid: {value:?}"),
+        value => panic!("{value:?}"),
     };
     execute(
         &runtime,
@@ -87,20 +87,19 @@ fn child(path: &Path) {
 }
 
 fn wait_for_kill(path: &Path) -> ! {
-    std::fs::write(path.with_extension("ready"), b"all writes acknowledged")
-        .expect("publish child readiness");
+    std::fs::write(path.with_extension("ready"), b"all writes acknowledged").expect("");
     std::thread::sleep(Duration::from_secs(60));
-    panic!("writer was not stopped by its parent");
+    panic!();
 }
 
 fn spawn_child(path: &Path, test: &str) -> Child {
-    Command::new(std::env::current_exe().expect("test executable"))
+    Command::new(std::env::current_exe().expect(""))
         .args(["--exact", test, "--nocapture"])
         .env(CHILD_PATH, path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("writer child")
+        .expect("")
 }
 
 fn kill_after_ack(path: &Path, test: &str) {
@@ -108,36 +107,30 @@ fn kill_after_ack(path: &Path, test: &str) {
     let mut process = spawn_child(path, test);
     let deadline = Instant::now() + Duration::from_secs(30);
     while !ready.exists() {
-        if let Some(status) = process.try_wait().expect("writer status") {
-            let output = process.wait_with_output().expect("writer output");
+        if let Some(status) = process.try_wait().expect("") {
+            let output = process.wait_with_output().expect("");
             panic!(
-                "{test} writer exited before acknowledgment ({status}): {}",
+                "{test} {status} {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
         if Instant::now() >= deadline {
-            process.kill().expect("stop stuck writer");
-            let output = process.wait_with_output().expect("writer output");
-            panic!(
-                "writer did not acknowledge within 30 seconds: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            process.kill().expect("");
+            let output = process.wait_with_output().expect("");
+            panic!("{}", String::from_utf8_lossy(&output.stderr));
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    process.kill().expect("kill acknowledged writer");
-    assert!(
-        !process.wait().expect("reap writer").success(),
-        "writer must die without shutdown"
-    );
+    process.kill().expect("");
+    assert!(!process.wait().expect("").success());
 }
 
 fn only_value(runtime: &RedDBRuntime, sql: &str, field: &str) -> Value {
     let result = execute(runtime, sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     result.result.records[0]
         .get(field)
-        .unwrap_or_else(|| panic!("{sql}: missing {field}"))
+        .unwrap_or_else(|| panic!("{sql} {field}"))
         .clone()
 }
 
@@ -189,8 +182,7 @@ fn verify(runtime: &RedDBRuntime) {
         .result
         .records
         .len(),
-        3,
-        "two nodes and their edge must recover together"
+        3
     );
     assert_eq!(
         only_value(
@@ -232,29 +224,20 @@ fn acknowledged_cross_model_writes_survive_one_process_death() {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         child(Path::new(&path));
     }
-
-    let directory = tempfile::tempdir().expect("isolated cross-model database");
+    let directory = tempfile::tempdir().expect("");
     let path: PathBuf = directory.path().join("cross-model.rdb");
     seed(&path);
     kill_after_ack(&path, TEST);
-
     let snapshot = reddb_file::support_dir_for(&path).join("snapshots/apocalypse_vectors.tv");
-    std::fs::create_dir_all(snapshot.parent().expect("snapshot parent"))
-        .expect("legacy snapshot directory");
-    std::fs::write(&snapshot, b"corrupt legacy vector.turbo snapshot")
-        .expect("corrupt derived snapshot");
-    let corrupt_snapshot = std::fs::read(&snapshot).expect("snapshot evidence");
-
+    std::fs::create_dir_all(snapshot.parent().expect("")).expect("");
+    std::fs::write(&snapshot, b"corrupt legacy vector.turbo snapshot").expect("");
+    let corrupt_snapshot = std::fs::read(&snapshot).expect("");
     for reopen in 0..3 {
         let runtime = RedDBRuntime::with_options(options(&path))
-            .unwrap_or_else(|error| panic!("reopen {reopen}: {error}"));
+            .unwrap_or_else(|error| panic!("{reopen} {error}"));
         verify(&runtime);
-        runtime.checkpoint().expect("recovered checkpoint");
-        assert_eq!(
-            std::fs::read(&snapshot).expect("derived snapshot evidence"),
-            corrupt_snapshot,
-            "authoritative recovery must not rewrite the corrupt derived artifact"
-        );
+        runtime.checkpoint().expect("");
+        assert_eq!(std::fs::read(&snapshot).expect(""), corrupt_snapshot);
     }
 }
 
@@ -291,8 +274,7 @@ fn insert_gauges(runtime: &RedDBRuntime, points: &[Gauge]) {
 #[test]
 fn timeseries_batch_survives_a_kill_after_compaction() {
     let open = |path: &Path| {
-        let db =
-            RedDBRuntime::with_options(options(path).with_auto_checkpoint(0)).expect("open gauges");
+        let db = RedDBRuntime::with_options(options(path).with_auto_checkpoint(0)).expect("");
         execute(&db, "SET CONFIG runtime.result_cache.enabled = false");
         db
     };
@@ -310,8 +292,7 @@ fn timeseries_batch_survives_a_kill_after_compaction() {
         insert_gauges(&db, &TAIL);
         wait_for_kill(path);
     }
-
-    let directory = tempfile::tempdir().expect("isolated gauge database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("gauges.rdb");
     let seed: Vec<Gauge> = (0..1024_u64)
         .map(|i| {
@@ -334,13 +315,11 @@ fn timeseries_batch_survives_a_kill_after_compaction() {
             only_value(&db, &latest("a"), "value"),
             Value::Float(-98765.125)
         );
-        assert!(db.seal_timeseries_blocks("gauges").expect("seal gauges") > 0);
-        db.compact_timeseries_history("gauges")
-            .expect("compact gauge history");
-        db.graceful_shutdown(false).expect("baseline shutdown");
+        assert!(db.seal_timeseries_blocks("gauges").expect("") > 0);
+        db.compact_timeseries_history("gauges").expect("");
+        db.graceful_shutdown(false).expect("");
     }
     kill_after_ack(&path, "timeseries_batch_survives_a_kill_after_compaction");
-
     for reopen in 0..2 {
         let db = open(&path);
         assert_eq!(
@@ -348,8 +327,7 @@ fn timeseries_batch_survives_a_kill_after_compaction() {
                 .result
                 .records
                 .len(),
-            seed.len() + TAIL.len(),
-            "reopen {reopen}"
+            seed.len() + TAIL.len()
         );
         for host in ["a", "b", "c"] {
             let mut expected: Vec<_> = seed
@@ -361,7 +339,7 @@ fn timeseries_batch_survives_a_kill_after_compaction() {
             expected.sort_by_key(|point| point.2);
             let sql = format!("SELECT metric,timestamp,value FROM gauges WHERE tags.host='{host}' ORDER BY timestamp");
             let rows = execute(&db, &sql).result.records;
-            assert_eq!(rows.len(), expected.len(), "{host} reopen {reopen}");
+            assert_eq!(rows.len(), expected.len());
             for (row, &(metric, _, second, value)) in rows.iter().zip(&expected) {
                 assert_eq!(row.get("metric"), Some(&Value::text(metric)));
                 assert_eq!(
@@ -375,7 +353,7 @@ fn timeseries_batch_survives_a_kill_after_compaction() {
                 Value::Float(expected.last().unwrap().3)
             );
         }
-        db.checkpoint().expect("publish recovered gauges");
+        db.checkpoint().expect("");
     }
 }
 
@@ -388,37 +366,32 @@ fn check_reservations(runtime: &RedDBRuntime, reader: u64, cancelled: bool) -> O
         .result
         .records;
     clear_current_connection_id();
-
     let initial = [(42, "GIG-LHR"), (43, "LIS-FCO")];
     let visible = if cancelled {
         &initial[1..]
     } else {
         &initial[..]
     };
-    assert_eq!(rows.len(), visible.len(), "reader {reader}");
+    assert_eq!(rows.len(), visible.len());
     for (row, &(id, route)) in rows.iter().zip(visible) {
         assert_eq!(row.get("id"), Some(&Value::Integer(id)));
         assert_eq!(row.get("route"), Some(&Value::text(route)));
     }
     if !cancelled {
-        assert!(
-            events.is_empty(),
-            "uncommitted cancellation visible to {reader}"
-        );
+        assert!(events.is_empty());
         return None;
     }
-
-    assert_eq!(events.len(), 1, "reader {reader}");
+    assert_eq!(events.len(), 1);
     let Some(Value::Json(bytes)) = events[0].get("payload") else {
-        panic!("missing cancellation payload");
+        panic!();
     };
-    let event: Json = reddb_server::json::from_slice(bytes).expect("cancellation");
+    let event: Json = reddb_server::json::from_slice(bytes).expect("");
     assert_eq!(event.get("op").and_then(Json::as_str), Some("delete"));
     assert_eq!(
         event.get("collection").and_then(Json::as_str),
         Some("reservations")
     );
-    let before = event.get("before").expect("deleted reservation");
+    let before = event.get("before").expect("");
     assert_eq!(before.get("id").and_then(Json::as_u64), Some(42));
     assert_eq!(before.get("route").and_then(Json::as_str), Some("GIG-LHR"));
     assert_eq!(event.get("after"), Some(&Json::Null));
@@ -430,7 +403,7 @@ fn check_reservations(runtime: &RedDBRuntime, reader: u64, cancelled: bool) -> O
 }
 
 fn cancel_in_child(path: &Path) -> ! {
-    let runtime = RedDBRuntime::with_options(options(path)).expect("reservation writer");
+    let runtime = RedDBRuntime::with_options(options(path)).expect("");
     execute(&runtime, "SET CONFIG durability.mode = 'strict'");
     assert_eq!(
         runtime.db().store().effective_durability_mode(),
@@ -446,8 +419,7 @@ fn cancel_in_child(path: &Path) -> ! {
         "INSERT INTO reservations (id, route) VALUES \
          (42, 'GIG-LHR'), (43, 'LIS-FCO') SUPPRESS EVENTS",
     );
-    runtime.checkpoint().expect("reservation baseline");
-
+    runtime.checkpoint().expect("");
     for (id, end, reader) in [(43, "ROLLBACK", 2), (42, "COMMIT", 4)] {
         set_current_connection_id(1);
         execute(&runtime, "BEGIN");
@@ -464,8 +436,8 @@ fn cancel_in_child(path: &Path) -> ! {
             assert!(check_reservations(&runtime, 3, false).is_none());
         }
     }
-    let event = check_reservations(&runtime, 5, true).expect("committed event");
-    std::fs::write(path.with_extension("event"), event).expect("save acknowledged payload");
+    let event = check_reservations(&runtime, 5, true).expect("");
+    std::fs::write(path.with_extension("event"), event).expect("");
     wait_for_kill(path);
 }
 
@@ -474,15 +446,14 @@ fn reservation_delete_and_event_survive_process_death() {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         cancel_in_child(Path::new(&path));
     }
-
-    let directory = tempfile::tempdir().expect("isolated reservation database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("reservations.rdb");
     kill_after_ack(&path, CANCELLATION_TEST);
-    let event = std::fs::read(path.with_extension("event")).expect("acknowledged payload");
+    let event = std::fs::read(path.with_extension("event")).expect("");
     for reader in [6, 7] {
-        let runtime = RedDBRuntime::with_options(options(&path)).expect("reopen reservations");
-        let recovered = check_reservations(&runtime, reader, true).expect("recovered event");
-        assert_eq!(recovered, event, "cancellation payload changed on recovery");
-        runtime.checkpoint().expect("checkpoint reservations");
+        let runtime = RedDBRuntime::with_options(options(&path)).expect("");
+        let recovered = check_reservations(&runtime, reader, true).expect("");
+        assert_eq!(recovered, event);
+        runtime.checkpoint().expect("");
     }
 }

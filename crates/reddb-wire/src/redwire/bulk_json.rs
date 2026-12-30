@@ -55,7 +55,6 @@ pub fn encode_bulk_json_payload(
         u16::try_from(collection.len()).map_err(|_| BulkJsonError::FieldTooLarge("collection"))?;
     let row_count =
         u32::try_from(json_payloads.len()).map_err(|_| BulkJsonError::RowCountOverflow)?;
-
     let mut out = Vec::new();
     out.extend_from_slice(&collection_len.to_le_bytes());
     out.extend_from_slice(collection.as_bytes());
@@ -70,10 +69,7 @@ pub fn encode_bulk_json_payload(
 }
 
 pub fn decode_bulk_json_payload(payload: &[u8]) -> Result<BulkJsonPayload, BulkJsonError> {
-    if payload.len() < 2 {
-        return Err(BulkJsonError::PayloadTooShort);
-    }
-
+    crate::bail_if!(payload.len() < 2, BulkJsonError::PayloadTooShort);
     let mut pos = 0;
     let coll_len = read_u16(payload, &mut pos, BulkJsonError::MissingCollectionLength)? as usize;
     let collection = read_string(
@@ -83,12 +79,9 @@ pub fn decode_bulk_json_payload(payload: &[u8]) -> Result<BulkJsonPayload, BulkJ
         BulkJsonError::TruncatedCollectionName,
         BulkJsonError::InvalidCollectionName,
     )?;
-
     let nrows = read_u32(payload, &mut pos, BulkJsonError::MissingRowCount)? as usize;
     let remaining = payload.len().saturating_sub(pos);
-    if nrows > remaining / 4 {
-        return Err(BulkJsonError::RowCountOverflow);
-    }
+    crate::bail_if!(nrows > remaining / 4, BulkJsonError::RowCountOverflow);
     let mut json_payloads = Vec::with_capacity(nrows);
     for _ in 0..nrows {
         let json_len = read_u32(payload, &mut pos, BulkJsonError::MissingJsonLength)? as usize;
@@ -100,7 +93,6 @@ pub fn decode_bulk_json_payload(payload: &[u8]) -> Result<BulkJsonPayload, BulkJ
             BulkJsonError::InvalidJsonPayload,
         )?);
     }
-
     Ok(BulkJsonPayload {
         collection,
         json_payloads,
@@ -139,9 +131,7 @@ fn read_bytes<'a>(
     let Some(end) = pos.checked_add(len) else {
         return Err(err);
     };
-    if end > payload.len() {
-        return Err(err);
-    }
+    crate::bail_if!(end > payload.len(), err);
     let bytes = &payload[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -150,7 +140,6 @@ fn read_bytes<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn bulk_json_payload_round_trips() {
         let rows = vec![r#"{"id":1}"#.to_string(), r#"{"id":2}"#.to_string()];
@@ -159,14 +148,12 @@ mod tests {
         assert_eq!(decoded.collection, "events");
         assert_eq!(decoded.json_payloads, rows);
     }
-
     #[test]
     fn bulk_json_decode_preserves_error_prefixes() {
         assert_eq!(
             decode_bulk_json_payload(&[0]).unwrap_err().to_string(),
             "bulk insert: payload too short"
         );
-
         let payload = vec![1, 0, b't', 1, 0, 0, 0, 10, 0, 0, 0, b'{'];
         assert_eq!(
             decode_bulk_json_payload(&payload).unwrap_err().to_string(),

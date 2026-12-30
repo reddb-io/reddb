@@ -2,12 +2,10 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { connectMemory } from '@reddb-io/browser/portable'
 import { syncTable } from '@reddb-io/browser/sync'
-
 const engine = new URL(import.meta.resolve('@reddb-io/browser/engine.wasm'))
 const binary = await readFile(engine)
 const pkg = JSON.parse(await readFile(new URL('../../package.json', engine), 'utf8'))
 const module = await WebAssembly.compile(binary)
-
 async function exercise(db) {
   try {
     assert.equal((await db.client.call('version')).version, pkg.version)
@@ -26,7 +24,6 @@ async function exercise(db) {
   await db.close()
   await assert.rejects(db.query('SELECT 1'), /closed/)
 }
-
 await assert.rejects(connectMemory({ memoryBudgetBytes: 0 }), { code: 'INVALID_ARGUMENT' })
 await assert.rejects(connectMemory({ module: binary }), { code: 'INVALID_ARGUMENT' })
 const compile = WebAssembly.compile

@@ -74,7 +74,6 @@ impl ProtocolDetector for HttpDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn h2_detector_matches_full_preface() {
         assert_eq!(
@@ -82,7 +81,6 @@ mod tests {
             DetectOutcome::Match(Protocol::Grpc)
         );
     }
-
     #[test]
     fn h2_detector_pending_on_partial_preface() {
         assert_eq!(
@@ -90,7 +88,6 @@ mod tests {
             DetectOutcome::Pending
         );
     }
-
     #[test]
     fn h2_detector_no_match_on_garbage() {
         assert_eq!(
@@ -98,7 +95,6 @@ mod tests {
             DetectOutcome::NoMatch
         );
     }
-
     #[test]
     fn http_detector_matches_methods() {
         assert_eq!(
@@ -110,12 +106,10 @@ mod tests {
             DetectOutcome::Match(Protocol::Http)
         );
     }
-
     #[test]
     fn http_detector_pending_on_partial_method() {
         assert_eq!(HttpDetector.detect(b"PO"), DetectOutcome::Pending);
     }
-
     #[test]
     fn http_detector_no_match_on_binary_frame() {
         assert_eq!(

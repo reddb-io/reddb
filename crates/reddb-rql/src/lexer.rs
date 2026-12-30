@@ -556,7 +556,6 @@ impl LexerError {
             limit_hit: None,
         }
     }
-
     pub(crate) fn with_limit(
         message: impl Into<String>,
         position: Position,
@@ -597,15 +596,12 @@ impl<'a> Lexer<'a> {
     pub(crate) fn fold_unquoted_identifiers(&mut self) {
         self.fold_identifiers = true;
     }
-
     pub(crate) fn source(&self) -> &'a str {
         self.input
     }
-
     pub fn new(input: &'a str) -> Self {
         Self::with_limits(input, crate::limits::ParserLimits::default())
     }
-
     pub fn with_limits(input: &'a str, limits: crate::limits::ParserLimits) -> Self {
         Self {
             input,
@@ -623,15 +619,12 @@ impl<'a> Lexer<'a> {
     pub(crate) fn max_identifier_chars(&self) -> usize {
         self.max_identifier_chars
     }
-
     fn position(&self) -> Position {
         Position::new(self.line, self.column, self.offset)
     }
-
     fn unget(&mut self, ch: char, pos: Position) {
         self.putback = Some((ch, pos));
     }
-
     fn advance(&mut self) -> Option<char> {
         if let Some((ch, pos)) = self.putback.take() {
             self.line = pos.line;
@@ -639,7 +632,6 @@ impl<'a> Lexer<'a> {
             self.offset = pos.offset + ch.len_utf8() as u32;
             return Some(ch);
         }
-
         let ch = self.chars.next()?;
         self.offset += ch.len_utf8() as u32;
         if ch == '\n' {
@@ -650,7 +642,6 @@ impl<'a> Lexer<'a> {
         }
         Some(ch)
     }
-
     fn peek(&mut self) -> Option<char> {
         if let Some((ch, _)) = &self.putback {
             return Some(*ch);
@@ -684,21 +675,18 @@ impl<'a> Lexer<'a> {
             }
         }
     }
-
     pub fn peek_token(&mut self) -> Result<&Spanned, LexerError> {
         if self.peeked.is_none() {
             self.peeked = Some(self.next_token()?);
         }
         Ok(self.peeked.as_ref().unwrap())
     }
-
     pub fn next_token(&mut self) -> Result<Spanned, LexerError> {
         if let Some(tok) = self.peeked.take() {
             return Ok(tok);
         }
         Ok(self.next_token_internal()?.into_owned())
     }
-
     pub fn next_token_ref(&mut self) -> Result<SpannedRef<'a>, LexerError> {
         if let Some(Spanned { token, start, end }) = self.peeked.take() {
             return Ok(SpannedRef {
@@ -712,7 +700,6 @@ impl<'a> Lexer<'a> {
     #[inline(always)]
     fn next_token_internal(&mut self) -> Result<SpannedRef<'a>, LexerError> {
         self.skip_whitespace_simple()?;
-
         let start = self.position();
         let token = match self.peek() {
             None => TokenRef::Owned(Token::Eof),
@@ -856,14 +843,11 @@ impl<'a> Lexer<'a> {
                 ));
             }
         };
-
         Ok(token)
     }
-
     pub(crate) fn after_trivia(input: &'a str) -> &'a str {
         Self::try_after_trivia(input).unwrap_or_default()
     }
-
     pub fn try_after_trivia(input: &'a str) -> Result<&'a str, LexerError> {
         let trimmed = input.trim_start();
         if !trimmed.starts_with("--") && !trimmed.starts_with("/*") {
@@ -873,7 +857,6 @@ impl<'a> Lexer<'a> {
         lexer.skip_whitespace_simple()?;
         Ok(&input[lexer.offset as usize..])
     }
-
     fn skip_whitespace_simple(&mut self) -> Result<(), LexerError> {
         while let Some(ch) = self.peek() {
             if ch.is_whitespace() {
@@ -912,13 +895,11 @@ impl<'a> Lexer<'a> {
         }
         Ok(())
     }
-
     fn scan_string(&mut self) -> Result<TokenRef<'a>, LexerError> {
         let quote = self.advance().unwrap();
         let start = self.position();
         let mut segment = start.offset as usize;
         let mut value = String::new();
-
         loop {
             let end = self.offset as usize;
             let Some(ch) = self.advance() else {
@@ -943,7 +924,6 @@ impl<'a> Lexer<'a> {
                     Token::String(value)
                 }));
             }
-
             value.push_str(text);
             match self.advance() {
                 Some('n') => value.push('\n'),
@@ -960,19 +940,16 @@ impl<'a> Lexer<'a> {
             segment = self.offset as usize;
         }
     }
-
     fn scan_digits(&mut self) -> usize {
         while self.peek().is_some_and(|ch| ch.is_ascii_digit()) {
             self.advance();
         }
         self.offset as usize
     }
-
     fn scan_number(&mut self) -> Result<Token, LexerError> {
         let start = self.offset as usize;
         let mut end = self.scan_digits();
         let mut is_float = false;
-
         if self.peek() == Some('.') {
             let dot_pos = self.position();
             self.advance();
@@ -983,7 +960,6 @@ impl<'a> Lexer<'a> {
                 self.unget('.', dot_pos);
             }
         }
-
         if matches!(self.peek(), Some('e' | 'E')) {
             is_float = true;
             self.advance();
@@ -992,7 +968,6 @@ impl<'a> Lexer<'a> {
             }
             end = self.scan_digits();
         }
-
         let value = &self.input[start..end];
         if is_float {
             match value.parse::<f64>() {
@@ -1012,12 +987,10 @@ impl<'a> Lexer<'a> {
             }
         }
     }
-
     fn scan_identifier(&mut self) -> Result<TokenRef<'a>, LexerError> {
         let start_pos = self.position();
         let max = self.max_identifier_chars;
         let mut char_count = 0usize;
-
         while let Some(ch) = self.peek() {
             if !ch.is_alphanumeric() && ch != '_' {
                 break;
@@ -1055,7 +1028,6 @@ impl<'a> Lexer<'a> {
         }
         Ok(TokenRef::Ident(word))
     }
-
     fn scan_less_than(&mut self) -> Result<Token, LexerError> {
         self.advance();
         match self.peek() {
@@ -1078,7 +1050,6 @@ impl<'a> Lexer<'a> {
             _ => Ok(Token::Lt),
         }
     }
-
     fn scan_greater_than(&mut self) -> Result<Token, LexerError> {
         self.advance();
         if self.peek() == Some('=') {
@@ -1088,7 +1059,6 @@ impl<'a> Lexer<'a> {
             Ok(Token::Gt)
         }
     }
-
     fn scan_minus(&mut self) -> Result<Token, LexerError> {
         self.advance();
         match self.peek() {
@@ -1120,7 +1090,6 @@ impl<'a> Lexer<'a> {
             _ => Ok(Token::Dash),
         }
     }
-
     fn scan_dot(&mut self) -> Result<Token, LexerError> {
         self.advance();
         if self.peek() == Some('.') {
@@ -1130,7 +1099,6 @@ impl<'a> Lexer<'a> {
             Ok(Token::Dot)
         }
     }
-
     fn looks_like_json_object_start(&self) -> bool {
         let bytes = self.input.as_bytes();
         let mut i = self.offset as usize;
@@ -1145,7 +1113,6 @@ impl<'a> Lexer<'a> {
         }
         false
     }
-
     fn scan_json_literal(&mut self, start: Position) -> Result<&'a str, LexerError> {
         let start_offset = self.offset as usize;
         self.advance();
@@ -1175,14 +1142,11 @@ impl<'a> Lexer<'a> {
                     start,
                 ));
             }
-
             self.advance();
-
             if escape {
                 escape = false;
                 continue;
             }
-
             if in_string {
                 match ch {
                     '\\' => escape = true,
@@ -1191,7 +1155,6 @@ impl<'a> Lexer<'a> {
                 }
                 continue;
             }
-
             match ch {
                 '"' => in_string = true,
                 '{' => depth += 1,
@@ -1215,7 +1178,6 @@ impl<'a> Lexer<'a> {
             }
         }
     }
-
     pub fn tokenize(&mut self) -> Result<Vec<Spanned>, LexerError> {
         let mut tokens = Vec::new();
         loop {
@@ -1229,7 +1191,6 @@ impl<'a> Lexer<'a> {
         Ok(tokens)
     }
 }
-
 fn lookup_upper_keyword_token(upper: &str) -> Option<TokenRef<'static>> {
     let token = match upper {
         "SELECT" => Token::Select,
@@ -1420,7 +1381,6 @@ fn lookup_upper_keyword_token(upper: &str) -> Option<TokenRef<'static>> {
     };
     Some(TokenRef::Owned(token))
 }
-
 pub fn is_keyword_or_special_token(word: &str) -> bool {
     let mut upper_buf = [0u8; 32];
     if word.is_empty() || word.len() > upper_buf.len() || !word.is_ascii() {
@@ -1432,11 +1392,9 @@ pub fn is_keyword_or_special_token(word: &str) -> bool {
     let upper = std::str::from_utf8(upper).expect("invariant: upper_buf holds ASCII bytes");
     lookup_upper_keyword_token(upper).is_some()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn tokenize(input: &str) -> Vec<Token> {
         let mut lexer = Lexer::new(input);
         lexer
@@ -1446,7 +1404,6 @@ mod tests {
             .map(|s| s.token)
             .collect()
     }
-
     #[test]
     fn borrowed_tokens_keep_source_slices_across_cursor_moves() {
         let sql = "nome \"preço\" 'São Paulo' {\"id\":1}";
@@ -1464,13 +1421,12 @@ mod tests {
             let (text, skip) = match span.token {
                 TokenRef::Ident(s) | TokenRef::JsonLiteral(s) => (s, 0),
                 TokenRef::String(s) | TokenRef::QuotedIdent(s) => (s, 1),
-                TokenRef::Owned(_) => panic!("expected borrowed text"),
+                TokenRef::Owned(_) => panic!(),
             };
             let slice = &sql[span.start.offset as usize + skip..span.end.offset as usize - skip];
             assert!(std::ptr::eq(text, slice));
         }
     }
-
     #[test]
     fn borrowed_tokens_preserve_escapes_lookahead_and_errors() {
         for sql in [
@@ -1488,7 +1444,7 @@ mod tests {
             for i in 0.. {
                 let expected = owned.next_token();
                 let actual = borrowed.next_token_ref().map(SpannedRef::into_owned);
-                assert_eq!(format!("{actual:?}"), format!("{expected:?}"), "{sql}");
+                assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
                 if i % 3 == 0 {
                     let peeked = mixed.peek_token().cloned();
                     assert_eq!(format!("{peeked:?}"), format!("{expected:?}"));
@@ -1508,7 +1464,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn test_keywords() {
         let tokens = tokenize("SELECT FROM WHERE AND OR NOT");
@@ -1525,7 +1480,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_identifiers() {
         let tokens = tokenize("hosts users ip_address");
@@ -1539,7 +1493,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_numbers() {
         let tokens = tokenize("42 2.5 1e10 2.5e-3");
@@ -1554,7 +1507,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn numeric_slices_stop_at_delimiters_and_preserve_errors() {
         assert_eq!(
@@ -1586,7 +1538,6 @@ mod tests {
             assert_eq!(lexer.next_token().unwrap().token, Token::Comma);
         }
     }
-
     #[test]
     fn string_and_identifier_slices_preserve_utf8_and_escapes() {
         assert_eq!(
@@ -1616,7 +1567,6 @@ mod tests {
             Some(LexerLimitHit::IdentifierTooLong { value: 4, .. })
         ));
     }
-
     #[test]
     fn test_strings() {
         let tokens = tokenize("'hello' \"world\" 'it''s'");
@@ -1630,7 +1580,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_operators() {
         let tokens = tokenize("= <> < <= > >= != + - * /");
@@ -1652,7 +1601,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_delimiters() {
         let tokens = tokenize("( ) [ ] { a } , . : ;");
@@ -1674,13 +1622,11 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_json_literal_empty_object() {
         let tokens = tokenize("{ }");
         assert_eq!(tokens, vec![Token::JsonLiteral("{ }".into()), Token::Eof]);
     }
-
     #[test]
     fn test_json_literal_simple() {
         let tokens = tokenize(r#"{"a":1}"#);
@@ -1689,39 +1635,30 @@ mod tests {
             vec![Token::JsonLiteral(r#"{"a":1}"#.into()), Token::Eof]
         );
     }
-
     #[test]
     fn test_json_literal_nested() {
         let raw = r#"{"a":{"b":[1,2,{"c":"}"}]}}"#;
         let tokens = tokenize(raw);
         assert_eq!(tokens, vec![Token::JsonLiteral(raw.into()), Token::Eof]);
     }
-
     #[test]
     fn test_json_literal_escaped_quote_in_string() {
         let raw = r#"{"path":"O\"Brien}"}"#;
         let tokens = tokenize(raw);
         assert_eq!(tokens, vec![Token::JsonLiteral(raw.into()), Token::Eof]);
     }
-
     #[test]
     fn test_json_literal_unbalanced_eof() {
         let mut lexer = Lexer::new(r#"{"a":1"#);
         let err = lexer.tokenize().expect_err("expected unterminated error");
-        assert!(
-            err.message.contains("unterminated JSON object literal"),
-            "got: {}",
-            err.message
-        );
+        assert!(err.message.contains("unterminated JSON object literal"));
     }
-
     #[test]
     fn test_json_literal_property_bag_compatible() {
         let tokens = tokenize("{name: 'value'}");
         assert_eq!(tokens[0], Token::LBrace);
         assert_eq!(*tokens.last().unwrap(), Token::Eof);
     }
-
     #[test]
     fn test_graph_syntax() {
         let tokens = tokenize("-> <- - ..");
@@ -1736,7 +1673,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_table_query() {
         let tokens = tokenize("SELECT ip, hostname FROM hosts WHERE os = 'Linux' LIMIT 10");
@@ -1759,7 +1695,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_graph_query() {
         let tokens = tokenize("MATCH (h:Host)-[:HAS_SERVICE]->(s:Service) RETURN h, s");
@@ -1791,7 +1726,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_join_query() {
         let tokens = tokenize("FROM hosts h JOIN GRAPH (h)-[:HAS_VULN]->(v) ON h.ip = v.id");
@@ -1827,7 +1761,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_path_query() {
         let tokens = tokenize("PATH FROM host('192.168.1.1') TO host('10.0.0.1') VIA [:AUTH]");
@@ -1854,7 +1787,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_variable_length_pattern() {
         let tokens = tokenize("(a)-[*1..5]->(b)");
@@ -1879,7 +1811,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_case_insensitive_keywords() {
         let tokens = tokenize("select FROM Where AND");
@@ -1894,7 +1825,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_comments() {
         let tokens = tokenize("SELECT -- this is a comment\nip FROM hosts");
@@ -1909,7 +1839,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn b184_nested_comments_preserve_literals_and_token_positions() {
         let prefix = "-- note\r\n/* outer /* café */ tail */";
@@ -1926,7 +1855,6 @@ mod tests {
         assert_eq!(tokenize("-- note at EOF"), vec![Token::Eof]);
         assert_eq!(tokenize("/* a *//* b */--"), vec![Token::Eof]);
     }
-
     #[test]
     fn b184_unterminated_blocks_report_the_opening_position() {
         for sql in [" \n/*", " \n/* outer /* inner */ SELECT 1"] {
@@ -1936,7 +1864,6 @@ mod tests {
         }
         assert!(crate::parse_frontend("CREATE TABLE visits (id INT) /*").is_err());
     }
-
     #[test]
     fn test_escaped_strings() {
         let tokens = tokenize(r"'hello\nworld' 'tab\there'");
@@ -1949,7 +1876,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_keyword_matrix_and_alias_spellings() {
         let cases = [
@@ -2137,13 +2063,11 @@ mod tests {
             ("DATA", Token::Data),
             ("plain_ident", Token::Ident("plain_ident".into())),
         ];
-
         for (input, expected) in cases {
             let tokens = tokenize(input);
-            assert_eq!(tokens, vec![expected, Token::Eof], "{input}");
+            assert_eq!(tokens, vec![expected, Token::Eof]);
         }
     }
-
     #[test]
     fn test_display_all_token_variants() {
         let cases = [
@@ -2355,12 +2279,10 @@ mod tests {
             (Token::DoublePipe, "||"),
             (Token::Eof, "EOF"),
         ];
-
         for (token, expected) in cases {
             assert_eq!(token.to_string(), expected);
         }
     }
-
     #[test]
     fn fat_arrow_lexes_distinctly_from_eq() {
         assert_eq!(
@@ -2382,7 +2304,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn test_string_escape_and_error_matrix() {
         let tokens = tokenize(
@@ -2401,14 +2322,12 @@ mod tests {
                 Token::Eof
             ]
         );
-
         let mut lexer = Lexer::new("'unterminated");
         assert!(lexer
             .next_token()
             .unwrap_err()
             .message
             .contains("Unterminated string"));
-
         let mut lexer = Lexer::new(r"'bad\");
         assert!(lexer
             .next_token()
@@ -2416,7 +2335,6 @@ mod tests {
             .message
             .contains("Unterminated string"));
     }
-
     #[test]
     fn test_operator_comment_peek_limit_and_tokenize_paths() {
         let tokens = tokenize("!= % ; $ || | 123.abc 1..2 1e+2 <- -> /* block */ SELECT");
@@ -2442,7 +2360,6 @@ mod tests {
                 Token::Eof,
             ]
         );
-
         let mut lexer = Lexer::new("SELECT FROM");
         assert_eq!(lexer.peek_token().unwrap().token, Token::Select);
         assert_eq!(lexer.next_token().unwrap().token, Token::Select);

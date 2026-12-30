@@ -1,5 +1,4 @@
 import { parseFragment, serializeOuter } from 'parse5'
-
 export function readerColumns(article, editorial, { inlineNotes = false } = {}) {
   const pairs = []
   let prose = [], examples = []

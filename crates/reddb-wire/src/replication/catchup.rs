@@ -19,7 +19,6 @@ impl CatchupMode {
             Self::Reclone => "reclone",
         }
     }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "wal" | "wal-only" => Some(Self::Wal),
@@ -59,7 +58,6 @@ impl CatchupModeReply {
         }
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         let mode = CatchupMode::parse(&get_string(&obj, "catchup_mode")?)
@@ -71,7 +69,6 @@ impl CatchupModeReply {
             reason: get_opt_string(&obj, "reason"),
         })
     }
-
     pub(crate) fn from_wal_rebootstrap_object(
         obj: &serde_json::Map<String, JsonValue>,
     ) -> Result<Option<Self>> {
@@ -92,7 +89,6 @@ impl CatchupModeReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn catchup_mode_reply_round_trips() {
         let reply = CatchupModeReply {
@@ -106,7 +102,6 @@ mod tests {
             reply
         );
     }
-
     #[test]
     fn catchup_mode_rejects_unknown_mode() {
         assert_eq!(

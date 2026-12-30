@@ -88,11 +88,9 @@ impl RowSource for StoreRows<'_> {
             None => Ok(()),
         }
     }
-
     fn estimated_rows(&self) -> usize {
         usize::MAX
     }
-
     fn materialize(&self) -> bool {
         self.allow_materialization
     }
@@ -103,11 +101,9 @@ impl StoreView for ResidentStore {
     fn aux_metadata(&self) -> Result<Vec<u8>> {
         Ok(self.aux_metadata())
     }
-
     fn contains_collection(&self, name: &str) -> Result<bool> {
         Ok(self.get_collection(name).is_some())
     }
-
     fn scan_collection(
         &self,
         name: &str,
@@ -122,20 +118,17 @@ impl StoreView for ResidentStore {
         });
         Ok(())
     }
-
     #[cfg(feature = "full")]
     fn get_entity(&self, collection: &str, id: EntityId) -> Result<Option<UnifiedEntity>> {
         Ok(self
             .get_collection(collection)
             .and_then(|manager| manager.get(id)))
     }
-
     fn get_metadata(&self, collection: &str, id: EntityId) -> Result<Option<Metadata>> {
         Ok(self
             .get_collection(collection)
             .and_then(|manager| manager.get_metadata(id)))
     }
-
     fn next_entity_id(&self) -> Result<u64> {
         Ok(self.next_entity_id.load(Ordering::SeqCst))
     }

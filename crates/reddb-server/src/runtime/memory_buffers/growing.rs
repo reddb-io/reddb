@@ -19,7 +19,6 @@ impl<'a> GrowingQueryBuffer<'a> {
             limit,
         }
     }
-
     pub(crate) fn sibling(&self, limit: usize) -> Self {
         Self {
             runtime: self.runtime,
@@ -27,7 +26,6 @@ impl<'a> GrowingQueryBuffer<'a> {
             limit: limit.min(self.limit),
         }
     }
-
     pub(crate) fn reserve_workspace(
         &self,
         bytes: usize,
@@ -39,17 +37,14 @@ impl<'a> GrowingQueryBuffer<'a> {
                 QueryBufferError::MemoryBudget
             })
     }
-
     pub(crate) fn len(&self) -> usize {
         self.buffer.as_ref().map_or(0, |buffer| buffer.value.len())
     }
-
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.buffer
             .as_ref()
             .map_or(&[], |buffer| buffer.value.as_slice())
     }
-
     pub(crate) fn append(
         &mut self,
         bytes: usize,
@@ -59,9 +54,7 @@ impl<'a> GrowingQueryBuffer<'a> {
             .len()
             .checked_add(bytes)
             .ok_or(QueryBufferError::ResultLimit)?;
-        if needed > self.limit {
-            return Err(QueryBufferError::ResultLimit);
-        }
+        crate::bail_if!(needed > self.limit, QueryBufferError::ResultLimit);
         let capacity = self
             .buffer
             .as_ref()
@@ -110,13 +103,11 @@ impl<'a> GrowingQueryBuffer<'a> {
         );
         Ok(())
     }
-
     pub(crate) fn patch(&mut self, patch: impl FnOnce(&mut [u8])) {
         if let Some(buffer) = &mut self.buffer {
             patch(&mut buffer.value);
         }
     }
-
     pub(crate) fn finish(self) -> bytes::Bytes {
         self.buffer
             .map_or_else(bytes::Bytes::new, bytes::Bytes::from_owner)
@@ -128,12 +119,10 @@ mod tests {
     use super::*;
     use crate::storage::memory_pools::MemoryPool;
     use crate::RedDBOptions;
-
     fn runtime() -> RedDBRuntime {
         RedDBRuntime::with_options(RedDBOptions::in_memory().with_memory_budget(1024 * 1024))
             .unwrap()
     }
-
     #[test]
     fn concurrent_callback_buffers_cannot_oversubscribe_shared_headroom() {
         let runtime = runtime();
@@ -171,7 +160,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn growth_admits_overlap_before_encoding_and_releases_last_clone() {
         let runtime = runtime();
@@ -183,7 +171,7 @@ mod tests {
             .try_reserve_query_buffer(available as usize - 1536)
             .unwrap();
         assert_eq!(
-            buffer.append(1, |_| panic!("encoder must not run on refusal")),
+            buffer.append(1, |_| panic!()),
             Err(QueryBufferError::MemoryBudget)
         );
         assert_eq!(buffer.len(), 1024);
@@ -218,7 +206,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn callback_growth_does_not_wait_for_storage_sampler_mutex() {
         let mut runtime = runtime();
@@ -235,10 +222,7 @@ mod tests {
             let result = receive.recv_timeout(std::time::Duration::from_secs(2));
             drop(reservations);
             worker.join().unwrap();
-            assert_eq!(
-                result.expect("growth must not acquire sampler mutex").len(),
-                2048
-            );
+            assert_eq!(result.expect("").len(), 2048);
         });
         assert_eq!(runtime.inner.memory_reservations.lock().samples, samples);
         assert_eq!(
@@ -248,7 +232,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn mutation_and_query_owners_compete_across_resampling() {
         let runtime = runtime();
@@ -258,12 +241,12 @@ mod tests {
         let mutation = runtime.try_reserve_memory_growth(available - 4096).unwrap();
         runtime.refresh_memory_accounting();
         assert_eq!(
-            buffer.append(8192, |_| panic!("mutation owns the headroom")),
+            buffer.append(8192, |_| panic!()),
             Err(QueryBufferError::MemoryBudget)
         );
         drop(mutation);
         assert_eq!(
-            buffer.append(8192, |_| panic!("not reconciled yet")),
+            buffer.append(8192, |_| panic!()),
             Err(QueryBufferError::MemoryBudget)
         );
         runtime.refresh_memory_accounting();
@@ -283,13 +266,12 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn size_limit_is_checked_before_allocation_or_encoder() {
         let runtime = runtime();
         let mut buffer = GrowingQueryBuffer::new(&runtime, 16);
         assert_eq!(
-            buffer.append(17, |_| panic!("over limit")),
+            buffer.append(17, |_| panic!()),
             Err(QueryBufferError::ResultLimit)
         );
         assert_eq!(
@@ -300,7 +282,7 @@ mod tests {
         );
         buffer.append(16, |out| out.resize(16, 1)).unwrap();
         assert_eq!(
-            buffer.append(usize::MAX, |_| panic!("overflow")),
+            buffer.append(usize::MAX, |_| panic!()),
             Err(QueryBufferError::ResultLimit)
         );
         assert_eq!(buffer.finish().len(), 16);

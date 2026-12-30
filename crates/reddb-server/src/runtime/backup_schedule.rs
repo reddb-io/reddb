@@ -124,7 +124,6 @@ impl RedDBRuntime {
             keep: keep.filter(|_| !untouched),
         }
     }
-
     fn backup_plan(&self) -> Plan {
         plan(
             from_env(INTERVAL_ENV),
@@ -132,7 +131,6 @@ impl RedDBRuntime {
             self.stored_backup_settings(),
         )
     }
-
     pub(super) fn online_backup_problem(&self) -> Option<String> {
         let db = self.inner.db.snapshot();
         if let Some(problem) = db
@@ -151,7 +149,6 @@ impl RedDBRuntime {
         }
         None
     }
-
     fn scheduled_backup_problem(&self) -> Option<String> {
         let db = self.inner.db.snapshot();
         if db.options().read_only {
@@ -163,7 +160,6 @@ impl RedDBRuntime {
                 .then(|| "no remote store is configured (`RED_BACKEND`)".into())
         })
     }
-
     pub(crate) fn apply_backup_schedule(&self) {
         let plan = self.backup_plan();
         let scheduler = &self.inner.backup_scheduler;
@@ -187,7 +183,6 @@ impl RedDBRuntime {
             move || runtime(&for_backup).map(|runtime| runtime.run_scheduled_backup()),
         );
     }
-
     pub(crate) fn log_backup_schedule(&self) {
         let plan = self.backup_plan();
         for problem in &plan.problems {
@@ -213,7 +208,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn check_backup_setting(&self, key: &str, value: &Value) -> RedDBResult<()> {
         let refuse = |why: String| Err(RedDBError::Query(format!("`{key}` {why}")));
         let env = match key {
@@ -244,7 +238,6 @@ impl RedDBRuntime {
             _ => Ok(()),
         }
     }
-
     pub(crate) fn backup_settings_written<'a>(
         &self,
         keys: impl Iterator<Item = &'a str>,
@@ -296,7 +289,6 @@ impl RedDBRuntime {
             .is_none()
             .then(|| format!("all copies of scheduled backups stay, because `{KEEP}` is not set"))
     }
-
     fn backup_prefixes(&self) -> (String, String) {
         let db = self.inner.db.snapshot();
         let options = db.options();
@@ -305,7 +297,6 @@ impl RedDBRuntime {
             self.wal_archive_prefix(),
         )
     }
-
     pub(super) fn wal_archive_prefix(&self) -> String {
         let db = self.inner.db.snapshot();
         let default = db.options().default_wal_archive_prefix();
@@ -316,7 +307,6 @@ impl RedDBRuntime {
             prefix
         }
     }
-
     fn newest_backup_age(&self) -> Option<Duration> {
         let unknown = Some(Duration::ZERO);
         let db = self.inner.db.snapshot();
@@ -344,7 +334,6 @@ impl RedDBRuntime {
             .unwrap_or_default();
         Some(now.saturating_sub(Duration::from_millis(newest)))
     }
-
     fn run_scheduled_backup(&self) -> crate::replication::scheduler::ScheduledBackup {
         let backup = self.run_backup(true).map_err(|error| error.to_string())?;
         let mut problem = None;
@@ -424,7 +413,6 @@ fn remove_old_backups(
     if old.is_empty() {
         return Ok(0);
     }
-
     let hash = match backend.local_path(&new_key) {
         Some(path) => sha256_file_hex(&path)?,
         None => {
@@ -456,7 +444,6 @@ mod tests {
     use super::*;
     use crate::storage::backend::LocalBackend;
     use crate::storage::wal::{publish_scheduled_snapshot_manifest, publish_snapshot_manifest};
-
     fn stored(enabled: bool, keep: Option<u64>) -> Stored {
         Stored {
             enabled,
@@ -465,7 +452,6 @@ mod tests {
             keep,
         }
     }
-
     #[test]
     fn an_interval_that_had_no_effect_begins_only_with_a_number_to_keep() {
         let old = |secs, keep| Stored {
@@ -477,7 +463,7 @@ mod tests {
         assert_eq!(shorter.interval_secs, 3600);
         assert_eq!(shorter.problems.len(), 1);
         for number in ["3600", "300", KEEP] {
-            assert!(shorter.problems[0].contains(number), "{shorter:?}");
+            assert!(shorter.problems[0].contains(number));
         }
         let longer = plan(Ok(None), Ok(None), old(86400, None));
         assert_eq!((longer.interval_secs, longer.problems.len()), (86400, 0));
@@ -489,35 +475,28 @@ mod tests {
         let from_env = plan(Ok(None), Ok(Some(7)), old(300, None));
         assert_eq!(from_env.interval_secs, 300);
     }
-
     #[test]
     fn a_new_interval_counts_and_the_answer_says_that_all_copies_stay() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         store.set_config_tree(INTERVAL, &crate::serde_json::Value::Number(300.0));
         let settings = runtime.stored_backup_settings();
-        assert_eq!(settings.unused_interval_secs, Some(300), "{settings:?}");
+        assert_eq!(settings.unused_interval_secs, Some(300));
         store.set_config_tree(INTERVAL, &crate::serde_json::Value::Integer(900));
         let settings = runtime.stored_backup_settings();
-        assert_eq!(settings.interval_secs, Some(900), "{settings:?}");
-
+        assert_eq!(settings.interval_secs, Some(900));
         for (statement, all_stay) in [
             ("SET CONFIG backup.interval_secs = 300", true),
             ("SET CONFIG backup.retention_count = 5", false),
             ("SET CONFIG backup.interval_secs = 600", false),
         ] {
             let answer = runtime.execute_query(statement).expect(statement);
-            assert_eq!(
-                format!("{answer:?}").contains("copies"),
-                all_stay,
-                "{answer:?}"
-            );
+            assert_eq!(format!("{answer:?}").contains("copies"), all_stay);
         }
         let settings = runtime.stored_backup_settings();
-        assert_eq!(settings.interval_secs, Some(600), "{settings:?}");
-        assert_eq!(settings.unused_interval_secs, None, "{settings:?}");
+        assert_eq!(settings.interval_secs, Some(600));
+        assert_eq!(settings.unused_interval_secs, None);
     }
-
     #[test]
     fn the_environment_needs_an_interval_and_a_number_to_keep() {
         let both = plan(Ok(Some(300)), Ok(Some(5)), stored(false, None));
@@ -526,15 +505,13 @@ mod tests {
         let stored_keep = plan(Ok(Some(300)), Ok(None), stored(false, Some(7)));
         assert!(stored_keep.on && stored_keep.by_env);
         assert_eq!(stored_keep.keep, Some(7));
-
         let interval_only = plan(Ok(Some(300)), Ok(None), stored(false, None));
         assert!(!interval_only.on);
-        assert_eq!(interval_only.problems.len(), 1, "{interval_only:?}");
+        assert_eq!(interval_only.problems.len(), 1);
         assert!(interval_only.problems[0].contains(KEEP_ENV));
         let keep_only = plan(Ok(None), Ok(Some(5)), stored(false, None));
         assert!(!keep_only.on && keep_only.problems.is_empty());
     }
-
     #[test]
     fn a_wrong_value_starts_and_removes_nothing() {
         let wrong = || Err("wrong".to_string());
@@ -547,7 +524,6 @@ mod tests {
         assert!(enabled.on && !enabled.by_env);
         assert_eq!((enabled.interval_secs, enabled.keep), (900, None));
     }
-
     #[test]
     fn enabled_backups_without_a_number_are_all_kept() {
         for interval in [None, Some(300)] {
@@ -556,7 +532,6 @@ mod tests {
             assert_eq!((plan.interval_secs, plan.keep), (900, None));
         }
     }
-
     #[test]
     fn a_number_counts_in_every_form() {
         for value in [
@@ -565,7 +540,7 @@ mod tests {
             Value::Float(300.0),
             Value::text(" 300 "),
         ] {
-            assert_eq!(count(&value), Some(300), "{value:?}");
+            assert_eq!(count(&value), Some(300));
         }
         for value in [
             Value::Integer(0),
@@ -576,27 +551,25 @@ mod tests {
             Value::Boolean(true),
             Value::Null,
         ] {
-            assert_eq!(count(&value), None, "{value:?}");
+            assert_eq!(count(&value), None);
         }
     }
-
     #[test]
     fn the_number_that_old_versions_stored_is_not_a_wish_of_the_user() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
-        assert_eq!(runtime.stored_backup_settings().keep, None, "a new one");
+        assert_eq!(runtime.stored_backup_settings().keep, None);
         store.set_config_tree(
             "backup",
             &crate::json!({ "retention_count": 24, "upload": false }),
         );
-        assert_eq!(runtime.stored_backup_settings().keep, None, "an old one");
+        assert_eq!(runtime.stored_backup_settings().keep, None);
         runtime.exec("SET CONFIG backup.retention_count = 24");
         assert_eq!(runtime.stored_backup_settings().keep, Some(24));
     }
-
     #[test]
     fn settings_work_at_once_or_are_refused() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         for wrong in [
             "backup.interval_secs = 0",
             "backup.interval_secs = '5m'",
@@ -606,7 +579,7 @@ mod tests {
             let error = runtime
                 .execute_query(&format!("SET CONFIG {wrong}"))
                 .expect_err(wrong);
-            assert!(error.to_string().contains("must be"), "{error}");
+            assert!(error.to_string().contains("must be"));
         }
         assert!(!runtime.backup_status().running);
         for right in ["backup.interval_secs = 7200", "backup.enabled = true"] {
@@ -622,15 +595,14 @@ mod tests {
         runtime.exec("SET CONFIG backup.enabled = false");
         assert!(!runtime.backup_status().running);
     }
-
     fn backups(folder: &Path, scheduled: &[bool]) -> (String, String) {
         let prefix = |name: &str| format!("{}/", folder.join(name).display());
         let snapshots = prefix("snapshots");
-        std::fs::create_dir_all(folder.join("snapshots")).expect("folder");
-        std::fs::create_dir_all(folder.join("wal")).expect("folder");
+        std::fs::create_dir_all(folder.join("snapshots")).expect("");
+        std::fs::create_dir_all(folder.join("wal")).expect("");
         for (time, scheduled) in (1u64..).zip(scheduled) {
             let key = reddb_file::archived_snapshot_key(&snapshots, time, time);
-            std::fs::write(&key, format!("backup {time}")).expect("snapshot");
+            std::fs::write(&key, format!("backup {time}")).expect("");
             let manifest = reddb_file::SnapshotManifest {
                 timeline_id: "main".into(),
                 snapshot_key: key.clone(),
@@ -642,18 +614,17 @@ mod tests {
                 snapshot_sha256: reddb_file::sha256_file_hex(Path::new(&key)).ok(),
             };
             if *scheduled {
-                publish_scheduled_snapshot_manifest(&LocalBackend, &manifest).expect("manifest");
+                publish_scheduled_snapshot_manifest(&LocalBackend, &manifest).expect("");
             } else {
-                publish_snapshot_manifest(&LocalBackend, &manifest).expect("manifest");
+                publish_snapshot_manifest(&LocalBackend, &manifest).expect("");
             }
         }
         (snapshots, prefix("wal"))
     }
-
     fn left(snapshots: &str) -> Vec<u64> {
         let mut times: Vec<u64> = LocalBackend
             .list(snapshots)
-            .expect("list")
+            .expect("")
             .iter()
             .filter_map(|key| reddb_file::parse_archived_snapshot_key(key))
             .map(|(_, time)| time)
@@ -661,7 +632,6 @@ mod tests {
         times.sort_unstable();
         times
     }
-
     fn remove(prefixes: &(String, String), new: u64, keep: usize) -> Result<usize, BackendError> {
         remove_old_backups(
             &LocalBackend,
@@ -671,33 +641,30 @@ mod tests {
             Path::new("data.rdb"),
         )
     }
-
     #[test]
     fn only_old_scheduled_backups_are_removed() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let prefixes = backups(folder.path(), &[false, true, true, false, true, true]);
-        assert_eq!(remove(&prefixes, 6, 2).expect("remove"), 2);
+        assert_eq!(remove(&prefixes, 6, 2).expect(""), 2);
         assert_eq!(left(&prefixes.0), [1, 4, 5, 6]);
-        assert_eq!(remove(&prefixes, 6, 2).expect("again"), 0);
+        assert_eq!(remove(&prefixes, 6, 2).expect(""), 0);
     }
-
     #[test]
     fn nothing_is_removed_if_the_new_backup_cannot_be_read() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let prefixes = backups(folder.path(), &[true, true, true]);
         let new = reddb_file::archived_snapshot_key(&prefixes.0, 3, 3);
-        std::fs::write(&new, "backup").expect("cut the new backup");
+        std::fs::write(&new, "backup").expect("");
         remove(&prefixes, 3, 1).expect_err("the new backup is damaged");
         assert_eq!(left(&prefixes.0), [1, 2, 3]);
     }
-
     #[test]
     fn a_backup_that_archived_wal_builds_on_stays() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let prefixes = backups(folder.path(), &[true, true, true]);
         let segment = reddb_file::archived_wal_segment_key(&prefixes.1, 11, 20);
-        std::fs::write(segment, "[]").expect("segment");
-        assert_eq!(remove(&prefixes, 3, 1).expect("remove"), 1);
-        assert_eq!(left(&prefixes.0), [1, 3], "1 has the base LSN 10");
+        std::fs::write(segment, "[]").expect("");
+        assert_eq!(remove(&prefixes, 3, 1).expect(""), 1);
+        assert_eq!(left(&prefixes.0), [1, 3]);
     }
 }

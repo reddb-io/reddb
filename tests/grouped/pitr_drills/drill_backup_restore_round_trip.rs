@@ -70,7 +70,7 @@ fn round_trip_restore_replays_full_wal_history() {
             .collect();
         let meta = archive_change_records(&LocalBackend, &wal_prefix, &records, prev.clone())
             .unwrap()
-            .expect("archived");
+            .expect("");
         prev = meta.sha256.clone();
         max_archived_lsn = max_archived_lsn.max(meta.lsn_end);
     }
@@ -78,21 +78,10 @@ fn round_trip_restore_replays_full_wal_history() {
     std::fs::remove_file(&primary_path).unwrap();
     assert!(!primary_path.exists());
     let recovery = PointInTimeRecovery::new(Arc::new(LocalBackend), snapshot_prefix, wal_prefix);
-    let result = recovery
-        .restore_to(0, &restore_path)
-        .expect("restore must succeed against intact chain");
-    assert_eq!(result.snapshot_used, 1, "snapshot 1 must be used as base");
-    assert_eq!(
-        result.wal_segments_replayed, 2,
-        "both archived segments must replay"
-    );
-    assert_eq!(
-        result.records_applied, total_records,
-        "all {total_records} records must apply"
-    );
-    assert_eq!(
-        result.recovered_to_lsn, max_archived_lsn,
-        "recovered LSN must reach the last archived LSN"
-    );
-    assert!(restore_path.exists(), "restored DB file must be on disk");
+    let result = recovery.restore_to(0, &restore_path).expect("");
+    assert_eq!(result.snapshot_used, 1);
+    assert_eq!(result.wal_segments_replayed, 2);
+    assert_eq!(result.records_applied, total_records);
+    assert_eq!(result.recovered_to_lsn, max_archived_lsn);
+    assert!(restore_path.exists());
 }

@@ -135,7 +135,7 @@ fn text(args: &[Value], at: usize) -> Option<&str> {
 }
 
 fn denied(reason: String) -> RedDBError {
-    RedDBError::Query(format!("permission denied: {reason}"))
+    crate::err!(Query, "permission denied: {reason}")
 }
 
 struct Caller<'a> {
@@ -149,19 +149,18 @@ impl<'a> Caller<'a> {
             return Ok(None);
         }
         let runtime = begin_universal_source_read().ok_or_else(|| {
-            RedDBError::Query(format!(
+            crate::err!(
+                Query,
                 "permission denied: {function} cannot tell who runs the statement"
-            ))
+            )
         })?;
         Ok(Some(Self { function, runtime }))
     }
-
     fn may_select(&self, table: &str) -> RedDBResult<()> {
         let select = QueryExpr::Table(TableQuery::new(table));
         self.runtime.validate_vault_table_access(&select)?;
         self.runtime.check_query_privilege(&select).map_err(denied)
     }
-
     fn may_aggregate<'c>(
         &self,
         source: &str,
@@ -170,21 +169,14 @@ impl<'a> Caller<'a> {
         let columns = columns.into_iter().filter(|column| *column != "*");
         self.may_read(source, columns.chain(["ts", "timestamp"]))
     }
-
     fn may_read<'c>(&self, table: &str, columns: impl Iterator<Item = &'c str>) -> RedDBResult<()> {
         let (function, runtime) = (self.function, &self.runtime);
         self.may_select(table)?;
-        if runtime.is_rls_enabled(table) {
-            return Err(RedDBError::Query(format!(
-                "permission denied: {function} reads all rows of `{table}`, which has tenancy or row policies; use SELECT"
-            )));
-        }
+        crate::bail_if!(runtime.is_rls_enabled(table), Query, "permission denied: {function} reads all rows of `{table}`, which has tenancy or row policies; use SELECT");
         let columns: Vec<&str> = columns.filter(|column| !column.is_empty()).collect();
         if let Some(plan) = runtime.masking_plan_for_caller(table) {
             if let Some(column) = columns.iter().find(|column| plan.covers(column)) {
-                return Err(RedDBError::Query(format!(
-                    "permission denied: {function} cannot mask column `{column}` of `{table}`; use SELECT"
-                )));
+                crate::bail!(Query, "permission denied: {function} cannot mask column `{column}` of `{table}`; use SELECT");
             }
         }
         let stored = match runtime.db().store().get_collection(table) {
@@ -200,7 +192,6 @@ impl<'a> Caller<'a> {
         }
         runtime.check_insert_conflict_select_columns(table, names)
     }
-
     fn may_change(&self, action: &str, object: &str) -> RedDBResult<()> {
         let Some(auth_store) = self.runtime.inner.auth_store.read().clone() else {
             return Ok(());

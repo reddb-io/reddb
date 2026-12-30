@@ -35,7 +35,6 @@ impl Spend {
         };
         Self::from_prices(limit, &prices)
     }
-
     fn from_prices(limit: Option<u64>, prices: &str) -> RedDBResult<Self> {
         let prices = if prices.is_empty() {
             None
@@ -50,11 +49,9 @@ impl Spend {
             prices,
         })
     }
-
     pub fn used_usd(&self) -> f64 {
         self.used.get() as f64 / PICOS_PER_USD as f64
     }
-
     pub fn transport(&self, runtime: &RedDBRuntime) -> AiTransport {
         let mut config = AiTransportConfig::from_runtime(runtime);
         if self.limit.is_some() {
@@ -62,7 +59,6 @@ impl Spend {
         }
         AiTransport::new(config).for_ask()
     }
-
     fn rates(&self, provider: &str, model: &str) -> RedDBResult<Rates> {
         let Some(prices) = &self.prices else {
             return Ok(Rates {
@@ -89,7 +85,6 @@ impl Spend {
             output: rate("output")?,
         })
     }
-
     pub fn exhausted(&self) -> RedDBError {
         super::cost_guard_rejection_to_error(
             LimitKind::QueryBudget,
@@ -99,7 +94,6 @@ impl Spend {
             ),
         )
     }
-
     pub fn reserve(
         &self,
         provider: &str,
@@ -166,7 +160,6 @@ impl Reservation<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn exact_fit_refunds_only_reported_usage_and_leaves_failed_attempts_charged() {
         let spend = Spend::from_prices(Some(100), "").unwrap();
@@ -182,7 +175,6 @@ mod tests {
         assert_eq!(spend.used.get(), 100 * MILLION);
         assert!(spend.reserve("a", "m", 1, 0).is_err());
     }
-
     #[test]
     fn rates_follow_the_actual_model_and_fail_closed_when_missing() {
         let rates = r#"{"p/a":{"input":0.5,"output":2},"p/b":{"input":1,"output":3}}"#;
@@ -197,7 +189,6 @@ mod tests {
         assert_eq!(spend.used.get(), 20 * MILLION);
         assert!(Spend::from_prices(Some(1), "bad json").is_err());
     }
-
     #[test]
     fn usage_above_the_estimate_stops_further_dispatch() {
         let spend = Spend::from_prices(Some(100), "").unwrap();

@@ -34,21 +34,18 @@ impl RefTarget {
             row_id,
         }
     }
-
     pub fn node(collection: impl Into<String>, node_id: EntityId) -> Self {
         Self::Node {
             collection: collection.into(),
             node_id,
         }
     }
-
     pub fn vector(collection: impl Into<String>, vector_id: EntityId) -> Self {
         Self::Vector {
             collection: collection.into(),
             vector_id,
         }
     }
-
     pub fn collection(&self) -> &str {
         match self {
             Self::TableRow { table, .. } => table,
@@ -58,7 +55,6 @@ impl RefTarget {
             | Self::Entity { collection, .. } => collection,
         }
     }
-
     pub fn entity_id(&self) -> EntityId {
         match self {
             Self::TableRow { row_id, .. } => EntityId(*row_id),
@@ -103,25 +99,21 @@ impl MetadataValue {
             Self::References(_) => MetadataType::References,
         }
     }
-
     pub fn is_reference(&self) -> bool {
         matches!(self, Self::Reference(_) | Self::References(_))
     }
-
     pub fn as_reference(&self) -> Option<&RefTarget> {
         match self {
             Self::Reference(r) => Some(r),
             _ => None,
         }
     }
-
     pub fn as_references(&self) -> Option<&[RefTarget]> {
         match self {
             Self::References(refs) => Some(refs),
             _ => None,
         }
     }
-
     pub fn to_value(&self) -> Value {
         match self {
             Self::Null => Value::Null,
@@ -145,7 +137,6 @@ impl MetadataValue {
             }
         }
     }
-
     pub fn from_value(value: &Value) -> Self {
         match value {
             Value::Null => Self::Null,
@@ -159,7 +150,6 @@ impl MetadataValue {
             _ => Self::Null,
         }
     }
-
     pub fn matches(&self, filter: &MetadataFilter) -> bool {
         match filter {
             MetadataFilter::Eq(v) => self == v,
@@ -210,7 +200,6 @@ impl MetadataValue {
             }
         }
     }
-
     fn compare(&self, other: &Self) -> Option<std::cmp::Ordering> {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Some(a.cmp(b)),
@@ -267,39 +256,30 @@ impl Metadata {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_fields(fields: HashMap<String, MetadataValue>) -> Self {
         Self { fields }
     }
-
     pub fn set(&mut self, key: impl Into<String>, value: MetadataValue) {
         self.fields.insert(key.into(), value);
     }
-
     pub fn get(&self, key: &str) -> Option<&MetadataValue> {
         self.fields.get(key)
     }
-
     pub fn remove(&mut self, key: &str) -> Option<MetadataValue> {
         self.fields.remove(key)
     }
-
     pub fn has(&self, key: &str) -> bool {
         self.fields.contains_key(key)
     }
-
     pub fn len(&self) -> usize {
         self.fields.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
     }
-
     pub fn iter(&self) -> impl Iterator<Item = (&String, &MetadataValue)> {
         self.fields.iter()
     }
-
     pub fn matches_all(&self, filters: &[(String, MetadataFilter)]) -> bool {
         filters.iter().all(|(key, filter)| {
             if let Some(value) = self.get(key) {
@@ -309,7 +289,6 @@ impl Metadata {
             }
         })
     }
-
     pub fn matches_any(&self, filters: &[(String, MetadataFilter)]) -> bool {
         filters.iter().any(|(key, filter)| {
             if let Some(value) = self.get(key) {
@@ -319,7 +298,6 @@ impl Metadata {
             }
         })
     }
-
     pub fn merge(&mut self, other: Metadata) {
         for (key, value) in other.fields {
             self.fields.insert(key, value);
@@ -345,7 +323,6 @@ impl MetadataFields {
         let at = self.position(key).ok()?;
         Some(&self.0[at].1)
     }
-
     fn position(&self, key: &str) -> Result<usize, usize> {
         self.0.binary_search_by(|(name, _)| (**name).cmp(key))
     }
@@ -360,7 +337,6 @@ impl MetadataStorage {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn set(&mut self, entity_id: EntityId, key: impl Into<String>, value: MetadataValue) {
         let key = key.into();
         let fields = self.entities.entry(entity_id).or_default();
@@ -373,15 +349,12 @@ impl MetadataStorage {
             }
         }
     }
-
     pub fn get(&self, entity_id: EntityId, key: &str) -> Option<MetadataValue> {
         self.fields(entity_id)?.get(key).cloned()
     }
-
     pub fn fields(&self, entity_id: EntityId) -> Option<&MetadataFields> {
         self.entities.get(&entity_id)
     }
-
     pub fn get_all(&self, entity_id: EntityId) -> Metadata {
         let fields = self.fields(entity_id).map(|fields| {
             fields
@@ -392,7 +365,6 @@ impl MetadataStorage {
         });
         Metadata::with_fields(fields.unwrap_or_default())
     }
-
     pub fn set_all(&mut self, entity_id: EntityId, metadata: &Metadata) {
         if metadata.is_empty() {
             self.remove_all(entity_id);
@@ -405,11 +377,9 @@ impl MetadataStorage {
         fields.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         self.entities.insert(entity_id, MetadataFields(fields));
     }
-
     pub fn remove_all(&mut self, entity_id: EntityId) {
         self.entities.remove(&entity_id);
     }
-
     fn filter(&self, key: &str, test: impl Fn(&MetadataValue) -> bool) -> Vec<EntityId> {
         let mut results: Vec<EntityId> = self
             .entities
@@ -420,21 +390,18 @@ impl MetadataStorage {
         results.sort_unstable();
         results
     }
-
     pub fn filter_int_range(&self, key: &str, min: Option<i64>, max: Option<i64>) -> Vec<EntityId> {
         self.filter(key, |value| {
             matches!(value, MetadataValue::Int(value)
                 if min.is_none_or(|min| *value >= min) && max.is_none_or(|max| *value <= max))
         })
     }
-
     pub fn filter_string_prefix(&self, key: &str, prefix: &str) -> Vec<EntityId> {
         self.filter(
             key,
             |value| matches!(value, MetadataValue::String(value) if value.starts_with(prefix)),
         )
     }
-
     pub fn filter_eq(&self, key: &str, value: &MetadataValue) -> Vec<EntityId> {
         self.filter(key, |stored| match (stored, value) {
             (MetadataValue::Float(stored), MetadataValue::Float(value)) => {
@@ -446,11 +413,9 @@ impl MetadataStorage {
             (stored, value) => stored == value,
         })
     }
-
     pub fn entity_count(&self) -> usize {
         self.entities.len()
     }
-
     pub fn value_count(&self) -> usize {
         self.entities
             .values()
@@ -505,24 +470,17 @@ impl From<Vec<RefTarget>> for MetadataValue {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_metadata_storage() {
         let mut storage = MetadataStorage::new();
         let entity_id = EntityId::new(1);
-
-        storage.set(
-            entity_id,
-            "name",
-            MetadataValue::String("Alice".to_string()),
-        );
+        storage.set(entity_id, "name", MetadataValue::String("Alice".into()));
         storage.set(entity_id, "age", MetadataValue::Int(25));
         storage.set(entity_id, "active", MetadataValue::Bool(true));
         storage.set(entity_id, "score", MetadataValue::Float(95.5));
-
         assert_eq!(
             storage.get(entity_id, "name"),
-            Some(MetadataValue::String("Alice".to_string()))
+            Some(MetadataValue::String("Alice".into()))
         );
         assert_eq!(storage.get(entity_id, "age"), Some(MetadataValue::Int(25)));
         assert_eq!(
@@ -530,7 +488,6 @@ mod tests {
             Some(MetadataValue::Bool(true))
         );
     }
-
     #[test]
     fn fields_are_replaced_kept_apart_and_removed() {
         let mut storage = MetadataStorage::new();
@@ -543,7 +500,7 @@ mod tests {
         all.set("gone", MetadataValue::Null);
         storage.set_all(first, &all);
         assert_eq!(storage.get_all(first).fields, all.fields);
-        let fields = storage.fields(first).expect("fields");
+        let fields = storage.fields(first).expect("");
         for (key, value) in all.iter() {
             assert_eq!(fields.get(key), Some(value));
         }
@@ -561,7 +518,6 @@ mod tests {
             storage.filter_int_range("b", Some(2), None),
             [first, second]
         );
-
         storage.set_all(first, &Metadata::new());
         assert_eq!(storage.entity_count(), 1);
         assert!(storage.fields(first).is_none());
@@ -569,72 +525,60 @@ mod tests {
         storage.remove_all(second);
         assert_eq!((storage.entity_count(), storage.value_count()), (0, 0));
     }
-
     #[test]
     fn test_int_range_filter() {
         let mut storage = MetadataStorage::new();
-
         for i in 0..10 {
             storage.set(EntityId::new(i), "value", MetadataValue::Int(i as i64 * 10));
         }
-
         let results = storage.filter_int_range("value", Some(30), Some(70));
         assert_eq!(results.len(), 5);
     }
-
     #[test]
     fn test_string_prefix_filter() {
         let mut storage = MetadataStorage::new();
-
         storage.set(
             EntityId::new(1),
             "name",
-            MetadataValue::String("Alice".to_string()),
+            MetadataValue::String("Alice".into()),
         );
         storage.set(
             EntityId::new(2),
             "name",
-            MetadataValue::String("Bob".to_string()),
+            MetadataValue::String("Bob".into()),
         );
         storage.set(
             EntityId::new(3),
             "name",
-            MetadataValue::String("Alicia".to_string()),
+            MetadataValue::String("Alicia".into()),
         );
-
         let results = storage.filter_string_prefix("name", "Ali");
         assert_eq!(results.len(), 2);
     }
-
     #[test]
     fn test_metadata_matches() {
         let mut meta = Metadata::new();
-        meta.set("status", MetadataValue::String("active".to_string()));
+        meta.set("status", MetadataValue::String("active".into()));
         meta.set("count", MetadataValue::Int(5));
-
         let filters = vec![
             (
                 "status".to_string(),
-                MetadataFilter::Eq(MetadataValue::String("active".to_string())),
+                MetadataFilter::Eq(MetadataValue::String("active".into())),
             ),
             (
                 "count".to_string(),
                 MetadataFilter::Gt(MetadataValue::Int(3)),
             ),
         ];
-
         assert!(meta.matches_all(&filters));
     }
-
     #[test]
     fn test_get_all_metadata() {
         let mut storage = MetadataStorage::new();
         let entity_id = EntityId::new(1);
-
         storage.set(entity_id, "a", MetadataValue::Int(1));
-        storage.set(entity_id, "b", MetadataValue::String("hello".to_string()));
+        storage.set(entity_id, "b", MetadataValue::String("hello".into()));
         storage.set(entity_id, "c", MetadataValue::Bool(true));
-
         let metadata = storage.get_all(entity_id);
         assert_eq!(metadata.len(), 3);
         assert!(metadata.has("a"));

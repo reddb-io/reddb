@@ -72,7 +72,6 @@ impl ClientError {
             message: message.into(),
         }
     }
-
     pub fn unsupported_scheme(scheme: impl AsRef<str>) -> Self {
         Self::new(
             ErrorCode::UnsupportedScheme,
@@ -82,7 +81,6 @@ impl ClientError {
             ),
         )
     }
-
     pub fn feature_disabled(feature: &str) -> Self {
         Self::new(
             ErrorCode::FeatureDisabled,

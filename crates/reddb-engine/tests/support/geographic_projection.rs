@@ -6,9 +6,9 @@ fn column(name: &str) -> Projection {
 }
 fn close(value: Option<Value>, expected: f64) {
     let Some(Value::Float(actual)) = value else {
-        panic!("expected geographic float, got {value:?}")
+        panic!("{value:?}")
     };
-    assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+    assert!((actual - expected).abs() < 1e-5);
 }
 
 pub(super) fn aliases_and_operations() {
@@ -95,18 +95,15 @@ pub(super) fn argument_forms() {
     let resolve = |argument: &Projection| eval_projection_value_with_host(&host, argument, &source);
     assert_eq!(
         resolve_geo_arg(&column("lat"), &source, &resolve),
-        Some((0.0, 1.0)),
-        "retain legacy longitude alias priority"
+        Some((0.0, 1.0))
     );
     assert_eq!(
         resolve_geo_arg(&column("longitude"), &source, &resolve),
-        None,
-        "only latitude siblings form a point in the native column path"
+        None
     );
     assert_eq!(
         resolve_geo_arg(&column("POINT:91:0"), &source, &resolve),
-        Some((91.0, 0.0)),
-        "sentinel literals retain native parsing rather than stored-value validation"
+        Some((91.0, 0.0))
     );
     for name in [
         "GEO_DISTANCE",
@@ -124,8 +121,7 @@ pub(super) fn argument_forms() {
         ] {
             assert_eq!(
                 evaluate_scalar_function_with_host(&host, name, &arguments, &source),
-                None,
-                "{name}"
+                None
             );
         }
     }
@@ -143,18 +139,15 @@ pub(super) fn input_policy() {
     let resolve = |argument: &Projection| eval_projection_value_with_host(&host, argument, &source);
     assert_eq!(
         resolve_geo_arg(&column("point"), &source, &resolve),
-        Some((0.0, 0.0)),
-        "native direct-column lookup stays outside argument admission"
+        Some((0.0, 0.0))
     );
     assert_eq!(
         resolve_geo_arg(&Projection::Field(field("point"), None), &source, &resolve),
-        None,
-        "field projections retain input admission"
+        None
     );
     assert_eq!(
         resolve_geo_arg(&column("protected"), &source, &resolve),
-        None,
-        "a raw secret wrapper is never a point"
+        None
     );
     assert_eq!(
         evaluate_scalar_function_with_host(
@@ -168,15 +161,14 @@ pub(super) fn input_policy() {
             ],
             &source
         ),
-        None,
-        "numeric arguments retain host admission"
+        None
     );
 }
 
 pub(super) fn verify_recovered(host: &Host<'_>, records: &[UnifiedRecord], updated: bool) {
     let columns = projections("SELECT GEO_DISTANCE(0, 0, 0, quantity) AS arc, VINCENTY(0, 0, 0, quantity) AS ellipsoid, GEO_BEARING(0, 0, 0, quantity) AS bearing_value, GEO_MIDPOINT(0, 0, 0, quantity) AS center FROM orders");
     for (index, source) in records.iter().enumerate() {
-        let record = project(host, source, &columns).expect("recovered geographic scalars");
+        let record = project(host, source, &columns).expect("");
         let quantities = if updated { [4, 3] } else { [3, 2] };
         close(
             record.get("arc").cloned(),

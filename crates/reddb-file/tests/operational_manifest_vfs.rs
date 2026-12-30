@@ -155,7 +155,6 @@ fn interrupted_retention_batch_stays_pending_until_deletions_succeed() {
             AppendOnlySegmentState::Active
         ]
     );
-
     vfs.fail_segment_removal.store(4, Ordering::SeqCst);
     assert!(manifest.recover_or_bootstrap(&[]).is_err());
     assert!(paths[1].exists());
@@ -195,7 +194,6 @@ impl RecordingVfs {
     fn events(&self) -> Vec<String> {
         self.events.lock().unwrap().clone()
     }
-
     fn record(&self, event: impl Into<String>) {
         self.events.lock().unwrap().push(event.into());
     }
@@ -215,19 +213,15 @@ impl VfsFile for RecordingFile {
             vfs: self.vfs.clone(),
         })
     }
-
     fn same_file(&self, other: &Self) -> io::Result<bool> {
         self.file.same_file(&other.file)
     }
-
     fn file_len(&self) -> io::Result<u64> {
         self.file.file_len()
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         self.file.set_len(len)
     }
-
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
         self.vfs.record(format!("write:{}", self.path));
         if self.path.ends_with("manifest.json.next")
@@ -246,7 +240,6 @@ impl VfsFile for RecordingFile {
         }
         self.file.write_all(buf)
     }
-
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.path.ends_with("manifest.records") {
             let attempt = self.vfs.manifest_reads.fetch_add(1, Ordering::SeqCst) + 1;
@@ -259,11 +252,9 @@ impl VfsFile for RecordingFile {
         }
         self.file.read(buf)
     }
-
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         self.file.seek(pos)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         self.vfs.record(format!("sync_file:{}", self.path));
         if self.path.ends_with("manifest.records")
@@ -279,32 +270,28 @@ impl VfsFile for RecordingFile {
 fn journal_and_head_failures_preserve_legacy_and_current_generations() {
     for legacy in [true, false] {
         for fail_sync in [true, false] {
-            let directory = tempfile::tempdir().expect("temp directory");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("data.rdb");
             let vfs = RecordingVfs::default();
             let manifest = OperationalManifest::with_vfs(&path, vfs.clone());
-            manifest.create_collection("live").expect("create");
+            manifest.create_collection("live").expect("");
             let head = manifest.current_manifest_path_for_test();
             if legacy {
-                std::fs::write(
-                    &head,
-                    manifest.legacy_manifest_bytes_for_test().expect("fixture"),
-                )
-                .expect("legacy head");
+                std::fs::write(&head, manifest.legacy_manifest_bytes_for_test().expect(""))
+                    .expect("");
             }
-            let before = std::fs::read(&head).expect("head");
+            let before = std::fs::read(&head).expect("");
             vfs.fail_journal_sync.store(fail_sync, Ordering::SeqCst);
             vfs.fail_head_write.store(!fail_sync, Ordering::SeqCst);
             assert!(manifest.create_collection("new").is_err());
-            assert_eq!(std::fs::read(&head).expect("head"), before);
+            assert_eq!(std::fs::read(&head).expect(""), before);
             drop(manifest);
             let cold = OperationalManifest::with_vfs(&path, vfs);
-            cold.recover_or_bootstrap(&[]).expect("cold recovery");
+            cold.recover_or_bootstrap(&[]).expect("");
             assert!(cold.collection_path_for_test("live").exists());
-            cold.create_collection("new").expect("retry");
+            cold.create_collection("new").expect("");
             let cold = OperationalManifest::for_db_path(&path);
-            cold.recover_or_bootstrap(&[])
-                .expect("second cold recovery");
+            cold.recover_or_bootstrap(&[]).expect("");
             assert!(cold.collection_path_for_test("live").exists());
             assert!(cold.collection_path_for_test("new").exists());
         }
@@ -341,7 +328,6 @@ fn interrupted_streamed_manifest_write_preserves_previous_generation_on_recovery
     assert_eq!(std::fs::read(&current_path).unwrap(), previous);
     vfs.fail_manifest_write_at.store(0, Ordering::SeqCst);
     drop(manifest);
-
     let reopened = OperationalManifest::with_vfs(&db_path, vfs.clone());
     let reads = vfs.manifest_reads.load(Ordering::SeqCst);
     vfs.fail_manifest_read_at.store(reads + 2, Ordering::SeqCst);
@@ -364,7 +350,6 @@ fn interrupted_streamed_manifest_write_preserves_previous_generation_on_recovery
 
 impl Vfs for RecordingVfs {
     type File = RecordingFile;
-
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Self::File> {
         self.record(format!("open:{}", path.display()));
         StdVfs.open(path, mode).map(|file| RecordingFile {
@@ -373,7 +358,6 @@ impl Vfs for RecordingVfs {
             vfs: self.clone(),
         })
     }
-
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         self.record(format!("rename:{}->{}", from.display(), to.display()));
         let is_manifest = from
@@ -393,7 +377,6 @@ impl Vfs for RecordingVfs {
         }
         Ok(())
     }
-
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         self.record(format!("sync_dir:{}", dir.display()));
         if self.manifest_renamed.swap(false, Ordering::SeqCst)
@@ -405,16 +388,13 @@ impl Vfs for RecordingVfs {
         }
         StdVfs.sync_dir(dir)
     }
-
     fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
         self.record(format!("create_dir_all:{}", dir.display()));
         StdVfs.create_dir_all(dir)
     }
-
     fn read_dir(&self, dir: &Path) -> io::Result<Vec<VfsDirEntry>> {
         StdVfs.read_dir(dir)
     }
-
     fn remove_file(&self, path: &Path) -> io::Result<()> {
         self.record(format!("remove_file:{}", path.display()));
         if path
@@ -428,16 +408,13 @@ impl Vfs for RecordingVfs {
         }
         StdVfs.remove_file(path)
     }
-
     fn remove_dir_all(&self, path: &Path) -> io::Result<()> {
         self.record(format!("remove_dir_all:{}", path.display()));
         StdVfs.remove_dir_all(path)
     }
-
     fn exists(&self, path: &Path) -> bool {
         StdVfs.exists(path)
     }
-
     fn is_file(&self, path: &Path) -> bool {
         StdVfs.is_file(path)
     }
@@ -459,7 +436,6 @@ fn interrupted_collection_rename_keeps_old_manifest_and_can_retry() {
         .unwrap()
         .join("manifest.json");
     let before = std::fs::read(&manifest_path).unwrap();
-
     vfs.fail_manifest_rename.store(true, Ordering::SeqCst);
     assert!(manifest
         .rename_collections(&[("red_config", "red.config")])
@@ -495,7 +471,6 @@ fn collection_rename_can_retry_after_publication_sync_error() {
     let marker = manifest.collection_path_for_test("red_config");
     std::fs::write(&marker, b"existing data").unwrap();
     vfs.fail_after_manifest_rename.store(true, Ordering::SeqCst);
-
     assert!(manifest
         .rename_collections(&[("red_config", "red.config")])
         .is_err());
@@ -514,24 +489,19 @@ fn collection_create_orders_physical_durability_before_manifest_publication() {
     let db_path = directory.path().join("data.rdb");
     let vfs = RecordingVfs::default();
     let manifest = OperationalManifest::with_vfs(&db_path, vfs.clone());
-
     manifest.create_collection("users").unwrap();
-
     let events = vfs.events();
     let physical_sync = events
         .iter()
         .position(|event| event.contains("sync_file:") && event.ends_with("users.rcol"))
-        .expect("collection file must be made durable");
+        .expect("");
     let manifest_rename = events
         .iter()
         .position(|event| {
             event.contains("manifest.json.next->") && event.ends_with("manifest.json")
         })
-        .expect("manifest must be atomically published");
-    assert!(
-        physical_sync < manifest_rename,
-        "physical file must be durable before manifest publication: {events:?}"
-    );
+        .expect("");
+    assert!(physical_sync < manifest_rename);
 }
 
 #[test]
@@ -542,27 +512,22 @@ fn collection_drop_publishes_pending_before_removing_the_physical_file() {
     let manifest = OperationalManifest::with_vfs(&db_path, vfs.clone());
     manifest.create_collection("users").unwrap();
     let events_before_drop = vfs.events().len();
-
     let drop = manifest.prepare_collection_drop("users").unwrap();
     drop.finish().unwrap();
-
     let events = &vfs.events()[events_before_drop..];
     let pending_publish = events
         .iter()
         .position(|event| event.contains("manifest.json.next->"))
-        .expect("pending-drop manifest must be published");
+        .expect("");
     let physical_remove = events
         .iter()
         .position(|event| event.contains("remove_file:") && event.ends_with("users.rcol"))
-        .expect("collection file must be removed");
+        .expect("");
     let final_publish = events
         .iter()
         .rposition(|event| event.contains("manifest.json.next->"))
-        .expect("final manifest must be published");
-    assert!(
-        pending_publish < physical_remove && physical_remove < final_publish,
-        "drop must publish pending, remove physical, then publish final: {events:?}"
-    );
+        .expect("");
+    assert!(pending_publish < physical_remove && physical_remove < final_publish);
 }
 
 #[test]
@@ -575,13 +540,9 @@ fn manifest_write_path_has_one_file_owned_ordering_site() {
         let source = std::fs::read_to_string(root.join(relative)).unwrap();
         let production = source.split("#[cfg(test)]").next().unwrap();
         for forbidden in ["std::fs", "fs::", "File::", "OpenOptions"] {
-            assert!(
-                !production.contains(forbidden),
-                "manifest writes must use Vfs; found {forbidden:?} in {relative}"
-            );
+            assert!(!production.contains(forbidden));
         }
     }
-
     let server_root = root.join("../reddb-server/src");
     for relative in [
         "storage/unified/store/impl_entities.rs",
@@ -593,10 +554,7 @@ fn manifest_write_path_has_one_file_owned_ordering_site() {
             "publish_operational_collection_pending_drop",
             "publish_operational_collection_drop_finished",
         ] {
-            assert!(
-                !source.contains(forbidden),
-                "manifest phase reconstruction returned in {relative}: {forbidden}"
-            );
+            assert!(!source.contains(forbidden));
         }
     }
 }

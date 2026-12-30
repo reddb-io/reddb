@@ -43,18 +43,15 @@ impl FixedCapacityFile {
             position: 0,
         })
     }
-
     pub fn capacity(&self) -> u64 {
         self.shared.capacity
     }
-
     fn lock(&self) -> io::Result<MutexGuard<'_, File>> {
         self.shared
             .file
             .lock()
             .map_err(|_| io::Error::other("fixed-capacity file lock poisoned"))
     }
-
     fn checked_end(&self, bytes: u64) -> io::Result<u64> {
         self.position
             .checked_add(bytes)
@@ -67,18 +64,15 @@ impl VfsFile for FixedCapacityFile {
     fn max_read_buffer_bytes(&self) -> usize {
         crate::engine::storage::page::PAGE_SIZE
     }
-
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             shared: Arc::clone(&self.shared),
             position: self.position,
         })
     }
-
     fn same_file(&self, other: &Self) -> io::Result<bool> {
         Ok(Arc::ptr_eq(&self.shared, &other.shared))
     }
-
     fn file_len(&self) -> io::Result<u64> {
         self.shared
             .logical_len
@@ -86,7 +80,6 @@ impl VfsFile for FixedCapacityFile {
             .map(|len| *len)
             .map_err(|_| io::Error::other("fixed-capacity length lock poisoned"))
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
         if len > self.shared.capacity {
             return Err(capacity_error("set length", 0, len, self.shared.capacity));
@@ -105,7 +98,6 @@ impl VfsFile for FixedCapacityFile {
         *logical_len = len;
         Ok(())
     }
-
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
         offset
             .checked_add(len)
@@ -113,7 +105,6 @@ impl VfsFile for FixedCapacityFile {
             .map(|_| ())
             .ok_or_else(|| capacity_error("reserve", offset, len, self.shared.capacity))
     }
-
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         let end = self.checked_end(bytes.len() as u64)?;
         let mut file = self.lock()?;
@@ -129,7 +120,6 @@ impl VfsFile for FixedCapacityFile {
         self.position = end;
         Ok(())
     }
-
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let remaining = self.file_len()?.saturating_sub(self.position);
         let admitted = usize::try_from(remaining)
@@ -142,7 +132,6 @@ impl VfsFile for FixedCapacityFile {
         self.position += count as u64;
         Ok(count)
     }
-
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         let next = match position {
             SeekFrom::Start(offset) => Some(offset),
@@ -154,11 +143,9 @@ impl VfsFile for FixedCapacityFile {
         self.position = next;
         Ok(next)
     }
-
     fn sync_all(&self) -> io::Result<()> {
         self.lock()?.sync_all()
     }
-
     fn sync_data(&self) -> io::Result<()> {
         self.lock()?.sync_data()
     }

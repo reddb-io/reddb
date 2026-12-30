@@ -26,42 +26,36 @@ pub(crate) fn request(rt: &RedDBRuntime, params: &JsonValue) -> JsonValue {
 }
 
 fn dispatch(rt: &RedDBRuntime, params: &JsonValue) -> Result<HttpResponse> {
-    if rt.connection_in_transaction(crate::runtime::impl_core::current_connection_id()) {
-        return Err(json_error(
-            409,
-            "Commit or roll back the SQL transaction first",
-        ));
-    }
+    crate::bail_if!(
+        rt.connection_in_transaction(crate::runtime::impl_core::current_connection_id()),
+        json_error(409, "Commit or roll back the SQL transaction first",)
+    );
     let text = |key| params.get(key).and_then(JsonValue::as_str).ok_or_else(bad);
     let method = text("method")?;
     let target = text("path")?;
     let body = text("body")?.as_bytes();
     let prefer = text("prefer")?;
-    if body.len() > MAX_BODY_BYTES {
-        return Err(json_error(413, "Body too large"));
-    }
-    if target.len() > 4608 || prefer.len() > 256 {
-        return Err(bad());
-    }
+    crate::bail_if!(
+        body.len() > MAX_BODY_BYTES,
+        json_error(413, "Body too large")
+    );
+    crate::bail_if!(target.len() > 4608 || prefer.len() > 256, bad());
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let route = path.strip_prefix("/rest/v1/").ok_or_else(missing)?;
     let parts: Vec<_> = route.split('/').collect();
-    if parts.len() > 3 || !parts.iter().all(|part| valid_segment(part)) {
-        return Err(bad());
-    }
+    crate::bail_if!(
+        parts.len() > 3 || !parts.iter().all(|part| valid_segment(part)),
+        bad()
+    );
     let name = parts[0];
     let source = params.get("resources").ok_or_else(bad)?.to_string_compact();
-    if source.len() > 65536 {
-        return Err(bad());
-    }
+    crate::bail_if!(source.len() > 65536, bad());
     let catalog: Catalog = serde_json::from_str(&source).map_err(|_| bad())?;
     let spec = catalog
         .get(name)
         .filter(|s| !s.nested_only)
         .ok_or_else(missing)?;
-    if catalog.len() > 16 {
-        return Err(bad());
-    }
+    crate::bail_if!(catalog.len() > 16, bad());
     for (table, resource) in &catalog {
         resource.validate(table)?;
         validate_table(rt, &catalog, table)?;
@@ -70,14 +64,10 @@ fn dispatch(rt: &RedDBRuntime, params: &JsonValue) -> Result<HttpResponse> {
     let headers = Args::from([("prefer".into(), prefer.into())]);
     let _live_policies = crate::runtime::execution_context::UncachedResults::enter();
     if method == "GET" {
-        if !body.is_empty() {
-            return Err(bad());
-        }
+        crate::bail_if!(!body.is_empty(), bad());
         read::get(rt, &catalog, spec, name, &parts[1..], path, &headers, &opts)
     } else {
-        if !opts.is_empty() {
-            return Err(bad());
-        }
+        crate::bail_if!(!opts.is_empty(), bad());
         write::mutate(rt, method, name, spec, &parts[1..], body, &headers)
     }
 }

@@ -58,7 +58,6 @@ pub fn project_runtime_record_with_host<H: ProjectionHost>(
     record.edges = source.edges.clone();
     record.paths = source.paths.clone();
     record.vector_results = source.vector_results.clone();
-
     if select_all {
         for key in visible_value_keys(source) {
             if let Some(value) = source.get(key.as_str()) {
@@ -67,12 +66,10 @@ pub fn project_runtime_record_with_host<H: ProjectionHost>(
             }
         }
     }
-
     for (projection_index, projection) in projections.iter().enumerate() {
         if matches!(projection, Projection::All) {
             continue;
         }
-
         let label = projection_name(projection);
         let sensitive = projection_uses_secret(projection, source, table_name, table_alias);
         if let Some(expression) = host.canonical_expression(projection_index) {
@@ -143,7 +140,6 @@ pub fn project_runtime_record_with_host<H: ProjectionHost>(
                 source.get(label.as_str()).cloned()
             }
         };
-
         let value = value.unwrap_or(Value::Null);
         let value = if sensitive {
             host.secret_query_output(value)?
@@ -152,7 +148,6 @@ pub fn project_runtime_record_with_host<H: ProjectionHost>(
         };
         record.set_arc(std::sync::Arc::from(label), value);
     }
-
     Ok(record)
 }
 
@@ -195,7 +190,6 @@ pub fn projected_columns(records: &[UnifiedRecord], projections: &[Projection]) 
     {
         return collect_visible_columns(records);
     }
-
     projections
         .iter()
         .filter(|projection| !matches!(projection, Projection::All))

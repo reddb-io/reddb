@@ -18,7 +18,7 @@ fn lock_boot() -> MutexGuard<'static, ()> {
 
 fn red_client_binary() -> PathBuf {
     let red = PathBuf::from(env!("CARGO_BIN_EXE_red"));
-    let dir = red.parent().expect("red bin has no parent dir");
+    let dir = red.parent().expect("");
     let mut path = dir.join("red_client");
     if cfg!(windows) {
         path.set_extension("exe");
@@ -152,7 +152,7 @@ fn shows_a_large_number(red_client: &Path, uri: &str) {
     let out = Command::new(red_client)
         .args([uri, "-c", sql, "--format", "csv"])
         .output()
-        .expect("spawn red_client");
+        .expect("");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(stdout, "n\n9007199254740993\n", "{uri}: {stderr}");
@@ -168,36 +168,23 @@ fn red_client_round_trips_against_red_over_grpc() {
     let _dir = support::temp_data_dir("cross-smoke-grpc");
     let mut server = match boot_red_grpc(port, &_dir.join("data.rdb")) {
         Ok(h) => h,
-        Err(e) => panic!("could not start `red server`: {e}"),
+        Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
-        panic!("`red server` did not listen on {port} within 15s\nstdout:\n{out}\nstderr:\n{err}");
+        panic!("{port} {out} {err}");
     }
-
     let uri = format!("grpc://127.0.0.1:{port}");
     let out = Command::new(&red_client)
         .args([&uri, "-c", "SELECT 1"])
         .output()
-        .expect("spawn red_client");
-
+        .expect("");
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
     server.kill();
-
-    assert_eq!(
-        code, 0,
-        "red_client should exit 0 on a successful round-trip; \
-         got {code}\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        !stdout.trim().is_empty(),
-        "red_client should print a result for `SELECT 1`; stdout was empty.\
-         \nstderr: {stderr}"
-    );
+    assert_eq!(code, 0);
+    assert!(!stdout.trim().is_empty());
 }
 
 #[test]
@@ -210,14 +197,12 @@ fn red_client_accepts_each_row_format_over_grpc() {
     let _dir = support::temp_data_dir("cross-smoke-row-format");
     let mut server = match boot_red_grpc(port, &_dir.join("data.rdb")) {
         Ok(h) => h,
-        Err(e) => panic!("could not start `red server`: {e}"),
+        Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
-        panic!("`red server` did not listen on {port} within 15s\nstdout:\n{out}\nstderr:\n{err}");
+        panic!("{port} {out} {err}");
     }
-
     let uri = format!("grpc://127.0.0.1:{port}");
     for (format, expected) in [
         ("table", "LIT:1\n-----\n1\n"),
@@ -229,15 +214,14 @@ fn red_client_accepts_each_row_format_over_grpc() {
         let out = Command::new(&red_client)
             .args([&uri, "-c", "SELECT 1", "--format", format])
             .output()
-            .expect("spawn red_client");
+            .expect("");
         let code = out.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(code, 0, "format {format}; stderr: {stderr}");
-        assert_eq!(stdout, expected, "format {format}");
+        assert_eq!(code, 0, "{format} {stderr}");
+        assert_eq!(stdout, expected);
     }
     shows_a_large_number(&red_client, &uri);
-
     server.kill();
 }
 
@@ -251,16 +235,12 @@ fn red_client_round_trips_against_red_over_redwire() {
     let _dir = support::temp_data_dir("cross-smoke-redwire");
     let mut server = match boot_red_wire(port, &_dir.join("data.rdb")) {
         Ok(h) => h,
-        Err(e) => panic!("could not start `red server` (wire): {e}"),
+        Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
-        panic!(
-            "`red server --wire-bind` did not listen on {port} within 15s\nstdout:\n{out}\nstderr:\n{err}"
-        );
+        panic!("{port} {out} {err}");
     }
-
     let uri = format!("red://127.0.0.1:{port}");
     for (format, expected) in [
         ("table", "release_probe\n-------------\n1\n"),
@@ -273,11 +253,11 @@ fn red_client_round_trips_against_red_over_redwire() {
         let out = Command::new(&red_client)
             .args([&uri, "-c", "SELECT 1 AS release_probe", "--format", format])
             .output()
-            .expect("spawn red_client");
+            .expect("");
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "format={format}: {stderr}");
-        assert_eq!(stdout, expected, "format={format}: {stderr}");
+        assert!(out.status.success());
+        assert_eq!(stdout, expected);
     }
     shows_a_large_number(&red_client, &uri);
     server.kill();
@@ -293,36 +273,24 @@ fn red_client_round_trips_against_red_over_http() {
     let _dir = support::temp_data_dir("cross-smoke-http");
     let mut server = match boot_red_http(port, &_dir.join("data.rdb")) {
         Ok(h) => h,
-        Err(e) => panic!("could not start `red server` (http): {e}"),
+        Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
-        panic!(
-            "`red server --http` did not listen on {port} within 15s\nstdout:\n{out}\nstderr:\n{err}"
-        );
+        panic!("{port} {out} {err}");
     }
-
     let uri = format!("http://127.0.0.1:{port}");
     shows_a_large_number(&red_client, &uri);
     let out = Command::new(&red_client)
         .args([&uri, "-c", "SELECT 1"])
         .output()
-        .expect("spawn red_client");
+        .expect("");
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
     server.kill();
-
-    assert_eq!(
-        code, 0,
-        "red_client over HTTP should exit 0; got {code}\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        !stdout.trim().is_empty(),
-        "red_client should print a result; stdout empty.\nstderr: {stderr}"
-    );
+    assert_eq!(code, 0);
+    assert!(!stdout.trim().is_empty());
 }
 
 #[test]
@@ -333,17 +301,11 @@ fn red_client_reds_scheme_returns_tls_not_implemented() {
     let out = Command::new(&red_client)
         .args(["reds://127.0.0.1:1", "-c", "SELECT 1"])
         .output()
-        .expect("spawn red_client");
+        .expect("");
     let code = out.status.code().unwrap_or(-1);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        code, 5,
-        "reds:// should hit transport-not-implemented (5); got {code}\nstderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("TLS") || stderr.contains("reds"),
-        "stderr should mention TLS / reds; got: {stderr}"
-    );
+    assert_eq!(code, 5);
+    assert!(stderr.contains("TLS") || stderr.contains("reds"));
 }
 
 #[test]
@@ -358,33 +320,23 @@ fn red_client_red_scheme_routes_to_default_port() {
         return;
     }
     drop(probe);
-
     let _guard = lock_boot();
     let _dir = support::temp_data_dir("cross-smoke-default-port");
     let mut server = match boot_red_wire(port, &_dir.join("data.rdb")) {
         Ok(h) => h,
-        Err(e) => panic!("could not start `red server` (wire): {e}"),
+        Err(e) => panic!("{e}"),
     };
-
     if !wait_for_listener("127.0.0.1", port, Duration::from_secs(15)) {
         let (out, err) = drain_output(&mut server.child);
-        panic!("`red server` did not listen on {port} within 15s\nstdout:\n{out}\nstderr:\n{err}");
+        panic!("{port} {out} {err}");
     }
-
     let out = Command::new(&red_client)
         .args(["red://127.0.0.1", "-c", "SELECT 1"])
         .output()
-        .expect("spawn red_client");
-
+        .expect("");
     let code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
     server.kill();
-
-    assert_eq!(
-        code, 0,
-        "red_client red:// (default port 5050) should exit 0; \
-         got {code}\nstdout: {stdout}\nstderr: {stderr}"
-    );
+    assert_eq!(code, 0, "{code} {stdout} {stderr}");
 }

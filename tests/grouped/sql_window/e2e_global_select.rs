@@ -12,7 +12,6 @@ fn text(record: &reddb::storage::query::unified::UnifiedRecord, field: &str) -> 
 #[test]
 fn select_without_from_searches_matching_attributes_across_models() {
     let rt = runtime();
-
     exec(&rt, "CREATE TABLE travelers (passport TEXT, name TEXT)");
     exec(&rt, "CREATE TABLE pets (tag TEXT, name TEXT)");
     exec(&rt, "CREATE VECTOR embeddings DIM 2 METRIC cosine");
@@ -49,9 +48,7 @@ fn select_without_from_searches_matching_attributes_across_models() {
         &rt,
         "QUEUE PUSH jobs {passport: 'ABC123123', name: 'Queue'}",
     );
-
     let result = rt.exec("SELECT * WHERE passport = 'ABC123123'");
-
     let mut names: Vec<String> = result
         .result
         .records
@@ -59,32 +56,24 @@ fn select_without_from_searches_matching_attributes_across_models() {
         .filter_map(|record| text(record, "name"))
         .collect();
     names.sort();
-
     assert_eq!(names, vec!["Ada".to_string(), "Grace".to_string()]);
-    assert!(
-        result
-            .result
-            .records
-            .iter()
-            .all(|record| record.get("passport") == Some(&Value::text("ABC123123"))),
-        "every row should satisfy the global passport predicate: {:?}",
-        result.result.records
-    );
-
+    assert!(result
+        .result
+        .records
+        .iter()
+        .all(|record| record.get("passport") == Some(&Value::text("ABC123123"))));
     let vector = rt.exec("SELECT content WHERE content = 'passport note'");
     assert_eq!(vector.result.records.len(), 1);
     assert_eq!(
         vector.result.records[0].get("content"),
         Some(&Value::text("passport note"))
     );
-
     let timeseries = rt.exec("SELECT metric WHERE tags.passport = 'ABC123123'");
     assert_eq!(timeseries.result.records.len(), 1);
     assert_eq!(
         timeseries.result.records[0].get("metric"),
         Some(&Value::text("passport.lookup"))
     );
-
     let queue = rt.exec("SELECT payload WHERE payload.passport = 'ABC123123'");
     assert_eq!(queue.result.records.len(), 1);
     assert!(queue.result.records[0].get("payload").is_some());

@@ -1,5 +1,4 @@
 import init, { verifyNativeSnapshot } from './wasm/conformance.js'
-
 self.onmessage = async ({ data: snapshot }) => {
   try {
     await init()

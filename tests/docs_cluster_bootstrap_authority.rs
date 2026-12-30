@@ -2,10 +2,7 @@ const ADR: &str = include_str!("../.red/adr/0058-cluster-bootstrap-authority.md"
 const FIRST_BOOT: &str = include_str!("../docs/legacy/deployment/first-boot.md");
 
 fn assert_contains(haystack: &str, needle: &str) {
-    assert!(
-        haystack.contains(needle),
-        "expected documentation to contain: {needle}"
-    );
+    assert!(haystack.contains(needle));
 }
 
 #[test]

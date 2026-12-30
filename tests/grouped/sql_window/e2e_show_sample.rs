@@ -3,12 +3,11 @@ use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use reddb::RedDBRuntime;
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 fn seed_users(rt: &RedDBRuntime) {
     exec(rt, "CREATE TABLE users (id INT, name TEXT)");
-
     for id in 1..=12 {
         exec(
             rt,
@@ -21,7 +20,6 @@ fn seed_users(rt: &RedDBRuntime) {
 fn show_sample_uses_default_limit_10() {
     let rt = open_runtime();
     seed_users(&rt);
-
     assert_eq!(row_count(&rt, "SHOW SAMPLE users"), 10);
 }
 
@@ -29,7 +27,6 @@ fn show_sample_uses_default_limit_10() {
 fn show_sample_accepts_explicit_limit() {
     let rt = open_runtime();
     seed_users(&rt);
-
     assert_eq!(row_count(&rt, "SHOW SAMPLE users LIMIT 5"), 5);
 }
 
@@ -45,7 +42,6 @@ fn show_sample_uses_normal_select_tenant_filter() {
         "INSERT INTO users (id, tenant_id) VALUES \
          (1, 'acme'), (2, 'acme'), (3, 'globex'), (4, 'globex')",
     );
-
     exec(&rt, "SET TENANT 'acme'");
     assert_eq!(row_count(&rt, "SHOW SAMPLE users LIMIT 10"), 2);
 }
@@ -53,10 +49,6 @@ fn show_sample_uses_normal_select_tenant_filter() {
 #[test]
 fn show_sample_missing_collection_reports_select_path_error() {
     let rt = open_runtime();
-
     let err = rt.exec_err("SHOW SAMPLE missing_users");
-    assert!(
-        err.to_string().contains("missing_users"),
-        "unexpected error: {err:?}"
-    );
+    assert!(err.to_string().contains("missing_users"));
 }

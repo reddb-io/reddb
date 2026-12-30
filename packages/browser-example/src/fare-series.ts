@@ -1,11 +1,8 @@
 import type { openEmbedded } from '@reddb-io/browser'
-
 export const fareHistorySql = `SELECT timestamp, value,
   AVG(value) OVER (ORDER BY timestamp, rid ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS trailing_cents
 FROM fare_ticks WHERE metric = 'GIG-LHR' ORDER BY timestamp, rid LIMIT 100`
-
 type Database = Pick<Awaited<ReturnType<typeof openEmbedded>>, 'query'>
-
 export function timestampNs(value: unknown): bigint {
   if (typeof value === 'number' && Number.isSafeInteger(value)) return BigInt(value)
   if (typeof value === 'object' && value !== null) {
@@ -14,13 +11,11 @@ export function timestampNs(value: unknown): bigint {
   }
   throw new Error('Expected an integer time-series timestamp.')
 }
-
 function centsFromMoney(value: unknown) {
   const match = typeof value === 'string' && /^EUR (-?)(\d+)(?:\.(\d{1,2}))?$/.exec(value)
   if (!match) throw new Error('Expected a EUR fare with cent precision.')
   return Number(BigInt(match[1] + match[2] + (match[3] ?? '').padEnd(2, '0')))
 }
-
 export async function migrateFareSeries(db: Database, collections: Set<unknown>) {
   const money = collections.has('flight_prices')
   if (!money && !collections.has('flight_fare_quotes')) return

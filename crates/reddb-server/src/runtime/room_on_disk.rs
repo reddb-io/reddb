@@ -41,7 +41,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn check_room_for_copy(&self) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         if store.check_disk_room(RoomUse::Takes).is_err()
@@ -51,12 +50,10 @@ impl RedDBRuntime {
         }
         self.check_room_on_disk(WriteKind::Delete)
     }
-
     pub(super) fn lacks_room_for_copy(&self) -> bool {
         let store = self.inner.db.snapshot().store();
         store.check_disk_room(RoomUse::Takes).is_err()
     }
-
     pub(super) fn no_room_on_disk(&self) -> Option<NoRoom> {
         let store = self.inner.db.snapshot().store();
         let no_room = store.check_disk_room(RoomUse::Takes).err()?;
@@ -64,7 +61,6 @@ impl RedDBRuntime {
             && !self.inner.room_on_disk.save_failed.load(Ordering::Acquire);
         (!a_save_helps).then_some(no_room)
     }
-
     fn save_for_room(&self, store: &Arc<UnifiedStore>, room_use: RoomUse) {
         if self.inner.lifecycle.phase() != super::lifecycle::Phase::Ready || !store.is_paged() {
             return;
@@ -86,7 +82,6 @@ impl RedDBRuntime {
             tracing::warn!(%error, "no thread for a save that makes room on the disk");
         }
     }
-
     fn save_for_room_once(&self, room_use: RoomUse) {
         let mut last = self.inner.room_on_disk.last_save.lock();
         let store = self.inner.db.snapshot().store();
@@ -118,9 +113,7 @@ mod tests {
     use crate::storage::unified::store::disk_room::DISK_RESERVE_BYTES;
     use crate::{RedDBOptions, StorageDeployPreset};
     use std::path::Path;
-
     const MB: u64 = 1 << 20;
-
     fn long_text() -> String {
         let mut state = 0x9E37_79B9_7F4A_7C15_u64;
         let mut text = String::with_capacity(900_000);

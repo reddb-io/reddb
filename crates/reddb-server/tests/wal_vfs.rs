@@ -44,7 +44,6 @@ impl VfsFile for RecordingFile {
     fn is_write_through(&self) -> bool {
         self.write_through
     }
-
     fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {
             state: Arc::clone(&self.state),
@@ -52,35 +51,21 @@ impl VfsFile for RecordingFile {
             write_through: self.write_through,
         })
     }
-
     fn file_len(&self) -> io::Result<u64> {
-        Ok(self
-            .state
-            .lock()
-            .expect("recording VFS lock should not be poisoned")
-            .bytes
-            .len() as u64)
+        Ok(self.state.lock().expect("").bytes.len() as u64)
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
-        let len = usize::try_from(len).expect("test length should fit usize");
-        let mut state = self
-            .state
-            .lock()
-            .expect("recording VFS lock should not be poisoned");
+        let len = usize::try_from(len).expect("");
+        let mut state = self.state.lock().expect("");
         if len < state.bytes.len() {
             state.cuts.push(len);
         }
         state.bytes.resize(len, 0);
         Ok(())
     }
-
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let mut state = self
-            .state
-            .lock()
-            .expect("recording VFS lock should not be poisoned");
-        let position = usize::try_from(self.position).expect("test position should fit usize");
+        let mut state = self.state.lock().expect("");
+        let position = usize::try_from(self.position).expect("");
         let mut count = state.write_budget.unwrap_or(bytes.len()).min(bytes.len());
         if state.disk_full {
             count = count.min(state.bytes.len().saturating_sub(position));
@@ -104,27 +89,17 @@ impl VfsFile for RecordingFile {
         }
         Ok(())
     }
-
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let state = self
-            .state
-            .lock()
-            .expect("recording VFS lock should not be poisoned");
-        let position = usize::try_from(self.position).expect("test position should fit usize");
+        let state = self.state.lock().expect("");
+        let position = usize::try_from(self.position).expect("");
         let rest = state.bytes.get(position..).unwrap_or_default();
         let count = rest.len().min(bytes.len());
         bytes[..count].copy_from_slice(&rest[..count]);
         self.position += count as u64;
         Ok(count)
     }
-
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        let len = self
-            .state
-            .lock()
-            .expect("recording VFS lock should not be poisoned")
-            .bytes
-            .len() as u64;
+        let len = self.state.lock().expect("").bytes.len() as u64;
         self.position = match position {
             SeekFrom::Start(position) => position,
             SeekFrom::End(delta) => len.saturating_add_signed(delta),
@@ -132,18 +107,14 @@ impl VfsFile for RecordingFile {
         };
         Ok(self.position)
     }
-
     fn sync_all(&self) -> io::Result<()> {
-        if self.state.lock().expect("VFS state").sync_full {
+        if self.state.lock().expect("").sync_full {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "disk full at sync",
             ));
         }
-        let mut state = self
-            .state
-            .lock()
-            .expect("recording VFS lock should not be poisoned");
+        let mut state = self.state.lock().expect("");
         state.on_disk = state.bytes.clone();
         state.events.push(Event::Sync);
         Ok(())
@@ -152,12 +123,8 @@ impl VfsFile for RecordingFile {
 
 impl Vfs for RecordingVfs {
     type File = RecordingFile;
-
     fn open(&self, _path: &Path, mode: OpenMode) -> io::Result<Self::File> {
-        let mut state = self
-            .state
-            .lock()
-            .expect("recording VFS lock should not be poisoned");
+        let mut state = self.state.lock().expect("");
         if mode.truncate {
             state.bytes.clear();
         }
@@ -174,35 +141,27 @@ impl Vfs for RecordingVfs {
             write_through: self.write_through && mode.write_through,
         })
     }
-
     fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
         unreachable!("WAL append does not rename files")
     }
-
     fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
         unreachable!("WAL append does not sync directories")
     }
-
     fn create_dir_all(&self, _dir: &Path) -> io::Result<()> {
         unreachable!("WAL append does not create directories")
     }
-
     fn read_dir(&self, _dir: &Path) -> io::Result<Vec<VfsDirEntry>> {
         unreachable!("WAL append does not list directories")
     }
-
     fn remove_file(&self, _path: &Path) -> io::Result<()> {
         unreachable!("WAL append does not remove files")
     }
-
     fn remove_dir_all(&self, _path: &Path) -> io::Result<()> {
         unreachable!("WAL append does not remove directories")
     }
-
     fn exists(&self, _path: &Path) -> bool {
         unreachable!("WAL append does not probe for existence")
     }
-
     fn is_file(&self, _path: &Path) -> bool {
         unreachable!("WAL append does not probe path kinds")
     }
@@ -211,21 +170,11 @@ impl Vfs for RecordingVfs {
 #[test]
 fn wal_append_and_sync_use_the_injected_vfs_in_order() {
     let vfs = RecordingVfs::default();
-    let mut writer = WalWriter::open_with_vfs(vfs.clone(), Path::new("wal"))
-        .expect("WAL should open through the injected VFS");
+    let mut writer = WalWriter::open_with_vfs(vfs.clone(), Path::new("wal")).expect("");
     let record = WalRecord::Begin { tx_id: 42 };
-
-    writer
-        .append(&record)
-        .expect("record should append through the VFS");
-    writer.sync().expect("record should sync through the VFS");
-
-    let events = vfs
-        .state
-        .lock()
-        .expect("recording VFS lock should not be poisoned")
-        .events
-        .clone();
+    writer.append(&record).expect("");
+    writer.sync().expect("");
+    let events = vfs.state.lock().expect("").events.clone();
     assert_eq!(
         events,
         vec![
@@ -256,7 +205,6 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
             actions: vec![vec![7; 40 * 1024]],
         };
         let confirmed = WalRecord::Commit { tx_id: 3 };
-
         let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
         writer.append(&first).unwrap();
         writer.sync().unwrap();
@@ -265,18 +213,15 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
         let killed_bytes = killed.encode();
         vfs.state.lock().unwrap().bytes[end..end + killed_bytes.len()]
             .copy_from_slice(&killed_bytes);
-
         let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap();
         assert_eq!(
             writer.current_lsn(),
-            (end + killed_bytes.len() + reddb_file::WAL_WAVE_MARK_BYTES) as u64,
-            "the start reads the record of the killed process and puts a mark behind it"
+            (end + killed_bytes.len() + reddb_file::WAL_WAVE_MARK_BYTES) as u64
         );
         assert_eq!(writer.durable_lsn(), writer.current_lsn());
         writer.append(&confirmed).unwrap();
         writer.sync().unwrap();
         drop(writer);
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wal");
         std::fs::write(&path, &vfs.state.lock().unwrap().on_disk).unwrap();
@@ -285,12 +230,8 @@ fn records_read_at_a_start_survive_a_power_cut_after_the_next_commit() {
             .iter()
             .map(|record| record.map(|(_, record)| record))
             .collect::<io::Result<Vec<_>>>()
-            .expect("the log after the power cut has no hole");
-        assert_eq!(
-            records,
-            [first, killed, confirmed],
-            "write-through: {write_through}"
-        );
+            .expect("");
+        assert_eq!(records, [first, killed, confirmed]);
     }
 }
 
@@ -319,7 +260,7 @@ fn an_opened_log_ends_with_a_mark() {
         .unwrap()
         .iter()
         .collect::<io::Result<_>>()
-        .expect("marks are no records");
+        .expect("");
     assert_eq!(records, [(start, record)]);
     {
         let mut state = vfs.state.lock().unwrap();
@@ -342,11 +283,10 @@ fn a_log_that_cannot_be_flushed_at_a_start_is_not_opened() {
     writer.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
     writer.sync().unwrap();
     drop(writer);
-
     vfs.state.lock().unwrap().sync_full = true;
     let error = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
         .err()
-        .expect("records whose flush failed must not count as durable");
+        .expect("");
     assert_eq!(error.kind(), io::ErrorKind::StorageFull);
 }
 
@@ -358,12 +298,10 @@ fn v4_reopen_does_not_require_more_space_after_a_small_checkpoint() {
     writer.sync().unwrap();
     writer.truncate().unwrap();
     drop(writer);
-
     let len = vfs.state.lock().unwrap().bytes.len();
     assert!(len < reddb_file::PREALLOC_WAL_INITIAL_BYTES as usize);
     vfs.state.lock().unwrap().disk_full = true;
-    let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
-        .expect("reopening must not extend the reserve");
+    let mut writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").expect("");
     assert_eq!(
         writer.current_lsn(),
         reddb_file::WAL_FILE_HEADER_BYTES as u64
@@ -373,9 +311,7 @@ fn v4_reopen_does_not_require_more_space_after_a_small_checkpoint() {
     assert_eq!(vfs.state.lock().unwrap().bytes.len(), len);
     let end = writer.current_lsn();
     drop(writer);
-
-    let writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal")
-        .expect("the last write and a mark fit into the reserve");
+    let writer = WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").expect("");
     assert_eq!(
         writer.current_lsn(),
         end + reddb_file::WAL_WAVE_MARK_BYTES as u64
@@ -400,7 +336,7 @@ fn records_of(vfs: &RecordingVfs) -> Vec<WalRecord> {
     for record in WalReader::open(&path).unwrap().iter() {
         match record {
             Ok((_, record)) => records.push(record),
-            Err(error) => assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{error}"),
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof),
         }
     }
     records
@@ -430,7 +366,7 @@ fn a_start_on_a_full_disk_loses_nothing() {
         };
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         let error = error.to_string();
-        assert!(error.contains("the log wal: disk full"), "{error}");
+        assert!(error.contains("the log wal: disk full"));
         true
     };
     let last_write = wave(0, &records).len();
@@ -442,8 +378,8 @@ fn a_start_on_a_full_disk_loses_nothing() {
             break;
         }
         vfs.state.lock().unwrap().write_budget = None;
-        open(&vfs).unwrap_or_else(|error| panic!("stopped after {stops} bytes: {error}"));
-        assert_eq!(records_of(&vfs), records, "stopped after {stops} bytes");
+        open(&vfs).unwrap_or_else(|error| panic!("{stops} {error}"));
+        assert_eq!(records_of(&vfs), records);
         stops += 1;
     }
     assert_eq!(stops, last_write + reddb_file::WAL_WAVE_MARK_BYTES);
@@ -572,7 +508,7 @@ fn v4_interrupted_checkpoint_keeps_a_readable_wal() {
             .unwrap()
             .iter()
             .collect::<io::Result<Vec<_>>>()
-            .expect("checkpoint interruption must not leave records past a zero sentinel");
+            .expect("");
         assert!(records.is_empty());
         {
             let mut state = vfs.state.lock().unwrap();
@@ -594,7 +530,7 @@ fn a_new_log_has_its_header_on_the_disk_before_the_zeros() {
         drop(WalWriter::open_preallocated_with_vfs(vfs.clone(), "wal").unwrap());
         let state = vfs.state.lock().unwrap();
         let writes = |event: &Event| matches!(event, Event::Write(_));
-        let first = state.events.iter().position(writes).expect("a write");
+        let first = state.events.iter().position(writes).expect("");
         assert_eq!(state.events[first], Event::Write(header.to_vec()));
         assert_eq!(state.events[first + 1], Event::Sync);
         assert!(matches!(&state.events[first + 2], Event::Write(zeros)
@@ -614,7 +550,7 @@ fn a_checkpoint_never_cuts_the_log_inside_of_a_block() {
         writer.sync().unwrap();
         writer.truncate().unwrap();
         let mut state = vfs.state.lock().unwrap();
-        assert_eq!(std::mem::take(&mut state.cuts), [0], "round {round}");
+        assert_eq!(std::mem::take(&mut state.cuts), [0]);
         assert_eq!(
             state.on_disk[..8],
             reddb_file::encode_marked_wal_file_header()
@@ -645,61 +581,53 @@ fn v4_zero_gap_before_records_still_fails_closed() {
 fn disk_full_wal_never_retries_a_partial_batch_or_flushes_it_on_drop() {
     for (length, budget) in [(128, 0), (128, 17), (128 * 1024, 17)] {
         let vfs = RecordingVfs::default();
-        let mut writer = WalWriter::open_with_vfs(vfs.clone(), Path::new("wal")).expect("open WAL");
+        let mut writer = WalWriter::open_with_vfs(vfs.clone(), Path::new("wal")).expect("");
         let committed = WalRecord::Commit { tx_id: 1 }.encode();
-        writer.append_bytes(&committed).expect("baseline append");
-        writer.sync().expect("baseline durable");
+        writer.append_bytes(&committed).expect("");
+        writer.sync().expect("");
         let durable = writer.durable_lsn();
         let batch = WalRecord::TxCommitBatch {
             tx_id: 2,
             actions: vec![vec![7; length]],
         }
         .encode();
-        vfs.state.lock().expect("VFS state").write_budget = Some(budget);
+        vfs.state.lock().expect("").write_budget = Some(budget);
         let error = writer
             .append_bytes(&batch)
             .and_then(|_| writer.sync())
             .expect_err("partial write must report disk full");
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
-        assert_eq!(writer.durable_lsn(), durable, "no false durability ACK");
-        let partial = vfs.state.lock().expect("VFS state").bytes.clone();
+        assert_eq!(writer.durable_lsn(), durable);
+        let partial = vfs.state.lock().expect("").bytes.clone();
         assert_eq!(&partial[8..durable as usize], committed);
-        vfs.state.lock().expect("VFS state").write_budget = None;
+        vfs.state.lock().expect("").write_budget = None;
         assert!(writer.append(&WalRecord::Commit { tx_id: 3 }).is_err());
         assert!(writer.sync().is_err());
         assert!(writer.truncate().is_err());
         drop(writer);
-        assert_eq!(
-            vfs.state.lock().expect("VFS state").bytes,
-            partial,
-            "drop must not retry an unacknowledged partial batch"
-        );
+        assert_eq!(vfs.state.lock().expect("").bytes, partial);
     }
 }
 
 #[test]
 fn disk_full_sync_fences_the_writer_without_claiming_the_batch_is_absent() {
     let vfs = RecordingVfs::default();
-    let mut writer = WalWriter::open_with_vfs(vfs.clone(), Path::new("wal")).expect("open WAL");
+    let mut writer = WalWriter::open_with_vfs(vfs.clone(), Path::new("wal")).expect("");
     let durable = writer.durable_lsn();
     let record = WalRecord::Commit { tx_id: 1 }.encode();
-    writer.append_bytes(&record).expect("buffer commit");
-    vfs.state.lock().expect("VFS state").sync_full = true;
+    writer.append_bytes(&record).expect("");
+    vfs.state.lock().expect("").sync_full = true;
     assert_eq!(
         writer.sync().expect_err("failed sync").kind(),
         io::ErrorKind::StorageFull
     );
     assert_eq!(writer.durable_lsn(), durable);
-    let uncertain = vfs.state.lock().expect("VFS state").bytes.clone();
-    assert_eq!(
-        &uncertain[durable as usize..],
-        record,
-        "the full batch can be on disk despite the failed acknowledgement"
-    );
-    vfs.state.lock().expect("VFS state").sync_full = false;
+    let uncertain = vfs.state.lock().expect("").bytes.clone();
+    assert_eq!(&uncertain[durable as usize..], record);
+    vfs.state.lock().expect("").sync_full = false;
     assert!(writer.sync().is_err());
     assert!(writer.append(&WalRecord::Commit { tx_id: 2 }).is_err());
     assert!(writer.truncate().is_err());
     drop(writer);
-    assert_eq!(vfs.state.lock().expect("VFS state").bytes, uncertain);
+    assert_eq!(vfs.state.lock().expect("").bytes, uncertain);
 }

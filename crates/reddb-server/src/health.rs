@@ -37,11 +37,9 @@ impl HealthReport {
                 .as_millis(),
         }
     }
-
     pub fn healthy() -> Self {
         Self::new(HealthState::Healthy)
     }
-
     pub fn degraded(message: impl Into<String>) -> Self {
         let mut report = Self::new(HealthState::Degraded);
         report.issues.push(HealthIssue {
@@ -50,7 +48,6 @@ impl HealthReport {
         });
         report
     }
-
     pub fn unhealthy(message: impl Into<String>) -> Self {
         let mut report = Self::new(HealthState::Unhealthy);
         report.issues.push(HealthIssue {
@@ -59,16 +56,13 @@ impl HealthReport {
         });
         report
     }
-
     pub fn with_diagnostic(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.diagnostics.insert(key.into(), value.into());
         self
     }
-
     pub fn is_healthy(&self) -> bool {
         matches!(self.state, HealthState::Healthy)
     }
-
     pub(crate) fn allows_serving_traffic(&self) -> bool {
         match self.state {
             HealthState::Healthy => true,
@@ -81,7 +75,6 @@ impl HealthReport {
             }),
         }
     }
-
     pub fn issue(&mut self, component: impl Into<String>, message: impl Into<String>) {
         self.issues.push(HealthIssue {
             component: component.into(),
@@ -89,7 +82,6 @@ impl HealthReport {
         });
         self.state = HealthState::Degraded;
     }
-
     pub fn warning(&mut self, component: impl Into<String>, message: impl Into<String>) {
         self.warnings.push(HealthIssue {
             component: component.into(),
@@ -109,7 +101,6 @@ pub fn storage_file_health(path: &Path) -> HealthReport {
             return HealthReport::unhealthy(format!("unable to stat database file: {err}"));
         }
     };
-
     report = report.with_diagnostic("path", path.display().to_string());
     report = report.with_diagnostic("size_bytes", meta.len().to_string());
     report

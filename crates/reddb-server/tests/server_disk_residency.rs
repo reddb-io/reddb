@@ -66,15 +66,15 @@ fn explicit_residency_preserves_sql_indexes_counts_and_shared_budget_on_reopen()
         }
         rt.flush().unwrap();
     }
-    let reopened = RedDB::open_with_options(&ordinary).expect("automatic mode follows the header");
+    let reopened = RedDB::open_with_options(&ordinary).expect("");
     assert!(reopened.store().is_paged());
     drop(reopened);
     let resident = ordinary.with_bounded_disk_residency(false);
     let error = match RedDB::open_with_options(&resident) {
-        Ok(_) => panic!("resident writer must reject prepared disk-residency format"),
+        Ok(_) => panic!(),
         Err(error) => error.to_string(),
     };
-    assert!(error.contains("disk-resident"), "{error}");
+    assert!(error.contains("disk-resident"));
 }
 
 #[test]
@@ -98,13 +98,10 @@ fn unsupported_residency_configurations_fail_before_touching_files() {
     ));
     for options in [primary, directory, serverless, remote, remote_atomic] {
         let error = match RedDB::open_with_options(&options) {
-            Ok(_) => panic!("unsupported residency configuration was accepted"),
+            Ok(_) => panic!(),
             Err(error) => error.to_string(),
         };
-        assert!(
-            error.contains("requires standalone single-file local storage"),
-            "{error}"
-        );
+        assert!(error.contains("requires standalone single-file local storage"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 }
@@ -119,7 +116,6 @@ fn explicit_residency_does_not_convert_legacy_snapshots_or_create_missing_files(
     options.create_if_missing = false;
     assert!(RedDB::open_with_options(&options).is_err());
     assert!(!path.exists());
-
     let ordinary = options.clone().with_bounded_disk_residency(false);
     let mut ordinary = ordinary;
     ordinary.create_if_missing = true;
@@ -131,10 +127,10 @@ fn explicit_residency_does_not_convert_legacy_snapshots_or_create_missing_files(
     }
     let before = std::fs::read(&path).unwrap();
     let error = match RedDB::open_with_options(&options) {
-        Ok(_) => panic!("legacy snapshot conversion must be explicit"),
+        Ok(_) => panic!(),
         Err(error) => error.to_string(),
     };
-    assert!(error.contains("native paged database"), "{error}");
+    assert!(error.contains("native paged database"));
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let rt = RedDBRuntime::with_options(ordinary).unwrap();
     let result = rt.exec("SELECT id FROM preserved");

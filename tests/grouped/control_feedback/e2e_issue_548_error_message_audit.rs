@@ -9,16 +9,13 @@ fn err_text(rt: &RedDBRuntime, sql: &str) -> String {
     let err = rt
         .execute_query(sql)
         .err()
-        .unwrap_or_else(|| panic!("expected `{sql}` to error, but it succeeded"));
+        .unwrap_or_else(|| panic!("{sql}"));
     format!("{err:?}")
 }
 
 fn assert_contains_all(haystack: &str, needles: &[&str], context: &str) {
     for needle in needles {
-        assert!(
-            haystack.contains(needle),
-            "{context}: expected error to contain {needle:?}, got: {haystack}"
-        );
+        assert!(haystack.contains(needle));
     }
 }
 

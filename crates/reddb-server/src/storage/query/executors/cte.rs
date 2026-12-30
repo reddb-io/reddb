@@ -1,3 +1,4 @@
+use reddb_rql::ast::TableQuery;
 use std::collections::{HashMap, HashSet};
 
 use super::super::unified::{ExecutionError, UnifiedRecord, UnifiedResult};
@@ -25,27 +26,21 @@ impl CteContext {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn get(&self, name: &str) -> Option<&UnifiedResult> {
         self.tables.get(name)
     }
-
     pub fn store(&mut self, name: String, result: UnifiedResult) {
         self.tables.insert(name, result);
     }
-
     pub fn is_evaluating(&self, name: &str) -> bool {
         self.evaluating.contains(name)
     }
-
     pub fn start_evaluating(&mut self, name: &str) {
         self.evaluating.insert(name.to_string());
     }
-
     pub fn done_evaluating(&mut self, name: &str) {
         self.evaluating.remove(name);
     }
-
     pub fn stats(&self) -> &CteStats {
         &self.stats
     }
@@ -73,7 +68,6 @@ where
     pub fn new(execute_fn: F) -> Self {
         Self { execute_fn }
     }
-
     pub fn execute(&self, query: &QueryWithCte) -> Result<UnifiedResult, ExecutionError> {
         let start = std::time::Instant::now();
         let mut ctx = CteContext::new();
@@ -83,11 +77,9 @@ where
             }
         }
         let result = (self.execute_fn)(&query.query, &ctx)?;
-
         ctx.stats.exec_time_us = start.elapsed().as_micros() as u64;
         Ok(result)
     }
-
     fn materialize_cte(
         &self,
         cte: &CteDefinition,
@@ -102,24 +94,19 @@ where
         if ctx.get(&cte.name).is_some() {
             return Ok(());
         }
-
         ctx.start_evaluating(&cte.name);
-
         let result = if cte.recursive {
             self.execute_recursive_cte(cte, ctx)?
         } else {
             let result = (self.execute_fn)(&cte.query, ctx)?;
             self.project_columns(&result, &cte.columns)
         };
-
         ctx.stats.ctes_executed += 1;
         ctx.stats.rows_produced += result.len();
         ctx.store(cte.name.clone(), result);
         ctx.done_evaluating(&cte.name);
-
         Ok(())
     }
-
     fn execute_recursive_cte(
         &self,
         cte: &CteDefinition,
@@ -131,7 +118,6 @@ where
         let mut iteration = 0;
         let initial = (self.execute_fn)(&cte.query, ctx)?;
         let initial = self.project_columns(&initial, &cte.columns);
-
         for record in &initial.records {
             let hash = self.hash_record(record);
             if seen_rows.insert(hash) {
@@ -143,7 +129,6 @@ where
         while !working_table.is_empty() && iteration < MAX_RECURSION_DEPTH {
             iteration += 1;
             ctx.stats.recursive_iterations += 1;
-
             if all_results.len() > MAX_RECURSIVE_ROWS {
                 return Err(ExecutionError::new(format!(
                     "Recursive CTE '{}' exceeded maximum rows ({})",
@@ -160,28 +145,22 @@ where
                     all_results.push(record.clone());
                 }
             }
-
             working_table = new_working_table;
             ctx.store(cte.name.clone(), all_results.clone());
         }
-
         if iteration >= MAX_RECURSION_DEPTH && !working_table.is_empty() {
             return Err(ExecutionError::new(format!(
                 "Recursive CTE '{}' exceeded maximum recursion depth ({})",
                 cte.name, MAX_RECURSION_DEPTH
             )));
         }
-
         Ok(all_results)
     }
-
     fn project_columns(&self, result: &UnifiedResult, columns: &[String]) -> UnifiedResult {
         if columns.is_empty() {
             return result.clone();
         }
-
         let mut projected = UnifiedResult::with_columns(columns.to_vec());
-
         for record in &result.records {
             let mut new_record = UnifiedRecord::new();
             for (i, col) in columns.iter().enumerate() {
@@ -192,37 +171,28 @@ where
                     .cloned()
                     .or_else(|| record.get(col).cloned())
                     .unwrap_or(Value::Null);
-
                 new_record.set(col, value);
             }
-
             projected.push(new_record);
         }
-
         projected
     }
-
     fn hash_record(&self, record: &UnifiedRecord) -> u64 {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
-
         let mut hasher = DefaultHasher::new();
         let mut keys = record.column_names();
         keys.sort();
-
         for key in &keys {
             (**key).hash(&mut hasher);
             if let Some(value) = record.get(key) {
                 Self::hash_value(value, &mut hasher);
             }
         }
-
         hasher.finish()
     }
-
     fn hash_value(value: &Value, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
-
         match value {
             Value::Null => 0u8.hash(hasher),
             Value::Cron(value) => {
@@ -485,7 +455,7 @@ pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
             let mut preceding = resolved.clone();
             preceding.remove(&cte.name);
             rewrite(&mut term, &preceding);
-            let mut table = reddb_rql::ast::TableQuery::new("__subq_recursive");
+            let mut table = TableQuery::new("__subq_recursive");
             table.source = Some(TableSource::Recursive {
                 name: cte.name.clone(),
                 columns: cte.columns.clone(),
@@ -498,7 +468,6 @@ pub fn inline_ctes(query: QueryWithCte) -> Result<QueryExpr, ExecutionError> {
         }
         resolved.insert(cte.name.clone(), body);
     }
-
     let mut outer = query.query;
     rewrite(&mut outer, &resolved);
     Ok(outer)
@@ -535,7 +504,7 @@ fn renamed_columns(
             given.len()
         )));
     }
-    let mut table = reddb_rql::ast::TableQuery::new(RENAMED);
+    let mut table = TableQuery::new(RENAMED);
     table.select_items = given
         .into_iter()
         .enumerate()
@@ -623,7 +592,6 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
                 }
                 None => Some(tq.table.clone()),
             };
-
             if let Some(name) = lookup_name {
                 if let Some(body) = ctes.get(&name) {
                     let source = match body {
@@ -647,7 +615,6 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
                         || !tq.select_items.is_empty()
                         || !tq.group_by.is_empty()
                         || !tq.order_by.is_empty();
-
                     if outer_has_constraints {
                         tq.source = Some(TableSource::Subquery(Box::new(body.clone())));
                         tq.table = format!("__subq_{name}");
@@ -658,7 +625,6 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
                     return;
                 }
             }
-
             match tq.source.as_mut() {
                 Some(TableSource::Subquery(body)) => rewrite(body, ctes),
                 Some(TableSource::SetOperation { left, right, .. }) => {
@@ -708,10 +674,7 @@ pub(crate) fn rewrite(expr: &mut QueryExpr, ctes: &HashMap<String, QueryExpr>) {
     }
 }
 
-fn rewrite_table_query_parts(
-    tq: &mut reddb_rql::ast::TableQuery,
-    ctes: &HashMap<String, QueryExpr>,
-) {
+fn rewrite_table_query_parts(tq: &mut TableQuery, ctes: &HashMap<String, QueryExpr>) {
     for item in &mut tq.select_items {
         rewrite_select_item(item, ctes);
     }
@@ -853,16 +816,13 @@ fn rewrite_expr(expr: &mut Expr, ctes: &HashMap<String, QueryExpr>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reddb_rql::ast::CteQueryBuilder;
-    use reddb_rql::ast::WithClause;
-
+    use reddb_rql::ast::{CteQueryBuilder, WithClause};
     fn mock_execute(
         _query: &QueryExpr,
         _ctx: &CteContext,
     ) -> Result<UnifiedResult, ExecutionError> {
         Ok(UnifiedResult::empty())
     }
-
     #[test]
     fn test_cte_context() {
         let mut ctx = CteContext::new();
@@ -876,7 +836,6 @@ mod tests {
         ctx.done_evaluating("other");
         assert!(!ctx.is_evaluating("other"));
     }
-
     #[test]
     fn test_simple_cte_execution() {
         let executor = CteExecutor::new(|_query, _ctx| {
@@ -893,14 +852,11 @@ mod tests {
             recursive: false,
             recursive_term: None,
         };
-
         let with_clause = WithClause::new().add(cte);
         let query = QueryWithCte::with_ctes(with_clause, QueryExpr::table("test_cte").build());
-
         let result = executor.execute(&query);
         assert!(result.is_ok());
     }
-
     #[test]
     fn test_cte_builder() {
         let query = CteQueryBuilder::new()
@@ -910,54 +866,44 @@ mod tests {
                 QueryExpr::table("numbers").build(),
             )
             .build(QueryExpr::table("nums").build());
-
         assert!(query.with_clause.is_some());
         let with_clause = query.with_clause.unwrap();
         assert_eq!(with_clause.ctes.len(), 1);
         assert_eq!(with_clause.ctes[0].name, "nums");
     }
-
     #[test]
     fn test_recursive_cte_builder() {
         let query = CteQueryBuilder::new()
             .recursive_cte("paths", QueryExpr::table("connections").build())
             .build(QueryExpr::table("paths").build());
-
         assert!(query.with_clause.is_some());
         let with_clause = query.with_clause.unwrap();
         assert!(with_clause.has_recursive);
         assert!(with_clause.ctes[0].recursive);
     }
-
     #[test]
     fn test_circular_reference_detection() {
         let mut ctx = CteContext::new();
         ctx.start_evaluating("cte_a");
         assert!(ctx.is_evaluating("cte_a"));
     }
-
     #[test]
     fn test_cte_stats() {
         let ctx = CteContext::new();
         let stats = ctx.stats();
-
         assert_eq!(stats.ctes_executed, 0);
         assert_eq!(stats.recursive_iterations, 0);
         assert_eq!(stats.rows_produced, 0);
     }
-
     #[test]
     fn test_hash_record() {
         let executor = CteExecutor::new(mock_execute);
-
         let mut record1 = UnifiedRecord::new();
         record1.set("id", Value::Integer(1));
         record1.set("name", Value::text("test".to_string()));
-
         let mut record2 = UnifiedRecord::new();
         record2.set("id", Value::Integer(1));
         record2.set("name", Value::text("test".to_string()));
-
         let mut record3 = UnifiedRecord::new();
         record3.set("id", Value::Integer(2));
         record3.set("name", Value::text("test".to_string()));
@@ -970,7 +916,6 @@ mod tests {
             executor.hash_record(&record3)
         );
     }
-
     #[test]
     fn test_hash_various_value_types() {
         let executor = CteExecutor::new(mock_execute);
@@ -986,34 +931,27 @@ mod tests {
         let hash = executor.hash_record(&record);
         assert!(hash > 0);
     }
-
     #[test]
     fn test_project_columns() {
         let executor = CteExecutor::new(mock_execute);
-
         let mut original =
             UnifiedResult::with_columns(vec!["a".to_string(), "b".to_string(), "c".to_string()]);
-
         let mut record = UnifiedRecord::new();
         record.set("a", Value::Integer(1));
         record.set("b", Value::Integer(2));
         record.set("c", Value::Integer(3));
         original.push(record);
         let projected = executor.project_columns(&original, &["x".to_string(), "y".to_string()]);
-
         assert_eq!(projected.columns, vec!["x", "y"]);
         assert_eq!(projected.len(), 1);
     }
-
     #[test]
     fn test_empty_columns_projection() {
         let executor = CteExecutor::new(mock_execute);
-
         let original = UnifiedResult::with_columns(vec!["a".to_string()]);
         let projected = executor.project_columns(&original, &[]);
         assert_eq!(projected.columns, original.columns);
     }
-
     #[test]
     fn test_cte_with_multiple_definitions() {
         let executor = CteExecutor::new(|query, ctx| match query {
@@ -1033,7 +971,6 @@ mod tests {
             }
             _ => Ok(UnifiedResult::empty()),
         });
-
         let cte1 = CteDefinition {
             name: "cte1".to_string(),
             columns: vec!["id".to_string()],
@@ -1041,7 +978,6 @@ mod tests {
             recursive: false,
             recursive_term: None,
         };
-
         let cte2 = CteDefinition {
             name: "cte2".to_string(),
             columns: vec!["id".to_string()],
@@ -1049,10 +985,8 @@ mod tests {
             recursive: false,
             recursive_term: None,
         };
-
         let with_clause = WithClause::new().add(cte1).add(cte2);
         let query = QueryWithCte::with_ctes(with_clause, QueryExpr::table("cte2").build());
-
         let result = executor.execute(&query);
         assert!(result.is_ok());
     }

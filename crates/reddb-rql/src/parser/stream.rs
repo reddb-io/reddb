@@ -13,7 +13,6 @@ impl<'a> Parser<'a> {
     pub fn parse_create_stream_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_not_exists = self.match_if_not_exists()?;
         let name = self.parse_collection_name()?;
-
         let mut partitions = STREAM_PARTITIONS_DEFAULT;
         let mut retention_ms = None;
         let mut max_events = None;
@@ -54,7 +53,6 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-
             let consumed = self.try_parse_create_stream_clause(
                 &mut partitions,
                 &mut retention_ms,
@@ -68,7 +66,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(QueryExpr::CreateStream(CreateStreamQuery {
             name,
             partitions,
@@ -81,7 +78,6 @@ impl<'a> Parser<'a> {
             if_not_exists,
         }))
     }
-
     #[allow(clippy::too_many_arguments)]
     fn parse_create_stream_clause(
         &mut self,
@@ -104,8 +100,9 @@ impl<'a> Parser<'a> {
             description,
             allow_eq,
         )?;
-        if !consumed {
-            return Err(ParseError::expected(
+        crate::bail_if!(
+            !consumed,
+            ParseError::expected(
                 vec![
                     "PARTITIONS",
                     "RETENTION",
@@ -117,11 +114,10 @@ impl<'a> Parser<'a> {
                 ],
                 self.peek(),
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok(())
     }
-
     #[allow(clippy::too_many_arguments)]
     fn try_parse_create_stream_clause(
         &mut self,
@@ -144,7 +140,6 @@ impl<'a> Parser<'a> {
             false,
         )
     }
-
     #[allow(clippy::too_many_arguments)]
     fn try_parse_create_stream_clause_inner(
         &mut self,
@@ -203,7 +198,6 @@ impl<'a> Parser<'a> {
             Ok(false)
         }
     }
-
     pub fn parse_alter_stream_body(&mut self) -> Result<QueryExpr, ParseError> {
         let name = self.parse_collection_name()?;
         let mut alter = AlterStreamQuery {
@@ -211,7 +205,6 @@ impl<'a> Parser<'a> {
             ..Default::default()
         };
         let mut parsed_any = false;
-
         loop {
             if self.consume(&Token::Set)? || self.consume_ident_ci("SET")? {
                 let mut parsed_in_set = false;
@@ -224,8 +217,9 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                if !parsed_in_set {
-                    return Err(ParseError::expected(
+                crate::bail_if!(
+                    !parsed_in_set,
+                    ParseError::expected(
                         vec![
                             "PARTITIONS",
                             "RETENTION",
@@ -237,8 +231,8 @@ impl<'a> Parser<'a> {
                         ],
                         self.peek(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
             } else if self.consume_ident_ci("UNSET")? {
                 let mut parsed_in_unset = false;
                 loop {
@@ -250,29 +244,24 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                if !parsed_in_unset {
-                    return Err(ParseError::expected(
+                crate::bail_if!(
+                    !parsed_in_unset,
+                    ParseError::expected(
                         vec!["RETENTION", "MAX_EVENTS", "MAX_BYTES", "DEDUP_WINDOW"],
                         self.peek(),
                         self.position(),
-                    ));
-                }
+                    )
+                );
             } else {
                 break;
             }
         }
-
-        if !parsed_any {
-            return Err(ParseError::expected(
-                vec!["SET", "UNSET"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-
+        crate::bail_if!(
+            !parsed_any,
+            ParseError::expected(vec!["SET", "UNSET"], self.peek(), self.position(),)
+        );
         Ok(QueryExpr::AlterStream(alter))
     }
-
     fn try_parse_alter_stream_set_clause(
         &mut self,
         alter: &mut AlterStreamQuery,
@@ -309,7 +298,6 @@ impl<'a> Parser<'a> {
             Ok(false)
         }
     }
-
     fn try_parse_alter_stream_unset_clause(
         &mut self,
         alter: &mut AlterStreamQuery,
@@ -330,22 +318,16 @@ impl<'a> Parser<'a> {
             Ok(false)
         }
     }
-
     pub fn parse_drop_stream_body(&mut self) -> Result<QueryExpr, ParseError> {
         let if_exists = self.match_if_exists()?;
         let name = self.parse_drop_collection_name()?;
         Ok(QueryExpr::DropStream(DropStreamQuery { name, if_exists }))
     }
-
     pub fn parse_stream_command(&mut self) -> Result<QueryExpr, ParseError> {
-        if !self.consume_ident_ci("STREAM")? {
-            return Err(ParseError::expected(
-                vec!["STREAM"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-
+        crate::bail_if!(
+            !self.consume_ident_ci("STREAM")?,
+            ParseError::expected(vec!["STREAM"], self.peek(), self.position(),)
+        );
         if self.consume_ident_ci("APPEND")? {
             self.parse_stream_append_command()
         } else if self.consume_ident_ci("READ")? {
@@ -386,7 +368,6 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     fn parse_stream_append_command(&mut self) -> Result<QueryExpr, ParseError> {
         if self.consume_ident_ci("BATCH")? {
             return self.parse_stream_append_batch_command();
@@ -397,7 +378,6 @@ impl<'a> Parser<'a> {
         let mut headers = None;
         let mut dedup_key = None;
         let mut timestamp_ms = None;
-
         self.parse_stream_append_clauses(
             &mut partition,
             &mut key,
@@ -405,9 +385,7 @@ impl<'a> Parser<'a> {
             &mut dedup_key,
             &mut timestamp_ms,
         )?;
-
         let payload = self.parse_stream_payload()?;
-
         self.parse_stream_append_clauses(
             &mut partition,
             &mut key,
@@ -415,7 +393,6 @@ impl<'a> Parser<'a> {
             &mut dedup_key,
             &mut timestamp_ms,
         )?;
-
         Ok(QueryExpr::StreamCommand(StreamCommand::Append {
             stream,
             partition,
@@ -426,7 +403,6 @@ impl<'a> Parser<'a> {
             payload,
         }))
     }
-
     fn parse_stream_append_batch_command(&mut self) -> Result<QueryExpr, ParseError> {
         let stream = self.parse_collection_name()?;
         let mut default_partition = None;
@@ -434,7 +410,6 @@ impl<'a> Parser<'a> {
         let mut default_headers = None;
         let mut default_dedup = None;
         let mut default_timestamp = None;
-
         self.parse_stream_append_clauses(
             &mut default_partition,
             &mut default_key,
@@ -442,38 +417,35 @@ impl<'a> Parser<'a> {
             &mut default_dedup,
             &mut default_timestamp,
         )?;
-        if default_dedup.is_some() {
-            return Err(ParseError::new(
+        crate::bail_if!(default_dedup.is_some(), ParseError::new(
                 "STREAM APPEND BATCH does not accept a stream-level DEDUP key; attach DEDUP per entry"
                     .to_string(),
                 self.position(),
             ));
-        }
-
         self.expect(Token::LParen)?;
-        if matches!(self.peek(), Token::RParen) {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            matches!(self.peek(), Token::RParen),
+            ParseError::new(
                 "STREAM APPEND BATCH requires at least 1 entry".to_string(),
                 self.position(),
-            ));
-        }
-
+            )
+        );
         let mut entries = Vec::new();
         loop {
-            if entries.len() >= STREAM_BATCH_ENTRIES_MAX {
-                return Err(ParseError::new(
+            crate::bail_if!(
+                entries.len() >= STREAM_BATCH_ENTRIES_MAX,
+                ParseError::new(
                     format!(
                         "STREAM APPEND BATCH supports at most {STREAM_BATCH_ENTRIES_MAX} entries"
                     ),
                     self.position(),
-                ));
-            }
+                )
+            );
             let mut entry_partition = default_partition;
             let mut entry_key = default_key.clone();
             let mut entry_headers = default_headers.clone();
             let mut entry_dedup = None;
             let mut entry_timestamp = default_timestamp;
-
             self.parse_stream_append_clauses(
                 &mut entry_partition,
                 &mut entry_key,
@@ -489,7 +461,6 @@ impl<'a> Parser<'a> {
                 &mut entry_dedup,
                 &mut entry_timestamp,
             )?;
-
             entries.push(StreamAppendEntry {
                 partition: entry_partition,
                 key: entry_key,
@@ -503,13 +474,11 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(Token::RParen)?;
-
         Ok(QueryExpr::StreamCommand(StreamCommand::AppendBatch {
             stream,
             entries,
         }))
     }
-
     fn parse_stream_payload(&mut self) -> Result<Value, ParseError> {
         let is_vector = matches!(self.peek(), Token::Vector)
             || matches!(self.peek(), Token::Ident(name) if name.eq_ignore_ascii_case("VECTOR"));
@@ -555,7 +524,6 @@ impl<'a> Parser<'a> {
             self.expect(Token::RParen)?;
             return Ok(Value::Vector(components));
         }
-
         if let Token::Ident(name) = self.peek().clone() {
             if name.eq_ignore_ascii_case("X") && matches!(self.peek_next()?, Token::String(_)) {
                 self.advance()?;
@@ -563,7 +531,6 @@ impl<'a> Parser<'a> {
                 let bytes = decode_hex_blob(&hex_str, self.position())?;
                 return Ok(Value::Blob(bytes));
             }
-
             if name.eq_ignore_ascii_case("BLOB")
                 || name.eq_ignore_ascii_case("BYTES")
                 || name.eq_ignore_ascii_case("HEX")
@@ -578,7 +545,6 @@ impl<'a> Parser<'a> {
         }
         self.parse_value()
     }
-
     fn parse_stream_append_clauses(
         &mut self,
         partition: &mut Option<u32>,
@@ -634,7 +600,6 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
     fn parse_stream_read_command(&mut self) -> Result<QueryExpr, ParseError> {
         let stream = self.parse_collection_name()?;
         let mut partition = None;
@@ -646,47 +611,36 @@ impl<'a> Parser<'a> {
         let mut max_bytes = None;
         let mut wait_ms = None;
         let mut auto_commit = false;
-
         loop {
             if self.consume(&Token::Partition)? {
-                if partition.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate PARTITION clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    partition.is_some(),
+                    ParseError::new("duplicate PARTITION clause".to_string(), self.position(),)
+                );
                 partition = Some(self.parse_stream_partition_index()?);
             } else if self.consume(&Token::From)? {
-                if from.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate FROM clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    from.is_some(),
+                    ParseError::new("duplicate FROM clause".to_string(), self.position(),)
+                );
                 from = Some(self.parse_stream_offset_spec()?);
             } else if self.consume(&Token::Group)? {
-                if group.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate GROUP clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    group.is_some(),
+                    ParseError::new("duplicate GROUP clause".to_string(), self.position(),)
+                );
                 group = Some(self.expect_string_or_ident()?);
             } else if self.consume_ident_ci("CONSUMER")? {
-                if consumer.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate CONSUMER clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    consumer.is_some(),
+                    ParseError::new("duplicate CONSUMER clause".to_string(), self.position(),)
+                );
                 consumer = Some(self.expect_string_or_ident()?);
             } else if self.consume(&Token::Limit)? || self.consume(&Token::Count)? {
-                if limit_set {
-                    return Err(ParseError::new(
-                        "duplicate LIMIT/COUNT clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    limit_set,
+                    ParseError::new("duplicate LIMIT/COUNT clause".to_string(), self.position(),)
+                );
                 let raw = self.parse_positive_u64("LIMIT")?;
                 let bounded = usize::try_from(raw)
                     .ok()
@@ -702,20 +656,16 @@ impl<'a> Parser<'a> {
                 limit = bounded;
                 limit_set = true;
             } else if self.consume_ident_ci("MAX_BYTES")? || self.consume_ident_ci("MAXBYTES")? {
-                if max_bytes.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate MAX_BYTES clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    max_bytes.is_some(),
+                    ParseError::new("duplicate MAX_BYTES clause".to_string(), self.position(),)
+                );
                 max_bytes = Some(self.parse_stream_byte_size("MAX_BYTES")?);
             } else if self.consume_ident_ci("WAIT")? {
-                if wait_ms.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate WAIT clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    wait_ms.is_some(),
+                    ParseError::new("duplicate WAIT clause".to_string(), self.position(),)
+                );
                 wait_ms = Some(self.parse_stream_duration_ms()?);
             } else if self.consume_ident_ci("AUTO_COMMIT")? {
                 auto_commit = true;
@@ -723,20 +673,20 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
-        if consumer.is_some() && group.is_none() {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            consumer.is_some() && group.is_none(),
+            ParseError::new(
                 "STREAM READ CONSUMER requires a GROUP clause".to_string(),
                 self.position(),
-            ));
-        }
-        if auto_commit && group.is_none() {
-            return Err(ParseError::new(
+            )
+        );
+        crate::bail_if!(
+            auto_commit && group.is_none(),
+            ParseError::new(
                 "STREAM READ AUTO_COMMIT requires a GROUP clause".to_string(),
                 self.position(),
-            ));
-        }
-
+            )
+        );
         Ok(QueryExpr::StreamCommand(StreamCommand::Read {
             stream,
             partition,
@@ -749,7 +699,6 @@ impl<'a> Parser<'a> {
             auto_commit,
         }))
     }
-
     fn parse_stream_commit_offset_command(&mut self) -> Result<QueryExpr, ParseError> {
         let stream = self.parse_collection_name()?;
         let _ = self.consume(&Token::Group)?;
@@ -770,7 +719,6 @@ impl<'a> Parser<'a> {
             offset,
         }))
     }
-
     fn parse_stream_get_offset_command(&mut self) -> Result<QueryExpr, ParseError> {
         let stream = self.parse_collection_name()?;
         let _ = self.consume(&Token::Group)?;
@@ -786,7 +734,6 @@ impl<'a> Parser<'a> {
             partition,
         }))
     }
-
     fn parse_stream_seek_command(&mut self) -> Result<QueryExpr, ParseError> {
         let stream = self.parse_collection_name()?;
         let _ = self.consume(&Token::Group)?;
@@ -805,7 +752,6 @@ impl<'a> Parser<'a> {
             target,
         }))
     }
-
     fn parse_stream_group_command(&mut self) -> Result<QueryExpr, ParseError> {
         if self.consume(&Token::Create)? {
             let stream = self.parse_collection_name()?;
@@ -835,7 +781,6 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     fn parse_stream_trim_command(&mut self) -> Result<QueryExpr, ParseError> {
         let stream = self.parse_collection_name()?;
         let partition = if self.consume(&Token::Partition)? {
@@ -864,7 +809,6 @@ impl<'a> Parser<'a> {
             mode,
         }))
     }
-
     fn parse_stream_offset_spec(&mut self) -> Result<StreamOffsetSpec, ParseError> {
         if self.consume_ident_ci("EARLIEST")? || self.consume_ident_ci("BEGINNING")? {
             Ok(StreamOffsetSpec::Earliest)
@@ -881,7 +825,6 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     fn parse_stream_partition_count(&mut self) -> Result<u32, ParseError> {
         let raw = self.parse_integer()?;
         let count = u32::try_from(raw)
@@ -895,7 +838,6 @@ impl<'a> Parser<'a> {
             })?;
         Ok(count)
     }
-
     fn parse_stream_partition_index(&mut self) -> Result<u32, ParseError> {
         let raw = self.parse_integer()?;
         let index = u32::try_from(raw)
@@ -912,7 +854,6 @@ impl<'a> Parser<'a> {
             })?;
         Ok(index)
     }
-
     fn parse_non_negative_u64(&mut self, label: &str) -> Result<u64, ParseError> {
         let raw = self.parse_integer()?;
         u64::try_from(raw).map_err(|_| {
@@ -922,7 +863,6 @@ impl<'a> Parser<'a> {
             )
         })
     }
-
     fn parse_positive_u64(&mut self, label: &str) -> Result<u64, ParseError> {
         let raw = self.parse_integer()?;
         u64::try_from(raw).ok().filter(|n| *n > 0).ok_or_else(|| {
@@ -932,7 +872,6 @@ impl<'a> Parser<'a> {
             )
         })
     }
-
     fn parse_stream_cleanup_policy(&mut self) -> Result<StreamCleanupPolicy, ParseError> {
         let raw = match self.peek().clone() {
             Token::Delete => {
@@ -965,7 +904,6 @@ impl<'a> Parser<'a> {
             )
         })
     }
-
     fn parse_stream_duration_ms(&mut self) -> Result<u64, ParseError> {
         if let Token::String(raw) = self.peek().clone() {
             self.advance()?;
@@ -980,23 +918,24 @@ impl<'a> Parser<'a> {
             });
         }
         let value = self.parse_float()?;
-        if !value.is_finite() || value < 0.0 {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !value.is_finite() || value < 0.0,
+            ParseError::new(
                 "duration must be a non-negative finite number".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         let unit = self.parse_stream_duration_unit()?;
         let ms = value * unit;
-        if !ms.is_finite() || ms > u64::MAX as f64 {
-            return Err(ParseError::new(
+        crate::bail_if!(
+            !ms.is_finite() || ms > u64::MAX as f64,
+            ParseError::new(
                 "duration overflows 64-bit milliseconds".to_string(),
                 self.position(),
-            ));
-        }
+            )
+        );
         Ok(ms as u64)
     }
-
     fn parse_stream_duration_unit(&mut self) -> Result<f64, ParseError> {
         match self.peek().clone() {
             Token::Min => {
@@ -1030,7 +969,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_stream_byte_size(&mut self, label: &str) -> Result<u64, ParseError> {
         if let Token::String(raw) = self.peek().clone() {
             self.advance()?;
@@ -1129,15 +1067,16 @@ fn decode_hex_blob(input: &str, pos: crate::lexer::Position) -> Result<Vec<u8>, 
         .or_else(|| input.strip_prefix("0X"))
         .or_else(|| input.strip_prefix("\\x"))
         .unwrap_or(input);
-    if !trimmed.len().is_multiple_of(2) {
-        return Err(ParseError::new(
+    crate::bail_if!(
+        !trimmed.len().is_multiple_of(2),
+        ParseError::new(
             format!(
                 "binary hex literal must have an even number of hex digits, got {}",
                 trimmed.len()
             ),
             pos,
-        ));
-    }
+        )
+    );
     let mut out = Vec::with_capacity(trimmed.len() / 2);
     let raw = trimmed.as_bytes();
     let mut i = 0;
@@ -1162,7 +1101,6 @@ mod tests {
     };
     use crate::parser::parse;
     use reddb_types::Value;
-
     #[test]
     fn parses_create_alter_drop_and_show_stream() {
         let q = parse(
@@ -1170,10 +1108,10 @@ mod tests {
              MAX_EVENTS 100000 MAX_BYTES 2 GB CLEANUP COMPACT_DELETE \
              DEDUP_WINDOW 5 m DESCRIPTION 'billing stream'",
         )
-        .expect("parse create stream")
+        .expect("")
         .query;
         let QueryExpr::CreateStream(cs) = q else {
-            panic!("expected CreateStream, got {q:?}");
+            panic!("{q:?}");
         };
         assert!(cs.if_not_exists);
         assert_eq!(cs.name, "order_events");
@@ -1184,38 +1122,32 @@ mod tests {
         assert_eq!(cs.cleanup_policy, StreamCleanupPolicy::CompactDelete);
         assert_eq!(cs.dedup_window_ms, Some(5 * 60_000));
         assert_eq!(cs.description.as_deref(), Some("billing stream"));
-
         let alt =
             parse("ALTER STREAM order_events SET PARTITIONS 16, CLEANUP COMPACT UNSET MAX_EVENTS")
-                .expect("parse alter stream")
+                .expect("")
                 .query;
         let QueryExpr::AlterStream(a) = alt else {
-            panic!("expected AlterStream, got {alt:?}");
+            panic!("{alt:?}");
         };
         assert_eq!(a.name, "order_events");
         assert_eq!(a.partitions, Some(16));
         assert_eq!(a.cleanup_policy, Some(StreamCleanupPolicy::Compact));
         assert_eq!(a.max_events, Some(None));
-
-        let drop = parse("DROP STREAM IF EXISTS order_events")
-            .expect("parse drop stream")
-            .query;
+        let drop = parse("DROP STREAM IF EXISTS order_events").expect("").query;
         assert!(matches!(
             drop,
             QueryExpr::DropStream(d) if d.name == "order_events" && d.if_exists
         ));
-
-        let show = parse("SHOW STREAMS").expect("parse show streams").query;
+        let show = parse("SHOW STREAMS").expect("").query;
         assert!(matches!(show, QueryExpr::Table(t) if t.table == "red.streams"));
     }
-
     #[test]
     fn parses_stream_append_read_commit_seek_group_trim_len() {
         let append = parse(
             "STREAM APPEND order_events KEY 'ord-42' HEADERS '{\"trace\":\"t1\"}' \
              DEDUP 'req-9' TIMESTAMP 1700000000000 '{\"status\":\"paid\"}'",
         )
-        .expect("parse append")
+        .expect("")
         .query;
         let QueryExpr::StreamCommand(StreamCommand::Append {
             stream,
@@ -1226,31 +1158,29 @@ mod tests {
             ..
         }) = append
         else {
-            panic!("expected Append");
+            panic!();
         };
         assert_eq!(stream, "order_events");
         assert_eq!(key.as_deref(), Some("ord-42"));
         assert_eq!(dedup_key.as_deref(), Some("req-9"));
         assert_eq!(timestamp_ms, Some(1_700_000_000_000));
         assert_eq!(payload, Value::text("{\"status\":\"paid\"}"));
-
         let batch =
             parse("STREAM APPEND BATCH order_events (KEY 'k1' 'p1', KEY 'k2' DEDUP 'd2' 'p2')")
-                .expect("parse append batch")
+                .expect("")
                 .query;
         let QueryExpr::StreamCommand(StreamCommand::AppendBatch { stream, entries }) = batch else {
-            panic!("expected AppendBatch");
+            panic!();
         };
         assert_eq!(stream, "order_events");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].key.as_deref(), Some("k1"));
         assert_eq!(entries[1].dedup_key.as_deref(), Some("d2"));
-
         let read = parse(
             "STREAM READ order_events GROUP billing CONSUMER worker_1 \
              PARTITION 2 FROM 10 LIMIT 50 MAX_BYTES 1 MB WAIT 5 s AUTO_COMMIT",
         )
-        .expect("parse read")
+        .expect("")
         .query;
         let QueryExpr::StreamCommand(StreamCommand::Read {
             stream,
@@ -1264,7 +1194,7 @@ mod tests {
             auto_commit,
         }) = read
         else {
-            panic!("expected Read");
+            panic!();
         };
         assert_eq!(stream, "order_events");
         assert_eq!(partition, Some(2));
@@ -1275,9 +1205,8 @@ mod tests {
         assert_eq!(max_bytes, Some(1024 * 1024));
         assert_eq!(wait_ms, Some(5_000));
         assert!(auto_commit);
-
         let commit = parse("STREAM COMMIT OFFSET order_events GROUP billing PARTITION 2 OFFSET 42")
-            .expect("parse commit")
+            .expect("")
             .query;
         assert!(matches!(
             commit,
@@ -1288,9 +1217,8 @@ mod tests {
                 offset: 42,
             }) if stream == "order_events" && group == "billing"
         ));
-
         let save = parse("STREAM SAVE OFFSET order_events billing 42")
-            .expect("parse save alias")
+            .expect("")
             .query;
         assert!(matches!(
             save,
@@ -1301,9 +1229,8 @@ mod tests {
                 offset: 42,
             }) if stream == "order_events" && group == "billing"
         ));
-
         let get = parse("STREAM GET OFFSET order_events GROUP billing PARTITION 2")
-            .expect("parse get offset")
+            .expect("")
             .query;
         assert!(matches!(
             get,
@@ -1313,9 +1240,8 @@ mod tests {
                 partition: Some(2),
             }) if stream == "order_events" && group == "billing"
         ));
-
         let seek = parse("STREAM SEEK order_events GROUP billing TO TIMESTAMP 1700000000000")
-            .expect("parse seek")
+            .expect("")
             .query;
         assert!(matches!(
             seek,
@@ -1324,9 +1250,8 @@ mod tests {
                 ..
             })
         ));
-
         let grp = parse("STREAM GROUP CREATE order_events analytics FROM LATEST")
-            .expect("parse group create")
+            .expect("")
             .query;
         assert!(matches!(
             grp,
@@ -1335,9 +1260,8 @@ mod tests {
                 ..
             })
         ));
-
         let trim = parse("STREAM TRIM order_events PARTITION 0 COMPACT")
-            .expect("parse trim compact")
+            .expect("")
             .query;
         assert!(matches!(
             trim,
@@ -1347,8 +1271,7 @@ mod tests {
                 ..
             })
         ));
-
-        let len = parse("STREAM LEN order_events").expect("parse len").query;
+        let len = parse("STREAM LEN order_events").expect("").query;
         assert!(matches!(
             len,
             QueryExpr::StreamCommand(StreamCommand::Len {
@@ -1357,7 +1280,6 @@ mod tests {
             }) if stream == "order_events"
         ));
     }
-
     #[test]
     fn rejects_invalid_stream_bounds_and_clauses() {
         assert!(parse("CREATE STREAM s PARTITIONS 0").is_err());
@@ -1368,11 +1290,10 @@ mod tests {
         assert!(parse("STREAM APPEND BATCH s ()").is_err());
         assert!(parse("SELECT stream FROM logs WHERE stream = 'a'").is_ok());
     }
-
     #[test]
     fn parses_universal_stream_payload_types() {
         let vec_q = parse("STREAM APPEND emb_stream KEY 'doc-1' VECTOR(0.1, -0.5, 2)")
-            .expect("parse vector payload")
+            .expect("")
             .query;
         assert!(matches!(
             vec_q,
@@ -1381,9 +1302,8 @@ mod tests {
                 ..
             }) if v.len() == 3 && (v[0] - 0.1).abs() < 1e-6 && (v[1] + 0.5).abs() < 1e-6 && (v[2] - 2.0).abs() < 1e-6
         ));
-
         let vec_bracket = parse("STREAM APPEND emb_stream VECTOR([1.0, 2.5])")
-            .expect("parse bracketed vector payload")
+            .expect("")
             .query;
         assert!(matches!(
             vec_bracket,
@@ -1392,9 +1312,8 @@ mod tests {
                 ..
             }) if v.len() == 2
         ));
-
         let hex_q = parse("STREAM APPEND bin_stream X'DEADBEEF'")
-            .expect("parse X hex blob")
+            .expect("")
             .query;
         assert!(matches!(
             hex_q,
@@ -1403,9 +1322,8 @@ mod tests {
                 ..
             }) if b == &[0xDE, 0xAD, 0xBE, 0xEF]
         ));
-
         let blob_q = parse("STREAM APPEND bin_stream BLOB('0x010203')")
-            .expect("parse BLOB()")
+            .expect("")
             .query;
         assert!(matches!(
             blob_q,
@@ -1414,9 +1332,8 @@ mod tests {
                 ..
             }) if b == &[1, 2, 3]
         ));
-
         let json_q = parse("STREAM APPEND row_stream {order_id: 7, active: true}")
-            .expect("parse JSON object payload")
+            .expect("")
             .query;
         assert!(matches!(
             json_q,

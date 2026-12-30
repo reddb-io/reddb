@@ -8,7 +8,6 @@ import { dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, firefox, webkit } from 'playwright'
 import { controlWorkerClock } from './worker-clock.mjs'
-
 const workspace = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const root = resolve(process.env.REDDB_BROWSER_DIST || resolve(workspace, 'packages/browser'))
 const prefix = '/src/'
@@ -17,7 +16,6 @@ const browsers = { chromium, firefox }
 const selected = (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => browsers[name])
 let server, origin, temporary, requests = 0
 const providerAttempts = new Map()
-
 before(async () => {
   temporary = await mkdtemp(resolve(tmpdir(), 'reddb-browser-session-'))
   server = createServer(async (request, response) => {
@@ -77,7 +75,6 @@ after(async () => {
   if (server?.listening) await new Promise(resolve => server.close(resolve))
   if (temporary) await rm(temporary, { recursive: true, force: true })
 })
-
 test('scoped ASK denies unrelated SQL, credential reuse and expired sessions', async () => {
   const browser = await chromium.launch()
   try {
@@ -108,7 +105,6 @@ test('scoped ASK denies unrelated SQL, credential reuse and expired sessions', a
     await page.evaluate(() => window.sample.close())
   } finally { await browser.close() }
 })
-
 test('the embedded allocator batches memory growth and preserves live allocations', async () => {
   const module = await WebAssembly.compile(await readFile(resolve(root, 'src/wasm/reddb_ffi.wasm')))
   const imports = {}
@@ -133,7 +129,6 @@ test('the embedded allocator batches memory growth and preserves live allocation
   }
   assert.ok(growths <= 10, 'expected about eight 1 MiB increments, saw ' + growths)
 })
-
 const providerBrowsers = { chromium, firefox, webkit }
 for (const name of selected) test(`${name}: SQL comments and whitespace preserve statement results in WASM`, async () => {
   const browser = await browsers[name].launch()
@@ -164,7 +159,6 @@ for (const name of selected) test(`${name}: SQL comments and whitespace preserve
     assert.deepEqual(results, { block: [1], line: [1], cte: [1], names: ['t'], after: [1, 2], bound: [[2], [1]] })
   } finally { await browser.close() }
 })
-
 for (const name of selected) test(`${name}: pending offline draft survives an OPFS reopen`, async () => {
   const browser = await browsers[name].launch()
   try {
@@ -203,7 +197,6 @@ for (const name of selected) test(`${name}: pending offline draft survives an OP
     assert.notEqual(row.revision, row.base_rev)
   } finally { await browser.close() }
 })
-
 for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox,webkit').split(',')) {
   test(`${name}: probe the packed runtime and storage before choosing a database`, async t => {
     const browser = await providerBrowsers[name].launch()
@@ -252,7 +245,6 @@ for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox,webk
     } finally { await browser.close() }
   })
 }
-
 for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => providerBrowsers[name])) test(`${name}: AUTO EMBED batches rows through the browser provider transport`, async () => {
   const browser = await providerBrowsers[name].launch()
   try {
@@ -294,7 +286,6 @@ for (const name of (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').sp
     assert.equal(providerAttempts.get(`/provider/${name}/embeddings`), 3)
   } finally { await browser.close() }
 })
-
 for (const name of selected) test(`${name}: scoped inspection is read-only and survives an offline browser restart`, { timeout: 120_000 }, async () => {
   const profile = await mkdtemp(resolve(temporary, 'inspection-'))
   let context
@@ -363,7 +354,6 @@ for (const name of selected) test(`${name}: scoped inspection is read-only and s
     if (!server.listening) { server.listen(port, '127.0.0.1'); await once(server, 'listening') }
   }
 })
-
 for (const name of selected) {
   test(`${name}: sessions release real file locks, recover peer commits and fence stale handles`, async () => {
     const browser = await browsers[name].launch({ headless: true })
@@ -413,7 +403,6 @@ for (const name of selected) {
       await second.evaluate(() => session.close())
     } finally { await browser.close() }
   })
-
   test(`${name}: write and close failures preserve committed state and fence uncertain ownership`, async () => {
     const browser = await browsers[name].launch({ headless: true })
     try {
@@ -459,7 +448,6 @@ for (const name of selected) {
       assert.deepEqual(rows, [['before failure']])
     } finally { await browser.close() }
   })
-
   test(`${name}: a reusable session recovers committed data after an offline browser restart with the host stopped`, async () => {
     const profile = resolve(temporary, name)
     let context = await browsers[name].launchPersistentContext(profile, { headless: true })
@@ -500,7 +488,6 @@ for (const name of selected) {
     } finally { await context.close() }
   })
 }
-
 test('Chromium: compare fresh Workers and reusable sessions for the same 300 kB committed write', { skip: !process.env.REDDB_BROWSER_BENCHMARK, timeout: 120000 }, async () => {
   const browser = await chromium.launch({ headless: true })
   try {
@@ -532,7 +519,6 @@ test('Chromium: compare fresh Workers and reusable sessions for the same 300 kB 
     console.log('300 kB open / commit / close, same file history and alternating order (ms):', result)
   } finally { await browser.close() }
 })
-
 for (const name of selected) test(`${name}: native Vault transactions, file-release keys, lock and restart`, { timeout: 120_000 }, async () => {
   const profile = await mkdtemp(resolve(temporary, 'vault-'))
   let context
@@ -594,7 +580,6 @@ for (const name of selected) test(`${name}: native Vault transactions, file-rele
     assert.deepEqual(reopened, { status: { initialized: true, locked: true }, secret: 'private admin credential' })
   } finally { await context?.close() }
 })
-
 for (const name of selected) test(`${name}: native embedded RPC commits survive worker loss and reopen`, async () => {
   const browser = await browsers[name].launch()
   try {
@@ -632,7 +617,6 @@ for (const name of selected) test(`${name}: native embedded RPC commits survive 
     assert.deepEqual(result.recovered.rows, [[1]])
   } finally { await browser.close() }
 })
-
 for (const name of selected) test(`${name}: embedded GROUP BY at the native radix threshold`, async () => {
   const browser = await browsers[name].launch()
   try {
@@ -654,7 +638,6 @@ for (const name of selected) test(`${name}: embedded GROUP BY at the native radi
     assert.deepEqual(ordered, expected)
   } finally { await browser.close() }
 })
-
 for (const name of selected) test(`${name}: embedded backups retain committed data and leave the owner and transaction live`, async () => {
   const browser = await browsers[name].launch()
   try {
@@ -695,7 +678,6 @@ for (const name of selected) test(`${name}: embedded backups retain committed da
       exists: 'DATABASE_EXISTS', invalid: 'DATABASE_NOT_FOUND', cached: 'owner' })
   } finally { await browser.close() }
 })
-
 for (const name of selected) test(`${name}: native JS driver helpers and lossless parameters in each embedded mode`, async () => {
   const browser = await browsers[name].launch()
   try {
@@ -719,7 +701,6 @@ for (const name of selected) test(`${name}: native JS driver helpers and lossles
     assert.deepEqual(result, Array.from({ length: 3 }, () => [2, 9007199254740993n]))
   } finally { await browser.close() }
 })
-
 for (const name of selected) test(`${name}: a sampled slow query keeps its embedded session usable`, async () => {
   const browser = await browsers[name].launch()
   try {
@@ -737,7 +718,6 @@ for (const name of selected) test(`${name}: a sampled slow query keeps its embed
     assert.deepEqual(rows, [[0]])
   } finally { await browser.close() }
 })
-
 for (const name of selected) test(`${name}: embedded initialization runs only when the database is created`, async () => {
   const browser = await browsers[name].launch()
   try {
@@ -769,7 +749,6 @@ for (const name of selected) test(`${name}: embedded initialization runs only wh
     assert.deepEqual(result, { rejected: true, missing: 'DATABASE_NOT_FOUND', initial: [[1], [2]], reopened: [] })
   } finally { await browser.close() }
 })
-
 for (const name of selected) test(`${name}: edited fares reopen offline and the native L1 expires during inactivity`, { timeout: 120_000 }, async () => {
   const profile = await mkdtemp(resolve(temporary, 'fare-series-'))
   const port = server.address().port
@@ -845,7 +824,6 @@ for (const name of selected) test(`${name}: edited fares reopen offline and the 
     if (!server.listening) { server.listen(port, '127.0.0.1'); await once(server, 'listening') }
   }
 })
-
 for (const name of selected) test(`${name}: directed paths preserve native parallel edge identity and graph policy`, async () => {
   const browser = await browsers[name].launch()
   try {

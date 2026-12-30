@@ -1,7 +1,6 @@
 import {
   bindConsentTransport, DEFAULT_CONSENT, getConsent, onChange, type ConsentState,
 } from '../vendor/docs-ds/rio-consent/index.ts'
-
 export function startDocsMeasurement(essentialOnly: boolean) {
   const host = window as Window & {
     dataLayer?: unknown[]
@@ -12,7 +11,6 @@ export function startDocsMeasurement(essentialOnly: boolean) {
   function effective(state: ConsentState): ConsentState {
     return { ...DEFAULT_CONSENT, analytics_storage: essentialOnly ? 'denied' : state.analytics_storage }
   }
-
   const initial = effective(getConsent())
   gtag('consent', 'default', initial)
   bindConsentTransport((command, state) => gtag('consent', command, effective(state)))
@@ -21,7 +19,6 @@ export function startDocsMeasurement(essentialOnly: boolean) {
     onChange(next => listener(effective(next)))
     return true
   } }
-
   let loaded = false
   function load() {
     if (loaded) return

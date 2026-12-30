@@ -7,19 +7,14 @@ impl<'a> Parser<'a> {
     pub fn parse_path_query(&mut self) -> Result<QueryExpr, ParseError> {
         self.expect(Token::Path)?;
         self.expect(Token::From)?;
-
         let from = self.parse_node_selector()?;
-
         self.expect(Token::To)?;
-
         let to = self.parse_node_selector()?;
-
         let via = if self.consume(&Token::Via)? {
             self.parse_edge_type_list()?
         } else {
             Vec::new()
         };
-
         let mut max_length = 10;
         loop {
             if self.consume(&Token::Algorithm)? || self.consume(&Token::Direction)? {
@@ -30,19 +25,16 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         let filter = if self.consume(&Token::Where)? {
             Some(self.parse_filter()?)
         } else {
             None
         };
-
         let return_ = if self.consume(&Token::Return)? {
             self.parse_return_list()?
         } else {
             Vec::new()
         };
-
         Ok(QueryExpr::Path(PathQuery {
             alias: None,
             from,
@@ -53,19 +45,15 @@ impl<'a> Parser<'a> {
             return_,
         }))
     }
-
     fn parse_node_selector(&mut self) -> Result<NodeSelector, ParseError> {
         if let Token::String(id) = self.peek().clone() {
             self.advance()?;
             return Ok(NodeSelector::ById(id));
         }
-
         let name = self.expect_ident()?;
-
         if !self.consume(&Token::LParen)? {
             return Ok(NodeSelector::ById(name));
         }
-
         let selector = match name.to_lowercase().as_str() {
             "host" | "node" | "id" => {
                 let id = self.parse_string()?;
@@ -94,26 +82,20 @@ impl<'a> Parser<'a> {
                 NodeSelector::ByType { node_label, filter }
             }
         };
-
         self.expect(Token::RParen)?;
-
         Ok(selector)
     }
-
     fn parse_edge_type_list(&mut self) -> Result<Vec<String>, ParseError> {
         self.expect(Token::LBracket)?;
-
         let mut labels = Vec::new();
         loop {
             self.expect(Token::Colon)?;
             let type_name = self.expect_ident_or_keyword()?;
             labels.push(self.parse_edge_label(&type_name)?);
-
             if !self.consume(&Token::Comma)? {
                 break;
             }
         }
-
         self.expect(Token::RBracket)?;
         Ok(labels)
     }

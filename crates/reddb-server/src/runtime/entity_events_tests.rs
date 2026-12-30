@@ -12,8 +12,8 @@ fn run(rt: &RedDBRuntime, sql: &str) -> crate::runtime::RuntimeQueryResult {
 
 fn row_id(rt: &RedDBRuntime, id: u64) -> EntityId {
     let found = run(rt, &format!("SELECT rid FROM t WHERE id = {id}")).result;
-    let rid = found.records[0].get("rid").expect("rid").display_string();
-    EntityId::new(rid.parse().expect("number"))
+    let rid = found.records[0].get("rid").expect("").display_string();
+    EntityId::new(rid.parse().expect(""))
 }
 
 fn patch(rt: &RedDBRuntime, id: EntityId, payload: JsonValue) {
@@ -23,13 +23,13 @@ fn patch(rt: &RedDBRuntime, id: EntityId, payload: JsonValue) {
         payload,
         operations: Vec::new(),
     })
-    .expect("patch");
+    .expect("");
 }
 
 fn delete(rt: &RedDBRuntime, id: EntityId) -> bool {
     let collection = "t".into();
     rt.delete_entity(DeleteEntityInput { collection, id })
-        .expect("delete")
+        .expect("")
         .deleted
 }
 
@@ -38,8 +38,8 @@ fn events(rt: &RedDBRuntime) -> Vec<JsonValue> {
     found
         .iter()
         .map(|record| match record.get("payload") {
-            Some(Value::Json(bytes)) => crate::json::from_slice(bytes).expect("payload"),
-            other => panic!("payload: {other:?}"),
+            Some(Value::Json(bytes)) => crate::json::from_slice(bytes).expect(""),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
@@ -50,7 +50,7 @@ fn field<'a>(event: &'a JsonValue, side: &str, name: &str) -> Option<&'a JsonVal
 }
 
 fn table(definition: &[&str], events: &str) -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::mem();
     run(&rt, "CREATE QUEUE q");
     for sql in definition {
         run(&rt, sql);
@@ -89,33 +89,27 @@ fn a_change_by_id_sends_its_event() {
             row,
             crate::json!({"fields": crate::json!({"name": "b"})}),
         );
-        assert!(delete(&rt, row), "{definition:?}");
-        assert!(!delete(&rt, row), "{definition:?}");
-
+        assert!(delete(&rt, row));
+        assert!(!delete(&rt, row));
         let sent = events(&rt);
         let ops: Vec<_> = sent
             .iter()
-            .map(|event| event.get("op").and_then(JsonValue::as_str).expect("op"))
+            .map(|event| event.get("op").and_then(JsonValue::as_str).expect(""))
             .collect();
-        assert_eq!(ops, ["update", "delete"], "{definition:?}: {sent:?}");
+        assert_eq!(ops, ["update", "delete"]);
         for (event, side, value) in [(0, "after", "b"), (1, "before", "b")] {
             let name = field(&sent[event], side, "name").and_then(JsonValue::as_str);
-            assert_eq!(name, Some(value), "{definition:?}: {sent:?}");
+            assert_eq!(name, Some(value));
         }
         let id = field(&sent[1], "before", "id").and_then(JsonValue::as_u64);
-        assert_eq!(id, Some(1), "{definition:?}: {sent:?}");
-
+        assert_eq!(id, Some(1));
         let logged: Vec<_> = rt
             .cdc_poll(since, 100)
             .into_iter()
             .filter(|change| change.collection == "t")
             .map(|change| change.operation)
             .collect();
-        assert_eq!(
-            logged,
-            [ChangeOperation::Update, ChangeOperation::Delete],
-            "{definition:?}"
-        );
+        assert_eq!(logged, [ChangeOperation::Update, ChangeOperation::Delete]);
         assert_eq!(run(&rt, "SELECT id FROM t").result.records.len(), 1);
     }
 }
@@ -140,8 +134,8 @@ fn a_change_by_id_follows_the_definition_of_the_events() {
         let sent = events(&rt);
         let ops: Vec<_> = sent
             .iter()
-            .map(|event| event.get("op").and_then(JsonValue::as_str).expect("op"))
+            .map(|event| event.get("op").and_then(JsonValue::as_str).expect(""))
             .collect();
-        assert_eq!(ops, expected, "{definition}");
+        assert_eq!(ops, expected);
     }
 }

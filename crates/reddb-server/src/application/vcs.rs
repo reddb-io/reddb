@@ -232,43 +232,33 @@ impl<'a, P: RuntimeVcsPort + ?Sized> VcsUseCases<'a, P> {
     pub fn new(runtime: &'a P) -> Self {
         Self { runtime }
     }
-
     pub fn commit(&self, input: CreateCommitInput) -> RedDBResult<Commit> {
         self.runtime.vcs_commit(input)
     }
-
     pub fn branch_create(&self, input: CreateBranchInput) -> RedDBResult<Ref> {
         self.runtime.vcs_branch_create(input)
     }
-
     pub fn branch_list(&self) -> RedDBResult<Vec<Ref>> {
         self.runtime.vcs_list_refs(Some("refs/heads/"))
     }
-
     pub fn branch_delete(&self, name: &str) -> RedDBResult<()> {
         self.runtime.vcs_branch_delete(name)
     }
-
     pub fn tag(&self, input: CreateTagInput) -> RedDBResult<Ref> {
         self.runtime.vcs_tag_create(input)
     }
-
     pub fn tag_delete(&self, name: &str) -> RedDBResult<()> {
         self.runtime.vcs_tag_delete(name)
     }
-
     pub fn tag_list(&self) -> RedDBResult<Vec<Ref>> {
         self.runtime.vcs_list_refs(Some("refs/tags/"))
     }
-
     pub fn checkout(&self, input: CheckoutInput) -> RedDBResult<Ref> {
         self.runtime.vcs_checkout(input)
     }
-
     pub fn merge(&self, input: MergeInput) -> RedDBResult<MergeOutcome> {
         self.runtime.vcs_merge(input)
     }
-
     pub fn cherry_pick(
         &self,
         connection_id: u64,
@@ -277,55 +267,42 @@ impl<'a, P: RuntimeVcsPort + ?Sized> VcsUseCases<'a, P> {
     ) -> RedDBResult<MergeOutcome> {
         self.runtime.vcs_cherry_pick(connection_id, commit, author)
     }
-
     pub fn revert(&self, connection_id: u64, commit: &str, author: Author) -> RedDBResult<Commit> {
         self.runtime.vcs_revert(connection_id, commit, author)
     }
-
     pub fn reset(&self, input: ResetInput) -> RedDBResult<()> {
         self.runtime.vcs_reset(input)
     }
-
     pub fn log(&self, input: LogInput) -> RedDBResult<Vec<Commit>> {
         self.runtime.vcs_log(input)
     }
-
     pub fn diff(&self, input: DiffInput) -> RedDBResult<Diff> {
         self.runtime.vcs_diff(input)
     }
-
     pub fn status(&self, input: StatusInput) -> RedDBResult<Status> {
         self.runtime.vcs_status(input)
     }
-
     pub fn lca(&self, a: &str, b: &str) -> RedDBResult<Option<CommitHash>> {
         self.runtime.vcs_lca(a, b)
     }
-
     pub fn conflicts_list(&self, merge_state_id: &str) -> RedDBResult<Vec<Conflict>> {
         self.runtime.vcs_conflicts_list(merge_state_id)
     }
-
     pub fn conflict_resolve(&self, conflict_id: &str, resolved: JsonValue) -> RedDBResult<()> {
         self.runtime.vcs_conflict_resolve(conflict_id, resolved)
     }
-
     pub fn resolve_as_of(&self, spec: AsOfSpec) -> RedDBResult<Xid> {
         self.runtime.vcs_resolve_as_of(spec)
     }
-
     pub fn set_versioned(&self, collection: &str, enabled: bool) -> RedDBResult<()> {
         self.runtime.vcs_set_versioned(collection, enabled)
     }
-
     pub fn list_versioned(&self) -> RedDBResult<Vec<String>> {
         self.runtime.vcs_list_versioned()
     }
-
     pub fn is_versioned(&self, collection: &str) -> RedDBResult<bool> {
         self.runtime.vcs_is_versioned(collection)
     }
-
     pub fn resolve_commitish(&self, spec: &str) -> RedDBResult<CommitHash> {
         self.runtime.vcs_resolve_commitish(spec)
     }

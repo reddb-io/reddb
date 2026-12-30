@@ -108,14 +108,12 @@ impl FunctionCatalog {
         }
         Ok(catalog)
     }
-
     fn check_available(&self) -> RedDBResult<()> {
         if self.persistence_failed {
             return Err(error("catalog persistence outcome is indeterminate; reopen the runtime before using functions"));
         }
         Ok(())
     }
-
     pub fn get(
         &self,
         tenant: Option<&str>,
@@ -127,7 +125,6 @@ impl FunctionCatalog {
             .get(&(tenant.map(str::to_string), name.to_string()))
             .cloned())
     }
-
     pub fn list(&self, tenant: Option<&str>) -> RedDBResult<Vec<Arc<CompiledFunction>>> {
         self.check_available()?;
         Ok(self
@@ -137,7 +134,6 @@ impl FunctionCatalog {
             .map(|(_, function)| function.clone())
             .collect())
     }
-
     pub fn define(
         &mut self,
         db: &RedDB,
@@ -166,7 +162,6 @@ impl FunctionCatalog {
         self.entries = next;
         Ok(())
     }
-
     pub fn remove(
         &mut self,
         db: &RedDB,
@@ -195,7 +190,6 @@ impl FunctionCatalog {
         self.entries = next;
         Ok(())
     }
-
     fn encode(entries: &BTreeMap<FunctionKey, Arc<CompiledFunction>>) -> RedDBResult<String> {
         if entries.len() > FUNCTIONS_MAX {
             return Err(error("catalog exceeds 1024 functions"));
@@ -209,7 +203,6 @@ impl FunctionCatalog {
         }
         Ok(source)
     }
-
     fn persist(db: &RedDB, source: String) -> RedDBResult<()> {
         let store = db.store();
         store.get_or_create_collection("red.config");

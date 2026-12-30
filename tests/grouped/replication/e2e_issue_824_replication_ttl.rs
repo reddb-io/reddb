@@ -18,14 +18,13 @@ fn temp_path(prefix: &str) -> support::TempDbFile {
 }
 
 fn read_spool(path: &Path) -> Vec<ChangeRecord> {
-    let spool = LogicalWalSpool::open(path).expect("open logical WAL spool");
+    let spool = LogicalWalSpool::open(path).expect("");
     spool
         .read_since(0, usize::MAX)
-        .expect("read logical WAL")
+        .expect("")
         .into_iter()
         .map(|(lsn, bytes)| {
-            ChangeRecord::decode(&bytes)
-                .unwrap_or_else(|err| panic!("decode logical record lsn={lsn}: {err}"))
+            ChangeRecord::decode(&bytes).unwrap_or_else(|err| panic!("{lsn} {err}"))
         })
         .collect()
 }
@@ -35,7 +34,7 @@ fn replay(replica: &RedDB, records: impl IntoIterator<Item = ChangeRecord>) {
     for record in records {
         applier
             .apply(replica, &record, ApplyMode::Replica)
-            .unwrap_or_else(|err| panic!("apply lsn={} failed: {err}", record.lsn));
+            .unwrap_or_else(|err| panic!("{} {err}", record.lsn));
     }
 }
 
@@ -50,37 +49,25 @@ fn physical_count(db: &RedDB, collection: &str) -> usize {
 fn primary_ttl_sweep_replicates_delete_to_replica() {
     let primary_path = temp_path("primary-delete");
     let replica_path = temp_path("replica-delete");
-
     {
         let primary = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("open primary");
+        .expect("");
         primary.exec("CREATE TABLE sessions (id INT, token TEXT)");
         primary.exec("INSERT INTO sessions (id, token, _ttl_ms) VALUES (1, 'a', 1)");
-
         NativeUseCases::new(&primary)
             .apply_retention_policy()
-            .expect("primary retention sweep");
-        primary.db().flush().expect("flush primary");
+            .expect("");
+        primary.db().flush().expect("");
     }
-
     let records = read_spool(&primary_path);
-    assert!(
-        records.iter().any(|record| {
-            record.operation == ChangeOperation::Delete && record.collection == "sessions"
-        }),
-        "primary TTL sweep must materialize expiry as a logical delete: {records:?}"
-    );
-
-    let replica = RedDB::open(&replica_path).expect("open replica");
+    assert!(records.iter().any(|record| {
+        record.operation == ChangeOperation::Delete && record.collection == "sessions"
+    }));
+    let replica = RedDB::open(&replica_path).expect("");
     replay(&replica, records);
-    assert_eq!(
-        physical_count(&replica, "sessions"),
-        0,
-        "replica must converge by applying the primary's delete"
-    );
-
+    assert_eq!(physical_count(&replica, "sessions"), 0);
     drop(replica);
 }
 
@@ -88,103 +75,75 @@ fn primary_ttl_sweep_replicates_delete_to_replica() {
 fn lagging_replica_filters_expired_row_before_delete_arrives() {
     let primary_path = temp_path("primary-filter");
     let replica_path = temp_path("replica-filter");
-
     {
         let primary = RedDBRuntime::with_options(
             RedDBOptions::persistent(&primary_path).with_replication(ReplicationConfig::primary()),
         )
-        .expect("open primary");
+        .expect("");
         primary.exec("CREATE TABLE sessions (id INT, token TEXT)");
         primary.exec("INSERT INTO sessions (id, token, _expires_at) VALUES (1, 'a', 1)");
-        primary.db().flush().expect("flush primary");
+        primary.db().flush().expect("");
     }
-
     let insert_records = read_spool(&primary_path)
         .into_iter()
         .filter(|record| record.operation == ChangeOperation::Insert)
         .collect::<Vec<_>>();
-    assert_eq!(insert_records.len(), 1, "expected one insert record");
-
+    assert_eq!(insert_records.len(), 1);
     {
         let replica = RedDB::open_with_options(
             &RedDBOptions::persistent(&replica_path).with_bounded_disk_residency(false),
         )
-        .expect("open replica storage");
+        .expect("");
         replay(&replica, insert_records);
-        replica.flush().expect("flush replica");
+        replica.flush().expect("");
     }
-
     let replica = RedDBRuntime::with_options(
         RedDBOptions::persistent(&replica_path)
             .with_replication(ReplicationConfig::replica("http://primary:55055")),
     )
-    .expect("open replica runtime");
-
+    .expect("");
     let read = replica.exec("SELECT * FROM sessions");
-    assert_eq!(
-        read.result.records.len(),
-        0,
-        "lagging replica must not serve a row past its absolute expiry"
-    );
-    assert_eq!(
-        physical_count(&replica.db(), "sessions"),
-        1,
-        "read-time filtering must not locally delete the lagging row"
-    );
-    assert!(
-        NativeUseCases::new(&replica)
-            .apply_retention_policy()
-            .is_err(),
-        "replica retention sweep must not mutate state from its own clock"
-    );
-
+    assert_eq!(read.result.records.len(), 0);
+    assert_eq!(physical_count(&replica.db(), "sessions"), 1);
+    assert!(NativeUseCases::new(&replica)
+        .apply_retention_policy()
+        .is_err());
     drop(replica);
 }
 
 #[test]
 fn replica_hypertable_expiry_sweep_is_read_only_noop() {
     let path = temp_path("hypertable-replica");
-
     {
         let seed = RedDB::open_with_options(
             &RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("seed replica path");
-        seed.flush().expect("flush seed");
+        .expect("");
+        seed.flush().expect("");
     }
-
     let replica = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path)
             .with_replication(ReplicationConfig::replica("http://primary:55055")),
     )
-    .expect("open replica");
+    .expect("");
     let replica_db = replica.db();
     let registry = replica_db.hypertables();
     registry.register(
         reddb::storage::timeseries::HypertableSpec::new("metrics", "ts", 3_600_000_000_000)
             .with_ttl_ns(3_600_000_000_000),
     );
-    registry
-        .route("metrics", 0)
-        .expect("route replica chunk fixture");
-
+    registry.route("metrics", 0).expect("");
     let sweep =
         replica.exec("SELECT HYPERTABLE_SWEEP_EXPIRED('metrics', 7200000000000) AS dropped");
     assert_eq!(
         sweep.result.records[0].get("dropped"),
-        Some(&reddb_types::Value::Integer(0)),
-        "replica sweep scalar must report no local drops"
+        Some(&reddb_types::Value::Integer(0))
     );
-
     let chunks = replica.exec("SELECT HYPERTABLE_SHOW_CHUNKS('metrics') AS chunks");
     let chunk_count = match chunks.result.records[0].get("chunks") {
         Some(reddb_types::Value::Array(items)) => items.len(),
-        other => panic!("expected chunks array, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert_eq!(
-        chunk_count, 1,
-        "replica hypertable expiry sweep must not drop local chunks"
-    );
-
+    assert_eq!(chunk_count, 1);
     drop(replica);
 }

@@ -56,7 +56,6 @@ impl AiTransportConfig {
         }
         .normalized()
     }
-
     pub fn normalized(mut self) -> Self {
         self.pool_size = self.pool_size.max(1);
         if self.timeout.is_zero() {
@@ -127,12 +126,10 @@ impl AiHttpRequest {
             body: Some(body),
         }
     }
-
     pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
     }
-
     pub fn model(mut self, model: impl Into<String>) -> Self {
         self.model = Some(model.into());
         self
@@ -201,20 +198,16 @@ impl AiTransport {
             cancellation: None,
         }
     }
-
     pub fn from_runtime(runtime: &RedDBRuntime) -> Self {
         Self::new(AiTransportConfig::from_runtime(runtime))
     }
-
     pub(crate) fn for_ask(mut self) -> Self {
         self.cancellation = Some(crate::runtime::query_budget::QueryCancellationHandle::capture());
         self
     }
-
     pub fn config(&self) -> &AiTransportConfig {
         &self.config
     }
-
     pub async fn request(
         &self,
         request: AiHttpRequest,
@@ -229,7 +222,6 @@ impl AiTransport {
             .filter(|model| !model.trim().is_empty())
             .unwrap_or("unknown")
             .to_string();
-
         loop {
             attempt += 1;
             match self.try_request_once(request.clone()).await {
@@ -328,7 +320,6 @@ impl AiTransport {
                     );
                 }
             }
-
             let delay = backoff_delay(&self.config.retry, attempt);
             total_wait += delay;
             #[cfg(target_os = "wasi")]
@@ -337,7 +328,6 @@ impl AiTransport {
             tokio::time::sleep(delay).await;
         }
     }
-
     #[cfg(target_os = "wasi")]
     async fn try_request_once(
         &self,
@@ -346,7 +336,6 @@ impl AiTransport {
         check_dispatch(self.cancellation.as_ref())?;
         browser::send(request, self.config.timeout)
     }
-
     #[cfg(not(target_os = "wasi"))]
     async fn try_request_once(
         &self,
@@ -407,7 +396,6 @@ fn send_blocking(
             builder.send(request.body.unwrap_or_default())
         }
     };
-
     match result {
         Ok(mut response) => {
             let status_code = response.status().as_u16();
@@ -538,6 +526,6 @@ async fn ask_embedding_retry_checks_cancellation_before_dispatch() {
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
-    assert!(error.message.contains("query_cancelled"), "{error}");
+    assert!(error.message.contains("query_cancelled"));
     assert_eq!(error.attempt_count, 2);
 }

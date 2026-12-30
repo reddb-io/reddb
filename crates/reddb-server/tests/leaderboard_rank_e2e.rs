@@ -1,8 +1,7 @@
 #[path = "support/runtime_ext.rs"]
 mod runtime_ext;
 use runtime_ext::RuntimeTestExt;
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread;
 
 use reddb_server::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -10,7 +9,7 @@ use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) {
@@ -40,16 +39,16 @@ fn rank_range_rows(rt: &RedDBRuntime, sql: &str) -> Vec<(u64, u64, String)> {
             let rank = match rec.get("rank") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
-                other => panic!("rank missing/typed wrong: {other:?}"),
+                other => panic!("{other:?}"),
             };
             let rid = match rec.get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
                 Some(Value::Integer(n)) => *n as u64,
-                other => panic!("rid missing/typed wrong: {other:?}"),
+                other => panic!("{other:?}"),
             };
             let name = match rec.get("name") {
                 Some(Value::Text(t)) => t.to_string(),
-                other => panic!("name missing/typed wrong: {other:?}"),
+                other => panic!("{other:?}"),
             };
             (rank, rid, name)
         })
@@ -84,17 +83,17 @@ fn approx_rank_of(rt: &RedDBRuntime, sql: &str) -> Option<ApproxRow> {
     let rank = match rec.get("rank") {
         Some(Value::UnsignedInteger(n)) => *n,
         Some(Value::Integer(n)) => *n as u64,
-        other => panic!("rank missing/typed wrong: {other:?}"),
+        other => panic!("{other:?}"),
     };
     let percentile = match rec.get("percentile") {
         Some(Value::Float(f)) => *f,
         Some(Value::Integer(n)) => *n as f64,
         Some(Value::UnsignedInteger(n)) => *n as f64,
-        other => panic!("percentile missing/typed wrong: {other:?}"),
+        other => panic!("{other:?}"),
     };
     let approximate = match rec.get("approximate") {
         Some(Value::Boolean(b)) => *b,
-        other => panic!("approximate missing/typed wrong: {other:?}"),
+        other => panic!("{other:?}"),
     };
     Some(ApproxRow {
         rank,
@@ -110,11 +109,11 @@ fn rid_of(rt: &RedDBRuntime, table: &str, name: &str) -> u64 {
         if matches {
             return match rec.get("rid") {
                 Some(Value::UnsignedInteger(n)) => *n,
-                other => panic!("rid not an unsigned integer: {other:?}"),
+                other => panic!("{other:?}"),
             };
         }
     }
-    panic!("no row named {name} in {table}");
+    panic!("{name} {table}");
 }
 
 fn seed_players(rt: &RedDBRuntime, rows: &[(&str, i64)]) {
@@ -135,9 +134,8 @@ fn ranking_is_declared_as_a_catalog_capability() {
         &rt,
         "CREATE RANKING top_players ON players (score DESC) TOP 100",
     );
-
     let shown = rt.exec("SHOW RANKINGS");
-    assert_eq!(shown.result.records.len(), 1, "one ranking declared");
+    assert_eq!(shown.result.records.len(), 1);
     let rec = &shown.result.records[0];
     assert!(matches!(rec.get("name"), Some(Value::Text(t)) if t.as_ref() == "top_players"));
     assert!(matches!(rec.get("table"), Some(Value::Text(t)) if t.as_ref() == "players"));
@@ -147,15 +145,10 @@ fn ranking_is_declared_as_a_catalog_capability() {
         rec.get("top_k"),
         Some(Value::UnsignedInteger(100))
     ));
-    assert!(
-        rt.execute_query("SELECT * FROM top_players").is_err(),
-        "ranking must not materialize a collection named after itself"
-    );
-    assert!(
-        rt.execute_query("CREATE RANKING top_players ON players (score)")
-            .is_err(),
-        "duplicate ranking must be rejected"
-    );
+    assert!(rt.execute_query("SELECT * FROM top_players").is_err());
+    assert!(rt
+        .execute_query("CREATE RANKING top_players ON players (score)")
+        .is_err());
 }
 
 #[test]
@@ -201,12 +194,12 @@ fn rank_of_row_agrees_with_order_by_and_window_rank() {
         .map(|rec| {
             let name = match rec.get("name") {
                 Some(Value::Text(t)) => t.to_string(),
-                other => panic!("name missing: {other:?}"),
+                other => panic!("{other:?}"),
             };
             let rnk = match rec.get("rnk") {
                 Some(Value::Integer(n)) => *n,
                 Some(Value::UnsignedInteger(n)) => *n as i64,
-                other => panic!("rnk missing: {other:?}"),
+                other => panic!("{other:?}"),
             };
             (name, rnk)
         })
@@ -220,8 +213,7 @@ fn rank_of_row_agrees_with_order_by_and_window_rank() {
             ("carol".to_string(), 4),
             ("dave".to_string(), 5),
             ("eve".to_string(), 2),
-        ],
-        "window RANK() must agree with the rank-of-row read"
+        ]
     );
     assert_eq!(rank_of(&rt, "RANK OF 999999 IN r"), None);
 }
@@ -252,24 +244,16 @@ fn uncommitted_row_in_another_transaction_does_not_shift_rank() {
         set_current_connection_id(2);
         writer.exec("BEGIN");
         writer.exec("INSERT INTO players (name, score) VALUES ('dave', 90)");
-        inserted_tx.send(()).expect("signal inserted");
-        commit_rx.recv().expect("await commit signal");
+        inserted_tx.send(()).expect("");
+        commit_rx.recv().expect("");
         writer.exec("COMMIT");
         clear_current_connection_id();
     });
-    inserted_rx.recv().expect("await insert");
-    assert_eq!(
-        rank_of(&rt, &format!("RANK OF {carol} IN r")),
-        Some(2),
-        "an uncommitted row in another transaction must not shift the rank"
-    );
-    commit_tx.send(()).expect("signal commit");
-    writer_thread.join().expect("writer thread");
-    assert_eq!(
-        rank_of(&rt, &format!("RANK OF {carol} IN r")),
-        Some(3),
-        "once committed, the row counts and carol drops to 3rd"
-    );
+    inserted_rx.recv().expect("");
+    assert_eq!(rank_of(&rt, &format!("RANK OF {carol} IN r")), Some(2));
+    commit_tx.send(()).expect("");
+    writer_thread.join().expect("");
+    assert_eq!(rank_of(&rt, &format!("RANK OF {carol} IN r")), Some(3));
 }
 
 #[test]
@@ -288,7 +272,6 @@ fn rank_reads_honor_tenant_rls() {
         "INSERT INTO players (name, tenant_id, score) VALUES ('zoe', 'globex', 200)",
     );
     let alice = rid_of(&rt, "players", "alice");
-
     exec(
         &rt,
         "CREATE POLICY tenant_only ON players FOR SELECT USING (tenant_id = CURRENT_TENANT())",
@@ -297,13 +280,11 @@ fn rank_reads_honor_tenant_rls() {
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
     assert_eq!(
         rank_of(&rt, &format!("WITHIN TENANT 'acme' RANK OF {alice} IN r")),
-        Some(1),
-        "RLS must hide the other tenant's higher-scoring row from the rank"
+        Some(1)
     );
     assert_eq!(
         rank_of(&rt, &format!("WITHIN TENANT 'globex' RANK OF {alice} IN r")),
-        None,
-        "a row hidden by RLS has no rank for that tenant"
+        None
     );
 }
 
@@ -321,7 +302,6 @@ fn rank_range_returns_entries_in_rank_order() {
         ],
     );
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
-
     let rows = rank_range_rows(&rt, "RANK RANGE 2 TO 4 IN r");
     let projected: Vec<(u64, String)> = rows
         .into_iter()
@@ -333,8 +313,7 @@ fn rank_range_returns_entries_in_rank_order() {
             (2, "bob".to_string()),
             (2, "eve".to_string()),
             (4, "carol".to_string()),
-        ],
-        "range read must return entries in rank order, including tied rank rows"
+        ]
     );
 }
 
@@ -343,11 +322,9 @@ fn rank_range_pages_are_gap_free_on_a_stable_snapshot() {
     let rt = runtime();
     seed_uniform(&rt, 6);
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
-
     set_current_connection_id(1);
     exec(&rt, "BEGIN");
     let page1 = rank_range_rows(&rt, "RANK RANGE 1 TO 2 IN r");
-
     set_current_connection_id(2);
     exec(&rt, "BEGIN");
     exec(
@@ -355,13 +332,11 @@ fn rank_range_pages_are_gap_free_on_a_stable_snapshot() {
         "INSERT INTO players (name, score) VALUES ('late_winner', 1000)",
     );
     exec(&rt, "COMMIT");
-
     set_current_connection_id(1);
     let page2 = rank_range_rows(&rt, "RANK RANGE 3 TO 4 IN r");
     let page3 = rank_range_rows(&rt, "RANK RANGE 5 TO 6 IN r");
     exec(&rt, "COMMIT");
     clear_current_connection_id();
-
     let names: Vec<String> = page1
         .into_iter()
         .chain(page2)
@@ -377,8 +352,7 @@ fn rank_range_pages_are_gap_free_on_a_stable_snapshot() {
             "p3".to_string(),
             "p2".to_string(),
             "p1".to_string(),
-        ],
-        "stable-snapshot pages must not overlap, leave gaps, or shift after a later commit"
+        ]
     );
 }
 
@@ -387,25 +361,18 @@ fn rank_range_ties_are_deterministic_and_match_rank_of() {
     let rt = runtime();
     seed_players(&rt, &[("a", 100), ("b", 100), ("c", 100), ("d", 90)]);
     exec(&rt, "CREATE RANKING r ON players (score DESC) TOP 2");
-
     let a = rid_of(&rt, "players", "a");
     let b = rid_of(&rt, "players", "b");
     let c = rid_of(&rt, "players", "c");
-
     let rows = rank_range_rows(&rt, "RANK RANGE 1 TO 1 IN r");
     let projected: Vec<(u64, u64, String)> = rows;
     assert_eq!(
         projected,
-        vec![(1, a, "a".to_string()), (1, b, "b".to_string())],
-        "equal scores inside the bounded head must be ordered by rid"
+        vec![(1, a, "a".to_string()), (1, b, "b".to_string())]
     );
     assert_eq!(rank_of(&rt, &format!("RANK OF {a} IN r")), Some(1));
     assert_eq!(rank_of(&rt, &format!("RANK OF {b} IN r")), Some(1));
-    assert_eq!(
-        rank_of(&rt, &format!("RANK OF {c} IN r")),
-        None,
-        "the same deterministic TOP k boundary applies to RANK OF"
-    );
+    assert_eq!(rank_of(&rt, &format!("RANK OF {c} IN r")), None);
 }
 
 #[test]
@@ -414,16 +381,13 @@ fn zrank_returns_the_same_rows_as_rank_of() {
     seed_players(&rt, &[("alice", 100), ("bob", 80), ("eve", 80)]);
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
     let bob = rid_of(&rt, "players", "bob");
-
     assert_eq!(
         query_snapshot(&rt, &format!("ZRANK r {bob}")),
-        query_snapshot(&rt, &format!("RANK OF {bob} IN r")),
-        "ZRANK must be parser sugar for the canonical rank-of-row read"
+        query_snapshot(&rt, &format!("RANK OF {bob} IN r"))
     );
     assert_eq!(
         query_snapshot(&rt, "ZRANK r 999999"),
-        query_snapshot(&rt, "RANK OF 999999 IN r"),
-        "missing rows must desugar to the same empty result"
+        query_snapshot(&rt, "RANK OF 999999 IN r")
     );
 }
 
@@ -443,13 +407,11 @@ fn zrange_withscores_returns_the_same_rows_as_rank_range_for_ties_and_empty_page
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
     assert_eq!(
         query_snapshot(&rt, "ZRANGE r 1 3 WITHSCORES"),
-        query_snapshot(&rt, "RANK RANGE 2 TO 4 IN r"),
-        "ZRANGE offsets must desugar to the canonical one-based rank range"
+        query_snapshot(&rt, "RANK RANGE 2 TO 4 IN r")
     );
     assert_eq!(
         query_snapshot(&rt, "ZRANGE r 20 30 WITHSCORES"),
-        query_snapshot(&rt, "RANK RANGE 21 TO 31 IN r"),
-        "out-of-range pages must desugar to the same empty result"
+        query_snapshot(&rt, "RANK RANGE 21 TO 31 IN r")
     );
 }
 
@@ -469,27 +431,11 @@ fn tail_entry_below_head_gets_a_labeled_approximate_rank() {
     seed_uniform(&rt, 100);
     exec(&rt, "CREATE RANKING r ON players (score DESC) TOP 5");
     let p50 = rid_of(&rt, "players", "p50");
-    assert_eq!(
-        rank_of(&rt, &format!("RANK OF {p50} IN r")),
-        None,
-        "an entry below the top-K head has no exact rank"
-    );
-    let approx = approx_rank_of(&rt, &format!("APPROX RANK OF {p50} IN r"))
-        .expect("approximate tail rank is served");
-    assert!(
-        approx.approximate,
-        "tail result must be labeled approximate, not presented as exact"
-    );
-    assert!(
-        approx.rank >= 49 && approx.rank <= 53,
-        "approx rank {} should sit near the exact 51",
-        approx.rank
-    );
-    assert!(
-        (40.0..=60.0).contains(&approx.percentile),
-        "percentile {} should sit near the middle",
-        approx.percentile
-    );
+    assert_eq!(rank_of(&rt, &format!("RANK OF {p50} IN r")), None);
+    let approx = approx_rank_of(&rt, &format!("APPROX RANK OF {p50} IN r")).expect("");
+    assert!(approx.approximate);
+    assert!(approx.rank >= 49 && approx.rank <= 53);
+    assert!((40.0..=60.0).contains(&approx.percentile));
     assert!(approx_rank_of(&rt, "APPROX RANK OF 999999 IN r").is_none());
 }
 
@@ -504,13 +450,10 @@ fn approx_rank_stays_within_documented_error_band() {
         let exact = n - v + 1;
         let id = rid_of(&rt, "players", &format!("p{v}"));
         let approx = approx_rank_of(&rt, &format!("APPROX RANK OF {id} IN r"))
-            .expect("approx rank")
+            .expect("")
             .rank;
         let delta = exact.abs_diff(approx);
-        assert!(
-            delta <= band,
-            "score {v}: approx {approx} vs exact {exact} exceeds band {band}"
-        );
+        assert!(delta <= band);
     }
 }
 
@@ -521,12 +464,9 @@ fn approx_rank_tracks_score_changes() {
     exec(&rt, "CREATE RANKING r ON players (score DESC) TOP 5");
     let p50 = rid_of(&rt, "players", "p50");
     let before = approx_rank_of(&rt, &format!("APPROX RANK OF {p50} IN r"))
-        .expect("approx rank before")
+        .expect("")
         .rank;
-    assert!(
-        (49..=53).contains(&before),
-        "baseline approx rank {before} near 51"
-    );
+    assert!((49..=53).contains(&before));
     for k in 1..=100 {
         exec(
             &rt,
@@ -534,12 +474,9 @@ fn approx_rank_tracks_score_changes() {
         );
     }
     let after = approx_rank_of(&rt, &format!("APPROX RANK OF {p50} IN r"))
-        .expect("approx rank after")
+        .expect("")
         .rank;
-    assert!(
-        after >= before + 80,
-        "after adding 100 higher scores p50 must drop sharply: {before} -> {after}"
-    );
+    assert!(after >= before + 80);
 }
 
 #[test]
@@ -550,7 +487,6 @@ fn top_n_order_by_limit_is_unchanged() {
         &[("alice", 100), ("bob", 80), ("carol", 60), ("dave", 40)],
     );
     exec(&rt, "CREATE RANKING r ON players (score DESC)");
-
     let top2 = rt.exec("SELECT name FROM players ORDER BY score DESC LIMIT 2");
     let names: Vec<String> = top2
         .result
@@ -558,7 +494,7 @@ fn top_n_order_by_limit_is_unchanged() {
         .iter()
         .map(|rec| match rec.get("name") {
             Some(Value::Text(t)) => t.to_string(),
-            other => panic!("name missing: {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     assert_eq!(names, vec!["alice".to_string(), "bob".to_string()]);

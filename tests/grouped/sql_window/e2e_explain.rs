@@ -31,28 +31,21 @@ fn uint_value(row: &reddb::storage::query::unified::UnifiedRecord, column: &str)
     match row.get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) => *value as u64,
-        other => panic!("{column} must be an integer count, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn analyze_dml(rt: &RedDBRuntime, sql: &str, expected_rows: u64) {
     let analyzed = rt.execute_query(sql).expect(sql);
-    assert_eq!(analyzed.statement, "explain_analyze", "{sql}");
-    assert_eq!(analyzed.statement_type, "select", "{sql}");
-    assert_eq!(analyzed.affected_rows, 0, "{sql}");
-    assert_eq!(analyzed.result.columns, EXPLAIN_ANALYZE_COLUMNS, "{sql}");
-    assert_eq!(analyzed.result.records.len(), 1, "{sql}");
-
+    assert_eq!(analyzed.statement, "explain_analyze");
+    assert_eq!(analyzed.statement_type, "select");
+    assert_eq!(analyzed.affected_rows, 0);
+    assert_eq!(analyzed.result.columns, EXPLAIN_ANALYZE_COLUMNS);
+    assert_eq!(analyzed.result.records.len(), 1);
     let root = &analyzed.result.records[0];
-    assert!(
-        matches!(root.get("op"), Some(Value::Text(op)) if op.as_ref() == "dml_ddl"),
-        "{sql}: {root:?}"
-    );
-    assert_eq!(uint_value(root, "actual_rows"), expected_rows, "{sql}");
-    assert!(
-        matches!(root.get("actual_ms"), Some(Value::Float(ms)) if *ms >= 0.0),
-        "{sql}: {root:?}"
-    );
+    assert!(matches!(root.get("op"), Some(Value::Text(op)) if op.as_ref() == "dml_ddl"));
+    assert_eq!(uint_value(root, "actual_rows"), expected_rows);
+    assert!(matches!(root.get("actual_ms"), Some(Value::Float(ms)) if *ms >= 0.0));
 }
 
 #[test]
@@ -63,26 +56,20 @@ fn explain_select_returns_plan_tree_rows() {
         &rt,
         "INSERT INTO hosts (id, os) VALUES (1, 'Linux'), (2, 'Darwin'), (3, 'Linux')",
     );
-
     let result = rt.exec("EXPLAIN SELECT * FROM hosts WHERE os = 'Linux'");
-
     assert_eq!(result.statement, "explain");
     assert_eq!(result.statement_type, "select");
     assert_eq!(result.affected_rows, 0);
     assert_eq!(result.result.columns, EXPLAIN_PLAN_COLUMNS);
-
-    assert!(
-        !result.result.records.is_empty(),
-        "plan must have at least a root node"
-    );
+    assert!(!result.result.records.is_empty());
     let root = &result.result.records[0];
     match root.get("depth") {
         Some(Value::Integer(0)) => {}
-        other => panic!("root depth must be 0, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     match root.get("op") {
-        Some(Value::Text(op)) => assert!(!op.is_empty(), "root op must be non-empty"),
-        other => panic!("root op must be Text, got {other:?}"),
+        Some(Value::Text(op)) => assert!(!op.is_empty()),
+        other => panic!("{other:?}"),
     }
     assert!(matches!(root.get("estimated_rows"), Some(Value::Float(_))));
     assert!(matches!(root.get("estimated_cost"), Some(Value::Float(_))));
@@ -109,47 +96,31 @@ fn explain_dml_returns_plan_rows_without_executing_inner_statement() {
         &rt,
         "INSERT INTO audit (id, note) VALUES (1, 'keep'), (2, 'remove')",
     );
-
     for sql in [
         "EXPLAIN INSERT INTO audit (id, note) VALUES (99, 'boom')",
         "EXPLAIN UPDATE audit SET note = 'changed' WHERE id = 1",
         "EXPLAIN DELETE FROM audit WHERE id = 2",
     ] {
         let explained = rt.execute_query(sql).expect(sql);
-        assert_eq!(explained.statement, "explain", "{sql}");
-        assert_eq!(explained.affected_rows, 0, "{sql}");
-        assert_eq!(explained.result.columns, EXPLAIN_PLAN_COLUMNS, "{sql}");
-        assert_eq!(explained.result.records.len(), 1, "{sql}");
-
+        assert_eq!(explained.statement, "explain");
+        assert_eq!(explained.affected_rows, 0);
+        assert_eq!(explained.result.columns, EXPLAIN_PLAN_COLUMNS);
+        assert_eq!(explained.result.records.len(), 1);
         let root = &explained.result.records[0];
-        assert!(
-            matches!(root.get("op"), Some(Value::Text(op)) if op.as_ref() == "dml_ddl"),
-            "{sql}: {root:?}"
-        );
-        assert!(
-            matches!(root.get("source"), Some(Value::Null)),
-            "{sql}: {root:?}"
-        );
-        assert!(
-            matches!(root.get("estimated_rows"), Some(Value::Float(0.0))),
-            "{sql}: {root:?}"
-        );
-        assert!(
-            matches!(root.get("estimated_cost"), Some(Value::Float(1.0))),
-            "{sql}: {root:?}"
-        );
-        assert!(
-            matches!(root.get("depth"), Some(Value::Integer(0))),
-            "{sql}: {root:?}"
-        );
+        assert!(matches!(root.get("op"), Some(Value::Text(op)) if op.as_ref() == "dml_ddl"));
+        assert!(matches!(root.get("source"), Some(Value::Null)));
+        assert!(matches!(
+            root.get("estimated_rows"),
+            Some(Value::Float(0.0))
+        ));
+        assert!(matches!(
+            root.get("estimated_cost"),
+            Some(Value::Float(1.0))
+        ));
+        assert!(matches!(root.get("depth"), Some(Value::Integer(0))));
     }
-
     let after = rt.exec("SELECT id, note FROM audit");
-    assert_eq!(
-        after.result.records.len(),
-        2,
-        "EXPLAIN must not materialise INSERT, UPDATE, or DELETE"
-    );
+    assert_eq!(after.result.records.len(), 2);
     assert!(after.result.records.iter().any(|row| {
         matches!(row.get("id"), Some(Value::Integer(1)))
             && matches!(row.get("note"), Some(Value::Text(note)) if note.as_ref() == "keep")
@@ -173,7 +144,6 @@ fn explain_analyze_dml_reports_real_counts_and_always_aborts() {
         "ALTER TABLE audit_analyze ENABLE EVENTS TO audit_analyze_events",
     );
     exec(&rt, "QUEUE GROUP CREATE audit_analyze_events readers");
-
     analyze_dml(
         &rt,
         "EXPLAIN ANALYZE UPDATE audit_analyze SET note = 'changed' WHERE id IN (1, 2)",
@@ -189,13 +159,8 @@ fn explain_analyze_dml_reports_real_counts_and_always_aborts() {
         "EXPLAIN ANALYZE INSERT INTO audit_analyze (id, note) VALUES (4, 'inserted')",
         1,
     );
-
     let after = rt.exec("SELECT id, note FROM audit_analyze");
-    assert_eq!(
-        after.result.records.len(),
-        3,
-        "EXPLAIN ANALYZE must not materialise INSERT, UPDATE, or DELETE"
-    );
+    assert_eq!(after.result.records.len(), 3);
     assert!(after.result.records.iter().any(|row| {
         matches!(row.get("id"), Some(Value::Integer(1)))
             && matches!(row.get("note"), Some(Value::Text(note)) if note.as_ref() == "keep")
@@ -208,13 +173,8 @@ fn explain_analyze_dml_reports_real_counts_and_always_aborts() {
         matches!(row.get("id"), Some(Value::Integer(3)))
             && matches!(row.get("note"), Some(Value::Text(note)) if note.as_ref() == "delete")
     }));
-
     let events = rt.exec("QUEUE READ audit_analyze_events GROUP readers CONSUMER c1 COUNT 10");
-    assert_eq!(
-        events.result.records.len(),
-        0,
-        "EXPLAIN ANALYZE DML must not leak commit-time effects"
-    );
+    assert_eq!(events.result.records.len(), 0);
 }
 
 #[test]
@@ -228,23 +188,16 @@ fn explain_analyze_dml_error_path_aborts_staged_writes() {
         &rt,
         "INSERT INTO analyze_error_path (id, note) VALUES (1, 'base')",
     );
-
     let err = rt.exec_err(
         "EXPLAIN ANALYZE INSERT INTO analyze_error_path (id, note) \
              VALUES (2, 'staged'), (1, 'duplicate')",
     );
     let message = format!("{err:?}");
     assert!(
-        message.contains("duplicate") || message.contains("unique") || message.contains("violated"),
-        "error should name the uniqueness failure: {err:?}"
+        message.contains("duplicate") || message.contains("unique") || message.contains("violated")
     );
-
     let after = rt.exec("SELECT id, note FROM analyze_error_path");
-    assert_eq!(
-        after.result.records.len(),
-        1,
-        "failed EXPLAIN ANALYZE must roll back any staged rows"
-    );
+    assert_eq!(after.result.records.len(), 1);
     assert!(after.result.records.iter().any(|row| {
         matches!(row.get("id"), Some(Value::Integer(1)))
             && matches!(row.get("note"), Some(Value::Text(note)) if note.as_ref() == "base")
@@ -257,17 +210,9 @@ fn explain_alter_still_routes_to_schema_diff() {
     exec(&rt, "CREATE TABLE diffable (id INT, name TEXT)");
     let result =
         rt.execute_query("EXPLAIN ALTER FOR CREATE TABLE diffable (id INT, name TEXT, email TEXT)");
-    assert!(
-        result.is_ok(),
-        "EXPLAIN ALTER FOR should still route to the schema diff path: {:?}",
-        result.err()
-    );
+    assert!(result.is_ok());
     let r = result.unwrap();
-    assert_eq!(
-        r.result.columns,
-        vec!["table", "format", "diff"],
-        "EXPLAIN ALTER must route to the schema-diff shape"
-    );
+    assert_eq!(r.result.columns, vec!["table", "format", "diff"]);
 }
 
 #[test]
@@ -279,18 +224,12 @@ fn explain_indexed_select_uses_named_index() {
         "INSERT INTO users (id, email) VALUES (1, 'a@x'), (2, 'b@x')",
     );
     exec(&rt, "CREATE INDEX idx_users_email ON users (email)");
-
     let result = rt.exec("EXPLAIN SELECT id FROM users WHERE email = 'a@x'");
-
     let plan_ops = explain_plan_ops(&result);
-    assert!(
-        plan_ops.contains(&"index_seek"),
-        "indexed predicate should use index_seek, got {plan_ops:?}"
-    );
-
+    assert!(plan_ops.contains(&"index_seek"));
     let explain = rt
         .explain_query("SELECT id FROM users WHERE email = 'a@x'")
-        .expect("raw explain with index metadata");
+        .expect("");
     let mut nodes = vec![&explain.logical_plan.root];
     let mut observed = Vec::new();
     while let Some(node) = nodes.pop() {
@@ -302,7 +241,7 @@ fn explain_indexed_select_uses_named_index() {
         }
         nodes.extend(&node.children);
     }
-    panic!("expected idx_users_email index_seek, got {observed:?}");
+    panic!("{observed:?}");
 }
 
 #[test]
@@ -314,14 +253,12 @@ fn explain_unindexed_predicate_keeps_table_scan_when_other_index_exists() {
         "INSERT INTO users (id, email, age) VALUES (1, 'a@x', 30), (2, 'b@x', 40)",
     );
     exec(&rt, "CREATE INDEX idx_users_email ON users (email)");
-
     let result = rt.exec("EXPLAIN SELECT id FROM users WHERE age > 35");
     let plan_ops = explain_plan_ops(&result);
-    assert!(plan_ops.contains(&"table_scan"), "got {plan_ops:?}");
-    assert!(!plan_ops.contains(&"index_seek"), "got {plan_ops:?}");
-
+    assert!(plan_ops.contains(&"table_scan"));
+    assert!(!plan_ops.contains(&"index_seek"));
     let result = rt.exec("EXPLAIN SELECT id FROM users WHERE email != 'a@x'");
     let plan_ops = explain_plan_ops(&result);
-    assert!(plan_ops.contains(&"table_scan"), "got {plan_ops:?}");
-    assert!(!plan_ops.contains(&"index_seek"), "got {plan_ops:?}");
+    assert!(plan_ops.contains(&"table_scan"));
+    assert!(!plan_ops.contains(&"index_seek"));
 }

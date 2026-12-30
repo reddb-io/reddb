@@ -16,14 +16,13 @@ use support::{checkpoint_and_reopen, PersistentDbPath};
 fn text(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 #[test]
 fn sql_and_dsl_preserve_quoted_namespaced_kv_keys() {
     let rt = runtime();
-
     exec(
         &rt,
         "INSERT INTO settings KV (key, value) VALUES ('characters:hansel', 'trail')",
@@ -35,10 +34,8 @@ fn sql_and_dsl_preserve_quoted_namespaced_kv_keys() {
     let sql_row = only_record(&sql_read);
     assert_eq!(text(sql_row, "key"), "characters:hansel");
     assert_eq!(text(sql_row, "value"), "trail");
-
     let dsl_get = exec(&rt, "KV GET settings.'characters:hansel'");
     assert_eq!(text(only_record(&dsl_get), "key"), "characters:hansel");
-
     let delete = exec(&rt, "KV DELETE settings.'characters:hansel'");
     assert_eq!(delete.affected_rows, 1);
     let missing = exec(
@@ -46,13 +43,11 @@ fn sql_and_dsl_preserve_quoted_namespaced_kv_keys() {
         "SELECT key, value FROM settings WHERE key = 'characters:hansel'",
     );
     assert_eq!(missing.result.records.len(), 0);
-
     exec(&rt, "KV PUT 'characters:hansel' = 'crumbs'");
     let default_get = exec(&rt, "KV GET 'characters:hansel'");
     assert_eq!(text(only_record(&default_get), "collection"), "kv_default");
     assert_eq!(text(only_record(&default_get), "key"), "characters:hansel");
     assert_eq!(text(only_record(&default_get), "value"), "crumbs");
-
     let default_delete = exec(&rt, "KV DELETE 'characters:hansel'");
     assert_eq!(default_delete.affected_rows, 1);
 }
@@ -60,21 +55,16 @@ fn sql_and_dsl_preserve_quoted_namespaced_kv_keys() {
 #[test]
 fn unquoted_namespaced_kv_dsl_key_suggests_quoting() {
     let rt = runtime();
-
     let err = rt.exec_err("KV GET characters:hansel");
     let message = err.to_string();
-    assert!(message.contains("quote"), "unexpected error: {message}");
-    assert!(
-        message.contains("'characters:hansel'"),
-        "unexpected error: {message}"
-    );
+    assert!(message.contains("quote"));
+    assert!(message.contains("'characters:hansel'"));
 }
 
 #[test]
 fn namespaced_kv_keys_survive_reopen() {
     let path = PersistentDbPath::new("kv_namespaced_keys");
     let rt = path.open_runtime();
-
     exec(&rt, "KV PUT settings.'characters:hansel' = 'trail'");
     let reopened = checkpoint_and_reopen(&path, rt);
     let read = exec(&reopened, "KV GET settings.'characters:hansel'");
@@ -86,12 +76,10 @@ fn namespaced_kv_keys_survive_reopen() {
 #[test]
 fn kv_list_returns_keys_with_prefix_limit_and_offset() {
     let rt = runtime();
-
     exec(&rt, "KV PUT settings.feature.gamma = 'G'");
     exec(&rt, "KV PUT settings.feature.alpha = 'A'");
     exec(&rt, "KV PUT settings.other.delta = 'D'");
     exec(&rt, "KV PUT settings.feature.beta = 'B'");
-
     let listed = exec(&rt, "KV LIST settings PREFIX 'feature.' LIMIT 2 OFFSET 1");
     assert_eq!(
         listed.result.columns,
@@ -114,11 +102,9 @@ fn kv_list_returns_keys_with_prefix_limit_and_offset() {
     assert_eq!(text(&listed.result.records[0], "value"), "B");
     assert_eq!(text(&listed.result.records[1], "key"), "feature.gamma");
     assert_eq!(text(&listed.result.records[1], "value"), "G");
-
     let top_level = exec(&rt, "LIST KV settings PREFIX 'feature.' LIMIT 1");
     assert_eq!(top_level.result.records.len(), 1);
     assert_eq!(text(&top_level.result.records[0], "key"), "feature.alpha");
-
     let tree = exec(&rt, "KV LIST settings PREFIX 'feature.' AS JSON");
     assert_eq!(
         tree.result.columns,
@@ -132,9 +118,9 @@ fn kv_list_returns_keys_with_prefix_limit_and_offset() {
     assert_eq!(text(row, "collection"), "settings");
     assert_eq!(text(row, "prefix"), "feature.");
     let Some(Value::Json(bytes)) = row.get("value") else {
-        panic!("expected JSON value, got {row:?}");
+        panic!("{row:?}");
     };
-    let json: reddb::json::Value = reddb::json::from_slice(bytes).expect("valid kv tree json");
+    let json: reddb::json::Value = reddb::json::from_slice(bytes).expect("");
     assert_eq!(json["alpha"].as_str(), Some("A"));
     assert_eq!(json["beta"].as_str(), Some("B"));
     assert_eq!(json["gamma"].as_str(), Some("G"));
@@ -144,18 +130,16 @@ fn kv_list_returns_keys_with_prefix_limit_and_offset() {
 fn http_kv_endpoints_accept_url_encoded_namespaced_keys() {
     let (_db, rt) = support::persistent_runtime("kv-namespaced-http");
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
-
     let put = http_json(
         addr,
         "PUT",
         "/collections/settings/kvs/characters%3Ahansel",
         Some(json!({"value":"trail"})),
     );
-    assert_eq!(put["ok"].as_bool(), Some(true), "{put}");
-
+    assert_eq!(put["ok"].as_bool(), Some(true));
     let get = http_json(
         addr,
         "GET",
@@ -165,30 +149,26 @@ fn http_kv_endpoints_accept_url_encoded_namespaced_keys() {
     assert_eq!(get["collection"], json!("settings"));
     assert_eq!(get["key"], json!("characters:hansel"));
     assert_eq!(get["value"], json!("trail"));
-
     let delete = http_json(
         addr,
         "DELETE",
         "/collections/settings/kvs/characters%3Ahansel",
         None,
     );
-    assert_eq!(delete["deleted"], json!(true), "{delete}");
-
+    assert_eq!(delete["deleted"], json!(true));
     let v1_put = http_json(
         addr,
         "PUT",
         "/v1/kv/settings/characters%3Ahansel",
         Some(json!({"value":"trail"})),
     );
-    assert_eq!(v1_put["ok"].as_bool(), Some(true), "{v1_put}");
-
+    assert_eq!(v1_put["ok"].as_bool(), Some(true));
     let v1_get = http_json(addr, "GET", "/v1/kv/settings/characters%3Ahansel", None);
     assert_eq!(v1_get["collection"], json!("settings"));
     assert_eq!(v1_get["key"], json!("characters:hansel"));
     assert_eq!(v1_get["value"], json!("trail"));
-
     let v1_delete = http_json(addr, "DELETE", "/v1/kv/settings/characters%3Ahansel", None);
-    assert_eq!(v1_delete["deleted"], json!(true), "{v1_delete}");
+    assert_eq!(v1_delete["deleted"], json!(true));
 }
 
 fn http_json(
@@ -209,25 +189,22 @@ fn http_json(
         body.len(),
         body
     );
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream.read_to_string(&mut response).expect("");
     assert!(
         response.starts_with("HTTP/1.1 200")
             || response.starts_with("HTTP/1.1 201")
-            || response.starts_with("HTTP/1.1 204"),
-        "expected success for {method} {path}, got:\n{response}"
+            || response.starts_with("HTTP/1.1 204")
     );
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
-        .expect("HTTP response body");
-    serde_json::from_str(body).expect("json body")
+        .expect("");
+    serde_json::from_str(body).expect("")
 }

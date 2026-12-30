@@ -1,5 +1,4 @@
 import { RedDBError } from './protocol.js'
-
 export function parseUri(uri) {
   if (typeof uri !== 'string' || uri.length === 0) {
     throw new TypeError(
@@ -11,7 +10,6 @@ export function parseUri(uri) {
   }
   return parseLegacyUrl(uri)
 }
-
 export function parseRedUrl(uri) {
   let normalised = uri
   if (uri === 'red:' || uri === 'red:/' || uri === 'red://') {
@@ -26,18 +24,15 @@ export function parseRedUrl(uri) {
   ) {
     normalised = 'red://embedded.local'
   }
-
   let parsed
   try {
     parsed = new URL(normalised)
   } catch (err) {
     throw new RedDBError('UNPARSEABLE_URI', `failed to parse '${uri}': ${err.message}`)
   }
-
   const params = parsed.searchParams
   const proto = (params.get('proto') || '').toLowerCase()
   const path = parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : ''
-
   if (parsed.hostname === 'embedded.local') {
     if (path) {
       return {
@@ -53,12 +48,10 @@ export function parseRedUrl(uri) {
       originalUri: uri,
     }
   }
-
   const kind = resolveKind(proto)
   const port = parsed.port ? Number(parsed.port) : defaultPortFor(kind)
   const username = parsed.username ? decodeURIComponent(parsed.username) : undefined
   const password = parsed.password ? decodeURIComponent(parsed.password) : undefined
-
   return {
     kind,
     host: parsed.hostname,
@@ -73,7 +66,6 @@ export function parseRedUrl(uri) {
     originalUri: uri,
   }
 }
-
 export function parseLegacyUrl(uri, platform = globalThis.process?.platform) {
   if (uri === 'memory://' || uri === 'memory:') {
     return { kind: 'embedded', originalUri: uri }
@@ -144,7 +136,6 @@ export function parseLegacyUrl(uri, platform = globalThis.process?.platform) {
     `unsupported URI: '${uri}'. Use 'red://...' or one of memory://, tmp://, file://, grpc://, http(s)://`,
   )
 }
-
 function resolveKind(protoQueryParam) {
   switch (protoQueryParam) {
     case '':
@@ -171,7 +162,6 @@ function resolveKind(protoQueryParam) {
       )
   }
 }
-
 function defaultPortFor(kind) {
   switch (kind) {
     case 'http':
@@ -194,7 +184,6 @@ function defaultPortFor(kind) {
       return undefined
   }
 }
-
 export function deriveLoginUrl(parsed) {
   if (parsed.loginUrl) return parsed.loginUrl
   if (!parsed.host) {

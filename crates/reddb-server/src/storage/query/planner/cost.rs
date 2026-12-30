@@ -1,3 +1,4 @@
+use reddb_rql::ast::FusionStrategy;
 use std::sync::Arc;
 
 use super::stats_provider::{NullProvider, StatsProvider};
@@ -30,7 +31,6 @@ impl PlanCost {
             ..Default::default()
         }
     }
-
     pub fn with_startup(cpu: f64, io: f64, memory: f64, startup_cost: f64) -> Self {
         let total = cpu + io * 10.0 + memory * 0.1;
         Self {
@@ -42,7 +42,6 @@ impl PlanCost {
             total: total.max(startup_cost),
         }
     }
-
     pub fn combine_pipelined(&self, other: &PlanCost) -> PlanCost {
         PlanCost {
             cpu: self.cpu + other.cpu,
@@ -53,7 +52,6 @@ impl PlanCost {
             total: self.total + other.total,
         }
     }
-
     pub fn combine_blocking(&self, blocker: &PlanCost) -> PlanCost {
         PlanCost {
             cpu: self.cpu + blocker.cpu,
@@ -64,11 +62,9 @@ impl PlanCost {
             total: self.total + blocker.total,
         }
     }
-
     pub fn combine(&self, other: &PlanCost) -> PlanCost {
         self.combine_pipelined(other)
     }
-
     pub fn scale(&self, factor: f64) -> PlanCost {
         PlanCost {
             cpu: self.cpu * factor,
@@ -79,7 +75,6 @@ impl PlanCost {
             total: self.total * factor,
         }
     }
-
     pub fn prefer_over(
         &self,
         other: &PlanCost,
@@ -136,18 +131,15 @@ impl CostEstimator {
             stats: Arc::new(NullProvider),
         }
     }
-
     pub fn with_stats(provider: Arc<dyn StatsProvider>) -> Self {
         Self {
             stats: provider,
             ..Self::new()
         }
     }
-
     pub fn set_stats(&mut self, provider: Arc<dyn StatsProvider>) {
         self.stats = provider;
     }
-
     pub fn estimate(&self, query: &QueryExpr) -> PlanCost {
         match query {
             QueryExpr::Table(tq) => self.estimate_table(tq),
@@ -160,7 +152,6 @@ impl CostEstimator {
             _ => PlanCost::new(1.0, 1.0, 0.0),
         }
     }
-
     pub fn estimate_cardinality(&self, query: &QueryExpr) -> CardinalityEstimate {
         match query {
             QueryExpr::Table(tq) => self.estimate_table_cardinality(tq),
@@ -173,18 +164,13 @@ impl CostEstimator {
             _ => CardinalityEstimate::new(1.0, 1.0),
         }
     }
-
     fn estimate_table(&self, query: &TableQuery) -> PlanCost {
         let cardinality = self.estimate_table_cardinality(query);
-
         let cpu = cardinality.rows * self.row_scan_cost;
         let io = self.estimate_table_io(query, cardinality.rows);
-
         let memory = cardinality.rows * 100.0;
-
         PlanCost::new(cpu, io, memory)
     }
-
     fn estimate_table_io(&self, query: &TableQuery, result_rows: f64) -> f64 {
         const ROWS_PER_PAGE: f64 = 100.0;
         let table_stats = self.stats.table_stats(&query.table);
@@ -200,14 +186,12 @@ impl CostEstimator {
         }
         (result_rows / ROWS_PER_PAGE).ceil()
     }
-
     fn estimate_table_cardinality(&self, query: &TableQuery) -> CardinalityEstimate {
         let base_rows = self
             .stats
             .table_stats(&query.table)
             .map(|s| s.row_count as f64)
             .unwrap_or(self.default_row_count);
-
         let mut estimate = CardinalityEstimate::full_scan(base_rows);
         if let Some(filter) = reddb_rql::sql_lowering::effective_table_filter(query) {
             let selectivity = self.filter_selectivity(&filter, &query.table);
@@ -216,10 +200,8 @@ impl CostEstimator {
         if let Some(limit) = query.limit {
             estimate.rows = estimate.rows.min(limit as f64);
         }
-
         estimate
     }
-
     fn filter_selectivity(&self, filter: &AstFilter, table: &str) -> f64 {
         match filter {
             AstFilter::Compare { field, op, value } => {
@@ -291,39 +273,31 @@ impl CostEstimator {
             AstFilter::CompareExpr { .. } => 0.1,
         }
     }
-
     fn estimate_graph(&self, query: &GraphQuery) -> PlanCost {
         let cardinality = self.estimate_graph_cardinality(query);
         let nodes = query.pattern.nodes.len() as f64;
         let edges = query.pattern.edges.len() as f64;
-
         let cpu = cardinality.rows * self.edge_traversal_cost * (nodes + edges);
         let io = cardinality.rows * 0.1;
         let memory = cardinality.rows * 200.0;
-
         PlanCost::new(cpu, io, memory)
     }
-
     fn estimate_graph_cardinality(&self, query: &GraphQuery) -> CardinalityEstimate {
         let nodes = query.pattern.nodes.len() as f64;
         let edges = query.pattern.edges.len() as f64;
         let base_rows = self.default_row_count;
         let edge_factor = 0.1_f64.powf(edges);
-
         let mut estimate = CardinalityEstimate::new(base_rows * nodes * edge_factor, edge_factor);
         estimate.confidence = 0.5;
         if let Some(ref filter) = query.filter {
             let selectivity = Self::estimate_filter_selectivity(filter);
             estimate = estimate.with_filter(selectivity);
         }
-
         estimate
     }
-
     fn estimate_join(&self, query: &JoinQuery) -> PlanCost {
         let left_cost = self.estimate(&query.left);
         let right_cost = self.estimate(&query.right);
-
         let left_card = self.estimate_cardinality(&query.left);
         let right_card = self.estimate_cardinality(&query.right);
         let build_cpu = left_card.rows * self.hash_probe_cost;
@@ -336,7 +310,6 @@ impl CostEstimator {
             .combine_pipelined(&right_cost)
             .combine_pipelined(&probe_op)
     }
-
     fn estimate_join_cardinality(&self, query: &JoinQuery) -> CardinalityEstimate {
         let left = self.estimate_cardinality(&query.left);
         let right = self.estimate_cardinality(&query.right);
@@ -347,30 +320,24 @@ impl CostEstimator {
             JoinType::FullOuter => 1.0,
             JoinType::Cross => 1.0,
         };
-
         CardinalityEstimate::new(
             left.rows * right.rows * selectivity,
             left.selectivity * right.selectivity * selectivity,
         )
     }
-
     fn estimate_path(&self, query: &PathQuery) -> PlanCost {
         let max_hops = query.max_length;
         let branching_factor: f64 = 5.0;
-
         let nodes_visited = branching_factor.powf(max_hops as f64).min(10000.0);
         let cpu = nodes_visited * self.edge_traversal_cost;
         let io = nodes_visited * 0.1;
         let memory = nodes_visited * 50.0;
-
         PlanCost::new(cpu, io, memory)
     }
-
     fn estimate_path_cardinality(&self, _query: &PathQuery) -> CardinalityEstimate {
         let max_paths = 10.0;
         CardinalityEstimate::new(max_paths, 0.001)
     }
-
     fn estimate_vector(&self, query: &VectorQuery) -> PlanCost {
         let k = query.k as f64;
         let hnsw_cost = 100.0 * (1.0 + k.ln());
@@ -379,51 +346,42 @@ impl CostEstimator {
         } else {
             0.0
         };
-
         let cpu = hnsw_cost + filter_cost;
         let io = 20.0;
         let memory = k * 32.0 + 1000.0;
         PlanCost::with_startup(cpu, io, memory, hnsw_cost * 0.5)
     }
-
     fn estimate_vector_cardinality(&self, query: &VectorQuery) -> CardinalityEstimate {
         let k = query.k as f64;
         CardinalityEstimate::new(k, 0.1)
     }
-
     fn estimate_hybrid(&self, query: &HybridQuery) -> PlanCost {
         let structured_cost = self.estimate(&query.structured);
         let vector_cost = self.estimate_vector(&query.vector);
         let fusion_overhead = match &query.fusion {
-            reddb_rql::ast::FusionStrategy::Rerank { .. } => 50.0,
-            reddb_rql::ast::FusionStrategy::FilterThenSearch => 10.0,
-            reddb_rql::ast::FusionStrategy::SearchThenFilter => 10.0,
-            reddb_rql::ast::FusionStrategy::RRF { .. } => 30.0,
-            reddb_rql::ast::FusionStrategy::Intersection => 20.0,
-            reddb_rql::ast::FusionStrategy::Union { .. } => 40.0,
+            FusionStrategy::Rerank { .. } => 50.0,
+            FusionStrategy::FilterThenSearch => 10.0,
+            FusionStrategy::SearchThenFilter => 10.0,
+            FusionStrategy::RRF { .. } => 30.0,
+            FusionStrategy::Intersection => 20.0,
+            FusionStrategy::Union { .. } => 40.0,
         };
-
         PlanCost::new(
             structured_cost.cpu + vector_cost.cpu + fusion_overhead,
             structured_cost.io + vector_cost.io,
             structured_cost.memory + vector_cost.memory,
         )
     }
-
     fn estimate_hybrid_cardinality(&self, query: &HybridQuery) -> CardinalityEstimate {
         let structured_card = self.estimate_cardinality(&query.structured);
         let vector_card = self.estimate_vector_cardinality(&query.vector);
         let rows = match &query.fusion {
-            reddb_rql::ast::FusionStrategy::Intersection => {
-                structured_card.rows.min(vector_card.rows)
-            }
-            reddb_rql::ast::FusionStrategy::Union { .. } => structured_card.rows + vector_card.rows,
+            FusionStrategy::Intersection => structured_card.rows.min(vector_card.rows),
+            FusionStrategy::Union { .. } => structured_card.rows + vector_card.rows,
             _ => vector_card.rows,
         };
-
         CardinalityEstimate::new(rows, 0.2)
     }
-
     fn estimate_filter_selectivity(filter: &AstFilter) -> f64 {
         match filter {
             AstFilter::Compare { op, .. } => match op {
@@ -475,7 +433,6 @@ impl CostEstimator {
         }
         0.01
     }
-
     fn range_selectivity(
         &self,
         table: &str,
@@ -570,7 +527,6 @@ mod tests {
     use crate::storage::index::{IndexKind, IndexStats};
     use reddb_rql::ast::{FieldRef, Projection};
     use reddb_types::Value;
-
     fn eq_filter(table: &str, column: &str, value: i64) -> AstFilter {
         AstFilter::Compare {
             field: FieldRef::column(table, column),
@@ -578,7 +534,6 @@ mod tests {
             value: Value::Integer(value),
         }
     }
-
     fn table_query(name: &str, filter: Option<AstFilter>) -> TableQuery {
         TableQuery {
             table: name.to_string(),
@@ -587,7 +542,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn injected_row_count_overrides_default() {
         let provider = Arc::new(StaticProvider::new().with_table(
@@ -604,7 +558,6 @@ mod tests {
         let card = estimator.estimate_table_cardinality(&q);
         assert_eq!(card.rows, 50_000.0);
     }
-
     #[test]
     fn stats_aware_eq_selectivity_beats_default() {
         let provider = Arc::new(
@@ -634,9 +587,8 @@ mod tests {
         let estimator = CostEstimator::with_stats(provider);
         let q = table_query("users", Some(eq_filter("users", "email", 0)));
         let card = estimator.estimate_table_cardinality(&q);
-        assert!(card.rows < 2.0, "expected ~1 row, got {}", card.rows);
+        assert!(card.rows < 2.0);
     }
-
     #[test]
     fn fallback_when_no_index_stats() {
         let provider = Arc::new(StaticProvider::new().with_table(
@@ -653,7 +605,6 @@ mod tests {
         let card = estimator.estimate_table_cardinality(&q);
         assert!((card.rows - 10_000.0).abs() < 1.0);
     }
-
     #[test]
     fn null_provider_keeps_legacy_behaviour() {
         let estimator = CostEstimator::new();
@@ -661,7 +612,6 @@ mod tests {
         let card = estimator.estimate_table_cardinality(&q);
         assert!((card.rows - 10.0).abs() < 1.0);
     }
-
     #[test]
     fn and_combines_stats_selectivities() {
         let provider = Arc::new(
@@ -707,24 +657,20 @@ mod tests {
         );
         let q = table_query("t", Some(filter));
         let card = estimator.estimate_table_cardinality(&q);
-        assert!(card.rows < 15.0, "got {}", card.rows);
+        assert!(card.rows < 15.0);
     }
-
     #[test]
     fn test_table_cost_estimation() {
         let estimator = CostEstimator::new();
-
         let query = QueryExpr::Table(TableQuery {
             table: "hosts".to_string(),
             columns: vec![Projection::All],
             ..Default::default()
         });
-
         let cost = estimator.estimate(&query);
         assert!(cost.cpu > 0.0);
         assert!(cost.total > 0.0);
     }
-
     #[test]
     fn test_filter_selectivity() {
         let eq_filter = AstFilter::Compare {
@@ -733,7 +679,6 @@ mod tests {
             value: Value::Integer(1),
         };
         assert!(CostEstimator::estimate_filter_selectivity(&eq_filter) < 0.1);
-
         let ne_filter = AstFilter::Compare {
             field: FieldRef::column("hosts", "id"),
             op: CompareOp::Ne,
@@ -741,7 +686,6 @@ mod tests {
         };
         assert!(CostEstimator::estimate_filter_selectivity(&ne_filter) > 0.9);
     }
-
     #[test]
     fn test_and_selectivity() {
         let and_filter = AstFilter::And(
@@ -756,35 +700,29 @@ mod tests {
                 value: Value::Integer(2),
             }),
         );
-
         let selectivity = CostEstimator::estimate_filter_selectivity(&and_filter);
         assert!(selectivity < 0.01);
     }
-
     #[test]
     fn test_cardinality_with_limit() {
         let estimator = CostEstimator::new();
-
         let query = TableQuery {
             table: "hosts".to_string(),
             columns: vec![Projection::All],
             limit: Some(10),
             ..Default::default()
         };
-
         let card = estimator.estimate_table_cardinality(&query);
         assert!(card.rows <= 10.0);
     }
-
     #[test]
     fn startup_zero_for_full_scan() {
         let estimator = CostEstimator::new();
         let q = table_query("any_table", None);
         let cost = estimator.estimate(&QueryExpr::Table(q));
-        assert_eq!(cost.startup_cost, 0.0, "full scan must have zero startup");
+        assert_eq!(cost.startup_cost, 0.0);
         assert!(cost.total > 0.0);
     }
-
     #[test]
     fn startup_nonzero_for_blocking_combine() {
         let input = PlanCost::new(100.0, 10.0, 50.0);
@@ -794,7 +732,6 @@ mod tests {
         assert_eq!(composed.total, input.total + blocker.total);
         assert!(composed.startup_cost > 0.0);
     }
-
     #[test]
     fn pipelined_combine_adds_startup_directly() {
         let upstream = PlanCost::with_startup(50.0, 5.0, 10.0, 30.0);
@@ -803,7 +740,6 @@ mod tests {
         assert_eq!(composed.startup_cost, 30.0 + 5.0);
         assert_eq!(composed.total, upstream.total + downstream.total);
     }
-
     #[test]
     fn cost_prefers_low_startup_when_limit_small() {
         let fast_first = PlanCost {
@@ -827,7 +763,6 @@ mod tests {
             std::cmp::Ordering::Less
         );
     }
-
     #[test]
     fn cost_prefers_low_total_when_no_limit() {
         let low_total = PlanCost {
@@ -849,7 +784,6 @@ mod tests {
             std::cmp::Ordering::Less
         );
     }
-
     #[test]
     fn limit_threshold_falls_back_to_total_when_limit_large() {
         let low_total = PlanCost {
@@ -871,21 +805,14 @@ mod tests {
             std::cmp::Ordering::Less
         );
     }
-
     #[test]
     fn hash_join_startup_includes_build_cost() {
         let left = PlanCost::new(80.0, 8.0, 100.0);
         let build = PlanCost::with_startup(50.0, 0.0, 200.0, 50.0);
         let after_build = left.combine_blocking(&build);
-        assert!(
-            after_build.startup_cost >= left.total,
-            "after-build startup ({}) must absorb left.total ({})",
-            after_build.startup_cost,
-            left.total
-        );
+        assert!(after_build.startup_cost >= left.total);
         assert!(after_build.total >= after_build.startup_cost);
     }
-
     #[test]
     fn vector_search_reports_nonzero_startup() {
         let estimator = CostEstimator::new();
@@ -894,13 +821,11 @@ mod tests {
         assert!(v.startup_cost < v.total);
         let _ = estimator;
     }
-
     #[test]
     fn with_startup_clamps_total_below_startup() {
         let cost = PlanCost::with_startup(1.0, 0.0, 0.0, 100.0);
         assert!(cost.total >= cost.startup_cost);
     }
-
     #[test]
     fn default_plancost_has_zero_startup() {
         let c = PlanCost::default();
@@ -908,7 +833,6 @@ mod tests {
         assert_eq!(c.total, 0.0);
     }
     use super::super::histogram::{ColumnValue, Histogram, MostCommonValues};
-
     fn provider_with_skew() -> Arc<StaticProvider> {
         let mut sample: Vec<ColumnValue> = Vec::new();
         for i in 0..80 {
@@ -918,12 +842,10 @@ mod tests {
             sample.push(ColumnValue::Int(10 + i * 50));
         }
         let h = Histogram::equi_depth_from_sample(sample, 10);
-
         let mcv = MostCommonValues::new(vec![
             (ColumnValue::Text("boss".to_string()), 0.5),
             (ColumnValue::Text("intern".to_string()), 0.05),
         ]);
-
         Arc::new(
             StaticProvider::new()
                 .with_table(
@@ -939,7 +861,6 @@ mod tests {
                 .with_mcv("people", "role", mcv),
         )
     }
-
     #[test]
     fn eq_uses_mcv_when_value_is_tracked() {
         let provider = provider_with_skew();
@@ -950,12 +871,8 @@ mod tests {
             value: Value::text("boss".to_string()),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!(
-            (s - 0.5).abs() < 1e-9,
-            "MCV-tracked equality should report exact frequency, got {s}"
-        );
+        assert!((s - 0.5).abs() < 1e-9);
     }
-
     #[test]
     fn eq_uses_residual_for_non_mcv_value() {
         let provider = provider_with_skew();
@@ -966,9 +883,8 @@ mod tests {
             value: Value::text("staff".to_string()),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!(s > 0.0 && s < 0.01, "residual eq should be tiny, got {s}");
+        assert!(s > 0.0 && s < 0.01);
     }
-
     #[test]
     fn ne_is_one_minus_eq_under_mcv() {
         let provider = provider_with_skew();
@@ -979,9 +895,8 @@ mod tests {
             value: Value::text("boss".to_string()),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!((s - 0.5).abs() < 1e-9, "Ne selectivity = 0.5, got {s}");
+        assert!((s - 0.5).abs() < 1e-9);
     }
-
     #[test]
     fn range_uses_histogram_when_present() {
         let provider = provider_with_skew();
@@ -992,12 +907,8 @@ mod tests {
             value: Value::Integer(9),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!(
-            s > 0.5,
-            "histogram-based range selectivity should beat 0.3, got {s}"
-        );
+        assert!(s > 0.5);
     }
-
     #[test]
     fn between_uses_histogram() {
         let provider = provider_with_skew();
@@ -1008,9 +919,8 @@ mod tests {
             high: Value::Integer(9),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!(s > 0.5, "BETWEEN should use histogram too, got {s}");
+        assert!(s > 0.5);
     }
-
     #[test]
     fn graceful_fallback_when_histogram_absent() {
         let provider = Arc::new(StaticProvider::new().with_table(
@@ -1029,6 +939,6 @@ mod tests {
             value: Value::Integer(50),
         };
         let s = estimator.filter_selectivity(&filter, "people");
-        assert!((s - 0.3).abs() < 1e-9, "fallback heuristic 0.3, got {s}");
+        assert!((s - 0.3).abs() < 1e-9);
     }
 }

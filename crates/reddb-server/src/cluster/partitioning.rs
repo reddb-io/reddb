@@ -43,7 +43,6 @@ impl LogicalPartitionId {
         }
         Ok(Self(value))
     }
-
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
@@ -82,7 +81,6 @@ impl PartitionLevel {
             | Self::Hash { column, .. } => column.as_str(),
         }
     }
-
     fn kind_label(&self) -> &'static str {
         match self {
             Self::List { .. } => "list",
@@ -154,11 +152,9 @@ impl CompositePartitionScheme {
         }
         Ok(Self { levels })
     }
-
     pub fn levels(&self) -> &[PartitionLevel] {
         &self.levels
     }
-
     pub fn list_level(&self) -> Option<(&str, &BTreeMap<String, Vec<String>>, bool)> {
         self.levels.iter().find_map(|l| match l {
             PartitionLevel::List {
@@ -169,7 +165,6 @@ impl CompositePartitionScheme {
             _ => None,
         })
     }
-
     pub fn time_range_level(&self) -> Option<(&str, i64, Option<i64>)> {
         self.levels.iter().find_map(|l| match l {
             PartitionLevel::TimeRange {
@@ -180,7 +175,6 @@ impl CompositePartitionScheme {
             _ => None,
         })
     }
-
     pub fn hash_level(&self) -> Option<(&str, u16)> {
         self.levels.iter().find_map(|l| match l {
             PartitionLevel::Hash {
@@ -316,7 +310,6 @@ impl PartitionSpec {
             null_partition_columns: BTreeSet::new(),
         }
     }
-
     pub fn validate(&self) -> Result<(), PartitionSchemeError> {
         match self {
             Self::Hash {
@@ -372,7 +365,6 @@ impl PartitionSpec {
             }
         }
     }
-
     pub fn has_null_partition_for(&self, column: &str) -> bool {
         match self {
             Self::Hash { .. } => false,
@@ -392,7 +384,6 @@ impl PartitionSpec {
             } => null_partition_columns.contains(column),
         }
     }
-
     pub fn partition_columns(&self) -> Vec<&str> {
         match self {
             Self::Hash { column, .. } | Self::Range { column, .. } | Self::List { column, .. } => {
@@ -463,7 +454,6 @@ impl PartitionRangeMapping {
             is_null_partition: false,
         })
     }
-
     pub fn for_int_range(
         range_id: u64,
         logical_partition_id: Option<LogicalPartitionId>,
@@ -506,7 +496,6 @@ impl PartitionRangeMapping {
             is_null_partition: false,
         })
     }
-
     pub fn for_text_range(
         range_id: u64,
         logical_partition_id: Option<LogicalPartitionId>,
@@ -549,7 +538,6 @@ impl PartitionRangeMapping {
             is_null_partition: false,
         })
     }
-
     pub fn for_list_group(
         range_id: u64,
         logical_partition_id: LogicalPartitionId,
@@ -599,7 +587,6 @@ impl PartitionRangeMapping {
             is_null_partition: false,
         })
     }
-
     pub fn for_null_partition(
         range_id: u64,
         logical_partition_id: LogicalPartitionId,
@@ -625,7 +612,6 @@ impl PartitionRangeMapping {
             is_null_partition: true,
         })
     }
-
     pub fn from_composite_binding(
         logical_partition_id: LogicalPartitionId,
         prefix: &CompositeKeyPrefix,
@@ -730,7 +716,6 @@ impl LegCutV2 {
         })?;
         Ok(format!("{LEG_CUT_V2_PREFIX}{json}"))
     }
-
     pub fn decode(encoded: &str) -> Result<Self, PartitionRouteError> {
         let Some(payload) = encoded.strip_prefix(LEG_CUT_V2_PREFIX) else {
             return Err(PartitionRouteError::InvalidRangeBindings(format!(
@@ -743,7 +728,6 @@ impl LegCutV2 {
         cut.validate()?;
         Ok(cut)
     }
-
     fn validate(&self) -> Result<(), PartitionRouteError> {
         if self.version != LEG_CUT_V2_VERSION {
             return Err(PartitionRouteError::InvalidRangeBindings(format!(
@@ -1132,7 +1116,6 @@ impl PartitionCatalog {
             collections: BTreeMap::new(),
         }
     }
-
     pub fn multi_collection() -> Self {
         let default_scheme = CompositePartitionScheme {
             levels: vec![PartitionLevel::Hash {
@@ -1142,7 +1125,6 @@ impl PartitionCatalog {
         };
         Self::new(default_scheme)
     }
-
     pub fn register_collection(
         &mut self,
         collection: impl Into<String>,
@@ -1170,17 +1152,14 @@ impl PartitionCatalog {
         );
         Ok(())
     }
-
     pub fn collection_spec(&self, collection: &str) -> Option<&PartitionSpec> {
         self.collections.get(collection).map(|entry| &entry.spec)
     }
-
     pub fn collection_ranges(&self, collection: &str) -> Option<&[PartitionRangeMapping]> {
         self.collections
             .get(collection)
             .map(|entry| entry.ranges.as_slice())
     }
-
     pub fn route_collection_write(
         &self,
         collection: &str,
@@ -1194,7 +1173,6 @@ impl PartitionCatalog {
         };
         route_registered_collection_write(reg, key_values, now_ns)
     }
-
     pub fn plan_pruned_scatter(
         &self,
         collection: &str,
@@ -1211,7 +1189,6 @@ impl PartitionCatalog {
             "collection {collection:?} is not registered in partition catalog"
         )))
     }
-
     fn synthesize_single_collection_registration(
         &self,
     ) -> Result<CollectionPartitionRegistration, PartitionRouteError> {
@@ -1235,27 +1212,21 @@ impl PartitionCatalog {
             ranges,
         })
     }
-
     pub fn scheme(&self) -> &CompositePartitionScheme {
         &self.scheme
     }
-
     pub fn len(&self) -> usize {
         self.partitions.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.partitions.is_empty()
     }
-
     pub fn get(&self, id: &LogicalPartitionId) -> Option<&PartitionEntry> {
         self.partitions.get(id)
     }
-
     pub fn partitions(&self) -> impl Iterator<Item = &PartitionEntry> {
         self.partitions.values()
     }
-
     pub fn register_partition(
         &mut self,
         logical_partition_id: LogicalPartitionId,
@@ -1307,7 +1278,6 @@ impl PartitionCatalog {
         );
         Ok(())
     }
-
     pub fn route_point_write(
         &self,
         key_values: &BTreeMap<String, PartitionKeyValue>,
@@ -1362,7 +1332,6 @@ impl PartitionCatalog {
             late_arrival: coords.late_arrival,
         })
     }
-
     pub fn prune_for_query(
         &self,
         predicates: &PartitionPredicates,
@@ -1378,7 +1347,6 @@ impl PartitionCatalog {
             _ => (None, false),
         };
         let has_predicate = list_pruned || time_pruned || hash_pruned;
-
         let empty_time_window = matches!(
             (predicates.time_min_inclusive_ns, predicates.time_max_exclusive_ns),
             (Some(lo), Some(hi)) if lo >= hi
@@ -1406,7 +1374,6 @@ impl PartitionCatalog {
                 }
             }
         }
-
         let pruned_logical_partitions = total_logical_partitions.saturating_sub(touched.len());
         let pruned_ranges = total_ranges.saturating_sub(targets.len());
         Ok(PrunedPartitionPlan {
@@ -1931,7 +1898,7 @@ fn route_registered_collection_write<'a>(
                     !r.is_null_partition
                         && r.slot_span.is_some_and(|(lo, hi)| (lo..hi).contains(&slot))
                 })
-                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                .ok_or(PartitionRouteError::PartitionNotFound {
                     list_group: None,
                     window_start_ns: None,
                 })
@@ -1960,7 +1927,7 @@ fn route_registered_collection_write<'a>(
             reg.ranges
                 .iter()
                 .find(|r| !r.is_null_partition && range_mapping_contains_value(r, value))
-                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                .ok_or(PartitionRouteError::PartitionNotFound {
                     list_group: None,
                     window_start_ns: match value {
                         PartitionKeyValue::TimestampNs(ts) => Some(*ts),
@@ -1997,7 +1964,7 @@ fn route_registered_collection_write<'a>(
                         && r.list_group.as_deref() == Some(group.as_str())
                         && r.slot_span.is_none_or(|(lo, hi)| (lo..hi).contains(&slot))
                 })
-                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                .ok_or(PartitionRouteError::PartitionNotFound {
                     list_group: Some(group),
                     window_start_ns: None,
                 })
@@ -2032,7 +1999,7 @@ fn route_registered_collection_write<'a>(
                         })
                         && r.slot_span.is_none_or(|(lo, hi)| (lo..hi).contains(&slot))
                 })
-                .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+                .ok_or(PartitionRouteError::PartitionNotFound {
                     list_group: coords.list_group,
                     window_start_ns: coords.window_start_ns,
                 })
@@ -2077,7 +2044,7 @@ fn route_null_range<'a>(
     reg.ranges
         .iter()
         .find(|r| r.is_null_partition)
-        .ok_or_else(|| PartitionRouteError::PartitionNotFound {
+        .ok_or(PartitionRouteError::PartitionNotFound {
             list_group: None,
             window_start_ns: None,
         })
@@ -2139,7 +2106,6 @@ fn plan_pruned_scatter_for_registration(
     let target_range_ids: Vec<u64> = targets.iter().map(|r| r.range_id).collect();
     let pruned_ranges = total_ranges.saturating_sub(targets.len());
     let is_full_scatter = eval.used_full_scatter;
-
     let touch_kind = if is_full_scatter {
         RangeTouchKind::ScatterRead
     } else if targets.len() == 1 && predicate_is_point_lookup(predicate) {
@@ -2147,7 +2113,6 @@ fn plan_pruned_scatter_for_registration(
     } else {
         RangeTouchKind::PrunedScan
     };
-
     let mut trace = QueryRangeTrace::new();
     for target in &targets {
         trace.record(RangeTouch {
@@ -2163,7 +2128,6 @@ fn plan_pruned_scatter_for_registration(
         });
     }
     let legs = build_leg_cuts_v2(collection, !is_full_scatter, &targets);
-
     assert_eq!(
         targets.len(),
         target_range_ids.len(),
@@ -2178,7 +2142,6 @@ fn plan_pruned_scatter_for_registration(
         trace.touches_exact_ranges(&target_range_ids),
         "invariant: QueryRangeTrace must match exact planned target range IDs"
     );
-
     Ok(PrunedScatterPlan {
         collection: collection.to_owned(),
         target_range_ids,
@@ -2574,9 +2537,7 @@ mod tests {
         resolve_effective_policy, DurabilityFloor, PlacementPolicyLayer,
     };
     use reddb_wire::routing::HASH_SLOT_GOLDEN_VECTORS;
-
     const HOUR_NS: i64 = 3_600_000_000_000;
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct MetricRow {
         source_region: String,
@@ -2584,7 +2545,6 @@ mod tests {
         resource_id: String,
         value: i64,
     }
-
     fn region_groups() -> BTreeMap<String, Vec<String>> {
         BTreeMap::from([
             (
@@ -2597,7 +2557,6 @@ mod tests {
             ),
         ])
     }
-
     fn region_policy(region: &str) -> EffectivePlacementPolicy {
         resolve_effective_policy(
             &PlacementPolicyLayer {
@@ -2610,9 +2569,8 @@ mod tests {
             None,
             None,
         )
-        .expect("invariant: test policy resolves")
+        .expect("")
     }
-
     fn row_keys(region: &str, ts: i64, resource: &str) -> BTreeMap<String, PartitionKeyValue> {
         BTreeMap::from([
             (
@@ -2626,7 +2584,6 @@ mod tests {
             ),
         ])
     }
-
     fn pred(
         list: Option<&[&str]>,
         lo: Option<i64>,
@@ -2640,7 +2597,6 @@ mod tests {
             hash_eq: hash.map(ToOwned::to_owned),
         }
     }
-
     fn build_metrics_catalog(retention_cutoff_ns: Option<i64>) -> PartitionCatalog {
         let scheme = CompositePartitionScheme::new(vec![
             PartitionLevel::List {
@@ -2658,7 +2614,7 @@ mod tests {
                 bucket_count: 4,
             },
         ])
-        .expect("invariant: valid ADR 0089 scheme");
+        .expect("");
         let mut catalog = PartitionCatalog::new(scheme);
         let mut next_id = 1_000u64;
         for (group, reg, owners) in [
@@ -2666,8 +2622,8 @@ mod tests {
             ("us", "us-east-1", ["us-1".to_owned(), "us-2".to_owned()]),
         ] {
             for hour in 0..3i64 {
-                let pid = LogicalPartitionId::new(format!("{group}:h{hour}")).expect("pid");
-                let bindings = uniform_slot_bindings(4, next_id, &owners, 5).expect("bindings");
+                let pid = LogicalPartitionId::new(format!("{group}:h{hour}")).expect("");
+                let bindings = uniform_slot_bindings(4, next_id, &owners, 5).expect("");
                 next_id += 4;
                 let prefix = CompositeKeyPrefix {
                     list_group: Some(group.to_owned()),
@@ -2677,12 +2633,11 @@ mod tests {
                 };
                 catalog
                     .register_partition(pid, prefix, region_policy(reg), bindings)
-                    .expect("reg");
+                    .expect("");
             }
         }
         catalog
     }
-
     fn run_pruned_query(
         plan: &PrunedPartitionPlan,
         shards: &BTreeMap<u64, BTreeMap<String, MetricRow>>,
@@ -2721,7 +2676,6 @@ mod tests {
         assert_eq!(got, expected);
         (got, trace)
     }
-
     #[test]
     fn scheme_validation_enforces_levels_ordering_and_bounds() {
         let list = |c: &str| PartitionLevel::List {
@@ -2738,7 +2692,6 @@ mod tests {
             column: c.to_owned(),
             bucket_count: n,
         };
-
         assert_eq!(
             CompositePartitionScheme::new(Vec::new()),
             Err(PartitionSchemeError::InvalidLevelCount(0))
@@ -2771,7 +2724,6 @@ mod tests {
         }])
         .is_err());
     }
-
     #[test]
     fn canonical_blake3_hash_slot_matches_wire_golden_vectors_and_bucket_tiling() {
         for &(key, expected_slot) in HASH_SLOT_GOLDEN_VECTORS {
@@ -2780,19 +2732,15 @@ mod tests {
         for bucket_count in [1u16, 3, 4, 7, 16, 64] {
             let mut covered = 0u16;
             for bucket in 0..bucket_count {
-                let (lo, hi) = hash_bucket_slot_span(bucket, bucket_count).expect("span");
+                let (lo, hi) = hash_bucket_slot_span(bucket, bucket_count).expect("");
                 assert_eq!(lo, covered);
-                assert_eq!(hash_slot_to_bucket(lo, bucket_count).expect("lo"), bucket);
-                assert_eq!(
-                    hash_slot_to_bucket(hi - 1, bucket_count).expect("hi"),
-                    bucket
-                );
+                assert_eq!(hash_slot_to_bucket(lo, bucket_count).expect(""), bucket);
+                assert_eq!(hash_slot_to_bucket(hi - 1, bucket_count).expect(""), bucket);
                 covered = hi;
             }
             assert_eq!(covered, PRODUCTION_HASH_SLOT_COUNT);
         }
     }
-
     #[test]
     fn prefix_encoding_preserves_order_and_integrates_with_range_bounds() {
         let enc = encode_partition_key_prefix;
@@ -2808,7 +2756,7 @@ mod tests {
             enc(Some("us"), Some(-HOUR_NS), Some(0)),
         ];
         for pair in keys.windows(2) {
-            assert!(pair[0] < pair[1], "expected {:?} < {:?}", pair[0], pair[1]);
+            assert!(pair[0] < pair[1]);
         }
         let prefix = CompositeKeyPrefix {
             list_group: Some("eu".to_owned()),
@@ -2816,10 +2764,10 @@ mod tests {
             window_end_ns: Some(HOUR_NS),
             hash_slot: None,
         };
-        let bindings = uniform_slot_bindings(4, 100, &["eu-1".to_owned()], 1).expect("bindings");
+        let bindings = uniform_slot_bindings(4, 100, &["eu-1".to_owned()], 1).expect("");
         let bounds: Vec<RangeBounds> = bindings
             .iter()
-            .map(|b| range_bounds_for_binding(&prefix, b).expect("bounds"))
+            .map(|b| range_bounds_for_binding(&prefix, b).expect(""))
             .collect();
         for i in 0..bounds.len() {
             for j in (i + 1)..bounds.len() {
@@ -2830,7 +2778,6 @@ mod tests {
         assert!(!bounds[0].contains(&enc(Some("eu"), Some(0), Some(4_096))));
         assert!(bounds[1].contains(&enc(Some("eu"), Some(0), Some(4_096))));
     }
-
     #[test]
     fn late_arrival_negative_epoch_boundaries_and_retention_cutoff() {
         let now = 2 * HOUR_NS + 123;
@@ -2861,14 +2808,12 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn composite_list_range_hash_routing_and_pruning_match_unpartitioned_oracle() {
         let catalog = build_metrics_catalog(Some(0));
         let now_ns = 2 * HOUR_NS + 500;
         let mut oracle: BTreeMap<String, MetricRow> = BTreeMap::new();
         let mut shards: BTreeMap<u64, BTreeMap<String, MetricRow>> = BTreeMap::new();
-
         for (key, region, ts, resource, value) in [
             ("k1", "eu-west-1", 0, "res-alpha", 10),
             ("k2", "eu-central-1", HOUR_NS - 1, "res-beta", 20),
@@ -2882,7 +2827,7 @@ mod tests {
         ] {
             let routed = catalog
                 .route_point_write(&row_keys(region, ts, resource), now_ns)
-                .expect("write routes");
+                .expect("");
             let is_hist = matches!(
                 routed.late_arrival,
                 Some(LateArrivalDisposition::HistoricalWindow { .. })
@@ -2907,7 +2852,6 @@ mod tests {
                 cutoff_ns: 0,
             })
         );
-
         let p_h1 = catalog
             .prune_for_query(&pred(
                 Some(&["eu-west-1"]),
@@ -2915,13 +2859,12 @@ mod tests {
                 Some(2 * HOUR_NS),
                 None,
             ))
-            .expect("h1 prune");
+            .expect("");
         assert!(!p_h1.requires_scatter);
         let (_, tr_h1) = run_pruned_query(&p_h1, &shards, &oracle, |r| {
             r.source_region == "eu-west-1" && (HOUR_NS..(2 * HOUR_NS)).contains(&r.observed_at)
         });
         assert!(tr_h1.touches_exact_ranges(&[1_004, 1_005, 1_006, 1_007]));
-
         let p_alpha = catalog
             .prune_for_query(&pred(
                 Some(&["eu-west-1"]),
@@ -2929,13 +2872,12 @@ mod tests {
                 Some(3 * HOUR_NS),
                 Some(b"res-alpha"),
             ))
-            .expect("alpha prune");
+            .expect("");
         assert!(!p_alpha.requires_scatter && p_alpha.targets.len() == 3);
         let (got_alpha, _) = run_pruned_query(&p_alpha, &shards, &oracle, |r| {
             r.source_region == "eu-west-1" && r.resource_id == "res-alpha"
         });
         assert_eq!(got_alpha["k1"].value, 110);
-
         let p_pt = catalog
             .prune_for_query(&pred(
                 Some(&["eu-west-1"]),
@@ -2943,18 +2885,16 @@ mod tests {
                 Some(2 * HOUR_NS + 1),
                 Some(b"res-alpha"),
             ))
-            .expect("point prune");
+            .expect("");
         assert_eq!(p_pt.targets.len(), 1);
         assert!(!p_pt.requires_scatter);
-
         let p_scatter = catalog
             .prune_for_query(&pred(None, None, None, None))
-            .expect("scatter");
+            .expect("");
         assert!(p_scatter.requires_scatter && p_scatter.targets.len() == 24);
         let (_, tr_scatter) = run_pruned_query(&p_scatter, &shards, &oracle, |r| r.value >= 50);
         assert!(tr_scatter.has_scatter());
     }
-
     #[test]
     fn colocation_verification_accepts_matching_orders_and_payments_and_rejects_drift() {
         let make = |col: &str, buckets: u16| {
@@ -2969,13 +2909,12 @@ mod tests {
                     bucket_count: buckets,
                 },
             ])
-            .expect("scheme")
+            .expect("")
         };
         let (orders, payments) = (make("order_region", 4), make("payment_region", 4));
         let owners = ["n1".to_owned(), "n2".to_owned()];
-        let o_ranges = uniform_slot_bindings(4, 100, &owners, 3).expect("orders");
-        let p_ranges = uniform_slot_bindings(4, 500, &owners, 9).expect("payments");
-
+        let o_ranges = uniform_slot_bindings(4, 100, &owners, 3).expect("");
+        let p_ranges = uniform_slot_bindings(4, 500, &owners, 9).expect("");
         assert_eq!(
             verify_colocation_compatible(&orders, &payments, &o_ranges, &p_ranges),
             Ok(())
@@ -2984,7 +2923,6 @@ mod tests {
             verify_colocation_compatible(&orders, &make("p", 8), &o_ranges, &p_ranges),
             Err(ColocationMismatch::SchemeMismatch { level_index: 1, .. })
         ));
-
         let mut shifted_bounds = p_ranges.clone();
         shifted_bounds[0].slot_end = 4_000;
         shifted_bounds[1].slot_start = 4_000;
@@ -2996,7 +2934,6 @@ mod tests {
                 right: (0, 4_000),
             })
         );
-
         let mut shifted_owner = p_ranges.clone();
         shifted_owner[2].owner_id = "n3".to_owned();
         assert_eq!(
@@ -3008,7 +2945,6 @@ mod tests {
             })
         );
     }
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct OracleRow {
         row_id: u64,
@@ -3017,7 +2953,6 @@ mod tests {
         ts: Option<i64>,
         score: i64,
     }
-
     fn execute_plan_against_shards(
         plan: &PrunedScatterPlan,
         shards: &BTreeMap<u64, Vec<OracleRow>>,
@@ -3030,12 +2965,7 @@ mod tests {
             if let Some(rows) = shards.get(&range_id) {
                 for row in rows {
                     if filter(row) {
-                        assert!(
-                            seen_ids.insert(row.row_id),
-                            "duplicate row_id {} returned across ranges in {}",
-                            row.row_id,
-                            plan.collection
-                        );
+                        assert!(seen_ids.insert(row.row_id));
                         got.insert(row.row_id, row.clone());
                     }
                 }
@@ -3046,23 +2976,17 @@ mod tests {
             .filter(|row| filter(row))
             .map(|row| (row.row_id, row.clone()))
             .collect();
-        assert_eq!(
-            got, expected,
-            "pruned scatter diverged from unpartitioned full-scan oracle for {}",
-            plan.collection
-        );
+        assert_eq!(got, expected);
         for leg in &plan.legs {
-            let encoded = leg.encode().expect("invariant: valid LEG_CUT_V2 encodes");
-            let decoded = LegCutV2::decode(&encoded).expect("invariant: LEG_CUT_V2 decodes");
+            let encoded = leg.encode().expect("");
+            let decoded = LegCutV2::decode(&encoded).expect("");
             assert_eq!(&decoded, leg);
         }
     }
-
     struct OracleDataset {
         oracle: Vec<OracleRow>,
         shards: BTreeMap<u64, Vec<OracleRow>>,
     }
-
     impl OracleDataset {
         fn new() -> Self {
             Self {
@@ -3070,20 +2994,18 @@ mod tests {
                 shards: BTreeMap::new(),
             }
         }
-
         fn insert(&mut self, range_id: u64, row: OracleRow) {
             self.oracle.push(row.clone());
             self.shards.entry(range_id).or_default().push(row);
         }
     }
-
     fn build_oracle_catalog() -> PartitionCatalog {
         let mut catalog = PartitionCatalog::multi_collection();
-        let hash_bindings = uniform_slot_bindings(4, 100, &["n1".to_owned(), "n2".to_owned()], 3)
-            .expect("invariant: hash bindings");
+        let hash_bindings =
+            uniform_slot_bindings(4, 100, &["n1".to_owned(), "n2".to_owned()], 3).expect("");
         let hash_ranges: Vec<PartitionRangeMapping> = hash_bindings
             .iter()
-            .map(|b| PartitionRangeMapping::for_hash_binding(b).expect("invariant: hash map"))
+            .map(|b| PartitionRangeMapping::for_hash_binding(b).expect(""))
             .collect();
         catalog
             .register_collection(
@@ -3094,35 +3016,35 @@ mod tests {
                 },
                 hash_ranges,
             )
-            .expect("invariant: register hash_accounts");
+            .expect("");
         let range_no_null = vec![
             PartitionRangeMapping::for_int_range(
                 200,
-                Some(LogicalPartitionId::new("r_neg").expect("pid")),
+                Some(LogicalPartitionId::new("r_neg").expect("")),
                 "r1",
                 2,
                 None,
                 Some(100),
             )
-            .expect("r200"),
+            .expect(""),
             PartitionRangeMapping::for_int_range(
                 201,
-                Some(LogicalPartitionId::new("r_mid").expect("pid")),
+                Some(LogicalPartitionId::new("r_mid").expect("")),
                 "r2",
                 2,
                 Some(100),
                 Some(200),
             )
-            .expect("r201"),
+            .expect(""),
             PartitionRangeMapping::for_int_range(
                 202,
-                Some(LogicalPartitionId::new("r_hi").expect("pid")),
+                Some(LogicalPartitionId::new("r_hi").expect("")),
                 "r3",
                 2,
                 Some(200),
                 None,
             )
-            .expect("r202"),
+            .expect(""),
         ];
         catalog
             .register_collection(
@@ -3135,17 +3057,16 @@ mod tests {
                 },
                 range_no_null.clone(),
             )
-            .expect("invariant: register range_events");
-
+            .expect("");
         let mut range_with_null = range_no_null;
         range_with_null.push(
             PartitionRangeMapping::for_null_partition(
                 209,
-                LogicalPartitionId::new("r_null").expect("pid"),
+                LogicalPartitionId::new("r_null").expect(""),
                 "r1",
                 2,
             )
-            .expect("r209"),
+            .expect(""),
         );
         catalog
             .register_collection(
@@ -3158,35 +3079,35 @@ mod tests {
                 },
                 range_with_null,
             )
-            .expect("invariant: register range_events_nullable");
+            .expect("");
         let list_ranges = vec![
             PartitionRangeMapping::for_list_group(
                 300,
-                LogicalPartitionId::new("list_eu").expect("pid"),
+                LogicalPartitionId::new("list_eu").expect(""),
                 "eu-1",
                 4,
                 "eu",
                 None,
             )
-            .expect("l300"),
+            .expect(""),
             PartitionRangeMapping::for_list_group(
                 301,
-                LogicalPartitionId::new("list_us").expect("pid"),
+                LogicalPartitionId::new("list_us").expect(""),
                 "us-1",
                 4,
                 "us",
                 None,
             )
-            .expect("l301"),
+            .expect(""),
             PartitionRangeMapping::for_list_group(
                 302,
-                LogicalPartitionId::new("list_def").expect("pid"),
+                LogicalPartitionId::new("list_def").expect(""),
                 "ap-1",
                 4,
                 DEFAULT_LIST_GROUP,
                 None,
             )
-            .expect("l302"),
+            .expect(""),
         ];
         catalog
             .register_collection(
@@ -3199,7 +3120,7 @@ mod tests {
                 },
                 list_ranges,
             )
-            .expect("invariant: register list_customers");
+            .expect("");
         let comp_scheme = CompositePartitionScheme::new(vec![
             PartitionLevel::List {
                 column: "region".to_owned(),
@@ -3216,7 +3137,7 @@ mod tests {
                 bucket_count: 2,
             },
         ])
-        .expect("invariant: valid composite scheme");
+        .expect("");
         let mut comp_ranges = Vec::new();
         let mut next_comp_id = 400u64;
         for (group, owner) in [("eu", "eu-1"), ("us", "us-1")] {
@@ -3227,14 +3148,14 @@ mod tests {
                     window_end_ns: Some((win_idx + 1) * 100),
                     hash_slot: None,
                 };
-                let bindings = uniform_slot_bindings(2, next_comp_id, &[owner.to_owned()], 6)
-                    .expect("invariant: composite bindings");
+                let bindings =
+                    uniform_slot_bindings(2, next_comp_id, &[owner.to_owned()], 6).expect("");
                 next_comp_id += 2;
-                let pid = LogicalPartitionId::new(format!("{group}:w{win_idx}")).expect("pid");
+                let pid = LogicalPartitionId::new(format!("{group}:w{win_idx}")).expect("");
                 for b in &bindings {
                     comp_ranges.push(
                         PartitionRangeMapping::from_composite_binding(pid.clone(), &prefix, b)
-                            .expect("invariant: composite mapping"),
+                            .expect(""),
                     );
                 }
             }
@@ -3245,10 +3166,9 @@ mod tests {
                 PartitionSpec::from_composite(comp_scheme),
                 comp_ranges,
             )
-            .expect("invariant: register composite_metrics");
+            .expect("");
         catalog
     }
-
     fn populate_oracle_datasets(
         catalog: &PartitionCatalog,
     ) -> (
@@ -3263,7 +3183,6 @@ mod tests {
         let mut range_null_ds = OracleDataset::new();
         let mut list_ds = OracleDataset::new();
         let mut comp_ds = OracleDataset::new();
-
         let tenants = ["acme", "beta", "gamma", "delta", "omega"];
         let regions_all = [
             "eu-west-1",
@@ -3277,8 +3196,7 @@ mod tests {
         for (ti, &tenant) in tenants.iter().enumerate() {
             for (ri, &region) in regions_all.iter().enumerate() {
                 for (tsi, &ts) in timestamps.iter().enumerate() {
-                    let score = i64::try_from((ti * 17 + ri * 31 + tsi * 7) % 100)
-                        .expect("invariant: small score");
+                    let score = i64::try_from((ti * 17 + ri * 31 + tsi * 7) % 100).expect("");
                     let row = OracleRow {
                         row_id,
                         tenant: Some(tenant.to_owned()),
@@ -3287,39 +3205,34 @@ mod tests {
                         score,
                     };
                     row_id += 1;
-
                     let h_keys = BTreeMap::from([(
                         "tenant".to_owned(),
                         Some(PartitionKeyValue::Text(tenant.to_owned())),
                     )]);
                     let h_r = catalog
                         .route_collection_write("hash_accounts", &h_keys, 300)
-                        .expect("hash route");
+                        .expect("");
                     hash_ds.insert(h_r.range_id, row.clone());
-
                     let r_keys = BTreeMap::from([(
                         "ts".to_owned(),
                         Some(PartitionKeyValue::TimestampNs(ts)),
                     )]);
                     let r_r = catalog
                         .route_collection_write("range_events", &r_keys, 300)
-                        .expect("range route");
+                        .expect("");
                     range_ds.insert(r_r.range_id, row.clone());
-
                     let rn_r = catalog
                         .route_collection_write("range_events_nullable", &r_keys, 300)
-                        .expect("range null route");
+                        .expect("");
                     range_null_ds.insert(rn_r.range_id, row.clone());
-
                     let l_keys = BTreeMap::from([(
                         "region".to_owned(),
                         Some(PartitionKeyValue::Text(region.to_owned())),
                     )]);
                     let l_r = catalog
                         .route_collection_write("list_customers", &l_keys, 300)
-                        .expect("list route");
+                        .expect("");
                     list_ds.insert(l_r.range_id, row.clone());
-
                     if region != "ap-south-1" {
                         let c_keys = BTreeMap::from([
                             (
@@ -3334,7 +3247,7 @@ mod tests {
                         ]);
                         let c_r = catalog
                             .route_collection_write("composite_metrics", &c_keys, 300)
-                            .expect("composite route");
+                            .expect("");
                         comp_ds.insert(c_r.range_id, row);
                     }
                 }
@@ -3350,12 +3263,11 @@ mod tests {
         let null_keys = BTreeMap::from([("ts".to_owned(), None)]);
         let null_r = catalog
             .route_collection_write("range_events_nullable", &null_keys, 300)
-            .expect("null row routes to null partition");
+            .expect("");
         assert_eq!(null_r.range_id, 209);
         range_null_ds.insert(209, null_row);
         (hash_ds, range_ds, range_null_ds, list_ds, comp_ds)
     }
-
     fn verify_hash_oracle_queries(catalog: &PartitionCatalog, ds: &OracleDataset) {
         let h_point = catalog
             .plan_pruned_scatter(
@@ -3365,7 +3277,7 @@ mod tests {
                     value: PartitionKeyValue::Text("acme".to_owned()),
                 },
             )
-            .expect("hash point");
+            .expect("");
         assert_eq!(h_point.target_range_ids.len(), 1);
         assert!(!h_point.is_full_scatter && !h_point.trace.has_scatter());
         assert!(h_point
@@ -3374,7 +3286,6 @@ mod tests {
         execute_plan_against_shards(&h_point, &ds.shards, &ds.oracle, |r| {
             r.tenant.as_deref() == Some("acme")
         });
-
         let h_in = catalog
             .plan_pruned_scatter(
                 "hash_accounts",
@@ -3386,12 +3297,11 @@ mod tests {
                     ],
                 },
             )
-            .expect("hash in");
+            .expect("");
         assert!(!h_in.is_full_scatter && h_in.target_range_ids.len() <= 2);
         execute_plan_against_shards(&h_in, &ds.shards, &ds.oracle, |r| {
             matches!(r.tenant.as_deref(), Some("acme" | "beta"))
         });
-
         let h_cmp = catalog
             .plan_pruned_scatter(
                 "hash_accounts",
@@ -3401,14 +3311,13 @@ mod tests {
                     value: PartitionKeyValue::Text("delta".to_owned()),
                 },
             )
-            .expect("hash cmp");
+            .expect("");
         assert!(h_cmp.is_full_scatter && h_cmp.target_range_ids == vec![100, 101, 102, 103]);
         assert!(h_cmp.trace.has_scatter());
         execute_plan_against_shards(&h_cmp, &ds.shards, &ds.oracle, |r| {
             r.tenant.as_deref().is_some_and(|t| t >= "delta")
         });
     }
-
     fn verify_range_oracle_queries(
         catalog: &PartitionCatalog,
         ds: &OracleDataset,
@@ -3430,14 +3339,13 @@ mod tests {
                         value: PartitionKeyValue::TimestampNs(bound),
                     },
                 )
-                .expect("range compare");
+                .expect("");
             assert!(!plan.is_full_scatter && plan.target_range_ids == expected_ids);
             assert!(plan.trace.touches_exact_ranges(&expected_ids));
             execute_plan_against_shards(&plan, &ds.shards, &ds.oracle, |r| {
                 r.ts.is_some_and(pred_fn)
             });
         }
-
         let r_between = catalog
             .plan_pruned_scatter(
                 "range_events",
@@ -3447,13 +3355,12 @@ mod tests {
                     high: PartitionKeyValue::TimestampNs(199),
                 },
             )
-            .expect("between 100..=199");
+            .expect("");
         assert_eq!(r_between.target_range_ids, vec![201]);
         assert!(r_between.trace.touches_exact_ranges(&[201]));
         execute_plan_against_shards(&r_between, &ds.shards, &ds.oracle, |r| {
             r.ts.is_some_and(|t| (100..=199).contains(&t))
         });
-
         let r_null_fallback = catalog
             .plan_pruned_scatter(
                 "range_events",
@@ -3461,11 +3368,10 @@ mod tests {
                     column: "ts".to_owned(),
                 },
             )
-            .expect("is null fallback");
+            .expect("");
         assert!(r_null_fallback.is_full_scatter && r_null_fallback.trace.has_scatter());
         assert_eq!(r_null_fallback.target_range_ids, vec![200, 201, 202]);
         execute_plan_against_shards(&r_null_fallback, &ds.shards, &ds.oracle, |r| r.ts.is_none());
-
         let r_null_pruned = catalog
             .plan_pruned_scatter(
                 "range_events_nullable",
@@ -3473,14 +3379,13 @@ mod tests {
                     column: "ts".to_owned(),
                 },
             )
-            .expect("is null pruned");
+            .expect("");
         assert!(!r_null_pruned.is_full_scatter && r_null_pruned.target_range_ids == vec![209]);
         assert!(r_null_pruned.trace.touches_exact_ranges(&[209]));
         execute_plan_against_shards(&r_null_pruned, &null_ds.shards, &null_ds.oracle, |r| {
             r.ts.is_none()
         });
     }
-
     fn verify_list_and_composite_oracle_queries(
         catalog: &PartitionCatalog,
         list_ds: &OracleDataset,
@@ -3497,13 +3402,12 @@ mod tests {
                     ],
                 },
             )
-            .expect("list in");
+            .expect("");
         assert!(!l_in.is_full_scatter && l_in.target_range_ids == vec![302, 300]);
         assert!(l_in.trace.touches_exact_ranges(&[300, 302]));
         execute_plan_against_shards(&l_in, &list_ds.shards, &list_ds.oracle, |r| {
             matches!(r.region.as_deref(), Some("eu-west-1" | "ap-south-1"))
         });
-
         let l_or_non_part = catalog
             .plan_pruned_scatter(
                 "list_customers",
@@ -3517,13 +3421,12 @@ mod tests {
                     },
                 ]),
             )
-            .expect("list or non-partition");
+            .expect("");
         assert!(l_or_non_part.is_full_scatter && l_or_non_part.trace.has_scatter());
         assert!(l_or_non_part.trace.touches_exact_ranges(&[300, 301, 302]));
         execute_plan_against_shards(&l_or_non_part, &list_ds.shards, &list_ds.oracle, |r| {
             r.region.as_deref() == Some("eu-west-1") || r.score > 70
         });
-
         let c_region_ts = catalog
             .plan_pruned_scatter(
                 "composite_metrics",
@@ -3539,14 +3442,13 @@ mod tests {
                     },
                 ]),
             )
-            .expect("composite (region, ts)");
+            .expect("");
         assert!(!c_region_ts.is_full_scatter && c_region_ts.target_range_ids == vec![402, 403]);
         assert!(c_region_ts.trace.touches_exact_ranges(&[402, 403]));
         execute_plan_against_shards(&c_region_ts, &comp_ds.shards, &comp_ds.oracle, |r| {
             r.region.as_deref() == Some("eu-west-1")
                 && r.ts.is_some_and(|t| (100..=199).contains(&t))
         });
-
         let c_point = catalog
             .plan_pruned_scatter(
                 "composite_metrics",
@@ -3565,7 +3467,7 @@ mod tests {
                     },
                 ]),
             )
-            .expect("composite point");
+            .expect("");
         assert!(!c_point.is_full_scatter && c_point.target_range_ids.len() == 1);
         assert!(c_point.trace.touches_only_ranges(&[410, 411]));
         assert_eq!(c_point.trace.touches()[0].kind, RangeTouchKind::PointRead);
@@ -3574,7 +3476,6 @@ mod tests {
                 && r.ts == Some(250)
                 && r.tenant.as_deref() == Some("acme")
         });
-
         let c_or_fallback = catalog
             .plan_pruned_scatter(
                 "composite_metrics",
@@ -3589,14 +3490,13 @@ mod tests {
                     },
                 ]),
             )
-            .expect("composite or fallback");
+            .expect("");
         assert!(c_or_fallback.is_full_scatter && c_or_fallback.target_range_ids.len() == 12);
         assert!(c_or_fallback.trace.has_scatter());
         execute_plan_against_shards(&c_or_fallback, &comp_ds.shards, &comp_ds.oracle, |r| {
             r.region.as_deref() == Some("eu-west-1") || r.score == 42
         });
     }
-
     #[test]
     fn differential_oracle_pruned_scatter_across_hash_range_list_and_composite() {
         let catalog = build_oracle_catalog();
@@ -3604,7 +3504,7 @@ mod tests {
         assert_eq!(
             catalog
                 .collection_ranges("composite_metrics")
-                .expect("invariant: registered")
+                .expect("")
                 .len(),
             12
         );
@@ -3614,29 +3514,28 @@ mod tests {
         verify_range_oracle_queries(&catalog, &range_ds, &range_null_ds);
         verify_list_and_composite_oracle_queries(&catalog, &list_ds, &comp_ds);
     }
-
     #[test]
     fn text_range_pruning_handles_strict_bounds_between_and_contradictions() {
         let mut catalog = PartitionCatalog::default();
         let ranges = vec![
             PartitionRangeMapping::for_text_range(
                 500,
-                Some(LogicalPartitionId::new("a_m").expect("pid")),
+                Some(LogicalPartitionId::new("a_m").expect("")),
                 "n1",
                 1,
                 None,
                 Some("m".to_owned()),
             )
-            .expect("r500"),
+            .expect(""),
             PartitionRangeMapping::for_text_range(
                 501,
-                Some(LogicalPartitionId::new("m_z").expect("pid")),
+                Some(LogicalPartitionId::new("m_z").expect("")),
                 "n2",
                 1,
                 Some("m".to_owned()),
                 None,
             )
-            .expect("r501"),
+            .expect(""),
         ];
         catalog
             .register_collection(
@@ -3649,8 +3548,7 @@ mod tests {
                 },
                 ranges,
             )
-            .expect("register text_directory");
-
+            .expect("");
         let gt_m = catalog
             .plan_pruned_scatter(
                 "text_directory",
@@ -3660,9 +3558,8 @@ mod tests {
                     value: PartitionKeyValue::Text("m".to_owned()),
                 },
             )
-            .expect("gt m");
+            .expect("");
         assert_eq!(gt_m.target_range_ids, vec![501]);
-
         let le_m = catalog
             .plan_pruned_scatter(
                 "text_directory",
@@ -3672,9 +3569,8 @@ mod tests {
                     value: PartitionKeyValue::Text("m".to_owned()),
                 },
             )
-            .expect("le m");
+            .expect("");
         assert_eq!(le_m.target_range_ids, vec![500, 501]);
-
         let empty_between = catalog
             .plan_pruned_scatter(
                 "text_directory",
@@ -3684,11 +3580,10 @@ mod tests {
                     high: PartitionKeyValue::Text("a".to_owned()),
                 },
             )
-            .expect("inverted between");
+            .expect("");
         assert!(!empty_between.is_full_scatter && empty_between.target_range_ids.is_empty());
         assert!(empty_between.trace.is_empty());
     }
-
     #[test]
     fn leg_cut_v2_rejects_malformed_envelopes_and_excessive_predicate_depth() {
         assert!(LegCutV2::decode("wrong_prefix:{}").is_err());
@@ -3705,7 +3600,6 @@ mod tests {
             }],
         };
         assert!(bad_version.encode().is_err());
-
         let zero_epoch = LegCutV2 {
             version: LEG_CUT_V2_VERSION,
             collection: "orders".to_owned(),
@@ -3727,7 +3621,6 @@ mod tests {
         assert!(single_catalog
             .plan_pruned_scatter("metrics", &deep)
             .is_err());
-
         let single_pruned = single_catalog
             .plan_pruned_scatter(
                 "metrics",
@@ -3748,7 +3641,7 @@ mod tests {
                     },
                 ]),
             )
-            .expect("single-collection catalog prunes via LEG_CUT_V2");
+            .expect("");
         assert!(!single_pruned.is_full_scatter);
         assert!(single_pruned
             .trace

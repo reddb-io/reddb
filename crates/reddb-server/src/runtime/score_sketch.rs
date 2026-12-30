@@ -20,7 +20,6 @@ impl ScoreSketch {
     pub fn from_scores(scores: &[f64]) -> Self {
         Self::from_scores_with_buckets(scores, DEFAULT_BUCKETS)
     }
-
     pub fn from_scores_with_buckets(scores: &[f64], buckets: usize) -> Self {
         let buckets = buckets.max(1);
         let clean: Vec<f64> = scores.iter().copied().filter(|s| s.is_finite()).collect();
@@ -53,7 +52,6 @@ impl ScoreSketch {
             total: clean.len() as u64,
         }
     }
-
     fn bucket_index(min: f64, max: f64, buckets: usize, score: f64) -> usize {
         if max <= min {
             return 0;
@@ -68,15 +66,12 @@ impl ScoreSketch {
             raw as usize
         }
     }
-
     pub fn total(&self) -> u64 {
         self.total
     }
-
     pub fn max_bucket_count(&self) -> u64 {
         self.counts.iter().copied().max().unwrap_or(0)
     }
-
     fn estimate_better(&self, score: f64, descending: bool) -> f64 {
         if self.total == 0 {
             return 0.0;
@@ -89,7 +84,6 @@ impl ScoreSketch {
         let width = (self.max - self.min) / buckets as f64;
         let bucket_low = self.min + idx as f64 * width;
         let bucket_high = bucket_low + width;
-
         let mut better = 0.0;
         if descending {
             for &c in &self.counts[idx + 1..] {
@@ -106,7 +100,6 @@ impl ScoreSketch {
         }
         better
     }
-
     pub fn approx_rank(&self, score: f64, descending: bool) -> Option<ApproxRank> {
         if self.total == 0 {
             return None;
@@ -118,7 +111,6 @@ impl ScoreSketch {
         let percentile = (at_or_ahead as f64 / self.total as f64) * 100.0;
         Some(ApproxRank { rank, percentile })
     }
-
     pub fn to_json(&self) -> crate::serde_json::Value {
         let mut obj = crate::serde_json::Map::new();
         obj.insert(
@@ -144,7 +136,6 @@ impl ScoreSketch {
         );
         crate::serde_json::Value::Object(obj)
     }
-
     pub fn from_json_str(raw: &str) -> Option<Self> {
         let parsed = parse_json(raw).ok()?;
         let obj = parsed.as_object()?;
@@ -172,75 +163,60 @@ impl ScoreSketch {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn empty_sketch_has_no_rank() {
         let sketch = ScoreSketch::from_scores(&[]);
         assert_eq!(sketch.total(), 0);
         assert!(sketch.approx_rank(10.0, true).is_none());
     }
-
     #[test]
     fn degenerate_all_equal_ranks_first() {
         let sketch = ScoreSketch::from_scores(&[50.0; 20]);
-        let r = sketch.approx_rank(50.0, true).expect("rank");
-        assert_eq!(r.rank, 1, "nobody is strictly better in a flat field");
+        let r = sketch.approx_rank(50.0, true).expect("");
+        assert_eq!(r.rank, 1);
         assert!((r.percentile - 100.0).abs() < 1e-9);
     }
-
     #[test]
     fn descending_best_is_rank_one_worst_is_last() {
         let scores: Vec<f64> = (1..=100).map(|n| n as f64).collect();
         let sketch = ScoreSketch::from_scores(&scores);
-
-        let best = sketch.approx_rank(100.0, true).expect("rank");
+        let best = sketch.approx_rank(100.0, true).expect("");
         assert_eq!(best.rank, 1);
-        assert!(best.percentile > 99.0, "top score sits near 100%");
-
-        let worst = sketch.approx_rank(1.0, true).expect("rank");
-        assert_eq!(worst.rank, 100, "lowest score ranks last of 100");
+        assert!(best.percentile > 99.0);
+        let worst = sketch.approx_rank(1.0, true).expect("");
+        assert_eq!(worst.rank, 100);
     }
-
     #[test]
     fn ascending_lower_is_better() {
         let scores: Vec<f64> = (1..=100).map(|n| n as f64).collect();
         let sketch = ScoreSketch::from_scores(&scores);
-        let fastest = sketch.approx_rank(1.0, false).expect("rank");
-        assert_eq!(fastest.rank, 1, "lowest score ranks first when ascending");
-        let slowest = sketch.approx_rank(100.0, false).expect("rank");
+        let fastest = sketch.approx_rank(1.0, false).expect("");
+        assert_eq!(fastest.rank, 1);
+        let slowest = sketch.approx_rank(100.0, false).expect("");
         assert_eq!(slowest.rank, 100);
     }
-
     #[test]
     fn uniform_distribution_within_documented_error_band() {
         let n = 1000u64;
         let scores: Vec<f64> = (1..=n).map(|v| v as f64).collect();
         let sketch = ScoreSketch::from_scores(&scores);
         let band = sketch.max_bucket_count();
-        assert!(
-            band <= (n / DEFAULT_BUCKETS as u64) + 2,
-            "spread distribution should keep the largest bucket near total/B; got {band}"
-        );
+        assert!(band <= (n / DEFAULT_BUCKETS as u64) + 2);
         for v in 1..=n {
             let exact = n - v + 1;
-            let approx = sketch.approx_rank(v as f64, true).expect("rank").rank;
+            let approx = sketch.approx_rank(v as f64, true).expect("").rank;
             let delta = exact.abs_diff(approx);
-            assert!(
-                delta <= band,
-                "score {v}: approx {approx} vs exact {exact} exceeds band {band}"
-            );
+            assert!(delta <= band);
         }
     }
-
     #[test]
     fn json_round_trips() {
         let scores: Vec<f64> = (1..=50).map(|n| n as f64 * 2.0).collect();
         let sketch = ScoreSketch::from_scores(&scores);
         let encoded = sketch.to_json().to_string();
-        let decoded = ScoreSketch::from_json_str(&encoded).expect("round-trip");
+        let decoded = ScoreSketch::from_json_str(&encoded).expect("");
         assert_eq!(decoded, sketch);
     }
-
     #[test]
     fn corrupt_json_degrades_to_none() {
         assert!(ScoreSketch::from_json_str("not json").is_none());

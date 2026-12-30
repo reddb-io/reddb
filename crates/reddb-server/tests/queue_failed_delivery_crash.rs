@@ -25,8 +25,7 @@ enum Last {
 }
 
 fn open(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path).with_auto_checkpoint(0))
-        .expect("runtime")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path).with_auto_checkpoint(0)).expect("")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQueryResult {
@@ -45,7 +44,7 @@ fn read(rt: &RedDBRuntime, group: &str) -> Option<String> {
         .first()
         .map(|record| match record.get("delivery_id") {
             Some(Value::Text(id)) => id.to_string(),
-            other => panic!("delivery_id: {other:?}"),
+            other => panic!("{other:?}"),
         })
 }
 
@@ -61,10 +60,10 @@ fn wal(path: &Path) -> PathBuf {
 }
 
 fn record_starts(path: &Path) -> Vec<u64> {
-    let mut records = WalReader::open(wal(path)).expect("log").iter();
+    let mut records = WalReader::open(wal(path)).expect("").iter();
     let mut starts = Vec::new();
     for record in records.by_ref() {
-        starts.push(record.expect("record").0);
+        starts.push(record.expect("").0);
     }
     starts.push(records.next_record_lsn());
     starts
@@ -85,28 +84,27 @@ fn child(path: &Path, case: Case) -> ! {
         exec(&rt, &format!("QUEUE GROUP CREATE jobs {group}"));
     }
     exec(&rt, "QUEUE PUSH jobs 'job'");
-    rt.checkpoint().expect("checkpoint");
-
-    let mut delivery = read(&rt, "workers").expect("delivery 1");
+    rt.checkpoint().expect("");
+    let mut delivery = read(&rt, "workers").expect("");
     for number in 2..=case.delivered {
         nack(&rt, &delivery, "");
-        delivery = read(&rt, "workers").unwrap_or_else(|| panic!("delivery {number}"));
+        delivery = read(&rt, "workers").unwrap_or_else(|| panic!("{number}"));
     }
     if case.last == Last::Expiry {
         std::thread::sleep(Duration::from_millis(LOCK_MS + 50));
     }
-    let before = *record_starts(path).last().expect("end of the log");
+    let before = *record_starts(path).last().expect("");
     match case.last {
         Last::Nack => nack(&rt, &delivery, ""),
         Last::DelayedNack => nack(&rt, &delivery, "WITH DELAY 100ms"),
         Last::Expiry => {
-            read(&rt, "observers").expect("the other group has its own delivery");
+            read(&rt, "observers").expect("");
         }
     }
     let ready = path.with_extension("ready");
     let unfinished = path.with_extension("unfinished");
-    std::fs::write(&unfinished, before.to_string()).expect("position");
-    std::fs::rename(unfinished, ready).expect("publish readiness");
+    std::fs::write(&unfinished, before.to_string()).expect("");
+    std::fs::rename(unfinished, ready).expect("");
     loop {
         std::thread::park();
     }
@@ -114,41 +112,38 @@ fn child(path: &Path, case: Case) -> ! {
 
 fn run_and_kill(test: &str, path: &Path) -> u64 {
     let ready = path.with_extension("ready");
-    let mut process = Command::new(std::env::current_exe().expect("test executable"))
+    let mut process = Command::new(std::env::current_exe().expect(""))
         .args(["--exact", test, "--nocapture"])
         .env(CHILD_PATH, path)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .expect("writer");
+        .expect("");
     let deadline = Instant::now() + Duration::from_secs(60);
     while !ready.exists() {
-        assert!(
-            process.try_wait().expect("writer status").is_none(),
-            "the writer stopped before its last command"
-        );
+        assert!(process.try_wait().expect("").is_none());
         if Instant::now() >= deadline {
-            process.kill().expect("stop stuck writer");
-            panic!("the writer did not finish within 60 seconds");
+            process.kill().expect("");
+            panic!();
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    process.kill().expect("kill writer");
-    assert!(!process.wait().expect("reap writer").success());
-    let before = std::fs::read_to_string(&ready).expect("position");
-    std::fs::remove_file(ready).expect("remove marker");
-    before.parse().expect("position")
+    process.kill().expect("");
+    assert!(!process.wait().expect("").success());
+    let before = std::fs::read_to_string(&ready).expect("");
+    std::fs::remove_file(ready).expect("");
+    before.parse().expect("")
 }
 
 fn copy_directory(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("directory");
-    for entry in std::fs::read_dir(from).expect("read directory") {
-        let entry = entry.expect("entry");
+    std::fs::create_dir_all(to).expect("");
+    for entry in std::fs::read_dir(from).expect("") {
+        let entry = entry.expect("");
         let target = to.join(entry.file_name());
-        if entry.file_type().expect("type").is_dir() {
+        if entry.file_type().expect("").is_dir() {
             copy_directory(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), target).expect("copy");
+            std::fs::copy(entry.path(), target).expect("");
         }
     }
 }
@@ -161,12 +156,9 @@ fn remaining_deliveries(rt: &RedDBRuntime) -> usize {
         match dead.result.records[0].get("len") {
             Some(Value::UnsignedInteger(0)) => {}
             Some(Value::UnsignedInteger(1)) => return deliveries,
-            other => panic!("dead letter queue: {other:?}"),
+            other => panic!("{other:?}"),
         }
-        assert!(
-            Instant::now() < deadline,
-            "not in the dead letter queue after {deliveries} more deliveries"
-        );
+        assert!(Instant::now() < deadline);
         match read(rt, "workers") {
             Some(delivery) => {
                 deliveries += 1;
@@ -181,17 +173,16 @@ fn counts_every_delivery_once(test: &str, case: Case) {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         child(Path::new(&path), case);
     }
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let original = directory.path().join("original");
-    std::fs::create_dir(&original).expect("directory");
+    std::fs::create_dir(&original).expect("");
     let path = original.join("queues.rdb");
     let before = run_and_kill(test, &path);
-
     let cuts: Vec<_> = record_starts(&path)
         .into_iter()
         .filter(|start| *start >= before)
         .collect();
-    assert!(cuts.len() > 1, "the last command wrote nothing to the log");
+    assert!(cuts.len() > 1);
     let mut wrong = Vec::new();
     for (written, cut) in cuts.iter().enumerate() {
         let copy = directory.path().join(format!("cut-{written}"));
@@ -201,7 +192,7 @@ fn counts_every_delivery_once(test: &str, case: Case) {
             .write(true)
             .open(wal(&path))
             .and_then(|log| log.set_len(*cut))
-            .expect("cut the log");
+            .expect("");
         let rt = open(&path);
         let total = case.delivered + remaining_deliveries(&rt);
         if total != MAX_ATTEMPTS {
@@ -211,11 +202,7 @@ fn counts_every_delivery_once(test: &str, case: Case) {
             ));
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "MAX_ATTEMPTS {MAX_ATTEMPTS}, but\n{}",
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }
 
 #[test]

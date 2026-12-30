@@ -1,5 +1,4 @@
 package dev.reddb
-
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import dev.reddb.redwire.ValueCodec
@@ -15,11 +14,8 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
 import java.util.UUID
-
 class ValueCodecTest {
     private val mapper = jacksonObjectMapper()
-
-
     @Test
     fun valueTagTableIsPinned() {
         assertEquals(0x00, ValueCodec.TAG_NULL)
@@ -33,7 +29,6 @@ class ValueCodecTest {
         assertEquals(0x08, ValueCodec.TAG_TIMESTAMP)
         assertEquals(0x09, ValueCodec.TAG_UUID)
     }
-
     @Test
     fun encodeScalarValues() {
         assertArrayEquals(byteArrayOf(0x00), ValueCodec.encodeValue(null))
@@ -56,18 +51,15 @@ class ValueCodecTest {
         )
         assertArrayEquals(byteArrayOf(0x04, 1, 0, 0, 0, 'x'.code.toByte()), ValueCodec.encodeValue("x"))
     }
-
     @Test
     fun encodeBytesTimestampUuidAndJson() {
         assertArrayEquals(
             byteArrayOf(0x05, 4, 0, 0, 0, 0xde.toByte(), 0xad.toByte(), 0xbe.toByte(), 0xef.toByte()),
             ValueCodec.encodeValue(byteArrayOf(0xde.toByte(), 0xad.toByte(), 0xbe.toByte(), 0xef.toByte())),
         )
-
         val ts = ValueCodec.encodeValue(Instant.ofEpochSecond(1_700_000_000L))
         assertEquals(ValueCodec.TAG_TIMESTAMP, ts[0].toInt() and 0xff)
         assertEquals(1_700_000_000L, ByteBuffer.wrap(ts, 1, 8).order(ByteOrder.LITTLE_ENDIAN).long)
-
         val uuid = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
         val encodedUuid = ValueCodec.encodeValue(uuid)
         assertEquals(ValueCodec.TAG_UUID, encodedUuid[0].toInt() and 0xff)
@@ -79,13 +71,11 @@ class ValueCodecTest {
             ),
             encodedUuid.copyOfRange(1, encodedUuid.size),
         )
-
         val json = ValueCodec.encodeValue(mapOf("b" to 2, "a" to 1))
         assertEquals(ValueCodec.TAG_JSON, json[0].toInt() and 0xff)
         val len = ByteBuffer.wrap(json, 1, 4).order(ByteOrder.LITTLE_ENDIAN).int
         assertEquals("""{"a":1,"b":2}""", String(json, 5, len, StandardCharsets.UTF_8))
     }
-
     @Test
     fun encodeVectorFromFloatArrayAndFloatList() {
         val encoded = ValueCodec.encodeValue(floatArrayOf(1.0f, 2.0f, -0.5f))
@@ -95,12 +85,10 @@ class ValueCodecTest {
         assertEquals(1.0f, buf.getFloat(5))
         assertEquals(2.0f, buf.getFloat(9))
         assertEquals(-0.5f, buf.getFloat(13))
-
         val fromList = ValueCodec.encodeValue(listOf(1.0f, 2.0f))
         assertEquals(ValueCodec.TAG_VECTOR, fromList[0].toInt() and 0xff)
         assertEquals(2, ByteBuffer.wrap(fromList, 1, 4).order(ByteOrder.LITTLE_ENDIAN).int)
     }
-
     @Test
     fun encodeQueryWithParamsPayload() {
         val encoded = ValueCodec.encodeQueryWithParams("Q", arrayOf<Any?>(42, "x", null))
@@ -114,27 +102,21 @@ class ValueCodecTest {
         assertEquals(ValueCodec.TAG_NULL, encoded[24].toInt() and 0xff)
         assertEquals(25, encoded.size)
     }
-
     @Test
     fun preparedQueryBindsParams() = runBlocking {
         val conn = RecordingConn()
-
         conn.prepare("SELECT \$1, \$2")
             .bind(42)
             .bind(2, "x")
             .query()
-
         assertEquals("SELECT \$1, \$2", conn.sql)
         assertArrayEquals(arrayOf<Any?>(42, "x"), conn.params)
-
         conn.prepare("SELECT \$1")
             .bind(1, null)
             .query()
-
         assertEquals("SELECT \$1", conn.sql)
         assertArrayEquals(arrayOf<Any?>(null), conn.params)
     }
-
     @Test
     fun httpParamsUseJsonEnvelopesForTaggedValues() {
         val params: JsonNode = ValueCodec.toHttpParams(
@@ -152,7 +134,6 @@ class ValueCodecTest {
                 listOf("json", 1),
             ),
         )
-
         assertTrue(params[0].isNull)
         assertTrue(params[1].asBoolean())
         assertEquals(42, params[2].asInt())
@@ -166,13 +147,11 @@ class ValueCodecTest {
         assertEquals("00112233-4455-6677-8899-aabbccddeeff", params[9]["\$uuid"].asText())
         assertEquals("json", params[10][0].asText())
     }
-
     @Test
     fun sharedParameterFixturesMatchManifest() {
         val manifest = mapper.readTree(
             Files.readString(Path.of("..", "..", "testdata", "conformance", "redwire", "params", "manifest.json")),
         )
-
         for (fixture in manifest["values"]) {
             val name = fixture["name"].asText()
             assertEquals(
@@ -181,7 +160,6 @@ class ValueCodecTest {
                 name,
             )
         }
-
         val query = manifest["queries"][0]
         val params = query["params"].map { fixtureValue(it.asText()) }.toTypedArray()
         assertEquals(
@@ -190,7 +168,6 @@ class ValueCodecTest {
             query["name"].asText(),
         )
     }
-
     private fun fixtureValue(name: String): Any? = when (name) {
         "null" -> null
         "bool_true" -> true
@@ -219,36 +196,26 @@ class ValueCodecTest {
         "vector_128" -> FloatArray(128) { it.toFloat() }
         else -> throw IllegalArgumentException("unknown fixture $name")
     }
-
     private fun ByteArray.toHex(): String =
         joinToString("") { "%02x".format(it.toInt() and 0xff) }
-
     private class RecordingConn : Conn {
         lateinit var sql: String
         lateinit var params: Array<out Any?>
-
         override suspend fun query(sql: String): ByteArray {
             this.sql = sql
             this.params = emptyArray()
             return byteArrayOf()
         }
-
         override suspend fun query(sql: String, vararg params: Any?): ByteArray {
             this.sql = sql
             this.params = params
             return byteArrayOf()
         }
-
         override suspend fun insert(collection: String, payload: Any) {}
-
         override suspend fun bulkInsert(collection: String, rows: List<Any?>) {}
-
         override suspend fun get(collection: String, id: String): ByteArray = byteArrayOf()
-
         override suspend fun delete(collection: String, id: String) {}
-
         override suspend fun ping() {}
-
         override fun close() {}
     }
 }

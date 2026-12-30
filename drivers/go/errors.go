@@ -1,12 +1,9 @@
 package reddb
-
 import (
 	"errors"
 	"fmt"
 )
-
 type ErrorCode string
-
 const (
 	CodeUnsupportedScheme ErrorCode = "UNSUPPORTED_SCHEME"
 	CodeUnsupportedProto ErrorCode = "UNSUPPORTED_PROTO"
@@ -27,30 +24,24 @@ const (
 	CodeReadOnly ErrorCode = "READ_ONLY"
 	CodeMoved ErrorCode = "MOVED"
 )
-
 type Error struct {
 	Code    ErrorCode
 	Message string
 	Wrapped error
 }
-
 func (e *Error) Error() string {
 	if e.Wrapped != nil {
 		return fmt.Sprintf("reddb: %s: %s: %v", e.Code, e.Message, e.Wrapped)
 	}
 	return fmt.Sprintf("reddb: %s: %s", e.Code, e.Message)
 }
-
 func (e *Error) Unwrap() error { return e.Wrapped }
-
 func NewError(code ErrorCode, msg string) *Error {
 	return &Error{Code: code, Message: msg}
 }
-
 func WrapError(code ErrorCode, msg string, err error) *Error {
 	return &Error{Code: code, Message: msg, Wrapped: err}
 }
-
 func IsCode(err error, code ErrorCode) bool {
 	var e *Error
 	if errors.As(err, &e) {

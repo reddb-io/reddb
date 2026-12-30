@@ -42,7 +42,6 @@ impl LogisticRegression {
             samples_seen: 0,
         }
     }
-
     fn ensure_shape(&mut self, num_features: usize, num_classes: usize) {
         if self.num_features == 0 {
             self.num_features = num_features;
@@ -54,7 +53,6 @@ impl LogisticRegression {
             self.num_classes = num_classes;
         }
     }
-
     fn sgd_step(&mut self, ex: &TrainingExample) {
         if ex.features.len() != self.num_features {
             return;
@@ -76,46 +74,21 @@ impl LogisticRegression {
             self.biases[c] -= lr * error;
         }
     }
-
     fn infer_shape(examples: &[TrainingExample]) -> Option<(usize, usize)> {
         let num_features = examples.first()?.features.len();
         let num_classes = examples.iter().map(|e| e.label as usize).max()? + 1;
         Some((num_features, num_classes))
     }
-
     pub fn to_json(&self) -> String {
-        let mut obj = Map::new();
-        obj.insert(
-            "lr".to_string(),
-            JsonValue::Number(self.config.learning_rate as f64),
-        );
-        obj.insert(
-            "l2".to_string(),
-            JsonValue::Number(self.config.l2_penalty as f64),
-        );
-        obj.insert(
-            "epochs".to_string(),
-            JsonValue::Number(self.config.epochs as f64),
-        );
-        obj.insert(
-            "shuffle_seed".to_string(),
-            JsonValue::Number(self.config.shuffle_seed as f64),
-        );
-        obj.insert(
-            "num_features".to_string(),
-            JsonValue::Number(self.num_features as f64),
-        );
-        obj.insert(
-            "num_classes".to_string(),
-            JsonValue::Number(self.num_classes as f64),
-        );
-        obj.insert(
-            "samples_seen".to_string(),
-            JsonValue::Number(self.samples_seen as f64),
-        );
-        obj.insert(
-            "weights".to_string(),
-            JsonValue::Array(
+        crate::json!({
+            "lr": self.config.learning_rate as f64,
+            "l2": self.config.l2_penalty as f64,
+            "epochs": self.config.epochs as f64,
+            "shuffle_seed": self.config.shuffle_seed as f64,
+            "num_features": self.num_features as f64,
+            "num_classes": self.num_classes as f64,
+            "samples_seen": self.samples_seen as f64,
+            "weights": JsonValue::Array(
                 self.weights
                     .iter()
                     .map(|row| {
@@ -123,19 +96,15 @@ impl LogisticRegression {
                     })
                     .collect(),
             ),
-        );
-        obj.insert(
-            "biases".to_string(),
-            JsonValue::Array(
+            "biases": JsonValue::Array(
                 self.biases
                     .iter()
                     .map(|f| JsonValue::Number(*f as f64))
                     .collect(),
             ),
-        );
-        JsonValue::Object(obj).to_string_compact()
+        })
+        .to_string_compact()
     }
-
     pub fn from_json(raw: &str) -> Option<Self> {
         let parsed = crate::json::parse_json(raw).ok()?;
         let value = JsonValue::from(parsed);
@@ -206,7 +175,6 @@ impl IncrementalClassifier for LogisticRegression {
         }
         self.samples_seen = examples.len() as u64;
     }
-
     fn partial_fit(&mut self, examples: &[TrainingExample]) {
         if examples.is_empty() {
             return;
@@ -221,7 +189,6 @@ impl IncrementalClassifier for LogisticRegression {
         }
         self.samples_seen = self.samples_seen.saturating_add(examples.len() as u64);
     }
-
     fn predict(&self, features: &[f32]) -> Option<u32> {
         let probs = self.predict_proba(features);
         if probs.is_empty() {
@@ -237,7 +204,6 @@ impl IncrementalClassifier for LogisticRegression {
         }
         Some(best as u32)
     }
-
     fn predict_proba(&self, features: &[f32]) -> Vec<f32> {
         if features.len() != self.num_features || self.num_classes == 0 {
             return Vec::new();
@@ -258,15 +224,12 @@ impl IncrementalClassifier for LogisticRegression {
         }
         out
     }
-
     fn num_classes(&self) -> usize {
         self.num_classes
     }
-
     fn num_features(&self) -> usize {
         self.num_features
     }
-
     fn samples_seen(&self) -> u64 {
         self.samples_seen
     }
@@ -293,7 +256,6 @@ fn deterministic_shuffle<T>(items: &mut [T], seed: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn linearly_separable(n: usize) -> Vec<TrainingExample> {
         let mut out = Vec::with_capacity(n * 2);
         for i in 0..n {
@@ -309,7 +271,6 @@ mod tests {
         }
         out
     }
-
     #[test]
     fn fit_learns_linearly_separable_classes() {
         let data = linearly_separable(50);
@@ -329,9 +290,8 @@ mod tests {
             })
             .sum();
         let acc = correct as f32 / data.len() as f32;
-        assert!(acc > 0.95, "accuracy too low: {acc}");
+        assert!(acc > 0.95);
     }
-
     #[test]
     fn partial_fit_moves_loss_in_the_right_direction() {
         let mut data = Vec::new();
@@ -372,13 +332,9 @@ mod tests {
             model.partial_fit(chunk);
         }
         let w_late = mean_abs_weight(&model);
-        assert!(
-            w_late > w_early,
-            "partial_fit should keep updating weights: early={w_early} late={w_late}"
-        );
+        assert!(w_late > w_early);
         assert_eq!(model.samples_seen(), data.len() as u64);
     }
-
     #[test]
     fn partial_fit_preserves_weights_across_calls() {
         let mut model = LogisticRegression::new(LogisticRegressionConfig {
@@ -397,10 +353,9 @@ mod tests {
                 }
             }
         }
-        assert!(!all_zero, "weights should be non-zero after partial_fit");
+        assert!(!all_zero);
         assert_ne!(model.weights, weights_after_first);
     }
-
     #[test]
     fn partial_fit_extends_class_count_on_the_fly() {
         let mut model = LogisticRegression::new(LogisticRegressionConfig::default());
@@ -419,7 +374,6 @@ mod tests {
             assert_eq!(row.len(), 2);
         }
     }
-
     #[test]
     fn samples_seen_tracks_lifetime_examples() {
         let mut model = LogisticRegression::new(LogisticRegressionConfig::default());
@@ -431,7 +385,6 @@ mod tests {
         model.fit(&batch);
         assert_eq!(model.samples_seen(), batch.len() as u64);
     }
-
     #[test]
     fn json_round_trips_preserves_predictions() {
         let data = linearly_separable(40);
@@ -445,7 +398,6 @@ mod tests {
             assert_eq!(m.predict(&ex.features), restored.predict(&ex.features));
         }
     }
-
     #[test]
     fn predict_proba_is_normalised() {
         let data = linearly_separable(30);
@@ -453,6 +405,6 @@ mod tests {
         m.fit(&data);
         let probs = m.predict_proba(&data[0].features);
         let sum: f32 = probs.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-4, "probs must sum to 1: {probs:?}");
+        assert!((sum - 1.0).abs() < 1e-4);
     }
 }

@@ -42,17 +42,14 @@ pub(crate) fn cross_modal_ref_matches_edge_label(
     let Some(edge_label) = edge_label else {
         return true;
     };
-
     let requested = cross_modal_normalize_token(edge_label);
     let actual = cross_modal_ref_type_label(ref_type);
-
     requested == actual || requested.replace('_', "") == actual.replace('_', "")
 }
 
 pub(crate) fn cross_modal_ref_type_label(ref_type: RefType) -> String {
     let raw = format!("{ref_type:?}");
     let mut snake = String::with_capacity(raw.len() + 4);
-
     for (index, ch) in raw.chars().enumerate() {
         if ch.is_ascii_uppercase() {
             if index > 0 {
@@ -63,7 +60,6 @@ pub(crate) fn cross_modal_ref_type_label(ref_type: RefType) -> String {
             snake.push(ch);
         }
     }
-
     snake
 }
 
@@ -72,7 +68,6 @@ pub(crate) fn cross_modal_token_matches_entity_id(token: &str, entity_id: Entity
     if trimmed.is_empty() {
         return false;
     }
-
     trimmed == entity_id.to_string()
         || trimmed == entity_id.raw().to_string()
         || trimmed
@@ -86,7 +81,6 @@ pub(crate) fn cross_modal_parse_entity_id_token(token: &str) -> Option<EntityId>
     if trimmed.is_empty() {
         return None;
     }
-
     trimmed
         .parse::<u64>()
         .ok()
@@ -201,7 +195,6 @@ pub(crate) fn cross_modal_value_tokens(value: &reddb_types::Value) -> Vec<String
                     tokens.push(token);
                 }
             }
-
             fn collect(
                 value: &crate::serde_json::Value,
                 depth: usize,
@@ -212,7 +205,6 @@ pub(crate) fn cross_modal_value_tokens(value: &reddb_types::Value) -> Vec<String
                 if depth > 6 || *budget == 0 {
                     return;
                 }
-
                 match value {
                     crate::serde_json::Value::String(value) => {
                         let trimmed = value.trim();
@@ -271,7 +263,6 @@ pub(crate) fn cross_modal_value_tokens(value: &reddb_types::Value) -> Vec<String
                     _ => {}
                 }
             }
-
             let mut tokens = Vec::new();
             if let Ok(value) = crate::serde_json::from_slice::<crate::serde_json::Value>(bytes) {
                 let mut seen = HashSet::new();
@@ -300,14 +291,12 @@ pub(crate) fn cross_modal_extend_reference_tokens(
 pub(crate) fn cross_modal_entity_reference_tokens(entity: &UnifiedEntity) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut tokens = Vec::new();
-
     for token in [entity.id.raw().to_string(), entity.id.to_string()] {
         let normalized = cross_modal_normalize_token(&token);
         if seen.insert(normalized) {
             tokens.push(token);
         }
     }
-
     if let EntityKind::TableRow { row_id, .. } = &entity.kind {
         for token in [row_id.to_string(), format!("e{row_id}")] {
             let normalized = cross_modal_normalize_token(&token);
@@ -316,7 +305,6 @@ pub(crate) fn cross_modal_entity_reference_tokens(entity: &UnifiedEntity) -> Vec
             }
         }
     }
-
     if let EntityKind::GraphNode(ref node) = &entity.kind {
         let label = node.label.trim();
         let normalized = cross_modal_normalize_token(label);
@@ -324,7 +312,6 @@ pub(crate) fn cross_modal_entity_reference_tokens(entity: &UnifiedEntity) -> Vec
             tokens.push(label.to_string());
         }
     }
-
     match &entity.data {
         EntityData::Row(row) => {
             if let Some(named) = row.named.as_ref() {
@@ -391,7 +378,6 @@ pub(crate) fn cross_modal_entity_reference_tokens(entity: &UnifiedEntity) -> Vec
                     tokens.push(collection.to_string());
                 }
             }
-
             if let Some(content) = data.content.as_ref() {
                 let content = content.trim();
                 let normalized = cross_modal_normalize_token(content);
@@ -402,7 +388,6 @@ pub(crate) fn cross_modal_entity_reference_tokens(entity: &UnifiedEntity) -> Vec
         }
         EntityData::TimeSeries(_) | EntityData::QueueMessage(_) => {}
     }
-
     tokens
 }
 
@@ -413,7 +398,6 @@ pub(crate) fn cross_modal_value_matches_entity(
     if cross_modal_value_matches_entity_id(value, entity.id) {
         return true;
     }
-
     cross_modal_entity_reference_tokens(entity)
         .into_iter()
         .any(|token| cross_modal_value_matches_token(value, &token))
@@ -423,7 +407,6 @@ pub(crate) fn cross_modal_graph_node_matches_ref(entity: &UnifiedEntity, node_re
     if !matches!(entity.kind, EntityKind::GraphNode(_)) {
         return false;
     }
-
     let normalized_ref = cross_modal_normalize_token(node_ref);
     if cross_modal_entity_reference_tokens(entity)
         .into_iter()
@@ -431,7 +414,6 @@ pub(crate) fn cross_modal_graph_node_matches_ref(entity: &UnifiedEntity, node_re
     {
         return true;
     }
-
     match &entity.data {
         EntityData::Node(node) => node
             .properties
@@ -451,7 +433,6 @@ pub(crate) fn cross_modal_lookup_graph_nodes_by_ref(
 ) -> Vec<UnifiedEntity> {
     let mut seen = HashSet::new();
     let mut nodes = Vec::new();
-
     if let Some(entity_id) = cross_modal_parse_entity_id_token(node_ref) {
         if let Some((_, entity)) = store.get_any(entity_id) {
             if cross_modal_graph_node_matches_ref(&entity, node_ref) && seen.insert(entity.id) {
@@ -459,12 +440,10 @@ pub(crate) fn cross_modal_lookup_graph_nodes_by_ref(
             }
         }
     }
-
     for collection in store.list_collections() {
         let Some(manager) = store.get_collection(&collection) else {
             continue;
         };
-
         for entity in
             manager.query_all(|candidate| matches!(&candidate.kind, EntityKind::GraphNode(_)))
         {
@@ -473,7 +452,6 @@ pub(crate) fn cross_modal_lookup_graph_nodes_by_ref(
             }
         }
     }
-
     nodes
 }
 
@@ -488,25 +466,21 @@ pub(crate) fn cross_modal_graph_neighbors(
     };
     let mut seen = HashSet::new();
     let mut neighbors = Vec::new();
-
     for collection in store.list_collections() {
         let Some(manager) = store.get_collection(&collection) else {
             continue;
         };
-
         for entity in
             manager.query_all(|candidate| matches!(&candidate.kind, EntityKind::GraphEdge(_)))
         {
             let EntityKind::GraphEdge(ref edge) = &entity.kind else {
                 continue;
             };
-
             if edge_label.is_some_and(|requested| {
                 cross_modal_normalize_token(requested) != cross_modal_normalize_token(&edge.label)
             }) {
                 continue;
             }
-
             let neighbor_ref = match direction {
                 TraversalDirection::Out
                     if cross_modal_graph_node_matches_ref(&current_node, &edge.from_node) =>
@@ -530,11 +504,9 @@ pub(crate) fn cross_modal_graph_neighbors(
                 }
                 _ => None,
             };
-
             let Some(neighbor_ref) = neighbor_ref else {
                 continue;
             };
-
             for neighbor in cross_modal_lookup_graph_nodes_by_ref(store, neighbor_ref) {
                 if seen.insert(neighbor.id) {
                     neighbors.push(neighbor);
@@ -542,7 +514,6 @@ pub(crate) fn cross_modal_graph_neighbors(
             }
         }
     }
-
     neighbors
 }
 
@@ -558,12 +529,10 @@ pub(crate) fn cross_modal_entity_vectors(entity: &UnifiedEntity) -> Vec<Vec<f32>
             }
         })
         .collect::<Vec<_>>();
-
     if let EntityData::Vector(data) = &entity.data {
         if !data.dense.is_empty() {
             vectors.push(data.dense.clone());
         }
     }
-
     vectors
 }

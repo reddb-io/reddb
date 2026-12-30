@@ -21,7 +21,7 @@ enum Output {
 }
 
 fn error(reason: &str) -> RedDBError {
-    RedDBError::Query(format!("time_bucket_gapfill {reason}"))
+    crate::err!(Query, "time_bucket_gapfill {reason}")
 }
 
 pub(super) fn requested(query: &TableQuery) -> bool {
@@ -79,9 +79,7 @@ impl Window {
         let filter = effective_table_filter(query).ok_or_else(bounds)?;
         let start = bound(&filter, qualifier, CompareOp::Ge).ok_or_else(bounds)?;
         let end = bound(&filter, qualifier, CompareOp::Lt).ok_or_else(bounds)?;
-        if start >= end {
-            return Err(bounds());
-        }
+        crate::bail_if!(start >= end, bounds());
         let first = bucket_start_ns(width, start);
         let count = usize::try_from((end - 1 - first) / width + 1).unwrap_or(usize::MAX);
         materialization_limit::check("time_bucket_gapfill", count, limit)?;
@@ -155,22 +153,22 @@ struct Plan {
 
 impl Plan {
     fn lower(db: &RedDB, query: &mut TableQuery) -> RedDBResult<Self> {
-        if !matches!(query.source, None | Some(TableSource::Name(_)))
-            || !db
-                .collection_contract(&query.table)
-                .is_some_and(|c| c.declared_model == crate::catalog::CollectionModel::TIME_SERIES)
-            || query.distinct
-            || !query.distinct_on.is_empty()
-            || !query.grouping_sets.is_empty()
-            || query.having.is_some()
-            || query.having_expr.is_some()
-            || query.has_expansion()
-            || query.sessionize.is_some()
-            || query.limit_param.is_some()
-            || query.offset_param.is_some()
-        {
-            return Err(error("requires a simple grouped query on one time series"));
-        }
+        crate::bail_if!(
+            !matches!(query.source, None | Some(TableSource::Name(_)))
+                || !db.collection_contract(&query.table).is_some_and(
+                    |c| c.declared_model == crate::catalog::CollectionModel::TIME_SERIES
+                )
+                || query.distinct
+                || !query.distinct_on.is_empty()
+                || !query.grouping_sets.is_empty()
+                || query.having.is_some()
+                || query.having_expr.is_some()
+                || query.has_expansion()
+                || query.sessionize.is_some()
+                || query.limit_param.is_some()
+                || query.offset_param.is_some(),
+            error("requires a simple grouped query on one time series")
+        );
         let mut columns = Vec::<String>::new();
         let mut outputs = Vec::new();
         let mut bucket = None;
@@ -182,16 +180,17 @@ impl Plan {
             else {
                 return Err(error("requires explicit output aliases"));
             };
-            if label.is_empty()
-                || label.contains(':')
-                || columns.iter().any(|c| c.eq_ignore_ascii_case(label))
-            {
-                return Err(error("requires distinct output aliases"));
-            }
+            crate::bail_if!(
+                label.is_empty()
+                    || label.contains(':')
+                    || columns.iter().any(|c| c.eq_ignore_ascii_case(label)),
+                error("requires distinct output aliases")
+            );
             let output = if let Some(width) = lower_bucket(expr)? {
-                if bucket.replace((columns.len(), width)).is_some() {
-                    return Err(error("requires a single bucket"));
-                }
+                crate::bail_if!(
+                    bucket.replace((columns.len(), width)).is_some(),
+                    error("requires a single bucket")
+                );
                 Output::Bucket
             } else if matches!(expr, Expr::Column { field: FieldRef::TableColumn {table, column}, .. }
                 if (table.is_empty() && column.as_str() == "metric") || (table.as_str() == "tags" && column.as_str() != "*"))
@@ -213,25 +212,23 @@ impl Plan {
             .iter()
             .enumerate()
             .filter(|(_, role)| matches!(role, Output::Bucket | Output::Series));
-        if groups.clone().count() != bindings.len()
-            || !groups.all(|(i, _)| {
-                bindings
-                    .iter()
-                    .filter(|b| b.output_label == columns[i])
-                    .count()
-                    == 1
-                    && !bindings.iter().any(|b| {
-                        b.output_label != columns[i]
-                            && b.key
-                                .as_ref()
-                                .is_some_and(|k| k.eq_ignore_ascii_case(&columns[i]))
-                    })
-            })
-        {
-            return Err(error(
-                "must group by the selected bucket and all selected series keys only",
-            ));
-        }
+        crate::bail_if!(
+            groups.clone().count() != bindings.len()
+                || !groups.all(|(i, _)| {
+                    bindings
+                        .iter()
+                        .filter(|b| b.output_label == columns[i])
+                        .count()
+                        == 1
+                        && !bindings.iter().any(|b| {
+                            b.output_label != columns[i]
+                                && b.key
+                                    .as_ref()
+                                    .is_some_and(|k| k.eq_ignore_ascii_case(&columns[i]))
+                        })
+                }),
+            error("must group by the selected bucket and all selected series keys only",)
+        );
         query.group_by = bindings
             .into_iter()
             .map(|binding| binding.output_label)
@@ -292,18 +289,19 @@ impl Plan {
                     .get(column)
                     .ok_or_else(|| error("missing aggregate output"))?;
                 if *output == Output::Series {
-                    if !matches!(
-                        value,
-                        Value::Null
-                            | Value::Text(_)
-                            | Value::Boolean(_)
-                            | Value::Integer(_)
-                            | Value::BigInt(_)
-                            | Value::UnsignedInteger(_)
-                            | Value::Float(_)
-                    ) {
-                        return Err(error("requires scalar series keys"));
-                    }
+                    crate::bail_if!(
+                        !matches!(
+                            value,
+                            Value::Null
+                                | Value::Text(_)
+                                | Value::Boolean(_)
+                                | Value::Integer(_)
+                                | Value::BigInt(_)
+                                | Value::UnsignedInteger(_)
+                                | Value::Float(_)
+                        ),
+                        error("requires scalar series keys")
+                    );
                     series.push(value.clone());
                 } else if *output != Output::Bucket
                     && !matches!(value, Value::Null)
@@ -316,25 +314,25 @@ impl Plan {
             let Value::UnsignedInteger(time) = values[self.bucket] else {
                 return Err(error("requires a visible numeric timestamp"));
             };
-            if time < self.window.first
-                || time % self.window.width != 0
-                || (time - self.window.first) / self.window.width >= self.window.count as u64
-            {
-                return Err(error("received a bucket outside its window"));
-            }
+            crate::bail_if!(
+                time < self.window.first
+                    || time % self.window.width != 0
+                    || (time - self.window.first) / self.window.width >= self.window.count as u64,
+                error("received a bucket outside its window")
+            );
             let samples = partitions
                 .entry(build_aggregate_group_key(&series))
                 .or_default();
-            if samples.insert(time, values).is_some() {
-                return Err(error("received duplicate buckets in a series"));
-            }
+            crate::bail_if!(
+                samples.insert(time, values).is_some(),
+                error("received duplicate buckets in a series")
+            );
             materialization_limit::check(
                 "time_bucket_gapfill",
                 self.window.count.saturating_mul(partitions.len()),
                 self.limit,
             )?;
         }
-
         result.columns = self.columns;
         result.pre_serialized_json = None;
         let schema: Arc<Vec<Arc<str>>> = Arc::new(

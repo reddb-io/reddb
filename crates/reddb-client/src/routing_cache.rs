@@ -91,16 +91,13 @@ impl ClusterRangeRoute {
     pub fn is_ordered(&self) -> bool {
         self.shard_key_mode.eq_ignore_ascii_case("ordered")
     }
-
     pub fn contains_slot(&self, slot: u16) -> bool {
         slot >= self.slot_start && slot < self.slot_end
     }
-
     pub fn contains_ordered_key(&self, key: &[u8]) -> bool {
         self.lower_bound.as_deref().is_none_or(|lo| key >= lo)
             && self.upper_bound.as_deref().is_none_or(|hi| key < hi)
     }
-
     pub fn contains_key(&self, key: &[u8]) -> bool {
         if self.is_ordered() {
             self.contains_ordered_key(key)
@@ -108,7 +105,6 @@ impl ClusterRangeRoute {
             self.contains_slot(hash_shard_key_to_slot(key))
         }
     }
-
     pub fn from_topology_json(
         raw: &serde_json::Value,
         owner_addr: String,
@@ -192,7 +188,6 @@ impl ClusterRangeRoute {
                 .to_string(),
         })
     }
-
     pub fn to_topology_json(&self) -> serde_json::Value {
         let mut map = serde_json::Map::new();
         map.insert(
@@ -278,7 +273,6 @@ impl RoutingCache {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn apply_moved(&mut self, moved: &MovedRedirect) -> bool {
         let key = RangeKey {
             collection: moved.collection.clone(),
@@ -290,7 +284,6 @@ impl RoutingCache {
             ownership_epoch: moved.ownership_epoch,
             catalog_version: moved.catalog_version,
         };
-
         let updated = match self.ranges.get(&key) {
             Some(existing)
                 if existing.catalog_version > incoming.catalog_version
@@ -303,7 +296,6 @@ impl RoutingCache {
                 true
             }
         };
-
         if updated {
             if let Some(routes) = self.slot_ranges.get_mut(&moved.collection) {
                 for route in routes.iter_mut() {
@@ -320,7 +312,6 @@ impl RoutingCache {
         }
         updated
     }
-
     pub fn apply_topology_ranges(&mut self, incoming: Vec<ClusterRangeRoute>) {
         let mut by_coll: BTreeMap<String, Vec<ClusterRangeRoute>> = BTreeMap::new();
         for route in incoming {
@@ -358,7 +349,6 @@ impl RoutingCache {
             self.slot_ranges.insert(coll, routes);
         }
     }
-
     pub fn route_key(&self, collection: &str, shard_key: &[u8]) -> Option<&ClusterRangeRoute> {
         let routes = self.slot_ranges.get(collection)?;
         if routes.first()?.is_ordered() {
@@ -373,7 +363,6 @@ impl RoutingCache {
             self.route_slot(collection, slot)
         }
     }
-
     pub fn route_slot(&self, collection: &str, slot: u16) -> Option<&ClusterRangeRoute> {
         let routes = self.slot_ranges.get(collection)?;
         if routes.first()?.is_ordered() {
@@ -383,14 +372,12 @@ impl RoutingCache {
         let candidate = routes.get(idx.checked_sub(1)?)?;
         candidate.contains_slot(slot).then_some(candidate)
     }
-
     pub fn ranges_for_collection(&self, collection: &str) -> &[ClusterRangeRoute] {
         self.slot_ranges
             .get(collection)
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
-
     pub fn owner_for(
         &self,
         collection: &str,
@@ -403,7 +390,6 @@ impl RoutingCache {
             slot,
         })
     }
-
     pub fn retry_owner_after_moved(&mut self, moved: &MovedRedirect) -> &str {
         self.apply_moved(moved);
         &self
@@ -416,7 +402,6 @@ impl RoutingCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn moved(owner_addr: &str, epoch: u64, version: u64) -> MovedRedirect {
         MovedRedirect {
             slot: Some(12),
@@ -428,14 +413,11 @@ mod tests {
             reason: "transaction".to_string(),
         }
     }
-
     #[test]
     fn moved_redirect_updates_cache_and_retry_targets_current_owner() {
         let mut cache = RoutingCache::new();
         cache.apply_moved(&moved("node-a:5050", 1, 1));
-
         let retry_owner = cache.retry_owner_after_moved(&moved("node-b:5050", 2, 2));
-
         assert_eq!(retry_owner, "node-b:5050");
         assert_eq!(
             cache.owner_for("orders", 3, Some(12)),
@@ -446,20 +428,16 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn stale_moved_payload_does_not_replace_newer_route() {
         let mut cache = RoutingCache::new();
         assert!(cache.apply_moved(&moved("node-b:5050", 3, 3)));
-
         assert!(!cache.apply_moved(&moved("node-a:5050", 2, 2)));
-
         assert_eq!(
             cache.owner_for("orders", 3, Some(12)).unwrap().owner_addr,
             "node-b:5050"
         );
     }
-
     #[test]
     fn topology_ranges_route_shard_keys_directly_to_owning_node() {
         let mut cache = RoutingCache::new();
@@ -497,9 +475,8 @@ mod tests {
                 shard_column: "id".into(),
             },
         ]);
-
         let slot = hash_shard_key_to_slot(b"order-42");
-        let route = cache.route_key("orders", b"order-42").expect("routed");
+        let route = cache.route_key("orders", b"order-42").expect("");
         assert!(route.contains_slot(slot));
         assert_eq!(
             route.owner_addr,
@@ -517,7 +494,6 @@ mod tests {
             "http://127.0.0.1:8003"
         );
     }
-
     #[test]
     fn binary_search_routing_handles_boundaries_gaps_and_512_ranges() {
         let mut cache = RoutingCache::new();
@@ -555,19 +531,18 @@ mod tests {
                 .range_id,
             512
         );
-
         let all_routes = cache.ranges_for_collection("orders");
         for slot in 0..PRODUCTION_HASH_SLOT_COUNT {
             let binary = cache.route_slot("orders", slot);
             let linear = all_routes.iter().find(|r| r.contains_slot(slot));
-            assert_eq!(binary, linear, "mismatch at slot {slot}");
+            assert_eq!(binary, linear);
         }
         for i in 0..1_024u32 {
             let key = format!("customer:{i}");
             let slot = hash_shard_key_to_slot(key.as_bytes());
             let binary = cache.route_key("orders", key.as_bytes());
             let linear = all_routes.iter().find(|r| r.contains_slot(slot));
-            assert_eq!(binary, linear, "mismatch for key {key}");
+            assert_eq!(binary, linear);
         }
         cache.apply_topology_ranges(vec![
             ClusterRangeRoute {
@@ -604,17 +579,13 @@ mod tests {
             },
         ]);
         for missing_slot in [0u16, 99, 200, 350, 499, 600, PRODUCTION_HASH_SLOT_COUNT - 1] {
-            assert!(
-                cache.route_slot("gapped", missing_slot).is_none(),
-                "expected gap at slot {missing_slot}"
-            );
+            assert!(cache.route_slot("gapped", missing_slot).is_none());
         }
         assert_eq!(cache.route_slot("gapped", 100).unwrap().range_id, 10);
         assert_eq!(cache.route_slot("gapped", 199).unwrap().range_id, 10);
         assert_eq!(cache.route_slot("gapped", 500).unwrap().range_id, 20);
         assert_eq!(cache.route_slot("gapped", 599).unwrap().range_id, 20);
     }
-
     fn ordered_route(
         collection: &str,
         range_id: u64,
@@ -640,11 +611,9 @@ mod tests {
             shard_column: "k".to_string(),
         }
     }
-
     fn encode_ordered_ts(ts_ns: i64) -> [u8; 8] {
         (u64::from_be_bytes(ts_ns.to_be_bytes()) ^ (1u64 << 63)).to_be_bytes()
     }
-
     fn encode_composite_prefix(group: &str, ts_ns: i64, slot: u16) -> Vec<u8> {
         let mut out = Vec::new();
         for &b in group.as_bytes() {
@@ -659,7 +628,6 @@ mod tests {
         out.extend_from_slice(&slot.to_be_bytes());
         out
     }
-
     #[test]
     fn ordered_range_routing_handles_open_bounds_empty_key_gaps_and_moved() {
         let mut cache = RoutingCache::new();
@@ -690,13 +658,12 @@ mod tests {
             ),
         ]);
         assert!(cache.route_slot("events", 0).is_none());
-        let r_empty = cache.route_key("events", b"").expect("empty key routes");
+        let r_empty = cache.route_key("events", b"").expect("");
         assert_eq!(r_empty.range_id, 2);
         assert_eq!(r_empty.logical_partition_id.as_deref(), Some("p-mid"));
-
         assert_eq!(cache.route_key("events", b"\x00").unwrap().range_id, 2);
         assert_eq!(cache.route_key("events", b"l\xff").unwrap().range_id, 2);
-        let r_m = cache.route_key("events", b"m").expect("boundary routes");
+        let r_m = cache.route_key("events", b"m").expect("");
         assert_eq!(r_m.range_id, 3);
         assert_eq!(r_m.logical_partition_id.as_deref(), Some("p-high"));
         assert_eq!(cache.route_key("events", b"\xff\xff").unwrap().range_id, 3);
@@ -730,10 +697,7 @@ mod tests {
             ),
         ]);
         for gap_key in [b"".as_slice(), b"a", b"d", b"e", b"h", b"z"] {
-            assert!(
-                cache.route_key("ordered_gaps", gap_key).is_none(),
-                "expected gap for {gap_key:?}"
-            );
+            assert!(cache.route_key("ordered_gaps", gap_key).is_none());
         }
         assert_eq!(cache.route_key("ordered_gaps", b"b").unwrap().range_id, 21);
         assert_eq!(
@@ -760,7 +724,6 @@ mod tests {
             "http://127.0.0.1:8999"
         );
     }
-
     #[test]
     fn ordered_range_binary_search_handles_negative_timestamps_and_composite_prefixes() {
         const HOUR_NS: i64 = 3_600_000_000_000;
@@ -781,7 +744,7 @@ mod tests {
         for (idx, window) in boundaries.windows(2).enumerate() {
             routes.push(ordered_route(
                 "metrics",
-                u64::try_from(idx + 1).expect("range id"),
+                u64::try_from(idx + 1).expect(""),
                 Some(window[0].clone()),
                 Some(window[1].clone()),
                 Some(&format!("part-{idx}")),
@@ -790,7 +753,7 @@ mod tests {
         }
         routes.push(ordered_route(
             "metrics",
-            u64::try_from(boundaries.len()).expect("tail range id"),
+            u64::try_from(boundaries.len()).expect(""),
             boundaries.last().cloned(),
             None,
             Some("part-tail"),
@@ -806,7 +769,6 @@ mod tests {
         ));
         routes.reverse();
         cache.apply_topology_ranges(routes);
-
         let all_routes = cache.ranges_for_collection("metrics");
         let probes = [
             encode_composite_prefix("ap", i64::MIN, 0),
@@ -823,11 +785,10 @@ mod tests {
         for probe in &probes {
             let binary = cache.route_key("metrics", probe);
             let linear = all_routes.iter().find(|r| r.contains_ordered_key(probe));
-            assert!(binary.is_some(), "probe {probe:?} must route");
-            assert_eq!(binary, linear, "binary search diverged for {probe:?}");
+            assert!(binary.is_some());
+            assert_eq!(binary, linear);
         }
     }
-
     #[test]
     fn topology_json_round_trip_preserves_legacy_defaults_and_rejects_malformed_hex() {
         let legacy = serde_json::json!({
@@ -845,7 +806,7 @@ mod tests {
             "http://127.0.0.1:8001".to_string(),
             vec!["http://127.0.0.1:8002".to_string()],
         )
-        .expect("legacy json parses");
+        .expect("");
         assert_eq!(parsed_legacy.shard_key_mode, "hash");
         assert!(!parsed_legacy.is_ordered());
         assert_eq!(parsed_legacy.lower_bound, None);
@@ -870,7 +831,7 @@ mod tests {
             "http://127.0.0.1:8002".to_string(),
             Vec::new(),
         )
-        .expect("ordered json parses");
+        .expect("");
         assert!(parsed_ordered.is_ordered());
         assert_eq!(parsed_ordered.lower_bound, Some(Vec::new()));
         assert_eq!(parsed_ordered.upper_bound, Some(vec![0x00, 0xff, 0xab]));
@@ -878,7 +839,6 @@ mod tests {
             parsed_ordered.logical_partition_id.as_deref(),
             Some("eu:h0")
         );
-
         let round_trip_json = parsed_ordered.to_topology_json();
         assert_eq!(round_trip_json["lower_bound_hex"], "");
         assert_eq!(round_trip_json["upper_bound_hex"], "00ffab");
@@ -888,7 +848,7 @@ mod tests {
             parsed_ordered.owner_addr.clone(),
             parsed_ordered.hot_mirror_replica_addrs.clone(),
         )
-        .expect("round trip re-parses");
+        .expect("");
         assert_eq!(reparsed, parsed_ordered);
         let open_null = serde_json::json!({
             "collection": "events",
@@ -904,7 +864,7 @@ mod tests {
             "http://127.0.0.1:8003".to_string(),
             Vec::new(),
         )
-        .expect("null bounds parse as open");
+        .expect("");
         assert_eq!(parsed_open.lower_bound, None);
         assert_eq!(parsed_open.upper_bound, None);
         assert_eq!(parsed_open.logical_partition_id, None);
@@ -927,15 +887,12 @@ mod tests {
             serde_json::json!({"collection": "e", "shard_key_mode": 42}),
             serde_json::json!({"collection": "e", "logical_partition_id": true}),
         ] {
-            assert!(
-                ClusterRangeRoute::from_topology_json(
-                    &bad,
-                    "http://127.0.0.1:8001".to_string(),
-                    Vec::new()
-                )
-                .is_err(),
-                "expected malformed topology range to fail closed: {bad}"
-            );
+            assert!(ClusterRangeRoute::from_topology_json(
+                &bad,
+                "http://127.0.0.1:8001".to_string(),
+                Vec::new()
+            )
+            .is_err());
         }
     }
 }

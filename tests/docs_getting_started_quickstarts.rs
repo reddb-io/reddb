@@ -71,22 +71,15 @@ fn is_skipped(fence: &str) -> bool {
 
 fn run_quickstart(file: &str) {
     let path = getting_started_dir().join(file);
-    let markdown = fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("missing quickstart {}: {err}", path.display()));
-
+    let markdown =
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("{} {err}", path.display()));
     let fences = sql_fences(&markdown);
-    assert!(
-        !fences.is_empty(),
-        "{file}: no ```sql fences found — a quickstart must be executable"
-    );
+    assert!(!fences.is_empty());
     let needs_connection = markdown.contains("CHECKPOINT") || markdown.contains("AS OF");
     if needs_connection {
         set_current_connection_id(1);
     }
-
-    let rt = RedDBRuntime::in_memory()
-        .unwrap_or_else(|err| panic!("{file}: could not open in-memory RedDB: {err}"));
-
+    let rt = RedDBRuntime::in_memory().unwrap_or_else(|err| panic!("{file} {err}"));
     let mut executed = 0usize;
     let mut produced_row = false;
     for fence in &fences {
@@ -94,30 +87,20 @@ fn run_quickstart(file: &str) {
             continue;
         }
         for stmt in statements(fence) {
-            let result = rt.execute_query(&stmt).unwrap_or_else(|err| {
-                panic!("{file}: quickstart statement failed:\n  {stmt}\n-> {err:?}")
-            });
+            let result = rt
+                .execute_query(&stmt)
+                .unwrap_or_else(|err| panic!("{file} {stmt} {err:?}"));
             executed += 1;
             if !result.result.records.is_empty() {
                 produced_row = true;
             }
         }
     }
-
     if needs_connection {
         clear_current_connection_id();
     }
-
-    assert!(
-        executed >= 3,
-        "{file}: only {executed} runnable statements — a quickstart should create, \
-         write, and read"
-    );
-    assert!(
-        produced_row,
-        "{file}: no statement returned a row — the quickstart never reaches its \
-         'first meaningful result'"
-    );
+    assert!(executed >= 3);
+    assert!(produced_row);
 }
 
 #[test]
@@ -132,13 +115,9 @@ fn every_quickstart_is_reachable_from_the_sidebar() {
     let sidebar = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("docs/legacy")
         .join("_sidebar.md");
-    let contents = fs::read_to_string(&sidebar).expect("read docs/legacy/_sidebar.md");
+    let contents = fs::read_to_string(&sidebar).expect("");
     for file in QUICKSTARTS {
         let link = format!("/getting-started/{file}");
-        assert!(
-            contents.contains(&link),
-            "docs/legacy/_sidebar.md is missing a link to {link} — the quickstart is not \
-             reachable in <=2 clicks"
-        );
+        assert!(contents.contains(&link));
     }
 }

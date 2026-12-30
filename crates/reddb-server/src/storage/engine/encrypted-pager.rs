@@ -72,35 +72,27 @@ impl EncryptedPager {
             path: path_buf,
         })
     }
-
     pub fn is_encrypted(&self) -> bool {
         self.is_encrypted
     }
-
     pub fn read_page(&self, page_id: u32) -> Result<Page, EncryptedPagerError> {
         Ok(self.inner.read_page_decrypted(page_id)?)
     }
-
     pub fn write_page(&self, page_id: u32, page: Page) -> Result<(), EncryptedPagerError> {
         Ok(self.inner.write_page_encrypted(page_id, page)?)
     }
-
     pub fn allocate_page(&self, page_type: PageType) -> Result<Page, EncryptedPagerError> {
         Ok(self.inner.allocate_page(page_type)?)
     }
-
     pub fn free_page(&self, page_id: u32) -> Result<(), EncryptedPagerError> {
         Ok(self.inner.free_page(page_id)?)
     }
-
     pub fn sync(&self) -> Result<(), EncryptedPagerError> {
         Ok(self.inner.sync()?)
     }
-
     pub fn page_count(&self) -> u32 {
         self.inner.page_count().unwrap_or(0)
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }

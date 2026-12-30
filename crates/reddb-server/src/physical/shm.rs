@@ -46,24 +46,20 @@ impl ShmHandle {
     pub fn generation(&self) -> u64 {
         self.header.generation
     }
-
     pub fn attach_reader(&mut self) -> io::Result<u64> {
         self.header.reader_count = self.header.reader_count.saturating_add(1);
         self.rewrite_header()?;
         Ok(self.header.reader_count)
     }
-
     pub fn detach_reader(&mut self) -> io::Result<u64> {
         self.header.reader_count = self.header.reader_count.saturating_sub(1);
         self.rewrite_header()?;
         Ok(self.header.reader_count)
     }
-
     pub fn heartbeat(&mut self) -> io::Result<()> {
         self.header.last_heartbeat_ms = unix_ms_now();
         self.rewrite_header()
     }
-
     fn rewrite_header(&mut self) -> io::Result<()> {
         reddb_file::write_shm_header_to_file(&mut self.file, &self.header)
     }
@@ -76,17 +72,14 @@ pub fn provision_shm(data_path: &Path) -> io::Result<ShmHandle> {
             std::fs::create_dir_all(parent)?;
         }
     }
-
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .open(&path)?;
-
     let metadata = file.metadata()?;
     let fresh = metadata.len() == 0;
-
     if fresh {
         let header = ShmHeader::new(current_pid(), 1, 0, unix_ms_now());
         reddb_file::initialize_shm_file(&mut file, &header)?;
@@ -97,9 +90,7 @@ pub fn provision_shm(data_path: &Path) -> io::Result<ShmHandle> {
             file,
         });
     }
-
     let existing = reddb_file::read_shm_header_from_file(&mut file).ok();
-
     let (header, state) = match existing {
         Some(prev) if pid_alive(prev.owner_pid) && prev.owner_pid != current_pid() => {
             let next = ShmHeader::new(
@@ -134,9 +125,7 @@ pub fn provision_shm(data_path: &Path) -> io::Result<ShmHandle> {
             (next, ShmProvisionState::HealedCorruptHeader)
         }
     };
-
     reddb_file::write_shm_header_to_file(&mut file, &header)?;
-
     Ok(ShmHandle {
         path,
         header,
@@ -186,7 +175,6 @@ fn pid_alive(pid: u32) -> bool {
         Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
         System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
     };
-
     if pid == 0 {
         return false;
     }

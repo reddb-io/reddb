@@ -18,17 +18,14 @@ import statistics
 import sys
 import threading
 import time
-
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location(
     'qualification', Path(__file__).with_name('qualify-local-memory.py'))
 qualification = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(qualification)
-
 def percentile(values, fraction):
     ordered = sorted(values)
     return ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]
-
 def counters(engine):
     cpu = {key: int(value) for key, value in
            (line.split() for line in (engine.cgroup / 'cpu.stat').read_text().splitlines())}
@@ -41,7 +38,6 @@ def counters(engine):
             key, value = field.split('=')
             io[key] = io.get(key, 0) + int(value)
     return {'cpu': cpu, 'io': io}
-
 def run_case(args, enabled, ordinal):
     case_args = argparse.Namespace(**vars(args))
     case_args.output = args.output / f'{ordinal}-{"on" if enabled else "off"}'
@@ -61,7 +57,6 @@ def run_case(args, enabled, ordinal):
         engine.log('seeded', **qualification.storage(engine.data))
         barrier = threading.Barrier(args.workers)
         observations = []
-
         def worker(identity):
             barrier.wait(timeout=30)
             start = time.monotonic()
@@ -82,7 +77,6 @@ def run_case(args, enabled, ordinal):
                     engine.log('progress', worker=identity, step=step,
                                **qualification.storage(engine.data))
             return samples
-
         before_counters = counters(engine)
         started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -126,7 +120,6 @@ def run_case(args, enabled, ordinal):
     (engine.directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
     print(json.dumps(result), flush=True)
     return result
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
@@ -165,6 +158,5 @@ def main():
     (args.output / 'summary.json').write_text(json.dumps(report, indent=2) + '\n')
     print(json.dumps(report['comparison']), flush=True)
     return 0
-
 if __name__ == '__main__':
     raise SystemExit(main())

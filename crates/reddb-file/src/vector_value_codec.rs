@@ -41,7 +41,6 @@ pub fn encode(input: &[u8]) -> (ValueFlag, Vec<u8>) {
     if input.is_empty() {
         return (ValueFlag::Raw, Vec::new());
     }
-
     let compressed = lz4_flex::compress(input);
     if compressed.len() + 4 < input.len() {
         let mut out = Vec::with_capacity(compressed.len() + 4);
@@ -106,7 +105,6 @@ pub fn decode_lz4_into<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn reused_output_respects_each_block_length_and_errors() {
         let mut scratch = [0; 4096];
@@ -125,24 +123,17 @@ mod tests {
         );
         assert!(decode_lz4_into(&[2, 0, 0, 0, 0xff], &mut scratch).is_err());
     }
-
     #[test]
     fn round_trip_compressible_text() {
         let input = "the quick brown fox jumps over the lazy dog "
             .repeat(64)
             .into_bytes();
         let (flag, bytes) = encode(&input);
-        assert_eq!(flag, ValueFlag::Lz4, "highly repetitive text must compress");
-        assert!(
-            bytes.len() < input.len(),
-            "stored size {} must be less than input {}",
-            bytes.len(),
-            input.len()
-        );
-        let decoded = decode(flag, &bytes).expect("decode");
+        assert_eq!(flag, ValueFlag::Lz4);
+        assert!(bytes.len() < input.len());
+        let decoded = decode(flag, &bytes).expect("");
         assert_eq!(decoded, input);
     }
-
     #[test]
     fn round_trip_incompressible_random() {
         let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -155,25 +146,19 @@ mod tests {
             })
             .collect();
         let (flag, bytes) = encode(&input);
-        assert_eq!(
-            flag,
-            ValueFlag::Raw,
-            "incompressible input must fall back to raw"
-        );
-        assert_eq!(bytes, input, "raw bytes must be byte-identical");
-        let decoded = decode(flag, &bytes).expect("decode");
+        assert_eq!(flag, ValueFlag::Raw);
+        assert_eq!(bytes, input);
+        let decoded = decode(flag, &bytes).expect("");
         assert_eq!(decoded, input);
     }
-
     #[test]
     fn empty_input_round_trips_as_raw() {
         let (flag, bytes) = encode(&[]);
         assert_eq!(flag, ValueFlag::Raw);
         assert!(bytes.is_empty());
-        let decoded = decode(flag, &bytes).expect("decode empty");
+        let decoded = decode(flag, &bytes).expect("");
         assert!(decoded.is_empty());
     }
-
     #[test]
     fn exact_threshold_falls_back_to_raw() {
         let input = vec![0x42u8];
@@ -181,7 +166,6 @@ mod tests {
         assert_eq!(flag, ValueFlag::Raw);
         assert_eq!(bytes, input);
     }
-
     #[test]
     fn flag_distinguishes_compressed_and_raw() {
         let compressible = vec![b'a'; 256];
@@ -191,7 +175,6 @@ mod tests {
         assert_eq!(flag_r, ValueFlag::Raw);
         assert_ne!(flag_c, flag_r);
     }
-
     #[test]
     fn flag_byte_round_trips() {
         assert_eq!(ValueFlag::from_byte(0).unwrap(), ValueFlag::Raw);
@@ -201,13 +184,11 @@ mod tests {
             ValueCodecError::UnknownFlag(255)
         );
     }
-
     #[test]
     fn would_encode_to_matches_actual_encode() {
         let compressible = vec![b'x'; 1024];
         let (_, bytes) = encode(&compressible);
         assert_eq!(would_encode_to(&compressible), bytes.len());
-
         let mut state: u64 = 0xDEAD_BEEF_1234_5678;
         let random: Vec<u8> = (0..256)
             .map(|_| {
@@ -219,22 +200,18 @@ mod tests {
             .collect();
         let (_, bytes) = encode(&random);
         assert_eq!(would_encode_to(&random), bytes.len());
-
         assert_eq!(would_encode_to(&[]), 0);
     }
-
     #[test]
     fn would_encode_to_decouples_from_spill_decision() {
         let blob = vec![b'z'; 4096];
         let projected = would_encode_to(&blob);
         let fits_in_64 = projected <= 64;
-
         let (flag, bytes) = encode(&blob);
         assert_eq!(bytes.len(), projected);
         assert_eq!(decode(flag, &bytes).unwrap(), blob);
         assert!(fits_in_64);
     }
-
     #[test]
     fn decode_rejects_unknown_flag_byte() {
         assert!(matches!(
@@ -242,7 +219,6 @@ mod tests {
             Err(ValueCodecError::UnknownFlag(7))
         ));
     }
-
     #[test]
     fn decode_rejects_truncated_lz4_header() {
         let err = decode(ValueFlag::Lz4, &[0x01, 0x02]).unwrap_err();

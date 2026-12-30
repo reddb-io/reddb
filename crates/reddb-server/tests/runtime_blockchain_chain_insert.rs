@@ -9,7 +9,7 @@ use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn select_all(rt: &RedDBRuntime, name: &str) -> RuntimeQueryResult {
@@ -38,9 +38,7 @@ fn hex32(bytes: &[u8]) -> String {
 fn caller_prev_hash_mismatch_returns_chain_conflict() {
     let rt = rt();
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
-    let tip = rt
-        .chain_tip_for_collection("audit_log")
-        .expect("genesis tip exists");
+    let tip = rt.chain_tip_for_collection("audit_log").expect("");
     let bogus = "ff".repeat(32);
     let height = tip.height + 1;
     let ts = tip.timestamp_ms;
@@ -51,14 +49,11 @@ fn caller_prev_hash_mismatch_returns_chain_conflict() {
     let err = rt.exec_err(&stmt);
     match err {
         RedDBError::InvalidOperation(msg) => {
-            assert!(msg.starts_with("BlockchainConflict:"), "got {msg}");
-            assert!(msg.contains("prev_hash"), "got {msg}");
-            assert!(
-                msg.contains(&hex32(&tip.hash)),
-                "tip hash must appear in body: {msg}"
-            );
+            assert!(msg.starts_with("BlockchainConflict:"));
+            assert!(msg.contains("prev_hash"));
+            assert!(msg.contains(&hex32(&tip.hash)));
         }
-        other => panic!("expected InvalidOperation, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -77,10 +72,10 @@ fn caller_height_mismatch_returns_chain_conflict() {
     let err = rt.exec_err(&stmt);
     match err {
         RedDBError::InvalidOperation(msg) => {
-            assert!(msg.starts_with("BlockchainConflict:"), "got {msg}");
-            assert!(msg.contains("block_height"), "got {msg}");
+            assert!(msg.starts_with("BlockchainConflict:"));
+            assert!(msg.contains("block_height"));
         }
-        other => panic!("expected InvalidOperation, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -99,10 +94,10 @@ fn caller_timestamp_outside_60s_returns_chain_conflict() {
     let err = rt.exec_err(&stmt);
     match err {
         RedDBError::InvalidOperation(msg) => {
-            assert!(msg.starts_with("BlockchainConflict:"), "got {msg}");
-            assert!(msg.contains("timestamp"), "got {msg}");
+            assert!(msg.starts_with("BlockchainConflict:"));
+            assert!(msg.contains("timestamp"));
         }
-        other => panic!("expected InvalidOperation, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -119,7 +114,6 @@ fn caller_supplied_correct_values_appended_and_hash_recomputed() {
          VALUES ('alice', '{prev}', {height}, {ts})"
     );
     rt.exec(&stmt);
-
     let new_tip = rt.chain_tip_for_collection("audit_log").unwrap();
     assert_eq!(new_tip.height, height);
     assert_ne!(new_tip.hash, tip.hash);
@@ -147,7 +141,6 @@ fn tip_cache_advances_atomically_with_insert() {
 fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
     let rt = Arc::new(rt());
     rt.exec("CREATE COLLECTION audit_log KIND blockchain");
-
     let tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let prev_hex = hex32(&tip.hash);
     let next_height = tip.height + 1;
@@ -160,26 +153,24 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
         "INSERT INTO audit_log (actor, prev_hash, block_height, timestamp) \
          VALUES ('b', '{prev_hex}', {next_height}, {ts})"
     );
-
     let rt_a = Arc::clone(&rt);
     let rt_b = Arc::clone(&rt);
     let h_a = std::thread::spawn(move || rt_a.execute_query(&stmt_a));
     let h_b = std::thread::spawn(move || rt_b.execute_query(&stmt_b));
-    let res_a = h_a.join().expect("a joined");
-    let res_b = h_b.join().expect("b joined");
-
+    let res_a = h_a.join().expect("");
+    let res_b = h_b.join().expect("");
     let (winner_ok, loser_err) = match (res_a, res_b) {
         (Ok(_), Err(e)) => ("a", e),
         (Err(e), Ok(_)) => ("b", e),
-        (Ok(_), Ok(_)) => panic!("both writers succeeded — chain lock not enforcing"),
-        (Err(ea), Err(eb)) => panic!("both writers failed: {ea:?}, {eb:?}"),
+        (Ok(_), Ok(_)) => panic!(),
+        (Err(ea), Err(eb)) => panic!("{ea:?} {eb:?}"),
     };
     let _ = winner_ok;
     match loser_err {
         RedDBError::InvalidOperation(msg) => {
-            assert!(msg.starts_with("BlockchainConflict:"), "got {msg}");
+            assert!(msg.starts_with("BlockchainConflict:"));
         }
-        other => panic!("loser must surface BlockchainConflict, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     let new_tip = rt.chain_tip_for_collection("audit_log").unwrap();
     let retry_prev = hex32(&new_tip.hash);
@@ -197,7 +188,7 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
         let height = match rec.get("block_height") {
             Some(Value::UnsignedInteger(v)) => *v,
             Some(Value::Integer(v)) => *v as u64,
-            _ => panic!("missing height"),
+            _ => panic!(),
         };
         let prev_hash = match rec.get("prev_hash") {
             Some(Value::Blob(b)) => {
@@ -205,7 +196,7 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
                 a.copy_from_slice(b);
                 a
             }
-            _ => panic!("missing prev"),
+            _ => panic!(),
         };
         let timestamp_ms = match rec.get("timestamp") {
             Some(Value::UnsignedInteger(v)) => *v,
@@ -218,7 +209,7 @@ fn concurrent_writers_loser_gets_conflict_then_retries_to_success() {
                 a.copy_from_slice(b);
                 a
             }
-            _ => panic!("missing hash"),
+            _ => panic!(),
         };
         let mut user_pairs: Vec<(String, String)> = rec
             .iter_fields()

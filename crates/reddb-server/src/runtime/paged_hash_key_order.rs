@@ -24,7 +24,6 @@ impl KeyOrder {
             _ => None,
         }
     }
-
     fn write(self, value: &[u8], front: &mut [u8]) -> bool {
         match self {
             Self::Signed | Self::Unsigned => {
@@ -124,7 +123,6 @@ mod tests {
     use super::*;
     use crate::runtime::index_store::hash_index_key;
     use reddb_types::Value;
-
     fn stored(order: &[KeyOrder], values: &[Value]) -> [u8; 32] {
         let columns: Vec<String> = (0..values.len()).map(|n| format!("c{n}")).collect();
         let fields: Vec<_> = columns
@@ -132,12 +130,11 @@ mod tests {
             .cloned()
             .zip(values.iter().cloned())
             .collect();
-        let raw = hash_index_key(&columns, &fields).expect("key");
+        let raw = hash_index_key(&columns, &fields).expect("");
         let mut key = Sha256::digest(&raw).into();
         put_in_front(order, values.len() > 1, &raw, &mut key);
         key
     }
-
     #[test]
     fn stored_keys_have_the_order_of_their_values() {
         let numbers = [
@@ -175,9 +172,8 @@ mod tests {
             let keys: Vec<_> = (values.iter())
                 .map(|value| stored(&[order], std::slice::from_ref(value)))
                 .collect();
-            assert!(keys.is_sorted_by(|a, b| a < b), "{order:?}: {values:?}");
+            assert!(keys.is_sorted_by(|a, b| a < b));
         }
-
         let pairs: Vec<_> = [(-1, "z"), (7, "a"), (7, "b"), (7, "b1"), (8, "")]
             .map(|(tenant, id)| [Value::Integer(tenant), Value::text(id)])
             .iter()
@@ -188,7 +184,6 @@ mod tests {
         let key = stored(&[KeyOrder::Signed, KeyOrder::Text], &pair);
         assert_eq!(&key[8..16], b"zq901sec");
     }
-
     #[test]
     fn values_that_share_their_start_keep_their_own_key() {
         let text = |value: &str| stored(&[KeyOrder::Text], &[Value::text(value)]);
@@ -197,7 +192,6 @@ mod tests {
         assert_ne!(short, long);
         assert_ne!(text("a"), text("a\0"));
     }
-
     #[test]
     fn a_value_of_another_type_keeps_the_hash() {
         for (order, value) in [
@@ -206,16 +200,11 @@ mod tests {
             (KeyOrder::Uuid, Value::text("not an id")),
         ] {
             let fields = [("c0".to_string(), value.clone())];
-            let raw = hash_index_key(&["c0".into()], &fields).expect("key");
+            let raw = hash_index_key(&["c0".into()], &fields).expect("");
             let hash: [u8; 32] = Sha256::digest(&raw).into();
-            assert_eq!(
-                stored(&[order], std::slice::from_ref(&value)),
-                hash,
-                "{value:?}"
-            );
+            assert_eq!(stored(&[order], std::slice::from_ref(&value)), hash);
         }
     }
-
     #[test]
     fn only_types_that_are_stored_as_they_are_get_an_order() {
         let ordered: Vec<DataType> = (0..=u8::MAX)
@@ -234,10 +223,7 @@ mod tests {
         );
         for name in ["SECRET", "PASSWORD", "secret", " Password "] {
             let ty = DataType::from_sql_name(name);
-            assert!(
-                matches!(ty, Some(DataType::Secret | DataType::Password)),
-                "{name}: {ty:?}"
-            );
+            assert!(matches!(ty, Some(DataType::Secret | DataType::Password)));
         }
     }
 }

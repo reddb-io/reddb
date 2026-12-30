@@ -49,7 +49,6 @@ impl ServerlessBootIndex {
             entries,
         }
     }
-
     pub fn required_first(&self) -> Vec<PathBuf> {
         self.entries
             .iter()
@@ -57,7 +56,6 @@ impl ServerlessBootIndex {
             .map(|entry| entry.relative_path.clone())
             .collect()
     }
-
     pub fn lazy_after_open(&self) -> Vec<PathBuf> {
         self.entries
             .iter()
@@ -65,15 +63,12 @@ impl ServerlessBootIndex {
             .map(|entry| entry.relative_path.clone())
             .collect()
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes(path, &self.encode())
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(SERVERLESS_BOOT_INDEX_MAGIC);
@@ -89,7 +84,6 @@ impl ServerlessBootIndex {
         put_u32(&mut out, checksum);
         out
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes)?;
         let mut cursor = 0usize;

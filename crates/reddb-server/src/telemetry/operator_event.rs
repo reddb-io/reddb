@@ -159,7 +159,6 @@ impl OperatorEvent {
             "ReplicaAuthorityDivergence",
         ]
     }
-
     pub(super) fn variant_name(&self) -> &'static str {
         match self {
             Self::ReplicationBroken { .. } => "ReplicationBroken",
@@ -186,7 +185,6 @@ impl OperatorEvent {
             Self::ReplicaAuthorityDivergence { .. } => "ReplicaAuthorityDivergence",
         }
     }
-
     pub fn emit_global(self) {
         match GLOBAL_SINK.get() {
             Some(logger) => self.emit(logger.as_ref()),
@@ -197,10 +195,8 @@ impl OperatorEvent {
             }
         }
     }
-
     pub fn emit(self, audit: &AuditLogger) {
         let (action, fields, summary) = self.decompose();
-
         let ev = AuditEvent::builder(action)
             .source(AuditAuthSource::System)
             .outcome(Outcome::Error)
@@ -215,7 +211,6 @@ impl OperatorEvent {
             eprintln!("[reddb::operator] {summary}");
         }
     }
-
     pub(super) fn decompose(self) -> (&'static str, Vec<AuditField>, String) {
         match self {
             Self::ReplicationBroken { peer, reason } => {
@@ -529,27 +524,21 @@ impl OperatorEvent {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::runtime::audit_log::AuditLogger;
-
+    use std::time::Duration;
     struct TempAuditPath(std::path::PathBuf);
-
     impl std::ops::Deref for TempAuditPath {
         type Target = std::path::PathBuf;
-
         fn deref(&self) -> &std::path::PathBuf {
             &self.0
         }
     }
-
     impl AsRef<std::path::Path> for TempAuditPath {
         fn as_ref(&self) -> &std::path::Path {
             &self.0
         }
     }
-
     impl Drop for TempAuditPath {
         fn drop(&mut self) {
             if let Some(parent) = self.0.parent() {
@@ -557,7 +546,6 @@ mod tests {
             }
         }
     }
-
     fn make_logger() -> (AuditLogger, TempAuditPath) {
         let dir = std::env::temp_dir().join(format!(
             "reddb-op-event-{}-{}",
@@ -569,20 +557,14 @@ mod tests {
         let logger = AuditLogger::with_path(path.clone());
         (logger, TempAuditPath(path))
     }
-
     fn drain(logger: &AuditLogger) {
-        assert!(
-            logger.wait_idle(Duration::from_secs(2)),
-            "audit logger drain timed out"
-        );
+        assert!(logger.wait_idle(Duration::from_secs(2)));
     }
-
     fn read_last_line(path: &std::path::Path) -> crate::json::Value {
         let body = std::fs::read_to_string(path).unwrap();
-        let line = body.lines().last().expect("at least one audit line");
-        crate::json::from_str(line).expect("valid JSON")
+        let line = body.lines().last().expect("");
+        crate::json::from_str(line).expect("")
     }
-
     #[test]
     fn replication_broken_emits() {
         let (logger, path) = make_logger();
@@ -603,7 +585,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(peer, Some("replica-1"));
     }
-
     #[test]
     fn divergence_emits() {
         let (logger, path) = make_logger();
@@ -625,7 +606,6 @@ mod tests {
             .and_then(|x| x.as_i64());
         assert_eq!(lsn, Some(1000));
     }
-
     #[test]
     fn wal_fsync_failed_emits() {
         let (logger, path) = make_logger();
@@ -646,7 +626,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(err, Some("EIO"));
     }
-
     #[test]
     fn disk_space_critical_emits() {
         let (logger, path) = make_logger();
@@ -668,7 +647,6 @@ mod tests {
             .and_then(|x| x.as_i64());
         assert_eq!(avail, Some(1024));
     }
-
     #[test]
     fn auth_bypass_emits() {
         let (logger, path) = make_logger();
@@ -690,7 +668,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(res, Some("/admin/drop"));
     }
-
     #[test]
     fn admin_capability_granted_emits() {
         let (logger, path) = make_logger();
@@ -712,7 +689,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(cap, Some("ADMIN_WRITE"));
     }
-
     #[test]
     fn secret_rotation_failed_emits() {
         let (logger, path) = make_logger();
@@ -733,7 +709,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(r, Some("jwt-signing-key"));
     }
-
     #[test]
     fn config_changed_emits() {
         let (logger, path) = make_logger();
@@ -756,7 +731,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(nv, Some("200"));
     }
-
     #[test]
     fn failover_profile_changed_emits() {
         let (logger, path) = make_logger();
@@ -778,7 +752,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(new_profile, Some("aggressive"));
     }
-
     #[test]
     fn startup_failed_emits() {
         let (logger, path) = make_logger();
@@ -799,7 +772,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(phase, Some("wal_recovery"));
     }
-
     #[test]
     fn shutdown_forced_emits() {
         let (logger, path) = make_logger();
@@ -819,7 +791,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(r, Some("OOM"));
     }
-
     #[test]
     fn schema_corruption_emits() {
         let (logger, path) = make_logger();
@@ -840,7 +811,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(coll, Some("users"));
     }
-
     #[test]
     fn checkpoint_failed_emits() {
         let (logger, path) = make_logger();
@@ -861,7 +831,6 @@ mod tests {
             .and_then(|x| x.as_i64());
         assert_eq!(lsn, Some(42_000));
     }
-
     #[test]
     fn deposed_primary_rollback_emits() {
         let (logger, path) = make_logger();
@@ -892,7 +861,6 @@ mod tests {
             .and_then(|x| x.as_str());
         assert_eq!(file, Some("/data/rollback/term7-lsn200-230.rbk"));
     }
-
     #[test]
     fn ownership_fenced_emits_reason_epoch_and_range() {
         let (logger, path) = make_logger();
@@ -908,7 +876,7 @@ mod tests {
             v.get("action").and_then(|x| x.as_str()),
             Some("operator/ownership_fenced")
         );
-        let detail = v.get("detail").expect("event detail");
+        let detail = v.get("detail").expect("");
         assert_eq!(
             detail.get("reason").and_then(|x| x.as_str()),
             Some("stale_ownership")
@@ -922,7 +890,6 @@ mod tests {
             Some("system.global/0")
         );
     }
-
     #[test]
     fn cooperative_lease_handoff_emits_epoch_watermark_and_owners() {
         let (logger, path) = make_logger();
@@ -942,7 +909,7 @@ mod tests {
             v.get("action").and_then(|x| x.as_str()),
             Some("operator/cooperative_lease_handoff")
         );
-        let detail = v.get("detail").expect("event detail");
+        let detail = v.get("detail").expect("");
         assert_eq!(
             detail.get("range_identity").and_then(|x| x.as_str()),
             Some("system.global/0")
@@ -966,7 +933,6 @@ mod tests {
         );
         assert_eq!(detail.get("target_lsn").and_then(|x| x.as_i64()), Some(12));
     }
-
     #[test]
     fn replica_authority_divergence_emits_range_and_term_epoch_pairs() {
         let (logger, path) = make_logger();
@@ -985,7 +951,7 @@ mod tests {
             v.get("action").and_then(|x| x.as_str()),
             Some("operator/replica_authority_divergence")
         );
-        let detail = v.get("detail").expect("event detail");
+        let detail = v.get("detail").expect("");
         assert_eq!(
             detail.get("range_identity").and_then(|x| x.as_str()),
             Some("system.global/0")
@@ -1012,7 +978,6 @@ mod tests {
         );
         assert_eq!(detail.get("lsn").and_then(|x| x.as_i64()), Some(42));
     }
-
     #[test]
     fn adversarial_fields_are_escape_safe() {
         let payloads: &[(&str, &str)] = &[
@@ -1024,7 +989,6 @@ mod tests {
             ("backslash", "C:\\path\\file"),
             ("mixed", "name=\"x\"\n\\path\t\x01end"),
         ];
-
         for (label, payload) in payloads {
             let (logger, path) = make_logger();
             OperatorEvent::SchemaCorruption {
@@ -1033,25 +997,19 @@ mod tests {
             }
             .emit(&logger);
             drain(&logger);
-
             let body = std::fs::read_to_string(&path).unwrap();
             let line = body.lines().last().unwrap_or("");
-            assert!(
-                !line.contains('\n'),
-                "{label}: embedded newline in JSONL row"
-            );
-
-            let v: crate::json::Value = crate::json::from_str(line)
-                .unwrap_or_else(|e| panic!("{label}: audit line not valid JSON: {e}\n{line:?}"));
+            assert!(!line.contains('\n'));
+            let v: crate::json::Value =
+                crate::json::from_str(line).unwrap_or_else(|e| panic!("{label} {e} {line:?}"));
             let recovered = v
                 .get("detail")
                 .and_then(|d| d.get("collection"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
-            assert_eq!(recovered, *payload, "{label}: round-trip mismatch");
+            assert_eq!(recovered, *payload);
         }
     }
-
     #[test]
     fn emit_sets_outcome_error_and_source_system() {
         let (logger, path) = make_logger();

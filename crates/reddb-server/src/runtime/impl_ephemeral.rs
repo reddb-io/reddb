@@ -108,7 +108,6 @@ impl RedDBRuntime {
         let mut tables = self.materialize_data_files(&[path])?;
         Ok(tables.remove(0))
     }
-
     pub fn materialize_data_files(
         &self,
         paths: &[&Path],
@@ -119,7 +118,6 @@ impl RedDBRuntime {
             .collect::<Result<Vec<_>, _>>()?;
         let mut used_collections = BTreeSet::new();
         let mut tables = Vec::with_capacity(specs.len());
-
         for (index, spec) in specs.iter().enumerate() {
             let collection = unique_collection_name(&spec.base_collection, &mut used_collections);
             let alias = positional_alias(index, specs.len());
@@ -127,17 +125,14 @@ impl RedDBRuntime {
             if alias != collection {
                 self.import_data_file(paths[index], &alias, spec)?;
             }
-
             tables.push(EphemeralTable {
                 collection,
                 alias,
                 rows_imported,
             });
         }
-
         Ok(tables)
     }
-
     fn import_data_file(
         &self,
         path: &Path,
@@ -154,7 +149,6 @@ impl RedDBRuntime {
             EphemeralFormat::Ndjson => self.import_ndjson_into(path, collection, &spec.display),
         }
     }
-
     fn import_csv_into(
         &self,
         path: &Path,
@@ -169,7 +163,6 @@ impl RedDBRuntime {
             skip_errors: false,
             ..CsvConfig::default()
         });
-
         let store = self.inner.db.snapshot().store();
         let _ = store.get_or_create_collection(collection);
         let stats =
@@ -180,10 +173,8 @@ impl RedDBRuntime {
                     source: e.to_string(),
                 })?;
         self.note_table_write(collection);
-
         Ok(stats.records_imported)
     }
-
     fn import_json_array_into(
         &self,
         path: &Path,
@@ -205,7 +196,6 @@ impl RedDBRuntime {
                 source: "top-level JSON value must be an array of document objects".to_string(),
             });
         };
-
         for (idx, value) in values.iter().enumerate() {
             if !matches!(value, crate::serde_json::Value::Object(_)) {
                 return Err(EphemeralError::JsonShape {
@@ -214,10 +204,8 @@ impl RedDBRuntime {
                 });
             }
         }
-
         self.insert_documents(collection, values, display)
     }
-
     fn import_ndjson_into(
         &self,
         path: &Path,
@@ -252,10 +240,8 @@ impl RedDBRuntime {
             }
             values.push(value);
         }
-
         self.insert_documents(collection, values, display)
     }
-
     fn insert_documents(
         &self,
         collection: &str,
@@ -268,7 +254,6 @@ impl RedDBRuntime {
                 path: display.to_string(),
                 source: e.to_string(),
             })?;
-
         for value in values {
             self.create_document(CreateDocumentInput {
                 collection: collection.to_string(),
@@ -280,18 +265,15 @@ impl RedDBRuntime {
                 source: e.to_string(),
             })?;
         }
-
         Ok(rows_imported)
     }
 }
 
 fn data_file_spec(path: &Path) -> Result<DataFileSpec, EphemeralError> {
     let display = path.display().to_string();
-
     if !path.is_file() {
         return Err(EphemeralError::NotAFile { path: display });
     }
-
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -302,7 +284,6 @@ fn data_file_spec(path: &Path) -> Result<DataFileSpec, EphemeralError> {
             path: display.clone(),
             ext: ext.clone(),
         })?;
-
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -310,7 +291,6 @@ fn data_file_spec(path: &Path) -> Result<DataFileSpec, EphemeralError> {
     let collection = sanitize_stem(stem).ok_or_else(|| EphemeralError::EmptyStem {
         path: display.clone(),
     })?;
-
     Ok(DataFileSpec {
         display,
         base_collection: collection,
@@ -342,13 +322,11 @@ fn unique_collection_name(base: &str, used: &mut BTreeSet<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn sanitize_stem_basic() {
         assert_eq!(sanitize_stem("data").as_deref(), Some("data"));
         assert_eq!(sanitize_stem("Users").as_deref(), Some("users"));
     }
-
     #[test]
     fn sanitize_stem_collapses_and_trims() {
         assert_eq!(
@@ -360,18 +338,15 @@ mod tests {
             Some("weird_name")
         );
     }
-
     #[test]
     fn sanitize_stem_leading_digit_prefixed() {
         assert_eq!(sanitize_stem("2026sales").as_deref(), Some("_2026sales"));
     }
-
     #[test]
     fn sanitize_stem_all_punctuation_is_none() {
         assert_eq!(sanitize_stem("---"), None);
         assert_eq!(sanitize_stem(""), None);
     }
-
     #[test]
     fn delimiter_inference() {
         assert_eq!(

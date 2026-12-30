@@ -1,4 +1,6 @@
 use super::*;
+use reddb_engine::query::runtime::ordering::{FallibleOrderingHost, OrderingHost};
+use reddb_rql::ast::Expr;
 
 pub(crate) fn sort_records_by_order_by_with_db(
     db: Option<&RedDB>,
@@ -186,10 +188,8 @@ impl<'a> FilteredTopK<'a> {
             best: std::collections::BinaryHeap::with_capacity(window.min(ceiling)),
         })
     }
-
     pub(in crate::runtime) fn push(&mut self, record: UnifiedRecord) -> crate::RedDBResult<()> {
         use reddb_engine::query::runtime::ordering::FallibleOrderingHost;
-
         if self.window == 0 {
             return Ok(());
         }
@@ -227,7 +227,6 @@ impl<'a> FilteredTopK<'a> {
         }
         Ok(())
     }
-
     pub(in crate::runtime) fn finish(self) -> Vec<UnifiedRecord> {
         self.best
             .into_sorted_vec()
@@ -243,12 +242,8 @@ struct RuntimeOrderingHost<'a> {
     table_alias: Option<&'a str>,
 }
 
-impl reddb_engine::query::runtime::ordering::OrderingHost for RuntimeOrderingHost<'_> {
-    fn evaluate_expression(
-        &self,
-        expression: &reddb_rql::ast::Expr,
-        record: &UnifiedRecord,
-    ) -> Option<Value> {
+impl OrderingHost for RuntimeOrderingHost<'_> {
+    fn evaluate_expression(&self, expression: &Expr, record: &UnifiedRecord) -> Option<Value> {
         super::expr_eval::evaluate_runtime_expr_with_db(
             self.db,
             expression,
@@ -268,7 +263,7 @@ impl reddb_engine::query::runtime::ordering::OrderingHost for RuntimeOrderingHos
     }
 }
 
-impl reddb_engine::query::runtime::ordering::FallibleOrderingHost for RuntimeOrderingHost<'_> {
+impl FallibleOrderingHost for RuntimeOrderingHost<'_> {
     type Error = crate::RedDBError;
     fn try_resolve_field(
         &self,
@@ -287,7 +282,7 @@ impl reddb_engine::query::runtime::ordering::FallibleOrderingHost for RuntimeOrd
     }
     fn try_evaluate_expression(
         &self,
-        expression: &reddb_rql::ast::Expr,
+        expression: &Expr,
         record: &UnifiedRecord,
     ) -> crate::RedDBResult<Option<Value>> {
         super::expr_eval::try_evaluate_runtime_expr_with_db(

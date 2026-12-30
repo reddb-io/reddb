@@ -29,7 +29,7 @@ fn ingest(rt: &RedDBRuntime, collection: &str, samples: Vec<(f64, i64)>) {
         }],
     };
     let (status, body) = post_remote_write(rt.clone(), collection, &request);
-    assert_eq!(status, 204, "remote_write should ingest: {body}");
+    assert_eq!(status, 204);
 }
 
 fn insert_raw_metric(rt: &RedDBRuntime, collection: &str, timestamp_ms: i64, value: f64) {
@@ -54,10 +54,7 @@ fn insert_raw_metric(rt: &RedDBRuntime, collection: &str, timestamp_ms: i64, val
             ..Default::default()
         })),
     );
-    rt.db()
-        .store()
-        .insert_auto(collection, entity)
-        .expect("raw metric insert should succeed");
+    rt.db().store().insert_auto(collection, entity).expect("");
 }
 
 fn query_range(rt: &RedDBRuntime, promql: &str, start: &str, end: &str, step: &str) -> JsonValue {
@@ -69,33 +66,26 @@ fn query_range(rt: &RedDBRuntime, promql: &str, start: &str, end: &str, step: &s
         encode_query_value(step)
     );
     let (status, body) = get(rt.clone(), &path);
-    assert_eq!(status, 200, "response body: {body}");
-    serde_json::from_str(&body).expect("query_range response should be JSON")
+    assert_eq!(status, 200);
+    serde_json::from_str(&body).expect("")
 }
 
 fn only_values(response: &JsonValue) -> &JsonValue {
     assert_eq!(response["status"], "success");
     assert_eq!(response["data"]["resultType"], "matrix");
-    let results = response["data"]["result"]
-        .as_array()
-        .expect("matrix result should be an array");
-    assert_eq!(results.len(), 1, "expected one series: {response}");
+    let results = response["data"]["result"].as_array().expect("");
+    assert_eq!(results.len(), 1);
     &results[0]["values"]
 }
 
 #[test]
 fn metrics_collection_declares_raw_ttl_and_rollup_tier() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
-
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(
         &rt,
         "CREATE METRICS sre RETENTION 1 h DOWNSAMPLE 60s:raw:avg",
     );
-
-    let contract = rt
-        .db()
-        .collection_contract("sre")
-        .expect("metrics contract should exist");
+    let contract = rt.db().collection_contract("sre").expect("");
     assert_eq!(contract.declared_model, CollectionModel::METRICS);
     assert_eq!(contract.metrics_raw_retention_ms, Some(3_600_000));
     assert_eq!(contract.metrics_rollup_policies, vec!["60s:raw:avg"]);
@@ -103,7 +93,7 @@ fn metrics_collection_declares_raw_ttl_and_rollup_tier() {
 
 #[test]
 fn query_range_uses_raw_data_when_no_rollup_is_declared() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre RETENTION 30 d");
     ingest(
         &rt,
@@ -114,7 +104,6 @@ fn query_range_uses_raw_data_when_no_rollup_is_declared() {
             (30.0, 1_704_067_220_000),
         ],
     );
-
     let response = query_range(
         &rt,
         "http_requests_total",
@@ -122,7 +111,6 @@ fn query_range_uses_raw_data_when_no_rollup_is_declared() {
         "1704067220",
         "10s",
     );
-
     assert_eq!(
         only_values(&response),
         &serde_json::json!([[1704067200, "10"], [1704067210, "20"], [1704067220, "30"]])
@@ -131,7 +119,7 @@ fn query_range_uses_raw_data_when_no_rollup_is_declared() {
 
 #[test]
 fn query_range_selects_rollup_when_step_preserves_requested_resolution() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(
         &rt,
         "CREATE METRICS sre RETENTION 30 d DOWNSAMPLE 60s:raw:avg",
@@ -145,7 +133,6 @@ fn query_range_selects_rollup_when_step_preserves_requested_resolution() {
             (30.0, 1_704_067_220_000),
         ],
     );
-
     let response = query_range(
         &rt,
         "http_requests_total",
@@ -153,7 +140,6 @@ fn query_range_selects_rollup_when_step_preserves_requested_resolution() {
         "1704067200",
         "60s",
     );
-
     assert_eq!(
         only_values(&response),
         &serde_json::json!([[1704067200, "20"]])
@@ -162,12 +148,11 @@ fn query_range_selects_rollup_when_step_preserves_requested_resolution() {
 
 #[test]
 fn expired_raw_metrics_are_removed_without_removing_rollups() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(
         &rt,
         "CREATE METRICS sre RETENTION 1 s DOWNSAMPLE 60s:raw:avg",
     );
-
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -178,26 +163,21 @@ fn expired_raw_metrics_are_removed_without_removing_rollups() {
         "sre",
         vec![(100.0, bucket_ms), (200.0, bucket_ms + 10_000)],
     );
-
-    rt.apply_retention_policy()
-        .expect("metrics raw retention sweep should succeed");
-
+    rt.apply_retention_policy().expect("");
     let raw = rt
         .db()
         .store()
         .get_collection("sre")
-        .expect("raw metrics collection should exist")
+        .expect("")
         .query_all(|entity| matches!(entity.data, EntityData::TimeSeries(_)));
-    assert!(raw.is_empty(), "raw samples should be expired");
-
+    assert!(raw.is_empty());
     let rollup = rt
         .db()
         .store()
         .get_collection("red_metrics_rollup_sre_60s")
-        .expect("rollup collection should exist")
+        .expect("")
         .query_all(|entity| matches!(entity.data, EntityData::TimeSeries(_)));
-    assert_eq!(rollup.len(), 1, "rollup sample should survive raw TTL");
-
+    assert_eq!(rollup.len(), 1);
     let bucket_seconds = (bucket_ms / 1000).to_string();
     let response = query_range(
         &rt,
@@ -214,12 +194,11 @@ fn expired_raw_metrics_are_removed_without_removing_rollups() {
 
 #[test]
 fn retention_sweep_materializes_rollup_before_retiring_raw_and_is_idempotent() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(
         &rt,
         "CREATE METRICS sre RETENTION 1 s DOWNSAMPLE 60s:raw:avg",
     );
-
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -227,32 +206,22 @@ fn retention_sweep_materializes_rollup_before_retiring_raw_and_is_idempotent() {
     let bucket_ms = ((now_ms / 60_000) - 2) * 60_000;
     insert_raw_metric(&rt, "sre", bucket_ms, 120.0);
     insert_raw_metric(&rt, "sre", bucket_ms + 10_000, 180.0);
-
-    rt.apply_retention_policy()
-        .expect("metrics retention sweep should succeed");
-    rt.apply_retention_policy()
-        .expect("second metrics retention sweep should be idempotent");
-
+    rt.apply_retention_policy().expect("");
+    rt.apply_retention_policy().expect("");
     let raw = rt
         .db()
         .store()
         .get_collection("sre")
-        .expect("raw metrics collection should exist")
+        .expect("")
         .query_all(|entity| matches!(entity.data, EntityData::TimeSeries(_)));
-    assert!(raw.is_empty(), "expired raw samples should be retired");
-
+    assert!(raw.is_empty());
     let rollup = rt
         .db()
         .store()
         .get_collection("red_metrics_rollup_sre_60s")
-        .expect("retention sweep should create the rollup collection")
+        .expect("")
         .query_all(|entity| matches!(entity.data, EntityData::TimeSeries(_)));
-    assert_eq!(
-        rollup.len(),
-        1,
-        "re-running the sweep must not duplicate rollups"
-    );
-
+    assert_eq!(rollup.len(), 1);
     let bucket_seconds = (bucket_ms / 1000).to_string();
     let response = query_range(
         &rt,
@@ -269,12 +238,11 @@ fn retention_sweep_materializes_rollup_before_retiring_raw_and_is_idempotent() {
 
 #[test]
 fn query_range_spanning_retention_boundary_merges_rollup_and_recent_raw() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(
         &rt,
         "CREATE METRICS sre RETENTION 1 h DOWNSAMPLE 60s:raw:avg",
     );
-
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -284,10 +252,7 @@ fn query_range_spanning_retention_boundary_merges_rollup_and_recent_raw() {
     insert_raw_metric(&rt, "sre", old_bucket_ms, 100.0);
     insert_raw_metric(&rt, "sre", old_bucket_ms + 10_000, 200.0);
     insert_raw_metric(&rt, "sre", recent_bucket_ms, 300.0);
-
-    rt.apply_retention_policy()
-        .expect("metrics retention sweep should succeed");
-
+    rt.apply_retention_policy().expect("");
     let response = query_range(
         &rt,
         "http_requests_total",
@@ -295,10 +260,8 @@ fn query_range_spanning_retention_boundary_merges_rollup_and_recent_raw() {
         &(recent_bucket_ms / 1000).to_string(),
         "60s",
     );
-    let values = only_values(&response)
-        .as_array()
-        .expect("query_range values should be an array");
-    assert!(values.len() >= 2, "expected a range crossing the boundary");
+    let values = only_values(&response).as_array().expect("");
+    assert!(values.len() >= 2);
     assert_eq!(
         values.first(),
         Some(&serde_json::json!([old_bucket_ms / 1000, "150"]))

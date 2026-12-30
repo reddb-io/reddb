@@ -43,27 +43,23 @@ pub fn bearer_header(seed: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn body_is_deterministic_per_seed() {
         assert_eq!(body(1, 16), body(1, 16));
         assert_ne!(body(1, 16), body(2, 16));
         assert_eq!(body(7, 24).len(), 24);
     }
-
     #[test]
     fn body_is_alphanumeric() {
         let s = body(42, 64);
         assert!(s.chars().all(|c| c.is_ascii_alphanumeric()));
     }
-
     #[test]
     fn api_key_token_shape() {
         let s = api_key_token(&["sk", "live"], 24, 0xabc);
         assert!(s.starts_with("sk_live_"));
         assert_eq!(s.len(), "sk_live_".len() + 24);
     }
-
     #[test]
     fn jwt_has_three_segments() {
         let s = jwt(0xdead);

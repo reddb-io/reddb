@@ -24,13 +24,11 @@ fn entity_shapes() {
     let entities = crate::record_corpus::entities();
     let mut segment = GrowingSegment::new(1, "mixed");
     for entity in &entities {
-        segment
-            .insert(entity.clone())
-            .expect("canonical entity insert");
+        segment.insert(entity.clone()).expect("");
     }
     assert_eq!(segment.entity_count(), entities.len());
     for entity in &entities {
-        let stored = segment.get(entity.id).expect("canonical entity retained");
+        let stored = segment.get(entity.id).expect("");
         let encode = |entity: &UnifiedEntity| {
             let mut entity = entity.clone();
             entity.sequence_id = 0;
@@ -54,40 +52,36 @@ fn keyed_versions() {
                 .map(|id| row(id, &format!("other-{id}"), 0))
                 .collect(),
         )
-        .expect("flat resident rows");
+        .expect("");
     let mut old = row(700, "wanted", 1);
     old.xmin = 2;
     let mut new = row(701, "wanted", 2);
     new.xmin = 3;
-    segment.insert(old).expect("old keyed version");
-    segment.insert(new).expect("new keyed version");
+    segment.insert(old).expect("");
+    segment.insert(new).expect("");
     assert_eq!(
         segment
             .find_key_entity("wanted", true, &mut |entity| entity.xmin < 3)
-            .expect("snapshot selects old version")
+            .expect("")
             .id,
         EntityId::new(700)
     );
     assert_eq!(
         segment
             .find_key_entity("wanted", true, &mut |_| true)
-            .expect("newest version")
+            .expect("")
             .id,
         EntityId::new(701)
     );
-    *segment
-        .get_mut(EntityId::new(701))
-        .expect("mutable candidate") = row(701, "renamed", 3);
+    *segment.get_mut(EntityId::new(701)).expect("") = row(701, "renamed", 3);
     assert_eq!(
         segment
             .find_key_entity("renamed", true, &mut |_| true)
-            .expect("mutated key remains discoverable")
+            .expect("")
             .id,
         EntityId::new(701)
     );
-    segment
-        .delete(EntityId::new(700))
-        .expect("delete old keyed version");
+    segment.delete(EntityId::new(700)).expect("");
     assert!(segment
         .find_key_entity("wanted", true, &mut |_| true)
         .is_none());
@@ -97,9 +91,9 @@ fn bounded_scan() {
     let mut segment = GrowingSegment::new(1, "keys");
     segment
         .bulk_insert((1..=600).map(|id| row(id, "key", 0)).collect())
-        .expect("flat rows");
+        .expect("");
     let mut cursor = segment.scan_cursor();
-    segment.insert(row(900, "later", 1)).expect("late append");
+    segment.insert(row(900, "later", 1)).expect("");
     let mut ids = vec![];
     while !cursor.finished() {
         let before = ids.len();
@@ -109,16 +103,12 @@ fn bounded_scan() {
     assert_eq!(ids.len(), 600);
     assert!(!ids.contains(&EntityId::new(900)));
     let mut interrupted = segment.scan_cursor();
-    assert!(
-        !segment.scan_batch(&mut interrupted, &mut || false, &mut |_| panic!(
-            "cancelled work"
-        ))
-    );
+    assert!(!segment.scan_batch(&mut interrupted, &mut || false, &mut |_| panic!()));
 }
 
 fn metadata_and_sealing() {
     let mut segment = GrowingSegment::new(1, "keys");
-    segment.insert(row(1, "a", 1)).expect("row");
+    segment.insert(row(1, "a", 1)).expect("");
     segment
         .set_metadata(
             EntityId::new(1),
@@ -127,15 +117,12 @@ fn metadata_and_sealing() {
                 MetadataValue::String("local".into()),
             )])),
         )
-        .expect("metadata");
+        .expect("");
     assert!(
-        matches!(segment.get_metadata(EntityId::new(1)).expect("metadata retained").get("source"),
+        matches!(segment.get_metadata(EntityId::new(1)).expect("").get("source"),
         Some(MetadataValue::String(source)) if source == "local")
     );
-    segment.seal().expect("seal resident storage");
-    assert!(
-        segment.insert(row(2, "b", 2)).is_err(),
-        "sealed storage rejects writes"
-    );
+    segment.seal().expect("");
+    assert!(segment.insert(row(2, "b", 2)).is_err());
     assert_eq!(segment.iter().count(), 1);
 }

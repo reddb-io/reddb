@@ -13,18 +13,15 @@ pub(crate) type DynTransport = Box<dyn Transport>;
 #[async_trait]
 pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
     fn name(&self) -> &'static str;
-
     async fn topology(
         &self,
         _protocol: &str,
     ) -> Result<Option<crate::topology::ClusterMembership>> {
         Ok(None)
     }
-
     async fn cluster_topology_json(&self) -> Result<Option<serde_json::Value>> {
         Ok(None)
     }
-
     async fn query_envelope_or_moved(
         &self,
         sql: &str,
@@ -32,7 +29,6 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
     ) -> Result<std::result::Result<serde_json::Value, reddb_wire::MovedRedirect>> {
         self.query_json(sql, params, None).await.map(Ok)
     }
-
     async fn query_for_key(
         &self,
         _collection: &str,
@@ -46,7 +42,6 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
             self.query_with(sql, params).await
         }
     }
-
     async fn query_for_key_json(
         &self,
         _collection: &str,
@@ -56,25 +51,19 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
     ) -> Result<serde_json::Value> {
         self.query_json(sql, params, None).await
     }
-
     fn connection_mode(&self) -> crate::ConnectionMode {
         crate::ConnectionMode::ReadWrite
     }
-
     fn effective_routing_mode(&self) -> Option<crate::RoutingMode> {
         None
     }
-
     async fn query(&self, sql: &str) -> Result<QueryResult>;
-
     async fn health_json(&self) -> Result<serde_json::Value> {
         Err(ClientError::feature_disabled("health_json"))
     }
-
     async fn query_with_options(&self, sql: &str, options: QueryOptions) -> Result<QueryResult> {
         self.query_with_params_and_options(sql, &[], options).await
     }
-
     async fn query_with_params_and_options(
         &self,
         sql: &str,
@@ -90,9 +79,7 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
         }
         Err(consistency_unsupported(self.name(), &options.consistency))
     }
-
     async fn query_with(&self, sql: &str, params: &[Value]) -> Result<QueryResult>;
-
     async fn query_json(
         &self,
         _sql: &str,
@@ -101,7 +88,6 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
     ) -> Result<serde_json::Value> {
         Err(ClientError::feature_disabled("query_json"))
     }
-
     async fn bulk_insert_json(
         &self,
         _collection: &str,
@@ -109,17 +95,13 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
     ) -> Result<BulkInsertResult> {
         Err(ClientError::feature_disabled("bulk_insert_json"))
     }
-
     async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult>;
-
     async fn bulk_insert(
         &self,
         collection: &str,
         payloads: &[JsonValue],
     ) -> Result<BulkInsertResult>;
-
     async fn delete(&self, collection: &str, rid: &str) -> Result<u64>;
-
     async fn watch_kv(
         &self,
         collection: &str,
@@ -132,7 +114,6 @@ pub(crate) trait Transport: std::fmt::Debug + Send + Sync {
             self.name()
         )))
     }
-
     async fn close(&self) -> Result<()>;
 }
 
@@ -254,11 +235,9 @@ impl Transport for EmbeddedAdapter {
     fn name(&self) -> &'static str {
         "embedded"
     }
-
     async fn query(&self, sql: &str) -> Result<QueryResult> {
         self.0.query(sql)
     }
-
     async fn query_with_params_and_options(
         &self,
         sql: &str,
@@ -280,15 +259,12 @@ impl Transport for EmbeddedAdapter {
             }
         }
     }
-
     async fn query_with(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         self.0.query_with(sql, params)
     }
-
     async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         self.0.insert(collection, payload)
     }
-
     async fn bulk_insert(
         &self,
         collection: &str,
@@ -296,11 +272,9 @@ impl Transport for EmbeddedAdapter {
     ) -> Result<BulkInsertResult> {
         self.0.bulk_insert(collection, payloads)
     }
-
     async fn delete(&self, collection: &str, rid: &str) -> Result<u64> {
         self.0.delete(collection, rid)
     }
-
     async fn close(&self) -> Result<()> {
         self.0.close()
     }
@@ -337,15 +311,12 @@ impl Transport for GrpcAdapter {
     fn name(&self) -> &'static str {
         "grpc"
     }
-
     async fn query(&self, sql: &str) -> Result<QueryResult> {
         self.0.query(sql).await
     }
-
     async fn query_with_options(&self, sql: &str, options: QueryOptions) -> Result<QueryResult> {
         self.0.query_with_options(sql, options).await
     }
-
     async fn query_with_params_and_options(
         &self,
         sql: &str,
@@ -356,15 +327,12 @@ impl Transport for GrpcAdapter {
             .query_with_params_and_options(sql, params, options)
             .await
     }
-
     async fn query_with(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         self.0.query_with(sql, params).await
     }
-
     async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         self.0.insert(collection, payload).await
     }
-
     async fn bulk_insert(
         &self,
         collection: &str,
@@ -372,11 +340,9 @@ impl Transport for GrpcAdapter {
     ) -> Result<BulkInsertResult> {
         self.0.bulk_insert(collection, payloads).await
     }
-
     async fn delete(&self, collection: &str, rid: &str) -> Result<u64> {
         self.0.delete(collection, rid).await
     }
-
     async fn close(&self) -> Result<()> {
         self.0.close().await
     }
@@ -428,19 +394,15 @@ impl Transport for HttpAdapter {
     fn name(&self) -> &'static str {
         "http"
     }
-
     async fn query(&self, sql: &str) -> Result<QueryResult> {
         self.0.query(sql).await
     }
-
     async fn query_with(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         self.0.query_with(sql, params).await
     }
-
     async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         self.0.insert(collection, payload).await
     }
-
     async fn bulk_insert(
         &self,
         collection: &str,
@@ -448,11 +410,9 @@ impl Transport for HttpAdapter {
     ) -> Result<BulkInsertResult> {
         self.0.bulk_insert(collection, payloads).await
     }
-
     async fn delete(&self, collection: &str, rid: &str) -> Result<u64> {
         self.0.delete(collection, rid).await
     }
-
     async fn watch_kv(
         &self,
         collection: &str,
@@ -461,7 +421,6 @@ impl Transport for HttpAdapter {
     ) -> Result<Vec<KvWatchEvent>> {
         self.0.watch_kv(collection, key, from_lsn, None).await
     }
-
     async fn close(&self) -> Result<()> {
         self.0.close().await
     }
@@ -517,17 +476,14 @@ impl Transport for RedWireAdapter {
     fn name(&self) -> &'static str {
         "redwire"
     }
-
     async fn query(&self, sql: &str) -> Result<QueryResult> {
         redwire_client(&mut *self.0.lock().await)?.query(sql).await
     }
-
     async fn query_with(&self, sql: &str, params: &[Value]) -> Result<QueryResult> {
         redwire_client(&mut *self.0.lock().await)?
             .query_with(sql, params)
             .await
     }
-
     async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         let result = redwire_client(&mut *self.0.lock().await)?
             .bulk_insert(collection, vec![json_value_to_serde(payload)])
@@ -540,7 +496,6 @@ impl Transport for RedWireAdapter {
             id,
         })
     }
-
     async fn bulk_insert(
         &self,
         collection: &str,
@@ -551,13 +506,11 @@ impl Transport for RedWireAdapter {
             .bulk_insert(collection, payloads)
             .await
     }
-
     async fn delete(&self, collection: &str, rid: &str) -> Result<u64> {
         redwire_client(&mut *self.0.lock().await)?
             .delete(collection, rid)
             .await
     }
-
     async fn close(&self) -> Result<()> {
         if let Some(client) = self.0.lock().await.take() {
             client.close().await?;
@@ -606,23 +559,19 @@ fn json_value_to_serde(value: &JsonValue) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
-
     use super::*;
     use crate::bookmark_routing::{BookmarkTarget, CausalReadOptions};
-
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
     #[derive(Debug, Default)]
     struct LocalOnlyTransport {
         queried: AtomicBool,
     }
-
     #[async_trait]
     impl Transport for LocalOnlyTransport {
         fn name(&self) -> &'static str {
             "local-only-test"
         }
-
         async fn query(&self, sql: &str) -> Result<QueryResult> {
             self.queried.store(true, Ordering::Release);
             Ok(QueryResult {
@@ -633,15 +582,12 @@ mod tests {
                 notice: None,
             })
         }
-
         async fn query_with(&self, _sql: &str, _params: &[Value]) -> Result<QueryResult> {
             unreachable!("not used by the consistency contract")
         }
-
         async fn insert(&self, _collection: &str, _payload: &JsonValue) -> Result<InsertResult> {
             unreachable!("not used by the consistency contract")
         }
-
         async fn bulk_insert(
             &self,
             _collection: &str,
@@ -649,27 +595,23 @@ mod tests {
         ) -> Result<BulkInsertResult> {
             unreachable!("not used by the consistency contract")
         }
-
         async fn delete(&self, _collection: &str, _rid: &str) -> Result<u64> {
             unreachable!("not used by the consistency contract")
         }
-
         async fn close(&self) -> Result<()> {
             Ok(())
         }
     }
-
     #[tokio::test]
     async fn local_only_transport_executes_local_reads() {
         let transport = LocalOnlyTransport::default();
         let result = transport
             .query_with_options("SELECT 1", QueryOptions::local())
             .await
-            .expect("local consistency is supported");
+            .expect("");
         assert_eq!(result.statement, "SELECT 1");
         assert!(transport.queried.load(Ordering::Acquire));
     }
-
     #[tokio::test]
     async fn local_only_transport_rejects_unenforceable_consistency() {
         let cases = [
@@ -680,7 +622,6 @@ mod tests {
                 CausalReadOptions::with_deadline(Duration::from_millis(10)),
             ),
         ];
-
         for options in cases {
             let transport = LocalOnlyTransport::default();
             let error = transport

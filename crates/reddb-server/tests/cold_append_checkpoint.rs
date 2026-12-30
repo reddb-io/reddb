@@ -52,10 +52,7 @@ fn runtime_audit_append_after_reopen_has_bounded_checkpoint_cost() {
         let after = pager.cache_stats();
         let reads = after.hits + after.misses - before.hits - before.misses;
         eprintln!("runtime_audit_checkpoint_page_reads={reads}");
-        assert!(
-            reads < 512,
-            "runtime audit append revisited {reads} historical pages"
-        );
+        assert!(reads < 512);
         let manager = store.get_collection("red.control_events").unwrap();
         assert_eq!(manager.count(), 2049 + round);
         assert_eq!(
@@ -112,10 +109,7 @@ fn cold_unindexed_append_checkpoint_does_not_revisit_historical_pages() {
         let after = store.pager().unwrap().cache_stats();
         let reads = after.hits + after.misses - before.hits - before.misses;
         eprintln!("cold_append_checkpoint_page_reads={reads}");
-        assert!(
-            reads < 512,
-            "one appended row revisited {reads} historical pages"
-        );
+        assert!(reads < 512);
     }
     drop(store);
     let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
@@ -166,13 +160,13 @@ fn borrowed_and_weak_backing_sources_prevent_exclusive_publication() {
     let root = manager.backing_root_page().unwrap();
     let (base, overlay) = manager.current_backing_overlay().unwrap();
     assert!(manager
-        .try_with_unshared_backing::<()>(root, || panic!("borrowed base must exclude mutation"))
+        .try_with_unshared_backing::<()>(root, || panic!())
         .is_none());
     let weak = std::sync::Arc::downgrade(&base);
     drop(base);
     drop(overlay);
     assert!(manager
-        .try_with_unshared_backing::<()>(root, || panic!("weak base may acquire a reader"))
+        .try_with_unshared_backing::<()>(root, || panic!())
         .is_none());
     drop(weak);
     assert_eq!(
@@ -193,7 +187,7 @@ fn cold_updates_deletes_and_keyed_inserts_keep_the_replacement_path() {
     store.persist().unwrap();
     let mut updated = row(1);
     let reddb_server::storage::EntityData::Row(data) = &mut updated.data else {
-        panic!("row")
+        panic!()
     };
     data.named
         .as_mut()
@@ -207,7 +201,7 @@ fn cold_updates_deletes_and_keyed_inserts_keep_the_replacement_path() {
     assert!(store.delete("audit_events", EntityId::new(2)).unwrap());
     let mut keyed = row(33);
     let reddb_server::storage::EntityData::Row(data) = &mut keyed.data else {
-        panic!("row")
+        panic!()
     };
     data.named
         .as_mut()
@@ -262,7 +256,7 @@ fn cold_sparse_append_recovers_after_interrupted_root_split() {
             "audit_events",
         );
         store.persist().unwrap();
-        panic!("sparse root-split failpoint was not reached");
+        panic!();
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("crash.rdb");
@@ -275,25 +269,17 @@ fn cold_sparse_append_recovers_after_interrupted_root_split() {
         .env(CHILD, &path)
         .output()
         .unwrap();
-    assert_eq!(
-        child.status.code(),
-        Some(176),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
+    assert_eq!(child.status.code(), Some(176));
     let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
     assert_eq!(
         reopened.get_collection("audit_events").unwrap().count(),
         264
     );
     for id in 1..=264 {
-        assert!(
-            reopened
-                .try_get("audit_events", EntityId::new(id), 65536)
-                .unwrap()
-                .is_some(),
-            "lost acknowledged row {id}"
-        );
+        assert!(reopened
+            .try_get("audit_events", EntityId::new(id), 65536)
+            .unwrap()
+            .is_some());
     }
     reopened.persist().unwrap();
 }

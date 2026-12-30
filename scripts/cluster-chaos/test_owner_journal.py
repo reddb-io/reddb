@@ -2,16 +2,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-
 from owner_journal import Journal
-
-
 class JournalTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.log = Journal(Path(temp.name) / "client.jsonl")
-
     def test_requires_a_success_and_rejects_wrong_contents(self):
         with self.assertRaises(AssertionError):
             self.log.check([])
@@ -24,7 +20,6 @@ class JournalTest(unittest.TestCase):
                         rows + [(3, "three")], rows + [(4, "four")]):
             with self.subTest(corrupt=corrupt), self.assertRaises(AssertionError):
                 self.log.check(corrupt)
-
     def test_uncertain_can_resolve_either_way_but_all_copies_must_agree(self):
         self.log.record(1, "one", "ack")
         self.log.record(2, "two", "uncertain")
@@ -34,7 +29,6 @@ class JournalTest(unittest.TestCase):
         for variant in (rows[:1], rows + [(3, "three")], rows + [(2, "two")]):
             with self.subTest(variant=variant), self.assertRaises(AssertionError):
                 self.log.check(variant)
-
     def test_lost_response_and_retry_preserve_both_observations(self):
         self.log.record(1, "one", "uncertain")
         with self.assertRaises(AssertionError):
@@ -46,7 +40,5 @@ class JournalTest(unittest.TestCase):
         events = [json.loads(line) for line in self.log.path.read_text().splitlines()]
         self.assertEqual([e["outcome"] for e in events], ["uncertain", "ack"])
         self.assertEqual(events[0]["op"], events[1]["op"])
-
-
 if __name__ == "__main__":
     unittest.main()

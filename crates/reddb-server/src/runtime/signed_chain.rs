@@ -143,15 +143,12 @@ mod tests {
         verify_insert, InsertSignatureFields, SignedWriteError, SignerRegistry,
     };
     use ed25519_dalek::{Signer, SigningKey};
-
     fn signing_key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
-
     fn pubkey_of(sk: &SigningKey) -> [u8; SIGNER_PUBKEY_LEN] {
         sk.verifying_key().to_bytes()
     }
-
     fn build_signed_chain<const N: usize>(sk: &SigningKey, payloads: [&[u8]; N]) -> Vec<Block> {
         let mut out: Vec<Block> = Vec::new();
         let mut prev = GENESIS_PREV_HASH;
@@ -199,7 +196,6 @@ mod tests {
         }
         out
     }
-
     #[test]
     fn reserved_columns_signed_chain_is_union() {
         assert_eq!(RESERVED_COLUMNS_SIGNED_CHAIN.len(), 6);
@@ -211,13 +207,9 @@ mod tests {
             RESERVED_SIGNER_PUBKEY_COL,
             RESERVED_SIGNATURE_COL,
         ] {
-            assert!(
-                RESERVED_COLUMNS_SIGNED_CHAIN.contains(&col),
-                "missing reserved column {col}"
-            );
+            assert!(RESERVED_COLUMNS_SIGNED_CHAIN.contains(&col));
         }
     }
-
     #[test]
     fn genesis_uses_null_pubkey_and_signature() {
         let fields = genesis_signed_fields(1_700_000_000_000);
@@ -227,7 +219,7 @@ mod tests {
             .unwrap();
         match &pk.1 {
             Value::Blob(b) => assert_eq!(&b[..], &GENESIS_SIGNER_PUBKEY[..]),
-            other => panic!("signer_pubkey must be Blob, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let sig = fields
             .iter()
@@ -238,12 +230,11 @@ mod tests {
                 assert_eq!(b.len(), SIGNATURE_LEN);
                 assert!(b.iter().all(|x| *x == 0));
             }
-            other => panic!("signature must be Blob, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let height = fields.iter().find(|(k, _)| k == COL_BLOCK_HEIGHT).unwrap();
         assert_eq!(height.1, Value::UnsignedInteger(0));
     }
-
     #[test]
     fn hash_binds_signer_pubkey_and_signature() {
         let sk = signing_key(7);
@@ -263,17 +254,15 @@ mod tests {
             make_signed_block_reserved_fields(GENESIS_PREV_HASH, 1, 42, payload, pk_tampered, sig);
         assert_ne!(hash_with_sig, hash_pk_tampered);
     }
-
     #[test]
     fn valid_signed_chain_verifies_ok() {
         let sk = signing_key(3);
         let chain = build_signed_chain(&sk, [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()]);
         let out = verify_chain_with_signatures(&chain);
-        assert!(out.ok, "{out:?}");
+        assert!(out.ok);
         assert_eq!(out.checked, 4);
         assert!(out.first_bad_height.is_none());
     }
-
     #[test]
     fn tampering_signer_pubkey_fails_at_block_height() {
         let sk = signing_key(4);
@@ -286,7 +275,6 @@ mod tests {
         assert!(!out.ok);
         assert_eq!(out.first_bad_height, Some(2));
     }
-
     #[test]
     fn tampering_signature_with_recomputed_hash_caught_by_sig_reverify() {
         let sk = signing_key(5);
@@ -322,12 +310,8 @@ mod tests {
         let out = verify_chain_with_signatures(&chain);
         assert!(!out.ok);
         assert_eq!(out.first_bad_height, Some(2));
-        assert!(
-            out.signature_failure,
-            "expected signature_failure, got {out:?}"
-        );
+        assert!(out.signature_failure);
     }
-
     #[test]
     fn composition_chain_fail_then_sig_fail_atomic_reject() {
         let sk = signing_key(8);
@@ -357,7 +341,6 @@ mod tests {
         )
         .unwrap();
     }
-
     #[test]
     fn missing_signature_fields_typed_error() {
         let registry = SignerRegistry::default();
@@ -368,10 +351,9 @@ mod tests {
                 assert!(fields.contains(&RESERVED_SIGNER_PUBKEY_COL));
                 assert!(fields.contains(&RESERVED_SIGNATURE_COL));
             }
-            other => panic!("expected MissingSignatureFields, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn genesis_marker_recognised() {
         assert!(is_genesis_signed_marker(

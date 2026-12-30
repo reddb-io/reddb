@@ -28,7 +28,7 @@ struct Server {
 impl Server {
     fn new() -> Self {
         let server = Self {
-            runtime: RedDBRuntime::in_memory().expect("runtime"),
+            runtime: RedDBRuntime::in_memory().expect(""),
             comments: 0,
         };
         for sql in SETUP {
@@ -37,11 +37,9 @@ impl Server {
         server.answer(SESSIONS);
         server
     }
-
     fn answer(&self, sql: &str) -> Vec<String> {
         self.with_params(sql, &[])
     }
-
     fn with_params(&self, sql: &str, params: &[Value]) -> Vec<String> {
         let result = if params.is_empty() {
             self.runtime.execute_query(sql)
@@ -51,24 +49,20 @@ impl Server {
         let result = result.unwrap_or_else(|error| panic!("{sql}: {error}"));
         rows(&result.result.records)
     }
-
     fn own_answer(&mut self, sql: &str) -> Vec<String> {
         self.comments += 1;
         self.answer(&format!("{sql} -- {}", self.comments))
     }
-
     fn restore_sessions(&self) {
         self.answer("DELETE FROM sessions");
         self.answer("DELETE FROM copied");
         self.answer(SESSIONS);
     }
-
     fn rows_after(&mut self, sql: &str) -> [Vec<String>; 2] {
         self.restore_sessions();
         self.answer(sql);
         self.tables()
     }
-
     fn tables(&mut self) -> [Vec<String>; 2] {
         [
             self.own_answer("SELECT s, who, n, tag FROM sessions"),
@@ -194,11 +188,7 @@ fn a_repeated_read_uses_its_own_values() {
     for (statement, first, other) in READS {
         let (first, other) = (fill(statement, first), fill(statement, other));
         for (run, sql) in runs(&first, &other).into_iter().enumerate() {
-            assert_eq!(
-                server.answer(sql),
-                server.own_answer(sql),
-                "run {run}: {sql}"
-            );
+            assert_eq!(server.answer(sql), server.own_answer(sql));
         }
     }
 }
@@ -211,7 +201,7 @@ fn a_repeated_write_changes_only_its_own_rows() {
         for (run, sql) in runs(&first, &other).into_iter().enumerate() {
             let rows = server.rows_after(sql);
             let own_rows = server.rows_after(&format!("{sql} -- own {run}"));
-            assert_eq!(rows, own_rows, "run {run}: {sql}");
+            assert_eq!(rows, own_rows);
         }
     }
 }
@@ -221,7 +211,7 @@ fn a_quote_after_a_backslash_does_not_end_the_text() {
     let server = Server::new();
     server.answer("SELECT s FROM sessions WHERE tag = 'x' AND tag <> 'q'");
     let sql = r"SELECT s FROM sessions WHERE tag = 'x\' AND tag <> 'q'";
-    assert!(server.runtime.execute_query(sql).is_err(), "{sql}");
+    assert!(server.runtime.execute_query(sql).is_err());
 }
 
 #[test]
@@ -233,8 +223,7 @@ fn a_prepared_statement_uses_the_given_values_or_refuses_them() {
         let prepared = registry
             .prepare_auto_parameterized(&server.runtime, &sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert_eq!(prepared.parameter_count, *count, "{sql}");
-
+        assert_eq!(prepared.parameter_count, *count);
         server.restore_sessions();
         let before = server.tables();
         let values = other.iter().map(|value| given(value)).collect();
@@ -243,15 +232,15 @@ fn a_prepared_statement_uses_the_given_values_or_refuses_them() {
         let after = server.tables();
         if *count == 0 {
             let error = result.err().unwrap_or_else(|| panic!("{sql}: ran"));
-            assert!(error.to_string().contains("takes no values"), "{error}");
-            assert_eq!(after, before, "{sql}");
+            assert!(error.to_string().contains("takes no values"));
+            assert_eq!(after, before);
             continue;
         }
         let result = result.unwrap_or_else(|error| panic!("{sql}: {error}"));
         server.restore_sessions();
         let own = server.own_answer(&fill(statement, other));
-        assert_eq!(rows(&result.result.records), own, "{sql}");
-        assert_eq!(after, server.tables(), "{sql}");
+        assert_eq!(rows(&result.result.records), own);
+        assert_eq!(after, server.tables());
     }
 }
 
@@ -261,7 +250,7 @@ fn given(value: &str) -> ParamValue {
         "true" => ParamValue::Bool(true),
         "false" => ParamValue::Bool(false),
         text if text.starts_with('\'') => ParamValue::Text(text.trim_matches('\'').to_string()),
-        number => ParamValue::Int64(number.parse().expect("a number")),
+        number => ParamValue::Int64(number.parse().expect("")),
     }
 }
 
@@ -276,13 +265,9 @@ fn a_filter_on_a_view_is_kept() {
     ] {
         let sql = format!("SELECT * FROM {view} WHERE {column} = $1");
         let own = server.own_answer(&format!("SELECT * FROM {view} WHERE {column} = {value}"));
-        assert_eq!(own.len(), rows, "{sql}");
+        assert_eq!(own.len(), rows);
         for _ in 0..2 {
-            assert_eq!(
-                server.with_params(&sql, &[Value::Integer(value)]),
-                own,
-                "{sql}"
-            );
+            assert_eq!(server.with_params(&sql, &[Value::Integer(value)]), own);
         }
         assert_eq!(
             server.answer(&format!("SELECT * FROM {view} WHERE {column} = {value}")),

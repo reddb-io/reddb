@@ -1,5 +1,4 @@
 """Benchmark signed KV counters against a fresh local server, then verify crash recovery."""
-
 import argparse
 import json
 import os
@@ -11,30 +10,20 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
-
 from compare import ProtocolError, RedClient, percentile
-
 WORKERS = 8
 OPERATIONS = 256
 COLLECTION = "cnt"
-
-
 def client(port):
     connection = RedClient("127.0.0.1", port, COLLECTION, query=True)
     connection.connection.sock.settimeout(120)
     return connection
-
-
 def query(connection, statement):
     result = connection.request("POST", "/query", {"query": statement})
     return result["result"]["records"][0]["values"]
-
-
 def value(connection, statement):
     raw = query(connection, statement)["value"]
     return int(raw["$int"]) if isinstance(raw, dict) else raw
-
-
 @contextmanager
 def server(binary, directory, port):
     environment = dict(os.environ, REDDB_DURABILITY="sync", REDDB_DURABILITY_MODE="sync",
@@ -60,8 +49,6 @@ def server(binary, directory, port):
     finally:
         process.kill()
         process.wait(timeout=15)
-
-
 def measure(port, verb, keys, refresh):
     sign = 1 if verb == "INCR" else -1
     suffix = " EXPIRE 600000 ms" if refresh else ""
@@ -72,7 +59,6 @@ def measure(port, verb, keys, refresh):
             query(admin, f"KV PUT cnt.{key} = 0 EXPIRE 600000 ms{tag_clause}")
     started = []
     gate = threading.Barrier(WORKERS + 1, action=lambda: started.append(time.perf_counter_ns()))
-
     def lane(worker):
         key = names[worker % keys]
         results = []
@@ -84,7 +70,6 @@ def measure(port, verb, keys, refresh):
                 count = value(connection, f"KV {verb} cnt.{key}{suffix}")
                 results.append((count, (time.perf_counter_ns() - begin) / 1e6))
         return key, results
-
     with ThreadPoolExecutor(WORKERS) as pool:
         futures = [pool.submit(lane, worker) for worker in range(WORKERS)]
         gate.wait(timeout=30)
@@ -104,8 +89,6 @@ def measure(port, verb, keys, refresh):
     sample = dict(verb=verb, workers=WORKERS, keys=keys, refresh_ttl=refresh, ops=OPERATIONS,
                   elapsed_ms=elapsed_ms, p99_ms=percentile(latencies, 0.99))
     return sample, expected
-
-
 def run(binary, directory, legacy_step):
     with socket.socket() as picker:
         picker.bind(("127.0.0.1", 0))
@@ -151,8 +134,6 @@ def run(binary, directory, legacy_step):
         assert value(admin, "KV INCR cnt.ttl") == 1
     return dict(cases=samples, recovered_keys=len(expected), large_step=expected_step,
                 ttl_restart=True, overflow_unchanged=True)
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)

@@ -8,34 +8,28 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
-
 typedef ssize_t (*write_fn)(int, const void *, size_t);
 typedef ssize_t (*pwrite_fn)(int, const void *, size_t, off_t);
 typedef int (*fsync_fn)(int);
 typedef int (*rename_fn)(const char *, const char *);
-
 static write_fn real_write = NULL;
 static pwrite_fn real_pwrite = NULL;
 static fsync_fn real_fsync = NULL;
 static fsync_fn real_fdatasync = NULL;
 static rename_fn real_rename = NULL;
-
 static int g_active = 0;
 static uint64_t g_seed = 0;
 static int g_powercut = 0;
 static uint64_t g_kill_after = 0;
 static uint64_t g_eio_ppm = 0;
 static uint64_t g_short_ppm = 0;
-
 static uint64_t g_counter = 0;
-
 static uint64_t splitmix64(uint64_t x) {
   x += 0x9E3779B97F4A7C15ULL;
   x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
   x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
   return x ^ (x >> 31);
 }
-
 static uint64_t env_u64(const char *name, uint64_t fallback) {
   const char *raw = getenv(name);
   if (raw == NULL || raw[0] == '\0') {
@@ -43,7 +37,6 @@ static uint64_t env_u64(const char *name, uint64_t fallback) {
   }
   return strtoull(raw, NULL, 10);
 }
-
 static void resolve_reals(void) {
   if (real_write == NULL) {
     real_write = (write_fn)dlsym(RTLD_NEXT, "write");
@@ -53,10 +46,8 @@ static void resolve_reals(void) {
     real_rename = (rename_fn)dlsym(RTLD_NEXT, "rename");
   }
 }
-
 __attribute__((constructor)) static void unreliable_init(void) {
   resolve_reals();
-
   const char *seed_raw = getenv("UNRELIABLE_SEED");
   if (seed_raw == NULL || seed_raw[0] == '\0') {
     g_active = 0;
@@ -67,7 +58,6 @@ __attribute__((constructor)) static void unreliable_init(void) {
   g_powercut = env_u64("UNRELIABLE_POWERCUT", 0) != 0;
   g_eio_ppm = env_u64("UNRELIABLE_EIO_PPM", 0);
   g_short_ppm = env_u64("UNRELIABLE_SHORT_PPM", 0);
-
   uint64_t explicit_kill = env_u64("UNRELIABLE_KILL_AFTER", 0);
   if (explicit_kill > 0) {
     g_kill_after = explicit_kill;
@@ -81,7 +71,6 @@ __attribute__((constructor)) static void unreliable_init(void) {
     g_kill_after = 0;
   }
 }
-
 static int eligible_fd(int fd) {
   if (!g_active || fd < 3) {
     return 0;
@@ -92,13 +81,11 @@ static int eligible_fd(int fd) {
   }
   return S_ISREG(st.st_mode) ? 1 : 0;
 }
-
 static void maybe_powercut(uint64_t index) {
   if (g_kill_after != 0 && index == g_kill_after) {
     raise(SIGKILL);
   }
 }
-
 static int inject_eio(uint64_t index) {
   if (g_eio_ppm == 0) {
     return 0;
@@ -106,7 +93,6 @@ static int inject_eio(uint64_t index) {
   uint64_t r = splitmix64(g_seed ^ (index * 0x9E3779B97F4A7C15ULL));
   return (r % 1000000ULL) < g_eio_ppm;
 }
-
 static int inject_short(uint64_t index) {
   if (g_short_ppm == 0) {
     return 0;
@@ -114,7 +100,6 @@ static int inject_short(uint64_t index) {
   uint64_t r = splitmix64((g_seed + 0x5BD1E995ULL) ^ (index * 0xD6E8FEB86659FD93ULL));
   return (r % 1000000ULL) < g_short_ppm;
 }
-
 ssize_t write(int fd, const void *buf, size_t count) {
   resolve_reals();
   if (!eligible_fd(fd)) {
@@ -135,7 +120,6 @@ ssize_t write(int fd, const void *buf, size_t count) {
   }
   return real_write(fd, buf, count);
 }
-
 ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
   resolve_reals();
   if (!eligible_fd(fd)) {
@@ -156,11 +140,9 @@ ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
   }
   return real_pwrite(fd, buf, count, offset);
 }
-
 ssize_t pwrite64(int fd, const void *buf, size_t count, off_t offset) {
   return pwrite(fd, buf, count, offset);
 }
-
 int fsync(int fd) {
   resolve_reals();
   if (!eligible_fd(fd)) {
@@ -174,7 +156,6 @@ int fsync(int fd) {
   }
   return real_fsync(fd);
 }
-
 int fdatasync(int fd) {
   resolve_reals();
   if (!eligible_fd(fd)) {
@@ -188,7 +169,6 @@ int fdatasync(int fd) {
   }
   return real_fdatasync(fd);
 }
-
 int rename(const char *oldpath, const char *newpath) {
   resolve_reals();
   if (!g_active) {

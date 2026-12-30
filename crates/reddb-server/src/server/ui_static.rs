@@ -39,42 +39,36 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
-
     fn bundle() -> TempDir {
-        let dir = TempDir::new().expect("tempdir");
+        let dir = TempDir::new().expect("");
         fs::write(dir.path().join("index.html"), b"<html>red-ui</html>").unwrap();
         fs::write(dir.path().join("app.js"), b"console.log('ui')").unwrap();
         fs::create_dir(dir.path().join("assets")).unwrap();
         fs::write(dir.path().join("assets/style.css"), b"body{}").unwrap();
         dir
     }
-
     #[test]
     fn root_serves_index_html() {
         let dir = bundle();
-        let resp = serve_bundle_asset(dir.path(), "/").expect("index served");
+        let resp = serve_bundle_asset(dir.path(), "/").expect("");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.content_type, "text/html; charset=utf-8");
         assert_eq!(resp.body.as_ref(), b"<html>red-ui</html>");
     }
-
     #[test]
     fn named_asset_is_served_with_content_type() {
         let dir = bundle();
-        let resp = serve_bundle_asset(dir.path(), "/app.js").expect("js served");
+        let resp = serve_bundle_asset(dir.path(), "/app.js").expect("");
         assert_eq!(resp.content_type, "text/javascript; charset=utf-8");
         assert_eq!(resp.body.as_ref(), b"console.log('ui')");
-
-        let css = serve_bundle_asset(dir.path(), "/assets/style.css").expect("css served");
+        let css = serve_bundle_asset(dir.path(), "/assets/style.css").expect("");
         assert_eq!(css.content_type, "text/css; charset=utf-8");
     }
-
     #[test]
     fn missing_asset_returns_none() {
         let dir = bundle();
         assert!(serve_bundle_asset(dir.path(), "/nope.js").is_none());
     }
-
     #[test]
     fn traversal_is_refused() {
         let dir = bundle();
@@ -82,7 +76,6 @@ mod tests {
         assert!(serve_bundle_asset(dir.path(), "/assets/../../etc/passwd").is_none());
         assert!(safe_relative_path("/a/./b").is_none());
     }
-
     #[test]
     fn bundle_asset_exists_tracks_real_files_only() {
         let dir = bundle();

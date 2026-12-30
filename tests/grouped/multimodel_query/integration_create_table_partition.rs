@@ -26,7 +26,7 @@ fn create_table_accepts_partition_by_range() {
             }),
             ..Default::default()
         })
-        .expect("partitioned table should land via app-level port");
+        .expect("");
 }
 
 #[test]
@@ -40,5 +40,5 @@ fn create_table_accepts_tenant_by() {
             tenant_by: Some("tenant_id".to_string()),
             ..Default::default()
         })
-        .expect("tenant-scoped table should land via app-level port");
+        .expect("");
 }

@@ -157,7 +157,6 @@ impl Default for PagerConfig {
 
 pub trait WalBarrier {
     fn flush_until(&self, lsn: u64) -> std::io::Result<()>;
-
     fn validate_page_lsn(&self, lsn: u64, checkpoint_lsn: u64) -> std::io::Result<()> {
         if lsn <= checkpoint_lsn {
             return Ok(());
@@ -167,45 +166,34 @@ pub trait WalBarrier {
             "page LSN has no durable WAL authority",
         ))
     }
-
     fn needs_page_image(&self, _page_id: u32) -> std::io::Result<bool> {
         Ok(false)
     }
-
     fn capture_page_image(&self, _page: &Page) -> std::io::Result<()> {
         Ok(())
     }
-
     fn reserve_pages(&self, _start: u32, _count: u32) -> std::io::Result<()> {
         Ok(())
     }
-
     fn flush_page_ownership(&self) -> std::io::Result<()> {
         Ok(())
     }
-
     fn detach_free_pages(&self, _pages: &[u32]) -> std::io::Result<()> {
         Ok(())
     }
-
     fn has_page_ownership_journal(&self) -> std::io::Result<bool> {
         Ok(false)
     }
-
     fn retire_pages(&self, _pages: &[u32]) -> std::io::Result<()> {
         Ok(())
     }
-
     fn retire_deferred_page(&self, page_id: u32) -> std::io::Result<()> {
         self.retire_pages(&[page_id])
     }
-
     fn generation_published(&self) {}
-
     fn unpublished_reservation(&self, _page_id: u32) -> bool {
         false
     }
-
     fn unpublished_overwrite(&self, _page_id: u32) -> bool {
         false
     }
@@ -284,11 +272,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         wal: W,
         create: bool,
     ) -> Result<Self, PagerError> {
-        if create && file.file_len()? != 0 {
-            return Err(PagerError::InvalidDatabase(
-                "new pager file is not empty".into(),
-            ));
-        }
+        crate::bail_if!(
+            create && file.file_len()? != 0,
+            PagerError::InvalidDatabase("new pager file is not empty".into(),)
+        );
         let pager = Self {
             path,
             file: RwLock::new(file),
@@ -323,7 +310,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(pager)
     }
-
     pub fn wal_barrier(&self) -> &W {
         &self.wal
     }
@@ -332,20 +318,16 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         self.required_capabilities_cache
             .load(std::sync::atomic::Ordering::Acquire)
     }
-
     pub fn lock_ownership_mutations(&self) -> parking_lot::ReentrantMutexGuard<'_, ()> {
         self.ownership_mutations.lock()
     }
-
     pub fn try_read_page(&self, page_id: u32) -> Result<Option<Page>, PagerError> {
         Ok(self.try_read_page_observed(page_id)?.map(|(page, _)| page))
     }
-
     pub fn try_read_page_observed(&self, page_id: u32) -> Result<Option<(Page, bool)>, PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
         self.read_page_now(page_id, true, None)
     }
-
     pub fn try_read_page_with_strategy(
         &self,
         page_id: u32,
@@ -355,7 +337,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .try_read_page_with_strategy_observed(page_id, strategy)?
             .map(|(page, _)| page))
     }
-
     pub fn try_read_page_with_strategy_observed(
         &self,
         page_id: u32,
@@ -372,7 +353,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         self.read_page_now(page_id, true, Some(strategy))
     }
-
     pub fn try_with_read_page<R>(
         &self,
         page_id: u32,
@@ -382,7 +362,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .try_with_read_page_observed(page_id, read)?
             .map(|(value, _)| value))
     }
-
     pub fn try_with_read_page_observed<R>(
         &self,
         page_id: u32,
@@ -397,11 +376,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let mut read = Some(read);
         self.with_read_page_now(page_id, &mut read)
     }
-
     pub fn wait_to_retry_read(&self) {
         std::thread::sleep(EVICTION_WRITE_POLL);
     }
-
     fn read_outside_epoch(
         &self,
         page_id: u32,
@@ -424,7 +401,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         page.map(|page| Some((page, false)))
     }
-
     pub fn fence_interrupted_ownership(&self) {
         self.writeback_failed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -437,11 +413,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     pub fn with_file_shared<T>(&self, operation: impl FnOnce(&F) -> T) -> Result<T, PagerError> {
         Ok(operation(&*self.file_read()?))
     }
-
     fn initialize(&self) -> Result<(), PagerError> {
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let initial_page_count = FIRST_ALLOCATABLE_PAGE;
         let header_page = Page::new_header_page(initial_page_count);
         self.header_write()?.page_count = initial_page_count;
@@ -461,38 +434,30 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             std::sync::atomic::Ordering::Release,
         );
         self.sync()?;
-
         Ok(())
     }
-
     fn header_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, DatabaseHeader>, PagerError> {
         self.superblock_slots_synced
             .store(0, std::sync::atomic::Ordering::Release);
         self.header.write().map_err(|_| PagerError::LockPoisoned)
     }
-
     fn header_read(&self) -> Result<std::sync::RwLockReadGuard<'_, DatabaseHeader>, PagerError> {
         self.header.read().map_err(|_| PagerError::LockPoisoned)
     }
-
     fn freelist_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, FreeList>, PagerError> {
         self.freelist.write().map_err(|_| PagerError::LockPoisoned)
     }
-
     pub(super) fn file_read(&self) -> Result<std::sync::RwLockReadGuard<'_, F>, PagerError> {
         self.file.read().map_err(|_| PagerError::LockPoisoned)
     }
-
     pub(super) fn file_write(&self) -> Result<std::sync::RwLockWriteGuard<'_, F>, PagerError> {
         self.file.write().map_err(|_| PagerError::LockPoisoned)
     }
-
     fn header_dirty_lock(&self) -> Result<std::sync::MutexGuard<'_, bool>, PagerError> {
         self.header_dirty
             .lock()
             .map_err(|_| PagerError::LockPoisoned)
     }
-
     fn read_superblock_zone(&self) -> Result<[u8; SUPERBLOCK_ZONE_SIZE], PagerError> {
         let mut file = self.file_write()?;
         Ok(pager_io::read_superblock_zone(&mut *file)?)
@@ -502,36 +467,37 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let zone = self.read_superblock_zone()?;
         let selection = reddb_file::select_paged_superblock(&zone)
             .ok_or_else(|| PagerError::SuperblockZoneUnrecoverable(self.path.clone()))?;
-
         let start = selection.copy_index * SUPERBLOCK_SLOT_SIZE;
         let mut image = [0u8; SUPERBLOCK_SLOT_SIZE];
         image.copy_from_slice(&zone[start..start + SUPERBLOCK_SLOT_SIZE]);
         Ok((selection, image))
     }
-
     fn ensure_phase3_dwb_zone_layout(&self) -> Result<(), PagerError> {
         let (_, image) = self.newest_superblock()?;
         let header = reddb_file::decode_published_database_header(&image)
             .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?;
-        if header.is_recovery_read_only() && !self.config.read_only {
-            return Err(PagerError::InvalidDatabase(
+        crate::bail_if!(
+            header.is_recovery_read_only() && !self.config.read_only,
+            PagerError::InvalidDatabase(
                 "recovered database is read-only; export verified data into a new store".into(),
-            ));
-        }
-        if header.requires_disk_residency() && !self.config.disk_residency && !self.config.read_only
-        {
-            return Err(PagerError::InvalidDatabase(
+            )
+        );
+        crate::bail_if!(
+            header.requires_disk_residency()
+                && !self.config.disk_residency
+                && !self.config.read_only,
+            PagerError::InvalidDatabase(
                 "prepared disk-resident database requires a disk-resident writer".into(),
-            ));
-        }
-        if header.version < PHASE3_DWB_ZONE_FILE_VERSION {
-            return Err(PagerError::LegacyPagedStore {
+            )
+        );
+        crate::bail_if!(
+            header.version < PHASE3_DWB_ZONE_FILE_VERSION,
+            PagerError::LegacyPagedStore {
                 path: self.path.clone(),
-            });
-        }
+            }
+        );
         Ok(())
     }
-
     fn write_superblock_slot(
         &self,
         slot: &mut [u8; SUPERBLOCK_SLOT_SIZE],
@@ -539,9 +505,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         generation: u64,
     ) -> Result<(), PagerError> {
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         self.record_ownership(|wal| wal.flush_page_ownership())?;
         let mut file = self.file_write()?;
         self.ensure_writeback_available()?;
@@ -568,42 +532,33 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .store(0, std::sync::atomic::Ordering::Release);
         self.commit_superblock_locked(mutate)
     }
-
     fn commit_superblock_locked(
         &self,
         mutate: impl FnOnce(&mut [u8; SUPERBLOCK_SLOT_SIZE]) -> Result<(), PagerError>,
     ) -> Result<(), PagerError> {
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let (newest, mut image) = self.newest_superblock()?;
         mutate(&mut image)?;
         let next_copy = reddb_file::paged_superblock_next_copy(Some(newest));
         self.write_superblock_slot(&mut image, next_copy, newest.generation.saturating_add(1))
     }
-
     pub fn fence_file_format_version(&self, version: u32) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
-        if version == reddb_file::file_format::PAGE_RECOVERY_READ_ONLY_FILE_VERSION {
-            return Err(PagerError::InvalidDatabase(
-                "recovery read-only format is reserved".into(),
-            ));
-        }
-        if !(PHASE3_DWB_ZONE_FILE_VERSION..=reddb_file::PAGE_FILE_VERSION).contains(&version) {
-            return Err(PagerError::InvalidDatabase(
-                "unsupported file format fence".into(),
-            ));
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
+        crate::bail_if!(
+            version == reddb_file::file_format::PAGE_RECOVERY_READ_ONLY_FILE_VERSION,
+            PagerError::InvalidDatabase("recovery read-only format is reserved".into(),)
+        );
+        crate::bail_if!(
+            !(PHASE3_DWB_ZONE_FILE_VERSION..=reddb_file::PAGE_FILE_VERSION).contains(&version),
+            PagerError::InvalidDatabase("unsupported file format fence".into(),)
+        );
         let current = self.header_read()?.clone();
-        if version < current.version {
-            return Err(PagerError::InvalidDatabase(
-                "file format downgrade is not supported".into(),
-            ));
-        }
+        crate::bail_if!(
+            version < current.version,
+            PagerError::InvalidDatabase("file format downgrade is not supported".into(),)
+        );
         let legacy_disk_residency =
             reddb_file::file_format::page_format_is_disk_resident(current.version);
         let required_capabilities = current.required_capabilities
@@ -620,11 +575,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             } else {
                 required_capabilities & reddb_file::FILE_CAPABILITY_DISK_RESIDENCY != 0
             };
-        if requires_disk_residency && !self.config.disk_residency {
-            return Err(PagerError::InvalidDatabase(
+        crate::bail_if!(
+            requires_disk_residency && !self.config.disk_residency,
+            PagerError::InvalidDatabase(
                 "disk-residency format requires a disk-resident writer".into(),
-            ));
-        }
+            )
+        );
         if version == current.version && required_capabilities == current.required_capabilities {
             return Ok(());
         }
@@ -662,26 +618,24 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         result
     }
-
     pub fn fence_required_capabilities(&self, capabilities: u64) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let unsupported = capabilities & !reddb_file::FILE_CAPABILITIES_SUPPORTED;
-        if unsupported != 0 {
-            return Err(PagerError::InvalidDatabase(format!(
+        crate::bail_if!(
+            unsupported != 0,
+            PagerError::InvalidDatabase(format!(
                 "unsupported required database capabilities: {unsupported:#018x}"
-            )));
-        }
-
+            ))
+        );
         let current = self.header_read()?.clone();
-        if current.is_recovery_read_only() {
-            return Err(PagerError::InvalidDatabase(
+        crate::bail_if!(
+            current.is_recovery_read_only(),
+            PagerError::InvalidDatabase(
                 "recovery read-only format cannot enable capabilities".into(),
-            ));
-        }
+            )
+        );
         let legacy_disk_residency =
             reddb_file::file_format::page_format_is_disk_resident(current.version);
         let required = current.required_capabilities
@@ -697,18 +651,19 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if required == current.required_capabilities && version == current.version {
             return Ok(());
         }
-        if required & reddb_file::FILE_CAPABILITY_DISK_RESIDENCY != 0 && !self.config.disk_residency
-        {
-            return Err(PagerError::InvalidDatabase(
+        crate::bail_if!(
+            required & reddb_file::FILE_CAPABILITY_DISK_RESIDENCY != 0
+                && !self.config.disk_residency,
+            PagerError::InvalidDatabase(
                 "disk-residency capability requires a disk-resident writer".into(),
-            ));
-        }
-        if self.batch_active()? {
-            return Err(PagerError::InvalidDatabase(
+            )
+        );
+        crate::bail_if!(
+            self.batch_active()?,
+            PagerError::InvalidDatabase(
                 "capability publication requires no active prepared batch".into(),
-            ));
-        }
-
+            )
+        );
         let _publication = self
             .superblock_publication
             .lock()
@@ -736,11 +691,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                             & reddb_file::file_format::FILE_CAPABILITY_DWB_PUBLICATION
                             == 0
                     {
-                        if !self.dwb_enabled {
-                            return Err(PagerError::InvalidDatabase(
+                        crate::bail_if!(
+                            !self.dwb_enabled,
+                            PagerError::InvalidDatabase(
                                 "DWB generation authority requires protected page writes".into(),
-                            ));
-                        }
+                            )
+                        );
                         reddb_file::file_format::set_database_header_dwb_publication(image, None)
                             .map_err(|error| PagerError::InvalidDatabase(error.to_string()))?;
                     }
@@ -760,10 +716,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         result
     }
-
     fn load_header(&self) -> Result<(), PagerError> {
         let (_, image) = self.newest_superblock()?;
-
         let mut decoded_header = reddb_file::decode_published_database_header(&image)
             .map_err(|err| PagerError::InvalidDatabase(err.to_string()))?;
         let physical_pages = self.file_read()?.file_len()?.div_ceil(PAGE_SIZE as u64);
@@ -792,7 +746,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
         }
         let freelist_head = decoded_header.freelist_head;
-
         {
             let cached_caps = decoded_header.required_capabilities;
             let mut header = self.header_write()?;
@@ -804,15 +757,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             let mut freelist = self.freelist_write()?;
             *freelist = FreeList::from_header(freelist_head, 0);
         }
-
         Ok(())
     }
-
     fn write_header(&self) -> Result<(), PagerError> {
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
-
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let _publication = self
             .superblock_publication
             .lock()
@@ -831,10 +779,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 .min(reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT as u8),
             std::sync::atomic::Ordering::Release,
         );
-
         Ok(())
     }
-
     fn read_page_raw(&self, page_id: u32) -> Result<Page, PagerError> {
         let page = if !self
             .staged_pages_active
@@ -869,7 +815,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(page)
     }
-
     fn read_page_raw_exclusive(&self, page_id: u32) -> Result<Page, PagerError> {
         let mut file = self.file_write()?;
         let staged = self
@@ -892,7 +837,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             )?),
         }
     }
-
     fn read_page_raw_no_checksum(&self, page_id: u32) -> Result<Page, PagerError> {
         let file = self.file_read()?;
         let positional = pager_io::try_read_page_image_at(&*file, page_id);
@@ -905,23 +849,19 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
         }
     }
-
     fn ensure_writeback_available(&self) -> Result<(), PagerError> {
-        if self
-            .writeback_failed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return Err(PagerError::Io(std::io::Error::other(
+        crate::bail_if!(
+            self.writeback_failed
+                .load(std::sync::atomic::Ordering::Acquire),
+            PagerError::Io(std::io::Error::other(
                 "page writeback failed; reopen the database to recover before writing",
-            )));
-        }
+            ))
+        );
         Ok(())
     }
-
     pub fn check_writeback_available(&self) -> Result<(), PagerError> {
         self.ensure_writeback_available()
     }
-
     fn record_ownership(
         &self,
         operation: impl FnOnce(&W) -> std::io::Result<()>,
@@ -933,7 +873,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(())
     }
-
     fn write_evicted_dirty_page(
         &self,
         page: Page,
@@ -944,7 +883,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
-
     fn write_evicted_dirty_page_batch(
         &self,
         page: Page,
@@ -962,12 +900,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         pages.sort_unstable_by_key(|(id, _)| *id);
         self.write_dirty_page_batch(&pages)
     }
-
     fn write_page_raw(&self, page_id: u32, page: &Page) -> Result<(), PagerError> {
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         self.record_ownership(|wal| wal.flush_page_ownership())?;
         let mut file = self.file_write()?;
         self.ensure_writeback_available()?;
@@ -981,11 +916,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(pager_io::write_page(&mut *file, page_id, page)?)
     }
-
     pub fn read_page(&self, page_id: u32) -> Result<Page, PagerError> {
         Ok(self.read_page_observed(page_id)?.0)
     }
-
     pub fn read_page_observed(&self, page_id: u32) -> Result<(Page, bool), PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
         loop {
@@ -995,7 +928,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.wait_to_retry_read();
         }
     }
-
     pub fn with_read_page<R>(
         &self,
         page_id: u32,
@@ -1003,7 +935,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ) -> Result<R, PagerError> {
         Ok(self.with_read_page_observed(page_id, read)?.0)
     }
-
     pub fn with_read_page_observed<R>(
         &self,
         page_id: u32,
@@ -1022,7 +953,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.wait_to_retry_read();
         }
     }
-
     fn with_read_page_now<R, C>(
         &self,
         page_id: u32,
@@ -1060,7 +990,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let value = (read.take().expect("borrowed page callback runs once"))(&page);
         Ok(Some((value, was_hit)))
     }
-
     pub fn read_page_with_strategy(
         &self,
         page_id: u32,
@@ -1068,7 +997,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ) -> Result<Page, PagerError> {
         Ok(self.read_page_with_strategy_observed(page_id, strategy)?.0)
     }
-
     pub fn read_page_with_strategy_observed(
         &self,
         page_id: u32,
@@ -1090,7 +1018,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.wait_to_retry_read();
         }
     }
-
     fn read_page_now(
         &self,
         page_id: u32,
@@ -1120,7 +1047,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         self.read_page_after_cache_miss(page_id, verify, strategy)
     }
-
     fn ask_again_inside_an_epoch<T>(
         &self,
         inside: bool,
@@ -1134,7 +1060,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             _ => None,
         })
     }
-
     fn read_page_after_cache_miss(
         &self,
         page_id: u32,
@@ -1172,14 +1097,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if let Some(dirty_page) = evicted_dirty {
             self.write_evicted_dirty_page(dirty_page, None)?;
         }
-
         Ok(Some((page, false)))
     }
-
     pub fn read_page_no_checksum(&self, page_id: u32) -> Result<Page, PagerError> {
         Ok(self.read_page_no_checksum_observed(page_id)?.0)
     }
-
     pub fn read_page_no_checksum_observed(&self, page_id: u32) -> Result<(Page, bool), PagerError> {
         super::scan_metrics::record(|m| m.logical_page_reads += 1);
         loop {
@@ -1189,11 +1111,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.wait_to_retry_read();
         }
     }
-
     pub fn write_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
         self.write_page_inner(page_id, page, None)
     }
-
     pub fn write_page_with_strategy(
         &self,
         page_id: u32,
@@ -1202,7 +1122,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ) -> Result<(), PagerError> {
         self.write_page_inner(page_id, page, Some(strategy))
     }
-
     fn write_page_inner(
         &self,
         page_id: u32,
@@ -1211,10 +1130,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
-
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         pager_io::check_page_identity(&page, page_id)?;
         let compact = reddb_file::file_format::FILE_CAPABILITY_COMPACT_VALUES;
         if page.right_child() != 0
@@ -1237,25 +1153,18 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 }
             }
         }
-
         Ok(())
     }
-
     pub fn write_page_no_checksum(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
-
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         self.capture_page_before_write(page_id)?;
         if let Some(dirty_page) = self.cache.insert_dirty(page_id, page) {
             self.write_evicted_dirty_page(dirty_page, Some(page_id))?;
         }
-
         Ok(())
     }
-
     fn capture_page_before_write(&self, page_id: u32) -> Result<(), PagerError> {
         let mut required = false;
         self.record_ownership(|wal| {
@@ -1268,13 +1177,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(())
     }
-
     pub fn allocate_page(&self, page_type: PageType) -> Result<Page, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let page_id = if self.batch_active()? {
             let mut header = self.header_write()?;
             let id = header.page_count;
@@ -1299,15 +1205,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 id
             }
         };
-
         let page = Page::new(page_type, page_id);
         if let Some(dirty_page) = self.cache.insert_dirty(page_id, page.clone()) {
             self.write_evicted_dirty_page(dirty_page, Some(page_id))?;
         }
-
         Ok(page)
     }
-
     pub fn allocate_initialized_pages(
         &self,
         page_type: PageType,
@@ -1319,7 +1222,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.allocate_initialized_pages_inner(page_type, count, bypass_cache, false, fill)?;
         Ok(pairs.into_iter().map(|(id, _)| id).collect())
     }
-
     pub fn allocate_initialized_pages_with_digests(
         &self,
         page_type: PageType,
@@ -1329,7 +1231,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ) -> Result<Vec<(u32, [u8; 32])>, PagerError> {
         self.allocate_initialized_pages_inner(page_type, count, bypass_cache, true, fill)
     }
-
     fn allocate_initialized_pages_inner(
         &self,
         page_type: PageType,
@@ -1343,10 +1244,7 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
-
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let mut ids = Vec::with_capacity(count);
         if self.batch_active()? {
             let count_u32 = u32::try_from(count)
@@ -1433,10 +1331,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 ids.extend(start..end);
             }
         }
-
         let mut pages: Vec<Page> = ids.iter().map(|&id| Page::new(page_type, id)).collect();
         fill(&ids, &mut pages);
-
         let digests: Vec<(u32, [u8; 32])> = if compute_digests {
             #[cfg(all(feature = "full", not(target_arch = "wasm32")))]
             {
@@ -1491,7 +1387,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
             ids.iter().map(|&id| (id, [0u8; 32])).collect()
         };
-
         let can_stream_direct = bypass_cache
             && page_type != PageType::Header
             && !self.batch_active()?
@@ -1500,7 +1395,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 .staged_pages_active
                 .load(std::sync::atomic::Ordering::Acquire)
             && (!self.dwb_enabled || ids.iter().all(|&id| self.wal.unpublished_reservation(id)));
-
         if can_stream_direct {
             self.record_ownership(|wal| wal.flush_page_ownership())?;
             for &id in &ids {
@@ -1542,7 +1436,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             drop(file);
             drop(_publication);
         }
-
         for page in pages {
             let pid = page.page_id();
             if let Some(dirty_page) = self.cache.insert_dirty(pid, page) {
@@ -1551,7 +1444,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(digests)
     }
-
     pub fn sync_file_data(&self) -> Result<(), PagerError> {
         self.ensure_writeback_available()?;
         if self.config.read_only {
@@ -1561,7 +1453,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         file.sync_all()?;
         Ok(())
     }
-
     fn read_free_trunk(&self, trunk_id: u32) -> Result<(Page, Vec<u32>), PagerError> {
         let trunk = self.read_page(trunk_id).map_err(|e| match e {
             PagerError::PageNotFound(_) => {
@@ -1569,11 +1460,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
             other => other,
         })?;
-        if trunk.page_id() != trunk_id {
-            return Err(PagerError::InvalidDatabase(
-                "misdirected freelist trunk".into(),
-            ));
-        }
+        crate::bail_if!(
+            trunk.page_id() != trunk_id,
+            PagerError::InvalidDatabase("misdirected freelist trunk".into(),)
+        );
         let mut detached = FreeList::new();
         detached
             .load_from_trunk(&trunk)
@@ -1582,16 +1472,14 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let mut seen = std::collections::HashSet::new();
         let page_count = self.page_count()?;
         while let Some(id) = detached.allocate() {
-            if id < FIRST_ALLOCATABLE_PAGE || id >= page_count || !seen.insert(id) {
-                return Err(PagerError::InvalidDatabase(
-                    "invalid freelist trunk page".into(),
-                ));
-            }
+            crate::bail_if!(
+                id < FIRST_ALLOCATABLE_PAGE || id >= page_count || !seen.insert(id),
+                PagerError::InvalidDatabase("invalid freelist trunk page".into(),)
+            );
             pages.push(id);
         }
         Ok((trunk, pages))
     }
-
     fn take_free_page(&self, freelist: &mut FreeList) -> Result<Option<u32>, PagerError> {
         self.complete_allocation_fence()?;
         if self
@@ -1625,7 +1513,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 .map(Some);
         }
         self.record_ownership(|wal| wal.detach_free_pages(&pages))?;
-
         freelist
             .load_from_trunk(&trunk)
             .map_err(|e| PagerError::InvalidDatabase(format!("Freelist: {}", e)))?;
@@ -1648,13 +1535,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(Some(id))
     }
-
     pub fn reserve_free_pages(&self, max: usize) -> Result<Vec<u32>, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let mut taken = Vec::new();
         if self.batch_active()? {
             return Ok(taken);
@@ -1669,7 +1553,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(taken)
     }
-
     fn allocate_unjournaled_trunk(
         &self,
         freelist: &mut FreeList,
@@ -1703,19 +1586,16 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .store(true, std::sync::atomic::Ordering::Release);
         Ok(id)
     }
-
     pub fn reserve_contig_extent(&self, n_pages: u32) -> Result<ExtentId, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
-        if n_pages == 0 {
-            return Err(PagerError::InvalidDatabase(
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
+        crate::bail_if!(
+            n_pages == 0,
+            PagerError::InvalidDatabase(
                 "contiguous extent must reserve at least one page".to_string(),
-            ));
-        }
-
+            )
+        );
         let start_page = {
             let mut header = self.header_write()?;
             let start = header.page_count;
@@ -1727,7 +1607,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             *self.header_dirty_lock()? = true;
             start
         };
-
         for page_id in start_page..start_page + n_pages {
             let mut page = Page::new(PageType::Vector, page_id);
             page.update_checksum();
@@ -1735,53 +1614,44 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 self.write_evicted_dirty_page(dirty_page, Some(page_id))?;
             }
         }
-
         Ok(ExtentId {
             start_page,
             n_pages,
         })
     }
-
     pub fn free_page(&self, page_id: u32) -> Result<(), PagerError> {
-        if self.batch_active()? {
-            return Err(PagerError::InvalidDatabase(
+        crate::bail_if!(
+            self.batch_active()?,
+            PagerError::InvalidDatabase(
                 "prepared DWB batches cannot retire published pages".into(),
-            ));
-        }
+            )
+        );
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
-
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let mut deferred = self
             .deferred_reclamation
             .lock()
             .map_err(|_| PagerError::LockPoisoned)?;
         if deferred.enabled {
-            if page_id < FIRST_ALLOCATABLE_PAGE || page_id >= self.page_count()? {
-                return Err(PagerError::InvalidDatabase(
-                    "invalid deferred free page".into(),
-                ));
-            }
+            crate::bail_if!(
+                page_id < FIRST_ALLOCATABLE_PAGE || page_id >= self.page_count()?,
+                PagerError::InvalidDatabase("invalid deferred free page".into(),)
+            );
             self.record_ownership(|wal| wal.retire_deferred_page(page_id))?;
             deferred.pending.insert(page_id);
             return Ok(());
         }
         drop(deferred);
-
         self.record_ownership(|wal| wal.retire_pages(&[page_id]))?;
         self.cache.remove(page_id);
         let mut freelist = self.freelist_write()?;
         freelist.free(page_id);
-
         *self.header_dirty_lock()? = true;
         self.superblock_slots_synced
             .store(0, std::sync::atomic::Ordering::Release);
-
         Ok(())
     }
-
     pub fn enable_deferred_reclamation(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.deferred_reclamation
@@ -1790,7 +1660,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .enabled = true;
         Ok(())
     }
-
     pub fn deferred_reclamation_pages(&self) -> Result<(Vec<u32>, Vec<u32>), PagerError> {
         let deferred = self
             .deferred_reclamation
@@ -1801,18 +1670,15 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             deferred.published.iter().copied().collect(),
         ))
     }
-
     pub fn restore_deferred_reclamation(&self, pages: &[u32]) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let count = self.page_count()?;
-        if pages
-            .iter()
-            .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= count)
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid persisted deferred free page".into(),
-            ));
-        }
+        crate::bail_if!(
+            pages
+                .iter()
+                .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= count),
+            PagerError::InvalidDatabase("invalid persisted deferred free page".into(),)
+        );
         let mut deferred = self
             .deferred_reclamation
             .lock()
@@ -1822,7 +1688,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         deferred.held.extend(pages);
         Ok(())
     }
-
     pub fn hold_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let count = self.page_count()?;
@@ -1831,21 +1696,20 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .lock()
             .map_err(|_| PagerError::LockPoisoned)?;
         let mut seen = std::collections::HashSet::with_capacity(pages.len());
-        if !deferred.enabled
-            || pages.iter().any(|id| {
-                *id < FIRST_ALLOCATABLE_PAGE
-                    || *id >= count
-                    || deferred.pending.contains(id)
-                    || !seen.insert(*id)
-            })
-        {
-            return Err(PagerError::InvalidDatabase("invalid held page".into()));
-        }
+        crate::bail_if!(
+            !deferred.enabled
+                || pages.iter().any(|id| {
+                    *id < FIRST_ALLOCATABLE_PAGE
+                        || *id >= count
+                        || deferred.pending.contains(id)
+                        || !seen.insert(*id)
+                }),
+            PagerError::InvalidDatabase("invalid held page".into())
+        );
         deferred.pending.extend(pages);
         deferred.held.extend(pages);
         Ok(())
     }
-
     pub fn name_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let mut deferred = self
@@ -1860,7 +1724,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(())
     }
-
     pub fn release_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let mut deferred = self
@@ -1872,7 +1735,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(())
     }
-
     pub fn held_pages(&self) -> Result<Vec<u32>, PagerError> {
         let deferred = self
             .deferred_reclamation
@@ -1880,7 +1742,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .map_err(|_| PagerError::LockPoisoned)?;
         Ok(deferred.held.iter().copied().collect())
     }
-
     pub fn complete_deferred_publication(
         &self,
         retained: &[u32],
@@ -1888,7 +1749,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ) -> Result<(), PagerError> {
         self.complete_deferred_publication_inner(retained, released, true)
     }
-
     pub fn complete_deferred_publication_already_retired(
         &self,
         retained: &[u32],
@@ -1896,7 +1756,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ) -> Result<(), PagerError> {
         self.complete_deferred_publication_inner(retained, released, false)
     }
-
     fn complete_deferred_publication_inner(
         &self,
         retained: &[u32],
@@ -1917,34 +1776,26 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         deferred.published = retained.iter().copied().collect();
         Ok(())
     }
-
     pub fn record_retirement_intent(&self, pages: &[u32]) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let page_count = self.page_count()?;
         let mut seen = std::collections::HashSet::with_capacity(pages.len());
-        if pages
-            .iter()
-            .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count || !seen.insert(*id))
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid retirement intent".into(),
-            ));
-        }
+        crate::bail_if!(
+            pages
+                .iter()
+                .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count || !seen.insert(*id)),
+            PagerError::InvalidDatabase("invalid retirement intent".into(),)
+        );
         self.record_ownership(|wal| wal.retire_pages(pages))
     }
-
     pub fn free_retired_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
         self.free_retired_pages_inner(pages, true)
     }
-
     pub fn free_already_retired_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
         self.free_retired_pages_inner(pages, false)
     }
-
     fn free_retired_pages_inner(
         &self,
         pages: &[u32],
@@ -1952,60 +1803,51 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
     ) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let page_count = self.page_count()?;
-        if pages
-            .iter()
-            .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count)
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid retired page range".into(),
-            ));
-        }
+        crate::bail_if!(
+            pages
+                .iter()
+                .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count),
+            PagerError::InvalidDatabase("invalid retired page range".into(),)
+        );
         let mut seen = std::collections::HashSet::with_capacity(pages.len());
-        if pages.iter().any(|id| !seen.insert(*id)) {
-            return Err(PagerError::InvalidDatabase("duplicate retired page".into()));
-        }
+        crate::bail_if!(
+            pages.iter().any(|id| !seen.insert(*id)),
+            PagerError::InvalidDatabase("duplicate retired page".into())
+        );
         let mut freelist = self.freelist_write()?;
-        if freelist.contains_any(&seen) {
-            return Err(PagerError::InvalidDatabase(
-                "retired page is already free".into(),
-            ));
-        }
+        crate::bail_if!(
+            freelist.contains_any(&seen),
+            PagerError::InvalidDatabase("retired page is already free".into(),)
+        );
         let mut trunk_id = freelist.trunk_head();
         let mut visited = std::collections::HashSet::new();
         while trunk_id != 0 && !seen.is_empty() {
-            if trunk_id < FIRST_ALLOCATABLE_PAGE
-                || trunk_id >= page_count
-                || !visited.insert(trunk_id)
-            {
-                return Err(PagerError::InvalidDatabase(
-                    "invalid freelist trunk chain".into(),
-                ));
-            }
+            crate::bail_if!(
+                trunk_id < FIRST_ALLOCATABLE_PAGE
+                    || trunk_id >= page_count
+                    || !visited.insert(trunk_id),
+                PagerError::InvalidDatabase("invalid freelist trunk chain".into(),)
+            );
             let trunk = self.read_page(trunk_id)?;
-            if trunk.page_id() != trunk_id {
-                return Err(PagerError::InvalidDatabase(
-                    "misdirected freelist trunk".into(),
-                ));
-            }
+            crate::bail_if!(
+                trunk.page_id() != trunk_id,
+                PagerError::InvalidDatabase("misdirected freelist trunk".into(),)
+            );
             let mut loaded = FreeList::new();
             let next = loaded
                 .load_from_trunk(&trunk)
                 .map_err(|error| PagerError::InvalidDatabase(format!("Freelist: {error}")))?;
             while let Some(id) = loaded.allocate() {
-                if id < FIRST_ALLOCATABLE_PAGE || id >= page_count {
-                    return Err(PagerError::InvalidDatabase(
-                        "invalid free page range".into(),
-                    ));
-                }
-                if seen.contains(&id) {
-                    return Err(PagerError::InvalidDatabase(
-                        "retired page is already free".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    id < FIRST_ALLOCATABLE_PAGE || id >= page_count,
+                    PagerError::InvalidDatabase("invalid free page range".into(),)
+                );
+                crate::bail_if!(
+                    seen.contains(&id),
+                    PagerError::InvalidDatabase("retired page is already free".into(),)
+                );
             }
             trunk_id = next.unwrap_or(0);
         }
@@ -2021,7 +1863,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .store(0, std::sync::atomic::Ordering::Release);
         Ok(())
     }
-
     fn pages_not_in_freelist(
         &self,
         pages: &[u32],
@@ -2029,14 +1870,12 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         page_count: u32,
     ) -> Result<std::collections::HashSet<u32>, PagerError> {
         let mut remaining = std::collections::HashSet::with_capacity(pages.len());
-        if pages
-            .iter()
-            .any(|id| *id < FIRST_ALLOCATABLE_PAGE || *id >= page_count || !remaining.insert(*id))
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid recovery page set".into(),
-            ));
-        }
+        crate::bail_if!(
+            pages.iter().any(|id| *id < FIRST_ALLOCATABLE_PAGE
+                || *id >= page_count
+                || !remaining.insert(*id)),
+            PagerError::InvalidDatabase("invalid recovery page set".into(),)
+        );
         let requested = remaining.clone();
         freelist
             .remove_existing_from(&requested, &mut remaining)
@@ -2044,47 +1883,39 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         let mut trunk_id = freelist.trunk_head();
         let mut visited = std::collections::HashSet::new();
         while trunk_id != 0 {
-            if trunk_id < FIRST_ALLOCATABLE_PAGE
-                || trunk_id >= page_count
-                || !visited.insert(trunk_id)
-            {
-                return Err(PagerError::InvalidDatabase(
-                    "invalid freelist trunk chain".into(),
-                ));
-            }
+            crate::bail_if!(
+                trunk_id < FIRST_ALLOCATABLE_PAGE
+                    || trunk_id >= page_count
+                    || !visited.insert(trunk_id),
+                PagerError::InvalidDatabase("invalid freelist trunk chain".into(),)
+            );
             let trunk = self.read_page(trunk_id)?;
-            if trunk.page_id() != trunk_id {
-                return Err(PagerError::InvalidDatabase(
-                    "misdirected freelist trunk".into(),
-                ));
-            }
+            crate::bail_if!(
+                trunk.page_id() != trunk_id,
+                PagerError::InvalidDatabase("misdirected freelist trunk".into(),)
+            );
             let mut loaded = FreeList::new();
             let next = loaded
                 .load_from_trunk(&trunk)
                 .map_err(|error| PagerError::InvalidDatabase(format!("Freelist: {error}")))?;
             while let Some(id) = loaded.allocate() {
-                if id < FIRST_ALLOCATABLE_PAGE || id >= page_count {
-                    return Err(PagerError::InvalidDatabase(
-                        "invalid free page range".into(),
-                    ));
-                }
-                if requested.contains(&id) && !remaining.remove(&id) {
-                    return Err(PagerError::InvalidDatabase(
-                        "duplicate recovery page".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    id < FIRST_ALLOCATABLE_PAGE || id >= page_count,
+                    PagerError::InvalidDatabase("invalid free page range".into(),)
+                );
+                crate::bail_if!(
+                    requested.contains(&id) && !remaining.remove(&id),
+                    PagerError::InvalidDatabase("duplicate recovery page".into(),)
+                );
             }
             trunk_id = next.unwrap_or(0);
         }
         Ok(remaining)
     }
-
     pub fn recover_unowned_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let page_count = self.page_count()?;
         let mut freelist = self.freelist_write()?;
         let remaining = self.pages_not_in_freelist(pages, &freelist, page_count)?;
@@ -2101,19 +1932,16 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(())
     }
-
     pub fn validate_owned_pages(&self, pages: &[u32]) -> Result<(), PagerError> {
         let page_count = self.page_count()?;
         let freelist = self.freelist_write()?;
         let absent = self.pages_not_in_freelist(pages, &freelist, page_count)?;
-        if absent.len() != pages.len() {
-            return Err(PagerError::InvalidDatabase(
-                "owned recovery page is free".into(),
-            ));
-        }
+        crate::bail_if!(
+            absent.len() != pages.len(),
+            PagerError::InvalidDatabase("owned recovery page is free".into(),)
+        );
         Ok(())
     }
-
     fn is_clean_on_disk(&self) -> Result<bool, PagerError> {
         Ok(self.cache.dirty_page_ids(1).is_empty()
             && !*self.header_dirty_lock()?
@@ -2122,7 +1950,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 .allocation_reused
                 .load(std::sync::atomic::Ordering::Acquire))
     }
-
     pub fn sync_recovered_allocator(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let result = (|| {
@@ -2160,49 +1987,37 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         result
     }
-
     pub fn free_page_count(&self) -> Result<u32, PagerError> {
         Ok(self.freelist_write()?.total_free())
     }
-
     pub fn free_page_count_now(&self) -> Option<u32> {
         Some(self.freelist.try_read().ok()?.total_free())
     }
-
     pub fn has_free_pages(&self) -> Result<bool, PagerError> {
         Ok(!self.freelist_write()?.is_empty())
     }
-
     pub fn header(&self) -> Result<DatabaseHeader, PagerError> {
         Ok(self.header_read()?.clone())
     }
-
     pub fn physical_header(&self) -> Result<PhysicalFileHeader, PagerError> {
         Ok(self.header_read()?.physical)
     }
-
     pub fn update_physical_header(&self, physical: PhysicalFileHeader) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
-
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         let mut header = self.header_write()?;
         header.physical = physical;
         *self.header_dirty_lock()? = true;
         Ok(())
     }
-
     pub fn page_count(&self) -> Result<u32, PagerError> {
         Ok(self.header_read()?.page_count)
     }
-
     pub fn flush(&self) -> Result<(), PagerError> {
         let _ = self.flush_returning_synced()?;
         Ok(())
     }
-
     fn flush_returning_synced(&self) -> Result<bool, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
@@ -2226,7 +2041,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 Vec::new()
             }
         };
-
         let mut synced_after_writes = false;
         let batch_active = self.batch_active()?;
         let mut dirty_pages = Vec::new();
@@ -2256,7 +2070,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 }
             }
         }
-
         if !dirty_pages.is_empty() {
             synced_after_writes = false;
         }
@@ -2275,11 +2088,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             self.write_header()?;
             synced_after_writes = true;
         }
-
         Ok(synced_after_writes)
     }
     const FLUSH_BATCH_PAGES: usize = 256;
-
     fn write_cached_pages(&self, max: usize) -> Result<usize, PagerError> {
         let mut page_ids = self.cache.dirty_page_ids(max);
         page_ids.sort_unstable();
@@ -2300,7 +2111,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(written)
     }
-
     fn write_dirty_page_batch(&self, pages: &[(u32, Page)]) -> Result<(), PagerError> {
         if pages.is_empty() {
             return Ok(());
@@ -2325,11 +2135,9 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         result
     }
-
     pub fn sync(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let mut synced = self.flush_returning_synced()?;
-
         if self
             .allocation_reused
             .swap(false, std::sync::atomic::Ordering::AcqRel)
@@ -2341,7 +2149,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             }
             synced = true;
         }
-
         if !synced {
             if let Err(error) = self.file_write()?.sync_all() {
                 self.writeback_failed
@@ -2349,31 +2156,25 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 return Err(error.into());
             }
         }
-
         Ok(())
     }
-
     pub fn sort_in_memory_freelist_lowest_first(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let mut freelist = self.freelist_write()?;
         freelist.sort_lowest_first_for_allocation();
         Ok(())
     }
-
     pub fn evacuate_to_tail_guard(&self) -> EvacuateToTailGuard<'_> {
         self.evacuate_to_tail
             .store(true, std::sync::atomic::Ordering::Release);
         EvacuateToTailGuard(&self.evacuate_to_tail)
     }
-
     pub fn truncate_trailing_free_pages(&self) -> Result<u32, PagerError> {
         self.truncate_trailing_free_pages_inner(false)
     }
-
     pub fn consolidate_and_truncate_free_pages(&self) -> Result<u32, PagerError> {
         self.truncate_trailing_free_pages_inner(true)
     }
-
     fn truncate_trailing_free_pages_inner(
         &self,
         consolidate_trunks: bool,
@@ -2385,13 +2186,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         if !self.is_clean_on_disk()? {
             self.sync()?;
         }
-
         let _ownership = self.lock_ownership_mutations();
         let old_page_count = self.header_read()?.page_count;
         if old_page_count <= FIRST_ALLOCATABLE_PAGE {
             return Ok(0);
         }
-
         let mut inspected = {
             let fl = self.freelist_write()?;
             if fl.is_empty() {
@@ -2400,13 +2199,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             fl.clone()
         };
         let in_memory_before = inspected.in_memory_count();
-
         let reclaimed_trunks = inspected
             .merge_all_trunks(|id| self.read_page(id).ok())
             .map_err(|e| {
                 PagerError::InvalidDatabase(format!("Freelist merge during vacuum: {e}"))
             })?;
-
         let new_page_count =
             inspected.drain_contiguous_tail(old_page_count, FIRST_ALLOCATABLE_PAGE);
         let exact_total_free = inspected.total_free();
@@ -2422,13 +2219,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             overflow_alloc = true;
             new_page_count
         });
-        if overflow_alloc {
-            return Err(PagerError::InvalidDatabase(
+        crate::bail_if!(
+            overflow_alloc,
+            PagerError::InvalidDatabase(
                 "freelist trunk unexpectedly extended truncated tail".into(),
-            ));
-        }
+            )
+        );
         inspected.mark_clean();
-
         let trunk_pairs: Vec<(u32, Page)> = trunks
             .into_iter()
             .map(|page| (page.page_id(), page))
@@ -2458,7 +2255,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 self.cache.remove(*page_id);
             }
         }
-
         let updated_header = {
             let mut header = self.header_write()?;
             header.page_count = new_page_count;
@@ -2483,12 +2279,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 std::sync::atomic::Ordering::Release,
             );
         }
-
         if new_page_count < old_page_count {
             for page_id in new_page_count..old_page_count {
                 self.cache.remove(page_id);
             }
-
             let new_len = u64::from(new_page_count) * PAGE_SIZE as u64;
             {
                 let file = self.file_write()?;
@@ -2496,14 +2290,11 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 file.sync_all()?;
             }
         }
-
         Ok(old_page_count - new_page_count)
     }
-
     pub fn cache_stats(&self) -> super::page_cache::CacheStats {
         self.cache.stats()
     }
-
     pub fn cache_len(&self) -> usize {
         self.cache.len()
             + if self.config.read_only {
@@ -2515,34 +2306,27 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
                 0
             }
     }
-
     pub fn page_is_cached(&self, page_id: u32) -> bool {
         self.cache.contains_now(page_id)
     }
-
     pub fn cache_capacity(&self) -> usize {
         self.cache.capacity()
     }
-
     pub fn retarget_cache(&self, pages: usize) {
         if let Some(_ownership) = self.ownership_mutations.try_lock() {
             self.cache.retarget(pages);
         }
     }
-
     pub fn cache_target(&self) -> usize {
         self.cache.target()
     }
-
     pub fn dirty_page_count(&self) -> usize {
         self.cache.dirty_count()
     }
-
     pub fn dirty_fraction(&self) -> f64 {
         let capacity = self.cache.target().max(1) as f64;
         (self.cache.dirty_count() as f64 / capacity).min(1.0)
     }
-
     pub fn flush_some_dirty(&self, max: usize) -> Result<usize, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
@@ -2559,21 +2343,17 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(count)
     }
-
     pub fn path(&self) -> &Path {
         &self.path
     }
-
     pub fn into_inner(self) -> F {
         self.file
             .into_inner()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-
     pub fn is_read_only(&self) -> bool {
         self.config.read_only
     }
-
     pub fn hot_page_ids(&self, max_pages: usize) -> Vec<u32> {
         let total_pages = self.page_count().unwrap_or(0);
         if total_pages <= FIRST_ALLOCATABLE_PAGE || max_pages == 0 {
@@ -2588,7 +2368,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         ids
     }
-
     pub fn install_prewarmed_page(&self, page_id: u32, raw_bytes: [u8; PAGE_SIZE]) -> bool {
         let total_pages = self.page_count().unwrap_or(0);
         if page_id < FIRST_ALLOCATABLE_PAGE || page_id >= total_pages {
@@ -2625,24 +2404,20 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         self.cache.insert_prewarmed(page_id, page)
     }
-
     pub fn file_size(&self) -> Result<u64, PagerError> {
         let file = self.file_read()?;
         Ok(file.file_len()?)
     }
-
     fn clear_dwb_zone(&self) -> Result<(), PagerError> {
         let mut file = self.file_write()?;
         Ok(pager_io::clear_dwb_zone(&mut *file)?)
     }
-
     pub fn manifest_reference(&self) -> Result<reddb_file::page_proof::PageReference, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let (_, image) = self.newest_superblock()?;
         reddb_file::file_format::database_header_manifest_reference(&image)
             .map_err(|err| PagerError::InvalidDatabase(err.to_string()))
     }
-
     pub fn manifest_page_id(&self) -> Result<u32, PagerError> {
         let reference = self.manifest_reference()?;
         Ok(if reference.page_id == 0 {
@@ -2651,33 +2426,28 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             reference.page_id
         })
     }
-
     pub fn read_manifest_page(&self) -> Result<Page, PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let root = self.manifest_page_id()?;
         self.read_page(root)
             .map_err(|_| PagerError::ManifestZoneCorrupt(self.path.clone()))
     }
-
     pub fn publish_manifest_reference(
         &self,
         reference: reddb_file::page_proof::PageReference,
     ) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.ensure_writeback_available()?;
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
-        if reference.page_id < FIRST_ALLOCATABLE_PAGE
-            || reference.page_id >= self.page_count()?
-            || reference.digest == [0; 32]
-            || self.header_read()?.required_capabilities & reddb_file::FILE_CAPABILITY_CATALOG_ROOT
-                == 0
-        {
-            return Err(PagerError::InvalidDatabase(
-                "invalid catalog generation publication".into(),
-            ));
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
+        crate::bail_if!(
+            reference.page_id < FIRST_ALLOCATABLE_PAGE
+                || reference.page_id >= self.page_count()?
+                || reference.digest == [0; 32]
+                || self.header_read()?.required_capabilities
+                    & reddb_file::FILE_CAPABILITY_CATALOG_ROOT
+                    == 0,
+            PagerError::InvalidDatabase("invalid catalog generation publication".into(),)
+        );
         let header = self.header_read()?.clone();
         self.wal.generation_published();
         let _publication = self
@@ -2710,11 +2480,8 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         result
     }
-
     fn write_pages_through_dwb(&self, pages: &[(u32, Page)]) -> Result<(), PagerError> {
-        if self.config.read_only {
-            return Err(PagerError::ReadOnly);
-        }
+        crate::bail_if!(self.config.read_only, PagerError::ReadOnly);
         self.record_ownership(|wal| wal.flush_page_ownership())?;
         let _publication = self
             .superblock_publication
@@ -2764,17 +2531,16 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         result
     }
-
     fn recover_from_dwb(&self) -> Result<(), PagerError> {
         let mut file = self.file_write()?;
-        if !self.config.read_only
-            && !self.dwb_enabled
-            && pager_io::requires_dwb_publication(&mut *file)?
-        {
-            return Err(PagerError::InvalidDatabase(
+        crate::bail_if!(
+            !self.config.read_only
+                && !self.dwb_enabled
+                && pager_io::requires_dwb_publication(&mut *file)?,
+            PagerError::InvalidDatabase(
                 "DWB generation authority requires protected page writes".into(),
-            ));
-        }
+            )
+        );
         if self.config.read_only {
             for (id, page) in pager_io::read_dwb_pages(&mut *file)? {
                 self.install_read_only_page(id, page)?;
@@ -2783,17 +2549,14 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(pager_io::recover_from_dwb(&mut *file)?)
     }
-
     pub fn restore_read_only_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
-        if !self.config.read_only || page_id == 0 || page.page_id() != page_id {
-            return Err(PagerError::InvalidDatabase(
-                "invalid read-only recovery image".into(),
-            ));
-        }
+        crate::bail_if!(
+            !self.config.read_only || page_id == 0 || page.page_id() != page_id,
+            PagerError::InvalidDatabase("invalid read-only recovery image".into(),)
+        );
         page.verify_checksum()?;
         self.install_read_only_page(page_id, page)
     }
-
     fn install_read_only_page(&self, page_id: u32, page: Page) -> Result<(), PagerError> {
         let mut images = self
             .read_only_recovery
@@ -2803,15 +2566,13 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
             .config
             .cache_size
             .max(pager_io::DWB_MAX_PAGES_PER_FRAME);
-        if images.len() >= limit && !images.contains_key(&page_id) {
-            return Err(PagerError::InvalidDatabase(
-                "read-only recovery exceeds the page cache budget".into(),
-            ));
-        }
+        crate::bail_if!(
+            images.len() >= limit && !images.contains_key(&page_id),
+            PagerError::InvalidDatabase("read-only recovery exceeds the page cache budget".into(),)
+        );
         images.insert(page_id, page);
         Ok(())
     }
-
     fn complete_allocation_fence(&self) -> Result<(), PagerError> {
         if self
             .allocation_fence_pending
@@ -2836,12 +2597,10 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         }
         Ok(())
     }
-
     pub fn write_header_and_sync(&self) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         self.write_header()
     }
-
     pub fn set_checkpoint_in_progress(
         &self,
         in_progress: bool,
@@ -2855,7 +2614,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
         drop(header);
         self.write_header_and_sync()
     }
-
     pub fn complete_checkpoint(&self, lsn: u64) -> Result<(), PagerError> {
         let _ownership = self.lock_ownership_mutations();
         let mut header = self.header_write()?;
@@ -2872,7 +2630,6 @@ impl<F: VfsFile, W: WalBarrier> Pager<F, W> {
 mod integrity_guidance_tests {
     use super::PagerError;
     use std::path::PathBuf;
-
     #[test]
     fn damaged_paged_zones_recommend_preserving_files_and_a_verified_backup() {
         for error in [
@@ -2881,10 +2638,10 @@ mod integrity_guidance_tests {
             PagerError::DwbZoneCorrupt(PathBuf::from("data.rdb")),
         ] {
             let message = error.to_string();
-            assert!(message.contains("Preserve the database"), "{message}");
-            assert!(message.contains("verified backup"), "{message}");
-            assert!(!message.contains("salvage"), "{message}");
-            assert!(!message.contains("SCRUB"), "{message}");
+            assert!(message.contains("Preserve the database"));
+            assert!(message.contains("verified backup"));
+            assert!(!message.contains("salvage"));
+            assert!(!message.contains("SCRUB"));
         }
     }
 }
@@ -2893,7 +2650,6 @@ mod integrity_guidance_tests {
 mod positional_io_tests {
     use super::*;
     use std::io::{self, SeekFrom};
-
     fn pattern_page(page_id: u32, generation: u64) -> Page {
         let mut page = Page::new(PageType::BTreeLeaf, page_id);
         let content = page.content_mut();
@@ -2905,7 +2661,6 @@ mod positional_io_tests {
         }
         page
     }
-
     fn verify_pattern_page(page: &Page, page_id: u32, generation: u64) {
         assert_eq!(page.page_id(), page_id);
         page.verify_checksum()
@@ -2922,10 +2677,8 @@ mod positional_io_tests {
             );
         }
     }
-
     #[cfg(not(target_arch = "wasm32"))]
     struct TempFileGuard(PathBuf);
-
     #[cfg(not(target_arch = "wasm32"))]
     impl TempFileGuard {
         fn new(label: &str) -> Self {
@@ -2939,31 +2692,24 @@ mod positional_io_tests {
             Self(path)
         }
     }
-
     #[cfg(not(target_arch = "wasm32"))]
     impl Drop for TempFileGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn concurrent_cold_page_reads_succeed_across_threads_with_crc_verification() {
         use reddb_file::{OpenMode, StdVfs, Vfs};
         use std::sync::{Arc, Barrier};
-
         const NUM_PAGES: usize = 240;
         const THREADS: usize = 8;
         const READS_PER_THREAD: usize = 600;
-
         let guard = TempFileGuard::new("concurrent-cold-reads");
         let vfs = StdVfs;
-
         let page_ids: Vec<u32> = {
-            let file = vfs
-                .open(&guard.0, OpenMode::create_keep())
-                .expect("create db file");
+            let file = vfs.open(&guard.0, OpenMode::create_keep()).expect("");
             let pager = Pager::open_owned(
                 file,
                 guard.0.clone(),
@@ -2974,34 +2720,23 @@ mod positional_io_tests {
                 NoWal,
                 true,
             )
-            .expect("init pager");
-
+            .expect("");
             let mut ids = Vec::with_capacity(NUM_PAGES);
             for _ in 0..NUM_PAGES {
-                let allocated = pager
-                    .allocate_page(PageType::BTreeLeaf)
-                    .expect("allocate page");
+                let allocated = pager.allocate_page(PageType::BTreeLeaf).expect("");
                 let id = allocated.page_id();
-                pager
-                    .write_page(id, pattern_page(id, 1))
-                    .expect("write page");
+                pager.write_page(id, pattern_page(id, 1)).expect("");
                 ids.push(id);
             }
-            pager.sync().expect("sync writer");
+            pager.sync().expect("");
             ids
         };
-        let file = vfs
-            .open(&guard.0, OpenMode::read_only())
-            .expect("reopen read-only");
+        let file = vfs.open(&guard.0, OpenMode::read_only()).expect("");
         #[cfg(any(unix, windows))]
         {
             let mut probe = [0u8; PAGE_SIZE];
-            assert!(
-                matches!(file.read_exact_at(0, &mut probe), Some(Ok(()))),
-                "StdFile must support positional read_exact_at on Unix/Windows"
-            );
+            assert!(matches!(file.read_exact_at(0, &mut probe), Some(Ok(()))));
         }
-
         let pager = Arc::new(
             Pager::open_owned(
                 file,
@@ -3016,13 +2751,11 @@ mod positional_io_tests {
                 NoWal,
                 false,
             )
-            .expect("open reader pager"),
+            .expect(""),
         );
-
         let page_ids = Arc::new(page_ids);
         let barrier = Arc::new(Barrier::new(THREADS));
         let mut handles = Vec::with_capacity(THREADS);
-
         for tid in 0..THREADS {
             let pager = Arc::clone(&pager);
             let page_ids = Arc::clone(&page_ids);
@@ -3036,23 +2769,19 @@ mod positional_io_tests {
                     rng ^= rng << 17;
                     let page_id = page_ids[(rng as usize) % page_ids.len()];
                     if step % 5 == 0 {
-                        let page = pager
-                            .read_page_no_checksum(page_id)
-                            .expect("concurrent no-checksum read");
+                        let page = pager.read_page_no_checksum(page_id).expect("");
                         verify_pattern_page(&page, page_id, 1);
                     } else {
-                        let page = pager.read_page(page_id).expect("concurrent checksum read");
+                        let page = pager.read_page(page_id).expect("");
                         verify_pattern_page(&page, page_id, 1);
                     }
                 }
             }));
         }
-
         for handle in handles {
-            handle.join().expect("reader thread should not panic");
+            handle.join().expect("");
         }
     }
-
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn concurrent_cold_reads_alongside_writes_and_sync_remain_consistent() {
@@ -3061,18 +2790,13 @@ mod positional_io_tests {
             atomic::{AtomicBool, Ordering},
             Arc, Barrier,
         };
-
         const INITIAL_PAGES: usize = 200;
         const READER_THREADS: usize = 6;
         const WRITER_ROUNDS: u64 = 16;
         const NEW_PAGES_PER_ROUND: usize = 4;
-
         let guard = TempFileGuard::new("concurrent-reads-and-writes");
         let vfs = StdVfs;
-
-        let file = vfs
-            .open(&guard.0, OpenMode::create_keep())
-            .expect("create db file");
+        let file = vfs.open(&guard.0, OpenMode::create_keep()).expect("");
         let pager = Arc::new(
             Pager::open_owned(
                 file,
@@ -3086,27 +2810,22 @@ mod positional_io_tests {
                 NoWal,
                 true,
             )
-            .expect("init pager"),
+            .expect(""),
         );
-
         let mut committed_ids = Vec::with_capacity(INITIAL_PAGES);
         for _ in 0..INITIAL_PAGES {
             let id = pager
                 .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate initial page")
+                .expect("")
                 .page_id();
-            pager
-                .write_page(id, pattern_page(id, 42))
-                .expect("write initial page");
+            pager.write_page(id, pattern_page(id, 42)).expect("");
             committed_ids.push(id);
         }
-        pager.sync().expect("sync initial pages");
-
+        pager.sync().expect("");
         let committed_ids = Arc::new(committed_ids);
         let done = Arc::new(AtomicBool::new(false));
         let barrier = Arc::new(Barrier::new(READER_THREADS + 1));
         let mut readers = Vec::with_capacity(READER_THREADS);
-
         for tid in 0..READER_THREADS {
             let pager = Arc::clone(&pager);
             let committed_ids = Arc::clone(&committed_ids);
@@ -3121,51 +2840,44 @@ mod positional_io_tests {
                     rng ^= rng >> 7;
                     rng ^= rng << 17;
                     let page_id = committed_ids[(rng as usize) % committed_ids.len()];
-                    let page = pager
-                        .read_page(page_id)
-                        .expect("cold read concurrent with writes");
+                    let page = pager.read_page(page_id).expect("");
                     verify_pattern_page(&page, page_id, 42);
                     reads += 1;
                 }
             }));
         }
-
         barrier.wait();
         let mut written_new = Vec::new();
         for round in 1..=WRITER_ROUNDS {
             for _ in 0..NEW_PAGES_PER_ROUND {
                 let id = pager
                     .allocate_page(PageType::BTreeLeaf)
-                    .expect("allocate concurrent page")
+                    .expect("")
                     .page_id();
                 pager
                     .write_page(id, pattern_page(id, 100 + round))
-                    .expect("write concurrent page");
+                    .expect("");
                 written_new.push((id, 100 + round));
             }
             if round % 4 == 0 {
-                pager.sync().expect("concurrent sync");
+                pager.sync().expect("");
             }
         }
-        pager.sync().expect("final sync");
+        pager.sync().expect("");
         done.store(true, Ordering::Release);
-
         for handle in readers {
-            handle.join().expect("reader thread panicked");
+            handle.join().expect("");
         }
-
         for (id, generation) in written_new {
-            let page = pager.read_page(id).expect("read newly written page");
+            let page = pager.read_page(id).expect("");
             verify_pattern_page(&page, id, generation);
         }
     }
-
     #[derive(Default)]
     struct FallbackMemoryFile {
         bytes: std::cell::RefCell<Vec<u8>>,
         position: u64,
     }
-
     impl VfsFile for FallbackMemoryFile {
         fn try_clone(&self) -> io::Result<Self> {
             Err(io::ErrorKind::Unsupported.into())
@@ -3211,13 +2923,11 @@ mod positional_io_tests {
             Ok(())
         }
     }
-
     #[test]
     fn non_positional_vfs_backend_falls_back_cleanly_to_exclusive_reads() {
         let mem = FallbackMemoryFile::default();
         let mut probe = [0u8; 16];
         assert!(mem.read_exact_at(0, &mut probe).is_none());
-
         let pager = Pager::open_owned(
             mem,
             PathBuf::from("fallback.rdb"),
@@ -3228,21 +2938,17 @@ mod positional_io_tests {
             NoWal,
             true,
         )
-        .expect("open fallback pager");
-
+        .expect("");
         let mut ids = Vec::new();
         for _ in 0..16 {
             let id = pager
                 .allocate_page(PageType::BTreeLeaf)
-                .expect("allocate")
+                .expect("")
                 .page_id();
-            pager
-                .write_page(id, pattern_page(id, 7))
-                .expect("write page");
+            pager.write_page(id, pattern_page(id, 7)).expect("");
             ids.push(id);
         }
-        pager.sync().expect("sync");
-
+        pager.sync().expect("");
         let raw = pager.into_inner();
         let reopened = Pager::open_owned(
             raw,
@@ -3256,25 +2962,20 @@ mod positional_io_tests {
             NoWal,
             false,
         )
-        .expect("reopen fallback pager");
-
+        .expect("");
         for &id in &ids {
-            let verified = reopened.read_page(id).expect("fallback verified read");
+            let verified = reopened.read_page(id).expect("");
             verify_pattern_page(&verified, id, 7);
-            let raw_page = reopened
-                .read_page_no_checksum(id)
-                .expect("fallback unverified read");
+            let raw_page = reopened.read_page_no_checksum(id).expect("");
             verify_pattern_page(&raw_page, id, 7);
         }
     }
-
     #[test]
     fn b114b_direct_stream_overflow_batch_and_prewrite_reopen_parity() {
         use crate::storage::btree::{value_layout, BTree};
         use std::collections::HashSet;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
-
         #[derive(Default)]
         struct TrackingWalState {
             reserved: HashSet<u32>,
@@ -3282,13 +2983,11 @@ mod positional_io_tests {
             reserve_calls: usize,
             flushes: usize,
         }
-
         #[derive(Clone, Default)]
         struct TrackingOwnershipWal {
             state: Arc<parking_lot::Mutex<TrackingWalState>>,
             published: Arc<AtomicUsize>,
         }
-
         impl WalBarrier for TrackingOwnershipWal {
             fn flush_until(&self, _lsn: u64) -> std::io::Result<()> {
                 Ok(())
@@ -3311,7 +3010,6 @@ mod positional_io_tests {
                     && self.state.lock().reserved.contains(&page_id)
             }
         }
-
         let wal = TrackingOwnershipWal::default();
         let mem = FallbackMemoryFile::default();
         let pager = Arc::new(
@@ -3358,7 +3056,6 @@ mod positional_io_tests {
         }
         tree.bulk_insert_sorted(&batch1)
             .expect("bulk_insert_sorted with direct-stream overflow");
-
         {
             let st = wal.state.lock();
             assert!(
@@ -3399,7 +3096,6 @@ mod positional_io_tests {
             prewritten.overflow_proofs.len()
         );
         pager.sync_file_data().expect("off-lock sync_file_data");
-
         tree.attach_prewritten_page_proofs(&prewritten.overflow_proofs)
             .expect("attach_prewritten_page_proofs");
         let preencoded_items: Vec<(&[u8], &[u8])> = prewritten
@@ -3409,7 +3105,6 @@ mod positional_io_tests {
             .collect();
         tree.bulk_insert_preencoded_sorted(&preencoded_items)
             .expect("bulk_insert_preencoded_sorted");
-
         let (root_id, proof_root) = tree
             .seal_page_proofs()
             .expect("seal_page_proofs")

@@ -14,24 +14,16 @@ fn add_then_drop_analytics_round_trips_the_view() {
     rt.exec("CREATE GRAPH g");
     build_two_clusters(&rt);
     let err = rt.exec_err("SELECT * FROM g.communities");
-    assert!(
-        format!("{err:?}").contains("not enabled"),
-        "expected not-enabled error before ADD, got: {err:?}"
-    );
+    assert!(format!("{err:?}").contains("not enabled"));
     rt.exec("ALTER GRAPH g ADD ANALYTICS (communities)");
     assert_eq!(enabled_outputs(&rt), vec![AnalyticsOutput::Communities]);
-
     let view = run_view(&rt, "SELECT * FROM g.communities");
     assert_eq!(view.columns, vec!["node_id", "community_id"]);
-    assert_eq!(view.records.len(), 6, "all six nodes assigned a community");
+    assert_eq!(view.records.len(), 6);
     rt.exec("ALTER GRAPH g DROP ANALYTICS communities");
-    assert!(enabled_outputs(&rt).is_empty(), "config emptied after drop");
-
+    assert!(enabled_outputs(&rt).is_empty());
     let err = rt.exec_err("SELECT * FROM g.communities");
-    assert!(
-        format!("{err:?}").contains("not enabled"),
-        "expected not-enabled error after DROP, got: {err:?}"
-    );
+    assert!(format!("{err:?}").contains("not enabled"));
 }
 
 #[test]
@@ -41,15 +33,10 @@ fn add_analytics_is_idempotent() {
     rt.exec("CREATE GRAPH g");
     rt.exec("ALTER GRAPH g ADD ANALYTICS (communities (using = louvain, resolution = 1.5))");
     rt.exec("ALTER GRAPH g ADD ANALYTICS (communities (using = label_propagation))");
-
     let config = analytics_config(&rt);
-    assert_eq!(config.len(), 1, "no duplicate output entry");
+    assert_eq!(config.len(), 1);
     assert_eq!(config[0].output, AnalyticsOutput::Communities);
-    assert_eq!(
-        config[0].algorithm.as_deref(),
-        Some("louvain"),
-        "first declaration wins; re-add does not overwrite options"
-    );
+    assert_eq!(config[0].algorithm.as_deref(), Some("louvain"));
     assert_eq!(config[0].resolution, Some(1.5));
 }
 
@@ -58,13 +45,9 @@ fn drop_absent_analytics_is_a_clear_error() {
     let db = PersistentDbPath::new("issue_801_drop_absent");
     let rt = db.open_runtime();
     rt.exec("CREATE GRAPH g WITH ANALYTICS (components)");
-
     let err = rt.exec_err("ALTER GRAPH g DROP ANALYTICS communities");
     let message = format!("{err:?}");
-    assert!(
-        message.contains("not enabled"),
-        "expected not-enabled error, got: {message}"
-    );
+    assert!(message.contains("not enabled"));
     assert_eq!(enabled_outputs(&rt), vec![AnalyticsOutput::Components]);
 }
 
@@ -79,18 +62,16 @@ fn analytics_mutations_survive_restart() {
         );
         rt.exec("ALTER GRAPH g DROP ANALYTICS components");
     }
-
     let rt = db.open_runtime();
     let config = analytics_config(&rt);
     assert_eq!(
         enabled_outputs(&rt),
-        vec![AnalyticsOutput::Communities, AnalyticsOutput::Centrality],
-        "ADD survives and DROP survives across restart"
+        vec![AnalyticsOutput::Communities, AnalyticsOutput::Centrality]
     );
     let centrality = config
         .iter()
         .find(|v| v.output == AnalyticsOutput::Centrality)
-        .expect("centrality survives");
+        .expect("");
     assert_eq!(centrality.algorithm.as_deref(), Some("pagerank"));
     assert_eq!(centrality.max_iterations, Some(50));
 }
@@ -101,10 +82,7 @@ fn alter_graph_analytics_rejects_non_graph_collection() {
     let rt = db.open_runtime();
     rt.exec("CREATE TABLE t (id INT)");
     let err = rt.exec_err("ALTER GRAPH t ADD ANALYTICS (communities)");
-    assert!(
-        format!("{err:?}").contains("not a graph"),
-        "expected not-a-graph error, got: {err:?}"
-    );
+    assert!(format!("{err:?}").contains("not a graph"));
 }
 
 fn analytics_config(rt: &RedDBRuntime) -> Vec<reddb::catalog::AnalyticsViewDescriptor> {
@@ -112,7 +90,7 @@ fn analytics_config(rt: &RedDBRuntime) -> Vec<reddb::catalog::AnalyticsViewDescr
         .collection_contracts()
         .iter()
         .find(|c| c.name == "g")
-        .expect("graph 'g' contract present")
+        .expect("")
         .analytics_config
         .clone()
 }
@@ -123,10 +101,7 @@ fn enabled_outputs(rt: &RedDBRuntime) -> Vec<AnalyticsOutput> {
 
 fn run_view(rt: &RedDBRuntime, sql: &str) -> reddb::storage::query::UnifiedResult {
     let result = rt.exec(sql);
-    assert_eq!(
-        result.engine, "runtime-graph-analytics-view",
-        "{sql} must route through the analytics-view executor"
-    );
+    assert_eq!(result.engine, "runtime-graph-analytics-view");
     result.result
 }
 

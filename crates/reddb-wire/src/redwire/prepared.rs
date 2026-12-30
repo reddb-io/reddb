@@ -168,9 +168,7 @@ fn read_bytes<'a>(
     err: PreparedPayloadError,
 ) -> Result<&'a [u8], PreparedPayloadError> {
     let end = pos.checked_add(len).ok_or(err.clone())?;
-    if end > payload.len() {
-        return Err(err);
-    }
+    crate::bail_if!(end > payload.len(), err);
     let bytes = &payload[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -190,7 +188,6 @@ fn read_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn prepare_payload_round_trips() {
         let bytes = encode_prepare_payload(42, "SELECT * FROM users WHERE id = ?").unwrap();
@@ -198,11 +195,10 @@ mod tests {
             decode_prepare_payload(&bytes).unwrap(),
             PreparePayload {
                 stmt_id: 42,
-                sql: "SELECT * FROM users WHERE id = ?".to_string(),
+                sql: "SELECT * FROM users WHERE id = ?".into(),
             }
         );
     }
-
     #[test]
     fn execute_prepared_payload_round_trips_wire_values() {
         let params = vec![WireValue::I64(7), WireValue::Text("ada".to_string())];
@@ -212,7 +208,6 @@ mod tests {
             ExecutePreparedPayload { stmt_id: 9, params }
         );
     }
-
     #[test]
     fn deallocate_payload_round_trips() {
         let bytes = encode_deallocate_payload(11);
@@ -221,7 +216,6 @@ mod tests {
             DeallocatePayload { stmt_id: 11 }
         );
     }
-
     #[test]
     fn prepared_errors_preserve_legacy_messages() {
         assert_eq!(

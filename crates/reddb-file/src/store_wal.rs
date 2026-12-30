@@ -649,7 +649,6 @@ pub fn decode_store_wal_action_frame(bytes: &[u8]) -> io::Result<StoreWalActionF
             format!("unsupported store wal version: {}", bytes[0]),
         ));
     }
-
     let mut pos = 2usize;
     match bytes[1] {
         1 => Ok(StoreWalActionFrame::CreateCollection {
@@ -896,7 +895,6 @@ fn read_bytes(data: &[u8], pos: &mut usize) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn store_wal_action_frames_round_trip() {
         let frames = [
@@ -937,19 +935,17 @@ mod tests {
                 entity_ids: vec![10, 20, 30],
             },
         ];
-
         for frame in frames {
             let encoded = encode_store_wal_action_frame(&frame).unwrap();
             assert_eq!(encoded[0], STORE_WAL_ACTION_VERSION);
             assert_eq!(decode_store_wal_action_frame(&encoded).unwrap(), frame);
         }
     }
-
     #[test]
     fn record_lists_reject_impossible_counts_before_allocation() {
         for tag in [5, 6, 9] {
             let mut bytes = vec![STORE_WAL_ACTION_VERSION, tag];
-            write_string(&mut bytes, "data").expect("collection");
+            write_string(&mut bytes, "data").expect("");
             bytes.extend_from_slice(&u32::MAX.to_le_bytes());
             assert_eq!(
                 decode_store_wal_action_frame(&bytes)
@@ -960,7 +956,7 @@ mod tests {
         }
         {
             let mut bytes = vec![STORE_WAL_ACTION_VERSION, 8];
-            write_string(&mut bytes, "data").expect("collection");
+            write_string(&mut bytes, "data").expect("");
             bytes.extend_from_slice(&42u64.to_le_bytes());
             bytes.push(0);
             bytes.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -973,7 +969,7 @@ mod tests {
         }
         {
             let mut bad_flag = vec![STORE_WAL_ACTION_VERSION, 8];
-            write_string(&mut bad_flag, "data").expect("collection");
+            write_string(&mut bad_flag, "data").expect("");
             bad_flag.extend_from_slice(&1u64.to_le_bytes());
             bad_flag.push(2);
             bad_flag.extend_from_slice(&0u32.to_le_bytes());
@@ -983,7 +979,6 @@ mod tests {
                     .kind(),
                 io::ErrorKind::InvalidData
             );
-
             let mut trailing_stamp =
                 encode_store_wal_action_frame(&StoreWalActionFrame::BulkStampXmax {
                     collection: "data".into(),
@@ -991,7 +986,7 @@ mod tests {
                     branch_epoch: None,
                     entity_ids: vec![1],
                 })
-                .expect("encode stamp");
+                .expect("");
             trailing_stamp.push(0xAA);
             assert_eq!(
                 decode_store_wal_action_frame(&trailing_stamp)
@@ -999,13 +994,12 @@ mod tests {
                     .kind(),
                 io::ErrorKind::InvalidData
             );
-
             let mut trailing_del =
                 encode_store_wal_action_frame(&StoreWalActionFrame::BulkDeleteEntityRecords {
                     collection: "data".into(),
                     entity_ids: vec![1],
                 })
-                .expect("encode del");
+                .expect("");
             trailing_del.push(0xBB);
             assert_eq!(
                 decode_store_wal_action_frame(&trailing_del)
@@ -1018,13 +1012,9 @@ mod tests {
             collection: "data".into(),
             records: vec![Vec::new(); 64],
         };
-        let encoded = encode_store_wal_action_frame(&valid).expect("empty opaque records");
-        assert_eq!(
-            decode_store_wal_action_frame(&encoded).expect("exact count bound"),
-            valid
-        );
+        let encoded = encode_store_wal_action_frame(&valid).expect("");
+        assert_eq!(decode_store_wal_action_frame(&encoded).expect(""), valid);
     }
-
     #[test]
     fn store_wal_action_frames_preserve_legacy_errors() {
         assert_eq!(
@@ -1046,13 +1036,9 @@ mod tests {
             "unsupported store wal action tag: 99"
         );
     }
-
     #[test]
     fn b73_store_wal_tx_batch_envelope_round_trip_and_strict_validation() {
-        assert_ne!(
-            STORE_WAL_TX_BATCH_MAGIC[0], STORE_WAL_ACTION_VERSION,
-            "batch envelope magic must stay disjoint from legacy single-action version byte"
-        );
+        assert_ne!(STORE_WAL_TX_BATCH_MAGIC[0], STORE_WAL_ACTION_VERSION);
         let a1 = encode_store_wal_action_frame(&StoreWalActionFrame::CreateCollection {
             name: "accounts".into(),
         })
@@ -1068,24 +1054,17 @@ mod tests {
         })
         .unwrap();
         assert!(!is_store_wal_tx_batch_envelope(&a1));
-
         let envelope = encode_store_wal_tx_batch(&[a1.clone(), a2.clone(), a3.clone()]).unwrap();
         assert!(is_store_wal_tx_batch_envelope(&envelope));
         let decoded = decode_store_wal_tx_batch_slices(&envelope).unwrap();
         assert_eq!(decoded, vec![a1.as_slice(), a2.as_slice(), a3.as_slice()]);
         for cut in 0..envelope.len() {
-            assert!(
-                decode_store_wal_tx_batch_slices(&envelope[..cut]).is_err(),
-                "truncated prefix len={cut} must be rejected"
-            );
+            assert!(decode_store_wal_tx_batch_slices(&envelope[..cut]).is_err());
         }
         for pos in [0, 7, 8, 10, 14, envelope.len() / 2, envelope.len() - 1] {
             let mut bad = envelope.clone();
             bad[pos] ^= 0x01;
-            assert!(
-                decode_store_wal_tx_batch_slices(&bad).is_err(),
-                "corrupted byte at {pos} must be rejected"
-            );
+            assert!(decode_store_wal_tx_batch_slices(&bad).is_err());
         }
         let mut with_trailing = envelope[..envelope.len() - 4].to_vec();
         with_trailing.push(0xAA);

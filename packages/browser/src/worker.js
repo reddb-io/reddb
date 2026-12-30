@@ -1,6 +1,5 @@
 import init, * as wasm from './wasm/reddb_wasm.js'
 import { RUNTIME_ABI_VERSION, VALUE_ENCODING, MAX_QUERY_PARAMETERS, MAX_DATABASE_BACKUP_BYTES } from './protocol.js'
-
 let embedded
 let artifact
 let database
@@ -11,7 +10,6 @@ let queue = Promise.resolve()
 let initialized
 let databaseName
 const vaultKeys = new Map()
-
 function initialize() {
   return initialized ??= (async () => {
     await init()
@@ -25,11 +23,9 @@ function initialize() {
     return info
   })()
 }
-
 function error(code, message) {
   return Object.assign(new Error(message), { code })
 }
-
 function synchronous(value) {
   if (value && typeof value.then === 'function') {
     value.catch(() => {})
@@ -37,7 +33,6 @@ function synchronous(value) {
   }
   return value
 }
-
 async function openEmbeddedRuntime(access, created, { temp, initialSql = [], memoryBudgetBytes, allowProviderRequests, journal } = {}) {
   const host = new URL('./wasm/embedded-host.js', import.meta.url)
   const { openEmbeddedRuntime } = await import(/* @vite-ignore */ host.href)
@@ -50,7 +45,6 @@ async function openEmbeddedRuntime(access, created, { temp, initialSql = [], mem
     throw failure
   }
 }
-
 async function open(name, kind = 'artifact', create = false, { backup, filePath = [name + '.rdb'], initialSql, memoryBudgetBytes, allowProviderRequests } = {}) {
   const sqlDatabase = kind !== 'artifact'
   const restoring = backup !== undefined
@@ -151,12 +145,10 @@ async function open(name, kind = 'artifact', create = false, { backup, filePath 
     ownership.catch(reject)
   })
 }
-
 function bytes(value) {
   if (!(value instanceof Uint8Array)) throw error('INVALID_ARGUMENT', 'Expected a Uint8Array')
   return value
 }
-
 function backupBytes(value) {
   const backup = bytes(value)
   if (!backup.byteLength || backup.byteLength > MAX_DATABASE_BACKUP_BYTES) {
@@ -164,7 +156,6 @@ function backupBytes(value) {
   }
   return backup
 }
-
 function exportBackup() {
   const size = synchronous(access.getSize())
   if (!Number.isSafeInteger(size) || size < 1 || size > MAX_DATABASE_BACKUP_BYTES) {
@@ -180,7 +171,6 @@ function exportBackup() {
   }
   return backup
 }
-
 async function probeStorage() {
   if (!navigator.locks?.request || !navigator.storage?.getDirectory ||
       !globalThis.FileSystemFileHandle?.prototype.createSyncAccessHandle) return 'STORAGE_UNSUPPORTED'
@@ -207,7 +197,6 @@ async function probeStorage() {
     throw failure
   }
 }
-
 async function execute(method, params) {
   if (method === 'initialize' || method === 'info') return initialize()
   if (method === 'probeStorage') return probeStorage()
@@ -345,7 +334,6 @@ async function execute(method, params) {
     default: throw error('INVALID_ARGUMENT', `Unknown artifact operation: ${method}`)
   }
 }
-
 self.onmessage = ({ data }) => {
   const { id, method, params = {} } = data ?? {}
   if (data?.abiVersion !== RUNTIME_ABI_VERSION) {

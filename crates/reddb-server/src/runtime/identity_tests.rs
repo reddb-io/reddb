@@ -17,9 +17,9 @@ fn rows(runtime: &RedDBRuntime) -> Vec<(i64, String)> {
         .map(|row| {
             let id = match row.get("id") {
                 Some(Value::Integer(id) | Value::BigInt(id)) => *id,
-                other => panic!("no number: {other:?}"),
+                other => panic!("{other:?}"),
             };
-            (id, row.get("x").expect("x").plain_text())
+            (id, row.get("x").expect("").plain_text())
         })
         .collect();
     rows.sort();
@@ -28,11 +28,11 @@ fn rows(runtime: &RedDBRuntime) -> Vec<(i64, String)> {
 
 #[test]
 fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     let new_number = |x: &str| {
         run(&runtime, &format!("INSERT INTO t (x) VALUES ('{x}')"));
         let mut rows = rows(&runtime).into_iter();
-        rows.find(|(_, name)| name == x).expect("the new row").0
+        rows.find(|(_, name)| name == x).expect("").0
     };
     let applied = |lsn: u64| {
         let store = runtime.db().store();
@@ -41,7 +41,6 @@ fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
     run(&runtime, "CREATE TABLE t (id SERIAL PRIMARY KEY, x TEXT)");
     run(&runtime, "INSERT INTO t (id, x) VALUES (70, 'given')");
     assert_eq!(new_number("never a replica"), 1);
-
     run(&runtime, "BEGIN");
     run(
         &runtime,
@@ -49,7 +48,7 @@ fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
     );
     run(&runtime, "ROLLBACK");
     applied(7);
-    let last = |runtime: &RedDBRuntime| runtime.identity_values("t").expect("numbers");
+    let last = |runtime: &RedDBRuntime| runtime.identity_values("t").expect("");
     assert_eq!(last(&runtime), [("id".to_string(), 70)]);
     assert_eq!(new_number("first"), 71);
     run(&runtime, "INSERT INTO t (id, x) VALUES (80, 'given later')");
@@ -68,12 +67,12 @@ fn after_a_time_as_a_replica_the_numbers_go_on_above_the_rows() {
 
 #[test]
 fn an_index_gives_the_highest_number() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let saved = RedDBOptions::persistent(directory.path().join("numbers.rdb"))
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-        .expect("profile");
+        .expect("");
     for (options, on_disk) in [(RedDBOptions::in_memory(), false), (saved, true)] {
-        let open = || RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let open = || RedDBRuntime::with_options(options.clone()).expect("");
         let highest = |runtime: &RedDBRuntime, column: &str| {
             let store = runtime.db().store();
             let indexes = runtime.index_store_ref();
@@ -95,7 +94,7 @@ fn an_index_gives_the_highest_number() {
         assert_eq!(highest(&runtime, "big"), Some(3_000_000_000_000));
         assert_eq!(highest(&runtime, "x"), None);
         if on_disk {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             assert_eq!(highest(&runtime, "id"), Some(300));
             drop(runtime);
             runtime = open();

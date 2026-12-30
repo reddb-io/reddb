@@ -1,13 +1,11 @@
 self.addEventListener('message', event => {
   if (event.data?.type === 'rest-ready') event.ports[0]?.postMessage(true)
 })
-
 self.addEventListener('fetch', event => {
   const url = new URL(event.request.url)
   if (url.origin !== self.location.origin || !url.pathname.startsWith('/rest/v1/')) return
   event.respondWith(localRest(event, url))
 })
-
 async function localRest(event, url) {
   const fail = (status, error) => Response.json({ ok: false, error }, {
     status, headers: { 'Cache-Control': 'no-store' },

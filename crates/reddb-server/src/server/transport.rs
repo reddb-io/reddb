@@ -35,24 +35,22 @@ impl HttpRequest {
         let mut chunk = [0_u8; 2048];
         let header_end = loop {
             let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                return Err(io::Error::new(
+            crate::bail_if!(
+                read == 0,
+                io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "connection closed before request headers",
-                ));
-            }
+                )
+            );
             buffer.extend_from_slice(&chunk[..read]);
-            if buffer.len() > max_body_bytes.saturating_add(16 * 1024) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "request headers too large",
-                ));
-            }
+            crate::bail_if!(
+                buffer.len() > max_body_bytes.saturating_add(16 * 1024),
+                io::Error::new(io::ErrorKind::InvalidData, "request headers too large",)
+            );
             if let Some(position) = find_header_end(&buffer) {
                 break position;
             }
         };
-
         let (method, target, headers) = {
             let head = String::from_utf8_lossy(&buffer[..header_end]);
             let mut lines = head.lines();
@@ -68,7 +66,6 @@ impl HttpRequest {
                 .next()
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing path"))?
                 .to_string();
-
             let mut headers = BTreeMap::new();
             for line in lines {
                 if let Some((name, value)) = line.split_once(':') {
@@ -77,33 +74,31 @@ impl HttpRequest {
             }
             (method, target, headers)
         };
-
         let content_length = headers
             .get("content-length")
             .and_then(|value| value.parse::<usize>().ok())
             .unwrap_or(0);
-        if content_length > max_body_bytes {
-            return Err(io::Error::new(
+        crate::bail_if!(
+            content_length > max_body_bytes,
+            io::Error::new(
                 io::ErrorKind::InvalidData,
                 "request body exceeds configured limit",
-            ));
-        }
-
+            )
+        );
         let total_needed = header_end + 4 + content_length;
         while buffer.len() < total_needed {
             let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                return Err(io::Error::new(
+            crate::bail_if!(
+                read == 0,
+                io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "connection closed before request body",
-                ));
-            }
+                )
+            );
             buffer.extend_from_slice(&chunk[..read]);
         }
-
         let body = buffer[header_end + 4..total_needed].to_vec();
         let (path, query) = split_target(&target);
-
         Ok(Self {
             method,
             path,
@@ -176,11 +171,9 @@ impl HttpResponse {
     #[cfg(test)]
     pub(crate) fn to_http_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
-        self.write_to(&mut bytes)
-            .expect("writing to a Vec cannot fail");
+        self.write_to(&mut bytes).expect("");
         bytes
     }
-
     pub(crate) fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
         let mut header = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -235,18 +228,15 @@ pub(crate) fn json_error_code(
 ) -> HttpResponse {
     let code = code.into();
     let message = message.into();
-    let mut object = Map::new();
-    object.insert("ok".to_string(), JsonValue::Bool(false));
-    object.insert("code".to_string(), JsonValue::String(code));
-    object.insert(
-        "error".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&message),
-    );
-    object.insert(
-        "message".to_string(),
-        crate::json_field::SerializedJsonField::tainted(&message),
-    );
-    json_response(status, JsonValue::Object(object))
+    json_response(
+        status,
+        crate::json!({
+            "ok": false,
+            "code": code,
+            "error": crate::json_field::SerializedJsonField::tainted(&message),
+            "message": crate::json_field::SerializedJsonField::tainted(&message),
+        }),
+    )
 }
 
 pub(crate) fn run_use_case<O, F, P>(run: F, present: P) -> HttpResponse
@@ -267,11 +257,10 @@ where
 mod transport_tests {
     use super::*;
     use crate::api::RedDBError;
-
     #[test]
     fn map_runtime_error_covers_each_variant() {
-        assert_eq!(map_runtime_error(&RedDBError::NotFound("x".into())).0, 404);
-        assert_eq!(map_runtime_error(&RedDBError::ReadOnly("x".into())).0, 403);
+        assert_eq!(map_runtime_error(&RedDBError::not_found("x")).0, 404);
+        assert_eq!(map_runtime_error(&RedDBError::read_only("x")).0, 403);
         assert_eq!(
             map_runtime_error(&RedDBError::MovedRedirect(reddb_wire::MovedRedirect {
                 slot: Some(42),
@@ -285,20 +274,14 @@ mod transport_tests {
             .0,
             421
         );
-        assert_eq!(
-            map_runtime_error(&RedDBError::InvalidConfig("x".into())).0,
-            400
-        );
-        assert_eq!(map_runtime_error(&RedDBError::Query("x".into())).0, 400);
-        let policy_deny = map_runtime_error(&RedDBError::Query(
-            "permission denied: principal=`alice` action=`kv:write` resource=`kv:private.key` denied by IAM policy".into()
-        ));
+        assert_eq!(map_runtime_error(&RedDBError::invalid_config("x")).0, 400);
+        assert_eq!(map_runtime_error(&RedDBError::query("x")).0, 400);
+        let policy_deny = map_runtime_error(&RedDBError::query("permission denied: principal=`alice` action=`kv:write` resource=`kv:private.key` denied by IAM policy"));
         assert_eq!(policy_deny, (403, "forbidden".to_string()));
         let column = format!("{}column `email` of `docs`", crate::runtime::DENIED_COLUMN);
         assert_eq!(
             map_runtime_error(&RedDBError::Query(column.clone())),
-            (403, column),
-            "a refused column is named, so the caller can leave it out"
+            (403, column)
         );
         let shared = format!(
             "permission denied: `t` has row policies or tenancy{}",
@@ -309,16 +292,12 @@ mod transport_tests {
             (403, shared)
         );
         assert_eq!(
-            map_runtime_error(&RedDBError::Query(
-                "parser input says denied by IAM policy".into()
-            ))
-            .0,
-            400,
-            "user-controlled query text must not be reclassified as authorization"
+            map_runtime_error(&RedDBError::query("parser input says denied by IAM policy")).0,
+            400
         );
         assert_eq!(
-            map_runtime_error(&RedDBError::Query(
-                "ask_primary_sync_unavailable: connect failed".into()
+            map_runtime_error(&RedDBError::query(
+                "ask_primary_sync_unavailable: connect failed"
             ))
             .0,
             503
@@ -343,25 +322,13 @@ mod transport_tests {
             .0,
             409
         );
-        assert_eq!(
-            map_runtime_error(&RedDBError::QuotaExceeded("storage:1:0".into())).0,
-            507
-        );
-        assert_eq!(
-            map_runtime_error(&RedDBError::QuotaExceeded("rate:1:0".into())).0,
-            429
-        );
-        assert_eq!(
-            map_runtime_error(&RedDBError::QuotaExceeded("duration:1:0".into())).0,
-            504
-        );
-        assert_eq!(
-            map_runtime_error(&RedDBError::QuotaExceeded("payload:1:0".into())).0,
-            413
-        );
-        assert_eq!(map_runtime_error(&RedDBError::Internal("x".into())).0, 500);
-        assert_eq!(map_runtime_error(&RedDBError::Engine("x".into())).0, 500);
-        assert_eq!(map_runtime_error(&RedDBError::Catalog("x".into())).0, 500);
+        assert_eq!(map_runtime_error(&RedDBError::quota("storage:1:0")).0, 507);
+        assert_eq!(map_runtime_error(&RedDBError::quota("rate:1:0")).0, 429);
+        assert_eq!(map_runtime_error(&RedDBError::quota("duration:1:0")).0, 504);
+        assert_eq!(map_runtime_error(&RedDBError::quota("payload:1:0")).0, 413);
+        assert_eq!(map_runtime_error(&RedDBError::internal("x")).0, 500);
+        assert_eq!(map_runtime_error(&RedDBError::engine("x")).0, 500);
+        assert_eq!(map_runtime_error(&RedDBError::catalog("x")).0, 500);
         assert_eq!(map_runtime_error(&RedDBError::VersionUnavailable).0, 500);
         assert_eq!(
             map_runtime_error(&RedDBError::MaterializationLimitExceeded {
@@ -373,31 +340,21 @@ mod transport_tests {
             507
         );
     }
-
     #[test]
     fn run_use_case_returns_200_with_presented_body() {
-        let resp = run_use_case::<i32, _, _>(
-            || Ok(7),
-            |n| {
-                let mut m = Map::new();
-                m.insert("count".into(), JsonValue::Number(*n as f64));
-                JsonValue::Object(m)
-            },
-        );
+        let resp = run_use_case::<i32, _, _>(|| Ok(7), |n| crate::json!({ "count": *n as f64 }));
         assert_eq!(resp.status, 200);
         assert!(String::from_utf8_lossy(&resp.body).contains("\"count\":7"));
     }
-
     #[test]
     fn run_use_case_maps_err_through_helper() {
         let resp = run_use_case::<i32, _, _>(
-            || Err(crate::api::RedDBError::NotFound("missing".into())),
+            || Err(crate::api::RedDBError::not_found("missing")),
             |_| JsonValue::Null,
         );
         assert_eq!(resp.status, 404);
         assert!(String::from_utf8_lossy(&resp.body).contains("not found"));
     }
-
     #[test]
     fn response_write_handles_short_vectored_writes_without_copying_the_body() {
         struct PartialWriter {
@@ -408,7 +365,7 @@ mod transport_tests {
         }
         impl Write for PartialWriter {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                panic!("response must use the vectored writer");
+                panic!();
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
@@ -417,9 +374,10 @@ mod transport_tests {
                 self.saw_owned_body |= buffers
                     .iter()
                     .any(|buffer| buffer.as_ptr() == self.body_pointer);
-                if std::mem::take(&mut self.interrupt) {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
+                crate::bail_if!(
+                    std::mem::take(&mut self.interrupt),
+                    io::ErrorKind::Interrupted.into()
+                );
                 let mut written = 0;
                 for buffer in buffers {
                     let length = buffer.len().min(7 - written);
@@ -439,33 +397,22 @@ mod transport_tests {
             body_pointer: response.body.as_ptr(),
             saw_owned_body: false,
         };
-        response
-            .write_to(&mut writer)
-            .expect("interrupted and short writes are retried");
-        assert!(
-            writer.saw_owned_body,
-            "transport borrows the admitted body allocation"
-        );
+        response.write_to(&mut writer).expect("");
+        assert!(writer.saw_owned_body);
         assert_eq!(writer.value, response.to_http_bytes());
         assert!(writer.value.ends_with(&response.body));
     }
-
     #[test]
     fn to_http_bytes_emits_extra_header_after_hardcoded_trio() {
         use super::super::header_escape_guard::HeaderEscapeGuard;
-
         let value = HeaderEscapeGuard::header_value("max-age=31536000").unwrap();
         let resp = json_ok("hello").with_header("Strict-Transport-Security", value);
         let bytes = resp.to_http_bytes();
         let head = String::from_utf8_lossy(&bytes);
-        assert!(
-            head.contains("\r\nStrict-Transport-Security: max-age=31536000\r\n"),
-            "expected guard-validated header in wire output, got: {head}"
-        );
+        assert!(head.contains("\r\nStrict-Transport-Security: max-age=31536000\r\n"));
         assert!(head.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"));
         assert_eq!(head.matches("\r\n\r\n").count(), 1);
     }
-
     #[test]
     fn to_http_bytes_with_no_extra_headers_matches_legacy_framing() {
         let resp = json_ok("hi");
@@ -475,14 +422,10 @@ mod transport_tests {
         assert!(head
             .starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "));
     }
-
     #[test]
     fn to_http_bytes_always_emits_permissive_cors() {
         let head = String::from_utf8_lossy(&json_ok("hi").to_http_bytes()).into_owned();
-        assert!(
-            head.contains("\r\nAccess-Control-Allow-Origin: *\r\n"),
-            "got: {head}"
-        );
+        assert!(head.contains("\r\nAccess-Control-Allow-Origin: *\r\n"));
         assert!(head.contains(
             "\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n"
         ));

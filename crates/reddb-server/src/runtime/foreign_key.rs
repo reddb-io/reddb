@@ -51,7 +51,6 @@ impl RedDBRuntime {
     pub(crate) fn participates_in_foreign_key(&self, table: &str) -> bool {
         self.db().has_foreign_keys(Some(table))
     }
-
     pub(super) fn validate_foreign_key_definition(
         &self,
         contract: &CollectionContract,
@@ -61,9 +60,10 @@ impl RedDBRuntime {
         let catalog = db.contract_cache_map();
         for key in keys(contract) {
             let child = contract.table_def.as_ref().expect("key belongs to a table");
-            let parent_name = key.ref_table.as_deref().ok_or_else(|| {
-                RedDBError::Query("foreign key requires a referenced table".into())
-            })?;
+            let parent_name = key
+                .ref_table
+                .as_deref()
+                .ok_or_else(|| RedDBError::query("foreign key requires a referenced table"))?;
             let parent = if parent_name == contract.name {
                 child
             } else {
@@ -71,96 +71,89 @@ impl RedDBRuntime {
                     .get(parent_name)
                     .and_then(|c| c.table_def.as_ref())
                     .ok_or_else(|| {
-                        RedDBError::Query(format!(
-                            "referenced table '{parent_name}' does not exist"
-                        ))
+                        crate::err!(Query, "referenced table '{parent_name}' does not exist")
                     })?
             };
             let parent_columns = key.ref_columns.as_deref().unwrap_or_default();
-            if parent_columns.is_empty()
-                || key.columns.len() != parent_columns.len()
-                || !parent.constraints.iter().any(|c| {
-                    matches!(
-                        c.constraint_type,
-                        ConstraintType::PrimaryKey | ConstraintType::Unique
-                    ) && c.columns == parent_columns
-                })
-            {
-                return Err(RedDBError::Query(format!(
-                    "foreign key '{}' requires a matching primary or unique key in '{parent_name}'",
-                    key.name
-                )));
-            }
+            crate::bail_if!(
+                parent_columns.is_empty()
+                    || key.columns.len() != parent_columns.len()
+                    || !parent.constraints.iter().any(|c| {
+                        matches!(
+                            c.constraint_type,
+                            ConstraintType::PrimaryKey | ConstraintType::Unique
+                        ) && c.columns == parent_columns
+                    }),
+                Query,
+                "foreign key '{}' requires a matching primary or unique key in '{parent_name}'",
+                key.name
+            );
             for (local, remote) in key.columns.iter().zip(parent_columns) {
                 let column_type =
                     |table: &TableDef, col: &str| table.get_column(col).map(|c| c.data_type);
                 let local_type = column_type(child, local);
-                if local_type.is_none() || local_type != column_type(parent, remote) {
-                    return Err(RedDBError::Query(format!(
-                        "incompatible columns in foreign key '{}'",
-                        key.name
-                    )));
-                }
+                crate::bail_if!(
+                    local_type.is_none() || local_type != column_type(parent, remote),
+                    Query,
+                    "incompatible columns in foreign key '{}'",
+                    key.name
+                );
                 let list = |table: &TableDef, column: &str| {
                     table
                         .get_column(column)
                         .map(|column| column.enum_variants.clone())
                         .unwrap_or_default()
                 };
-                if !super::enum_lists::fit(&list(child, local), &list(parent, remote)) {
-                    return Err(RedDBError::Query(format!(
-                        "foreign key '{}' connects two ENUM columns with different lists of \
+                crate::bail_if!(
+                    !super::enum_lists::fit(&list(child, local), &list(parent, remote)),
+                    Query,
+                    "foreign key '{}' connects two ENUM columns with different lists of \
                          values. Give both columns the same list",
-                        key.name
-                    )));
-                }
-            }
-            if child
-                .constraints
-                .iter()
-                .filter(|other| other.name == key.name)
-                .count()
-                != 1
-            {
-                return Err(RedDBError::Query(format!(
-                    "duplicate constraint '{}'",
                     key.name
-                )));
+                );
             }
+            crate::bail_if!(
+                child
+                    .constraints
+                    .iter()
+                    .filter(|other| other.name == key.name)
+                    .count()
+                    != 1,
+                Query,
+                "duplicate constraint '{}'",
+                key.name
+            );
             if let Some(discriminator) = tenant {
                 let parent_tenant = if parent_name == contract.name {
                     Some(discriminator.to_owned())
                 } else {
                     self.tenant_column(parent_name)
                 };
-                if !key.columns.iter().zip(parent_columns).any(|(a, b)| {
-                    a == discriminator && Some(b.as_str()) == parent_tenant.as_deref()
-                }) {
-                    return Err(RedDBError::Query(
-                        "foreign key must include both tenant discriminators".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    !key.columns.iter().zip(parent_columns).any(|(a, b)| {
+                        a == discriminator && Some(b.as_str()) == parent_tenant.as_deref()
+                    }),
+                    RedDBError::query("foreign key must include both tenant discriminators")
+                );
             } else if self.tenant_column(parent_name).is_some() {
-                return Err(RedDBError::Query(
-                    "foreign key must include both tenant discriminators".into(),
+                return Err(RedDBError::query(
+                    "foreign key must include both tenant discriminators",
                 ));
             }
-            if self.vcs_is_versioned(parent_name)?
-                || db.collection_default_ttl_ms(parent_name).is_some()
-                || catalog
-                    .get(parent_name)
-                    .is_some_and(|p| p.retention_duration_ms.is_some())
-                || (parent_name == contract.name && contract.default_ttl_ms.is_some())
-            {
-                return Err(RedDBError::Query(
+            crate::bail_if!(
+                self.vcs_is_versioned(parent_name)?
+                    || db.collection_default_ttl_ms(parent_name).is_some()
+                    || catalog
+                        .get(parent_name)
+                        .is_some_and(|p| p.retention_duration_ms.is_some())
+                    || (parent_name == contract.name && contract.default_ttl_ms.is_some()),
+                RedDBError::query(
                     "foreign key requires an unversioned referenced table without expiration"
-                        .into(),
-                ));
-            }
+                )
+            );
         }
         Ok(())
     }
-
     pub(super) fn check_foreign_key_tenancy(
         &self,
         table: &str,
@@ -185,8 +178,9 @@ impl RedDBRuntime {
                     continue;
                 }
                 let (child_tenant, parent_tenant) = (tenant(child), tenant(parent));
-                if child_tenant.is_some() && parent_tenant.is_none() {
-                    return Err(RedDBError::Query(if child == table {
+                crate::bail_if!(
+                    child_tenant.is_some() && parent_tenant.is_none(),
+                    RedDBError::Query(if child == table {
                         format!(
                             "foreign key '{}' references '{parent}': enable tenancy on '{parent}' first",
                             key.name
@@ -196,21 +190,19 @@ impl RedDBRuntime {
                             "foreign key '{}' of '{child}' references '{table}': disable tenancy on '{child}' first",
                             key.name
                         )
-                    }));
-                }
-                if column.is_some()
-                    && !keeps_tenant(key, child_tenant.as_deref(), parent_tenant.as_deref())
-                {
-                    return Err(RedDBError::Query(format!(
-                        "foreign key '{}' of '{child}' must include the tenant column of both tables",
-                        key.name
-                    )));
-                }
+                    })
+                );
+                crate::bail_if!(
+                    column.is_some()
+                        && !keeps_tenant(key, child_tenant.as_deref(), parent_tenant.as_deref()),
+                    Query,
+                    "foreign key '{}' of '{child}' must include the tenant column of both tables",
+                    key.name
+                );
             }
         }
         Ok(())
     }
-
     pub(super) fn warn_about_foreign_key_tenancy(&self) {
         let db = self.db();
         if !db.has_foreign_keys(None) {
@@ -235,19 +227,17 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn refuse_referenced_table_ddl(&self, table: &str) -> RedDBResult<()> {
-        if self.db().contract_cache_map().values().any(|contract| {
-            contract.name != table
-                && keys(contract).any(|key| key.ref_table.as_deref() == Some(table))
-        }) {
-            return Err(RedDBError::Query(format!(
-                "cannot change table '{table}' because a foreign key depends on it"
-            )));
-        }
+        crate::bail_if!(
+            self.db().contract_cache_map().values().any(|contract| {
+                contract.name != table
+                    && keys(contract).any(|key| key.ref_table.as_deref() == Some(table))
+            }),
+            Query,
+            "cannot change table '{table}' because a foreign key depends on it"
+        );
         Ok(())
     }
-
     pub(super) fn column_in_foreign_key(&self, table: &str, column: &str) -> bool {
         self.db().contract_cache_map().values().any(|contract| {
             keys(contract).any(|key| {
@@ -257,7 +247,6 @@ impl RedDBRuntime {
             })
         })
     }
-
     pub(crate) fn validate_foreign_key_changes(
         &self,
         changed: Option<&str>,
@@ -269,14 +258,14 @@ impl RedDBRuntime {
             return Ok(());
         }
         self.visit_broken_references(changed, added, removed, |child, key, _| {
-            Err(RedDBError::Query(format!(
+            Err(crate::err!(
+                Query,
                 "foreign key violation: constraint '{}' on '{child}' references '{}'",
                 key.name,
                 key.ref_table.as_deref().unwrap_or_default()
-            )))
+            ))
         })
     }
-
     pub fn check_imported_references(&self) -> RedDBResult<()> {
         const NAMED: usize = 20;
         if !self.db().has_foreign_keys(None) {
@@ -316,7 +305,6 @@ impl RedDBRuntime {
             .collect();
         Err(RedDBError::Query(messages.join("; ")))
     }
-
     fn visit_broken_references(
         &self,
         changed: Option<&str>,
@@ -345,10 +333,11 @@ impl RedDBRuntime {
             let parent = key
                 .ref_table
                 .as_deref()
-                .ok_or_else(|| RedDBError::Query("foreign key missing referenced table".into()))?;
-            let parent_columns = key.ref_columns.as_deref().ok_or_else(|| {
-                RedDBError::Query("foreign key missing referenced columns".into())
-            })?;
+                .ok_or_else(|| RedDBError::query("foreign key missing referenced table"))?;
+            let parent_columns = key
+                .ref_columns
+                .as_deref()
+                .ok_or_else(|| RedDBError::query("foreign key missing referenced columns"))?;
             use crate::storage::unified::hash_index::InlineIndexKey;
             let mut parents = HashSet::new();
             let mut memory = self.try_reserve_query_buffer_from_sample(0);
@@ -361,13 +350,12 @@ impl RedDBRuntime {
                 &removed,
                 |_, bytes| {
                     if !parents.contains(bytes.as_ref()) {
-                        if !memory.as_mut().is_some_and(|reservation| {
-                            reservation.try_grow(bytes.len().saturating_add(64))
-                        }) {
-                            return Err(RedDBError::Query(
-                                "foreign key validation exceeds query memory budget".into(),
-                            ));
-                        }
+                        crate::bail_if!(
+                            !memory.as_mut().is_some_and(|reservation| {
+                                reservation.try_grow(bytes.len().saturating_add(64))
+                            }),
+                            RedDBError::query("foreign key validation exceeds query memory budget")
+                        );
                         parents.insert(match bytes {
                             std::borrow::Cow::Borrowed(key) => InlineIndexKey::from_slice(key),
                             std::borrow::Cow::Owned(key) => InlineIndexKey::from_vec(key),
@@ -393,7 +381,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn visit_reference_keys(
         &self,
         table: &str,
@@ -407,7 +394,7 @@ impl RedDBRuntime {
         let store = self.db().store();
         let manager = store
             .get_collection(table)
-            .ok_or_else(|| RedDBError::NotFound(format!("table '{table}'")))?;
+            .ok_or_else(|| crate::err!(NotFound, "table '{table}'"))?;
         let (_memory, max_bytes) = self.reserve_index_scan(&manager)?;
         let mut stack = [0; 16];
         let mut read_key = |entity: &UnifiedEntity| -> RedDBResult<()> {
@@ -446,7 +433,6 @@ impl RedDBRuntime {
                 })
             })
     }
-
     pub(super) fn cascade_tables(&self, table: &str) -> std::collections::BTreeSet<String> {
         let mut tables = std::collections::BTreeSet::from([table.to_owned()]);
         if !self.participates_in_foreign_key(table) {
@@ -468,7 +454,6 @@ impl RedDBRuntime {
         }
         tables
     }
-
     pub(super) fn execute_delete_statement(
         &self,
         sql: &str,
@@ -520,7 +505,6 @@ impl RedDBRuntime {
         };
         result
     }
-
     pub(super) fn delete_cascade_dependents(
         &self,
         table: &str,
@@ -530,11 +514,10 @@ impl RedDBRuntime {
         if roots.is_empty() || !self.cascades_from(table) {
             return Ok(());
         }
-        if self.current_xid().is_none() {
-            return Err(RedDBError::Query(
-                "cascading delete requires a transaction".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.current_xid().is_none(),
+            RedDBError::query("cascading delete requires a transaction")
+        );
         let db = self.db();
         let store = db.store();
         let catalog = db.contract_cache_map();
@@ -570,9 +553,8 @@ impl RedDBRuntime {
                                 key_memory.push(
                                     self.try_reserve_query_buffer_from_sample(key.len() + 64)
                                         .ok_or_else(|| {
-                                            RedDBError::Query(
-                                                "foreign key cascade exceeds query memory budget"
-                                                    .into(),
+                                            RedDBError::query(
+                                                "foreign key cascade exceeds query memory budget",
                                             )
                                         })?,
                                 );
@@ -597,9 +579,8 @@ impl RedDBRuntime {
                                 reservations.push(
                                     self.try_reserve_query_buffer_from_sample(128).ok_or_else(
                                         || {
-                                            RedDBError::Query(
-                                                "foreign key cascade exceeds query memory budget"
-                                                    .into(),
+                                            RedDBError::query(
+                                                "foreign key cascade exceeds query memory budget",
                                             )
                                         },
                                     )?,
@@ -629,11 +610,10 @@ impl RedDBRuntime {
             ids.sort_unstable();
             let events = !suppress_events && self.collection_has_delete_subscriptions(&child);
             let affected = self.delete_target_rows(&child, &ids, ids.len(), None, events, None)?;
-            if affected != ids.len() as u64 {
-                return Err(RedDBError::Query(
-                    "concurrent row change during cascading delete".into(),
-                ));
-            }
+            crate::bail_if!(
+                affected != ids.len() as u64,
+                RedDBError::query("concurrent row change during cascading delete")
+            );
         }
         Ok(())
     }
@@ -694,10 +674,8 @@ fn reference_key(
 mod tests {
     use crate::api::RedDBOptions;
     use crate::runtime::RedDBRuntime;
-
     const PARENT: &str = "(id INT, org TEXT, UNIQUE (org, id))";
     const CHILD: &str = "(num INT, org TEXT, parent INT, FOREIGN KEY (org, parent) REFERENCES one (org, id) ON DELETE CASCADE)";
-
     #[test]
     fn borrowed_foreign_keys_keep_the_bounded_index_encoding() {
         use crate::storage::unified::entity::{EntityData, EntityId, RowData, UnifiedEntity};
@@ -732,10 +710,9 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn an_earlier_orphan_is_reported_with_one_pass_over_each_table() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE parents (id INT PRIMARY KEY)");
         runtime.exec("CREATE TABLE children (id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES parents (id))");
         let values = (1..=16).map(|id| format!("({id})")).collect::<Vec<_>>();
@@ -748,31 +725,26 @@ mod tests {
                 .unwrap()
                 .query
         else {
-            panic!("expected insert")
+            panic!()
         };
         runtime.import_dump_row(row, false).unwrap();
         let report = runtime.check_imported_references().unwrap_err().to_string();
         assert!(
-            report.contains("1 row(s) of 'children'") && report.contains("(id = 1, parent = 300)"),
-            "{report}"
+            report.contains("1 row(s) of 'children'") && report.contains("(id = 1, parent = 300)")
         );
         let insert = "INSERT INTO children (id, parent) VALUES (2, 3)";
         {
             let _budget = crate::runtime::function_budget::Scope::enter(17, 60_000).unwrap();
             let error = runtime.exec_err(insert);
-            assert!(
-                error.to_string().contains("foreign key violation"),
-                "{error}"
-            );
+            assert!(error.to_string().contains("foreign key violation"));
         }
         runtime.exec("INSERT INTO parents (id) VALUES (300)");
         runtime.exec(insert);
         runtime.check_imported_references().unwrap();
     }
-
     #[test]
     fn tenancy_starts_at_the_referenced_table() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let run = |sql: &str| {
             runtime
                 .execute_query(sql)
@@ -782,21 +754,20 @@ mod tests {
         run(&format!("CREATE TABLE one {PARENT}")).unwrap();
         run(&format!("CREATE TABLE two {CHILD}")).unwrap();
         let error = run("ALTER TABLE two ENABLE TENANCY ON (org)").unwrap_err();
-        assert!(error.contains("enable tenancy on 'one' first"), "{error}");
+        assert!(error.contains("enable tenancy on 'one' first"));
         assert_eq!(runtime.tenant_column("two"), None);
         run("ALTER TABLE one ENABLE TENANCY ON (org)").unwrap();
         run("ALTER TABLE two ENABLE TENANCY ON (org)").unwrap();
         run("ALTER TABLE two ENABLE TENANCY ON (org)").unwrap();
         let error = run("ALTER TABLE one DISABLE TENANCY").unwrap_err();
-        assert!(error.contains("disable tenancy on 'two' first"), "{error}");
+        assert!(error.contains("disable tenancy on 'two' first"));
         assert_eq!(runtime.tenant_column("one").as_deref(), Some("org"));
         run("ALTER TABLE two DISABLE TENANCY").unwrap();
         run("ALTER TABLE one DISABLE TENANCY").unwrap();
     }
-
     #[test]
     fn a_foreign_key_includes_the_tenant() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let run = |sql: &str| runtime.execute_query(sql).map(|_| ());
         run("CREATE TABLE one (id INT PRIMARY KEY, org TEXT)").unwrap();
         run("CREATE TABLE two (num INT, org TEXT, parent INT, FOREIGN KEY (parent) REFERENCES one (id) ON DELETE CASCADE)").unwrap();
@@ -804,17 +775,16 @@ mod tests {
         run("CREATE TABLE forest (id INT, org TEXT, up INT, UNIQUE (org, id), FOREIGN KEY (org, up) REFERENCES forest (org, id) ON DELETE CASCADE)").unwrap();
         for table in ["one", "two", "nested"] {
             run(&format!("ALTER TABLE {table} ENABLE TENANCY ON (org)")).expect_err(table);
-            assert_eq!(runtime.tenant_column(table), None, "{table}");
+            assert_eq!(runtime.tenant_column(table), None);
         }
         run("ALTER TABLE forest ENABLE TENANCY ON (org)").unwrap();
     }
-
     #[test]
     fn tables_that_have_tenancy_already_still_open() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("old.rdb"));
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             for sql in [
                 "CREATE TABLE one (id INT PRIMARY KEY, org TEXT)",
                 "CREATE TABLE two (num INT, org TEXT, parent INT, FOREIGN KEY (parent) REFERENCES one (id) ON DELETE CASCADE)",
@@ -831,11 +801,11 @@ mod tests {
                         &format!("tenant_tables.{table}.column"),
                         &crate::json!("org"),
                     )
-                    .expect("marker");
+                    .expect("");
             }
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
-        let runtime = RedDBRuntime::with_options(options).expect("open again");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         for table in ["one", "two"] {
             assert_eq!(runtime.tenant_column(table).as_deref(), Some("org"));
             runtime.exec(&format!("ALTER TABLE {table} ENABLE TENANCY ON (org)"));

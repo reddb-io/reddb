@@ -17,7 +17,6 @@ fn policy_on_messages_of_queue_gates_consumers() {
     exec(&rt, "ALTER TABLE jobs ENABLE ROW LEVEL SECURITY");
     exec(&rt, "QUEUE PUSH jobs {tenant: 'acme', task: 'ship'}");
     exec(&rt, "QUEUE PUSH jobs {tenant: 'globex', task: 'audit'}");
-
     set_current_connection_id(701);
     set_current_tenant("acme".to_string());
     let len = rt.exec("QUEUE LEN jobs");
@@ -27,11 +26,7 @@ fn policy_on_messages_of_queue_gates_consumers() {
         .first()
         .and_then(|r| r.get("len"))
         .cloned();
-    assert_eq!(
-        len_value,
-        Some(reddb_types::Value::UnsignedInteger(1)),
-        "acme should see 1 message (its own)"
-    );
+    assert_eq!(len_value, Some(reddb_types::Value::UnsignedInteger(1)));
     set_current_tenant("globex".to_string());
     let len = rt.exec("QUEUE LEN jobs");
     let len_value = len
@@ -40,11 +35,7 @@ fn policy_on_messages_of_queue_gates_consumers() {
         .first()
         .and_then(|r| r.get("len"))
         .cloned();
-    assert_eq!(
-        len_value,
-        Some(reddb_types::Value::UnsignedInteger(1)),
-        "globex should see 1 message (its own)"
-    );
+    assert_eq!(len_value, Some(reddb_types::Value::UnsignedInteger(1)));
     clear_current_tenant();
     let len = rt.exec("QUEUE LEN jobs");
     let len_value = len
@@ -53,11 +44,6 @@ fn policy_on_messages_of_queue_gates_consumers() {
         .first()
         .and_then(|r| r.get("len"))
         .cloned();
-    assert_eq!(
-        len_value,
-        Some(reddb_types::Value::UnsignedInteger(0)),
-        "unbound tenant should see zero messages"
-    );
-
+    assert_eq!(len_value, Some(reddb_types::Value::UnsignedInteger(0)));
     clear_current_connection_id();
 }

@@ -14,7 +14,6 @@ fn standard_layout_is_default_and_derives_stable_sidecar_paths() {
         StorageLayout::default(),
         LayoutOverrides::default(),
     );
-
     assert_eq!(StorageLayout::default(), StorageLayout::Standard);
     assert_eq!(paths.data_file, Path::new("data/main.rdb"));
     assert_eq!(paths.support_dir, Path::new("data/main.rdb.red"));
@@ -84,7 +83,6 @@ fn layout_presets_expand_to_deterministic_toggles() {
             },
         ),
     ];
-
     for (layout, expected) in cases {
         assert_eq!(layout.expand(&LayoutOverrides::default()), expected);
     }
@@ -101,7 +99,6 @@ fn overrides_apply_after_preset_expansion() {
         logs: LogRoutingOverrides::default(),
         ..Default::default()
     };
-
     assert_eq!(
         StorageLayout::Standard.expand(&overrides),
         LayoutToggles {
@@ -120,7 +117,6 @@ fn minimal_layout_keeps_optional_tier_dirs_disabled() {
         StorageLayout::Minimal,
         LayoutOverrides::default(),
     );
-
     assert_eq!(paths.support_dir, Path::new("main.red"));
     assert_eq!(paths.wal_file, Path::new("main.rdb-uwal"));
     assert_eq!(paths.logical_wal_file, Path::new("main.logical.wal"));
@@ -143,7 +139,6 @@ fn max_layout_places_every_tier_under_support_dir() {
         StorageLayout::Max,
         LayoutOverrides::default(),
     );
-
     assert_eq!(
         paths.wal_file,
         Path::new("/var/lib/reddb/main.rdb.red/wal/main.rdb-uwal")
@@ -211,7 +206,6 @@ fn performance_layout_routes_audit_and_slow_logs_under_support_dir() {
         StorageLayout::Performance,
         LayoutOverrides::default(),
     );
-
     assert_eq!(
         paths.audit_log_destination,
         LogDestination::File(Path::new("/srv/main.rdb.red/logs/audit.log").to_path_buf())
@@ -236,7 +230,6 @@ fn standard_layout_defaults_logs_to_stderr() {
         StorageLayout::Standard,
         LayoutOverrides::default(),
     );
-
     assert_eq!(paths.audit_log_destination, LogDestination::Stderr);
     assert_eq!(paths.slow_log_destination, LogDestination::Stderr);
     assert_eq!(paths.logs_dir, None);
@@ -254,13 +247,11 @@ fn log_routing_overrides_replace_tier_defaults() {
         },
         ..Default::default()
     };
-
     let paths = TieredLayoutPaths::new(
         Path::new("/srv/main.rdb"),
         StorageLayout::Standard,
         overrides,
     );
-
     assert_eq!(
         paths.audit_log_destination,
         LogDestination::File(Path::new("/var/log/reddb/audit.log").to_path_buf())
@@ -283,13 +274,11 @@ fn override_can_force_stderr_on_performance_tier() {
         },
         ..Default::default()
     };
-
     let paths = TieredLayoutPaths::new(
         Path::new("/srv/main.rdb"),
         StorageLayout::Performance,
         overrides,
     );
-
     assert_eq!(paths.audit_log_destination, LogDestination::Stderr);
     assert_eq!(paths.slow_log_destination, LogDestination::Stderr);
     assert_eq!(paths.logs_dir, None);
@@ -304,11 +293,9 @@ fn serde_config_defaults_to_standard_and_accepts_overrides() {
         #[serde(default)]
         overrides: LayoutOverrides,
     }
-
-    let default_cfg: Config = toml::from_str("").expect("empty config uses defaults");
+    let default_cfg: Config = toml::from_str("").expect("");
     assert_eq!(default_cfg.layout, StorageLayout::Standard);
     assert_eq!(default_cfg.overrides, LayoutOverrides::default());
-
     let cfg: Config = toml::from_str(
         r#"
 layout = "performance"
@@ -318,8 +305,7 @@ dedicated_wal_dir = false
 dedicated_metrics_dir = true
 "#,
     )
-    .expect("layout config parses");
-
+    .expect("");
     let toggles = cfg.layout.expand(&cfg.overrides);
     assert!(!toggles.dedicated_wal_dir);
     assert!(toggles.dedicated_metrics_dir);

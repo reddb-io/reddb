@@ -2,7 +2,7 @@ use super::super::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime(beside: bool) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     let run = |sql: &str| {
         runtime.exec(sql);
     };
@@ -70,21 +70,17 @@ fn a_sort_reads_a_field_inside_an_object() {
                 (format!("WHERE id = 2 ORDER BY {field}"), &[2]),
             ] {
                 let sql = format!("SELECT id FROM {table} {rest}");
-                assert_eq!(
-                    numbers(&runtime, &sql, "id"),
-                    expected,
-                    "{beside} {index}: {sql}"
-                );
+                assert_eq!(numbers(&runtime, &sql, "id"), expected);
             }
             let sql = format!("SELECT id, {field} AS x FROM {table} ORDER BY x");
-            assert_eq!(numbers(&runtime, &sql, "id"), [1, 3, 2], "{beside}: {sql}");
-            assert_eq!(numbers(&runtime, &sql, "x"), [-30, -20, -10], "{sql}");
+            assert_eq!(numbers(&runtime, &sql, "id"), [1, 3, 2]);
+            assert_eq!(numbers(&runtime, &sql, "x"), [-30, -20, -10]);
             let sql = format!("SELECT id FROM {table} t ORDER BY t.{field} LIMIT 2");
-            assert_eq!(numbers(&runtime, &sql, "id"), [1, 3], "{beside}: {sql}");
+            assert_eq!(numbers(&runtime, &sql, "id"), [1, 3]);
         }
         if beside {
             let sql = "SELECT id FROM docs ORDER BY n";
-            assert_eq!(numbers(&runtime, sql, "id"), [3, 1, 2], "{sql}");
+            assert_eq!(numbers(&runtime, sql, "id"), [3, 1, 2]);
         }
     }
 }
@@ -98,7 +94,7 @@ fn a_delete_takes_the_first_row_of_such_a_sort() {
             let sql = format!("DELETE FROM marks WHERE id IN {first}");
             runtime.execute_query(&sql).expect(&sql);
             let left = "SELECT id FROM marks ORDER BY id";
-            assert_eq!(numbers(&runtime, left, "id"), [2, 3], "{beside}: {sql}");
+            assert_eq!(numbers(&runtime, left, "id"), [2, 3]);
         }
     }
 }
@@ -126,7 +122,7 @@ fn a_calculation_reads_the_table_and_not_a_field_of_its_name() {
         ),
         ("SELECT docs.id * 2 AS x FROM docs ORDER BY id", [2, 4, 6]),
     ] {
-        assert_eq!(numbers(&runtime, sql, "x"), expected, "{sql}");
+        assert_eq!(numbers(&runtime, sql, "x"), expected);
     }
     for (sql, plain) in [
         (
@@ -139,6 +135,6 @@ fn a_calculation_reads_the_table_and_not_a_field_of_its_name() {
         ),
     ] {
         let names = |sql: &str| runtime.execute_query(sql).expect(sql).result.columns;
-        assert_eq!(names(sql), names(plain), "{sql}");
+        assert_eq!(names(sql), names(plain));
     }
 }

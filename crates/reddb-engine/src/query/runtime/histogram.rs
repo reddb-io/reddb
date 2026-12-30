@@ -143,39 +143,29 @@ impl ExplicitBucketHistogram {
         histogram.assert_invariants();
         Ok(histogram)
     }
-
     pub fn bounds(&self) -> &[f64] {
         &self.bounds
     }
-
     pub fn bucket_counts(&self) -> &[u64] {
         &self.bucket_counts
     }
-
     pub fn total_count(&self) -> u64 {
         self.total_count
     }
-
     pub fn is_empty(&self) -> bool {
         self.total_count == 0
     }
-
     pub fn sum(&self) -> f64 {
         self.sum
     }
-
     pub fn min(&self) -> Option<f64> {
         self.min
     }
-
     pub fn max(&self) -> Option<f64> {
         self.max
     }
-
     pub fn observe(&mut self, value: f64) -> Result<(), HistogramError> {
-        if !value.is_finite() {
-            return Err(HistogramError::NonFiniteObservation);
-        }
+        crate::bail_if!(!value.is_finite(), HistogramError::NonFiniteObservation);
         let value = normalize_zero(value);
         let bucket_index = self.bounds.partition_point(|&bound| bound < value);
         assert!(
@@ -190,10 +180,7 @@ impl ExplicitBucketHistogram {
             .checked_add(1)
             .ok_or(HistogramError::CountOverflow)?;
         let next_sum = normalize_zero(self.sum + value);
-        if !next_sum.is_finite() {
-            return Err(HistogramError::NonFiniteSum);
-        }
-
+        crate::bail_if!(!next_sum.is_finite(), HistogramError::NonFiniteSum);
         self.bucket_counts[bucket_index] = next_bucket;
         self.total_count = next_total;
         self.sum = next_sum;
@@ -210,7 +197,6 @@ impl ExplicitBucketHistogram {
         );
         Ok(())
     }
-
     pub fn merge(&mut self, other: &Self) -> Result<(), HistogramError> {
         check_bounds_compatible(&self.bounds, &other.bounds)?;
         assert_eq!(
@@ -226,22 +212,17 @@ impl ExplicitBucketHistogram {
         if other.total_count == 0 {
             return Ok(());
         }
-
         let next_total = self
             .total_count
             .checked_add(other.total_count)
             .ok_or(HistogramError::CountOverflow)?;
         let next_sum = normalize_zero(self.sum + other.sum);
-        if !next_sum.is_finite() {
-            return Err(HistogramError::NonFiniteSum);
-        }
-
+        crate::bail_if!(!next_sum.is_finite(), HistogramError::NonFiniteSum);
         let mut merged_counts = Vec::with_capacity(self.bucket_counts.len());
         for (&lhs, &rhs) in self.bucket_counts.iter().zip(other.bucket_counts.iter()) {
             let combined = lhs.checked_add(rhs).ok_or(HistogramError::CountOverflow)?;
             merged_counts.push(combined);
         }
-
         let next_min = match (self.min, other.min) {
             (Some(lhs), Some(rhs)) => Some(lhs.min(rhs)),
             (Some(lhs), None) => Some(lhs),
@@ -254,7 +235,6 @@ impl ExplicitBucketHistogram {
             (None, Some(rhs)) => Some(rhs),
             (None, None) => None,
         };
-
         self.bucket_counts = merged_counts;
         self.total_count = next_total;
         self.sum = next_sum;
@@ -263,22 +243,20 @@ impl ExplicitBucketHistogram {
         self.assert_invariants();
         Ok(())
     }
-
     pub fn mean(&self) -> Option<f64> {
         if self.total_count == 0 {
             return None;
         }
         Some(normalize_zero(self.sum / (self.total_count as f64)))
     }
-
     pub fn quantile(&self, q: f64) -> Result<Option<f64>, HistogramError> {
-        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
-            return Err(HistogramError::InvalidQuantile { quantile: q });
-        }
+        crate::bail_if!(
+            !q.is_finite() || !(0.0..=1.0).contains(&q),
+            HistogramError::InvalidQuantile { quantile: q }
+        );
         if self.total_count == 0 {
             return Ok(None);
         }
-
         let rank = q * (self.total_count as f64);
         let mut cumulative = 0u64;
         let mut last_non_empty: Option<(usize, u64, u64)> = None;
@@ -300,7 +278,6 @@ impl ExplicitBucketHistogram {
                 )));
             }
         }
-
         let (index, prev_cumulative, count) = last_non_empty
             .expect("invariant: non-empty histogram must have at least one non-empty bucket");
         Ok(Some(self.interpolate_bucket(
@@ -310,7 +287,6 @@ impl ExplicitBucketHistogram {
             rank,
         )))
     }
-
     pub fn cumulative_buckets(&self) -> Vec<(f64, u64)> {
         let mut out = Vec::with_capacity(self.bucket_counts.len());
         let mut running = 0u64;
@@ -327,7 +303,6 @@ impl ExplicitBucketHistogram {
         );
         out
     }
-
     pub fn encode_binary(&self) -> Vec<u8> {
         self.assert_invariants();
         let bounds_count_u32 = u32::try_from(self.bounds.len())
@@ -335,7 +310,6 @@ impl ExplicitBucketHistogram {
         let total_bytes =
             HISTOGRAM_BINARY_HEADER_BYTES + (self.bounds.len() + self.bucket_counts.len()) * 8;
         let mut out = Vec::with_capacity(total_bytes);
-
         let flags = if self.total_count > 0 {
             FLAG_HAS_MIN_MAX
         } else {
@@ -343,7 +317,6 @@ impl ExplicitBucketHistogram {
         };
         let min_value = self.min.unwrap_or(0.0);
         let max_value = self.max.unwrap_or(0.0);
-
         out.extend_from_slice(HISTOGRAM_BINARY_MAGIC);
         out.push(HISTOGRAM_BINARY_VERSION);
         out.push(flags);
@@ -365,7 +338,6 @@ impl ExplicitBucketHistogram {
         );
         out
     }
-
     pub fn decode_binary(bytes: &[u8]) -> Result<Self, HistogramError> {
         let (bounds_count, has_min_max) = decode_binary_header(bytes)?;
         let bucket_counts_len = bounds_count + 1;
@@ -375,7 +347,6 @@ impl ExplicitBucketHistogram {
         let raw_max = read_f64_le(bytes, 34)?;
         let (sum, min, max) =
             validate_decoded_summary(total_count, has_min_max, raw_sum, raw_min, raw_max)?;
-
         let mut offset = HISTOGRAM_BINARY_HEADER_BYTES;
         let mut raw_bounds = Vec::with_capacity(bounds_count);
         for _ in 0..bounds_count {
@@ -383,7 +354,6 @@ impl ExplicitBucketHistogram {
             offset += 8;
         }
         let bounds = validate_and_normalize_bounds(raw_bounds)?;
-
         let mut bucket_counts = Vec::with_capacity(bucket_counts_len);
         let mut summed_count = 0u64;
         for _ in 0..bucket_counts_len {
@@ -394,11 +364,8 @@ impl ExplicitBucketHistogram {
                 .ok_or(HistogramError::CorruptCounts)?;
             bucket_counts.push(count);
         }
-        if summed_count != total_count {
-            return Err(HistogramError::CorruptCounts);
-        }
+        crate::bail_if!(summed_count != total_count, HistogramError::CorruptCounts);
         validate_min_max_against_buckets(&bounds, &bucket_counts, min, max)?;
-
         let histogram = Self {
             bounds,
             bucket_counts,
@@ -410,7 +377,6 @@ impl ExplicitBucketHistogram {
         histogram.assert_invariants();
         Ok(histogram)
     }
-
     fn interpolate_bucket(
         &self,
         bucket_index: usize,
@@ -446,7 +412,6 @@ impl ExplicitBucketHistogram {
         };
         normalize_zero(interpolated)
     }
-
     fn assert_invariants(&self) {
         assert!(
             !self.bounds.is_empty() && self.bounds.len() <= HISTOGRAM_BUCKETS_MAX,
@@ -527,7 +492,6 @@ impl RegionalAggregateMerge {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_bounds(bounds: Vec<f64>) -> Result<Self, HistogramError> {
         let normalized = validate_and_normalize_bounds(bounds)?;
         Ok(Self {
@@ -535,21 +499,18 @@ impl RegionalAggregateMerge {
             ..Self::default()
         })
     }
-
     pub fn add_region(
         &mut self,
         region_id: impl Into<String>,
         status: RegionalTelemetryStatus,
     ) -> Result<(), HistogramError> {
         let region_id = region_id.into();
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.region_id == region_id)
-        {
-            return Err(HistogramError::DuplicateRegion { region_id });
-        }
-
+        crate::bail_if!(
+            self.entries
+                .iter()
+                .any(|entry| entry.region_id == region_id),
+            HistogramError::DuplicateRegion { region_id }
+        );
         match status {
             RegionalTelemetryStatus::Present(histogram) => {
                 if let Some(expected) = &self.expected_bounds {
@@ -579,7 +540,6 @@ impl RegionalAggregateMerge {
         }
         Ok(())
     }
-
     pub fn add_present(
         &mut self,
         region_id: impl Into<String>,
@@ -587,7 +547,6 @@ impl RegionalAggregateMerge {
     ) -> Result<(), HistogramError> {
         self.add_region(region_id, RegionalTelemetryStatus::Present(histogram))
     }
-
     pub fn add_missing(
         &mut self,
         region_id: impl Into<String>,
@@ -600,41 +559,34 @@ impl RegionalAggregateMerge {
             },
         )
     }
-
     pub fn entries(&self) -> &[RegionalTelemetryEntry] {
         &self.entries
     }
-
     pub fn present_regions(&self) -> &[String] {
         &self.present_regions
     }
-
     pub fn missing_regions(&self) -> &[MissingRegion] {
         &self.missing_regions
     }
-
     pub fn is_complete(&self) -> bool {
         !self.present_regions.is_empty() && self.missing_regions.is_empty()
     }
-
     pub fn merged_histogram(&self) -> Option<&ExplicitBucketHistogram> {
         self.merged.as_ref()
     }
-
     pub fn fleet_total_count(&self) -> Option<u64> {
         self.merged
             .as_ref()
             .map(ExplicitBucketHistogram::total_count)
     }
-
     pub fn fleet_mean(&self) -> Option<f64> {
         self.merged.as_ref().and_then(ExplicitBucketHistogram::mean)
     }
-
     pub fn fleet_quantile(&self, q: f64) -> Result<Option<f64>, HistogramError> {
-        if !q.is_finite() || !(0.0..=1.0).contains(&q) {
-            return Err(HistogramError::InvalidQuantile { quantile: q });
-        }
+        crate::bail_if!(
+            !q.is_finite() || !(0.0..=1.0).contains(&q),
+            HistogramError::InvalidQuantile { quantile: q }
+        );
         match &self.merged {
             Some(histogram) => histogram.quantile(q),
             None => Ok(None),
@@ -651,97 +603,92 @@ fn normalize_zero(value: f64) -> f64 {
 }
 
 fn validate_and_normalize_bounds(bounds: Vec<f64>) -> Result<Vec<f64>, HistogramError> {
-    if bounds.is_empty() {
-        return Err(HistogramError::EmptyBounds);
-    }
-    if bounds.len() > HISTOGRAM_BUCKETS_MAX {
-        return Err(HistogramError::TooManyBuckets {
+    crate::bail_if!(bounds.is_empty(), HistogramError::EmptyBounds);
+    crate::bail_if!(
+        bounds.len() > HISTOGRAM_BUCKETS_MAX,
+        HistogramError::TooManyBuckets {
             count: bounds.len(),
             max_buckets: HISTOGRAM_BUCKETS_MAX,
-        });
-    }
+        }
+    );
     let mut normalized = Vec::with_capacity(bounds.len());
     for (index, bound) in bounds.into_iter().enumerate() {
-        if !bound.is_finite() {
-            return Err(HistogramError::NonFiniteBound { index });
-        }
+        crate::bail_if!(!bound.is_finite(), HistogramError::NonFiniteBound { index });
         let clean = normalize_zero(bound);
-        if normalized.last().is_some_and(|&prev| clean <= prev) {
-            return Err(HistogramError::UnsortedOrDuplicateBound { index });
-        }
+        crate::bail_if!(
+            normalized.last().is_some_and(|&prev| clean <= prev),
+            HistogramError::UnsortedOrDuplicateBound { index }
+        );
         normalized.push(clean);
     }
     Ok(normalized)
 }
 
 fn check_bounds_compatible(left: &[f64], right: &[f64]) -> Result<(), HistogramError> {
-    if left.len() != right.len() {
-        return Err(HistogramError::IncompatibleSchema {
+    crate::bail_if!(
+        left.len() != right.len(),
+        HistogramError::IncompatibleSchema {
             left_len: left.len(),
             right_len: right.len(),
             mismatch_index: None,
-        });
-    }
+        }
+    );
     for (index, (&lhs, &rhs)) in left.iter().zip(right.iter()).enumerate() {
-        if lhs.to_bits() != rhs.to_bits() {
-            return Err(HistogramError::IncompatibleSchema {
+        crate::bail_if!(
+            lhs.to_bits() != rhs.to_bits(),
+            HistogramError::IncompatibleSchema {
                 left_len: left.len(),
                 right_len: right.len(),
                 mismatch_index: Some(index),
-            });
-        }
+            }
+        );
     }
     Ok(())
 }
 
 fn decode_binary_header(bytes: &[u8]) -> Result<(usize, bool), HistogramError> {
-    if bytes.len() < 4 {
-        return Err(HistogramError::TruncatedBinary);
-    }
-    if &bytes[0..4] != HISTOGRAM_BINARY_MAGIC {
-        return Err(HistogramError::InvalidMagic);
-    }
-    if bytes.len() < 5 {
-        return Err(HistogramError::TruncatedBinary);
-    }
-    if bytes[4] != HISTOGRAM_BINARY_VERSION {
-        return Err(HistogramError::UnsupportedVersion);
-    }
-    if bytes.len() < HISTOGRAM_BINARY_HEADER_BYTES {
-        return Err(HistogramError::TruncatedBinary);
-    }
-
+    crate::bail_if!(bytes.len() < 4, HistogramError::TruncatedBinary);
+    crate::bail_if!(
+        &bytes[0..4] != HISTOGRAM_BINARY_MAGIC,
+        HistogramError::InvalidMagic
+    );
+    crate::bail_if!(bytes.len() < 5, HistogramError::TruncatedBinary);
+    crate::bail_if!(
+        bytes[4] != HISTOGRAM_BINARY_VERSION,
+        HistogramError::UnsupportedVersion
+    );
+    crate::bail_if!(
+        bytes.len() < HISTOGRAM_BINARY_HEADER_BYTES,
+        HistogramError::TruncatedBinary
+    );
     let flags = bytes[5];
-    if (flags & !FLAG_HAS_MIN_MAX) != 0 {
-        return Err(HistogramError::CorruptSummary);
-    }
+    crate::bail_if!(
+        (flags & !FLAG_HAS_MIN_MAX) != 0,
+        HistogramError::CorruptSummary
+    );
     let has_min_max = (flags & FLAG_HAS_MIN_MAX) != 0;
-
     let bounds_count_u32 = read_u32_le(bytes, 6)?;
     let bounds_count =
         usize::try_from(bounds_count_u32).map_err(|_| HistogramError::TooManyBuckets {
             count: usize::MAX,
             max_buckets: HISTOGRAM_BUCKETS_MAX,
         })?;
-    if bounds_count == 0 {
-        return Err(HistogramError::EmptyBounds);
-    }
-    if bounds_count > HISTOGRAM_BUCKETS_MAX {
-        return Err(HistogramError::TooManyBuckets {
+    crate::bail_if!(bounds_count == 0, HistogramError::EmptyBounds);
+    crate::bail_if!(
+        bounds_count > HISTOGRAM_BUCKETS_MAX,
+        HistogramError::TooManyBuckets {
             count: bounds_count,
             max_buckets: HISTOGRAM_BUCKETS_MAX,
-        });
-    }
-
+        }
+    );
     let expected_len = HISTOGRAM_BINARY_HEADER_BYTES
         .checked_add((bounds_count + bounds_count + 1) * 8)
         .ok_or(HistogramError::TruncatedBinary)?;
-    if bytes.len() < expected_len {
-        return Err(HistogramError::TruncatedBinary);
-    }
-    if bytes.len() > expected_len {
-        return Err(HistogramError::TrailingBinaryBytes);
-    }
+    crate::bail_if!(bytes.len() < expected_len, HistogramError::TruncatedBinary);
+    crate::bail_if!(
+        bytes.len() > expected_len,
+        HistogramError::TrailingBinaryBytes
+    );
     Ok((bounds_count, has_min_max))
 }
 
@@ -752,25 +699,24 @@ fn validate_decoded_summary(
     raw_min: f64,
     raw_max: f64,
 ) -> Result<(f64, Option<f64>, Option<f64>), HistogramError> {
-    if !raw_sum.is_finite() {
-        return Err(HistogramError::CorruptSummary);
-    }
+    crate::bail_if!(!raw_sum.is_finite(), HistogramError::CorruptSummary);
     let sum = normalize_zero(raw_sum);
     if total_count == 0 {
-        if has_min_max
-            || sum != 0.0
-            || !raw_min.is_finite()
-            || raw_min != 0.0
-            || !raw_max.is_finite()
-            || raw_max != 0.0
-        {
-            return Err(HistogramError::CorruptSummary);
-        }
+        crate::bail_if!(
+            has_min_max
+                || sum != 0.0
+                || !raw_min.is_finite()
+                || raw_min != 0.0
+                || !raw_max.is_finite()
+                || raw_max != 0.0,
+            HistogramError::CorruptSummary
+        );
         return Ok((0.0, None, None));
     }
-    if !has_min_max || !raw_min.is_finite() || !raw_max.is_finite() || raw_min > raw_max {
-        return Err(HistogramError::CorruptSummary);
-    }
+    crate::bail_if!(
+        !has_min_max || !raw_min.is_finite() || !raw_max.is_finite() || raw_min > raw_max,
+        HistogramError::CorruptSummary
+    );
     Ok((
         sum,
         Some(normalize_zero(raw_min)),
@@ -795,19 +741,22 @@ fn validate_min_max_against_buckets(
         .iter()
         .rposition(|&count| count > 0)
         .ok_or(HistogramError::CorruptCounts)?;
-
-    if first_non_empty < bounds.len() && min_value > bounds[first_non_empty] {
-        return Err(HistogramError::CorruptSummary);
-    }
-    if first_non_empty > 0 && min_value <= bounds[first_non_empty - 1] {
-        return Err(HistogramError::CorruptSummary);
-    }
-    if last_non_empty > 0 && max_value <= bounds[last_non_empty - 1] {
-        return Err(HistogramError::CorruptSummary);
-    }
-    if last_non_empty < bounds.len() && max_value > bounds[last_non_empty] {
-        return Err(HistogramError::CorruptSummary);
-    }
+    crate::bail_if!(
+        first_non_empty < bounds.len() && min_value > bounds[first_non_empty],
+        HistogramError::CorruptSummary
+    );
+    crate::bail_if!(
+        first_non_empty > 0 && min_value <= bounds[first_non_empty - 1],
+        HistogramError::CorruptSummary
+    );
+    crate::bail_if!(
+        last_non_empty > 0 && max_value <= bounds[last_non_empty - 1],
+        HistogramError::CorruptSummary
+    );
+    crate::bail_if!(
+        last_non_empty < bounds.len() && max_value > bounds[last_non_empty],
+        HistogramError::CorruptSummary
+    );
     Ok(())
 }
 
@@ -844,11 +793,9 @@ fn read_f64_le(bytes: &[u8], offset: usize) -> Result<f64, HistogramError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn latency_bounds() -> Vec<f64> {
         vec![10.0, 50.0, 100.0, 500.0]
     }
-
     #[test]
     fn constructor_validates_bounds_and_normalizes_negative_zero() {
         assert_eq!(
@@ -871,9 +818,8 @@ mod tests {
             ExplicitBucketHistogram::new(vec![1.0, 5.0, 3.0]),
             Err(HistogramError::UnsortedOrDuplicateBound { index: 2 })
         );
-
         let too_many: Vec<f64> = (1..=HISTOGRAM_BUCKETS_MAX + 1)
-            .map(|n| f64::from(u32::try_from(n).expect("invariant: bound index fits u32")))
+            .map(|n| f64::from(u32::try_from(n).expect("")))
             .collect();
         assert_eq!(
             ExplicitBucketHistogram::new(too_many),
@@ -882,20 +828,14 @@ mod tests {
                 max_buckets: HISTOGRAM_BUCKETS_MAX,
             })
         );
-
-        let neg_zero = ExplicitBucketHistogram::new(vec![-0.0, 1.0])
-            .expect("invariant: -0.0 and 1.0 are valid ascending bounds");
-        let pos_zero = ExplicitBucketHistogram::new(vec![0.0, 1.0])
-            .expect("invariant: 0.0 and 1.0 are valid ascending bounds");
+        let neg_zero = ExplicitBucketHistogram::new(vec![-0.0, 1.0]).expect("");
+        let pos_zero = ExplicitBucketHistogram::new(vec![0.0, 1.0]).expect("");
         assert_eq!(neg_zero.bounds()[0].to_bits(), 0.0f64.to_bits());
         assert_eq!(neg_zero, pos_zero);
     }
-
     #[test]
     fn observe_uses_inclusive_le_semantics_overflow_and_rejects_non_finite() {
-        let mut hist =
-            ExplicitBucketHistogram::new(vec![0.0, 10.0, 50.0]).expect("invariant: valid bounds");
-
+        let mut hist = ExplicitBucketHistogram::new(vec![0.0, 10.0, 50.0]).expect("");
         assert_eq!(
             hist.observe(f64::NAN),
             Err(HistogramError::NonFiniteObservation)
@@ -910,10 +850,8 @@ mod tests {
         );
         assert!(hist.is_empty());
         assert_eq!(hist.mean(), None);
-
         for value in [-5.0, -0.0, 10.0, 10.5, 50.0, 50.1, 250.0] {
-            hist.observe(value)
-                .expect("invariant: finite observation succeeds");
+            hist.observe(value).expect("");
         }
         assert_eq!(hist.bucket_counts(), &[2, 1, 2, 2]);
         assert_eq!(hist.total_count(), 7);
@@ -925,78 +863,62 @@ mod tests {
             vec![(0.0, 2), (10.0, 3), (50.0, 5), (f64::INFINITY, 7)]
         );
     }
-
     #[test]
     fn merge_matches_unpartitioned_reference_and_is_commutative_and_associative() {
         let bounds = latency_bounds();
         let region_a_samples = [4.0, 8.0, 10.0, 25.0];
         let region_b_samples = [12.0, 45.0, 50.0, 75.0, 99.0, 100.0, 150.0, 420.0, 600.0];
         let region_c_samples = [1.0, 500.0];
-
-        let mut reference =
-            ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
-        let mut a = ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
-        let mut b = ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
-        let mut c = ExplicitBucketHistogram::new(bounds).expect("invariant: valid bounds");
-
+        let mut reference = ExplicitBucketHistogram::new(bounds.clone()).expect("");
+        let mut a = ExplicitBucketHistogram::new(bounds.clone()).expect("");
+        let mut b = ExplicitBucketHistogram::new(bounds.clone()).expect("");
+        let mut c = ExplicitBucketHistogram::new(bounds).expect("");
         for v in region_a_samples {
-            a.observe(v).expect("invariant: finite sample");
-            reference.observe(v).expect("invariant: finite sample");
+            a.observe(v).expect("");
+            reference.observe(v).expect("");
         }
         for v in region_b_samples {
-            b.observe(v).expect("invariant: finite sample");
-            reference.observe(v).expect("invariant: finite sample");
+            b.observe(v).expect("");
+            reference.observe(v).expect("");
         }
         for v in region_c_samples {
-            c.observe(v).expect("invariant: finite sample");
-            reference.observe(v).expect("invariant: finite sample");
+            c.observe(v).expect("");
+            reference.observe(v).expect("");
         }
         let mut ab = a.clone();
-        ab.merge(&b).expect("invariant: compatible schemas");
+        ab.merge(&b).expect("");
         let mut ba = b.clone();
-        ba.merge(&a).expect("invariant: compatible schemas");
+        ba.merge(&a).expect("");
         assert_eq!(ab, ba);
         let mut ab_c = ab.clone();
-        ab_c.merge(&c).expect("invariant: compatible schemas");
-
+        ab_c.merge(&c).expect("");
         let mut bc = b.clone();
-        bc.merge(&c).expect("invariant: compatible schemas");
+        bc.merge(&c).expect("");
         let mut a_bc = a.clone();
-        a_bc.merge(&bc).expect("invariant: compatible schemas");
-
+        a_bc.merge(&bc).expect("");
         assert_eq!(ab_c, a_bc);
         assert_eq!(ab_c, reference);
         assert_eq!(ab_c.mean(), reference.mean());
         for q in [0.0, 0.5, 0.95, 0.99, 1.0] {
             assert_eq!(
-                ab_c.quantile(q).expect("invariant: valid quantile"),
-                reference.quantile(q).expect("invariant: valid quantile")
+                ab_c.quantile(q).expect(""),
+                reference.quantile(q).expect("")
             );
         }
-        let empty =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
+        let empty = ExplicitBucketHistogram::new(latency_bounds()).expect("");
         let mut empty_plus_a = empty.clone();
-        empty_plus_a
-            .merge(&a)
-            .expect("invariant: compatible empty merge");
+        empty_plus_a.merge(&a).expect("");
         assert_eq!(empty_plus_a, a);
-
         let mut a_plus_empty = a.clone();
-        a_plus_empty
-            .merge(&empty)
-            .expect("invariant: compatible empty merge");
+        a_plus_empty.merge(&empty).expect("");
         assert_eq!(a_plus_empty, a);
     }
-
     #[test]
     fn merge_fails_closed_on_incompatible_schemas() {
-        let mut left =
-            ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("invariant: valid bounds");
-        left.observe(25.0).expect("invariant: finite sample");
+        let mut left = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("");
+        left.observe(25.0).expect("");
         let snapshot = left.clone();
-
-        let wrong_len =
-            ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("invariant: valid bounds");
+        let wrong_len = ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("");
         assert_eq!(
             left.merge(&wrong_len),
             Err(HistogramError::IncompatibleSchema {
@@ -1006,12 +928,8 @@ mod tests {
             })
         );
         assert_eq!(left, snapshot);
-
-        let mut shifted_edge =
-            ExplicitBucketHistogram::new(vec![10.0, 55.0, 100.0]).expect("invariant: valid bounds");
-        shifted_edge
-            .observe(25.0)
-            .expect("invariant: finite sample");
+        let mut shifted_edge = ExplicitBucketHistogram::new(vec![10.0, 55.0, 100.0]).expect("");
+        shifted_edge.observe(25.0).expect("");
         assert_eq!(
             left.merge(&shifted_edge),
             Err(HistogramError::IncompatibleSchema {
@@ -1022,11 +940,9 @@ mod tests {
         );
         assert_eq!(left, snapshot);
     }
-
     #[test]
     fn quantile_accuracy_empty_and_invalid_inputs() {
-        let empty =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
+        let empty = ExplicitBucketHistogram::new(latency_bounds()).expect("");
         assert_eq!(empty.quantile(0.5), Ok(None));
         assert!(matches!(
             empty.quantile(f64::NAN),
@@ -1040,72 +956,48 @@ mod tests {
             empty.quantile(1.01),
             Err(HistogramError::InvalidQuantile { quantile: 1.01 })
         );
-
-        let mut hist =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
+        let mut hist = ExplicitBucketHistogram::new(latency_bounds()).expect("");
         for _ in 0..25 {
-            hist.observe(5.0).expect("invariant: finite sample");
-            hist.observe(30.0).expect("invariant: finite sample");
-            hist.observe(75.0).expect("invariant: finite sample");
-            hist.observe(300.0).expect("invariant: finite sample");
+            hist.observe(5.0).expect("");
+            hist.observe(30.0).expect("");
+            hist.observe(75.0).expect("");
+            hist.observe(300.0).expect("");
         }
-
-        let p50 = hist
-            .quantile(0.50)
-            .expect("invariant: valid quantile")
-            .expect("invariant: non-empty histogram yields p50");
-        let p95 = hist
-            .quantile(0.95)
-            .expect("invariant: valid quantile")
-            .expect("invariant: non-empty histogram yields p95");
-        let p99 = hist
-            .quantile(0.99)
-            .expect("invariant: valid quantile")
-            .expect("invariant: non-empty histogram yields p99");
-
-        assert!((p50 - 50.0).abs() < 1e-12, "expected p50=50.0, got {p50}");
-        assert!((p95 - 420.0).abs() < 1e-12, "expected p95=420.0, got {p95}");
-        assert!((p99 - 484.0).abs() < 1e-12, "expected p99=484.0, got {p99}");
-        let mut overflow_only =
-            ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("invariant: valid bounds");
-        overflow_only
-            .observe(100.0)
-            .expect("invariant: finite sample");
+        let p50 = hist.quantile(0.50).expect("").expect("");
+        let p95 = hist.quantile(0.95).expect("").expect("");
+        let p99 = hist.quantile(0.99).expect("").expect("");
+        assert!((p50 - 50.0).abs() < 1e-12);
+        assert!((p95 - 420.0).abs() < 1e-12);
+        assert!((p99 - 484.0).abs() < 1e-12);
+        let mut overflow_only = ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("");
+        overflow_only.observe(100.0).expect("");
         assert_eq!(overflow_only.quantile(0.5), Ok(Some(50.0)));
     }
-
     #[test]
     fn binary_rhb1_roundtrip_and_negative_decode_cases() {
-        let empty =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
-        let decoded_empty = ExplicitBucketHistogram::decode_binary(&empty.encode_binary())
-            .expect("invariant: empty RHB1 round-trips");
+        let empty = ExplicitBucketHistogram::new(latency_bounds()).expect("");
+        let decoded_empty =
+            ExplicitBucketHistogram::decode_binary(&empty.encode_binary()).expect("");
         assert_eq!(decoded_empty, empty);
-
-        let mut hist =
-            ExplicitBucketHistogram::new(latency_bounds()).expect("invariant: valid bounds");
+        let mut hist = ExplicitBucketHistogram::new(latency_bounds()).expect("");
         for value in [2.5, 10.0, 49.0, 120.0, 900.0] {
-            hist.observe(value).expect("invariant: finite sample");
+            hist.observe(value).expect("");
         }
         let encoded = hist.encode_binary();
-        let decoded = ExplicitBucketHistogram::decode_binary(&encoded)
-            .expect("invariant: populated RHB1 round-trips");
+        let decoded = ExplicitBucketHistogram::decode_binary(&encoded).expect("");
         assert_eq!(decoded, hist);
-
         let mut bad_magic = encoded.clone();
         bad_magic[0] = b'X';
         assert_eq!(
             ExplicitBucketHistogram::decode_binary(&bad_magic),
             Err(HistogramError::InvalidMagic)
         );
-
         let mut bad_version = encoded.clone();
         bad_version[4] = HISTOGRAM_BINARY_VERSION + 1;
         assert_eq!(
             ExplicitBucketHistogram::decode_binary(&bad_version),
             Err(HistogramError::UnsupportedVersion)
         );
-
         assert_eq!(
             ExplicitBucketHistogram::decode_binary(&[]),
             Err(HistogramError::TruncatedBinary)
@@ -1118,14 +1010,12 @@ mod tests {
             ExplicitBucketHistogram::decode_binary(&encoded[..encoded.len() - 4]),
             Err(HistogramError::TruncatedBinary)
         );
-
         let mut trailing = encoded.clone();
         trailing.push(0xAA);
         assert_eq!(
             ExplicitBucketHistogram::decode_binary(&trailing),
             Err(HistogramError::TrailingBinaryBytes)
         );
-
         let mut unsorted = encoded.clone();
         let first_bound_offset = HISTOGRAM_BINARY_HEADER_BYTES;
         unsorted[first_bound_offset..first_bound_offset + 8]
@@ -1134,24 +1024,20 @@ mod tests {
             ExplicitBucketHistogram::decode_binary(&unsorted),
             Err(HistogramError::UnsortedOrDuplicateBound { index: 1 })
         );
-
         let mut bad_total = encoded.clone();
         bad_total[10..18].copy_from_slice(&999u64.to_le_bytes());
         assert_eq!(
             ExplicitBucketHistogram::decode_binary(&bad_total),
             Err(HistogramError::CorruptCounts)
         );
-
         let mut bad_flags = encoded.clone();
         bad_flags[5] = 0x80;
         assert_eq!(
             ExplicitBucketHistogram::decode_binary(&bad_flags),
             Err(HistogramError::CorruptSummary)
         );
-
         let mut too_many = encoded;
-        let over_limit = u32::try_from(HISTOGRAM_BUCKETS_MAX + 1)
-            .expect("invariant: HISTOGRAM_BUCKETS_MAX + 1 fits u32");
+        let over_limit = u32::try_from(HISTOGRAM_BUCKETS_MAX + 1).expect("");
         too_many[6..10].copy_from_slice(&over_limit.to_le_bytes());
         assert_eq!(
             ExplicitBucketHistogram::decode_binary(&too_many),
@@ -1161,30 +1047,27 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn regional_aggregate_merge_all_missing_returns_none_never_zero() {
-        let mut all_missing =
-            RegionalAggregateMerge::with_bounds(latency_bounds()).expect("invariant: valid bounds");
+        let mut all_missing = RegionalAggregateMerge::with_bounds(latency_bounds()).expect("");
         all_missing
             .add_missing("us-east-1", "wan partition")
-            .expect("invariant: unique region");
+            .expect("");
         all_missing
             .add_missing("eu-west-1", "region timeout")
-            .expect("invariant: unique region");
-
+            .expect("");
         assert!(!all_missing.is_complete());
         assert!(all_missing.present_regions().is_empty());
         assert_eq!(
             all_missing.missing_regions(),
             &[
                 MissingRegion {
-                    region_id: "us-east-1".to_string(),
-                    reason: "wan partition".to_string(),
+                    region_id: "us-east-1".into(),
+                    reason: "wan partition".into(),
                 },
                 MissingRegion {
-                    region_id: "eu-west-1".to_string(),
-                    reason: "region timeout".to_string(),
+                    region_id: "eu-west-1".into(),
+                    reason: "region timeout".into(),
                 },
             ]
         );
@@ -1197,63 +1080,43 @@ mod tests {
             Err(HistogramError::InvalidQuantile { quantile: 1.5 })
         );
     }
-
     #[test]
     fn regional_aggregate_merge_combines_present_and_reports_missing() {
         let bounds = latency_bounds();
-        let mut us = ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
-        us.observe(100.0).expect("invariant: finite sample");
-
-        let mut eu = ExplicitBucketHistogram::new(bounds.clone()).expect("invariant: valid bounds");
+        let mut us = ExplicitBucketHistogram::new(bounds.clone()).expect("");
+        us.observe(100.0).expect("");
+        let mut eu = ExplicitBucketHistogram::new(bounds.clone()).expect("");
         for _ in 0..9 {
-            eu.observe(10.0).expect("invariant: finite sample");
+            eu.observe(10.0).expect("");
         }
-
         let mut fleet = RegionalAggregateMerge::new();
-        fleet
-            .add_present("us-east-1", us)
-            .expect("invariant: first present region sets schema");
-        fleet
-            .add_missing("ap-south-1", "disconnected")
-            .expect("invariant: missing region recorded");
-        fleet
-            .add_present("eu-west-1", eu)
-            .expect("invariant: compatible region merged");
-
+        fleet.add_present("us-east-1", us).expect("");
+        fleet.add_missing("ap-south-1", "disconnected").expect("");
+        fleet.add_present("eu-west-1", eu).expect("");
         assert!(!fleet.is_complete());
         assert_eq!(fleet.present_regions(), &["us-east-1", "eu-west-1"]);
         assert_eq!(
             fleet.missing_regions(),
             &[MissingRegion {
-                region_id: "ap-south-1".to_string(),
-                reason: "disconnected".to_string(),
+                region_id: "ap-south-1".into(),
+                reason: "disconnected".into(),
             }]
         );
         assert_eq!(fleet.entries().len(), 3);
         assert_eq!(fleet.fleet_total_count(), Some(10));
-        let mean = fleet
-            .fleet_mean()
-            .expect("invariant: present non-empty regions yield fleet mean");
-        assert!((mean - 19.0).abs() < 1e-12, "expected 19.0, got {mean}");
+        let mean = fleet.fleet_mean().expect("");
+        assert!((mean - 19.0).abs() < 1e-12);
         let expected_p50 = 50.0 / 9.0;
-        let p50 = fleet
-            .fleet_quantile(0.5)
-            .expect("invariant: valid quantile")
-            .expect("invariant: non-empty fleet yields p50");
-        assert!(
-            (p50 - expected_p50).abs() < 1e-12,
-            "expected p50={expected_p50}, got {p50}"
-        );
-
-        let dup_hist = ExplicitBucketHistogram::new(bounds).expect("invariant: valid bounds");
+        let p50 = fleet.fleet_quantile(0.5).expect("").expect("");
+        assert!((p50 - expected_p50).abs() < 1e-12);
+        let dup_hist = ExplicitBucketHistogram::new(bounds).expect("");
         assert_eq!(
             fleet.add_present("us-east-1", dup_hist),
             Err(HistogramError::DuplicateRegion {
-                region_id: "us-east-1".to_string(),
+                region_id: "us-east-1".into(),
             })
         );
-        let incompatible =
-            ExplicitBucketHistogram::new(vec![10.0, 20.0]).expect("invariant: valid bounds");
+        let incompatible = ExplicitBucketHistogram::new(vec![10.0, 20.0]).expect("");
         assert_eq!(
             fleet.add_present("sa-east-1", incompatible),
             Err(HistogramError::IncompatibleSchema {

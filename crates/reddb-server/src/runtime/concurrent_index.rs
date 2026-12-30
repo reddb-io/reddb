@@ -23,11 +23,10 @@ impl RedDBRuntime {
         sql: &str,
         query: &CreateIndexQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        if self.connection_in_transaction(current_connection_id()) {
-            return Err(RedDBError::Query(
-                "CREATE INDEX CONCURRENTLY cannot run inside a transaction block".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.connection_in_transaction(current_connection_id()),
+            RedDBError::query("CREATE INDEX CONCURRENTLY cannot run inside a transaction block")
+        );
         let table = &query.table;
         let live = self.index_store_ref();
         let topology = live.collection_topology_lock(table);
@@ -35,7 +34,7 @@ impl RedDBRuntime {
         let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(table)
-            .ok_or_else(|| RedDBError::NotFound(format!("table '{table}' not found")))?;
+            .ok_or_else(|| crate::err!(NotFound, "table '{table}' not found"))?;
         let exists = || {
             live.list_indices(table)
                 .iter()
@@ -49,10 +48,7 @@ impl RedDBRuntime {
                     "create",
                 ))
             } else {
-                Err(RedDBError::Query(format!(
-                    "index '{}' already exists",
-                    query.name
-                )))
+                Err(crate::err!(Query, "index '{}' already exists", query.name))
             }
         };
         if exists() {
@@ -60,39 +56,31 @@ impl RedDBRuntime {
         }
         let contract = self.db().collection_contract_arc(table);
         let unsupported = || {
-            RedDBError::Query(
-            "CREATE INDEX CONCURRENTLY supports only non-unique BTREE indexes on declared table columns".into()
-        )
+            RedDBError::query("CREATE INDEX CONCURRENTLY supports only non-unique BTREE indexes on declared table columns")
         };
         let definition = contract
             .as_ref()
             .and_then(|c| c.table_def.as_ref())
             .ok_or_else(unsupported)?;
-        if query.unique
-            || query.method != IndexMethod::BTree
-            || query.columns.iter().any(|c| c.contains('.'))
-        {
-            return Err(unsupported());
-        }
+        crate::bail_if!(
+            query.unique
+                || query.method != IndexMethod::BTree
+                || query.columns.iter().any(|c| c.contains('.')),
+            unsupported()
+        );
         if let Some(missing) = query
             .columns
             .iter()
             .find(|c| !definition.columns.iter().any(|d| d.name == **c))
         {
-            return Err(RedDBError::Query(format!(
-                "column '{missing}' does not exist"
-            )));
+            crate::bail!(Query, "column '{missing}' does not exist");
         }
         let revisions = manager.checkpoint_revisions();
         let base = manager.backing_source();
         let removed: HashSet<_> = manager.backing_removed_rows().into_iter().collect();
         drop(guard);
-
-        let budget_error = || {
-            RedDBError::InvalidOperation(
-                "concurrent index build exceeds the shared memory budget".into(),
-            )
-        };
+        let budget_error =
+            || RedDBError::invalid_op("concurrent index build exceeds the shared memory budget");
         let (mut workspace, read_limit) = self.reserve_index_scan(&manager)?;
         let prepared = IndexStore::new();
         let descriptor = RegisteredIndex {
@@ -123,9 +111,7 @@ impl RedDBRuntime {
             }
             admitted
         });
-        if !admitted {
-            return Err(budget_error());
-        }
+        crate::bail_if!(!admitted, budget_error());
         let mut indexed = HashMap::new();
         let mut backfill = |id| -> RedDBResult<()> {
             if indexed.contains_key(&id) {
@@ -137,9 +123,10 @@ impl RedDBRuntime {
                     std::slice::from_ref(&fields),
                     &query.columns,
                 );
-                if !workspace.try_grow((bytes as usize).saturating_mul(4)) {
-                    return Err(budget_error());
-                }
+                crate::bail_if!(
+                    !workspace.try_grow((bytes as usize).saturating_mul(4)),
+                    budget_error()
+                );
                 prepared
                     .index_entity_insert(table, id, &fields)
                     .map_err(RedDBError::Internal)?;
@@ -166,33 +153,32 @@ impl RedDBRuntime {
         }
         let _guard = topology.write();
         let retry = || {
-            RedDBError::Query("table changed beyond the retained mutation history; retry CREATE INDEX CONCURRENTLY".into())
+            RedDBError::query("table changed beyond the retained mutation history; retry CREATE INDEX CONCURRENTLY")
         };
-        if !store
-            .get_collection(table)
-            .is_some_and(|current| Arc::ptr_eq(&current, &manager))
-        {
-            return Err(retry());
-        }
+        crate::bail_if!(
+            !store
+                .get_collection(table)
+                .is_some_and(|current| Arc::ptr_eq(&current, &manager)),
+            retry()
+        );
         if exists() {
             return existing_result();
         }
         let current_contract = self.db().collection_contract_arc(table);
-        if current_contract.as_ref().and_then(|c| c.table_def.as_ref()) != Some(definition) {
-            return Err(retry());
-        }
+        crate::bail_if!(
+            current_contract.as_ref().and_then(|c| c.table_def.as_ref()) != Some(definition),
+            retry()
+        );
         if query.columns.len() == 1 {
             let equality_name = descriptor.hash_lookup_name();
-            if live
-                .hash
-                .list_indices(table)
-                .iter()
-                .any(|name| name == equality_name.as_ref())
-            {
-                return Err(RedDBError::Query(format!(
-                    "index backing '{equality_name}' already exists"
-                )));
-            }
+            crate::bail_if!(
+                live.hash
+                    .list_indices(table)
+                    .iter()
+                    .any(|name| name == equality_name.as_ref()),
+                Query,
+                "index backing '{equality_name}' already exists"
+            );
         }
         match (base.as_ref(), manager.backing_source()) {
             (Some(old), Some(current)) if Arc::ptr_eq(old, &current) => {}
@@ -218,9 +204,10 @@ impl RedDBRuntime {
                     std::slice::from_ref(&fields),
                     &query.columns,
                 );
-                if !workspace.try_grow((bytes as usize).saturating_mul(4)) {
-                    return Err(budget_error());
-                }
+                crate::bail_if!(
+                    !workspace.try_grow((bytes as usize).saturating_mul(4)),
+                    budget_error()
+                );
                 prepared
                     .index_entity_insert(table, id, &fields)
                     .map_err(RedDBError::Internal)?;

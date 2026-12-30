@@ -47,7 +47,6 @@ impl SnapshotManager {
             known.last.shrink_to(room);
         }
     }
-
     pub fn key_committed_since<K: Hash>(
         &self,
         snapshot: &Snapshot,
@@ -65,20 +64,16 @@ impl SnapshotManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn since(m: &SnapshotManager, snapshot: &Snapshot, key: &str) -> Option<Xid> {
         m.key_committed_since(snapshot, &HashSet::from([snapshot.xid]), "keys", &key)
     }
-
     fn begin(m: &SnapshotManager) -> Snapshot {
         m.snapshot(m.begin_transaction())
     }
-
     fn commit(m: &SnapshotManager, writer: Xid, key: &str) {
         m.note_committed_keys(writer, "keys", [key]);
         m.commit(writer);
     }
-
     #[test]
     fn a_key_of_a_writer_that_is_not_seen_is_found() {
         let m = SnapshotManager::new();
@@ -101,9 +96,8 @@ mod tests {
         let next = begin(&m);
         assert_eq!(since(&m, &next, "b"), None);
         assert_eq!(since(&m, &next, "c"), None);
-        assert_eq!(since(&m, &next, "a"), Some(me.xid), "not committed yet");
+        assert_eq!(since(&m, &next, "a"), Some(me.xid));
     }
-
     #[test]
     fn the_last_commit_counts_and_not_the_highest_number() {
         let m = SnapshotManager::new();
@@ -117,7 +111,6 @@ mod tests {
         assert_eq!(since(&m, &me, "a"), Some(first.xid));
         assert_eq!(since(&m, &between, "a"), Some(first.xid));
     }
-
     #[test]
     fn a_key_goes_only_when_nobody_can_ask_for_it() {
         let m = SnapshotManager::new();
@@ -127,7 +120,7 @@ mod tests {
             m.note_committed_keys(writer, "keys", [format!("k{number}").as_str()]);
         }
         for number in [0, KEYS_FREE, 3 * KEYS_FREE - 1] {
-            assert!(since(&m, &me, &format!("k{number}")).is_some(), "{number}");
+            assert!(since(&m, &me, &format!("k{number}")).is_some());
         }
         assert_eq!(m.committed_keys.lock().last.len(), 3 * KEYS_FREE);
         m.commit(me.xid);
@@ -136,6 +129,6 @@ mod tests {
             m.note_committed_keys(writer, "keys", [number]);
         }
         let left = m.committed_keys.lock().last.len();
-        assert!(left <= 6 * KEYS_FREE, "{left}");
+        assert!(left <= 6 * KEYS_FREE);
     }
 }

@@ -75,7 +75,6 @@ struct FileMutationStamp {
 mod unix_cache {
     use super::*;
     use std::os::unix::fs::MetadataExt;
-
     pub(super) struct CachedUnixState {
         pub(super) file: File,
         pub(super) write_through: bool,
@@ -85,13 +84,11 @@ mod unix_cache {
         pub(super) previous_frame_crc: u32,
         pub(super) valid_bytes: u64,
     }
-
     pub(super) struct Writer {
         identity: (u64, u64),
         use_write_through: bool,
         validated: Mutex<Option<CachedUnixState>>,
     }
-
     impl Writer {
         pub(super) fn new(fence: &File, path: &Path) -> Option<Arc<Self>> {
             let meta = fence.metadata().ok()?;
@@ -109,7 +106,6 @@ mod unix_cache {
                 validated: Mutex::new(None),
             }))
         }
-
         pub(super) fn open_fresh(&self, path: &Path) -> std::io::Result<(File, bool)> {
             #[cfg(target_os = "linux")]
             if self.use_write_through {
@@ -124,14 +120,12 @@ mod unix_cache {
             let file = OpenOptions::new().read(true).write(true).open(path)?;
             Ok((file, false))
         }
-
         pub(super) fn invalidate(&self) {
             self.validated
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
         }
-
         pub(super) fn check_identity(&self, file: &File) -> std::io::Result<()> {
             let meta = file.metadata()?;
             if (meta.dev(), meta.ino()) != self.identity {
@@ -142,7 +136,6 @@ mod unix_cache {
             }
             Ok(())
         }
-
         pub(super) fn check_path_identity(&self, path: &Path) -> std::io::Result<()> {
             let meta = fs::metadata(path)?;
             if (meta.dev(), meta.ino()) != self.identity {
@@ -153,14 +146,12 @@ mod unix_cache {
             }
             Ok(())
         }
-
         pub(super) fn take_cached(&self) -> Option<CachedUnixState> {
             self.validated
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take()
         }
-
         pub(super) fn remember(&self, state: CachedUnixState) {
             *self.validated.lock().unwrap_or_else(|p| p.into_inner()) = Some(state);
         }
@@ -344,7 +335,6 @@ impl EmbeddedRdbArtifact {
     pub fn create(path: impl AsRef<Path>) -> RdbFileResult<EmbeddedRdbOpen> {
         Self::create_with_snapshot(path, &[])
     }
-
     pub fn create_with_snapshot(
         path: impl AsRef<Path>,
         snapshot: &[u8],
@@ -355,7 +345,6 @@ impl EmbeddedRdbArtifact {
                 fs::create_dir_all(parent)?;
             }
         }
-
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -364,18 +353,15 @@ impl EmbeddedRdbArtifact {
             .open(path)?;
         create_file(&mut NativeFile(&mut file), path, snapshot, now_unix_ms())
     }
-
     pub fn open(path: impl AsRef<Path>) -> RdbFileResult<EmbeddedRdbOpen> {
         Self::open_inner(path, true)
     }
-
     pub fn try_open(path: impl AsRef<Path>) -> RdbFileResult<EmbeddedRdbOpen> {
         let path = path.as_ref();
         let mut file = File::open(path)?;
         native_lock::try_lock_shared(&file)?;
         Self::open_inner_with_file(&mut NativeFile(&mut file), path, true)
     }
-
     pub fn open_with_snapshot(
         path: impl AsRef<Path>,
     ) -> RdbFileResult<(EmbeddedRdbOpen, Option<Vec<u8>>)> {
@@ -384,7 +370,6 @@ impl EmbeddedRdbArtifact {
         native_lock::lock_shared(&file)?;
         Self::open_inner_with_snapshot(&mut NativeFile(&mut file), path)
     }
-
     pub fn try_open_with_snapshot(
         path: impl AsRef<Path>,
     ) -> RdbFileResult<(EmbeddedRdbOpen, Option<Vec<u8>>)> {
@@ -393,7 +378,6 @@ impl EmbeddedRdbArtifact {
         native_lock::try_lock_shared(&file)?;
         Self::open_inner_with_snapshot(&mut NativeFile(&mut file), path)
     }
-
     fn open_inner(
         path: impl AsRef<Path>,
         validate_snapshot_refs: bool,
@@ -403,7 +387,6 @@ impl EmbeddedRdbArtifact {
         native_lock::lock_shared(&file)?;
         Self::open_inner_with_file(&mut NativeFile(&mut file), path, validate_snapshot_refs)
     }
-
     pub fn write_snapshot_with_wal_capacity(
         path: impl AsRef<Path>,
         snapshot: &[u8],
@@ -438,26 +421,22 @@ impl EmbeddedRdbArtifact {
             writer.check_identity(&file)?;
         }
         native_lock::lock_exclusive(&file)?;
-
         let result = checkpoint_file(&mut NativeFile(&mut file), path, snapshot, min_wal_bytes)?;
         native_lock::unlock(&file)?;
         Ok(result)
     }
-
     pub fn open_strict_manifest(path: impl AsRef<Path>) -> RdbFileResult<EmbeddedRdbOpen> {
         let path = path.as_ref();
         let file = File::open(path)?;
         native_lock::lock_shared(&file)?;
         Self::open_strict_manifest_file(file, path)
     }
-
     pub fn try_open_strict_manifest(path: impl AsRef<Path>) -> RdbFileResult<EmbeddedRdbOpen> {
         let path = path.as_ref();
         let file = File::open(path)?;
         native_lock::try_lock_shared(&file)?;
         Self::open_strict_manifest_file(file, path)
     }
-
     fn open_strict_manifest_file(mut file: File, path: &Path) -> RdbFileResult<EmbeddedRdbOpen> {
         let selected_superblock = [
             read_superblock_copy(&mut NativeFile(&mut file), 0)?,
@@ -467,7 +446,6 @@ impl EmbeddedRdbArtifact {
         .flatten()
         .max_by_key(|superblock| superblock.generation)
         .ok_or_else(|| RdbFileError::InvalidOperation("no valid embedded superblock".into()))?;
-
         let mut manifest = read_manifest(&mut NativeFile(&mut file), selected_superblock)?;
         manifest.wal_recovery_boundary = selected_superblock.wal_recovery_boundary;
         manifest.wal_live_bytes = selected_superblock.wal_live_bytes;
@@ -481,7 +459,6 @@ impl EmbeddedRdbArtifact {
         sync_open_with_v3_wal(&mut NativeFile(&mut file), &mut open)?;
         Ok(open)
     }
-
     pub fn read_snapshot(open: &EmbeddedRdbOpen) -> RdbFileResult<Option<Vec<u8>>> {
         if open.manifest.snapshot_bytes == 0 {
             return Ok(None);
@@ -490,14 +467,12 @@ impl EmbeddedRdbArtifact {
         native_lock::lock_shared(&file)?;
         read_snapshot_file(&mut NativeFile(&mut file), open)
     }
-
     pub fn write_snapshot(
         path: impl AsRef<Path>,
         snapshot: &[u8],
     ) -> RdbFileResult<EmbeddedRdbOpen> {
         Self::write_snapshot_with_wal_capacity(path, snapshot, 0)
     }
-
     pub fn compact_snapshot(
         path: impl AsRef<Path>,
         snapshot: &[u8],
@@ -531,12 +506,10 @@ impl EmbeddedRdbArtifact {
             writer.check_identity(&file)?;
         }
         native_lock::lock_exclusive(&file)?;
-
         let result = compact_snapshot_file(&mut NativeFile(&mut file), path, snapshot)?;
         native_lock::unlock(&file)?;
         Ok(result)
     }
-
     pub fn mirror_active_superblock(path: impl AsRef<Path>) -> RdbFileResult<EmbeddedRdbOpen> {
         let path = path.as_ref();
         group_commit::wait_for_pending_appends(path)?;
@@ -573,11 +546,9 @@ impl EmbeddedRdbArtifact {
         native_lock::unlock(&file)?;
         Ok(result)
     }
-
     pub fn read_wal_payloads(open: &EmbeddedRdbOpen) -> RdbFileResult<Vec<Vec<u8>>> {
         Ok(scan_wal(open)?.payloads)
     }
-
     pub fn append_wal_payloads(
         path: impl AsRef<Path>,
         payloads: &[Vec<u8>],
@@ -586,7 +557,6 @@ impl EmbeddedRdbArtifact {
         if payloads.is_empty() {
             return Self::open(path);
         }
-
         let path_lock = embedded_path_lock(path);
         let mut path_guard = path_lock
             .lock()
@@ -782,7 +752,6 @@ impl EmbeddedRdbArtifact {
             writer.check_identity(&file)?;
         }
         native_lock::lock_exclusive(&file)?;
-
         let open = Self::open_inner_with_file(&mut NativeFile(&mut file), path, false)?;
         if path_guard.confirmed.is_some_and(|(root, live_bytes)| {
             root == open.selected_superblock && live_bytes > open.manifest.wal_live_bytes
@@ -994,7 +963,6 @@ fn scan_wal(open: &EmbeddedRdbOpen) -> RdbFileResult<WalScan> {
             ..WalScan::default()
         });
     }
-
     let mut file = File::open(&open.path)?;
     native_lock::lock_shared(&file)?;
     scan_wal_with_file(&mut NativeFile(&mut file), open, wal_start)

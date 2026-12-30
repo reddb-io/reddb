@@ -18,9 +18,7 @@ fn resource(flags: &Flags) -> Result<Value, String> {
             spec[key] = json!(columns.split(',').map(str::trim).collect::<Vec<_>>());
         }
     }
-    if spec["fields"].is_null() {
-        return Err("publish requires --fields".into());
-    }
+    crate::bail_if!(spec["fields"].is_null(), "publish requires --fields".into());
     if let Some(key) = option(flags, "key") {
         spec["key"] = json!(key);
     }
@@ -36,9 +34,10 @@ fn resource(flags: &Flags) -> Result<Value, String> {
                 let [alias, local, target, foreign] = parts.as_slice() else {
                     return Err(format!("--{flag} expects alias:local:target:foreign"));
                 };
-                if !spec["relations"][alias].is_null() {
-                    return Err(format!("Duplicate relation {alias}"));
-                }
+                crate::bail_if!(
+                    !spec["relations"][alias].is_null(),
+                    format!("Duplicate relation {alias}")
+                );
                 spec["relations"][alias] =
                     json!({"local":local,"target":target,"foreign":foreign,"one":flag=="to-one"});
             }
@@ -125,14 +124,14 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
             "Expected red rest <publish|describe|allow-visitor|revoke-visitor> <collection>".into(),
         );
     };
-    if !crate::server::handlers_query::is_safe_sql_identifier(name) || name.len() > 100 {
-        return Err("Invalid collection name".into());
-    }
-    if verb != "describe" && option(flags, "tenant").is_some() {
-        return Err(
-            "--tenant applies only to describe. Publication changes apply to the database.".into(),
-        );
-    }
+    crate::bail_if!(
+        !crate::server::handlers_query::is_safe_sql_identifier(name) || name.len() > 100,
+        "Invalid collection name".into()
+    );
+    crate::bail_if!(
+        verb != "describe" && option(flags, "tenant").is_some(),
+        "--tenant applies only to describe. Publication changes apply to the database.".into()
+    );
     let publish_flags = [
         "fields",
         "key",
@@ -146,13 +145,13 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
         "open-field",
         "deduplicate-by",
     ];
-    if verb != "publish"
-        && publish_flags
-            .iter()
-            .any(|k| flags.get(*k).is_some_and(FlagValue::is_truthy))
-    {
-        return Err("Field and relation options apply only to publish".into());
-    }
+    crate::bail_if!(
+        verb != "publish"
+            && publish_flags
+                .iter()
+                .any(|k| flags.get(*k).is_some_and(FlagValue::is_truthy)),
+        "Field and relation options apply only to publish".into()
+    );
     let origin = option(flags, "url")
         .map(str::to_owned)
         .or_else(|| std::env::var("REDDB_HTTP_URL").ok())
@@ -164,13 +163,13 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
             .trim_matches(['[', ']'])
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-    if uri.authority().is_some_and(|a| a.as_str().contains('@'))
-        || uri.query().is_some()
-        || !matches!(uri.path(), "" | "/")
-        || !(uri.scheme_str() == Some("https") || (local && uri.scheme_str() == Some("http")))
-    {
-        return Err("Use an HTTPS origin, or HTTP on loopback".into());
-    }
+    crate::bail_if!(
+        uri.authority().is_some_and(|a| a.as_str().contains('@'))
+            || uri.query().is_some()
+            || !matches!(uri.path(), "" | "/")
+            || !(uri.scheme_str() == Some("https") || (local && uri.scheme_str() == Some("http"))),
+        "Use an HTTPS origin, or HTTP on loopback".into()
+    );
     let token = crate::utils::env_with_file_fallback("REDDB_API_KEY")
         .filter(|value| !value.is_empty())
         .ok_or("Set REDDB_API_KEY to a platform administrator session token or API key")?;
@@ -189,9 +188,7 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
         "describe" => {
             let mut request = agent.get(&url).header("Authorization", &auth);
             if let Some(tenant) = option(flags, "tenant") {
-                if tenant.is_empty() {
-                    return Err("Expected a tenant identifier".into());
-                }
+                crate::bail_if!(tenant.is_empty(), "Expected a tenant identifier".into());
                 request = request.query("tenant", tenant);
             }
             request.call()
@@ -225,12 +222,13 @@ pub fn run(args: &[String], flags: &Flags, json_output: bool) -> Result<String, 
         serde_json::from_slice(&bytes)
             .map_err(|_| format!("HTTP {status}: invalid JSON response"))?
     };
-    if !status.is_success() {
-        return Err(format!(
+    crate::bail_if!(
+        !status.is_success(),
+        format!(
             "HTTP {status}: {}",
             result["error"].as_str().unwrap_or("request failed")
-        ));
-    }
+        )
+    );
     if verb == "describe" {
         return Ok(if json_output {
             result.to_string()

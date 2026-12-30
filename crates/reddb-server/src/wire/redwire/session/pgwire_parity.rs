@@ -32,11 +32,7 @@ fn shared_postgres_fields_agree_with_redwire_driver_bytes() {
             (1, binary.as_deref()),
         ] {
             let actual = pg_param_to_param_value(case.oid, format, value).unwrap();
-            assert_eq!(
-                actual, expected,
-                "OID {} format {format} {:?}",
-                case.oid, case.text
-            );
+            assert_eq!(actual, expected);
         }
     }
 }
@@ -51,10 +47,10 @@ fn redwire(value: Native) -> ParamValue {
 
 fn compare(oid: PgOid, text: &str, binary: &[u8], native: Native, expected: ParamValue) {
     let reference = redwire(native);
-    assert_eq!(reference, expected, "RedWire {oid:?} {text}");
+    assert_eq!(reference, expected);
     for (format, bytes) in [(0, text.as_bytes()), (1, binary)] {
         let pg = pg_param_to_param_value(oid.as_u32(), format, Some(bytes)).unwrap();
-        assert_eq!(pg, reference, "{oid:?} {text} format {format}");
+        assert_eq!(pg, reference);
     }
 }
 
@@ -134,10 +130,7 @@ fn declared_signed_width_is_enforced_before_binding() {
         (PgOid::Int8, "-9223372036854775809", "9223372036854775808"),
     ] {
         for value in [min, max] {
-            assert!(
-                pg_param_to_param_value(oid.as_u32(), 0, Some(value.as_bytes())).is_err(),
-                "{oid:?} accepted {value}"
-            );
+            assert!(pg_param_to_param_value(oid.as_u32(), 0, Some(value.as_bytes())).is_err());
         }
     }
 }
@@ -164,7 +157,7 @@ fn floating_point_preserves_declared_precision_and_signed_zero() {
         f64::NAN,
     ] {
         let ParamValue::Float64(native) = redwire(Native::Float(n)) else {
-            panic!("float")
+            panic!()
         };
         assert_eq!(native.to_bits(), n.to_bits());
         for (format, bytes) in [
@@ -174,7 +167,7 @@ fn floating_point_preserves_declared_precision_and_signed_zero() {
             let ParamValue::Float64(pg) =
                 pg_param_to_param_value(701, format, Some(&bytes)).unwrap()
             else {
-                panic!("float")
+                panic!()
             };
             if n.is_nan() {
                 assert!(pg.is_nan());
@@ -328,10 +321,7 @@ fn invalid_hex_and_fixed_width_payloads_are_rejected() {
         (2950, 16),
     ] {
         for len in (0..width).chain([width + 1]) {
-            assert!(
-                pg_param_to_param_value(oid, 1, Some(&vec![0; len])).is_err(),
-                "oid {oid} accepted {len} bytes"
-            );
+            assert!(pg_param_to_param_value(oid, 1, Some(&vec![0; len])).is_err());
         }
     }
 }
@@ -378,32 +368,25 @@ fn ambiguous_json_parameters_fail_before_binding() {
 fn json_v1_indexed_keys_survive_reopen_across_transports() {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
-
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("keys.rdb");
     let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
     let db = open();
-    db.execute_query("CREATE TABLE docs (id INTEGER PRIMARY KEY, body JSON, hit_count INTEGER)")
-        .unwrap();
-    db.execute_query("CREATE UNIQUE INDEX doc_body ON docs (body)")
-        .unwrap();
+    db.exec("CREATE TABLE docs (id INTEGER PRIMARY KEY, body JSON, hit_count INTEGER)");
+    db.exec("CREATE UNIQUE INDEX doc_body ON docs (body)");
     let insert = "INSERT INTO docs (id, body, hit_count) VALUES ($1, $2, 0)";
     let raw = br#"{ "z": [1,2], "\u0061": 9007199254740993 }"#;
     let canonical = br#"{"a":9007199254740993,"z":[1,2]}"#;
     let other = br#"{"a":9007199254740993,"z":[2,1]}"#;
     for (id, bytes) in [(1, raw.as_slice()), (2, other.as_slice())] {
-        db.execute_query_with_params(insert, &[Value::Integer(id), Value::Json(bytes.to_vec())])
-            .unwrap();
+        db.exec_params(insert, &[Value::Integer(id), Value::Json(bytes.to_vec())]);
     }
     db.flush().unwrap();
     drop(db);
-
     let db = open();
     let by_body = "SELECT id, body FROM docs WHERE body = $1";
     let key = Value::Json(canonical.to_vec());
-    let rows = db
-        .execute_query_with_params(by_body, std::slice::from_ref(&key))
-        .unwrap();
+    let rows = db.exec_params(by_body, std::slice::from_ref(&key));
     assert_eq!(rows.result.records.len(), 1);
     assert_eq!(rows.result.records[0].get("id"), Some(&Value::Integer(1)));
     assert_eq!(rows.result.records[0].get("body"), Some(&key));
@@ -413,18 +396,14 @@ fn json_v1_indexed_keys_survive_reopen_across_transports() {
     let key = redwire(Native::Json(
         br#"{"z":[1,2],"a":9007199254740993}"#.to_vec(),
     ));
-    db.execute_query_with_params(
+    db.exec_params(
         "UPDATE docs SET hit_count = 1 WHERE body = $1",
         &[key.into()],
-    )
-    .unwrap();
+    );
     db.flush().unwrap();
     drop(db);
-
     let db = open();
-    let rows = db
-        .execute_query("SELECT hit_count FROM docs ORDER BY id")
-        .unwrap();
+    let rows = db.exec("SELECT hit_count FROM docs ORDER BY id");
     assert_eq!(rows.result.records.len(), 2);
     assert_eq!(
         rows.result.records[0].get("hit_count"),
@@ -436,13 +415,11 @@ fn json_v1_indexed_keys_survive_reopen_across_transports() {
     );
     let binary = [b"\x01".as_slice(), raw].concat();
     let key = pg_param_to_param_value(PgOid::Jsonb.as_u32(), 1, Some(&binary)).unwrap();
-    db.execute_query_with_params("DELETE FROM docs WHERE body = $1", &[key.into()])
-        .unwrap();
+    db.exec_params("DELETE FROM docs WHERE body = $1", &[key.into()]);
     db.flush().unwrap();
     drop(db);
-
     let db = open();
-    let rows = db.execute_query("SELECT id, body FROM docs").unwrap();
+    let rows = db.exec("SELECT id, body FROM docs");
     assert_eq!(rows.result.records.len(), 1);
     assert_eq!(rows.result.records[0].get("id"), Some(&Value::Integer(2)));
     assert_eq!(

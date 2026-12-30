@@ -20,13 +20,12 @@ type MockProvider = fn() -> (String, std::thread::JoinHandle<()>);
 pub(crate) fn with_provider_process(mock: Option<MockProvider>, check: fn()) {
     const CHILD: &str = "REDDB_PROVIDER_TEST_CHILD";
     let thread = std::thread::current();
-    let name = thread.name().expect("named test thread");
+    let name = thread.name().expect("");
     if std::env::var(CHILD).as_deref() == Ok(name) {
         check();
         return;
     }
-
-    let mut child = std::process::Command::new(std::env::current_exe().expect("test executable"));
+    let mut child = std::process::Command::new(std::env::current_exe().expect(""));
     child
         .args(["--exact", name])
         .env(CHILD, name)
@@ -46,16 +45,10 @@ pub(crate) fn with_provider_process(mock: Option<MockProvider>, check: fn()) {
             .env("REDDB_OPENAI_PROMPT_MODEL", "gpt-4.1-mini");
         handle
     });
-    let output = child.output().expect("run isolated provider test");
+    let output = child.output().expect("");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && stdout.contains("1 passed"),
-        "{name}: {stdout}{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success() && stdout.contains("1 passed"));
     if let Some(handle) = provider {
-        handle
-            .join()
-            .expect("mock provider must serve every request");
+        handle.join().expect("");
     }
 }

@@ -99,7 +99,6 @@ impl ModelRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_backend(backend: Arc<dyn MlPersistence>) -> Self {
         let registry = Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
@@ -108,7 +107,6 @@ impl ModelRegistry {
         let _ = registry.load_from_backend();
         registry
     }
-
     pub fn load_from_backend(&self) -> Result<(), ModelRegistryError> {
         let Some(backend) = self.backend.as_ref() else {
             return Ok(());
@@ -146,14 +144,12 @@ impl ModelRegistry {
         }
         Ok(())
     }
-
     fn persist_model(&self, name: &str, active: Option<u32>) {
         if let Some(backend) = self.backend.as_ref() {
             let raw = encode_model_active(active);
             let _ = backend.put(ns::MODELS, &key::model(name), &raw);
         }
     }
-
     fn persist_version(&self, version: &ModelVersion) {
         if let Some(backend) = self.backend.as_ref() {
             let raw = version.to_json();
@@ -164,7 +160,6 @@ impl ModelRegistry {
             );
         }
     }
-
     pub fn register_version(
         &self,
         model: impl Into<String>,
@@ -200,7 +195,6 @@ impl ModelRegistry {
         self.persist_model(&name, active_snapshot);
         Ok(next_version)
     }
-
     pub(crate) fn restore(&self, version: ModelVersion) {
         if let Ok(mut guard) = self.inner.lock() {
             let state = ModelState {
@@ -211,7 +205,6 @@ impl ModelRegistry {
             guard.insert(name, state);
         }
     }
-
     pub fn set_active_version(&self, model: &str, version: u32) -> Result<(), ModelRegistryError> {
         let mut guard = self.inner.lock()?;
         let state = guard
@@ -234,7 +227,6 @@ impl ModelRegistry {
         self.persist_model(model, Some(version));
         Ok(())
     }
-
     pub fn archive_version(&self, model: &str, version: u32) -> Result<(), ModelRegistryError> {
         let mut guard = self.inner.lock()?;
         let state = guard
@@ -259,7 +251,6 @@ impl ModelRegistry {
         self.persist_model(model, active_snapshot);
         Ok(())
     }
-
     pub fn get_version(
         &self,
         model: &str,
@@ -279,7 +270,6 @@ impl ModelRegistry {
                 version,
             })
     }
-
     pub fn get_active(&self, model: &str) -> Result<Option<ModelVersion>, ModelRegistryError> {
         let guard = self.inner.lock()?;
         let Some(state) = guard.get(model) else {
@@ -290,7 +280,6 @@ impl ModelRegistry {
         };
         Ok(state.versions.iter().find(|v| v.version == active).cloned())
     }
-
     pub fn list_versions(&self, model: &str) -> Result<Vec<ModelVersion>, ModelRegistryError> {
         let guard = self.inner.lock()?;
         let state = guard
@@ -300,7 +289,6 @@ impl ModelRegistry {
         out.sort_by_key(|v| v.version);
         Ok(out)
     }
-
     pub fn summaries(&self) -> Result<Vec<ModelSummary>, ModelRegistryError> {
         let guard = self.inner.lock()?;
         let mut out: Vec<ModelSummary> = guard
@@ -319,59 +307,32 @@ impl ModelRegistry {
 
 impl ModelVersion {
     pub fn to_json(&self) -> String {
-        let mut obj = Map::new();
-        obj.insert("model".to_string(), JsonValue::String(self.model.clone()));
-        obj.insert(
-            "version".to_string(),
-            JsonValue::Number(self.version as f64),
-        );
-        obj.insert(
-            "weights_hex".to_string(),
-            JsonValue::String(hex_encode(&self.weights_blob)),
-        );
-        obj.insert(
-            "hyperparams".to_string(),
-            JsonValue::String(self.hyperparams_json.clone()),
-        );
-        obj.insert(
-            "metrics".to_string(),
-            JsonValue::String(self.metrics_json.clone()),
-        );
-        obj.insert(
-            "training_data_hash".to_string(),
-            self.training_data_hash
+        crate::json!({
+            "model": self.model.clone(),
+            "version": self.version as f64,
+            "weights_hex": hex_encode(&self.weights_blob),
+            "hyperparams": self.hyperparams_json.clone(),
+            "metrics": self.metrics_json.clone(),
+            "training_data_hash": self.training_data_hash
                 .as_ref()
                 .map(|s| JsonValue::String(s.clone()))
                 .unwrap_or(JsonValue::Null),
-        );
-        obj.insert(
-            "training_sql".to_string(),
-            self.training_sql
+            "training_sql": self.training_sql
                 .as_ref()
                 .map(|s| JsonValue::String(s.clone()))
                 .unwrap_or(JsonValue::Null),
-        );
-        obj.insert(
-            "parent_version".to_string(),
-            self.parent_version
+            "parent_version": self.parent_version
                 .map(|v| JsonValue::Number(v as f64))
                 .unwrap_or(JsonValue::Null),
-        );
-        obj.insert(
-            "created_at".to_string(),
-            JsonValue::Number(self.created_at_ms as f64),
-        );
-        obj.insert(
-            "created_by".to_string(),
-            self.created_by
+            "created_at": self.created_at_ms as f64,
+            "created_by": self.created_by
                 .as_ref()
                 .map(|s| JsonValue::String(s.clone()))
                 .unwrap_or(JsonValue::Null),
-        );
-        obj.insert("archived".to_string(), JsonValue::Bool(self.archived));
-        JsonValue::Object(obj).to_string_compact()
+            "archived": self.archived,
+        })
+        .to_string_compact()
     }
-
     pub fn from_json(raw: &str) -> Option<Self> {
         let parsed = crate::json::parse_json(raw).ok()?;
         let value = JsonValue::from(parsed);
@@ -420,14 +381,12 @@ impl ModelVersion {
 }
 
 fn encode_model_active(active: Option<u32>) -> String {
-    let mut obj = Map::new();
-    obj.insert(
-        "active".to_string(),
-        active
+    crate::json!({
+        "active": active
             .map(|v| JsonValue::Number(v as f64))
             .unwrap_or(JsonValue::Null),
-    );
-    JsonValue::Object(obj).to_string_compact()
+    })
+    .to_string_compact()
 }
 
 fn decode_model_active(raw: &str) -> Option<u32> {
@@ -473,7 +432,6 @@ fn hex_nibble(c: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn fresh_version() -> ModelVersion {
         ModelVersion {
             model: String::new(),
@@ -489,7 +447,6 @@ mod tests {
             archived: false,
         }
     }
-
     #[test]
     fn register_assigns_monotonic_versions() {
         let reg = ModelRegistry::new();
@@ -498,7 +455,6 @@ mod tests {
         let v3 = reg.register_version("m", fresh_version(), true).unwrap();
         assert_eq!((v1, v2, v3), (1, 2, 3));
     }
-
     #[test]
     fn new_version_becomes_active_by_default() {
         let reg = ModelRegistry::new();
@@ -507,7 +463,6 @@ mod tests {
         let active = reg.get_active("m").unwrap().unwrap();
         assert_eq!(active.version, 2);
     }
-
     #[test]
     fn unpublished_training_keeps_old_active_version() {
         let reg = ModelRegistry::new();
@@ -515,7 +470,6 @@ mod tests {
         reg.register_version("m", fresh_version(), false).unwrap();
         assert_eq!(reg.get_active("m").unwrap().unwrap().version, 1);
     }
-
     #[test]
     fn set_active_version_rolls_back() {
         let reg = ModelRegistry::new();
@@ -524,7 +478,6 @@ mod tests {
         reg.set_active_version("m", 1).unwrap();
         assert_eq!(reg.get_active("m").unwrap().unwrap().version, 1);
     }
-
     #[test]
     fn set_active_rejects_unknown_version() {
         let reg = ModelRegistry::new();
@@ -532,7 +485,6 @@ mod tests {
         let err = reg.set_active_version("m", 99).unwrap_err();
         assert!(matches!(err, ModelRegistryError::UnknownVersion { .. }));
     }
-
     #[test]
     fn archived_version_cannot_become_active() {
         let reg = ModelRegistry::new();
@@ -542,7 +494,6 @@ mod tests {
         let err = reg.set_active_version("m", 1).unwrap_err();
         assert!(matches!(err, ModelRegistryError::VersionArchived { .. }));
     }
-
     #[test]
     fn archiving_active_version_clears_pointer() {
         let reg = ModelRegistry::new();
@@ -550,7 +501,6 @@ mod tests {
         reg.archive_version("m", 1).unwrap();
         assert!(reg.get_active("m").unwrap().is_none());
     }
-
     #[test]
     fn list_versions_returns_in_order() {
         let reg = ModelRegistry::new();
@@ -565,7 +515,6 @@ mod tests {
             .collect();
         assert_eq!(versions, vec![1, 2, 3, 4, 5]);
     }
-
     #[test]
     fn summaries_count_archived_separately() {
         let reg = ModelRegistry::new();
@@ -578,7 +527,6 @@ mod tests {
         assert_eq!(s.archived_versions, 1);
         assert_eq!(s.active_version, Some(3));
     }
-
     #[test]
     fn unknown_model_lookups_error_cleanly() {
         let reg = ModelRegistry::new();
@@ -591,7 +539,6 @@ mod tests {
             ModelRegistryError::UnknownModel(_)
         ));
     }
-
     #[test]
     fn model_version_json_round_trips() {
         let v = ModelVersion {
@@ -620,7 +567,6 @@ mod tests {
         assert_eq!(round.created_by, v.created_by);
         assert_eq!(round.archived, v.archived);
     }
-
     #[test]
     fn backend_persists_versions_and_active_pointer() {
         use super::super::persist::InMemoryMlPersistence;
@@ -639,7 +585,6 @@ mod tests {
             .collect();
         assert_eq!(versions, vec![1, 2]);
     }
-
     #[test]
     fn backend_rehydrate_survives_archive_then_rollback() {
         use super::super::persist::InMemoryMlPersistence;
@@ -649,20 +594,17 @@ mod tests {
         reg.register_version("m", fresh_version(), true).unwrap();
         reg.archive_version("m", 1).unwrap();
         reg.set_active_version("m", 2).unwrap();
-
         let reg2 = ModelRegistry::with_backend(backend);
         let versions = reg2.list_versions("m").unwrap();
         assert_eq!(versions.len(), 2);
         assert!(versions.iter().find(|v| v.version == 1).unwrap().archived);
         assert_eq!(reg2.get_active("m").unwrap().unwrap().version, 2);
     }
-
     #[test]
     fn hex_helpers_round_trip() {
         let bytes = vec![0u8, 1, 2, 3, 255, 128, 64];
         assert_eq!(hex_decode(&hex_encode(&bytes)).unwrap(), bytes);
     }
-
     #[test]
     fn hex_decode_rejects_odd_length_or_non_hex() {
         assert!(hex_decode("abc").is_none());

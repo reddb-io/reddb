@@ -39,7 +39,6 @@ impl SecretRepairReport {
     pub fn is_clean(&self) -> bool {
         self.unknown.is_empty() && self.files.is_empty()
     }
-
     pub fn machine_json(&self) -> String {
         let counts = |counts: &BTreeMap<String, u64>| {
             let counts: Vec<_> = counts
@@ -101,7 +100,6 @@ impl Columns {
         }
         .and_then(|(_, data_type)| *data_type)
     }
-
     fn visit<E>(
         &self,
         entity: &mut UnifiedEntity,
@@ -141,7 +139,6 @@ impl Columns {
         }
         Ok(())
     }
-
     fn inspect(&self, entity: &UnifiedEntity) -> Found {
         let mut found = Found::default();
         let _ = self.visit(&mut entity.clone(), |value, declared| {
@@ -172,7 +169,6 @@ impl RedDBRuntime {
                 .unwrap_or_default(),
         )
     }
-
     fn scan_plaintext_secrets(
         &self,
         collection: &str,
@@ -206,7 +202,6 @@ impl RedDBRuntime {
         }
         Ok(ids)
     }
-
     fn count_stored_rows(&self) -> RedDBResult<BTreeMap<String, RowCount>> {
         let store = self.db().store();
         let mut counts = BTreeMap::new();
@@ -226,7 +221,6 @@ impl RedDBRuntime {
         }
         Ok(counts)
     }
-
     pub fn plaintext_secret_report(&self) -> RedDBResult<SecretRepairReport> {
         let mut report = SecretRepairReport::default();
         for collection in self.db().store().list_collections() {
@@ -234,7 +228,6 @@ impl RedDBRuntime {
         }
         Ok(report)
     }
-
     fn protect_stored_value(
         &self,
         value: &mut Value,
@@ -279,7 +272,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn repair_plaintext_secrets(&self) -> RedDBResult<SecretRepairReport> {
         let store = self.db().store();
         let mut report = SecretRepairReport::default();
@@ -440,7 +432,6 @@ pub fn repair_plaintext_secrets(
             .map_err(|_| "the database is in use; stop the server first")?;
         (None, Some(file))
     };
-
     let mut stage_name = destination
         .file_name()
         .ok_or("the destination has no folder name")?
@@ -478,9 +469,7 @@ pub fn repair_plaintext_secrets(
         &layout::pager_legacy_wal_path(&source),
         &layout::pager_legacy_wal_path(&copy),
     )?;
-
     crate::storage::compact::copy_operational_directory(&source, &copy)?;
-
     let runtime = open(&copy, false)?;
     if runtime.db().options().background_work {
         return Err("the working copy must be opened without background work".into());
@@ -525,24 +514,23 @@ pub fn repair_plaintext_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn marked_values_are_found_in_every_form() {
         let row = b"{\"id\":1,\"pw\":\"@@plain@@old\"}".repeat(20);
         let hex = reddb_types::encoding::hex::encode(&row);
-        let pack = |bytes: &[u8]| zstd::bulk::compress(bytes, 3).expect("compress");
+        let pack = |bytes: &[u8]| zstd::bulk::compress(bytes, 3).expect("");
         let harmless = pack(&b"nothing to see here".repeat(20));
         let block = 1024 * 1024;
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let marked = |name: &str, before: usize, bytes: &[u8]| {
             let folder = dir.path().join(name);
-            std::fs::create_dir_all(folder.join("inner")).expect("folder");
+            std::fs::create_dir_all(folder.join("inner")).expect("");
             let mut file = vec![b'.'; before];
             file.extend_from_slice(bytes);
             file.extend_from_slice(b"the end");
-            std::fs::write(folder.join("inner").join("file"), file).expect("file");
+            std::fs::write(folder.join("inner").join("file"), file).expect("");
             let mut found = Vec::new();
-            files_with_marker(&folder, &mut found).expect("search");
+            files_with_marker(&folder, &mut found).expect("");
             found.len()
         };
         for (name, bytes) in [
@@ -553,11 +541,11 @@ mod tests {
             ("after-false-start", [&ZSTD_MAGIC[..], &pack(&row)].concat()),
         ] {
             for before in [0, 5, block - 2, block + 7, 2 * block - 9] {
-                assert_eq!(marked(name, before, &bytes), 1, "{name} at {before}");
+                assert_eq!(marked(name, before, &bytes), 1);
             }
         }
         for (name, bytes) in [("clean", harmless), ("false-start", ZSTD_MAGIC.to_vec())] {
-            assert_eq!(marked(name, block - 2, &bytes), 0, "{name}");
+            assert_eq!(marked(name, block - 2, &bytes), 0);
         }
     }
 }

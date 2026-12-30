@@ -25,7 +25,6 @@ unsafe impl GlobalAlloc for TrackedAllocator {
         }
         pointer
     }
-
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if !pointer.is_null() {
@@ -33,11 +32,9 @@ unsafe impl GlobalAlloc for TrackedAllocator {
         }
         pointer
     }
-
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         unsafe { System.dealloc(pointer, layout) };
     }
-
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let replacement = unsafe { System.realloc(pointer, layout, size) };
         if !replacement.is_null() {
@@ -49,14 +46,14 @@ unsafe impl GlobalAlloc for TrackedAllocator {
 
 #[test]
 fn physical_delete_checkpoint_does_not_reencode_wide_survivors() {
-    let directory = tempfile::tempdir().expect("isolated fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     let store = UnifiedStore::open_with_config(
         &path,
         UnifiedStoreConfig::default().with_page_cache_slots(8),
     )
-    .expect("open paged store");
-    store.create_collection("rows").expect("create collection");
+    .expect("");
+    store.create_collection("rows").expect("");
     for id in 1..=128 {
         store
             .insert(
@@ -68,71 +65,60 @@ fn physical_delete_checkpoint_does_not_reencode_wide_survivors() {
                     vec![Value::text("x".repeat(64 * 1024))],
                 ),
             )
-            .expect("seed wide row");
+            .expect("");
     }
-    store.persist().expect("initial checkpoint");
+    store.persist().expect("");
     assert_eq!(
         store
             .delete_batch(
                 "rows",
                 &[EntityId::new(1), EntityId::new(64), EntityId::new(128)]
             )
-            .expect("physical deletes"),
+            .expect(""),
         [EntityId::new(1), EntityId::new(64), EntityId::new(128)]
     );
-
     ALLOCATED.store(0, Ordering::Relaxed);
     TRACK.store(true, Ordering::Relaxed);
     let checkpoint = store.persist();
     TRACK.store(false, Ordering::Relaxed);
-    checkpoint.expect("checkpoint after physical deletion");
+    checkpoint.expect("");
     let allocated = ALLOCATED.load(Ordering::Relaxed);
     eprintln!("checkpoint_after_delete_allocated_bytes={allocated}");
-    assert!(
-        allocated < 4 * 1024 * 1024,
-        "checkpoint re-encoded unchanged wide survivors: {allocated} allocated bytes"
-    );
+    assert!(allocated < 4 * 1024 * 1024);
     store
         .get_collection("rows")
-        .expect("collection")
+        .expect("")
         .update(UnifiedEntity::table_row(
             EntityId::new(2),
             "rows",
             2,
             vec![Value::text("changed")],
         ))
-        .expect("untracked manager edit");
+        .expect("");
     assert_eq!(
-        store
-            .delete_batch("rows", &[EntityId::new(3)])
-            .expect("delete after untracked edit"),
+        store.delete_batch("rows", &[EntityId::new(3)]).expect(""),
         [EntityId::new(3)]
     );
-    store
-        .persist()
-        .expect("checkpoint must retain untracked edit");
+    store.persist().expect("");
     drop(store);
-    let reopened = UnifiedStore::open(&path).expect("reopen checkpoint");
-    assert_eq!(
-        reopened.get_collection("rows").expect("collection").count(),
-        124
-    );
+    let reopened = UnifiedStore::open(&path).expect("");
+    assert_eq!(reopened.get_collection("rows").expect("").count(), 124);
     for id in [1, 3, 64, 128] {
         assert!(reopened.get("rows", EntityId::new(id)).is_none());
     }
     assert_eq!(
         reopened
             .get("rows", EntityId::new(2))
-            .expect("changed row")
+            .expect("")
             .data
             .as_row()
-            .expect("row")
+            .expect("")
             .columns,
         [Value::text("changed")]
     );
-    let survivor = reopened.get("rows", EntityId::new(4)).expect("survivor");
+    let survivor = reopened.get("rows", EntityId::new(4)).expect("");
     assert_eq!(
-        survivor.data.as_row().expect("row").columns,
+        survivor.data.as_row().expect("").columns,
         [Value::text("x".repeat(64 * 1024))]
     );
 }

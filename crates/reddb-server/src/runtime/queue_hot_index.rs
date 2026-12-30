@@ -62,7 +62,6 @@ impl PositionBounds {
             stale: false,
         }
     }
-
     fn after_progress(mut self, finished: u64) -> Self {
         if self.has_any {
             self.max_pos = self.max_pos.max(finished);
@@ -136,7 +135,6 @@ impl PendingMetaCache {
             .insert((entry.lock_deadline_ns, entry.entity_id.raw()), ());
         self.by_delivery.insert(entry.delivery_id.clone(), entry);
     }
-
     fn remove_by_delivery(&mut self, delivery_id: &str) -> Option<HotPendingEntry> {
         let removed = self.by_delivery.remove(delivery_id)?;
         self.deadlines
@@ -158,13 +156,11 @@ impl PendingMetaCache {
         }
         Some(removed)
     }
-
     fn has_expired(&self, now_ns: u64) -> bool {
         self.deadlines
             .first_key_value()
             .is_some_and(|((deadline, _), _)| *deadline <= now_ns)
     }
-
     fn attempts_for(&self, group: &str, message_id: MessageId) -> u32 {
         let row_attempts = self
             .attempts_by_key
@@ -179,7 +175,6 @@ impl PendingMetaCache {
             .unwrap_or(0);
         row_attempts.max(pending_attempts)
     }
-
     fn collect_work_ack_meta_deletes(&self, message_id: MessageId) -> Vec<EntityId> {
         let mut out: Vec<EntityId> = self
             .deliveries_of(message_id)
@@ -199,7 +194,6 @@ impl PendingMetaCache {
         out.dedup();
         out
     }
-
     fn deliveries_of(&self, message_id: MessageId) -> Vec<DeliveryId> {
         if !self.pending_msg_ids.contains(&message_id) {
             return Vec::new();
@@ -211,7 +205,6 @@ impl PendingMetaCache {
             .cloned()
             .collect()
     }
-
     fn remove_all_for_message(&mut self, message_id: MessageId) {
         for delivery in self.deliveries_of(message_id) {
             let _ = self.remove_by_delivery(&delivery);
@@ -274,14 +267,12 @@ impl QueueHotState {
             ..Self::default()
         };
     }
-
     fn progress_limit(&self) -> Option<u64> {
         let running = self.pending_pushes.first_key_value().map(|(&pos, _)| pos);
         let open = self.open_pushes.values().copied().min();
         let leaving = self.ready.as_ref().and_then(|ready| ready.leaving_from);
         running.into_iter().chain(open).chain(leaving).min()
     }
-
     fn forget_positions(&mut self) {
         if let Some(bounds) = &mut self.positions {
             bounds.stale = true;
@@ -342,15 +333,12 @@ impl QueueHotIndex {
             test_ready_entries_max: AtomicUsize::new(0),
         }
     }
-
     pub(crate) fn volatile(&self) -> &super::queue_striped_volatile::QueueVolatileRegistry {
         &self.volatile
     }
-
     pub(crate) fn max_ready_entries_per_queue(&self) -> usize {
         self.max_ready_entries_per_queue
     }
-
     fn ready_entries_max(&self) -> usize {
         #[cfg(test)]
         if let max @ 1.. = self.test_ready_entries_max.load(Ordering::Relaxed) {
@@ -358,7 +346,6 @@ impl QueueHotIndex {
         }
         self.max_ready_entries_per_queue
     }
-
     fn slot(&self, queue: &str) -> Arc<Mutex<QueueHotState>> {
         if let Some(existing) = self.queues.read().get(queue) {
             return Arc::clone(existing);
@@ -369,14 +356,12 @@ impl QueueHotIndex {
                 .or_insert_with(|| Arc::new(Mutex::new(QueueHotState::default()))),
         )
     }
-
     pub(crate) fn invalidate_queue(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             slot.lock().clear();
         }
     }
-
     pub(crate) fn invalidate_pending(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
@@ -386,13 +371,11 @@ impl QueueHotIndex {
             state.forget_positions();
         }
     }
-
     pub(crate) fn reload_pending(&self, queue: &str) {
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             slot.lock().pending = None;
         }
     }
-
     pub(crate) fn invalidate_messages(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
@@ -401,14 +384,12 @@ impl QueueHotIndex {
             state.forget_positions();
         }
     }
-
     pub(crate) fn reload_ready(&self, queue: &str) {
         self.volatile.invalidate_queue(queue);
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             slot.lock().ready = None;
         }
     }
-
     pub(crate) fn invalidate_all(&self) {
         self.volatile.invalidate_all();
         let slots: Vec<_> = self.queues.read().values().cloned().collect();
@@ -418,7 +399,6 @@ impl QueueHotIndex {
             state.progress_known = false;
         }
     }
-
     pub(crate) fn mark_txn_dirty(&self, conn_id: u64, queue: &str) {
         self.txn_dirty_queues
             .write()
@@ -426,14 +406,12 @@ impl QueueHotIndex {
             .or_default()
             .insert(queue.to_string());
     }
-
     pub(crate) fn invalidate_txn_dirty(&self, conn_id: u64) {
         let queues = self.txn_dirty_queues.read().get(&conn_id).cloned();
         for queue in queues.into_iter().flatten() {
             self.invalidate_queue(&queue);
         }
     }
-
     pub(crate) fn flush_txn_dirty(&self, conn_id: u64) {
         if !self.txn_dirty_queues.read().contains_key(&conn_id) {
             return;
@@ -450,7 +428,6 @@ impl QueueHotIndex {
             }
         }
     }
-
     pub(super) fn get_or_load_config(
         &self,
         queue: &str,
@@ -468,24 +445,20 @@ impl QueueHotIndex {
         state.config = Some(loaded.clone());
         loaded
     }
-
     pub(super) fn set_config(&self, queue: &str, config: QueueRuntimeConfig) {
         let slot = self.slot(queue);
         slot.lock().config = Some(config);
     }
-
     pub(crate) fn has_known_group(&self, queue: &str, group: &str) -> bool {
         self.queues
             .read()
             .get(queue)
             .is_some_and(|slot| slot.lock().known_groups.contains(group))
     }
-
     pub(crate) fn record_known_group(&self, queue: &str, group: &str) {
         let slot = self.slot(queue);
         slot.lock().known_groups.insert(group.to_string());
     }
-
     pub(crate) fn reserve_positions(
         &self,
         store: &UnifiedStore,
@@ -567,7 +540,6 @@ impl QueueHotIndex {
         drop(state);
         Ok((out, Some(PushPositionGuard { slot, min_pos })))
     }
-
     pub(crate) fn record_pushed(
         &self,
         queue: &str,
@@ -611,7 +583,6 @@ impl QueueHotIndex {
             }
         }
     }
-
     pub(crate) fn is_ready_seeded(&self, store: &UnifiedStore, queue: &str) -> bool {
         let Some(slot) = self.queues.read().get(queue).cloned() else {
             return false;
@@ -628,7 +599,6 @@ impl QueueHotIndex {
         }
         true
     }
-
     pub(crate) fn seed_ready(
         &self,
         queue: &str,
@@ -659,7 +629,6 @@ impl QueueHotIndex {
             leaving_from,
         });
     }
-
     pub(crate) fn remove_ready_id(&self, queue: &str, message_id: MessageId) {
         if let Some(slot) = self.queues.read().get(queue).cloned() {
             let mut state = slot.lock();
@@ -670,14 +639,12 @@ impl QueueHotIndex {
             }
         }
     }
-
     pub(crate) fn is_pending_seeded(&self, queue: &str) -> bool {
         self.queues
             .read()
             .get(queue)
             .is_some_and(|slot| slot.lock().pending.is_some())
     }
-
     pub(crate) fn seed_pending(&self, queue: &str, seed: PendingSeed) {
         let slot = self.slot(queue);
         let mut cache = PendingMetaCache::default();
@@ -716,7 +683,6 @@ impl QueueHotIndex {
         cache.has_legacy_pending = seed.has_legacy_pending;
         slot.lock().pending = Some(cache);
     }
-
     pub(crate) fn has_legacy_pending(&self, queue: &str) -> bool {
         self.queues.read().get(queue).is_some_and(|slot| {
             slot.lock()
@@ -725,13 +691,11 @@ impl QueueHotIndex {
                 .is_some_and(|p| p.has_legacy_pending)
         })
     }
-
     pub(crate) fn has_expired_deadline(&self, queue: &str, now_ns: u64) -> Option<bool> {
         let slot = self.queues.read().get(queue).cloned()?;
         let state = slot.lock();
         state.pending.as_ref().map(|p| p.has_expired(now_ns))
     }
-
     pub(crate) fn select_available_candidates(
         &self,
         queue: &str,
@@ -745,7 +709,6 @@ impl QueueHotIndex {
         let state = slot.lock();
         let ready = state.ready.as_ref()?;
         let pending = state.pending.as_ref()?;
-
         let mut entries = Vec::with_capacity(limit);
         let is_excluded = |id: MessageId| -> bool {
             if reserved.contains(&id) {
@@ -765,7 +728,6 @@ impl QueueHotIndex {
                 }
             }
         };
-
         let watermark = fanout_group.and_then(|g| {
             pending
                 .group_offsets
@@ -781,7 +743,6 @@ impl QueueHotIndex {
         } else {
             None
         };
-
         match side {
             QueueSide::Left => {
                 for &(pos, id) in ready
@@ -819,7 +780,6 @@ impl QueueHotIndex {
                 }
             }
         }
-
         let needs_refill = entries.len() < limit && !ready.complete;
         Some(ReadySelection {
             entries,
@@ -829,7 +789,6 @@ impl QueueHotIndex {
             complete: ready.complete,
         })
     }
-
     pub(crate) fn rows_of_free_message(
         &self,
         queue: &str,
@@ -841,7 +800,6 @@ impl QueueHotIndex {
         (!pending.pending_msg_ids.contains(&message_id))
             .then(|| pending.collect_work_ack_meta_deletes(message_id))
     }
-
     pub(crate) fn record_popped(&self, queue: &str, message_ids: &[MessageId]) {
         let Some(slot) = self.queues.read().get(queue).cloned() else {
             return;
@@ -859,7 +817,6 @@ impl QueueHotIndex {
             }
         }
     }
-
     pub(crate) fn attempts_info(
         &self,
         queue: &str,
@@ -877,7 +834,6 @@ impl QueueHotIndex {
             .unwrap_or_default();
         Some((attempts, row_ids))
     }
-
     pub(crate) fn record_pending_deliveries(
         &self,
         queue: &str,
@@ -900,7 +856,6 @@ impl QueueHotIndex {
                 .insert((group.clone(), *msg_id), (*attempts, vec![*eid]));
         }
     }
-
     pub(crate) fn resolve_ack_by_key(
         &self,
         store: &UnifiedStore,
@@ -930,7 +885,6 @@ impl QueueHotIndex {
             fanout_attempts_deletes,
         }))
     }
-
     pub(crate) fn resolve_ack_by_delivery(
         &self,
         store: &UnifiedStore,
@@ -960,7 +914,6 @@ impl QueueHotIndex {
         }
         None
     }
-
     pub(crate) fn select_fanout_candidates_with_positions(
         &self,
         queue: &str,
@@ -972,7 +925,6 @@ impl QueueHotIndex {
         let state = slot.lock();
         let ready = state.ready.as_ref()?;
         let pending = state.pending.as_ref()?;
-
         let start_bound = match pending.group_offsets.get(group).and_then(|o| o.watermark) {
             Some(wm) => Bound::Excluded(wm),
             None => Bound::Unbounded,
@@ -1012,7 +964,6 @@ impl QueueHotIndex {
             needs_refill,
         ))
     }
-
     pub(crate) fn plan_fanout_ack_watermark(
         &self,
         queue: &str,
@@ -1031,12 +982,10 @@ impl QueueHotIndex {
         {
             return None;
         }
-
         let cur_offset = pending.group_offsets.get(group);
         let cur_wm = cur_offset.and_then(|o| o.watermark);
         let cur_acked = pending.acked_by_group.get(group);
         let new_set: HashSet<MessageId> = acked_msg_ids.iter().copied().collect();
-
         let start_bound = match cur_wm {
             Some(wm) => Bound::Excluded(wm),
             None => Bound::Unbounded,
@@ -1068,7 +1017,6 @@ impl QueueHotIndex {
                 break;
             }
         }
-
         let mut residual_acked_ids = Vec::new();
         for &id in acked_msg_ids {
             if absorbed_new.contains(&id) {
@@ -1080,7 +1028,6 @@ impl QueueHotIndex {
             }
             residual_acked_ids.push(id);
         }
-
         let mut delete_meta_eids = Vec::new();
         let mut deferred_delete_eids = Vec::new();
         if advanced_wm.is_some() {
@@ -1108,7 +1055,6 @@ impl QueueHotIndex {
                 }
             }
         }
-
         Some(FanoutAckWatermarkPlan {
             new_watermark: advanced_wm,
             delete_meta_eids,
@@ -1184,7 +1130,6 @@ impl QueueHotIndex {
             );
         }
     }
-
     pub(crate) fn apply_group_seek(
         &self,
         queue: &str,
@@ -1226,7 +1171,6 @@ impl QueueHotIndex {
             }
         }
     }
-
     pub(crate) fn record_acked(
         &self,
         queue: &str,
@@ -1276,7 +1220,6 @@ impl QueueHotIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn sample_pending(
         queue: &str,
         group: &str,
@@ -1295,12 +1238,10 @@ mod tests {
             attempts: Some(1),
         }
     }
-
     #[test]
     fn ready_and_pending_selection_skips_pending_and_respects_fifo_and_limit() {
         let hot = QueueHotIndex::new(3 * GIB, 3.0, DeployProfile::Embedded);
         assert_eq!(hot.max_ready_entries_per_queue(), 262_144);
-
         hot.seed_ready(
             "orders",
             vec![(101, 10), (102, 11), (103, 12), (104, 13)],
@@ -1316,14 +1257,12 @@ mod tests {
                 ..Default::default()
             },
         );
-
         assert_eq!(hot.has_expired_deadline("orders", 4_999), Some(false));
         assert_eq!(hot.has_expired_deadline("orders", 5_000), Some(true));
-
         let reserved = HashSet::from([103u64]);
         let sel = hot
             .select_available_candidates("orders", QueueSide::Left, None, &reserved, None, 2)
-            .expect("seeded");
+            .expect("");
         assert_eq!(sel.entries, vec![(10, 101), (13, 104)]);
         assert!(!sel.has_delayed);
         assert!(!sel.has_ordering_keys);
@@ -1337,7 +1276,7 @@ mod tests {
             loop {
                 let next = hot
                     .select_available_candidates("orders", side, None, &HashSet::new(), after, 1)
-                    .expect("seeded");
+                    .expect("");
                 let Some(&entry) = next.entries.last() else {
                     break;
                 };
@@ -1347,23 +1286,20 @@ mod tests {
             assert_eq!(seen, order);
         }
     }
-
     #[test]
     fn serverless_caps_ready_entries_strictly_and_flags_refill() {
         let hot = QueueHotIndex::new(256 << 20, 2.0, DeployProfile::Serverless);
         assert_eq!(hot.max_ready_entries_per_queue(), 4_096);
-
         let items: Vec<(u64, u64)> = (1..=5_000).map(|i| (i, i)).collect();
         hot.seed_ready("bigq", items, true, false, false, None);
         hot.seed_pending("bigq", PendingSeed::default());
         let reserved: HashSet<u64> = (1..=4_096).collect();
         let sel = hot
             .select_available_candidates("bigq", QueueSide::Left, None, &reserved, None, 4)
-            .expect("seeded");
+            .expect("");
         assert!(sel.entries.is_empty());
         assert!(sel.needs_refill);
     }
-
     #[test]
     fn a_new_message_never_passes_the_ones_outside_the_list() {
         let hot = QueueHotIndex::new(256 << 20, 2.0, DeployProfile::Serverless);
@@ -1371,7 +1307,7 @@ mod tests {
             let none = HashSet::new();
             let selection = hot
                 .select_available_candidates("q", QueueSide::Left, None, &none, None, 100)
-                .expect("seeded");
+                .expect("");
             let ids: Vec<u64> = selection.entries.iter().map(|&(_, id)| id).collect();
             (ids, selection.complete)
         };
@@ -1380,7 +1316,6 @@ mod tests {
         let stored = (1..=5).map(|id| (id, 10 + id)).collect();
         hot.seed_ready("q", stored, true, false, false, None);
         assert_eq!(entries(), (vec![1, 2, 3], false));
-
         hot.record_popped("q", &[1]);
         hot.record_pushed("q", &[(16, 6)], false, false);
         assert_eq!(entries(), (vec![2, 3], false));
@@ -1397,26 +1332,21 @@ mod tests {
         hot.record_pushed("q", &[(15, 5)], false, false);
         assert_eq!(entries(), (vec![2, 3], false));
     }
-
     #[test]
     fn ack_and_invalidate_clear_deadlines_and_ready_entries() {
         let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
         hot.seed_ready("q", vec![(1, 1), (2, 2)], true, false, false, None);
         hot.seed_pending("q", PendingSeed::default());
-
         let p1 = sample_pending("q", "g", 1, "d1", 100);
         let p2 = sample_pending("q", "g", 2, "d2", 200);
         hot.record_pending_deliveries("q", &[p1.clone(), p2.clone()], &[]);
         assert_eq!(hot.has_expired_deadline("q", 150), Some(true));
-
         hot.record_acked("q", &[(p1, None)], false);
         assert_eq!(hot.has_expired_deadline("q", 150), Some(false));
         assert_eq!(hot.has_expired_deadline("q", 200), Some(true));
-
         hot.invalidate_queue("q");
         assert!(!hot.is_pending_seeded("q"));
     }
-
     fn push_position(
         hot: &QueueHotIndex,
         store: &UnifiedStore,
@@ -1430,10 +1360,9 @@ mod tests {
                 finished: None,
             })
         })
-        .expect("position")
+        .expect("")
         .0[0]
     }
-
     #[test]
     fn pushes_go_on_while_other_clients_clear_the_positions() {
         let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
@@ -1460,13 +1389,12 @@ mod tests {
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             finished
                 .into_iter()
-                .flat_map(|positions| positions.expect("a push failed"))
+                .flat_map(|positions| positions.expect(""))
                 .collect::<Vec<_>>()
         });
         positions.sort_unstable();
         assert_eq!(positions, (21..200_021).collect::<Vec<_>>());
     }
-
     #[test]
     fn a_position_is_given_out_once() {
         for clear in [
@@ -1490,7 +1418,6 @@ mod tests {
             assert_eq!(push_position(&hot, &store, QueueSide::Left, || {}), 8);
         }
     }
-
     #[test]
     fn one_ack_takes_a_part_of_many_earlier_ones() {
         let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
@@ -1511,14 +1438,14 @@ mod tests {
         for expected in [ABSORBED_PER_ACK, ABSORBED_PER_ACK, 9] {
             let plan = hot
                 .plan_fanout_ack_watermark("q", "g", &[1], &HashSet::new(), &HashSet::new())
-                .expect("plan");
+                .expect("");
             assert_eq!(plan.absorbed_acked_ids.len(), expected);
             progress += expected as u64;
             assert_eq!(plan.new_watermark, Some((progress, progress)));
             let remembered = |hot: &QueueHotIndex| {
                 let slot = hot.slot("q");
                 let state = slot.lock();
-                let pending = state.pending.as_ref().expect("seeded");
+                let pending = state.pending.as_ref().expect("");
                 pending.extra_meta_by_msg.len()
             };
             let before = remembered(&hot);
@@ -1536,13 +1463,11 @@ mod tests {
             assert_eq!(remembered(&hot), before - expected);
         }
     }
-
     #[test]
     fn txn_dirty_tracking_invalidates_touched_queues_on_flush() {
         let hot = QueueHotIndex::new(2 * GIB, 4.0, DeployProfile::Embedded);
         hot.seed_pending("q_txn", PendingSeed::default());
         assert!(hot.is_pending_seeded("q_txn"));
-
         hot.mark_txn_dirty(42, "q_txn");
         hot.flush_txn_dirty(42);
         assert!(!hot.is_pending_seeded("q_txn"));

@@ -4,7 +4,6 @@ impl NativeEntityRecordFrame<'_> {
     pub fn has_plain_header(bytes: &[u8]) -> bool {
         bytes.starts_with(ENTITY_RECORD_MAGIC)
     }
-
     pub fn header_bytes(&self) -> usize {
         let n = self.reference_names.len();
         if n == 0 {

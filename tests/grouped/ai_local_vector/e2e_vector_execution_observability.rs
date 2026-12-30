@@ -7,14 +7,14 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
-    let directory = tempfile::tempdir().expect("temporary database directory");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("db.rdb"));
     let options = if turbo {
         options
     } else {
         options.with_bounded_disk_residency(false)
     };
-    let rt = RedDBRuntime::with_options(options).expect("runtime");
+    let rt = RedDBRuntime::with_options(options).expect("");
     rt.exec(if turbo {
         "CREATE COLLECTION embeddings KIND vector.turbo DIM 2 METRIC cosine"
     } else {
@@ -22,14 +22,11 @@ fn fixture(turbo: bool) -> (tempfile::TempDir, RedDBRuntime) {
     });
     if !turbo {
         let db = rt.db();
-        let mut contract = db.collection_contract("template").expect("vector contract");
+        let mut contract = db.collection_contract("template").expect("");
         contract.name = "embeddings".to_string();
         contract.vector_index_strategy = reddb::catalog::VectorIndexStrategy::Standard;
-        db.store()
-            .create_collection("embeddings")
-            .expect("legacy collection");
-        db.save_collection_contract(contract)
-            .expect("legacy vector contract");
+        db.store().create_collection("embeddings").expect("");
+        db.save_collection_contract(contract).expect("");
     }
     rt.exec("INSERT INTO embeddings VECTOR (dense) VALUES ([0.8,0.6])");
     (directory, rt)
@@ -40,24 +37,10 @@ fn vector_analysis_executes_instead_of_reusing_cached_measurements() {
     let (_directory, rt) = fixture(false);
     let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
     let first = rt.exec(sql);
-    assert!(
-        !first
-            .result
-            .stats
-            .vector
-            .as_ref()
-            .expect("metrics")
-            .cache_hit
-    );
+    assert!(!first.result.stats.vector.as_ref().expect("").cache_hit);
     let (hits, misses, _) = rt.result_cache_metrics();
     let second = rt.exec(sql);
-    let hit = second
-        .result
-        .stats
-        .vector
-        .as_ref()
-        .expect("metrics")
-        .cache_hit;
+    let hit = second.result.stats.vector.as_ref().expect("").cache_hit;
     let (new_hits, new_misses, _) = rt.result_cache_metrics();
     assert_eq!(new_hits - hits, u64::from(hit));
     assert_eq!(new_misses - misses, u64::from(!hit));
@@ -67,14 +50,14 @@ fn vector_analysis_executes_instead_of_reusing_cached_measurements() {
     let actual = &second.result.records[0];
     assert_eq!(actual.field_count(), expected.field_count());
     for (name, value) in expected.iter_fields() {
-        assert_eq!(actual.get(name), Some(value), "field {name}");
+        assert_eq!(actual.get(name), Some(value));
     }
     assert_eq!(actual.vector_results.len(), expected.vector_results.len());
     for (a, b) in actual.vector_results.iter().zip(&expected.vector_results) {
         assert_eq!((a.id, a.distance), (b.id, b.distance));
     }
     let analyzed = rt.exec(&format!("EXPLAIN ANALYZE {sql}"));
-    let metrics = analyzed.result.stats.vector.expect("fresh metrics");
+    let metrics = analyzed.result.stats.vector.expect("");
     assert!(!metrics.cache_hit);
     assert_eq!(rt.result_cache_metrics().0, new_hits);
     assert_eq!(metrics.access_path, "vector_exact_scan");
@@ -94,7 +77,7 @@ fn turbo_plan_and_measurement_name_the_executed_path() {
         .iter()
         .any(|row| { row.get("op") == Some(&Value::text("vector_turbo_search")) }));
     let analyzed = rt.exec(&format!("EXPLAIN ANALYZE {sql}"));
-    let metrics = analyzed.result.stats.vector.expect("metrics");
+    let metrics = analyzed.result.stats.vector.expect("");
     assert_eq!(metrics.access_path, "vector_turbo_search");
     assert!(metrics.index_used);
     assert_eq!(metrics.mode_requested, "approximate");
@@ -110,15 +93,15 @@ fn vector_analysis_keeps_the_target_privilege_gate() {
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
     auth.create_user("alice", "fixture-password", Role::Read)
-        .expect("test user");
+        .expect("");
     auth.put_policy(reddb::auth::policies::Policy::from_json_str(
         r#"{"id":"read-only","version":1,"statements":[{"effect":"allow","actions":["vector:read"],"resources":["vector:embeddings"]}]}"#,
-    ).expect("test policy")).expect("store policy");
+    ).expect("")).expect("");
     auth.attach_policy(
         reddb::auth::store::PrincipalRef::User(reddb::auth::UserId::platform("alice")),
         "read-only",
     )
-    .expect("attach policy");
+    .expect("");
     rt.set_auth_store(auth);
     struct IdentityGuard;
     impl Drop for IdentityGuard {
@@ -131,7 +114,7 @@ fn vector_analysis_keeps_the_target_privilege_gate() {
     let sql = "VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1";
     assert!(rt.execute_query(sql).is_err());
     let error = rt.exec_err(&format!("EXPLAIN ANALYZE {sql}"));
-    assert!(error.to_string().contains("permission denied"), "{error}");
+    assert!(error.to_string().contains("permission denied"));
 }
 
 #[test]
@@ -149,26 +132,26 @@ fn registered_hnsw_does_not_turn_an_exact_runtime_search_into_ann() {
         .indexes
         .iter_mut()
         .find(|index| index.kind == reddb::index::IndexKind::VectorHnsw)
-        .expect("HNSW registry entry");
+        .expect("");
     index.collection = Some("embeddings".to_string());
     index.enabled = true;
     metadata
         .save_for_data_path(&directory.path().join("db.rdb"))
-        .expect("test registry association");
+        .expect("");
     let status = db
         .index_statuses()
         .into_iter()
         .find(|index| {
             index.kind == "vector.hnsw" && index.collection.as_deref() == Some("embeddings")
         })
-        .expect("associated index");
+        .expect("");
     assert!(status.declared && status.operational && status.enabled);
     let plan =
         rt.exec("EXPLAIN VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] MODE APPROXIMATE LIMIT 1");
     assert!(plan.result.records.iter().any(|row| {
         row.get("op") == Some(&Value::text("vector_exact_scan"))
             && matches!(row.get("access_path_reason"), Some(Value::Text(reason)) if reason.contains("not used by this route"))
-    }), "{:?}", plan.result.records);
+    }));
 }
 
 #[test]
@@ -188,7 +171,7 @@ fn approximate_mode_reports_exact_fallback_without_a_turbo_route() {
     let (_directory, rt) = fixture(false);
     let result = rt
         .exec("EXPLAIN ANALYZE VECTOR SEARCH embeddings SIMILAR TO [1,0] MODE APPROXIMATE LIMIT 1");
-    let stats = result.result.stats.vector.expect("metrics");
+    let stats = result.result.stats.vector.expect("");
     assert_eq!(stats.mode_requested, "approximate");
     assert_eq!(stats.mode_executed, "exact");
     assert_eq!(
@@ -204,15 +187,15 @@ fn vector_operators_report_executed_counts_and_inclusive_times() {
     let (_directory, rt) = fixture(false);
     rt.exec("INSERT INTO embeddings VECTOR (dense) VALUES ([0.6,0.8]),([1.0,0.0])");
     let result = rt.exec("EXPLAIN ANALYZE VECTOR SEARCH embeddings SIMILAR TO [1.0,0.0] LIMIT 1");
-    let stats = result.result.stats.vector.as_ref().expect("vector stats");
+    let stats = result.result.stats.vector.as_ref().expect("");
     let scan = stats
         .operators
         .iter()
         .find(|op| op.operator == "vector_exact_scan")
-        .expect("measured scan");
+        .expect("");
     assert_eq!(scan.input_rows, 3);
     assert_eq!(scan.output_rows, 1);
-    let root = stats.operators.last().expect("root");
+    let root = stats.operators.last().expect("");
     assert_eq!(root.output_rows, stats.rows_returned);
     assert!(root.inclusive_time_us >= scan.inclusive_time_us);
     assert!(result.result.stats.exec_time_us >= root.inclusive_time_us);

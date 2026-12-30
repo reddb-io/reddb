@@ -11,14 +11,11 @@ pub fn referenced_collections(body: &str) -> HashSet<String> {
     }
     let tokens: Vec<&str> = spaced.split_ascii_whitespace().collect();
     let mut result = HashSet::new();
-
     let triggers = ["from", "into", "table", "update", "join", "on"];
-
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].to_ascii_lowercase();
         let tok = tok.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
-
         if triggers.contains(&tok) {
             if let Some(next) = tokens.get(i + 1) {
                 let name = next
@@ -40,7 +37,6 @@ pub fn referenced_collections(body: &str) -> HashSet<String> {
         }
         i += 1;
     }
-
     result
 }
 
@@ -66,7 +62,6 @@ pub fn infer_dependencies(
                 .push(name.clone());
         }
     }
-
     let mut edges = Vec::new();
     for col in &new_collections {
         if let Some(owners) = collection_to_migrations.get(col) {
@@ -79,7 +74,6 @@ pub fn infer_dependencies(
             }
         }
     }
-
     edges
 }
 
@@ -156,38 +150,32 @@ fn is_sql_keyword(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn extracts_from_clause() {
         let cols = referenced_collections("SELECT * FROM users WHERE id = 1");
         assert!(cols.contains("users"));
     }
-
     #[test]
     fn extracts_update_target() {
         let cols = referenced_collections("UPDATE users SET email = lower(email)");
         assert!(cols.contains("users"));
     }
-
     #[test]
     fn extracts_insert_into() {
         let cols = referenced_collections("INSERT INTO profiles (user_id) VALUES (1)");
         assert!(cols.contains("profiles"));
     }
-
     #[test]
     fn excludes_system_collections() {
         let cols = referenced_collections("SELECT * FROM red.migration.definitions");
         assert!(!cols.contains("red.migration.definitions"));
     }
-
     #[test]
     fn excludes_sql_keywords() {
         let cols = referenced_collections("CREATE TABLE users (id INT)");
         assert!(cols.contains("users"));
         assert!(!cols.contains("create"));
     }
-
     #[test]
     fn infers_unambiguous_dep() {
         let existing = vec![(
@@ -201,7 +189,6 @@ mod tests {
         );
         assert!(edges.contains(&("add_email_index".to_string(), "add_email".to_string())));
     }
-
     #[test]
     fn skips_ambiguous_dep() {
         let existing = vec![

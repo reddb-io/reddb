@@ -295,10 +295,9 @@ fn infer_comparisons(
 mod tests {
     use super::*;
     use reddb_rql::modes::parse_multi;
-
     #[test]
     fn describe_single_table_parameters_preserves_declared_types() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE p (id INT, label TEXT)");
         let shape = parse_multi("UPDATE p SET label = $1 WHERE id = $2").unwrap();
         let mut oids = [0, 0];

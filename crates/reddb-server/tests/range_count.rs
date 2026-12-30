@@ -47,7 +47,7 @@ fn plan(rt: &RedDBRuntime, condition: &str) -> String {
     let result = rt.execute_query(&sql).unwrap().result;
     match result.records[0].get("table_scan") {
         Some(Value::Text(plan)) => plan.to_string(),
-        other => panic!("no plan: {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -86,15 +86,15 @@ fn two_bounds_on_one_column_use_the_saved_column() {
     assert_ne!(by_rows[0], by_rows[one_range.len()]);
     rt.checkpoint().unwrap();
     for (condition, rows) in one_range.iter().chain(&other).zip(&by_rows) {
-        assert_eq!(&answer(&rt, condition), rows, "{condition}");
+        assert_eq!(&answer(&rt, condition), rows);
     }
     for condition in [
         "day >= 1000 AND shop = 2",
         "day >= 1000 AND day < 3000 AND shop < 3",
     ] {
-        assert_eq!(plan(&rt, condition), "rows", "{condition}");
+        assert_eq!(plan(&rt, condition), "rows");
     }
     for condition in one_range {
-        assert_eq!(plan(&rt, condition), "columnar", "{condition}");
+        assert_eq!(plan(&rt, condition), "columnar");
     }
 }

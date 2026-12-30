@@ -10,12 +10,10 @@ import json
 import math
 import random
 import time
-
 class Connection:
     def __init__(self, reader, writer):
         self.reader = reader
         self.writer = writer
-
     async def http(self, method, path, body=b""):
         self.writer.write(
             f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
@@ -28,7 +26,6 @@ class Connection:
         if headers.split()[1] != "200":
             raise ValueError((headers, data[:200]))
         return data
-
     async def redis(self, *parts):
         self.writer.write(f"*{len(parts)}\r\n".encode() + b"".join(
             f"${len(p)}\r\n".encode() + p + b"\r\n" for p in parts))
@@ -42,11 +39,9 @@ class Connection:
         if await self.reader.readexactly(2) != b"\r\n":
             raise ValueError("invalid Redis reply")
         return data
-
     async def close(self):
         self.writer.close()
         await self.writer.wait_closed()
-
 def payloads(shape, size):
     result = {}
     for i in range(64):
@@ -55,15 +50,12 @@ def payloads(shape, size):
         value = (tag * repeats)[:size] if shape == "compressible" else random.Random(i).randbytes(size)
         result[f"key{i:02}"] = value
     return result
-
 def capacity_evictions(metrics):
     prefix = 'reddb_cache_blob_evict_total{namespace="__all__",reason="capacity"} '
     return int(next(s[len(prefix):] for s in metrics.splitlines() if s.startswith(prefix)))
-
 async def run(args):
     async def connect():
         return Connection(*await asyncio.open_connection("127.0.0.1", args.port))
-
     setup = await connect()
     try:
         for shape in args.shapes:
@@ -81,7 +73,6 @@ async def run(args):
                 for pattern in args.patterns:
                     connections = await asyncio.gather(*(connect() for _ in range(clients)))
                     keys = list(fixture)
-
                     async def lane(lane_id, count, warm=False):
                         conn = connections[lane_id]
                         choices = keys[lane_id::clients] if pattern == "distinct" else keys[:1]
@@ -99,7 +90,6 @@ async def run(args):
                             if not warm:
                                 samples.append(time.perf_counter_ns() - start)
                         return samples
-
                     try:
                         await asyncio.gather(*(lane(i, 16, True) for i in range(clients)))
                         if args.tier != "redis":
@@ -132,7 +122,6 @@ async def run(args):
                     print(json.dumps(result), flush=True)
     finally:
         await setup.close()
-
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--port", type=int, required=True)

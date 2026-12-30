@@ -8,9 +8,8 @@ struct Fixture(tempfile::TempDir);
 
 impl Fixture {
     fn new() -> Self {
-        Self(tempfile::tempdir().expect("temp dir"))
+        Self(tempfile::tempdir().expect(""))
     }
-
     fn path(&self, name: &str) -> PathBuf {
         self.0.path().join(name)
     }
@@ -22,7 +21,7 @@ fn red(command: &str, database: &Path, args: &[&str]) -> Output {
         .arg(database)
         .args(args)
         .output()
-        .expect("run red")
+        .expect("")
 }
 
 fn stderr(output: &Output) -> String {
@@ -41,7 +40,7 @@ fn red_ok(command: &str, database: &Path, args: &[&str]) -> Output {
 
 fn rows(database: &Path, sql: &str) -> Vec<Value> {
     let output = red_ok("query", database, &["--json", sql]);
-    let answer: Value = serde_json::from_slice(&output.stdout).expect("JSON answer");
+    let answer: Value = serde_json::from_slice(&output.stdout).expect("");
     answer["data"]["rows"]
         .as_array()
         .unwrap_or_else(|| panic!("{sql}: {answer}"))
@@ -55,15 +54,15 @@ fn run(database: &Path, statements: &[&str]) {
 }
 
 fn dump(database: &Path, output: &Path, args: &[&str]) -> Output {
-    let output = output.to_str().expect("UTF-8 path");
+    let output = output.to_str().expect("");
     red("dump", database, &[&["-o", output][..], args].concat())
 }
 
 fn lines(dump: &Path) -> Vec<Value> {
     fs::read_to_string(dump)
-        .expect("dump")
+        .expect("")
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+        .map(|line| serde_json::from_str::<Value>(line).expect(""))
         .filter(|line| line["kind"] != "reddb.definitions.v1")
         .filter(|line| line["collection"] != "red.config")
         .collect()
@@ -93,9 +92,8 @@ fn b321_dump_and_restore_keep_the_current_rows_of_every_exported_model() {
     let output = dump(&source, &file, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(lines(&file).len(), 6, "{:#?}", lines(&file));
-    let text = fs::read_to_string(&file).expect("dump");
-    assert!(!text.contains("three"), "a deleted row is in the dump");
-
+    let text = fs::read_to_string(&file).expect("");
+    assert!(!text.contains("three"));
     let restored = fixture.path("restored.rdb");
     red_ok("restore", &restored, &["-i", file.to_str().unwrap()]);
     for sql in [
@@ -105,14 +103,14 @@ fn b321_dump_and_restore_keep_the_current_rows_of_every_exported_model() {
         "SELECT key, value FROM settings ORDER BY key",
     ] {
         let expected = rows(&source, sql);
-        assert!(!expected.is_empty(), "{sql}");
-        assert_eq!(rows(&restored, sql), expected, "{sql}");
+        assert!(!expected.is_empty());
+        assert_eq!(rows(&restored, sql), expected);
     }
     for key in ["color", "size"] {
         let sql = format!("KV GET settings.{key}");
         let expected = &rows(&source, &sql)[0]["value"];
-        assert!(!expected.is_null(), "{sql}");
-        assert_eq!(&rows(&restored, &sql)[0]["value"], expected, "{sql}");
+        assert!(!expected.is_null());
+        assert_eq!(&rows(&restored, &sql)[0]["value"], expected);
     }
 }
 
@@ -122,9 +120,7 @@ fn a_restored_collection_belongs_to_the_tenant_that_made_it() {
     use reddb::{RedDBOptions, RedDBRuntime};
     let fixture = Fixture::new();
     let (source, restored) = (fixture.path("source.rdb"), fixture.path("restored.rdb"));
-    let open = |path: &Path| {
-        RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open the database")
-    };
+    let open = |path: &Path| RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
     let names = ["notes", "logs", "settings", "by_row", "by_key"];
     {
         let runtime = open(&source);
@@ -143,13 +139,12 @@ fn a_restored_collection_belongs_to_the_tenant_that_made_it() {
             clear_current_tenant();
             made.expect(sql);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
     let file = fixture.path("dump.jsonl");
     let output = dump(&source, &file, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     red_ok("restore", &restored, &["-i", file.to_str().unwrap()]);
-
     let runtime = open(&restored);
     let db = runtime.db();
     for name in names {
@@ -160,9 +155,9 @@ fn a_restored_collection_belongs_to_the_tenant_that_made_it() {
         let contract = db.collection_contract(name).expect(name);
         let record = format!("{} acme", contract.created_at_unix_ms);
         let created = format!("collection_tenants.red.created.{name}");
-        assert_eq!(stored(created), Some(record), "{name}");
+        assert_eq!(stored(created), Some(record));
         let owner = stored(format!("collection_tenants.{name}"));
-        assert_eq!(owner.as_deref(), Some("acme"), "{name}");
+        assert_eq!(owner.as_deref(), Some("acme"));
     }
 }
 
@@ -214,13 +209,12 @@ fn b321_dump_and_restore_keep_the_type_of_every_column() {
     let output = dump(&source, &file, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     red_ok("restore", &restored, &["-i", file.to_str().unwrap()]);
-
     let select = format!("SELECT {} FROM typed", names.join(", "));
     let expected = rows(&source, &select);
     let found = rows(&restored, &select);
     assert_eq!((expected.len(), found.len()), (1, 1));
     for (name, (kind, value)) in names.iter().skip(1).zip(columns) {
-        assert_eq!(found[0][name], expected[0][name], "{kind} {value}");
+        assert_eq!(found[0][name], expected[0][name]);
     }
 }
 
@@ -245,28 +239,24 @@ fn b321_dump_names_what_it_cannot_export_and_keeps_an_earlier_file() {
         ],
     );
     let file = fixture.path("dump.jsonl");
-    fs::write(&file, "yesterday's dump\n").expect("earlier dump");
+    fs::write(&file, "yesterday's dump\n").expect("");
     for args in [&[][..], &["--json"][..], &["--collection", "missing"][..]] {
         let output = dump(&source, &file, args);
-        assert!(!output.status.success(), "{args:?} must fail");
+        assert!(!output.status.success());
         let error = stderr(&output);
         if args.contains(&"missing") {
-            assert!(error.contains("'missing' doesn't exist"), "{error}");
+            assert!(error.contains("'missing' doesn't exist"));
         } else {
             for name in ["cpu", "faces", "jobs", "people", "--collection"] {
-                assert!(error.contains(name), "{name}: {error}");
+                assert!(error.contains(name));
             }
             for name in ["notes", "empty_queue"] {
-                assert!(!error.contains(name), "{name}: {error}");
+                assert!(!error.contains(name));
             }
         }
-        assert_eq!(
-            fs::read_to_string(&file).expect("earlier dump"),
-            "yesterday's dump\n"
-        );
+        assert_eq!(fs::read_to_string(&file).expect(""), "yesterday's dump\n");
         assert!(!fixture.path("dump.jsonl.partial").exists());
     }
-
     let output = dump(&source, &file, &["--collection", "notes"]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(lines(&file).len(), 1);
@@ -284,23 +274,23 @@ fn b321_dump_of_a_missing_database_fails() {
         "{}",
         stderr(&output)
     );
-    assert_eq!(fs::read_dir(fixture.0.path()).expect("list").count(), 0);
+    assert_eq!(fs::read_dir(fixture.0.path()).expect("").count(), 0);
 }
 
 fn definitions(dump: &Path) -> Value {
     fs::read_to_string(dump)
-        .expect("dump")
+        .expect("")
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+        .map(|line| serde_json::from_str::<Value>(line).expect(""))
         .find_map(|line| line.get("definitions").cloned())
-        .expect("definitions")
+        .expect("")
 }
 
 fn with_definitions(dump: &Path, output: &Path, definitions: Option<&Value>) {
     let mut lines = String::new();
-    for line in fs::read_to_string(dump).expect("dump").lines() {
-        let mut line: Value = serde_json::from_str(line).expect("JSON line");
-        let map = line.as_object_mut().expect("object");
+    for line in fs::read_to_string(dump).expect("").lines() {
+        let mut line: Value = serde_json::from_str(line).expect("");
+        let map = line.as_object_mut().expect("");
         if map.remove("definitions").is_some() {
             if let Some(definitions) = definitions {
                 map.insert("definitions".to_string(), definitions.clone());
@@ -308,11 +298,11 @@ fn with_definitions(dump: &Path, output: &Path, definitions: Option<&Value>) {
         }
         lines.push_str(&format!("{line}\n"));
     }
-    fs::write(output, lines).expect("write dump");
+    fs::write(output, lines).expect("");
 }
 
 fn restore(database: &Path, dump: &Path, args: &[&str]) -> Output {
-    let dump = dump.to_str().expect("UTF-8 path");
+    let dump = dump.to_str().expect("");
     red("restore", database, &[&["-i", dump][..], args].concat())
 }
 
@@ -364,10 +354,9 @@ fn b510_restore_makes_the_tables_that_the_dump_describes() {
         stderr(&output)
     }] {
         for name in ["users and their rights", "view seen", "jobs"] {
-            assert!(restored_or_dumped.contains(name), "{restored_or_dumped}");
+            assert!(restored_or_dumped.contains(name));
         }
     }
-
     let again = fixture.path("again.jsonl");
     let output = dump(&restored, &again, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -376,7 +365,6 @@ fn b510_restore_makes_the_tables_that_the_dump_describes() {
         definitions(&file)["collections"]
     );
     assert_eq!(lines(&again), lines(&file));
-
     run(
         &restored,
         &[
@@ -394,10 +382,7 @@ fn b510_restore_makes_the_tables_that_the_dump_describes() {
         "INSERT INTO children (size, code) VALUES (1, 'a')",
         "INSERT INTO logs DOCUMENT VALUES ({\"level\": \"info\"})",
     ] {
-        assert!(
-            !red("query", &restored, &[refused]).status.success(),
-            "{refused}"
-        );
+        assert!(!red("query", &restored, &[refused]).status.success());
     }
 }
 
@@ -415,14 +400,13 @@ fn b510_a_dump_without_its_settings_still_has_the_definitions() {
     );
     let file = fixture.path("dump.jsonl");
     assert!(dump(&source, &file, &[]).status.success());
-    let text = fs::read_to_string(&file).expect("dump");
+    let text = fs::read_to_string(&file).expect("");
     let own: Vec<_> = text
         .lines()
         .filter(|line| !line.starts_with(r#"{"collection":"red."#))
         .collect();
-    assert!(own.len() < text.lines().count(), "{text}");
-    fs::write(&file, own.join("\n")).expect("write dump");
-
+    assert!(own.len() < text.lines().count());
+    fs::write(&file, own.join("\n")).expect("");
     let restored = fixture.path("restored.rdb");
     let output = restore(&restored, &file, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -447,15 +431,14 @@ fn b510_restore_names_the_rows_without_a_parent() {
     );
     let file = fixture.path("dump.jsonl");
     assert!(dump(&source, &file, &[]).status.success());
-    let text = fs::read_to_string(&file).expect("dump");
+    let text = fs::read_to_string(&file).expect("");
     let shorter: String = text
         .lines()
         .filter(|line| !line.starts_with(r#"{"collection":"parents","fields":{"id":2}"#))
         .map(|line| format!("{line}\n"))
         .collect();
     assert_ne!(shorter.len(), text.len());
-    fs::write(&file, shorter).expect("write dump");
-
+    fs::write(&file, shorter).expect("");
     let target = fixture.path("target.rdb");
     let output = restore(&target, &file, &[]);
     assert!(!output.status.success());
@@ -465,12 +448,12 @@ fn b510_restore_names_the_rows_without_a_parent() {
         "(id = 11, parent = 2)",
         "(id = 13, parent = 2)",
     ] {
-        assert!(error.contains(part), "{part}: {error}");
+        assert!(error.contains(part));
     }
     let find = error
         .split_once("To find them: ")
         .and_then(|(_, rest)| rest.split_once(". Rows:"))
-        .expect("a query")
+        .expect("")
         .0;
     assert_eq!(rows(&target, find).len(), 2);
     run(
@@ -518,10 +501,9 @@ fn b510_rows_keep_their_expiry_time() {
     let collections = ["sessions", "short", "logs", "cache"];
     for collection in collections {
         let first = &of(&file, collection)[0];
-        assert!(first.0.is_u64(), "{collection}: {first:?}");
-        assert_eq!(first.1, 3_600_000, "{collection}");
+        assert!(first.0.is_u64());
+        assert_eq!(first.1, 3_600_000);
     }
-
     let restored = fixture.path("restored.rdb");
     let output = restore(&restored, &file, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -532,35 +514,35 @@ fn b510_rows_keep_their_expiry_time() {
     }
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .expect("time")
+        .expect("")
         .as_millis() as u64;
     let soon = now_ms + 5_000;
     let mut edited = String::new();
-    for line in fs::read_to_string(&file).expect("dump").lines() {
-        let mut line: Value = serde_json::from_str(line).expect("JSON line");
+    for line in fs::read_to_string(&file).expect("").lines() {
+        let mut line: Value = serde_json::from_str(line).expect("");
         if line["collection"] == "short" {
             line["expires_at_ms"] = match line["fields"]["id"].as_u64() {
                 Some(1) => 1_000.into(),
                 Some(2) => Value::Null,
                 _ => soon.into(),
             };
-            line.as_object_mut().expect("object").remove("ttl_ms");
+            line.as_object_mut().expect("").remove("ttl_ms");
         }
         edited.push_str(&format!("{line}\n"));
     }
-    fs::write(&file, edited).expect("write dump");
+    fs::write(&file, edited).expect("");
     let later = fixture.path("later.rdb");
     let output = restore(&later, &file, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let note = stderr(&output);
-    assert!(note.contains("1 row(s) expired since the dump"), "{note}");
+    assert!(note.contains("1 row(s) expired since the dump"));
     let left = std::time::UNIX_EPOCH + std::time::Duration::from_millis(soon + 500);
     std::thread::sleep(
         left.duration_since(std::time::SystemTime::now())
             .unwrap_or_default(),
     );
     let ids = rows(&later, "SELECT id FROM short");
-    assert_eq!(ids.len(), 1, "{ids:?}");
+    assert_eq!(ids.len(), 1);
     assert_eq!(ids[0]["id"], 2);
 }
 
@@ -594,7 +576,6 @@ fn b615_a_hypertable_keeps_its_kind_and_its_lifetime() {
         "{:?}",
         expiry(&file)
     );
-
     let restored = fixture.path("restored.rdb");
     let output = restore(&restored, &file, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -603,7 +584,7 @@ fn b615_a_hypertable_keeps_its_kind_and_its_lifetime() {
         "SHOW CREATE TABLE readings",
         "SHOW CREATE TABLE unused",
     ] {
-        assert_eq!(rows(&restored, sql), rows(&source, sql), "{sql}");
+        assert_eq!(rows(&restored, sql), rows(&source, sql));
     }
     let again = fixture.path("again.jsonl");
     assert!(dump(&restored, &again, &[]).status.success());
@@ -612,8 +593,8 @@ fn b615_a_hypertable_keeps_its_kind_and_its_lifetime() {
     let output = dump(&source, &one, &["--collection", "readings"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let mut edited = String::new();
-    for line in fs::read_to_string(&one).expect("dump").lines() {
-        let mut line: Value = serde_json::from_str(line).expect("JSON line");
+    for line in fs::read_to_string(&one).expect("").lines() {
+        let mut line: Value = serde_json::from_str(line).expect("");
         if line["collection"] == "readings" && line["fields"]["v"] == 1 {
             line["expires_at_ms"] = 1_000.into();
         }
@@ -622,18 +603,15 @@ fn b615_a_hypertable_keeps_its_kind_and_its_lifetime() {
 "
         ));
     }
-    fs::write(&one, edited).expect("write dump");
+    fs::write(&one, edited).expect("");
     let renamed = fixture.path("renamed.rdb");
     let output = restore(&renamed, &one, &["--collection", "archive"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let left = rows(&renamed, "SELECT host FROM archive");
-    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left.len(), 1);
     assert_eq!(left[0]["host"], "b");
     let ddl = rows(&renamed, "SHOW CREATE TABLE archive")[0]["ddl"].to_string();
-    assert!(
-        ddl.contains("CREATE HYPERTABLE archive TIME_COLUMN ts"),
-        "{ddl}"
-    );
+    assert!(ddl.contains("CREATE HYPERTABLE archive TIME_COLUMN ts"));
 }
 
 #[test]
@@ -652,7 +630,6 @@ fn b510_restore_writes_nothing_without_a_usable_definition() {
     let file = fixture.path("dump.jsonl");
     assert!(dump(&source, &file, &[]).status.success());
     let good = definitions(&file);
-
     let mut broken = good.clone();
     broken["collections"][1]["statements"][0] = "CREATE TABLE notes (id NO_SUCH_TYPE)".into();
     let mut other = good.clone();
@@ -662,7 +639,7 @@ fn b510_restore_writes_nothing_without_a_usable_definition() {
     let mut incomplete = good.clone();
     incomplete["collections"]
         .as_array_mut()
-        .expect("collections")
+        .expect("")
         .retain(|definition| definition["collection"] != "more");
     let edited = fixture.path("edited.jsonl");
     for (number, (definitions, expected)) in [
@@ -678,28 +655,26 @@ fn b510_restore_writes_nothing_without_a_usable_definition() {
         let target = fixture.path(&format!("target{number}.rdb"));
         run(&target, &["CREATE TABLE before (id INT)"]);
         let output = restore(&target, &edited, &[]);
-        assert!(!output.status.success(), "{expected}");
+        assert!(!output.status.success());
         let error = stderr(&output);
-        assert!(error.contains(expected), "{error}");
-        assert!(error.contains("No row was restored"), "{error}");
+        assert!(error.contains(expected));
+        assert!(error.contains("No row was restored"));
         let after = fixture.path("after.jsonl");
         assert!(dump(&target, &after, &[]).status.success());
-        assert_eq!(lines(&after).len(), 0, "{expected}");
+        assert_eq!(lines(&after).len(), 0);
     }
-
     with_definitions(&file, &edited, None);
     for (number, flags) in [vec![], vec!["--without-definitions"]].iter().enumerate() {
         let target = fixture.path(&format!("untyped{number}.rdb"));
         let output = restore(&target, &edited, flags);
         let text = stderr(&output);
-        assert!(output.status.success(), "{text}");
+        assert!(output.status.success());
         assert_eq!(rows(&target, "SELECT id FROM notes").len(), 1);
         let last = text.lines().last().unwrap_or_default();
         assert_eq!(
             last.contains("has no table definitions")
                 && last.contains("policies: more, notes. Add them before you give users access"),
-            flags.is_empty(),
-            "{text}"
+            flags.is_empty()
         );
     }
 }
@@ -721,7 +696,6 @@ fn b510_restore_keeps_an_existing_table_and_asks_for_its_protections() {
     assert!(dump(&source, &file, &["--collection", "people"])
         .status
         .success());
-
     let target = fixture.path("target.rdb");
     run(
         &target,
@@ -736,7 +710,7 @@ fn b510_restore_keeps_an_existing_table_and_asks_for_its_protections() {
         "row policy low",
         "row level security",
     ] {
-        assert!(error.contains(missing), "{missing}: {error}");
+        assert!(error.contains(missing));
     }
     assert_eq!(rows(&target, "SELECT id FROM people").len(), 0);
     let output = restore(&target, &file, &["--without-definitions"]);
@@ -754,10 +728,7 @@ fn b510_restore_keeps_an_existing_table_and_asks_for_its_protections() {
     let output = restore(&target, &file, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let note = stderr(&output);
-    assert!(
-        note.contains("'people' exists and its definition differs"),
-        "{note}"
-    );
+    assert!(note.contains("'people' exists and its definition differs"));
 }
 
 #[test]
@@ -781,7 +752,6 @@ fn b510_restore_can_rename_the_table_and_read_a_dump_without_rows() {
     assert!(output.status.success(), "{}", stderr(&output));
     let twice = "INSERT INTO copies (id, body) VALUES (2, 'one')";
     assert!(!red("query", &target, &[twice]).status.success());
-
     run(
         &source,
         &["CREATE POLICY p ON notes FOR SELECT USING (id = 1)"],
@@ -800,7 +770,6 @@ fn b510_restore_can_rename_the_table_and_read_a_dump_without_rows() {
         "{}",
         stderr(&output)
     );
-
     let only_definitions = fixture.path("only.jsonl");
     fs::write(
         &only_definitions,
@@ -809,7 +778,7 @@ fn b510_restore_can_rename_the_table_and_read_a_dump_without_rows() {
             serde_json::json!({"kind": "reddb.definitions.v1", "definitions": definitions(&file)})
         ),
     )
-    .expect("write dump");
+    .expect("");
     let target = fixture.path("empty.rdb");
     let output = restore(&target, &only_definitions, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
@@ -820,12 +789,12 @@ fn settings(database: &Path, output: &Path) -> std::collections::HashMap<String,
     let dumped = dump(database, output, &[]);
     assert!(dumped.status.success(), "{}", stderr(&dumped));
     fs::read_to_string(output)
-        .expect("dump")
+        .expect("")
         .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("JSON line"))
+        .map(|line| serde_json::from_str::<Value>(line).expect(""))
         .filter(|line| line["collection"] == "red.config")
         .map(|line| {
-            let key = line["fields"]["key"].as_str().expect("key").to_string();
+            let key = line["fields"]["key"].as_str().expect("").to_string();
             (key, line["fields"]["value"].clone())
         })
         .collect()
@@ -848,7 +817,7 @@ fn b510_restore_leaves_secrets_empty_and_names_them() {
         .replace(r#","definitions":{"collections":[],"not_included":[]}"#, "");
     let file = fixture.path("dump.jsonl");
     for (name, text) in [("new", new_dump.join("\n")), ("old", old_dump)] {
-        fs::write(&file, text).expect("dump");
+        fs::write(&file, text).expect("");
         let restored = fixture.path(&format!("{name}.rdb"));
         run(
             &restored,
@@ -868,18 +837,18 @@ fn b510_restore_leaves_secrets_empty_and_names_them() {
             "without its secret in strict.pin",
             "don't import this file a second time",
         ] {
-            assert!(message.contains(part), "{name}: {part}: {message}");
+            assert!(message.contains(part));
         }
         let empty = "SELECT id, note FROM people WHERE pin IS NULL AND login IS NULL";
-        assert_eq!(rows(&restored, empty).len(), 2, "{name}");
+        assert_eq!(rows(&restored, empty).len(), 2);
         assert!(rows(&restored, "SELECT id FROM strict").is_empty());
         let keys = rows(&restored, "SELECT key, value FROM api ORDER BY key");
         let again = fixture.path("again.jsonl");
         assert!(!settings(&restored, &again).contains_key("app.key"));
         if name == "new" {
             assert!(message.contains("people.tags (empty in 1 row(s))"));
-            assert!(message.contains("api.token (not created)"), "{message}");
-            assert!(!message.contains("are `***`"), "{message}");
+            assert!(message.contains("api.token (not created)"));
+            assert!(!message.contains("are `***`"));
             assert_eq!(keys.len(), 1);
         } else {
             assert!(message.contains("4 value(s) in this dump are `***`"));
@@ -908,27 +877,25 @@ fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
         Value::Null,
     ];
     let old: String = fs::read_to_string(&file)
-        .expect("dump")
+        .expect("")
         .lines()
         .map(|line| {
-            let mut line: Value = serde_json::from_str(line).expect("JSON line");
+            let mut line: Value = serde_json::from_str(line).expect("");
             if line["collection"] == "kb" {
-                let id = line["fields"]["id"].as_u64().expect("id") as usize;
+                let id = line["fields"]["id"].as_u64().expect("") as usize;
                 line["fields"]["e"] = vectors[id - 1].clone();
             }
             format!("{line}\n")
         })
         .collect();
-    fs::write(&file, old).expect("write dump");
-
+    fs::write(&file, old).expect("");
     let target = fixture.path("target.rdb");
     let output = restore(&target, &file, &[]);
     let text = stderr(&output);
-    assert!(output.status.success(), "{text}");
+    assert!(output.status.success());
     assert!(
         text.contains("warning: 2 row(s) of 'kb' have a vector in 'e'")
-            && text.contains("VECTOR(2)"),
-        "{text}"
+            && text.contains("VECTOR(2)")
     );
     let stored = |database: &Path, name: &str| -> Vec<(u64, String, Value)> {
         let file = fixture.path(name);
@@ -939,8 +906,8 @@ fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
             .map(|line| {
                 let fields = &line["fields"];
                 (
-                    fields["id"].as_u64().expect("id"),
-                    fields["note"].as_str().expect("note").to_string(),
+                    fields["id"].as_u64().expect(""),
+                    fields["note"].as_str().expect("").to_string(),
                     fields["e"].clone(),
                 )
             })
@@ -951,7 +918,7 @@ fn b545_restore_keeps_rows_with_a_vector_of_another_length() {
     let restored = stored(&target, "restored.jsonl");
     assert_eq!(restored.len(), 4);
     for (row, vector) in restored.iter().zip(&vectors) {
-        assert_eq!(&row.2, vector, "{row:?}");
+        assert_eq!(&row.2, vector);
     }
     run(&target, &["UPDATE kb SET note = 'changed' WHERE id = 2"]);
     let again = fixture.path("again.jsonl");
@@ -980,7 +947,6 @@ fn b1199_numbers_with_many_digits_stay_numbers() {
     assert!(output.status.success(), "{}", stderr(&output));
     let restored = fixture.path("restored.rdb");
     red_ok("restore", &restored, &["-i", file.to_str().unwrap()]);
-
     for update in [false, true] {
         for table in ["docs", "t"] {
             let (columns, n) = if table == "docs" {
@@ -995,12 +961,8 @@ fn b1199_numbers_with_many_digits_stay_numbers() {
                     run(database, &[change.as_str()]);
                 }
                 let found = rows(database, &sql);
-                assert_eq!(found.len(), 1, "{sql}, after an UPDATE: {update}");
-                assert_eq!(
-                    found,
-                    rows(&source, &sql),
-                    "{sql}, after an UPDATE: {update}"
-                );
+                assert_eq!(found.len(), 1);
+                assert_eq!(found, rows(&source, &sql));
             }
         }
     }

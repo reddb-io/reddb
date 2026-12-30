@@ -106,7 +106,7 @@ pub(super) fn try_visit_ordered(
     };
     let manager = store
         .get_collection(CONTROL_EVENTS_COLLECTION)
-        .ok_or_else(|| RedDBError::Internal("audit index without source collection".into()))?;
+        .ok_or_else(|| RedDBError::internal("audit index without source collection"))?;
     let mut key = [0; SECONDARY_KEY_BYTES_MAX];
     if index
         .ordered_range(Bound::Included(&[0]), Bound::Excluded(&[1]))?
@@ -144,13 +144,14 @@ pub(super) fn try_visit_ordered(
         },
         |entity| {
             let required_bytes = crate::storage::unified::memory_size::entity_bytes(entity);
-            if required_bytes > read_bytes {
-                return Err(StoreError::ReadLimitExceeded {
+            crate::bail_if!(
+                required_bytes > read_bytes,
+                StoreError::ReadLimitExceeded {
                     required_bytes,
                     limit_bytes: read_bytes,
                 }
-                .into());
-            }
+                .into()
+            );
             visit(entity)?;
             Ok(true)
         },
@@ -170,18 +171,16 @@ pub(super) fn try_visit_ordered(
         }
         let entity = manager
             .try_get(id, read_bytes)?
-            .ok_or_else(|| RedDBError::Internal("audit posting has no source row".into()))?;
+            .ok_or_else(|| RedDBError::internal("audit posting has no source row"))?;
         if !SegmentManager::scan_entity_visible(None, &entity) {
             continue;
         }
         let mut current_key = [0; SECONDARY_KEY_BYTES_MAX];
-        if Projection.project(&entity, &mut current_key)? != Some(length)
-            || current_key[..length] != key[..length]
-        {
-            return Err(RedDBError::Internal(
-                "audit posting does not match its source row".into(),
-            ));
-        }
+        crate::bail_if!(
+            Projection.project(&entity, &mut current_key)? != Some(length)
+                || current_key[..length] != key[..length],
+            RedDBError::internal("audit posting does not match its source row")
+        );
         if visit(&entity)? {
             accepted += 1;
         }

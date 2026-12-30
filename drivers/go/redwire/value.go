@@ -1,5 +1,4 @@
 package redwire
-
 import (
 	"encoding/binary"
 	"encoding/json"
@@ -9,9 +8,7 @@ import (
 	"sort"
 	"time"
 )
-
 type ValueTag uint8
-
 const (
 	TagNull      ValueTag = 0x00
 	TagBool      ValueTag = 0x01
@@ -24,17 +21,11 @@ const (
 	TagTimestamp ValueTag = 0x08
 	TagUUID      ValueTag = 0x09
 )
-
 const MaxParamCount = 65_536
-
 const MaxValuePayloadLen = int(MaxFrameSize)
-
 var ErrUnsupportedParam = errors.New("redwire: unsupported param type")
-
 type UUID [16]byte
-
 type Timestamp int64
-
 func UUIDFromString(s string) (UUID, error) {
 	var out UUID
 	hex := make([]byte, 0, 32)
@@ -60,7 +51,6 @@ func UUIDFromString(s string) (UUID, error) {
 	}
 	return out, nil
 }
-
 func EncodeValue(v any) ([]byte, error) {
 	switch x := v.(type) {
 	case nil:
@@ -145,7 +135,6 @@ func EncodeValue(v any) ([]byte, error) {
 		}
 		return encodeLenPrefixed(TagJSON, body)
 	}
-
 	if isNilPointer(v) {
 		return []byte{byte(TagNull)}, nil
 	}
@@ -154,28 +143,24 @@ func EncodeValue(v any) ([]byte, error) {
 	}
 	return nil, fmt.Errorf("%w: %T", ErrUnsupportedParam, v)
 }
-
 func encodeInt(x int64) []byte {
 	out := make([]byte, 1+8)
 	out[0] = byte(TagInt)
 	binary.LittleEndian.PutUint64(out[1:], uint64(x))
 	return out
 }
-
 func encodeFloat(x float64) []byte {
 	out := make([]byte, 1+8)
 	out[0] = byte(TagFloat)
 	binary.LittleEndian.PutUint64(out[1:], math.Float64bits(x))
 	return out
 }
-
 func encodeTimestamp(secs int64) []byte {
 	out := make([]byte, 1+8)
 	out[0] = byte(TagTimestamp)
 	binary.LittleEndian.PutUint64(out[1:], uint64(secs))
 	return out
 }
-
 func encodeLenPrefixed(tag ValueTag, bytes []byte) ([]byte, error) {
 	if len(bytes) > MaxValuePayloadLen {
 		return nil, fmt.Errorf("redwire: value len %d > MaxValuePayloadLen %d",
@@ -187,7 +172,6 @@ func encodeLenPrefixed(tag ValueTag, bytes []byte) ([]byte, error) {
 	copy(out[5:], bytes)
 	return out, nil
 }
-
 func encodeVector(f32 []float32) ([]byte, error) {
 	bytes := len(f32) * 4
 	if bytes > MaxValuePayloadLen {
@@ -202,11 +186,9 @@ func encodeVector(f32 []float32) ([]byte, error) {
 	}
 	return out, nil
 }
-
 func canonicalJSON(v any) ([]byte, error) {
 	return appendCanonical(nil, v)
 }
-
 func appendCanonical(dst []byte, v any) ([]byte, error) {
 	switch x := v.(type) {
 	case nil:
@@ -272,7 +254,6 @@ func appendCanonical(dst []byte, v any) ([]byte, error) {
 	}
 	return nil, fmt.Errorf("redwire: canonicalJSON: unsupported type %T", v)
 }
-
 func EncodeQueryWithParams(sql string, params []any) ([]byte, error) {
 	if len(params) > MaxParamCount {
 		return nil, fmt.Errorf("redwire: param_count %d > MaxParamCount %d",
@@ -307,7 +288,6 @@ func EncodeQueryWithParams(sql string, params []any) ([]byte, error) {
 	}
 	return buf, nil
 }
-
 func derefPointer(v any) any {
 	switch p := v.(type) {
 	case *bool:
@@ -329,7 +309,6 @@ func derefPointer(v any) any {
 	}
 	return nil
 }
-
 func isNilPointer(v any) bool {
 	switch p := v.(type) {
 	case *bool:

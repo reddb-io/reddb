@@ -107,7 +107,6 @@ impl VisitedOverflowPages {
             spill: None,
         }
     }
-
     #[inline]
     fn insert(&mut self, page_id: u32) -> bool {
         if let Some(set) = self.spill.as_mut() {
@@ -136,7 +135,6 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
     pub fn new(pager: &'p P) -> Self {
         Self { pager }
     }
-
     pub fn store(&self, bytes: &[u8]) -> Result<(u32, u64), OverflowError> {
         let total_len = bytes.len() as u64;
         let n_pages = pages_needed(bytes.len());
@@ -159,7 +157,6 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
         )?;
         Ok((page_ids[0], total_len))
     }
-
     pub fn store_batch_with_digests(
         &self,
         payloads: &[&[u8]],
@@ -228,14 +225,12 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
         }
         Ok((results, all_digests))
     }
-
     pub fn read(&self, head_page_id: u32, total_len: u64) -> Result<Vec<u8>, OverflowError> {
         let expected = total_len as usize;
         let mut out = Vec::with_capacity(expected);
         let mut current = head_page_id;
         let mut collected: u64 = 0;
         let mut visited = VisitedOverflowPages::new();
-
         while current != 0 {
             if !visited.insert(current) {
                 return Err(OverflowError::CycleDetected { page_id: current });
@@ -246,14 +241,12 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
                     let (next, len) = read_chain_header(page)?;
                     let len_usize = len as usize;
                     let next_collected = collected + len as u64;
-
                     if next_collected > total_len {
                         return Err(OverflowError::LengthMismatch {
                             expected: total_len,
                             actual: next_collected,
                         });
                     }
-
                     let payload =
                         &page.content()[OVERFLOW_PAGE_HEADER..OVERFLOW_PAGE_HEADER + len_usize];
                     out.extend_from_slice(payload);
@@ -263,17 +256,14 @@ impl<'p, P: PageStore> OverflowChain<'p, P> {
                 .map_err(OverflowError::from)??;
             current = next;
         }
-
         if collected != total_len {
             return Err(OverflowError::LengthMismatch {
                 expected: total_len,
                 actual: collected,
             });
         }
-
         Ok(out)
     }
-
     pub fn free(&self, head_page_id: u32) -> Result<(), OverflowError> {
         let mut current = head_page_id;
         let mut first = true;
@@ -312,9 +302,7 @@ mod tests {
     use reddb_file::{OpenMode, StdVfs, Vfs};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-
     struct TempRdbGuard(PathBuf);
-
     impl TempRdbGuard {
         fn new(label: &str) -> Self {
             static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -327,18 +315,14 @@ mod tests {
             Self(path)
         }
     }
-
     impl Drop for TempRdbGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
     }
-
     fn make_pager(label: &str) -> (TempRdbGuard, Pager<<StdVfs as Vfs>::File, NoWal>) {
         let guard = TempRdbGuard::new(label);
-        let file = StdVfs
-            .open(&guard.0, OpenMode::create_keep())
-            .expect("open temp rdb");
+        let file = StdVfs.open(&guard.0, OpenMode::create_keep()).expect("");
         let pager = Pager::open_owned(
             file,
             guard.0.clone(),
@@ -349,36 +333,28 @@ mod tests {
             NoWal,
             true,
         )
-        .expect("create pager");
+        .expect("");
         (guard, pager)
     }
-
     #[test]
     fn overflow_read_uses_borrowed_pages_with_zero_hot_clones_and_exact_payloads() {
         let (_guard, pager) = make_pager("borrowed-read");
         let chain = OverflowChain::new(&pager);
         for size in [0usize, 1, 8_192, 40_000, 160_000] {
             let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
-            let (head, total_len) = chain.store(&payload).expect("store overflow chain");
+            let (head, total_len) = chain.store(&payload).expect("");
             assert_eq!(total_len, size as u64);
-            assert_eq!(chain.read(head, total_len).expect("warm read"), payload);
+            assert_eq!(chain.read(head, total_len).expect(""), payload);
             let clones_before = owned_page_clone_hits_total();
             let borrowed_before = borrowed_page_stats_snapshot();
             for _ in 0..16 {
-                let got = chain.read(head, total_len).expect("borrowed overflow read");
+                let got = chain.read(head, total_len).expect("");
                 assert_eq!(got, payload);
             }
             let clones_after = owned_page_clone_hits_total();
             let borrowed_after = borrowed_page_stats_snapshot();
-            assert_eq!(
-                clones_after.saturating_sub(clones_before),
-                0,
-                "overflow read of {size} B must not clone resident cached pages"
-            );
-            assert!(
-                borrowed_after.borrowed_hits_total > borrowed_before.borrowed_hits_total,
-                "overflow read of {size} B must record zero-copy borrowed page hits"
-            );
+            assert_eq!(clones_after.saturating_sub(clones_before), 0);
+            assert!(borrowed_after.borrowed_hits_total > borrowed_before.borrowed_hits_total);
             if total_len > 0 {
                 assert!(matches!(
                     chain.read(head, total_len - 1),
@@ -389,18 +365,16 @@ mod tests {
                 chain.read(head, total_len + 1),
                 Err(OverflowError::LengthMismatch { .. })
             ));
-
-            chain.free(head).expect("free overflow chain");
+            chain.free(head).expect("");
         }
     }
-
     #[test]
     fn overflow_read_and_free_preserve_cycle_and_type_validation() {
         let (_guard, pager) = make_pager("cycle-type");
         let chain = OverflowChain::new(&pager);
-        let non_ovf = pager.allocate_page(PageType::BTreeLeaf).expect("alloc");
+        let non_ovf = pager.allocate_page(PageType::BTreeLeaf).expect("");
         let non_ovf_id = non_ovf.page_id();
-        pager.write_page(non_ovf_id, non_ovf).expect("write");
+        pager.write_page(non_ovf_id, non_ovf).expect("");
         assert!(matches!(
             chain.read(non_ovf_id, 10),
             Err(OverflowError::NotOverflowPage { page_id }) if page_id == non_ovf_id
@@ -409,10 +383,10 @@ mod tests {
             chain.free(non_ovf_id),
             Err(OverflowError::InvalidHead { page_id }) if page_id == non_ovf_id
         ));
-        let mut cyc = pager.allocate_page(PageType::Overflow).expect("alloc ovf");
+        let mut cyc = pager.allocate_page(PageType::Overflow).expect("");
         let cyc_id = cyc.page_id();
         write_chain_header(&mut cyc, cyc_id, 16);
-        pager.write_page(cyc_id, cyc).expect("write cyc");
+        pager.write_page(cyc_id, cyc).expect("");
         assert!(matches!(
             chain.read(cyc_id, 64),
             Err(OverflowError::CycleDetected { page_id }) if page_id == cyc_id

@@ -46,8 +46,7 @@ fn subq_not_exists_basic() {
     };
     assert!(
         matches!(table.filter, Some(Filter::Not(_)))
-            || matches!(table.where_expr, Some(Expr::UnaryOp { .. })),
-        "negation must be preserved"
+            || matches!(table.where_expr, Some(Expr::UnaryOp { .. }))
     );
 }
 
@@ -84,7 +83,7 @@ snap_redacted!(
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
-        .unwrap_or_else(|e| panic!("expected ok for {input:?}, got error: {e}"))
+        .unwrap_or_else(|e| panic!("{input:?} {e}"))
         .query
 }
 
@@ -148,12 +147,9 @@ fn assert_table_where_contains_subquery(input: &str) {
         QueryExpr::Table(t) => {
             let where_has_subquery = t.where_expr.as_ref().is_some_and(expr_contains_subquery)
                 || t.filter.as_ref().is_some_and(filter_contains_subquery);
-            assert!(
-                where_has_subquery,
-                "WHERE clause must preserve a Subquery expression for {input:?}"
-            );
+            assert!(where_has_subquery);
         }
-        other => panic!("expected QueryExpr::Table, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -162,10 +158,10 @@ fn happy_from_aliased_subquery_basic() {
     let q = parse_query("FROM (SELECT id FROM users) AS sub");
     match q {
         QueryExpr::Table(t) => {
-            assert!(t.source.is_some(), "FROM-subquery must populate source");
+            assert!(t.source.is_some());
             assert_eq!(t.alias.as_deref(), Some("sub"));
         }
-        other => panic!("expected QueryExpr::Table, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -177,7 +173,7 @@ fn happy_from_aliased_subquery_with_inner_where() {
             assert!(t.source.is_some());
             assert_eq!(t.alias.as_deref(), Some("active_users"));
         }
-        other => panic!("expected QueryExpr::Table, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -189,7 +185,7 @@ fn happy_from_aliased_subquery_bare_alias_no_as() {
             assert!(t.source.is_some());
             assert_eq!(t.alias.as_deref(), Some("sub"));
         }
-        other => panic!("expected QueryExpr::Table, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -198,10 +194,10 @@ fn happy_from_aliased_subquery_no_alias() {
     let q = parse_query("FROM (SELECT id FROM t)");
     match q {
         QueryExpr::Table(t) => {
-            assert!(t.source.is_some(), "FROM-subquery must populate source");
-            assert!(t.alias.is_none(), "alias is optional on FROM-subquery");
+            assert!(t.source.is_some());
+            assert!(t.alias.is_none());
         }
-        other => panic!("expected QueryExpr::Table, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -212,12 +208,9 @@ fn happy_from_aliased_subquery_with_outer_where() {
         QueryExpr::Table(t) => {
             assert!(t.source.is_some());
             assert_eq!(t.alias.as_deref(), Some("sub"));
-            assert!(
-                t.where_expr.is_some() || t.filter.is_some(),
-                "outer WHERE must populate where_expr or filter"
-            );
+            assert!(t.where_expr.is_some() || t.filter.is_some());
         }
-        other => panic!("expected QueryExpr::Table, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -229,7 +222,7 @@ fn happy_from_aliased_subquery_with_outer_limit() {
             assert_eq!(t.limit, Some(10));
             assert_eq!(t.alias.as_deref(), Some("sub"));
         }
-        other => panic!("expected QueryExpr::Table, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 

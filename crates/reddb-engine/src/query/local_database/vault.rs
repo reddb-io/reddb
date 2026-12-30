@@ -40,7 +40,6 @@ impl LocalVaultKey {
         ))
         .map_err(|_| failure("VAULT_CORRUPT"))
     }
-
     fn unseal(&self, bytes: &[u8]) -> Result<Zeroizing<String>> {
         if bytes.len() > PAYLOAD_BYTES_MAX + 64 {
             return Err(failure("VAULT_SIZE_LIMIT"));
@@ -118,11 +117,9 @@ impl<S: StorageStrategy> Database<S> {
             _ => Err(failure("VAULT_CORRUPT")),
         }
     }
-
     pub fn vault_initialized(&self) -> Result<bool> {
         Ok(self.vault_blob()?.is_some())
     }
-
     pub fn vault_unlock(&mut self, password: &str, create: bool) -> Result<LocalVaultKey> {
         let blob = self.vault_blob()?;
         let mut salt = [0u8; 16];
@@ -175,7 +172,6 @@ impl<S: StorageStrategy> Database<S> {
         }
         Ok(key)
     }
-
     pub fn vault_keys(&self, key: &LocalVaultKey) -> Result<Vec<String>> {
         let blob = self
             .vault_blob()?
@@ -184,7 +180,6 @@ impl<S: StorageStrategy> Database<S> {
         keys.sort();
         Ok(keys)
     }
-
     pub fn vault_reveal(&self, key: &LocalVaultKey, name: &str) -> Result<Option<String>> {
         key_valid(name)?;
         let blob = self
@@ -194,7 +189,6 @@ impl<S: StorageStrategy> Database<S> {
             .remove(name)
             .map(|value| value.to_string()))
     }
-
     pub fn vault_put(
         &mut self,
         key: &LocalVaultKey,
@@ -209,7 +203,6 @@ impl<S: StorageStrategy> Database<S> {
         }
         result
     }
-
     fn vault_put_inner(
         &mut self,
         key: &LocalVaultKey,
@@ -265,19 +258,15 @@ impl<F: VfsFile> LocalDatabase<F> {
     pub fn vault_initialized(&self) -> Result<bool> {
         self.database.vault_initialized()
     }
-
     pub fn vault_unlock(&mut self, password: &str, create: bool) -> Result<LocalVaultKey> {
         self.database.vault_unlock(password, create)
     }
-
     pub fn vault_keys(&self, key: &LocalVaultKey) -> Result<Vec<String>> {
         self.database.vault_keys(key)
     }
-
     pub fn vault_reveal(&self, key: &LocalVaultKey, name: &str) -> Result<Option<String>> {
         self.database.vault_reveal(key, name)
     }
-
     pub fn vault_put(
         &mut self,
         key: &LocalVaultKey,

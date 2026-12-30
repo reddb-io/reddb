@@ -1,22 +1,16 @@
 """Protocol-independent discovery and routing (reddb-wire owns the contract)."""
 from __future__ import annotations
-
 import asyncio
 import re
 import struct
 import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
-
 import httpx
-
 from .errors import RedDBError, ProtocolError
-
 FEATURE_TOPOLOGY = 2
 TOPOLOGY_KIND = 0x32
 TOPOLOGY_METADATA_KEY = "x-reddb-topology-transport"
-
-
 def decode_topology(data: bytes) -> dict[str, Any] | None:
     if len(data) < 5:
         raise ProtocolError("truncated topology")
@@ -27,7 +21,6 @@ def decode_topology(data: bytes) -> dict[str, Any] | None:
         return None
     data = data[5:5 + size]
     offset = 0
-
     def take(count: int) -> bytes:
         nonlocal offset
         if count > len(data) - offset:
@@ -35,10 +28,8 @@ def decode_topology(data: bytes) -> dict[str, Any] | None:
         value = data[offset:offset + count]
         offset += count
         return value
-
     def integer(size: int) -> int:
         return int.from_bytes(take(size), "little")
-
     def string() -> str:
         size = integer(4)
         if size > 4096:
@@ -47,7 +38,6 @@ def decode_topology(data: bytes) -> dict[str, Any] | None:
             return take(size).decode("utf8")
         except UnicodeDecodeError as error:
             raise ProtocolError("invalid topology UTF-8") from error
-
     epoch = str(integer(8))
     primary = {"addr": string(), "region": string()}
     count = integer(4)
@@ -63,8 +53,6 @@ def decode_topology(data: bytes) -> dict[str, Any] | None:
         for replica in replicas:
             replica["rebootstrapping"] = integer(1) != 0
     return {"version": 1, "epoch": epoch, "primary": primary, "replicas": replicas}
-
-
 def endpoint(address: Any, protocol: str) -> str | None:
     if not isinstance(address, str) or not address or len(address) > 4096:
         return None
@@ -77,8 +65,6 @@ def endpoint(address: Any, protocol: str) -> str | None:
         return urlunsplit(parsed).rstrip("/")
     except ValueError:
         return None
-
-
 def sql_tokens(sql: str) -> list[str] | None:
     if len(sql) > 1_048_576:
         return None
@@ -132,8 +118,6 @@ def sql_tokens(sql: str) -> list[str] | None:
     if tokens and tokens[-1] == ";":
         tokens.pop()
     return tokens
-
-
 def sql_policy(sql: str) -> tuple[str, bool]:
     tokens = sql_tokens(sql)
     if not tokens or ";" in tokens:
@@ -158,13 +142,9 @@ def sql_policy(sql: str) -> tuple[str, bool]:
                             and token not in functions)
                         for index, token in enumerate(tokens))
     return "primary", read
-
-
 def network_error(error: BaseException) -> bool:
     return getattr(error, "status", None) == 0 or isinstance(error, (OSError, TimeoutError, httpx.TransportError)) or getattr(
         error, "code", "") in {"NETWORK", "CONNECTION_CLOSED", "IO_ERROR"}
-
-
 class RoutingClient:
     def __init__(self, seed: str, client: Any, dial: Any, protocol: str,
                  force_primary: bool = False) -> None:
@@ -182,11 +162,9 @@ class RoutingClient:
         self.force_primary = force_primary
         self.lock = asyncio.Lock()
         self.streams: set[Any] = set()
-
     async def initialize(self) -> "RoutingClient":
         await self.refresh()
         return self
-
     async def _endpoint(self, address: str) -> Any:
         if address not in self.clients:
             client = await asyncio.wait_for(self.dial(address), 5)
@@ -197,10 +175,8 @@ class RoutingClient:
                 raise
             self.clients[address] = client
         return self.clients[address]
-
     async def refresh(self) -> None:
         await self._refresh_membership()
-
     async def _refresh_membership(self) -> None:
         if self.pinned or self.closed:
             return
@@ -246,17 +222,13 @@ class RoutingClient:
             finally:
                 if control is not None:
                     await control.close()
-
     async def query_with_options(self, sql: str, options: dict[str, Any],
                                  params: Any = None) -> Any:
         return await self._call("query", sql, params, options=options)
-
     async def query(self, sql: str, params: Any = None) -> Any:
         return await self._call("query", sql, params)
-
     async def execute(self, sql: str, params: Any = None) -> Any:
         return await self.query(sql, params)
-
     async def _call(self, method: str, *args: Any, options: Any = None) -> Any:
         async with self.lock:
             if self.closed or self.broken:
@@ -301,28 +273,20 @@ class RoutingClient:
                     raise
                 await self.refresh()
                 return await getattr(await self._endpoint(self.primary), method)(*args)
-
     async def insert(self, *args: Any) -> Any:
         return await self._call("insert", *args)
-
     async def bulk_insert(self, *args: Any) -> Any:
         return await self._call("bulk_insert", *args)
-
     async def get(self, *args: Any) -> Any:
         return await self._call("get", *args)
-
     async def delete(self, *args: Any) -> Any:
         return await self._call("delete", *args)
-
     async def ping(self) -> Any:
         return await self._call("ping")
-
     def kv_watch(self, *args: Any, **options: Any) -> Any:
         return self._watch("kv_watch", *args, **options)
-
     def kv_watch_prefix(self, *args: Any, **options: Any) -> Any:
         return self._watch("kv_watch_prefix", *args, **options)
-
     async def _watch(self, method: str, *args: Any, **options: Any) -> Any:
         if self.protocol not in {"http", "https"}:
             raise RedDBError("KV watch requires HTTP", code="UNSUPPORTED_TRANSPORT")
@@ -346,7 +310,6 @@ class RoutingClient:
         finally:
             self.streams.discard(stream)
             await stream.close()
-
     async def close(self) -> None:
         async with self.lock:
             self.closed = True

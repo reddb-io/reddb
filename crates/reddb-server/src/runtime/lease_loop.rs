@@ -1,3 +1,5 @@
+use crate::storage::backend::AtomicRemoteBackend;
+use crate::storage::DeployProfile;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
@@ -18,7 +20,7 @@ use crate::storage::unified::store::WalArchiveTap;
 
 pub struct LeaseBootPlan {
     store: Arc<LeaseStore>,
-    backend: Arc<dyn crate::storage::backend::AtomicRemoteBackend>,
+    backend: Arc<dyn AtomicRemoteBackend>,
     snapshot_publication: Option<Arc<SnapshotPublicationStore>>,
     restored: Option<RestoredStream>,
     holder_id: String,
@@ -43,16 +45,14 @@ fn prepare_lease_loop(
     if matches!(options.replication.role, ReplicationRole::Replica { .. }) {
         return Ok(None);
     }
-    if options.read_only {
-        return Err(RedDBError::InvalidOperation(
-            "serverless writer leases require a writable local cache".into(),
-        ));
-    }
+    crate::bail_if!(
+        options.read_only,
+        RedDBError::invalid_op("serverless writer leases require a writable local cache")
+    );
     let backend = options.remote_backend_atomic.clone().ok_or_else(|| {
-        RedDBError::Internal(
+        RedDBError::internal(
             "RED_LEASE_REQUIRED=true but the configured backend does not support atomic CAS — \
-             use s3, fs, or http with RED_HTTP_CONDITIONAL_WRITES=true"
-                .to_string(),
+             use s3, fs, or http with RED_HTTP_CONDITIONAL_WRITES=true",
         )
     })?;
     let database_key = options
@@ -61,21 +61,16 @@ fn prepare_lease_loop(
         .filter(|key| !key.is_empty())
         .filter(|_| options.remote_backend.is_some())
         .ok_or_else(|| {
-            RedDBError::InvalidOperation(
-                "serverless writer leases require a remote backend and database key".into(),
+            RedDBError::invalid_op(
+                "serverless writer leases require a remote backend and database key",
             )
         })?;
     let store = Arc::new(LeaseStore::from_env(backend.clone()));
     let snapshot_publication = match options.storage_profile.deploy_profile {
-        crate::storage::DeployProfile::Embedded | crate::storage::DeployProfile::Serverless => {
-            Some(Arc::new(SnapshotPublicationStore::new(
-                backend.clone(),
-                database_key.clone(),
-            )))
-        }
-        crate::storage::DeployProfile::PrimaryReplica | crate::storage::DeployProfile::Cluster => {
-            None
-        }
+        DeployProfile::Embedded | DeployProfile::Serverless => Some(Arc::new(
+            SnapshotPublicationStore::new(backend.clone(), database_key.clone()),
+        )),
+        DeployProfile::PrimaryReplica | DeployProfile::Cluster => None,
     };
     if snapshot_publication.is_some() {
         verify_conditional_writes(backend.as_ref(), &store.probe_key(&database_key))?;
@@ -91,20 +86,20 @@ fn prepare_lease_loop(
         .as_ref()
         .map(|publication| publication.observe_for_boot())
         .transpose()
-        .map_err(|err| RedDBError::Internal(err.to_string()))?
+        .map_err(RedDBError::internal)?
         .flatten();
     let mut restored = None;
     if let Some(publication) = &snapshot_publication {
         let local = options.resolved_path(reddb_file::default_database_path());
         let remembers = match (publication.observed_head(), options.remote_backend.clone()) {
             (Some(head), _) if head.generation.is_some() => {
-                if !archive_enabled() {
-                    return Err(RedDBError::InvalidOperation(
+                crate::bail_if!(
+                    !archive_enabled(),
+                    RedDBError::invalid_op(
                         "the serverless head points at a physical generation; \
                          RED_SERVERLESS_WAL_ARCHIVE=false cannot hydrate it"
-                            .into(),
-                    ));
-                }
+                    )
+                );
                 let copy = lease_files::RemoteCopy::Generation(backend.as_ref());
                 let (remembers, stream) = use_data_folder(options, copy, &head, &local)?;
                 restored = stream;
@@ -144,8 +139,7 @@ fn use_data_folder(
     head: &reddb_file::ServerlessSnapshotHead,
     local: &std::path::Path,
 ) -> RedDBResult<(bool, Option<RestoredStream>)> {
-    let single_file = options.storage_profile.deploy_profile
-        == crate::storage::DeployProfile::Embedded
+    let single_file = options.storage_profile.deploy_profile == DeployProfile::Embedded
         && matches!(copy, lease_files::RemoteCopy::Snapshot(_));
     match lease_files::prepare_data_folder(copy, head, local, single_file, single_file) {
         Ok(stream) => {
@@ -167,14 +161,13 @@ fn use_data_folder(
                         .data_path
                         .as_deref()
                         .and_then(std::path::Path::parent)
-                        .ok_or_else(|| {
-                            RedDBError::Internal("temporary cache has no directory".into())
-                        })?;
+                        .ok_or_else(|| RedDBError::internal("temporary cache has no directory"))?;
                     let stream = restore_generation(backend, head, dir).map_err(|err| {
                         let _ = std::fs::remove_dir_all(dir);
-                        RedDBError::Internal(format!(
+                        crate::err!(
+                            Internal,
                             "serverless generation restore failed: {err}; before that: {why}"
-                        ))
+                        )
                     })?;
                     log_restored(&stream);
                     options.data_path = Some(stream.data_path.clone());
@@ -227,14 +220,8 @@ fn log_restored(stream: &RestoredStream) {
 pub fn start_lease_loop_if_required(runtime: &RedDBRuntime) -> RedDBResult<()> {
     let mut options = runtime.db().options().clone();
     let plan = prepare_lease_loop(&mut options, false)?;
-    if options.remote_bootstrap_key.is_some()
-        || plan.as_ref().is_some_and(|plan| plan.restored.is_some())
-    {
-        return Err(RedDBError::InvalidOperation(
-            "serverless snapshot head must be observed before runtime hydration; use the prepared lease boot path"
-                .to_string(),
-        ));
-    }
+    crate::bail_if!(options.remote_bootstrap_key.is_some()
+        || plan.as_ref().is_some_and(|plan| plan.restored.is_some()), RedDBError::invalid_op("serverless snapshot head must be observed before runtime hydration; use the prepared lease boot path"));
     start_prepared_lease_loop(runtime, plan)
 }
 
@@ -283,9 +270,7 @@ pub fn start_prepared_lease_loop(
             .map(|snapshot| snapshot.path())
             .or_else(|| database.path())
             .ok_or_else(|| {
-                RedDBError::InvalidOperation(
-                    "serverless boot requires a persistent local cache".into(),
-                )
+                RedDBError::invalid_op("serverless boot requires a persistent local cache")
             })?;
         lifecycle = lifecycle.with_snapshot_publication(publication, snapshot_path);
     }
@@ -293,7 +278,6 @@ pub fn start_prepared_lease_loop(
     lifecycle.try_acquire()?;
     let lifecycle_for_runtime = Arc::clone(&lifecycle);
     let _ = runtime.set_lease_lifecycle(lifecycle_for_runtime);
-
     spawn_refresh_thread(runtime.clone(), lifecycle);
     Ok(())
 }
@@ -302,21 +286,21 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
     let publication = plan
         .snapshot_publication
         .clone()
-        .ok_or_else(|| RedDBError::Internal("generation mode needs a publication store".into()))?;
+        .ok_or_else(|| RedDBError::internal("generation mode needs a publication store"))?;
     if plan.restored.is_none() {
         let now_ms = crate::utils::now_unix_millis();
         if let Ok(Some(current)) = plan.store.current(&plan.database_key) {
-            if !current.is_expired(now_ms) && current.holder_id != plan.holder_id {
-                return Err(RedDBError::Internal(format!(
-                    "acquire writer lease: {}",
-                    LeaseError::Held { current, now_ms }
-                )));
-            }
+            crate::bail_if!(
+                !current.is_expired(now_ms) && current.holder_id != plan.holder_id,
+                Internal,
+                "acquire writer lease: {}",
+                LeaseError::Held { current, now_ms }
+            );
         }
     }
     let epoch = publication
         .next_claim_epoch()
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
     let (start_lsn, prev_sha) = match &plan.restored {
         Some(restored) => (restored.last_lsn + 1, restored.last_sha256),
         None => {
@@ -337,7 +321,7 @@ fn start_generation_lease_loop(runtime: &RedDBRuntime, plan: LeaseBootPlan) -> R
         .db()
         .store()
         .attach_wal_archive_tap(Arc::clone(&tap))
-        .map_err(|err| RedDBError::Internal(format!("attach WAL archive: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "attach WAL archive: {err}"))?;
     let archive = Arc::new(ServerlessWalArchive::new(
         Arc::clone(&plan.backend),
         Arc::clone(&publication),
@@ -451,7 +435,6 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
         "lease-refresh".to_string(),
         Instant::now() + lifecycle.refresh_delay(),
     );
-
     let wheel_for_handler = Arc::clone(&wheel);
     let _ = thread::Builder::new()
         .name("reddb-lease-refresh".into())
@@ -462,7 +445,6 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
                     let _ = lifecycle.release();
                     return false;
                 }
-
                 if lifecycle.refresh().is_err() {
                     return false;
                 }
@@ -476,7 +458,7 @@ fn spawn_refresh_thread(runtime: RedDBRuntime, lifecycle: Arc<LeaseLifecycle>) {
 }
 
 pub fn verify_conditional_writes(
-    backend: &dyn crate::storage::backend::AtomicRemoteBackend,
+    backend: &dyn AtomicRemoteBackend,
     probe_key: &str,
 ) -> RedDBResult<()> {
     let mut result = probe_conditional_writes(backend, probe_key);
@@ -493,19 +475,19 @@ pub fn verify_conditional_writes(
     result
 }
 
-fn probe_conditional_writes(
-    backend: &dyn crate::storage::backend::AtomicRemoteBackend,
-    probe_key: &str,
-) -> RedDBResult<()> {
+fn probe_conditional_writes(backend: &dyn AtomicRemoteBackend, probe_key: &str) -> RedDBResult<()> {
     use crate::storage::backend::{BackendError, ConditionalPut};
     let internal = |err: BackendError| {
-        RedDBError::Internal(format!("conditional-write self-test on {probe_key}: {err}"))
+        crate::err!(
+            Internal,
+            "conditional-write self-test on {probe_key}: {err}"
+        )
     };
     let probe = reddb_file::ServerlessWriterLeaseTempFile::new("cas-probe");
     let write = |tag: &str| {
         probe
             .write_bytes(format!("{tag}-{}", crate::utils::now_unix_nanos()).as_bytes())
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     };
     for _ in 0..3 {
         write("base")?;
@@ -541,29 +523,31 @@ fn probe_conditional_writes(
         if refused(&stale) && refused(&duplicate) {
             return Ok(());
         }
-        if stale.is_ok() || duplicate.is_ok() {
-            return Err(RedDBError::InvalidOperation(format!(
-                "RED_LEASE_REQUIRED=true but the remote backend accepted a write whose \
+        crate::bail_if!(
+            stale.is_ok() || duplicate.is_ok(),
+            InvalidOperation,
+            "RED_LEASE_REQUIRED=true but the remote backend accepted a write whose \
                  precondition no longer held ({probe_key}); it does not enforce If-Match / \
                  If-None-Match and cannot fence a writer lease"
-            )));
-        }
+        );
         return Err([stale.err(), duplicate.err()]
             .into_iter()
             .flatten()
             .find(|err| !matches!(err, BackendError::PreconditionFailed(_)))
             .map_or_else(
                 || {
-                    RedDBError::Internal(format!(
+                    crate::err!(
+                        Internal,
                         "conditional-write self-test on {probe_key} failed"
-                    ))
+                    )
                 },
                 internal,
             ));
     }
-    Err(RedDBError::Internal(format!(
+    Err(crate::err!(
+        Internal,
         "conditional-write self-test on {probe_key} kept racing another boot"
-    )))
+    ))
 }
 
 fn lease_required() -> bool {
@@ -597,11 +581,8 @@ fn lease_holder_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use crate::storage::backend::{AtomicRemoteBackend as _, RemoteBackend as _};
-
     struct IgnoresPreconditions(crate::storage::backend::LocalBackend);
-
     impl crate::storage::backend::RemoteBackend for IgnoresPreconditions {
         fn name(&self) -> &str {
             "ignores-preconditions"
@@ -630,7 +611,6 @@ mod tests {
             self.0.list(prefix)
         }
     }
-
     impl crate::storage::backend::AtomicRemoteBackend for IgnoresPreconditions {
         fn object_version(
             &self,
@@ -651,7 +631,7 @@ mod tests {
             crate::storage::backend::BackendError,
         > {
             self.0.upload(path, key)?;
-            Ok(self.0.object_version(key)?.expect("object just written"))
+            Ok(self.0.object_version(key)?.expect(""))
         }
         fn delete_conditional(
             &self,
@@ -661,21 +641,17 @@ mod tests {
             self.0.delete(key)
         }
     }
-
     #[test]
     fn conditional_write_self_test_accepts_cas_and_rejects_ignored_preconditions() {
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("leases/db.cas-probe");
         let key = key.to_string_lossy();
-        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key)
-            .expect("a CAS backend passes, on first boot and again later");
-        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key)
-            .expect("an existing sentinel is reused");
+        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key).expect("");
+        verify_conditional_writes(&crate::storage::backend::LocalBackend, &key).expect("");
         let ignoring = IgnoresPreconditions(crate::storage::backend::LocalBackend);
         let err = verify_conditional_writes(&ignoring, &key).expect_err("must refuse");
-        assert!(err.to_string().contains("cannot fence"), "{err}");
+        assert!(err.to_string().contains("cannot fence"));
     }
-
     #[test]
     fn lease_required_parses_truthy_values() {
         unsafe {
@@ -699,7 +675,6 @@ mod tests {
         }
         assert!(!lease_required());
     }
-
     #[test]
     fn ttl_defaults_to_60_when_unset() {
         unsafe {
@@ -707,7 +682,6 @@ mod tests {
         }
         assert_eq!(lease_ttl_secs(), 60);
     }
-
     #[test]
     fn ttl_rejects_zero_and_negative() {
         unsafe {
@@ -726,7 +700,6 @@ mod tests {
             std::env::remove_var("RED_LEASE_TTL_SECS");
         }
     }
-
     #[test]
     fn holder_id_falls_back_when_no_env() {
         unsafe {
@@ -736,7 +709,6 @@ mod tests {
         assert!(id.contains('-'));
         assert!(!id.is_empty());
     }
-
     #[test]
     fn holder_id_uses_explicit_when_set() {
         unsafe {

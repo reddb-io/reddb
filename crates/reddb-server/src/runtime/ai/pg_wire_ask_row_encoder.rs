@@ -116,12 +116,7 @@ fn citations_jsonb(cites: &[Citation]) -> Vec<u8> {
     sorted.sort_by_key(|c| c.marker);
     let arr: Vec<Value> = sorted
         .iter()
-        .map(|c| {
-            let mut o = Map::new();
-            o.insert("marker".into(), Value::Number(c.marker as f64));
-            o.insert("urn".into(), Value::String(c.urn.clone()));
-            Value::Object(o)
-        })
+        .map(|c| crate::json!({ "marker": c.marker as f64, "urn": c.urn.clone() }))
         .collect();
     Value::Array(arr).to_string_compact().into_bytes()
 }
@@ -129,42 +124,27 @@ fn citations_jsonb(cites: &[Citation]) -> Vec<u8> {
 fn sources_jsonb(rows: &[SourceRow]) -> Vec<u8> {
     let arr: Vec<Value> = rows
         .iter()
-        .map(|r| {
-            let mut o = Map::new();
-            o.insert("payload".into(), Value::String(r.payload.clone()));
-            o.insert("urn".into(), Value::String(r.urn.clone()));
-            Value::Object(o)
-        })
+        .map(|r| crate::json!({ "payload": r.payload.clone(), "urn": r.urn.clone() }))
         .collect();
     Value::Array(arr).to_string_compact().into_bytes()
 }
 
 fn validation_jsonb(v: &Validation) -> Vec<u8> {
-    let mut o = Map::new();
-    o.insert(
-        "errors".into(),
-        Value::Array(v.errors.iter().map(error_value).collect()),
-    );
-    o.insert("ok".into(), Value::Bool(v.ok));
-    o.insert(
-        "warnings".into(),
-        Value::Array(v.warnings.iter().map(warning_value).collect()),
-    );
-    Value::Object(o).to_string_compact().into_bytes()
+    crate::json!({
+        "errors": Value::Array(v.errors.iter().map(error_value).collect()),
+        "ok": v.ok,
+        "warnings": Value::Array(v.warnings.iter().map(warning_value).collect()),
+    })
+    .to_string_compact()
+    .into_bytes()
 }
 
 fn warning_value(w: &ValidationWarning) -> Value {
-    let mut o = Map::new();
-    o.insert("detail".into(), Value::String(w.detail.clone()));
-    o.insert("kind".into(), Value::String(w.kind.clone()));
-    Value::Object(o)
+    crate::json!({ "detail": w.detail.clone(), "kind": w.kind.clone() })
 }
 
 fn error_value(e: &ValidationError) -> Value {
-    let mut o = Map::new();
-    o.insert("detail".into(), Value::String(e.detail.clone()));
-    o.insert("kind".into(), Value::String(e.kind.clone()));
-    Value::Object(o)
+    crate::json!({ "detail": e.detail.clone(), "kind": e.kind.clone() })
 }
 
 #[cfg(test)]
@@ -173,7 +153,6 @@ mod tests {
     use crate::runtime::ai::ask_response_envelope::{
         AskResult, Citation, Mode, SourceRow, Validation, ValidationError, ValidationWarning,
     };
-
     fn fixture() -> AskResult {
         AskResult {
             answer: "X is 42 [^1].".into(),
@@ -204,18 +183,15 @@ mod tests {
             retry_count: 0,
         }
     }
-
     fn cell_str(row: &AskRow, idx: usize) -> &str {
         std::str::from_utf8(row.cells[idx].as_ref().unwrap()).unwrap()
     }
-
     #[test]
     fn emits_exactly_twelve_columns() {
         let row = encode(&fixture());
         assert_eq!(row.columns.len(), 12);
         assert_eq!(row.cells.len(), 12);
     }
-
     #[test]
     fn column_order_matches_envelope_alphabetical_order() {
         let row = encode(&fixture());
@@ -238,13 +214,11 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn columns_helper_returns_same_descriptors_as_encode() {
         let row = encode(&fixture());
         assert_eq!(columns(), row.columns);
     }
-
     #[test]
     fn oids_match_pg_type_d_h_canonical_values() {
         let row = encode(&fixture());
@@ -263,13 +237,11 @@ mod tests {
         assert_eq!(by_name["sources_flat"], PgOid::Jsonb);
         assert_eq!(by_name["validation"], PgOid::Jsonb);
     }
-
     #[test]
     fn answer_text_preserved_with_inline_markers() {
         let row = encode(&fixture());
         assert_eq!(cell_str(&row, 0), "X is 42 [^1].");
     }
-
     #[test]
     fn cache_hit_serializes_as_pg_bool_text() {
         let mut r = fixture();
@@ -278,7 +250,6 @@ mod tests {
         r.cache_hit = true;
         assert_eq!(cell_str(&encode(&r), 1), "t");
     }
-
     #[test]
     fn citations_jsonb_is_marker_ascending() {
         let mut r = fixture();
@@ -301,16 +272,14 @@ mod tests {
         let p1 = s.find("\"marker\":1").unwrap();
         let p2 = s.find("\"marker\":2").unwrap();
         let p3 = s.find("\"marker\":3").unwrap();
-        assert!(p1 < p2 && p2 < p3, "order: {s}");
+        assert!(p1 < p2 && p2 < p3);
     }
-
     #[test]
     fn empty_citations_serialize_as_empty_array_not_null() {
         let mut r = fixture();
         r.citations = vec![];
         assert_eq!(cell_str(&encode(&r), 2), "[]");
     }
-
     #[test]
     fn completion_tokens_is_decimal_text() {
         let mut r = fixture();
@@ -319,7 +288,6 @@ mod tests {
         r.completion_tokens = 1_000_000;
         assert_eq!(cell_str(&encode(&r), 3), "1000000");
     }
-
     #[test]
     fn cost_usd_uses_canonical_rust_f64_form() {
         let mut r = fixture();
@@ -330,7 +298,6 @@ mod tests {
         r.cost_usd = 1.5;
         assert_eq!(cell_str(&encode(&r), 4), "1.5");
     }
-
     #[test]
     fn mode_serialises_as_strict_or_lenient_text() {
         let mut r = fixture();
@@ -339,7 +306,6 @@ mod tests {
         r.effective_mode = Mode::Lenient;
         assert_eq!(cell_str(&encode(&r), 5), "lenient");
     }
-
     #[test]
     fn model_and_provider_are_utf8_text() {
         let mut r = fixture();
@@ -349,14 +315,12 @@ mod tests {
         assert_eq!(cell_str(&row, 6), "claude-sonnet-4-6");
         assert_eq!(cell_str(&row, 8), "anthropic");
     }
-
     #[test]
     fn prompt_tokens_is_decimal_text() {
         let mut r = fixture();
         r.prompt_tokens = 4096;
         assert_eq!(cell_str(&encode(&r), 7), "4096");
     }
-
     #[test]
     fn retry_count_is_zero_or_one() {
         let mut r = fixture();
@@ -365,7 +329,6 @@ mod tests {
         r.retry_count = 1;
         assert_eq!(cell_str(&encode(&r), 9), "1");
     }
-
     #[test]
     fn sources_flat_preserves_input_order() {
         let mut r = fixture();
@@ -383,16 +346,14 @@ mod tests {
         let s = cell_str(&row, 10);
         let pz = s.find("urn:z").unwrap();
         let pa = s.find("urn:a").unwrap();
-        assert!(pz < pa, "order: {s}");
+        assert!(pz < pa);
     }
-
     #[test]
     fn empty_sources_flat_serializes_as_empty_array() {
         let mut r = fixture();
         r.sources_flat = vec![];
         assert_eq!(cell_str(&encode(&r), 10), "[]");
     }
-
     #[test]
     fn validation_jsonb_carries_ok_false_with_errors() {
         let mut r = fixture();
@@ -406,11 +367,10 @@ mod tests {
         };
         let encoded = encode(&r);
         let s = cell_str(&encoded, 11);
-        assert!(s.contains("\"ok\":false"), "got {s}");
-        assert!(s.contains("\"kind\":\"out_of_range\""), "got {s}");
-        assert!(s.contains("marker 5 > sources_count 2"), "got {s}");
+        assert!(s.contains("\"ok\":false"));
+        assert!(s.contains("\"kind\":\"out_of_range\""));
+        assert!(s.contains("marker 5 > sources_count 2"));
     }
-
     #[test]
     fn validation_jsonb_with_warnings_only_keeps_ok_true() {
         let mut r = fixture();
@@ -424,24 +384,21 @@ mod tests {
         };
         let encoded = encode(&r);
         let s = cell_str(&encoded, 11);
-        assert!(s.contains("\"ok\":true"), "got {s}");
-        assert!(s.contains("\"kind\":\"mode_fallback\""), "got {s}");
+        assert!(s.contains("\"ok\":true"));
+        assert!(s.contains("\"kind\":\"mode_fallback\""));
     }
-
     #[test]
     fn validation_empty_arrays_are_present_not_null() {
         let row = encode(&fixture());
         let s = cell_str(&row, 11);
-        assert!(s.contains("\"errors\":[]"), "got {s}");
-        assert!(s.contains("\"warnings\":[]"), "got {s}");
+        assert!(s.contains("\"errors\":[]"));
+        assert!(s.contains("\"warnings\":[]"));
     }
-
     #[test]
     fn every_cell_is_some_no_nulls() {
         let row = encode(&fixture());
         assert!(row.cells.iter().all(|c| c.is_some()));
     }
-
     #[test]
     fn encode_is_deterministic_across_calls() {
         let r = fixture();
@@ -450,12 +407,11 @@ mod tests {
         assert_eq!(a.columns, b.columns);
         assert_eq!(a.cells, b.cells);
     }
-
     #[test]
     fn cells_index_aligns_with_columns_index() {
         let row = encode(&fixture());
         for (i, col) in row.columns.iter().enumerate() {
-            let cell = row.cells[i].as_ref().expect("no nulls");
+            let cell = row.cells[i].as_ref().expect("");
             match col.name {
                 "answer" => assert_eq!(cell.as_slice(), b"X is 42 [^1]."),
                 "cache_hit" => assert_eq!(cell.as_slice(), b"f"),
@@ -469,11 +425,10 @@ mod tests {
                 "retry_count" => assert_eq!(cell.as_slice(), b"0"),
                 "sources_flat" => assert!(cell.starts_with(b"[")),
                 "validation" => assert!(cell.starts_with(b"{")),
-                other => panic!("unexpected column {other}"),
+                other => panic!("{other}"),
             }
         }
     }
-
     #[test]
     fn answer_with_multibyte_utf8_round_trips_byte_for_byte() {
         let mut r = fixture();
@@ -484,17 +439,15 @@ mod tests {
             "Café — résumé 中文 [^1]".as_bytes()
         );
     }
-
     #[test]
     fn jsonb_outputs_are_compact_not_pretty() {
         let row = encode(&fixture());
         for idx in [2usize, 10, 11] {
             let s = cell_str(&row, idx);
-            assert!(!s.contains("\n"), "col {idx} not compact: {s}");
-            assert!(!s.contains(": "), "col {idx} pretty-spaced: {s}");
+            assert!(!s.contains("\n"));
+            assert!(!s.contains(": "));
         }
     }
-
     #[test]
     fn columns_helper_is_callable_before_query_runs() {
         let cols = columns();

@@ -1,5 +1,4 @@
 """Qualification oracles for ADR 0089 workloads."""
-
 from oracles.credits_oracle import (
     GRANT_STATES,
     AllocationRecord,
@@ -23,7 +22,6 @@ from oracles.credits_oracle import (
     StaleHolderError,
     VersionedAccountDirectory,
 )
-
 __all__ = [
     "AllocationRecord",
     "CapExceededError",

@@ -19,17 +19,14 @@ impl Flag {
             arg: None,
         }
     }
-
     pub fn with_short(mut self, short: char) -> Self {
         self.short = Some(short);
         self
     }
-
     pub fn with_default(mut self, default: &str) -> Self {
         self.default = Some(default.to_string());
         self
     }
-
     pub fn with_arg(mut self, arg: &str) -> Self {
         self.arg = Some(arg.to_string());
         self
@@ -119,64 +116,29 @@ pub fn all_commands() -> Vec<CommandDef> {
     cmd("tick", "Run maintenance/reclaim tick operations", "red tick [--bind 127.0.0.1:5000] [--operations maintenance,retention,checkpoint] [--dry-run]", tick_flags()),
     cmd("migrate-from-redis", "Validate Redis to Blob Cache migration readiness; dual-write uses the documented application-owned helper pattern", "red migrate-from-redis --dry-run --redis-url redis://127.0.0.1:6379/0 [--path ./data/reddb.rdb]", migrate_from_redis_flags()),
     cmd("migrate-pager-zone", "Convert a closed legacy sidecar-backed store to the zoned .rdb format", "red migrate-pager-zone --path ./data/reddb.rdb [--json]", migrate_pager_zone_flags()),
-    CommandDef {
-      name: "compact",
-      summary: "Rewrite a closed checkpointed native paged database into a fresh directory",
-      usage: "red compact --source data.rdb --destination-dir compacted [--json]",
-      flags: vec![
+    cmd("compact", "Rewrite a closed checkpointed native paged database into a fresh directory", "red compact --source data.rdb --destination-dir compacted [--json]", vec![
         flag("source", "Closed, checkpointed source .rdb; preserved unchanged"),
         flag("destination-dir", "New output directory; must not exist"),
-      ],
-    },
-    CommandDef {
-      name: "recover-paged-wal",
-      summary: "Replay a supported pending WAL against an isolated copy",
-      usage: "red recover-paged-wal --source data.rdb --destination-dir recovered [--reconcile-legacy-runtime-catalogs] [--json]",
-      flags: vec![
+    ]),
+    cmd("recover-paged-wal", "Replay a supported pending WAL against an isolated copy", "red recover-paged-wal --source data.rdb --destination-dir recovered [--reconcile-legacy-runtime-catalogs] [--json]", vec![
         flag("source", "Closed source .rdb; preserved unchanged"),
         flag("destination-dir", "New output directory; must not exist"),
         bflag("reconcile-legacy-runtime-catalogs", "On the isolated copy, reconcile duplicate legacy/canonical runtime catalogs (planner stats, index descriptors, queue groups, materialized-view definitions); also runs without pending WAL"),
-      ],
-    },
-    CommandDef {
-      name: "repair-secrets",
-      summary: "Check how secrets and passwords are stored and write a repaired copy",
-      usage: "red repair-secrets --source data.rdb [--destination-dir repaired] [--json]",
-      flags: vec![
+    ]),
+    cmd("repair-secrets", "Check how secrets and passwords are stored and write a repaired copy", "red repair-secrets --source data.rdb [--destination-dir repaired] [--json]", vec![
         flag("source", "Closed source .rdb; preserved unchanged"),
         flag("destination-dir", "New output directory; must not exist. Leave out to only count the affected rows"),
-      ],
-    },
-    CommandDef {
-      name: "scrub-paged-trees",
-      summary: "Check tree structure in a closed checkpointed paged database",
-      usage: "red scrub-paged-trees --source data.rdb [--json]",
-      flags: vec![flag("source", "Closed, checkpointed source .rdb; preserved unchanged")],
-    },
-    CommandDef {
-      name: "scrub-paged",
-      summary: "Verify a supported closed checkpointed paged store",
-      usage: "red scrub-paged --source data.rdb [--json]",
-      flags: vec![flag("source", "Closed, checkpointed source .rdb; preserved unchanged")],
-    },
-    CommandDef {
-      name: "salvage-paged-indexes",
-      summary: "Recover a paged store with corrupt secondary indexes into a fresh directory",
-      usage: "red salvage-paged-indexes --source data.rdb --destination-dir recovered [--json]",
-      flags: vec![
+    ]),
+    cmd("scrub-paged-trees", "Check tree structure in a closed checkpointed paged database", "red scrub-paged-trees --source data.rdb [--json]", vec![flag("source", "Closed, checkpointed source .rdb; preserved unchanged")]),
+    cmd("scrub-paged", "Verify a supported closed checkpointed paged store", "red scrub-paged --source data.rdb [--json]", vec![flag("source", "Closed, checkpointed source .rdb; preserved unchanged")]),
+    cmd("salvage-paged-indexes", "Recover a paged store with corrupt secondary indexes into a fresh directory", "red salvage-paged-indexes --source data.rdb --destination-dir recovered [--json]", vec![
         flag("source", "Closed, checkpointed source .rdb; preserved unchanged"),
         flag("destination-dir", "New output directory; must not exist"),
-      ],
-    },
-    CommandDef {
-      name: "salvage-paged-collections",
-      summary: "Recover intact collections from a restricted legacy paged store",
-      usage: "red salvage-paged-collections --source data.rdb --destination-dir recovered [--json]",
-      flags: vec![
+    ]),
+    cmd("salvage-paged-collections", "Recover intact collections from a restricted legacy paged store", "red salvage-paged-collections --source data.rdb --destination-dir recovered [--json]", vec![
         flag("source", "Closed, checkpointed source .rdb; preserved unchanged"),
         flag("destination-dir", "New output directory; must not exist"),
-      ],
-    },
+    ]),
     cmd("salvage", "Extract verified data from a damaged embedded store into a fresh .rdb", "red salvage --source damaged.rdb --destination recovered.rdb [--json]", salvage_flags()),
     cmd("replica", "Start as a read replica connected to a primary", "red replica --primary-addr http://primary:55055 [--grpc] [--http] [--grpc-bind 127.0.0.1:55055] [--http-bind 127.0.0.1:5000] [--path ./data/reddb.rdb]", replica_flags()),
     cmd("status", "Show the uptime and size of a server or of a local file", "red status [--bind 127.0.0.1:5000 | --path ./data.rdb]", status_flags()),
@@ -202,7 +164,6 @@ pub fn flags_for_command(command: Option<&str>) -> Vec<FlagSchema> {
     if matches!(command, Some("dump")) {
         flags.retain(|flag| flag.long != "output" && flag.short != Some('o'));
     }
-
     if command == Some("admin") {
         flags.extend(admin_flags());
         return flags;
@@ -222,70 +183,55 @@ pub fn flags_for_command(command: Option<&str>) -> Vec<FlagSchema> {
 
 pub fn main_help_text() -> String {
     let mut out = String::with_capacity(1024);
-
-    out.push_str("reddb -- unified multi-model database engine\n");
-    out.push('\n');
-    out.push_str("Usage: red <command> [args] [flags]\n");
-    out.push('\n');
-
-    out.push_str("Commands:\n");
+    out.push_str("reddb -- unified multi-model database engine\n\nUsage: red <command> [args] [flags]\n\nCommands:\n");
     for cmd in all_commands() {
         out.push_str(&format!("  {:<14} {}\n", cmd.name, cmd.summary));
     }
-    out.push_str(&format!("  {:<14} {}\n", "help", "Show help for a command"));
-    out.push('\n');
-
-    out.push_str("Global flags:\n");
-    out.push_str(&format!("  {:<24} {}\n", "-h, --help", "Show help"));
-    out.push_str(&format!("  {:<24} {}\n", "-j, --json", "Force JSON output"));
     out.push_str(&format!(
-        "  {:<24} {}\n",
-        "-o, --output FORMAT", "Output format [text|json|yaml]"
+        "  {:<14} {}\n\nGlobal flags:\n",
+        "help", "Show help for a command"
     ));
-    out.push_str(&format!("  {:<24} {}\n", "-v, --verbose", "Verbose output"));
-    out.push_str(&format!(
-        "  {:<24} {}\n",
-        "    --no-color", "Disable colors"
-    ));
-    out.push_str(&format!("  {:<24} {}\n", "    --version", "Show version"));
-    out.push('\n');
-
-    out.push_str("Examples:\n");
-    out.push_str("  red server --path ./data/reddb.rdb\n");
-    out.push_str("  red server --grpc-bind 127.0.0.1:55055 --http-bind 127.0.0.1:5000 --path ./data/reddb.rdb\n");
-    out.push_str("  red server --wire-bind 127.0.0.1:5050 --path ./data/reddb.rdb\n");
-    out.push_str("  sudo red service install --binary /usr/local/bin/red --grpc-bind 0.0.0.0:55055 --http-bind 0.0.0.0:5000 --path /var/lib/reddb/data.rdb\n");
-    out.push_str("  red replica --primary-addr http://primary:55055 --path ./data/replica.rdb\n");
-    out.push_str("  red query \"SELECT * FROM users\"\n");
-    out.push_str("  red insert users '{\"name\": \"Alice\"}'\n");
-    out.push_str("  red get users abc123\n");
-    out.push_str("  red health\n");
-    out.push_str(
+    for (fl, desc) in [
+        ("-h, --help", "Show help"),
+        ("-j, --json", "Force JSON output"),
+        ("-o, --output FORMAT", "Output format [text|json|yaml]"),
+        ("-v, --verbose", "Verbose output"),
+        ("    --no-color", "Disable colors"),
+        ("    --version", "Show version"),
+    ] {
+        out.push_str(&format!("  {fl:<24} {desc}\n"));
+    }
+    out.push_str(concat!(
+        "\nExamples:\n",
+        "  red server --path ./data/reddb.rdb\n",
+        "  red server --grpc-bind 127.0.0.1:55055 --http-bind 127.0.0.1:5000 --path ./data/reddb.rdb\n",
+        "  red server --wire-bind 127.0.0.1:5050 --path ./data/reddb.rdb\n",
+        "  sudo red service install --binary /usr/local/bin/red --grpc-bind 0.0.0.0:55055 --http-bind 0.0.0.0:5000 --path /var/lib/reddb/data.rdb\n",
+        "  red replica --primary-addr http://primary:55055 --path ./data/replica.rdb\n",
+        "  red query \"SELECT * FROM users\"\n",
+        "  red insert users '{\"name\": \"Alice\"}'\n",
+        "  red get users abc123\n",
+        "  red health\n",
         "  red tick --bind 127.0.0.1:5000 --operations maintenance,retention,checkpoint\n",
-    );
-    out.push_str("  red auth create-user alice --password secret --role admin\n");
-    out.push_str("  red auth create-api-key alice --name \"ci-token\" --role write\n");
-    out.push_str("  red auth list-users\n");
-    out.push_str("  red auth login alice --password secret\n");
-    out.push_str("  red connect 127.0.0.1:5050\n");
-    out.push_str("  red connect --query \"SELECT * FROM users\" 127.0.0.1:5050\n");
-    out.push('\n');
-
-    out.push_str("Run 'red <command> --help' for more information on a command.\n");
+        "  red auth create-user alice --password secret --role admin\n",
+        "  red auth create-api-key alice --name \"ci-token\" --role write\n",
+        "  red auth list-users\n",
+        "  red auth login alice --password secret\n",
+        "  red connect 127.0.0.1:5050\n",
+        "  red connect --query \"SELECT * FROM users\" 127.0.0.1:5050\n\n",
+        "Run 'red <command> --help' for more information on a command.\n",
+    ));
     out
 }
 
 pub fn command_help_text(name: &str) -> Option<String> {
     let cmds = all_commands();
     let cmd = cmds.iter().find(|c| c.name == name)?;
-
     let mut out = String::with_capacity(512);
-
     out.push_str(&format!("red {} -- {}\n", cmd.name, cmd.summary));
     out.push('\n');
     out.push_str(&format!("Usage: {}\n", cmd.usage));
     out.push('\n');
-
     if !cmd.flags.is_empty() {
         out.push_str("Flags:\n");
         for flag in &cmd.flags {
@@ -318,7 +264,6 @@ pub fn command_help_text(name: &str) -> Option<String> {
         }
         out.push('\n');
     }
-
     Some(out)
 }
 
@@ -932,34 +877,37 @@ fn storage_preset_flag() -> FlagSchema {
 }
 
 pub fn completion_domains() -> Vec<(String, Vec<String>)> {
-    vec![
-        ("server".to_string(), vec![]),
-        ("service".to_string(), vec![]),
-        ("replica".to_string(), vec![]),
-        ("tick".to_string(), vec![]),
-        ("rest".to_string(), vec![]),
-        ("query".to_string(), vec!["q".to_string()]),
-        ("insert".to_string(), vec!["i".to_string()]),
-        ("get".to_string(), vec![]),
-        ("delete".to_string(), vec!["del".to_string()]),
-        ("health".to_string(), vec![]),
-        ("status".to_string(), vec![]),
-        ("inspect".to_string(), vec![]),
-        ("migrate-from-redis".to_string(), vec![]),
-        ("salvage".to_string(), vec![]),
-        ("compact".to_string(), vec![]),
-        ("recover-paged-wal".to_string(), vec![]),
-        ("repair-secrets".to_string(), vec![]),
-        ("scrub-paged-trees".to_string(), vec![]),
-        ("scrub-paged".to_string(), vec![]),
-        ("salvage-paged-indexes".to_string(), vec![]),
-        ("salvage-paged-collections".to_string(), vec![]),
-        ("mcp".to_string(), vec![]),
-        ("acp".to_string(), vec![]),
-        ("auth".to_string(), vec![]),
-        ("connect".to_string(), vec![]),
-        ("version".to_string(), vec![]),
+    [
+        ("server", &[][..]),
+        ("service", &[]),
+        ("replica", &[]),
+        ("tick", &[]),
+        ("rest", &[]),
+        ("query", &["q"]),
+        ("insert", &["i"]),
+        ("get", &[]),
+        ("delete", &["del"]),
+        ("health", &[]),
+        ("status", &[]),
+        ("inspect", &[]),
+        ("migrate-from-redis", &[]),
+        ("salvage", &[]),
+        ("compact", &[]),
+        ("recover-paged-wal", &[]),
+        ("repair-secrets", &[]),
+        ("scrub-paged-trees", &[]),
+        ("scrub-paged", &[]),
+        ("salvage-paged-indexes", &[]),
+        ("salvage-paged-collections", &[]),
+        ("mcp", &[]),
+        ("acp", &[]),
+        ("auth", &[]),
+        ("connect", &[]),
+        ("version", &[]),
     ]
+    .into_iter()
+    .map(|(n, a)| (n.into(), a.iter().map(|s| (*s).into()).collect()))
+    .collect()
 }
 
 pub fn completion_global_flags() -> Vec<(&'static str, Option<char>)> {
@@ -976,139 +924,155 @@ pub fn completion_global_flags() -> Vec<(&'static str, Option<char>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_all_commands_defined() {
         let cmds = all_commands();
         let names: Vec<&str> = cmds.iter().map(|c| c.name).collect();
-        assert!(names.contains(&"server"));
-        assert!(names.contains(&"query"));
-        assert!(names.contains(&"insert"));
-        assert!(names.contains(&"get"));
-        assert!(names.contains(&"delete"));
-        assert!(names.contains(&"health"));
-        assert!(names.contains(&"tick"));
-        assert!(names.contains(&"migrate-from-redis"));
-        assert!(names.contains(&"salvage"));
-        assert!(names.contains(&"status"));
-        assert!(names.contains(&"inspect"));
-        assert!(names.contains(&"connect"));
-        assert!(names.contains(&"version"));
+        for name in [
+            "server",
+            "query",
+            "insert",
+            "get",
+            "delete",
+            "health",
+            "tick",
+            "migrate-from-redis",
+            "salvage",
+            "status",
+            "inspect",
+            "connect",
+            "version",
+        ] {
+            assert!(names.contains(&name));
+        }
     }
-
+    fn cmd_flags(name: &str) -> Vec<String> {
+        all_commands()
+            .into_iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .flags
+            .into_iter()
+            .map(|f| f.long)
+            .collect()
+    }
     #[test]
     fn test_inspect_has_flags() {
-        let cmds = all_commands();
-        let inspect = cmds.iter().find(|c| c.name == "inspect").unwrap();
-        let flag_names: Vec<&str> = inspect.flags.iter().map(|f| f.long.as_str()).collect();
-        assert!(flag_names.contains(&"path"));
-        assert!(flag_names.contains(&"at"));
+        let flags = cmd_flags("inspect");
+        for f in ["path", "at"] {
+            assert!(flags.iter().any(|x| x == f));
+        }
     }
-
     #[test]
     fn test_server_has_flags() {
-        let cmds = all_commands();
-        let server = cmds.iter().find(|c| c.name == "server").unwrap();
-        let flag_names: Vec<&str> = server.flags.iter().map(|f| f.long.as_str()).collect();
-        assert!(flag_names.contains(&"path"));
-        assert!(flag_names.contains(&"bind"));
-        assert!(flag_names.contains(&"http-max-handlers"));
-        assert!(flag_names.contains(&"http-execution-workers"));
-        assert!(flag_names.contains(&"http-handler-timeout-ms"));
-        assert!(flag_names.contains(&"http-retry-after-secs"));
+        let flags = cmd_flags("server");
+        for f in [
+            "path",
+            "bind",
+            "http-max-handlers",
+            "http-execution-workers",
+            "http-handler-timeout-ms",
+            "http-retry-after-secs",
+        ] {
+            assert!(flags.iter().any(|x| x == f));
+        }
     }
-
     #[test]
     fn test_server_help_text_lists_http_limit_flags() {
         let help = command_help_text("server").unwrap();
-        assert!(help.contains("--http-max-handlers"));
-        assert!(help.contains("--http-execution-workers"));
-        assert!(help.contains("--http-handler-timeout-ms"));
-        assert!(help.contains("--http-retry-after-secs"));
-        assert!(help.contains("REDDB_HTTP_MAX_HANDLERS"));
-        assert!(help.contains("REDDB_HTTP_EXECUTION_WORKERS"));
+        for s in [
+            "--http-max-handlers",
+            "--http-execution-workers",
+            "--http-handler-timeout-ms",
+            "--http-retry-after-secs",
+            "REDDB_HTTP_MAX_HANDLERS",
+            "REDDB_HTTP_EXECUTION_WORKERS",
+        ] {
+            assert!(help.contains(s));
+        }
     }
-
     #[test]
     fn test_replica_has_flags() {
-        let cmds = all_commands();
-        let replica = cmds.iter().find(|c| c.name == "replica").unwrap();
-        let flag_names: Vec<&str> = replica.flags.iter().map(|f| f.long.as_str()).collect();
-        assert!(flag_names.contains(&"primary-addr"));
-        assert!(flag_names.contains(&"path"));
-        assert!(flag_names.contains(&"bind"));
-        assert!(flag_names.contains(&"workers"));
-        assert!(flag_names.contains(&"http-max-handlers"));
-        assert!(flag_names.contains(&"http-execution-workers"));
-        assert!(flag_names.contains(&"http-handler-timeout-ms"));
-        assert!(flag_names.contains(&"http-retry-after-secs"));
-        assert!(flag_names.contains(&"http-max-inflight-per-principal"));
+        let flags = cmd_flags("replica");
+        for f in [
+            "primary-addr",
+            "path",
+            "bind",
+            "workers",
+            "http-max-handlers",
+            "http-execution-workers",
+            "http-handler-timeout-ms",
+            "http-retry-after-secs",
+            "http-max-inflight-per-principal",
+        ] {
+            assert!(flags.iter().any(|x| x == f));
+        }
     }
-
     #[test]
     fn test_main_help_text() {
         let help = main_help_text();
-        assert!(help.contains("reddb"));
-        assert!(help.contains("Usage: red"));
-        assert!(help.contains("Commands:"));
-        assert!(help.contains("server"));
-        assert!(help.contains("query"));
-        assert!(help.contains("Global flags:"));
-        assert!(help.contains("--help"));
-        assert!(help.contains("Examples:"));
+        for s in [
+            "reddb",
+            "Usage: red",
+            "Commands:",
+            "server",
+            "query",
+            "Global flags:",
+            "--help",
+            "Examples:",
+        ] {
+            assert!(help.contains(s));
+        }
     }
-
     #[test]
     fn test_command_help_text() {
         let help = command_help_text("server").unwrap();
-        assert!(help.contains("red server"));
-        assert!(help.contains("--path"));
-        assert!(help.contains("--bind"));
+        for s in ["red server", "--path", "--bind"] {
+            assert!(help.contains(s));
+        }
     }
-
     #[test]
     fn test_replica_command_help() {
         let help = command_help_text("replica").unwrap();
-        assert!(help.contains("red replica"));
-        assert!(help.contains("--primary-addr"));
+        for s in ["red replica", "--primary-addr"] {
+            assert!(help.contains(s));
+        }
     }
-
     #[test]
     fn test_migrate_from_redis_command_help() {
         let help = command_help_text("migrate-from-redis").unwrap();
-        assert!(help.contains("red migrate-from-redis"));
-        assert!(help.contains("--dry-run"));
-        assert!(help.contains("--redis-url"));
-        assert!(help.contains("application-owned helper"));
+        for s in [
+            "red migrate-from-redis",
+            "--dry-run",
+            "--redis-url",
+            "application-owned helper",
+        ] {
+            assert!(help.contains(s));
+        }
     }
-
     #[test]
     fn test_migrate_pager_zone_command_help() {
         let help = command_help_text("migrate-pager-zone").unwrap();
-        assert!(help.contains("red migrate-pager-zone"));
-        assert!(help.contains("--path"));
-        assert!(help.contains("legacy sidecar-backed"));
+        for s in ["red migrate-pager-zone", "--path", "legacy sidecar-backed"] {
+            assert!(help.contains(s));
+        }
     }
-
     #[test]
     fn test_command_help_text_unknown() {
         assert!(command_help_text("nonexistent").is_none());
     }
-
     #[test]
     fn test_flag_builder() {
         let flag = Flag::new("output", "Output format")
             .with_short('o')
             .with_default("text")
             .with_arg("FORMAT");
-
         assert_eq!(flag.long, "output");
         assert_eq!(flag.short, Some('o'));
         assert_eq!(flag.description, "Output format");
         assert_eq!(flag.default, Some("text".to_string()));
         assert_eq!(flag.arg, Some("FORMAT".to_string()));
     }
-
     #[test]
     fn test_completion_domains() {
         let domains = completion_domains();
@@ -1117,7 +1081,6 @@ mod tests {
         assert!(names.contains(&"query"));
         assert!(names.contains(&"health"));
     }
-
     #[test]
     fn test_completion_global_flags() {
         let flags = completion_global_flags();

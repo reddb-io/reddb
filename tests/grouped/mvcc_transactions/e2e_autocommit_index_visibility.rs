@@ -5,7 +5,7 @@ use std::sync::{Arc, Barrier};
 
 #[test]
 fn indexed_reads_keep_row_visible_during_autocommit_updates() {
-    let runtime = Arc::new(RedDBRuntime::in_memory().expect("runtime"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     runtime.exec(
         "CREATE TABLE concurrent_snapshot_read (id TEXT PRIMARY KEY, revision BIGINT NOT NULL)",
     );
@@ -21,7 +21,7 @@ fn indexed_reads_keep_row_visible_during_autocommit_updates() {
             for _ in 0..120 {
                 if worker < 2 {
                     let result = runtime.exec("SELECT revision FROM concurrent_snapshot_read WHERE id = 'routing'");
-                    assert_eq!(result.result.records.len(), 1, "a committed row became invisible");
+                    assert_eq!(result.result.records.len(), 1);
                 } else {
                     runtime.exec("UPDATE concurrent_snapshot_read SET revision = revision + 1 WHERE id = 'routing'");
                 }
@@ -30,7 +30,7 @@ fn indexed_reads_keep_row_visible_during_autocommit_updates() {
         }));
     }
     for worker in workers {
-        worker.join().expect("worker");
+        worker.join().expect("");
     }
     let final_read =
         runtime.exec("SELECT revision FROM concurrent_snapshot_read WHERE id = 'routing'");

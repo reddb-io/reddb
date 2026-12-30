@@ -59,41 +59,33 @@ impl WalRecord {
     pub fn encode(&self) -> Vec<u8> {
         self.encode_with_term(WAL_DEFAULT_TERM)
     }
-
     pub fn encode_with_term(&self, term: u64) -> Vec<u8> {
         let mut buf = Vec::new();
         self.encode_with_term_into(&mut buf, term);
         buf
     }
-
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         self.encode_with_term_into(out, WAL_DEFAULT_TERM)
     }
-
     pub fn encode_with_term_into(&self, out: &mut Vec<u8>, term: u64) {
         encode_main_wal_record_frame_into(self.to_file_frame_ref(), term, out)
             .expect("main WAL record cannot be encoded");
     }
-
     pub fn encode_with_authority_into(&self, out: &mut Vec<u8>, authority: WalRecordAuthority) {
         encode_main_wal_record_frame_with_authority_into(self.to_file_frame_ref(), authority, out)
             .expect("main WAL record cannot be encoded");
     }
-
     pub fn read<R: Read>(reader: &mut R) -> io::Result<Option<WalRecord>> {
         Ok(Self::read_with_term(reader)?.map(|(_, record)| record))
     }
-
     pub fn read_with_term<R: Read>(reader: &mut R) -> io::Result<Option<(u64, WalRecord)>> {
         Self::read_with_format_version(reader, WAL_FILE_VERSION)
     }
-
     pub fn read_with_authority<R: Read>(
         reader: &mut R,
     ) -> io::Result<Option<(WalRecordAuthority, WalRecord)>> {
         Self::read_with_authority_format_version(reader, WAL_FILE_VERSION)
     }
-
     pub(crate) fn read_with_format_version<R: Read>(
         reader: &mut R,
         format_version: u8,
@@ -103,7 +95,6 @@ impl WalRecord {
                 .map(|(authority, record)| (authority.term, record)),
         )
     }
-
     pub(crate) fn read_with_authority_format_version<R: Read>(
         reader: &mut R,
         format_version: u8,
@@ -179,7 +170,6 @@ impl WalRecord {
             WalRecord::Checkpoint { lsn } => MainWalRecordFrameRef::Checkpoint { lsn: *lsn },
         }
     }
-
     #[cfg(test)]
     fn to_file_frame(&self) -> MainWalRecordFrame {
         match self {
@@ -236,7 +226,6 @@ impl WalRecord {
             WalRecord::Checkpoint { lsn } => MainWalRecordFrame::Checkpoint { lsn: *lsn },
         }
     }
-
     pub(super) fn from_file_frame(frame: MainWalRecordFrame) -> Self {
         match frame {
             MainWalRecordFrame::PageOwnership { record } => WalRecord::PageOwnership { record },
@@ -299,7 +288,6 @@ impl WalRecord {
 mod tests {
     use super::*;
     use std::io::Cursor;
-
     #[test]
     fn page_ownership_intent_round_trips_through_native_wal() {
         let record = WalRecord::PageOwnership {
@@ -310,39 +298,34 @@ mod tests {
         };
         let bytes = record.encode();
         let decoded = WalRecord::read(&mut Cursor::new(bytes))
-            .expect("decode WAL record")
-            .expect("record is present");
+            .expect("")
+            .expect("");
         assert_eq!(decoded, record);
     }
-
     #[test]
     fn test_encode_begin() {
         let record = WalRecord::Begin { tx_id: 12345 };
         let encoded = record.encode();
         assert!(!encoded.is_empty());
     }
-
     #[test]
     fn test_encode_commit() {
         let record = WalRecord::Commit { tx_id: 99999 };
         let encoded = record.encode();
         assert!(!encoded.is_empty());
     }
-
     #[test]
     fn test_encode_rollback() {
         let record = WalRecord::Rollback { tx_id: 54321 };
         let encoded = record.encode();
         assert!(!encoded.is_empty());
     }
-
     #[test]
     fn test_encode_checkpoint() {
         let record = WalRecord::Checkpoint { lsn: 1000000 };
         let encoded = record.encode();
         assert!(!encoded.is_empty());
     }
-
     #[test]
     fn test_encode_page_write_small() {
         let data = vec![1, 2, 3, 4, 5];
@@ -354,7 +337,6 @@ mod tests {
         let encoded = record.encode();
         assert!(!encoded.is_empty());
     }
-
     #[test]
     fn test_encode_page_write_empty_data() {
         let record = WalRecord::PageWrite {
@@ -365,7 +347,6 @@ mod tests {
         let encoded = record.encode();
         assert!(!encoded.is_empty());
     }
-
     #[test]
     fn test_encode_tx_commit_batch() {
         let record = WalRecord::TxCommitBatch {
@@ -375,29 +356,23 @@ mod tests {
         let encoded = record.encode();
         assert!(!encoded.is_empty());
     }
-
     #[test]
     fn test_read_begin_roundtrip() {
         let original = WalRecord::Begin { tx_id: 42 };
         let encoded = original.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn test_read_begin_roundtrip_preserves_term() {
         let original = WalRecord::Begin { tx_id: 42 };
         let encoded = original.encode_with_term(9);
-
         let mut cursor = Cursor::new(encoded);
         let (term, decoded) = WalRecord::read_with_term(&mut cursor).unwrap().unwrap();
-
         assert_eq!(term, 9);
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn test_read_begin_roundtrip_preserves_authority_epoch() {
         let original = WalRecord::Begin { tx_id: 42 };
@@ -407,46 +382,37 @@ mod tests {
         };
         let mut encoded = Vec::new();
         original.encode_with_authority_into(&mut encoded, authority);
-
         let mut cursor = Cursor::new(encoded);
         let (decoded_authority, decoded) = WalRecord::read_with_authority(&mut cursor)
             .unwrap()
             .unwrap();
-
         assert_eq!(decoded_authority, authority);
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn test_read_commit_roundtrip() {
         let original = WalRecord::Commit { tx_id: 999 };
         let encoded = original.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn test_read_rollback_roundtrip() {
         let original = WalRecord::Rollback { tx_id: 777 };
         let encoded = original.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn test_read_checkpoint_roundtrip() {
         let original = WalRecord::Checkpoint { lsn: 123456789 };
         let encoded = original.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn test_read_page_write_roundtrip() {
         let original = WalRecord::PageWrite {
@@ -455,12 +421,10 @@ mod tests {
             data: vec![10, 20, 30, 40, 50, 60, 70, 80],
         };
         let encoded = original.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn test_read_tx_commit_batch_roundtrip() {
         let original = WalRecord::TxCommitBatch {
@@ -468,12 +432,10 @@ mod tests {
             actions: vec![b"old-version".to_vec(), b"new-version".to_vec()],
         };
         let encoded = original.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn test_vector_insert_roundtrip() {
         let original = WalRecord::VectorInsert {
@@ -482,12 +444,10 @@ mod tests {
             vector: vec![1.0, -0.5, 0.25],
         };
         let encoded = original.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn test_read_page_write_large_data() {
         let data: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
@@ -497,12 +457,10 @@ mod tests {
             data,
         };
         let encoded = original.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn page_write_compressed_roundtrip() {
         let data = vec![0xABu8; 1024];
@@ -512,7 +470,6 @@ mod tests {
             data: data.clone(),
         };
         let encoded = record.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(
@@ -524,7 +481,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn full_page_image_roundtrip() {
         let data: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
@@ -535,12 +491,10 @@ mod tests {
             data: data.clone(),
         };
         let encoded = original.encode();
-
         let mut cursor = Cursor::new(encoded);
         let decoded = WalRecord::read(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn full_page_image_checksum_mismatch_detected() {
         let original = WalRecord::FullPageImage {
@@ -555,14 +509,12 @@ mod tests {
         let mut cursor = Cursor::new(encoded);
         assert!(WalRecord::read(&mut cursor).is_err());
     }
-
     #[test]
     fn test_read_eof() {
         let mut cursor = Cursor::new(Vec::<u8>::new());
         let result = WalRecord::read(&mut cursor).unwrap();
         assert!(result.is_none());
     }
-
     #[test]
     fn test_read_invalid_record_type() {
         let buf = vec![99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -570,19 +522,16 @@ mod tests {
         let result = WalRecord::read(&mut cursor);
         assert!(result.is_err());
     }
-
     #[test]
     fn test_read_checksum_mismatch() {
         let record = WalRecord::Begin { tx_id: 42 };
         let mut encoded = record.encode();
         let len = encoded.len();
         encoded[len - 1] ^= 0xFF;
-
         let mut cursor = Cursor::new(encoded);
         let result = WalRecord::read(&mut cursor);
         assert!(result.is_err());
     }
-
     #[test]
     fn test_read_data_corruption() {
         let record = WalRecord::PageWrite {
@@ -592,12 +541,10 @@ mod tests {
         };
         let mut encoded = record.encode();
         encoded[15] ^= 0xFF;
-
         let mut cursor = Cursor::new(encoded);
         let result = WalRecord::read(&mut cursor);
         assert!(result.is_err());
     }
-
     #[test]
     fn test_multiple_records_sequential() {
         let records = vec![
@@ -626,7 +573,6 @@ mod tests {
         }
         assert!(WalRecord::read(&mut cursor).unwrap().is_none());
     }
-
     #[test]
     fn test_encode_into_matches_encode_for_all_variants() {
         let records = vec![
@@ -660,15 +606,13 @@ mod tests {
                 vector: vec![1.0, -0.5, 0.25],
             },
         ];
-
         for record in &records {
             let baseline = record.encode();
             let mut scratch = Vec::new();
             record.encode_into(&mut scratch);
-            assert_eq!(scratch, baseline, "encode_into mismatch for {record:?}");
+            assert_eq!(scratch, baseline);
         }
     }
-
     #[test]
     fn test_encode_into_reuses_scratch_across_records() {
         let records = vec![
@@ -680,7 +624,6 @@ mod tests {
             },
             WalRecord::Commit { tx_id: 1 },
         ];
-
         let mut expected = Vec::new();
         for r in &records {
             expected.extend_from_slice(&r.encode());
@@ -689,7 +632,6 @@ mod tests {
         for r in &records {
             r.encode_into(&mut scratch);
         }
-
         assert_eq!(scratch, expected);
         let mut cursor = Cursor::new(scratch);
         for expected in &records {
@@ -698,7 +640,6 @@ mod tests {
         }
         assert!(WalRecord::read(&mut cursor).unwrap().is_none());
     }
-
     fn every_record_variant() -> Vec<WalRecord> {
         vec![
             WalRecord::Begin { tx_id: 12345 },
@@ -754,20 +695,15 @@ mod tests {
             },
         ]
     }
-
     #[test]
     fn borrowed_encode_is_byte_identical_to_the_owning_frame_path() {
         for record in every_record_variant() {
             let mut owned_bytes = Vec::new();
             encode_main_wal_record_frame_into(&record.to_file_frame(), 17, &mut owned_bytes)
-                .expect("owning encode");
+                .expect("");
             let mut borrowed_bytes = Vec::new();
             record.encode_with_term_into(&mut borrowed_bytes, 17);
-
-            assert_eq!(
-                borrowed_bytes, owned_bytes,
-                "borrowed encode diverged from the owning baseline for {record:?}"
-            );
+            assert_eq!(borrowed_bytes, owned_bytes);
             let authority = WalRecordAuthority {
                 term: 17,
                 ownership_epoch: Some(5),
@@ -778,27 +714,20 @@ mod tests {
                 authority,
                 &mut owned_auth,
             )
-            .expect("owning authority encode");
-
+            .expect("");
             let mut borrowed_auth = Vec::new();
             record.encode_with_authority_into(&mut borrowed_auth, authority);
-
-            assert_eq!(
-                borrowed_auth, owned_auth,
-                "borrowed authority encode diverged from the owning baseline for {record:?}"
-            );
+            assert_eq!(borrowed_auth, owned_auth);
             let mut cursor = Cursor::new(borrowed_bytes);
             let (term, decoded) = WalRecord::read_with_term(&mut cursor).unwrap().unwrap();
             assert_eq!(term, 17);
             assert_eq!(decoded, record);
         }
     }
-
     #[test]
     fn test_encode_with_term_into_matches_and_preserves_prefix() {
         let prefix = b"PREFIX-BYTES".to_vec();
         let record = WalRecord::Begin { tx_id: 42 };
-
         let mut scratch = prefix.clone();
         record.encode_with_term_into(&mut scratch, 9);
         assert_eq!(&scratch[..prefix.len()], &prefix[..]);

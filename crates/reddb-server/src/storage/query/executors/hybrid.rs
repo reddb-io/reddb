@@ -27,15 +27,12 @@ impl HybridExecutor {
     ) -> Self {
         let unified = UnifiedExecutor::new(Arc::clone(&graph), Arc::clone(&index));
         let vector = VectorExecutor::new(vector_store);
-
         Self { unified, vector }
     }
-
     pub fn with_unified_index(mut self, index: Arc<UnifiedIndex>) -> Self {
         self.vector = self.vector.with_unified_index(index);
         self
     }
-
     pub fn execute(&self, query: &HybridQuery) -> Result<UnifiedResult, ExecutionError> {
         let start = std::time::Instant::now();
         let mut result = match &query.fusion {
@@ -53,17 +50,14 @@ impl HybridExecutor {
             result.records.truncate(limit);
         }
         result.stats.exec_time_us = start.elapsed().as_micros() as u64;
-
         Ok(result)
     }
-
     fn execute_rerank(
         &self,
         query: &HybridQuery,
         weight: f32,
     ) -> Result<UnifiedResult, ExecutionError> {
         let structured_result = self.unified.execute(&query.structured)?;
-
         if structured_result.is_empty() {
             return Ok(structured_result);
         }
@@ -94,21 +88,17 @@ impl HybridExecutor {
         );
         let mut result = UnifiedResult::with_columns(structured_result.columns);
         result.stats = structured_result.stats;
-
         for (_key, mut record, score) in scored {
             record.set_arc(Arc::from("_hybrid_score"), Value::Float(score as f64));
             result.push(record);
         }
-
         Ok(result)
     }
-
     fn execute_filter_then_search(
         &self,
         query: &HybridQuery,
     ) -> Result<UnifiedResult, ExecutionError> {
         let structured_result = self.unified.execute(&query.structured)?;
-
         if structured_result.is_empty() {
             return Ok(structured_result);
         }
@@ -124,7 +114,6 @@ impl HybridExecutor {
             .collect();
         let vector_result = self.vector.execute(&query.vector)?;
         let mut result = UnifiedResult::with_columns(vector_result.columns.clone());
-
         for record in vector_result.records {
             let matches = record.vector_results.iter().any(|vsr| {
                 candidate_ids.contains(&vsr.id)
@@ -134,22 +123,18 @@ impl HybridExecutor {
                         .map(|(_, row_id)| candidate_ids.contains(row_id))
                         .unwrap_or(false)
             });
-
             if matches {
                 result.push(record);
             }
         }
-
         result.stats = QueryStats::merge(&structured_result.stats, &vector_result.stats);
         Ok(result)
     }
-
     fn execute_search_then_filter(
         &self,
         query: &HybridQuery,
     ) -> Result<UnifiedResult, ExecutionError> {
         let vector_result = self.vector.execute(&query.vector)?;
-
         if vector_result.is_empty() {
             return Ok(vector_result);
         }
@@ -165,7 +150,6 @@ impl HybridExecutor {
             })
             .collect();
         let mut result = UnifiedResult::with_columns(vector_result.columns.clone());
-
         for record in vector_result.records {
             let matches = record.vector_results.iter().any(|vsr| {
                 structured_ids.contains(&vsr.id)
@@ -175,16 +159,13 @@ impl HybridExecutor {
                         .map(|(_, row_id)| structured_ids.contains(row_id))
                         .unwrap_or(false)
             });
-
             if matches {
                 result.push(record);
             }
         }
-
         result.stats = QueryStats::merge(&vector_result.stats, &structured_result.stats);
         Ok(result)
     }
-
     fn execute_structured_and_vector_parallel(
         &self,
         query: &HybridQuery,
@@ -201,7 +182,6 @@ impl HybridExecutor {
             Ok((structured, vector))
         })
     }
-
     fn execute_rrf(&self, query: &HybridQuery, k: u32) -> Result<UnifiedResult, ExecutionError> {
         let (structured_result, vector_result) =
             self.execute_structured_and_vector_parallel(query)?;
@@ -210,7 +190,6 @@ impl HybridExecutor {
             let key = self.record_to_key(record);
             structured_ranks.insert(key, (rank + 1) as u32);
         }
-
         let mut vector_ranks: HashMap<String, u32> = HashMap::new();
         for (rank, record) in vector_result.records.iter().enumerate() {
             let key = self.record_to_key(record);
@@ -221,7 +200,6 @@ impl HybridExecutor {
             .chain(vector_ranks.keys())
             .cloned()
             .collect();
-
         let k_f64 = k as f64;
         let mut rrf_scores: Vec<(String, f64)> = all_keys
             .into_iter()
@@ -262,20 +240,16 @@ impl HybridExecutor {
                 columns.push(col.clone());
             }
         }
-
         let mut result = UnifiedResult::with_columns(columns);
         result.stats = QueryStats::merge(&structured_result.stats, &vector_result.stats);
-
         for (key, score) in rrf_scores {
             if let Some(mut record) = record_map.remove(&key) {
                 record.set_arc(Arc::from("_rrf_score"), Value::Float(score));
                 result.push(record);
             }
         }
-
         Ok(result)
     }
-
     fn execute_intersection(&self, query: &HybridQuery) -> Result<UnifiedResult, ExecutionError> {
         let (structured_result, vector_result) =
             self.execute_structured_and_vector_parallel(query)?;
@@ -285,18 +259,15 @@ impl HybridExecutor {
             .map(|r| self.record_to_key(r))
             .collect();
         let mut result = UnifiedResult::with_columns(vector_result.columns.clone());
-
         for record in vector_result.records {
             let key = self.record_to_key(&record);
             if structured_keys.contains(&key) {
                 result.push(record);
             }
         }
-
         result.stats = QueryStats::merge(&structured_result.stats, &vector_result.stats);
         Ok(result)
     }
-
     fn execute_union(
         &self,
         query: &HybridQuery,
@@ -314,7 +285,6 @@ impl HybridExecutor {
         for (rank, record) in vector_result.records.into_iter().enumerate() {
             let key = self.record_to_key(&record);
             let vector_score = vector_weight * (1.0 / (rank as f32 + 1.0));
-
             if let Some((existing, score)) = scored_records.get_mut(&key) {
                 *score += vector_score;
                 existing.vector_results.extend(record.vector_results);
@@ -338,18 +308,14 @@ impl HybridExecutor {
                 columns.push(col.clone());
             }
         }
-
         let mut result = UnifiedResult::with_columns(columns);
         result.stats = QueryStats::merge(&structured_result.stats, &vector_result.stats);
-
         for (_key, mut record, score) in sorted {
             record.set_arc(Arc::from("_union_score"), Value::Float(score as f64));
             result.push(record);
         }
-
         Ok(result)
     }
-
     fn record_to_key(&self, record: &UnifiedRecord) -> String {
         if let Some(Value::Integer(id)) = record.get("id") {
             return format!("row:{}", id);
@@ -363,7 +329,6 @@ impl HybridExecutor {
         let fields: Vec<_> = record.iter_fields().collect();
         format!("hash:{:?}", fields)
     }
-
     fn get_vector_score_for_record(
         &self,
         record: &UnifiedRecord,
@@ -376,7 +341,6 @@ impl HybridExecutor {
                 }
             }
         }
-
         0.0
     }
 }
@@ -395,7 +359,6 @@ impl InMemoryHybridExecutor {
             vector: InMemoryVectorExecutor::new(),
         }
     }
-
     pub fn add_record(&mut self, id: u64, values: HashMap<String, Value>) {
         let mut record = UnifiedRecord::new();
         for (k, v) in values {
@@ -404,7 +367,6 @@ impl InMemoryHybridExecutor {
         record.set_arc(Arc::from("id"), Value::Integer(id as i64));
         self.records.insert(id, record);
     }
-
     pub fn add_vector(
         &mut self,
         collection: &str,
@@ -423,7 +385,6 @@ impl InMemoryHybridExecutor {
         let meta = if meta.is_empty() { None } else { Some(meta) };
         self.vector.add_vector(collection, id, vector, meta);
     }
-
     pub fn execute_with_fusion(
         &self,
         structured_ids: &[u64],
@@ -444,7 +405,6 @@ impl InMemoryHybridExecutor {
             _ => Ok(vector_result),
         }
     }
-
     fn fuse_rerank(
         &self,
         structured: Vec<UnifiedRecord>,
@@ -452,7 +412,6 @@ impl InMemoryHybridExecutor {
         weight: f32,
     ) -> Result<UnifiedResult, ExecutionError> {
         let mut scored: Vec<(String, UnifiedRecord, f32)> = Vec::new();
-
         for (rank, record) in structured.into_iter().enumerate() {
             let struct_score = 1.0 / (rank as f32 + 1.0);
             let vector_score = self.get_vector_score(&record, &vector_result);
@@ -460,23 +419,19 @@ impl InMemoryHybridExecutor {
             let key = self.record_to_key_in_memory(&record);
             scored.push((key, record, combined));
         }
-
         scored.sort_by(
             |a, b| match b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal) {
                 std::cmp::Ordering::Equal => a.0.cmp(&b.0),
                 ordering => ordering,
             },
         );
-
         let mut result = UnifiedResult::with_columns(vec!["id".to_string()]);
         for (_key, mut record, score) in scored {
             record.set_arc(Arc::from("_hybrid_score"), Value::Float(score as f64));
             result.push(record);
         }
-
         Ok(result)
     }
-
     fn fuse_intersection(
         &self,
         structured: Vec<UnifiedRecord>,
@@ -490,7 +445,6 @@ impl InMemoryHybridExecutor {
             })
             .collect();
         let mut result = UnifiedResult::with_columns(vector_result.columns.clone());
-
         for record in vector_result.records {
             if let Some(vsr) = record.vector_results.first() {
                 if struct_ids.contains(&(vsr.id as i64)) {
@@ -498,10 +452,8 @@ impl InMemoryHybridExecutor {
                 }
             }
         }
-
         Ok(result)
     }
-
     fn fuse_rrf(
         &self,
         structured: Vec<UnifiedRecord>,
@@ -518,39 +470,32 @@ impl InMemoryHybridExecutor {
             })
             .collect();
         let mut scored: Vec<(String, UnifiedRecord, f64)> = Vec::new();
-
         for (rank, record) in vector_result.records.into_iter().enumerate() {
             let vector_contrib = 1.0 / (k_f64 + (rank + 1) as f64);
-
             let struct_contrib = record
                 .vector_results
                 .first()
                 .and_then(|vsr| struct_ranks.get(&(vsr.id as i64)))
                 .map(|r| 1.0 / (k_f64 + *r as f64))
                 .unwrap_or(0.0);
-
             let rrf_score = struct_contrib + vector_contrib;
             let key = self.record_to_key_in_memory(&record);
             scored.push((key, record, rrf_score));
         }
-
         scored.sort_by(
             |a, b| match b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal) {
                 std::cmp::Ordering::Equal => a.0.cmp(&b.0),
                 ordering => ordering,
             },
         );
-
         let mut result =
             UnifiedResult::with_columns(vec!["id".to_string(), "distance".to_string()]);
         for (_key, mut record, score) in scored {
             record.set_arc(Arc::from("_rrf_score"), Value::Float(score));
             result.push(record);
         }
-
         Ok(result)
     }
-
     fn get_vector_score(&self, record: &UnifiedRecord, vector_result: &UnifiedResult) -> f32 {
         if let Some(Value::Integer(id)) = record.get("id") {
             for vr in &vector_result.records {
@@ -563,7 +508,6 @@ impl InMemoryHybridExecutor {
         }
         0.0
     }
-
     fn record_to_key_in_memory(&self, record: &UnifiedRecord) -> String {
         if let Some(Value::Integer(id)) = record.get("id") {
             return format!("row:{}", id);
@@ -587,25 +531,21 @@ mod tests {
     use super::*;
     use crate::storage::engine::distance::DistanceMetric;
     use reddb_rql::ast::VectorSource;
-
     #[test]
     fn test_in_memory_hybrid_rerank() {
         let mut executor = InMemoryHybridExecutor::new();
         let mut vals1 = HashMap::new();
         vals1.insert("name".to_string(), Value::text("host1".to_string()));
         executor.add_record(1, vals1);
-
         let mut vals2 = HashMap::new();
         vals2.insert("name".to_string(), Value::text("host2".to_string()));
         executor.add_record(2, vals2);
-
         let mut vals3 = HashMap::new();
         vals3.insert("name".to_string(), Value::text("host3".to_string()));
         executor.add_record(3, vals3);
         executor.add_vector("hosts", 1, vec![0.1, 0.0], Some(1));
         executor.add_vector("hosts", 2, vec![0.5, 0.5], Some(2));
         executor.add_vector("hosts", 3, vec![0.99, 0.0], Some(3));
-
         let query = VectorQuery {
             collection: "hosts".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
@@ -616,17 +556,14 @@ mod tests {
         let result = executor
             .execute_with_fusion(&[1, 2, 3], &query, &FusionStrategy::Rerank { weight: 0.0 })
             .unwrap();
-
         assert_eq!(result.len(), 3);
         assert_eq!(result.records[0].get("id"), Some(&Value::Integer(1)));
         let result = executor
             .execute_with_fusion(&[1, 2, 3], &query, &FusionStrategy::Rerank { weight: 1.0 })
             .unwrap();
-
         assert_eq!(result.len(), 3);
         assert_eq!(result.records[0].get("id"), Some(&Value::Integer(3)));
     }
-
     #[test]
     fn test_in_memory_hybrid_intersection() {
         let mut executor = InMemoryHybridExecutor::new();
@@ -638,7 +575,6 @@ mod tests {
         executor.add_vector("hosts", 2, vec![0.1, 0.0], Some(2));
         executor.add_vector("hosts", 3, vec![0.5, 0.5], Some(3));
         executor.add_vector("hosts", 4, vec![0.9, 0.0], Some(4));
-
         let query = VectorQuery {
             collection: "hosts".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
@@ -649,9 +585,7 @@ mod tests {
         let result = executor
             .execute_with_fusion(&[1, 2, 3], &query, &FusionStrategy::Intersection)
             .unwrap();
-
         assert_eq!(result.len(), 2);
-
         let ids: HashSet<i64> = result
             .records
             .iter()
@@ -660,22 +594,18 @@ mod tests {
                 _ => None,
             })
             .collect();
-
         assert!(ids.contains(&2));
         assert!(ids.contains(&3));
     }
-
     #[test]
     fn test_in_memory_hybrid_rrf() {
         let mut executor = InMemoryHybridExecutor::new();
-
         for i in 1..=4 {
             let mut vals = HashMap::new();
             vals.insert("name".to_string(), Value::text(format!("host{}", i)));
             executor.add_record(i, vals);
             executor.add_vector("hosts", i, vec![i as f32 * 0.25, 0.0], Some(i));
         }
-
         let query = VectorQuery {
             collection: "hosts".to_string(),
             query_vector: VectorSource::Literal(vec![1.0, 0.0]),
@@ -686,7 +616,6 @@ mod tests {
         let result = executor
             .execute_with_fusion(&[1, 2, 3, 4], &query, &FusionStrategy::RRF { k: 60 })
             .unwrap();
-
         assert_eq!(result.len(), 4);
         for record in &result.records {
             assert!(record.contains_column("_rrf_score"));

@@ -9,16 +9,11 @@ use support::{checkpoint_and_reopen, PersistentDbPath};
 fn create_metrics_persists_minimal_contract_and_introspection() {
     let path = PersistentDbPath::new("metrics_collection_contract");
     let rt = path.open_runtime();
-
     exec(
         &rt,
         "CREATE METRICS app_metrics RETENTION 30 d TENANT BY (tenant_id)",
     );
-
-    let contract = rt
-        .db()
-        .collection_contract("app_metrics")
-        .expect("metrics contract should exist");
+    let contract = rt.db().collection_contract("app_metrics").expect("");
     assert_eq!(contract.declared_model, CollectionModel::METRICS);
     assert_eq!(contract.schema_mode, SchemaMode::SemiStructured);
     assert_eq!(contract.default_ttl_ms, Some(30 * 86_400_000));
@@ -29,7 +24,6 @@ fn create_metrics_persists_minimal_contract_and_introspection() {
     );
     assert_eq!(contract.metrics_namespace.as_deref(), Some("default"));
     assert!(contract.append_only);
-
     let listed = exec(
         &rt,
         "SELECT name, model, profile FROM red.collections WHERE name = 'app_metrics'",
@@ -37,12 +31,8 @@ fn create_metrics_persists_minimal_contract_and_introspection() {
     assert_eq!(listed.result.records.len(), 1);
     assert_eq!(text(&listed.result.records[0], "model"), "time_series");
     assert_eq!(text(&listed.result.records[0], "profile"), "metrics");
-
     let reopened = checkpoint_and_reopen(&path, rt);
-    let reopened_contract = reopened
-        .db()
-        .collection_contract("app_metrics")
-        .expect("metrics contract should survive reopen");
+    let reopened_contract = reopened.db().collection_contract("app_metrics").expect("");
     assert_eq!(reopened_contract.declared_model, CollectionModel::METRICS);
     assert_eq!(
         reopened_contract.metrics_raw_retention_ms,
@@ -62,17 +52,13 @@ fn create_metrics_persists_minimal_contract_and_introspection() {
 fn create_metrics_duplicate_drop_and_truncate_use_typed_contract() {
     let rt = runtime();
     exec(&rt, "CREATE METRICS app_metrics RETENTION 7 d");
-
     let duplicate = rt.execute_query("CREATE METRICS app_metrics");
-    assert!(duplicate.is_err(), "duplicate create should fail");
-
+    assert!(duplicate.is_err());
     exec(&rt, "CREATE METRICS IF NOT EXISTS app_metrics");
     exec(&rt, "TRUNCATE METRICS app_metrics");
-
     exec(&rt, "CREATE TABLE ordinary (id INT)");
     let wrong_drop = rt.execute_query("DROP METRICS ordinary");
-    assert!(wrong_drop.is_err(), "DROP METRICS must not drop a table");
-
+    assert!(wrong_drop.is_err());
     exec(&rt, "DROP METRICS app_metrics");
     assert!(rt.db().collection_contract("app_metrics").is_none());
 }

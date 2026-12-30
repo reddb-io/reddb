@@ -23,7 +23,6 @@ impl UiAuthMode {
             (false, false) => UiAuthMode::Open,
         }
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
             UiAuthMode::Injected => "injected",
@@ -87,11 +86,9 @@ impl OneTimeSecret {
             inner: Mutex::new(Some(secret)),
         }
     }
-
     pub fn take(&self) -> Option<String> {
         self.inner.lock().expect("one-time secret lock").take()
     }
-
     pub fn is_consumed(&self) -> bool {
         self.inner.lock().expect("one-time secret lock").is_none()
     }
@@ -115,15 +112,12 @@ impl HandoffServer {
     pub fn handoff_url(&self) -> String {
         format!("http://{}/handoff/{}", self.local_addr, self.nonce)
     }
-
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
-
     pub fn is_consumed(&self) -> bool {
         self.secret.is_consumed()
     }
-
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -135,19 +129,15 @@ impl HandoffServer {
 pub async fn spawn_handoff_server(token: String) -> std::io::Result<HandoffServer> {
     let nonce = new_handoff_nonce();
     let secret = Arc::new(OneTimeSecret::new(token));
-
     let state = HandoffState {
         nonce: Arc::new(nonce.clone()),
         secret: Arc::clone(&secret),
     };
-
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let local_addr = listener.local_addr()?;
-
     let router = axum::Router::new()
         .route("/handoff/{nonce}", get(serve_handoff))
         .with_state(state);
-
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let join = tokio::spawn(async move {
         let _ = axum::serve(listener, router)
@@ -156,7 +146,6 @@ pub async fn spawn_handoff_server(token: String) -> std::io::Result<HandoffServe
             })
             .await;
     });
-
     Ok(HandoffServer {
         local_addr,
         nonce,
@@ -191,26 +180,22 @@ fn not_found() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn resolve_supplied_token_is_always_injected() {
         assert_eq!(UiAuthMode::resolve(true, true), UiAuthMode::Injected);
         assert_eq!(UiAuthMode::resolve(true, false), UiAuthMode::Injected);
     }
-
     #[test]
     fn resolve_no_token_follows_db_auth_config() {
         assert_eq!(UiAuthMode::resolve(false, true), UiAuthMode::Prompt);
         assert_eq!(UiAuthMode::resolve(false, false), UiAuthMode::Open);
     }
-
     #[test]
     fn auth_mode_strings_are_stable() {
         assert_eq!(UiAuthMode::Injected.as_str(), "injected");
         assert_eq!(UiAuthMode::Prompt.as_str(), "prompt");
         assert_eq!(UiAuthMode::Open.as_str(), "open");
     }
-
     #[test]
     fn config_snippet_never_carries_a_token() {
         for mode in [UiAuthMode::Injected, UiAuthMode::Prompt, UiAuthMode::Open] {
@@ -220,34 +205,27 @@ mod tests {
             assert!(!snippet.to_ascii_lowercase().contains("bearer"));
         }
     }
-
     #[test]
     fn inject_auth_mode_inserts_before_head_close() {
         let html = b"<html><head></head><body></body></html>".to_vec();
         let out = inject_auth_mode_config(html, UiAuthMode::Injected);
         let s = String::from_utf8(out).unwrap();
-        assert!(
-            s.contains("<script>window.REDDB_AUTH_MODE=\"injected\";</script></head>"),
-            "snippet must appear before </head>: {s}"
-        );
+        assert!(s.contains("<script>window.REDDB_AUTH_MODE=\"injected\";</script></head>"));
     }
-
     #[test]
     fn inject_auth_mode_noop_without_head_close() {
         let html = b"<html><body>no head</body></html>".to_vec();
         let orig = html.clone();
         assert_eq!(inject_auth_mode_config(html, UiAuthMode::Prompt), orig);
     }
-
     #[test]
     fn handoff_nonce_is_32_hex_chars_and_varies() {
         let a = new_handoff_nonce();
         let b = new_handoff_nonce();
-        assert_eq!(a.len(), 32, "nonce is 16 bytes hex-encoded");
+        assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(a, b, "nonces must be unique per draw");
+        assert_ne!(a, b);
     }
-
     #[test]
     fn one_time_secret_yields_once_then_empty() {
         let secret = OneTimeSecret::new("rk_supersecret".to_string());

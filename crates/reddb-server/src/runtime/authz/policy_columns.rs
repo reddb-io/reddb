@@ -1,4 +1,7 @@
 use super::super::*;
+use crate::auth::policies::{EvalContext, ResourceRef};
+use crate::storage::{EntityData, EntityKind, UnifiedEntity};
+use reddb_rql::ast::{GraphQuery, ReturningItem, UpdateQuery};
 use reddb_types::encoding::hex;
 
 pub(crate) fn grant_to_iam_policy(
@@ -11,14 +14,11 @@ pub(crate) fn grant_to_iam_policy(
         compile_action, ActionPattern, Effect, Policy, ResourcePattern, Statement,
     };
     use crate::auth::privileges::{Action, GrantPrincipal, Resource};
-
     if matches!(principal, GrantPrincipal::Group(_)) {
         return None;
     }
-
     let now = crate::auth::now_ms();
     let id = grant_policy_id(now);
-
     let resource_str = match resource {
         Resource::Database => "table:*".to_string(),
         Resource::Schema(s) => format!("table:{s}.*"),
@@ -55,7 +55,6 @@ pub(crate) fn grant_to_iam_policy(
     } else {
         vec![ResourcePattern::Wildcard]
     };
-
     let policy = Policy {
         id,
         version: 1,
@@ -87,10 +86,7 @@ mod grant_identity_tests {
     fn grant_policy_ids_remain_distinct_with_frozen_clock() {
         let mut ids = std::collections::HashSet::new();
         for _ in 0..128 {
-            assert!(
-                ids.insert(super::grant_policy_id(1_000)),
-                "independent GRANT policies must not overwrite each other within one millisecond"
-            );
+            assert!(ids.insert(super::grant_policy_id(1_000)));
         }
     }
 }
@@ -120,7 +116,7 @@ pub(crate) fn legacy_action_to_iam(action: crate::auth::privileges::Action) -> &
     }
 }
 
-pub(crate) fn update_set_target_columns(query: &reddb_rql::ast::UpdateQuery) -> Vec<String> {
+pub(crate) fn update_set_target_columns(query: &UpdateQuery) -> Vec<String> {
     let mut columns = Vec::new();
     for (column, _) in &query.assignment_exprs {
         if !columns.iter().any(|seen| seen == column) {
@@ -130,15 +126,13 @@ pub(crate) fn update_set_target_columns(query: &reddb_rql::ast::UpdateQuery) -> 
     columns
 }
 
-pub(crate) fn update_of_upsert(
-    insert: &reddb_rql::ast::InsertQuery,
-) -> Option<reddb_rql::ast::UpdateQuery> {
+pub(crate) fn update_of_upsert(insert: &reddb_rql::ast::InsertQuery) -> Option<UpdateQuery> {
     let reddb_rql::ast::OnConflictAction::DoUpdate { assignments, .. } =
         &insert.on_conflict.as_ref()?.action
     else {
         return None;
     };
-    Some(reddb_rql::ast::UpdateQuery {
+    Some(UpdateQuery {
         table: insert.table.clone(),
         assignment_exprs: assignments.clone(),
         compound_assignment_ops: vec![None; assignments.len()],
@@ -175,18 +169,16 @@ pub(crate) fn column_access_request_for_table_select(
 
 pub(crate) fn update_returning_columns_for_policy(
     runtime: &RedDBRuntime,
-    query: &reddb_rql::ast::UpdateQuery,
+    query: &UpdateQuery,
 ) -> Option<Vec<String>> {
     let items = query.returning.as_ref()?;
     let mut columns = Vec::new();
-    let project_all = items
-        .iter()
-        .any(|item| matches!(item, reddb_rql::ast::ReturningItem::All));
+    let project_all = items.iter().any(|item| matches!(item, ReturningItem::All));
     if project_all {
         collect_returning_star_columns(runtime, query, &mut columns);
     } else {
         for item in items {
-            let reddb_rql::ast::ReturningItem::Column(column) = item else {
+            let ReturningItem::Column(column) = item else {
                 continue;
             };
             push_returning_policy_column(&mut columns, column);
@@ -197,7 +189,7 @@ pub(crate) fn update_returning_columns_for_policy(
 
 pub(crate) fn collect_returning_star_columns(
     runtime: &RedDBRuntime,
-    query: &reddb_rql::ast::UpdateQuery,
+    query: &UpdateQuery,
     columns: &mut Vec<String>,
 ) {
     let store = runtime.db().store();
@@ -214,19 +206,19 @@ pub(crate) fn collect_returning_star_columns(
             continue;
         }
         match &entity.data {
-            crate::storage::EntityData::Row(row) => {
+            EntityData::Row(row) => {
                 for (column, _) in row.iter_fields() {
                     push_returning_policy_column(columns, column);
                 }
             }
-            crate::storage::EntityData::Node(node) => {
+            EntityData::Node(node) => {
                 push_returning_policy_column(columns, "label");
                 push_returning_policy_column(columns, "node_type");
                 for column in node.properties.keys() {
                     push_returning_policy_column(columns, column);
                 }
             }
-            crate::storage::EntityData::Edge(edge) => {
+            EntityData::Edge(edge) => {
                 push_returning_policy_column(columns, "label");
                 push_returning_policy_column(columns, "from_rid");
                 push_returning_policy_column(columns, "to_rid");
@@ -257,7 +249,7 @@ pub(crate) fn returning_public_envelope_column(column: &str) -> bool {
 }
 
 pub(crate) fn returning_entity_matches_update_target(
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     target: reddb_rql::ast::UpdateTarget,
 ) -> bool {
     use reddb_rql::ast::UpdateTarget;
@@ -274,17 +266,11 @@ pub(crate) fn returning_entity_matches_update_target(
         UpdateTarget::Kv => matches!(returning_row_item_kind(entity), Some(ReturningRowKind::Kv)),
         UpdateTarget::Nodes => matches!(
             (&entity.kind, &entity.data),
-            (
-                crate::storage::EntityKind::GraphNode(_),
-                crate::storage::EntityData::Node(_)
-            )
+            (EntityKind::GraphNode(_), EntityData::Node(_))
         ),
         UpdateTarget::Edges => matches!(
             (&entity.kind, &entity.data),
-            (
-                crate::storage::EntityKind::GraphEdge(_),
-                crate::storage::EntityData::Edge(_)
-            )
+            (EntityKind::GraphEdge(_), EntityData::Edge(_))
         ),
     }
 }
@@ -296,9 +282,7 @@ pub(crate) enum ReturningRowKind {
     Kv,
 }
 
-pub(crate) fn returning_row_item_kind(
-    entity: &crate::storage::UnifiedEntity,
-) -> Option<ReturningRowKind> {
+pub(crate) fn returning_row_item_kind(entity: &UnifiedEntity) -> Option<ReturningRowKind> {
     let row = entity.data.as_row()?;
     let is_kv = row.iter_fields().all(|(column, _)| {
         column.eq_ignore_ascii_case("key") || column.eq_ignore_ascii_case("value")
@@ -339,7 +323,6 @@ pub(crate) fn collect_clause_columns(
     use reddb_rql::sql_lowering::{
         effective_table_filter, effective_table_group_by_exprs, effective_table_having_filter,
     };
-
     let table_name = table.table.as_str();
     let table_alias = table.alias.as_deref();
     if let Some(filter) = effective_table_filter(table) {
@@ -389,9 +372,8 @@ pub(crate) fn collect_join_clause_columns(
 
 pub(crate) fn write_read_columns(
     expr: &QueryExpr,
-) -> Option<(&str, BTreeSet<String>, &[reddb_rql::ast::ReturningItem])> {
+) -> Option<(&str, BTreeSet<String>, &[ReturningItem])> {
     use reddb_rql::ast::{OnConflictAction, OnConflictClause};
-
     let mut columns = BTreeSet::new();
     let (table, filter, predicate, assignments, returning) = match expr {
         QueryExpr::Update(update) if update.source.is_none() => {
@@ -632,9 +614,8 @@ pub(crate) fn policy_column_name_from_field_ref(
 pub(crate) fn legacy_resource_to_iam(
     resource: &crate::auth::privileges::Resource,
     tenant: Option<&str>,
-) -> crate::auth::policies::ResourceRef {
+) -> ResourceRef {
     use crate::auth::privileges::Resource;
-
     let (kind, name) = match resource {
         Resource::Database => ("database".to_string(), "*".to_string()),
         Resource::Schema(s) => ("schema".to_string(), format!("{s}.*")),
@@ -653,8 +634,7 @@ pub(crate) fn legacy_resource_to_iam(
             },
         ),
     };
-
-    let mut out = crate::auth::policies::ResourceRef::new(kind, name);
+    let mut out = ResourceRef::new(kind, name);
     if let Some(t) = tenant {
         out = out.with_tenant(t.to_string());
     }
@@ -674,7 +654,6 @@ pub(crate) fn join_tables<'a>(join: &'a JoinQuery, out: &mut Vec<&'a TableQuery>
 
 pub(crate) fn is_stored_table(table: &TableQuery) -> bool {
     use reddb_rql::ast::TableSource;
-
     !matches!(
         table.source,
         Some(
@@ -788,8 +767,8 @@ pub(crate) fn runtime_iam_context(
     role: crate::auth::Role,
     account: &crate::auth::UserId,
     tenant: Option<&str>,
-) -> crate::auth::policies::EvalContext {
-    crate::auth::policies::EvalContext {
+) -> EvalContext {
+    EvalContext {
         principal_tenant: account.tenant.clone(),
         current_tenant: tenant.map(|t| t.to_string()),
         now_ms: crate::auth::now_ms(),
@@ -799,11 +778,8 @@ pub(crate) fn runtime_iam_context(
     }
 }
 
-pub(crate) fn explicit_graph_projection_properties(
-    query: &reddb_rql::ast::GraphQuery,
-) -> Vec<String> {
+pub(crate) fn explicit_graph_projection_properties(query: &GraphQuery) -> Vec<String> {
     use reddb_rql::ast::{FieldRef, Projection};
-
     let mut columns = Vec::new();
     for projection in &query.return_ {
         match projection {
@@ -817,9 +793,8 @@ pub(crate) fn explicit_graph_projection_properties(
     columns
 }
 
-pub(crate) fn graph_query_properties(query: &reddb_rql::ast::GraphQuery) -> Vec<String> {
+pub(crate) fn graph_query_properties(query: &GraphQuery) -> Vec<String> {
     use reddb_rql::ast::Expr;
-
     let mut columns: Vec<String> = Vec::new();
     let mut read = |field: &FieldRef| match field {
         FieldRef::NodeProperty { property, .. } | FieldRef::EdgeProperty { property, .. } => {

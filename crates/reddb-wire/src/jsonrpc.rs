@@ -4,7 +4,6 @@ pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String
     let mut content_length: Option<usize> = None;
     let mut header = String::new();
     let mut first_line = true;
-
     loop {
         header.clear();
         let bytes = reader
@@ -13,7 +12,6 @@ pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String
         if bytes == 0 {
             return Ok(None);
         }
-
         let trimmed = header.trim_end_matches(['\n', '\r']);
         if first_line {
             first_line = false;
@@ -24,7 +22,6 @@ pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String
         if trimmed.is_empty() {
             break;
         }
-
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("content-length:") {
             let value = trimmed["Content-Length:".len()..].trim();
@@ -34,13 +31,11 @@ pub fn read_payload<R: BufRead>(reader: &mut R) -> Result<Option<String>, String
             content_length = Some(length);
         }
     }
-
     let length = content_length.ok_or_else(|| "missing Content-Length header".to_string())?;
     let mut buffer = vec![0u8; length];
     reader
         .read_exact(&mut buffer)
         .map_err(|e| format!("failed to read payload: {}", e))?;
-
     String::from_utf8(buffer)
         .map(Some)
         .map_err(|_| "payload is not UTF-8".to_string())
@@ -141,15 +136,10 @@ pub fn write_message<W: Write>(writer: &mut W, body: &str) -> Result<(), String>
 
 pub trait JsonRpcSerializer {
     type Value: Clone;
-
     fn null() -> Self::Value;
-
     fn string(value: &str) -> Self::Value;
-
     fn number(value: i64) -> Self::Value;
-
     fn object(entries: Vec<(&'static str, Self::Value)>) -> Self::Value;
-
     fn to_compact_string(value: &Self::Value) -> String;
 }
 
@@ -210,12 +200,9 @@ mod tests {
         Str(String),
         Object(BTreeMap<String, TestJson>),
     }
-
     struct TestSerializer;
-
     impl JsonRpcSerializer for TestSerializer {
         type Value = TestJson;
-
         fn null() -> TestJson {
             TestJson::Null
         }
@@ -238,7 +225,6 @@ mod tests {
             out
         }
     }
-
     fn write(value: &TestJson, out: &mut String) {
         match value {
             TestJson::Null => out.push_str("null"),
@@ -264,7 +250,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn test_read_payload_basic() {
         let body = r#"{"id":1}"#;
@@ -273,7 +258,6 @@ mod tests {
         let payload = read_payload(&mut reader).unwrap();
         assert_eq!(payload, Some(body.to_string()));
     }
-
     #[test]
     fn test_read_payload_eof() {
         let input = b"";
@@ -281,7 +265,6 @@ mod tests {
         let payload = read_payload(&mut reader).unwrap();
         assert!(payload.is_none());
     }
-
     #[test]
     fn test_read_payload_case_insensitive_header() {
         let body = r#"{"ok":true}"#;
@@ -290,7 +273,6 @@ mod tests {
         let payload = read_payload(&mut reader).unwrap();
         assert_eq!(payload, Some(body.to_string()));
     }
-
     #[test]
     fn test_read_payload_consumes_trailing_newline_and_reads_next() {
         let first = r#"{"n":1}"#;
@@ -306,23 +288,19 @@ mod tests {
         assert_eq!(read_payload(&mut reader).unwrap(), Some(first.to_string()));
         assert_eq!(read_payload(&mut reader).unwrap(), Some(second.to_string()));
     }
-
     #[test]
     fn complete_frame_returns_before_client_sends_another_byte() {
         use std::io::{BufReader, Read};
-
         struct AwaitingReply;
         impl Read for AwaitingReply {
             fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                panic!("client is waiting for the response")
+                panic!()
             }
         }
-
         let request = b"Content-Length: 2\r\n\r\n{}";
         let mut stream = BufReader::new(request.as_slice().chain(AwaitingReply));
         assert_eq!(read_payload(&mut stream).unwrap().as_deref(), Some("{}"));
     }
-
     #[test]
     fn test_write_message_framing_roundtrip() {
         let body = r#"{"jsonrpc":"2.0","id":1,"result":true}"#;
@@ -336,7 +314,6 @@ mod tests {
         let mut reader = std::io::BufReader::new(written.as_bytes());
         assert_eq!(read_payload(&mut reader).unwrap(), Some(body.to_string()));
     }
-
     #[test]
     fn test_build_result_message_field_order() {
         let id = TestJson::Number(1);
@@ -344,13 +321,11 @@ mod tests {
             build_result_message::<TestSerializer>(Some(&id), TestJson::Str("ok".to_string()));
         assert_eq!(msg, r#"{"id":1,"jsonrpc":"2.0","result":"ok"}"#);
     }
-
     #[test]
     fn test_build_result_message_null_id() {
         let msg = build_result_message::<TestSerializer>(None, TestJson::Null);
         assert_eq!(msg, r#"{"id":null,"jsonrpc":"2.0","result":null}"#);
     }
-
     #[test]
     fn test_build_error_message_field_order() {
         let id = TestJson::Number(2);
@@ -360,7 +335,6 @@ mod tests {
             r#"{"error":{"code":-32601,"message":"method not found"},"id":2,"jsonrpc":"2.0"}"#
         );
     }
-
     #[test]
     fn test_build_notification_field_order() {
         let msg = build_notification::<TestSerializer>("test/event", TestJson::Null);
@@ -369,14 +343,12 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"test/event","params":null}"#
         );
     }
-
     #[test]
     fn test_read_payload_auto_ndjson_and_blank_lines() {
         let first = r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#;
         let second = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let input = format!("\n  \r\n{}\n\r\n{}\r\n", first, second);
         let mut reader = std::io::BufReader::new(input.as_bytes());
-
         assert_eq!(
             read_payload_auto(&mut reader).unwrap(),
             Some((first.to_string(), JsonRpcFraming::NewlineDelimited))
@@ -387,18 +359,15 @@ mod tests {
         );
         assert_eq!(read_payload_auto(&mut reader).unwrap(), None);
     }
-
     #[test]
     fn test_read_payload_auto_content_length_does_not_overread() {
         use std::io::{BufReader, Read};
-
         struct AwaitingReply;
         impl Read for AwaitingReply {
             fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                panic!("client is waiting for the response")
+                panic!()
             }
         }
-
         let request = b"Content-Length: 2\r\n\r\n{}";
         let mut stream = BufReader::new(request.as_slice().chain(AwaitingReply));
         assert_eq!(
@@ -406,11 +375,9 @@ mod tests {
             Some(("{}".to_string(), JsonRpcFraming::ContentLength))
         );
     }
-
     #[test]
     fn test_write_message_with_framing_roundtrip() {
         let body = r#"{"jsonrpc":"2.0","id":7,"result":{"ok":true}}"#;
-
         let mut ndjson_buf = Vec::new();
         write_message_with_framing(&mut ndjson_buf, body, JsonRpcFraming::NewlineDelimited)
             .unwrap();
@@ -423,7 +390,6 @@ mod tests {
             read_payload_auto(&mut ndjson_reader).unwrap(),
             Some((body.to_string(), JsonRpcFraming::NewlineDelimited))
         );
-
         let mut cl_buf = Vec::new();
         write_message_with_framing(&mut cl_buf, body, JsonRpcFraming::ContentLength).unwrap();
         let mut cl_reader = std::io::BufReader::new(cl_buf.as_slice());

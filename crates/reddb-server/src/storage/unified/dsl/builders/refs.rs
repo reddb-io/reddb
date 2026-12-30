@@ -27,21 +27,17 @@ impl RefQueryBuilder {
             include_source: false,
         }
     }
-
     pub fn depth(mut self, depth: u32) -> Self {
         self.max_depth = depth;
         self
     }
-
     pub fn include_source(mut self) -> Self {
         self.include_source = true;
         self
     }
-
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
-
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_ref_query(self, store)
     }

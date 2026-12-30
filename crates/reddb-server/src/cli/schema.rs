@@ -17,11 +17,9 @@ impl SchemaParser {
     pub fn new(flags: Vec<FlagSchema>) -> Self {
         Self { flags }
     }
-
     pub fn parse(&self, tokens: &[Token]) -> SchemaResult {
         let mut long_map: HashMap<&str, &FlagSchema> = HashMap::new();
         let mut short_map: HashMap<char, &FlagSchema> = HashMap::new();
-
         for schema in &self.flags {
             long_map.insert(&schema.long, schema);
             if let Some(ch) = schema.short {
@@ -37,11 +35,9 @@ impl SchemaParser {
                 }
             }
         }
-
         let mut positionals: Vec<String> = Vec::new();
         let mut errors: Vec<ParseError> = Vec::new();
         let mut i = 0;
-
         while i < tokens.len() {
             match &tokens[i] {
                 Token::LongFlag { name, value } => {
@@ -56,7 +52,6 @@ impl SchemaParser {
                             }
                         }
                     }
-
                     match long_map.get(name.as_str()) {
                         None => {
                             let suggestions = suggest(name, &all_longs, 3)
@@ -81,7 +76,6 @@ impl SchemaParser {
                     }
                     i += 1;
                 }
-
                 Token::ShortFlag { name, value } => {
                     match short_map.get(name) {
                         None => {
@@ -111,7 +105,6 @@ impl SchemaParser {
                     }
                     i += 1;
                 }
-
                 Token::ShortCluster(chars) => {
                     let last_idx = chars.len() - 1;
                     for (ci, &ch) in chars.iter().enumerate() {
@@ -175,12 +168,10 @@ impl SchemaParser {
                     }
                     i += 1;
                 }
-
                 Token::Positional(s) => {
                     positionals.push(s.clone());
                     i += 1;
                 }
-
                 Token::EndOfOptions => {
                     i += 1;
                     while i < tokens.len() {
@@ -236,14 +227,12 @@ impl SchemaParser {
                 }
             }
         }
-
         SchemaResult {
             flags,
             positionals,
             errors,
         }
     }
-
     fn process_flag(
         &self,
         schema: &FlagSchema,
@@ -262,7 +251,6 @@ impl SchemaParser {
         } else {
             format!("--{}", schema.long)
         };
-
         if schema.expects_value {
             match value {
                 Some(raw) => match coerce_value(raw, schema.value_type) {
@@ -371,31 +359,25 @@ fn format_type(vt: ValueType) -> String {
 mod tests {
     use super::*;
     use crate::cli::token::tokenize;
-
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|a| a.to_string()).collect()
     }
-
     fn make_parser(schemas: Vec<FlagSchema>) -> SchemaParser {
         SchemaParser::new(schemas)
     }
-
     #[test]
     fn test_parse_long_flag_bool() {
         let parser = make_parser(vec![FlagSchema::boolean("verbose").with_short('v')]);
         let tokens = tokenize(&args(&["--verbose"]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(true)));
     }
-
     #[test]
     fn test_parse_long_flag_with_value() {
         let parser = make_parser(vec![FlagSchema::new("output").with_short('o')]);
         let tokens = tokenize(&args(&["--output", "json"]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(
             result.flags.get("output"),
@@ -403,30 +385,25 @@ mod tests {
         );
         assert!(result.positionals.is_empty());
     }
-
     #[test]
     fn test_parse_long_flag_equals() {
         let parser = make_parser(vec![FlagSchema::new("output")]);
         let tokens = tokenize(&args(&["--output=json"]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(
             result.flags.get("output"),
             Some(&FlagValue::Str("json".to_string()))
         );
     }
-
     #[test]
     fn test_parse_short_flag() {
         let parser = make_parser(vec![FlagSchema::boolean("verbose").with_short('v')]);
         let tokens = tokenize(&args(&["-v"]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(true)));
     }
-
     #[test]
     fn test_parse_short_cluster() {
         let parser = make_parser(vec![
@@ -436,13 +413,11 @@ mod tests {
         ]);
         let tokens = tokenize(&args(&["-vaf"]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(true)));
         assert_eq!(result.flags.get("all"), Some(&FlagValue::Bool(true)));
         assert_eq!(result.flags.get("force"), Some(&FlagValue::Bool(true)));
     }
-
     #[test]
     fn test_parse_short_cluster_last_takes_value() {
         let parser = make_parser(vec![
@@ -451,7 +426,6 @@ mod tests {
         ]);
         let tokens = tokenize(&args(&["-vo", "json"]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(true)));
         assert_eq!(
@@ -460,17 +434,14 @@ mod tests {
         );
         assert!(result.positionals.is_empty());
     }
-
     #[test]
     fn test_parse_negation() {
         let parser = make_parser(vec![FlagSchema::boolean("verbose").with_short('v')]);
         let tokens = tokenize(&args(&["--no-verbose"]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(false)));
     }
-
     #[test]
     fn test_parse_unknown_flag_suggests() {
         let parser = make_parser(vec![
@@ -479,7 +450,6 @@ mod tests {
         ]);
         let tokens = tokenize(&args(&["--verbos"]));
         let result = parser.parse(&tokens);
-
         assert_eq!(result.errors.len(), 1);
         if let ParseError::UnknownFlag {
             ref flag,
@@ -489,23 +459,20 @@ mod tests {
             assert_eq!(flag, "--verbos");
             assert!(suggestions.contains(&"--verbose".to_string()));
         } else {
-            panic!("expected UnknownFlag error");
+            panic!();
         }
     }
-
     #[test]
     fn test_parse_missing_value() {
         let parser = make_parser(vec![FlagSchema::new("output")]);
         let tokens = tokenize(&args(&["--output"]));
         let result = parser.parse(&tokens);
-
         assert_eq!(result.errors.len(), 1);
         assert!(matches!(
           &result.errors[0],
           ParseError::MissingFlagValue { flag, .. } if flag == "--output"
         ));
     }
-
     #[test]
     fn test_parse_invalid_type() {
         let parser = make_parser(vec![{
@@ -515,14 +482,12 @@ mod tests {
         }]);
         let tokens = tokenize(&args(&["--threads=abc"]));
         let result = parser.parse(&tokens);
-
         assert_eq!(result.errors.len(), 1);
         assert!(matches!(
           &result.errors[0],
           ParseError::InvalidValue { flag, value, .. } if flag == "--threads" && value == "abc"
         ));
     }
-
     #[test]
     fn test_parse_invalid_choice() {
         let parser = make_parser(vec![
@@ -530,27 +495,23 @@ mod tests {
         ]);
         let tokens = tokenize(&args(&["--output=xml"]));
         let result = parser.parse(&tokens);
-
         assert_eq!(result.errors.len(), 1);
         assert!(matches!(
           &result.errors[0],
           ParseError::InvalidChoice { flag, value, .. } if flag == "--output" && value == "xml"
         ));
     }
-
     #[test]
     fn test_parse_required_missing() {
         let parser = make_parser(vec![FlagSchema::new("target").required()]);
         let tokens = tokenize(&args(&[]));
         let result = parser.parse(&tokens);
-
         assert_eq!(result.errors.len(), 1);
         assert!(matches!(
           &result.errors[0],
           ParseError::MissingRequired { flag } if flag == "--target"
         ));
     }
-
     #[test]
     fn test_parse_defaults_applied() {
         let parser = make_parser(vec![
@@ -559,7 +520,6 @@ mod tests {
         ]);
         let tokens = tokenize(&args(&[]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(
             result.flags.get("output"),
@@ -567,29 +527,24 @@ mod tests {
         );
         assert!(!result.flags.contains_key("verbose"));
     }
-
     #[test]
     fn test_parse_end_of_options() {
         let parser = make_parser(vec![FlagSchema::boolean("verbose").with_short('v')]);
         let tokens = tokenize(&args(&["-v", "--", "--not-a-flag", "target"]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(true)));
         assert_eq!(result.positionals, vec!["--not-a-flag", "target"]);
     }
-
     #[test]
     fn test_parse_positionals_preserved() {
         let parser = make_parser(vec![FlagSchema::boolean("verbose").with_short('v')]);
         let tokens = tokenize(&args(&["server", "192.168.1.1", "-v", "extra"]));
         let result = parser.parse(&tokens);
-
         assert!(result.errors.is_empty());
         assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(true)));
         assert_eq!(result.positionals, vec!["server", "192.168.1.1", "extra"]);
     }
-
     #[test]
     fn test_parse_mixed_realistic() {
         let parser = make_parser(vec![
@@ -615,8 +570,7 @@ mod tests {
             "--no-color",
         ]));
         let result = parser.parse(&tokens);
-
-        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        assert!(result.errors.is_empty());
         assert_eq!(result.positionals, vec!["server"]);
         assert_eq!(
             result.flags.get("path"),
@@ -637,7 +591,6 @@ mod tests {
         );
         assert_eq!(result.flags.get("no-color"), Some(&FlagValue::Bool(true)));
     }
-
     #[test]
     fn explicit_no_prefixed_flag_wins_over_boolean_negation() {
         let parser = SchemaParser::new(vec![
@@ -647,8 +600,7 @@ mod tests {
         ]);
         let tokens = tokenize(&args(&["--no-auth", "--no-verbose"]));
         let result = parser.parse(&tokens);
-
-        assert!(result.errors.is_empty(), "errors: {:?}", result.errors);
+        assert!(result.errors.is_empty());
         assert_eq!(result.flags.get("no-auth"), Some(&FlagValue::Bool(true)));
         assert_eq!(result.flags.get("verbose"), Some(&FlagValue::Bool(false)));
     }

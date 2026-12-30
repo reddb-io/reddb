@@ -1,23 +1,17 @@
 library;
-
 import 'dart:convert';
 import 'dart:math' show Random;
 import 'dart:typed_data';
-
 import 'package:crypto/crypto.dart';
-
 const int defaultIter = 16384;
 const int minIter = 4096;
-
 Uint8List hmacSha256(List<int> key, List<int> data) {
   final mac = Hmac(sha256, key).convert(data);
   return Uint8List.fromList(mac.bytes);
 }
-
 Uint8List sha256Of(List<int> data) {
   return Uint8List.fromList(sha256.convert(data).bytes);
 }
-
 Uint8List pbkdf2Sha256(
   List<int> password,
   List<int> salt,
@@ -49,7 +43,6 @@ Uint8List pbkdf2Sha256(
   final all = out.toBytes();
   return all.length == dkLen ? all : Uint8List.sublistView(all, 0, dkLen);
 }
-
 Uint8List xorBytes(List<int> a, List<int> b) {
   if (a.length != b.length) {
     throw ArgumentError('xor inputs must be equal length');
@@ -60,14 +53,11 @@ Uint8List xorBytes(List<int> a, List<int> b) {
   }
   return out;
 }
-
 String b64encode(List<int> data) => base64.encode(data);
-
 Uint8List b64decode(String text) {
   final pad = (-text.length) % 4;
   return Uint8List.fromList(base64.decode(text + ('=' * pad)));
 }
-
 String makeClientNonce({int numBytes = 18, Random? random}) {
   final rng = random ?? Random.secure();
   final raw = Uint8List(numBytes);
@@ -76,24 +66,20 @@ String makeClientNonce({int numBytes = 18, Random? random}) {
   }
   return b64encode(raw);
 }
-
 ({String full, String bare}) buildClientFirst(String username, String clientNonce) {
   final bare = 'n=$username,r=$clientNonce';
   return (full: 'n,,$bare', bare: bare);
 }
-
 class ServerFirst {
   ServerFirst({
     required this.combinedNonce,
     required this.salt,
     required this.iterations,
   });
-
   final String combinedNonce;
   final Uint8List salt;
   final int iterations;
 }
-
 ServerFirst parseServerFirst(String serverFirst, String clientNonce) {
   String? combined;
   String? saltB64;
@@ -130,7 +116,6 @@ ServerFirst parseServerFirst(String serverFirst, String clientNonce) {
     iterations: iters,
   );
 }
-
 Uint8List authMessage(
   String clientFirstBare,
   String serverFirst,
@@ -140,7 +125,6 @@ Uint8List authMessage(
     utf8.encode('$clientFirstBare,$serverFirst,$clientFinalNoProof'),
   );
 }
-
 Uint8List clientProof(
   List<int> password,
   List<int> salt,
@@ -153,7 +137,6 @@ Uint8List clientProof(
   final sig = hmacSha256(storedKey, am);
   return xorBytes(clientKey, sig);
 }
-
 ({String full, String noProof}) buildClientFinal(
   String combinedNonce,
   Uint8List proof,
@@ -161,7 +144,6 @@ Uint8List clientProof(
   final noProof = 'c=biws,r=$combinedNonce';
   return (full: '$noProof,p=${b64encode(proof)}', noProof: noProof);
 }
-
 Uint8List serverSignature(
   List<int> password,
   List<int> salt,
@@ -172,7 +154,6 @@ Uint8List serverSignature(
   final serverKey = hmacSha256(salted, utf8.encode('Server Key'));
   return hmacSha256(serverKey, am);
 }
-
 bool constantTimeEq(List<int> a, List<int> b) {
   if (a.length != b.length) return false;
   var diff = 0;
@@ -181,7 +162,6 @@ bool constantTimeEq(List<int> a, List<int> b) {
   }
   return diff == 0;
 }
-
 bool verifyServerSignature(
   List<int> password,
   List<int> salt,

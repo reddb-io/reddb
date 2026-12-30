@@ -23,7 +23,7 @@ fn measurement_lock() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn get(addr: std::net::SocketAddr, path: &str) -> serde_json::Value {
-    let mut stream = TcpStream::connect(addr).expect("connect to owned fixture");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
         .unwrap();
@@ -35,9 +35,9 @@ fn get(addr: std::net::SocketAddr, path: &str) -> serde_json::Value {
     stream.shutdown(Shutdown::Write).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
-    let (head, body) = response.split_once("\r\n\r\n").expect("HTTP framing");
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    serde_json::from_str(body).expect("collection page JSON")
+    let (head, body) = response.split_once("\r\n\r\n").expect("");
+    assert!(head.starts_with("HTTP/1.1 200"));
+    serde_json::from_str(body).expect("")
 }
 
 #[test]
@@ -71,15 +71,12 @@ fn collection_pages_bound_payload_memory_and_preserve_cursor_and_row_schema() {
             .unwrap();
         let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
         eprintln!("runtime_collection_offset={offset} extra_peak_bytes={extra}");
-        assert!(
-            extra < 2 * 1024 * 1024,
-            "one-row collection page allocated {extra} bytes"
-        );
+        assert!(extra < 2 * 1024 * 1024);
         assert_eq!(page.total, 1024);
         if offset < 1024 {
             assert_eq!(page.items.len(), 1);
             let EntityData::Row(row) = &page.items[0].data else {
-                panic!("row data")
+                panic!()
             };
             assert_eq!(row.get_field("id"), Some(&Value::Integer(offset as i64)));
             assert_eq!(
@@ -111,10 +108,7 @@ fn collection_pages_bound_payload_memory_and_preserve_cursor_and_row_schema() {
         );
         let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
         eprintln!("http_collection_offset={offset} extra_peak_bytes={extra}");
-        assert!(
-            extra < 2 * 1024 * 1024,
-            "one-row HTTP collection page allocated {extra} bytes"
-        );
+        assert!(extra < 2 * 1024 * 1024);
         assert_eq!(page["total"], 1024);
         assert_eq!(
             page["items"].as_array().unwrap().len(),
@@ -139,28 +133,27 @@ fn collection_pages_bound_payload_memory_and_preserve_cursor_and_row_schema() {
 fn cold_vault_reads_do_not_retain_all_version_payloads() {
     use reddb_server::auth::{AuthConfig, AuthStore};
     use std::sync::Arc;
-
     let _measurement = measurement_lock();
     let (_directory, runtime) = cold_runtime();
     let store = runtime.db().store();
-    let pager = Arc::clone(store.pager().expect("pager"));
+    let pager = Arc::clone(store.pager().expect(""));
     runtime.set_auth_store(Arc::new(
         AuthStore::with_vault_certificate(
             AuthConfig::default(),
             Arc::clone(&pager),
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
         )
-        .expect("test certificate"),
+        .expect(""),
     ));
     runtime.exec("CREATE VAULT secrets WITH OWN MASTER KEY");
     let plaintext = ascii_noise(256 * 1024);
     runtime.exec(&format!("VAULT PUT secrets.seed = '{plaintext}'"));
     runtime.exec("ROTATE VAULT secrets.seed = 'latest'");
-    let manager = store.get_collection("secrets").expect("secrets");
+    let manager = store.get_collection("secrets").expect("");
     let mut large = None;
     let mut small = None;
     manager.for_each_entity(|entity| {
-        let row = entity.data.as_row().expect("Vault row");
+        let row = entity.data.as_row().expect("");
         match row.get_field("version") {
             Some(Value::Integer(1)) => large = row.get_field("value").cloned(),
             Some(Value::Integer(2)) => small = row.get_field("value").cloned(),
@@ -168,8 +161,8 @@ fn cold_vault_reads_do_not_retain_all_version_payloads() {
         }
         true
     });
-    let large = large.expect("large encrypted value");
-    let small = small.expect("small encrypted value");
+    let large = large.expect("");
+    let small = small.expect("");
     assert!(matches!(&large, Value::Secret(bytes) if bytes.len() > 128 * 1024));
     const VERSIONS: u64 = 128;
     install_native_history(
@@ -200,10 +193,7 @@ fn cold_vault_reads_do_not_retain_all_version_payloads() {
         let result = runtime.exec(query);
         let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
         eprintln!("cold_vault_versions={VERSIONS} query={query} extra_peak_bytes={extra}");
-        assert!(
-            extra < 8 * 1024 * 1024,
-            "a keyed read retained unselected history payloads: {extra} bytes"
-        );
+        assert!(extra < 8 * 1024 * 1024);
         assert_eq!(result.result.records.len(), 1);
         match query {
             "VAULT GET secrets.seed" | "LIST VAULT secrets" => assert_eq!(
@@ -220,21 +210,17 @@ fn cold_vault_reads_do_not_retain_all_version_payloads() {
             ),
         }
     }
-    assert_eq!(
-        manager.count(),
-        VERSIONS as usize,
-        "reads preserve every physical version"
-    );
+    assert_eq!(manager.count(), VERSIONS as usize);
 }
 
 fn cold_runtime() -> (tempfile::TempDir, RedDBRuntime) {
     use reddb_server::storage::StorageDeployPreset;
-    let directory = tempfile::tempdir().expect("cold memory fixture");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("memory.rdb"))
         .with_memory_budget(128 * 1024 * 1024)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-        .expect("profile");
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        .expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     (directory, runtime)
 }
 
@@ -259,15 +245,13 @@ fn cold_collection_pages_include_persisted_rows_in_runtime_and_http() {
     let mut identities = Vec::new();
     let mut cursor = None;
     loop {
-        let page = runtime
-            .scan_collection("native_scan", cursor, 2)
-            .expect("merged page");
+        let page = runtime.scan_collection("native_scan", cursor, 2).expect("");
         assert_eq!(page.total, 7);
         for entity in &page.items {
             let EntityData::Row(row) = &entity.data else {
-                panic!("native row")
+                panic!()
             };
-            assert!(row.get_field("value").is_some(), "row schema preserved");
+            assert!(row.get_field("value").is_some());
             identities.push(entity.id);
         }
         cursor = page.next;
@@ -280,13 +264,13 @@ fn cold_collection_pages_include_persisted_rows_in_runtime_and_http() {
     for offset in [7, usize::MAX] {
         let page = runtime
             .scan_collection("native_scan", Some(ScanCursor { offset }), 2)
-            .expect("past end");
+            .expect("");
         assert_eq!(page.total, 7);
         assert!(page.items.is_empty());
         assert!(page.next.is_none());
     }
-    let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
-    let address = listener.local_addr().expect("fixture address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let address = listener.local_addr().expect("");
     let _server = RedDBServer::new(runtime).serve_in_background_on(listener);
     for offset in [0, 2, 4, 6, 7, usize::MAX] {
         let page = get(
@@ -295,7 +279,7 @@ fn cold_collection_pages_include_persisted_rows_in_runtime_and_http() {
         );
         assert_eq!(page["total"], 7);
         assert_eq!(
-            page["items"].as_array().expect("items").len(),
+            page["items"].as_array().expect("").len(),
             7_usize.saturating_sub(offset).min(2)
         );
         assert_eq!(
@@ -323,10 +307,7 @@ fn cold_collection_scan_propagates_decode_limit_instead_of_returning_empty_page(
     let error = runtime
         .scan_collection("denied_scan", None, 1)
         .expect_err("cold decode failure cannot become empty success");
-    assert!(
-        error.to_string().to_lowercase().contains("limit"),
-        "{error}"
-    );
+    assert!(error.to_string().to_lowercase().contains("limit"));
 }
 
 #[test]
@@ -352,9 +333,7 @@ fn cold_collection_page_skips_payloads_before_its_requested_window() {
     );
     let manager = runtime.db().store().get_collection("skip_scan").unwrap();
     assert!(manager.try_page_in_id_order(0, 1, 64 * 1024).is_err());
-    let (total, items) = manager
-        .try_page_in_id_order(1, 1, 64 * 1024)
-        .expect("skip encoded physical prefix without allocating it");
+    let (total, items) = manager.try_page_in_id_order(1, 1, 64 * 1024).expect("");
     assert_eq!(total, 2);
     assert_eq!(items.len(), 1);
     assert_eq!(
@@ -363,7 +342,7 @@ fn cold_collection_page_skips_payloads_before_its_requested_window() {
     );
     for cursor in [None, Some(ScanCursor { offset: 1 })] {
         let error = runtime.scan_collection("skip_scan", cursor, 1).unwrap_err();
-        assert!(error.to_string().contains("limit"), "{error}");
+        assert!(error.to_string().contains("limit"));
     }
     runtime
         .exec(r#"CREATE TABLE visible_scan ("key" TEXT, "value" TEXT, "version" INT, "tombstone" BOOLEAN)"#);
@@ -383,11 +362,11 @@ fn cold_collection_page_skips_payloads_before_its_requested_window() {
     );
     let page = runtime
         .scan_collection("visible_scan", Some(ScanCursor { offset: 1 }), 1)
-        .expect("page after a visible wide row");
+        .expect("");
     assert_eq!(page.total, 2);
     assert_eq!(page.items.len(), 1);
     let EntityData::Row(row) = &page.items[0].data else {
-        panic!("native row")
+        panic!()
     };
     assert_eq!(row.get_field("value"), Some(&Value::text("small")));
     assert!(page.next.is_none());
@@ -400,21 +379,16 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
     use reddb_server::storage::{EntityId, RowData, UnifiedEntity};
     use std::collections::HashMap;
     use std::sync::Arc;
-
     let _measurement = measurement_lock();
     let (_directory, cold) = cold_runtime();
-    let resident = RedDBRuntime::in_memory().expect("resident runtime");
+    let resident = RedDBRuntime::in_memory().expect("");
     resident.db().store().get_or_create_collection("wire_rows");
     cold.db().store().get_or_create_collection("wire_rows");
     let store = cold.db().store();
     let base = Arc::new(reddb_server::storage::engine::BTree::new(Arc::clone(
-        store.pager().expect("pager"),
+        store.pager().expect(""),
     )));
-    let resident_manager = resident
-        .db()
-        .store()
-        .get_collection("wire_rows")
-        .expect("resident collection");
+    let resident_manager = resident.db().store().get_collection("wire_rows").expect("");
     for id in 1..=3 {
         let mut fields = HashMap::from([
             ("id".to_string(), Value::Integer(1_699_999_999_999_999_999)),
@@ -433,14 +407,12 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
             &entity.id.raw().to_be_bytes(),
             &serialize_entity_record(&entity, None, store.format_version()),
         )
-        .expect("cold record");
-        resident_manager
-            .restore_snapshot_entity(entity)
-            .expect("ordinary resident recovery");
+        .expect("");
+        resident_manager.restore_snapshot_entity(entity).expect("");
     }
     store
         .get_collection("wire_rows")
-        .expect("cold collection")
+        .expect("")
         .install_backing(
             Arc::new(PagedCollection::new(Arc::clone(&base))),
             base.root_page_id(),
@@ -453,7 +425,7 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
             .db()
             .store()
             .get_collection("wire_rows")
-            .expect("recovered collection")
+            .expect("")
             .set_column_schema_if_empty(vec!["payload".into(), "id".into()]);
         let mut overlay =
             UnifiedEntity::table_row(EntityId::new(1_000_004), "wire_rows", 4, vec![]);
@@ -468,24 +440,20 @@ fn native_pages_preserve_the_resident_recovery_layout_for_cold_named_records() {
             .db()
             .store()
             .get_collection("wire_rows")
-            .expect("overlay collection")
+            .expect("")
             .insert(overlay)
-            .expect("live row");
+            .expect("");
     }
     let mut servers = Vec::new();
     let mut addresses = Vec::new();
     for runtime in [resident, cold] {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("fixture listener");
-        addresses.push(listener.local_addr().expect("fixture address"));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        addresses.push(listener.local_addr().expect(""));
         servers.push(RedDBServer::new(runtime).serve_in_background_on(listener));
     }
     for offset in [0, 1, 2, 3, 4, usize::MAX] {
         let path = format!("/collections/wire_rows/scan?offset={offset}&limit=2");
-        assert_eq!(
-            get(addresses[0], &path),
-            get(addresses[1], &path),
-            "native representation at offset {offset}"
-        );
+        assert_eq!(get(addresses[0], &path), get(addresses[1], &path));
     }
     let recovered = get(addresses[1], "/collections/wire_rows/scan?offset=0&limit=1");
     assert_eq!(
@@ -522,8 +490,8 @@ fn install_native_history(
     use reddb_server::storage::{RowData, UnifiedEntity};
     use std::sync::Arc;
     let store = runtime.db().store();
-    let manager = store.get_collection(collection).expect("collection");
-    let pager = Arc::clone(store.pager().expect("pager"));
+    let manager = store.get_collection(collection).expect("");
+    let pager = Arc::clone(store.pager().expect(""));
     let data = Arc::new(reddb_server::storage::engine::BTree::new(Arc::clone(
         &pager,
     )));
@@ -537,7 +505,7 @@ fn install_native_history(
             vec![
                 Value::text(key),
                 value(version),
-                Value::Integer(i64::try_from(version).expect("fixture version")),
+                Value::Integer(i64::try_from(version).expect("")),
                 Value::Boolean(false),
             ],
             vec![
@@ -551,12 +519,12 @@ fn install_native_history(
             &id.raw().to_be_bytes(),
             &serialize_entity_record(&entity, None, store.format_version()),
         )
-        .expect("private history row");
+        .expect("");
         keys.insert(
             &reddb_file::native_key_index::encode_candidate(&fingerprint, id.raw()),
             &[],
         )
-        .expect("key candidate");
+        .expect("");
     }
     let root = data.root_page_id();
     manager.install_backing(
@@ -567,7 +535,7 @@ fn install_native_history(
         versions,
     );
     manager.register_row_id(versions);
-    manager.restore_sequence_id_next(versions.checked_add(1).expect("fixture sequence"));
+    manager.restore_sequence_id_next(versions.checked_add(1).expect(""));
 }
 
 #[test]
@@ -599,10 +567,7 @@ fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
         let result = runtime.exec(query);
         let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
         eprintln!("cold_config_versions={VERSIONS} query={query} extra_peak_bytes={extra}");
-        assert!(
-            extra < 8 * 1024 * 1024,
-            "current config read retained old payloads: {extra}"
-        );
+        assert!(extra < 8 * 1024 * 1024);
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("value"),
@@ -614,16 +579,13 @@ fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
     runtime.exec("PUT CONFIG cfg_versions seed = 'updated'");
     let extra = PEAK_BYTES.load(Ordering::Relaxed).saturating_sub(baseline);
     eprintln!("cold_config_versions={VERSIONS} mutation=PUT extra_peak_bytes={extra}");
-    assert!(
-        extra < 8 * 1024 * 1024,
-        "config write retained full payloads to prune history: {extra}"
-    );
+    assert!(extra < 8 * 1024 * 1024);
     assert_eq!(
         runtime
             .db()
             .store()
             .get_collection("cfg_versions")
-            .expect("config")
+            .expect("")
             .count(),
         VERSIONS as usize
     );
@@ -643,8 +605,7 @@ fn cold_config_current_reads_and_writes_do_not_retain_old_payloads() {
     let expected = ascii_noise(1024 * 1024);
     for row in history.result.records.iter().take(14) {
         assert!(
-            matches!(row.get("value"), Some(Value::Text(value)) if value.as_ref() == expected.as_str()),
-            "retained history payload changed"
+            matches!(row.get("value"), Some(Value::Text(value)) if value.as_ref() == expected.as_str())
         );
     }
 }

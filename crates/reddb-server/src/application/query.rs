@@ -1,3 +1,4 @@
+use crate::runtime::ai::transport::{AiTransport, AiTransportConfig};
 use crate::runtime::{
     ContextSearchResult, RedDBRuntime, RuntimeFilter, RuntimeGraphPattern, RuntimeIvfSearchResult,
     RuntimeQueryExplain, RuntimeQueryResult, RuntimeQueryWeights, ScanCursor, ScanPage,
@@ -109,11 +110,9 @@ impl RedDBRuntime {
     pub fn execute(&self, input: ExecuteQueryInput) -> RedDBResult<RuntimeQueryResult> {
         self.execute_query(&input.query)
     }
-
     pub fn explain(&self, input: ExplainQueryInput) -> RedDBResult<RuntimeQueryExplain> {
         self.explain_query(&input.query)
     }
-
     pub fn scan(&self, input: ScanCollectionInput) -> RedDBResult<ScanPage> {
         self.scan_collection(
             &input.collection,
@@ -123,7 +122,6 @@ impl RedDBRuntime {
             input.limit,
         )
     }
-
     pub fn search_similar_input(
         &self,
         mut input: SearchSimilarInput,
@@ -161,9 +159,7 @@ impl RedDBRuntime {
                 .or_else(|| std::env::var("REDDB_OPENAI_EMBEDDING_MODEL").ok())
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| provider.default_embedding_model().to_string());
-                let transport = crate::runtime::ai::transport::AiTransport::new(
-                    crate::runtime::ai::transport::AiTransportConfig::default(),
-                );
+                let transport = AiTransport::new(AiTransportConfig::default());
                 let request = crate::ai::OpenAiEmbeddingRequest {
                     api_key,
                     model,
@@ -176,13 +172,12 @@ impl RedDBRuntime {
                 })
                 .and_then(|result| result)?;
                 input.vector = response.embeddings.into_iter().next().ok_or_else(|| {
-                    crate::RedDBError::Query("embedding API returned no vectors".to_string())
+                    crate::RedDBError::Query("embedding API returned no vectors".into())
                 })?;
             }
         }
         self.search_similar(&input.collection, &input.vector, input.k, input.min_score)
     }
-
     pub fn search_ivf_input(&self, input: SearchIvfInput) -> RedDBResult<RuntimeIvfSearchResult> {
         RedDBRuntime::search_ivf(
             self,
@@ -193,7 +188,6 @@ impl RedDBRuntime {
             input.n_probes,
         )
     }
-
     pub fn search_text_input(&self, input: SearchTextInput) -> RedDBResult<DslQueryResult> {
         RedDBRuntime::search_text(
             self,
@@ -206,7 +200,6 @@ impl RedDBRuntime {
             input.fuzzy,
         )
     }
-
     pub fn search_multimodal_input(
         &self,
         input: SearchMultimodalInput,
@@ -220,7 +213,6 @@ impl RedDBRuntime {
             input.limit,
         )
     }
-
     pub fn search_index_input(&self, input: SearchIndexInput) -> RedDBResult<DslQueryResult> {
         RedDBRuntime::search_index(
             self,
@@ -233,7 +225,6 @@ impl RedDBRuntime {
             input.limit,
         )
     }
-
     pub fn search_hybrid_input(&self, input: SearchHybridInput) -> RedDBResult<DslQueryResult> {
         RedDBRuntime::search_hybrid(
             self,
@@ -250,7 +241,6 @@ impl RedDBRuntime {
             input.limit,
         )
     }
-
     pub fn search_context_input(
         &self,
         input: SearchContextInput,

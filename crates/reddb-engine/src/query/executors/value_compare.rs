@@ -42,7 +42,6 @@ fn value_type_tag(value: &Value) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn partial_compare_keeps_numeric_coercion() {
         assert_eq!(
@@ -54,7 +53,6 @@ mod tests {
             Some(Ordering::Less)
         );
     }
-
     #[test]
     fn total_compare_orders_cross_type_values() {
         assert_eq!(
@@ -66,7 +64,6 @@ mod tests {
             Ordering::Less
         );
     }
-
     #[test]
     fn equality_matches_supported_value_pairs() {
         assert!(values_equal(&Value::Integer(7), &Value::Float(7.0)));

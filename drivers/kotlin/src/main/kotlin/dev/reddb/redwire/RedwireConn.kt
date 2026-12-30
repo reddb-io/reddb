@@ -1,5 +1,4 @@
 package dev.reddb.redwire
-
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
@@ -29,15 +28,6 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
-
-/**
- * RedWire client over a single TCP (or TLS) socket.
- *
- * One [RedwireConn] owns one socket, one [Mutex], and a monotonic
- * correlation id. Every public method is `suspend fun`; concurrent
- * callers serialise through the mutex so a single connection reads
- * exactly one response per request.
- */
 public class RedwireConn internal constructor(
     private val readCh: ByteReadChannel,
     private val writeCh: ByteWriteChannel,
@@ -45,15 +35,11 @@ public class RedwireConn internal constructor(
     public val sessionId: String,
     public val serverFeatures: Int = 0,
 ) : Conn, dev.reddb.TopologySource {
-
     private val mutex = Mutex()
     private val nextCorrelation = AtomicLong(1L)
     @Volatile private var closed = false
-
     public companion object {
         internal val MAPPER: ObjectMapper = jacksonObjectMapper()
-
-        /** Open a TCP / TLS connection and run the RedWire handshake. */
         public suspend fun connect(url: Url, opts: Options): RedwireConn {
             require(url.isRedwire()) {
                 "RedwireConn.connect requires red:// or reds://, got ${url.kind}"
@@ -71,18 +57,13 @@ public class RedwireConn internal constructor(
                     plainSocket
                 }
                 socket = activeSocket
-
                 val readCh = activeSocket.openReadChannel()
                 val writeCh = activeSocket.openWriteChannel(autoFlush = false)
-
                 val token = opts.token ?: url.token
                 val username = opts.username ?: url.username
                 val password = opts.password ?: url.password
                 val clientName = opts.clientName ?: "reddb-kotlin/0.1"
-
                 val handshake = performHandshake(readCh, writeCh, username, password, token, clientName)
-
-                // Wrap the socket and selector so close() releases both.
                 val owner = Closeable {
                     try { activeSocket.close() } catch (_: Throwable) { /* ignore */ }
                     try { selector.close() } catch (_: Throwable) { /* ignore */ }
@@ -98,11 +79,6 @@ public class RedwireConn internal constructor(
                 throw RedDBException.ProtocolError("redwire connect failed: ${e.message}", e)
             }
         }
-
-        /**
-         * Drive the handshake on raw byte channels. Public + suspend so tests
-         * can run it over an in-memory channel pair without a socket.
-         */
         public suspend fun performHandshake(
             readCh: ByteReadChannel,
             writeCh: ByteWriteChannel,
@@ -111,18 +87,13 @@ public class RedwireConn internal constructor(
             token: String?,
             clientName: String?,
         ): HandshakeResult {
-            // 1. Magic preamble + minor version. Future major upgrades will
-            // fail fast on this byte.
             writeCh.writeFully(byteArrayOf(Frame.MAGIC, Frame.SUPPORTED_VERSION))
             writeCh.flush()
-
-            // 2. Hello — advertise every method this driver supports.
             val methods: List<String> = when {
                 token != null -> listOf("bearer")
                 username != null && password != null -> listOf("scram-sha-256", "bearer")
                 else -> listOf("anonymous", "bearer")
             }
-
             val hello = MAPPER.createObjectNode().apply {
                 putArray("versions").add(Frame.SUPPORTED_VERSION.toInt() and 0xff)
                 putArray("auth_methods").also { arr -> methods.forEach { arr.add(it) } }
@@ -130,8 +101,6 @@ public class RedwireConn internal constructor(
                 if (clientName != null) put("client_name", clientName)
             }
             writeFrame(writeCh, Frame(MessageKind.Hello, 1L, MAPPER.writeValueAsBytes(hello)))
-
-            // 3. HelloAck or AuthFail.
             val ack = readFrame(readCh)
             if (ack.kind == MessageKind.AuthFail) {
                 throw RedDBException.AuthRefused(reason(ack.payload, "AuthFail at HelloAck"))
@@ -143,8 +112,6 @@ public class RedwireConn internal constructor(
             val chosen = textField(ackJson, "auth")
                 ?: throw RedDBException.ProtocolError("HelloAck missing 'auth' field")
             val features = featuresField(ackJson, 0)
-
-            // 4. Auth dispatch.
             return when (chosen) {
                 "anonymous" -> {
                     writeFrame(writeCh, Frame(MessageKind.AuthResponse, 2L, ByteArray(0)))
@@ -183,7 +150,6 @@ public class RedwireConn internal constructor(
                 )
             }
         }
-
         private suspend fun finishOneRtt(readCh: ByteReadChannel, fallbackFeatures: Int): HandshakeResult {
             val f = readFrame(readCh)
             if (f.kind == MessageKind.AuthFail) {
@@ -195,7 +161,6 @@ public class RedwireConn internal constructor(
             val j = parseJson(f.payload, "AuthOk")
             return HandshakeResult(textField(j, "session_id") ?: "", featuresField(j, fallbackFeatures))
         }
-
         private suspend fun performScram(
             readCh: ByteReadChannel,
             writeCh: ByteWriteChannel,
@@ -206,10 +171,8 @@ public class RedwireConn internal constructor(
             val clientNonce = Scram.newClientNonce()
             val clientFirst = Scram.clientFirst(username, clientNonce)
             val clientFirstBare = Scram.clientFirstBare(clientFirst)
-
             val cf = MAPPER.createObjectNode().put("client_first", clientFirst)
             writeFrame(writeCh, Frame(MessageKind.AuthResponse, 2L, MAPPER.writeValueAsBytes(cf)))
-
             val chall = readFrame(readCh)
             if (chall.kind == MessageKind.AuthFail) {
                 throw RedDBException.AuthRefused(reason(chall.payload, "scram challenge refused"))
@@ -221,15 +184,12 @@ public class RedwireConn internal constructor(
             }
             val serverFirstStr = scramServerFirst(chall.payload)
             val sf = Scram.parseServerFirst(serverFirstStr, clientNonce)
-
             val clientFinalNoProof = Scram.clientFinalNoProof(sf.combinedNonce)
             val authMessage = Scram.authMessage(clientFirstBare, sf.raw, clientFinalNoProof)
             val proof = Scram.clientProof(password, sf.salt, sf.iter, authMessage)
             val clientFinalStr = Scram.clientFinal(sf.combinedNonce, proof)
-
             val cfin = MAPPER.createObjectNode().put("client_final", clientFinalStr)
             writeFrame(writeCh, Frame(MessageKind.AuthResponse, 3L, MAPPER.writeValueAsBytes(cfin)))
-
             val ok = readFrame(readCh)
             if (ok.kind == MessageKind.AuthFail) {
                 throw RedDBException.AuthRefused(reason(ok.payload, "scram refused"))
@@ -239,7 +199,6 @@ public class RedwireConn internal constructor(
             }
             val j = parseJson(ok.payload, "AuthOk")
             val sid = textField(j, "session_id") ?: ""
-            // Verify server signature when present.
             val sig = parseServerSignature(j)
             if (sig != null && !Scram.verifyServerSignature(password, sf.salt, sf.iter, authMessage, sig)) {
                 throw RedDBException.AuthRefused(
@@ -248,11 +207,7 @@ public class RedwireConn internal constructor(
             }
             return HandshakeResult(sid, featuresField(j, fallbackFeatures))
         }
-
-        /** Pull the server-first string out of an AuthRequest payload. */
         private fun scramServerFirst(payload: ByteArray): String {
-            // Engine emits the raw `r=...,s=...,i=...` body. JS / Rust drivers
-            // tolerate a JSON envelope too — we do the same.
             if (payload.isNotEmpty() && payload[0] == '{'.code.toByte()) {
                 val j = parseJson(payload, "AuthRequest")
                 val s = textField(j, "server_first")
@@ -261,14 +216,12 @@ public class RedwireConn internal constructor(
             }
             return String(payload, StandardCharsets.UTF_8)
         }
-
         private fun parseServerSignature(authOk: JsonNode): ByteArray? {
             val v = authOk.get("v")
             if (v != null && v.isTextual) {
                 try {
                     return Base64.getDecoder().decode(v.asText())
                 } catch (_: IllegalArgumentException) {
-                    // fall through and try other shapes
                 }
             }
             val hex = authOk.get("server_signature")
@@ -277,7 +230,6 @@ public class RedwireConn internal constructor(
             }
             return null
         }
-
         private fun decodeHex(s: String): ByteArray? {
             if (s.length % 2 != 0) return null
             val out = ByteArray(s.length / 2)
@@ -289,15 +241,11 @@ public class RedwireConn internal constructor(
             }
             return out
         }
-
-        /** Write a fully-encoded frame and flush. */
         internal suspend fun writeFrame(writeCh: ByteWriteChannel, frame: Frame) {
             val bytes = Frame.encode(frame)
             writeCh.writeFully(bytes)
             writeCh.flush()
         }
-
-        /** Read exactly one frame, blocking on partial reads. */
         internal suspend fun readFrame(readCh: ByteReadChannel): Frame {
             val header = ByteArray(Frame.HEADER_SIZE)
             readCh.readFully(header, 0, Frame.HEADER_SIZE)
@@ -312,7 +260,6 @@ public class RedwireConn internal constructor(
             }
             return Frame.decode(full)
         }
-
         private fun reason(payload: ByteArray, fallback: String): String {
             if (payload.isEmpty()) return fallback
             return try {
@@ -323,7 +270,6 @@ public class RedwireConn internal constructor(
                 String(payload, StandardCharsets.UTF_8)
             }
         }
-
         private fun parseJson(payload: ByteArray, label: String): JsonNode {
             return try {
                 MAPPER.readTree(payload)
@@ -331,28 +277,20 @@ public class RedwireConn internal constructor(
                 throw RedDBException.ProtocolError("$label: invalid JSON: ${e.message}")
             }
         }
-
         private fun textField(node: JsonNode?, name: String): String? {
             if (node == null || !node.isObject) return null
             val v = node.get(name)
             return if (v != null && v.isTextual) v.asText() else null
         }
-
         private fun featuresField(node: JsonNode?, fallback: Int): Int {
             if (node == null || !node.isObject) return fallback
             val v = node.get("features")
             return if (v != null && v.isNumber) v.asInt() else fallback
         }
     }
-
-    // ---------------------------------------------------------------
-    // Conn methods
-    // ---------------------------------------------------------------
-
     override suspend fun query(sql: String): ByteArray =
         if (supportsParams()) sendQuery(MessageKind.QueryWithParams, ValueCodec.encodeQueryWithParams(sql, emptyArray()), "query")
         else sendQuery(MessageKind.Query, sql.toByteArray(StandardCharsets.UTF_8), "query")
-
     override suspend fun query(sql: String, vararg params: Any?): ByteArray {
         if (params.isEmpty()) {
             return query(sql)
@@ -364,12 +302,10 @@ public class RedwireConn internal constructor(
         }
         return sendQuery(MessageKind.QueryWithParams, ValueCodec.encodeQueryWithParams(sql, params), "query")
     }
-
     override suspend fun topology(protocol: String): ObjectNode? {
         if ((serverFeatures and dev.reddb.TopologyCodec.FEATURE) == 0) return null
         return dev.reddb.TopologyCodec.decode(sendQuery(dev.reddb.TopologyCodec.KIND, protocol.toByteArray(StandardCharsets.US_ASCII), "topology"))
     }
-
     private suspend fun sendQuery(kind: Int, payload: ByteArray, label: String): ByteArray = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureOpen()
@@ -393,7 +329,6 @@ public class RedwireConn internal constructor(
             }
         }
     }
-
     override suspend fun insert(collection: String, payload: Any) {
         val body = MAPPER.createObjectNode().apply {
             put("collection", collection)
@@ -401,7 +336,6 @@ public class RedwireConn internal constructor(
         }
         sendInsert(body)
     }
-
     override suspend fun bulkInsert(collection: String, rows: List<Any?>) {
         val body = MAPPER.createObjectNode().apply {
             put("collection", collection)
@@ -409,7 +343,6 @@ public class RedwireConn internal constructor(
         }
         sendInsert(body)
     }
-
     private suspend fun sendInsert(body: ObjectNode) = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureOpen()
@@ -434,7 +367,6 @@ public class RedwireConn internal constructor(
             }
         }
     }
-
     override suspend fun get(collection: String, id: String): ByteArray = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureOpen()
@@ -462,7 +394,6 @@ public class RedwireConn internal constructor(
             }
         }
     }
-
     override suspend fun delete(collection: String, id: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureOpen()
@@ -490,7 +421,6 @@ public class RedwireConn internal constructor(
             }
         }
     }
-
     override suspend fun ping() = withContext(Dispatchers.IO) {
         mutex.withLock {
             ensureOpen()
@@ -508,11 +438,9 @@ public class RedwireConn internal constructor(
             }
         }
     }
-
     override fun close() {
         if (closed) return
         closed = true
-        // Best-effort Bye + close. Block briefly on the suspend write via runBlocking.
         try {
             kotlinx.coroutines.runBlocking {
                 val corr = nextCorrelation.getAndIncrement()
@@ -523,14 +451,10 @@ public class RedwireConn internal constructor(
         } catch (_: Throwable) { /* ignore */ }
         runCatching { owner.close() }
     }
-
     private fun ensureOpen() {
         check(!closed) { "RedwireConn is closed" }
     }
-
-    /** Outcome of a successful handshake — exposed mostly for tests. */
     public class HandshakeResult(public val sessionId: String, public val features: Int = 0)
-
     public fun supportsParams(): Boolean =
         (serverFeatures and Frame.FEATURE_PARAMS) == Frame.FEATURE_PARAMS
 }

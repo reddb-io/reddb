@@ -22,14 +22,14 @@ pub(super) fn with_token<T>(message: T, token: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     request.metadata_mut().insert(
         "authorization",
-        format!("Bearer {token}").parse().expect("metadata"),
+        format!("Bearer {token}").parse().expect(""),
     );
     request
 }
 
 pub(super) async fn connect(port: u16) -> RedDbClient<Channel> {
     let endpoint = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
-        .expect("endpoint")
+        .expect("")
         .timeout(Duration::from_secs(30));
     for _ in 0..500 {
         if let Ok(channel) = endpoint.connect().await {
@@ -37,7 +37,7 @@ pub(super) async fn connect(port: u16) -> RedDbClient<Channel> {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("gRPC server never came up on port {port}");
+    panic!("{port}");
 }
 
 #[tokio::test]
@@ -49,7 +49,6 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
     ] {
         runtime.execute_query(statement).expect(statement);
     }
-
     let auth = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -60,8 +59,8 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
         r#"{"id":"may_call","version":1,"statements":[{"effect":"allow","actions":["write"],"resources":["command:*"]}]}"#,
         r#"{"id":"may_insert","version":1,"statements":[{"effect":"allow","actions":["insert","select"],"resources":["collection:*","table:*"]}]}"#,
     ] {
-        auth.put_policy(Policy::from_json_str(policy).expect("policy"))
-            .expect("put policy");
+        auth.put_policy(Policy::from_json_str(policy).expect(""))
+            .expect("");
     }
     let users: [(&str, Role, &[&str]); 4] = [
         ("no_grant", Role::Write, &[]),
@@ -70,16 +69,15 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
         ("inserter", Role::Write, &["may_call", "may_insert"]),
     ];
     for (name, role, policies) in users {
-        auth.create_user(name, PASSWORD, role).expect("user");
+        auth.create_user(name, PASSWORD, role).expect("");
         for policy in policies {
             auth.attach_policy(PrincipalRef::User(UserId::platform(name)), policy)
-                .expect("attach policy");
+                .expect("");
         }
     }
     runtime.set_auth_store(Arc::clone(&auth));
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let port = listener.local_addr().expect("gRPC address").port();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+    let port = listener.local_addr().expect("").port();
     let server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions {
@@ -89,16 +87,15 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
         Arc::clone(&auth),
     );
     let server = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     let mut client = connect(port).await;
-
     let count = |table: &str| {
         runtime
             .db()
             .store()
             .get_collection(table)
-            .expect("table")
+            .expect("")
             .count()
     };
     let mut next_id = 0_i64;
@@ -109,7 +106,7 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
         ("caller", false),
         ("inserter", true),
     ] {
-        let token = auth.authenticate(name, PASSWORD).expect("login").token;
+        let token = auth.authenticate(name, PASSWORD).expect("").token;
         for table in ["keyed", "plain"] {
             for rows in [1_usize, 2] {
                 for rpc in ["BulkInsertBinary", "BulkCreateRows", "BatchInsert"] {
@@ -179,5 +176,5 @@ async fn grpc_bulk_inserts_need_the_insert_permission() {
         }
     }
     server.abort();
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }

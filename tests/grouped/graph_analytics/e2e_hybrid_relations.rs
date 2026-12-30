@@ -4,8 +4,7 @@ use reddb::application::{
 };
 use reddb::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
 use reddb::runtime::{RuntimeFilter, RuntimeFilterValue, RuntimeGraphPattern, RuntimeQueryWeights};
-use reddb::storage::EntityKind;
-use reddb::storage::QueryResult;
+use reddb::storage::{EntityKind, QueryResult};
 use reddb::RedDBRuntime;
 
 const CONNECTION: u64 = 9601;
@@ -97,7 +96,7 @@ fn labels(result: &QueryResult) -> Vec<String> {
         .iter()
         .map(|item| match &item.entity.kind {
             EntityKind::GraphNode(node) => node.label.clone(),
-            _ => panic!("expected node"),
+            _ => panic!(),
         })
         .collect()
 }

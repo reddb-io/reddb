@@ -39,7 +39,7 @@ fn runtime() -> RedDBRuntime {
 }
 
 fn runtime_with(options: RedDBOptions) -> RedDBRuntime {
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     for sql in SETUP {
         run(&runtime, sql);
     }
@@ -155,16 +155,16 @@ fn a_cached_answer_never_misses_a_write() {
     for (read, write) in cases {
         let runtime = runtime();
         let before = answer(&runtime, read);
-        assert_eq!(answer(&runtime, read), before, "{read}");
+        assert_eq!(answer(&runtime, read), before);
         run(&runtime, write);
         let after = answer(&runtime, read);
         let now = computed(&runtime, read, 2);
-        assert_ne!(now, before, "`{write}` must change `{read}`");
+        assert_ne!(now, before);
         if after != now {
             old.push(format!("{read}  after  {write}"));
         }
     }
-    assert!(old.is_empty(), "old answers:\n{}", old.join("\n"));
+    assert!(old.is_empty());
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn a_cached_match_drops_an_expired_node() {
     assert_eq!(answer(&runtime, PEOPLE).len(), 2);
     let deadline = Instant::now() + Duration::from_secs(20);
     for spaces in 2.. {
-        assert!(Instant::now() < deadline, "the node must expire");
+        assert!(Instant::now() < deadline);
         if computed(&runtime, PEOPLE, spaces).len() == 1 {
             break;
         }
@@ -203,15 +203,15 @@ fn an_answer_read_inside_a_transaction_is_not_cached() {
             on(1, "BEGIN");
             on(1, write);
             for sql in [read, &first_read_inside] {
-                assert_ne!(on(1, sql), before, "{sql}: the writer sees its write");
-                assert_eq!(on(2, sql), before, "{sql}: nobody else does");
+                assert_ne!(on(1, sql), before);
+                assert_eq!(on(2, sql), before);
             }
             on(1, end);
             let now = computed(&runtime, read, 2);
-            assert_eq!(now == before, end == "ROLLBACK", "{read}: {end}");
+            assert_eq!(now == before, end == "ROLLBACK");
             for sql in [read, &first_read_inside] {
                 for connection in [1, 2] {
-                    assert_eq!(on(connection, sql), now, "{sql}: after {end}");
+                    assert_eq!(on(connection, sql), now);
                 }
             }
         }
@@ -231,7 +231,7 @@ fn the_clock_does_not_stand_still() {
     ] {
         let first = answer(&runtime, read);
         std::thread::sleep(Duration::from_millis(20));
-        assert_ne!(answer(&runtime, read), first, "{read}");
+        assert_ne!(answer(&runtime, read), first);
     }
 }
 
@@ -243,14 +243,14 @@ fn warm(runtime: &RedDBRuntime, sql: &str) {
         if runtime.result_cache_metrics().0 > hits {
             return;
         }
-        assert!(Instant::now() < deadline, "never cached: {sql}");
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
 #[test]
 fn answers_are_still_cached() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     for options in [
         RedDBOptions::in_memory(),
         RedDBOptions::persistent(directory.path().join("data.rdb")),
@@ -290,6 +290,6 @@ fn a_write_to_another_table_keeps_a_cached_read() {
             run(&runtime, read);
         }
         let kept = runtime.result_cache_metrics().0 - hits;
-        assert!(kept >= WRITES * 9 / 10, "{read}: {kept} of {WRITES}");
+        assert!(kept >= WRITES * 9 / 10);
     }
 }

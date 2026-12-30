@@ -16,7 +16,6 @@ mod tests {
     use crate::storage::engine::pager::Pager;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-
     fn temp_db_path() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -28,21 +27,18 @@ mod tests {
         ));
         path
     }
-
     fn cleanup(path: &std::path::Path) {
         let _ = std::fs::remove_file(path);
         for sidecar in reddb_file::layout::pager_shadow_sidecar_paths(path) {
             let _ = std::fs::remove_file(sidecar);
         }
     }
-
     fn fresh_pager() -> (Pager, PathBuf) {
         let path = temp_db_path();
         cleanup(&path);
         let pager = Pager::open_default(&path).unwrap();
         (pager, path)
     }
-
     #[test]
     fn inline_raw_round_trip_below_compression_threshold() {
         let (pager, path) = fresh_pager();
@@ -60,7 +56,6 @@ mod tests {
         assert_eq!(decoded, value);
         cleanup(&path);
     }
-
     #[test]
     fn inline_raw_at_exact_compression_threshold() {
         let (pager, path) = fresh_pager();
@@ -76,7 +71,6 @@ mod tests {
         assert_eq!(decode(&pager, &stored).unwrap(), value);
         cleanup(&path);
     }
-
     #[test]
     fn compressible_above_threshold_inlines_compressed() {
         let (pager, path) = fresh_pager();
@@ -92,15 +86,11 @@ mod tests {
                 ..
             }
         ));
-        assert!(
-            stored.len() <= 1 + OVERFLOW_THRESHOLD,
-            "compressed cell must fit inline budget"
-        );
+        assert!(stored.len() <= 1 + OVERFLOW_THRESHOLD);
         let decoded = decode(&pager, &stored).unwrap();
         assert_eq!(decoded, value);
         cleanup(&path);
     }
-
     #[test]
     fn incompressible_above_threshold_spills_raw() {
         let (pager, path) = fresh_pager();
@@ -127,7 +117,6 @@ mod tests {
         assert_eq!(decoded, value);
         cleanup(&path);
     }
-
     #[test]
     fn value_above_max_rejected_without_allocation() {
         let (pager, path) = fresh_pager();
@@ -136,23 +125,20 @@ mod tests {
         let err = encode(&pager, &value).unwrap_err();
         assert!(matches!(err, ValueLayoutError::ValueTooLarge(_)));
         let after = pager.page_count().unwrap();
-        assert_eq!(before, after, "rejected value must not allocate pages");
+        assert_eq!(before, after);
         cleanup(&path);
     }
-
     #[test]
     fn pointer_head_extracts_head_id_only_for_pointer_cells() {
         let inline = reddb_file::encode_btree_inline_raw(&[1, 2, 3]);
         assert_eq!(pointer_head(&inline), None);
         let inline_compressed = reddb_file::encode_btree_inline_compressed(&[0, 0, 0, 5]);
         assert_eq!(pointer_head(&inline_compressed), None);
-
         let cell = reddb_file::encode_btree_pointer(0x0102_0304, 0, false);
         assert_eq!(pointer_head(&cell), Some(0x0102_0304));
         let compressed_cell = reddb_file::encode_btree_pointer(0x0102_0304, 0, true);
         assert_eq!(pointer_head(&compressed_cell), Some(0x0102_0304));
     }
-
     #[test]
     fn empty_value_round_trips() {
         let (pager, path) = fresh_pager();

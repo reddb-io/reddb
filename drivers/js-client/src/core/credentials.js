@@ -1,25 +1,19 @@
 import { login } from './auth.js'
 import { RedDBError } from './errors.js'
-
 export {
   LOGIN_RATE_LIMITED, DEFAULT_RETRY_AFTER_MS, MIN_RETRY_AFTER_MS, MAX_RETRY_AFTER_MS, parseRetryAfter,
 } from './auth.js'
-
 const REFRESH_MARGIN_FLOOR_MS = 60_000
 const MIN_SESSION_TTL_MS = 60_000
 const BACKOFF_BASE_MS = 1_000
 const BACKOFF_CAP_MS = 30_000
 export const FRESH_TOKEN_WINDOW_MS = 30_000
-
 export const CREDENTIALS = Symbol('reddb.credentials')
-
 const AUTH_FAILURE = new Set(['HTTP_401', 'GRPC_16', 'AUTH_REFUSED', 'UNAUTHENTICATED', 'UNAUTHORIZED'])
 export const isAuthFailure = (error) => AUTH_FAILURE.has(error?.code)
-
 export function fullJitterBackoff(attempt, random = Math.random, base = BACKOFF_BASE_MS, cap = BACKOFF_CAP_MS) {
   return Math.floor(random() * Math.min(cap, base * 2 ** attempt))
 }
-
 export class StaticCredentials {
   constructor(token) { this.value = token }
   get renewable() { return false }
@@ -27,7 +21,6 @@ export class StaticCredentials {
   async renew() { return this.value }
   accepted() {}
 }
-
 export class SessionCredentials {
   constructor({ loginUrl, username, password, login: loginFn = login, now = Date.now, random = Math.random }) {
     this.loginUrl = loginUrl
@@ -43,9 +36,7 @@ export class SessionCredentials {
     this.freshRejections = 0
     this.lastError = null
   }
-
   get renewable() { return true }
-
   async token() {
     const current = this.current
     const now = this.now()
@@ -55,14 +46,12 @@ export class SessionCredentials {
     }
     return this.acquire()
   }
-
   accepted(token) {
     const current = this.current
     if (current?.token !== token || current.accepted) return
     current.accepted = true
     this.freshRejections = 0
   }
-
   async renew(stale, error = null) {
     const current = this.current
     if (current?.token === stale && !current.invalid) {
@@ -83,12 +72,10 @@ export class SessionCredentials {
     }
     return this.token()
   }
-
   valid(now) {
     const current = this.current
     return current && !current.invalid && now < current.expiresAt ? current.token : null
   }
-
   acquire() {
     if (this.inflight) return this.inflight
     const now = this.now()
@@ -99,7 +86,6 @@ export class SessionCredentials {
     this.inflight = this.login().finally(() => { this.inflight = null })
     return this.inflight
   }
-
   async login() {
     let session
     try {
@@ -131,7 +117,6 @@ export class SessionCredentials {
     return session.token
   }
 }
-
 export class CredentialPool {
   constructor(auth = {}, hooks = {}) {
     this.auth = auth
@@ -139,7 +124,6 @@ export class CredentialPool {
     this.static = auth.token ? new StaticCredentials(auth.token) : null
     this.sessions = new Map()
   }
-
   session(loginUrl) {
     if (this.static) return this.static
     const { username, password } = this.auth
@@ -153,14 +137,12 @@ export class CredentialPool {
     return session
   }
 }
-
 const bound = new WeakMap()
 export function bindCredentials(client, credentials) {
   if (credentials && client && typeof client === 'object') bound.set(client, credentials)
   return client
 }
 export const credentialsOf = (client) => bound.get(client) ?? null
-
 export async function withSessionToken(credentials, open) {
   if (!credentials) return open(null)
   const token = await credentials.token()

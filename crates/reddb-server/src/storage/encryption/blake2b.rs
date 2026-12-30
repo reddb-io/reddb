@@ -42,14 +42,11 @@ impl Blake2b {
     pub fn new(out_len: usize) -> Self {
         Self::new_keyed(out_len, &[])
     }
-
     pub fn new_keyed(out_len: usize, key: &[u8]) -> Self {
         assert!(out_len > 0 && out_len <= 64);
         assert!(key.len() <= 64);
-
         let mut h = IV;
         h[0] ^= 0x01010000 ^ ((key.len() as u64) << 8) ^ (out_len as u64);
-
         let mut state = Self {
             h,
             t: [0, 0],
@@ -58,19 +55,15 @@ impl Blake2b {
             buf_len: 0,
             out_len,
         };
-
         if !key.is_empty() {
             state.update(key);
             state.buf_len = 128;
         }
-
         state
     }
-
     pub fn update(&mut self, data: &[u8]) {
         let mut offset = 0;
         let mut len = data.len();
-
         while len > 0 {
             if self.buf_len == 128 {
                 self.t[0] = self.t[0].wrapping_add(128);
@@ -80,42 +73,33 @@ impl Blake2b {
                 self.compress();
                 self.buf_len = 0;
             }
-
             let space = 128 - self.buf_len;
             let chunk = if len < space { len } else { space };
-
             self.buf[self.buf_len..self.buf_len + chunk]
                 .copy_from_slice(&data[offset..offset + chunk]);
-
             self.buf_len += chunk;
             offset += chunk;
             len -= chunk;
         }
     }
-
     pub fn finalize(mut self) -> Vec<u8> {
         self.t[0] = self.t[0].wrapping_add(self.buf_len as u64);
         if self.t[0] < self.buf_len as u64 {
             self.t[1] = self.t[1].wrapping_add(1);
         }
-
         self.f[0] = !0;
         for i in self.buf_len..128 {
             self.buf[i] = 0;
         }
-
         self.compress();
-
         let mut out = Vec::with_capacity(self.out_len);
         for i in 0..8 {
             let bytes = self.h[i].to_le_bytes();
             out.extend_from_slice(&bytes);
         }
-
         out.truncate(self.out_len);
         out
     }
-
     fn compress(&mut self) {
         let mut v = [0u64; 16];
         let mut m = [0u64; 16];
@@ -124,7 +108,6 @@ impl Blake2b {
         }
         v[0..8].copy_from_slice(&self.h);
         v[8..16].copy_from_slice(&IV);
-
         v[12] ^= self.t[0];
         v[13] ^= self.t[1];
         v[14] ^= self.f[0];
@@ -151,7 +134,6 @@ fn mix(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64
     v[d] = (v[d] ^ v[a]).rotate_right(32);
     v[c] = v[c].wrapping_add(v[d]);
     v[b] = (v[b] ^ v[c]).rotate_right(24);
-
     v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
     v[d] = (v[d] ^ v[a]).rotate_right(16);
     v[c] = v[c].wrapping_add(v[d]);
@@ -162,7 +144,6 @@ fn mix(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64
 mod tests {
     use super::*;
     use reddb_types::encoding::hex;
-
     #[test]
     fn test_blake2b_empty() {
         let mut hasher = Blake2b::new(64);
@@ -171,7 +152,6 @@ mod tests {
         let expected = hex::decode("786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce").unwrap();
         assert_eq!(hash, expected);
     }
-
     #[test]
     fn test_blake2b_hello() {
         let mut hasher = Blake2b::new(64);
@@ -180,7 +160,6 @@ mod tests {
         let expected = hex::decode("a2764d133a16816b5847a737a786f2ece4c148095c5faa73e24b4cc5d666c3e45ec271504e14dc6127ddfce4e144fb23b91a6f7b04b53d695502290722953b0f").unwrap();
         assert_eq!(hash, expected);
     }
-
     #[test]
     fn test_blake2b_keyed() {
         let key = b"secret key";

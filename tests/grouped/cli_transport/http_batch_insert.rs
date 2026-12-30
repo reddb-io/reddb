@@ -17,7 +17,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 fn isolated_runtime(tag: &str) -> (support::TempDataDir, RedDBRuntime) {
     let dir = support::temp_data_dir(&format!("batch-http-{tag}"));
     let opts = RedDBOptions::in_memory().with_data_path(dir.join("data.rdb"));
-    let rt = RedDBRuntime::with_options(opts).expect("runtime");
+    let rt = RedDBRuntime::with_options(opts).expect("");
     (dir, rt)
 }
 
@@ -25,7 +25,7 @@ fn spawn_server(tag: &str) -> (support::TempDataDir, String) {
     std::env::remove_var("RED_ADMIN_TOKEN");
     let (dir, rt) = isolated_runtime(tag);
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         let _ = server.serve_on(listener);
@@ -34,7 +34,7 @@ fn spawn_server(tag: &str) -> (support::TempDataDir, String) {
     let addr = addr.to_string();
     let ddl = r#"{"query": "CREATE TABLE events (id INTEGER, name TEXT)"}"#;
     let (status, body) = http_post(&addr, "/query", ddl, None);
-    assert_eq!(status, 200, "ddl failed: {body}");
+    assert_eq!(status, 200);
     (dir, addr)
 }
 
@@ -58,7 +58,7 @@ fn spawn_server_process(path: &Path, port: u16) -> ServerProcess {
         .args([
             "server",
             "--path",
-            path.to_str().expect("utf-8 database path"),
+            path.to_str().expect(""),
             "--http",
             "--http-bind",
             &format!("127.0.0.1:{port}"),
@@ -70,7 +70,7 @@ fn spawn_server_process(path: &Path, port: u16) -> ServerProcess {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn red server");
+        .expect("");
     ServerProcess(child)
 }
 
@@ -81,23 +81,20 @@ use free_port::free_port;
 fn wait_until_listening(process: &mut ServerProcess, addr: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        assert!(
-            process.0.try_wait().expect("poll red server").is_none(),
-            "red server exited before binding {addr}"
-        );
+        assert!(process.0.try_wait().expect("").is_none());
         if TcpStream::connect(addr).is_ok() {
             let (status, _) = http_get(addr, "/health/ready");
             if status == 200 {
                 return;
             }
         }
-        assert!(Instant::now() < deadline, "red server did not bind {addr}");
+        assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(25));
     }
 }
 
 fn http_post(addr: &str, path: &str, body: &str, idempotency_key: Option<&str>) -> (u16, String) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -124,7 +121,7 @@ fn http_post(addr: &str, path: &str, body: &str, idempotency_key: Option<&str>) 
 }
 
 fn http_get(addr: &str, path: &str) -> (u16, String) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -159,14 +156,13 @@ fn batch_happy_path_commits_every_row() {
         {"fields": {"id": 3, "name": "gamma"}}
     ]"#;
     let (status, response) = http_post(&addr, "/collections/events/batch", body, None);
-    assert_eq!(status, 200, "{response}");
-    assert!(response.contains("\"count\":3"), "{response}");
-
+    assert_eq!(status, 200);
+    assert!(response.contains("\"count\":3"));
     let (scan_status, scan_body) = http_get(&addr, "/collections/events/scan");
-    assert_eq!(scan_status, 200, "{scan_body}");
-    assert!(scan_body.contains("alpha"), "{scan_body}");
-    assert!(scan_body.contains("beta"), "{scan_body}");
-    assert!(scan_body.contains("gamma"), "{scan_body}");
+    assert_eq!(scan_status, 200);
+    assert!(scan_body.contains("alpha"));
+    assert!(scan_body.contains("beta"));
+    assert!(scan_body.contains("gamma"));
 }
 
 #[test]
@@ -174,18 +170,14 @@ fn batch_idempotency_key_replay_does_not_re_execute() {
     let (_dir, addr) = spawn_server("idem");
     let body1 = r#"[{"fields": {"id": 10, "name": "only-once"}}]"#;
     let (s1, r1) = http_post(&addr, "/collections/events/batch", body1, Some("k-abc"));
-    assert_eq!(s1, 200, "{r1}");
+    assert_eq!(s1, 200);
     let body2 = r#"[{"fields": {"id": 99, "name": "should-not-land"}}]"#;
     let (s2, r2) = http_post(&addr, "/collections/events/batch", body2, Some("k-abc"));
-    assert_eq!(s2, 200, "{r2}");
-    assert_eq!(r1, r2, "replay must echo the prior body byte-for-byte");
-
+    assert_eq!(s2, 200);
+    assert_eq!(r1, r2);
     let (_, scan_body) = http_get(&addr, "/collections/events/scan");
-    assert!(scan_body.contains("only-once"), "{scan_body}");
-    assert!(
-        !scan_body.contains("should-not-land"),
-        "replay re-executed: {scan_body}"
-    );
+    assert!(scan_body.contains("only-once"));
+    assert!(!scan_body.contains("should-not-land"));
 }
 
 #[test]
@@ -208,26 +200,15 @@ fn concurrent_retries_with_one_key_commit_once() {
             )
         }));
     }
-
     let responses: Vec<_> = handles
         .into_iter()
-        .map(|handle| handle.join().expect("batch request thread"))
+        .map(|handle| handle.join().expect(""))
         .collect();
-    assert!(
-        responses.iter().all(|(status, _)| *status == 200),
-        "all retries must observe success: {responses:?}"
-    );
-    assert!(
-        responses.iter().all(|(_, body)| body == &responses[0].1),
-        "all retries must replay one response: {responses:?}"
-    );
-
+    assert!(responses.iter().all(|(status, _)| *status == 200));
+    assert!(responses.iter().all(|(_, body)| body == &responses[0].1));
     let (scan_status, scan_body) = http_get(&addr, "/collections/events/scan");
-    assert_eq!(scan_status, 200, "{scan_body}");
-    assert!(
-        scan_body.contains("\"total\":1"),
-        "concurrent retries committed more than one row: {scan_body}"
-    );
+    assert_eq!(scan_status, 200);
+    assert!(scan_body.contains("\"total\":1"));
 }
 
 #[test]
@@ -235,7 +216,6 @@ fn same_key_in_two_databases_does_not_cross_contaminate() {
     let (_first_dir, first_addr) = spawn_server("idem-db-one");
     let (_second_dir, second_addr) = spawn_server("idem-db-two");
     let key = Some("same-token-different-databases");
-
     let (first_status, _) = http_post(
         &first_addr,
         "/collections/events/batch",
@@ -250,13 +230,12 @@ fn same_key_in_two_databases_does_not_cross_contaminate() {
     );
     assert_eq!(first_status, 200);
     assert_eq!(second_status, 200);
-
     let (_, first_scan) = http_get(&first_addr, "/collections/events/scan");
     let (_, second_scan) = http_get(&second_addr, "/collections/events/scan");
-    assert!(first_scan.contains("database-one"), "{first_scan}");
-    assert!(!first_scan.contains("database-two"), "{first_scan}");
-    assert!(second_scan.contains("database-two"), "{second_scan}");
-    assert!(!second_scan.contains("database-one"), "{second_scan}");
+    assert!(first_scan.contains("database-one"));
+    assert!(!first_scan.contains("database-two"));
+    assert!(second_scan.contains("database-two"));
+    assert!(!second_scan.contains("database-one"));
 }
 
 #[test]
@@ -265,7 +244,6 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
     let path = dir.join("data.rdb");
     let port = free_port();
     let addr = format!("127.0.0.1:{port}");
-
     let mut first = spawn_server_process(&path, port);
     wait_until_listening(&mut first, &addr);
     let (ddl_status, ddl_body) = http_post(
@@ -274,8 +252,7 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
         r#"{"query": "CREATE TABLE events (id INTEGER, name TEXT)"}"#,
         None,
     );
-    assert_eq!(ddl_status, 200, "{ddl_body}");
-
+    assert_eq!(ddl_status, 200);
     let first_body = r#"[{"fields": {"id": 10, "name": "committed-before-response-loss"}}]"#;
     let (first_status, first_response) = http_post(
         &addr,
@@ -283,14 +260,13 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
         first_body,
         Some("lost-response-token"),
     );
-    assert_eq!(first_status, 200, "{first_response}");
-
+    assert_eq!(first_status, 200);
     let wal_path = reddb_file::unified_wal_path(&path);
     let atomic_batch = WalReader::open(&wal_path)
-        .expect("open database WAL")
+        .expect("")
         .iter()
         .collect::<Result<Vec<_>, _>>()
-        .expect("decode database WAL")
+        .expect("")
         .into_iter()
         .find_map(|(_, record)| match record {
             WalRecord::TxCommitBatch { actions, .. }
@@ -302,15 +278,11 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
             }
             _ => None,
         })
-        .expect("batch insert must be represented by one transaction commit record");
-    assert!(
-        atomic_batch
-            .iter()
-            .any(|action| contains_bytes(action, b"red.batch.idempotency")),
-        "the committed rows and durable idempotency receipt must share one TxCommitBatch"
-    );
+        .expect("");
+    assert!(atomic_batch
+        .iter()
+        .any(|action| contains_bytes(action, b"red.batch.idempotency")));
     first.stop();
-
     let mut second = spawn_server_process(&path, port);
     wait_until_listening(&mut second, &addr);
     let retry_body = r#"[{"fields": {"id": 99, "name": "must-not-be-inserted"}}]"#;
@@ -320,22 +292,12 @@ fn committed_batch_retry_on_restarted_process_replays_without_duplicate() {
         retry_body,
         Some("lost-response-token"),
     );
-    assert_eq!(retry_status, 200, "{retry_response}");
-    assert_eq!(
-        retry_response, first_response,
-        "a retry on another process must replay the committed response"
-    );
-
+    assert_eq!(retry_status, 200);
+    assert_eq!(retry_response, first_response);
     let (scan_status, scan_body) = http_get(&addr, "/collections/events/scan");
-    assert_eq!(scan_status, 200, "{scan_body}");
-    assert!(
-        scan_body.contains("committed-before-response-loss"),
-        "{scan_body}"
-    );
-    assert!(
-        !scan_body.contains("must-not-be-inserted"),
-        "retry duplicated the committed operation after restart: {scan_body}"
-    );
+    assert_eq!(scan_status, 200);
+    assert!(scan_body.contains("committed-before-response-loss"));
+    assert!(!scan_body.contains("must-not-be-inserted"));
 }
 
 #[test]
@@ -347,13 +309,9 @@ fn batch_row_failure_rolls_back_whole_batch() {
         {"fields": {"id": 3, "name": "third"}}
     ]"#;
     let (status, response) = http_post(&addr, "/collections/events/batch", body, None);
-    assert_eq!(status, 400, "{response}");
-    assert!(response.contains("\"row_index\":1"), "{response}");
-    assert!(response.contains("RowParseFailure"), "{response}");
-
+    assert_eq!(status, 400);
+    assert!(response.contains("\"row_index\":1"));
+    assert!(response.contains("RowParseFailure"));
     let (_, scan_body) = http_get(&addr, "/collections/events/scan");
-    assert!(
-        !scan_body.contains("\"name\":\"first\""),
-        "row 0 leaked despite row 1 failure: {scan_body}"
-    );
+    assert!(!scan_body.contains("\"name\":\"first\""));
 }

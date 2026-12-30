@@ -7,7 +7,6 @@ export class UnsupportedPlatformError extends Error {
     this.arch = arch
   }
 }
-
 export function composeAssetName({ platform, arch, binName }) {
   if (typeof binName !== 'string' || binName === '') {
     throw new TypeError('composeAssetName: `binName` must be a non-empty string')

@@ -1,7 +1,79 @@
+use super::checkpoint_wal::{CheckpointWalBatch, PreparedBulkWalAction, WalRowReference};
+use super::publication_fence::PublicationFenceGuard;
+use super::result_cache_epoch::ResultCacheEpochGuard;
+use super::wal_archive_tap::WalArchiveTap;
 use super::*;
-use crate::api::DurabilityMode;
+use crate::api::{DurabilityMode, GroupCommitOptions};
+use crate::storage::embedded::{
+    EmbeddedCommitSession, EmbeddedSnapshotFence, PendingEmbeddedAppend,
+};
+use crate::storage::engine::pager::PageOwnershipRecorder;
+use crate::storage::wal::reader::WalIterator;
+use crate::storage::wal::record::WAL_DEFAULT_TERM;
 use crate::storage::wal::{WalReader, WalRecord, WalWriter};
+use crate::storage::EmbeddedRdbArtifact;
+use reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE;
 use reddb_engine::storage::resident_file::EMBEDDED_WAL_HEADROOM_LIMIT;
+use reddb_engine::storage::store_wal::StoreReplayTarget;
+#[cfg(test)]
+use reddb_file::layout::unified_wal_path;
+use reddb_file::page_ownership_journal::{self as po_journal, PageOwnershipRecord};
+use reddb_file::{self as rf, file_format as ff, WAL_FILE_HEADER_BYTES};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+fn io_other(err: impl std::fmt::Display) -> io::Error {
+    io::Error::other(err.to_string())
+}
+
+fn store_io(err: impl std::fmt::Display) -> StoreError {
+    StoreError::Io(io_other(err))
+}
+
+fn replay_action_err(err: impl std::fmt::Display) -> io::Error {
+    io::Error::other(format!("failed to replay store wal action: {err}"))
+}
+
+fn open_wal_if_exists(path: &Path) -> io::Result<Option<WalReader>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    match WalReader::open(path) {
+        Ok(r) => Ok(Some(r)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn is_ownership_wal_record(r: &WalRecord) -> bool {
+    matches!(
+        r,
+        WalRecord::PageOwnership { .. } | WalRecord::FullPageImage { .. }
+    )
+}
+
+fn is_runtime_wal_record(r: &WalRecord) -> bool {
+    matches!(
+        r,
+        WalRecord::ProbabilisticDelta { .. } | WalRecord::VectorInsert { .. }
+    )
+}
+
+type WalEpochGuard = parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>;
+type EnqueuedPagedWal = (
+    WalEpochGuard,
+    usize,
+    u64,
+    u64,
+    u64,
+    Option<u64>,
+    CheckpointWalBatch,
+);
 
 const EMBEDDED_WAL_DYNAMIC_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const EMBEDDED_WAL_BURST_WINDOW: Duration = Duration::from_secs(5);
@@ -54,12 +126,6 @@ fn compute_embedded_wal_growth_capacity(
         headroom.max(batch_amortized).max(encoded_len)
     }
 }
-use std::cell::RefCell;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-
 #[path = "checkpoint_undo.rs"]
 mod checkpoint_undo;
 
@@ -70,35 +136,33 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
         .map_err(|_| io::Error::other("WAL prefix exceeds addressable memory"))?;
     let mut bytes = vec![0u8; length];
     file.read_exact(&mut bytes)?;
-    let header_len = reddb_file::WAL_FILE_HEADER_BYTES;
-    if bytes.len() < header_len {
-        return Err(io::Error::other("WAL prefix is shorter than its header"));
-    }
-    let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
-    header.copy_from_slice(&bytes[..header_len]);
-    let version = reddb_file::decode_wal_file_header(&header)?.version;
+    crate::bail_if!(
+        bytes.len() < WAL_FILE_HEADER_BYTES,
+        io::Error::other("WAL prefix is shorter than its header")
+    );
+    let mut header = [0u8; WAL_FILE_HEADER_BYTES];
+    header.copy_from_slice(&bytes[..WAL_FILE_HEADER_BYTES]);
+    let version = rf::decode_wal_file_header(&header)?.version;
     let mut output = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(destination)?;
-    let out_header = if version == reddb_file::WAL_FILE_VERSION_V4 {
-        reddb_file::encode_wal_file_header()
+    let out_header = if version == rf::WAL_FILE_VERSION_V4 {
+        rf::encode_wal_file_header()
     } else {
         header
     };
     output.write_all(&out_header)?;
-    let mut position = header_len;
+    let mut position = WAL_FILE_HEADER_BYTES;
     while position < bytes.len() {
         let mut cursor = io::Cursor::new(&bytes[position..]);
         let Some((_, record)) = WalRecord::read_with_format_version(&mut cursor, version)? else {
             break;
         };
         let frame_end = position + cursor.position() as usize;
-        if matches!(record, WalRecord::PageOwnership { .. }) {
-            return Err(io::Error::other(
+        crate::bail_if!(matches!(record, WalRecord::PageOwnership { .. }), io::Error::other(
                 "WAL holds an in-flight page ownership epoch; retry the generation after the next checkpoint",
             ));
-        }
         if super::wal_archive_tap::archived_record(&record) {
             output.write_all(&bytes[position..frame_end])?;
         }
@@ -108,7 +172,7 @@ fn copy_logical_wal_prefix(source: &Path, end: u64, destination: &Path) -> io::R
 }
 
 fn validate_incomplete_wal_tail(
-    records: &mut crate::storage::wal::reader::WalIterator,
+    records: &mut WalIterator,
     ownership_journal: &[u8],
 ) -> io::Result<()> {
     if ownership_journal.is_empty() {
@@ -128,7 +192,7 @@ struct NativeReplayTarget<'a> {
     update_btrees: bool,
 }
 
-impl reddb_engine::storage::store_wal::StoreReplayTarget for NativeReplayTarget<'_> {
+impl StoreReplayTarget for NativeReplayTarget<'_> {
     fn set_aux_metadata(&self, bytes: &[u8]) -> Result<(), StoreError> {
         let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(bytes)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
@@ -183,7 +247,6 @@ type WalMutex = parking_lot::Mutex<WalWriter>;
 
 type CommitStateMutex = parking_lot::Mutex<CommitState>;
 type CommitStateCondvar = parking_lot::Condvar;
-use std::time::{Duration, Instant};
 
 #[repr(align(128))]
 #[derive(Debug, Default)]
@@ -193,27 +256,22 @@ impl CachePaddedAtomicU64 {
     pub(crate) const fn new(value: u64) -> Self {
         Self(AtomicU64::new(value))
     }
-
     #[inline]
     pub(crate) fn load(&self, ordering: Ordering) -> u64 {
         self.0.load(ordering)
     }
-
     #[inline]
     pub(crate) fn store(&self, value: u64, ordering: Ordering) {
         self.0.store(value, ordering);
     }
-
     #[inline]
     pub(crate) fn fetch_add(&self, value: u64, ordering: Ordering) -> u64 {
         self.0.fetch_add(value, ordering)
     }
-
     #[inline]
     pub(crate) fn fetch_max(&self, value: u64, ordering: Ordering) -> u64 {
         self.0.fetch_max(value, ordering)
     }
-
     #[inline]
     pub(crate) fn fetch_update(
         &self,
@@ -245,11 +303,9 @@ impl TheseRows {
             truncations: rows.truncations(),
         })
     }
-
     fn are_in(&self, rows: &SegmentManager) -> bool {
         self.truncations == rows.truncations() && Arc::ptr_eq(&self.of, &rows.row_constraint_lock())
     }
-
     pub(crate) fn are_still_there(&self, store: &UnifiedStore) -> bool {
         store
             .get_collection(&self.collection)
@@ -277,6 +333,55 @@ fn actions_touch_op_dedup(actions: &[StoreWalAction]) -> bool {
     })
 }
 
+fn min_async_window_for_actions(
+    actions: &[StoreWalAction],
+    skip_range_cursor: bool,
+    lookup: impl Fn(&str) -> Option<u64>,
+) -> Option<u64> {
+    if actions.is_empty() || actions_touch_op_dedup(actions) {
+        return None;
+    }
+    let mut min_ms: Option<u64> = None;
+    let mut has_user = false;
+    for action in actions {
+        if skip_range_cursor
+            && matches!(
+                action,
+                StoreWalAction::UpsertEntityRecord { collection, .. }
+                    | StoreWalAction::DeleteEntityRecord { collection, .. }
+                    | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
+                    if collection == super::range_cursor::RANGE_CURSOR_COLLECTION
+            )
+        {
+            continue;
+        }
+        let Some(col) = collection_of_rows(action).filter(|c| !c.starts_with("red.")) else {
+            return None;
+        };
+        let ms = lookup(UnifiedStore::canonical_collection(col))?;
+        has_user = true;
+        min_ms = Some(min_ms.map_or(ms, |prev| prev.min(ms)));
+    }
+    has_user.then_some(min_ms?)
+}
+
+fn outside_tls_slot<T, S: 'static>(
+    key: &'static std::thread::LocalKey<RefCell<Option<S>>>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore<S: 'static>(
+        &'static std::thread::LocalKey<RefCell<Option<S>>>,
+        Option<S>,
+    );
+    impl<S: 'static> Drop for Restore<S> {
+        fn drop(&mut self) {
+            self.0.with(|cell| *cell.borrow_mut() = self.1.take());
+        }
+    }
+    let _restore = Restore(key, key.with(|cell| cell.borrow_mut().take()));
+    f()
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct DeferredStoreWalActions {
     pub(super) actions: Vec<StoreWalAction>,
@@ -295,13 +400,11 @@ impl DeferredStoreWalActions {
 
 pub(crate) struct StoreWalCaptureGuard<'a> {
     active: bool,
-    session: Option<&'a crate::storage::embedded::EmbeddedCommitSession>,
+    session: Option<&'a EmbeddedCommitSession>,
 }
 
 impl<'a> StoreWalCaptureGuard<'a> {
-    pub(crate) fn begin(
-        session: Option<&'a crate::storage::embedded::EmbeddedCommitSession>,
-    ) -> Self {
+    pub(crate) fn begin(session: Option<&'a EmbeddedCommitSession>) -> Self {
         assert!(
             !deferred_store_wal_capture_active(),
             "store WAL captures cannot nest"
@@ -312,7 +415,6 @@ impl<'a> StoreWalCaptureGuard<'a> {
             session,
         }
     }
-
     pub(crate) fn finish(mut self) -> DeferredStoreWalActions {
         let actions = take_deferred_store_wal_capture();
         self.active = false;
@@ -335,22 +437,21 @@ impl DeferredStoreWalActions {
     pub(crate) fn push(&mut self, action: StoreWalAction) {
         self.actions.push(action);
     }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.actions.is_empty()
     }
-
     pub(crate) fn take_inserted(&mut self) -> Vec<(String, Vec<EntityId>)> {
         std::mem::take(&mut self.inserted)
     }
-
     pub(crate) fn leave_out_inserted(&mut self, keep: &str) -> Vec<(String, Vec<EntityId>)> {
         let mut inserted = self.take_inserted();
-        inserted.retain(|(collection, _)| collection != keep);
-        let mut added = std::collections::HashMap::<&str, std::collections::HashSet<u64>>::new();
-        for (collection, ids) in &inserted {
-            let ids = ids.iter().map(|id| id.raw());
-            added.entry(collection).or_default().extend(ids);
+        inserted.retain(|(col, _)| col != keep);
+        let mut added = HashMap::<&str, HashSet<u64>>::new();
+        for (col, ids) in &inserted {
+            added
+                .entry(col)
+                .or_default()
+                .extend(ids.iter().map(|id| id.raw()));
         }
         let is_added = |collection: &str, record: &[u8]| {
             let id = StoreCommitCoordinator::record_entity_id(record);
@@ -374,14 +475,12 @@ impl DeferredStoreWalActions {
         });
         inserted
     }
-
     pub(crate) fn extend(&mut self, other: Self) {
         for rows in other.changed {
             self.changes(rows);
         }
         self.actions.extend(other.actions);
     }
-
     fn changes(&mut self, rows: TheseRows) {
         let known = self
             .changed
@@ -397,7 +496,6 @@ impl DeferredStoreWalActions {
             *known = rows;
         }
     }
-
     pub(crate) fn leave_out_rows_that_are_gone(&mut self, store: &UnifiedStore) -> Vec<String> {
         let mut gone = Vec::new();
         self.changed.retain(|rows| {
@@ -482,14 +580,10 @@ fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
     DEFERRED_STORE_WAL_ACTIONS.with(|cell| cell.borrow_mut().take().unwrap_or_default())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct CommitState {
     durable_lsn: u64,
-    /// Highest WAL LSN already written into the OS kernel page cache via
-    /// `append_bytes_to_os_cache` (or durably synced). Monotonic `>= durable_lsn`.
     written_lsn: u64,
-    /// Highest `tx_id` written to OS page cache in `DurabilityMode::Async`,
-    /// published to `durable_commit_seq` once the background `fdatasync` lands.
     written_max_tx_id: u64,
     pending_target_lsn: u64,
     pending_statements: usize,
@@ -502,8 +596,6 @@ struct CommitState {
     linger_target_stmts: usize,
     linger_target_bytes: u64,
     flushing_min_tx_id: u64,
-    /// Number of threads currently parked waiting for `durable_lsn`
-    /// (group-commit durability or `Async` ring backpressure).
     waiters: usize,
     async_cache_waiters: usize,
     flusher_waiting_on_flushing: bool,
@@ -519,24 +611,106 @@ impl CommitState {
             written_lsn: initial_durable_lsn,
             written_max_tx_id: 0,
             pending_target_lsn: initial_durable_lsn,
-            pending_statements: 0,
-            pending_wal_bytes: 0,
-            first_pending_at: None,
-            next_pending_at: None,
-            flushing: false,
-            flushing_target_lsn: 0,
-            lingering: false,
             linger_target_stmts: 1,
             linger_target_bytes: 1,
-            flushing_min_tx_id: 0,
-            waiters: 0,
-            async_cache_waiters: 0,
-            flusher_waiting_on_flushing: false,
-            handoff_waiters: 0,
-            shutdown: false,
-            last_error: None,
+            ..Self::default()
         }
     }
+    fn note_pending(&mut self, target: u64, length: u64) {
+        self.pending_target_lsn = self.pending_target_lsn.max(target);
+        self.pending_statements = self.pending_statements.saturating_add(1);
+        self.pending_wal_bytes = self.pending_wal_bytes.saturating_add(length);
+        self.first_pending_at.get_or_insert_with(Instant::now);
+    }
+    fn note_queued(&mut self, target: u64, bytes: u64, min_stmts: usize) {
+        self.pending_target_lsn = self.pending_target_lsn.max(target);
+        self.pending_statements = self.pending_statements.saturating_add(1).max(min_stmts);
+        self.pending_wal_bytes = self.pending_wal_bytes.saturating_add(bytes);
+        let slot = if self.flushing {
+            &mut self.next_pending_at
+        } else {
+            &mut self.first_pending_at
+        };
+        slot.get_or_insert_with(Instant::now);
+    }
+    fn clear_flushing(&mut self) {
+        self.flushing = false;
+        self.flushing_min_tx_id = 0;
+        self.flushing_target_lsn = 0;
+    }
+    fn complete_flush(
+        &mut self,
+        durable_lsn: u64,
+        more_pending: bool,
+        drained_stmts: usize,
+        drained_bytes: u64,
+        now: Instant,
+    ) -> usize {
+        self.durable_lsn = self.durable_lsn.max(durable_lsn);
+        self.written_lsn = self.written_lsn.max(durable_lsn);
+        self.last_error = None;
+        if !more_pending && self.pending_target_lsn <= self.durable_lsn {
+            self.pending_statements = 0;
+            self.pending_wal_bytes = 0;
+            self.first_pending_at = None;
+            self.next_pending_at = None;
+            0
+        } else {
+            self.pending_statements = self.pending_statements.saturating_sub(drained_stmts);
+            self.pending_wal_bytes = self.pending_wal_bytes.saturating_sub(drained_bytes);
+            self.first_pending_at = self.next_pending_at.take().or(Some(now));
+            self.pending_statements.max(1)
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn finish_grouped_ok(
+        &mut self,
+        durable_lsn: u64,
+        more_pending: bool,
+        drained_stmts: usize,
+        drained_bytes: u64,
+        drained_count: usize,
+        flush_elapsed: Duration,
+        predictor: &rf::BurstLingerPredictor,
+        next_leader_cond: &CommitStateCondvar,
+    ) {
+        let now = Instant::now();
+        let remaining =
+            self.complete_flush(durable_lsn, more_pending, drained_stmts, drained_bytes, now);
+        predictor.record_flush(drained_count, remaining, flush_elapsed, now);
+        if self.handoff_waiters > 0 {
+            if remaining > 0 {
+                next_leader_cond.notify_one();
+            } else {
+                next_leader_cond.notify_all();
+            }
+        }
+    }
+    fn fail_wal(&mut self, err: &io::Error) -> String {
+        let msg = format!("WAL failed; reopen required: {err}");
+        self.last_error = Some(msg.clone());
+        msg
+    }
+}
+
+fn wait_counted(
+    cond: &CommitStateCondvar,
+    state: &mut parking_lot::MutexGuard<'_, CommitState>,
+    handoff: bool,
+) {
+    let slot = if handoff {
+        &mut state.handoff_waiters
+    } else {
+        &mut state.waiters
+    };
+    *slot = slot.saturating_add(1);
+    cond.wait(state);
+    let slot = if handoff {
+        &mut state.handoff_waiters
+    } else {
+        &mut state.waiters
+    };
+    *slot = slot.saturating_sub(1);
 }
 
 const PING_PONG_INITIAL_CAPACITY: usize = 64 * 1024;
@@ -548,11 +722,10 @@ pub(crate) struct WalAppendQueue {
     ping_pong_spare: parking_lot::Mutex<Vec<u8>>,
     queued_bytes: CachePaddedAtomicU64,
     marks: bool,
-    /// Non-zero sector granularity (512 B or 4 KiB) when the underlying Linux
-    /// ext4/xfs WAL supports fresh-sector `O_DIRECT | O_DSYNC` waves.
     sector_align_bytes: usize,
 }
 
+#[derive(Default)]
 struct DrainedWalWave {
     start_lsn: u64,
     bytes: Vec<u8>,
@@ -565,12 +738,12 @@ impl DrainedWalWave {
     fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
-
     fn len(&self) -> usize {
         self.batch_count
     }
 }
 
+#[derive(Default)]
 struct WalQueueState {
     next_lsn: u64,
     mark_bytes: u64,
@@ -585,17 +758,26 @@ impl WalQueueState {
         if !marks || !self.staging_buf.is_empty() {
             return 0;
         }
-        self.staging_buf.resize(reddb_file::WAL_WAVE_MARK_BYTES, 0);
-        let length = reddb_file::WAL_WAVE_MARK_BYTES as u64;
+        self.staging_buf.resize(rf::WAL_WAVE_MARK_BYTES, 0);
+        let length = rf::WAL_WAVE_MARK_BYTES as u64;
         self.next_lsn += length;
         self.mark_bytes += length;
         length
     }
-
     fn undo_record(&mut self, before_len: usize, mark_len: u64) {
         self.staging_buf.truncate(before_len - mark_len as usize);
         self.next_lsn -= mark_len;
         self.mark_bytes -= mark_len;
+    }
+    fn finish_record(&mut self, end_lsn: u64, tx_id: u64) {
+        self.next_lsn = end_lsn;
+        self.batch_count = self.batch_count.saturating_add(1);
+        if tx_id > 0 {
+            if self.min_tx_id == 0 || tx_id < self.min_tx_id {
+                self.min_tx_id = tx_id;
+            }
+            self.max_tx_id = self.max_tx_id.max(tx_id);
+        }
     }
 }
 
@@ -607,11 +789,8 @@ impl WalAppendQueue {
             epoch: Arc::new(parking_lot::RwLock::new(())),
             pending: parking_lot::Mutex::new(WalQueueState {
                 next_lsn: initial_lsn,
-                mark_bytes: 0,
                 staging_buf: Vec::with_capacity(PING_PONG_INITIAL_CAPACITY),
-                batch_count: 0,
-                min_tx_id: 0,
-                max_tx_id: 0,
+                ..Default::default()
             }),
             ping_pong_spare: parking_lot::Mutex::new(Vec::with_capacity(
                 PING_PONG_INITIAL_CAPACITY,
@@ -619,62 +798,59 @@ impl WalAppendQueue {
             queued_bytes: CachePaddedAtomicU64::new(0),
         }
     }
-
     fn enqueue_bytes(&self, bytes: &[u8], tx_id: u64) -> u64 {
         let len = bytes.len() as u64;
         let mut state = self.pending.lock();
         let mark_len = state.begin_wave(self.marks);
-        let start_lsn = state.next_lsn;
-        state.next_lsn = start_lsn + len;
+        let end_lsn = state.next_lsn + len;
         state.staging_buf.extend_from_slice(bytes);
-        state.batch_count = state.batch_count.saturating_add(1);
-        if tx_id > 0 {
-            if state.min_tx_id == 0 || tx_id < state.min_tx_id {
-                state.min_tx_id = tx_id;
-            }
-            state.max_tx_id = state.max_tx_id.max(tx_id);
-        }
+        state.finish_record(end_lsn, tx_id);
         drop(state);
         self.queued_bytes
             .fetch_add(mark_len + len, Ordering::Relaxed);
-        start_lsn + len
+        end_lsn
     }
-
+    fn enqueue_tx_frame<T>(
+        &self,
+        encode: impl FnOnce(u64, &mut Vec<u8>) -> io::Result<T>,
+    ) -> io::Result<(u64, u64, u64, u64, T)> {
+        let mut state = self.pending.lock();
+        let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
+        let mark_len = state.begin_wave(self.marks);
+        let start_lsn = state.next_lsn;
+        let before_len = state.staging_buf.len();
+        let extra = match encode(tx_id, &mut state.staging_buf) {
+            Ok(extra) => extra,
+            Err(err) => {
+                state.undo_record(before_len, mark_len);
+                return Err(err);
+            }
+        };
+        let frame_len = (state.staging_buf.len() - before_len) as u64;
+        let end_lsn = start_lsn + frame_len;
+        state.finish_record(end_lsn, tx_id);
+        drop(state);
+        self.queued_bytes
+            .fetch_add(mark_len + frame_len, Ordering::Relaxed);
+        Ok((tx_id, start_lsn, end_lsn, frame_len, extra))
+    }
     fn enqueue_commit_actions(
         &self,
         encoded_actions: &[Vec<u8>],
         retain: bool,
         wal_generation: u64,
         lane_id: u8,
-    ) -> io::Result<(u64, u64, u64, super::checkpoint_wal::CheckpointWalBatch)> {
-        use super::checkpoint_wal::CheckpointWalBatch;
-        let mut state = self.pending.lock();
-        let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
-        let mark_len = state.begin_wave(self.marks);
-        let start_lsn = state.next_lsn;
-        let before_len = state.staging_buf.len();
-        if let Err(err) = reddb_file::encode_main_wal_record_frame_into(
-            reddb_file::MainWalRecordFrameRef::TxCommitBatch {
-                tx_id,
-                actions: encoded_actions,
-            },
-            crate::storage::wal::record::WAL_DEFAULT_TERM,
-            &mut state.staging_buf,
-        ) {
-            state.undo_record(before_len, mark_len);
-            return Err(err);
-        }
-        let frame_len = (state.staging_buf.len() - before_len) as u64;
-        let end_lsn = start_lsn + frame_len;
-        state.next_lsn = end_lsn;
-        state.batch_count = state.batch_count.saturating_add(1);
-        if state.min_tx_id == 0 || tx_id < state.min_tx_id {
-            state.min_tx_id = tx_id;
-        }
-        state.max_tx_id = state.max_tx_id.max(tx_id);
-        drop(state);
-        self.queued_bytes
-            .fetch_add(mark_len + frame_len, Ordering::Relaxed);
+    ) -> io::Result<(u64, u64, u64, CheckpointWalBatch)> {
+        let (tx_id, start_lsn, end_lsn, frame_len, ()) = self.enqueue_tx_frame(|tx_id, buf| {
+            rf::encode_main_wal_record_frame_into(
+                rf::MainWalRecordFrameRef::TxCommitBatch {
+                    tx_id,
+                    actions: encoded_actions,
+                },
+                WAL_DEFAULT_TERM,
+                buf,
+            )
+        })?;
         let mut references = if retain {
             CheckpointWalBatch::from_encoded_actions(
                 frame_len as usize,
@@ -687,56 +863,34 @@ impl WalAppendQueue {
         references.relocate_on_lane(start_lsn, lane_id)?;
         Ok((tx_id, start_lsn, end_lsn, references))
     }
-    #[allow(clippy::too_many_arguments)]
     fn enqueue_preframed_commit_batch(
         &self,
-        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        prepared: &PreparedBulkWalAction,
         extra_encoded: &[Vec<u8>],
         retain: bool,
         wal_generation: u64,
         lane_id: u8,
-    ) -> io::Result<(u64, u64, u64, super::checkpoint_wal::CheckpointWalBatch)> {
-        use super::checkpoint_wal::CheckpointWalBatch;
-        let mut state = self.pending.lock();
-        let tx_id = NEXT_STORE_TX_ID.fetch_add(1, Ordering::AcqRel);
-        let mark_len = state.begin_wave(self.marks);
-        let start_lsn = state.next_lsn;
-        let before_len = state.staging_buf.len();
-        let primary_offset = match reddb_file::encode_preframed_tx_commit_batch_into(
-            tx_id,
-            &prepared.preframed,
-            extra_encoded,
-            crate::storage::wal::record::WAL_DEFAULT_TERM,
-            &mut state.staging_buf,
-        ) {
-            Ok(offset) => offset,
-            Err(err) => {
-                state.undo_record(before_len, mark_len);
-                return Err(err);
-            }
-        };
-        let frame_len = (state.staging_buf.len() - before_len) as u64;
-        let end_lsn = start_lsn + frame_len;
-        state.next_lsn = end_lsn;
-        state.batch_count = state.batch_count.saturating_add(1);
-        if state.min_tx_id == 0 || tx_id < state.min_tx_id {
-            state.min_tx_id = tx_id;
-        }
-        state.max_tx_id = state.max_tx_id.max(tx_id);
-        drop(state);
-        self.queued_bytes
-            .fetch_add(mark_len + frame_len, Ordering::Relaxed);
+    ) -> io::Result<(u64, u64, u64, CheckpointWalBatch)> {
+        let (tx_id, start_lsn, end_lsn, _, primary_offset) =
+            self.enqueue_tx_frame(|tx_id, buf| {
+                rf::encode_preframed_tx_commit_batch_into(
+                    tx_id,
+                    &prepared.preframed,
+                    extra_encoded,
+                    WAL_DEFAULT_TERM,
+                    buf,
+                )
+            })?;
         let references = if retain {
-            let action_offset_in_wal =
-                start_lsn
-                    .checked_add(primary_offset as u64)
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "WAL action offset overflow")
-                    })?;
+            let action_offset = start_lsn
+                .checked_add(primary_offset as u64)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "WAL action offset overflow")
+                })?;
             CheckpointWalBatch::from_precomputed(
                 &prepared.collection,
                 &prepared.row_refs,
-                action_offset_in_wal,
+                action_offset,
                 wal_generation,
                 lane_id,
             )?
@@ -745,18 +899,9 @@ impl WalAppendQueue {
         };
         Ok((tx_id, start_lsn, end_lsn, references))
     }
-
-    /// Ping-pong O(1) swap without sector padding (`Async` / `truncate_through`).
     fn drain_ping_pong(&self) -> DrainedWalWave {
         self.drain_ping_pong_aligned(false)
     }
-
-    /// Ping-pong O(1) swap of the contiguous staging buffer. When
-    /// `align_to_sector && self.sector_align_bytes > 0 && self.marks`, pads the
-    /// wave tail with a CRC-protected non-zero `Padding` frame so the wave
-    /// lands on an exact `O_DIRECT` sector boundary and subsequent durable
-    /// waves execute single-syscall `O_DIRECT | O_DSYNC` writes without ever
-    /// overwriting a prior committed sector.
     fn drain_ping_pong_aligned(&self, align_to_sector: bool) -> DrainedWalWave {
         let mut swap_buf = {
             let mut spare = self.ping_pong_spare.lock();
@@ -767,18 +912,11 @@ impl WalAppendQueue {
             }
         };
         swap_buf.clear();
-
         let mut state = self.pending.lock();
         if state.staging_buf.is_empty() {
             drop(state);
             self.recycle_ping_pong_buf(swap_buf);
-            return DrainedWalWave {
-                start_lsn: 0,
-                bytes: Vec::new(),
-                batch_count: 0,
-                min_tx_id: 0,
-                max_tx_id: 0,
-            };
+            return DrainedWalWave::default();
         }
         let drained_len = state.staging_buf.len() as u64;
         let start_lsn = state.next_lsn.saturating_sub(drained_len);
@@ -798,7 +936,6 @@ impl WalAppendQueue {
         let min_tx_id = std::mem::take(&mut state.min_tx_id);
         let max_tx_id = std::mem::take(&mut state.max_tx_id);
         drop(state);
-
         let _ = self
             .queued_bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
@@ -813,7 +950,7 @@ impl WalAppendQueue {
             .expect("WAL sector padding can always be encoded");
         }
         if self.marks {
-            reddb_file::complete_wal_wave_mark(&mut swap_buf, start_lsn)
+            rf::complete_wal_wave_mark(&mut swap_buf, start_lsn)
                 .expect("an empty commit can always be encoded");
         }
         DrainedWalWave {
@@ -824,7 +961,6 @@ impl WalAppendQueue {
             max_tx_id,
         }
     }
-
     fn recycle_ping_pong_buf(&self, mut buf: Vec<u8>) {
         if buf.capacity() == 0 {
             return;
@@ -838,19 +974,15 @@ impl WalAppendQueue {
             *spare = buf;
         }
     }
-
     fn min_pending_tx_id(&self) -> u64 {
         self.pending.lock().min_tx_id
     }
-
     fn has_pending(&self) -> bool {
         !self.pending.lock().staging_buf.is_empty()
     }
-
     fn queued_bytes(&self) -> u64 {
         self.queued_bytes.load(Ordering::Relaxed)
     }
-
     fn reset(&self, next_lsn: u64) {
         let mut state = self.pending.lock();
         state.next_lsn = next_lsn;
@@ -888,12 +1020,76 @@ struct WalLane {
     state: Arc<(CommitStateMutex, CommitStateCondvar)>,
     linger_cond: Arc<CommitStateCondvar>,
     next_leader_cond: Arc<CommitStateCondvar>,
-    predictor: Arc<reddb_file::BurstLingerPredictor>,
+    predictor: Arc<rf::BurstLingerPredictor>,
     fsync_count: Arc<CachePaddedAtomicU64>,
     durable_commit_seq: Arc<CachePaddedAtomicU64>,
-    background_flusher_started: std::sync::atomic::AtomicBool,
-    async_mode_flag: Arc<std::sync::atomic::AtomicBool>,
+    background_flusher_started: AtomicBool,
+    async_mode_flag: Arc<AtomicBool>,
     async_window_ms: Arc<AtomicU64>,
+}
+
+impl WalLane {
+    fn reset_state(&self, durable: u64) {
+        let (state_lock, cond) = &*self.state;
+        let mut state = state_lock.lock();
+        state.durable_lsn = durable;
+        state.written_lsn = durable;
+        state.written_max_tx_id = 0;
+        state.pending_target_lsn = durable;
+        state.pending_statements = 0;
+        state.pending_wal_bytes = 0;
+        state.first_pending_at = None;
+        state.flushing_min_tx_id = 0;
+        state.last_error = None;
+        cond.notify_all();
+    }
+    fn enqueue_actions(
+        &self,
+        actions: &[StoreWalAction],
+        retain: bool,
+        generation: u64,
+    ) -> io::Result<(u64, u64, CheckpointWalBatch)> {
+        if let [single] = actions {
+            let encoded = [single.encode()];
+            let wal_bytes = encoded[0].len() as u64;
+            let (_, _, end, refs) = self.queue.enqueue_commit_actions(
+                &encoded,
+                retain,
+                generation,
+                self.lane_id as u8,
+            )?;
+            Ok((end, wal_bytes, refs))
+        } else {
+            let (encoded, wal_bytes) = StoreCommitCoordinator::encode_actions_payloads(actions);
+            let (_, _, end, refs) = self.queue.enqueue_commit_actions(
+                &encoded,
+                retain,
+                generation,
+                self.lane_id as u8,
+            )?;
+            Ok((end, wal_bytes, refs))
+        }
+    }
+    fn enqueue_preframed(
+        &self,
+        prepared: &PreparedBulkWalAction,
+        extra_actions: &[StoreWalAction],
+        retain: bool,
+        generation: u64,
+    ) -> io::Result<(u64, u64, CheckpointWalBatch)> {
+        let extra_encoded: Vec<Vec<u8>> =
+            extra_actions.iter().map(StoreWalAction::encode).collect();
+        let extra_len: u64 = extra_encoded.iter().map(|e| e.len() as u64).sum();
+        let wal_bytes = (prepared.preframed.len() as u64).saturating_add(extra_len);
+        let (_, _, end, refs) = self.queue.enqueue_preframed_commit_batch(
+            prepared,
+            &extra_encoded,
+            retain,
+            generation,
+            self.lane_id as u8,
+        )?;
+        Ok((end, wal_bytes, refs))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -907,7 +1103,7 @@ pub struct DurableWalCommitBatch {
 pub(super) struct CheckpointWalBoundary {
     generation: u64,
     lane_count: usize,
-    lane_ends: [u64; reddb_file::MAX_WAL_LANES],
+    lane_ends: [u64; rf::MAX_WAL_LANES],
     ownership_bytes: u64,
     mark_bytes: u64,
 }
@@ -922,11 +1118,11 @@ impl CheckpointWalBoundary {
 pub(crate) struct StoreCommitCoordinator {
     mode: AtomicU8,
     document_writers: AtomicU64,
-    config: crate::api::GroupCommitOptions,
+    config: GroupCommitOptions,
     window: Duration,
-    has_background_flusher: std::sync::atomic::AtomicBool,
-    has_collection_async_overrides: std::sync::atomic::AtomicBool,
-    collection_async_windows: parking_lot::RwLock<std::collections::HashMap<String, u64>>,
+    has_background_flusher: AtomicBool,
+    has_collection_async_overrides: AtomicBool,
+    collection_async_windows: parking_lot::RwLock<HashMap<String, u64>>,
     prealloc_target_bytes: Option<u64>,
     wal_path: PathBuf,
     lanes: Vec<WalLane>,
@@ -937,7 +1133,7 @@ pub(crate) struct StoreCommitCoordinator {
     ownership_wal_state: AtomicU8,
     ownership_validated: parking_lot::Mutex<Option<(u64, u64, u64)>>,
     runtime_wal_state: AtomicU8,
-    archive_tap: parking_lot::Mutex<Option<Arc<super::wal_archive_tap::WalArchiveTap>>>,
+    archive_tap: parking_lot::Mutex<Option<Arc<WalArchiveTap>>>,
     replay_checkpoint_flushes: AtomicU64,
     replay_peak_segment_bytes: AtomicU64,
 }
@@ -947,7 +1143,7 @@ struct StoreOwnershipRecorder {
     coordinator: Arc<StoreCommitCoordinator>,
     epoch: u64,
     images: parking_lot::Mutex<CheckpointPageImages>,
-    published: std::sync::atomic::AtomicBool,
+    published: AtomicBool,
 }
 
 #[derive(Default)]
@@ -959,47 +1155,35 @@ struct CheckpointPageImages {
 impl StoreOwnershipRecorder {
     #[allow(dead_code)]
     fn begin(coordinator: Arc<StoreCommitCoordinator>, epoch: u64) -> io::Result<Self> {
-        coordinator.append_durable_page_ownership(
-            reddb_file::page_ownership_journal::PageOwnershipRecord::Begin { epoch },
-        )?;
+        coordinator.append_durable_page_ownership(PageOwnershipRecord::Begin { epoch })?;
         Ok(Self {
             coordinator,
             epoch,
             images: parking_lot::Mutex::new(CheckpointPageImages::default()),
-            published: std::sync::atomic::AtomicBool::new(false),
+            published: AtomicBool::new(false),
         })
     }
-
     fn append_pages(
         &self,
         pages: &[u32],
-        make_record: impl Fn(u64, u32) -> reddb_file::page_ownership_journal::PageOwnershipRecord,
+        make_record: impl Fn(u64, u32) -> PageOwnershipRecord,
     ) -> io::Result<()> {
-        if pages.is_empty() {
-            return Ok(());
-        }
-        let mut bytes = Vec::with_capacity(pages.len().saturating_mul(36));
-        for &id in pages {
-            let record = make_record(self.epoch, id);
-            reddb_file::page_ownership_journal::encode(record)?;
-            WalRecord::PageOwnership { record }.encode_into(&mut bytes);
-        }
-        self.coordinator
-            .ownership_last_epoch
-            .fetch_max(self.epoch, Ordering::AcqRel);
-        self.coordinator.append_durable_ownership_bytes(bytes)
+        let recs: Vec<_> = pages
+            .iter()
+            .map(|&id| make_record(self.epoch, id))
+            .collect();
+        self.coordinator.append_durable_page_ownership_batch(&recs)
     }
 }
 
-impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipRecorder {
+impl PageOwnershipRecorder for StoreOwnershipRecorder {
     fn needs_page_image(&self, page_id: u32) -> io::Result<bool> {
-        if page_id < reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE {
+        if page_id < FIRST_ALLOCATABLE_PAGE {
             return Ok(false);
         }
         let images = self.images.lock();
         Ok(!images.reserved.contains(page_id) && !images.captured.contains(page_id))
     }
-
     fn capture_page_image(&self, page: &crate::storage::engine::Page) -> io::Result<()> {
         let mut images = self.images.lock();
         let page_id = page.page_id();
@@ -1007,23 +1191,21 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
             return Ok(());
         }
         let mut bytes = Vec::new();
-        reddb_file::encode_main_wal_record_frame_into(
-            reddb_file::MainWalRecordFrameRef::FullPageImage {
+        rf::encode_main_wal_record_frame_into(
+            rf::MainWalRecordFrameRef::FullPageImage {
                 tx_id: 0,
                 page_id,
                 ckpt_epoch: self.epoch,
                 data: page.as_bytes(),
             },
-            crate::storage::wal::record::WAL_DEFAULT_TERM,
+            WAL_DEFAULT_TERM,
             &mut bytes,
         )?;
         self.coordinator.append_deferred_ownership_bytes(bytes)?;
         images.captured.insert(page_id);
         Ok(())
     }
-
     fn reserve_pages(&self, start: u32, count: u32) -> io::Result<()> {
-        use reddb_file::page_ownership_journal::PageOwnershipRecord;
         let end = start.checked_add(count).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "ownership range overflow")
         })?;
@@ -1043,43 +1225,37 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
         }
         Ok(())
     }
-
     fn flush_page_ownership(&self) -> io::Result<()> {
         self.coordinator.flush_deferred_page_ownership()
     }
-
     fn detach_free_pages(&self, pages: &[u32]) -> io::Result<()> {
-        self.append_pages(pages, |epoch, page_id| {
-            reddb_file::page_ownership_journal::PageOwnershipRecord::DetachFree { epoch, page_id }
+        self.append_pages(pages, |epoch, page_id| PageOwnershipRecord::DetachFree {
+            epoch,
+            page_id,
         })
     }
-
     fn retire_pages(&self, pages: &[u32]) -> io::Result<()> {
-        self.append_pages(pages, |epoch, page_id| {
-            reddb_file::page_ownership_journal::PageOwnershipRecord::Retire { epoch, page_id }
+        self.append_pages(pages, |epoch, page_id| PageOwnershipRecord::Retire {
+            epoch,
+            page_id,
         })
     }
-
     fn retire_deferred_page(&self, page_id: u32) -> io::Result<()> {
         if self.published.load(Ordering::Acquire) {
             return self.retire_pages(&[page_id]);
         }
-        self.coordinator.append_deferred_page_ownership_batch(&[
-            reddb_file::page_ownership_journal::PageOwnershipRecord::Retire {
+        self.coordinator
+            .append_deferred_page_ownership_batch(&[PageOwnershipRecord::Retire {
                 epoch: self.epoch,
                 page_id,
-            },
-        ])
+            }])
     }
-
     fn generation_published(&self) {
         self.published.store(true, Ordering::Release);
     }
-
     fn unpublished_reservation(&self, page_id: u32) -> bool {
         !self.published.load(Ordering::Acquire) && self.images.lock().reserved.contains(page_id)
     }
-
     fn unpublished_overwrite(&self, page_id: u32) -> bool {
         !self.published.load(Ordering::Acquire) && self.images.lock().captured.contains(page_id)
     }
@@ -1088,92 +1264,66 @@ impl crate::storage::engine::pager::PageOwnershipRecorder for StoreOwnershipReco
 impl StoreCommitCoordinator {
     fn discover_existing_lane_count(primary_wal_path: &Path) -> usize {
         let mut count = 1usize;
-        for lane in 1..reddb_file::MAX_WAL_LANES {
-            if reddb_file::unified_wal_lane_path(primary_wal_path, lane).exists() {
+        for lane in 1..rf::MAX_WAL_LANES {
+            if rf::unified_wal_lane_path(primary_wal_path, lane).exists() {
                 count = lane + 1;
             }
         }
         count
     }
-
     fn needs_background_flusher(mode: DurabilityMode, window: Duration) -> bool {
         matches!(mode, DurabilityMode::Async)
             || (matches!(mode, DurabilityMode::WalDurableGrouped)
                 && window >= Duration::from_millis(1))
     }
-
     fn open_lane(
         lane_id: usize,
         wal_path: PathBuf,
         mode: DurabilityMode,
-        config: crate::api::GroupCommitOptions,
+        config: GroupCommitOptions,
         prealloc_target_bytes: Option<u64>,
     ) -> io::Result<(WalLane, Duration, bool)> {
         let wal = WalWriter::open_preallocated_with_target(&wal_path, prealloc_target_bytes)?;
-        let fs_recommended_window_ms = wal.fs_profile().recommended_group_commit_window_ms;
-        let initial_durable_lsn = wal.durable_lsn();
-        let initial_current_lsn = wal.current_lsn();
-        let queue = Arc::new(WalAppendQueue::new(
-            initial_current_lsn,
+        let fs_window_ms = wal.fs_profile().recommended_group_commit_window_ms;
+        let (init_durable, init_cur, takes_marks, sector_align) = (
+            wal.durable_lsn(),
+            wal.current_lsn(),
             wal.takes_marks(),
             wal.sector_align_bytes(),
-        ));
-        let wal = Arc::new(WalMutex::new(wal));
-        let state = Arc::new((
-            CommitStateMutex::new(CommitState::new(initial_durable_lsn)),
-            CommitStateCondvar::new(),
-        ));
-        let linger_cond = Arc::new(CommitStateCondvar::new());
-        let next_leader_cond = Arc::new(CommitStateCondvar::new());
-        let predictor = Arc::new(reddb_file::BurstLingerPredictor::new());
-        let fsync_count = Arc::new(CachePaddedAtomicU64::new(0));
-        let durable_commit_seq = Arc::new(CachePaddedAtomicU64::new(0));
-        let async_mode_flag = Arc::new(std::sync::atomic::AtomicBool::new(matches!(
-            mode,
-            DurabilityMode::Async
-        )));
-        let async_window_ms = Arc::new(AtomicU64::new(if matches!(mode, DurabilityMode::Async) {
-            config.window_ms
-        } else {
-            0
-        }));
-
-        let mut effective_config = Self::synced_options(mode, config);
-        if effective_config.window_ms == 0 {
-            if let Some(ms) = fs_recommended_window_ms {
-                effective_config.window_ms = ms;
+        );
+        let mut effective = Self::synced_options(mode, config);
+        if effective.window_ms == 0 {
+            if let Some(ms) = fs_window_ms {
+                effective.window_ms = ms;
             }
         }
-        let window = Self::resolve_window(&effective_config);
-        let has_background_flusher = Self::needs_background_flusher(mode, window);
-
+        let window = Self::resolve_window(&effective);
+        let has_bg = Self::needs_background_flusher(mode, window);
+        let is_async = matches!(mode, DurabilityMode::Async);
         let lane = WalLane {
             lane_id,
             wal_path,
-            wal,
-            queue,
-            state,
-            linger_cond,
-            next_leader_cond,
-            predictor,
-            fsync_count,
-            durable_commit_seq,
-            background_flusher_started: std::sync::atomic::AtomicBool::new(false),
-            async_mode_flag,
-            async_window_ms,
+            wal: Arc::new(WalMutex::new(wal)),
+            queue: Arc::new(WalAppendQueue::new(init_cur, takes_marks, sector_align)),
+            state: Arc::new((
+                CommitStateMutex::new(CommitState::new(init_durable)),
+                CommitStateCondvar::new(),
+            )),
+            linger_cond: Arc::new(CommitStateCondvar::new()),
+            next_leader_cond: Arc::new(CommitStateCondvar::new()),
+            predictor: Arc::new(rf::BurstLingerPredictor::new()),
+            fsync_count: Arc::new(CachePaddedAtomicU64::new(0)),
+            durable_commit_seq: Arc::new(CachePaddedAtomicU64::new(0)),
+            background_flusher_started: AtomicBool::new(false),
+            async_mode_flag: Arc::new(AtomicBool::new(is_async)),
+            async_window_ms: Arc::new(AtomicU64::new(if is_async { config.window_ms } else { 0 })),
         };
-        if has_background_flusher {
+        if has_bg {
             Self::spawn_lane_flusher(&lane, window, config);
         }
-
-        Ok((lane, window, has_background_flusher))
+        Ok((lane, window, has_bg))
     }
-
-    fn spawn_lane_flusher(
-        lane: &WalLane,
-        window: Duration,
-        config: crate::api::GroupCommitOptions,
-    ) {
+    fn spawn_lane_flusher(lane: &WalLane, window: Duration, config: GroupCommitOptions) {
         if lane.background_flusher_started.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1207,7 +1357,6 @@ impl StoreCommitCoordinator {
             );
         });
     }
-
     fn ensure_background_flusher(&self, lane_id: usize) {
         let lane = &self.lanes[lane_id];
         if !lane.background_flusher_started.load(Ordering::Acquire) {
@@ -1215,12 +1364,10 @@ impl StoreCommitCoordinator {
             self.has_background_flusher.store(true, Ordering::Release);
         }
     }
-
     #[inline]
     pub(crate) fn effective_mode(&self) -> DurabilityMode {
         decode_durability_mode(self.mode.load(Ordering::Acquire))
     }
-
     pub(crate) fn set_live_durability(
         &self,
         mode: DurabilityMode,
@@ -1254,7 +1401,6 @@ impl StoreCommitCoordinator {
             .store(encode_durability_mode(mode), Ordering::Release);
         Ok(())
     }
-
     fn min_collection_async_window_ms(&self) -> u64 {
         self.collection_async_windows
             .read()
@@ -1263,7 +1409,6 @@ impl StoreCommitCoordinator {
             .min()
             .unwrap_or(0)
     }
-
     pub(crate) fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
         let canonical = UnifiedStore::canonical_collection(collection).to_string();
         let window_ms = if canonical == super::op_dedup_store::OP_DEDUP_COLLECTION {
@@ -1296,7 +1441,6 @@ impl StoreCommitCoordinator {
             }
         }
     }
-
     pub(crate) fn collection_async_window_ms(&self, collection: &str) -> Option<u64> {
         if !self.has_collection_async_overrides.load(Ordering::Acquire) {
             return None;
@@ -1304,7 +1448,6 @@ impl StoreCommitCoordinator {
         let canonical = UnifiedStore::canonical_collection(collection);
         self.collection_async_windows.read().get(canonical).copied()
     }
-
     fn collection_async_window_for_actions(&self, actions: &[StoreWalAction]) -> Option<u64> {
         if !self.has_collection_async_overrides.load(Ordering::Relaxed)
             || actions.is_empty()
@@ -1316,80 +1459,44 @@ impl StoreCommitCoordinator {
         if overrides.is_empty() {
             return None;
         }
-        let mut min_ms: Option<u64> = None;
-        let mut has_user_action = false;
-        for action in actions {
-            match action {
-                StoreWalAction::UpsertEntityRecord { collection, .. }
-                | StoreWalAction::DeleteEntityRecord { collection, .. }
-                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
-                    if collection == super::range_cursor::RANGE_CURSOR_COLLECTION =>
-                {
-                    continue;
-                }
-                _ => {}
-            }
-            let collection = match action {
-                StoreWalAction::UpsertEntityRecord { collection, .. }
-                | StoreWalAction::DeleteEntityRecord { collection, .. }
-                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
-                | StoreWalAction::BulkStampXmax { collection, .. }
-                | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
-                    if !collection.starts_with("red.") =>
-                {
-                    UnifiedStore::canonical_collection(collection)
-                }
-                _ => return None,
-            };
-            let window_ms = *overrides.get(collection)?;
-            has_user_action = true;
-            min_ms = Some(min_ms.map_or(window_ms, |prev| prev.min(window_ms)));
-        }
-        has_user_action.then_some(min_ms?)
+        min_async_window_for_actions(actions, true, |col| overrides.get(col).copied())
     }
-
     pub(crate) fn open(
         wal_path: impl Into<PathBuf>,
         mode: DurabilityMode,
-        config: crate::api::GroupCommitOptions,
+        config: GroupCommitOptions,
     ) -> io::Result<Self> {
         Self::open_with_options(wal_path, mode, config, 1, None)
     }
-
     pub(crate) fn open_with_options(
         wal_path: impl Into<PathBuf>,
         mode: DurabilityMode,
-        config: crate::api::GroupCommitOptions,
+        config: GroupCommitOptions,
         requested_lanes: usize,
         prealloc_target_bytes: Option<u64>,
     ) -> io::Result<Self> {
         let wal_path = wal_path.into();
-        let existing_lanes = Self::discover_existing_lane_count(&wal_path);
         let lane_count = requested_lanes
-            .max(existing_lanes)
-            .clamp(1, reddb_file::MAX_WAL_LANES);
-
-        let (lane0, window, has_background_flusher) =
+            .max(Self::discover_existing_lane_count(&wal_path))
+            .clamp(1, rf::MAX_WAL_LANES);
+        let (lane0, window, has_bg) =
             Self::open_lane(0, wal_path.clone(), mode, config, prealloc_target_bytes)?;
-        let initial_current_lsn = lane0.wal.lock().current_lsn();
-        let wal_starts_empty = initial_current_lsn == reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        let init_lsn = lane0.wal.lock().current_lsn();
+        let empty = init_lsn == WAL_FILE_HEADER_BYTES as u64;
         let mut lanes = Vec::with_capacity(lane_count);
         lanes.push(lane0);
         for lane_id in 1..lane_count {
-            let lane_path = reddb_file::unified_wal_lane_path(&wal_path, lane_id);
-            let (lane, _, _) =
-                Self::open_lane(lane_id, lane_path, mode, config, prealloc_target_bytes)?;
-            lanes.push(lane);
+            let p = rf::unified_wal_lane_path(&wal_path, lane_id);
+            lanes.push(Self::open_lane(lane_id, p, mode, config, prealloc_target_bytes)?.0);
         }
-
         Ok(Self {
             mode: AtomicU8::new(encode_durability_mode(mode)),
             document_writers: AtomicU64::new(0),
             config,
             window,
-            has_background_flusher: std::sync::atomic::AtomicBool::new(has_background_flusher),
-            has_collection_async_overrides: std::sync::atomic::AtomicBool::new(false),
-            collection_async_windows: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            has_background_flusher: AtomicBool::new(has_bg),
+            has_collection_async_overrides: AtomicBool::new(false),
+            collection_async_windows: parking_lot::RwLock::new(HashMap::new()),
             prealloc_target_bytes,
             wal_path,
             lanes,
@@ -1397,31 +1504,24 @@ impl StoreCommitCoordinator {
             deferred_ownership: parking_lot::Mutex::new(None),
             ownership_bytes: AtomicU64::new(0),
             ownership_last_epoch: AtomicU64::new(0),
-            ownership_wal_state: AtomicU8::new(if wal_starts_empty { 1 } else { 0 }),
-            ownership_validated: parking_lot::Mutex::new(if wal_starts_empty {
-                Some((0, initial_current_lsn, 0))
-            } else {
-                None
-            }),
-            runtime_wal_state: AtomicU8::new(if wal_starts_empty { 1 } else { 0 }),
+            ownership_wal_state: AtomicU8::new(u8::from(empty)),
+            ownership_validated: parking_lot::Mutex::new(empty.then_some((0, init_lsn, 0))),
+            runtime_wal_state: AtomicU8::new(u8::from(empty)),
             archive_tap: parking_lot::Mutex::new(None),
             replay_checkpoint_flushes: AtomicU64::new(0),
             replay_peak_segment_bytes: AtomicU64::new(0),
         })
     }
-
     #[inline]
     fn primary(&self) -> &WalLane {
         &self.lanes[0]
     }
-
     #[inline]
     pub(crate) fn wal_lane_count(&self) -> usize {
         self.lanes.len()
     }
-
     fn record_entity_id(record: &[u8]) -> Option<u64> {
-        let entity = match reddb_file::decode_native_entity_record_frame(record) {
+        let entity = match rf::decode_native_entity_record_frame(record) {
             Ok(Some(frame)) => frame.entity,
             Ok(None) => record,
             Err(_) => return None,
@@ -1429,7 +1529,6 @@ impl StoreCommitCoordinator {
         let mut pos = 0;
         read_varu64(entity, &mut pos).ok()
     }
-
     fn hash_lane_key(collection: &str, entity_id: u64, lane_count: usize) -> usize {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for &b in collection.as_bytes() {
@@ -1444,7 +1543,6 @@ impl StoreCommitCoordinator {
         h ^= h >> 33;
         (h as usize) % lane_count
     }
-
     fn action_routing_key(action: &StoreWalAction) -> Option<(&str, u64)> {
         match action {
             StoreWalAction::UpsertEntityRecord { collection, record }
@@ -1478,7 +1576,6 @@ impl StoreCommitCoordinator {
             _ => None,
         }
     }
-
     fn actions_include_ddl(actions: &[StoreWalAction]) -> bool {
         actions.iter().any(|action| {
             matches!(
@@ -1490,7 +1587,6 @@ impl StoreCommitCoordinator {
             )
         })
     }
-
     fn select_lane_for_actions(&self, actions: &[StoreWalAction]) -> usize {
         let lane_count = self.lanes.len();
         if lane_count <= 1
@@ -1516,7 +1612,6 @@ impl StoreCommitCoordinator {
         }
         Self::hash_lane_key(first_collection, first_entity_id, lane_count)
     }
-
     pub(crate) fn durable_commit_seq(&self) -> u64 {
         let mut max_durable = 0u64;
         let mut min_inflight = 0u64;
@@ -1536,7 +1631,6 @@ impl StoreCommitCoordinator {
             max_durable
         }
     }
-
     pub(crate) fn read_committed_batches_after(
         &self,
         after_tx_id: u64,
@@ -1545,30 +1639,25 @@ impl StoreCommitCoordinator {
         if max_batches == 0 {
             return Ok(Vec::new());
         }
-        let mut _epochs = Vec::with_capacity(self.lanes.len());
-        for lane in &self.lanes {
-            _epochs.push(lane.queue.epoch.read());
-        }
+        let _epochs: Vec<_> = self.lanes.iter().map(|l| l.queue.epoch.read()).collect();
         let watermark = self.durable_commit_seq();
         if watermark <= after_tx_id {
             return Ok(Vec::new());
         }
-
         struct LaneTailCursor {
             lane: u8,
             durable_lsn: u64,
-            iter: crate::storage::wal::reader::WalIterator,
+            iter: WalIterator,
             peeked: Option<DurableWalCommitBatch>,
         }
-
         impl LaneTailCursor {
             fn advance(&mut self, after_tx_id: u64, watermark: u64) -> io::Result<()> {
                 self.peeked = None;
                 while let Some(item) = self.iter.next() {
                     let (lsn, record) = match item {
                         Ok(pair) => pair,
-                        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-                        Err(err) => return Err(err),
+                        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                        Err(e) => return Err(e),
                     };
                     if self.iter.next_record_lsn() > self.durable_lsn {
                         break;
@@ -1592,17 +1681,14 @@ impl StoreCommitCoordinator {
                 Ok(())
             }
         }
-
         let mut cursors = Vec::with_capacity(self.lanes.len());
         for lane in &self.lanes {
             let durable_lsn = lane.state.0.lock().durable_lsn;
-            if durable_lsn <= reddb_file::WAL_FILE_HEADER_BYTES as u64 {
+            if durable_lsn <= WAL_FILE_HEADER_BYTES as u64 {
                 continue;
             }
-            let reader = match WalReader::open(&lane.wal_path) {
-                Ok(reader) => reader,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
+            let Some(reader) = open_wal_if_exists(&lane.wal_path)? else {
+                continue;
             };
             let mut cursor = LaneTailCursor {
                 lane: lane.lane_id as u8,
@@ -1615,65 +1701,44 @@ impl StoreCommitCoordinator {
                 cursors.push(cursor);
             }
         }
-
         let mut out = Vec::new();
         while out.len() < max_batches {
-            let mut best_idx: Option<usize> = None;
-            let mut best_tx_id = u64::MAX;
-            for (idx, cursor) in cursors.iter().enumerate() {
-                if let Some(batch) = &cursor.peeked {
-                    if batch.tx_id < best_tx_id {
-                        best_tx_id = batch.tx_id;
-                        best_idx = Some(idx);
-                    }
-                }
-            }
-            let Some(idx) = best_idx else {
+            let Some(idx) = cursors
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| c.peeked.as_ref().map(|b| (b.tx_id, i)))
+                .min_by_key(|(tx, _)| *tx)
+                .map(|(_, i)| i)
+            else {
                 break;
             };
-            let batch = cursors[idx]
-                .peeked
-                .take()
-                .expect("selected cursor holds peeked batch");
-            out.push(batch);
+            out.push(cursors[idx].peeked.take().unwrap());
             cursors[idx].advance(after_tx_id, watermark)?;
         }
         Ok(out)
     }
-
-    pub(crate) fn attach_archive_tap(
-        &self,
-        tap: Arc<super::wal_archive_tap::WalArchiveTap>,
-    ) -> io::Result<()> {
-        self.sync_pending()?;
-        let _epoch = self.primary().queue.epoch.read();
+    fn primary_snapshot(&self) -> (parking_lot::RwLockReadGuard<'_, ()>, u64, u64) {
+        let epoch = self.primary().queue.epoch.read();
         let durable = self.primary().wal.lock().durable_lsn();
-        tap.reset_cursor(
-            self.wal_generation.load(Ordering::Acquire),
-            durable,
-            self.wal_format_version()?,
-        );
+        (epoch, self.wal_generation.load(Ordering::Acquire), durable)
+    }
+    pub(crate) fn attach_archive_tap(&self, tap: Arc<WalArchiveTap>) -> io::Result<()> {
+        self.sync_pending()?;
+        let (_epoch, wal_gen, durable) = self.primary_snapshot();
+        tap.reset_cursor(wal_gen, durable, self.wal_format_version()?);
         *self.archive_tap.lock() = Some(tap);
         Ok(())
     }
-
-    pub(crate) fn archive_tap(&self) -> Option<Arc<super::wal_archive_tap::WalArchiveTap>> {
+    pub(crate) fn archive_tap(&self) -> Option<Arc<WalArchiveTap>> {
         self.archive_tap.lock().clone()
     }
-
     pub(crate) fn capture_archive_frames(&self) -> io::Result<()> {
         let Some(tap) = self.archive_tap() else {
             return Ok(());
         };
-        let _epoch = self.primary().queue.epoch.read();
-        let durable = self.primary().wal.lock().durable_lsn();
-        tap.capture(
-            &self.wal_path,
-            self.wal_generation.load(Ordering::Acquire),
-            durable,
-        )
+        let (_epoch, wal_gen, durable) = self.primary_snapshot();
+        tap.capture(&self.wal_path, wal_gen, durable)
     }
-
     pub(crate) fn cut_archive_generation(
         &self,
         destination: &Path,
@@ -1682,52 +1747,38 @@ impl StoreCommitCoordinator {
             .archive_tap()
             .ok_or_else(|| io::Error::other("WAL archive tap is not attached"))?;
         self.sync_pending()?;
-        let _epoch = self.primary().queue.epoch.read();
-        let durable = self.primary().wal.lock().durable_lsn();
-        tap.cut(
-            &self.wal_path,
-            self.wal_generation.load(Ordering::Acquire),
-            durable,
-            |end| copy_logical_wal_prefix(&self.wal_path, end, destination),
-        )
+        let (_epoch, wal_gen, durable) = self.primary_snapshot();
+        tap.cut(&self.wal_path, wal_gen, durable, |end| {
+            copy_logical_wal_prefix(&self.wal_path, end, destination)
+        })
     }
-
     pub(crate) fn wal_path(&self) -> &Path {
         &self.wal_path
     }
-
     pub(crate) fn restart_archive_after_discontinuity(&self) -> io::Result<()> {
         let Some(tap) = self.archive_tap() else {
             return Ok(());
         };
         self.sync_pending()?;
-        let _epoch = self.primary().queue.epoch.read();
-        let durable = self.primary().wal.lock().durable_lsn();
-        tap.restart_after_discontinuity(
-            self.wal_generation.load(Ordering::Acquire),
-            durable,
-            self.wal_format_version()?,
-        )
+        let (_epoch, wal_gen, durable) = self.primary_snapshot();
+        tap.restart_after_discontinuity(wal_gen, durable, self.wal_format_version()?)
     }
-
     fn wal_format_version(&self) -> io::Result<u8> {
         use std::io::Read;
-        let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
+        let mut header = [0u8; WAL_FILE_HEADER_BYTES];
         std::fs::File::open(&self.wal_path)?.read_exact(&mut header)?;
-        Ok(reddb_file::decode_wal_file_header(&header)?.version)
+        Ok(rf::decode_wal_file_header(&header)?.version)
     }
-
     fn synced_options(
         start: DurabilityMode,
-        mut options: crate::api::GroupCommitOptions,
-    ) -> crate::api::GroupCommitOptions {
+        mut options: GroupCommitOptions,
+    ) -> GroupCommitOptions {
         if matches!(start, DurabilityMode::Async) {
             options.window_ms = 0;
         }
         options
     }
-
-    pub(super) fn resolve_window(config: &crate::api::GroupCommitOptions) -> Duration {
+    pub(super) fn resolve_window(config: &GroupCommitOptions) -> Duration {
         #[cfg(test)]
         let env_override = std::env::var("REDDB_GROUP_COMMIT_WINDOW_US")
             .ok()
@@ -1752,7 +1803,6 @@ impl StoreCommitCoordinator {
         }
         Duration::from_micros(DEFAULT_ADAPTIVE_WINDOW_US)
     }
-
     #[cfg(test)]
     pub(crate) fn fsync_count(&self) -> u64 {
         self.lanes
@@ -1760,7 +1810,6 @@ impl StoreCommitCoordinator {
             .map(|lane| lane.fsync_count.load(Ordering::Relaxed))
             .sum()
     }
-
     #[cfg(test)]
     pub(crate) fn lane_fsync_counts(&self) -> Vec<u64> {
         self.lanes
@@ -1768,33 +1817,28 @@ impl StoreCommitCoordinator {
             .map(|lane| lane.fsync_count.load(Ordering::Relaxed))
             .collect()
     }
-
     pub(crate) fn buffered_bytes(&self) -> u64 {
         self.lanes
             .iter()
             .map(|lane| lane.queue.queued_bytes() + crate::storage::wal::WAL_BUFFER_BYTES as u64)
             .sum()
     }
-
     pub(crate) fn append_actions(&self, actions: &[StoreWalAction]) -> io::Result<()> {
         self.append_actions_impl(actions, false, false).map(|_| ())
     }
-
     pub(super) fn append_checkpoint_actions(
         &self,
         actions: &[StoreWalAction],
-    ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
+    ) -> io::Result<CheckpointWalBatch> {
         self.append_actions_impl(actions, true, false)
     }
-
     pub(super) fn append_ready_actions(
         &self,
         actions: &[StoreWalAction],
         retain: bool,
-    ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
+    ) -> io::Result<CheckpointWalBatch> {
         self.append_actions_impl(actions, retain, true)
     }
-
     fn encode_actions_payloads(actions: &[StoreWalAction]) -> (Vec<Vec<u8>>, u64) {
         let encoded: Vec<Vec<u8>> = actions.iter().map(StoreWalAction::encode).collect();
         let wal_bytes = encoded.iter().fold(0u64, |total, action| {
@@ -1802,38 +1846,13 @@ impl StoreCommitCoordinator {
         });
         (encoded, wal_bytes)
     }
-
-    pub(super) fn enqueue_paged_actions(
-        &self,
-        actions: &[StoreWalAction],
-        retain: bool,
-    ) -> io::Result<(
-        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
-        usize,
-        u64,
-        u64,
-        u64,
-        Option<u64>,
-        super::checkpoint_wal::CheckpointWalBatch,
-    )> {
-        self.enqueue_paged_actions_on_lane(actions, retain, None, None)
-    }
-
     pub(super) fn enqueue_paged_actions_on_lane(
         &self,
         actions: &[StoreWalAction],
         retain: bool,
         forced_lane_id: Option<usize>,
         forced_async_override_ms: Option<u64>,
-    ) -> io::Result<(
-        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
-        usize,
-        u64,
-        u64,
-        u64,
-        Option<u64>,
-        super::checkpoint_wal::CheckpointWalBatch,
-    )> {
+    ) -> io::Result<EnqueuedPagedWal> {
         self.check_write_error()?;
         let async_override_ms = if actions_touch_op_dedup(actions) {
             None
@@ -1846,20 +1865,7 @@ impl StoreCommitCoordinator {
         let lane = &self.lanes[lane_id];
         let epoch = Arc::clone(&lane.queue.epoch).read_arc();
         let generation = self.wal_generation.load(Ordering::Acquire);
-        let (end, wal_bytes, references) = if let [single] = actions {
-            let encoded = [single.encode()];
-            let wal_bytes = encoded[0].len() as u64;
-            let (_tx_id, _start, end, references) =
-                lane.queue
-                    .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
-            (end, wal_bytes, references)
-        } else {
-            let (encoded, wal_bytes) = Self::encode_actions_payloads(actions);
-            let (_tx_id, _start, end, references) =
-                lane.queue
-                    .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
-            (end, wal_bytes, references)
-        };
+        let (end, wal_bytes, references) = lane.enqueue_actions(actions, retain, generation)?;
         Ok((
             epoch,
             lane_id,
@@ -1870,49 +1876,37 @@ impl StoreCommitCoordinator {
             references,
         ))
     }
-
-    pub(super) fn enqueue_preframed_paged_action(
+    fn preframed_async_override_ms(
         &self,
-        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        collection: &str,
         extra_actions: &[StoreWalAction],
-        retain: bool,
-    ) -> io::Result<(
-        parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
-        usize,
-        u64,
-        u64,
-        u64,
-        Option<u64>,
-        super::checkpoint_wal::CheckpointWalBatch,
-    )> {
-        self.check_write_error()?;
-        let async_override_ms = if !self.has_collection_async_overrides.load(Ordering::Relaxed)
-            || prepared.collection.starts_with("red.")
+    ) -> Option<u64> {
+        if !self.has_collection_async_overrides.load(Ordering::Relaxed)
+            || collection.starts_with("red.")
             || !extra_actions.is_empty()
         {
-            None
-        } else {
-            let canonical = UnifiedStore::canonical_collection(&prepared.collection);
-            self.collection_async_windows.read().get(canonical).copied()
-        };
-        let lane_id = 0usize;
-        let lane = &self.lanes[lane_id];
+            return None;
+        }
+        let canonical = UnifiedStore::canonical_collection(collection);
+        self.collection_async_windows.read().get(canonical).copied()
+    }
+    pub(super) fn enqueue_preframed_paged_action(
+        &self,
+        prepared: &PreparedBulkWalAction,
+        extra_actions: &[StoreWalAction],
+        retain: bool,
+    ) -> io::Result<EnqueuedPagedWal> {
+        self.check_write_error()?;
+        let async_override_ms =
+            self.preframed_async_override_ms(&prepared.collection, extra_actions);
+        let lane = &self.lanes[0];
         let epoch = Arc::clone(&lane.queue.epoch).read_arc();
         let generation = self.wal_generation.load(Ordering::Acquire);
-        let extra_encoded: Vec<Vec<u8>> =
-            extra_actions.iter().map(StoreWalAction::encode).collect();
-        let extra_len: u64 = extra_encoded.iter().map(|e| e.len() as u64).sum();
-        let wal_bytes = (prepared.preframed.len() as u64).saturating_add(extra_len);
-        let (_tx_id, _start, end, references) = lane.queue.enqueue_preframed_commit_batch(
-            prepared,
-            &extra_encoded,
-            retain,
-            generation,
-            lane_id as u8,
-        )?;
+        let (end, wal_bytes, references) =
+            lane.enqueue_preframed(prepared, extra_actions, retain, generation)?;
         Ok((
             epoch,
-            lane_id,
+            0,
             generation,
             end,
             wal_bytes,
@@ -1920,80 +1914,45 @@ impl StoreCommitCoordinator {
             references,
         ))
     }
-
     pub(super) fn append_preframed_action(
         &self,
-        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        prepared: &PreparedBulkWalAction,
         extra_actions: &[StoreWalAction],
         retain: bool,
         ready: bool,
-    ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
+    ) -> io::Result<CheckpointWalBatch> {
         self.check_write_error()?;
         let mode = self.effective_mode();
-        let extra_encoded: Vec<Vec<u8>> =
-            extra_actions.iter().map(StoreWalAction::encode).collect();
-        let lane_id = 0usize;
-        let lane = &self.lanes[lane_id];
+        let lane = &self.lanes[0];
         let _epoch = lane.queue.epoch.read();
         let generation = self.wal_generation.load(Ordering::Acquire);
-        let async_override_ms = if matches!(mode, DurabilityMode::WalDurableGrouped)
-            && self.has_collection_async_overrides.load(Ordering::Relaxed)
-            && !prepared.collection.starts_with("red.")
-            && extra_actions.is_empty()
-        {
-            let canonical = UnifiedStore::canonical_collection(&prepared.collection);
-            self.collection_async_windows.read().get(canonical).copied()
-        } else {
-            None
-        };
-        let extra_len: u64 = extra_encoded.iter().map(|e| e.len() as u64).sum();
-        let wal_bytes = (prepared.preframed.len() as u64).saturating_add(extra_len);
-        let (_tx_id, _start, end, references) = lane.queue.enqueue_preframed_commit_batch(
-            prepared,
-            &extra_encoded,
-            retain,
-            generation,
-            lane_id as u8,
-        )?;
-        self.wait_until_durable_on_lane(lane_id, end, wal_bytes, ready, async_override_ms)?;
+        let async_override_ms = matches!(mode, DurabilityMode::WalDurableGrouped)
+            .then(|| self.preframed_async_override_ms(&prepared.collection, extra_actions))
+            .flatten();
+        let (end, wal_bytes, references) =
+            lane.enqueue_preframed(prepared, extra_actions, retain, generation)?;
+        self.wait_until_durable_on_lane(0, end, wal_bytes, ready, async_override_ms)?;
         Ok(references)
     }
-
     fn append_actions_impl(
         &self,
         actions: &[StoreWalAction],
         retain: bool,
         ready: bool,
-    ) -> io::Result<super::checkpoint_wal::CheckpointWalBatch> {
-        use super::checkpoint_wal::CheckpointWalBatch;
+    ) -> io::Result<CheckpointWalBatch> {
         self.check_write_error()?;
         if actions.is_empty() {
             return Ok(CheckpointWalBatch::default());
         }
         let mode = self.effective_mode();
-        let async_override_ms = if matches!(mode, DurabilityMode::WalDurableGrouped) {
-            self.collection_async_window_for_actions(actions)
-        } else {
-            None
-        };
+        let async_override_ms = matches!(mode, DurabilityMode::WalDurableGrouped)
+            .then(|| self.collection_async_window_for_actions(actions))
+            .flatten();
         let lane_id = self.select_lane_for_actions(actions);
         let lane = &self.lanes[lane_id];
         let _epoch = lane.queue.epoch.read();
         let generation = self.wal_generation.load(Ordering::Acquire);
-        let (end, wal_bytes, references) = if let [single] = actions {
-            let encoded = [single.encode()];
-            let wal_bytes = encoded[0].len() as u64;
-            let (_tx_id, _start, end, references) =
-                lane.queue
-                    .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
-            (end, wal_bytes, references)
-        } else {
-            let (encoded, wal_bytes) = Self::encode_actions_payloads(actions);
-            let (_tx_id, _start, end, references) =
-                lane.queue
-                    .enqueue_commit_actions(&encoded, retain, generation, lane_id as u8)?;
-            (end, wal_bytes, references)
-        };
+        let (end, wal_bytes, references) = lane.enqueue_actions(actions, retain, generation)?;
         self.wait_until_durable_on_lane(lane_id, end, wal_bytes, ready, async_override_ms)?;
         if self.lanes.len() > 1
             && matches!(mode, DurabilityMode::Async)
@@ -2003,28 +1962,22 @@ impl StoreCommitCoordinator {
         }
         Ok(references)
     }
-
     pub(super) fn checkpoint_row_matches(
         &self,
-        reference: super::checkpoint_wal::WalRowReference,
+        reference: WalRowReference,
         expected: &[u8],
     ) -> io::Result<bool> {
         if expected.len() != reference.length as usize {
             return Ok(false);
         }
-        let mut position = 0;
-        let mut matches = true;
+        let (mut position, mut matches) = (0, true);
         let present = self.visit_checkpoint_row(reference, |chunk| {
             matches &= chunk == &expected[position..position + chunk.len()];
             position += chunk.len();
         })?;
         Ok(present && matches)
     }
-
-    pub(super) fn checkpoint_row_bytes(
-        &self,
-        reference: super::checkpoint_wal::WalRowReference,
-    ) -> io::Result<Vec<u8>> {
+    pub(super) fn checkpoint_row_bytes(&self, reference: WalRowReference) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         let present = self.visit_checkpoint_row(reference, |chunk| {
             if bytes.is_empty() {
@@ -2032,18 +1985,18 @@ impl StoreCommitCoordinator {
             }
             bytes.extend_from_slice(chunk);
         })?;
-        if !present {
-            return Err(io::Error::new(
+        crate::bail_if!(
+            !present,
+            io::Error::new(
                 io::ErrorKind::InvalidData,
-                "checkpoint WAL reference changed during projection",
-            ));
-        }
+                "checkpoint WAL reference changed during projection"
+            )
+        );
         Ok(bytes)
     }
-
     fn visit_checkpoint_row(
         &self,
-        reference: super::checkpoint_wal::WalRowReference,
+        reference: WalRowReference,
         mut visit: impl FnMut(&[u8]),
     ) -> io::Result<bool> {
         use std::io::{Read, Seek, SeekFrom};
@@ -2060,8 +2013,7 @@ impl StoreCommitCoordinator {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "WAL proof offset overflow")
             })?;
-        let (state_lock, _) = &*lane.state;
-        if end > state_lock.lock().durable_lsn {
+        if end > lane.state.0.lock().durable_lsn {
             return Ok(false);
         }
         let mut file = std::fs::File::open(&lane.wal_path)?;
@@ -2077,83 +2029,71 @@ impl StoreCommitCoordinator {
             visit(chunk);
             remaining -= length;
         }
-        if checksum.finalize() != reference.checksum {
-            return Err(io::Error::new(
+        crate::bail_if!(
+            checksum.finalize() != reference.checksum,
+            io::Error::new(
                 io::ErrorKind::InvalidData,
-                "checkpoint WAL proof checksum mismatch",
-            ));
-        }
+                "checkpoint WAL proof checksum mismatch"
+            )
+        );
         Ok(true)
     }
-
     pub(crate) fn append_single_record(&self, record: WalRecord) -> io::Result<()> {
         self.check_write_error()?;
-        if matches!(
-            record,
-            WalRecord::PageOwnership { .. } | WalRecord::FullPageImage { .. }
-        ) {
-            return Err(io::Error::new(
+        crate::bail_if!(
+            is_ownership_wal_record(&record),
+            io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "page ownership requires a durable append",
-            ));
-        }
+                "page ownership requires a durable append"
+            )
+        );
         let lane = self.primary();
         let _epoch = lane.queue.epoch.read();
         if matches!(record, WalRecord::ProbabilisticDelta { .. }) {
             self.runtime_wal_state.store(2, Ordering::Release);
         }
         let blob = record.encode();
-        let wal_bytes = blob.len() as u64;
         let commit_lsn = lane.queue.enqueue_bytes(&blob, 0);
-        self.wait_until_durable_on_lane(0, commit_lsn, wal_bytes, false, None)?;
-        Ok(())
+        self.wait_until_durable_on_lane(0, commit_lsn, blob.len() as u64, false, None)
+    }
+    fn encode_page_ownership_batch(&self, records: &[PageOwnershipRecord]) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        for &record in records {
+            po_journal::encode(record)?;
+            WalRecord::PageOwnership { record }.encode_into(&mut bytes);
+            self.ownership_last_epoch
+                .fetch_max(record.epoch(), Ordering::AcqRel);
+        }
+        Ok(bytes)
     }
     #[allow(dead_code)]
     pub(super) fn append_durable_page_ownership(
         &self,
-        record: reddb_file::page_ownership_journal::PageOwnershipRecord,
+        record: PageOwnershipRecord,
     ) -> io::Result<()> {
         self.append_durable_page_ownership_batch(&[record])
     }
     #[allow(dead_code)]
     pub(super) fn append_durable_page_ownership_batch(
         &self,
-        records: &[reddb_file::page_ownership_journal::PageOwnershipRecord],
+        records: &[PageOwnershipRecord],
     ) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
         }
-        let mut bytes = Vec::new();
-        for &record in records {
-            reddb_file::page_ownership_journal::encode(record)?;
-            WalRecord::PageOwnership { record }.encode_into(&mut bytes);
-        }
-        for record in records {
-            self.ownership_last_epoch
-                .fetch_max(record.epoch(), Ordering::AcqRel);
-        }
+        let bytes = self.encode_page_ownership_batch(records)?;
         self.append_durable_ownership_bytes(bytes)
     }
-
     pub(super) fn append_deferred_page_ownership_batch(
         &self,
-        records: &[reddb_file::page_ownership_journal::PageOwnershipRecord],
+        records: &[PageOwnershipRecord],
     ) -> io::Result<()> {
         if records.is_empty() {
             return Ok(());
         }
-        let mut bytes = Vec::new();
-        for &record in records {
-            reddb_file::page_ownership_journal::encode(record)?;
-            WalRecord::PageOwnership { record }.encode_into(&mut bytes);
-        }
-        for record in records {
-            self.ownership_last_epoch
-                .fetch_max(record.epoch(), Ordering::AcqRel);
-        }
+        let bytes = self.encode_page_ownership_batch(records)?;
         self.append_deferred_ownership_bytes(bytes)
     }
-
     fn append_deferred_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.check_write_error()?;
         let lane = self.primary();
@@ -2163,11 +2103,7 @@ impl StoreCommitCoordinator {
         let target = lane.queue.enqueue_bytes(&bytes, 0);
         {
             let (state_lock, cond) = &*lane.state;
-            let mut state = state_lock.lock();
-            state.pending_target_lsn = state.pending_target_lsn.max(target);
-            state.pending_statements = state.pending_statements.saturating_add(1);
-            state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(length);
-            state.first_pending_at.get_or_insert_with(Instant::now);
+            state_lock.lock().note_pending(target, length);
             cond.notify_all();
         }
         self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
@@ -2179,7 +2115,6 @@ impl StoreCommitCoordinator {
         });
         Ok(())
     }
-
     fn flush_lane_queue_inline(
         &self,
         lane: &WalLane,
@@ -2198,9 +2133,7 @@ impl StoreCommitCoordinator {
                 return Ok(());
             }
             if state.flushing {
-                state.waiters = state.waiters.saturating_add(1);
-                cond.wait(&mut state);
-                state.waiters = state.waiters.saturating_sub(1);
+                wait_counted(cond, &mut state, false);
                 continue;
             }
             state.flushing = true;
@@ -2209,7 +2142,6 @@ impl StoreCommitCoordinator {
             let wave = lane.queue.drain_ping_pong_aligned(true);
             state.flushing_min_tx_id = wave.min_tx_id;
             drop(state);
-
             let sync_result = Self::write_and_sync_wave(
                 &lane.wal,
                 &lane.queue,
@@ -2219,35 +2151,22 @@ impl StoreCommitCoordinator {
                 #[cfg(test)]
                 None,
             );
-
             let more_pending = lane.queue.has_pending();
             let mut guard = state_lock.lock();
-            guard.flushing = false;
-            guard.flushing_min_tx_id = 0;
+            guard.clear_flushing();
             match sync_result {
                 Ok(durable_lsn) => {
-                    guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
-                    guard.written_lsn = guard.written_lsn.max(durable_lsn);
+                    guard.complete_flush(
+                        durable_lsn,
+                        more_pending,
+                        drained_stmts,
+                        drained_bytes,
+                        Instant::now(),
+                    );
                     if guard.written_max_tx_id > 0 {
                         lane.durable_commit_seq
                             .fetch_max(guard.written_max_tx_id, Ordering::Release);
                     }
-                    if !more_pending && guard.pending_target_lsn <= guard.durable_lsn {
-                        guard.pending_statements = 0;
-                        guard.pending_wal_bytes = 0;
-                        guard.first_pending_at = None;
-                        guard.next_pending_at = None;
-                    } else {
-                        guard.pending_statements =
-                            guard.pending_statements.saturating_sub(drained_stmts);
-                        guard.pending_wal_bytes =
-                            guard.pending_wal_bytes.saturating_sub(drained_bytes);
-                        guard.first_pending_at = guard
-                            .next_pending_at
-                            .take()
-                            .or_else(|| Some(Instant::now()));
-                    }
-                    guard.last_error = None;
                     if guard.handoff_waiters > 0 {
                         lane.next_leader_cond.notify_all();
                     }
@@ -2259,8 +2178,7 @@ impl StoreCommitCoordinator {
                     }
                 }
                 Err(err) => {
-                    let msg = format!("WAL failed; reopen required: {err}");
-                    guard.last_error = Some(msg.clone());
+                    let msg = guard.fail_wal(&err);
                     lane.next_leader_cond.notify_all();
                     cond.notify_all();
                     return Err(io::Error::other(msg));
@@ -2268,7 +2186,6 @@ impl StoreCommitCoordinator {
             }
         }
     }
-
     pub(super) fn flush_deferred_page_ownership(&self) -> io::Result<()> {
         let Some((generation, target)) = *self.deferred_ownership.lock() else {
             return Ok(());
@@ -2285,7 +2202,6 @@ impl StoreCommitCoordinator {
         }
         Ok(())
     }
-
     fn append_durable_ownership_bytes(&self, bytes: Vec<u8>) -> io::Result<()> {
         self.check_write_error()?;
         let lane = self.primary();
@@ -2302,40 +2218,29 @@ impl StoreCommitCoordinator {
             }
         }
         self.ownership_bytes.fetch_add(length, Ordering::Relaxed);
-        {
-            let (state_lock, _) = &*lane.state;
-            let mut state = state_lock.lock();
-            state.pending_target_lsn = state.pending_target_lsn.max(target);
-            state.pending_statements = state.pending_statements.saturating_add(1);
-            state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(length);
-            state.first_pending_at.get_or_insert_with(Instant::now);
-        }
+        lane.state.0.lock().note_pending(target, length);
         self.flush_lane_queue_inline(lane, target, generation)
     }
-
     pub(crate) fn force_sync(&self) -> io::Result<()> {
         for lane in &self.lanes {
             self.sync_wal_lane(lane)?;
         }
         Ok(())
     }
-
     #[cfg(test)]
     pub(crate) fn forget_ownership_validation_for_test(&self) {
         *self.ownership_validated.lock() = None;
     }
-
     pub(super) fn wal_len(&self) -> u64 {
-        let header = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        let header = WAL_FILE_HEADER_BYTES as u64;
         let mut total = self.primary().wal.lock().current_lsn();
         for lane in &self.lanes[1..] {
             total = total.saturating_add(lane.wal.lock().current_lsn().saturating_sub(header));
         }
         total
     }
-
     pub(super) fn wal_len_now(&self) -> Option<u64> {
-        let header = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        let header = WAL_FILE_HEADER_BYTES as u64;
         let mut total = self.primary().wal.try_lock()?.current_lsn();
         for lane in &self.lanes[1..] {
             let length = lane.wal.try_lock()?.current_lsn();
@@ -2343,11 +2248,9 @@ impl StoreCommitCoordinator {
         }
         Some(total)
     }
-
     pub(super) fn lane_count(&self) -> usize {
         self.lanes.len()
     }
-
     fn sync_wal_lane(&self, lane: &WalLane) -> io::Result<()> {
         self.check_write_error()?;
         let _epoch = lane.queue.epoch.read_recursive();
@@ -2369,22 +2272,19 @@ impl StoreCommitCoordinator {
         }
         Ok(())
     }
-
     fn truncate_incomplete_tail(&self, valid_lsn: u64) -> io::Result<()> {
         self.truncate_lane_incomplete_tail(0, valid_lsn)
     }
-
     fn truncate_lane_incomplete_tail(&self, lane_id: usize, valid_lsn: u64) -> io::Result<()> {
         let lane = self
             .lanes
             .get(lane_id)
             .ok_or_else(|| io::Error::other(format!("invalid WAL lane {lane_id}")))?;
         let _epoch = lane.queue.epoch.write();
-        if lane.queue.has_pending() {
-            return Err(io::Error::other(
-                "WAL append raced incomplete-tail recovery",
-            ));
-        }
+        crate::bail_if!(
+            lane.queue.has_pending(),
+            io::Error::other("WAL append raced incomplete-tail recovery",)
+        );
         let mut wal = lane.wal.lock();
         if lane_id == 0 {
             self.wal_generation.fetch_add(1, Ordering::AcqRel);
@@ -2403,22 +2303,9 @@ impl StoreCommitCoordinator {
         let current = wal.current_lsn();
         drop(wal);
         lane.queue.reset(current);
-
-        let (state_lock, cond) = &*lane.state;
-        let mut state = state_lock.lock();
-        state.durable_lsn = durable;
-        state.written_lsn = durable;
-        state.written_max_tx_id = 0;
-        state.pending_target_lsn = durable;
-        state.pending_statements = 0;
-        state.pending_wal_bytes = 0;
-        state.first_pending_at = None;
-        state.flushing_min_tx_id = 0;
-        state.last_error = None;
-        cond.notify_all();
+        lane.reset_state(durable);
         Ok(())
     }
-
     pub(super) fn sync_pending(&self) -> io::Result<()> {
         self.check_write_error()?;
         let generation = self.wal_generation.load(Ordering::Acquire);
@@ -2429,13 +2316,9 @@ impl StoreCommitCoordinator {
         }
         Ok(())
     }
-
     pub(super) fn checkpoint_boundary(&self) -> CheckpointWalBoundary {
-        let mut _epochs = Vec::with_capacity(self.lanes.len());
-        for lane in &self.lanes {
-            _epochs.push(lane.queue.epoch.write());
-        }
-        let mut lane_ends = [0u64; reddb_file::MAX_WAL_LANES];
+        let _epochs: Vec<_> = self.lanes.iter().map(|l| l.queue.epoch.write()).collect();
+        let mut lane_ends = [0u64; rf::MAX_WAL_LANES];
         let mut mark_bytes = 0;
         for (idx, lane) in self.lanes.iter().enumerate() {
             let state = lane.queue.pending.lock();
@@ -2452,37 +2335,32 @@ impl StoreCommitCoordinator {
             mark_bytes,
         }
     }
-
     #[cfg(test)]
     pub(crate) fn truncate(&self) -> io::Result<()> {
         self.truncate_through(self.checkpoint_boundary(), false)
     }
-
     pub(super) fn truncate_through(
         &self,
         boundary: CheckpointWalBoundary,
         runtime_snapshots_durable: bool,
     ) -> io::Result<()> {
         self.check_write_error()?;
-        let mut _epochs = Vec::with_capacity(self.lanes.len());
-        for lane in &self.lanes {
-            _epochs.push(lane.queue.epoch.write());
-        }
+        let _epochs: Vec<_> = self.lanes.iter().map(|l| l.queue.epoch.write()).collect();
         self.check_write_error()?;
-        if self.wal_generation.load(Ordering::Acquire) != boundary.generation {
-            return Err(io::Error::other(
-                "checkpoint belongs to a previous WAL generation",
-            ));
-        }
-        let mut synced_ends = [0u64; reddb_file::MAX_WAL_LANES];
+        crate::bail_if!(
+            self.wal_generation.load(Ordering::Acquire) != boundary.generation,
+            io::Error::other("checkpoint belongs to a previous WAL generation",)
+        );
+        let mut synced_ends = [0u64; rf::MAX_WAL_LANES];
         for (idx, lane) in self.lanes.iter().enumerate() {
             let mut wal = lane.wal.lock();
             let wave = lane.queue.drain_ping_pong();
             let had_wave = !wave.is_empty();
             if had_wave {
-                if wave.start_lsn != wal.current_lsn() {
-                    return Err(io::Error::other("WAL queue offset differs from writer"));
-                }
+                crate::bail_if!(
+                    wave.start_lsn != wal.current_lsn(),
+                    io::Error::other("WAL queue offset differs from writer")
+                );
                 if let Err(error) = wal.append_bytes(&wave.bytes) {
                     wal.refuse_writes(&error);
                     return Err(error);
@@ -2506,34 +2384,29 @@ impl StoreCommitCoordinator {
             )?;
         }
         if self.ownership_wal_state.load(Ordering::Acquire) == 0 {
-            let reader = WalReader::open(&self.wal_path)?;
             let mut protected = false;
-            for item in reader.iter() {
+            for item in WalReader::open(&self.wal_path)?.iter() {
                 match item {
-                    Ok((_, WalRecord::PageOwnership { .. } | WalRecord::FullPageImage { .. })) => {
+                    Ok((_, r)) if is_ownership_wal_record(&r) => {
                         protected = true;
                         break;
                     }
                     Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(error) => return Err(error),
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e),
                 }
             }
             self.ownership_wal_state
                 .store(if protected { 2 } else { 1 }, Ordering::Release);
         }
-        if self.ownership_wal_state.load(Ordering::Acquire) == 2 {
-            return Err(io::Error::other(
-                "cannot truncate WAL while page ownership records require recovery",
-            ));
-        }
+        crate::bail_if!(
+            self.ownership_wal_state.load(Ordering::Acquire) == 2,
+            io::Error::other("cannot truncate WAL while page ownership records require recovery")
+        );
         if self.runtime_wal_state.load(Ordering::Acquire) == 0 {
             let mut protected = false;
             for item in WalReader::open(&self.wal_path)?.iter() {
-                if matches!(
-                    item?.1,
-                    WalRecord::ProbabilisticDelta { .. } | WalRecord::VectorInsert { .. }
-                ) {
+                if is_runtime_wal_record(&item?.1) {
                     protected = true;
                 }
             }
@@ -2541,6 +2414,11 @@ impl StoreCommitCoordinator {
                 .store(if protected { 2 } else { 1 }, Ordering::Release);
         }
         self.wal_generation.fetch_add(1, Ordering::AcqRel);
+        let fail_truncate = |lane: &WalLane, err: io::Error| {
+            lane.state.0.lock().fail_wal(&err);
+            lane.state.1.notify_all();
+            err
+        };
         let primary = self.primary();
         let mut wal = primary.wal.lock();
         let retain_runtime =
@@ -2550,8 +2428,8 @@ impl StoreCommitCoordinator {
             .ownership_bytes
             .load(Ordering::Relaxed)
             .checked_sub(boundary.ownership_bytes)
-            .and_then(|bytes| bytes.checked_add(marks))
-            .and_then(|bytes| boundary.primary_end().checked_add(bytes));
+            .and_then(|b| b.checked_add(marks))
+            .and_then(|b| boundary.primary_end().checked_add(b));
         let mut any_rewrite = retain_runtime || ownership_end != Some(wal.current_lsn());
         if any_rewrite {
             let has_runtime =
@@ -2561,17 +2439,13 @@ impl StoreCommitCoordinator {
         } else {
             if let Err(err) = wal.truncate() {
                 drop(wal);
-                let (state_lock, cond) = &*primary.state;
-                state_lock.lock().last_error = Some(format!("WAL failed; reopen required: {err}"));
-                cond.notify_all();
-                return Err(err);
+                return Err(fail_truncate(primary, err));
             }
             self.runtime_wal_state.store(1, Ordering::Release);
             let new_gen = self.wal_generation.load(Ordering::Acquire);
             *self.ownership_validated.lock() = Some((new_gen, wal.current_lsn(), 0));
         }
-        let durable = wal.durable_lsn();
-        let current = wal.current_lsn();
+        let (durable, current) = (wal.durable_lsn(), wal.current_lsn());
         drop(wal);
         if let Some(tap) = &archive_tap {
             tap.reset_cursor(
@@ -2581,59 +2455,29 @@ impl StoreCommitCoordinator {
             );
         }
         primary.queue.reset(current);
-        {
-            let (state_lock, cond) = &*primary.state;
-            let mut state = state_lock.lock();
-            state.durable_lsn = durable;
-            state.written_lsn = durable;
-            state.written_max_tx_id = 0;
-            state.pending_target_lsn = durable;
-            state.pending_statements = 0;
-            state.pending_wal_bytes = 0;
-            state.first_pending_at = None;
-            state.flushing_min_tx_id = 0;
-            state.last_error = None;
-            cond.notify_all();
-        }
-        let header_len = reddb_file::WAL_FILE_HEADER_BYTES as u64;
+        primary.reset_state(durable);
+        let hdr_len = WAL_FILE_HEADER_BYTES as u64;
         for (idx, lane) in self.lanes.iter().enumerate().skip(1) {
             let lane_boundary = if idx < boundary.lane_count {
                 boundary.lane_ends[idx]
             } else {
-                header_len
+                hdr_len
             };
             let mut lane_wal = lane.wal.lock();
             if lane_boundary != lane_wal.current_lsn() {
                 any_rewrite = true;
                 self.retain_secondary_lane_wal(&lane.wal_path, &mut lane_wal, lane_boundary)?;
-            } else if lane_wal.current_lsn() > header_len || lane_wal.durable_lsn() > header_len {
+            } else if lane_wal.current_lsn() > hdr_len || lane_wal.durable_lsn() > hdr_len {
                 if let Err(err) = lane_wal.truncate() {
                     drop(lane_wal);
-                    let (state_lock, cond) = &*lane.state;
-                    state_lock.lock().last_error =
-                        Some(format!("WAL failed; reopen required: {err}"));
-                    cond.notify_all();
-                    return Err(err);
+                    return Err(fail_truncate(lane, err));
                 }
             }
-            let lane_durable = lane_wal.durable_lsn();
-            let lane_current = lane_wal.current_lsn();
+            let (ld, lc) = (lane_wal.durable_lsn(), lane_wal.current_lsn());
             drop(lane_wal);
-            lane.queue.reset(lane_current);
-            let (state_lock, cond) = &*lane.state;
-            let mut state = state_lock.lock();
-            state.durable_lsn = lane_durable;
-            state.written_lsn = lane_durable;
-            state.written_max_tx_id = 0;
-            state.pending_target_lsn = lane_durable;
-            state.pending_statements = 0;
-            state.pending_wal_bytes = 0;
-            state.first_pending_at = None;
-            state.flushing_min_tx_id = 0;
-            state.last_error = None;
-            cond.notify_all();
+            lane.queue.reset(lc);
+            lane.reset_state(ld);
         }
-
         if any_rewrite {
             use reddb_file::Vfs;
             let parent = self
@@ -2641,85 +2485,43 @@ impl StoreCommitCoordinator {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            reddb_file::StdVfs.sync_dir(parent)?;
+            rf::StdVfs.sync_dir(parent)?;
         }
         Ok(())
     }
-
-    fn retain_secondary_lane_wal(
-        &self,
-        lane_path: &Path,
-        wal: &mut WalWriter,
-        boundary: u64,
+    fn copy_wal_range(
+        source: &mut std::fs::File,
+        retained: &mut WalWriter,
+        start: u64,
+        end: u64,
+        buffer: &mut [u8],
     ) -> io::Result<()> {
-        use std::io::{Read, Seek, SeekFrom, Write};
-        static NEXT_LANE_TEMP: AtomicU64 = AtomicU64::new(0);
-        let temporary = reddb_file::unified_wal_retain_temp_path(
-            lane_path,
-            reddb_file::host::instance_id(),
-            NEXT_LANE_TEMP.fetch_add(1, Ordering::Relaxed),
-        )
-        .ok_or_else(|| io::Error::other("secondary WAL filename missing"))?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+        use std::io::{Read, Seek, SeekFrom};
+        source.seek(SeekFrom::Start(start))?;
+        let mut remaining = end
+            .checked_sub(start)
+            .ok_or_else(|| io::Error::other("invalid WAL frame boundary"))?;
+        while remaining > 0 {
+            let len = usize::try_from(remaining.min(buffer.len() as u64))
+                .map_err(|_| io::Error::other("invalid WAL frame length"))?;
+            source.read_exact(&mut buffer[..len])?;
+            retained.append_bytes(&buffer[..len])?;
+            remaining -= len as u64;
         }
-        let mut temp_file = options.open(&temporary)?;
-        let result = (|| -> io::Result<()> {
-            let mut source = std::fs::File::open(lane_path)?;
-            let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
-            source.read_exact(&mut header)?;
-            let decoded_header = reddb_file::decode_wal_file_header(&header)
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            let mut retained = if decoded_header.version == reddb_file::WAL_FILE_VERSION_V4 {
-                drop(temp_file);
-                WalWriter::open_preallocated_with_target(&temporary, self.prealloc_target_bytes)?
-            } else {
-                temp_file.write_all(&header)?;
-                temp_file.sync_all()?;
-                drop(temp_file);
-                WalWriter::open(&temporary)?
-            };
-            let end = wal.current_lsn();
-            if boundary < end {
-                source.seek(SeekFrom::Start(boundary))?;
-                let mut buffer = [0u8; 64 * 1024];
-                let mut remaining = end - boundary;
-                while remaining > 0 {
-                    let length = usize::try_from(remaining.min(buffer.len() as u64))
-                        .map_err(|_| io::Error::other("invalid secondary WAL frame length"))?;
-                    source.read_exact(&mut buffer[..length])?;
-                    retained.append_bytes(&buffer[..length])?;
-                    remaining -= length as u64;
-                }
-            }
-            drop(source);
-            retained.mark_end(true)?;
-            retained.sync()?;
-            retained.rename_to(lane_path)?;
-            *wal = retained;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result
+        Ok(())
     }
-
-    fn retain_checkpoint_wal(
+    fn rewrite_retained_wal<T>(
         &self,
+        source_path: &Path,
         wal: &mut WalWriter,
-        boundary: u64,
-        retain_runtime: bool,
-    ) -> io::Result<bool> {
-        use std::io::{Read, Seek, SeekFrom, Write};
+        is_primary: bool,
+        copy: impl FnOnce(&mut std::fs::File, &mut WalWriter) -> io::Result<T>,
+    ) -> io::Result<T> {
+        use std::io::{Read, Write};
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-        let temporary = reddb_file::unified_wal_retain_temp_path(
-            &self.wal_path,
-            reddb_file::host::instance_id(),
+        let temporary = rf::unified_wal_retain_temp_path(
+            source_path,
+            rf::host::instance_id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed),
         )
         .ok_or_else(|| io::Error::other("WAL filename missing"))?;
@@ -2731,14 +2533,12 @@ impl StoreCommitCoordinator {
             options.mode(0o600);
         }
         let mut temp_file = options.open(&temporary)?;
-        let result = (|| -> io::Result<bool> {
-            let mut has_runtime = false;
-            let mut source = std::fs::File::open(&self.wal_path)?;
-            let mut header = [0u8; reddb_file::WAL_FILE_HEADER_BYTES];
+        let result = (|| -> io::Result<T> {
+            let mut source = std::fs::File::open(source_path)?;
+            let mut header = [0u8; WAL_FILE_HEADER_BYTES];
             source.read_exact(&mut header)?;
-            let decoded_header = reddb_file::decode_wal_file_header(&header)
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            let mut retained = if decoded_header.version == reddb_file::WAL_FILE_VERSION_V4 {
+            let decoded = rf::decode_wal_file_header(&header).map_err(io_other)?;
+            let mut retained = if decoded.version == rf::WAL_FILE_VERSION_V4 {
                 drop(temp_file);
                 WalWriter::open_preallocated_with_target(&temporary, self.prealloc_target_bytes)?
             } else {
@@ -2747,62 +2547,75 @@ impl StoreCommitCoordinator {
                 drop(temp_file);
                 WalWriter::open(&temporary)?
             };
-            let mut buffer = [0u8; 64 * 1024];
-            let mut copy_frame = |start: u64, end: u64| -> io::Result<()> {
-                source.seek(SeekFrom::Start(start))?;
-                let mut remaining = end
-                    .checked_sub(start)
-                    .ok_or_else(|| io::Error::other("invalid WAL frame boundary"))?;
-                while remaining > 0 {
-                    let length = usize::try_from(remaining.min(buffer.len() as u64))
-                        .map_err(|_| io::Error::other("invalid WAL frame length"))?;
-                    source.read_exact(&mut buffer[..length])?;
-                    retained.append_bytes(&buffer[..length])?;
-                    remaining -= length as u64;
-                }
-                Ok(())
-            };
-            let mut records = WalReader::open(&self.wal_path)?.iter();
-            while let Some(item) = records.next() {
-                let (offset, record) = item?;
-                let runtime = matches!(
-                    record,
-                    WalRecord::ProbabilisticDelta { .. } | WalRecord::VectorInsert { .. }
-                );
-                let keep = (runtime && retain_runtime)
-                    || (offset >= boundary
-                        && !matches!(
-                            record,
-                            WalRecord::PageOwnership { .. } | WalRecord::FullPageImage { .. }
-                        ));
-                has_runtime |= runtime && keep;
-                if keep {
-                    copy_frame(offset, records.next_record_lsn())?;
-                }
-            }
+            let out = copy(&mut source, &mut retained)?;
             drop(source);
             retained.mark_end(true)?;
             retained.sync()?;
             #[cfg(test)]
-            if std::env::var_os("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME").is_some() {
+            if is_primary && std::env::var_os("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME").is_some()
+            {
                 std::process::exit(211);
             }
-            retained.rename_to(&self.wal_path)?;
+            retained.rename_to(source_path)?;
             #[cfg(test)]
-            if std::env::var_os("REDDB_TEST_EXIT_AFTER_RUNTIME_WAL_RENAME").is_some() {
+            if is_primary && std::env::var_os("REDDB_TEST_EXIT_AFTER_RUNTIME_WAL_RENAME").is_some()
+            {
                 std::process::exit(212);
             }
+            let _ = is_primary;
             *wal = retained;
-            Ok(has_runtime)
+            Ok(out)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
         result
     }
-
+    fn retain_secondary_lane_wal(
+        &self,
+        lane_path: &Path,
+        wal: &mut WalWriter,
+        boundary: u64,
+    ) -> io::Result<()> {
+        let end = wal.current_lsn();
+        self.rewrite_retained_wal(lane_path, wal, false, |source, retained| {
+            if boundary < end {
+                let mut buffer = [0u8; 64 * 1024];
+                Self::copy_wal_range(source, retained, boundary, end, &mut buffer)?;
+            }
+            Ok(())
+        })
+    }
+    fn retain_checkpoint_wal(
+        &self,
+        wal: &mut WalWriter,
+        boundary: u64,
+        retain_runtime: bool,
+    ) -> io::Result<bool> {
+        self.rewrite_retained_wal(&self.wal_path, wal, true, |source, retained| {
+            let mut has_runtime = false;
+            let mut buffer = [0u8; 64 * 1024];
+            let mut records = WalReader::open(&self.wal_path)?.iter();
+            while let Some(item) = records.next() {
+                let (offset, record) = item?;
+                let runtime = is_runtime_wal_record(&record);
+                let keep = (runtime && retain_runtime)
+                    || (offset >= boundary && !is_ownership_wal_record(&record));
+                has_runtime |= runtime && keep;
+                if keep {
+                    Self::copy_wal_range(
+                        source,
+                        retained,
+                        offset,
+                        records.next_record_lsn(),
+                        &mut buffer,
+                    )?;
+                }
+            }
+            Ok(has_runtime)
+        })
+    }
     fn release_completed_ownership_wal(&self) -> io::Result<()> {
-        use reddb_file::page_ownership_journal::{encode, pending_epoch, PageOwnershipRecord};
         let _epoch = self.primary().queue.epoch.write();
         let generation = self.wal_generation.load(Ordering::Acquire);
         let (start, finished) = match *self.ownership_validated.lock() {
@@ -2812,15 +2625,19 @@ impl StoreCommitCoordinator {
         let mut journal = Vec::new();
         let mut last = None;
         if finished != 0 {
-            journal.extend_from_slice(&encode(PageOwnershipRecord::Begin { epoch: finished })?);
-            journal.extend_from_slice(&encode(PageOwnershipRecord::Finish { epoch: finished })?);
+            journal.extend_from_slice(&po_journal::encode(PageOwnershipRecord::Begin {
+                epoch: finished,
+            })?);
+            journal.extend_from_slice(&po_journal::encode(PageOwnershipRecord::Finish {
+                epoch: finished,
+            })?);
             last = Some(PageOwnershipRecord::Finish { epoch: finished });
         }
         let mut records = WalReader::open_at(&self.wal_path, start)?.iter();
         for item in records.by_ref() {
             match item {
                 Ok((_, WalRecord::PageOwnership { record })) => {
-                    journal.extend_from_slice(&encode(record)?);
+                    journal.extend_from_slice(&po_journal::encode(record)?);
                     last = Some(record);
                 }
                 Ok(_) => {}
@@ -2836,22 +2653,18 @@ impl StoreCommitCoordinator {
         let Some(PageOwnershipRecord::Finish { epoch: finished }) = last else {
             return Err(io::Error::other("page ownership WAL is not complete"));
         };
-        if pending_epoch(&journal)?.is_some() {
+        if po_journal::pending_epoch(&journal)?.is_some() {
             return Err(io::Error::other("page ownership WAL is not complete"));
         }
         *self.ownership_validated.lock() = Some((generation, records.next_record_lsn(), finished));
         self.ownership_wal_state.store(1, Ordering::Release);
         Ok(())
     }
-
     fn recover_page_ownership(
         coordinator: Option<&Self>,
         store: &UnifiedStore,
         journal: &[u8],
     ) -> io::Result<()> {
-        use reddb_file::page_ownership_journal::{
-            pending_epoch, recovery_plan, PageOwnershipRecord,
-        };
         if journal.is_empty() {
             return Ok(());
         }
@@ -2859,68 +2672,57 @@ impl StoreCommitCoordinator {
             .pager
             .as_ref()
             .ok_or_else(|| io::Error::other("ownership WAL requires a pager"))?;
-        let header = pager
-            .header()
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        if header.version < reddb_file::file_format::PAGE_OWNERSHIP_FILE_VERSION {
-            return Err(io::Error::other(
-                "page ownership journal requires recovery with a fenced file version",
-            ));
-        }
-        let pending = pending_epoch(journal).map_err(|error| {
-            io::Error::other(format!("page ownership journal requires recovery: {error}"))
+        let header = pager.header().map_err(io_other)?;
+        crate::bail_if!(
+            header.version < ff::PAGE_OWNERSHIP_FILE_VERSION,
+            io::Error::other("page ownership journal requires recovery with a fenced file version")
+        );
+        let pending = po_journal::pending_epoch(journal).map_err(|e| {
+            io::Error::other(format!("page ownership journal requires recovery: {e}"))
         })?;
         if let Some(mut pending) = pending {
             let catalog_epoch = store.ownership_catalog_epoch.load(Ordering::Acquire);
-            let (_, retained_pages) = pager
-                .deferred_reclamation_pages()
-                .map_err(|error| io::Error::other(error.to_string()))?;
+            let (_, retained_pages) = pager.deferred_reclamation_pages().map_err(io_other)?;
             if catalog_epoch == pending.epoch {
                 for page in &retained_pages {
                     pending.retired_pages.remove(page);
                 }
             }
-            let mut plan = recovery_plan(
+            let mut plan = po_journal::recovery_plan(
                 &pending,
                 catalog_epoch,
-                reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE,
+                FIRST_ALLOCATABLE_PAGE,
                 header.page_count,
             )?;
-            if retained_pages
-                .iter()
-                .any(|page| plan.release.binary_search(page).is_ok())
-            {
-                return Err(io::Error::other(
-                    "ownership recovery would release a catalog-retained page",
-                ));
-            }
+            crate::bail_if!(
+                retained_pages
+                    .iter()
+                    .any(|p| plan.release.binary_search(p).is_ok()),
+                io::Error::other("ownership recovery would release a catalog-retained page")
+            );
             plan.preserve.extend(retained_pages);
             plan.preserve.sort_unstable();
             plan.preserve.dedup();
             pager
                 .validate_owned_pages(&plan.preserve)
-                .map_err(|error| io::Error::other(error.to_string()))?;
+                .map_err(io_other)?;
             let Some(coordinator) = coordinator else {
                 return Ok(());
             };
-            let manifest_reference = pager
-                .manifest_reference()
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            if !plan.release.is_empty() && manifest_reference.page_id != 0 {
+            let manifest_ref = pager.manifest_reference().map_err(io_other)?;
+            if !plan.release.is_empty() && manifest_ref.page_id != 0 {
                 pager
-                    .publish_manifest_reference(manifest_reference)
-                    .map_err(|error| io::Error::other(error.to_string()))?;
+                    .publish_manifest_reference(manifest_ref)
+                    .map_err(io_other)?;
             }
             pager
                 .recover_unowned_pages(&plan.release)
-                .map_err(|error| io::Error::other(error.to_string()))?;
+                .map_err(io_other)?;
             #[cfg(test)]
             if std::env::var_os("REDDB_EXPERIMENTAL_EXIT_DURING_OWNERSHIP_RECOVERY").is_some() {
                 std::process::exit(187);
             }
-            pager
-                .sync_recovered_allocator()
-                .map_err(|error| io::Error::other(error.to_string()))?;
+            pager.sync_recovered_allocator().map_err(io_other)?;
             #[cfg(test)]
             if std::env::var_os("REDDB_EXPERIMENTAL_EXIT_AFTER_OWNERSHIP_SYNC").is_some() {
                 std::process::exit(188);
@@ -2935,7 +2737,6 @@ impl StoreCommitCoordinator {
         }
         coordinator.map_or(Ok(()), Self::release_completed_ownership_wal)
     }
-
     pub(super) fn next_page_ownership_epoch(&self, store: &UnifiedStore) -> io::Result<u64> {
         self.ownership_last_epoch
             .load(Ordering::Acquire)
@@ -2943,38 +2744,32 @@ impl StoreCommitCoordinator {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("page ownership epoch exhausted"))
     }
-
     pub(super) fn begin_page_ownership_epoch(
         &self,
         store: &UnifiedStore,
         epoch: u64,
     ) -> io::Result<()> {
-        if store.ownership_active_epoch.load(Ordering::Acquire) != 0
-            || epoch <= store.ownership_catalog_epoch.load(Ordering::Acquire)
-            || epoch <= self.ownership_last_epoch.load(Ordering::Acquire)
-        {
-            return Err(io::Error::other("invalid page ownership epoch"));
-        }
+        crate::bail_if!(
+            store.ownership_active_epoch.load(Ordering::Acquire) != 0
+                || epoch <= store.ownership_catalog_epoch.load(Ordering::Acquire)
+                || epoch <= self.ownership_last_epoch.load(Ordering::Acquire),
+            io::Error::other("invalid page ownership epoch")
+        );
         let pager = store
             .pager
             .as_ref()
             .ok_or_else(|| io::Error::other("ownership epoch requires a pager"))?;
         let format_version = if !store.secondary_index_specs.read().is_empty() {
-            reddb_file::file_format::PAGE_SECONDARY_INDEX_FILE_VERSION
+            ff::PAGE_SECONDARY_INDEX_FILE_VERSION
         } else if store.config.resident_memory_bytes_max.is_some() {
-            reddb_file::file_format::PAGE_DISK_RESIDENCY_FILE_VERSION
+            ff::PAGE_DISK_RESIDENCY_FILE_VERSION
         } else {
-            reddb_file::file_format::PAGE_CHECKPOINT_UNDO_FILE_VERSION
-        };
-        let format_version = format_version.max(
-            pager
-                .header()
-                .map_err(|error| io::Error::other(error.to_string()))?
-                .version,
-        );
+            ff::PAGE_CHECKPOINT_UNDO_FILE_VERSION
+        }
+        .max(pager.header().map_err(io_other)?.version);
         pager
             .fence_file_format_version(format_version)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            .map_err(io_other)?;
         let coordinator = Arc::clone(
             store
                 .commit
@@ -2986,7 +2781,6 @@ impl StoreCommitCoordinator {
         store.ownership_active_epoch.store(epoch, Ordering::Release);
         Ok(())
     }
-
     pub(super) fn finish_page_ownership_epoch(
         &self,
         store: &UnifiedStore,
@@ -2994,7 +2788,6 @@ impl StoreCommitCoordinator {
     ) -> io::Result<()> {
         self.finish_page_ownership_epoch_inner(store, epoch, true)
     }
-
     pub(super) fn finish_count_batch_ownership_epoch(
         &self,
         store: &UnifiedStore,
@@ -3002,29 +2795,26 @@ impl StoreCommitCoordinator {
     ) -> io::Result<()> {
         self.finish_page_ownership_epoch_inner(store, epoch, false)
     }
-
     fn finish_page_ownership_epoch_inner(
         &self,
         store: &UnifiedStore,
         epoch: u64,
         validate_for_truncation: bool,
     ) -> io::Result<()> {
-        if epoch == 0 || store.ownership_active_epoch.load(Ordering::Acquire) != epoch {
-            return Err(io::Error::other("page ownership epoch is not active"));
-        }
-        if store.ownership_catalog_epoch.load(Ordering::Acquire) != epoch {
-            return Err(io::Error::other("page ownership epoch is not published"));
-        }
+        crate::bail_if!(
+            epoch == 0 || store.ownership_active_epoch.load(Ordering::Acquire) != epoch,
+            io::Error::other("page ownership epoch is not active")
+        );
+        crate::bail_if!(
+            store.ownership_catalog_epoch.load(Ordering::Acquire) != epoch,
+            io::Error::other("page ownership epoch is not published")
+        );
         let pager = store
             .pager
             .as_ref()
             .ok_or_else(|| io::Error::other("ownership epoch requires a pager"))?;
-        pager
-            .sync_recovered_allocator()
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        self.append_durable_page_ownership(
-            reddb_file::page_ownership_journal::PageOwnershipRecord::Finish { epoch },
-        )?;
+        pager.sync_recovered_allocator().map_err(io_other)?;
+        self.append_durable_page_ownership(PageOwnershipRecord::Finish { epoch })?;
         pager.clear_ownership_recorder()?;
         store.ownership_active_epoch.store(0, Ordering::Release);
         if validate_for_truncation {
@@ -3033,15 +2823,168 @@ impl StoreCommitCoordinator {
             Ok(())
         }
     }
-
+    #[allow(clippy::too_many_arguments)]
+    fn record_non_commit_wal_record(
+        store: &UnifiedStore,
+        coordinator: Option<&Self>,
+        record: WalRecord,
+        collect_ownership: bool,
+        tx_states: &mut HashMap<u64, bool>,
+        has_page_writes: &mut bool,
+        ownership_journal: &mut Vec<u8>,
+        latest_ownership_epoch: &mut u64,
+    ) -> io::Result<()> {
+        match record {
+            WalRecord::PageOwnership { record } if collect_ownership => {
+                *latest_ownership_epoch = (*latest_ownership_epoch).max(record.epoch());
+                if let Some(coordinator) = coordinator {
+                    coordinator
+                        .ownership_last_epoch
+                        .fetch_max(record.epoch(), Ordering::AcqRel);
+                }
+                ownership_journal.extend_from_slice(&po_journal::encode(record)?);
+            }
+            WalRecord::Begin { tx_id } => {
+                tx_states.insert(tx_id, false);
+            }
+            WalRecord::Commit { tx_id } => {
+                tx_states.insert(tx_id, true);
+            }
+            WalRecord::Rollback { tx_id } => {
+                tx_states.remove(&tx_id);
+            }
+            WalRecord::PageWrite { .. } => *has_page_writes = true,
+            WalRecord::VectorInsert {
+                collection,
+                entity_id,
+                vector,
+            } => {
+                if let Some(c) = coordinator {
+                    c.runtime_wal_state.store(2, Ordering::Release);
+                }
+                store
+                    .replayed_turbo_inserts
+                    .lock()
+                    .entry(
+                        reddb_engine::storage::system_collection_names::canonical_owned(collection),
+                    )
+                    .or_default()
+                    .push((entity_id, vector));
+            }
+            WalRecord::ProbabilisticDelta {
+                kind,
+                operation,
+                name,
+                operands,
+            } => {
+                if let Some(c) = coordinator {
+                    c.runtime_wal_state.store(2, Ordering::Release);
+                }
+                store
+                    .replayed_probabilistic_deltas
+                    .lock()
+                    .push((kind, operation, name, operands));
+            }
+            WalRecord::PageOwnership { .. }
+            | WalRecord::Checkpoint { .. }
+            | WalRecord::FullPageImage { .. }
+            | WalRecord::TxCommitBatch { .. } => {}
+        }
+        Ok(())
+    }
+    fn replay_committed_page_writes(
+        store: &UnifiedStore,
+        wal_path: &Path,
+        end_lsn: Option<u64>,
+        tx_states: &HashMap<u64, bool>,
+        applied: &mut bool,
+        mut on_applied: impl FnMut(u64, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        for item in WalReader::open(wal_path)?.iter() {
+            let (lsn, record) = match item {
+                Ok(r) => r,
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => return Err(e),
+            };
+            if end_lsn.is_some_and(|end| lsn >= end) {
+                break;
+            }
+            let WalRecord::PageWrite { tx_id, data, .. } = record else {
+                continue;
+            };
+            if !tx_states.get(&tx_id).copied().unwrap_or(false) {
+                continue;
+            }
+            let payload_bytes = data.len() as u64;
+            let action = StoreWalAction::decode(&data)?;
+            *applied = true;
+            store
+                .apply_replayed_action(&action, false)
+                .map_err(replay_action_err)?;
+            store.remember_checkpoint_rows(vec![action], Default::default());
+            on_applied(lsn, payload_bytes)?;
+        }
+        Ok(())
+    }
+    fn finish_wal_replay(
+        store: &UnifiedStore,
+        coordinator: Option<&Self>,
+        applied: bool,
+        latest_ownership_epoch: u64,
+        check_io_fault: bool,
+    ) -> io::Result<()> {
+        let Some(coordinator) = coordinator else {
+            return Ok(());
+        };
+        coordinator
+            .replay_peak_segment_bytes
+            .fetch_max(store.segment_memory_bytes(), Ordering::Relaxed);
+        if !applied || store.config.resident_memory_bytes_max.is_some() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if check_io_fault {
+            if let Ok(fault) = std::env::var("REDDB_TEST_PAGE_REPLAY_IO") {
+                let pager = store.pager.as_ref().expect("pager");
+                match fault.as_str() {
+                    "empty" => pager.faults.fail_next_write(None, 0),
+                    "partial" => pager.faults.fail_next_write(None, 17),
+                    "sync" => pager.faults.fail_sync_after(0),
+                    _ => panic!("unknown replay publication I/O fault {fault}"),
+                }
+            }
+        }
+        let _ = check_io_fault;
+        let epoch = latest_ownership_epoch
+            .max(store.ownership_catalog_epoch.load(Ordering::Acquire))
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("page ownership epoch exhausted"))?;
+        coordinator.begin_page_ownership_epoch(store, epoch)?;
+        store.mark_paged_registry_dirty();
+        store.reconcile_replayed_btrees().map_err(io_other)?;
+        coordinator.finish_page_ownership_epoch(store, epoch)
+    }
     pub(crate) fn replay_into(&self, store: &UnifiedStore) -> io::Result<()> {
         Self::replay_from_wal(store, &self.wal_path, Some(self))
     }
-
     pub(crate) fn replay_read_only(store: &UnifiedStore, wal_path: &Path) -> io::Result<()> {
         Self::replay_from_wal(store, wal_path, None)
     }
-
+    fn finish_ownership_recovery(
+        coordinator: Option<&Self>,
+        store: &UnifiedStore,
+        incomplete_wal_tail: Option<u64>,
+        ownership_journal: &[u8],
+    ) -> io::Result<()> {
+        store.check_collection_models()?;
+        if let (Some(coordinator), Some(valid_lsn)) = (coordinator, incomplete_wal_tail) {
+            coordinator.truncate_incomplete_tail(valid_lsn)?;
+            store.carry_replayed_rows_past_tail_cut(
+                coordinator.wal_generation.load(Ordering::Acquire),
+            );
+        }
+        Self::recover_page_ownership(coordinator, store, ownership_journal)
+    }
     fn prepare_wal_for_mid_replay_flush(
         coordinator: &Self,
         store: &UnifiedStore,
@@ -3067,31 +3010,26 @@ impl StoreCommitCoordinator {
                 coordinator
                     .ownership_last_epoch
                     .fetch_max(record.epoch(), Ordering::AcqRel);
-                ownership_journal
-                    .extend_from_slice(&reddb_file::page_ownership_journal::encode(record)?);
+                ownership_journal.extend_from_slice(&po_journal::encode(record)?);
             }
         }
         let end_lsn = incomplete_wal_tail.unwrap_or_else(|| tail_records.next_record_lsn());
         drop(tail_records);
-        store.check_collection_models()?;
-        if let Some(valid_lsn) = incomplete_wal_tail {
-            coordinator.truncate_incomplete_tail(valid_lsn)?;
-            store.carry_replayed_rows_past_tail_cut(
-                coordinator.wal_generation.load(Ordering::Acquire),
-            );
-        }
-        Self::recover_page_ownership(Some(coordinator), store, ownership_journal)?;
+        Self::finish_ownership_recovery(
+            Some(coordinator),
+            store,
+            incomplete_wal_tail,
+            ownership_journal,
+        )?;
         ownership_journal.clear();
         Ok(end_lsn)
     }
-
     fn replay_from_wal(
         store: &UnifiedStore,
         wal_path: &Path,
         coordinator: Option<&Self>,
     ) -> io::Result<()> {
         const REPLAY_FLUSH_CHECK_INTERVAL_ACTIONS: usize = 32;
-
         struct ReplayFlushState<'a> {
             coordinator: Option<&'a StoreCommitCoordinator>,
             store: &'a UnifiedStore,
@@ -3104,14 +3042,12 @@ impl StoreCommitCoordinator {
             ownership_recovered: bool,
             replay_end_lsn: Option<u64>,
         }
-
         impl ReplayFlushState<'_> {
             fn note_action(&mut self, payload_bytes: u64) {
                 self.dirty_since_flush = true;
                 self.actions_since_check = self.actions_since_check.saturating_add(1);
                 self.bytes_since_check = self.bytes_since_check.saturating_add(payload_bytes);
             }
-
             fn maybe_flush(
                 &mut self,
                 resume_lsn: u64,
@@ -3132,7 +3068,6 @@ impl StoreCommitCoordinator {
                 }
                 self.actions_since_check = 0;
                 self.bytes_since_check = 0;
-
                 let resident = self.store.segment_memory_bytes();
                 coordinator
                     .replay_peak_segment_bytes
@@ -3140,7 +3075,6 @@ impl StoreCommitCoordinator {
                 if resident < watermark {
                     return Ok((false, false));
                 }
-
                 let mut prepared_now = false;
                 if !self.ownership_recovered {
                     let end_lsn = StoreCommitCoordinator::prepare_wal_for_mid_replay_flush(
@@ -3155,7 +3089,6 @@ impl StoreCommitCoordinator {
                     self.ownership_recovered = true;
                     prepared_now = true;
                 }
-
                 self.store.persist_replay_checkpoint().map_err(|err| {
                     io::Error::other(format!("mid-replay incremental checkpoint failed: {err}"))
                 })?;
@@ -3175,43 +3108,23 @@ impl StoreCommitCoordinator {
                 Ok((true, prepared_now))
             }
         }
-
-        let mut secondary_lanes: Vec<(usize, PathBuf)> = Vec::new();
-        let mut has_secondary_records = false;
-        for lane in 1..reddb_file::MAX_WAL_LANES {
-            let lane_path = reddb_file::unified_wal_lane_path(wal_path, lane);
-            if !lane_path.exists() {
+        let mut secondary_lanes = Vec::new();
+        for lane in 1..rf::MAX_WAL_LANES {
+            let lane_path = rf::unified_wal_lane_path(wal_path, lane);
+            let Some(reader) = open_wal_if_exists(&lane_path)? else {
                 continue;
-            }
-            let reader = match WalReader::open(&lane_path) {
-                Ok(reader) => reader,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
             };
-            let mut probe = reader.iter();
-            match probe.next() {
-                Some(Ok(_)) | Some(Err(_)) => {
-                    has_secondary_records = true;
-                    secondary_lanes.push((lane, lane_path));
-                }
-                None => {}
+            if reader.iter().next().is_some() {
+                secondary_lanes.push((lane, lane_path));
             }
         }
-        if has_secondary_records {
+        if !secondary_lanes.is_empty() {
             return Self::replay_multi_lane_wal(store, wal_path, &secondary_lanes, coordinator);
         }
-
-        if !wal_path.exists() {
+        let Some(reader) = open_wal_if_exists(wal_path)? else {
             return Ok(());
-        }
-
-        let reader = match WalReader::open(wal_path) {
-            Ok(reader) => reader,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(err),
         };
-
-        let mut tx_states = std::collections::HashMap::<u64, bool>::new();
+        let mut tx_states = HashMap::<u64, bool>::new();
         let mut has_page_writes = false;
         let mut max_replayed_tx_id = 0u64;
         let mut ownership_journal = Vec::new();
@@ -3239,7 +3152,6 @@ impl StoreCommitCoordinator {
             ownership_recovered: false,
             replay_end_lsn: None,
         };
-
         let mut records = reader.iter();
         while let Some(record) = records.next() {
             let (lsn, record) = match record {
@@ -3255,38 +3167,25 @@ impl StoreCommitCoordinator {
                 break;
             }
             match record {
-                WalRecord::PageOwnership { record } => {
-                    if !flush_state.ownership_recovered {
-                        latest_ownership_epoch = latest_ownership_epoch.max(record.epoch());
-                        if let Some(coordinator) = coordinator {
-                            coordinator
-                                .ownership_last_epoch
-                                .fetch_max(record.epoch(), Ordering::AcqRel);
-                        }
-                        ownership_journal.extend_from_slice(
-                            &reddb_file::page_ownership_journal::encode(record)?,
-                        );
-                    }
-                }
                 WalRecord::TxCommitBatch { tx_id, actions } => {
                     max_replayed_tx_id = max_replayed_tx_id.max(tx_id);
                     let next_lsn = records.next_record_lsn();
                     if let Some(coordinator) = replay_coordinator {
-                        let references = super::checkpoint_wal::CheckpointWalBatch::replayed(
+                        let refs = CheckpointWalBatch::replayed(
                             lsn..next_lsn,
                             &actions,
                             coordinator.wal_generation.load(Ordering::Acquire),
                         );
-                        store.remember_replayed_rows(references);
+                        store.remember_replayed_rows(refs);
                     }
                     let mut reopen_reader = false;
                     for payload in actions {
                         let payload_bytes = payload.len() as u64;
                         let action = StoreWalAction::decode(&payload)?;
                         applied = true;
-                        store.forget_sketch_changes_before(&action).map_err(|err| {
-                            io::Error::other(format!("failed to replay store wal action: {err}"))
-                        })?;
+                        store
+                            .forget_sketch_changes_before(&action)
+                            .map_err(replay_action_err)?;
                         match action {
                             StoreWalAction::BulkUpsertEntityRecords {
                                 collection,
@@ -3298,11 +3197,7 @@ impl StoreCommitCoordinator {
                                 for (idx, rec) in records.iter().enumerate() {
                                     store
                                         .apply_replayed_upsert(&collection, rec, false)
-                                        .map_err(|err| {
-                                            io::Error::other(format!(
-                                                "failed to replay store wal action: {err}"
-                                            ))
-                                        })?;
+                                        .map_err(replay_action_err)?;
                                     flush_state.note_action(rec.len() as u64);
                                     let (flushed, prepared_now) = flush_state.maybe_flush(
                                         next_lsn,
@@ -3330,11 +3225,9 @@ impl StoreCommitCoordinator {
                                 }
                             }
                             other => {
-                                store.apply_replayed_action(&other, false).map_err(|err| {
-                                    io::Error::other(format!(
-                                        "failed to replay store wal action: {err}"
-                                    ))
-                                })?;
+                                store
+                                    .apply_replayed_action(&other, false)
+                                    .map_err(replay_action_err)?;
                                 store.remember_checkpoint_rows(vec![other], Default::default());
                                 flush_state.note_action(payload_bytes);
                                 let (_, prepared_now) = flush_state.maybe_flush(
@@ -3356,94 +3249,44 @@ impl StoreCommitCoordinator {
                         records = WalReader::open_at(wal_path, next_lsn)?.iter();
                     }
                 }
-                WalRecord::Begin { tx_id } => {
-                    tx_states.insert(tx_id, false);
-                }
-                WalRecord::Commit { tx_id } => {
-                    tx_states.insert(tx_id, true);
-                }
-                WalRecord::Rollback { tx_id } => {
-                    tx_states.remove(&tx_id);
-                }
-                WalRecord::PageWrite { .. } => has_page_writes = true,
-                WalRecord::Checkpoint { .. } => {}
-                WalRecord::VectorInsert {
-                    collection,
-                    entity_id,
-                    vector,
-                } => {
-                    if let Some(coordinator) = coordinator {
-                        coordinator.runtime_wal_state.store(2, Ordering::Release);
-                    }
-                    let mut map = store.replayed_turbo_inserts.lock();
-                    map.entry(
-                        reddb_engine::storage::system_collection_names::canonical_owned(collection),
-                    )
-                    .or_default()
-                    .push((entity_id, vector));
-                }
-                WalRecord::ProbabilisticDelta {
-                    kind,
-                    operation,
-                    name,
-                    operands,
-                } => {
-                    if let Some(coordinator) = coordinator {
-                        coordinator.runtime_wal_state.store(2, Ordering::Release);
-                    }
-                    let mut deltas = store.replayed_probabilistic_deltas.lock();
-                    deltas.push((kind, operation, name, operands));
-                }
-                WalRecord::FullPageImage { .. } => {}
+                other => Self::record_non_commit_wal_record(
+                    store,
+                    coordinator,
+                    other,
+                    !flush_state.ownership_recovered,
+                    &mut tx_states,
+                    &mut has_page_writes,
+                    &mut ownership_journal,
+                    &mut latest_ownership_epoch,
+                )?,
             }
         }
-
         if !flush_state.ownership_recovered {
             let final_lsn = incomplete_wal_tail.unwrap_or_else(|| records.next_record_lsn());
-            store.check_collection_models()?;
-            if let (Some(coordinator), Some(valid_lsn)) = (coordinator, incomplete_wal_tail) {
-                coordinator.truncate_incomplete_tail(valid_lsn)?;
-                store.carry_replayed_rows_past_tail_cut(
-                    coordinator.wal_generation.load(Ordering::Acquire),
-                );
-            }
-            Self::recover_page_ownership(coordinator, store, &ownership_journal)?;
+            Self::finish_ownership_recovery(
+                coordinator,
+                store,
+                incomplete_wal_tail,
+                &ownership_journal,
+            )?;
             flush_state.ownership_recovered = true;
             flush_state.replay_end_lsn = Some(final_lsn);
         }
-
         if has_page_writes {
-            for item in WalReader::open(wal_path)?.iter() {
-                let (lsn, record) = match item {
-                    Ok(record) => record,
-                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(err) => return Err(err),
-                };
-                if flush_state.replay_end_lsn.is_some_and(|end| lsn >= end) {
-                    break;
-                }
-                let WalRecord::PageWrite { tx_id, data, .. } = record else {
-                    continue;
-                };
-                if !tx_states.get(&tx_id).copied().unwrap_or(false) {
-                    continue;
-                }
-                let payload_bytes = data.len() as u64;
-                let action = StoreWalAction::decode(&data)?;
-                applied = true;
-                store.apply_replayed_action(&action, false).map_err(|err| {
-                    io::Error::other(format!("failed to replay store wal action: {err}"))
-                })?;
-                store.remember_checkpoint_rows(vec![action], Default::default());
-                flush_state.note_action(payload_bytes);
-                let _ = flush_state.maybe_flush(
-                    lsn,
-                    &mut ownership_journal,
-                    &mut latest_ownership_epoch,
-                )?;
-            }
+            Self::replay_committed_page_writes(
+                store,
+                wal_path,
+                flush_state.replay_end_lsn,
+                &tx_states,
+                &mut applied,
+                |lsn, payload_bytes| {
+                    flush_state.note_action(payload_bytes);
+                    flush_state
+                        .maybe_flush(lsn, &mut ownership_journal, &mut latest_ownership_epoch)
+                        .map(|_| ())
+                },
+            )?;
         }
-
         if max_replayed_tx_id > 0 {
             NEXT_STORE_TX_ID.fetch_max(max_replayed_tx_id.saturating_add(1), Ordering::AcqRel);
             if let Some(coordinator) = coordinator {
@@ -3453,45 +3296,8 @@ impl StoreCommitCoordinator {
                     .fetch_max(max_replayed_tx_id, Ordering::Release);
             }
         }
-
-        if let Some(coordinator) = coordinator {
-            let resident = store.segment_memory_bytes();
-            coordinator
-                .replay_peak_segment_bytes
-                .fetch_max(resident, Ordering::Relaxed);
-        }
-
-        let Some(coordinator) = coordinator else {
-            return Ok(());
-        };
-        if applied && store.config.resident_memory_bytes_max.is_some() {
-            return Ok(());
-        }
-        if applied {
-            #[cfg(test)]
-            if let Ok(fault) = std::env::var("REDDB_TEST_PAGE_REPLAY_IO") {
-                let pager = store.pager.as_ref().expect("pager");
-                match fault.as_str() {
-                    "empty" => pager.faults.fail_next_write(None, 0),
-                    "partial" => pager.faults.fail_next_write(None, 17),
-                    "sync" => pager.faults.fail_sync_after(0),
-                    _ => panic!("unknown replay publication I/O fault {fault}"),
-                }
-            }
-            let epoch = latest_ownership_epoch
-                .max(store.ownership_catalog_epoch.load(Ordering::Acquire))
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("page ownership epoch exhausted"))?;
-            coordinator.begin_page_ownership_epoch(store, epoch)?;
-            store.mark_paged_registry_dirty();
-            store
-                .reconcile_replayed_btrees()
-                .map_err(|err| io::Error::other(err.to_string()))?;
-            coordinator.finish_page_ownership_epoch(store, epoch)?;
-        }
-        Ok(())
+        Self::finish_wal_replay(store, coordinator, applied, latest_ownership_epoch, true)
     }
-
     fn replay_multi_lane_wal(
         store: &UnifiedStore,
         primary_wal_path: &Path,
@@ -3500,21 +3306,15 @@ impl StoreCommitCoordinator {
     ) -> io::Result<()> {
         struct LaneCursor {
             lane_id: usize,
-            iter: crate::storage::wal::reader::WalIterator,
+            iter: WalIterator,
             peeked: Option<(u64, u64, WalRecord)>,
             incomplete_tail: Option<u64>,
             max_tx_id: u64,
         }
-
         impl LaneCursor {
             fn open(lane_id: usize, path: &Path) -> io::Result<Option<Self>> {
-                if !path.exists() {
+                let Some(reader) = open_wal_if_exists(path)? else {
                     return Ok(None);
-                }
-                let reader = match WalReader::open(path) {
-                    Ok(reader) => reader,
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-                    Err(err) => return Err(err),
                 };
                 Ok(Some(Self {
                     lane_id,
@@ -3524,7 +3324,6 @@ impl StoreCommitCoordinator {
                     max_tx_id: 0,
                 }))
             }
-
             fn advance(&mut self, ownership_journal: &[u8]) -> io::Result<()> {
                 self.peeked = None;
                 let Some(item) = self.iter.next() else {
@@ -3532,8 +3331,7 @@ impl StoreCommitCoordinator {
                 };
                 match item {
                     Ok((lsn, record)) => {
-                        let next_lsn = self.iter.next_record_lsn();
-                        self.peeked = Some((lsn, next_lsn, record));
+                        self.peeked = Some((lsn, self.iter.next_record_lsn(), record));
                         Ok(())
                     }
                     Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
@@ -3552,20 +3350,18 @@ impl StoreCommitCoordinator {
                 }
             }
         }
-
-        let mut cursors: Vec<LaneCursor> = Vec::with_capacity(1 + secondary_lanes.len());
+        let mut cursors = Vec::with_capacity(1 + secondary_lanes.len());
         if let Some(mut lane0) = LaneCursor::open(0, primary_wal_path)? {
             lane0.advance(&[])?;
             cursors.push(lane0);
         }
         for (lane_id, path) in secondary_lanes {
-            if let Some(mut cursor) = LaneCursor::open(*lane_id, path)? {
-                cursor.advance(&[])?;
-                cursors.push(cursor);
+            if let Some(mut c) = LaneCursor::open(*lane_id, path)? {
+                c.advance(&[])?;
+                cursors.push(c);
             }
         }
-
-        let mut tx_states = std::collections::HashMap::<u64, bool>::new();
+        let mut tx_states = HashMap::<u64, bool>::new();
         let mut has_page_writes = false;
         let mut ownership_journal = Vec::new();
         let mut latest_ownership_epoch = 0u64;
@@ -3573,89 +3369,42 @@ impl StoreCommitCoordinator {
         let mut max_replayed_tx_id = 0u64;
         let replay_coordinator =
             coordinator.filter(|_| store.config.resident_memory_bytes_max.is_some());
-
         loop {
             if let Some(lane0) = cursors.first_mut().filter(|c| c.lane_id == 0) {
-                let is_non_commit = lane0
+                if lane0
                     .peeked
                     .as_ref()
-                    .is_some_and(|(_, _, r)| !matches!(r, WalRecord::TxCommitBatch { .. }));
-                if is_non_commit {
-                    let (_, _, record) = lane0.peeked.take().expect("peeked non-commit present");
-                    match record {
-                        WalRecord::PageOwnership { record } => {
-                            latest_ownership_epoch = latest_ownership_epoch.max(record.epoch());
-                            if let Some(coordinator) = coordinator {
-                                coordinator
-                                    .ownership_last_epoch
-                                    .fetch_max(record.epoch(), Ordering::AcqRel);
-                            }
-                            ownership_journal.extend_from_slice(
-                                &reddb_file::page_ownership_journal::encode(record)?,
-                            );
-                        }
-                        WalRecord::Begin { tx_id } => {
-                            tx_states.insert(tx_id, false);
-                        }
-                        WalRecord::Commit { tx_id } => {
-                            tx_states.insert(tx_id, true);
-                        }
-                        WalRecord::Rollback { tx_id } => {
-                            tx_states.remove(&tx_id);
-                        }
-                        WalRecord::PageWrite { .. } => has_page_writes = true,
-                        WalRecord::Checkpoint { .. } | WalRecord::FullPageImage { .. } => {}
-                        WalRecord::VectorInsert {
-                            collection,
-                            entity_id,
-                            vector,
-                        } => {
-                            if let Some(coordinator) = coordinator {
-                                coordinator.runtime_wal_state.store(2, Ordering::Release);
-                            }
-                            let mut map = store.replayed_turbo_inserts.lock();
-                            map.entry(
-                                reddb_engine::storage::system_collection_names::canonical_owned(
-                                    collection,
-                                ),
-                            )
-                            .or_default()
-                            .push((entity_id, vector));
-                        }
-                        WalRecord::ProbabilisticDelta {
-                            kind,
-                            operation,
-                            name,
-                            operands,
-                        } => {
-                            if let Some(coordinator) = coordinator {
-                                coordinator.runtime_wal_state.store(2, Ordering::Release);
-                            }
-                            store
-                                .replayed_probabilistic_deltas
-                                .lock()
-                                .push((kind, operation, name, operands));
-                        }
-                        WalRecord::TxCommitBatch { .. } => unreachable!(),
-                    }
+                    .is_some_and(|(_, _, r)| !matches!(r, WalRecord::TxCommitBatch { .. }))
+                {
+                    let (_, _, record) = lane0.peeked.take().unwrap();
+                    Self::record_non_commit_wal_record(
+                        store,
+                        coordinator,
+                        record,
+                        true,
+                        &mut tx_states,
+                        &mut has_page_writes,
+                        &mut ownership_journal,
+                        &mut latest_ownership_epoch,
+                    )?;
                     lane0.advance(&ownership_journal)?;
                     continue;
                 }
             }
             let mut chosen: Option<usize> = None;
             let mut min_tx_id = u64::MAX;
-            for (idx, cursor) in cursors.iter().enumerate() {
-                if let Some((_, _, WalRecord::TxCommitBatch { tx_id, .. })) = &cursor.peeked {
+            for (idx, c) in cursors.iter().enumerate() {
+                if let Some((_, _, WalRecord::TxCommitBatch { tx_id, .. })) = &c.peeked {
                     if *tx_id < min_tx_id {
                         min_tx_id = *tx_id;
                         chosen = Some(idx);
                     }
-                } else if cursor.peeked.is_some() {
+                } else if c.peeked.is_some() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
                             "unexpected non-commit WAL record in secondary lane {}",
-                            cursor.lane_id
+                            c.lane_id
                         ),
                     ));
                 }
@@ -3664,129 +3413,82 @@ impl StoreCommitCoordinator {
                 break;
             };
             let lane_id = cursors[chosen_idx].lane_id;
-            let (lsn, next_lsn, record) = cursors[chosen_idx]
-                .peeked
-                .take()
-                .expect("chosen lane holds peeked record");
-            let WalRecord::TxCommitBatch { tx_id, actions } = record else {
+            let (lsn, next_lsn, WalRecord::TxCommitBatch { tx_id, actions }) =
+                cursors[chosen_idx].peeked.take().unwrap()
+            else {
                 unreachable!();
             };
             max_replayed_tx_id = max_replayed_tx_id.max(tx_id);
             cursors[chosen_idx].max_tx_id = cursors[chosen_idx].max_tx_id.max(tx_id);
             if let Some(coordinator) = replay_coordinator {
-                let references = super::checkpoint_wal::CheckpointWalBatch::replayed_for_lane(
+                let refs = CheckpointWalBatch::replayed_for_lane(
                     lsn..next_lsn,
                     &actions,
                     coordinator.wal_generation.load(Ordering::Acquire),
                     lane_id as u8,
                 );
-                store.remember_replayed_rows(references);
+                store.remember_replayed_rows(refs);
             }
             for payload in actions {
                 let action = StoreWalAction::decode(&payload)?;
                 applied = true;
-                store.forget_sketch_changes_before(&action).map_err(|err| {
-                    io::Error::other(format!("failed to replay store wal action: {err}"))
-                })?;
-                store.apply_replayed_action(&action, false).map_err(|err| {
-                    io::Error::other(format!("failed to replay store wal action: {err}"))
-                })?;
+                store
+                    .forget_sketch_changes_before(&action)
+                    .map_err(replay_action_err)?;
+                store
+                    .apply_replayed_action(&action, false)
+                    .map_err(replay_action_err)?;
                 store.remember_checkpoint_rows(vec![action], Default::default());
             }
             cursors[chosen_idx].advance(&ownership_journal)?;
         }
-
         if max_replayed_tx_id > 0 {
             NEXT_STORE_TX_ID.fetch_max(max_replayed_tx_id.saturating_add(1), Ordering::AcqRel);
         }
-
         store.check_collection_models()?;
         let mut primary_final_lsn = None;
-        for cursor in &cursors {
+        for c in &cursors {
             if let Some(coordinator) = coordinator {
-                if let Some(lane) = coordinator.lanes.get(cursor.lane_id) {
-                    if cursor.max_tx_id > 0 {
+                if let Some(lane) = coordinator.lanes.get(c.lane_id) {
+                    if c.max_tx_id > 0 {
                         lane.durable_commit_seq
-                            .fetch_max(cursor.max_tx_id, Ordering::Release);
+                            .fetch_max(c.max_tx_id, Ordering::Release);
                     }
                 }
-                if let Some(valid_lsn) = cursor.incomplete_tail {
-                    coordinator.truncate_lane_incomplete_tail(cursor.lane_id, valid_lsn)?;
-                    if cursor.lane_id == 0 {
+                if let Some(valid_lsn) = c.incomplete_tail {
+                    coordinator.truncate_lane_incomplete_tail(c.lane_id, valid_lsn)?;
+                    if c.lane_id == 0 {
                         store.carry_replayed_rows_past_tail_cut(
                             coordinator.wal_generation.load(Ordering::Acquire),
                         );
                     }
                 }
             }
-            if cursor.lane_id == 0 {
+            if c.lane_id == 0 {
                 primary_final_lsn = Some(
-                    cursor
-                        .incomplete_tail
-                        .unwrap_or_else(|| cursor.iter.next_record_lsn()),
+                    c.incomplete_tail
+                        .unwrap_or_else(|| c.iter.next_record_lsn()),
                 );
             }
         }
         Self::recover_page_ownership(coordinator, store, &ownership_journal)?;
-
         if has_page_writes && primary_wal_path.exists() {
-            for item in WalReader::open(primary_wal_path)?.iter() {
-                let (lsn, record) = match item {
-                    Ok(record) => record,
-                    Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
-                    Err(err) => return Err(err),
-                };
-                if primary_final_lsn.is_some_and(|end| lsn >= end) {
-                    break;
-                }
-                let WalRecord::PageWrite { tx_id, data, .. } = record else {
-                    continue;
-                };
-                if !tx_states.get(&tx_id).copied().unwrap_or(false) {
-                    continue;
-                }
-                let action = StoreWalAction::decode(&data)?;
-                applied = true;
-                store.apply_replayed_action(&action, false).map_err(|err| {
-                    io::Error::other(format!("failed to replay store wal action: {err}"))
-                })?;
-                store.remember_checkpoint_rows(vec![action], Default::default());
-            }
+            Self::replay_committed_page_writes(
+                store,
+                primary_wal_path,
+                primary_final_lsn,
+                &tx_states,
+                &mut applied,
+                |_, _| Ok(()),
+            )?;
         }
-
-        if let Some(coordinator) = coordinator {
-            let resident = store.segment_memory_bytes();
-            coordinator
-                .replay_peak_segment_bytes
-                .fetch_max(resident, Ordering::Relaxed);
-        }
-        let Some(coordinator) = coordinator else {
-            return Ok(());
-        };
-        if applied && store.config.resident_memory_bytes_max.is_some() {
-            return Ok(());
-        }
-        if applied {
-            let epoch = latest_ownership_epoch
-                .max(store.ownership_catalog_epoch.load(Ordering::Acquire))
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("page ownership epoch exhausted"))?;
-            coordinator.begin_page_ownership_epoch(store, epoch)?;
-            store.mark_paged_registry_dirty();
-            store
-                .reconcile_replayed_btrees()
-                .map_err(|err| io::Error::other(err.to_string()))?;
-            coordinator.finish_page_ownership_epoch(store, epoch)?;
-        }
-        Ok(())
+        Self::finish_wal_replay(store, coordinator, applied, latest_ownership_epoch, false)
     }
-
     fn write_failure(&self) -> Option<String> {
         self.lanes
             .iter()
             .find_map(|lane| lane.state.0.try_lock()?.last_error.clone())
     }
-
     fn check_write_error(&self) -> io::Result<()> {
         for lane in &self.lanes {
             if let Some(error) = &lane.state.0.lock().last_error {
@@ -3795,7 +3497,6 @@ impl StoreCommitCoordinator {
         }
         Ok(())
     }
-
     fn write_wave_to_os_cache(
         wal_mutex: &WalMutex,
         queue: &WalAppendQueue,
@@ -3819,7 +3520,6 @@ impl StoreCommitCoordinator {
         queue.recycle_ping_pong_buf(bytes);
         result
     }
-
     fn write_and_sync_wave(
         wal_mutex: &WalMutex,
         queue: &WalAppendQueue,
@@ -3869,7 +3569,6 @@ impl StoreCommitCoordinator {
         queue.recycle_ping_pong_buf(bytes);
         result
     }
-
     fn wait_until_durable_on_lane(
         &self,
         lane_id: usize,
@@ -3887,7 +3586,6 @@ impl StoreCommitCoordinator {
             0,
         )
     }
-
     fn wait_until_durable_on_lane_with_sync_target(
         &self,
         lane_id: usize,
@@ -3911,7 +3609,6 @@ impl StoreCommitCoordinator {
             sync_coalesce_target,
         )
     }
-
     fn document_coalesce_target(&self) -> usize {
         if self.lanes.len() != 1 {
             return 0;
@@ -3923,7 +3620,6 @@ impl StoreCommitCoordinator {
             writers.min(4) as usize
         }
     }
-
     fn wait_on_lane_in_mode(
         &self,
         lane_id: usize,
@@ -3940,9 +3636,6 @@ impl StoreCommitCoordinator {
                 target_lsn,
                 self.wal_generation.load(Ordering::Acquire),
             ),
-            // Opt-in delayed durability (`Async` / `everysec`): write staged WAL
-            // bytes immediately into OS page cache so committed records survive
-            // `SIGKILL`, while deferring `fdatasync` off-lock to the background flusher.
             DurabilityMode::Async => {
                 self.ensure_background_flusher(lane_id);
                 let generation = self.wal_generation.load(Ordering::Acquire);
@@ -3958,16 +3651,7 @@ impl StoreCommitCoordinator {
                     return Err(io::Error::other(error.clone()));
                 }
                 let was_idle = state.pending_target_lsn <= state.durable_lsn;
-                state.pending_target_lsn = state.pending_target_lsn.max(target_lsn);
-                state.pending_statements = state.pending_statements.saturating_add(1);
-                state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(wal_bytes);
-                if state.flushing {
-                    state.next_pending_at.get_or_insert_with(Instant::now);
-                } else {
-                    state.first_pending_at.get_or_insert_with(Instant::now);
-                }
-
-                // Flush staged wave to OS kernel page cache before ACKing caller.
+                state.note_queued(target_lsn, wal_bytes, 0);
                 while state.written_lsn < target_lsn
                     && !state.shutdown
                     && generation == self.wal_generation.load(Ordering::Acquire)
@@ -3978,14 +3662,9 @@ impl StoreCommitCoordinator {
                     if !state.flushing {
                         state.flushing = true;
                         drop(state);
-
-                        // Strictly obey the `epoch -> state_lock` lock order so a
-                        // concurrent checkpoint `truncate_through` (`epoch.write()`)
-                        // can never ABBA-deadlock with `run_group_commit_loop`.
                         let _epoch = lane.queue.epoch.read_recursive();
                         let wave = lane.queue.drain_ping_pong();
                         let write_res = Self::write_wave_to_os_cache(&lane.wal, &lane.queue, wave);
-
                         state = state_lock.lock();
                         state.flushing = false;
                         match write_res {
@@ -4020,7 +3699,6 @@ impl StoreCommitCoordinator {
                         state.async_cache_waiters = state.async_cache_waiters.saturating_sub(1);
                     }
                 }
-
                 let unsynced_bytes = state.written_lsn.saturating_sub(state.durable_lsn);
                 if was_idle
                     || unsynced_bytes >= flush_watermark
@@ -4037,9 +3715,7 @@ impl StoreCommitCoordinator {
                         return Err(io::Error::other(error.clone()));
                     }
                     cond.notify_all();
-                    state.waiters = state.waiters.saturating_add(1);
-                    cond.wait(&mut state);
-                    state.waiters = state.waiters.saturating_sub(1);
+                    wait_counted(cond, &mut state, false);
                 }
                 Ok(())
             }
@@ -4058,29 +3734,25 @@ impl StoreCommitCoordinator {
                 if state.durable_lsn >= target_lsn {
                     return Ok(());
                 }
-                state.pending_target_lsn = state.pending_target_lsn.max(target_lsn);
-                state.pending_statements = state.pending_statements.saturating_add(1);
-                if ready {
-                    state.pending_statements = state
-                        .pending_statements
-                        .max(self.config.max_statements.max(1));
-                }
-                state.pending_wal_bytes = state.pending_wal_bytes.saturating_add(wal_bytes);
-                if state.flushing {
-                    state.next_pending_at.get_or_insert_with(Instant::now);
-                    if state.lingering
-                        && (state.pending_statements >= state.linger_target_stmts
-                            || state.pending_wal_bytes >= state.linger_target_bytes)
-                    {
-                        lane.linger_cond.notify_one();
-                    }
-                } else {
-                    state.first_pending_at.get_or_insert_with(Instant::now);
+                state.note_queued(
+                    target_lsn,
+                    wal_bytes,
+                    if ready {
+                        self.config.max_statements.max(1)
+                    } else {
+                        0
+                    },
+                );
+                if state.flushing
+                    && state.lingering
+                    && (state.pending_statements >= state.linger_target_stmts
+                        || state.pending_wal_bytes >= state.linger_target_bytes)
+                {
+                    lane.linger_cond.notify_one();
                 }
                 if !direct_leader_eligible {
                     cond.notify_all();
                 }
-
                 loop {
                     if let Some(err) = state.last_error.clone() {
                         return Err(io::Error::other(err));
@@ -4107,15 +3779,15 @@ impl StoreCommitCoordinator {
                                     self.window,
                                 )
                             } else {
-                                reddb_file::LingerDecision::immediate()
+                                rf::LingerDecision::immediate()
                             };
                             if sync_coalesce_target >= 2 {
-                                let target_statements = sync_coalesce_target
+                                let target_stmts = sync_coalesce_target
                                     .min(self.config.max_statements.max(1))
                                     .min(8);
-                                let target_bytes = reddb_file::DEFAULT_SECTOR_TARGET_BYTES
+                                let target_bytes = rf::DEFAULT_SECTOR_TARGET_BYTES
                                     .min(self.config.max_wal_bytes.max(1));
-                                if state.pending_statements < target_statements
+                                if state.pending_statements < target_stmts
                                     && state.pending_wal_bytes < target_bytes
                                 {
                                     let sync_linger_us = lane
@@ -4124,7 +3796,7 @@ impl StoreCommitCoordinator {
                                         .clamp(300, 600)
                                         .max(self.window.as_micros().min(900) as u64);
                                     decision.target_statements =
-                                        decision.target_statements.max(target_statements);
+                                        decision.target_statements.max(target_stmts);
                                     decision.target_bytes = decision.target_bytes.max(target_bytes);
                                     decision.max_linger = decision
                                         .max_linger
@@ -4135,26 +3807,16 @@ impl StoreCommitCoordinator {
                                 state.lingering = true;
                                 state.linger_target_stmts = decision.target_statements;
                                 state.linger_target_bytes = decision.target_bytes;
-                                let deadline = linger_started + decision.max_linger;
-                                loop {
-                                    let current = Instant::now();
-                                    if current >= deadline
-                                        || state.shutdown
-                                        || state.pending_statements >= decision.target_statements
-                                        || state.pending_wal_bytes >= decision.target_bytes
-                                    {
-                                        break;
-                                    }
-                                    let timeout = deadline.saturating_duration_since(current);
-                                    #[cfg(windows)]
-                                    if timeout <= Duration::from_millis(2) {
-                                        drop(state);
-                                        std::thread::yield_now();
-                                        state = state_lock.lock();
-                                        continue;
-                                    }
-                                    let _ = lane.linger_cond.wait_for(&mut state, timeout);
-                                }
+                                state = Self::wait_until_deadline(
+                                    state_lock,
+                                    &lane.linger_cond,
+                                    state,
+                                    linger_started + decision.max_linger,
+                                    |s| {
+                                        s.pending_statements >= decision.target_statements
+                                            || s.pending_wal_bytes >= decision.target_bytes
+                                    },
+                                );
                                 state.lingering = false;
                                 if state.shutdown {
                                     state.flushing = false;
@@ -4169,7 +3831,6 @@ impl StoreCommitCoordinator {
                         let drained_stmts = state.pending_statements;
                         let drained_bytes = state.pending_wal_bytes;
                         drop(state);
-
                         let _epoch = lane.queue.epoch.read_recursive();
                         let flush_started = Instant::now();
                         let wave = lane.queue.drain_ping_pong_aligned(true);
@@ -4180,7 +3841,6 @@ impl StoreCommitCoordinator {
                             g.flushing_target_lsn =
                                 wave.start_lsn.saturating_add(wave.bytes.len() as u64);
                         }
-
                         let sync_result = Self::write_and_sync_wave(
                             &lane.wal,
                             &lane.queue,
@@ -4192,48 +3852,20 @@ impl StoreCommitCoordinator {
                         );
                         let flush_elapsed = flush_started.elapsed();
                         let more_pending = lane.queue.has_pending();
-
                         state = state_lock.lock();
-                        state.flushing = false;
-                        state.flushing_min_tx_id = 0;
-                        state.flushing_target_lsn = 0;
+                        state.clear_flushing();
                         match sync_result {
                             Ok(durable_lsn) => {
-                                state.durable_lsn = state.durable_lsn.max(durable_lsn);
-                                state.written_lsn = state.written_lsn.max(durable_lsn);
-                                let remaining_pending = if !more_pending
-                                    && state.pending_target_lsn <= state.durable_lsn
-                                {
-                                    state.pending_statements = 0;
-                                    state.pending_wal_bytes = 0;
-                                    state.first_pending_at = None;
-                                    state.next_pending_at = None;
-                                    0
-                                } else {
-                                    state.pending_statements =
-                                        state.pending_statements.saturating_sub(drained_stmts);
-                                    state.pending_wal_bytes =
-                                        state.pending_wal_bytes.saturating_sub(drained_bytes);
-                                    state.first_pending_at = state
-                                        .next_pending_at
-                                        .take()
-                                        .or_else(|| Some(Instant::now()));
-                                    state.pending_statements.max(1)
-                                };
-                                lane.predictor.record_flush(
+                                state.finish_grouped_ok(
+                                    durable_lsn,
+                                    more_pending,
+                                    drained_stmts,
+                                    drained_bytes,
                                     drained_count,
-                                    remaining_pending,
                                     flush_elapsed,
-                                    Instant::now(),
+                                    &lane.predictor,
+                                    &lane.next_leader_cond,
                                 );
-                                state.last_error = None;
-                                if state.handoff_waiters > 0 {
-                                    if remaining_pending > 0 {
-                                        lane.next_leader_cond.notify_one();
-                                    } else {
-                                        lane.next_leader_cond.notify_all();
-                                    }
-                                }
                                 if state.waiters > 0
                                     || self.has_background_flusher.load(Ordering::Relaxed)
                                 {
@@ -4246,30 +3878,29 @@ impl StoreCommitCoordinator {
                             }
                             Err(err) => {
                                 lane.predictor.reset();
-                                state.last_error =
-                                    Some(format!("WAL failed; reopen required: {err}"));
+                                state.fail_wal(&err);
                                 lane.next_leader_cond.notify_all();
                                 cond.notify_all();
                                 return Err(err);
                             }
                         }
                     }
-
-                    if state.shutdown {
-                        return Err(io::Error::other(
-                            "WAL coordinator shut down before commit became durable",
-                        ));
-                    }
-                    let uncovered = target_lsn > state.flushing_target_lsn;
-                    if direct_leader_eligible && uncovered && state.handoff_waiters == 0 {
-                        state.handoff_waiters = state.handoff_waiters.saturating_add(1);
-                        lane.next_leader_cond.wait(&mut state);
-                        state.handoff_waiters = state.handoff_waiters.saturating_sub(1);
-                    } else {
-                        state.waiters = state.waiters.saturating_add(1);
-                        cond.wait(&mut state);
-                        state.waiters = state.waiters.saturating_sub(1);
-                    }
+                    crate::bail_if!(
+                        state.shutdown,
+                        io::Error::other("WAL coordinator shut down before commit became durable")
+                    );
+                    let handoff = direct_leader_eligible
+                        && target_lsn > state.flushing_target_lsn
+                        && state.handoff_waiters == 0;
+                    wait_counted(
+                        if handoff {
+                            &lane.next_leader_cond
+                        } else {
+                            cond
+                        },
+                        &mut state,
+                        handoff,
+                    );
                     #[cfg(test)]
                     if let Some(probe) = probe {
                         probe.wal_wakes.fetch_add(1, Ordering::Relaxed);
@@ -4281,16 +3912,39 @@ impl StoreCommitCoordinator {
             }
         }
     }
+    fn wait_until_deadline<'a>(
+        state_lock: &'a CommitStateMutex,
+        cond: &CommitStateCondvar,
+        mut guard: parking_lot::MutexGuard<'a, CommitState>,
+        deadline: Instant,
+        mut stop: impl FnMut(&CommitState) -> bool,
+    ) -> parking_lot::MutexGuard<'a, CommitState> {
+        loop {
+            let now = Instant::now();
+            if now >= deadline || guard.shutdown || stop(&guard) {
+                return guard;
+            }
+            let timeout = deadline.saturating_duration_since(now);
+            #[cfg(windows)]
+            if timeout <= Duration::from_millis(2) {
+                drop(guard);
+                std::thread::yield_now();
+                guard = state_lock.lock();
+                continue;
+            }
+            let _ = cond.wait_for(&mut guard, timeout);
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     fn run_group_commit_loop(
         wal: Arc<WalMutex>,
         queue: Arc<WalAppendQueue>,
         state: Arc<(CommitStateMutex, CommitStateCondvar)>,
         next_leader_cond: Arc<CommitStateCondvar>,
-        predictor: Arc<reddb_file::BurstLingerPredictor>,
+        predictor: Arc<rf::BurstLingerPredictor>,
         fsync_count: Arc<CachePaddedAtomicU64>,
         durable_commit_seq: Arc<CachePaddedAtomicU64>,
-        async_mode_flag: Arc<std::sync::atomic::AtomicBool>,
+        async_mode_flag: Arc<AtomicBool>,
         async_window_ms: Arc<AtomicU64>,
         window: Duration,
         max_statements: usize,
@@ -4301,9 +3955,8 @@ impl StoreCommitCoordinator {
         let flush_watermark =
             (async_ring_max_bytes / 2).max(max_wal_bytes.min(async_ring_max_bytes));
         loop {
-            let (target_lsn, drained_stmts, drained_bytes, is_async_cycle) = {
+            let (_target_lsn, drained_stmts, drained_bytes, is_async_cycle) = {
                 let mut guard = state_lock.lock();
-
                 while !guard.shutdown
                     && (guard.flushing || guard.pending_target_lsn <= guard.durable_lsn)
                 {
@@ -4311,106 +3964,61 @@ impl StoreCommitCoordinator {
                     cond.wait(&mut guard);
                 }
                 guard.flusher_waiting_on_flushing = false;
-
                 if guard.shutdown {
                     return;
                 }
-
                 let started = Instant::now();
                 let configured_async_ms = async_window_ms.load(Ordering::Acquire);
                 let async_active =
                     async_mode_flag.load(Ordering::Acquire) || configured_async_ms > 0;
-
-                if async_active {
-                    let eff_window = if configured_async_ms > 0 {
+                let base_at = guard.first_pending_at.unwrap_or(started);
+                let waited = if async_active {
+                    let eff = if configured_async_ms > 0 {
                         Duration::from_millis(configured_async_ms)
                     } else {
                         window
                     };
-                    let unsynced_bytes = guard
-                        .pending_target_lsn
-                        .max(guard.written_lsn)
-                        .saturating_sub(guard.durable_lsn);
-                    let immediate = eff_window.is_zero()
-                        || unsynced_bytes >= flush_watermark
-                        || guard.pending_wal_bytes >= flush_watermark
-                        || guard.waiters > 0
-                        || guard.handoff_waiters > 0;
-                    if !immediate {
-                        let deadline = guard.first_pending_at.unwrap_or(started) + eff_window;
-                        loop {
-                            let now = Instant::now();
-                            let cur_unsynced = guard
-                                .pending_target_lsn
-                                .max(guard.written_lsn)
-                                .saturating_sub(guard.durable_lsn);
-                            if now >= deadline
-                                || cur_unsynced >= flush_watermark
-                                || guard.pending_wal_bytes >= flush_watermark
-                                || guard.waiters > 0
-                                || guard.handoff_waiters > 0
-                                || guard.flushing
-                                || guard.pending_target_lsn <= guard.durable_lsn
-                            {
-                                break;
-                            }
-                            let timeout = deadline.saturating_duration_since(now);
-                            #[cfg(windows)]
-                            if timeout <= Duration::from_millis(2) {
-                                drop(guard);
-                                std::thread::yield_now();
-                                guard = state_lock.lock();
-                                if guard.shutdown {
-                                    return;
-                                }
-                                continue;
-                            }
-                            let _ = cond.wait_for(&mut guard, timeout);
-                            if guard.shutdown {
-                                return;
-                            }
-                        }
-                        if guard.flushing || guard.pending_target_lsn <= guard.durable_lsn {
-                            continue;
-                        }
+                    let ready = |g: &CommitState| {
+                        let unsynced = g
+                            .pending_target_lsn
+                            .max(g.written_lsn)
+                            .saturating_sub(g.durable_lsn);
+                        unsynced >= flush_watermark
+                            || g.pending_wal_bytes >= flush_watermark
+                            || g.waiters > 0
+                            || g.handoff_waiters > 0
+                    };
+                    if !eff.is_zero() && !ready(&guard) {
+                        guard = Self::wait_until_deadline(
+                            state_lock,
+                            cond,
+                            guard,
+                            base_at + eff,
+                            |g| g.flushing || g.pending_target_lsn <= g.durable_lsn || ready(g),
+                        );
+                        true
+                    } else {
+                        false
                     }
                 } else if window > Duration::from_millis(3) {
-                    let immediate = guard.pending_statements >= max_statements.max(1)
-                        || guard.pending_wal_bytes >= max_wal_bytes.max(1);
-                    if !immediate {
-                        let deadline = guard.first_pending_at.unwrap_or(started) + window;
-                        loop {
-                            let now = Instant::now();
-                            if now >= deadline
-                                || guard.pending_statements >= max_statements.max(1)
-                                || guard.pending_wal_bytes >= max_wal_bytes.max(1)
-                                || guard.flushing
-                                || guard.pending_target_lsn <= guard.durable_lsn
-                            {
-                                break;
-                            }
-                            let timeout = deadline.saturating_duration_since(now);
-                            #[cfg(windows)]
-                            if timeout <= Duration::from_millis(2) {
-                                drop(guard);
-                                std::thread::yield_now();
-                                guard = state_lock.lock();
-                                if guard.shutdown {
-                                    return;
-                                }
-                                continue;
-                            }
-                            let _ = cond.wait_for(&mut guard, timeout);
-                            if guard.shutdown {
-                                return;
-                            }
-                        }
-                        if guard.flushing || guard.pending_target_lsn <= guard.durable_lsn {
-                            continue;
-                        }
+                    let ready = |g: &CommitState| {
+                        g.pending_statements >= max_statements.max(1)
+                            || g.pending_wal_bytes >= max_wal_bytes.max(1)
+                    };
+                    if !ready(&guard) {
+                        guard = Self::wait_until_deadline(
+                            state_lock,
+                            cond,
+                            guard,
+                            base_at + window,
+                            |g| g.flushing || g.pending_target_lsn <= g.durable_lsn || ready(g),
+                        );
+                        true
+                    } else {
+                        false
                     }
                 } else {
-                    let decision = predictor.decide(
+                    let d = predictor.decide(
                         started,
                         guard.pending_statements,
                         guard.pending_wal_bytes,
@@ -4418,52 +4026,36 @@ impl StoreCommitCoordinator {
                         max_wal_bytes,
                         window,
                     );
-                    if !decision.max_linger.is_zero() {
-                        let deadline =
-                            guard.first_pending_at.unwrap_or(started) + decision.max_linger;
-                        loop {
-                            let now = Instant::now();
-                            if now >= deadline
-                                || guard.pending_statements >= decision.target_statements
-                                || guard.pending_wal_bytes >= decision.target_bytes
-                                || guard.pending_wal_bytes >= max_wal_bytes
-                                || guard.flushing
-                                || guard.pending_target_lsn <= guard.durable_lsn
-                            {
-                                break;
-                            }
-                            let timeout = deadline.saturating_duration_since(now);
-                            #[cfg(windows)]
-                            if timeout <= Duration::from_millis(2) {
-                                drop(guard);
-                                std::thread::yield_now();
-                                guard = state_lock.lock();
-                                if guard.shutdown {
-                                    return;
-                                }
-                                continue;
-                            }
-                            let _ = cond.wait_for(&mut guard, timeout);
-                            if guard.shutdown {
-                                return;
-                            }
-                        }
-                        if guard.flushing || guard.pending_target_lsn <= guard.durable_lsn {
-                            continue;
-                        }
+                    if !d.max_linger.is_zero() {
+                        guard = Self::wait_until_deadline(
+                            state_lock,
+                            cond,
+                            guard,
+                            base_at + d.max_linger,
+                            |g| {
+                                g.flushing
+                                    || g.pending_target_lsn <= g.durable_lsn
+                                    || g.pending_statements >= d.target_statements
+                                    || g.pending_wal_bytes >= d.target_bytes
+                                    || g.pending_wal_bytes >= max_wal_bytes
+                            },
+                        );
+                        true
+                    } else {
+                        false
                     }
+                };
+                if guard.shutdown {
+                    return;
                 }
-
-                if guard.flushing {
+                if guard.flushing || (waited && guard.pending_target_lsn <= guard.durable_lsn) {
                     continue;
                 }
                 guard.flushing = true;
-                let drained_stmts = guard.pending_statements;
-                let drained_bytes = guard.pending_wal_bytes;
                 (
                     guard.pending_target_lsn,
-                    drained_stmts,
-                    drained_bytes,
+                    guard.pending_statements,
+                    guard.pending_wal_bytes,
                     async_active,
                 )
             };
@@ -4489,7 +4081,6 @@ impl StoreCommitCoordinator {
                     Ok((group_sync, wave_max_tx))
                 })();
                 queue.recycle_ping_pong_buf(wave.bytes);
-
                 let (group_sync, sync_tx_id) = match prep_result {
                     Ok((gs, wave_max_tx)) => {
                         let mut g = state_lock.lock();
@@ -4516,7 +4107,6 @@ impl StoreCommitCoordinator {
                         return;
                     }
                 };
-
                 let sync_res = group_sync.sync();
                 let flush_elapsed = flush_started.elapsed();
                 let durable_res = match sync_res {
@@ -4534,7 +4124,6 @@ impl StoreCommitCoordinator {
                         Err(err)
                     }
                 };
-
                 let mut guard = state_lock.lock();
                 match durable_res {
                     Ok(durable_lsn) => {
@@ -4590,7 +4179,6 @@ impl StoreCommitCoordinator {
                 }
                 g.flushing_target_lsn = wave_end_lsn;
             }
-
             let sync_result = Self::write_and_sync_wave(
                 &wal,
                 &queue,
@@ -4602,51 +4190,22 @@ impl StoreCommitCoordinator {
             );
             let flush_elapsed = flush_started.elapsed();
             let more_pending = queue.has_pending();
-
             let mut guard = state_lock.lock();
-            guard.flushing = false;
-            guard.flushing_min_tx_id = 0;
-            guard.flushing_target_lsn = 0;
+            guard.clear_flushing();
             match sync_result {
-                Ok(durable_lsn) => {
-                    guard.durable_lsn = guard.durable_lsn.max(durable_lsn);
-                    guard.written_lsn = guard.written_lsn.max(durable_lsn);
-                    let now = Instant::now();
-                    let remaining_pending = if more_pending {
-                        guard.pending_statements =
-                            guard.pending_statements.saturating_sub(drained_stmts);
-                        guard.pending_wal_bytes =
-                            guard.pending_wal_bytes.saturating_sub(drained_bytes);
-                        guard.first_pending_at = guard.next_pending_at.take().or(Some(now));
-                        guard.pending_statements.max(1)
-                    } else if guard.pending_target_lsn <= guard.durable_lsn {
-                        guard.pending_statements = 0;
-                        guard.pending_wal_bytes = 0;
-                        guard.first_pending_at = None;
-                        guard.next_pending_at = None;
-                        0
-                    } else {
-                        guard.pending_statements =
-                            guard.pending_statements.saturating_sub(drained_stmts);
-                        guard.pending_wal_bytes =
-                            guard.pending_wal_bytes.saturating_sub(drained_bytes);
-                        guard.first_pending_at = guard.next_pending_at.take().or(Some(now));
-                        guard.pending_statements.max(1)
-                    };
-                    predictor.record_flush(drained_count, remaining_pending, flush_elapsed, now);
-                    guard.last_error = None;
-                    let _ = target_lsn;
-                    if guard.handoff_waiters > 0 {
-                        if remaining_pending > 0 {
-                            next_leader_cond.notify_one();
-                        } else {
-                            next_leader_cond.notify_all();
-                        }
-                    }
-                }
+                Ok(durable_lsn) => guard.finish_grouped_ok(
+                    durable_lsn,
+                    more_pending,
+                    drained_stmts,
+                    drained_bytes,
+                    drained_count,
+                    flush_elapsed,
+                    &predictor,
+                    &next_leader_cond,
+                ),
                 Err(err) => {
                     predictor.reset();
-                    guard.last_error = Some(format!("WAL failed; reopen required: {err}"));
+                    guard.fail_wal(&err);
                     next_leader_cond.notify_all();
                     cond.notify_all();
                     return;
@@ -4680,29 +4239,66 @@ impl Drop for StoreCommitCoordinator {
     }
 }
 
-struct PendingPagedAppend {
+fn commit_epoch(ok: bool, guard: Option<ResultCacheEpochGuard>) {
+    if ok {
+        if let Some(guard) = guard {
+            guard.commit();
+        }
+    }
+}
+
+struct PagedWalTicket {
     commit: Arc<StoreCommitCoordinator>,
-    _epoch: parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, ()>,
     lane_id: usize,
     wal_generation: u64,
     target_lsn: u64,
     wal_bytes: u64,
     async_override_ms: Option<u64>,
+}
+
+struct PendingPagedAppend {
+    ticket: PagedWalTicket,
+    _epoch: WalEpochGuard,
     sync_coalesce_target: u8,
 }
 
 enum PendingGroupedBackend {
-    Embedded(Option<crate::storage::embedded::PendingEmbeddedAppend>),
+    Embedded(Option<PendingEmbeddedAppend>),
     Paged(Option<PendingPagedAppend>),
 }
 
 pub(crate) struct PendingResultCacheAppend {
     _room: Option<super::disk_room::RoomTaken>,
     backend: PendingGroupedBackend,
-    epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
+    epoch_guard: Option<ResultCacheEpochGuard>,
 }
 
 impl PendingResultCacheAppend {
+    fn paged(
+        room: Option<super::disk_room::RoomTaken>,
+        commit: &Arc<StoreCommitCoordinator>,
+        enqueued: (WalEpochGuard, usize, u64, u64, u64, Option<u64>),
+        sync_coalesce_target: u8,
+        epoch_guard: Option<ResultCacheEpochGuard>,
+    ) -> Self {
+        let (_epoch, lane_id, wal_generation, target_lsn, wal_bytes, async_override_ms) = enqueued;
+        Self {
+            _room: room,
+            backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
+                ticket: PagedWalTicket {
+                    commit: Arc::clone(commit),
+                    lane_id,
+                    wal_generation,
+                    target_lsn,
+                    wal_bytes,
+                    async_override_ms,
+                },
+                _epoch,
+                sync_coalesce_target,
+            })),
+            epoch_guard,
+        }
+    }
     pub(crate) fn complete_document_insert(
         self,
         publish_xid: impl FnOnce(),
@@ -4712,13 +4308,13 @@ impl PendingResultCacheAppend {
                 "expected a paged document commit",
             )));
         };
-        let target = paged.commit.document_coalesce_target();
-        paged
-            .commit
+        let t = paged.ticket;
+        let target = t.commit.document_coalesce_target();
+        t.commit
             .wait_on_lane_in_mode(
-                paged.lane_id,
-                paged.target_lsn,
-                paged.wal_bytes,
+                t.lane_id,
+                t.target_lsn,
+                t.wal_bytes,
                 false,
                 DurabilityMode::WalDurableGrouped,
                 target,
@@ -4731,12 +4327,13 @@ impl PendingResultCacheAppend {
         }
         Ok(())
     }
-
     pub(crate) fn paged_wal_coords(&self) -> Option<(usize, u64, u64)> {
         match &self.backend {
-            PendingGroupedBackend::Paged(Some(paged)) => {
-                Some((paged.lane_id, paged.wal_generation, paged.target_lsn))
-            }
+            PendingGroupedBackend::Paged(Some(p)) => Some((
+                p.ticket.lane_id,
+                p.ticket.wal_generation,
+                p.ticket.target_lsn,
+            )),
             _ => None,
         }
     }
@@ -4744,23 +4341,16 @@ impl PendingResultCacheAppend {
 
 enum DeferredGroupedFsyncBackend {
     Embedded {
-        pending: crate::storage::embedded::PendingEmbeddedAppend,
+        pending: PendingEmbeddedAppend,
         actions: Vec<StoreWalAction>,
         resident_covers_actions: bool,
     },
-    Paged {
-        commit: Arc<StoreCommitCoordinator>,
-        lane_id: usize,
-        wal_generation: u64,
-        target_lsn: u64,
-        wal_bytes: u64,
-        async_override_ms: Option<u64>,
-    },
+    Paged(PagedWalTicket),
 }
 
 struct DeferredGroupedFsync {
     backend: DeferredGroupedFsyncBackend,
-    epoch_guard: Option<super::result_cache_epoch::ResultCacheEpochGuard>,
+    epoch_guard: Option<ResultCacheEpochGuard>,
 }
 
 #[derive(Default)]
@@ -4818,7 +4408,6 @@ impl UnifiedStore {
     pub fn wal_lane_count(&self) -> usize {
         self.commit.as_ref().map_or(0, |c| c.wal_lane_count())
     }
-
     pub(crate) fn write_failure(&self) -> Option<String> {
         let pages = self.ensure_pager_writeback_available().err();
         pages.map(|error| error.to_string()).or_else(|| {
@@ -4827,13 +4416,11 @@ impl UnifiedStore {
                 .and_then(|commit| commit.write_failure())
         })
     }
-
     #[cfg(test)]
     pub(crate) fn fail_writes_for_test(&self, error: &str) {
-        let commit = self.commit.as_ref().expect("a database with a log");
+        let commit = self.commit.as_ref().expect("");
         commit.primary().state.0.lock().last_error = Some(error.into());
     }
-
     pub fn effective_durability_mode(&self) -> DurabilityMode {
         if let Some(commit) = &self.commit {
             return commit.effective_mode();
@@ -4845,32 +4432,16 @@ impl UnifiedStore {
         }
         self.config.durability_mode
     }
-
     fn single_collection_for_wal_actions(actions: &[StoreWalAction]) -> Option<&str> {
-        let mut target: Option<&str> = None;
+        let mut target = None;
         for action in actions {
-            let collection = match action {
-                StoreWalAction::UpsertEntityRecord { collection, .. }
-                | StoreWalAction::DeleteEntityRecord { collection, .. }
-                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
-                | StoreWalAction::BulkStampXmax { collection, .. }
-                | StoreWalAction::BulkDeleteEntityRecords { collection, .. } => {
-                    Self::canonical_collection(collection)
-                }
-                StoreWalAction::CreateCollection { .. }
-                | StoreWalAction::DropCollection { .. }
-                | StoreWalAction::RefreshCollection { .. }
-                | StoreWalAction::SetAuxMetadata { .. } => return None,
-            };
-            match target {
-                None => target = Some(collection),
-                Some(existing) if existing == collection => {}
-                Some(_) => return None,
+            let col = Self::canonical_collection(collection_of_rows(action)?);
+            if *target.get_or_insert(col) != col {
+                return None;
             }
         }
         target
     }
-
     pub(crate) fn can_use_collection_publication_fence(&self, collection: &str) -> bool {
         let collection = Self::canonical_collection(collection);
         if self.commit.is_none()
@@ -4895,11 +4466,10 @@ impl UnifiedStore {
         }
         true
     }
-
     pub(crate) fn lock_publication_for_collection(
         &self,
         collection: &str,
-    ) -> super::publication_fence::PublicationFenceGuard<'_> {
+    ) -> PublicationFenceGuard<'_> {
         let collection = Self::canonical_collection(collection);
         if self
             .vault_publication_lock
@@ -4923,18 +4493,16 @@ impl UnifiedStore {
         drop(guard);
         self.vault_publication_lock.lock()
     }
-
     fn lock_publication_for_actions(
         &self,
         actions: &[StoreWalAction],
-    ) -> super::publication_fence::PublicationFenceGuard<'_> {
+    ) -> PublicationFenceGuard<'_> {
         if let Some(collection) = Self::single_collection_for_wal_actions(actions) {
             self.lock_publication_for_collection(collection)
         } else {
             self.vault_publication_lock.lock()
         }
     }
-
     pub fn set_live_durability(
         &self,
         mode: DurabilityMode,
@@ -4948,7 +4516,7 @@ impl UnifiedStore {
         } else if let Some(path) = self.config.embedded_wal_path.as_deref() {
             let session = self
                 .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+                .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
             session.set_live_durability(mode, window_ms);
             if !matches!(mode, DurabilityMode::Async) {
                 self.flush_embedded_async_buffer(path)?;
@@ -4956,7 +4524,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
         let canonical = Self::canonical_collection(collection);
         let window_ms = if canonical == super::op_dedup_store::OP_DEDUP_COLLECTION {
@@ -4969,11 +4536,10 @@ impl UnifiedStore {
         } else if let Some(path) = self.config.embedded_wal_path.as_deref() {
             let session = self
                 .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+                .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
             session.set_collection_async_window_ms(canonical, window_ms);
         }
     }
-
     pub fn collection_async_window_ms(&self, collection: &str) -> Option<u64> {
         if let Some(commit) = &self.commit {
             return commit.collection_async_window_ms(collection);
@@ -4982,11 +4548,9 @@ impl UnifiedStore {
             .get()
             .and_then(|s| s.collection_async_window_ms(Self::canonical_collection(collection)))
     }
-
     pub fn durable_commit_seq(&self) -> u64 {
         self.commit.as_ref().map_or(0, |c| c.durable_commit_seq())
     }
-
     pub fn read_committed_batches_after(
         &self,
         after_tx_id: u64,
@@ -4997,7 +4561,6 @@ impl UnifiedStore {
             None => Ok(Vec::new()),
         }
     }
-
     #[cfg(test)]
     pub(crate) fn wal_fsync_count(&self) -> u64 {
         if let Some(commit) = &self.commit {
@@ -5007,25 +4570,22 @@ impl UnifiedStore {
             .get()
             .map_or(0, |s| s.wal_flush_count())
     }
-
     #[cfg(test)]
     pub(crate) fn test_hold_wal(&self) -> impl Sized + '_ {
         let commit = self.commit.as_ref();
         let commit = commit.expect("fixture requires an external WAL");
         commit.primary().wal.lock()
     }
-
     #[cfg(test)]
     pub(crate) fn test_fail_wal_flush_after(&self, bytes: usize) {
         self.commit
             .as_ref()
-            .expect("fixture requires an external WAL")
+            .expect("")
             .primary()
             .wal
             .lock()
             .test_fail_flush_after(bytes);
     }
-
     pub(crate) fn sync_control_metadata(&self) -> Result<(), StoreError> {
         if let Some(commit) = &self.commit {
             commit.sync_pending().map_err(StoreError::Io)?;
@@ -5034,72 +4594,42 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
-    pub(crate) fn begin_embedded_snapshot_fence(
-        &self,
-    ) -> crate::storage::embedded::EmbeddedSnapshotFence {
+    pub(crate) fn begin_embedded_snapshot_fence(&self) -> EmbeddedSnapshotFence {
         match self.embedded_commit_session.get() {
             Some(session) => session.begin_snapshot_fence(),
-            None => crate::storage::embedded::EmbeddedSnapshotFence::none(),
+            None => EmbeddedSnapshotFence::none(),
         }
     }
-
     pub(crate) fn embedded_async_buffered_count(&self) -> u64 {
         self.embedded_commit_session
             .get()
             .map_or(0, |s| s.async_buffered_count())
     }
-
     pub(crate) fn embedded_wal_overflow_checkpoint_count(&self) -> u64 {
         self.embedded_commit_session
             .get()
             .map_or(0, |s| s.wal_overflow_checkpoint_count())
     }
-
     fn embedded_collection_async_window_for_actions(
         &self,
         actions: &[StoreWalAction],
     ) -> Option<u64> {
-        if actions_touch_op_dedup(actions) {
-            return None;
-        }
         let session = self.embedded_commit_session.get()?;
-        let mut min_window: Option<u64> = None;
-        let mut has_user_action = false;
-        for action in actions {
-            let collection = match action {
-                StoreWalAction::UpsertEntityRecord { collection, .. }
-                | StoreWalAction::DeleteEntityRecord { collection, .. }
-                | StoreWalAction::BulkUpsertEntityRecords { collection, .. }
-                | StoreWalAction::BulkStampXmax { collection, .. }
-                | StoreWalAction::BulkDeleteEntityRecords { collection, .. }
-                    if !collection.starts_with("red.") =>
-                {
-                    Self::canonical_collection(collection)
-                }
-                _ => return None,
-            };
-            let ms = session.collection_async_window_ms(collection)?;
-            has_user_action = true;
-            min_window = Some(min_window.map_or(ms, |cur| cur.min(ms)));
-        }
-        has_user_action.then_some(min_window?)
+        min_async_window_for_actions(actions, false, |col| {
+            session.collection_async_window_ms(col)
+        })
     }
-
     pub(crate) fn flush_embedded_async_buffer(&self, path: &Path) -> Result<(), StoreError> {
         let Some(session) = self.embedded_commit_session.get() else {
             return Ok(());
         };
         let _publication = self.vault_publication_lock.lock();
-        let drained = session
-            .drain_async_payloads()
-            .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+        let drained = session.drain_async_payloads().map_err(store_io)?;
         if drained.is_empty() {
             return Ok(());
         }
         self.flush_embedded_payloads_with_overflow(path, &drained, true)
     }
-
     fn flush_embedded_payloads_with_overflow(
         &self,
         path: &Path,
@@ -5109,8 +4639,8 @@ impl UnifiedStore {
         if payloads.is_empty() {
             return Ok(());
         }
-        let encoded_len = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads)
-            .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+        let encoded_len =
+            EmbeddedRdbArtifact::wal_payloads_encoded_len(payloads).map_err(store_io)?;
         match self.append_embedded_payloads(path, payloads) {
             Ok(_) => Ok(()),
             Err(crate::api::RedDBError::InvalidOperation(msg))
@@ -5124,33 +4654,21 @@ impl UnifiedStore {
                     false,
                 )
             }
-            Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
+            Err(err) => Err(store_io(err)),
         }
     }
-
     pub(crate) fn deferred_store_wal_capture_active() -> bool {
         deferred_store_wal_capture_active()
     }
-
     pub(crate) fn outside_deferred_capture<T>(f: impl FnOnce() -> T) -> T {
-        struct Unit(Option<DeferredStoreWalActions>);
-        impl Drop for Unit {
-            fn drop(&mut self) {
-                DEFERRED_STORE_WAL_ACTIONS.with(|cell| *cell.borrow_mut() = self.0.take());
-            }
-        }
-        let _unit = Unit(DEFERRED_STORE_WAL_ACTIONS.with(|cell| cell.borrow_mut().take()));
-        f()
+        outside_tls_slot(&DEFERRED_STORE_WAL_ACTIONS, f)
     }
-
     pub(crate) fn begin_deferred_store_wal_capture() {
         begin_deferred_store_wal_capture();
     }
-
     pub(crate) fn take_deferred_store_wal_capture() -> DeferredStoreWalActions {
         take_deferred_store_wal_capture()
     }
-
     pub(crate) fn paged_wal_durable_lsn(
         &self,
         lane_id: usize,
@@ -5164,7 +4682,6 @@ impl UnifiedStore {
         }
         Some(state.durable_lsn)
     }
-
     pub(crate) fn track_document_writer(&self) -> impl Drop + '_ {
         struct Writer<'a>(Option<&'a AtomicU64>);
         impl Drop for Writer<'_> {
@@ -5179,7 +4696,6 @@ impl UnifiedStore {
             &commit.document_writers
         }))
     }
-
     pub(crate) fn can_group_document_insert(
         &self,
         table: &str,
@@ -5199,133 +4715,7 @@ impl UnifiedStore {
             && self.collection_async_window_ms(table).is_none()
             && !DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_some())
     }
-
-    pub(crate) fn enqueue_deferred_store_wal_actions(
-        &self,
-        actions: DeferredStoreWalActions,
-    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
-        self.enqueue_deferred_store_wal_actions_with_sync_target(actions, 0)
-    }
-
-    pub(crate) fn enqueue_deferred_store_wal_actions_for_collection(
-        &self,
-        actions: DeferredStoreWalActions,
-        owner_collection: &str,
-    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
-        if actions.actions.is_empty() {
-            return Ok(None);
-        }
-        let touches_op_dedup = actions_touch_op_dedup(&actions.actions);
-        let owner_async_ms = if touches_op_dedup {
-            None
-        } else {
-            self.collection_async_window_ms(owner_collection)
-        };
-        let mode = self.effective_durability_mode();
-        if matches!(
-            mode,
-            DurabilityMode::WalDurableGrouped | DurabilityMode::Async
-        ) {
-            if let Some(path) = self.config.embedded_wal_path.as_deref() {
-                if (mode == DurabilityMode::Async && !touches_op_dedup) || owner_async_ms.is_some()
-                {
-                    let _publication = self.vault_publication_lock.lock();
-                    let mut extra_actions = Vec::new();
-                    let epoch_guard = self.append_result_cache_epoch_action_for(
-                        &actions.actions,
-                        &mut extra_actions,
-                    )?;
-                    let tx_payload = Self::encode_embedded_wal_transaction_payload(
-                        &actions.actions,
-                        &extra_actions,
-                    )?;
-                    let payloads = vec![tx_payload];
-                    let session = self.embedded_commit_session.get_or_init(|| {
-                        crate::storage::EmbeddedRdbArtifact::group_commit_session(path)
-                    });
-                    let encoded_len =
-                        crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-                            .map_err(|err| StoreError::Io(io::Error::other(err.to_string())))?;
-                    let window_override = if mode == DurabilityMode::Async {
-                        None
-                    } else {
-                        owner_async_ms
-                    };
-                    match session.enqueue_async_payloads(payloads, encoded_len, window_override) {
-                        Ok(None) => {}
-                        Ok(Some(drained)) => {
-                            self.flush_embedded_payloads_with_overflow(path, &drained, true)?;
-                        }
-                        Err(err) => return Err(StoreError::Io(io::Error::other(err.to_string()))),
-                    }
-                    if let Some(guard) = epoch_guard {
-                        guard.commit();
-                    }
-                    return Ok(None);
-                }
-            } else if let Some(commit) = &self.commit {
-                self.ensure_pager_writeback_available()?;
-                let room = self.take_disk_room(&actions.actions)?;
-                let preferred_lane = DEFERRED_GROUPED_FSYNCS.with(|cell| {
-                    cell.borrow().as_ref().and_then(|vec| {
-                        vec.iter().rev().find_map(|item| match &item.backend {
-                            DeferredGroupedFsyncBackend::Paged { lane_id, .. } => Some(*lane_id),
-                            _ => None,
-                        })
-                    })
-                });
-                let _publication = self.vault_publication_lock.lock();
-                let mut actions_vec = actions.actions;
-                let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
-                let (
-                    epoch,
-                    lane_id,
-                    wal_generation,
-                    target_lsn,
-                    wal_bytes,
-                    async_override_ms,
-                    references,
-                ) = commit
-                    .enqueue_paged_actions_on_lane(
-                        &actions_vec,
-                        true,
-                        preferred_lane,
-                        owner_async_ms,
-                    )
-                    .map_err(StoreError::Io)?;
-                self.remember_checkpoint_rows(actions_vec, references);
-                return Ok(Some((
-                    PendingResultCacheAppend {
-                        _room: room,
-                        backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
-                            commit: Arc::clone(commit),
-                            _epoch: epoch,
-                            lane_id,
-                            wal_generation,
-                            target_lsn,
-                            wal_bytes,
-                            async_override_ms,
-                            sync_coalesce_target: 0,
-                        })),
-                        epoch_guard,
-                    },
-                    Vec::new(),
-                )));
-            }
-        }
-        self.enqueue_deferred_store_wal_actions(actions)
-    }
-
-    pub(crate) fn enqueue_deferred_store_wal_actions_with_sync_target(
-        &self,
-        actions: DeferredStoreWalActions,
-        sync_coalesce_target: u8,
-    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
-        if actions.actions.is_empty() {
-            return Ok(None);
-        }
-        self.ensure_pager_writeback_available()?;
-        let room = self.take_disk_room(&actions.actions)?;
+    fn check_deferred_wal_test_faults(&self) -> Result<(), StoreError> {
         #[cfg(test)]
         if self
             .test_require_deferred_publication_fence
@@ -5345,6 +4735,214 @@ impl UnifiedStore {
                 "injected deferred WAL append failure",
             )));
         }
+        Ok(())
+    }
+    fn submit_embedded_wal_payload(
+        &self,
+        path: &Path,
+        tx_payload: Vec<u8>,
+        async_window_override: Option<Option<u64>>,
+        resident_covers_actions: bool,
+        epoch_guard: Option<ResultCacheEpochGuard>,
+    ) -> Result<(), StoreError> {
+        let mut payloads = vec![tx_payload];
+        let result = if let Some(window_override) = async_window_override {
+            let session = self
+                .embedded_commit_session
+                .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
+            let encoded_len =
+                EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).map_err(store_io)?;
+            match session.enqueue_async_payloads(payloads, encoded_len, window_override) {
+                Ok(None) => Ok(()),
+                Ok(Some(drained)) => self.flush_embedded_payloads_with_overflow(
+                    path,
+                    &drained,
+                    resident_covers_actions,
+                ),
+                Err(err) => Err(store_io(err)),
+            }
+        } else {
+            if let Some(session) = self.embedded_commit_session.get() {
+                let prior = session.drain_async_payloads().map_err(store_io)?;
+                if !prior.is_empty() {
+                    let mut combined = prior;
+                    combined.extend(payloads);
+                    payloads = combined;
+                }
+            }
+            self.flush_embedded_payloads_with_overflow(path, &payloads, resident_covers_actions)
+        };
+        commit_epoch(result.is_ok(), epoch_guard);
+        result
+    }
+    fn enqueue_embedded_grouped_payload(
+        &self,
+        path: &Path,
+        build: impl FnOnce() -> Result<(Vec<u8>, Option<ResultCacheEpochGuard>), StoreError>,
+    ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
+        let session = self
+            .embedded_commit_session
+            .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
+        let _publication = self.vault_publication_lock.lock();
+        let prior = session.drain_async_payloads().map_err(store_io)?;
+        let (tx_payload, epoch_guard) = build()?;
+        let mut payloads = Vec::with_capacity(prior.len() + 1);
+        payloads.extend(prior);
+        payloads.push(tx_payload);
+        let options = self.config.group_commit;
+        session
+            .enqueue_owned(
+                payloads,
+                rf::embedded::EmbeddedGroupCommitOptions {
+                    window: StoreCommitCoordinator::resolve_window(&options),
+                    max_statements: options.max_statements,
+                    max_wal_bytes: options.max_wal_bytes,
+                },
+            )
+            .map(|pending| {
+                Some(PendingResultCacheAppend {
+                    _room: None,
+                    backend: PendingGroupedBackend::Embedded(Some(pending)),
+                    epoch_guard,
+                })
+            })
+            .map_err(store_io)
+    }
+    fn wait_embedded_append(
+        embedded: PendingEmbeddedAppend,
+        on_full: impl FnOnce(String) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        match embedded.wait() {
+            Ok(_) => Ok(()),
+            Err(crate::RedDBError::InvalidOperation(message))
+                if message.contains("embedded wal region full") =>
+            {
+                on_full(message)
+            }
+            Err(error) => Err(store_io(error)),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_paged_under_lock(
+        &self,
+        commit: &Arc<StoreCommitCoordinator>,
+        room: Option<super::disk_room::RoomTaken>,
+        mut actions: Vec<StoreWalAction>,
+        forced_lane: Option<usize>,
+        forced_async_ms: Option<u64>,
+        track: bool,
+        sync_target: u8,
+        mark_epoch_active: bool,
+    ) -> Result<PendingResultCacheAppend, StoreError> {
+        let epoch_guard = self.append_result_cache_epoch_action(&mut actions)?;
+        if mark_epoch_active && epoch_guard.is_some() {
+            self.result_cache_epoch_active
+                .store(true, Ordering::Release);
+        }
+        let (epoch, lane_id, wal_gen, target, bytes, async_ms, references) = commit
+            .enqueue_paged_actions_on_lane(&actions, track, forced_lane, forced_async_ms)
+            .map_err(StoreError::Io)?;
+        if track {
+            self.remember_checkpoint_rows(actions, references);
+        }
+        Ok(PendingResultCacheAppend::paged(
+            room,
+            commit,
+            (epoch, lane_id, wal_gen, target, bytes, async_ms),
+            sync_target,
+            epoch_guard,
+        ))
+    }
+    fn can_enqueue_grouped(&self) -> bool {
+        let mode = self.effective_durability_mode();
+        !matches!(mode, DurabilityMode::Strict)
+            && (self.config.embedded_wal_path.is_none()
+                || matches!(mode, DurabilityMode::WalDurableGrouped))
+            && !deferred_store_wal_capture_active()
+            && !self.is_read_only()
+    }
+    pub(crate) fn enqueue_deferred_store_wal_actions(
+        &self,
+        actions: DeferredStoreWalActions,
+    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
+        self.enqueue_deferred_store_wal_actions_with_sync_target(actions, 0)
+    }
+    pub(crate) fn enqueue_deferred_store_wal_actions_for_collection(
+        &self,
+        actions: DeferredStoreWalActions,
+        owner_collection: &str,
+    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
+        if actions.actions.is_empty() {
+            return Ok(None);
+        }
+        let touches_op_dedup = actions_touch_op_dedup(&actions.actions);
+        let owner_async_ms = (!touches_op_dedup)
+            .then(|| self.collection_async_window_ms(owner_collection))
+            .flatten();
+        let mode = self.effective_durability_mode();
+        if matches!(
+            mode,
+            DurabilityMode::WalDurableGrouped | DurabilityMode::Async
+        ) {
+            if let Some(path) = self.config.embedded_wal_path.as_deref() {
+                if (mode == DurabilityMode::Async && !touches_op_dedup) || owner_async_ms.is_some()
+                {
+                    let _publication = self.vault_publication_lock.lock();
+                    let mut extra = Vec::new();
+                    let epoch_guard =
+                        self.append_result_cache_epoch_action_for(&actions.actions, &mut extra)?;
+                    let tx_payload =
+                        Self::encode_embedded_wal_transaction_payload(&actions.actions, &extra)?;
+                    let window = (mode != DurabilityMode::Async)
+                        .then_some(owner_async_ms)
+                        .flatten();
+                    self.submit_embedded_wal_payload(
+                        path,
+                        tx_payload,
+                        Some(window),
+                        true,
+                        epoch_guard,
+                    )?;
+                    return Ok(None);
+                }
+            } else if let Some(commit) = &self.commit {
+                self.ensure_pager_writeback_available()?;
+                let room = self.take_disk_room(&actions.actions)?;
+                let preferred_lane = DEFERRED_GROUPED_FSYNCS.with(|cell| {
+                    cell.borrow().as_ref().and_then(|vec| {
+                        vec.iter().rev().find_map(|item| match &item.backend {
+                            DeferredGroupedFsyncBackend::Paged(t) => Some(t.lane_id),
+                            _ => None,
+                        })
+                    })
+                });
+                let _publication = self.vault_publication_lock.lock();
+                let pending = self.enqueue_paged_under_lock(
+                    commit,
+                    room,
+                    actions.actions,
+                    preferred_lane,
+                    owner_async_ms,
+                    true,
+                    0,
+                    false,
+                )?;
+                return Ok(Some((pending, Vec::new())));
+            }
+        }
+        self.enqueue_deferred_store_wal_actions(actions)
+    }
+    pub(crate) fn enqueue_deferred_store_wal_actions_with_sync_target(
+        &self,
+        actions: DeferredStoreWalActions,
+        sync_coalesce_target: u8,
+    ) -> Result<Option<(PendingResultCacheAppend, Vec<StoreWalAction>)>, StoreError> {
+        if actions.actions.is_empty() {
+            return Ok(None);
+        }
+        self.ensure_pager_writeback_available()?;
+        let room = self.take_disk_room(&actions.actions)?;
+        self.check_deferred_wal_test_faults()?;
         let mode = self.effective_durability_mode();
         if matches!(
             mode,
@@ -5360,44 +4958,23 @@ impl UnifiedStore {
                 }
             } else if let Some(commit) = &self.commit {
                 let _publication = self.vault_publication_lock.lock();
-                let mut actions_vec = actions.actions;
-                let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
-                let (
-                    epoch,
-                    lane_id,
-                    wal_generation,
-                    target_lsn,
-                    wal_bytes,
-                    async_override_ms,
-                    references,
-                ) = commit
-                    .enqueue_paged_actions(&actions_vec, true)
-                    .map_err(StoreError::Io)?;
-                self.remember_checkpoint_rows(actions_vec, references);
-                return Ok(Some((
-                    PendingResultCacheAppend {
-                        _room: room,
-                        backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
-                            commit: Arc::clone(commit),
-                            _epoch: epoch,
-                            lane_id,
-                            wal_generation,
-                            target_lsn,
-                            wal_bytes,
-                            async_override_ms,
-                            sync_coalesce_target,
-                        })),
-                        epoch_guard,
-                    },
-                    Vec::new(),
-                )));
+                let pending = self.enqueue_paged_under_lock(
+                    commit,
+                    room,
+                    actions.actions,
+                    None,
+                    None,
+                    true,
+                    sync_coalesce_target,
+                    false,
+                )?;
+                return Ok(Some((pending, Vec::new())));
             }
         }
         drop(room);
         self.append_deferred_store_wal_actions(actions)?;
         Ok(None)
     }
-
     pub(crate) fn append_deferred_store_wal_actions(
         &self,
         actions: DeferredStoreWalActions,
@@ -5407,25 +4984,7 @@ impl UnifiedStore {
         }
         self.ensure_pager_writeback_available()?;
         let _room = self.take_disk_room(&actions.actions)?;
-        #[cfg(test)]
-        if self
-            .test_require_deferred_publication_fence
-            .swap(false, Ordering::AcqRel)
-            && !self.vault_publication_lock.is_owned_by_current_thread()
-        {
-            return Err(StoreError::Io(io::Error::other(
-                "deferred WAL missing checkpoint publication fence",
-            )));
-        }
-        #[cfg(test)]
-        if self
-            .test_fail_deferred_wal_append
-            .swap(false, Ordering::AcqRel)
-        {
-            return Err(StoreError::Io(io::Error::other(
-                "injected deferred WAL append failure",
-            )));
-        }
+        self.check_deferred_wal_test_faults()?;
         let _publication = self.vault_publication_lock.lock();
         let mut actions = actions;
         actions.leave_out_rows_that_are_gone(self);
@@ -5450,7 +5009,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn append_probabilistic_delta_record(
         &self,
         kind: u8,
@@ -5469,7 +5027,6 @@ impl UnifiedStore {
         };
         commit.append_single_record(record)
     }
-
     pub(crate) fn finish_paged_write(
         &self,
         actions: impl IntoIterator<Item = StoreWalAction>,
@@ -5478,7 +5035,6 @@ impl UnifiedStore {
             self.config.resident_memory_bytes_max.is_some() || self.immutable_paged_base()?;
         self.finish_paged_write_for_projection(actions, track)
     }
-
     pub(crate) fn finish_paged_write_for_projection(
         &self,
         actions: impl IntoIterator<Item = StoreWalAction>,
@@ -5531,7 +5087,7 @@ impl UnifiedStore {
             self.result_cache_epoch_active
                 .store(true, Ordering::Release);
         }
-        let mut references = super::checkpoint_wal::CheckpointWalBatch::default();
+        let mut references = CheckpointWalBatch::default();
         let result = match self.effective_durability_mode() {
             DurabilityMode::Strict => {
                 if let Some(commit) = &self.commit {
@@ -5565,7 +5121,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn encode_embedded_wal_transaction_payload(
         actions: &[StoreWalAction],
         extra_actions: &[StoreWalAction],
@@ -5591,9 +5146,8 @@ impl UnifiedStore {
         for action in extra_actions {
             encoded.push(action.encode());
         }
-        reddb_file::encode_store_wal_tx_batch(&encoded).map_err(StoreError::Io)
+        rf::encode_store_wal_tx_batch(&encoded).map_err(StoreError::Io)
     }
-
     fn encode_embedded_preframed_wal_payload(
         primary_action_bytes: &[u8],
         extra_actions: &[StoreWalAction],
@@ -5608,13 +5162,11 @@ impl UnifiedStore {
         for bytes in &extra_encoded {
             slices.push(bytes.as_slice());
         }
-        reddb_file::encode_store_wal_tx_batch_slices(&slices).map_err(StoreError::Io)
+        rf::encode_store_wal_tx_batch_slices(&slices).map_err(StoreError::Io)
     }
-
     pub(crate) fn apply_encoded_store_wal_action(&self, payload: &[u8]) -> Result<(), StoreError> {
-        if reddb_file::is_store_wal_tx_batch_envelope(payload) {
-            let slices =
-                reddb_file::decode_store_wal_tx_batch_slices(payload).map_err(StoreError::Io)?;
+        if rf::is_store_wal_tx_batch_envelope(payload) {
+            let slices = rf::decode_store_wal_tx_batch_slices(payload).map_err(StoreError::Io)?;
             let mut decoded = Vec::with_capacity(slices.len());
             for slice in slices {
                 decoded.push(StoreWalAction::decode(slice).map_err(StoreError::Io)?);
@@ -5627,14 +5179,12 @@ impl UnifiedStore {
         let action = StoreWalAction::decode(payload).map_err(StoreError::Io)?;
         self.apply_replayed_action(&action, true)
     }
-
     fn append_embedded_store_wal_actions(
         &self,
         actions: &[StoreWalAction],
     ) -> Result<(), StoreError> {
         self.append_embedded_store_wal_actions_with_resident(actions, false)
     }
-
     fn append_embedded_store_wal_actions_with_resident(
         &self,
         actions: &[StoreWalAction],
@@ -5650,50 +5200,20 @@ impl UnifiedStore {
         let mut extra_actions = Vec::new();
         let epoch_guard = self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
         let tx_payload = Self::encode_embedded_wal_transaction_payload(actions, &extra_actions)?;
-        let mut payloads: Vec<Vec<u8>> = vec![tx_payload];
         let async_window_override = if self.effective_durability_mode() == DurabilityMode::Async {
             Some(None)
         } else {
             self.embedded_collection_async_window_for_actions(actions)
                 .map(Some)
         };
-        let result = if let Some(window_override) = async_window_override {
-            let session = self
-                .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-            let encoded_len =
-                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
-            match session.enqueue_async_payloads(payloads, encoded_len, window_override) {
-                Ok(None) => Ok(()),
-                Ok(Some(drained)) => self.flush_embedded_payloads_with_overflow(
-                    path,
-                    &drained,
-                    resident_covers_actions,
-                ),
-                Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
-            }
-        } else {
-            if let Some(session) = self.embedded_commit_session.get() {
-                let prior = session
-                    .drain_async_payloads()
-                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
-                if !prior.is_empty() {
-                    let mut combined = prior;
-                    combined.extend(payloads);
-                    payloads = combined;
-                }
-            }
-            self.flush_embedded_payloads_with_overflow(path, &payloads, resident_covers_actions)
-        };
-        if result.is_ok() {
-            if let Some(guard) = epoch_guard {
-                guard.commit();
-            }
-        }
-        result
+        self.submit_embedded_wal_payload(
+            path,
+            tx_payload,
+            async_window_override,
+            resident_covers_actions,
+            epoch_guard,
+        )
     }
-
     #[cfg(test)]
     fn recover_full_embedded_wal(
         &self,
@@ -5703,7 +5223,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.recover_full_embedded_wal_inner(path, payloads, encoded_len, false, true)
     }
-
     fn recover_full_embedded_wal_inner(
         &self,
         path: &Path,
@@ -5718,10 +5237,10 @@ impl UnifiedStore {
                 Ok(_) => return Ok(()),
                 Err(crate::api::RedDBError::InvalidOperation(message))
                     if message.contains("embedded wal region full") => {}
-                Err(error) => return Err(StoreError::Io(std::io::Error::other(error.to_string()))),
+                Err(error) => return Err(store_io(error)),
             }
         }
-        struct CheckpointFence<'a>(Option<&'a crate::storage::embedded::EmbeddedCommitSession>);
+        struct CheckpointFence<'a>(Option<&'a EmbeddedCommitSession>);
         impl Drop for CheckpointFence<'_> {
             fn drop(&mut self) {
                 if let Some(session) = self.0 {
@@ -5752,10 +5271,9 @@ impl UnifiedStore {
             previous_wal_region_bytes,
             self.config.resident_memory_bytes_max,
         );
-        let checkpoint = crate::storage::EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(
-            path, &snapshot, capacity,
-        )
-        .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
+        let checkpoint =
+            EmbeddedRdbArtifact::write_snapshot_with_wal_capacity(path, &snapshot, capacity)
+                .map_err(store_io)?;
         snap_fence.commit_snapshot();
         if let Some(session) = self.embedded_commit_session.get() {
             session.record_wal_overflow_checkpoint(
@@ -5780,9 +5298,8 @@ impl UnifiedStore {
         }
         self.append_embedded_payloads(path, payloads)
             .map(|_| ())
-            .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))
+            .map_err(store_io)
     }
-
     fn append_embedded_payloads(
         &self,
         path: &Path,
@@ -5790,7 +5307,7 @@ impl UnifiedStore {
     ) -> crate::RedDBResult<crate::storage::EmbeddedRdbOpen> {
         let session = self
             .embedded_commit_session
-            .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
+            .get_or_init(|| EmbeddedRdbArtifact::group_commit_session(path));
         let options = StoreCommitCoordinator::synced_options(
             self.config.durability_mode,
             self.config.group_commit,
@@ -5803,14 +5320,13 @@ impl UnifiedStore {
         };
         session.append(
             payloads,
-            reddb_file::embedded::EmbeddedGroupCommitOptions {
+            rf::embedded::EmbeddedGroupCommitOptions {
                 window,
                 max_statements: if grouped { options.max_statements } else { 1 },
                 max_wal_bytes: options.max_wal_bytes,
             },
         )
     }
-
     pub(super) fn enqueue_grouped_actions(
         &self,
         actions: &[StoreWalAction],
@@ -5819,20 +5335,12 @@ impl UnifiedStore {
             self.config.resident_memory_bytes_max.is_some() || self.immutable_paged_base()?;
         self.enqueue_grouped_actions_with_projection(actions, track)
     }
-
     pub(super) fn enqueue_grouped_actions_with_projection(
         &self,
         actions: &[StoreWalAction],
         track: bool,
     ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
-        let mode = self.effective_durability_mode();
-        if matches!(mode, DurabilityMode::Strict)
-            || (self.config.embedded_wal_path.is_some()
-                && !matches!(mode, DurabilityMode::WalDurableGrouped))
-            || deferred_store_wal_capture_active()
-            || self.is_read_only()
-            || actions.is_empty()
-        {
+        if !self.can_enqueue_grouped() || actions.is_empty() {
             return Ok(None);
         }
         if let Some(path) = self.config.embedded_wal_path.as_deref() {
@@ -5842,39 +5350,14 @@ impl UnifiedStore {
             {
                 return Ok(None);
             }
-            let session = self
-                .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-            let _publication = self.vault_publication_lock.lock();
-            let prior = session
-                .drain_async_payloads()
-                .map_err(|error| StoreError::Io(io::Error::other(error.to_string())))?;
-            let mut extra_actions = Vec::new();
-            let epoch_guard =
-                self.append_result_cache_epoch_action_for(actions, &mut extra_actions)?;
-            let tx_payload =
-                Self::encode_embedded_wal_transaction_payload(actions, &extra_actions)?;
-            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(prior.len() + 1);
-            payloads.extend(prior);
-            payloads.push(tx_payload);
-            let options = self.config.group_commit;
-            return session
-                .enqueue_owned(
-                    payloads,
-                    reddb_file::embedded::EmbeddedGroupCommitOptions {
-                        window: StoreCommitCoordinator::resolve_window(&options),
-                        max_statements: options.max_statements,
-                        max_wal_bytes: options.max_wal_bytes,
-                    },
-                )
-                .map(|pending| {
-                    Some(PendingResultCacheAppend {
-                        _room: None,
-                        backend: PendingGroupedBackend::Embedded(Some(pending)),
-                        epoch_guard,
-                    })
-                })
-                .map_err(|error| StoreError::Io(io::Error::other(error.to_string())));
+            return self.enqueue_embedded_grouped_payload(path, || {
+                let mut extra = Vec::new();
+                let guard = self.append_result_cache_epoch_action_for(actions, &mut extra)?;
+                Ok((
+                    Self::encode_embedded_wal_transaction_payload(actions, &extra)?,
+                    guard,
+                ))
+            });
         }
         let Some(commit) = &self.commit else {
             return Ok(None);
@@ -5883,48 +5366,28 @@ impl UnifiedStore {
         self.ensure_pager_writeback_available()?;
         let room = self.take_disk_room(actions)?;
         let _publication = self.lock_publication_for_actions(actions);
-        let mut actions_vec = actions.to_vec();
-        let epoch_guard = self.append_result_cache_epoch_action(&mut actions_vec)?;
-        if epoch_guard.is_some() {
+        self.enqueue_paged_under_lock(commit, room, actions.to_vec(), None, None, track, 0, true)
+            .map(Some)
+    }
+    fn prepare_preframed_epoch(
+        &self,
+        collection: &str,
+        mark_active: bool,
+    ) -> Result<(Vec<StoreWalAction>, Option<ResultCacheEpochGuard>), StoreError> {
+        let mut extra = Vec::new();
+        let guard = self.append_result_cache_epoch_action_for_collection(collection, &mut extra)?;
+        if mark_active && guard.is_some() {
             self.result_cache_epoch_active
                 .store(true, Ordering::Release);
         }
-        let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, async_override_ms, references) =
-            commit
-                .enqueue_paged_actions(&actions_vec, track)
-                .map_err(StoreError::Io)?;
-        if track {
-            self.remember_checkpoint_rows(actions_vec, references);
-        }
-        Ok(Some(PendingResultCacheAppend {
-            _room: room,
-            backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
-                commit: Arc::clone(commit),
-                _epoch: epoch,
-                lane_id,
-                wal_generation,
-                target_lsn,
-                wal_bytes,
-                async_override_ms,
-                sync_coalesce_target: 0,
-            })),
-            epoch_guard,
-        }))
+        Ok((extra, guard))
     }
-
     pub(super) fn enqueue_preframed_grouped_action(
         &self,
-        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        prepared: &PreparedBulkWalAction,
         track: bool,
     ) -> Result<Option<PendingResultCacheAppend>, StoreError> {
-        let mode = self.effective_durability_mode();
-        if matches!(mode, DurabilityMode::Strict)
-            || (self.config.embedded_wal_path.is_some()
-                && !matches!(mode, DurabilityMode::WalDurableGrouped))
-            || deferred_store_wal_capture_active()
-            || self.is_read_only()
-            || prepared.row_count == 0
-        {
+        if !self.can_enqueue_grouped() || prepared.row_count == 0 {
             return Ok(None);
         }
         if let Some(path) = self.config.embedded_wal_path.as_deref() {
@@ -5934,43 +5397,13 @@ impl UnifiedStore {
             {
                 return Ok(None);
             }
-            let session = self
-                .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-            let _publication = self.vault_publication_lock.lock();
-            let prior = session
-                .drain_async_payloads()
-                .map_err(|error| StoreError::Io(io::Error::other(error.to_string())))?;
-            let mut extra_actions = Vec::new();
-            let epoch_guard = self.append_result_cache_epoch_action_for_collection(
-                &prepared.collection,
-                &mut extra_actions,
-            )?;
-            let tx_payload = Self::encode_embedded_preframed_wal_payload(
-                prepared.action_bytes(),
-                &extra_actions,
-            )?;
-            let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(prior.len() + 1);
-            payloads.extend(prior);
-            payloads.push(tx_payload);
-            let options = self.config.group_commit;
-            return session
-                .enqueue_owned(
-                    payloads,
-                    reddb_file::embedded::EmbeddedGroupCommitOptions {
-                        window: StoreCommitCoordinator::resolve_window(&options),
-                        max_statements: options.max_statements,
-                        max_wal_bytes: options.max_wal_bytes,
-                    },
-                )
-                .map(|pending| {
-                    Some(PendingResultCacheAppend {
-                        _room: None,
-                        backend: PendingGroupedBackend::Embedded(Some(pending)),
-                        epoch_guard,
-                    })
-                })
-                .map_err(|error| StoreError::Io(io::Error::other(error.to_string())));
+            return self.enqueue_embedded_grouped_payload(path, || {
+                let (extra, guard) = self.prepare_preframed_epoch(&prepared.collection, false)?;
+                Ok((
+                    Self::encode_embedded_preframed_wal_payload(prepared.action_bytes(), &extra)?,
+                    guard,
+                ))
+            });
         }
         let Some(commit) = &self.commit else {
             return Ok(None);
@@ -5979,19 +5412,10 @@ impl UnifiedStore {
         self.ensure_pager_writeback_available()?;
         let room = self.take_disk_room_for_rows(prepared.action_bytes().len() as u64)?;
         let _publication = self.lock_publication_for_collection(&prepared.collection);
-        let mut extra_actions = Vec::new();
-        let epoch_guard = self.append_result_cache_epoch_action_for_collection(
-            &prepared.collection,
-            &mut extra_actions,
-        )?;
-        if epoch_guard.is_some() {
-            self.result_cache_epoch_active
-                .store(true, Ordering::Release);
-        }
-        let (epoch, lane_id, wal_generation, target_lsn, wal_bytes, async_override_ms, references) =
-            commit
-                .enqueue_preframed_paged_action(prepared, &extra_actions, track)
-                .map_err(StoreError::Io)?;
+        let (extra, epoch_guard) = self.prepare_preframed_epoch(&prepared.collection, true)?;
+        let (epoch, lane_id, wal_gen, target, bytes, async_ms, references) = commit
+            .enqueue_preframed_paged_action(prepared, &extra, track)
+            .map_err(StoreError::Io)?;
         if track {
             self.remember_precomputed_checkpoint_rows(
                 &prepared.collection,
@@ -6000,25 +5424,17 @@ impl UnifiedStore {
                 references,
             );
         }
-        Ok(Some(PendingResultCacheAppend {
-            _room: room,
-            backend: PendingGroupedBackend::Paged(Some(PendingPagedAppend {
-                commit: Arc::clone(commit),
-                _epoch: epoch,
-                lane_id,
-                wal_generation,
-                target_lsn,
-                wal_bytes,
-                async_override_ms,
-                sync_coalesce_target: 0,
-            })),
+        Ok(Some(PendingResultCacheAppend::paged(
+            room,
+            commit,
+            (epoch, lane_id, wal_gen, target, bytes, async_ms),
+            0,
             epoch_guard,
-        }))
+        )))
     }
-
     pub(super) fn finish_preframed_paged_write(
         &self,
-        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        prepared: &PreparedBulkWalAction,
         track: bool,
     ) -> Result<(), StoreError> {
         if deferred_store_wal_capture_active() {
@@ -6035,37 +5451,18 @@ impl UnifiedStore {
         self.ensure_pager_writeback_available()?;
         let _room = self.take_disk_room_for_rows(prepared.action_bytes().len() as u64)?;
         let _publication = self.lock_publication_for_collection(&prepared.collection);
-        let mut extra_actions = Vec::new();
-        let epoch_guard = self.append_result_cache_epoch_action_for_collection(
-            &prepared.collection,
-            &mut extra_actions,
-        )?;
-        if epoch_guard.is_some() {
-            self.result_cache_epoch_active
-                .store(true, Ordering::Release);
+        let (extra, epoch_guard) = self.prepare_preframed_epoch(&prepared.collection, true)?;
+        let mut references = CheckpointWalBatch::default();
+        if let Some(commit) = &self.commit {
+            references = commit
+                .append_preframed_action(prepared, &extra, track, true)
+                .map_err(StoreError::Io)?;
+            if matches!(self.effective_durability_mode(), DurabilityMode::Strict) {
+                self.flush_paged_state()?;
+            }
+        } else {
+            self.flush_paged_state()?;
         }
-        let mut references = super::checkpoint_wal::CheckpointWalBatch::default();
-        let result = match self.effective_durability_mode() {
-            DurabilityMode::Strict => {
-                if let Some(commit) = &self.commit {
-                    references = commit
-                        .append_preframed_action(prepared, &extra_actions, track, true)
-                        .map_err(StoreError::Io)?;
-                }
-                self.flush_paged_state()
-            }
-            DurabilityMode::WalDurableGrouped | DurabilityMode::Async => {
-                if let Some(commit) = &self.commit {
-                    references = commit
-                        .append_preframed_action(prepared, &extra_actions, track, true)
-                        .map_err(StoreError::Io)?;
-                    Ok(())
-                } else {
-                    self.flush_paged_state()
-                }
-            }
-        };
-        result?;
         if track {
             self.remember_precomputed_checkpoint_rows(
                 &prepared.collection,
@@ -6079,71 +5476,36 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn append_embedded_preframed_with_resident(
         &self,
-        prepared: &super::checkpoint_wal::PreparedBulkWalAction,
+        prepared: &PreparedBulkWalAction,
         resident_covers_actions: bool,
     ) -> Result<(), StoreError> {
         let Some(path) = self.config.embedded_wal_path.as_deref() else {
             return Ok(());
         };
         let _publication = self.vault_publication_lock.lock();
-        let mut extra_actions = Vec::new();
-        let epoch_guard = self.append_result_cache_epoch_action_for_collection(
-            &prepared.collection,
-            &mut extra_actions,
-        )?;
+        let (extra, epoch_guard) = self.prepare_preframed_epoch(&prepared.collection, false)?;
         let tx_payload =
-            Self::encode_embedded_preframed_wal_payload(prepared.action_bytes(), &extra_actions)?;
-        let mut payloads: Vec<Vec<u8>> = vec![tx_payload];
+            Self::encode_embedded_preframed_wal_payload(prepared.action_bytes(), &extra)?;
         let async_window_override = if self.effective_durability_mode() == DurabilityMode::Async {
             Some(None)
         } else {
             self.collection_async_window_ms(&prepared.collection)
                 .map(Some)
         };
-        let result = if let Some(window_override) = async_window_override {
-            let session = self
-                .embedded_commit_session
-                .get_or_init(|| crate::storage::EmbeddedRdbArtifact::group_commit_session(path));
-            let encoded_len =
-                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
-            match session.enqueue_async_payloads(payloads, encoded_len, window_override) {
-                Ok(None) => Ok(()),
-                Ok(Some(drained)) => self.flush_embedded_payloads_with_overflow(
-                    path,
-                    &drained,
-                    resident_covers_actions,
-                ),
-                Err(err) => Err(StoreError::Io(std::io::Error::other(err.to_string()))),
-            }
-        } else {
-            if let Some(session) = self.embedded_commit_session.get() {
-                let prior = session
-                    .drain_async_payloads()
-                    .map_err(|err| StoreError::Io(std::io::Error::other(err.to_string())))?;
-                if !prior.is_empty() {
-                    let mut combined = prior;
-                    combined.extend(payloads);
-                    payloads = combined;
-                }
-            }
-            self.flush_embedded_payloads_with_overflow(path, &payloads, resident_covers_actions)
-        };
-        if result.is_ok() {
-            if let Some(guard) = epoch_guard {
-                guard.commit();
-            }
-        }
-        result
+        self.submit_embedded_wal_payload(
+            path,
+            tx_payload,
+            async_window_override,
+            resident_covers_actions,
+            epoch_guard,
+        )
     }
-
     pub(crate) fn complete_preframed_grouped_action(
         &self,
         pending: &mut PendingResultCacheAppend,
-        prepared: Option<&super::checkpoint_wal::PreparedBulkWalAction>,
+        prepared: Option<&PreparedBulkWalAction>,
     ) -> Result<(), StoreError> {
         if matches!(pending.backend, PendingGroupedBackend::Paged(_)) {
             return self.complete_grouped_actions_with_resident(pending, &[], true);
@@ -6156,37 +5518,22 @@ impl UnifiedStore {
                 .unwrap_or_default();
             return self.complete_grouped_actions_with_resident(pending, &fallback_actions, true);
         }
-        let result = match &mut pending.backend {
-            PendingGroupedBackend::Embedded(slot) => {
-                let Some(embedded) = slot.take() else {
-                    return Ok(());
-                };
-                match embedded.wait() {
-                    Ok(_) => Ok(()),
-                    Err(crate::RedDBError::InvalidOperation(message))
-                        if message.contains("embedded wal region full") =>
-                    {
-                        if let Some(prepared) = prepared {
-                            self.append_embedded_preframed_with_resident(prepared, true)
-                        } else {
-                            Err(StoreError::Io(io::Error::other(message)))
-                        }
-                    }
-                    Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
-                }
-            }
-            PendingGroupedBackend::Paged(_) => unreachable!(),
+        let PendingGroupedBackend::Embedded(slot) = &mut pending.backend else {
+            unreachable!()
         };
-        if result.is_ok() {
-            if let Some(guard) = pending.epoch_guard.take() {
-                guard.commit();
+        let Some(embedded) = slot.take() else {
+            return Ok(());
+        };
+        let result = Self::wait_embedded_append(embedded, |message| {
+            if let Some(prepared) = prepared {
+                self.append_embedded_preframed_with_resident(prepared, true)
+            } else {
+                Err(StoreError::Io(io::Error::other(message)))
             }
-        } else {
-            pending.epoch_guard = None;
-        }
+        });
+        commit_epoch(result.is_ok(), pending.epoch_guard.take());
         result
     }
-
     pub(crate) fn begin_deferred_fsync_scope(&self) -> DeferredFsyncScope<'_> {
         let owned = DEFERRED_GROUPED_FSYNCS.with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -6199,18 +5546,9 @@ impl UnifiedStore {
         });
         DeferredFsyncScope { store: self, owned }
     }
-
     pub(crate) fn without_deferred_fsyncs<T>(f: impl FnOnce() -> T) -> T {
-        struct Restore(Option<Vec<DeferredGroupedFsync>>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                DEFERRED_GROUPED_FSYNCS.with(|cell| *cell.borrow_mut() = self.0.take());
-            }
-        }
-        let _restore = Restore(DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow_mut().take()));
-        f()
+        outside_tls_slot(&DEFERRED_GROUPED_FSYNCS, f)
     }
-
     pub(crate) fn complete_deferred_fsyncs(
         &self,
         pending: PendingDeferredFsyncs,
@@ -6222,41 +5560,26 @@ impl UnifiedStore {
                     pending,
                     actions,
                     resident_covers_actions,
-                } => match pending.wait() {
-                    Ok(_) => Ok(()),
-                    Err(crate::RedDBError::InvalidOperation(message))
-                        if message.contains("embedded wal region full") =>
-                    {
-                        self.append_embedded_store_wal_actions_with_resident(
-                            &actions,
-                            resident_covers_actions,
-                        )
-                    }
-                    Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
-                },
-                DeferredGroupedFsyncBackend::Paged {
-                    commit,
-                    lane_id,
-                    wal_generation,
-                    target_lsn,
-                    wal_bytes,
-                    async_override_ms,
-                } => {
-                    let lane = &commit.lanes[lane_id];
-                    let _epoch = lane.queue.epoch.read();
-                    if commit.wal_generation.load(Ordering::Acquire) != wal_generation {
-                        drop(_epoch);
+                } => Self::wait_embedded_append(pending, |_| {
+                    self.append_embedded_store_wal_actions_with_resident(
+                        &actions,
+                        resident_covers_actions,
+                    )
+                }),
+                DeferredGroupedFsyncBackend::Paged(t) => {
+                    let _epoch = t.commit.lanes[t.lane_id].queue.epoch.read();
+                    if t.commit.wal_generation.load(Ordering::Acquire) != t.wal_generation {
                         Ok(())
                     } else {
-                        let wait_res = commit.wait_until_durable_on_lane(
-                            lane_id,
-                            target_lsn,
-                            wal_bytes,
-                            false,
-                            async_override_ms,
-                        );
-                        drop(_epoch);
-                        wait_res.map_err(StoreError::Io)
+                        t.commit
+                            .wait_until_durable_on_lane(
+                                t.lane_id,
+                                t.target_lsn,
+                                t.wal_bytes,
+                                false,
+                                t.async_override_ms,
+                            )
+                            .map_err(StoreError::Io)
                     }
                 }
             };
@@ -6278,7 +5601,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn complete_grouped_actions(
         &self,
         pending: &mut PendingResultCacheAppend,
@@ -6286,7 +5608,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.complete_grouped_actions_with_resident(pending, actions, false)
     }
-
     pub(crate) fn complete_grouped_actions_with_resident(
         &self,
         pending: &mut PendingResultCacheAppend,
@@ -6310,28 +5631,11 @@ impl UnifiedStore {
                     }
                 }
                 PendingGroupedBackend::Paged(slot) => {
-                    let Some(paged) = slot.take() else {
+                    let Some(p) = slot.take() else {
                         return true;
                     };
-                    let PendingPagedAppend {
-                        commit,
-                        _epoch,
-                        lane_id,
-                        wal_generation,
-                        target_lsn,
-                        wal_bytes,
-                        async_override_ms,
-                        sync_coalesce_target: _,
-                    } = paged;
-                    drop(_epoch);
-                    DeferredGroupedFsyncBackend::Paged {
-                        commit,
-                        lane_id,
-                        wal_generation,
-                        target_lsn,
-                        wal_bytes,
-                        async_override_ms,
-                    }
+                    drop(p._epoch);
+                    DeferredGroupedFsyncBackend::Paged(p.ticket)
                 }
             };
             vec.push(DeferredGroupedFsync {
@@ -6343,59 +5647,40 @@ impl UnifiedStore {
         if deferred {
             return Ok(());
         }
-
         let result = match &mut pending.backend {
             PendingGroupedBackend::Embedded(slot) => {
                 let Some(embedded) = slot.take() else {
                     return Ok(());
                 };
-                match embedded.wait() {
-                    Ok(_) => Ok(()),
-                    Err(crate::RedDBError::InvalidOperation(message))
-                        if message.contains("embedded wal region full") =>
-                    {
-                        self.append_embedded_store_wal_actions_with_resident(
-                            actions,
-                            resident_covers_actions,
-                        )
-                    }
-                    Err(error) => Err(StoreError::Io(io::Error::other(error.to_string()))),
-                }
+                Self::wait_embedded_append(embedded, |_| {
+                    self.append_embedded_store_wal_actions_with_resident(
+                        actions,
+                        resident_covers_actions,
+                    )
+                })
             }
             PendingGroupedBackend::Paged(slot) => {
-                let Some(paged) = slot.take() else {
+                let Some(p) = slot.take() else {
                     return Ok(());
                 };
-                let PendingPagedAppend {
-                    commit,
-                    _epoch,
-                    lane_id,
-                    wal_generation: _,
-                    target_lsn,
-                    wal_bytes,
-                    async_override_ms,
-                    sync_coalesce_target,
-                } = paged;
-                let wait_res = commit.wait_until_durable_on_lane_with_sync_target(
-                    lane_id,
-                    target_lsn,
-                    wal_bytes,
+                let t = p.ticket;
+                let wait_res = t.commit.wait_until_durable_on_lane_with_sync_target(
+                    t.lane_id,
+                    t.target_lsn,
+                    t.wal_bytes,
                     false,
-                    async_override_ms,
-                    usize::from(sync_coalesce_target),
+                    t.async_override_ms,
+                    usize::from(p.sync_coalesce_target),
                 );
-                drop(_epoch);
+                drop(p._epoch);
                 wait_res.map_err(StoreError::Io)
             }
         };
         if result.is_ok() {
-            if let Some(guard) = pending.epoch_guard.take() {
-                guard.commit();
-            }
+            commit_epoch(true, pending.epoch_guard.take());
         }
         result
     }
-
     pub(crate) fn apply_replayed_action(
         &self,
         action: &StoreWalAction,
@@ -6409,19 +5694,16 @@ impl UnifiedStore {
             action,
         )
     }
-
     pub fn replay_checkpoint_flushes(&self) -> u64 {
         self.commit.as_ref().map_or(0, |commit| {
             commit.replay_checkpoint_flushes.load(Ordering::Relaxed)
         })
     }
-
     pub fn replay_peak_segment_bytes(&self) -> u64 {
         self.commit.as_ref().map_or(0, |commit| {
             commit.replay_peak_segment_bytes.load(Ordering::Relaxed)
         })
     }
-
     pub fn refresh_collection(
         &self,
         name: &str,
@@ -6434,7 +5716,6 @@ impl UnifiedStore {
             SegmentManager::with_config(name, self.config.manager_config.clone())
                 .with_locks_of(previous.as_deref()),
         );
-
         let mut prepared = entities;
         for entity in &mut prepared {
             entity.canonicalize_system_collection_names();
@@ -6452,28 +5733,22 @@ impl UnifiedStore {
             }
             entity.ensure_table_logical_id();
         }
-
         let serialized: Vec<Vec<u8>> = prepared
             .iter()
             .map(|e| Self::serialize_entity_record(e, None, fv))
             .collect();
-
         new_manager.bulk_insert(prepared.clone()).map_err(|e| {
             StoreError::Io(std::io::Error::other(format!(
                 "refresh_collection: bulk_insert into new manager failed: {e}"
             )))
         })?;
-
         self.swap_collection_state(name, new_manager, &prepared, &serialized, true)?;
-
         self.finish_paged_write([StoreWalAction::RefreshCollection {
             collection: name.to_string(),
             records: serialized.clone(),
         }])?;
-
         Ok(serialized)
     }
-
     fn swap_collection_state(
         &self,
         name: &str,
@@ -6484,7 +5759,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.resident
             .swap_collection_state(name, new_manager, prepared);
-
         let immutable = self.immutable_paged_base()?;
         if let Some(pager) = self.pager.as_ref().filter(|_| update_btrees && !immutable) {
             let new_btree = Arc::new(BTree::new(Arc::clone(pager)));
@@ -6506,7 +5780,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn apply_replayed_refresh_collection(
         &self,
         collection: &str,
@@ -6523,7 +5796,6 @@ impl UnifiedStore {
         self.swap_collection_state(collection, new_manager, &prepared, records, update_btrees)?;
         Ok(())
     }
-
     pub fn refresh_collection_from_records(
         &self,
         name: &str,
@@ -6537,13 +5809,11 @@ impl UnifiedStore {
         }])?;
         Ok(())
     }
-
     pub(crate) fn create_collection_in_memory(&self, name: &str) -> Result<(), StoreError> {
         let name = Self::canonical_collection(name);
         self.resident
             .create_collection_in_memory(name, &self.config.manager_config)
     }
-
     pub(super) fn drop_collection_in_memory(&self, name: &str) -> Result<(), StoreError> {
         let name = Self::canonical_collection(name);
         self.resident.drop_collection_in_memory(name, || {
@@ -6552,7 +5822,34 @@ impl UnifiedStore {
             }
         })
     }
-
+    fn with_mutable_btree(
+        &self,
+        collection: &str,
+        create: bool,
+        f: impl FnOnce(&BTree) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let Some(pager) = &self.pager else {
+            return Ok(());
+        };
+        if create {
+            let mut indices = self.btree_indices.write();
+            let btree = indices
+                .entry(collection.to_string())
+                .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
+            let root_before = btree.root_page_id();
+            f(btree)?;
+            if root_before != btree.root_page_id() {
+                self.mark_paged_registry_dirty();
+            }
+        } else if let Some(btree) = self.btree_indices.read().get(collection) {
+            let root_before = btree.root_page_id();
+            f(btree)?;
+            if root_before != btree.root_page_id() {
+                self.mark_paged_registry_dirty();
+            }
+        }
+        Ok(())
+    }
     fn apply_replayed_upsert(
         &self,
         collection: &str,
@@ -6566,35 +5863,22 @@ impl UnifiedStore {
             self.format_version(),
             &self.config.manager_config,
         )?;
-
-        let immutable = self.immutable_paged_base()?;
-        if let Some(pager) = self.pager.as_ref().filter(|_| update_btrees && !immutable) {
-            let mut btree_indices = self.btree_indices.write();
-            let btree = btree_indices
-                .entry(collection.to_string())
-                .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
-            let root_before = btree.root_page_id();
-            let key = id.raw().to_be_bytes();
-            match btree.insert(&key, record) {
-                Ok(_) => {}
-                Err(BTreeError::DuplicateKey) => {
-                    let _ = btree.delete(&key);
-                    let _ = btree.insert(&key, record);
+        if update_btrees && !self.immutable_paged_base()? {
+            self.with_mutable_btree(collection, true, |btree| {
+                let key = id.raw().to_be_bytes();
+                match btree.insert(&key, record) {
+                    Ok(_) => Ok(()),
+                    Err(BTreeError::DuplicateKey) => {
+                        let _ = btree.delete(&key);
+                        let _ = btree.insert(&key, record);
+                        Ok(())
+                    }
+                    Err(err) => Err(store_io(format!("replay upsert btree error: {err}"))),
                 }
-                Err(err) => {
-                    return Err(StoreError::Io(io::Error::other(format!(
-                        "replay upsert btree error: {err}"
-                    ))));
-                }
-            }
-            if root_before != btree.root_page_id() {
-                self.mark_paged_registry_dirty();
-            }
+            })?;
         }
-
         Ok(())
     }
-
     fn apply_replayed_delete(
         &self,
         collection: &str,
@@ -6604,20 +5888,14 @@ impl UnifiedStore {
         let collection = Self::canonical_collection(collection);
         let immutable = self.immutable_paged_base()?;
         self.resident.apply_replayed_delete(collection, id, || {
-            if self.pager.is_some() && update_btrees && !immutable {
-                let btree_indices = self.btree_indices.read();
-                if let Some(btree) = btree_indices.get(collection) {
-                    let root_before = btree.root_page_id();
-                    let key = id.raw().to_be_bytes();
-                    let _ = btree.delete(&key);
-                    if root_before != btree.root_page_id() {
-                        self.mark_paged_registry_dirty();
-                    }
-                }
+            if update_btrees && !immutable {
+                let _ = self.with_mutable_btree(collection, false, |btree| {
+                    let _ = btree.delete(&id.raw().to_be_bytes());
+                    Ok(())
+                });
             }
         })
     }
-
     fn apply_replayed_bulk_stamp_xmax(
         &self,
         collection: &str,
@@ -6633,40 +5911,29 @@ impl UnifiedStore {
             branch_epoch,
             entity_ids,
         )?;
-        let immutable = self.immutable_paged_base()?;
-        if !stamped_ids.is_empty() && update_btrees && !immutable {
-            if let (Some(pager), Some(manager)) = (&self.pager, self.get_collection(collection)) {
+        if !stamped_ids.is_empty() && update_btrees && !self.immutable_paged_base()? {
+            if let (true, Some(manager)) = (self.pager.is_some(), self.get_collection(collection)) {
                 let fv = self.format_version();
                 let mut serialized = Vec::with_capacity(stamped_ids.len());
                 for &id in &stamped_ids {
-                    if let Some(record) = manager.get_with(id, |entity| {
-                        let metadata = manager.get_metadata(id);
-                        Self::serialize_entity_record(entity, metadata.as_ref(), fv)
+                    if let Some(rec) = manager.get_with(id, |e| {
+                        Self::serialize_entity_record(e, manager.get_metadata(id).as_ref(), fv)
                     }) {
-                        serialized.push((id.raw().to_be_bytes().to_vec(), record));
+                        serialized.push((id.raw().to_be_bytes().to_vec(), rec));
                     }
                 }
                 serialized.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 if !serialized.is_empty() {
-                    let mut btree_indices = self.btree_indices.write();
-                    let btree = btree_indices
-                        .entry(collection.to_string())
-                        .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
-                    let root_before = btree.root_page_id();
-                    btree.upsert_batch_sorted(&serialized).map_err(|err| {
-                        StoreError::Io(io::Error::other(format!(
-                            "replay bulk xmax btree error: {err}"
-                        )))
+                    self.with_mutable_btree(collection, true, |btree| {
+                        btree
+                            .upsert_batch_sorted(&serialized)
+                            .map_err(|e| store_io(format!("replay bulk xmax btree error: {e}")))
                     })?;
-                    if root_before != btree.root_page_id() {
-                        self.mark_paged_registry_dirty();
-                    }
                 }
             }
         }
         Ok(())
     }
-
     fn apply_replayed_bulk_delete(
         &self,
         collection: &str,
@@ -6678,18 +5945,13 @@ impl UnifiedStore {
         let deleted_ids = self
             .resident
             .apply_replayed_bulk_delete(collection, entity_ids)?;
-        if !deleted_ids.is_empty() && self.pager.is_some() && update_btrees && !immutable {
-            let btree_indices = self.btree_indices.read();
-            if let Some(btree) = btree_indices.get(collection) {
-                let root_before = btree.root_page_id();
+        if !deleted_ids.is_empty() && update_btrees && !immutable {
+            self.with_mutable_btree(collection, false, |btree| {
                 for id in &deleted_ids {
-                    let key = id.raw().to_be_bytes();
-                    let _ = btree.delete(&key);
+                    let _ = btree.delete(&id.raw().to_be_bytes());
                 }
-                if root_before != btree.root_page_id() {
-                    self.mark_paged_registry_dirty();
-                }
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -6702,456 +5964,517 @@ mod storage_apocalypse;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{DurabilityMode, GroupCommitOptions};
+    use crate::api::DurabilityMode::{self, Async, Strict, WalDurableGrouped as Grouped};
+    use crate::api::GroupCommitOptions;
+    use crate::storage::engine::{Page, PageType, Pager};
+    use std::fs;
     use std::sync::{Barrier, Mutex as StdMutex, OnceLock};
+    use std::thread;
     use std::time::SystemTime;
-
-    #[test]
-    fn strict_to_grouped_starts_a_timer_for_each_wal_lane() {
-        let directory = tempfile::tempdir().expect("temporary WAL directory");
-        let mut coordinator = StoreCommitCoordinator::open_with_options(
-            directory.path().join("data.wal"),
-            DurabilityMode::Strict,
-            GroupCommitOptions::default(),
-            2,
-            None,
-        )
-        .expect("open strict WAL");
-        coordinator.window = Duration::from_millis(1);
-        coordinator
-            .set_live_durability(DurabilityMode::WalDurableGrouped, None)
-            .expect("switch to grouped");
-        for (id, lane) in coordinator.lanes.iter().enumerate() {
-            assert!(lane.background_flusher_started.load(Ordering::Acquire));
-            let _epoch = lane.queue.epoch.read();
-            let record = WalRecord::Commit {
-                tx_id: id as u64 + 1,
-            }
-            .encode();
-            let end = lane.queue.enqueue_bytes(&record, 0);
-            coordinator
-                .wait_until_durable_on_lane(id, end, 0, false, None)
-                .expect("ordinary grouped commit");
-            assert!(lane.state.0.lock().durable_lsn >= end);
-        }
-        coordinator
-            .set_live_durability(DurabilityMode::Strict, None)
-            .expect("switch back to strict");
+    pub(super) fn tmp_path(name: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        (dir, path)
     }
-
-    #[test]
-    fn strict_flush_covers_only_appends_within_the_durable_end() {
-        let directory = tempfile::tempdir().expect("temporary WAL directory");
-        let path = directory.path().join("strict.wal");
-        let coordinator = StoreCommitCoordinator::open(
-            &path,
-            DurabilityMode::Strict,
-            GroupCommitOptions::default(),
-        )
-        .expect("open strict WAL");
-        let _epoch = coordinator.primary().queue.epoch.read();
-        let append = |tx_id| {
-            let record = WalRecord::Commit { tx_id }.encode();
-            coordinator.primary().queue.enqueue_bytes(&record, 0)
-        };
-        let wait = |end| coordinator.wait_until_durable_on_lane(0, end, 0, false, None);
-        let first = append(1);
-        let second = append(2);
-        wait(first).expect("first sync");
-        let align = coordinator.primary().wal.lock().sector_align_bytes();
-        let expected_second_end = if align > 0 {
-            second
-                .checked_add(reddb_file::wal_padding_total_for_alignment(second, align) as u64)
-                .expect("sector-aligned durable end")
-        } else {
-            second
-        };
-        assert_eq!(
-            coordinator.primary().state.0.lock().durable_lsn,
-            expected_second_end
-        );
-        wait(second).expect("already synced");
-        assert_eq!(coordinator.fsync_count(), 1);
-
-        drop(_epoch);
-        coordinator
-            .append_single_record(WalRecord::Commit { tx_id: 3 })
-            .expect("next record needs a new sync");
-        let third = coordinator.primary().wal.lock().current_lsn();
-        assert_eq!(coordinator.fsync_count(), 2);
-        coordinator.force_sync().expect("explicit barrier");
-        assert_eq!(coordinator.fsync_count(), 3);
-        let records = WalReader::open(&path)
-            .expect("read strict WAL")
+    pub(super) fn eid(id: u64) -> EntityId {
+        EntityId::new(id)
+    }
+    fn open_store(path: &Path) -> UnifiedStore {
+        UnifiedStore::open(path).unwrap()
+    }
+    pub(super) fn open_cfg(path: &Path, cfg: UnifiedStoreConfig) -> UnifiedStore {
+        UnifiedStore::open_with_config(path, cfg).unwrap()
+    }
+    pub(super) fn col_count(s: &UnifiedStore, col: &str) -> usize {
+        s.get_collection(col).unwrap().count()
+    }
+    pub(super) fn create_col(name: &str) -> StoreWalAction {
+        StoreWalAction::CreateCollection { name: name.into() }
+    }
+    pub(super) fn trow(col: &str, id: u64, cols: Vec<Value>) -> UnifiedEntity {
+        UnifiedEntity::table_row(eid(id), col, id, cols)
+    }
+    fn upsert_act(col: &str, e: &UnifiedEntity, fv: u32) -> StoreWalAction {
+        StoreWalAction::upsert_entity(col, e, None, fv)
+    }
+    fn open_coord(path: impl Into<PathBuf>, mode: DurabilityMode) -> StoreCommitCoordinator {
+        StoreCommitCoordinator::open(path, mode, GroupCommitOptions::default()).unwrap()
+    }
+    fn coordinator_in(dir: &Path, mode: DurabilityMode) -> Arc<StoreCommitCoordinator> {
+        Arc::new(open_coord(dir.join("data.wal"), mode))
+    }
+    fn read_wal(path: &Path) -> Vec<WalRecord> {
+        WalReader::open(path)
+            .unwrap()
             .iter()
-            .map(|item| item.map(|(_, record)| record))
-            .collect::<io::Result<Vec<_>>>()
-            .expect("decode commits");
-        assert_eq!(
-            records,
-            (1..=3)
-                .map(|tx_id| WalRecord::Commit { tx_id })
-                .collect::<Vec<_>>()
-        );
-
-        let _epoch = coordinator.primary().queue.epoch.read();
-        let fourth = append(4);
-        coordinator.primary().wal.lock().test_fail_flush_after(1);
-        assert!(wait(fourth).is_err());
-        assert!(wait(third).is_err());
-        assert_eq!(coordinator.primary().state.0.lock().durable_lsn, third);
-        assert_eq!(coordinator.fsync_count(), 3);
+            .map(|e| e.unwrap().1)
+            .collect()
     }
-
-    #[test]
-    fn failed_checkpoint_truncate_blocks_async_acknowledgements() {
-        let directory = tempfile::tempdir().expect("temporary WAL directory");
-        let path = directory.path().join("data.wal");
-        std::fs::write(&path, reddb_file::encode_wal_file_header()).expect("legacy WAL");
-        let coordinator = StoreCommitCoordinator::open(
-            &path,
-            DurabilityMode::Async,
-            GroupCommitOptions::default(),
-        )
-        .expect("async coordinator");
-        coordinator.primary().wal.lock().test_fail_flush_after(1);
-        assert_eq!(
-            coordinator.truncate().expect_err("torn header").kind(),
-            io::ErrorKind::StorageFull
-        );
-        let error = coordinator
-            .append_single_record(WalRecord::Commit { tx_id: 1 })
-            .expect_err("a failed WAL cannot accept another async commit");
-        assert!(error.to_string().contains("reopen required"));
-        assert!(!coordinator.primary().queue.has_pending());
-    }
-
-    fn coordinator_in(directory: &Path, mode: DurabilityMode) -> Arc<StoreCommitCoordinator> {
-        let path = directory.join("data.wal");
-        let coordinator = StoreCommitCoordinator::open(path, mode, GroupCommitOptions::default());
-        Arc::new(coordinator.expect("coordinator"))
-    }
-
-    fn commits_in(directory: &Path) -> Vec<u64> {
-        let records = WalReader::open(directory.join("data.wal")).expect("log");
-        let records = records.iter().map_while(Result::ok);
-        records
-            .filter_map(|(_, record)| match record {
+    fn commits_in(dir: &Path) -> Vec<u64> {
+        WalReader::open(dir.join("data.wal"))
+            .unwrap()
+            .iter()
+            .map_while(Result::ok)
+            .filter_map(|(_, r)| match r {
                 WalRecord::Commit { tx_id } => Some(tx_id),
                 _ => None,
             })
             .collect()
     }
-
-    #[test]
-    fn a_checkpoint_behind_a_failed_flush_confirms_no_lost_record() {
-        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            for keeps_a_record in [false, true] {
-                let directory = tempfile::tempdir().expect("temporary WAL directory");
-                let coordinator = coordinator_in(directory.path(), mode);
-                coordinator
-                    .append_single_record(WalRecord::Commit { tx_id: 1 })
-                    .expect("first record");
-                if keeps_a_record {
-                    coordinator
-                        .append_single_record(WalRecord::ProbabilisticDelta {
-                            kind: 1,
-                            operation: 1,
-                            name: "visitors".into(),
-                            operands: vec![vec![1]],
-                        })
-                        .expect("kept record");
-                }
-                let generation = coordinator.wal_generation.load(Ordering::Acquire);
-                let boundary = coordinator.checkpoint_boundary();
-                let lane = coordinator.primary();
-                let lease = lane.queue.epoch.read();
-                let record = WalRecord::Commit { tx_id: 2 }.encode();
-                let lost = lane.queue.enqueue_bytes(&record, 2);
-                let checkpoint = {
-                    let coordinator = Arc::clone(&coordinator);
-                    std::thread::spawn(move || coordinator.truncate_through(boundary, false))
-                };
-                let end = Instant::now() + Duration::from_secs(30);
-                while lane.queue.epoch.try_read().is_some() {
-                    assert!(Instant::now() < end, "the checkpoint does not come");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                lane.wal.lock().test_fail_flush_after(1);
-                coordinator
-                    .wait_until_durable_on_lane(0, lost, record.len() as u64, false, None)
-                    .expect_err("no write");
-                drop(lease);
-                let checkpoint = checkpoint.join().expect("checkpoint");
-                checkpoint.expect_err("a checkpoint over a lost record");
-                assert_eq!(
-                    coordinator.wal_generation.load(Ordering::Acquire),
-                    generation
-                );
-                coordinator
-                    .flush_lane_queue_inline(lane, lost, generation)
-                    .expect_err("a lost record");
-                coordinator
-                    .append_single_record(WalRecord::Commit { tx_id: 3 })
-                    .expect_err("a write behind a lost record");
-                coordinator.force_sync().expect_err("sync");
-                coordinator.sync_pending().expect_err("sync");
-                coordinator.truncate().expect_err("another checkpoint");
-                drop(coordinator);
-                assert_eq!(commits_in(directory.path()), [1]);
-                let reopened = coordinator_in(directory.path(), mode);
-                reopened
-                    .append_single_record(WalRecord::Commit { tx_id: 4 })
-                    .expect("a write after the start");
-            }
+    fn delta_rec(operands: Vec<Vec<u8>>) -> WalRecord {
+        WalRecord::ProbabilisticDelta {
+            kind: 1,
+            operation: 1,
+            name: "visitors".into(),
+            operands,
         }
     }
-
-    #[test]
-    fn a_waiter_hears_of_a_failed_write_when_the_lane_forgot_it() {
-        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            let directory = tempfile::tempdir().expect("temporary WAL directory");
-            let coordinator = coordinator_in(directory.path(), mode);
-            coordinator.primary().wal.lock().test_fail_flush_after(1);
-            coordinator
-                .append_single_record(WalRecord::Commit { tx_id: 1 })
-                .expect_err("no write");
-            let forget = || coordinator.primary().state.0.lock().last_error = None;
-            let target = coordinator.primary().queue.pending.lock().next_lsn;
-            assert!(coordinator.primary().state.0.lock().durable_lsn < target);
-            forget();
-            let (send, receive) = std::sync::mpsc::channel();
-            let waiter = Arc::clone(&coordinator);
-            std::thread::spawn(move || {
-                let _ = send.send(waiter.wait_until_durable_on_lane(0, target, 1, false, None));
-            });
-            let answer = receive.recv_timeout(Duration::from_secs(30));
-            answer.expect("a circle").expect_err("a lost record");
-            forget();
-            coordinator.force_sync().expect_err("sync");
-            forget();
-            let generation = coordinator.wal_generation.load(Ordering::Acquire);
-            coordinator.truncate().expect_err("checkpoint");
+    fn po(record: PageOwnershipRecord) -> WalRecord {
+        WalRecord::PageOwnership { record }
+    }
+    fn po_begin(epoch: u64) -> PageOwnershipRecord {
+        PageOwnershipRecord::Begin { epoch }
+    }
+    fn po_finish(epoch: u64) -> PageOwnershipRecord {
+        PageOwnershipRecord::Finish { epoch }
+    }
+    fn po_reserve(epoch: u64, page_id: u32) -> PageOwnershipRecord {
+        PageOwnershipRecord::Reserve { epoch, page_id }
+    }
+    fn po_retire(epoch: u64, page_id: u32) -> PageOwnershipRecord {
+        PageOwnershipRecord::Retire { epoch, page_id }
+    }
+    fn alloc_leaf(pager: &Pager) -> u32 {
+        pager.allocate_page(PageType::BTreeLeaf).unwrap().page_id()
+    }
+    fn init_rows_store(path: &Path) {
+        let s = open_store(path);
+        s.create_collection("rows").unwrap();
+        s.persist().unwrap();
+    }
+    fn run_self_test(
+        test_name: &str,
+        path_env: (&str, &Path),
+        envs: &[(&str, &str)],
+    ) -> std::process::Output {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", test_name, "--nocapture"])
+            .env(path_env.0, path_env.1);
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.output().unwrap()
+    }
+    fn run_this_test(path_env: (&str, &Path), envs: &[(&str, &str)]) -> std::process::Output {
+        run_self_test(thread::current().name().unwrap(), path_env, envs)
+    }
+    fn recover_embedded(path: &Path) -> UnifiedStore {
+        let open = EmbeddedRdbArtifact::open(path).unwrap();
+        let snap = EmbeddedRdbArtifact::read_snapshot(&open).unwrap().unwrap();
+        let s = UnifiedStore::load_from_bytes_with_config(&snap, UnifiedStoreConfig::default())
+            .unwrap();
+        for payload in EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap() {
+            s.apply_encoded_store_wal_action(&payload).unwrap();
+        }
+        s
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    fn strict_small_cache() -> UnifiedStoreConfig {
+        UnifiedStoreConfig::default()
+            .with_durability_mode(Strict)
+            .with_page_cache_slots(4)
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    fn open_strict(path: &Path) -> UnifiedStore {
+        open_cfg(path, strict_small_cache())
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    fn seed_strict_200_round1(path: &Path) {
+        seed_rows(path, strict_small_cache(), 200);
+        let s = open_strict(path);
+        replay_upsert_rows(&s, 200, 1);
+        s.persist().unwrap();
+    }
+    fn seed_rows(path: &Path, config: UnifiedStoreConfig, count: u64) {
+        let s = open_cfg(path, config);
+        s.create_collection("rows").unwrap();
+        for id in 1..=count {
+            s.insert(
+                "rows",
+                trow("rows", id, vec![Value::text(format!("initial-{id}"))]),
+            )
+            .unwrap();
+        }
+        s.persist().unwrap();
+    }
+    fn assert_rows(s: &UnifiedStore, count: u64, expected: impl Fn(u64) -> String) {
+        for id in 1..=count {
             assert_eq!(
-                coordinator.wal_generation.load(Ordering::Acquire),
-                generation
+                s.get("rows", eid(id))
+                    .unwrap()
+                    .data
+                    .as_row()
+                    .unwrap()
+                    .columns,
+                vec![Value::text(expected(id))]
             );
         }
     }
-
+    #[cfg(any(target_os = "linux", windows))]
+    fn replay_upsert_rows(s: &UnifiedStore, count: u64, round: u64) {
+        for id in 1..=count {
+            let e = trow(
+                "rows",
+                id,
+                vec![Value::text(replay_crash_payload(id, round))],
+            );
+            let rec = UnifiedStore::serialize_entity_record(&e, None, STORE_VERSION_V11);
+            s.apply_replayed_upsert("rows", &rec, false).unwrap();
+        }
+    }
+    fn replay_row_actions(count: u64, round: u64) -> Vec<StoreWalAction> {
+        (1..=count)
+            .map(|id| {
+                upsert_act(
+                    "rows",
+                    &trow(
+                        "rows",
+                        id,
+                        vec![Value::text(replay_crash_payload(id, round))],
+                    ),
+                    STORE_VERSION_V11,
+                )
+            })
+            .collect()
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    fn probe_page_reuse(pager: &Pager, count: usize) -> (u32, u32) {
+        let before = pager.page_count().unwrap();
+        let mut ids = HashSet::new();
+        let mut reused = 0;
+        for _ in 0..count {
+            let page = pager.allocate_page(PageType::BTreeLeaf).unwrap();
+            let id = page.page_id();
+            assert!(ids.insert(id));
+            reused += u32::from(id < before);
+            pager.write_page(id, page).unwrap();
+        }
+        pager.sync().unwrap();
+        (before, reused)
+    }
+    pub(super) fn spawn_wal_writers(
+        coord: &Arc<StoreCommitCoordinator>,
+        writers: usize,
+        rounds: usize,
+        prefix: &str,
+    ) {
+        let barrier = Arc::new(Barrier::new(writers));
+        let prefix = prefix.to_owned();
+        let handles: Vec<_> = (0..writers)
+            .map(|w| {
+                let (c, b, p) = (Arc::clone(coord), Arc::clone(&barrier), prefix.clone());
+                thread::spawn(move || {
+                    b.wait();
+                    for r in 0..rounds {
+                        c.append_actions(&[create_col(&format!("{p}_{w}_{r}"))])
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+    fn named_row(table: &str, id: u64, cols: Vec<Value>, names: &[&str]) -> UnifiedEntity {
+        let mut e = UnifiedEntity::table_row(eid(id), table, id, vec![]);
+        e.data = EntityData::Row(RowData::with_names(
+            cols,
+            names.iter().map(|s| (*s).into()).collect(),
+        ));
+        e
+    }
+    #[test]
+    fn strict_to_grouped_starts_a_timer_for_each_wal_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = StoreCommitCoordinator::open_with_options(
+            dir.path().join("data.wal"),
+            Strict,
+            GroupCommitOptions::default(),
+            2,
+            None,
+        )
+        .unwrap();
+        c.window = Duration::from_millis(1);
+        c.set_live_durability(Grouped, None).unwrap();
+        for (id, lane) in c.lanes.iter().enumerate() {
+            assert!(lane.background_flusher_started.load(Ordering::Acquire));
+            let _epoch = lane.queue.epoch.read();
+            let rec = WalRecord::Commit {
+                tx_id: id as u64 + 1,
+            }
+            .encode();
+            let end = lane.queue.enqueue_bytes(&rec, 0);
+            c.wait_until_durable_on_lane(id, end, 0, false, None)
+                .unwrap();
+            assert!(lane.state.0.lock().durable_lsn >= end);
+        }
+        c.set_live_durability(Strict, None).unwrap();
+    }
+    #[test]
+    fn strict_flush_covers_only_appends_within_the_durable_end() {
+        let (_dir, path) = tmp_path("strict.wal");
+        let c = open_coord(&path, Strict);
+        let _epoch = c.primary().queue.epoch.read();
+        let append = |tx_id| {
+            c.primary()
+                .queue
+                .enqueue_bytes(&WalRecord::Commit { tx_id }.encode(), 0)
+        };
+        let wait = |end| c.wait_until_durable_on_lane(0, end, 0, false, None);
+        let (first, second) = (append(1), append(2));
+        wait(first).unwrap();
+        let align = c.primary().wal.lock().sector_align_bytes();
+        let expected_second_end = if align > 0 {
+            second
+                .checked_add(reddb_file::wal_padding_total_for_alignment(second, align) as u64)
+                .unwrap()
+        } else {
+            second
+        };
+        assert_eq!(c.primary().state.0.lock().durable_lsn, expected_second_end);
+        wait(second).unwrap();
+        assert_eq!(c.fsync_count(), 1);
+        drop(_epoch);
+        c.append_single_record(WalRecord::Commit { tx_id: 3 })
+            .unwrap();
+        let third = c.primary().wal.lock().current_lsn();
+        assert_eq!(c.fsync_count(), 2);
+        c.force_sync().unwrap();
+        assert_eq!(c.fsync_count(), 3);
+        assert_eq!(
+            read_wal(&path),
+            (1..=3)
+                .map(|tx_id| WalRecord::Commit { tx_id })
+                .collect::<Vec<_>>()
+        );
+        let _epoch = c.primary().queue.epoch.read();
+        let fourth = append(4);
+        c.primary().wal.lock().test_fail_flush_after(1);
+        assert!(wait(fourth).is_err());
+        assert!(wait(third).is_err());
+        assert_eq!(c.primary().state.0.lock().durable_lsn, third);
+        assert_eq!(c.fsync_count(), 3);
+    }
+    #[test]
+    fn failed_checkpoint_truncate_blocks_async_acknowledgements() {
+        let (_dir, path) = tmp_path("data.wal");
+        fs::write(&path, rf::encode_wal_file_header()).unwrap();
+        let c = open_coord(&path, Async);
+        c.primary().wal.lock().test_fail_flush_after(1);
+        assert_eq!(c.truncate().unwrap_err().kind(), io::ErrorKind::StorageFull);
+        let err = c
+            .append_single_record(WalRecord::Commit { tx_id: 1 })
+            .unwrap_err();
+        assert!(err.to_string().contains("reopen required"));
+        assert!(!c.primary().queue.has_pending());
+    }
+    #[test]
+    fn a_checkpoint_behind_a_failed_flush_confirms_no_lost_record() {
+        for mode in [Strict, Grouped] {
+            for keeps in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let c = coordinator_in(dir.path(), mode);
+                c.append_single_record(WalRecord::Commit { tx_id: 1 })
+                    .unwrap();
+                if keeps {
+                    c.append_single_record(delta_rec(vec![vec![1]])).unwrap();
+                }
+                let wal_gen = c.wal_generation.load(Ordering::Acquire);
+                let boundary = c.checkpoint_boundary();
+                let lane = c.primary();
+                let lease = lane.queue.epoch.read();
+                let rec = WalRecord::Commit { tx_id: 2 }.encode();
+                let lost = lane.queue.enqueue_bytes(&rec, 2);
+                let ckpt = {
+                    let c = Arc::clone(&c);
+                    thread::spawn(move || c.truncate_through(boundary, false))
+                };
+                let end = Instant::now() + Duration::from_secs(30);
+                while lane.queue.epoch.try_read().is_some() {
+                    assert!(Instant::now() < end);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                lane.wal.lock().test_fail_flush_after(1);
+                c.wait_until_durable_on_lane(0, lost, rec.len() as u64, false, None)
+                    .unwrap_err();
+                drop(lease);
+                ckpt.join().unwrap().unwrap_err();
+                assert_eq!(c.wal_generation.load(Ordering::Acquire), wal_gen);
+                c.flush_lane_queue_inline(lane, lost, wal_gen).unwrap_err();
+                c.append_single_record(WalRecord::Commit { tx_id: 3 })
+                    .unwrap_err();
+                c.force_sync().unwrap_err();
+                c.sync_pending().unwrap_err();
+                c.truncate().unwrap_err();
+                drop(c);
+                assert_eq!(commits_in(dir.path()), [1]);
+                coordinator_in(dir.path(), mode)
+                    .append_single_record(WalRecord::Commit { tx_id: 4 })
+                    .unwrap();
+            }
+        }
+    }
+    #[test]
+    fn a_waiter_hears_of_a_failed_write_when_the_lane_forgot_it() {
+        for mode in [Strict, Grouped] {
+            let dir = tempfile::tempdir().unwrap();
+            let c = coordinator_in(dir.path(), mode);
+            c.primary().wal.lock().test_fail_flush_after(1);
+            c.append_single_record(WalRecord::Commit { tx_id: 1 })
+                .unwrap_err();
+            let forget = || c.primary().state.0.lock().last_error = None;
+            let target = c.primary().queue.pending.lock().next_lsn;
+            assert!(c.primary().state.0.lock().durable_lsn < target);
+            forget();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let w = Arc::clone(&c);
+            thread::spawn(move || {
+                let _ = tx.send(w.wait_until_durable_on_lane(0, target, 1, false, None));
+            });
+            rx.recv_timeout(Duration::from_secs(30))
+                .unwrap()
+                .unwrap_err();
+            forget();
+            c.force_sync().unwrap_err();
+            forget();
+            let wal_gen = c.wal_generation.load(Ordering::Acquire);
+            c.truncate().unwrap_err();
+            assert_eq!(c.wal_generation.load(Ordering::Acquire), wal_gen);
+        }
+    }
     #[test]
     fn runtime_wal_retention_serializes_concurrent_appends() {
-        let directory = tempfile::tempdir().expect("temporary WAL directory");
-        let path = directory.path().join("data.wal");
-        let coordinator = Arc::new(
-            StoreCommitCoordinator::open(
-                &path,
-                DurabilityMode::WalDurableGrouped,
-                GroupCommitOptions::default(),
-            )
-            .expect("coordinator"),
-        );
+        let (_dir, path) = tmp_path("data.wal");
+        let c = Arc::new(open_coord(&path, Grouped));
         let barrier = Arc::new(Barrier::new(5));
-        let mut workers = Vec::new();
-        for worker in 0..4u8 {
-            let coordinator = Arc::clone(&coordinator);
-            let barrier = Arc::clone(&barrier);
-            workers.push(std::thread::spawn(move || {
-                barrier.wait();
-                for index in 0..20u8 {
-                    coordinator
-                        .append_single_record(WalRecord::ProbabilisticDelta {
-                            kind: 1,
-                            operation: 1,
-                            name: "visitors".into(),
-                            operands: vec![vec![worker, index]],
-                        })
-                        .expect("append delta");
-                }
-            }));
-        }
+        let workers: Vec<_> = (0..4u8)
+            .map(|w| {
+                let (c, b) = (Arc::clone(&c), Arc::clone(&barrier));
+                thread::spawn(move || {
+                    b.wait();
+                    for i in 0..20u8 {
+                        c.append_single_record(delta_rec(vec![vec![w, i]])).unwrap();
+                    }
+                })
+            })
+            .collect();
         barrier.wait();
         for _ in 0..5 {
-            coordinator.truncate().expect("retain while appending");
+            c.truncate().unwrap();
         }
-        for worker in workers {
-            worker.join().expect("worker");
+        for w in workers {
+            w.join().unwrap();
         }
-        coordinator.truncate().expect("final retention");
-        let entries: std::collections::HashSet<_> = WalReader::open(&path)
-            .expect("reader")
-            .iter()
-            .map(|entry| match entry.expect("record").1 {
+        c.truncate().unwrap();
+        let entries: HashSet<_> = read_wal(&path)
+            .into_iter()
+            .map(|r| match r {
                 WalRecord::ProbabilisticDelta { operands, .. } => operands[0].clone(),
-                _ => panic!("unexpected retained record"),
+                _ => panic!(),
             })
             .collect();
         assert_eq!(entries.len(), 80);
     }
-
     #[test]
     fn checkpoint_boundary_preserves_later_transactions_and_runtime_frames() {
-        use reddb_file::page_ownership_journal::PageOwnershipRecord;
-        for mode in [
-            DurabilityMode::Strict,
-            DurabilityMode::WalDurableGrouped,
-            DurabilityMode::Async,
-        ] {
-            for snapshot_durable in [false, true] {
-                let directory = tempfile::tempdir().unwrap();
-                let path = directory.path().join("data.wal");
-                let coordinator =
-                    StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default())
-                        .unwrap();
-                let delta = |value: u8| WalRecord::ProbabilisticDelta {
-                    kind: 1,
-                    operation: 1,
-                    name: "visitors".into(),
-                    operands: vec![vec![value]],
-                };
-                let create = |name: &str| StoreWalAction::CreateCollection { name: name.into() };
-                coordinator.append_actions(&[create("before")]).unwrap();
-                coordinator.append_single_record(delta(1)).unwrap();
-                let boundary = coordinator.checkpoint_boundary();
-                let stale = coordinator.checkpoint_boundary();
-                coordinator
-                    .append_durable_page_ownership(PageOwnershipRecord::Begin { epoch: 1 })
-                    .unwrap();
-                let mut page = crate::storage::engine::Page::new(
-                    crate::storage::engine::PageType::BTreeLeaf,
-                    100,
-                );
+        for mode in [Strict, Grouped, Async] {
+            for snap_durable in [false, true] {
+                let (_dir, path) = tmp_path("data.wal");
+                let c = open_coord(&path, mode);
+                let delta = |v: u8| delta_rec(vec![vec![v]]);
+                c.append_actions(&[create_col("before")]).unwrap();
+                c.append_single_record(delta(1)).unwrap();
+                let (boundary, stale) = (c.checkpoint_boundary(), c.checkpoint_boundary());
+                c.append_durable_page_ownership(po_begin(1)).unwrap();
+                let mut page = Page::new(PageType::BTreeLeaf, 100);
                 page.update_checksum();
-                coordinator
-                    .append_durable_ownership_bytes(
-                        WalRecord::FullPageImage {
-                            tx_id: 0,
-                            page_id: 100,
-                            ckpt_epoch: 1,
-                            data: page.as_bytes().to_vec(),
-                        }
-                        .encode(),
-                    )
-                    .unwrap();
-                let actions = [create("a"), create("b")];
-                coordinator.append_actions(&actions).unwrap();
-                coordinator.append_single_record(delta(2)).unwrap();
-                coordinator
-                    .append_durable_page_ownership(PageOwnershipRecord::Finish { epoch: 1 })
-                    .unwrap();
-                coordinator.release_completed_ownership_wal().unwrap();
-                coordinator
-                    .truncate_through(boundary, snapshot_durable)
-                    .unwrap();
-
-                let bytes = std::fs::read(&path).unwrap();
-                assert!(coordinator.truncate_through(stale, true).is_err());
-                assert_eq!(std::fs::read(&path).unwrap(), bytes);
-                let mut records = WalReader::open(&path)
-                    .unwrap()
-                    .iter()
-                    .map(|entry| entry.unwrap().1);
-                if !snapshot_durable {
-                    assert_eq!(records.next(), Some(delta(1)));
+                let img = WalRecord::FullPageImage {
+                    tx_id: 0,
+                    page_id: 100,
+                    ckpt_epoch: 1,
+                    data: page.as_bytes().to_vec(),
+                };
+                c.append_durable_ownership_bytes(img.encode()).unwrap();
+                let acts = [create_col("a"), create_col("b")];
+                c.append_actions(&acts).unwrap();
+                c.append_single_record(delta(2)).unwrap();
+                c.append_durable_page_ownership(po_finish(1)).unwrap();
+                c.release_completed_ownership_wal().unwrap();
+                c.truncate_through(boundary, snap_durable).unwrap();
+                let bytes = fs::read(&path).unwrap();
+                assert!(c.truncate_through(stale, true).is_err());
+                assert_eq!(fs::read(&path).unwrap(), bytes);
+                let mut recs = read_wal(&path).into_iter();
+                if !snap_durable {
+                    assert_eq!(recs.next(), Some(delta(1)));
                 }
                 let Some(WalRecord::TxCommitBatch {
                     actions: retained, ..
-                }) = records.next()
+                }) = recs.next()
                 else {
-                    panic!("later transaction missing");
+                    panic!();
                 };
-                assert_eq!(retained, actions.map(|action| action.encode()));
-                assert_eq!(records.next(), Some(delta(2)));
-                assert_eq!(records.next(), None);
-
-                coordinator.append_actions(&[create("after_trim")]).unwrap();
-                let next = coordinator.checkpoint_boundary();
-                coordinator.truncate_through(next, true).unwrap();
-                assert_eq!(WalReader::open(&path).unwrap().iter().count(), 0);
-                let after_bytes = std::fs::read(&path).unwrap();
+                assert_eq!(retained, acts.map(|a| a.encode()));
+                assert_eq!(recs.next(), Some(delta(2)));
+                assert_eq!(recs.next(), None);
+                c.append_actions(&[create_col("after_trim")]).unwrap();
+                let next = c.checkpoint_boundary();
+                c.truncate_through(next, true).unwrap();
+                assert_eq!(read_wal(&path).len(), 0);
+                let after = fs::read(&path).unwrap();
                 assert!(
-                    after_bytes[..reddb_file::WAL_FILE_HEADER_BYTES]
-                        == reddb_file::encode_marked_wal_file_header()
-                        && after_bytes[reddb_file::WAL_FILE_HEADER_BYTES..]
-                            .iter()
-                            .all(|&b| b == 0)
+                    after[..WAL_FILE_HEADER_BYTES] == rf::encode_marked_wal_file_header()
+                        && after[WAL_FILE_HEADER_BYTES..].iter().all(|&b| b == 0)
                 );
             }
         }
     }
-
     #[test]
     fn checkpoint_boundary_recovers_later_batch_on_either_side_of_wal_replacement() {
         const CHILD: &str = "REDDB_TEST_WAL_BOUNDARY_DATABASE";
         if let Some(path) = std::env::var_os(CHILD) {
-            let store = UnifiedStore::open(Path::new(&path)).unwrap();
-            let commit = store.commit.as_ref().unwrap();
-            let boundary = commit.checkpoint_boundary();
-            let rows = [101, 102].map(|id| {
-                let entity = UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![]);
-                StoreWalAction::UpsertEntityRecord {
-                    collection: "rows".into(),
-                    record: UnifiedStore::serialize_entity_record(
-                        &entity,
-                        None,
-                        store.format_version(),
-                    ),
-                }
-            });
-            commit.append_actions(&rows).unwrap();
-            commit.truncate_through(boundary, true).unwrap();
-            panic!("WAL publication interruption was not reached");
+            let s = open_store(Path::new(&path));
+            let c = s.commit.as_ref().unwrap();
+            let boundary = c.checkpoint_boundary();
+            let rows = [101, 102]
+                .map(|id| upsert_act("rows", &trow("rows", id, vec![]), s.format_version()));
+            c.append_actions(&rows).unwrap();
+            c.truncate_through(boundary, true).unwrap();
+            panic!();
         }
         for (hook, code) in [
             ("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME", 211),
             ("REDDB_TEST_EXIT_AFTER_RUNTIME_WAL_RENAME", 212),
         ] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("checkpoint.rdb");
-            {
-                let store = UnifiedStore::open(&path).unwrap();
-                store.create_collection("rows").unwrap();
-                store.persist().unwrap();
-            }
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "storage::unified::store::commit::tests::checkpoint_boundary_recovers_later_batch_on_either_side_of_wal_replacement"])
-                .env(CHILD, &path)
-                .env(hook, "1")
-                .output().unwrap();
-            assert_eq!(
-                child.status.code(),
-                Some(code),
-                "{}",
-                String::from_utf8_lossy(&child.stderr)
-            );
-            let recovered = UnifiedStore::open(&path).unwrap();
+            let (_dir, path) = tmp_path("checkpoint.rdb");
+            init_rows_store(&path);
+            let child = run_this_test((CHILD, &path), &[(hook, "1")]);
+            assert_eq!(child.status.code(), Some(code));
+            let s = open_store(&path);
             for id in [101, 102] {
-                assert_eq!(
-                    recovered.get("rows", EntityId::new(id)).unwrap().id.raw(),
-                    id
-                );
+                assert_eq!(s.get("rows", eid(id)).unwrap().id.raw(), id);
             }
         }
     }
-
     #[test]
     fn runtime_wal_retention_preserves_exact_frames_and_append_order() {
         use crate::storage::wal::record::WalRecordAuthority;
-        for mode in [
-            DurabilityMode::Strict,
-            DurabilityMode::WalDurableGrouped,
-            DurabilityMode::Async,
-        ] {
-            let directory = tempfile::tempdir().expect("temporary WAL directory");
-            let path = directory.path().join("data.wal");
-            let record = WalRecord::ProbabilisticDelta {
-                kind: 1,
-                operation: 1,
-                name: "visitors".into(),
-                operands: vec![b"alice".to_vec()],
-            };
+        for mode in [Strict, Grouped, Async] {
+            let (_dir, path) = tmp_path("data.wal");
+            let rec = delta_rec(vec![b"alice".to_vec()]);
             let mut frame = Vec::new();
-            record.encode_with_authority_into(
+            rec.encode_with_authority_into(
                 &mut frame,
                 WalRecordAuthority {
                     term: 42,
@@ -7159,433 +6482,198 @@ mod tests {
                 },
             );
             {
-                let mut writer = WalWriter::open(&path).expect("WAL writer");
-                writer
-                    .append(&WalRecord::Begin { tx_id: 1 })
-                    .expect("logical begin");
-                writer.append_bytes(&frame).expect("runtime record");
-                writer
-                    .append(&WalRecord::Commit { tx_id: 1 })
-                    .expect("logical commit");
-                writer.sync().expect("sync");
+                let mut w = WalWriter::open(&path).unwrap();
+                w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+                w.append_bytes(&frame).unwrap();
+                w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+                w.sync().unwrap();
             }
-            let coordinator =
-                StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default())
-                    .expect("coordinator");
-            coordinator.truncate().expect("retain runtime records");
-            let mut expected = reddb_file::encode_wal_file_header().to_vec();
-            expected.extend_from_slice(&frame);
-            assert_eq!(std::fs::read(&path).expect("retained WAL"), expected);
-            let later = WalRecord::ProbabilisticDelta {
-                kind: 1,
-                operation: 1,
-                name: "visitors".into(),
-                operands: vec![b"bob".to_vec()],
-            };
-            coordinator
-                .append_single_record(later.clone())
-                .expect("append after rewrite");
-            coordinator.truncate().expect("retain queued record");
-            let records: Vec<_> = WalReader::open(&path)
-                .expect("reader")
-                .iter()
-                .map(|entry| entry.expect("record").1)
-                .collect();
-            assert_eq!(records, vec![record, later]);
-            coordinator
-                .truncate_through(coordinator.checkpoint_boundary(), true)
-                .expect("runtime snapshot permits truncation");
-            assert_eq!(
-                std::fs::read(&path).expect("checkpointed WAL"),
-                reddb_file::encode_wal_file_header()
-            );
+            let c = open_coord(&path, mode);
+            c.truncate().unwrap();
+            let mut exp = rf::encode_wal_file_header().to_vec();
+            exp.extend_from_slice(&frame);
+            assert_eq!(fs::read(&path).unwrap(), exp);
+            let later = delta_rec(vec![b"bob".to_vec()]);
+            c.append_single_record(later.clone()).unwrap();
+            c.truncate().unwrap();
+            assert_eq!(read_wal(&path), vec![rec, later]);
+            c.truncate_through(c.checkpoint_boundary(), true).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), rf::encode_wal_file_header());
         }
     }
-
     #[test]
     fn runtime_wal_rewrite_preserves_large_acknowledged_appends() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("data.wal");
-        let coordinator = StoreCommitCoordinator::open(
-            &path,
-            DurabilityMode::Strict,
-            GroupCommitOptions::default(),
-        )
-        .unwrap();
-        let delta = |size| WalRecord::ProbabilisticDelta {
-            kind: 1,
-            operation: 1,
-            name: "visitors".into(),
-            operands: vec![vec![42; size]],
-        };
-        let first = delta(16);
-        coordinator.append_single_record(first.clone()).unwrap();
-        coordinator.truncate().expect("publish retained WAL");
-        let large = delta(300 * 1024);
-        let last = delta(32);
-        coordinator.append_single_record(large.clone()).unwrap();
-        coordinator.append_single_record(last.clone()).unwrap();
-        drop(coordinator);
-        let records = WalReader::open(&path)
-            .unwrap()
-            .iter()
-            .map(|entry| entry.map(|(_, record)| record))
-            .collect::<io::Result<Vec<_>>>()
-            .expect("no holes between acknowledged frames after a WAL rewrite");
-        assert_eq!(records.len(), 3);
-        assert_eq!(records, vec![first, large, last]);
-        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        let (dir, path) = tmp_path("data.wal");
+        let c = open_coord(&path, Strict);
+        let first = delta_rec(vec![vec![42; 16]]);
+        c.append_single_record(first.clone()).unwrap();
+        c.truncate().unwrap();
+        let (large, last) = (
+            delta_rec(vec![vec![42; 300 * 1024]]),
+            delta_rec(vec![vec![42; 32]]),
+        );
+        c.append_single_record(large.clone()).unwrap();
+        c.append_single_record(last.clone()).unwrap();
+        drop(c);
+        let recs = read_wal(&path);
+        assert_eq!(recs.len(), 3);
+        assert_eq!(recs, vec![first, large, last]);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
-
     #[test]
     fn runtime_wal_rewrite_survives_interruption() {
-        const TEST: &str =
-            "storage::unified::store::commit::tests::runtime_wal_rewrite_survives_interruption";
         const CHILD: &str = "REDDB_TEST_RUNTIME_WAL_REWRITE_PATH";
         if let Some(path) = std::env::var_os(CHILD) {
-            let coordinator = StoreCommitCoordinator::open(
-                path,
-                DurabilityMode::Strict,
-                GroupCommitOptions::default(),
-            )
-            .expect("child coordinator");
-            coordinator.truncate().expect("fault injection");
-            panic!("interruption point was not reached");
+            open_coord(path, Strict).truncate().unwrap();
+            panic!();
         }
         for (hook, code, replaced) in [
             ("REDDB_TEST_EXIT_BEFORE_RUNTIME_WAL_RENAME", 211, false),
             ("REDDB_TEST_EXIT_AFTER_RUNTIME_WAL_RENAME", 212, true),
         ] {
-            let directory = tempfile::tempdir().expect("temporary WAL directory");
-            let path = directory.path().join("data.wal");
-            let record = WalRecord::ProbabilisticDelta {
-                kind: 1,
-                operation: 1,
-                name: "visitors".into(),
-                operands: vec![b"alice".to_vec()],
-            };
+            let (_dir, path) = tmp_path("data.wal");
+            let rec = delta_rec(vec![b"alice".to_vec()]);
             {
-                let mut writer = WalWriter::open(&path).expect("WAL writer");
-                writer
-                    .append(&WalRecord::Begin { tx_id: 1 })
-                    .expect("begin");
-                writer.append(&record).expect("runtime record");
-                writer
-                    .append(&WalRecord::Commit { tx_id: 1 })
-                    .expect("commit");
-                writer.sync().expect("sync");
+                let mut w = WalWriter::open(&path).unwrap();
+                w.append(&WalRecord::Begin { tx_id: 1 }).unwrap();
+                w.append(&rec).unwrap();
+                w.append(&WalRecord::Commit { tx_id: 1 }).unwrap();
+                w.sync().unwrap();
             }
-            let original = std::fs::read(&path).expect("original WAL");
-            let child =
-                std::process::Command::new(std::env::current_exe().expect("test executable"))
-                    .args(["--exact", TEST, "--nocapture"])
-                    .env(CHILD, &path)
-                    .env(hook, "1")
-                    .output()
-                    .expect("child");
-            assert_eq!(
-                child.status.code(),
-                Some(code),
-                "{}",
-                String::from_utf8_lossy(&child.stderr)
-            );
-            let after = std::fs::read(&path).expect("WAL after interruption");
+            let orig = fs::read(&path).unwrap();
+            let child = run_this_test((CHILD, &path), &[(hook, "1")]);
+            assert_eq!(child.status.code(), Some(code));
+            let after = fs::read(&path).unwrap();
             if replaced {
-                let mut expected = reddb_file::encode_wal_file_header().to_vec();
-                expected.extend_from_slice(&record.encode());
-                assert_eq!(after, expected);
+                let mut exp = rf::encode_wal_file_header().to_vec();
+                exp.extend_from_slice(&rec.encode());
+                assert_eq!(after, exp);
             } else {
-                assert_eq!(after, original);
+                assert_eq!(after, orig);
             }
-            let coordinator = StoreCommitCoordinator::open(
-                &path,
-                DurabilityMode::Strict,
-                GroupCommitOptions::default(),
-            )
-            .expect("reopen");
-            coordinator.truncate().expect("retry rewrite");
-            let records: Vec<_> = WalReader::open(&path)
-                .expect("reader")
-                .iter()
-                .map(|entry| entry.expect("record").1)
-                .collect();
-            assert_eq!(records, vec![record]);
+            open_coord(&path, Strict).truncate().unwrap();
+            assert_eq!(read_wal(&path), vec![rec]);
         }
     }
-
     #[test]
     fn ownership_epoch_rejects_nested_begin_and_wrong_finish() {
-        let directory = tempfile::tempdir().expect("temporary store");
-        let store = UnifiedStore::open(directory.path().join("data.rdb")).expect("store");
-        store.create_collection("rows").expect("collection");
-        store.persist().expect("baseline");
-        let coordinator = store.commit.as_ref().expect("WAL coordinator");
-        assert!(coordinator.begin_page_ownership_epoch(&store, 0).is_err());
-        assert!(coordinator.finish_page_ownership_epoch(&store, 1).is_err());
-        coordinator
-            .begin_page_ownership_epoch(&store, 2)
-            .expect("begin epoch");
-        assert!(coordinator.begin_page_ownership_epoch(&store, 3).is_err());
-        assert!(coordinator.finish_page_ownership_epoch(&store, 3).is_err());
-        assert!(coordinator.finish_page_ownership_epoch(&store, 2).is_err());
-        store.flush_paged_registry().expect("publish epoch");
-        coordinator
-            .finish_page_ownership_epoch(&store, 2)
-            .expect("finish epoch");
-        assert_eq!(store.ownership_active_epoch.load(Ordering::Acquire), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let s = open_store(&dir.path().join("data.rdb"));
+        s.create_collection("rows").unwrap();
+        s.persist().unwrap();
+        let c = s.commit.as_ref().unwrap();
+        assert!(c.begin_page_ownership_epoch(&s, 0).is_err());
+        assert!(c.finish_page_ownership_epoch(&s, 1).is_err());
+        c.begin_page_ownership_epoch(&s, 2).unwrap();
+        assert!(c.begin_page_ownership_epoch(&s, 3).is_err());
+        assert!(c.finish_page_ownership_epoch(&s, 3).is_err());
+        assert!(c.finish_page_ownership_epoch(&s, 2).is_err());
+        s.flush_paged_registry().unwrap();
+        c.finish_page_ownership_epoch(&s, 2).unwrap();
+        assert_eq!(s.ownership_active_epoch.load(Ordering::Acquire), 0);
     }
-
     #[test]
     fn a_rewritten_page_is_undoable_until_its_generation_is_published() {
-        use crate::storage::engine::pager::PageOwnershipRecorder;
-
-        let directory = tempfile::tempdir().expect("temporary store");
-        let coordinator = Arc::new(
-            StoreCommitCoordinator::open(
-                directory.path().join("ownership.wal"),
-                DurabilityMode::Strict,
-                GroupCommitOptions::default(),
-            )
-            .expect("open WAL"),
-        );
-        let recorder =
-            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
-        recorder.reserve_pages(90, 1).expect("reserve");
-        let mut rewritten =
-            crate::storage::engine::Page::new(crate::storage::engine::PageType::BTreeLeaf, 80);
-        rewritten.update_checksum();
-        assert!(recorder.needs_page_image(80).expect("ask"));
-        assert!(!recorder.unpublished_overwrite(80), "not captured yet");
-        recorder.capture_page_image(&rewritten).expect("capture");
-        recorder.flush_page_ownership().expect("flush the image");
-        assert!(recorder.unpublished_overwrite(80));
-        assert!(!recorder.unpublished_overwrite(81), "never captured");
-        assert!(
-            !recorder.unpublished_overwrite(90),
-            "reserved, not rewritten"
-        );
-        assert!(
-            !recorder.unpublished_overwrite(3),
-            "the manifest pages are never an undo target"
-        );
-
-        recorder.generation_published();
-        assert!(
-            !recorder.unpublished_overwrite(80),
-            "a page of a published generation is double-written again"
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let c = Arc::new(open_coord(dir.path().join("ownership.wal"), Strict));
+        let rec = StoreOwnershipRecorder::begin(Arc::clone(&c), 7).unwrap();
+        rec.reserve_pages(90, 1).unwrap();
+        let mut pg = Page::new(PageType::BTreeLeaf, 80);
+        pg.update_checksum();
+        assert!(rec.needs_page_image(80).unwrap());
+        assert!(!rec.unpublished_overwrite(80));
+        rec.capture_page_image(&pg).unwrap();
+        rec.flush_page_ownership().unwrap();
+        assert!(rec.unpublished_overwrite(80));
+        assert!(!rec.unpublished_overwrite(81));
+        assert!(!rec.unpublished_overwrite(90));
+        assert!(!rec.unpublished_overwrite(3));
+        rec.generation_published();
+        assert!(!rec.unpublished_overwrite(80));
     }
-
     #[test]
     fn a_deferred_retirement_waits_only_once_the_generation_is_published() {
-        use crate::storage::engine::pager::PageOwnershipRecorder;
-        use reddb_file::page_ownership_journal::PageOwnershipRecord;
-
-        let directory = tempfile::tempdir().expect("temporary store");
-        let wal_path = directory.path().join("ownership.wal");
-        let coordinator = Arc::new(
-            StoreCommitCoordinator::open(
-                &wal_path,
-                DurabilityMode::Strict,
-                GroupCommitOptions::default(),
-            )
-            .expect("open WAL"),
-        );
-        let recorder =
-            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch");
-        recorder.reserve_pages(90, 2).expect("reserve");
-        recorder.flush_page_ownership().expect("flush reservations");
-        assert!(recorder.unpublished_reservation(90));
-        assert!(recorder.unpublished_reservation(91));
-        assert!(!recorder.unpublished_reservation(92), "never reserved");
-        let begun = coordinator.fsync_count();
-
-        recorder.retire_deferred_page(70).expect("queue");
-        recorder.retire_deferred_page(71).expect("queue");
+        let (_dir, wal) = tmp_path("ownership.wal");
+        let c = Arc::new(open_coord(&wal, Strict));
+        let rec = StoreOwnershipRecorder::begin(Arc::clone(&c), 7).unwrap();
+        rec.reserve_pages(90, 2).unwrap();
+        rec.flush_page_ownership().unwrap();
+        assert!(rec.unpublished_reservation(90));
+        assert!(rec.unpublished_reservation(91));
+        assert!(!rec.unpublished_reservation(92));
+        let begun = c.fsync_count();
+        rec.retire_deferred_page(70).unwrap();
+        rec.retire_deferred_page(71).unwrap();
+        assert_eq!(c.fsync_count(), begun);
+        rec.flush_page_ownership().unwrap();
+        assert_eq!(c.fsync_count(), begun + 1);
+        rec.generation_published();
+        assert!(!rec.unpublished_reservation(90));
+        rec.retire_deferred_page(72).unwrap();
+        assert_eq!(c.fsync_count(), begun + 2);
         assert_eq!(
-            coordinator.fsync_count(),
-            begun,
-            "a retirement of an unpublished generation was awaited"
-        );
-        recorder.flush_page_ownership().expect("flush");
-        assert_eq!(
-            coordinator.fsync_count(),
-            begun + 1,
-            "one sync makes both durable"
-        );
-
-        recorder.generation_published();
-        assert!(
-            !recorder.unpublished_reservation(90),
-            "a published page is double-written again"
-        );
-        recorder.retire_deferred_page(72).expect("durable");
-        assert_eq!(
-            coordinator.fsync_count(),
-            begun + 2,
-            "a retirement of a published generation was not awaited"
-        );
-        let records: Vec<_> = WalReader::open(&wal_path)
-            .expect("read WAL")
-            .iter()
-            .map(|item| item.expect("WAL record").1)
-            .collect();
-        let retire = |page_id| WalRecord::PageOwnership {
-            record: PageOwnershipRecord::Retire { epoch: 7, page_id },
-        };
-        let reserve = |page_id| WalRecord::PageOwnership {
-            record: PageOwnershipRecord::Reserve { epoch: 7, page_id },
-        };
-        assert_eq!(
-            records,
+            read_wal(&wal),
             vec![
-                WalRecord::PageOwnership {
-                    record: PageOwnershipRecord::Begin { epoch: 7 }
-                },
-                reserve(90),
-                reserve(91),
-                retire(70),
-                retire(71),
-                retire(72),
+                po(po_begin(7)),
+                po(po_reserve(7, 90)),
+                po(po_reserve(7, 91)),
+                po(po_retire(7, 70)),
+                po(po_retire(7, 71)),
+                po(po_retire(7, 72)),
             ]
         );
     }
-
     #[test]
     fn native_pager_records_page_ownership_in_durable_wal() {
-        use reddb_file::page_ownership_journal::PageOwnershipRecord;
-
-        let directory = tempfile::tempdir().expect("temporary store");
-        let path = directory.path().join("data.rdb");
-        let wal_path = reddb_file::layout::unified_wal_path(&path);
-        let pager = crate::storage::engine::Pager::open(&path, Default::default())
-            .expect("open native pager");
-        let coordinator = Arc::new(
-            StoreCommitCoordinator::open(
-                &wal_path,
-                DurabilityMode::Async,
-                GroupCommitOptions::default(),
-            )
-            .expect("open WAL"),
-        );
-        let recorder = Arc::new(
-            StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch"),
-        );
-        pager
-            .install_ownership_recorder(recorder)
-            .expect("install recorder");
-        let page = pager
-            .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-            .expect("allocate")
-            .page_id();
-        pager
-            .record_retirement_intent(&[page])
-            .expect("record retirement");
-        pager.free_retired_pages(&[page]).expect("retire");
-        let records: Vec<_> = WalReader::open(&wal_path)
-            .expect("read WAL")
-            .iter()
-            .map(|item| item.expect("WAL record").1)
-            .collect();
+        let (_dir, path) = tmp_path("data.rdb");
+        let wal = unified_wal_path(&path);
+        let pager = Pager::open(&path, Default::default()).unwrap();
+        let c = Arc::new(open_coord(&wal, Async));
+        let rec = Arc::new(StoreOwnershipRecorder::begin(Arc::clone(&c), 7).unwrap());
+        pager.install_ownership_recorder(rec).unwrap();
+        let p = alloc_leaf(&pager);
+        pager.record_retirement_intent(&[p]).unwrap();
+        pager.free_retired_pages(&[p]).unwrap();
         assert_eq!(
-            records,
+            read_wal(&wal),
             vec![
-                WalRecord::PageOwnership {
-                    record: PageOwnershipRecord::Begin { epoch: 7 }
-                },
-                WalRecord::PageOwnership {
-                    record: PageOwnershipRecord::Reserve {
-                        epoch: 7,
-                        page_id: page
-                    }
-                },
-                WalRecord::PageOwnership {
-                    record: PageOwnershipRecord::Retire {
-                        epoch: 7,
-                        page_id: page
-                    }
-                },
-                WalRecord::PageOwnership {
-                    record: PageOwnershipRecord::Retire {
-                        epoch: 7,
-                        page_id: page
-                    }
-                },
+                po(po_begin(7)),
+                po(po_reserve(7, p)),
+                po(po_retire(7, p)),
+                po(po_retire(7, p))
             ]
         );
-        assert!(
-            coordinator.fsync_count() >= 3,
-            "async ownership writes must sync"
-        );
-        assert!(
-            coordinator.truncate().is_err(),
-            "ownership WAL remains protected"
-        );
+        assert!(c.fsync_count() >= 3);
+        assert!(c.truncate().is_err());
     }
-
     #[test]
     fn reservations_and_page_images_are_queued_and_durable_before_a_page_reaches_the_file() {
-        use reddb_file::page_ownership_journal::PageOwnershipRecord;
-
-        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            let directory = tempfile::tempdir().expect("temporary store");
-            let path = directory.path().join("data.rdb");
-            let wal_path = reddb_file::layout::unified_wal_path(&path);
-            let pager = crate::storage::engine::Pager::open(&path, Default::default())
-                .expect("open native pager");
-            let coordinator = Arc::new(
-                StoreCommitCoordinator::open(&wal_path, mode, GroupCommitOptions::default())
-                    .expect("open WAL"),
-            );
+        for mode in [Strict, Grouped] {
+            let (_dir, path) = tmp_path("data.rdb");
+            let wal = unified_wal_path(&path);
+            let pager = Pager::open(&path, Default::default()).unwrap();
+            let c = Arc::new(open_coord(&wal, mode));
             let published: Vec<_> = (0..8)
-                .map(|_| {
-                    pager
-                        .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                        .expect("allocate")
-                })
+                .map(|_| pager.allocate_page(PageType::BTreeLeaf).unwrap())
                 .collect();
-            pager.flush().expect("publish earlier pages");
-            let recorder = Arc::new(
-                StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 7).expect("begin epoch"),
-            );
-            pager
-                .install_ownership_recorder(recorder)
-                .expect("install recorder");
-            let syncs = coordinator.fsync_count();
-            for page in &published {
-                pager
-                    .write_page(page.page_id(), page.clone())
-                    .expect("overwrite");
+            pager.flush().unwrap();
+            let rec = Arc::new(StoreOwnershipRecorder::begin(Arc::clone(&c), 7).unwrap());
+            pager.install_ownership_recorder(rec).unwrap();
+            let syncs = c.fsync_count();
+            for pg in &published {
+                pager.write_page(pg.page_id(), pg.clone()).unwrap();
             }
-            let pages: Vec<u32> = (0..48)
-                .map(|_| {
-                    pager
-                        .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                        .expect("allocate")
-                        .page_id()
-                })
-                .collect();
-            assert!(
-                coordinator.deferred_ownership.lock().is_some(),
-                "{mode:?}: reservations were not queued"
-            );
-            if mode == DurabilityMode::Strict {
-                assert_eq!(
-                    coordinator.fsync_count(),
-                    syncs,
-                    "a reservation or a page image waited for its own sync"
-                );
+            let pages: Vec<u32> = (0..48).map(|_| alloc_leaf(&pager)).collect();
+            assert!(c.deferred_ownership.lock().is_some());
+            if mode == Strict {
+                assert_eq!(c.fsync_count(), syncs);
             }
-            pager.flush().expect("flush");
-            assert!(
-                coordinator.deferred_ownership.lock().is_none(),
-                "{mode:?}: a page reached the file ahead of its reservation"
-            );
+            pager.flush().unwrap();
+            assert!(c.deferred_ownership.lock().is_none());
             let mut images = Vec::new();
-            let reserved: Vec<u32> = WalReader::open(&wal_path)
-                .expect("read WAL")
-                .iter()
-                .filter_map(|item| match item.expect("WAL record").1 {
+            let reserved: Vec<u32> = read_wal(&wal)
+                .into_iter()
+                .filter_map(|r| match r {
                     WalRecord::PageOwnership {
                         record: PageOwnershipRecord::Reserve { epoch: 7, page_id },
                     } => Some(page_id),
@@ -7596,418 +6684,230 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            assert_eq!(reserved, pages, "{mode:?}");
+            assert_eq!(reserved, pages);
             assert_eq!(
                 images,
-                published
-                    .iter()
-                    .map(|page| page.page_id())
-                    .collect::<Vec<_>>(),
-                "{mode:?}"
+                published.iter().map(|p| p.page_id()).collect::<Vec<_>>()
             );
-            if mode == DurabilityMode::Strict {
-                assert!(
-                    coordinator.fsync_count() - syncs < pages.len() as u64 / 4,
-                    "the reservations and images were not flushed together"
-                );
+            if mode == Strict {
+                assert!(c.fsync_count() - syncs < pages.len() as u64 / 4);
             }
         }
     }
-
     #[test]
     fn replay_reclaims_unpublished_ownership_reservations() {
-        use reddb_file::page_ownership_journal::PageOwnershipRecord;
-
-        let directory = tempfile::tempdir().expect("temporary store");
-        let path = directory.path().join("data.rdb");
-        {
-            let store = UnifiedStore::open(&path).expect("create store");
-            store.create_collection("rows").expect("collection");
-            store.persist().expect("persist baseline");
-        }
-        let wal_path = reddb_file::layout::unified_wal_path(&path);
-        let ids;
-        {
-            let pager =
-                crate::storage::engine::Pager::open(&path, Default::default()).expect("pager");
-            let first = pager.page_count().expect("page count");
-            let coordinator = StoreCommitCoordinator::open(
-                &wal_path,
-                DurabilityMode::Strict,
-                GroupCommitOptions::default(),
-            )
-            .expect("WAL");
-            coordinator
+        let (_dir, path) = tmp_path("data.rdb");
+        init_rows_store(&path);
+        let wal = unified_wal_path(&path);
+        let ids = {
+            let pager = Pager::open(&path, Default::default()).unwrap();
+            let first = pager.page_count().unwrap();
+            open_coord(&wal, Strict)
                 .append_durable_page_ownership_batch(&[
-                    PageOwnershipRecord::Begin { epoch: 2 },
-                    PageOwnershipRecord::Reserve {
-                        epoch: 2,
-                        page_id: first,
-                    },
-                    PageOwnershipRecord::Reserve {
-                        epoch: 2,
-                        page_id: first + 1,
-                    },
+                    po_begin(2),
+                    po_reserve(2, first),
+                    po_reserve(2, first + 1),
                 ])
-                .expect("reserve pages durably");
-            ids = [
-                pager
-                    .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                    .expect("allocate")
-                    .page_id(),
-                pager
-                    .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                    .expect("allocate")
-                    .page_id(),
-            ];
+                .unwrap();
+            let ids = [alloc_leaf(&pager), alloc_leaf(&pager)];
             assert_eq!(ids, [first, first + 1]);
-            pager.sync().expect("persist abandoned pages");
-        }
-        let reopened = UnifiedStore::open(&path).expect("recover ownership");
-        let pager = reopened.pager.as_ref().expect("pager");
-        let a = pager
-            .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-            .expect("reuse")
-            .page_id();
-        let b = pager
-            .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-            .expect("reuse")
-            .page_id();
+            pager.sync().unwrap();
+            ids
+        };
+        let s = open_store(&path);
+        let pager = s.pager.as_ref().unwrap();
+        let (a, b) = (alloc_leaf(pager), alloc_leaf(pager));
         assert_ne!(a, b);
         assert!(ids.contains(&a) && ids.contains(&b));
-        let records: Vec<_> = WalReader::open(&wal_path)
-            .expect("read WAL")
-            .iter()
-            .collect::<io::Result<Vec<_>>>()
-            .expect("records");
-        assert!(matches!(
-            records.last(),
-            Some((
-                _,
-                WalRecord::PageOwnership {
-                    record: PageOwnershipRecord::Finish { epoch: 2 }
-                }
-            ))
-        ));
-        reopened
-            .commit
-            .as_ref()
-            .expect("coordinator")
-            .truncate()
-            .expect("completed ownership can be truncated");
+        assert_eq!(read_wal(&wal).last(), Some(&po(po_finish(2))));
+        s.commit.as_ref().unwrap().truncate().unwrap();
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn ownership_recovery_survives_interruption_and_retry() {
-        use reddb_file::page_ownership_journal::PageOwnershipRecord;
-
         const CHILD: &str = "REDDB_EXPERIMENTAL_OWNERSHIP_RECOVERY_PATH";
         if let Some(path) = std::env::var_os(CHILD) {
-            let _store = UnifiedStore::open(path).expect("recover store");
-            panic!("recovery interruption hook was not reached");
+            let _store = UnifiedStore::open(path).unwrap();
+            panic!();
         }
-        for (published, hook, exit_code) in [
-            (
-                false,
-                "REDDB_EXPERIMENTAL_EXIT_DURING_OWNERSHIP_RECOVERY",
-                187,
-            ),
-            (false, "REDDB_EXPERIMENTAL_EXIT_AFTER_OWNERSHIP_SYNC", 188),
-            (false, "REDDB_EXPERIMENTAL_EXIT_AFTER_OWNERSHIP_FINISH", 189),
-            (
-                true,
-                "REDDB_EXPERIMENTAL_EXIT_DURING_OWNERSHIP_RECOVERY",
-                187,
-            ),
-            (true, "REDDB_EXPERIMENTAL_EXIT_AFTER_OWNERSHIP_SYNC", 188),
-            (true, "REDDB_EXPERIMENTAL_EXIT_AFTER_OWNERSHIP_FINISH", 189),
-        ] {
-            let directory = tempfile::tempdir().expect("temporary store");
-            let path = directory.path().join("data.rdb");
-            {
-                let store = UnifiedStore::open(&path).expect("create store");
-                store.create_collection("rows").expect("collection");
-                store.persist().expect("baseline");
+        for published in [false, true] {
+            for (hook, code) in [
+                ("REDDB_EXPERIMENTAL_EXIT_DURING_OWNERSHIP_RECOVERY", 187),
+                ("REDDB_EXPERIMENTAL_EXIT_AFTER_OWNERSHIP_SYNC", 188),
+                ("REDDB_EXPERIMENTAL_EXIT_AFTER_OWNERSHIP_FINISH", 189),
+            ] {
+                let (_dir, path) = tmp_path("data.rdb");
+                init_rows_store(&path);
                 if published {
-                    store.ownership_active_epoch.store(2, Ordering::Release);
-                    store.flush_paged_registry().expect("publish epoch");
-                    store.ownership_active_epoch.store(0, Ordering::Release);
+                    let s = open_store(&path);
+                    s.ownership_active_epoch.store(2, Ordering::Release);
+                    s.flush_paged_registry().unwrap();
+                    s.ownership_active_epoch.store(0, Ordering::Release);
                 }
-            }
-            let wal_path = reddb_file::layout::unified_wal_path(&path);
-            let ids;
-            {
-                let pager =
-                    crate::storage::engine::Pager::open(&path, Default::default()).expect("pager");
-                let first = pager.page_count().expect("page count");
-                let coordinator = StoreCommitCoordinator::open(
-                    &wal_path,
-                    DurabilityMode::Strict,
-                    GroupCommitOptions::default(),
-                )
-                .expect("WAL");
-                let intent = |page_id| {
-                    if published {
-                        PageOwnershipRecord::Retire { epoch: 2, page_id }
-                    } else {
-                        PageOwnershipRecord::Reserve { epoch: 2, page_id }
-                    }
-                };
-                let allocate = || {
-                    pager
-                        .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                        .expect("allocate")
-                        .page_id()
-                };
-                if published {
-                    ids = [allocate(), allocate()];
-                    coordinator
-                        .append_durable_page_ownership_batch(&[
-                            PageOwnershipRecord::Begin { epoch: 2 },
+                let wal = unified_wal_path(&path);
+                let ids = {
+                    let pager = Pager::open(&path, Default::default()).unwrap();
+                    let first = pager.page_count().unwrap();
+                    let c = open_coord(&wal, Strict);
+                    let intent = |p| {
+                        if published {
+                            po_retire(2, p)
+                        } else {
+                            po_reserve(2, p)
+                        }
+                    };
+                    let ids = if published {
+                        let ids = [alloc_leaf(&pager), alloc_leaf(&pager)];
+                        c.append_durable_page_ownership_batch(&[
+                            po_begin(2),
                             intent(ids[0]),
                             intent(ids[1]),
                         ])
-                        .expect("retire");
-                } else {
-                    coordinator
-                        .append_durable_page_ownership_batch(&[
-                            PageOwnershipRecord::Begin { epoch: 2 },
+                        .unwrap();
+                        ids
+                    } else {
+                        c.append_durable_page_ownership_batch(&[
+                            po_begin(2),
                             intent(first),
                             intent(first + 1),
                         ])
-                        .expect("reserve");
-                    ids = [allocate(), allocate()];
-                    assert_eq!(
-                        ids,
-                        [first, first + 1],
-                        "reserved pages were not the next ones"
-                    );
+                        .unwrap();
+                        let ids = [alloc_leaf(&pager), alloc_leaf(&pager)];
+                        assert_eq!(ids, [first, first + 1]);
+                        ids
+                    };
+                    pager.sync().unwrap();
+                    ids
+                };
+                for _ in 0..if code == 189 { 1 } else { 2 } {
+                    let out = run_this_test((CHILD, &path), &[(hook, "1")]);
+                    assert_eq!(out.status.code(), Some(code));
                 }
-                pager.sync().expect("persist abandoned pages");
+                let s = open_store(&path);
+                let pager = s.pager.as_ref().unwrap();
+                let (a, b) = (alloc_leaf(pager), alloc_leaf(pager));
+                assert_ne!(a, b);
+                assert!(ids.contains(&a) && ids.contains(&b));
             }
-            for _ in 0..if exit_code == 189 { 1 } else { 2 } {
-                let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-                    .args(["--exact", "storage::unified::store::commit::tests::ownership_recovery_survives_interruption_and_retry", "--nocapture"])
-                    .env(CHILD, &path)
-                    .env(hook, "1")
-                    .output().expect("run interrupted recovery");
-                assert_eq!(
-                    output.status.code(),
-                    Some(exit_code),
-                    "published={published} {hook}: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            let reopened = UnifiedStore::open(&path).expect("recover after interruptions");
-            let pager = reopened.pager.as_ref().expect("pager");
-            let a = pager
-                .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                .expect("reuse")
-                .page_id();
-            let b = pager
-                .allocate_page(crate::storage::engine::PageType::BTreeLeaf)
-                .expect("reuse")
-                .page_id();
-            assert_ne!(a, b, "published={published} {hook}: duplicate page");
-            assert!(
-                ids.contains(&a) && ids.contains(&b),
-                "published={published} {hook}: lost recovered page"
-            );
         }
     }
-
     #[test]
     fn ownership_intents_are_durable_in_every_mode() {
-        use reddb_file::page_ownership_journal::PageOwnershipRecord;
-
-        for mode in [
-            DurabilityMode::Strict,
-            DurabilityMode::WalDurableGrouped,
-            DurabilityMode::Async,
-        ] {
-            let directory = tempfile::tempdir().expect("temporary WAL");
-            let path = directory.path().join("ownership");
-            let coordinator =
-                StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default())
-                    .expect("open coordinator");
-            let intent = PageOwnershipRecord::Reserve {
-                epoch: 1,
-                page_id: 67,
-            };
-            let detach = PageOwnershipRecord::DetachFree {
-                epoch: 1,
-                page_id: 68,
-            };
-            coordinator
-                .append_durable_page_ownership_batch(&[intent, detach])
-                .expect("durable intent");
-            assert!(
-                coordinator.fsync_count() > 0,
-                "ownership intent must be synced in {mode:?}"
+        use crate::storage::wal::reader::log_up_to_its_last_record;
+        for mode in [Strict, Grouped, Async] {
+            let (_dir, path) = tmp_path("ownership");
+            let c = open_coord(&path, mode);
+            let (intent, detach) = (
+                po_reserve(1, 67),
+                PageOwnershipRecord::DetachFree {
+                    epoch: 1,
+                    page_id: 68,
+                },
             );
-            let records: Vec<_> = WalReader::open(&path)
-                .expect("open WAL")
-                .iter()
-                .collect::<io::Result<Vec<_>>>()
-                .expect("read records");
-            assert!(
-                matches!(records.as_slice(), [(_, WalRecord::PageOwnership { record: first }), (_, WalRecord::PageOwnership { record: second })] if *first == intent && *second == detach)
-            );
-            assert!(coordinator
-                .append_single_record(WalRecord::PageOwnership { record: intent })
-                .is_err());
-            assert!(coordinator
-                .append_durable_page_ownership(PageOwnershipRecord::Begin { epoch: 0 })
-                .is_err());
-            assert!(
-                coordinator.truncate().is_err(),
-                "active ownership must prevent truncation"
-            );
-            let before = std::fs::read(&path).expect("ownership WAL");
-            drop(coordinator);
-            let reopened = StoreCommitCoordinator::open(&path, mode, GroupCommitOptions::default())
-                .expect("reopen coordinator");
-            assert!(
-                reopened.truncate().is_err(),
-                "reopen must rediscover ownership records"
-            );
-            use crate::storage::wal::reader::log_up_to_its_last_record;
-            let after = std::fs::read(&path).expect("preserved WAL");
+            c.append_durable_page_ownership_batch(&[intent, detach])
+                .unwrap();
+            assert!(c.fsync_count() > 0);
+            assert_eq!(read_wal(&path), vec![po(intent), po(detach)]);
+            assert!(c.append_single_record(po(intent)).is_err());
+            assert!(c.append_durable_page_ownership(po_begin(0)).is_err());
+            assert!(c.truncate().is_err());
+            let before = fs::read(&path).unwrap();
+            drop(c);
+            assert!(open_coord(&path, mode).truncate().is_err());
+            let after = fs::read(&path).unwrap();
             assert_eq!(
                 log_up_to_its_last_record(&after),
                 log_up_to_its_last_record(&before)
             );
         }
     }
-
     #[test]
     fn unresolved_ownership_intent_blocks_store_replay() {
         for truncated in [false, true] {
-            let directory = tempfile::tempdir().expect("temporary store");
-            let path = directory.path().join("data.rdb");
-            {
-                let store = UnifiedStore::open(&path).expect("create store");
-                store.create_collection("rows").expect("create collection");
-                store.persist().expect("persist baseline");
-            }
-            let wal_path = reddb_file::layout::unified_wal_path(&path);
-            let record_end;
-            {
-                let mut writer = WalWriter::open(&wal_path).expect("open WAL");
-                writer
-                    .append(&WalRecord::PageOwnership {
-                        record: reddb_file::page_ownership_journal::PageOwnershipRecord::Reserve {
-                            epoch: 1,
-                            page_id: 67,
-                        },
-                    })
-                    .expect("append ownership intent");
-                writer.sync().expect("sync ownership intent");
-                record_end = writer.current_lsn();
-            }
+            let (_dir, path) = tmp_path("data.rdb");
+            init_rows_store(&path);
+            let wal_path = unified_wal_path(&path);
+            let end = {
+                let mut w = WalWriter::open(&wal_path).unwrap();
+                w.append(&po(po_reserve(1, 67))).unwrap();
+                w.sync().unwrap();
+                w.current_lsn()
+            };
             if truncated {
-                let wal = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&wal_path)
-                    .expect("WAL");
-                wal.set_len(record_end - 1).expect("truncate last byte");
-                wal.sync_all().expect("sync truncation");
+                let wal = fs::OpenOptions::new().write(true).open(&wal_path).unwrap();
+                wal.set_len(end - 1).unwrap();
+                wal.sync_all().unwrap();
             }
-            let before = std::fs::read(&path).expect("baseline data");
+            let before = fs::read(&path).unwrap();
             let opened = UnifiedStore::open(&path);
             if truncated {
-                let store = opened.expect("a torn ownership record has no effect to recover");
-                assert!(store.get_collection("rows").is_some());
+                assert!(opened.unwrap().get_collection("rows").is_some());
             } else {
-                let error = match opened {
-                    Ok(_) => panic!("unresolved ownership must prevent opening"),
-                    Err(error) => error,
-                };
-                assert!(
-                    error
-                        .to_string()
-                        .contains("page ownership journal requires recovery"),
-                    "{error}"
-                );
-                assert_eq!(std::fs::read(&path).expect("preserved data"), before);
+                assert!(opened
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("page ownership journal requires recovery"));
+                assert_eq!(fs::read(&path).unwrap(), before);
             }
         }
     }
-
     #[test]
     fn logical_wal_replay_restores_a_deleted_physical_identity() {
         for flat in [false, true] {
-            let store = UnifiedStore::new();
-            store.create_collection("replay").expect("collection");
-            let id = EntityId::new(42);
-            let entity = UnifiedEntity::table_row(id, "replay", 42, vec![Value::Integer(1)]);
+            let s = UnifiedStore::new();
+            s.create_collection("replay").unwrap();
+            let id = eid(42);
+            let e = trow("replay", 42, vec![Value::Integer(1)]);
             if flat {
-                store
-                    .bulk_insert("replay", vec![entity])
-                    .expect("flat seed");
+                s.bulk_insert("replay", vec![e]).unwrap();
             } else {
-                store.insert_auto("replay", entity).expect("hash seed");
+                s.insert_auto("replay", e).unwrap();
             }
-            let metadata = Metadata::with_fields(HashMap::from([(
+            let meta = Metadata::with_fields(HashMap::from([(
                 "source".into(),
                 MetadataValue::String("wal".into()),
             )]));
-            for sequence in 100..104 {
-                let delete = StoreWalAction::DeleteEntityRecord {
+            for seq in 100..104 {
+                let del = StoreWalAction::DeleteEntityRecord {
                     collection: "replay".into(),
                     entity_id: id.raw(),
                 };
-                store
-                    .apply_encoded_store_wal_action(&delete.encode())
-                    .expect("replay delete");
-                let mut restored =
-                    UnifiedEntity::table_row(id, "replay", 42, vec![Value::Integer(2)]);
-                restored.ensure_table_logical_id();
-                restored.sequence_id = sequence;
-                let upsert = StoreWalAction::upsert_entity(
-                    "replay",
-                    &restored,
-                    Some(&metadata),
-                    store.format_version(),
-                );
-                store
-                    .apply_encoded_store_wal_action(&upsert.encode())
-                    .expect("replay upsert");
-                let manager = store.get_collection("replay").expect("restored collection");
-                let stored = manager.get(id).expect("restored entity is readable");
-                assert_eq!(store.entity_cache_stats().entries, 0);
-                assert_eq!(manager.count(), 1);
-                assert_eq!(manager.query_all(|_| true).len(), 1);
-                assert_eq!(stored.sequence_id, sequence);
+                s.apply_encoded_store_wal_action(&del.encode()).unwrap();
+                let mut rest = trow("replay", 42, vec![Value::Integer(2)]);
+                rest.ensure_table_logical_id();
+                rest.sequence_id = seq;
+                let up =
+                    StoreWalAction::upsert_entity("replay", &rest, Some(&meta), s.format_version());
+                s.apply_encoded_store_wal_action(&up.encode()).unwrap();
+                let mgr = s.get_collection("replay").unwrap();
+                let stored = mgr.get(id).unwrap();
+                assert_eq!(s.entity_cache_stats().entries, 0);
+                assert_eq!(mgr.count(), 1);
+                assert_eq!(mgr.query_all(|_| true).len(), 1);
+                assert_eq!(stored.sequence_id, seq);
                 assert_eq!(
                     UnifiedStore::serialize_entity_record(
                         &stored,
-                        manager.get_metadata(id).as_ref(),
-                        store.format_version()
+                        mgr.get_metadata(id).as_ref(),
+                        s.format_version()
                     ),
-                    UnifiedStore::serialize_entity_record(
-                        &restored,
-                        Some(&metadata),
-                        store.format_version()
-                    )
+                    UnifiedStore::serialize_entity_record(&rest, Some(&meta), s.format_version())
                 );
-                assert!(store.get_any(id).is_some());
+                assert!(s.get_any(id).is_some());
             }
         }
     }
-
     fn embedded_fixture(
         mode: DurabilityMode,
-        background_bytes: usize,
+        bg_bytes: usize,
     ) -> (tempfile::TempDir, PathBuf, UnifiedStore) {
-        let directory = tempfile::tempdir().expect("directory");
-        let path = directory.path().join("data.rdb");
-        let mut store =
+        let (dir, path) = tmp_path("data.rdb");
+        let mut s =
             UnifiedStore::with_config(UnifiedStoreConfig::default().with_durability_mode(mode));
-        store.create_collection("keys").expect("collection");
+        s.create_collection("keys").unwrap();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        let aux: Vec<u8> = (0..background_bytes)
+        let aux: Vec<u8> = (0..bg_bytes)
             .map(|_| {
                 seed = seed
                     .wrapping_mul(6364136223846793005)
@@ -8015,737 +6915,408 @@ mod tests {
                 (seed >> 33) as u8
             })
             .collect();
-        store.set_aux_metadata(aux);
-        crate::storage::EmbeddedRdbArtifact::create_with_snapshot(
-            &path,
-            &store.to_binary_dump_bytes().expect("encode test snapshot"),
-        )
-        .expect("snapshot");
-        store.config.embedded_wal_path = Some(path.clone());
-        (directory, path, store)
+        s.set_aux_metadata(aux);
+        EmbeddedRdbArtifact::create_with_snapshot(&path, &s.to_binary_dump_bytes().unwrap())
+            .unwrap();
+        s.config.embedded_wal_path = Some(path.clone());
+        (dir, path, s)
     }
-
     #[test]
     fn embedded_stale_full_result_does_not_checkpoint_reclaimed_space() {
-        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            let (_directory, path, store) = embedded_fixture(mode, 0);
-            store
-                .append_embedded_store_wal_actions(&[StoreWalAction::CreateCollection {
-                    name: "keys".into(),
-                }])
-                .expect("another writer appended after reclaiming space");
-            let before = crate::storage::EmbeddedRdbArtifact::open(&path).expect("before");
-            let payloads = vec![StoreWalAction::CreateCollection {
-                name: "after".into(),
-            }
-            .encode()];
-            let length = crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads)
-                .expect("encoded length");
-            store
-                .recover_full_embedded_wal(&path, &payloads, length)
-                .expect("revalidate after acquiring publication");
-            let after = crate::storage::EmbeddedRdbArtifact::open(&path).expect("after");
+        for mode in [Strict, Grouped] {
+            let (_dir, path, s) = embedded_fixture(mode, 0);
+            s.append_embedded_store_wal_actions(&[create_col("keys")])
+                .unwrap();
+            let before = EmbeddedRdbArtifact::open(&path).unwrap();
+            let payloads = vec![create_col("after").encode()];
+            let len = EmbeddedRdbArtifact::wal_payloads_encoded_len(&payloads).unwrap();
+            s.recover_full_embedded_wal(&path, &payloads, len).unwrap();
+            let after = EmbeddedRdbArtifact::open(&path).unwrap();
             assert_eq!(
-                after.selected_superblock.generation, before.selected_superblock.generation,
-                "only the V3 single-barrier retry is published, without an unnecessary checkpoint"
+                after.selected_superblock.generation,
+                before.selected_superblock.generation
             );
             assert_eq!(
                 after.manifest.wal_live_bytes,
-                before.manifest.wal_live_bytes + length
+                before.manifest.wal_live_bytes + len
             );
             assert_eq!(
-                crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&after)
-                    .expect("both appends retained")
+                EmbeddedRdbArtifact::read_wal_payloads(&after)
+                    .unwrap()
                     .len(),
                 2
             );
         }
     }
-
     #[test]
     fn embedded_full_wal_reserves_bounded_headroom_for_populated_store() {
-        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            let (_directory, path, store) = embedded_fixture(mode, 2 * 1024 * 1024);
-            let initial = crate::storage::EmbeddedRdbArtifact::open(&path).expect("initial");
-            let action = StoreWalAction::CreateCollection {
-                name: "keys".into(),
+        for mode in [Strict, Grouped] {
+            let (_dir, path, s) = embedded_fixture(mode, 2 * 1024 * 1024);
+            let init = EmbeddedRdbArtifact::open(&path).unwrap();
+            let act = create_col("keys");
+            let len = |n: usize| {
+                EmbeddedRdbArtifact::wal_payloads_encoded_len(&vec![act.encode(); n]).unwrap()
             };
-            let length = |copies: usize| {
-                crate::storage::EmbeddedRdbArtifact::wal_payloads_encoded_len(&vec![
-                    action.encode();
-                    copies
-                ])
-                .expect("encoded length")
-            };
-            let free = initial.manifest.wal_region_bytes - length(2);
-            let copies = 2 + (free / (length(3) - length(2))) as usize;
-            crate::storage::EmbeddedRdbArtifact::append_wal_payloads(
-                &path,
-                &vec![action.encode(); copies],
-            )
-            .expect("fill the initial region with valid records");
-            store
-                .append_embedded_store_wal_actions(&[action])
-                .expect("overflow");
-            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("checkpoint");
-            assert_eq!(open.manifest.wal_region_bytes, 1024 * 1024);
-            let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
-                .expect("snapshot")
-                .expect("populated image");
-            let recovered =
-                UnifiedStore::load_from_bytes_with_config(&snapshot, UnifiedStoreConfig::default())
-                    .expect("recover snapshot");
-            for payload in
-                crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("WAL")
-            {
-                recovered
-                    .apply_encoded_store_wal_action(&payload)
-                    .expect("replay");
-            }
+            let copies =
+                2 + ((init.manifest.wal_region_bytes - len(2)) / (len(3) - len(2))) as usize;
+            EmbeddedRdbArtifact::append_wal_payloads(&path, &vec![act.encode(); copies]).unwrap();
+            s.append_embedded_store_wal_actions(&[act]).unwrap();
             assert_eq!(
-                recovered.resident.aux_metadata.read().len(),
-                2 * 1024 * 1024
+                EmbeddedRdbArtifact::open(&path)
+                    .unwrap()
+                    .manifest
+                    .wal_region_bytes,
+                1024 * 1024
             );
-            assert!(recovered.get_collection("keys").is_some());
+            let rec = recover_embedded(&path);
+            assert_eq!(rec.resident.aux_metadata.read().len(), 2 * 1024 * 1024);
+            assert!(rec.get_collection("keys").is_some());
         }
     }
-
     #[test]
     fn embedded_wide_autocommit_amortizes_snapshots_and_recovers_the_tail() {
-        use crate::storage::EmbeddedRdbArtifact;
-
         fn row(id: u64) -> UnifiedEntity {
             let text: String = (0..512).map(|n| replay_crash_payload(id, n)).collect();
-            UnifiedEntity::table_row(EntityId::new(id), "keys", id, vec![Value::text(text)])
+            trow("keys", id, vec![Value::text(text)])
         }
-
-        for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
-            let (_directory, path, store) = embedded_fixture(mode, 3 * 1024 * 1024);
+        for mode in [Strict, Grouped] {
+            let (_dir, path, s) = embedded_fixture(mode, 3 * 1024 * 1024);
             let manifest = || {
                 EmbeddedRdbArtifact::open_strict_manifest(&path)
                     .unwrap()
                     .manifest
             };
             assert_eq!(manifest().wal_region_bytes, 64 * 1024);
-            store.insert("keys", row(1)).unwrap();
+            s.insert("keys", row(1)).unwrap();
             let first = manifest();
             assert_eq!(first.wal_live_bytes, 0);
             assert_eq!(first.wal_region_bytes, 2 * 1024 * 1024);
-            let mut previous = first;
-            let mut id = 1;
+            let (mut prev, mut id) = (first, 1);
             loop {
                 id += 1;
-                assert!(id <= 20, "fixture must cross the expanded region");
-                store.insert("keys", row(id)).unwrap();
+                assert!(id <= 20);
+                s.insert("keys", row(id)).unwrap();
                 let now = manifest();
-                if now.snapshot_offset != previous.snapshot_offset {
-                    assert!(previous.wal_live_bytes > EMBEDDED_WAL_HEADROOM_LIMIT);
+                if now.snapshot_offset != prev.snapshot_offset {
+                    assert!(prev.wal_live_bytes > EMBEDDED_WAL_HEADROOM_LIMIT);
                     assert_eq!(now.wal_live_bytes, 0);
                     assert!(now.snapshot_offset >= now.wal_region_offset + now.wal_region_bytes);
                     break;
                 }
-                previous = now;
+                prev = now;
             }
             id += 1;
-            store.insert("keys", row(id)).unwrap();
-            let open = EmbeddedRdbArtifact::open(&path).unwrap();
-            assert!(open.manifest.wal_live_bytes > 0);
-            let snapshot = EmbeddedRdbArtifact::read_snapshot(&open).unwrap().unwrap();
-            let recovered =
-                UnifiedStore::load_from_bytes_with_config(&snapshot, UnifiedStoreConfig::default())
-                    .unwrap();
-            for payload in EmbeddedRdbArtifact::read_wal_payloads(&open).unwrap() {
-                recovered.apply_encoded_store_wal_action(&payload).unwrap();
-            }
-            assert_eq!(
-                recovered.get_collection("keys").unwrap().count(),
-                id as usize
+            s.insert("keys", row(id)).unwrap();
+            assert!(
+                EmbeddedRdbArtifact::open(&path)
+                    .unwrap()
+                    .manifest
+                    .wal_live_bytes
+                    > 0
             );
+            let rec = recover_embedded(&path);
+            assert_eq!(col_count(&rec, "keys"), id as usize);
             for key in 1..=id {
-                let actual = recovered.get("keys", EntityId::new(key)).unwrap();
-                assert!(actual.data == row(key).data, "row {key} diverged");
+                assert!(rec.get("keys", eid(key)).unwrap().data == row(key).data);
             }
         }
     }
-
     #[test]
     fn embedded_grouped_overwrites_recover_across_repeated_full_wal_regions() {
         fn row(writer: usize, round: usize) -> UnifiedEntity {
-            let mut state = (writer as u64 + 1) * 31 + round as u64 * 13;
+            let mut st = (writer as u64 + 1) * 31 + round as u64 * 13;
             let payload: String = (0..4096)
                 .map(|_| {
-                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    char::from(b'!' + ((state >> 24) % 90) as u8)
+                    st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                    char::from(b'!' + ((st >> 24) % 90) as u8)
                 })
                 .collect();
-            let mut entity = UnifiedEntity::table_row(EntityId::new(0), "keys", 0, vec![]);
-            entity.data = EntityData::Row(RowData::with_names(
+            named_row(
+                "keys",
+                0,
                 vec![
                     Value::text(format!("k{writer}")),
                     Value::text(format!("{round}:{payload}")),
                 ],
-                vec!["key".into(), "value".into()],
-            ));
-            entity
+                &["key", "value"],
+            )
         }
-        let (_directory, path, store) =
-            embedded_fixture(DurabilityMode::WalDurableGrouped, 2 * 1024 * 1024);
+        let (_dir, path, s) = embedded_fixture(Grouped, 2 * 1024 * 1024);
         assert!(
-            StoreWalAction::upsert_entity("keys", &row(0, 0), None, store.format_version())
+            StoreWalAction::upsert_entity("keys", &row(0, 0), None, s.format_version())
                 .encode()
                 .len()
-                >= 2048,
-            "fixture must exert physical WAL pressure after value compression"
+                >= 2048
         );
         let mut ids: Vec<_> = (0..8)
-            .map(|writer| {
-                store
-                    .write_keyed_row("keys", row(writer, 0), None, None)
-                    .expect("seed")
-            })
+            .map(|w| s.write_keyed_row("keys", row(w, 0), None, None).unwrap())
             .collect();
-        let initial = crate::storage::EmbeddedRdbArtifact::open(&path).expect("initial roots");
-        let mut previous_snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&initial)
-            .expect("initial snapshot")
-            .expect("image");
+        let init = EmbeddedRdbArtifact::open(&path).unwrap();
+        let mut prev_snap = EmbeddedRdbArtifact::read_snapshot(&init).unwrap().unwrap();
         for wave in 0..3 {
             let barrier = Barrier::new(ids.len());
-            ids = std::thread::scope(|scope| {
-                let workers: Vec<_> = ids
+            ids = thread::scope(|scope| {
+                let ws: Vec<_> = ids
                     .iter()
                     .enumerate()
-                    .map(|(writer, previous)| {
-                        let store = &store;
-                        let barrier = &barrier;
+                    .map(|(w, prev)| {
+                        let (s, b) = (&s, &barrier);
                         scope.spawn(move || {
-                            barrier.wait();
-                            let mut id = *previous;
-                            for round in 0..64 {
-                                id = store
-                                    .write_keyed_row(
-                                        "keys",
-                                        row(writer, wave * 64 + round),
-                                        None,
-                                        Some(id),
-                                    )
-                                    .expect("durable overwrite");
+                            b.wait();
+                            let mut id = *prev;
+                            for r in 0..64 {
+                                id = s
+                                    .write_keyed_row("keys", row(w, wave * 64 + r), None, Some(id))
+                                    .unwrap();
                             }
                             id
                         })
                     })
                     .collect();
-                workers
-                    .into_iter()
-                    .map(|worker| worker.join().expect("writer"))
-                    .collect()
+                ws.into_iter().map(|w| w.join().unwrap()).collect()
             });
-            let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("wave roots");
+            let open = EmbeddedRdbArtifact::open(&path).unwrap();
             assert_eq!(open.manifest.wal_region_bytes, EMBEDDED_WAL_HEADROOM_LIMIT);
-            let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
-                .expect("wave snapshot")
-                .expect("image");
-            assert!(snapshot != previous_snapshot, "wave {wave} must checkpoint");
-            previous_snapshot = snapshot;
+            let snap = EmbeddedRdbArtifact::read_snapshot(&open).unwrap().unwrap();
+            assert!(snap != prev_snap);
+            prev_snap = snap;
         }
-        let open = crate::storage::EmbeddedRdbArtifact::open(&path).expect("recover roots");
-        let snapshot = crate::storage::EmbeddedRdbArtifact::read_snapshot(&open)
-            .expect("snapshot")
-            .expect("image");
-        let recovered =
-            UnifiedStore::load_from_bytes_with_config(&snapshot, UnifiedStoreConfig::default())
-                .expect("snapshot replay");
-        for payload in crate::storage::EmbeddedRdbArtifact::read_wal_payloads(&open).expect("WAL") {
-            recovered
-                .apply_encoded_store_wal_action(&payload)
-                .expect("WAL replay");
-        }
-        assert_eq!(recovered.get_collection("keys").expect("keys").count(), 8);
-        for (writer, id) in ids.iter().enumerate() {
-            let entity = recovered
-                .get("keys", *id)
-                .expect("last acknowledged version");
+        let rec = recover_embedded(&path);
+        assert_eq!(col_count(&rec, "keys"), 8);
+        for (w, id) in ids.iter().enumerate() {
             assert_eq!(
-                entity.data.as_row().expect("row").get_field("value"),
-                row(writer, 191)
+                rec.get("keys", *id)
+                    .unwrap()
                     .data
                     .as_row()
-                    .expect("expected row")
-                    .get_field("value")
+                    .unwrap()
+                    .get_field("value"),
+                row(w, 191).data.as_row().unwrap().get_field("value")
             );
         }
     }
-
     #[test]
     fn b73_corrupt_subaction_in_tx_batch_envelope_applies_zero_actions() {
-        let (_directory, _path, store) = embedded_fixture(DurabilityMode::WalDurableGrouped, 0);
-        store.create_collection("items").expect("create collection");
-        let make_row = |id: u64| {
-            let entity = UnifiedEntity::table_row(
-                EntityId::new(id),
+        let (_dir, _path, s) = embedded_fixture(Grouped, 0);
+        s.create_collection("items").unwrap();
+        let mk = |id: u64| {
+            upsert_act(
                 "items",
-                id,
-                vec![Value::Integer(id as i64)],
-            );
-            StoreWalAction::upsert_entity("items", &entity, None, store.format_version()).encode()
+                &trow("items", id, vec![Value::Integer(id as i64)]),
+                s.format_version(),
+            )
+            .encode()
         };
-        let valid_1 = make_row(1);
-        let valid_2 = make_row(2);
-        let corrupt_3 = vec![reddb_file::STORE_WAL_ACTION_VERSION, 99u8];
-        let bad_envelope =
-            reddb_file::encode_store_wal_tx_batch(&[valid_1.clone(), valid_2.clone(), corrupt_3])
-                .expect("encode envelope");
-        assert!(
-            store.apply_encoded_store_wal_action(&bad_envelope).is_err(),
-            "envelope with corrupt 3rd sub-action must fail replay"
-        );
-        assert_eq!(
-            store.get_collection("items").expect("collection").count(),
-            0,
-            "zero sub-actions may be applied when any sub-action in the envelope fails decode"
-        );
-
-        let good_envelope =
-            reddb_file::encode_store_wal_tx_batch(&[valid_1, valid_2]).expect("good envelope");
-        store
-            .apply_encoded_store_wal_action(&good_envelope)
-            .expect("good envelope applies atomically");
-        assert_eq!(
-            store.get_collection("items").expect("collection").count(),
-            2
-        );
+        let (v1, v2) = (mk(1), mk(2));
+        let bad = rf::encode_store_wal_tx_batch(&[
+            v1.clone(),
+            v2.clone(),
+            vec![rf::STORE_WAL_ACTION_VERSION, 99u8],
+        ])
+        .unwrap();
+        assert!(s.apply_encoded_store_wal_action(&bad).is_err());
+        assert_eq!(col_count(&s, "items"), 0);
+        let good = rf::encode_store_wal_tx_batch(&[v1, v2]).unwrap();
+        s.apply_encoded_store_wal_action(&good).unwrap();
+        assert_eq!(col_count(&s, "items"), 2);
     }
-
     #[test]
     fn b72b_embedded_wal_growth_policy_unit_controls() {
+        const KB: u64 = 1024;
+        const MB: u64 = 1024 * 1024;
+        let cap = compute_embedded_wal_growth_capacity;
+        assert_eq!(cap(8 * KB, 250, true, 1, 64 * KB, None), 8 * KB);
         assert_eq!(
-            compute_embedded_wal_growth_capacity(8 * 1024, 250, true, 1, 64 * 1024, None),
-            8 * 1024
-        );
-        assert_eq!(
-            compute_embedded_wal_growth_capacity(2 * 1024 * 1024, 56, false, 1, 64 * 1024, None,),
+            cap(2 * MB, 56, false, 1, 64 * KB, None),
             EMBEDDED_WAL_HEADROOM_LIMIT
         );
         assert_eq!(
-            compute_embedded_wal_growth_capacity(
-                2 * 1024 * 1024,
-                4 * 1024,
-                true,
-                3,
-                EMBEDDED_WAL_HEADROOM_LIMIT,
-                None,
-            ),
+            cap(2 * MB, 4 * KB, true, 3, EMBEDDED_WAL_HEADROOM_LIMIT, None),
+            EMBEDDED_WAL_HEADROOM_LIMIT
+        );
+        assert_eq!(cap(3 * MB, 307 * KB, true, 1, 64 * KB, None), 3 * MB / 2);
+        let first = cap(200 * KB, 35 * KB, true, 1, 64 * KB, None);
+        assert!(first > EMBEDDED_WAL_HEADROOM_LIMIT && first <= 2 * EMBEDDED_WAL_HEADROOM_LIMIT);
+        assert_eq!(
+            cap(400 * KB, 35 * KB, true, 2, 2 * MB, None),
+            EMBEDDED_WAL_DYNAMIC_MAX_BYTES
+        );
+        assert_eq!(
+            cap(800 * KB, 35 * KB, true, 5, 8 * MB, None),
+            EMBEDDED_WAL_DYNAMIC_MAX_BYTES
+        );
+        assert_eq!(
+            cap(400 * KB, 35 * KB, true, 2, 2 * MB, Some(32 * MB)),
             EMBEDDED_WAL_HEADROOM_LIMIT
         );
         assert_eq!(
-            compute_embedded_wal_growth_capacity(
-                3 * 1024 * 1024,
-                307 * 1024,
-                true,
-                1,
-                64 * 1024,
-                None,
-            ),
-            3 * 1024 * 1024 / 2
+            cap(400 * KB, 35 * KB, true, 2, 2 * MB, Some(128 * MB)),
+            4 * MB
         );
-        let first =
-            compute_embedded_wal_growth_capacity(200 * 1024, 35 * 1024, true, 1, 64 * 1024, None);
-        assert!(
-            first > EMBEDDED_WAL_HEADROOM_LIMIT && first <= 2 * EMBEDDED_WAL_HEADROOM_LIMIT,
-            "first multi-row overflow should request >1 MiB..=2 MiB, got {first}"
-        );
-        let second = compute_embedded_wal_growth_capacity(
-            400 * 1024,
-            35 * 1024,
-            true,
-            2,
-            2 * 1024 * 1024,
-            None,
-        );
-        assert_eq!(second, EMBEDDED_WAL_DYNAMIC_MAX_BYTES);
-        let capped = compute_embedded_wal_growth_capacity(
-            800 * 1024,
-            35 * 1024,
-            true,
-            5,
-            8 * 1024 * 1024,
-            None,
-        );
-        assert_eq!(capped, EMBEDDED_WAL_DYNAMIC_MAX_BYTES);
-        assert_eq!(
-            compute_embedded_wal_growth_capacity(
-                400 * 1024,
-                35 * 1024,
-                true,
-                2,
-                2 * 1024 * 1024,
-                Some(32 * 1024 * 1024),
-            ),
-            EMBEDDED_WAL_HEADROOM_LIMIT
-        );
-        assert_eq!(
-            compute_embedded_wal_growth_capacity(
-                400 * 1024,
-                35 * 1024,
-                true,
-                2,
-                2 * 1024 * 1024,
-                Some(128 * 1024 * 1024),
-            ),
-            4 * 1024 * 1024
-        );
-        assert_eq!(
-            compute_embedded_wal_growth_capacity(
-                512 * 1024,
-                12 * 1024 * 1024,
-                false,
-                1,
-                64 * 1024,
-                None,
-            ),
-            12 * 1024 * 1024
-        );
+        assert_eq!(cap(512 * KB, 12 * MB, false, 1, 64 * KB, None), 12 * MB);
     }
-
     #[test]
     fn b72b_retire_and_detach_pages_coalesce_chunks_behind_single_fsync() {
-        use crate::storage::engine::pager::PageOwnershipRecorder;
-        use reddb_file::page_ownership_journal::PageOwnershipRecord;
-
-        for mode in [
-            DurabilityMode::Strict,
-            DurabilityMode::WalDurableGrouped,
-            DurabilityMode::Async,
-        ] {
-            let directory = tempfile::tempdir().expect("temporary store");
-            let wal_path = directory.path().join("ownership_batch.wal");
-            let coordinator = Arc::new(
-                StoreCommitCoordinator::open(&wal_path, mode, GroupCommitOptions::default())
-                    .expect("open WAL"),
-            );
-            let recorder =
-                StoreOwnershipRecorder::begin(Arc::clone(&coordinator), 11).expect("begin epoch");
+        for mode in [Strict, Grouped, Async] {
+            let (_dir, wal) = tmp_path("ownership_batch.wal");
+            let c = Arc::new(open_coord(&wal, mode));
+            let rec = StoreOwnershipRecorder::begin(Arc::clone(&c), 11).unwrap();
             let pages: Vec<u32> = (100..1124).collect();
-
-            let before_retire = coordinator.fsync_count();
-            recorder.retire_pages(&pages).expect("retire 1024 pages");
-            assert_eq!(
-                coordinator.fsync_count(),
-                before_retire + 1,
-                "retiring 4x256 chunks must issue ONE durability sync ({mode:?})"
-            );
-
-            let before_detach = coordinator.fsync_count();
-            recorder
-                .detach_free_pages(&pages)
-                .expect("detach 1024 pages");
-            assert_eq!(
-                coordinator.fsync_count(),
-                before_detach + 1,
-                "detaching 4x256 chunks must issue ONE durability sync ({mode:?})"
-            );
-            let records: Vec<_> = WalReader::open(&wal_path)
-                .expect("read WAL")
-                .iter()
-                .map(|item| item.expect("WAL record").1)
-                .collect();
-            assert_eq!(records.len(), 1 + pages.len() * 2, "{mode:?}");
-            assert_eq!(
-                records[0],
-                WalRecord::PageOwnership {
-                    record: PageOwnershipRecord::Begin { epoch: 11 }
-                }
-            );
-            for (idx, &page_id) in pages.iter().enumerate() {
+            let before_ret = c.fsync_count();
+            rec.retire_pages(&pages).unwrap();
+            assert_eq!(c.fsync_count(), before_ret + 1);
+            let before_det = c.fsync_count();
+            rec.detach_free_pages(&pages).unwrap();
+            assert_eq!(c.fsync_count(), before_det + 1);
+            let recs = read_wal(&wal);
+            assert_eq!(recs.len(), 1 + pages.len() * 2);
+            assert_eq!(recs[0], po(po_begin(11)));
+            for (idx, &p) in pages.iter().enumerate() {
+                assert_eq!(recs[1 + idx], po(po_retire(11, p)));
                 assert_eq!(
-                    records[1 + idx],
-                    WalRecord::PageOwnership {
-                        record: PageOwnershipRecord::Retire { epoch: 11, page_id }
-                    }
-                );
-                assert_eq!(
-                    records[1 + pages.len() + idx],
-                    WalRecord::PageOwnership {
-                        record: PageOwnershipRecord::DetachFree { epoch: 11, page_id }
-                    }
+                    recs[1 + pages.len() + idx],
+                    po(PageOwnershipRecord::DetachFree {
+                        epoch: 11,
+                        page_id: p
+                    })
                 );
             }
         }
     }
-
     #[test]
     fn b72b_truncate_through_skips_redundant_syncs_and_truncates_on_clean_lanes() {
-        let directory = tempfile::tempdir().expect("temporary store");
-        let wal_path = directory.path().join("striped.wal");
-        let coordinator = StoreCommitCoordinator::open_with_options(
-            &wal_path,
-            DurabilityMode::WalDurableGrouped,
+        let (_dir, wal) = tmp_path("striped.wal");
+        let c = StoreCommitCoordinator::open_with_options(
+            &wal,
+            Grouped,
             GroupCommitOptions::default(),
             4,
             None,
         )
-        .expect("open 4-lane WAL");
-        coordinator
-            .append_actions(&[StoreWalAction::CreateCollection {
-                name: "striped_test".into(),
-            }])
-            .expect("append lane 0");
-        let boundary = coordinator.checkpoint_boundary();
-        for lane in &coordinator.lanes[1..] {
-            let wal = lane.wal.lock();
-            assert_eq!(wal.current_lsn(), reddb_file::WAL_FILE_HEADER_BYTES as u64);
-            assert_eq!(wal.durable_lsn(), reddb_file::WAL_FILE_HEADER_BYTES as u64);
+        .unwrap();
+        c.append_actions(&[create_col("striped_test")]).unwrap();
+        let boundary = c.checkpoint_boundary();
+        let hdr = WAL_FILE_HEADER_BYTES as u64;
+        for lane in &c.lanes[1..] {
+            let w = lane.wal.lock();
+            assert_eq!(w.current_lsn(), hdr);
+            assert_eq!(w.durable_lsn(), hdr);
         }
-        coordinator
-            .truncate_through(boundary, true)
-            .expect("truncate across striped lanes");
-        assert_eq!(
-            coordinator.primary().wal.lock().current_lsn(),
-            reddb_file::WAL_FILE_HEADER_BYTES as u64
-        );
-        coordinator
-            .append_actions(&[StoreWalAction::CreateCollection {
-                name: "after_truncate".into(),
-            }])
-            .expect("follow-up append after clean-lane truncate");
-        let records: Vec<_> = WalReader::open(&wal_path)
-            .expect("read post-truncate WAL")
-            .iter()
-            .map(|item| item.expect("record").1)
-            .collect();
-        assert!(!records.is_empty());
+        c.truncate_through(boundary, true).unwrap();
+        assert_eq!(c.primary().wal.lock().current_lsn(), hdr);
+        c.append_actions(&[create_col("after_truncate")]).unwrap();
+        assert!(!read_wal(&wal).is_empty());
     }
-
     fn env_lock() -> &'static StdMutex<()> {
         static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| StdMutex::new(()))
     }
-
     fn temp_wal(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = reddb_file::layout::store_commit_coord_temp_wal_path(
+        let path = rf::layout::store_commit_coord_temp_wal_path(
             &std::env::temp_dir(),
             name,
             std::process::id(),
             nanos,
         );
-        let _ = std::fs::remove_file(&path);
+        let _ = fs::remove_file(&path);
         path
     }
-
     fn replay_crash_payload(id: u64, round: u64) -> String {
-        let mut state = id * 31 + round * 13 + 1;
+        let mut st = id * 31 + round * 13 + 1;
         (0..600)
             .map(|_| {
-                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                char::from(b'!' + ((state >> 24) % 90) as u8)
+                st = st.wrapping_mul(1664525).wrapping_add(1013904223);
+                char::from(b'!' + ((st >> 24) % 90) as u8)
             })
             .collect()
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_replay_reclaims_unpublished_pages() {
         interrupted_replay_reclaims_pages(false, false);
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_replay_reclaims_durable_unpublished_pages() {
         interrupted_replay_reclaims_pages(false, true);
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_replay_preserves_published_pages() {
         interrupted_replay_reclaims_pages(true, false);
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_checkpoint_reclaims_unpublished_pages() {
-        const CHILD_PATH: &str = "REDDB_EXPERIMENTAL_CHECKPOINT_REBUILD_PATH";
-        let config = || {
-            UnifiedStoreConfig::default()
-                .with_durability_mode(DurabilityMode::Strict)
-                .with_page_cache_slots(4)
-        };
-        if let Some(path) = std::env::var_os(CHILD_PATH) {
-            let store = UnifiedStore::open_with_config(path, config()).unwrap();
-            for id in 1..=200 {
-                let entity = UnifiedEntity::table_row(
-                    EntityId::new(id),
-                    "rows",
-                    id,
-                    vec![Value::text(replay_crash_payload(id, 8))],
-                );
-                let record =
-                    UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11);
-                store.apply_replayed_upsert("rows", &record, false).unwrap();
-            }
-            store.persist().expect("must exit during checkpoint");
-            panic!("checkpoint rebuild hook was not reached");
+        const CHILD: &str = "REDDB_EXPERIMENTAL_CHECKPOINT_REBUILD_PATH";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let s = open_strict(Path::new(&path));
+            replay_upsert_rows(&s, 200, 8);
+            s.persist().unwrap();
+            panic!();
         }
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("data.rdb");
-        {
-            let store = UnifiedStore::open_with_config(&path, config()).unwrap();
-            store.create_collection("rows").unwrap();
-            for id in 1..=200 {
-                store
-                    .insert(
-                        "rows",
-                        UnifiedEntity::table_row(
-                            EntityId::new(id),
-                            "rows",
-                            id,
-                            vec![Value::text(format!("initial-{id}"))],
-                        ),
-                    )
-                    .unwrap();
-            }
-            store.persist().unwrap();
-        }
-        let mut first = 0;
-        let mut last = 0;
+        let (_dir, path) = tmp_path("data.rdb");
+        seed_rows(&path, strict_small_cache(), 200);
+        let (mut first, mut last) = (0, 0);
         for cycle in 1..=12 {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "storage::unified::store::commit::tests::interrupted_checkpoint_reclaims_unpublished_pages",
-                    "--nocapture",
-                ])
-                .env(CHILD_PATH, &path)
-                .env("REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD", "1")
-                .output()
-                .unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(183),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+            let out = run_this_test(
+                (CHILD, &path),
+                &[("REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD", "1")],
             );
-            assert!(String::from_utf8_lossy(&output.stderr)
+            assert_eq!(out.status.code(), Some(183));
+            assert!(String::from_utf8_lossy(&out.stderr)
                 .contains("experimental checkpoint exit before manifest"));
-            last = std::fs::metadata(&path).unwrap().len();
+            last = fs::metadata(&path).unwrap().len();
             if cycle == 1 {
                 first = last;
             }
             eprintln!("checkpoint_exit_cycle={cycle} data_logical={last}");
         }
-        let recovered = UnifiedStore::open_with_config(&path, config()).unwrap();
-        assert_eq!(recovered.get_collection("rows").unwrap().count(), 200);
-        for id in 1..=200 {
-            assert_eq!(
-                recovered
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::text(format!("initial-{id}"))]
-            );
-        }
-        assert!(last <= first + 2 * crate::storage::engine::PAGE_SIZE as u64,
-            "repeated interrupted checkpoint must bound page growth: first={first}, after_12={last}");
+        let s = open_strict(&path);
+        assert_eq!(col_count(&s, "rows"), 200);
+        assert_rows(&s, 200, |id| format!("initial-{id}"));
+        assert!(last <= first + 2 * crate::storage::engine::PAGE_SIZE as u64);
     }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_checkpoint_with_wal_reclaims_unpublished_pages() {
         use std::os::unix::fs::MetadataExt;
-        const CHILD_PATH: &str = "REDDB_EXPERIMENTAL_CHECKPOINT_WAL_PATH";
+        const CHILD: &str = "REDDB_EXPERIMENTAL_CHECKPOINT_WAL_PATH";
         const ROUND: &str = "REDDB_EXPERIMENTAL_CHECKPOINT_WAL_ROUND";
-        let config = || {
-            UnifiedStoreConfig::default()
-                .with_durability_mode(DurabilityMode::Strict)
-                .with_page_cache_slots(4)
-        };
-        if let Some(path) = std::env::var_os(CHILD_PATH) {
+        if let Some(path) = std::env::var_os(CHILD) {
             let round: u64 = std::env::var(ROUND).unwrap().parse().unwrap();
-            let store = UnifiedStore::open_with_config(path, config()).unwrap();
+            let s = open_strict(Path::new(&path));
             if round > 1 {
-                for id in 1..=200 {
-                    assert_eq!(
-                        store
-                            .get("rows", EntityId::new(id))
-                            .unwrap()
-                            .data
-                            .as_row()
-                            .unwrap()
-                            .columns,
-                        vec![Value::text(replay_crash_payload(id, round - 1))]
-                    );
-                }
+                assert_rows(&s, 200, |id| replay_crash_payload(id, round - 1));
             }
-            let actions: Vec<_> = (1..=200)
-                .map(|id| {
-                    let entity = UnifiedEntity::table_row(
-                        EntityId::new(id),
-                        "rows",
-                        id,
-                        vec![Value::text(replay_crash_payload(id, round))],
-                    );
-                    StoreWalAction::upsert_entity("rows", &entity, None, STORE_VERSION_V11)
-                })
-                .collect();
-            for action in &actions {
-                store.apply_replayed_action(action, false).unwrap();
+            let acts = replay_row_actions(200, round);
+            for a in &acts {
+                s.apply_replayed_action(a, false).unwrap();
             }
-            store
-                .commit
-                .as_ref()
-                .unwrap()
-                .append_actions(&actions)
-                .unwrap();
-            store.persist().expect("must exit during checkpoint");
-            panic!("checkpoint rebuild hook was not reached");
+            s.commit.as_ref().unwrap().append_actions(&acts).unwrap();
+            s.persist().unwrap();
+            panic!();
         }
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("data.rdb");
-        {
-            let store = UnifiedStore::open_with_config(&path, config()).unwrap();
-            store.create_collection("rows").unwrap();
-            for id in 1..=200 {
-                store
-                    .insert(
-                        "rows",
-                        UnifiedEntity::table_row(
-                            EntityId::new(id),
-                            "rows",
-                            id,
-                            vec![Value::text(format!("initial-{id}"))],
-                        ),
-                    )
-                    .unwrap();
-            }
-            store.persist().unwrap();
-        }
-        let mut fourth = 0;
-        let mut last = 0;
+        let (_dir, path) = tmp_path("data.rdb");
+        seed_rows(&path, strict_small_cache(), 200);
+        let (mut fourth, mut last) = (0, 0);
         for round in 1..=12 {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "storage::unified::store::commit::tests::interrupted_checkpoint_with_wal_reclaims_unpublished_pages",
-                    "--nocapture",
-                ])
-                .env(CHILD_PATH, &path)
-                .env(ROUND, round.to_string())
-                .env("REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD", "1")
-                .output().unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(183),
-                "round {round}: {}",
-                String::from_utf8_lossy(&output.stderr)
+            let rs = round.to_string();
+            let out = run_this_test(
+                (CHILD, &path),
+                &[
+                    (ROUND, &rs),
+                    ("REDDB_EXPERIMENTAL_EXIT_DURING_CHECKPOINT_REBUILD", "1"),
+                ],
             );
-            assert!(String::from_utf8_lossy(&output.stderr)
+            assert_eq!(out.status.code(), Some(183));
+            assert!(String::from_utf8_lossy(&out.stderr)
                 .contains("experimental checkpoint exit before manifest"));
-            let meta = std::fs::metadata(&path).unwrap();
+            let meta = fs::metadata(&path).unwrap();
             last = meta.len();
             if round == 4 {
                 fourth = last;
@@ -8755,69 +7326,26 @@ mod tests {
                 meta.blocks() * 512
             );
         }
-        let recovered = UnifiedStore::open_with_config(&path, config()).unwrap();
-        assert_eq!(recovered.get_collection("rows").unwrap().count(), 200);
-        for id in 1..=200 {
-            assert_eq!(
-                recovered
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::text(replay_crash_payload(id, 12))]
-            );
-        }
-        recovered.persist().unwrap();
-        drop(recovered);
-        let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
-        for id in 1..=200 {
-            assert_eq!(
-                reopened
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::text(replay_crash_payload(id, 12))]
-            );
-        }
-        assert!(last <= fourth + 2 * crate::storage::engine::PAGE_SIZE as u64,
-            "repeated interrupted WAL-backed checkpoints must bound page growth: round4={fourth}, round12={last}");
+        let s = open_strict(&path);
+        assert_eq!(col_count(&s, "rows"), 200);
+        assert_rows(&s, 200, |id| replay_crash_payload(id, 12));
+        s.persist().unwrap();
+        drop(s);
+        assert_rows(&open_strict(&path), 200, |id| replay_crash_payload(id, 12));
+        assert!(last <= fourth + 2 * crate::storage::engine::PAGE_SIZE as u64);
     }
-
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn interrupted_retired_reclamation_preserves_reuse() {
-        const CHILD_PATH: &str = "REDDB_EXPERIMENTAL_RETIRED_PATH";
-        fn mutate(store: &UnifiedStore, round: u64) {
-            for id in 1..=200 {
-                let entity = UnifiedEntity::table_row(
-                    EntityId::new(id),
-                    "rows",
-                    id,
-                    vec![Value::text(replay_crash_payload(id, round))],
-                );
-                let record =
-                    UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11);
-                store.apply_replayed_upsert("rows", &record, false).unwrap();
-            }
-        }
-        let config = || {
-            UnifiedStoreConfig::default()
-                .with_durability_mode(DurabilityMode::Strict)
-                .with_page_cache_slots(4)
-        };
-        if let Some(path) = std::env::var_os(CHILD_PATH) {
-            let store = UnifiedStore::open_with_config(path, config()).unwrap();
-            mutate(&store, 2);
-            store.persist().expect("must exit at retired free boundary");
-            panic!("retired free hook was not reached");
+        const CHILD: &str = "REDDB_EXPERIMENTAL_RETIRED_PATH";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let s = open_strict(Path::new(&path));
+            replay_upsert_rows(&s, 200, 2);
+            s.persist().unwrap();
+            panic!();
         }
         let mut reuse = Vec::new();
-        for (label, env_name, exit_code, message) in [
+        for (lbl, env, code, msg) in [
             (
                 "before",
                 "REDDB_EXPERIMENTAL_EXIT_BEFORE_RETIRED_FREE",
@@ -8837,492 +7365,199 @@ mod tests {
                 "experimental exit after retired free",
             ),
         ] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("data.rdb");
-            {
-                let store = UnifiedStore::open_with_config(&path, config()).unwrap();
-                store.create_collection("rows").unwrap();
-                for id in 1..=200 {
-                    store
-                        .insert(
-                            "rows",
-                            UnifiedEntity::table_row(
-                                EntityId::new(id),
-                                "rows",
-                                id,
-                                vec![Value::text(format!("initial-{id}"))],
-                            ),
-                        )
-                        .unwrap();
-                }
-                store.persist().unwrap();
-                mutate(&store, 1);
-                store.persist().unwrap();
-            }
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "storage::unified::store::commit::tests::interrupted_retired_reclamation_preserves_reuse",
-                    "--nocapture",
-                ])
-                .env(CHILD_PATH, &path)
-                .env(env_name, "1")
-                .output().unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(exit_code),
-                "{label}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stderr).contains(message));
+            let (_dir, path) = tmp_path("data.rdb");
+            seed_strict_200_round1(&path);
+            let out = run_this_test((CHILD, &path), &[(env, "1")]);
+            assert_eq!(out.status.code(), Some(code));
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains(msg));
+            eprintln!("retired_reclaim_{lbl} child={}", stderr.trim());
+            let s = open_strict(&path);
+            assert_rows(&s, 200, |id| replay_crash_payload(id, 2));
+            let (before, reused) = probe_page_reuse(s.pager.as_ref().unwrap(), 256);
             eprintln!(
-                "retired_reclaim_{label} child={}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-            let store = UnifiedStore::open_with_config(&path, config()).unwrap();
-            for id in 1..=200 {
-                assert_eq!(
-                    store
-                        .get("rows", EntityId::new(id))
-                        .unwrap()
-                        .data
-                        .as_row()
-                        .unwrap()
-                        .columns,
-                    vec![Value::text(replay_crash_payload(id, 2))]
-                );
-            }
-            let pager = store.pager.as_ref().unwrap();
-            let before_pages = pager.page_count().unwrap();
-            let mut ids = std::collections::HashSet::new();
-            let mut reused = 0;
-            for _ in 0..256 {
-                let page = pager
-                    .allocate_page(crate::storage::engine::page::PageType::BTreeLeaf)
-                    .unwrap();
-                let id = page.page_id();
-                assert!(ids.insert(id), "duplicate allocation");
-                reused += u32::from(id < before_pages);
-                pager.write_page(id, page).unwrap();
-            }
-            pager.sync().unwrap();
-            eprintln!(
-                "retired_reclaim_{label} before_pages={before_pages} reused={reused} appended={}",
+                "retired_reclaim_{lbl} before_pages={before} reused={reused} appended={}",
                 256 - reused
             );
-            drop(store);
-            let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
-            for id in 1..=200 {
-                assert_eq!(
-                    reopened
-                        .get("rows", EntityId::new(id))
-                        .unwrap()
-                        .data
-                        .as_row()
-                        .unwrap()
-                        .columns,
-                    vec![Value::text(replay_crash_payload(id, 2))]
-                );
-            }
+            drop(s);
+            assert_rows(&open_strict(&path), 200, |id| replay_crash_payload(id, 2));
             reuse.push(reused);
         }
-        assert!(
-            reuse[0] >= reuse[2] && reuse[1] >= reuse[2],
-            "recovery must not lose retired pages before allocator publication: before={} enqueued={} after={}",
-            reuse[0],
-            reuse[1],
-            reuse[2]
-        );
+        assert!(reuse[0] >= reuse[2] && reuse[1] >= reuse[2]);
     }
-
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn experimental_retaining_released_root_is_not_recoverable() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("data.rdb");
-        let config = || {
-            UnifiedStoreConfig::default()
-                .with_durability_mode(DurabilityMode::Strict)
-                .with_page_cache_slots(4)
-        };
-        {
-            let store = UnifiedStore::open_with_config(&path, config()).unwrap();
-            store.create_collection("rows").unwrap();
-            for id in 1..=200 {
-                store
-                    .insert(
-                        "rows",
-                        UnifiedEntity::table_row(
-                            EntityId::new(id),
-                            "rows",
-                            id,
-                            vec![Value::text(format!("initial-{id}"))],
-                        ),
-                    )
-                    .unwrap();
-            }
-            store.persist().unwrap();
-            for id in 1..=200 {
-                let entity = UnifiedEntity::table_row(
-                    EntityId::new(id),
-                    "rows",
-                    id,
-                    vec![Value::text(replay_crash_payload(id, 1))],
-                );
-                let record =
-                    UnifiedStore::serialize_entity_record(&entity, None, STORE_VERSION_V11);
-                store.apply_replayed_upsert("rows", &record, false).unwrap();
-            }
-            store.persist().unwrap();
-        }
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "storage::unified::store::commit::tests::interrupted_retired_reclamation_preserves_reuse", "--nocapture"])
-            .env("REDDB_EXPERIMENTAL_RETIRED_PATH", &path)
-            .env("REDDB_EXPERIMENTAL_RETAIN_RELEASED_ROOT", "1")
-            .env("REDDB_EXPERIMENTAL_EXIT_AFTER_RETIRED_FREE", "1")
-            .output().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(185),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
+        let (_dir, path) = tmp_path("data.rdb");
+        seed_strict_200_round1(&path);
+        let out = run_self_test(
+            "storage::unified::store::commit::tests::interrupted_retired_reclamation_preserves_reuse",
+            ("REDDB_EXPERIMENTAL_RETIRED_PATH", &path),
+            &[
+                ("REDDB_EXPERIMENTAL_RETAIN_RELEASED_ROOT", "1"),
+                ("REDDB_EXPERIMENTAL_EXIT_AFTER_RETIRED_FREE", "1"),
+            ],
         );
-        assert!(String::from_utf8_lossy(&output.stderr)
-            .contains("experimental exit after retired free"));
-
-        let original = std::fs::read(&path).expect("read the fault-injected image");
-        let error = UnifiedStore::open_with_config(&path, config())
+        assert_eq!(out.status.code(), Some(185));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("experimental exit after retired free"));
+        let orig = fs::read(&path).unwrap();
+        let err = UnifiedStore::open_with_config(&path, strict_small_cache())
             .err()
-            .expect("opening a released root requires its published generation proof");
-        let StoreError::StorageIntegrity(integrity) = error else {
-            panic!("expected a page integrity error, got {error}");
-        };
-        assert_eq!(integrity.zone, "page");
-        assert_eq!(integrity.detail, "missing published tree generation proof");
-        let retained = format!("experimental retained released root {}", integrity.id);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).lines().any(|line| line == retained),
-            "the rejected page must be one of the released roots retained by the fault: {integrity:?}"
-        );
-        assert!(std::fs::read(&path).expect("read the rejected image") == original);
-    }
-
-    #[cfg(target_os = "linux")]
-    fn interrupted_replay_reclaims_pages(after_publication: bool, force_sync: bool) {
-        use std::os::unix::fs::MetadataExt;
-        const CHILD_PATH: &str = "REDDB_EXPERIMENTAL_REPLAY_REBUILD_PATH";
-        let config = || {
-            UnifiedStoreConfig::default()
-                .with_durability_mode(DurabilityMode::Strict)
-                .with_page_cache_slots(4)
-        };
-        if let Some(path) = std::env::var_os(CHILD_PATH) {
-            let _store = UnifiedStore::open_with_config(path, config())
-                .expect("must exit while replay rebuilds");
-            panic!("replay rebuild hook was not reached");
-        }
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("data.rdb");
-        {
-            let store = UnifiedStore::open_with_config(&path, config()).unwrap();
-            store.create_collection("rows").unwrap();
-            for id in 1..=200 {
-                store
-                    .insert(
-                        "rows",
-                        UnifiedEntity::table_row(
-                            EntityId::new(id),
-                            "rows",
-                            id,
-                            vec![Value::text(format!("initial-{id}"))],
-                        ),
-                    )
-                    .unwrap();
-            }
-            store.persist().unwrap();
-        }
-        {
-            let coordinator = StoreCommitCoordinator::open(
-                reddb_file::layout::unified_wal_path(&path),
-                DurabilityMode::Strict,
-                GroupCommitOptions::default(),
-            )
             .unwrap();
-            let actions = (1..=200)
-                .map(|id| {
-                    let entity = UnifiedEntity::table_row(
-                        EntityId::new(id),
-                        "rows",
-                        id,
-                        vec![Value::text(replay_crash_payload(id, 8))],
-                    );
-                    StoreWalAction::upsert_entity("rows", &entity, None, STORE_VERSION_V11)
-                })
-                .collect::<Vec<_>>();
-            coordinator.append_actions(&actions).unwrap();
+        let StoreError::StorageIntegrity(i) = err else {
+            panic!("{err}");
+        };
+        assert_eq!(i.zone, "page");
+        assert_eq!(i.detail, "missing published tree generation proof");
+        let retained = format!("experimental retained released root {}", i.id);
+        assert!(stderr.lines().any(|l| l == retained));
+        assert!(fs::read(&path).unwrap() == orig);
+    }
+    #[cfg(target_os = "linux")]
+    fn interrupted_replay_reclaims_pages(after_pub: bool, force_sync: bool) {
+        use std::os::unix::fs::MetadataExt;
+        const CHILD: &str = "REDDB_EXPERIMENTAL_REPLAY_REBUILD_PATH";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let _store = open_strict(Path::new(&path));
+            panic!();
         }
-        let snapshot = || {
-            let data = std::fs::metadata(&path).unwrap();
-            let wal = std::fs::metadata(reddb_file::layout::unified_wal_path(&path)).unwrap();
+        let (_dir, path) = tmp_path("data.rdb");
+        seed_rows(&path, strict_small_cache(), 200);
+        open_coord(unified_wal_path(&path), Strict)
+            .append_actions(&replay_row_actions(200, 8))
+            .unwrap();
+        let snap = || {
+            let d = fs::metadata(&path).unwrap();
+            let w = fs::metadata(unified_wal_path(&path)).unwrap();
+            (d.len(), d.blocks() * 512, w.len(), w.blocks() * 512)
+        };
+        let baseline = snap();
+        let (mut prev, mut first_fail) = (baseline, baseline);
+        let (env, msg) = if after_pub {
             (
-                data.len(),
-                data.blocks() * 512,
-                wal.len(),
-                wal.blocks() * 512,
+                "REDDB_EXPERIMENTAL_EXIT_AFTER_REPLAY_PUBLICATION",
+                "experimental replay exit after manifest",
+            )
+        } else {
+            (
+                "REDDB_EXPERIMENTAL_EXIT_DURING_REPLAY_REBUILD",
+                "experimental replay rebuild exit before manifest",
             )
         };
-        let baseline = snapshot();
-        let mut previous = baseline;
-        let mut first_failure = baseline;
         for cycle in 1..=12 {
-            let test_name = if after_publication {
-                "storage::unified::store::commit::tests::interrupted_replay_preserves_published_pages"
-            } else if force_sync {
-                "storage::unified::store::commit::tests::interrupted_replay_reclaims_durable_unpublished_pages"
-            } else {
-                "storage::unified::store::commit::tests::interrupted_replay_reclaims_unpublished_pages"
-            };
-            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-            command
-                .args(["--exact", test_name, "--nocapture"])
-                .env(CHILD_PATH, &path);
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, &path)
+                .env(env, "1");
             if !force_sync {
-                command.env("REDDB_EXPERIMENTAL_REPLAY_NO_SYNC", "1");
+                cmd.env("REDDB_EXPERIMENTAL_REPLAY_NO_SYNC", "1");
             } else {
-                command.env_remove("REDDB_EXPERIMENTAL_REPLAY_NO_SYNC");
+                cmd.env_remove("REDDB_EXPERIMENTAL_REPLAY_NO_SYNC");
             }
-            let message = if after_publication {
-                command.env("REDDB_EXPERIMENTAL_EXIT_AFTER_REPLAY_PUBLICATION", "1");
-                "experimental replay exit after manifest"
-            } else {
-                command.env("REDDB_EXPERIMENTAL_EXIT_DURING_REPLAY_REBUILD", "1");
-                "experimental replay rebuild exit before manifest"
-            };
-            let output = command.output().unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(182),
-                "cycle {cycle}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(String::from_utf8_lossy(&output.stderr).contains(message));
-            let now = snapshot();
-            eprintln!("replay_exit_cycle={cycle} data_logical={} data_allocated={} wal_logical={} wal_allocated={}",now.0,now.1,now.2,now.3);
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(182));
+            assert!(String::from_utf8_lossy(&out.stderr).contains(msg));
+            let now = snap();
+            eprintln!("replay_exit_cycle={cycle} data_logical={} data_allocated={} wal_logical={} wal_allocated={}", now.0, now.1, now.2, now.3);
             if cycle == 1 {
-                first_failure = now;
+                first_fail = now;
             }
-            previous = now;
+            prev = now;
         }
-        let recovered = UnifiedStore::open_with_config(&path, config()).unwrap();
-        assert_eq!(recovered.get_collection("rows").unwrap().count(), 200);
-        for id in 1..=200 {
-            assert_eq!(
-                recovered
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::text(replay_crash_payload(id, 8))]
-            );
-        }
-        let pages = recovered.pager.as_ref().unwrap().page_count().unwrap();
-        let free = recovered.pager.as_ref().unwrap().free_page_count().unwrap();
-        recovered.persist().unwrap();
-        drop(recovered);
-        let final_sizes = snapshot();
-        let reopened = UnifiedStore::open_with_config(&path, config()).unwrap();
-        assert_eq!(reopened.get_collection("rows").unwrap().count(), 200);
-        for id in 1..=200 {
-            assert_eq!(
-                reopened
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::text(replay_crash_payload(id, 8))]
-            );
-        }
-        eprintln!("replay_rebuild baseline={baseline:?} after_12={previous:?} after_recovery_checkpoint={final_sizes:?} pages={pages} free={free}");
-        let pager = reopened.pager.as_ref().unwrap();
-        let before_probe = pager.page_count().unwrap();
-        let mut ids = std::collections::HashSet::new();
-        let mut reused = 0;
-        for _ in 0..256 {
-            let page = pager
-                .allocate_page(crate::storage::engine::page::PageType::BTreeLeaf)
-                .unwrap();
-            let id = page.page_id();
-            assert!(ids.insert(id), "allocator returned the same page twice");
-            reused += u32::from(id < before_probe);
-            pager.write_page(id, page).unwrap();
-        }
-        pager.sync().unwrap();
-        let after_probe = pager.page_count().unwrap();
-        eprintln!("replay_reuse_probe count=256 before_pages={before_probe} after_pages={after_probe} reused={reused} appended={}", 256 - reused);
-        drop(reopened);
-        let verified = UnifiedStore::open_with_config(&path, config()).unwrap();
-        for id in 1..=200 {
-            assert_eq!(
-                verified
-                    .get("rows", EntityId::new(id))
-                    .unwrap()
-                    .data
-                    .as_row()
-                    .unwrap()
-                    .columns,
-                vec![Value::text(replay_crash_payload(id, 8))]
-            );
-        }
-        assert!(
-            previous.0 <= first_failure.0 + 2 * crate::storage::engine::PAGE_SIZE as u64,
-            "repeated interrupted replay must bound page growth: first={}, after_12={}",
-            first_failure.0,
-            previous.0
-        );
+        let s = open_strict(&path);
+        assert_eq!(col_count(&s, "rows"), 200);
+        assert_rows(&s, 200, |id| replay_crash_payload(id, 8));
+        let pages = s.pager.as_ref().unwrap().page_count().unwrap();
+        let free = s.pager.as_ref().unwrap().free_page_count().unwrap();
+        s.persist().unwrap();
+        drop(s);
+        let final_sizes = snap();
+        let s = open_strict(&path);
+        assert_eq!(col_count(&s, "rows"), 200);
+        assert_rows(&s, 200, |id| replay_crash_payload(id, 8));
+        eprintln!("replay_rebuild baseline={baseline:?} after_12={prev:?} after_recovery_checkpoint={final_sizes:?} pages={pages} free={free}");
+        let pager = s.pager.as_ref().unwrap();
+        let (before, reused) = probe_page_reuse(pager, 256);
+        eprintln!("replay_reuse_probe count=256 before_pages={before} after_pages={} reused={reused} appended={}", pager.page_count().unwrap(), 256 - reused);
+        drop(s);
+        assert_rows(&open_strict(&path), 200, |id| replay_crash_payload(id, 8));
+        assert!(prev.0 <= first_fail.0 + 2 * crate::storage::engine::PAGE_SIZE as u64);
     }
-
     #[test]
     fn paged_wal_replay_survives_immediate_process_exit() {
-        const CHILD_PATH: &str = "REDDB_TEST_REPLAY_CRASH_PATH";
-        let config = || UnifiedStoreConfig::default().with_page_cache_slots(4);
-        if let Some(path) = std::env::var_os(CHILD_PATH) {
-            let store = UnifiedStore::open_with_config(path, config()).expect("replay child");
-            assert_eq!(store.get_collection("rows").unwrap().count(), 400);
+        const CHILD: &str = "REDDB_TEST_REPLAY_CRASH_PATH";
+        let cfg = || UnifiedStoreConfig::default().with_page_cache_slots(4);
+        if let Some(path) = std::env::var_os(CHILD) {
+            assert_eq!(col_count(&open_cfg(Path::new(&path), cfg()), "rows"), 400);
             std::process::exit(0);
         }
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("data.rdb");
-        {
-            let store = UnifiedStore::open_with_config(&path, config()).unwrap();
-            store.create_collection("rows").unwrap();
-            for id in 1..=400 {
-                store
-                    .insert(
-                        "rows",
-                        UnifiedEntity::table_row(
-                            EntityId::new(id),
-                            "rows",
-                            id,
-                            vec![Value::text(format!("initial-{id}"))],
-                        ),
-                    )
-                    .unwrap();
-            }
-            store.persist().unwrap();
+        let (_dir, path) = tmp_path("data.rdb");
+        seed_rows(&path, cfg(), 400);
+        let c = open_coord(unified_wal_path(&path), Strict);
+        for round in 0..3 {
+            c.append_actions(&replay_row_actions(400, round)).unwrap();
         }
-        {
-            let coordinator = StoreCommitCoordinator::open(
-                reddb_file::layout::unified_wal_path(&path),
-                DurabilityMode::Strict,
-                GroupCommitOptions::default(),
-            )
-            .unwrap();
-            for round in 0..3 {
-                let actions = (1..=400)
-                    .map(|id| {
-                        let payload = replay_crash_payload(id, round);
-                        let entity = UnifiedEntity::table_row(
-                            EntityId::new(id),
-                            "rows",
-                            id,
-                            vec![Value::text(payload)],
-                        );
-                        StoreWalAction::upsert_entity("rows", &entity, None, STORE_VERSION_V11)
-                    })
-                    .collect::<Vec<_>>();
-                coordinator.append_actions(&actions).unwrap();
-            }
-        }
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "storage::unified::store::commit::tests::paged_wal_replay_survives_immediate_process_exit", "--nocapture"])
-            .env(CHILD_PATH, &path).status().unwrap();
-        assert!(status.success(), "replay process failed");
-        let reopened = UnifiedStore::open_with_config(&path, config())
-            .expect("cold reopen after replay crash");
-        assert_eq!(reopened.get_collection("rows").unwrap().count(), 400);
-        for id in 1..=400 {
-            let entity = reopened
-                .get("rows", EntityId::new(id))
-                .expect("retained entity");
-            let EntityData::Row(row) = entity.data else {
-                panic!("expected row")
-            };
-            assert_eq!(row.columns, vec![Value::text(replay_crash_payload(id, 2))]);
-        }
-        drop(reopened);
-        let stable_bytes = std::fs::metadata(&path).unwrap().len();
-        let repeated = UnifiedStore::open_with_config(&path, config()).unwrap();
-        assert_eq!(repeated.get_collection("rows").unwrap().count(), 400);
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            stable_bytes,
-            "idempotent replay must not allocate another tree generation"
-        );
+        drop(c);
+        let out = run_this_test((CHILD, &path), &[]);
+        assert!(out.status.success());
+        let s = open_cfg(&path, cfg());
+        assert_eq!(col_count(&s, "rows"), 400);
+        assert_rows(&s, 400, |id| replay_crash_payload(id, 2));
+        drop(s);
+        let stable = fs::metadata(&path).unwrap().len();
+        assert_eq!(col_count(&open_cfg(&path, cfg()), "rows"), 400);
+        assert_eq!(fs::metadata(&path).unwrap().len(), stable);
     }
-
     #[test]
     fn checkpoint_reset_waits_for_an_enqueued_commit_acknowledgement() {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
         let path = temp_wal("checkpoint-ack");
-        let coordinator = Arc::new(
-            StoreCommitCoordinator::open(
-                path.clone(),
-                DurabilityMode::WalDurableGrouped,
-                GroupCommitOptions::default(),
-            )
-            .unwrap(),
-        );
+        let c = Arc::new(open_coord(path.clone(), Grouped));
         let (written_tx, written_rx) = std::sync::mpsc::channel();
-        let (enqueued_tx, enqueued_rx) = std::sync::mpsc::channel();
+        let (enq_tx, enq_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
-        let writer_coordinator = Arc::clone(&coordinator);
-        let writer = std::thread::spawn(move || {
-            writer_coordinator.check_write_error().unwrap();
-            let _epoch = writer_coordinator.primary().queue.epoch.read();
-            let action = StoreWalAction::CreateCollection {
-                name: "acknowledged".into(),
-            }
-            .encode();
-            let wal_bytes = action.len() as u64;
+        let wc = Arc::clone(&c);
+        let writer = thread::spawn(move || {
+            wc.check_write_error().unwrap();
+            let _epoch = wc.primary().queue.epoch.read();
+            let act = create_col("acknowledged").encode();
+            let bytes = act.len() as u64;
             let blob = WalRecord::TxCommitBatch {
                 tx_id: 1,
-                actions: vec![action],
+                actions: vec![act],
             }
             .encode();
-            let target_lsn = writer_coordinator.primary().queue.enqueue_bytes(&blob, 1);
-            enqueued_tx.send(()).unwrap();
+            let lsn = wc.primary().queue.enqueue_bytes(&blob, 1);
+            enq_tx.send(()).unwrap();
             resume_rx.recv().unwrap();
-            let result = writer_coordinator
-                .wait_until_durable_on_lane(0, target_lsn, wal_bytes, false, None);
-            written_tx.send(result).unwrap();
+            written_tx
+                .send(wc.wait_until_durable_on_lane(0, lsn, bytes, false, None))
+                .unwrap();
         });
-        enqueued_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let state = coordinator.primary().state.0.lock();
+        enq_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let state = c.primary().state.0.lock();
         resume_tx.send(()).unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (reset_tx, reset_rx) = std::sync::mpsc::channel();
-        let reset_coordinator = Arc::clone(&coordinator);
-        let reset = std::thread::spawn(move || {
+        let rc = Arc::clone(&c);
+        let reset = thread::spawn(move || {
             started_tx.send(()).unwrap();
-            reset_tx.send(reset_coordinator.truncate()).unwrap();
+            reset_tx.send(rc.truncate()).unwrap();
         });
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let deadline = Instant::now() + Duration::from_millis(100);
-        while coordinator.primary().queue.has_pending() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
+        while c.primary().queue.has_pending() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
         }
-        let discarded_before_ack = !coordinator.primary().queue.has_pending();
+        let discarded = !c.primary().queue.has_pending();
         drop(state);
-        let acknowledged = written_rx.recv_timeout(Duration::from_secs(2));
-        if acknowledged.is_err() {
-            let mut state = coordinator.primary().state.0.lock();
-            state.shutdown = true;
-            state.last_error = Some("checkpoint acknowledgement regression cleanup".into());
-            coordinator.primary().state.1.notify_all();
+        let ack = written_rx.recv_timeout(Duration::from_secs(2));
+        if ack.is_err() {
+            let mut st = c.primary().state.0.lock();
+            st.shutdown = true;
+            st.last_error = Some("checkpoint acknowledgement regression cleanup".into());
+            c.primary().state.1.notify_all();
         }
         writer.join().unwrap();
         reset_rx
@@ -9330,200 +7565,105 @@ mod tests {
             .unwrap()
             .unwrap();
         reset.join().unwrap();
-        assert!(
-            !discarded_before_ack,
-            "checkpoint discarded an unacknowledged WAL record"
-        );
-        assert!(
-            acknowledged.unwrap().is_ok(),
-            "durable writer did not finish"
-        );
-        drop(coordinator);
-        let _ = std::fs::remove_file(path);
+        assert!(!discarded);
+        assert!(ack.unwrap().is_ok());
+        drop(c);
+        let _ = fs::remove_file(path);
     }
-
     #[test]
     fn ready_publication_requests_flush_but_waits_for_durability() {
         let path = temp_wal("ready-publication");
-        let options = GroupCommitOptions {
+        let opts = GroupCommitOptions {
             max_statements: 8,
             window_ms: 1000,
             ..Default::default()
         };
-        let coordinator = Arc::new(
-            StoreCommitCoordinator::open(path.clone(), DurabilityMode::WalDurableGrouped, options)
-                .expect("coordinator"),
-        );
-        let wal = coordinator.primary().wal.lock();
-        let acknowledged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c = Arc::new(StoreCommitCoordinator::open(path.clone(), Grouped, opts).unwrap());
+        let wal = c.primary().wal.lock();
+        let ack = Arc::new(AtomicBool::new(false));
         let writer = {
-            let coordinator = Arc::clone(&coordinator);
-            let acknowledged = Arc::clone(&acknowledged);
-            std::thread::spawn(move || {
-                coordinator
-                    .append_ready_actions(
-                        &[StoreWalAction::CreateCollection {
-                            name: "ready".into(),
-                        }],
-                        false,
-                    )
-                    .expect("durable publication");
-                acknowledged.store(true, Ordering::Release);
+            let (c, ack) = (Arc::clone(&c), Arc::clone(&ack));
+            thread::spawn(move || {
+                c.append_ready_actions(&[create_col("ready")], false)
+                    .unwrap();
+                ack.store(true, Ordering::Release);
             })
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while coordinator.primary().state.0.lock().pending_statements == 0 {
-            assert!(Instant::now() < deadline, "writer did not enqueue");
-            std::thread::yield_now();
+        while c.primary().state.0.lock().pending_statements == 0 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
         }
         assert_eq!(
-            coordinator.primary().state.0.lock().pending_statements,
-            options.max_statements
+            c.primary().state.0.lock().pending_statements,
+            opts.max_statements
         );
-        assert!(
-            !acknowledged.load(Ordering::Acquire),
-            "must wait for WAL sync"
-        );
+        assert!(!ack.load(Ordering::Acquire));
         drop(wal);
-        writer.join().expect("writer");
-        assert!(acknowledged.load(Ordering::Acquire));
-        assert_eq!(coordinator.fsync_count(), 1);
-        drop(coordinator);
-        let _ = std::fs::remove_file(path);
+        writer.join().unwrap();
+        assert!(ack.load(Ordering::Acquire));
+        assert_eq!(c.fsync_count(), 1);
+        drop(c);
+        let _ = fs::remove_file(path);
     }
-
     #[test]
     fn b138_document_wait_keeps_epoch_until_durable_xid_publication() {
         let dir = tempfile::tempdir().unwrap();
-        let store = UnifiedStore::open(dir.path().join("document-wait.rdb")).unwrap();
-        store
-            .set_live_durability(DurabilityMode::WalDurableGrouped, None)
-            .unwrap();
-        let commit = store.commit.as_ref().unwrap();
-        let writer = store.track_document_writer();
-        assert_eq!(commit.document_coalesce_target(), 0);
+        let s = open_store(&dir.path().join("document-wait.rdb"));
+        s.set_live_durability(Grouped, None).unwrap();
+        let c = s.commit.as_ref().unwrap();
+        let w = s.track_document_writer();
+        assert_eq!(c.document_coalesce_target(), 0);
         {
-            let _other = store.track_document_writer();
-            assert_eq!(commit.document_coalesce_target(), 2);
+            let _other = s.track_document_writer();
+            assert_eq!(c.document_coalesce_target(), 2);
         }
-        assert_eq!(commit.document_coalesce_target(), 0);
-        let entity = UnifiedEntity::table_row(EntityId::new(1), "docs", 1, vec![]);
-        let mut actions = DeferredStoreWalActions::default();
-        actions.push(StoreWalAction::UpsertEntityRecord {
-            collection: "docs".into(),
-            record: UnifiedStore::serialize_entity_record(&entity, None, store.format_version()),
-        });
-        let (pending, _) = store
-            .enqueue_deferred_store_wal_actions(actions)
-            .unwrap()
-            .unwrap();
-        let (lane, generation, target) = pending.paged_wal_coords().unwrap();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                store
-                    .set_live_durability(DurabilityMode::Async, Some(1000))
-                    .unwrap()
-            });
+        assert_eq!(c.document_coalesce_target(), 0);
+        let mut acts = DeferredStoreWalActions::default();
+        acts.push(upsert_act(
+            "docs",
+            &trow("docs", 1, vec![]),
+            s.format_version(),
+        ));
+        let (pending, _) = s.enqueue_deferred_store_wal_actions(acts).unwrap().unwrap();
+        let (lane, wal_gen, target) = pending.paged_wal_coords().unwrap();
+        thread::scope(|sc| {
+            sc.spawn(|| s.set_live_durability(Async, Some(1000)).unwrap());
         });
         pending
             .complete_document_insert(|| {
-                assert!(store.paged_wal_durable_lsn(lane, generation).unwrap() >= target);
-                assert!(commit.lanes[lane].queue.epoch.try_write().is_none());
+                assert!(s.paged_wal_durable_lsn(lane, wal_gen).unwrap() >= target);
+                assert!(c.lanes[lane].queue.epoch.try_write().is_none());
             })
             .unwrap();
-        assert!(commit.lanes[lane].queue.epoch.try_write().is_some());
-        drop(writer);
-        assert_eq!(commit.document_writers.load(Ordering::Relaxed), 0);
+        assert!(c.lanes[lane].queue.epoch.try_write().is_some());
+        drop(w);
+        assert_eq!(c.document_writers.load(Ordering::Relaxed), 0);
     }
-
     #[test]
     fn group_commit_coalesces_concurrent_autocommits() {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
-
         let path = temp_wal("coalesce");
-        let coord = Arc::new(
-            StoreCommitCoordinator::open(
-                path.clone(),
-                DurabilityMode::WalDurableGrouped,
-                GroupCommitOptions::default(),
-            )
-            .expect("open commit coordinator"),
-        );
-
-        const WRITERS: usize = 32;
-        let barrier = Arc::new(Barrier::new(WRITERS));
-        let mut handles = Vec::with_capacity(WRITERS);
-        for tx in 0..WRITERS {
-            let coord_c = Arc::clone(&coord);
-            let barrier_c = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier_c.wait();
-                let action = StoreWalAction::CreateCollection {
-                    name: format!("c{tx}"),
-                };
-                coord_c
-                    .append_actions(std::slice::from_ref(&action))
-                    .expect("append_actions");
-            }));
-        }
-        for h in handles {
-            h.join().expect("writer thread");
-        }
-        let fsyncs = coord.fsync_count();
-        assert!(fsyncs > 0, "expected at least one fsync, got {fsyncs}");
-        assert!(
-            fsyncs < WRITERS as u64,
-            "expected fsyncs ({fsyncs}) to be strictly less than \
-             concurrent writers ({WRITERS}); coalescing failed"
-        );
-
-        drop(coord);
-        let _ = std::fs::remove_file(&path);
+        let c = Arc::new(open_coord(path.clone(), Grouped));
+        spawn_wal_writers(&c, 32, 1, "c");
+        let n = c.fsync_count();
+        assert!(n > 0 && n < 32);
+        drop(c);
+        let _ = fs::remove_file(&path);
     }
-
     #[test]
     fn zero_window_disables_coalescing_floor() {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
         std::env::set_var("REDDB_GROUP_COMMIT_WINDOW_US", "0");
-
         let path = temp_wal("zero_window");
-        let coord = Arc::new(
-            StoreCommitCoordinator::open(
-                path.clone(),
-                DurabilityMode::WalDurableGrouped,
-                GroupCommitOptions::default(),
-            )
-            .expect("open commit coordinator"),
-        );
-
-        const WRITERS: usize = 8;
-        let barrier = Arc::new(Barrier::new(WRITERS));
-        let mut handles = Vec::with_capacity(WRITERS);
-        for tx in 0..WRITERS {
-            let coord_c = Arc::clone(&coord);
-            let barrier_c = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier_c.wait();
-                let action = StoreWalAction::CreateCollection {
-                    name: format!("z{tx}"),
-                };
-                coord_c
-                    .append_actions(std::slice::from_ref(&action))
-                    .expect("append_actions");
-            }));
-        }
-        for h in handles {
-            h.join().expect("writer thread");
-        }
-        let fsyncs = coord.fsync_count();
-        assert!(fsyncs >= 1, "expected at least one fsync, got {fsyncs}");
-
+        let c = Arc::new(open_coord(path.clone(), Grouped));
+        spawn_wal_writers(&c, 8, 1, "z");
+        assert!(c.fsync_count() >= 1);
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
-        drop(coord);
-        let _ = std::fs::remove_file(&path);
+        drop(c);
+        let _ = fs::remove_file(&path);
     }
-
     #[test]
     fn resolve_window_precedence() {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
@@ -9536,7 +7676,7 @@ mod tests {
         let cfg_ms = GroupCommitOptions {
             window_ms: 5,
             window_us_override: Some(0),
-            ..GroupCommitOptions::default()
+            ..cfg
         };
         assert_eq!(
             StoreCommitCoordinator::resolve_window(&cfg_ms),
@@ -9544,7 +7684,7 @@ mod tests {
         );
         let cfg_nvme = GroupCommitOptions {
             window_us_override: Some(0),
-            ..GroupCommitOptions::default()
+            ..cfg
         };
         assert_eq!(
             StoreCommitCoordinator::resolve_window(&cfg_nvme),
@@ -9564,287 +7704,195 @@ mod tests {
             StoreCommitCoordinator::resolve_window(&cfg),
             Duration::from_micros(0)
         );
-
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
     }
-
     #[test]
     fn overlapping_group_commit_cycles_reset_pending_counters_and_coalesce() {
         let _env = env_lock().lock().unwrap_or_else(|p| p.into_inner());
         std::env::remove_var("REDDB_GROUP_COMMIT_WINDOW_US");
-
         let path = temp_wal("overlapping_reset");
-        let coord = Arc::new(
-            StoreCommitCoordinator::open(
-                path.clone(),
-                DurabilityMode::WalDurableGrouped,
-                GroupCommitOptions::default(),
-            )
-            .expect("open commit coordinator"),
-        );
-
-        const WRITERS: usize = 8;
-        const ROUNDS: usize = 20;
-        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
-        let mut handles = Vec::with_capacity(WRITERS);
-        for w in 0..WRITERS {
-            let coord_c = Arc::clone(&coord);
-            let barrier_c = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier_c.wait();
-                for r in 0..ROUNDS {
-                    let action = StoreWalAction::CreateCollection {
-                        name: format!("ov_{w}_{r}"),
-                    };
-                    coord_c
-                        .append_actions(std::slice::from_ref(&action))
-                        .expect("append_actions");
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("writer thread");
-        }
-
-        let total_commits = (WRITERS * ROUNDS) as u64;
-        let fsyncs = coord.fsync_count();
-        assert!(
-            fsyncs < total_commits,
-            "expected sustained concurrent writes to coalesce fsyncs ({fsyncs} < {total_commits})"
-        );
-        let state = coord.primary().state.0.lock();
-        assert_eq!(
-            state.pending_statements, 0,
-            "pending_statements must reset to 0"
-        );
-        assert_eq!(
-            state.pending_wal_bytes, 0,
-            "pending_wal_bytes must reset to 0"
-        );
-        assert!(
-            state.first_pending_at.is_none(),
-            "first_pending_at must reset to None"
-        );
-        drop(state);
-
-        drop(coord);
-        let _ = std::fs::remove_file(&path);
+        let c = Arc::new(open_coord(path.clone(), Grouped));
+        spawn_wal_writers(&c, 8, 20, "ov");
+        assert!(c.fsync_count() < 160);
+        let st = c.primary().state.0.lock();
+        assert_eq!(st.pending_statements, 0);
+        assert_eq!(st.pending_wal_bytes, 0);
+        assert!(st.first_pending_at.is_none());
+        drop(st);
+        drop(c);
+        let _ = fs::remove_file(&path);
     }
-
     #[test]
     fn cache_padded_wal_lane_and_atomic_are_128_byte_aligned() {
         assert_eq!(std::mem::align_of::<WalLane>(), 128);
         assert_eq!(std::mem::align_of::<CachePaddedAtomicU64>(), 128);
     }
-
     #[test]
     fn striped_wal_lanes_distribute_concurrent_writes_tail_stream_and_k_way_recover() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("striped_wal.rdb");
-        let config_4 = UnifiedStoreConfig {
-            durability_mode: DurabilityMode::WalDurableGrouped,
+        let (_dir, path) = tmp_path("striped_wal.rdb");
+        let cfg4 = UnifiedStoreConfig {
+            durability_mode: Grouped,
             wal_lanes: Some(4),
             wal_prealloc_bytes: Some(4 * 1024 * 1024),
             ..UnifiedStoreConfig::default()
         };
-        let store = Arc::new(UnifiedStore::open_with_config(&path, config_4).expect("open 4-lane"));
-        assert_eq!(
-            store.commit.as_ref().expect("commit").wal_lane_count(),
-            4,
-            "expected 4 active WAL lanes"
-        );
-        store
-            .create_collection("orders")
-            .expect("create orders collection");
-
+        let s = Arc::new(open_cfg(&path, cfg4));
+        assert_eq!(s.commit.as_ref().unwrap().wal_lane_count(), 4);
+        s.create_collection("orders").unwrap();
         const THREADS: usize = 8;
-        const PER_THREAD: u64 = 8;
+        const PER: u64 = 8;
         let barrier = Arc::new(Barrier::new(THREADS));
-        let mut handles = Vec::with_capacity(THREADS);
-        for t in 0..THREADS {
-            let store_c = Arc::clone(&store);
-            let barrier_c = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier_c.wait();
-                for i in 0..PER_THREAD {
-                    let id = (t as u64) * PER_THREAD + i + 1;
-                    let mut entity =
-                        UnifiedEntity::table_row(EntityId::new(id), "orders", id, vec![]);
-                    entity.data = EntityData::Row(RowData::with_names(
-                        vec![Value::Integer(id as i64), Value::text(format!("v1-{id}"))],
-                        vec!["id".into(), "tag".into()],
-                    ));
-                    store_c.insert("orders", entity).expect("insert row");
-                }
-            }));
+        let hs: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let (s, b) = (Arc::clone(&s), Arc::clone(&barrier));
+                thread::spawn(move || {
+                    b.wait();
+                    for i in 0..PER {
+                        let id = (t as u64) * PER + i + 1;
+                        let e = named_row(
+                            "orders",
+                            id,
+                            vec![Value::Integer(id as i64), Value::text(format!("v1-{id}"))],
+                            &["id", "tag"],
+                        );
+                        s.insert("orders", e).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in hs {
+            h.join().unwrap();
         }
-        for h in handles {
-            h.join().expect("writer thread");
-        }
-        let orders_mgr = store.get_collection("orders").expect("orders manager");
-        for id in (1..=(THREADS as u64 * PER_THREAD)).step_by(2) {
-            let mut entity = UnifiedEntity::table_row(EntityId::new(id), "orders", id, vec![]);
-            entity.data = EntityData::Row(RowData::with_names(
+        let mgr = s.get_collection("orders").unwrap();
+        for id in (1..=(THREADS as u64 * PER)).step_by(2) {
+            let e = named_row(
+                "orders",
+                id,
                 vec![Value::Integer(id as i64), Value::text(format!("v2-{id}"))],
-                vec!["id".into(), "tag".into()],
-            ));
-            orders_mgr.update(entity.clone()).expect("update odd row");
-            store
-                .persist_entities_to_pager("orders", &[entity])
-                .expect("persist updated odd row");
-        }
-
-        let commit = store.commit.as_ref().expect("commit");
-        let lane_fsyncs = commit.lane_fsync_counts();
-        let active_lanes = lane_fsyncs.iter().filter(|&&c| c > 0).count();
-        assert!(
-            active_lanes >= 2,
-            "expected concurrent inserts to distribute across multiple WAL lanes, got {lane_fsyncs:?}"
-        );
-        let watermark = commit.durable_commit_seq();
-        assert!(watermark > 0, "durable_commit_seq must advance");
-        let batches = commit
-            .read_committed_batches_after(0, 512)
-            .expect("read_committed_batches_after");
-        assert!(
-            batches.len() >= (THREADS * PER_THREAD as usize),
-            "expected all committed batches in K-way tail stream, got {}",
-            batches.len()
-        );
-        for pair in batches.windows(2) {
-            assert!(
-                pair[0].tx_id < pair[1].tx_id,
-                "tail stream must be strictly ordered by global tx_id: {} vs {}",
-                pair[0].tx_id,
-                pair[1].tx_id
+                &["id", "tag"],
             );
+            mgr.update(e.clone()).unwrap();
+            s.persist_entities_to_pager("orders", &[e]).unwrap();
         }
-        let distinct_tail_lanes: std::collections::BTreeSet<u8> =
-            batches.iter().map(|b| b.lane).collect();
+        let c = s.commit.as_ref().unwrap();
+        assert!(c.lane_fsync_counts().iter().filter(|&&n| n > 0).count() >= 2);
+        assert!(c.durable_commit_seq() > 0);
+        let batches = c.read_committed_batches_after(0, 512).unwrap();
+        assert!(batches.len() >= THREADS * PER as usize);
+        for pair in batches.windows(2) {
+            assert!(pair[0].tx_id < pair[1].tx_id);
+        }
         assert!(
-            distinct_tail_lanes.len() >= 2,
-            "tail stream must merge batches from multiple lanes, saw {distinct_tail_lanes:?}"
+            batches
+                .iter()
+                .map(|b| b.lane)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 2
         );
-        drop(store);
-        let config_1 = UnifiedStoreConfig {
-            durability_mode: DurabilityMode::WalDurableGrouped,
+        drop(s);
+        let cfg1 = UnifiedStoreConfig {
+            durability_mode: Grouped,
             wal_lanes: Some(1),
             ..UnifiedStoreConfig::default()
         };
-        let recovered = UnifiedStore::open_with_config(&path, config_1).expect("reopen 1-lane");
-        for id in 1..=(THREADS as u64 * PER_THREAD) {
-            let entity = recovered
-                .get("orders", EntityId::new(id))
-                .unwrap_or_else(|| panic!("row {id} missing after K-way recovery"));
-            let expected_tag = if id % 2 == 1 {
+        let s = open_cfg(&path, cfg1);
+        for id in 1..=(THREADS as u64 * PER) {
+            let e = s.get("orders", eid(id)).unwrap_or_else(|| panic!("{id}"));
+            let exp = if id % 2 == 1 {
                 format!("v2-{id}")
             } else {
                 format!("v1-{id}")
             };
-            let EntityData::Row(row) = &entity.data else {
-                panic!("expected row data for {id}");
+            let EntityData::Row(r) = &e.data else {
+                panic!("{id}")
             };
-            assert_eq!(row.columns[1], Value::text(expected_tag));
+            assert_eq!(r.columns[1], Value::text(exp));
         }
-        recovered.persist().expect("checkpoint after recovery");
-        drop(recovered);
-        let final_store =
-            UnifiedStore::open_with_config(&path, UnifiedStoreConfig::default()).expect("reopen 2");
+        s.persist().unwrap();
+        drop(s);
         assert_eq!(
-            final_store
-                .get_collection("orders")
-                .expect("orders")
-                .count(),
-            THREADS * PER_THREAD as usize
+            col_count(&open_cfg(&path, UnifiedStoreConfig::default()), "orders"),
+            THREADS * PER as usize
         );
     }
-
     #[test]
     fn striped_wal_lane_torn_tail_recovers_cleanly_without_losing_committed_peers() {
         use std::io::{Seek, SeekFrom, Write};
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("striped_torn.rdb");
-        let config = UnifiedStoreConfig {
-            durability_mode: DurabilityMode::WalDurableGrouped,
+        let (_dir, path) = tmp_path("striped_torn.rdb");
+        let cfg = UnifiedStoreConfig {
+            durability_mode: Grouped,
             wal_lanes: Some(2),
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open 2-lane");
-            store.create_collection("items").expect("create items");
+            let s = open_cfg(&path, cfg.clone());
+            s.create_collection("items").unwrap();
             for id in 1..=20u64 {
-                let mut entity = UnifiedEntity::table_row(EntityId::new(id), "items", id, vec![]);
-                entity.data = EntityData::Row(RowData::with_names(
-                    vec![Value::Integer(id as i64)],
-                    vec!["id".into()],
-                ));
-                store.insert("items", entity).expect("insert");
+                s.insert(
+                    "items",
+                    named_row("items", id, vec![Value::Integer(id as i64)], &["id"]),
+                )
+                .unwrap();
             }
         }
-        let primary_wal = reddb_file::unified_wal_path(&path);
-        let lane1_path = reddb_file::unified_wal_lane_path(&primary_wal, 1);
-        assert!(lane1_path.exists(), "lane 1 file must exist");
-        let append_offset = WalReader::open(&lane1_path)
-            .expect("open lane1 reader")
+        let lane1 = rf::unified_wal_lane_path(&unified_wal_path(&path), 1);
+        assert!(lane1.exists());
+        let off = WalReader::open(&lane1)
+            .unwrap()
             .append_offset_for_test()
-            .expect("append offset");
-        assert!(
-            append_offset > reddb_file::WAL_FILE_HEADER_BYTES as u64,
-            "lane 1 must contain committed records before injecting torn tail"
-        );
-        let mut torn_frame = WalRecord::TxCommitBatch {
+            .unwrap();
+        assert!(off > WAL_FILE_HEADER_BYTES as u64);
+        let mut torn = WalRecord::TxCommitBatch {
             tx_id: 999_999,
             actions: vec![b"partial-torn-action-payload".to_vec()],
         }
         .encode();
-        torn_frame.truncate(12);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&lane1_path)
-            .expect("open lane1 for torn write");
-        file.seek(SeekFrom::Start(append_offset)).expect("seek");
-        file.write_all(&torn_frame).expect("write torn tail");
-        file.sync_all().expect("sync torn tail");
-        drop(file);
-
-        let recovered = UnifiedStore::open_with_config(&path, config).expect("recover torn lane1");
+        torn.truncate(12);
+        let mut f = fs::OpenOptions::new().write(true).open(&lane1).unwrap();
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.write_all(&torn).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+        let s = open_cfg(&path, cfg);
         for id in 1..=20u64 {
-            assert!(
-                recovered.get("items", EntityId::new(id)).is_some(),
-                "committed row {id} lost after torn tail recovery on lane 1"
-            );
+            assert!(s.get("items", eid(id)).is_some());
         }
     }
 }
 
 #[cfg(test)]
 mod bounded_wal_replay_tests {
+    use super::tests::{col_count, create_col, eid, open_cfg, spawn_wal_writers, tmp_path, trow};
     use super::*;
-    use crate::api::DurabilityMode;
-
+    use crate::api::DurabilityMode::{self, Async, Strict, WalDurableGrouped as Grouped};
+    use crate::{RedDBOptions, RedDBRuntime};
+    use std::fs;
+    use std::sync::Barrier;
+    use std::thread;
     fn make_named_row(
-        collection: &str,
+        col: &str,
         id: u64,
         tag: &str,
         payload_bytes: usize,
         xmin: u64,
         xmax: u64,
     ) -> UnifiedEntity {
-        let mut payload = format!("{collection}:{id}:{tag}:");
-        let mut state = id
+        let mut payload = format!("{col}:{id}:{tag}:");
+        let mut st = id
             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             .wrapping_add(tag.len() as u64 * 131)
-            .wrapping_add(collection.len() as u64 * 17)
+            .wrapping_add(col.len() as u64 * 17)
             ^ 0xA5A5_5A5A_1234_5678;
         while payload.len() < payload_bytes {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            payload.push(char::from(b'!' + (state % 90) as u8));
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            payload.push(char::from(b'!' + (st % 90) as u8));
         }
         payload.truncate(payload_bytes);
-        let mut entity = UnifiedEntity::table_row(EntityId::new(id), collection, id, vec![]);
-        entity.data = EntityData::Row(RowData::with_names(
+        let mut e = UnifiedEntity::table_row(eid(id), col, id, vec![]);
+        e.data = EntityData::Row(RowData::with_names(
             vec![
                 Value::Integer(id as i64),
                 Value::text(tag),
@@ -9852,1177 +7900,675 @@ mod bounded_wal_replay_tests {
             ],
             vec!["id".into(), "tag".into(), "payload".into()],
         ));
-        entity.xmin = xmin;
-        entity.xmax = xmax;
-        entity
+        e.xmin = xmin;
+        e.xmax = xmax;
+        e
     }
-
+    fn named_table_row(
+        table: &str,
+        id: u64,
+        row_id: u64,
+        cols: Vec<Value>,
+        names: &[&str],
+    ) -> UnifiedEntity {
+        UnifiedEntity::new(
+            eid(id),
+            EntityKind::TableRow {
+                table: Arc::from(table),
+                row_id,
+            },
+            EntityData::Row(RowData::with_names(
+                cols,
+                names.iter().map(|s| (*s).to_string()).collect(),
+            )),
+        )
+    }
+    fn bounded_cfg(budget: u64, slots: usize, mode: DurabilityMode) -> UnifiedStoreConfig {
+        UnifiedStoreConfig {
+            resident_memory_bytes_max: Some(budget),
+            page_cache_slots: Some(slots),
+            durability_mode: mode,
+            ..UnifiedStoreConfig::default()
+        }
+    }
+    fn seed_logs_450(path: &Path, cfg: UnifiedStoreConfig) {
+        let s = open_cfg(path, cfg);
+        s.create_collection("logs").unwrap();
+        for id in 1..=450u64 {
+            s.insert(
+                "logs",
+                make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0),
+            )
+            .unwrap();
+        }
+    }
+    fn open_rt_grouped(path: &Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(RedDBOptions::persistent(path).with_durability_mode(Grouped))
+            .unwrap()
+    }
+    fn open_embedded_rt(path: &Path) -> RedDBRuntime {
+        RedDBRuntime::with_options(RedDBOptions::embedded_single_file(path).unwrap()).unwrap()
+    }
+    fn range_cursor(lsn: u64) -> Option<super::super::range_cursor::RangeCursor> {
+        Some(super::super::range_cursor::RangeCursor {
+            epoch: 1,
+            term: 1,
+            lsn,
+            tail: None,
+        })
+    }
+    fn run_captured(s: &UnifiedStore, owner: Option<&str>, f: impl FnOnce()) {
+        let pending = {
+            let _pub = s.vault_publication_lock.lock();
+            let cap = StoreWalCaptureGuard::begin(None);
+            f();
+            let acts = cap.finish();
+            match owner {
+                Some(col) => s
+                    .enqueue_deferred_store_wal_actions_for_collection(acts, col)
+                    .unwrap(),
+                None => s.enqueue_deferred_store_wal_actions(acts).unwrap(),
+            }
+        };
+        if let Some((mut p, fb)) = pending {
+            s.complete_grouped_actions(&mut p, &fb).unwrap();
+        }
+    }
+    fn scrub_clean(path: &Path) -> crate::storage::compact::PagedScrubReport {
+        let r = crate::storage::compact::scrub_paged(path).unwrap();
+        assert!(r.trees.findings.is_empty());
+        assert_eq!(r.unclassified_pages, 0);
+        r
+    }
     #[test]
     fn bounded_streaming_wal_replay_evicts_stays_under_budget_and_is_idempotent() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("bounded_replay.rdb");
+        let (_dir, path) = tmp_path("bounded_replay.rdb");
         let budget: u64 = 4 * 1024 * 1024;
-        let config = UnifiedStoreConfig {
-            resident_memory_bytes_max: Some(budget),
-            page_cache_slots: Some(64),
-            durability_mode: DurabilityMode::WalDurableGrouped,
-            ..UnifiedStoreConfig::default()
-        };
+        let cfg = bounded_cfg(budget, 64, Grouped);
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open G0");
-            store
-                .create_collection("seed_col")
-                .expect("create seed_col");
+            let s = open_cfg(&path, cfg.clone());
+            s.create_collection("seed_col").unwrap();
             for id in 1..=20u64 {
-                store
-                    .insert(
-                        "seed_col",
-                        make_named_row("seed_col", id, "v0", 2048, 10 + id, 0),
-                    )
-                    .expect("seed insert");
+                s.insert(
+                    "seed_col",
+                    make_named_row("seed_col", id, "v0", 2048, 10 + id, 0),
+                )
+                .unwrap();
             }
-            store.persist().expect("persist G0");
+            s.persist().unwrap();
         }
-        let unbounded_resident_bytes: u64;
-        {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open writer");
-            store.create_collection("events").expect("create events");
-            store
-                .create_collection("documents")
-                .expect("create documents");
+        let unbounded_bytes = {
+            let s = open_cfg(&path, cfg.clone());
+            s.create_collection("events").unwrap();
+            s.create_collection("documents").unwrap();
             for id in 1..=1200u64 {
                 let xmax = if id % 10 == 0 { 5000 + id } else { 0 };
-                store
-                    .insert(
-                        "events",
-                        make_named_row("events", id, "initial", 8 * 1024, 100 + id, xmax),
-                    )
-                    .expect("insert event");
+                s.insert(
+                    "events",
+                    make_named_row("events", id, "initial", 8 * 1024, 100 + id, xmax),
+                )
+                .unwrap();
             }
-            let bulk_docs: Vec<UnifiedEntity> = (1..=400u64)
+            let docs: Vec<_> = (1..=400u64)
                 .map(|id| make_named_row("documents", id, "bulk", 8 * 1024, 2000 + id, 0))
                 .collect();
-            store
-                .bulk_insert("documents", bulk_docs)
-                .expect("bulk insert documents");
-            let events_mgr = store.get_collection("events").expect("events manager");
+            s.bulk_insert("documents", docs).unwrap();
+            let em = s.get_collection("events").unwrap();
             for id in 1..=50u64 {
-                let updated = make_named_row("events", id, "updated_v2", 8 * 1024, 3000 + id, 0);
-                events_mgr.update(updated.clone()).expect("update event");
-                store
-                    .persist_entities_to_pager("events", &[updated])
-                    .expect("log updated event");
+                let u = make_named_row("events", id, "updated_v2", 8 * 1024, 3000 + id, 0);
+                em.update(u.clone()).unwrap();
+                s.persist_entities_to_pager("events", &[u]).unwrap();
             }
             for id in 51..=100u64 {
-                assert!(
-                    store
-                        .delete("events", EntityId::new(id))
-                        .expect("delete event"),
-                    "expected event {id} to exist"
-                );
+                assert!(s.delete("events", eid(id)).unwrap());
             }
-            let seed_mgr = store.get_collection("seed_col").expect("seed manager");
+            let sm = s.get_collection("seed_col").unwrap();
             for id in 1..=10u64 {
-                let updated = make_named_row("seed_col", id, "seed_v2", 2048, 4000 + id, 4500 + id);
-                seed_mgr.update(updated.clone()).expect("update seed");
-                store
-                    .persist_entities_to_pager("seed_col", &[updated])
-                    .expect("log updated seed");
+                let u = make_named_row("seed_col", id, "seed_v2", 2048, 4000 + id, 4500 + id);
+                sm.update(u.clone()).unwrap();
+                s.persist_entities_to_pager("seed_col", &[u]).unwrap();
             }
             for id in 11..=15u64 {
-                assert!(
-                    store
-                        .delete("seed_col", EntityId::new(id))
-                        .expect("delete seed"),
-                    "expected seed {id} to exist"
-                );
+                assert!(s.delete("seed_col", eid(id)).unwrap());
             }
-
-            unbounded_resident_bytes = store.segment_memory_bytes();
-            assert!(
-                unbounded_resident_bytes > budget * 2,
-                "fixture must exceed 2x budget ({budget}); got {unbounded_resident_bytes}"
-            );
-        }
-        let wal_path = reddb_file::layout::unified_wal_path(&path);
-        let wal_size_before = std::fs::metadata(&wal_path).expect("wal exists").len();
-        assert!(wal_size_before > budget, "WAL should be multi-MB");
-
-        let verify_all = |store: &UnifiedStore, label: &str| {
+            let b = s.segment_memory_bytes();
+            assert!(b > budget * 2);
+            b
+        };
+        let wal = unified_wal_path(&path);
+        let wal_before = fs::metadata(&wal).unwrap().len();
+        assert!(wal_before > budget);
+        let verify_row = |s: &UnifiedStore, col: &str, id: u64, xmin: u64, xmax: u64, tag: &str| {
+            let e = s.get(col, eid(id)).unwrap();
+            assert_eq!(e.xmin, xmin);
+            assert_eq!(e.xmax, xmax);
             assert_eq!(
-                store.get_collection("events").expect("events").count(),
-                1150,
-                "{label}: events count"
+                e.data.as_row().unwrap().get_field("tag"),
+                Some(&Value::text(tag))
             );
-            assert_eq!(
-                store
-                    .get_collection("documents")
-                    .expect("documents")
-                    .count(),
-                400,
-                "{label}: documents count"
-            );
-            assert_eq!(
-                store.get_collection("seed_col").expect("seed_col").count(),
-                15,
-                "{label}: seed_col count"
-            );
+        };
+        let verify_all = |s: &UnifiedStore| {
+            assert_eq!(col_count(s, "events"), 1150);
+            assert_eq!(col_count(s, "documents"), 400);
+            assert_eq!(col_count(s, "seed_col"), 15);
             for id in [1u64, 25, 50] {
-                let e = store
-                    .get("events", EntityId::new(id))
-                    .expect("updated event");
-                assert_eq!(e.xmin, 3000 + id, "{label}: event {id} xmin");
-                assert_eq!(e.xmax, 0, "{label}: event {id} xmax");
-                assert_eq!(
-                    e.data.as_row().expect("row").get_field("tag"),
-                    Some(&Value::text("updated_v2")),
-                    "{label}: event {id} tag"
-                );
+                verify_row(s, "events", id, 3000 + id, 0, "updated_v2");
             }
             for id in [51u64, 75, 100] {
-                assert!(
-                    store.get("events", EntityId::new(id)).is_none(),
-                    "{label}: event {id} should be deleted"
-                );
+                assert!(s.get("events", eid(id)).is_none());
             }
             for id in [101u64, 110, 600, 1200] {
-                let e = store
-                    .get("events", EntityId::new(id))
-                    .expect("intact event");
-                assert_eq!(e.xmin, 100 + id, "{label}: event {id} xmin");
-                let expected_xmax = if id % 10 == 0 { 5000 + id } else { 0 };
-                assert_eq!(e.xmax, expected_xmax, "{label}: event {id} xmax");
-                assert_eq!(
-                    e.data.as_row().expect("row").get_field("tag"),
-                    Some(&Value::text("initial")),
-                    "{label}: event {id} tag"
+                verify_row(
+                    s,
+                    "events",
+                    id,
+                    100 + id,
+                    if id % 10 == 0 { 5000 + id } else { 0 },
+                    "initial",
                 );
             }
             for id in [1u64, 200, 400] {
-                let d = store.get("documents", EntityId::new(id)).expect("document");
-                assert_eq!(d.xmin, 2000 + id, "{label}: doc {id} xmin");
-                assert_eq!(
-                    d.data.as_row().expect("row").get_field("tag"),
-                    Some(&Value::text("bulk")),
-                    "{label}: doc {id} tag"
-                );
+                verify_row(s, "documents", id, 2000 + id, 0, "bulk");
             }
             for id in [1u64, 10] {
-                let s = store
-                    .get("seed_col", EntityId::new(id))
-                    .expect("seed updated");
-                assert_eq!(s.xmin, 4000 + id, "{label}: seed {id} xmin");
-                assert_eq!(s.xmax, 4500 + id, "{label}: seed {id} xmax");
-                assert_eq!(
-                    s.data.as_row().expect("row").get_field("tag"),
-                    Some(&Value::text("seed_v2"))
-                );
+                verify_row(s, "seed_col", id, 4000 + id, 4500 + id, "seed_v2");
             }
             for id in 11..=15u64 {
-                assert!(
-                    store.get("seed_col", EntityId::new(id)).is_none(),
-                    "{label}: seed {id} deleted"
-                );
+                assert!(s.get("seed_col", eid(id)).is_none());
             }
             for id in [16u64, 20] {
-                let s = store
-                    .get("seed_col", EntityId::new(id))
-                    .expect("seed untouched");
-                assert_eq!(s.xmin, 10 + id, "{label}: seed {id} xmin");
-                assert_eq!(s.xmax, 0, "{label}: seed {id} xmax");
-                assert_eq!(
-                    s.data.as_row().expect("row").get_field("tag"),
-                    Some(&Value::text("v0"))
-                );
+                verify_row(s, "seed_col", id, 10 + id, 0, "v0");
             }
         };
-        let (pass1_flushes, pass1_peak) = {
-            let reopened =
-                UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 1");
-            let flushes = reopened.replay_checkpoint_flushes();
-            let peak = reopened.replay_peak_segment_bytes();
-            let post_open = reopened.segment_memory_bytes();
-            eprintln!(
-                "bounded replay pass 1: unbounded={unbounded_resident_bytes}B peak={peak}B post_open={post_open}B flushes={flushes} budget={budget}B"
+        let (p1_flushes, p1_peak) = {
+            let s = open_cfg(&path, cfg.clone());
+            let (flushes, peak, post) = (
+                s.replay_checkpoint_flushes(),
+                s.replay_peak_segment_bytes(),
+                s.segment_memory_bytes(),
             );
-            assert!(
-                flushes >= 2,
-                "expected multiple mid-replay incremental flushes, got {flushes}"
-            );
-            assert!(
-                peak < budget,
-                "peak replay resident bytes ({peak}) must stay below budget ({budget}); unbounded was {unbounded_resident_bytes}"
-            );
-            assert!(
-                post_open < budget,
-                "post-open resident bytes ({post_open}) must stay below budget ({budget})"
-            );
-            let wal_size_after_p1 = std::fs::metadata(&wal_path)
-                .expect("wal still exists")
-                .len();
-            assert!(
-                wal_size_after_p1 >= wal_size_before,
-                "mid-replay flush must never truncate the WAL (before={wal_size_before}, after={wal_size_after_p1})"
-            );
-            verify_all(&reopened, "pass1");
+            eprintln!("bounded replay pass 1: unbounded={unbounded_bytes}B peak={peak}B post_open={post}B flushes={flushes} budget={budget}B");
+            assert!(flushes >= 2 && peak < budget && post < budget);
+            assert!(fs::metadata(&wal).unwrap().len() >= wal_before);
+            verify_all(&s);
             (flushes, peak)
         };
         {
-            let reopened2 =
-                UnifiedStore::open_with_config(&path, config.clone()).expect("recovery pass 2");
-            let flushes2 = reopened2.replay_checkpoint_flushes();
-            let peak2 = reopened2.replay_peak_segment_bytes();
-            eprintln!(
-                "bounded replay pass 2 (idempotent re-replay): peak={peak2}B flushes={flushes2} budget={budget}B (pass1: peak={pass1_peak}B flushes={pass1_flushes})"
-            );
-            assert!(
-                peak2 < budget,
-                "re-replay peak resident bytes ({peak2}) must stay below budget ({budget})"
-            );
-            verify_all(&reopened2, "pass2");
-            reopened2.persist().expect("final persist after recovery");
+            let s = open_cfg(&path, cfg.clone());
+            let (f2, pk2) = (s.replay_checkpoint_flushes(), s.replay_peak_segment_bytes());
+            eprintln!("bounded replay pass 2 (idempotent re-replay): peak={pk2}B flushes={f2} budget={budget}B (pass1: peak={p1_peak}B flushes={p1_flushes})");
+            assert!(pk2 < budget);
+            verify_all(&s);
+            s.persist().unwrap();
         }
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub_paged");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "scrub findings: {:?}",
-            scrub.trees.findings
-        );
-        assert_eq!(
-            scrub.unclassified_pages, 0,
-            "scrub reported unclassified pages after bounded replay + idempotent re-replay"
-        );
-        {
-            let clean =
-                UnifiedStore::open_with_config(&path, config).expect("clean reopen after persist");
-            assert_eq!(clean.replay_checkpoint_flushes(), 0);
-            verify_all(&clean, "pass3");
-        }
+        scrub_clean(&path);
+        let s = open_cfg(&path, cfg);
+        assert_eq!(s.replay_checkpoint_flushes(), 0);
+        verify_all(&s);
     }
-
     #[test]
     fn a_start_that_saves_in_the_middle_works_on_a_full_disk() {
         use crate::storage::unified::store::disk_room::FREE_AT_START;
-
-        let folder = tempfile::tempdir().expect("folder");
-        let path = folder.path().join("full.rdb");
-        let config = UnifiedStoreConfig {
-            resident_memory_bytes_max: Some(2 * 1024 * 1024),
-            page_cache_slots: Some(32),
-            durability_mode: DurabilityMode::Strict,
-            ..UnifiedStoreConfig::default()
-        };
-        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("store");
-        store.create_collection("logs").expect("collection");
-        for id in 1..=450u64 {
-            let row = make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0);
-            store.insert("logs", row).expect("row");
-        }
-        drop(store);
-
+        let (_dir, path) = tmp_path("full.rdb");
+        let cfg = bounded_cfg(2 * 1024 * 1024, 32, Strict);
+        seed_logs_450(&path, cfg.clone());
         let before = FREE_AT_START.replace(1 << 20);
-        let store = UnifiedStore::open_with_config(&path, config);
+        let res = UnifiedStore::open_with_config(&path, cfg);
         FREE_AT_START.set(before);
-        let store = store.expect("start on a full disk");
-        assert!(store.replay_checkpoint_flushes() > 0);
-        assert_eq!(store.get_collection("logs").expect("logs").count(), 450);
-        let error = store.persist().expect_err("a save needs room").to_string();
-        assert!(error.contains("the disk is almost full"), "{error}");
-        store.set_free_disk_for_test(None);
-        store.persist().expect("saved");
+        let s = res.unwrap();
+        assert!(s.replay_checkpoint_flushes() > 0);
+        assert_eq!(col_count(&s, "logs"), 450);
+        assert!(s
+            .persist()
+            .unwrap_err()
+            .to_string()
+            .contains("the disk is almost full"));
+        s.set_free_disk_for_test(None);
+        s.persist().unwrap();
     }
-
     #[test]
     fn bounded_streaming_wal_replay_truncates_torn_tail_before_mid_replay_flush() {
-        use std::io::Write;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("torn_tail_bounded_replay.rdb");
+        use std::io::{Seek, SeekFrom, Write};
+        let (_dir, path) = tmp_path("torn_tail_bounded_replay.rdb");
         let budget: u64 = 2 * 1024 * 1024;
-        let config = UnifiedStoreConfig {
-            resident_memory_bytes_max: Some(budget),
-            page_cache_slots: Some(32),
-            durability_mode: DurabilityMode::Strict,
-            ..UnifiedStoreConfig::default()
-        };
-        {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
-            store.create_collection("logs").expect("create logs");
-            for id in 1..=450u64 {
-                store
-                    .insert(
-                        "logs",
-                        make_named_row("logs", id, "ok", 8 * 1024, 50 + id, 0),
-                    )
-                    .expect("insert log");
-            }
-        }
-        let wal_path = reddb_file::layout::unified_wal_path(&path);
-        let append_offset = WalReader::open(&wal_path)
-            .expect("wal reader")
+        let cfg = bounded_cfg(budget, 32, Strict);
+        seed_logs_450(&path, cfg.clone());
+        let wal = unified_wal_path(&path);
+        let off = WalReader::open(&wal)
+            .unwrap()
             .append_offset_for_test()
-            .expect("append offset");
+            .unwrap();
         {
-            use std::io::{Seek, SeekFrom};
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .open(&wal_path)
-                .expect("open wal for torn tail");
-            file.seek(SeekFrom::Start(append_offset)).expect("seek");
-            file.write_all(&[
-                reddb_file::MainWalRecordType::TxCommitBatch as u8,
-                0x10,
-                0x00,
-                0x00,
-            ])
-            .expect("write torn frame");
-            file.sync_all().expect("sync torn tail");
+            let mut f = fs::OpenOptions::new().write(true).open(&wal).unwrap();
+            f.seek(SeekFrom::Start(off)).unwrap();
+            f.write_all(&[rf::MainWalRecordType::TxCommitBatch as u8, 0x10, 0x00, 0x00])
+                .unwrap();
+            f.sync_all().unwrap();
         }
         {
-            let reopened =
-                UnifiedStore::open_with_config(&path, config.clone()).expect("recover torn tail");
-            assert!(
-                reopened.replay_checkpoint_flushes() >= 1,
-                "expected mid-replay flush on torn-tail WAL"
-            );
-            assert!(
-                reopened.replay_peak_segment_bytes() < budget,
-                "peak ({}) must stay under budget ({budget})",
-                reopened.replay_peak_segment_bytes()
-            );
-            assert_eq!(reopened.get_collection("logs").expect("logs").count(), 450);
+            let s = open_cfg(&path, cfg);
+            assert!(s.replay_checkpoint_flushes() >= 1);
+            assert!(s.replay_peak_segment_bytes() < budget);
+            assert_eq!(col_count(&s, "logs"), 450);
             for id in [1u64, 225, 450] {
-                let row = reopened.get("logs", EntityId::new(id)).expect("log row");
-                assert_eq!(row.xmin, 50 + id);
+                assert_eq!(s.get("logs", eid(id)).unwrap().xmin, 50 + id);
             }
-            reopened
-                .persist()
-                .expect("persist after torn tail recovery");
+            s.persist().unwrap();
         }
-        let scrub = crate::storage::compact::scrub_paged(&path).expect("scrub torn tail");
-        assert!(
-            scrub.trees.findings.is_empty(),
-            "{:?}",
-            scrub.trees.findings
-        );
-        assert_eq!(scrub.unclassified_pages, 0);
+        scrub_clean(&path);
     }
-
     #[test]
     fn deferred_fsync_scope_completes_outside_lock_and_flushes_on_early_drop() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("deferred_fsync.rdb");
-        let config = UnifiedStoreConfig {
-            durability_mode: DurabilityMode::WalDurableGrouped,
-            group_commit: crate::api::GroupCommitOptions {
+        let (_dir, path) = tmp_path("deferred_fsync.rdb");
+        let cfg = UnifiedStoreConfig {
+            durability_mode: Grouped,
+            group_commit: GroupCommitOptions {
                 window_ms: 0,
                 max_statements: 64,
                 max_wal_bytes: 2 * 1024 * 1024,
-                ..crate::api::GroupCommitOptions::default()
+                ..GroupCommitOptions::default()
             },
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
-            store.create_collection("items").expect("create");
-            let scope = store.begin_deferred_fsync_scope();
-            let row1 = UnifiedEntity::new(
-                EntityId::new(1),
-                EntityKind::TableRow {
-                    table: Arc::from("items"),
-                    row_id: 1,
-                },
-                EntityData::Row(RowData::new(vec![Value::Integer(101)])),
-            );
-            store.insert("items", row1).expect("insert row 1");
+            let s = open_cfg(&path, cfg.clone());
+            s.create_collection("items").unwrap();
+            let scope = s.begin_deferred_fsync_scope();
+            s.insert("items", trow("items", 1, vec![Value::Integer(101)]))
+                .unwrap();
             let pending = scope.finish();
             assert_eq!(pending.len(), 1);
-            store
-                .complete_deferred_fsyncs(pending)
-                .expect("complete deferred fsync");
+            s.complete_deferred_fsyncs(pending).unwrap();
             {
-                let _early_drop_scope = store.begin_deferred_fsync_scope();
-                let row2 = UnifiedEntity::new(
-                    EntityId::new(2),
-                    EntityKind::TableRow {
-                        table: Arc::from("items"),
-                        row_id: 2,
-                    },
-                    EntityData::Row(RowData::new(vec![Value::Integer(202)])),
-                );
-                store.insert("items", row2).expect("insert row 2");
+                let _drop = s.begin_deferred_fsync_scope();
+                s.insert("items", trow("items", 2, vec![Value::Integer(202)]))
+                    .unwrap();
             }
-            assert!(DEFERRED_GROUPED_FSYNCS.with(|cell| cell.borrow().is_none()));
+            assert!(DEFERRED_GROUPED_FSYNCS.with(|c| c.borrow().is_none()));
         }
-        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
-        assert_eq!(reopened.get_collection("items").expect("items").count(), 2);
-        assert!(reopened.get("items", EntityId::new(1)).is_some());
-        assert!(reopened.get("items", EntityId::new(2)).is_some());
+        let s = open_cfg(&path, cfg);
+        assert_eq!(col_count(&s, "items"), 2);
+        assert!(s.get("items", eid(1)).is_some());
+        assert!(s.get("items", eid(2)).is_some());
     }
-
     #[test]
     fn stage_range_cursor_reuses_entity_id_in_place_inside_wal_capture() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("inplace_cursor.rdb");
-        let config = UnifiedStoreConfig {
-            durability_mode: DurabilityMode::WalDurableGrouped,
-            ..UnifiedStoreConfig::default()
-        };
+        let (_dir, path) = tmp_path("inplace_cursor.rdb");
+        let cfg = UnifiedStoreConfig::default().with_durability_mode(Grouped);
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
-            {
-                let _pub_lock = store.vault_publication_lock.lock();
-                let capture = StoreWalCaptureGuard::begin(None);
-                store
-                    .stage_range_cursor(
-                        "users",
-                        0,
-                        Some(super::range_cursor::RangeCursor {
-                            epoch: 1,
-                            term: 1,
-                            lsn: 1,
-                            tail: None,
-                        }),
-                    )
-                    .expect("seed cursor");
-                let actions = capture.finish();
-                store
-                    .append_deferred_store_wal_actions(actions)
-                    .expect("flush seed");
-            }
-            let next_id_after_seed = store.next_entity_id_snapshot();
+            let s = open_cfg(&path, cfg.clone());
+            let stage = |lsn: u64, expect_one: bool| {
+                let _pub = s.vault_publication_lock.lock();
+                let cap = StoreWalCaptureGuard::begin(None);
+                s.stage_range_cursor("users", 0, range_cursor(lsn)).unwrap();
+                let acts = cap.finish();
+                if expect_one {
+                    assert_eq!(acts.actions.len(), 1);
+                }
+                s.append_deferred_store_wal_actions(acts).unwrap();
+            };
+            stage(1, false);
+            let next_id = s.next_entity_id_snapshot();
             for lsn in 2..=10u64 {
-                let _pub_lock = store.vault_publication_lock.lock();
-                let capture = StoreWalCaptureGuard::begin(None);
-                store
-                    .stage_range_cursor(
-                        "users",
-                        0,
-                        Some(super::range_cursor::RangeCursor {
-                            epoch: 1,
-                            term: 1,
-                            lsn,
-                            tail: None,
-                        }),
-                    )
-                    .expect("update cursor");
-                let actions = capture.finish();
-                assert_eq!(
-                    actions.actions.len(),
-                    1,
-                    "in-place cursor update should emit exactly 1 WAL action (no delete)"
-                );
-                store
-                    .append_deferred_store_wal_actions(actions)
-                    .expect("flush cursor");
+                stage(lsn, true);
             }
-            assert_eq!(
-                store.next_entity_id_snapshot(),
-                next_id_after_seed,
-                "in-place cursor updates must not allocate new EntityIds"
-            );
-            assert_eq!(
-                store
-                    .range_cursor("users", 0)
-                    .expect("read cursor")
-                    .unwrap()
-                    .lsn,
-                10
-            );
+            assert_eq!(s.next_entity_id_snapshot(), next_id);
+            assert_eq!(s.range_cursor("users", 0).unwrap().unwrap().lsn, 10);
         }
-        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen");
         assert_eq!(
-            reopened
+            open_cfg(&path, cfg)
                 .range_cursor("users", 0)
-                .expect("read reopened cursor")
+                .unwrap()
                 .unwrap()
                 .lsn,
             10
         );
     }
-
     #[test]
     fn durability_spec_parsing_supports_async_window_and_everysec() {
-        assert_eq!(
-            DurabilityMode::parse_spec("strict"),
-            Some((DurabilityMode::Strict, None))
-        );
-        assert_eq!(
-            DurabilityMode::parse_spec("SYNC"),
-            Some((DurabilityMode::WalDurableGrouped, None))
-        );
-        assert_eq!(
-            DurabilityMode::parse_spec("wal_durable_grouped"),
-            Some((DurabilityMode::WalDurableGrouped, None))
-        );
-        assert_eq!(
-            DurabilityMode::parse_spec("async"),
-            Some((DurabilityMode::Async, None))
-        );
-        assert_eq!(
-            DurabilityMode::parse_spec("everysec"),
-            Some((DurabilityMode::Async, Some(1_000)))
-        );
-        assert_eq!(
-            DurabilityMode::parse_spec("ASYNC_WINDOW(250)"),
-            Some((DurabilityMode::Async, Some(250)))
-        );
-        assert_eq!(
-            DurabilityMode::parse_spec("async_window(250ms)"),
-            Some((DurabilityMode::Async, Some(250)))
-        );
-        assert_eq!(
-            DurabilityMode::parse_spec("async-window(2s)"),
-            Some((DurabilityMode::Async, Some(2_000)))
-        );
-        assert_eq!(
-            DurabilityMode::parse_spec("async_window:75"),
-            Some((DurabilityMode::Async, Some(75)))
-        );
-        assert_eq!(DurabilityMode::parse_spec("async_window(0)"), None);
-        assert_eq!(DurabilityMode::parse_spec("async_window(61s)"), None);
-        assert_eq!(DurabilityMode::parse_spec("nonsense"), None);
+        for (spec, exp) in [
+            ("strict", Some((Strict, None))),
+            ("SYNC", Some((Grouped, None))),
+            ("wal_durable_grouped", Some((Grouped, None))),
+            ("async", Some((Async, None))),
+            ("everysec", Some((Async, Some(1_000)))),
+            ("ASYNC_WINDOW(250)", Some((Async, Some(250)))),
+            ("async_window(250ms)", Some((Async, Some(250)))),
+            ("async-window(2s)", Some((Async, Some(2_000)))),
+            ("async_window:75", Some((Async, Some(75)))),
+            ("async_window(0)", None),
+            ("async_window(61s)", None),
+            ("nonsense", None),
+        ] {
+            assert_eq!(DurabilityMode::parse_spec(spec), exp);
+        }
     }
-
     #[test]
     fn async_window_bounded_ring_acks_immediately_applies_backpressure_and_flushes_durably() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("async_ring.rdb");
-        let mut group = GroupCommitOptions::default();
-        group.window_ms = 40;
-        group.max_wal_bytes = 32 * 1024;
-        group.async_ring_max_bytes = 64 * 1024;
-
-        let config = UnifiedStoreConfig {
-            durability_mode: DurabilityMode::Async,
-            group_commit: group,
+        let (_dir, path) = tmp_path("async_ring.rdb");
+        let cfg = UnifiedStoreConfig {
+            durability_mode: Async,
+            group_commit: GroupCommitOptions {
+                window_ms: 40,
+                max_wal_bytes: 32 * 1024,
+                async_ring_max_bytes: 64 * 1024,
+                ..GroupCommitOptions::default()
+            },
             ..UnifiedStoreConfig::default()
         };
         {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open async");
-            store.create_collection("telemetry").expect("create");
+            let s = open_cfg(&path, cfg.clone());
+            s.create_collection("telemetry").unwrap();
             for id in 1..=200u64 {
-                store
-                    .insert(
-                        "telemetry",
-                        make_named_row("telemetry", id, "fast", 256, id, 0),
-                    )
-                    .expect("insert small row");
+                s.insert(
+                    "telemetry",
+                    make_named_row("telemetry", id, "fast", 256, id, 0),
+                )
+                .unwrap();
             }
-            let fsyncs_small = store.commit.as_ref().expect("commit").fsync_count();
-            assert!(
-                fsyncs_small < 50,
-                "async_window should coalesce 200 small writes into far fewer fsyncs, got {fsyncs_small}"
-            );
+            assert!(s.commit.as_ref().unwrap().fsync_count() < 50);
             for id in 201..=240u64 {
-                store
-                    .insert(
-                        "telemetry",
-                        make_named_row("telemetry", id, "bulk", 8 * 1024, id, 0),
-                    )
-                    .expect("insert bulk row");
-                let queued = store
-                    .commit
-                    .as_ref()
-                    .expect("commit")
-                    .primary()
-                    .queue
-                    .queued_bytes();
-                assert!(
-                    queued <= 256 * 1024,
-                    "bounded async ring backpressure must cap queued bytes, saw {queued}"
-                );
+                s.insert(
+                    "telemetry",
+                    make_named_row("telemetry", id, "bulk", 8 * 1024, id, 0),
+                )
+                .unwrap();
+                assert!(s.commit.as_ref().unwrap().primary().queue.queued_bytes() <= 256 * 1024);
             }
         }
-        let reopened = UnifiedStore::open_with_config(&path, config).expect("reopen async");
-        assert_eq!(
-            reopened
-                .get_collection("telemetry")
-                .expect("telemetry")
-                .count(),
-            240,
-            "every acknowledged async_window row must recover after clean shutdown"
-        );
+        assert_eq!(col_count(&open_cfg(&path, cfg), "telemetry"), 240);
     }
-
     #[test]
     fn per_collection_async_window_sql_and_live_set_config_durability() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("sql_async_window.rdb");
-        let options = crate::api::RedDBOptions::persistent(&path)
-            .with_durability_mode(DurabilityMode::WalDurableGrouped);
-
+        let (_dir, path) = tmp_path("sql_async_window.rdb");
         {
-            let rt = crate::runtime::RedDBRuntime::with_options(options.clone()).expect("open");
-            assert_eq!(
-                rt.db().store().effective_durability_mode(),
-                DurabilityMode::WalDurableGrouped
-            );
-            assert!(rt
-                .execute_query(
-                    "CREATE TABLE bad_dur (id INT PRIMARY KEY) WITH (durability = 'async_window(0)')"
-                )
-                .is_err());
+            let rt = open_rt_grouped(&path);
+            let s = rt.db().store();
+            assert_eq!(s.effective_durability_mode(), Grouped);
+            assert!(rt.execute_query("CREATE TABLE bad_dur (id INT PRIMARY KEY) WITH (durability = 'async_window(0)')").is_err());
             assert!(rt
                 .execute_query("SET CONFIG durability.mode = 'not_a_mode'")
                 .is_err());
-            rt.exec(
-                "CREATE TABLE fast_events (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(50)')",
-            );
+            rt.exec("CREATE TABLE fast_events (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(50)')");
             rt.exec("CREATE TABLE strict_orders (id INT PRIMARY KEY, body TEXT)");
-            assert_eq!(
-                rt.db().store().collection_async_window_ms("fast_events"),
-                Some(50)
-            );
-            assert_eq!(
-                rt.db().store().collection_async_window_ms("strict_orders"),
-                None
-            );
-            let commit = rt
-                .db()
-                .store()
-                .commit
-                .as_ref()
-                .expect("paged commit")
-                .clone();
-            let before_fast = commit.fsync_count();
+            assert_eq!(s.collection_async_window_ms("fast_events"), Some(50));
+            assert_eq!(s.collection_async_window_ms("strict_orders"), None);
+            let c = s.commit.as_ref().unwrap().clone();
+            let before_fast = c.fsync_count();
             for i in 1..=40 {
                 rt.exec(&format!(
                     "INSERT INTO fast_events (id, body) VALUES ({i}, 'ev-{i}')"
                 ));
             }
-            let fast_fsyncs = commit.fsync_count().saturating_sub(before_fast);
-            assert!(
-                fast_fsyncs < 20,
-                "per-collection async_window(50) should batch 40 inserts into far fewer fsyncs, got {fast_fsyncs}"
-            );
-            let before_strict = commit.fsync_count();
+            assert!(c.fsync_count().saturating_sub(before_fast) < 20);
+            let before_strict = c.fsync_count();
             for i in 1..=3 {
                 rt.exec(&format!(
                     "INSERT INTO strict_orders (id, body) VALUES ({i}, 'ord-{i}')"
                 ));
             }
-            let strict_fsyncs = commit.fsync_count().saturating_sub(before_strict);
-            assert!(
-                strict_fsyncs >= 3,
-                "strict ACID table must remain synchronously durable alongside async_window table, got {strict_fsyncs}"
-            );
+            assert!(c.fsync_count().saturating_sub(before_strict) >= 3);
             rt.exec("SET CONFIG durability.mode = 'async_window(100)'");
-            assert_eq!(
-                rt.db().store().effective_durability_mode(),
-                DurabilityMode::Async
-            );
+            assert_eq!(s.effective_durability_mode(), Async);
             rt.exec("INSERT INTO strict_orders (id, body) VALUES (4, 'ord-4')");
             rt.exec("SET CONFIG durability.mode = 'sync'");
-            assert_eq!(
-                rt.db().store().effective_durability_mode(),
-                DurabilityMode::WalDurableGrouped
-            );
+            assert_eq!(s.effective_durability_mode(), Grouped);
         }
-        {
-            let rt = crate::runtime::RedDBRuntime::with_options(options).expect("reopen");
-            assert_eq!(
-                rt.db().store().collection_async_window_ms("fast_events"),
-                Some(50),
-                "per-collection durability override must persist across restart"
-            );
-            assert_eq!(
-                rt.db().store().collection_async_window_ms("strict_orders"),
-                None
-            );
-            let fast_cnt = rt.exec("SELECT COUNT(*) FROM fast_events");
-            let strict_cnt = rt.exec("SELECT COUNT(*) FROM strict_orders");
-            assert!(format!("{fast_cnt:?}").contains("40"), "{fast_cnt:?}");
-            assert!(format!("{strict_cnt:?}").contains('4'), "{strict_cnt:?}");
-
-            rt.exec("DROP TABLE fast_events");
-            assert_eq!(
-                rt.db().store().collection_async_window_ms("fast_events"),
-                None,
-                "DROP TABLE must clear per-collection durability override"
-            );
-        }
+        let rt = open_rt_grouped(&path);
+        assert_eq!(
+            rt.db().store().collection_async_window_ms("fast_events"),
+            Some(50)
+        );
+        assert_eq!(
+            rt.db().store().collection_async_window_ms("strict_orders"),
+            None
+        );
+        assert!(format!("{:?}", rt.exec("SELECT COUNT(*) FROM fast_events")).contains("40"));
+        assert!(format!("{:?}", rt.exec("SELECT COUNT(*) FROM strict_orders")).contains('4'));
+        rt.exec("DROP TABLE fast_events");
+        assert_eq!(
+            rt.db().store().collection_async_window_ms("fast_events"),
+            None
+        );
     }
-
     #[test]
     fn burst_linger_predictor_keeps_lone_writer_immediate_and_coalesces_concurrent_burst() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("burst_predictor_lane.wal");
-        let coord = Arc::new(
+        let dir = tempfile::tempdir().unwrap();
+        let c = Arc::new(
             StoreCommitCoordinator::open(
-                path,
-                DurabilityMode::WalDurableGrouped,
+                dir.path().join("burst_predictor_lane.wal"),
+                Grouped,
                 GroupCommitOptions::default(),
             )
-            .expect("open commit coordinator"),
+            .unwrap(),
         );
         for i in 0..4 {
-            let action = StoreWalAction::CreateCollection {
-                name: format!("solo_{i}"),
-            };
-            coord
-                .append_actions(std::slice::from_ref(&action))
-                .expect("solo append");
+            c.append_actions(&[create_col(&format!("solo_{i}"))])
+                .unwrap();
         }
-        assert_eq!(coord.primary().predictor.predicted_writers(), 1);
-        assert!(coord.primary().predictor.ewma_fsync_us() > 0);
-        let before_burst = coord.fsync_count();
-        const WRITERS: usize = 8;
-        const ROUNDS: usize = 16;
-        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
-        let mut handles = Vec::with_capacity(WRITERS);
-        for w in 0..WRITERS {
-            let coord_c = Arc::clone(&coord);
-            let barrier_c = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier_c.wait();
-                for r in 0..ROUNDS {
-                    let action = StoreWalAction::CreateCollection {
-                        name: format!("burst_{w}_{r}"),
-                    };
-                    coord_c
-                        .append_actions(std::slice::from_ref(&action))
-                        .expect("burst append");
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("worker");
-        }
-        let burst_fsyncs = coord.fsync_count().saturating_sub(before_burst);
-        let total_commits = (WRITERS * ROUNDS) as u64;
-        assert!(
-            burst_fsyncs < total_commits / 2,
-            "expected BurstLingerPredictor to coalesce >=2x on 8-thread burst ({burst_fsyncs} vs {total_commits})"
-        );
+        assert_eq!(c.primary().predictor.predicted_writers(), 1);
+        assert!(c.primary().predictor.ewma_fsync_us() > 0);
+        let before = c.fsync_count();
+        spawn_wal_writers(&c, 8, 16, "burst");
+        assert!(c.fsync_count().saturating_sub(before) < 64);
     }
-
     #[test]
     fn xlog_flush_pipelined_32_writers_strict_acid_and_coalesced() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("xlog_pipelined_32t.wal");
-        let coord = Arc::new(
+        let (_dir, path) = tmp_path("xlog_pipelined_32t.wal");
+        let c = Arc::new(
             StoreCommitCoordinator::open(
                 path.clone(),
-                DurabilityMode::WalDurableGrouped,
+                Grouped,
                 GroupCommitOptions {
                     window_us_override: Some(0),
                     ..GroupCommitOptions::default()
                 },
             )
-            .expect("open commit coordinator"),
+            .unwrap(),
         );
-
-        const WRITERS: usize = 32;
-        const ROUNDS: usize = 12;
-        let before_fsyncs = coord.fsync_count();
-        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
-        let mut handles = Vec::with_capacity(WRITERS);
-        for w in 0..WRITERS {
-            let coord_c = Arc::clone(&coord);
-            let barrier_c = Arc::clone(&barrier);
-            handles.push(std::thread::spawn(move || {
-                barrier_c.wait();
-                for r in 0..ROUNDS {
-                    let action = StoreWalAction::CreateCollection {
-                        name: format!("p32_{w:02}_{r:02}"),
-                    };
-                    coord_c
-                        .append_actions(std::slice::from_ref(&action))
-                        .expect("pipelined strict append");
-                }
-            }));
-        }
-        for h in handles {
-            h.join().expect("writer thread");
-        }
-        let fsyncs = coord.fsync_count().saturating_sub(before_fsyncs);
-        let total = (WRITERS * ROUNDS) as u64;
-        assert!(
-            fsyncs < total / 2,
-            "expected pipelined handoff+absorb to coalesce 32t writers ({fsyncs} fsyncs for {total} commits)"
-        );
-        let mut replayed = 0usize;
-        for item in WalReader::open(&path).expect("open wal reader").iter() {
-            let _record = item.expect("valid wal record");
-            replayed += 1;
-        }
+        let before = c.fsync_count();
+        spawn_wal_writers(&c, 32, 12, "p32");
+        assert!(c.fsync_count().saturating_sub(before) < 192);
         assert_eq!(
-            replayed,
-            WRITERS * ROUNDS,
-            "every acknowledged commit across 32 threads must survive on disk"
+            WalReader::open(&path)
+                .unwrap()
+                .iter()
+                .map(|r| r.unwrap())
+                .count(),
+            32 * 12
         );
     }
-
     #[test]
     fn b54_collection_async_window_honors_accompanying_range_cursor_and_keeps_standalone_cursor_sync(
     ) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("b54_cursor_async.rdb");
-        let rt = crate::RedDBRuntime::with_options(
-            crate::RedDBOptions::persistent(&db_path)
-                .with_durability_mode(DurabilityMode::WalDurableGrouped),
-        )
-        .expect("open persistent runtime");
-        rt.exec(
-            "CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')",
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let rt = open_rt_grouped(&dir.path().join("b54_cursor_async.rdb"));
+        rt.exec("CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')");
         rt.exec("CREATE TABLE strict_tbl (id INT PRIMARY KEY, body TEXT)");
-        let store = rt.db().store();
-        let baseline = store.wal_fsync_count();
+        let s = rt.db().store();
+        let base = s.wal_fsync_count();
         for seq in 1u64..=24 {
-            let entity = UnifiedEntity::new(
-                EntityId::new(10_000 + seq),
-                EntityKind::TableRow {
-                    table: std::sync::Arc::from("fast_tbl"),
-                    row_id: seq,
-                },
-                EntityData::Row(RowData::with_names(
-                    vec![
-                        reddb_types::Value::Integer(seq as i64),
-                        reddb_types::Value::text(format!("v{seq}")),
-                    ],
-                    vec!["id".to_string(), "body".to_string()],
-                )),
+            let e = named_table_row(
+                "fast_tbl",
+                10_000 + seq,
+                seq,
+                vec![Value::Integer(seq as i64), Value::text(format!("v{seq}"))],
+                &["id", "body"],
             );
-            let pending = {
-                let _pub_guard = store.vault_publication_lock.lock();
-                let capture = StoreWalCaptureGuard::begin(None);
-                store.insert("fast_tbl", entity).expect("insert fast row");
-                store
-                    .stage_range_cursor(
-                        "fast_tbl",
-                        1,
-                        Some(super::super::range_cursor::RangeCursor {
-                            epoch: 1,
-                            term: 1,
-                            lsn: seq,
-                            tail: None,
-                        }),
-                    )
-                    .expect("stage range cursor");
-                let actions = capture.finish();
-                store
-                    .enqueue_deferred_store_wal_actions(actions)
-                    .expect("enqueue async mirror batch")
-            };
-            if let Some((mut pending, fallback)) = pending {
-                store
-                    .complete_grouped_actions(&mut pending, &fallback)
-                    .expect("complete async mirror batch");
-            }
+            run_captured(&s, None, || {
+                s.insert("fast_tbl", e).unwrap();
+                s.stage_range_cursor("fast_tbl", 1, range_cursor(seq))
+                    .unwrap();
+            });
         }
-        let after_fast = store.wal_fsync_count();
-        assert!(
-            after_fast.saturating_sub(baseline) < 4,
-            "async-window hot-mirror batches with range cursor must not fsync per batch (got {} fsyncs for 24 batches)",
-            after_fast.saturating_sub(baseline)
-        );
-        let before_reset = store.wal_fsync_count();
-        {
-            let pending = {
-                let _pub_guard = store.vault_publication_lock.lock();
-                let capture = StoreWalCaptureGuard::begin(None);
-                store
-                    .stage_range_cursor("fast_tbl", 1, None)
-                    .expect("clear range cursor");
-                let actions = capture.finish();
-                store
-                    .enqueue_deferred_store_wal_actions(actions)
-                    .expect("enqueue cursor clear")
-            };
-            if let Some((mut pending, fallback)) = pending {
-                store
-                    .complete_grouped_actions(&mut pending, &fallback)
-                    .expect("complete cursor clear");
-            }
-        }
-        assert!(
-            store.wal_fsync_count() > before_reset,
-            "standalone range cursor reset must remain synchronously durable"
-        );
-        let before_strict = store.wal_fsync_count();
+        assert!(s.wal_fsync_count().saturating_sub(base) < 4);
+        let before_reset = s.wal_fsync_count();
+        run_captured(&s, None, || {
+            s.stage_range_cursor("fast_tbl", 1, None).unwrap()
+        });
+        assert!(s.wal_fsync_count() > before_reset);
+        let before_strict = s.wal_fsync_count();
         for seq in 1u64..=3 {
-            let entity = UnifiedEntity::new(
-                EntityId::new(20_000 + seq),
-                EntityKind::TableRow {
-                    table: std::sync::Arc::from("strict_tbl"),
-                    row_id: seq,
-                },
-                EntityData::Row(RowData::with_names(
-                    vec![
-                        reddb_types::Value::Integer(seq as i64),
-                        reddb_types::Value::text("strict"),
-                    ],
-                    vec!["id".to_string(), "body".to_string()],
-                )),
+            let e = named_table_row(
+                "strict_tbl",
+                20_000 + seq,
+                seq,
+                vec![Value::Integer(seq as i64), Value::text("strict")],
+                &["id", "body"],
             );
-            let pending = {
-                let _pub_guard = store.vault_publication_lock.lock();
-                let capture = StoreWalCaptureGuard::begin(None);
-                store
-                    .insert("strict_tbl", entity)
-                    .expect("insert strict row");
-                store
-                    .stage_range_cursor(
-                        "strict_tbl",
-                        1,
-                        Some(super::super::range_cursor::RangeCursor {
-                            epoch: 1,
-                            term: 1,
-                            lsn: seq,
-                            tail: None,
-                        }),
-                    )
-                    .expect("stage strict cursor");
-                let actions = capture.finish();
-                store
-                    .enqueue_deferred_store_wal_actions(actions)
-                    .expect("enqueue strict mirror batch")
-            };
-            if let Some((mut pending, fallback)) = pending {
-                store
-                    .complete_grouped_actions(&mut pending, &fallback)
-                    .expect("complete strict mirror batch");
-            }
+            run_captured(&s, None, || {
+                s.insert("strict_tbl", e).unwrap();
+                s.stage_range_cursor("strict_tbl", 1, range_cursor(seq))
+                    .unwrap();
+            });
         }
-        assert!(
-            store.wal_fsync_count().saturating_sub(before_strict) >= 3,
-            "strict collection hot-mirror batches must remain synchronously durable"
-        );
+        assert!(s.wal_fsync_count().saturating_sub(before_strict) >= 3);
     }
-
     #[test]
     fn op_dedup_collection_never_inherits_async_window() {
         use crate::cluster::op_dedup::{
             compute_request_fingerprint, OpDedupRecord, OpOutcomeSummary, OperationId,
         };
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("op_dedup_sync_guard.rdb");
-        let rt = crate::RedDBRuntime::with_options(
-            crate::RedDBOptions::persistent(&db_path)
-                .with_durability_mode(DurabilityMode::WalDurableGrouped),
-        )
-        .expect("open persistent runtime");
-        rt.execute_query(
-            "CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) \
-             WITH (durability = 'async_window(1000)')",
-        )
-        .expect("create fast_tbl");
-        let store = rt.db().store();
-        store.set_collection_async_window_ms(
-            super::super::op_dedup_store::OP_DEDUP_COLLECTION,
-            Some(500),
-        );
-        assert_eq!(
-            store.collection_async_window_ms(super::super::op_dedup_store::OP_DEDUP_COLLECTION),
-            None
-        );
-
-        let before = store.wal_fsync_count();
+        let dir = tempfile::tempdir().unwrap();
+        let rt = open_rt_grouped(&dir.path().join("op_dedup_sync_guard.rdb"));
+        rt.execute_query("CREATE TABLE fast_tbl (id INT PRIMARY KEY, body TEXT) WITH (durability = 'async_window(1000)')").unwrap();
+        let s = rt.db().store();
+        let op_col = super::super::op_dedup_store::OP_DEDUP_COLLECTION;
+        s.set_collection_async_window_ms(op_col, Some(500));
+        assert_eq!(s.collection_async_window_ms(op_col), None);
+        let before = s.wal_fsync_count();
         for seq in 1u64..=3 {
-            let entity = UnifiedEntity::new(
-                EntityId::new(30_000 + seq),
-                EntityKind::TableRow {
-                    table: std::sync::Arc::from("fast_tbl"),
-                    row_id: seq,
-                },
-                EntityData::Row(RowData::with_names(
-                    vec![
-                        reddb_types::Value::Integer(i64::try_from(seq).expect("test seq fits i64")),
-                        reddb_types::Value::text(format!("op-{seq}")),
-                    ],
-                    vec!["id".to_string(), "body".to_string()],
-                )),
+            let e = named_table_row(
+                "fast_tbl",
+                30_000 + seq,
+                seq,
+                vec![Value::Integer(seq as i64), Value::text(format!("op-{seq}"))],
+                &["id", "body"],
             );
-            let op_rec = OpDedupRecord {
-                operation_id: OperationId::new(format!("op-{seq}"), 1_000 + seq)
-                    .expect("valid test op"),
+            let rec = OpDedupRecord {
+                operation_id: OperationId::new(format!("op-{seq}"), 1_000 + seq).unwrap(),
                 request_fingerprint_blake3: compute_request_fingerprint("fast_tbl", 1, b"payload"),
                 outcome: OpOutcomeSummary {
                     applied_lsn: seq,
                     ownership_epoch: 1,
                     affected_rows: 1,
-                    result_digest_blake3: [u8::try_from(seq).expect("seq fits u8"); 32],
+                    result_digest_blake3: [seq as u8; 32],
                 },
             };
-            let pending = {
-                let _pub_guard = store.vault_publication_lock.lock();
-                let capture = StoreWalCaptureGuard::begin(None);
-                store.insert("fast_tbl", entity).expect("insert fast row");
-                store
-                    .stage_op_dedup_record("fast_tbl", 1, &op_rec)
-                    .expect("stage op dedup");
-                store
-                    .stage_range_cursor(
-                        "fast_tbl",
-                        1,
-                        Some(super::super::range_cursor::RangeCursor {
-                            epoch: 1,
-                            term: 1,
-                            lsn: seq,
-                            tail: None,
-                        }),
-                    )
-                    .expect("stage cursor");
-                let actions = capture.finish();
-                if seq == 1 {
-                    store
-                        .enqueue_deferred_store_wal_actions(actions)
-                        .expect("enqueue op-dedup batch")
-                } else {
-                    store
-                        .enqueue_deferred_store_wal_actions_for_collection(actions, "fast_tbl")
-                        .expect("enqueue op-dedup batch for owner collection")
-                }
-            };
-            if let Some((mut pending, fallback)) = pending {
-                store
-                    .complete_grouped_actions(&mut pending, &fallback)
-                    .expect("complete sync op-dedup batch");
-            }
+            run_captured(&s, (seq != 1).then_some("fast_tbl"), || {
+                s.insert("fast_tbl", e).unwrap();
+                s.stage_op_dedup_record("fast_tbl", 1, &rec).unwrap();
+                s.stage_range_cursor("fast_tbl", 1, range_cursor(seq))
+                    .unwrap();
+            });
         }
-        assert!(
-            store.wal_fsync_count().saturating_sub(before) >= 3,
-            "batches touching red.cluster.op_dedup must never inherit fast_tbl ASYNC_WINDOW"
-        );
+        assert!(s.wal_fsync_count().saturating_sub(before) >= 3);
     }
-
     #[test]
     fn b54_background_flusher_wakes_handoff_waiters_without_deadlock() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("handoff.rdb");
-        let rt = crate::RedDBRuntime::with_options(
-            crate::RedDBOptions::persistent(&db_path)
-                .with_durability_mode(DurabilityMode::WalDurableGrouped)
+        let dir = tempfile::tempdir().unwrap();
+        let rt = RedDBRuntime::with_options(
+            RedDBOptions::persistent(dir.path().join("handoff.rdb"))
+                .with_durability_mode(Grouped)
                 .with_group_commit_window_ms(0),
         )
-        .expect("open persistent runtime");
+        .unwrap();
         rt.exec(
             "CREATE TABLE async_tbl (id INT PRIMARY KEY) WITH (durability = 'async_window(1)')",
         );
         rt.exec("CREATE TABLE sync_tbl (id INT PRIMARY KEY)");
-        let store = rt.db().store();
-
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let store_bg = Arc::clone(&store);
-        let worker = std::thread::spawn(move || {
-            let mut handles = Vec::new();
-            for tid in 0..4u64 {
-                let st = Arc::clone(&store_bg);
-                handles.push(std::thread::spawn(move || {
-                    for iter in 0..40u64 {
-                        let coll = if iter % 3 == 0 {
-                            "async_tbl"
-                        } else {
-                            "sync_tbl"
-                        };
-                        let id = 1_000_000 + tid * 10_000 + iter;
-                        let entity = UnifiedEntity::new(
-                            EntityId::new(id),
-                            EntityKind::TableRow {
-                                table: std::sync::Arc::from(coll),
-                                row_id: id,
-                            },
-                            EntityData::Row(RowData::with_names(
-                                vec![reddb_types::Value::Integer(id as i64)],
-                                vec!["id".to_string()],
-                            )),
-                        );
-                        st.insert(coll, entity).expect("concurrent insert");
-                    }
-                }));
+        let s = rt.db().store();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bg = Arc::clone(&s);
+        let worker = thread::spawn(move || {
+            let hs: Vec<_> = (0..4u64)
+                .map(|tid| {
+                    let st = Arc::clone(&bg);
+                    thread::spawn(move || {
+                        for i in 0..40u64 {
+                            let col = if i % 3 == 0 { "async_tbl" } else { "sync_tbl" };
+                            let id = 1_000_000 + tid * 10_000 + i;
+                            st.insert(
+                                col,
+                                named_table_row(
+                                    col,
+                                    id,
+                                    id,
+                                    vec![Value::Integer(id as i64)],
+                                    &["id"],
+                                ),
+                            )
+                            .unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for h in hs {
+                h.join().unwrap();
             }
-            for h in handles {
-                h.join().expect("worker join");
-            }
-            let _ = done_tx.send(());
+            let _ = tx.send(());
         });
-
-        done_rx.recv_timeout(Duration::from_secs(10)).expect(
-            "concurrent sync + async_window writes must never deadlock on next_leader_cond",
-        );
-        worker.join().expect("driver join");
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
     }
-
     #[test]
     fn b59_multi_row_insert_kv_commits_in_one_wal_flush_plain_and_with_ttl() {
         use crate::application::ports::RuntimeEntityPort;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("b59_kv_batch.rdb");
-        let opts = crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options");
-        let rt = crate::RedDBRuntime::with_options(opts.clone()).expect("open embedded runtime");
+        let (_dir, path) = tmp_path("b59_kv_batch.rdb");
+        let rt = open_embedded_rt(&path);
         rt.exec("CREATE KV bench_kv");
-        let vals_plain: String = (0..50)
+        let plain = (0..50)
             .map(|i| format!("('k_{i:03}', 'val_{i:03}')"))
             .collect::<Vec<_>>()
             .join(", ");
-        let before_plain = rt.db().store().wal_fsync_count();
-        let res = rt.exec(&format!(
-            "INSERT INTO bench_kv KV (key, value) VALUES {vals_plain}"
-        ));
-        assert_eq!(res.affected_rows, 50);
-        let delta_plain = rt
-            .db()
-            .store()
-            .wal_fsync_count()
-            .saturating_sub(before_plain);
-        assert!(
-            delta_plain <= 2,
-            "50-row KV INSERT must commit in 1 WAL flush (or 1 overflow snapshot), got {delta_plain}"
+        let before = rt.db().store().wal_fsync_count();
+        assert_eq!(
+            rt.exec(&format!(
+                "INSERT INTO bench_kv KV (key, value) VALUES {plain}"
+            ))
+            .affected_rows,
+            50
         );
-        let vals_ttl: String = (0..50)
+        assert!(rt.db().store().wal_fsync_count().saturating_sub(before) <= 2);
+        let ttl = (0..50)
             .map(|i| format!("('ttl_{i:03}', 'tval_{i:03}')"))
             .collect::<Vec<_>>()
             .join(", ");
-        let before_ttl = rt.db().store().wal_fsync_count();
-        let res_ttl = rt
-            .exec(&format!(
-                "INSERT INTO bench_kv KV (key, value) VALUES {vals_ttl} WITH TTL 60000 RETURNING key, value"
-            ));
-        assert_eq!(res_ttl.affected_rows, 50);
-        assert_eq!(res_ttl.result.records.len(), 50);
-        let delta_ttl = rt.db().store().wal_fsync_count().saturating_sub(before_ttl);
-        assert!(
-            delta_ttl <= 2,
-            "50-row KV INSERT WITH TTL must commit in 1 WAL flush, got {delta_ttl}"
-        );
+        let before = rt.db().store().wal_fsync_count();
+        let res = rt.exec(&format!(
+            "INSERT INTO bench_kv KV (key, value) VALUES {ttl} WITH TTL 60000 RETURNING key, value"
+        ));
+        assert_eq!(res.affected_rows, 50);
+        assert_eq!(res.result.records.len(), 50);
+        assert!(rt.db().store().wal_fsync_count().saturating_sub(before) <= 2);
         drop(rt);
-        let reopened = crate::RedDBRuntime::with_options(
-            crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
-        )
-        .expect("reopen embedded runtime");
+        let rt = open_embedded_rt(&path);
         for i in 0..50 {
-            let (v, _) = reopened
-                .get_kv("bench_kv", &format!("k_{i:03}"))
-                .expect("get plain")
-                .expect("plain key persisted");
-            assert_eq!(v, reddb_types::Value::text(format!("val_{i:03}")));
-            let (tv, _) = reopened
-                .get_kv("bench_kv", &format!("ttl_{i:03}"))
-                .expect("get ttl")
-                .expect("ttl key persisted");
-            assert_eq!(tv, reddb_types::Value::text(format!("tval_{i:03}")));
+            assert_eq!(
+                rt.get_kv("bench_kv", &format!("k_{i:03}"))
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                Value::text(format!("val_{i:03}"))
+            );
+            assert_eq!(
+                rt.get_kv("bench_kv", &format!("ttl_{i:03}"))
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                Value::text(format!("tval_{i:03}"))
+            );
         }
     }
-
     #[test]
     fn b58_embedded_single_file_live_async_window_defers_fsyncs_and_recovers_on_reopen() {
         use crate::application::ports::RuntimeEntityPort;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("b58_embedded_async.rdb");
-        let rt = crate::RedDBRuntime::with_options(
-            crate::RedDBOptions::embedded_single_file(&db_path).expect("embedded options"),
-        )
-        .expect("open embedded runtime");
+        let (_dir, path) = tmp_path("b58_embedded_async.rdb");
+        let rt = open_embedded_rt(&path);
         rt.exec("CREATE KV bench_kv");
         rt.exec("CREATE TABLE bench_tbl (id INT PRIMARY KEY, body TEXT)");
         rt.exec("SET CONFIG durability.mode = 'async_window(1000)'");
-        assert_eq!(
-            rt.db().store().effective_durability_mode(),
-            DurabilityMode::Async
-        );
+        assert_eq!(rt.db().store().effective_durability_mode(), Async);
         let before = rt.db().store().wal_fsync_count();
         for i in 0..100 {
             rt.exec(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"));
@@ -11030,68 +8576,48 @@ mod bounded_wal_replay_tests {
                 "INSERT INTO bench_tbl (id, body) VALUES ({i}, 'row_{i:03}')"
             ));
         }
-        let during_window = rt.db().store().wal_fsync_count().saturating_sub(before);
-        assert!(
-            during_window <= 2,
-            "200 embedded async_window(1000) writes must not fsync per op (got {during_window})"
-        );
+        assert!(rt.db().store().wal_fsync_count().saturating_sub(before) <= 2);
         rt.exec("SET CONFIG durability.mode = 'sync'");
-        assert_eq!(
-            rt.db().store().effective_durability_mode(),
-            DurabilityMode::WalDurableGrouped
-        );
-        assert!(
-            rt.db().store().wal_fsync_count() > before,
-            "tightening from async_window to sync must flush buffered writes durably"
-        );
+        assert_eq!(rt.db().store().effective_durability_mode(), Grouped);
+        assert!(rt.db().store().wal_fsync_count() > before);
         rt.exec("SET CONFIG durability.mode = 'async_window(40)'");
-        let before_timer = rt.db().store().wal_fsync_count();
+        let before_t = rt.db().store().wal_fsync_count();
         for i in 100..120 {
             rt.exec(&format!("KV PUT bench_kv.ak_{i:03} = 'av_{i:03}'"));
         }
         let deadline = Instant::now() + Duration::from_secs(2);
-        while rt.db().store().wal_fsync_count() == before_timer && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        while rt.db().store().wal_fsync_count() == before_t && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            rt.db().store().wal_fsync_count() > before_timer,
-            "embedded async_window(40) timer must flush idle buffered writes"
-        );
+        assert!(rt.db().store().wal_fsync_count() > before_t);
         drop(rt);
-        let reopened = crate::RedDBRuntime::with_options(
-            crate::RedDBOptions::embedded_single_file(&db_path).expect("reopen options"),
-        )
-        .expect("reopen");
+        let rt = open_embedded_rt(&path);
         for i in 0..120 {
-            let (v, _) = reopened
-                .get_kv("bench_kv", &format!("ak_{i:03}"))
-                .expect("get kv")
-                .expect("kv key survived reopen");
-            assert_eq!(v, reddb_types::Value::text(format!("av_{i:03}")));
+            assert_eq!(
+                rt.get_kv("bench_kv", &format!("ak_{i:03}"))
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                Value::text(format!("av_{i:03}"))
+            );
         }
-        let cnt = reopened.exec("SELECT COUNT(*) AS c FROM bench_tbl");
         assert_eq!(
-            cnt.result.records[0].get("c"),
-            Some(&reddb_types::Value::Integer(100))
+            rt.rows("SELECT COUNT(*) AS c FROM bench_tbl")[0].get("c"),
+            Some(&Value::Integer(100))
         );
     }
-
     #[test]
     fn b106_multi_collection_parallel_writes_eligibility_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("b106_parallel.rdb");
-        let mut config =
-            UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
-        config.wal_lanes = Some(4);
-        let store =
-            Arc::new(UnifiedStore::open_with_config(&db_path, config.clone()).expect("open"));
-        let mut cols = Vec::new();
-        let mut stripes = std::collections::HashSet::new();
+        let (_dir, path) = tmp_path("b106_parallel.rdb");
+        let mut cfg = UnifiedStoreConfig::default().with_durability_mode(Grouped);
+        cfg.wal_lanes = Some(4);
+        let s = Arc::new(open_cfg(&path, cfg.clone()));
+        let (mut cols, mut stripes) = (Vec::new(), HashSet::new());
         for idx in 0..10_000 {
             let name = format!("b106_tbl_{idx}");
             let stripe = super::super::publication_fence::collection_stripe_index(&name);
             if cfg!(not(target_pointer_width = "64")) || stripes.insert(stripe) {
-                store.create_collection(&name).expect("create collection");
+                s.create_collection(&name).unwrap();
                 cols.push(name);
                 if cols.len() == 4 {
                     break;
@@ -11099,245 +8625,172 @@ mod bounded_wal_replay_tests {
             }
         }
         assert_eq!(cols.len(), 4);
-        assert!(store.can_use_collection_publication_fence(&cols[0]));
-        assert!(!store.can_use_collection_publication_fence("red.system.config"));
+        assert!(s.can_use_collection_publication_fence(&cols[0]));
+        assert!(!s.can_use_collection_publication_fence("red.system.config"));
         {
-            let shared_guard = store.lock_publication_for_collection(&cols[0]);
-            assert!(!shared_guard.is_exclusive());
-            assert!(store.vault_publication_lock.is_owned_by_current_thread());
-            assert!(!store
+            let g = s.lock_publication_for_collection(&cols[0]);
+            assert!(!g.is_exclusive());
+            assert!(s.vault_publication_lock.is_owned_by_current_thread());
+            assert!(!s
                 .vault_publication_lock
                 .is_exclusively_owned_by_current_thread());
         }
         {
-            let sys_guard = store.lock_publication_for_collection("red.system.config");
-            assert!(sys_guard.is_exclusive());
-            assert!(store
+            let g = s.lock_publication_for_collection("red.system.config");
+            assert!(g.is_exclusive());
+            assert!(s
                 .vault_publication_lock
                 .is_exclusively_owned_by_current_thread());
         }
-        store
-            .set_live_durability(DurabilityMode::Strict, None)
-            .expect("switch to strict");
-        assert!(!store.can_use_collection_publication_fence(&cols[0]));
-        store
-            .set_live_durability(DurabilityMode::WalDurableGrouped, None)
-            .expect("switch back to grouped");
-        assert!(store.can_use_collection_publication_fence(&cols[0]));
-        const THREADS_PER_COL: usize = 2;
-        const SINGLE_ROWS: usize = 25;
-        const BULK_ROWS: usize = 20;
-        let start_barrier = Arc::new(std::sync::Barrier::new(cols.len() * THREADS_PER_COL));
-        std::thread::scope(|scope| {
-            for (c_idx, col) in cols.iter().enumerate() {
-                for t_idx in 0..THREADS_PER_COL {
-                    let store = Arc::clone(&store);
-                    let col = col.clone();
-                    let barrier = Arc::clone(&start_barrier);
-                    scope.spawn(move || {
-                        barrier.wait();
-                        let mut ephemeral_ids = Vec::new();
-                        for r in 0..SINGLE_ROWS {
-                            let row = UnifiedEntity::table_row(
-                                EntityId::new(0),
-                                col.as_str(),
+        s.set_live_durability(Strict, None).unwrap();
+        assert!(!s.can_use_collection_publication_fence(&cols[0]));
+        s.set_live_durability(Grouped, None).unwrap();
+        assert!(s.can_use_collection_publication_fence(&cols[0]));
+        const TPC: usize = 2;
+        const SINGLE: usize = 25;
+        const BULK: usize = 20;
+        let barrier = Arc::new(Barrier::new(cols.len() * TPC));
+        thread::scope(|sc| {
+            for (ci, col) in cols.iter().enumerate() {
+                for ti in 0..TPC {
+                    let (s, col, b) = (Arc::clone(&s), col.clone(), Arc::clone(&barrier));
+                    sc.spawn(move || {
+                        b.wait();
+                        let mk = |r: usize| {
+                            trow(
+                                &col,
                                 0,
                                 vec![
-                                    Value::Integer(c_idx as i64),
-                                    Value::Integer(t_idx as i64),
+                                    Value::Integer(ci as i64),
+                                    Value::Integer(ti as i64),
                                     Value::Integer(r as i64),
                                 ],
-                            );
-                            let id = store.insert_auto(&col, row).expect("insert_auto");
+                            )
+                        };
+                        let mut eph = Vec::new();
+                        for r in 0..SINGLE {
+                            let id = s.insert_auto(&col, mk(r)).unwrap();
                             if r % 5 == 0 {
-                                ephemeral_ids.push(id);
+                                eph.push(id);
                             }
                         }
-                        for id in ephemeral_ids {
-                            assert!(store.delete(&col, id).expect("delete"));
+                        for id in eph {
+                            assert!(s.delete(&col, id).unwrap());
                         }
-                        let bulk: Vec<UnifiedEntity> = (0..BULK_ROWS)
-                            .map(|r| {
-                                UnifiedEntity::table_row(
-                                    EntityId::new(0),
-                                    col.as_str(),
-                                    0,
-                                    vec![
-                                        Value::Integer(c_idx as i64),
-                                        Value::Integer(t_idx as i64),
-                                        Value::Integer((1000 + r) as i64),
-                                    ],
-                                )
-                            })
-                            .collect();
-                        let bulk_ids = store.bulk_insert(&col, bulk).expect("bulk_insert");
-                        assert_eq!(bulk_ids.len(), BULK_ROWS);
+                        let bulk: Vec<_> = (0..BULK).map(|r| mk(1000 + r)).collect();
+                        assert_eq!(s.bulk_insert(&col, bulk).unwrap().len(), BULK);
                     });
                 }
             }
         });
-
-        let expected_per_col = THREADS_PER_COL * ((SINGLE_ROWS - (SINGLE_ROWS / 5)) + BULK_ROWS);
+        let exp = TPC * ((SINGLE - (SINGLE / 5)) + BULK);
         for col in &cols {
-            let mgr = store.get_collection(col).expect("collection exists");
-            assert_eq!(
-                mgr.count(),
-                expected_per_col,
-                "live row count mismatch before reopen for {col}"
-            );
+            assert_eq!(col_count(&s, col), exp);
         }
-        assert_eq!(
-            store.ensure_result_cache_epoch().expect("activate epoch"),
-            1
-        );
-        assert!(
-            !store.can_use_collection_publication_fence(&cols[0]),
-            "active result-cache epoch must serialize writes globally"
-        );
-        assert!(store
-            .lock_publication_for_collection(&cols[0])
-            .is_exclusive());
-
-        drop(store);
-        let reopened = UnifiedStore::open_with_config(&db_path, config).expect("reopen");
-        assert!(
-            !reopened.can_use_collection_publication_fence(&cols[0]),
-            "reopened store with active result-cache epoch must remain exclusive"
-        );
+        assert_eq!(s.ensure_result_cache_epoch().unwrap(), 1);
+        assert!(!s.can_use_collection_publication_fence(&cols[0]));
+        assert!(s.lock_publication_for_collection(&cols[0]).is_exclusive());
+        drop(s);
+        let s = open_cfg(&path, cfg);
+        assert!(!s.can_use_collection_publication_fence(&cols[0]));
         for col in &cols {
-            let mgr = reopened.get_collection(col).expect("reopened collection");
-            assert_eq!(
-                mgr.count(),
-                expected_per_col,
-                "recovered row count mismatch after reopen for {col}"
-            );
+            assert_eq!(col_count(&s, col), exp);
         }
     }
-
     #[test]
     fn b106_multi_collection_writes_with_concurrent_checkpoints_and_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("b106_ckpt.rdb");
-        let mut opts = crate::RedDBOptions::persistent(&db_path);
-        opts.durability_mode = DurabilityMode::WalDurableGrouped;
+        let (_dir, path) = tmp_path("b106_ckpt.rdb");
+        let mut opts = RedDBOptions::persistent(&path);
+        opts.durability_mode = Grouped;
         opts.wal_lanes = Some(4);
-        let mut rt =
-            Arc::new(crate::RedDBRuntime::with_options(opts.clone()).expect("open runtime"));
-
+        let mut rt = Arc::new(RedDBRuntime::with_options(opts.clone()).unwrap());
         let tables = ["b106_orders", "b106_payments", "b106_ledger", "b106_events"];
-        const SEED_ROWS: i64 = 16;
-        const UPDATES_PER_TABLE: i64 = 20;
-        const INSERTS_PER_TABLE: i64 = 20;
-
+        const SEED: i64 = 16;
+        const UPD: i64 = 20;
+        const INS: i64 = 20;
         for tbl in &tables {
             rt.exec(&format!(
                 "CREATE TABLE {tbl} (id INTEGER PRIMARY KEY, val INTEGER, note TEXT)"
             ));
-            for id in 1..=SEED_ROWS {
+            for id in 1..=SEED {
                 rt.exec(&format!(
                     "INSERT INTO {tbl} (id, val, note) VALUES ({id}, 0, 'seed')"
                 ));
             }
         }
-        rt.flush().expect("initial checkpoint");
-        assert!(
-            rt.db()
-                .store()
-                .can_use_collection_publication_fence(tables[0]),
-            "default paged RedDBRuntime must use shared per-collection publication fence"
-        );
-
-        let stop_ckpt = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ckpt_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let start_barrier = Arc::new(std::sync::Barrier::new(tables.len() + 1));
-
-        std::thread::scope(|scope| {
-            let ckpt_rt = Arc::clone(&rt);
-            let ckpt_stop = Arc::clone(&stop_ckpt);
-            let ckpt_count = Arc::clone(&ckpt_runs);
-            let ckpt_barrier = Arc::clone(&start_barrier);
-            let ckpt_handle = scope.spawn(move || {
-                ckpt_barrier.wait();
-                while !ckpt_stop.load(Ordering::Acquire) {
-                    ckpt_rt.flush().expect("concurrent checkpoint flush");
-                    ckpt_count.fetch_add(1, Ordering::Relaxed);
-                    std::thread::sleep(Duration::from_millis(2));
+        rt.flush().unwrap();
+        assert!(rt
+            .db()
+            .store()
+            .can_use_collection_publication_fence(tables[0]));
+        let stop = Arc::new(AtomicBool::new(false));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(tables.len() + 1));
+        thread::scope(|sc| {
+            let (crt, cstop, cruns, cb) = (
+                Arc::clone(&rt),
+                Arc::clone(&stop),
+                Arc::clone(&runs),
+                Arc::clone(&barrier),
+            );
+            let ckpt = sc.spawn(move || {
+                cb.wait();
+                while !cstop.load(Ordering::Acquire) {
+                    crt.flush().unwrap();
+                    cruns.fetch_add(1, Ordering::Relaxed);
+                    thread::sleep(Duration::from_millis(2));
                 }
             });
-
-            let mut workers = Vec::new();
-            for &tbl in &tables {
-                let worker_rt = Arc::clone(&rt);
-                let barrier = Arc::clone(&start_barrier);
-                workers.push(scope.spawn(move || {
-                    barrier.wait();
-                    let update_sql = format!("UPDATE {tbl} SET val = $1 WHERE id = $2");
-                    for step in 1..=UPDATES_PER_TABLE {
-                        let target_id = ((step - 1) % SEED_ROWS) + 1;
-                        let _res = worker_rt.exec_params(
-                            &update_sql,
-                            &[Value::Integer(step * 10), Value::Integer(target_id)],
-                        );
-                    }
-                    for extra in 1..=INSERTS_PER_TABLE {
-                        let new_id = SEED_ROWS + extra;
-                        worker_rt.exec(&format!(
-                            "INSERT INTO {tbl} (id, val, note) VALUES ({new_id}, {extra}, 'new')"
-                        ));
-                    }
-                }));
+            let ws: Vec<_> = tables
+                .iter()
+                .map(|&tbl| {
+                    let (wrt, b) = (Arc::clone(&rt), Arc::clone(&barrier));
+                    sc.spawn(move || {
+                        b.wait();
+                        let sql = format!("UPDATE {tbl} SET val = $1 WHERE id = $2");
+                        for step in 1..=UPD {
+                            wrt.exec_params(
+                                &sql,
+                                &[
+                                    Value::Integer(step * 10),
+                                    Value::Integer(((step - 1) % SEED) + 1),
+                                ],
+                            );
+                        }
+                        for extra in 1..=INS {
+                            let id = SEED + extra;
+                            wrt.exec(&format!(
+                                "INSERT INTO {tbl} (id, val, note) VALUES ({id}, {extra}, 'new')"
+                            ));
+                        }
+                    })
+                })
+                .collect();
+            for w in ws {
+                w.join().unwrap();
             }
-
-            for w in workers {
-                w.join().expect("writer thread");
-            }
-            stop_ckpt.store(true, Ordering::Release);
-            ckpt_handle.join().expect("checkpoint thread");
+            stop.store(true, Ordering::Release);
+            ckpt.join().unwrap();
         });
-
-        assert!(
-            ckpt_runs.load(Ordering::Relaxed) >= 1,
-            "expected at least one concurrent checkpoint during multi-collection writes"
-        );
+        assert!(runs.load(Ordering::Relaxed) >= 1);
         Arc::get_mut(&mut rt)
-            .expect("no thread uses the runtime any more")
+            .unwrap()
             .stop_background_tasks_for_test();
-        rt.flush().expect("final checkpoint");
+        rt.flush().unwrap();
         drop(rt);
-        let report = crate::storage::compact::scrub_paged(&db_path).expect("scrub_paged");
-        assert!(
-            report.trees.findings.is_empty(),
-            "scrub_paged reported findings: {:?}",
-            report.trees.findings
-        );
-        assert!(
-            report.trees.trees_verified >= tables.len() as u64,
-            "expected at least {} scrubbed trees, got {}",
-            tables.len(),
-            report.trees.trees_verified
-        );
-        assert_eq!(
-            report.unclassified_pages, 0,
-            "scrub_paged found unclassified pages"
-        );
-
-        let reopened = crate::RedDBRuntime::with_options(opts).expect("reopen runtime");
+        assert!(scrub_clean(&path).trees.trees_verified >= tables.len() as u64);
+        let rt = RedDBRuntime::with_options(opts).unwrap();
         for tbl in &tables {
-            let cnt = reopened.exec(&format!("SELECT COUNT(*) AS c FROM {tbl}"));
             assert_eq!(
-                cnt.result.records[0].get("c"),
-                Some(&Value::Integer(SEED_ROWS + INSERTS_PER_TABLE)),
-                "row count mismatch after reopen for {tbl}"
+                rt.rows(&format!("SELECT COUNT(*) AS c FROM {tbl}"))[0].get("c"),
+                Some(&Value::Integer(SEED + INS))
             );
-            let row = reopened.exec(&format!("SELECT val FROM {tbl} WHERE id = 1"));
             assert_eq!(
-                row.result.records[0].get("val"),
-                Some(&Value::Integer(170)),
-                "updated value mismatch after reopen for {tbl}"
+                rt.rows(&format!("SELECT val FROM {tbl} WHERE id = 1"))[0].get("val"),
+                Some(&Value::Integer(170))
             );
         }
     }
-
     #[test]
     fn async_everysec_writes_immediately_to_os_cache_before_window_expires() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -11348,13 +8801,11 @@ mod bounded_wal_replay_tests {
             ..GroupCommitOptions::default()
         };
         config.wal_lanes = Some(1);
-
         let store = UnifiedStore::open_with_config(&db_path, config.clone()).expect("open");
         store
             .create_collection("events")
             .expect("create collection");
         let fsyncs_before = store.wal_fsync_count();
-
         for i in 0..50i64 {
             let row = UnifiedEntity::table_row(
                 EntityId::new(0),
@@ -11364,12 +8815,6 @@ mod bounded_wal_replay_tests {
             );
             store.insert_auto("events", row).expect("insert_auto");
         }
-
-        // Immediately after insert_auto returns — LONG before the 5,000 ms
-        // background fdatasync window fires — every committed WAL record must
-        // ALREADY be present in the OS page cache so a process SIGKILL loses
-        // zero acknowledged writes, while foreground inserts performed zero
-        // blocking fsyncs.
         assert_eq!(
             store.wal_fsync_count(),
             fsyncs_before,
@@ -11391,8 +8836,6 @@ mod bounded_wal_replay_tests {
             wal_commits >= 50,
             "expected >= 50 committed WAL batches immediately visible in OS page cache, saw {wal_commits}"
         );
-
-        // Clean drop syncs the written frontier and reopen recovers all 50 rows.
         drop(store);
         let reopened = UnifiedStore::open_with_config(&db_path, config).expect("reopen");
         assert_eq!(

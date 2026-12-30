@@ -37,13 +37,11 @@ fn fixture(runtime: &RedDBRuntime) {
     }
     VcsUseCases::new(runtime)
         .set_versioned("links", true)
-        .expect("versioning");
+        .expect("");
 }
 
 fn search(runtime: &RedDBRuntime) -> ContextSearchResult {
-    runtime
-        .search_context_input(input("alice"))
-        .expect("search")
+    runtime.search_context_input(input("alice")).expect("")
 }
 
 fn labels(result: &ContextSearchResult) -> Vec<String> {
@@ -53,7 +51,7 @@ fn labels(result: &ContextSearchResult) -> Vec<String> {
         .iter()
         .map(|item| match &item.entity.kind {
             EntityKind::GraphNode(node) => node.label.clone(),
-            _ => panic!("node expected"),
+            _ => panic!(),
         })
         .collect();
     labels.sort();
@@ -68,9 +66,9 @@ fn assert_score(result: &ContextSearchResult, score: i64) {
         .find(
             |item| matches!(&item.entity.kind, EntityKind::GraphNode(node) if node.label == "bob"),
         )
-        .expect("bob reachable");
+        .expect("");
     let EntityData::Node(node) = &bob.entity.data else {
-        panic!("node")
+        panic!()
     };
     assert_eq!(node.properties.get("score"), Some(&Value::Integer(score)));
     assert!(matches!(
@@ -82,10 +80,10 @@ fn assert_score(result: &ContextSearchResult, score: i64) {
 
 #[test]
 fn search_graph_hydrates_visible_versions_and_survives_reopen() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("graph.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         fixture(&runtime);
         execute(&runtime, "BEGIN");
         execute(&runtime, "UPDATE links NODES SET score=2 WHERE label='bob'");
@@ -97,13 +95,13 @@ fn search_graph_hydrates_visible_versions_and_survives_reopen() {
         assert_score(&search(&runtime), 2);
         execute(&runtime, "COMMIT");
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     assert_score(&search(&runtime), 2);
 }
 
 #[test]
 fn search_graph_denied_node_cannot_bridge_to_visible_node() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     fixture(&runtime);
     for query in [
         "CREATE POLICY nodes ON NODES OF links USING (properties.score = 0)",
@@ -117,7 +115,7 @@ fn search_graph_denied_node_cannot_bridge_to_visible_node() {
 
 #[test]
 fn search_graph_denied_edge_cannot_bridge() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     fixture(&runtime);
     for query in [
         "CREATE POLICY nodes ON NODES OF links USING (true)",
@@ -139,7 +137,7 @@ fn search_graph_keeps_reader_snapshot_and_hides_deleted_bridges() {
         }
     }
     let _scope = ConnectionScope;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(75001);
     fixture(&runtime);
     execute(&runtime, "BEGIN");
@@ -168,7 +166,7 @@ fn search_graph_keeps_reader_snapshot_and_hides_deleted_bridges() {
 
 #[test]
 fn search_graph_preserves_destination_collection_and_scope() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     fixture(&runtime);
     execute(
         &runtime,
@@ -176,13 +174,13 @@ fn search_graph_preserves_destination_collection_and_scope() {
     );
     let dave = runtime
         .search_context_input(input("dave"))
-        .expect("dave")
+        .expect("")
         .graph
         .nodes[0]
         .entity
         .id
         .raw();
-    let alice = search(&runtime).graph.nodes.iter().find(|item| matches!(&item.entity.kind, EntityKind::GraphNode(node) if node.label == "alice")).expect("alice").entity.id.raw();
+    let alice = search(&runtime).graph.nodes.iter().find(|item| matches!(&item.entity.kind, EntityKind::GraphNode(node) if node.label == "alice")).expect("").entity.id.raw();
     execute(
         &runtime,
         &format!(
@@ -197,32 +195,28 @@ fn search_graph_preserves_destination_collection_and_scope() {
             .nodes
             .iter()
             .find(|item| item.entity.id.raw() == dave)
-            .expect("destination")
+            .expect("")
             .collection,
         "people"
     );
     let mut scoped = input("alice");
     scoped.collections = Some(vec!["links".into()]);
     assert_eq!(
-        labels(&runtime.search_context_input(scoped).expect("scoped")),
+        labels(&runtime.search_context_input(scoped).expect("")),
         ["alice", "bob", "carol"]
     );
     execute(&runtime, "ALTER TABLE people ENABLE ROW LEVEL SECURITY");
-    assert_eq!(
-        labels(&search(&runtime)),
-        ["alice", "bob", "carol"],
-        "no policy is deny-default"
-    );
+    assert_eq!(labels(&search(&runtime)), ["alice", "bob", "carol"]);
 }
 
 #[test]
 fn search_graph_depth_edges_direction_and_score_are_bounded() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     fixture(&runtime);
     for depth in [0, 1, 2, 100] {
         let mut request = input("alice");
         request.graph_depth = Some(depth);
-        let result = runtime.search_context_input(request).expect("depth");
+        let result = runtime.search_context_input(request).expect("");
         let expected = match depth {
             0 => vec!["alice"],
             1 => vec!["alice", "bob"],
@@ -233,21 +227,17 @@ fn search_graph_depth_edges_direction_and_score_are_bounded() {
     let mut request = input("alice");
     request.graph_max_edges = Some(0);
     assert_eq!(
-        labels(&runtime.search_context_input(request).expect("disabled")),
+        labels(&runtime.search_context_input(request).expect("")),
         ["alice"]
     );
     let mut request = input("alice");
     request.min_score = Some(0.6);
     assert_eq!(
-        labels(&runtime.search_context_input(request).expect("score")),
+        labels(&runtime.search_context_input(request).expect("")),
         ["alice", "bob"]
     );
     assert_eq!(
-        labels(
-            &runtime
-                .search_context_input(input("carol"))
-                .expect("incoming")
-        ),
+        labels(&runtime.search_context_input(input("carol")).expect("")),
         ["alice", "bob", "carol"]
     );
     execute(
@@ -257,19 +247,11 @@ fn search_graph_depth_edges_direction_and_score_are_bounded() {
     let mut request = input("alice");
     request.graph_depth = Some(1);
     request.graph_max_edges = Some(1);
-    let expected = labels(
-        &runtime
-            .search_context_input(request.clone())
-            .expect("limited"),
-    );
+    let expected = labels(&runtime.search_context_input(request.clone()).expect(""));
     assert_eq!(expected.len(), 2);
     for _ in 0..5 {
         assert_eq!(
-            labels(
-                &runtime
-                    .search_context_input(request.clone())
-                    .expect("repeat")
-            ),
+            labels(&runtime.search_context_input(request.clone()).expect("")),
             expected
         );
     }
@@ -277,19 +259,19 @@ fn search_graph_depth_edges_direction_and_score_are_bounded() {
 
 #[test]
 fn search_graph_resolves_edges_to_retained_intermediate_versions() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     fixture(&runtime);
     execute(&runtime, "UPDATE links NODES SET score=2 WHERE label='bob'");
     let bob = runtime
         .search_context_input(input("bob"))
-        .expect("bob")
+        .expect("")
         .graph
         .nodes
         .into_iter()
         .find(
             |item| matches!(&item.entity.kind, EntityKind::GraphNode(node) if node.label == "bob"),
         )
-        .expect("bob")
+        .expect("")
         .entity;
     execute(
         &runtime,
@@ -297,7 +279,7 @@ fn search_graph_resolves_edges_to_retained_intermediate_versions() {
     );
     let dave = runtime
         .search_context_input(input("dave"))
-        .expect("dave")
+        .expect("")
         .graph
         .nodes[0]
         .entity
@@ -311,26 +293,24 @@ fn search_graph_resolves_edges_to_retained_intermediate_versions() {
         ),
     );
     execute(&runtime, "UPDATE links NODES SET score=3 WHERE label='bob'");
-    let result = runtime
-        .search_context_input(input("dave"))
-        .expect("retained endpoint");
+    let result = runtime.search_context_input(input("dave")).expect("");
     assert_eq!(labels(&result), ["alice", "bob", "carol", "dave"]);
     let updated = result
         .graph
         .nodes
         .iter()
         .find(|item| item.entity.logical_id() == bob.logical_id())
-        .expect("same logical node");
+        .expect("");
     assert_ne!(updated.entity.id, bob.id);
     let EntityData::Node(data) = &updated.entity.data else {
-        panic!("node")
+        panic!()
     };
     assert_eq!(data.properties.get("score"), Some(&Value::Integer(3)));
 }
 
 #[test]
 fn search_graph_traverses_direct_matches_and_keeps_strongest_score() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     fixture(&runtime);
     execute(
         &runtime,
@@ -342,11 +322,9 @@ fn search_graph_traverses_direct_matches_and_keeps_strongest_score() {
     );
     let mut request = input("origin bridge");
     request.min_score = Some(0.4);
-    let result = runtime
-        .search_context_input(request)
-        .expect("direct bridge");
+    let result = runtime.search_context_input(request).expect("");
     assert_eq!(labels(&result), ["alice", "bob", "carol"]);
-    let carol = result.graph.nodes.iter().find(|item| matches!(&item.entity.kind, EntityKind::GraphNode(node) if node.label == "carol")).expect("carol");
+    let carol = result.graph.nodes.iter().find(|item| matches!(&item.entity.kind, EntityKind::GraphNode(node) if node.label == "carol")).expect("");
     assert!((carol.score - 0.9 * 0.7 * 0.7).abs() < 0.0001);
     assert!(matches!(
         carol.discovery,
@@ -364,7 +342,7 @@ fn search_graph_edge_versions_follow_reader_snapshot() {
         }
     }
     let _scope = ConnectionScope;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(75011);
     fixture(&runtime);
     for query in [
@@ -379,10 +357,7 @@ fn search_graph_edge_versions_follow_reader_snapshot() {
     set_current_connection_id(75012);
     execute(&runtime, "BEGIN");
     let changed = runtime.exec("UPDATE links EDGES SET visible=false WHERE label='step'");
-    assert_eq!(
-        changed.affected_rows, 2,
-        "fixture writer updated both edges"
-    );
+    assert_eq!(changed.affected_rows, 2);
     assert_eq!(labels(&search(&runtime)), ["alice"]);
     execute(&runtime, "COMMIT");
     set_current_connection_id(75011);
@@ -396,9 +371,9 @@ fn search_graph_cross_reference_seeds_obey_scope_and_rls() {
     use reddb::storage::{CrossRef, RefType, UnifiedEntity};
     use std::collections::HashMap;
     for mode in ["allowed", "scope", "rls", "wrong_collection"] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         fixture(&runtime);
-        let bob = search(&runtime).graph.nodes.into_iter().find(|item| matches!(&item.entity.kind, EntityKind::GraphNode(node) if node.label == "bob")).expect("bob").entity.id;
+        let bob = search(&runtime).graph.nodes.into_iter().find(|item| matches!(&item.entity.kind, EntityKind::GraphNode(node) if node.label == "bob")).expect("").entity.id;
         let store = runtime.db().store();
         store.get_or_create_collection("sources");
         let id = store.next_entity_id();
@@ -413,9 +388,7 @@ fn search_graph_cross_reference_seeds_obey_scope_and_rls() {
             },
             RefType::RelatedTo,
         ));
-        store
-            .insert("sources", beacon)
-            .expect("cross-reference seed");
+        store.insert("sources", beacon).expect("");
         let mut request = input("beacon");
         request.follow_cross_refs = Some(true);
         if mode == "scope" {
@@ -424,13 +397,11 @@ fn search_graph_cross_reference_seeds_obey_scope_and_rls() {
         if mode == "rls" {
             execute(&runtime, "ALTER TABLE links ENABLE ROW LEVEL SECURITY");
         }
-        let result = runtime
-            .search_context_input(request)
-            .expect("cross-reference expansion");
+        let result = runtime.search_context_input(request).expect("");
         if mode == "allowed" {
             assert_eq!(labels(&result), ["alice", "beacon", "bob", "carol"]);
         } else {
-            assert_eq!(labels(&result), ["beacon"], "{mode}");
+            assert_eq!(labels(&result), ["beacon"]);
         }
     }
 }

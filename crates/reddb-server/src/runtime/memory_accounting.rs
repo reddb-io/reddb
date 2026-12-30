@@ -28,7 +28,6 @@ impl LastCount {
     fn now(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64 + 1
     }
-
     fn is_younger_than(&self, age: Duration) -> bool {
         let began = self.began.load(Ordering::Acquire);
         began != 0 && self.now().saturating_sub(began) < age.as_millis() as u64
@@ -69,7 +68,6 @@ impl RedDBRuntime {
         }
         true
     }
-
     fn cache_bytes(&self) -> u64 {
         let db = self.db();
         let store = db.store();
@@ -85,7 +83,6 @@ impl RedDBRuntime {
         .into_iter()
         .fold(0, u64::saturating_add)
     }
-
     pub(super) fn segment_bytes_below(&self, limit: u64, growth: u64) -> u64 {
         if self.last_count_will_do(growth) {
             let booked = self.inner.memory_reservations.lock().reserved_bytes;
@@ -99,13 +96,11 @@ impl RedDBRuntime {
         }
         self.db().store().segment_memory_bytes()
     }
-
     #[cfg(test)]
     pub(super) fn cache_growth_for_test(&self) -> u64 {
         let caches = self.inner.memory_count.caches.load(Ordering::Acquire);
         self.cache_bytes().saturating_sub(caches)
     }
-
     #[cfg(test)]
     pub(super) fn hold_the_memory_count_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
         let last = &self.inner.memory_count;
@@ -113,7 +108,6 @@ impl RedDBRuntime {
         last.began.store(last.now() + 3_600_000, Ordering::Release);
         counting
     }
-
     pub(super) fn nothing_changed_since_last_count(&self) -> bool {
         if self
             .inner
@@ -128,7 +122,6 @@ impl RedDBRuntime {
             .load(Ordering::Acquire);
         last != 0 && last == self.accounting_state_fingerprint()
     }
-
     pub fn refresh_memory_accounting(&self) {
         let last = &self.inner.memory_count;
         let asked = last.counts.load(Ordering::Acquire);
@@ -161,7 +154,6 @@ impl RedDBRuntime {
             h
         }
     }
-
     fn count_memory(&self) {
         let last = &self.inner.memory_count;
         let began = last.now();
@@ -179,7 +171,6 @@ impl RedDBRuntime {
         last.caches.store(self.cache_bytes(), Ordering::Release);
         let accounting = self.memory_accounting();
         let store = self.db().store();
-
         accounting.report(MemoryPool::PageCache, store.page_cache_bytes_in_use());
         accounting.report(
             MemoryPool::BlobCacheL1,

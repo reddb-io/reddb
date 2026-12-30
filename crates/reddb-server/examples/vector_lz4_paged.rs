@@ -20,7 +20,6 @@ fn main() {
     let start = Instant::now();
     let db = RedDBRuntime::with_options(options).expect("open paged database");
     let open_us = start.elapsed().as_micros();
-
     if action == "write" {
         let ty = if arm == "text" { "TEXT" } else { "VECTOR(128)" };
         db.execute_query(&format!("CREATE TABLE items (v {ty})"))

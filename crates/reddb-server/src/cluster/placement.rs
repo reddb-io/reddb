@@ -58,15 +58,12 @@ impl CollectionGroupPlacementAuthority {
             collections,
         })
     }
-
     pub fn collection_group(&self) -> &CollectionGroupId {
         &self.collection_group
     }
-
     pub fn authority(&self) -> &NodeIdentity {
         &self.authority
     }
-
     pub fn covers(&self, collection: &CollectionId) -> bool {
         self.collections.contains(collection)
     }
@@ -81,7 +78,6 @@ impl PlacementAuthorityCatalog {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn register(
         &mut self,
         authority: CollectionGroupPlacementAuthority,
@@ -101,7 +97,6 @@ impl PlacementAuthorityCatalog {
         }
         Ok(())
     }
-
     pub fn authority_for(
         &self,
         collection: &CollectionId,
@@ -168,16 +163,13 @@ impl MemberCapacity {
             operator_weight,
         }
     }
-
     pub fn with_disk(usable_disk_bytes: u64) -> Self {
         Self::new(usable_disk_bytes, NEUTRAL_OPERATOR_WEIGHT)
     }
-
     pub fn weighted_capacity(&self) -> u128 {
         self.usable_disk_bytes as u128 * self.operator_weight as u128
             / NEUTRAL_OPERATOR_WEIGHT as u128
     }
-
     pub fn is_placeable(&self) -> bool {
         self.weighted_capacity() > 0
     }
@@ -197,7 +189,6 @@ impl RangeLoad {
             ..Default::default()
         }
     }
-
     pub fn traffic(&self) -> u64 {
         self.read_ops.saturating_add(self.write_ops)
     }
@@ -205,11 +196,9 @@ impl RangeLoad {
 
 pub trait PlacementSignals {
     fn member_capacity(&self, member: &NodeIdentity) -> MemberCapacity;
-
     fn member_attribute(&self, _member: &NodeIdentity, _key: &str) -> Option<&str> {
         None
     }
-
     fn range_load(&self, collection: &CollectionId, range_id: RangeId) -> RangeLoad;
 }
 
@@ -302,17 +291,14 @@ impl RebalancePlan {
             && self.hotspots.is_empty()
             && self.warnings.is_empty()
     }
-
     pub fn no_moves(&self) -> bool {
         self.moves.is_empty() && self.replica_replacements.is_empty()
     }
-
     pub fn capacity_moves(&self) -> impl Iterator<Item = &PlannedMove> {
         self.moves
             .iter()
             .filter(|m| m.reason == MoveReason::CapacityBalance)
     }
-
     pub fn hotspot_moves(&self) -> impl Iterator<Item = &PlannedMove> {
         self.moves
             .iter()
@@ -352,11 +338,9 @@ impl WeightedPlacementPlanner {
     pub fn new(policy: PlacementPolicy) -> Self {
         Self { policy }
     }
-
     pub fn policy(&self) -> &PlacementPolicy {
         &self.policy
     }
-
     pub fn plan_rebalance(
         &self,
         membership: &MembershipCatalog,
@@ -376,7 +360,6 @@ impl WeightedPlacementPlanner {
             warnings,
         }
     }
-
     pub fn plan_rebalance_scoped(
         &self,
         membership: &MembershipCatalog,
@@ -446,9 +429,7 @@ impl ClusterState {
             weighted_capacity.insert(id.clone(), cap);
             eligible.push(id);
         }
-
         let eligible_set: std::collections::BTreeSet<&NodeIdentity> = eligible.iter().collect();
-
         let mut ranges = BTreeMap::new();
         let mut owner_of = BTreeMap::new();
         let mut origin_owner = BTreeMap::new();
@@ -457,7 +438,6 @@ impl ClusterState {
         let mut load: BTreeMap<NodeIdentity, u64> =
             eligible.iter().map(|id| (id.clone(), 0)).collect();
         let mut total_bytes: u64 = 0;
-
         for entry in ownership.entries() {
             let owner = entry.owner().clone();
             if !eligible_set.contains(&owner) {
@@ -478,7 +458,6 @@ impl ClusterState {
             owner_of.insert(key.clone(), owner.clone());
             origin_owner.insert(key, owner);
         }
-
         Self {
             eligible,
             weighted_capacity,
@@ -492,7 +471,6 @@ impl ClusterState {
             moved: std::collections::BTreeSet::new(),
         }
     }
-
     fn plan_failure_domain_spread(
         &self,
         membership: &MembershipCatalog,
@@ -501,7 +479,6 @@ impl ClusterState {
     ) -> (Vec<PlannedReplicaReplacement>, Vec<PlacementWarning>) {
         let mut replacements = Vec::new();
         let mut warnings = Vec::new();
-
         for range in ownership.entries() {
             let Some(domain_key) = failure_domain_key(range.placement()) else {
                 continue;
@@ -512,7 +489,6 @@ impl ClusterState {
                 used_domains.insert(domain.to_string(), range.owner().clone());
             }
             let mut selected_replacements = BTreeSet::new();
-
             for replica in range.replicas() {
                 let Some(domain) = signals.member_attribute(replica, domain_key) else {
                     continue;
@@ -556,15 +532,12 @@ impl ClusterState {
                 used_domains.insert(domain.to_string(), replica.clone());
             }
         }
-
         (replacements, warnings)
     }
-
     fn fair(&self, member: &NodeIdentity) -> u64 {
         let cap = self.weighted_capacity.get(member).copied().unwrap_or(0);
         fair_share(self.total_bytes, cap, self.total_capacity)
     }
-
     fn ranges_owned_by(&self, member: &NodeIdentity) -> Vec<(CollectionId, RangeId)> {
         self.owner_of
             .iter()
@@ -572,7 +545,6 @@ impl ClusterState {
             .map(|(key, _)| key.clone())
             .collect()
     }
-
     fn apply_move(&mut self, key: &(CollectionId, RangeId), to: &NodeIdentity) {
         let facts = self.ranges[key];
         let from = self.owner_of[key].clone();
@@ -583,7 +555,6 @@ impl ClusterState {
         self.owner_of.insert(key.clone(), to.clone());
         self.moved.insert(key.clone());
     }
-
     fn plan_capacity_moves(&mut self, policy: &PlacementPolicy) -> Vec<PlannedMove> {
         let mut planned = Vec::new();
         if self.total_capacity == 0 || self.eligible.len() < 2 {
@@ -593,7 +564,6 @@ impl ClusterState {
             let Some(target) = self.most_under(&source) else {
                 break;
             };
-
             let dev_src = self.deviation(&source);
             let dev_tgt = self.deviation(&target);
             let worst_before = dev_src.abs().max(dev_tgt.abs());
@@ -609,14 +579,12 @@ impl ClusterState {
                     best = Some((key, after));
                 }
             }
-
             let Some((key, worst_after)) = best else {
                 break;
             };
             if worst_after >= worst_before {
                 break;
             }
-
             let bytes = self.ranges[&key].bytes;
             let from = self.origin_owner[&key].clone();
             self.apply_move(&key, &target);
@@ -629,14 +597,11 @@ impl ClusterState {
                 reason: MoveReason::CapacityBalance,
             });
         }
-
         planned
     }
-
     fn deviation(&self, member: &NodeIdentity) -> f64 {
         self.used.get(member).copied().unwrap_or(0) as f64 - self.fair(member) as f64
     }
-
     fn most_over(&self, policy: &PlacementPolicy) -> Option<NodeIdentity> {
         self.eligible
             .iter()
@@ -653,7 +618,6 @@ impl ClusterState {
             })
             .cloned()
     }
-
     fn most_under(&self, source: &NodeIdentity) -> Option<NodeIdentity> {
         self.eligible
             .iter()
@@ -666,14 +630,12 @@ impl ClusterState {
             })
             .cloned()
     }
-
     fn plan_hotspot_moves(
         &mut self,
         policy: &PlacementPolicy,
     ) -> (Vec<HotspotRange>, Vec<PlannedMove>) {
         let mut hotspots = Vec::new();
         let mut moves = Vec::new();
-
         let range_count = self.ranges.len();
         if range_count == 0 {
             return (hotspots, moves);
@@ -691,7 +653,6 @@ impl ClusterState {
             .map(|(key, f)| (key.clone(), f.traffic))
             .collect();
         hot.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
         for (key, traffic) in hot {
             let owner = self.owner_of[&key].clone();
             hotspots.push(HotspotRange {
@@ -703,7 +664,6 @@ impl ClusterState {
             if self.moved.contains(&key) || self.ranges_owned_by(&owner).len() < 2 {
                 continue;
             }
-
             let facts = self.ranges[&key];
             let owner_load = self.load.get(&owner).copied().unwrap_or(0);
             let target = self
@@ -725,7 +685,6 @@ impl ClusterState {
                     la.cmp(&lb).then_with(|| a.cmp(b))
                 })
                 .cloned();
-
             if let Some(target) = target {
                 let from = self.origin_owner[&key].clone();
                 self.apply_move(&key, &target);
@@ -739,7 +698,6 @@ impl ClusterState {
                 });
             }
         }
-
         (hotspots, moves)
     }
 }
@@ -816,12 +774,10 @@ impl PlannedRangeSpec {
             logical_partition_id: None,
         }
     }
-
     pub fn with_range_bounds(mut self, bounds: RangeBounds) -> Self {
         self.range_bounds = Some(bounds);
         self
     }
-
     pub fn with_logical_partition_id(mut self, partition_id: impl Into<String>) -> Self {
         let id = partition_id.into();
         self.logical_partition_id = (!id.trim().is_empty()).then_some(id);
@@ -985,7 +941,6 @@ pub fn plan_collection_placement_with_policy(
             members,
         );
     }
-
     let mut placed_ranges = Vec::with_capacity(sorted_specs.len());
     for (range_index, spec) in sorted_specs.iter().enumerate() {
         let policy = policy_store
@@ -1004,7 +959,6 @@ pub fn plan_collection_placement_with_policy(
             policy.replica_regions.as_ref(),
         )
         .map_err(CollectionPlacementError::LayoutRejection)?;
-
         let (owner_view, mirror_views) = select_policy_compliant_copies(
             collection,
             spec.range_id,
@@ -1028,7 +982,6 @@ pub fn plan_collection_placement_with_policy(
         );
         placed_ranges.push(entry);
     }
-
     Ok(CollectionPlacementPlan {
         database: database.to_owned(),
         collection: collection.clone(),
@@ -1123,7 +1076,6 @@ fn plan_colocated_collection(
             actual: sorted_specs.len(),
         });
     }
-
     let mut placed_ranges = Vec::with_capacity(sorted_specs.len());
     for (range_index, (parent, child_spec)) in
         parent_ranges.iter().zip(sorted_specs.iter()).enumerate()
@@ -1171,7 +1123,6 @@ fn plan_colocated_collection(
         );
         placed_ranges.push(entry);
     }
-
     Ok(CollectionPlacementPlan {
         database: database.to_owned(),
         collection: collection.clone(),
@@ -1271,7 +1222,6 @@ fn verify_parent_copies_satisfy_policy(
             parent.owner()
         )));
     }
-
     let mut copy_views = Vec::with_capacity(total_copies);
     copy_views.push(owner_view);
     for replica in parent.replicas() {
@@ -1293,7 +1243,6 @@ fn verify_parent_copies_satisfy_policy(
         }
         copy_views.push(view);
     }
-
     let covered_regions: BTreeSet<&str> = copy_views
         .iter()
         .filter_map(|m| m.failure_domains.region())
@@ -1391,7 +1340,6 @@ fn select_policy_compliant_copies<'a>(
             }
         }
     }
-
     let owner_pool: Vec<&MemberLayoutView> = replica_pool
         .iter()
         .copied()
@@ -1409,11 +1357,9 @@ fn select_policy_compliant_copies<'a>(
             "no eligible active data members for range owner".to_owned(),
         ));
     }
-
     let ordered_owners = order_owner_pool_for_range(&owner_pool, policy, range_index);
     let spread_key = spread_level.map(SpreadLevel::as_key);
     let mut last_err = String::from("no owner can satisfy policy and failure-domain spread");
-
     for owner in ordered_owners {
         match select_mirrors_for_policy_owner(owner, &replica_pool, policy, spread_key) {
             Ok(mirrors) => {
@@ -1453,7 +1399,6 @@ fn order_owner_pool_for_range<'a>(
 ) -> Vec<&'a MemberLayoutView> {
     let mut tiers: Vec<Vec<&'a MemberLayoutView>> = Vec::new();
     let mut assigned_ids: BTreeSet<&str> = BTreeSet::new();
-
     if let Some(fixed) = policy.fixed_home.as_deref() {
         let mut group: Vec<&MemberLayoutView> = owner_pool
             .iter()
@@ -1468,7 +1413,6 @@ fn order_owner_pool_for_range<'a>(
         }
         return tiers.into_iter().flatten().collect();
     }
-
     let mut priority_regions: Vec<&str> = Vec::new();
     if let Some(pref_home) = policy.preferred_home.as_deref() {
         priority_regions.push(pref_home);
@@ -1478,7 +1422,6 @@ fn order_owner_pool_for_range<'a>(
             priority_regions.push(pref.as_str());
         }
     }
-
     if priority_regions.is_empty() {
         let mut all = owner_pool.to_vec();
         all.sort_by(|l, r| {
@@ -1493,7 +1436,6 @@ fn order_owner_pool_for_range<'a>(
         }
         return all;
     }
-
     for reg in priority_regions {
         let mut group: Vec<&MemberLayoutView> = owner_pool
             .iter()
@@ -1512,7 +1454,6 @@ fn order_owner_pool_for_range<'a>(
             tiers.push(group);
         }
     }
-
     let mut rest: Vec<&MemberLayoutView> = owner_pool
         .iter()
         .copied()
@@ -1550,7 +1491,6 @@ fn select_mirrors_for_policy_owner<'a>(
         .filter(|m| m.node_id != owner.node_id)
         .collect();
     candidates.sort_by(|l, r| l.node_id.cmp(&r.node_id));
-
     let mut chosen_ids: BTreeSet<&str> = BTreeSet::from([owner.node_id.as_str()]);
     let mut used_regions: BTreeSet<&str> = owner.failure_domains.region().into_iter().collect();
     let mut used_spread: BTreeSet<&str> = BTreeSet::new();
@@ -1566,7 +1506,6 @@ fn select_mirrors_for_policy_owner<'a>(
     let mut used_hosts: BTreeSet<&str> = owner.failure_domains.host().into_iter().collect();
     let mut used_disks: BTreeSet<&str> = owner.failure_domains.disk().into_iter().collect();
     let mut chosen: Vec<&MemberLayoutView> = Vec::with_capacity(needed);
-
     let missing_required: Vec<&str> = policy
         .required_regions
         .as_ref()
@@ -1577,7 +1516,6 @@ fn select_mirrors_for_policy_owner<'a>(
                 .collect()
         })
         .unwrap_or_default();
-
     for req_region in missing_required {
         if chosen.len() >= needed {
             return Err(format!(
@@ -1611,7 +1549,6 @@ fn select_mirrors_for_policy_owner<'a>(
             &mut chosen,
         );
     }
-
     while chosen.len() < needed && policy.min_regions > 1 && used_regions.len() < policy.min_regions
     {
         let selected = pick_policy_mirror(
@@ -1643,7 +1580,6 @@ fn select_mirrors_for_policy_owner<'a>(
             &mut chosen,
         );
     }
-
     while chosen.len() < needed {
         let selected = pick_policy_mirror(
             &candidates,
@@ -1674,7 +1610,6 @@ fn select_mirrors_for_policy_owner<'a>(
             &mut chosen,
         );
     }
-
     Ok(chosen)
 }
 
@@ -1831,26 +1766,21 @@ mod tests {
     use crate::cluster::membership::{ClusterId, ClusterMember, MemberKind};
     use crate::cluster::ownership::{PlacementMetadata, RangeBounds, RangeOwnership, ShardKeyMode};
     use std::collections::HashMap;
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn data_member(cn: &str) -> ClusterMember {
         ClusterMember::joined_empty(ident(cn), MemberKind::Data)
     }
-
     fn membership(members: &[&str]) -> MembershipCatalog {
         MembershipCatalog::new(
             ClusterId::new("cluster-x").unwrap(),
             members.iter().map(|m| data_member(m)),
         )
     }
-
     fn catalog(owners: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -1876,7 +1806,6 @@ mod tests {
         }
         (catalog, orders)
     }
-
     fn catalog_with_replicas(
         owner: &str,
         replicas: &[&str],
@@ -1897,7 +1826,6 @@ mod tests {
             .unwrap();
         (catalog, orders)
     }
-
     struct FakeSignals {
         default_capacity: MemberCapacity,
         capacity: HashMap<NodeIdentity, MemberCapacity>,
@@ -1905,7 +1833,6 @@ mod tests {
         member_attributes: HashMap<(NodeIdentity, String), String>,
         default_bytes: u64,
     }
-
     impl FakeSignals {
         fn uniform(disk: u64, default_bytes: u64) -> Self {
             Self {
@@ -1916,24 +1843,20 @@ mod tests {
                 default_bytes,
             }
         }
-
         fn with_capacity(mut self, cn: &str, cap: MemberCapacity) -> Self {
             self.capacity.insert(ident(cn), cap);
             self
         }
-
         fn with_load(mut self, range_id: u64, load: RangeLoad) -> Self {
             self.load.insert(range_id, load);
             self
         }
-
         fn with_member_attribute(mut self, cn: &str, key: &str, value: &str) -> Self {
             self.member_attributes
                 .insert((ident(cn), key.to_string()), value.to_string());
             self
         }
     }
-
     impl PlacementSignals for FakeSignals {
         fn member_capacity(&self, member: &NodeIdentity) -> MemberCapacity {
             self.capacity
@@ -1941,21 +1864,18 @@ mod tests {
                 .copied()
                 .unwrap_or(self.default_capacity)
         }
-
         fn range_load(&self, _collection: &CollectionId, range_id: RangeId) -> RangeLoad {
             self.load
                 .get(&range_id.value())
                 .copied()
                 .unwrap_or_else(|| RangeLoad::idle(self.default_bytes))
         }
-
         fn member_attribute(&self, member: &NodeIdentity, key: &str) -> Option<&str> {
             self.member_attributes
                 .get(&(member.clone(), key.to_string()))
                 .map(String::as_str)
         }
     }
-
     #[test]
     fn weighted_capacity_scales_disk_by_operator_weight() {
         assert_eq!(MemberCapacity::with_disk(1_000).weighted_capacity(), 1_000);
@@ -1964,31 +1884,23 @@ mod tests {
         assert!(!MemberCapacity::with_disk(0).is_placeable());
         assert!(MemberCapacity::with_disk(1).is_placeable());
     }
-
     #[test]
     fn homogeneous_cluster_is_balanced_and_plans_nothing() {
         let planner = WeightedPlacementPlanner::default();
         let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let signals = FakeSignals::uniform(1_000_000, 100);
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "balanced homogeneous cluster is a no-op");
+        assert!(plan.is_empty());
     }
-
     #[test]
     fn homogeneous_cluster_with_skew_spreads_ranges() {
         let planner = WeightedPlacementPlanner::default();
         let members = membership(&["CN=node-a", "CN=node-b", "CN=node-c"]);
         let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-a", "CN=node-a"]);
         let signals = FakeSignals::uniform(1_000_000, 100);
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert_eq!(
-            plan.capacity_moves().count(),
-            2,
-            "two ranges move off node-a"
-        );
+        assert_eq!(plan.capacity_moves().count(), 2);
         for mv in plan.capacity_moves() {
             assert_eq!(mv.from, ident("CN=node-a"));
             assert_ne!(mv.to, ident("CN=node-a"));
@@ -1998,7 +1910,6 @@ mod tests {
             plan.capacity_moves().map(|m| m.to.clone()).collect();
         assert_eq!(targets.len(), 2);
     }
-
     #[test]
     fn scoped_plan_identifies_the_collection_group_placement_authority() {
         let planner = WeightedPlacementPlanner::default();
@@ -2014,15 +1925,10 @@ mod tests {
         )
         .unwrap();
         authorities.register(authority).unwrap();
-
         let plan = planner
             .plan_rebalance_scoped(&members, &catalog, &signals, &authorities)
             .unwrap();
-
-        assert!(
-            !plan.moves.is_empty(),
-            "skewed ownership should plan movement"
-        );
+        assert!(!plan.moves.is_empty());
         for planned in &plan.moves {
             assert_eq!(planned.placement_authority.collection_group(), &group);
             assert_eq!(
@@ -2032,7 +1938,6 @@ mod tests {
             assert_eq!(planned.movement.collection, collection("orders"));
         }
     }
-
     #[test]
     fn heterogeneous_disk_weights_apportion_by_capacity() {
         let planner = WeightedPlacementPlanner::default();
@@ -2048,23 +1953,18 @@ mod tests {
         let signals = FakeSignals::uniform(1_000, 100)
             .with_capacity("CN=node-big", MemberCapacity::with_disk(4_000))
             .with_capacity("CN=node-small", MemberCapacity::with_disk(1_000));
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(!plan.no_moves(), "imbalanced cluster must plan moves");
+        assert!(!plan.no_moves());
         let to_big = plan
             .capacity_moves()
             .filter(|m| m.to == ident("CN=node-big"))
             .count();
-        assert!(
-            (4..=5).contains(&to_big),
-            "node-big should receive ~4/5 of 6 ranges, got {to_big}"
-        );
+        assert!((4..=5).contains(&to_big));
         for mv in plan.capacity_moves() {
             assert_eq!(mv.from, ident("CN=node-small"));
             assert_eq!(mv.to, ident("CN=node-big"));
         }
     }
-
     #[test]
     fn operator_weight_biases_placement_without_more_disk() {
         let planner = WeightedPlacementPlanner::default();
@@ -2077,18 +1977,13 @@ mod tests {
         ]);
         let signals = FakeSignals::uniform(1_000, 100)
             .with_capacity("CN=node-pref", MemberCapacity::new(1_000, 300));
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
         let to_pref = plan
             .capacity_moves()
             .filter(|m| m.to == ident("CN=node-pref"))
             .count();
-        assert!(
-            to_pref >= 2,
-            "higher operator weight pulls more ranges, got {to_pref}"
-        );
+        assert!(to_pref >= 2);
     }
-
     #[test]
     fn failure_domain_spread_wins_over_marginal_weight_difference() {
         let planner = WeightedPlacementPlanner::default();
@@ -2102,21 +1997,15 @@ mod tests {
             .with_member_attribute("CN=node-a", "zone", "zone-1")
             .with_member_attribute("CN=node-b", "zone", "zone-1")
             .with_member_attribute("CN=node-c", "zone", "zone-2");
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-
         assert_eq!(plan.replica_replacements.len(), 1);
         let replacement = &plan.replica_replacements[0];
         assert_eq!(replacement.collection, collection("orders"));
         assert_eq!(replacement.range_id, RangeId::new(1));
         assert_eq!(replacement.replace, ident("CN=node-b"));
         assert_eq!(replacement.with, ident("CN=node-c"));
-        assert!(
-            plan.warnings.is_empty(),
-            "satisfiable spread is not degraded"
-        );
+        assert!(plan.warnings.is_empty());
     }
-
     #[test]
     fn unsatisfiable_failure_domain_spread_warns_and_keeps_coplacement() {
         let planner = WeightedPlacementPlanner::default();
@@ -2127,13 +2016,8 @@ mod tests {
         let signals = FakeSignals::uniform(1_000, 100)
             .with_member_attribute("CN=node-a", "zone", "zone-1")
             .with_member_attribute("CN=node-b", "zone", "zone-1");
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-
-        assert!(
-            plan.replica_replacements.is_empty(),
-            "no distinct-domain member exists"
-        );
+        assert!(plan.replica_replacements.is_empty());
         assert_eq!(plan.warnings.len(), 1);
         assert_eq!(
             plan.warnings[0],
@@ -2145,16 +2029,9 @@ mod tests {
             }
         );
         let warning = plan.warnings[0].to_string();
-        assert!(
-            warning.contains("orders/1"),
-            "warning names range: {warning}"
-        );
-        assert!(
-            warning.contains("zone=zone-1"),
-            "warning names violated domain: {warning}"
-        );
+        assert!(warning.contains("orders/1"));
+        assert!(warning.contains("zone=zone-1"));
     }
-
     #[test]
     fn failure_domain_spread_is_restored_after_distinct_domain_join() {
         let planner = WeightedPlacementPlanner::default();
@@ -2165,18 +2042,15 @@ mod tests {
             .with_member_attribute("CN=node-a", "zone", "zone-1")
             .with_member_attribute("CN=node-b", "zone", "zone-1")
             .with_member_attribute("CN=node-c", "zone", "zone-2");
-
         let before_join =
             planner.plan_rebalance(&membership(&["CN=node-a", "CN=node-b"]), &catalog, &signals);
         assert!(before_join.replica_replacements.is_empty());
         assert_eq!(before_join.warnings.len(), 1);
-
         let after_join = planner.plan_rebalance(
             &membership(&["CN=node-a", "CN=node-b", "CN=node-c"]),
             &catalog,
             &signals,
         );
-
         assert!(after_join.warnings.is_empty());
         assert_eq!(after_join.replica_replacements.len(), 1);
         assert_eq!(
@@ -2185,7 +2059,6 @@ mod tests {
         );
         assert_eq!(after_join.replica_replacements[0].with, ident("CN=node-c"));
     }
-
     #[test]
     fn expanding_disk_changes_weight_and_next_plan_without_moving_data() {
         let planner = WeightedPlacementPlanner::default();
@@ -2208,10 +2081,7 @@ mod tests {
             .count();
         let small = MemberCapacity::with_disk(1_000);
         let expanded = MemberCapacity::with_disk(8_000);
-        assert!(
-            expanded.weighted_capacity() > small.weighted_capacity(),
-            "expanding disk raises placement weight",
-        );
+        assert!(expanded.weighted_capacity() > small.weighted_capacity());
         let after_signals = FakeSignals::uniform(1_000, 100)
             .with_capacity("CN=node-a", MemberCapacity::with_disk(3_000))
             .with_capacity("CN=node-b", expanded);
@@ -2220,20 +2090,12 @@ mod tests {
             .capacity_moves()
             .filter(|m| m.to == ident("CN=node-b"))
             .count();
-        assert!(
-            after_to_b > before_to_b,
-            "expanded disk pulls more ranges on the next plan ({before_to_b} -> {after_to_b})",
-        );
+        assert!(after_to_b > before_to_b);
         for i in 1..=6 {
             let range = catalog.range(&orders, RangeId::new(i)).unwrap();
-            assert_eq!(
-                range.owner(),
-                &ident("CN=node-a"),
-                "range {i} stayed on node-a; planning moved nothing",
-            );
+            assert_eq!(range.owner(), &ident("CN=node-a"));
         }
     }
-
     #[test]
     fn hotspot_traffic_identifies_secondary_candidate() {
         let planner = WeightedPlacementPlanner::default();
@@ -2275,25 +2137,19 @@ mod tests {
                     write_ops: 0,
                 },
             );
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert_eq!(plan.capacity_moves().count(), 0, "capacity is balanced");
-        assert_eq!(plan.hotspots.len(), 1, "the hot range is surfaced");
+        assert_eq!(plan.capacity_moves().count(), 0);
+        assert_eq!(plan.hotspots.len(), 1);
         assert_eq!(plan.hotspots[0].range_id, RangeId::new(1));
         assert_eq!(plan.hotspots[0].owner, ident("CN=node-a"));
         assert_eq!(plan.hotspots[0].traffic, 2_000);
         let relief: Vec<_> = plan.hotspot_moves().collect();
-        assert_eq!(relief.len(), 1, "a relief move is planned");
+        assert_eq!(relief.len(), 1);
         assert_eq!(relief[0].range_id, RangeId::new(1));
         assert_eq!(relief[0].from, ident("CN=node-a"));
-        assert_eq!(
-            relief[0].to,
-            ident("CN=node-b"),
-            "quietest target, tie -> lowest id"
-        );
+        assert_eq!(relief[0].to, ident("CN=node-b"));
         assert_eq!(relief[0].reason, MoveReason::HotspotRelief);
     }
-
     #[test]
     fn no_hotspot_when_traffic_is_even() {
         let planner = WeightedPlacementPlanner::default();
@@ -2324,11 +2180,9 @@ mod tests {
                     write_ops: 100,
                 },
             );
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(plan.is_empty(), "balanced, even-traffic cluster is a no-op");
+        assert!(plan.is_empty());
     }
-
     #[test]
     fn planning_never_mutates_the_catalog() {
         let planner = WeightedPlacementPlanner::default();
@@ -2341,15 +2195,13 @@ mod tests {
                 (r.owner().clone(), r.epoch(), r.version())
             })
             .collect();
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(!plan.no_moves(), "skewed cluster does plan moves");
+        assert!(!plan.no_moves());
         for (i, snap) in before.iter().enumerate() {
             let r = catalog.range(&orders, RangeId::new(i as u64 + 1)).unwrap();
             assert_eq!(&(r.owner().clone(), r.epoch(), r.version()), snap);
         }
     }
-
     #[test]
     fn draining_owner_ranges_are_left_to_the_drain_flow() {
         let planner = WeightedPlacementPlanner::default();
@@ -2357,28 +2209,18 @@ mod tests {
         members.begin_drain(&ident("CN=node-a"));
         let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-a", "CN=node-a"]);
         let signals = FakeSignals::uniform(1_000, 100);
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(
-            plan.no_moves(),
-            "draining owner's ranges are not rebalanced"
-        );
+        assert!(plan.no_moves());
     }
-
     #[test]
     fn single_member_cluster_plans_nothing() {
         let planner = WeightedPlacementPlanner::default();
         let members = membership(&["CN=node-a"]);
         let (catalog, _orders) = catalog(&["CN=node-a", "CN=node-a"]);
         let signals = FakeSignals::uniform(1_000, 100);
-
         let plan = planner.plan_rebalance(&members, &catalog, &signals);
-        assert!(
-            plan.no_moves(),
-            "nowhere to move ranges in a one-member cluster"
-        );
+        assert!(plan.no_moves());
     }
-
     fn layout_member(node_id: &str, port: u16, spec: &str, is_witness: bool) -> MemberLayoutView {
         MemberLayoutView {
             node_id: node_id.to_owned(),
@@ -2390,14 +2232,12 @@ mod tests {
             failure_domains: crate::cluster::failure_domain::FailureDomainMap::parse_member_spec(
                 spec,
             )
-            .expect("invariant: valid test failure domain spec"),
+            .expect(""),
         }
     }
-
     fn region_set(list: &[&str]) -> BTreeSet<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
     }
-
     #[test]
     fn plan_collection_placement_with_policy_honors_regions_rf_spread_and_partitions() {
         let mut draining = layout_member(
@@ -2446,7 +2286,6 @@ mod tests {
             ),
             draining,
         ];
-
         let mut store = PlacementPolicyStore::new();
         store
             .set_database_policy(
@@ -2461,7 +2300,7 @@ mod tests {
                     ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
                 },
             )
-            .expect("invariant: db policy valid");
+            .expect("");
         store
             .set_partition_policy(
                 "prod",
@@ -2473,8 +2312,7 @@ mod tests {
                     ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
                 },
             )
-            .expect("invariant: eu partition policy valid");
-
+            .expect("");
         let accounts = collection("accounts");
         let specs = vec![
             PlannedRangeSpec::new(
@@ -2484,14 +2322,14 @@ mod tests {
                     crate::cluster::ownership::RangeBound::key([0x00, 0x00]),
                     crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
                 )
-                .expect("bounds"),
+                .expect(""),
             )
             .with_range_bounds(
                 RangeBounds::new(
                     crate::cluster::ownership::RangeBound::key(b"eu:00"),
                     crate::cluster::ownership::RangeBound::key(b"eu:ff"),
                 )
-                .expect("rb"),
+                .expect(""),
             )
             .with_logical_partition_id("eu:p0"),
             PlannedRangeSpec::new(
@@ -2501,39 +2339,37 @@ mod tests {
                     crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
                     crate::cluster::ownership::RangeBound::key([0x40, 0x00]),
                 )
-                .expect("bounds"),
+                .expect(""),
             )
             .with_range_bounds(
                 RangeBounds::new(
                     crate::cluster::ownership::RangeBound::key(b"us:00"),
                     crate::cluster::ownership::RangeBound::key(b"us:ff"),
                 )
-                .expect("rb"),
+                .expect(""),
             )
             .with_logical_partition_id("us:p0"),
         ];
-
         let catalog = ShardOwnershipCatalog::new();
         let plan = plan_collection_placement_with_policy(
             "prod", &accounts, &specs, &store, &catalog, &members,
         )
-        .expect("invariant: policy-compliant placement succeeds");
+        .expect("");
         assert_eq!(plan.colocated_with, None);
         assert_eq!(plan.ranges.len(), 2);
-
         let by_id: BTreeMap<&str, &MemberLayoutView> =
             members.iter().map(|m| (m.node_id.as_str(), m)).collect();
         for range in &plan.ranges {
-            assert_eq!(1 + range.replicas().len(), 3, "exact RF=3");
+            assert_eq!(1 + range.replicas().len(), 3);
             let mut zones = BTreeSet::new();
             let mut regions = BTreeSet::new();
             for node in std::iter::once(range.owner()).chain(range.replicas().iter()) {
                 let view = by_id[node.as_str()];
-                assert!(view.is_active_data_member(), "never place on witness/drain");
-                zones.insert(view.failure_domains.zone().expect("zone"));
-                regions.insert(view.failure_domains.region().expect("region"));
+                assert!(view.is_active_data_member());
+                zones.insert(view.failure_domains.zone().expect(""));
+                regions.insert(view.failure_domains.region().expect(""));
             }
-            assert_eq!(zones.len(), 3, "strict SpreadLevel::Zone across 3 copies");
+            assert_eq!(zones.len(), 3);
             assert!(regions.contains("us-east") && regions.contains("eu-west"));
         }
         assert_eq!(
@@ -2570,7 +2406,6 @@ mod tests {
             Err(CollectionPlacementError::InsufficientPlacementCapacity { .. })
         ));
     }
-
     fn two_range_account_specs(id0: u64, id1: u64) -> Vec<PlannedRangeSpec> {
         vec![
             PlannedRangeSpec::new(
@@ -2580,7 +2415,7 @@ mod tests {
                     crate::cluster::ownership::RangeBound::Min,
                     crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
                 )
-                .expect("b0"),
+                .expect(""),
             )
             .with_logical_partition_id("p0"),
             PlannedRangeSpec::new(
@@ -2590,12 +2425,11 @@ mod tests {
                     crate::cluster::ownership::RangeBound::key([0x20, 0x00]),
                     crate::cluster::ownership::RangeBound::Max,
                 )
-                .expect("b1"),
+                .expect(""),
             )
             .with_logical_partition_id("p1"),
         ]
     }
-
     fn colocation_test_fixture() -> (Vec<MemberLayoutView>, PlacementPolicyStore) {
         let members = vec![
             layout_member(
@@ -2636,16 +2470,15 @@ mod tests {
                     ..crate::cluster::placement_policy::PlacementPolicyLayer::default()
                 },
             )
-            .expect("invariant: db policy valid");
+            .expect("");
         store
             .set_colocate_with("prod", "ai_credit_ledger", "accounts")
-            .expect("invariant: colocate ai_credit_ledger -> accounts");
+            .expect("");
         store
             .set_colocate_with("prod", "agent_vectors", "agent_memories")
-            .expect("invariant: colocate agent_vectors -> agent_memories");
+            .expect("");
         (members, store)
     }
-
     #[test]
     fn plan_collection_placement_with_policy_colocates_accounts_and_agent_memories() {
         let (members, store) = colocation_test_fixture();
@@ -2654,7 +2487,6 @@ mod tests {
         let memories = collection("agent_memories");
         let vectors = collection("agent_vectors");
         let mut ownership = ShardOwnershipCatalog::new();
-
         let account_specs = two_range_account_specs(10, 11);
         let parent_plan = plan_collection_placement_with_policy(
             "prod",
@@ -2664,13 +2496,10 @@ mod tests {
             &ownership,
             &members,
         )
-        .expect("invariant: parent accounts places cleanly");
+        .expect("");
         for entry in &parent_plan.ranges {
-            ownership
-                .apply_update(entry.clone())
-                .expect("invariant: admit parent range");
+            ownership.apply_update(entry.clone()).expect("");
         }
-
         let ledger_specs = two_range_account_specs(110, 111);
         let child_plan = plan_collection_placement_with_policy(
             "prod",
@@ -2680,7 +2509,7 @@ mod tests {
             &ownership,
             &members,
         )
-        .expect("invariant: colocated child places cleanly");
+        .expect("");
         assert_eq!(child_plan.colocated_with, Some(accounts));
         assert_eq!(child_plan.ranges.len(), parent_plan.ranges.len());
         for (parent_range, child_range) in parent_plan.ranges.iter().zip(child_plan.ranges.iter()) {
@@ -2699,16 +2528,16 @@ mod tests {
                 crate::cluster::ownership::RangeBound::key(b"org:a"),
                 crate::cluster::ownership::RangeBound::key(b"org:z"),
             )
-            .expect("mem bounds"),
+            .expect(""),
         )
         .with_logical_partition_id("org_az")];
         let mem_plan = plan_collection_placement_with_policy(
             "prod", &memories, &mem_specs, &store, &ownership, &members,
         )
-        .expect("invariant: agent_memories places cleanly");
+        .expect("");
         ownership
             .apply_update(mem_plan.ranges[0].clone())
-            .expect("invariant: admit agent_memories");
+            .expect("");
         let vec_specs = vec![PlannedRangeSpec::new(
             RangeId::new(200),
             ShardKeyMode::Ordered,
@@ -2718,11 +2547,10 @@ mod tests {
         let vec_plan = plan_collection_placement_with_policy(
             "prod", &vectors, &vec_specs, &store, &ownership, &members,
         )
-        .expect("invariant: agent_vectors colocates onto agent_memories");
+        .expect("");
         assert_eq!(vec_plan.ranges[0].owner(), mem_plan.ranges[0].owner());
         assert_eq!(vec_plan.ranges[0].replicas(), mem_plan.ranges[0].replicas());
     }
-
     #[test]
     fn plan_collection_placement_with_policy_rejects_colocation_drift_and_missing_parent() {
         let (members, store) = colocation_test_fixture();
@@ -2745,7 +2573,6 @@ mod tests {
                 parent_collection: accounts.clone(),
             })
         );
-
         let parent_plan = plan_collection_placement_with_policy(
             "prod",
             &accounts,
@@ -2754,11 +2581,9 @@ mod tests {
             &ownership,
             &members,
         )
-        .expect("invariant: parent accounts places cleanly");
+        .expect("");
         for entry in &parent_plan.ranges {
-            ownership
-                .apply_update(entry.clone())
-                .expect("invariant: admit parent range");
+            ownership.apply_update(entry.clone()).expect("");
         }
         assert_eq!(
             plan_collection_placement_with_policy(
@@ -2784,7 +2609,7 @@ mod tests {
                     crate::cluster::ownership::RangeBound::Min,
                     crate::cluster::ownership::RangeBound::key([0x10, 0x00]),
                 )
-                .expect("shifted0"),
+                .expect(""),
             )
             .with_logical_partition_id("p0"),
             PlannedRangeSpec::new(
@@ -2794,7 +2619,7 @@ mod tests {
                     crate::cluster::ownership::RangeBound::key([0x10, 0x00]),
                     crate::cluster::ownership::RangeBound::Max,
                 )
-                .expect("shifted1"),
+                .expect(""),
             )
             .with_logical_partition_id("p1"),
         ];

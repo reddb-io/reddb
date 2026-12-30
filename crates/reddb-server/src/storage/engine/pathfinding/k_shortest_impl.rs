@@ -7,14 +7,12 @@ impl KShortestPaths {
         }
         let first = Dijkstra::shortest_path(graph, source, target);
         let mut result: Vec<Path> = Vec::new();
-
         if let Some(path) = first.path {
             result.push(path);
         } else {
             return result;
         }
         let mut candidates: BinaryHeap<PathCandidate> = BinaryHeap::new();
-
         for i in 1..k {
             let prev_path = &result[i - 1];
             for spur_idx in 0..prev_path.nodes.len() - 1 {
@@ -54,7 +52,6 @@ impl KShortestPaths {
                     }
                     total_path.total_weight =
                         spur_path.total_weight + Self::path_weight_up_to(prev_path, spur_idx);
-
                     candidates.push(PathCandidate { path: total_path });
                 }
             }
@@ -65,15 +62,12 @@ impl KShortestPaths {
                     break;
                 }
             }
-
             if result.len() <= i {
                 break;
             }
         }
-
         result
     }
-
     fn dijkstra_with_exclusions(
         graph: &GraphStore,
         source: &str,
@@ -83,25 +77,21 @@ impl KShortestPaths {
     ) -> Option<Path> {
         let mut dist: HashMap<String, f64> = HashMap::new();
         let mut heap: BinaryHeap<DijkstraState> = BinaryHeap::new();
-
         dist.insert(source.to_string(), 0.0);
         heap.push(DijkstraState {
             node: source.to_string(),
             cost: 0.0,
             path: Path::start(source),
         });
-
         while let Some(DijkstraState { node, cost, path }) = heap.pop() {
             if node == target {
                 return Some(path);
             }
-
             if let Some(&d) = dist.get(&node) {
                 if cost > d {
                     continue;
                 }
             }
-
             for (edge_type, neighbor, weight) in graph.outgoing_edges(&node) {
                 if excluded_edges.contains(&(node.clone(), neighbor.clone())) {
                     continue;
@@ -109,9 +99,7 @@ impl KShortestPaths {
                 if excluded_nodes.contains(&neighbor) {
                     continue;
                 }
-
                 let new_cost = cost + weight as f64;
-
                 if !dist.contains_key(&neighbor) || new_cost < dist[&neighbor] {
                     dist.insert(neighbor.clone(), new_cost);
                     heap.push(DijkstraState {
@@ -122,10 +110,8 @@ impl KShortestPaths {
                 }
             }
         }
-
         None
     }
-
     fn path_weight_up_to(_path: &Path, idx: usize) -> f64 {
         idx as f64
     }

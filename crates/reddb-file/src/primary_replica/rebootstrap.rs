@@ -69,11 +69,10 @@ pub fn read_rebootstrap_ready_marker(
     let marker_path = crate::layout::rebootstrap_ready_marker_path(data_path);
     let ready = decode_rebootstrap_ready_marker_json(&fs::read(marker_path)?)?;
     let expected_pending = crate::layout::rebootstrap_pending_path(data_path);
-    if ready.pending_path != expected_pending {
-        return Err(RdbFileError::InvalidOperation(
-            "invalid rebootstrap pending_path".into(),
-        ));
-    }
+    crate::bail_if!(
+        ready.pending_path != expected_pending,
+        RdbFileError::InvalidOperation("invalid rebootstrap pending_path".into(),)
+    );
     Ok(ready)
 }
 
@@ -121,11 +120,9 @@ pub fn promote_rebootstrap_pending_database(data_path: impl AsRef<Path>) -> RdbF
     let data_path = data_path.as_ref();
     let pending_path = crate::layout::rebootstrap_pending_path(data_path);
     let previous_path = crate::layout::rebootstrap_previous_path(data_path);
-
     if let Some(parent) = data_path.parent() {
         fs::create_dir_all(parent)?;
     }
-
     let had_database = data_path.exists();
     let promoted = replace_previous_database(data_path, &previous_path)
         .and_then(|()| Ok(fs::rename(&pending_path, data_path)?));
@@ -145,11 +142,10 @@ pub fn promote_rebootstrap_pending_database(data_path: impl AsRef<Path>) -> RdbF
 pub fn undo_rebootstrap_promotion(data_path: impl AsRef<Path>) -> RdbFileResult<()> {
     let data_path = data_path.as_ref();
     let previous_path = crate::layout::rebootstrap_previous_path(data_path);
-    if !previous_path.exists() {
-        return Err(RdbFileError::InvalidOperation(
-            "there is no previous database to put back".into(),
-        ));
-    }
+    crate::bail_if!(
+        !previous_path.exists(),
+        RdbFileError::InvalidOperation("there is no previous database to put back".into(),)
+    );
     for log in unified_wal_lanes(data_path) {
         remove_file_if_exists(&log)?;
     }
@@ -201,7 +197,6 @@ fn remove_file_if_exists(path: &Path) -> RdbFileResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn rebootstrap_ready_marker_json_round_trips() {
         let ready = ReplicaRebootstrapReadyMarker {
@@ -209,7 +204,6 @@ mod tests {
             checkpoint_lsn: 42,
             timeline: TimelineId(3),
         };
-
         let body = encode_rebootstrap_ready_marker_json(&ready).unwrap();
         let text = String::from_utf8(body.clone()).unwrap();
         assert!(text.contains("\"pending_path\""));
@@ -217,7 +211,6 @@ mod tests {
         assert!(text.contains("\"timeline\":3"));
         assert_eq!(decode_rebootstrap_ready_marker_json(&body).unwrap(), ready);
     }
-
     #[test]
     fn rebootstrap_ready_marker_file_round_trips_and_validates_pending_path() {
         let root = std::env::temp_dir().join(format!(
@@ -232,10 +225,8 @@ mod tests {
             checkpoint_lsn: 99,
             timeline: TimelineId(4),
         };
-
         write_rebootstrap_ready_marker(&data_path, &ready).unwrap();
         assert_eq!(read_rebootstrap_ready_marker(&data_path).unwrap(), ready);
-
         let bad = ReplicaRebootstrapReadyMarker {
             pending_path: root.join("other.rdb"),
             checkpoint_lsn: 99,
@@ -247,10 +238,8 @@ mod tests {
         )
         .unwrap();
         assert!(read_rebootstrap_ready_marker(&data_path).is_err());
-
         let _ = fs::remove_dir_all(root);
     }
-
     #[test]
     fn cleanup_rebootstrap_artifacts_removes_all_sidecars() {
         let root = std::env::temp_dir().join(format!(
@@ -284,20 +273,16 @@ mod tests {
         .unwrap();
         let previous_wal =
             crate::layout::unified_wal_path(&crate::layout::rebootstrap_previous_path(&data_path));
-        fs::write(&previous_wal, b"previous wal").expect("write previous WAL");
-
+        fs::write(&previous_wal, b"previous wal").expect("");
         cleanup_rebootstrap_artifacts(&data_path);
-
         assert!(!staging_root.exists());
         assert!(!crate::layout::rebootstrap_pending_path(&data_path).exists());
         assert!(!crate::layout::rebootstrap_ready_marker_path(&data_path).exists());
         assert!(!crate::layout::rebootstrap_intent_log_path(&data_path).exists());
         assert!(!crate::layout::rebootstrap_previous_path(&data_path).exists());
         assert!(!previous_wal.exists());
-
         let _ = fs::remove_dir_all(root);
     }
-
     #[test]
     fn promote_rebootstrap_pending_database_swaps_pending_and_cleans_ready_state() {
         let root = std::env::temp_dir().join(format!(
@@ -308,8 +293,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let data_path = root.join("main.rdb");
         fs::write(&data_path, b"old").unwrap();
-        fs::write(crate::layout::unified_wal_path(&data_path), b"old wal")
-            .expect("write active WAL");
+        fs::write(crate::layout::unified_wal_path(&data_path), b"old wal").expect("");
         fs::write(crate::layout::rebootstrap_pending_path(&data_path), b"new").unwrap();
         fs::write(
             crate::layout::rebootstrap_ready_marker_path(&data_path),
@@ -318,9 +302,7 @@ mod tests {
         .unwrap();
         let staging_root = crate::layout::rebootstrap_staging_root(&data_path);
         fs::create_dir_all(&staging_root).unwrap();
-
         promote_rebootstrap_pending_database(&data_path).unwrap();
-
         assert_eq!(fs::read(&data_path).unwrap(), b"new");
         assert_eq!(
             fs::read(crate::layout::rebootstrap_previous_path(&data_path)).unwrap(),
@@ -330,45 +312,38 @@ mod tests {
             fs::read(crate::layout::unified_wal_path(
                 &crate::layout::rebootstrap_previous_path(&data_path)
             ))
-            .expect("read previous WAL"),
+            .expect(""),
             b"old wal"
         );
         assert!(!crate::layout::unified_wal_path(&data_path).exists());
         assert!(!crate::layout::rebootstrap_pending_path(&data_path).exists());
         assert!(!crate::layout::rebootstrap_ready_marker_path(&data_path).exists());
         assert!(!staging_root.exists());
-
         let _ = fs::remove_dir_all(root);
     }
-
     #[test]
     fn an_unusable_copy_leaves_only_the_database() {
         let (root, data_path) = database_with_two_logs("unusable");
-        let before = fs::read_dir(&root).expect("folder").count();
+        let before = fs::read_dir(&root).expect("").count();
         for marker in [false, true] {
             let staging = crate::layout::rebootstrap_staging_root(&data_path);
-            fs::create_dir_all(&staging).expect("create folder of the pieces");
-            fs::write(staging.join("piece"), b"piece").expect("write piece");
-            fs::write(crate::layout::rebootstrap_pending_path(&data_path), b"new")
-                .expect("write copy");
+            fs::create_dir_all(&staging).expect("");
+            fs::write(staging.join("piece"), b"piece").expect("");
+            fs::write(crate::layout::rebootstrap_pending_path(&data_path), b"new").expect("");
             if marker {
                 let path = crate::layout::rebootstrap_ready_marker_path(&data_path);
-                fs::write(path, b"ready").expect("write marker");
+                fs::write(path, b"ready").expect("");
             }
-
             discard_unusable_rebootstrap_copy(&data_path);
-
             assert_old_database(&data_path);
-            assert_eq!(fs::read_dir(&root).expect("folder").count(), before);
+            assert_eq!(fs::read_dir(&root).expect("").count(), before);
         }
         let _ = fs::remove_dir_all(root);
     }
-
     #[test]
     fn only_a_newer_copy_needs_an_update() {
         use crate::native_store::{encode_native_store_header, FOREIGN_KEY_SNAPSHOT_VERSION};
         let version_of = |version| version_of_newer_copy(&encode_native_store_header(version));
-
         assert_eq!(version_of(1000), Some(1000));
         for readable in 1..=FOREIGN_KEY_SNAPSHOT_VERSION {
             assert_eq!(version_of(readable), None);
@@ -376,58 +351,50 @@ mod tests {
         assert_eq!(version_of_newer_copy(b"RDST"), None);
         assert_eq!(version_of_newer_copy(&[0xff; 64]), None);
     }
-
     fn database_with_two_logs(name: &str) -> (PathBuf, PathBuf) {
         let root = std::env::temp_dir().join(format!(
             "reddb-file-rebootstrap-{name}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).expect("create folder");
+        fs::create_dir_all(&root).expect("");
         let data_path = root.join("main.rdb");
-        fs::write(&data_path, b"old").expect("write database");
+        fs::write(&data_path, b"old").expect("");
         for (lane, log) in unified_wal_lanes(&data_path).take(2).enumerate() {
-            fs::write(log, format!("old log {lane}")).expect("write log");
+            fs::write(log, format!("old log {lane}")).expect("");
         }
         (root, data_path)
     }
-
     fn assert_old_database(data_path: &Path) {
-        assert_eq!(fs::read(data_path).expect("read database"), b"old");
+        assert_eq!(fs::read(data_path).expect(""), b"old");
         let logs: Vec<_> = unified_wal_lanes(data_path).map(fs::read).collect();
-        assert_eq!(logs[0].as_deref().expect("first log"), b"old log 0");
-        assert_eq!(logs[1].as_deref().expect("second log"), b"old log 1");
+        assert_eq!(logs[0].as_deref().expect(""), b"old log 0");
+        assert_eq!(logs[1].as_deref().expect(""), b"old log 1");
         assert!(logs[2..].iter().all(|log| log.is_err()));
     }
-
     #[test]
     fn a_promotion_without_a_pending_copy_leaves_the_database_in_place() {
         let (root, data_path) = database_with_two_logs("no-pending");
-
         promote_rebootstrap_pending_database(&data_path).expect_err("no pending copy");
-
         assert_old_database(&data_path);
         let _ = fs::remove_dir_all(root);
     }
-
     #[test]
     fn undo_puts_the_previous_database_and_all_its_logs_back() {
         let (root, data_path) = database_with_two_logs("undo");
-        fs::write(crate::layout::rebootstrap_pending_path(&data_path), b"new").expect("write copy");
+        fs::write(crate::layout::rebootstrap_pending_path(&data_path), b"new").expect("");
         fs::write(
             crate::layout::rebootstrap_ready_marker_path(&data_path),
             b"ready",
         )
-        .expect("write marker");
-
-        promote_rebootstrap_pending_database(&data_path).expect("promote");
-        assert_eq!(fs::read(&data_path).expect("read copy"), b"new");
+        .expect("");
+        promote_rebootstrap_pending_database(&data_path).expect("");
+        assert_eq!(fs::read(&data_path).expect(""), b"new");
         assert!(unified_wal_lanes(&data_path).all(|log| !log.exists()));
         for log in unified_wal_lanes(&data_path).take(3) {
-            fs::write(log, b"log of the copy").expect("write log of the copy");
+            fs::write(log, b"log of the copy").expect("");
         }
-        undo_rebootstrap_promotion(&data_path).expect("undo");
-
+        undo_rebootstrap_promotion(&data_path).expect("");
         assert_old_database(&data_path);
         assert!(!crate::layout::rebootstrap_previous_path(&data_path).exists());
         let _ = fs::remove_dir_all(root);

@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-
 const directory = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 for (const path of ['src/index.js', 'src/index.d.ts', 'src/protocol.js', 'src/worker.js', 'src/wasm/embedded-host.js', 'src/wasm/embedded-driver.js', 'src/wasm/embedded-driver.d.ts', 'src/wasm/LICENSE-wasi-shim', 'src/wasm/reddb_wasm.js', 'LICENSE']) {
   if (!readFileSync(resolve(directory, path)).length) throw new Error(`Missing browser distribution file: ${path}`)

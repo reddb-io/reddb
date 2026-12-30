@@ -21,7 +21,6 @@ impl IndexKind {
     pub fn supports_range(self) -> bool {
         matches!(self, IndexKind::BTree | IndexKind::ZoneMap)
     }
-
     pub fn supports_ann(self) -> bool {
         matches!(
             self,
@@ -47,18 +46,15 @@ impl IndexStats {
         }
         (1.0 / self.distinct_keys as f64).clamp(0.0, 1.0)
     }
-
     pub fn avg_values_per_key(&self) -> f64 {
         if self.distinct_keys == 0 {
             return 0.0;
         }
         self.entries as f64 / self.distinct_keys as f64
     }
-
     pub fn correlated_io_cost(&self, result_rows: f64, heap_pages: f64) -> f64 {
         const SEQ_PAGE_COST: f64 = 1.0;
         const RANDOM_PAGE_COST: f64 = 4.0;
-
         if heap_pages <= 0.0 || result_rows <= 0.0 {
             return 0.0;
         }
@@ -75,7 +71,6 @@ impl IndexStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn selectivity_scales_with_cardinality() {
         let s = IndexStats {
@@ -89,21 +84,18 @@ mod tests {
         assert_eq!(s.point_selectivity(), 0.01);
         assert_eq!(s.avg_values_per_key(), 1.0);
     }
-
     #[test]
     fn range_capability_flag() {
         assert!(IndexKind::BTree.supports_range());
         assert!(!IndexKind::Hash.supports_range());
         assert!(IndexKind::Hnsw.supports_ann());
     }
-
     #[test]
     fn empty_stats_do_not_divide_by_zero() {
         let s = IndexStats::default();
         assert_eq!(s.point_selectivity(), 1.0);
         assert_eq!(s.avg_values_per_key(), 0.0);
     }
-
     #[test]
     fn correlated_io_cheaper_than_random() {
         let base = IndexStats {
@@ -120,12 +112,8 @@ mod tests {
         };
         let heap_pages = 1000.0;
         let result_rows = 100.0;
-
         let random_cost = base.correlated_io_cost(result_rows, heap_pages);
         let seq_cost = correlated.correlated_io_cost(result_rows, heap_pages);
-        assert!(
-            seq_cost < random_cost,
-            "correlated (seq) should be cheaper than uncorrelated (random): {seq_cost} vs {random_cost}"
-        );
+        assert!(seq_cost < random_cost);
     }
 }

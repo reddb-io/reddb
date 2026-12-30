@@ -21,12 +21,10 @@ struct FaultConfig {
 fn run_seed(seed: u64, cfg: FaultConfig) -> (RecoveryReport, std::process::ExitStatus) {
     let dir = tempfile::tempdir().unwrap();
     let status = spawn_workload(seed, dir.path(), cfg);
-
     match recover_and_check(dir.path()) {
         Ok(report) => (report, status),
         Err(err) => panic!(
-            "recovery invariant violated for SEED={seed} (powercut={}, eio_ppm={}, short_ppm={}): {err}\n\
-             reproduce with: SEED={seed} cargo nextest run -p unreliable-libc --test power_cut_recovery",
+            "{seed} {} {} {} {err} {seed}",
             cfg.powercut, cfg.eio_ppm, cfg.short_ppm
         ),
     }
@@ -46,8 +44,7 @@ fn spawn_workload(seed: u64, dir: &Path, cfg: FaultConfig) -> std::process::Exit
     if cfg.powercut {
         cmd.env("UNRELIABLE_POWERCUT", "1");
     }
-    cmd.status()
-        .unwrap_or_else(|e| panic!("failed to spawn workload for SEED={seed}: {e}"))
+    cmd.status().unwrap_or_else(|e| panic!("{seed} {e}"))
 }
 
 fn seeds() -> Vec<u64> {
@@ -63,9 +60,9 @@ fn seeds() -> Vec<u64> {
 #[test]
 fn shim_artifact_exists() {
     let so = Path::new(SHIM_SO);
-    assert!(so.exists(), "shim .so missing at {SHIM_SO}");
+    assert!(so.exists());
     let len = std::fs::metadata(so).unwrap().len();
-    assert!(len > 0, "shim .so is empty");
+    assert!(len > 0);
 }
 
 #[test]
@@ -109,11 +106,7 @@ fn power_cut_actually_kills_the_process() {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let status = cmd.status().unwrap();
-    assert_eq!(
-        status.signal(),
-        Some(9),
-        "expected SIGKILL from the power-cut shim, got {status:?}"
-    );
+    assert_eq!(status.signal(), Some(9));
     recover_and_check(dir.path()).unwrap();
 }
 
@@ -129,7 +122,7 @@ fn transparent_without_seed_env() {
         .stderr(Stdio::null())
         .status()
         .unwrap();
-    assert!(status.success(), "transparent run should succeed");
+    assert!(status.success());
     let report = recover_and_check(dir.path()).unwrap();
     assert!(report.records_recovered > 0);
     assert_eq!(report.torn_tail_bytes, 0);

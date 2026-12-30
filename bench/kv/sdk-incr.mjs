@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { connect as connectEmbedded } from '../../drivers/js/src/index.js'
 import { connect as connectRemote } from '../../drivers/js-client/src/index.js'
-
 const uri = process.env.KV_BENCH_URI ?? 'tmp://'
 const remote = /^https?:\/\//.test(uri)
 const db = remote
@@ -16,7 +15,6 @@ const prefix = randomUUID()
 const collection = 'sdk_incr_bench'
 const kv = db.kv(collection)
 const expireMs = 120_000
-
 async function measure(arm, concurrency, pattern, round) {
   const minute = Math.floor(Date.now() / 60_000)
   const keyFor = (user) => `${prefix}:${round}:${arm}:${concurrency}:${pattern}:${user}:${minute}`
@@ -26,7 +24,6 @@ async function measure(arm, concurrency, pattern, round) {
   const increment = arm === 'helper'
     ? (key) => kv.incr(key, { expireMs })
     : async (key) => (await db.query(`KV INCR ${collection}.'${key}' BY 1 EXPIRE ${expireMs} ms`)).rows[0].value
-
   await Promise.all(Array.from({ length: concurrency }, (_, i) => increment(keyFor(`warm-${i}`))))
   const startedUnixMs = Date.now()
   const start = performance.now()
@@ -41,7 +38,6 @@ async function measure(arm, concurrency, pattern, round) {
     }
   }))
   const elapsedMs = performance.now() - start
-
   let admitted = 0
   for (let k = 0; k < keys.length; k++) {
     const expected = Math.ceil((ops - k) / keys.length)
@@ -62,7 +58,6 @@ async function measure(arm, concurrency, pattern, round) {
     admitted, rejected: ops - admitted,
   }))
 }
-
 try {
   assert.ok(Number.isSafeInteger(ops) && ops > 0 && ops <= 0xffffffff)
   assert.ok(Number.isSafeInteger(rounds) && rounds > 0)

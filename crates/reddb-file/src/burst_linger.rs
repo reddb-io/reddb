@@ -74,14 +74,12 @@ impl BurstLingerPredictor {
             active_burst_until_ns: AtomicU64::new(0),
         }
     }
-
     pub fn reset(&self) {
         self.ewma_writers_x256
             .store(WRITER_FP_ONE, Ordering::Relaxed);
         self.active_burst_until_ns.store(0, Ordering::Relaxed);
         self.last_flush_end_ns.store(0, Ordering::Relaxed);
     }
-
     pub fn decide(
         &self,
         now: Instant,
@@ -103,12 +101,10 @@ impl BurstLingerPredictor {
         if pending_statements <= 1 && (!burst_active || writers_fp <= BURST_WRITER_THRESHOLD_FP) {
             return LingerDecision::immediate();
         }
-
         let predicted = ((writers_fp.saturating_add(WRITER_FP_ONE / 2)) >> 8) as usize;
         let upper_statements = max_statements.min(MAX_PREDICTED_WRITERS);
         let target_statements = predicted.max(2).min(upper_statements).max(1);
         let target_bytes = DEFAULT_SECTOR_TARGET_BYTES.min(max_wal_bytes);
-
         if pending_statements >= target_statements || pending_bytes >= target_bytes {
             return LingerDecision {
                 target_statements,
@@ -116,7 +112,6 @@ impl BurstLingerPredictor {
                 max_linger: Duration::ZERO,
             };
         }
-
         let max_linger = if window_cap > ADAPTIVE_WINDOW_CEILING {
             window_cap
         } else {
@@ -131,14 +126,12 @@ impl BurstLingerPredictor {
                 Duration::from_micros(linger_us)
             }
         };
-
         LingerDecision {
             target_statements,
             target_bytes,
             max_linger,
         }
     }
-
     pub fn record_flush(
         &self,
         flushed_statements: usize,
@@ -158,7 +151,6 @@ impl BurstLingerPredictor {
         };
         self.ewma_writers_x256
             .store(next_writers_fp, Ordering::Relaxed);
-
         let sample_fsync_us = flush_duration.as_micros().clamp(1, 1_000_000) as u64;
         let prev_fsync_us = self.ewma_fsync_us.load(Ordering::Relaxed);
         let next_fsync_us = if prev_fsync_us == 0 {
@@ -170,7 +162,6 @@ impl BurstLingerPredictor {
                 / 4
         };
         self.ewma_fsync_us.store(next_fsync_us, Ordering::Relaxed);
-
         let now_ns = monotonic_ns(finished_at);
         let prev_end_ns = self.last_flush_end_ns.swap(now_ns, Ordering::Relaxed);
         if prev_end_ns != 0 && now_ns > prev_end_ns {
@@ -184,7 +175,6 @@ impl BurstLingerPredictor {
             self.ewma_arrival_us
                 .store(next_arrival_us, Ordering::Relaxed);
         }
-
         if observed > 1 {
             let hold_ns = flush_duration
                 .as_nanos()
@@ -197,20 +187,16 @@ impl BurstLingerPredictor {
             self.active_burst_until_ns.store(0, Ordering::Relaxed);
         }
     }
-
     pub fn predicted_writers(&self) -> usize {
         let fp = self.ewma_writers_x256.load(Ordering::Relaxed);
         (((fp.saturating_add(WRITER_FP_ONE / 2)) >> 8) as usize).max(1)
     }
-
     pub fn ewma_fsync_us(&self) -> u64 {
         self.ewma_fsync_us.load(Ordering::Relaxed)
     }
-
     pub fn ewma_arrival_us(&self) -> u64 {
         self.ewma_arrival_us.load(Ordering::Relaxed)
     }
-
     #[cfg(test)]
     pub(crate) fn set_burst_state_for_test(&self, writers: usize, until: Instant) {
         let now = Instant::now();
@@ -228,12 +214,10 @@ impl BurstLingerPredictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn predictor_is_128_byte_cache_line_aligned() {
         assert_eq!(std::mem::align_of::<BurstLingerPredictor>(), 128);
     }
-
     #[test]
     fn lone_writer_always_gets_zero_linger() {
         let predictor = BurstLingerPredictor::new();
@@ -249,7 +233,6 @@ mod tests {
         }
         assert_eq!(predictor.ewma_fsync_us(), 350);
     }
-
     #[test]
     fn fast_nvme_skips_artificial_timer_linger_while_slow_media_exits_early_at_sector_or_target() {
         let nvme = BurstLingerPredictor::new();
@@ -300,7 +283,6 @@ mod tests {
         );
         assert_eq!(d_stmts.max_linger, Duration::ZERO);
     }
-
     #[test]
     fn burst_decays_back_to_zero_linger_after_idle_or_solitary_flushes() {
         let predictor = BurstLingerPredictor::new();
@@ -333,13 +315,11 @@ mod tests {
         let decayed = predictor.decide(t, 1, 256, 128, 1024 * 1024, Duration::from_micros(1_000));
         assert_eq!(decayed.max_linger, Duration::ZERO);
     }
-
     #[test]
     fn slow_microsd_scales_wider_linger_while_zero_window_disables_linger() {
         let predictor = BurstLingerPredictor::new();
         let t0 = Instant::now();
         predictor.record_flush(4, 0, Duration::from_micros(6_000), t0);
-
         let microsd = predictor.decide(
             t0 + Duration::from_micros(100),
             1,

@@ -27,7 +27,6 @@ fn restore_fails_closed_on_segment_sha256_mismatch() {
     let restore_path = work.join("restore").join("data.rdb");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
-
     let snapshot = snapshot_dir.join("1-100.snapshot");
     RedDB::open(&snapshot).unwrap().flush().unwrap();
     publish_snapshot_manifest(
@@ -44,7 +43,6 @@ fn restore_fails_closed_on_segment_sha256_mismatch() {
         },
     )
     .unwrap();
-
     let wal_prefix = format!("{}/", wal_dir.to_string_lossy());
     let mut prev: Option<String> = None;
     let mut metas = Vec::new();
@@ -57,16 +55,15 @@ fn restore_fails_closed_on_segment_sha256_mismatch() {
             prev.clone(),
         )
         .unwrap()
-        .expect("archived");
+        .expect("");
         prev = m.sha256.clone();
         metas.push(m);
     }
     let mut sidecar2 = load_wal_segment_manifest(&LocalBackend, &metas[1].key)
         .unwrap()
-        .expect("segment 2 sidecar");
+        .expect("");
     sidecar2.sha256 = Some("ff".repeat(32));
     publish_wal_segment_manifest(&LocalBackend, &sidecar2).unwrap();
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),
@@ -76,8 +73,5 @@ fn restore_fails_closed_on_segment_sha256_mismatch() {
         .restore_to(0, &restore_path)
         .expect_err("sha256 mismatch must fail closed");
     let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("integrity") || msg.contains("sha256"),
-        "error must mention integrity/sha256; got: {msg}"
-    );
+    assert!(msg.contains("integrity") || msg.contains("sha256"));
 }

@@ -25,19 +25,17 @@ fn branch_provenance() {
         write_entity_binary(&mut older, &entity, 12);
         assert_eq!(legacy, older);
         let mut legacy_position = 0;
-        let legacy_entity = read_entity_binary(&legacy, &mut legacy_position, 13)
-            .expect("V13 entity without branch tail");
+        let legacy_entity = read_entity_binary(&legacy, &mut legacy_position, 13).expect("");
         assert_eq!(legacy_position, legacy.len());
         assert!(legacy_entity.branch_version().is_none());
-        let upgraded =
-            read_entity_binary(&legacy, &mut 0, 14).expect("pre-V14 bytes under a V14 reader");
+        let upgraded = read_entity_binary(&legacy, &mut 0, 14).expect("");
         assert!(upgraded.branch_version().is_none());
         assert_eq!(upgraded.xmin, entity.xmin);
         assert_eq!(upgraded.xmax, entity.xmax);
         let mut encoded = Vec::new();
         write_entity_binary(&mut encoded, &entity, 14);
         let mut position = 0;
-        let decoded = read_entity_binary(&encoded, &mut position, 14).expect("branch version");
+        let decoded = read_entity_binary(&encoded, &mut position, 14).expect("");
         assert_eq!(position, encoded.len());
         assert_eq!(decoded.branch_version(), entity.branch_version());
         assert_eq!(decoded.xmin, entity.xmin);
@@ -57,18 +55,15 @@ fn native_goldens() {
     let mut reader = NativeReader::new(bytes, &mut position);
     let mut records = 0;
     while reader.remaining() != 0 {
-        let version = u32::from_le_bytes(reader.fixed().expect("version"));
-        let index = u32::from_le_bytes(reader.fixed().expect("index")) as usize;
-        let length = u32::from_le_bytes(reader.fixed().expect("length")) as usize;
-        let golden = reader.take(length).expect("golden bytes");
+        let version = u32::from_le_bytes(reader.fixed().expect(""));
+        let index = u32::from_le_bytes(reader.fixed().expect("")) as usize;
+        let length = u32::from_le_bytes(reader.fixed().expect("")) as usize;
+        let golden = reader.take(length).expect("");
         let mut encoded = Vec::new();
         write_entity_binary(&mut encoded, &inputs[index], version);
-        assert_eq!(
-            encoded, golden,
-            "old native writer V{version}, entity {index}"
-        );
+        assert_eq!(encoded, golden);
         let mut consumed = 0;
-        let decoded = read_entity_binary(golden, &mut consumed, version).expect("golden decoded");
+        let decoded = read_entity_binary(golden, &mut consumed, version).expect("");
         assert_eq!(consumed, golden.len());
         assert_eq!(decoded.kind, inputs[index].kind);
         assert_eq!(decoded.id, inputs[index].id);
@@ -112,7 +107,7 @@ fn native_goldens() {
         }
         encoded.clear();
         write_entity_binary(&mut encoded, &decoded, version);
-        assert_eq!(encoded, golden, "re-encoded V{version}, entity {index}");
+        assert_eq!(encoded, golden);
         records += 1;
     }
     assert_eq!(records, 96);
@@ -123,15 +118,11 @@ fn value_tags() {
         let mut bytes = vec![];
         write_native_value(&mut bytes, &value);
         let mut position = 0;
-        let decoded = read_native_value(&bytes, &mut position).expect("value");
+        let decoded = read_native_value(&bytes, &mut position).expect("");
         assert_eq!(decoded, value);
         assert_eq!(position, bytes.len());
         for end in 0..bytes.len() {
-            assert!(
-                read_native_value(&bytes[..end], &mut 0).is_err(),
-                "truncated tag {} at {end}",
-                bytes[0]
-            );
+            assert!(read_native_value(&bytes[..end], &mut 0).is_err());
         }
     }
     let mut bytes = vec![];
@@ -167,7 +158,7 @@ fn invalid_values() {
     let maximum = reddb_types::utils::json::JSON_MAX_NESTING_DEPTH as usize;
     let mut bytes = [28, 1].repeat(maximum);
     bytes.push(0);
-    drop(read_native_value(&bytes, &mut 0).expect("supported nesting boundary"));
+    drop(read_native_value(&bytes, &mut 0).expect(""));
     bytes.splice(0..0, [28, 1]);
     assert!(read_native_value(&bytes, &mut 0).is_err());
     let mut position = usize::MAX;
@@ -190,7 +181,7 @@ fn entity_boundaries() {
     let entity = UnifiedEntity::table_row(EntityId::new(42), "t", 1, vec![]);
     let mut old = vec![];
     write_entity_binary(&mut old, &entity, 7);
-    let decoded = read_entity_binary(&old, &mut 0, 12).expect("legacy optional tail");
+    let decoded = read_entity_binary(&old, &mut 0, 12).expect("");
     assert_eq!(decoded.id, entity.id);
     assert_eq!(decoded.xmin, 0);
     assert!(!decoded.has_explicit_logical_id());

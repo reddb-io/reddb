@@ -63,9 +63,9 @@ fn from_rules(rules: &[Rule], window: &Range<i64>) -> Option<Slot> {
             let start = rule
                 .schedule
                 .occurrences(window.start - rule.duration + 1, window.end)
-                .expect("bounded query window")
+                .expect("")
                 .next()?
-                .expect("valid UTC schedule");
+                .expect("");
             Some(Slot {
                 start,
                 end: start + rule.duration,
@@ -81,9 +81,9 @@ fn materialize(rules: &[Rule]) -> Vec<Slot> {
         let instants = rule
             .schedule
             .occurrences(SATURDAY - rule.duration + 1, HORIZON_END)
-            .expect("bounded fixture horizon");
+            .expect("");
         for instant in instants {
-            let start = instant.expect("valid UTC occurrence");
+            let start = instant.expect("");
             slots.push(Slot {
                 start,
                 end: start + rule.duration,
@@ -109,7 +109,7 @@ fn fixture(count: usize, mixed: bool) -> Vec<Rule> {
                 }
             }
             Rule {
-                schedule: CronSchedule::new(&expression, "UTC").expect("fixture rule"),
+                schedule: CronSchedule::new(&expression, "UTC").expect(""),
                 duration: duration * MINUTE,
             }
         })
@@ -215,11 +215,7 @@ fn first_conflict_hot_room() {
     for count in [4, 64, 1024] {
         for mixed in [false, true] {
             let rules = fixture(count, mixed);
-            let longest = rules
-                .iter()
-                .map(|r| r.duration)
-                .max()
-                .expect("nonempty fixture");
+            let longest = rules.iter().map(|r| r.duration).max().expect("");
             let slots = materialize(&rules);
             let index = increasing_ends(&slots);
             let mut build_times = [0; 7];

@@ -105,7 +105,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     if has_valid_superblock_zone(data_path)? {
         return Err(ZoneMigrationError::AlreadyZoned(data_path.to_path_buf()));
     }
-
     let page_zero = read_page(data_path, 0)?;
     let (header_image, header_recovered_from_shadow) =
         if reddb_file::database_header_magic_matches(&page_zero) {
@@ -129,7 +128,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     }
     let backup_path = backup_path_for(data_path);
     create_rollback_copy(data_path, &backup_path)?;
-
     let manifest_recovered_from_shadow = restore_manifest_page_if_torn(data_path)?;
     let mut slot = [0u8; SLOT_SIZE];
     slot.copy_from_slice(&header_image[..SLOT_SIZE]);
@@ -144,7 +142,6 @@ pub fn migrate_to_zoned(data_path: &Path) -> Result<ZoneMigrationReport> {
     for sidecar in &sidecars {
         fs::remove_file(sidecar)?;
     }
-
     Ok(ZoneMigrationReport {
         data_path: data_path.to_path_buf(),
         backup_path,
@@ -181,7 +178,6 @@ pub fn revert_to_sidecars(data_path: &Path) -> Result<ZoneMigrationReport> {
     if !data_path.exists() {
         return Err(ZoneMigrationError::MissingStore(data_path.to_path_buf()));
     }
-
     let image = newest_superblock_image(data_path)?
         .ok_or_else(|| ZoneMigrationError::HeaderUnrecoverable(data_path.to_path_buf()))?;
     reddb_file::decode_database_header(&image)
@@ -192,14 +188,11 @@ pub fn revert_to_sidecars(data_path: &Path) -> Result<ZoneMigrationReport> {
     reddb_file::clear_paged_page_checksum(&mut header_page);
     let checksum = crate::storage::engine::crc32::crc32(&header_page);
     reddb_file::set_paged_page_checksum(&mut header_page, checksum);
-
     let manifest_page = read_page(data_path, 1)?;
-
     let mut file = OpenOptions::new().read(true).write(true).open(data_path)?;
     write_at(&mut file, 0, &header_page)?;
     file.sync_all()?;
     drop(file);
-
     write_sidecar_page(
         &retired::pager_header_shadow_path_v0(data_path),
         &header_page,
@@ -208,12 +201,10 @@ pub fn revert_to_sidecars(data_path: &Path) -> Result<ZoneMigrationReport> {
         &retired::pager_meta_shadow_path_v0(data_path),
         &manifest_page,
     )?;
-
     let backup_path = backup_path_for(data_path);
     if backup_path.exists() {
         fs::remove_file(&backup_path)?;
     }
-
     Ok(ZoneMigrationReport {
         data_path: data_path.to_path_buf(),
         backup_path,

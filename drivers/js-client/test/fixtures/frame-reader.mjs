@@ -24,7 +24,6 @@ export async function openFrameReader(core) {
   const client = await core.connectRedwireOverSocket(socket)
   return { socket, reader: client.reader }
 }
-
 export function countFrameCopies(run) {
   const { set, slice } = Uint8Array.prototype
   let copiedBytes = 0

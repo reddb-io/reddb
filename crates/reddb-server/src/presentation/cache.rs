@@ -272,7 +272,6 @@ pub(crate) fn decode_blob(value: &str) -> Result<Vec<u8>, (u16, &'static str)> {
 mod tests {
     use super::*;
     use std::sync::Arc;
-
     #[test]
     fn http_hit_matches_compact_rpc_json_byte_for_byte() {
         let now = 1_000;
@@ -287,25 +286,21 @@ mod tests {
                 let key = "a/\"ação\\\n東京";
                 let expected = cache_hit_json_at(key, &hit, now).to_string_compact();
                 let body = cache_hit_body(key, &hit, now);
-                assert!(body == expected, "cache response differs at {len} bytes");
+                assert!(body == expected);
             }
         }
     }
-
     #[test]
     fn http_hit_allocates_only_the_response_buffer() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
-
         let hit = BlobCacheHit::new(Arc::from([7u8; 4096]), None, Some(1), Some(1234));
         let (body, count) = measure_allocations(|| cache_hit_body("key", &hit, 1000));
         assert_eq!(count.allocs, 1);
         assert_eq!(count.allocated_bytes, body.capacity());
     }
-
     #[test]
     fn b101_cache_miss_and_mget_direct_json_match_value_encoder_byte_for_byte() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
-
         let now = 1_700_000_000_000u64;
         for key in [
             "plain",
@@ -315,9 +310,8 @@ mod tests {
         ] {
             let expected_miss = cache_miss_json(key).to_string_compact();
             let direct_miss = cache_miss_body(key);
-            assert_eq!(direct_miss, expected_miss, "miss mismatch for key={key:?}");
+            assert_eq!(direct_miss, expected_miss);
         }
-
         let (miss_body, miss_allocs) = measure_allocations(|| cache_miss_body("missing-key"));
         assert_eq!(miss_allocs.allocs, 1);
         assert_eq!(miss_allocs.allocated_bytes, miss_body.capacity());
@@ -362,7 +356,6 @@ mod tests {
             ),
             ("missing-a", None),
         ];
-
         let expected_entries: Vec<JsonValue> = batch_items
             .iter()
             .map(|(k, hit)| match hit {
@@ -371,7 +364,6 @@ mod tests {
             })
             .collect();
         let expected_batch = crate::json!({ "entries": expected_entries }).to_string_compact();
-
         let key_bytes: usize = batch_items.iter().map(|(k, _)| k.len()).sum();
         let mut direct_batch = String::with_capacity(16 + key_bytes + batch_items.len() * 256);
         direct_batch.push_str(r#"{"entries":["#);

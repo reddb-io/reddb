@@ -34,13 +34,11 @@ impl RedDBRuntime {
     pub(crate) fn denied_columns(&self, collection: &str) -> Option<DeniedColumns> {
         self.denied_columns_for("select", collection)
     }
-
     pub(crate) fn caller_has_denied_columns(&self, collection: &str) -> bool {
         ["select", "insert", "update"]
             .iter()
             .any(|action| self.denied_columns_for(action, collection).is_some())
     }
-
     fn denied_columns_for(&self, action: &'static str, collection: &str) -> Option<DeniedColumns> {
         let auth_store = self.inner.auth_store.read().clone()?;
         let (username, role) = crate::runtime::execution_context::current_auth_identity()?;
@@ -60,7 +58,6 @@ impl RedDBRuntime {
         if patterns.is_empty() {
             return None;
         }
-
         let contract = self.inner.db.snapshot().collection_contract_arc(collection);
         let model = contract.as_ref().map(|contract| contract.declared_model);
         let mut resources = match crate::runtime::view_names(collection) {
@@ -137,7 +134,6 @@ impl RedDBRuntime {
         }
         Some(denied)
     }
-
     pub(crate) fn check_whole_rows(&self, collection: &str) -> RedDBResult<Option<DeniedColumns>> {
         let denied = self.denied_columns(collection);
         match denied
@@ -148,7 +144,6 @@ impl RedDBRuntime {
             false => Ok(denied),
         }
     }
-
     pub(crate) fn check_columns_read(
         &self,
         collection: &str,
@@ -158,7 +153,6 @@ impl RedDBRuntime {
         let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
         self.check_names_read(collection, &names, &[])
     }
-
     pub(super) fn check_names_read(
         &self,
         collection: &str,
@@ -260,7 +254,6 @@ impl DeniedColumns {
                     .iter()
                     .any(|field| self.by_name(field).is_some()))
     }
-
     fn shows_tenant(&self, runtime: &RedDBRuntime, name: &str) -> bool {
         if name.eq_ignore_ascii_case("rtenant") {
             return true;
@@ -276,7 +269,6 @@ impl DeniedColumns {
                 columns.any(|column| column.name.eq_ignore_ascii_case(name))
             })
     }
-
     pub(crate) fn check_entity(
         &self,
         entity: &UnifiedEntity,
@@ -287,11 +279,9 @@ impl DeniedColumns {
             None => Ok(()),
         }
     }
-
     pub(crate) fn may_show(&self, entity: &UnifiedEntity) -> bool {
         self.named.is_empty() && self.in_entity(entity, None, None).is_none()
     }
-
     pub(crate) fn check_fields<'a>(
         &self,
         fields: impl IntoIterator<Item = (&'a str, &'a Value)>,
@@ -302,7 +292,6 @@ impl DeniedColumns {
             None => Ok(()),
         }
     }
-
     fn by_name(&self, name: &str) -> Option<String> {
         self.paths(name).iter().find_map(|path| {
             path.match_indices('.')
@@ -317,7 +306,6 @@ impl DeniedColumns {
                 })
         })
     }
-
     fn paths(&self, name: &str) -> Vec<String> {
         let mut segments = parse_runtime_document_path(name);
         segments.retain(|segment| segment.parse::<usize>().is_err());
@@ -333,7 +321,6 @@ impl DeniedColumns {
         paths.dedup();
         paths
     }
-
     fn holders(&self, runtime: &RedDBRuntime, name: &str) -> Vec<String> {
         if !self.in_rows {
             return Vec::new();
@@ -364,7 +351,6 @@ impl DeniedColumns {
         });
         paths
     }
-
     fn in_collection(&self, runtime: &RedDBRuntime) -> RedDBResult<Option<String>> {
         if let Some(column) = self.named.first() {
             return Ok(Some(column.clone()));
@@ -391,7 +377,6 @@ impl DeniedColumns {
         }
         self.in_stored_rows(runtime, None)
     }
-
     fn in_stored_rows(
         &self,
         runtime: &RedDBRuntime,
@@ -418,7 +403,6 @@ impl DeniedColumns {
         })?;
         found
     }
-
     fn in_entity(
         &self,
         entity: &UnifiedEntity,
@@ -426,7 +410,6 @@ impl DeniedColumns {
         within: Within<'_>,
     ) -> Option<String> {
         use crate::storage::EntityData;
-
         let named = |names: &[&str]| {
             let mut names = names.iter();
             names
@@ -475,7 +458,6 @@ impl DeniedColumns {
             EntityData::QueueMessage(message) => self.in_value("payload", &message.payload, within),
         }
     }
-
     fn in_value(&self, name: &str, value: &Value, within: Within<'_>) -> Option<String> {
         let holds_all = self.container == Some(name);
         if !holds_all && self.shows(name, within) {
@@ -516,7 +498,6 @@ impl DeniedColumns {
             None => Some(name.to_string()),
         }
     }
-
     fn in_json(&self, path: &str, json: &JsonValue, within: Within<'_>) -> Option<String> {
         match json {
             JsonValue::Object(fields) => fields.iter().find_map(|(name, value)| {
@@ -540,11 +521,9 @@ impl DeniedColumns {
             _ => None,
         }
     }
-
     fn shows(&self, path: &str, within: Within<'_>) -> bool {
         asks_for(path, within) && self.refuses(path)
     }
-
     fn field<'a>(&self, name: &'a str) -> &'a str {
         match name.split_once('.') {
             Some((first, field)) if CONTAINERS.iter().any(|c| first.eq_ignore_ascii_case(c)) => {
@@ -553,7 +532,6 @@ impl DeniedColumns {
             _ => name,
         }
     }
-
     fn request(&self, table: &str, columns: Vec<String>) -> crate::auth::ColumnAccessRequest {
         match self.action {
             "select" => column_access_request_for_table_select(table, columns),
@@ -563,7 +541,6 @@ impl DeniedColumns {
             },
         }
     }
-
     fn allowed_by_name(&self, column: &str) -> bool {
         let mut policies: Vec<Policy> = self.policies.iter().map(|p| (**p).clone()).collect();
         for statement in policies.iter_mut().flat_map(|p| &mut p.statements) {
@@ -577,7 +554,6 @@ impl DeniedColumns {
         let mut columns = outcome.columns.iter();
         columns.any(|column| matches!(column.raw_decision, Decision::Allow { .. }))
     }
-
     fn refuses(&self, field: &str) -> bool {
         if self
             .generated
@@ -657,7 +633,6 @@ fn series_tags(
     collection: &str,
 ) -> RedDBResult<std::rc::Rc<BTreeSet<String>>> {
     use crate::runtime::impl_timeseries as timeseries;
-
     struct Tags {
         manager: std::sync::Weak<crate::storage::SegmentManager>,
         revisions: (Vec<(u64, u64)>, u64),
@@ -667,7 +642,6 @@ fn series_tags(
     thread_local! {
         static LAST: std::cell::RefCell<Option<Tags>> = const { std::cell::RefCell::new(None) };
     }
-
     let Some(manager) = store.get_collection("red.timeseries.series") else {
         return Ok(Default::default());
     };

@@ -5,7 +5,7 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
-        .expect("crates/reddb-wire has workspace root two levels up")
+        .expect("")
         .to_path_buf()
 }
 
@@ -17,10 +17,8 @@ fn read(path: impl AsRef<Path>) -> String {
 fn rust_files_under(path: impl AsRef<Path>) -> Vec<PathBuf> {
     let path = path.as_ref();
     let mut files = Vec::new();
-    for entry in
-        fs::read_dir(path).unwrap_or_else(|err| panic!("read dir {}: {err}", path.display()))
-    {
-        let entry = entry.unwrap_or_else(|err| panic!("read dir entry {}: {err}", path.display()));
+    for entry in fs::read_dir(path).unwrap_or_else(|err| panic!("{} {err}", path.display())) {
+        let entry = entry.unwrap_or_else(|err| panic!("{} {err}", path.display()));
         let entry_path = entry.path();
         if entry_path.is_dir() {
             files.extend(rust_files_under(&entry_path));
@@ -47,7 +45,6 @@ fn redwire_frame_contracts_live_only_in_reddb_wire() {
         "crates/reddb-client/src/redwire/mod.rs",
         "crates/reddb-client/src/connector/redwire.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
         for forbidden in [
@@ -60,10 +57,7 @@ fn redwire_frame_contracts_live_only_in_reddb_wire() {
             "pub fn decode_frame(",
             "fn decode_frame(",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "{file} must import RedWire frame contracts from reddb-wire, found {forbidden:?}"
-            );
+            assert!(!text.contains(forbidden));
         }
     }
 }
@@ -76,7 +70,6 @@ fn redwire_stream_payload_contracts_live_only_in_reddb_wire() {
     let server_non_test = non_test_source(&server_input);
     let server_output_non_test = non_test_source(&server_output);
     let wire_stream = read(root.join("crates/reddb-wire/src/redwire/stream.rs"));
-
     for (file, text) in [
         ("input_stream.rs", server_non_test),
         ("output_stream.rs", server_output_non_test),
@@ -102,13 +95,9 @@ fn redwire_stream_payload_contracts_live_only_in_reddb_wire() {
             "build_input_stream_end_payload",
             "build_input_stream_error_payload",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "{file} RedWire stream payload contract must live in reddb-wire, found {forbidden:?}"
-            );
+            assert!(!text.contains(forbidden));
         }
     }
-
     for required in [
         "pub struct OpenStreamRequest",
         "pub enum OpenStreamParseError",
@@ -121,12 +110,8 @@ fn redwire_stream_payload_contracts_live_only_in_reddb_wire() {
         "pub fn build_stream_error_payload",
         "pub fn build_stream_end_payload",
     ] {
-        assert!(
-            wire_stream.contains(required),
-            "reddb-wire should own output stream payload contract {required}"
-        );
+        assert!(wire_stream.contains(required));
     }
-
     for required in [
         "pub struct InputChunk",
         "pub enum ChunkParseError",
@@ -137,21 +122,14 @@ fn redwire_stream_payload_contracts_live_only_in_reddb_wire() {
         "pub fn build_input_stream_end_payload",
         "pub fn build_input_stream_error_payload",
     ] {
-        assert!(
-            wire_stream.contains(required),
-            "reddb-wire should own stream payload contract {required}"
-        );
+        assert!(wire_stream.contains(required));
     }
-
     for required in [
         "reddb_wire::redwire::stream::parse_input_chunk_json",
         "reddb_wire::redwire::stream::build_input_stream_error_frame",
         "reddb_wire::redwire::stream::build_input_stream_end_frame",
     ] {
-        assert!(
-            server_non_test.contains(required),
-            "server RedWire input-stream runtime should delegate through {required}"
-        );
+        assert!(server_non_test.contains(required));
     }
     for required in [
         "reddb_wire::redwire::stream::parse_open_stream",
@@ -161,10 +139,7 @@ fn redwire_stream_payload_contracts_live_only_in_reddb_wire() {
         "reddb_wire::redwire::stream::build_stream_chunk_frame_from_json_bytes",
         "reddb_wire::redwire::stream::build_stream_end_frame",
     ] {
-        assert!(
-            server_output_non_test.contains(required),
-            "server RedWire output-stream runtime should delegate through {required}"
-        );
+        assert!(server_output_non_test.contains(required));
     }
 }
 
@@ -174,7 +149,6 @@ fn redwire_queue_payload_contracts_live_only_in_reddb_wire() {
     let server_queue = read(root.join("crates/reddb-server/src/wire/redwire/queue_wait.rs"));
     let server_non_test = non_test_source(&server_queue);
     let wire_queue = read(root.join("crates/reddb-wire/src/redwire/queue.rs"));
-
     for forbidden in [
         "pub struct QueueWaitOpenRequest",
         "struct QueueWaitOpenRequest",
@@ -184,12 +158,8 @@ fn redwire_queue_payload_contracts_live_only_in_reddb_wire() {
         "build_queue_wait_timeout_payload",
         "build_queue_wait_error_payload",
     ] {
-        assert!(
-            !server_non_test.contains(forbidden),
-            "server RedWire queue-wait payload contract must live in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server_non_test.contains(forbidden));
     }
-
     for required in [
         "pub struct QueueWaitOpenRequest",
         "pub enum QueueWaitParseError",
@@ -203,22 +173,15 @@ fn redwire_queue_payload_contracts_live_only_in_reddb_wire() {
         "pub const WAIT_EXCEEDS_CAP_CODE",
         "pub const WAIT_FAILED_CODE",
     ] {
-        assert!(
-            wire_queue.contains(required),
-            "reddb-wire should own queue-wait payload contract {required}"
-        );
+        assert!(wire_queue.contains(required));
     }
-
     for required in [
         "reddb_wire::redwire::queue::parse_queue_wait_open",
         "reddb_wire::redwire::queue::build_queue_event_push_frame_from_json_bytes",
         "reddb_wire::redwire::queue::build_queue_wait_timeout_frame",
         "reddb_wire::redwire::queue::build_queue_wait_error_frame",
     ] {
-        assert!(
-            server_non_test.contains(required),
-            "server RedWire queue-wait runtime should delegate through {required}"
-        );
+        assert!(server_non_test.contains(required));
     }
 }
 
@@ -226,19 +189,14 @@ fn redwire_queue_payload_contracts_live_only_in_reddb_wire() {
 fn server_public_reexport_describes_reddb_wire_as_protocol_authority() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/lib.rs"));
-
     for forbidden in [
         "connection-string parser today",
         "RedWire frames in a follow-up",
         "future slice",
         "future slices",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "server reexport docs must describe reddb-wire as the current protocol authority, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
-
     for required in [
         "connection strings",
         "audit-safe sanitizers",
@@ -247,10 +205,7 @@ fn server_public_reexport_describes_reddb_wire_as_protocol_authority() {
         "topology",
         "replication wire messages",
     ] {
-        assert!(
-            text.contains(required),
-            "server reexport docs should mention reddb-wire ownership of {required}"
-        );
+        assert!(text.contains(required));
     }
 }
 
@@ -259,7 +214,6 @@ fn context_declares_reddb_wire_as_protocol_authority() {
     let root = repo_root();
     let persistence = read(root.join(".red/context/persistence.md"));
     let wire = read(root.join("crates/reddb-wire/src/lib.rs"));
-
     for required in [
         "File/protocol ownership boundary",
         "`reddb-wire` is the authority for communication contracts",
@@ -267,11 +221,8 @@ fn context_declares_reddb_wire_as_protocol_authority() {
         "must not introduce new persistent file formats or protocol payload formats directly",
     ] {
         assert!(
-            persistence.contains(required),
-            "persistence context must declare reddb-wire authority: {required}"
-        );
+            persistence.contains(required));
     }
-
     for required in [
         "connection-string parser",
         "audit-safe sanitizers",
@@ -280,10 +231,7 @@ fn context_declares_reddb_wire_as_protocol_authority() {
         "topology payloads",
         "replication wire",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire crate docs should advertise ownership of {required}"
-        );
+        assert!(wire.contains(required));
     }
 }
 
@@ -293,7 +241,6 @@ fn client_connection_string_vocabulary_lives_in_reddb_wire() {
     let connect = read(root.join("crates/reddb-client/src/connect.rs"));
     let red_client = read(root.join("crates/reddb-client/src/bin/red_client.rs"));
     let wire = read(root.join("crates/reddb-wire/src/conn_string.rs"));
-
     for forbidden in [
         "fn is_embedded_uri",
         "\"red://\" | \"red:\"",
@@ -301,32 +248,18 @@ fn client_connection_string_vocabulary_lives_in_reddb_wire() {
         "Url::parse",
         "split_once(\"://\")",
     ] {
-        assert!(
-            !red_client.contains(forbidden),
-            "red_client connection-string vocabulary belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!red_client.contains(forbidden));
     }
-
     for forbidden in ["Url::parse", "split_once(\"://\")"] {
-        assert!(
-            !connect.contains(forbidden),
-            "reddb-client connect parser should delegate to reddb-wire, found {forbidden:?}"
-        );
+        assert!(!connect.contains(forbidden));
     }
-
     for required in [
         "use reddb_wire::{parse as wire_parse",
         "is_embedded_connection_uri",
     ] {
-        assert!(
-            connect.contains(required) || red_client.contains(required),
-            "client connection handling should route through reddb-wire helper {required}"
-        );
+        assert!(connect.contains(required) || red_client.contains(required));
     }
-    assert!(
-        wire.contains("pub fn is_embedded_connection_uri"),
-        "reddb-wire should own embedded connection URI aliases"
-    );
+    assert!(wire.contains("pub fn is_embedded_connection_uri"));
 }
 
 #[test]
@@ -338,7 +271,6 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
     let wire_lib = read(root.join("crates/reddb-wire/src/lib.rs"));
     let wire_conn = read(root.join("crates/reddb-wire/src/conn_string.rs"));
     let wire_sanitizer = read(root.join("crates/reddb-wire/src/sanitizer.rs"));
-
     for path in rust_files_under(&server_root)
         .into_iter()
         .chain(rust_files_under(&client_root))
@@ -346,7 +278,6 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
     {
         let text = read(&path);
         let rel = path.strip_prefix(&root).unwrap_or(&path).display();
-
         for forbidden in [
             "pub enum ConnectionTarget",
             "enum ConnectionTarget",
@@ -367,13 +298,9 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
             "Url::parse",
             "url::Url",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "{rel} must not own connection-string or sanitizer contracts; found {forbidden:?}"
-            );
+            assert!(!text.contains(forbidden), "{rel} {forbidden:?}");
         }
     }
-
     for required in [
         "pub enum ConnectionTarget",
         "pub struct ConnStringLimits",
@@ -381,12 +308,8 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
         "pub fn parse_with_limits(",
         "pub fn is_embedded_connection_uri",
     ] {
-        assert!(
-            wire_conn.contains(required),
-            "reddb-wire conn_string module should own {required}"
-        );
+        assert!(wire_conn.contains(required));
     }
-
     for required in [
         "pub enum Boundary",
         "pub struct Tainted",
@@ -396,12 +319,8 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
         "pub enum TaintedTarget",
         "pub fn audit_safe_log_field",
     ] {
-        assert!(
-            wire_sanitizer.contains(required),
-            "reddb-wire sanitizer module should own {required}"
-        );
+        assert!(wire_sanitizer.contains(required));
     }
-
     for required in [
         "parse_with_limits",
         "ConnStringLimits",
@@ -414,10 +333,7 @@ fn connection_string_and_sanitizer_contracts_live_only_in_reddb_wire() {
         "Boundary",
         "audit_safe_log_field",
     ] {
-        assert!(
-            wire_lib.contains(required),
-            "reddb-wire lib should export connection-string/sanitizer contract {required}"
-        );
+        assert!(wire_lib.contains(required));
     }
 }
 
@@ -428,7 +344,6 @@ fn client_auth_wire_vocabulary_lives_in_reddb_wire() {
     let http = read(root.join("crates/reddb-client/src/http.rs"));
     let bin_http = read(root.join("crates/reddb-client/src/connector/http.rs"));
     let wire = read(root.join("crates/reddb-wire/src/auth.rs"));
-
     for (file, text) in [
         (
             "crates/reddb-client-connector/src/lib.rs",
@@ -445,23 +360,16 @@ fn client_auth_wire_vocabulary_lives_in_reddb_wire() {
             "\"authorization\"",
             "{{\\\"username\\\":\\\"{}\\\",\\\"password\\\":\\\"{}\\\"}}",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "{file} auth wire vocabulary belongs in reddb-wire, found {forbidden:?}"
-            );
+            assert!(!text.contains(forbidden));
         }
     }
-
     for required in [
         "pub const AUTHORIZATION_HEADER",
         "pub const BEARER_AUTH_SCHEME",
         "pub fn bearer_authorization_value",
         "pub fn login_payload_json",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own auth wire helper {required}"
-        );
+        assert!(wire.contains(required));
     }
 }
 
@@ -471,19 +379,14 @@ fn server_replication_basebackup_payload_fields_live_in_reddb_wire() {
     let replica = read(root.join("crates/reddb-server/src/replication/replica.rs"));
     let wire = read(root.join("crates/reddb-wire/src/replication/basebackup.rs"));
     let non_test = non_test_source(&replica);
-
     for forbidden in [
         "\"basebackup_manifest_hex\"",
         "\"basebackup_chunk_ordinal\"",
         "\"basebackup_chunk_hex\"",
         "\"basebackup_chunk_ordinal/basebackup_chunk_hex\"",
     ] {
-        assert!(
-            !non_test.contains(forbidden),
-            "server replica should import basebackup payload field contracts from reddb-wire, found {forbidden:?}"
-        );
+        assert!(!non_test.contains(forbidden));
     }
-
     for required in [
         "BASEBACKUP_MANIFEST_HEX_FIELD",
         "BASEBACKUP_CHUNK_ORDINAL_FIELD",
@@ -492,10 +395,7 @@ fn server_replication_basebackup_payload_fields_live_in_reddb_wire() {
         "required_basebackup_manifest",
         "basebackup_chunk_part",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own basebackup payload contract {required}"
-        );
+        assert!(wire.contains(required));
     }
 }
 
@@ -505,7 +405,6 @@ fn server_replication_wal_ack_payloads_live_in_reddb_wire() {
     let grpc = read(root.join("crates/reddb-server/src/grpc/service_impl.rs"));
     let non_test = non_test_source(&grpc);
     let wire = read(root.join("crates/reddb-wire/src/replication/wal_stream.rs"));
-
     for forbidden in [
         "reply.insert(\"replica_id\"",
         "reply.insert(\"applied_lsn\"",
@@ -515,33 +414,22 @@ fn server_replication_wal_ack_payloads_live_in_reddb_wire() {
         "\"apply_errors_total\".into()",
         "\"divergence_total\".into()",
     ] {
-        assert!(
-            !non_test.contains(forbidden),
-            "server ack_replica_lsn should not own WAL ack reply payload fields, found {forbidden:?}"
-        );
+        assert!(!non_test.contains(forbidden));
     }
-
     for required in [
         "WalStreamAck::decode_json",
         "WalStreamAckReply::from_ack",
         "reply.encode_json()",
     ] {
-        assert!(
-            non_test.contains(required),
-            "server ack_replica_lsn should route WAL ack payload through reddb-wire {required}"
-        );
+        assert!(non_test.contains(required));
     }
-
     for required in [
         "pub struct WalStreamAck",
         "pub struct WalStreamAckReply",
         "pub fn encode_json(&self) -> Vec<u8>",
         "pub fn decode_json(bytes: &[u8]) -> Result<Self>",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own WAL ack payload contract {required}"
-        );
+        assert!(wire.contains(required));
     }
 }
 
@@ -551,7 +439,6 @@ fn server_rejoin_rewind_confirmation_payload_lives_in_reddb_wire() {
     let handler = read(root.join("crates/reddb-server/src/server/handlers_replication.rs"));
     let non_test = non_test_source(&handler);
     let wire = read(root.join("crates/reddb-wire/src/replication/timeline.rs"));
-
     for forbidden in [
         "serde_json::from_slice::<crate::serde_json::Value>(&body)",
         "payload.get(\"target_timeline\")",
@@ -560,49 +447,30 @@ fn server_rejoin_rewind_confirmation_payload_lives_in_reddb_wire() {
         "object.insert(\"rewind_to_lsn\"",
         "object.insert(\"next_step\"",
     ] {
-        assert!(
-            !non_test.contains(forbidden),
-            "server rejoin rewind confirmation payload must live in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!non_test.contains(forbidden));
     }
-
     for required in [
         "RejoinRewindConfirmation::decode_json",
         "RejoinRewindConfirmationReply::confirmed",
     ] {
-        assert!(
-            non_test.contains(required),
-            "server rejoin rewind confirmation should route through reddb-wire {required}"
-        );
+        assert!(non_test.contains(required));
     }
-
     for required in [
         "pub struct RejoinRewindConfirmation",
         "pub struct RejoinRewindConfirmationReply",
         "pub fn decode_json(bytes: &[u8]) -> Result<Self>",
         "pub fn encode_json(&self) -> Vec<u8>",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own rejoin rewind confirmation payload contract {required}"
-        );
+        assert!(wire.contains(required));
     }
-
     for required in ["RejoinRewindConfirmation {", ".encode_json()"] {
-        assert!(
-            handler.contains(required),
-            "server rejoin rewind tests should use reddb-wire request encoder {required}"
-        );
+        assert!(handler.contains(required));
     }
-
     for forbidden in [
         r#"{"target_timeline":3,"rewind_to_lsn":42}"#,
         r#"{"target_timeline":3,"rewind_to_lsn":41}"#,
     ] {
-        assert!(
-            !handler.contains(forbidden),
-            "server rejoin rewind tests should use reddb-wire request encoders, found {forbidden:?}"
-        );
+        assert!(!handler.contains(forbidden));
     }
 }
 
@@ -612,7 +480,6 @@ fn server_failover_promotion_payload_lives_in_reddb_wire() {
     let handler = read(root.join("crates/reddb-server/src/server/handlers_failover.rs"));
     let non_test = non_test_source(&handler);
     let wire = read(root.join("crates/reddb-wire/src/replication/timeline.rs"));
-
     for forbidden in [
         "serde_json::from_slice::<crate::serde_json::Value>(&body)",
         ".get(\"holder_id\")",
@@ -625,52 +492,32 @@ fn server_failover_promotion_payload_lives_in_reddb_wire() {
         "object.insert(\"applied_lsn\"",
         "object.insert(\"next_step\"",
     ] {
-        assert!(
-            !non_test.contains(forbidden),
-            "server failover promotion payload must live in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!non_test.contains(forbidden));
     }
-
     for required in [
         "FailoverPromotionRequest::decode_json",
         "FailoverPromotionReply::promoted",
     ] {
-        assert!(
-            non_test.contains(required),
-            "server failover promotion should route through reddb-wire {required}"
-        );
+        assert!(non_test.contains(required));
     }
-
     for required in ["FailoverPromotionRequest {", ".encode_json()"] {
-        assert!(
-            handler.contains(required),
-            "server failover promotion tests should use reddb-wire request encoder {required}"
-        );
+        assert!(handler.contains(required));
     }
-
     for required in [
         "pub struct FailoverPromotionRequest",
         "pub struct FailoverPromotionReply",
         "pub fn decode_json(bytes: &[u8]) -> Result<Self>",
         "pub fn encode_json(&self) -> Vec<u8>",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own failover promotion payload contract {required}"
-        );
+        assert!(wire.contains(required));
     }
-
-    assert!(
-        !handler.contains(r#"{"holder_id":"replica-a","ttl_ms":30000}"#),
-        "server failover promotion tests should use reddb-wire request encoders"
-    );
+    assert!(!handler.contains(r#"{"holder_id":"replica-a","ttl_ms":30000}"#));
 }
 
 #[test]
 fn server_redwire_frame_header_length_routes_through_reddb_wire() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
-
     for forbidden in [
         "u32::from_le_bytes([buf[0]",
         "u32::from_le_bytes([header[0]",
@@ -680,15 +527,9 @@ fn server_redwire_frame_header_length_routes_through_reddb_wire() {
         "decode_frame_parts",
         "FRAME_HEADER_SIZE",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "server RedWire frame length validation should route through reddb-wire, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
-    assert!(
-        text.contains("read_frame_async"),
-        "server RedWire session should delegate frame reads to reddb_wire::redwire::read_frame_async"
-    );
+    assert!(text.contains("read_frame_async"));
 }
 
 #[test]
@@ -700,7 +541,6 @@ fn client_connector_redwire_is_compatibility_adapter_only() {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with("//!"))
         .collect::<Vec<_>>();
-
     for forbidden in [
         "tokio::net::TcpStream",
         "AsyncReadExt",
@@ -716,22 +556,15 @@ fn client_connector_redwire_is_compatibility_adapter_only() {
         "decode_frame",
         "encode_frame",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "connector::redwire should delegate to crate::redwire, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
-    assert!(
-        text.contains("pub use crate::redwire::{Auth, ConnectOptions, RedWireClient};"),
-        "connector::redwire should be reexports over the canonical client redwire module"
-    );
+    assert!(text.contains("pub use crate::redwire::{Auth, ConnectOptions, RedWireClient};"));
     assert_eq!(
         code_lines,
         vec![
             "pub use crate::error::{ClientError as RedWireError, Result};",
             "pub use crate::redwire::{Auth, ConnectOptions, RedWireClient};",
-        ],
-        "connector::redwire should stay a compatibility re-export only"
+        ]
     );
 }
 
@@ -746,66 +579,43 @@ fn legacy_engine_and_client_connector_point_to_canonical_replacements() {
     let server_manifest = read(root.join("crates/reddb-server/Cargo.toml"));
     let client_connector = read(root.join("crates/reddb-client/src/connector/mod.rs"));
     let server_stdio = read(root.join("crates/reddb-server/src/rpc_stdio.rs"));
-
     assert!(
         engine.contains("#[deprecated(")
             && engine.contains("SILENT NO-OP")
             && engine.contains("RedDBRuntime")
-            && engine.contains("RedDBServer"),
-        "RedDBEngine should say execute_query is a silent no-op and name both real entry points"
+            && engine.contains("RedDBServer")
     );
-
-    assert!(
-        connector.contains("reddb_grpc_proto") && connector.contains("RedDBClient"),
-        "the deprecated connector should delegate to reddb-grpc-proto"
-    );
+    assert!(connector.contains("reddb_grpc_proto") && connector.contains("RedDBClient"));
     for aliased in [
         "HealthStatus",
         "QueryResponse",
         "CreatedEntity",
         "OperationStatus",
     ] {
-        assert!(
-            connector.contains(&format!("pub type {aliased} = reddb_grpc_proto::")),
-            "connector {aliased} should be a deprecated alias of the generated reply"
-        );
+        assert!(connector.contains(&format!("pub type {aliased} = reddb_grpc_proto::")));
         assert!(
             !connector.contains(&format!("pub struct {aliased}"))
-                && !grpc_client.contains(&format!("pub struct {aliased}")),
-            "generated gRPC replies should replace mirror type {aliased}"
+                && !grpc_client.contains(&format!("pub struct {aliased}"))
         );
     }
-    assert!(
-        !grpc_client.contains("pub struct BulkCreateStatus"),
-        "the canonical client should not carry the connector's bulk mirror type"
-    );
-
-    assert!(
-        grpc_lib.contains("pub use client::RedDBClient"),
-        "reddb-grpc-proto should publish the canonical RedDBClient"
-    );
+    assert!(!grpc_client.contains("pub struct BulkCreateStatus"));
+    assert!(grpc_lib.contains("pub use client::RedDBClient"));
     assert!(
         grpc_client.contains("Result<HealthReply")
             && grpc_client.contains("Result<QueryReply")
             && grpc_client.contains("Result<EntityReply")
             && grpc_client.contains("Result<BulkEntityReply")
-            && grpc_client.contains("Result<OperationReply"),
-        "the canonical client should return generated reply types directly"
+            && grpc_client.contains("Result<OperationReply")
     );
-
     for (manifest_name, manifest) in [
         ("reddb-client", client_manifest),
         ("reddb-server", server_manifest),
     ] {
-        assert!(
-            !manifest.contains("reddb-client-connector ="),
-            "{manifest_name} should depend on the canonical gRPC crate"
-        );
+        assert!(!manifest.contains("reddb-client-connector ="));
     }
     assert!(
         client_connector.contains("pub use reddb_grpc_proto")
-            && server_stdio.contains("use reddb_grpc_proto::RedDBClient;"),
-        "workspace consumers should import the canonical client home"
+            && server_stdio.contains("use reddb_grpc_proto::RedDBClient;")
     );
 }
 
@@ -821,11 +631,9 @@ fn client_connector_public_items_carry_item_level_deprecation() {
         "pub async fn ",
         "pub use ",
     ];
-
     let root = repo_root();
     let connector = read(root.join("crates/reddb-client-connector/src/lib.rs"));
     let lines: Vec<&str> = connector.lines().collect();
-
     let mut last_item: isize = -1;
     let mut last_deprecated: isize = -1;
     let mut items = 0usize;
@@ -838,31 +646,18 @@ fn client_connector_public_items_carry_item_level_deprecation() {
         if !ITEM_PREFIXES.iter().any(|kind| trimmed.starts_with(kind)) {
             continue;
         }
-        assert!(
-            !trimmed.starts_with("pub use "),
-            "connector line {} re-exports with `pub use`, which carries no deprecation \
-             to dependents: {trimmed}",
-            index + 1
-        );
-        assert!(
-            last_deprecated > last_item,
-            "connector line {} is public without its own #[deprecated]: {trimmed}",
-            index + 1
-        );
+        assert!(!trimmed.starts_with("pub use "));
+        assert!(last_deprecated > last_item);
         last_item = index as isize;
         items += 1;
     }
-    assert!(
-        items >= 20,
-        "expected the connector's full pre-fold surface to be restored, found {items} public items"
-    );
+    assert!(items >= 20);
 }
 
 #[test]
 fn client_connector_keeps_its_pre_deprecation_surface() {
     let root = repo_root();
     let connector = read(root.join("crates/reddb-client-connector/src/lib.rs"));
-
     for required in [
         "pub async fn health(&mut self) -> Result<String",
         "pub async fn create_row(",
@@ -875,10 +670,7 @@ fn client_connector_keeps_its_pre_deprecation_surface() {
         "pub ids: Vec<u64>",
         "impl From<BulkEntityReply> for BulkCreateStatus",
     ] {
-        assert!(
-            connector.contains(required),
-            "the deprecated connector must keep working: missing {required:?}"
-        );
+        assert!(connector.contains(required));
     }
 }
 
@@ -892,11 +684,9 @@ fn client_redwire_client_type_has_single_definition() {
             definitions.push(path.strip_prefix(&root).unwrap_or(&path).to_path_buf());
         }
     }
-
     assert_eq!(
         definitions,
-        vec![PathBuf::from("crates/reddb-client/src/redwire/mod.rs")],
-        "reddb-client should expose exactly one RedWireClient implementation"
+        vec![PathBuf::from("crates/reddb-client/src/redwire/mod.rs")]
     );
 }
 
@@ -912,14 +702,9 @@ fn server_redwire_tests_build_fixtures_through_reddb_wire() {
             "encode_frame(",
             "FRAME_HEADER_SIZE",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "{} RedWire fixtures should use reddb-wire builders and frame I/O, found {forbidden:?}",
-                path.display()
-            );
+            assert!(!text.contains(forbidden));
         }
     }
-
     for (file, required) in [
         (
             "crates/reddb-server/tests/queue_read_wait_redwire_smoke.rs",
@@ -939,10 +724,7 @@ fn server_redwire_tests_build_fixtures_through_reddb_wire() {
         ),
     ] {
         let text = read(root.join(file));
-        assert!(
-            text.contains(required),
-            "{file} should route RedWire fixtures through reddb-wire {required}"
-        );
+        assert!(text.contains(required));
     }
 }
 
@@ -953,7 +735,6 @@ fn client_redwire_has_single_frame_io_adapter() {
     let handshake = read(root.join("crates/reddb-client/src/redwire/handshake.rs"));
     let io = read(root.join("crates/reddb-client/src/redwire/io.rs"));
     let wire_io = read(root.join("crates/reddb-wire/src/redwire/io.rs"));
-
     for forbidden in [
         "FRAME_HEADER_SIZE",
         "decode_frame",
@@ -962,12 +743,8 @@ fn client_redwire_has_single_frame_io_adapter() {
         "u32::from_le_bytes([header[0]",
         "async fn read_frame",
     ] {
-        assert!(
-            !handshake.contains(forbidden),
-            "client handshake should use the canonical redwire::io adapter, found {forbidden:?}"
-        );
+        assert!(!handshake.contains(forbidden));
     }
-
     for forbidden in [
         "FRAME_HEADER_SIZE",
         "decode_frame",
@@ -976,12 +753,8 @@ fn client_redwire_has_single_frame_io_adapter() {
         "frame_len_from_header",
         "u32::from_le_bytes([header[0]",
     ] {
-        assert!(
-            !client.contains(forbidden),
-            "client redwire module should use its single frame I/O adapter, found {forbidden:?}"
-        );
+        assert!(!client.contains(forbidden));
     }
-
     for forbidden in [
         "frame_len_from_header",
         "decode_frame_parts",
@@ -989,24 +762,16 @@ fn client_redwire_has_single_frame_io_adapter() {
         "read_exact",
         "write_all",
     ] {
-        assert!(
-            !io.contains(forbidden),
-            "client frame I/O adapter should delegate to reddb-wire, found {forbidden:?}"
-        );
+        assert!(!io.contains(forbidden));
     }
-
     for required in [
         "read_frame_async",
         "write_frame_async",
         "pub(super) async fn read_frame",
         "pub(super) async fn write_frame",
     ] {
-        assert!(
-            io.contains(required),
-            "client frame I/O adapter should route through reddb-wire {required}"
-        );
+        assert!(io.contains(required));
     }
-
     for required in [
         "pub async fn read_frame_async",
         "pub async fn write_frame_async",
@@ -1014,16 +779,9 @@ fn client_redwire_has_single_frame_io_adapter() {
         "decode_frame_parts",
         "encode_frame",
     ] {
-        assert!(
-            wire_io.contains(required),
-            "reddb-wire should own async frame I/O contract {required}"
-        );
+        assert!(wire_io.contains(required));
     }
-
-    assert!(
-        handshake.contains("build_client_hello_frame"),
-        "client handshake should let reddb-wire build the Hello frame and choose advertised minor versions"
-    );
+    assert!(handshake.contains("build_client_hello_frame"));
 }
 
 #[test]
@@ -1033,14 +791,9 @@ fn client_redwire_request_frames_live_in_reddb_wire() {
     let handshake = read(root.join("crates/reddb-client/src/redwire/handshake.rs"));
     let builder = read(root.join("crates/reddb-wire/src/redwire/builder.rs"));
     let wire_handshake = read(root.join("crates/reddb-wire/src/redwire/handshake.rs"));
-
     for file in [&client, &handshake] {
-        assert!(
-            !file.contains("Frame::new("),
-            "client RedWire request frame construction belongs in reddb-wire"
-        );
+        assert!(!file.contains("Frame::new("));
     }
-
     for required in [
         "build_query_frame",
         "build_query_with_params_frame",
@@ -1051,25 +804,12 @@ fn client_redwire_request_frames_live_in_reddb_wire() {
         "build_ping_frame",
         "build_bye_frame",
     ] {
-        assert!(
-            client.contains(required),
-            "client should route request frame construction through {required}"
-        );
-        assert!(
-            builder.contains(&format!("pub fn {required}")),
-            "reddb-wire should own client request frame builder {required}"
-        );
+        assert!(client.contains(required));
+        assert!(builder.contains(&format!("pub fn {required}")));
     }
-
     for required in ["build_client_hello_frame", "build_auth_response_frame"] {
-        assert!(
-            handshake.contains(required),
-            "client handshake should route frame construction through {required}"
-        );
-        assert!(
-            wire_handshake.contains(&format!("pub fn {required}")),
-            "reddb-wire should own handshake frame builder {required}"
-        );
+        assert!(handshake.contains(required));
+        assert!(wire_handshake.contains(&format!("pub fn {required}")));
     }
 }
 
@@ -1080,33 +820,21 @@ fn server_redwire_test_request_frames_use_reddb_wire_builders() {
         "crates/reddb-server/src/wire/redwire/session.rs",
         "crates/reddb-server/src/wire/redwire/session/session_bulk_stream_tests.rs",
     ];
-
     for file in files {
         let text = read(root.join(file));
-        assert!(
-            !text.contains("Frame::new("),
-            "{file} should build RedWire test frames through reddb-wire builders"
-        );
+        assert!(!text.contains("Frame::new("));
     }
-
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let bulk_stream = read(
         root.join("crates/reddb-server/src/wire/redwire/session/session_bulk_stream_tests.rs"),
     );
-
-    assert!(
-        session.contains("build_bulk_insert_frame"),
-        "session RedWire tests should use reddb-wire bulk insert builders"
-    );
+    assert!(session.contains("build_bulk_insert_frame"));
     for required in [
         "build_request_frame",
         "build_client_hello_frame",
         "build_auth_response_frame",
     ] {
-        assert!(
-            bulk_stream.contains(required),
-            "bulk stream RedWire tests should use reddb-wire {required}"
-        );
+        assert!(bulk_stream.contains(required));
     }
 }
 
@@ -1120,11 +848,7 @@ fn server_and_client_do_not_construct_redwire_frames_inline() {
         for file in rust_files_under(&source_root) {
             let text = read(&file);
             for forbidden in ["Frame::new(", "FrameBuilder::"] {
-                assert!(
-                    !text.contains(forbidden),
-                    "{} should delegate RedWire frame construction to reddb-wire helpers; found {forbidden:?}",
-                    file.display()
-                );
+                assert!(!text.contains(forbidden));
             }
         }
     }
@@ -1137,39 +861,20 @@ fn redwire_startup_preface_lives_in_reddb_wire() {
     let listener = read(root.join("crates/reddb-server/src/wire/redwire/listener.rs"));
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let wire = read(root.join("crates/reddb-wire/src/redwire/mod.rs"));
-
     for forbidden in [
         "pub const MAGIC",
         "pub const SUPPORTED_VERSION",
         "write_all(&[MAGIC, SUPPORTED_VERSION])",
         "write_all(&[reddb_wire::redwire::REDWIRE_MAGIC",
     ] {
-        assert!(
-            !client.contains(forbidden),
-            "client must get startup preface bytes from reddb-wire, found {forbidden:?}"
-        );
+        assert!(!client.contains(forbidden));
     }
-
     for forbidden in ["magic[0] != REDWIRE_MAGIC", "got 0x{:02x}"] {
-        assert!(
-            !listener.contains(forbidden),
-            "server listener must validate startup magic through reddb-wire, found {forbidden:?}"
-        );
+        assert!(!listener.contains(forbidden));
     }
-
-    assert!(
-        !session.contains("minor > MAX_KNOWN_MINOR_VERSION"),
-        "server session must validate startup minor version through reddb-wire"
-    );
-    assert!(
-        !session.contains("MAX_KNOWN_MINOR_VERSION"),
-        "server session must negotiate Hello minor versions through reddb-wire"
-    );
-    assert!(
-        session.contains("choose_hello_minor_version"),
-        "server session should call reddb_wire::redwire::choose_hello_minor_version"
-    );
-
+    assert!(!session.contains("minor > MAX_KNOWN_MINOR_VERSION"));
+    assert!(!session.contains("MAX_KNOWN_MINOR_VERSION"));
+    assert!(session.contains("choose_hello_minor_version"));
     for required in [
         "supported_client_preface",
         "validate_startup_magic",
@@ -1177,10 +882,7 @@ fn redwire_startup_preface_lives_in_reddb_wire() {
         "choose_hello_minor_version",
         "StartupError",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own startup preface contract {required}"
-        );
+        assert!(wire.contains(required));
     }
 }
 
@@ -1188,20 +890,15 @@ fn redwire_startup_preface_lives_in_reddb_wire() {
 fn client_redwire_bulk_binary_value_tags_come_from_reddb_wire() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-client/src/redwire/mod.rs"));
-
     for forbidden in [
         "TAG_I64", "TAG_F64", "TAG_TEXT", "TAG_BOOL", "TAG_NULL", "VAL_I64", "VAL_F64", "VAL_TEXT",
         "VAL_BOOL", "VAL_NULL",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "RedWire binary value tags belong in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
     assert!(
         text.contains("reddb_wire::legacy::WireValue")
-            && text.contains("encode_bulk_binary_payload"),
-        "client BinaryValue should encode through reddb_wire::redwire::encode_bulk_binary_payload"
+            && text.contains("encode_bulk_binary_payload")
     );
 }
 
@@ -1213,7 +910,6 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
     let wire = read(root.join("crates/reddb-wire/src/legacy.rs"));
     let listener_non_test = non_test_source(&listener);
     let query_direct_non_test = non_test_source(&query_direct);
-
     for forbidden in [
         "write_frame_header(&mut resp",
         "write_frame_header(&mut resp, MSG_RESULT",
@@ -1225,50 +921,23 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
         "let body = [0u8, 0, 0, 0, 0, 0]",
         "body.push(VAL_",
     ] {
-        assert!(
-            !listener_non_test.contains(forbidden),
-            "legacy result/error frame and result-set payload construction belongs in reddb-wire, found {forbidden:?}"
-        );
-        assert!(
-            !query_direct_non_test.contains(forbidden),
-            "query_direct legacy frame and result-set payload construction belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!listener_non_test.contains(forbidden));
+        assert!(!query_direct_non_test.contains(forbidden));
     }
-
     for required in ["build_legacy_result_frame", "build_legacy_error_frame"] {
-        assert!(
-            listener.contains(required),
-            "server legacy listener should delegate envelope construction through {required}"
-        );
+        assert!(listener.contains(required));
         if required == "build_legacy_result_frame" {
-            assert!(
-                query_direct.contains(required),
-                "query_direct should delegate legacy result envelopes through {required}"
-            );
+            assert!(query_direct.contains(required));
         }
-        assert!(
-            wire.contains(&format!("pub fn {required}")),
-            "reddb-wire should own legacy envelope builder {required}"
-        );
+        assert!(wire.contains(&format!("pub fn {required}")));
     }
     assert!(
         listener.contains("encode_result_payload_header")
-            && query_direct.contains("encode_result_payload_header"),
-        "server legacy listener should delegate result-set payload headers through reddb-wire"
+            && query_direct.contains("encode_result_payload_header")
     );
-    assert!(
-        wire.contains("pub fn encode_result_payload_header"),
-        "reddb-wire should own legacy result-set payload header construction"
-    );
-    assert!(
-        query_direct.contains("set_result_payload_row_count"),
-        "query_direct should patch result-set row counts through reddb-wire"
-    );
-    assert!(
-        wire.contains("pub fn set_result_payload_row_count"),
-        "reddb-wire should own legacy result-set row-count patching"
-    );
-
+    assert!(wire.contains("pub fn encode_result_payload_header"));
+    assert!(query_direct.contains("set_result_payload_row_count"));
+    assert!(wire.contains("pub fn set_result_payload_row_count"));
     for required in [
         "build_legacy_bulk_ok_frame",
         "build_legacy_bulk_stream_ack_frame",
@@ -1276,14 +945,8 @@ fn legacy_result_and_error_envelopes_live_in_reddb_wire() {
         "build_legacy_cursor_ok_frame",
         "build_legacy_cursor_batch_frame",
     ] {
-        assert!(
-            listener.contains(required),
-            "server legacy listener should delegate response envelopes through {required}"
-        );
-        assert!(
-            wire.contains(&format!("pub fn {required}")),
-            "reddb-wire should own legacy response envelope builder {required}"
-        );
+        assert!(listener.contains(required));
+        assert!(wire.contains(&format!("pub fn {required}")));
     }
 }
 
@@ -1296,7 +959,6 @@ fn redwire_json_operation_payloads_live_in_reddb_wire() {
         read(root.join("crates/reddb-server/src/wire/redwire/session.rs")),
         read(root.join("crates/reddb-server/src/presentation/query_result.rs")),
     );
-
     for forbidden in [
         "obj.insert(\n            \"collection\"",
         "obj.insert(\"payload\"",
@@ -1313,10 +975,7 @@ fn redwire_json_operation_payloads_live_in_reddb_wire() {
         "expected DeleteOk/Error",
         "expected Pong",
     ] {
-        assert!(
-            !client.contains(forbidden),
-            "client RedWire operation payload contracts belong in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!client.contains(forbidden));
     }
     for required in [
         "encode_insert_payload",
@@ -1331,12 +990,8 @@ fn redwire_json_operation_payloads_live_in_reddb_wire() {
         "expect_delete_ok_or_error",
         "expect_pong_reply",
     ] {
-        assert!(
-            client.contains(required),
-            "client RedWire operations should route through {required}"
-        );
+        assert!(client.contains(required));
     }
-
     for forbidden in [
         "obj.get(\"collection\")",
         "obj.get(\"payload\")",
@@ -1353,10 +1008,7 @@ fn redwire_json_operation_payloads_live_in_reddb_wire() {
         "JsonValue::Array(ids)",
         "serde_json::to_vec",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "server RedWire operation payload contracts belong in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
     for required in [
         "decode_insert_dispatch_payload",
@@ -1367,10 +1019,7 @@ fn redwire_json_operation_payloads_live_in_reddb_wire() {
         "encode_get_result_payload",
         "encode_delete_ok_payload",
     ] {
-        assert!(
-            server.contains(required),
-            "server RedWire operations should route through {required}"
-        );
+        assert!(server.contains(required));
     }
 }
 
@@ -1379,7 +1028,6 @@ fn redwire_binary_bulk_payload_lives_in_reddb_wire() {
     let root = repo_root();
     let client = read(root.join("crates/reddb-client/src/redwire/mod.rs"));
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "payload.extend_from_slice(&(collection.len() as u16).to_le_bytes())",
         "payload.extend_from_slice(collection.as_bytes())",
@@ -1387,16 +1035,9 @@ fn redwire_binary_bulk_payload_lives_in_reddb_wire() {
         "payload.extend_from_slice(&(rows.len() as u32).to_le_bytes())",
         "pub(crate) fn encode(&self, buf: &mut Vec<u8>)",
     ] {
-        assert!(
-            !client.contains(forbidden),
-            "client RedWire binary bulk payload contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!client.contains(forbidden));
     }
-    assert!(
-        client.contains("encode_bulk_binary_payload"),
-        "client binary bulk should route through reddb-wire"
-    );
-
+    assert!(client.contains("encode_bulk_binary_payload"));
     for forbidden in [
         "binary bulk: missing collection length",
         "binary bulk: missing column count",
@@ -1405,22 +1046,15 @@ fn redwire_binary_bulk_payload_lives_in_reddb_wire() {
         "prevalidated: missing column count",
         "prevalidated: missing row count",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "server RedWire binary bulk payload contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
-    assert!(
-        server.contains("decode_bulk_binary_payload"),
-        "server binary bulk should route through reddb-wire"
-    );
+    assert!(server.contains("decode_bulk_binary_payload"));
 }
 
 #[test]
 fn redwire_json_bulk_payload_lives_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "bulk insert: payload too short",
         "bulk insert: missing collection length",
@@ -1430,16 +1064,9 @@ fn redwire_json_bulk_payload_lives_in_reddb_wire() {
         "bulk insert: truncated JSON payload",
         "bulk insert: invalid JSON payload",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "server RedWire JSON bulk payload contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
-
-    assert!(
-        server.contains("decode_bulk_json_payload"),
-        "server JSON bulk should route through reddb-wire"
-    );
+    assert!(server.contains("decode_bulk_json_payload"));
 }
 
 #[test]
@@ -1447,35 +1074,23 @@ fn redwire_bulk_ok_count_payload_lives_in_reddb_wire() {
     let root = repo_root();
     let client = read(root.join("crates/reddb-client/src/redwire/mod.rs"));
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "BulkOk truncated: expected 8-byte count",
         "u64::from_le_bytes([\n                    resp.payload",
     ] {
-        assert!(
-            !client.contains(forbidden),
-            "client RedWire BulkOk count payload contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!client.contains(forbidden));
     }
-    assert!(
-        client.contains("decode_bulk_ok_count_payload"),
-        "client binary BulkOk count should route through reddb-wire"
-    );
-
+    assert!(client.contains("decode_bulk_ok_count_payload"));
     for forbidden in [
         "resp.extend_from_slice(&count.to_le_bytes())",
         "resp.extend_from_slice(&(count as u64).to_le_bytes())",
         "resp.extend_from_slice(&state.total_flushed.to_le_bytes())",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "server RedWire BulkOk count payload contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
     assert!(
         server.contains("encode_bulk_ok_count_payload")
-            && server.contains("decode_bulk_ok_count_payload"),
-        "server BulkOk count payloads should route through reddb-wire"
+            && server.contains("decode_bulk_ok_count_payload")
     );
 }
 
@@ -1483,7 +1098,6 @@ fn redwire_bulk_ok_count_payload_lives_in_reddb_wire() {
 fn redwire_prepared_payloads_live_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "truncated prepare stmt_id",
         "truncated prepare sql_len",
@@ -1495,22 +1109,15 @@ fn redwire_prepared_payloads_live_in_reddb_wire() {
         "p.extend_from_slice(&stmt_id.to_le_bytes())",
         "p.extend_from_slice(&(binds.len() as u16).to_le_bytes())",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "server RedWire prepared payload contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
-
     for required in [
         "decode_prepare_payload",
         "decode_execute_prepared_payload",
         "decode_deallocate_payload",
         "encode_prepared_ok_payload",
     ] {
-        assert!(
-            server.contains(required),
-            "server prepared handlers should route through {required}"
-        );
+        assert!(server.contains(required));
     }
 }
 
@@ -1518,7 +1125,6 @@ fn redwire_prepared_payloads_live_in_reddb_wire() {
 fn redwire_cursor_payloads_live_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "truncated declare cursor_id",
         "truncated declare sql_len",
@@ -1529,12 +1135,8 @@ fn redwire_cursor_payloads_live_in_reddb_wire() {
         "truncated close cursor_id",
         "p.extend_from_slice(&cursor_id.to_le_bytes())",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "server RedWire cursor payload contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
-
     for required in [
         "decode_declare_cursor_payload",
         "decode_fetch_payload",
@@ -1542,10 +1144,7 @@ fn redwire_cursor_payloads_live_in_reddb_wire() {
         "encode_cursor_ok_payload",
         "encode_cursor_batch_payload",
     ] {
-        assert!(
-            server.contains(required),
-            "server cursor handlers should route through {required}"
-        );
+        assert!(server.contains(required));
     }
 }
 
@@ -1553,27 +1152,19 @@ fn redwire_cursor_payloads_live_in_reddb_wire() {
 fn redwire_bulk_stream_payloads_live_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/listener.rs"));
-
     for forbidden in [
         "stream start: missing collection length",
         "stream start: missing column count",
         "stream start: missing column name length",
         "stream rows: missing row count",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "server RedWire bulk-stream payload contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
-
     for required in [
         "decode_bulk_stream_start_payload",
         "decode_bulk_stream_rows_payload",
     ] {
-        assert!(
-            server.contains(required),
-            "server bulk-stream payloads should route through {required}"
-        );
+        assert!(server.contains(required));
     }
 }
 
@@ -1583,7 +1174,6 @@ fn causal_bookmark_wire_token_lives_in_reddb_wire() {
     let server = read(root.join("crates/reddb-server/src/replication/bookmark.rs"));
     let client = read(root.join("crates/reddb-client/src/bookmark_routing.rs"));
     let wire = read(root.join("crates/reddb-wire/src/replication/bookmark.rs"));
-
     for forbidden in [
         "pub struct CausalBookmark",
         "pub enum BookmarkDecodeError",
@@ -1593,36 +1183,22 @@ fn causal_bookmark_wire_token_lives_in_reddb_wire() {
         "InvalidLength",
         "InvalidHex",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "causal bookmark wire token belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
     for forbidden in ["pub struct BookmarkTarget", "pub commit_lsn: u64"] {
-        assert!(
-            !client.contains(forbidden),
-            "client causal bookmark target should alias reddb-wire, found {forbidden:?}"
-        );
+        assert!(!client.contains(forbidden));
     }
-
     assert!(
-        server.contains("pub use reddb_wire::replication::{BookmarkDecodeError, CausalBookmark};"),
-        "server bookmark module should be a compatibility reexport"
+        server.contains("pub use reddb_wire::replication::{BookmarkDecodeError, CausalBookmark};")
     );
-    assert!(
-        client.contains("pub type BookmarkTarget = CausalBookmark;"),
-        "client BookmarkTarget should remain as a compatibility alias over reddb-wire"
-    );
+    assert!(client.contains("pub type BookmarkTarget = CausalBookmark;"));
     for required in [
         "pub struct CausalBookmark",
         "pub enum BookmarkDecodeError",
         "rbm1.",
         "from_str_radix",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own causal bookmark token contract {required}"
-        );
+        assert!(wire.contains(required));
     }
 }
 
@@ -1631,7 +1207,6 @@ fn replication_change_record_payload_lives_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/replication/cdc.rs"));
     let wire = read(root.join("crates/reddb-wire/src/replication/change_record.rs"));
-
     for forbidden in [
         "pub struct ChangeRecord",
         "pub enum ChangeOperation",
@@ -1642,19 +1217,13 @@ fn replication_change_record_payload_lives_in_reddb_wire() {
         "hex::decode",
         "crate::json::to_string",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "replication ChangeRecord payload contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
     for required in [
         "pub use reddb_wire::replication::{public_item_kind, ChangeOperation, ChangeRecord};",
         "pub fn change_record_from_entity(",
     ] {
-        assert!(
-            server.contains(required),
-            "server CDC should reexport protocol types and keep only storage-specific builders"
-        );
+        assert!(server.contains(required));
     }
     for required in [
         "pub struct ChangeRecord",
@@ -1664,10 +1233,7 @@ fn replication_change_record_payload_lives_in_reddb_wire() {
         "invalid replication operation",
         "pub fn public_item_kind",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own replication ChangeRecord payload contract {required}"
-        );
+        assert!(wire.contains(required));
     }
 }
 
@@ -1677,7 +1243,6 @@ fn replication_basebackup_payload_lives_in_reddb_wire() {
     let grpc = read(root.join("crates/reddb-server/src/grpc/service_impl.rs"));
     let replica = read(root.join("crates/reddb-server/src/replication/replica.rs"));
     let wire = read(root.join("crates/reddb-wire/src/replication/basebackup.rs"));
-
     for forbidden in [
         "\"basebackup_available\"",
         "\"basebackup_timeline\"",
@@ -1691,25 +1256,16 @@ fn replication_basebackup_payload_lives_in_reddb_wire() {
         "\"basebackup_chunk_hex\"",
         "hex::encode",
     ] {
-        assert!(
-            !grpc.contains(forbidden),
-            "replication basebackup wire payload belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!grpc.contains(forbidden));
     }
     for required in [
         "reddb_wire::replication::BaseBackupChunk::new",
         "reddb_wire::replication::BaseBackupManifestChunk",
         "chunk.encode_json()",
     ] {
-        assert!(
-            grpc.contains(required),
-            "gRPC replication snapshot should route through reddb-wire {required}"
-        );
+        assert!(grpc.contains(required));
     }
-    assert!(
-        replica.contains("reddb_wire::replication::BaseBackupChunk"),
-        "replica basebackup staging should consume the reddb-wire payload type"
-    );
+    assert!(replica.contains("reddb_wire::replication::BaseBackupChunk"));
     for required in [
         "pub struct BaseBackupChunk",
         "pub struct BaseBackupManifestChunk",
@@ -1718,10 +1274,7 @@ fn replication_basebackup_payload_lives_in_reddb_wire() {
         "pub fn encode_json",
         "pub fn decode_json",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own basebackup payload contract {required}"
-        );
+        assert!(wire.contains(required));
     }
 }
 
@@ -1730,7 +1283,6 @@ fn redwire_queue_wait_payload_and_frame_builders_live_in_reddb_wire() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/wire/redwire/queue_wait.rs"));
     let wire = read(root.join("crates/reddb-wire/src/redwire/queue.rs"));
-
     for forbidden in [
         "FrameBuilder::reply_to",
         "kind(MessageKind::QueueEventPush)",
@@ -1743,25 +1295,15 @@ fn redwire_queue_wait_payload_and_frame_builders_live_in_reddb_wire() {
         "build_event_push_payload_from_json_bytes",
         "build_queue_wait_timeout_payload(queue, wait_ms)",
     ] {
-        assert!(
-            !server.contains(forbidden),
-            "RedWire queue-wait payload/frame contract belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!server.contains(forbidden));
     }
-
     for required in [
         "build_queue_event_push_frame_from_json_bytes",
         "build_queue_wait_timeout_frame",
         "build_queue_wait_error_frame",
     ] {
-        assert!(
-            server.contains(required),
-            "server queue_wait adapter should delegate to reddb-wire {required}"
-        );
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own queue-wait frame builder {required}"
-        );
+        assert!(server.contains(required));
+        assert!(wire.contains(required));
     }
 }
 
@@ -1772,7 +1314,6 @@ fn redwire_stream_frame_builders_live_in_reddb_wire() {
     let input = read(root.join("crates/reddb-server/src/wire/redwire/input_stream.rs"));
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let wire = read(root.join("crates/reddb-wire/src/redwire/stream.rs"));
-
     for (file, text) in [
         ("output_stream.rs", output.as_str()),
         ("input_stream.rs", input.as_str()),
@@ -1791,13 +1332,9 @@ fn redwire_stream_frame_builders_live_in_reddb_wire() {
             "pub fn build_input_stream_error_payload",
             "serde_json::to_vec",
         ] {
-            assert!(
-                !text.contains(forbidden),
-                "{file} must delegate RedWire stream frame construction to reddb-wire, found {forbidden:?}"
-            );
+            assert!(!text.contains(forbidden));
         }
     }
-
     for required in [
         "build_open_ack_frame",
         "build_stream_chunk_frame_from_json_bytes",
@@ -1806,24 +1343,14 @@ fn redwire_stream_frame_builders_live_in_reddb_wire() {
         "build_input_stream_error_frame",
         "build_input_stream_end_frame",
     ] {
-        assert!(
-            wire.contains(required),
-            "reddb-wire should own stream frame builder {required}"
-        );
+        assert!(wire.contains(required));
     }
-
     assert!(output.contains("build_open_ack_frame"));
     assert!(output.contains("build_stream_chunk_frame_from_json_bytes"));
     assert!(input.contains("build_input_stream_error_frame"));
     assert!(input.contains("build_input_stream_end_frame"));
-    assert!(
-        !session.contains("kind(MessageKind::OpenAck)"),
-        "session OpenAck frame construction should delegate to reddb-wire"
-    );
-    assert!(
-        session.contains("os::build_open_ack_frame"),
-        "session input stream OpenAck should route through reddb-wire"
-    );
+    assert!(!session.contains("kind(MessageKind::OpenAck)"));
+    assert!(session.contains("os::build_open_ack_frame"));
 }
 
 #[test]
@@ -1832,7 +1359,6 @@ fn redwire_generic_reply_frame_builders_live_in_reddb_wire() {
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let session_non_test = non_test_source(&session);
     let wire = read(root.join("crates/reddb-wire/src/redwire/builder.rs"));
-
     for forbidden in [
         "fn build_error_frame_lossy",
         "fn build_dispatch_reply_frame",
@@ -1845,26 +1371,16 @@ fn redwire_generic_reply_frame_builders_live_in_reddb_wire() {
         "MessageKind::from_u8(kind_byte)",
         "fast-path handler returned a truncated frame",
     ] {
-        assert!(
-            !session_non_test.contains(forbidden),
-            "generic RedWire reply/error frame construction belongs in reddb-wire, found {forbidden:?}"
-        );
+        assert!(!session_non_test.contains(forbidden));
     }
-
     for required in [
         "build_reply_frame",
         "build_error_frame_lossy",
         "build_dispatch_reply_frame",
         "rewrap_length_prefixed_handler_response",
     ] {
-        assert!(
-            session.contains(required),
-            "server session should delegate generic frame construction through {required}"
-        );
-        assert!(
-            wire.contains(&format!("pub fn {required}")),
-            "reddb-wire should own generic frame builder {required}"
-        );
+        assert!(session.contains(required));
+        assert!(wire.contains(&format!("pub fn {required}")));
     }
 }
 
@@ -1876,7 +1392,6 @@ fn redwire_auth_payload_and_scram_messages_live_in_reddb_wire() {
     let session = read(root.join("crates/reddb-server/src/wire/redwire/session.rs"));
     let wire = read(root.join("crates/reddb-wire/src/redwire/handshake.rs"));
     let wire_scram = read(root.join("crates/reddb-wire/src/redwire/scram.rs"));
-
     for forbidden in [
         "fn parse_bearer_response",
         "obj.get(\"token\")",
@@ -1886,10 +1401,7 @@ fn redwire_auth_payload_and_scram_messages_live_in_reddb_wire() {
         "channel binding must be 'biws'",
         "const B64_ALPHA",
     ] {
-        assert!(
-            !auth.contains(forbidden),
-            "server auth must not own RedWire auth/SCRAM payload contract, found {forbidden:?}"
-        );
+        assert!(!auth.contains(forbidden));
     }
     for forbidden in [
         "FrameBuilder::reply_to",
@@ -1900,88 +1412,47 @@ fn redwire_auth_payload_and_scram_messages_live_in_reddb_wire() {
         "crate::serde_json::from_slice::<JsonValue>(&resp.payload)",
         "o.get(\"jwt\")",
     ] {
-        assert!(
-            !session.contains(forbidden),
-            "server session must not own RedWire handshake frame/payload contract, found {forbidden:?}"
-        );
+        assert!(!session.contains(forbidden));
     }
-
     for required in [
         "parse_auth_response_bearer_token",
         "build_scram_auth_ok_payload",
         "base64_std(&crate::auth::store::random_bytes(18))",
     ] {
-        assert!(
-            auth.contains(required),
-            "server auth should adapt runtime policy through reddb-wire {required}"
-        );
+        assert!(auth.contains(required));
     }
     for required in ["build_hello_ack_frame", "build_auth_ok_frame_from_payload"] {
-        assert!(
-            session.contains(required),
-            "server session handshake should delegate frame construction through {required}"
-        );
-        assert!(
-            wire.contains(&format!("pub fn {required}")),
-            "reddb-wire should own handshake frame builder {required}"
-        );
+        assert!(session.contains(required));
+        assert!(wire.contains(&format!("pub fn {required}")));
     }
-    assert!(
-        session.contains("expect_auth_response_payload"),
-        "server session AuthResponse kind checks should route through reddb-wire"
-    );
-    assert!(
-        wire.contains("pub fn expect_auth_response_payload"),
-        "reddb-wire should own AuthResponse kind expectation"
-    );
-    assert!(
-        session.contains("parse_auth_response_oauth_jwt"),
-        "server session OAuth AuthResponse parsing should route through reddb-wire"
-    );
-    assert!(
-        wire.contains("pub fn parse_auth_response_oauth_jwt"),
-        "reddb-wire should own OAuth AuthResponse payload parsing"
-    );
-
+    assert!(session.contains("expect_auth_response_payload"));
+    assert!(wire.contains("pub fn expect_auth_response_payload"));
+    assert!(session.contains("parse_auth_response_oauth_jwt"));
+    assert!(wire.contains("pub fn parse_auth_response_oauth_jwt"));
     for forbidden in [
         "parse_scram_client_first",
         "build_scram_server_first",
         "parse_scram_client_final",
         "crate::auth::scram::",
     ] {
-        assert!(
-            !session.contains(forbidden),
-            "server RedWire session must delegate SCRAM state and crypto, found {forbidden:?}"
-        );
+        assert!(!session.contains(forbidden));
     }
     for required in [
         "ScramServerHandshake",
         "ScramServerInput",
         "ScramServerOutput",
     ] {
-        assert!(
-            session.contains(required),
-            "server RedWire session should adapt the reddb-wire {required}"
-        );
+        assert!(session.contains(required));
         let declaration = if required == "ScramServerHandshake" {
             format!("pub struct {required}")
         } else {
             format!("pub enum {required}")
         };
-        assert!(
-            wire_scram.contains(&declaration),
-            "reddb-wire should own SCRAM handshake type {required}"
-        );
+        assert!(wire_scram.contains(&declaration));
     }
-    assert!(
-        server_scram.contains("pub use reddb_wire::redwire::scram"),
-        "server SCRAM module should only preserve compatibility through wire re-exports"
-    );
+    assert!(server_scram.contains("pub use reddb_wire::redwire::scram"));
     for forbidden in ["use sha2", "pbkdf2_sha256", "fn verify_client_proof"] {
-        assert!(
-            !server_scram.contains(forbidden),
-            "server SCRAM module must not retain cryptographic implementation {forbidden:?}"
-        );
+        assert!(!server_scram.contains(forbidden));
     }
 }
 
@@ -1993,49 +1464,21 @@ fn redwire_ws_edge_contracts_live_in_reddb_wire() {
     let ws_edge = read(root.join("crates/reddb-server/src/server/ws_edge.rs"));
     let detector = read(root.join("crates/reddb-server/src/service_router/detector.rs"));
     for required in ["REDWIRE_WS_SUBPROTOCOL", "REDWIRE_WS_PATH"] {
-        assert!(
-            wire_mod.contains(&format!("pub const {required}")),
-            "reddb-wire should own WS edge constant {required}"
-        );
+        assert!(wire_mod.contains(&format!("pub const {required}")));
     }
     for file in rust_files_under(root.join("crates/reddb-server/src")) {
         let text = read(&file);
-        assert!(
-            !non_test_source(&text).contains("\"reddb.redwire.v1\""),
-            "{} must import REDWIRE_WS_SUBPROTOCOL from reddb-wire, not inline the token",
-            file.display()
-        );
+        assert!(!non_test_source(&text).contains("\"reddb.redwire.v1\""));
     }
-    assert!(
-        ws_edge.contains("use reddb_wire::redwire::{REDWIRE_WS_PATH, REDWIRE_WS_SUBPROTOCOL}"),
-        "ws_edge should source the WS constants from reddb-wire"
-    );
+    assert!(ws_edge.contains("use reddb_wire::redwire::{REDWIRE_WS_PATH, REDWIRE_WS_SUBPROTOCOL}"));
     for required in ["pub fn evaluate_ws_upgrade", "pub enum WsUpgradeRefusal"] {
-        assert!(
-            wire_gate.contains(required),
-            "reddb-wire should own WS upgrade-gate contract {required}"
-        );
+        assert!(wire_gate.contains(required));
     }
-    assert!(
-        ws_edge.contains("reddb_wire::redwire::evaluate_ws_upgrade"),
-        "ws_edge gate must delegate to reddb_wire::redwire::evaluate_ws_upgrade"
-    );
-    assert!(
-        !non_test_source(&ws_edge).contains("allowlist.iter().any(|allowed| allowed == o)"),
-        "ws_edge must not re-implement the origin allowlist match inline"
-    );
+    assert!(ws_edge.contains("reddb_wire::redwire::evaluate_ws_upgrade"));
+    assert!(!non_test_source(&ws_edge).contains("allowlist.iter().any(|allowed| allowed == o)"));
     for required in ["pub fn redwire_magic_match", "pub enum RedWireMagicMatch"] {
-        assert!(
-            wire_mod.contains(required),
-            "reddb-wire should own RedWire magic detector {required}"
-        );
+        assert!(wire_mod.contains(required));
     }
-    assert!(
-        detector.contains("reddb_wire::redwire::redwire_magic_match"),
-        "service_router RedWireDetector must delegate to reddb_wire::redwire::redwire_magic_match"
-    );
-    assert!(
-        !non_test_source(&detector).contains("peek[0] == 0xFE"),
-        "service_router must not hard-code the 0xFE magic match inline"
-    );
+    assert!(detector.contains("reddb_wire::redwire::redwire_magic_match"));
+    assert!(!non_test_source(&detector).contains("peek[0] == 0xFE"));
 }

@@ -26,13 +26,13 @@ fn allow_policy(id: &str, action: &str, resource: &str) -> Policy {
 
 fn put_policy(auth: &AuthStore, policy: Policy) -> String {
     let id = policy.id.clone();
-    auth.put_policy(policy).expect("put policy");
+    auth.put_policy(policy).expect("");
     id
 }
 
 fn attach(auth: &AuthStore, user: &UserId, policy_id: &str) {
     auth.attach_policy(PrincipalRef::User(user.clone()), policy_id)
-        .expect("attach policy");
+        .expect("");
 }
 
 fn as_user<T>(name: &str, role: Role, f: impl FnOnce() -> T) -> T {
@@ -50,14 +50,14 @@ fn resolver_matches(rt: &RedDBRuntime, resolver_expr: &str) -> bool {
 
 #[test]
 fn inline_config_resolver_gates_on_config_read() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE TABLE t (id INT)");
     rt.exec("INSERT INTO t (id) VALUES (1)");
     rt.exec("SET CONFIG ai.openrouter.default.key = 'sk-secret'");
     rt.exec("SET CONFIG app.feature.key = 'sk-secret'");
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-    auth.create_user("reader", "p", Role::Read).expect("reader");
-    auth.create_user("tenant", "p", Role::Read).expect("tenant");
+    auth.create_user("reader", "p", Role::Read).expect("");
+    auth.create_user("tenant", "p", Role::Read).expect("");
     let table_read = put_policy(&auth, allow_policy("p-table-read", "select", "table:*"));
     let config_read = put_policy(
         &auth,
@@ -74,10 +74,7 @@ fn inline_config_resolver_gates_on_config_read() {
                 format!("CONFIG('{key}')"),
                 format!("KV('red.config', '{key}')"),
             ] {
-                assert!(
-                    !resolver_matches(&rt, &expr),
-                    "{expr} must be denied without config:read"
-                );
+                assert!(!resolver_matches(&rt, &expr));
             }
         }
     });
@@ -87,10 +84,7 @@ fn inline_config_resolver_gates_on_config_read() {
             "CONFIG('app.feature.key')",
             "KV('red.config', 'app.feature.key')",
         ] {
-            assert!(
-                resolver_matches(&rt, expr),
-                "{expr} must succeed with config:read"
-            );
+            assert!(resolver_matches(&rt, expr));
         }
         for expr in [
             "$config.ai.openrouter.default.key",
@@ -98,14 +92,11 @@ fn inline_config_resolver_gates_on_config_read() {
             "KV('red.config', 'ai.openrouter.default.key')",
             "KV('RED.CONFIG', 'ai.openrouter.default.key')",
         ] {
-            assert!(
-                !resolver_matches(&rt, expr),
-                "{expr} must stay NULL for a non-admin even with config:read"
-            );
+            assert!(!resolver_matches(&rt, expr));
         }
-        assert!(
-            !resolver_matches(&rt, "KV('red_config', 'ai.openrouter.default.key')"),
-            "the retired KV('red_config', …) spelling must never resolve"
-        );
+        assert!(!resolver_matches(
+            &rt,
+            "KV('red_config', 'ai.openrouter.default.key')"
+        ));
     });
 }

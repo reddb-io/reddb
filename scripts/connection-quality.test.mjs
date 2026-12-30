@@ -1,6 +1,5 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-
 import {
   parseArgs,
   normalizeWssUrl,
@@ -10,17 +9,14 @@ import {
 } from './connection-quality.mjs'
 import { connectRedwireWs } from '../drivers/js-client/src/redwire-ws.js'
 import { MessageKind, encodeFrame, decodeFrame } from '../drivers/js-client/src/redwire-core.js'
-
 const MAGIC = 0xfe
 const MINOR = 0x01
-
 function jsonBytes(obj) {
   return new TextEncoder().encode(JSON.stringify(obj))
 }
 function asArrayBuffer(u8) {
   return u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength)
 }
-
 class MockRedWireWebSocket {
   constructor() {
     this.readyState = 1 // OPEN
@@ -84,7 +80,6 @@ class MockRedWireWebSocket {
     }
   }
 }
-
 async function connectMockWss() {
   const ws = new MockRedWireWebSocket()
   return await connectRedwireWs({
@@ -94,14 +89,12 @@ async function connectMockWss() {
     },
   })
 }
-
 test('normalizeWssUrl: bare host:port → wss://…/redwire, full URL passes through', () => {
   assert.equal(normalizeWssUrl('127.0.0.1:55555'), 'wss://127.0.0.1:55555/redwire')
   assert.equal(normalizeWssUrl('db.example.com:443'), 'wss://db.example.com:443/redwire')
   assert.equal(normalizeWssUrl('wss://h:9/redwire'), 'wss://h:9/redwire')
   assert.equal(normalizeWssUrl('ws://h:9/x'), 'ws://h:9/x')
 })
-
 test('parseArgs: accepts --ws/--wss and --ws-insecure', () => {
   const a = parseArgs(['node', 's', '--http', 'h:1', '--ws', 'wss://h:2/redwire', '--ws-insecure'])
   assert.equal(a.ws, 'wss://h:2/redwire')
@@ -110,7 +103,6 @@ test('parseArgs: accepts --ws/--wss and --ws-insecure', () => {
   assert.equal(b.ws, 'h:2')
   assert.equal(b.wsInsecure, false)
 })
-
 test('summarize: percentiles, throughput and ordering are stable', () => {
   const row = summarize('x', [5, 1, 3, 2, 4], 1000, { note: 'n' })
   assert.equal(row.n, 5)
@@ -120,7 +112,6 @@ test('summarize: percentiles, throughput and ordering are stable', () => {
   assert.equal(row.throughput, 5) // 5 samples / 1000ms * 1000 = 5/s
   assert.equal(row.note, 'n')
 })
-
 test('measureRedwireSeq: drives a real WSS client and records one sample per request', async () => {
   const client = await connectMockWss()
   const { samples, wall } = await measureRedwireSeq(client, 'SELECT 1', 25)
@@ -131,7 +122,6 @@ test('measureRedwireSeq: drives a real WSS client and records one sample per req
   assert.ok(Number.isFinite(row.p50) && Number.isFinite(row.p99))
   await client.close()
 })
-
 test('measureRedwireConcurrency: multiplexes in-flight queries over one WSS socket', async () => {
   const client = await connectMockWss()
   const { ok, errors, lat } = await measureRedwireConcurrency(client, 'SELECT 1', 8, 3)

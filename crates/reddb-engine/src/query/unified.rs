@@ -37,7 +37,6 @@ impl UnifiedResult {
     pub fn empty() -> Self {
         Self::default()
     }
-
     pub fn with_columns(columns: Vec<String>) -> Self {
         Self {
             columns,
@@ -45,15 +44,12 @@ impl UnifiedResult {
             ..Default::default()
         }
     }
-
     pub fn push(&mut self, record: UnifiedRecord) {
         self.records.push(record);
     }
-
     pub fn len(&self) -> usize {
         self.records.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
@@ -101,96 +97,38 @@ pub struct ColumnarRow<'a> {
     pub values: &'a [Value],
 }
 
-pub fn sys_key_rid() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rid")))
+macro_rules! sys_keys {
+    ($(($fn_name:ident, $lit:literal)),* $(,)?) => {
+        $(pub fn $fn_name() -> Arc<str> {
+            static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
+            Arc::clone(KEY.get_or_init(|| Arc::from($lit)))
+        })*
+    };
 }
-
-pub fn sys_key_rcollection() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rcollection")))
-}
-
-pub fn sys_key_rkind() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rkind")))
-}
-
-pub fn sys_key_rtenant() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rtenant")))
-}
-
-pub fn sys_key_rcreated_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rcreated_at")))
-}
-
-pub fn sys_key_rupdated_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("rupdated_at")))
-}
-
-pub fn sys_key_collection() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("collection")))
-}
-
-pub fn sys_key_kind() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("kind")))
-}
-
-pub fn sys_key_tenant() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("tenant")))
-}
-
-pub fn sys_key_created_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("created_at")))
-}
-
-pub fn sys_key_updated_at() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("updated_at")))
-}
-
-pub fn sys_key_row_id() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("row_id")))
-}
-
-pub fn sys_key_red_collection() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_collection")))
-}
-
-pub fn sys_key_red_kind() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_kind")))
-}
-
-pub fn sys_key_red_sequence_id() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_sequence_id")))
-}
-
-pub fn sys_key_red_entity_type() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_entity_type")))
-}
-
-pub fn sys_key_red_capabilities() -> Arc<str> {
-    static KEY: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
-    Arc::clone(KEY.get_or_init(|| Arc::from("red_capabilities")))
-}
+sys_keys!(
+    (sys_key_rid, "rid"),
+    (sys_key_rcollection, "rcollection"),
+    (sys_key_rkind, "rkind"),
+    (sys_key_rtenant, "rtenant"),
+    (sys_key_rcreated_at, "rcreated_at"),
+    (sys_key_rupdated_at, "rupdated_at"),
+    (sys_key_collection, "collection"),
+    (sys_key_kind, "kind"),
+    (sys_key_tenant, "tenant"),
+    (sys_key_created_at, "created_at"),
+    (sys_key_updated_at, "updated_at"),
+    (sys_key_row_id, "row_id"),
+    (sys_key_red_collection, "red_collection"),
+    (sys_key_red_kind, "red_kind"),
+    (sys_key_red_sequence_id, "red_sequence_id"),
+    (sys_key_red_entity_type, "red_entity_type"),
+    (sys_key_red_capabilities, "red_capabilities")
+);
 
 impl UnifiedRecord {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with_capacity(capacity: usize) -> Self {
         let mut rec = Self::default();
         if capacity > 0 {
@@ -201,7 +139,6 @@ impl UnifiedRecord {
         }
         rec
     }
-
     pub fn with_schema(schema: Arc<Vec<Arc<str>>>, values: Vec<Value>) -> Self {
         Self {
             schema,
@@ -217,7 +154,6 @@ impl UnifiedRecord {
     pub fn from_columnar(schema: Arc<Vec<Arc<str>>>, values: Vec<Value>) -> Self {
         Self::with_schema(schema, values)
     }
-
     pub fn schemaless() -> Self {
         Self::default()
     }
@@ -233,7 +169,6 @@ impl UnifiedRecord {
     pub fn overflow(&self) -> Option<&HashMap<Arc<str>, Value>> {
         self.overflow.as_ref().map(|extra| &extra.fields)
     }
-
     pub fn set_document_numbers(&mut self, numbers: Vec<(String, Value)>) {
         if !numbers.is_empty() || self.overflow.is_some() {
             self.overflow
@@ -241,7 +176,6 @@ impl UnifiedRecord {
                 .document_numbers = numbers.into_boxed_slice();
         }
     }
-
     pub(in crate::query) fn document_numbers(&self) -> &[(String, Value)] {
         self.overflow
             .as_ref()
@@ -251,7 +185,6 @@ impl UnifiedRecord {
     fn schema_index(&self, column: &str) -> Option<usize> {
         self.schema.iter().rposition(|k| &**k == column)
     }
-
     pub fn set(&mut self, column: &str, value: Value) {
         if let Some(idx) = self.schema_index(column) {
             if idx < self.values.len() {
@@ -288,7 +221,6 @@ impl UnifiedRecord {
             self.set_arc(column, value);
         }
     }
-
     pub fn get(&self, column: &str) -> Option<&Value> {
         if let Some(idx) = self.schema_index(column) {
             if let Some(v) = self.values.get(idx) {
@@ -297,7 +229,6 @@ impl UnifiedRecord {
         }
         self.overflow().and_then(|m| m.get(column))
     }
-
     pub fn remove_column(&mut self, column: &str) {
         if let Some(index) = self.schema_index(column) {
             Arc::make_mut(&mut self.schema).remove(index);
@@ -309,28 +240,23 @@ impl UnifiedRecord {
             fields.fields.remove(column);
         }
     }
-
     pub fn drop_places(&mut self, places: &[usize], rest: &Arc<Vec<Arc<str>>>) {
         for &place in places {
             self.values.remove(place);
         }
         self.schema = Arc::clone(rest);
     }
-
     pub fn field_count(&self) -> usize {
         self.values.len() + self.overflow().map(|m| m.len()).unwrap_or(0)
     }
-
     pub fn contains_column(&self, column: &str) -> bool {
         self.get(column).is_some()
     }
-
     pub fn iter_fields(&self) -> Box<dyn Iterator<Item = (&Arc<str>, &Value)> + '_> {
         let schema_iter = self.schema.iter().zip(self.values.iter());
         let overflow_iter = self.overflow.iter().flat_map(|extra| extra.fields.iter());
         Box::new(schema_iter.chain(overflow_iter))
     }
-
     pub fn values_mut(&mut self) -> Box<dyn Iterator<Item = &mut Value> + '_> {
         let schema_iter = self.values.iter_mut();
         let overflow_iter = self
@@ -339,7 +265,6 @@ impl UnifiedRecord {
             .flat_map(|extra| extra.fields.values_mut());
         Box::new(schema_iter.chain(overflow_iter))
     }
-
     pub fn column_names(&self) -> Vec<Arc<str>> {
         let mut out: Vec<Arc<str>> = Vec::with_capacity(self.field_count());
         out.extend(self.schema.iter().cloned());
@@ -348,7 +273,6 @@ impl UnifiedRecord {
         }
         out
     }
-
     pub fn names_of_all(records: &[Self]) -> Vec<String> {
         const KNOWN_LISTS: usize = 8;
         let mut names: HashSet<&str> = HashSet::new();
@@ -397,23 +321,18 @@ impl UnifiedRecord {
             Some(&self.schema)
         }
     }
-
     pub fn overflow_mut(&mut self) -> &mut HashMap<Arc<str>, Value> {
         &mut self.overflow.get_or_insert_with(Default::default).fields
     }
-
     pub fn overflow_entry_or_insert(&mut self, column: Arc<str>, value: Value) {
         self.overflow_mut().entry(column).or_insert(value);
     }
-
     pub fn set_node(&mut self, alias: &str, node: MatchedNode) {
         self.nodes.insert(alias.to_string(), node);
     }
-
     pub fn get_node(&self, alias: &str) -> Option<&MatchedNode> {
         self.nodes.get(alias)
     }
-
     pub fn set_edge(&mut self, alias: &str, edge: MatchedEdge) {
         self.edges.insert(alias.to_string(), edge);
     }
@@ -482,22 +401,18 @@ impl VectorSearchResult {
             linked_row: None,
         }
     }
-
     pub fn with_vector(mut self, vector: Vec<f32>) -> Self {
         self.vector = Some(vector);
         self
     }
-
     pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
         self.metadata = Some(metadata);
         self
     }
-
     pub fn with_linked_node(mut self, node_id: impl Into<String>) -> Self {
         self.linked_node = Some(node_id.into());
         self
     }
-
     pub fn with_linked_row(mut self, table: impl Into<String>, row_id: u64) -> Self {
         self.linked_row = Some((table.into(), row_id));
         self
@@ -525,7 +440,6 @@ impl GraphPath {
             total_weight: 0.0,
         }
     }
-
     pub fn extend(&self, edge: MatchedEdge, node_id: &str) -> Self {
         let mut new_path = self.clone();
         new_path.total_weight += edge.weight;
@@ -533,11 +447,9 @@ impl GraphPath {
         new_path.nodes.push(node_id.to_string());
         new_path
     }
-
     pub fn len(&self) -> usize {
         self.edges.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.edges.is_empty()
     }
@@ -625,12 +537,10 @@ impl VectorQueryStats {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod record_layout_tests {
-
     use super::*;
     use proptest::collection::vec;
     use proptest::prelude::*;
     use reddb_types::Value;
-
     fn arb_value() -> impl Strategy<Value = Value> {
         prop_oneof![
             Just(Value::Null),
@@ -642,11 +552,9 @@ mod record_layout_tests {
             "[a-zA-Z0-9 ]{0,16}".prop_map(Value::text),
         ]
     }
-
     fn arb_column_name() -> impl Strategy<Value = String> {
         "[a-d]{1,3}".prop_map(|s| s.to_string())
     }
-
     fn arb_schema() -> impl Strategy<Value = Vec<String>> {
         vec(arb_column_name(), 0..6).prop_map(|mut v| {
             v.sort();
@@ -654,11 +562,9 @@ mod record_layout_tests {
             v
         })
     }
-
     fn arb_writes() -> impl Strategy<Value = Vec<(String, Value)>> {
         vec((arb_column_name(), arb_value()), 0..16)
     }
-
     fn record_with_schema(schema: &[String], writes: &[(String, Value)]) -> UnifiedRecord {
         let arc_schema: Arc<Vec<Arc<str>>> =
             Arc::new(schema.iter().map(|s| Arc::from(s.as_str())).collect());
@@ -669,7 +575,6 @@ mod record_layout_tests {
         }
         rec
     }
-
     fn hashmap_reference(
         schema: &[String],
         writes: &[(String, Value)],
@@ -681,7 +586,6 @@ mod record_layout_tests {
         }
         map
     }
-
     proptest! {
         #[test]
         fn get_set_round_trip(schema in arb_schema(), writes in arb_writes()) {
@@ -691,7 +595,6 @@ mod record_layout_tests {
                 prop_assert_eq!(rec.get(k), Some(expected), "key {}", k);
             }
         }
-
         #[test]
         fn overflow_promotion_only_for_missing_keys(
             schema in arb_schema(),
@@ -709,7 +612,7 @@ mod record_layout_tests {
             }
             for (k, _) in &writes {
                 if !schema.iter().any(|c| c == k) {
-                    let over = rec.overflow().expect("overflow allocated");
+                    let over = rec.overflow().expect("");
                     prop_assert!(
                         over.contains_key(k.as_str()),
                         "out-of-schema key {} missing from overflow",
@@ -718,7 +621,6 @@ mod record_layout_tests {
                 }
             }
         }
-
         #[test]
         fn iter_fields_matches_hashmap(
             schema in arb_schema(),
@@ -726,7 +628,6 @@ mod record_layout_tests {
         ) {
             let rec = record_with_schema(&schema, &writes);
             let reference = hashmap_reference(&schema, &writes);
-
             let mut got: Vec<(String, Value)> = rec
                 .iter_fields()
                 .map(|(k, v)| (k.as_ref().to_string(), v.clone()))
@@ -734,12 +635,10 @@ mod record_layout_tests {
             let mut want: Vec<(String, Value)> = reference
                 .into_iter()
                 .collect();
-
             got.sort_by(|a, b| a.0.cmp(&b.0));
             want.sort_by(|a, b| a.0.cmp(&b.0));
             prop_assert_eq!(got, want);
         }
-
         #[test]
         fn shared_schema_scan_parity(
             schema in arb_schema().prop_filter("non-empty schema", |s| !s.is_empty()),
@@ -787,7 +686,6 @@ mod record_layout_tests {
                 prop_assert!(s_row.columnar().is_some() || schema.is_empty());
             }
         }
-
         #[test]
         fn duplicate_schema_last_write_wins(
             col in arb_column_name(),
@@ -801,14 +699,12 @@ mod record_layout_tests {
             let rec = UnifiedRecord::with_schema(arc_schema, vec![v1.clone(), v2.clone()]);
             prop_assert_eq!(rec.get(&col), Some(&v2));
         }
-
         #[test]
         fn schemaless_path_uses_overflow_only(writes in arb_writes()) {
             let mut rec = UnifiedRecord::schemaless();
             for (k, v) in &writes {
                 rec.set_owned(k.clone(), v.clone());
             }
-
             prop_assert!(rec.columns().is_empty());
             prop_assert!(rec.schema_values().is_empty());
             let mut reference: std::collections::HashMap<String, Value> =

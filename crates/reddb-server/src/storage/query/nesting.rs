@@ -31,21 +31,14 @@ impl Extent {
         self.sources = self.sources.saturating_add(nested.sources);
         self.chained = self.chained.max(above.saturating_add(nested.chained));
     }
-
     fn within_limits(self) -> Result<Self, String> {
-        if self.levels > MAX_NESTED_LEVELS {
-            return Err(too_deep());
-        }
-        if self.sources > MAX_EXPANDED_SOURCES {
-            return Err(format!(
+        crate::bail_if!(self.levels > MAX_NESTED_LEVELS, too_deep());
+        crate::bail_if!(self.sources > MAX_EXPANDED_SOURCES, format!(
                 "the query reads more than {MAX_EXPANDED_SOURCES} tables and subqueries once its views and WITH parts are filled in"
             ));
-        }
-        if self.chained > MAX_CHAINED_JOINS {
-            return Err(format!(
+        crate::bail_if!(self.chained > MAX_CHAINED_JOINS, format!(
                 "the query chains more than {MAX_CHAINED_JOINS} joins once its views and WITH parts are filled in; UNION, INTERSECT and EXCEPT count as two"
             ));
-        }
         Ok(self)
     }
 }
@@ -125,7 +118,6 @@ impl<'v> ViewSizes<'v> {
             known: HashMap::new(),
         }
     }
-
     fn of(&mut self, name: &str) -> Result<Option<Extent>, String> {
         if let Some(first) = self.open.iter().position(|open| *open == name) {
             let mut cycle = self.open[first..].join(" -> ");
@@ -142,9 +134,7 @@ impl<'v> ViewSizes<'v> {
         if let Some(extent) = self.known.get(name.as_str()) {
             return Ok(Some(*extent));
         }
-        if self.open.len() >= MAX_NESTED_LEVELS {
-            return Err(too_deep());
-        }
+        crate::bail_if!(self.open.len() >= MAX_NESTED_LEVELS, too_deep());
         self.open.push(name);
         let read = self.read;
         let extent = measure(&view.query, &mut |name| self.of(name), read)?;
@@ -253,14 +243,12 @@ impl Walk<'_, '_> {
         self.extent.add_nested(nested, self.above);
         Ok(())
     }
-
     fn name(&mut self, name: &str) -> Result<(), String> {
         if let Some(body) = (self.named)(name)? {
             self.extent.add_nested(body, self.above);
         }
         Ok(())
     }
-
     fn expressions<'e>(
         &mut self,
         expressions: impl IntoIterator<Item = &'e Expr>,
@@ -275,22 +263,16 @@ impl Walk<'_, '_> {
         }
         result
     }
-
     fn vector(&mut self, source: &VectorSource) -> Result<(), String> {
         match source {
             VectorSource::Subquery(statement) => self.nested(statement),
             _ => Ok(()),
         }
     }
-
     fn table(&mut self, table: &TableQuery) -> Result<(), String> {
         self.extent.sources = self.extent.sources.saturating_add(1);
-        if table.as_of.is_some() && table.as_of.as_ref() != self.read {
-            return Err(
-                "NOT_YET_SUPPORTED: AS OF works only in a SELECT that reads one table directly, not in a subquery, a WITH part, a view, a UNION or an INSERT ... SELECT; run SELECT ... AS OF ... first, then use the values it returned"
-                    .to_string(),
-            );
-        }
+        crate::bail_if!(table.as_of.is_some() && table.as_of.as_ref() != self.read, "NOT_YET_SUPPORTED: AS OF works only in a SELECT that reads one table directly, not in a subquery, a WITH part, a view, a UNION or an INSERT ... SELECT; run SELECT ... AS OF ... first, then use the values it returned"
+                    .to_string());
         match &table.source {
             None | Some(TableSource::Name(_)) => self.name(&table.table)?,
             Some(TableSource::Subquery(statement)) => self.nested(statement)?,
@@ -333,28 +315,24 @@ impl Walk<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn views(definitions: &[(&str, &str)]) -> Views {
         definitions
             .iter()
             .map(|(name, body)| (name.to_string(), Arc::new(view(name, body))))
             .collect()
     }
-
     fn view(name: &str, body: &str) -> CreateViewQuery {
         match reddb_rql::parse(&format!("CREATE VIEW {name} AS {body}"))
             .unwrap_or_else(|error| panic!("{body}: {error}"))
             .query
         {
             QueryExpr::CreateView(view) => view,
-            other => panic!("not a view: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     fn check(sql: &str, views: &Views) -> Result<(), String> {
         check_views(&reddb_rql::parse(sql).expect(sql).query, views)
     }
-
     #[test]
     fn a_version_below_the_statement_is_refused() {
         let views = views(&[
@@ -366,10 +344,7 @@ mod tests {
             let error = check_versions(&query)
                 .and_then(|()| check_views(&query.query, &views))
                 .err();
-            assert!(
-                error.iter().all(|e| e.contains("AS OF works only")),
-                "{sql}: {error:?}"
-            );
+            assert!(error.iter().all(|e| e.contains("AS OF works only")));
             error.is_some()
         };
         for sql in [
@@ -388,7 +363,7 @@ mod tests {
             "SELECT id FROM old",
             "DELETE FROM t WHERE id IN (SELECT id FROM old)",
         ] {
-            assert!(refused(sql), "{sql}");
+            assert!(refused(sql));
         }
         for sql in [
             "SELECT id FROM t AS OF TAG 'v1'",
@@ -398,11 +373,10 @@ mod tests {
             "EXPLAIN SELECT id FROM t AS OF TAG 'v1'",
             "SELECT id FROM now",
         ] {
-            assert!(!refused(sql), "{sql}");
+            assert!(!refused(sql));
         }
         assert!(check_new_view(&view("w", "SELECT id FROM t AS OF TAG 'v1'"), &views).is_err());
     }
-
     fn chain(length: usize, body: &str) -> Views {
         (1..=length)
             .map(|n| {
@@ -417,7 +391,6 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn a_chain_of_views_stops_at_the_limit_whatever_the_views_contain() {
         for (body, levels) in [
@@ -436,10 +409,9 @@ mod tests {
             check(&format!("SELECT * FROM v{last}"), &views)
                 .unwrap_or_else(|error| panic!("{body}: {error}"));
             let error = check(&format!("SELECT * FROM v{}", last + 1), &views).expect_err(body);
-            assert!(error.contains("nests more than 32 levels"), "{error}");
+            assert!(error.contains("nests more than 32 levels"));
         }
     }
-
     #[test]
     fn subqueries_of_the_statement_count_together_with_views() {
         let views = chain(MAX_NESTED_LEVELS, "SELECT * FROM {p}");
@@ -447,16 +419,14 @@ mod tests {
         assert!(check(&format!("SELECT * FROM (SELECT * FROM v{below}) s"), &views).is_ok());
         assert!(check("SELECT * FROM (SELECT * FROM v32) s", &views).is_err());
     }
-
     #[test]
     fn a_new_view_is_refused_when_nothing_could_read_it() {
         let views = chain(MAX_NESTED_LEVELS, "SELECT * FROM {p}");
         let below = format!("SELECT * FROM v{}", MAX_NESTED_LEVELS - 1);
         assert!(check_new_view(&view("w", &below), &views).is_ok());
         let error = check_new_view(&view("w", "SELECT * FROM v32"), &views).expect_err("too deep");
-        assert!(error.contains("nests more than 32 levels"), "{error}");
+        assert!(error.contains("nests more than 32 levels"));
     }
-
     #[test]
     fn a_view_that_reads_itself_is_named_with_the_way_back() {
         for body in [
@@ -472,27 +442,24 @@ mod tests {
         ] {
             let one = views(&[("a", &body.replace("{p}", "a"))]);
             let error = check("SELECT * FROM a", &one).expect_err(body);
-            assert_eq!(error, "view `a` reads itself (a -> a)", "{body}");
-
+            assert_eq!(error, "view `a` reads itself (a -> a)");
             let two = views(&[
                 ("a", &body.replace("{p}", "b")),
                 ("b", &body.replace("{p}", "a")),
             ]);
             let error = check("SELECT * FROM a", &two).expect_err(body);
-            assert_eq!(error, "view `a` reads itself (a -> b -> a)", "{body}");
+            assert_eq!(error, "view `a` reads itself (a -> b -> a)");
         }
     }
-
     #[test]
     fn a_new_view_may_not_close_a_cycle() {
         let existing = views(&[("a", "SELECT * FROM t"), ("b", "SELECT * FROM a")]);
         for body in ["SELECT * FROM a", "SELECT * FROM b"] {
             let error = check_new_view(&view("a", body), &existing).expect_err(body);
-            assert!(error.contains("view `a` reads itself"), "{error}");
+            assert!(error.contains("view `a` reads itself"));
         }
         assert!(check_new_view(&view("a", "SELECT * FROM u"), &existing).is_ok());
     }
-
     #[test]
     fn a_materialized_view_ends_the_nesting() {
         let mut existing = views(&[("a", "SELECT * FROM b"), ("b", "SELECT * FROM a")]);
@@ -504,7 +471,6 @@ mod tests {
         existing.insert("b".into(), Arc::new(stored));
         assert!(check("SELECT * FROM a", &existing).is_ok());
     }
-
     #[test]
     fn every_statement_that_reads_a_view_is_checked() {
         let cycle = views(&[("a", "SELECT * FROM a")]);
@@ -521,20 +487,18 @@ mod tests {
             "DELETE FROM t USING a WHERE t.id = a.id",
             "EXPLAIN SELECT * FROM a",
         ] {
-            assert!(check(sql, &cycle).is_err(), "{sql}");
+            assert!(check(sql, &cycle).is_err());
         }
         assert!(check("INSERT INTO a (id) VALUES (1)", &cycle).is_ok());
     }
-
     #[test]
     fn views_that_double_are_refused_without_being_filled_in() {
         let body = "SELECT * FROM {p} l JOIN {p} r ON l.id = r.id";
         let views = chain(MAX_NESTED_LEVELS, body);
         assert!(check("SELECT * FROM v11", &views).is_ok());
         let error = check("SELECT * FROM v32", &views).expect_err("4 billion tables");
-        assert!(error.contains("more than 4096 tables"), "{error}");
+        assert!(error.contains("more than 4096 tables"));
     }
-
     #[test]
     fn joins_of_views_that_read_each_other_count_together() {
         let per_view = 16;
@@ -551,10 +515,9 @@ mod tests {
             check(&format!("SELECT * FROM v{last}"), &views)
                 .unwrap_or_else(|error| panic!("{body}: {error}"));
             let error = check(&format!("SELECT * FROM v{}", last + 1), &views).expect_err(&body);
-            assert!(error.contains("chains more than 256 joins"), "{error}");
+            assert!(error.contains("chains more than 256 joins"));
         }
     }
-
     #[test]
     fn joins_next_to_each_other_do_not_add_up() {
         let joins = (0..16)
@@ -569,7 +532,6 @@ mod tests {
             check(sql, &views).unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
     }
-
     fn with_chain(parts: usize, body: &str) -> QueryWithCte {
         let mut sql = "WITH c0 AS (SELECT * FROM t)".to_string();
         for n in 1..parts {
@@ -579,19 +541,16 @@ mod tests {
         sql.push_str(&format!(" SELECT * FROM c{}", parts - 1));
         reddb_rql::parse(&sql).expect(&sql)
     }
-
     #[test]
     fn with_parts_have_the_same_limits() {
         let body = "SELECT * FROM {p}";
         assert!(check_with_parts(&with_chain(MAX_NESTED_LEVELS, body)).is_ok());
         let error = check_with_parts(&with_chain(MAX_NESTED_LEVELS + 1, body)).expect_err("deep");
-        assert!(error.contains("nests more than 32 levels"), "{error}");
-
+        assert!(error.contains("nests more than 32 levels"));
         let doubling = "SELECT l.id FROM {p} l JOIN {p} r ON l.id = r.id";
         let error = check_with_parts(&with_chain(30, doubling)).expect_err("wide");
-        assert!(error.contains("more than 4096 tables"), "{error}");
+        assert!(error.contains("more than 4096 tables"));
     }
-
     #[test]
     fn a_with_part_named_like_its_table_is_not_a_cycle() {
         for sql in [

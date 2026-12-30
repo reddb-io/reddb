@@ -54,11 +54,7 @@ fn live_rows(store: &Arc<UnifiedStore>, collection: &str) -> BTreeMap<u64, Vec<(
             .collect();
         fields.sort();
         let logical = entity.logical_id().raw();
-        assert!(
-            rows.insert(logical, fields).is_none(),
-            "two live versions share logical_id {logical} in '{collection}' — \
-             duplicate live row (issue #813 inflation)"
-        );
+        assert!(rows.insert(logical, fields).is_none());
     }
     rows
 }
@@ -71,7 +67,7 @@ fn drive_primary(
     let primary_rt = {
         let opts = RedDBOptions::persistent(&primary_path.to_string_lossy().to_string())
             .with_replication(ReplicationConfig::primary());
-        RedDBRuntime::with_options(opts).expect("open primary")
+        RedDBRuntime::with_options(opts).expect("")
     };
     {
         let query = &primary_rt;
@@ -79,23 +75,20 @@ fn drive_primary(
             exec(&query, sql);
         }
     }
-    primary_rt.db().flush().expect("flush primary");
-
+    primary_rt.db().flush().expect("");
     let primary_live = live_rows(&primary_rt.db().store(), collection);
     primary_rt
         .primary_replication()
-        .expect("primary")
+        .expect("")
         .sync_durable_projections()
-        .expect("the records reach the file");
-    let spool = LogicalWalSpool::open(primary_path).expect("open spool");
-    let raw = spool.read_since(0, usize::MAX).expect("read spool");
+        .expect("");
+    let spool = LogicalWalSpool::open(primary_path).expect("");
+    let raw = spool.read_since(0, usize::MAX).expect("");
     drop(primary_rt);
-
     let records = raw
         .into_iter()
         .map(|(lsn, bytes)| {
-            ChangeRecord::decode(&bytes)
-                .unwrap_or_else(|err| panic!("decode spool record lsn={lsn}: {err}"))
+            ChangeRecord::decode(&bytes).unwrap_or_else(|err| panic!("{lsn} {err}"))
         })
         .collect();
     (records, primary_live)
@@ -106,7 +99,7 @@ fn replay_from_zero(replica: &RedDB, records: &[ChangeRecord]) {
     for record in records {
         applier
             .apply(replica, record, ApplyMode::Replica)
-            .unwrap_or_else(|err| panic!("apply lsn={} failed: {err}", record.lsn));
+            .unwrap_or_else(|err| panic!("{} {err}", record.lsn));
     }
 }
 
@@ -114,7 +107,6 @@ fn replay_from_zero(replica: &RedDB, records: &[ChangeRecord]) {
 fn repull_from_lsn_zero_does_not_inflate_table_rows() {
     let primary_path = temp_path("primary-rows");
     let replica_path = temp_path("replica-rows");
-
     let (records, _) = drive_primary(
         &primary_path,
         "accounts",
@@ -127,20 +119,14 @@ fn repull_from_lsn_zero_does_not_inflate_table_rows() {
             "INSERT INTO accounts (id, name) VALUES (5, 'e')",
         ],
     );
-    assert!(!records.is_empty(), "primary must spool the inserts");
-
-    let replica = RedDB::open(&replica_path).expect("open replica");
+    assert!(!records.is_empty());
+    let replica = RedDB::open(&replica_path).expect("");
     replay_from_zero(&replica, &records);
     let after_first = entity_count(&replica, "accounts");
-    assert_eq!(after_first, 5, "first replay must land exactly 5 rows");
-
+    assert_eq!(after_first, 5);
     replay_from_zero(&replica, &records);
     let after_second = entity_count(&replica, "accounts");
-    assert_eq!(
-        after_second, after_first,
-        "re-pull from LSN 0 must converge: expected {after_first} rows, got {after_second}"
-    );
-
+    assert_eq!(after_second, after_first);
     drop(replica);
 }
 
@@ -148,7 +134,6 @@ fn repull_from_lsn_zero_does_not_inflate_table_rows() {
 fn repeated_repull_from_zero_stays_flat() {
     let primary_path = temp_path("primary-flap");
     let replica_path = temp_path("replica-flap");
-
     let (records, primary_live) = drive_primary(
         &primary_path,
         "widgets",
@@ -159,18 +144,11 @@ fn repeated_repull_from_zero_stays_flat() {
             "INSERT INTO widgets (id, label) VALUES (30, 'z')",
         ],
     );
-
-    let replica = RedDB::open(&replica_path).expect("open replica");
-
+    let replica = RedDB::open(&replica_path).expect("");
     for _ in 0..5 {
         replay_from_zero(&replica, &records);
-        assert_eq!(
-            live_rows(&replica.store(), "widgets"),
-            primary_live,
-            "every re-pull must converge to the primary's live row set"
-        );
+        assert_eq!(live_rows(&replica.store(), "widgets"), primary_live);
     }
-
     drop(replica);
 }
 
@@ -178,7 +156,6 @@ fn repeated_repull_from_zero_stays_flat() {
 fn repull_with_updates_converges_to_primary_live_set() {
     let primary_path = temp_path("primary-upd");
     let replica_path = temp_path("replica-upd");
-
     let (records, primary_live) = drive_primary(
         &primary_path,
         "inventory",
@@ -191,23 +168,12 @@ fn repull_with_updates_converges_to_primary_live_set() {
             "UPDATE inventory SET qty = 555 WHERE id = 2",
         ],
     );
-    assert_eq!(primary_live.len(), 2, "primary must show two live rows");
-
-    let replica = RedDB::open(&replica_path).expect("open replica");
+    assert_eq!(primary_live.len(), 2);
+    let replica = RedDB::open(&replica_path).expect("");
     replay_from_zero(&replica, &records);
-    assert_eq!(
-        live_rows(&replica.store(), "inventory"),
-        primary_live,
-        "after first replay the replica's live rows must equal the primary's \
-         (a stale live version would mean the pre-update row was never superseded)"
-    );
+    assert_eq!(live_rows(&replica.store(), "inventory"), primary_live);
     replay_from_zero(&replica, &records);
-    assert_eq!(
-        live_rows(&replica.store(), "inventory"),
-        primary_live,
-        "re-pull from LSN 0 must remain convergent — no duplicate live rows"
-    );
-
+    assert_eq!(live_rows(&replica.store(), "inventory"), primary_live);
     drop(replica);
 }
 
@@ -215,7 +181,6 @@ fn repull_with_updates_converges_to_primary_live_set() {
 fn claim_update_replay_applies_primary_winner_not_replica_candidate() {
     let primary_path = temp_path("primary-claim");
     let replica_path = temp_path("replica-claim");
-
     let (records, primary_live) = drive_primary(
         &primary_path,
         "claim_jobs",
@@ -228,15 +193,8 @@ fn claim_update_replay_applies_primary_winner_not_replica_candidate() {
              CLAIM LIMIT 1 ORDER BY rank ASC",
         ],
     );
-
-    let replica = RedDB::open(&replica_path).expect("open replica");
+    let replica = RedDB::open(&replica_path).expect("");
     replay_from_zero(&replica, &records);
-
-    assert_eq!(
-        live_rows(&replica.store(), "claim_jobs"),
-        primary_live,
-        "replica replay must materialize the primary's claimed row instead of re-running candidate selection locally"
-    );
-
+    assert_eq!(live_rows(&replica.store(), "claim_jobs"), primary_live);
     drop(replica);
 }

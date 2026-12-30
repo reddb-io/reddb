@@ -26,24 +26,12 @@ impl RedDBServer {
             .remote_backend
             .as_ref()
             .map(|b| b.name().to_string());
-
-        let mut object = Map::new();
-        object.insert(
-            "version".to_string(),
-            JsonValue::String(env!("CARGO_PKG_VERSION").to_string()),
-        );
-        object.insert(
-            "phase".to_string(),
-            JsonValue::String(phase.as_str().to_string()),
-        );
-        object.insert(
-            "uptime_secs".to_string(),
-            JsonValue::Number((uptime_secs * 1000.0).round() / 1000.0),
-        );
-        object.insert(
-            "started_at_unix_ms".to_string(),
-            JsonValue::Number(lifecycle.started_at_ms() as f64),
-        );
+        let mut object = crate::json_map!({
+            "version": env!("CARGO_PKG_VERSION").to_string(),
+            "phase": phase.as_str().to_string(),
+            "uptime_secs": (uptime_secs * 1000.0).round() / 1000.0,
+            "started_at_unix_ms": lifecycle.started_at_ms() as f64,
+        });
         if let Some(ready_at) = lifecycle.ready_at_ms() {
             object.insert(
                 "ready_at_unix_ms".to_string(),
@@ -113,20 +101,14 @@ impl RedDBServer {
         );
         object.insert("backup".to_string(), JsonValue::Object(backup_obj));
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
-        let mut wal_obj = Map::new();
-        wal_obj.insert(
-            "current_lsn".to_string(),
-            JsonValue::Number(current_lsn as f64),
+        object.insert(
+            "wal".to_string(),
+            crate::json!({
+                "current_lsn": current_lsn as f64,
+                "last_archived_lsn": last_archived_lsn as f64,
+                "archive_lag_records": current_lsn.saturating_sub(last_archived_lsn) as f64,
+            }),
         );
-        wal_obj.insert(
-            "last_archived_lsn".to_string(),
-            JsonValue::Number(last_archived_lsn as f64),
-        );
-        wal_obj.insert(
-            "archive_lag_records".to_string(),
-            JsonValue::Number(current_lsn.saturating_sub(last_archived_lsn) as f64),
-        );
-        object.insert("wal".to_string(), JsonValue::Object(wal_obj));
         let mut replica_obj = Map::new();
         if let Some(health) = self.runtime.replica_apply_health() {
             replica_obj.insert("apply_health".to_string(), JsonValue::String(health));
@@ -145,28 +127,14 @@ impl RedDBServer {
             let arr: Vec<JsonValue> = snaps
                 .iter()
                 .map(|r| {
-                    let mut o = Map::new();
-                    o.insert("id".to_string(), JsonValue::String(r.id.clone()));
-                    o.insert(
-                        "last_acked_lsn".to_string(),
-                        JsonValue::Number(r.last_acked_lsn as f64),
-                    );
-                    o.insert(
-                        "last_sent_lsn".to_string(),
-                        JsonValue::Number(r.last_sent_lsn as f64),
-                    );
-                    o.insert(
-                        "last_durable_lsn".to_string(),
-                        JsonValue::Number(r.last_durable_lsn as f64),
-                    );
-                    o.insert(
-                        "last_seen_at_unix_ms".to_string(),
-                        JsonValue::Number(r.last_seen_at_unix_ms as f64),
-                    );
-                    o.insert(
-                        "lag_records".to_string(),
-                        JsonValue::Number(current_lsn.saturating_sub(r.last_acked_lsn) as f64),
-                    );
+                    let mut o = crate::json_map!({
+                        "id": r.id.clone(),
+                        "last_acked_lsn": r.last_acked_lsn as f64,
+                        "last_sent_lsn": r.last_sent_lsn as f64,
+                        "last_durable_lsn": r.last_durable_lsn as f64,
+                        "last_seen_at_unix_ms": r.last_seen_at_unix_ms as f64,
+                        "lag_records": current_lsn.saturating_sub(r.last_acked_lsn) as f64,
+                    });
                     if let Some(region) = &r.region {
                         o.insert("region".to_string(), JsonValue::String(region.clone()));
                     }
@@ -183,12 +151,7 @@ impl RedDBServer {
         if !durable.is_empty() {
             let arr: Vec<JsonValue> = durable
                 .into_iter()
-                .map(|(id, lsn)| {
-                    let mut o = Map::new();
-                    o.insert("replica_id".to_string(), JsonValue::String(id));
-                    o.insert("durable_lsn".to_string(), JsonValue::Number(lsn as f64));
-                    JsonValue::Object(o)
-                })
+                .map(|(id, lsn)| crate::json!({ "replica_id": id, "durable_lsn": lsn as f64 }))
                 .collect();
             replica_obj.insert("durable_view".to_string(), JsonValue::Array(arr));
         }
@@ -229,26 +192,18 @@ impl RedDBServer {
             );
         }
         object.insert("limits".to_string(), JsonValue::Object(limits_obj));
-
         if let Some(report) = lifecycle.shutdown_report() {
-            let mut shutdown_obj = Map::new();
-            shutdown_obj.insert(
-                "duration_ms".to_string(),
-                JsonValue::Number(report.duration_ms as f64),
+            object.insert(
+                "shutdown".to_string(),
+                crate::json!({
+                    "duration_ms": report.duration_ms as f64,
+                    "flushed_wal": report.flushed_wal,
+                    "backup_uploaded": report.backup_uploaded,
+                }),
             );
-            shutdown_obj.insert(
-                "flushed_wal".to_string(),
-                JsonValue::Bool(report.flushed_wal),
-            );
-            shutdown_obj.insert(
-                "backup_uploaded".to_string(),
-                JsonValue::Bool(report.backup_uploaded),
-            );
-            object.insert("shutdown".to_string(), JsonValue::Object(shutdown_obj));
         }
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_cluster_status(&self, members: bool) -> HttpResponse {
         use crate::presentation::cluster_status_json::{
             cluster_status_json, ClusterStatusInputs, ConnectionSnapshot, DeploymentShapeView,
@@ -256,7 +211,6 @@ impl RedDBServer {
             StorageSnapshot, SystemSnapshot, TransportListenerView, TransportSnapshot, WalSnapshot,
         };
         use crate::runtime::occupancy_sampler::Occupancy;
-
         let lifecycle = self.runtime.lifecycle();
         let phase = lifecycle.phase();
         let now_ms = std::time::SystemTime::now()
@@ -264,13 +218,11 @@ impl RedDBServer {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let uptime_secs = (now_ms.saturating_sub(lifecycle.started_at_ms()) as f64) / 1000.0;
-
         let role_view = match self.runtime.write_gate().role() {
             crate::replication::ReplicationRole::Standalone => ProcessRoleView::Standalone,
             crate::replication::ReplicationRole::Primary => ProcessRoleView::Primary,
             crate::replication::ReplicationRole::Replica { .. } => ProcessRoleView::Replica,
         };
-
         let db = self.runtime.db();
         let db_size_bytes = db
             .path()
@@ -282,9 +234,7 @@ impl RedDBServer {
             .remote_backend
             .as_ref()
             .map(|b| b.name().to_string());
-
         let (enc_state, enc_error) = self.runtime.encryption_at_rest_status();
-
         let active = self
             .options
             .transport_readiness
@@ -309,10 +259,8 @@ impl RedDBServer {
                 reason: Some(l.reason.clone()),
             })
             .collect();
-
         let runtime_stats = self.runtime.stats();
         let limits = self.runtime.resource_limits();
-
         let (current_lsn, last_archived_lsn) = self.runtime.wal_archive_progress();
         let occupancy = self.runtime.sample_occupancy();
         let occupancy_view = |o: Occupancy| match o {
@@ -320,7 +268,6 @@ impl RedDBServer {
             Occupancy::NotSampled => OccupancyView::NotSampled,
             Occupancy::Unsupported => OccupancyView::Unsupported,
         };
-
         let system = &runtime_stats.system;
         let system_view = SystemSnapshot {
             pid: system.pid,
@@ -341,7 +288,6 @@ impl RedDBServer {
             cpu_usage: occupancy_view(occupancy.cpu),
             ram_usage: occupancy_view(occupancy.ram),
         };
-
         let replicas = self
             .runtime
             .primary_replica_snapshots()
@@ -381,7 +327,6 @@ impl RedDBServer {
         } else {
             None
         };
-
         let inputs = ClusterStatusInputs {
             snapshot_at_unix_ms: now_ms,
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -424,7 +369,6 @@ impl RedDBServer {
             latency,
             load,
         };
-
         let mut status = cluster_status_json(&inputs);
         if members {
             if let crate::json::Value::Object(ref mut object) = status {

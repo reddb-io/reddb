@@ -6,16 +6,16 @@ use reddb_types::Value;
 
 fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn row_count(rt: &RedDBRuntime, sql: &str) -> usize {
-    rt.exec(sql).result.records.len()
+    rt.rows(sql).len()
 }
 
 #[test]
@@ -34,17 +34,14 @@ fn snapshot_update_targets_the_same_indexed_row_version_select_sees() {
         &rt,
         "CREATE INDEX idx_mvcc_dml_update_id ON mvcc_dml_update (id) USING HASH",
     );
-
     set_current_connection_id(51202);
     exec(&rt, "BEGIN");
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_update WHERE id = 1", "v"),
         10
     );
-
     set_current_connection_id(51203);
     exec(&rt, "UPDATE mvcc_dml_update SET v = 99 WHERE id = 1");
-
     set_current_connection_id(51202);
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_update WHERE id = 1", "v"),
@@ -54,11 +51,9 @@ fn snapshot_update_targets_the_same_indexed_row_version_select_sees() {
     assert_eq!(updated.affected_rows, 1);
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_update WHERE id = 1", "v"),
-        10,
-        "UPDATE must target the row version visible to the statement snapshot"
+        10
     );
     exec(&rt, "ROLLBACK");
-
     clear_current_connection_id();
 }
 
@@ -72,17 +67,14 @@ fn snapshot_delete_targets_the_same_indexed_row_version_select_sees() {
         &rt,
         "CREATE INDEX idx_mvcc_dml_delete_id ON mvcc_dml_delete (id) USING HASH",
     );
-
     set_current_connection_id(51212);
     exec(&rt, "BEGIN");
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_delete WHERE id = 1", "v"),
         10
     );
-
     set_current_connection_id(51213);
     exec(&rt, "UPDATE mvcc_dml_delete SET v = 99 WHERE id = 1");
-
     set_current_connection_id(51212);
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_dml_delete WHERE id = 1", "v"),
@@ -92,10 +84,8 @@ fn snapshot_delete_targets_the_same_indexed_row_version_select_sees() {
     assert_eq!(deleted.affected_rows, 1);
     assert_eq!(
         row_count(&rt, "SELECT v FROM mvcc_dml_delete WHERE id = 1"),
-        0,
-        "DELETE must remove the row version visible to the statement snapshot"
+        0
     );
     exec(&rt, "ROLLBACK");
-
     clear_current_connection_id();
 }

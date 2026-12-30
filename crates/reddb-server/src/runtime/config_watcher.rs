@@ -37,7 +37,6 @@ impl ConfigWatcher {
     pub fn new(path: impl Into<PathBuf>, store: Arc<UnifiedStore>) -> Self {
         Self::with_store_provider(path, move || Arc::clone(&store))
     }
-
     pub fn with_store_provider<F>(path: impl Into<PathBuf>, provider: F) -> Self
     where
         F: Fn() -> Arc<UnifiedStore> + Send + Sync + 'static,
@@ -47,7 +46,6 @@ impl ConfigWatcher {
             store_provider: Arc::new(provider),
         }
     }
-
     pub fn spawn(self) -> std::thread::JoinHandle<()> {
         std::thread::Builder::new()
             .name("reddb-config-watcher".into())
@@ -73,18 +71,15 @@ fn run_inotify(
 ) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-
     let fd = unsafe { libc::inotify_init1(libc::O_CLOEXEC) };
     if fd < 0 {
         return false;
     }
-
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .map(|d| d.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-
     let file_name = match path.file_name() {
         Some(n) => n.to_os_string(),
         None => {
@@ -92,7 +87,6 @@ fn run_inotify(
             return false;
         }
     };
-
     let dir_cstr = match CString::new(dir.as_os_str().as_bytes()) {
         Ok(s) => s,
         Err(_) => {
@@ -140,7 +134,6 @@ fn run_inotify(
             offset = name_end;
         }
     }
-
     unsafe { libc::close(fd) };
     true
 }
@@ -189,13 +182,10 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String>
         );
         return Vec::new();
     };
-
     let mut flat: Vec<(String, JsonValue)> = Vec::new();
     flatten_json("", &parsed, &mut flat);
-
     let changed_by = format!("config_watcher::{}", path.display());
     let mut non_hot: Vec<String> = Vec::new();
-
     for (key, new_json) in flat {
         if let Some(variable) = environment_variable(&key) {
             tracing::warn!("{key} has no effect in the config file; set {variable} and restart");
@@ -229,7 +219,6 @@ fn apply_hot_reload(path: &std::path::Path, store: &UnifiedStore) -> Vec<String>
             non_hot.push(key);
         }
     }
-
     if !non_hot.is_empty() {
         crate::telemetry::operator_event::OperatorEvent::ConfigChangeRequiresRestart {
             fields_changed: non_hot.join(", "),
@@ -273,11 +262,10 @@ fn flatten_json(prefix: &str, value: &JsonValue, out: &mut Vec<(String, JsonValu
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn every_listed_setting_has_a_reader() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
-        let folder = tempfile::tempdir().expect("folder");
+        let runtime = crate::RedDBRuntime::mem();
+        let folder = tempfile::tempdir().expect("");
         let file = folder.path().join("config.json");
         std::fs::write(
             &file,
@@ -290,10 +278,8 @@ mod tests {
                 "slow_query": {"threshold_ms": 5, "sample_pct": 50}
             }"#,
         )
-        .expect("config file");
-
+        .expect("");
         let mut restart = apply_hot_reload(&file, &runtime.db().store());
-
         let logging = crate::service_cli::merge_telemetry_with_config(
             crate::telemetry::TelemetryConfig::default(),
             &runtime,
@@ -306,16 +292,15 @@ mod tests {
                 "logging.keep_days" => logging.rotation_keep_days == 3,
                 "logging.dir" => logging.log_dir.as_deref() == Some(std::path::Path::new("/logs")),
                 "logging.file_prefix" => logging.file_prefix == "other.log",
-                other => panic!("nothing reads {other}"),
+                other => panic!("{other}"),
             };
-            assert!(new_value_is_read, "{name}");
+            assert!(new_value_is_read);
         }
         let mut expected = STORED_FOR_NEXT_START.to_vec();
         expected.sort_unstable();
         restart.sort_unstable();
         assert_eq!(restart, expected);
     }
-
     #[test]
     fn flatten_json_produces_dotted_keys() {
         let raw =
@@ -328,7 +313,6 @@ mod tests {
         assert!(keys.contains(&"logging.format"));
         assert!(keys.contains(&"slow_query.threshold_ms"));
     }
-
     #[test]
     fn flatten_json_nested_object() {
         let raw = r#"{"a":{"b":1}}"#;
@@ -338,7 +322,6 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0, "a.b");
     }
-
     #[test]
     fn json_to_str_unquotes_strings() {
         assert_eq!(json_to_str(&JsonValue::String("info".into())), "info");
@@ -348,10 +331,9 @@ mod tests {
             assert_eq!(json_to_str(map.get("n").unwrap()), "42");
             assert_eq!(json_to_str(map.get("b").unwrap()), "true");
         } else {
-            panic!("expected object");
+            panic!();
         }
     }
-
     #[test]
     fn schema_value_to_str_matches_the_text_of_the_file() {
         use reddb_types::Value;

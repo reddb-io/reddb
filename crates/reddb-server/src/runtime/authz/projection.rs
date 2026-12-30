@@ -14,7 +14,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<TableQuery>> {
         self.authorize_relational_table_select_with_columns(table, frame, Default::default())
     }
-
     pub(in crate::runtime) fn authorize_relational_table_select_with_columns(
         &self,
         mut table: TableQuery,
@@ -31,14 +30,11 @@ impl RedDBRuntime {
             collect_clause_columns(&table, &mut columns);
         }
         self.check_table_column_projection_authz_with_columns(&table, frame, columns)?;
-
         if self.inner.rls_enabled_tables.read().contains(&table.table) {
             return inject_rls_filters(self, frame, table);
         }
-
         Ok(Some(table))
     }
-
     pub(crate) fn authorize_relational_join_select(
         &self,
         mut join: JoinQuery,
@@ -52,7 +48,6 @@ impl RedDBRuntime {
         join.right = Box::new(self.authorize_relational_join_child(*join.right, frame)?);
         inject_rls_into_join(self, frame, join)
     }
-
     pub(crate) fn authorize_relational_join_child(
         &self,
         expr: QueryExpr,
@@ -76,7 +71,6 @@ impl RedDBRuntime {
             other => Ok(other),
         }
     }
-
     pub(crate) fn authorize_relational_select_expr(
         &self,
         expr: QueryExpr,
@@ -98,7 +92,6 @@ impl RedDBRuntime {
             other => Ok(other),
         }
     }
-
     pub(crate) fn check_table_column_projection_authz(
         &self,
         table: &TableQuery,
@@ -106,7 +99,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         self.check_table_column_projection_authz_with_columns(table, frame, Default::default())
     }
-
     pub(in crate::runtime) fn check_table_column_projection_authz_with_columns(
         &self,
         table: &TableQuery,
@@ -169,7 +161,6 @@ impl RedDBRuntime {
             columns.into_iter().collect(),
         )
     }
-
     pub(crate) fn check_insert_conflict_select_columns(
         &self,
         table: &str,
@@ -192,10 +183,8 @@ impl RedDBRuntime {
             columns,
         )
     }
-
     pub(in crate::runtime) fn check_write_read_columns(&self, expr: &QueryExpr) -> RedDBResult<()> {
         use reddb_rql::ast::ReturningItem;
-
         let Some((table, mut columns, returning)) = write_read_columns(expr) else {
             return Ok(());
         };
@@ -210,7 +199,6 @@ impl RedDBRuntime {
         }
         self.check_denied_columns(table, None, &columns, whole, &[])
     }
-
     pub(super) fn check_denied_columns(
         &self,
         table: &str,
@@ -238,7 +226,6 @@ impl RedDBRuntime {
         read.extend(whole.then_some("*"));
         self.check_names_read(table, &read, &exact)
     }
-
     fn has_column(&self, source: &TableQuery, name: &str) -> bool {
         let Some((first, column)) = name.split_once('.') else {
             return false;
@@ -250,7 +237,6 @@ impl RedDBRuntime {
                 || !source.columns.is_empty()
                 || self.declares_column(&source.table, column))
     }
-
     pub(in crate::runtime) fn declares_column(&self, table: &str, column: &str) -> bool {
         let contract = self.inner.db.snapshot().collection_contract_arc(table);
         contract.is_some_and(|contract| {
@@ -258,7 +244,6 @@ impl RedDBRuntime {
             columns.any(|declared| declared.name.eq_ignore_ascii_case(column))
         })
     }
-
     fn check_relation_names(&self, join: &JoinQuery) -> RedDBResult<()> {
         let mut sources = Vec::new();
         join_sources(join, &mut sources);
@@ -295,7 +280,6 @@ impl RedDBRuntime {
             "two tables of the join have the name `{shared}`; give each its own alias"
         )))
     }
-
     pub(crate) fn check_join_column_projection_authz(
         &self,
         join: &JoinQuery,
@@ -324,7 +308,6 @@ impl RedDBRuntime {
         }
         if join.lateral {
             use super::super::query_exec::lateral::{inputs, outer_column};
-
             let (left, right, inner) = inputs(join)?;
             let left_name = left.alias.as_deref().unwrap_or(&left.table);
             let mut authorize_outer = |field: &FieldRef| {
@@ -346,7 +329,6 @@ impl RedDBRuntime {
                 }
             }
         }
-
         let mut tables = Vec::new();
         join_tables(join, &mut tables);
         let mut sources = Vec::new();
@@ -383,7 +365,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn resolved_table_projection_columns(
         &self,
         table: &TableQuery,
@@ -395,7 +376,6 @@ impl RedDBRuntime {
         {
             return self.table_all_projection_columns(&table.table);
         }
-
         let mut columns = BTreeSet::new();
         for projection in &projections {
             collect_projection_columns_for_table(
@@ -428,7 +408,6 @@ impl RedDBRuntime {
         }
         Ok(columns.into_iter().collect())
     }
-
     pub(crate) fn table_all_projection_columns(&self, table: &str) -> RedDBResult<Vec<String>> {
         if let Some(contract) = self.inner.db.snapshot().collection_contract_arc(table) {
             let columns: Vec<String> = contract
@@ -440,7 +419,6 @@ impl RedDBRuntime {
                 return Ok(columns);
             }
         }
-
         let records =
             scan_runtime_table_source_records_limited(&self.inner.db.snapshot(), table, Some(1))?;
         Ok(records

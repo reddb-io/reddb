@@ -20,7 +20,6 @@ pub fn connected_components<N: Clone + Ord>(
         index_of.insert(n, i);
     }
     let mut parent: Vec<usize> = (0..ordered.len()).collect();
-
     fn find(parent: &mut [usize], mut x: usize) -> usize {
         while parent[x] != x {
             parent[x] = parent[parent[x]];
@@ -28,7 +27,6 @@ pub fn connected_components<N: Clone + Ord>(
         }
         x
     }
-
     for (a, b, _w) in edges {
         let ia = index_of[a];
         let ib = index_of[b];
@@ -51,7 +49,6 @@ pub fn connected_components<N: Clone + Ord>(
         });
         result.push((n.clone(), island));
     }
-
     result
 }
 
@@ -136,7 +133,6 @@ impl Level {
         }
         Self::from_parts(n, pair_weight, selfloop)
     }
-
     fn from_parts(
         n: usize,
         pair_weight: BTreeMap<(usize, usize), f64>,
@@ -164,7 +160,6 @@ impl Level {
             m,
         }
     }
-
     fn local_moving(&self, resolution: f64) -> Vec<usize> {
         let mut comm: Vec<usize> = (0..self.n).collect();
         let mut sigma_tot: Vec<f64> = self.degree.clone();
@@ -206,7 +201,6 @@ impl Level {
         }
         comm
     }
-
     fn aggregate(&self, comm: &[usize]) -> (Level, BTreeMap<usize, usize>) {
         let mut renumber: BTreeMap<usize, usize> = BTreeMap::new();
         for &c in comm {
@@ -247,11 +241,9 @@ pub fn louvain<N: Clone + Ord>(
     if n == 0 {
         return Vec::new();
     }
-
     let base = Level::base(&ordered, edges);
     let mut membership: Vec<usize> = (0..n).collect();
     let mut level = base;
-
     loop {
         let comm = level.local_moving(resolution);
         let (next_level, renumber) = level.aggregate(&comm);
@@ -375,7 +367,6 @@ pub fn shortest_path<N: Clone + Ord>(
             break;
         }
     }
-
     if !dist[di].is_finite() {
         return None;
     }
@@ -436,7 +427,6 @@ pub fn betweenness<N: Clone + Ord>(nodes: &[N], edges: &[(N, N, Weight)]) -> Vec
     let (ordered, adj) = undirected_adjacency(nodes, edges);
     let n = ordered.len();
     let mut cb = vec![0.0f64; n];
-
     for s in 0..n {
         let mut stack: Vec<usize> = Vec::with_capacity(n);
         let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -492,7 +482,6 @@ pub fn eigenvector<N: Clone + Ord>(
     if !has_edges {
         return ordered.into_iter().zip(x).collect();
     }
-
     for _ in 0..max_iterations {
         let mut y = vec![0.0f64; n];
         for i in 0..n {
@@ -515,7 +504,6 @@ pub fn eigenvector<N: Clone + Ord>(
             break;
         }
     }
-
     ordered.into_iter().zip(x).collect()
 }
 
@@ -534,7 +522,6 @@ pub fn pagerank<N: Clone + Ord>(
     let degree: Vec<f64> = adj.iter().map(|row| row.len() as f64).collect();
     let mut rank = vec![1.0f64 / nf; n];
     let teleport = (1.0 - damping) / nf;
-
     for _ in 0..max_iterations {
         let dangling: f64 = (0..n).filter(|&i| degree[i] == 0.0).map(|i| rank[i]).sum();
         let mut next = vec![teleport + damping * dangling / nf; n];
@@ -572,7 +559,6 @@ pub fn spectral_embedding<N: Clone + Ord>(
     if n == 1 {
         return ordered.into_iter().map(|node| (node, (0.5, 0.5))).collect();
     }
-
     let degree: Vec<f64> = adj.iter().map(|row| row.len() as f64).collect();
     let max_degree = degree.iter().cloned().fold(0.0_f64, f64::max);
     let c = 2.0 * max_degree + 1.0;
@@ -591,12 +577,10 @@ pub fn spectral_embedding<N: Clone + Ord>(
     let v0 = vec![inv_sqrt_n; n];
     let seed_x: Vec<f64> = (0..n).map(|i| (i as f64) + 1.0).collect();
     let seed_y: Vec<f64> = (0..n).map(|i| ((i as f64) + 1.0).powi(2)).collect();
-
     let mut basis: Vec<Vec<f64>> = vec![v0];
     let vx = dominant_orthogonal(&apply_m, &seed_x, &basis, max_iterations, tolerance);
     basis.push(vx.clone());
     let vy = dominant_orthogonal(&apply_m, &seed_y, &basis, max_iterations, tolerance);
-
     let x = normalize_unit_interval(&vx);
     let y = normalize_unit_interval(&vy);
     ordered
@@ -669,11 +653,9 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
     fn w(a: &str, b: &str) -> (String, String, Weight) {
         (a.to_string(), b.to_string(), 1.0)
     }
-
     #[test]
     fn golden_two_disjoint_triangles() {
         let nodes: Vec<String> = ["a", "b", "c", "d", "e", "f"]
@@ -697,7 +679,6 @@ mod tests {
         assert_eq!(map["e"], 1);
         assert_eq!(map["f"], 1);
     }
-
     #[test]
     fn dumbbell_is_one_component() {
         let nodes: Vec<String> = ["a", "b", "c", "d", "e", "f"]
@@ -718,7 +699,6 @@ mod tests {
         assert_eq!(islands.len(), 1);
         assert!(got.iter().all(|(_, i)| *i == 0));
     }
-
     #[test]
     fn isolated_nodes_each_their_own_island() {
         let nodes: Vec<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
@@ -729,7 +709,6 @@ mod tests {
         assert_eq!(map["y"], 1);
         assert_eq!(map["z"], 2);
     }
-
     #[test]
     fn edge_endpoints_not_in_node_list_are_included() {
         let nodes: Vec<String> = vec!["a".to_string()];
@@ -740,7 +719,6 @@ mod tests {
         assert_eq!(map["a"], map["g"]);
         assert_eq!(map["a"], 0);
     }
-
     #[test]
     fn determinism_repeated_runs_identical() {
         let nodes: Vec<String> = ["n3", "n1", "n2", "n4"]
@@ -756,7 +734,6 @@ mod tests {
         sorted.sort();
         assert_eq!(ordered, sorted);
     }
-
     fn graph_strategy() -> impl Strategy<Value = (Vec<String>, Vec<(String, String, Weight)>)> {
         (1usize..8usize).prop_flat_map(|n| {
             let nodes: Vec<String> = (0..n).map(|i| format!("n{i:02}")).collect();
@@ -767,10 +744,8 @@ mod tests {
             (Just(ids), edges)
         })
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
-
         #[test]
         fn every_node_exactly_one_island((nodes, edges) in graph_strategy()) {
             let result = connected_components(&nodes, &edges);
@@ -784,7 +759,6 @@ mod tests {
                 prop_assert!(assigned.contains_key(n));
             }
         }
-
         #[test]
         fn islands_are_connected((nodes, edges) in graph_strategy()) {
             let result = connected_components(&nodes, &edges);
@@ -801,7 +775,6 @@ mod tests {
             for (n, isl) in &assigned {
                 by_island.entry(*isl).or_default().insert(n.clone());
             }
-
             for members in by_island.values() {
                 let start = members.iter().next().unwrap().clone();
                 let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -824,7 +797,6 @@ mod tests {
                 prop_assert!(by_island.contains_key(&id));
             }
         }
-
         #[test]
         fn determinism_property((nodes, edges) in graph_strategy()) {
             let a = connected_components(&nodes, &edges);
@@ -832,7 +804,6 @@ mod tests {
             prop_assert_eq!(a, b);
         }
     }
-
     fn community_count(assignment: &[(String, usize)]) -> usize {
         assignment
             .iter()
@@ -840,7 +811,6 @@ mod tests {
             .collect::<BTreeSet<usize>>()
             .len()
     }
-
     fn singleton_partition(assignment: &[(String, usize)]) -> Vec<(String, usize)> {
         assignment
             .iter()
@@ -848,7 +818,6 @@ mod tests {
             .map(|(i, (n, _))| (n.clone(), i))
             .collect()
     }
-
     fn two_cliques_bridge() -> (Vec<String>, Vec<(String, String, Weight)>) {
         let nodes: Vec<String> = ["a0", "a1", "a2", "a3", "a4", "b0", "b1", "b2", "b3", "b4"]
             .iter()
@@ -868,22 +837,19 @@ mod tests {
         edges.push(("a0".to_string(), "b0".to_string(), 1.0));
         (nodes, edges)
     }
-
     #[test]
     fn louvain_golden_two_cliques_form_two_communities() {
         let (nodes, edges) = two_cliques_bridge();
         let assignment = louvain(&nodes, &edges, 1.0);
         let map: BTreeMap<String, usize> = assignment.iter().cloned().collect();
-
-        assert_eq!(community_count(&assignment), 2, "expected two communities");
+        assert_eq!(community_count(&assignment), 2);
         for i in 1..5 {
-            assert_eq!(map[&format!("a{i}")], map["a0"], "clique A coheres");
-            assert_eq!(map[&format!("b{i}")], map["b0"], "clique B coheres");
+            assert_eq!(map[&format!("a{i}")], map["a0"]);
+            assert_eq!(map[&format!("b{i}")], map["b0"]);
         }
-        assert_ne!(map["a0"], map["b0"], "the two cliques are distinct");
+        assert_ne!(map["a0"], map["b0"]);
         assert_eq!(map["a0"], 0);
     }
-
     fn karate_club() -> (Vec<String>, Vec<(String, String, Weight)>) {
         let pairs: &[(u32, u32)] = &[
             (0, 1),
@@ -972,39 +938,24 @@ mod tests {
             .collect();
         (nodes, edges)
     }
-
     #[test]
     fn louvain_karate_club_recovers_high_modularity_communities() {
         let (nodes, edges) = karate_club();
         let assignment = louvain(&nodes, &edges, 1.0);
         let map: BTreeMap<String, usize> = assignment.iter().cloned().collect();
-
         let k = community_count(&assignment);
-        assert!((2..=5).contains(&k), "expected 2..=5 communities, got {k}");
-
+        assert!((2..=5).contains(&k));
         let q = modularity(&nodes, &edges, &assignment, 1.0);
-        assert!(
-            q >= 0.38,
-            "modularity {q} should clear the 0.38 literature bar"
-        );
-
-        assert_ne!(
-            map["n00"], map["n33"],
-            "the two faction leaders land in different communities"
-        );
+        assert!(q >= 0.38);
+        assert_ne!(map["n00"], map["n33"]);
     }
-
     #[test]
     fn louvain_resolution_higher_yields_more_communities() {
         let (nodes, edges) = two_cliques_bridge();
         let low = community_count(&louvain(&nodes, &edges, 0.1));
         let high = community_count(&louvain(&nodes, &edges, 2.0));
-        assert!(
-            high >= low,
-            "higher resolution must not reduce community count ({low} -> {high})"
-        );
+        assert!(high >= low);
     }
-
     #[test]
     fn louvain_determinism_100_runs_identical() {
         let (nodes, edges) = karate_club();
@@ -1013,7 +964,6 @@ mod tests {
             assert_eq!(louvain(&nodes, &edges, 1.0), first);
         }
     }
-
     #[test]
     fn louvain_empty_and_isolated_nodes() {
         let empty: Vec<String> = Vec::new();
@@ -1025,10 +975,8 @@ mod tests {
         assert_eq!(map["y"], 1);
         assert_eq!(map["z"], 2);
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
-
         #[test]
         fn louvain_beats_singleton_and_covers_all((nodes, edges) in graph_strategy()) {
             let assignment = louvain(&nodes, &edges, 1.0);
@@ -1047,7 +995,6 @@ mod tests {
             let q0 = modularity(&nodes, &edges, &singleton_partition(&assignment), 1.0);
             prop_assert!(q + 1e-9 >= q0, "louvain Q {} >= singleton Q {}", q, q0);
         }
-
         #[test]
         fn louvain_determinism_property((nodes, edges) in graph_strategy()) {
             let a = louvain(&nodes, &edges, 1.0);
@@ -1055,12 +1002,10 @@ mod tests {
             prop_assert_eq!(a, b);
         }
     }
-
     fn path_weight(path: &Option<Vec<(String, f64)>>) -> Option<f64> {
         path.as_ref()
             .map(|p| p.last().map(|(_, w)| *w).unwrap_or(0.0))
     }
-
     #[test]
     fn shortest_path_golden_known_path() {
         let nodes: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
@@ -1071,25 +1016,23 @@ mod tests {
             ("c".to_string(), "d".to_string(), 1.0),
             ("b".to_string(), "d".to_string(), 5.0),
         ];
-        let path = shortest_path(&nodes, &edges, &"a".to_string(), &"d".to_string(), None)
-            .expect("a reaches d");
+        let path =
+            shortest_path(&nodes, &edges, &"a".to_string(), &"d".to_string(), None).expect("");
         let route: Vec<String> = path.iter().map(|(n, _)| n.clone()).collect();
-        assert_eq!(route, vec!["a", "b", "c", "d"], "min-weight route");
+        assert_eq!(route, vec!["a", "b", "c", "d"]);
         assert_eq!(path[0], ("a".to_string(), 0.0));
         assert_eq!(path[1].1, 1.0);
         assert_eq!(path[2].1, 2.0);
         assert_eq!(path[3].1, 3.0);
     }
-
     #[test]
     fn shortest_path_self_is_zero_length() {
         let nodes: Vec<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
         let edges = vec![("a".to_string(), "b".to_string(), 1.0f32)];
-        let path = shortest_path(&nodes, &edges, &"a".to_string(), &"a".to_string(), None)
-            .expect("self path exists");
+        let path =
+            shortest_path(&nodes, &edges, &"a".to_string(), &"a".to_string(), None).expect("");
         assert_eq!(path, vec![("a".to_string(), 0.0)]);
     }
-
     #[test]
     fn shortest_path_unreachable_is_none() {
         let nodes: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
@@ -1099,14 +1042,12 @@ mod tests {
         ];
         assert!(shortest_path(&nodes, &edges, &"a".to_string(), &"d".to_string(), None).is_none());
     }
-
     #[test]
     fn shortest_path_missing_endpoint_is_none() {
         let nodes: Vec<String> = vec!["a".to_string()];
         let edges: Vec<(String, String, Weight)> = vec![];
         assert!(shortest_path(&nodes, &edges, &"a".to_string(), &"z".to_string(), None).is_none());
     }
-
     #[test]
     fn shortest_path_max_hops_caps_edge_count() {
         let nodes: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
@@ -1128,11 +1069,9 @@ mod tests {
     const EIG_TOL: f64 = 1e-10;
     const PR_DAMPING: f64 = 0.85;
     const PR_ITERS: usize = 200;
-
     fn map_of(rows: Vec<(String, f64)>) -> BTreeMap<String, f64> {
         rows.into_iter().collect()
     }
-
     fn star() -> (Vec<String>, Vec<(String, String, Weight)>) {
         let nodes: Vec<String> = ["c", "l1", "l2", "l3"]
             .iter()
@@ -1141,108 +1080,74 @@ mod tests {
         let edges = vec![w("c", "l1"), w("c", "l2"), w("c", "l3")];
         (nodes, edges)
     }
-
     fn path3() -> (Vec<String>, Vec<(String, String, Weight)>) {
         let nodes: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
         let edges = vec![w("a", "b"), w("b", "c")];
         (nodes, edges)
     }
-
     fn triangle() -> (Vec<String>, Vec<(String, String, Weight)>) {
         let nodes: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
         let edges = vec![w("a", "b"), w("b", "c"), w("c", "a")];
         (nodes, edges)
     }
-
     #[test]
     fn betweenness_golden_star_centre_carries_all_pairs() {
         let (nodes, edges) = star();
         let got = map_of(betweenness(&nodes, &edges));
-        assert!(
-            (got["c"] - 3.0).abs() < 1e-9,
-            "centre = 3.0, got {}",
-            got["c"]
-        );
+        assert!((got["c"] - 3.0).abs() < 1e-9);
         for leaf in ["l1", "l2", "l3"] {
-            assert!(got[leaf].abs() < 1e-9, "{leaf} = 0.0, got {}", got[leaf]);
+            assert!(got[leaf].abs() < 1e-9);
         }
     }
-
     #[test]
     fn betweenness_golden_path_middle_is_one() {
         let (nodes, edges) = path3();
         let got = map_of(betweenness(&nodes, &edges));
-        assert!(
-            (got["b"] - 1.0).abs() < 1e-9,
-            "middle = 1.0, got {}",
-            got["b"]
-        );
+        assert!((got["b"] - 1.0).abs() < 1e-9);
         assert!(got["a"].abs() < 1e-9);
         assert!(got["c"].abs() < 1e-9);
     }
-
     #[test]
     fn betweenness_isolated_node_scores_zero() {
         let nodes: Vec<String> = ["a", "b", "iso"].iter().map(|s| s.to_string()).collect();
         let edges = vec![w("a", "b")];
         let got = map_of(betweenness(&nodes, &edges));
-        assert!(got["iso"].abs() < 1e-9, "isolated node scores 0.0");
+        assert!(got["iso"].abs() < 1e-9);
         assert!(got["a"].abs() < 1e-9);
         assert!(got["b"].abs() < 1e-9);
     }
-
     #[test]
     fn betweenness_empty_graph_is_empty() {
         let empty: Vec<String> = Vec::new();
         assert!(betweenness(&empty, &[]).is_empty());
     }
-
     #[test]
     fn eigenvector_golden_path3_known_vector() {
         let (nodes, edges) = path3();
         let got = map_of(eigenvector(&nodes, &edges, EIG_ITERS, EIG_TOL));
         let inv_sqrt2 = 1.0 / 2.0_f64.sqrt();
-        assert!(
-            (got["b"] - inv_sqrt2).abs() < 1e-6,
-            "centre {} ~ {inv_sqrt2}",
-            got["b"]
-        );
-        assert!(
-            (got["a"] - 0.5).abs() < 1e-6,
-            "endpoint a {} ~ 0.5",
-            got["a"]
-        );
-        assert!(
-            (got["c"] - 0.5).abs() < 1e-6,
-            "endpoint c {} ~ 0.5",
-            got["c"]
-        );
+        assert!((got["b"] - inv_sqrt2).abs() < 1e-6);
+        assert!((got["a"] - 0.5).abs() < 1e-6);
+        assert!((got["c"] - 0.5).abs() < 1e-6);
         let sumsq: f64 = got.values().map(|v| v * v).sum();
-        assert!((sumsq - 1.0).abs() < 1e-6, "unit L2 norm, got {sumsq}");
+        assert!((sumsq - 1.0).abs() < 1e-6);
     }
-
     #[test]
     fn eigenvector_golden_triangle_all_equal() {
         let (nodes, edges) = triangle();
         let got = map_of(eigenvector(&nodes, &edges, EIG_ITERS, EIG_TOL));
         let expect = 1.0 / 3.0_f64.sqrt();
         for k in ["a", "b", "c"] {
-            assert!((got[k] - expect).abs() < 1e-6, "{k} = 1/√3, got {}", got[k]);
+            assert!((got[k] - expect).abs() < 1e-6);
         }
     }
-
     #[test]
     fn eigenvector_isolated_node_scores_zero() {
         let nodes: Vec<String> = ["a", "b", "iso"].iter().map(|s| s.to_string()).collect();
         let edges = vec![w("a", "b")];
         let got = map_of(eigenvector(&nodes, &edges, EIG_ITERS, EIG_TOL));
-        assert!(
-            got["iso"].abs() < 1e-9,
-            "isolated node scores 0.0, got {}",
-            got["iso"]
-        );
+        assert!(got["iso"].abs() < 1e-9);
     }
-
     #[test]
     fn shortest_path_parallel_edges_take_minimum() {
         let nodes: Vec<String> = ["a", "b"].iter().map(|s| s.to_string()).collect();
@@ -1253,7 +1158,6 @@ mod tests {
         let path = shortest_path(&nodes, &edges, &"a".to_string(), &"b".to_string(), None);
         assert_eq!(path_weight(&path), Some(2.0));
     }
-
     fn weighted_graph_strategy(
     ) -> impl Strategy<Value = (Vec<String>, Vec<(String, String, Weight)>)> {
         (2usize..7usize).prop_flat_map(|n| {
@@ -1265,59 +1169,50 @@ mod tests {
             (Just(ids), edges)
         })
     }
-
     #[test]
     fn eigenvector_edgeless_graph_is_uniform_unit() {
         let nodes: Vec<String> = ["x", "y", "z", "q"].iter().map(|s| s.to_string()).collect();
         let got = map_of(eigenvector(&nodes, &[], EIG_ITERS, EIG_TOL));
         let expect = 1.0 / 4.0_f64.sqrt();
         for k in ["x", "y", "z", "q"] {
-            assert!((got[k] - expect).abs() < 1e-9, "uniform 1/√n");
+            assert!((got[k] - expect).abs() < 1e-9);
         }
     }
-
     #[test]
     fn pagerank_golden_triangle_all_equal() {
         let (nodes, edges) = triangle();
         let got = map_of(pagerank(&nodes, &edges, PR_DAMPING, PR_ITERS));
         for k in ["a", "b", "c"] {
-            assert!(
-                (got[k] - 1.0 / 3.0).abs() < 1e-9,
-                "{k} = 1/3, got {}",
-                got[k]
-            );
+            assert!((got[k] - 1.0 / 3.0).abs() < 1e-9);
         }
         let sum: f64 = got.values().sum();
-        assert!((sum - 1.0).abs() < 1e-9, "sums to 1");
+        assert!((sum - 1.0).abs() < 1e-9);
     }
-
     #[test]
     fn pagerank_golden_star_centre_ranks_highest() {
         let (nodes, edges) = star();
         let got = map_of(pagerank(&nodes, &edges, PR_DAMPING, PR_ITERS));
         for leaf in ["l1", "l2", "l3"] {
-            assert!(got["c"] > got[leaf], "centre outranks {leaf}");
-            assert!((got[leaf] - got["l1"]).abs() < 1e-9, "leaves share rank");
+            assert!(got["c"] > got[leaf]);
+            assert!((got[leaf] - got["l1"]).abs() < 1e-9);
         }
         let sum: f64 = got.values().sum();
-        assert!((sum - 1.0).abs() < 1e-9, "sums to 1");
+        assert!((sum - 1.0).abs() < 1e-9);
     }
-
     #[test]
     fn pagerank_isolated_node_gets_teleport_floor() {
         let nodes: Vec<String> = ["a", "b", "iso"].iter().map(|s| s.to_string()).collect();
         let edges = vec![w("a", "b")];
         let got = map_of(pagerank(&nodes, &edges, PR_DAMPING, PR_ITERS));
         let sum: f64 = got.values().sum();
-        assert!((sum - 1.0).abs() < 1e-9, "sums to 1");
+        assert!((sum - 1.0).abs() < 1e-9);
         let floor = (1.0 - PR_DAMPING) / 3.0;
         for v in got.values() {
-            assert!(*v + 1e-12 >= floor, "score {v} >= floor {floor}");
+            assert!(*v + 1e-12 >= floor);
         }
         assert!(got["iso"] < got["a"]);
         assert!(got["iso"] < got["b"]);
     }
-
     #[test]
     fn centrality_empty_graph_all_empty() {
         let empty: Vec<String> = Vec::new();
@@ -1326,31 +1221,22 @@ mod tests {
     }
     const SPECTRAL_ITERS: usize = 200;
     const SPECTRAL_TOL: f64 = 1e-9;
-
     fn hint_map(rows: Vec<(String, (f64, f64))>) -> BTreeMap<String, (f64, f64)> {
         rows.into_iter().collect()
     }
-
     #[test]
     fn spectral_embedding_coords_in_unit_interval() {
         let (nodes, edges) = two_cliques_bridge();
         let rows = spectral_embedding(&nodes, &edges, SPECTRAL_ITERS, SPECTRAL_TOL);
         for (node, (x, y)) in &rows {
-            assert!(
-                (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y),
-                "node {node} hint ({x}, {y}) must be normalised to [0, 1]²"
-            );
+            assert!((0.0..=1.0).contains(x) && (0.0..=1.0).contains(y));
         }
         let xs: Vec<f64> = rows.iter().map(|(_, (x, _))| *x).collect();
         let min_x = xs.iter().cloned().fold(f64::INFINITY, f64::min);
         let max_x = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        assert!(min_x.abs() < 1e-9, "x min anchored at 0, got {min_x}");
-        assert!(
-            (max_x - 1.0).abs() < 1e-9,
-            "x max anchored at 1, got {max_x}"
-        );
+        assert!(min_x.abs() < 1e-9);
+        assert!((max_x - 1.0).abs() < 1e-9);
     }
-
     #[test]
     fn spectral_embedding_determinism_100_runs_identical() {
         let (nodes, edges) = karate_club();
@@ -1358,12 +1244,10 @@ mod tests {
         for _ in 0..100 {
             assert_eq!(
                 spectral_embedding(&nodes, &edges, SPECTRAL_ITERS, SPECTRAL_TOL),
-                first,
-                "spectral embedding must be bit-for-bit reproducible"
+                first
             );
         }
     }
-
     #[test]
     fn spectral_embedding_node_order_independent() {
         let (nodes, edges) = two_cliques_bridge();
@@ -1371,7 +1255,6 @@ mod tests {
         shuffled_nodes.reverse();
         let mut shuffled_edges = edges.clone();
         shuffled_edges.reverse();
-
         let a = hint_map(spectral_embedding(
             &nodes,
             &edges,
@@ -1384,9 +1267,8 @@ mod tests {
             SPECTRAL_ITERS,
             SPECTRAL_TOL,
         ));
-        assert_eq!(a, b, "hint is keyed on node identity, not input order");
+        assert_eq!(a, b);
     }
-
     #[test]
     fn spectral_embedding_separates_disconnected_components() {
         let nodes: Vec<String> = ["a", "b", "c", "d", "e", "f"]
@@ -1409,13 +1291,8 @@ mod tests {
         ));
         let left = (map["a"].0 + map["b"].0 + map["c"].0) / 3.0;
         let right = (map["d"].0 + map["e"].0 + map["f"].0) / 3.0;
-        assert!(
-            (left - right).abs() > 0.25,
-            "disconnected components should separate on the layout (Δx = {})",
-            (left - right).abs()
-        );
+        assert!((left - right).abs() > 0.25, "{}", (left - right).abs());
     }
-
     #[test]
     fn spectral_embedding_degenerate_graphs() {
         let empty: Vec<String> = Vec::new();
@@ -1425,14 +1302,12 @@ mod tests {
         assert_eq!(rows, vec![("solo".to_string(), (0.5, 0.5))]);
         let nodes: Vec<String> = ["x", "y", "z"].iter().map(|s| s.to_string()).collect();
         for (_, (x, y)) in spectral_embedding(&nodes, &[], SPECTRAL_ITERS, SPECTRAL_TOL) {
-            assert!(x.is_finite() && y.is_finite(), "edgeless hint stays finite");
+            assert!(x.is_finite() && y.is_finite());
             assert!((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y));
         }
     }
-
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
-
         #[test]
         fn shortest_path_is_symmetric((nodes, edges) in weighted_graph_strategy()) {
             let universe = node_universe(&nodes, &edges);
@@ -1447,7 +1322,6 @@ mod tests {
                 }
             }
         }
-
         #[test]
         fn shortest_path_triangle_inequality((nodes, edges) in weighted_graph_strategy()) {
             let universe = node_universe(&nodes, &edges);
@@ -1468,7 +1342,6 @@ mod tests {
                 }
             }
         }
-
         #[test]
         fn shortest_path_unreachable_across_components(
             (left, right) in (1usize..4usize, 1usize..4usize)
@@ -1494,7 +1367,6 @@ mod tests {
                 shortest_path(&nodes, &edges, &"r0".to_string(), &"l0".to_string(), None).is_none()
             );
         }
-
         #[test]
         fn shortest_path_determinism((nodes, edges) in weighted_graph_strategy()) {
             let universe = node_universe(&nodes, &edges);
@@ -1506,11 +1378,9 @@ mod tests {
                 prop_assert_eq!(p1, p2);
             }
         }
-
         #[test]
         fn betweenness_range_isolation_and_determinism((nodes, edges) in graph_strategy()) {
             let rows = betweenness(&nodes, &edges);
-
             let mut universe: BTreeSet<String> = BTreeSet::new();
             for n in &nodes { universe.insert(n.clone()); }
             for (a, b, _) in &edges { universe.insert(a.clone()); universe.insert(b.clone()); }
@@ -1529,18 +1399,14 @@ mod tests {
                     prop_assert!(score.abs() < 1e-9, "isolated {} scores 0", node);
                 }
             }
-
             prop_assert_eq!(betweenness(&nodes, &edges), rows);
         }
-
         #[test]
         fn eigenvector_unit_norm_range_and_isolation((nodes, edges) in graph_strategy()) {
             let rows = eigenvector(&nodes, &edges, EIG_ITERS, EIG_TOL);
             prop_assume!(!rows.is_empty());
-
             let sumsq: f64 = rows.iter().map(|(_, v)| v * v).sum();
             prop_assert!((sumsq - 1.0).abs() < 1e-6, "unit L2 norm, got {}", sumsq);
-
             let mut deg: BTreeMap<String, usize> = BTreeMap::new();
             for (n, _) in &rows { deg.insert(n.clone(), 0); }
             for (a, b, _) in &edges {
@@ -1556,35 +1422,27 @@ mod tests {
                     prop_assert!(score.abs() < 1e-6, "isolated {} ~ 0", node);
                 }
             }
-
             prop_assert_eq!(eigenvector(&nodes, &edges, EIG_ITERS, EIG_TOL), rows);
         }
-
         #[test]
         fn pagerank_sums_to_one_floor_and_determinism((nodes, edges) in graph_strategy()) {
             let rows = pagerank(&nodes, &edges, PR_DAMPING, PR_ITERS);
             prop_assume!(!rows.is_empty());
-
             let sum: f64 = rows.iter().map(|(_, v)| v).sum();
             prop_assert!((sum - 1.0).abs() < 1e-9, "PageRank sums to 1, got {}", sum);
-
             let floor = (1.0 - PR_DAMPING) / rows.len() as f64;
             for (_, score) in &rows {
                 prop_assert!(*score + 1e-12 >= floor, "score {} >= floor {}", score, floor);
             }
-
             prop_assert_eq!(pagerank(&nodes, &edges, PR_DAMPING, PR_ITERS), rows);
         }
-
         #[test]
         fn spectral_embedding_range_coverage_and_determinism((nodes, edges) in graph_strategy()) {
             let rows = spectral_embedding(&nodes, &edges, SPECTRAL_ITERS, SPECTRAL_TOL);
-
             let mut universe: BTreeSet<String> = BTreeSet::new();
             for n in &nodes { universe.insert(n.clone()); }
             for (a, b, _) in &edges { universe.insert(a.clone()); universe.insert(b.clone()); }
             prop_assert_eq!(rows.len(), universe.len());
-
             for (node, (x, y)) in &rows {
                 prop_assert!(x.is_finite() && y.is_finite(), "node {} hint is finite", node);
                 prop_assert!(
@@ -1592,7 +1450,6 @@ mod tests {
                     "node {} hint ({}, {}) in [0,1]^2", node, x, y
                 );
             }
-
             prop_assert_eq!(spectral_embedding(&nodes, &edges, SPECTRAL_ITERS, SPECTRAL_TOL), rows);
         }
     }

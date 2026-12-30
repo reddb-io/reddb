@@ -14,9 +14,7 @@ multi-model training corpus (<= 45s native) covering RedDB's hot paths:
      (`QueuePush 0x36`, `QueueAck 0x35`, `QueueSubscribe 0x34`).
   4. Graceful SIGTERM shutdown so LLVM flushes `.profraw` profile counters.
 """
-
 from __future__ import annotations
-
 import argparse
 from collections import deque
 import concurrent.futures as cf
@@ -31,15 +29,12 @@ import subprocess
 import sys
 import tempfile
 import time
-
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
-
 class RedWirePgoClient:
     """Minimal zero-dependency RedWire binary TCP client (v1 + QueueStream)."""
-
     MAGIC = 0xFE
     MINOR = 0x01
     HDR_SIZE = 16
@@ -61,7 +56,6 @@ class RedWirePgoClient:
     KIND_QUEUE_PUSH = 0x36
     FEATURE_PARAMS = 0x01
     FEATURE_QUEUE_STREAM = 0x10
-
     def __init__(self, host: str, port: int, timeout: float = 30.0):
         self._corr = 0
         self._next_sid = 0
@@ -73,13 +67,11 @@ class RedWirePgoClient:
         except BaseException:
             self.close()
             raise
-
     def close(self) -> None:
         try:
             self.s.close()
         except OSError:
             pass
-
     def _recv_exact(self, n: int) -> bytes:
         buf = bytearray(n)
         view = memoryview(buf)
@@ -89,18 +81,15 @@ class RedWirePgoClient:
                 raise EOFError("unexpected EOF on RedWire socket")
             view = view[got:]
         return bytes(buf)
-
     def _send(self, kind: int, payload: bytes, stream_id: int = 0, flags: int = 0) -> int:
         self._corr += 1
         hdr = pack("<IBBHQ", self.HDR_SIZE + len(payload), kind, flags, stream_id, self._corr)
         self.s.sendall(hdr + payload)
         return self._corr
-
     def _recv(self) -> tuple[int, int, int, int, bytes]:
         length, kind, flags, sid, corr = unpack("<IBBHQ", self._recv_exact(self.HDR_SIZE))
         payload = self._recv_exact(length - self.HDR_SIZE) if length > self.HDR_SIZE else b""
         return kind, flags, sid, corr, payload
-
     def _handshake(self) -> None:
         self.s.sendall(bytes([self.MAGIC, self.MINOR]))
         hello = json.dumps(
@@ -119,7 +108,6 @@ class RedWirePgoClient:
         kind, _, _, _, payload = self._recv()
         if kind != self.KIND_AUTH_OK:
             raise RuntimeError(f"expected AuthOk, got 0x{kind:02x}: {payload[:120]!r}")
-
     @staticmethod
     def _decode_event_push(raw: bytes) -> list[tuple[int, int, str, str | bytes]]:
         pos = 1
@@ -139,7 +127,6 @@ class RedWirePgoClient:
             pos += plen
             out.append((mid, dcount, did, pbytes.decode("utf-8") if pkind in (0, 2) else pbytes))
         return out
-
     def query(self, sql: str) -> list[dict]:
         sql_b = sql.encode("utf-8")
         corr = self._send(self.KIND_QWP, pack("<I", len(sql_b)) + sql_b + pack("<I", 0))
@@ -160,7 +147,6 @@ class RedWirePgoClient:
             if obj.get("ok") is False or obj.get("error"):
                 raise RuntimeError(f"RedDB query error: {str(obj)[:200]}")
             return [r.get("values", r) for r in obj.get("result", {}).get("records", [])]
-
     def queue_push(self, queue: str, payloads: list[str]) -> list[int]:
         qb = queue.encode("utf-8")
         parts = [pack("<BBH", 1, 0, len(qb)), qb, pack("<H", len(payloads))]
@@ -180,7 +166,6 @@ class RedWirePgoClient:
                 raise RuntimeError(f"QueuePush failed: kind=0x{kind:02x} {rpayload[:160]!r}")
             _, cnt = unpack("<BH", rpayload[:3])
             return list(unpack(f"<{cnt}Q", rpayload[3 : 3 + cnt * 8]))
-
     def queue_ack(self, queue: str, group: str, mids: list[int], sid: int = 0, refill: bool = True) -> int:
         qb, gb = queue.encode("utf-8"), group.encode("utf-8")
         body = (
@@ -201,7 +186,6 @@ class RedWirePgoClient:
                 raise RuntimeError(f"QueueAck failed: kind=0x{kind:02x} {rpayload[:160]!r}")
             _, acked = unpack("<BH", rpayload[:3])
             return acked
-
     def queue_subscribe(self, queue: str, group: str, consumer: str, credits: int = 64, max_batch: int = 32) -> int:
         self._next_sid += 1
         sid = self._next_sid
@@ -226,7 +210,6 @@ class RedWirePgoClient:
             if kind != self.KIND_OPEN_ACK:
                 raise RuntimeError(f"QueueSubscribe failed: kind=0x{kind:02x} {rpayload[:160]!r}")
             return sid
-
     def next_push_batch(self, timeout: float = 5.0) -> list[tuple[int, int, str, str | bytes]]:
         if self._inbox:
             return self._inbox.popleft()[1]
@@ -238,7 +221,6 @@ class RedWirePgoClient:
                     return self._decode_event_push(rpayload)
         finally:
             self.s.settimeout(30.0)
-
     def queue_unsubscribe(self, sid: int) -> None:
         self._send(self.KIND_STREAM_CANCEL, b"", stream_id=sid)
         self._inbox = deque((s, b) for (s, b) in self._inbox if s != sid)
@@ -252,7 +234,6 @@ class RedWirePgoClient:
             pass
         finally:
             self.s.settimeout(30.0)
-
 def http_query(conn: http.client.HTTPConnection, sql: str, accept: str = "application/json") -> bytes:
     body = json.dumps({"query": sql}).encode("utf-8")
     conn.request(
@@ -266,7 +247,6 @@ def http_query(conn: http.client.HTTPConnection, sql: str, accept: str = "applic
     if resp.status >= 400:
         raise RuntimeError(f"HTTP /query failed ({resp.status}): {data[:240]!r}")
     return data
-
 def wait_for_health(http_port: int, timeout_s: float = 45.0) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -282,7 +262,6 @@ def wait_for_health(http_port: int, timeout_s: float = 45.0) -> None:
             pass
         time.sleep(0.15)
     raise RuntimeError(f"red server did not become healthy on 127.0.0.1:{http_port} within {timeout_s}s")
-
 def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
     scale = 0.25 if quick else 1.0
     n_single_ins = max(40, int(400 * scale))
@@ -293,7 +272,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
     n_queue_msgs = max(120, int(1000 * scale))
     n_fanout_msgs = max(96, int(600 * scale))
     workers = 2 if quick else 4
-
     t0 = time.monotonic()
     rw = RedWirePgoClient("127.0.0.1", wire_port)
     try:
@@ -302,13 +280,11 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
             "id INT PRIMARY KEY, customer_id INT, region TEXT, amount INT, status TEXT)"
         )
         rw.query("CREATE INDEX idx_pgo_orders_cust ON pgo_orders (customer_id)")
-
         for i in range(1, n_single_ins + 1):
             rw.query(
                 f"INSERT INTO pgo_orders (id, customer_id, region, amount, status) "
                 f"VALUES ({i}, {i % 64}, 'r{i % 8}', {(i * 17) % 1000}, 'open')"
             )
-
         next_id = n_single_ins + 1
         for _ in range(n_batch_groups):
             vals = []
@@ -322,9 +298,7 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
                 "INSERT INTO pgo_orders (id, customer_id, region, amount, status) VALUES "
                 + ", ".join(vals)
             )
-
         total_rows = next_id - 1
-
         def mixed_worker(wid: int) -> None:
             c = RedWirePgoClient("127.0.0.1", wire_port)
             try:
@@ -336,11 +310,9 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
                         c.query(f"SELECT id, customer_id, amount, status FROM pgo_orders WHERE id = {rid}")
             finally:
                 c.close()
-
         with cf.ThreadPoolExecutor(max_workers=workers) as pool:
             for fut in [pool.submit(mixed_worker, w) for w in range(workers)]:
                 fut.result()
-
         for _ in range(max(4, int(12 * scale))):
             rw.query(
                 "SELECT region, COUNT(*) AS cnt, SUM(amount) AS total "
@@ -351,7 +323,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
             )
         rw.query(f"DELETE FROM pgo_orders WHERE id > {total_rows - 20}")
         print(f"[pgo-train] phase 1 (OLTP SQL + scans) done in {time.monotonic() - t0:.2f}s", flush=True)
-
         t1 = time.monotonic()
         rw.query("CREATE KV pgo_kv")
         http_conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=15.0)
@@ -375,11 +346,9 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
         finally:
             http_conn.close()
         print(f"[pgo-train] phase 2 (KV + HTTP JSON/TOON + /metrics) done in {time.monotonic() - t1:.2f}s", flush=True)
-
         t2 = time.monotonic()
         rw.query("CREATE QUEUE pgo_work WORK LEASE_DURABILITY VOLATILE")
         rw.query("QUEUE GROUP CREATE pgo_work workers")
-
         sid = rw.queue_subscribe("pgo_work", "workers", "c0", credits=64, max_batch=32)
         pushed = 0
         chunk = 32
@@ -387,7 +356,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
             n = min(chunk, n_queue_msgs - pushed)
             rw.queue_push("pgo_work", [f"work-msg-{pushed + j}-{'x' * 64}" for j in range(n)])
             pushed += n
-
         drained = 0
         while drained < n_queue_msgs:
             batch = rw.next_push_batch(timeout=10.0)
@@ -396,7 +364,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
                 rw.queue_ack("pgo_work", "workers", mids, sid=sid, refill=True)
                 drained += len(mids)
         rw.queue_unsubscribe(sid)
-
         rw.query("CREATE QUEUE pgo_fanout FANOUT LEASE_DURABILITY VOLATILE")
         rw.query("QUEUE GROUP CREATE pgo_fanout grp_a")
         rw.query("QUEUE GROUP CREATE pgo_fanout grp_b")
@@ -405,7 +372,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
             n = min(chunk, n_fanout_msgs - fp)
             rw.queue_push("pgo_fanout", [f"fanout-evt-{fp + j}-{'y' * 64}" for j in range(n)])
             fp += n
-
         for grp in ("grp_a", "grp_b"):
             fsid = rw.queue_subscribe("pgo_fanout", grp, f"fc-{grp}", credits=64, max_batch=32)
             got = 0
@@ -416,7 +382,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
                     rw.queue_ack("pgo_fanout", grp, mids, sid=fsid, refill=True)
                     got += len(mids)
             rw.queue_unsubscribe(fsid)
-
         rw.query("QUEUE GROUP SEEK pgo_fanout grp_a TO EARLIEST")
         rsid = rw.queue_subscribe("pgo_fanout", "grp_a", "replay-c0", credits=64, max_batch=32)
         replayed = 0
@@ -430,7 +395,6 @@ def run_training_corpus(http_port: int, wire_port: int, quick: bool) -> None:
         print(f"[pgo-train] phase 3 (Queues + Binary RedWire + Fanout Replay) done in {time.monotonic() - t2:.2f}s", flush=True)
     finally:
         rw.close()
-
 def main() -> int:
     ap = argparse.ArgumentParser(description="Clean-room PGO training harness for red server")
     ap.add_argument("binary", help="Path to the instrumented `red` binary")
@@ -439,11 +403,9 @@ def main() -> int:
     ap.add_argument("--quick", action="store_true", help="Reduced corpus (~25% volume) for emulated runs")
     ap.add_argument("--require-profraw", action="store_true", help="Fail if no non-empty *.profraw files are produced")
     args = ap.parse_args()
-
     os.makedirs(args.profile_dir, exist_ok=True)
     http_port = pick_free_port()
     wire_port = pick_free_port()
-
     with tempfile.TemporaryDirectory(prefix="reddb-pgo-data-") as data_dir:
         db_path = os.path.join(data_dir, "pgo_train.rdb")
         cmd = []
@@ -465,7 +427,6 @@ def main() -> int:
         )
         env = os.environ.copy()
         env["LLVM_PROFILE_FILE"] = os.path.join(os.path.abspath(args.profile_dir), "red-%p-%m.profraw")
-
         started = time.monotonic()
         print(f"[pgo-train] launching: {' '.join(cmd)}", flush=True)
         proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -489,7 +450,6 @@ def main() -> int:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
-
     profraws = sorted(glob.glob(os.path.join(args.profile_dir, "*.profraw")))
     total_bytes = sum(os.path.getsize(p) for p in profraws)
     elapsed = time.monotonic() - started
@@ -502,6 +462,5 @@ def main() -> int:
         sys.stderr.write("[pgo-train] ERROR: expected non-empty *.profraw output\n")
         return 1
     return 0
-
 if __name__ == "__main__":
     raise SystemExit(main())

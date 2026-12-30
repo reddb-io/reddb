@@ -21,7 +21,7 @@ fn boot_with_workers(
     if let Some(workers) = workers {
         server = server.with_http_execution_workers(workers);
     }
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap().to_string();
     let server_clone = server.clone();
     thread::spawn(move || {
@@ -32,7 +32,7 @@ fn boot_with_workers(
 }
 
 fn send_get(addr: &str, path: &str, read_timeout: Duration) -> (String, Instant) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(read_timeout)).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
     let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -58,7 +58,7 @@ fn send_query(addr: &str, read_timeout: Duration) -> (String, Instant) {
         "POST /query HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(read_timeout)).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
     tcp.write_all(request.as_bytes()).unwrap();
@@ -75,57 +75,33 @@ fn handler_deadline_emits_503_then_recovers() {
     let handler_timeout = Duration::from_millis(200);
     let inject_ms: u64 = 500;
     let slack = Duration::from_millis(1_500);
-
     let (_db, addr, server) = boot(handler_timeout);
     server.set_test_slow_inject_ms(inject_ms);
-
     let start = Instant::now();
     let (resp, done) = send_health(&addr, Duration::from_secs(5));
     let elapsed = done.duration_since(start);
-    assert!(
-        resp.starts_with("HTTP/1.1 503"),
-        "expected 503 status line, got: {resp:?}"
-    );
+    assert!(resp.starts_with("HTTP/1.1 503"));
     let resp_lower = resp.to_ascii_lowercase();
-    assert!(
-        resp_lower.contains("connection: close"),
-        "expected Connection: close, got: {resp:?}"
-    );
-    assert!(
-        !resp_lower.contains("retry-after:"),
-        "deadline-503 should not carry Retry-After, got: {resp:?}"
-    );
-    assert!(
-        elapsed <= Duration::from_millis(inject_ms) + slack,
-        "handler exit too slow: {elapsed:?}"
-    );
+    assert!(resp_lower.contains("connection: close"));
+    assert!(!resp_lower.contains("retry-after:"));
+    assert!(elapsed <= Duration::from_millis(inject_ms) + slack);
     for _ in 0..100 {
         if server.http_limiter().current() == 0 {
             break;
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        server.http_limiter().current(),
-        0,
-        "permit should drop when handler exits"
-    );
+    assert_eq!(server.http_limiter().current(), 0);
     server.set_test_slow_inject_ms(0);
     let (resp2, _) = send_health(&addr, Duration::from_secs(5));
-    assert!(
-        resp2.starts_with("HTTP/1.1 2"),
-        "subsequent request should succeed, got: {resp2:?}"
-    );
+    assert!(resp2.starts_with("HTTP/1.1 2"));
 }
 
 #[test]
 fn fast_request_unaffected_by_deadline() {
     let (_db, addr, _server) = boot(Duration::from_secs(30));
     let (resp, _) = send_health(&addr, Duration::from_secs(5));
-    assert!(
-        resp.starts_with("HTTP/1.1 2"),
-        "fast request should succeed, got: {resp:?}"
-    );
+    assert!(resp.starts_with("HTTP/1.1 2"));
 }
 
 #[test]
@@ -136,11 +112,8 @@ fn one_late_statement_leaves_the_server_ready() {
     assert!(timed_out.contains("handler_deadline_exceeded"));
     for path in ["/health/ready", "/health/startup"] {
         let (ready, _) = send_get(&addr, path, Duration::from_secs(5));
-        assert!(ready.starts_with("HTTP/1.1 200"), "{path}: {ready:?}");
-        assert!(
-            ready.contains("overdue_executions") && ready.contains("HTTP POST /query"),
-            "{path}: {ready:?}"
-        );
+        assert!(ready.starts_with("HTTP/1.1 200"));
+        assert!(ready.contains("overdue_executions") && ready.contains("HTTP POST /query"));
     }
     server.set_test_slow_inject_ms(0);
 }
@@ -150,21 +123,15 @@ fn late_statements_in_every_place_make_readiness_fail_until_one_finishes() {
     let (_db, addr, server) = boot_with_workers(Duration::from_millis(200), Some(1));
     server.set_test_slow_inject_ms(u64::MAX);
     let (timed_out, _) = send_query(&addr, Duration::from_secs(5));
-    assert!(
-        timed_out.starts_with("HTTP/1.1 503"),
-        "query should exceed the handler deadline: {timed_out:?}"
-    );
+    assert!(timed_out.starts_with("HTTP/1.1 503"));
     assert!(timed_out.contains("handler_deadline_exceeded"));
     let unready = (0..20)
         .map(|_| send_health_ready(&addr, Duration::from_secs(5)).0)
         .find(|answer| !answer.contains("deadline expired during engine execution"))
-        .expect("every readiness probe passed the deadline itself");
-    assert!(
-        unready.starts_with("HTTP/1.1 503"),
-        "readiness must fail after query execution stops making progress: {unready:?}"
-    );
+        .expect("");
+    assert!(unready.starts_with("HTTP/1.1 503"));
     assert!(unready.contains("handler_deadline_exceeded"));
-    assert!(unready.contains(r#""status":"unready""#), "{unready:?}");
+    assert!(unready.contains(r#""status":"unready""#));
     server.set_test_slow_inject_ms(0);
     for _ in 0..100 {
         let (ready, _) = send_health_ready(&addr, Duration::from_secs(5));
@@ -173,5 +140,5 @@ fn late_statements_in_every_place_make_readiness_fail_until_one_finishes() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    panic!("readiness did not recover after query progress resumed");
+    panic!();
 }

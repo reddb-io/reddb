@@ -110,7 +110,6 @@ impl RedDBRuntime {
         inner.filter = None;
         Ok(())
     }
-
     pub(super) fn execute_correlated_scalar_projection(
         &self,
         table: &TableQuery,
@@ -133,8 +132,8 @@ impl RedDBRuntime {
                 unreachable!("correlated scalar is a subquery");
             };
             let QueryExpr::Table(mut inner) = *query.query.clone() else {
-                return Err(RedDBError::Query(
-                    "correlated scalar SELECT requires a single inner relation".into(),
+                return Err(RedDBError::query(
+                    "correlated scalar SELECT requires a single inner relation",
                 ));
             };
             let [SelectItem::Expr {
@@ -142,8 +141,8 @@ impl RedDBRuntime {
                 alias: inner_alias,
             }] = &inner.select_items[..]
             else {
-                return Err(RedDBError::Query(
-                    "scalar subquery must return exactly one column".into(),
+                return Err(RedDBError::query(
+                    "scalar subquery must return exactly one column",
                 ));
             };
             let label = alias
@@ -157,7 +156,6 @@ impl RedDBRuntime {
                     Expr::FunctionCall { name, .. } => name.to_ascii_lowercase(),
                     _ => "?column?".into(),
                 });
-
             let inner_relation = Relation::new(self, &inner)?;
             if inner_relation.is_select() {
                 let select = self.scalar_select_from_view(
@@ -177,7 +175,6 @@ impl RedDBRuntime {
                 projections.push((index, label, select));
                 continue;
             }
-
             let mut inner_columns = BTreeSet::new();
             let mut invalid_scope = false;
             let local = inner.alias.as_deref().unwrap_or(&inner.table);
@@ -208,13 +205,12 @@ impl RedDBRuntime {
                     classify_column(&order.field);
                 }
             }
-            if !ordinary_table(&inner) || nested || invalid_scope || inner.as_of.is_some() {
-                return Err(RedDBError::Query(
-                    "unsupported correlated scalar SELECT input".into(),
-                ));
-            }
+            crate::bail_if!(
+                !ordinary_table(&inner) || nested || invalid_scope || inner.as_of.is_some(),
+                RedDBError::query("unsupported correlated scalar SELECT input")
+            );
             self.check_query_privilege(&QueryExpr::Table(inner.clone()))
-                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+                .map_err(|error| crate::err!(Query, "permission denied: {error}"))?;
             inner = if let Some(authorized) = self.authorize_relational_table_select_with_columns(
                 inner.clone(),
                 frame,
@@ -231,38 +227,35 @@ impl RedDBRuntime {
         if projections.is_empty() {
             return Ok(None);
         }
-        if !ordinary_table(table)
-            || table.distinct
-            || !table.distinct_on.is_empty()
-            || !table.grouping_sets.is_empty()
-            || !table.group_by_exprs.is_empty()
-            || !table.group_by.is_empty()
-            || table.having.is_some()
-            || table.having_expr.is_some()
-            || table.expand.is_some()
-            || table.sessionize.is_some()
-            || table.as_of.is_some()
-            || has_aggregate_projections(&effective_table_projections(table))
-            || table
-                .select_items
-                .iter()
-                .any(|item| matches!(item, SelectItem::Wildcard))
-        {
-            return Err(RedDBError::Query(
-                "unsupported outer SELECT with a correlated scalar projection".into(),
-            ));
-        }
-        if !outer_relation.has_known_columns() {
-            return Err(RedDBError::Query(
-                "correlated scalar SELECT requires a declared outer table".into(),
-            ));
-        }
+        crate::bail_if!(
+            !ordinary_table(table)
+                || table.distinct
+                || !table.distinct_on.is_empty()
+                || !table.grouping_sets.is_empty()
+                || !table.group_by_exprs.is_empty()
+                || !table.group_by.is_empty()
+                || table.having.is_some()
+                || table.having_expr.is_some()
+                || table.expand.is_some()
+                || table.sessionize.is_some()
+                || table.as_of.is_some()
+                || has_aggregate_projections(&effective_table_projections(table))
+                || table
+                    .select_items
+                    .iter()
+                    .any(|item| matches!(item, SelectItem::Wildcard)),
+            RedDBError::query("unsupported outer SELECT with a correlated scalar projection")
+        );
+        crate::bail_if!(
+            !outer_relation.has_known_columns(),
+            RedDBError::query("correlated scalar SELECT requires a declared outer table")
+        );
         for name in &outer_columns {
-            if outer_relation.has(name) == Has::No {
-                return Err(RedDBError::Query(format!(
-                    "unknown column {relation}.{name}"
-                )));
-            }
+            crate::bail_if!(
+                outer_relation.has(name) == Has::No,
+                Query,
+                "unknown column {relation}.{name}"
+            );
         }
         for order in &table.order_by {
             let mut uses_scalar = false;
@@ -284,14 +277,12 @@ impl RedDBRuntime {
             } else {
                 check(&order.field);
             }
-            if uses_scalar {
-                return Err(RedDBError::Query(
-                    "ordering by a correlated scalar projection is unsupported".into(),
-                ));
-            }
+            crate::bail_if!(
+                uses_scalar,
+                RedDBError::query("ordering by a correlated scalar projection is unsupported")
+            );
         }
         self.check_table_column_projection_authz_with_columns(table, frame, outer_columns.clone())?;
-
         let mut outer = table.clone();
         outer.columns.clear();
         for (index, label, _) in &projections {
@@ -349,8 +340,7 @@ impl RedDBRuntime {
                             .iter()
                             .map(|column| outer_row.get(column).cloned().unwrap_or(Value::Null))
                             .collect();
-                        let bound = bind(select, &values)
-                            .map_err(|error| RedDBError::Query(error.to_string()))?;
+                        let bound = bind(select, &values).map_err(RedDBError::query)?;
                         let QueryExpr::Table(mut bound) = bound else {
                             unreachable!("a scalar SELECT over a view reads one relation");
                         };
@@ -366,11 +356,10 @@ impl RedDBRuntime {
                     }
                 };
                 let mut scalar = first_column_values(inner_result)?;
-                if scalar.len() > 1 {
-                    return Err(RedDBError::Query(
-                        "scalar subquery returned more than one row".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    scalar.len() > 1,
+                    RedDBError::query("scalar subquery returned more than one row")
+                );
                 values[*index] = scalar.pop().unwrap_or(Value::Null);
             }
             *row = UnifiedRecord::with_schema(Arc::clone(&schema), values);
@@ -378,7 +367,6 @@ impl RedDBRuntime {
         result.pre_serialized_json = None;
         Ok(Some(result))
     }
-
     fn scalar_select_from_view(
         &self,
         outer: &TableQuery,
@@ -387,16 +375,14 @@ impl RedDBRuntime {
         outer_query: &QueryExpr,
         frame: &dyn ReadFrame,
     ) -> RedDBResult<ScalarSelect> {
-        if inner.as_of.is_some()
-            || !matches!(
-                inner.source,
-                None | Some(TableSource::Name(_) | TableSource::Subquery(_))
-            )
-        {
-            return Err(RedDBError::Query(
-                "unsupported correlated scalar SELECT input".into(),
-            ));
-        }
+        crate::bail_if!(
+            inner.as_of.is_some()
+                || !matches!(
+                    inner.source,
+                    None | Some(TableSource::Name(_) | TableSource::Subquery(_))
+                ),
+            RedDBError::query("unsupported correlated scalar SELECT input")
+        );
         let mut outer_columns = Vec::new();
         let mut select = replace_outer_columns(outer, inner, |column| {
             outer_columns.push(column.to_owned());
@@ -408,7 +394,7 @@ impl RedDBRuntime {
         let is_plain = |table: &TableQuery| table.as_of.is_none() && table.expand.is_none();
         let rows = if let Some(behind) = self.select_behind_view(relation, &select, is_plain)? {
             self.check_query_privilege(&QueryExpr::Table(behind.clone()))
-                .map_err(|error| RedDBError::Query(format!("permission denied: {error}")))?;
+                .map_err(|error| crate::err!(Query, "permission denied: {error}"))?;
             let authorized = self.authorize_relational_table_select_with_columns(
                 behind.clone(),
                 frame,

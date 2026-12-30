@@ -13,7 +13,6 @@ impl<'a> Parser<'a> {
         let collection = self.parse_collection_name()?;
         self.expect(Token::Similar)?;
         self.expect(Token::To)?;
-
         let query_vector = self.parse_vector_operand()?;
         let mut mode = None;
         let mut filter: Option<MetadataFilter> = None;
@@ -26,12 +25,10 @@ impl<'a> Parser<'a> {
             if self.consume(&Token::Where)? {
                 filter = Some(self.parse_vector_where()?);
             } else if self.consume(&Token::Mode)? {
-                if mode.is_some() {
-                    return Err(ParseError::new(
-                        "duplicate vector MODE clause".to_string(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    mode.is_some(),
+                    ParseError::new("duplicate vector MODE clause".to_string(), self.position(),)
+                );
                 mode = Some(self.parse_vector_search_mode()?);
             } else if self.consume(&Token::Metric)? {
                 metric = Some(self.parse_distance_metric()?);
@@ -63,7 +60,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         self.finish_vector_parameters()?;
         Ok(QueryExpr::Vector(VectorQuery {
             mode: mode.unwrap_or_default(),
@@ -78,7 +74,6 @@ impl<'a> Parser<'a> {
             threshold,
         }))
     }
-
     pub(super) fn finish_vector_parameters(&mut self) -> Result<(), ParseError> {
         let slots = std::mem::take(&mut self.vector_params);
         if let Some(searches) = &mut self.vector_bindings {
@@ -94,7 +89,6 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
     fn parse_vector_limit(&mut self) -> Result<usize, ParseError> {
         self.vector_params.limit = self.optional_param_slot("VECTOR SEARCH LIMIT")?;
         match self.vector_params.limit {
@@ -102,13 +96,11 @@ impl<'a> Parser<'a> {
             None => Ok(self.parse_integer()? as usize),
         }
     }
-
     pub(super) fn parse_vector_where(&mut self) -> Result<MetadataFilter, ParseError> {
         self.vector_filter_values = 0;
         self.vector_params.filter.clear();
         self.parse_metadata_filter()
     }
-
     fn filter_parameter(&mut self) -> Result<bool, ParseError> {
         let position = self.vector_filter_values;
         self.vector_filter_values += 1;
@@ -118,7 +110,6 @@ impl<'a> Parser<'a> {
         self.vector_params.filter.push((position, index));
         Ok(true)
     }
-
     pub(super) fn parse_vector_search_mode(&mut self) -> Result<VectorSearchMode, ParseError> {
         if self.consume_ident_ci("EXACT")? {
             Ok(VectorSearchMode::Exact)
@@ -132,7 +123,6 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     pub(super) fn parse_vector_operand(&mut self) -> Result<VectorSource, ParseError> {
         if let Some(index) = self.optional_param_slot("VECTOR SEARCH vector")? {
             self.vector_params.vector = Some(index);
@@ -140,7 +130,6 @@ impl<'a> Parser<'a> {
         }
         self.parse_vector_source()
     }
-
     pub fn parse_vector_source(&mut self) -> Result<VectorSource, ParseError> {
         match self.peek() {
             Token::LBracket => {
@@ -197,7 +186,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn vector_source_starts_subquery(&self) -> bool {
         matches!(
             self.peek(),
@@ -209,40 +197,31 @@ impl<'a> Parser<'a> {
                 | Token::Hybrid
         )
     }
-
     pub fn parse_metadata_filter(&mut self) -> Result<MetadataFilter, ParseError> {
         self.parse_metadata_or_expr()
     }
-
     fn parse_metadata_or_expr(&mut self) -> Result<MetadataFilter, ParseError> {
         let mut left = self.parse_metadata_and_expr()?;
-
         while self.consume(&Token::Or)? {
             let right = self.parse_metadata_and_expr()?;
             left = MetadataFilter::Or(vec![left, right]);
         }
-
         Ok(left)
     }
-
     fn parse_metadata_and_expr(&mut self) -> Result<MetadataFilter, ParseError> {
         let mut left = self.parse_metadata_primary()?;
-
         while self.consume(&Token::And)? {
             let right = self.parse_metadata_primary()?;
             left = MetadataFilter::And(vec![left, right]);
         }
-
         Ok(left)
     }
-
     fn parse_metadata_primary(&mut self) -> Result<MetadataFilter, ParseError> {
         if self.consume(&Token::LParen)? {
             let expr = self.parse_metadata_filter()?;
             self.expect(Token::RParen)?;
             return Ok(expr);
         }
-
         if matches!(self.peek(), Token::Ident(name) if is_vector_geo_distance_function(name)) {
             return self.parse_metadata_geo_radius();
         }
@@ -300,7 +279,6 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     fn parse_metadata_geo_radius(&mut self) -> Result<MetadataFilter, ParseError> {
         let function = self.expect_ident()?;
         self.expect(Token::LParen)?;
@@ -310,20 +288,15 @@ impl<'a> Parser<'a> {
         self.expect(Token::Comma)?;
         let center_lon = self.parse_geo_number(&function)?;
         self.expect(Token::RParen)?;
-        if !self.consume(&Token::Le)? && !self.consume(&Token::Lt)? {
-            return Err(ParseError::expected(
-                vec!["<", "<="],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Le)? && !self.consume(&Token::Lt)?,
+            ParseError::expected(vec!["<", "<="], self.peek(), self.position(),)
+        );
         let radius_km = self.parse_geo_number(&function)?;
-        if radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
-            return Err(ParseError::new(
-                format!("{function} radius must be > 0"),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            radius_km.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater),
+            ParseError::new(format!("{function} radius must be > 0"), self.position(),)
+        );
         Ok(MetadataFilter::GeoRadius {
             key: field,
             center_lat,
@@ -331,17 +304,13 @@ impl<'a> Parser<'a> {
             radius_km,
         })
     }
-
     fn parse_geo_number(&mut self, function: &str) -> Result<f64, ParseError> {
-        if matches!(self.peek(), Token::Dollar | Token::Question) {
-            return Err(ParseError::new(
+        crate::bail_if!(matches!(self.peek(), Token::Dollar | Token::Question), ParseError::new(
                 format!("{function} in VECTOR SEARCH takes no parameters, write its numbers in the statement"),
                 self.position(),
             ));
-        }
         self.parse_float()
     }
-
     fn parse_metadata_value(&mut self) -> Result<MetadataValue, ParseError> {
         if self.filter_parameter()? {
             return Ok(MetadataValue::Null);
@@ -379,7 +348,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_metadata_value_list(&mut self) -> Result<Vec<MetadataValue>, ParseError> {
         let mut values = Vec::new();
         loop {
@@ -390,7 +358,6 @@ impl<'a> Parser<'a> {
         }
         Ok(values)
     }
-
     pub fn parse_distance_metric(&mut self) -> Result<DistanceMetric, ParseError> {
         match self.peek() {
             Token::L2 => {
@@ -438,11 +405,9 @@ fn is_vector_geo_distance_function(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn parse_query(input: &str) -> Result<QueryExpr, ParseError> {
         crate::parser::parse(input).map(|query| query.query)
     }
-
     #[test]
     fn a_vector_plan_requires_binding_before_execution() {
         for sql in [
@@ -452,12 +417,11 @@ mod tests {
             "VECTOR SEARCH v SIMILAR TO [1] LIMIT $1",
         ] {
             let message = parse_query(sql).expect_err(sql).to_string();
-            assert!(message.contains("expects 1, got 0"), "{message}");
+            assert!(message.contains("expects 1, got 0"));
             let (_, slots) = crate::parser::parse_for_binding(sql).expect(sql);
             assert_eq!(slots.indices().collect::<Vec<_>>(), vec![0]);
         }
     }
-
     #[test]
     fn vector_conditions_take_numbers_with_a_sign() {
         let query = parse_query(
@@ -465,23 +429,22 @@ mod tests {
         )
         .unwrap();
         let QueryExpr::Vector(query) = query else {
-            panic!("expected a vector query");
+            panic!();
         };
         let filter = format!("{:?}", query.filter);
         for part in ["Integer(-4)", "Float(-2.5)", "Integer(3)", "Integer(-1)"] {
-            assert!(filter.contains(part), "{part}: {filter}");
+            assert!(filter.contains(part));
         }
         let error = parse_query("VECTOR SEARCH v SIMILAR TO [1.0] WHERE a = -'x'")
             .expect_err("a sign before a text")
             .to_string();
-        assert!(error.contains("number after sign"), "{error}");
+        assert!(error.contains("number after sign"));
     }
-
     #[test]
     fn a_vector_condition_can_ask_for_a_missing_value() {
         let sql = "VECTOR SEARCH v SIMILAR TO [1.0] WHERE a IS NULL OR b IS NOT NULL";
         let QueryExpr::Vector(query) = parse_query(sql).unwrap() else {
-            panic!("expected a vector query");
+            panic!();
         };
         let expected = MetadataFilter::Or(vec![
             MetadataFilter::NotExists("a".into()),
@@ -493,10 +456,9 @@ mod tests {
         );
         for condition in ["a IS", "a IS NOT", "a IS 1", "a IS NOT 'x'"] {
             let sql = format!("VECTOR SEARCH v SIMILAR TO [1.0] WHERE {condition}");
-            assert!(parse_query(&sql).is_err(), "{sql}");
+            assert!(parse_query(&sql).is_err());
         }
     }
-
     #[test]
     fn geo_distance_names_itself_when_it_gets_a_parameter() {
         for condition in [
@@ -506,19 +468,14 @@ mod tests {
         ] {
             let sql = format!("VECTOR SEARCH v SIMILAR TO $1 WHERE {condition}");
             let error = parse_query(&sql).expect_err(&sql).to_string();
-            assert!(
-                error.contains("GEO_DISTANCE in VECTOR SEARCH takes no parameters"),
-                "{sql}: {error}"
-            );
+            assert!(error.contains("GEO_DISTANCE in VECTOR SEARCH takes no parameters"));
         }
     }
-
     #[test]
     fn vector_query_uses_defaults_for_bare_identifier_source() {
         let query = parse_query("VECTOR SEARCH embeddings SIMILAR TO nearest_neighbor").unwrap();
-
         let QueryExpr::Vector(vector) = query else {
-            panic!("expected vector query");
+            panic!();
         };
         assert_eq!(vector.collection, "embeddings");
         assert_eq!(vector.k, 10);
@@ -532,14 +489,13 @@ mod tests {
             VectorSource::Text(text) if text == "nearest_neighbor"
         ));
     }
-
     #[test]
     fn vector_query_parses_reference_sources_and_k_alias() {
         let query =
             parse_query("VECTOR SEARCH embeddings SIMILAR TO docs(42) INCLUDE METADATA K = 7")
                 .unwrap();
         let QueryExpr::Vector(vector) = query else {
-            panic!("expected vector query");
+            panic!();
         };
         assert_eq!(vector.k, 7);
         assert!(vector.include_metadata);
@@ -550,11 +506,10 @@ mod tests {
                 vector_id,
             } if collection == "docs" && vector_id == 42
         ));
-
         let query =
             parse_query("VECTOR SEARCH embeddings SIMILAR TO (archive, 99) LIMIT 4").unwrap();
         let QueryExpr::Vector(vector) = query else {
-            panic!("expected vector query");
+            panic!();
         };
         assert_eq!(vector.k, 4);
         assert!(matches!(
@@ -565,26 +520,23 @@ mod tests {
             } if collection == "archive" && vector_id == 99
         ));
     }
-
     #[test]
     fn vector_query_parses_subquery_source() {
         let query =
             parse_query("VECTOR SEARCH docs SIMILAR TO (SELECT id FROM seeds) LIMIT 2").unwrap();
-
         let QueryExpr::Vector(vector) = query else {
-            panic!("expected vector query");
+            panic!();
         };
         assert_eq!(vector.collection, "docs");
         assert_eq!(vector.k, 2);
         match vector.query_vector {
             VectorSource::Subquery(expr) => match *expr {
                 QueryExpr::Table(table) => assert_eq!(table.table, "seeds"),
-                other => panic!("expected table subquery, got {other:?}"),
+                other => panic!("{other:?}"),
             },
-            other => panic!("expected subquery source, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn vector_query_parses_filter_sets_metric_threshold_and_includes() {
         let query = parse_query(
@@ -593,9 +545,8 @@ mod tests {
              AND archived = false METRIC DOT THRESHOLD 0.25 INCLUDE VECTORS LIMIT 3",
         )
         .unwrap();
-
         let QueryExpr::Vector(vector) = query else {
-            panic!("expected vector query");
+            panic!();
         };
         assert_eq!(vector.k, 3);
         assert_eq!(vector.metric, Some(DistanceMetric::InnerProduct));
@@ -604,9 +555,8 @@ mod tests {
         assert!(
             matches!(vector.query_vector, VectorSource::Literal(values) if values == vec![0.1, 0.2])
         );
-
         let Some(MetadataFilter::And(and_parts)) = vector.filter else {
-            panic!("expected AND filter");
+            panic!();
         };
         assert_eq!(and_parts.len(), 2);
         match &and_parts[0] {
@@ -617,8 +567,8 @@ mod tests {
                     MetadataFilter::In(field, values)
                         if field == "source"
                             && values == &vec![
-                                MetadataValue::String("nmap".to_string()),
-                                MetadataValue::String("nessus".to_string())
+                                MetadataValue::String("nmap".into()),
+                                MetadataValue::String("nessus".into())
                             ]
                 ));
                 assert!(matches!(
@@ -628,14 +578,13 @@ mod tests {
                             && values == &vec![MetadataValue::Integer(1), MetadataValue::Integer(2)]
                 ));
             }
-            other => panic!("expected OR filter, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert!(matches!(
             &and_parts[1],
             MetadataFilter::Eq(field, MetadataValue::Bool(false)) if field == "archived"
         ));
     }
-
     #[test]
     fn metadata_filter_parses_comparisons_and_contains() {
         let query = parse_query(
@@ -643,12 +592,11 @@ mod tests {
              WHERE score < 0.7 OR rank >= 10 AND title CONTAINS 'redis'",
         )
         .unwrap();
-
         let QueryExpr::Vector(vector) = query else {
-            panic!("expected vector query");
+            panic!();
         };
         let Some(MetadataFilter::Or(or_parts)) = vector.filter else {
-            panic!("expected OR filter");
+            panic!();
         };
         assert_eq!(or_parts.len(), 2);
         assert!(matches!(
@@ -669,10 +617,9 @@ mod tests {
                         if field == "title" && value == "redis"
                 ));
             }
-            other => panic!("expected AND filter, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn metadata_filter_parses_geo_radius() {
         let query = parse_query(
@@ -681,12 +628,11 @@ mod tests {
              LIMIT 3",
         )
         .unwrap();
-
         let QueryExpr::Vector(vector) = query else {
-            panic!("expected vector query");
+            panic!();
         };
         let Some(MetadataFilter::And(and_parts)) = vector.filter else {
-            panic!("expected AND filter");
+            panic!();
         };
         assert!(matches!(
             &and_parts[0],
@@ -706,7 +652,6 @@ mod tests {
                 if field == "cuisine" && value == "bistro"
         ));
     }
-
     #[test]
     fn vector_parser_reports_malformed_queries() {
         for sql in [
@@ -716,7 +661,7 @@ mod tests {
             "VECTOR SEARCH docs SIMILAR TO [0.1] WHERE source",
             "VECTOR SEARCH docs SIMILAR TO (docs)",
         ] {
-            assert!(parse_query(sql).is_err(), "{sql} should not parse");
+            assert!(parse_query(sql).is_err());
         }
     }
 }
@@ -732,21 +677,16 @@ mod search_mode_tests {
             ("MODE APPROXIMATE", VectorSearchMode::Approximate),
         ] {
             let sql = format!("VECTOR SEARCH embeddings SIMILAR TO [1,0] {clause} LIMIT 3");
-            let QueryExpr::Vector(query) = Parser::new(&sql)
-                .expect("lexer")
-                .parse_vector_query()
-                .expect("query")
+            let QueryExpr::Vector(query) =
+                Parser::new(&sql).expect("").parse_vector_query().expect("")
             else {
-                panic!("vector")
+                panic!()
             };
             assert_eq!(query.mode, expected);
         }
         for clause in ["MODE QUICK", "MODE EXACT MODE APPROXIMATE"] {
             let sql = format!("VECTOR SEARCH embeddings SIMILAR TO [1,0] {clause}");
-            assert!(Parser::new(&sql)
-                .expect("lexer")
-                .parse_vector_query()
-                .is_err());
+            assert!(Parser::new(&sql).expect("").parse_vector_query().is_err());
         }
     }
 }

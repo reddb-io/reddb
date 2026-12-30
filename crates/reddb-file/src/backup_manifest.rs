@@ -112,11 +112,9 @@ impl WalSegmentManifest {
 
 impl UnifiedManifest {
     pub const VERSION: &'static str = "1.0";
-
     pub fn new(snapshots: Vec<UnifiedSnapshotEntry>, wal_segments: Vec<UnifiedWalEntry>) -> Self {
         Self::new_with_engine_version(env!("CARGO_PKG_VERSION"), snapshots, wal_segments)
     }
-
     pub fn new_with_engine_version(
         engine_version: impl Into<String>,
         snapshots: Vec<UnifiedSnapshotEntry>,
@@ -371,7 +369,6 @@ pub fn decode_archived_logical_wal_records(
     let Some(entries) = value.as_array() else {
         return Err(invalid_data("archived logical wal must be a JSON array"));
     };
-
     let mut out = Vec::new();
     for entry in entries {
         let Some(data_hex) = entry.get("data").and_then(JsonValue::as_str) else {
@@ -397,7 +394,6 @@ pub fn decode_unified_manifest_json(bytes: &[u8]) -> io::Result<UnifiedManifest>
 pub fn sha256_file_hex(path: &Path) -> io::Result<String> {
     use std::fs::File;
     use std::io::Read;
-
     let mut hasher = Sha256::new();
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; 8 * 1024];
@@ -735,10 +731,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn from_hex(value: &str) -> Result<Vec<u8>, &'static str> {
-    if !value.len().is_multiple_of(2) {
-        return Err("odd-length hex string");
-    }
-
+    crate::bail_if!(!value.len().is_multiple_of(2), "odd-length hex string");
     let mut out = Vec::with_capacity(value.len() / 2);
     let bytes = value.as_bytes();
     for idx in (0..bytes.len()).step_by(2) {
@@ -765,7 +758,6 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn backup_manifest_json_round_trips() {
         let head = BackupHead {
@@ -781,7 +773,6 @@ mod tests {
             decode_backup_head_json(&encode_backup_head_json(&head).unwrap()).unwrap(),
             head
         );
-
         let snapshot = SnapshotManifest {
             timeline_id: "main".into(),
             snapshot_key: "snapshots/1.snapshot".into(),
@@ -798,7 +789,6 @@ mod tests {
             snapshot
         );
     }
-
     #[test]
     fn wal_segment_manifest_json_round_trips() {
         let manifest = WalSegmentManifest {
@@ -838,7 +828,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn backup_json_artifacts_pair_keys_with_encoded_bodies() {
         let snapshot = SnapshotManifest {
@@ -857,7 +846,6 @@ mod tests {
             decode_snapshot_manifest_json(&artifact.body).unwrap(),
             snapshot
         );
-
         let wal = WalSegmentManifest {
             key: "wal/000000000010-000000000020.wal".into(),
             lsn_start: 10,
@@ -876,7 +864,6 @@ mod tests {
             decode_wal_segment_manifest_json(&artifact.body).unwrap(),
             wal
         );
-
         let head = BackupHead {
             timeline_id: "main".into(),
             snapshot_key: "snapshots/1.snapshot".into(),
@@ -889,7 +876,6 @@ mod tests {
         let artifact = backup_head_artifact("manifests/head.json", &head).unwrap();
         assert_eq!(artifact.key, "manifests/head.json");
         assert_eq!(decode_backup_head_json(&artifact.body).unwrap(), head);
-
         let unified = UnifiedManifest::new(
             vec![UnifiedSnapshotEntry {
                 id: 1,
@@ -915,7 +901,6 @@ mod tests {
             unified
         );
     }
-
     #[test]
     fn a_remote_key_folder_stays_absolute_only_where_keys_are_paths() {
         for (key, path, object) in [
@@ -925,11 +910,10 @@ mod tests {
             ("data.rdb", "", ""),
             ("", "", ""),
         ] {
-            assert_eq!(remote_key_folder(key, true), path, "{key}");
-            assert_eq!(remote_key_folder(key, false), object, "{key}");
+            assert_eq!(remote_key_folder(key, true), path);
+            assert_eq!(remote_key_folder(key, false), object);
         }
     }
-
     #[test]
     fn backup_artifact_keys_and_prefixes_are_canonical() {
         assert_eq!(
@@ -1003,7 +987,6 @@ mod tests {
         assert_eq!(backup_root_from_snapshot_prefix("snapshots/"), "");
         assert_eq!(backup_root_from_snapshot_prefix("tenant/db"), "tenant/db/");
     }
-
     #[test]
     fn archived_logical_wal_records_json_round_trip() {
         let records = vec![(7, vec![0, 1, 2, 250, 255]), (9, b"wal".to_vec())];
@@ -1011,7 +994,6 @@ mod tests {
         let text = String::from_utf8(body.clone()).unwrap();
         assert!(text.contains("\"lsn\":7"));
         assert!(text.contains("\"data\":\"000102faff\""));
-
         let decoded = decode_archived_logical_wal_records(&body).unwrap();
         assert_eq!(
             decoded,
@@ -1027,7 +1009,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn archived_logical_wal_records_decode_skips_entries_without_data() {
         let body = br#"[{"lsn":1},{"lsn":2,"data":"0a"}]"#;
@@ -1040,7 +1021,6 @@ mod tests {
             }]
         );
     }
-
     #[test]
     fn unified_manifest_json_prefixes_checksums_on_wire() {
         let manifest = UnifiedManifest::new_with_engine_version(
@@ -1062,7 +1042,6 @@ mod tests {
                 prev_hash: Some("9f8b".into()),
             }],
         );
-
         let body = String::from_utf8(encode_unified_manifest_json(&manifest).unwrap()).unwrap();
         assert!(body.contains("\"checksum\":\"sha256:9f8b\""));
         assert!(body.contains("\"prev_hash\":\"sha256:9f8b\""));

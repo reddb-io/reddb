@@ -193,7 +193,6 @@ pub fn type_reference_markdown() -> String {
     let types = catalogued_value_types();
     let operators = operator_symbols();
     let casts = implicit_casts();
-
     let mut out = String::new();
     out.push_str("# RedDB Type & Multi-Model Reference\n\n");
     out.push_str(
@@ -341,7 +340,6 @@ pub fn type_facts_json(ty: DataType) -> JsonValue {
             JsonValue::Object(obj)
         })
         .collect();
-
     let operators: Vec<JsonValue> = operators_for(ty)
         .into_iter()
         .map(|entry| {
@@ -371,7 +369,6 @@ pub fn type_facts_json(ty: DataType) -> JsonValue {
             JsonValue::Object(obj)
         })
         .collect();
-
     let mut obj = Map::new();
     obj.insert(
         "canonical_type".to_string(),
@@ -402,7 +399,6 @@ pub fn type_of_json(type_name: Option<&str>, value: Option<&JsonValue>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn catalog_matches_authorities() {
         let mut expected: Vec<DataType> = Vec::new();
@@ -430,67 +426,39 @@ mod tests {
             record(entry.target);
         }
         expected.sort_by_key(|ty| *ty as u8);
-
-        assert_eq!(
-            catalogued_value_types(),
-            expected,
-            "the published value-type catalog drifted from the function/operator/cast \
-authorities in reddb-io-types"
-        );
+        assert_eq!(catalogued_value_types(), expected);
     }
-
     #[test]
     fn catalog_excludes_sentinels() {
         let types = catalogued_value_types();
-        assert!(!types.is_empty(), "value-type catalog must not be empty");
-        assert!(
-            !types.contains(&DataType::Unknown),
-            "Unknown is a catalog placeholder, not a value type"
-        );
-        assert!(
-            !types.contains(&DataType::Nullable),
-            "Nullable is a prefix-operator marker, not a value type"
-        );
+        assert!(!types.is_empty());
+        assert!(!types.contains(&DataType::Unknown));
+        assert!(!types.contains(&DataType::Nullable));
     }
-
     #[test]
     fn catalog_is_sorted_and_unique() {
         let types = catalogued_value_types();
         let mut sorted = types.clone();
         sorted.sort_by_key(|ty| *ty as u8);
-        assert_eq!(types, sorted, "catalogued_value_types must be sorted");
+        assert_eq!(types, sorted);
         let mut deduped = types.clone();
         deduped.dedup();
-        assert_eq!(
-            deduped.len(),
-            types.len(),
-            "catalog must not contain duplicates"
-        );
+        assert_eq!(deduped.len(), types.len());
     }
-
     #[test]
     fn reference_lists_every_value_type() {
         let reference = type_reference_markdown();
         for ty in catalogued_value_types() {
-            assert!(
-                reference.contains(&format!("`{ty}`")),
-                "value type {ty} from the catalogs is missing from the generated type \
-reference"
-            );
+            assert!(reference.contains(&format!("`{ty}`")));
         }
     }
-
     #[test]
     fn reference_lists_every_operator() {
         let reference = type_reference_markdown();
         for symbol in operator_symbols() {
-            assert!(
-                reference.contains(&format!("`{symbol}`")),
-                "operator {symbol:?} is missing from the generated type reference"
-            );
+            assert!(reference.contains(&format!("`{symbol}`")));
         }
     }
-
     #[test]
     fn multi_model_map_covers_every_paradigm() {
         let names: Vec<&str> = MULTI_MODEL_MAP.iter().map(|m| m.name).collect();
@@ -503,45 +471,31 @@ reference"
             "Config",
             "RQL-tabular",
         ] {
-            assert!(
-                names.contains(&expected),
-                "multi-model map is missing the {expected:?} paradigm"
-            );
+            assert!(names.contains(&expected));
         }
         for paradigm in MULTI_MODEL_MAP {
-            assert!(
-                !paradigm.categories.is_empty(),
-                "paradigm {:?} must link to at least one type category",
-                paradigm.name
-            );
+            assert!(!paradigm.categories.is_empty());
         }
     }
-
     #[test]
     fn reference_includes_multi_model_map() {
         let reference = type_reference_markdown();
         for paradigm in MULTI_MODEL_MAP {
-            assert!(
-                reference.contains(paradigm.name),
-                "paradigm {:?} is missing from the generated reference",
-                paradigm.name
-            );
+            assert!(reference.contains(paradigm.name));
             for &category in paradigm.categories {
                 assert!(
                     reference.contains(category_label(category)),
-                    "category {:?} for paradigm {:?} is missing from the reference",
+                    "{:?} {:?}",
                     category_label(category),
                     paradigm.name
                 );
             }
         }
     }
-
     #[test]
     fn reference_is_deterministic() {
         assert_eq!(type_reference_markdown(), type_reference_markdown());
     }
-
     #[test]
     fn llms_section_wraps_reference() {
         let section = type_llms_section();
@@ -549,7 +503,6 @@ reference"
         assert!(section.ends_with(LLMS_END_MARKER));
         assert!(section.contains(&type_reference_markdown()));
     }
-
     #[test]
     fn resolve_type_name_accepts_canonical_and_aliases() {
         assert_eq!(resolve_type_name("INTEGER"), Some(DataType::Integer));
@@ -558,7 +511,6 @@ reference"
         assert_eq!(resolve_type_name("TEXT"), Some(DataType::Text));
         assert_eq!(resolve_type_name("not-a-type"), None);
     }
-
     #[test]
     fn infer_literal_type_maps_json_shapes() {
         assert_eq!(infer_literal_type(&JsonValue::Null), DataType::Nullable);
@@ -572,7 +524,7 @@ reference"
         );
         assert_eq!(infer_literal_type(&JsonValue::Number(3.5)), DataType::Float);
         assert_eq!(
-            infer_literal_type(&JsonValue::String("hi".to_string())),
+            infer_literal_type(&JsonValue::String("hi".into())),
             DataType::Text
         );
         assert_eq!(
@@ -584,30 +536,25 @@ reference"
             DataType::Json
         );
     }
-
     #[test]
     fn casts_from_reads_catalog_rows() {
         let casts = casts_from(DataType::Integer);
         let widen = casts
             .iter()
             .find(|(target, _, _)| *target == DataType::Float)
-            .expect("INTEGER → FLOAT cast present in catalog");
+            .expect("");
         assert_eq!(widen.1, CastContext::Implicit);
-        assert!(!widen.2, "INTEGER → FLOAT must be lossless");
+        assert!(!widen.2);
         for (target, _, _) in &casts {
             assert!(CAST_CATALOG
                 .iter()
                 .any(|c| c.src == DataType::Integer && c.target == *target));
         }
     }
-
     #[test]
     fn operators_for_matches_either_operand() {
         let ops = operators_for(DataType::Integer);
-        assert!(
-            ops.iter().any(|e| e.name == "+"),
-            "INTEGER should accept the + operator"
-        );
+        assert!(ops.iter().any(|e| e.name == "+"));
         for entry in &ops {
             if entry.lhs_type == DataType::Nullable {
                 assert_eq!(entry.kind, OperatorKind::Prefix);
@@ -617,7 +564,6 @@ reference"
             }
         }
     }
-
     #[test]
     fn type_facts_json_reports_canonical_casts_and_operators() {
         let facts = type_facts_json(DataType::Integer);
@@ -630,32 +576,25 @@ reference"
             Some("Numeric")
         );
         let casts = facts.get("casts").and_then(JsonValue::as_array).unwrap();
-        assert!(
-            casts
-                .iter()
-                .any(|c| c.get("target").and_then(JsonValue::as_str) == Some("FLOAT")),
-            "INTEGER → FLOAT must appear in the casts"
-        );
+        assert!(casts
+            .iter()
+            .any(|c| c.get("target").and_then(JsonValue::as_str) == Some("FLOAT")));
         let operators = facts
             .get("operators")
             .and_then(JsonValue::as_array)
             .unwrap();
-        assert!(
-            operators
-                .iter()
-                .any(|o| o.get("symbol").and_then(JsonValue::as_str) == Some("+")),
-            "the + operator must appear in the operators"
-        );
+        assert!(operators
+            .iter()
+            .any(|o| o.get("symbol").and_then(JsonValue::as_str) == Some("+")));
     }
-
     #[test]
     fn type_of_json_resolves_name_and_value() {
-        let by_name = type_of_json(Some("int"), None).expect("known type name");
+        let by_name = type_of_json(Some("int"), None).expect("");
         assert_eq!(
             by_name.get("canonical_type").and_then(JsonValue::as_str),
             Some("INTEGER")
         );
-        let by_value = type_of_json(None, Some(&JsonValue::Bool(false))).expect("value");
+        let by_value = type_of_json(None, Some(&JsonValue::Bool(false))).expect("");
         assert_eq!(
             by_value.get("canonical_type").and_then(JsonValue::as_str),
             Some("BOOLEAN")

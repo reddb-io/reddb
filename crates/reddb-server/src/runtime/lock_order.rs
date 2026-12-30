@@ -34,7 +34,6 @@ impl CollectionTopology {
     fn key(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
     }
-
     fn held(&self) -> Option<bool> {
         let key = self.key();
         HELD.with(|held| {
@@ -45,15 +44,12 @@ impl CollectionTopology {
                 .max()
         })
     }
-
     fn note(&self, exclusive: bool) {
         HELD.with(|held| held.borrow_mut().push((self.key(), exclusive)));
     }
-
     pub(crate) fn shared_by_this_thread(&self) -> bool {
         self.held() == Some(false)
     }
-
     pub(crate) fn read(&self) -> TopologyRead<'_> {
         let guard = match self.held() {
             Some(true) => None,
@@ -72,7 +68,6 @@ impl CollectionTopology {
             _thread: std::marker::PhantomData,
         }
     }
-
     pub(crate) fn write(&self) -> TopologyWrite<'_> {
         let guard = match self.held() {
             Some(true) => None,
@@ -91,17 +86,14 @@ impl CollectionTopology {
             _thread: std::marker::PhantomData,
         }
     }
-
     #[cfg(test)]
     pub(crate) fn same_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
-
     #[cfg(test)]
     pub(crate) fn try_write(&self) -> Option<RwLockWriteGuard<'_, ()>> {
         self.0.try_write()
     }
-
     #[cfg(test)]
     pub(crate) fn try_write_for(
         &self,
@@ -157,7 +149,6 @@ impl CollectionLocks {
             _constraints: constraints,
         }
     }
-
     fn are_those_of(&self, runtime: &RedDBRuntime, collection: &str) -> bool {
         let now = runtime.locks_to_change(collection).constraints;
         now.len() == self.constraints.len()
@@ -187,7 +178,6 @@ impl RedDBRuntime {
             topology: self.index_store_ref().collection_topology_lock(collection),
         }
     }
-
     pub(crate) fn locks_to_change(&self, collection: &str) -> CollectionLocks {
         let store = self.db().store();
         let names = self.cascade_tables(collection);
@@ -204,7 +194,6 @@ impl RedDBRuntime {
             store,
         }
     }
-
     pub(crate) fn with_locks_of<T>(&self, collection: &str, change: impl FnOnce() -> T) -> T {
         loop {
             let locks = self.locks_to_change(collection);
@@ -224,11 +213,9 @@ impl ThisCollection {
         let rows = store.get_collection(name)?;
         Some(Self(rows.row_constraint_lock()))
     }
-
     pub(crate) fn has(&self, rows: &SegmentManager) -> bool {
         Arc::ptr_eq(&self.0, &rows.row_constraint_lock())
     }
-
     pub(crate) fn is_still(&self, store: &UnifiedStore, name: &str) -> bool {
         store
             .get_collection(name)
@@ -258,11 +245,9 @@ impl SharedViews {
     pub(crate) fn read(&self) -> Arc<Views> {
         Arc::clone(&self.0.read())
     }
-
     pub(crate) fn hold(&self) -> RwLockReadGuard<'_, Arc<Views>> {
         self.0.read()
     }
-
     pub(crate) fn write(&self) -> ViewsToChange<'_> {
         ViewsToChange(self.0.write())
     }
@@ -270,7 +255,6 @@ impl SharedViews {
 
 impl std::ops::Deref for ViewsToChange<'_> {
     type Target = Views;
-
     fn deref(&self) -> &Views {
         &self.0
     }
@@ -341,17 +325,13 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
-
     #[test]
     fn a_thread_can_take_its_topology_again() {
         let topology = CollectionTopology::default();
         let outer = topology.write();
         drop(topology.write());
         drop(topology.read());
-        assert!(
-            topology.try_write().is_none(),
-            "the outer guard still counts"
-        );
+        assert!(topology.try_write().is_none());
         let shared = outer.downgrade();
         let other = topology.clone();
         let (started, waits) = mpsc::channel();
@@ -367,7 +347,6 @@ mod tests {
         assert!(HELD.with(|held| held.borrow().is_empty()));
         assert!(topology.try_write().is_some());
     }
-
     #[test]
     #[cfg(debug_assertions)]
     fn debug_builds_refuse_the_wrong_order() {

@@ -1,5 +1,4 @@
 import { RedDBConnection } from '../index'
-
 export function connection(Constructor = RedDBConnection) {
   const socket = {
     writes: [] as Buffer[],
@@ -9,7 +8,6 @@ export function connection(Constructor = RedDBConnection) {
   }
   return { socket, db: new Constructor(socket) }
 }
-
 export function frame(payload: string | Buffer, kind = 0x02): Buffer {
   const body = typeof payload === 'string' ? Buffer.from(payload) : payload
   const bytes = Buffer.alloc(16 + body.length)
@@ -19,7 +17,6 @@ export function frame(payload: string | Buffer, kind = 0x02): Buffer {
   body.copy(bytes, 16)
   return bytes
 }
-
 export function countReceiveCopies(run: () => void) {
   const concat = Buffer.concat
   const from = Buffer.from

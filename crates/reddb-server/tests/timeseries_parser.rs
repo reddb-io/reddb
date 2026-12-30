@@ -21,7 +21,6 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_create_timeseries_roundtrips(s in timeseries_grammar::create_timeseries_stmt()) {
         harness::roundtrip_property::<TimeseriesParser>(&s);
@@ -30,7 +29,6 @@ proptest! {
             "create timeseries did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_create_hypertable_roundtrips(s in timeseries_grammar::create_hypertable_stmt()) {
         harness::roundtrip_property::<TimeseriesParser>(&s);
@@ -39,7 +37,6 @@ proptest! {
             "create hypertable did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_chunk_interval_units_roundtrip(
         s in timeseries_grammar::chunk_interval_focused_stmt()
@@ -50,7 +47,6 @@ proptest! {
             "chunk interval focused stmt did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_retention_clause_roundtrip(
         s in timeseries_grammar::retention_focused_stmt()
@@ -61,7 +57,6 @@ proptest! {
             "retention focused stmt did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_continuous_aggregate_roundtrips(
         s in timeseries_grammar::continuous_aggregate_stmt()
@@ -72,7 +67,6 @@ proptest! {
             "continuous aggregate did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_timeseries_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -86,7 +80,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<TimeseriesParser>(&s);
     }
-
     #[test]
     fn proptest_timeseries_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {
@@ -104,7 +97,7 @@ use reddb_rql::ast::QueryExpr;
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
-        .unwrap_or_else(|e| panic!("expected ok for {input:?}, got error: {e}"))
+        .unwrap_or_else(|e| panic!("{input:?} {e}"))
         .query
 }
 
@@ -117,7 +110,7 @@ fn create_timeseries_with_retention_days_parses() {
             assert_eq!(ts.retention_ms, Some(90 * 86_400_000));
             assert!(ts.hypertable.is_none());
         }
-        other => panic!("expected CreateTimeSeries, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -132,7 +125,7 @@ fn create_timeseries_with_downsample_policies_parses() {
                 vec!["1h:5m:avg".to_string(), "1d:1h:max".to_string()]
             );
         }
-        other => panic!("expected CreateTimeSeries, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -144,7 +137,7 @@ fn create_timeseries_with_chunk_size_parses() {
             assert_eq!(ts.name, "m1");
             assert_eq!(ts.chunk_size, Some(4096));
         }
-        other => panic!("expected CreateTimeSeries, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -157,14 +150,8 @@ fn create_timeseries_rejects_retired_columnar_keyword() {
         let err = parser::parse(sql)
             .expect_err("COLUMNAR is retired; projection is automatic")
             .to_string();
-        assert!(
-            err.contains("COLUMNAR is no longer accepted"),
-            "unexpected error for {sql}: {err}"
-        );
-        assert!(
-            err.contains("automatic"),
-            "error should point at the automatic posture for {sql}: {err}"
-        );
+        assert!(err.contains("COLUMNAR is no longer accepted"));
+        assert!(err.contains("automatic"));
     }
 }
 
@@ -173,13 +160,13 @@ fn create_hypertable_minimal_parses_with_required_clauses() {
     let q = parse_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '1d'");
     match q {
         QueryExpr::CreateTimeSeries(ts) => {
-            let ht = ts.hypertable.expect("hypertable spec populated");
+            let ht = ts.hypertable.expect("");
             assert_eq!(ts.name, "metrics");
             assert_eq!(ht.time_column, "ts");
             assert_eq!(ht.chunk_interval_ns, 86_400_000_000_000);
             assert!(ht.default_ttl_ns.is_none());
         }
-        other => panic!("expected CreateTimeSeries, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -190,12 +177,12 @@ fn create_hypertable_with_ttl_and_retention_parses() {
     );
     match q {
         QueryExpr::CreateTimeSeries(ts) => {
-            let ht = ts.hypertable.expect("hypertable spec populated");
+            let ht = ts.hypertable.expect("");
             assert_eq!(ht.chunk_interval_ns, 86_400_000_000_000);
             assert_eq!(ht.default_ttl_ns, Some(90 * 86_400_000_000_000));
             assert_eq!(ts.retention_ms, Some(90 * 86_400_000));
         }
-        other => panic!("expected CreateTimeSeries, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -206,13 +193,13 @@ fn create_hypertable_clause_order_is_unrestricted() {
     );
     match q {
         QueryExpr::CreateTimeSeries(ts) => {
-            let ht = ts.hypertable.expect("hypertable spec populated");
+            let ht = ts.hypertable.expect("");
             assert_eq!(ht.time_column, "ts");
             assert_eq!(ht.chunk_interval_ns, 3_600_000_000_000);
             assert_eq!(ht.default_ttl_ns, Some(7 * 86_400_000_000_000));
             assert_eq!(ts.retention_ms, Some(30 * 86_400_000));
         }
-        other => panic!("expected CreateTimeSeries, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -224,7 +211,7 @@ fn drop_timeseries_with_if_exists_parses() {
             assert_eq!(ts.name, "m1");
             assert!(ts.if_exists);
         }
-        other => panic!("expected DropTimeSeries, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -234,7 +221,7 @@ fn create_materialized_view_for_continuous_aggregate_parses() {
         parse_query("CREATE MATERIALIZED VIEW IF NOT EXISTS cpu_5m AS SELECT id FROM cpu_metrics");
     match q {
         QueryExpr::CreateView(_) => {}
-        other => panic!("expected CreateView, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -243,7 +230,7 @@ fn refresh_materialized_view_parses() {
     let q = parse_query("REFRESH MATERIALIZED VIEW cpu_5m");
     match q {
         QueryExpr::RefreshMaterializedView(_) => {}
-        other => panic!("expected RefreshMaterializedView, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -252,9 +239,9 @@ fn create_hypertable_with_hour_chunk_interval_parses() {
     let q = parse_query("CREATE HYPERTABLE metrics TIME_COLUMN ts CHUNK_INTERVAL '6h'");
     match q {
         QueryExpr::CreateTimeSeries(ts) => {
-            let ht = ts.hypertable.expect("hypertable spec populated");
+            let ht = ts.hypertable.expect("");
             assert_eq!(ht.chunk_interval_ns, 6 * 3_600_000_000_000);
         }
-        other => panic!("expected CreateTimeSeries, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }

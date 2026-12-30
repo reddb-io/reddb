@@ -1,12 +1,10 @@
 import { platformPackageNames, resolvePlatformBinary } from './platform-binary.js'
-
 function defaultBinaryName() {
   if (typeof process !== 'undefined' && process.platform === 'win32') {
     return 'red.exe'
   }
   return 'red'
 }
-
 export function resolveSdkBinary() {
   const override = process.env?.REDDB_BIN
   if (typeof override === 'string' && override !== '') {
@@ -33,7 +31,6 @@ export function resolveSdkBinary() {
       `               or build it: cargo build --release --bin red`,
   )
 }
-
 export function resolveCliBinary() {
   const override = process.env?.REDDB_BIN
   if (typeof override === 'string' && override !== '') {

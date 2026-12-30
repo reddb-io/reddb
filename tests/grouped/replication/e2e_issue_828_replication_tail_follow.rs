@@ -1,5 +1,4 @@
-use crate::runtime_ext::bind_port;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{bind_port, RuntimeTestExt};
 #[path = "../../support/mod.rs"]
 mod support;
 
@@ -32,7 +31,7 @@ async fn wait_for_port(port: u16) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("gRPC server never came up on port {port}");
+    panic!("{port}");
 }
 
 async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
@@ -40,7 +39,7 @@ async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
         .unwrap()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5));
-    RedDbClient::new(endpoint.connect().await.expect("client connect"))
+    RedDbClient::new(endpoint.connect().await.expect(""))
 }
 
 fn install_replication_policy(store: &AuthStore, username: &str) {
@@ -48,14 +47,14 @@ fn install_replication_policy(store: &AuthStore, username: &str) {
         r#"{{"id":"p_{username}_replication","version":1,"statements":[{{"effect":"allow","actions":["cluster:replication:stream","cluster:replication:ack"],"resources":["cluster:replication"]}}]}}"#
     );
     store
-        .put_policy(Policy::from_json_str(&policy_json).expect("policy parses"))
-        .expect("put policy");
+        .put_policy(Policy::from_json_str(&policy_json).expect(""))
+        .expect("");
     store
         .attach_policy(
             PrincipalRef::User(UserId::platform(username)),
             &format!("p_{username}_replication"),
         )
-        .expect("attach policy");
+        .expect("");
 }
 
 fn bearer_request(message: JsonPayloadRequest, token: &str) -> tonic::Request<JsonPayloadRequest> {
@@ -114,9 +113,7 @@ fn binary_pull_request(
         max_chunk_bytes: 1024 * 1024,
         installed_snapshot_token: None,
     });
-    let value: MetadataValue<_> = format!("Bearer {token}")
-        .parse()
-        .expect("bearer token is valid metadata");
+    let value: MetadataValue<_> = format!("Bearer {token}").parse().expect("");
     request.metadata_mut().insert("authorization", value);
     request
 }
@@ -128,31 +125,31 @@ async fn first_binary_chunk(
     client
         .stream_wal_records(request)
         .await
-        .expect("binary WAL stream opens")
+        .expect("")
         .into_inner()
         .message()
         .await
-        .expect("binary WAL stream remains valid")
-        .expect("binary WAL stream returns a metadata chunk")
+        .expect("")
+        .expect("")
 }
 
 fn decode_binary_records(chunk: &WalStreamChunk) -> Vec<ChangeRecord> {
     chunk
         .records
         .iter()
-        .map(|record| ChangeRecord::decode(&record.data).expect("change record decodes"))
+        .map(|record| ChangeRecord::decode(&record.data).expect(""))
         .collect()
 }
 
 fn parse_records(body: &serde_json::Value) -> Vec<ChangeRecord> {
     body["records"]
         .as_array()
-        .expect("records array")
+        .expect("")
         .iter()
         .map(|entry| {
-            let data = entry["data"].as_str().expect("record data hex");
-            let bytes = decode_hex(data).expect("record data decodes");
-            ChangeRecord::decode(&bytes).expect("change record decodes")
+            let data = entry["data"].as_str().expect("");
+            let bytes = decode_hex(data).expect("");
+            ChangeRecord::decode(&bytes).expect("")
         })
         .collect()
 }
@@ -186,10 +183,10 @@ fn metric_value(body: &str, prefix: &str) -> u64 {
             return value
                 .trim()
                 .parse::<u64>()
-                .unwrap_or_else(|_| panic!("invalid metric value for {prefix:?}: {line}"));
+                .unwrap_or_else(|_| panic!("{prefix:?} {line}"));
         }
     }
-    panic!("metric line not found: {prefix:?}\n{body}");
+    panic!("{prefix:?} {body}");
 }
 
 #[tokio::test]
@@ -197,9 +194,8 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
     let primary = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("primary runtime");
+    .expect("");
     primary.exec("CREATE TABLE issue_828_tail (id INTEGER, name TEXT)");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -210,7 +206,6 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         .create_api_key("replica_a", "replication-a", Role::Read)
         .unwrap();
     install_replication_policy(&store, "replica_a");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
@@ -221,88 +216,68 @@ async fn tail_follow_pull_waits_applies_and_resumes_from_slot() {
         store,
     );
     let handle = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let registered = client
         .pull_wal_records(pull_request("replica_a", &replica_key.key, 0, false))
         .await
-        .expect("register replica")
+        .expect("")
         .into_inner();
-    let registered_body: serde_json::Value =
-        serde_json::from_str(&registered.payload).expect("registration body");
-    let slot_lsn = registered_body["current_lsn"]
-        .as_u64()
-        .expect("current_lsn");
-
+    let registered_body: serde_json::Value = serde_json::from_str(&registered.payload).expect("");
+    let slot_lsn = registered_body["current_lsn"].as_u64().expect("");
     let token = replica_key.key.clone();
     let mut tail_client = connect_client(port).await;
     let pending = tokio::spawn(async move {
         tail_client
             .pull_wal_records(pull_request("replica_a", &token, slot_lsn, true))
             .await
-            .expect("await-data pull")
+            .expect("")
             .into_inner()
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(
-        !pending.is_finished(),
-        "await-data pull must wait for the next WAL record instead of returning an empty poll"
-    );
-
+    assert!(!pending.is_finished());
     primary.exec("INSERT INTO issue_828_tail (id, name) VALUES (1, 'one')");
     let pushed = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
-        .expect("tail-follow pull returns after primary write")
-        .expect("tail task joins");
-    let pushed_body: serde_json::Value =
-        serde_json::from_str(&pushed.payload).expect("pushed body");
+        .expect("")
+        .expect("");
+    let pushed_body: serde_json::Value = serde_json::from_str(&pushed.payload).expect("");
     let records = parse_records(&pushed_body);
-    assert_eq!(records.len(), 1, "tail-follow pull returns the live record");
+    assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn, slot_lsn + 1);
-
     let replica = RedDB::new();
     let applier = LogicalChangeApplier::new(slot_lsn);
     applier
         .apply(&replica, &records[0], ApplyMode::Replica)
-        .expect("replica applies pushed record");
-
+        .expect("");
     client
         .ack_replica_lsn(ack_request("replica_a", &replica_key.key, records[0].lsn))
         .await
-        .expect("ack pushed record");
+        .expect("");
     let (status, metrics) = get(primary.clone(), "/metrics");
-    assert_eq!(status, 200, "unexpected metrics response: {metrics}");
+    assert_eq!(status, 200);
     assert_eq!(
         metric_value(
             &metrics,
             "reddb_replica_lag_records{replica_id=\"replica_a\"} "
         ),
-        0,
-        "acked streamed apply should drive replica lag to zero without waiting for a poll tick"
+        0
     );
-
     primary.exec("INSERT INTO issue_828_tail (id, name) VALUES (2, 'two')");
     let resumed = client
         .pull_wal_records(pull_request("replica_a", &replica_key.key, 0, false))
         .await
-        .expect("resume from slot")
+        .expect("")
         .into_inner();
-    let resumed_body: serde_json::Value =
-        serde_json::from_str(&resumed.payload).expect("resumed body");
+    let resumed_body: serde_json::Value = serde_json::from_str(&resumed.payload).expect("");
     let resumed_records = parse_records(&resumed_body);
-    assert_eq!(
-        resumed_records.len(),
-        1,
-        "primary must resume from the slot LSN, not the stale caller since_lsn"
-    );
+    assert_eq!(resumed_records.len(), 1);
     assert_eq!(resumed_records[0].lsn, records[0].lsn + 1);
     applier
         .apply(&replica, &resumed_records[0], ApplyMode::Replica)
-        .expect("replica applies resumed record");
-
+        .expect("");
     handle.abort();
 }
 
@@ -311,9 +286,8 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
     let primary = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("primary runtime");
+    .expect("");
     primary.exec("CREATE TABLE issue_828_binary_tail (id INTEGER, name TEXT)");
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -321,12 +295,11 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
     }));
     store
         .create_user("replica_binary", "p", Role::Read)
-        .expect("create replica user");
+        .expect("");
     let replica_key = store
         .create_api_key("replica_binary", "replication-binary", Role::Read)
-        .expect("create replica API key");
+        .expect("");
     install_replication_policy(&store, "replica_binary");
-
     let (listener, port) = bind_port();
     let server = RedDBGrpcServer::with_options(
         primary.clone(),
@@ -337,10 +310,9 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         store,
     );
     let handle = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port).await;
-
     let mut client = connect_client(port).await;
     let registered = first_binary_chunk(
         &mut client,
@@ -348,7 +320,6 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
     )
     .await;
     let slot_lsn = registered.current_lsn;
-
     let token = replica_key.key.clone();
     let mut tail_client = connect_client(port).await;
     let pending = tokio::spawn(async move {
@@ -359,26 +330,21 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
         .await
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
-    assert!(
-        !pending.is_finished(),
-        "binary await-data stream must wait for the next WAL record"
-    );
-
+    assert!(!pending.is_finished());
     primary.exec("INSERT INTO issue_828_binary_tail (id, name) VALUES (1, 'one')");
     let pushed = tokio::time::timeout(Duration::from_secs(2), pending)
         .await
-        .expect("binary tail-follow returns after primary write")
-        .expect("binary tail task joins");
+        .expect("")
+        .expect("");
     let records = decode_binary_records(&pushed);
-    assert_eq!(records.len(), 1, "binary stream returns the live record");
+    assert_eq!(records.len(), 1);
     assert_eq!(records[0].lsn, slot_lsn + 1);
-
     let replica = RedDB::new();
     let applier = LogicalChangeApplier::new(slot_lsn);
     assert_eq!(
         applier
             .apply(&replica, &records[0], ApplyMode::Replica)
-            .expect("replica applies binary record"),
+            .expect(""),
         ApplyOutcome::Applied
     );
     let retried = first_binary_chunk(
@@ -387,15 +353,14 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
     )
     .await;
     let retried_records = decode_binary_records(&retried);
-    assert_eq!(retried_records.len(), 1, "unacked record must be replayed");
+    assert_eq!(retried_records.len(), 1);
     assert_eq!(retried_records[0].lsn, records[0].lsn);
     assert_eq!(
         applier
             .apply(&replica, &retried_records[0], ApplyMode::Replica)
-            .expect("duplicate replay remains valid"),
+            .expect(""),
         ApplyOutcome::Idempotent
     );
-
     client
         .ack_replica_lsn(ack_request(
             "replica_binary",
@@ -403,17 +368,15 @@ async fn binary_tail_follow_replays_idempotently_when_connection_drops_before_ac
             records[0].lsn,
         ))
         .await
-        .expect("ack replayed binary record");
+        .expect("");
     let (status, metrics) = get(primary.clone(), "/metrics");
-    assert_eq!(status, 200, "unexpected metrics response: {metrics}");
+    assert_eq!(status, 200);
     assert_eq!(
         metric_value(
             &metrics,
             "reddb_replica_lag_records{replica_id=\"replica_binary\"} "
         ),
-        0,
-        "ACK after idempotent retry must advance the primary slot"
+        0
     );
-
     handle.abort();
 }

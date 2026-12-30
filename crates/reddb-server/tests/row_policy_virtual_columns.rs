@@ -27,7 +27,7 @@ fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
     let mut ids: Vec<_> = rows
         .map(|row| match row.get("id") {
             Some(Value::Integer(id) | Value::BigInt(id)) => *id,
-            other => panic!("expected an id, found {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     ids.sort_unstable();
@@ -35,7 +35,7 @@ fn ids(result: &RuntimeQueryResult) -> Vec<i64> {
 }
 
 fn protected(using: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER, name TEXT, note TEXT, \
          twice INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL, \
@@ -75,40 +75,34 @@ fn check(using: &str, visible: &[i64]) {
         "SELECT * FROM v",
         "SELECT id FROM v WHERE id > 0 ORDER BY twice",
     ] {
-        assert_eq!(read(sql), visible, "{using}: {sql}");
+        assert_eq!(read(sql), visible);
     }
-    let count = as_clerk(&runtime, "SELECT COUNT(*) AS c FROM v").expect("count");
+    let count = as_clerk(&runtime, "SELECT COUNT(*) AS c FROM v").expect("");
     let counted = count.result.records[0].get("c").cloned();
     let expected = visible.len() as i64;
     assert!(
         matches!(counted, Some(Value::Integer(c) | Value::BigInt(c)) if c == expected)
-            || matches!(counted, Some(Value::UnsignedInteger(c)) if c == expected as u64),
-        "{using}: {counted:?}"
+            || matches!(counted, Some(Value::UnsignedInteger(c)) if c == expected as u64)
     );
     let joined = "SELECT v.id AS id FROM v JOIN other ON other.oid = v.id";
-    assert_eq!(read(joined), visible, "{using}: {joined}");
-
+    assert_eq!(read(joined), visible);
     as_clerk(&runtime, "UPDATE v SET note = 'a'").expect(using);
-    assert_eq!(stored(&runtime, "note = 'a'"), visible, "{using}: UPDATE");
+    assert_eq!(stored(&runtime, "note = 'a'"), visible);
     as_clerk(
         &runtime,
         "UPDATE v SET note = 'b' FROM other WHERE other.oid = v.id",
     )
     .expect(using);
-    assert_eq!(
-        stored(&runtime, "note = 'b'"),
-        visible,
-        "{using}: UPDATE FROM"
-    );
+    assert_eq!(stored(&runtime, "note = 'b'"), visible);
     for id in 1..=5 {
         let sql = format!("UPDATE v SET note = 'c' WHERE id = {id} RETURNING id");
         let changed = ids(&as_clerk(&runtime, &sql).expect(using));
         let expected: &[i64] = if visible.contains(&id) { &[id] } else { &[] };
-        assert_eq!(changed, expected, "{using}: {sql}");
+        assert_eq!(changed, expected);
     }
     as_clerk(&runtime, "DELETE FROM v").expect(using);
     let hidden: Vec<i64> = (1..=5).filter(|id| !visible.contains(id)).collect();
-    assert_eq!(stored(&runtime, "id > 0"), hidden, "{using}: DELETE");
+    assert_eq!(stored(&runtime, "id > 0"), hidden);
 }
 
 #[test]
@@ -141,7 +135,7 @@ fn a_policy_reads_the_value_of_a_virtual_column() {
                 .filter(|id| *id != 4)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(known(&expected), known(&visible), "WHERE {condition}");
+        assert_eq!(known(&expected), known(&visible));
         check(using, &expected);
     }
 }
@@ -167,7 +161,7 @@ fn exists_reads_the_value_on_both_sides() {
         ),
     ] {
         let runtime = protected("id > 0");
-        assert_eq!(stored(&runtime, using), visible, "WHERE {using}");
+        assert_eq!(stored(&runtime, using), visible);
     }
 }
 
@@ -180,10 +174,10 @@ fn a_new_or_changed_row_is_tested_with_the_value() {
     ];
     for sql in refused {
         let answer = as_clerk(&runtime, sql);
-        assert!(answer.is_err(), "{sql} was accepted");
+        assert!(answer.is_err());
     }
     assert_eq!(stored(&runtime, "twice = 4"), [2]);
-    as_clerk(&runtime, "INSERT INTO v (id, n) VALUES (7, 5)").expect("an allowed row");
-    as_clerk(&runtime, "UPDATE v SET n = 6 WHERE id = 1").expect("an allowed change");
+    as_clerk(&runtime, "INSERT INTO v (id, n) VALUES (7, 5)").expect("");
+    as_clerk(&runtime, "UPDATE v SET n = 6 WHERE id = 1").expect("");
     assert_eq!(stored(&runtime, "twice IN (10, 12)"), [1, 7]);
 }

@@ -16,7 +16,6 @@ fn basebackup_parts_publish_survives_crash_without_manifest() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "atomic_after_tmp_write",
         "atomic_after_tmp_sync",
@@ -27,8 +26,7 @@ fn basebackup_parts_publish_survives_crash_without_manifest() {
         let root = temp_root(point);
         let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
         let backup = backup_plan();
-
-        let child = Command::new(std::env::current_exe().expect("current test exe"))
+        let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("primary_replica_basebackup_crash_child")
             .arg("--nocapture")
@@ -36,22 +34,11 @@ fn basebackup_parts_publish_survives_crash_without_manifest() {
             .env(ROOT_ENV, root.path())
             .env(CRASH_ENV, point)
             .status()
-            .expect("run crash child");
-        assert_eq!(
-            child.code(),
-            Some(173),
-            "child should crash at {point}, status={child:?}"
-        );
-
-        assert!(
-            !plan.basebackup_path(&backup).exists(),
-            "basebackup manifest must not be published after crash at {point}"
-        );
+            .expect("");
+        assert_eq!(child.code(), Some(173));
+        assert!(!plan.basebackup_path(&backup).exists());
         if point != "basebackup_after_parts_dir_rename" {
-            assert!(
-                !plan.basebackup_parts_dir(&backup).exists(),
-                "final parts dir must not be visible before directory publish at {point}"
-            );
+            assert!(!plan.basebackup_parts_dir(&backup).exists());
         }
     }
 }
@@ -61,33 +48,28 @@ fn basebackup_retry_crash_preserves_existing_parts() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     let root = temp_root("retry");
     let plan = PrimaryReplicaFilePlan::new(root.path(), TimelineId(1));
     let backup = backup_plan();
     let manifest = plan
         .write_basebackup_snapshot_parts(backup.clone(), b"original-snapshot", 8)
-        .expect("write original parts");
+        .expect("");
     manifest
         .write_to_path(plan.basebackup_path(&backup))
-        .expect("write original manifest");
-
+        .expect("");
     let retried = plan
         .write_basebackup_snapshot_parts(backup, b"original-snapshot", 8)
-        .expect("retry with matching snapshot reuses existing parts");
+        .expect("");
     assert_eq!(retried, manifest);
-
     let mismatch = plan
         .write_basebackup_snapshot_parts(backup, b"replacement-snapshot", 8)
         .expect_err("retry with mismatched snapshot must not replace published parts");
     assert!(
-        mismatch.to_string().contains("checksum") || mismatch.to_string().contains("base backup"),
-        "mismatch should identify invalid existing parts, got {mismatch}"
+        mismatch.to_string().contains("checksum") || mismatch.to_string().contains("base backup")
     );
-
     let restored = manifest
         .read_snapshot_parts(plan.basebackup_dir())
-        .expect("existing parts still verify");
+        .expect("");
     assert_eq!(restored, b"original-snapshot");
 }
 
@@ -96,7 +78,6 @@ fn basebackup_manifest_publish_survives_atomic_crash_points() {
     if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
         return;
     }
-
     for point in [
         "atomic_after_tmp_write",
         "atomic_after_tmp_sync",
@@ -108,9 +89,8 @@ fn basebackup_manifest_publish_survives_atomic_crash_points() {
         let backup = backup_plan();
         let manifest = plan
             .write_basebackup_snapshot_parts(backup.clone(), b"manifest-snapshot", 8)
-            .expect("write parts before manifest crash");
-
-        let child = Command::new(std::env::current_exe().expect("current test exe"))
+            .expect("");
+        let child = Command::new(std::env::current_exe().expect(""))
             .arg("--exact")
             .arg("primary_replica_basebackup_crash_child")
             .arg("--nocapture")
@@ -119,25 +99,20 @@ fn basebackup_manifest_publish_survives_atomic_crash_points() {
             .env(MODE_ENV, "manifest")
             .env(CRASH_ENV, point)
             .status()
-            .expect("run crash child");
-        assert_eq!(
-            child.code(),
-            Some(173),
-            "child should crash at {point}, status={child:?}"
-        );
-
+            .expect("");
+        assert_eq!(child.code(), Some(173));
         if plan.basebackup_path(&backup).exists() {
             let published =
                 PrimaryReplicaBaseBackupManifest::read_from_path(plan.basebackup_path(&backup))
-                    .expect("published basebackup manifest decodes");
+                    .expect("");
             assert_eq!(published, manifest);
             published
                 .verify_snapshot_parts(plan.basebackup_dir())
-                .expect("published basebackup chunks verify");
+                .expect("");
         } else {
             manifest
                 .verify_snapshot_parts(plan.basebackup_dir())
-                .expect("unpublished basebackup chunks remain valid");
+                .expect("");
         }
     }
 }
@@ -147,7 +122,7 @@ fn primary_replica_basebackup_crash_child() -> ExitCode {
     if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
         return ExitCode::SUCCESS;
     }
-    let root = PathBuf::from(std::env::var(ROOT_ENV).expect("root env"));
+    let root = PathBuf::from(std::env::var(ROOT_ENV).expect(""));
     let plan = PrimaryReplicaFilePlan::new(&root, TimelineId(1));
     match std::env::var(MODE_ENV).ok().as_deref() {
         Some("manifest") => {
@@ -174,7 +149,7 @@ fn expected_manifest(
     let chunk_bytes = chunk_bytes.max(1);
     let mut chunks = Vec::new();
     for (index, part) in snapshot.chunks(chunk_bytes).enumerate() {
-        let ordinal = u32::try_from(index).expect("chunk ordinal");
+        let ordinal = u32::try_from(index).expect("");
         chunks.push(BaseBackupChunkRef::new(
             ordinal,
             (index * chunk_bytes) as u64,
@@ -204,7 +179,7 @@ fn expected_manifest(
         crc32(snapshot),
         chunks,
     )
-    .expect("expected manifest")
+    .expect("")
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
@@ -217,5 +192,5 @@ fn temp_root(label: &str) -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix(&format!("reddb-test-primary-basebackup-crash-{label}-"))
         .tempdir()
-        .expect("temp dir")
+        .expect("")
 }

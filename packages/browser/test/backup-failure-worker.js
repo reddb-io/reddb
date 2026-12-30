@@ -1,5 +1,4 @@
 import '../src/worker.js'
-
 let fail = false
 let failRead = false
 const flush = FileSystemSyncAccessHandle.prototype.flush

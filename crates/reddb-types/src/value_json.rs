@@ -153,7 +153,7 @@ impl Value {
             ),
             Value::TableRef(name) => JsonValue::String(name.clone()),
             Value::PageRef(page_id) => exact_u64_to_json(u64::from(*page_id)),
-            Value::Secret(_) | Value::Password(_) => JsonValue::String("***".to_string()),
+            Value::Secret(_) | Value::Password(_) => JsonValue::String("***".into()),
         }
     }
 }
@@ -230,14 +230,10 @@ pub fn json_bytes_to_json(bytes: &[u8]) -> JsonValue {
             return JsonValue::Object(object);
         }
     }
-
     json_from_slice::<JsonValue>(bytes).unwrap_or_else(|_| {
         JsonValue::Object(
             [
-                (
-                    "code".to_string(),
-                    JsonValue::String("INVALID_JSON".to_string()),
-                ),
+                ("code".to_string(), JsonValue::String("INVALID_JSON".into())),
                 ("hex".to_string(), JsonValue::String(hex_encode(bytes))),
             ]
             .into_iter()
@@ -275,10 +271,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv6Addr};
-
     use crate::Value;
-
+    use std::net::{IpAddr, Ipv6Addr};
     #[test]
     fn every_value_variant_has_canonical_json() {
         let cases = [
@@ -442,9 +436,8 @@ mod tests {
             ("secret", Value::Secret(vec![1, 2, 3]), r#""***""#),
             ("password", Value::Password("hash".into()), r#""***""#),
         ];
-
         for (name, value, expected) in cases {
-            assert_eq!(value.to_json().to_string_compact(), expected, "{name}");
+            assert_eq!(value.to_json().to_string_compact(), expected);
         }
     }
 }

@@ -51,13 +51,13 @@ impl Drop for EnvGuard {
 fn exec_err(rt: &RedDBRuntime, sql: &str) -> RedDBError {
     rt.execute_query(sql)
         .err()
-        .unwrap_or_else(|| panic!("query should fail: {sql}"))
+        .unwrap_or_else(|| panic!("{sql}"))
 }
 
 fn text(record: &UnifiedRecord, column: &str) -> String {
     match record.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text value for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -69,7 +69,7 @@ fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32
     rt.db()
         .store()
         .try_set_config_tree(&key, &reddb::json::Value::String(payload))
-        .expect("register model entry");
+        .expect("");
 }
 
 struct FixedBackend {
@@ -93,10 +93,8 @@ fn text_vector_search_routes_through_local_provider_when_default_provider_is_loc
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
-
     exec(
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'match-a')",
@@ -105,16 +103,13 @@ fn text_vector_search_routes_through_local_provider_when_default_provider_is_loc
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.0, 1.0], 'match-b')",
     );
-
     let result = exec(
         &rt,
         "VECTOR SEARCH embeddings SIMILAR TO 'anything' LIMIT 1",
     );
-
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(text(&result.result.records[0], "content"), "match-a");
     assert_eq!(text(&result.result.records[0], "red_entity_type"), "vector");
-
     clear_local_embedding_backend_for_tests();
 }
 
@@ -129,27 +124,18 @@ fn text_vector_search_with_local_provider_fails_on_missing_model() {
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
     }));
-
     let rt = rt();
     exec(
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')",
     );
-
     let err = exec_err(
         &rt,
         "VECTOR SEARCH embeddings SIMILAR TO 'whatever' LIMIT 1",
     );
     let message = format!("{err:?}");
-    assert!(
-        matches!(err, RedDBError::NotFound(_)),
-        "expected NotFound, got: {message}"
-    );
-    assert!(
-        message.contains("nope") && message.contains("not registered"),
-        "error should name the missing model and call out registration: {message}"
-    );
-
+    assert!(matches!(err, RedDBError::NotFound(_)));
+    assert!(message.contains("nope") && message.contains("not registered"));
     clear_local_embedding_backend_for_tests();
 }
 
@@ -164,7 +150,6 @@ fn text_vector_search_with_local_provider_fails_on_dimension_mismatch() {
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0, 0.0, 0.0],
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "wide", 4);
     exec(
@@ -175,21 +160,13 @@ fn text_vector_search_with_local_provider_fails_on_dimension_mismatch() {
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')",
     );
-
     let err = exec_err(
         &rt,
         "VECTOR SEARCH embeddings SIMILAR TO 'whatever' LIMIT 1",
     );
     let message = format!("{err:?}");
-    assert!(
-        matches!(err, RedDBError::Query(_)),
-        "expected Query error, got: {message}"
-    );
-    assert!(
-        message.contains("dimension mismatch"),
-        "error should describe a dimension mismatch: {message}"
-    );
-
+    assert!(matches!(err, RedDBError::Query(_)));
+    assert!(message.contains("dimension mismatch"));
     clear_local_embedding_backend_for_tests();
 }
 
@@ -204,7 +181,6 @@ fn text_vector_search_with_local_provider_fails_on_uninstalled_model() {
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
     }));
-
     let rt = rt();
     let payload = r#"{"name":"pending","provider":"local","source":"sentence-transformers/all-MiniLM-L6-v2","task":"embedding","revision":"main","engine":"candle","dimensions":2,"status":"registered","pull_policy":"never"}"#;
     rt.db()
@@ -213,34 +189,19 @@ fn text_vector_search_with_local_provider_fails_on_uninstalled_model() {
             &"ai.models.pending".to_string(),
             &reddb::json::Value::String(payload.to_string()),
         )
-        .expect("register pending model");
-
+        .expect("");
     exec(
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'a')",
     );
-
     let err = exec_err(
         &rt,
         "VECTOR SEARCH embeddings SIMILAR TO 'whatever' LIMIT 1",
     );
     let message = format!("{err:?}");
-    assert!(
-        matches!(err, RedDBError::NotFound(_)),
-        "expected NotFound for uninstalled local model, got: {message}"
-    );
-    assert!(
-        !message.to_ascii_lowercase().contains("openai"),
-        "{message}"
-    );
-    assert!(
-        !message.to_ascii_lowercase().contains("huggingface"),
-        "{message}"
-    );
-    assert!(
-        message.contains("/ai/models/pending/pull"),
-        "error should point at the explicit pull endpoint: {message}"
-    );
-
+    assert!(matches!(err, RedDBError::NotFound(_)));
+    assert!(!message.to_ascii_lowercase().contains("openai"));
+    assert!(!message.to_ascii_lowercase().contains("huggingface"));
+    assert!(message.contains("/ai/models/pending/pull"));
     clear_local_embedding_backend_for_tests();
 }

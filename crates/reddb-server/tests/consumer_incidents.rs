@@ -8,7 +8,7 @@ use runtime_ext::RuntimeTestExt;
 fn historical_empty_system_aliases_survive_runtime_cold_boot() {
     use reddb_server::storage::{EntityId, UnifiedEntity};
     use reddb_types::Value;
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("historical.rdb");
     let mut bytes = reddb_file::encode_native_store_header(12);
     reddb_file::encode_native_dump_count(&mut bytes, 3);
@@ -29,14 +29,11 @@ fn historical_empty_system_aliases_survive_runtime_cold_boot() {
     reddb_file::encode_native_dump_count(&mut bytes, 0);
     reddb_file::encode_native_dump_entity_record(&mut bytes, &[]);
     reddb_file::append_native_store_crc32_footer(&mut bytes);
-    std::fs::write(&path, &bytes).expect("historical fixture");
+    std::fs::write(&path, &bytes).expect("");
     for _ in 0..3 {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("cold boot");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         let store = runtime.db().store();
-        let owner = store
-            .get_collection("fixture_owner")
-            .expect("preserved collection");
+        let owner = store.get_collection("fixture_owner").expect("");
         let rows = owner.query_all(|_| true);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, row.id);
@@ -45,7 +42,7 @@ fn historical_empty_system_aliases_survive_runtime_cold_boot() {
             .iter()
             .all(|name| name != "red_queue_meta"));
         assert!(store.get_collection("red.queue.meta").is_some());
-        runtime.flush().expect("checkpoint migrated data");
+        runtime.flush().expect("");
     }
 }
 
@@ -53,10 +50,10 @@ fn historical_empty_system_aliases_survive_runtime_cold_boot() {
 fn retired_red_config_collection_boots_untouched_and_is_reported() {
     use reddb_server::storage::{EntityId, UnifiedEntity, UnifiedStore};
     use reddb_types::Value;
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("retired.rdb");
     {
-        let store = UnifiedStore::open(&path).expect("paged store");
+        let store = UnifiedStore::open(&path).expect("");
         store
             .insert_auto(
                 "red_config",
@@ -67,21 +64,18 @@ fn retired_red_config_collection_boots_untouched_and_is_reported() {
                     vec![Value::text("pre-rename")],
                 ),
             )
-            .expect("physical retired collection");
-        store.persist().expect("checkpoint");
+            .expect("");
+        store.persist().expect("");
     }
     for _ in 0..2 {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-            .expect("boot is not refused");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         let store = runtime.db().store();
         assert_eq!(store.retired_collections_present(), vec!["red_config"]);
-        let retired = store
-            .get_collection("red_config")
-            .expect("retired collection left in place");
-        assert_eq!(retired.count(), 1, "no row was migrated or dropped");
+        let retired = store.get_collection("red_config").expect("");
+        assert_eq!(retired.count(), 1);
         assert!(store.get_collection("red.config").is_some());
         assert!(runtime.execute_query("SELECT * FROM red_config").is_err());
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
     }
 }
 
@@ -96,29 +90,29 @@ fn read_only_legacy_snapshot_is_not_promoted() {
 }
 
 fn read_only_fixture(legacy: bool) {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("readonly.rdb");
     {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("create");
+        .expect("");
         runtime.exec("CREATE TABLE owner (id INT PRIMARY KEY, payload TEXT)");
         runtime.exec("INSERT INTO owner (id, payload) VALUES (1, 'preserved')");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
     }
     if legacy {
-        let artifact = reddb_server::storage::EmbeddedRdbArtifact::open(&path).expect("artifact");
+        let artifact = reddb_server::storage::EmbeddedRdbArtifact::open(&path).expect("");
         let snapshot = reddb_server::storage::EmbeddedRdbArtifact::read_snapshot(&artifact)
-            .expect("read snapshot")
-            .expect("snapshot exists");
-        std::fs::write(&path, snapshot).expect("legacy fixture");
+            .expect("")
+            .expect("");
+        std::fs::write(&path, snapshot).expect("");
     }
-    let before = std::fs::read(&path).expect("cold bytes");
+    let before = std::fs::read(&path).expect("");
     {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_read_only(true))
-                .expect("read-only open");
+                .expect("");
         let result = runtime.exec("SELECT payload FROM owner WHERE id = 1");
         assert_eq!(result.result.records.len(), 1);
         assert!(runtime
@@ -128,10 +122,10 @@ fn read_only_fixture(legacy: bool) {
             .db()
             .store()
             .get_collection("owner")
-            .expect("owner")
+            .expect("")
             .query_all(|entity| entity.xmax == 0)
             .pop()
-            .expect("preserved row");
+            .expect("");
         let deletion = reddb_server::replication::cdc::change_record_from_entity(
             1,
             1,
@@ -152,32 +146,20 @@ fn read_only_fixture(legacy: bool) {
             .is_err());
         assert_eq!(applier.last_applied_lsn(), 0);
         assert_eq!(runtime.exec("SELECT id FROM owner").result.records.len(), 1);
-        runtime.flush().expect("read-only checkpoint is a no-op");
-        runtime
-            .db()
-            .flush_local_only()
-            .expect("read-only local checkpoint");
-        let opened = std::fs::read(&path).expect("bytes after read");
-        assert!(
-            opened == before,
-            "read-only open/query changed the database bytes ({} -> {})",
-            before.len(),
-            opened.len()
-        );
+        runtime.flush().expect("");
+        runtime.db().flush_local_only().expect("");
+        let opened = std::fs::read(&path).expect("");
+        assert!(opened == before);
     }
-    assert!(
-        std::fs::read(&path).expect("bytes after drop") == before,
-        "read-only drop changed the database bytes"
-    );
+    assert!(std::fs::read(&path).expect("") == before);
 }
 
 #[test]
 fn replica_replay_updates_populated_secondary_index_before_advancing_lsn() {
     use reddb_server::replication::cdc::{change_record_from_entity, ChangeOperation};
     use reddb_server::replication::logical::{ApplyMode, LogicalChangeApplier};
-
-    let primary = RedDBRuntime::in_memory().expect("primary fixture");
-    let replica = RedDBRuntime::in_memory().expect("replica fixture");
+    let primary = RedDBRuntime::in_memory().expect("");
+    let replica = RedDBRuntime::in_memory().expect("");
     for runtime in [&primary, &replica] {
         runtime.exec("CREATE TABLE replicated (id INT, status TEXT)");
     }
@@ -186,7 +168,7 @@ fn replica_replay_updates_populated_secondary_index_before_advancing_lsn() {
         .db()
         .store()
         .get_collection("replicated")
-        .expect("source collection")
+        .expect("")
         .query_all(|_| true);
     entities.sort_by_key(|entity| entity.id.raw());
     assert_eq!(entities.len(), 2);
@@ -205,31 +187,26 @@ fn replica_replay_updates_populated_secondary_index_before_advancing_lsn() {
     };
     applier
         .apply(&replica.db(), &record(0), ApplyMode::Replica)
-        .expect("first replay");
+        .expect("");
     replica.exec("CREATE INDEX replica_status ON replicated (status) USING HASH");
     let index = replica
         .index_store_ref()
         .find_index_for_column("replicated", "status")
-        .expect("registered index");
+        .expect("");
     assert_eq!(replica.index_store_ref().entries_indexed(&index), Some(1));
     applier
         .apply(&replica.db(), &record(1), ApplyMode::Replica)
-        .expect("second replay");
+        .expect("");
     assert_eq!(applier.last_applied_lsn(), 2);
     let all = replica.exec("SELECT id FROM replicated");
-    assert_eq!(
-        all.result.records.len(),
-        2,
-        "storage must contain both replayed rows"
-    );
+    assert_eq!(all.result.records.len(), 2);
     let filtered = replica.exec("SELECT id FROM replicated WHERE status = 'ready'");
     assert_eq!(
         (
             replica.index_store_ref().entries_indexed(&index),
             filtered.result.records.len()
         ),
-        (Some(2), 2),
-        "applied frontier advanced but the secondary index and indexed SQL omit a replayed row"
+        (Some(2), 2)
     );
 }
 
@@ -238,10 +215,7 @@ fn replica_replay_updates_populated_secondary_index_before_advancing_lsn() {
 fn windows_memory_probe_detects_host_ram() {
     use reddb_server::storage::{memory_budget, DeployProfile};
     let inputs = memory_budget::host_inputs(DeployProfile::Embedded, None);
-    assert!(
-        inputs.physical_ram_bytes > 0,
-        "Windows must detect RAM instead of silently selecting the 64 MiB fallback"
-    );
+    assert!(inputs.physical_ram_bytes > 0);
 }
 
 #[cfg(target_os = "windows")]
@@ -252,25 +226,24 @@ fn cold_boot_fits_one_mib_windows_stack() {
         std::thread::Builder::new()
             .stack_size(1024 * 1024)
             .spawn(move || {
-                let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path))
-                    .expect("cold boot on 1 MiB stack");
+                let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
                 let rows = runtime.exec("SELECT id FROM stack_fixture");
                 assert_eq!(rows.result.records.len(), 1);
             })
-            .expect("bounded-stack worker")
+            .expect("")
             .join()
-            .expect("worker completed");
+            .expect("");
         return;
     }
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("stack.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("create");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         runtime.exec("CREATE TABLE stack_fixture (id INT)");
         runtime.exec("INSERT INTO stack_fixture (id) VALUES (1)");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
     }
-    let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+    let status = std::process::Command::new(std::env::current_exe().expect(""))
         .args([
             "--exact",
             "cold_boot_fits_one_mib_windows_stack",
@@ -278,16 +251,13 @@ fn cold_boot_fits_one_mib_windows_stack() {
         ])
         .env(CHILD_PATH, &path)
         .status()
-        .expect("child boot process");
-    assert!(
-        status.success(),
-        "cold boot failed on a 1 MiB Windows stack: {status}"
-    );
+        .expect("");
+    assert!(status.success());
 }
 
 #[test]
 fn read_only_missing_path_creates_no_artifacts() {
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("missing").join("database.rdb");
     assert!(
         RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_read_only(true)).is_err()
@@ -299,13 +269,13 @@ fn read_only_missing_path_creates_no_artifacts() {
 fn replica_update_and_delete_survive_wal_only_recovery_with_indexes() {
     use reddb_server::replication::cdc::{change_record_from_entity, ChangeOperation};
     use reddb_server::replication::logical::{ApplyMode, LogicalChangeApplier};
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("replica.rdb");
-    let primary = RedDBRuntime::in_memory().expect("primary");
+    let primary = RedDBRuntime::in_memory().expect("");
     let replica = RedDBRuntime::with_options(
         RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
     )
-    .expect("replica");
+    .expect("");
     for runtime in [&primary, &replica] {
         runtime.exec("CREATE TABLE replay_rows (id INT, status TEXT)");
     }
@@ -315,10 +285,10 @@ fn replica_update_and_delete_survive_wal_only_recovery_with_indexes() {
             .db()
             .store()
             .get_collection("replay_rows")
-            .expect("collection")
+            .expect("")
             .query_all(|entity| entity.xmax == 0)
             .pop()
-            .expect("live row")
+            .expect("")
     };
     let record = |lsn, operation| {
         change_record_from_entity(
@@ -339,9 +309,9 @@ fn replica_update_and_delete_survive_wal_only_recovery_with_indexes() {
             &record(1, ChangeOperation::Insert),
             ApplyMode::Replica,
         )
-        .expect("insert replay");
+        .expect("");
     replica.exec("CREATE INDEX replay_status ON replay_rows (status) USING HASH");
-    replica.flush().expect("baseline checkpoint");
+    replica.flush().expect("");
     primary.exec("UPDATE replay_rows SET status = 'new' WHERE id = 1");
     applier
         .apply(
@@ -349,7 +319,7 @@ fn replica_update_and_delete_survive_wal_only_recovery_with_indexes() {
             &record(2, ChangeOperation::Update),
             ApplyMode::Replica,
         )
-        .expect("update replay");
+        .expect("");
     let verify = |runtime: &RedDBRuntime, live: usize| {
         assert_eq!(
             runtime
@@ -378,10 +348,9 @@ fn replica_update_and_delete_survive_wal_only_recovery_with_indexes() {
     };
     verify(&replica, 1);
     let recovered_update = directory.path().join("update.rdb");
-    std::fs::copy(&path, &recovered_update).expect("crash image before checkpoint or drop");
+    std::fs::copy(&path, &recovered_update).expect("");
     verify(
-        &RedDBRuntime::with_options(RedDBOptions::persistent(&recovered_update))
-            .expect("WAL recovery"),
+        &RedDBRuntime::with_options(RedDBOptions::persistent(&recovered_update)).expect(""),
         1,
     );
     applier
@@ -390,15 +359,14 @@ fn replica_update_and_delete_survive_wal_only_recovery_with_indexes() {
             &record(3, ChangeOperation::Delete),
             ApplyMode::Replica,
         )
-        .expect("delete replay");
+        .expect("");
     assert_eq!(applier.last_applied_lsn(), 3);
     verify(&replica, 0);
     let recovered_delete = directory.path().join("delete.rdb");
-    std::fs::copy(&path, &recovered_delete).expect("delete crash image");
+    std::fs::copy(&path, &recovered_delete).expect("");
     for _ in 0..2 {
         verify(
-            &RedDBRuntime::with_options(RedDBOptions::persistent(&recovered_delete))
-                .expect("delete recovery and cold boot"),
+            &RedDBRuntime::with_options(RedDBOptions::persistent(&recovered_delete)).expect(""),
             0,
         );
     }
@@ -406,44 +374,43 @@ fn replica_update_and_delete_survive_wal_only_recovery_with_indexes() {
 
 #[test]
 fn read_only_native_pager_opens_without_recovery_writes() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("paged.rdb");
     {
-        let store = reddb_server::storage::UnifiedStore::open(&path).expect("native pager");
-        store.persist().expect("checkpoint");
+        let store = reddb_server::storage::UnifiedStore::open(&path).expect("");
+        store.persist().expect("");
     }
-    let before = std::fs::read(&path).expect("native bytes");
-    let reader = RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_read_only(true))
-        .expect("read-only native open");
-    reader.flush().expect("read-only flush");
+    let before = std::fs::read(&path).expect("");
+    let reader =
+        RedDBRuntime::with_options(RedDBOptions::persistent(&path).with_read_only(true)).expect("");
+    reader.flush().expect("");
     drop(reader);
-    assert_eq!(std::fs::read(&path).expect("unchanged bytes"), before);
+    assert_eq!(std::fs::read(&path).expect(""), before);
 }
 
 #[test]
 fn promoted_legacy_snapshot_keeps_new_writes_in_wal() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("legacy.rdb");
     {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
         )
-        .expect("create");
+        .expect("");
         runtime.exec("CREATE TABLE promoted_rows (id INT)");
         runtime.exec("INSERT INTO promoted_rows (id) VALUES (1)");
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
     }
-    let artifact = reddb_server::storage::EmbeddedRdbArtifact::open(&path).expect("artifact");
+    let artifact = reddb_server::storage::EmbeddedRdbArtifact::open(&path).expect("");
     let snapshot = reddb_server::storage::EmbeddedRdbArtifact::read_snapshot(&artifact)
-        .expect("read")
-        .expect("snapshot");
-    std::fs::write(&path, snapshot).expect("legacy image");
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("promote");
+        .expect("")
+        .expect("");
+    std::fs::write(&path, snapshot).expect("");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     runtime.exec("INSERT INTO promoted_rows (id) VALUES (2)");
     let crash_path = directory.path().join("crash.rdb");
-    std::fs::copy(&path, &crash_path).expect("copy before drop/checkpoint");
-    let recovered =
-        RedDBRuntime::with_options(RedDBOptions::persistent(crash_path)).expect("recover");
+    std::fs::copy(&path, &crash_path).expect("");
+    let recovered = RedDBRuntime::with_options(RedDBOptions::persistent(crash_path)).expect("");
     assert_eq!(
         recovered
             .exec("SELECT id FROM promoted_rows")
@@ -459,7 +426,7 @@ fn rejected_replica_payload_does_not_publish_data_or_advance_frontier() {
     use reddb_server::replication::cdc::{change_record_from_entity, ChangeOperation};
     use reddb_server::replication::logical::{ApplyMode, LogicalChangeApplier};
     use reddb_server::storage::{EntityId, UnifiedEntity};
-    let replica = RedDBRuntime::in_memory().expect("replica");
+    let replica = RedDBRuntime::in_memory().expect("");
     replica.exec("CREATE TABLE validated_replay (id INT)");
     let row = UnifiedEntity::table_row(
         EntityId::new(91000),
@@ -498,6 +465,6 @@ fn rejected_replica_payload_does_not_publish_data_or_advance_frontier() {
     }
     applier
         .apply(&replica.db(), &record, ApplyMode::Replica)
-        .expect("valid retry");
+        .expect("");
     assert_eq!(applier.last_applied_lsn(), 1);
 }

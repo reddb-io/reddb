@@ -99,7 +99,6 @@ impl Predicate {
             Predicate::Not(inner) => !inner.test(value),
         }
     }
-
     pub fn ranking(&self) -> u32 {
         match self {
             Predicate::Eq(_) => 1,
@@ -159,7 +158,6 @@ impl HasStep {
             predicate: None,
         }
     }
-
     pub fn eq(key: String, value: Value) -> Self {
         Self {
             id: format!("has_{}_{}", key, value),
@@ -168,7 +166,6 @@ impl HasStep {
             predicate: Some(Predicate::Eq(value)),
         }
     }
-
     pub fn with_predicate(key: String, predicate: Predicate) -> Self {
         Self {
             id: format!("has_{}_{:?}", key, predicate),
@@ -177,15 +174,12 @@ impl HasStep {
             predicate: Some(predicate),
         }
     }
-
     pub fn key(&self) -> &str {
         &self.key
     }
-
     pub fn predicate(&self) -> Option<&Predicate> {
         self.predicate.as_ref()
     }
-
     pub fn with_id(mut self, id: String) -> Self {
         self.id = id;
         self
@@ -194,11 +188,9 @@ impl HasStep {
 
 impl Step for HasStep {
     super::step_common_methods!("HasStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         if self.test(&traverser) {
             StepResult::emit_one(traverser)
@@ -206,7 +198,6 @@ impl Step for HasStep {
             StepResult::Filter
         }
     }
-
     fn reset(&mut self) {}
 }
 
@@ -223,7 +214,6 @@ impl FilterStep for HasStep {
             }
             _ => None,
         };
-
         match (&value, &self.predicate) {
             (Some(v), Some(pred)) => pred.test(v),
             (Some(_), None) => true,
@@ -249,7 +239,6 @@ impl WhereStep {
             predicate: None,
         }
     }
-
     pub fn with_predicate(label: String, predicate: Predicate) -> Self {
         Self {
             id: format!("where_{}_{:?}", label, predicate),
@@ -262,13 +251,11 @@ impl WhereStep {
 
 impl Step for WhereStep {
     super::step_common_methods!("WhereStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
             &[TraverserRequirement::Path, TraverserRequirement::Labels];
         REQS
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         if self.test(&traverser) {
             StepResult::emit_one(traverser)
@@ -276,7 +263,6 @@ impl Step for WhereStep {
             StepResult::Filter
         }
     }
-
     fn reset(&mut self) {}
 }
 
@@ -312,7 +298,6 @@ impl DedupStep {
             by_labels: Vec::new(),
         }
     }
-
     pub fn by_labels(by_labels: Vec<String>) -> Self {
         Self {
             id: format!("dedup_{}", by_labels.join("_")),
@@ -330,7 +315,6 @@ impl Default for DedupStep {
 
 impl Step for DedupStep {
     super::step_common_methods!("DedupStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         if self.by_labels.is_empty() {
             &[]
@@ -340,11 +324,9 @@ impl Step for DedupStep {
             REQS
         }
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {}
 }
 
@@ -373,11 +355,9 @@ impl RangeStep {
             count: 0,
         }
     }
-
     pub fn low(&self) -> u64 {
         self.low
     }
-
     pub fn high(&self) -> u64 {
         self.high
     }
@@ -385,15 +365,12 @@ impl RangeStep {
 
 impl Step for RangeStep {
     super::step_common_methods!("RangeStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {
         self.count = 0;
     }
@@ -422,7 +399,6 @@ impl LimitStep {
             count: 0,
         }
     }
-
     pub fn limit(&self) -> u64 {
         self.limit
     }
@@ -430,15 +406,12 @@ impl LimitStep {
 
 impl Step for LimitStep {
     super::step_common_methods!("LimitStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {
         self.count = 0;
     }
@@ -454,21 +427,18 @@ impl FilterStep for LimitStep {
 mod tests {
     use super::*;
     use crate::json;
-
     #[test]
     fn test_predicate_eq() {
         let pred = Predicate::Eq(json!("foo"));
         assert!(pred.test(&json!("foo")));
         assert!(!pred.test(&json!("bar")));
     }
-
     #[test]
     fn test_predicate_within() {
         let pred = Predicate::Within(vec![json!(1), json!(2), json!(3)]);
         assert!(pred.test(&json!(2)));
         assert!(!pred.test(&json!(4)));
     }
-
     #[test]
     fn test_predicate_between() {
         let pred = Predicate::Between(json!(10), json!(20));
@@ -478,41 +448,35 @@ mod tests {
         assert!(!pred.test(&json!(9)));
         assert!(!pred.test(&json!(21)));
     }
-
     #[test]
     fn test_predicate_starting_with() {
         let pred = Predicate::StartingWith("192.168".to_string());
         assert!(pred.test(&json!("192.168.1.1")));
         assert!(!pred.test(&json!("10.0.0.1")));
     }
-
     #[test]
     fn test_predicate_ranking() {
         let eq = Predicate::Eq(json!(1));
         let neq = Predicate::Neq(json!(1));
         assert!(eq.ranking() < neq.ranking());
     }
-
     #[test]
     fn test_has_step() {
         let step = HasStep::eq("status".to_string(), json!("active"));
         assert_eq!(step.key(), "status");
         assert!(step.predicate().is_some());
     }
-
     #[test]
     fn test_dedup_step() {
         let step = DedupStep::new();
         assert_eq!(step.name(), "DedupStep");
     }
-
     #[test]
     fn test_range_step() {
         let step = RangeStep::new(10, 20);
         assert_eq!(step.low(), 10);
         assert_eq!(step.high(), 20);
     }
-
     #[test]
     fn test_limit_step() {
         let step = LimitStep::new(100);

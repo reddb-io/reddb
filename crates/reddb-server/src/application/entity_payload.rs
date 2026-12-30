@@ -104,9 +104,7 @@ pub(crate) fn parse_create_row_input(
         .get("fields")
         .and_then(JsonValue::as_object)
         .ok_or_else(|| {
-            RedDBError::Query(
-                "row create payload must contain an object field named 'fields'".to_string(),
-            )
+            RedDBError::query("row create payload must contain an object field named 'fields'")
         })
         .and_then(row_values)?;
     refuse_unknown_names(
@@ -117,7 +115,6 @@ pub(crate) fn parse_create_row_input(
     let metadata = parse_metadata_entries(payload)?;
     let mut node_links = Vec::new();
     let mut vector_links = Vec::new();
-
     if let Some(links) = payload.get("links").and_then(JsonValue::as_object) {
         if let Some(nodes) = links.get("nodes").and_then(JsonValue::as_array) {
             for node in nodes {
@@ -133,7 +130,6 @@ pub(crate) fn parse_create_row_input(
             }
         }
     }
-
     Ok(CreateRowInput {
         collection,
         fields,
@@ -150,9 +146,7 @@ pub(crate) fn parse_create_node_input(
     let label = payload
         .get("label")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| {
-            RedDBError::Query("payload must contain a string field named 'label'".to_string())
-        })?;
+        .ok_or_else(|| RedDBError::query("payload must contain a string field named 'label'"))?;
     refuse_unknown_names(
         payload,
         &[
@@ -171,21 +165,20 @@ pub(crate) fn parse_create_node_input(
     let embeddings = parse_node_embeddings(payload)?;
     let mut table_links = Vec::new();
     let mut node_links = Vec::new();
-
     if let Some(links) = payload.get("links").and_then(JsonValue::as_object) {
         if let Some(tables) = links.get("tables").and_then(JsonValue::as_array) {
             for table in tables {
                 let object = table
                     .as_object()
-                    .ok_or_else(|| RedDBError::Query("table links must be objects".to_string()))?;
+                    .ok_or_else(|| RedDBError::query("table links must be objects"))?;
                 let key = object
                     .get("key")
                     .and_then(JsonValue::as_str)
-                    .ok_or_else(|| RedDBError::Query("table links require 'key'".to_string()))?;
+                    .ok_or_else(|| RedDBError::query("table links require 'key'"))?;
                 let table_name = object
                     .get("table")
                     .and_then(JsonValue::as_str)
-                    .ok_or_else(|| RedDBError::Query("table links require 'table'".to_string()))?;
+                    .ok_or_else(|| RedDBError::query("table links require 'table'"))?;
                 let row_id = parse_required_u64_field(object, "row_id", "table links")?;
                 table_links.push(CreateNodeTableLinkInput {
                     key: key.to_string(),
@@ -197,7 +190,7 @@ pub(crate) fn parse_create_node_input(
             for node in nodes {
                 let object = node
                     .as_object()
-                    .ok_or_else(|| RedDBError::Query("node links must be objects".to_string()))?;
+                    .ok_or_else(|| RedDBError::query("node links must be objects"))?;
                 let target = parse_required_u64_field(object, "id", "node links")?;
                 let edge_label = object
                     .get("edge_label")
@@ -216,7 +209,6 @@ pub(crate) fn parse_create_node_input(
             }
         }
     }
-
     Ok(CreateNodeInput {
         collection,
         label: label.to_string(),
@@ -226,7 +218,7 @@ pub(crate) fn parse_create_node_input(
                 value
                     .as_str()
                     .map(str::to_string)
-                    .ok_or_else(|| RedDBError::Query("node_type must be one text value".into()))
+                    .ok_or_else(|| RedDBError::query("node_type must be one text value"))
             })
             .transpose()?,
         properties,
@@ -244,9 +236,7 @@ pub(crate) fn parse_create_edge_input(
     let label = payload
         .get("label")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| {
-            RedDBError::Query("payload must contain a string field named 'label'".to_string())
-        })?;
+        .ok_or_else(|| RedDBError::query("payload must contain a string field named 'label'"))?;
     ensure_non_tree_structural_edge_label(label)?;
     let from = parse_required_u64_json(payload, "from", "edge create payload")?;
     let to = parse_required_u64_json(payload, "to", "edge create payload")?;
@@ -263,7 +253,6 @@ pub(crate) fn parse_create_edge_input(
         ],
         "write your own values under 'properties'",
     )?;
-
     Ok(CreateEdgeInput {
         collection,
         label: label.to_string(),
@@ -291,16 +280,15 @@ pub(crate) fn parse_create_vector_input(
     let metadata = parse_metadata_entries(payload)?;
     let mut link_row = None;
     let mut link_node = None;
-
     if let Some(link) = payload.get("link").and_then(JsonValue::as_object) {
         if let Some(row) = link.get("row") {
-            let object = row.as_object().ok_or_else(|| {
-                RedDBError::Query("vector row link must be an object".to_string())
-            })?;
+            let object = row
+                .as_object()
+                .ok_or_else(|| RedDBError::query("vector row link must be an object"))?;
             let table = object
                 .get("table")
                 .and_then(JsonValue::as_str)
-                .ok_or_else(|| RedDBError::Query("vector row link requires 'table'".to_string()))?;
+                .ok_or_else(|| RedDBError::query("vector row link requires 'table'"))?;
             let row_id = parse_required_u64_field(object, "row_id", "vector row link")?;
             link_row = Some(TableRef::new(table, row_id));
         }
@@ -309,7 +297,6 @@ pub(crate) fn parse_create_vector_input(
             link_node = Some(NodeRef::new(target_collection, EntityId::new(id)));
         }
     }
-
     Ok(CreateVectorInput {
         collection,
         dense,
@@ -349,27 +336,26 @@ fn parse_metadata_entries(payload: &JsonValue) -> RedDBResult<Vec<(String, Metad
         }
     }
     out.extend(parse_top_level_ttl_metadata_entries(payload)?);
-
     Ok(out)
 }
 
 fn ensure_non_tree_reserved_metadata_key(key: &str) -> RedDBResult<()> {
-    if key.starts_with(TREE_METADATA_PREFIX) {
-        return Err(RedDBError::Query(format!(
-            "metadata key '{}' is reserved for managed trees",
-            key
-        )));
-    }
+    crate::bail_if!(
+        key.starts_with(TREE_METADATA_PREFIX),
+        Query,
+        "metadata key '{}' is reserved for managed trees",
+        key
+    );
     Ok(())
 }
 
 fn ensure_non_tree_structural_edge_label(label: &str) -> RedDBResult<()> {
-    if label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL) {
-        return Err(RedDBError::Query(format!(
-            "edge label '{}' is reserved for managed trees",
-            TREE_CHILD_EDGE_LABEL
-        )));
-    }
+    crate::bail_if!(
+        label.eq_ignore_ascii_case(TREE_CHILD_EDGE_LABEL),
+        Query,
+        "edge label '{}' is reserved for managed trees",
+        TREE_CHILD_EDGE_LABEL
+    );
     Ok(())
 }
 
@@ -377,19 +363,18 @@ fn parse_node_embeddings(payload: &JsonValue) -> RedDBResult<Vec<CreateNodeEmbed
     let Some(values) = payload.get("embeddings").and_then(JsonValue::as_array) else {
         return Ok(Vec::new());
     };
-
     let mut out = Vec::with_capacity(values.len());
     for value in values {
         let object = value
             .as_object()
-            .ok_or_else(|| RedDBError::Query("embeddings must be objects".to_string()))?;
+            .ok_or_else(|| RedDBError::query("embeddings must be objects"))?;
         let name = object
             .get("name")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| RedDBError::Query("embeddings require 'name'".to_string()))?;
+            .ok_or_else(|| RedDBError::query("embeddings require 'name'"))?;
         let vector = object
             .get("vector")
-            .ok_or_else(|| RedDBError::Query("embeddings require 'vector'".to_string()))?;
+            .ok_or_else(|| RedDBError::query("embeddings require 'vector'"))?;
         out.push(CreateNodeEmbeddingInput {
             name: name.to_string(),
             vector: parse_f32_array_value(vector, "embeddings.vector")?,
@@ -405,11 +390,11 @@ fn parse_node_embeddings(payload: &JsonValue) -> RedDBResult<Vec<CreateNodeEmbed
 fn parse_collection_entity_ref(value: &JsonValue, context: &str) -> RedDBResult<(String, u64)> {
     let object = value
         .as_object()
-        .ok_or_else(|| RedDBError::Query(format!("{context} must be an object")))?;
+        .ok_or_else(|| crate::err!(Query, "{context} must be an object"))?;
     let collection = object
         .get("collection")
         .and_then(JsonValue::as_str)
-        .ok_or_else(|| RedDBError::Query(format!("{context} requires 'collection'")))?;
+        .ok_or_else(|| crate::err!(Query, "{context} requires 'collection'"))?;
     let id = parse_required_u64_field(object, "id", context)?;
     Ok((collection.to_string(), id))
 }
@@ -417,7 +402,7 @@ fn parse_collection_entity_ref(value: &JsonValue, context: &str) -> RedDBResult<
 fn parse_required_u64_json(payload: &JsonValue, field: &str, context: &str) -> RedDBResult<u64> {
     let value = payload
         .get(field)
-        .ok_or_else(|| RedDBError::Query(format!("{context} requires '{field}'")))?;
+        .ok_or_else(|| crate::err!(Query, "{context} requires '{field}'"))?;
     parse_u64_value(value, field)
 }
 
@@ -428,7 +413,7 @@ fn parse_required_u64_field(
 ) -> RedDBResult<u64> {
     let value = object
         .get(field)
-        .ok_or_else(|| RedDBError::Query(format!("{context} requires '{field}'")))?;
+        .ok_or_else(|| crate::err!(Query, "{context} requires '{field}'"))?;
     parse_u64_value(value, field)
 }
 
@@ -439,19 +424,19 @@ fn parse_required_f32_array(
 ) -> RedDBResult<Vec<f32>> {
     let value = payload
         .get(field)
-        .ok_or_else(|| RedDBError::Query(format!("{context} requires '{field}'")))?;
+        .ok_or_else(|| crate::err!(Query, "{context} requires '{field}'"))?;
     parse_f32_array_value(value, field)
 }
 
 fn parse_f32_array_value(value: &JsonValue, field: &str) -> RedDBResult<Vec<f32>> {
     let values = value
         .as_array()
-        .ok_or_else(|| RedDBError::Query(format!("field '{field}' must be an array")))?;
+        .ok_or_else(|| crate::err!(Query, "field '{field}' must be an array"))?;
     let mut out = Vec::with_capacity(values.len());
     for value in values {
-        let number = value.as_f64().ok_or_else(|| {
-            RedDBError::Query(format!("field '{field}' must contain only numbers"))
-        })?;
+        let number = value
+            .as_f64()
+            .ok_or_else(|| crate::err!(Query, "field '{field}' must contain only numbers"))?;
         out.push(number as f32);
     }
     Ok(out)
@@ -459,30 +444,29 @@ fn parse_f32_array_value(value: &JsonValue, field: &str) -> RedDBResult<Vec<f32>
 
 fn parse_u64_value(value: &JsonValue, field: &str) -> RedDBResult<u64> {
     let Some(value) = value.as_f64() else {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be a number"
-        )));
+        crate::bail!(Query, "field '{field}' must be a number");
     };
-    if value.is_sign_negative() {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' cannot be negative"
-        )));
-    }
-    if value.fract().abs() > f64::EPSILON {
-        return Err(RedDBError::Query(format!(
-            "field '{field}' must be an integer"
-        )));
-    }
-    if value > u64::MAX as f64 {
-        return Err(RedDBError::Query(format!("field '{field}' is too large")));
-    }
+    crate::bail_if!(
+        value.is_sign_negative(),
+        Query,
+        "field '{field}' cannot be negative"
+    );
+    crate::bail_if!(
+        value.fract().abs() > f64::EPSILON,
+        Query,
+        "field '{field}' must be an integer"
+    );
+    crate::bail_if!(
+        value > u64::MAX as f64,
+        Query,
+        "field '{field}' is too large"
+    );
     Ok(value as u64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
         JsonValue::Object(
             entries
@@ -491,31 +475,25 @@ mod tests {
                 .collect(),
         )
     }
-
     #[test]
     fn parse_create_row_input_promotes_top_level_ttl_to_metadata() {
         let payload = object(vec![
             (
                 "fields",
-                object(vec![("name", JsonValue::String("alice".to_string()))]),
+                object(vec![("name", JsonValue::String("alice".into()))]),
             ),
-            ("ttl", JsonValue::String("1.5s".to_string())),
+            ("ttl", JsonValue::String("1.5s".into())),
         ]);
-
-        let input = parse_create_row_input("users".to_string(), &payload)
-            .expect("row payload with ttl should parse");
-
+        let input = parse_create_row_input("users".to_string(), &payload).expect("");
         assert!(input
             .metadata
             .iter()
             .any(|(key, value)| { key == "_ttl_ms" && matches!(value, MetadataValue::Int(1500)) }));
     }
-
     fn client_row(json: &str) -> RedDBResult<CreateRowInput> {
-        let payload = crate::json::from_str::<JsonValue>(json).expect("test JSON");
+        let payload = crate::json::from_str::<JsonValue>(json).expect("");
         parse_client_row_input("users".to_string(), &payload)
     }
-
     #[test]
     fn a_client_row_can_be_flat_or_inside_fields() {
         for json in [
@@ -523,27 +501,25 @@ mod tests {
             r#"{"fields": {"id": 1, "name": "Ada"}}"#,
         ] {
             let row = client_row(json).expect(json);
-            assert_eq!(row.fields.len(), 2, "{json}");
+            assert_eq!(row.fields.len(), 2);
             assert!(row.fields.contains(&("id".to_string(), Value::Integer(1))));
             assert!(row
                 .fields
                 .contains(&("name".to_string(), Value::text("Ada"))));
-            assert!(row.metadata.is_empty(), "{json}");
+            assert!(row.metadata.is_empty());
         }
     }
-
     #[test]
     fn a_flat_client_row_keeps_columns_that_look_like_options() {
-        let row = client_row(r#"{"id": 1, "ttl": 60, "metadata": {"a": 1}, "fields": "x"}"#)
-            .expect("flat row");
+        let row =
+            client_row(r#"{"id": 1, "ttl": 60, "metadata": {"a": 1}, "fields": "x"}"#).expect("");
         assert_eq!(row.fields.len(), 4);
         assert!(row.metadata.is_empty());
         for json in [r#"{}"#, r#"{"ttl": 60}"#, r#"{"fields": 1}"#, r#"[1]"#] {
             let error = client_row(json).expect_err(json).to_string();
-            assert!(error.contains("named 'fields'"), "{json}: {error}");
+            assert!(error.contains("named 'fields'"));
         }
     }
-
     #[test]
     fn a_client_row_keeps_exact_values() {
         for json in [
@@ -560,11 +536,10 @@ mod tests {
                 .any(|(name, value)| name == "doc" && matches!(value, Value::Json(_))));
         }
     }
-
     #[test]
     fn an_insert_refuses_names_it_would_drop() {
         let read = |kind: &str, json: &str| {
-            let payload = crate::json::from_str::<JsonValue>(json).expect("test JSON");
+            let payload = crate::json::from_str::<JsonValue>(json).expect("");
             let name = "c".to_string();
             match kind {
                 "row" => parse_client_row_input(name, &payload).map(drop),
@@ -601,27 +576,18 @@ mod tests {
             }
             let json = format!(r#"{{{start}, "color": "red", "size": 1}}"#);
             let message = read(kind, &json).expect_err(&json).to_string();
-            assert!(
-                message.contains("names 'color', 'size': write"),
-                "{message}"
-            );
+            assert!(message.contains("names 'color', 'size': write"));
         }
     }
-
     #[test]
     fn parse_create_node_input_rejects_duplicate_ttl_definition() {
         let payload = object(vec![
-            ("label", JsonValue::String("host-a".to_string())),
+            ("label", JsonValue::String("host-a".into())),
             ("ttl", JsonValue::Number(60.0)),
             ("metadata", object(vec![("_ttl", JsonValue::Number(30.0))])),
         ]);
-
         let err = parse_create_node_input("hosts".to_string(), &payload)
             .expect_err("duplicate ttl definitions must fail");
-
-        assert!(
-            err.to_string().contains("cannot be defined both"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("cannot be defined both"));
     }
 }

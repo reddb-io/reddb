@@ -8,7 +8,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE shops (code TEXT, city TEXT, area INT)",
         "INSERT INTO shops (code, city, area) VALUES ('a', 'Rio', 1), ('b', 'Lima', 2), ('c', 'Oslo', 3)",
@@ -48,7 +48,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str, params: &[Value]) -> Result<Vec<Strin
 
 fn assert_rows(runtime: &RedDBRuntime, sql: &str, params: &[Value], expected: &[&str]) {
     match rows(runtime, sql, params) {
-        Ok(rows) => assert_eq!(rows, expected, "{sql} {params:?}"),
+        Ok(rows) => assert_eq!(rows, expected),
         Err(error) => panic!("{sql} {params:?}: {error}"),
     }
 }
@@ -150,7 +150,7 @@ fn a_select_can_be_joined_inside_every_statement() {
     }
     run(&runtime, "CREATE TABLE stored (x TEXT, y INT)");
     run(&runtime, &format!("INSERT INTO stored (x, y) {join}"));
-    let stored = rows(&runtime, "SELECT x, y FROM stored", &[]).expect("stored");
+    let stored = rows(&runtime, "SELECT x, y FROM stored", &[]).expect("");
     assert_eq!(stored, ["a|40", "b|5"]);
 }
 
@@ -258,7 +258,7 @@ fn a_name_that_the_select_does_not_have_is_an_error() {
         ),
     ] {
         match rows(&runtime, &sql, &[]) {
-            Err(error) => assert!(error.contains(message), "{sql}: {error}"),
+            Err(error) => assert!(error.contains(message)),
             Ok(rows) => panic!("{sql}: {rows:?}"),
         }
     }
@@ -279,7 +279,7 @@ fn a_joined_select_cannot_read_the_other_side() {
         ("SELECT v.n AS x FROM visits v JOIN (SELECT shop FROM sales WHERE id = floor) w ON w.shop = v.shop", "'floor' is not in"),
     ] {
         match rows(&runtime, sql, &[]) {
-            Err(error) => assert!(error.contains(message), "{sql}: {error}"),
+            Err(error) => assert!(error.contains(message)),
             Ok(rows) => panic!("{sql}: {rows:?}"),
         }
     }
@@ -320,7 +320,7 @@ fn a_column_named_like_an_sql_word_is_never_null() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
     let sql = "SELECT s.code AS x, w.\"key\" AS y FROM shops s \
                JOIN (SELECT shop, \"key\" FROM sales) w ON w.shop = s.code WHERE s.code = 'b'";
     assert_rows(&runtime, sql, &[], &["b|k3"]);
@@ -369,7 +369,7 @@ fn a_joined_select_keeps_the_limits_of_a_joined_view() {
                 &[],
             );
             seen.push(format!("{join} {body}: view {view:?}, written {written:?}"));
-            assert_eq!(view.is_err(), written.is_err(), "{}", seen.join("\n"));
+            assert_eq!(view.is_err(), written.is_err());
         }
     }
     println!("limit 1000 rows:\n{}", seen.join("\n"));

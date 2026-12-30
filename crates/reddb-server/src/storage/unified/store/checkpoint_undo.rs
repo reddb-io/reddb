@@ -11,11 +11,10 @@ fn page_image(page_id: u32, bytes: &[u8]) -> io::Result<Page> {
         .try_into()
         .map_err(|_| invalid("checkpoint before-image has the wrong page size"))?;
     let page = Page::from_bytes(image);
-    if page.page_id() != page_id {
-        return Err(invalid(
-            "checkpoint before-image has the wrong page identity",
-        ));
-    }
+    crate::bail_if!(
+        page.page_id() != page_id,
+        invalid("checkpoint before-image has the wrong page identity",)
+    );
     page.verify_checksum()
         .map_err(|error| invalid(&error.to_string()))?;
     page.page_type()
@@ -27,7 +26,6 @@ impl StoreCommitCoordinator {
     pub(crate) fn restore_checkpoint_page_images(&self, store: &UnifiedStore) -> io::Result<()> {
         Self::restore_checkpoint_page_images_from_path(store, &self.wal_path)
     }
-
     pub(crate) fn restore_checkpoint_page_images_from_path(
         store: &UnifiedStore,
         wal_path: &Path,
@@ -80,13 +78,13 @@ impl StoreCommitCoordinator {
                     ckpt_epoch,
                     data,
                 } => {
-                    if tx_id != 0
-                        || active_epoch != Some(ckpt_epoch)
-                        || page_id < reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
-                        || !images.insert(page_id)
-                    {
-                        return Err(invalid("invalid checkpoint before-image ownership"));
-                    }
+                    crate::bail_if!(
+                        tx_id != 0
+                            || active_epoch != Some(ckpt_epoch)
+                            || page_id < reddb_engine::storage::pager_io::FIRST_ALLOCATABLE_PAGE
+                            || !images.insert(page_id),
+                        invalid("invalid checkpoint before-image ownership")
+                    );
                     page_image(page_id, &data)?;
                 }
                 _ => {}
@@ -103,28 +101,27 @@ impl StoreCommitCoordinator {
         if images.is_empty() {
             return Ok(());
         }
-        if images
-            .iter()
-            .any(|page| pending.reserved_pages.contains(&page))
-        {
-            return Err(invalid("checkpoint before-image aliases a new reservation"));
-        }
+        crate::bail_if!(
+            images
+                .iter()
+                .any(|page| pending.reserved_pages.contains(&page)),
+            invalid("checkpoint before-image aliases a new reservation")
+        );
         let published_epoch = store
             .published_ownership_epoch()
             .map_err(|error| invalid(&error.to_string()))?;
-        if published_epoch > pending.epoch {
-            return Err(invalid("checkpoint undo precedes the published epoch"));
-        }
+        crate::bail_if!(
+            published_epoch > pending.epoch,
+            invalid("checkpoint undo precedes the published epoch")
+        );
         if published_epoch == pending.epoch {
-            if images.max() >= Some(header.page_count) {
-                return Err(invalid(
-                    "a published checkpoint changed a page the file does not have",
-                ));
-            }
+            crate::bail_if!(
+                images.max() >= Some(header.page_count),
+                invalid("a published checkpoint changed a page the file does not have",)
+            );
             return Ok(());
         }
         images.remove_range(header.page_count..);
-
         #[cfg(test)]
         if let Ok(fault) = std::env::var("REDDB_TEST_PAGE_UNDO_IO") {
             match fault.as_str() {
@@ -134,7 +131,6 @@ impl StoreCommitCoordinator {
                 _ => panic!("unknown undo recovery I/O fault {fault}"),
             }
         }
-
         for item in WalReader::open(wal_path)?.iter() {
             let (_, record) = match item {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -177,29 +173,27 @@ mod tests {
     use super::*;
     const CHILD: &str = "REDDB_CHECKPOINT_PAGE_UNDO_CHILD";
     const TEST: &str = "storage::unified::store::commit::checkpoint_undo::tests::overflow_checkpoint_undo_survives_interrupted_recovery_and_publication";
-
     fn run_child(command: &mut std::process::Command) -> std::process::Output {
         let mut child = command
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
-            .expect("recovery child");
+            .expect("");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while child.try_wait().expect("child status").is_none() {
+        while child.try_wait().expect("").is_none() {
             if std::time::Instant::now() >= deadline {
-                child.kill().expect("stop stuck recovery");
-                let output = child.wait_with_output().expect("stuck recovery output");
+                child.kill().expect("");
+                let output = child.wait_with_output().expect("");
                 panic!(
-                    "recovery child exceeded 60s\nstdout: {}\nstderr: {}",
+                    "{} {}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        child.wait_with_output().expect("recovery child output")
+        child.wait_with_output().expect("")
     }
-
     fn row(id: u64, generation: u64) -> UnifiedEntity {
         let mut random = id + generation * 137;
         let payload: String = (0..24 * 1024)
@@ -212,10 +206,9 @@ mod tests {
             .collect();
         UnifiedEntity::table_row(EntityId::new(id), "rows", id, vec![Value::text(payload)])
     }
-
     fn pages_past_the_count(pages: &[u8], epoch: u64) -> [(&'static str, Vec<u8>); 2] {
         let counted = reddb_file::decode_published_database_header(&pages[..PAGE_SIZE])
-            .expect("header")
+            .expect("")
             .page_count;
         let next = counted.max((pages.len() / PAGE_SIZE) as u32);
         let mut page = Page::new(crate::storage::engine::PageType::Vector, next);
@@ -237,21 +230,19 @@ mod tests {
         .collect();
         [("image", written_before), ("retired", given_back)]
     }
-
     fn database_with_records(
         pages: &[u8],
         wal: &[u8],
         records: &[u8],
     ) -> (tempfile::TempDir, std::path::PathBuf) {
-        let directory = tempfile::tempdir().expect("copy of a database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("past.rdb");
         let wal_path = reddb_file::layout::unified_wal_path(&path);
-        std::fs::create_dir_all(wal_path.parent().expect("WAL parent")).expect("support directory");
-        std::fs::write(&path, pages).expect("copy pages");
-        std::fs::write(&wal_path, [wal, records].concat()).expect("copy WAL");
+        std::fs::create_dir_all(wal_path.parent().expect("")).expect("");
+        std::fs::write(&path, pages).expect("");
+        std::fs::write(&wal_path, [wal, records].concat()).expect("");
         (directory, path)
     }
-
     #[test]
     fn overflow_checkpoint_undo_survives_interrupted_recovery_and_publication() {
         let config = || UnifiedStoreConfig::default().with_page_cache_slots(4);
@@ -261,30 +252,28 @@ mod tests {
                 || std::env::var_os("REDDB_TEST_PAGE_REPLAY_IO").is_some()
             {
                 let error = match UnifiedStore::open_with_config(path, config()) {
-                    Ok(_) => panic!("undo recovery must propagate its I/O failure"),
+                    Ok(_) => panic!(),
                     Err(error) => error,
                 };
-                assert!(error.to_string().contains("injected pager"), "{error}");
+                assert!(error.to_string().contains("injected pager"));
                 std::process::exit(196);
             }
-            let store = UnifiedStore::open_with_config(path, config()).expect("child open");
+            let store = UnifiedStore::open_with_config(path, config()).expect("");
             if std::env::var_os("REDDB_TEST_EXIT_DURING_PAGE_UNDO").is_some() {
-                panic!("recovery interruption was not reached");
+                panic!();
             }
             eprintln!("checkpoint undo: seeding overflow rows");
             for id in 1..=32 {
-                store
-                    .insert_auto("rows", row(id, 1))
-                    .expect("seed overflow row");
+                store.insert_auto("rows", row(id, 1)).expect("");
             }
             eprintln!("checkpoint undo: persisting baseline");
-            store.persist().expect("baseline");
+            store.persist().expect("");
             eprintln!("checkpoint undo: updating overflow rows");
-            let manager = store.get_collection("rows").expect("rows");
+            let manager = store.get_collection("rows").expect("");
             let mut actions = Vec::new();
             for id in 1..=32 {
-                manager.update(row(id, 2)).expect("changed row");
-                let entity = manager.get(EntityId::new(id)).expect("post-image");
+                manager.update(row(id, 2)).expect("");
+                let entity = manager.get(EntityId::new(id)).expect("");
                 actions.push(StoreWalAction::upsert_entity(
                     "rows",
                     &entity,
@@ -296,25 +285,24 @@ mod tests {
             let references = store
                 .commit
                 .as_ref()
-                .expect("WAL")
+                .expect("")
                 .append_checkpoint_actions(&actions)
-                .expect("durable rows");
+                .expect("");
             store.remember_checkpoint_rows(actions, references);
-            let fault = std::env::var("REDDB_PAGE_UNDO_FAULT").expect("fault");
+            let fault = std::env::var("REDDB_PAGE_UNDO_FAULT").expect("");
             eprintln!("checkpoint undo: interrupting publication at {fault}");
             std::env::set_var(&fault, "1");
-            store.persist().expect("injected checkpoint exit");
-            panic!("checkpoint interruption was not reached");
+            store.persist().expect("");
+            panic!();
         }
         for (fault, exit_code) in [
             ("REDDB_TEST_EXIT_AFTER_SPARSE_BATCH", 193),
             ("REDDB_TEST_EXIT_AFTER_UNDO_CATALOG_PUBLICATION", 195),
         ] {
-            let directory = tempfile::tempdir().expect("temporary database");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("undo.rdb");
             let run = |recovery: bool| {
-                let mut command =
-                    std::process::Command::new(std::env::current_exe().expect("test binary"));
+                let mut command = std::process::Command::new(std::env::current_exe().expect(""));
                 command
                     .args(["--exact", TEST, "--nocapture"])
                     .env(CHILD, &path)
@@ -325,75 +313,62 @@ mod tests {
                 run_child(&mut command)
             };
             let result = run(false);
-            assert_eq!(
-                result.status.code(),
-                Some(exit_code),
-                "{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
+            assert_eq!(result.status.code(), Some(exit_code));
             let images = WalReader::open(reddb_file::layout::unified_wal_path(&path))
-                .expect("WAL")
+                .expect("")
                 .iter()
                 .filter(|item| matches!(item, Ok((_, WalRecord::FullPageImage { .. }))))
                 .count();
-            assert!(images > 0, "the fixture must overwrite published pages");
+            assert!(images > 0);
             let original_wal =
-                std::fs::read(reddb_file::layout::unified_wal_path(&path)).expect("preserved WAL");
-            let original_pages = std::fs::read(&path).expect("preserved pages");
+                std::fs::read(reddb_file::layout::unified_wal_path(&path)).expect("");
+            let original_pages = std::fs::read(&path).expect("");
             for _ in 0..2 {
                 let reader = UnifiedStore::open_read_only_with_config(
                     &path,
                     UnifiedStoreConfig::default().with_page_cache_slots(512),
                 )
-                .expect("read-only checkpoint undo and cold boot");
-                assert_eq!(reader.get_collection("rows").expect("rows").count(), 32);
+                .expect("");
+                assert_eq!(reader.get_collection("rows").expect("").count(), 32);
                 for id in 1..=32 {
                     assert_eq!(
                         reader
                             .get("rows", EntityId::new(id))
-                            .expect("row")
+                            .expect("")
                             .data
                             .as_row()
-                            .expect("row")
+                            .expect("")
                             .columns,
-                        row(id, 2).data.as_row().expect("expected row").columns
+                        row(id, 2).data.as_row().expect("").columns
                     );
                 }
                 drop(reader);
+                assert_eq!(std::fs::read(&path).expect(""), original_pages);
                 assert_eq!(
-                    std::fs::read(&path).expect("unchanged pages"),
-                    original_pages
-                );
-                assert_eq!(
-                    std::fs::read(reddb_file::layout::unified_wal_path(&path))
-                        .expect("unchanged WAL"),
+                    std::fs::read(reddb_file::layout::unified_wal_path(&path)).expect(""),
                     original_wal
                 );
             }
             let isolated = directory.path().join("isolated-recovery");
-            crate::storage::compact::recover_paged_wal(&path, &isolated)
-                .expect("recover interrupted checkpoint on a copy");
+            crate::storage::compact::recover_paged_wal(&path, &isolated).expect("");
+            assert_eq!(std::fs::read(&path).expect(""), original_pages);
             assert_eq!(
-                std::fs::read(&path).expect("unchanged pages"),
-                original_pages
-            );
-            assert_eq!(
-                std::fs::read(reddb_file::layout::unified_wal_path(&path)).expect("unchanged WAL"),
+                std::fs::read(reddb_file::layout::unified_wal_path(&path)).expect(""),
                 original_wal
             );
-            let recovered = UnifiedStore::open_with_config(isolated.join("undo.rdb"), config())
-                .expect("open isolated recovery");
-            assert_eq!(recovered.get_collection("rows").expect("rows").count(), 32);
+            let recovered =
+                UnifiedStore::open_with_config(isolated.join("undo.rdb"), config()).expect("");
+            assert_eq!(recovered.get_collection("rows").expect("").count(), 32);
             for id in 1..=32 {
                 assert_eq!(
                     recovered
                         .get("rows", EntityId::new(id))
-                        .expect("row")
+                        .expect("")
                         .data
                         .as_row()
-                        .expect("row")
+                        .expect("")
                         .columns,
-                    row(id, 2).data.as_row().expect("expected row").columns
+                    row(id, 2).data.as_row().expect("").columns
                 );
             }
             drop(recovered);
@@ -404,14 +379,14 @@ mod tests {
                     .append_offset_for_test()
                     .unwrap() as usize;
                 let epoch = WalReader::open(&wal_path)
-                    .expect("WAL")
+                    .expect("")
                     .iter()
-                    .filter_map(|item| match item.expect("valid record").1 {
+                    .filter_map(|item| match item.expect("").1 {
                         WalRecord::FullPageImage { ckpt_epoch, .. } => Some(ckpt_epoch),
                         _ => None,
                     })
                     .last()
-                    .expect("before-image");
+                    .expect("");
                 for (what, records) in pages_past_the_count(&original_pages, epoch) {
                     let expected = match what {
                         "image" => "a published checkpoint changed a page",
@@ -426,29 +401,29 @@ mod tests {
                             UnifiedStore::open_with_config(&past_path, config())
                         };
                         let Err(error) = opened else {
-                            panic!("{what}, read-only {read_only}: damage was accepted");
+                            panic!("{what} {read_only}");
                         };
-                        assert!(error.to_string().contains(expected), "{what}: {error}");
+                        assert!(error.to_string().contains(expected));
                     }
                 }
             }
             if exit_code == 193 {
                 let wal_path = reddb_file::layout::unified_wal_path(&path);
-                let baseline_wal = std::fs::read(&wal_path).expect("baseline WAL");
+                let baseline_wal = std::fs::read(&wal_path).expect("");
                 let end = WalReader::open(&wal_path)
                     .unwrap()
                     .append_offset_for_test()
                     .unwrap() as usize;
-                let baseline_pages = std::fs::read(&path).expect("baseline pages");
+                let baseline_pages = std::fs::read(&path).expect("");
                 let (image_offset, original_image) = WalReader::open(&wal_path)
-                    .expect("WAL")
+                    .expect("")
                     .iter()
-                    .filter_map(|item| match item.expect("valid record") {
+                    .filter_map(|item| match item.expect("") {
                         (offset, image @ WalRecord::FullPageImage { .. }) => Some((offset, image)),
                         _ => None,
                     })
                     .last()
-                    .expect("before-image");
+                    .expect("");
                 for corruption in 0..6 {
                     let mut image = original_image.clone();
                     if let WalRecord::FullPageImage {
@@ -475,31 +450,18 @@ mod tests {
                         invalid_wal.truncate(end);
                         invalid_wal.extend(image.encode());
                     } else {
-                        let offset = usize::try_from(image_offset).expect("fixture offset");
+                        let offset = usize::try_from(image_offset).expect("");
                         invalid_wal.splice(
                             offset..offset + original_image.encode().len(),
                             image.encode(),
                         );
                     }
-                    std::fs::write(&wal_path, invalid_wal).expect("inject invalid image");
-                    let invalid_wal_before = std::fs::read(&wal_path).expect("invalid WAL");
-                    assert!(
-                        UnifiedStore::open_read_only_with_config(&path, config()).is_err(),
-                        "read-only corruption {corruption}"
-                    );
-                    assert_eq!(
-                        std::fs::read(&wal_path).expect("unchanged invalid WAL"),
-                        invalid_wal_before
-                    );
-                    assert!(
-                        UnifiedStore::open_with_config(&path, config()).is_err(),
-                        "corruption {corruption}"
-                    );
-                    assert_eq!(
-                        std::fs::read(&path).expect("unchanged pages"),
-                        baseline_pages,
-                        "validate all images before restoring any page"
-                    );
+                    std::fs::write(&wal_path, invalid_wal).expect("");
+                    let invalid_wal_before = std::fs::read(&wal_path).expect("");
+                    assert!(UnifiedStore::open_read_only_with_config(&path, config()).is_err());
+                    assert_eq!(std::fs::read(&wal_path).expect(""), invalid_wal_before);
+                    assert!(UnifiedStore::open_with_config(&path, config()).is_err());
+                    assert_eq!(std::fs::read(&path).expect(""), baseline_pages);
                 }
                 let WalRecord::FullPageImage { ckpt_epoch, .. } = original_image else {
                     unreachable!()
@@ -510,21 +472,20 @@ mod tests {
                     for _ in 0..2 {
                         let recovered = UnifiedStore::open_with_config(&past_path, config())
                             .unwrap_or_else(|error| panic!("{what}: {error}"));
-                        assert_eq!(recovered.get_collection("rows").expect("rows").count(), 32);
+                        assert_eq!(recovered.get_collection("rows").expect("").count(), 32);
                         for id in 1..=32 {
                             assert_eq!(
                                 recovered
                                     .get("rows", EntityId::new(id))
-                                    .expect("row")
+                                    .expect("")
                                     .data
                                     .as_row()
-                                    .expect("row")
+                                    .expect("")
                                     .columns,
-                                row(id, 2).data.as_row().expect("expected row").columns,
-                                "{what}"
+                                row(id, 2).data.as_row().expect("").columns
                             );
                         }
-                        recovered.persist().expect("a checkpoint after it");
+                        recovered.persist().expect("");
                     }
                 }
                 let frame = original_image.encode();
@@ -534,139 +495,111 @@ mod tests {
                 }
                 .encode();
                 for tail in [&frame[..frame.len() / 2], &sql_frame[..17]] {
-                    let torn_directory = tempfile::tempdir().expect("torn tail fixture");
+                    let torn_directory = tempfile::tempdir().expect("");
                     let torn_path = torn_directory.path().join("torn.rdb");
                     let torn_wal_path = reddb_file::layout::unified_wal_path(&torn_path);
-                    std::fs::create_dir_all(torn_wal_path.parent().expect("WAL parent"))
-                        .expect("torn support directory");
-                    std::fs::write(&torn_path, &baseline_pages).expect("copy pages");
+                    std::fs::create_dir_all(torn_wal_path.parent().expect("")).expect("");
+                    std::fs::write(&torn_path, &baseline_pages).expect("");
                     let mut torn = baseline_wal[..end].to_vec();
                     torn.extend_from_slice(tail);
-                    std::fs::write(&torn_wal_path, &torn).expect("torn WAL");
-                    let recovered = UnifiedStore::open_with_config(&torn_path, config())
-                        .expect("a torn WAL tail recovers");
-                    assert_eq!(recovered.get_collection("rows").expect("rows").count(), 32);
+                    std::fs::write(&torn_wal_path, &torn).expect("");
+                    let recovered = UnifiedStore::open_with_config(&torn_path, config()).expect("");
+                    assert_eq!(recovered.get_collection("rows").expect("").count(), 32);
                     for id in 1..=32 {
                         assert_eq!(
                             recovered
                                 .get("rows", EntityId::new(id))
-                                .expect("row after a torn tail")
+                                .expect("")
                                 .data
                                 .as_row()
-                                .expect("row")
+                                .expect("")
                                 .columns,
-                            row(id, 2).data.as_row().expect("expected row").columns
+                            row(id, 2).data.as_row().expect("").columns
                         );
                     }
                 }
-                assert_eq!(
-                    std::fs::read(&path).expect("unchanged pages"),
-                    baseline_pages
-                );
-                std::fs::write(&wal_path, baseline_wal).expect("restore valid WAL");
+                assert_eq!(std::fs::read(&path).expect(""), baseline_pages);
+                std::fs::write(&wal_path, baseline_wal).expect("");
                 for fault in ["empty", "partial", "sync"] {
-                    let wal = std::fs::read(&wal_path).expect("undo WAL before I/O failure");
+                    let wal = std::fs::read(&wal_path).expect("");
                     let output = run_child(
-                        std::process::Command::new(std::env::current_exe().expect("test binary"))
+                        std::process::Command::new(std::env::current_exe().expect(""))
                             .args(["--exact", TEST, "--nocapture"])
                             .env(CHILD, &path)
                             .env("REDDB_TEST_PAGE_UNDO_IO", fault),
                     );
-                    assert_eq!(
-                        output.status.code(),
-                        Some(196),
-                        "{fault}: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
+                    assert_eq!(output.status.code(), Some(196));
                     use crate::storage::wal::reader::log_up_to_its_last_record;
-                    let retained = std::fs::read(&wal_path).expect("retained undo WAL");
+                    let retained = std::fs::read(&wal_path).expect("");
                     assert!(
-                        log_up_to_its_last_record(&retained) == log_up_to_its_last_record(&wal),
-                        "failed undo must not consume its before-images"
+                        log_up_to_its_last_record(&retained) == log_up_to_its_last_record(&wal)
                     );
                 }
-                let replay_pages = std::fs::read(&path).expect("replay fixture pages");
-                let replay_wal = std::fs::read(&wal_path).expect("replay fixture WAL");
+                let replay_pages = std::fs::read(&path).expect("");
+                let replay_wal = std::fs::read(&wal_path).expect("");
                 for fault in ["empty", "partial", "sync"] {
-                    let replay_directory = tempfile::tempdir().expect("isolated replay fixture");
+                    let replay_directory = tempfile::tempdir().expect("");
                     let replay_path = replay_directory.path().join("replay.rdb");
                     let replay_wal_path = reddb_file::layout::unified_wal_path(&replay_path);
-                    std::fs::create_dir_all(replay_wal_path.parent().expect("WAL parent"))
-                        .expect("replay support directory");
-                    std::fs::write(&replay_path, &replay_pages).expect("copy replay pages");
-                    std::fs::write(&replay_wal_path, &replay_wal).expect("copy replay WAL");
+                    std::fs::create_dir_all(replay_wal_path.parent().expect("")).expect("");
+                    std::fs::write(&replay_path, &replay_pages).expect("");
+                    std::fs::write(&replay_wal_path, &replay_wal).expect("");
                     for _ in 0..2 {
                         let output = run_child(
-                            std::process::Command::new(
-                                std::env::current_exe().expect("test binary"),
-                            )
-                            .args(["--exact", TEST, "--nocapture"])
-                            .env(CHILD, &replay_path)
-                            .env("REDDB_TEST_PAGE_REPLAY_IO", fault),
+                            std::process::Command::new(std::env::current_exe().expect(""))
+                                .args(["--exact", TEST, "--nocapture"])
+                                .env(CHILD, &replay_path)
+                                .env("REDDB_TEST_PAGE_REPLAY_IO", fault),
                         );
-                        assert_eq!(
-                            output.status.code(),
-                            Some(196),
-                            "replay/{fault}: {}",
-                            String::from_utf8_lossy(&output.stderr)
-                        );
-                        assert!(
-                            std::fs::read(&replay_wal_path)
-                                .expect("retained replay WAL")
-                                .starts_with(&replay_wal[..end]),
-                            "replay may append ownership evidence but must retain committed WAL"
-                        );
+                        assert_eq!(output.status.code(), Some(196));
+                        assert!(std::fs::read(&replay_wal_path)
+                            .expect("")
+                            .starts_with(&replay_wal[..end]));
                         WalReader::open(&replay_wal_path)
                             .unwrap()
                             .append_offset_for_test()
-                            .expect("appended evidence and the remaining zero tail must be valid");
+                            .expect("");
                     }
                     for _ in 0..2 {
-                        let recovered = UnifiedStore::open_with_config(&replay_path, config())
-                            .expect("recover interrupted replay publication");
-                        assert_eq!(recovered.get_collection("rows").expect("rows").count(), 32);
+                        let recovered =
+                            UnifiedStore::open_with_config(&replay_path, config()).expect("");
+                        assert_eq!(recovered.get_collection("rows").expect("").count(), 32);
                         for id in 1..=32 {
                             assert_eq!(
                                 recovered
                                     .get("rows", EntityId::new(id))
-                                    .expect("replayed row")
+                                    .expect("")
                                     .data
                                     .as_row()
-                                    .expect("row")
+                                    .expect("")
                                     .columns,
-                                row(id, 2).data.as_row().expect("expected row").columns
+                                row(id, 2).data.as_row().expect("").columns
                             );
                         }
-                        recovered.persist().expect("publish recovered replay");
+                        recovered.persist().expect("");
                     }
                 }
                 for _ in 0..2 {
                     let result = run(true);
-                    assert_eq!(
-                        result.status.code(),
-                        Some(194),
-                        "{}",
-                        String::from_utf8_lossy(&result.stderr)
-                    );
+                    assert_eq!(result.status.code(), Some(194));
                 }
             }
             for _ in 0..3 {
-                let store =
-                    UnifiedStore::open_with_config(&path, config()).expect("recover checkpoint");
-                assert_eq!(store.get_collection("rows").expect("rows").count(), 32);
+                let store = UnifiedStore::open_with_config(&path, config()).expect("");
+                assert_eq!(store.get_collection("rows").expect("").count(), 32);
                 for id in 1..=32 {
                     assert_eq!(
                         store
                             .get("rows", EntityId::new(id))
-                            .expect("recovered row")
+                            .expect("")
                             .data
                             .as_row()
-                            .expect("row")
+                            .expect("")
                             .columns,
-                        row(id, 2).data.as_row().expect("expected row").columns
+                        row(id, 2).data.as_row().expect("").columns
                     );
                 }
-                store.persist().expect("retirement after recovery");
+                store.persist().expect("");
             }
         }
     }

@@ -1,25 +1,3 @@
-//! ADR 0089 Step 3 live multi-node E2E qualification suite:
-//! 1. `step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit_range_trace`:
-//!    3-node cluster vs standalone unpartitioned `RedDBRuntime` reference oracle
-//!    with composite `LIST(region)` + `HASH(id)` partitioning, HTTP `POST /query`
-//!    opt-in `range_trace` (body + header + opt-out omission), exact row-set
-//!    parity, and strictly pruned range touch counts.
-//! 2. `step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_spreads`:
-//!    Explicit co-location of `credit_holds` and `credit_ledger` onto
-//!    `credit_accounts` across a 3-region cluster (`us-east`, `eu-west`,
-//!    `ap-south`), asserting identical owner and hot-mirror replica sets per
-//!    range while non-colocated `audit_events` spreads normally across regions.
-//! 3. `step3_region_residency_policy_enforces_required_regions_and_fails_closed_on_impossible_placement`:
-//!    Hierarchy (`database` / `collection` / `partition`) residency enforcement
-//!    requiring `eu-west` and excluding `ap-south` on `eu_customers`, plus
-//!    fail-closed rejection with zero ranges placed for impossible `sa-east`
-//!    residency on `impossible_coll`.
-//! 4. `step3_partition_routing_and_colocation_survive_owner_kill_and_restart`:
-//!    Persistent 3-node cluster with partitioned and co-located tables, owner
-//!    kill (`kill_and_release`), failover writes during outage, restart on the
-//!    same persistent disk, convergence, and 100% intact row parity plus
-//!    partition-pruned `range_trace` reads and post-restart co-location.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -484,7 +462,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         params.lease_safety_margin_ms,
     );
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
     let mut cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -501,19 +478,16 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(level) = params.spread_key {
         cluster_cfg = cluster_cfg.with_spread_key(level);
     }
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("build per-node tokio runtime");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("attach runtime");
-
     let auth_store = Arc::new(AuthStore::new(AuthConfig {
         enabled: false,
         require_auth: false,
@@ -528,12 +502,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -605,7 +577,6 @@ async fn boot_regional_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
         let (listener, port) = bind_free_tcp();
@@ -617,7 +588,6 @@ async fn boot_regional_cluster(
         domains.insert((*node_id).to_owned(), fd);
         listeners.push(((*node_id).to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -640,7 +610,6 @@ async fn boot_regional_cluster(
         .await;
         nodes.push(node);
     }
-
     let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("peer count");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
@@ -664,26 +633,22 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         10_000,
     )
     .await;
-
     let scheme = orders_composite_scheme();
     for node in &nodes {
         node.coordinator
             .register_collection_partition_scheme("orders", scheme.clone())
             .expect("register orders partition scheme");
     }
-
     let oracle = RedDBRuntime::in_memory().expect("standalone reference oracle runtime");
     let create_sql =
         "CREATE TABLE orders (id INT PRIMARY KEY, region TEXT, amount INT, label TEXT)";
     exec_sql(&oracle, create_sql).expect("create oracle orders");
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, create_sql).expect("create cluster orders");
     })
     .await
     .expect("join create orders");
-
     sync_all_nodes(&nodes);
     for node in &nodes {
         if node
@@ -698,7 +663,6 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
                 .expect("ensure orders partition ranges registered");
         }
     }
-
     let mut insert_sqls = Vec::with_capacity(18);
     for id in 1..=18i64 {
         let region = TEST_REGIONS[usize::try_from((id - 1) % 3).expect("region index")];
@@ -719,7 +683,6 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
     })
     .await
     .expect("join cluster seed writes");
-
     sync_all_nodes(&nodes);
     let orders_coll = CollectionId::new("orders").expect("orders coll");
     let total_ranges = nodes[0]
@@ -731,12 +694,9 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         total_ranges >= 3,
         "orders must span multiple physical ranges, got {total_ranges}"
     );
-
-    // 1. Opt-out / default requests omit `range_trace` while preserving full row parity.
     let full_sql = "SELECT id, region, amount, label FROM orders ORDER BY id";
     let oracle_full = extract_order_rows_from_runtime(&oracle, full_sql);
     assert_eq!(oracle_full.len(), 18, "oracle must hold all 18 rows");
-
     let opt_out =
         http_query_json_with_retry(nodes[0].runtime.clone(), full_sql, Some(false), &[]).await;
     assert!(
@@ -744,11 +704,9 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         "range_trace must be omitted when range_trace=false: {opt_out}"
     );
     assert_eq!(extract_order_rows_from_http(&opt_out), oracle_full);
-
     let point_sql = "SELECT id, region, amount, label FROM orders WHERE id = 7";
     let oracle_point = extract_order_rows_from_runtime(&oracle, point_sql);
     assert_eq!(oracle_point.len(), 1, "oracle must hold row id=7");
-
     let default_point =
         http_query_json_with_retry(nodes[0].runtime.clone(), point_sql, None, &[]).await;
     assert!(
@@ -756,8 +714,6 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         "range_trace must be omitted by default: {default_point}"
     );
     assert_eq!(extract_order_rows_from_http(&default_point), oracle_point);
-
-    // 2. Full scatter with range_trace=true consults every range and matches oracle row-for-row.
     let full_traced =
         http_query_json_with_retry(nodes[0].runtime.clone(), full_sql, Some(true), &[]).await;
     assert_eq!(extract_order_rows_from_http(&full_traced), oracle_full);
@@ -772,8 +728,6 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         full_has_scatter,
         "unbounded full scatter must set has_scatter=true"
     );
-
-    // 3. Point lookup by PK with body flag and via X-RedDB-Range-Trace header.
     let point_traced =
         http_query_json_with_retry(nodes[0].runtime.clone(), point_sql, Some(true), &[]).await;
     assert_eq!(extract_order_rows_from_http(&point_traced), oracle_point);
@@ -783,7 +737,6 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         "point lookup must touch strictly fewer ranges than full scatter: \
          point={point_touched:?}, full={full_touched:?}"
     );
-
     let header_traced = http_query_json_with_retry(
         nodes[1].runtime.clone(),
         point_sql,
@@ -797,13 +750,10 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         header_touched, point_touched,
         "X-RedDB-Range-Trace header must produce identical touched ranges"
     );
-
-    // 4. Partition-pruned LIST scan (`WHERE region = 'eu-west'`) from a non-seed node.
     let eu_sql =
         "SELECT id, region, amount, label FROM orders WHERE region = 'eu-west' ORDER BY id";
     let oracle_eu = extract_order_rows_from_runtime(&oracle, eu_sql);
     assert_eq!(oracle_eu.len(), 6, "oracle must hold 6 eu-west rows");
-
     let eu_traced =
         http_query_json_with_retry(nodes[1].runtime.clone(), eu_sql, Some(true), &[]).await;
     assert_eq!(extract_order_rows_from_http(&eu_traced), oracle_eu);
@@ -813,8 +763,6 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         "LIST-pruned query must consult strictly fewer ranges than full scatter: \
          eu={eu_touched:?}, full={full_touched:?}"
     );
-
-    // 5. Partition-pruned LIST + secondary range predicate.
     let us_filtered_sql = "SELECT id, region, amount, label FROM orders \
                            WHERE region = 'us-east' AND amount >= 700 ORDER BY id";
     let oracle_us_filtered = extract_order_rows_from_runtime(&oracle, us_filtered_sql);
@@ -836,8 +784,6 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         "pruned us-east filtered scan must consult strictly fewer ranges than full scatter: \
          us={us_touched:?}, full={full_touched:?}"
     );
-
-    // 6. Composite LIST + HASH exact lookup (`WHERE region = 'eu-west' AND id = 2`).
     let composite_sql =
         "SELECT id, region, amount, label FROM orders WHERE region = 'eu-west' AND id = 2";
     let oracle_composite = extract_order_rows_from_runtime(&oracle, composite_sql);
@@ -854,8 +800,6 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         1,
         "composite LIST + HASH lookup must hit exactly 1 range: {composite_touched:?}"
     );
-
-    // 7. Non-partition-key filter safely falls back to full scatter with exact oracle parity.
     let non_part_sql =
         "SELECT id, region, amount, label FROM orders WHERE amount >= 1000 ORDER BY id";
     let oracle_non_part = extract_order_rows_from_runtime(&oracle, non_part_sql);
@@ -872,7 +816,6 @@ async fn step3_partitioned_queries_match_unpartitioned_reference_oracle_and_emit
         total_ranges,
         "non-partition predicate must fall back safely to all {total_ranges} ranges"
     );
-
     let _ = oracle.graceful_shutdown(false);
     for node in nodes {
         node.kill_and_release().await;
@@ -887,7 +830,6 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
         ("n2", "region=eu-west,zone=eu-west-a,host=h2,disk=d2"),
         ("n3", "region=ap-south,zone=ap-south-a,host=h3,disk=d3"),
     ];
-    // RF=2 with 4 ranges across 3 regions makes owner+mirror alignment non-trivial.
     let (nodes, _, domains) = boot_regional_cluster(
         dir.path(),
         "step3-colocation-cluster",
@@ -898,7 +840,6 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
         10_000,
     )
     .await;
-
     let shared_policy = PlacementPolicyLayer {
         replica_regions: Some(region_set(&TEST_REGIONS)),
         min_replicas: Some(2),
@@ -906,7 +847,6 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
         spread_key: Some("region".to_owned()),
         ..PlacementPolicyLayer::default()
     };
-
     for node in &nodes {
         for coll in ["credit_accounts", "credit_holds", "credit_ledger"] {
             node.coordinator
@@ -923,8 +863,6 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
         node.coordinator
             .configure_collection_colocation(DEFAULT_DATABASE, "credit_ledger", "credit_accounts")
             .expect("colocate credit_ledger with credit_accounts");
-
-        // Reject co-location cycles fail-closed.
         let cycle_err = node
             .coordinator
             .configure_collection_colocation(DEFAULT_DATABASE, "credit_accounts", "credit_holds")
@@ -934,7 +872,6 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
             "cycle error must carry diagnostic message"
         );
     }
-
     {
         let policies = nodes[0].coordinator.placement_policies().read();
         assert_eq!(
@@ -948,8 +885,6 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
             Some("credit_accounts".to_owned())
         );
     }
-
-    // Place parent first, then co-located children, then unrelated collection.
     let leader = find_leader(&nodes);
     leader
         .coordinator
@@ -971,14 +906,11 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
         .ensure_collection_placed("audit_events", "event_id")
         .await
         .expect("place audit_events");
-
     sync_all_nodes(&nodes);
-
     let accounts_layout = collection_range_layout(&leader.coordinator, "credit_accounts");
     let holds_layout = collection_range_layout(&leader.coordinator, "credit_holds");
     let ledger_layout = collection_range_layout(&leader.coordinator, "credit_ledger");
     let audit_layout = collection_range_layout(&leader.coordinator, "audit_events");
-
     assert_eq!(
         accounts_layout.len(),
         4,
@@ -994,8 +926,6 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
         "every range of credit_ledger must share exact owner, hot-mirror replica set, and bounds \
          with credit_accounts"
     );
-
-    // Verify per-key routing parity across all 3 co-located tables on every cluster node.
     let accounts_id = CollectionId::new("credit_accounts").expect("accounts id");
     let holds_id = CollectionId::new("credit_holds").expect("holds id");
     let ledger_id = CollectionId::new("credit_ledger").expect("ledger id");
@@ -1043,8 +973,6 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
             assert_eq!(led_mirrors, acc_mirrors);
         }
     }
-
-    // Verify unrelated `audit_events` spreads normally across all 3 regions at RF=2.
     assert_eq!(audit_layout.len(), 4, "audit_events must have 4 ranges");
     let mut audit_owners = BTreeSet::new();
     for (owner, mirrors, _) in &audit_layout {
@@ -1066,7 +994,6 @@ async fn step3_explicit_colocation_aligns_ai_credits_tables_while_non_colocated_
         3,
         "audit_events owners should spread across all 3 regional nodes: {audit_owners:?}"
     );
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1091,8 +1018,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
         10_000,
     )
     .await;
-
-    // Database-level default (`min_replicas = 2`) plus hierarchy widening guard check.
     let db_default = PlacementPolicyLayer {
         min_replicas: Some(2),
         spread_key: Some("region".to_owned()),
@@ -1107,8 +1032,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
         replica_regions: Some(region_set(&["eu-west", "ap-south"])),
         ..PlacementPolicyLayer::default()
     };
-
-    // Collection policy requiring `eu-west` and excluding `ap-south` via allowlist.
     let eu_customers_policy = PlacementPolicyLayer {
         owner_regions: Some(region_set(&["eu-west"])),
         replica_regions: Some(region_set(&["eu-west", "us-east"])),
@@ -1124,7 +1047,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
         fixed_home: Some("eu-west".to_owned()),
         ..PlacementPolicyLayer::default()
     };
-
     for node in &nodes {
         node.coordinator
             .configure_database_placement_policy(DEFAULT_DATABASE, db_default.clone())
@@ -1144,8 +1066,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
                 eu_partition_override.clone(),
             )
             .expect("configure eu_customers partition override");
-
-        // Verify narrowing-only hierarchy refuses widening on a restricted database.
         node.coordinator
             .configure_database_placement_policy("eu_strict_db", eu_only_db.clone())
             .expect("configure eu_strict_db policy");
@@ -1162,9 +1082,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
             "widening rejection must return explicit error"
         );
     }
-
-    // Place `eu_customers` via DDL and verify every single range honors `eu-west` residency,
-    // NEVER touches `ap-south`, and serves live reads/writes cleanly.
     let rt_eu = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1184,7 +1101,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
     .await
     .expect("join eu_customers seed writes");
     sync_all_nodes(&nodes);
-
     let eu_count = http_query_json_with_retry(
         nodes[1].runtime.clone(),
         "SELECT customer_id, name FROM eu_customers ORDER BY customer_id",
@@ -1197,9 +1113,7 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
         Some(6),
         "all 6 eu_customers rows must be readable under eu-west residency"
     );
-
     let leader = find_leader(&nodes);
-
     let eu_coll = CollectionId::new("eu_customers").expect("eu_customers id");
     for node in &nodes {
         let snap = node.coordinator.catalog_snapshot();
@@ -1243,9 +1157,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
             );
         }
     }
-
-    // Configure an impossible policy requiring non-existent region `sa-east` and verify
-    // placement fails closed with ZERO ranges placed across the entire cluster.
     let impossible_policy = PlacementPolicyLayer {
         replica_regions: Some(region_set(&["sa-east", "eu-west"])),
         required_regions: Some(region_set(&["sa-east"])),
@@ -1254,7 +1165,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
         spread_key: Some("region".to_owned()),
         ..PlacementPolicyLayer::default()
     };
-
     let mut rejected_at_config = false;
     for node in &nodes {
         if let Err(err) = node.coordinator.configure_collection_placement_policy(
@@ -1269,7 +1179,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
             rejected_at_config = true;
         }
     }
-
     if !rejected_at_config {
         let place_err = leader
             .coordinator
@@ -1282,7 +1191,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
             "impossible placement error must be explicit"
         );
     }
-
     sync_all_nodes(&nodes);
     let impossible_coll = CollectionId::new("impossible_coll").expect("impossible_coll id");
     for node in &nodes {
@@ -1296,7 +1204,6 @@ async fn step3_region_residency_policy_enforces_required_regions_and_fails_close
             node.node_id
         );
     }
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1320,7 +1227,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
         700,
     )
     .await;
-
     let scheme = orders_composite_scheme();
     let rf3_policy = PlacementPolicyLayer {
         replica_regions: Some(region_set(&TEST_REGIONS)),
@@ -1329,7 +1235,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
         spread_key: Some("region".to_owned()),
         ..PlacementPolicyLayer::default()
     };
-
     for node in &nodes {
         node.coordinator
             .configure_collection_placement_policy(DEFAULT_DATABASE, "orders", rf3_policy.clone())
@@ -1351,7 +1256,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
             .register_collection_partition_scheme("order_items", scheme.clone())
             .expect("register order_items partition scheme");
     }
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1367,7 +1271,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
     })
     .await
     .expect("join table creation");
-
     sync_all_nodes(&nodes);
     for node in &nodes {
         if node
@@ -1382,8 +1285,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
                 .expect("ensure orders partition ranges");
         }
     }
-
-    // Confirm pre-kill co-location alignment between `orders` and `order_items`.
     let orders_layout_before = collection_range_layout(&nodes[0].coordinator, "orders");
     let items_layout_before = collection_range_layout(&nodes[0].coordinator, "order_items");
     assert!(
@@ -1394,7 +1295,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
         items_layout_before, orders_layout_before,
         "order_items must be co-located with orders before kill"
     );
-
     let mut expected_orders = Vec::new();
     let mut expected_items = Vec::new();
     let mut seed_sqls = Vec::new();
@@ -1415,7 +1315,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
             amount + 1
         ));
     }
-
     let rt_seed = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for sql in &seed_sqls {
@@ -1424,18 +1323,15 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
     })
     .await
     .expect("join pre-kill seed writes");
-
     let full_orders_sql = "SELECT id, region, amount, label FROM orders ORDER BY id";
     let eu_orders_sql =
         "SELECT id, region, amount, label FROM orders WHERE region = 'eu-west' ORDER BY id";
     let full_items_sql = "SELECT id, region, amount, label FROM order_items ORDER BY id";
-
     let pre_full =
         http_query_json_with_retry(nodes[0].runtime.clone(), full_orders_sql, Some(true), &[])
             .await;
     assert_eq!(extract_order_rows_from_http(&pre_full), expected_orders);
     let (pre_full_touched, _) = verify_and_extract_touched_ranges(&pre_full, "orders");
-
     let pre_eu =
         http_query_json_with_retry(nodes[0].runtime.clone(), eu_orders_sql, Some(true), &[]).await;
     let expected_pre_eu: Vec<OrderRow> = expected_orders
@@ -1449,8 +1345,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
         !pre_eu_touched.is_empty() && pre_eu_touched.len() < pre_full_touched.len(),
         "pre-kill pruned eu-west query must consult strictly fewer ranges than full scatter"
     );
-
-    // Choose a node that owns at least 1 range of `orders` and kill it cleanly.
     let orders_coll = CollectionId::new("orders").expect("orders coll");
     let victim_idx = nodes
         .iter()
@@ -1470,14 +1364,11 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
             })
         })
         .expect("at least one node owns an orders range");
-
     let victim = nodes.remove(victim_idx);
     let victim_id = victim.node_id.clone();
     let victim_port = victim.grpc_port;
     let victim_path = victim.db_path.clone();
     victim.kill_and_release().await;
-
-    // Wait for surviving 2 nodes to hold leadership and fail over ranges owned by `victim_id`.
     wait_for_cluster_ready(&nodes, 1).await;
     let items_coll = CollectionId::new("order_items").expect("order_items coll");
     let failover_deadline = Instant::now() + Duration::from_secs(12);
@@ -1494,8 +1385,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-
-    // Write additional rows across all 3 partitions while the killed owner is down.
     let mut outage_sqls = Vec::new();
     for id in 19..=24i64 {
         let region = TEST_REGIONS[usize::try_from((id - 1) % 3).expect("region index")];
@@ -1522,8 +1411,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
     })
     .await
     .expect("join outage writes");
-
-    // Restart the killed node on its exact persistent disk path and port.
     let listener = bind_tcp_with_retry(victim_port).await;
     let restarted = boot_single_node(NodeBootParams {
         cluster_id: "step3-kill-restart-cluster".to_owned(),
@@ -1543,12 +1430,9 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
     })
     .await;
     nodes.push(restarted);
-
     wait_for_cluster_ready(&nodes, 2).await;
     wait_for_data_ready(&nodes).await;
     sync_all_nodes(&nodes);
-
-    // Reapply in-memory policies and partition scheme across all coordinators after restart.
     for node in &nodes {
         node.coordinator
             .configure_collection_placement_policy(DEFAULT_DATABASE, "orders", rf3_policy.clone())
@@ -1583,15 +1467,11 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
             .register_collection_partition_scheme("order_payments", scheme.clone())
             .expect("register order_payments partition scheme");
     }
-
-    // Verify 100% row parity AND partition-pruned range_trace reads from BOTH a surviving
-    // node and the restarted node.
     let restarted_idx = nodes
         .iter()
         .position(|n| n.node_id == victim_id)
         .expect("restarted victim present");
     let survivor_idx = usize::from(restarted_idx == 0);
-
     let expected_eu_all: Vec<OrderRow> = expected_orders
         .iter()
         .filter(|r| r.1 == "eu-west")
@@ -1604,11 +1484,9 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
         .collect();
     let ap_orders_sql =
         "SELECT id, region, amount, label FROM orders WHERE region = 'ap-south' ORDER BY id";
-
     for idx in [survivor_idx, restarted_idx] {
         let rt = nodes[idx].runtime.clone();
         let node_label = nodes[idx].node_id.clone();
-
         let post_full =
             http_query_json_with_retry(rt.clone(), full_orders_sql, Some(true), &[]).await;
         assert_eq!(
@@ -1617,7 +1495,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
             "full orders parity failed on {node_label} after kill+restart"
         );
         let (post_full_touched, _) = verify_and_extract_touched_ranges(&post_full, "orders");
-
         let post_eu = http_query_json_with_retry(rt.clone(), eu_orders_sql, Some(true), &[]).await;
         assert_eq!(
             extract_order_rows_from_http(&post_eu),
@@ -1630,7 +1507,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
             "post-restart eu-west scan on {node_label} must prune ranges: \
              eu={post_eu_touched:?}, full={post_full_touched:?}"
         );
-
         let post_ap = http_query_json_with_retry(rt.clone(), ap_orders_sql, Some(true), &[]).await;
         assert_eq!(
             extract_order_rows_from_http(&post_ap),
@@ -1643,7 +1519,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
             "post-restart ap-south scan on {node_label} must prune ranges: \
              ap={post_ap_touched:?}, full={post_full_touched:?}"
         );
-
         let post_items =
             http_query_json_with_retry(rt.clone(), full_items_sql, Some(false), &[]).await;
         assert!(
@@ -1656,9 +1531,6 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
             "order_items parity failed on {node_label} after kill+restart"
         );
     }
-
-    // Placing a new co-located table after kill+restart aligns cleanly with the live
-    // post-failover owners and hot mirrors of `orders`.
     let post_leader = find_leader(&nodes);
     post_leader
         .coordinator
@@ -1666,14 +1538,12 @@ async fn step3_partition_routing_and_colocation_survive_owner_kill_and_restart()
         .await
         .expect("place order_payments co-located with orders after restart");
     sync_all_nodes(&nodes);
-
     let post_orders_layout = collection_range_layout(&post_leader.coordinator, "orders");
     let post_payments_layout = collection_range_layout(&post_leader.coordinator, "order_payments");
     assert_eq!(
         post_payments_layout, post_orders_layout,
         "post-restart co-located order_payments must match current orders owners and mirrors"
     );
-
     for node in nodes {
         node.kill_and_release().await;
     }

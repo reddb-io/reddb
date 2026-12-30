@@ -64,19 +64,15 @@ impl RagEngine {
             analyzer: QueryAnalyzer::new(),
         }
     }
-
     pub fn with_config(mut self, config: RagConfig) -> Self {
         self.config = config;
         self
     }
-
     pub fn retrieve(&self, query: &str) -> Result<RetrievalContext, ExecutionError> {
         let analysis = self.analyzer.analyze(query);
         let context = self.retriever.retrieve(query, &analysis, &self.config)?;
-
         Ok(context)
     }
-
     pub fn retrieve_with_strategy(
         &self,
         query: &str,
@@ -86,10 +82,8 @@ impl RagEngine {
             primary_strategy: strategy,
             ..self.analyzer.analyze(query)
         };
-
         self.retriever.retrieve(query, &analysis, &self.config)
     }
-
     pub fn retrieve_by_vector(
         &self,
         vector: &[f32],
@@ -99,7 +93,6 @@ impl RagEngine {
         self.retriever
             .retrieve_by_vector(vector, collection, k, &self.config)
     }
-
     pub fn expand_context(
         &self,
         entity_id: &str,
@@ -109,7 +102,6 @@ impl RagEngine {
         self.retriever
             .expand_context(entity_id, entity_type, depth, &self.config)
     }
-
     pub fn find_similar(
         &self,
         collection: &str,
@@ -173,7 +165,6 @@ impl EntityType {
             _ => Self::Unknown,
         }
     }
-
     pub fn collection_name(&self) -> &'static str {
         match self {
             Self::Host => "hosts",
@@ -231,7 +222,6 @@ impl QueryAnalyzer {
             ],
         }
     }
-
     pub fn analyze(&self, query: &str) -> QueryAnalysis {
         let query_lower = query.to_lowercase();
         let words: Vec<&str> = query_lower.split_whitespace().collect();
@@ -260,7 +250,6 @@ impl QueryAnalyzer {
         } else {
             0.4
         };
-
         QueryAnalysis {
             primary_strategy,
             secondary_strategies,
@@ -270,7 +259,6 @@ impl QueryAnalyzer {
             confidence,
         }
     }
-
     fn detect_intent(&self, query: &str) -> QueryIntent {
         if self.similarity_keywords.iter().any(|k| query.contains(k)) {
             return QueryIntent::Similarity;
@@ -287,10 +275,8 @@ impl QueryAnalyzer {
         if query.contains("impact") || query.contains("affect") || query.contains("analyze") {
             return QueryIntent::Analysis;
         }
-
         QueryIntent::General
     }
-
     fn detect_entity_types(&self, words: &[&str]) -> Vec<EntityType> {
         let mut types = Vec::new();
         for word in words {
@@ -301,7 +287,6 @@ impl QueryAnalyzer {
         }
         types
     }
-
     fn extract_keywords(&self, query: &str) -> Vec<String> {
         let stop_words = [
             "the", "a", "an", "is", "are", "was", "were", "be", "been", "being", "have", "has",
@@ -309,7 +294,6 @@ impl QueryAnalyzer {
             "can", "to", "of", "in", "for", "on", "with", "at", "by", "from", "as", "into",
             "about", "i", "me", "my", "we", "our",
         ];
-
         query
             .split_whitespace()
             .filter(|w| w.len() > 2)
@@ -344,12 +328,10 @@ impl SimilarEntity {
             properties: HashMap::new(),
         }
     }
-
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = Some(label.into());
         self
     }
-
     pub fn with_property(mut self, key: impl Into<String>, value: Value) -> Self {
         self.properties.insert(key.into(), value);
         self
@@ -359,47 +341,37 @@ impl SimilarEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_query_analyzer_similarity_intent() {
         let analyzer = QueryAnalyzer::new();
-
         let analysis = analyzer.analyze("find similar CVEs to CVE-2024-1234");
         assert_eq!(analysis.intent, QueryIntent::Similarity);
         assert_eq!(analysis.primary_strategy, RetrievalStrategy::VectorFirst);
     }
-
     #[test]
     fn test_query_analyzer_path_intent() {
         let analyzer = QueryAnalyzer::new();
-
         let analysis = analyzer.analyze("attack path from webserver to database");
         assert_eq!(analysis.intent, QueryIntent::PathFinding);
         assert_eq!(analysis.primary_strategy, RetrievalStrategy::GraphFirst);
     }
-
     #[test]
     fn test_query_analyzer_enumeration_intent() {
         let analyzer = QueryAnalyzer::new();
-
         let analysis = analyzer.analyze("list all hosts with port 22 open");
         assert_eq!(analysis.intent, QueryIntent::Enumeration);
         assert_eq!(analysis.primary_strategy, RetrievalStrategy::Hybrid);
     }
-
     #[test]
     fn test_entity_type_detection() {
         let analyzer = QueryAnalyzer::new();
-
         let analysis = analyzer.analyze("show vulnerabilities affecting hosts");
         assert!(analysis.entity_types.contains(&EntityType::Vulnerability));
         assert!(analysis.entity_types.contains(&EntityType::Host));
     }
-
     #[test]
     fn test_keyword_extraction() {
         let analyzer = QueryAnalyzer::new();
-
         let analysis = analyzer.analyze("find critical vulnerabilities in production servers");
         assert!(analysis.keywords.contains(&"critical".to_string()));
         assert!(analysis.keywords.contains(&"production".to_string()));

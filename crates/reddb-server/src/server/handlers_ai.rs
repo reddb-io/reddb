@@ -1,4 +1,8 @@
 use super::*;
+use crate::application::SearchContextInput;
+use crate::runtime::ai::transport::AiTransport;
+use crate::runtime::authorized_search::AuthorizedSearch;
+use reddb_rql::ast::AskQuery;
 
 const RED_CONFIG_COLLECTION: &str = "red.config";
 const REDACTED: &str = crate::runtime::impl_login_protection::REDACTED_CONFIG_VALUE;
@@ -45,9 +49,7 @@ impl RedDBServer {
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return json_response(200, JsonValue::Object(Map::new()));
         };
-
         let mut root = Map::new();
-
         let scan = manager.try_for_each_entity(usize::MAX, |entity| {
             if let EntityData::Row(ref row) = entity.data {
                 let (key, value) = match row.named.as_ref() {
@@ -81,7 +83,6 @@ impl RedDBServer {
                 if key.is_empty() || key == crate::runtime::function_catalog::REGISTRY_KEY {
                     return true;
                 }
-
                 let json_val = match &value {
                     Value::Text(s) => JsonValue::String(s.to_string()),
                     Value::Integer(n) => JsonValue::Number(*n as f64),
@@ -97,13 +98,11 @@ impl RedDBServer {
         if let Err(error) = scan {
             return json_error(500, format!("failed to read red.config: {error}"));
         }
-
-        let mut wrapper = Map::new();
-        wrapper.insert("ok".to_string(), JsonValue::Bool(true));
-        wrapper.insert("config".to_string(), JsonValue::Object(root));
-        json_response(200, JsonValue::Object(wrapper))
+        json_response(
+            200,
+            crate::json!({ "ok": true, "config": JsonValue::Object(root) }),
+        )
     }
-
     pub(crate) fn handle_config_get_key(&self, key_path: &str) -> HttpResponse {
         let prefix = key_path.trim_matches('.');
         if prefix.starts_with("red.") {
@@ -123,10 +122,8 @@ impl RedDBServer {
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
             return json_error(404, format!("config key not found: {key_path}"));
         };
-
         let mut exact_match = None;
         let mut subtree = Map::new();
-
         let scan = manager.try_for_each_entity(usize::MAX, |entity| {
             if let EntityData::Row(ref row) = entity.data {
                 let Some(named) = row.named.as_ref() else {
@@ -163,7 +160,6 @@ impl RedDBServer {
                     Value::UnsignedInteger(n) => JsonValue::Number(*n as f64),
                     _ => JsonValue::String(value.to_string()),
                 };
-
                 if key == prefix {
                     exact_match = Some(json_val.clone());
                 }
@@ -183,21 +179,16 @@ impl RedDBServer {
         if let Err(error) = scan {
             return json_error(500, format!("failed to read red.config: {error}"));
         }
-
         if subtree.is_empty() {
             if let Some(val) = exact_match {
-                let mut obj = Map::new();
-                obj.insert("ok".to_string(), JsonValue::Bool(true));
-                obj.insert("key".to_string(), JsonValue::String(prefix.to_string()));
-                obj.insert("value".to_string(), val);
-                return json_response(200, JsonValue::Object(obj));
+                return json_response(
+                    200,
+                    crate::json!({ "ok": true, "key": prefix.to_string(), "value": val }),
+                );
             }
             return json_error(404, format!("config key not found: {prefix}"));
         }
-
-        let mut obj = Map::new();
-        obj.insert("ok".to_string(), JsonValue::Bool(true));
-        obj.insert("key".to_string(), JsonValue::String(prefix.to_string()));
+        let mut obj = crate::json_map!({ "ok": true, "key": prefix.to_string() });
         if subtree.len() == 1 && subtree.contains_key("_value") {
             if let Some(value) = subtree.remove("_value") {
                 obj.insert("value".to_string(), value);
@@ -209,7 +200,6 @@ impl RedDBServer {
         }
         json_response(200, JsonValue::Object(obj))
     }
-
     pub(crate) fn handle_config_set_key(&self, key_path: &str, body: Vec<u8>) -> HttpResponse {
         let key = key_path.trim_matches('.').to_string();
         if key.is_empty() {
@@ -223,7 +213,6 @@ impl RedDBServer {
                 ),
             );
         }
-
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(p) => p,
             Err(resp) => return resp,
@@ -270,7 +259,6 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_config_delete_key(&self, key_path: &str) -> HttpResponse {
         let key = key_path.trim_matches('.').to_string();
         if key.starts_with("red.") {
@@ -292,21 +280,17 @@ impl RedDBServer {
             ),
         )
     }
-
     pub(crate) fn handle_config_import(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let config = match payload.get("config") {
             Some(c) => c.clone(),
             None => payload.clone(),
         };
-
         let mut pairs = Vec::new();
         flatten_json("", &config, &mut pairs);
-
         if let Some((key, _)) = pairs.iter().find(|(key, _)| key.starts_with("red.")) {
             return json_error(
                 400,
@@ -315,7 +299,6 @@ impl RedDBServer {
                 ),
             );
         }
-
         if pairs
             .iter()
             .any(|(key, _)| key == crate::runtime::function_catalog::REGISTRY_KEY)
@@ -338,7 +321,6 @@ impl RedDBServer {
             pairs.remove(index);
             left_out = Some(format!("not imported: {reason}"));
         }
-
         let writes: Vec<(String, Option<Value>)> = pairs
             .iter()
             .map(|(key, json)| (key.clone(), Some(config_json_to_value(json))))
@@ -346,7 +328,6 @@ impl RedDBServer {
         if let Err(err) = self.runtime.check_red_config_writes(&writes) {
             return config_write_error(err);
         }
-
         let mut saved = 0usize;
         for (key, value) in &pairs {
             if self
@@ -357,7 +338,6 @@ impl RedDBServer {
                 saved += 1;
             }
         }
-
         let warning = self.runtime.finish_red_config_writes(&writes);
         let warnings: Vec<String> = left_out.into_iter().chain(warning).collect();
         let mut object = Map::new();
@@ -378,18 +358,15 @@ impl RedDBServer {
         );
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_ai_ask(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let question = match payload.get("question").and_then(JsonValue::as_str) {
             Some(q) if !q.trim().is_empty() => q.trim().to_string(),
             _ => return json_error(400, "field 'question' must be a non-empty string"),
         };
-
         let provider = match json_string_field(&payload, "provider") {
             Some(name) => crate::ai::parse_provider(&name),
             None => crate::ai::resolve_defaults_from_runtime(&self.runtime)
@@ -408,7 +385,7 @@ impl RedDBServer {
             let (status, message) = crate::server::transport::map_runtime_error(&error);
             return json_error(status, message);
         }
-        let context_input = crate::application::SearchContextInput {
+        let context_input = SearchContextInput {
             query: question.clone(),
             field: json_string_field(&payload, "field"),
             collections: crate::application::json_input::json_string_list_field(
@@ -419,13 +396,9 @@ impl RedDBServer {
             limit: json_usize_field(&payload, "limit"),
             ..Default::default()
         };
-
         let steps = match payload.get("effort") {
             None => None,
-            Some(level) => match level
-                .as_str()
-                .and_then(reddb_rql::ast::AskQuery::effort_steps)
-            {
+            Some(level) => match level.as_str().and_then(AskQuery::effort_steps) {
                 Some(steps) => Some(steps),
                 None => {
                     return json_error(400, "ASK effort must be low, medium, high, xhigh or xxhigh")
@@ -434,7 +407,7 @@ impl RedDBServer {
         };
         let budget_microusd = match payload.get("budget_usd") {
             None => None,
-            Some(amount) => match amount.as_str().and_then(reddb_rql::ast::AskQuery::parse_budget_usd) {
+            Some(amount) => match amount.as_str().and_then(AskQuery::parse_budget_usd) {
                 Some(limit) => Some(limit),
                 None => return json_error(400, "ASK budget_usd must be a non-negative decimal string with up to six decimal places"),
             },
@@ -482,11 +455,7 @@ impl RedDBServer {
                 ..Default::default()
             })
         } else if scope.visible_collections.is_some() {
-            crate::runtime::authorized_search::AuthorizedSearch::execute_context(
-                &self.runtime,
-                &scope,
-                context_input,
-            )
+            AuthorizedSearch::execute_context(&self.runtime, &scope, context_input)
         } else {
             self.runtime.search_context(context_input)
         } {
@@ -502,7 +471,7 @@ impl RedDBServer {
             explicit_model.as_deref(),
         );
         if use_planner {
-            let ask = reddb_rql::ast::AskQuery {
+            let ask = AskQuery {
                 question,
                 provider: Some(provider.token().to_string()),
                 model: Some(model.clone()),
@@ -568,7 +537,6 @@ impl RedDBServer {
             }
             return json_response(200, JsonValue::Object(response));
         }
-
         let crate::ai::AiConnection { api_key, api_base } =
             match crate::ai::resolve_connection_from_runtime(
                 &provider,
@@ -578,7 +546,6 @@ impl RedDBServer {
                 Ok(connection) => connection,
                 Err(err) => return json_error(400, err.to_string()),
             };
-
         let context_str =
             crate::json::to_string(&context_json).unwrap_or_else(|_| "{}".to_string());
         let system_prompt = format!(
@@ -589,10 +556,8 @@ impl RedDBServer {
              Database context:\n{context_str}"
         );
         let full_prompt = format!("{system_prompt}\n\nQuestion: {question}");
-
         crate::runtime::ask_progress::stage("synthesizing");
-        let transport =
-            crate::runtime::ai::transport::AiTransport::from_runtime(&self.runtime).for_ask();
+        let transport = AiTransport::from_runtime(&self.runtime).for_ask();
         let prompt_result = match provider {
             AiProvider::Anthropic => {
                 let request = crate::ai::AnthropicPromptRequest {
@@ -634,27 +599,19 @@ impl RedDBServer {
             ),
             Err(err) => return json_error(502, err.to_string()),
         };
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("answer".to_string(), JsonValue::String(answer));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(provider.token().to_string()),
-        );
-        object.insert("model".to_string(), JsonValue::String(model));
-        object.insert(
-            "prompt_tokens".to_string(),
-            JsonValue::Number(prompt_tokens as f64),
-        );
-        object.insert(
-            "completion_tokens".to_string(),
-            JsonValue::Number(completion_tokens as f64),
-        );
-        object.insert("sources".to_string(), context_json);
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "answer": answer,
+                "provider": provider.token().to_string(),
+                "model": model,
+                "prompt_tokens": prompt_tokens as f64,
+                "completion_tokens": completion_tokens as f64,
+                "sources": context_json,
+            }),
+        )
     }
-
     pub(crate) fn handle_ai_embeddings(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -713,24 +670,20 @@ impl RedDBServer {
             Some(_) => return json_error(400, "field 'dimensions' must be a positive integer"),
             None => None,
         };
-
         let max_inputs = match parse_optional_positive_usize(&payload, "max_inputs")
             .map(|v| v.unwrap_or(DEFAULT_MAX_INPUTS))
         {
             Ok(value) => value,
             Err(err) => return json_error(400, err),
         };
-
         let inputs = match self.collect_ai_embedding_inputs(&payload, max_inputs) {
             Ok(inputs) => inputs,
             Err(err) => return json_error(400, err),
         };
-
         let save_options = match parse_ai_embedding_save_options(&payload) {
             Ok(options) => options,
             Err(err) => return json_error(400, err),
         };
-
         let credential = json_string_field(&payload, "credential");
         let crate::ai::AiConnection { api_key, api_base } =
             match crate::ai::resolve_connection_from_runtime(
@@ -741,7 +694,6 @@ impl RedDBServer {
                 Ok(connection) => connection,
                 Err(err) => return json_error(400, err.to_string()),
             };
-
         let response = match &provider {
             crate::ai::AiProvider::HuggingFace => {
                 let texts: Vec<String> = inputs.iter().map(|item| item.text.clone()).collect();
@@ -751,8 +703,7 @@ impl RedDBServer {
                 }
             }
             _ => {
-                let transport =
-                    crate::runtime::ai::transport::AiTransport::from_runtime(&self.runtime);
+                let transport = AiTransport::from_runtime(&self.runtime);
                 let request = crate::ai::OpenAiEmbeddingRequest {
                     api_key,
                     model: model.clone(),
@@ -770,14 +721,12 @@ impl RedDBServer {
                 }
             }
         };
-
         if response.embeddings.len() != inputs.len() {
             return json_error(
                 400,
                 "provider returned a different number of embeddings than requested inputs",
             );
         }
-
         let mut saved = Vec::new();
         if let Some(save) = save_options {
             for (index, embedding) in response.embeddings.iter().cloned().enumerate() {
@@ -826,9 +775,8 @@ impl RedDBServer {
                         );
                     }
                 };
-                let mut item = Map::new();
-                item.insert("index".to_string(), JsonValue::Number(index as f64));
-                item.insert("id".to_string(), JsonValue::Number(output.id.raw() as f64));
+                let mut item =
+                    crate::json_map!({ "index": index as f64, "id": output.id.raw() as f64 });
                 if let Some(source_row) = &inputs[index].source_row {
                     item.insert(
                         "source_row_id".to_string(),
@@ -842,21 +790,12 @@ impl RedDBServer {
                 saved.push(JsonValue::Object(item));
             }
         }
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(response.provider.to_string()),
-        );
-        object.insert("model".to_string(), JsonValue::String(response.model));
-        object.insert(
-            "count".to_string(),
-            JsonValue::Number(response.embeddings.len() as f64),
-        );
-        object.insert(
-            "embeddings".to_string(),
-            JsonValue::Array(
+        let mut object = crate::json_map!({
+            "ok": true,
+            "provider": response.provider.to_string(),
+            "model": response.model,
+            "count": response.embeddings.len() as f64,
+            "embeddings": JsonValue::Array(
                 response
                     .embeddings
                     .iter()
@@ -870,8 +809,8 @@ impl RedDBServer {
                     })
                     .collect(),
             ),
-        );
-        object.insert("saved".to_string(), JsonValue::Array(saved));
+            "saved": JsonValue::Array(saved),
+        });
         if let Some(prompt_tokens) = response.prompt_tokens {
             object.insert(
                 "prompt_tokens".to_string(),
@@ -884,16 +823,13 @@ impl RedDBServer {
                 JsonValue::Number(total_tokens as f64),
             );
         }
-
         json_response(200, JsonValue::Object(object))
     }
-
     fn handle_ai_embeddings_local(&self, payload: &JsonValue) -> HttpResponse {
         if let Err(err) = crate::runtime::ai::local_embedding::ensure_local_embedding_available() {
             let (status, msg) = crate::server::transport::map_runtime_error(&err);
             return json_error(status, msg);
         }
-
         let model_name = match json_string_field(payload, "model") {
             Some(name) if !name.trim().is_empty() => name.trim().to_string(),
             _ => {
@@ -904,24 +840,20 @@ impl RedDBServer {
                 );
             }
         };
-
         let max_inputs = match parse_optional_positive_usize(payload, "max_inputs")
             .map(|v| v.unwrap_or(DEFAULT_MAX_INPUTS))
         {
             Ok(value) => value,
             Err(err) => return json_error(400, err),
         };
-
         let inputs = match self.collect_ai_embedding_inputs(payload, max_inputs) {
             Ok(inputs) => inputs,
             Err(err) => return json_error(400, err),
         };
-
         let save_options = match parse_ai_embedding_save_options(payload) {
             Ok(options) => options,
             Err(err) => return json_error(400, err),
         };
-
         let texts: Vec<String> = inputs.iter().map(|i| i.text.clone()).collect();
         let response = match crate::runtime::ai::local_embedding::embed_local(
             &self.runtime,
@@ -934,14 +866,12 @@ impl RedDBServer {
                 return json_error(status, msg);
             }
         };
-
         if response.embeddings.len() != inputs.len() {
             return json_error(
                 500,
                 "local backend returned a different number of embeddings than requested inputs",
             );
         }
-
         let mut saved = Vec::new();
         if let Some(save) = save_options {
             for (index, embedding) in response.embeddings.iter().cloned().enumerate() {
@@ -992,9 +922,8 @@ impl RedDBServer {
                         );
                     }
                 };
-                let mut item = Map::new();
-                item.insert("index".to_string(), JsonValue::Number(index as f64));
-                item.insert("id".to_string(), JsonValue::Number(output.id.raw() as f64));
+                let mut item =
+                    crate::json_map!({ "index": index as f64, "id": output.id.raw() as f64 });
                 if let Some(source_row) = &inputs[index].source_row {
                     item.insert(
                         "source_row_id".to_string(),
@@ -1008,61 +937,40 @@ impl RedDBServer {
                 saved.push(JsonValue::Object(item));
             }
         }
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(response.provider.to_string()),
-        );
-        object.insert("model".to_string(), JsonValue::String(response.name));
-        object.insert(
-            "model_source".to_string(),
-            JsonValue::String(response.source),
-        );
-        object.insert(
-            "model_revision".to_string(),
-            JsonValue::String(response.revision),
-        );
-        object.insert(
-            "model_engine".to_string(),
-            JsonValue::String(response.engine),
-        );
-        object.insert(
-            "dimensions".to_string(),
-            JsonValue::Number(response.dimensions as f64),
-        );
-        object.insert(
-            "count".to_string(),
-            JsonValue::Number(response.embeddings.len() as f64),
-        );
-        object.insert(
-            "embeddings".to_string(),
-            JsonValue::Array(
-                response
-                    .embeddings
-                    .iter()
-                    .map(|embedding| {
-                        JsonValue::Array(
-                            embedding
-                                .iter()
-                                .map(|value| JsonValue::Number(*value as f64))
-                                .collect(),
-                        )
-                    })
-                    .collect(),
-            ),
-        );
-        object.insert("saved".to_string(), JsonValue::Array(saved));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "provider": response.provider.to_string(),
+                "model": response.name,
+                "model_source": response.source,
+                "model_revision": response.revision,
+                "model_engine": response.engine,
+                "dimensions": response.dimensions as f64,
+                "count": response.embeddings.len() as f64,
+                "embeddings": JsonValue::Array(
+                    response
+                        .embeddings
+                        .iter()
+                        .map(|embedding| {
+                            JsonValue::Array(
+                                embedding
+                                    .iter()
+                                    .map(|value| JsonValue::Number(*value as f64))
+                                    .collect(),
+                            )
+                        })
+                        .collect(),
+                ),
+                "saved": JsonValue::Array(saved),
+            }),
+        )
     }
-
     pub(crate) fn handle_ai_prompt(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let provider = match json_string_field(&payload, "provider") {
             Some(name) => crate::ai::parse_provider(&name),
             None => crate::ai::resolve_defaults_from_runtime(&self.runtime)
@@ -1081,7 +989,6 @@ impl RedDBServer {
             let (status, msg) = crate::server::transport::map_runtime_error(&err);
             return json_error(status, msg);
         }
-
         let explicit_model = json_string_field(&payload, "model");
         let model = crate::ai::resolve_prompt_model_from_runtime(
             &self.runtime,
@@ -1091,7 +998,6 @@ impl RedDBServer {
         if model.trim().is_empty() {
             return json_error(400, "field 'model' cannot be empty");
         }
-
         let temperature = match parse_optional_temperature(&payload) {
             Ok(value) => value,
             Err(err) => return json_error(400, err),
@@ -1105,17 +1011,14 @@ impl RedDBServer {
             Ok(None) => DEFAULT_MAX_PROMPTS,
             Err(err) => return json_error(400, err),
         };
-
         let prompts = match self.collect_ai_prompt_inputs(&payload, max_prompts) {
             Ok(prompts) => prompts,
             Err(err) => return json_error(400, err),
         };
-
         let save_options = match parse_ai_prompt_save_options(&payload) {
             Ok(value) => value,
             Err(err) => return json_error(400, err),
         };
-
         let credential = json_string_field(&payload, "credential");
         let crate::ai::AiConnection { api_key, api_base } =
             match crate::ai::resolve_connection_from_runtime(
@@ -1128,9 +1031,7 @@ impl RedDBServer {
             };
         let anthropic_version = std::env::var("REDDB_ANTHROPIC_VERSION")
             .unwrap_or_else(|_| crate::ai::DEFAULT_ANTHROPIC_VERSION.to_string());
-
-        let transport = crate::runtime::ai::transport::AiTransport::from_runtime(&self.runtime);
-
+        let transport = AiTransport::from_runtime(&self.runtime);
         let mut outputs = Vec::with_capacity(prompts.len());
         let mut saved = Vec::new();
         let mut prompt_tokens_total = 0u64;
@@ -1139,7 +1040,6 @@ impl RedDBServer {
         let mut has_prompt_tokens = false;
         let mut has_completion_tokens = false;
         let mut has_total_tokens = false;
-
         for (index, prompt) in prompts.iter().enumerate() {
             let response = match provider {
                 AiProvider::Anthropic => {
@@ -1185,7 +1085,6 @@ impl RedDBServer {
                     )
                 }
             };
-
             if let Some(tokens) = response.prompt_tokens {
                 has_prompt_tokens = true;
                 prompt_tokens_total = prompt_tokens_total.saturating_add(tokens);
@@ -1198,17 +1097,11 @@ impl RedDBServer {
                 has_total_tokens = true;
                 total_tokens_total = total_tokens_total.saturating_add(tokens);
             }
-
-            let mut output_item = Map::new();
-            output_item.insert("index".to_string(), JsonValue::Number(index as f64));
-            output_item.insert(
-                "text".to_string(),
-                JsonValue::String(response.output_text.clone()),
-            );
-            output_item.insert(
-                "model".to_string(),
-                JsonValue::String(response.model.clone()),
-            );
+            let mut output_item = crate::json_map!({
+                "index": index as f64,
+                "text": response.output_text.clone(),
+                "model": response.model.clone(),
+            });
             if let Some(ref stop_reason) = response.stop_reason {
                 output_item.insert(
                     "stop_reason".to_string(),
@@ -1216,7 +1109,6 @@ impl RedDBServer {
                 );
             }
             outputs.push(JsonValue::Object(output_item));
-
             if let Some(ref save) = save_options {
                 let mut metadata = save.metadata.clone();
                 metadata.push((
@@ -1233,7 +1125,6 @@ impl RedDBServer {
                         MetadataValue::String(credential.clone()),
                     ));
                 }
-
                 let create_result = self.entity_use_cases().create_row(CreateRowInput {
                     collection: save.collection.clone(),
                     fields: vec![
@@ -1261,24 +1152,17 @@ impl RedDBServer {
                         )
                     }
                 };
-
-                let mut saved_item = Map::new();
-                saved_item.insert("index".to_string(), JsonValue::Number(index as f64));
-                saved_item.insert("id".to_string(), JsonValue::Number(output.id.raw() as f64));
-                saved.push(JsonValue::Object(saved_item));
+                saved.push(crate::json!({ "index": index as f64, "id": output.id.raw() as f64 }));
             }
         }
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(provider.token().to_string()),
-        );
-        object.insert("model".to_string(), JsonValue::String(model));
-        object.insert("count".to_string(), JsonValue::Number(outputs.len() as f64));
-        object.insert("outputs".to_string(), JsonValue::Array(outputs));
-        object.insert("saved".to_string(), JsonValue::Array(saved));
+        let mut object = crate::json_map!({
+            "ok": true,
+            "provider": provider.token().to_string(),
+            "model": model,
+            "count": outputs.len() as f64,
+            "outputs": JsonValue::Array(outputs),
+            "saved": JsonValue::Array(saved),
+        });
         if has_prompt_tokens {
             object.insert(
                 "prompt_tokens".to_string(),
@@ -1297,16 +1181,13 @@ impl RedDBServer {
                 JsonValue::Number(total_tokens_total as f64),
             );
         }
-
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_ai_credentials(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let provider = match parse_ai_provider(&payload) {
             Ok(provider) => provider,
             Err(err) => return json_error(400, err),
@@ -1316,7 +1197,6 @@ impl RedDBServer {
         if alias.is_empty() {
             return json_error(400, "field 'alias' cannot be empty");
         }
-
         let api_key = json_string_field(&payload, "api_key")
             .or_else(|| json_string_field(&payload, "key"))
             .map(|v| v.trim().to_string())
@@ -1326,7 +1206,6 @@ impl RedDBServer {
             .or_else(|| json_string_field(&payload, "base_url"))
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-
         if provider.requires_explicit_endpoint() && (api_key.is_none() || api_base.is_none()) {
             return json_error(400, "gateway registration requires both 'api_key' and 'endpoint' (or 'api_base'/'base_url')");
         }
@@ -1335,7 +1214,6 @@ impl RedDBServer {
                 return json_error(400, err.to_string());
             }
         }
-
         if api_key.is_none() && api_base.is_none() {
             return json_error(400, "at least 'api_key' or 'api_base' must be provided");
         }
@@ -1346,7 +1224,6 @@ impl RedDBServer {
         if let Err(err) = self.runtime.authorize_red_config_write(&gate_key) {
             return config_write_error(err);
         }
-
         let mut saved_keys = Vec::new();
         if let Some(api_key) = &api_key {
             let secret_path = crate::ai::ai_api_secret_path(&provider, alias);
@@ -1356,7 +1233,6 @@ impl RedDBServer {
             {
                 return json_error(400, format!("failed to store credential in vault: {err}"));
             }
-
             let key_name = crate::ai::ai_api_secret_ref_config_key(&provider, alias);
             match self.write_red_config_text(&key_name, &secret_path) {
                 Ok(()) => saved_keys.push(key_name),
@@ -1370,14 +1246,11 @@ impl RedDBServer {
                 Err(err) => return config_write_error(err),
             }
         }
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert(
-            "provider".to_string(),
-            JsonValue::String(provider.token().to_string()),
-        );
-        object.insert("alias".to_string(), JsonValue::String(alias.to_string()));
+        let mut object = crate::json_map!({
+            "ok": true,
+            "provider": provider.token().to_string(),
+            "alias": alias.to_string(),
+        });
         if api_key.is_some() {
             object.insert(
                 "secret_ref".to_string(),
@@ -1392,11 +1265,7 @@ impl RedDBServer {
             JsonValue::Array(
                 saved_keys
                     .iter()
-                    .map(|k| {
-                        let mut o = Map::new();
-                        o.insert("key".to_string(), JsonValue::String(k.clone()));
-                        JsonValue::Object(o)
-                    })
+                    .map(|k| crate::json!({ "key": k.clone() }))
                     .collect(),
             ),
         );
@@ -1409,7 +1278,6 @@ impl RedDBServer {
                 self.write_red_config_text(&key, &value)
                     .map_err(|err| err.to_string())
             };
-
             for (key, value) in [
                 (
                     format!("ai.providers.{}.credential", provider.token()),
@@ -1424,7 +1292,6 @@ impl RedDBServer {
                     return json_error(400, format!("failed to store default AI config: {err}"));
                 }
             }
-
             let model = json_string_field(&payload, "model")
                 .unwrap_or_else(|| provider.default_prompt_model().to_string());
             if let Err(err) = set_pointer(
@@ -1433,7 +1300,6 @@ impl RedDBServer {
             ) {
                 return json_error(400, format!("failed to store default model: {err}"));
             }
-
             if provider.supports_embeddings() {
                 if let Err(err) = set_pointer(
                     "ai.embeddings.provider".to_string(),
@@ -1442,14 +1308,11 @@ impl RedDBServer {
                     return json_error(400, format!("failed to store embeddings provider: {err}"));
                 }
             }
-
             object.insert("is_default".to_string(), JsonValue::Bool(true));
             object.insert("default_model".to_string(), JsonValue::String(model));
         }
-
         json_response(200, JsonValue::Object(object))
     }
-
     fn red_config_kv(&self, key: &str) -> crate::RedDBResult<Option<(Value, ())>> {
         self.runtime
             .db()
@@ -1458,7 +1321,6 @@ impl RedDBServer {
             .map(|value| value.map(|value| (value, ())))
             .map_err(crate::RedDBError::from)
     }
-
     fn write_red_config_text(&self, key: &str, value: &str) -> Result<(), crate::RedDBError> {
         self.runtime.authorize_red_config_write(key)?;
         self.runtime
@@ -1467,16 +1329,16 @@ impl RedDBServer {
             .audit_red_config_write(key, Some(&Value::text(value.to_string())));
         Ok(())
     }
-
     fn collect_ai_embedding_inputs(
         &self,
         payload: &JsonValue,
         max_inputs: usize,
     ) -> Result<Vec<AiEmbeddingInputItem>, String> {
         if let Some(source_query) = json_string_field(payload, "source_query") {
-            if source_query.trim().is_empty() {
-                return Err("field 'source_query' cannot be empty".to_string());
-            }
+            crate::bail_if!(
+                source_query.trim().is_empty(),
+                "field 'source_query' cannot be empty".to_string()
+            );
             let source_mode = parse_source_mode(payload)?;
             return self.collect_embedding_inputs_from_query_source(
                 &source_query,
@@ -1485,46 +1347,40 @@ impl RedDBServer {
                 max_inputs,
             );
         }
-
         if let Some(values) = payload.get("inputs").and_then(JsonValue::as_array) {
             let mut out = Vec::with_capacity(values.len());
             for (index, value) in values.iter().enumerate() {
                 let Some(text) = value.as_str() else {
                     return Err(format!("field 'inputs[{index}]' must be a string"));
                 };
-                if text.trim().is_empty() {
-                    return Err(format!("field 'inputs[{index}]' cannot be empty"));
-                }
+                crate::bail_if!(
+                    text.trim().is_empty(),
+                    format!("field 'inputs[{index}]' cannot be empty")
+                );
                 out.push(AiEmbeddingInputItem {
                     text: text.to_string(),
                     source_row: None,
                 });
             }
-            if out.is_empty() {
-                return Err("field 'inputs' cannot be empty".to_string());
-            }
-            if out.len() > max_inputs {
-                return Err(format!(
-                    "too many inputs: {} (max_inputs = {max_inputs})",
-                    out.len()
-                ));
-            }
+            crate::bail_if!(out.is_empty(), "field 'inputs' cannot be empty".to_string());
+            crate::bail_if!(
+                out.len() > max_inputs,
+                format!("too many inputs: {} (max_inputs = {max_inputs})", out.len())
+            );
             return Ok(out);
         }
-
         if let Some(input) = json_string_field(payload, "input") {
-            if input.trim().is_empty() {
-                return Err("field 'input' cannot be empty".to_string());
-            }
+            crate::bail_if!(
+                input.trim().is_empty(),
+                "field 'input' cannot be empty".to_string()
+            );
             return Ok(vec![AiEmbeddingInputItem {
                 text: input,
                 source_row: None,
             }]);
         }
-
         Err("provide either 'input', 'inputs', or 'source_query'".to_string())
     }
-
     fn collect_embedding_inputs_from_query_source(
         &self,
         query: &str,
@@ -1536,19 +1392,18 @@ impl RedDBServer {
             .runtime
             .execute_query(query)
             .map_err(|err| format!("source_query failed: {err}"))?;
-
         match source_mode {
             AiQuerySourceMode::Row => {
                 let source_field = json_string_field(payload, "source_field").ok_or_else(|| {
                     "field 'source_field' is required when source_mode='row'".to_string()
                 })?;
-                if source_field.trim().is_empty() {
-                    return Err("field 'source_field' cannot be empty".to_string());
-                }
+                crate::bail_if!(
+                    source_field.trim().is_empty(),
+                    "field 'source_field' cannot be empty".to_string()
+                );
                 let source_collection = json_string_field(payload, "source_collection")
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty());
-
                 let mut out = Vec::new();
                 for (index, record) in result.result.records.iter().enumerate() {
                     let Some(value) = record.get(&source_field) else {
@@ -1567,11 +1422,9 @@ impl RedDBServer {
                         text,
                         source_row: embedding_source_row_ref(record, source_collection.as_deref()),
                     });
-                    if out.len() > max_inputs {
-                        return Err(format!(
+                    crate::bail_if!(out.len() > max_inputs, format!(
                             "source_query produced more than max_inputs ({max_inputs}); add LIMIT or increase max_inputs"
                         ));
-                    }
                 }
                 Ok(out)
             }
@@ -1586,16 +1439,16 @@ impl RedDBServer {
             }
         }
     }
-
     fn collect_ai_prompt_inputs(
         &self,
         payload: &JsonValue,
         max_prompts: usize,
     ) -> Result<Vec<String>, String> {
         if let Some(source_query) = json_string_field(payload, "source_query") {
-            if source_query.trim().is_empty() {
-                return Err("field 'source_query' cannot be empty".to_string());
-            }
+            crate::bail_if!(
+                source_query.trim().is_empty(),
+                "field 'source_query' cannot be empty".to_string()
+            );
             let source_mode = parse_source_mode(payload)?;
             return self.collect_prompts_from_query_source(
                 &source_query,
@@ -1604,40 +1457,40 @@ impl RedDBServer {
                 max_prompts,
             );
         }
-
         if let Some(values) = payload.get("prompts").and_then(JsonValue::as_array) {
             let mut out = Vec::with_capacity(values.len());
             for (index, value) in values.iter().enumerate() {
                 let Some(text) = value.as_str() else {
                     return Err(format!("field 'prompts[{index}]' must be a string"));
                 };
-                if text.trim().is_empty() {
-                    return Err(format!("field 'prompts[{index}]' cannot be empty"));
-                }
+                crate::bail_if!(
+                    text.trim().is_empty(),
+                    format!("field 'prompts[{index}]' cannot be empty")
+                );
                 out.push(text.to_string());
             }
-            if out.is_empty() {
-                return Err("field 'prompts' cannot be empty".to_string());
-            }
-            if out.len() > max_prompts {
-                return Err(format!(
+            crate::bail_if!(
+                out.is_empty(),
+                "field 'prompts' cannot be empty".to_string()
+            );
+            crate::bail_if!(
+                out.len() > max_prompts,
+                format!(
                     "too many prompts: {} (max_prompts = {max_prompts})",
                     out.len()
-                ));
-            }
+                )
+            );
             return Ok(out);
         }
-
         if let Some(prompt) = json_string_field(payload, "prompt") {
-            if prompt.trim().is_empty() {
-                return Err("field 'prompt' cannot be empty".to_string());
-            }
+            crate::bail_if!(
+                prompt.trim().is_empty(),
+                "field 'prompt' cannot be empty".to_string()
+            );
             return Ok(vec![prompt]);
         }
-
         Err("provide either 'prompt', 'prompts', or 'source_query'".to_string())
     }
-
     fn collect_prompts_from_query_source(
         &self,
         query: &str,
@@ -1649,21 +1502,17 @@ impl RedDBServer {
             .runtime
             .execute_query(query)
             .map_err(|err| format!("source_query failed: {err}"))?;
-
         match source_mode {
             AiQuerySourceMode::Row => {
                 let prompt_template = json_string_field(payload, "prompt_template");
                 let source_field = json_string_field(payload, "source_field")
                     .map(|value| value.trim().to_string())
                     .filter(|value| !value.is_empty());
-
-                if prompt_template.is_none() && source_field.is_none() {
-                    return Err(
-                        "for source_mode='row', provide either 'prompt_template' or 'source_field'"
-                            .to_string(),
-                    );
-                }
-
+                crate::bail_if!(
+                    prompt_template.is_none() && source_field.is_none(),
+                    "for source_mode='row', provide either 'prompt_template' or 'source_field'"
+                        .to_string()
+                );
                 let mut out = Vec::new();
                 for (index, record) in result.result.records.iter().enumerate() {
                     let prompt = if let Some(template) = prompt_template.as_deref() {
@@ -1686,23 +1535,18 @@ impl RedDBServer {
                     } else {
                         continue;
                     };
-
                     if prompt.trim().is_empty() {
                         continue;
                     }
-
                     out.push(prompt);
-                    if out.len() > max_prompts {
-                        return Err(format!(
+                    crate::bail_if!(out.len() > max_prompts, format!(
                             "source_query produced more than max_prompts ({max_prompts}); add LIMIT or increase max_prompts"
                         ));
-                    }
                 }
-
-                if out.is_empty() {
-                    return Err("source_query produced no promptable rows".to_string());
-                }
-
+                crate::bail_if!(
+                    out.is_empty(),
+                    "source_query produced no promptable rows".to_string()
+                );
                 Ok(out)
             }
             AiQuerySourceMode::Result => {
@@ -1710,7 +1554,6 @@ impl RedDBServer {
                     &result, &None, &None,
                 )
                 .to_string_compact();
-
                 let prompt = if let Some(template) = json_string_field(payload, "prompt_template") {
                     render_prompt_template(&template, |token| match token {
                         "result" | "result_json" | "query_result" => Some(result_json.clone()),
@@ -1719,16 +1562,14 @@ impl RedDBServer {
                 } else {
                     result_json
                 };
-
-                if prompt.trim().is_empty() {
-                    return Err("generated prompt is empty".to_string());
-                }
-
+                crate::bail_if!(
+                    prompt.trim().is_empty(),
+                    "generated prompt is empty".to_string()
+                );
                 Ok(vec![prompt])
             }
         }
     }
-
     pub(crate) fn handle_ai_model_register(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
@@ -1749,7 +1590,6 @@ impl RedDBServer {
             Ok(None) => {}
             Err(err) => return json_error(500, format!("failed to read model registry: {err}")),
         }
-
         let now = now_unix_ms();
         let stored = spec.to_stored_json(AI_MODEL_STATUS_REGISTERED, now, now);
         let stored_text = match crate::json::to_string(&stored) {
@@ -1759,13 +1599,8 @@ impl RedDBServer {
         if let Err(err) = self.write_red_config_text(&key, &stored_text) {
             return config_write_error(err);
         }
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("model".to_string(), stored);
-        json_response(201, JsonValue::Object(object))
+        json_response(201, crate::json!({ "ok": true, "model": stored }))
     }
-
     pub(crate) fn handle_ai_model_update(&self, name: &str, body: Vec<u8>) -> HttpResponse {
         if name.trim().is_empty() {
             return json_error(400, "model name path segment cannot be empty");
@@ -1815,13 +1650,8 @@ impl RedDBServer {
         if let Err(err) = self.write_red_config_text(&key, &stored_text) {
             return config_write_error(err);
         }
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("model".to_string(), stored);
-        json_response(200, JsonValue::Object(object))
+        json_response(200, crate::json!({ "ok": true, "model": stored }))
     }
-
     pub(crate) fn handle_ai_model_list(&self) -> HttpResponse {
         let entries = self.collect_ai_model_entries();
         let mut models: Vec<JsonValue> = entries.into_iter().map(|(_, v)| v).collect();
@@ -1830,13 +1660,15 @@ impl RedDBServer {
             let rhs = b.get("name").and_then(JsonValue::as_str).unwrap_or("");
             lhs.cmp(rhs)
         });
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("count".to_string(), JsonValue::Number(models.len() as f64));
-        object.insert("models".to_string(), JsonValue::Array(models));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({
+                "ok": true,
+                "count": models.len() as f64,
+                "models": JsonValue::Array(models),
+            }),
+        )
     }
-
     pub(crate) fn handle_ai_model_get(&self, name: &str) -> HttpResponse {
         if name.trim().is_empty() {
             return json_error(400, "model name path segment cannot be empty");
@@ -1846,10 +1678,7 @@ impl RedDBServer {
             Ok(Some((Value::Text(text), _))) => match crate::json::parse_json(&text) {
                 Ok(model) => {
                     let model: JsonValue = model.into();
-                    let mut object = Map::new();
-                    object.insert("ok".to_string(), JsonValue::Bool(true));
-                    object.insert("model".to_string(), model);
-                    json_response(200, JsonValue::Object(object))
+                    json_response(200, crate::json!({ "ok": true, "model": model }))
                 }
                 Err(err) => {
                     json_error(500, format!("model entry for '{name}' is corrupted: {err}"))
@@ -1859,7 +1688,6 @@ impl RedDBServer {
             Err(err) => json_error(500, format!("failed to read model registry: {err}")),
         }
     }
-
     pub(crate) fn collect_ai_model_entries(&self) -> Vec<(String, JsonValue)> {
         let store = self.runtime.db().store();
         let Some(manager) = store.get_collection(RED_CONFIG_COLLECTION) else {
@@ -1962,41 +1790,37 @@ struct LocalAiModelSpec {
 impl LocalAiModelSpec {
     fn from_payload(payload: &JsonValue) -> Result<Self, String> {
         for field in AI_MODEL_REJECTED_PLAINTEXT_FIELDS {
-            if payload.get(field).is_some() {
-                return Err(format!(
+            crate::bail_if!(
+                payload.get(field).is_some(),
+                format!(
                     "field '{field}' is rejected: registered models must not store plaintext \
                      provider credentials. Use 'credential_alias' and store the secret in the \
                      vault at 'red.secret.ai.providers.{{provider}}.tokens.{{alias}}' instead."
-                ));
-            }
+                )
+            );
         }
-
         let name = json_string_field(payload, "name")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "field 'name' is required and cannot be empty".to_string())?;
         validate_model_name(&name)?;
-
         let provider = json_string_field(payload, "provider")
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| AI_MODEL_PROVIDER_LOCAL.to_string());
-        if provider != AI_MODEL_PROVIDER_LOCAL {
-            return Err(format!(
+        crate::bail_if!(provider != AI_MODEL_PROVIDER_LOCAL, format!(
                 "field 'provider' must be '{AI_MODEL_PROVIDER_LOCAL}' for the local model catalog (got '{provider}'); other providers are not registered through this endpoint"
             ));
-        }
-
         let source = json_string_field(payload, "source")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 "field 'source' is required and cannot be empty (e.g. HuggingFace repo id 'sentence-transformers/all-MiniLM-L6-v2')".to_string()
             })?;
-        if source.chars().any(|c| c.is_whitespace()) {
-            return Err("field 'source' must not contain whitespace".to_string());
-        }
-
+        crate::bail_if!(
+            source.chars().any(|c| c.is_whitespace()),
+            "field 'source' must not contain whitespace".to_string()
+        );
         let task = json_string_field(payload, "task")
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
@@ -2005,40 +1829,33 @@ impl LocalAiModelSpec {
                     "field 'task' is required; only '{AI_MODEL_TASK_EMBEDDING}' is supported in this slice"
                 )
             })?;
-        if matches!(
+        crate::bail_if!(matches!(
             task.as_str(),
             "prompt" | "generation" | "chat" | "completion"
-        ) {
-            return Err(format!(
+        ), format!(
                 "task '{task}' is out of scope: local prompt and generation are not supported; only '{AI_MODEL_TASK_EMBEDDING}' is supported"
             ));
-        }
-        if task != AI_MODEL_TASK_EMBEDDING {
-            return Err(format!(
-                "unsupported task '{task}'; only '{AI_MODEL_TASK_EMBEDDING}' is supported"
-            ));
-        }
-
+        crate::bail_if!(
+            task != AI_MODEL_TASK_EMBEDDING,
+            format!("unsupported task '{task}'; only '{AI_MODEL_TASK_EMBEDDING}' is supported")
+        );
         let revision = json_string_field(payload, "revision")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
                 "field 'revision' is required and must be a pinned git revision or tag (no floating refs)".to_string()
             })?;
-        if revision.chars().any(|c| c.is_whitespace()) {
-            return Err("field 'revision' must not contain whitespace".to_string());
-        }
-
+        crate::bail_if!(
+            revision.chars().any(|c| c.is_whitespace()),
+            "field 'revision' must not contain whitespace".to_string()
+        );
         let engine = json_string_field(payload, "engine")
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| AI_MODEL_ENGINE_CANDLE.to_string());
-        if engine != AI_MODEL_ENGINE_CANDLE {
-            return Err(format!(
+        crate::bail_if!(engine != AI_MODEL_ENGINE_CANDLE, format!(
                 "field 'engine' '{engine}' is not supported; only '{AI_MODEL_ENGINE_CANDLE}' is supported in this slice"
             ));
-        }
-
         let dimensions_value = payload
             .get("dimensions")
             .ok_or_else(|| "field 'dimensions' is required".to_string())?;
@@ -2049,11 +1866,10 @@ impl LocalAiModelSpec {
                 if n.is_finite() && *n >= 1.0 && n.fract().abs() < f64::EPSILON =>
             {
                 let as_u = *n as u32;
-                if (as_u as f64 - *n).abs() >= f64::EPSILON {
-                    return Err(format!(
-                        "field 'dimensions' must be a positive integer (got {n})"
-                    ));
-                }
+                crate::bail_if!(
+                    (as_u as f64 - *n).abs() >= f64::EPSILON,
+                    format!("field 'dimensions' must be a positive integer (got {n})")
+                );
                 as_u
             }
             _ => {
@@ -2062,12 +1878,10 @@ impl LocalAiModelSpec {
                 ))
             }
         };
-        if !(1..=65_536).contains(&dimensions) {
-            return Err(format!(
-                "field 'dimensions' must be between 1 and 65536 (got {dimensions})"
-            ));
-        }
-
+        crate::bail_if!(
+            !(1..=65_536).contains(&dimensions),
+            format!("field 'dimensions' must be between 1 and 65536 (got {dimensions})")
+        );
         let raw_pull_policy = json_string_field(payload, "pull_policy")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -2079,44 +1893,37 @@ impl LocalAiModelSpec {
                 )
             })?
             .to_string();
-
         let trust_policy = json_string_field(payload, "trust_policy")
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| AI_MODEL_TRUST_DISABLED.to_string());
-        if !AI_MODEL_TRUST_POLICIES.contains(&trust_policy.as_str()) {
-            return Err(format!(
+        crate::bail_if!(!AI_MODEL_TRUST_POLICIES.contains(&trust_policy.as_str()), format!(
                 "field 'trust_policy' '{trust_policy}' is invalid; expected one of {AI_MODEL_TRUST_POLICIES:?}"
             ));
-        }
         if trust_policy == AI_MODEL_TRUST_ALLOW_REMOTE_CODE {
             let acked = payload
                 .get("acknowledge_remote_code_risk")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false);
-            if !acked {
-                return Err(format!(
+            crate::bail_if!(!acked, format!(
                     "trust_policy '{AI_MODEL_TRUST_ALLOW_REMOTE_CODE}' requires 'acknowledge_remote_code_risk': true; defaulting to '{AI_MODEL_TRUST_DISABLED}' otherwise"
                 ));
-            }
         }
-
         let credential_alias = json_string_field(payload, "credential_alias")
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if let Some(alias) = credential_alias.as_deref() {
-            if alias.len() > 128
-                || !alias
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
-                return Err(format!(
+            crate::bail_if!(
+                alias.len() > 128
+                    || !alias
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                format!(
                     "field 'credential_alias' '{alias}' is invalid; only ASCII alphanumerics, \
                      '_' and '-' are allowed (max 128 chars)"
-                ));
-            }
+                )
+            );
         }
-
         Ok(Self {
             name,
             provider,
@@ -2130,33 +1937,18 @@ impl LocalAiModelSpec {
             credential_alias,
         })
     }
-
     fn to_stored_json(&self, status: &str, created_at: u64, updated_at: u64) -> JsonValue {
-        let mut obj = Map::new();
-        obj.insert("name".to_string(), JsonValue::String(self.name.clone()));
-        obj.insert(
-            "provider".to_string(),
-            JsonValue::String(self.provider.clone()),
-        );
-        obj.insert("source".to_string(), JsonValue::String(self.source.clone()));
-        obj.insert("task".to_string(), JsonValue::String(self.task.clone()));
-        obj.insert(
-            "revision".to_string(),
-            JsonValue::String(self.revision.clone()),
-        );
-        obj.insert("engine".to_string(), JsonValue::String(self.engine.clone()));
-        obj.insert(
-            "dimensions".to_string(),
-            JsonValue::Number(self.dimensions as f64),
-        );
-        obj.insert(
-            "pull_policy".to_string(),
-            JsonValue::String(self.pull_policy.clone()),
-        );
-        obj.insert(
-            "trust_policy".to_string(),
-            JsonValue::String(self.trust_policy.clone()),
-        );
+        let mut obj = crate::json_map!({
+            "name": self.name.clone(),
+            "provider": self.provider.clone(),
+            "source": self.source.clone(),
+            "task": self.task.clone(),
+            "revision": self.revision.clone(),
+            "engine": self.engine.clone(),
+            "dimensions": self.dimensions as f64,
+            "pull_policy": self.pull_policy.clone(),
+            "trust_policy": self.trust_policy.clone(),
+        });
         if let Some(alias) = &self.credential_alias {
             obj.insert(
                 "credential_alias".to_string(),
@@ -2177,30 +1969,29 @@ impl LocalAiModelSpec {
 }
 
 fn validate_model_name(name: &str) -> Result<(), String> {
-    if name.len() > 128 {
-        return Err(format!(
+    crate::bail_if!(
+        name.len() > 128,
+        format!(
             "field 'name' must be at most 128 characters (got {})",
             name.len()
-        ));
-    }
+        )
+    );
     let valid = name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if !valid {
-        return Err(format!(
+    crate::bail_if!(
+        !valid,
+        format!(
             "field 'name' '{name}' is invalid; only ASCII alphanumerics, '_' and '-' are allowed"
-        ));
-    }
-    if name
-        .chars()
-        .next()
-        .map(|c| c.is_ascii_alphabetic() || c == '_')
-        != Some(true)
-    {
-        return Err(format!(
-            "field 'name' '{name}' must start with an ASCII letter or '_'"
-        ));
-    }
+        )
+    );
+    crate::bail_if!(
+        name.chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            != Some(true),
+        format!("field 'name' '{name}' must start with an ASCII letter or '_'")
+    );
     Ok(())
 }
 
@@ -2208,7 +1999,6 @@ fn parse_ai_provider(payload: &JsonValue) -> Result<AiProvider, String> {
     let provider = json_string_field(payload, "provider")
         .or_else(|| std::env::var("REDDB_AI_PROVIDER").ok())
         .unwrap_or_else(|| "openai".to_string());
-
     crate::ai::parse_provider(&provider).map_err(|e| e.to_string())
 }
 
@@ -2238,7 +2028,6 @@ fn embedding_source_row_ref(
             Value::Integer(id) if *id >= 0 => Some(*id as u64),
             _ => None,
         })?;
-
     let collection = source_collection
         .or_else(|| {
             record.get("red_collection").and_then(|value| match value {
@@ -2252,7 +2041,6 @@ fn embedding_source_row_ref(
                 _ => None,
             })
         })?;
-
     Some(TableRef::new(collection, row_id))
 }
 
@@ -2269,9 +2057,10 @@ fn parse_optional_positive_usize(
     let Ok(number) = usize::try_from(number) else {
         return Err(format!("field '{field}' must be a positive integer"));
     };
-    if number == 0 {
-        return Err(format!("field '{field}' must be a positive integer"));
-    }
+    crate::bail_if!(
+        number == 0,
+        format!("field '{field}' must be a positive integer")
+    );
     Ok(Some(number))
 }
 
@@ -2282,9 +2071,10 @@ fn parse_optional_temperature(payload: &JsonValue) -> Result<Option<f32>, String
     let Some(number) = value.as_f64() else {
         return Err("field 'temperature' must be a number".to_string());
     };
-    if !number.is_finite() {
-        return Err("field 'temperature' must be finite".to_string());
-    }
+    crate::bail_if!(
+        !number.is_finite(),
+        "field 'temperature' must be finite".to_string()
+    );
     Ok(Some(number as f32))
 }
 
@@ -2292,29 +2082,25 @@ fn parse_ai_embedding_save_options(
     payload: &JsonValue,
 ) -> Result<Option<AiEmbeddingSaveOptions>, String> {
     let save_object = payload.get("save").and_then(JsonValue::as_object);
-
     let collection = save_object
         .and_then(|object| object.get("collection").and_then(JsonValue::as_str))
         .map(str::to_string)
         .or_else(|| json_string_field(payload, "save_collection"));
-
     let Some(collection) = collection else {
         return Ok(None);
     };
-    if collection.trim().is_empty() {
-        return Err("save collection cannot be empty".to_string());
-    }
-
+    crate::bail_if!(
+        collection.trim().is_empty(),
+        "save collection cannot be empty".to_string()
+    );
     let include_content = save_object
         .and_then(|object| object.get("include_content").and_then(JsonValue::as_bool))
         .or_else(|| json_bool_field(payload, "save_include_content"))
         .unwrap_or(true);
-
     let metadata_source = save_object
         .and_then(|object| object.get("metadata"))
         .or_else(|| payload.get("save_metadata"));
     let metadata = parse_metadata_entries(metadata_source)?;
-
     Ok(Some(AiEmbeddingSaveOptions {
         collection,
         include_content,
@@ -2326,46 +2112,43 @@ fn parse_ai_prompt_save_options(
     payload: &JsonValue,
 ) -> Result<Option<AiPromptSaveOptions>, String> {
     let save_object = payload.get("save").and_then(JsonValue::as_object);
-
     let collection = save_object
         .and_then(|object| object.get("collection").and_then(JsonValue::as_str))
         .map(str::to_string)
         .or_else(|| json_string_field(payload, "save_collection"));
-
     let Some(collection) = collection else {
         return Ok(None);
     };
-    if collection.trim().is_empty() {
-        return Err("save collection cannot be empty".to_string());
-    }
-
+    crate::bail_if!(
+        collection.trim().is_empty(),
+        "save collection cannot be empty".to_string()
+    );
     let prompt_field = save_object
         .and_then(|object| object.get("prompt_field").and_then(JsonValue::as_str))
         .map(str::to_string)
         .or_else(|| json_string_field(payload, "save_prompt_field"))
         .unwrap_or_else(|| "prompt".to_string());
-    if prompt_field.trim().is_empty() {
-        return Err("save prompt_field cannot be empty".to_string());
-    }
-
+    crate::bail_if!(
+        prompt_field.trim().is_empty(),
+        "save prompt_field cannot be empty".to_string()
+    );
     let response_field = save_object
         .and_then(|object| object.get("response_field").and_then(JsonValue::as_str))
         .map(str::to_string)
         .or_else(|| json_string_field(payload, "save_response_field"))
         .unwrap_or_else(|| "response".to_string());
-    if response_field.trim().is_empty() {
-        return Err("save response_field cannot be empty".to_string());
-    }
-
-    if prompt_field == response_field {
-        return Err("save prompt_field and response_field must be different".to_string());
-    }
-
+    crate::bail_if!(
+        response_field.trim().is_empty(),
+        "save response_field cannot be empty".to_string()
+    );
+    crate::bail_if!(
+        prompt_field == response_field,
+        "save prompt_field and response_field must be different".to_string()
+    );
     let metadata_source = save_object
         .and_then(|object| object.get("metadata"))
         .or_else(|| payload.get("save_metadata"));
     let metadata = parse_metadata_entries(metadata_source)?;
-
     Ok(Some(AiPromptSaveOptions {
         collection,
         prompt_field,
@@ -2383,7 +2166,6 @@ fn parse_metadata_entries(
     let Some(object) = value.as_object() else {
         return Err("save metadata must be a JSON object".to_string());
     };
-
     let mut entries = Vec::with_capacity(object.len());
     for (key, value) in object {
         let metadata_value = crate::application::entity::json_to_metadata_value(value)
@@ -2399,11 +2181,9 @@ where
 {
     let mut output = String::with_capacity(template.len() + 32);
     let mut cursor = 0usize;
-
     while let Some(start_rel) = template[cursor..].find("{{") {
         let start = cursor + start_rel;
         output.push_str(&template[cursor..start]);
-
         let token_start = start + 2;
         let Some(end_rel) = template[token_start..].find("}}") else {
             output.push_str(&template[start..]);
@@ -2418,7 +2198,6 @@ where
         }
         cursor = token_end + 2;
     }
-
     output.push_str(&template[cursor..]);
     output
 }
@@ -2502,50 +2281,28 @@ fn flatten_json(prefix: &str, value: &JsonValue, out: &mut Vec<(String, JsonValu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use crate::auth::{AuthConfig, AuthStore};
     use crate::{RedDBOptions, RedDBRuntime};
-
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
     #[test]
     fn parse_source_mode_defaults_to_row() {
         let payload = JsonValue::Object(Map::new());
         assert_eq!(
-            parse_source_mode(&payload).expect("mode"),
+            parse_source_mode(&payload).expect(""),
             AiQuerySourceMode::Row
         );
     }
-
     #[test]
     fn parse_ai_provider_accepts_openai_and_anthropic() {
-        let openai = JsonValue::Object({
-            let mut map = Map::new();
-            map.insert(
-                "provider".to_string(),
-                JsonValue::String("openai".to_string()),
-            );
-            map
-        });
+        let openai = crate::json!({ "provider": "openai" });
+        assert_eq!(parse_ai_provider(&openai).expect(""), AiProvider::OpenAi);
+        let anthropic = crate::json!({ "provider": "anthropic" });
         assert_eq!(
-            parse_ai_provider(&openai).expect("provider"),
-            AiProvider::OpenAi
-        );
-
-        let anthropic = JsonValue::Object({
-            let mut map = Map::new();
-            map.insert(
-                "provider".to_string(),
-                JsonValue::String("anthropic".to_string()),
-            );
-            map
-        });
-        assert_eq!(
-            parse_ai_provider(&anthropic).expect("provider"),
+            parse_ai_provider(&anthropic).expect(""),
             AiProvider::Anthropic
         );
     }
-
     #[test]
     fn render_prompt_template_replaces_tokens() {
         let rendered =
@@ -2558,11 +2315,9 @@ mod tests {
             });
         assert_eq!(rendered, "Summarize host 10.0.0.4 seen on port 443");
     }
-
     #[test]
     fn config_http_surfaces_reject_redundant_red_prefixes() {
         let (server, path) = make_server("config_key_namespace");
-
         assert_eq!(server.handle_config_get_key("red.auth.enabled").status, 400);
         assert_eq!(
             server
@@ -2582,35 +2337,29 @@ mod tests {
         );
         assert_eq!(
             server.runtime.db().store().get_config("auth.enabled"),
-            Some(Value::Boolean(false)),
-            "a rejected legacy key must not overwrite the canonical default"
+            Some(Value::Boolean(false))
         );
-
         assert_eq!(
             server
                 .handle_config_set_key("red", br#"{"value":true}"#.to_vec())
                 .status,
-            200,
-            "the exact key `red` does not contain the redundant `red.` prefix"
+            200
         );
         assert_eq!(
             server.runtime.db().store().get_config("red"),
             Some(Value::Boolean(true))
         );
-
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn config_http_reads_persisted_keys_after_cold_reopen() {
-        let directory = tempfile::tempdir().expect("cold config HTTP fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("config-http-cold.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true);
         {
-            let runtime =
-                RedDBRuntime::with_options(options.clone()).expect("create config fixture");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             assert_eq!(
                 runtime
                     .db()
@@ -2618,41 +2367,20 @@ mod tests {
                     .set_config_tree("incident.cold_probe", &crate::serde_json::json!("survives")),
                 1
             );
-            runtime
-                .db()
-                .store()
-                .persist()
-                .expect("publish config fixture");
+            runtime.db().store().persist().expect("");
         }
-
         for reopen in 1..=2 {
             let runtime = RedDBRuntime::with_options(options.clone())
-                .unwrap_or_else(|error| panic!("cold reopen {reopen}: {error}"));
+                .unwrap_or_else(|error| panic!("{reopen} {error}"));
             let server = RedDBServer::new(runtime);
-
             let response = server.handle_config_get_key("incident.cold_probe");
-            assert_eq!(
-                response.status,
-                200,
-                "cold reopen {reopen}: {}",
-                String::from_utf8_lossy(&response.body)
-            );
-            assert!(
-                String::from_utf8_lossy(&response.body).contains("survives"),
-                "cold reopen {reopen}: {}",
-                String::from_utf8_lossy(&response.body)
-            );
-
+            assert_eq!(response.status, 200);
+            assert!(String::from_utf8_lossy(&response.body).contains("survives"));
             let response = server.handle_config_export();
             assert_eq!(response.status, 200);
-            assert!(
-                String::from_utf8_lossy(&response.body).contains("cold_probe"),
-                "cold reopen {reopen}: {}",
-                String::from_utf8_lossy(&response.body)
-            );
+            assert!(String::from_utf8_lossy(&response.body).contains("cold_probe"));
         }
     }
-
     #[test]
     fn gateway_credentials_require_key_and_endpoint_before_any_write() {
         let (server, path) = make_server("gateway_pair");
@@ -2664,38 +2392,29 @@ mod tests {
                 let body = format!(r#"{{"provider":"{provider}",{fields}}}"#);
                 let response = server.handle_ai_credentials(body.into_bytes());
                 assert_eq!(response.status, 400);
-                let body = String::from_utf8(response.body.to_vec()).expect("body");
-                assert!(
-                    body.contains("api_key") && body.contains("endpoint"),
-                    "{body}"
-                );
+                let body = String::from_utf8(response.body.to_vec()).expect("");
+                assert!(body.contains("api_key") && body.contains("endpoint"));
                 assert!(server
                     .red_config_kv(&format!("ai.providers.{provider}.base_url"))
-                    .expect("read config")
+                    .expect("")
                     .is_none());
             }
         }
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn the_http_calls_ask_only_the_providers_a_user_may_use() {
         use crate::auth::policies::Policy;
         use crate::auth::store::PrincipalRef;
         use crate::auth::{Role, UserId};
         use crate::server::transport::HttpRequest;
-
         const ALL: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
         const NO_VENICE: &str = r#"{"effect":"deny","actions":["ai:provider:venice"],"resources":["ai-provider:venice"]}"#;
         const NO_OPENAI: &str = r#"{"effect":"deny","actions":["ai:provider:openai"],"resources":["ai-provider:openai"]}"#;
         let (runtime, count) = crate::ai::tests::runtime_with_counting_embeddings();
         runtime.exec("CREATE TABLE notes (id INT, body TEXT)");
         runtime.exec("INSERT INTO notes (id, body) VALUES (1, 'one')");
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         let mut users = Vec::new();
         for (tenant, name, denied) in [
             (None, "banned", NO_VENICE),
@@ -2704,16 +2423,16 @@ mod tests {
             (Some("acme"), "other", NO_OPENAI),
         ] {
             auth.create_user_in_tenant(tenant, name, "pw", Role::Write)
-                .expect("user");
+                .expect("");
             let id = format!("{}_{name}", tenant.unwrap_or("none"));
             let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{ALL},{denied}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("save policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             auth.attach_policy(PrincipalRef::User(UserId::from_parts(tenant, name)), &id)
-                .expect("attach policy");
+                .expect("");
             let key = auth
                 .create_api_key_in_tenant(tenant, name, "key", Role::Write)
-                .expect("key")
+                .expect("")
                 .key;
             users.push((id, key, name == "banned"));
         }
@@ -2743,38 +2462,36 @@ mod tests {
                     let text = String::from_utf8_lossy(&response.body).to_string();
                     let case = format!("{path} {input} {user}: {} {text}", response.status);
                     if *banned {
-                        assert_eq!(response.status, 400, "{case}");
-                        assert!(text.contains("not allowed to use AI provider"), "{case}");
-                        assert_eq!(requests(), before, "nothing was sent: {case}");
+                        assert_eq!(response.status, 400);
+                        assert!(text.contains("not allowed to use AI provider"));
+                        assert_eq!(requests(), before);
                     } else {
-                        assert_eq!(response.status, 200, "{case}");
-                        assert_eq!(requests(), before + 1, "{case}");
+                        assert_eq!(response.status, 200);
+                        assert_eq!(requests(), before + 1);
                     }
                 }
             }
         }
     }
-
     #[test]
     fn ai_credentials_store_api_key_in_vault_and_config_ref_only() {
         let mut path = std::env::temp_dir();
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock")
+            .expect("")
             .as_nanos();
         path.push(format!(
             "reddb_ai_credentials_vault_{}_{}",
             std::process::id(),
             nanos
         ));
-
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(crate::StorageDeployPreset::Serverless.selection())
-            .expect("serverless storage profile should expose pager");
-        let rt = RedDBRuntime::with_options(options).expect("runtime opens");
+            .expect("");
+        let rt = RedDBRuntime::with_options(options).expect("");
         let db = rt.db();
         let store = db.store();
-        let pager = store.pager().expect("persistent runtime has pager");
+        let pager = store.pager().expect("");
         const TEST_CERTIFICATE: &str =
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
         let auth = Arc::new(
@@ -2783,81 +2500,58 @@ mod tests {
                 Arc::clone(pager),
                 TEST_CERTIFICATE,
             )
-            .expect("vault opens"),
+            .expect(""),
         );
         let server = RedDBServer::new(rt).with_auth(Arc::clone(&auth));
-
         let alias = format!("vault_unit_{nanos}");
         let body_json =
             format!(r#"{{"provider":"openai","alias":"{alias}","api_key":"sk_test_vault"}}"#);
         let response = server.handle_ai_credentials(body_json.into_bytes());
         assert_eq!(response.status, 200);
-        let body = String::from_utf8(response.body.to_vec()).expect("json body");
-        assert!(
-            !body.contains("sk_test_vault"),
-            "credential response must not echo plaintext: {body}"
-        );
-
+        let body = String::from_utf8(response.body.to_vec()).expect("");
+        assert!(!body.contains("sk_test_vault"));
         let secret_path = crate::ai::ai_api_secret_path(&AiProvider::OpenAi, &alias);
         assert_eq!(
             auth.vault_kv_get(&secret_path).as_deref(),
             Some("sk_test_vault")
         );
-
         let ref_key = crate::ai::ai_api_secret_ref_config_key(&AiProvider::OpenAi, &alias);
-        let ref_value = server
-            .red_config_kv(&ref_key)
-            .expect("read ref")
-            .expect("ref exists")
-            .0;
+        let ref_value = server.red_config_kv(&ref_key).expect("").expect("").0;
         assert_eq!(ref_value, Value::Text(secret_path.clone().into()));
-
         let removed_legacy = format!("ai.openai.{alias}.key");
-        assert!(
-            server
-                .red_config_kv(&removed_legacy)
-                .expect("read legacy")
-                .is_none(),
-            "legacy plaintext config key must not be written"
-        );
-
+        assert!(server.red_config_kv(&removed_legacy).expect("").is_none());
         let resolved = crate::ai::resolve_api_key_from_runtime(
             &AiProvider::OpenAi,
             Some(&alias),
             server.runtime(),
         )
-        .expect("resolve from vault");
+        .expect("");
         assert_eq!(resolved, "sk_test_vault");
-
         let _ = std::fs::remove_file(path);
     }
     use crate::runtime::ai::local_embedding::{
         clear_local_embedding_backend_for_tests, install_local_embedding_backend,
         DeterministicFakeBackend, LocalEmbeddingBackend,
     };
-
     fn hf_env_lock() -> std::sync::MutexGuard<'static, ()> {
         static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         L.get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-
     fn backend_test_lock() -> &'static std::sync::Mutex<()> {
         static L: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         L.get_or_init(|| std::sync::Mutex::new(()))
     }
-
     fn lock_backend() -> std::sync::MutexGuard<'static, ()> {
         backend_test_lock()
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }
-
     fn fresh_runtime_path(label: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .expect("clock")
+            .expect("")
             .as_nanos();
         std::env::temp_dir().join(format!(
             "reddb_local_emb_{label}_{}_{}.rdb",
@@ -2865,14 +2559,11 @@ mod tests {
             nanos
         ))
     }
-
     fn make_server(label: &str) -> (RedDBServer, std::path::PathBuf) {
         let path = fresh_runtime_path(label);
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime opens");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         (RedDBServer::new(rt), path)
     }
-
     fn register_local_model(server: &RedDBServer, name: &str, dimensions: u32) {
         let body = format!(
             r#"{{
@@ -2886,40 +2577,27 @@ mod tests {
             }}"#
         );
         let response = server.handle_ai_model_register(body.into_bytes());
-        assert_eq!(
-            response.status,
-            201,
-            "register failed: {}",
-            String::from_utf8_lossy(&response.body)
-        );
+        assert_eq!(response.status, 201);
     }
-
     fn stamp_installed_in_registry(server: &RedDBServer, name: &str) {
         let key = format!("ai.models.{name}");
-        let entry = server
-            .red_config_kv(&key)
-            .expect("read")
-            .expect("registered");
+        let entry = server.red_config_kv(&key).expect("").expect("");
         let raw = match entry.0 {
             Value::Text(s) => s.to_string(),
-            other => panic!("unexpected value: {other:?}"),
+            other => panic!("{other:?}"),
         };
-        let mut parsed: JsonValue = crate::json::parse_json(&raw).expect("parse").into();
+        let mut parsed: JsonValue = crate::json::parse_json(&raw).expect("").into();
         if let JsonValue::Object(ref mut object) = parsed {
-            object.insert(
-                "status".to_string(),
-                JsonValue::String("installed".to_string()),
-            );
+            object.insert("status".to_string(), JsonValue::String("installed".into()));
         }
-        let encoded = crate::json::to_string(&parsed).expect("re-encode");
+        let encoded = crate::json::to_string(&parsed).expect("");
         server
             .runtime
             .db()
             .store()
             .try_set_config_tree(&key, &JsonValue::String(encoded))
-            .expect("stamp installed");
+            .expect("");
     }
-
     fn install_fake_backend() -> std::sync::MutexGuard<'static, ()> {
         let guard = lock_backend();
         let backend: std::sync::Arc<dyn LocalEmbeddingBackend> =
@@ -2927,34 +2605,24 @@ mod tests {
         install_local_embedding_backend(backend);
         guard
     }
-
     fn clear_backend_for_test() -> std::sync::MutexGuard<'static, ()> {
         let guard = lock_backend();
         clear_local_embedding_backend_for_tests();
         guard
     }
-
     fn parse_json_body(body: &[u8]) -> JsonValue {
-        let text = std::str::from_utf8(body).expect("utf8");
-        crate::json::parse_json(text).expect("body json").into()
+        let text = std::str::from_utf8(body).expect("");
+        crate::json::parse_json(text).expect("").into()
     }
-
     #[test]
     fn http_local_embeddings_returns_deterministic_vector_when_registered_and_installed() {
         let _g = install_fake_backend();
         let (server, path) = make_server("http_ok");
         register_local_model(&server, "mini", 8);
         stamp_installed_in_registry(&server, "mini");
-
         let body = br#"{"provider":"local","model":"mini","inputs":["hello","world"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_eq!(
-            response.status,
-            200,
-            "expected 200, got {} body={}",
-            response.status,
-            String::from_utf8_lossy(&response.body)
-        );
+        assert_eq!(response.status, 200);
         let payload = parse_json_body(&response.body);
         assert_eq!(
             payload.get("provider").and_then(JsonValue::as_str),
@@ -2972,10 +2640,10 @@ mod tests {
         let embeddings = payload
             .get("embeddings")
             .and_then(JsonValue::as_array)
-            .expect("embeddings array");
+            .expect("");
         assert_eq!(embeddings.len(), 2);
         for row in embeddings {
-            let row = row.as_array().expect("row");
+            let row = row.as_array().expect("");
             assert_eq!(row.len(), 8);
         }
         let response2 = server.handle_ai_embeddings(
@@ -2992,31 +2660,21 @@ mod tests {
         assert_eq!(first, replay);
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn http_local_embeddings_404_when_model_not_registered() {
         let _g = install_fake_backend();
         let (server, path) = make_server("http_missing");
         let body = br#"{"provider":"local","model":"ghost","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_eq!(
-            response.status,
-            404,
-            "body={}",
-            String::from_utf8_lossy(&response.body)
-        );
+        assert_eq!(response.status, 404);
         let payload = parse_json_body(&response.body);
         let err = payload
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            err.contains("'ghost' is not registered"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("'ghost' is not registered"));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn http_local_embeddings_404_when_registered_but_not_installed() {
         let _g = install_fake_backend();
@@ -3030,13 +2688,9 @@ mod tests {
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            err.contains("not installed") && err.contains("pull"),
-            "unexpected error: {err}"
-        );
+        assert!(err.contains("not installed") && err.contains("pull"));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn http_local_embeddings_400_when_model_field_missing() {
         let _g = install_fake_backend();
@@ -3046,7 +2700,6 @@ mod tests {
         assert_eq!(response.status, 400);
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn http_local_embeddings_501_when_feature_disabled_and_no_backend() {
         if cfg!(feature = "local-models") {
@@ -3058,16 +2711,9 @@ mod tests {
         stamp_installed_in_registry(&server, "mini");
         let body = br#"{"provider":"local","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_eq!(
-            response.status,
-            501,
-            "expected 501 feature-not-enabled, got {} body={}",
-            response.status,
-            String::from_utf8_lossy(&response.body)
-        );
+        assert_eq!(response.status, 501);
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn http_local_embeddings_response_does_not_leak_into_huggingface_path() {
         let _g = install_fake_backend();
@@ -3077,30 +2723,24 @@ mod tests {
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
         let body = br#"{"provider":"huggingface","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_ne!(response.status, 200, "HF without key must not succeed");
+        assert_ne!(response.status, 200);
         let payload = parse_json_body(&response.body);
         let err = payload
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            !err.to_ascii_lowercase().contains("local model"),
-            "HF path leaked local routing: {err}"
-        );
+        assert!(!err.to_ascii_lowercase().contains("local model"));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn grpc_local_embeddings_returns_provider_local_with_model_metadata() {
         let _g = install_fake_backend();
         let (server, path) = make_server("grpc_ok");
         register_local_model(&server, "mini", 6);
         stamp_installed_in_registry(&server, "mini");
-
         let payload_text = r#"{"provider":"local","model":"mini","inputs":["a","b"]}"#;
-        let payload: JsonValue = crate::json::parse_json(payload_text).expect("parse").into();
-        let response = crate::ai::grpc_embeddings(server.runtime(), &payload)
-            .expect("grpc embeddings succeeds");
+        let payload: JsonValue = crate::json::parse_json(payload_text).expect("").into();
+        let response = crate::ai::grpc_embeddings(server.runtime(), &payload).expect("");
         assert_eq!(
             response.get("provider").and_then(JsonValue::as_str),
             Some("local")
@@ -3124,30 +2764,28 @@ mod tests {
         let embeddings = response
             .get("embeddings")
             .and_then(JsonValue::as_array)
-            .expect("embeddings");
+            .expect("");
         assert_eq!(embeddings.len(), 2);
         for row in embeddings {
             assert_eq!(row.as_array().unwrap().len(), 6);
         }
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn grpc_local_embeddings_errors_when_model_not_registered() {
         let _g = install_fake_backend();
         let (server, path) = make_server("grpc_missing");
         let payload: JsonValue =
             crate::json::parse_json(r#"{"provider":"local","model":"ghost","inputs":["a"]}"#)
-                .expect("parse")
+                .expect("")
                 .into();
         let err =
             crate::ai::grpc_embeddings(server.runtime(), &payload).expect_err("should not succeed");
         let msg = err.to_string();
-        assert!(msg.contains("'ghost' is not registered"), "got: {msg}");
+        assert!(msg.contains("'ghost' is not registered"));
         assert!(matches!(err, crate::RedDBError::NotFound(_)));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn grpc_local_embeddings_errors_when_registered_but_not_installed() {
         let _g = install_fake_backend();
@@ -3155,19 +2793,15 @@ mod tests {
         register_local_model(&server, "mini", 4);
         let payload: JsonValue =
             crate::json::parse_json(r#"{"provider":"local","model":"mini","inputs":["a"]}"#)
-                .expect("parse")
+                .expect("")
                 .into();
         let err =
             crate::ai::grpc_embeddings(server.runtime(), &payload).expect_err("should not succeed");
         let msg = err.to_string();
-        assert!(
-            msg.contains("not installed") && msg.contains("pull"),
-            "got: {msg}"
-        );
+        assert!(msg.contains("not installed") && msg.contains("pull"));
         assert!(matches!(err, crate::RedDBError::NotFound(_)));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn grpc_local_embeddings_errors_when_feature_disabled_and_no_backend() {
         if cfg!(feature = "local-models") {
@@ -3179,14 +2813,13 @@ mod tests {
         stamp_installed_in_registry(&server, "mini");
         let payload: JsonValue =
             crate::json::parse_json(r#"{"provider":"local","model":"mini","inputs":["a"]}"#)
-                .expect("parse")
+                .expect("")
                 .into();
         let err =
             crate::ai::grpc_embeddings(server.runtime(), &payload).expect_err("should not succeed");
         assert!(matches!(err, crate::RedDBError::FeatureNotEnabled(_)));
         let _ = std::fs::remove_file(path);
     }
-
     fn register_local_model_with(
         server: &RedDBServer,
         name: &str,
@@ -3206,53 +2839,36 @@ mod tests {
         );
         server.handle_ai_model_register(body.into_bytes())
     }
-
     #[test]
     fn registration_rejects_plaintext_api_key_field() {
         let (server, path) = make_server("reg_no_plain");
         let resp = register_local_model_with(&server, "mini", 4, r#", "api_key":"sk-leak""#);
-        assert_eq!(resp.status, 400, "must reject api_key in body");
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(
-            body.contains("api_key") && body.contains("plaintext"),
-            "unhelpful error: {body}"
-        );
+        assert!(body.contains("api_key") && body.contains("plaintext"));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn registration_rejects_huggingface_token_field() {
         let (server, path) = make_server("reg_no_hf_token");
         let resp = register_local_model_with(&server, "mini", 4, r#", "hf_token":"hf_leak""#);
         assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("hf_token"), "unhelpful error: {body}");
+        assert!(body.contains("hf_token"));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn registration_persists_credential_alias_not_secret() {
         let (server, path) = make_server("reg_with_alias");
         let resp =
             register_local_model_with(&server, "mini", 4, r#", "credential_alias":"hf_prod""#);
-        assert_eq!(
-            resp.status,
-            201,
-            "register failed: {}",
-            String::from_utf8_lossy(&resp.body)
-        );
+        assert_eq!(resp.status, 201);
         let key = format!("ai.models.mini");
-        let (value, _) = server
-            .red_config_kv(&key)
-            .expect("read")
-            .expect("registered");
+        let (value, _) = server.red_config_kv(&key).expect("").expect("");
         let Value::Text(raw) = value else {
-            panic!("not text");
+            panic!();
         };
-        assert!(
-            raw.contains("\"credential_alias\":\"hf_prod\""),
-            "alias not stored: {raw}"
-        );
+        assert!(raw.contains("\"credential_alias\":\"hf_prod\""));
         for forbidden in &[
             "api_key",
             "hf_token",
@@ -3260,14 +2876,10 @@ mod tests {
             "secret",
             "password",
         ] {
-            assert!(
-                !raw.contains(&format!("\"{forbidden}\":")),
-                "plaintext credential leaked into model entry as '{forbidden}': {raw}"
-            );
+            assert!(!raw.contains(&format!("\"{forbidden}\":")));
         }
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn registration_accepts_canonical_and_legacy_pull_policies() {
         let (server, path) = make_server("reg_policies");
@@ -3277,12 +2889,7 @@ mod tests {
                 r#"{{"name":"m_{canonical}","provider":"local","source":"s/r","task":"embedding","revision":"main","engine":"candle","dimensions":4{extra}}}"#
             );
             let resp = server.handle_ai_model_register(body.into_bytes());
-            assert_eq!(
-                resp.status,
-                201,
-                "canonical '{canonical}' rejected: {}",
-                String::from_utf8_lossy(&resp.body)
-            );
+            assert_eq!(resp.status, 201);
         }
         for (legacy, canonical) in &[
             ("manual", "never"),
@@ -3294,56 +2901,45 @@ mod tests {
                 r#"{{"name":"m_{legacy}","provider":"local","source":"s/r","task":"embedding","revision":"main","engine":"candle","dimensions":4{extra}}}"#
             );
             let resp = server.handle_ai_model_register(body.into_bytes());
-            assert_eq!(resp.status, 201, "legacy '{legacy}' rejected");
+            assert_eq!(resp.status, 201);
             let parsed = parse_json_body(&resp.body);
             let stored = parsed
                 .get("model")
                 .and_then(|m| m.get("pull_policy"))
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
-            assert_eq!(
-                stored, *canonical,
-                "legacy '{legacy}' must normalise to '{canonical}', got '{stored}'"
-            );
+            assert_eq!(stored, *canonical);
         }
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn registration_rejects_unknown_pull_policy() {
         let (server, path) = make_server("reg_bad_policy");
         let resp = register_local_model_with(&server, "mini", 4, r#", "pull_policy":"sometimes""#);
         assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(body.contains("sometimes"), "expected echo: {body}");
+        assert!(body.contains("sometimes"));
         let _ = std::fs::remove_file(path);
     }
-
     fn stamp_policy_on_entry(server: &RedDBServer, name: &str, policy: &str) {
         let key = format!("ai.models.{name}");
-        let (value, _) = server
-            .red_config_kv(&key)
-            .expect("read")
-            .expect("registered");
-        let Value::Text(raw) = value else {
-            panic!("not text")
-        };
-        let mut parsed: JsonValue = crate::json::parse_json(&raw).expect("parse").into();
+        let (value, _) = server.red_config_kv(&key).expect("").expect("");
+        let Value::Text(raw) = value else { panic!() };
+        let mut parsed: JsonValue = crate::json::parse_json(&raw).expect("").into();
         if let JsonValue::Object(ref mut obj) = parsed {
             obj.insert(
                 "pull_policy".to_string(),
                 JsonValue::String(policy.to_string()),
             );
         }
-        let encoded = crate::json::to_string(&parsed).expect("re-encode");
+        let encoded = crate::json::to_string(&parsed).expect("");
         server
             .runtime
             .db()
             .store()
             .try_set_config_tree(&key, &JsonValue::String(encoded))
-            .expect("stamp policy");
+            .expect("");
     }
-
     #[test]
     fn embed_local_policy_never_returns_clear_missing_artifact_error() {
         let _g = install_fake_backend();
@@ -3352,29 +2948,21 @@ mod tests {
         stamp_policy_on_entry(&server, "mini", "never");
         let body = br#"{"provider":"local","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
-        assert_eq!(response.status, 404, "expected 404 missing-artifact");
+        assert_eq!(response.status, 404);
         let payload = parse_json_body(&response.body);
         let err = payload
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            err.contains("pull_policy='never'") && err.contains("forbids"),
-            "policy not surfaced: {err}"
-        );
-        assert!(
-            err.contains("POST /ai/models/mini/pull"),
-            "no remediation: {err}"
-        );
+        assert!(err.contains("pull_policy='never'") && err.contains("forbids"));
+        assert!(err.contains("POST /ai/models/mini/pull"));
         assert!(
             !err.to_ascii_lowercase().contains("falling back")
                 && !err.to_ascii_lowercase().contains("openai")
-                && !err.to_ascii_lowercase().contains("huggingface"),
-            "silent remote fallback hinted in error: {err}"
+                && !err.to_ascii_lowercase().contains("huggingface")
         );
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn embed_local_policy_if_missing_returns_distinct_error() {
         let _g = install_fake_backend();
@@ -3390,12 +2978,10 @@ mod tests {
             .and_then(JsonValue::as_str)
             .unwrap_or("");
         assert!(
-            err.contains("pull_policy='if_missing'") && err.contains("POST /ai/models/mini/pull"),
-            "policy not surfaced or remediation missing: {err}"
+            err.contains("pull_policy='if_missing'") && err.contains("POST /ai/models/mini/pull")
         );
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn embed_local_policy_always_surfaces_refresh_intent_in_error() {
         let _g = install_fake_backend();
@@ -3410,13 +2996,9 @@ mod tests {
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("");
-        assert!(
-            err.contains("pull_policy='always'") && err.contains("refresh"),
-            "policy not surfaced: {err}"
-        );
+        assert!(err.contains("pull_policy='always'") && err.contains("refresh"));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn embed_local_no_silent_remote_fallback_when_local_not_installed() {
         let _g = install_fake_backend();
@@ -3427,39 +3009,27 @@ mod tests {
         let body = br#"{"provider":"local","model":"mini","inputs":["x"]}"#.to_vec();
         let response = server.handle_ai_embeddings(body);
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
-        assert!(
-            (400..500).contains(&response.status),
-            "unexpected success-or-5xx status: {}",
-            response.status
-        );
+        assert!((400..500).contains(&response.status));
         let payload = parse_json_body(&response.body);
         let err = payload
             .get("error")
             .and_then(JsonValue::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        assert!(
-            !err.contains("openai") && !err.contains("huggingface api"),
-            "remote provider mentioned in local-failure error: {err}"
-        );
+        assert!(!err.contains("openai") && !err.contains("huggingface api"));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn pull_rejects_plaintext_api_key_in_body() {
         let (server, path) = make_server("pull_no_plain");
         register_local_model(&server, "mini", 4);
         let body = br#"{"api_key":"sk-leak"}"#.to_vec();
         let resp = server.handle_ai_model_pull("mini", body);
-        assert_eq!(resp.status, 400, "pull must reject plaintext api_key");
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(
-            body.contains("api_key") && body.contains("plaintext"),
-            "unhelpful error: {body}"
-        );
+        assert!(body.contains("api_key") && body.contains("plaintext"));
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn pull_with_unset_credential_alias_errors_with_vault_remediation() {
         let _env = hf_env_lock();
@@ -3470,16 +3040,14 @@ mod tests {
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD");
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY");
         let resp = server.handle_ai_model_pull("mini", Vec::new());
-        assert_eq!(resp.status, 400, "expected 400 missing-credential");
+        assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
             body.contains("hf_prod")
-                && body.contains("red.secret.ai.providers.huggingface.tokens.hf_prod"),
-            "vault remediation missing: {body}"
+                && body.contains("red.secret.ai.providers.huggingface.tokens.hf_prod")
         );
         let _ = std::fs::remove_file(path);
     }
-
     #[test]
     fn pull_resolves_credential_from_vault_via_alias() {
         let _env = hf_env_lock();
@@ -3493,22 +3061,11 @@ mod tests {
         std::env::remove_var("REDDB_HUGGINGFACE_API_KEY_HF_PROD");
         assert_eq!(resp.status, 400);
         let body = String::from_utf8_lossy(&resp.body);
-        assert!(
-            body.contains("fixture_dir") || body.contains("no artifact source"),
-            "expected fixture-stage error after successful credential resolution: {body}"
-        );
+        assert!(body.contains("fixture_dir") || body.contains("no artifact source"));
         let key = format!("ai.models.mini");
-        let (value, _) = server
-            .red_config_kv(&key)
-            .expect("read")
-            .expect("registered");
-        let Value::Text(raw) = value else {
-            panic!("not text")
-        };
-        assert!(
-            !raw.contains("hf_real_token"),
-            "resolved token leaked into registry entry: {raw}"
-        );
+        let (value, _) = server.red_config_kv(&key).expect("").expect("");
+        let Value::Text(raw) = value else { panic!() };
+        assert!(!raw.contains("hf_real_token"));
         let _ = std::fs::remove_file(path);
     }
 }

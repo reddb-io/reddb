@@ -1,5 +1,4 @@
-use crate::runtime_ext::as_user;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{as_user, RuntimeTestExt};
 use std::collections::HashMap;
 
 use reddb::auth::{AuthConfig, AuthStore, Role};
@@ -16,7 +15,7 @@ fn control_event_rows(rt: &RedDBRuntime) -> Vec<HashMap<String, Value>> {
     rt.db()
         .store()
         .get_collection(CONTROL_EVENTS_COLLECTION)
-        .expect("control events collection should exist")
+        .expect("")
         .query_all(|_| true)
         .into_iter()
         .filter_map(|entity| match entity.data {
@@ -28,69 +27,49 @@ fn control_event_rows(rt: &RedDBRuntime) -> Vec<HashMap<String, Value>> {
 
 #[test]
 fn ddl_and_rls_control_events_record_allowed_denied_and_error_outcomes() {
-    let rt = RedDBRuntime::in_memory().expect("runtime should open");
+    let rt = RedDBRuntime::in_memory().expect("");
     let auth = std::sync::Arc::new(AuthStore::new(AuthConfig::default()));
     auth.create_user("reader", "p", Role::Read).unwrap();
     rt.set_auth_store(auth);
-
     rt.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)");
     rt.exec("CREATE POLICY tenant_docs ON docs FOR SELECT USING (tenant_id = CURRENT_TENANT())");
     rt.exec("DROP POLICY tenant_docs ON docs");
     rt.exec("TRUNCATE COLLECTION docs");
-
     let denied = as_user("reader", Role::Read, || {
         rt.execute_query("CREATE TABLE denied_docs (id INT)")
     })
     .expect_err("read-only principal should not create DDL");
     assert!(denied.to_string().contains("permission denied"));
-
     let duplicate = rt.exec_err("CREATE TABLE docs (id INT)");
     assert!(duplicate.to_string().contains("already exists"));
-
     let rows = control_event_rows(&rt);
     let ledger_body = format!("{rows:?}");
-    assert!(ledger_body.contains("schema.ddl"), "{ledger_body}");
-    assert!(ledger_body.contains("tenant.governance"), "{ledger_body}");
-    assert!(ledger_body.contains("rls.governance"), "{ledger_body}");
-    assert!(ledger_body.contains("create_table"), "{ledger_body}");
-    assert!(ledger_body.contains("truncate"), "{ledger_body}");
-    assert!(ledger_body.contains("create_policy"), "{ledger_body}");
-    assert!(ledger_body.contains("drop_policy"), "{ledger_body}");
-    assert!(
-        ledger_body.contains("\"outcome\": Text(\"allowed\")"),
-        "{ledger_body}"
-    );
-    assert!(
-        ledger_body.contains("\"outcome\": Text(\"denied\")"),
-        "{ledger_body}"
-    );
-    assert!(
-        ledger_body.contains("\"outcome\": Text(\"error\")"),
-        "{ledger_body}"
-    );
-    assert!(ledger_body.contains("reader"), "{ledger_body}");
+    assert!(ledger_body.contains("schema.ddl"));
+    assert!(ledger_body.contains("tenant.governance"));
+    assert!(ledger_body.contains("rls.governance"));
+    assert!(ledger_body.contains("create_table"));
+    assert!(ledger_body.contains("truncate"));
+    assert!(ledger_body.contains("create_policy"));
+    assert!(ledger_body.contains("drop_policy"));
+    assert!(ledger_body.contains("\"outcome\": Text(\"allowed\")"));
+    assert!(ledger_body.contains("\"outcome\": Text(\"denied\")"));
+    assert!(ledger_body.contains("\"outcome\": Text(\"error\")"));
+    assert!(ledger_body.contains("reader"));
 }
 
 #[test]
 fn backup_control_event_records_snapshot_and_wal_metadata() {
     let path = support::temp_db_file("control-events-backup-654");
-
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path()))
-        .expect("runtime should open");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("");
     rt.exec("CREATE TABLE docs (id INT)");
-
-    let backup = rt.trigger_backup().expect("backup should succeed");
+    let backup = rt.trigger_backup().expect("");
     assert!(backup.snapshot_id > 0);
-
     let rows = control_event_rows(&rt);
     let ledger_body = format!("{rows:?}");
-    assert!(ledger_body.contains("backup.run"), "{ledger_body}");
-    assert!(ledger_body.contains("backup_trigger"), "{ledger_body}");
-    assert!(ledger_body.contains("snapshot_id"), "{ledger_body}");
-    assert!(ledger_body.contains("current_lsn"), "{ledger_body}");
-    assert!(ledger_body.contains("last_archived_lsn"), "{ledger_body}");
-    assert!(
-        ledger_body.contains("\"outcome\": Text(\"allowed\")"),
-        "{ledger_body}"
-    );
+    assert!(ledger_body.contains("backup.run"));
+    assert!(ledger_body.contains("backup_trigger"));
+    assert!(ledger_body.contains("snapshot_id"));
+    assert!(ledger_body.contains("current_lsn"));
+    assert!(ledger_body.contains("last_archived_lsn"));
+    assert!(ledger_body.contains("\"outcome\": Text(\"allowed\")"));
 }

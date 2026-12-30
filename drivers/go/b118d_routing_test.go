@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"context"
 	"encoding/binary"
@@ -11,11 +10,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
 	contract "github.com/reddb-io/reddb-go/internal/routing"
 	"github.com/reddb-io/reddb-go/redwire"
 )
-
 func TestB118dBlake3GoldenVectors(t *testing.T) {
 	if HashSlotCount != 16384 {
 		t.Fatalf("HashSlotCount=%d want 16384", HashSlotCount)
@@ -34,7 +31,6 @@ func TestB118dBlake3GoldenVectors(t *testing.T) {
 		}
 	}
 }
-
 func TestB118dOptionValidationAndTLSNoDowngrade(t *testing.T) {
 	ctx := context.Background()
 	if _, err := Connect(ctx, "http://127.0.0.1:5000?mode=bogus"); !IsCode(err, CodeInvalidArgument) {
@@ -50,7 +46,6 @@ func TestB118dOptionValidationAndTLSNoDowngrade(t *testing.T) {
 		t.Fatalf("expected INVALID_ARGUMENT for TLS downgrade clusterHttpSeed, got %v", err)
 	}
 }
-
 func encodeTestTopologyV1(primary string, replicas []contract.Replica) []byte {
 	writeStr := func(buf *[]byte, s string) {
 		var l [4]byte
@@ -91,7 +86,6 @@ func encodeTestTopologyV1(primary string, replicas []contract.Replica) []byte {
 	copy(out[5:], body)
 	return out
 }
-
 type mockRedWirePeer struct {
 	ln       net.Listener
 	label    string
@@ -101,7 +95,6 @@ type mockRedWirePeer struct {
 	topology func() []byte
 	onQuery  func(sql string) (*redwire.Frame, bool)
 }
-
 func startMockRedWirePeer(t *testing.T, label string) *mockRedWirePeer {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -113,16 +106,13 @@ func startMockRedWirePeer(t *testing.T, label string) *mockRedWirePeer {
 	t.Cleanup(func() { _ = ln.Close() })
 	return p
 }
-
 func (p *mockRedWirePeer) redAddr() string  { return "red://" + p.ln.Addr().String() }
 func (p *mockRedWirePeer) hostPort() string { return p.ln.Addr().String() }
-
 func (p *mockRedWirePeer) queryCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.queries)
 }
-
 func (p *mockRedWirePeer) allHellosReadOnly() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -138,7 +128,6 @@ func (p *mockRedWirePeer) allHellosReadOnly() bool {
 	}
 	return true
 }
-
 func (p *mockRedWirePeer) serve() {
 	for {
 		conn, err := p.ln.Accept()
@@ -148,7 +137,6 @@ func (p *mockRedWirePeer) serve() {
 		go p.handle(conn)
 	}
 }
-
 func (p *mockRedWirePeer) handle(conn net.Conn) {
 	defer conn.Close()
 	var preamble [2]byte
@@ -233,12 +221,10 @@ func (p *mockRedWirePeer) handle(conn net.Conn) {
 		}
 	}
 }
-
 func TestB118dRedWireReadOnlyAndStrictNoFallback(t *testing.T) {
 	ctx := context.Background()
 	primary := startMockRedWirePeer(t, "primary")
 	replica := startMockRedWirePeer(t, "replica")
-
 	var topoMu sync.Mutex
 	replicaHealthy := true
 	topoFn := func() []byte {
@@ -251,7 +237,6 @@ func TestB118dRedWireReadOnlyAndStrictNoFallback(t *testing.T) {
 	}
 	primary.topology = topoFn
 	replica.topology = topoFn
-
 	conn, err := Connect(ctx, primary.redAddr()+"?mode=read-only&maxLagMs=50")
 	if err != nil {
 		t.Fatalf("connect read-only: %v", err)
@@ -273,7 +258,6 @@ func TestB118dRedWireReadOnlyAndStrictNoFallback(t *testing.T) {
 	if _, err := conn.Query(ctx, "INSERT INTO t VALUES (1)"); !IsCode(err, CodeReadOnly) {
 		t.Fatalf("expected READ_ONLY on write, got %v", err)
 	}
-
 	topoMu.Lock()
 	replicaHealthy = false
 	topoMu.Unlock()
@@ -288,7 +272,6 @@ func TestB118dRedWireReadOnlyAndStrictNoFallback(t *testing.T) {
 	if primary.queryCount() != 0 {
 		t.Fatalf("strict read-only fell back to primary (%d)", primary.queryCount())
 	}
-
 	fbConn, err := Connect(ctx, primary.redAddr(), WithMode(ModeReadOnly), WithAllowPrimaryFallback(true))
 	if err != nil {
 		t.Fatalf("connect fallback read-only: %v", err)
@@ -299,7 +282,6 @@ func TestB118dRedWireReadOnlyAndStrictNoFallback(t *testing.T) {
 		t.Fatalf("expected primary fallback response, got body=%s err=%v", body, err)
 	}
 }
-
 func TestB118dHTTPSingleEndpointAndReadOnlyHeader(t *testing.T) {
 	ctx := context.Background()
 	peerHits := 0
@@ -309,7 +291,6 @@ func TestB118dHTTPSingleEndpointAndReadOnlyHeader(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"peer":"peer"}}`))
 	}))
 	defer peer.Close()
-
 	topoHits := 0
 	allReadOnlyHeaders := true
 	seed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -323,7 +304,6 @@ func TestB118dHTTPSingleEndpointAndReadOnlyHeader(t *testing.T) {
 		_, _ = w.Write([]byte(`{"ok":true,"result":{"peer":"seed"}}`))
 	}))
 	defer seed.Close()
-
 	conn, err := Connect(ctx, seed.URL+"?mode=read-only&routing=single-endpoint")
 	if err != nil {
 		t.Fatalf("connect: %v", err)
@@ -343,13 +323,11 @@ func TestB118dHTTPSingleEndpointAndReadOnlyHeader(t *testing.T) {
 		t.Fatalf("expected X-RedDB-Read-Only: true on every HTTP request")
 	}
 }
-
 func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 	ctx := context.Background()
 	owner1 := startMockRedWirePeer(t, "owner1")
 	owner2 := startMockRedWirePeer(t, "owner2")
 	mirror2 := startMockRedWirePeer(t, "mirror2")
-
 	var movedMu sync.Mutex
 	movedOnce := false
 	owner1.onQuery = func(sql string) (*redwire.Frame, bool) {
@@ -386,7 +364,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 		}
 		return nil, false
 	}
-
 	clusterHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "application/json")
 		if r.URL.Path == "/cluster/topology" {
@@ -426,7 +403,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer clusterHTTP.Close()
-
 	rw, err := Connect(ctx, owner1.redAddr(), WithRouting(RoutingDirect), WithClusterHTTPSeed(clusterHTTP.URL))
 	if err != nil {
 		t.Fatalf("connect rw: %v", err)
@@ -445,7 +421,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 	if err != nil || !strings.Contains(string(body), `"owner2"`) || owner1.queryCount() != before {
 		t.Fatalf("RoutingCache did not retain MOVED owner: body=%s err=%v", body, err)
 	}
-
 	rwDrop, err := Connect(ctx, owner1.redAddr(), WithRouting(RoutingDirect), WithClusterHTTPSeed(clusterHTTP.URL))
 	if err != nil {
 		t.Fatalf("connect rwDrop: %v", err)
@@ -458,7 +433,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 	if owner1.queryCount() != beforeDrop+1 {
 		t.Fatalf("dropped write retried: count=%d want %d", owner1.queryCount(), beforeDrop+1)
 	}
-
 	owner2BeforeTx := owner2.queryCount()
 	if _, err := QueryForKey(ctx, rwDrop, "orders", []byte("orders:1001"), "SELECT 'TRIGGER_TX_MOVED'"); !IsCode(err, CodeMoved) {
 		t.Fatalf("expected terminal MOVED error for reason=transaction, got %v", err)
@@ -466,7 +440,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 	if owner2.queryCount() != owner2BeforeTx {
 		t.Fatalf("MOVED reason=transaction auto-retried on owner2 (%d -> %d)", owner2BeforeTx, owner2.queryCount())
 	}
-
 	ro, err := Connect(ctx, owner1.redAddr(), WithMode(ModeReadOnly), WithRouting(RoutingDirect), WithClusterHTTPSeed(clusterHTTP.URL))
 	if err != nil {
 		t.Fatalf("connect ro: %v", err)
@@ -480,7 +453,6 @@ func TestB118dShardedDirectMovedHotMirrorAndNoWriteRetry(t *testing.T) {
 		t.Fatalf("expected READ_ONLY when range has no hot_mirror_replicas, got %v", err)
 	}
 }
-
 func TestB118dAutoDegradesToSingleEndpointOnUnreachablePeer(t *testing.T) {
 	ctx := context.Background()
 	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -489,12 +461,10 @@ func TestB118dAutoDegradesToSingleEndpointOnUnreachablePeer(t *testing.T) {
 	}
 	deadAddr := "red://" + deadLn.Addr().String()
 	_ = deadLn.Close()
-
 	seed := startMockRedWirePeer(t, "seed-lb")
 	seed.topology = func() []byte {
 		return encodeTestTopologyV1(deadAddr, nil)
 	}
-
 	conn, err := Connect(ctx, seed.redAddr()+"?routing=auto")
 	if err != nil {
 		t.Fatalf("connect auto: %v", err)

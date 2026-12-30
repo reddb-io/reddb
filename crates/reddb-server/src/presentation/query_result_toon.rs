@@ -34,7 +34,6 @@ impl QueryResponseFormat {
             Self::Toonl => "toonl",
         }
     }
-
     pub fn from_name(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("json") {
@@ -47,7 +46,6 @@ impl QueryResponseFormat {
             None
         }
     }
-
     pub fn from_http_request(
         headers: &std::collections::BTreeMap<String, String>,
         query: &std::collections::BTreeMap<String, String>,
@@ -63,7 +61,6 @@ impl QueryResponseFormat {
         }
         Self::from_accept_header(headers.get("accept").map(String::as_str))
     }
-
     pub fn from_accept_header(accept: Option<&str>) -> Self {
         let Some(raw) = accept else {
             return Self::Json;
@@ -136,7 +133,6 @@ impl QueryResponseFormat {
             } else {
                 None
             };
-
             let Some((specificity, fmt)) = candidate else {
                 continue;
             };
@@ -271,7 +267,6 @@ fn write_runtime_query_toon_inner<W: fmt::Write + ?Sized>(
     let mut col_refs_inline: [&str; INLINE_COLUMN_SLOTS] = [""; INLINE_COLUMN_SLOTS];
     let mut col_refs_spill: Vec<&str> = Vec::new();
     let col_count: usize;
-
     if !result.result.columns.is_empty() {
         col_count = result.result.columns.len();
         if col_count <= INLINE_COLUMN_SLOTS {
@@ -302,14 +297,12 @@ fn write_runtime_query_toon_inner<W: fmt::Write + ?Sized>(
     } else {
         &col_refs_spill[..col_count]
     };
-
     let row_count = if streaming_lines {
         None
     } else {
         Some(records.len())
     };
     write_toon_header(row_count, columns, out)?;
-
     let mut slot_cache = ColumnSlotCache::new();
     for record in records.iter() {
         write_toon_record_row(record, columns, &mut slot_cache, out)?;
@@ -616,7 +609,6 @@ fn write_toon_quoted_str<W: fmt::Write + ?Sized>(out: &mut W, value: &str) -> fm
     write_toon_escaped_body(out, value)?;
     out.write_char('"')
 }
-
 fn write_toon_escaped_body<W: fmt::Write + ?Sized>(out: &mut W, value: &str) -> fmt::Result {
     let bytes = value.as_bytes();
     let mut chunk_start = 0usize;
@@ -645,14 +637,12 @@ fn write_toon_escaped_body<W: fmt::Write + ?Sized>(out: &mut W, value: &str) -> 
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::presentation::query_result_json::write_runtime_query_json;
     use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
     use reddb_rql::modes::QueryMode;
-
     fn make_select_result(columns: Vec<&str>, rows: Vec<Vec<StorageValue>>) -> RuntimeQueryResult {
         let schema: Arc<Vec<Arc<str>>> = Arc::new(columns.iter().map(|c| Arc::from(*c)).collect());
         let mut unified =
@@ -672,7 +662,6 @@ mod tests {
             notice: None,
         }
     }
-
     #[test]
     fn matches_reddb_client_toon_golden_vectors_byte_for_byte() {
         let res = make_select_result(
@@ -717,7 +706,6 @@ mod tests {
             "[1]{label,empty,dash,truthy,nullable,count,enabled}:\n  \"a,b\",\"\",\"-x\",\"true\",null,7,false\n"
         );
     }
-
     #[test]
     fn encodes_toonl_streaming_header_and_custom_types_with_secret_masking() {
         let res = make_select_result(
@@ -750,7 +738,6 @@ mod tests {
         assert!(out.contains("\"[1,\\\"ok\\\"]\""));
         assert!(out.contains("\"NaN\""));
     }
-
     #[test]
     fn encodes_wide_tables_above_inline_slot_cap_and_dml_summary() {
         let cols: Vec<String> = (0..20).map(|i| format!("c{i}")).collect();
@@ -763,7 +750,6 @@ mod tests {
             "[1]{c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11,c12,c13,c14,c15,c16,c17,c18,c19}:\n"
         ));
         assert!(out.ends_with("  0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19\n"));
-
         let dml = RuntimeQueryResult {
             query: "INSERT INTO t VALUES (1)".to_string(),
             mode: QueryMode::Sql,
@@ -782,7 +768,6 @@ mod tests {
             "ok: true\nstatement: insert\naffected_rows: 3\nbookmark: \"1:42\"\n"
         );
     }
-
     #[test]
     fn accept_header_negotiation_handles_q_weights_and_wildcards() {
         assert_eq!(
@@ -822,7 +807,6 @@ mod tests {
             QueryResponseFormat::Json
         );
     }
-
     #[test]
     fn toon_payload_is_dramatically_smaller_than_json_envelope() {
         let rows: Vec<Vec<StorageValue>> = (0..100)
@@ -840,11 +824,6 @@ mod tests {
         write_runtime_query_json(&res, &None, &None, &mut json_out).unwrap();
         let mut toon_out = String::new();
         write_runtime_query_toon(&res, &None, &None, &mut toon_out).unwrap();
-        assert!(
-            toon_out.len() * 3 < json_out.len(),
-            "expected TOON ({}) to be <1/3 the size of JSON envelope ({})",
-            toon_out.len(),
-            json_out.len()
-        );
+        assert!(toon_out.len() * 3 < json_out.len());
     }
 }

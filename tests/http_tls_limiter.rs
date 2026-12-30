@@ -25,7 +25,6 @@ fn write_self_signed(dir: &std::path::Path) -> (PathBuf, PathBuf, Vec<u8>) {
     let cert_pem = cert.pem();
     let key_pem = key_pair.serialize_pem();
     let cert_der = cert.der().to_vec();
-
     let cert_path = dir.join("cert.pem");
     let key_path = dir.join("key.pem");
     std::fs::write(&cert_path, &cert_pem).unwrap();
@@ -41,7 +40,7 @@ fn build_tls_config(label: &str) -> (support::TempDataDir, Arc<rustls::ServerCon
         key_path,
         client_ca_path: None,
     };
-    let server_config = build_server_config(&cfg).expect("server config builds");
+    let server_config = build_server_config(&cfg).expect("");
     (dir, server_config, der)
 }
 
@@ -104,7 +103,7 @@ fn timed_tls_get(
 ) -> (String, Duration) {
     let server_name: ServerName<'static> = ServerName::try_from("localhost").unwrap();
     let mut conn = rustls::ClientConnection::new(client_cfg, server_name).unwrap();
-    let mut tcp = TcpStream::connect(addr).expect("tcp connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -143,12 +142,10 @@ fn tls_rejection_when_clear_text_saturates_then_recovers() {
     let (_dir, tls_cfg, cert_der) = build_tls_config("cross");
     let (_db, runtime) = support::persistent_runtime("http-tls-limiter-cross");
     let server = RedDBServer::new(runtime).with_http_limiter_cap(cap);
-
-    let clear_listener = TcpListener::bind("127.0.0.1:0").expect("bind clear");
+    let clear_listener = TcpListener::bind("127.0.0.1:0").expect("");
     let clear_addr = clear_listener.local_addr().unwrap().to_string();
-    let tls_listener = TcpListener::bind("127.0.0.1:0").expect("bind tls");
+    let tls_listener = TcpListener::bind("127.0.0.1:0").expect("");
     let tls_addr = tls_listener.local_addr().unwrap().to_string();
-
     let s1 = server.clone();
     thread::spawn(move || {
         let _ = s1.serve_on(clear_listener);
@@ -166,38 +163,26 @@ fn tls_rejection_when_clear_text_saturates_then_recovers() {
     }
     assert!(
         wait_for_limiter(&server, cap),
-        "clear-text requests must saturate the shared cap, current={}",
+        "{}",
         server.http_limiter().current()
     );
     let client_cfg = client_config_trusting(&cert_der);
     let body = tls_get(&tls_addr, Arc::clone(&client_cfg), "/__test/rejected-query");
-    assert!(
-        body.starts_with("HTTP/1.1 503"),
-        "TLS request must be rejected while cap is saturated, got: {body:?}"
-    );
-    assert!(
-        body.to_ascii_lowercase().contains("retry-after: 5"),
-        "expected Retry-After header, got: {body:?}"
-    );
+    assert!(body.starts_with("HTTP/1.1 503"));
+    assert!(body.to_ascii_lowercase().contains("retry-after: 5"));
     server.set_test_slow_inject_ms(0);
     for handle in held {
-        let body = handle.join().expect("held clear-text request");
-        assert!(
-            body.starts_with("HTTP/1.1 404"),
-            "held clear-text request should complete normally, got: {body:?}"
-        );
+        let body = handle.join().expect("");
+        assert!(body.starts_with("HTTP/1.1 404"));
     }
     assert!(
         wait_for_limiter(&server, 0),
-        "permits should drain back to zero after clear-text requests finish, current={}",
+        "{}",
         server.http_limiter().current()
     );
     thread::sleep(Duration::from_millis(100));
     let body2 = tls_get(&tls_addr, client_cfg, "/health/live");
-    assert!(
-        body2.starts_with("HTTP/1.1 2"),
-        "TLS request must succeed after cap drains, got: {body2:?}"
-    );
+    assert!(body2.starts_with("HTTP/1.1 2"));
 }
 
 #[test]
@@ -205,12 +190,10 @@ fn tls_handler_deadline_emits_503_then_recovers() {
     let handler_timeout = Duration::from_secs(2);
     let inject_ms: u64 = 6_000;
     let drain_guard = Duration::from_secs(30);
-
     let (_dir, tls_cfg, cert_der) = build_tls_config("deadline");
     let (_db, runtime) = support::persistent_runtime("http-tls-limiter-deadline");
     let server = RedDBServer::new(runtime).with_handler_timeout(handler_timeout);
-
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind tls");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap().to_string();
     let server_clone = server.clone();
     let cfg_arc = Arc::clone(&tls_cfg);
@@ -218,44 +201,22 @@ fn tls_handler_deadline_emits_503_then_recovers() {
         let _ = server_clone.serve_tls_on(listener, cfg_arc);
     });
     thread::sleep(Duration::from_millis(100));
-
     server.set_test_slow_inject_ms(inject_ms);
-
     let client_cfg = client_config_trusting(&cert_der);
     let (body, elapsed) = timed_tls_get(&addr, Arc::clone(&client_cfg), "/__test/timed-out-query");
-
-    assert!(
-        body.starts_with("HTTP/1.1 503"),
-        "expected 503 over TLS, got: {body:?}"
-    );
+    assert!(body.starts_with("HTTP/1.1 503"));
     let body_lower = body.to_ascii_lowercase();
-    assert!(
-        body_lower.contains("connection: close"),
-        "expected Connection: close, got: {body:?}"
-    );
-    assert!(
-        !body_lower.contains("retry-after:"),
-        "deadline-503 should not carry Retry-After, got: {body:?}"
-    );
-    assert!(
-        elapsed < Duration::from_millis(inject_ms),
-        "the deadline must answer before the slow handler finishes: {elapsed:?}"
-    );
+    assert!(body_lower.contains("connection: close"));
+    assert!(!body_lower.contains("retry-after:"));
+    assert!(elapsed < Duration::from_millis(inject_ms));
     let drain_started = Instant::now();
     while server.http_limiter().current() != 0 && drain_started.elapsed() < drain_guard {
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        server.http_limiter().current(),
-        0,
-        "permit should drop when TLS handler exits"
-    );
+    assert_eq!(server.http_limiter().current(), 0);
     server.set_test_slow_inject_ms(0);
     let body2 = tls_get(&addr, client_cfg, "/health/live");
-    assert!(
-        body2.starts_with("HTTP/1.1 2"),
-        "subsequent TLS request should succeed, got: {body2:?}"
-    );
+    assert!(body2.starts_with("HTTP/1.1 2"));
 }
 
 #[test]
@@ -264,12 +225,10 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
     let (_dir, tls_cfg, cert_der) = build_tls_config("mixed");
     let (_db, runtime) = support::persistent_runtime("http-tls-limiter-mixed");
     let server = RedDBServer::new(runtime).with_http_limiter_cap(cap);
-
-    let clear_listener = TcpListener::bind("127.0.0.1:0").expect("bind clear");
+    let clear_listener = TcpListener::bind("127.0.0.1:0").expect("");
     let clear_addr = clear_listener.local_addr().unwrap().to_string();
-    let tls_listener = TcpListener::bind("127.0.0.1:0").expect("bind tls");
+    let tls_listener = TcpListener::bind("127.0.0.1:0").expect("");
     let tls_addr = tls_listener.local_addr().unwrap().to_string();
-
     let s1 = server.clone();
     thread::spawn(move || {
         let _ = s1.serve_on(clear_listener);
@@ -280,7 +239,6 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
         let _ = s2.serve_tls_on(tls_listener, cfg_arc);
     });
     thread::sleep(Duration::from_millis(120));
-
     let client_cfg = client_config_trusting(&cert_der);
     server.set_test_slow_inject_ms(u64::MAX);
     let hold_https = spawn_tls_get(
@@ -290,47 +248,26 @@ fn tls_saturation_rejects_both_transports_then_recovers() {
     );
     assert!(
         wait_for_limiter(&server, cap),
-        "one HTTPS request must saturate the shared cap, current={}",
+        "{}",
         server.http_limiter().current()
     );
     let http_body = http_get(&clear_addr, "/__test/rejected-query");
-    assert!(
-        http_body.starts_with("HTTP/1.1 503"),
-        "clear-text request must be rejected while shared cap is saturated, got: {http_body:?}"
-    );
-    assert!(
-        http_body.to_ascii_lowercase().contains("retry-after: 5"),
-        "expected Retry-After header, got: {http_body:?}"
-    );
+    assert!(http_body.starts_with("HTTP/1.1 503"));
+    assert!(http_body.to_ascii_lowercase().contains("retry-after: 5"));
     let https_body = tls_get(&tls_addr, Arc::clone(&client_cfg), "/__test/rejected-query");
-    assert!(
-        https_body.starts_with("HTTP/1.1 503"),
-        "TLS request must be rejected while shared cap is saturated, got: {https_body:?}"
-    );
-    assert!(
-        https_body.to_ascii_lowercase().contains("retry-after: 5"),
-        "expected Retry-After header, got: {https_body:?}"
-    );
+    assert!(https_body.starts_with("HTTP/1.1 503"));
+    assert!(https_body.to_ascii_lowercase().contains("retry-after: 5"));
     server.set_test_slow_inject_ms(0);
-    let https_done = hold_https.join().expect("held HTTPS request");
-    assert!(
-        https_done.starts_with("HTTP/1.1 404"),
-        "held HTTPS request should complete normally, got: {https_done:?}"
-    );
+    let https_done = hold_https.join().expect("");
+    assert!(https_done.starts_with("HTTP/1.1 404"));
     assert!(
         wait_for_limiter(&server, 0),
-        "permits should drain to zero after the holder closes, current={}",
+        "{}",
         server.http_limiter().current()
     );
     thread::sleep(Duration::from_millis(100));
     let http_ok = http_get(&clear_addr, "/health/live");
-    assert!(
-        http_ok.starts_with("HTTP/1.1 2"),
-        "clear-text must recover after the shared cap drains, got: {http_ok:?}"
-    );
+    assert!(http_ok.starts_with("HTTP/1.1 2"));
     let https_ok = tls_get(&tls_addr, client_cfg, "/health/live");
-    assert!(
-        https_ok.starts_with("HTTP/1.1 2"),
-        "TLS must recover after the shared cap drains, got: {https_ok:?}"
-    );
+    assert!(https_ok.starts_with("HTTP/1.1 2"));
 }

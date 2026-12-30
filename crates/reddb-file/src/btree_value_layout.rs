@@ -66,7 +66,6 @@ pub fn encode_btree_pointer(head_page_id: u32, total_len: u64, is_compressed: bo
     if is_compressed {
         flag |= FLAG_COMPRESSED;
     }
-
     let mut out = Vec::with_capacity(BTREE_VALUE_POINTER_CELL_LEN);
     out.push(flag);
     out.extend_from_slice(&head_page_id.to_le_bytes());
@@ -81,34 +80,28 @@ pub fn decode_btree_value_cell(stored: &[u8]) -> Result<BTreeValueCell<'_>, BTre
             payload: &[],
         });
     }
-
     let flag = stored[0];
     if flag & FLAG_RESERVED_MASK != 0 {
         return Err(BTreeValueCellError::UnknownFlag(flag));
     }
-
     let is_pointer = flag & FLAG_POINTER != 0;
     let is_compressed = flag & FLAG_COMPRESSED != 0;
     let payload = &stored[1..];
-
     if !is_pointer {
         return Ok(BTreeValueCell::Inline {
             is_compressed,
             payload,
         });
     }
-
     if payload.len() != POINTER_PAYLOAD_LEN {
         return Err(BTreeValueCellError::TruncatedPointer { got: payload.len() });
     }
-
     let head_page_id = u32::from_le_bytes(
         payload[0..4]
             .try_into()
             .expect("pointer head length checked"),
     );
     let total_len = u64::from_le_bytes(payload[4..12].try_into().expect("pointer length checked"));
-
     Ok(BTreeValueCell::Pointer {
         is_compressed,
         head_page_id,
@@ -127,7 +120,6 @@ pub fn btree_projected_cell_len(input_len: usize, codec_len: usize) -> usize {
     if input_len <= BTREE_VALUE_COMPRESSION_THRESHOLD {
         return 1 + input_len;
     }
-
     let stored_len = input_len.min(codec_len);
     if stored_len <= BTREE_VALUE_OVERFLOW_THRESHOLD {
         1 + stored_len
@@ -151,7 +143,6 @@ pub fn decode_btree_inline_payload(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn inline_raw_cell_round_trips() {
         let stored = encode_btree_inline_raw(b"abc");
@@ -164,7 +155,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn inline_compressed_cell_round_trips_shape() {
         let stored = encode_btree_inline_compressed(&[1, 2, 3]);
@@ -176,7 +166,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn pointer_cell_round_trips_little_endian_payload() {
         let stored = encode_btree_pointer(0x0102_0304, 0x1112_1314_1516_1718, true);
@@ -191,13 +180,11 @@ mod tests {
         );
         assert_eq!(btree_value_pointer_head(&stored), Some(0x0102_0304));
     }
-
     #[test]
     fn malformed_pointer_has_no_head() {
         assert_eq!(btree_value_pointer_head(&[FLAG_POINTER, 1, 2]), None);
         assert_eq!(btree_value_pointer_head(&[0b0000_0100]), None);
     }
-
     #[test]
     fn projected_len_matches_inline_and_pointer_cases() {
         assert_eq!(btree_projected_cell_len(10, 10), 11);

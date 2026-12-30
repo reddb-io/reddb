@@ -213,7 +213,6 @@ impl RuntimeHashIndex {
         }
         postings.retain(|(_, id)| !manager.backing_row_is_shadowed(*id));
         let base_postings = postings.len();
-
         let projection = JoinProjection(Arc::clone(&self.projection));
         let mut resident_rows = 0;
         let mut remaining_bytes = RESIDENT_BYTES_MAX;

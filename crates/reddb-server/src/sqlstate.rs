@@ -13,11 +13,9 @@ impl SqlState {
         }
         Self(buf)
     }
-
     pub fn class(&self) -> &str {
         std::str::from_utf8(&self.0[..2]).unwrap_or("??")
     }
-
     pub fn as_str(&self) -> &str {
         std::str::from_utf8(&self.0).unwrap_or("?????")
     }

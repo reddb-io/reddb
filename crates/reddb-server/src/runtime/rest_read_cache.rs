@@ -34,7 +34,6 @@ impl RestReads {
     pub(crate) fn enter() -> Self {
         Self(COUNTS.replace(Some(Counts::default())))
     }
-
     pub(crate) fn status(&self) -> &'static str {
         let counts = COUNTS.get().expect("REST read scope is installed");
         match (counts.hits, counts.lookups) {
@@ -44,7 +43,6 @@ impl RestReads {
             _ => "partial",
         }
     }
-
     pub(crate) fn statement(rt: &RedDBRuntime, name: &str, sql: &str) -> Option<StatementGuard> {
         let mut counts = COUNTS.get()?;
         counts.reads += 1;

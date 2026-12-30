@@ -41,14 +41,11 @@ mod tests {
     use crate::runtime::{analytics_schema_registry, RedDBRuntime};
     use crate::RedDBOptions;
     use reddb_types::Value;
-
     const METRICS: &str = "analytics.metrics.entries_json";
     const SCHEMA: &str = r#"{"type": "object", "properties": {"url": {"type": "string"}}}"#;
-
     fn run(runtime: &RedDBRuntime, sql: &str) {
         runtime.exec(sql);
     }
-
     fn paths(runtime: &RedDBRuntime, view: &str) -> Vec<String> {
         let answer = runtime.exec(&format!("SELECT * FROM {view}"));
         let records = answer.result.records.iter();
@@ -61,24 +58,20 @@ mod tests {
         paths.sort();
         paths
     }
-
     #[test]
     fn b358_definitions_on_disk_are_kept() {
         for restart in [false, true] {
-            let directory = tempfile::tempdir().expect("fixture");
+            let directory = tempfile::tempdir().expect("");
             let options = RedDBOptions::persistent(directory.path().join("definitions.rdb"))
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_bounded_disk_residency(true);
-            let open = || RedDBRuntime::with_options(options.clone()).expect("runtime");
+            let open = || RedDBRuntime::with_options(options.clone()).expect("");
             let to_disk = |runtime: RedDBRuntime| {
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
                 let store = runtime.db().store();
-                let config = store.get_collection("red.config").expect("red.config");
+                let config = store.get_collection("red.config").expect("");
                 let in_memory = config.query_all(|entity| format!("{entity:?}").contains(METRICS));
-                assert!(
-                    in_memory.is_empty(),
-                    "the checkpoint must move the list to disk"
-                );
+                assert!(in_memory.is_empty());
                 drop((config, store));
                 if !restart {
                     return runtime;
@@ -86,7 +79,6 @@ mod tests {
                 drop(runtime);
                 open()
             };
-
             let runtime = open();
             run(&runtime, "CREATE METRIC app.one TYPE gauge ROLE sli");
             run(
@@ -97,7 +89,6 @@ mod tests {
                 analytics_schema_registry::register(&runtime.db().store(), name, SCHEMA)
             };
             assert_eq!(register(&runtime, "visit"), Ok(1));
-
             let runtime = to_disk(runtime);
             assert_eq!(paths(&runtime, "red.analytics.metrics"), ["app.one"]);
             assert_eq!(paths(&runtime, "red.analytics.slos"), ["slo.one"]);
@@ -111,7 +102,6 @@ mod tests {
                 "CREATE SLO slo.two ON app.one TARGET 0.9 WINDOW 7 d",
             );
             assert_eq!(register(&runtime, "visit"), Ok(2));
-
             let runtime = to_disk(runtime);
             assert_eq!(
                 paths(&runtime, "red.analytics.metrics"),
@@ -127,17 +117,16 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn b358_an_unreadable_list_is_not_overwritten() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
-        let broken = crate::serde_json::Value::String("[{\"path\": \"app.one\"".to_string());
+        let broken = crate::serde_json::Value::String("[{\"path\": \"app.one\"".into());
         store.set_config_tree(METRICS, &broken);
         let before = store.get_config(METRICS);
         assert!(before.is_some());
         let error = runtime.exec_err("CREATE METRIC app.two TYPE gauge ROLE sli");
-        assert!(error.to_string().contains("can't be read"), "{error}");
+        assert!(error.to_string().contains("can't be read"));
         assert_eq!(store.get_config(METRICS), before);
     }
 }

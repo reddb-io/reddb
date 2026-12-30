@@ -1,5 +1,4 @@
 """One private controller per disposable pod. Only its own RedDB child can be killed."""
-
 import hashlib
 import json
 import os
@@ -14,7 +13,6 @@ import threading
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-
 config = json.loads(Path("config").read_bytes())
 if config["cpus"]:
     os.sched_setaffinity(0, config["cpus"])
@@ -32,7 +30,6 @@ epoch = 0
 streams = {}
 blocked = set()
 relay_lock = threading.Lock()
-
 class ForwardGrpc(socketserver.BaseRequestHandler):
     def handle(self):
         peer = self.client_address[0]
@@ -54,7 +51,6 @@ class ForwardGrpc(socketserver.BaseRequestHandler):
         finally:
             with relay_lock:
                 del streams[self.request]
-
 def grpc_reachable(ip):
     try:
         with socket.create_connection((ip, 55055), timeout=1) as sock, sock.makefile("rb") as reader:
@@ -66,7 +62,6 @@ def grpc_reachable(ip):
             return size <= 16384 and size % 6 == 0 and len(reader.read(size)) == size
     except OSError:
         return False
-
 def launch(cluster):
     global server, epoch
     role = "cluster-member" if cluster else "standalone"
@@ -104,7 +99,6 @@ def launch(cluster):
     with open(f"{case}/{epoch}-{role}.log", "ab") as log:
         server = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     return dict(epoch=epoch, pid=server.pid)
-
 def command(action, params):
     global case, epoch
     candidate = params["case"]
@@ -163,11 +157,9 @@ def command(action, params):
                                  periods=int(periods), throttled=int(throttled))
         return result
     raise ValueError("unknown operation")
-
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
-
     def do_POST(self):
         if self.client_address[0] != config["client"] or not secrets.compare_digest(
             self.headers.get("X-Lab", ""), config["secret"]
@@ -185,5 +177,4 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
-
 HTTPServer((config["nodes"][node - 1], 8080), Handler).serve_forever()

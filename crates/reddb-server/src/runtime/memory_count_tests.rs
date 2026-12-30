@@ -10,7 +10,7 @@ const ANSWER: usize = 60 * 1024;
 
 fn runtime(budget: u64) -> RedDBRuntime {
     let options = RedDBOptions::in_memory().with_memory_budget(budget);
-    let mut runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let mut runtime = RedDBRuntime::with_options(options).expect("");
     runtime.stop_background_tasks_for_test();
     runtime.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
     runtime.exec("INSERT INTO t (id, n) VALUES (1, 1)");
@@ -35,13 +35,13 @@ fn reads_and_writes_do_not_count_the_pools_each_time() {
     let runtime = runtime(GIB);
     let (before, began) = (counts(&runtime), Instant::now());
     for _ in 0..5_000 {
-        drop(runtime.try_reserve_query_buffer(ANSWER).expect("a buffer"));
+        drop(runtime.try_reserve_query_buffer(ANSWER).expect(""));
         drop(runtime.try_reserve_query_buffer_for_result(100));
-        drop(runtime.try_reserve_memory_growth(100).expect("a write"));
+        drop(runtime.try_reserve_memory_growth(100).expect(""));
     }
     let allowed = began.elapsed().as_millis() as usize / 10 + 2;
     let counted = counts(&runtime) - before;
-    assert!(counted <= allowed, "{counted} counts, allowed {allowed}");
+    assert!(counted <= allowed);
 }
 
 #[test]
@@ -64,13 +64,13 @@ fn reads_and_writes_do_not_wait_for_a_count() {
         let (done, wait) = mpsc::channel();
         let runtime = &runtime;
         scope.spawn(move || {
-            drop(runtime.try_reserve_query_buffer(ANSWER).expect("a buffer"));
-            drop(runtime.try_reserve_memory_growth(100).expect("a write"));
+            drop(runtime.try_reserve_query_buffer(ANSWER).expect(""));
+            drop(runtime.try_reserve_memory_growth(100).expect(""));
             done.send(()).unwrap();
         });
         let ended = wait.recv_timeout(Duration::from_secs(10));
         drop(counting);
-        ended.expect("neither may wait for the count");
+        ended.expect("");
     });
 }
 
@@ -87,25 +87,22 @@ fn callers_that_wait_together_share_a_count() {
         drop(counting);
     });
     let counted = counts(&runtime) - before;
-    assert!(
-        (1..16).contains(&counted),
-        "{counted} counts for 16 callers"
-    );
+    assert!((1..16).contains(&counted));
 }
 
 #[test]
 fn with_little_room_a_count_still_lasts_a_moment() {
     for (budget, used) in [(GIB, GIB / 100 * 85), (GIB / 4, GIB / 4 / 100 * 85)] {
         let runtime = runtime(budget);
-        let _held = runtime.try_reserve_memory_growth(used).expect("used");
+        let _held = runtime.try_reserve_memory_growth(used).expect("");
         let (before, began) = (counts(&runtime), Instant::now());
         for _ in 0..5_000 {
-            drop(runtime.try_reserve_query_buffer(ANSWER).expect("a buffer"));
-            drop(runtime.try_reserve_memory_growth(100).expect("a write"));
+            drop(runtime.try_reserve_query_buffer(ANSWER).expect(""));
+            drop(runtime.try_reserve_memory_growth(100).expect(""));
         }
         let allowed = began.elapsed().as_millis() as usize / 10 + 2;
         let counted = counts(&runtime) - before;
-        assert!(counted <= allowed, "{counted} counts, allowed {allowed}");
+        assert!(counted <= allowed);
     }
 }
 
@@ -173,7 +170,7 @@ fn the_last_count_with_all_bookings_hides_nothing() {
             runtime.refresh_memory_accounting();
         }
     }
-    assert!(hidden.is_empty(), "{} of 400: {hidden:?}", hidden.len());
+    assert!(hidden.is_empty());
 }
 
 #[test]
@@ -191,12 +188,8 @@ fn the_rows_in_memory_are_never_taken_for_fewer() {
         runtime.exec(&sql);
         let known = runtime.segment_bytes_below(GIB, 0);
         let list = doubled_list(51 + step * 50);
-        assert!(known + list >= rows(), "step {step}: {known} of {}", rows());
-        assert_eq!(
-            runtime.segment_bytes_below(rows(), 0),
-            rows(),
-            "step {step}"
-        );
+        assert!(known + list >= rows(), "{step} {known} {}", rows());
+        assert_eq!(runtime.segment_bytes_below(rows(), 0), rows());
     }
 }
 
@@ -213,7 +206,7 @@ fn a_list_that_doubles_does_not_hide_the_limit() {
         runtime.exec(&insert);
         let real = rows();
         hidden += u64::from(runtime.segment_bytes_below(GIB, 0) < real);
-        assert_eq!(runtime.segment_bytes_below(real, 0), real, "row {id}");
+        assert_eq!(runtime.segment_bytes_below(real, 0), real);
         drop(counting);
     }
     assert!(hidden > 0);
@@ -231,8 +224,8 @@ fn a_list_that_doubles_many_times_does_not_hide_the_limit() {
         let real = rows();
         let known = runtime.segment_bytes_below(GIB, 0);
         let list = doubled_list(first + 20);
-        assert!(known + list >= real, "row {first}: {known} of {real}");
-        assert_eq!(runtime.segment_bytes_below(real, 0), real, "row {first}");
+        assert!(known + list >= real);
+        assert_eq!(runtime.segment_bytes_below(real, 0), real);
     }
 }
 
@@ -241,13 +234,13 @@ fn at_the_limit_every_admission_counts() {
     for budget in [GIB, GIB / 4] {
         let used = budget / 100 * 96;
         let runtime = runtime(budget);
-        let _held = runtime.try_reserve_memory_growth(used).expect("used");
+        let _held = runtime.try_reserve_memory_growth(used).expect("");
         let before = counts(&runtime);
         for _ in 0..10 {
             drop(runtime.try_reserve_query_buffer_for_result(ANSWER));
             drop(runtime.try_reserve_memory_growth(100));
         }
-        assert_eq!(counts(&runtime) - before, 20, "budget {budget}");
+        assert_eq!(counts(&runtime) - before, 20);
     }
 }
 
@@ -255,7 +248,7 @@ fn at_the_limit_every_admission_counts() {
 fn many_small_answers_at_once_stay_within_the_limit() {
     for used in [GIB / 10 * 9, GIB / 10 * 7] {
         let runtime = runtime(GIB);
-        let held = runtime.try_reserve_memory_growth(used).expect("used");
+        let held = runtime.try_reserve_memory_growth(used).expect("");
         let room = free(&runtime) - used;
         let each = room / 48 / ANSWER as u64 * 2;
         let (booked, refused) = (AtomicU64::new(0), AtomicU64::new(0));
@@ -280,8 +273,8 @@ fn many_small_answers_at_once_stay_within_the_limit() {
             }
         });
         let booked = booked.load(SeqCst);
-        assert!(booked <= room, "{booked} bytes booked, room {room}");
-        assert!(booked > room / 10 * 9, "{booked} bytes booked, room {room}");
+        assert!(booked <= room);
+        assert!(booked > room / 10 * 9);
         assert!(refused.load(SeqCst) > 0);
         drop(held);
         runtime.refresh_memory_accounting();
@@ -297,11 +290,11 @@ fn a_count_beside_writers_loses_no_booking() {
         for _ in 0..8 {
             scope.spawn(|| {
                 for _ in 0..2_000 {
-                    let held = runtime.try_reserve_memory_growth(4096).expect("a write");
+                    let held = runtime.try_reserve_memory_growth(4096).expect("");
                     let reservations = runtime.inner.memory_reservations.lock();
                     let open = reservations.reserved_bytes - reservations.completed_bytes;
                     drop(reservations);
-                    assert!(open >= 4096, "a count took an open booking");
+                    assert!(open >= 4096);
                     drop(held);
                 }
             });

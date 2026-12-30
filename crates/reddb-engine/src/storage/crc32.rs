@@ -37,7 +37,6 @@ mod tests {
         }
         table
     };
-
     fn crc32_scalar_reference(data: &[u8]) -> u32 {
         let mut crc = 0xFFFFFFFF_u32;
         for &byte in data {
@@ -46,26 +45,22 @@ mod tests {
         }
         crc ^ 0xFFFFFFFF
     }
-
     fn corpus_byte(seed: u64) -> u8 {
         let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         (z ^ (z >> 31)) as u8
     }
-
     #[test]
     fn test_crc32_empty() {
         assert_eq!(crc32(b""), 0x00000000);
     }
-
     #[test]
     fn test_crc32_known_values() {
         assert_eq!(crc32(b"123456789"), 0xCBF43926);
         assert_eq!(crc32(b"hello"), 0x3610A686);
         assert_eq!(crc32(b"Hello, World!"), 0xEC4AC3D0);
     }
-
     #[test]
     fn test_crc32_single_byte() {
         let crc_a = crc32(b"a");
@@ -74,20 +69,17 @@ mod tests {
         assert_ne!(crc_z, 0);
         assert_ne!(crc_a, crc_z);
     }
-
     #[test]
     fn test_crc32_zeros() {
         assert_eq!(crc32(&[0u8; 1]), 0xD202EF8D);
         assert_eq!(crc32(&[0u8; 4]), 0x2144DF1C);
         assert_eq!(crc32(&[0u8; 32]), 0x190A55AD);
     }
-
     #[test]
     fn test_crc32_all_ones() {
         assert_eq!(crc32(&[0xFFu8; 1]), 0xFF000000);
         assert_eq!(crc32(&[0xFFu8; 4]), 0xFFFFFFFF);
     }
-
     #[test]
     fn test_crc32_incremental() {
         let data = b"hello world";
@@ -96,7 +88,6 @@ mod tests {
         let part2 = crc32_update(part1, b"world");
         assert_eq!(full, part2);
     }
-
     #[test]
     fn test_crc32_verify() {
         let data = b"test data";
@@ -104,19 +95,13 @@ mod tests {
         assert!(crc32_verify(data, checksum));
         assert!(!crc32_verify(data, checksum + 1));
     }
-
     #[test]
     fn simd_matches_software_across_corpus() {
         for len in 0..=600usize {
             let data: Vec<u8> = (0..len as u64).map(corpus_byte).collect();
-            assert_eq!(
-                crc32(&data),
-                crc32_scalar_reference(&data),
-                "SIMD/software CRC32 diverged at len={len}"
-            );
+            assert_eq!(crc32(&data), crc32_scalar_reference(&data));
         }
     }
-
     #[test]
     fn simd_matches_software_on_known_vectors() {
         for v in [
@@ -130,7 +115,6 @@ mod tests {
             assert_eq!(crc32(v), crc32_scalar_reference(v));
         }
     }
-
     #[test]
     fn crc32_update_chunking_is_split_invariant() {
         let data: Vec<u8> = (0..512u64).map(corpus_byte).collect();
@@ -138,10 +122,9 @@ mod tests {
         for split in 0..=data.len() {
             let (head, tail) = data.split_at(split);
             let crc = crc32_update(crc32(head), tail);
-            assert_eq!(crc, expected, "chunk split at {split} diverged");
+            assert_eq!(crc, expected);
         }
     }
-
     #[test]
     fn test_crc32_table_generation() {
         assert_eq!(CRC32_TABLE[0], 0x00000000);

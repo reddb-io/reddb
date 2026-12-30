@@ -34,12 +34,45 @@ struct LinkedEdge {
     metadata: HashMap<String, MetadataValue>,
 }
 
+fn save_graph_with_mvcc(
+    runtime: &Option<crate::runtime::WeakRuntime>,
+    store: &Arc<UnifiedStore>,
+    collection: &str,
+    xmin: Option<u64>,
+    branch: Option<u64>,
+    save_inner: impl FnOnce(Option<u64>, Option<u64>) -> Result<EntityId, DevXError>,
+) -> Result<EntityId, DevXError> {
+    let runtime = runtime.as_ref().and_then(|runtime| runtime.upgrade());
+    let _publication = runtime
+        .as_ref()
+        .map(|_| store.vault_publication_lock.lock());
+    if let Some(runtime) = runtime.as_ref() {
+        if runtime
+            .vcs_is_versioned(collection)
+            .map_err(|error| DevXError::Storage(error.to_string()))?
+            || runtime.needs_constraint_publication(collection)
+        {
+            let branch = runtime
+                .vcs_writer_epoch(collection)
+                .map_err(|error| DevXError::Storage(error.to_string()))?;
+            return runtime
+                .with_versioned_graph_insert(|| {
+                    let xmin = runtime
+                        .write_xid(collection)
+                        .or_else(|| runtime.graph_insert_xid());
+                    save_inner(xmin, branch).map_err(crate::RedDBError::from)
+                })
+                .map_err(|error| DevXError::Storage(error.to_string()));
+        }
+    }
+    save_inner(xmin, branch)
+}
+
 impl NodeBuilder {
     pub(crate) fn with_runtime(mut self, runtime: Option<crate::runtime::WeakRuntime>) -> Self {
         self.runtime = runtime;
         self
     }
-
     pub(crate) fn new(
         store: Arc<UnifiedStore>,
         preprocessors: SharedPreprocessors,
@@ -62,22 +95,18 @@ impl NodeBuilder {
             id: None,
         }
     }
-
     pub(crate) fn id(mut self, id: EntityId) -> Self {
         self.id = Some(id);
         self
     }
-
     pub fn node_type(mut self, node_type: impl Into<String>) -> Self {
         self.node_type = node_type.into();
         self
     }
-
     pub fn property(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.properties.insert(key.into(), value.into());
         self
     }
-
     pub fn properties(
         mut self,
         props: impl IntoIterator<Item = (impl Into<String>, impl Into<Value>)>,
@@ -87,12 +116,10 @@ impl NodeBuilder {
         }
         self
     }
-
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
-
     pub fn link_to_table(mut self, key: impl Into<String>, table_ref: TableRef) -> Self {
         self.metadata.insert(key.into(), table_ref.to_metadata());
         self.cross_links.push((
@@ -102,18 +129,15 @@ impl NodeBuilder {
         ));
         self
     }
-
     pub fn link_to_node(mut self, key: impl Into<String>, node_ref: NodeRef) -> Self {
         self.metadata.insert(key.into(), node_ref.to_metadata());
         self
     }
-
     pub fn embedding(mut self, name: impl Into<String>, vector: Vec<f32>) -> Self {
         self.embeddings
             .push((name.into(), vector, "default".to_string()));
         self
     }
-
     pub fn embedding_with_model(
         mut self,
         name: impl Into<String>,
@@ -123,11 +147,9 @@ impl NodeBuilder {
         self.embeddings.push((name.into(), vector, model.into()));
         self
     }
-
     pub fn link_to(self, target: EntityId, edge_label: impl Into<String>) -> Self {
         self.link_to_weighted(target, edge_label, 1.0)
     }
-
     pub fn link_to_weighted(
         self,
         target: EntityId,
@@ -136,7 +158,6 @@ impl NodeBuilder {
     ) -> Self {
         self.link_to_with(target, edge_label, weight, Vec::new(), Vec::new())
     }
-
     pub(crate) fn link_to_with(
         mut self,
         target: EntityId,
@@ -154,58 +175,33 @@ impl NodeBuilder {
         });
         self
     }
-
     pub fn save(self) -> Result<EntityId, DevXError> {
         self.save_with_xmin(None)
     }
-
     pub(crate) fn save_with_xmin(self, xmin: Option<u64>) -> Result<EntityId, DevXError> {
         self.save_with_mvcc(xmin, None)
     }
-
     pub(crate) fn save_with_mvcc(
         self,
         xmin: Option<u64>,
         branch: Option<u64>,
     ) -> Result<EntityId, DevXError> {
-        let runtime = self.runtime.as_ref().and_then(|runtime| runtime.upgrade());
-        let store = self.store.clone();
-        let _publication = runtime
-            .as_ref()
-            .map(|_| store.vault_publication_lock.lock());
-        if let Some(runtime) = runtime.as_ref() {
-            if runtime
-                .vcs_is_versioned(&self.collection)
-                .map_err(|error| DevXError::Storage(error.to_string()))?
-                || runtime.needs_constraint_publication(&self.collection)
-            {
-                let branch = runtime
-                    .vcs_writer_epoch(&self.collection)
-                    .map_err(|error| DevXError::Storage(error.to_string()))?;
-                return runtime
-                    .with_versioned_graph_insert(|| {
-                        let xmin = runtime
-                            .write_xid(&self.collection)
-                            .or_else(|| runtime.graph_insert_xid());
-                        self.save_inner(xmin, branch)
-                            .map_err(crate::RedDBError::from)
-                    })
-                    .map_err(|error| DevXError::Storage(error.to_string()));
-            }
-        }
-        self.save_inner(xmin, branch)
+        let (runtime, store, collection) = (
+            self.runtime.clone(),
+            self.store.clone(),
+            self.collection.clone(),
+        );
+        save_graph_with_mvcc(&runtime, &store, &collection, xmin, branch, |x, b| {
+            self.save_inner(x, b)
+        })
     }
-
     fn save_inner(self, xmin: Option<u64>, branch: Option<u64>) -> Result<EntityId, DevXError> {
         let kind = EntityKind::GraphNode(Box::new(GraphNodeKind {
             label: self.label,
             node_type: self.node_type,
         }));
-
         let data = EntityData::Node(Box::new(NodeData::with_properties(self.properties)));
-
         let id = self.id.unwrap_or_else(|| self.store.next_entity_id());
-
         let mut entity = UnifiedEntity::new(id, kind, data);
         if let Some(xmin) = xmin {
             entity.set_xmin(xmin);
@@ -220,7 +216,6 @@ impl NodeBuilder {
             entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
         }
         run_preprocessors(&self.preprocessors, &mut entity)?;
-
         let mut edges = Vec::with_capacity(self.links.len());
         for link in self.links {
             let target = link.target;
@@ -230,7 +225,6 @@ impl NodeBuilder {
                 to_node: target.0.to_string(),
                 weight: (link.weight * 1000.0) as u32,
             }));
-
             let edge_data = EntityData::Edge(Box::new(EdgeData::with_properties(
                 link.weight,
                 link.properties,
@@ -249,7 +243,6 @@ impl NodeBuilder {
                 self.collection.clone(),
                 RefType::RelatedTo,
             ));
-
             run_preprocessors(&self.preprocessors, &mut edge_entity)?;
             entity.add_cross_ref(CrossRef::new(
                 id,
@@ -285,7 +278,6 @@ impl NodeBuilder {
                 .set_metadata(&self.collection, id, Metadata::with_fields(self.metadata))
                 .map_err(|error| DevXError::Storage(error.to_string()))?;
         }
-
         Ok(id)
     }
 }
@@ -308,7 +300,6 @@ impl EdgeBuilder {
         self.runtime = runtime;
         self
     }
-
     pub(crate) fn new(
         store: Arc<UnifiedStore>,
         preprocessors: SharedPreprocessors,
@@ -328,78 +319,50 @@ impl EdgeBuilder {
             metadata: HashMap::new(),
         }
     }
-
     pub fn from(mut self, node_id: EntityId) -> Self {
         self.from_node = Some(node_id);
         self
     }
-
     pub fn to(mut self, node_id: EntityId) -> Self {
         self.to_node = Some(node_id);
         self
     }
-
     pub fn weight(mut self, weight: f32) -> Self {
         self.weight = weight;
         self
     }
-
     pub fn property(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.properties.insert(key.into(), value.into());
         self
     }
-
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
-
     pub fn link_to_table(mut self, key: impl Into<String>, table_ref: TableRef) -> Self {
         self.metadata.insert(key.into(), table_ref.to_metadata());
         self
     }
-
     pub fn save(self) -> Result<EntityId, DevXError> {
         self.save_with_xmin(None)
     }
-
     pub(crate) fn save_with_xmin(self, xmin: Option<u64>) -> Result<EntityId, DevXError> {
         self.save_with_mvcc(xmin, None)
     }
-
     pub(crate) fn save_with_mvcc(
         self,
         xmin: Option<u64>,
         branch: Option<u64>,
     ) -> Result<EntityId, DevXError> {
-        let runtime = self.runtime.as_ref().and_then(|runtime| runtime.upgrade());
-        let store = self.store.clone();
-        let _publication = runtime
-            .as_ref()
-            .map(|_| store.vault_publication_lock.lock());
-        if let Some(runtime) = runtime.as_ref() {
-            if runtime
-                .vcs_is_versioned(&self.collection)
-                .map_err(|error| DevXError::Storage(error.to_string()))?
-                || runtime.needs_constraint_publication(&self.collection)
-            {
-                let branch = runtime
-                    .vcs_writer_epoch(&self.collection)
-                    .map_err(|error| DevXError::Storage(error.to_string()))?;
-                return runtime
-                    .with_versioned_graph_insert(|| {
-                        let xmin = runtime
-                            .write_xid(&self.collection)
-                            .or_else(|| runtime.graph_insert_xid());
-                        self.save_inner(xmin, branch)
-                            .map_err(crate::RedDBError::from)
-                    })
-                    .map_err(|error| DevXError::Storage(error.to_string()));
-            }
-        }
-        self.save_inner(xmin, branch)
+        let (runtime, store, collection) = (
+            self.runtime.clone(),
+            self.store.clone(),
+            self.collection.clone(),
+        );
+        save_graph_with_mvcc(&runtime, &store, &collection, xmin, branch, |x, b| {
+            self.save_inner(x, b)
+        })
     }
-
     fn save_inner(self, xmin: Option<u64>, branch: Option<u64>) -> Result<EntityId, DevXError> {
         let from = self
             .from_node
@@ -407,19 +370,15 @@ impl EdgeBuilder {
         let to = self
             .to_node
             .ok_or_else(|| DevXError::Validation("Edge requires 'to' node".into()))?;
-
         let kind = EntityKind::GraphEdge(Box::new(GraphEdgeKind {
             label: self.label,
             from_node: from.0.to_string(),
             to_node: to.0.to_string(),
             weight: (self.weight * 1000.0) as u32,
         }));
-
         let mut edge_data = EdgeData::new(self.weight);
         edge_data.properties = self.properties;
-
         let id = self.store.next_entity_id();
-
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Edge(Box::new(edge_data)));
         if let Some(xmin) = xmin {
             entity.set_xmin(xmin);
@@ -440,7 +399,6 @@ impl EdgeBuilder {
             RefType::RelatedTo,
         ));
         run_preprocessors(&self.preprocessors, &mut entity)?;
-
         if let Some(runtime) = self.runtime.as_ref().and_then(|runtime| runtime.upgrade()) {
             runtime
                 .validate_entity_changes(&self.collection, &[&entity], &[])
@@ -507,27 +465,22 @@ impl VectorBuilder {
             links: Vec::new(),
         }
     }
-
     pub fn dense(mut self, vector: Vec<f32>) -> Self {
         self.dense = Some(vector);
         self
     }
-
     pub fn sparse(mut self, indices_values: Vec<(u32, f32)>) -> Self {
         self.sparse = Some(indices_values);
         self
     }
-
     pub fn content(mut self, content: impl Into<String>) -> Self {
         self.content = Some(content.into());
         self
     }
-
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
-
     pub fn link_to_table(mut self, table_ref: TableRef) -> Self {
         self.metadata
             .insert("_source_table".to_string(), table_ref.to_metadata());
@@ -538,21 +491,17 @@ impl VectorBuilder {
         ));
         self
     }
-
     pub fn link_to_node(mut self, node_ref: NodeRef) -> Self {
         self.links
             .push((node_ref.node_id, node_ref.collection, RefType::VectorToNode));
         self
     }
-
     pub fn save(self) -> Result<EntityId, DevXError> {
         self.save_with_xmin(None)
     }
-
     pub(crate) fn save_with_xmin(self, xmin: Option<u64>) -> Result<EntityId, DevXError> {
         self.save_with_mvcc(xmin, None)
     }
-
     pub(crate) fn save_with_mvcc(
         self,
         xmin: Option<u64>,
@@ -562,14 +511,11 @@ impl VectorBuilder {
             .dense
             .ok_or_else(|| DevXError::Validation("Vector requires dense data".into()))?;
         let dense_len = dense.len();
-
         let kind = EntityKind::Vector {
             collection: self.collection.clone(),
         };
-
         let mut vec_data = VectorData::new(dense);
         vec_data.content = self.content;
-
         if let Some(sparse_data) = self.sparse {
             let (indices, values): (Vec<u32>, Vec<f32>) = sparse_data.into_iter().unzip();
             let dimension = dense_len.max(
@@ -582,7 +528,6 @@ impl VectorBuilder {
             );
             vec_data.sparse = Some(super::super::SparseVector::new(indices, values, dimension));
         }
-
         let id = self.store.next_entity_id();
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Vector(Box::new(vec_data)));
         for (target, target_collection, ref_type) in self.links {
@@ -595,13 +540,11 @@ impl VectorBuilder {
         if let Some(epoch) = branch {
             entity.set_branch_origin(epoch);
         }
-
         let metadata = (!self.metadata.is_empty()).then(|| Metadata::with_fields(self.metadata));
         let id = self
             .store
             .insert_auto_with_metadata(&self.collection, entity, metadata)
             .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
         Ok(id)
     }
 }
@@ -625,12 +568,10 @@ impl RowBuilder {
     ) -> Self {
         let mut named = HashMap::new();
         let mut col_values = Vec::new();
-
         for (name, value) in columns {
             named.insert(name.to_string(), value.clone());
             col_values.push(value);
         }
-
         Self {
             store,
             preprocessors,
@@ -641,18 +582,15 @@ impl RowBuilder {
             links: Vec::new(),
         }
     }
-
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
-
     pub fn link_to_node(mut self, node_ref: NodeRef) -> Self {
         self.links
             .push((node_ref.node_id, node_ref.collection, RefType::RowToNode));
         self
     }
-
     pub fn link_to_vector(mut self, vector_ref: VectorRef) -> Self {
         self.links.push((
             vector_ref.vector_id,
@@ -661,11 +599,9 @@ impl RowBuilder {
         ));
         self
     }
-
     pub fn save(self) -> Result<EntityId, DevXError> {
         self.save_with_mvcc(None, None)
     }
-
     pub(crate) fn save_with_mvcc(
         self,
         xmin: Option<u64>,
@@ -677,15 +613,12 @@ impl RowBuilder {
             .get_collection(&self.table)
             .map(|m| m.next_row_id())
             .unwrap_or(id.0);
-
         let kind = EntityKind::TableRow {
             table: Arc::from(self.table.as_str()),
             row_id,
         };
-
         let mut row_data = RowData::new(self.columns);
         row_data.named = Some(Box::new(self.named));
-
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
         if let Some(xmin) = xmin {
             entity.set_xmin(xmin);
@@ -697,7 +630,6 @@ impl RowBuilder {
             entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
         }
         run_preprocessors(&self.preprocessors, &mut entity)?;
-
         let id = self
             .store
             .insert_auto(&self.table, entity)
@@ -707,7 +639,6 @@ impl RowBuilder {
                 .store
                 .set_metadata(&self.table, id, Metadata::with_fields(self.metadata));
         }
-
         Ok(id)
     }
 }
@@ -738,12 +669,10 @@ impl KvBuilder {
             metadata: HashMap::new(),
         }
     }
-
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
-
     pub fn save(self) -> Result<EntityId, DevXError> {
         let Self {
             store,
@@ -753,7 +682,6 @@ impl KvBuilder {
             value,
             metadata,
         } = self;
-
         let columns = vec![("key", Value::text(key)), ("value", value)];
         let mut builder = RowBuilder::new(store, preprocessors, &collection, columns);
         for (k, v) in metadata {
@@ -787,23 +715,19 @@ impl DocumentBuilder {
             links: Vec::new(),
         }
     }
-
     pub fn field(mut self, key: impl Into<String>, value: impl Into<JsonValue>) -> Self {
         self.body.insert(key.into(), value.into());
         self
     }
-
     pub fn metadata(mut self, key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         self.metadata.insert(key.into(), value.into());
         self
     }
-
     pub fn link_to_node(mut self, node_ref: NodeRef) -> Self {
         self.links
             .push((node_ref.node_id, node_ref.collection, RefType::RowToNode));
         self
     }
-
     pub fn link_to_vector(mut self, vector_ref: VectorRef) -> Self {
         self.links.push((
             vector_ref.vector_id,
@@ -812,10 +736,8 @@ impl DocumentBuilder {
         ));
         self
     }
-
     pub fn save(self) -> Result<EntityId, DevXError> {
         let id = self.store.next_entity_id();
-
         let kind = EntityKind::TableRow {
             table: Arc::from(self.collection.as_str()),
             row_id: id.0,
@@ -830,27 +752,22 @@ impl DocumentBuilder {
             .map_err(|e| DevXError::Storage(format!("failed to serialize document body: {e}")))?;
         let mut named = HashMap::new();
         named.insert("body".to_string(), Value::Json(body_bytes));
-
         for (key, value) in &self.body {
             let storage_value = json_value_to_storage_value(value);
             named.insert(key.clone(), storage_value);
         }
-
         let mut row_data = RowData::new(Vec::new());
         row_data.named = Some(Box::new(named));
-
         let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row_data));
         for (target, target_collection, ref_type) in self.links {
             entity.add_cross_ref(CrossRef::new(id, target, target_collection, ref_type));
         }
         run_preprocessors(&self.preprocessors, &mut entity)?;
-
         let metadata = (!self.metadata.is_empty()).then(|| Metadata::with_fields(self.metadata));
         let id = self
             .store
             .insert_auto_with_metadata(&self.collection, entity, metadata)
             .map_err(|e| DevXError::Storage(format!("{:?}", e)))?;
-
         Ok(id)
     }
 }

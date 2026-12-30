@@ -1,3 +1,6 @@
+use crate::replication::request_auth::ReplicaRequestAuth;
+use reddb_wire::replication::BaseBackupChunk;
+use reddb_wire::replication::ReplicationPayloadError;
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
@@ -59,18 +62,13 @@ impl From<std::io::Error> for ReplicaBaseBackupError {
     }
 }
 
-impl From<reddb_wire::replication::ReplicationPayloadError> for ReplicaBaseBackupError {
+impl From<ReplicationPayloadError> for ReplicaBaseBackupError {
     fn from(value: reddb_wire::replication::ReplicationPayloadError) -> Self {
         match value {
-            reddb_wire::replication::ReplicationPayloadError::MissingField(field) => {
-                Self::MissingField(field)
-            }
-            reddb_wire::replication::ReplicationPayloadError::InvalidField(field)
-            | reddb_wire::replication::ReplicationPayloadError::InvalidHex(field) => {
-                Self::InvalidField(field)
-            }
-            reddb_wire::replication::ReplicationPayloadError::NotJson
-            | reddb_wire::replication::ReplicationPayloadError::NotObject => {
+            ReplicationPayloadError::MissingField(field) => Self::MissingField(field),
+            ReplicationPayloadError::InvalidField(field)
+            | ReplicationPayloadError::InvalidHex(field) => Self::InvalidField(field),
+            ReplicationPayloadError::NotJson | ReplicationPayloadError::NotObject => {
                 Self::Decode(value.to_string())
             }
         }
@@ -78,23 +76,20 @@ impl From<reddb_wire::replication::ReplicationPayloadError> for ReplicaBaseBacku
 }
 
 pub fn stage_basebackup_snapshot_chunk(
-    payload: &reddb_wire::replication::BaseBackupChunk,
+    payload: &BaseBackupChunk,
     parts_root: impl AsRef<Path>,
 ) -> Result<Option<StagedBaseBackupChunk>, ReplicaBaseBackupError> {
     if !payload.basebackup_available {
         return Ok(None);
     }
-
     let manifest_bytes = payload
         .required_basebackup_manifest()?
         .expect("basebackup_available checked above");
     let manifest = reddb_file::PrimaryReplicaBaseBackupManifest::decode(manifest_bytes)?;
     manifest.validate()?;
-
     let snapshot_offset = payload.snapshot_offset;
     let next_snapshot_offset = payload.next_snapshot_offset;
     let snapshot_complete = payload.snapshot_complete;
-
     let chunk_ordinal = match payload.basebackup_chunk_part()? {
         Some(part) => {
             let ordinal = part.ordinal;
@@ -108,7 +103,6 @@ pub fn stage_basebackup_snapshot_chunk(
         }
         None => None,
     };
-
     Ok(Some(StagedBaseBackupChunk {
         manifest,
         chunk_ordinal,
@@ -137,12 +131,12 @@ const FIRST_COPY_WAIT: std::time::Duration = std::time::Duration::from_secs(600)
 pub(crate) async fn fetch_first_copy(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     replica_id: &str,
-    request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    request_auth: &ReplicaRequestAuth,
     image: &mut std::fs::File,
-) -> Result<Option<reddb_wire::replication::BaseBackupChunk>, Box<dyn std::error::Error>> {
+) -> Result<Option<BaseBackupChunk>, Box<dyn std::error::Error>> {
     use std::io::Write;
     let piece_bytes = FIRST_COPY_PIECE_BYTES.min(crate::transport::grpc_max_message_bytes() / 4);
-    let mut first: Option<reddb_wire::replication::BaseBackupChunk> = None;
+    let mut first: Option<BaseBackupChunk> = None;
     let (mut offset, mut checksum) = (0u64, 0u32);
     let started = std::time::Instant::now();
     loop {
@@ -175,8 +169,7 @@ pub(crate) async fn fetch_first_copy(
             }
             answer => answer?.into_inner(),
         };
-        let mut piece =
-            reddb_wire::replication::BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
+        let mut piece = BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
         let bytes = piece.snapshot_chunk.take();
         let (Some(bytes), Some(expected)) = (bytes, piece.snapshot_checksum) else {
             if first.is_some() {
@@ -218,17 +211,16 @@ pub(crate) async fn fetch_first_copy(
 async fn fetch_first_copy_at_once(
     client: &mut crate::grpc::proto::red_db_client::RedDbClient<tonic::transport::Channel>,
     replica_id: &str,
-    request_auth: &crate::replication::request_auth::ReplicaRequestAuth,
+    request_auth: &ReplicaRequestAuth,
     image: &mut std::fs::File,
-) -> Result<Option<reddb_wire::replication::BaseBackupChunk>, Box<dyn std::error::Error>> {
+) -> Result<Option<BaseBackupChunk>, Box<dyn std::error::Error>> {
     let mut request = request_auth.request(crate::grpc::proto::Empty {});
     request.metadata_mut().insert(
         "x-reddb-replica-id",
         replica_id.parse().map_err(|_| "invalid replica identity")?,
     );
     let answer = client.replication_snapshot(request).await?.into_inner();
-    let mut copy =
-        reddb_wire::replication::BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
+    let mut copy = BaseBackupChunk::decode_json(answer.payload.as_bytes())?;
     let Some(bytes) = copy.snapshot_hex.take() else {
         return Ok(None);
     };
@@ -264,7 +256,6 @@ impl ReplicaBootstrapper {
             node_id: node_id.into(),
         }
     }
-
     pub fn scan_for_resume(&self, log: &AdminIntentLog) -> Option<ResumePoint> {
         log.scan_and_report();
         let mut mine: Vec<_> = log
@@ -276,23 +267,19 @@ impl ReplicaBootstrapper {
                         == Some(self.node_id.as_str())
             })
             .collect();
-
         if mine.len() != 1 {
             return None;
         }
-
         let item = mine.remove(0);
         item.last_progress
             .as_ref()
             .and_then(resume_point_from_progress)
     }
-
     pub fn resume<'a>(
         &self,
         log: &'a AdminIntentLog,
     ) -> Option<(ResumePoint, BootstrapHandle<'a>)> {
         log.scan_and_report();
-
         let mut mine: Vec<_> = log
             .list_unfinished()
             .into_iter()
@@ -302,11 +289,9 @@ impl ReplicaBootstrapper {
                         == Some(self.node_id.as_str())
             })
             .collect();
-
         if mine.len() != 1 {
             return None;
         }
-
         let item = mine.remove(0);
         let progress = item.last_progress.as_ref()?;
         let resume = resume_point_from_progress(progress)?;
@@ -315,7 +300,6 @@ impl ReplicaBootstrapper {
             _ => 0,
         };
         let handle = log.resume_unfinished(&item);
-
         Some((
             resume.clone(),
             BootstrapHandle {
@@ -345,7 +329,6 @@ fn resume_point_from_progress(
         .and_then(|v| v.as_f64())
         .map(|f| f as u64)
         .unwrap_or(0);
-
     Some(ResumePoint {
         last_applied_lsn: lsn,
         snapshot_token,
@@ -383,7 +366,6 @@ impl<'a> BootstrapHandle<'a> {
     pub fn last_applied_lsn(&self) -> u64 {
         self.last_applied_lsn
     }
-
     pub fn checkpoint(
         &mut self,
         last_applied_lsn: u64,
@@ -400,7 +382,6 @@ impl<'a> BootstrapHandle<'a> {
         self.last_applied_lsn = last_applied_lsn;
         Ok(())
     }
-
     pub fn checkpoint_snapshot_transfer(
         &mut self,
         snapshot_token: impl Into<String>,
@@ -421,7 +402,6 @@ impl<'a> BootstrapHandle<'a> {
         self.last_applied_lsn = last_applied_lsn;
         Ok(())
     }
-
     pub fn complete(self, total_records: u64, duration_ms: u64) -> Result<(), IntentLogError> {
         let summary = IntentSummary::new()
             .insert("total_records", JsonValue::Number(total_records as f64))
@@ -435,7 +415,6 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
-
     fn tmp_path(label: &str) -> PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!(
@@ -445,11 +424,9 @@ mod tests {
         ));
         p
     }
-
     fn open_log(path: &PathBuf) -> AdminIntentLog {
-        AdminIntentLog::open(path).expect("open intent log")
+        AdminIntentLog::open(path).expect("")
     }
-
     #[test]
     fn rebootstrap_ready_marker_write_is_atomic_and_readable() {
         let mut data_path = std::env::temp_dir();
@@ -462,7 +439,6 @@ mod tests {
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&data_path);
         let _ = fs::remove_file(&marker_path);
         let _ = fs::remove_file(&tmp_path);
-
         reddb_file::write_rebootstrap_ready_marker(
             &data_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -471,12 +447,11 @@ mod tests {
                 timeline: reddb_file::TimelineId::initial(),
             },
         )
-        .expect("write marker");
-        let ready = reddb_file::read_rebootstrap_ready_marker(&data_path).expect("read marker");
+        .expect("");
+        let ready = reddb_file::read_rebootstrap_ready_marker(&data_path).expect("");
         assert_eq!(ready.checkpoint_lsn, 7);
         assert_eq!(ready.pending_path, pending_path);
-
-        fs::write(&tmp_path, b"stale tmp").expect("write stale tmp");
+        fs::write(&tmp_path, b"stale tmp").expect("");
         reddb_file::write_rebootstrap_ready_marker(
             &data_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -485,32 +460,25 @@ mod tests {
                 timeline: reddb_file::TimelineId(3),
             },
         )
-        .expect("replace marker");
-        let ready =
-            reddb_file::read_rebootstrap_ready_marker(&data_path).expect("read replaced marker");
+        .expect("");
+        let ready = reddb_file::read_rebootstrap_ready_marker(&data_path).expect("");
         assert_eq!(ready.checkpoint_lsn, 8);
         assert_eq!(ready.timeline, reddb_file::TimelineId(3));
-
         let _ = fs::remove_file(&marker_path);
         let _ = fs::remove_file(&tmp_path);
     }
-
     #[test]
     fn bootstrap_from_scratch_when_no_unfinished_intent() {
         let path = tmp_path("fresh");
         let log = open_log(&path);
         let bootstrapper = ReplicaBootstrapper::new("replica-1");
-
         assert!(bootstrapper.scan_for_resume(&log).is_none());
-
         let handle = bootstrapper.begin(&log, 0, 1000).unwrap();
         handle.complete(500, 100).unwrap();
         let log2 = open_log(&path);
         assert!(bootstrapper.scan_for_resume(&log2).is_none());
-
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn resume_from_checkpoint_after_crash() {
         let path = tmp_path("resume");
@@ -523,46 +491,36 @@ mod tests {
         }
         {
             let log2 = open_log(&path);
-            let resume = bootstrapper.scan_for_resume(&log2).expect("should resume");
+            let resume = bootstrapper.scan_for_resume(&log2).expect("");
             assert_eq!(resume.last_applied_lsn, 500);
-
             let mut handle = bootstrapper.begin(&log2, 500, 1000).unwrap();
             handle.checkpoint(1000, 20).unwrap();
             handle.complete(1000, 250).unwrap();
         }
-
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn multi_replica_isolation() {
         let path = tmp_path("multi");
         let log = open_log(&path);
-
         let b1 = ReplicaBootstrapper::new("replica-1");
         let b2 = ReplicaBootstrapper::new("replica-2");
         let b3 = ReplicaBootstrapper::new("replica-3");
-
         let mut h1 = b1.begin(&log, 0, 1000).unwrap();
         h1.checkpoint(300, 5).unwrap();
         std::mem::forget(h1);
-
         let mut h2 = b2.begin(&log, 0, 2000).unwrap();
         h2.checkpoint(700, 12).unwrap();
         std::mem::forget(h2);
-
         let log2 = open_log(&path);
         let r1 = b1.scan_for_resume(&log2).map(|r| r.last_applied_lsn);
         let r2 = b2.scan_for_resume(&log2).map(|r| r.last_applied_lsn);
         let r3 = b3.scan_for_resume(&log2);
-
-        assert_eq!(r1, Some(300), "replica-1 resumes at 300");
-        assert_eq!(r2, Some(700), "replica-2 resumes at 700");
-        assert!(r3.is_none(), "replica-3 has no intent");
-
+        assert_eq!(r1, Some(300));
+        assert_eq!(r2, Some(700));
+        assert!(r3.is_none());
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn resume_from_snapshot_transfer_checkpoint_after_crash() {
         let path = tmp_path("snapshot-resume");
@@ -577,15 +535,13 @@ mod tests {
         }
         {
             let log2 = open_log(&path);
-            let resume = bootstrapper.scan_for_resume(&log2).expect("should resume");
+            let resume = bootstrapper.scan_for_resume(&log2).expect("");
             assert_eq!(resume.last_applied_lsn, 10);
             assert_eq!(resume.snapshot_token.as_deref(), Some("snapshot-token-10"));
             assert_eq!(resume.snapshot_offset, 4096);
         }
-
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn resume_snapshot_transfer_completes_original_intent() {
         let path = tmp_path("snapshot-resume-complete");
@@ -600,26 +556,19 @@ mod tests {
         }
         {
             let log = open_log(&path);
-            let (resume, mut handle) = bootstrapper.resume(&log).expect("resume handle");
+            let (resume, mut handle) = bootstrapper.resume(&log).expect("");
             assert_eq!(resume.last_applied_lsn, 10);
             assert_eq!(resume.snapshot_token.as_deref(), Some("snapshot-token-10"));
             assert_eq!(resume.snapshot_offset, 4096);
-
             handle
                 .checkpoint_snapshot_transfer("snapshot-token-10", 8192, 10, 2)
                 .unwrap();
             handle.complete(2, 25).unwrap();
         }
-
         let log = open_log(&path);
-        assert!(
-            log.list_unfinished().is_empty(),
-            "resumed handle must complete the original dangling intent"
-        );
-
+        assert!(log.list_unfinished().is_empty());
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn drop_without_complete_writes_aborted() {
         let path = tmp_path("abort");
@@ -629,30 +578,23 @@ mod tests {
             let mut handle = bootstrapper.begin(&log, 0, 1000).unwrap();
             handle.checkpoint(100, 2).unwrap();
         }
-
         let log2 = open_log(&path);
-        assert_eq!(log2.list_unfinished().len(), 0, "aborted is terminal");
-
+        assert_eq!(log2.list_unfinished().len(), 0);
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn bootstrap_success_completes_intent() {
         let path = tmp_path("success");
         let log = open_log(&path);
         let bootstrapper = ReplicaBootstrapper::new("replica-Y");
-
         let mut handle = bootstrapper.begin(&log, 0, 500).unwrap();
         handle.checkpoint(250, 5).unwrap();
         handle.checkpoint(500, 10).unwrap();
         handle.complete(1000, 300).unwrap();
-
         let log2 = open_log(&path);
-        assert_eq!(log2.list_unfinished().len(), 0, "completed is terminal");
-
+        assert_eq!(log2.list_unfinished().len(), 0);
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn no_resume_when_no_checkpoint_progress() {
         let path = tmp_path("no-progress");
@@ -660,11 +602,9 @@ mod tests {
         let bootstrapper = ReplicaBootstrapper::new("replica-Z");
         let handle = bootstrapper.begin(&log, 0, 1000).unwrap();
         std::mem::forget(handle);
-
         let log2 = open_log(&path);
         let resume = bootstrapper.scan_for_resume(&log2);
-        assert!(resume.is_none(), "no checkpoint → no resume point");
-
+        assert!(resume.is_none());
         let _ = std::fs::remove_file(&path);
     }
 }

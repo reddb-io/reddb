@@ -19,20 +19,19 @@ fn same_username_two_tenants_are_distinct_identities() {
     let store = store();
     store
         .create_user_in_tenant(Some("acme"), "alice", "pw-acme", Role::Admin)
-        .expect("create acme/alice");
+        .expect("");
     store
         .create_user_in_tenant(Some("globex"), "alice", "pw-globex", Role::Read)
-        .expect("create globex/alice");
+        .expect("");
     assert_eq!(store.list_users().len(), 2);
     let session_acme = store
         .authenticate_in_tenant(Some("acme"), "alice", "pw-acme")
-        .expect("acme login");
+        .expect("");
     assert_eq!(session_acme.tenant_id.as_deref(), Some("acme"));
     assert_eq!(session_acme.role, Role::Admin);
-
     let session_globex = store
         .authenticate_in_tenant(Some("globex"), "alice", "pw-globex")
-        .expect("globex login");
+        .expect("");
     assert_eq!(session_globex.tenant_id.as_deref(), Some("globex"));
     assert_eq!(session_globex.role, Role::Read);
     assert!(store
@@ -41,13 +40,9 @@ fn same_username_two_tenants_are_distinct_identities() {
     assert!(store
         .authenticate_in_tenant(Some("globex"), "alice", "pw-acme")
         .is_err());
-    let (id_acme, _) = store
-        .validate_token_full(&session_acme.token)
-        .expect("acme token");
+    let (id_acme, _) = store.validate_token_full(&session_acme.token).expect("");
     assert_eq!(id_acme, UserId::scoped("acme", "alice"));
-    let (id_globex, _) = store
-        .validate_token_full(&session_globex.token)
-        .expect("globex token");
+    let (id_globex, _) = store.validate_token_full(&session_globex.token).expect("");
     assert_eq!(id_globex, UserId::scoped("globex", "alice"));
 }
 
@@ -60,10 +55,9 @@ fn delete_in_one_tenant_leaves_other_intact() {
     store
         .create_user_in_tenant(Some("globex"), "alice", "pw", Role::Admin)
         .unwrap();
-
     store
         .delete_user_in_tenant(Some("acme"), "alice")
-        .expect("delete acme/alice");
+        .expect("");
     assert!(store
         .authenticate_in_tenant(Some("acme"), "alice", "pw")
         .is_err());
@@ -83,15 +77,11 @@ fn platform_admin_and_tenant_admin_are_distinct() {
     store
         .create_user_in_tenant(Some("acme"), "admin", "tenant-pw", Role::Admin)
         .unwrap();
-
-    let platform = store
-        .authenticate("admin", "platform-pw")
-        .expect("platform login");
+    let platform = store.authenticate("admin", "platform-pw").expect("");
     assert!(platform.tenant_id.is_none());
-
     let tenant = store
         .authenticate_in_tenant(Some("acme"), "admin", "tenant-pw")
-        .expect("tenant login");
+        .expect("");
     assert_eq!(tenant.tenant_id.as_deref(), Some("acme"));
     assert!(store.authenticate("admin", "tenant-pw").is_err());
     assert!(store
@@ -134,13 +124,10 @@ fn api_key_is_scoped_to_owner_tenant() {
     store
         .create_user_in_tenant(Some("globex"), "alice", "pw", Role::Read)
         .unwrap();
-
     let key_acme = store
         .create_api_key_in_tenant(Some("acme"), "alice", "deploy", Role::Write)
-        .expect("acme key");
-    let (id, role) = store
-        .validate_token_full(&key_acme.key)
-        .expect("validate acme key");
+        .expect("");
+    let (id, role) = store.validate_token_full(&key_acme.key).expect("");
     assert_eq!(id, UserId::scoped("acme", "alice"));
     assert_eq!(role, Role::Write);
     store.revoke_api_key(&key_acme.key).unwrap();
@@ -161,13 +148,12 @@ fn lookup_scram_verifier_global_only_finds_platform_user() {
         .unwrap();
     let v = store.lookup_scram_verifier_global("alice");
     assert!(v.is_some());
-
     let v_platform = store
         .lookup_scram_verifier(&UserId::platform("alice"))
-        .expect("platform alice has verifier");
+        .expect("");
     let v_acme = store
         .lookup_scram_verifier(&UserId::scoped("acme", "alice"))
-        .expect("acme alice has verifier");
+        .expect("");
     assert_ne!(v_platform.salt, v_acme.salt);
     assert_ne!(v_platform.stored_key, v_acme.stored_key);
 }

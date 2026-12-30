@@ -1,6 +1,5 @@
 use std::fs::File;
-use std::io;
-use std::ptr;
+use std::{io, ptr};
 
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
@@ -166,11 +165,7 @@ impl MmapFile {
     pub fn new(file: File, len: usize) -> io::Result<Self> {
         let fd = file.as_raw_fd();
         let ptr = unsafe { linux_mmap(ptr::null_mut::<u8>(), len, PROT_READ, MAP_SHARED, fd, 0) };
-
-        if ptr == MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-
+        crate::bail_if!(ptr == MAP_FAILED, io::Error::last_os_error());
         Ok(Self {
             ptr: ptr as *mut u8,
             len,
@@ -178,10 +173,8 @@ impl MmapFile {
             _file: file,
         })
     }
-
     pub fn new_mut(file: File, len: usize) -> io::Result<Self> {
         let fd = file.as_raw_fd();
-
         let ptr = unsafe {
             linux_mmap(
                 ptr::null_mut::<u8>(),
@@ -192,11 +185,7 @@ impl MmapFile {
                 0,
             )
         };
-
-        if ptr == MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-
+        crate::bail_if!(ptr == MAP_FAILED, io::Error::last_os_error());
         Ok(Self {
             ptr: ptr as *mut u8,
             len,
@@ -204,126 +193,81 @@ impl MmapFile {
             _file: file,
         })
     }
-
     pub fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
-
     pub fn as_mut_slice(&mut self) -> io::Result<&mut [u8]> {
-        if !self.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Mmap is read-only",
-            ));
-        }
+        crate::bail_if!(
+            !self.writable,
+            io::Error::new(io::ErrorKind::PermissionDenied, "Mmap is read-only",)
+        );
         Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) })
     }
-
     pub fn read_u32(&self, offset: usize) -> io::Result<u32> {
-        if offset + 4 > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Offset out of bounds",
-            ));
-        }
-
+        crate::bail_if!(
+            offset + 4 > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Offset out of bounds",)
+        );
         let bytes = unsafe { std::slice::from_raw_parts(self.ptr.add(offset), 4) };
-
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
-
     pub fn read_bytes(&self, offset: usize, len: usize) -> io::Result<&[u8]> {
-        if offset + len > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Offset out of bounds",
-            ));
-        }
-
+        crate::bail_if!(
+            offset + len > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Offset out of bounds",)
+        );
         Ok(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), len) })
     }
-
     pub fn write_bytes(&mut self, offset: usize, data: &[u8]) -> io::Result<()> {
-        if !self.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Mmap is read-only",
-            ));
-        }
-
-        if offset + data.len() > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Write out of bounds",
-            ));
-        }
-
+        crate::bail_if!(
+            !self.writable,
+            io::Error::new(io::ErrorKind::PermissionDenied, "Mmap is read-only",)
+        );
+        crate::bail_if!(
+            offset + data.len() > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Write out of bounds",)
+        );
         unsafe {
             ptr::copy_nonoverlapping(data.as_ptr(), self.ptr.add(offset), data.len());
         }
-
         Ok(())
     }
-
     pub fn read_struct<T: Copy>(&self, offset: usize) -> io::Result<&T> {
         let size = std::mem::size_of::<T>();
-        if offset + size > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Struct read out of bounds",
-            ));
-        }
-
+        crate::bail_if!(
+            offset + size > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Struct read out of bounds",)
+        );
         unsafe { Ok(&*(self.ptr.add(offset) as *const T)) }
     }
-
     pub fn read_struct_mut<T: Copy>(&mut self, offset: usize) -> io::Result<&mut T> {
-        if !self.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Mmap is read-only",
-            ));
-        }
-
+        crate::bail_if!(
+            !self.writable,
+            io::Error::new(io::ErrorKind::PermissionDenied, "Mmap is read-only",)
+        );
         let size = std::mem::size_of::<T>();
-        if offset + size > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "Struct read out of bounds",
-            ));
-        }
-
+        crate::bail_if!(
+            offset + size > self.len,
+            io::Error::new(io::ErrorKind::UnexpectedEof, "Struct read out of bounds",)
+        );
         unsafe { Ok(&mut *(self.ptr.add(offset) as *mut T)) }
     }
-
     pub fn flush(&self) -> io::Result<()> {
         if !self.writable {
             return Ok(());
         }
-
         let result = unsafe { linux_msync(self.ptr, self.len, MS_SYNC) };
-
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
+        crate::bail_if!(result < 0, io::Error::last_os_error());
         Ok(())
     }
-
     pub fn flush_async(&self) -> io::Result<()> {
         if !self.writable {
             return Ok(());
         }
-
         let result = unsafe { linux_msync(self.ptr, self.len, MS_ASYNC) };
-
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
+        crate::bail_if!(result < 0, io::Error::last_os_error());
         Ok(())
     }
-
     pub fn advise(&self, advice: MadviseAdvice) -> io::Result<()> {
         let advice_flag = match advice {
             MadviseAdvice::Normal => MADV_NORMAL,
@@ -332,20 +276,13 @@ impl MmapFile {
             MadviseAdvice::WillNeed => MADV_WILLNEED,
             MadviseAdvice::DontNeed => MADV_DONTNEED,
         };
-
         let result = unsafe { linux_madvise(self.ptr, self.len, advice_flag) };
-
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-
+        crate::bail_if!(result < 0, io::Error::last_os_error());
         Ok(())
     }
-
     pub fn len(&self) -> usize {
         self.len
     }
-
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -371,18 +308,15 @@ impl MmapFile {
             "mmap only supported on Linux (use regular file I/O)",
         ))
     }
-
     pub fn as_slice(&self) -> &[u8] {
         &[]
     }
-
     pub fn read_u32(&self, _offset: usize) -> io::Result<u32> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Not implemented",
         ))
     }
-
     pub fn read_bytes(&self, _offset: usize, _len: usize) -> io::Result<&[u8]> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -396,7 +330,6 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::io::Write;
-
     #[test]
     #[cfg(target_os = "linux")]
     fn test_mmap_basic() {
@@ -407,17 +340,13 @@ mod tests {
             .truncate(true)
             .open(path)
             .unwrap();
-
         file.write_all(b"Hello, mmap!").unwrap();
         drop(file);
         let file = OpenOptions::new().read(true).open(path).unwrap();
         let len = file.metadata().unwrap().len() as usize;
-
         let mmap = MmapFile::new(file, len).unwrap();
         let data = mmap.as_slice();
-
         assert_eq!(data, b"Hello, mmap!");
-
         std::fs::remove_file(path).unwrap();
     }
 }

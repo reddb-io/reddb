@@ -83,7 +83,6 @@ fn bootstrap_config_from_manifest_json(raw: &str) -> Result<Option<BootstrapConf
         .get("bootstrap")
         .and_then(|value| value.as_object())
         .unwrap_or(obj);
-
     let has_intent = intent.contains_key("preset")
         || intent.contains_key("bootstrap_preset")
         || intent.contains_key("admin")
@@ -93,11 +92,9 @@ fn bootstrap_config_from_manifest_json(raw: &str) -> Result<Option<BootstrapConf
     if !has_intent {
         return Ok(None);
     }
-
     let admin = parse_bootstrap_principal(intent, "admin", "bootstrap_admin")?;
     let cloud_head = parse_bootstrap_principal(intent, "cloud_head_admin", "cloud_head_admin")?;
     let customer = parse_bootstrap_principal(intent, "customer_admin", "customer_admin")?;
-
     Ok(Some(BootstrapConfig {
         preset: optional_string(intent, "preset")
             .or_else(|| optional_string(intent, "bootstrap_preset")),
@@ -220,7 +217,6 @@ impl BootstrapManifest {
         let obj = root
             .as_object()
             .ok_or_else(|| "bootstrap manifest must be a JSON object".to_string())?;
-
         let users = parse_users(array_field(obj, "users")?)?;
         let policies = parse_policies(array_field(obj, "policies")?, "policies")?;
         let managed_policies = parse_managed_policies(array_field(obj, "managed_policies")?)?;
@@ -240,14 +236,12 @@ impl BootstrapManifest {
             .map(str::to_string)
             .or_else(|| users.first().map(|u| u.username.clone()))
             .ok_or_else(|| "bootstrap manifest requires actor or at least one user".to_string())?;
-
         let mut user_ids = HashSet::new();
         for user in &users {
             if !user_ids.insert(user_id(&user.tenant, &user.username)) {
                 return Err(format!("duplicate manifest user `{}`", user.username));
             }
         }
-
         let mut policy_ids = HashSet::new();
         for policy in policies
             .iter()
@@ -257,7 +251,6 @@ impl BootstrapManifest {
                 return Err(format!("duplicate manifest policy `{}`", policy.id));
             }
         }
-
         for attachment in &attachments {
             if !policy_ids.contains(&attachment.policy) {
                 return Err(format!(
@@ -276,7 +269,6 @@ impl BootstrapManifest {
                 return Err("policy attachment requires user or group".to_string());
             }
         }
-
         validate_registry_authorization_plan(
             &users,
             &policies,
@@ -286,7 +278,6 @@ impl BootstrapManifest {
             &managed_config_namespaces,
             &actor,
         )?;
-
         Ok(Self {
             users,
             policies,
@@ -298,7 +289,6 @@ impl BootstrapManifest {
             actor,
         })
     }
-
     fn apply(
         &self,
         runtime: &RedDBRuntime,
@@ -306,7 +296,6 @@ impl BootstrapManifest {
         registry: &Arc<ConfigRegistry>,
     ) -> Result<String, String> {
         self.validate_against_current_state(auth_store, registry)?;
-
         for user in &self.users {
             auth_store
                 .create_user_in_tenant(
@@ -317,7 +306,6 @@ impl BootstrapManifest {
                 )
                 .map_err(|err| format!("create user `{}`: {err}", user.username))?;
         }
-
         for policy in &self.policies {
             auth_store
                 .put_policy(policy.clone())
@@ -341,11 +329,9 @@ impl BootstrapManifest {
                 .attach_policy(principal, &attachment.policy)
                 .map_err(|err| format!("attach policy `{}`: {err}", attachment.policy))?;
         }
-
         let (actor, actor_user) = self.actor(auth_store)?;
         let ctx = registry_context(&actor_user);
         let now_ms = current_unix_ms();
-
         let mut registered = Vec::new();
         for entry in &self.registry_entries {
             registered.push(register_entry(
@@ -373,17 +359,14 @@ impl BootstrapManifest {
                 registry, auth_store, &actor, &ctx, entry, now_ms,
             )?);
         }
-
         for config in &self.config {
             insert_config_value_if_absent(runtime, &config.key, config.value.clone())?;
         }
         if !registered.is_empty() {
             persist_registry_state(runtime, &registered)?;
         }
-
         Ok(actor.to_string())
     }
-
     fn validate_against_current_state(
         &self,
         auth_store: &AuthStore,
@@ -426,7 +409,6 @@ impl BootstrapManifest {
         }
         Ok(())
     }
-
     fn actor(&self, auth_store: &AuthStore) -> Result<(UserId, User), String> {
         let actor = UserId::platform(&self.actor);
         let user = auth_store
@@ -636,7 +618,6 @@ fn validate_registry_authorization_plan(
     if !needs_registry {
         return Ok(());
     }
-
     let actor_user = users
         .iter()
         .find(|user| user.tenant.is_none() && user.username == actor)
@@ -652,7 +633,6 @@ fn validate_registry_authorization_plan(
         .filter(|attachment| attachment.user.as_deref() == Some(actor))
         .filter_map(|attachment| policy_by_id.get(attachment.policy.as_str()).copied())
         .collect();
-
     let mut entry_ids: Vec<&str> = registry_entries
         .iter()
         .map(|entry| entry.id.as_str())
@@ -667,7 +647,6 @@ fn validate_registry_authorization_plan(
             .iter()
             .map(|entry| entry.id.as_str()),
     );
-
     for id in entry_ids {
         let resource = ResourceRef::new(RESOURCE_KIND, id);
         if !matches!(
@@ -1023,11 +1002,8 @@ fn secret_ref_storage_value(value: &JsonValue, idx: usize) -> Result<Value, Stri
     let collection = required_string(obj, "collection", "config.secret_ref", idx)?;
     let key = required_string(obj, "key", "config.secret_ref", idx)?;
     let mut out = JsonMap::new();
-    out.insert(
-        "type".to_string(),
-        JsonValue::String("secret_ref".to_string()),
-    );
-    out.insert("store".to_string(), JsonValue::String("vault".to_string()));
+    out.insert("type".to_string(), JsonValue::String("secret_ref".into()));
+    out.insert("store".to_string(), JsonValue::String("vault".into()));
     out.insert("collection".to_string(), JsonValue::String(collection));
     out.insert("key".to_string(), JsonValue::String(key));
     Ok(Value::Json(
@@ -1044,34 +1020,29 @@ mod tests {
     use crate::RedDBRuntime;
     use reddb_types::Value;
     use std::sync::Arc;
-
     fn manifest_test_env() -> (
         RedDBRuntime,
         Arc<AuthStore>,
         tempfile::TempDir,
         std::path::PathBuf,
     ) {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-        let manifest_dir = tempfile::tempdir().expect("create manifest test dir");
+        let manifest_dir = tempfile::tempdir().expect("");
         let manifest_path = manifest_dir.path().join("manifest.json");
         (runtime, auth, manifest_dir, manifest_path)
     }
-
     fn write_manifest(path: &std::path::Path, body: &str) {
-        std::fs::write(path, body).expect("write manifest");
+        std::fs::write(path, body).expect("");
     }
-
     #[test]
     fn bootstrap_intent_manifest_reads_password_files() {
         let (_runtime, _auth, _manifest_dir, path) = manifest_test_env();
-        let dir = path.parent().expect("manifest parent");
+        let dir = path.parent().expect("");
         let head_password = dir.join(format!("head-secret-{}", std::process::id()));
         let customer_password = dir.join(format!("customer-secret-{}", std::process::id()));
-        std::fs::write(&head_password, "head-pass\n").expect("write head secret");
-        std::fs::write(&customer_password, "customer-pass\r\n").expect("write customer secret");
-
+        std::fs::write(&head_password, "head-pass\n").expect("");
+        std::fs::write(&customer_password, "customer-pass\r\n").expect("");
         let manifest = ::serde_json::json!({
             "bootstrap": {
                 "preset": "cloud",
@@ -1085,14 +1056,10 @@ mod tests {
                 },
             },
         });
-        write_manifest(
-            &path,
-            &::serde_json::to_string(&manifest).expect("serialize manifest"),
-        );
-
+        write_manifest(&path, &::serde_json::to_string(&manifest).expect(""));
         let config = super::bootstrap_config_from_manifest_file(&path)
-            .expect("parse intent manifest")
-            .expect("intent present");
+            .expect("")
+            .expect("");
         assert_eq!(config.preset.as_deref(), Some("cloud"));
         assert_eq!(config.cloud_head_admin.as_deref(), Some("head"));
         assert_eq!(
@@ -1104,16 +1071,11 @@ mod tests {
             config.customer_admin_password.as_deref(),
             Some("customer-pass")
         );
-        assert!(
-            config.manifest.is_none(),
-            "intent manifests must not recurse back into manifest apply"
-        );
-
+        assert!(config.manifest.is_none());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&head_password);
         let _ = std::fs::remove_file(&customer_password);
     }
-
     #[test]
     fn bootstrap_intent_manifest_rejects_inline_plaintext_secret() {
         let (_runtime, _auth, _manifest_dir, path) = manifest_test_env();
@@ -1129,14 +1091,11 @@ mod tests {
                 }
             }"#,
         );
-
         let err = super::bootstrap_config_from_manifest_file(&path)
             .expect_err("inline manifest secret must be rejected");
-        assert!(err.contains("password_file"), "got: {err}");
-
+        assert!(err.contains("password_file"));
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn owner_apply_creates_user_and_initial_config() {
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
@@ -1147,28 +1106,21 @@ mod tests {
                 "config": [{"key":"app.feature.x","value":"on"}]
             }"#,
         );
-
         let actor =
-            apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
+            apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
         assert_eq!(actor, "ops");
-        assert!(
-            auth.get_user(None, "ops").is_some(),
-            "admin must be created"
-        );
+        assert!(auth.get_user(None, "ops").is_some());
         assert_eq!(
             runtime.db().store().get_config("app.feature.x"),
-            Some(Value::text("on".to_string())),
-            "initial config must be written on owner apply"
+            Some(Value::text("on".to_string()))
         );
-
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn owner_apply_reads_user_password_file() {
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
         let password_path = path.with_extension("secret");
-        std::fs::write(&password_path, "hunter2\n").expect("write secret");
+        std::fs::write(&password_path, "hunter2\n").expect("");
         let manifest = ::serde_json::json!({
             "users": [{
                 "username": "ops",
@@ -1176,19 +1128,12 @@ mod tests {
                 "role": "admin",
             }],
         });
-        write_manifest(
-            &path,
-            &::serde_json::to_string(&manifest).expect("serialize manifest"),
-        );
-
-        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
-        auth.authenticate("ops", "hunter2")
-            .expect("password must come from mounted file");
-
+        write_manifest(&path, &::serde_json::to_string(&manifest).expect(""));
+        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
+        auth.authenticate("ops", "hunter2").expect("");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(&password_path);
     }
-
     #[test]
     fn initial_config_is_write_if_absent_and_keeps_operator_value() {
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
@@ -1197,8 +1142,7 @@ mod tests {
             "app.feature.x",
             Value::text("operator".to_string()),
         )
-        .expect("seed operator config");
-
+        .expect("");
         write_manifest(
             &path,
             r#"{
@@ -1206,17 +1150,13 @@ mod tests {
                 "config": [{"key":"app.feature.x","value":"manifest"}]
             }"#,
         );
-        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
-
+        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
         assert_eq!(
             runtime.db().store().get_config("app.feature.x"),
-            Some(Value::text("operator".to_string())),
-            "manifest must not overwrite a later operator change"
+            Some(Value::text("operator".to_string()))
         );
-
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn duplicate_manifest_apply_is_rejected_idempotently() {
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
@@ -1227,19 +1167,15 @@ mod tests {
                 "config": [{"key":"app.feature.x","value":"on"}]
             }"#,
         );
-        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("first");
-
+        apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
         let err = apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path)
             .expect_err("duplicate apply must be rejected");
-        assert!(err.contains("already exists"), "got: {err}");
-
+        assert!(err.contains("already exists"));
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn cloud_policy_first_bootstrap_protects_cloud_admin_lifecycle() {
         use crate::auth::{Role, UserId};
-
         let (runtime, auth, _manifest_dir, path) = manifest_test_env();
         write_manifest(
             &path,
@@ -1280,19 +1216,11 @@ mod tests {
                 ]
             }"#,
         );
-
         let actor =
-            apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("apply");
+            apply_manifest_file(&runtime, &auth, &runtime.config_registry(), &path).expect("");
         assert_eq!(actor, "cloud-admin");
-        assert!(
-            auth.get_user(None, "cloud-admin").is_some(),
-            "cloud/head admin must be created"
-        );
-        assert!(
-            auth.get_user(None, "customer-admin").is_some(),
-            "customer admin must be created"
-        );
-
+        assert!(auth.get_user(None, "cloud-admin").is_some());
+        assert!(auth.get_user(None, "customer-admin").is_some());
         let customer = UserId::platform("customer-admin");
         let cloud_admin = UserId::platform("cloud-admin");
         for action in [
@@ -1301,10 +1229,7 @@ mod tests {
             "user:password:change",
             "user:role:update",
         ] {
-            assert!(
-                !auth.check_user_lifecycle_authz(&customer, Role::Admin, action, &cloud_admin),
-                "customer admin must be denied {action} on the cloud admin"
-            );
+            assert!(!auth.check_user_lifecycle_authz(&customer, Role::Admin, action, &cloud_admin));
         }
         let other = UserId::platform("some-tenant-user");
         for action in [
@@ -1313,15 +1238,10 @@ mod tests {
             "user:password:change",
             "user:role:update",
         ] {
-            assert!(
-                auth.check_user_lifecycle_authz(&customer, Role::Admin, action, &other),
-                "customer admin must retain {action} on non-protected users"
-            );
+            assert!(auth.check_user_lifecycle_authz(&customer, Role::Admin, action, &other));
         }
-
         let _ = std::fs::remove_file(&path);
     }
-
     #[test]
     fn rejects_policy_condition_system_owned() {
         let result = BootstrapManifest::parse(
@@ -1339,13 +1259,11 @@ mod tests {
                 }]
             }"#,
         );
-
         match result {
-            Ok(_) => panic!("manifest accepted policy condition.system_owned"),
-            Err(err) => assert!(err.contains("system_owned"), "got: {err}"),
+            Ok(_) => panic!(),
+            Err(err) => assert!(err.contains("system_owned")),
         }
     }
-
     #[test]
     fn rejects_system_owned_user_field() {
         let result = BootstrapManifest::parse(
@@ -1360,10 +1278,9 @@ mod tests {
                 ]
             }"#,
         );
-
         match result {
-            Ok(_) => panic!("manifest accepted users[0].system_owned"),
-            Err(err) => assert!(err.contains("users[0].system_owned"), "got: {err}"),
+            Ok(_) => panic!(),
+            Err(err) => assert!(err.contains("users[0].system_owned")),
         }
     }
 }

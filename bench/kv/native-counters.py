@@ -1,5 +1,4 @@
 """Run the durable rate limiter matrix with two Linux x86-64 RedDB binaries in Docker."""
-
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -8,16 +7,11 @@ from pathlib import Path
 import subprocess
 import time
 import uuid
-
 SOURCE = Path(__file__).resolve().parent
 REDIS = "redis@sha256:c22af04bb576503bf16b3e34a1fd2fd82de0f765afd866d2e380145e0af30d78"
 REDDB = "ghcr.io/reddb-io/reddb@sha256:f1e6a29a44d633132913691c974eb85a3f3697d9cbb2e410902326423559025d"
-
-
 def docker(*args):
     return subprocess.run(["docker", *args], text=True, check=True, stdout=subprocess.PIPE).stdout.strip()
-
-
 def run_matrix(baseline, candidate, output, ops, resume=False, repeat_contended=False):
     output.mkdir(parents=True, exist_ok=resume)
     prefix = "kv-incr-" + uuid.uuid4().hex[:12]
@@ -63,7 +57,6 @@ def run_matrix(baseline, candidate, output, ops, resume=False, repeat_contended=
             docker("exec", client, "chmod", "755", "/probe/" + variant)
         docker("exec", client, "cc", "-O2", "-shared", "-fPIC", "phases/sync-count.c", "-o", "/probe/count.so")
         docker("exec", client, "sh", "-ec", "truncate -s 24 /probe/count && chmod 666 /probe/count")
-
         def cell(variant, workers, tokens, crash=False):
             if (variant, workers, tokens, crash) in completed:
                 return
@@ -104,11 +97,9 @@ def run_matrix(baseline, candidate, output, ops, resume=False, repeat_contended=
                             return
                         time.sleep(.25)
                     raise RuntimeError(label + ": startup timeout")
-
                 def kill():
                     docker("kill", "--signal=KILL", server_id)
                     assert docker("inspect", "-f", "{{.State.ExitCode}}", server_id) == "137"
-
                 ready()
                 url = "redis://db:6379" if redis else "http://db:5000"
                 if redis:
@@ -156,7 +147,6 @@ def run_matrix(baseline, candidate, output, ops, resume=False, repeat_contended=
                 with (output / (label + ".log")).open("w") as f:
                     subprocess.run(["docker", "logs", "--tail", "100", server_id], stdout=f, stderr=subprocess.STDOUT)
                 docker("rm", "-fv", server_id)
-
         if repeat_contended:
             for tokens, order in ((1, ("candidate", "baseline")), (256, ("baseline", "candidate"))):
                 for variant in order:
@@ -169,8 +159,6 @@ def run_matrix(baseline, candidate, output, ops, resume=False, repeat_contended=
                     cell(variant, workers, tokens)
         for variant in ("baseline", "candidate"):
             cell(variant, 32, 1, crash=True)
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("baseline", "candidate", "output"):

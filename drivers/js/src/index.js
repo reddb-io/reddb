@@ -8,7 +8,6 @@ import { TimeSeriesClient } from './timeseries.js'
 import { ConfigClient } from './config.js'
 import { VaultClient } from './vault.js'
 import { TypedQueryBuilder, collectionExists, listCollections } from './db-helpers.js'
-
 export { RedDBError }
 export { CacheClient, ScopedCacheClient } from './cache.js'
 export { KvClient } from './kv.js'
@@ -19,18 +18,14 @@ export { ConfigClient } from './config.js'
 export { VaultClient } from './vault.js'
 export { TypedQueryBuilder } from './db-helpers.js'
 export { parseUri, deriveLoginUrl } from './url.js'
-
 export const EMBEDDED_ONLY_MESSAGE =
   'remote URIs are not supported in @reddb-io/sdk; install @reddb-io/client for grpc/http/red transports'
-
 export const HELPER_SPEC_VERSION = '1.0'
-
 const MIN_INSERT_ID_ENGINE_VERSION = '1.0.9'
 const NESTED_TX_NOT_SUPPORTED = 'NESTED_TX_NOT_SUPPORTED'
 const MIN_I64 = -(1n << 63n)
 const MAX_I64 = (1n << 63n) - 1n
 const MAX_U64 = (1n << 64n) - 1n
-
 function callableClient(instance, createScope) {
   const callable = (...args) => createScope(...args)
   Object.defineProperty(callable, '__reddbClientInstance', { value: instance })
@@ -41,11 +36,9 @@ function callableClient(instance, createScope) {
   }
   return callable
 }
-
 export async function connect(uri, options = {}) {
   const parsed = parseUri(uri)
   rejectRemoteUri(parsed)
-
   if (parsed.kind === 'embedded') {
     const merged = mergeAuthFromUri(parsed, options.auth)
     if (merged.token || merged.username) {
@@ -71,7 +64,6 @@ export async function connect(uri, options = {}) {
     return new RedDB(client, { transport: 'embedded' })
   }
 }
-
 function serializeParam(value) {
   assertSupportedParam(value)
   if (typeof value === 'bigint') {
@@ -95,7 +87,6 @@ function serializeParam(value) {
   }
   return value
 }
-
 function serializeJsonValue(value) {
   if (typeof value === 'bigint') {
     return exactIntegerEnvelope(value)
@@ -113,7 +104,6 @@ function serializeJsonValue(value) {
   }
   return value
 }
-
 function exactIntegerEnvelope(value) {
   if (value >= MIN_I64 && value <= MAX_I64) {
     return { $int: value.toString() }
@@ -123,7 +113,6 @@ function exactIntegerEnvelope(value) {
   }
   throw new RedDBError('UNSUPPORTED_PARAM', 'integer value is outside i64/u64 range')
 }
-
 function assertSupportedParam(value) {
   if (value == null) return
   if (
@@ -163,19 +152,16 @@ function assertSupportedParam(value) {
     `cannot encode query parameter of type ${typeof value}`,
   )
 }
-
 function normalizeQueryParams(args) {
   if (args.length === 0) return null
   if (args.length === 1 && Array.isArray(args[0])) return args[0].map(serializeParam)
   return args.map(serializeParam)
 }
-
 function extractRawQueryParams(args) {
   if (args.length === 0) return undefined
   if (args.length === 1 && Array.isArray(args[0])) return args[0]
   return args
 }
-
 function isAskSql(sql) {
   const len = sql.length
   let i = 0
@@ -205,7 +191,6 @@ function isAskSql(sql) {
   const next = sql.charCodeAt(i + 3)
   return !((next >= 65 && next <= 90) || (next >= 97 && next <= 122) || (next >= 48 && next <= 57) || next === 95)
 }
-
 function bytesToBase64(value) {
   const bytes = value instanceof Uint8Array
     ? value
@@ -218,7 +203,6 @@ function bytesToBase64(value) {
   // eslint-disable-next-line no-undef
   return btoa(text)
 }
-
 function base64ToBytes(value) {
   if (typeof Buffer !== 'undefined') {
     const buf = Buffer.from(value, 'base64')
@@ -230,11 +214,9 @@ function base64ToBytes(value) {
   for (let i = 0; i < text.length; i++) out[i] = text.charCodeAt(i)
   return out
 }
-
 function isUuidString(value) {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
 }
-
 function normalizeResult(value) {
   if (Array.isArray(value)) return value.map(normalizeResult)
   if (value && typeof value === 'object') {
@@ -267,13 +249,11 @@ function normalizeResult(value) {
   }
   return value
 }
-
 function embeddedArgs(parsed) {
   if (parsed.path === 'tmp://') return ['rpc', '--stdio', '--temporary']
   if (parsed.path) return ['rpc', '--stdio', '--path', parsed.path]
   return ['rpc', '--stdio', '--memory']
 }
-
 function mergeAuthFromUri(parsed, optionAuth) {
   const out = {
     token: parsed.token ?? parsed.apiKey ?? null,
@@ -314,59 +294,47 @@ function mergeAuthFromUri(parsed, optionAuth) {
   }
   return out
 }
-
 export function uriToArgs(uri, auth = null) {
   const parsed = parseUri(uri)
   if (parsed.kind === 'embedded') return embeddedArgs(parsed)
   rejectRemoteUri(parsed)
 }
-
 function rejectRemoteUri(parsed) {
   if (parsed.kind === 'embedded') return
   throw new RedDBError('EMBEDDED_ONLY', EMBEDDED_ONLY_MESSAGE)
 }
-
 class TransactionHandle {
   constructor(db) {
     this.db = db
   }
-
   query(sql, ...params) {
     return this.db.query(sql, ...params)
   }
-
   querySync(sql, ...params) {
     return this.db.querySync(sql, ...params)
   }
-
   execute(sql, ...params) {
     return this.db.execute(sql, ...params)
   }
-
   executeSync(sql, ...params) {
     return this.db.executeSync(sql, ...params)
   }
-
   insert(collection, payload) {
     return this.db.insert(collection, payload)
   }
-
   bulkInsert(collection, payloads) {
     return this.db.bulkInsert(collection, payloads)
   }
-
   async transaction() {
     throw nestedTransactionError()
   }
 }
-
 export class PreparedStatement {
   constructor(db, stmtId) {
     this.db = db
     this.stmtId = stmtId
     this.closed = false
   }
-
   execute(...params) {
     if (this.closed) {
       return Promise.reject(
@@ -378,7 +346,6 @@ export class PreparedStatement {
       inTransaction: this.db.inTransaction,
     })
   }
-
   executeSync(...params) {
     if (this.closed) {
       throw new RedDBError('INVALID_ARGUMENT', 'prepared statement is closed')
@@ -386,20 +353,17 @@ export class PreparedStatement {
     const rawParams = extractRawQueryParams(params)
     return this.db.client.executePreparedSync(this.stmtId, rawParams)
   }
-
   close() {
     if (this.closed) return false
     this.closed = true
     return this.db.client.releasePrepared(this.stmtId)
   }
 }
-
 export class TxClient {
   constructor(db) {
     this.db = db
     this.active = false
   }
-
   async begin() {
     if (this.db.inTransaction) {
       throw nestedTransactionError()
@@ -414,7 +378,6 @@ export class TxClient {
       throw err
     }
   }
-
   async commit() {
     if (!this.active) {
       throw new RedDBError('INVALID_ARGUMENT', 'tx.commit() called without an open transaction')
@@ -426,7 +389,6 @@ export class TxClient {
       this.db.inTransaction = false
     }
   }
-
   async rollback() {
     if (!this.active) {
       throw new RedDBError('INVALID_ARGUMENT', 'tx.rollback() called without an open transaction')
@@ -438,7 +400,6 @@ export class TxClient {
       this.db.inTransaction = false
     }
   }
-
   async run(callback) {
     if (typeof callback !== 'function') {
       throw new TypeError('tx.run(callback) requires a function')
@@ -466,7 +427,6 @@ export class TxClient {
     }
   }
 }
-
 export class RedDB {
   constructor(client, opts = {}) {
     this.client = client
@@ -502,7 +462,6 @@ export class RedDB {
     }
     this.inTransaction = false
   }
-
   query(sql, ...params) {
     if (typeof sql !== 'string' || sql.trim().length === 0) {
       return Promise.reject(
@@ -519,7 +478,6 @@ export class RedDB {
     }
     return this.client.call('query', { sql, params: wireParams }).then(normalizeResult)
   }
-
   querySync(sql, ...params) {
     if (typeof sql !== 'string' || sql.trim().length === 0) {
       throw new RedDBError('INVALID_ARGUMENT', 'querySync() requires a non-empty SQL string')
@@ -533,15 +491,12 @@ export class RedDB {
     const rawParams = extractRawQueryParams(params)
     return this.client.queryDirectSync(sql, rawParams)
   }
-
   execute(sql, ...params) {
     return this.query(sql, ...params)
   }
-
   executeSync(sql, ...params) {
     return this.querySync(sql, ...params)
   }
-
   prepare(sql) {
     if (typeof sql !== 'string' || sql.trim().length === 0) {
       throw new RedDBError('INVALID_ARGUMENT', 'prepare() requires a non-empty SQL string')
@@ -555,7 +510,6 @@ export class RedDB {
     const stmtId = this.client.prepare(sql)
     return new PreparedStatement(this, stmtId)
   }
-
   async insert(collection, payload) {
     const result = await this.client.call('insert', {
       collection,
@@ -563,7 +517,6 @@ export class RedDB {
     }).then(normalizeResult)
     return requireInsertId(result, 'insert')
   }
-
   async bulkInsert(collection, payloads) {
     if (Array.isArray(payloads) && payloads.length === 0) {
       return { affected: 0, rids: [], ids: [] }
@@ -574,11 +527,9 @@ export class RedDB {
     }).then(normalizeResult)
     return requireInsertIds(result, payloads.length)
   }
-
   tx() {
     return new TxClient(this)
   }
-
   async transaction(callback) {
     if (this.inTransaction) {
       throw nestedTransactionError()
@@ -586,7 +537,6 @@ export class RedDB {
     if (typeof callback !== 'function') {
       throw new TypeError('transaction(callback) requires a function')
     }
-
     this.inTransaction = true
     let began = false
     try {
@@ -608,70 +558,55 @@ export class RedDB {
       this.inTransaction = false
     }
   }
-
   exists(collection) {
     return collectionExists(this, collection)
   }
-
   list() {
     return listCollections(this)
   }
-
   from(collection) {
     return new TypedQueryBuilder(this, collection)
   }
-
   get(collection, id) {
     return this.client.call('get', { collection, id: String(id) }).then(normalizeResult)
   }
-
   delete(collection, id) {
     return this.client.call('delete', { collection, id: String(id) })
   }
-
   health() {
     return this.client.call('health', {})
   }
-
   version() {
     return this.client.call('version', {})
   }
-
   login(username, password) {
     return this.client.call('auth.login', { username, password })
   }
-
   whoami() {
     return this.client.call('auth.whoami', {})
   }
-
   changePassword(currentPassword, newPassword) {
     return this.client.call('auth.change_password', {
       current_password: currentPassword,
       new_password: newPassword,
     })
   }
-
   createApiKey({ username, role } = {}) {
     return this.client.call('auth.create_api_key', { username, role })
   }
-
   revokeApiKey(key) {
     return this.client.call('auth.revoke_api_key', { key })
   }
-
   close() {
     return this.client.close()
   }
 }
-
 function nestedTransactionError() {
   return new RedDBError(
     NESTED_TX_NOT_SUPPORTED,
     `${NESTED_TX_NOT_SUPPORTED}: nested transactions are not supported on one connection`,
   )
 }
-
 function attachRollbackError(err, rollbackErr) {
   if (err && typeof err === 'object') {
     try {
@@ -680,7 +615,6 @@ function attachRollbackError(err, rollbackErr) {
     }
   }
 }
-
 function requireInsertId(result, method) {
   if (!result || typeof result !== 'object' || (result.rid == null && result.id == null)) {
     throw new RedDBError(
@@ -692,7 +626,6 @@ function requireInsertId(result, method) {
   if (result.id == null) result.id = result.rid
   return result
 }
-
 function requireInsertIds(result, expected) {
   if (
     !result ||

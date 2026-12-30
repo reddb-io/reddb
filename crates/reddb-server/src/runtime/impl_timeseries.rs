@@ -1,17 +1,32 @@
+use crate::catalog::{AnalyticalStorageConfig, CollectionModel};
+use crate::physical::CollectionContract;
+use crate::runtime::schema_vocabulary::DdlEvent;
+use crate::runtime::write_gate::WriteKind;
+use crate::storage::timeseries::chunk::{
+    self, ts_clock_count_enabled, ClockScheduleProof, PrunedColumnScan, SealedChunkStorage,
+};
+use crate::storage::timeseries::hypertable::{SealedColumnBlock, SqlProjection};
+use crate::storage::timeseries::retention::DownsamplePolicy;
+use crate::storage::timeseries::{
+    ChunkFormat, ChunkId, ChunkMeta, HypertableRegistry, HypertableSpec, TimeSeriesChunk,
+    DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS,
+};
+use crate::storage::unified::{SegmentManager, UnifiedStore};
+use crate::storage::RowData;
+use reddb_file::physical_metadata::{ProjectionSeal, SealedValueTypes as Svt};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use super::*;
-use crate::storage::timeseries::chunk::{ts_clock_count_enabled, ClockScheduleProof};
-use crate::storage::timeseries::hypertable::{SealedColumnBlock, SqlProjection};
-use crate::storage::timeseries::DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS;
-use reddb_file::physical_metadata::{ProjectionSeal, SealedValueTypes};
 
-const TIMESERIES_META_COLLECTION: &str = "red.timeseries.meta";
+const TS_META: &str = "red.timeseries.meta";
 pub(super) const TIMESERIES_SERIES_COLLECTION: &str = "red.timeseries.series";
-const TIMESERIES_TAG_INDEX_COLLECTION: &str = "red.timeseries.tag_index";
-const TIMESERIES_MAX_SERIES_GLOBAL_CONFIG: &str = "storage.time_series.max_series_per_collection";
-const DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION: usize = 1_000_000;
+const TS_SERIES: &str = TIMESERIES_SERIES_COLLECTION;
+const TS_TAG_IDX: &str = "red.timeseries.tag_index";
+const TS_MAX_SERIES_CFG: &str = "storage.time_series.max_series_per_collection";
+const DEF_MAX_SERIES: usize = 1_000_000;
 
 #[cfg(test)]
 thread_local! {
@@ -38,10 +53,25 @@ pub(super) fn verified_projection_full_scans_for_test() -> u64 {
     VERIFIED_PROJECTION_FULL_SCANS.with(std::cell::Cell::get)
 }
 
+type Res<T = ()> = RedDBResult<T>;
+type Store = UnifiedStore;
+type Mgr = SegmentManager;
+type Tags = HashMap<String, String>;
+type Ue = UnifiedEntity;
+type Rt = RedDBRuntime;
+type Reg = HypertableRegistry;
+type Spec = HypertableSpec;
+type CContract = CollectionContract;
+type Stamp = crate::storage::unified::store::ConfigStamp;
+
+fn int_err(e: impl std::fmt::Display) -> RedDBError {
+    RedDBError::internal(e)
+}
+
 struct ExactSumBound {
     scale: f64,
     units: f64,
-    types: Option<SealedValueTypes>,
+    types: Option<Svt>,
 }
 
 impl ExactSumBound {
@@ -52,41 +82,33 @@ impl ExactSumBound {
             types: None,
         }
     }
-
     fn include(&mut self, value: &Value) -> bool {
         self.include_type(value);
-        field_as_f64(value).is_some_and(|value| self.include_number(value))
+        field_as_f64(value).is_some_and(|v| self.include_number(v))
     }
-
     fn include_type(&mut self, value: &Value) {
-        let types = match value {
-            Value::Float(_) => SealedValueTypes::Floats,
-            _ => SealedValueTypes::Integers,
+        let t = if matches!(value, Value::Float(_)) {
+            Svt::Floats
+        } else {
+            Svt::Integers
         };
-        self.types = match self.types {
-            Some(seen) if seen != types => Some(SealedValueTypes::Mixed),
-            _ => Some(types),
-        };
+        self.types = Some(self.types.filter(|&s| s != t).map_or(t, |_| Svt::Mixed));
     }
-
-    fn types(&self) -> SealedValueTypes {
-        self.types.unwrap_or(SealedValueTypes::Mixed)
+    fn types(&self) -> Svt {
+        self.types.unwrap_or(Svt::Mixed)
     }
-
     fn include_number(&mut self, value: f64) -> bool {
         if !value.is_finite() {
             return false;
         }
-        let mut scaled = value.abs() * self.scale;
+        let (limit, mut scaled) = ((1u64 << 53) as f64, value.abs() * self.scale);
         while scaled.fract() != 0.0 {
-            if self.scale >= (1u64 << 53) as f64 {
+            if self.scale >= limit {
                 return false;
             }
-            self.scale *= 2.0;
-            scaled *= 2.0;
-            self.units *= 2.0;
+            (self.scale, scaled, self.units) = (self.scale * 2.0, scaled * 2.0, self.units * 2.0);
         }
-        if scaled >= (1u64 << 53) as f64 - self.units {
+        if scaled >= limit - self.units {
             return false;
         }
         self.units += scaled;
@@ -95,9 +117,69 @@ impl ExactSumBound {
 }
 
 #[derive(Default)]
-struct SealHypertableChunksOutcome {
-    chunks_sealed: usize,
-    columnar_chunks_sealed: usize,
+struct SealOut {
+    chunks: usize,
+    columnar: usize,
+}
+
+fn ok_msg(raw: &str, msg: &str, stmt: &'static str) -> RuntimeQueryResult {
+    RuntimeQueryResult::ok_message(raw.to_string(), msg, stmt)
+}
+
+fn chunks_disjoint(chunks: &[ChunkMeta]) -> bool {
+    chunks
+        .windows(2)
+        .all(|p| p[0].end_ns_exclusive <= p[1].id.start_ns)
+}
+
+fn is_sealed_col(c: &ChunkMeta) -> bool {
+    c.sealed && c.columnar_page.is_some()
+}
+
+fn is_sql_time_row(row: &RowData, col: &str) -> bool {
+    matches!(
+        row.get_field(col),
+        Some(Value::Integer(_) | Value::BigInt(_))
+    ) && !matches!(row.get_field("body"), Some(Value::Json(_)))
+}
+
+fn record_writer(range: &mut Option<(u64, u64)>, xmin: u64) {
+    if xmin != 0 {
+        let (lo, hi) = range.get_or_insert((xmin, xmin));
+        (*lo, *hi) = ((*lo).min(xmin), (*hi).max(xmin));
+    }
+}
+
+fn base_projection(mgr: &Arc<Mgr>, backing: Option<u64>, tc: String, cap: usize) -> SqlProjection {
+    SqlProjection {
+        source: Arc::downgrade(mgr),
+        revisions: mgr.checkpoint_revisions(),
+        backing_revision: backing,
+        writer_range: None,
+        time_column: tc,
+        rows: 0,
+        sum_exact: true,
+        value_types: None,
+        blocks: Vec::with_capacity(cap),
+        unsealed_windows: Vec::new(),
+    }
+}
+
+fn build_ts_chunk(name: &str, points: &[(u64, f64)]) -> TimeSeriesChunk {
+    let mut chunk =
+        TimeSeriesChunk::with_max_points(name.to_string(), HashMap::new(), points.len().max(1));
+    for &(ts, v) in points {
+        chunk.append(ts, v);
+    }
+    chunk
+}
+
+fn infer_clock_proof(c: &TimeSeriesChunk, reg: &HypertableRegistry) -> Option<ClockScheduleProof> {
+    if !ts_clock_count_enabled() || reg.is_clock_proof_pressure_shed() {
+        return None;
+    }
+    c.sorted_timestamps()
+        .and_then(ClockScheduleProof::infer_from_sorted)
 }
 
 impl RedDBRuntime {
@@ -106,604 +188,430 @@ impl RedDBRuntime {
         raw_query: &str,
         query: &CreateTimeSeriesQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        if super::impl_ddl::is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
-        }
-        for spec in &query.downsample_policies {
-            crate::storage::timeseries::retention::DownsamplePolicy::parse(spec).ok_or_else(
-                || RedDBError::Query(format!("invalid downsample policy '{}'", spec)),
-            )?;
-        }
-
-        let store = self.inner.db.snapshot().store();
-        let exists = store.get_collection(&query.name).is_some();
-        if exists {
-            if query.if_not_exists {
-                return Ok(RuntimeQueryResult::ok_message(
-                    raw_query.to_string(),
-                    &format!("timeseries '{}' already exists", query.name),
-                    "create",
-                ));
-            }
-            return Err(RedDBError::Query(format!(
-                "timeseries '{}' already exists",
-                query.name
-            )));
-        }
-        self.refuse_name_of_a_view(&query.name)?;
-        store
-            .create_collection(&query.name)
-            .map_err(|e| RedDBError::Internal(e.to_string()))?;
-        if let Some(ttl_ms) = query.retention_ms {
-            self.inner
-                .db
-                .snapshot()
-                .set_collection_default_ttl_ms(&query.name, ttl_ms);
-        }
-        let contract = if query.hypertable.is_some() {
-            hypertable_collection_contract(query)
-        } else {
-            timeseries_collection_contract(query)
-        };
-        self.inner
-            .db
-            .snapshot()
-            .save_collection_contract(contract)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        save_timeseries_metadata(store.as_ref(), query)?;
-
-        let spec = match &query.hypertable {
-            Some(ht) => {
-                let mut spec = crate::storage::timeseries::HypertableSpec::new(
-                    query.name.clone(),
-                    ht.time_column.clone(),
-                    ht.chunk_interval_ns,
-                )
-                .with_complete_chunks();
-                if let Some(ttl) = ht.default_ttl_ns {
-                    spec = spec.with_ttl_ns(ttl);
-                }
-                spec
-            }
-            None => {
-                let mut spec = crate::storage::timeseries::HypertableSpec::new(
-                    query.name.clone(),
-                    "timestamp",
-                    DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS,
-                )
-                .with_complete_chunks();
-                if let Some(ttl_ms) = query.retention_ms {
-                    spec = spec.with_ttl_ns(ttl_ms.saturating_mul(1_000_000));
-                }
-                spec
-            }
-        };
-        self.inner.db.snapshot().hypertables().register(spec);
-
-        self.invalidate_result_cache();
-        self.inner
-            .db
-            .snapshot()
-            .persist_metadata()
-            .map_err(|e| RedDBError::Internal(e.to_string()))?;
-        let columns: Vec<String> = query
-            .hypertable
-            .as_ref()
-            .map(|ht| vec![ht.time_column.clone()])
-            .unwrap_or_else(|| vec!["metric".to_string(), "value".to_string()]);
-        self.schema_vocabulary_apply(
-            crate::runtime::schema_vocabulary::DdlEvent::CreateCollection {
-                collection: query.name.clone(),
-                columns,
-                type_tags: Vec::new(),
-                description: None,
-            },
+        self.check_write(WriteKind::Ddl)?;
+        let name = &query.name;
+        crate::bail_if!(
+            super::impl_ddl::is_system_schema_name(name),
+            RedDBError::query("system schema is read-only")
         );
-
+        for spec in &query.downsample_policies {
+            DownsamplePolicy::parse(spec)
+                .ok_or_else(|| crate::err!(Query, "invalid downsample policy '{spec}'"))?;
+        }
+        let db = self.inner.db.snapshot();
+        let st = db.store();
+        if st.get_collection(name).is_some() {
+            let msg = format!("timeseries '{name}' already exists");
+            crate::bail_if!(!query.if_not_exists, RedDBError::query(msg));
+            return Ok(ok_msg(raw_query, &msg, "create"));
+        }
+        self.refuse_name_of_a_view(name)?;
+        st.create_collection(name).map_err(int_err)?;
+        if let Some(ttl_ms) = query.retention_ms {
+            db.set_collection_default_ttl_ms(name, ttl_ms);
+        }
+        db.save_collection_contract(timeseries_collection_contract(query))
+            .map_err(int_err)?;
+        save_ts_meta(&st, query)?;
+        let (tc, iv_ns, ttl_ns) = match &query.hypertable {
+            Some(ht) => (
+                ht.time_column.as_str(),
+                ht.chunk_interval_ns,
+                ht.default_ttl_ns,
+            ),
+            None => (
+                "timestamp",
+                DEFAULT_TIMESERIES_CHUNK_INTERVAL_NS,
+                query.retention_ms.map(|ms| ms.saturating_mul(1_000_000)),
+            ),
+        };
+        let mut spec = HypertableSpec::new(name.clone(), tc, iv_ns).with_complete_chunks();
+        if let Some(ttl) = ttl_ns {
+            spec = spec.with_ttl_ns(ttl);
+        }
+        db.hypertables().register(spec);
+        self.invalidate_result_cache();
+        db.persist_metadata().map_err(int_err)?;
+        let cols = query.hypertable.as_ref().map_or_else(
+            || vec!["metric".into(), "value".into()],
+            |ht| vec![ht.time_column.clone()],
+        );
+        self.schema_vocabulary_apply(DdlEvent::CreateCollection {
+            collection: name.clone(),
+            columns: cols,
+            type_tags: Vec::new(),
+            description: None,
+        });
         let noun = if query.hypertable.is_some() {
             "hypertable"
         } else {
             "timeseries"
         };
-        let mut msg = format!("{noun} '{}' created", query.name);
-        if let Some(ret) = query.retention_ms {
-            msg.push_str(&format!(" (retention={}ms)", ret));
+        let mut msg = format!("{noun} '{name}' created");
+        if let Some(r) = query.retention_ms {
+            msg.push_str(&format!(" (retention={r}ms)"));
         }
-        if let Some(cs) = query.chunk_size {
-            msg.push_str(&format!(" (chunk_size={})", cs));
+        if let Some(c) = query.chunk_size {
+            msg.push_str(&format!(" (chunk_size={c})"));
         }
-        if !query.downsample_policies.is_empty() {
-            msg.push_str(&format!(
-                " (downsample_policies={})",
-                query.downsample_policies.len()
-            ));
+        let n = query.downsample_policies.len();
+        if n > 0 {
+            msg.push_str(&format!(" (downsample_policies={n})"));
         }
-        Ok(RuntimeQueryResult::ok_message(
-            raw_query.to_string(),
-            &msg,
-            "create",
-        ))
+        Ok(ok_msg(raw_query, &msg, "create"))
     }
-
     pub fn execute_drop_timeseries(
         &self,
         raw_query: &str,
         query: &DropTimeSeriesQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        self.check_write(crate::runtime::write_gate::WriteKind::Drop)?;
-        let locks = self.locks_to_change(&query.name);
+        self.check_write(WriteKind::Drop)?;
+        let name = &query.name;
+        let locks = self.locks_to_change(name);
         let _held = locks.lock();
-        let store = self.inner.db.snapshot().store();
-        self.vcs_reject_destructive_ddl(&query.name)?;
-        if super::impl_ddl::is_system_schema_name(&query.name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
+        let db = self.inner.db.snapshot();
+        let st = db.store();
+        self.vcs_reject_destructive_ddl(name)?;
+        crate::bail_if!(
+            super::impl_ddl::is_system_schema_name(name),
+            RedDBError::query("system schema is read-only")
+        );
+        if st.get_collection(name).is_none() {
+            crate::bail_if!(!query.if_exists, NotFound, "timeseries '{name}' not found");
+            return Ok(ok_msg(
+                raw_query,
+                &format!("timeseries '{name}' does not exist"),
+                "drop",
+            ));
         }
-        if store.get_collection(&query.name).is_none() {
-            if query.if_exists {
-                return Ok(RuntimeQueryResult::ok_message(
-                    raw_query.to_string(),
-                    &format!("timeseries '{}' does not exist", query.name),
-                    "drop",
-                ));
-            }
-            return Err(RedDBError::NotFound(format!(
-                "timeseries '{}' not found",
-                query.name
-            )));
-        }
-        let actual = crate::runtime::ddl::polymorphic_resolver::resolve(
-            &query.name,
-            &self.inner.db.snapshot(),
-        )?;
-        if actual != crate::catalog::CollectionModel::TIME_SERIES
-            && actual != crate::catalog::CollectionModel::TABLE
-        {
-            crate::runtime::ddl::polymorphic_resolver::ensure_model_match(
-                crate::catalog::CollectionModel::TIME_SERIES,
+        let actual = super::ddl::polymorphic_resolver::resolve(name, &db)?;
+        if actual != CollectionModel::TIME_SERIES && actual != CollectionModel::TABLE {
+            super::ddl::polymorphic_resolver::ensure_model_match(
+                CollectionModel::TIME_SERIES,
                 actual,
             )?;
         }
-        self.publish_collection_drop(&query.name)?;
-        self.clear_sealed_timeseries(&query.name)?;
-        let _ = self
-            .inner
-            .db
-            .snapshot()
-            .hypertables()
-            .unregister(&query.name);
-        store
-            .drop_collection(&query.name)
-            .map_err(|e| RedDBError::Internal(e.to_string()))?;
-        self.inner
-            .db
-            .snapshot()
-            .clear_collection_default_ttl_ms(&query.name);
-        self.inner
-            .db
-            .snapshot()
-            .remove_collection_contract(&query.name)
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-        remove_timeseries_records(store.as_ref(), &query.name);
+        self.publish_collection_drop(name)?;
+        self.clear_sealed_timeseries(name)?;
+        let _ = db.hypertables().unregister(name);
+        st.drop_collection(name).map_err(int_err)?;
+        db.clear_collection_default_ttl_ms(name);
+        db.remove_collection_contract(name).map_err(int_err)?;
+        remove_timeseries_records(&st, name);
         self.invalidate_result_cache();
-        self.inner
-            .db
-            .snapshot()
-            .persist_metadata()
-            .map_err(|e| RedDBError::Internal(e.to_string()))?;
-        self.schema_vocabulary_apply(
-            crate::runtime::schema_vocabulary::DdlEvent::DropCollection {
-                collection: query.name.clone(),
-            },
-        );
-        Ok(RuntimeQueryResult::ok_message(
-            raw_query.to_string(),
-            &format!("timeseries '{}' dropped", query.name),
+        db.persist_metadata().map_err(int_err)?;
+        self.schema_vocabulary_apply(DdlEvent::DropCollection {
+            collection: name.clone(),
+        });
+        Ok(ok_msg(
+            raw_query,
+            &format!("timeseries '{name}' dropped"),
             "drop",
         ))
     }
-
-    pub fn seal_hypertable_chunks(&self, collection: &str) -> RedDBResult<usize> {
-        self.seal_hypertable_chunks_internal(collection, usize::MAX, true)
-            .map(|outcome| outcome.columnar_chunks_sealed)
+    pub fn seal_hypertable_chunks(&self, col: &str) -> RedDBResult<usize> {
+        self.seal_chunks_inner(col, usize::MAX, true)
+            .map(|o| o.columnar)
     }
-
     pub(super) fn forget_dropped_hypertables(&self) {
         let db = self.db();
-        let hypertables = db.hypertables();
-        for name in hypertables.names() {
+        let hts = db.hypertables();
+        for name in hts.names() {
             let dropped = match db.collection_contract_arc(&name) {
                 None => db.store().get_collection(&name).is_none(),
-                Some(contract) => {
-                    contract.origin == crate::physical::ContractOrigin::Explicit
-                        && contract.declared_model == crate::catalog::CollectionModel::TABLE
-                        && contract.table_def.is_some()
-                        && contract.version == 1
-                        && contract.updated_at_unix_ms == contract.created_at_unix_ms
+                Some(c) => {
+                    c.origin == crate::physical::ContractOrigin::Explicit
+                        && c.declared_model == CollectionModel::TABLE
+                        && c.table_def.is_some()
+                        && c.version == 1
+                        && c.updated_at_unix_ms == c.created_at_unix_ms
                 }
             };
             if dropped {
-                hypertables.unregister(&name);
+                hts.unregister(&name);
             }
         }
     }
-
-    pub(crate) fn seal_hypertable_chunks_for_checkpoint(
-        &self,
-        max_chunks: usize,
-    ) -> RedDBResult<usize> {
-        if max_chunks == 0 {
-            return Ok(0);
-        }
-
-        let mut remaining = max_chunks;
-        let mut sealed = 0usize;
-        for collection in self.inner.db.snapshot().hypertables().names() {
-            if remaining == 0 {
+    pub(crate) fn seal_hypertable_chunks_for_checkpoint(&self, max: usize) -> RedDBResult<usize> {
+        let (mut rem, mut sealed) = (max, 0usize);
+        for col in self.inner.db.snapshot().hypertables().names() {
+            if rem == 0 {
                 break;
             }
-            let outcome = self.seal_hypertable_chunks_internal(&collection, remaining, false)?;
-            remaining = remaining.saturating_sub(outcome.chunks_sealed);
-            sealed += outcome.chunks_sealed;
+            let out = self.seal_chunks_inner(&col, rem, false)?;
+            rem = rem.saturating_sub(out.chunks);
+            sealed += out.chunks;
         }
         Ok(sealed)
     }
-
-    fn seal_hypertable_chunks_internal(
-        &self,
-        collection: &str,
-        max_chunks: usize,
-        include_tail_chunk: bool,
-    ) -> RedDBResult<SealHypertableChunksOutcome> {
-        if max_chunks == 0 || self.vcs_is_versioned(collection)? {
-            return Ok(SealHypertableChunksOutcome::default());
+    fn seal_chunks_inner(&self, col: &str, max: usize, tail: bool) -> Res<SealOut> {
+        if max == 0 || self.vcs_is_versioned(col)? {
+            return Ok(SealOut::default());
         }
-
-        let analytical = self
-            .inner
-            .db
-            .snapshot()
-            .collection_contract(collection)
+        let snap = self.inner.db.snapshot();
+        let an = snap
+            .collection_contract(col)
             .and_then(|c| c.analytical_storage.clone());
         let db = self.db();
-        let registry = db.hypertables();
-        let Some(spec) = registry.get(collection) else {
-            return Ok(SealHypertableChunksOutcome::default());
+        let reg = db.hypertables();
+        let st = snap.store();
+        let (Some(spec), Some(mgr)) = (reg.get(col), st.get_collection(col)) else {
+            return Ok(SealOut::default());
         };
-        let time_col = spec.time_column.clone();
-        let store = self.inner.db.snapshot().store();
-        let Some(manager) = store.get_collection(collection) else {
-            return Ok(SealHypertableChunksOutcome::default());
-        };
-
-        let chunks = registry.show_chunks(collection);
-        let tail_chunk_start = if include_tail_chunk {
-            None
-        } else {
-            chunks.iter().map(|meta| meta.id.start_ns).max()
-        };
-
-        let disjoint = chunks
-            .windows(2)
-            .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns);
-        let mut proof = (analytical.as_ref().is_some_and(|cfg| cfg.columnar)
-            && !manager.has_backing()
-            && chunks.len() <= max_chunks
-            && chunks.iter().all(|meta| {
-                !meta.sealed
-                    && meta.ttl_override_ns.is_none()
-                    && Some(meta.id.start_ns) != tail_chunk_start
-            })
-            && disjoint)
-            .then(|| SqlProjection {
-                source: Arc::downgrade(&manager),
-                revisions: manager.checkpoint_revisions(),
-                backing_revision: None,
-                writer_range: None,
-                time_column: time_col.clone(),
-                rows: 0,
-                sum_exact: true,
-                value_types: None,
-                blocks: Vec::with_capacity(chunks.len()),
-                unsealed_windows: Vec::new(),
-            });
-        let mut sum = ExactSumBound::new();
-        let mut outcome = SealHypertableChunksOutcome::default();
-        let mut changed = false;
-        let mut pages = store.block_pages();
-        let columnar_enabled = analytical.as_ref().is_some_and(|cfg| cfg.columnar);
+        let (tc, chunks) = (spec.time_column.clone(), reg.show_chunks(col));
+        let tail_start = (!tail)
+            .then(|| chunks.iter().map(|m| m.id.start_ns).max())
+            .flatten();
+        let disjoint = chunks_disjoint(&chunks);
+        let col_on = an.as_ref().is_some_and(|c| c.columnar);
+        let all_open = chunks
+            .iter()
+            .all(|m| !m.sealed && m.ttl_override_ns.is_none() && Some(m.id.start_ns) != tail_start);
+        let mut proof =
+            (col_on && !mgr.has_backing() && chunks.len() <= max && disjoint && all_open)
+                .then(|| base_projection(&mgr, None, tc.clone(), chunks.len()));
+        let (mut sum, mut out, mut changed, mut pages) = (
+            ExactSumBound::new(),
+            SealOut::default(),
+            false,
+            st.block_pages(),
+        );
         let mut pending: Vec<_> = chunks
             .into_iter()
-            .filter(|meta| !meta.sealed && Some(meta.id.start_ns) != tail_chunk_start)
+            .filter(|m| !m.sealed && Some(m.id.start_ns) != tail_start)
             .collect();
-        while !pending.is_empty() && outcome.chunks_sealed < max_chunks {
+        while !pending.is_empty() && out.chunks < max {
             let size = if disjoint {
-                pending.len().min(max_chunks - outcome.chunks_sealed)
+                pending.len().min(max - out.chunks)
             } else {
                 1
             };
-            let later = pending.split_off(size);
-            let batch = std::mem::replace(&mut pending, later);
+            let batch: Vec<_> = pending.drain(..size).collect();
             let (built, reads) = build_time_blocks(
-                &manager,
-                &time_col,
+                &mgr,
+                &tc,
                 &batch,
                 TIME_BLOCK_BUFFER_POINTS,
                 |row| {
-                    if !matches!(
-                        row.get_field(&time_col),
-                        Some(Value::Integer(_) | Value::BigInt(_))
-                    ) || matches!(row.get_field("body"), Some(Value::Json(_)))
-                    {
+                    if !is_sql_time_row(row, &tc) {
                         proof = None;
                     }
-                    if let Some(proof) = &mut proof {
-                        let value = row.get_field("value");
-                        proof.rows += 1;
-                        proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
+                    if let Some(p) = &mut proof {
+                        p.rows += 1;
+                        p.sum_exact &= row.get_field("value").is_some_and(|v| sum.include(v));
                     }
                 },
                 |meta, points| {
-                    if columnar_enabled
-                        && points.len() < self.inner.columnar_projection_size_floor_rows
-                    {
+                    if col_on && points.len() < self.inner.columnar_projection_size_floor_rows {
                         return Ok(None);
                     }
-                    let mut chunk = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
-                        collection.to_string(),
-                        HashMap::new(),
-                        points.len().max(1),
-                    );
-                    for (ts, value) in &points {
-                        chunk.append(*ts, *value);
-                    }
-                    let routed = crate::storage::timeseries::chunk::seal_chunk_with_config(
-                        &mut chunk,
-                        analytical.as_ref(),
-                        meta.id.start_ns,
-                        0,
-                    )
-                    .map_err(|err| {
-                        RedDBError::Internal(format!("columnar seal failed: {err:?}"))
-                    })?;
-                    let clock_proof = if columnar_enabled
-                        && ts_clock_count_enabled()
-                        && !registry.is_clock_proof_pressure_shed()
-                    {
-                        chunk
-                            .sorted_timestamps()
-                            .and_then(ClockScheduleProof::infer_from_sorted)
-                    } else {
-                        None
-                    };
-                    Ok(Some((routed, clock_proof)))
+                    let mut chunk = build_ts_chunk(col, &points);
+                    let routed =
+                        chunk::seal_chunk_with_config(&mut chunk, an.as_ref(), meta.id.start_ns, 0)
+                            .map_err(|e| crate::err!(Internal, "columnar seal failed: {e:?}"))?;
+                    Ok(Some((
+                        routed,
+                        col_on.then(|| infer_clock_proof(&chunk, reg)).flatten(),
+                    )))
                 },
             )?;
             if reads > 1 {
                 proof = None;
             }
-            let mut locations = Vec::new();
-            if let Some(pages) = &mut pages {
-                let mut blocks = Vec::new();
-                for (routed, _) in built.iter().flatten() {
-                    if let crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) =
-                        routed
-                    {
-                        blocks.push(bytes.as_slice());
-                    }
-                }
-                locations = pages.write(&blocks, &[])?;
-                pages.offer();
+            let mut locs = Vec::new().into_iter();
+            if let Some(p) = &mut pages {
+                let bs: Vec<_> = built
+                    .iter()
+                    .flatten()
+                    .filter_map(|(r, _)| match r {
+                        SealedChunkStorage::Columnar(b) => Some(b.as_slice()),
+                        SealedChunkStorage::Row => None,
+                    })
+                    .collect();
+                locs = p.write(&bs, &[])?.into_iter();
+                p.offer();
             }
-            let mut locations = locations.into_iter();
             for (meta, block) in batch.iter().zip(built) {
-                let Some((routed, clock_proof)) = block else {
+                let Some((routed, cp)) = block else {
                     proof = None;
                     continue;
                 };
                 match routed {
-                    crate::storage::timeseries::chunk::SealedChunkStorage::Columnar(bytes) => {
-                        let page = locations.next().unwrap_or_else(|| {
-                            let length = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-                            crate::storage::engine::PageLocation::new(0, 0, length)
+                    SealedChunkStorage::Columnar(bytes) => {
+                        let page = locs.next().unwrap_or_else(|| {
+                            let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                            crate::storage::engine::PageLocation::new(0, 0, len)
                         });
-                        let block = Arc::new(SealedColumnBlock::new(bytes, clock_proof));
-                        if let Some(proof) = &mut proof {
-                            proof.blocks.push(Arc::downgrade(&block));
+                        let blk = Arc::new(SealedColumnBlock::new(bytes, cp));
+                        if let Some(p) = &mut proof {
+                            p.blocks.push(Arc::downgrade(&blk));
                         }
-                        registry.seal_shared_block(&meta.id, page, block);
-                        outcome.columnar_chunks_sealed += 1;
+                        reg.seal_shared_block(&meta.id, page, blk);
+                        out.columnar += 1;
                     }
-                    crate::storage::timeseries::chunk::SealedChunkStorage::Row => {
-                        registry.seal_chunk(&meta.id);
+                    SealedChunkStorage::Row => {
+                        reg.seal_chunk(&meta.id);
                     }
                 }
-                outcome.chunks_sealed += 1;
+                out.chunks += 1;
                 changed = true;
             }
         }
-        if let Some(mut proof) = proof {
-            proof.value_types = Some(sum.types());
-            if proof.rows > 0
-                && proof.rows == manager.count() as u64
-                && proof.revisions == manager.checkpoint_revisions()
+        if let Some(mut p) = proof {
+            p.value_types = Some(sum.types());
+            if p.rows > 0
+                && p.rows == mgr.count() as u64
+                && p.revisions == mgr.checkpoint_revisions()
             {
-                registry.publish_sql_projection(collection, proof);
+                reg.publish_sql_projection(col, p);
                 hypertable_block_cache::note_projection_rebuild();
             }
         }
         if changed {
-            let persist = || {
-                let db = self.inner.db.snapshot();
-                db.persist_metadata()
-                    .map_err(|e| RedDBError::Internal(e.to_string()))
-            };
+            let persist = || self.inner.db.snapshot().persist_metadata().map_err(int_err);
             match pages {
-                Some(pages) => pages.publish(persist)?,
+                Some(p) => p.publish(persist)?,
                 None => persist()?,
             }
         }
-        Ok(outcome)
+        Ok(out)
     }
-
     pub(super) fn revalidate_sealed_projections(&self, phase: ProjectionRefresh) -> bool {
         #[cfg(test)]
         REVALIDATE_SEALED_PROJECTIONS_CALLS.with(|c| c.set(c.get().saturating_add(1)));
-        let mut changed = false;
-        let db = self.db();
-        let registry = db.hypertables();
-        for spec in registry.list() {
+        let (mut changed, db) = (false, self.db());
+        let reg = db.hypertables();
+        for spec in reg.list() {
             let name = &spec.name;
-            let Some(contract) = db.collection_contract_arc(name) else {
+            let (Some(c), Some(mgr)) = (
+                db.collection_contract_arc(name),
+                db.store().get_collection(name),
+            ) else {
                 continue;
             };
             if spec.default_ttl_ns.is_some()
-                || !contract.append_only
-                || !contract
-                    .analytical_storage
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.columnar)
+                || !c.append_only
+                || !c.analytical_storage.as_ref().is_some_and(|a| a.columnar)
             {
                 continue;
             }
-            let Some(manager) = db.store().get_collection(name) else {
-                continue;
-            };
-            let backing = manager.has_backing().then(|| manager.backing_revision());
-            if registry.sql_projection(name).is_some_and(|p| {
-                p.source.ptr_eq(&Arc::downgrade(&manager))
+            let backing = mgr.has_backing().then(|| mgr.backing_revision());
+            if reg.sql_projection(name).is_some_and(|p| {
+                p.source.ptr_eq(&Arc::downgrade(&mgr))
                     && p.backing_revision == backing
-                    && p.revisions == manager.checkpoint_revisions()
+                    && p.revisions == mgr.checkpoint_revisions()
             }) {
                 hypertable_block_cache::note_projection_hit();
                 continue;
             }
-            let chunks = registry.show_chunks(name);
-            let has_sealed_columnar = chunks.iter().any(|c| c.sealed && c.columnar_page.is_some());
+            let chunks = reg.show_chunks(name);
+            let has_sealed_columnar = chunks.iter().any(is_sealed_col);
             let reopen_history =
                 matches!(phase, ProjectionRefresh::Reopen) && backing.is_some() && chunks.len() > 1;
             if chunks.is_empty()
                 || (!has_sealed_columnar && !reopen_history)
                 || chunks.iter().any(|c| c.ttl_override_ns.is_some())
-                || !chunks
-                    .windows(2)
-                    .all(|pair| pair[0].end_ns_exclusive <= pair[1].id.start_ns)
+                || !chunks_disjoint(&chunks)
                 || self.vcs_is_versioned(name).unwrap_or(true)
             {
                 continue;
             }
             if let Some((proof, seal)) =
-                verified_projection(self, registry, &spec, &chunks, &manager, &contract, phase)
+                verified_projection(self, reg, &spec, &chunks, &mgr, &c, phase)
             {
                 if let Some(seal) = seal {
-                    registry.remember_projection_seal(name, seal);
+                    reg.remember_projection_seal(name, seal);
                     changed = true;
                 }
-                registry.publish_sql_projection(name, proof);
+                reg.publish_sql_projection(name, proof);
             }
         }
         changed
     }
-
-    pub(super) fn find_wanted_value_types(&self, stopped: &std::sync::atomic::AtomicBool) {
+    pub(super) fn find_wanted_value_types(&self, stopped: &AtomicBool) {
         let db = self.db();
-        let registry = db.hypertables();
+        let reg = db.hypertables();
         let mut found = false;
-        for name in registry.take_wanted_value_types() {
-            let Some(projection) = registry.sql_projection(&name) else {
+        for name in reg.take_wanted_value_types() {
+            let Some(proj) = reg
+                .sql_projection(&name)
+                .filter(|p| p.value_types.is_none())
+            else {
                 continue;
             };
-            if projection.value_types.is_some() {
-                continue;
-            }
-            if let Some(types) = self.sealed_value_types(&name, &projection, stopped) {
-                if registry.remember_value_types(&name, &projection, types) {
+            if let Some(types) = self.sealed_value_types(&name, &proj, stopped) {
+                if reg.remember_value_types(&name, &proj, types) {
                     found = true;
                     self.invalidate_result_cache_for_table(&name);
                 }
             }
         }
-        if found
-            && self
-                .check_write(super::write_gate::WriteKind::Maintenance)
-                .is_ok()
-        {
+        if found && self.check_write(WriteKind::Maintenance).is_ok() {
             if let Err(error) = db.persist_metadata() {
                 tracing::warn!(%error, "saving the value types of a hypertable failed");
             }
         }
     }
-
-    fn sealed_value_types(
-        &self,
-        name: &str,
-        projection: &SqlProjection,
-        stopped: &std::sync::atomic::AtomicBool,
-    ) -> Option<SealedValueTypes> {
-        let store = self.db().store();
-        let manager = store.get_collection(name)?;
+    fn sealed_value_types(&self, name: &str, p: &SqlProjection, stop: &AtomicBool) -> Option<Svt> {
+        let st = self.db().store();
+        let mgr = st.get_collection(name)?;
         let rows = {
-            let _publication = store.vault_publication_lock.lock();
-            if !projection.source.ptr_eq(&Arc::downgrade(&manager))
-                || projection.backing_revision != Some(manager.backing_revision())
-                || manager.clean_backing_cut().is_none()
+            let _pub = st.vault_publication_lock.lock();
+            if !p.source.ptr_eq(&Arc::downgrade(&mgr))
+                || p.backing_revision != Some(mgr.backing_revision())
+                || mgr.clean_backing_cut().is_none()
             {
                 return None;
             }
-            manager.try_paged_physical_cursor().ok()??
+            mgr.try_paged_physical_cursor().ok()??
         };
-        let mut sum = ExactSumBound::new();
-        let mut read = 0u64;
+        let (mut sum, mut read) = (ExactSumBound::new(), 0u64);
         for row in rows {
-            if read.is_multiple_of(1024) && stopped.load(std::sync::atomic::Ordering::Acquire) {
+            if read.is_multiple_of(1024) && stop.load(std::sync::atomic::Ordering::Acquire) {
                 return None;
             }
-            let (entity, _) = row.ok()?;
-            sum.include_type(entity.data.as_row()?.get_field("value")?);
+            sum.include_type(row.ok()?.0.data.as_row()?.get_field("value")?);
             read += 1;
         }
-        (read == projection.rows).then(|| sum.types())
+        (read == p.rows).then(|| sum.types())
     }
-
     pub(crate) fn hypertable_metrics_counters(&self) -> (u64, u64, u64, u64) {
-        let snap = hypertable_block_cache::telemetry_snapshot();
+        let s = hypertable_block_cache::telemetry_snapshot();
         (
-            snap.zone_blocks_total(),
-            snap.zone_blocks_candidate_total(),
-            snap.projection_hits,
-            snap.projection_rebuilds,
+            s.zone_blocks_total(),
+            s.zone_blocks_candidate_total(),
+            s.projection_hits,
+            s.projection_rebuilds,
         )
     }
-
-    pub fn columnar_chunk_count(&self, collection: &str) -> usize {
+    pub fn columnar_chunk_count(&self, col: &str) -> usize {
         self.inner
             .db
             .snapshot()
             .hypertables()
-            .show_chunks(collection)
+            .show_chunks(col)
             .iter()
-            .filter(|meta| meta.columnar_page.is_some())
+            .filter(|m| m.columnar_page.is_some())
             .count()
     }
-
-    pub fn columnar_chunk_points(
-        &self,
-        collection: &str,
-        chunk_start_ns: u64,
-        start_ns: u64,
-        end_ns: u64,
-    ) -> Option<Vec<(u64, f64)>> {
-        if self.vcs_is_versioned(collection).ok()? {
+    fn columnar_chunk_bytes(&self, col: &str, start_ns: u64) -> Option<Vec<u8>> {
+        if self.vcs_is_versioned(col).ok()? {
             return None;
         }
-        let id = crate::storage::timeseries::ChunkId {
-            hypertable: collection.to_string(),
-            start_ns: chunk_start_ns,
+        let id = ChunkId {
+            hypertable: col.into(),
+            start_ns,
         };
-        let bytes = self.inner.db.snapshot().hypertables().columnar_block(&id)?;
-        let scan =
-            crate::storage::timeseries::chunk::query_column_block_range(&bytes, start_ns, end_ns)
-                .ok()?;
+        self.inner.db.snapshot().hypertables().columnar_block(&id)
+    }
+    pub fn columnar_chunk_points(
+        &self,
+        col: &str,
+        chunk: u64,
+        s: u64,
+        e: u64,
+    ) -> Option<Vec<(u64, f64)>> {
+        let scan = self.columnar_chunk_range_scan(col, chunk, s, e)?;
         Some(
             scan.points
                 .iter()
@@ -711,377 +619,281 @@ impl RedDBRuntime {
                 .collect(),
         )
     }
-
     pub fn columnar_chunk_range_scan(
         &self,
-        collection: &str,
-        chunk_start_ns: u64,
-        start_ns: u64,
-        end_ns: u64,
-    ) -> Option<crate::storage::timeseries::chunk::PrunedColumnScan> {
-        if self.vcs_is_versioned(collection).ok()? {
-            return None;
-        }
-        let id = crate::storage::timeseries::ChunkId {
-            hypertable: collection.to_string(),
-            start_ns: chunk_start_ns,
-        };
-        let bytes = self.inner.db.snapshot().hypertables().columnar_block(&id)?;
-        crate::storage::timeseries::chunk::query_column_block_range(&bytes, start_ns, end_ns).ok()
+        col: &str,
+        chunk: u64,
+        s: u64,
+        e: u64,
+    ) -> Option<PrunedColumnScan> {
+        let bytes = self.columnar_chunk_bytes(col, chunk)?;
+        chunk::query_column_block_range(&bytes, s, e).ok()
     }
-
     pub fn columnar_chunk_value_eq_scan(
         &self,
-        collection: &str,
-        chunk_start_ns: u64,
-        target: f64,
-    ) -> Option<crate::storage::timeseries::chunk::PrunedColumnScan> {
-        if self.vcs_is_versioned(collection).ok()? {
-            return None;
-        }
-        let id = crate::storage::timeseries::ChunkId {
-            hypertable: collection.to_string(),
-            start_ns: chunk_start_ns,
-        };
-        let bytes = self.inner.db.snapshot().hypertables().columnar_block(&id)?;
-        crate::storage::timeseries::chunk::query_column_block_value_eq(&bytes, target).ok()
+        c: &str,
+        ch: u64,
+        v: f64,
+    ) -> Option<PrunedColumnScan> {
+        let bytes = self.columnar_chunk_bytes(c, ch)?;
+        chunk::query_column_block_value_eq(&bytes, v).ok()
     }
-
-    pub fn read_bridge_points(
-        &self,
-        collection: &str,
-        start_ns: u64,
-        end_ns: u64,
-    ) -> RedDBResult<Vec<(u64, f64)>> {
-        use crate::storage::timeseries::ChunkFormat;
+    pub fn read_bridge_points(&self, col: &str, s: u64, e: u64) -> RedDBResult<Vec<(u64, f64)>> {
         use crate::storage::unified::column_block::{
             peek_column_block_version, COLUMN_BLOCK_VERSION_V1,
         };
-
         let db = self.db();
-        let registry = db.hypertables();
-        let spec = registry.get(collection);
-        if self.vcs_is_versioned(collection)? {
-            let mut points: Vec<_> = self
-                .scan_collection(collection, None, usize::MAX)?
+        let reg = db.hypertables();
+        let spec = reg.get(col);
+        if self.vcs_is_versioned(col)? {
+            let mut pts: Vec<_> = self
+                .scan_collection(col, None, usize::MAX)?
                 .items
                 .into_iter()
-                .filter_map(|entity| match entity.data {
-                    EntityData::TimeSeries(point) => Some((point.timestamp_ns, point.value)),
-                    EntityData::Row(row) => Some((
-                        row.get_field(&spec.as_ref()?.time_column)
+                .filter_map(|e| match e.data {
+                    EntityData::TimeSeries(p) => Some((p.timestamp_ns, p.value)),
+                    EntityData::Row(r) => Some((
+                        r.get_field(&spec.as_ref()?.time_column)
                             .and_then(field_as_u64)?,
-                        row.get_field("value").and_then(field_as_f64).unwrap_or(0.0),
+                        r.get_field("value").and_then(field_as_f64).unwrap_or(0.0),
                     )),
                     _ => None,
                 })
-                .filter(|(timestamp, _)| *timestamp >= start_ns && *timestamp <= end_ns)
+                .filter(|&(ts, _)| (s..=e).contains(&ts))
                 .collect();
-            points.sort_by_key(|(timestamp, _)| *timestamp);
-            return Ok(points);
+            pts.sort_by_key(|p| p.0);
+            return Ok(pts);
         }
-
         let Some(spec) = spec else {
             return Ok(Vec::new());
         };
-        let time_col = spec.time_column.clone();
-        let store = self.inner.db.snapshot().store();
-        let mut out: Vec<(u64, f64)> = Vec::new();
-        for meta in registry.show_chunks(collection) {
-            if meta.max_ts_ns < start_ns || meta.min_ts_ns > end_ns {
+        let st = self.inner.db.snapshot().store();
+        let mut out = Vec::new();
+        for meta in reg.show_chunks(col) {
+            if meta.max_ts_ns < s || meta.min_ts_ns > e {
                 continue;
             }
             match meta.format() {
                 ChunkFormat::ColumnarV1 => {
-                    let Some(bytes) = registry.columnar_block(&meta.id) else {
+                    let Some(bytes) = reg.columnar_block(&meta.id) else {
                         continue;
                     };
-                    match peek_column_block_version(&bytes) {
-                        Some(COLUMN_BLOCK_VERSION_V1) => {}
-                        Some(v) => {
-                            return Err(RedDBError::Internal(format!(
-                                "chunk {} @ {} carries unsupported columnar format version {v}",
-                                meta.id.hypertable, meta.id.start_ns
-                            )));
-                        }
-                        None => {
-                            return Err(RedDBError::Internal(format!(
-                                "chunk {} @ {} is flagged columnar but its block is not RDCC",
-                                meta.id.hypertable, meta.id.start_ns
-                            )));
-                        }
+                    let err = match peek_column_block_version(&bytes) {
+                        Some(COLUMN_BLOCK_VERSION_V1) => None,
+                        Some(v) => Some(format!("carries unsupported columnar format version {v}")),
+                        None => Some("is flagged columnar but its block is not RDCC".into()),
+                    };
+                    if let Some(msg) = err {
+                        let (ht, st_ns) = (&meta.id.hypertable, meta.id.start_ns);
+                        crate::bail!(Internal, "chunk {ht} @ {st_ns} {msg}");
                     }
-                    let scan = crate::storage::timeseries::chunk::query_column_block_range(
-                        &bytes, start_ns, end_ns,
-                    )
-                    .map_err(|err| {
-                        RedDBError::Internal(format!("columnar read-bridge decode failed: {err:?}"))
+                    let scan = chunk::query_column_block_range(&bytes, s, e).map_err(|err| {
+                        crate::err!(Internal, "columnar read-bridge decode failed: {err:?}")
                     })?;
                     out.extend(scan.points.iter().map(|p| (p.timestamp_ns, p.value)));
                 }
                 ChunkFormat::Row => {
-                    let Some(manager) = store.get_collection(collection) else {
+                    let Some(mgr) = st.get_collection(col) else {
                         continue;
                     };
-                    let chunk_start = meta.id.start_ns;
-                    let chunk_end = meta.end_ns_exclusive;
-                    out.extend(
-                        materialize_row_points(&manager, &time_col, chunk_start, chunk_end)?
-                            .into_iter()
-                            .filter(|(ts, _)| *ts >= start_ns && *ts <= end_ns),
-                    );
+                    let pts = materialize_row_points(
+                        &mgr,
+                        &spec.time_column,
+                        meta.id.start_ns,
+                        meta.end_ns_exclusive,
+                    )?;
+                    out.extend(pts.into_iter().filter(|&(ts, _)| (s..=e).contains(&ts)));
                 }
             }
         }
-        out.sort_by_key(|(ts, _)| *ts);
+        out.sort_by_key(|p| p.0);
         Ok(out)
     }
 }
 
-fn series_catalog_rows(
-    manager: &crate::storage::SegmentManager,
-    matches: impl Fn(&UnifiedEntity) -> bool,
-) -> RedDBResult<Vec<UnifiedEntity>> {
+fn table_row_entity<const N: usize>(col: &str, pairs: [(&str, Value); N]) -> Ue {
+    let fields = pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    Ue::new(
+        EntityId::new(0),
+        EntityKind::TableRow {
+            table: Arc::from(col),
+            row_id: 0,
+        },
+        EntityData::Row(RowData {
+            named: Some(Box::new(fields)),
+            ..Default::default()
+        }),
+    )
+}
+
+fn check_ceiling(col: &str, n: usize, max: usize) -> Res {
+    crate::bail_if!(
+        n >= max,
+        Query,
+        "timeseries collection '{col}' has reached its distinct series ceiling of {max}"
+    );
+    Ok(())
+}
+
+fn insert_series_row(st: &Store, col: &str, id: u64, m: &str, ct: &str) -> Res {
+    let e = table_row_entity(
+        TS_SERIES,
+        [
+            ("collection", Value::text(col)),
+            ("series_id", Value::UnsignedInteger(id)),
+            ("metric", Value::text(m)),
+            ("canonical_tags", Value::text(ct)),
+            ("tags", Value::Json(ct.as_bytes().to_vec())),
+        ],
+    );
+    st.insert_auto(TS_SERIES, e).map_err(int_err)?;
+    Ok(())
+}
+
+fn append_tag_series_id(st: &Store, mgr: &Mgr, e: &mut Ue, id: u64) -> Res {
+    let EntityData::Row(row) = &mut e.data else {
+        return Ok(());
+    };
+    let mut ids = row
+        .get_field("series_ids")
+        .map(series_ids_from_value)
+        .unwrap_or_default();
+    if !ids.contains(&id) {
+        ids.push(id);
+        ids.sort_unstable();
+        if let Some(named) = &mut row.named {
+            named.insert("series_ids".into(), series_ids_value(&ids));
+        }
+        mgr.update(e.clone()).map_err(int_err)?;
+        st.persist_entity_refs_to_pager_wal_only(TS_TAG_IDX, &[&*e])
+            .map_err(int_err)?;
+    }
+    Ok(())
+}
+
+fn new_tag_index_entity(col: &str, k: &str, v: &str, id: u64) -> Ue {
+    table_row_entity(
+        TS_TAG_IDX,
+        [
+            ("collection", Value::text(col)),
+            ("tag_key", Value::text(k)),
+            ("tag_value", Value::text(v)),
+            ("series_ids", series_ids_value(&[id])),
+        ],
+    )
+}
+
+fn for_each_series_row(mgr: &Mgr, col: &str, mut f: impl FnMut(&RowData) -> bool) -> Res {
+    mgr.try_for_each_entity(usize::MAX, |e| match e.data.as_row() {
+        Some(r) if row_text(r, "collection") == Some(col) => f(r),
+        _ => true,
+    })
+    .map_err(int_err)
+}
+
+fn catalog_rows(mgr: &Mgr, pred: impl Fn(&Ue) -> bool) -> Res<Vec<Ue>> {
     let mut rows = Vec::new();
-    manager
-        .try_for_each_entity(usize::MAX, |entity| {
-            if matches(entity) {
-                rows.push(entity.clone());
-            }
-            true
-        })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    mgr.try_for_each_entity(usize::MAX, |e| {
+        if pred(e) {
+            rows.push(e.clone());
+        }
+        true
+    })
+    .map_err(int_err)?;
     Ok(rows)
 }
 
 #[derive(Default)]
 pub(crate) struct TimeseriesBatchInterner {
     collections: HashMap<String, CollectionSeriesCache>,
-    tag_index: Option<HashMap<(String, String, String), UnifiedEntity>>,
+    tag_index: Option<HashMap<(String, String, String), Ue>>,
 }
 
 struct CollectionSeriesCache {
-    by_metric: HashMap<String, HashMap<String, u64>>,
-    next_id: u64,
-    count: usize,
+    inner: CachedSeriesCollection,
     ceiling: Option<usize>,
 }
 
 impl TimeseriesBatchInterner {
     pub(crate) fn intern(
         &mut self,
-        store: &crate::storage::unified::UnifiedStore,
-        collection: &str,
-        metric: &str,
+        st: &UnifiedStore,
+        col: &str,
+        m: &str,
         tags: &HashMap<String, String>,
     ) -> RedDBResult<u64> {
-        let canonical_tags = canonical_timeseries_tags(tags);
-        let _publication = store.vault_publication_lock.lock();
-        if !self.collections.contains_key(collection) {
-            let _ = store.get_or_create_collection(TIMESERIES_SERIES_COLLECTION);
-            let manager = store
-                .get_collection(TIMESERIES_SERIES_COLLECTION)
-                .ok_or_else(|| {
-                    RedDBError::Internal("timeseries series dictionary missing".to_string())
-                })?;
-            let mut by_metric: HashMap<String, HashMap<String, u64>> = HashMap::new();
-            let mut next_id = 0u64;
-            let mut count = 0usize;
-            manager
-                .try_for_each_entity(usize::MAX, |entity| {
-                    if let Some(row) = entity.data.as_row() {
-                        if row_text(row, "collection") == Some(collection) {
-                            count += 1;
-                            if let Some(existing_id) = row_u64(row, "series_id") {
-                                next_id = next_id.max(existing_id.saturating_add(1));
-                                if let (Some(m), Some(ct)) =
-                                    (row_text(row, "metric"), row_text(row, "canonical_tags"))
-                                {
-                                    by_metric
-                                        .entry(m.to_string())
-                                        .or_default()
-                                        .entry(ct.to_string())
-                                        .or_insert(existing_id);
-                                }
-                            }
-                        }
-                    }
-                    true
-                })
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let canonical = canonical_timeseries_tags(tags);
+        let _pub = st.vault_publication_lock.lock();
+        if !self.collections.contains_key(col) {
+            let mgr = st.get_or_create_collection(TS_SERIES);
+            let mut inner = CachedSeriesCollection::default();
+            for_each_series_row(&mgr, col, |r| {
+                inner.record_row(r);
+                true
+            })?;
             self.collections.insert(
-                collection.to_string(),
+                col.into(),
                 CollectionSeriesCache {
-                    by_metric,
-                    next_id,
-                    count,
+                    inner,
                     ceiling: None,
                 },
             );
         }
-
-        let cache = self
-            .collections
-            .get_mut(collection)
-            .expect("inserted collection series cache");
-        if let Some(&existing_id) = cache
-            .by_metric
-            .get(metric)
-            .and_then(|by_tags| by_tags.get(&canonical_tags))
-        {
-            return Ok(existing_id);
+        let cache = self.collections.get_mut(col).unwrap();
+        if let Some(id) = cache.inner.lookup(m, &canonical) {
+            return Ok(id);
         }
-
-        let ceiling = *cache
-            .ceiling
-            .get_or_insert_with(|| timeseries_max_series_per_collection(store, collection));
-        if cache.count >= ceiling {
-            return Err(RedDBError::Query(format!(
-                "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
-            )));
-        }
-
-        let series_id = cache.next_id;
-        let mut fields = HashMap::new();
-        fields.insert(
-            "collection".to_string(),
-            Value::text(collection.to_string()),
-        );
-        fields.insert("series_id".to_string(), Value::UnsignedInteger(series_id));
-        fields.insert("metric".to_string(), Value::text(metric.to_string()));
-        fields.insert(
-            "canonical_tags".to_string(),
-            Value::text(canonical_tags.clone()),
-        );
-        fields.insert("tags".to_string(), encoded_timeseries_tags_value(tags));
-
-        store
-            .insert_auto(
-                TIMESERIES_SERIES_COLLECTION,
-                UnifiedEntity::new(
-                    EntityId::new(0),
-                    EntityKind::TableRow {
-                        table: Arc::from(TIMESERIES_SERIES_COLLECTION),
-                        row_id: 0,
-                    },
-                    EntityData::Row(crate::storage::RowData {
-                        named: Some(Box::new(fields)),
-                        ..Default::default()
-                    }),
-                ),
-            )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
-
-        cache.next_id = series_id.saturating_add(1);
-        cache.count += 1;
-        cache
-            .by_metric
-            .entry(metric.to_string())
-            .or_default()
-            .insert(canonical_tags, series_id);
-
+        let ceiling = *cache.ceiling.get_or_insert_with(|| max_series_for(st, col));
+        check_ceiling(col, cache.inner.count, ceiling)?;
+        let id = cache.inner.next_id;
+        insert_series_row(st, col, id, m, &canonical)?;
+        cache.inner.insert_new(m, canonical, id);
         if !tags.is_empty() {
-            self.maintain_tag_index(store, collection, series_id, tags)?;
+            self.maintain_tag_index(st, col, id, tags)?;
         }
-
-        Ok(series_id)
+        Ok(id)
     }
-
-    fn maintain_tag_index(
-        &mut self,
-        store: &crate::storage::unified::UnifiedStore,
-        collection: &str,
-        series_id: u64,
-        tags: &HashMap<String, String>,
-    ) -> RedDBResult<()> {
-        let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
-        let manager = store
-            .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-            .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".to_string()))?;
-
-        if self.tag_index.is_none() {
-            let mut loaded = HashMap::new();
-            manager
-                .try_for_each_entity(usize::MAX, |entity| {
-                    if let Some(row) = entity.data.as_row() {
-                        if let (Some(c), Some(k), Some(v)) = (
-                            row_text(row, "collection"),
-                            row_text(row, "tag_key"),
-                            row_text(row, "tag_value"),
-                        ) {
-                            loaded
-                                .entry((c.to_string(), k.to_string(), v.to_string()))
-                                .or_insert_with(|| entity.clone());
-                        }
+    fn maintain_tag_index(&mut self, st: &Store, col: &str, id: u64, tags: &Tags) -> Res {
+        let mgr = st.get_or_create_collection(TS_TAG_IDX);
+        let idx = match &mut self.tag_index {
+            Some(idx) => idx,
+            slot @ None => {
+                let mut loaded = HashMap::new();
+                mgr.try_for_each_entity(usize::MAX, |e| {
+                    if let Some((c, k, v)) = e.data.as_row().and_then(|r| {
+                        Some((
+                            row_text(r, "collection")?,
+                            row_text(r, "tag_key")?,
+                            row_text(r, "tag_value")?,
+                        ))
+                    }) {
+                        loaded
+                            .entry((c.into(), k.into(), v.into()))
+                            .or_insert_with(|| e.clone());
                     }
                     true
                 })
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            self.tag_index = Some(loaded);
-        }
-        let tag_index = self.tag_index.as_mut().expect("loaded tag index");
-
-        for (tag_key, tag_value) in tags {
-            let key = (collection.to_string(), tag_key.clone(), tag_value.clone());
-            if let Some(entity) = tag_index.get_mut(&key) {
-                let EntityData::Row(row) = &mut entity.data else {
-                    continue;
-                };
-                let mut ids = row
-                    .get_field("series_ids")
-                    .map(series_ids_from_value)
-                    .unwrap_or_default();
-                if !ids.contains(&series_id) {
-                    ids.push(series_id);
-                    ids.sort_unstable();
-                    set_row_field(row, "series_ids", series_ids_value(&ids));
-                    manager
-                        .update(entity.clone())
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                    store
-                        .persist_entity_refs_to_pager_wal_only(
-                            TIMESERIES_TAG_INDEX_COLLECTION,
-                            &[entity],
-                        )
-                        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                }
+                .map_err(int_err)?;
+                slot.insert(loaded)
+            }
+        };
+        for (k, v) in tags {
+            let key = (col.into(), k.clone(), v.clone());
+            if let Some(e) = idx.get_mut(&key) {
+                append_tag_series_id(st, &mgr, e, id)?;
                 continue;
             }
-
-            let mut fields = HashMap::new();
-            fields.insert(
-                "collection".to_string(),
-                Value::text(collection.to_string()),
-            );
-            fields.insert("tag_key".to_string(), Value::text(tag_key.clone()));
-            fields.insert("tag_value".to_string(), Value::text(tag_value.clone()));
-            fields.insert("series_ids".to_string(), series_ids_value(&[series_id]));
-
-            let mut entity = UnifiedEntity::new(
-                EntityId::new(0),
-                EntityKind::TableRow {
-                    table: Arc::from(TIMESERIES_TAG_INDEX_COLLECTION),
-                    row_id: 0,
-                },
-                EntityData::Row(crate::storage::RowData {
-                    named: Some(Box::new(fields)),
-                    ..Default::default()
-                }),
-            );
-            let inserted_id = store
-                .insert_auto(TIMESERIES_TAG_INDEX_COLLECTION, entity.clone())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            entity.id = inserted_id;
-            tag_index.insert(key, entity);
+            let mut e = new_tag_index_entity(col, k, v, id);
+            e.id = st.insert_auto(TS_TAG_IDX, e.clone()).map_err(int_err)?;
+            idx.insert(key, e);
         }
-
         Ok(())
     }
 }
 
 pub(crate) struct TimeseriesSeriesCache {
     generation: Arc<()>,
-    stamp: crate::storage::unified::store::ConfigStamp,
+    stamp: Stamp,
     collections: HashMap<String, CachedSeriesCollection>,
 }
 
@@ -1092,35 +904,45 @@ struct CachedSeriesCollection {
     count: usize,
 }
 
-fn rebuild_timeseries_series_cache(
-    manager: &std::sync::Arc<crate::storage::unified::SegmentManager>,
-    stamp: crate::storage::unified::store::ConfigStamp,
-) -> RedDBResult<TimeseriesSeriesCache> {
-    let mut collections: HashMap<String, CachedSeriesCollection> = HashMap::new();
-    manager
-        .try_for_each_entity(usize::MAX, |entity| {
-            if let Some(row) = entity.data.as_row() {
-                if let Some(col) = row_text(row, "collection") {
-                    let entry = collections.entry(col.to_string()).or_default();
-                    entry.count += 1;
-                    if let Some(existing_id) = row_u64(row, "series_id") {
-                        entry.next_id = entry.next_id.max(existing_id.saturating_add(1));
-                        if let (Some(m), Some(ct)) =
-                            (row_text(row, "metric"), row_text(row, "canonical_tags"))
-                        {
-                            entry
-                                .by_metric
-                                .entry(m.to_string())
-                                .or_default()
-                                .entry(ct.to_string())
-                                .or_insert(existing_id);
-                        }
-                    }
-                }
+impl CachedSeriesCollection {
+    fn lookup(&self, metric: &str, canonical: &str) -> Option<u64> {
+        self.by_metric.get(metric)?.get(canonical).copied()
+    }
+    fn record_row(&mut self, row: &RowData) {
+        self.count += 1;
+        if let Some(id) = row_u64(row, "series_id") {
+            self.next_id = self.next_id.max(id.saturating_add(1));
+            if let (Some(m), Some(ct)) = (row_text(row, "metric"), row_text(row, "canonical_tags"))
+            {
+                self.by_metric
+                    .entry(m.into())
+                    .or_default()
+                    .entry(ct.into())
+                    .or_insert(id);
             }
-            true
-        })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        }
+    }
+    fn insert_new(&mut self, metric: &str, canonical: String, id: u64) {
+        self.next_id = self.next_id.max(id.saturating_add(1));
+        self.count += 1;
+        self.by_metric
+            .entry(metric.into())
+            .or_default()
+            .insert(canonical, id);
+    }
+}
+
+fn rebuild_series_cache(mgr: &Arc<Mgr>, stamp: Stamp) -> Res<TimeseriesSeriesCache> {
+    let mut collections: HashMap<String, CachedSeriesCollection> = HashMap::new();
+    mgr.try_for_each_entity(usize::MAX, |e| {
+        if let Some(r) = e.data.as_row() {
+            if let Some(col) = row_text(r, "collection") {
+                collections.entry(col.into()).or_default().record_row(r);
+            }
+        }
+        true
+    })
+    .map_err(int_err)?;
     Ok(TimeseriesSeriesCache {
         generation: Arc::new(()),
         stamp,
@@ -1157,57 +979,46 @@ struct ResolvedSeries {
 
 impl TimeseriesInsertBatch {
     const KEY_BYTES_MAX: usize = 1024;
-
     pub(super) fn prepare(
         &mut self,
         fields: Vec<(String, Value)>,
     ) -> RedDBResult<Option<&mut PreparedTimeseriesTags>> {
         use std::collections::hash_map::Entry;
         const TAG_SETS_MAX: usize = 64;
-
         let input = fields
             .into_iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("tags"));
-        let bytes = match input.map(|(_, value)| value) {
-            Some(Value::Json(bytes)) if bytes.len() <= Self::KEY_BYTES_MAX => bytes,
-            Some(Value::Text(text)) if text.len() <= Self::KEY_BYTES_MAX => {
-                text.as_bytes().to_vec()
-            }
+            .find(|(n, _)| n.eq_ignore_ascii_case("tags"));
+        let bytes = match input.map(|(_, v)| v) {
+            Some(Value::Json(b)) if b.len() <= Self::KEY_BYTES_MAX => b,
+            Some(Value::Text(t)) if t.len() <= Self::KEY_BYTES_MAX => t.as_bytes().to_vec(),
             None | Some(Value::Null) => b"{}".to_vec(),
             _ => return Ok(None),
         };
         let full = self.by_input.len() >= TAG_SETS_MAX;
         match self.by_input.entry(bytes) {
-            Entry::Occupied(entry) => Ok(Some(entry.into_mut())),
+            Entry::Occupied(e) => Ok(Some(e.into_mut())),
             Entry::Vacant(_) if full => Ok(None),
-            Entry::Vacant(entry) => {
-                let tags = super::impl_dml_support::parse_timeseries_tags_json(entry.key())?;
+            Entry::Vacant(e) => {
+                let tags = super::impl_dml_support::parse_timeseries_tags_json(e.key())?;
                 let key = TimeseriesInsertKey {
                     canonical: canonical_timeseries_tags(&tags),
                     series: None,
                 };
-                Ok(Some(entry.insert(PreparedTimeseriesTags { tags, key })))
+                Ok(Some(e.insert(PreparedTimeseriesTags { tags, key })))
             }
         }
     }
 }
 
 impl TimeseriesSeriesCache {
-    fn remember_series(
-        &self,
-        key: Option<&mut TimeseriesInsertKey>,
-        collection: &str,
-        metric: &str,
-        id: u64,
-    ) {
-        if let Some(key) = key {
-            if metric.len().max(collection.len()) > TimeseriesInsertBatch::KEY_BYTES_MAX {
-                return;
-            }
-            key.series = Some(ResolvedSeries {
+    fn remember_series(&self, key: Option<&mut TimeseriesInsertKey>, col: &str, m: &str, id: u64) {
+        if let Some(k) =
+            key.filter(|_| m.len().max(col.len()) <= TimeseriesInsertBatch::KEY_BYTES_MAX)
+        {
+            k.series = Some(ResolvedSeries {
                 generation: Arc::clone(&self.generation),
-                collection: collection.to_owned(),
-                metric: metric.to_owned(),
+                collection: col.to_owned(),
+                metric: m.to_owned(),
                 id,
             });
         }
@@ -1215,290 +1026,174 @@ impl TimeseriesSeriesCache {
 }
 
 pub(crate) fn intern_timeseries_series(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-    metric: &str,
+    st: &UnifiedStore,
+    col: &str,
+    m: &str,
     tags: &HashMap<String, String>,
 ) -> RedDBResult<u64> {
-    intern_timeseries_insert(store, collection, metric, tags, None)
+    intern_timeseries_insert(st, col, m, tags, None)
 }
 
 pub(super) fn intern_timeseries_insert(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-    metric: &str,
+    st: &UnifiedStore,
+    col: &str,
+    m: &str,
     tags: &HashMap<String, String>,
     key: Option<&mut TimeseriesInsertKey>,
 ) -> RedDBResult<u64> {
     let encoded;
-    let canonical_tags = if let Some(key) = &key {
-        key.canonical.as_str()
-    } else {
-        encoded = canonical_timeseries_tags(tags);
-        &encoded
+    let canonical = match &key {
+        Some(k) => k.canonical.as_str(),
+        None => {
+            encoded = canonical_timeseries_tags(tags);
+            &encoded
+        }
     };
-    if let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) {
-        let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
-        if let Some(cache) = store.timeseries_series_cache.read().as_ref() {
-            if cache.stamp == stamp {
-                if let Some(series) = key.as_ref().and_then(|key| key.series.as_ref()) {
-                    if Arc::ptr_eq(&series.generation, &cache.generation)
-                        && series.collection == collection
-                        && series.metric == metric
-                    {
-                        #[cfg(test)]
-                        INSERT_SERIES_HITS.with(|hits| hits.set(hits.get() + 1));
-                        return Ok(series.id);
-                    }
-                }
-                if let Some(&existing_id) = cache
-                    .collections
-                    .get(collection)
-                    .and_then(|c| c.by_metric.get(metric))
-                    .and_then(|by_tags| by_tags.get(canonical_tags))
+    if let Some(mgr) = st.get_collection(TS_SERIES) {
+        let stamp = Store::collection_stamp(&mgr);
+        if let Some(c) = st
+            .timeseries_series_cache
+            .read()
+            .as_ref()
+            .filter(|c| c.stamp == stamp)
+        {
+            if let Some(s) = key.as_ref().and_then(|k| k.series.as_ref()) {
+                if Arc::ptr_eq(&s.generation, &c.generation) && s.collection == col && s.metric == m
                 {
-                    cache.remember_series(key, collection, metric, existing_id);
-                    return Ok(existing_id);
+                    #[cfg(test)]
+                    INSERT_SERIES_HITS.with(|h| h.set(h.get() + 1));
+                    return Ok(s.id);
                 }
+            }
+            if let Some(id) = c
+                .collections
+                .get(col)
+                .and_then(|cc| cc.lookup(m, canonical))
+            {
+                c.remember_series(key, col, m, id);
+                return Ok(id);
             }
         }
     }
-
-    let _ = store.get_or_create_collection(TIMESERIES_SERIES_COLLECTION);
-    let manager = store
-        .get_collection(TIMESERIES_SERIES_COLLECTION)
-        .ok_or_else(|| RedDBError::Internal("timeseries series dictionary missing".to_string()))?;
-    let _publication = store.vault_publication_lock.lock();
-    let stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
-    let (next_id, current_count) = {
-        let mut cache_guard = store.timeseries_series_cache.write();
-        let needs_rebuild = cache_guard
-            .as_ref()
-            .is_none_or(|cache| cache.stamp != stamp);
-        if needs_rebuild {
-            *cache_guard = Some(rebuild_timeseries_series_cache(&manager, stamp)?);
+    let mgr = st.get_or_create_collection(TS_SERIES);
+    let _pub = st.vault_publication_lock.lock();
+    let stamp = Store::collection_stamp(&mgr);
+    let (series_id, count) = {
+        let mut guard = st.timeseries_series_cache.write();
+        if guard.as_ref().is_none_or(|c| c.stamp != stamp) {
+            *guard = Some(rebuild_series_cache(&mgr, stamp)?);
         }
-        let cache = cache_guard.as_ref().expect("populated series cache");
-        if let Some(col_cache) = cache.collections.get(collection) {
-            if let Some(&existing_id) = col_cache
-                .by_metric
-                .get(metric)
-                .and_then(|by_tags| by_tags.get(canonical_tags))
-            {
-                cache.remember_series(key, collection, metric, existing_id);
-                return Ok(existing_id);
+        let cache = guard.as_ref().unwrap();
+        if let Some(cc) = cache.collections.get(col) {
+            if let Some(id) = cc.lookup(m, canonical) {
+                cache.remember_series(key, col, m, id);
+                return Ok(id);
             }
-            (col_cache.next_id, col_cache.count)
+            (cc.next_id, cc.count)
         } else {
             (0, 0)
         }
     };
-
-    let ceiling = timeseries_max_series_per_collection(store, collection);
-    if current_count >= ceiling {
-        return Err(RedDBError::Query(format!(
-            "timeseries collection '{collection}' has reached its distinct series ceiling of {ceiling}"
-        )));
-    }
-
-    let series_id = next_id;
-    let mut fields = HashMap::new();
-    fields.insert(
-        "collection".to_string(),
-        Value::text(collection.to_string()),
-    );
-    fields.insert("series_id".to_string(), Value::UnsignedInteger(series_id));
-    fields.insert("metric".to_string(), Value::text(metric.to_string()));
-    fields.insert("canonical_tags".to_string(), Value::text(canonical_tags));
-    fields.insert(
-        "tags".to_string(),
-        Value::Json(canonical_tags.as_bytes().to_vec()),
-    );
-
-    store
-        .insert_auto(
-            TIMESERIES_SERIES_COLLECTION,
-            UnifiedEntity::new(
-                EntityId::new(0),
-                EntityKind::TableRow {
-                    table: Arc::from(TIMESERIES_SERIES_COLLECTION),
-                    row_id: 0,
-                },
-                EntityData::Row(crate::storage::RowData {
-                    named: Some(Box::new(fields)),
-                    ..Default::default()
-                }),
-            ),
-        )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-
-    maintain_timeseries_tag_index(store, collection, series_id, tags)?;
-    let post_stamp = crate::storage::unified::UnifiedStore::collection_stamp(&manager);
-    let mut cache_guard = store.timeseries_series_cache.write();
-    if let Some(cache) = cache_guard.as_mut() {
-        let entry = cache.collections.entry(collection.to_string()).or_default();
-        entry.next_id = entry.next_id.max(series_id.saturating_add(1));
-        entry.count += 1;
-        entry
-            .by_metric
-            .entry(metric.to_string())
+    check_ceiling(col, count, max_series_for(st, col))?;
+    insert_series_row(st, col, series_id, m, canonical)?;
+    maintain_tag_index_rows(st, col, series_id, tags)?;
+    let post_stamp = Store::collection_stamp(&mgr);
+    if let Some(c) = st.timeseries_series_cache.write().as_mut() {
+        c.collections
+            .entry(col.into())
             .or_default()
-            .insert(canonical_tags.to_owned(), series_id);
-        cache.stamp = post_stamp;
-        cache.remember_series(key, collection, metric, series_id);
+            .insert_new(m, canonical.into(), series_id);
+        c.stamp = post_stamp;
+        c.remember_series(key, col, m, series_id);
     }
-
     Ok(series_id)
 }
 
 pub(crate) fn timeseries_tag_index_series_candidates(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
+    st: &UnifiedStore,
+    col: &str,
     filter: &Filter,
 ) -> Option<HashSet<u64>> {
+    let rec = |f| timeseries_tag_index_series_candidates(st, col, f);
     match filter {
-        Filter::Compare { field, op, value } if *op == CompareOp::Eq => {
-            let tag_key = timeseries_tag_field(field)?;
-            let tag_values = value_to_tag_index_texts(value)?;
-            lookup_timeseries_tag_index(store, collection, tag_key, &tag_values)
-        }
+        Filter::Compare {
+            field,
+            op: CompareOp::Eq,
+            value,
+        } => lookup_tag_index(
+            st,
+            col,
+            timeseries_tag_field(field)?,
+            &value_to_tag_index_texts(value)?,
+        ),
         Filter::In { field, values } => {
-            let tag_key = timeseries_tag_field(field)?;
-            let tag_values = values
+            let key = timeseries_tag_field(field)?;
+            let vs: Vec<_> = values
                 .iter()
                 .map(value_to_tag_index_texts)
                 .collect::<Option<Vec<_>>>()?
                 .into_iter()
                 .flatten()
-                .collect::<Vec<_>>();
-            lookup_timeseries_tag_index(store, collection, tag_key, &tag_values)
+                .collect();
+            lookup_tag_index(st, col, key, &vs)
         }
-        Filter::And(left, right) => {
-            match (
-                timeseries_tag_index_series_candidates(store, collection, left),
-                timeseries_tag_index_series_candidates(store, collection, right),
-            ) {
-                (Some(left), Some(right)) => {
-                    Some(left.intersection(&right).copied().collect::<HashSet<_>>())
-                }
-                (Some(candidates), None) | (None, Some(candidates)) => Some(candidates),
-                (None, None) => None,
-            }
-        }
-        Filter::Or(left, right) => {
-            let mut left = timeseries_tag_index_series_candidates(store, collection, left)?;
-            let right = timeseries_tag_index_series_candidates(store, collection, right)?;
-            left.extend(right);
-            Some(left)
+        Filter::And(l, r) => match (rec(l), rec(r)) {
+            (Some(a), Some(b)) => Some(a.intersection(&b).copied().collect()),
+            (Some(c), None) | (None, Some(c)) => Some(c),
+            (None, None) => None,
+        },
+        Filter::Or(l, r) => {
+            let mut a = rec(l)?;
+            a.extend(rec(r)?);
+            Some(a)
         }
         _ => None,
     }
 }
 
 pub(crate) fn strip_indexed_timeseries_tag_filter(filter: &Filter) -> Option<Filter> {
+    let rec = strip_indexed_timeseries_tag_filter;
     match filter {
-        Filter::Compare { field, op, value }
-            if *op == CompareOp::Eq
-                && timeseries_tag_field(field).is_some()
-                && value_to_tag_index_texts(value).is_some() =>
-        {
+        Filter::Compare {
+            field,
+            op: CompareOp::Eq,
+            value,
+        } if timeseries_tag_field(field).is_some() && value_to_tag_index_texts(value).is_some() => {
             None
         }
         Filter::In { field, values }
             if timeseries_tag_field(field).is_some()
-                && values
-                    .iter()
-                    .all(|value| value_to_tag_index_texts(value).is_some()) =>
+                && values.iter().all(|v| value_to_tag_index_texts(v).is_some()) =>
         {
             None
         }
-        Filter::And(left, right) => match (
-            strip_indexed_timeseries_tag_filter(left),
-            strip_indexed_timeseries_tag_filter(right),
-        ) {
-            (Some(left), Some(right)) => Some(Filter::And(Box::new(left), Box::new(right))),
-            (Some(filter), None) | (None, Some(filter)) => Some(filter),
+        Filter::And(l, r) => match (rec(l), rec(r)) {
+            (Some(a), Some(b)) => Some(Filter::And(Box::new(a), Box::new(b))),
+            (Some(f), None) | (None, Some(f)) => Some(f),
             (None, None) => None,
         },
         _ => Some(filter.clone()),
     }
 }
 
-fn maintain_timeseries_tag_index(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-    series_id: u64,
-    tags: &HashMap<String, String>,
-) -> RedDBResult<()> {
-    let _ = store.get_or_create_collection(TIMESERIES_TAG_INDEX_COLLECTION);
-    let manager = store
-        .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-        .ok_or_else(|| RedDBError::Internal("timeseries tag index missing".to_string()))?;
-
-    for (tag_key, tag_value) in tags {
-        let existing = series_catalog_rows(&manager, |entity| {
-            tag_index_row_matches(entity, collection, tag_key, tag_value)
-        })?
-        .into_iter()
-        .next();
-
-        if let Some(mut entity) = existing {
-            let EntityData::Row(row) = &mut entity.data else {
-                continue;
-            };
-            let mut ids = row
-                .get_field("series_ids")
-                .map(series_ids_from_value)
-                .unwrap_or_default();
-            if !ids.contains(&series_id) {
-                ids.push(series_id);
-                ids.sort_unstable();
-                set_row_field(row, "series_ids", series_ids_value(&ids));
-                manager
-                    .update(entity.clone())
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-                store
-                    .persist_entity_refs_to_pager_wal_only(
-                        TIMESERIES_TAG_INDEX_COLLECTION,
-                        &[&entity],
-                    )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
-            }
+fn maintain_tag_index_rows(st: &Store, col: &str, id: u64, tags: &Tags) -> Res {
+    let mgr = st.get_or_create_collection(TS_TAG_IDX);
+    for (k, v) in tags {
+        if let Some(mut e) = catalog_rows(&mgr, |e| tag_index_row_matches(e, col, k, v))?
+            .into_iter()
+            .next()
+        {
+            append_tag_series_id(st, &mgr, &mut e, id)?;
             continue;
         }
-
-        let mut fields = HashMap::new();
-        fields.insert(
-            "collection".to_string(),
-            Value::text(collection.to_string()),
-        );
-        fields.insert("tag_key".to_string(), Value::text(tag_key.clone()));
-        fields.insert("tag_value".to_string(), Value::text(tag_value.clone()));
-        fields.insert("series_ids".to_string(), series_ids_value(&[series_id]));
-
-        store
-            .insert_auto(
-                TIMESERIES_TAG_INDEX_COLLECTION,
-                UnifiedEntity::new(
-                    EntityId::new(0),
-                    EntityKind::TableRow {
-                        table: Arc::from(TIMESERIES_TAG_INDEX_COLLECTION),
-                        row_id: 0,
-                    },
-                    EntityData::Row(crate::storage::RowData {
-                        named: Some(Box::new(fields)),
-                        ..Default::default()
-                    }),
-                ),
-            )
-            .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        let e = new_tag_index_entity(col, k, v, id);
+        st.insert_auto(TS_TAG_IDX, e).map_err(int_err)?;
     }
-
     Ok(())
 }
 
 pub(crate) struct TimeseriesTagCache {
-    owner: std::sync::Weak<crate::storage::SegmentManager>,
+    owner: std::sync::Weak<Mgr>,
     revisions: SeriesRevision,
     collection: String,
     index: Option<Arc<SeriesTags>>,
@@ -1514,270 +1209,202 @@ struct SeriesRevision {
 }
 
 impl SeriesRevision {
-    fn of(manager: &crate::storage::SegmentManager) -> Self {
+    fn of(m: &Mgr) -> Self {
         Self {
-            segments: manager.checkpoint_revisions(),
-            backing: manager.backing_revision(),
-            removed: manager.backing_removed_count(),
-            rows: manager.count(),
-            read_limit: manager.backing_read_bytes_max(),
+            segments: m.checkpoint_revisions(),
+            backing: m.backing_revision(),
+            removed: m.backing_removed_count(),
+            rows: m.count(),
+            read_limit: m.backing_read_bytes_max(),
         }
     }
 }
 
 #[derive(Default)]
 struct SeriesTags {
-    by_id: HashMap<u64, HashMap<String, String>>,
+    by_id: HashMap<u64, Tags>,
     by_key: HashMap<String, HashMap<String, Vec<u64>>>,
 }
 
-fn cached_series_tags(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-) -> Option<Arc<SeriesTags>> {
+fn cached_series_tags(st: &Store, col: &str) -> Option<Arc<SeriesTags>> {
     const MAX_SERIES: usize = 8192;
     const MAX_LABELS: usize = 16384;
     const MAX_BYTES: usize = 1024 * 1024;
-
-    let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
-    if manager.count() > MAX_SERIES || collection.len() > 1024 {
+    let mgr = st.get_collection(TS_SERIES)?;
+    if mgr.count() > MAX_SERIES || col.len() > 1024 {
         return None;
     }
-    let revisions = SeriesRevision::of(&manager);
-    if revisions.segments.len() > 1024 {
+    let rev = SeriesRevision::of(&mgr);
+    if rev.segments.len() > 1024 {
         return None;
     }
-    if let Some(cached) = store.timeseries_tag_cache.read().as_ref() {
-        if cached.owner.as_ptr() == Arc::as_ptr(&manager)
-            && cached.revisions == revisions
-            && cached.collection == collection
-        {
-            return cached.index.clone();
+    if let Some(c) = st.timeseries_tag_cache.read().as_ref() {
+        if c.owner.as_ptr() == Arc::as_ptr(&mgr) && c.revisions == rev && c.collection == col {
+            return c.index.clone();
         }
     }
-
-    let mut index = SeriesTags::default();
-    let mut labels = 0;
-    let mut bytes = 0;
-    let mut complete = true;
-    manager
-        .try_for_each_entity(usize::MAX, |entity| {
-            let Some(row) = entity
-                .data
-                .as_row()
-                .filter(|row| row_text(row, "collection") == Some(collection))
+    let (mut idx, mut labels, mut bytes, mut complete) = (SeriesTags::default(), 0, 0, true);
+    for_each_series_row(&mgr, col, |row| {
+        let parsed = (|| {
+            let (id, raw @ Value::Json(enc)) = (row_u64(row, "series_id")?, row.get_field("tags")?)
             else {
-                return true;
+                return None;
             };
-            let (Some(id), Some(raw @ Value::Json(encoded))) =
-                (row_u64(row, "series_id"), row.get_field("tags"))
-            else {
-                complete = false;
-                return false;
-            };
-            if index.by_id.len() >= MAX_SERIES
-                || encoded.len() > MAX_BYTES - bytes
-                || index.by_id.contains_key(&id)
+            if idx.by_id.len() >= MAX_SERIES
+                || enc.len() > MAX_BYTES - bytes
+                || idx.by_id.contains_key(&id)
             {
-                complete = false;
-                return false;
+                return None;
             }
-            bytes += encoded.len();
-            let Some(tags) = encoded_tags_from_value(raw) else {
-                complete = false;
-                return false;
-            };
+            bytes += enc.len();
+            let tags = encoded_tags_from_value(raw)?;
             labels += tags.len();
-            if labels > MAX_LABELS {
-                complete = false;
-                return false;
-            }
-            for (key, value) in &tags {
-                index
-                    .by_key
-                    .entry(key.clone())
-                    .or_default()
-                    .entry(value.clone())
-                    .or_default()
-                    .push(id);
-            }
-            index.by_id.insert(id, tags);
-            true
-        })
-        .ok()?;
-    if revisions != SeriesRevision::of(&manager)
-        || !Arc::ptr_eq(
-            &manager,
-            &store.get_collection(TIMESERIES_SERIES_COLLECTION)?,
-        )
-    {
+            (labels <= MAX_LABELS).then_some((id, tags))
+        })();
+        let Some((id, tags)) = parsed else {
+            complete = false;
+            return false;
+        };
+        for (k, v) in &tags {
+            idx.by_key
+                .entry(k.clone())
+                .or_default()
+                .entry(v.clone())
+                .or_default()
+                .push(id);
+        }
+        idx.by_id.insert(id, tags);
+        true
+    })
+    .ok()?;
+    if rev != SeriesRevision::of(&mgr) || !Arc::ptr_eq(&mgr, &st.get_collection(TS_SERIES)?) {
         return None;
     }
-    let index = complete.then(|| Arc::new(index));
-    *store.timeseries_tag_cache.write() = Some(TimeseriesTagCache {
-        owner: Arc::downgrade(&manager),
-        collection: collection.to_owned(),
-        revisions,
+    let index = complete.then(|| Arc::new(idx));
+    *st.timeseries_tag_cache.write() = Some(TimeseriesTagCache {
+        owner: Arc::downgrade(&mgr),
+        collection: col.into(),
+        revisions: rev,
         index: index.clone(),
     });
     index
 }
 
-fn lookup_timeseries_tag_index(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-    tag_key: &str,
-    tag_values: &[String],
-) -> Option<HashSet<u64>> {
-    let wanted = tag_values
-        .iter()
-        .map(String::as_str)
-        .collect::<HashSet<_>>();
-    if let Some(index) = cached_series_tags(store, collection) {
-        let mut ids = HashSet::new();
-        if let Some(values) = index.by_key.get(tag_key) {
-            for value in wanted {
-                if let Some(matching) = values.get(value) {
-                    ids.extend(matching.iter().copied());
-                }
-            }
-        }
-        return Some(ids);
+fn lookup_tag_index(st: &Store, col: &str, k: &str, vs: &[String]) -> Option<HashSet<u64>> {
+    let wanted: HashSet<&str> = vs.iter().map(String::as_str).collect();
+    if let Some(index) = cached_series_tags(st, col) {
+        return Some(index.by_key.get(k).map_or_else(HashSet::new, |vals| {
+            wanted
+                .into_iter()
+                .filter_map(|v| vals.get(v))
+                .flatten()
+                .copied()
+                .collect()
+        }));
     }
-    let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
-    let mut ids = HashSet::new();
-    let mut complete = true;
-    manager
-        .try_for_each_entity(usize::MAX, |entity| {
-            let Some(row) = entity
-                .data
-                .as_row()
-                .filter(|row| row_text(row, "collection") == Some(collection))
-            else {
-                return true;
-            };
-            let (Some(id), Some(tags)) = (
-                row_u64(row, "series_id"),
-                row.get_field("tags").and_then(encoded_tags_from_value),
-            ) else {
-                complete = false;
-                return false;
-            };
-            if tags
-                .get(tag_key)
-                .is_some_and(|v| wanted.contains(v.as_str()))
-            {
-                ids.insert(id);
-            }
-            true
-        })
-        .ok()?;
+    let mgr = st.get_collection(TS_SERIES)?;
+    let (mut ids, mut complete) = (HashSet::new(), true);
+    for_each_series_row(&mgr, col, |row| {
+        let (Some(id), Some(tags)) = (
+            row_u64(row, "series_id"),
+            row.get_field("tags").and_then(encoded_tags_from_value),
+        ) else {
+            complete = false;
+            return false;
+        };
+        if tags.get(k).is_some_and(|v| wanted.contains(v.as_str())) {
+            ids.insert(id);
+        }
+        true
+    })
+    .ok()?;
     complete.then_some(ids)
 }
 
 fn timeseries_tag_field(field: &FieldRef) -> Option<&str> {
     match field {
         FieldRef::TableColumn { table, column } if table == "tags" && !column.is_empty() => {
-            Some(column.as_str())
+            Some(column)
         }
         FieldRef::TableColumn { column, .. } => {
-            column.strip_prefix("tags.").filter(|key| !key.is_empty())
+            column.strip_prefix("tags.").filter(|k| !k.is_empty())
         }
         _ => None,
     }
 }
 
 fn value_to_tag_index_texts(value: &Value) -> Option<Vec<String>> {
-    match value {
-        Value::Text(value) => {
-            let raw = value.to_string();
-            let encoded = encoded_json_tag_probe(&raw);
-            if encoded == raw {
-                Some(vec![raw])
-            } else {
-                Some(vec![raw, encoded])
-            }
-        }
-        _ => None,
+    let Value::Text(v) = value else { return None };
+    let mut out = vec![v.to_string()];
+    let enc = encoded_json_tag_probe(&out[0]);
+    if enc != out[0] {
+        out.push(enc);
     }
+    Some(out)
 }
 
 fn encoded_json_tag_probe(value: &str) -> String {
-    let mut encoded = String::new();
-    encoded.push(crate::runtime::query_exec::TIMESERIES_TAG_JSON_PREFIX);
-    encoded.push_str(&crate::json::Value::String(value.to_string()).to_string_compact());
-    encoded
+    format!(
+        "{}{}",
+        super::query_exec::TIMESERIES_TAG_JSON_PREFIX,
+        crate::json::Value::String(value.into()).to_string_compact()
+    )
 }
 
-fn tag_index_row_matches(
-    entity: &UnifiedEntity,
-    collection: &str,
-    tag_key: &str,
-    tag_value: &str,
-) -> bool {
-    entity.data.as_row().is_some_and(|row| {
-        row_text(row, "collection").is_some_and(|value| value == collection)
-            && row_text(row, "tag_key").is_some_and(|value| value == tag_key)
-            && row_text(row, "tag_value").is_some_and(|value| value == tag_value)
+fn tag_index_row_matches(e: &UnifiedEntity, col: &str, key: &str, val: &str) -> bool {
+    e.data.as_row().is_some_and(|r| {
+        row_text(r, "collection") == Some(col)
+            && row_text(r, "tag_key") == Some(key)
+            && row_text(r, "tag_value") == Some(val)
     })
 }
 
 fn series_ids_value(ids: &[u64]) -> Value {
-    Value::Array(
-        ids.iter()
-            .copied()
-            .map(Value::UnsignedInteger)
-            .collect::<Vec<_>>(),
-    )
+    Value::Array(ids.iter().copied().map(Value::UnsignedInteger).collect())
+}
+
+fn nonneg_u64(v: &Value) -> Option<u64> {
+    match v {
+        Value::UnsignedInteger(n) => Some(*n),
+        Value::Integer(n) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    }
 }
 
 fn series_ids_from_value(value: &Value) -> Vec<u64> {
-    let Value::Array(values) = value else {
-        return Vec::new();
-    };
-    values
-        .iter()
-        .filter_map(|value| match value {
-            Value::UnsignedInteger(value) => Some(*value),
-            Value::Integer(value) if *value >= 0 => Some(*value as u64),
-            _ => None,
-        })
-        .collect()
-}
-
-fn set_row_field(row: &mut crate::storage::RowData, name: &str, value: Value) {
-    if let Some(named) = &mut row.named {
-        named.insert(name.to_string(), value);
+    match value {
+        Value::Array(vals) => vals.iter().filter_map(nonneg_u64).collect(),
+        _ => Vec::new(),
     }
 }
 
 pub(crate) fn hydrate_timeseries_entity_ref<'a>(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     entity: &'a UnifiedEntity,
-) -> std::borrow::Cow<'a, UnifiedEntity> {
+) -> Cow<'a, UnifiedEntity> {
     let EntityData::TimeSeries(point) = &entity.data else {
-        return std::borrow::Cow::Borrowed(entity);
+        return Cow::Borrowed(entity);
     };
     if !point.tags.is_empty() {
-        return std::borrow::Cow::Borrowed(entity);
+        return Cow::Borrowed(entity);
     }
-    let Some(series_id) = point.series_id else {
-        return std::borrow::Cow::Borrowed(entity);
-    };
-    let Some(tags) = kept_series_tags(store, entity.kind.collection(), series_id) else {
-        return std::borrow::Cow::Borrowed(entity);
+    let Some(tags) = point
+        .series_id
+        .and_then(|id| kept_series_tags(store, entity.kind.collection(), id))
+    else {
+        return Cow::Borrowed(entity);
     };
     let mut hydrated = entity.clone();
-    if let EntityData::TimeSeries(point) = &mut hydrated.data {
-        point.tags = tags;
+    if let EntityData::TimeSeries(p) = &mut hydrated.data {
+        p.tags = tags;
     }
-    std::borrow::Cow::Owned(hydrated)
+    Cow::Owned(hydrated)
 }
 
 const KEPT_SERIES_MAX: usize = 4096;
 
 pub(crate) fn kept_series_tags(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     series_id: u64,
 ) -> Option<HashMap<String, String>> {
@@ -1785,7 +1412,7 @@ pub(crate) fn kept_series_tags(
         return index.by_id.get(&series_id).cloned();
     }
     struct Kept {
-        manager: std::sync::Weak<crate::storage::SegmentManager>,
+        manager: std::sync::Weak<SegmentManager>,
         revisions: SeriesRevision,
         collection: String,
         tags: lru::LruCache<u64, HashMap<String, String>>,
@@ -1793,19 +1420,18 @@ pub(crate) fn kept_series_tags(
     thread_local! {
         static KEPT: std::cell::RefCell<Option<Kept>> = const { std::cell::RefCell::new(None) };
     }
-
-    let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
-    let revisions = SeriesRevision::of(&manager);
+    let mgr = store.get_collection(TS_SERIES)?;
+    let rev = SeriesRevision::of(&mgr);
     let known = KEPT.with_borrow_mut(|kept| {
-        if !kept.as_ref().is_some_and(|kept| {
-            kept.manager.as_ptr() == Arc::as_ptr(&manager)
-                && kept.revisions == revisions
-                && kept.collection == collection
+        if !kept.as_ref().is_some_and(|k| {
+            k.manager.as_ptr() == Arc::as_ptr(&mgr)
+                && k.revisions == rev
+                && k.collection == collection
         }) {
             *kept = Some(Kept {
-                manager: Arc::downgrade(&manager),
-                revisions: revisions.clone(),
-                collection: collection.to_string(),
+                manager: Arc::downgrade(&mgr),
+                revisions: rev.clone(),
+                collection: collection.into(),
                 tags: lru::LruCache::new(std::num::NonZeroUsize::new(KEPT_SERIES_MAX)?),
             });
         }
@@ -1815,134 +1441,120 @@ pub(crate) fn kept_series_tags(
         return known;
     }
     let tags = resolve_timeseries_series_tags(store, collection, series_id)?;
-    KEPT.with_borrow_mut(|kept| {
-        if let Some(kept) = kept {
-            kept.tags.put(series_id, tags.clone());
+    KEPT.with_borrow_mut(|k| {
+        if let Some(k) = k {
+            k.tags.put(series_id, tags.clone());
         }
     });
     Some(tags)
 }
 
 pub(crate) fn load_timeseries_series_tags_map(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
 ) -> RedDBResult<HashMap<u64, HashMap<String, String>>> {
     let mut map = HashMap::new();
-    let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) else {
+    let Some(mgr) = store.get_collection(TS_SERIES) else {
         return Ok(map);
     };
-    manager
-        .try_for_each_entity(usize::MAX, |entity| {
-            if let Some(row) = entity.data.as_row() {
-                if row_text(row, "collection") == Some(collection) {
-                    if let (Some(series_id), Some(tags)) = (
-                        row_u64(row, "series_id"),
-                        row.get_field("tags").and_then(encoded_tags_from_value),
-                    ) {
-                        map.entry(series_id).or_insert(tags);
-                    }
-                }
-            }
-            true
-        })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+    for_each_series_row(&mgr, collection, |row| {
+        if let (Some(id), Some(tags)) = (
+            row_u64(row, "series_id"),
+            row.get_field("tags").and_then(encoded_tags_from_value),
+        ) {
+            map.entry(id).or_insert(tags);
+        }
+        true
+    })?;
     Ok(map)
 }
 
 pub(crate) fn resolve_timeseries_series_tags(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     series_id: u64,
 ) -> Option<HashMap<String, String>> {
-    let manager = store.get_collection(TIMESERIES_SERIES_COLLECTION)?;
-    let rows = series_catalog_rows(&manager, |entity| {
-        entity.data.as_row().is_some_and(|row| {
-            row_text(row, "collection").is_some_and(|value| value == collection)
-                && row_u64(row, "series_id") == Some(series_id)
-        })
+    let mgr = store.get_collection(TS_SERIES)?;
+    let mut found = None;
+    for_each_series_row(&mgr, collection, |row| {
+        if row_u64(row, "series_id") == Some(series_id) {
+            if let Some(tags) = row.get_field("tags").and_then(encoded_tags_from_value) {
+                found = Some(tags);
+                return false;
+            }
+        }
+        true
     })
     .ok()?;
-    rows.iter()
-        .filter_map(|entity| entity.data.as_row())
-        .find_map(|row| row.get_field("tags").and_then(encoded_tags_from_value))
+    found
 }
 
-fn canonical_timeseries_tags(tags: &HashMap<String, String>) -> String {
+fn canonical_timeseries_tags(tags: &Tags) -> String {
     match encoded_timeseries_tags_value(tags) {
         Value::Json(bytes) => String::from_utf8(bytes).unwrap_or_default(),
         _ => "{}".to_string(),
     }
 }
 
-fn encoded_timeseries_tags_value(tags: &HashMap<String, String>) -> Value {
+fn encoded_timeseries_tags_value(tags: &Tags) -> Value {
     let object = tags
         .iter()
-        .map(|(key, value)| (key.clone(), crate::json::Value::String(value.clone())))
+        .map(|(k, v)| (k.clone(), crate::json::Value::String(v.clone())))
         .collect();
-    let json = crate::json::Value::Object(object);
-    Value::Json(crate::json::to_vec(&json).unwrap_or_default())
+    Value::Json(crate::json::to_vec(&crate::json::Value::Object(object)).unwrap_or_default())
 }
 
-fn encoded_tags_from_value(value: &Value) -> Option<HashMap<String, String>> {
+fn encoded_tags_from_value(value: &Value) -> Option<Tags> {
     let Value::Json(bytes) = value else {
         return None;
     };
-    let json: crate::json::Value = crate::json::from_slice(bytes).ok()?;
-    let crate::json::Value::Object(object) = json else {
+    let crate::json::Value::Object(object) = crate::json::from_slice(bytes).ok()? else {
         return None;
     };
     Some(
         object
             .into_iter()
-            .filter_map(|(key, value)| match value {
-                crate::json::Value::String(value) => Some((key, value)),
+            .filter_map(|(k, v)| match v {
+                crate::json::Value::String(s) => Some((k, s)),
                 _ => None,
             })
             .collect(),
     )
 }
 
-fn row_text<'a>(row: &'a crate::storage::RowData, field: &str) -> Option<&'a str> {
+fn row_text<'a>(row: &'a RowData, field: &str) -> Option<&'a str> {
     match row.get_field(field) {
         Some(Value::Text(value)) => Some(value.as_ref()),
         _ => None,
     }
 }
 
-fn row_u64(row: &crate::storage::RowData, field: &str) -> Option<u64> {
-    match row.get_field(field) {
-        Some(Value::UnsignedInteger(value)) => Some(*value),
-        Some(Value::Integer(value)) if *value >= 0 => Some(*value as u64),
-        _ => None,
-    }
+fn row_u64(row: &RowData, field: &str) -> Option<u64> {
+    row.get_field(field).and_then(nonneg_u64)
 }
 
-fn timeseries_max_series_per_collection(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-) -> usize {
-    let collection_key = format!("storage.time_series.collections.{collection}.max_series");
-    latest_usize_config(store, &collection_key)
-        .or_else(|| latest_usize_config(store, TIMESERIES_MAX_SERIES_GLOBAL_CONFIG))
-        .unwrap_or(DEFAULT_TIMESERIES_MAX_SERIES_PER_COLLECTION)
+fn max_series_for(st: &Store, col: &str) -> usize {
+    latest_usize_config(
+        st,
+        &format!("storage.time_series.collections.{col}.max_series"),
+    )
+    .or_else(|| latest_usize_config(st, TS_MAX_SERIES_CFG))
+    .unwrap_or(DEF_MAX_SERIES)
 }
 
-fn latest_usize_config(store: &crate::storage::unified::UnifiedStore, key: &str) -> Option<usize> {
-    let manager = store.get_collection("red.config")?;
+fn latest_usize_config(st: &Store, key: &str) -> Option<usize> {
+    let mgr = st.get_collection("red.config")?;
     let mut newest: Option<(u64, usize)> = None;
-    manager.for_each_entity(|entity| {
-        let Some(row) = entity.data.as_row() else {
-            return true;
-        };
-        if !row_text(row, "key").is_some_and(|value| value.eq_ignore_ascii_case(key)) {
-            return true;
-        }
-        let Some(value) = row.get_field("value").and_then(value_as_usize) else {
-            return true;
-        };
-        let id = entity.id.raw();
-        if newest.is_none_or(|(best_id, _)| id >= best_id) {
-            newest = Some((id, value));
+    mgr.for_each_entity(|e| {
+        if let Some(row) = e.data.as_row() {
+            if row_text(row, "key").is_some_and(|v| v.eq_ignore_ascii_case(key)) {
+                if let Some(val) = row.get_field("value").and_then(value_as_usize) {
+                    let id = e.id.raw();
+                    if newest.is_none_or(|(best, _)| id >= best) {
+                        newest = Some((id, val));
+                    }
+                }
+            }
         }
         true
     });
@@ -1950,48 +1562,40 @@ fn latest_usize_config(store: &crate::storage::unified::UnifiedStore, key: &str)
 }
 
 fn value_as_usize(value: &Value) -> Option<usize> {
-    let value = match value {
-        Value::UnsignedInteger(value) => *value,
-        Value::Integer(value) if *value >= 0 => *value as u64,
-        Value::Float(value) if *value >= 0.0 => *value as u64,
-        Value::Text(value) => value.trim().parse().ok()?,
+    let v = match value {
+        Value::UnsignedInteger(v) => *v,
+        Value::Integer(v) if *v >= 0 => *v as u64,
+        Value::Float(v) if *v >= 0.0 => *v as u64,
+        Value::Text(v) => v.trim().parse().ok()?,
         _ => return None,
     };
-    usize::try_from(value).ok()
+    usize::try_from(v).ok()
 }
 
-fn stored_point<'a>(
-    entity: &'a UnifiedEntity,
-    time_col: &str,
-) -> Option<(u64, Option<&'a crate::storage::RowData>, Option<f64>)> {
-    match &entity.data {
-        EntityData::Row(row) => {
-            let ts = row.get_field(time_col).and_then(field_as_u64)?;
-            let value = row.get_field("value").and_then(field_as_f64);
-            Some((ts, Some(row), value))
-        }
-        EntityData::TimeSeries(point) => Some((point.timestamp_ns, None, Some(point.value))),
+fn stored_point<'a>(e: &'a Ue, tc: &str) -> Option<(u64, Option<&'a RowData>, Option<f64>)> {
+    match &e.data {
+        EntityData::Row(r) => Some((
+            r.get_field(tc).and_then(field_as_u64)?,
+            Some(r),
+            r.get_field("value").and_then(field_as_f64),
+        )),
+        EntityData::TimeSeries(p) => Some((p.timestamp_ns, None, Some(p.value))),
         _ => None,
     }
 }
 
-fn materialize_row_points(
-    manager: &crate::storage::unified::SegmentManager,
-    time_col: &str,
-    start: u64,
-    end: u64,
-) -> RedDBResult<Vec<(u64, f64)>> {
-    let mut points = Vec::new();
-    manager.try_for_each_entity(usize::MAX, |entity| {
-        if let Some((ts, _, value)) = stored_point(entity, time_col) {
-            if (start..end).contains(&ts) {
-                points.push((ts, value.unwrap_or(0.0)));
+fn materialize_row_points(mgr: &Mgr, tc: &str, s: u64, e: u64) -> Res<Vec<(u64, f64)>> {
+    let mut pts = Vec::new();
+    mgr.try_for_each_entity(usize::MAX, |ent| {
+        if let Some((ts, _, v)) = stored_point(ent, tc) {
+            if (s..e).contains(&ts) {
+                pts.push((ts, v.unwrap_or(0.0)));
             }
         }
         true
     })?;
-    points.sort_by_key(|(ts, _)| *ts);
-    Ok(points)
+    pts.sort_by_key(|p| p.0);
+    Ok(pts)
 }
 
 enum TimeBlock<T> {
@@ -2001,73 +1605,71 @@ enum TimeBlock<T> {
 }
 
 fn build_time_blocks<T>(
-    manager: &crate::storage::unified::SegmentManager,
-    time_col: &str,
-    metas: &[crate::storage::timeseries::ChunkMeta],
-    buffer_points: usize,
-    mut observe: impl FnMut(&crate::storage::RowData),
-    mut build: impl FnMut(&crate::storage::timeseries::ChunkMeta, Vec<(u64, f64)>) -> RedDBResult<T>,
+    mgr: &Mgr,
+    tc: &str,
+    metas: &[ChunkMeta],
+    buf_pts: usize,
+    mut observe: impl FnMut(&RowData),
+    mut build: impl FnMut(&ChunkMeta, Vec<(u64, f64)>) -> RedDBResult<T>,
 ) -> RedDBResult<(Vec<T>, usize)> {
-    let mut build = |meta, mut points: Vec<(u64, f64)>| {
-        points.sort_by_key(|(ts, _)| *ts);
-        build(meta, points)
+    use TimeBlock as Tb;
+    let mut build = |meta, mut pts: Vec<(u64, f64)>| {
+        pts.sort_by_key(|p| p.0);
+        build(meta, pts)
     };
-    let mut blocks: Vec<TimeBlock<T>> = metas
-        .iter()
-        .map(|_| TimeBlock::Reading(Vec::new()))
-        .collect();
+    let mut blocks: Vec<_> = (0..metas.len()).map(|_| Tb::Reading(Vec::new())).collect();
     let mut reads = 0;
     loop {
         reads += 1;
         #[cfg(test)]
         TIME_BLOCK_READS.with(|c| c.set(c.get().saturating_add(1)));
-        let mut waiting = 0;
-        let mut limit = buffer_points;
-        let mut failed = None;
-        manager.try_for_each_entity(usize::MAX, |entity| {
-            let Some((ts, row, value)) = stored_point(entity, time_col) else {
+        let (mut waiting, mut limit, mut failed) = (0, buf_pts, None);
+        mgr.try_for_each_entity(usize::MAX, |e| {
+            let Some((ts, row, val)) = stored_point(e, tc) else {
                 return true;
             };
-            let after = metas.partition_point(|meta| meta.id.start_ns <= ts);
-            let Some(index) = after.checked_sub(1) else {
+            let Some(i) = metas
+                .partition_point(|m| m.id.start_ns <= ts)
+                .checked_sub(1)
+            else {
                 return true;
             };
-            let meta = &metas[index];
+            let meta = &metas[i];
             if ts >= meta.end_ns_exclusive {
                 return true;
             }
-            let points = match &mut blocks[index] {
-                TimeBlock::Reading(points) => points,
-                TimeBlock::Built(_) if reads > 1 => return true,
-                block => {
-                    *block = TimeBlock::NextRead;
+            let pts = match &mut blocks[i] {
+                Tb::Reading(p) => p,
+                Tb::Built(_) if reads > 1 => return true,
+                b => {
+                    *b = Tb::NextRead;
                     return true;
                 }
             };
-            if let Some(row) = row {
-                observe(row);
+            if let Some(r) = row {
+                observe(r);
             }
-            points.push((ts, value.unwrap_or(0.0)));
+            pts.push((ts, val.unwrap_or(0.0)));
             waiting += 1;
-            if reads == 1 && points.len() as u64 == meta.row_count {
-                waiting -= points.len();
-                match build(meta, std::mem::take(points)) {
-                    Ok(block) => blocks[index] = TimeBlock::Built(block),
+            if reads == 1 && pts.len() as u64 == meta.row_count {
+                waiting -= pts.len();
+                match build(meta, std::mem::take(pts)) {
+                    Ok(blk) => blocks[i] = Tb::Built(blk),
                     Err(err) => {
                         failed = Some(err);
                         return false;
                     }
                 }
             } else if waiting > limit {
-                let mut open = blocks.iter_mut().filter_map(|block| match block {
-                    TimeBlock::Reading(points) if !points.is_empty() => Some((points.len(), block)),
+                let mut open = blocks.iter_mut().filter_map(|b| match b {
+                    Tb::Reading(p) if !p.is_empty() => Some((p.len(), b)),
                     _ => None,
                 });
                 open.next();
                 match open.next_back() {
-                    Some((points, block)) => {
-                        *block = TimeBlock::NextRead;
-                        waiting -= points;
+                    Some((n, b)) => {
+                        *b = Tb::NextRead;
+                        waiting -= n;
                     }
                     None => limit = waiting.saturating_mul(2),
                 }
@@ -2077,102 +1679,105 @@ fn build_time_blocks<T>(
         if let Some(err) = failed {
             return Err(err);
         }
-        let mut complete = true;
-        for (meta, block) in metas.iter().zip(&mut blocks) {
-            match block {
-                TimeBlock::Reading(points) => {
-                    *block = TimeBlock::Built(build(meta, std::mem::take(points))?);
-                }
-                TimeBlock::Built(_) => {}
-                TimeBlock::NextRead => {
-                    *block = TimeBlock::Reading(Vec::new());
-                    complete = false;
+        let mut done = true;
+        for (meta, b) in metas.iter().zip(&mut blocks) {
+            match b {
+                Tb::Reading(p) => *b = Tb::Built(build(meta, std::mem::take(p))?),
+                Tb::Built(_) => {}
+                Tb::NextRead => {
+                    *b = Tb::Reading(Vec::new());
+                    done = false;
                 }
             }
         }
-        if complete {
+        if done {
             break;
         }
     }
-    let blocks = blocks.into_iter().filter_map(|block| match block {
-        TimeBlock::Built(block) => Some(block),
-        _ => None,
-    });
-    Ok((blocks.collect(), reads))
+    let built = blocks
+        .into_iter()
+        .filter_map(|b| match b {
+            Tb::Built(b) => Some(b),
+            _ => None,
+        })
+        .collect();
+    Ok((built, reads))
 }
 
 fn projection_seal(
-    image: (u32, [u8; 32]),
-    spec: &crate::storage::timeseries::HypertableSpec,
-    sealed_chunks: &[&crate::storage::timeseries::ChunkMeta],
-    contract: &crate::physical::CollectionContract,
-    proof: &SqlProjection,
+    img: (u32, [u8; 32]),
+    spec: &Spec,
+    sealed: &[&ChunkMeta],
+    c: &CContract,
+    p: &SqlProjection,
 ) -> Option<ProjectionSeal> {
-    let mut hash = blake3::Hasher::new_derive_key("RedDB paged SQL projection v1");
-    hash.update(&image.0.to_le_bytes());
-    hash.update(&image.1);
-    hash.update(&contract.version.to_le_bytes());
-    hash.update(&(contract.declared_columns.len() as u64).to_le_bytes());
-    let fields = contract
+    let mut h = blake3::Hasher::new_derive_key("RedDB paged SQL projection v1");
+    h.update(&img.0.to_le_bytes());
+    h.update(&img.1);
+    fn u(h: &mut blake3::Hasher, v: &[u64]) {
+        v.iter().for_each(|x| {
+            h.update(&x.to_le_bytes());
+        });
+    }
+    u(
+        &mut h,
+        &[u64::from(c.version), c.declared_columns.len() as u64],
+    );
+    let cols = c
         .declared_columns
         .iter()
-        .flat_map(|col| [&col.name, &col.data_type]);
-    for name in [&spec.name, &spec.time_column].into_iter().chain(fields) {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
+        .flat_map(|c| [&c.name, &c.data_type]);
+    for s in [&spec.name, &spec.time_column].into_iter().chain(cols) {
+        u(&mut h, &[s.len() as u64]);
+        h.update(s.as_bytes());
     }
-    hash.update(&spec.chunk_interval_ns.to_le_bytes());
-    hash.update(&proof.rows.to_le_bytes());
-    hash.update(&[
-        u8::from(proof.sum_exact),
-        u8::from(proof.writer_range.is_some()),
-    ]);
-    if let Some((lo, hi)) = proof.writer_range {
-        hash.update(&lo.to_le_bytes());
-        hash.update(&hi.to_le_bytes());
+    u(&mut h, &[spec.chunk_interval_ns, p.rows]);
+    h.update(&[u8::from(p.sum_exact), u8::from(p.writer_range.is_some())]);
+    if let Some((lo, hi)) = p.writer_range {
+        u(&mut h, &[lo, hi]);
     }
-    hash.update(&(sealed_chunks.len() as u64).to_le_bytes());
-    for (chunk, handle) in sealed_chunks.iter().zip(&proof.blocks) {
-        let block = handle.upgrade()?;
-        hash.update(&chunk.id.start_ns.to_le_bytes());
-        hash.update(&chunk.end_ns_exclusive.to_le_bytes());
-        hash.update(&(block.bytes.len() as u64).to_le_bytes());
-        hash.update(&block.bytes);
+    u(&mut h, &[sealed.len() as u64]);
+    for (c, handle) in sealed.iter().zip(&p.blocks) {
+        let blk = handle.upgrade()?;
+        u(
+            &mut h,
+            &[c.id.start_ns, c.end_ns_exclusive, blk.bytes.len() as u64],
+        );
+        h.update(&blk.bytes);
     }
-    hash.update(&(proof.unsealed_windows.len() as u64).to_le_bytes());
-    for &(u_start, u_end_excl) in &proof.unsealed_windows {
-        hash.update(&u_start.to_le_bytes());
-        hash.update(&u_end_excl.to_le_bytes());
+    u(&mut h, &[p.unsealed_windows.len() as u64]);
+    for &(s, e) in &p.unsealed_windows {
+        u(&mut h, &[s, e]);
     }
     Some(ProjectionSeal {
-        digest: *hash.finalize().as_bytes(),
-        writer_range: proof.writer_range,
-        sum_exact: proof.sum_exact,
-        value_types: proof.value_types,
+        digest: *h.finalize().as_bytes(),
+        writer_range: p.writer_range,
+        sum_exact: p.sum_exact,
+        value_types: p.value_types,
     })
 }
 
 fn verified_projection(
-    runtime: &RedDBRuntime,
-    registry: &crate::storage::timeseries::HypertableRegistry,
-    spec: &crate::storage::timeseries::HypertableSpec,
-    chunks: &[crate::storage::timeseries::ChunkMeta],
-    manager: &Arc<crate::storage::unified::SegmentManager>,
-    contract: &crate::physical::CollectionContract,
-    phase: ProjectionRefresh,
+    rt: &Rt,
+    reg: &Reg,
+    spec: &Spec,
+    chunks: &[ChunkMeta],
+    mgr: &Arc<Mgr>,
+    c: &CContract,
+    ph: ProjectionRefresh,
 ) -> Option<(SqlProjection, Option<ProjectionSeal>)> {
-    let backing_revision = manager.has_backing().then(|| manager.backing_revision());
-    let pin = if let Some(revision) = backing_revision {
-        let Some(cut) = manager.clean_backing_cut() else {
-            if matches!(phase, ProjectionRefresh::Reopen) && manager.backing_removed_count() == 0 {
-                let (rows, image) = manager
+    let brev = mgr.has_backing().then(|| mgr.backing_revision());
+    let pin = if let Some(revision) = brev {
+        let Some(cut) = mgr.clean_backing_cut() else {
+            if matches!(ph, ProjectionRefresh::Reopen) && mgr.backing_removed_count() == 0 {
+                let (rows, image) = mgr
                     .try_with_pinned_backing(|view| {
                         Ok((view.total_entities(), view.source().sealed_primary_image()))
                     })
                     .ok()??;
-                if rows < manager.count() as u64 {
+                if rows < mgr.count() as u64 {
                     hypertable_block_cache::recover_time_bounds(
-                        runtime, spec, manager, rows, revision, image?,
+                        rt, spec, mgr, rows, revision, image?,
                     );
                 }
             }
@@ -2182,204 +1787,160 @@ fn verified_projection(
     } else {
         None
     };
-    let mut sealed_chunks: Vec<&crate::storage::timeseries::ChunkMeta> =
-        Vec::with_capacity(chunks.len());
-    let mut unsealed_windows: Vec<(u64, u64)> = Vec::new();
-    for chunk in chunks {
-        if chunk.sealed && chunk.columnar_page.is_some() {
-            sealed_chunks.push(chunk);
+    let (mut sealed, mut unsealed) = (Vec::with_capacity(chunks.len()), Vec::new());
+    for ch in chunks {
+        if is_sealed_col(ch) {
+            sealed.push(ch);
         } else {
-            unsealed_windows.push((chunk.id.start_ns, chunk.end_ns_exclusive));
+            unsealed.push((ch.id.start_ns, ch.end_ns_exclusive));
         }
     }
-    if sealed_chunks.is_empty() {
+    if sealed.is_empty() {
         if let (ProjectionRefresh::Reopen, Some(revision), Some(image)) = (
-            phase,
-            backing_revision,
+            ph,
+            brev,
             pin.as_ref().and_then(|cut| cut.sealed_primary_image()),
         ) {
             hypertable_block_cache::recover_time_bounds(
-                runtime,
+                rt,
                 spec,
-                manager,
-                manager.count() as u64,
+                mgr,
+                mgr.count() as u64,
                 revision,
                 image,
             );
         }
         return None;
     }
-    let mut proof = SqlProjection {
-        source: Arc::downgrade(manager),
-        revisions: manager.checkpoint_revisions(),
-        backing_revision,
-        writer_range: None,
-        time_column: spec.time_column.clone(),
-        rows: manager.count() as u64,
-        sum_exact: true,
-        value_types: None,
-        blocks: Vec::with_capacity(sealed_chunks.len()),
-        unsealed_windows,
-    };
+    let mut proof = base_projection(mgr, brev, spec.time_column.clone(), sealed.len());
+    proof.rows = mgr.count() as u64;
+    proof.unsealed_windows = unsealed;
     let mut covered = 0u64;
-    for chunk in &sealed_chunks {
-        let block = registry.shared_block(&chunk.id)?;
-        let frame = reddb_file::decode_column_block_frame(&block.bytes).ok()?;
-        covered = covered.checked_add(frame.row_count)?;
-        proof.blocks.push(Arc::downgrade(&block));
+    for ch in &sealed {
+        let blk = reg.shared_block(&ch.id)?;
+        let n = reddb_file::decode_column_block_frame(&blk.bytes)
+            .ok()?
+            .row_count;
+        covered = covered.checked_add(n)?;
+        proof.blocks.push(Arc::downgrade(&blk));
     }
-    if covered == 0
-        || (proof.unsealed_windows.is_empty() && covered != proof.rows)
-        || (!proof.unsealed_windows.is_empty() && covered > proof.rows)
-    {
+    let exact = proof.unsealed_windows.is_empty();
+    if covered == 0 || (exact && covered != proof.rows) || (!exact && covered > proof.rows) {
         return None;
     }
     let image = pin.as_ref().and_then(|cut| cut.sealed_primary_image());
     let current = |p: &SqlProjection| {
-        manager.checkpoint_revisions() == p.revisions
-            && manager.has_backing().then(|| manager.backing_revision()) == backing_revision
+        mgr.checkpoint_revisions() == p.revisions
+            && mgr.has_backing().then(|| mgr.backing_revision()) == brev
     };
-    if let (Some(image), Some(saved)) = (image, registry.projection_seal(&spec.name)) {
-        proof.writer_range = saved.writer_range;
-        proof.sum_exact = saved.sum_exact;
-        proof.value_types = saved.value_types;
-        if projection_seal(image, spec, &sealed_chunks, contract, &proof)? == saved {
-            if current(&proof) {
+    if let (Some(img), Some(saved)) = (image, reg.projection_seal(&spec.name)) {
+        (proof.writer_range, proof.sum_exact, proof.value_types) =
+            (saved.writer_range, saved.sum_exact, saved.value_types);
+        if projection_seal(img, spec, &sealed, c, &proof)? == saved {
+            return current(&proof).then(|| {
                 hypertable_block_cache::note_projection_hit();
-                return Some((proof, None));
-            }
-            return None;
+                (proof, None)
+            });
         }
-        proof.writer_range = None;
-        proof.sum_exact = true;
+        (proof.writer_range, proof.sum_exact) = (None, true);
     }
-    let Some(_scratch) = runtime.try_reserve_query_buffer(manager.count().saturating_mul(128))
-    else {
-        if let (ProjectionRefresh::Reopen, Some(image)) = (phase, image) {
-            hypertable_block_cache::recover_time_bounds(
-                runtime,
-                spec,
-                manager,
-                proof.rows,
-                backing_revision?,
-                image,
-            );
+    let Some(_scratch) = rt.try_reserve_query_buffer(mgr.count().saturating_mul(128)) else {
+        if let (ProjectionRefresh::Reopen, Some(img)) = (ph, image) {
+            hypertable_block_cache::recover_time_bounds(rt, spec, mgr, proof.rows, brev?, img);
         }
         return None;
     };
     #[cfg(test)]
     VERIFIED_PROJECTION_FULL_SCANS.with(|c| c.set(c.get().saturating_add(1)));
     hypertable_block_cache::note_projection_rebuild();
-    let mut sum = ExactSumBound::new();
-    let mut points = Vec::with_capacity(manager.count());
+    let (mut sum, mut pts, mut visited) =
+        (ExactSumBound::new(), Vec::with_capacity(mgr.count()), 0u64);
     let mut bounds =
         image.map(|_| hypertable_block_cache::HypertableFenceLearner::new(&spec.time_column));
-    let mut visited = 0u64;
-    manager
-        .try_for_each_entity(usize::MAX, |entity| {
-            visited += 1;
-            if visited > proof.rows {
-                return false;
-            }
-            let EntityData::Row(row) = &entity.data else {
-                return false;
-            };
-            let Some(time @ (Value::Integer(_) | Value::BigInt(_))) =
-                row.get_field(&spec.time_column)
-            else {
-                return false;
-            };
-            let Some(ts) = field_as_u64(time) else {
-                return false;
-            };
-            if !matches!(entity.kind, EntityKind::TableRow { .. })
-                || entity.branch_version().is_some()
-                || !crate::storage::unified::SegmentManager::scan_entity_visible(None, entity)
-                || matches!(row.get_field("body"), Some(Value::Json(_)))
-            {
-                return false;
-            }
-            if entity.xmin != 0 {
-                let (min, max) = proof.writer_range.get_or_insert((entity.xmin, entity.xmin));
-                *min = (*min).min(entity.xmin);
-                *max = (*max).max(entity.xmin);
-            }
-            let value = row.get_field("value");
-            proof.sum_exact = proof.sum_exact && value.is_some_and(|v| sum.include(v));
-            if let Some(bounds) = &mut bounds {
-                bounds.observe_sql_row(entity.id, ts as i64, entity.xmin, entity.xmax);
-            }
-            points.push((ts, value.and_then(field_as_f64).unwrap_or_default()));
-            true
-        })
-        .ok()?;
-    reddb_engine::storage::scan_metrics::record_projection_rows(points.len() as u64);
-    if visited != proof.rows || points.is_empty() || points.len() as u64 != proof.rows {
+    mgr.try_for_each_entity(usize::MAX, |e| {
+        visited += 1;
+        let Some(row) = e
+            .data
+            .as_row()
+            .filter(|r| is_sql_time_row(r, &spec.time_column))
+        else {
+            return false;
+        };
+        let Some(ts) = row.get_field(&spec.time_column).and_then(field_as_u64) else {
+            return false;
+        };
+        if visited > proof.rows
+            || !matches!(e.kind, EntityKind::TableRow { .. })
+            || e.branch_version().is_some()
+            || !Mgr::scan_entity_visible(None, e)
+        {
+            return false;
+        }
+        record_writer(&mut proof.writer_range, e.xmin);
+        let val = row.get_field("value");
+        proof.sum_exact &= val.is_some_and(|v| sum.include(v));
+        if let Some(b) = &mut bounds {
+            b.observe_sql_row(e.id, ts as i64, e.xmin, e.xmax);
+        }
+        pts.push((ts, val.and_then(field_as_f64).unwrap_or_default()));
+        true
+    })
+    .ok()?;
+    reddb_engine::storage::scan_metrics::record_projection_rows(pts.len() as u64);
+    if visited != proof.rows || pts.is_empty() || pts.len() as u64 != proof.rows {
         return None;
     }
     proof.value_types = Some(sum.types());
-    points.sort_by_key(|p| p.0);
-    let mut remaining = points.as_slice();
-    let mut block_idx = 0usize;
+    pts.sort_by_key(|p| p.0);
+    let (mut rem, mut idx) = (pts.as_slice(), 0usize);
     for meta in chunks {
-        let n = remaining.partition_point(|p| p.0 < meta.end_ns_exclusive);
-        if n > 0 && remaining[0].0 < meta.id.start_ns {
+        let n = rem.partition_point(|p| p.0 < meta.end_ns_exclusive);
+        if n > 0 && rem[0].0 < meta.id.start_ns {
             return None;
         }
-        if meta.sealed && meta.columnar_page.is_some() {
+        if is_sealed_col(meta) {
             if n == 0 {
                 return None;
             }
-            let block = proof.blocks.get(block_idx)?.upgrade()?;
-            block_idx += 1;
-            let mut expected = crate::storage::timeseries::TimeSeriesChunk::with_max_points(
-                spec.name.clone(),
-                HashMap::new(),
-                n,
-            );
-            for &(ts, value) in &remaining[..n] {
-                expected.append(ts, value);
-            }
+            let blk = proof.blocks.get(idx)?.upgrade()?;
+            idx += 1;
+            let mut expected = build_ts_chunk(&spec.name, &rem[..n]);
             if !expected
-                .matches_columnar(meta.id.start_ns, 0, &block.bytes)
+                .matches_columnar(meta.id.start_ns, 0, &blk.bytes)
                 .ok()?
             {
                 return None;
             }
-            if block.should_try_lazy_clock_proof()
+            if blk.should_try_lazy_clock_proof()
                 && ts_clock_count_enabled()
-                && !registry.is_clock_proof_pressure_shed()
+                && !reg.is_clock_proof_pressure_shed()
             {
-                let learned = expected
-                    .sorted_timestamps()
-                    .and_then(ClockScheduleProof::infer_from_sorted);
-                registry.install_block_clock_proof(&block, learned);
+                reg.install_block_clock_proof(&blk, infer_clock_proof(&expected, reg));
             }
         }
-        remaining = &remaining[n..];
+        rem = &rem[n..];
     }
-    if !remaining.is_empty() || block_idx != proof.blocks.len() || !current(&proof) {
+    if !rem.is_empty() || idx != proof.blocks.len() || !current(&proof) {
         return None;
     }
-    if let Some(fence) = bounds.and_then(|bounds| bounds.finish(proof.rows)) {
-        manager
-            .try_with_pinned_backing(|view| {
-                if Some(view.backing_revision()) == backing_revision
-                    && view.total_entities() == proof.rows
-                    && view.source().sealed_primary_image() == image
-                {
-                    hypertable_block_cache::cache_verified_fence(
-                        &spec.name,
-                        &spec.time_column,
-                        view,
-                        fence,
-                    );
-                }
-                Ok(())
-            })
-            .ok()?;
+    if let Some(fence) = bounds.and_then(|b| b.finish(proof.rows)) {
+        mgr.try_with_pinned_backing(|v| {
+            if Some(v.backing_revision()) == brev
+                && v.total_entities() == proof.rows
+                && v.source().sealed_primary_image() == image
+            {
+                hypertable_block_cache::cache_verified_fence(
+                    &spec.name,
+                    &spec.time_column,
+                    v,
+                    fence,
+                );
+            }
+            Ok(())
+        })
+        .ok()?;
     }
-    let seal = image.and_then(|id| projection_seal(id, spec, &sealed_chunks, contract, &proof));
+    let seal = image.and_then(|id| projection_seal(id, spec, &sealed, c, &proof));
     Some((proof, seal))
 }
 
@@ -2400,149 +1961,74 @@ fn field_as_f64(value: &Value) -> Option<f64> {
     }
 }
 
-fn save_timeseries_metadata(
-    store: &crate::storage::unified::UnifiedStore,
-    query: &CreateTimeSeriesQuery,
-) -> RedDBResult<()> {
-    remove_timeseries_metadata(store, &query.name);
-    let _ = store.get_or_create_collection(TIMESERIES_META_COLLECTION);
-
-    let mut fields = HashMap::new();
-    fields.insert(
-        "kind".to_string(),
-        Value::text("timeseries_config".to_string()),
-    );
-    fields.insert("series".to_string(), Value::text(query.name.clone()));
-    fields.insert(
-        "retention_ms".to_string(),
-        query
-            .retention_ms
-            .map(Value::UnsignedInteger)
-            .unwrap_or(Value::Null),
-    );
-    fields.insert(
-        "chunk_size".to_string(),
-        query
-            .chunk_size
-            .map(|value| Value::UnsignedInteger(value as u64))
-            .unwrap_or(Value::Null),
-    );
-    fields.insert(
-        "downsample_policies".to_string(),
-        Value::Array(
-            query
-                .downsample_policies
-                .iter()
-                .cloned()
-                .map(Value::text)
-                .collect(),
-        ),
-    );
-
-    store
-        .insert_auto(
-            TIMESERIES_META_COLLECTION,
-            UnifiedEntity::new(
-                EntityId::new(0),
-                EntityKind::TableRow {
-                    table: Arc::from(TIMESERIES_META_COLLECTION),
-                    row_id: 0,
-                },
-                EntityData::Row(crate::storage::RowData {
-                    named: Some(Box::new(fields)),
-                    ..Default::default()
-                }),
+fn save_ts_meta(st: &Store, q: &CreateTimeSeriesQuery) -> Res {
+    remove_rows_matching(st, TS_META, "series", &q.name);
+    let _ = st.get_or_create_collection(TS_META);
+    let pols = q
+        .downsample_policies
+        .iter()
+        .cloned()
+        .map(Value::text)
+        .collect();
+    let e = table_row_entity(
+        TS_META,
+        [
+            ("kind", Value::text("timeseries_config")),
+            ("series", Value::text(q.name.as_str())),
+            (
+                "retention_ms",
+                q.retention_ms.map_or(Value::Null, Value::UnsignedInteger),
             ),
-        )
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
-
+            (
+                "chunk_size",
+                q.chunk_size
+                    .map_or(Value::Null, |v| Value::UnsignedInteger(v as u64)),
+            ),
+            ("downsample_policies", Value::Array(pols)),
+        ],
+    );
+    st.insert_auto(TS_META, e).map_err(int_err)?;
     Ok(())
 }
 
-pub(super) fn remove_timeseries_records(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-) {
-    remove_timeseries_metadata(store, collection);
+pub(super) fn remove_timeseries_records(store: &UnifiedStore, collection: &str) {
+    remove_rows_matching(store, TS_META, "series", collection);
     remove_timeseries_series_dictionary(store, collection);
-    remove_timeseries_tag_index(store, collection);
+    remove_rows_matching(store, TS_TAG_IDX, "collection", collection);
 }
 
-fn remove_timeseries_metadata(store: &crate::storage::unified::UnifiedStore, series: &str) {
-    let Some(manager) = store.get_collection(TIMESERIES_META_COLLECTION) else {
+fn remove_rows_matching(st: &Store, col: &str, field: &str, val: &str) {
+    let Some(mgr) = st.get_collection(col) else {
         return;
     };
-    let rows = manager.query_all(|entity| {
-        entity.data.as_row().is_some_and(|row| {
-            row.get_field("series").is_some_and(
-                |value| matches!(value, Value::Text(candidate) if &**candidate == series),
-            )
-        })
-    });
-    for row in rows {
-        let _ = store.delete(TIMESERIES_META_COLLECTION, row.id);
+    for row in mgr.query_all(|e| {
+        e.data
+            .as_row()
+            .is_some_and(|r| row_text(r, field) == Some(val))
+    }) {
+        let _ = st.delete(col, row.id);
     }
 }
 
-fn remove_timeseries_series_dictionary(
-    store: &crate::storage::unified::UnifiedStore,
-    collection: &str,
-) {
-    let Some(manager) = store.get_collection(TIMESERIES_SERIES_COLLECTION) else {
-        return;
-    };
-    let rows = manager.query_all(|entity| {
-        entity.data.as_row().is_some_and(|row| {
-            row.get_field("collection").is_some_and(
-                |value| matches!(value, Value::Text(candidate) if &**candidate == collection),
-            )
-        })
-    });
-    for row in rows {
-        let _ = store.delete(TIMESERIES_SERIES_COLLECTION, row.id);
-    }
-    *store.timeseries_series_cache.write() = None;
+fn remove_timeseries_series_dictionary(st: &Store, col: &str) {
+    remove_rows_matching(st, TS_SERIES, "collection", col);
+    *st.timeseries_series_cache.write() = None;
 }
 
-fn remove_timeseries_tag_index(store: &crate::storage::unified::UnifiedStore, collection: &str) {
-    let Some(manager) = store.get_collection(TIMESERIES_TAG_INDEX_COLLECTION) else {
-        return;
-    };
-    let rows = manager.query_all(|entity| {
-        entity.data.as_row().is_some_and(|row| {
-            row.get_field("collection").is_some_and(
-                |value| matches!(value, Value::Text(candidate) if &**candidate == collection),
-            )
-        })
-    });
-    for row in rows {
-        let _ = store.delete(TIMESERIES_TAG_INDEX_COLLECTION, row.id);
-    }
-}
-
-fn analytical_storage_for(
-    columnar: bool,
-    time_key: &str,
-) -> Option<crate::catalog::AnalyticalStorageConfig> {
-    columnar.then(|| crate::catalog::AnalyticalStorageConfig {
-        columnar: true,
-        time_key: time_key.to_string(),
-        order_by_key: None,
-    })
-}
-
-fn hypertable_collection_contract(
-    query: &CreateTimeSeriesQuery,
-) -> crate::physical::CollectionContract {
+fn timeseries_collection_contract(query: &CreateTimeSeriesQuery) -> CollectionContract {
     let now = current_unix_ms();
+    let is_ht = query.hypertable.is_some();
     let time_key = query
         .hypertable
         .as_ref()
-        .map(|ht| ht.time_column.as_str())
-        .unwrap_or("timestamp");
-    crate::physical::CollectionContract {
+        .map_or("timestamp", |ht| ht.time_column.as_str());
+    CollectionContract {
         name: query.name.clone(),
-        declared_model: crate::catalog::CollectionModel::TABLE,
+        declared_model: if is_ht {
+            CollectionModel::TABLE
+        } else {
+            CollectionModel::TIME_SERIES
+        },
         schema_mode: crate::catalog::SchemaMode::SemiStructured,
         origin: crate::physical::ContractOrigin::Explicit,
         version: 1,
@@ -2551,31 +2037,13 @@ fn hypertable_collection_contract(
         default_ttl_ms: query.retention_ms,
         vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
         append_only: true,
-        analytical_storage: analytical_storage_for(query.columnar, time_key),
-
-        ..Default::default()
-    }
-}
-
-fn timeseries_collection_contract(
-    query: &CreateTimeSeriesQuery,
-) -> crate::physical::CollectionContract {
-    let now = current_unix_ms();
-    crate::physical::CollectionContract {
-        name: query.name.clone(),
-        declared_model: crate::catalog::CollectionModel::TIME_SERIES,
-        schema_mode: crate::catalog::SchemaMode::SemiStructured,
-        origin: crate::physical::ContractOrigin::Explicit,
-        version: 1,
-        created_at_unix_ms: now,
-        updated_at_unix_ms: now,
-        default_ttl_ms: query.retention_ms,
-        vector_index_strategy: crate::catalog::VectorIndexStrategy::Standard,
-        append_only: true,
-        session_key: query.session_key.clone(),
-        session_gap_ms: query.session_gap_ms,
-        analytical_storage: analytical_storage_for(query.columnar, "timestamp"),
-
+        session_key: (!is_ht).then(|| query.session_key.clone()).flatten(),
+        session_gap_ms: (!is_ht).then_some(query.session_gap_ms).flatten(),
+        analytical_storage: query.columnar.then(|| AnalyticalStorageConfig {
+            columnar: true,
+            time_key: time_key.into(),
+            order_by_key: None,
+        }),
         ..Default::default()
     }
 }
@@ -2601,11 +2069,11 @@ pub(crate) mod hypertable_block_cache {
     use reddb_engine::storage::error::StoreError;
     use reddb_engine::storage::manager::PinnedBackingView;
     use reddb_engine::storage::metadata_codec::SealedTimeFilter;
+    use reddb_engine::transaction::read::SnapshotContext;
     use reddb_rql::ast::{Filter, TableQuery};
     use reddb_types::Value;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, LazyLock};
-
     const MAX_CACHED_FENCES: usize = 64;
     const MIN_BLOCKS_FOR_SKIP: usize = 4;
     const TOPK_AUTO_DISABLE_MIN_BLOCKS: usize = 8;
@@ -2619,14 +2087,12 @@ pub(crate) mod hypertable_block_cache {
         pub prefix_max_ts: i64,
         pub row_count: u16,
     }
-
     #[derive(Debug)]
     struct SampleLocation {
         id: EntityId,
         timestamp: i64,
         series: Option<u64>,
     }
-
     #[derive(Debug)]
     pub(crate) struct HypertableBlockFence {
         pub blocks: Vec<PhysicalTimeBlock>,
@@ -2638,7 +2104,6 @@ pub(crate) mod hypertable_block_cache {
         top_k_low_prune_streak: AtomicU32,
         top_k_auto_disabled: AtomicBool,
     }
-
     impl HypertableBlockFence {
         pub(crate) fn recent_span(
             &self,
@@ -2650,64 +2115,55 @@ pub(crate) mod hypertable_block_cache {
             if self.recent.first()?.id > block.first_id || k > usize::from(block.row_count) {
                 return None;
             }
-            let start = self.recent.partition_point(|row| row.id < block.first_id);
+            let start = self.recent.partition_point(|r| r.id < block.first_id);
             let rows = self
                 .recent
                 .get(start..start + usize::from(block.row_count))?;
             if rows.first()?.id != block.first_id
                 || rows.last()?.id != block.last_id
-                || !rows.is_sorted_by_key(|row| row.timestamp)
+                || !rows.is_sorted_by_key(|r| r.timestamp)
             {
                 return None;
             }
-            let mut eligible = rows.iter().rev().filter(|row| {
-                window.is_none_or(|(lo, hi)| (lo..=hi).contains(&row.timestamp))
-                    && series.is_none_or(|ids| row.series.is_some_and(|id| ids.contains(&id)))
+            let mut eligible = rows.iter().rev().filter(|r| {
+                window.is_none_or(|(lo, hi)| (lo..=hi).contains(&r.timestamp))
+                    && series.is_none_or(|ids| r.series.is_some_and(|id| ids.contains(&id)))
             });
             let last = eligible.next()?;
-            let kth = if k == 1 {
-                last
-            } else {
-                eligible.nth(k.checked_sub(2)?)?
-            };
-            let first = rows.partition_point(|row| row.timestamp < kth.timestamp);
+            let kth = (k == 1)
+                .then_some(last)
+                .or_else(|| eligible.nth(k.checked_sub(2)?))?;
+            let first = rows.partition_point(|r| r.timestamp < kth.timestamp);
             Some((rows[first].id, last.id, kth.timestamp))
         }
-
-        pub(crate) fn covers_count(
-            &self,
-            base_rows: u64,
-            snapshot: Option<&reddb_engine::transaction::read::SnapshotContext>,
-        ) -> bool {
+        pub(crate) fn covers_count(&self, base: u64, snap: Option<&SnapshotContext>) -> bool {
             self.countable
-                && self.total_rows == base_rows
-                && snapshot.is_none_or(|ctx| {
+                && self.total_rows == base
+                && snap.is_none_or(|ctx| {
                     self.writers.is_none_or(|(lo, hi)| {
                         ctx.manager.snapshot_covers_count(&ctx.snapshot, lo, hi)
                     })
                 })
         }
-
         pub(crate) fn is_top_k_auto_disabled(&self) -> bool {
             self.top_k_auto_disabled.load(Ordering::Relaxed)
         }
-
-        pub(crate) fn record_top_k_selectivity(&self, blocks_skipped: usize) -> bool {
+        pub(crate) fn record_top_k_selectivity(&self, skipped: usize) -> bool {
             let total = self.blocks.len();
             if total < TOPK_AUTO_DISABLE_MIN_BLOCKS {
                 return false;
             }
-            if blocks_skipped.saturating_mul(4) < total {
-                let streak = self.top_k_low_prune_streak.fetch_add(1, Ordering::Relaxed) + 1;
-                if streak >= TOPK_AUTO_DISABLE_STREAK {
-                    self.top_k_auto_disabled.store(true, Ordering::Relaxed);
-                    TELEMETRY.topk_auto_disabled.fetch_add(1, Ordering::Relaxed);
-                    return true;
-                }
-            } else {
+            if skipped.saturating_mul(4) >= total {
                 self.top_k_low_prune_streak.store(0, Ordering::Relaxed);
+                return false;
             }
-            false
+            let hit = self.top_k_low_prune_streak.fetch_add(1, Ordering::Relaxed) + 1
+                >= TOPK_AUTO_DISABLE_STREAK;
+            if hit {
+                self.top_k_auto_disabled.store(true, Ordering::Relaxed);
+                bump(&TELEMETRY.topk_auto_disabled, 1);
+            }
+            hit
         }
     }
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2720,92 +2176,56 @@ pub(crate) mod hypertable_block_cache {
         total_entities: u64,
         sealed_image: (u32, [u8; 32]),
     }
-
     impl HypertableFenceKey {
-        fn from_view(
-            table_name: &str,
-            time_column: &str,
-            view: &PinnedBackingView<'_>,
-        ) -> Option<Self> {
-            let sealed_image = view.source().sealed_primary_image()?;
+        fn from_view(tbl: &str, tc: &str, v: &PinnedBackingView<'_>) -> Option<Self> {
             Some(Self {
-                source_addr: Arc::as_ptr(view.source()) as *const () as usize,
-                table_name: table_name.to_string(),
-                time_column: time_column.to_string(),
-                backing_root_page: view.root_page(),
-                backing_revision: view.backing_revision(),
-                total_entities: view.total_entities(),
-                sealed_image,
+                source_addr: Arc::as_ptr(v.source()) as *const () as usize,
+                table_name: tbl.to_string(),
+                time_column: tc.to_string(),
+                backing_root_page: v.root_page(),
+                backing_revision: v.backing_revision(),
+                total_entities: v.total_entities(),
+                sealed_image: v.source().sealed_primary_image()?,
             })
         }
     }
-
     struct CachedFenceEntry {
         key: HypertableFenceKey,
         fence: Arc<HypertableBlockFence>,
     }
-
     static FENCE_CACHE: LazyLock<Mutex<Vec<CachedFenceEntry>>> =
         LazyLock::new(|| Mutex::new(Vec::new()));
-
-    #[derive(Default)]
-    struct TelemetryCounters {
-        agg_fences_learned: AtomicU64,
-        agg_fence_admitted: AtomicU64,
-        agg_fence_rejected_selectivity: AtomicU64,
-        agg_blocks_total: AtomicU64,
-        agg_blocks_skipped: AtomicU64,
-        agg_cursor_seeks: AtomicU64,
-        topk_fences_learned: AtomicU64,
-        topk_admitted: AtomicU64,
-        topk_blocks_total: AtomicU64,
-        topk_blocks_skipped: AtomicU64,
-        topk_early_stops: AtomicU64,
-        topk_auto_disabled: AtomicU64,
-        projection_hits: AtomicU64,
-        projection_rebuilds: AtomicU64,
+    macro_rules! define_telemetry {
+        ($($field:ident),+ $(,)?) => {
+            struct TelemetryCounters { $($field: AtomicU64,)+ }
+            static TELEMETRY: TelemetryCounters = TelemetryCounters { $($field: AtomicU64::new(0),)+ };
+            #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+            pub(crate) struct TelemetrySnapshot { $(pub $field: u64,)+ }
+            pub(crate) fn telemetry_snapshot() -> TelemetrySnapshot {
+                TelemetrySnapshot { $($field: TELEMETRY.$field.load(Ordering::Relaxed),)+ }
+            }
+        };
     }
-
-    static TELEMETRY: TelemetryCounters = TelemetryCounters {
-        agg_fences_learned: AtomicU64::new(0),
-        agg_fence_admitted: AtomicU64::new(0),
-        agg_fence_rejected_selectivity: AtomicU64::new(0),
-        agg_blocks_total: AtomicU64::new(0),
-        agg_blocks_skipped: AtomicU64::new(0),
-        agg_cursor_seeks: AtomicU64::new(0),
-        topk_fences_learned: AtomicU64::new(0),
-        topk_admitted: AtomicU64::new(0),
-        topk_blocks_total: AtomicU64::new(0),
-        topk_blocks_skipped: AtomicU64::new(0),
-        topk_early_stops: AtomicU64::new(0),
-        topk_auto_disabled: AtomicU64::new(0),
-        projection_hits: AtomicU64::new(0),
-        projection_rebuilds: AtomicU64::new(0),
-    };
-
-    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub(crate) struct TelemetrySnapshot {
-        pub agg_fences_learned: u64,
-        pub agg_fence_admitted: u64,
-        pub agg_fence_rejected_selectivity: u64,
-        pub agg_blocks_total: u64,
-        pub agg_blocks_skipped: u64,
-        pub agg_cursor_seeks: u64,
-        pub topk_fences_learned: u64,
-        pub topk_admitted: u64,
-        pub topk_blocks_total: u64,
-        pub topk_blocks_skipped: u64,
-        pub topk_early_stops: u64,
-        pub topk_auto_disabled: u64,
-        pub projection_hits: u64,
-        pub projection_rebuilds: u64,
-    }
-
+    define_telemetry!(
+        agg_fences_learned,
+        agg_fence_admitted,
+        agg_fence_rejected_selectivity,
+        agg_blocks_total,
+        agg_blocks_skipped,
+        agg_cursor_seeks,
+        topk_fences_learned,
+        topk_admitted,
+        topk_blocks_total,
+        topk_blocks_skipped,
+        topk_early_stops,
+        topk_auto_disabled,
+        projection_hits,
+        projection_rebuilds,
+    );
     impl TelemetrySnapshot {
         pub(crate) fn zone_blocks_total(&self) -> u64 {
             self.agg_blocks_total.saturating_add(self.topk_blocks_total)
         }
-
         pub(crate) fn zone_blocks_candidate_total(&self) -> u64 {
             self.agg_blocks_total
                 .saturating_sub(self.agg_blocks_skipped)
@@ -2815,70 +2235,32 @@ pub(crate) mod hypertable_block_cache {
                 )
         }
     }
-
-    pub(crate) fn telemetry_snapshot() -> TelemetrySnapshot {
-        TelemetrySnapshot {
-            agg_fences_learned: TELEMETRY.agg_fences_learned.load(Ordering::Relaxed),
-            agg_fence_admitted: TELEMETRY.agg_fence_admitted.load(Ordering::Relaxed),
-            agg_fence_rejected_selectivity: TELEMETRY
-                .agg_fence_rejected_selectivity
-                .load(Ordering::Relaxed),
-            agg_blocks_total: TELEMETRY.agg_blocks_total.load(Ordering::Relaxed),
-            agg_blocks_skipped: TELEMETRY.agg_blocks_skipped.load(Ordering::Relaxed),
-            agg_cursor_seeks: TELEMETRY.agg_cursor_seeks.load(Ordering::Relaxed),
-            topk_fences_learned: TELEMETRY.topk_fences_learned.load(Ordering::Relaxed),
-            topk_admitted: TELEMETRY.topk_admitted.load(Ordering::Relaxed),
-            topk_blocks_total: TELEMETRY.topk_blocks_total.load(Ordering::Relaxed),
-            topk_blocks_skipped: TELEMETRY.topk_blocks_skipped.load(Ordering::Relaxed),
-            topk_early_stops: TELEMETRY.topk_early_stops.load(Ordering::Relaxed),
-            topk_auto_disabled: TELEMETRY.topk_auto_disabled.load(Ordering::Relaxed),
-            projection_hits: TELEMETRY.projection_hits.load(Ordering::Relaxed),
-            projection_rebuilds: TELEMETRY.projection_rebuilds.load(Ordering::Relaxed),
-        }
+    fn bump(c: &AtomicU64, n: u64) {
+        c.fetch_add(n, Ordering::Relaxed);
     }
-
     pub(crate) fn note_projection_hit() {
-        TELEMETRY.projection_hits.fetch_add(1, Ordering::Relaxed);
+        bump(&TELEMETRY.projection_hits, 1);
     }
-
     pub(crate) fn note_projection_rebuild() {
-        TELEMETRY
-            .projection_rebuilds
-            .fetch_add(1, Ordering::Relaxed);
+        bump(&TELEMETRY.projection_rebuilds, 1);
     }
-
     pub(crate) fn note_agg_admitted(total_blocks: usize, skipped_blocks: usize, seeks: usize) {
-        TELEMETRY.agg_fence_admitted.fetch_add(1, Ordering::Relaxed);
-        TELEMETRY
-            .agg_blocks_total
-            .fetch_add(total_blocks as u64, Ordering::Relaxed);
-        TELEMETRY
-            .agg_blocks_skipped
-            .fetch_add(skipped_blocks as u64, Ordering::Relaxed);
-        TELEMETRY
-            .agg_cursor_seeks
-            .fetch_add(seeks as u64, Ordering::Relaxed);
+        bump(&TELEMETRY.agg_fence_admitted, 1);
+        bump(&TELEMETRY.agg_blocks_total, total_blocks as u64);
+        bump(&TELEMETRY.agg_blocks_skipped, skipped_blocks as u64);
+        bump(&TELEMETRY.agg_cursor_seeks, seeks as u64);
     }
-
     pub(crate) fn note_agg_rejected_selectivity() {
-        TELEMETRY
-            .agg_fence_rejected_selectivity
-            .fetch_add(1, Ordering::Relaxed);
+        bump(&TELEMETRY.agg_fence_rejected_selectivity, 1);
     }
-
     pub(crate) fn note_topk_run(total_blocks: usize, skipped_blocks: usize, early_stopped: bool) {
-        TELEMETRY.topk_admitted.fetch_add(1, Ordering::Relaxed);
-        TELEMETRY
-            .topk_blocks_total
-            .fetch_add(total_blocks as u64, Ordering::Relaxed);
-        TELEMETRY
-            .topk_blocks_skipped
-            .fetch_add(skipped_blocks as u64, Ordering::Relaxed);
+        bump(&TELEMETRY.topk_admitted, 1);
+        bump(&TELEMETRY.topk_blocks_total, total_blocks as u64);
+        bump(&TELEMETRY.topk_blocks_skipped, skipped_blocks as u64);
         if early_stopped {
-            TELEMETRY.topk_early_stops.fetch_add(1, Ordering::Relaxed);
+            bump(&TELEMETRY.topk_early_stops, 1);
         }
     }
-
     pub(crate) fn pruning_time_filter_for_query<'a>(
         spec: &'a HypertableSpec,
         query: &TableQuery,
@@ -2888,76 +2270,51 @@ pub(crate) mod hypertable_block_cache {
             return None;
         }
         let col = spec.time_column.as_str();
-        if matches!(
-            col,
-            "rid"
-                | "entity_id"
-                | "rcreated_at"
-                | "created_at"
-                | "rupdated_at"
-                | "updated_at"
-                | "red_sequence_id"
-                | "rcollection"
-                | "red_collection"
-                | "rkind"
-                | "red_kind"
-                | "row_id"
-        ) || col.contains('.')
+        const RESERVED: &str = "rid,entity_id,rcreated_at,created_at,rupdated_at,updated_at,red_sequence_id,rcollection,red_collection,rkind,red_kind,row_id";
+        if RESERVED.split(',').any(|s| s == col)
+            || col.contains('.')
             || col
                 .strip_prefix('c')
                 .is_some_and(|s| s.parse::<usize>().is_ok())
         {
             return None;
         }
-        let alias = query.alias.as_deref().unwrap_or(&query.table);
-        pruning_time_filter(spec, alias, filter).map(|pf| pf.filter)
+        pruning_time_filter(spec, query.alias.as_deref().unwrap_or(&query.table), filter)
+            .map(|p| p.filter)
     }
-
     pub(crate) fn necessary_i64_time_window(
         filter: &Filter,
-        time_column: &str,
-        qualifier: &str,
+        tc: &str,
+        qual: &str,
     ) -> Option<Option<(i64, i64)>> {
-        let NecessaryTimeBounds { low, high, .. } =
-            necessary_time_bounds(filter, time_column, qualifier)?;
-        if low > high || high < i128::from(i64::MIN) || low > i128::from(i64::MAX) {
+        let NecessaryTimeBounds { low, high, .. } = necessary_time_bounds(filter, tc, qual)?;
+        let (mn, mx) = (i128::from(i64::MIN), i128::from(i64::MAX));
+        if low > high || high < mn || low > mx {
             return Some(None);
         }
-        let lo = low.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-        let hi = high.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
-        Some(Some((lo, hi)))
+        Some(Some((low.clamp(mn, mx) as i64, high.clamp(mn, mx) as i64)))
     }
     #[inline]
-    pub(crate) fn extract_exact_i64_timestamp(
-        entity: &UnifiedEntity,
-        time_column: &str,
-    ) -> Option<i64> {
-        match &entity.data {
-            EntityData::Row(row) => match row.get_field(time_column)? {
-                Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) | Value::Duration(n) => {
-                    Some(*n)
-                }
-                Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
-                _ => None,
-            },
-            EntityData::TimeSeries(point) => {
-                if time_column == "timestamp" || time_column == "ts" {
-                    i64::try_from(point.timestamp_ns).ok()
-                } else {
-                    match point.fields.get(time_column)? {
-                        Value::Integer(n)
-                        | Value::BigInt(n)
-                        | Value::Timestamp(n)
-                        | Value::Duration(n) => Some(*n),
-                        Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
-                        _ => None,
-                    }
-                }
+    fn value_as_exact_i64(value: &Value) -> Option<i64> {
+        match value {
+            Value::Integer(n) | Value::BigInt(n) | Value::Timestamp(n) | Value::Duration(n) => {
+                Some(*n)
             }
+            Value::UnsignedInteger(u) => i64::try_from(*u).ok(),
             _ => None,
         }
     }
-
+    #[inline]
+    pub(crate) fn extract_exact_i64_timestamp(e: &UnifiedEntity, tc: &str) -> Option<i64> {
+        match &e.data {
+            EntityData::Row(r) => value_as_exact_i64(r.get_field(tc)?),
+            EntityData::TimeSeries(p) if tc == "timestamp" || tc == "ts" => {
+                i64::try_from(p.timestamp_ns).ok()
+            }
+            EntityData::TimeSeries(p) => value_as_exact_i64(p.fields.get(tc)?),
+            _ => None,
+        }
+    }
     pub(crate) struct HypertableFenceLearner<'a> {
         time_column: &'a str,
         blocks: Vec<PhysicalTimeBlock>,
@@ -2974,7 +2331,6 @@ pub(crate) mod hypertable_block_cache {
         countable: bool,
         writers: Option<(u64, u64)>,
     }
-
     impl<'a> HypertableFenceLearner<'a> {
         pub(crate) fn new(time_column: &'a str) -> Self {
             Self {
@@ -3006,9 +2362,10 @@ pub(crate) mod hypertable_block_cache {
             if self.countable {
                 self.countable = ts >= 0
                     && matches!(entity.kind, crate::storage::EntityKind::TableRow { .. })
-                    && matches!(&entity.data, EntityData::Row(row)
-                        if matches!(row.get_field(self.time_column), Some(Value::Integer(_) | Value::BigInt(_)))
-                            && !matches!(row.get_field("body"), Some(Value::Json(_))))
+                    && entity
+                        .data
+                        .as_row()
+                        .is_some_and(|r| super::is_sql_time_row(r, self.time_column))
                     && entity.branch_version().is_none()
                     && crate::storage::unified::SegmentManager::scan_entity_visible(None, entity);
             }
@@ -3026,36 +2383,27 @@ pub(crate) mod hypertable_block_cache {
             }
             self.observe_time(entity.id, ts, entity.xmin);
         }
-
         pub(super) fn observe_sql_row(&mut self, id: EntityId, ts: i64, xmin: u64, xmax: u64) {
             self.countable &= ts >= 0 && xmax == 0;
             self.recent.clear();
             self.observe_time(id, ts, xmin);
         }
-
         fn observe_time(&mut self, id: EntityId, ts: i64, xmin: u64) {
             if self.prev_id.is_some_and(|prev| id <= prev) {
                 self.valid = false;
                 return;
             }
             self.prev_id = Some(id);
-            if self.countable && xmin != 0 {
-                let (lo, hi) = self.writers.get_or_insert((xmin, xmin));
-                *lo = (*lo).min(xmin);
-                *hi = (*hi).max(xmin);
+            if self.countable {
+                super::record_writer(&mut self.writers, xmin);
             }
             self.total_rows = self.total_rows.saturating_add(1);
             if self.cur_first_id.is_none() {
                 self.cur_first_id = Some(id);
-                self.cur_min_ts = ts;
-                self.cur_max_ts = ts;
+                (self.cur_min_ts, self.cur_max_ts) = (ts, ts);
             } else {
-                if ts < self.cur_min_ts {
-                    self.cur_min_ts = ts;
-                }
-                if ts > self.cur_max_ts {
-                    self.cur_max_ts = ts;
-                }
+                (self.cur_min_ts, self.cur_max_ts) =
+                    (self.cur_min_ts.min(ts), self.cur_max_ts.max(ts));
             }
             self.cur_last_id = id;
             self.cur_count = self.cur_count.saturating_add(1);
@@ -3063,52 +2411,33 @@ pub(crate) mod hypertable_block_cache {
                 self.flush_block();
             }
         }
-
         fn flush_block(&mut self) {
             if let Some(first_id) = self.cur_first_id.take() {
-                let block = PhysicalTimeBlock {
+                let max_ts = self.cur_max_ts;
+                self.blocks.push(PhysicalTimeBlock {
                     first_id,
                     last_id: self.cur_last_id,
                     min_ts: self.cur_min_ts,
-                    max_ts: self.cur_max_ts,
+                    max_ts,
                     prefix_max_ts: self.prefix_max_ts,
                     row_count: self.cur_count,
-                };
-                if block.max_ts > self.prefix_max_ts {
-                    self.prefix_max_ts = block.max_ts;
-                }
-                self.blocks.push(block);
-                self.cur_min_ts = i64::MAX;
-                self.cur_max_ts = i64::MIN;
-                self.cur_count = 0;
+                });
+                self.prefix_max_ts = self.prefix_max_ts.max(max_ts);
+                (self.cur_min_ts, self.cur_max_ts, self.cur_count) = (i64::MAX, i64::MIN, 0);
             }
         }
-
         pub(crate) fn total_rows(&self) -> u64 {
             self.total_rows
         }
-
         pub(crate) fn finish(self, expected_rows: u64) -> Option<HypertableBlockFence> {
             self.finish_in_range(expected_rows, expected_rows)
         }
-
-        pub(crate) fn finish_in_range(
-            mut self,
-            min_rows: u64,
-            max_rows: u64,
-        ) -> Option<HypertableBlockFence> {
-            if !self.valid
-                || self.total_rows < min_rows
-                || self.total_rows > max_rows
-                || self.total_rows == 0
-            {
+        pub(crate) fn finish_in_range(mut self, lo: u64, hi: u64) -> Option<HypertableBlockFence> {
+            if !self.valid || self.total_rows < lo || self.total_rows > hi || self.total_rows == 0 {
                 return None;
             }
             self.flush_block();
-            if self.blocks.is_empty() {
-                return None;
-            }
-            Some(HypertableBlockFence {
+            (!self.blocks.is_empty()).then(|| HypertableBlockFence {
                 blocks: self.blocks,
                 _reservation: None,
                 total_rows: self.total_rows,
@@ -3120,75 +2449,65 @@ pub(crate) mod hypertable_block_cache {
             })
         }
     }
-
     pub(crate) fn lookup_cached_fence(
-        table_name: &str,
-        time_column: &str,
-        view: &PinnedBackingView<'_>,
+        tbl: &str,
+        tc: &str,
+        v: &PinnedBackingView<'_>,
     ) -> Option<Arc<HypertableBlockFence>> {
-        let key = HypertableFenceKey::from_view(table_name, time_column, view)?;
-        let cache = FENCE_CACHE.lock();
-        let hit = cache.iter().find_map(|entry| {
-            if entry.key == key {
-                Some(Arc::clone(&entry.fence))
-            } else {
-                None
-            }
-        });
+        let key = HypertableFenceKey::from_view(tbl, tc, v)?;
+        let hit = FENCE_CACHE
+            .lock()
+            .iter()
+            .find_map(|e| (e.key == key).then(|| Arc::clone(&e.fence)));
         if hit.is_some() {
-            TELEMETRY.projection_hits.fetch_add(1, Ordering::Relaxed);
+            note_projection_hit();
         }
         hit
     }
-
     pub(crate) fn store_cached_fence(
-        table_name: &str,
-        time_column: &str,
-        view: &PinnedBackingView<'_>,
+        tbl: &str,
+        tc: &str,
+        v: &PinnedBackingView<'_>,
         fence: HypertableBlockFence,
         from_agg: bool,
     ) -> Arc<HypertableBlockFence> {
         let arc = Arc::new(fence);
-        let Some(key) = HypertableFenceKey::from_view(table_name, time_column, view) else {
+        let Some(key) = HypertableFenceKey::from_view(tbl, tc, v) else {
             return arc;
         };
         cache_fence(key, Arc::clone(&arc));
-        if from_agg {
-            TELEMETRY.agg_fences_learned.fetch_add(1, Ordering::Relaxed);
+        let c = if from_agg {
+            &TELEMETRY.agg_fences_learned
         } else {
-            TELEMETRY
-                .topk_fences_learned
-                .fetch_add(1, Ordering::Relaxed);
-        }
+            &TELEMETRY.topk_fences_learned
+        };
+        bump(c, 1);
         note_projection_rebuild();
         arc
     }
-
     pub(super) fn cache_verified_fence(
-        table_name: &str,
-        time_column: &str,
-        view: &PinnedBackingView<'_>,
-        fence: HypertableBlockFence,
+        tbl: &str,
+        tc: &str,
+        v: &PinnedBackingView<'_>,
+        f: HypertableBlockFence,
     ) {
-        if let Some(key) = HypertableFenceKey::from_view(table_name, time_column, view) {
-            cache_fence(key, Arc::new(fence));
+        if let Some(key) = HypertableFenceKey::from_view(tbl, tc, v) {
+            cache_fence(key, Arc::new(f));
         }
     }
-
     fn cache_fence(key: HypertableFenceKey, fence: Arc<HypertableBlockFence>) {
         let mut cache = FENCE_CACHE.lock();
-        cache.retain(|entry| {
-            !(entry.key == key
-                || (entry.key.source_addr == key.source_addr
-                    && entry.key.table_name == key.table_name
-                    && entry.key.time_column == key.time_column))
+        cache.retain(|e| {
+            !(e.key == key
+                || (e.key.source_addr == key.source_addr
+                    && e.key.table_name == key.table_name
+                    && e.key.time_column == key.time_column))
         });
         if cache.len() >= MAX_CACHED_FENCES {
             cache.remove(0);
         }
         cache.push(CachedFenceEntry { key, fence });
     }
-
     pub(super) fn recover_time_bounds(
         runtime: &crate::RedDBRuntime,
         spec: &HypertableSpec,
@@ -3201,8 +2520,9 @@ pub(crate) mod hypertable_block_cache {
             return;
         };
         let blocks = rows.div_ceil(TS_BLOCK_ROWS);
-        let bytes = blocks.saturating_mul(std::mem::size_of::<PhysicalTimeBlock>());
-        let Some(reservation) = runtime.try_reserve_query_buffer(bytes) else {
+        let Some(reservation) = runtime.try_reserve_query_buffer(
+            blocks.saturating_mul(std::mem::size_of::<PhysicalTimeBlock>()),
+        ) else {
             return;
         };
         let _ = manager.try_with_pinned_backing(|view| {
@@ -3225,7 +2545,6 @@ pub(crate) mod hypertable_block_cache {
             Ok(())
         });
     }
-
     pub(crate) fn get_or_build_fence_for_topk(
         table_name: &str,
         time_column: &str,
@@ -3235,18 +2554,17 @@ pub(crate) mod hypertable_block_cache {
         if let Some(existing) = lookup_cached_fence(table_name, time_column, view) {
             return Ok(Some(existing));
         }
-        let learner = HypertableFenceLearner::new(time_column);
-        Ok(read_fence(view, learner, cancelled)?
-            .map(|fence| store_cached_fence(table_name, time_column, view, fence, false)))
+        Ok(
+            read_fence(view, HypertableFenceLearner::new(time_column), cancelled)?
+                .map(|fence| store_cached_fence(table_name, time_column, view, fence, false)),
+        )
     }
-
     fn read_fence(
         view: &PinnedBackingView<'_>,
         mut learner: HypertableFenceLearner<'_>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Option<HypertableBlockFence>, StoreError> {
         use reddb_file::native_value::BorrowedGroupValue;
-
         let mut agg_col_names = [""; MAX_PROJECTED_AGG_SLOTS];
         agg_col_names[0] = "body";
         let spec = GroupAggProjectionSpec {
@@ -3293,7 +2611,6 @@ pub(crate) mod hypertable_block_cache {
         }
         Ok(learner.finish(view.total_entities()))
     }
-
     pub(crate) struct WindowedBlockPlan {
         pub spans: Vec<(EntityId, EntityId)>,
         pub counted_rows: u64,
@@ -3301,7 +2618,6 @@ pub(crate) mod hypertable_block_cache {
         pub intersected_blocks: usize,
         pub skipped_blocks: usize,
     }
-
     pub(crate) fn plan_windowed_block_spans(
         fence: &HypertableBlockFence,
         low_ts: i64,
@@ -3312,36 +2628,23 @@ pub(crate) mod hypertable_block_cache {
         if total_blocks < MIN_BLOCKS_FOR_SKIP {
             return None;
         }
-        let covered = |block: &PhysicalTimeBlock| {
-            count_whole_blocks && low_ts <= block.min_ts && block.max_ts <= high_ts
-        };
-        let mut counted_rows = 0;
-        let mut intersected_blocks = 0usize;
-        for block in &fence.blocks {
-            if covered(block) {
-                counted_rows += u64::from(block.row_count);
-            } else if block.max_ts >= low_ts && block.min_ts <= high_ts {
+        let (mut counted_rows, mut intersected_blocks) = (0u64, 0usize);
+        let (mut spans, mut in_span) = (Vec::new(), None::<(EntityId, EntityId)>);
+        for b in &fence.blocks {
+            if count_whole_blocks && low_ts <= b.min_ts && b.max_ts <= high_ts {
+                counted_rows += u64::from(b.row_count);
+                spans.extend(in_span.take());
+            } else if b.max_ts >= low_ts && b.min_ts <= high_ts {
                 intersected_blocks += 1;
+                in_span = Some((in_span.map_or(b.first_id, |(f, _)| f), b.last_id));
+            } else {
+                spans.extend(in_span.take());
             }
         }
+        spans.extend(in_span);
         if intersected_blocks.saturating_mul(4) > total_blocks.saturating_mul(3) {
             note_agg_rejected_selectivity();
             return None;
-        }
-        let mut spans: Vec<(EntityId, EntityId)> = Vec::new();
-        let mut in_span: Option<(EntityId, EntityId)> = None;
-        for block in &fence.blocks {
-            if !covered(block) && block.max_ts >= low_ts && block.min_ts <= high_ts {
-                match in_span {
-                    Some((first, _)) => in_span = Some((first, block.last_id)),
-                    None => in_span = Some((block.first_id, block.last_id)),
-                }
-            } else if let Some(span) = in_span.take() {
-                spans.push(span);
-            }
-        }
-        if let Some(span) = in_span {
-            spans.push(span);
         }
         Some(WindowedBlockPlan {
             spans,
@@ -3356,146 +2659,263 @@ pub(crate) mod hypertable_block_cache {
 #[cfg(test)]
 mod hydration_tests {
     use super::*;
-
-    fn host_posting(runtime: &RedDBRuntime) -> UnifiedEntity {
-        let store = runtime.db().store();
-        let manager = store
-            .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-            .unwrap();
-        let value = encoded_json_tag_probe("a");
-        let mut rows = series_catalog_rows(&manager, |entity| {
-            tag_index_row_matches(entity, "latency", "host", &value)
-        })
-        .unwrap();
+    use crate::storage::timeseries::chunk::ts_clock_count_stats_snapshot as clock_stats;
+    use hypertable_block_cache as ht_cache;
+    use reddb_engine::storage::scan_metrics::capture;
+    use std::time::{Duration, Instant};
+    type Opts = RedDBOptions;
+    type Jv = crate::serde_json::Value;
+    const TS_BASE: u64 = 1_700_000_000_000_000_000;
+    const SEC_NS: u64 = 1_000_000_000;
+    const B78_BASE: u64 = 1_797_721_200_000_000_000;
+    const B78_MIN: u64 = 60 * SEC_NS;
+    const B78_STEP: u64 = 15 * SEC_NS;
+    macro_rules! sql {
+        ($rt:expr, $($a:tt)*) => { $rt.exec(&format!($($a)*)) };
+    }
+    macro_rules! qrows {
+        ($rt:expr, $($a:tt)*) => { $rt.rows(&format!($($a)*)) };
+    }
+    macro_rules! qcnt {
+        ($rt:expr, $($a:tt)*) => { count_of($rt, &format!($($a)*)) };
+    }
+    macro_rules! ts_ins {
+        ($rt:expr, $r:expr) => {
+            $rt.exec(concat!(
+                "INSERT INTO latency (metric,value,tags,timestamp) VALUES ",
+                $r
+            ))
+        };
+    }
+    fn open_opts(opts: &Opts) -> Rt {
+        Rt::with_options(opts.clone()).unwrap()
+    }
+    fn open_no_cache(opts: &Opts) -> Rt {
+        let rt = open_opts(opts);
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt
+    }
+    fn mem_no_cache() -> Rt {
+        let rt = Rt::mem();
+        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        rt
+    }
+    fn temp_opts(name: &str) -> (tempfile::TempDir, Opts) {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = Opts::persistent(dir.path().join(name));
+        (dir, opts)
+    }
+    fn bounded_opts(name: &str) -> (tempfile::TempDir, Opts) {
+        let (dir, opts) = temp_opts(name);
+        (
+            dir,
+            opts.with_bounded_disk_residency(true)
+                .with_auto_checkpoint(0),
+        )
+    }
+    fn bounded_disk_opts(name: &str, budget: Option<u64>) -> (tempfile::TempDir, Opts) {
+        let (dir, mut opts) = temp_opts(name);
+        if let Some(b) = budget {
+            opts = opts.with_memory_budget(b);
+        }
+        opts.bounded_disk_residency = true;
+        (dir, opts)
+    }
+    fn col(rt: &Rt, name: &str) -> Arc<Mgr> {
+        rt.db().store().get_collection(name).unwrap()
+    }
+    fn proj(rt: &Rt, name: &str) -> Option<Arc<SqlProjection>> {
+        rt.db().hypertables().sql_projection(name)
+    }
+    fn create_ht(rt: &Rt, name: &str, iv: &str) {
+        sql!(
+            rt,
+            "CREATE HYPERTABLE {name} TIME_COLUMN ts CHUNK_INTERVAL '{iv}'"
+        );
+    }
+    fn ht_ins(rt: &Rt, tbl: &str, vals: &str) {
+        sql!(rt, "INSERT INTO {tbl} (ts, value) VALUES {vals}");
+    }
+    fn count_of(rt: &Rt, sql: &str) -> i64 {
+        match rt.rows(sql)[0].get("n") {
+            Some(Value::Integer(n)) => *n,
+            other => panic!("{sql} {other:?}"),
+        }
+    }
+    fn win_cnt(rt: &Rt, tbl: &str, lo: u64, hi: u64) -> i64 {
+        qcnt!(
+            rt,
+            "SELECT COUNT(*) AS n FROM {tbl} WHERE ts >= {lo} AND ts <= {hi}"
+        )
+    }
+    fn u64_col(rows: &[UnifiedRecord], name: &str) -> Vec<u64> {
+        rows.iter()
+            .map(|r| field_as_u64(r.get(name).unwrap()).unwrap())
+            .collect()
+    }
+    fn val_f64(v: Option<&Value>) -> f64 {
+        match v {
+            Some(Value::Float(f)) => *f,
+            Some(Value::Integer(i)) => *i as f64,
+            other => panic!("{other:?}"),
+        }
+    }
+    fn val_i64(v: Option<&Value>) -> i64 {
+        match v {
+            Some(Value::Integer(n)) | Some(Value::BigInt(n)) | Some(Value::Timestamp(n)) => *n,
+            other => panic!("{other:?}"),
+        }
+    }
+    fn lcg(s: &mut u64) -> u64 {
+        *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        *s
+    }
+    fn cached_fence(rt: &Rt, t: &str, c: &str) -> Option<Arc<ht_cache::HypertableBlockFence>> {
+        col(rt, t)
+            .try_with_pinned_backing(|v| Ok(ht_cache::lookup_cached_fence(t, c, v)))
+            .unwrap()
+            .unwrap()
+    }
+    fn insert_batches<T>(rt: &Rt, t: &str, xs: &[T], n: usize, f: impl Fn(&T) -> String) {
+        for batch in xs.chunks(n) {
+            let vals = batch.iter().map(&f).collect::<Vec<_>>().join(",");
+            sql!(rt, "INSERT INTO {t} VALUES {vals}");
+        }
+    }
+    fn insert_range(rt: &Rt, t: &str, tot: usize, step: usize, f: impl Fn(usize) -> String) {
+        for s in (0..tot).step_by(step) {
+            let vals = (s..(s + step).min(tot))
+                .map(&f)
+                .collect::<Vec<_>>()
+                .join(",");
+            sql!(rt, "INSERT INTO {t} VALUES {vals}");
+        }
+    }
+    fn seed_ht3<D: std::fmt::Display>(rt: &Rt, n: &str, iv: &str, xs: &[(i64, D, i64)]) {
+        create_ht(rt, n, iv);
+        let t = format!("{n} (ts, device_id, metric_val)");
+        insert_batches(rt, &t, xs, 250, |(ts, d, v)| format!("({ts},{d},{v})"));
+    }
+    fn edit_seal(rt: &Rt, table: &str, f: impl FnOnce(&mut ProjectionSeal)) {
+        let db = rt.db();
+        let mut seal = db.hypertables().projection_seal(table).unwrap();
+        f(&mut seal);
+        db.hypertables().remember_projection_seal(table, seal);
+        db.persist_metadata().unwrap();
+    }
+    fn host_posting(rt: &Rt) -> Ue {
+        let val = encoded_json_tag_probe("a");
+        let mgr = col(rt, TS_TAG_IDX);
+        let mut rows =
+            catalog_rows(&mgr, |e| tag_index_row_matches(e, "latency", "host", &val)).unwrap();
         assert_eq!(rows.len(), 1);
         rows.pop().unwrap()
     }
-
-    fn posted_ids(runtime: &RedDBRuntime) -> Vec<u64> {
-        let posting = host_posting(runtime);
-        let row = posting.data.as_row().unwrap();
-        series_ids_from_value(row.get_field("series_ids").unwrap())
+    fn posted_ids(rt: &Rt) -> Vec<u64> {
+        series_ids_from_value(
+            host_posting(rt)
+                .data
+                .as_row()
+                .unwrap()
+                .get_field("series_ids")
+                .unwrap(),
+        )
     }
-
     #[test]
     fn partial_legacy_tag_posting_cannot_hide_matches_after_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy-posting.rdb");
-        let open = || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+        let (_d, opts) = temp_opts("legacy-posting.rdb");
         {
-            let runtime = open();
-            runtime.exec("CREATE TIMESERIES latency");
-            runtime.exec(
-                r#"INSERT INTO latency (metric,value,tags,timestamp)
-                       VALUES ('cpu',1,{"host":"a"},1796601600000000000)"#,
+            let rt = open_opts(&opts);
+            rt.exec("CREATE TIMESERIES latency");
+            ts_ins!(rt, r#"('cpu',1,{"host":"a"},1796601600000000000)"#);
+            let partial = host_posting(&rt);
+            ts_ins!(
+                rt,
+                r#"('io',2,{"host":"a"},1796601601000000000),('net',3,{"host":"b"},1796601602000000000)"#
             );
-            let partial = host_posting(&runtime);
-            runtime.exec(
-                r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
-                       ('io',2,{"host":"a"},1796601601000000000),
-                       ('net',3,{"host":"b"},1796601602000000000)"#,
-            );
-            assert_eq!(posted_ids(&runtime), [0, 1]);
-            let store = runtime.db().store();
-            store
-                .get_collection(TIMESERIES_TAG_INDEX_COLLECTION)
-                .unwrap()
-                .update(partial.clone())
+            assert_eq!(posted_ids(&rt), [0, 1]);
+            col(&rt, TS_TAG_IDX).update(partial.clone()).unwrap();
+            rt.db()
+                .store()
+                .persist_entity_refs_to_pager_wal_only(TS_TAG_IDX, &[&partial])
                 .unwrap();
-            store
-                .persist_entity_refs_to_pager_wal_only(TIMESERIES_TAG_INDEX_COLLECTION, &[&partial])
-                .unwrap();
-            runtime.checkpoint().unwrap();
+            rt.checkpoint().unwrap();
         }
-        let runtime = open();
-        assert_eq!(posted_ids(&runtime), [0]);
-        for predicate in ["tags.host = 'a'", "tags.host IN ('a','absent')"] {
-            let source = format!("FROM latency WHERE {predicate}");
-            let rows = runtime.exec(&format!("SELECT metric {source}"));
-            let metrics = rows
-                .result
-                .records
-                .iter()
+        let rt = open_opts(&opts);
+        assert_eq!(posted_ids(&rt), [0]);
+        for pred in ["tags.host = 'a'", "tags.host IN ('a','absent')"] {
+            let src = format!("FROM latency WHERE {pred}");
+            let ms: Vec<_> = qrows!(rt, "SELECT metric {src}")
+                .into_iter()
                 .map(|r| r.get("metric").unwrap().clone())
-                .collect::<Vec<_>>();
-            assert_eq!(metrics.len(), 2);
-            assert!(metrics.contains(&Value::text("cpu")));
-            assert!(metrics.contains(&Value::text("io")));
-            let count = runtime.exec(&format!("SELECT COUNT(*) AS n {source}"));
-            assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(2)));
+                .collect();
+            assert!(
+                ms.len() == 2
+                    && ms.contains(&Value::text("cpu"))
+                    && ms.contains(&Value::text("io"))
+            );
+            assert_eq!(qcnt!(&rt, "SELECT COUNT(*) AS n {src}"), 2);
         }
-        assert_eq!(posted_ids(&runtime), [0]);
+        assert_eq!(posted_ids(&rt), [0]);
     }
-
     #[test]
     fn shared_tag_keeps_all_series_after_reopen() {
-        verify_shared_tag_after_reopen(false);
-        verify_shared_tag_after_reopen(true);
-    }
-
-    fn verify_shared_tag_after_reopen(cluster: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("shared-tags.rdb");
-        let open = || {
-            let mut options = crate::RedDBOptions::persistent(&path);
+        for cluster in [false, true] {
+            let (_d, mut opts) = temp_opts("shared-tags.rdb");
             if cluster {
-                options = options
+                opts = opts
                     .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
                     .unwrap();
             }
-            RedDBRuntime::with_options(options).unwrap()
-        };
-        {
-            let runtime = open();
-            runtime.exec("CREATE TIMESERIES latency");
-            if cluster {
-                runtime.checkpoint().unwrap();
+            {
+                let rt = open_opts(&opts);
+                rt.exec("CREATE TIMESERIES latency");
+                if cluster {
+                    rt.checkpoint().unwrap();
+                }
+                ts_ins!(
+                    rt,
+                    r#"('cpu',1,{"host":"a"},1796601600000000000),('io',2,{"host":"a"},1796601601000000000)"#
+                );
             }
-            runtime.exec(
-                r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
-                       ('cpu',1,{"host":"a"},1796601600000000000),
-                       ('io',2,{"host":"a"},1796601601000000000)"#,
+            let rt = open_opts(&opts);
+            assert_eq!(posted_ids(&rt), [0, 1]);
+            for q in [
+                "SELECT value FROM latency",
+                "SELECT value FROM latency WHERE tags.host = 'a'",
+            ] {
+                assert_eq!(rt.rows(q).len(), 2);
+            }
+            ts_ins!(rt, r#"('net',3,{"host":"a"},1796601602000000000)"#);
+            assert_eq!(
+                rt.rows("SELECT value FROM latency WHERE tags.host = 'a'")
+                    .len(),
+                3
             );
         }
-        let runtime = open();
-        assert_eq!(posted_ids(&runtime), [0, 1]);
-        for query in [
-            "SELECT value FROM latency",
-            "SELECT value FROM latency WHERE tags.host = 'a'",
-        ] {
-            let rows = runtime.exec(query);
-            assert_eq!(rows.result.records.len(), 2, "cluster={cluster} {query}");
-        }
-        runtime.exec(
-            r#"INSERT INTO latency (metric,value,tags,timestamp)
-                   VALUES ('net',3,{"host":"a"},1796601602000000000)"#,
-        );
-        let rows = runtime.exec("SELECT value FROM latency WHERE tags.host = 'a'");
-        assert_eq!(rows.result.records.len(), 3, "cluster={cluster}");
     }
-
     #[test]
     fn concurrent_series_ids_keep_their_tags_and_index_membership() {
-        let store = crate::storage::UnifiedStore::new();
+        let store = Store::new();
         let start = std::sync::Barrier::new(8);
-        let ids = std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for i in 0..8 {
-                let (store, start) = (&store, &start);
-                handles.push(scope.spawn(move || {
-                    let tags = HashMap::from([
-                        ("region".to_string(), "south".to_string()),
-                        ("host".to_string(), (i % 4).to_string()),
-                    ]);
-                    start.wait();
-                    let id = intern_timeseries_series(store, "cpu", "busy", &tags).unwrap();
-                    (id, tags)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap())
-                .collect::<Vec<_>>()
+        let ids: Vec<_> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..8)
+                .map(|i| {
+                    let (st, bar) = (&store, &start);
+                    s.spawn(move || {
+                        let tags = HashMap::from([
+                            ("region".into(), "south".into()),
+                            ("host".into(), (i % 4).to_string()),
+                        ]);
+                        bar.wait();
+                        (
+                            intern_timeseries_series(st, "cpu", "busy", &tags).unwrap(),
+                            tags,
+                        )
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
         let mut distinct = HashSet::new();
         for (id, tags) in ids {
@@ -3507,249 +2927,187 @@ mod hydration_tests {
         }
         assert_eq!(distinct.len(), 4);
         assert_eq!(
-            lookup_timeseries_tag_index(&store, "cpu", "region", &["south".into()]),
+            lookup_tag_index(&store, "cpu", "region", &["south".into()]),
             Some(distinct)
         );
     }
-
     #[test]
     fn ordinary_rows_borrow_and_interned_timeseries_tags_are_hydrated() {
-        let store = crate::storage::UnifiedStore::new();
-        let row = UnifiedEntity::table_row(
-            crate::storage::EntityId::new(1),
+        use crate::storage::unified::entity::{TimeSeriesData, TimeSeriesPointKind};
+        let st = Store::new();
+        let row = Ue::table_row(
+            EntityId::new(1),
             "rows",
             1,
             vec![Value::Array(vec![Value::text("large payload"); 256])],
         );
-        let ordinary = hydrate_timeseries_entity_ref(&store, &row);
-        assert!(matches!(ordinary, std::borrow::Cow::Borrowed(_)));
-        assert!(std::ptr::eq(ordinary.as_ref(), &row));
-        let tags = HashMap::from([("host".to_string(), "server-1".to_string())]);
-        let mut series = UnifiedEntity::table_row(
-            crate::storage::EntityId::new(0),
-            TIMESERIES_SERIES_COLLECTION,
-            0,
-            vec![],
-        );
-        series.data = EntityData::Row(crate::storage::RowData::with_names(
-            vec![
-                Value::text("metrics"),
-                Value::UnsignedInteger(42),
-                encoded_timeseries_tags_value(&tags),
+        let ord = hydrate_timeseries_entity_ref(&st, &row);
+        assert!(matches!(ord, Cow::Borrowed(_)) && std::ptr::eq(ord.as_ref(), &row));
+        let tags = HashMap::from([("host".into(), "server-1".into())]);
+        let series = table_row_entity(
+            TS_SERIES,
+            [
+                ("collection", Value::text("metrics")),
+                ("series_id", Value::UnsignedInteger(42)),
+                ("tags", encoded_timeseries_tags_value(&tags)),
             ],
-            vec!["collection".into(), "series_id".into(), "tags".into()],
-        ));
-        store
-            .insert_auto(TIMESERIES_SERIES_COLLECTION, series)
-            .expect("series metadata");
-        let point = UnifiedEntity::new(
-            crate::storage::EntityId::new(2),
-            crate::storage::EntityKind::TimeSeriesPoint(Box::new(
-                crate::storage::unified::entity::TimeSeriesPointKind {
-                    series: "metrics".into(),
-                    metric: "cpu".into(),
-                },
-            )),
-            EntityData::TimeSeries(Box::new(crate::storage::unified::entity::TimeSeriesData {
-                metric: "cpu".into(),
-                series_id: Some(42),
-                timestamp_ns: 1,
-                value: 7.0,
-                ..Default::default()
-            })),
         );
-        let hydrated = hydrate_timeseries_entity_ref(&store, &point);
-        assert!(matches!(hydrated, std::borrow::Cow::Owned(_)));
+        st.insert_auto(TS_SERIES, series).unwrap();
+        let pt_kind = EntityKind::TimeSeriesPoint(Box::new(TimeSeriesPointKind {
+            series: "metrics".into(),
+            metric: "cpu".into(),
+        }));
+        let pt_data = EntityData::TimeSeries(Box::new(TimeSeriesData {
+            metric: "cpu".into(),
+            series_id: Some(42),
+            timestamp_ns: 1,
+            value: 7.0,
+            ..Default::default()
+        }));
+        let point = Ue::new(EntityId::new(2), pt_kind, pt_data);
+        let hydrated = hydrate_timeseries_entity_ref(&st, &point);
+        assert!(matches!(hydrated, Cow::Owned(_)));
         let EntityData::TimeSeries(data) = &hydrated.data else {
-            panic!("point")
+            panic!()
         };
         assert_eq!(data.tags, tags);
         assert!(matches!(
-            hydrate_timeseries_entity_ref(&store, &hydrated),
-            std::borrow::Cow::Borrowed(_)
+            hydrate_timeseries_entity_ref(&st, &hydrated),
+            Cow::Borrowed(_)
         ));
-        let EntityData::TimeSeries(original) = &point.data else {
-            panic!("point")
+        let EntityData::TimeSeries(orig) = &point.data else {
+            panic!()
         };
-        assert!(original.tags.is_empty());
+        assert!(orig.tags.is_empty());
     }
-
     #[test]
     fn cached_tag_lookups_share_the_paged_dictionary_until_it_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("tag-lookups.rdb");
-        let open = || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+        let (_d, opts) = temp_opts("tag-lookups.rdb");
         {
-            let db = open();
+            let db = open_opts(&opts);
             db.exec("CREATE TIMESERIES latency");
-            db.exec(
-                r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
-                ('cpu',1,{"host":"a","tier":1,"ready":true},1796601600000000000),
-                ('io',2,{"host":"a","tier":"1","ready":false},1796601601000000000),
-                ('cpu',3,{"host":"b"},1796601602000000000),
-                ('cpu',4,{},1796601603000000000)"#,
+            ts_ins!(
+                db,
+                r#"('cpu',1,{"host":"a","tier":1,"ready":true},1796601600000000000),('io',2,{"host":"a","tier":"1","ready":false},1796601601000000000),('cpu',3,{"host":"b"},1796601602000000000),('cpu',4,{},1796601603000000000)"#
             );
             db.checkpoint().unwrap();
         }
-        let db = open();
-        let store = db.db().store();
-        let lookup = |key, text: &str| {
-            let values = value_to_tag_index_texts(&Value::text(text)).unwrap();
-            lookup_timeseries_tag_index(&store, "latency", key, &values).unwrap()
+        let db = open_opts(&opts);
+        let st = db.db().store();
+        let lookup = |k, t: &str| {
+            let vs = value_to_tag_index_texts(&Value::text(t)).unwrap();
+            lookup_tag_index(&st, "latency", k, &vs).unwrap()
         };
         let hosts = lookup("host", "a");
         assert_eq!(hosts.len(), 2);
-        let (_, reads) = reddb_engine::storage::scan_metrics::capture(|| {
-            assert!(lookup("host", "new").is_empty());
-            assert!(lookup("unknown", "a").is_empty());
+        let (_, reads) = capture(|| {
+            assert!(lookup("host", "new").is_empty() && lookup("unknown", "a").is_empty());
             let tier = lookup("tier", "1");
-            assert_eq!(tier.len(), 1);
-            assert!(tier.is_subset(&hosts));
+            assert!(tier.len() == 1 && tier.is_subset(&hosts));
+            let exp = encoded_json_tag_probe("a");
             for id in &hosts {
-                let tags = kept_series_tags(&store, "latency", *id).unwrap();
-                assert_eq!(tags.get("host"), Some(&encoded_json_tag_probe("a")));
+                assert_eq!(
+                    kept_series_tags(&st, "latency", *id).unwrap().get("host"),
+                    Some(&exp)
+                );
             }
         });
         assert_eq!(reads.logical_page_reads, 0);
-        let filtered = db
-            .exec("SELECT metric FROM latency WHERE tags.host IN ('a','b') AND tags.ready = false");
-        assert_eq!(filtered.result.records.len(), 1);
-        assert_eq!(
-            filtered.result.records[0].get("metric"),
-            Some(&Value::text("io"))
-        );
-        db.exec(
-            r#"INSERT INTO latency (metric,value,tags,timestamp)
-               VALUES ('net',5,{"host":"new"},1796601604000000000)"#,
-        );
+        let rows = db
+            .rows("SELECT metric FROM latency WHERE tags.host IN ('a','b') AND tags.ready = false");
+        assert!(rows.len() == 1 && rows[0].get("metric") == Some(&Value::text("io")));
+        ts_ins!(db, r#"('net',5,{"host":"new"},1796601604000000000)"#);
         assert_eq!(lookup("host", "new").len(), 1);
-        let dictionary = store.get_collection(TIMESERIES_SERIES_COLLECTION).unwrap();
-        for row in series_catalog_rows(&dictionary, |_| true).unwrap() {
-            assert!(dictionary.delete(row.id).unwrap());
+        let dict = col(&db, TS_SERIES);
+        for row in catalog_rows(&dict, |_| true).unwrap() {
+            assert!(dict.delete(row.id).unwrap());
         }
-        assert!(lookup("host", "a").is_empty());
-        assert!(lookup("host", "new").is_empty());
+        assert!(lookup("host", "a").is_empty() && lookup("host", "new").is_empty());
     }
-
     #[test]
     fn cached_tag_lookups_are_scoped_and_accept_plain_labels() {
-        let store = crate::storage::UnifiedStore::new();
-        for (collection, host) in [("cpu", "a"), ("io", "b")] {
-            let tags = HashMap::from([("host".to_string(), host.to_string())]);
-            intern_timeseries_series(&store, collection, "load", &tags).unwrap();
+        let st = Store::new();
+        for (c, h) in [("cpu", "a"), ("io", "b")] {
+            intern_timeseries_series(&st, c, "load", &HashMap::from([("host".into(), h.into())]))
+                .unwrap();
         }
-        let values = value_to_tag_index_texts(&Value::text("a")).unwrap();
-        let lookup = |name| lookup_timeseries_tag_index(&store, name, "host", &values).unwrap();
+        let vals = value_to_tag_index_texts(&Value::text("a")).unwrap();
+        let lookup = |n| lookup_tag_index(&st, n, "host", &vals).unwrap();
         assert_eq!(lookup("cpu"), HashSet::from([0]));
         assert!(lookup("io").is_empty());
         assert_eq!(lookup("cpu"), HashSet::from([0]));
         assert!(value_to_tag_index_texts(&Value::Integer(1)).is_none());
         assert!(value_to_tag_index_texts(&Value::Boolean(true)).is_none());
     }
-
     #[test]
     fn repeated_points_reuse_paged_series_tags_until_the_dictionary_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("point-tags.rdb");
-        let open = || RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+        let (_d, opts) = temp_opts("point-tags.rdb");
         {
-            let runtime = open();
-            runtime.exec("CREATE TIMESERIES latency");
-            runtime.exec(
-                r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
-                       ('cpu',1,{"host":"a"},1796601600000000000),
-                       ('cpu',2,{"host":"a"},1796601601000000000)"#,
+            let rt = open_opts(&opts);
+            rt.exec("CREATE TIMESERIES latency");
+            ts_ins!(
+                rt,
+                r#"('cpu',1,{"host":"a"},1796601600000000000),('cpu',2,{"host":"a"},1796601601000000000)"#
             );
-            runtime.checkpoint().unwrap();
+            rt.checkpoint().unwrap();
         }
-        let runtime = open();
-        let store = runtime.db().store();
-        let dictionary = store.get_collection(TIMESERIES_SERIES_COLLECTION).unwrap();
-        let points =
-            series_catalog_rows(&store.get_collection("latency").unwrap(), |_| true).unwrap();
-        assert_eq!(points.len(), 2);
-        let read = |point| {
-            let hydrated = hydrate_timeseries_entity_ref(&store, point);
-            let EntityData::TimeSeries(data) = &hydrated.data else {
-                panic!("point")
-            };
-            data.tags.clone()
+        let rt = open_opts(&opts);
+        let (st, dict) = (rt.db().store(), col(&rt, TS_SERIES));
+        let pts = catalog_rows(&col(&rt, "latency"), |_| true).unwrap();
+        assert_eq!(pts.len(), 2);
+        let read = |p| match &hydrate_timeseries_entity_ref(&st, p).data {
+            EntityData::TimeSeries(d) => d.tags.clone(),
+            _ => panic!(),
         };
-        let first = read(&points[0]);
+        let first = read(&pts[0]);
         assert_eq!(first.get("host"), Some(&encoded_json_tag_probe("a")));
-        let (next, metrics) = reddb_engine::storage::scan_metrics::capture(|| read(&points[1]));
-        assert_eq!(next, first);
-        assert_eq!(metrics.logical_page_reads, 0);
-
-        let entries = series_catalog_rows(&dictionary, |_| true).unwrap();
+        let (next, m) = capture(|| read(&pts[1]));
+        assert!(next == first && m.logical_page_reads == 0);
+        let entries = catalog_rows(&dict, |_| true).unwrap();
         assert_eq!(entries.len(), 1);
-        assert!(dictionary.delete(entries[0].id).unwrap());
-        assert!(read(&points[0]).is_empty());
+        assert!(dict.delete(entries[0].id).unwrap());
+        assert!(read(&pts[0]).is_empty());
     }
-
     #[test]
     fn live_series_cache_hits_and_auto_invalidates_on_stamp_change() {
-        let store = crate::storage::UnifiedStore::new();
-        let tags_a = HashMap::from([("host".to_string(), "srv1".to_string())]);
-        let tags_b = HashMap::from([("host".to_string(), "srv2".to_string())]);
-
-        let id_a = intern_timeseries_series(&store, "cpu", "usage", &tags_a).unwrap();
-        assert_eq!(id_a, 0);
-        assert_eq!(
-            intern_timeseries_series(&store, "cpu", "usage", &tags_a).unwrap(),
-            0
-        );
-        assert!(store.timeseries_series_cache.read().is_some());
-        let mut batch = TimeseriesBatchInterner::default();
-        let id_b = batch.intern(&store, "cpu", "usage", &tags_b).unwrap();
-        assert_eq!(id_b, 1);
-        assert_eq!(
-            intern_timeseries_series(&store, "cpu", "usage", &tags_b).unwrap(),
-            1
-        );
-        remove_timeseries_series_dictionary(&store, "cpu");
-        assert!(store.timeseries_series_cache.read().is_none());
-        let id_after_drop = intern_timeseries_series(&store, "cpu", "usage", &tags_b).unwrap();
-        assert_eq!(id_after_drop, 0);
+        let st = Store::new();
+        let ta = HashMap::from([("host".into(), "srv1".into())]);
+        let tb = HashMap::from([("host".into(), "srv2".into())]);
+        let intern = |t| intern_timeseries_series(&st, "cpu", "usage", t).unwrap();
+        assert_eq!(intern(&ta), 0);
+        assert_eq!(intern(&ta), 0);
+        assert!(st.timeseries_series_cache.read().is_some());
+        let mut bi = TimeseriesBatchInterner::default();
+        assert_eq!(bi.intern(&st, "cpu", "usage", &tb).unwrap(), 1);
+        assert_eq!(intern(&tb), 1);
+        remove_timeseries_series_dictionary(&st, "cpu");
+        assert!(st.timeseries_series_cache.read().is_none());
+        assert_eq!(intern(&tb), 0);
     }
-
     #[test]
     fn multi_row_insert_reuses_interleaved_tags_and_distinguishes_metrics_and_types() {
-        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
-        runtime.exec("CREATE TIMESERIES latency");
+        let rt = Rt::mem();
+        rt.exec("CREATE TIMESERIES latency");
         let before = INSERT_SERIES_HITS.with(std::cell::Cell::get);
-        let result = runtime.exec(
-            r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
-                   ('cpu',1,{"host":"a","rack":1},1000),
-                   ('cpu',2,{"host":"a","rack":"1"},2000),
-                   ('cpu',3,{"host":"a","rack":1},3000),
-                   ('io',4,{"host":"a","rack":1},4000),
-                   ('cpu',5,{"host":"a","rack":"1"},5000),
-                   ('cpu',6,{"host":"a","rack":1},6000)"#,
+        let res = ts_ins!(
+            rt,
+            r#"('cpu',1,{"host":"a","rack":1},1000),('cpu',2,{"host":"a","rack":"1"},2000),('cpu',3,{"host":"a","rack":1},3000),('io',4,{"host":"a","rack":1},4000),('cpu',5,{"host":"a","rack":"1"},5000),('cpu',6,{"host":"a","rack":1},6000)"#
         );
-        assert_eq!(result.affected_rows, 6);
+        assert_eq!(res.affected_rows, 6);
         assert_eq!(INSERT_SERIES_HITS.with(std::cell::Cell::get) - before, 2);
-        assert_eq!(posted_ids(&runtime), [0, 1, 2]);
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("latency")
-            .expect("point collection");
-        let mut points = Vec::new();
-        manager
-            .try_for_each_entity(usize::MAX, |entity| {
-                if let EntityData::TimeSeries(point) = &entity.data {
-                    points.push((
-                        point.timestamp_ns,
-                        point.series_id.expect("interned series"),
-                    ));
+        assert_eq!(posted_ids(&rt), [0, 1, 2]);
+        let mut pts = Vec::new();
+        col(&rt, "latency")
+            .try_for_each_entity(usize::MAX, |e| {
+                if let EntityData::TimeSeries(p) = &e.data {
+                    pts.push((p.timestamp_ns, p.series_id.unwrap()));
                 }
                 true
             })
-            .expect("read points");
-        points.sort_unstable();
+            .unwrap();
+        pts.sort_unstable();
         assert_eq!(
-            points,
+            pts,
             [
                 (1000, 0),
                 (2000, 1),
@@ -3760,731 +3118,383 @@ mod hydration_tests {
             ]
         );
     }
-
     #[test]
     fn insert_batch_rechecks_ids_after_dictionary_rebuild() {
-        let store = crate::storage::UnifiedStore::new();
+        let st = Store::new();
         let mut batch = TimeseriesInsertBatch::default();
-        let prepared = batch
+        let prep = batch
             .prepare(vec![("tags".into(), Value::text(r#"{"host":"a"}"#))])
-            .expect("valid tags")
-            .expect("cacheable tags");
+            .unwrap()
+            .unwrap();
         let mut intern = || {
-            intern_timeseries_insert(
-                &store,
-                "cpu",
-                "load",
-                &prepared.tags,
-                Some(&mut prepared.key),
-            )
-            .expect("intern series")
+            intern_timeseries_insert(&st, "cpu", "load", &prep.tags, Some(&mut prep.key)).unwrap()
         };
         assert_eq!(intern(), 0);
-        remove_timeseries_series_dictionary(&store, "cpu");
-        remove_timeseries_tag_index(&store, "cpu");
+        remove_timeseries_series_dictionary(&st, "cpu");
+        remove_rows_matching(&st, TS_TAG_IDX, "collection", "cpu");
         assert_eq!(
-            intern_timeseries_series(&store, "cpu", "load", &HashMap::new())
-                .expect("replace series"),
+            intern_timeseries_series(&st, "cpu", "load", &HashMap::new()).unwrap(),
             0
         );
         assert_eq!(intern(), 1);
     }
-
     #[test]
     fn invalid_tags_after_batch_hit_leave_no_points() {
-        let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
-        runtime.exec("CREATE TIMESERIES latency");
-        let error = runtime.exec_err(
-            r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES
-                   ('cpu',1,'{"host":"a"}',1000),
-                   ('cpu',2,'{"host":"a"}',2000),
-                   ('cpu',3,'bad',3000)"#,
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("timeseries tags must be valid JSON"),
-            "{error}"
-        );
-        let rows = runtime.exec("SELECT value FROM latency");
-        assert!(rows.result.records.is_empty());
+        let rt = Rt::mem();
+        rt.exec("CREATE TIMESERIES latency");
+        let err = rt.exec_err(r#"INSERT INTO latency (metric,value,tags,timestamp) VALUES ('cpu',1,'{"host":"a"}',1000),('cpu',2,'{"host":"a"}',2000),('cpu',3,'bad',3000)"#);
+        assert!(err
+            .to_string()
+            .contains("timeseries tags must be valid JSON"));
+        assert!(rt.rows("SELECT value FROM latency").is_empty());
     }
-
     #[test]
     fn multi_row_timeseries_insert_batches_wal_and_survives_reopen() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ts-batch.rdb");
+        let (_d, opts) = temp_opts("ts-batch.rdb");
         {
-            let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
+            let rt = open_opts(&opts);
             rt.exec("CREATE TIMESERIES metrics RETENTION 7 d");
-            let values = (0..50)
-                .map(|i| {
-                    format!(
-                        "('cpu.usage', {:.1}, {{host: 'srv{}'}}, {})",
-                        10.0 + i as f64,
-                        i % 10,
-                        1_700_000_000_000_000_000u64 + i as u64 * 1_000_000
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            rt.exec(&format!(
-                "INSERT INTO metrics (metric, value, tags, timestamp) VALUES {values}"
-            ));
-            let count = rt.exec("SELECT COUNT(*) AS n FROM metrics");
-            assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(50)));
+            insert_range(&rt, "metrics (metric,value,tags,timestamp)", 50, 50, |i| {
+                let (v, h, ts) = (10.0 + i as f64, i % 10, TS_BASE + i as u64 * 1_000_000);
+                format!("('cpu.usage',{v:.1},{{host:'srv{h}'}},{ts})")
+            });
+            assert_eq!(count_of(&rt, "SELECT COUNT(*) AS n FROM metrics"), 50);
         }
-        let reopened = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&path)).unwrap();
-        let count = reopened.exec("SELECT COUNT(*) AS n FROM metrics");
-        assert_eq!(count.result.records[0].get("n"), Some(&Value::Integer(50)));
-        let filtered = reopened.exec("SELECT value FROM metrics WHERE tags.host = 'srv3'");
-        assert_eq!(filtered.result.records.len(), 5);
+        let rt = open_opts(&opts);
+        assert_eq!(count_of(&rt, "SELECT COUNT(*) AS n FROM metrics"), 50);
+        assert_eq!(
+            rt.rows("SELECT value FROM metrics WHERE tags.host = 'srv3'")
+                .len(),
+            5
+        );
     }
-
     #[test]
     fn sealed_hypertable_one_bit_clock_count_parity_rollback_eviction_and_reopen() {
         use crate::storage::memory_pools::MemoryPool;
         use crate::storage::timeseries::chunk::{
-            ts_clock_count_override_lock, ts_clock_count_stats_snapshot, ScopedTsClockCountOverride,
+            ts_clock_count_override_lock, ScopedTsClockCountOverride,
         };
-
-        let _override_guard = ts_clock_count_override_lock();
-        let dir = tempfile::tempdir().expect("ts clock dir");
-        let path = dir.path().join("ts-clock-sql.rdb");
-        let opts = crate::RedDBOptions::persistent(&path)
-            .with_memory_budget(64 * 1024 * 1024)
-            .with_bounded_disk_residency(true)
-            .with_auto_checkpoint(0);
-
-        const CHUNK_NS: u64 = 1_000_000_000;
-        const PERIOD_NS: u64 = 1_000_000;
-        const BASE_NS: u64 = 1_700_000_000 * CHUNK_NS;
-
-        let mut all_points: Vec<(u64, f64)> = Vec::new();
-        let mut seed = 0x5EED_C10Cu64;
-        let mut next_jitter = || -> i64 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed % 41) as i64 - 20
-        };
-        for chunk_idx in 0..2u64 {
-            let chunk_base = BASE_NS + chunk_idx * CHUNK_NS + 10 * PERIOD_NS;
+        let _guard = ts_clock_count_override_lock();
+        let (_d, opts) = bounded_opts("ts-clock-sql.rdb");
+        let opts = opts.with_memory_budget(64 * 1024 * 1024);
+        const PERIOD: u64 = 1_000_000;
+        let (mut pts, mut seed) = (Vec::new(), 0x5EED_C10Cu64);
+        for c in 0..2u64 {
+            let base = TS_BASE + c * SEC_NS + 10 * PERIOD;
             for i in 0..200u64 {
-                let ts = (chunk_base + i * PERIOD_NS).wrapping_add_signed(next_jitter());
-                let val = ((chunk_idx * 200 + i) % 17) as f64 * 0.5;
-                all_points.push((ts, val));
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let ts = (base + i * PERIOD).wrapping_add_signed((seed % 41) as i64 - 20);
+                pts.push((ts, ((c * 200 + i) % 17) as f64 * 0.5));
             }
         }
-        all_points.sort_by_key(|(ts, _)| *ts);
-
-        let oracle_count = |lo: u64, hi: u64| -> i64 {
-            if lo > hi {
-                return 0;
-            }
-            all_points
-                .iter()
-                .filter(|&&(ts, _)| ts >= lo && ts <= hi)
-                .count() as i64
-        };
-        let oracle_sum = |lo: u64, hi: u64| -> f64 {
-            all_points
-                .iter()
-                .filter(|&&(ts, _)| ts >= lo && ts <= hi)
-                .map(|&(_, v)| v)
+        pts.sort_by_key(|p| p.0);
+        let o_cnt = |lo, hi| pts.iter().filter(|&&(t, _)| (lo..=hi).contains(&t)).count() as i64;
+        let o_sum = |lo, hi| -> f64 {
+            pts.iter()
+                .filter(|&&(t, _)| (lo..=hi).contains(&t))
+                .map(|p| p.1)
                 .sum()
         };
+        let (w_lo, w_hi) = (TS_BASE + 10 * PERIOD, TS_BASE + 90 * PERIOD - 1);
         {
-            let rt = RedDBRuntime::with_options(opts.clone()).expect("open runtime");
-            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-            rt.exec("CREATE HYPERTABLE sensor_clock TIME_COLUMN ts CHUNK_INTERVAL '1s'");
-
-            for batch in all_points.chunks(50) {
-                let tuples = batch
-                    .iter()
-                    .map(|(ts, val)| format!("({ts}, {val})"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                rt.exec(&format!(
-                    "INSERT INTO sensor_clock (ts, value) VALUES {tuples}"
-                ));
-            }
-
-            let sealed = rt.seal_hypertable_chunks("sensor_clock").expect("seal");
-            assert_eq!(sealed, 2);
-            assert!(
-                rt.db()
-                    .hypertables()
-                    .sql_projection("sensor_clock")
-                    .is_some(),
-                "expected active SqlProjection after sealing all chunks"
-            );
-            let proof_bytes = rt.db().hypertables().clock_proof_bytes_in_use();
-            assert!(
-                proof_bytes > 0,
-                "expected nonzero derived clock proof bytes after sealing jittered chunks"
-            );
+            let rt = open_no_cache(&opts);
+            create_ht(&rt, "sensor_clock", "1s");
+            insert_batches(&rt, "sensor_clock (ts, value)", &pts, 50, |(t, v)| {
+                format!("({t},{v})")
+            });
+            assert_eq!(rt.seal_hypertable_chunks("sensor_clock").unwrap(), 2);
+            assert!(proj(&rt, "sensor_clock").is_some());
+            let db = rt.db();
+            let hts = db.hypertables();
+            let proof_bytes = hts.clock_proof_bytes_in_use();
+            assert!(proof_bytes > 0);
             rt.refresh_memory_accounting();
-            assert!(
-                rt.memory_accounting().used_bytes(MemoryPool::IndexMemory) >= proof_bytes,
-                "clock proof side data must be charged into MemoryPool::IndexMemory"
-            );
-
-            let before = ts_clock_count_stats_snapshot();
-            let windows = [
-                (BASE_NS + 10 * PERIOD_NS, BASE_NS + 90 * PERIOD_NS - 1),
-                (
-                    BASE_NS + 50 * PERIOD_NS,
-                    BASE_NS + CHUNK_NS + 120 * PERIOD_NS - 1,
-                ),
-                (BASE_NS + 100 * PERIOD_NS, BASE_NS + 20 * PERIOD_NS),
-            ];
-            for (lo, hi) in windows {
-                let res = rt.exec(&format!(
-                    "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {lo} AND ts <= {hi}"
-                ));
-                assert_eq!(
-                    res.result.records[0].get("n"),
-                    Some(&Value::Integer(oracle_count(lo, hi))),
-                    "COUNT(*) mismatch for [{lo}, {hi}]"
-                );
+            assert!(rt.memory_accounting().used_bytes(MemoryPool::IndexMemory) >= proof_bytes);
+            let before = clock_stats();
+            for (lo, hi) in [
+                (w_lo, w_hi),
+                (TS_BASE + 50 * PERIOD, TS_BASE + SEC_NS + 120 * PERIOD - 1),
+                (TS_BASE + 100 * PERIOD, TS_BASE + 20 * PERIOD),
+            ] {
+                assert_eq!(win_cnt(&rt, "sensor_clock", lo, hi), o_cnt(lo, hi));
             }
-
-            let after_clock = ts_clock_count_stats_snapshot();
-            assert!(
-                after_clock.resolved_total > before.resolved_total,
-                "expected One-Bit Clock proof to resolve SQL COUNT(*) without LZ4 decode: before={before:?} after={after_clock:?}"
-            );
-            let (sum_lo, sum_hi) = (BASE_NS + 10 * PERIOD_NS, BASE_NS + 90 * PERIOD_NS - 1);
-            let sum_res = rt
-                .exec(&format!(
-                    "SELECT COUNT(*) AS n, SUM(value) AS s FROM sensor_clock WHERE ts >= {sum_lo} AND ts <= {sum_hi}"
-                ));
-            assert_eq!(
-                sum_res.result.records[0].get("n"),
-                Some(&Value::Integer(oracle_count(sum_lo, sum_hi)))
-            );
-            let actual_sum = match sum_res.result.records[0].get("s") {
-                Some(Value::Float(f)) => *f,
-                Some(Value::Integer(i)) => *i as f64,
-                other => panic!("unexpected SUM value: {other:?}"),
-            };
-            assert!(
-                (actual_sum - oracle_sum(sum_lo, sum_hi)).abs() < 1e-9,
-                "SUM mismatch: actual={actual_sum} expected={}",
-                oracle_sum(sum_lo, sum_hi)
-            );
+            assert!(clock_stats().resolved_total > before.resolved_total);
+            let r = qrows!(rt, "SELECT COUNT(*) AS n, SUM(value) AS s FROM sensor_clock WHERE ts >= {w_lo} AND ts <= {w_hi}");
+            assert_eq!(r[0].get("n"), Some(&Value::Integer(o_cnt(w_lo, w_hi))));
+            assert!((val_f64(r[0].get("s")) - o_sum(w_lo, w_hi)).abs() < 1e-9);
             {
                 let _disabled = ScopedTsClockCountOverride::force(false);
-                let snap_pre = ts_clock_count_stats_snapshot();
-                assert!(!snap_pre.enabled);
-                let res = rt.exec(&format!(
-                    "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {} AND ts <= {}",
-                    BASE_NS + 10 * PERIOD_NS,
-                    BASE_NS + 90 * PERIOD_NS - 1
-                ));
-                assert_eq!(
-                    res.result.records[0].get("n"),
-                    Some(&Value::Integer(oracle_count(
-                        BASE_NS + 10 * PERIOD_NS,
-                        BASE_NS + 90 * PERIOD_NS - 1
-                    )))
-                );
-                let snap_post = ts_clock_count_stats_snapshot();
-                assert_eq!(
-                    snap_post.resolved_total, snap_pre.resolved_total,
-                    "rollback switch must bypass One-Bit Clock resolution"
-                );
+                let pre = clock_stats();
+                assert!(!pre.enabled);
+                assert_eq!(win_cnt(&rt, "sensor_clock", w_lo, w_hi), o_cnt(w_lo, w_hi));
+                assert_eq!(clock_stats().resolved_total, pre.resolved_total);
             }
-            let evict_before = ts_clock_count_stats_snapshot();
-            let freed = rt.db().hypertables().evict_clock_proofs();
-            assert_eq!(freed as u64, proof_bytes);
-            assert_eq!(rt.db().hypertables().clock_proof_bytes_in_use(), 0);
-            let evict_after = ts_clock_count_stats_snapshot();
-            assert!(evict_after.proofs_evicted_total >= evict_before.proofs_evicted_total + 2);
-            assert!(
-                rt.db()
-                    .hypertables()
-                    .sql_projection("sensor_clock")
-                    .is_some(),
-                "evicting derived clock proofs must keep SqlProjection intact"
-            );
-            let res_after_evict = rt.exec(&format!(
-                "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {} AND ts <= {}",
-                BASE_NS + 10 * PERIOD_NS,
-                BASE_NS + 90 * PERIOD_NS - 1
-            ));
-            assert_eq!(
-                res_after_evict.result.records[0].get("n"),
-                Some(&Value::Integer(oracle_count(
-                    BASE_NS + 10 * PERIOD_NS,
-                    BASE_NS + 90 * PERIOD_NS - 1
-                )))
-            );
-
-            rt.checkpoint().expect("checkpoint sealed hypertable");
+            let ev_before = clock_stats();
+            assert_eq!(hts.evict_clock_proofs() as u64, proof_bytes);
+            assert_eq!(hts.clock_proof_bytes_in_use(), 0);
+            assert!(clock_stats().proofs_evicted_total >= ev_before.proofs_evicted_total + 2);
+            assert!(proj(&rt, "sensor_clock").is_some());
+            assert_eq!(win_cnt(&rt, "sensor_clock", w_lo, w_hi), o_cnt(w_lo, w_hi));
+            rt.checkpoint().unwrap();
         }
-        {
-            let reopened = RedDBRuntime::with_options(opts).expect("reopen sealed hypertable");
-            reopened.exec("SET CONFIG runtime.result_cache.enabled = false");
-            let lo = BASE_NS + 25 * PERIOD_NS;
-            let hi = BASE_NS + CHUNK_NS + 75 * PERIOD_NS - 1;
-            let expected = oracle_count(lo, hi);
-
-            let q1 = reopened.exec(&format!(
-                "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {lo} AND ts <= {hi}"
-            ));
-            assert_eq!(
-                q1.result.records[0].get("n"),
-                Some(&Value::Integer(expected))
-            );
-
-            let before_q2 = ts_clock_count_stats_snapshot();
-            let q2 = reopened.exec(&format!(
-                "SELECT COUNT(*) AS n FROM sensor_clock WHERE ts >= {lo} AND ts <= {hi}"
-            ));
-            assert_eq!(
-                q2.result.records[0].get("n"),
-                Some(&Value::Integer(expected))
-            );
-            let after_q2 = ts_clock_count_stats_snapshot();
-            assert!(
-                after_q2.resolved_total > before_q2.resolved_total,
-                "expected reopened sealed blocks to resolve COUNT(*) via One-Bit Clock proof on warm query: before={before_q2:?} after={after_q2:?}"
-            );
-        }
+        let rt = open_no_cache(&opts);
+        let (lo, hi) = (TS_BASE + 25 * PERIOD, TS_BASE + SEC_NS + 75 * PERIOD - 1);
+        let exp = o_cnt(lo, hi);
+        assert_eq!(win_cnt(&rt, "sensor_clock", lo, hi), exp);
+        let before_q2 = clock_stats();
+        assert_eq!(win_cnt(&rt, "sensor_clock", lo, hi), exp);
+        assert!(clock_stats().resolved_total > before_q2.resolved_total);
     }
-
     #[test]
     fn b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_survive_reopen() {
         std::thread::Builder::new()
             .name("b51-hypertable-e2e".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_body)
-            .expect("spawn b51 test thread")
+            .unwrap()
             .join()
-            .expect("b51 test thread panicked");
+            .unwrap();
     }
-
     fn b51_checkpoint_tail_chunk_multi_device_clock_proof_group_by_and_top_k_body() {
-        use crate::storage::timeseries::chunk::ts_clock_count_stats_snapshot;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("b51-hypertable.rdb");
-        let opts = crate::RedDBOptions::persistent(&path)
-            .with_bounded_disk_residency(true)
-            .with_auto_checkpoint(0);
-
+        let (_d, opts) = bounded_opts("b51-hypertable.rdb");
         const CHUNKS: u64 = 10;
-        const CHUNK_NS: u64 = 10_000_000_000;
-        const TICKS_PER_CHUNK: u64 = 100;
-        const PERIOD_NS: u64 = CHUNK_NS / TICKS_PER_CHUNK;
-        const DEVICES: u64 = 10;
-        const BASE_NS: u64 = 1_700_000_000_000_000_000;
-
-        let mut all_rows: Vec<(u64, String, f64)> =
-            Vec::with_capacity((CHUNKS * TICKS_PER_CHUNK * DEVICES) as usize);
-        for chunk_idx in 0..CHUNKS {
-            for tick in 0..TICKS_PER_CHUNK {
-                let ts = BASE_NS + chunk_idx * CHUNK_NS + tick * PERIOD_NS;
-                for dev in 0..DEVICES {
-                    let dev_name = format!("dev_{dev:02}");
-                    let val = ((chunk_idx * 100 + tick + dev * 7) % 1000) as f64 * 0.5;
-                    all_rows.push((ts, dev_name, val));
+        const CHUNK: u64 = 10 * SEC_NS;
+        const TICKS: u64 = 100;
+        const PERIOD: u64 = CHUNK / TICKS;
+        const DEVS: u64 = 10;
+        let mut all_rows = Vec::with_capacity((CHUNKS * TICKS * DEVS) as usize);
+        for c in 0..CHUNKS {
+            for t in 0..TICKS {
+                let ts = TS_BASE + c * CHUNK + t * PERIOD;
+                for d in 0..DEVS {
+                    all_rows.push((
+                        ts,
+                        format!("dev_{d:02}"),
+                        ((c * 100 + t + d * 7) % 1000) as f64 * 0.5,
+                    ));
                 }
             }
         }
-
-        let sealed_lo = BASE_NS + CHUNK_NS;
-        let sealed_hi = BASE_NS + 8 * CHUNK_NS - 1;
-        let sealed_expected = all_rows
-            .iter()
-            .filter(|(ts, _, _)| *ts >= sealed_lo && *ts <= sealed_hi)
-            .count() as i64;
-        assert_eq!(sealed_expected, 7_000);
-
-        let tail_lo = BASE_NS + 5 * CHUNK_NS;
-        let tail_hi = BASE_NS + 9 * CHUNK_NS + 50 * PERIOD_NS;
-        let tail_expected = all_rows
-            .iter()
-            .filter(|(ts, _, _)| *ts >= tail_lo && *ts <= tail_hi)
-            .count() as i64;
-        assert_eq!(tail_expected, 4_510);
-
-        let check_queries = |rt: &RedDBRuntime,
-                             expect_zero_row_scan: bool,
-                             expected_sealed: i64| {
-            let (res_sealed, m_sealed) = reddb_engine::storage::scan_metrics::capture(|| {
-                rt.exec(&format!(
-                    "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi}"
-                ))
-            });
-            assert_eq!(
-                res_sealed.result.records[0].get("n"),
-                Some(&Value::Integer(expected_sealed))
-            );
-            let scan = m_sealed.count_scan.expect("observed count scan");
-            assert_eq!(scan.matched, expected_sealed as u64);
-            if expect_zero_row_scan {
-                assert_eq!(
-                    scan.resident + scan.decoded,
-                    0,
-                    "sealed-prefix COUNT(*) must visit zero row entities, visited resident={} decoded={}",
-                    scan.resident,
-                    scan.decoded
-                );
+        let (s_lo, s_hi) = (TS_BASE + CHUNK, TS_BASE + 8 * CHUNK - 1);
+        let (t_lo, t_hi) = (TS_BASE + 5 * CHUNK, TS_BASE + 9 * CHUNK + 50 * PERIOD);
+        let cnt_in = |lo, hi| all_rows.iter().filter(|r| (lo..=hi).contains(&r.0)).count() as i64;
+        let (s_exp, t_exp) = (cnt_in(s_lo, s_hi), cnt_in(t_lo, t_hi));
+        assert_eq!((s_exp, t_exp), (7_000, 4_510));
+        let max_ts = TS_BASE + (CHUNKS - 1) * CHUNK + (TICKS - 1) * PERIOD;
+        let check = |rt: &Rt, zero_scan: bool, exp_s: i64| {
+            let (n, m) = capture(|| win_cnt(rt, "bench_ts", s_lo, s_hi));
+            assert_eq!(n, exp_s);
+            let scan = m.count_scan.unwrap();
+            assert_eq!(scan.matched, exp_s as u64);
+            if zero_scan {
+                assert_eq!(scan.resident + scan.decoded, 0);
             }
-            let res_tail = rt.exec(&format!(
-                "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {tail_lo} AND ts <= {tail_hi}"
-            ));
-            let expected_tail = if expected_sealed == sealed_expected {
-                tail_expected
-            } else {
-                tail_expected + (expected_sealed - sealed_expected)
-            };
-            assert_eq!(
-                res_tail.result.records[0].get("n"),
-                Some(&Value::Integer(expected_tail))
-            );
-            let res_group = rt
-                .exec(&format!(
-                    "SELECT device_id, COUNT(*) AS cnt, AVG(val) AS avg_v FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi} GROUP BY device_id ORDER BY device_id"
-                ));
-            assert_eq!(res_group.result.records.len(), DEVICES as usize);
-            if expected_sealed == sealed_expected {
-                for dev in 0..DEVICES {
-                    let dev_name = format!("dev_{dev:02}");
-                    let rec = &res_group.result.records[dev as usize];
-                    assert_eq!(rec.get("device_id"), Some(&Value::text(dev_name.clone())));
-                    assert_eq!(rec.get("cnt"), Some(&Value::Integer(700)));
-                    let expected_avg: f64 = all_rows
-                        .iter()
-                        .filter(|(ts, d, _)| *ts >= sealed_lo && *ts <= sealed_hi && d == &dev_name)
-                        .map(|(_, _, v)| *v)
-                        .sum::<f64>()
-                        / 700.0;
-                    let actual_avg = match rec.get("avg_v") {
-                        Some(Value::Float(f)) => *f,
-                        Some(Value::Integer(i)) => *i as f64,
-                        other => panic!("unexpected avg_v: {other:?}"),
-                    };
-                    assert!(
-                        (actual_avg - expected_avg).abs() < 1e-9,
-                        "avg mismatch for {dev_name}: actual={actual_avg} expected={expected_avg}"
+            assert_eq!(win_cnt(rt, "bench_ts", t_lo, t_hi), t_exp + (exp_s - s_exp));
+            let groups = qrows!(rt, "SELECT device_id, COUNT(*) AS cnt, AVG(val) AS avg_v FROM bench_ts WHERE ts >= {s_lo} AND ts <= {s_hi} GROUP BY device_id ORDER BY device_id");
+            assert_eq!(groups.len(), DEVS as usize);
+            if exp_s == s_exp {
+                for dev in 0..DEVS {
+                    let (dn, rec) = (format!("dev_{dev:02}"), &groups[dev as usize]);
+                    assert_eq!(
+                        (rec.get("device_id"), rec.get("cnt")),
+                        (Some(&Value::text(dn.clone())), Some(&Value::Integer(700)))
                     );
+                    let sum: f64 = all_rows
+                        .iter()
+                        .filter(|r| (s_lo..=s_hi).contains(&r.0) && r.1 == dn)
+                        .map(|r| r.2)
+                        .sum();
+                    assert!((val_f64(rec.get("avg_v")) - sum / 700.0).abs() < 1e-9);
                 }
             }
-            let max_ts = BASE_NS + (CHUNKS - 1) * CHUNK_NS + (TICKS_PER_CHUNK - 1) * PERIOD_NS;
-            let res_desc =
-                rt.exec("SELECT ts, device_id, val FROM bench_ts ORDER BY ts DESC LIMIT 10");
-            assert_eq!(res_desc.result.records.len(), 10);
-            for rec in &res_desc.result.records {
-                assert_eq!(rec.get("ts"), Some(&Value::Integer(max_ts as i64)));
-            }
-
-            let res_desc_off =
-                rt.exec("SELECT ts, device_id FROM bench_ts ORDER BY ts DESC LIMIT 5 OFFSET 10");
-            assert_eq!(res_desc_off.result.records.len(), 5);
-            for rec in &res_desc_off.result.records {
-                assert_eq!(
-                    rec.get("ts"),
-                    Some(&Value::Integer((max_ts - PERIOD_NS) as i64))
+            for (cols, q, len, exp_ts) in [
+                ("ts, device_id, val", "DESC LIMIT 10", 10, max_ts),
+                (
+                    "ts, device_id",
+                    "DESC LIMIT 5 OFFSET 10",
+                    5,
+                    max_ts - PERIOD,
+                ),
+                ("ts, device_id", "ASC LIMIT 10", 10, TS_BASE),
+            ] {
+                let rows = qrows!(rt, "SELECT {cols} FROM bench_ts ORDER BY ts {q}");
+                assert!(
+                    rows.len() == len
+                        && rows
+                            .iter()
+                            .all(|r| r.get("ts") == Some(&Value::Integer(exp_ts as i64)))
                 );
-            }
-
-            let res_asc = rt.exec("SELECT ts, device_id FROM bench_ts ORDER BY ts ASC LIMIT 10");
-            assert_eq!(res_asc.result.records.len(), 10);
-            for rec in &res_asc.result.records {
-                assert_eq!(rec.get("ts"), Some(&Value::Integer(BASE_NS as i64)));
             }
         };
         {
-            let rt = RedDBRuntime::with_options(opts.clone()).expect("open phase 1");
-            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-            rt.exec("CREATE HYPERTABLE bench_ts TIME_COLUMN ts CHUNK_INTERVAL '10s'");
-            for batch in all_rows.chunks(50) {
-                let tuples = batch
-                    .iter()
-                    .map(|(ts, dev, val)| format!("({ts}, '{dev}', {val})"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                rt.exec(&format!(
-                    "INSERT INTO bench_ts (ts, device_id, val) VALUES {tuples}"
-                ));
-            }
-
-            let before_ckpt = ts_clock_count_stats_snapshot();
-            rt.checkpoint().expect("checkpoint seals 9 non-tail chunks");
-            let after_ckpt = ts_clock_count_stats_snapshot();
+            let rt = open_no_cache(&opts);
+            create_ht(&rt, "bench_ts", "10s");
+            insert_batches(
+                &rt,
+                "bench_ts (ts,device_id,val)",
+                &all_rows,
+                50,
+                |(t, d, v)| format!("({t},'{d}',{v})"),
+            );
+            let before = clock_stats();
+            rt.checkpoint().unwrap();
             assert_eq!(rt.columnar_chunk_count("bench_ts"), 9);
-            assert!(
-                after_ckpt.proofs_built_total >= before_ckpt.proofs_built_total + 9,
-                "expected 9 multi-device clock proofs built during checkpoint seal: before={before_ckpt:?} after={after_ckpt:?}"
-            );
-            let proj = rt
-                .db()
-                .hypertables()
-                .sql_projection("bench_ts")
-                .expect("sealed-prefix SqlProjection must publish despite open tail chunk");
-            assert_eq!(proj.blocks.len(), 9);
+            assert!(clock_stats().proofs_built_total >= before.proofs_built_total + 9);
+            let p = proj(&rt, "bench_ts").unwrap();
             assert_eq!(
-                proj.unsealed_windows,
-                vec![(BASE_NS + 9 * CHUNK_NS, BASE_NS + 10 * CHUNK_NS)]
+                (p.blocks.len(), &p.unsealed_windows),
+                (9, &vec![(TS_BASE + 9 * CHUNK, TS_BASE + 10 * CHUNK)])
             );
-
-            let before_q = ts_clock_count_stats_snapshot();
-            check_queries(&rt, true, sealed_expected);
-            let after_q = ts_clock_count_stats_snapshot();
-            assert!(
-                after_q.resolved_total > before_q.resolved_total,
-                "expected multi-device clock proofs to resolve COUNT(*) on live checkpointed runtime: before={before_q:?} after={after_q:?}"
-            );
+            let before_q = clock_stats();
+            check(&rt, true, s_exp);
+            assert!(clock_stats().resolved_total > before_q.resolved_total);
         }
         {
-            let (rt, boot_metrics) = reddb_engine::storage::scan_metrics::capture(|| {
-                RedDBRuntime::with_options(opts.clone()).expect("cold reopen phase 2")
-            });
-            assert_eq!(
-                boot_metrics.projection_rows_checked, 0,
-                "cold reopen must certify sealed-prefix ProjectionSeal without rescanning primary rows"
-            );
+            let (rt, boot) = capture(|| open_opts(&opts));
+            assert_eq!(boot.projection_rows_checked, 0);
             rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-            assert!(
-                rt.db().hypertables().sql_projection("bench_ts").is_some(),
-                "sealed-prefix SqlProjection must survive cold reopen"
+            assert!(proj(&rt, "bench_ts").is_some());
+            let b_cold = clock_stats();
+            check(&rt, true, s_exp);
+            assert!(clock_stats().proofs_built_total > b_cold.proofs_built_total);
+            let b_warm = clock_stats();
+            check(&rt, true, s_exp);
+            assert!(clock_stats().resolved_total > b_warm.resolved_total);
+            let late = TS_BASE + 2 * CHUNK + 5 * PERIOD;
+            sql!(
+                rt,
+                "INSERT INTO bench_ts (ts,device_id,val) VALUES ({late},'dev_00',42.0)"
             );
-
-            let before_cold = ts_clock_count_stats_snapshot();
-            check_queries(&rt, true, sealed_expected);
-            let after_cold = ts_clock_count_stats_snapshot();
-            assert!(
-                after_cold.proofs_built_total > before_cold.proofs_built_total,
-                "cold reopen query #1 must lazily learn multi-device clock proofs: before={before_cold:?} after={after_cold:?}"
-            );
-
-            let before_warm = ts_clock_count_stats_snapshot();
-            check_queries(&rt, true, sealed_expected);
-            let after_warm = ts_clock_count_stats_snapshot();
-            assert!(
-                after_warm.resolved_total > before_warm.resolved_total,
-                "cold reopen query #2 must resolve COUNT(*) via multi-device clock proof: before={before_warm:?} after={after_warm:?}"
-            );
-            let late_ts = BASE_NS + 2 * CHUNK_NS + 5 * PERIOD_NS;
-            rt.exec(&format!(
-                "INSERT INTO bench_ts (ts, device_id, val) VALUES ({late_ts}, 'dev_00', 42.0)"
-            ));
-            let res_late = rt.exec(&format!(
-                "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi}"
-            ));
-            assert_eq!(
-                res_late.result.records[0].get("n"),
-                Some(&Value::Integer(sealed_expected + 1))
-            );
-            rt.checkpoint().expect("checkpoint with stale sealed chunk");
+            assert_eq!(win_cnt(&rt, "bench_ts", s_lo, s_hi), s_exp + 1);
+            rt.checkpoint().unwrap();
         }
-        {
-            let rt = RedDBRuntime::with_options(opts).expect("reopen phase 3");
-            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-            let res_reopen = rt.exec(&format!(
-                "SELECT COUNT(*) AS n FROM bench_ts WHERE ts >= {sealed_lo} AND ts <= {sealed_hi}"
-            ));
-            assert_eq!(
-                res_reopen.result.records[0].get("n"),
-                Some(&Value::Integer(sealed_expected + 1))
-            );
-        }
+        assert_eq!(
+            win_cnt(&open_no_cache(&opts), "bench_ts", s_lo, s_hi),
+            s_exp + 1
+        );
     }
-
     #[test]
     fn saved_window_counts_only_decode_edges_and_recheck_writes() {
         use crate::storage::unified::ts_block_summary::TS_BLOCK_ROWS;
-
-        let dir = tempfile::tempdir().unwrap();
-        let opts = RedDBOptions::persistent(dir.path().join("windows.rdb"))
-            .with_bounded_disk_residency(true)
-            .with_auto_checkpoint(0)
-            .with_checkpoint_columnar_emission_budget_chunks(1);
+        let (_d, opts) = bounded_opts("windows.rdb");
+        let opts = opts.with_checkpoint_columnar_emission_budget_chunks(1);
         let open = || {
-            let mut rt = RedDBRuntime::with_options(opts.clone()).unwrap();
+            let mut rt = open_no_cache(&opts);
             rt.stop_background_tasks_for_test();
-            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
             rt
         };
-        let base = 1_700_000_000_000_000_000i64;
-        let time = |i: i64| base + i * 1_000_000;
+        let t = |i: i64| TS_BASE as i64 + i * 1_000_000;
         {
             let rt = open();
-            rt.exec("CREATE HYPERTABLE meters TIME_COLUMN ts CHUNK_INTERVAL '1s'");
-            for start in (0..2500).step_by(100) {
-                let values = (start..start + 100)
-                    .map(|i| format!("({}, {})", time(i), i % 2))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                rt.exec(&format!("INSERT INTO meters (ts, meter) VALUES {values}"));
-            }
+            create_ht(&rt, "meters", "1s");
+            insert_range(&rt, "meters (ts, meter)", 2500, 100, |i| {
+                format!("({},{})", t(i as i64), i % 2)
+            });
             rt.checkpoint().unwrap();
         }
         let rt = open();
-        let check = |predicate: &str, expected: i64| {
-            let sql = format!("SELECT COUNT(*) AS n FROM meters WHERE {predicate}");
-            let (result, metrics) = reddb_engine::storage::scan_metrics::capture(|| rt.exec(&sql));
-            assert_eq!(
-                result.result.records[0].get("n"),
-                Some(&Value::Integer(expected)),
-                "{sql}"
-            );
-            metrics.count_scan.unwrap_or_default()
+        let check = |pred: &str, exp: i64| {
+            let (n, m) = capture(|| qcnt!(&rt, "SELECT COUNT(*) AS n FROM meters WHERE {pred}"));
+            assert_eq!(n, exp);
+            m.count_scan.unwrap_or_default()
         };
-        let window = format!("ts > {} AND ts < {}", time(100), time(2400));
-        check(&format!("ts >= {base} AND ts <= {}", time(2499)), 2500);
-        check(&window, 2299);
-        let edges = format!("ts >= {} AND ts <= {}", time(100) + 1, time(2400) - 1);
-        let scan = check(&edges, 2299);
-        assert!(
-            scan.decoded > 0 && scan.decoded <= 2 * TS_BLOCK_ROWS as u64,
-            "decoded {} rows",
-            scan.decoded
-        );
-        check(&format!("{window} AND meter = 0"), 1149);
-        check(&format!("{window} AND ts != {}", time(500)), 2298);
-        check(&format!("ts < {} OR ts >= {}", time(10), time(2490)), 20);
-
-        let late = format!("INSERT INTO meters (ts, meter) VALUES ({}, 0)", time(501));
+        let (t100, t2400, t50, t500, t600, t700) = (t(100), t(2400), t(50), t(500), t(600), t(700));
+        let win = format!("ts > {t100} AND ts < {t2400}");
+        check(&format!("ts >= {TS_BASE} AND ts <= {}", t(2499)), 2500);
+        check(&win, 2299);
+        let scan = check(&format!("ts >= {} AND ts <= {}", t100 + 1, t2400 - 1), 2299);
+        assert!(scan.decoded > 0 && scan.decoded <= 2 * TS_BLOCK_ROWS as u64);
+        check(&format!("{win} AND meter = 0"), 1149);
+        check(&format!("{win} AND ts != {t500}"), 2298);
+        check(&format!("ts < {} OR ts >= {}", t(10), t(2490)), 20);
+        let late = format!("INSERT INTO meters (ts, meter) VALUES ({}, 0)", t(501));
         rt.exec("BEGIN");
         rt.exec(&late);
-        check(&window, 2300);
+        check(&win, 2300);
         rt.exec("ROLLBACK");
-        check(&window, 2299);
+        check(&win, 2299);
         rt.exec(&late);
-        check(&window, 2300);
+        check(&win, 2300);
         rt.exec("ALTER TABLE meters SET APPEND_ONLY = false");
-        rt.exec(&format!(
-            "UPDATE meters SET ts = {} WHERE ts = {}",
-            time(50),
-            time(600)
-        ));
-        rt.exec(&format!("DELETE FROM meters WHERE ts = {}", time(700)));
-        check(&window, 2298);
+        sql!(rt, "UPDATE meters SET ts = {t50} WHERE ts = {t600}");
+        sql!(rt, "DELETE FROM meters WHERE ts = {t700}");
+        check(&win, 2298);
         rt.checkpoint().unwrap();
         drop(rt);
-        let reopened = open();
-        let sql = format!("SELECT COUNT(*) AS n FROM meters WHERE {window}");
         assert_eq!(
-            reopened.exec(&sql).result.records[0].get("n"),
-            Some(&Value::Integer(2298))
+            qcnt!(&open(), "SELECT COUNT(*) AS n FROM meters WHERE {win}"),
+            2298
         );
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn first_filtered_window_after_revalidation_skips_old_blocks_without_a_second_scan() {
-        use hypertable_block_cache::telemetry_snapshot;
-        use reddb_engine::storage::scan_metrics::capture;
-
         if crate::ran_with_test_env(&[]) {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let opts = RedDBOptions::persistent(dir.path().join("first-window.rdb"))
-            .with_bounded_disk_residency(true)
-            .with_auto_checkpoint(0);
+        let (_d, opts) = bounded_opts("first-window.rdb");
         {
-            let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
-            rt.execute_query("CREATE HYPERTABLE samples TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-                .unwrap();
-            for start in (0..2048).step_by(256) {
-                let values = (start..start + 256)
-                    .map(|i| format!("({}, {}, {i})", i / 2, i % 2))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                rt.execute_query(&format!(
-                    "INSERT INTO samples (ts, park, value) VALUES {values}"
-                ))
-                .unwrap();
-            }
+            let rt = open_opts(&opts);
+            create_ht(&rt, "samples", "1h");
+            insert_range(&rt, "samples (ts,park,value)", 2048, 256, |i| {
+                format!("({},{},{i})", i / 2, i % 2)
+            });
             rt.seal_hypertable_chunks("samples").unwrap();
             rt.checkpoint().unwrap();
-            let db = rt.db();
-            let mut seal = db.hypertables().projection_seal("samples").unwrap();
-            seal.digest[0] ^= 1;
-            db.hypertables().remember_projection_seal("samples", seal);
-            db.persist_metadata().unwrap();
+            edit_seal(&rt, "samples", |s| s.digest[0] ^= 1);
         }
-
-        let (rt, boot) = capture(|| RedDBRuntime::with_options(opts).unwrap());
+        let (rt, boot) = capture(|| open_opts(&opts));
         assert_eq!(boot.projection_rows_checked, 2048);
-        let before = telemetry_snapshot();
-        let result = rt
-            .execute_query(
-                "SELECT * FROM samples WHERE ts >= 1004 AND park = 1 AND ts < 1024 ORDER BY ts DESC LIMIT 64",
-            )
-            .unwrap()
-            .result;
-        let after = telemetry_snapshot();
-        let ids = result
-            .records
-            .iter()
-            .map(|row| field_as_u64(row.get("value").unwrap()).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            ids,
-            (1004u64..1024)
-                .rev()
-                .map(|ts| ts * 2 + 1)
-                .collect::<Vec<_>>()
-        );
+        let before = ht_cache::telemetry_snapshot();
+        let rows = rt.rows("SELECT * FROM samples WHERE ts >= 1004 AND park = 1 AND ts < 1024 ORDER BY ts DESC LIMIT 64");
+        let after = ht_cache::telemetry_snapshot();
+        let exp: Vec<_> = (1004u64..1024).rev().map(|ts| ts * 2 + 1).collect();
+        assert_eq!(u64_col(&rows, "value"), exp);
         assert_eq!(after.projection_rebuilds, before.projection_rebuilds);
         assert!(after.projection_hits > before.projection_hits);
         assert!(after.topk_blocks_skipped > before.topk_blocks_skipped);
     }
-
     #[test]
     fn a_checkpoint_reads_the_rows_once_for_all_finished_blocks() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let opts = RedDBOptions::persistent(dir.path().join("blocks.rdb"));
-        let rt = RedDBRuntime::with_options(opts).expect("open");
-        for sql in [
-            "SET CONFIG runtime.result_cache.enabled = false",
-            "CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10s'",
-        ] {
-            rt.execute_query(sql).expect(sql);
-        }
+        let (_d, opts) = temp_opts("blocks.rdb");
+        let rt = open_no_cache(&opts);
+        create_ht(&rt, "cpu", "10s");
         let reads = || TIME_BLOCK_READS.with(std::cell::Cell::get);
         for (from, to, finished) in [(0u64, 120u64, 11usize), (120, 150, 14)] {
-            let rows = (from..to).map(|i| format!("({}, {i})", i * 1_000_000_000));
-            let rows = rows.collect::<Vec<_>>().join(",");
-            rt.exec(&format!("INSERT INTO cpu (ts, value) VALUES {rows}"));
+            let rows = (from..to)
+                .map(|i| format!("({},{i})", i * SEC_NS))
+                .collect::<Vec<_>>()
+                .join(",");
+            ht_ins(&rt, "cpu", &rows);
             let before = reads();
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().unwrap();
             assert_eq!(reads() - before, 1);
             assert_eq!(rt.columnar_chunk_count("cpu"), finished);
-            let projection = rt.db().hypertables().sql_projection("cpu");
-            assert_eq!(projection.expect("projection").blocks.len(), finished);
-            rt.checkpoint().expect("checkpoint without a change");
+            assert_eq!(proj(&rt, "cpu").unwrap().blocks.len(), finished);
+            rt.checkpoint().unwrap();
             assert_eq!(reads() - before, 1);
         }
     }
-
     #[test]
     fn time_blocks_are_complete_with_a_full_buffer_and_a_wrong_counter() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
-        rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '10s'");
+        let rt = Rt::mem();
+        create_ht(&rt, "cpu", "10s");
         for i in 0..8u64 {
-            for block in 0..6u64 {
-                let ts = (block * 10 + 7 - i) * 1_000_000_000;
-                rt.exec(&format!("INSERT INTO cpu (ts, value) VALUES ({ts}, {i})"));
+            for b in 0..6u64 {
+                ht_ins(&rt, "cpu", &format!("({},{i})", (b * 10 + 7 - i) * SEC_NS));
             }
         }
-        let db = rt.db();
-        let manager = db.store().get_collection("cpu").expect("rows");
-        let expected: Vec<Vec<(u64, f64)>> = (0..6u64)
-            .map(|block| {
+        let (db, mgr) = (rt.db(), col(&rt, "cpu"));
+        let expected: Vec<Vec<_>> = (0..6u64)
+            .map(|b| {
                 (0..8u64)
-                    .map(|k| ((block * 10 + k) * 1_000_000_000, (7 - k) as f64))
+                    .map(|k| ((b * 10 + k) * SEC_NS, (7 - k) as f64))
                     .collect()
             })
             .collect();
-        for (buffer_points, wrong_counter, expected_reads) in [
+        for (buf, wrong, exp_reads) in [
             (48, false, 1..=1),
             (48, true, 2..=2),
             (20, false, 1..=6),
@@ -4492,120 +3502,71 @@ mod hydration_tests {
         ] {
             let mut metas = db.hypertables().show_chunks("cpu");
             assert_eq!(metas.len(), 6);
-            if wrong_counter {
-                metas[2].row_count = 3;
-                metas[4].row_count = 100;
+            if wrong {
+                (metas[2].row_count, metas[4].row_count) = (3, 100);
             }
-            let (blocks, reads) = build_time_blocks(
-                &manager,
-                "ts",
-                &metas,
-                buffer_points,
-                |_| {},
-                |_, points| Ok(points),
-            )
-            .expect("build");
+            let (blocks, reads) =
+                build_time_blocks(&mgr, "ts", &metas, buf, |_| {}, |_, p| Ok(p)).unwrap();
             assert_eq!(blocks, expected);
-            assert!(
-                expected_reads.contains(&reads),
-                "{buffer_points} {wrong_counter}: {reads}"
-            );
+            assert!(exp_reads.contains(&reads));
         }
     }
-
     #[test]
     fn low_memory_reopen_learns_only_time_bounds_without_sealing_unverified_data() {
-        use hypertable_block_cache::lookup_cached_fence;
-        use reddb_engine::storage::scan_metrics::capture;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let opts = RedDBOptions::persistent(dir.path().join("bounded-window.rdb"))
-            .with_bounded_disk_residency(true)
-            .with_auto_checkpoint(0);
+        let (_d, opts) = bounded_opts("bounded-window.rdb");
         let name = "bounded_history";
         let _original = {
-            let rt = RedDBRuntime::with_options(opts.clone()).expect("create database");
-            rt.execute_query(
-                "CREATE HYPERTABLE bounded_history TIME_COLUMN ts CHUNK_INTERVAL '1h'",
-            )
-            .expect("create hypertable");
-            for start in (0..4096).step_by(256) {
-                let values = (start..start + 256)
-                    .map(|id| {
-                        let ts = if id == 1 { 2046 } else { id / 2 };
-                        format!("({ts}, {}, {id})", id % 2)
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                rt.execute_query(&format!(
-                    "INSERT INTO bounded_history (ts, park, value) VALUES {values}"
-                ))
-                .expect("insert history");
-            }
-            rt.seal_hypertable_chunks(name).expect("seal");
-            rt.checkpoint().expect("checkpoint");
-            rt.db()
-                .store()
-                .get_collection(name)
-                .expect("table")
-                .backing_source()
-                .as_ref()
-                .map(Arc::downgrade)
+            let rt = open_opts(&opts);
+            create_ht(&rt, name, "1h");
+            insert_range(&rt, "bounded_history (ts,park,value)", 4096, 256, |id| {
+                let ts = if id == 1 { 2046 } else { id / 2 };
+                format!("({ts},{},{id})", id % 2)
+            });
+            rt.seal_hypertable_chunks(name).unwrap();
+            rt.checkpoint().unwrap();
+            col(&rt, name).backing_source().as_ref().map(Arc::downgrade)
         };
-        let rt = RedDBRuntime::with_options(opts.with_memory_budget(768 << 20)).expect("reopen");
+        let rt = open_opts(&opts.with_memory_budget(768 << 20));
         let db = rt.db();
-        let registry = db.hypertables();
-        let manager = db.store().get_collection(name).expect("table");
-        let spec = registry.get(name).expect("spec");
-        let contract = db.collection_contract_arc(name).expect("contract");
-        let chunks = registry.show_chunks(name);
-        let mut stale = registry.projection_seal(name).expect("saved seal");
+        let (reg, mgr) = (db.hypertables(), col(&rt, name));
+        let (spec, contract, chunks) = (
+            reg.get(name).unwrap(),
+            db.collection_contract_arc(name).unwrap(),
+            reg.show_chunks(name),
+        );
+        let mut stale = reg.projection_seal(name).unwrap();
         stale.digest[0] ^= 1;
-        registry.remember_projection_seal(name, stale);
-        let cached = || {
-            manager
-                .try_with_pinned_backing(|view| Ok(lookup_cached_fence(name, "ts", view)))
-                .expect("inspect backing")
-                .expect("paged table")
-        };
-        assert!(cached().is_none());
+        reg.remember_projection_seal(name, stale);
+        assert!(cached_fence(&rt, name, "ts").is_none());
         rt.refresh_memory_accounting();
         let free =
             rt.memory_budget().resolved_bytes - rt.memory_accounting().admission_committed_bytes();
         let pressure = rt
             .try_reserve_query_buffer((free - 128 * 1024) as usize)
-            .expect("leave room for bounds");
-        assert!(rt.try_reserve_query_buffer(manager.count() * 128).is_none());
-        let verify =
-            |phase| verified_projection(&rt, registry, &spec, &chunks, &manager, &contract, phase);
+            .unwrap();
+        assert!(rt.try_reserve_query_buffer(mgr.count() * 128).is_none());
+        let verify = |p| verified_projection(&rt, reg, &spec, &chunks, &mgr, &contract, p);
         assert!(verify(ProjectionRefresh::Checkpoint).is_none());
-        assert!(cached().is_none());
+        assert!(cached_fence(&rt, name, "ts").is_none());
         let (projection, scan) = capture(|| verify(ProjectionRefresh::Reopen));
-        assert!(projection.is_none());
-        assert_eq!(scan.projection_rows_checked, 0);
-        assert_eq!(registry.projection_seal(name), Some(stale));
-        let fence = cached().expect("bounds learned before the first query");
-        assert_eq!(fence.total_rows, 4096);
-        assert_eq!(fence.blocks.len(), 16);
-        assert_eq!(fence.blocks[0].max_ts, 2046);
+        assert!(projection.is_none() && scan.projection_rows_checked == 0);
+        assert_eq!(reg.projection_seal(name), Some(stale));
+        let fence = cached_fence(&rt, name, "ts").unwrap();
+        assert_eq!(
+            (fence.total_rows, fence.blocks.len(), fence.blocks[0].max_ts),
+            (4096, 16, 2046)
+        );
         drop(pressure);
-        let rows = rt.execute_query(
-            "SELECT * FROM bounded_history WHERE ts >= 2045 AND park = 1 AND ts < 2047 ORDER BY ts DESC LIMIT 64",
-        ).expect("first filtered window").result.records;
-        let ids = rows
-            .iter()
-            .map(|row| field_as_u64(row.get("value").expect("value")).expect("integer"))
-            .collect::<Vec<_>>();
-        assert_eq!(ids.len(), 3);
-        assert_eq!(ids[2], 4091);
-        assert!(ids[..2].contains(&1) && ids[..2].contains(&4093));
-        assert!(Arc::ptr_eq(&fence, &cached().expect("still cached")));
+        let q = "SELECT * FROM bounded_history WHERE ts >= 2045 AND park = 1 AND ts < 2047 ORDER BY ts DESC LIMIT 64";
+        let ids = u64_col(&rt.rows(q), "value");
+        assert!(
+            ids.len() == 3 && ids[2] == 4091 && ids[..2].contains(&1) && ids[..2].contains(&4093)
+        );
+        assert!(Arc::ptr_eq(&fence, &cached_fence(&rt, name, "ts").unwrap()));
     }
-
     #[test]
     fn reopened_append_learns_base_bounds_and_keeps_replayed_rows_visible() {
         use hypertable_block_cache::lookup_cached_fence;
-
         let options = |directory: &std::path::Path| {
             RedDBOptions::persistent(directory.join("history.rdb"))
                 .with_bounded_disk_residency(true)
@@ -4694,218 +3655,152 @@ mod hydration_tests {
             assert!(Arc::ptr_eq(&fence, &cached()));
         }
     }
-
     #[test]
     fn revalidation_rejects_a_backing_with_an_unreported_tail() {
-        use crate::storage::unified::SegmentManager;
-        use hypertable_block_cache::{get_or_build_fence_for_topk, lookup_cached_fence};
-        use reddb_engine::storage::scan_metrics::capture;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut opts = RedDBOptions::persistent(dir.path().join("short.rdb"));
-        opts.bounded_disk_residency = true;
+        let (_d, opts) = bounded_disk_opts("short.rdb", None);
         let name = "short_history";
         {
-            let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
-            rt.execute_query("CREATE HYPERTABLE short_history TIME_COLUMN ts CHUNK_INTERVAL '10s'")
-                .unwrap();
-            rt.execute_query(&format!(
-                "INSERT INTO short_history (ts, value, payload) VALUES (1,1,''),(2,2,''),(3,3,''),(4,4,''),(10000000005,42,'{}')",
-                overflow_payload()
-            ))
-            .unwrap();
+            let rt = open_opts(&opts);
+            create_ht(&rt, name, "10s");
+            let ov = overflow_payload();
+            sql!(rt, "INSERT INTO {name} (ts,value,payload) VALUES (1,1,''),(2,2,''),(3,3,''),(4,4,''),(10000000005,42,'{ov}')");
             rt.checkpoint().unwrap();
             assert_eq!(rt.columnar_chunk_count(name), 1);
         }
-        let rt = RedDBRuntime::with_options(opts).unwrap();
+        let rt = open_opts(&opts);
         let db = rt.db();
-        let registry = db.hypertables();
-        let spec = registry.get(name).unwrap();
-        let chunks = registry.show_chunks(name);
-        let contract = db.collection_contract_arc(name).unwrap();
-        let manager = db.store().get_collection(name).unwrap();
-        let short = Arc::new(SegmentManager::new(name));
-        let expected = manager
-            .try_with_pinned_backing(|view| {
-                assert_eq!(view.total_entities(), 5);
+        let (reg, mgr) = (db.hypertables(), col(&rt, name));
+        let (spec, chunks, contract) = (
+            reg.get(name).unwrap(),
+            reg.show_chunks(name),
+            db.collection_contract_arc(name).unwrap(),
+        );
+        let short = Arc::new(Mgr::new(name));
+        let expected = mgr
+            .try_with_pinned_backing(|v| {
+                assert_eq!(v.total_entities(), 5);
                 short.install_backing(
-                    Arc::clone(view.source()),
-                    view.root_page(),
-                    view.format_version(),
-                    view.read_bytes_max(),
+                    Arc::clone(v.source()),
+                    v.root_page(),
+                    v.format_version(),
+                    v.read_bytes_max(),
                     4,
                 );
-                let mut cursor = view.source().cursor()?;
-                let mut values = Vec::new();
-                while let Some(record) = cursor.next_record(usize::MAX)? {
-                    let entity = view.decode_base_record(&record, usize::MAX)?;
-                    let EntityData::Row(row) = &entity.data else {
+                let (mut cur, mut vals) = (v.source().cursor()?, Vec::new());
+                while let Some(rec) = cur.next_record(usize::MAX)? {
+                    let EntityData::Row(row) = &v.decode_base_record(&rec, usize::MAX)?.data else {
                         panic!()
                     };
                     if field_as_u64(row.get_field("ts").unwrap()) == Some(10_000_000_005) {
-                        values.push(row.get_field("value").unwrap().clone());
+                        vals.push(row.get_field("value").unwrap().clone());
                     }
                 }
-                Ok(values)
+                Ok(vals)
             })
             .unwrap()
             .unwrap();
         assert_eq!(expected, [Value::Integer(42)]);
-        let (projection, scan) = capture(|| {
-            verified_projection(
-                &rt,
-                registry,
-                &spec,
-                &chunks,
-                &short,
-                &contract,
-                ProjectionRefresh::Reopen,
-            )
-        });
+        let pr = ProjectionRefresh::Reopen;
+        let (projection, scan) =
+            capture(|| verified_projection(&rt, reg, &spec, &chunks, &short, &contract, pr));
         assert_eq!(scan.projection_rows_checked, 4);
         short
-            .try_with_pinned_backing(|view| {
-                assert!(lookup_cached_fence(name, "ts", view).is_none());
-                assert!(get_or_build_fence_for_topk(name, "ts", view, || false)?.is_none());
+            .try_with_pinned_backing(|v| {
+                assert!(ht_cache::lookup_cached_fence(name, "ts", v).is_none());
+                assert!(ht_cache::get_or_build_fence_for_topk(name, "ts", v, || false)?.is_none());
                 Ok(())
             })
             .unwrap()
             .unwrap();
         assert!(projection.is_none());
-        let result = rt
-            .execute_query(
-                "SELECT value FROM short_history WHERE ts = 10000000005 ORDER BY ts DESC LIMIT 10",
-            )
-            .unwrap()
-            .result;
-        assert_eq!(result.records.len(), expected.len());
-        assert_eq!(result.records[0].get("value"), expected.first());
+        let rows = rt.rows(
+            "SELECT value FROM short_history WHERE ts = 10000000005 ORDER BY ts DESC LIMIT 10",
+        );
+        assert_eq!(rows.len(), expected.len());
+        assert_eq!(rows[0].get("value"), expected.first());
     }
-
     #[test]
     fn rechecking_a_seal_also_learns_the_physical_time_blocks() {
-        use hypertable_block_cache::lookup_cached_fence;
-        use reddb_engine::storage::scan_metrics::capture;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut opts = RedDBOptions::persistent(dir.path().join("cold.rdb"));
-        opts.bounded_disk_residency = true;
+        let (_d, opts) = bounded_disk_opts("cold.rdb", None);
         {
-            let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
-            rt.execute_query("CREATE HYPERTABLE cold TIME_COLUMN ts CHUNK_INTERVAL '1h'")
-                .unwrap();
-            rt.execute_query("INSERT INTO cold (ts, value) VALUES (5,1),(2,2),(7,3),(1,4)")
-                .unwrap();
+            let rt = open_opts(&opts);
+            create_ht(&rt, "cold", "1h");
+            ht_ins(&rt, "cold", "(5,1),(2,2),(7,3),(1,4)");
             rt.seal_hypertable_chunks("cold").unwrap();
             rt.checkpoint().unwrap();
-            let db = rt.db();
-            let mut seal = db.hypertables().projection_seal("cold").unwrap();
-            seal.digest[0] ^= 1;
-            db.hypertables().remember_projection_seal("cold", seal);
-            db.persist_metadata().unwrap();
+            edit_seal(&rt, "cold", |s| s.digest[0] ^= 1);
         }
-        let (rt, boot) = capture(|| RedDBRuntime::with_options(opts).unwrap());
+        let (rt, boot) = capture(|| open_opts(&opts));
         assert_eq!(boot.projection_rows_checked, 4);
-        let manager = rt.db().store().get_collection("cold").unwrap();
-        let fence = manager
-            .try_with_pinned_backing(|view| {
-                Ok(lookup_cached_fence("cold", "ts", view).expect("already learned on reopen"))
-            })
-            .unwrap()
-            .unwrap();
-        assert_eq!(fence.total_rows, 4);
-        assert_eq!((fence.blocks[0].min_ts, fence.blocks[0].max_ts), (1, 7));
+        let fence = cached_fence(&rt, "cold", "ts").unwrap();
+        assert_eq!(
+            (
+                fence.total_rows,
+                fence.blocks[0].min_ts,
+                fence.blocks[0].max_ts
+            ),
+            (4, 1, 7)
+        );
     }
-
     fn overflow_payload() -> String {
         let mut seed = 42_u64;
         (0..32768)
-            .map(|_| {
-                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                char::from(b'A' + (seed >> 59) as u8)
-            })
+            .map(|_| char::from(b'A' + (lcg(&mut seed) >> 59) as u8))
             .collect()
     }
-
     #[test]
     fn cold_topk_matches_a_full_decode_and_never_caches_a_cancelled_scan() {
-        use hypertable_block_cache::{
-            get_or_build_fence_for_topk, lookup_cached_fence, HypertableFenceLearner,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let mut opts = RedDBOptions::persistent(dir.path().join("exact.rdb"));
-        opts.bounded_disk_residency = true;
-        let rt = RedDBRuntime::with_options(opts.clone()).unwrap();
-        rt.execute_query("CREATE HYPERTABLE exact_ns TIME_COLUMN ts_ns CHUNK_INTERVAL '1h'")
-            .unwrap();
+        let (_d, opts) = bounded_disk_opts("exact.rdb", None);
         let base = 1_799_944_463_820_000_000i64;
-        let overflow = overflow_payload();
-        for start in (0..1025).step_by(205) {
-            let rows = (start..start + 205)
-                .map(|i| {
-                    let ts = base + if i == 1024 { 1 } else { i };
-                    let payload = if i == 2 { overflow.as_str() } else { "" };
-                    format!("({ts}, {i}, '{payload}')")
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            rt.execute_query(&format!(
-                "INSERT INTO exact_ns (ts_ns, value, payload) VALUES {rows}"
-            ))
-            .unwrap();
+        {
+            let rt = open_opts(&opts);
+            rt.exec("CREATE HYPERTABLE exact_ns TIME_COLUMN ts_ns CHUNK_INTERVAL '1h'");
+            let ov = overflow_payload();
+            insert_range(&rt, "exact_ns (ts_ns,value,payload)", 1025, 205, |i| {
+                let (ts, p) = (
+                    base + if i == 1024 { 1 } else { i as i64 },
+                    if i == 2 { ov.as_str() } else { "" },
+                );
+                format!("({ts},{i},'{p}')")
+            });
+            rt.checkpoint().unwrap();
         }
-        rt.checkpoint().unwrap();
-        drop(rt);
-        let rt = RedDBRuntime::with_options(opts).unwrap();
-        let manager = rt.db().store().get_collection("exact_ns").unwrap();
-        manager
-            .try_with_pinned_backing(|view| {
+        let rt = open_opts(&opts);
+        col(&rt, "exact_ns")
+            .try_with_pinned_backing(|v| {
                 let mut calls = 0;
-                let cancelled = get_or_build_fence_for_topk("exact_ns", "ts_ns", view, || {
+                let c = ht_cache::get_or_build_fence_for_topk("exact_ns", "ts_ns", v, || {
                     calls += 1;
                     calls == 2
                 })?;
-                assert!(cancelled.is_none());
-                assert_eq!(calls, 2);
-                assert!(lookup_cached_fence("exact_ns", "ts_ns", view).is_none());
+                assert!(c.is_none() && calls == 2);
+                assert!(ht_cache::lookup_cached_fence("exact_ns", "ts_ns", v).is_none());
                 let actual =
-                    get_or_build_fence_for_topk("exact_ns", "ts_ns", view, || false)?.unwrap();
-                let mut expected = HypertableFenceLearner::new("ts_ns");
-                let mut cursor = view.source().cursor()?;
-                while let Some(record) = cursor.next_record(usize::MAX)? {
-                    expected.observe(&view.decode_base_record(&record, usize::MAX)?);
+                    ht_cache::get_or_build_fence_for_topk("exact_ns", "ts_ns", v, || false)?
+                        .unwrap();
+                let mut exp = ht_cache::HypertableFenceLearner::new("ts_ns");
+                let mut cur = v.source().cursor()?;
+                while let Some(rec) = cur.next_record(usize::MAX)? {
+                    exp.observe(&v.decode_base_record(&rec, usize::MAX)?);
                 }
-                let expected = expected.finish(1025).unwrap();
-                assert_eq!(actual.blocks, expected.blocks);
+                let exp = exp.finish(1025).unwrap();
+                assert_eq!(actual.blocks, exp.blocks);
                 assert_eq!(
                     actual.covers_count(1025, None),
-                    expected.covers_count(1025, None)
+                    exp.covers_count(1025, None)
                 );
                 Ok(())
             })
             .unwrap()
-            .expect("disk backing");
-        let sql = format!("SELECT value FROM exact_ns WHERE ts_ns >= {} AND ts_ns < {} ORDER BY ts_ns DESC LIMIT 10", base+1, base+2);
-        let result = rt.execute_query(&sql).unwrap().result;
-        let mut ids = result
-            .records
-            .iter()
-            .map(|row| field_as_u64(row.get("value").unwrap()).unwrap())
-            .collect::<Vec<_>>();
+            .unwrap();
+        let (t1, t2) = (base + 1, base + 2);
+        let mut ids = u64_col(&qrows!(rt, "SELECT value FROM exact_ns WHERE ts_ns >= {t1} AND ts_ns < {t2} ORDER BY ts_ns DESC LIMIT 10"), "value");
         ids.sort_unstable();
         assert_eq!(ids, [1, 1024]);
     }
-
     #[test]
     fn the_first_sum_finds_the_value_types_of_an_older_seal() {
-        use reddb_engine::storage::scan_metrics::capture;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let opts = RedDBOptions::persistent(dir.path().join("older.rdb"));
-        let open = || {
-            let rt = RedDBRuntime::with_options(opts.clone()).expect("open");
-            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-            rt
-        };
+        let (_d, opts) = temp_opts("older.rdb");
         let tables = [
             ("whole", "(1,10),(2,20),(3,30),(4,40)", Value::Integer(100)),
             (
@@ -4914,69 +3809,53 @@ mod hydration_tests {
                 Value::Float(10.0),
             ),
         ];
-        let check = |rt: &RedDBRuntime, expected: [Option<SealedValueTypes>; 2]| {
-            for ((table, _, sum), types) in tables.iter().zip(expected) {
-                let db = rt.db();
-                let projection = db.hypertables().sql_projection(table);
-                assert_eq!(projection.expect("projection").value_types, types);
+        let check = |rt: &Rt, exp: [Option<Svt>; 2]| {
+            for ((tbl, _, sum), types) in tables.iter().zip(exp) {
+                assert_eq!(proj(rt, tbl).unwrap().value_types, types);
                 let sum = match (types, sum) {
-                    (None, Value::Integer(sum)) => Value::Float(*sum as f64),
-                    (_, sum) => sum.clone(),
+                    (None, Value::Integer(n)) => Value::Float(*n as f64),
+                    (_, s) => s.clone(),
                 };
-                for filter in ["", " WHERE ts >= 1"] {
-                    let sql = format!("SELECT SUM(value) AS s FROM {table}{filter}");
-                    let result = rt.exec(&sql).result;
-                    assert_eq!(result.records[0].get("s"), Some(&sum), "{types:?}: {sql}");
+                for f in ["", " WHERE ts >= 1"] {
+                    assert_eq!(
+                        qrows!(rt, "SELECT SUM(value) AS s FROM {tbl}{f}")[0].get("s"),
+                        Some(&sum)
+                    );
                 }
             }
         };
-        let wait = |rt: &RedDBRuntime, table: &str| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            let find = || {
-                let db = rt.db();
-                let projection = db.hypertables().sql_projection(table);
-                projection.expect("projection").value_types
-            };
-            while find().is_none() {
-                assert!(std::time::Instant::now() < deadline, "{table}: not found");
-                std::thread::sleep(std::time::Duration::from_millis(20));
+        let wait = |rt: &Rt, tbl: &str| {
+            let dl = Instant::now() + Duration::from_secs(20);
+            while proj(rt, tbl).unwrap().value_types.is_none() {
+                assert!(Instant::now() < dl);
+                std::thread::sleep(Duration::from_millis(20));
             }
         };
-        let known = [
-            Some(SealedValueTypes::Integers),
-            Some(SealedValueTypes::Floats),
-        ];
+        let known = [Some(Svt::Integers), Some(Svt::Floats)];
         {
-            let rt = open();
-            for (table, rows, _) in &tables {
-                for sql in [
-                    format!("CREATE HYPERTABLE {table} TIME_COLUMN ts CHUNK_INTERVAL '1h'"),
-                    format!("INSERT INTO {table} (ts, value) VALUES {rows}"),
-                ] {
-                    rt.exec(&sql);
-                }
-                assert_eq!(rt.seal_hypertable_chunks(table).expect("seal"), 1);
+            let rt = open_no_cache(&opts);
+            for (tbl, rows, _) in &tables {
+                create_ht(&rt, tbl, "1h");
+                ht_ins(&rt, tbl, rows);
+                assert_eq!(rt.seal_hypertable_chunks(tbl).unwrap(), 1);
             }
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().unwrap();
             check(&rt, known);
-            let db = rt.db();
-            for (table, ..) in &tables {
-                let mut seal = db.hypertables().projection_seal(table).expect("seal");
-                seal.value_types = None;
-                db.hypertables().remember_projection_seal(table, seal);
+            for (tbl, ..) in &tables {
+                edit_seal(&rt, tbl, |s| s.value_types = None);
             }
-            db.persist_metadata().expect("metadata");
         }
         {
-            let (rt, boot) = capture(&open);
+            let (rt, boot) = capture(|| open_no_cache(&opts));
+            assert_eq!(boot.projection_rows_checked, 0);
             assert_eq!(
-                boot.projection_rows_checked, 0,
-                "the start compares no rows"
+                capture(|| rt.checkpoint().unwrap())
+                    .1
+                    .projection_rows_checked,
+                0
             );
-            let (_, checkpoint) = capture(|| rt.checkpoint().expect("checkpoint"));
-            assert_eq!(checkpoint.projection_rows_checked, 0);
-            for (table, ..) in &tables {
-                rt.exec(&format!("SELECT COUNT(*) AS n FROM {table}"));
+            for (tbl, ..) in &tables {
+                sql!(rt, "SELECT COUNT(*) AS n FROM {tbl}");
             }
             assert!(rt.db().hypertables().take_wanted_value_types().is_empty());
             check(&rt, [None, None]);
@@ -4984,27 +3863,23 @@ mod hydration_tests {
             wait(&rt, "floats");
             check(&rt, known);
         }
-        let (rt, boot) = capture(&open);
+        let (rt, boot) = capture(|| open_no_cache(&opts));
         assert_eq!(boot.projection_rows_checked, 0);
         check(&rt, known);
     }
-
     #[test]
     fn value_types_read_before_a_change_are_not_used_after_it() {
         const TABLE: &str = "CREATE HYPERTABLE m TIME_COLUMN ts CHUNK_INTERVAL '1h'";
         const ROW: &str = "INSERT INTO m (ts, value) VALUES (3, 0.0)";
-        let run = |rt: &RedDBRuntime, sql: &str| rt.exec(sql);
-        let changes: [(&str, &[&str], bool, bool); 4] = [
-            ("a new row in an old block", &[ROW], false, false),
-            ("a new row and a checkpoint", &[ROW], true, false),
+        let changes: [(&[&str], bool, bool); 4] = [
+            (&[ROW], false, false),
+            (&[ROW], true, false),
             (
-                "a removed block",
                 &["SELECT HYPERTABLE_DROP_CHUNKS_BEFORE('m', 3600000000000) AS n"],
                 false,
                 true,
             ),
             (
-                "another table with the same name",
                 &[
                     "DROP TABLE m",
                     TABLE,
@@ -5014,1077 +3889,662 @@ mod hydration_tests {
                 false,
             ),
         ];
-        for (name, statements, checkpoint, same_base) in changes {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let opts = RedDBOptions::persistent(dir.path().join("changed.rdb"))
-                .with_columnar_projection_size_floor_rows(1);
-            let open = || {
-                let rt = RedDBRuntime::with_options(opts.clone()).expect("open");
-                run(&rt, "SET CONFIG runtime.result_cache.enabled = false");
-                rt
-            };
+        for (stmts, ckpt, same_base) in changes {
+            let (_d, opts) = temp_opts("changed.rdb");
+            let opts = opts.with_columnar_projection_size_floor_rows(1);
             {
-                let rt = open();
-                run(&rt, TABLE);
-                run(
-                    &rt,
-                    "INSERT INTO m (ts, value) VALUES (1,10),(2,20),(3600000000001,30)",
-                );
-                assert_eq!(rt.seal_hypertable_chunks("m").expect("seal"), 2, "{name}");
-                rt.checkpoint().expect("checkpoint");
-                let db = rt.db();
-                let mut seal = db.hypertables().projection_seal("m").expect("seal");
-                seal.value_types = None;
-                db.hypertables().remember_projection_seal("m", seal);
-                db.persist_metadata().expect("metadata");
+                let rt = open_no_cache(&opts);
+                rt.exec(TABLE);
+                ht_ins(&rt, "m", "(1,10),(2,20),(3600000000001,30)");
+                assert_eq!(rt.seal_hypertable_chunks("m").unwrap(), 2);
+                rt.checkpoint().unwrap();
+                edit_seal(&rt, "m", |s| s.value_types = None);
             }
-            let check = |rt: &RedDBRuntime, when: &str| {
-                let ask = |filter| {
-                    let answer = run(rt, &format!("SELECT SUM(value) AS s FROM m{filter}"));
-                    answer.result.records[0].get("s").cloned().expect("sum")
+            let check = |rt: &Rt| {
+                let ask = |f: &str| {
+                    qrows!(rt, "SELECT SUM(value) AS s FROM m{f}")[0]
+                        .get("s")
+                        .cloned()
+                        .unwrap()
                 };
-                let rows = ask(" WHERE value >= 0");
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                let (rows, dl) = (
+                    ask(" WHERE value >= 0"),
+                    Instant::now() + Duration::from_secs(20),
+                );
                 loop {
                     let blocks = ask("");
                     if blocks == rows {
                         break;
                     }
-                    assert_eq!(field_as_f64(&blocks), field_as_f64(&rows), "{name}, {when}");
-                    assert!(
-                        matches!(blocks, Value::Float(_)) && std::time::Instant::now() < deadline,
-                        "{name}, {when}: {blocks:?} instead of {rows:?}"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    assert_eq!(field_as_f64(&blocks), field_as_f64(&rows));
+                    assert!(matches!(blocks, Value::Float(_)) && Instant::now() < dl);
+                    std::thread::sleep(Duration::from_millis(20));
                 }
             };
             {
-                let rt = open();
-                let db = rt.db();
-                let old = db.hypertables().sql_projection("m").expect("projection");
-                assert_eq!(old.value_types, None, "{name}");
-                let running = std::sync::atomic::AtomicBool::new(false);
+                let rt = open_no_cache(&opts);
+                let (db, old, running) = (rt.db(), proj(&rt, "m").unwrap(), AtomicBool::new(false));
+                assert_eq!(old.value_types, None);
                 let read = || rt.sealed_value_types("m", &old, &running);
-                let types = read().expect("types");
-                assert_eq!(types, SealedValueTypes::Integers, "{name}");
-                for sql in statements {
-                    run(&rt, sql);
+                let types = read().unwrap();
+                assert_eq!(types, Svt::Integers);
+                stmts.iter().for_each(|s| {
+                    rt.exec(s);
+                });
+                if ckpt {
+                    rt.seal_hypertable_chunks("m").unwrap();
+                    rt.checkpoint().unwrap();
                 }
-                if checkpoint {
-                    rt.seal_hypertable_chunks("m").expect("seal");
-                    rt.checkpoint().expect("checkpoint");
-                }
-                assert_eq!(read().is_some(), same_base, "{name}");
+                assert_eq!(read().is_some(), same_base);
                 db.hypertables().remember_value_types("m", &old, types);
-                db.persist_metadata().expect("metadata");
-                check(&rt, "after the change");
-                rt.checkpoint().expect("checkpoint");
-                check(&rt, "after a checkpoint");
+                db.persist_metadata().unwrap();
+                check(&rt);
+                rt.checkpoint().unwrap();
+                check(&rt);
             }
-            check(&open(), "after a restart");
+            check(&open_no_cache(&opts));
         }
     }
-
-    fn b78_parse_json_scalar(rt: &RedDBRuntime, sql: &str) -> crate::serde_json::Value {
-        let res = rt.execute_query(sql).expect(sql);
-        let val = res.result.records[0].get("j").expect("scalar column `j`");
-        match val {
-            Value::Text(s) => crate::serde_json::from_str(s.as_ref()).expect("valid JSON scalar"),
-            other => panic!("expected JSON text scalar for `{sql}`, got {other:?}"),
+    fn json_scalar(rt: &Rt, sql: &str) -> Jv {
+        match rt.rows(sql)[0].get("j").unwrap() {
+            Value::Text(s) => crate::serde_json::from_str(s.as_ref()).unwrap(),
+            other => panic!("{sql} {other:?}"),
         }
     }
-
+    fn served(v: &Jv) -> Option<&str> {
+        v["served"].as_str()
+    }
+    fn jstr<'a>(v: &'a Jv, k: &str) -> Option<&'a str> {
+        v[k].as_str()
+    }
+    fn ju64(v: &Jv, k: &str) -> u64 {
+        v[k].as_u64().unwrap()
+    }
+    fn ar_set(rt: &Rt, k: &str, v: &str) {
+        sql!(
+            rt,
+            "SET CONFIG runtime.timeseries.adaptive_regions.{k} = {v}"
+        );
+    }
+    fn ar_win(rt: &Rt, args: &str) -> Jv {
+        json_scalar(rt, &format!("SELECT TS_ADAPTIVE_WINDOW({args}) AS j"))
+    }
+    fn ar_win_s(rt: &Rt, tbl: &str, s: i64, lo: u64, hi: u64) -> Jv {
+        ar_win(rt, &format!("'{tbl}','ts','series',{s},'val',{lo},{hi}"))
+    }
+    fn ar_stats(rt: &Rt) -> Jv {
+        json_scalar(rt, "SELECT TS_ADAPTIVE_STATS() AS j")
+    }
     #[test]
     fn b78_default_off_reference_mode_has_zero_slots_and_zero_shadow() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
-        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        let rt = mem_no_cache();
         rt.exec("CREATE TABLE ts_ref (series INT, ts BIGINT, val BIGINT, user_id BIGINT)");
-        const BASE: u64 = 1_797_721_200_000_000_000;
         for i in 0u64..120 {
-            let ts = BASE + i * 1_000_000_000;
-            rt.exec(&format!(
-                "INSERT INTO ts_ref (series, ts, val, user_id) VALUES (0, {ts}, {}, {})",
-                (i % 17) + 1,
-                i % 30
-            ));
-        }
-
-        for step in 0u64..5 {
-            let lo = BASE + step * 15_000_000_000;
-            let hi = lo + 60_000_000_000;
-            let out = b78_parse_json_scalar(
-                &rt,
-                &format!(
-                    "SELECT TS_ADAPTIVE_WINDOW('ts_ref', 'ts', 'series', 0, 'val', {lo}, {hi}) AS j"
-                ),
+            let (ts, v, u) = (B78_BASE + i * SEC_NS, (i % 17) + 1, i % 30);
+            sql!(
+                rt,
+                "INSERT INTO ts_ref (series,ts,val,user_id) VALUES (0,{ts},{v},{u})"
             );
-            assert_eq!(out["served"].as_str(), Some("raw"));
-            assert_eq!(out["shadow"], crate::serde_json::Value::Null);
-            assert_eq!(out["slots"].as_u64(), Some(0));
-            assert_eq!(out["bytes"].as_u64(), Some(0));
-            assert_eq!(out["value"]["n"].as_u64(), Some(60));
         }
-
-        let stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
-        assert_eq!(stats["mode"].as_str(), Some("off"));
-        assert_eq!(stats["arm"].as_str(), Some("reference"));
-        assert_eq!(stats["active_slots"].as_u64(), Some(0));
-        assert_eq!(stats["bytes_used"].as_u64(), Some(0));
-        assert_eq!(stats["shadow_checks"].as_u64(), Some(0));
-        assert_eq!(stats["hits"].as_u64(), Some(0));
-        let cd = rt
-            .exec(&format!(
-                "SELECT COUNT(DISTINCT user_id) AS d FROM ts_ref WHERE series = 0 AND ts >= {BASE} AND ts < {}",
-                BASE + 120_000_000_000
-            ));
-        assert_eq!(cd.result.records[0].get("d"), Some(&Value::Integer(30)));
+        for step in 0u64..5 {
+            let lo = B78_BASE + step * B78_STEP;
+            let o = ar_win_s(&rt, "ts_ref", 0, lo, lo + B78_MIN);
+            assert_eq!((served(&o), &o["shadow"]), (Some("raw"), &Jv::Null));
+            assert_eq!(
+                (ju64(&o, "slots"), ju64(&o, "bytes"), ju64(&o["value"], "n")),
+                (0, 0, 60)
+            );
+        }
+        let st = ar_stats(&rt);
+        assert_eq!(
+            (jstr(&st, "mode"), jstr(&st, "arm")),
+            (Some("off"), Some("reference"))
+        );
+        for k in ["active_slots", "bytes_used", "shadow_checks", "hits"] {
+            assert_eq!(ju64(&st, k), 0);
+        }
+        let hi = B78_BASE + 2 * B78_MIN;
+        let cd = qrows!(rt, "SELECT COUNT(DISTINCT user_id) AS d FROM ts_ref WHERE series = 0 AND ts >= {B78_BASE} AND ts < {hi}");
+        assert_eq!(cd[0].get("d"), Some(&Value::Integer(30)));
     }
-
     #[test]
     fn b78_admission_3_of_8_recency_2_and_explore_and_pairs_controls() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
-        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'");
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2");
+        let rt = mem_no_cache();
+        ar_set(&rt, "mode", "'opt_in'");
+        ar_set(&rt, "slots", "2");
         rt.exec("CREATE TABLE ts_adm (series INT, ts BIGINT, val BIGINT)");
-
-        const BASE: u64 = 1_797_721_200_000_000_000;
-        const MIN: u64 = 60_000_000_000;
         for s in 0..8i64 {
             for m in 0..5u64 {
-                let ts = BASE + m * MIN + 5_000_000_000;
-                rt.exec(&format!(
-                    "INSERT INTO ts_adm (series, ts, val) VALUES ({s}, {ts}, {})",
-                    s * 10 + m as i64 + 1
-                ));
+                let (ts, v) = (B78_BASE + m * B78_MIN + 5 * SEC_NS, s * 10 + m as i64 + 1);
+                sql!(
+                    rt,
+                    "INSERT INTO ts_adm (series,ts,val) VALUES ({s},{ts},{v})"
+                );
             }
         }
         for step in 0u64..8 {
-            let pair = ((step / 2) * 2) as i64;
-            let lo = BASE + step * 15_000_000_000;
-            let hi = lo + 3 * MIN;
+            let (pair, lo) = (((step / 2) * 2) as i64, B78_BASE + step * B78_STEP);
             for s in [pair, pair + 1] {
-                let out = b78_parse_json_scalar(
-                    &rt,
-                    &format!(
-                        "SELECT TS_ADAPTIVE_WINDOW('ts_adm', 'ts', 'series', {s}, 'val', {lo}, {hi}) AS j"
-                    ),
-                );
                 assert_eq!(
-                    out["served"].as_str(),
-                    Some("raw"),
-                    "pairs control must not admit"
+                    served(&ar_win_s(&rt, "ts_adm", s, lo, lo + 3 * B78_MIN)),
+                    Some("raw")
                 );
             }
         }
-        let pair_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
-        assert_eq!(pair_stats["admissions"].as_u64(), Some(0));
-        assert_eq!(pair_stats["hits"].as_u64(), Some(0));
+        let ps = ar_stats(&rt);
+        assert_eq!((ju64(&ps, "admissions"), ju64(&ps, "hits")), (0, 0));
         rt.exec("SELECT TS_ADAPTIVE_RESET()");
         for step in 0u64..8 {
-            let lo = BASE + step * 15_000_000_000;
-            let hi = lo + 3 * MIN;
-            let explore = 2 + (step / 2) as i64;
-            for s in [0i64, 1, explore] {
-                let out = b78_parse_json_scalar(
-                    &rt,
-                    &format!(
-                        "SELECT TS_ADAPTIVE_WINDOW('ts_adm', 'ts', 'series', {s}, 'val', {lo}, {hi}) AS j"
-                    ),
-                );
-                if s <= 1 && step >= 2 {
-                    assert_eq!(
-                        out["served"].as_str(),
-                        Some("candidate"),
-                        "series {s} step {step}"
-                    );
+            let lo = B78_BASE + step * B78_STEP;
+            for s in [0i64, 1, 2 + (step / 2) as i64] {
+                let exp = if s <= 1 && step >= 2 {
+                    "candidate"
                 } else {
-                    assert_eq!(
-                        out["served"].as_str(),
-                        Some("raw"),
-                        "series {s} step {step}"
-                    );
-                }
+                    "raw"
+                };
+                assert_eq!(
+                    served(&ar_win_s(&rt, "ts_adm", s, lo, lo + 3 * B78_MIN)),
+                    Some(exp)
+                );
             }
         }
-        let exp_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
-        assert_eq!(exp_stats["admissions"].as_u64(), Some(2));
-        assert_eq!(exp_stats["active_slots"].as_u64(), Some(2));
-        assert!(exp_stats["hits"].as_u64().unwrap() >= 12);
+        let st = ar_stats(&rt);
+        assert_eq!((ju64(&st, "admissions"), ju64(&st, "active_slots")), (2, 2));
+        assert!(ju64(&st, "hits") >= 12);
     }
-
     #[test]
     fn b78_steady_late_arrivals_and_mutable_corrections_exact_parity_all_three_sources() {
-        const BASE: u64 = 1_797_721_200_000_000_000;
-        const MIN: u64 = 60_000_000_000;
-        const STEP: u64 = 15_000_000_000;
-        const WIN: u64 = 5 * MIN;
-
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
-        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        const WIN: u64 = 5 * B78_MIN;
+        let rt = mem_no_cache();
         rt.exec("CREATE TIMESERIES ts_native");
-        rt.exec("CREATE HYPERTABLE ts_hyper TIME_COLUMN ts CHUNK_INTERVAL '1h'");
+        create_ht(&rt, "ts_hyper", "1h");
         rt.exec("CREATE TABLE ts_mutable (id INT PRIMARY KEY, series INT, ts BIGINT, val BIGINT)");
         let mut id = 1i64;
+        let mut ins_all = |ts: u64, s: i64, v: i64| {
+            sql!(
+                rt,
+                "INSERT INTO ts_native (timestamp,metric,value) VALUES ({ts},'s{s}',{v})"
+            );
+            sql!(
+                rt,
+                "INSERT INTO ts_hyper (series,ts,val) VALUES ({s},{ts},{v})"
+            );
+            sql!(
+                rt,
+                "INSERT INTO ts_mutable (id,series,ts,val) VALUES ({id},{s},{ts},{v})"
+            );
+            id += 1;
+        };
         for m in 0u64..6 {
             for q in 0u64..4 {
-                let ts = BASE + m * MIN + q * STEP + 1_000_000_000;
+                let ts = B78_BASE + m * B78_MIN + q * B78_STEP + SEC_NS;
                 for s in 0i64..2 {
-                    let v = (m as i64 * 100) + (q as i64 * 10) + s + 5;
-                    rt.exec(&format!(
-                        "INSERT INTO ts_native (timestamp, metric, value) VALUES ({ts}, 's{s}', {v})"
-                    ));
-                    rt.exec(&format!(
-                        "INSERT INTO ts_hyper (series, ts, val) VALUES ({s}, {ts}, {v})"
-                    ));
-                    rt.exec(&format!(
-                        "INSERT INTO ts_mutable (id, series, ts, val) VALUES ({id}, {s}, {ts}, {v})"
-                    ));
-                    id += 1;
+                    ins_all(ts, s, m as i64 * 100 + q as i64 * 10 + s + 5);
                 }
             }
         }
+        let agg = |tbl: &str, vc: &str, pred: &str| {
+            qrows!(rt, "SELECT COUNT(*) AS n,SUM({vc}) AS s,MIN({vc}) AS mn,MAX({vc}) AS mx,AVG({vc}) AS av FROM {tbl} WHERE {pred}")
+                .into_iter()
+                .next()
+                .unwrap()
+        };
         for mode in ["shadow", "opt_in"] {
             rt.exec("SELECT TS_ADAPTIVE_RESET()");
-            rt.exec(&format!(
-                "SET CONFIG runtime.timeseries.adaptive_regions.mode = '{mode}'"
-            ));
-            rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.slots = 6");
-
+            ar_set(&rt, "mode", &format!("'{mode}'"));
+            ar_set(&rt, "slots", "6");
             for step in 0u64..8 {
-                let lo = BASE + step * STEP;
-                let hi = lo + WIN;
+                let (lo, hi) = (B78_BASE + step * B78_STEP, B78_BASE + step * B78_STEP + WIN);
                 if step == 4 {
-                    let late_ts = BASE + 2 * MIN + 3_000_000_000;
-                    rt.exec(&format!(
-                        "INSERT INTO ts_native (timestamp, metric, value) VALUES ({late_ts}, 's0', 77)"
-                    ));
-                    rt.exec(&format!(
-                        "INSERT INTO ts_hyper (series, ts, val) VALUES (0, {late_ts}, 77)"
-                    ));
-                    rt.exec(&format!(
-                        "INSERT INTO ts_mutable (id, series, ts, val) VALUES ({id}, 0, {late_ts}, 77)"
-                    ));
-                    id += 1;
+                    ins_all(B78_BASE + 2 * B78_MIN + 3 * SEC_NS, 0, 77);
                 }
-                if step == 6 && mode == "shadow" {
-                    rt.exec("UPDATE ts_mutable SET val = val + 50 WHERE id = 17");
-                    rt.exec("DELETE FROM ts_mutable WHERE id = 19");
-                } else if step == 6 && mode == "opt_in" {
-                    rt.exec("UPDATE ts_mutable SET val = val + 25 WHERE id = 21");
-                    rt.exec("DELETE FROM ts_mutable WHERE id = 23");
+                if step == 6 {
+                    let (d, u, del) = if mode == "shadow" {
+                        (50, 17, 19)
+                    } else {
+                        (25, 21, 23)
+                    };
+                    sql!(rt, "UPDATE ts_mutable SET val = val + {d} WHERE id = {u}");
+                    sql!(rt, "DELETE FROM ts_mutable WHERE id = {del}");
                 }
-
-                let native_sql = format!(
-                    "SELECT COUNT(*) AS n, SUM(value) AS s, MIN(value) AS mn, MAX(value) AS mx, AVG(value) AS av \
-                     FROM ts_native WHERE metric = 's0' AND timestamp >= {lo} AND timestamp < {hi}"
+                let pn = format!("metric = 's0' AND timestamp >= {lo} AND timestamp < {hi}");
+                let ps = format!("series = 0 AND ts >= {lo} AND ts < {hi}");
+                let (rn, rh, rm) = (
+                    agg("ts_native", "value", &pn),
+                    agg("ts_hyper", "val", &ps),
+                    agg("ts_mutable", "val", &ps),
                 );
-                let hyper_sql = format!(
-                    "SELECT COUNT(*) AS n, SUM(val) AS s, MIN(val) AS mn, MAX(val) AS mx, AVG(val) AS av \
-                     FROM ts_hyper WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
-                );
-                let mutable_sql = format!(
-                    "SELECT COUNT(*) AS n, SUM(val) AS s, MIN(val) AS mn, MAX(val) AS mx, AVG(val) AS av \
-                     FROM ts_mutable WHERE series = 0 AND ts >= {lo} AND ts < {hi}"
-                );
-
-                let r_native = rt.exec(&native_sql).result.records[0].clone();
-                let r_hyper = rt.exec(&hyper_sql).result.records[0].clone();
-                let r_mutable = rt.exec(&mutable_sql).result.records[0].clone();
-
-                assert_eq!(r_native.get("n"), r_hyper.get("n"));
-                assert_eq!(r_native.get("av"), r_hyper.get("av"));
-                let as_f64 = |v: Option<&Value>| match v {
-                    Some(Value::Integer(n)) => Some(*n as f64),
-                    Some(Value::Float(f)) => Some(*f),
-                    _ => None,
-                };
-                assert_eq!(as_f64(r_native.get("s")), as_f64(r_hyper.get("s")));
-                assert_eq!(as_f64(r_native.get("mn")), as_f64(r_hyper.get("mn")));
-                assert_eq!(as_f64(r_native.get("mx")), as_f64(r_hyper.get("mx")));
-                assert!(r_mutable.get("n").is_some());
+                assert_eq!((rn.get("n"), rn.get("av")), (rh.get("n"), rh.get("av")));
+                for c in ["s", "mn", "mx"] {
+                    assert_eq!(
+                        rn.get(c).and_then(field_as_f64),
+                        rh.get(c).and_then(field_as_f64)
+                    );
+                }
+                assert!(rm.get("n").is_some());
             }
-
-            let stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
-            assert_eq!(
-                stats["shadow_divergences"].as_u64(),
-                Some(0),
-                "0 divergences in mode={mode}: {stats}"
-            );
+            let st = ar_stats(&rt);
+            assert_eq!(ju64(&st, "shadow_divergences"), 0);
             if mode == "shadow" {
-                assert!(
-                    stats["shadow_checks"].as_u64().unwrap() > 0,
-                    "shadow mode must evaluate candidates: {stats}"
-                );
-                assert_eq!(
-                    stats["hits"].as_u64(),
-                    Some(0),
-                    "shadow mode must never serve candidate"
-                );
+                assert!(ju64(&st, "shadow_checks") > 0 && ju64(&st, "hits") == 0);
             } else {
-                assert!(
-                    stats["hits"].as_u64().unwrap() > 0,
-                    "opt_in mode must serve admitted windows: {stats}"
-                );
-                assert!(
-                    stats["suffix_updates"].as_u64().unwrap() > 0,
-                    "late arrival must trigger suffix append: {stats}"
-                );
-                assert!(
-                    stats["destructive_rebuilds"].as_u64().unwrap() > 0,
-                    "UPDATE/DELETE must trigger targeted minute rebuild: {stats}"
-                );
+                for k in ["hits", "suffix_updates", "destructive_rebuilds"] {
+                    assert!(ju64(&st, k) > 0);
+                }
             }
         }
-        let final_lo = BASE + 7 * STEP;
-        let final_hi = final_lo + WIN;
-        let check_sql = format!(
-            "SELECT COUNT(*) AS n, SUM(val) AS s, MIN(val) AS mn, MAX(val) AS mx, AVG(val) AS av \
-             FROM ts_mutable WHERE series = 0 AND ts >= {final_lo} AND ts < {final_hi}"
-        );
-        let opt_in_row = rt.exec(&check_sql).result.records[0].clone();
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'off'");
-        let raw_row = rt.exec(&check_sql).result.records[0].clone();
-        for col in ["n", "s", "mn", "mx", "av"] {
-            assert_eq!(
-                opt_in_row.get(col),
-                raw_row.get(col),
-                "opt_in must match raw SQL exactly on `{col}` after late+UPDATE+DELETE"
-            );
+        let (flo, fhi) = (B78_BASE + 7 * B78_STEP, B78_BASE + 7 * B78_STEP + WIN);
+        let pred = format!("series = 0 AND ts >= {flo} AND ts < {fhi}");
+        let opt_in = agg("ts_mutable", "val", &pred);
+        ar_set(&rt, "mode", "'off'");
+        let raw = agg("ts_mutable", "val", &pred);
+        for c in ["n", "s", "mn", "mx", "av"] {
+            assert_eq!(opt_in.get(c), raw.get(c));
         }
     }
-
     #[test]
     fn b78_strict_fallback_controls_ttl_active_txn_non_integer_and_budget_eviction() {
-        const BASE: u64 = 1_797_721_200_000_000_000;
-        const MIN: u64 = 60_000_000_000;
-
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
-        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'");
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2");
+        let rt = mem_no_cache();
+        ar_set(&rt, "mode", "'opt_in'");
+        ar_set(&rt, "slots", "2");
         rt.exec("CREATE TIMESERIES ts_ttl RETENTION 1h");
-        rt.exec(&format!(
-            "INSERT INTO ts_ttl (timestamp, metric, value) VALUES ({BASE}, 's0', 10)"
-        ));
+        sql!(
+            rt,
+            "INSERT INTO ts_ttl (timestamp,metric,value) VALUES ({B78_BASE},'s0',10)"
+        );
         for step in 0u64..4 {
-            let lo = BASE + step * 10_000_000_000;
-            let hi = lo + 2 * MIN;
-            let out = b78_parse_json_scalar(
-                &rt,
-                &format!(
-                    "SELECT TS_ADAPTIVE_WINDOW('ts_ttl', 'timestamp', 'metric', 's0', 'value', {lo}, {hi}) AS j"
-                ),
+            let (lo, hi) = (
+                B78_BASE + step * 10 * SEC_NS,
+                B78_BASE + step * 10 * SEC_NS + 2 * B78_MIN,
             );
-            assert_eq!(out["served"].as_str(), Some("raw"));
-            assert_eq!(out["fallback"].as_bool(), Some(true));
-            assert_eq!(out["source_revision_confirmed"].as_bool(), Some(false));
+            let o = ar_win(
+                &rt,
+                &format!("'ts_ttl','timestamp','metric','s0','value',{lo},{hi}"),
+            );
+            assert_eq!(
+                (
+                    served(&o),
+                    o["fallback"].as_bool(),
+                    o["source_revision_confirmed"].as_bool()
+                ),
+                (Some("raw"), Some(true), Some(false))
+            );
         }
         rt.exec("CREATE TABLE ts_tx (series INT, ts BIGINT, val BIGINT)");
         for s in 0..3i64 {
             for m in 0u64..3 {
-                rt.exec(&format!(
-                    "INSERT INTO ts_tx (series, ts, val) VALUES ({s}, {}, {})",
-                    BASE + m * MIN + 1_000_000_000,
-                    s + 10
-                ));
+                let (ts, v) = (B78_BASE + m * B78_MIN + SEC_NS, s + 10);
+                sql!(
+                    rt,
+                    "INSERT INTO ts_tx (series,ts,val) VALUES ({s},{ts},{v})"
+                );
             }
         }
         rt.exec("BEGIN");
-        let tx_out = b78_parse_json_scalar(
-            &rt,
-            &format!(
-                "SELECT TS_ADAPTIVE_WINDOW('ts_tx', 'ts', 'series', 0, 'val', {BASE}, {}) AS j",
-                BASE + 3 * MIN
-            ),
+        let tx = ar_win_s(&rt, "ts_tx", 0, B78_BASE, B78_BASE + 3 * B78_MIN);
+        assert_eq!(
+            (served(&tx), tx["fallback"].as_bool()),
+            (Some("raw"), Some(true))
         );
-        assert_eq!(tx_out["served"].as_str(), Some("raw"));
-        assert_eq!(tx_out["fallback"].as_bool(), Some(true));
         rt.exec("ROLLBACK");
         rt.exec("CREATE TABLE ts_float (series INT, ts BIGINT, val DOUBLE)");
-        rt.exec(&format!(
-            "INSERT INTO ts_float (series, ts, val) VALUES (0, {BASE}, 1.25), (0, {}, 2.5)",
-            BASE + 1_000_000_000
-        ));
-        let flt_res = rt
-            .exec(&format!(
-                "SELECT COUNT(*) AS n, SUM(val) AS s FROM ts_float WHERE series = 0 AND ts >= {BASE} AND ts < {}",
-                BASE + 2 * MIN
-            ));
-        assert_eq!(flt_res.result.records[0].get("n"), Some(&Value::Integer(2)));
+        let (ts1, hi2) = (B78_BASE + SEC_NS, B78_BASE + 2 * B78_MIN);
+        sql!(
+            rt,
+            "INSERT INTO ts_float (series,ts,val) VALUES (0,{B78_BASE},1.25),(0,{ts1},2.5)"
+        );
+        let flt = &qrows!(rt, "SELECT COUNT(*) AS n, SUM(val) AS s FROM ts_float WHERE series = 0 AND ts >= {B78_BASE} AND ts < {hi2}")[0];
         assert_eq!(
-            flt_res.result.records[0].get("s"),
-            Some(&Value::Float(3.75))
+            (flt.get("n"), flt.get("s")),
+            (Some(&Value::Integer(2)), Some(&Value::Float(3.75)))
         );
         rt.exec("SELECT TS_ADAPTIVE_RESET()");
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.slots = 2");
+        ar_set(&rt, "slots", "2");
         for step in 0u64..4 {
-            let lo = BASE + step * 5_000_000_000;
-            let hi = lo + 3 * MIN;
+            let lo = B78_BASE + step * 5 * SEC_NS;
             for s in 0..3i64 {
-                let _ = b78_parse_json_scalar(
-                    &rt,
-                    &format!(
-                        "SELECT TS_ADAPTIVE_WINDOW('ts_tx', 'ts', 'series', {s}, 'val', {lo}, {hi}) AS j"
-                    ),
-                );
+                let _ = ar_win_s(&rt, "ts_tx", s, lo, lo + 3 * B78_MIN);
             }
         }
-        let st2 = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
-        assert!(st2["active_slots"].as_u64().unwrap() <= 2);
-        assert!(st2["evictions"].as_u64().unwrap() >= 1);
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.slots = 1");
-        let _ = b78_parse_json_scalar(
-            &rt,
-            &format!(
-                "SELECT TS_ADAPTIVE_WINDOW('ts_tx', 'ts', 'series', 0, 'val', {BASE}, {}) AS j",
-                BASE + 3 * MIN
-            ),
-        );
-        let st1 = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
-        assert!(st1["active_slots"].as_u64().unwrap() <= 1);
+        let st2 = ar_stats(&rt);
+        assert!(ju64(&st2, "active_slots") <= 2 && ju64(&st2, "evictions") >= 1);
+        ar_set(&rt, "slots", "1");
+        let _ = ar_win_s(&rt, "ts_tx", 0, B78_BASE, B78_BASE + 3 * B78_MIN);
+        assert!(ju64(&ar_stats(&rt), "active_slots") <= 1);
     }
-
     #[test]
     fn b78_opt_in_dense_hll_threshold_sparse_control_and_sql_merge_eval() {
-        const BASE: u64 = 1_797_721_200_000_000_000;
-        const MIN: u64 = 60_000_000_000;
-        const STEP: u64 = 15_000_000_000;
-
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
-        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
+        use crate::storage::primitives::HyperLogLog;
+        use crate::storage::timeseries::adaptive_regions::encode_hex_lower;
+        let rt = mem_no_cache();
         for p in 4u8..=18u8 {
-            let out = b78_parse_json_scalar(
+            let o = json_scalar(
                 &rt,
-                &format!("SELECT TS_HLL_MERGE_EVAL('[1,2,3,4,5]', '[4,5,6,7,8]', {p}) AS j"),
+                &format!("SELECT TS_HLL_MERGE_EVAL('[1,2,3,4,5]','[4,5,6,7,8]',{p}) AS j"),
             );
-            assert_eq!(out["precision"].as_u64(), Some(p as u64));
-            let reg_hex = out["registers_hex"].as_str().expect("registers_hex");
-            assert_eq!(reg_hex.len(), (1usize << p) * 2);
-            let mut expected =
-                crate::storage::primitives::HyperLogLog::with_precision(p).expect("hll");
-            for u in 1u64..=8u64 {
-                expected.add_u64_decimal(u);
-            }
+            assert_eq!(ju64(&o, "precision"), p as u64);
+            let hex = jstr(&o, "registers_hex").unwrap();
+            assert_eq!(hex.len(), (1usize << p) * 2);
+            let mut exp = HyperLogLog::with_precision(p).unwrap();
+            (1u64..=8).for_each(|u| exp.add_u64_decimal(u));
+            assert_eq!(hex, encode_hex_lower(exp.as_bytes()));
             assert_eq!(
-                reg_hex,
-                crate::storage::timeseries::adaptive_regions::encode_hex_lower(expected.as_bytes())
+                (jstr(&o, "digest"), ju64(&o, "estimate")),
+                (Some(exp.register_digest_hex().as_str()), exp.count())
             );
-            assert_eq!(
-                out["digest"].as_str(),
-                Some(expected.register_digest_hex().as_str())
-            );
-            assert_eq!(out["estimate"].as_u64(), Some(expected.count()));
         }
         rt.exec("CREATE TABLE ts_hll (series INT, ts BIGINT, user_id BIGINT)");
         for m in 0u64..3 {
-            let mut vals = Vec::new();
-            for i in 0u64..20 {
-                let ts = BASE + m * MIN + i * 1_000_000_000;
-                vals.push(format!("(0, {ts}, {})", m * 15 + i));
-            }
-            rt.exec(&format!(
-                "INSERT INTO ts_hll (series, ts, user_id) VALUES {}",
-                vals.join(",")
-            ));
+            let vals = (0u64..20)
+                .map(|i| format!("(0,{},{})", B78_BASE + m * B78_MIN + i * SEC_NS, m * 15 + i))
+                .collect::<Vec<_>>()
+                .join(",");
+            sql!(rt, "INSERT INTO ts_hll (series,ts,user_id) VALUES {vals}");
         }
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'");
-        let disabled_out = b78_parse_json_scalar(
-            &rt,
-            &format!(
-                "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {BASE}, {}, 'hll') AS j",
-                BASE + 3 * MIN
-            ),
-        );
-        assert_eq!(disabled_out["served"].as_str(), Some("raw"));
-        assert_eq!(disabled_out["fallback"].as_bool(), Some(true));
-        rt.exec("SELECT TS_ADAPTIVE_RESET()");
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.hll_enabled = true");
-        for step in 0u64..4 {
-            let lo = BASE + step * STEP;
-            let hi = lo + 2 * MIN;
-            let out = b78_parse_json_scalar(
+        let hll = |lo: u64, hi: u64| {
+            ar_win(
                 &rt,
-                &format!(
-                    "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {lo}, {hi}, 'hll') AS j"
-                ),
-            );
-            assert_eq!(
-                out["served"].as_str(),
-                Some("raw"),
-                "sparse control must not admit HLL"
-            );
-        }
-        let sparse_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
-        assert!(sparse_stats["hll_sparse_skips"].as_u64().unwrap() >= 1);
-        assert_eq!(sparse_stats["hll_hits"].as_u64(), Some(0));
-        rt.exec("SELECT TS_ADAPTIVE_RESET()");
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.hll_min_rows = 20");
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'shadow'");
-        for step in 0u64..5 {
-            let lo = BASE + step * STEP;
-            let hi = lo + 2 * MIN;
-            let out = b78_parse_json_scalar(
-                &rt,
-                &format!(
-                    "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {lo}, {hi}, 'hll') AS j"
-                ),
-            );
-            assert_eq!(out["served"].as_str(), Some("raw"));
-            if step >= 2 {
-                assert_eq!(
-                    out["shadow"], out["value"],
-                    "shadow HLL digest+estimate parity"
-                );
-            }
-        }
-        let shadow_stats = b78_parse_json_scalar(&rt, "SELECT TS_ADAPTIVE_STATS() AS j");
-        assert!(shadow_stats["shadow_checks"].as_u64().unwrap() >= 3);
-        assert_eq!(shadow_stats["shadow_divergences"].as_u64(), Some(0));
-
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'opt_in'");
-        let cand_lo = BASE + 5 * STEP;
-        let cand_hi = cand_lo + 2 * MIN;
-        let cand = b78_parse_json_scalar(
-            &rt,
-            &format!(
-                "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {cand_lo}, {cand_hi}, 'hll') AS j"
-            ),
-        );
-        assert_eq!(cand["served"].as_str(), Some("candidate"));
-        rt.exec("SET CONFIG runtime.timeseries.adaptive_regions.mode = 'off'");
-        let ref_hll = b78_parse_json_scalar(
-            &rt,
-            &format!(
-                "SELECT TS_ADAPTIVE_WINDOW('ts_hll', 'ts', 'series', 0, 'user_id', {cand_lo}, {cand_hi}, 'hll') AS j"
-            ),
-        );
+                &format!("'ts_hll','ts','series',0,'user_id',{lo},{hi},'hll'"),
+            )
+        };
+        ar_set(&rt, "mode", "'opt_in'");
+        let dis = hll(B78_BASE, B78_BASE + 3 * B78_MIN);
         assert_eq!(
-            cand["value"], ref_hll["value"],
-            "dense HLL candidate == raw HLL"
+            (served(&dis), dis["fallback"].as_bool()),
+            (Some("raw"), Some(true))
         );
+        rt.exec("SELECT TS_ADAPTIVE_RESET()");
+        ar_set(&rt, "hll_enabled", "true");
+        for step in 0u64..4 {
+            let lo = B78_BASE + step * B78_STEP;
+            assert_eq!(served(&hll(lo, lo + 2 * B78_MIN)), Some("raw"));
+        }
+        let sp = ar_stats(&rt);
+        assert!(ju64(&sp, "hll_sparse_skips") >= 1 && ju64(&sp, "hll_hits") == 0);
+        rt.exec("SELECT TS_ADAPTIVE_RESET()");
+        ar_set(&rt, "hll_min_rows", "20");
+        ar_set(&rt, "mode", "'shadow'");
+        for step in 0u64..5 {
+            let lo = B78_BASE + step * B78_STEP;
+            let o = hll(lo, lo + 2 * B78_MIN);
+            assert_eq!(served(&o), Some("raw"));
+            if step >= 2 {
+                assert_eq!(o["shadow"], o["value"]);
+            }
+        }
+        let sh = ar_stats(&rt);
+        assert!(ju64(&sh, "shadow_checks") >= 3 && ju64(&sh, "shadow_divergences") == 0);
+        ar_set(&rt, "mode", "'opt_in'");
+        let clo = B78_BASE + 5 * B78_STEP;
+        let cand = hll(clo, clo + 2 * B78_MIN);
+        assert_eq!(served(&cand), Some("candidate"));
+        ar_set(&rt, "mode", "'off'");
+        assert_eq!(cand["value"], hll(clo, clo + 2 * B78_MIN)["value"]);
     }
-
     #[test]
     fn b79b_hypertable_filtered_top10_matches_oracle_chronological_late_shuffle_ties_overlay_and_reopen(
     ) {
-        use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("b79b_top10.rdb");
-        let make_opts = || {
-            let mut opts =
-                crate::api::RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
-            opts.bounded_disk_residency = true;
-            opts
-        };
-
-        const BASE_NS: i64 = 1_700_000_000_000_000_000;
-        let run_oracle = |rows: &[(i64, u32, i64)], dev: u32, k: usize| -> Vec<(i64, i64)> {
-            let mut m: Vec<(i64, i64)> = rows
+        let (_d, opts) = bounded_disk_opts("b79b_top10.rdb", Some(64 * 1024 * 1024));
+        const BASE: i64 = TS_BASE as i64;
+        let snap = ht_cache::telemetry_snapshot;
+        let oracle = |rows: &[(i64, u32, i64)], dev: u32, k: usize| -> Vec<(i64, i64)> {
+            let mut m: Vec<_> = rows
                 .iter()
-                .filter(|&&(_, d, _)| d == dev)
-                .map(|&(ts, _, v)| (ts, v))
+                .filter(|r| r.1 == dev)
+                .map(|r| (r.0, r.2))
                 .collect();
             m.sort_by(|a, b| b.0.cmp(&a.0));
             m.truncate(k);
             m
         };
-        let extract_pairs = |res: &crate::runtime::RuntimeQueryResult| -> Vec<(i64, i64)> {
-            res.result
-                .records
+        let pairs = |rt: &Rt, sql: &str| -> Vec<_> {
+            rt.rows(sql)
                 .iter()
-                .map(|r| {
-                    let ts = match r.get("ts") {
-                        Some(Value::Integer(n))
-                        | Some(Value::BigInt(n))
-                        | Some(Value::Timestamp(n)) => *n,
-                        other => panic!("expected integer ts, got {other:?}"),
-                    };
-                    let val = match r.get("metric_val") {
-                        Some(Value::Integer(n)) | Some(Value::BigInt(n)) => *n,
-                        other => panic!("expected integer metric_val, got {other:?}"),
-                    };
-                    (ts, val)
-                })
+                .map(|r| (val_i64(r.get("ts")), val_i64(r.get("metric_val"))))
                 .collect()
         };
-        let mut chrono_rows: Vec<(i64, u32, i64)> = Vec::new();
-        let mut late_rows: Vec<(i64, u32, i64)> = Vec::new();
-        let mut shuffle_rows: Vec<(i64, u32, i64)> = Vec::new();
-        for i in 0..2_600usize {
-            let row = (BASE_NS + (i as i64) * 1_000_000, (i % 16) as u32, i as i64);
-            chrono_rows.push(row);
-            late_rows.push(row);
-            shuffle_rows.push(row);
+        let top10 = |rt: &Rt, tbl: &str, dev: u32| {
+            pairs(rt, &format!("SELECT ts, metric_val FROM {tbl} WHERE device_id = {dev} ORDER BY ts DESC LIMIT 10"))
+        };
+        let mut chrono: Vec<_> = (0..2_600i64)
+            .map(|i| (BASE + i * 1_000_000, (i % 16) as u32, i))
+            .collect();
+        let (mut late, mut shuf) = (chrono.clone(), chrono.clone());
+        let (mut rng, mut srng) = (0x9E37_79B9_7F4A_7C15u64, 0xD1B5_4A32_D192_ED03u64);
+        for i in (20..late.len()).step_by(20) {
+            late.swap(i, i - (1 + (lcg(&mut rng) as usize % i.min(400))));
         }
-        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-        for i in 20..late_rows.len() {
-            if i % 20 == 0 {
-                rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                let back = 1 + (rng as usize % i.min(400));
-                late_rows.swap(i, i - back);
-            }
-        }
-        let mut srng = 0xD1B5_4A32_D192_ED03u64;
-        for i in (1..shuffle_rows.len()).rev() {
+        for i in (1..shuf.len()).rev() {
             srng = srng
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            let j = (srng as usize) % (i + 1);
-            shuffle_rows.swap(i, j);
+            shuf.swap(i, (srng as usize) % (i + 1));
         }
-
-        let seed_ht = |rt: &RedDBRuntime, name: &str, rows: &[(i64, u32, i64)]| {
-            rt.exec(&format!(
-                "CREATE HYPERTABLE {name} TIME_COLUMN ts CHUNK_INTERVAL '10s'"
-            ));
-            for chunk in rows.chunks(250) {
-                let vals = chunk
-                    .iter()
-                    .map(|(ts, d, v)| format!("({ts}, {d}, {v})"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                rt.exec(&format!(
-                    "INSERT INTO {name} (ts, device_id, metric_val) VALUES {vals}"
-                ));
-            }
-        };
         {
-            let rt = RedDBRuntime::with_options(make_opts()).expect("open");
-            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-            seed_ht(&rt, "ht_chrono", &chrono_rows);
-            seed_ht(&rt, "ht_late", &late_rows);
-            seed_ht(&rt, "ht_shuf", &shuffle_rows);
-            let mut tie_rows = Vec::new();
-            for i in 0..1_200usize {
-                let ts = if i >= 900 {
-                    BASE_NS + 999_000_000
-                } else {
-                    BASE_NS + (i as i64) * 1_000
-                };
-                tie_rows.push((ts, (i % 4) as u32, i as i64));
-            }
-            seed_ht(&rt, "ht_ties", &tie_rows);
-            rt.checkpoint().expect("checkpoint");
-            assert!(
-                rt.db()
-                    .store()
-                    .get_collection("ht_chrono")
-                    .unwrap()
-                    .has_backing(),
-                "ht_chrono must be backed after checkpoint"
-            );
-            let before = ht_cache::telemetry_snapshot();
-            for dev in 0..16u32 {
-                let res = rt
-                    .exec(&format!(
-                        "SELECT ts, metric_val FROM ht_chrono WHERE device_id = {dev} ORDER BY ts DESC LIMIT 10"
-                    ));
-                assert_eq!(extract_pairs(&res), run_oracle(&chrono_rows, dev, 10));
-            }
-            let after_chrono = ht_cache::telemetry_snapshot();
-            assert!(
-                after_chrono.topk_admitted > before.topk_admitted,
-                "chronological Top-10 must admit block-skipping"
-            );
-            assert!(
-                after_chrono.topk_blocks_skipped > before.topk_blocks_skipped,
-                "chronological Top-10 must skip occluded blocks"
-            );
-            assert!(
-                after_chrono.topk_early_stops > before.topk_early_stops,
-                "chronological Top-10 must prefix early-stop"
-            );
-            for dev in 0..16u32 {
-                let res = rt
-                    .exec(&format!(
-                        "SELECT ts, metric_val FROM ht_late WHERE device_id = {dev} ORDER BY ts DESC LIMIT 10"
-                    ));
-                assert_eq!(extract_pairs(&res), run_oracle(&late_rows, dev, 10));
-            }
-            let before_shuf = ht_cache::telemetry_snapshot();
-            for dev in 0..6u32 {
-                let res = rt
-                    .exec(&format!(
-                        "SELECT ts, metric_val FROM ht_shuf WHERE device_id = {dev} ORDER BY ts DESC LIMIT 10"
-                    ));
-                assert_eq!(extract_pairs(&res), run_oracle(&shuffle_rows, dev, 10));
-            }
-            let after_shuf = ht_cache::telemetry_snapshot();
-            assert!(
-                after_shuf.topk_auto_disabled > before_shuf.topk_auto_disabled,
-                "uniform shuffle must trigger Top-K auto-disable"
-            );
-            let tie_res = rt
-                .exec(
-                    "SELECT ts, metric_val FROM ht_ties WHERE device_id = 1 ORDER BY ts DESC, metric_val ASC LIMIT 10",
-                );
-            let mut expected_ties: Vec<(i64, i64)> = tie_rows
-                .iter()
-                .filter(|&&(_, d, _)| d == 1)
-                .map(|&(ts, _, v)| (ts, v))
+            let rt = open_no_cache(&opts);
+            seed_ht3(&rt, "ht_chrono", "10s", &chrono);
+            seed_ht3(&rt, "ht_late", "10s", &late);
+            seed_ht3(&rt, "ht_shuf", "10s", &shuf);
+            let mut ties: Vec<_> = (0..1_200i64)
+                .map(|i| (BASE + i * 1_000, (i % 4) as u32, i))
                 .collect();
-            expected_ties.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            expected_ties.truncate(10);
-            assert_eq!(extract_pairs(&tie_res), expected_ties);
-            let sparse_res = rt
-                .exec(&format!(
-                    "SELECT ts, metric_val FROM ht_chrono WHERE device_id = 3 AND ts >= {} ORDER BY ts DESC LIMIT 10",
-                    BASE_NS + 2_570 * 1_000_000
-                ));
-            let expected_sparse: Vec<(i64, i64)> = chrono_rows
+            ties[900..]
+                .iter_mut()
+                .for_each(|r| r.0 = BASE + 999_000_000);
+            seed_ht3(&rt, "ht_ties", "10s", &ties);
+            rt.checkpoint().unwrap();
+            assert!(col(&rt, "ht_chrono").has_backing());
+            let b0 = snap();
+            for dev in 0..16u32 {
+                assert_eq!(top10(&rt, "ht_chrono", dev), oracle(&chrono, dev, 10));
+            }
+            let a0 = snap();
+            assert!(
+                a0.topk_admitted > b0.topk_admitted
+                    && a0.topk_blocks_skipped > b0.topk_blocks_skipped
+            );
+            assert!(a0.topk_early_stops > b0.topk_early_stops);
+            for dev in 0..16u32 {
+                assert_eq!(top10(&rt, "ht_late", dev), oracle(&late, dev, 10));
+            }
+            let bs = snap();
+            for dev in 0..6u32 {
+                assert_eq!(top10(&rt, "ht_shuf", dev), oracle(&shuf, dev, 10));
+            }
+            assert!(snap().topk_auto_disabled > bs.topk_auto_disabled);
+            let mut exp_ties: Vec<_> = ties
                 .iter()
-                .filter(|&&(ts, d, _)| d == 3 && ts >= BASE_NS + 2_570 * 1_000_000)
-                .map(|&(ts, _, v)| (ts, v))
+                .filter(|r| r.1 == 1)
+                .map(|r| (r.0, r.2))
+                .collect();
+            exp_ties.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            exp_ties.truncate(10);
+            assert_eq!(pairs(&rt, "SELECT ts, metric_val FROM ht_ties WHERE device_id = 1 ORDER BY ts DESC, metric_val ASC LIMIT 10"), exp_ties);
+            let slo = BASE + 2_570 * 1_000_000;
+            let exp_sp: Vec<_> = chrono
+                .iter()
+                .filter(|r| r.1 == 3 && r.0 >= slo)
+                .map(|r| (r.0, r.2))
                 .rev()
                 .collect();
-            assert!(expected_sparse.len() < 10);
-            assert_eq!(extract_pairs(&sparse_res), expected_sparse);
-            let overlay_ts = BASE_NS + 9_999_000_000;
-            rt.exec(&format!(
-                "INSERT INTO ht_chrono (ts, device_id, metric_val) VALUES ({overlay_ts}, 7, 999999)"
-            ));
-            chrono_rows.push((overlay_ts, 7, 999_999));
-            let overlay_res = rt
-                .exec(
-                    "SELECT ts, metric_val FROM ht_chrono WHERE device_id = 7 ORDER BY ts DESC LIMIT 10",
-                );
-            assert_eq!(extract_pairs(&overlay_res), run_oracle(&chrono_rows, 7, 10));
-            assert_eq!(extract_pairs(&overlay_res)[0], (overlay_ts, 999_999));
-
-            rt.checkpoint().expect("checkpoint before reopen");
+            assert!(exp_sp.len() < 10);
+            assert_eq!(pairs(&rt, &format!("SELECT ts, metric_val FROM ht_chrono WHERE device_id = 3 AND ts >= {slo} ORDER BY ts DESC LIMIT 10")), exp_sp);
+            let ov_ts = BASE + 9_999_000_000;
+            sql!(
+                rt,
+                "INSERT INTO ht_chrono (ts,device_id,metric_val) VALUES ({ov_ts},7,999999)"
+            );
+            chrono.push((ov_ts, 7, 999_999));
+            let ov = top10(&rt, "ht_chrono", 7);
+            assert!(ov == oracle(&chrono, 7, 10) && ov[0] == (ov_ts, 999_999));
+            rt.checkpoint().unwrap();
         }
-        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
-        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-        let reopened_res = rt.exec(
-            "SELECT ts, metric_val FROM ht_chrono WHERE device_id = 7 ORDER BY ts DESC LIMIT 10",
-        );
-        assert_eq!(
-            extract_pairs(&reopened_res),
-            run_oracle(&chrono_rows, 7, 10)
-        );
-        assert!(
-            rt.db()
-                .store()
-                .get_collection("ht_chrono")
-                .unwrap()
-                .backing_is_free(),
-            "hypertable block cache must never hold strong references to backing.source"
-        );
+        let rt = open_no_cache(&opts);
+        assert_eq!(top10(&rt, "ht_chrono", 7), oracle(&chrono, 7, 10));
+        assert!(col(&rt, "ht_chrono").backing_is_free());
     }
-
     #[test]
     fn b79b_two_device_same_ts_sealed_count_negative_control() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("b79b_sealed_neg.rdb");
-        let mut opts =
-            crate::api::RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
-        opts.bounded_disk_residency = true;
-
-        let rt = RedDBRuntime::with_options(opts).expect("open");
-        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-        rt.exec("CREATE HYPERTABLE neg_ht TIME_COLUMN ts CHUNK_INTERVAL '10s'");
-        let base = 1_700_000_000_000_000_000i64;
+        let (_d, opts) = bounded_disk_opts("b79b_sealed_neg.rdb", Some(64 * 1024 * 1024));
+        let rt = open_no_cache(&opts);
+        create_ht(&rt, "neg_ht", "10s");
+        let base = TS_BASE as i64;
         for i in 0..100i64 {
-            let ts = base + i * 1_000_000_000;
-            rt.exec(&format!(
-                "INSERT INTO neg_ht (ts, device_id, metric_val) VALUES ({ts}, 1, 10), ({ts}, 2, 20)"
-            ));
+            let ts = base + i * SEC_NS as i64;
+            sql!(
+                rt,
+                "INSERT INTO neg_ht (ts,device_id,metric_val) VALUES ({ts},1,10),({ts},2,20)"
+            );
         }
-        rt.checkpoint().expect("checkpoint");
-        let t1 = base + 20 * 1_000_000_000;
-        let t2 = base + 40 * 1_000_000_000;
-        let res = rt.exec(&format!(
-            "SELECT COUNT(*) AS n FROM neg_ht WHERE device_id = 1 AND ts >= {t1} AND ts < {t2}"
-        ));
-        assert_eq!(res.result.records[0].get("n"), Some(&Value::Integer(20)));
+        rt.checkpoint().unwrap();
+        let (t1, t2) = (base + 20 * SEC_NS as i64, base + 40 * SEC_NS as i64);
+        assert_eq!(
+            qcnt!(
+                &rt,
+                "SELECT COUNT(*) AS n FROM neg_ht WHERE device_id = 1 AND ts >= {t1} AND ts < {t2}"
+            ),
+            20
+        );
     }
-
     #[test]
     fn b79b_hypertable_windowed_group_by_exact_sql_parity_and_selectivity_gate() {
-        use crate::runtime::impl_timeseries::hypertable_block_cache as ht_cache;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("b79b_agg.rdb");
-        let make_opts = || {
-            let mut opts =
-                crate::api::RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
-            opts.bounded_disk_residency = true;
-            opts
+        let (_d, opts) = bounded_disk_opts("b79b_agg.rdb", Some(64 * 1024 * 1024));
+        const BASE: i64 = TS_BASE as i64;
+        let snap = ht_cache::telemetry_snapshot;
+        let groups = |rt: &Rt, sql: &str| -> Vec<_> {
+            let mut out: Vec<_> = rt
+                .rows(sql)
+                .iter()
+                .map(|r| {
+                    let Some(Value::Float(avg)) = r.get("avg_v") else {
+                        panic!("{:?}", r.get("avg_v"))
+                    };
+                    let g = |k| val_i64(r.get(k));
+                    (
+                        g("device_id"),
+                        g("n"),
+                        avg.to_bits(),
+                        g("min_v"),
+                        g("max_v"),
+                    )
+                })
+                .collect();
+            out.sort_by_key(|t| t.0);
+            out
         };
-
-        const BASE_NS: i64 = 1_700_000_000_000_000_000;
-        let extract_groups =
-            |res: &crate::runtime::RuntimeQueryResult| -> Vec<(i64, i64, u64, i64, i64)> {
-                let mut out: Vec<(i64, i64, u64, i64, i64)> = res
-                    .result
-                    .records
-                    .iter()
-                    .map(|r| {
-                        let dev = match r.get("device_id") {
-                            Some(Value::Integer(n)) => *n,
-                            other => panic!("device_id: {other:?}"),
-                        };
-                        let n = match r.get("n") {
-                            Some(Value::Integer(v)) => *v,
-                            other => panic!("n: {other:?}"),
-                        };
-                        let avg_bits = match r.get("avg_v") {
-                            Some(Value::Float(f)) => f.to_bits(),
-                            other => panic!("avg_v: {other:?}"),
-                        };
-                        let min_v = match r.get("min_v") {
-                            Some(Value::Integer(v)) => *v,
-                            other => panic!("min_v: {other:?}"),
-                        };
-                        let max_v = match r.get("max_v") {
-                            Some(Value::Integer(v)) => *v,
-                            other => panic!("max_v: {other:?}"),
-                        };
-                        (dev, n, avg_bits, min_v, max_v)
-                    })
-                    .collect();
-                out.sort_by_key(|t| t.0);
-                out
-            };
-        let t_lo = BASE_NS + 1_000_000_000;
-        let t_hi = BASE_NS + 1_800_000_000;
-        let mut rows: Vec<(i64, i64, i64)> = Vec::new();
-        for i in 0..3_200i64 {
-            let ts = BASE_NS + i * 1_000_000;
-            rows.push((ts, i % 16, (i * 17) % 10_000 - 5_000));
-        }
-        rows.push((t_lo - 1, 0, 77_777));
-        rows.push((t_lo, 0, 111));
-        rows.push((t_hi, 0, 222));
-        rows.push((t_hi + 1, 0, 88_888));
-
-        let compute_oracle =
-            |data: &[(i64, i64, i64)], lo: i64, hi: i64| -> Vec<(i64, i64, u64, i64, i64)> {
-                let mut by_dev: std::collections::BTreeMap<i64, (i64, f64, i64, i64)> =
-                    std::collections::BTreeMap::new();
-                for &(ts, dev, val) in data {
-                    if ts >= lo && ts <= hi {
-                        let e = by_dev.entry(dev).or_insert((0, 0.0, val, val));
-                        e.0 += 1;
-                        e.1 += val as f64;
-                        if val < e.2 {
-                            e.2 = val;
-                        }
-                        if val > e.3 {
-                            e.3 = val;
-                        }
-                    }
+        let (t_lo, t_hi) = (BASE + SEC_NS as i64, BASE + 1_800_000_000);
+        let mut rows: Vec<_> = (0..3_200i64)
+            .map(|i| (BASE + i * 1_000_000, i % 16, (i * 17) % 10_000 - 5_000))
+            .collect();
+        rows.extend([
+            (t_lo - 1, 0, 77_777),
+            (t_lo, 0, 111),
+            (t_hi, 0, 222),
+            (t_hi + 1, 0, 88_888),
+        ]);
+        let oracle = |data: &[(i64, i64, i64)], lo: i64, hi: i64| -> Vec<_> {
+            let mut by_dev = std::collections::BTreeMap::new();
+            for &(ts, dev, val) in data {
+                if (lo..=hi).contains(&ts) {
+                    let e = by_dev.entry(dev).or_insert((0i64, 0.0f64, val, val));
+                    (e.0, e.1, e.2, e.3) = (e.0 + 1, e.1 + val as f64, e.2.min(val), e.3.max(val));
                 }
-                by_dev
-                    .into_iter()
-                    .map(|(dev, (n, sum, mn, mx))| (dev, n, (sum / n as f64).to_bits(), mn, mx))
-                    .collect()
-            };
-
-        let narrow_sql = format!(
-            "SELECT device_id, COUNT(*) AS n, AVG(metric_val) AS avg_v, MIN(metric_val) AS min_v, MAX(metric_val) AS max_v \
-             FROM ht_agg WHERE ts >= {t_lo} AND ts <= {t_hi} GROUP BY device_id"
-        );
-        let wide_lo = BASE_NS + 100_000_000;
-        let wide_hi = BASE_NS + 3_100_000_000;
-        let wide_sql = format!(
-            "SELECT device_id, COUNT(*) AS n, AVG(metric_val) AS avg_v, MIN(metric_val) AS min_v, MAX(metric_val) AS max_v \
-             FROM ht_agg WHERE ts >= {wide_lo} AND ts <= {wide_hi} GROUP BY device_id"
-        );
-        {
-            let mut rt = RedDBRuntime::with_options(make_opts()).expect("open");
-            rt.stop_background_tasks_for_test();
-            rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-            rt.exec("CREATE HYPERTABLE ht_agg TIME_COLUMN ts CHUNK_INTERVAL '10s'");
-            for chunk in rows.chunks(250) {
-                let vals = chunk
-                    .iter()
-                    .map(|(ts, d, v)| format!("({ts}, {d}, {v})"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                rt.exec(&format!(
-                    "INSERT INTO ht_agg (ts, device_id, metric_val) VALUES {vals}"
-                ));
             }
+            by_dev
+                .into_iter()
+                .map(|(d, (n, s, mn, mx))| (d, n, (s / n as f64).to_bits(), mn, mx))
+                .collect()
+        };
+        let agg_q = |lo: i64, hi: i64| {
+            format!("SELECT device_id, COUNT(*) AS n, AVG(metric_val) AS avg_v, MIN(metric_val) AS min_v, MAX(metric_val) AS max_v FROM ht_agg WHERE ts >= {lo} AND ts <= {hi} GROUP BY device_id")
+        };
+        let (wlo, whi) = (BASE + 100_000_000, BASE + 3_100_000_000);
+        let (narrow, wide) = (agg_q(t_lo, t_hi), agg_q(wlo, whi));
+        {
+            let mut rt = open_no_cache(&opts);
+            rt.stop_background_tasks_for_test();
+            seed_ht3(&rt, "ht_agg", "10s", &rows);
             rt.exec("ALTER TABLE ht_agg SET APPEND_ONLY = false");
-            rt.exec(&format!(
+            sql!(
+                rt,
                 "DELETE FROM ht_agg WHERE ts = {t_lo} AND device_id = 0 AND metric_val = 111"
-            ));
-            rows.retain(|&(ts, d, v)| !(ts == t_lo && d == 0 && v == 111));
-            rt.exec("CREATE HYPERTABLE ht_mixed TIME_COLUMN ts CHUNK_INTERVAL '10s'");
-            rt.exec(&format!(
-                "INSERT INTO ht_mixed (ts, device_id, metric_val) VALUES ({t_lo}, 1, 10), ('not-an-int', 1, 20)"
-            ));
-
-            rt.checkpoint().expect("checkpoint");
-
-            let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
-            let expected_wide = compute_oracle(&rows, wide_lo, wide_hi);
-            let t0 = ht_cache::telemetry_snapshot();
-            let r1 = rt.exec(&narrow_sql);
-            let t1 = ht_cache::telemetry_snapshot();
-            assert_eq!(
-                extract_groups(&r1),
-                expected_narrow,
-                "read #1 exact bit-level parity"
             );
+            rows.retain(|&(t, d, v)| !(t == t_lo && d == 0 && v == 111));
+            create_ht(&rt, "ht_mixed", "10s");
+            sql!(rt, "INSERT INTO ht_mixed (ts,device_id,metric_val) VALUES ({t_lo},1,10),('not-an-int',1,20)");
+            rt.checkpoint().unwrap();
+            let (en, ew) = (oracle(&rows, t_lo, t_hi), oracle(&rows, wlo, whi));
+            let t0 = snap();
+            assert_eq!(groups(&rt, &narrow), en);
+            let t1 = snap();
+            assert!(t1.agg_fences_learned > t0.agg_fences_learned);
+            assert_eq!(groups(&rt, &narrow), en);
+            let t2 = snap();
             assert!(
-                t1.agg_fences_learned > t0.agg_fences_learned,
-                "first eligible windowed GROUP BY must learn block fence inline"
+                t2.agg_fence_admitted > t1.agg_fence_admitted
+                    && t2.agg_blocks_skipped > t1.agg_blocks_skipped
             );
-            let r2 = rt.exec(&narrow_sql);
-            let t2 = ht_cache::telemetry_snapshot();
-            assert_eq!(
-                extract_groups(&r2),
-                expected_narrow,
-                "read #2 exact bit-level parity"
+            assert_eq!(groups(&rt, &wide), ew);
+            let t3 = snap();
+            assert!(t3.agg_fence_rejected_selectivity > t2.agg_fence_rejected_selectivity);
+            let ov_ts = t_lo + 123_456;
+            sql!(
+                rt,
+                "INSERT INTO ht_agg (ts,device_id,metric_val) VALUES ({ov_ts},5,4242)"
             );
-            assert!(
-                t2.agg_fence_admitted > t1.agg_fence_admitted,
-                "second windowed GROUP BY must admit block skipping"
-            );
-            assert!(
-                t2.agg_blocks_skipped > t1.agg_blocks_skipped,
-                "narrow window must skip out-of-window blocks"
-            );
-            let r_wide = rt.exec(&wide_sql);
-            let t3 = ht_cache::telemetry_snapshot();
-            assert_eq!(
-                extract_groups(&r_wide),
-                expected_wide,
-                "wide window exact parity"
-            );
-            assert!(
-                t3.agg_fence_rejected_selectivity > t2.agg_fence_rejected_selectivity,
-                "wide window > 75% blocks must be rejected by pre-committed selectivity gate"
-            );
-            let overlay_ts = t_lo + 123_456;
-            rt.exec(&format!(
-                "INSERT INTO ht_agg (ts, device_id, metric_val) VALUES ({overlay_ts}, 5, 4242)"
-            ));
-            rows.push((overlay_ts, 5, 4242));
-            let expected_narrow_overlay = compute_oracle(&rows, t_lo, t_hi);
-            let r_overlay = rt.exec(&narrow_sql);
-            let t4 = ht_cache::telemetry_snapshot();
-            assert_eq!(
-                extract_groups(&r_overlay),
-                expected_narrow_overlay,
-                "post-checkpoint overlay write exact bit-level parity"
-            );
-            assert!(
-                t4.agg_fence_admitted > t3.agg_fence_admitted,
-                "post-checkpoint overlay write must still admit block skipping"
-            );
-            rt.checkpoint().expect("checkpoint before reopen");
-            let mixed = rt.exec("SELECT COUNT(*) AS n FROM ht_mixed");
-            assert_eq!(mixed.result.records[0].get("n"), Some(&Value::Integer(2)));
+            rows.push((ov_ts, 5, 4242));
+            assert_eq!(groups(&rt, &narrow), oracle(&rows, t_lo, t_hi));
+            assert!(snap().agg_fence_admitted > t3.agg_fence_admitted);
+            rt.checkpoint().unwrap();
+            assert_eq!(count_of(&rt, "SELECT COUNT(*) AS n FROM ht_mixed"), 2);
         }
-        let rt = RedDBRuntime::with_options(make_opts()).expect("reopen");
-        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-        let expected_narrow = compute_oracle(&rows, t_lo, t_hi);
-        let ro1 = rt.exec(&narrow_sql);
-        let ro2 = rt.exec(&narrow_sql);
-        assert_eq!(extract_groups(&ro1), expected_narrow);
-        assert_eq!(extract_groups(&ro2), expected_narrow);
-        assert!(
-            rt.db()
-                .store()
-                .get_collection("ht_agg")
-                .unwrap()
-                .backing_is_free(),
-            "hypertable block cache must never retain backing.source after queries"
-        );
+        let rt = open_no_cache(&opts);
+        let exp = oracle(&rows, t_lo, t_hi);
+        assert_eq!(groups(&rt, &narrow), exp);
+        assert_eq!(groups(&rt, &narrow), exp);
+        assert!(col(&rt, "ht_agg").backing_is_free());
     }
-
     #[test]
     fn b113_prometheus_metrics_exposes_hypertable_zone_blocks_and_projection_cache() {
-        use crate::api::RedDBOptions;
         use crate::server::RedDBServer;
-
-        fn scrape_metric(rt: &RedDBRuntime, name: &str) -> u64 {
+        let (_d, opts) = bounded_disk_opts("b113_ht_metrics.rdb", Some(64 * 1024 * 1024));
+        let rt = open_no_cache(&opts);
+        let s = |k: &str| -> u64 {
+            let name = format!("reddb_hypertable_{k}_total");
             let resp = RedDBServer::new(rt.clone()).handle_metrics();
             assert_eq!(resp.status, 200);
-            let body = String::from_utf8(resp.body.to_vec()).expect("utf8 metrics");
+            let body = String::from_utf8(resp.body.to_vec()).unwrap();
             assert!(
                 body.contains(&format!("# HELP {name} "))
-                    && body.contains(&format!("# TYPE {name} counter")),
-                "missing HELP/TYPE header for `{name}` in /metrics"
+                    && body.contains(&format!("# TYPE {name} counter"))
             );
-            for line in body.lines() {
-                if let Some(rest) = line.strip_prefix(name) {
-                    if let Some(val_str) = rest.strip_prefix(' ') {
-                        return val_str.trim().parse::<u64>().unwrap_or_else(|e| {
-                            panic!("invalid value for `{name}` ({line}): {e}")
-                        });
-                    }
-                }
-            }
-            panic!("metric `{name}` not found in /metrics:\n{body}");
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("b113_ht_metrics.rdb");
-        let mut opts = RedDBOptions::persistent(&db_path).with_memory_budget(64 * 1024 * 1024);
-        opts.bounded_disk_residency = true;
-        let rt = RedDBRuntime::with_options(opts).expect("open paged runtime");
-        rt.exec("SET CONFIG runtime.result_cache.enabled = false");
-        rt.exec("CREATE HYPERTABLE b113_ht TIME_COLUMN ts CHUNK_INTERVAL '1h'");
-
-        let base_ts: i64 = 1_700_000_000_000_000_000;
-        let step_ns: i64 = 1_000_000_000;
-        let total_rows = 2_048usize;
-        for batch_start in (0..total_rows).step_by(256) {
-            let batch_end = (batch_start + 256).min(total_rows);
-            let mut values = Vec::with_capacity(batch_end - batch_start);
-            for i in batch_start..batch_end {
-                let ts = base_ts + (i as i64) * step_ns;
-                values.push(format!("({ts}, {}, {})", i % 16, (i % 100) + 1));
-            }
-            rt.exec(&format!(
-                "INSERT INTO b113_ht (ts, device_id, metric_val) VALUES {}",
-                values.join(", ")
-            ));
-        }
-        rt.checkpoint().expect("checkpoint paged hypertable");
-
-        let t_lo = base_ts + 1_024 * step_ns;
-        let t_hi = base_ts + 1_150 * step_ns;
-        let narrow_agg = format!(
-            "SELECT COUNT(*) AS n, SUM(metric_val) AS s FROM b113_ht WHERE ts >= {t_lo} AND ts <= {t_hi}"
+            let line = body
+                .lines()
+                .find_map(|l| l.strip_prefix(&name)?.strip_prefix(' '));
+            line.unwrap_or_else(|| panic!("{name} {body}"))
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        create_ht(&rt, "b113_ht", "1h");
+        let (base, step) = (TS_BASE as i64, SEC_NS as i64);
+        insert_range(&rt, "b113_ht (ts,device_id,metric_val)", 2_048, 256, |i| {
+            let (ts, d, v) = (base + (i as i64) * step, i % 16, (i % 100) + 1);
+            format!("({ts},{d},{v})")
+        });
+        rt.checkpoint().unwrap();
+        let (lo, hi) = (base + 1_024 * step, base + 1_150 * step);
+        let q = format!("SELECT COUNT(*) AS n, SUM(metric_val) AS s FROM b113_ht WHERE ts >= {lo} AND ts <= {hi}");
+        let (b_reb, b_hits) = (s("projection_rebuilds"), s("projection_hits"));
+        let (b_tot, b_cand) = (s("zone_blocks"), s("zone_blocks_candidate"));
+        assert_eq!(count_of(&rt, &q), 127);
+        assert!(s("projection_rebuilds") > b_reb);
+        assert_eq!(count_of(&rt, &q), 127);
+        let (dt, dc) = (
+            s("zone_blocks") - b_tot,
+            s("zone_blocks_candidate") - b_cand,
         );
-
-        let before_rebuilds = scrape_metric(&rt, "reddb_hypertable_projection_rebuilds_total");
-        let before_hits = scrape_metric(&rt, "reddb_hypertable_projection_hits_total");
-        let before_total_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_total");
-        let before_cand_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_candidate_total");
-        let r1 = rt.exec(&narrow_agg);
-        assert_eq!(r1.result.records[0].get("n"), Some(&Value::Integer(127)));
-        let after1_rebuilds = scrape_metric(&rt, "reddb_hypertable_projection_rebuilds_total");
-        assert!(
-            after1_rebuilds > before_rebuilds,
-            "first query must increment reddb_hypertable_projection_rebuilds_total (before={before_rebuilds}, after={after1_rebuilds})"
-        );
-        let r2 = rt.exec(&narrow_agg);
-        assert_eq!(r2.result.records[0].get("n"), Some(&Value::Integer(127)));
-        let after2_hits = scrape_metric(&rt, "reddb_hypertable_projection_hits_total");
-        let after2_total_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_total");
-        let after2_cand_blocks = scrape_metric(&rt, "reddb_hypertable_zone_blocks_candidate_total");
-
-        let delta_total = after2_total_blocks - before_total_blocks;
-        let delta_cand = after2_cand_blocks - before_cand_blocks;
-        assert!(
-            after2_hits > before_hits,
-            "second query must increment reddb_hypertable_projection_hits_total (before={before_hits}, after={after2_hits})"
-        );
-        assert!(
-            delta_total >= 8,
-            "expected >= 8 total zone blocks evaluated on /metrics, got {delta_total}"
-        );
-        assert!(
-            delta_cand > 0 && delta_cand < delta_total,
-            "expected candidate blocks ({delta_cand}) to be strictly less than total zone blocks ({delta_total})"
-        );
+        assert!(s("projection_hits") > b_hits);
+        assert!(dt >= 8 && dc > 0 && dc < dt);
     }
 }

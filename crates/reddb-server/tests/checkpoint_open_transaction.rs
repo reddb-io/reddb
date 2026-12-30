@@ -11,7 +11,7 @@ use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 const CHILD_PATH: &str = "REDDB_TEST_OPEN_TRANSACTION_CHECKPOINT_PATH";
 
 fn open(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open runtime")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
 }
 
 fn seed(path: &Path, paged: bool) {
@@ -19,10 +19,10 @@ fn seed(path: &Path, paged: bool) {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_storage_profile(StorageDeployPreset::Serverless.selection())
-                .expect("paged profile"),
+                .expect(""),
         )
-        .expect("paged runtime");
-        runtime.checkpoint().expect("initialize file");
+        .expect("");
+        runtime.checkpoint().expect("");
     }
     let runtime = open(path);
     for sql in [
@@ -32,15 +32,15 @@ fn seed(path: &Path, paged: bool) {
     ] {
         runtime.exec(sql);
     }
-    runtime.checkpoint().expect("committed seed");
+    runtime.checkpoint().expect("");
 }
 
 fn verify_values(runtime: &RedDBRuntime, first_value: i64) {
     let rows = runtime.exec("SELECT id,n FROM tx_rows ORDER BY id");
     assert_eq!(rows.result.records.len(), 2);
     for (row, (id, value)) in rows.result.records.iter().zip([(1, first_value), (4, 8)]) {
-        assert_eq!(row.get("id").expect("id").to_string(), id.to_string());
-        assert_eq!(row.get("n").expect("n").to_string(), value.to_string());
+        assert_eq!(row.get("id").expect("").to_string(), id.to_string());
+        assert_eq!(row.get("n").expect("").to_string(), value.to_string());
         assert_eq!(
             runtime
                 .exec(&format!("SELECT n FROM tx_rows WHERE id={id}"))
@@ -69,16 +69,13 @@ fn crash_case(name: &str, mutation: &str, commit: bool, expected_value: i64) {
         runtime.exec("BEGIN");
         runtime.exec(mutation);
         clear_current_connection_id();
-        runtime
-            .checkpoint()
-            .expect("checkpoint while transaction is open");
+        runtime.checkpoint().expect("");
         if commit {
             set_current_connection_id(42);
             runtime.exec("COMMIT");
             clear_current_connection_id();
         }
-        std::fs::write(path.with_extension("ready"), b"checkpoint completed")
-            .expect("crash marker");
+        std::fs::write(path.with_extension("ready"), b"checkpoint completed").expect("");
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -89,34 +86,28 @@ fn crash_case(name: &str, mutation: &str, commit: bool, expected_value: i64) {
 }
 
 fn run_crash_case(name: &str, paged: bool, expected_value: i64) {
-    let directory = tempfile::tempdir().expect("isolated fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     seed(&path, paged);
     let mut child = CrashChild(
-        Command::new(std::env::current_exe().expect("test executable"))
+        Command::new(std::env::current_exe().expect(""))
             .args(["--exact", name, "--nocapture"])
             .env(CHILD_PATH, &path)
             .spawn()
-            .expect("spawn checkpoint child"),
+            .expect(""),
     );
     let deadline = Instant::now() + Duration::from_secs(30);
     while !path.with_extension("ready").exists() && Instant::now() < deadline {
-        assert!(
-            child.0.try_wait().expect("child status").is_none(),
-            "checkpoint child exited early"
-        );
+        assert!(child.0.try_wait().expect("").is_none());
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        path.with_extension("ready").exists(),
-        "checkpoint child timed out"
-    );
-    child.0.kill().expect("force process termination");
-    let status = child.0.wait().expect("wait for termination");
+    assert!(path.with_extension("ready").exists());
+    child.0.kill().expect("");
+    let status = child.0.wait().expect("");
     assert!(!status.success());
     let restored = open(&path);
     verify_values(&restored, expected_value);
-    restored.checkpoint().expect("checkpoint recovered state");
+    restored.checkpoint().expect("");
     drop(restored);
     verify_values(&open(&path), expected_value);
 }
@@ -159,7 +150,7 @@ fn transaction_can_commit_after_its_versions_were_excluded_from_checkpoint() {
 }
 
 fn commit_after_checkpoint(paged: bool) {
-    let directory = tempfile::tempdir().expect("isolated fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("data.rdb");
     seed(&path, paged);
     {
@@ -168,15 +159,15 @@ fn commit_after_checkpoint(paged: bool) {
         runtime.exec("BEGIN");
         runtime.exec("UPDATE tx_rows SET n=9 WHERE id=1");
         clear_current_connection_id();
-        runtime.checkpoint().expect("checkpoint unfinished version");
+        runtime.checkpoint().expect("");
         set_current_connection_id(42);
         runtime.exec("COMMIT");
         clear_current_connection_id();
-        runtime.checkpoint().expect("checkpoint committed version");
+        runtime.checkpoint().expect("");
     }
     let restored = open(&path);
     let rows = restored.exec("SELECT n FROM tx_rows WHERE id=1");
-    assert_eq!(rows.result.records[0].get("n").expect("n").to_string(), "9");
+    assert_eq!(rows.result.records[0].get("n").expect("").to_string(), "9");
 }
 
 #[test]

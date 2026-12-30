@@ -20,11 +20,9 @@ pub fn topological_sort(
     edges: &[(String, String)],
 ) -> Result<Vec<String>, CycleError> {
     let node_set: HashSet<&str> = migrations.iter().map(|s| s.as_str()).collect();
-
     let mut in_degree: HashMap<&str, usize> =
         migrations.iter().map(|s| (s.as_str(), 0usize)).collect();
     let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
-
     for (migration, dep) in edges {
         if !node_set.contains(migration.as_str()) || !node_set.contains(dep.as_str()) {
             continue;
@@ -43,9 +41,7 @@ pub fn topological_sort(
     let mut queue_vec: Vec<&str> = queue.drain(..).collect();
     queue_vec.sort();
     queue.extend(queue_vec);
-
     let mut sorted: Vec<String> = Vec::with_capacity(migrations.len());
-
     while let Some(node) = queue.pop_front() {
         sorted.push(node.to_string());
         if let Some(deps) = dependents.get(node) {
@@ -61,7 +57,6 @@ pub fn topological_sort(
             queue.extend(next);
         }
     }
-
     if sorted.len() != migrations.len() {
         let mut involved: Vec<String> = in_degree
             .iter()
@@ -71,7 +66,6 @@ pub fn topological_sort(
         involved.sort();
         return Err(CycleError { involved });
     }
-
     Ok(sorted)
 }
 
@@ -98,11 +92,9 @@ pub fn would_create_cycle(existing_edges: &[(String, String)], from: &str, to: &
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn s(s: &str) -> String {
         s.to_string()
     }
-
     #[test]
     fn sorts_linear_chain() {
         let migrations = vec![s("c"), s("b"), s("a")];
@@ -110,7 +102,6 @@ mod tests {
         let result = topological_sort(&migrations, &edges).unwrap();
         assert_eq!(result, vec!["a", "b", "c"]);
     }
-
     #[test]
     fn sorts_independent_nodes_alphabetically() {
         let migrations = vec![s("z"), s("a"), s("m")];
@@ -118,7 +109,6 @@ mod tests {
         let result = topological_sort(&migrations, &edges).unwrap();
         assert_eq!(result, vec!["a", "m", "z"]);
     }
-
     #[test]
     fn detects_cycle() {
         let migrations = vec![s("a"), s("b"), s("c")];
@@ -128,7 +118,6 @@ mod tests {
         assert!(err.involved.contains(&s("b")));
         assert!(err.involved.contains(&s("c")));
     }
-
     #[test]
     fn detects_self_cycle() {
         let migrations = vec![s("a")];
@@ -136,19 +125,16 @@ mod tests {
         let err = topological_sort(&migrations, &edges).unwrap_err();
         assert!(err.involved.contains(&s("a")));
     }
-
     #[test]
     fn would_create_cycle_detects_indirect() {
         let edges = vec![(s("a"), s("b")), (s("b"), s("c"))];
         assert!(would_create_cycle(&edges, "c", "a"));
     }
-
     #[test]
     fn would_create_cycle_allows_valid_edge() {
         let edges = vec![(s("b"), s("a"))];
         assert!(!would_create_cycle(&edges, "c", "b"));
     }
-
     #[test]
     fn multi_root_dag() {
         let migrations = vec![s("a"), s("b"), s("c"), s("d")];

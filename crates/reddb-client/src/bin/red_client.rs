@@ -25,7 +25,6 @@ async fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
-
     let target = match resolve_target(&parsed.uri) {
         Ok(t) => t,
         Err(EndpointError::Embedded) => {
@@ -54,7 +53,6 @@ async fn main() -> ExitCode {
             return ExitCode::from(EXIT_TRANSPORT_UNSUPPORTED);
         }
     };
-
     match target {
         ResolvedTarget::Grpc(endpoint) => run_grpc(endpoint, parsed).await,
         ResolvedTarget::RedWire { host, port, tls } => run_redwire(host, port, tls, parsed).await,
@@ -129,7 +127,6 @@ async fn run_redwire(host: String, port: u16, tls: bool, parsed: ParsedArgs) -> 
         );
         return ExitCode::from(EXIT_TRANSPORT_UNSUPPORTED);
     }
-
     let auth = match parsed.token.clone() {
         Some(t) => RedWireAuth::Bearer(t),
         None => RedWireAuth::Anonymous,

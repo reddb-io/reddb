@@ -8,31 +8,20 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
-
 namespace Reddb.Http;
-
-/// <summary>
-/// HTTP transport. A single <see cref="HttpClient"/> talks JSON to the
-/// RedDB REST endpoints, carrying a bearer token in
-/// <c>Authorization</c>. Login is automatic when
-/// <see cref="ConnectOptions"/> / the URI carry username + password.
-/// </summary>
 public sealed class HttpConn : IConn, ITopologySource
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         PropertyNamingPolicy = null,
     };
-
     private readonly HttpClient _client;
     private readonly bool _ownsClient;
     private readonly string _baseUrl;
     private readonly TimeSpan _timeout;
     private string? _token;
     private bool _closed;
-
     public string? Token => _token;
-
     public HttpConn(HttpClient client, bool ownsClient, string baseUrl, string? token, TimeSpan timeout)
     {
         _client = client;
@@ -41,15 +30,12 @@ public sealed class HttpConn : IConn, ITopologySource
         _token = token;
         _timeout = timeout <= TimeSpan.Zero ? TimeSpan.FromSeconds(30) : timeout;
     }
-
-    /// <summary>Open a fresh client, log in if credentials were supplied, return a ready connection.</summary>
     public static async ValueTask<HttpConn> ConnectAsync(RedUrl url, ConnectOptions opts, CancellationToken cancellationToken = default)
     {
         opts ??= ConnectOptions.Defaults;
         string scheme = url.Scheme == RedUrl.Kind.Https ? "https" : "http";
         string host = url.Host!.Contains(':') ? $"[{url.Host}]" : url.Host;
         string baseUrl = $"{scheme}://{host}:{url.Port}{url.Path}";
-
         var handler = new SocketsHttpHandler
         {
             PooledConnectionLifetime = TimeSpan.FromMinutes(5),
@@ -58,10 +44,8 @@ public sealed class HttpConn : IConn, ITopologySource
         var client = new HttpClient(handler, disposeHandler: true);
         client.DefaultRequestHeaders.UserAgent.ParseAdd("reddb-dotnet/0.1");
         client.Timeout = opts.Timeout > TimeSpan.Zero ? opts.Timeout : TimeSpan.FromSeconds(30);
-
         string? token = opts.Token ?? url.Token;
         var conn = new HttpConn(client, ownsClient: true, baseUrl, token, opts.Timeout);
-
         if (token is null)
         {
             string? user = opts.Username ?? url.Username;
@@ -73,8 +57,6 @@ public sealed class HttpConn : IConn, ITopologySource
         }
         return conn;
     }
-
-    /// <summary>POST /auth/login → updates this connection's bearer token.</summary>
     public async ValueTask LoginAsync(string username, string password, CancellationToken cancellationToken = default)
     {
         var body = new JsonObject
@@ -83,7 +65,6 @@ public sealed class HttpConn : IConn, ITopologySource
             ["password"] = password,
         };
         ReadOnlyMemory<byte> resp = await PostAsync("/auth/login", body, requireAuth: false, cancellationToken).ConfigureAwait(false);
-
         try
         {
             JsonNode? j = JsonNode.Parse(resp.Span);
@@ -102,13 +83,11 @@ public sealed class HttpConn : IConn, ITopologySource
             throw new RedDBException.ProtocolError($"auth/login: invalid JSON: {ex.Message}", ex);
         }
     }
-
     public async ValueTask<ReadOnlyMemory<byte>> QueryAsync(string sql, CancellationToken cancellationToken = default)
     {
         var body = new JsonObject { ["query"] = sql };
         return await PostAsync("/query", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
     }
-
     public async ValueTask<ReadOnlyMemory<byte>> QueryAsync(string sql, params object?[] args)
     {
         var body = new JsonObject { ["query"] = sql };
@@ -118,7 +97,6 @@ public sealed class HttpConn : IConn, ITopologySource
         }
         return await PostAsync("/query", body, requireAuth: true, CancellationToken.None).ConfigureAwait(false);
     }
-
     public async ValueTask InsertAsync(string collection, object payload, CancellationToken cancellationToken = default)
     {
         var body = new JsonObject
@@ -128,7 +106,6 @@ public sealed class HttpConn : IConn, ITopologySource
         };
         await PostAsync("/insert", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
     }
-
     public async ValueTask BulkInsertAsync(string collection, IReadOnlyList<object> rows, CancellationToken cancellationToken = default)
     {
         var arr = new JsonArray();
@@ -140,27 +117,22 @@ public sealed class HttpConn : IConn, ITopologySource
         };
         await PostAsync("/bulk_insert", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
     }
-
     public async ValueTask<ReadOnlyMemory<byte>> GetAsync(string collection, string id, CancellationToken cancellationToken = default)
     {
         var body = new JsonObject { ["collection"] = collection, ["id"] = id };
         return await PostAsync("/get", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
     }
-
     public async ValueTask DeleteAsync(string collection, string id, CancellationToken cancellationToken = default)
     {
         var body = new JsonObject { ["collection"] = collection, ["id"] = id };
         await PostAsync("/delete", body, requireAuth: true, cancellationToken).ConfigureAwait(false);
     }
-
     public async ValueTask PingAsync(CancellationToken cancellationToken = default)
     {
-        // GET /admin/health — anything 2xx counts as healthy.
         using var req = new HttpRequestMessage(HttpMethod.Get, _baseUrl + "/admin/health");
         if (_token is not null)
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
         req.Headers.Accept.ParseAdd("application/json");
-
         using var resp = await _client.SendAsync(req, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
         if ((int)resp.StatusCode / 100 != 2)
         {
@@ -168,7 +140,6 @@ public sealed class HttpConn : IConn, ITopologySource
             throw new RedDBException.EngineError($"ping: HTTP {(int)resp.StatusCode}: {body}");
         }
     }
-
     async ValueTask<JsonObject?> ITopologySource.TopologyAsync(string protocol, CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, _baseUrl + "/v1/topology?transport=" + Uri.EscapeDataString(protocol));
@@ -178,7 +149,6 @@ public sealed class HttpConn : IConn, ITopologySource
         response.EnsureSuccessStatusCode();
         return JsonNode.Parse(await response.Content.ReadAsByteArrayAsync(cancellationToken))?.AsObject();
     }
-
     public ValueTask DisposeAsync()
     {
         if (_closed) return ValueTask.CompletedTask;
@@ -189,8 +159,6 @@ public sealed class HttpConn : IConn, ITopologySource
         }
         return ValueTask.CompletedTask;
     }
-
-    /// <summary>POST a JSON body; return the raw response bytes.</summary>
     private async ValueTask<ReadOnlyMemory<byte>> PostAsync(string path, JsonNode body, bool requireAuth, CancellationToken cancellationToken)
     {
         byte[] payload = JsonSerializer.SerializeToUtf8Bytes(body, JsonOpts);
@@ -202,7 +170,6 @@ public sealed class HttpConn : IConn, ITopologySource
         req.Headers.Accept.ParseAdd("application/json");
         if (requireAuth && _token is not null)
             req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _token);
-
         try
         {
             using var resp = await _client.SendAsync(req, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
@@ -222,13 +189,11 @@ public sealed class HttpConn : IConn, ITopologySource
             throw new RedDBException.ProtocolError($"{path} I/O: {ex.Message}", ex);
         }
     }
-
     private static string StripTrailingSlash(string s)
     {
         if (string.IsNullOrEmpty(s)) return s;
         return s.EndsWith('/') ? s.Substring(0, s.Length - 1) : s;
     }
-
     private static string? TextField(JsonNode? node, string name)
     {
         if (node is not JsonObject obj) return null;

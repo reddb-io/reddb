@@ -486,7 +486,6 @@ impl ParsedDecimal {
         } else if let Some(rest) = s.strip_prefix('+') {
             s = rest;
         }
-
         let (base, exponent) = split_exponent(s)?;
         let (int_part, frac_part) = split_decimal_base(base)?;
         if int_part.is_empty() && frac_part.is_empty() {
@@ -497,7 +496,6 @@ impl ParsedDecimal {
         {
             return None;
         }
-
         let mut digits = String::with_capacity(int_part.len() + frac_part.len());
         digits.push_str(int_part);
         digits.push_str(frac_part);
@@ -512,7 +510,6 @@ impl ParsedDecimal {
             scale,
         })
     }
-
     fn cmp_abs(&self, other: &Self) -> Ordering {
         if self.digits == "0" || other.digits == "0" {
             return (self.digits != "0").cmp(&(other.digits != "0"));
@@ -594,7 +591,6 @@ fn trim_decimal(digits: &mut String, scale: &mut i64) {
 mod tests {
     use super::*;
     use crate::value_codec;
-
     #[test]
     fn exact_decimals_compare_zero_and_exponents_without_expansion() {
         assert_eq!(compare_decimal_text("0", "0.0001"), Some(Ordering::Less));
@@ -611,7 +607,6 @@ mod tests {
             Some(Ordering::Equal)
         );
     }
-
     #[test]
     fn type_tag_delegates_to_registry() {
         let samples: &[Value] = &[
@@ -632,7 +627,6 @@ mod tests {
             assert_eq!(value_type_tag(v), value_codec::type_tag(v));
         }
     }
-
     #[test]
     fn cross_type_total_compare_is_total() {
         let pairs: &[(Value, Value)] = &[
@@ -644,7 +638,6 @@ mod tests {
             assert_ne!(total_compare_values(a, b), Ordering::Equal);
         }
     }
-
     #[test]
     fn same_type_partial_comparisons_cover_registered_orderings() {
         let pairs = [
@@ -673,13 +666,11 @@ mod tests {
             ),
             (Value::Uuid([1; 16]), Value::Uuid([2; 16]), Ordering::Less),
         ];
-
         for (left, right, expected) in pairs {
             assert_eq!(partial_compare_values(&left, &right), Some(expected));
             assert_eq!(total_compare_values(&left, &right), expected);
         }
     }
-
     #[test]
     fn numeric_cross_type_comparisons_use_numeric_value() {
         let pairs = [
@@ -722,12 +713,10 @@ mod tests {
                 Ordering::Greater,
             ),
         ];
-
         for (left, right, expected) in pairs {
             assert_eq!(partial_compare_values(&left, &right), Some(expected));
         }
     }
-
     #[test]
     fn values_compare_by_the_meaning_of_their_types() {
         use Ordering::*;
@@ -776,13 +765,9 @@ mod tests {
             (Value::Time(36_000_000), text("24:00:00"), Less),
         ] {
             let order = compare_by_type(&left, &right);
-            assert_eq!(order, Some(Some(expected)), "{left:?} and {right:?}");
+            assert_eq!(order, Some(Some(expected)));
             let order = compare_by_type(&right, &left);
-            assert_eq!(
-                order,
-                Some(Some(expected.reverse())),
-                "{right:?} and {left:?}"
-            );
+            assert_eq!(order, Some(Some(expected.reverse())));
         }
         for (left, right) in [
             (Value::Date(day), text("yesterday")),
@@ -791,11 +776,7 @@ mod tests {
             (Value::Time(1), text("not a time")),
             (Value::money("USD", 1, 0), Value::money("BRL", 1, 0)),
         ] {
-            assert_eq!(
-                compare_by_type(&left, &right),
-                Some(None),
-                "{left:?} and {right:?}"
-            );
+            assert_eq!(compare_by_type(&left, &right), Some(None));
         }
         for (left, right) in [
             (Value::Integer(9), text("50")),
@@ -803,14 +784,9 @@ mod tests {
             (Value::Boolean(true), text("true")),
             (Value::Null, Value::Date(day)),
         ] {
-            assert_eq!(
-                compare_by_type(&left, &right),
-                None,
-                "{left:?} and {right:?}"
-            );
+            assert_eq!(compare_by_type(&left, &right), None);
         }
     }
-
     #[test]
     fn a_number_next_to_a_moment_has_the_unit_of_its_size() {
         let now = Value::TimestampMs(1_797_992_857_367);
@@ -828,7 +804,7 @@ mod tests {
                 Value::UnsignedInteger(number as u64),
             ] {
                 let order = compare_by_type(&number, &now).flatten();
-                assert_eq!(order == Some(Ordering::Less), before, "{number:?}");
+                assert_eq!(order == Some(Ordering::Less), before);
             }
         }
         assert_eq!(
@@ -845,7 +821,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn text_is_read_as_the_type_of_the_column() {
         for (text, target, expected) in [
@@ -878,15 +853,8 @@ mod tests {
                 Value::DecimalText("0.00001".into()),
             ),
         ] {
-            assert_eq!(
-                text_as_type(text, target),
-                Some(expected),
-                "{text} as {target}"
-            );
-            assert!(
-                !is_unreadable(&Value::text(text), target),
-                "{text} as {target}"
-            );
+            assert_eq!(text_as_type(text, target), Some(expected));
+            assert!(!is_unreadable(&Value::text(text), target));
         }
         for (text, target) in [
             ("yesterday", DataType::Timestamp),
@@ -900,15 +868,11 @@ mod tests {
             ("10:00.5", DataType::Time),
             ("10:00:00.1234", DataType::Time),
         ] {
-            assert!(
-                is_unreadable(&Value::text(text), target),
-                "{text} as {target}"
-            );
+            assert!(is_unreadable(&Value::text(text), target));
         }
         assert!(!is_unreadable(&Value::text("10:00:00.5"), DataType::Time));
         assert!(!is_unreadable(&Value::text("anything"), DataType::Text));
     }
-
     fn samples(target: DataType) -> Option<([&'static str; 2], Option<&'static str>)> {
         Some(match target {
             DataType::Integer | DataType::BigInt => (["9", "10"], Some("many")),
@@ -971,7 +935,6 @@ mod tests {
             | DataType::BlobZstd => return None,
         })
     }
-
     #[test]
     fn every_type_has_a_rule_for_text() {
         let stored = |text: &str, target: DataType| {
@@ -987,25 +950,21 @@ mod tests {
             types += 1;
             let Some((texts, other)) = samples(target) else {
                 let unreadable = matches!(target, DataType::Array | DataType::Password);
-                assert_eq!(
-                    is_unreadable(&Value::text("a"), target),
-                    unreadable,
-                    "{target}"
-                );
+                assert_eq!(is_unreadable(&Value::text("a"), target), unreadable);
                 continue;
             };
             let values = texts.map(|text| stored(text, target));
-            assert_ne!(values[0], values[1], "{target}");
+            assert_ne!(values[0], values[1]);
             let [low, high] = [&values[0], &values[1]].map(value_to_canonical_key);
             if let (Some(low), Some(high), Some(Some(order))) =
                 (low, high, compare_by_type(&values[0], &values[1]))
             {
-                assert_eq!(order, low.cmp(&high), "{target}, order of the index");
+                assert_eq!(order, low.cmp(&high));
             }
             for (value, own) in values.iter().zip(0..2) {
                 for (text, position) in texts.iter().zip(0..2) {
                     let what = format!("{value:?} and '{text}'");
-                    assert!(!is_unreadable(&Value::text(*text), target), "{what}");
+                    assert!(!is_unreadable(&Value::text(*text), target));
                     let is_equal = Some(Some(Ordering::Equal));
                     match text_rule(target) {
                         TextRule::Value | TextRule::OneSpelling => {
@@ -1013,26 +972,25 @@ mod tests {
                             let order = compare_by_type(value, &read)
                                 .or_else(|| Some(partial_compare_values(value, &read)));
                             let is_same = order == is_equal || *value == read;
-                            assert_eq!(is_same, own == position, "{what}, read");
+                            assert_eq!(is_same, own == position);
                         }
                         TextRule::Text | TextRule::Before | TextRule::NoColumn => {
-                            assert_eq!(text_as_type(text, target), None, "{what}");
+                            assert_eq!(text_as_type(text, target), None);
                         }
                     }
                     if let Some(order) = compare_by_type(value, &Value::text(*text)) {
-                        assert_eq!(order == Some(Ordering::Equal), own == position, "{what}");
+                        assert_eq!(order == Some(Ordering::Equal), own == position);
                     }
                 }
             }
             if let Some(other) = other {
-                assert!(is_unreadable(&Value::text(other), target), "{target}");
+                assert!(is_unreadable(&Value::text(other), target));
                 let order = compare_by_type(&values[0], &Value::text(other));
-                assert!(matches!(order, None | Some(None)), "{target}: {order:?}");
+                assert!(matches!(order, None | Some(None)));
             }
         }
         assert_eq!(types, 57);
     }
-
     #[test]
     fn a_list_is_read_as_the_type_of_the_column() {
         use Ordering::Equal;
@@ -1056,8 +1014,8 @@ mod tests {
             (json("[1,2]"), list(&[1, 2]), Some(Equal)),
             (json("{\"a\":1}"), Value::text("{ \"a\" : 1 }"), Some(Equal)),
         ] {
-            assert_eq!(compare_by_type(&stored, &other), Some(order), "{other:?}");
-            assert_eq!(compare_by_type(&other, &stored), Some(order), "{other:?}");
+            assert_eq!(compare_by_type(&stored, &other), Some(order));
+            assert_eq!(compare_by_type(&other, &stored), Some(order));
         }
         for (literal, target, refused) in [
             (list(&[1, 2]), DataType::Vector, false),
@@ -1069,10 +1027,9 @@ mod tests {
             (json("[1]"), DataType::Array, true),
             (list(&[1]), DataType::Array, false),
         ] {
-            assert_eq!(is_unreadable(&literal, target), refused, "{literal:?}");
+            assert_eq!(is_unreadable(&literal, target), refused);
         }
     }
-
     #[test]
     fn references_and_schedules_compare_by_their_values() {
         use Ordering::*;
@@ -1099,7 +1056,7 @@ mod tests {
             (password("a"), password("b"), None),
             (password("a"), Value::text("***"), None),
         ] {
-            assert_eq!(compare_by_type(&left, &right), Some(order), "{right:?}");
+            assert_eq!(compare_by_type(&left, &right), Some(order));
         }
         for (value, target) in [
             (Value::PageRef(443), DataType::PageRef),
@@ -1107,15 +1064,10 @@ mod tests {
             (Value::Latitude(443_000_000), DataType::Latitude),
         ] {
             for other in [Value::Integer(443), Value::text("443")] {
-                assert_eq!(
-                    shared_number(&value, target),
-                    shared_number(&other, target),
-                    "{other:?} and {target}"
-                );
+                assert_eq!(shared_number(&value, target), shared_number(&other, target));
             }
         }
     }
-
     #[test]
     fn a_number_is_read_as_the_type_of_the_column() {
         for (number, target, expected) in [
@@ -1126,8 +1078,8 @@ mod tests {
             (Value::Integer(443), DataType::Port, Value::Port(443)),
             (Value::Integer(7), DataType::Text, Value::text("7")),
         ] {
-            assert_eq!(number_as_type(&number, target), Some(expected), "{target}");
-            assert!(!is_unreadable(&number, target), "{target}");
+            assert_eq!(number_as_type(&number, target), Some(expected));
+            assert!(!is_unreadable(&number, target));
         }
         for target in [
             DataType::Money,
@@ -1135,14 +1087,13 @@ mod tests {
             DataType::Ipv4,
             DataType::Semver,
         ] {
-            assert!(is_unreadable(&Value::Integer(7), target), "{target}");
+            assert!(is_unreadable(&Value::Integer(7), target));
         }
         assert_eq!(
             compare_by_type(&Value::money("USD", 5, 0), &Value::Integer(7)),
             Some(None)
         );
     }
-
     #[test]
     fn a_number_literal_finds_the_moments_of_its_unit() {
         let day_1960 = -315_619_200_000;
@@ -1160,11 +1111,10 @@ mod tests {
             (9_000, 9_000, Ordering::Equal),
             (10_000, 9_000, Ordering::Greater),
         ] {
-            let bound = number_as_moment(literal, DataType::TimestampMs).expect("a value");
+            let bound = number_as_moment(literal, DataType::TimestampMs).expect("");
             assert_eq!(
                 compare_by_type(&Value::TimestampMs(column), &bound),
-                Some(Some(order)),
-                "{column} and {literal}"
+                Some(Some(order))
             );
         }
         assert_eq!(
@@ -1172,7 +1122,6 @@ mod tests {
             Some(Value::Timestamp(1_748_736_000))
         );
     }
-
     #[test]
     fn equal_values_of_different_types_share_a_number() {
         use DataType::*;
@@ -1195,12 +1144,11 @@ mod tests {
             (Value::Integer(1_748_736_000), millisecond, TimestampMs),
         ] {
             let shared = shared_number(&left, target);
-            assert!(shared.is_some(), "{left:?}");
-            assert_eq!(shared, shared_number(&right, target), "{left:?}, {right:?}");
+            assert!(shared.is_some());
+            assert_eq!(shared, shared_number(&right, target));
         }
         assert_eq!(shared_number(&Value::text("many"), Integer), None);
     }
-
     #[test]
     fn nan_partial_compare_falls_back_to_total_tag_order() {
         assert_eq!(

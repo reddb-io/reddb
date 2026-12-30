@@ -1,30 +1,3 @@
-//! Live HTTP multi-node edge sync coordination for ADR 0089 Step 9.
-//!
-//! Coordinates the three runtime roles exposed under `/v1/edge/...`:
-//! - [`EdgeNodeRole::Cloud`]: terminal cloud custody receiver backed by
-//!   [`EdgeReceiver`] + [`RedDbEdgeStore`].
-//! - [`EdgeNodeRole::RedundantGateway`]: multi-node gateway coordinator
-//!   ([`LiveGatewayCoordinator`]) that synchronously replicates batches to peer
-//!   gateways over `/v1/edge/internal/streams/:device/:stream/replicate`,
-//!   fails closed with `503 EDGE_GATEWAY_QUORUM_UNAVAILABLE` whenever fewer
-//!   than `min_quorum_replicas` (`>= 2`) confirm durability, signs
-//!   [`CustodyTier::RedundantGateway`] receipts only on quorum, and drains
-//!   local backlog upstream to cloud, reclaiming local `RDES` payloads to
-//!   46-byte `RDED` tombstones ONLY after cryptographically verifying a
-//!   [`CustodyTier::Cloud`] receipt.
-//! - [`EdgeNodeRole::PeerRelay`]: non-authorizing forwarding peer
-//!   ([`LivePeerRelay`]) wrapping [`MeshPeerRelay`] with structurally NO
-//!   [`CustodyAuthority`]; buffers incoming [`RelayEnvelope`]s offline and
-//!   forwards them upstream to `/relay`, never issuing eviction receipts.
-//!
-//! # Back-of-the-envelope performance sketch (`STYLE.md` §6)
-//! - Gateway batch ingest: 1 local WAL commit (`BatchTransaction`) + `P`
-//!   bounded peer HTTP POSTs (`P = peers.len()`, bounded by `http_timeout_ms`)
-//!   + 1 Ed25519 sign (~40 us CPU).
-//! - Gateway cloud drain: `ceil(pending / batch_records_max)` upstream HTTP
-//!   POSTs + 1 Ed25519 verify + 1 atomic `BatchTransaction` per chunk rewriting
-//!   covered `RDES` payloads into 46-byte `RDED` tombstones.
-
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
@@ -47,23 +20,16 @@ use crate::edge_sync::receiver::{
 use crate::edge_sync::uploader::{EdgeUploadError, MeshPeerRelay};
 use crate::runtime::RedDBRuntime;
 
-/// Default minimum durable gateway replicas required before issuing a
-/// [`CustodyTier::RedundantGateway`] receipt.
 pub const DEFAULT_EDGE_GATEWAY_MIN_QUORUM: usize = 2;
 
-/// Default outbound peer/upstream HTTP timeout in milliseconds.
 pub const DEFAULT_EDGE_HTTP_TIMEOUT_MS: u64 = 3_000;
 
-/// Minimum allowed outbound edge HTTP timeout in milliseconds.
 pub const EDGE_HTTP_TIMEOUT_MS_MIN: u64 = 100;
 
-/// Maximum allowed outbound edge HTTP timeout in milliseconds.
 pub const EDGE_HTTP_TIMEOUT_MS_MAX: u64 = 60_000;
 
-/// Default maximum buffered envelopes held by a [`LivePeerRelay`].
 pub const DEFAULT_EDGE_RELAY_MAX_BUFFERED: usize = 256;
 
-/// Default maximum records per batch when draining gateway backlog to cloud.
 pub const DEFAULT_EDGE_DRAIN_BATCH_RECORDS: usize = 256;
 
 const EDGE_HTTP_RESPONSE_BYTES_MAX: u64 = 4 * 1024 * 1024;
@@ -80,20 +46,15 @@ const _: () = {
     assert!(EDGE_HTTP_RESPONSE_BYTES_MAX == 4 * 1024 * 1024);
 };
 
-/// Operational role played by a RedDB server's `/v1/edge/...` endpoints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EdgeNodeRole {
-    /// Terminal cloud custody receiver (`CustodyTier::Cloud`).
     #[default]
     Cloud,
-    /// Multi-node redundant gateway (`CustodyTier::RedundantGateway`, quorum >= 2).
     RedundantGateway,
-    /// Non-authorizing forwarding mesh peer relay (no custody authority).
     PeerRelay,
 }
 
 impl EdgeNodeRole {
-    /// Parse an [`EdgeNodeRole`] from `REDDB_EDGE_CUSTODY_TIER`.
     pub fn parse_env(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "cloud" => Ok(Self::Cloud),
@@ -105,8 +66,6 @@ impl EdgeNodeRole {
             )),
         }
     }
-
-    /// Return the canonical lowercase label for this node role.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cloud => "cloud",
@@ -116,8 +75,6 @@ impl EdgeNodeRole {
     }
 }
 
-/// Validated configuration for a RedDB server's ADR 0089 edge sync role,
-/// peer gateways, upstream cloud trust, and relay buffer capacity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeSyncServerConfig {
     pub role: EdgeNodeRole,
@@ -150,13 +107,9 @@ impl Default for EdgeSyncServerConfig {
 }
 
 impl EdgeSyncServerConfig {
-    /// Parse and validate an [`EdgeSyncServerConfig`] from process environment
-    /// variables (`REDDB_EDGE_*`, with `REDDB_NODE_ID` fallback for
-    /// `authority_id`). Fails fast on any invalid or incomplete configuration.
     pub fn from_env() -> Result<Self, String> {
         Self::from_env_lookup(|name| std::env::var(name).ok())
     }
-
     fn from_env_lookup<F>(lookup: F) -> Result<Self, String>
     where
         F: Fn(&str) -> Option<String>,
@@ -167,7 +120,6 @@ impl EdgeSyncServerConfig {
         };
         let authority_id = non_empty_env(&lookup, "REDDB_EDGE_AUTHORITY_ID")
             .or_else(|| non_empty_env(&lookup, "REDDB_NODE_ID"));
-
         let mut gateway_peers = Vec::new();
         if let Some(raw_peers) = non_empty_env(&lookup, "REDDB_EDGE_GATEWAY_PEERS") {
             for entry in raw_peers.split(',') {
@@ -180,41 +132,34 @@ impl EdgeSyncServerConfig {
                 gateway_peers.push(validate_http_base_url("REDDB_EDGE_GATEWAY_PEERS", trimmed)?);
             }
         }
-
         let gateway_min_quorum = match non_empty_env(&lookup, "REDDB_EDGE_GATEWAY_MIN_QUORUM") {
             Some(raw) => raw.parse::<usize>().map_err(|_| {
                 format!("REDDB_EDGE_GATEWAY_MIN_QUORUM `{raw}` must be a positive integer")
             })?,
             None => DEFAULT_EDGE_GATEWAY_MIN_QUORUM,
         };
-
         let upstream_url = match non_empty_env(&lookup, "REDDB_EDGE_UPSTREAM_URL") {
             Some(raw) => Some(validate_http_base_url("REDDB_EDGE_UPSTREAM_URL", &raw)?),
             None => None,
         };
-
         let upstream_cloud_keys = match non_empty_env(&lookup, "REDDB_EDGE_UPSTREAM_CLOUD_KEYS") {
             Some(raw) => parse_upstream_cloud_keys(&raw)?,
             None => BTreeMap::new(),
         };
-
         let peer_token = non_empty_env(&lookup, "REDDB_EDGE_PEER_TOKEN");
         let upstream_token = non_empty_env(&lookup, "REDDB_EDGE_UPSTREAM_TOKEN");
-
         let http_timeout_ms = match non_empty_env(&lookup, "REDDB_EDGE_HTTP_TIMEOUT_MS") {
             Some(raw) => raw.parse::<u64>().map_err(|_| {
                 format!("REDDB_EDGE_HTTP_TIMEOUT_MS `{raw}` must be an unsigned integer")
             })?,
             None => DEFAULT_EDGE_HTTP_TIMEOUT_MS,
         };
-
         let relay_max_buffered = match non_empty_env(&lookup, "REDDB_EDGE_RELAY_MAX_BUFFERED") {
             Some(raw) => raw.parse::<usize>().map_err(|_| {
                 format!("REDDB_EDGE_RELAY_MAX_BUFFERED `{raw}` must be a positive integer")
             })?,
             None => DEFAULT_EDGE_RELAY_MAX_BUFFERED,
         };
-
         let config = Self {
             role,
             authority_id,
@@ -230,9 +175,6 @@ impl EdgeSyncServerConfig {
         config.validate()?;
         Ok(config)
     }
-
-    /// Validate all fields and role-specific invariants, returning normalized
-    /// peer and upstream URLs.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(authority_id) = &self.authority_id {
             validate_edge_identifier("authority_id", authority_id)
@@ -277,9 +219,6 @@ impl EdgeSyncServerConfig {
         let _ = self.build_upstream_cloud_trust()?;
         Ok(())
     }
-
-    /// Construct a cloud-only [`CustodyTrustPolicy`] (`allow_gateway_custody == false`)
-    /// from [`Self::upstream_cloud_keys`], or `None` when no cloud keys are configured.
     pub fn build_upstream_cloud_trust(&self) -> Result<Option<CustodyTrustPolicy>, String> {
         if self.upstream_cloud_keys.is_empty() {
             return Ok(None);
@@ -298,8 +237,6 @@ impl EdgeSyncServerConfig {
     }
 }
 
-/// Apply validated `REDDB_EDGE_*` environment configuration to a
-/// [`crate::server::RedDBServer`] during CLI bootstrap.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn apply_edge_sync_config_from_env(
     server: &mut crate::server::RedDBServer,
@@ -309,8 +246,6 @@ pub(crate) fn apply_edge_sync_config_from_env(
     Ok(())
 }
 
-/// Errors produced by [`LiveGatewayCoordinator`], [`LivePeerRelay`], and
-/// [`EdgeSyncService`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EdgeCoordinatorError {
     Receiver(EdgeReceiverError),
@@ -402,7 +337,6 @@ impl From<EdgeSyncError> for EdgeCoordinatorError {
     }
 }
 
-/// Bounded HTTP response read by [`HttpEdgeClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeHttpReply {
     pub status: u16,
@@ -418,7 +352,6 @@ struct EintrRetryConnector {
 
 impl ureq::unversioned::transport::Connector<()> for EintrRetryConnector {
     type Out = EintrRetryTransport;
-
     fn connect(
         &self,
         details: &ureq::unversioned::transport::ConnectionDetails,
@@ -458,7 +391,6 @@ impl ureq::unversioned::transport::Transport for EintrRetryTransport {
     fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
         self.inner.buffers()
     }
-
     fn transmit_output(
         &mut self,
         amount: usize,
@@ -466,7 +398,6 @@ impl ureq::unversioned::transport::Transport for EintrRetryTransport {
     ) -> Result<(), ureq::Error> {
         self.inner.transmit_output(amount, timeout)
     }
-
     fn await_input(
         &mut self,
         timeout: ureq::unversioned::transport::NextTimeout,
@@ -488,28 +419,20 @@ impl ureq::unversioned::transport::Transport for EintrRetryTransport {
             "socket read interrupted repeatedly (EINTR)",
         )))
     }
-
     fn is_open(&mut self) -> bool {
         self.inner.is_open()
     }
-
     fn is_tls(&self) -> bool {
         self.inner.is_tls()
     }
 }
 
-/// Bounded synchronous HTTP client used by gateways (for peer replication and
-/// cloud drain) and peer relays (for upstream forwarding).
 #[derive(Clone, Debug)]
 pub struct HttpEdgeClient {
     agent: ureq::Agent,
 }
 
 impl HttpEdgeClient {
-    /// Build a bounded [`HttpEdgeClient`] with `max_redirects(0)`,
-    /// `http_status_as_error(false)`, per-phase timeout `timeout_ms`, and
-    /// in-place transport-level `EINTR` retries that never replay an already
-    /// sent HTTP request.
     pub fn new(timeout_ms: u64) -> Self {
         let clamped = timeout_ms.clamp(EDGE_HTTP_TIMEOUT_MS_MIN, EDGE_HTTP_TIMEOUT_MS_MAX);
         let timeout = Duration::from_millis(clamped);
@@ -528,9 +451,6 @@ impl HttpEdgeClient {
         );
         Self { agent }
     }
-
-    /// Perform a bounded `GET` request forwarding `X-RedDB-Tenant` and optional
-    /// `Authorization`.
     pub fn get_json(
         &self,
         url: &str,
@@ -548,9 +468,6 @@ impl HttpEdgeClient {
         let mut response = request.call().map_err(|err| err.to_string())?;
         read_bounded_reply_raw(&mut response)
     }
-
-    /// Perform a bounded `POST` request with a JSON payload forwarding
-    /// `X-RedDB-Tenant` and optional `Authorization`.
     pub fn post_json(
         &self,
         url: &str,
@@ -605,7 +522,6 @@ fn read_bounded_body_retry_eintr<R: Read>(
     }
 }
 
-/// Outcome of a quorum-durable [`LiveGatewayCoordinator::ingest_batch`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveGatewayIngestOutcome {
     pub accepted_records: usize,
@@ -618,7 +534,6 @@ pub struct LiveGatewayIngestOutcome {
     pub receipt: CustodyReceipt,
 }
 
-/// Outcome of draining local gateway backlog upstream to cloud.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveGatewayDrainOutcome {
     pub forwarded_records: usize,
@@ -627,7 +542,6 @@ pub struct LiveGatewayDrainOutcome {
     pub cloud_receipt: Option<CustodyReceipt>,
 }
 
-/// Multi-node HTTP redundant gateway coordinator (ADR 0089 Step 9).
 #[derive(Debug)]
 pub struct LiveGatewayCoordinator {
     store: RedDbEdgeStore,
@@ -642,7 +556,6 @@ pub struct LiveGatewayCoordinator {
 }
 
 impl LiveGatewayCoordinator {
-    /// Construct a validated [`LiveGatewayCoordinator`].
     pub fn new(
         store: RedDbEdgeStore,
         authority: CustodyAuthority,
@@ -692,19 +605,12 @@ impl LiveGatewayCoordinator {
             http_client: HttpEdgeClient::new(config.http_timeout_ms),
         })
     }
-
-    /// Borrow the durable gateway [`CustodyAuthority`].
     pub const fn authority(&self) -> &CustodyAuthority {
         &self.authority
     }
-
-    /// Borrow the local [`RedDbEdgeStore`].
     pub const fn store(&self) -> &RedDbEdgeStore {
         &self.store
     }
-
-    /// Commit `batch` locally for an internal peer-gateway replication call.
-    /// Never fans out to peers and never signs a custody receipt.
     pub fn commit_internal_replica(
         &self,
         caller_tenant: &str,
@@ -717,8 +623,6 @@ impl LiveGatewayCoordinator {
             .store
             .commit_batch(&batch.stream, &batch.records, now_ms)?)
     }
-
-    /// Return this node's local [`StreamStatus`] without fanning out to peers.
     pub fn local_status(
         &self,
         caller_tenant: &str,
@@ -728,11 +632,6 @@ impl LiveGatewayCoordinator {
         ensure_tenant_matches(caller_tenant, stream)?;
         Ok(self.store.stream_status(stream)?)
     }
-
-    /// Commit `batch` locally, replicate synchronously to peer gateways, fail
-    /// closed with `503 EDGE_GATEWAY_QUORUM_UNAVAILABLE` if fewer than
-    /// `min_quorum_replicas` confirm durability, and sign a
-    /// [`CustodyTier::RedundantGateway`] Ed25519 receipt only on quorum.
     pub fn ingest_batch(
         &self,
         caller_tenant: &str,
@@ -742,11 +641,8 @@ impl LiveGatewayCoordinator {
     ) -> Result<LiveGatewayIngestOutcome, EdgeCoordinatorError> {
         batch.validate()?;
         ensure_tenant_matches(caller_tenant, &batch.stream)?;
-        // Validate local conflicts/window bounds before fanning out to peers so
-        // tampered or out-of-window batches fail fast without mutating peers.
         self.store
             .validate_batch_against_store(&batch.stream, &batch.records, now_ms)?;
-
         let batch_json = ::serde_json::to_vec(&batch.to_json_value()?).map_err(|err| {
             EdgeCoordinatorError::Receiver(EdgeReceiverError::StoreUnavailable {
                 reason: format!("failed to serialize gateway replication batch: {err}"),
@@ -754,7 +650,6 @@ impl LiveGatewayCoordinator {
         })?;
         let auth_header = self.peer_auth_header.as_deref().or(caller_auth_header);
         let replicate_path = internal_replicate_path(&batch.stream);
-
         let mut peer_acked = Vec::with_capacity(self.peers.len());
         for peer in &self.peers {
             let url = format!("{peer}{replicate_path}");
@@ -776,8 +671,6 @@ impl LiveGatewayCoordinator {
                 _ => {}
             }
         }
-
-        // Fail closed before mutating local disk if quorum cannot be reached.
         let potential_replicas = 1usize.saturating_add(peer_acked.len());
         if potential_replicas < self.min_quorum_replicas {
             return Err(EdgeCoordinatorError::GatewayQuorumUnavailable {
@@ -785,17 +678,14 @@ impl LiveGatewayCoordinator {
                 required_replicas: self.min_quorum_replicas,
             });
         }
-
         let local_commit = self
             .store
             .commit_batch(&batch.stream, &batch.records, now_ms)?;
         let local_accepted = local_commit.accepted_records;
         let local_deduplicated = local_commit.deduplicated_records;
-
         let mut acked = Vec::with_capacity(1 + peer_acked.len());
         acked.push(local_commit);
         acked.extend(peer_acked);
-
         self.finalize_quorum_receipt(
             &batch.stream,
             acked,
@@ -804,7 +694,6 @@ impl LiveGatewayCoordinator {
             now_ms,
         )
     }
-
     fn finalize_quorum_receipt(
         &self,
         stream: &StreamIdentity,
@@ -819,7 +708,6 @@ impl LiveGatewayCoordinator {
                 required_replicas: self.min_quorum_replicas,
             });
         }
-
         acked.sort_by(|a, b| b.contiguous_seq.cmp(&a.contiguous_seq));
         let quorum_outcome = &acked[self.min_quorum_replicas - 1];
         let quorum_contiguous_seq = quorum_outcome.contiguous_seq;
@@ -855,7 +743,6 @@ impl LiveGatewayCoordinator {
             CustodyTier::RedundantGateway,
             "invariant: gateway coordinator always signs RedundantGateway receipts"
         );
-
         Ok(LiveGatewayIngestOutcome {
             accepted_records,
             deduplicated_records,
@@ -867,11 +754,6 @@ impl LiveGatewayCoordinator {
             receipt,
         })
     }
-
-    /// Query local and peer internal status endpoints and return the
-    /// `min_quorum`-th highest `contiguous_seq`, failing closed with
-    /// `503 EDGE_GATEWAY_QUORUM_UNAVAILABLE` if fewer than
-    /// `min_quorum_replicas` respond.
     pub fn quorum_status(
         &self,
         caller_tenant: &str,
@@ -880,14 +762,11 @@ impl LiveGatewayCoordinator {
     ) -> Result<StreamStatus, EdgeCoordinatorError> {
         stream.validate()?;
         ensure_tenant_matches(caller_tenant, stream)?;
-
         let local = self.store.stream_status(stream)?;
         let auth_header = self.peer_auth_header.as_deref().or(caller_auth_header);
         let status_path = internal_status_path(stream);
-
         let mut statuses = Vec::with_capacity(1 + self.peers.len());
         statuses.push(local);
-
         for peer in &self.peers {
             let url = format!("{peer}{status_path}");
             let reply = match self.http_client.get_json(&url, caller_tenant, auth_header) {
@@ -904,14 +783,12 @@ impl LiveGatewayCoordinator {
                 _ => {}
             }
         }
-
         if statuses.len() < self.min_quorum_replicas {
             return Err(EdgeCoordinatorError::GatewayQuorumUnavailable {
                 acked_replicas: statuses.len(),
                 required_replicas: self.min_quorum_replicas,
             });
         }
-
         statuses.sort_by(|a, b| b.last_contiguous_seq.cmp(&a.last_contiguous_seq));
         let quorum_status = &statuses[self.min_quorum_replicas - 1];
         let last_contact_ms = statuses
@@ -927,13 +804,6 @@ impl LiveGatewayCoordinator {
             read_only: true,
         })
     }
-
-    /// Drain local un-reclaimed samples (`sequence > cloud_acked_seq`) to the
-    /// configured upstream cloud receiver (works even while peer gateways are
-    /// dead). Verifies every returned [`CustodyReceipt`] against the pinned
-    /// cloud-only [`CustodyTrustPolicy`] and asserts
-    /// `custody_tier == CustodyTier::Cloud` BEFORE calling
-    /// [`RedDbEdgeStore::record_cloud_ack_and_reclaim`].
     pub fn drain_stream_to_cloud(
         &self,
         caller_tenant: &str,
@@ -949,7 +819,6 @@ impl LiveGatewayCoordinator {
                 max_records: EDGE_BATCH_RECORDS_MAX,
             }));
         }
-
         let (Some(upstream_url), Some(cloud_trust)) = (&self.upstream_url, &self.cloud_trust)
         else {
             return Err(EdgeCoordinatorError::UpstreamTrustUnconfigured);
@@ -958,14 +827,12 @@ impl LiveGatewayCoordinator {
             !cloud_trust.allow_gateway_custody(),
             "invariant: gateway cloud drain trust policy forbids gateway custody"
         );
-
         let auth_header = self.upstream_auth_header.as_deref().or(caller_auth_header);
         let upload_url = format!("{upstream_url}{}", stream_batches_path(stream));
         let mut cursor_seq = self.store.cloud_acked_seq(stream)?;
         let mut forwarded_records = 0usize;
         let mut reclaimed_records = 0usize;
         let mut last_cloud_receipt = None;
-
         loop {
             let chunk =
                 self.store
@@ -984,7 +851,6 @@ impl LiveGatewayCoordinator {
                     reason: format!("failed to encode cloud drain batch: {err}"),
                 })
             })?;
-
             let reply = self
                 .http_client
                 .post_json(&upload_url, caller_tenant, auth_header, &batch_bytes)
@@ -995,20 +861,17 @@ impl LiveGatewayCoordinator {
                 CustodyTier::Cloud,
                 "invariant: gateway payload reclamation requires verified CustodyTier::Cloud"
             );
-
             let reclaimed = self
                 .store
                 .record_cloud_ack_and_reclaim(stream, receipt.payload.contiguous_seq)?;
             forwarded_records = forwarded_records.saturating_add(chunk_len);
             reclaimed_records = reclaimed_records.saturating_add(reclaimed);
             last_cloud_receipt = Some(receipt);
-
             if chunk_last_seq == u64::MAX {
                 break;
             }
             cursor_seq = chunk_last_seq;
         }
-
         let cloud_acked_seq = self.store.cloud_acked_seq(stream)?;
         Ok(LiveGatewayDrainOutcome {
             forwarded_records,
@@ -1019,8 +882,6 @@ impl LiveGatewayCoordinator {
     }
 }
 
-/// Non-evicting outcome returned by [`LivePeerRelay::accept_and_maybe_forward`].
-/// Structurally carries NO [`CustodyReceipt`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveRelayAcceptOutcome {
     pub relay_peer_id: String,
@@ -1032,8 +893,6 @@ pub struct LiveRelayAcceptOutcome {
     pub buffered_batches: usize,
 }
 
-/// Non-evicting outcome returned by [`LivePeerRelay::drain_stream`].
-/// Structurally carries NO [`CustodyReceipt`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveRelayDrainOutcome {
     pub relay_peer_id: String,
@@ -1043,10 +902,6 @@ pub struct LiveRelayDrainOutcome {
     pub remaining_buffered: usize,
 }
 
-/// Non-authorizing HTTP peer relay wrapping [`MeshPeerRelay`].
-///
-/// Structurally holds NO [`CustodyAuthority`] and NO signing key, making it
-/// impossible to forge or emit eviction-authorizing custody receipts.
 #[derive(Debug)]
 pub struct LivePeerRelay {
     relay: MeshPeerRelay,
@@ -1056,7 +911,6 @@ pub struct LivePeerRelay {
 }
 
 impl LivePeerRelay {
-    /// Construct a validated [`LivePeerRelay`].
     pub fn new(
         relay_peer_id: &str,
         config: &EdgeSyncServerConfig,
@@ -1084,11 +938,6 @@ impl LivePeerRelay {
             http_client: HttpEdgeClient::new(config.http_timeout_ms),
         })
     }
-
-    /// Accept a non-evicting [`RelayEnvelope`], buffer it locally, and attempt
-    /// a best-effort upstream `/relay` forward (popping only on successful
-    /// upstream delivery). Always returns `authorizes_eviction = false` and
-    /// NEVER a [`CustodyReceipt`].
     pub fn accept_and_maybe_forward(
         &self,
         caller_tenant: &str,
@@ -1104,7 +953,6 @@ impl LivePeerRelay {
                 },
             ));
         }
-
         let accept = self
             .relay
             .accept_relayed_envelope(envelope)
@@ -1117,7 +965,6 @@ impl LivePeerRelay {
             .hop_count
             .checked_add(1)
             .expect("invariant: accepted relay envelope hop_count < EDGE_RELAY_MAX_HOPS");
-
         let forwarded_count = match &self.upstream_url {
             Some(upstream_url) => self
                 .relay
@@ -1135,7 +982,6 @@ impl LivePeerRelay {
                 .unwrap_or(0),
             None => 0,
         };
-
         Ok(LiveRelayAcceptOutcome {
             relay_peer_id: accept.relay_peer_id,
             hop_count: next_hop_count,
@@ -1146,10 +992,6 @@ impl LivePeerRelay {
             buffered_batches: self.relay.buffered_count(),
         })
     }
-
-    /// Flush buffered [`RelayEnvelope`]s matching `stream` to the configured
-    /// upstream `/relay` endpoint, failing with `503` while retaining buffered
-    /// envelopes if upstream is unreachable.
     pub fn drain_stream(
         &self,
         caller_tenant: &str,
@@ -1161,7 +1003,6 @@ impl LivePeerRelay {
         let Some(upstream_url) = &self.upstream_url else {
             return Err(EdgeCoordinatorError::UpstreamUnconfigured);
         };
-
         let mut last_error: Option<EdgeCoordinatorError> = None;
         let forwarded_batches = match self.relay.forward_matching_with(Some(stream), |env| {
             match self.post_envelope_upstream(upstream_url, caller_tenant, env, caller_auth_header)
@@ -1184,7 +1025,6 @@ impl LivePeerRelay {
                 });
             }
         };
-
         Ok(LiveRelayDrainOutcome {
             relay_peer_id: self.relay.relay_peer_id().to_string(),
             status: RelayStatus::ForwardedOnly,
@@ -1193,7 +1033,6 @@ impl LivePeerRelay {
             remaining_buffered: self.relay.buffered_count(),
         })
     }
-
     fn post_envelope_upstream(
         &self,
         upstream_url: &str,
@@ -1229,7 +1068,6 @@ impl LivePeerRelay {
     }
 }
 
-/// Active edge synchronization service bound to a `RedDBServer`.
 #[derive(Clone, Debug)]
 pub enum EdgeSyncService {
     Cloud(Arc<EdgeReceiver<RedDbEdgeStore>>),
@@ -1238,7 +1076,6 @@ pub enum EdgeSyncService {
 }
 
 impl EdgeSyncService {
-    /// Initialize the [`EdgeSyncService`] matching `config.role`.
     pub fn init(
         runtime: &RedDBRuntime,
         config: &EdgeSyncServerConfig,
@@ -1477,7 +1314,6 @@ fn verify_upstream_cloud_reply(
             });
         }
     }
-
     let parsed: SerdeValue = ::serde_json::from_slice(&reply.body).map_err(|err| {
         EdgeCoordinatorError::UpstreamReceiptInvalid {
             reason: format!("upstream cloud returned invalid JSON: {err}"),
@@ -1586,12 +1422,10 @@ mod tests {
     use super::*;
     use crate::edge_sync::uploader::EDGE_RELAY_MAX_HOPS;
     use ed25519_dalek::SigningKey;
-
     fn sample_key_hex(seed_byte: u8) -> String {
         let sk = SigningKey::from_bytes(&[seed_byte; 32]);
         hex::encode(sk.verifying_key().to_bytes())
     }
-
     fn lookup_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| {
             pairs
@@ -1600,7 +1434,6 @@ mod tests {
                 .map(|(_, v)| (*v).to_string())
         }
     }
-
     #[test]
     fn config_env_parsing_validates_roles_urls_quorum_and_cloud_keys() {
         let default_cfg = EdgeSyncServerConfig::from_env_lookup(lookup_from(&[]))
@@ -1612,7 +1445,6 @@ mod tests {
             default_cfg.relay_max_buffered,
             DEFAULT_EDGE_RELAY_MAX_BUFFERED
         );
-
         let key_hex = sample_key_hex(7);
         let keys_env = format!("cloud-k-1={key_hex}");
         let gw_cfg = EdgeSyncServerConfig::from_env_lookup(lookup_from(&[
@@ -1639,7 +1471,6 @@ mod tests {
             .expect("build trust")
             .expect("non-empty cloud trust");
         assert!(!trust.allow_gateway_custody());
-
         let relay_cfg = EdgeSyncServerConfig::from_env_lookup(lookup_from(&[
             ("REDDB_EDGE_CUSTODY_TIER", "peer_relay"),
             ("REDDB_EDGE_AUTHORITY_ID", "relay-edge-1"),
@@ -1649,7 +1480,6 @@ mod tests {
         assert_eq!(relay_cfg.role.as_str(), "peer_relay");
         assert_eq!(EDGE_RELAY_MAX_HOPS, 8);
     }
-
     #[test]
     fn config_env_parsing_rejects_invalid_tier_quorum_userinfo_and_bounds() {
         assert!(EdgeSyncServerConfig::from_env_lookup(lookup_from(&[(
@@ -1657,23 +1487,17 @@ mod tests {
             "unknown_tier",
         )]))
         .is_err());
-
-        // RedundantGateway with 0 peers cannot meet min_quorum=2.
         assert!(EdgeSyncServerConfig::from_env_lookup(lookup_from(&[(
             "REDDB_EDGE_CUSTODY_TIER",
             "gateway",
         )]))
         .is_err());
-
-        // RedundantGateway with min_quorum=1 must fail fast.
         assert!(EdgeSyncServerConfig::from_env_lookup(lookup_from(&[
             ("REDDB_EDGE_CUSTODY_TIER", "gateway"),
             ("REDDB_EDGE_GATEWAY_PEERS", "http://127.0.0.1:5002"),
             ("REDDB_EDGE_GATEWAY_MIN_QUORUM", "1"),
         ]))
         .is_err());
-
-        // Embedded userinfo `@` in peer or upstream URL must fail fast.
         assert!(EdgeSyncServerConfig::from_env_lookup(lookup_from(&[
             ("REDDB_EDGE_CUSTODY_TIER", "gateway"),
             (
@@ -1687,8 +1511,6 @@ mod tests {
             "http://secret@127.0.0.1:5000",
         )]))
         .is_err());
-
-        // Out-of-range timeout and zero relay buffer must fail fast.
         assert!(EdgeSyncServerConfig::from_env_lookup(lookup_from(&[(
             "REDDB_EDGE_HTTP_TIMEOUT_MS",
             "50",
@@ -1700,7 +1522,6 @@ mod tests {
         )]))
         .is_err());
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn apply_edge_sync_config_from_env_wires_default_server_cleanly() {
@@ -1708,7 +1529,6 @@ mod tests {
         let mut server = crate::server::RedDBServer::new(runtime);
         apply_edge_sync_config_from_env(&mut server).expect("apply default env edge config");
     }
-
     #[test]
     fn read_bounded_body_retries_eintr_in_place_and_enforces_byte_limit() {
         struct InterruptedReader<'a> {
@@ -1716,7 +1536,6 @@ mod tests {
             pos: usize,
             next_is_eintr: bool,
         }
-
         impl Read for InterruptedReader<'_> {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
                 if self.pos >= self.data.len() {
@@ -1736,7 +1555,6 @@ mod tests {
                 Ok(take)
             }
         }
-
         let payload = br#"{"forwarded_records":4,"reclaimed_records":4}"#;
         let mut reader = InterruptedReader {
             data: payload,
@@ -1746,7 +1564,6 @@ mod tests {
         let out = read_bounded_body_retry_eintr(&mut reader, 128)
             .expect("EINTR during body read must continue without failing");
         assert_eq!(out, payload);
-
         let mut capped = InterruptedReader {
             data: payload,
             pos: 0,
@@ -1757,12 +1574,10 @@ mod tests {
             "body exceeding max_bytes must fail closed"
         );
     }
-
     #[test]
     fn eintr_retry_transport_retries_await_input_in_place_without_replaying() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use ureq::unversioned::transport::{Buffers, LazyBuffers, NextTimeout, Transport};
-
         #[derive(Debug)]
         struct InterruptedTransport {
             buffers: LazyBuffers,
@@ -1771,12 +1586,10 @@ mod tests {
             delivered: bool,
             await_calls: Arc<AtomicUsize>,
         }
-
         impl Transport for InterruptedTransport {
             fn buffers(&mut self) -> &mut dyn Buffers {
                 &mut self.buffers
             }
-
             fn transmit_output(
                 &mut self,
                 _amount: usize,
@@ -1784,7 +1597,6 @@ mod tests {
             ) -> Result<(), ureq::Error> {
                 Ok(())
             }
-
             fn await_input(&mut self, _timeout: NextTimeout) -> Result<bool, ureq::Error> {
                 self.await_calls.fetch_add(1, Ordering::Relaxed);
                 if self.remaining_eintr > 0 {
@@ -1803,12 +1615,10 @@ mod tests {
                 self.buffers.input_appended(self.payload.len());
                 Ok(true)
             }
-
             fn is_open(&mut self) -> bool {
                 true
             }
         }
-
         let timeout = NextTimeout {
             after: ureq::unversioned::transport::time::Duration::NotHappening,
             reason: ureq::Timeout::Global,
@@ -1829,7 +1639,6 @@ mod tests {
         );
         assert_eq!(transport.buffers().input(), b"HTTP/1.1 200 OK\r\n\r\n");
         assert_eq!(calls.load(Ordering::Relaxed), 4);
-
         let stuck_calls = Arc::new(AtomicUsize::new(0));
         let mut stuck = EintrRetryTransport::new(Box::new(InterruptedTransport {
             buffers: LazyBuffers::new(128, 128),

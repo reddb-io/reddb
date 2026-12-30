@@ -1,6 +1,10 @@
 use super::ask_pipeline::partial_top_k;
 use super::record_search::runtime_any_record_from_entity_ref;
 use super::*;
+use crate::catalog::CollectionModel;
+use crate::runtime::impl_core::SnapshotContext;
+use crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver;
+use crate::storage::unified::UnifiedStore;
 use reddb_rql::ast::Expr;
 
 pub(super) fn expr_references_update_column(
@@ -83,8 +87,8 @@ pub(super) fn field_ref_matches_update_column(
 pub(super) struct UpdatePreImages<'a> {
     runtime: &'a RedDBRuntime,
     table: &'a str,
-    store: Arc<crate::storage::unified::UnifiedStore>,
-    shared: Option<crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver>,
+    store: Arc<UnifiedStore>,
+    shared: Option<TableRowMvccReadResolver>,
 }
 
 #[cfg(test)]
@@ -101,18 +105,14 @@ impl<'a> UpdatePreImages<'a> {
             shared: Self::latest_committed(runtime)?,
         })
     }
-
-    fn latest_committed(
-        runtime: &RedDBRuntime,
-    ) -> RedDBResult<Option<crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver>>
-    {
+    fn latest_committed(runtime: &RedDBRuntime) -> RedDBResult<Option<TableRowMvccReadResolver>> {
         let Some(base) = crate::runtime::impl_core::capture_current_snapshot() else {
             return Ok(None);
         };
         #[cfg(test)]
         PRE_IMAGE_SNAPSHOTS.with(|count| count.set(count.get() + 1));
         let snapshot = base.manager.fresh_read_snapshot();
-        let ctx = crate::runtime::impl_core::SnapshotContext {
+        let ctx = SnapshotContext {
             branch: runtime.vcs_branch_read_view(&snapshot, None)?,
             snapshot,
             manager: Arc::clone(&base.manager),
@@ -121,11 +121,8 @@ impl<'a> UpdatePreImages<'a> {
             hidden_writers_only: false,
             serializable_reader: base.serializable_reader,
         };
-        Ok(Some(
-            crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver::captured(Some(ctx)),
-        ))
+        Ok(Some(TableRowMvccReadResolver::captured(Some(ctx))))
     }
-
     pub(super) fn read(
         &self,
         logical_id: EntityId,
@@ -160,7 +157,7 @@ impl<'a> UpdatePreImages<'a> {
 
 pub(super) struct RowsOfTransaction<'a> {
     table: &'a str,
-    store: Arc<crate::storage::unified::UnifiedStore>,
+    store: Arc<UnifiedStore>,
     seen: crate::runtime::table_row_mvcc_resolver::TableRowMvccReadResolver,
 }
 
@@ -178,7 +175,6 @@ impl<'a> RowsOfTransaction<'a> {
             ),
         })
     }
-
     pub(super) fn came_later(&self, version: &UnifiedEntity) -> RedDBResult<bool> {
         if self.seen.resolve_candidate(version).is_some() {
             return Ok(false);
@@ -208,15 +204,13 @@ pub(super) fn update_cdc_item_kind(
         EntityData::Edge(_) => return "edge",
         _ => {}
     }
-
     match runtime
         .db()
         .collection_contract_arc(collection)
         .map(|contract| contract.declared_model)
     {
-        Some(crate::catalog::CollectionModel::Document) => "document",
-        Some(crate::catalog::CollectionModel::KV)
-        | Some(crate::catalog::CollectionModel::VAULT) => "kv",
+        Some(CollectionModel::Document) => "document",
+        Some(CollectionModel::KV) | Some(CollectionModel::VAULT) => "kv",
         _ => "row",
     }
 }
@@ -237,9 +231,7 @@ pub(super) fn ordered_update_target_ids(
     let key_count = entity_ids
         .len()
         .checked_mul(order_by.len())
-        .ok_or_else(|| {
-            RedDBError::Query("UPDATE ordering key count exceeds addressable memory".into())
-        })?;
+        .ok_or_else(|| RedDBError::query("UPDATE ordering key count exceeds addressable memory"))?;
     let mut keys = Vec::with_capacity(key_count);
     let mut targets = Vec::with_capacity(entity_ids.len());
     let mut budget_failure = None;
@@ -382,12 +374,11 @@ pub(super) fn update_order_value(entity: &UnifiedEntity, field: &FieldRef) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn counters(rows: usize) -> RedDBRuntime {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE counters (id INTEGER, n INTEGER)");
         let values: Vec<_> = (0..rows).map(|id| format!("({id}, 0)")).collect();
         runtime.exec(&format!(
@@ -396,20 +387,16 @@ mod tests {
         ));
         runtime
     }
-
     fn values(runtime: &RedDBRuntime) -> Vec<i64> {
         runtime
-            .exec("SELECT n FROM counters ORDER BY id")
-            .result
-            .records
+            .rows("SELECT n FROM counters ORDER BY id")
             .iter()
             .map(|row| match row.get("n") {
                 Some(Value::Integer(n)) => *n,
-                other => panic!("unexpected value {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect()
     }
-
     #[test]
     fn an_update_of_many_rows_takes_one_snapshot_to_read_them() {
         let runtime = counters(400);
@@ -417,15 +404,10 @@ mod tests {
             let before = PRE_IMAGE_SNAPSHOTS.with(std::cell::Cell::get);
             let update = runtime.exec("UPDATE counters SET n = n + 1");
             assert_eq!(update.affected_rows, 400);
-            assert_eq!(
-                PRE_IMAGE_SNAPSHOTS.with(std::cell::Cell::get) - before,
-                1,
-                "round {round}"
-            );
+            assert_eq!(PRE_IMAGE_SNAPSHOTS.with(std::cell::Cell::get) - before, 1);
             assert_eq!(values(&runtime), vec![round; 400]);
         }
     }
-
     #[test]
     fn an_update_in_a_transaction_reads_its_own_rows_after_a_savepoint() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -453,7 +435,6 @@ mod tests {
         clear_current_connection_id();
         assert_eq!(values(&runtime), expected);
     }
-
     #[test]
     fn writers_of_the_same_rows_lose_no_update() {
         const ROWS: usize = 60;
@@ -473,7 +454,7 @@ mod tests {
                             let transaction = statement % 2 == 0;
                             let run = |sql: &str| runtime.execute_query(sql);
                             if transaction {
-                                run("BEGIN").expect("begin");
+                                run("BEGIN").expect("");
                             }
                             let mut result =
                                 run("UPDATE counters SET n = n + 1").map(|r| r.affected_rows);
@@ -485,10 +466,7 @@ mod tests {
                             }
                             match result {
                                 Ok(rows) => committed.push((writer, statement, rows)),
-                                Err(error) => assert!(
-                                    error.to_string().contains("conflict"),
-                                    "unexpected error: {error}"
-                                ),
+                                Err(error) => assert!(error.to_string().contains("conflict")),
                             }
                         }
                         clear_current_connection_id();
@@ -498,28 +476,22 @@ mod tests {
                 .collect();
             let committed: Vec<_> = threads
                 .into_iter()
-                .flat_map(|thread| thread.join().expect("writer"))
+                .flat_map(|thread| thread.join().expect(""))
                 .collect();
             let done = committed.len() as i64;
-            assert!(done > 0, "no statement of {writers} writers succeeded");
+            assert!(done > 0);
             let actual = values(&runtime);
             for (writer, statement, rows) in committed {
-                assert_eq!(
-                    rows, ROWS as u64,
-                    "{writers} writers, writer {writer}, statement {statement}, \
-                     {done} commits, counters {actual:?}"
-                );
+                assert_eq!(rows, ROWS as u64);
             }
-            assert_eq!(actual, vec![done; ROWS], "{writers} writers");
+            assert_eq!(actual, vec![done; ROWS]);
         }
     }
-
     #[test]
     fn an_update_reads_what_a_transaction_committed_after_its_first_snapshot() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
         use std::sync::{mpsc, Mutex};
         use std::time::Duration;
-
         let runtime = counters(20);
         let (written, wait_written) = mpsc::channel();
         let (commit, wait_commit) = mpsc::channel::<()>();
@@ -529,17 +501,15 @@ mod tests {
             set_current_connection_id(875_300);
             peer.exec("BEGIN");
             peer.exec("UPDATE counters SET n = 7 WHERE id = 11");
-            written.send(()).expect("written");
-            wait_commit
-                .recv_timeout(Duration::from_secs(60))
-                .expect("the statement reached its rows");
+            written.send(()).expect("");
+            wait_commit.recv_timeout(Duration::from_secs(60)).expect("");
             peer.exec("COMMIT");
             clear_current_connection_id();
-            committed.send(()).expect("committed");
+            committed.send(()).expect("");
         });
         wait_written
             .recv_timeout(Duration::from_secs(60))
-            .expect("peer wrote");
+            .expect("");
         let gate = Mutex::new(Some((commit, wait_committed)));
         runtime
             .index_store_ref()
@@ -548,30 +518,27 @@ mod tests {
                     && phase
                         == crate::runtime::index_store::MutationTestPhase::DmlPostImageCandidate
                 {
-                    if let Some((commit, committed)) = gate.lock().expect("gate").take() {
-                        commit.send(()).expect("ask for the commit");
-                        committed
-                            .recv_timeout(Duration::from_secs(30))
-                            .expect("the peer committed");
+                    if let Some((commit, committed)) = gate.lock().expect("").take() {
+                        commit.send(()).expect("");
+                        committed.recv_timeout(Duration::from_secs(30)).expect("");
                     }
                 }
             })));
         let update = runtime.exec("UPDATE counters SET n = n + 1");
         runtime.index_store_ref().set_mutation_test_hook(None);
-        writer.join().expect("writer");
+        writer.join().expect("");
         assert_eq!(update.affected_rows, 20);
         let mut expected = vec![1; 20];
         expected[11] = 8;
         assert_eq!(values(&runtime), expected);
     }
-
     #[test]
     fn an_update_of_replaced_rows_needs_no_hints() {
         let walks = || crate::storage::unified::store::ROW_VERSION_WALKS.get();
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("data.rdb")))
-                .expect("runtime");
+                .expect("");
         let run = |sql: &str| runtime.execute_query(sql).expect(sql);
         run("CREATE TABLE counters (id INTEGER PRIMARY KEY, n INTEGER)");
         let values: Vec<_> = (0..200).map(|id| format!("({id}, 0)")).collect();
@@ -582,22 +549,18 @@ mod tests {
         run("UPDATE counters SET n = n + 1");
         for on_disk in [false, true] {
             if on_disk {
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
             }
-            let manager = runtime
-                .db()
-                .store()
-                .get_collection("counters")
-                .expect("table");
+            let manager = runtime.db().store().get_collection("counters").expect("");
             let before = walks();
             for id in [3, 77, 199] {
                 manager.forget_live_row_versions();
                 let sql = format!("UPDATE counters SET n = n + 1 WHERE id = {id}");
-                assert_eq!(run(&sql).affected_rows, 1, "on disk: {on_disk}");
+                assert_eq!(run(&sql).affected_rows, 1);
             }
             manager.forget_live_row_versions();
             assert_eq!(run("UPDATE counters SET n = n + 1").affected_rows, 200);
-            assert_eq!(walks(), before, "on disk: {on_disk}");
+            assert_eq!(walks(), before);
             let changed = if on_disk { 5 } else { 3 };
             let others = if on_disk { 3 } else { 2 };
             let sql = format!("SELECT id FROM counters WHERE n = {changed}");
@@ -606,7 +569,6 @@ mod tests {
             assert_eq!(run(&sql).result.records.len(), 197);
         }
     }
-
     #[test]
     fn ordered_targets_restore_missing_positional_names_before_extracting_keys() {
         let manager = Arc::new(crate::storage::SegmentManager::new("ordered_rows"));
@@ -618,22 +580,21 @@ mod tests {
                 physical,
                 vec![Value::Integer(value), Value::text("kept")],
             );
-            manager.insert(row).expect("positional row");
+            manager.insert(row).expect("");
             assert!(manager
                 .get_with(EntityId::new(physical), |entity| {
-                    let row = entity.data.as_row().expect("row");
+                    let row = entity.data.as_row().expect("");
                     row.named.is_none() && row.schema.is_none()
                 })
-                .expect("raw positional fixture"));
+                .expect(""));
         }
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::RedDBRuntime::mem();
         let stored = crate::runtime::record_search::StoredRows::of(&runtime.db(), "ordered_rows");
         let ids = [EntityId::new(1), EntityId::new(2), EntityId::new(3)];
         for (direction, expected) in [("ASC", [3, 2]), ("DESC", [1, 2])] {
             let sql = format!("UPDATE ordered_rows SET id = id ORDER BY id {direction} LIMIT 2");
-            let QueryExpr::Update(query) = reddb_rql::parse(&sql).expect("ordered update").query
-            else {
-                panic!("expected UPDATE");
+            let QueryExpr::Update(query) = reddb_rql::parse(&sql).expect("").query else {
+                panic!();
             };
             for limit in [1, 2] {
                 let selected = ordered_update_target_ids(
@@ -643,7 +604,7 @@ mod tests {
                     &query.order_by,
                     Some(limit),
                 )
-                .expect("extract positional keys");
+                .expect("");
                 assert_eq!(
                     selected,
                     expected[..limit]
@@ -661,7 +622,6 @@ pub(super) fn dedupe_update_columns(mut columns: Vec<String>) -> Vec<String> {
     if columns.is_empty() {
         return columns;
     }
-
     let mut unique = Vec::with_capacity(columns.len());
     for column in columns.drain(..) {
         if !unique

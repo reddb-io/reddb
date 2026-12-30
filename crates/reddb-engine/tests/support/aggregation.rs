@@ -1,7 +1,10 @@
+use reddb_engine::catalog::CollectionContract;
+use reddb_engine::query::unified::UnifiedRecord;
 use reddb_engine::query::{
     evaluator,
     runtime::{aggregation::*, values::runtime_partial_cmp},
 };
+use reddb_rql::ast::FieldRef;
 use reddb_rql::{ast::Projection, sql_lowering::projection_to_expr};
 use reddb_types::Value;
 
@@ -99,7 +102,7 @@ impl AggregateHost for Host {
     }
     fn evaluate_static_projection(&self, projection: &Projection) -> Option<Value> {
         let (expression, _) = projection_to_expr(projection)?;
-        evaluator::evaluate(&expression, &|_: &reddb_rql::ast::FieldRef| None).ok()
+        evaluator::evaluate(&expression, &|_: &FieldRef| None).ok()
     }
 }
 fn projection(name: &str, argument: &str, alias: &str) -> Projection {
@@ -109,7 +112,7 @@ fn projection(name: &str, argument: &str, alias: &str) -> Projection {
     )
 }
 fn state(projections: &[Projection], values: &[Value]) -> (CompiledAggPlan, SlottedAggState) {
-    let plan = CompiledAggPlan::compile(projections).expect("admitted aggregate plan");
+    let plan = CompiledAggPlan::compile(projections).expect("");
     let mut state = SlottedAggState::new(&plan);
     for value in values {
         state.count += 1;
@@ -121,7 +124,7 @@ fn state(projections: &[Projection], values: &[Value]) -> (CompiledAggPlan, Slot
 }
 fn result(projection: &Projection, plan: &CompiledAggPlan, state: &SlottedAggState) -> Value {
     aggregate_projection_result_with_host(&Host, projection, state, plan)
-        .expect("aggregate output")
+        .expect("")
         .1
 }
 fn shared_numeric_slots() {
@@ -143,7 +146,7 @@ fn shared_numeric_slots() {
                 "STDDEV" => Value::Float(5.0),
                 _ => unreachable!(),
             };
-            assert_eq!(result(projection, &plan, &state), expected, "{name}");
+            assert_eq!(result(projection, &plan, &state), expected);
         }
     }
 }
@@ -245,7 +248,7 @@ fn parameters_and_aliases() {
     }
     assert_eq!(
         aggregate_projection_result_with_host(&Host, &projections[1], &values, &plan)
-            .expect("named output")
+            .expect("")
             .0,
         "quarter"
     );
@@ -267,7 +270,7 @@ fn argument_identity() {
         projection("SUM", "value", "column"),
         projection("SUM", "LIT:value", "literal"),
     ];
-    let plan = CompiledAggPlan::compile(&projections).expect("typed arguments");
+    let plan = CompiledAggPlan::compile(&projections).expect("");
     let mut values = SlottedAggState::new(&plan);
     values.accumulate(&Host, &plan.proj_slots[0], Value::Integer(10));
     values.accumulate(&Host, &plan.proj_slots[1], Value::text("value"));
@@ -349,7 +352,7 @@ fn numeric_coercion() {
     for input in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let (plan, state) = state(&projections, &[Value::Float(input)]);
         let Value::Float(output) = result(&projections[0], &plan, &state) else {
-            panic!("nonfinite sum retains float");
+            panic!();
         };
         if input.is_nan() {
             assert!(output.is_nan());
@@ -398,7 +401,7 @@ fn depth_and_host_policy() {
             ],
         ),
     ];
-    let plan = CompiledAggPlan::compile(&projections).expect("bounded plan");
+    let plan = CompiledAggPlan::compile(&projections).expect("");
     let mut values = SlottedAggState::new(&plan);
     for value in [Value::Integer(30), Value::Integer(10)] {
         for slot in &plan.proj_slots {
@@ -407,13 +410,13 @@ fn depth_and_host_policy() {
     }
     assert_eq!(
         aggregate_projection_result_with_host(&PolicyHost, &projections[0], &values, &plan)
-            .expect("host min")
+            .expect("")
             .1,
         Value::Integer(30)
     );
     assert_eq!(
         aggregate_projection_result_with_host(&PolicyHost, &projections[1], &values, &plan)
-            .expect("host percentile")
+            .expect("")
             .1,
         Value::Float(30.0)
     );
@@ -433,18 +436,13 @@ fn depth_and_host_policy() {
     );
 }
 
-pub fn verify_recovered(
-    records: &[reddb_engine::query::unified::UnifiedRecord],
-    contract: &reddb_engine::catalog::CollectionContract,
-    updated: bool,
-) {
+pub fn verify_recovered(records: &[UnifiedRecord], contract: &CollectionContract, updated: bool) {
     use reddb_engine::query::planning::aggregation::prepare_aggregate_runtime_plan;
     use reddb_engine::query::runtime::filter::resolve_filter_row_value;
     use reddb_rql::sql_lowering::effective_table_projections;
     use std::collections::HashMap;
     let query = super::record_filters::table_query("SELECT o.meta.tenant AS tenant, COUNT(*) AS n, SUM(total) AS amount, AVG(total) AS mean, MEDIAN(total) AS middle FROM orders AS o WHERE quantity > 0 GROUP BY tenant HAVING MAX(total) >= 15 ORDER BY MAX(quantity) DESC, tenant ASC LIMIT 1 OFFSET 1");
-    let runtime =
-        prepare_aggregate_runtime_plan(&query).expect("recovered native aggregate planning");
+    let runtime = prepare_aggregate_runtime_plan(&query).expect("");
     let all_visible_projections = effective_table_projections(&query);
     let visible_projections: Vec<_> = all_visible_projections
         .clone()
@@ -452,16 +450,14 @@ pub fn verify_recovered(
         .filter(|projection| has_aggregate_projections(std::slice::from_ref(projection)))
         .collect();
     let projections = &runtime.aggregate_projections;
-    let plan = CompiledAggPlan::compile(projections).expect("recovered aggregate plan");
+    let plan = CompiledAggPlan::compile(projections).expect("");
     let mut groups = HashMap::new();
     for record in records {
-        if !super::record_filters::matches_where(record, &query, Some(contract))
-            .expect("recovered filter")
-        {
+        if !super::record_filters::matches_where(record, &query, Some(contract)).expect("") {
             continue;
         }
         let evaluate = |expression: &reddb_rql::ast::Expr| {
-            evaluator::evaluate(expression, &|field: &reddb_rql::ast::FieldRef| {
+            evaluator::evaluate(expression, &|field: &FieldRef| {
                 resolve_filter_row_value(
                     record,
                     field,
@@ -471,7 +467,7 @@ pub fn verify_recovered(
                     |_, _| false,
                 )
             })
-            .expect("recovered aggregate expression")
+            .expect("")
         };
         let group_values: Vec<_> = runtime
             .group_bindings
@@ -490,7 +486,7 @@ pub fn verify_recovered(
             let Projection::Function(_, arguments) = projection else {
                 unreachable!()
             };
-            let (expression, _) = projection_to_expr(&arguments[0]).expect("aggregate argument");
+            let (expression, _) = projection_to_expr(&arguments[0]).expect("");
             state.accumulate(&Host, slot, evaluate(&expression));
         }
     }
@@ -504,7 +500,7 @@ pub fn verify_recovered(
         ("blue", 25, 12.5),
     ] {
         let key = build_aggregate_group_key(&[Value::text(tenant)]);
-        let (_, state) = groups.get(&key).expect("recovered tenant group");
+        let (_, state) = groups.get(&key).expect("");
         for (projection, expected) in visible_projections.iter().zip([
             Value::Integer(2),
             Value::Integer(amount),
@@ -529,7 +525,7 @@ pub fn verify_recovered(
             state,
         }),
     )
-    .expect("recovered canonical aggregate result phase");
+    .expect("");
     assert_eq!(result.columns, ["tenant", "n", "amount", "mean", "middle"]);
     let selected = result.records;
     assert_eq!(selected.len(), 1);

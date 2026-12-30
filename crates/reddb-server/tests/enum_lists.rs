@@ -20,7 +20,7 @@ fn ids(runtime: &RedDBRuntime, sql: &str) -> RedDBResult<Vec<i64>> {
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE a (id INT, s ENUM('new', 'paid', 'sent'))",
         "CREATE TABLE b (id INT, s ENUM('paid', 'sent', 'new'))",
@@ -92,11 +92,11 @@ fn a_statement_across_two_lists_is_refused_and_changes_nothing() {
             Err(_) => {}
         }
     }
-    assert!(faults.is_empty(), "{}", faults.join("\n"));
+    assert!(faults.is_empty());
     for (value, expected) in [("new", 1), ("paid", 2), ("sent", 3)] {
         for table in ["a", "b"] {
             let sql = format!("SELECT id FROM {table} WHERE s = '{value}'");
-            assert_eq!(ids(&runtime, &sql).unwrap(), [expected], "{sql}");
+            assert_eq!(ids(&runtime, &sql).unwrap(), [expected]);
         }
     }
     assert_eq!(ids(&runtime, "SELECT id FROM two").unwrap(), [1, 2]);
@@ -153,7 +153,7 @@ fn the_same_list_still_works() {
             vec![1, 2],
         ),
     ] {
-        assert_eq!(ids(&runtime, sql).unwrap(), expected, "{sql}");
+        assert_eq!(ids(&runtime, sql).unwrap(), expected);
     }
     for sql in [
         "INSERT INTO longer (id, s) SELECT id, s FROM a WHERE id = 3",
@@ -165,7 +165,7 @@ fn the_same_list_still_works() {
         "SELECT id FROM longer WHERE s = 'sent'",
         "SELECT id FROM a WHERE s = 'sent'",
     ] {
-        assert_eq!(ids(&runtime, sql).unwrap(), [3], "{sql}");
+        assert_eq!(ids(&runtime, sql).unwrap(), [3]);
     }
     assert_eq!(
         ids(&runtime, "SELECT id FROM same WHERE s = 'sent'").unwrap(),
@@ -175,10 +175,10 @@ fn the_same_list_still_works() {
 
 #[test]
 fn a_table_from_before_the_refusal_still_opens() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let options = || RedDBOptions::persistent(folder.path().join("data.rdb"));
     {
-        let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options()).expect("");
         for sql in [
             "CREATE TABLE states (s ENUM('new', 'paid') PRIMARY KEY)",
             "INSERT INTO states (s) VALUES ('new'), ('paid')",
@@ -187,28 +187,25 @@ fn a_table_from_before_the_refusal_still_opens() {
         ] {
             runtime.exec(sql);
         }
-        let mut contract = runtime.db().collection_contract("child").expect("contract");
+        let mut contract = runtime.db().collection_contract("child").expect("");
         let other = || vec!["paid".to_string(), "new".to_string()];
         for declared in &mut contract.declared_columns {
             if declared.name == "s" {
                 declared.enum_variants = other();
             }
         }
-        for defined in &mut contract.table_def.as_mut().expect("definition").columns {
+        for defined in &mut contract.table_def.as_mut().expect("").columns {
             if defined.name == "s" {
                 defined.enum_variants = other();
             }
         }
-        runtime
-            .db()
-            .save_collection_contract(contract)
-            .expect("old definition");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.db().save_collection_contract(contract).expect("");
+        runtime.checkpoint().expect("");
     }
-    let runtime = RedDBRuntime::with_options(options()).expect("reopen");
+    let runtime = RedDBRuntime::with_options(options()).expect("");
     runtime
         .execute_query("INSERT INTO child (id, s) VALUES (1, 'paid')")
-        .expect("insert");
+        .expect("");
     assert_eq!(
         ids(&runtime, "SELECT id FROM child WHERE s = 'paid'").unwrap(),
         [1]

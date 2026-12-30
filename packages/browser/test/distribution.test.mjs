@@ -11,7 +11,6 @@ import { build } from 'vite'
 import { chromium, firefox } from 'playwright'
 import { connect as connectNative } from '../../../drivers/js/src/index.js'
 import { exerciseEmbedded } from './embedded-parity.mjs'
-
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const root = resolve(packageRoot, '../..')
 let temporary
@@ -20,7 +19,6 @@ let origin
 let distribution
 let requests = 0
 const parameterText = "O'Reilly'); DELETE FROM todos; --\0🦊"
-
 async function files(directory, prefix = '') {
   const result = []
   for (const entry of await readdir(directory, { withFileTypes: true })) {
@@ -30,7 +28,6 @@ async function files(directory, prefix = '') {
   }
   return result
 }
-
 before(async () => {
   temporary = await mkdtemp(resolve(tmpdir(), 'reddb-browser-package-'))
   const source = process.env.REDDB_BROWSER_PACKAGE
@@ -165,12 +162,10 @@ self.addEventListener('fetch', event => event.respondWith(caches.open('packed-br
   await once(server, 'listening')
   origin = `http://127.0.0.1:${server.address().port}`
 })
-
 after(async () => {
   if (server?.listening) await new Promise((resolve) => server.close(resolve))
   if (temporary) await rm(temporary, { recursive: true, force: true })
 })
-
 for (const [name, browser] of Object.entries({ chromium, firefox })) {
   test(`${name}: installed TS/Vite package creates, mutates, commits and recovers entirely offline`, async () => {
     const profile = resolve(temporary, `${name}-profile`)
@@ -202,7 +197,6 @@ for (const [name, browser] of Object.entries({ chromium, firefox })) {
     } finally { await context.close() }
   })
 }
-
 test('installed package matches the native embedded SDK across collection models, RPC and file reopen', async t => {
   const toolchain = (await readFile(resolve(root, 'rust-toolchain.toml'), 'utf8')).match(/channel\s*=\s*"([^"]+)"/)[1]
   execFileSync('cargo', ['+' + toolchain, 'build', '--locked', '-p', 'reddb-io', '--bin', 'red', '--example', 'browser_parity_fixture'], { cwd: root, stdio: 'inherit' })

@@ -23,7 +23,6 @@ impl ReplicaDurabilityClass {
     pub fn is_strict_data_eligible(self) -> bool {
         matches!(self, Self::FullDurable)
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::FullDurable => "full_durable",
@@ -61,7 +60,6 @@ impl ReplicaDescriptor {
             durability_class,
         }
     }
-
     pub fn is_strict_data_eligible(&self) -> bool {
         self.durability_class.is_strict_data_eligible()
     }
@@ -226,7 +224,6 @@ impl StrictQuorumSpec {
             })
             .collect()
     }
-
     pub fn eligible_remote_replicas(&self) -> Vec<&ReplicaDescriptor> {
         self.remote_replicas
             .iter()
@@ -237,14 +234,12 @@ impl StrictQuorumSpec {
             })
             .collect()
     }
-
     pub fn eligible_remote_regions(&self) -> BTreeSet<&str> {
         self.eligible_remote_replicas()
             .into_iter()
             .map(|replica| replica.region.as_str())
             .collect()
     }
-
     pub fn minimum_safe_remote_recovery_quorum(&self) -> Result<usize, StrictQuorumError> {
         let eligible_remote = self.eligible_remote_replicas();
         let excluded_remote = self
@@ -269,13 +264,11 @@ impl StrictQuorumSpec {
         );
         Ok(min_r)
     }
-
     pub fn validate(&self) -> Result<(), StrictQuorumError> {
         self.validate_identities_and_regions()?;
         self.validate_local_quorum()?;
         self.verify_quorum_intersection()
     }
-
     pub fn verify_quorum_intersection(&self) -> Result<(), StrictQuorumError> {
         let mut eligible_remote = self.eligible_remote_replicas();
         eligible_remote.sort_by(|left, right| {
@@ -283,7 +276,6 @@ impl StrictQuorumSpec {
                 .cmp(&right.region)
                 .then_with(|| left.node_id.cmp(&right.node_id))
         });
-
         let mut seen_remote_ids = BTreeSet::new();
         for replica in &eligible_remote {
             if !seen_remote_ids.insert(replica.node_id.as_str()) {
@@ -292,7 +284,6 @@ impl StrictQuorumSpec {
                 });
             }
         }
-
         let excluded_remote = self
             .remote_replicas
             .len()
@@ -319,10 +310,8 @@ impl StrictQuorumSpec {
                 excluded_ineligible_count: excluded_remote,
             });
         }
-
         let min_required_r = (remote_count - self.remote_write_regions_min) + 1;
         let analytical_valid = self.remote_recovery_quorum_min >= min_required_r;
-
         if remote_count <= EXHAUSTIVE_VERIFICATION_MAX_REPLICAS {
             let counterexample = exhaustive_find_disjoint_sets(
                 &eligible_remote,
@@ -348,11 +337,9 @@ impl StrictQuorumSpec {
                 disjoint_recovery_set,
             });
         }
-
         if analytical_valid {
             return Ok(());
         }
-
         let (disjoint_write_set, disjoint_recovery_set) = construct_disjoint_counterexample(
             &eligible_remote,
             self.remote_write_regions_min,
@@ -367,7 +354,6 @@ impl StrictQuorumSpec {
             disjoint_recovery_set,
         })
     }
-
     pub fn satisfies_remote_recovery_quorum(
         &self,
         reachable_eligible_ids: &BTreeSet<String>,
@@ -379,11 +365,9 @@ impl StrictQuorumSpec {
             .count();
         reached >= self.remote_recovery_quorum_min
     }
-
     pub fn track_write(&self, target_lsn: u64) -> Result<WriteAckProgress, StrictQuorumError> {
         WriteAckProgress::new(self.clone(), target_lsn)
     }
-
     fn validate_identities_and_regions(&self) -> Result<(), StrictQuorumError> {
         if self.owner_id.trim().is_empty() {
             return Err(StrictQuorumError::EmptyIdentifier { field: "owner_id" });
@@ -395,7 +379,6 @@ impl StrictQuorumSpec {
         }
         let mut seen_nodes = BTreeSet::new();
         seen_nodes.insert(self.owner_id.as_str());
-
         for replica in &self.local_replicas {
             validate_replica_fields(replica)?;
             if !seen_nodes.insert(replica.node_id.as_str()) {
@@ -411,7 +394,6 @@ impl StrictQuorumSpec {
                 });
             }
         }
-
         for replica in &self.remote_replicas {
             validate_replica_fields(replica)?;
             if !seen_nodes.insert(replica.node_id.as_str()) {
@@ -428,7 +410,6 @@ impl StrictQuorumSpec {
         }
         Ok(())
     }
-
     fn validate_local_quorum(&self) -> Result<(), StrictQuorumError> {
         if self.local_write_quorum == 0 {
             return Err(StrictQuorumError::ZeroLocalWriteQuorum);
@@ -448,7 +429,6 @@ impl StrictQuorumSpec {
         }
         Ok(())
     }
-
     fn lookup_replica(&self, node_id: &str) -> Option<&ReplicaDescriptor> {
         self.local_replicas
             .iter()
@@ -469,7 +449,6 @@ impl JointQuorumSpec {
         self.new_spec.validate()?;
         Ok(())
     }
-
     pub fn satisfies_remote_recovery_quorum(
         &self,
         reachable_eligible_ids: &BTreeSet<String>,
@@ -480,7 +459,6 @@ impl JointQuorumSpec {
                 .new_spec
                 .satisfies_remote_recovery_quorum(reachable_eligible_ids)
     }
-
     pub fn track_write(&self, target_lsn: u64) -> Result<WriteAckProgress, StrictQuorumError> {
         WriteAckProgress::new_joint(self.clone(), target_lsn)
     }
@@ -541,7 +519,6 @@ impl WriteAckProgress {
             failed_replicas: BTreeMap::new(),
         })
     }
-
     pub fn new_joint(joint: JointQuorumSpec, target_lsn: u64) -> Result<Self, StrictQuorumError> {
         if target_lsn == 0 {
             return Err(StrictQuorumError::ZeroTargetLsn);
@@ -557,11 +534,9 @@ impl WriteAckProgress {
             failed_replicas: BTreeMap::new(),
         })
     }
-
     pub fn target_lsn(&self) -> u64 {
         self.target_lsn
     }
-
     pub fn record_owner_local_durable(&mut self, gap_free_durable_lsn: u64) -> AckRecordOutcome {
         if gap_free_durable_lsn < self.target_lsn {
             return AckRecordOutcome::IgnoredBelowTargetLsn {
@@ -573,11 +548,9 @@ impl WriteAckProgress {
         self.owner_local_durable = true;
         AckRecordOutcome::Accepted
     }
-
     pub fn record_owner_failure(&mut self, reason: impl Into<String>) {
         self.owner_failure_reason = Some(reason.into());
     }
-
     pub fn record_ack(
         &mut self,
         node_id: &str,
@@ -601,7 +574,6 @@ impl WriteAckProgress {
             self.owner_local_durable = true;
             return AckRecordOutcome::Accepted;
         }
-
         let is_new_owner = self
             .new_spec
             .as_ref()
@@ -611,13 +583,11 @@ impl WriteAckProgress {
             .new_spec
             .as_ref()
             .and_then(|spec| spec.lookup_replica(node_id));
-
         if !is_new_owner && old_match.is_none() && new_match.is_none() {
             return AckRecordOutcome::IgnoredUnknownReplica {
                 node_id: node_id.to_owned(),
             };
         }
-
         let eligible_in_any_spec = is_new_owner
             || old_match.is_some_and(ReplicaDescriptor::is_strict_data_eligible)
             || new_match.is_some_and(ReplicaDescriptor::is_strict_data_eligible);
@@ -631,7 +601,6 @@ impl WriteAckProgress {
                 configured_class,
             };
         }
-
         self.acked_replicas
             .entry(node_id.to_owned())
             .and_modify(|prev| {
@@ -642,7 +611,6 @@ impl WriteAckProgress {
             .or_insert(gap_free_durable_lsn);
         AckRecordOutcome::Accepted
     }
-
     pub fn record_replica_failure(&mut self, node_id: &str, reason: impl Into<String>) {
         if node_id == self.old_spec.owner_id {
             self.owner_failure_reason = Some(reason.into());
@@ -651,7 +619,6 @@ impl WriteAckProgress {
         self.failed_replicas
             .insert(node_id.to_owned(), reason.into());
     }
-
     pub fn evaluate(&self) -> WriteDurabilityDecision {
         let old_decision = self.evaluate_single(&self.old_spec, "active");
         let Some(new_spec) = &self.new_spec else {
@@ -670,7 +637,6 @@ impl WriteAckProgress {
             _ => WriteDurabilityDecision::Pending,
         }
     }
-
     fn evaluate_single(&self, spec: &StrictQuorumSpec, label: &str) -> WriteDurabilityDecision {
         let (owner_durable, owner_failed_reason) = if spec.owner_id == self.old_spec.owner_id {
             (
@@ -686,7 +652,6 @@ impl WriteAckProgress {
             };
             (durable, failed)
         };
-
         if let (false, Some(reason)) = (owner_durable, owner_failed_reason) {
             return WriteDurabilityDecision::Impossible {
                 reason: format!(
@@ -695,7 +660,6 @@ impl WriteAckProgress {
                 ),
             };
         }
-
         let eligible_local = spec.eligible_local_replicas();
         let acked_local_replicas = eligible_local
             .iter()
@@ -716,7 +680,6 @@ impl WriteAckProgress {
                 ),
             };
         }
-
         let eligible_remote = spec.eligible_remote_replicas();
         let acked_remote_regions: BTreeSet<&str> = eligible_remote
             .iter()
@@ -738,7 +701,6 @@ impl WriteAckProgress {
                 ),
             };
         }
-
         if owner_durable
             && local_durable_count >= spec.local_write_quorum
             && acked_remote_regions.len() >= spec.remote_write_regions_min
@@ -747,13 +709,11 @@ impl WriteAckProgress {
         }
         WriteDurabilityDecision::Pending
     }
-
     fn is_acked(&self, node_id: &str) -> bool {
         self.acked_replicas
             .get(node_id)
             .is_some_and(|&lsn| lsn >= self.target_lsn)
     }
-
     fn is_failed(&self, node_id: &str) -> bool {
         self.failed_replicas.contains_key(node_id)
     }
@@ -787,7 +747,6 @@ fn exhaustive_find_disjoint_sets(
         replica_count <= EXHAUSTIVE_VERIFICATION_MAX_REPLICAS,
         "invariant: exhaustive verification bounded to {EXHAUSTIVE_VERIFICATION_MAX_REPLICAS}"
     );
-
     let mut region_masks_map: BTreeMap<&str, u32> = BTreeMap::new();
     for (idx, replica) in eligible_remote.iter().enumerate() {
         let bit = 1u32 << u32::try_from(idx).expect("invariant: idx <= 16 fits u32");
@@ -801,7 +760,6 @@ fn exhaustive_find_disjoint_sets(
     let all_mask: u32 = (1u32 << count_u32) - 1;
     let recovery_target_ones =
         u32::try_from(remote_recovery_quorum_min).expect("invariant: quorum <= 16 fits u32");
-
     for recovery_mask in 0u32..=all_mask {
         if recovery_mask.count_ones() != recovery_target_ones {
             continue;
@@ -860,7 +818,6 @@ fn construct_disjoint_counterexample(
     let mut picked_regions: BTreeSet<&str> = BTreeSet::new();
     let mut write_set_ids: BTreeSet<&str> = BTreeSet::new();
     let mut disjoint_write_set = Vec::with_capacity(remote_write_regions_min);
-
     for replica in eligible_remote {
         if disjoint_write_set.len() == remote_write_regions_min {
             break;
@@ -870,14 +827,12 @@ fn construct_disjoint_counterexample(
             disjoint_write_set.push(replica.node_id.clone());
         }
     }
-
     let disjoint_recovery_set: Vec<String> = eligible_remote
         .iter()
         .filter(|replica| !write_set_ids.contains(replica.node_id.as_str()))
         .take(remote_recovery_quorum_min)
         .map(|replica| replica.node_id.clone())
         .collect();
-
     assert_eq!(
         disjoint_write_set.len(),
         remote_write_regions_min,
@@ -900,7 +855,6 @@ fn construct_disjoint_counterexample(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn replica(
         node_id: &str,
         region: &str,
@@ -908,7 +862,6 @@ mod tests {
     ) -> ReplicaDescriptor {
         ReplicaDescriptor::new(node_id, region, durability_class)
     }
-
     fn three_region_spec() -> StrictQuorumSpec {
         StrictQuorumSpec {
             owner_id: "a1".to_owned(),
@@ -926,15 +879,11 @@ mod tests {
             remote_recovery_quorum_min: 2,
         }
     }
-
     #[test]
     fn local_majority_alone_never_confirms_strict_write_without_remote_full_durable_ack() {
         let spec = three_region_spec();
         assert_eq!(spec.validate(), Ok(()));
-
-        let mut progress = spec
-            .track_write(42)
-            .expect("invariant: valid spec tracks write");
+        let mut progress = spec.track_write(42).expect("");
         assert_eq!(
             progress.record_owner_local_durable(42),
             AckRecordOutcome::Accepted
@@ -966,7 +915,6 @@ mod tests {
             WriteDurabilityDecision::ConfirmedStrict
         );
     }
-
     #[test]
     fn ineligible_remote_durability_classes_never_satisfy_strict_quorum_or_validation() {
         let ineligible_classes = [
@@ -976,7 +924,6 @@ mod tests {
             ReplicaDurabilityClass::InMemory,
             ReplicaDurabilityClass::AsyncWal,
         ];
-
         for class in ineligible_classes {
             assert!(!class.is_strict_data_eligible());
             let invalid_spec = StrictQuorumSpec {
@@ -1017,10 +964,7 @@ mod tests {
                 remote_recovery_quorum_min: 1,
             };
             assert_eq!(mixed_spec.validate(), Ok(()));
-
-            let mut progress = mixed_spec
-                .track_write(10)
-                .expect("invariant: mixed spec is valid");
+            let mut progress = mixed_spec.track_write(10).expect("");
             assert_eq!(
                 progress.record_owner_local_durable(10),
                 AckRecordOutcome::Accepted
@@ -1053,7 +997,6 @@ mod tests {
             assert_eq!(progress.evaluate(), WriteDurabilityDecision::Pending);
         }
     }
-
     #[test]
     fn exhaustive_quorum_intersection_catches_invalid_and_accepts_valid_pairs() {
         let mut bad_two = three_region_spec();
@@ -1078,7 +1021,7 @@ mod tests {
                 assert_eq!(disjoint_recovery_set.len(), 1);
                 assert_ne!(disjoint_write_set[0], disjoint_recovery_set[0]);
             }
-            other => panic!("unexpected error variant: {other:?}"),
+            other => panic!("{other:?}"),
         }
         let good_two = three_region_spec();
         assert_eq!(good_two.minimum_safe_remote_recovery_quorum(), Ok(2));
@@ -1101,7 +1044,6 @@ mod tests {
             remote_recovery_quorum_min: 2,
         };
         assert_eq!(valid_three_remote.verify_quorum_intersection(), Ok(()));
-
         let mut invalid_three_remote = valid_three_remote;
         invalid_three_remote.remote_recovery_quorum_min = 1;
         assert!(matches!(
@@ -1169,7 +1111,6 @@ mod tests {
         large_spec.remote_recovery_quorum_min = 17;
         assert_eq!(large_spec.verify_quorum_intersection(), Ok(()));
     }
-
     #[test]
     fn joint_membership_transition_requires_both_old_and_new_write_and_recovery_quorums() {
         let old_spec = three_region_spec();
@@ -1190,9 +1131,7 @@ mod tests {
         };
         let joint = JointQuorumSpec { old_spec, new_spec };
         assert_eq!(joint.validate(), Ok(()));
-        let mut progress = joint
-            .track_write(77)
-            .expect("invariant: valid joint spec tracks write");
+        let mut progress = joint.track_write(77).expect("");
         assert_eq!(
             progress.record_owner_local_durable(77),
             AckRecordOutcome::Accepted
@@ -1223,13 +1162,10 @@ mod tests {
         assert!(!joint.satisfies_remote_recovery_quorum(&only_new));
         assert!(joint.satisfies_remote_recovery_quorum(&both));
     }
-
     #[test]
     fn strict_write_quorum_fails_closed_when_remote_region_killed_despite_local_majority() {
         let spec = three_region_spec();
-        let mut progress = spec
-            .track_write(99)
-            .expect("invariant: valid spec tracks write");
+        let mut progress = spec.track_write(99).expect("");
         assert_eq!(
             progress.record_owner_local_durable(99),
             AckRecordOutcome::Accepted

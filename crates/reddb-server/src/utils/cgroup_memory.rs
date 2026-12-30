@@ -62,9 +62,7 @@ fn read_limit(path: &Path) -> Option<u64> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
     struct Fixture(PathBuf);
-
     impl Fixture {
         fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -73,24 +71,20 @@ mod tests {
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            std::fs::create_dir(&path).expect("new isolated controller fixture");
+            std::fs::create_dir(&path).expect("");
             Self(path)
         }
-
         fn write(&self, path: &str, value: &str) {
             let path = self.0.join(path);
-            std::fs::create_dir_all(path.parent().expect("fixture parent"))
-                .expect("controller directories");
-            std::fs::write(path, value).expect("controller value");
+            std::fs::create_dir_all(path.parent().expect("")).expect("");
+            std::fs::write(path, value).expect("");
         }
     }
-
     impl Drop for Fixture {
         fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).expect("remove this test's fixture");
+            std::fs::remove_dir_all(&self.0).expect("");
         }
     }
-
     #[test]
     fn detects_a_systemd_service_limit_under_an_unbounded_host() {
         let fixture = Fixture::new();
@@ -101,7 +95,6 @@ mod tests {
             (Some(536870912), None)
         );
     }
-
     #[test]
     fn inherited_limit_wins_over_a_larger_or_unlimited_child() {
         let fixture = Fixture::new();
@@ -115,7 +108,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn namespaced_mount_root_remains_a_supported_source() {
         let fixture = Fixture::new();
@@ -124,7 +116,6 @@ mod tests {
             assert_eq!(limits_at(&fixture.0, membership).0, Some(536870912));
         }
     }
-
     #[test]
     fn v1_uses_memory_membership_and_inherited_ceiling() {
         let fixture = Fixture::new();
@@ -139,7 +130,6 @@ mod tests {
             (None, Some(536870912))
         );
     }
-
     #[test]
     fn absent_invalid_and_unlimited_limits_do_not_become_budgets() {
         let fixture = Fixture::new();
@@ -149,7 +139,6 @@ mod tests {
             assert_eq!(limits_at(&fixture.0, "0::/\n"), (None, None));
         }
     }
-
     #[test]
     fn malformed_membership_cannot_escape_controller_root() {
         let fixture = Fixture::new();

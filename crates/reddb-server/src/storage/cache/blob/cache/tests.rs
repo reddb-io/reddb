@@ -4,6 +4,8 @@ use super::super::{
     METRIC_CACHE_BLOB_SYNOPSIS_METADATA_READS_TOTAL, METRIC_CACHE_VERSION_MISMATCH_TOTAL,
 };
 use super::*;
+use crate::storage::UnifiedStore;
+use std::sync::atomic::AtomicUsize;
 
 fn small_cache(bytes: usize) -> BlobCache {
     BlobCache::new(
@@ -17,7 +19,6 @@ fn small_cache(bytes: usize) -> BlobCache {
 #[test]
 fn sweep_lets_other_shards_serve_hits_while_its_write_lock_is_held() {
     use std::sync::mpsc;
-
     let cache = BlobCache::new(BlobCacheConfig::default().with_shard_count(4));
     for i in 0..64u8 {
         cache
@@ -31,25 +32,23 @@ fn sweep_lets_other_shards_serve_hits_while_its_write_lock_is_held() {
         scope.spawn(move || {
             SWEEP_LOCKED_HOOK.set(Some(Box::new(move |index| {
                 locked.send(index).unwrap();
-                released
-                    .recv_timeout(Duration::from_secs(30))
-                    .expect("other shards stalled behind the sweep");
+                released.recv_timeout(Duration::from_secs(30)).expect("");
             })));
             sweeping.sweep_expired_l1(None, None)
         });
-        let held = acquired.recv().expect("sweep locked a shard");
+        let held = acquired.recv().expect("");
         let mut seen = [false; 4];
         for i in 0..64u8 {
             let key = i.to_string();
             let shard = cache.shard_index_parts("ns", &key);
             if shard != held {
-                assert_eq!(cache.get("ns", &key).expect("live key").value(), &[i]);
+                assert_eq!(cache.get("ns", &key).expect("").value(), &[i]);
                 seen[shard] = true;
             }
         }
         assert!(!seen[held]);
         assert_eq!(seen.iter().filter(|&&hit| hit).count(), 3);
-        resume.send(()).expect("sweep still holds its shard");
+        resume.send(()).expect("");
     });
 }
 
@@ -60,7 +59,7 @@ fn adaptive_targets_bound_l1_reclamation_and_preserve_the_configured_limit() {
     for i in 0..300 {
         cache
             .put("adaptive", &i.to_string(), BlobCachePut::new(vec![1; 128]))
-            .expect("cache entry");
+            .expect("");
     }
     cache.retarget_l1(1);
     assert_eq!(cache.stats().evictions, 256);
@@ -73,8 +72,7 @@ fn adaptive_targets_bound_l1_reclamation_and_preserve_the_configured_limit() {
 #[test]
 fn slow_l2_promotion_preserves_concurrent_mutations() {
     use std::sync::mpsc::sync_channel;
-
-    let store = Arc::new(crate::storage::UnifiedStore::new());
+    let store = Arc::new(UnifiedStore::new());
     let config = BlobCacheConfig::default().with_l2_promotion_policy(L2PromotionPolicy::Immediate);
     let cache =
         Arc::new(BlobCache::open_with_internal_l2(config.clone(), Arc::clone(&store)).unwrap());
@@ -135,30 +133,27 @@ fn hot_hit_does_not_require_exclusive_shard_access() {
     let cache = Arc::new(small_cache(1024));
     cache
         .put_at("shared", "key", BlobCachePut::new(vec![7; 32]), 100)
-        .expect("seed cache");
+        .expect("");
     let (sent, received) = std::sync::mpsc::channel();
     let shard = cache.shards[0].read();
     let reader = Arc::clone(&cache);
     let worker = std::thread::spawn(move || {
-        let hit = reader.get_at("shared", "key", 101).expect("hot hit");
-        sent.send(hit.bytes().to_vec()).expect("send hit");
+        let hit = reader.get_at("shared", "key", 101).expect("");
+        sent.send(hit.bytes().to_vec()).expect("");
     });
     let result = received.recv_timeout(std::time::Duration::from_secs(5));
     drop(shard);
-    worker.join().expect("reader completed");
-    assert_eq!(
-        result.expect("a hot hit must share the read lock"),
-        vec![7; 32]
-    );
+    worker.join().expect("");
+    assert_eq!(result.expect(""), vec![7; 32]);
 }
 
 #[test]
 fn internal_l2_put_enters_store_publication_before_cache_locks() {
-    let directory = tempfile::tempdir().expect("cache fixture");
+    let directory = tempfile::tempdir().expect("");
     let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::persistent(
         directory.path().join("internal-l2-lock-order.rdb"),
     ))
-    .expect("runtime");
+    .expect("");
     let store = runtime.db().store();
     let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hook_store = Arc::clone(&store);
@@ -173,21 +168,16 @@ fn internal_l2_put_enters_store_publication_before_cache_locks() {
             );
         }));
     });
-
     runtime
         .result_blob_cache()
         .put("lock-order", "key", BlobCachePut::new(vec![1; 32]))
-        .expect("publish internal L2 entry");
-
-    assert!(
-        observed.load(Ordering::Relaxed),
-        "internal L2 put reached cache locks before the store publication fence"
-    );
+        .expect("");
+    assert!(observed.load(Ordering::Relaxed));
 }
 
 #[test]
 fn prepared_put_rechecks_version_before_publishing_either_tier() {
-    let directory = tempfile::tempdir().expect("cache fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("cache.rdb");
     let cache = Arc::new(l2_cache(&path));
     let newer = Arc::clone(&cache);
@@ -200,7 +190,7 @@ fn prepared_put_rechecks_version_before_publishing_either_tier() {
                     BlobCachePut::new(vec![2; 32])
                         .with_policy(BlobCachePolicy::default().version(2)),
                 )
-                .expect("publish newer version while old payload is prepared");
+                .expect("");
         }));
     });
     assert!(matches!(
@@ -215,17 +205,13 @@ fn prepared_put_rechecks_version_before_publishing_either_tier() {
         })
     ));
     assert_eq!(
-        cache.get("race", "key").expect("newer L1").bytes().as_ref(),
+        cache.get("race", "key").expect("").bytes().as_ref(),
         &[2; 32]
     );
     drop(cache);
     let reopened = l2_cache(&path);
     assert_eq!(
-        reopened
-            .get("race", "key")
-            .expect("newer durable L2")
-            .bytes()
-            .as_ref(),
+        reopened.get("race", "key").expect("").bytes().as_ref(),
         &[2; 32]
     );
 }
@@ -241,7 +227,7 @@ fn prepared_put_cannot_resurrect_a_flushed_namespace() {
     });
     cache
         .put("race", "key", BlobCachePut::new(vec![1; 32]))
-        .expect("overlapping put");
+        .expect("");
     assert!(cache.get("race", "key").is_none());
 }
 
@@ -269,7 +255,7 @@ fn l2_cache_with_promotion_policy(path: &Path, promotion_policy: L2PromotionPoli
             .with_l2_path(path)
             .with_l2_promotion_policy(promotion_policy),
     )
-    .expect("l2_cache test helper")
+    .expect("")
 }
 
 fn remove_l2(path: &Path) {
@@ -290,12 +276,10 @@ fn put_get_and_exists_round_trip_blob() {
     let cache = small_cache(128);
     cache
         .put("images", "hero", BlobCachePut::new(vec![1, 2, 3]))
-        .expect("put");
-
+        .expect("");
     assert_eq!(cache.exists("images", "hero"), CachePresence::Present);
-    let hit = cache.get("images", "hero").expect("hit");
+    let hit = cache.get("images", "hero").expect("");
     assert_eq!(&*hit.bytes, &[1, 2, 3]);
-
     let stats = cache.stats();
     assert_eq!(stats.hits, 2);
     assert_eq!(stats.misses, 0);
@@ -333,7 +317,6 @@ fn namespace_isolation_keeps_same_key_separate() {
     cache
         .put("b", "same", BlobCachePut::new(b"b".to_vec()))
         .unwrap();
-
     assert_eq!(&*cache.get("a", "same").unwrap().bytes, b"a");
     assert_eq!(&*cache.get("b", "same").unwrap().bytes, b"b");
     assert_eq!(cache.stats().namespaces, 2);
@@ -365,8 +348,7 @@ fn byte_capacity_evicts_with_sieve() {
     cache
         .put("n", "c", BlobCachePut::new(vec![3, 3, 3]))
         .unwrap();
-
-    assert!(cache.get("n", "c").is_some(), "new entry remains cached");
+    assert!(cache.get("n", "c").is_some());
     let stats = cache.stats();
     assert_eq!(stats.entries, 2);
     assert_eq!(stats.bytes_in_use, entry_charge * 2);
@@ -389,13 +371,11 @@ fn l1_budget_accounts_for_tiny_keys_instead_of_only_payloads() {
             .with_namespace_bytes_max(entry_charge * 2)
             .with_shard_count(1),
     );
-
     for key in ["a", "b", "c"] {
         cache
             .put("n", key, BlobCachePut::new(Vec::new()))
-            .expect("tiny cache put");
+            .expect("");
     }
-
     let stats = cache.stats();
     assert_eq!(stats.entries(), 2);
     assert!(stats.bytes_in_use() <= u64::try_from(entry_charge * 2).unwrap_or(u64::MAX));
@@ -411,11 +391,8 @@ fn oversized_l2_reads_do_not_evict_resident_keys() {
                 .with_namespace_bytes_max(namespace)
                 .with_l2_promotion_policy(policy)
                 .with_shard_count(1);
-            let cache = BlobCache::open_with_internal_l2(
-                config,
-                Arc::new(crate::storage::UnifiedStore::new()),
-            )
-            .unwrap();
+            let cache =
+                BlobCache::open_with_internal_l2(config, Arc::new(UnifiedStore::new())).unwrap();
             cache
                 .put("ns", "small", BlobCachePut::new(vec![1]))
                 .unwrap();
@@ -438,9 +415,7 @@ fn oversized_l2_reads_do_not_evict_resident_keys() {
 #[test]
 fn queued_promotion_rechecks_the_current_entry_charge() {
     let config = BlobCacheConfig::default().with_namespace_bytes_max(2048);
-    let cache =
-        BlobCache::open_with_internal_l2(config, Arc::new(crate::storage::UnifiedStore::new()))
-            .unwrap();
+    let cache = BlobCache::open_with_internal_l2(config, Arc::new(UnifiedStore::new())).unwrap();
     let policy = BlobCachePolicy::default().l1_admission(L1Admission::Never);
     let request = PromotionRequest {
         namespace: "ns".into(),
@@ -474,9 +449,7 @@ fn exact_l1_charge_still_allows_l2_promotion() {
         .with_l1_bytes_max(charge)
         .with_namespace_bytes_max(charge)
         .with_l2_promotion_policy(L2PromotionPolicy::Immediate);
-    let cache =
-        BlobCache::open_with_internal_l2(config, Arc::new(crate::storage::UnifiedStore::new()))
-            .unwrap();
+    let cache = BlobCache::open_with_internal_l2(config, Arc::new(UnifiedStore::new())).unwrap();
     let put = BlobCachePut::new(vec![7; 4])
         .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never));
     cache.put("ns", "key", put).unwrap();
@@ -500,24 +473,12 @@ fn namespace_budget_prevents_one_tenant_from_consuming_global_l1() {
             .with_namespace_bytes_max(entry_charge * 2)
             .with_shard_count(1),
     );
-
     for key in ["1", "2", "3"] {
-        cache
-            .put("a", key, BlobCachePut::new(vec![1]))
-            .expect("namespace a put");
+        cache.put("a", key, BlobCachePut::new(vec![1])).expect("");
     }
-    cache
-        .put("b", "1", BlobCachePut::new(vec![2]))
-        .expect("namespace b put");
-
+    cache.put("b", "1", BlobCachePut::new(vec![2])).expect("");
     assert!(cache.namespace_bytes("a") <= entry_charge * 2);
-    assert_eq!(
-        cache
-            .get("b", "1")
-            .expect("other namespace survives")
-            .value(),
-        &[2]
-    );
+    assert_eq!(cache.get("b", "1").expect("").value(), &[2]);
     assert_eq!(cache.stats().entries(), 3);
 }
 
@@ -549,14 +510,13 @@ fn concurrent_tiny_writes_settle_within_global_and_namespace_budgets() {
                         format!("thread-{thread_index}-key-{key_index:03}"),
                         BlobCachePut::new(Vec::new()),
                     )
-                    .expect("concurrent cache put");
+                    .expect("");
             }
         }));
     }
     for writer in writers {
-        writer.join().expect("cache writer");
+        writer.join().expect("");
     }
-
     let stats = cache.stats();
     assert!(stats.bytes_in_use() <= u64::try_from(budget_bytes).unwrap_or(u64::MAX));
     assert!(cache.namespace_bytes("n") <= budget_bytes);
@@ -601,7 +561,6 @@ fn content_metadata_round_trips_and_is_capped() {
         cache.get("http", "home").unwrap().content_metadata(),
         &metadata
     );
-
     let too_many = BTreeMap::from([
         ("a".to_string(), "1".to_string()),
         ("b".to_string(), "2".to_string()),
@@ -615,7 +574,6 @@ fn content_metadata_round_trips_and_is_capped() {
         )
         .expect_err("too many metadata keys");
     assert!(matches!(err, CacheError::MetadataTooLarge { .. }));
-
     let too_large = BTreeMap::from([("long".to_string(), "x".repeat(64))]);
     let err = cache
         .put(
@@ -638,9 +596,9 @@ fn hot_hits_share_metadata_without_allocations_and_keep_old_versions_alive() {
             "home",
             BlobCachePut::new(vec![1]).with_content_metadata(metadata.clone()),
         )
-        .expect("put");
-    let old = cache.get("http", "home").expect("hit");
-    let second = cache.get("http", "home").expect("second hit");
+        .expect("");
+    let old = cache.get("http", "home").expect("");
+    let second = cache.get("http", "home").expect("");
     assert!(std::ptr::eq(
         old.content_metadata(),
         second.content_metadata()
@@ -648,15 +606,12 @@ fn hot_hits_share_metadata_without_allocations_and_keep_old_versions_alive() {
     let (_, allocations) = measure_allocations(|| {
         for _ in 0..1000 {
             assert_eq!(
-                cache
-                    .get("http", "home")
-                    .expect("hot hit")
-                    .content_metadata(),
+                cache.get("http", "home").expect("").content_metadata(),
                 &metadata
             );
         }
     });
-    assert_eq!(allocations.allocs, 0, "{allocations:?}");
+    assert_eq!(allocations.allocs, 0);
     cache
         .put(
             "http",
@@ -664,8 +619,8 @@ fn hot_hits_share_metadata_without_allocations_and_keep_old_versions_alive() {
             BlobCachePut::new(vec![2])
                 .with_content_metadata(BTreeMap::from([("etag".into(), "new".into())])),
         )
-        .expect("replace");
-    let new = cache.get("http", "home").expect("replacement");
+        .expect("");
+    let new = cache.get("http", "home").expect("");
     assert!(!std::ptr::eq(
         old.content_metadata(),
         new.content_metadata()
@@ -705,11 +660,9 @@ fn hard_ttl_expires_entries_on_get_and_exists() {
             1_000,
         )
         .unwrap();
-
     assert!(cache.get_at("n", "ttl", 1_009).is_some());
     assert!(cache.get_at("n", "ttl", 1_010).is_none());
     assert_eq!(cache.exists_at("n", "ttl", 1_011), CachePresence::Absent);
-
     let stats = cache.stats();
     assert_eq!(stats.expirations, 1);
     assert_eq!(stats.misses, 2);
@@ -729,7 +682,6 @@ fn absolute_expiry_is_hard_boundary() {
             100,
         )
         .unwrap();
-
     assert!(cache.get_at("n", "abs", 499).is_some());
     assert!(cache.get_at("n", "abs", 500).is_none());
     assert_eq!(cache.stats().expirations, 1);
@@ -749,7 +701,6 @@ fn ttl_and_absolute_expiry_use_earliest_deadline() {
             1_000,
         )
         .unwrap();
-
     assert!(cache.get_at("n", "earliest", 1_049).is_some());
     assert!(cache.get_at("n", "earliest", 1_050).is_none());
 }
@@ -763,24 +714,16 @@ fn expiry_can_be_replaced_or_removed_without_rewriting_the_entry() {
             "session",
             BlobCachePut::new(b"value".to_vec()).with_tags(["auth"]),
         )
-        .expect("cache fixture put");
-
-    assert!(cache.expire("n", "session", 60_000).expect("expiry update"));
-    let hit = cache.get("n", "session").expect("live after expiry update");
+        .expect("");
+    assert!(cache.expire("n", "session", 60_000).expect(""));
+    let hit = cache.get("n", "session").expect("");
     assert_eq!(hit.value(), b"value");
     assert!(hit.remaining_ttl_ms_at(unix_now_ms()).is_some());
-
-    assert!(cache.persist("n", "session").expect("remove expiry"));
-    let hit = cache.get("n", "session").expect("live after persist");
+    assert!(cache.persist("n", "session").expect(""));
+    let hit = cache.get("n", "session").expect("");
     assert_eq!(hit.expires_at_unix_ms(), None);
-    assert_eq!(
-        cache.invalidate_tags("n", &["auth"]),
-        1,
-        "tags survive TTL changes"
-    );
-    assert!(!cache
-        .expire("n", "missing", 10)
-        .expect("missing expiry update is a clean miss"));
+    assert_eq!(cache.invalidate_tags("n", &["auth"]), 1);
+    assert!(!cache.expire("n", "missing", 10).expect(""));
 }
 
 #[test]
@@ -794,19 +737,12 @@ fn expiry_update_reaches_l2_only_entries() {
             BlobCachePut::new(b"value".to_vec())
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
-        .expect("L2-only fixture put");
-
-    assert!(cache.expire("n", "cold", 60_000).expect("L2 expiry update"));
-    let hit = cache.get("n", "cold").expect("L2 entry remains readable");
+        .expect("");
+    assert!(cache.expire("n", "cold", 60_000).expect(""));
+    let hit = cache.get("n", "cold").expect("");
     assert!(hit.remaining_ttl_ms_at(unix_now_ms()).is_some());
-    assert!(cache.persist("n", "cold").expect("remove L2 expiry"));
-    assert_eq!(
-        cache
-            .get("n", "cold")
-            .expect("L2 entry remains after persist")
-            .expires_at_unix_ms(),
-        None
-    );
+    assert!(cache.persist("n", "cold").expect(""));
+    assert_eq!(cache.get("n", "cold").expect("").expires_at_unix_ms(), None);
     drop(cache);
     remove_l2(&path);
 }
@@ -822,7 +758,6 @@ fn per_entry_max_blob_bytes_rejects_large_blob() {
             BlobCachePut::new(vec![1, 2, 3]).with_policy(policy),
         )
         .expect_err("per-entry cap rejects blob");
-
     assert_eq!(err, CacheError::BlobTooLarge { size: 3, max: 2 });
     assert_eq!(cache.stats().insertions, 0);
 }
@@ -838,7 +773,6 @@ fn l1_admission_never_accepts_put_without_storing_l1_entry() {
             BlobCachePut::new(b"ok".to_vec()).with_policy(policy),
         )
         .unwrap();
-
     assert!(cache.get("n", "skip").is_none());
     let stats = cache.stats();
     assert_eq!(stats.insertions, 1);
@@ -865,7 +799,6 @@ fn l1_admission_always_and_auto_store_entries() {
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Auto)),
         )
         .unwrap();
-
     assert_eq!(&*cache.get("n", "always").unwrap().bytes, b"a");
     assert_eq!(&*cache.get("n", "auto").unwrap().bytes, b"b");
 }
@@ -883,27 +816,19 @@ fn l2_hit_promotes_to_l1_only_after_second_hit() {
         )
         .unwrap();
     assert_eq!(cache.stats().entries(), 0);
-
-    let first = cache.get("ns", "hot").expect("first L2 hit");
+    let first = cache.get("ns", "hot").expect("");
     assert_eq!(first.value(), b"hello");
     let after_first = cache.stats();
-    assert_eq!(after_first.entries(), 0, "first L2 hit only marks the key");
+    assert_eq!(after_first.entries(), 0);
     assert_eq!(after_first.l2_metadata_reads(), 1);
-
-    let second = cache.get("ns", "hot").expect("second L2 hit");
+    let second = cache.get("ns", "hot").expect("");
     assert_eq!(second.value(), b"hello");
     let after_second = cache.stats();
-    assert_eq!(after_second.entries(), 1, "second L2 hit promotes to L1");
+    assert_eq!(after_second.entries(), 1);
     assert_eq!(after_second.l2_metadata_reads(), 2);
-
-    let third = cache.get("ns", "hot").expect("promoted L1 hit");
+    let third = cache.get("ns", "hot").expect("");
     assert_eq!(third.value(), b"hello");
-    assert_eq!(
-        cache.stats().l2_metadata_reads(),
-        2,
-        "promoted hit must not read L2 again"
-    );
-
+    assert_eq!(cache.stats().l2_metadata_reads(), 2);
     drop(cache);
     remove_l2(&path);
 }
@@ -919,9 +844,8 @@ fn l2_pressure_evicts_entries_instead_of_rejecting_admission() {
             .with_shard_count(1)
             .with_max_namespaces(4),
     )
-    .expect("l2 cache");
+    .expect("");
     let policy = BlobCachePolicy::default().l1_admission(L1Admission::Never);
-
     for key in ["a", "b", "c"] {
         cache
             .put(
@@ -929,22 +853,17 @@ fn l2_pressure_evicts_entries_instead_of_rejecting_admission() {
                 key,
                 BlobCachePut::new(vec![key.as_bytes()[0]; 3]).with_policy(policy),
             )
-            .expect("cache pressure should evict, not fail");
+            .expect("");
     }
-
     let stats = cache.stats();
     assert_eq!(stats.l2_full_rejections(), 0);
     assert!(
         stats.l2_bytes_in_use() <= stats.l2_bytes_max(),
-        "L2 bytes {} exceeded max {}",
+        "{} {}",
         stats.l2_bytes_in_use(),
         stats.l2_bytes_max()
     );
-    assert_eq!(
-        cache.get("ns", "c").expect("newest entry remains").value(),
-        b"ccc"
-    );
-
+    assert_eq!(cache.get("ns", "c").expect("").value(), b"ccc");
     drop(cache);
     remove_l2(&path);
 }
@@ -982,7 +901,6 @@ fn priority_biases_sieve_eviction_toward_lower_priority_entries() {
     cache
         .put("n", "new", BlobCachePut::new(vec![3, 3, 3]))
         .unwrap();
-
     assert!(cache.get("n", "high").is_some());
     assert!(cache.get("n", "low").is_none());
     let stats = cache.stats();
@@ -1008,7 +926,6 @@ fn cas_version_must_increase_to_mutate_existing_entry() {
             BlobCachePut::new(b"v2".to_vec()).with_policy(BlobCachePolicy::default().version(2)),
         )
         .unwrap();
-
     let hit = cache.get("n", "cas").unwrap();
     assert_eq!(&*hit.bytes, b"v2");
     assert_eq!(hit.version, Some(2));
@@ -1024,7 +941,6 @@ fn cas_equal_or_lower_version_rejects_without_mutating_or_counting_insert() {
             BlobCachePut::new(b"v2".to_vec()).with_policy(BlobCachePolicy::default().version(2)),
         )
         .unwrap();
-
     let equal = cache
         .put(
             "n",
@@ -1039,7 +955,6 @@ fn cas_equal_or_lower_version_rejects_without_mutating_or_counting_insert() {
             attempted: 2,
         }
     );
-
     let lower = cache
         .put(
             "n",
@@ -1054,7 +969,6 @@ fn cas_equal_or_lower_version_rejects_without_mutating_or_counting_insert() {
             attempted: 1,
         }
     );
-
     let hit = cache.get("n", "cas").unwrap();
     assert_eq!(&*hit.bytes, b"v2");
     assert_eq!(hit.version, Some(2));
@@ -1073,7 +987,6 @@ fn cas_missing_key_with_version_succeeds() {
             BlobCachePut::new(b"v7".to_vec()).with_policy(BlobCachePolicy::default().version(7)),
         )
         .unwrap();
-
     let hit = cache.get("n", "missing").unwrap();
     assert_eq!(&*hit.bytes, b"v7");
     assert_eq!(hit.version, Some(7));
@@ -1092,7 +1005,6 @@ fn put_without_version_overwrites_unconditionally() {
     cache
         .put("n", "cas", BlobCachePut::new(b"plain".to_vec()))
         .unwrap();
-
     let hit = cache.get("n", "cas").unwrap();
     assert_eq!(&*hit.bytes, b"plain");
     assert_eq!(hit.version, None);
@@ -1107,12 +1019,10 @@ fn invalidate_key_removes_one_entry_and_is_idempotent() {
     cache
         .put("n", "b", BlobCachePut::new(b"b".to_vec()))
         .unwrap();
-
     assert_eq!(cache.invalidate_key("n", "a"), 1);
     assert_eq!(cache.invalidate_key("n", "a"), 0);
     assert!(cache.get("n", "a").is_none());
     assert_eq!(&*cache.get("n", "b").unwrap().bytes, b"b");
-
     let stats = cache.stats();
     assert_eq!(stats.invalidations, 1);
     assert_eq!(stats.entries, 1);
@@ -1134,7 +1044,6 @@ fn invalidate_prefix_removes_matching_namespace_keys_only() {
     cache
         .put("other", "user:1", BlobCachePut::new(b"4".to_vec()))
         .unwrap();
-
     assert_eq!(cache.invalidate_prefix("n", "user:"), 2);
     assert!(cache.get("n", "user:1").is_none());
     assert!(cache.get("n", "user:2").is_none());
@@ -1163,7 +1072,6 @@ fn invalidate_tag_and_dependency_use_indexes() {
     cache
         .put("n", "plain", BlobCachePut::new(b"c".to_vec()))
         .unwrap();
-
     assert_eq!(cache.invalidate_tags("n", &["hot"]), 1);
     assert!(cache.get("n", "tagged").is_none());
     assert_eq!(cache.invalidate_dependencies("n", &["row:42"]), 1);
@@ -1183,7 +1091,6 @@ fn cold_invalidation_returns_without_stats_changes_when_no_namespace_or_label_ca
         )
         .unwrap();
     let before = cache.stats();
-
     assert_eq!(cache.invalidate_prefix("missing", "x"), 0);
     assert_eq!(cache.invalidate_tags("n", &["cold"]), 0);
     assert_eq!(cache.invalidate_dependencies("n", &["row:missing"]), 0);
@@ -1200,12 +1107,10 @@ fn namespace_flush_bumps_generation_and_old_entries_are_immediately_absent() {
         .put("n", "b", BlobCachePut::new(b"b".to_vec()))
         .unwrap();
     assert_eq!(cache.stats().entries, 2);
-
     assert!(cache.invalidate_namespace("n"));
     let after_flush = cache.stats();
     assert_eq!(after_flush.namespace_flushes, 1);
-    assert_eq!(after_flush.entries, 2, "foreground path does not sweep");
-
+    assert_eq!(after_flush.entries, 2);
     assert!(cache.get("n", "a").is_none());
     assert_eq!(cache.exists("n", "b"), CachePresence::Absent);
     cache
@@ -1235,13 +1140,7 @@ fn in_memory_namespace_fence_hides_l2_until_durable_flush() {
     }
     let cache = l2_cache(&path);
     assert!(cache.get("n", "a").is_none());
-    assert_eq!(
-        &*cache
-            .get("n", "b")
-            .expect("new generation survives restart")
-            .bytes,
-        b"b"
-    );
+    assert_eq!(&*cache.get("n", "b").expect("").bytes, b"b");
 }
 
 #[test]
@@ -1253,7 +1152,6 @@ fn namespace_flush_reclamation_finishes_across_small_batches_then_stops_scanning
             .unwrap();
     }
     assert!(cache.invalidate_namespace("n"));
-
     for _ in 0..2 {
         let sweep = cache.sweep_expired_l1(Some(1), None);
         assert_eq!(sweep.entries_scanned, 1);
@@ -1263,7 +1161,6 @@ fn namespace_flush_reclamation_finishes_across_small_batches_then_stops_scanning
     assert_eq!(final_sweep.entries_scanned, 1);
     assert!(final_sweep.completed);
     assert_eq!(cache.stats().entries, 0);
-
     let idle_sweep = cache.sweep_expired_l1(Some(1), None);
     assert_eq!(idle_sweep.entries_scanned, 0);
     assert!(idle_sweep.completed);
@@ -1279,7 +1176,6 @@ fn namespace_flush_makes_prior_versions_irrelevant_for_subsequent_put() {
             BlobCachePut::new(b"old".to_vec()).with_policy(BlobCachePolicy::default().version(9)),
         )
         .unwrap();
-
     assert!(cache.invalidate_namespace("n"));
     cache
         .put(
@@ -1288,7 +1184,6 @@ fn namespace_flush_makes_prior_versions_irrelevant_for_subsequent_put() {
             BlobCachePut::new(b"new".to_vec()).with_policy(BlobCachePolicy::default().version(1)),
         )
         .unwrap();
-
     let hit = cache.get("n", "cas").unwrap();
     assert_eq!(&*hit.bytes, b"new");
     assert_eq!(hit.version, Some(1));
@@ -1305,7 +1200,6 @@ fn invalidation_is_node_local_for_mvp() {
     replica
         .put("n", "k", BlobCachePut::new(b"replica".to_vec()))
         .unwrap();
-
     assert_eq!(primary.invalidate_key("n", "k"), 1);
     assert!(primary.get("n", "k").is_none());
     assert_eq!(&*replica.get("n", "k").unwrap().bytes, b"replica");
@@ -1328,7 +1222,7 @@ fn l2_rehydrates_after_reopen_without_json_rows() {
     }
     {
         let cache = l2_cache(&path);
-        let hit = cache.get("n", "k").expect("rehydrates from L2");
+        let hit = cache.get("n", "k").expect("");
         assert_eq!(&*hit.bytes, b"durable");
         assert_eq!(cache.stats().l2_bytes_in_use, 7);
     }
@@ -1385,7 +1279,7 @@ fn l2_rejects_put_when_hard_byte_cap_is_exceeded() {
             .with_l2_bytes_max(2)
             .with_l2_path(&path),
     )
-    .expect("open l2");
+    .expect("");
     let err = cache
         .put("n", "large", BlobCachePut::new(vec![1, 2, 3]))
         .expect_err("L2 cap rejects");
@@ -1406,7 +1300,7 @@ fn l2_metadata_last_hides_partial_blob_after_fault() {
                 .put("n", "partial", BlobCachePut::new(b"partial".to_vec()))
                 .unwrap();
         }));
-        assert!(result.is_err(), "fault hook should panic mid-write");
+        assert!(result.is_err());
     }
     {
         let cache = l2_cache(&path);
@@ -1420,12 +1314,10 @@ fn l2_metadata_last_hides_partial_blob_after_fault() {
 fn l2_synopsis_negative_skip_avoids_metadata_read() {
     let path = l2_path("synopsis-negative");
     let cache = l2_cache(&path);
-
     assert!(cache.get("n", "missing").is_none());
     let stats = cache.stats();
     assert_eq!(stats.l2_negative_skips, 1);
     assert_eq!(stats.l2_metadata_reads, 0);
-
     drop(cache);
     remove_l2(&path);
 }
@@ -1435,12 +1327,10 @@ fn l2_synopsis_maybe_present_verifies_authoritative_metadata() {
     let path = l2_path("synopsis-maybe");
     let cache = l2_cache(&path);
     cache.inject_l2_synopsis_maybe_present("n", "ghost");
-
     assert!(cache.get("n", "ghost").is_none());
     let stats = cache.stats();
     assert_eq!(stats.l2_negative_skips, 0);
     assert_eq!(stats.l2_metadata_reads, 1);
-
     drop(cache);
     remove_l2(&path);
 }
@@ -1463,7 +1353,6 @@ fn stale_synopsis_bits_after_delete_cannot_produce_present() {
     let stats = cache.stats();
     assert_eq!(stats.l2_metadata_reads, 1);
     assert_eq!(stats.synopsis_metadata_reads, 1);
-
     drop(cache);
     remove_l2(&path);
 }
@@ -1492,7 +1381,6 @@ fn stale_synopsis_bits_after_expiry_cannot_produce_present() {
     let stats = cache.stats();
     assert_eq!(stats.l2_metadata_reads, 1);
     assert_eq!(stats.l2_bytes_in_use, 0);
-
     drop(cache);
     remove_l2(&path);
 }
@@ -1588,7 +1476,6 @@ fn exists_returns_present_or_absent_today() {
     cache
         .put("n", "k", BlobCachePut::new(b"v".to_vec()))
         .unwrap();
-
     assert_eq!(cache.exists("n", "k"), CachePresence::Present);
     assert_eq!(cache.exists("n", "missing"), CachePresence::Absent);
     assert_eq!(cache.exists("missing", "k"), CachePresence::Absent);
@@ -1660,7 +1547,6 @@ fn blob_cache_config_builder_constructs_cache_end_to_end() {
     assert_eq!(config.l1_bytes_max(), 64 * 1024);
     assert_eq!(config.max_namespaces(), 2);
     assert_eq!(config.shard_count(), 1);
-
     let cache = BlobCache::new(config);
     cache
         .put("n", "k", BlobCachePut::new(b"v".to_vec()))
@@ -1676,7 +1562,6 @@ fn blob_cache_stats_getters_match_internal_field_state() {
         .unwrap();
     let _ = cache.get("n", "k");
     let _ = cache.get("n", "missing");
-
     let stats = cache.stats();
     assert_eq!(stats.hits(), stats.hits);
     assert_eq!(stats.misses(), stats.misses);
@@ -1721,7 +1606,7 @@ fn blob_cache_hit_getters_expose_payload_and_metadata() {
                 .with_policy(BlobCachePolicy::default().version(7)),
         )
         .unwrap();
-    let hit = cache.get("n", "k").expect("hit");
+    let hit = cache.get("n", "k").expect("");
     assert_eq!(hit.value(), b"hello");
     assert_eq!(&**hit.bytes(), b"hello");
     assert_eq!(hit.content_metadata(), &metadata);
@@ -1759,7 +1644,7 @@ fn blob_cache_is_send_and_sync_across_thread_boundary() {
             cache.get("n", "k").map(|hit| hit.value().to_vec())
         })
     };
-    let observed = worker.join().expect("worker thread");
+    let observed = worker.join().expect("");
     assert_eq!(observed.as_deref(), Some(b"v".as_slice()));
 }
 
@@ -1767,10 +1652,7 @@ fn cleanup_l2(path: &Path) {
     remove_l2(path);
 }
 
-fn slow_executor(
-    delay: std::time::Duration,
-    counter: Arc<std::sync::atomic::AtomicUsize>,
-) -> PromotionExecutor {
+fn slow_executor(delay: std::time::Duration, counter: Arc<AtomicUsize>) -> PromotionExecutor {
     Arc::new(move |_req| {
         std::thread::sleep(delay);
         counter.fetch_add(1, Ordering::Relaxed);
@@ -1787,7 +1669,7 @@ async fn l2_hit_with_async_on_returns_immediately() {
     ));
     cache
         .put("ns", "k", BlobCachePut::new(b"hello".to_vec()))
-        .expect("put");
+        .expect("");
     for i in 0..40 {
         cache
             .put(
@@ -1795,10 +1677,9 @@ async fn l2_hit_with_async_on_returns_immediately() {
                 &format!("filler{i}"),
                 BlobCachePut::new(vec![0u8; 16]),
             )
-            .expect("filler");
+            .expect("");
     }
-
-    let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executed = Arc::new(AtomicUsize::new(0));
     cache.enable_async_promotion_with_executor(
         PoolOpts {
             queue_capacity: 16,
@@ -1806,22 +1687,17 @@ async fn l2_hit_with_async_on_returns_immediately() {
         },
         slow_executor(std::time::Duration::from_millis(50), Arc::clone(&executed)),
     );
-
     let start = std::time::Instant::now();
-    let hit = cache.get("ns", "k").expect("L2 hit");
+    let hit = cache.get("ns", "k").expect("");
     let elapsed = start.elapsed();
     assert_eq!(&*hit.bytes, b"hello");
     eprintln!("async-on hot-path latency: {elapsed:?}");
-    assert!(
-        elapsed < std::time::Duration::from_millis(20),
-        "hot path should not block on slow executor; elapsed={elapsed:?}"
-    );
+    assert!(elapsed < std::time::Duration::from_millis(20));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while executed.load(Ordering::Relaxed) == 0 && std::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    assert!(executed.load(Ordering::Relaxed) >= 1, "worker did not run");
-
+    assert!(executed.load(Ordering::Relaxed) >= 1);
     cache.shutdown_async_promotion();
     drop(cache);
     cleanup_l2(&path);
@@ -1836,7 +1712,7 @@ async fn l2_hit_with_async_off_uses_legacy_sync_path() {
     ));
     cache
         .put("ns", "k", BlobCachePut::new(b"hello".to_vec()))
-        .expect("put");
+        .expect("");
     for i in 0..40 {
         cache
             .put(
@@ -1844,12 +1720,11 @@ async fn l2_hit_with_async_off_uses_legacy_sync_path() {
                 &format!("filler{i}"),
                 BlobCachePut::new(vec![0u8; 16]),
             )
-            .expect("filler");
+            .expect("");
     }
     assert!(cache.promotion_pool_handle().is_none());
-
     let start = std::time::Instant::now();
-    let hit = cache.get("ns", "k").expect("L2 hit");
+    let hit = cache.get("ns", "k").expect("");
     let elapsed = start.elapsed();
     eprintln!("async-off (legacy sync) hot-path latency: {elapsed:?}");
     assert_eq!(&*hit.bytes, b"hello");
@@ -1858,7 +1733,6 @@ async fn l2_hit_with_async_off_uses_legacy_sync_path() {
     assert_eq!(s.promotion_completed(), 0);
     assert_eq!(s.promotion_dropped(), 0);
     assert_eq!(s.promotion_queue_depth(), 0);
-
     drop(cache);
     cleanup_l2(&path);
 }
@@ -1873,7 +1747,7 @@ async fn drop_on_saturation_never_loses_correctness() {
     for i in 0..32 {
         cache
             .put("ns", &format!("k{i}"), BlobCachePut::new(vec![i as u8; 4]))
-            .expect("put");
+            .expect("");
     }
     for i in 0..40 {
         cache
@@ -1882,9 +1756,9 @@ async fn drop_on_saturation_never_loses_correctness() {
                 &format!("filler{i}"),
                 BlobCachePut::new(vec![0u8; 16]),
             )
-            .expect("filler");
+            .expect("");
     }
-    let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let blocked = Arc::new(AtomicUsize::new(0));
     cache.enable_async_promotion_with_executor(
         PoolOpts {
             queue_capacity: 1,
@@ -1893,16 +1767,11 @@ async fn drop_on_saturation_never_loses_correctness() {
         slow_executor(std::time::Duration::from_millis(500), Arc::clone(&blocked)),
     );
     for i in 0..32 {
-        let hit = cache.get("ns", &format!("k{i}")).expect("L2 hit");
+        let hit = cache.get("ns", &format!("k{i}")).expect("");
         assert_eq!(&*hit.bytes, &vec![i as u8; 4][..]);
     }
-
     let s = cache.stats();
-    assert!(
-        s.promotion_dropped() > 0,
-        "expected at least one drop under saturation; got {s:?}"
-    );
-
+    assert!(s.promotion_dropped() > 0);
     cache.shutdown_async_promotion();
     drop(cache);
     cleanup_l2(&path);
@@ -1918,7 +1787,7 @@ async fn shutdown_drains_pool_within_budget() {
     for i in 0..20 {
         cache
             .put("ns", &format!("k{i}"), BlobCachePut::new(vec![i as u8; 4]))
-            .expect("put");
+            .expect("");
     }
     for i in 0..40 {
         cache
@@ -1927,9 +1796,9 @@ async fn shutdown_drains_pool_within_budget() {
                 &format!("filler{i}"),
                 BlobCachePut::new(vec![0u8; 16]),
             )
-            .expect("filler");
+            .expect("");
     }
-    let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let executed = Arc::new(AtomicUsize::new(0));
     cache.enable_async_promotion_with_executor(
         PoolOpts {
             queue_capacity: 64,
@@ -1937,14 +1806,12 @@ async fn shutdown_drains_pool_within_budget() {
         },
         slow_executor(std::time::Duration::from_millis(1), Arc::clone(&executed)),
     );
-
     let mut scheduled = 0u64;
     for i in 0..20 {
         let _ = cache.get("ns", &format!("k{i}"));
         scheduled += 1;
     }
     cache.shutdown_async_promotion();
-
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
         let s = cache.stats();
@@ -1952,11 +1819,10 @@ async fn shutdown_drains_pool_within_budget() {
             break;
         }
         if std::time::Instant::now() > deadline {
-            panic!("shutdown did not drain: {:?}", cache.stats());
+            panic!("{:?}", cache.stats());
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-
     drop(cache);
     cleanup_l2(&path);
 }
@@ -1972,10 +1838,7 @@ async fn no_arc_cycle_executor_holds_only_weak_reference() {
     let canary: Weak<BlobCache> = Arc::downgrade(&cache);
     assert!(canary.upgrade().is_some());
     drop(cache);
-    assert!(
-        canary.upgrade().is_none(),
-        "BlobCache leaked: executor closure still holds a strong reference"
-    );
+    assert!(canary.upgrade().is_none());
     Arc::clone(&pool).shutdown();
     cleanup_l2(&path);
 }
@@ -2014,7 +1877,7 @@ fn l2_cache_with_compression(path: &Path, mode: L2Compression) -> BlobCache {
             .with_l2_path(path)
             .with_l2_compression(mode),
     )
-    .expect("l2_cache_with_compression test helper")
+    .expect("")
 }
 
 #[test]
@@ -2022,7 +1885,6 @@ fn l2_round_trip_compresses_text_payload_and_returns_original_bytes() {
     let path = l2_path("compression-text");
     let cache = l2_cache_with_compression(&path, L2Compression::On);
     let payload = lorem_4kb();
-
     cache
         .put(
             "n",
@@ -2030,20 +1892,14 @@ fn l2_round_trip_compresses_text_payload_and_returns_original_bytes() {
             BlobCachePut::new(payload.clone())
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
-        .expect("put");
-    let hit = cache.get("n", "doc").expect("L2 hit");
+        .expect("");
+    let hit = cache.get("n", "doc").expect("");
     assert_eq!(&*hit.bytes, &payload[..]);
     let stats = cache.stats();
-    assert!(
-        stats.l2_bytes_in_use < payload.len() as u64,
-        "expected stored bytes < {}, got {}",
-        payload.len(),
-        stats.l2_bytes_in_use
-    );
+    assert!(stats.l2_bytes_in_use < payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 0);
     assert!(stats.l2_compression_ratio_observed() > 1.0);
     assert!(stats.l2_bytes_saved_total() > 0);
-
     drop(cache);
     cleanup_l2(&path);
 }
@@ -2053,7 +1909,6 @@ fn l2_round_trip_with_compression_off_stores_raw_bytes() {
     let path = l2_path("compression-off");
     let cache = l2_cache_with_compression(&path, L2Compression::Off);
     let payload = lorem_4kb();
-
     cache
         .put(
             "n",
@@ -2061,15 +1916,14 @@ fn l2_round_trip_with_compression_off_stores_raw_bytes() {
             BlobCachePut::new(payload.clone())
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
-        .expect("put");
-    let hit = cache.get("n", "doc").expect("L2 hit");
+        .expect("");
+    let hit = cache.get("n", "doc").expect("");
     assert_eq!(&*hit.bytes, &payload[..]);
     let stats = cache.stats();
     assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 1);
     assert_eq!(stats.l2_bytes_saved_total(), 0);
     assert_eq!(stats.l2_compression_ratio_observed(), 1.0);
-
     drop(cache);
     cleanup_l2(&path);
 }
@@ -2080,7 +1934,6 @@ fn l2_round_trip_with_image_content_type_stores_raw() {
     let cache = l2_cache_with_compression(&path, L2Compression::On);
     let payload = vec![0u8; 4096];
     let metadata = BTreeMap::from([("content-type".to_string(), "image/png".to_string())]);
-
     cache
         .put(
             "n",
@@ -2089,14 +1942,13 @@ fn l2_round_trip_with_image_content_type_stores_raw() {
                 .with_content_metadata(metadata)
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
-        .expect("put");
-    let hit = cache.get("n", "img").expect("L2 hit");
+        .expect("");
+    let hit = cache.get("n", "img").expect("");
     assert_eq!(&*hit.bytes, &payload[..]);
     let stats = cache.stats();
     assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 1);
     assert_eq!(stats.l2_bytes_saved_total(), 0);
-
     drop(cache);
     cleanup_l2(&path);
 }
@@ -2106,7 +1958,6 @@ fn l2_round_trip_with_high_entropy_payload_falls_back_to_raw_via_ratio_gate() {
     let path = l2_path("compression-entropy");
     let cache = l2_cache_with_compression(&path, L2Compression::On);
     let payload = pseudo_random(0xCAFE_F00D, 8 * 1024);
-
     cache
         .put(
             "n",
@@ -2114,13 +1965,12 @@ fn l2_round_trip_with_high_entropy_payload_falls_back_to_raw_via_ratio_gate() {
             BlobCachePut::new(payload.clone())
                 .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
         )
-        .expect("put");
-    let hit = cache.get("n", "noise").expect("L2 hit");
+        .expect("");
+    let hit = cache.get("n", "noise").expect("");
     assert_eq!(&*hit.bytes, &payload[..]);
     let stats = cache.stats();
     assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
     assert_eq!(stats.l2_compression_skipped_total(), 1);
-
     drop(cache);
     cleanup_l2(&path);
 }
@@ -2130,12 +1980,9 @@ fn l2_forward_compat_reads_legacy_v1_entry_written_before_compression() {
     let path = l2_path("compression-v1-compat");
     let cache = l2_cache_with_compression(&path, L2Compression::On);
     let payload = b"legacy-payload-pre-issue-192".to_vec();
-    cache
-        .inject_l2_v1_entry("n", "legacy", &payload)
-        .expect("inject v1");
-    let hit = cache.get("n", "legacy").expect("L2 hit");
+    cache.inject_l2_v1_entry("n", "legacy", &payload).expect("");
+    let hit = cache.get("n", "legacy").expect("");
     assert_eq!(&*hit.bytes, &payload[..]);
-
     drop(cache);
     cleanup_l2(&path);
 }
@@ -2155,8 +2002,7 @@ fn l2_budget_amplifies_when_entries_compress() {
             .with_l2_path(&path)
             .with_l2_compression(L2Compression::On),
     )
-    .expect("open l2");
-
+    .expect("");
     for i in 0..10 {
         cache
             .put(
@@ -2165,19 +2011,12 @@ fn l2_budget_amplifies_when_entries_compress() {
                 BlobCachePut::new(payload.clone())
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put admitted under compressed budget");
+            .expect("");
     }
-
     let stats = cache.stats();
-    assert_eq!(stats.l2_full_rejections(), 0, "no rejections expected");
-    assert!(
-        stats.l2_bytes_in_use <= budget,
-        "stored bytes {} exceed budget {}",
-        stats.l2_bytes_in_use,
-        budget
-    );
+    assert_eq!(stats.l2_full_rejections(), 0);
+    assert!(stats.l2_bytes_in_use <= budget);
     assert!(stats.l2_bytes_in_use < raw_total / 2);
-
     drop(cache);
     cleanup_l2(&path);
 }
@@ -2195,7 +2034,7 @@ fn l2_compression_metrics_partition_compressible_and_skipped_entries() {
                 BlobCachePut::new(payload.clone())
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
+            .expect("");
     }
     for i in 0..5 {
         let bin = pseudo_random(0x1234_5678 ^ i as u64, 4 * 1024);
@@ -2206,17 +2045,12 @@ fn l2_compression_metrics_partition_compressible_and_skipped_entries() {
                 BlobCachePut::new(bin)
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
+            .expect("");
     }
-
     let stats = cache.stats();
     assert_eq!(stats.l2_compression_skipped_total(), 5);
-    assert!(
-        stats.l2_compression_ratio_observed() > 1.0,
-        "compressed entries did not contribute to ratio"
-    );
+    assert!(stats.l2_compression_ratio_observed() > 1.0);
     assert!(stats.l2_bytes_saved_total() > 0);
-
     drop(cache);
     cleanup_l2(&path);
 }
@@ -2304,7 +2138,7 @@ fn extended_stale_serve_returns_stale_hit() {
             1_000,
         )
         .unwrap();
-    let hit = cache.get_at("n", "k", 1_060).expect("stale hit");
+    let hit = cache.get_at("n", "k", 1_060).expect("");
     assert!(hit.is_stale());
     assert_eq!(hit.stale_window_remaining_ms(), Some(90));
     let stats = cache.stats();
@@ -2358,15 +2192,9 @@ fn extended_jitter_spreads_expires_at_within_bound() {
                 BlobCachePut::new(vec![i as u8]).with_policy(policy),
                 now,
             )
-            .expect("put");
-        assert!(
-            cache.get_at("n", &key, now + 999).is_some(),
-            "entry {key} should be Fresh at base_ttl - 1",
-        );
-        assert!(
-            cache.get_at("n", &key, now + 1_201).is_none(),
-            "entry {key} should be Expired beyond jitter ceiling",
-        );
+            .expect("");
+        assert!(cache.get_at("n", &key, now + 999).is_some());
+        assert!(cache.get_at("n", &key, now + 1_201).is_none());
     }
 }
 
@@ -2379,7 +2207,6 @@ fn extended_jitter_is_deterministic_per_triple() {
     };
     let policy = BlobCachePolicy::default().ttl_ms(1_000).extended(extended);
     let now = 42_000u64;
-
     let cache_a = small_cache(1_024);
     let cache_b = small_cache(1_024);
     for key in ["alpha", "beta", "gamma", "delta", "epsilon"] {
@@ -2402,10 +2229,7 @@ fn extended_jitter_is_deterministic_per_triple() {
         for t_offset in [999u64, 1_000, 1_100, 1_250, 1_499, 1_500, 1_501] {
             let a = cache_a.get_at("n", key, now + t_offset).is_some();
             let b = cache_b.get_at("n", key, now + t_offset).is_some();
-            assert_eq!(
-                a, b,
-                "jitter diverged for key={key} t_offset={t_offset}: a={a} b={b}",
-            );
+            assert_eq!(a, b);
         }
     }
 }
@@ -2427,10 +2251,7 @@ fn extended_off_skips_effective_expiry_compute() {
         let _ = cache.get_at("n", "k", t);
     }
     let calls = EFFECTIVE_EXPIRY_COMPUTE_CALLS.with(|c| c.get());
-    assert_eq!(
-        calls, 0,
-        "EffectiveExpiry::compute was invoked {calls} times despite extended=off()",
-    );
+    assert_eq!(calls, 0);
 }
 
 #[test]
@@ -2439,12 +2260,11 @@ fn open_with_l2_returns_err_on_corrupt_control_sidecar() {
     let ctl = reddb_file::blob_cache_control_path(&path);
     std::fs::create_dir_all(path.parent().unwrap()).ok();
     std::fs::write(&ctl, b"not-a-valid-control-file").unwrap();
-
     let result = BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(&path));
     match &result {
         Err(CacheError::L2Io(_)) => {}
-        Err(other) => panic!("expected L2Io error, got: {other:?}"),
-        Ok(_) => panic!("expected L2Io error, got Ok(BlobCache)"),
+        Err(other) => panic!("{other:?}"),
+        Ok(_) => panic!(),
     }
     let _ = std::fs::remove_file(&ctl);
 }
@@ -2454,11 +2274,7 @@ fn open_with_l2_returns_err_on_readonly_path() {
     let path = l2_path("readonly");
     std::fs::create_dir_all(path.parent().unwrap()).ok();
     std::fs::create_dir_all(&path).unwrap();
-
     let result = BlobCache::open_with_l2(BlobCacheConfig::default().with_l2_path(&path));
-    assert!(
-        result.is_err(),
-        "expected Err when l2_path is a directory, got Ok",
-    );
+    assert!(result.is_err());
     let _ = std::fs::remove_dir_all(&path);
 }

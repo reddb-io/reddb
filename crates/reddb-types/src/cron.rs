@@ -77,7 +77,6 @@ impl CronSchedule {
             possible_date,
         })
     }
-
     pub fn parse(input: &str, default_timezone: &str) -> Result<Self, String> {
         if let Some((expression, zone)) = input.strip_suffix(']').and_then(|s| s.rsplit_once(" ["))
         {
@@ -85,7 +84,6 @@ impl CronSchedule {
         }
         Self::new(input, default_timezone)
     }
-
     pub fn from_encoded(input: &str) -> Result<Self, String> {
         let (expression, zone) = input
             .strip_suffix(']')
@@ -93,11 +91,9 @@ impl CronSchedule {
             .ok_or_else(|| "stored cron rule requires a time zone".to_string())?;
         Self::new(expression, zone)
     }
-
     pub fn as_str(&self) -> &str {
         &self.encoded
     }
-
     pub fn index_fields(&self) -> (&str, [u64; 5], bool) {
         (
             self.zone.iana_name().unwrap_or("UTC"),
@@ -105,18 +101,15 @@ impl CronSchedule {
             self.day_and_weekday,
         )
     }
-
     pub fn next(&self, start_ms: i64) -> Result<Option<i64>, String> {
         self.first_in_window(start_ms, None)
     }
-
     pub fn overlaps(&self, start_ms: i64, end_ms: i64) -> Result<bool, String> {
         if end_ms < start_ms {
             return Err("cron window end precedes its start".into());
         }
         Ok(self.first_in_window(start_ms, Some(end_ms))?.is_some())
     }
-
     pub fn occurrences(
         &self,
         start_ms: i64,
@@ -138,7 +131,6 @@ impl CronSchedule {
             }
         }))
     }
-
     fn first_in_window(&self, start_ms: i64, end_ms: Option<i64>) -> Result<Option<i64>, String> {
         let timestamp = |ms| Timestamp::from_millisecond(ms).map_err(|error| error.to_string());
         let start = timestamp(start_ms)?;
@@ -164,7 +156,6 @@ impl CronSchedule {
         }
         self.first_in_segment(segment_start, end_ms)
     }
-
     fn first_in_segment(&self, start: Timestamp, end_ms: i64) -> Result<Option<i64>, String> {
         let offset_ms = i64::from(self.zone.to_offset(start).seconds()) * 1000;
         let local_start = start.as_millisecond() + offset_ms;
@@ -199,7 +190,6 @@ impl CronSchedule {
         }
         Ok(None)
     }
-
     fn matches_date(&self, date: Date) -> bool {
         let day = self.day & (1 << date.day()) != 0;
         let weekday = self.weekday & (1 << date.weekday().to_sunday_zero_offset()) != 0;
@@ -341,13 +331,9 @@ fn parse_field(field: &str, min: u8, max: u8, names: &[&str]) -> Result<u64, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn timestamp(s: &str) -> i64 {
-        s.parse::<Timestamp>()
-            .expect("test timestamp")
-            .as_millisecond()
+        s.parse::<Timestamp>().expect("").as_millisecond()
     }
-
     #[test]
     fn index_masks_cover_transitions_and_subminute_local_offsets() {
         for (zone, start, end) in [
@@ -373,12 +359,11 @@ mod tests {
             ),
         ] {
             let (start, end) = (timestamp(start), timestamp(end));
-            let masks = index_window_fields(zone, start, end).expect("short window");
-            let zone = timezone_from_name(zone).expect("test zone");
+            let masks = index_window_fields(zone, start, end).expect("");
+            let zone = timezone_from_name(zone).expect("");
             let mut expected = [0; 5];
             for second_ms in (start..end).step_by(1000) {
-                let civil =
-                    zone.to_datetime(Timestamp::from_millisecond(second_ms).expect("timestamp"));
+                let civil = zone.to_datetime(Timestamp::from_millisecond(second_ms).expect(""));
                 if civil.second() == 0 {
                     let fields = [
                         civil.minute(),
@@ -395,7 +380,6 @@ mod tests {
             assert_eq!(masks, expected);
         }
     }
-
     #[test]
     fn uses_inclusive_start_and_exclusive_end() {
         let rule = CronSchedule::new("*/15 * * * *", "UTC").unwrap();
@@ -407,7 +391,6 @@ mod tests {
         assert!(!rule.overlaps(start, start).unwrap());
         assert!(rule.overlaps(start + 1, start).is_err());
     }
-
     #[test]
     fn skips_gaps_and_finds_both_sides_of_folds_in_instant_order() {
         let rule = CronSchedule::new("0,30 1-2 * * *", "America/New_York").unwrap();
@@ -430,9 +413,9 @@ mod tests {
         let next_midnight = timestamp("2026-03-09T04:00:00Z");
         let instants = rule
             .occurrences(midnight, next_midnight)
-            .expect("spring day")
+            .expect("")
             .collect::<Result<Vec<_>, _>>()
-            .expect("valid window");
+            .expect("");
         assert_eq!(
             instants,
             [
@@ -441,7 +424,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn supports_calendar_constraints_and_rejects_malformed_input() {
         let rule = CronSchedule::new("0 0 29 FEB *", "UTC").unwrap();

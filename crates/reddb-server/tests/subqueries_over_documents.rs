@@ -73,7 +73,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Result<Vec<String>, String> {
 }
 
 fn runtime(kind: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let create = match kind {
         "table" => vec!["CREATE TABLE items (id INTEGER, name TEXT, shop TEXT, price INTEGER)"],
         "binary" => vec![
@@ -135,12 +135,7 @@ fn a_select_with_a_subquery_reads_documents_like_rows() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} wrong\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -165,12 +160,7 @@ fn a_delete_with_a_subquery_removes_documents_like_rows() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} wrong\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -185,13 +175,13 @@ fn a_subquery_refuses_a_name_that_is_not_clear() {
                 format!("SELECT (SELECT COUNT(*) FROM part p WHERE {column} = s.low) AS got FROM shops s"),
             ] {
                 let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
-                assert!(error.contains(reason), "{kind}: {sql}: {error}");
+                assert!(error.contains(reason));
             }
         }
         if kind != "table" {
             let sql = "DELETE FROM shops WHERE EXISTS (SELECT 1 FROM items d WHERE d.price > low)";
             let error = runtime.execute_query(sql).expect_err(sql).to_string();
-            assert!(error.contains("d.low"), "{kind}: {error}");
+            assert!(error.contains("d.low"));
         }
         assert_eq!(rows(&runtime, "SELECT code FROM shops").unwrap().len(), 5);
     }

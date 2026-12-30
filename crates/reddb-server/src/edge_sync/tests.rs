@@ -39,30 +39,25 @@ impl CrashableMemoryFile {
             cursor: 0,
         }
     }
-
     fn reopen_handle(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
             cursor: 0,
         }
     }
-
     fn power_cut(&self) {
-        let mut state = self.state.lock().expect("invariant: mock file lock");
+        let mut state = self.state.lock().expect("");
         state.live = state.durable.clone();
         state.fail_after_sync_count = None;
     }
-
     fn durable_slice(&self, offset: usize, len: usize) -> Vec<u8> {
-        let state = self.state.lock().expect("invariant: mock file lock");
+        let state = self.state.lock().expect("");
         state.durable[offset..offset + len].to_vec()
     }
-
     fn fail_after_next_syncs(&self, additional_syncs: u64) {
-        let mut state = self.state.lock().expect("invariant: mock file lock");
+        let mut state = self.state.lock().expect("");
         state.fail_after_sync_count = Some(state.sync_count + additional_syncs);
     }
-
     fn fail_if_triggered(state: &CrashableMemoryState) -> io::Result<()> {
         if state
             .fail_after_sync_count
@@ -84,15 +79,13 @@ impl VfsFile for CrashableMemoryFile {
             cursor: self.cursor,
         })
     }
-
     fn file_len(&self) -> io::Result<u64> {
-        let state = self.state.lock().expect("invariant: mock file lock");
+        let state = self.state.lock().expect("");
         u64::try_from(state.live.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "len overflow"))
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
-        let mut state = self.state.lock().expect("invariant: mock file lock");
+        let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
         let len_usize =
             usize::try_from(len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -105,9 +98,8 @@ impl VfsFile for CrashableMemoryFile {
         state.live.resize(len_usize, 0);
         Ok(())
     }
-
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
-        let state = self.state.lock().expect("invariant: mock file lock");
+        let state = self.state.lock().expect("");
         let end = offset
             .checked_add(len)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -121,9 +113,8 @@ impl VfsFile for CrashableMemoryFile {
         }
         Ok(())
     }
-
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        let mut state = self.state.lock().expect("invariant: mock file lock");
+        let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
         let start = usize::try_from(self.cursor)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -144,9 +135,8 @@ impl VfsFile for CrashableMemoryFile {
             u64::try_from(end).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(())
     }
-
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let state = self.state.lock().expect("invariant: mock file lock");
+        let state = self.state.lock().expect("");
         let start = usize::try_from(self.cursor)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         if start >= state.live.len() {
@@ -159,7 +149,6 @@ impl VfsFile for CrashableMemoryFile {
             u64::try_from(count).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(count)
     }
-
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let len = self.file_len()?;
         let next = match pos {
@@ -171,9 +160,8 @@ impl VfsFile for CrashableMemoryFile {
         self.cursor = next;
         Ok(next)
     }
-
     fn sync_all(&self) -> io::Result<()> {
-        let mut state = self.state.lock().expect("invariant: mock file lock");
+        let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
         state.durable = state.live.clone();
         state.sync_count += 1;
@@ -182,8 +170,7 @@ impl VfsFile for CrashableMemoryFile {
 }
 
 fn fixture_stream(generation: u64) -> StreamIdentity {
-    StreamIdentity::new("tenant-a", "edge-sensor-01", "telemetry", generation)
-        .expect("invariant: valid fixture stream identity")
+    StreamIdentity::new("tenant-a", "edge-sensor-01", "telemetry", generation).expect("")
 }
 
 fn make_cloud_authority(seed: u8) -> CustodyAuthority {
@@ -193,7 +180,7 @@ fn make_cloud_authority(seed: u8) -> CustodyAuthority {
         CustodyTier::Cloud,
         [seed; 32],
     )
-    .expect("invariant: valid cloud custody authority")
+    .expect("")
 }
 
 fn make_gateway_authority(seed: u8) -> CustodyAuthority {
@@ -203,13 +190,13 @@ fn make_gateway_authority(seed: u8) -> CustodyAuthority {
         CustodyTier::RedundantGateway,
         [seed; 32],
     )
-    .expect("invariant: valid gateway custody authority")
+    .expect("")
 }
 
 fn cloud_only_trust(cloud: &CustodyAuthority) -> CustodyTrustPolicy {
     CustodyTrustPolicy::new()
         .with_cloud_key(cloud.key_id(), cloud.verifying_key())
-        .expect("invariant: valid cloud key registration")
+        .expect("")
 }
 
 fn gateway_enabled_trust(
@@ -218,13 +205,13 @@ fn gateway_enabled_trust(
 ) -> CustodyTrustPolicy {
     cloud_only_trust(cloud)
         .with_gateway_key(gateway.key_id(), gateway.verifying_key())
-        .expect("invariant: valid gateway key registration")
+        .expect("")
         .with_allow_gateway_custody(true)
 }
 
 fn make_record(seq: u64, payload: &[u8]) -> SampleRecord {
-    let ts = i64::try_from(1_735_000_000_000u64 + seq).expect("invariant: fixture timestamp fits");
-    SampleRecord::new(seq, ts, payload.to_vec()).expect("invariant: valid fixture record")
+    let ts = i64::try_from(1_735_000_000_000u64 + seq).expect("");
+    SampleRecord::new(seq, ts, payload.to_vec()).expect("")
 }
 
 fn small_journal_config() -> EdgeJournalConfig {
@@ -243,11 +230,11 @@ fn read_journal_batch(
 ) -> SyncBatch {
     let records = journal
         .read_batch(after_seq, max_records, 32 * 1024)
-        .expect("read journal batch")
+        .expect("")
         .into_iter()
-        .map(|s| SampleRecord::new(s.sequence, s.event_time_ns, s.payload).expect("valid record"))
+        .map(|s| SampleRecord::new(s.sequence, s.event_time_ns, s.payload).expect(""))
         .collect();
-    SyncBatch::new(stream.clone(), records).expect("valid sync batch")
+    SyncBatch::new(stream.clone(), records).expect("")
 }
 
 fn seed_full_64k_journal(disk: &CrashableMemoryFile) -> EdgeJournal<CrashableMemoryFile> {
@@ -256,21 +243,19 @@ fn seed_full_64k_journal(disk: &CrashableMemoryFile) -> EdgeJournal<CrashableMem
         reserved_percent: 20,
         segment_size_bytes: 4096,
     };
-    let mut journal =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("create journal");
+    let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     let layout = journal.layout();
     assert_eq!(layout.data_start_offset, 16 * 1024);
     assert_eq!(layout.segment_count, 12);
     for seq in 1..=24u64 {
-        let mut payload = vec![u8::try_from(seq).expect("small seq"); 1900];
+        let mut payload = vec![u8::try_from(seq).expect(""); 1900];
         payload[0..8].copy_from_slice(&seq.to_le_bytes());
         let assigned = journal
-            .append(i64::try_from(seq * 1000).expect("fits i64"), &payload)
-            .expect("append within capacity");
+            .append(i64::try_from(seq * 1000).expect(""), &payload)
+            .expect("");
         assert_eq!(assigned, seq);
     }
-    journal.flush().expect("flush full ring");
-
+    journal.flush().expect("");
     let overflow_payload = vec![0xee; 1900];
     for expected_drops in 1..=3u64 {
         let err = journal
@@ -284,12 +269,9 @@ fn seed_full_64k_journal(disk: &CrashableMemoryFile) -> EdgeJournal<CrashableMem
             } if dropped_samples_total == expected_drops
         ));
     }
-
-    let headroom_offset =
-        usize::try_from(EDGE_JOURNAL_CONTROL_REGION_BYTES).expect("invariant: 8192 fits usize");
+    let headroom_offset = usize::try_from(EDGE_JOURNAL_CONTROL_REGION_BYTES).expect("");
     let headroom_len =
-        usize::try_from(layout.data_start_offset - EDGE_JOURNAL_CONTROL_REGION_BYTES)
-            .expect("invariant: headroom fits usize");
+        usize::try_from(layout.data_start_offset - EDGE_JOURNAL_CONTROL_REGION_BYTES).expect("");
     let headroom = disk.durable_slice(headroom_offset, headroom_len);
     assert!(headroom.iter().all(|&b| b == 0));
     journal
@@ -301,46 +283,38 @@ fn edge_sync_step8_offline_buffer_full_resumable_upload_reclaim_and_cloud_retent
     let journal = seed_full_64k_journal(&disk);
     assert_eq!(journal.stats().dropped_samples_total, 3);
     assert_eq!(journal.stats().active_segments, 12);
-
     let stream = fixture_stream(1);
     let cloud_auth = make_cloud_authority(11);
     let trust = cloud_only_trust(&cloud_auth);
     assert!(!trust.allow_gateway_custody());
     let cloud_store = InMemoryEdgeStore::new();
-    let cloud_receiver =
-        Arc::new(EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect("cloud receiver"));
+    let cloud_receiver = Arc::new(EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect(""));
     let transport = DirectReceiverTransport::new(Arc::clone(&cloud_receiver), "tenant-a", 10_000);
-    let mut uploader = EdgeUploader::new(journal, stream.clone(), trust, transport, 4, 64 * 1024)
-        .expect("construct uploader");
-    let round1 = uploader.sync_once().expect("round 1 sync succeeds");
+    let mut uploader =
+        EdgeUploader::new(journal, stream.clone(), trust, transport, 4, 64 * 1024).expect("");
+    let round1 = uploader.sync_once().expect("");
     assert_eq!(round1.uploaded_records, 4);
     assert!(!round1.caught_up);
-    let r1_receipt = round1.receipt.expect("round 1 receipt present");
+    let r1_receipt = round1.receipt.expect("");
     assert_eq!(r1_receipt.payload.custody_tier, CustodyTier::Cloud);
     assert_eq!(r1_receipt.payload.contiguous_seq, 4);
-    assert_eq!(
-        round1.reclaim.expect("round 1 reclaim").reclaimed_segments,
-        2
-    );
+    assert_eq!(round1.reclaim.expect("").reclaimed_segments, 2);
     assert_eq!(uploader.journal().stats().active_segments, 10);
     assert_eq!(
         uploader
             .journal_mut()
             .append_durable(25_000, b"live-sample-25")
-            .expect("append resumes after reclaim"),
+            .expect(""),
         25
     );
     assert_eq!(
         uploader
             .journal_mut()
             .append_durable(26_000, b"live-sample-26")
-            .expect("append 26 succeeds"),
+            .expect(""),
         26
     );
-
-    let catchup = uploader
-        .sync_until_caught_up(16)
-        .expect("catch up succeeds");
+    let catchup = uploader.sync_until_caught_up(16).expect("");
     assert!(catchup.caught_up);
     assert_eq!(catchup.uploaded_records_total, 22);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 26);
@@ -351,10 +325,7 @@ fn edge_sync_step8_offline_buffer_full_resumable_upload_reclaim_and_cloud_retent
     assert_eq!(cloud_samples[0].payload[0..8], 1u64.to_le_bytes());
     assert_eq!(cloud_samples[24].payload, b"live-sample-25");
     assert_eq!(cloud_samples[25].payload, b"live-sample-26");
-
-    let status = cloud_receiver
-        .stream_status("tenant-a", &stream)
-        .expect("cloud stream status");
+    let status = cloud_receiver.stream_status("tenant-a", &stream).expect("");
     assert!(status.read_only);
     assert_eq!(status.last_contiguous_seq, 26);
     assert!(status.known_gaps.is_empty());
@@ -378,13 +349,11 @@ fn assert_trust_policy_rejections(
             received: 1,
         })
     ));
-    let other_tenant =
-        StreamIdentity::new("tenant-b", "edge-sensor-01", "telemetry", 1).expect("other tenant");
+    let other_tenant = StreamIdentity::new("tenant-b", "edge-sensor-01", "telemetry", 1).expect("");
     assert!(matches!(
         trust_cloud_only.verify_for_eviction(valid_receipt, &other_tenant),
         Err(EdgeCustodyError::StreamMismatch { .. })
     ));
-
     let mut tampered = valid_receipt.clone();
     tampered.payload.contiguous_seq = 999;
     assert!(matches!(
@@ -393,9 +362,9 @@ fn assert_trust_policy_rejections(
     ));
     let forged_cloud =
         CustodyAuthority::from_seed("fake-cloud", gateway_key_id, CustodyTier::Cloud, [22; 32])
-            .expect("forged cloud authority")
+            .expect("")
             .sign_receipt(stream.clone(), 103, 1, 2_000)
-            .expect("signed forged cloud receipt");
+            .expect("");
     assert!(matches!(
         trust_with_gateway.verify_for_eviction(&forged_cloud, stream),
         Err(EdgeCustodyError::UntrustedKey {
@@ -413,45 +382,42 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
     let trust_cloud_only = cloud_only_trust(&cloud_auth);
     let trust_with_gateway = gateway_enabled_trust(&cloud_auth, &gateway_auth);
     let store = InMemoryEdgeStore::new();
-    let receiver = EdgeReceiver::new(store.clone(), cloud_auth, 3).expect("receiver");
-
+    let receiver = EdgeReceiver::new(store.clone(), cloud_auth, 3).expect("");
     let initial_records: Vec<SampleRecord> = (1..=100u64)
         .map(|seq| make_record(seq, format!("rec-{seq}").as_bytes()))
         .collect();
     let out_100 = receiver
         .ingest_batch(
             "tenant-a",
-            &SyncBatch::new(stream.clone(), initial_records).expect("batch 1..=100"),
+            &SyncBatch::new(stream.clone(), initial_records).expect(""),
             1_000,
         )
-        .expect("ingest 1..=100");
+        .expect("");
     assert_eq!(out_100.commit.contiguous_seq, 100);
     assert!(out_100.commit.known_gaps.is_empty());
     let batch_gap = SyncBatch::new(
         stream.clone(),
         vec![make_record(101, b"rec-101"), make_record(103, b"rec-103")],
     )
-    .expect("batch [101, 103]");
+    .expect("");
     let out_gap = receiver
         .ingest_batch("tenant-a", &batch_gap, 1_010)
-        .expect("ingest [101, 103]");
+        .expect("");
     assert_eq!(out_gap.receipt.payload.contiguous_seq, 101);
     assert_eq!(
         out_gap.commit.known_gaps,
-        vec![GapRange::new(102, 102).expect("gap 102")]
+        vec![GapRange::new(102, 102).expect("")]
     );
-    let status_gap = receiver
-        .stream_status("tenant-a", &stream)
-        .expect("status with gap");
+    let status_gap = receiver.stream_status("tenant-a", &stream).expect("");
     assert!(status_gap.read_only);
     assert_eq!(status_gap.known_gaps, out_gap.commit.known_gaps);
     let out_fill = receiver
         .ingest_batch(
             "tenant-a",
-            &SyncBatch::new(stream.clone(), vec![make_record(102, b"rec-102")]).expect("102"),
+            &SyncBatch::new(stream.clone(), vec![make_record(102, b"rec-102")]).expect(""),
             1_020,
         )
-        .expect("ingest [102]");
+        .expect("");
     assert_eq!(out_fill.receipt.payload.contiguous_seq, 103);
     assert!(out_fill.commit.known_gaps.is_empty());
     let replay = SyncBatch::new(
@@ -462,42 +428,38 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
             make_record(103, b"rec-103"),
         ],
     )
-    .expect("replay batch");
-    let out_replay = receiver
-        .ingest_batch("tenant-a", &replay, 1_030)
-        .expect("idempotent replay");
+    .expect("");
+    let out_replay = receiver.ingest_batch("tenant-a", &replay, 1_030).expect("");
     assert_eq!(out_replay.commit.accepted_records, 0);
     assert_eq!(out_replay.commit.deduplicated_records, 3);
     assert_eq!(store.committed_samples(&stream).len(), 103);
-
     let conflict = SyncBatch::new(
         stream.clone(),
         vec![make_record(102, b"TAMPERED"), make_record(104, b"rec-104")],
     )
-    .expect("conflict batch");
+    .expect("");
     assert!(matches!(
         receiver.ingest_batch("tenant-a", &conflict, 1_040),
         Err(EdgeReceiverError::ConflictingPayload { sequence: 102, .. })
     ));
     assert_eq!(store.committed_samples(&stream).len(), 103);
     let far_seq = 103 + EDGE_OUT_OF_ORDER_WINDOW_MAX + 1;
-    let far_batch = SyncBatch::new(stream.clone(), vec![make_record(far_seq, b"far")]).expect("b");
+    let far_batch = SyncBatch::new(stream.clone(), vec![make_record(far_seq, b"far")]).expect("");
     assert!(matches!(
         receiver.ingest_batch("tenant-a", &far_batch, 1_050),
         Err(EdgeReceiverError::OutOfOrderWindowExceeded { sequence, .. }) if sequence == far_seq
     ));
-    let gap_stream = StreamIdentity::new("tenant-a", "edge-sensor-02", "gaps", 1).expect("gs");
+    let gap_stream = StreamIdentity::new("tenant-a", "edge-sensor-02", "gaps", 1).expect("");
     let too_many_gap_records: Vec<SampleRecord> = (1..=u64::try_from(EDGE_PENDING_GAPS_MAX + 1)
-        .expect("fits u64"))
+        .expect(""))
         .map(|i| make_record(i * 2, b"g"))
         .collect();
-    let gap_dos_batch = SyncBatch::new(gap_stream.clone(), too_many_gap_records).expect("dos");
+    let gap_dos_batch = SyncBatch::new(gap_stream.clone(), too_many_gap_records).expect("");
     assert!(matches!(
         receiver.ingest_batch("tenant-a", &gap_dos_batch, 1_055),
         Err(EdgeReceiverError::TooManyPendingGaps { .. })
     ));
     assert!(store.committed_samples(&gap_stream).is_empty());
-
     assert!(matches!(
         receiver.ingest_batch("tenant-b", &replay, 1_060),
         Err(EdgeReceiverError::TenantMismatch { .. })
@@ -506,7 +468,6 @@ fn edge_sync_gap_tracking_dedup_conflict_generation_and_tenant_isolation() {
         receiver.stream_status("tenant-b", &stream),
         Err(EdgeReceiverError::TenantMismatch { .. })
     ));
-
     assert_trust_policy_rejections(
         &trust_cloud_only,
         &trust_with_gateway,
@@ -521,12 +482,12 @@ fn append_numbered_durable(
     seqs: std::ops::RangeInclusive<u64>,
 ) {
     for seq in seqs {
-        let mut rec_payload = vec![u8::try_from(seq).expect("small seq"); 1500];
+        let mut rec_payload = vec![u8::try_from(seq).expect(""); 1500];
         rec_payload[0..8].copy_from_slice(&seq.to_le_bytes());
         assert_eq!(
             journal
-                .append_durable(i64::try_from(seq).expect("small seq"), &rec_payload)
-                .expect("durable append"),
+                .append_durable(i64::try_from(seq).expect(""), &rec_payload)
+                .expect(""),
             seq
         );
     }
@@ -540,18 +501,13 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     let cloud_auth = make_cloud_authority(31);
     let trust = cloud_only_trust(&cloud_auth);
     let cloud_store = InMemoryEdgeStore::new();
-    let cloud_receiver =
-        Arc::new(EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect("cloud receiver"));
-
-    let mut journal =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("create journal");
+    let cloud_receiver = Arc::new(EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect(""));
+    let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     append_numbered_durable(&mut journal, 1..=2);
-
     let make_uploader = |j: EdgeJournal<CrashableMemoryFile>| {
         let transport =
             DirectReceiverTransport::new(Arc::clone(&cloud_receiver), "tenant-a", 20_000);
-        EdgeUploader::new(j, stream.clone(), trust.clone(), transport, 2, 32 * 1024)
-            .expect("create uploader")
+        EdgeUploader::new(j, stream.clone(), trust.clone(), transport, 2, 32 * 1024).expect("")
     };
     let mut uploader = make_uploader(journal);
     cloud_store.arm_fail_after_commit_before_reply();
@@ -563,8 +519,7 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     ));
     assert_eq!(cloud_store.committed_samples(&stream).len(), 2);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 0);
-
-    let recovered_a = uploader.sync_once().expect("replay after lost reply");
+    let recovered_a = uploader.sync_once().expect("");
     assert!(recovered_a.caught_up);
     assert_eq!(cloud_store.committed_samples(&stream).len(), 2);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 2);
@@ -577,14 +532,12 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
     ));
     assert_eq!(cloud_store.committed_samples(&stream).len(), 4);
     drop(uploader);
-
     disk.power_cut();
-    let reopened_b =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("reopen after (b)");
+    let reopened_b = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(reopened_b.stats().durable_receipt_seq, 2);
     assert_eq!(reopened_b.stats().active_segments, 1);
     let mut uploader = make_uploader(reopened_b);
-    let recovered_b = uploader.sync_once().expect("reopen replays 3..=4");
+    let recovered_b = uploader.sync_once().expect("");
     assert!(recovered_b.caught_up);
     assert_eq!(cloud_store.committed_samples(&stream).len(), 4);
     assert_eq!(uploader.journal().stats().active_segments, 0);
@@ -596,30 +549,23 @@ fn edge_sync_crash_between_receiver_commit_receipt_reply_and_local_eviction() {
         Err(EdgeUploadError::Journal(EdgeJournalError::Io(_)))
     ));
     drop(uploader);
-
     disk.power_cut();
-    let reopened_c =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("reopen after (c)");
+    let reopened_c = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(reopened_c.stats().durable_receipt_seq, 6);
     assert_eq!(reopened_c.stats().active_segments, 2);
-    let unacked = reopened_c
-        .read_batch(6, 8, 32 * 1024)
-        .expect("samples 7..=8 above contiguous_seq 6 survive crash");
+    let unacked = reopened_c.read_batch(6, 8, 32 * 1024).expect("");
     assert_eq!(unacked.len(), 2);
     assert_eq!(unacked[0].sequence, 7);
     assert_eq!(unacked[1].sequence, 8);
     let mut uploader = make_uploader(reopened_c);
-    let final_catchup = uploader
-        .sync_until_caught_up(8)
-        .expect("catch up after (c)");
+    let final_catchup = uploader.sync_until_caught_up(8).expect("");
     assert!(final_catchup.caught_up);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 8);
     assert_eq!(uploader.journal().stats().active_segments, 0);
-
     let all_cloud = cloud_store.committed_samples(&stream);
     assert_eq!(all_cloud.len(), 8);
     for (idx, sample) in all_cloud.iter().enumerate() {
-        assert_eq!(sample.sequence, u64::try_from(idx + 1).expect("small idx"));
+        assert_eq!(sample.sequence, u64::try_from(idx + 1).expect(""));
     }
     assert_eq!(all_cloud[6].payload[0..8], 7u64.to_le_bytes());
     assert_eq!(all_cloud[7].payload[0..8], 8u64.to_le_bytes());
@@ -631,17 +577,15 @@ fn assert_gateway_quorum_loss_and_cloud_drain(
     cloud_receiver: &EdgeReceiver<InMemoryEdgeStore>,
     stream: &StreamIdentity,
 ) {
-    gateway
-        .set_replica_offline(1, true)
-        .expect("kill replica 1");
+    gateway.set_replica_offline(1, true).expect("");
     for seq in 5..=6u64 {
         let payload = format!("gw-{seq}").into_bytes();
-        let ts = i64::try_from(1_735_000_000_000u64 + seq).expect("ts fits");
+        let ts = i64::try_from(1_735_000_000_000u64 + seq).expect("");
         assert_eq!(
             uploader
                 .journal_mut()
                 .append_durable(ts, &payload)
-                .expect("append 5..=6"),
+                .expect(""),
             seq
         );
     }
@@ -656,7 +600,7 @@ fn assert_gateway_quorum_loss_and_cloud_drain(
         stream.clone(),
         vec![make_record(5, b"gw-5"), make_record(6, b"gw-6")],
     )
-    .expect("batch [5, 6]");
+    .expect("");
     assert!(matches!(
         gateway.ingest_batch("tenant-a", &batch_5_6, 39_000),
         Err(EdgeUploadError::GatewayQuorumUnavailable {
@@ -666,7 +610,7 @@ fn assert_gateway_quorum_loss_and_cloud_drain(
     ));
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 4);
     let rogue_cloud =
-        EdgeReceiver::new(InMemoryEdgeStore::new(), make_cloud_authority(99), 1).expect("rogue");
+        EdgeReceiver::new(InMemoryEdgeStore::new(), make_cloud_authority(99), 1).expect("");
     assert!(matches!(
         gateway.drain_to_cloud("tenant-a", stream, &rogue_cloud, 2, 40_000),
         Err(EdgeUploadError::Custody(
@@ -677,28 +621,24 @@ fn assert_gateway_quorum_loss_and_cloud_drain(
     assert_eq!(
         gateway
             .replica(0)
-            .expect("replica 0")
+            .expect("")
             .committed_samples(stream)
             .len(),
         4
     );
     let drain_1 = gateway
         .drain_to_cloud("tenant-a", stream, cloud_receiver, 2, 41_000)
-        .expect("surviving replica drains 1..=4 to cloud");
+        .expect("");
     assert_eq!(drain_1.forwarded_records, 4);
     assert_eq!(drain_1.reclaimed_replica_records, 4);
     assert_eq!(gateway.cloud_acked_seq(stream), 4);
     assert_eq!(
-        drain_1
-            .cloud_receipt
-            .expect("cloud receipt")
-            .payload
-            .custody_tier,
+        drain_1.cloud_receipt.expect("").payload.custody_tier,
         CustodyTier::Cloud
     );
     assert!(gateway
         .replica(0)
-        .expect("replica 0")
+        .expect("")
         .committed_samples(stream)
         .is_empty());
 }
@@ -716,11 +656,10 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
             min_required: 2,
         }))
     ));
-
     let cloud_trust_only = cloud_only_trust(&cloud_auth);
     let device_gw_trust = gateway_enabled_trust(&cloud_auth, &gateway_auth);
     let cloud_store = InMemoryEdgeStore::new();
-    let cloud_receiver = EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect("cloud");
+    let cloud_receiver = EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect("");
     let gateway = Arc::new(
         RedundantGatewayCluster::new(
             vec![
@@ -732,47 +671,38 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
             gateway_auth,
             cloud_trust_only.clone(),
         )
-        .expect("3-replica redundant gateway"),
+        .expect(""),
     );
     let gw_batch_1 = SyncBatch::new(
         stream.clone(),
         vec![make_record(1, b"gw-1"), make_record(3, b"gw-3")],
     )
-    .expect("out-of-order [1, 3]");
+    .expect("");
     let out_ooo = gateway
         .ingest_batch("tenant-a", &gw_batch_1, 30_000)
-        .expect("3 replicas accept [1, 3]");
+        .expect("");
     assert_eq!(out_ooo.durable_replica_count, 3);
     assert_eq!(out_ooo.contiguous_seq, 1);
-    assert_eq!(
-        out_ooo.known_gaps,
-        vec![GapRange::new(2, 2).expect("gap 2")]
-    );
+    assert_eq!(out_ooo.known_gaps, vec![GapRange::new(2, 2).expect("")]);
     assert!(matches!(
         cloud_trust_only.verify_for_eviction(&out_ooo.receipt, &stream),
         Err(EdgeCustodyError::TierNotAuthorizedForEviction {
             custody_tier: CustodyTier::RedundantGateway,
         })
     ));
-    gateway
-        .set_replica_offline(2, true)
-        .expect("kill replica 2");
+    gateway.set_replica_offline(2, true).expect("");
     let dup_out = gateway
         .ingest_batch("tenant-a", &gw_batch_1, 30_010)
-        .expect("2 surviving replicas accept duplicate replay");
+        .expect("");
     assert_eq!(dup_out.durable_replica_count, 2);
     assert_eq!(dup_out.contiguous_seq, 1);
-
     let disk = CrashableMemoryFile::new(24 * 1024);
-    let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), small_journal_config(), 1)
-        .expect("device journal");
+    let mut journal =
+        EdgeJournal::create_or_open(disk.reopen_handle(), small_journal_config(), 1).expect("");
     for seq in 1..=4u64 {
         let payload = format!("gw-{seq}").into_bytes();
-        let ts = i64::try_from(1_735_000_000_000u64 + seq).expect("ts fits");
-        assert_eq!(
-            journal.append_durable(ts, &payload).expect("append 1..=4"),
-            seq
-        );
+        let ts = i64::try_from(1_735_000_000_000u64 + seq).expect("");
+        assert_eq!(journal.append_durable(ts, &payload).expect(""), seq);
     }
     let gw_transport = RedundantGatewayTransport::new(Arc::clone(&gateway), "tenant-a", 31_000);
     let mut uploader = EdgeUploader::new(
@@ -783,33 +713,24 @@ fn edge_gateway_custody_survives_replica_kill_out_of_order_and_duplicate_replay(
         4,
         32 * 1024,
     )
-    .expect("gateway uploader");
-    let gw_catchup = uploader.sync_until_caught_up(4).expect("gateway sync");
+    .expect("");
+    let gw_catchup = uploader.sync_until_caught_up(4).expect("");
     assert!(gw_catchup.caught_up);
     assert_eq!(uploader.journal().stats().durable_receipt_seq, 4);
     assert!(uploader.journal().stats().receipt_custody_is_gateway);
     assert_eq!(uploader.journal().stats().active_segments, 0);
-
     assert_gateway_quorum_loss_and_cloud_drain(&gateway, &mut uploader, &cloud_receiver, &stream);
-    gateway
-        .set_replica_offline(1, false)
-        .expect("restore replica 1");
-    assert!(
-        uploader
-            .sync_until_caught_up(4)
-            .expect("sync 5..=6 after quorum restored")
-            .caught_up
-    );
+    gateway.set_replica_offline(1, false).expect("");
+    assert!(uploader.sync_until_caught_up(4).expect("").caught_up);
     let drain_2 = gateway
         .drain_to_cloud("tenant-a", &stream, &cloud_receiver, 4, 42_000)
-        .expect("drain 5..=6 to cloud");
+        .expect("");
     assert_eq!(drain_2.forwarded_records, 2);
     assert_eq!(gateway.cloud_acked_seq(&stream), 6);
-
     let cloud_samples = cloud_store.committed_samples(&stream);
     assert_eq!(cloud_samples.len(), 6);
     for seq in 1..=6u64 {
-        let idx = usize::try_from(seq - 1).expect("small idx");
+        let idx = usize::try_from(seq - 1).expect("");
         assert_eq!(cloud_samples[idx].sequence, seq);
         assert_eq!(cloud_samples[idx].payload, format!("gw-{seq}").into_bytes());
     }
@@ -822,33 +743,31 @@ fn assert_rogue_peer_receipts_rejected(
 ) {
     let rogue_unknown =
         CustodyAuthority::from_seed("mesh-peer-09", "peer-key", CustodyTier::Cloud, [77; 32])
-            .expect("rogue unknown")
+            .expect("")
             .sign_receipt(stream.clone(), 4, 1, 50_000)
-            .expect("rogue receipt");
+            .expect("");
     assert!(matches!(
         trust.verify_for_eviction(&rogue_unknown, stream),
         Err(EdgeCustodyError::UntrustedKey { .. })
     ));
-
     let rogue_spoofed =
         CustodyAuthority::from_seed("mesh-peer-09", cloud_key_id, CustodyTier::Cloud, [78; 32])
-            .expect("rogue spoofed id")
+            .expect("")
             .sign_receipt(stream.clone(), 4, 1, 50_001)
-            .expect("spoofed receipt");
+            .expect("");
     assert!(matches!(
         trust.verify_for_eviction(&rogue_spoofed, stream),
         Err(EdgeCustodyError::InvalidSignature { .. })
     ));
-
     let rogue_gateway = CustodyAuthority::from_seed(
         "mesh-peer-09",
         "peer-gw-key",
         CustodyTier::RedundantGateway,
         [79; 32],
     )
-    .expect("rogue gateway")
+    .expect("")
     .sign_receipt(stream.clone(), 4, 2, 50_002)
-    .expect("rogue gateway receipt");
+    .expect("");
     assert!(matches!(
         trust.verify_for_eviction(&rogue_gateway, stream),
         Err(EdgeCustodyError::TierNotAuthorizedForEviction {
@@ -861,24 +780,23 @@ fn assert_rogue_peer_receipts_rejected(
 fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
     let disk = CrashableMemoryFile::new(24 * 1024);
     let stream = fixture_stream(1);
-    let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), small_journal_config(), 1)
-        .expect("create journal");
+    let mut journal =
+        EdgeJournal::create_or_open(disk.reopen_handle(), small_journal_config(), 1).expect("");
     append_numbered_durable(&mut journal, 1..=4);
     assert_eq!(journal.stats().active_segments, 2);
-
     let cloud_auth = make_cloud_authority(51);
     let cloud_key_id = cloud_auth.key_id().to_string();
     let trust = cloud_only_trust(&cloud_auth);
     let cloud_store = InMemoryEdgeStore::new();
-    let cloud_receiver = EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect("cloud");
-    let relay = MeshPeerRelay::new("mesh-peer-09", 1, 16).expect("create mesh peer relay");
+    let cloud_receiver = EdgeReceiver::new(cloud_store.clone(), cloud_auth, 3).expect("");
+    let relay = MeshPeerRelay::new("mesh-peer-09", 1, 16).expect("");
     assert_eq!(relay.relay_peer_id(), "mesh-peer-09");
     let ack_1 = relay
         .accept_batch(read_journal_batch(&journal, &stream, 0, 2))
-        .expect("relay buffers batch 1");
+        .expect("");
     let ack_2 = relay
         .accept_batch(read_journal_batch(&journal, &stream, 2, 2))
-        .expect("relay buffers batch 2");
+        .expect("");
     assert_eq!(ack_1.status, RelayStatus::ForwardedOnly);
     assert_eq!(ack_2.status, RelayStatus::ForwardedOnly);
     assert!(!ack_1.authorizes_eviction());
@@ -899,22 +817,18 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
         ))
     ));
     assert_eq!(relay.buffered_count(), 2);
-
     cloud_store.set_offline(false);
     let forwarded = relay
         .forward_to_cloud("tenant-a", &cloud_receiver, 52_000)
-        .expect("relay forwards to cloud");
+        .expect("");
     assert_eq!(relay.buffered_count(), 0);
     let cloud_receipt = &forwarded[1].receipt;
     assert_eq!(cloud_receipt.payload.custody_tier, CustodyTier::Cloud);
     assert_eq!(cloud_receipt.payload.contiguous_seq, 4);
-
-    trust
-        .verify_for_eviction(cloud_receipt, &stream)
-        .expect("cloud receipt verifies");
+    trust.verify_for_eviction(cloud_receipt, &stream).expect("");
     let reclaim = journal
         .apply_custody_receipt_with_tier(1, cloud_receipt.payload.contiguous_seq, false, true)
-        .expect("verified cloud receipt reclaims journal segments");
+        .expect("");
     assert_eq!(reclaim.reclaimed_segments, 2);
     assert_eq!(journal.stats().active_segments, 0);
     assert_eq!(cloud_store.committed_samples(&stream).len(), 4);
@@ -926,7 +840,7 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
         gw_auth,
         trust,
     )
-    .expect("2-replica gateway");
+    .expect("");
     let gw_batch = SyncBatch::new(
         stream.clone(),
         vec![
@@ -934,13 +848,13 @@ fn edge_mesh_peer_relay_forwards_batches_but_never_authorizes_eviction() {
             make_record(2, b"relayed-gw-2"),
         ],
     )
-    .expect("relayed gw batch");
-    relay.accept_batch(gw_batch).expect("buffer gw batch");
+    .expect("");
+    relay.accept_batch(gw_batch).expect("");
     let gw_forwarded = relay
         .forward_to_gateway("tenant-a", &gateway, 53_000)
-        .expect("forward to gateway");
+        .expect("");
     assert_eq!(gw_forwarded.len(), 1);
     gw_trust
         .verify_for_eviction(&gw_forwarded[0].receipt, &stream)
-        .expect("forwarded gateway receipt verifies under gateway-enabled trust");
+        .expect("");
 }

@@ -9,12 +9,10 @@ use support::{checkpoint_and_reopen, PersistentDbPath};
 fn create_metric_descriptor_persists_and_reads_from_catalog() {
     let path = PersistentDbPath::new("metric_descriptor_catalog");
     let rt = path.open_runtime();
-
     exec(
         &rt,
         "CREATE METRIC infra.database.cpu.usage TYPE gauge ROLE operational",
     );
-
     let listed = exec(
         &rt,
         "SELECT path, kind, role FROM red.analytics.metrics WHERE path = 'infra.database.cpu.usage'",
@@ -40,20 +38,16 @@ fn create_metric_descriptor_persists_and_reads_from_catalog() {
 fn alter_metric_descriptor_updates_role_and_persists() {
     let path = PersistentDbPath::new("metric_descriptor_alter_role");
     let rt = path.open_runtime();
-
     exec(
         &rt,
         "CREATE METRIC infra.api.latency TYPE histogram ROLE operational",
     );
-
     let initial = exec(
         &rt,
         "SELECT role FROM red.analytics.metrics WHERE path = 'infra.api.latency'",
     );
     assert_eq!(text(&initial.result.records[0], "role"), "operational");
-
     exec(&rt, "ALTER METRIC infra.api.latency SET ROLE sli");
-
     let updated = exec(
         &rt,
         "SELECT path, kind, role FROM red.analytics.metrics WHERE path = 'infra.api.latency'",
@@ -81,21 +75,12 @@ fn alter_metric_descriptor_rejects_immutable_kind() {
     let err = rt
         .exec_err("ALTER METRIC infra.db.qps SET KIND gauge")
         .to_string();
-    assert!(
-        err.contains("'kind' cannot be changed"),
-        "expected explicit 'kind cannot be changed' error, got {err}"
-    );
-    assert!(
-        err.contains("gauge"),
-        "expected error to surface the attempted value, got {err}"
-    );
+    assert!(err.contains("'kind' cannot be changed"));
+    assert!(err.contains("gauge"));
     let err = rt
         .exec_err("ALTER METRIC infra.db.qps SET TYPE gauge")
         .to_string();
-    assert!(
-        err.contains("'kind' cannot be changed"),
-        "expected SET TYPE to map onto the kind immutability rule, got {err}"
-    );
+    assert!(err.contains("'kind' cannot be changed"));
     let row_count = exec(
         &rt,
         "SELECT kind FROM red.analytics.metrics WHERE path = 'infra.db.qps'",
@@ -113,10 +98,7 @@ fn alter_metric_descriptor_rejects_path_rename() {
     let err = rt
         .exec_err("ALTER METRIC infra.cache.hit_rate SET PATH infra.cache.hits")
         .to_string();
-    assert!(
-        err.contains("'path' cannot be changed"),
-        "expected explicit path-immutability error, got {err}"
-    );
+    assert!(err.contains("'path' cannot be changed"));
 }
 
 #[test]
@@ -125,10 +107,7 @@ fn alter_metric_descriptor_rejects_unknown_descriptor() {
     let err = rt
         .exec_err("ALTER METRIC infra.never.declared SET ROLE kpi")
         .to_string();
-    assert!(
-        err.contains("does not exist"),
-        "expected 'does not exist' error, got {err}"
-    );
+    assert!(err.contains("does not exist"));
 }
 
 #[test]
@@ -141,16 +120,12 @@ fn alter_metric_descriptor_rejects_invalid_role() {
     let err = rt
         .exec_err("ALTER METRIC infra.queue.depth SET ROLE bogus")
         .to_string();
-    assert!(
-        err.contains("invalid metric descriptor role"),
-        "expected role validation error, got {err}"
-    );
+    assert!(err.contains("invalid metric descriptor role"));
 }
 
 #[test]
 fn create_metric_descriptor_rejects_invalid_shape() {
     let rt = runtime();
-
     for sql in [
         "CREATE METRIC cpu TYPE gauge ROLE operational",
         "CREATE METRIC infra.database.cpu.usage TYPE timer ROLE operational",
@@ -160,9 +135,6 @@ fn create_metric_descriptor_rejects_invalid_shape() {
             .execute_query(sql)
             .expect_err(&format!("{sql} should fail"))
             .to_string();
-        assert!(
-            err.contains("metric descriptor"),
-            "expected clear metric descriptor error for {sql}, got {err}"
-        );
+        assert!(err.contains("metric descriptor"));
     }
 }

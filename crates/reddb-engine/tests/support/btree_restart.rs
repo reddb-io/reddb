@@ -40,8 +40,8 @@ fn entity_record(entity: &UnifiedEntity) -> Vec<u8> {
 
 fn decode_entity(record: &[u8]) -> UnifiedEntity {
     let frame = reddb_file::decode_native_entity_record_frame(record)
-        .expect("valid RER1 frame")
-        .expect("entity frame");
+        .expect("")
+        .expect("");
     assert_eq!(frame.metadata, ENTITY_METADATA);
     let mut consumed = 0;
     let entity = read_entity_binary(
@@ -49,16 +49,14 @@ fn decode_entity(record: &[u8]) -> UnifiedEntity {
         &mut consumed,
         reddb_file::STORE_VERSION_CURRENT,
     )
-    .expect("persisted logical entity");
+    .expect("");
     assert_eq!(consumed, frame.entity.len());
     entity
 }
 
 fn verify_entities<P: PageStore>(tree: &BTree<P>, updated: bool) -> Result<(), BTreeError> {
     for mut expected in corpus::entities() {
-        let record = tree
-            .get(&entity_key(&expected))?
-            .expect("persisted entity record");
+        let record = tree.get(&entity_key(&expected))?.expect("");
         let entity = decode_entity(&record);
         assert_eq!(entity.id, expected.id);
         assert_eq!(entity.kind, expected.kind);
@@ -71,36 +69,29 @@ fn verify_entities<P: PageStore>(tree: &BTree<P>, updated: bool) -> Result<(), B
             expected.updated_at += 1;
             expected.sequence_id += 1;
         }
-        let materialized = runtime_table_record_from_entity_ref(&entity).expect("persisted record");
+        let materialized = runtime_table_record_from_entity_ref(&entity).expect("");
         assert_eq!(
             materialized.get("rid"),
             Some(&Value::UnsignedInteger(entity.logical_id().raw()))
         );
         assert_eq!(
             record_fields(materialized),
-            record_fields(
-                runtime_table_record_from_entity_ref(&expected).expect("original record")
-            )
+            record_fields(runtime_table_record_from_entity_ref(&expected).expect(""))
         );
         let columns = ["answer", "metric", "max", "name", "payload"].map(String::from);
-        let projected = runtime_table_record_from_entity_ref_projected(&entity, &columns)
-            .expect("projected persisted record");
+        let projected =
+            runtime_table_record_from_entity_ref_projected(&entity, &columns).expect("");
         if entity.id.raw() == 1025 {
-            assert_eq!(
-                projected.get("answer"),
-                Some(&Value::Integer(42)),
-                "persisted binary document projection"
-            );
+            assert_eq!(projected.get("answer"), Some(&Value::Integer(42)));
         }
         assert_eq!(
             record_fields(projected),
             record_fields(
-                runtime_table_record_from_entity_ref_projected(&expected, &columns)
-                    .expect("original projected record")
+                runtime_table_record_from_entity_ref_projected(&expected, &columns).expect("")
             )
         );
         if entity.id.raw() == 1024 {
-            assert_eq!(entity.data.as_row().expect("row").columns, corpus::values());
+            assert_eq!(entity.data.as_row().expect("").columns, corpus::values());
         }
     }
     Ok(())
@@ -163,7 +154,7 @@ pub fn verify<P: PageStore>(tree: &BTree<P>, updated: bool) -> Result<(), BTreeE
     let records = expected(updated);
     assert_eq!(tree.count()?, records.len());
     for (key, value) in &records {
-        assert_eq!(tree.get(key)?.as_ref(), Some(value), "point lookup {key:?}");
+        assert_eq!(tree.get(key)?.as_ref(), Some(value));
     }
     let mut cursor = tree.cursor_first()?;
     for entry in records {
@@ -174,7 +165,7 @@ pub fn verify<P: PageStore>(tree: &BTree<P>, updated: bool) -> Result<(), BTreeE
     }
     assert!(cursor.next()?.is_none());
     let mut cursor = tree.cursor_seek(&200u32.to_be_bytes())?;
-    assert_eq!(cursor.next()?.expect("seek result").0, 200u32.to_be_bytes());
+    assert_eq!(cursor.next()?.expect("").0, 200u32.to_be_bytes());
     Ok(())
 }
 
@@ -192,7 +183,7 @@ pub fn mutate<P: PageStore>(tree: &BTree<P>) -> Result<(), BTreeError> {
     tree.upsert(b"overflow", &bytes(9, 90_000))?;
     for original in corpus::entities() {
         let key = entity_key(&original);
-        let record = tree.get(&key)?.expect("original entity frame");
+        let record = tree.get(&key)?.expect("");
         let mut entity = decode_entity(&record);
         entity.sequence_id += 1;
         entity.updated_at += 1;

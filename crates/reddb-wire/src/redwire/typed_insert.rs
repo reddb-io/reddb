@@ -57,7 +57,6 @@ pub fn encode_typed_insert(request: &TypedInsertRequest) -> Result<Vec<u8>, Type
         .map_err(|_| TypedInsertError::LengthOverflow("collection"))?;
     let field_count = u16::try_from(request.fields.len())
         .map_err(|_| TypedInsertError::LengthOverflow("fields"))?;
-
     let mut names = BTreeSet::new();
     let mut out = Vec::new();
     out.push(TYPED_INSERT_VERSION);
@@ -84,11 +83,9 @@ pub fn decode_typed_insert(payload: &[u8]) -> Result<TypedInsertRequest, TypedIn
     if version != TYPED_INSERT_VERSION {
         return Err(TypedInsertError::UnsupportedVersion(version));
     }
-
     let collection_len = read_u16(payload, &mut pos, "collection_len")? as usize;
     let collection = read_string(payload, &mut pos, collection_len, "collection")?;
     validate_name(&collection, "collection")?;
-
     let field_count = read_u16(payload, &mut pos, "field_count")? as usize;
     let minimum_field_bytes = field_count
         .checked_mul(3)
@@ -96,7 +93,6 @@ pub fn decode_typed_insert(payload: &[u8]) -> Result<TypedInsertRequest, TypedIn
     if payload.len().saturating_sub(pos) < minimum_field_bytes {
         return Err(TypedInsertError::Truncated("fields"));
     }
-
     let mut names = BTreeSet::new();
     let mut fields = Vec::with_capacity(field_count);
     for _ in 0..field_count {
@@ -163,7 +159,6 @@ fn read_bytes<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn all_values_request() -> TypedInsertRequest {
         TypedInsertRequest {
             collection: "events".to_string(),
@@ -211,14 +206,12 @@ mod tests {
             ],
         }
     }
-
     #[test]
     fn round_trips_all_parameter_value_variants() {
         let request = all_values_request();
-        let encoded = encode_typed_insert(&request).expect("encode");
-        assert_eq!(decode_typed_insert(&encoded).expect("decode"), request);
+        let encoded = encode_typed_insert(&request).expect("");
+        assert_eq!(decode_typed_insert(&encoded).expect(""), request);
     }
-
     #[test]
     fn simple_request_bytes_are_pinned_for_other_drivers() {
         let request = TypedInsertRequest {
@@ -235,7 +228,7 @@ mod tests {
             ],
         };
         assert_eq!(
-            encode_typed_insert(&request).expect("encode"),
+            encode_typed_insert(&request).expect(""),
             vec![
                 0x01, 0x05, 0x00, b'u', b's', b'e', b'r', b's', 0x02, 0x00, 0x04, 0x00, b'n', b'a',
                 b'm', b'e', 0x04, 0x03, 0x00, 0x00, 0x00, b'A', b'd', b'a', 0x03, 0x00, b'a', b'g',
@@ -243,17 +236,15 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn preserves_empty_field_set_for_default_only_rows() {
         let request = TypedInsertRequest {
             collection: "defaults".into(),
             fields: Vec::new(),
         };
-        let encoded = encode_typed_insert(&request).expect("encode");
-        assert_eq!(decode_typed_insert(&encoded).expect("decode"), request);
+        let encoded = encode_typed_insert(&request).expect("");
+        assert_eq!(decode_typed_insert(&encoded).expect(""), request);
     }
-
     #[test]
     fn rejects_duplicate_empty_and_trailing_fields() {
         let duplicate = TypedInsertRequest {
@@ -272,7 +263,6 @@ mod tests {
         assert!(
             matches!(encode_typed_insert(&duplicate), Err(TypedInsertError::DuplicateField(name)) if name == "id")
         );
-
         let empty = TypedInsertRequest {
             collection: "events".into(),
             fields: vec![TypedInsertField {
@@ -284,15 +274,13 @@ mod tests {
             encode_typed_insert(&empty),
             Err(TypedInsertError::EmptyFieldName)
         );
-
-        let mut encoded = encode_typed_insert(&all_values_request()).expect("encode");
+        let mut encoded = encode_typed_insert(&all_values_request()).expect("");
         encoded.push(0);
         assert_eq!(
             decode_typed_insert(&encoded),
             Err(TypedInsertError::TrailingBytes(1))
         );
     }
-
     #[test]
     fn rejects_bad_version_utf8_and_truncation() {
         assert_eq!(
@@ -303,13 +291,9 @@ mod tests {
             decode_typed_insert(&[1, 1, 0, 0xFF, 0, 0]),
             Err(TypedInsertError::InvalidUtf8("collection"))
         );
-
-        let encoded = encode_typed_insert(&all_values_request()).expect("encode");
+        let encoded = encode_typed_insert(&all_values_request()).expect("");
         for len in 0..encoded.len() {
-            assert!(
-                decode_typed_insert(&encoded[..len]).is_err(),
-                "prefix {len} unexpectedly decoded"
-            );
+            assert!(decode_typed_insert(&encoded[..len]).is_err());
         }
     }
 }

@@ -32,17 +32,14 @@ impl HttpOptions {
             read_only: false,
         }
     }
-
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
         self.token = Some(token.into());
         self
     }
-
     pub fn with_dangerous_accept_invalid_certs(mut self, accept: bool) -> Self {
         self.dangerous_accept_invalid_certs = accept;
         self
     }
-
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
@@ -53,7 +50,6 @@ impl HttpClient {
     pub fn new(opts: HttpOptions) -> Result<Self> {
         Self::new_with_pem(opts, None, None)
     }
-
     pub(crate) fn new_with_pem(
         opts: HttpOptions,
         ca: Option<&[u8]>,
@@ -87,13 +83,11 @@ impl HttpClient {
             read_only: opts.read_only,
         })
     }
-
     pub async fn connect(opts: HttpOptions) -> Result<Self> {
         let handle = Self::new(opts)?;
         handle.health().await?;
         Ok(handle)
     }
-
     pub async fn login(&mut self, username: &str, password: &str) -> Result<Value> {
         let body = serde_json::json!({
             "username": username,
@@ -117,13 +111,11 @@ impl HttpClient {
         }
         Ok(value)
     }
-
     pub async fn health(&self) -> Result<Value> {
         let url = format!("{}/health", self.base_url);
         let resp = self.inner.get(&url).send().await.map_err(net_err)?;
         decode_envelope(resp).await
     }
-
     pub async fn cluster_topology_json(&self) -> Result<Option<Value>> {
         let url = format!("{}/cluster/topology", self.base_url);
         let response = self
@@ -138,11 +130,9 @@ impl HttpClient {
         }
         decode_envelope(response).await.map(Some)
     }
-
     pub async fn post_json(&self, path: &str, body: &JsonValue) -> Result<String> {
         self.post_json_value(path, &json_value_to_serde(body)).await
     }
-
     pub async fn get_text(&self, path: &str) -> Result<String> {
         let url = format!("{}{}", self.base_url, path);
         let response = self
@@ -154,7 +144,6 @@ impl HttpClient {
             .map_err(net_err)?;
         decode_text(response).await
     }
-
     pub async fn get_text_with_status(&self, path: &str) -> Result<(u16, String)> {
         let url = format!("{}{}", self.base_url, path);
         let response = self
@@ -171,7 +160,6 @@ impl HttpClient {
             .map_err(|e| ClientError::new(ErrorCode::Network, format!("read body: {e}")))?;
         Ok((status, text))
     }
-
     pub async fn blob_cache_compare_and_set(
         &self,
         namespace: &str,
@@ -192,13 +180,11 @@ impl HttpClient {
         self.post_json_value("/admin/cache/compare-and-set", &body)
             .await
     }
-
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
         let body = serde_json::json!({ "query": sql });
         let value = self.send_json(Method::POST, "/query", &body).await?;
         Ok(QueryResult::from_envelope(value))
     }
-
     pub async fn query_with(
         &self,
         sql: &str,
@@ -208,7 +194,6 @@ impl HttpClient {
             self.query_json(sql, params).await?,
         ))
     }
-
     pub async fn query_json(
         &self,
         sql: &str,
@@ -222,7 +207,6 @@ impl HttpClient {
         let body = serde_json::json!({ "query": sql, "params": json_params });
         self.send_json(Method::POST, "/query", &body).await
     }
-
     pub async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         let url_path = format!("/collections/{}/rows", urlencoded(collection),);
         let value = self
@@ -250,7 +234,6 @@ impl HttpClient {
             .or_else(|| rid.clone());
         Ok(InsertResult { affected, rid, id })
     }
-
     pub async fn bulk_insert(
         &self,
         collection: &str,
@@ -263,7 +246,6 @@ impl HttpClient {
         let value = self.send_json(Method::POST, &url_path, &body).await?;
         Ok(bulk_insert_result_from_json(value))
     }
-
     pub async fn bulk_insert_json(
         &self,
         collection: &str,
@@ -275,7 +257,6 @@ impl HttpClient {
             .await?;
         Ok(bulk_insert_result_from_json(value))
     }
-
     pub async fn delete(&self, collection: &str, id: &str) -> Result<u64> {
         let url_path = format!("/collections/{}/{}", urlencoded(collection), urlencoded(id),);
         let url = format!("{}{}", self.base_url, url_path);
@@ -293,7 +274,6 @@ impl HttpClient {
             .and_then(|v| v.as_u64())
             .unwrap_or(0))
     }
-
     pub async fn watch_kv(
         &self,
         collection: &str,
@@ -330,9 +310,10 @@ impl HttpClient {
             .text()
             .await
             .map_err(|e| ClientError::new(ErrorCode::Network, format!("read body: {e}")))?;
-        if !status.is_success() {
-            return Err(http_err(status, Some(Value::String(text))));
-        }
+        crate::bail_if!(
+            !status.is_success(),
+            http_err(status, Some(Value::String(text)))
+        );
         let mut out = Vec::new();
         for block in text.split("\n\n") {
             let Some(line) = block.lines().find(|line| line.starts_with("data: ")) else {
@@ -367,11 +348,9 @@ impl HttpClient {
         }
         Ok(out)
     }
-
     pub async fn close(&self) -> Result<()> {
         Ok(())
     }
-
     async fn send_json(&self, method: Method, path: &str, body: &Value) -> Result<Value> {
         let url = format!("{}{}", self.base_url, path);
         let resp = self
@@ -384,7 +363,6 @@ impl HttpClient {
             .map_err(net_err)?;
         decode_envelope(resp).await
     }
-
     async fn post_json_value(&self, path: &str, body: &Value) -> Result<String> {
         let url = format!("{}{}", self.base_url, path);
         let response = self
@@ -397,7 +375,6 @@ impl HttpClient {
             .map_err(net_err)?;
         decode_text(response).await
     }
-
     fn headers(&self) -> HeaderMap {
         let mut h = HeaderMap::new();
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -430,9 +407,7 @@ async fn decode_envelope(response: reqwest::Response) -> Result<Value> {
             Err(_) => Some(Value::String(text.clone())),
         }
     };
-    if !status.is_success() {
-        return Err(http_err(status, body));
-    }
+    crate::bail_if!(!status.is_success(), http_err(status, body));
     if let Some(Value::Object(map)) = &body {
         if let Some(Value::Bool(false)) = map.get("ok") {
             let msg = map
@@ -593,7 +568,6 @@ fn json_id_to_string(value: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn structured_capacity_response_maps_to_overloaded() {
         let body = serde_json::json!({
@@ -607,7 +581,6 @@ mod tests {
         assert!(error.message.contains("execution_queue_full"));
         assert!(error.message.contains("retry after 5s"));
     }
-
     #[test]
     fn principal_capacity_response_maps_to_overloaded() {
         let body = serde_json::json!({

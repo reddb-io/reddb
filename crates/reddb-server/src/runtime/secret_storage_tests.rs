@@ -34,14 +34,14 @@ fn open(dir: &Path, paged: bool) -> (RedDBRuntime, [u8; 32]) {
     let options = if paged {
         options
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("storage profile")
+            .expect("")
     } else {
         options
     };
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     let auth = Arc::new(AuthStore::new(AuthConfig::default()));
     auth.ensure_vault_secret_key();
-    let key = auth.vault_secret_key().expect("vault key");
+    let key = auth.vault_secret_key().expect("");
     runtime.set_auth_store(auth);
     for statement in TABLES {
         runtime.execute_query(statement).expect(statement);
@@ -50,8 +50,8 @@ fn open(dir: &Path, paged: bool) -> (RedDBRuntime, [u8; 32]) {
 }
 
 fn files_with(dir: &Path, needle: &str, found: &mut Vec<String>) {
-    for entry in std::fs::read_dir(dir).expect("folder") {
-        let path = entry.expect("entry").path();
+    for entry in std::fs::read_dir(dir).expect("") {
+        let path = entry.expect("").path();
         if path.is_dir() {
             files_with(&path, needle, found);
         } else if let Ok(bytes) = std::fs::read(&path) {
@@ -59,7 +59,7 @@ fn files_with(dir: &Path, needle: &str, found: &mut Vec<String>) {
                 .windows(needle.len())
                 .any(|part| part == needle.as_bytes())
             {
-                found.push(path.file_name().expect("name").to_string_lossy().into());
+                found.push(path.file_name().expect("").to_string_lossy().into());
             }
         }
     }
@@ -88,7 +88,7 @@ fn matches(runtime: &RedDBRuntime, table: &str, predicate: &str) -> usize {
 #[test]
 fn no_index_leaves_a_secret_in_plain_text() {
     for paged in [true, false] {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let (runtime, _key) = open(dir.path(), paged);
         for sql in [
             "CREATE TABLE notes (id INTEGER PRIMARY KEY, note TEXT)",
@@ -111,11 +111,11 @@ fn no_index_leaves_a_secret_in_plain_text() {
             .collect();
         let mut wrong = Vec::new();
         readable(dir.path(), "before a checkpoint", &needles, &mut wrong);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         readable(dir.path(), "after a checkpoint", &needles, &mut wrong);
         drop(runtime);
         readable(dir.path(), "after the end", &needles, &mut wrong);
-        assert!(wrong.is_empty(), "paged {paged}: {wrong:#?}");
+        assert!(wrong.is_empty());
     }
 }
 
@@ -171,9 +171,8 @@ fn no_statement_leaves_a_secret_in_plain_text() {
             &["25", "#a", "#c", "26", "#b", "#d"],
         ),
     ];
-
     for paged in [true, false] {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let (runtime, _key) = open(dir.path(), paged);
         for statement in ["CREATE QUEUE jobs", "CREATE TIMESERIES points"] {
             runtime.execute_query(statement).expect(statement);
@@ -187,7 +186,7 @@ fn no_statement_leaves_a_secret_in_plain_text() {
         for statement in statements {
             let sql = statement.replace('#', &text_of(statement));
             if let Err(error) = runtime.execute_query(&sql) {
-                panic!("paged {paged}: {statement}: {error}");
+                panic!("{paged} {statement} {error}");
             }
         }
         for (statement, params) in with_params {
@@ -202,10 +201,9 @@ fn no_statement_leaves_a_secret_in_plain_text() {
             if let Err(error) =
                 runtime.execute_query_with_params(&statement.replace('#', &text), &params)
             {
-                panic!("paged {paged}: {statement}: {error}");
+                panic!("{paged} {statement} {error}");
             }
         }
-
         let mut wrong = Vec::new();
         for table in ["pw_plain", "pw_keyed", "both_plain", "both_keyed"] {
             let first = needles
@@ -261,14 +259,13 @@ fn no_statement_leaves_a_secret_in_plain_text() {
         runtime.exec("INSERT INTO control (id, v) VALUES (1, 'zqcontroltext')");
         let mut control = Vec::new();
         files_with(dir.path(), "zqcontroltext", &mut control);
-        assert!(!control.is_empty(), "the search misses a text column");
-
+        assert!(!control.is_empty());
         readable(dir.path(), "before the checkpoint", &needles, &mut wrong);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         readable(dir.path(), "after the checkpoint", &needles, &mut wrong);
         drop(runtime);
         readable(dir.path(), "after closing", &needles, &mut wrong);
-        assert!(wrong.is_empty(), "paged {paged}:\n{}", wrong.join("\n"));
+        assert!(wrong.is_empty());
     }
 }
 
@@ -284,7 +281,7 @@ fn flush_result_cache(runtime: &RedDBRuntime) {
         runtime.promote_volatile_result_cache_entry();
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    panic!("the result cache still waits to write an entry");
+    panic!();
 }
 
 #[test]
@@ -309,7 +306,7 @@ fn the_result_cache_never_writes_a_typed_secret() {
         ("SELECT id FROM undeclared WHERE v = '#'", false),
     ];
     for paged in [true, false] {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let (runtime, _key) = open(dir.path(), paged);
         for statement in [
             "INSERT INTO both_keyed (id, pw, tok) VALUES (1, PASSWORD('right'), SECRET('hidden'))",
@@ -331,11 +328,11 @@ fn the_result_cache_never_writes_a_typed_secret() {
                 match result {
                     Err(error) if query == REFUSED => {
                         let error = error.to_string();
-                        assert!(error.contains("cannot be evaluated"), "{error}");
-                        assert!(!error.contains(&typed), "the error tells the secret");
+                        assert!(error.contains("cannot be evaluated"));
+                        assert!(!error.contains(&typed));
                     }
-                    Err(error) => panic!("paged {paged}: {query}: {error}"),
-                    Ok(_) => assert_ne!(query, REFUSED, "paged {paged}"),
+                    Err(error) => panic!("{paged} {query} {error}"),
+                    Ok(_) => assert_ne!(query, REFUSED),
                 }
                 flush_result_cache(&runtime);
                 let mut files = Vec::new();
@@ -347,7 +344,7 @@ fn the_result_cache_never_writes_a_typed_secret() {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
-        assert_eq!(found, [CACHED], "paged {paged}");
+        assert_eq!(found, [CACHED]);
     }
 }
 
@@ -441,7 +438,7 @@ fn send_text(
 
 #[test]
 fn bulk_text_for_a_protected_column_is_never_stored_as_text() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = tempfile::tempdir().expect("");
     let (runtime, _key) = open(dir.path(), true);
     let mut needles = Vec::new();
     let mut wrong = Vec::new();
@@ -468,7 +465,7 @@ fn bulk_text_for_a_protected_column_is_never_stored_as_text() {
                     .db()
                     .store()
                     .get_collection(table)
-                    .expect("table")
+                    .expect("")
                     .for_each_entity(|entity| {
                         stored += 1;
                         let value = entity.data.as_row().and_then(|row| row.get_field(column));
@@ -488,9 +485,9 @@ fn bulk_text_for_a_protected_column_is_never_stored_as_text() {
         }
     }
     readable(dir.path(), "before the checkpoint", &needles, &mut wrong);
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     readable(dir.path(), "after the checkpoint", &needles, &mut wrong);
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 fn typed_rows(table: &str, first_id: i64, rows: i64, password: &str) -> CreateRowsBatchInput {
@@ -514,9 +511,9 @@ fn typed_rows(table: &str, first_id: i64, rows: i64, password: &str) -> CreateRo
 #[test]
 fn storage_refuses_a_password_that_is_not_hashed() {
     for in_memory in [true, false] {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let runtime = if in_memory {
-            RedDBRuntime::in_memory().expect("runtime")
+            RedDBRuntime::mem()
         } else {
             open(dir.path(), true).0
         };
@@ -562,14 +559,14 @@ fn storage_refuses_a_password_that_is_not_hashed() {
                     ),
                 ] {
                     let error = match result {
-                        Ok(stored) => panic!("{road} stored {stored} row(s) in {table}"),
+                        Ok(stored) => panic!("{road} {stored} {table}"),
                         Err(error) => error.to_string(),
                     };
-                    assert!(error.contains("is not hashed"), "{road}: {error}");
-                    assert!(!error.contains("not a hash"), "{road}: {error}");
+                    assert!(error.contains("is not hashed"));
+                    assert!(!error.contains("not a hash"));
                 }
             }
-            assert_eq!(matches(&runtime, table, "id >= 0"), 0, "{table}");
+            assert_eq!(matches(&runtime, table, "id >= 0"), 0);
             runtime.exec(&format!(
                 "INSERT INTO {table} (id, n, pw) VALUES (1, 1, PASSWORD('right'))"
             ));
@@ -580,7 +577,7 @@ fn storage_refuses_a_password_that_is_not_hashed() {
                 )
                 .expect_err("the update must fail")
                 .to_string();
-            assert!(!error.contains("not a hash"), "{error}");
+            assert!(!error.contains("not a hash"));
             assert_eq!(
                 matches(&runtime, table, "VERIFY_PASSWORD(pw, 'right') = TRUE"),
                 1
@@ -591,7 +588,7 @@ fn storage_refuses_a_password_that_is_not_hashed() {
 
 #[test]
 fn a_row_from_an_older_version_can_still_be_updated() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = tempfile::tempdir().expect("");
     let (runtime, _key) = open(dir.path(), true);
     for table in ["keyed", "plain"] {
         let key = if table == "keyed" { "PRIMARY KEY" } else { "" };
@@ -601,8 +598,7 @@ fn a_row_from_an_older_version_can_still_be_updated() {
         with_plaintext_allowed(|| {
             runtime.create_rows_batch(typed_rows(table, 1, 2, "@@plain@@old password"))
         })
-        .expect("rows of an older version");
-
+        .expect("");
         for statement in [
             format!("UPDATE {table} SET n = n + 1 WHERE id = 1"),
             format!("UPDATE {table} SET n = 7 WHERE id > 0"),
@@ -610,11 +606,10 @@ fn a_row_from_an_older_version_can_still_be_updated() {
         ] {
             runtime.exec(&statement);
         }
-        assert_eq!(matches(&runtime, table, "n = 7"), 2, "{table}");
+        assert_eq!(matches(&runtime, table, "n = 7"), 2);
         assert_eq!(
             matches(&runtime, table, "VERIFY_PASSWORD(pw, 'new') = TRUE"),
-            1,
-            "{table}"
+            1
         );
     }
 }

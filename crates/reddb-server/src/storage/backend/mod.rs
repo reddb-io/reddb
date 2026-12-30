@@ -77,9 +77,7 @@ pub enum ConditionalDelete {
 
 pub trait RemoteBackend: Send + Sync {
     fn name(&self) -> &str;
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError>;
-
     fn download_range(
         &self,
         remote_key: &str,
@@ -105,15 +103,10 @@ pub trait RemoteBackend: Send + Sync {
         file.read_exact(&mut buf).map_err(io_error)?;
         Ok(Some(buf))
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError>;
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError>;
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError>;
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError>;
-
     fn local_path(&self, _key: &str) -> Option<std::path::PathBuf> {
         None
     }
@@ -124,7 +117,6 @@ pub trait AtomicRemoteBackend: RemoteBackend {
         let _ = limit;
         None
     }
-
     fn read_control_record(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
         let io_error = |e: std::io::Error| BackendError::Transport(e.to_string());
         let tmp = tempfile::Builder::new()
@@ -137,24 +129,20 @@ pub trait AtomicRemoteBackend: RemoteBackend {
         }
         std::fs::read(path).map(Some).map_err(io_error)
     }
-
     fn object_version(
         &self,
         remote_key: &str,
     ) -> Result<Option<BackendObjectVersion>, BackendError>;
-
     fn upload_conditional(
         &self,
         local_path: &Path,
         remote_key: &str,
         condition: ConditionalPut,
     ) -> Result<BackendObjectVersion, BackendError>;
-
     fn upload_if_absent(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         self.upload_conditional(local_path, remote_key, ConditionalPut::IfAbsent)
             .map(|_| ())
     }
-
     fn delete_conditional(
         &self,
         remote_key: &str,

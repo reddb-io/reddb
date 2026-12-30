@@ -179,7 +179,6 @@ impl Session<'_, '_> {
         self.draft.citation_result = parsed;
         Ok(revision.edits)
     }
-
     fn edit(
         &mut self,
         evidence: &Evidence,
@@ -343,7 +342,6 @@ impl Evidence {
                 + 2,
         }
     }
-
     fn add_read(
         &mut self,
         span: &str,
@@ -405,7 +403,6 @@ fn read_spec<'a>(item: &'a Value, question: &str) -> Option<(&'a str, String)> {
 
 fn has_outer_from(sql: &str) -> bool {
     use reddb_rql::{Lexer, Token};
-
     let mut lexer = Lexer::new(sql);
     let mut depth = 0_usize;
     let mut projected = false;

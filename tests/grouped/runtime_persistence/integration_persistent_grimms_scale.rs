@@ -20,21 +20,16 @@ const TABLE_BATCH: usize = 512;
 fn persistent_grimms_scale_graph_then_table_reopens_without_checksum_or_schema_loss() {
     let path = PersistentDbPath::new("grimms_scale_graph_then_table");
     let rt = path.open_runtime();
-
     let node_ids = insert_graph_nodes(&rt, "tales_grimms_scale", NODE_COUNT, NODE_BATCH);
     insert_graph_edges(&rt, "tales_grimms_scale", &node_ids, EDGE_COUNT, EDGE_BATCH);
-
     exec(
         &rt,
         "CREATE TABLE tale_words_grimms_scale (tale_slug TEXT, word TEXT, occurrences INTEGER)",
     );
     insert_word_rows(&rt, "tale_words_grimms_scale", TABLE_ROWS, TABLE_BATCH);
-
     let rt = checkpoint_and_reopen(&path, rt);
-
     let total = exec(&rt, "SELECT count(*) AS total FROM tale_words_grimms_scale");
     assert_eq!(uint_at(&total, 0, "total"), TABLE_ROWS as u64);
-
     let first = exec(
         &rt,
         "SELECT word, occurrences FROM tale_words_grimms_scale WHERE word = 'word_000000'",
@@ -42,7 +37,6 @@ fn persistent_grimms_scale_graph_then_table_reopens_without_checksum_or_schema_l
     assert_eq!(first.result.records.len(), 1);
     assert_eq!(text_at(&first, 0, "word"), "word_000000");
     assert_eq!(uint_at(&first, 0, "occurrences"), 1);
-
     let last = exec(
         &rt,
         "SELECT word, occurrences FROM tale_words_grimms_scale WHERE word = 'word_053945'",
@@ -50,7 +44,6 @@ fn persistent_grimms_scale_graph_then_table_reopens_without_checksum_or_schema_l
     assert_eq!(last.result.records.len(), 1);
     assert_eq!(text_at(&last, 0, "word"), "word_053945");
     assert_eq!(uint_at(&last, 0, "occurrences"), 6);
-
     let path = exec(
         &rt,
         &format!(
@@ -143,7 +136,7 @@ fn text_at(result: &RuntimeQueryResult, row: usize, column: &str) -> String {
         Some(Value::Text(value)) => value.to_string(),
         Some(Value::UnsignedInteger(value)) => value.to_string(),
         Some(Value::Integer(value)) => value.to_string(),
-        other => panic!("expected text-like value for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -151,6 +144,6 @@ fn uint_at(result: &RuntimeQueryResult, row: usize, column: &str) -> u64 {
     match result.result.records[row].get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }

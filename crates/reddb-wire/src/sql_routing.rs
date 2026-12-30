@@ -193,7 +193,6 @@ fn sql_tokens(sql: &str) -> Option<Vec<String>> {
     }
     Some(tokens)
 }
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KvToken<'a> {
     Ident(&'a str),
@@ -203,7 +202,6 @@ enum KvToken<'a> {
     Dot,
     Semi,
 }
-
 fn kv_read_tokens(sql: &str) -> Option<Vec<KvToken<'_>>> {
     if sql.len() > 1_048_576 {
         return None;
@@ -296,7 +294,6 @@ fn kv_read_tokens(sql: &str) -> Option<Vec<KvToken<'_>>> {
     }
     Some(tokens)
 }
-
 fn unescape_doubled_quote(raw: &str, quote: char) -> String {
     let mut doubled = [0u8; 2];
     let byte = quote as u8;
@@ -312,12 +309,10 @@ fn unescape_doubled_quote(raw: &str, quote: char) -> String {
         raw.to_string()
     }
 }
-
 fn is_reserved_kv_collection(collection: &str) -> bool {
     let normalized = collection.trim().trim_matches('.').to_ascii_lowercase();
     normalized == "red" || normalized == "red_config" || normalized.starts_with("red.")
 }
-
 fn kv_key_segment_text(token: KvToken<'_>) -> Option<String> {
     match token {
         KvToken::Ident(s) => (!s.is_empty()).then(|| s.to_string()),
@@ -332,7 +327,6 @@ fn kv_key_segment_text(token: KvToken<'_>) -> Option<String> {
         KvToken::Uint(_) | KvToken::Dot | KvToken::Semi => None,
     }
 }
-
 fn kv_collection_segment_text(token: KvToken<'_>) -> Option<String> {
     match token {
         KvToken::Ident(s) => (!s.is_empty()).then(|| s.to_string()),
@@ -343,7 +337,6 @@ fn kv_collection_segment_text(token: KvToken<'_>) -> Option<String> {
         KvToken::SingleQuoted(_) | KvToken::Uint(_) | KvToken::Dot | KvToken::Semi => None,
     }
 }
-
 fn is_kv_list_clause_keyword(ident: &str) -> bool {
     ident.eq_ignore_ascii_case("PREFIX")
         || ident.eq_ignore_ascii_case("LIMIT")
@@ -351,7 +344,6 @@ fn is_kv_list_clause_keyword(ident: &str) -> bool {
         || ident.eq_ignore_ascii_case("AS")
         || ident.eq_ignore_ascii_case("FORMAT")
 }
-
 fn is_strict_readonly_kv_query(sql: &str) -> bool {
     let Some(mut tokens) = kv_read_tokens(sql) else {
         return false;
@@ -371,7 +363,6 @@ fn is_strict_readonly_kv_query(sql: &str) -> bool {
     let Some(KvToken::Ident(verb)) = tokens.get(1).copied() else {
         return false;
     };
-
     if verb.eq_ignore_ascii_case("GET") {
         let mut cursor = 2usize;
         let Some(first_tok) = tokens.get(cursor).copied() else {
@@ -401,7 +392,6 @@ fn is_strict_readonly_kv_query(sql: &str) -> bool {
         }
         return true;
     }
-
     if verb.eq_ignore_ascii_case("LIST") {
         let mut cursor = 2usize;
         let Some(first_tok) = tokens.get(cursor).copied() else {
@@ -426,12 +416,10 @@ fn is_strict_readonly_kv_query(sql: &str) -> bool {
         if is_reserved_kv_collection(&collection) {
             return false;
         }
-
         let mut seen_prefix = false;
         let mut seen_limit = false;
         let mut seen_offset = false;
         let mut seen_format = false;
-
         while cursor < tokens.len() {
             let KvToken::Ident(kw) = tokens[cursor] else {
                 return false;
@@ -496,14 +484,11 @@ fn is_strict_readonly_kv_query(sql: &str) -> bool {
         }
         return true;
     }
-
     false
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn shared_replica_sql_policy() {
         let cases: serde_json::Value = serde_json::from_str(include_str!(
@@ -514,12 +499,10 @@ mod tests {
             let sql = case["sql"].as_str().unwrap();
             assert_eq!(
                 sql_route(sql) == SqlRoute::Replica,
-                case["replica_read"].as_bool().unwrap(),
-                "{sql}"
+                case["replica_read"].as_bool().unwrap()
             );
         }
     }
-
     #[test]
     fn mutations_locks_and_unknown_functions_stay_on_writer() {
         for sql in [
@@ -528,7 +511,7 @@ mod tests {
             "SELECT nextval('counter')",
             "WITH x AS (DELETE FROM users) SELECT * FROM x",
         ] {
-            assert_eq!(sql_route(sql), SqlRoute::Primary, "{sql}");
+            assert_eq!(sql_route(sql), SqlRoute::Primary);
         }
         assert_eq!(
             sql_route("/* read */ SELECT COUNT(*) FROM users;"),
@@ -543,7 +526,6 @@ mod tests {
         assert_eq!(sql_route("COMMIT"), SqlRoute::End);
         assert_eq!(sql_route("SELECT 1; BEGIN"), SqlRoute::Session);
     }
-
     #[test]
     fn b68_strict_readonly_kv_get_and_list_grammar_allows_exact_forms() {
         for sql in [
@@ -577,14 +559,9 @@ mod tests {
             "KV LIST settings PREFIX feature LIMIT 50 OFFSET 0 AS JSON;",
             "kv list settings format json limit 25 offset 5 prefix 'k:'",
         ] {
-            assert_eq!(
-                sql_route(sql),
-                SqlRoute::Replica,
-                "expected Replica route for valid read-only KV statement: {sql}"
-            );
+            assert_eq!(sql_route(sql), SqlRoute::Replica);
         }
     }
-
     #[test]
     fn b68_kv_mutations_vault_config_watch_and_adversarial_inputs_fail_closed() {
         for sql in [
@@ -681,11 +658,7 @@ mod tests {
             "FIND DOCUMENT orders WHERE total > 10",
             "TIMESERIES SELECT avg(v) FROM metrics",
         ] {
-            assert_eq!(
-                sql_route(sql),
-                SqlRoute::Primary,
-                "expected Primary fail-closed route for: {sql}"
-            );
+            assert_eq!(sql_route(sql), SqlRoute::Primary);
         }
         for sql in [
             "KV GET bench_kv.k1; DROP TABLE users",
@@ -694,11 +667,7 @@ mod tests {
             "KV GET bench_kv.k1;;",
             "; KV GET bench_kv.k1",
         ] {
-            assert_ne!(
-                sql_route(sql),
-                SqlRoute::Replica,
-                "multi-statement SQL must never route to Replica: {sql}"
-            );
+            assert_ne!(sql_route(sql), SqlRoute::Replica);
         }
     }
 }

@@ -16,7 +16,7 @@ fn truncated_tail_after_append_returns_valid_prefix_only() {
     let data_path = support::temp_db_file("logical-wal-truncated-tail");
     let spool_path = spool_file_path(data_path.path());
     {
-        let spool = LogicalWalSpool::open(data_path.path()).expect("open spool");
+        let spool = LogicalWalSpool::open(data_path.path()).expect("");
         spool.append(1, b"first record").unwrap();
         spool.append(2, b"second record").unwrap();
         spool.append(3, b"third record").unwrap();
@@ -26,21 +26,17 @@ fn truncated_tail_after_append_returns_valid_prefix_only() {
             .read(true)
             .write(true)
             .open(&spool_path)
-            .expect("open spool file");
+            .expect("");
         let len = f.metadata().unwrap().len();
-        f.set_len(len - 7).expect("truncate tail");
-        f.sync_all().expect("sync truncate");
+        f.set_len(len - 7).expect("");
+        f.sync_all().expect("");
     }
-    let spool = LogicalWalSpool::open(data_path.path()).expect("re-open spool");
-    let entries = spool.read_since(0, 100).expect("read");
-    assert_eq!(
-        entries.len(),
-        2,
-        "torn third record must be dropped; got {entries:?}"
-    );
+    let spool = LogicalWalSpool::open(data_path.path()).expect("");
+    let entries = spool.read_since(0, 100).expect("");
+    assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].0, 1);
     assert_eq!(entries[1].0, 2);
-    assert_eq!(spool.current_lsn(), 2, "current_lsn tracks last valid");
+    assert_eq!(spool.current_lsn(), 2);
     spool.append(4, b"after recovery").unwrap();
     let entries = spool.read_since(0, 100).unwrap();
     assert_eq!(entries.len(), 3);
@@ -52,7 +48,7 @@ fn checksum_flip_in_middle_record_truncates_at_corrupt_offset() {
     let data_path = support::temp_db_file("logical-wal-crc-flip");
     let spool_path = spool_file_path(data_path.path());
     {
-        let spool = LogicalWalSpool::open(data_path.path()).expect("open");
+        let spool = LogicalWalSpool::open(data_path.path()).expect("");
         spool.append(10, b"alpha").unwrap();
         spool.append(11, b"bravo").unwrap();
         spool.append(12, b"charlie").unwrap();
@@ -62,8 +58,8 @@ fn checksum_flip_in_middle_record_truncates_at_corrupt_offset() {
             .read(true)
             .write(true)
             .open(&spool_path)
-            .expect("open");
-        f.seek(SeekFrom::Start(64)).expect("seek to crc");
+            .expect("");
+        f.seek(SeekFrom::Start(64)).expect("");
         let mut byte = [0u8; 1];
         use std::io::Read;
         f.read_exact(&mut byte).unwrap();
@@ -71,13 +67,9 @@ fn checksum_flip_in_middle_record_truncates_at_corrupt_offset() {
         f.write_all(&[byte[0] ^ 0x01]).unwrap();
         f.sync_all().unwrap();
     }
-    let spool = LogicalWalSpool::open(data_path.path()).expect("re-open");
-    let entries = spool.read_since(0, 100).expect("read");
-    assert_eq!(
-        entries.len(),
-        1,
-        "crc-flipped record + everything after must be dropped; got {entries:?}"
-    );
+    let spool = LogicalWalSpool::open(data_path.path()).expect("");
+    let entries = spool.read_since(0, 100).expect("");
+    assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, 10);
     assert_eq!(spool.current_lsn(), 10);
 }
@@ -85,9 +77,8 @@ fn checksum_flip_in_middle_record_truncates_at_corrupt_offset() {
 #[test]
 fn empty_file_recovers_to_empty_state() {
     let data_path = support::temp_db_file("logical-wal-empty");
-
-    let spool = LogicalWalSpool::open(data_path.path()).expect("open empty");
-    let entries = spool.read_since(0, 100).expect("read");
+    let spool = LogicalWalSpool::open(data_path.path()).expect("");
+    let entries = spool.read_since(0, 100).expect("");
     assert!(entries.is_empty());
     assert_eq!(spool.current_lsn(), 0);
 }
@@ -97,7 +88,7 @@ fn first_record_torn_leaves_clean_empty_spool() {
     let data_path = support::temp_db_file("logical-wal-first-torn");
     let spool_path = spool_file_path(data_path.path());
     {
-        let spool = LogicalWalSpool::open(data_path.path()).expect("open");
+        let spool = LogicalWalSpool::open(data_path.path()).expect("");
         spool.append(1, b"only").unwrap();
     }
     {
@@ -105,17 +96,14 @@ fn first_record_torn_leaves_clean_empty_spool() {
             .read(true)
             .write(true)
             .open(&spool_path)
-            .expect("open");
+            .expect("");
         let len = f.metadata().unwrap().len();
-        f.set_len(len - 2).expect("chop crc");
+        f.set_len(len - 2).expect("");
         f.sync_all().unwrap();
     }
-    let spool = LogicalWalSpool::open(data_path.path()).expect("re-open");
+    let spool = LogicalWalSpool::open(data_path.path()).expect("");
     let entries = spool.read_since(0, 100).unwrap();
-    assert!(
-        entries.is_empty(),
-        "torn first record must yield empty spool; got {entries:?}"
-    );
+    assert!(entries.is_empty());
     assert_eq!(spool.current_lsn(), 0);
     spool.append(1, b"replacement").unwrap();
     let entries = spool.read_since(0, 100).unwrap();
@@ -127,13 +115,9 @@ fn first_record_torn_leaves_clean_empty_spool() {
 fn append_is_synced_when_call_returns() {
     let data_path = support::temp_db_file("logical-wal-sync");
     let spool_path = spool_file_path(data_path.path());
-
-    let spool = LogicalWalSpool::open(data_path.path()).expect("open");
+    let spool = LogicalWalSpool::open(data_path.path()).expect("");
     let before = std::fs::metadata(&spool_path).unwrap().len();
     spool.append(1, b"x").unwrap();
     let after = std::fs::metadata(&spool_path).unwrap().len();
-    assert!(
-        after > before,
-        "append must produce visible bytes on disk; before={before} after={after}"
-    );
+    assert!(after > before);
 }

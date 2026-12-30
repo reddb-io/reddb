@@ -149,7 +149,6 @@ impl KnownDigests {
     fn new() -> Self {
         Self::with_gen_max(KNOWN_DIGESTS_GEN_MAX)
     }
-
     fn with_gen_max(gen_max: usize) -> Self {
         Self {
             current: HashMap::new(),
@@ -157,7 +156,6 @@ impl KnownDigests {
             gen_max: gen_max.max(1),
         }
     }
-
     fn get(&mut self, page_id: u32) -> Option<[u8; 32]> {
         if let Some(&digest) = self.current.get(&page_id) {
             return Some(digest);
@@ -166,14 +164,12 @@ impl KnownDigests {
         self.insert(page_id, digest);
         Some(digest)
     }
-
     fn insert(&mut self, page_id: u32, digest: [u8; 32]) {
         if self.current.len() >= self.gen_max && !self.current.contains_key(&page_id) {
             self.prev = std::mem::take(&mut self.current);
         }
         self.current.insert(page_id, digest);
     }
-
     fn remove(&mut self, page_id: u32) {
         self.current.remove(&page_id);
         self.prev.remove(&page_id);
@@ -291,18 +287,16 @@ fn read_node<P: PageStore>(
     prefix: u32,
     generation: u64,
 ) -> Result<Page, PagerError> {
-    if reference.page_id == 0 {
-        return Err(invalid(0, "missing proof node"));
-    }
+    crate::bail_if!(reference.page_id == 0, invalid(0, "missing proof node"));
     let page = pager.read_page(reference.page_id)?;
     let node_generation = page_proof::node_generation(page.content(), level, prefix);
-    if page.page_id() != reference.page_id
-        || page.page_type()? != PageType::NativeMeta
-        || page.image_digest() != reference.digest
-        || node_generation.is_none_or(|value| value > generation)
-    {
-        return Err(invalid(reference.page_id, "unexpected proof node image"));
-    }
+    crate::bail_if!(
+        page.page_id() != reference.page_id
+            || page.page_type()? != PageType::NativeMeta
+            || page.image_digest() != reference.digest
+            || node_generation.is_none_or(|value| value > generation),
+        invalid(reference.page_id, "unexpected proof node image")
+    );
     Ok(page)
 }
 
@@ -319,18 +313,16 @@ fn read_entry<P: PageStore>(
     generation: u64,
     index: usize,
 ) -> Result<[u8; page_proof::PROOF_REFERENCE_BYTES], PagerError> {
-    if reference.page_id == 0 {
-        return Err(invalid(0, "missing proof node"));
-    }
+    crate::bail_if!(reference.page_id == 0, invalid(0, "missing proof node"));
     pager.with_read_page(reference.page_id, |page| {
         let node_generation = page_proof::node_generation(page.content(), level, prefix);
-        if page.page_id() != reference.page_id
-            || page.page_type()? != PageType::NativeMeta
-            || page.image_digest() != reference.digest
-            || node_generation.is_none_or(|value| value > generation)
-        {
-            return Err(invalid(reference.page_id, "unexpected proof node image"));
-        }
+        crate::bail_if!(
+            page.page_id() != reference.page_id
+                || page.page_type()? != PageType::NativeMeta
+                || page.image_digest() != reference.digest
+                || node_generation.is_none_or(|value| value > generation),
+            invalid(reference.page_id, "unexpected proof node image")
+        );
         let entry = &page.content()[page_proof::entry_range(level, index)];
         let mut result = [0; page_proof::PROOF_REFERENCE_BYTES];
         result[..entry.len()].copy_from_slice(entry);
@@ -350,16 +342,18 @@ fn expected_digest<P: PageStore>(
         let entry = read_entry(pager, reference, level, prefix, root.generation, index)?;
         if level == 0 {
             let digest: [u8; 32] = entry[..32].try_into().expect("leaf digest field");
-            if digest == [0; 32] {
-                return Err(invalid(page_id, "page is outside this tree's ownership"));
-            }
+            crate::bail_if!(
+                digest == [0; 32],
+                invalid(page_id, "page is outside this tree's ownership")
+            );
             return Ok(digest);
         }
         reference = page_proof::decode_reference(&entry)
             .ok_or_else(|| invalid(reference.page_id, "invalid child reference"))?;
-        if reference.page_id == 0 {
-            return Err(invalid(page_id, "page is outside this tree's ownership"));
-        }
+        crate::bail_if!(
+            reference.page_id == 0,
+            invalid(page_id, "page is outside this tree's ownership")
+        );
         prefix = page_proof::child_prefix(prefix, level, index);
     }
     unreachable!("the bounded proof descent reaches its leaf")
@@ -371,12 +365,10 @@ fn verified_page<P: PageStore>(
     page_id: u32,
 ) -> Result<Page, PagerError> {
     let page = pager.read_page(page_id)?;
-    if page.page_id() != page_id || page.image_digest() != expected {
-        return Err(invalid(
-            page_id,
-            "page image differs from its published generation",
-        ));
-    }
+    crate::bail_if!(
+        page.page_id() != page_id || page.image_digest() != expected,
+        invalid(page_id, "page image differs from its published generation",)
+    );
     Ok(page)
 }
 
@@ -387,12 +379,10 @@ fn verified_page_with_strategy<P: PageStore>(
     strategy: &mut RingBufferContext,
 ) -> Result<Page, PagerError> {
     let page = pager.read_page_with_strategy(page_id, strategy)?;
-    if page.page_id() != page_id || page.image_digest() != expected {
-        return Err(invalid(
-            page_id,
-            "page image differs from its published generation",
-        ));
-    }
+    crate::bail_if!(
+        page.page_id() != page_id || page.image_digest() != expected,
+        invalid(page_id, "page image differs from its published generation",)
+    );
     Ok(page)
 }
 
@@ -519,7 +509,6 @@ fn update_paths_batched<P: PageStore>(
         }
         child_updates = next_updates;
     }
-
     unreachable!("PROOF_LEVEL_MAX loop always returns at root level")
 }
 
@@ -529,7 +518,6 @@ impl ProofState {
             let _ = slot.take();
         }
     }
-
     fn begin_mutation(&mut self) -> Result<(), PagerError> {
         if self.sealed {
             self.root.generation = self
@@ -542,7 +530,6 @@ impl ProofState {
         }
         Ok(())
     }
-
     fn new(root: PageProofRoot) -> Self {
         Self {
             root,
@@ -552,7 +539,6 @@ impl ProofState {
             pending: BTreeMap::new(),
         }
     }
-
     fn expected<P: PageStore>(&self, pager: &P, page_id: u32) -> Result<[u8; 32], PagerError> {
         let hot_idx = hot_digest_slot_index(page_id);
         if self.sealed {
@@ -581,15 +567,12 @@ impl ProofState {
         }
         Ok(digest)
     }
-
     fn verified_page<P: PageStore>(&self, pager: &P, page_id: u32) -> Result<Page, PagerError> {
         verified_page(pager, self.expected(pager, page_id)?, page_id)
     }
-
     fn verify_page<P: PageStore>(&self, pager: &P, page_id: u32) -> Result<(), PagerError> {
         self.with_verified_page(pager, page_id, &mut Some(|_: &Page| ()))
     }
-
     fn verified_page_with_strategy<P: PageStore>(
         &self,
         pager: &P,
@@ -599,7 +582,6 @@ impl ProofState {
         let expected = self.expected(pager, page_id)?;
         verified_page_with_strategy(pager, expected, page_id, strategy)
     }
-
     fn with_verified_page<P: PageStore, R, F>(
         &self,
         pager: &P,
@@ -611,12 +593,10 @@ impl ProofState {
     {
         let expected = self.expected(pager, page_id)?;
         pager.with_read_page(page_id, |page| {
-            if page.page_id() != page_id || page.image_digest() != expected {
-                return Err(invalid(
-                    page_id,
-                    "page image differs from its published generation",
-                ));
-            }
+            crate::bail_if!(
+                page.page_id() != page_id || page.image_digest() != expected,
+                invalid(page_id, "page image differs from its published generation",)
+            );
             Ok((read
                 .take()
                 .expect("verified borrowed page callback runs once"))(
@@ -624,7 +604,6 @@ impl ProofState {
             ))
         })?
     }
-
     fn set<P: PageStore>(
         &mut self,
         pager: &P,
@@ -643,7 +622,6 @@ impl ProofState {
         }
         Ok(())
     }
-
     fn write_pending<P: PageStore>(&mut self, pager: &P) -> Result<(), PagerError> {
         if self.pending.is_empty() {
             return Ok(());
@@ -660,11 +638,9 @@ impl<P: PageStore> TreePageStore<P> {
         (proof.sealed && !self.failed.load(AtomicOrdering::Acquire))
             .then_some(proof.root.reference.digest)
     }
-
     pub(super) fn has_page_proofs(&self) -> bool {
         self.proof.is_some()
     }
-
     pub(super) fn legacy(inner: Arc<P>) -> Self {
         Self {
             inner,
@@ -673,13 +649,12 @@ impl<P: PageStore> TreePageStore<P> {
             writes: AtomicUsize::new(0),
         }
     }
-
     pub(super) fn verified(inner: Arc<P>, root: PageProofRoot) -> Result<Self, PagerError> {
-        if (root.reference.page_id == 0) != (root.reference.digest == [0; 32])
-            || (root.reference.page_id != 0 && root.generation == 0)
-        {
-            return Err(invalid(root.reference.page_id, "invalid sealed root"));
-        }
+        crate::bail_if!(
+            (root.reference.page_id == 0) != (root.reference.digest == [0; 32])
+                || (root.reference.page_id != 0 && root.generation == 0),
+            invalid(root.reference.page_id, "invalid sealed root")
+        );
         inner.enable_deferred_reclamation()?;
         Ok(Self {
             inner,
@@ -688,19 +663,20 @@ impl<P: PageStore> TreePageStore<P> {
             writes: AtomicUsize::new(0),
         })
     }
-
     pub(super) fn prepare_legacy(&self, pages: &[u32]) -> Result<Self, PagerError> {
-        if self.proof.is_some() {
-            return Err(invalid(0, "legacy preparation requires an unverified tree"));
-        }
+        crate::bail_if!(
+            self.proof.is_some(),
+            invalid(0, "legacy preparation requires an unverified tree")
+        );
         let prepared = Self::verified(Arc::clone(&self.inner), PageProofRoot::default())?;
         {
             let mut state = prepared.proof.as_ref().expect("verified state").write();
             for &id in pages {
                 let page = self.inner.read_page(id)?;
-                if page.page_id() != id {
-                    return Err(invalid(id, "legacy preparation found a misdirected page"));
-                }
+                crate::bail_if!(
+                    page.page_id() != id,
+                    invalid(id, "legacy preparation found a misdirected page")
+                );
                 page.verify_checksum()?;
                 state.set(self.inner.as_ref(), id, page.image_digest())?;
             }
@@ -709,17 +685,13 @@ impl<P: PageStore> TreePageStore<P> {
         }
         Ok(prepared)
     }
-
     fn available(&self) -> Result<(), PagerError> {
-        if self.failed.load(AtomicOrdering::Acquire) {
-            return Err(invalid(
-                0,
-                "proof mutation failed; reopen before further access",
-            ));
-        }
+        crate::bail_if!(
+            self.failed.load(AtomicOrdering::Acquire),
+            invalid(0, "proof mutation failed; reopen before further access",)
+        );
         Ok(())
     }
-
     fn finish<T>(&self, result: Result<T, PagerError>) -> Result<T, PagerError> {
         match &result {
             Ok(_) => {
@@ -729,7 +701,6 @@ impl<P: PageStore> TreePageStore<P> {
         }
         result
     }
-
     fn finish_read<T>(&self, result: Result<T, PagerError>) -> Result<T, PagerError> {
         match &result {
             Ok(_) => {}
@@ -740,7 +711,6 @@ impl<P: PageStore> TreePageStore<P> {
         }
         result
     }
-
     pub(super) fn seal(&self) -> Result<Option<PageProofRoot>, PagerError> {
         let Some(proof) = &self.proof else {
             return Ok(None);
@@ -753,7 +723,6 @@ impl<P: PageStore> TreePageStore<P> {
         state.sealed = true;
         Ok(Some(state.root))
     }
-
     pub(super) fn attach_prewritten_page_proofs(
         &self,
         proofs: &[(u32, [u8; 32])],
@@ -770,9 +739,10 @@ impl<P: PageStore> TreePageStore<P> {
         let res = (|| {
             state.begin_mutation()?;
             for &(page_id, digest) in proofs {
-                if digest == [0; 32] {
-                    return Err(invalid(page_id, "prewritten page missing image digest"));
-                }
+                crate::bail_if!(
+                    digest == [0; 32],
+                    invalid(page_id, "prewritten page missing image digest")
+                );
                 state.known.insert_mut(page_id, digest);
                 state.pending.insert(page_id, digest);
             }
@@ -783,7 +753,6 @@ impl<P: PageStore> TreePageStore<P> {
         })();
         self.finish(res)
     }
-
     pub(super) fn reset_empty(&self) -> Result<(), PagerError> {
         let Some(proof) = &self.proof else {
             return Ok(());
@@ -801,15 +770,12 @@ impl<P: PageStore> TreePageStore<P> {
         })();
         self.finish(result)
     }
-
     pub(super) fn proof_pages(&self) -> Result<Vec<u32>, PagerError> {
         Ok(self.page_inventory(false)?.unwrap_or_default())
     }
-
     pub(super) fn published_owned_pages(&self) -> Result<Option<Vec<u32>>, PagerError> {
         self.page_inventory(true)
     }
-
     fn page_inventory(&self, include_data: bool) -> Result<Option<Vec<u32>>, PagerError> {
         let Some(proof) = &self.proof else {
             return Ok(None);
@@ -817,12 +783,10 @@ impl<P: PageStore> TreePageStore<P> {
         let _ownership = self.inner.ownership_guard();
         let state = proof.read();
         if include_data {
-            if !state.sealed {
-                return Err(invalid(
-                    0,
-                    "ownership inventory requires a sealed generation",
-                ));
-            }
+            crate::bail_if!(
+                !state.sealed,
+                invalid(0, "ownership inventory requires a sealed generation",)
+            );
         } else {
             self.available()?;
         }
@@ -834,12 +798,12 @@ impl<P: PageStore> TreePageStore<P> {
         let mut seen = std::collections::HashSet::new();
         let mut pending = vec![(state.root.reference, PROOF_LEVEL_MAX, 0)];
         while let Some((reference, level, prefix)) = pending.pop() {
-            if reference.page_id == 0
-                || reference.page_id >= count
-                || !seen.insert(reference.page_id)
-            {
-                return Err(invalid(reference.page_id, "invalid proof node ownership"));
-            }
+            crate::bail_if!(
+                reference.page_id == 0
+                    || reference.page_id >= count
+                    || !seen.insert(reference.page_id),
+                invalid(reference.page_id, "invalid proof node ownership")
+            );
             let page = read_node(
                 self.inner.as_ref(),
                 reference,
@@ -863,9 +827,10 @@ impl<P: PageStore> TreePageStore<P> {
                 for index in 0..page_proof::PROOF_FANOUT {
                     if page.content()[page_proof::entry_range(level, index)] != [0; 32] {
                         let id = page_proof::child_prefix(prefix, level, index);
-                        if id == 0 || id >= count || !seen.insert(id) {
-                            return Err(invalid(id, "invalid proven data ownership"));
-                        }
+                        crate::bail_if!(
+                            id == 0 || id >= count || !seen.insert(id),
+                            invalid(id, "invalid proven data ownership")
+                        );
                         pages.push(id);
                     }
                 }
@@ -951,7 +916,6 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
             self.inner.wait_to_retry_read();
         }
     }
-
     fn with_read_page<R>(
         &self,
         page_id: u32,
@@ -977,7 +941,6 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
             self.inner.wait_to_retry_read();
         }
     }
-
     fn read_page_with_strategy(
         &self,
         page_id: u32,
@@ -1002,7 +965,6 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
             self.inner.wait_to_retry_read();
         }
     }
-
     fn write_page(&self, page_id: u32, mut page: Page) -> Result<(), PagerError> {
         let Some(proof) = &self.proof else {
             return self.inner.write_page(page_id, page);
@@ -1012,9 +974,10 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         self.available()?;
         self.finish_read(state.verify_page(self.inner.as_ref(), page_id))?;
         let result = (|| {
-            if page.page_id() != page_id {
-                return Err(invalid(page_id, "write address mismatch"));
-            }
+            crate::bail_if!(
+                page.page_id() != page_id,
+                invalid(page_id, "write address mismatch")
+            );
             page.update_checksum();
             let digest = page.image_digest();
             self.inner.write_page(page_id, page)?;
@@ -1022,7 +985,6 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         })();
         self.finish(result)
     }
-
     fn write_page_with_strategy(
         &self,
         page_id: u32,
@@ -1037,9 +999,10 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         self.available()?;
         self.finish_read(state.verify_page(self.inner.as_ref(), page_id))?;
         let result = (|| {
-            if page.page_id() != page_id {
-                return Err(invalid(page_id, "write address mismatch"));
-            }
+            crate::bail_if!(
+                page.page_id() != page_id,
+                invalid(page_id, "write address mismatch")
+            );
             page.update_checksum();
             let digest = page.image_digest();
             self.inner
@@ -1048,7 +1011,6 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         })();
         self.finish(result)
     }
-
     fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
         let Some(proof) = &self.proof else {
             return self.inner.allocate_page(kind);
@@ -1066,7 +1028,6 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         })();
         self.finish(result)
     }
-
     fn allocate_initialized_pages(
         &self,
         page_type: PageType,
@@ -1083,7 +1044,6 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
             self.allocate_initialized_pages_with_digests(page_type, count, bypass_cache, fill)?;
         Ok(pairs.into_iter().map(|(id, _)| id).collect())
     }
-
     fn allocate_initialized_pages_with_digests(
         &self,
         page_type: PageType,
@@ -1125,7 +1085,6 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         self.finish(res)?;
         Ok(pairs)
     }
-
     fn free_page(&self, page_id: u32) -> Result<(), PagerError> {
         let Some(proof) = &self.proof else {
             return self.inner.free_page(page_id);
@@ -1140,7 +1099,6 @@ impl<P: PageStore> PageStore for TreePageStore<P> {
         })();
         self.finish(result)
     }
-
     fn page_count(&self) -> Result<u32, PagerError> {
         self.inner.page_count()
     }
@@ -1154,7 +1112,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, AtomicUsize};
     use std::sync::Mutex;
-
     #[derive(Default)]
     struct Pages {
         next: AtomicU32,
@@ -1162,19 +1119,19 @@ mod tests {
         node_writes: AtomicUsize,
         fail_read: AtomicUsize,
     }
-
     impl PageStore for Pages {
         fn read_page(&self, id: u32) -> Result<Page, PagerError> {
             let left = self.fail_read.load(AtomicOrdering::Relaxed);
             if left > 0 {
                 self.fail_read.store(left - 1, AtomicOrdering::Relaxed);
-                if left == 1 {
-                    return Err(PagerError::Io(std::io::Error::other("no answer")));
-                }
+                crate::bail_if!(
+                    left == 1,
+                    PagerError::Io(std::io::Error::other("no answer"))
+                );
             }
             self.pages
                 .lock()
-                .expect("pages")
+                .expect("")
                 .get(&id)
                 .cloned()
                 .ok_or_else(|| invalid(id, "missing page"))
@@ -1183,7 +1140,7 @@ mod tests {
             if page.page_type()? == PageType::NativeMeta {
                 self.node_writes.fetch_add(1, AtomicOrdering::Relaxed);
             }
-            self.pages.lock().expect("pages").insert(id, page);
+            self.pages.lock().expect("").insert(id, page);
             Ok(())
         }
         fn allocate_page(&self, kind: PageType) -> Result<Page, PagerError> {
@@ -1191,7 +1148,7 @@ mod tests {
             Ok(Page::new(kind, id))
         }
         fn free_page(&self, id: u32) -> Result<(), PagerError> {
-            self.pages.lock().expect("pages").remove(&id);
+            self.pages.lock().expect("").remove(&id);
             Ok(())
         }
         fn page_count(&self) -> Result<u32, PagerError> {
@@ -1201,42 +1158,35 @@ mod tests {
             Ok(())
         }
     }
-
     fn store(pages: &Arc<Pages>, root: PageProofRoot) -> TreePageStore<Pages> {
-        TreePageStore::verified(Arc::clone(pages), root).expect("proof store")
+        TreePageStore::verified(Arc::clone(pages), root).expect("")
     }
-
     fn node_writes(pages: &Pages) -> usize {
         pages.node_writes.load(AtomicOrdering::Relaxed)
     }
-
     fn leaf(store: &TreePageStore<Pages>) -> u32 {
         store
             .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate")
+            .expect("")
             .page_id()
     }
-
     fn rewrite(store: &TreePageStore<Pages>, id: u32, byte: u8) {
-        let mut page = store.read_page(id).expect("proven page");
+        let mut page = store.read_page(id).expect("");
         page.content_mut()[..8].fill(byte);
-        store.write_page(id, page).expect("rewrite");
+        store.write_page(id, page).expect("");
     }
-
     fn key(id: u32) -> [u8; 4] {
         id.to_be_bytes()
     }
-
     fn sealed_tree() -> (Arc<Pages>, u32, PageProofRoot) {
         let pages = Arc::new(Pages::default());
-        let tree = BTree::new_verified(Arc::clone(&pages)).expect("tree");
+        let tree = BTree::new_verified(Arc::clone(&pages)).expect("");
         for id in (0..4_000).step_by(2) {
-            tree.insert(&key(id), &[7; 40]).expect("insert");
+            tree.insert(&key(id), &[7; 40]).expect("");
         }
-        let (root, proof) = tree.seal_page_proofs().expect("seal").expect("proof");
+        let (root, proof) = tree.seal_page_proofs().expect("").expect("");
         (pages, root, proof)
     }
-
     fn keys(tree: &BTree<Pages>) -> BTreeResult<Vec<Vec<u8>>> {
         let mut cursor = tree.cursor_first()?;
         let mut keys = Vec::new();
@@ -1245,29 +1195,27 @@ mod tests {
         }
         Ok(keys)
     }
-
     #[test]
     fn a_read_that_the_disk_does_not_answer_fails_alone() {
         let (pages, root, proof) = sealed_tree();
         let mut failed = 0;
         for read in 1.. {
-            let tree = BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("tree");
+            let tree = BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("");
             pages.fail_read.store(read, AtomicOrdering::Relaxed);
             let first = tree.get(&key(2_000));
             let answered = pages.fail_read.swap(0, AtomicOrdering::Relaxed) > 0;
-            assert_eq!(first.is_ok(), answered, "read {read}: {first:?}");
-            let value = tree.get(&key(2_000)).expect("the next read");
+            assert_eq!(first.is_ok(), answered);
+            let value = tree.get(&key(2_000)).expect("");
             assert_eq!(value.as_deref(), Some(&[7; 40][..]));
-            assert_eq!(tree.get(&key(2_001)).expect("a missing key"), None);
-            assert_eq!(keys(&tree).expect("a scan").len(), 2_000);
+            assert_eq!(tree.get(&key(2_001)).expect(""), None);
+            assert_eq!(keys(&tree).expect("").len(), 2_000);
             if answered {
                 break;
             }
             failed += 1;
         }
-        assert!(failed > 4, "{failed} reads failed");
+        assert!(failed > 4);
     }
-
     #[test]
     fn a_change_that_the_disk_interrupts_is_never_seen_half() {
         type Change = fn(&BTree<Pages>) -> BTreeResult<()>;
@@ -1296,29 +1244,28 @@ mod tests {
             for read in (1..40).chain((40..).step_by(37)) {
                 let pages = Arc::new(Pages {
                     next: AtomicU32::new(sealed.next.load(AtomicOrdering::Relaxed)),
-                    pages: Mutex::new(sealed.pages.lock().expect("pages").clone()),
+                    pages: Mutex::new(sealed.pages.lock().expect("").clone()),
                     ..Default::default()
                 });
-                let tree =
-                    BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("tree");
+                let tree = BTree::with_verified_root(Arc::clone(&pages), root, proof).expect("");
                 pages.fail_read.store(read, AtomicOrdering::Relaxed);
                 let result = change(&tree);
                 if pages.fail_read.swap(0, AtomicOrdering::Relaxed) > 0 {
-                    result.expect("no read failed");
+                    result.expect("");
                     break;
                 }
                 result.expect_err("a read failed");
                 match keys(&tree) {
                     Err(error) => {
-                        assert!(error.to_string().contains("reopen"), "{name}: {error}");
+                        assert!(error.to_string().contains("reopen"));
                         marked += 1;
                     }
                     Ok(before) => {
-                        assert!(before.is_sorted(), "{name}, read {read}");
+                        assert!(before.is_sorted());
                         if name == "batch" {
-                            assert_eq!(before.len(), 2_000, "a part of a batch");
+                            assert_eq!(before.len(), 2_000);
                         }
-                        change(&tree).expect("again");
+                        change(&tree).expect("");
                         whole += 1;
                     }
                 }
@@ -1330,14 +1277,13 @@ mod tests {
                         })
                         .map(|id| key(id).to_vec())
                         .collect();
-                    assert!(after == expected, "{name}, read {read}: {}", after.len());
+                    assert!(after == expected);
                 }
             }
             println!("{name}: {whole} whole, {marked} marked");
-            assert!(whole > 0, "{name}: every failed read marked the tree");
+            assert!(whole > 0);
         }
     }
-
     #[test]
     fn a_page_rewritten_in_one_generation_reaches_its_proof_node_once() {
         let pages = Arc::new(Pages::default());
@@ -1346,63 +1292,59 @@ mod tests {
         for byte in 1..=50 {
             rewrite(&live, id, byte);
         }
-        assert_eq!(node_writes(&pages), 0, "an entry reached a node early");
-        let root = live.seal().expect("seal").expect("proof");
-        assert_eq!(node_writes(&pages), 4, "one node per proof level");
+        assert_eq!(node_writes(&pages), 0);
+        let root = live.seal().expect("").expect("");
+        assert_eq!(node_writes(&pages), 4);
         let cold = store(&pages, root);
-        assert_eq!(cold.read_page(id).expect("cold proof").content()[0], 50);
+        assert_eq!(cold.read_page(id).expect("").content()[0], 50);
         for byte in 51..=60 {
             rewrite(&live, id, byte);
         }
-        let next = live.seal().expect("seal").expect("proof");
+        let next = live.seal().expect("").expect("");
         assert_eq!(node_writes(&pages), 8);
         assert_eq!(
-            store(&pages, next).read_page(id).expect("next").content()[0],
+            store(&pages, next).read_page(id).expect("").content()[0],
             60
         );
     }
-
     #[test]
     fn entries_that_share_a_proof_node_rewrite_it_together() {
         let pages = Arc::new(Pages::default());
         let live = store(&pages, PageProofRoot::default());
         let ids: Vec<u32> = (0..300).map(|_| leaf(&live)).collect();
-        let root = live.seal().expect("seal").expect("proof");
+        let root = live.seal().expect("").expect("");
         assert_eq!(node_writes(&pages), 5);
         let cold = store(&pages, root);
         for &id in &ids {
-            cold.read_page(id).expect("cold proof");
+            cold.read_page(id).expect("");
         }
     }
-
     #[test]
     fn a_stale_image_fails_a_remembered_digest() {
         let pages = Arc::new(Pages::default());
         let live = store(&pages, PageProofRoot::default());
         let id = leaf(&live);
         rewrite(&live, id, 1);
-        let old = pages.read_page(id).expect("first image");
+        let old = pages.read_page(id).expect("");
         rewrite(&live, id, 2);
-        live.read_page(id).expect("remembered and current");
-        pages.pages.lock().expect("pages").insert(id, old);
-        assert!(live.read_page(id).is_err(), "stale image was accepted");
+        live.read_page(id).expect("");
+        pages.pages.lock().expect("").insert(id, old);
+        assert!(live.read_page(id).is_err());
     }
-
     #[test]
     fn a_freed_page_leaves_the_tree_before_its_entry_reaches_a_node() {
         let pages = Arc::new(Pages::default());
         let live = store(&pages, PageProofRoot::default());
         let (kept, freed) = (leaf(&live), leaf(&live));
-        live.free_page(freed).expect("free");
-        let root = live.seal().expect("seal").expect("proof");
+        live.free_page(freed).expect("");
+        let root = live.seal().expect("").expect("");
         let cold = store(&pages, root);
-        cold.read_page(kept).expect("kept page");
+        cold.read_page(kept).expect("");
         pages
             .write_page(freed, Page::new(PageType::BTreeLeaf, freed))
-            .expect("reuse the address");
-        assert!(cold.read_page(freed).is_err(), "freed page was proven");
+            .expect("");
+        assert!(cold.read_page(freed).is_err());
     }
-
     #[test]
     fn forgetting_remembered_digests_loses_no_entry() {
         let pages = Arc::new(Pages::default());
@@ -1414,16 +1356,15 @@ mod tests {
             rewrite(&live, id, 9);
         }
         for &id in &ids {
-            live.read_page(id).expect("live proof");
+            live.read_page(id).expect("");
         }
-        let root = live.seal().expect("seal").expect("proof");
+        let root = live.seal().expect("").expect("");
         let cold = store(&pages, root);
         for (index, &id) in ids.iter().enumerate() {
-            let page = cold.read_page(id).expect("cold proof");
+            let page = cold.read_page(id).expect("");
             assert_eq!(page.content()[0], if index % 7 == 0 { 9 } else { 0 });
         }
     }
-
     #[test]
     fn two_generation_known_digests_promotes_hot_entries_and_bounds_size() {
         let mut cache = KnownDigests::new();
@@ -1442,67 +1383,50 @@ mod tests {
         cache.remove(1);
         assert_eq!(cache.get(1), None);
     }
-
     #[test]
     fn tampered_page_image_rejected_even_after_hot_digest_and_slot_cache() {
         let pages = Arc::new(Pages::default());
         let live = store(&pages, PageProofRoot::default());
         let id = leaf(&live);
         rewrite(&live, id, 0x33);
-        let root = live.seal().expect("seal").expect("proof");
+        let root = live.seal().expect("").expect("");
         let sealed = store(&pages, root);
         for _ in 0..4 {
-            let b = sealed
-                .with_read_page(id, |p| p.content()[0])
-                .expect("warm verified borrowed read");
+            let b = sealed.with_read_page(id, |p| p.content()[0]).expect("");
             assert_eq!(b, 0x33);
         }
         {
-            let mut map = pages.pages.lock().expect("pages");
-            map.get_mut(&id).expect("stored page").as_bytes_mut()[256] ^= 0x01;
+            let mut map = pages.pages.lock().expect("");
+            map.get_mut(&id).expect("").as_bytes_mut()[256] ^= 0x01;
         }
-        assert!(
-            sealed.with_read_page(id, |p| p.content()[0]).is_err(),
-            "single-bit tampered page must fail borrowed proof verification"
-        );
+        assert!(sealed.with_read_page(id, |p| p.content()[0]).is_err());
         let sealed_disk = store(&pages, root);
         {
-            let mut map = pages.pages.lock().expect("pages");
-            let mut raw = *map.get(&id).expect("stored page").as_bytes();
+            let mut map = pages.pages.lock().expect("");
+            let mut raw = *map.get(&id).expect("").as_bytes();
             raw[256] ^= 0x01;
             raw[512] ^= 0x04;
             map.insert(id, Page::from_bytes(raw));
         }
-        assert!(
-            sealed_disk.read_page(id).is_err(),
-            "tampered disk bytes must fail proof verification"
-        );
+        assert!(sealed_disk.read_page(id).is_err());
         {
-            let mut map = pages.pages.lock().expect("pages");
-            map.get_mut(&id).expect("stored page").as_bytes_mut()[512] ^= 0x04;
+            let mut map = pages.pages.lock().expect("");
+            map.get_mut(&id).expect("").as_bytes_mut()[512] ^= 0x04;
         }
         let live2 = store(&pages, root);
         assert_eq!(
-            live2
-                .with_read_page(id, |p| p.content()[0])
-                .expect("populate hot_slot"),
+            live2.with_read_page(id, |p| p.content()[0]).expect(""),
             0x33
         );
-        let pre_mutation = pages.read_page(id).expect("pre-mutation image");
+        let pre_mutation = pages.read_page(id).expect("");
         rewrite(&live2, id, 0x77);
         assert_eq!(
-            live2
-                .with_read_page(id, |p| p.content()[0])
-                .expect("post-mutation image"),
+            live2.with_read_page(id, |p| p.content()[0]).expect(""),
             0x77
         );
-        pages.pages.lock().expect("pages").insert(id, pre_mutation);
-        assert!(
-            live2.with_read_page(id, |p| p.content()[0]).is_err(),
-            "stale pre-mutation image must be rejected after hot_slots invalidation"
-        );
+        pages.pages.lock().expect("").insert(id, pre_mutation);
+        assert!(live2.with_read_page(id, |p| p.content()[0]).is_err());
     }
-
     #[test]
     fn sharded_known_digests_promotes_hot_entries_and_bounds_per_shard() {
         let cache = ShardedKnownDigests::new();
@@ -1518,12 +1442,10 @@ mod tests {
             }
             candidate += 1;
         }
-
         for &id in &same_shard_ids[..SHARD_KNOWN_DIGESTS_GEN_MAX + 5] {
             cache.insert(id, [id as u8; 32]);
         }
         assert_eq!(cache.get(target_id), Some(hot_digest));
-
         for &id in &same_shard_ids[SHARD_KNOWN_DIGESTS_GEN_MAX + 5..] {
             cache.insert(id, [id as u8; 32]);
         }
@@ -1534,7 +1456,6 @@ mod tests {
             shard_guard.current.len() + shard_guard.prev.len() <= SHARD_KNOWN_DIGESTS_GEN_MAX * 2
         );
     }
-
     #[test]
     fn concurrent_readers_and_writers_on_sharded_proof_store() {
         let pages = Arc::new(Pages::default());
@@ -1546,7 +1467,7 @@ mod tests {
                 id
             })
             .collect();
-        let root = live.seal().expect("seal").expect("proof");
+        let root = live.seal().expect("").expect("");
         let sealed = Arc::new(store(&pages, root));
         let handles: Vec<_> = (0..8)
             .map(|tid| {
@@ -1558,17 +1479,15 @@ mod tests {
                         for iter in 0..2_000usize {
                             let idx = (iter.wrapping_mul(31) + tid * 17) % ids.len();
                             let expected_byte = (idx as u8).wrapping_add(1);
-                            let got = s
-                                .with_read_page(ids[idx], |p| p.content()[0])
-                                .expect("sealed concurrent read");
+                            let got = s.with_read_page(ids[idx], |p| p.content()[0]).expect("");
                             assert_eq!(got, expected_byte);
                         }
                     })
-                    .expect("spawn reader")
+                    .expect("")
             })
             .collect();
         for h in handles {
-            h.join().expect("reader thread");
+            h.join().expect("");
         }
         let mutable = Arc::new(live);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1583,41 +1502,36 @@ mod tests {
                         let mut iter = 0usize;
                         while !stop.load(AtomicOrdering::Relaxed) {
                             let idx = (iter + tid * 13) % ids.len();
-                            let got = s
-                                .with_read_page(ids[idx], |p| p.content()[0])
-                                .expect("concurrent live read");
+                            let got = s.with_read_page(ids[idx], |p| p.content()[0]).expect("");
                             assert_ne!(got, 0);
                             iter += 1;
                         }
                     })
-                    .expect("spawn live reader")
+                    .expect("")
             })
             .collect();
         for round in 0..32u8 {
             let idx = usize::from(round) % ids.len();
             rewrite(&mutable, ids[idx], round.wrapping_add(100));
             if round % 8 == 7 {
-                mutable.seal().expect("concurrent seal");
+                mutable.seal().expect("");
             }
         }
         stop.store(true, AtomicOrdering::Relaxed);
         for h in reader_handles {
-            h.join().expect("live reader");
+            h.join().expect("");
         }
     }
-
     #[test]
     fn b114b_batched_proof_write_pending_matches_single_leaf_updates() {
         let backing_batched = Arc::new(Pages::default());
         let backing_serial = Arc::new(Pages::default());
-
         let tree_batched =
             TreePageStore::verified(Arc::clone(&backing_batched), PageProofRoot::default())
-                .expect("batched verified store");
+                .expect("");
         let tree_serial =
             TreePageStore::verified(Arc::clone(&backing_serial), PageProofRoot::default())
-                .expect("serial verified store");
-
+                .expect("");
         let ids_batched = tree_batched
             .allocate_initialized_pages(PageType::Overflow, 600, true, |_ids, pages| {
                 for (i, page) in pages.iter_mut().enumerate() {
@@ -1626,38 +1540,31 @@ mod tests {
                         .copy_from_slice(&((i as u32).wrapping_mul(2654435761)).to_le_bytes());
                 }
             })
-            .expect("batched allocate_initialized_pages");
+            .expect("");
         assert_eq!(ids_batched.len(), 600);
-
         let mut ids_serial = Vec::with_capacity(600);
         for i in 0..600usize {
-            let mut page = tree_serial
-                .allocate_page(PageType::Overflow)
-                .expect("serial allocate");
+            let mut page = tree_serial.allocate_page(PageType::Overflow).expect("");
             page.content_mut()[0..4].copy_from_slice(&(i as u32).to_le_bytes());
             page.content_mut()[16..20]
                 .copy_from_slice(&((i as u32).wrapping_mul(2654435761)).to_le_bytes());
             let pid = page.page_id();
-            tree_serial.write_page(pid, page).expect("serial write");
+            tree_serial.write_page(pid, page).expect("");
             ids_serial.push(pid);
         }
         assert_eq!(ids_batched, ids_serial);
-
-        let root_batched = tree_batched.seal().expect("seal batched").expect("root");
-        let root_serial = tree_serial.seal().expect("seal serial").expect("root");
-        assert_eq!(
-            root_batched.reference.digest, root_serial.reference.digest,
-            "batched allocate_initialized_pages + bottom-up proof seal must match serial root digest bit-for-bit"
-        );
+        let root_batched = tree_batched.seal().expect("").expect("");
+        let root_serial = tree_serial.seal().expect("").expect("");
+        assert_eq!(root_batched.reference.digest, root_serial.reference.digest);
         assert_eq!(root_batched.generation, root_serial.generation);
-        let reopened = TreePageStore::verified(Arc::clone(&backing_batched), root_batched)
-            .expect("reopen sealed batched store");
+        let reopened =
+            TreePageStore::verified(Arc::clone(&backing_batched), root_batched).expect("");
         for (i, &pid) in ids_batched.iter().enumerate() {
             let got = reopened
                 .with_read_page(pid, |p| {
                     u32::from_le_bytes(p.content()[0..4].try_into().unwrap())
                 })
-                .expect("verified read");
+                .expect("");
             assert_eq!(got, i as u32);
         }
         let prewritten = backing_batched
@@ -1672,20 +1579,19 @@ mod tests {
                     }
                 },
             )
-            .expect("prewrite on inner store");
+            .expect("");
         tree_batched
             .attach_prewritten_page_proofs(&prewritten)
-            .expect("attach prewritten proofs");
-        let root_gen2 = tree_batched.seal().expect("seal gen2").expect("root gen2");
+            .expect("");
+        let root_gen2 = tree_batched.seal().expect("").expect("");
         assert_eq!(root_gen2.generation, root_batched.generation + 1);
-        let reopened_gen2 =
-            TreePageStore::verified(backing_batched, root_gen2).expect("reopen gen2 store");
+        let reopened_gen2 = TreePageStore::verified(backing_batched, root_gen2).expect("");
         for (i, &(pid, _)) in prewritten.iter().enumerate() {
             let got = reopened_gen2
                 .with_read_page(pid, |p| {
                     u32::from_le_bytes(p.content()[0..4].try_into().unwrap())
                 })
-                .expect("verified prewritten read");
+                .expect("");
             assert_eq!(got, (1000 + i) as u32);
         }
     }

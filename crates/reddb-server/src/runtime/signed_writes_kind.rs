@@ -355,19 +355,15 @@ pub const SIGNATURE_BYTES: usize = SIGNATURE_LEN;
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
-
     fn signing_key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
     }
-
     fn pubkey_of(sk: &SigningKey) -> [u8; SIGNER_PUBKEY_LEN] {
         sk.verifying_key().to_bytes()
     }
-
     fn make_store() -> UnifiedStore {
         UnifiedStore::new()
     }
-
     #[test]
     fn install_and_read_roundtrip_preserves_registry() {
         let store = make_store();
@@ -381,7 +377,6 @@ mod tests {
         assert!(reg.is_allowed(&pk2));
         assert_eq!(reg.history().len(), 2);
     }
-
     #[test]
     fn add_signer_persists_and_records_history() {
         let store = make_store();
@@ -397,7 +392,6 @@ mod tests {
         assert_eq!(last.action, SignerHistoryAction::Add);
         assert_eq!(last.actor, "admin:alice");
     }
-
     #[test]
     fn revoke_signer_blocks_future_inserts_but_history_preserved() {
         let store = make_store();
@@ -412,7 +406,6 @@ mod tests {
         assert_eq!(last.action, SignerHistoryAction::Revoke);
         assert_eq!(last.actor, "admin:bob");
     }
-
     #[test]
     fn split_signature_fields_extracts_blob_columns() {
         let fields = vec![
@@ -434,7 +427,6 @@ mod tests {
         assert_eq!(residual.len(), 1);
         assert_eq!(residual[0].0, "name");
     }
-
     #[test]
     fn split_signature_fields_accepts_hex_text() {
         let pk_hex = "11".repeat(32);
@@ -450,7 +442,6 @@ mod tests {
         assert!(matches!(sig.unwrap().raw_value, Value::Text(_)));
         assert!(residual.is_empty());
     }
-
     #[test]
     fn map_error_carries_variant_prefix() {
         let pk = [0u8; SIGNER_PUBKEY_LEN];
@@ -458,16 +449,15 @@ mod tests {
             crate::api::RedDBError::InvalidOperation(s) => {
                 assert!(s.starts_with("SignedWriteError:UnknownSigner"));
             }
-            other => panic!("unexpected mapping: {other:?}"),
+            other => panic!("{other:?}"),
         }
         match map_error(SignedWriteError::InvalidSignature) {
             crate::api::RedDBError::InvalidOperation(s) => {
                 assert_eq!(s, "SignedWriteError:InvalidSignature");
             }
-            other => panic!("unexpected mapping: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn verify_row_accepts_valid_signature_over_canonical_payload() {
         let sk = signing_key(3);
@@ -479,7 +469,6 @@ mod tests {
         let reg = registry(&store, "sc");
         verify_row(&reg, Some(&pk), Some(&sig), payload).unwrap();
     }
-
     #[test]
     fn verify_row_rejects_tampered_payload() {
         let sk = signing_key(4);

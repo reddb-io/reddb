@@ -54,7 +54,6 @@ pub fn migrate_store_to_binary_body(store_dir: &Path) -> RedDBResult<MigrationRe
         }
     };
     let backup_dir = swap_in_migrated_store(store_dir, &migrating_dir)?;
-
     let total_documents = report_collections
         .iter()
         .map(|c| c.migrated_documents)
@@ -68,7 +67,6 @@ pub fn migrate_store_to_binary_body(store_dir: &Path) -> RedDBResult<MigrationRe
 
 fn read_source_collections(store_dir: &Path) -> RedDBResult<Vec<SourceCollection>> {
     let source = RedDBRuntime::with_options(RedDBOptions::persistent(store_dir.join(DATA_FILE)))?;
-
     let mut document_collections: Vec<String> = source
         .catalog()
         .collections
@@ -77,7 +75,6 @@ fn read_source_collections(store_dir: &Path) -> RedDBResult<Vec<SourceCollection
         .map(|descriptor| descriptor.name)
         .collect();
     document_collections.sort();
-
     let mut out = Vec::with_capacity(document_collections.len());
     for name in document_collections {
         let mut bodies = Vec::new();
@@ -109,7 +106,6 @@ fn read_source_collections(store_dir: &Path) -> RedDBResult<Vec<SourceCollection
             legacy_fields: legacy_fields.into_iter().collect(),
         });
     }
-
     Ok(out)
 }
 
@@ -127,17 +123,13 @@ fn build_migrated_store(
     collections: &[SourceCollection],
 ) -> RedDBResult<Vec<CollectionMigration>> {
     std::fs::create_dir_all(migrating_dir).map_err(RedDBError::Io)?;
-
     let target =
         RedDBRuntime::with_options(RedDBOptions::persistent(migrating_dir.join(DATA_FILE)))?;
     target.execute_query("SET CONFIG storage.binary_document_body = true")?;
-
     let entities = EntityUseCases::new(&target);
     let mut report = Vec::with_capacity(collections.len());
-
     for collection in collections {
         target.execute_query(&format!("CREATE DOCUMENT {}", collection.name))?;
-
         for body in &collection.bodies {
             entities.create_document(CreateDocumentInput {
                 collection: collection.name.clone(),
@@ -156,7 +148,6 @@ fn build_migrated_store(
         let migrated = target.scan_collection(&collection.name, None, 1)?.total;
         let source = collection.bodies.len();
         ensure_counts_match(&collection.name, source, migrated)?;
-
         report.push(CollectionMigration {
             name: collection.name.clone(),
             source_documents: source,
@@ -167,7 +158,6 @@ fn build_migrated_store(
     target.flush()?;
     target.checkpoint()?;
     drop(target);
-
     Ok(report)
 }
 
@@ -208,7 +198,6 @@ fn swap_in_migrated_store(store_dir: &Path, migrating_dir: &Path) -> RedDBResult
         }
         return Err(RedDBError::Io(err));
     }
-
     Ok(backup_dir)
 }
 
@@ -256,7 +245,6 @@ fn auto_index_name(collection: &str, field: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[cfg(windows)]
     #[test]
     fn migration_waits_for_the_last_open_file_before_renaming() {
@@ -277,12 +265,11 @@ mod tests {
             assert!(source.exists() && !backup.exists());
             drop(held.take());
         })
-        .expect("move after the handle closes");
+        .expect("");
         assert!(held.is_none());
         assert!(!source.exists());
         assert_eq!(std::fs::read(backup.join(DATA_FILE)).unwrap(), b"original");
     }
-
     #[cfg(windows)]
     #[test]
     fn migration_restores_the_backup_when_a_file_stays_open() {
@@ -303,9 +290,8 @@ mod tests {
         assert!(matches!(err, RedDBError::Io(e) if matches!(e.raw_os_error(), Some(5 | 32))));
         assert_eq!(std::fs::read(source.join(DATA_FILE)).unwrap(), b"original");
         assert!(staged.is_dir());
-        sibling_dir(&source, BACKUP_SUFFIX).expect("backup was restored");
+        sibling_dir(&source, BACKUP_SUFFIX).expect("");
     }
-
     #[test]
     fn failed_install_restores_the_original_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -319,14 +305,12 @@ mod tests {
         assert_eq!(std::fs::read(source.join(DATA_FILE)).unwrap(), b"original");
         assert!(!backup.exists());
     }
-
     #[test]
     fn matching_counts_pass_mismatch_aborts() {
         assert!(ensure_counts_match("docs", 4, 4).is_ok());
         let err = ensure_counts_match("docs", 4, 3).expect_err("mismatch aborts");
         assert!(matches!(err, RedDBError::InvalidOperation(_)));
     }
-
     #[test]
     fn auto_index_name_is_identifier_safe() {
         assert_eq!(auto_index_name("docs", "score"), "mig_docs_score");
@@ -335,7 +319,6 @@ mod tests {
             "mig_my_docs_user_name"
         );
     }
-
     #[test]
     fn sibling_dir_rejects_existing() {
         let base = std::env::temp_dir().join(format!(
@@ -352,7 +335,6 @@ mod tests {
             .is_some_and(|name| name.ends_with(".migrating")));
         std::fs::create_dir_all(&sib).unwrap();
         assert!(sibling_dir(&base, "migrating").is_err());
-
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&sib);
     }

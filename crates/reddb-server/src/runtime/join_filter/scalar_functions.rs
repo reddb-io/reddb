@@ -3,6 +3,7 @@ use super::{
     evaluate_ml_scalar, evaluate_projection_config_function, evaluate_projection_kv_function,
     evaluate_projection_kv_ref, evaluate_projection_secret_ref,
 };
+use reddb_engine::query::runtime::scalar_functions::ScalarFunctionHost;
 
 pub(crate) fn query_expr_name(expr: &QueryExpr) -> &'static str {
     match expr {
@@ -278,9 +279,7 @@ fn evaluate_scalar_function_legacy(
 struct RuntimeScalarFunctionHost {
     missing_is_null: bool,
 }
-impl reddb_engine::query::runtime::scalar_functions::ScalarFunctionHost
-    for RuntimeScalarFunctionHost
-{
+impl ScalarFunctionHost for RuntimeScalarFunctionHost {
     fn current_unix_ms(&self) -> i64 {
         crate::runtime::sql_transaction_timestamp_ms()
     }
@@ -323,7 +322,6 @@ fn evaluate_native_scalar_function(
     source: &UnifiedRecord,
 ) -> Option<Value> {
     let func_name = name.split(':').next().unwrap_or(name);
-
     match func_name {
         "H3_INDEX" => {
             let lat = value_as_number(&resolve_scalar_arg(args, 0, source)?)?.as_f64();

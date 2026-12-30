@@ -1,19 +1,13 @@
 package dev.reddb;
-
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
-
 import java.util.stream.Stream;
-
 import static org.junit.jupiter.api.Assertions.*;
-
 class UrlTest {
-
     static Stream<Arguments> remoteCases() {
-        // uri | expected kind | expected host | expected port
         return Stream.of(
             Arguments.of("red://localhost", Url.Kind.REDWIRE, "localhost", 5050),
             Arguments.of("red://localhost:5050", Url.Kind.REDWIRE, "localhost", 5050),
@@ -27,7 +21,6 @@ class UrlTest {
             Arguments.of("https://reddb.example.com:55555", Url.Kind.HTTPS, "reddb.example.com", 55555)
         );
     }
-
     @ParameterizedTest
     @MethodSource("remoteCases")
     void parsesRemoteShapes(String uri, Url.Kind kind, String host, int port) {
@@ -37,7 +30,6 @@ class UrlTest {
         assertEquals(port, u.port());
         assertEquals(uri, u.original());
     }
-
     @Test
     void extractsUserInfoFromAuthority() {
         Url u = Url.parse("red://alice:secret@host:5050");
@@ -46,21 +38,18 @@ class UrlTest {
         assertEquals("host", u.host());
         assertEquals(5050, u.port());
     }
-
     @Test
     void decodesPercentEscapesInUserInfo() {
         Url u = Url.parse("red://al%40ice:p%2Fass@host");
         assertEquals("al@ice", u.username());
         assertEquals("p/ass", u.password());
     }
-
     @Test
     void parsesUserOnlyWithoutPassword() {
         Url u = Url.parse("red://alice@host");
         assertEquals("alice", u.username());
         assertNull(u.password());
     }
-
     @Test
     void parsesQueryParamsTokenAndApiKey() {
         Url u = Url.parse("red://host?token=tok-abc&apiKey=ak-xyz");
@@ -68,19 +57,16 @@ class UrlTest {
         assertEquals("ak-xyz", u.apiKey());
         assertEquals("tok-abc", u.params().get("token"));
     }
-
     @Test
     void apiKeyAcceptsSnakeCaseFallback() {
         Url u = Url.parse("red://host?api_key=ak-xyz");
         assertEquals("ak-xyz", u.apiKey());
     }
-
     @Test
     void decodesPercentEscapesInQuery() {
         Url u = Url.parse("red://host?token=a%20b%2Bc");
         assertEquals("a b+c", u.token());
     }
-
     @Test
     void recognisesEmbeddedInMemoryAliases() {
         for (String s : new String[]{"memory://", "red:", "red:/", "red://", "red://memory", "red://memory/", "red://:memory", "red://:memory:"}) {
@@ -89,53 +75,43 @@ class UrlTest {
             assertTrue(u.isEmbedded());
         }
     }
-
     @Test
     void recognisesEmbeddedFileTriple() {
         Url u = Url.parse("red:///var/lib/reddb/data.rdb");
         assertEquals(Url.Kind.EMBEDDED_FILE, u.kind());
         assertEquals("/var/lib/reddb/data.rdb", u.path());
     }
-
     @Test
     void recognisesCanonicalEmbeddedFile() {
         Url u = Url.parse("file:///var/lib/reddb/data.rdb");
         assertEquals(Url.Kind.EMBEDDED_FILE, u.kind());
         assertEquals("/var/lib/reddb/data.rdb", u.path());
     }
-
     @ParameterizedTest
     @ValueSource(strings = {"mongodb://localhost", "ftp://host", "grpc://host", "tcp://host"})
     void rejectsUnsupportedSchemes(String uri) {
         assertThrows(IllegalArgumentException.class, () -> Url.parse(uri));
     }
-
     @Test
     void rejectsEmpty() {
         assertThrows(IllegalArgumentException.class, () -> Url.parse(""));
         assertThrows(IllegalArgumentException.class, () -> Url.parse(null));
     }
-
     @Test
     void redSchemeWithExplicitEmptyAuthorityIsEmbeddedMemory() {
-        // `red://` alone is the canonical "embedded in-memory" shortcut.
-        // Parsers that need a host should reject it via Url.kind() instead.
         assertEquals(Url.Kind.EMBEDDED_MEMORY, Url.parse("red://").kind());
     }
-
     @Test
     void schemeIsCaseInsensitive() {
         Url u = Url.parse("RED://host:1");
         assertEquals(Url.Kind.REDWIRE, u.kind());
     }
-
     @Test
     void isRedwireFlagsCorrectly() {
         assertTrue(Url.parse("red://h").isRedwire());
         assertTrue(Url.parse("reds://h").isRedwire());
         assertFalse(Url.parse("http://h").isRedwire());
     }
-
     @Test
     void isTlsFlagsCorrectly() {
         assertTrue(Url.parse("reds://h").isTls());
@@ -143,7 +119,6 @@ class UrlTest {
         assertFalse(Url.parse("red://h").isTls());
         assertFalse(Url.parse("http://h").isTls());
     }
-
     @Test
     void portDefaultsTo5050() {
         assertEquals(5050, Url.parse("red://h").port());
@@ -151,13 +126,11 @@ class UrlTest {
         assertEquals(5000, Url.parse("http://h").port());
         assertEquals(55555, Url.parse("https://h").port());
     }
-
     @Test
     void preservesOriginalUri() {
         String s = "red://user:pw@host:5050?token=t";
         assertEquals(s, Url.parse(s).original());
     }
-
     @Test
     void tlsParameterMeansTheTlsScheme() {
         for (String value : new String[] {"true", "TRUE", "1"}) {
@@ -171,7 +144,6 @@ class UrlTest {
         assertEquals(Url.Kind.REDWIRE, Url.parse("red://host:1?tls=false").kind());
         assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("reds://host:1?tls=false").kind());
     }
-
     @Test
     void sslmodeMeansTheTlsScheme() {
         for (String mode : new String[] {"require", "verify-ca", "Verify-Full"}) {
@@ -184,7 +156,6 @@ class UrlTest {
         assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("reds://host:1?ca=/x.pem").kind());
         assertEquals(Url.Kind.REDWIRE_TLS, Url.parse("red://host:1?cert=/x.pem&tls=true").kind());
     }
-
     @ParameterizedTest
     @ValueSource(strings = {
         "red://host:1?sslmode=verify_full", "red://host:1?proto=redss", "reds://host:1?proto=redss",
@@ -193,7 +164,6 @@ class UrlTest {
     void refusesAnAddressThatCannotHaveTls(String uri) {
         assertThrows(IllegalArgumentException.class, () -> Url.parse(uri));
     }
-
     @ParameterizedTest
     @ValueSource(strings = {"yes", "ture", ""})
     void refusesAnUnknownTlsValue(String value) {

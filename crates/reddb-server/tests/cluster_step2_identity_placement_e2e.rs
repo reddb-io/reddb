@@ -22,8 +22,8 @@ use reddb_server::runtime::RedDBRuntime;
 use reddb_types::Value;
 
 fn bind_free_tcp() -> (TcpListener, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let port = listener.local_addr().expect("local addr").port();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let port = listener.local_addr().expect("").port();
     (listener, port)
 }
 
@@ -33,7 +33,7 @@ async fn bind_tcp_with_retry(port: u16) -> TcpListener {
         match TcpListener::bind(&addr) {
             Ok(listener) => return listener,
             Err(_) if attempt < 39 => tokio::time::sleep(Duration::from_millis(25)).await,
-            Err(err) => panic!("rebind {addr} failed after retries: {err}"),
+            Err(err) => panic!("{addr} {err}"),
         }
     }
     unreachable!("retry loop returns or panics")
@@ -46,11 +46,11 @@ async fn open_runtime_with_retry(db_path: PathBuf) -> RedDBRuntime {
             RedDBRuntime::with_options(RedDBOptions::persistent(&path_clone))
         })
         .await
-        .expect("join open runtime");
+        .expect("");
         match res {
             Ok(rt) => return rt,
             Err(_) if attempt < 39 => tokio::time::sleep(Duration::from_millis(25)).await,
-            Err(err) => panic!("open runtime {} failed: {err}", db_path.display()),
+            Err(err) => panic!("{} {err}", db_path.display()),
         }
     }
     unreachable!("retry loop returns or panics")
@@ -73,21 +73,18 @@ fn val_as_i64(val: Option<&Value>) -> Option<i64> {
 }
 
 fn read_count_star(runtime: &RedDBRuntime, table: &str) -> i64 {
-    let res = exec_sql(runtime, &format!("SELECT COUNT(*) FROM {table}")).expect("count query");
-    let first = res.result.records.first().expect("count row");
+    let res = exec_sql(runtime, &format!("SELECT COUNT(*) FROM {table}")).expect("");
+    let first = res.result.records.first().expect("");
     for (_k, v) in first.iter_fields() {
         if let Some(n) = val_as_i64(Some(v)) {
             return n;
         }
     }
-    panic!(
-        "no integer count column in result: {:?}",
-        res.result.records
-    );
+    panic!("{:?}", res.result.records);
 }
 
 fn parse_domains(spec: &str) -> BTreeMap<String, FailureDomainMap> {
-    FailureDomainMap::parse_cluster_env(spec).expect("valid test failure domain map")
+    FailureDomainMap::parse_cluster_env(spec).expect("")
 }
 
 struct LiveClusterNode {
@@ -154,7 +151,7 @@ struct NodeBootParams {
 
 async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(parent) = params.db_path.parent() {
-        std::fs::create_dir_all(parent).expect("mkdir node dir");
+        std::fs::create_dir_all(parent).expect("");
     }
     let runtime = open_runtime_with_retry(params.db_path.clone()).await;
     let grpc_addr = format!("http://127.0.0.1:{}", params.grpc_port);
@@ -179,7 +176,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         params.lease_safety_margin_ms,
     );
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
     let mut cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -196,24 +192,17 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(level) = params.spread_key {
         cluster_cfg = cluster_cfg.with_spread_key(level);
     }
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .expect("build per-node tokio runtime");
+        .expect("");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
-        .expect("attach runtime");
-
-    let auth_store = Arc::new(AuthStore::new(AuthConfig {
-        enabled: false,
-        require_auth: false,
-        ..AuthConfig::default()
-    }));
+        .expect("");
+    let auth_store = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(
         runtime.clone(),
         GrpcServerOptions {
@@ -223,12 +212,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -249,7 +236,7 @@ fn keys_owned_by(
     count: usize,
 ) -> Vec<i64> {
     let catalog = coord.catalog_snapshot();
-    let coll_id = CollectionId::new(collection).expect("collection id");
+    let coll_id = CollectionId::new(collection).expect("");
     let mut found = Vec::with_capacity(count);
     let mut key = start;
     while found.len() < count {
@@ -277,7 +264,7 @@ fn entity_id_prefix_counts(
                 if let Some(entity) = entity_opt {
                     if reddb_server::storage::SegmentManager::scan_entity_visible(None, &entity) {
                         ids.insert(entity.id.0);
-                        let prefix = u16::try_from(entity.id.0 >> 48).expect("u16 entity prefix");
+                        let prefix = u16::try_from(entity.id.0 >> 48).expect("");
                         *prefixes.entry(prefix).or_insert(0) += 1;
                     }
                 }
@@ -301,7 +288,7 @@ async fn wait_for_cluster_ready(nodes: &[LiveClusterNode], min_peers_reachable: 
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("cluster failed to elect leader with {min_peers_reachable} reachable peers and leases");
+    panic!("{min_peers_reachable}");
 }
 
 async fn boot_zoned_cluster(
@@ -320,9 +307,8 @@ async fn boot_zoned_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
-        let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
+        let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("");
         let (listener, port) = bind_free_tcp();
         let grpc_addr = format!("http://127.0.0.1:{port}");
         peers.push(
@@ -332,7 +318,6 @@ async fn boot_zoned_cluster(
         domains.insert((*node_id).to_owned(), fd);
         listeners.push(((*node_id).to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -355,15 +340,14 @@ async fn boot_zoned_cluster(
         .await;
         nodes.push(node);
     }
-
-    let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("peer count");
+    let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let specs = [
         ("node-1", "region=us-east-1,zone=z1,host=h1,disk=d1"),
         ("node-2", "region=us-east-1,zone=z2,host=h2,disk=d2"),
@@ -381,14 +365,8 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
     .await;
     for node in &nodes {
         let root = primary_replica_root(&node.db_path);
-        assert!(
-            cluster_identity_path(&root).is_file(),
-            "{} must persist cluster-identity.json",
-            node.node_id
-        );
-        let persisted = load_cluster_identity(&root)
-            .expect("load identity")
-            .expect("identity present");
+        assert!(cluster_identity_path(&root).is_file());
+        let persisted = load_cluster_identity(&root).expect("").expect("");
         assert_eq!(persisted.cluster_id, "step2-identity-cluster");
         assert_eq!(persisted.node_id, node.node_id);
         assert_eq!(persisted.member_kind, ClusterMemberKind::Data);
@@ -397,33 +375,29 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
             node.coordinator.effective_entity_id_node_tag()
         );
     }
-
     let node2_tag_before = nodes[1].coordinator.effective_entity_id_node_tag();
     let node3_tag = nodes[2].coordinator.effective_entity_id_node_tag();
     assert_eq!(node2_tag_before, 2);
     assert_eq!(node3_tag, 3);
     let topo_before: serde_json::Value =
-        serde_json::from_str(&nodes[1].coordinator.topology_json("").to_string())
-            .expect("parse topology json");
+        serde_json::from_str(&nodes[1].coordinator.topology_json("").to_string()).expect("");
     assert_eq!(
         topo_before["entity_id_node_tag"].as_i64(),
         Some(i64::from(node2_tag_before))
     );
     let peer2_json = topo_before["peers"]
         .as_array()
-        .expect("peers array")
+        .expect("")
         .iter()
         .find(|p| p["node_id"].as_str() == Some("node-2"))
-        .expect("node-2 in peers");
+        .expect("");
     assert_eq!(peer2_json["failure_domains"]["zone"].as_str(), Some("z2"));
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, "CREATE TABLE items (id INT PRIMARY KEY, label TEXT)")
-            .expect("create items");
+        exec_sql(&rt0, "CREATE TABLE items (id INT PRIMARY KEY, label TEXT)").expect("");
     })
     .await
-    .expect("join create items");
-
+    .expect("");
     let pre_n1 = keys_owned_by(&nodes[0].coordinator, "items", "node-1", 1, 6);
     let pre_n2 = keys_owned_by(&nodes[0].coordinator, "items", "node-2", 1, 6);
     let pre_n3 = keys_owned_by(&nodes[0].coordinator, "items", "node-3", 1, 6);
@@ -440,12 +414,11 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
                 &rt0,
                 &format!("INSERT INTO items (id, label) VALUES ({id}, 'pre-{id}')"),
             )
-            .expect("insert pre-kill row");
+            .expect("");
         }
     })
     .await
-    .expect("join pre-kill writes");
-
+    .expect("");
     let sync_pre_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < sync_pre_deadline {
         let all_synced = nodes
@@ -457,26 +430,13 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     let (pre_ids, pre_prefixes) = entity_id_prefix_counts(&nodes[1].runtime, "items");
-    assert_eq!(
-        pre_ids.len(),
-        18,
-        "all 18 pre-kill rows must replicate to node-2"
-    );
-    assert_eq!(
-        pre_prefixes.get(&node2_tag_before).copied().unwrap_or(0),
-        6,
-        "node-2 must mint 6 pre-kill EntityIds with tag {node2_tag_before}"
-    );
-    assert_eq!(
-        pre_prefixes.get(&node3_tag).copied().unwrap_or(0),
-        6,
-        "node-3 must mint 6 pre-kill EntityIds with tag {node3_tag}"
-    );
+    assert_eq!(pre_ids.len(), 18);
+    assert_eq!(pre_prefixes.get(&node2_tag_before).copied().unwrap_or(0), 6);
+    assert_eq!(pre_prefixes.get(&node3_tag).copied().unwrap_or(0), 6);
     let node2 = nodes.remove(1);
     let node2_port = node2.grpc_port;
     let node2_path = node2.db_path.clone();
     node2.kill_and_release().await;
-
     let (_unused_l, node0_port) = bind_free_tcp();
     drop(_unused_l);
     let mut expanded_peers =
@@ -484,7 +444,7 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
             ClusterPeerInfo::data("node-0", format!("http://127.0.0.1:{node0_port}"), "", "")
                 .with_failure_domains(
                     FailureDomainMap::parse_member_spec("region=us-east-1,zone=z0,host=h0,disk=d0")
-                        .expect("node-0 spec")
+                        .expect("")
                         .into_map(),
                 ),
         ];
@@ -492,10 +452,8 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
     let mut expanded_domains = domains;
     expanded_domains.insert(
         "node-0".to_owned(),
-        FailureDomainMap::parse_member_spec("region=us-east-1,zone=z0,host=h0,disk=d0")
-            .expect("node-0 spec"),
+        FailureDomainMap::parse_member_spec("region=us-east-1,zone=z0,host=h0,disk=d0").expect(""),
     );
-
     let listener2 = bind_tcp_with_retry(node2_port).await;
     let restarted_node2 = boot_single_node(NodeBootParams {
         cluster_id: "step2-identity-cluster".to_owned(),
@@ -523,18 +481,16 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         restarted_node2
             .coordinator
             .bound_identity()
-            .expect("bound identity")
+            .expect("")
             .entity_id_node_tag,
         node2_tag_before
     );
     let topo_after: serde_json::Value =
-        serde_json::from_str(&restarted_node2.coordinator.topology_json("").to_string())
-            .expect("parse restarted topology json");
+        serde_json::from_str(&restarted_node2.coordinator.topology_json("").to_string()).expect("");
     assert_eq!(
         topo_after["entity_id_node_tag"].as_i64(),
         Some(i64::from(node2_tag_before))
     );
-
     nodes.insert(1, restarted_node2);
     wait_for_cluster_ready(&nodes, 2).await;
     let post_n2 = keys_owned_by(&nodes[1].coordinator, "items", "node-2", 10_000, 6);
@@ -550,19 +506,18 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
                 &rt2,
                 &format!("INSERT INTO items (id, label) VALUES ({id}, 'post-{id}')"),
             )
-            .expect("post-restart insert via node-2");
+            .expect("");
         }
         for id in post_n3 {
             exec_sql(
                 &rt3,
                 &format!("INSERT INTO items (id, label) VALUES ({id}, 'post-{id}')"),
             )
-            .expect("post-restart insert via node-3");
+            .expect("");
         }
     })
     .await
-    .expect("join post-restart writes");
-
+    .expect("");
     let sync_post_deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < sync_post_deadline {
         let all_synced = nodes
@@ -573,57 +528,34 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-
     let rt_read = nodes[0].runtime.clone();
     let rows = tokio::task::spawn_blocking(move || {
         exec_sql(&rt_read, "SELECT id, label FROM items ORDER BY id")
-            .expect("select all items")
+            .expect("")
             .result
             .records
             .clone()
     })
     .await
-    .expect("join select");
-    assert_eq!(
-        rows.len(),
-        expected_rows.len(),
-        "all 18 pre-kill + 12 post-restart rows must exist"
-    );
+    .expect("");
+    assert_eq!(rows.len(), expected_rows.len());
     for rec in &rows {
-        let id = val_as_i64(rec.get("id")).expect("id col");
-        let label = match rec.get("label").expect("label col") {
+        let id = val_as_i64(rec.get("id")).expect("");
+        let label = match rec.get("label").expect("") {
             Value::Text(text) => text.as_ref(),
-            other => panic!("expected Value::Text for label, got {other:?}"),
+            other => panic!("{other:?}"),
         };
-        assert_eq!(
-            expected_rows.get(&id).map(String::as_str),
-            Some(label),
-            "row mismatch for id={id}"
-        );
+        assert_eq!(expected_rows.get(&id).map(String::as_str), Some(label));
     }
     for node in &nodes {
         let (post_ids, post_prefixes) = entity_id_prefix_counts(&node.runtime, "items");
-        assert_eq!(
-            post_ids.len(),
-            expected_rows.len(),
-            "{} must have all {} globally unique EntityIds without collision (prefixes={post_prefixes:?})",
-            node.node_id,
-            expected_rows.len(),
-        );
+        assert_eq!(post_ids.len(), expected_rows.len());
         assert_eq!(
             post_prefixes.get(&node2_tag_before).copied().unwrap_or(0),
-            12,
-            "{}: node-2 must keep pinned EntityId prefix {node2_tag_before} across restart (6 pre + 6 post)",
-            node.node_id
+            12
         );
-        assert_eq!(
-            post_prefixes.get(&node3_tag).copied().unwrap_or(0),
-            12,
-            "{}: node-3 must have exactly 12 EntityIds with tag {node3_tag} (6 pre + 6 post, zero spill from node-2)",
-            node.node_id
-        );
+        assert_eq!(post_prefixes.get(&node3_tag).copied().unwrap_or(0), 12);
     }
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -631,9 +563,9 @@ async fn step2_stable_identity_survives_kill_restart_and_peer_list_change() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let data_path = dir.path().join("node-1").join("data.rdb");
-    std::fs::create_dir_all(data_path.parent().expect("parent")).expect("mkdir");
+    std::fs::create_dir_all(data_path.parent().expect("")).expect("");
     let peers = vec![ClusterPeerInfo::data(
         "node-1",
         "http://127.0.0.1:55101",
@@ -664,7 +596,7 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
         coord
             .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-            .expect("initial identity bind");
+            .expect("");
         sup.stop();
         rt.detach_cluster_coordinator();
         let _ = tokio::task::spawn_blocking(move || {
@@ -694,7 +626,7 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         let err = coord
             .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
             .expect_err("wrong cluster_id must fail closed");
-        assert!(err.contains("cluster_id mismatch"), "unexpected err: {err}");
+        assert!(err.contains("cluster_id mismatch"));
         sup.stop();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = rt.graceful_shutdown(false);
@@ -723,7 +655,7 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         let err = coord
             .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
             .expect_err("wrong node_id must fail closed");
-        assert!(err.contains("node_id mismatch"), "unexpected err: {err}");
+        assert!(err.contains("node_id mismatch"));
         sup.stop();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = rt.graceful_shutdown(false);
@@ -740,18 +672,12 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
     let data_root = primary_replica_root(&data_path);
     let err_root = SupervisorNode::new_witness(&data_root, witness_cfg.clone())
         .err()
-        .expect("witness on data primary-replica root must fail closed");
-    assert!(
-        err_root.contains("member_kind mismatch"),
-        "unexpected witness-on-data-root error: {err_root}"
-    );
-    let err_dir = SupervisorNode::new_witness(data_path.parent().expect("dir"), witness_cfg)
+        .expect("");
+    assert!(err_root.contains("member_kind mismatch"));
+    let err_dir = SupervisorNode::new_witness(data_path.parent().expect(""), witness_cfg)
         .err()
-        .expect("witness on directory containing .rdb must fail closed");
-    assert!(
-        err_dir.contains("refusing to boot witness on data directory"),
-        "unexpected witness-on-rdb-dir error: {err_dir}"
-    );
+        .expect("");
+    assert!(err_dir.contains("refusing to boot witness on data directory"));
     let witness_dir = dir.path().join("witness-1");
     let w_cfg = SupervisorConfig::from_failover_profile(
         "witness-1",
@@ -760,20 +686,15 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         FailoverProfile::AGGRESSIVE,
     )
     .with_cluster_id("cluster-alpha");
-    let w_node = SupervisorNode::new_witness(&witness_dir, w_cfg.clone()).expect("fresh witness");
+    let w_node = SupervisorNode::new_witness(&witness_dir, w_cfg.clone()).expect("");
     w_node.stop();
     drop(w_node);
-
-    let w_persisted = load_cluster_identity(&witness_dir)
-        .expect("load witness identity")
-        .expect("witness identity exists");
+    let w_persisted = load_cluster_identity(&witness_dir).expect("").expect("");
     assert_eq!(w_persisted.member_kind, ClusterMemberKind::Witness);
     assert!(w_persisted.entity_id_node_tag >= 1);
-
-    let w_reopen = SupervisorNode::new_witness(&witness_dir, w_cfg).expect("matching reopen");
+    let w_reopen = SupervisorNode::new_witness(&witness_dir, w_cfg).expect("");
     w_reopen.stop();
     drop(w_reopen);
-
     let w_wrong_cluster = SupervisorConfig::from_failover_profile(
         "witness-1",
         "http://127.0.0.1:55109",
@@ -781,13 +702,10 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         FailoverProfile::AGGRESSIVE,
     )
     .with_cluster_id("cluster-wrong");
-    assert!(
-        SupervisorNode::new_witness(&witness_dir, w_wrong_cluster).is_err(),
-        "witness wrong cluster_id must fail closed"
-    );
+    assert!(SupervisorNode::new_witness(&witness_dir, w_wrong_cluster).is_err());
     let id_file = cluster_identity_path(&data_root);
     let torn_bytes = b"{\"version\":1,\"cluster_id\":\"cluster-alpha\",\"node_id\":\"no";
-    std::fs::write(&id_file, torn_bytes).expect("write torn data identity");
+    std::fs::write(&id_file, torn_bytes).expect("");
     {
         let rt = open_runtime_with_retry(data_path.clone()).await;
         let sup_cfg = SupervisorConfig::from_failover_profile(
@@ -807,26 +725,18 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
             peers,
         );
         let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
-        assert!(
-            coord
-                .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                .is_err(),
-            "torn cluster-identity.json must fail closed"
-        );
-        assert_eq!(
-            std::fs::read(&id_file).expect("read back torn bytes"),
-            torn_bytes,
-            "torn identity file must never be silently overwritten"
-        );
+        assert!(coord
+            .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
+            .is_err());
+        assert_eq!(std::fs::read(&id_file).expect(""), torn_bytes);
         sup.stop();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = rt.graceful_shutdown(false);
         })
         .await;
     }
-
     let w_id_file = cluster_identity_path(&witness_dir);
-    std::fs::write(&w_id_file, torn_bytes).expect("write torn witness identity");
+    std::fs::write(&w_id_file, torn_bytes).expect("");
     let w_retry_cfg = SupervisorConfig::from_failover_profile(
         "witness-1",
         "http://127.0.0.1:55109",
@@ -834,10 +744,7 @@ async fn step2_identity_mismatch_and_torn_file_fail_closed_on_crash_restart() {
         FailoverProfile::AGGRESSIVE,
     )
     .with_cluster_id("cluster-alpha");
-    assert!(
-        SupervisorNode::new_witness(&witness_dir, w_retry_cfg).is_err(),
-        "torn witness cluster-identity.json must fail closed"
-    );
+    assert!(SupervisorNode::new_witness(&witness_dir, w_retry_cfg).is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -861,10 +768,7 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
     let err = two_zone_cfg
         .validate_layout(None)
         .expect_err("RF=3 over 2 zones must fail closed");
-    assert!(
-        err.contains("insufficient distinct"),
-        "unexpected two-zone err: {err}"
-    );
+    assert!(err.contains("insufficient distinct"));
     let two_data_one_witness = vec![
         ClusterPeerInfo::data("n1", "http://127.0.0.1:55211", "", ""),
         ClusterPeerInfo::data("n2", "http://127.0.0.1:55212", "", ""),
@@ -884,10 +788,7 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
     let err = witness_rf3_cfg
         .validate_layout(None)
         .expect_err("2 data + 1 witness for RF=3 must fail closed");
-    assert!(
-        err.contains("insufficient active data members"),
-        "unexpected witness-rf3 err: {err}"
-    );
+    assert!(err.contains("insufficient active data members"));
     let shared_disk_cfg = ClusterConfig::new(
         "layout-cluster",
         "n1",
@@ -903,10 +804,7 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
     let err = shared_disk_cfg
         .validate_layout(None)
         .expect_err("shared cross-host disk must fail closed");
-    assert!(
-        err.contains("shared across distinct hosts"),
-        "unexpected shared-disk err: {err}"
-    );
+    assert!(err.contains("shared across distinct hosts"));
     let dup_addr_peers = vec![
         ClusterPeerInfo::data("n1", "http://127.0.0.1:55201", "", ""),
         ClusterPeerInfo::data("n2", "http://127.0.0.1:55201", "", ""),
@@ -926,22 +824,16 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
     let err = dup_addr_cfg
         .validate_layout(None)
         .expect_err("duplicate gRPC address must fail closed");
-    assert!(
-        err.contains("duplicate cluster gRPC address"),
-        "unexpected duplicate-addr err: {err}"
-    );
+    assert!(err.contains("duplicate cluster gRPC address"));
     for bad in [
         "n1=region=r1,zone=z1,n2=region=r2,zone=z2",
         "n1=h1,n1=h2",
         "n1=h1,n2=",
         "garbage_no_equals",
     ] {
-        assert!(
-            FailureDomainMap::parse_cluster_env(bad).is_err(),
-            "malformed REDDB_CLUSTER_FAILURE_DOMAINS {bad:?} must fail closed"
-        );
+        assert!(FailureDomainMap::parse_cluster_env(bad).is_err());
     }
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let specs = [
         ("node-1", "region=us-east-1,zone=z1,host=h1,disk=d1"),
         ("node-2", "region=us-east-1,zone=z1,host=h2,disk=d2"),
@@ -957,13 +849,11 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         1_500,
     )
     .await;
-
     nodes[0]
         .coordinator
         .ensure_collection_placed("t_rf2", "id")
         .await
-        .expect("RF=2 over 2 distinct zones must succeed");
-
+        .expect("");
     let impossible_policy = WireTieringPolicy {
         collection: "t_rf3".to_string(),
         replication_factor: Some(3),
@@ -981,11 +871,8 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         .set_tiering_policy(impossible_policy)
         .await
         .expect_err("SetTieringPolicy RF=3 over 2 zones must fail closed");
-    assert!(
-        policy_err.to_string().contains("insufficient distinct"),
-        "unexpected policy rejection: {policy_err}"
-    );
-    let dir_rf3 = tempfile::tempdir().expect("tempdir rf3");
+    assert!(policy_err.to_string().contains("insufficient distinct"));
+    let dir_rf3 = tempfile::tempdir().expect("");
     let (rf3_nodes, _, _) = boot_zoned_cluster(
         dir_rf3.path(),
         "step2-rf3-two-zone",
@@ -1001,16 +888,8 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
         .ensure_collection_placed("t_bad_rf3", "id")
         .await
         .expect_err("ensure_collection_placed RF=3 over 2 zones must fail closed");
-    assert!(
-        place_err.to_string().contains("insufficient distinct"),
-        "unexpected placement rejection: {place_err}"
-    );
-    assert_eq!(
-        rf3_nodes[0].coordinator.catalog_snapshot().range_count(),
-        0,
-        "failed strict placement must not commit any co-located ranges"
-    );
-
+    assert!(place_err.to_string().contains("insufficient distinct"));
+    assert_eq!(rf3_nodes[0].coordinator.catalog_snapshot().range_count(), 0);
     for node in rf3_nodes {
         node.kill_and_release().await;
     }
@@ -1021,7 +900,7 @@ async fn step2_impossible_layouts_rejected_fail_closed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let specs = [
         ("node-1", "region=us-east-1,zone=z1,host=h1,disk=d1"),
         ("node-2", "region=us-east-1,zone=z2,host=h2,disk=d2"),
@@ -1038,30 +917,29 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
         450,
     )
     .await;
-
     let zone_of = |node_id: &str| -> String {
         domains
             .get(node_id)
             .and_then(FailureDomainMap::zone)
-            .expect("node has zone")
+            .expect("")
             .to_owned()
     };
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
-        exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, v INT)").expect("create orders");
+        exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, v INT)").expect("");
         for id in 1..=24i64 {
             exec_sql(
                 &rt0,
                 &format!("INSERT INTO orders (id, v) VALUES ({id}, {})", id * 10),
             )
-            .expect("insert order row");
+            .expect("");
         }
     })
     .await
-    .expect("join order inserts");
+    .expect("");
     let expected_zones: BTreeSet<String> =
         ["z1", "z2", "z3"].into_iter().map(str::to_owned).collect();
-    let coll_id = CollectionId::new("orders").expect("orders coll id");
+    let coll_id = CollectionId::new("orders").expect("");
     let initial_catalog = nodes[0].coordinator.catalog_snapshot();
     let initial_ranges: Vec<_> = initial_catalog.ranges_for(&coll_id).collect();
     assert_eq!(initial_ranges.len(), 4);
@@ -1085,14 +963,11 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
         assert_eq!(
             zones,
             expected_zones,
-            "initial range {} must span {{z1, z2, z3}}, got {zones:?}",
+            "{} {zones:?}",
             range.range_id().value()
         );
     }
-    assert!(
-        node3_was_mirror,
-        "node-3 (z3) should be a mirror on at least one range before kill"
-    );
+    assert!(node3_was_mirror);
     let dead_node3 = nodes.remove(2);
     assert_eq!(dead_node3.node_id, "node-3");
     dead_node3.kill_and_release().await;
@@ -1126,20 +1001,15 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
-    assert!(
-        healed,
-        "after killing node-3 (z3), all 4 RF=3 ranges must heal onto node-4 (z3) preserving {{z1, z2, z3}}"
-    );
+    assert!(healed);
     let rt_surv = nodes[0].runtime.clone();
     let total_rows = tokio::task::spawn_blocking(move || {
-        exec_sql(&rt_surv, "INSERT INTO orders (id, v) VALUES (25, 250)")
-            .expect("post-heal quorum write");
+        exec_sql(&rt_surv, "INSERT INTO orders (id, v) VALUES (25, 250)").expect("");
         read_count_star(&rt_surv, "orders")
     })
     .await
-    .expect("join post-heal read");
+    .expect("");
     assert_eq!(total_rows, 25);
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1147,7 +1017,7 @@ async fn step2_strict_zone_placement_and_kill_heal_preserves_spread() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let specs = [
         ("node-1", "region=us-east-1,zone=z1,host=h1,disk=d1"),
         ("node-2", "region=us-east-1,zone=z2,host=h2,disk=d2"),
@@ -1169,18 +1039,17 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
             &rt0,
             "CREATE TABLE orders (id INT PRIMARY KEY, customer TEXT, amount INT)",
         )
-        .expect("create orders");
+        .expect("");
         exec_sql(
             &rt0,
             "CREATE HYPERTABLE sensor_metrics TIME_COLUMN ts CHUNK_INTERVAL '1h' PARTITION BY HASH (host)",
         )
-        .expect("create hypertable sensor_metrics");
+        .expect("");
         exec_sql(&rt0, "CREATE INDEX idx_orders_customer ON orders (customer) USING HASH")
-            .expect("create index");
-        exec_sql(&rt0, "DROP INDEX idx_orders_customer ON orders").expect("drop index");
-        exec_sql(&rt0, "CREATE TABLE temp_drop (id INT PRIMARY KEY)").expect("create temp_drop");
-        exec_sql(&rt0, "DROP TABLE temp_drop").expect("drop temp_drop");
-
+            .expect("");
+        exec_sql(&rt0, "DROP INDEX idx_orders_customer ON orders").expect("");
+        exec_sql(&rt0, "CREATE TABLE temp_drop (id INT PRIMARY KEY)").expect("");
+        exec_sql(&rt0, "DROP TABLE temp_drop").expect("");
         for id in 1..=12i64 {
             exec_sql(
                 &rt0,
@@ -1189,7 +1058,7 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
                     id * 100
                 ),
             )
-            .expect("insert order");
+            .expect("");
         }
         let base_ts: i64 = 1_700_000_000_000_000_000;
         for host_idx in 0..3i64 {
@@ -1202,12 +1071,12 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
                         10 + host_idx * 10 + sample
                     ),
                 )
-                .expect("insert sensor metric");
+                .expect("");
             }
         }
     })
     .await
-    .expect("join ddl + inserts");
+    .expect("");
     let ddl_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < ddl_deadline {
         if nodes.iter().all(|n| {
@@ -1222,16 +1091,8 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
     }
     for n in &nodes {
         let ddls = n.coordinator.known_ddl_collections();
-        assert!(
-            ddls.iter().any(|c| c == "orders") && ddls.iter().any(|c| c == "sensor_metrics"),
-            "{} must persist orders & sensor_metrics DDLs, got {ddls:?}",
-            n.node_id
-        );
-        assert!(
-            !ddls.iter().any(|c| c == "temp_drop"),
-            "{} must drop temp_drop via DropDdl, got {ddls:?}",
-            n.node_id
-        );
+        assert!(ddls.iter().any(|c| c == "orders") && ddls.iter().any(|c| c == "sensor_metrics"));
+        assert!(!ddls.iter().any(|c| c == "temp_drop"));
     }
     let saved_nodes: Vec<(String, u16, PathBuf)> = nodes
         .iter()
@@ -1240,10 +1101,9 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
     let leader_idx = nodes
         .iter()
         .position(|n| n.supervisor.is_control_leader())
-        .expect("active control leader");
+        .expect("");
     let killed_leader = nodes.remove(leader_idx);
     killed_leader.kill_and_release().await;
-
     let failover_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < failover_deadline {
         if nodes
@@ -1254,16 +1114,12 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(
-        nodes
-            .iter()
-            .any(|n| n.supervisor.is_control_leader() && n.supervisor.has_valid_cluster_lease()),
-        "surviving follower must take leadership after leader kill"
-    );
+    assert!(nodes
+        .iter()
+        .any(|n| n.supervisor.is_control_leader() && n.supervisor.has_valid_cluster_lease()));
     for survivor in nodes {
         survivor.kill_and_release().await;
     }
-
     let mut restarted = Vec::with_capacity(saved_nodes.len());
     for (node_id, grpc_port, db_path) in saved_nodes {
         let listener = bind_tcp_with_retry(grpc_port).await;
@@ -1289,28 +1145,19 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
     wait_for_cluster_ready(&restarted, 2).await;
     for n in &restarted {
         let ddls = n.coordinator.known_ddl_collections();
-        assert!(
-            ddls.iter().any(|c| c == "orders") && ddls.iter().any(|c| c == "sensor_metrics"),
-            "restarted {} must recover orders & sensor_metrics DDLs from FileControlPlaneLog, got {ddls:?}",
-            n.node_id
-        );
-        assert!(
-            !ddls.iter().any(|c| c == "temp_drop"),
-            "restarted {} must not resurrect dropped temp_drop, got {ddls:?}",
-            n.node_id
-        );
+        assert!(ddls.iter().any(|c| c == "orders") && ddls.iter().any(|c| c == "sensor_metrics"));
+        assert!(!ddls.iter().any(|c| c == "temp_drop"));
     }
     let (listener4, port4) = bind_free_tcp();
     let grpc4_addr = format!("http://127.0.0.1:{port4}");
-    let node4_fd = FailureDomainMap::parse_member_spec("region=us-east-1,zone=z3,host=h4,disk=d4")
-        .expect("node-4 fd");
+    let node4_fd =
+        FailureDomainMap::parse_member_spec("region=us-east-1,zone=z3,host=h4,disk=d4").expect("");
     let peer4 = ClusterPeerInfo::data("node-4", grpc4_addr, "", "")
         .with_failure_domains(node4_fd.as_map().clone());
     let mut all_four_peers = peers.clone();
     all_four_peers.push(peer4.clone());
     let mut all_four_domains = domains.clone();
     all_four_domains.insert("node-4".to_owned(), node4_fd);
-
     let node4 = boot_single_node(NodeBootParams {
         cluster_id: "step2-ddl-cluster".to_owned(),
         node_id: "node-4".to_owned(),
@@ -1328,19 +1175,18 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         lease_safety_margin_ms: 2_200,
     })
     .await;
-
     let active_leader = restarted
         .iter()
         .find(|n| n.supervisor.is_control_leader())
-        .expect("restarted cluster leader");
+        .expect("");
     let join_topo = active_leader
         .coordinator
         .join_member(peer4)
         .await
-        .expect("join blank-disk node-4");
+        .expect("");
     assert_eq!(join_topo.peers.len(), 4);
-    let orders_coll = CollectionId::new("orders").expect("orders coll");
-    let metrics_coll = CollectionId::new("sensor_metrics").expect("metrics coll");
+    let orders_coll = CollectionId::new("orders").expect("");
+    let metrics_coll = CollectionId::new("sensor_metrics").expect("");
     let join_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < join_deadline {
         node4.coordinator.sync_from_supervisor_log();
@@ -1368,30 +1214,22 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-
-    assert!(
-        node4
-            .runtime
-            .db()
-            .store()
-            .get_collection("orders")
-            .is_some(),
-        "blank-disk node-4 must automatically receive orders table DDL"
-    );
-    assert!(
-        node4
-            .runtime
-            .db()
-            .hypertables()
-            .get("sensor_metrics")
-            .is_some(),
-        "blank-disk node-4 must automatically receive sensor_metrics hypertable DDL"
-    );
+    assert!(node4
+        .runtime
+        .db()
+        .store()
+        .get_collection("orders")
+        .is_some());
+    assert!(node4
+        .runtime
+        .db()
+        .hypertables()
+        .get("sensor_metrics")
+        .is_some());
     let node4_ddls = node4.coordinator.known_ddl_collections();
     assert!(
         node4_ddls.iter().any(|c| c == "orders")
-            && node4_ddls.iter().any(|c| c == "sensor_metrics"),
-        "node-4 must persist replicated DDL catalog, got {node4_ddls:?}"
+            && node4_ddls.iter().any(|c| c == "sensor_metrics")
     );
     let rt4 = node4.runtime.clone();
     let (orders_count, metrics_count) = tokio::task::spawn_blocking(move || {
@@ -1401,13 +1239,9 @@ async fn step2_ddl_catalog_survives_leader_kill_full_restart_and_blank_join() {
         )
     })
     .await
-    .expect("join node-4 queries");
-    assert_eq!(orders_count, 12, "node-4 must serve all 12 orders rows");
-    assert_eq!(
-        metrics_count, 9,
-        "node-4 must serve all 9 sensor_metrics rows"
-    );
-
+    .expect("");
+    assert_eq!(orders_count, 12);
+    assert_eq!(metrics_count, 9);
     node4.kill_and_release().await;
     for node in restarted {
         node.kill_and_release().await;

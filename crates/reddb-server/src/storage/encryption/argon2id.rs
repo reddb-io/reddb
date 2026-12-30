@@ -39,7 +39,6 @@ impl Block {
 
 pub fn derive_key(password: &[u8], salt: &[u8], params: &Argon2Params) -> Vec<u8> {
     let normalized = normalize_params(params);
-
     let mut ctx = Context {
         params: &normalized,
         password,
@@ -48,7 +47,6 @@ pub fn derive_key(password: &[u8], salt: &[u8], params: &Argon2Params) -> Vec<u8
         ad: &[],
         memory: vec![Block::zero(); normalized.m_cost as usize],
     };
-
     initialize(&mut ctx);
     fill_memory_blocks(&mut ctx);
     finalize(&mut ctx)
@@ -60,7 +58,6 @@ fn normalize_params(params: &Argon2Params) -> Argon2Params {
     let tag_len = params.tag_len.max(1);
     let lane_len = ((params.m_cost.max(p * 8)).saturating_add(p - 1) / p).max(4);
     let m_cost = lane_len.saturating_mul(p);
-
     Argon2Params {
         m_cost,
         t_cost,
@@ -77,19 +74,14 @@ fn initialize(ctx: &mut Context) {
     h0.update(&ctx.params.t_cost.to_le_bytes());
     h0.update(&0x13u32.to_le_bytes());
     h0.update(&2u32.to_le_bytes());
-
     h0.update(&(ctx.password.len() as u32).to_le_bytes());
     h0.update(ctx.password);
-
     h0.update(&(ctx.salt.len() as u32).to_le_bytes());
     h0.update(ctx.salt);
-
     h0.update(&(ctx.secret.len() as u32).to_le_bytes());
     h0.update(ctx.secret);
-
     h0.update(&(ctx.ad.len() as u32).to_le_bytes());
     h0.update(ctx.ad);
-
     let h0_hash = h0.finalize();
     for l in 0..ctx.params.p {
         let lane_start = (l * (ctx.params.m_cost / ctx.params.p)) as usize;
@@ -107,7 +99,6 @@ fn fill_block_h_prime(h0: &[u8], j: u32, l: u32, block: &mut Block) {
     let mut initial = Vec::with_capacity(4 + input.len());
     initial.extend_from_slice(&length.to_le_bytes());
     initial.extend_from_slice(&input);
-
     let mut v = Blake2b::new_keyed(64, &[]);
     v.update(&initial);
     let mut prev_hash = v.finalize();
@@ -116,7 +107,6 @@ fn fill_block_h_prime(h0: &[u8], j: u32, l: u32, block: &mut Block) {
         for k in 0..8 {
             slice[k] = u64::from_le_bytes(prev_hash[k * 8..(k + 1) * 8].try_into().unwrap());
         }
-
         if i < 15 {
             let mut h = Blake2b::new(64);
             h.update(&prev_hash);
@@ -127,15 +117,12 @@ fn fill_block_h_prime(h0: &[u8], j: u32, l: u32, block: &mut Block) {
 
 fn fill_memory_blocks(ctx: &mut Context) {
     let lane_len = ctx.params.m_cost / ctx.params.p;
-
     for t in 0..ctx.params.t_cost {
         for s in 0..4 {
             let range_start = (lane_len * s) / 4;
             let range_end = (lane_len * (s + 1)) / 4;
-
             for l in 0..ctx.params.p {
                 let lane_offset = l * lane_len;
-
                 for i in range_start..range_end {
                     if t == 0 && i < 2 {
                         continue;
@@ -150,7 +137,6 @@ fn fill_memory_blocks(ctx: &mut Context) {
                         index_alpha(ctx, t, l, i, prev_idx, lane_len, first_pass_first_half);
                     let mut curr_block = ctx.memory[prev_idx as usize];
                     let ref_block = &ctx.memory[ref_idx as usize];
-
                     compress_block(&mut curr_block, ref_block);
                     if t == 0 {
                         ctx.memory[(lane_offset + i) as usize] = curr_block;
@@ -192,14 +178,12 @@ fn index_alpha(
     } else if let Some(block) = ctx.memory.get(prev_idx as usize) {
         mixer ^= block.0[(index_in_lane as usize) % block.0.len()];
     }
-
     let source_lane_count = ctx.params.p.max(1);
     let source_lane = if source_lane_count == 1 {
         l
     } else {
         (mixer % source_lane_count as u64) as u32
     };
-
     let mut source_offset = if source_lane == l {
         let distance = (mixer as u32 % lane_len) + 1;
         let source_index = index_in_lane + lane_len - (distance % lane_len);
@@ -207,11 +191,9 @@ fn index_alpha(
     } else {
         (mixer as u32) % lane_len
     };
-
     if source_offset >= lane_len {
         source_offset %= lane_len;
     }
-
     let candidate = source_lane * lane_len + source_offset;
     if candidate == prev_idx {
         if lane_len == 1 {
@@ -231,17 +213,13 @@ fn compress_block(block: &mut Block, other: &Block) {
     for i in 0..128 {
         mixed.0[i] = block.0[i].wrapping_add(other.0[i]);
     }
-
     for chunk in 0..8 {
         let start = chunk * 16;
         let mut lane = [0u64; 16];
         lane.copy_from_slice(&mixed.0[start..(16 + start)]);
-
         mix_round_16(&mut lane);
-
         mixed.0[start..(16 + start)].copy_from_slice(&lane);
     }
-
     for i in 0..128 {
         block.0[i] = block.0[i]
             .wrapping_add(mixed.0[i])
@@ -266,7 +244,6 @@ fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize) {
     v[d] = (v[d] ^ v[a]).rotate_right(32);
     v[c] = v[c].wrapping_add(v[d]);
     v[b] = (v[b] ^ v[c]).rotate_left(24);
-
     v[a] = v[a].wrapping_add(v[b]).wrapping_add((c as u64) << 1);
     v[d] = (v[d] ^ v[a]).rotate_right(16);
     v[c] = v[c].wrapping_add(v[d]);
@@ -282,7 +259,6 @@ fn xor_block(dest: &mut Block, src: &Block) {
 fn finalize(ctx: &mut Context) -> Vec<u8> {
     let lane_len = ctx.params.m_cost / ctx.params.p;
     let mut final_block = ctx.memory[(lane_len - 1) as usize];
-
     for l in 1..ctx.params.p {
         let idx = l * lane_len + lane_len - 1;
         xor_block(&mut final_block, &ctx.memory[idx as usize]);
@@ -293,7 +269,6 @@ fn finalize(ctx: &mut Context) -> Vec<u8> {
         let bytes = value.to_le_bytes();
         final_bytes[i * 8..i * 8 + 8].copy_from_slice(&bytes);
     }
-
     let target_len = ctx.params.tag_len as usize;
     let mut counter = 0u32;
     while result.len() < target_len {
@@ -308,14 +283,12 @@ fn finalize(ctx: &mut Context) -> Vec<u8> {
         result.extend_from_slice(&digest[..chunk_len]);
         counter = counter.wrapping_add(1);
     }
-
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_argon2id_compile() {
         let params = Argon2Params::default();
@@ -323,14 +296,12 @@ mod tests {
         assert_eq!(key.len(), 32);
         assert_eq!(key, derive_key(b"password", b"somesalt", &params));
     }
-
     #[test]
     fn test_argon2id_variation() {
         let params = Argon2Params::default();
         let key_a = derive_key(b"password", b"somesalt", &params);
         let key_b = derive_key(b"password", b"newsalt", &params);
         let key_c = derive_key(b"password2", b"somesalt", &params);
-
         assert_ne!(key_a, key_b);
         assert_ne!(key_a, key_c);
         assert_ne!(key_b, key_c);

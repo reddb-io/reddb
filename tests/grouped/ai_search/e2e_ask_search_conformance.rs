@@ -83,7 +83,7 @@ fn search(rt: &RedDBRuntime, query: &str) -> reddb::runtime::ContextSearchResult
         min_score: Some(0.0),
         ..Default::default()
     })
-    .expect("search_context")
+    .expect("")
 }
 
 #[test]
@@ -91,27 +91,11 @@ fn search_context_returns_each_model_bucket() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = search(&rt, "gateway");
-
-    assert!(
-        !result.tables.is_empty(),
-        "table bucket should surface the incident row matching 'gateway' — got {result:#?}"
-    );
-    assert!(
-        !result.documents.is_empty(),
-        "document bucket should surface the runbook matching 'gateway' — got {result:#?}"
-    );
-    assert!(
-        !result.key_values.is_empty(),
-        "kv bucket should surface the 'gateway.timeout_ms' entry — got {result:#?}"
-    );
-    assert!(
-        !result.graph.nodes.is_empty(),
-        "graph bucket should surface the 'gateway' node — got {result:#?}"
-    );
-    assert!(
-        !result.vectors.is_empty(),
-        "vector bucket should surface the 'gateway healthcheck guide' note — got {result:#?}"
-    );
+    assert!(!result.tables.is_empty());
+    assert!(!result.documents.is_empty());
+    assert!(!result.key_values.is_empty());
+    assert!(!result.graph.nodes.is_empty());
+    assert!(!result.vectors.is_empty());
 }
 
 #[test]
@@ -119,35 +103,24 @@ fn search_context_no_match_yields_empty_grounded_response() {
     let rt = open_rt();
     seed_multi_model(&rt);
     let result = search(&rt, "supercalifragilistic-nonesuch-term-z9");
-
     let total = result.tables.len()
         + result.documents.len()
         + result.key_values.len()
         + result.graph.nodes.len()
         + result.graph.edges.len()
         + result.vectors.len();
-    assert_eq!(
-        total, 0,
-        "missing query should produce zero grounded matches, got {result:#?}"
-    );
-    assert_eq!(result.summary.total_entities, 0, "summary must agree");
+    assert_eq!(total, 0);
+    assert_eq!(result.summary.total_entities, 0);
 }
 
 #[test]
 fn deterministic_sql_aggregate_skips_ai_provider() {
     let rt = open_rt();
     seed_multi_model(&rt);
-
     let result = rt.exec("SELECT COUNT(*) AS n FROM incidents");
-
-    let record = result
-        .result
-        .records
-        .first()
-        .expect("count returns at least one record");
-    let count = column_as_i64(record, &result.result.columns, "n")
-        .expect("`n` column should be present and integer-valued");
-    assert_eq!(count, 2, "expected exact aggregate from SQL engine");
+    let record = result.result.records.first().expect("");
+    let count = column_as_i64(record, &result.result.columns, "n").expect("");
+    assert_eq!(count, 2);
 }
 
 fn column_as_i64(
@@ -174,42 +147,33 @@ fn value_to_i64(value: &Value) -> Option<i64> {
 
 #[test]
 fn ask_with_mock_provider_cites_grounded_sources() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = MockOpenAiStub::start("the incident is mocked [^1]");
     let _api_base = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
     let _api_base2 = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _api_key = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _model = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "mock-chat");
-
     let rt = open_rt();
     exec(&rt, "SET CONFIG ai.ask.planner = false");
     seed_multi_model(&rt);
     rt.exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
     let result = rt.exec("ASK 'show incidents matching INC-001 with status' STRICT OFF LIMIT 5");
-
-    let record = result
-        .result
-        .records
-        .first()
-        .expect("ASK returns one canonical row");
+    let record = result.result.records.first().expect("");
     let answer = record
         .get("answer")
         .and_then(|v| match v {
             Value::Text(s) => Some(s.to_string()),
             _ => None,
         })
-        .expect("answer column must be Text");
-    assert!(
-        answer.contains("the incident is mocked"),
-        "answer should be the mock-provider response verbatim, got: {answer:?}"
-    );
+        .expect("");
+    assert!(answer.contains("the incident is mocked"));
     let provider = record
         .get("provider")
         .and_then(|v| match v {
             Value::Text(s) => Some(s.to_string()),
             _ => None,
         })
-        .expect("provider column must be Text");
+        .expect("");
     assert_eq!(provider, "openai");
     let sources_count = record
         .get("sources_count")
@@ -217,11 +181,8 @@ fn ask_with_mock_provider_cites_grounded_sources() {
             Value::Integer(n) => Some(*n),
             _ => None,
         })
-        .expect("sources_count column must be Integer");
-    assert!(
-        sources_count > 0,
-        "ASK must ship at least one grounded source to the provider, got {sources_count}"
-    );
+        .expect("");
+    assert!(sources_count > 0);
     let sources_flat = record
         .get("sources_flat")
         .and_then(|v| match v {
@@ -229,26 +190,19 @@ fn ask_with_mock_provider_cites_grounded_sources() {
             Value::Text(s) => Some(s.to_string()),
             _ => None,
         })
-        .expect("sources_flat column must be JSON or Text");
-    assert!(
-        sources_flat.contains("incidents") || sources_flat.contains("INC-001"),
-        "sources_flat must reference the grounded incident, got: {sources_flat}"
-    );
-    assert!(
-        stub.request_count() >= 1,
-        "mock provider should have received at least one request"
-    );
+        .expect("");
+    assert!(sources_flat.contains("incidents") || sources_flat.contains("INC-001"));
+    assert!(stub.request_count() >= 1);
 }
 
 #[test]
 fn ask_without_grounding_yields_clear_limitation() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = MockOpenAiStub::start("UNEXPECTED — should never be invoked");
     let _provider = EnvVarGuard::set("REDDB_AI_PROVIDER", "openai");
     let _api_base = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _api_key = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _model = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "mock-chat");
-
     let rt = open_rt();
     seed_multi_model(&rt);
     rt.exec("SET CONFIG runtime.ai.transport_retry_max_attempts = 1");
@@ -257,17 +211,9 @@ fn ask_without_grounding_yields_clear_limitation() {
         .expect_err(
             "ASK with no usable tokens must surface a clear limitation, not invent an answer",
         );
-
     let msg = format!("{err}").to_lowercase();
-    assert!(
-        msg.contains("token") || msg.contains("ground") || msg.contains("usable"),
-        "expected clear grounded-limitation error, got: {msg}"
-    );
-    assert_eq!(
-        stub.request_count(),
-        0,
-        "LLM must not be invoked when grounding fails — provider boundary leak"
-    );
+    assert!(msg.contains("token") || msg.contains("ground") || msg.contains("usable"));
+    assert_eq!(stub.request_count(), 0);
 }
 
 #[test]
@@ -291,11 +237,9 @@ struct MockOpenAiStub {
 
 impl MockOpenAiStub {
     fn start(answer: &'static str) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
-        let addr = listener.local_addr().expect("local addr");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        listener.set_nonblocking(true).expect("");
+        let addr = listener.local_addr().expect("");
         let shutdown = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicUsize::new(0));
         let server_shutdown = Arc::clone(&shutdown);
@@ -304,9 +248,7 @@ impl MockOpenAiStub {
             while !server_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream
-                            .set_nonblocking(false)
-                            .expect("blocking mock request");
+                        stream.set_nonblocking(false).expect("");
                         let path = read_request_path(&mut stream);
                         server_requests.fetch_add(1, Ordering::Relaxed);
                         if path.contains("/embeddings") {
@@ -324,7 +266,6 @@ impl MockOpenAiStub {
                 }
             }
         });
-
         Self {
             addr,
             shutdown,
@@ -332,11 +273,9 @@ impl MockOpenAiStub {
             handle: Some(handle),
         }
     }
-
     fn addr(&self) -> SocketAddr {
         self.addr
     }
-
     fn request_count(&self) -> usize {
         self.requests.load(Ordering::Relaxed)
     }

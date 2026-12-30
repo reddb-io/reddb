@@ -107,11 +107,9 @@ impl RegionCapacityView {
             is_draining: member.is_draining,
         })
     }
-
     pub fn is_eligible_target(&self) -> bool {
         self.is_active_data && !self.is_draining && self.capacity_bytes > 0
     }
-
     pub fn projected_utilization_permille(&self, additional_bytes: u64) -> Option<u16> {
         if self.capacity_bytes == 0 {
             return None;
@@ -123,7 +121,6 @@ impl RegionCapacityView {
             .div_ceil(capacity);
         Some(u16::try_from(permille).unwrap_or(u16::MAX))
     }
-
     pub fn projected_free_bytes(&self, additional_bytes: u64) -> u64 {
         let projected_used = self.used_bytes.saturating_add(additional_bytes);
         self.capacity_bytes.saturating_sub(projected_used)
@@ -150,7 +147,6 @@ impl HardPlacementConstraints {
             allowed_regions,
         }
     }
-
     pub fn allowed(allowed_regions: BTreeSet<String>) -> Self {
         Self {
             pinned_region: None,
@@ -158,7 +154,6 @@ impl HardPlacementConstraints {
             allowed_regions,
         }
     }
-
     pub fn from_range_policy(policy: &RangePolicyConstraint) -> Self {
         Self {
             pinned_region: policy.fixed_home.clone(),
@@ -166,7 +161,6 @@ impl HardPlacementConstraints {
             allowed_regions: policy.permitted_owner_regions.clone(),
         }
     }
-
     pub fn intersect_with_policy(&self, policy: &RangePolicyConstraint) -> Self {
         let pinned_region = self
             .pinned_region
@@ -183,11 +177,9 @@ impl HardPlacementConstraints {
             allowed_regions,
         }
     }
-
     pub fn is_pinned(&self) -> bool {
         self.pinned_region.is_some()
     }
-
     pub fn is_target_region_allowed(&self, region: &str) -> bool {
         if self.pinned_region.is_some() {
             return false;
@@ -197,7 +189,6 @@ impl HardPlacementConstraints {
         }
         self.required_regions.is_empty() || self.required_regions.contains(region)
     }
-
     pub fn to_range_policy(&self, splittable: bool) -> RangePolicyConstraint {
         let permitted_owner_regions = if self.required_regions.is_empty() {
             self.allowed_regions.clone()
@@ -226,7 +217,6 @@ impl RangePolicyConstraint {
     pub fn from_hard_constraints(constraints: &HardPlacementConstraints, splittable: bool) -> Self {
         constraints.to_range_policy(splittable)
     }
-
     pub fn is_owner_region_permitted(&self, region: &str) -> bool {
         self.fixed_home.is_none() && self.permitted_owner_regions.contains(region)
     }
@@ -428,15 +418,12 @@ impl PlacementAdvisor {
         );
         Self { config }
     }
-
     pub fn config(&self) -> &AdvisorConfig {
         &self.config
     }
-
     pub fn is_dry_run_only(&self) -> bool {
         !self.config.auto_apply
     }
-
     pub fn effective_cooldown_ms(&self, recent_abort_count: u32) -> u64 {
         if self.config.cooldown_ms_min == 0 {
             return 0;
@@ -452,7 +439,6 @@ impl PlacementAdvisor {
         }
         cooldown_ms
     }
-
     pub fn simulate(
         &self,
         now_ms: u64,
@@ -464,7 +450,6 @@ impl PlacementAdvisor {
         let mut recommendations = Vec::new();
         let mut rejected = Vec::new();
         let mut simulated_added_bytes: BTreeMap<String, u64> = BTreeMap::new();
-
         for range in ranges {
             let ctx = SimulationInputs {
                 now_ms,
@@ -494,13 +479,11 @@ impl PlacementAdvisor {
                 }
             }
         }
-
         assert_eq!(
             recommendations.len() + rejected.len(),
             ranges.len(),
             "invariant: every evaluated range must be either recommended or explicitly rejected"
         );
-
         AdvisorSimulationReport {
             simulated_at_ms: now_ms,
             auto_apply_enabled: self.config.auto_apply,
@@ -508,7 +491,6 @@ impl PlacementAdvisor {
             rejected,
         }
     }
-
     pub fn advise(
         &self,
         now_ms: u64,
@@ -520,7 +502,6 @@ impl PlacementAdvisor {
         let empty_constraints = BTreeMap::new();
         self.advise_with_constraints(now_ms, ranges, &empty_constraints, members, telemetry, rtt)
     }
-
     pub fn advise_with_constraints(
         &self,
         now_ms: u64,
@@ -535,7 +516,6 @@ impl PlacementAdvisor {
         let mut suppressed_by_hysteresis_count: usize = 0;
         let mut suppressed_by_cooldown_count: usize = 0;
         let mut suppressed_by_constraint_count: usize = 0;
-
         for range in ranges {
             let effective_constraints = hard_constraints
                 .get(&(range.collection.clone(), range.range_id.clone()))
@@ -595,13 +575,11 @@ impl PlacementAdvisor {
                 },
             }
         }
-
         recommendations.sort_by(|left, right| {
             left.collection
                 .cmp(&right.collection)
                 .then_with(|| left.range_id.cmp(&right.range_id))
         });
-
         let report = PlacementAdviceReport {
             mode: ADVICE_MODE_DRY_RUN.to_owned(),
             auto_apply: false,
@@ -627,7 +605,6 @@ impl PlacementAdvisor {
         );
         report
     }
-
     pub fn placement_advice_json(
         &self,
         now_ms: u64,
@@ -639,7 +616,6 @@ impl PlacementAdvisor {
         self.advise(now_ms, ranges, members, telemetry, rtt)
             .to_json()
     }
-
     pub fn placement_advice_json_with_constraints(
         &self,
         now_ms: u64,
@@ -652,7 +628,6 @@ impl PlacementAdvisor {
         self.advise_with_constraints(now_ms, ranges, hard_constraints, members, telemetry, rtt)
             .to_json()
     }
-
     fn evaluate_range(
         &self,
         range: &RangePlacementState,
@@ -661,20 +636,17 @@ impl PlacementAdvisor {
         let constraints = HardPlacementConstraints::from_range_policy(&range.policy);
         self.evaluate_range_with_constraints(range, &constraints, ctx)
     }
-
     fn evaluate_range_with_constraints(
         &self,
         range: &RangePlacementState,
         constraints: &HardPlacementConstraints,
         ctx: &SimulationInputs<'_>,
     ) -> Result<AdvisorRecommendation, AdvisorSkipReason> {
-        if constraints.is_pinned() {
-            return Err(AdvisorSkipReason::FixedHomeLocked);
-        }
-        if self.is_cooldown_active(range, ctx.now_ms) {
-            return Err(AdvisorSkipReason::CooldownActive);
-        }
-
+        crate::bail_if!(constraints.is_pinned(), AdvisorSkipReason::FixedHomeLocked);
+        crate::bail_if!(
+            self.is_cooldown_active(range, ctx.now_ms),
+            AdvisorSkipReason::CooldownActive
+        );
         let windows = ctx
             .telemetry
             .recent_windows(&range.collection, &range.range_id);
@@ -689,17 +661,13 @@ impl PlacementAdvisor {
             &candidate_regions,
             ctx.rtt,
         );
-        if scored.sustained.is_empty() {
-            return Err(scored.fallback_rejection());
-        }
-
+        crate::bail_if!(scored.sustained.is_empty(), scored.fallback_rejection());
         let stats = summarize_window_tail(range, tail);
         let move_kind = self.classify_range_move_kind(range, &stats);
         let migration_copy_bytes = match move_kind {
             MoveKind::Whole => stats.effective_size_bytes,
             MoveKind::Split => stats.effective_size_bytes.div_ceil(2),
         };
-
         let mut best_rejection: Option<AdvisorSkipReason> = None;
         for candidate in &scored.sustained {
             match self.finalize_candidate(
@@ -722,7 +690,6 @@ impl PlacementAdvisor {
         }
         Err(best_rejection.unwrap_or(AdvisorSkipReason::AlreadyOptimal))
     }
-
     fn is_cooldown_active(&self, range: &RangePlacementState, now_ms: u64) -> bool {
         let Some(last_move_ms) = range.last_move_ms else {
             return false;
@@ -732,7 +699,6 @@ impl PlacementAdvisor {
         }
         (now_ms - last_move_ms) < self.effective_cooldown_ms(range.recent_abort_count)
     }
-
     fn select_sustained_window_tail<'a>(
         &self,
         windows: &'a [RangeDemandSample],
@@ -740,22 +706,22 @@ impl PlacementAdvisor {
         let Some(latest) = windows.last() else {
             return Err(AdvisorSkipReason::SingleOrLowVolumeDemand);
         };
-        if latest.total_ops() < self.config.ops_per_window_min {
-            return Err(AdvisorSkipReason::SingleOrLowVolumeDemand);
-        }
-        if windows.len() < self.config.persistence_windows_min {
-            return Err(AdvisorSkipReason::NotSustainedAcrossWindows);
-        }
+        crate::bail_if!(
+            latest.total_ops() < self.config.ops_per_window_min,
+            AdvisorSkipReason::SingleOrLowVolumeDemand
+        );
+        crate::bail_if!(
+            windows.len() < self.config.persistence_windows_min,
+            AdvisorSkipReason::NotSustainedAcrossWindows
+        );
         let tail = &windows[windows.len() - self.config.persistence_windows_min..];
-        if tail
-            .iter()
-            .any(|sample| sample.total_ops() < self.config.ops_per_window_min)
-        {
-            return Err(AdvisorSkipReason::NotSustainedAcrossWindows);
-        }
+        crate::bail_if!(
+            tail.iter()
+                .any(|sample| sample.total_ops() < self.config.ops_per_window_min),
+            AdvisorSkipReason::NotSustainedAcrossWindows
+        );
         Ok(tail)
     }
-
     fn compute_window_rtts(
         &self,
         tail: &[RangeDemandSample],
@@ -777,7 +743,6 @@ impl PlacementAdvisor {
         }
         Ok(rtts)
     }
-
     fn score_candidate_regions(
         &self,
         tail: &[RangeDemandSample],
@@ -790,7 +755,6 @@ impl PlacementAdvisor {
         let mut had_unsustained = false;
         let mut had_low_margin = false;
         let mut had_missing_rtt = false;
-
         for region in candidate_regions {
             let Ok(cand_rtts) = self.compute_window_rtts(tail, region, rtt) else {
                 had_missing_rtt = true;
@@ -808,7 +772,6 @@ impl PlacementAdvisor {
                 had_unsustained = true;
                 continue;
             }
-
             let margin_windows = cand_rtts
                 .iter()
                 .zip(current_rtts.iter())
@@ -822,7 +785,6 @@ impl PlacementAdvisor {
                 avg_current_rtt_ms - avg_projected_rtt_ms,
                 avg_current_rtt_ms,
             );
-
             if margin_windows == tail.len()
                 && rtt_improvement_permille >= self.config.benefit_margin_permille_min
             {
@@ -839,13 +801,11 @@ impl PlacementAdvisor {
                 had_low_margin = true;
             }
         }
-
         sustained.sort_by(|left, right| {
             left.avg_projected_rtt_ms
                 .total_cmp(&right.avg_projected_rtt_ms)
                 .then_with(|| left.region.cmp(&right.region))
         });
-
         CandidateRegionScores {
             sustained,
             had_unsustained,
@@ -853,7 +813,6 @@ impl PlacementAdvisor {
             had_missing_rtt,
         }
     }
-
     fn classify_range_move_kind(
         &self,
         range: &RangePlacementState,
@@ -883,7 +842,6 @@ impl PlacementAdvisor {
             MoveKind::Whole
         }
     }
-
     fn finalize_candidate(
         &self,
         range: &RangePlacementState,
@@ -895,12 +853,11 @@ impl PlacementAdvisor {
         migration_copy_bytes: u64,
         candidate: &ScoredCandidateRegion,
     ) -> Result<AdvisorRecommendation, AdvisorSkipReason> {
-        if !constraints.is_target_region_allowed(&candidate.region)
-            || !required_regions_covered(&constraints.required_regions, ctx.members)
-        {
-            return Err(AdvisorSkipReason::DisallowedByPolicy);
-        }
-
+        crate::bail_if!(
+            !constraints.is_target_region_allowed(&candidate.region)
+                || !required_regions_covered(&constraints.required_regions, ctx.members),
+            AdvisorSkipReason::DisallowedByPolicy
+        );
         let target = self.select_target_member(
             range,
             &candidate.region,
@@ -908,7 +865,6 @@ impl PlacementAdvisor {
             ctx.simulated_added_bytes,
             migration_copy_bytes,
         )?;
-
         let (projected_wan_bytes, wan_bytes_saved) = project_wan_bytes_for_move(
             tail,
             &candidate.region,
@@ -918,12 +874,11 @@ impl PlacementAdvisor {
         );
         let estimated_payback_windows =
             compute_payback_windows(migration_copy_bytes, wan_bytes_saved);
-        if !estimated_payback_windows.is_finite()
-            || estimated_payback_windows > f64::from(self.config.migration_payback_windows_max)
-        {
-            return Err(AdvisorSkipReason::MigrationCostExceedsBenefit);
-        }
-
+        crate::bail_if!(
+            !estimated_payback_windows.is_finite()
+                || estimated_payback_windows > f64::from(self.config.migration_payback_windows_max),
+            AdvisorSkipReason::MigrationCostExceedsBenefit
+        );
         let action = build_advisor_action(move_kind, range, target, &candidate.region);
         assert!(
             !constraints.is_pinned(),
@@ -941,7 +896,6 @@ impl PlacementAdvisor {
             target.is_eligible_target(),
             "invariant: emitted action target must be an active non-draining data member"
         );
-
         Ok(AdvisorRecommendation {
             action,
             impact: SimulatedMoveImpact {
@@ -957,7 +911,6 @@ impl PlacementAdvisor {
             source_epoch: range.current_epoch,
         })
     }
-
     fn select_target_member<'a>(
         &self,
         range: &RangePlacementState,
@@ -974,10 +927,10 @@ impl PlacementAdvisor {
                     && member.is_eligible_target()
             })
             .collect();
-        if eligible_in_region.is_empty() {
-            return Err(AdvisorSkipReason::NoEligibleTargetInRegion);
-        }
-
+        crate::bail_if!(
+            eligible_in_region.is_empty(),
+            AdvisorSkipReason::NoEligibleTargetInRegion
+        );
         let mut best: Option<(u16, Reverse<u64>, &'a RegionCapacityView)> = None;
         for member in eligible_in_region {
             let prior_added = simulated_added_bytes
@@ -1085,7 +1038,6 @@ fn summarize_window_tail(
     assert!(!tail.is_empty(), "invariant: sustained tail is non-empty");
     let count = u64::try_from(tail.len()).expect("invariant: tail length fits in u64");
     let count_u128 = u128::from(count);
-
     let total_writes: u128 = tail.iter().map(|w| u128::from(w.total_writes())).sum();
     let total_reads: u128 = tail.iter().map(|w| u128::from(w.total_fresh_reads())).sum();
     let total_wan: u128 = tail
@@ -1096,14 +1048,12 @@ fn summarize_window_tail(
         .iter()
         .map(|w| u64::from(w.key_skew_ratio_permille.min(PERMILLE_SCALE)))
         .sum();
-
     let latest_reported_size = tail.last().map_or(0, |w| w.range_size_bytes);
     let effective_size_bytes = if range.size_bytes > 0 {
         range.size_bytes
     } else {
         latest_reported_size
     };
-
     WindowTailSummary {
         effective_size_bytes,
         avg_writes_per_window: u64::try_from(total_writes / count_u128).unwrap_or(u64::MAX),
@@ -1151,7 +1101,6 @@ fn build_advice_item(
                 "split_and_move",
             ),
         };
-
     let estimated_latency_saving_ms = (recommendation.impact.current_weighted_rtt_ms
         - recommendation.impact.projected_weighted_rtt_ms)
         .max(0.0);
@@ -1159,13 +1108,11 @@ fn build_advice_item(
         estimated_latency_saving_ms.is_finite() && estimated_latency_saving_ms > 0.0,
         "invariant: emitted placement recommendation must yield positive finite RTT saving"
     );
-
     let confidence = compute_advice_confidence(&recommendation.impact, from_region, to_region, rtt);
     assert!(
         confidence.is_finite() && (0.0..=1.0).contains(&confidence),
         "invariant: recommendation confidence must be finite and within 0.0..=1.0"
     );
-
     let improvement_whole = recommendation.impact.rtt_improvement_permille / 10;
     let improvement_frac = recommendation.impact.rtt_improvement_permille % 10;
     let reason = format!(
@@ -1175,7 +1122,6 @@ fn build_advice_item(
         recommendation.impact.current_weighted_rtt_ms,
         recommendation.impact.projected_weighted_rtt_ms,
     );
-
     PlacementAdviceItem {
         collection: collection.clone(),
         range_id: range_id.clone(),
@@ -1259,7 +1205,6 @@ fn window_weighted_rtt_ms(
 ) -> Option<f64> {
     let mut total_weight: u64 = 0;
     let mut weighted_rtt_sum: f64 = 0.0;
-
     if write_weight > 0 {
         for (origin, &count) in &sample.writes_by_origin_region {
             if count == 0 {
@@ -1282,7 +1227,6 @@ fn window_weighted_rtt_ms(
             weighted_rtt_sum += u64_to_f64(weight) * hop_rtt_ms;
         }
     }
-
     if total_weight == 0 {
         return None;
     }
@@ -1299,7 +1243,6 @@ fn project_wan_bytes_for_move(
     assert!(!tail.is_empty(), "invariant: sustained tail is non-empty");
     let count = u128::from(u64::try_from(tail.len()).expect("invariant: tail length fits in u64"));
     let mut projected_whole_wan_sum: u128 = 0;
-
     for sample in tail {
         let total_ops = sample.total_ops();
         let total_bytes = sample.total_bytes();
@@ -1312,7 +1255,6 @@ fn project_wan_bytes_for_move(
             (u128::from(total_bytes) * u128::from(remote_ops)).div_ceil(u128::from(total_ops));
         projected_whole_wan_sum = projected_whole_wan_sum.saturating_add(projected_window_wan);
     }
-
     let projected_whole_wan = u64::try_from(projected_whole_wan_sum / count).unwrap_or(u64::MAX);
     let whole_reduction = current_wan_bytes_per_window.saturating_sub(projected_whole_wan);
     let moved_share_permille = match move_kind {
@@ -1377,15 +1319,12 @@ fn ratio_to_permille_u16(numerator: f64, denominator: f64) -> u16 {
 mod tests {
     use super::super::failure_domain::FailureDomainMap;
     use super::*;
-
     const WINDOW_MS: u64 = 60_000;
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-
     fn region_set(regions: &[&str]) -> BTreeSet<String> {
         regions.iter().map(|region| (*region).to_owned()).collect()
     }
-
     fn standard_rtt() -> RttMatrix {
         let mut rtt = RttMatrix::new(500, 1.0);
         assert!(rtt.record_symmetric_sample("us-east", "eu-west", 90.0));
@@ -1393,7 +1332,6 @@ mod tests {
         assert!(rtt.record_symmetric_sample("eu-west", "ap-south", 140.0));
         rtt
     }
-
     fn member_view(region: &str, id: &str, used_gib: u64, cap_gib: u64) -> RegionCapacityView {
         RegionCapacityView {
             region: region.to_owned(),
@@ -1404,7 +1342,6 @@ mod tests {
             is_draining: false,
         }
     }
-
     fn member_layout(
         node_id: &str,
         region: &str,
@@ -1413,8 +1350,7 @@ mod tests {
         is_draining: bool,
     ) -> MemberLayoutView {
         let spec = format!("region={region},zone={region}-a,host={node_id}-host");
-        let failure_domains =
-            FailureDomainMap::parse_member_spec(&spec).expect("invariant: valid test domain spec");
+        let failure_domains = FailureDomainMap::parse_member_spec(&spec).expect("");
         MemberLayoutView {
             node_id: node_id.to_owned(),
             is_witness,
@@ -1425,7 +1361,6 @@ mod tests {
             failure_domains,
         }
     }
-
     fn healthy_two_region_members() -> Vec<RegionCapacityView> {
         vec![
             member_view("us-east", "us-1", 20, 100),
@@ -1433,7 +1368,6 @@ mod tests {
             member_view("eu-west", "eu-2", 15, 100),
         ]
     }
-
     fn base_range(range_id: &str, size_bytes: u64, splittable: bool) -> RangePlacementState {
         RangePlacementState {
             collection: "accounts".to_owned(),
@@ -1451,7 +1385,6 @@ mod tests {
             },
         }
     }
-
     fn feed_eu_windows(
         collector: &mut DemandTelemetryCollector,
         range_id: &str,
@@ -1473,22 +1406,18 @@ mod tests {
         }
         now_ms
     }
-
     #[test]
     fn advisor_defaults_to_simulate_only_and_recommends_move_whole_on_sustained_demand() {
         let advisor = PlacementAdvisor::default();
         assert!(!advisor.config().auto_apply);
-
         let mut collector = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let now_ms = feed_eu_windows(&mut collector, "r-0", 3, 400, 200, 10 * MIB, 50 * MIB, 200);
         let range = base_range("r-0", 50 * MIB, true);
         let members = healthy_two_region_members();
         let report = advisor.simulate(now_ms, &[range], &members, &collector, &standard_rtt());
-
         assert!(!report.auto_apply_enabled);
         assert!(report.rejected.is_empty());
         assert_eq!(report.recommendations.len(), 1);
-
         let rec = &report.recommendations[0];
         assert_eq!(rec.source_epoch, 7);
         assert_eq!(
@@ -1511,7 +1440,6 @@ mod tests {
         assert!((rec.impact.estimated_payback_windows - 5.0).abs() < 1e-6);
         assert_eq!(rec.impact.sustained_windows_verified, 3);
     }
-
     #[test]
     fn negative_control_single_remote_read_or_one_window_spike_never_triggers_move() {
         let advisor = PlacementAdvisor::default();
@@ -1522,7 +1450,6 @@ mod tests {
         assert!(single_read.record_fresh_read("accounts", "r-0", "eu-west", 1));
         assert!(single_read.record_wan_bytes("accounts", "r-0", 0, 4_096));
         assert_eq!(single_read.roll_window(WINDOW_MS), 1);
-
         let report = advisor.simulate(
             WINDOW_MS,
             std::slice::from_ref(&range),
@@ -1544,7 +1471,6 @@ mod tests {
         assert!(spike.record_write("accounts", "r-0", "eu-west", 50_000));
         assert!(spike.record_wan_bytes("accounts", "r-0", 0, 50 * MIB));
         assert_eq!(spike.roll_window(3 * WINDOW_MS), 1);
-
         let spike_report = advisor.simulate(3 * WINDOW_MS, &[range], &members, &spike, &rtt);
         assert!(spike_report.recommendations.is_empty());
         assert_eq!(
@@ -1552,7 +1478,6 @@ mod tests {
             AdvisorSkipReason::NotSustainedAcrossWindows
         );
     }
-
     #[test]
     fn cooldown_and_exponential_abort_backoff_prevent_ping_ponging() {
         let advisor = PlacementAdvisor::new(AdvisorConfig {
@@ -1565,16 +1490,13 @@ mod tests {
         assert_eq!(advisor.effective_cooldown_ms(1), 200_000);
         assert_eq!(advisor.effective_cooldown_ms(2), 400_000);
         assert_eq!(advisor.effective_cooldown_ms(10), 1_000_000);
-
         let mut collector = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let now_ms = feed_eu_windows(&mut collector, "r-0", 3, 500, 300, 10 * MIB, 40 * MIB, 100);
         let members = healthy_two_region_members();
         let rtt = standard_rtt();
-
         let mut range = base_range("r-0", 40 * MIB, true);
         range.last_move_ms = Some(now_ms);
         range.recent_abort_count = 2;
-
         let blocked = advisor.simulate(
             now_ms + 399_999,
             std::slice::from_ref(&range),
@@ -1587,12 +1509,10 @@ mod tests {
             blocked.rejected[0].reason,
             AdvisorSkipReason::CooldownActive
         );
-
         let allowed = advisor.simulate(now_ms + 400_000, &[range], &members, &collector, &rtt);
         assert_eq!(allowed.recommendations.len(), 1);
         assert!(allowed.rejected.is_empty());
     }
-
     #[test]
     fn fixed_home_and_permitted_owner_regions_are_never_violated() {
         let advisor = PlacementAdvisor::default();
@@ -1618,10 +1538,8 @@ mod tests {
             20 * MIB,
             100,
         );
-
         let members = healthy_two_region_members();
         let rtt = standard_rtt();
-
         let mut fixed_range = base_range("fixed", 20 * MIB, true);
         fixed_range.policy.fixed_home = Some("us-east".to_owned());
         let fixed_report = advisor.simulate(now_ms, &[fixed_range], &members, &collector, &rtt);
@@ -1639,13 +1557,11 @@ mod tests {
             AdvisorSkipReason::DisallowedByPolicy
         );
     }
-
     #[test]
     fn hot_large_splittable_range_prefers_split_and_move_over_move_whole() {
         let advisor = PlacementAdvisor::default();
         let members = healthy_two_region_members();
         let rtt = standard_rtt();
-
         let mut collector = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let now_ms = feed_eu_windows(
             &mut collector,
@@ -1658,7 +1574,6 @@ mod tests {
             600,
         );
         let splittable = base_range("hot", 512 * MIB, true);
-
         let split_report = advisor.simulate(
             now_ms,
             std::slice::from_ref(&splittable),
@@ -1700,14 +1615,12 @@ mod tests {
             AdvisorAction::MoveWhole { .. }
         ));
     }
-
     #[test]
     fn migration_copy_cost_exceeding_payback_budget_is_rejected() {
         let advisor = PlacementAdvisor::default();
         let mut collector = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let now_ms = feed_eu_windows(&mut collector, "heavy", 3, 300, 200, MIB, 2 * GIB, 200);
         let heavy = base_range("heavy", 2 * GIB, false);
-
         let report = advisor.simulate(
             now_ms,
             &[heavy],
@@ -1721,7 +1634,6 @@ mod tests {
             AdvisorSkipReason::MigrationCostExceedsBenefit
         );
     }
-
     #[test]
     fn placement_advisor_skips_killed_or_overloaded_region_targets() {
         let advisor = PlacementAdvisor::default();
@@ -1733,16 +1645,11 @@ mod tests {
         let eu_killed = member_layout("eu-1", "eu-west", false, false, false);
         let eu_draining = member_layout("eu-2", "eu-west", true, false, true);
         let eu_witness = member_layout("eu-w1", "eu-west", true, true, false);
-
         let killed_members = vec![
-            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB)
-                .expect("invariant: us-1 has region"),
-            RegionCapacityView::from_member_layout(&eu_killed, 10 * GIB, 100 * GIB)
-                .expect("invariant: eu-1 has region"),
-            RegionCapacityView::from_member_layout(&eu_draining, 10 * GIB, 100 * GIB)
-                .expect("invariant: eu-2 has region"),
-            RegionCapacityView::from_member_layout(&eu_witness, 0, 100 * GIB)
-                .expect("invariant: eu-w1 has region"),
+            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_killed, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_draining, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_witness, 0, 100 * GIB).expect(""),
         ];
         let killed_report = advisor.simulate(
             now_ms,
@@ -1758,10 +1665,8 @@ mod tests {
         );
         let eu_active = member_layout("eu-1", "eu-west", true, false, false);
         let overloaded = vec![
-            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB)
-                .expect("invariant: us-1 has region"),
-            RegionCapacityView::from_member_layout(&eu_active, 86 * GIB, 100 * GIB)
-                .expect("invariant: eu-1 has region"),
+            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_active, 86 * GIB, 100 * GIB).expect(""),
         ];
         let overloaded_report = advisor.simulate(
             now_ms,
@@ -1776,16 +1681,13 @@ mod tests {
             AdvisorSkipReason::TargetCapacityExceeded
         );
         let healthy = vec![
-            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB)
-                .expect("invariant: us-1 has region"),
-            RegionCapacityView::from_member_layout(&eu_active, 20 * GIB, 100 * GIB)
-                .expect("invariant: eu-1 has region"),
+            RegionCapacityView::from_member_layout(&us_owner, 10 * GIB, 100 * GIB).expect(""),
+            RegionCapacityView::from_member_layout(&eu_active, 20 * GIB, 100 * GIB).expect(""),
         ];
         let recovered = advisor.simulate(now_ms, &[range], &healthy, &collector, &rtt);
         assert_eq!(recovered.recommendations.len(), 1);
         assert!(recovered.rejected.is_empty());
     }
-
     #[test]
     fn simulation_tracks_cumulative_target_capacity_across_ranges() {
         let advisor = PlacementAdvisor::default();
@@ -1818,30 +1720,23 @@ mod tests {
             AdvisorSkipReason::TargetCapacityExceeded
         );
     }
-
     #[test]
     fn stale_passive_rtt_expires_cleanly_and_blocks_recommendations_fail_closed() {
         use super::super::demand_telemetry::MAX_RTT_SAMPLES_PER_PAIR;
-
         let advisor = PlacementAdvisor::default();
         assert!(advisor.is_dry_run_only());
-
         let mut rtt = RttMatrix::new(500, 1.0);
         for step in 1_u64..=96 {
             let observed_at_ms = step * 1_000;
             assert!(rtt.observe_passive_rtt_symmetric("us-east", "eu-west", 90.0, observed_at_ms));
         }
-        let stats = rtt
-            .region_pair_stats("us-east", "eu-west")
-            .expect("invariant: passive RTT stats populated");
+        let stats = rtt.region_pair_stats("us-east", "eu-west").expect("");
         assert_eq!(stats.sample_count, MAX_RTT_SAMPLES_PER_PAIR);
         assert_eq!(stats.last_observed_ms, 96_000);
-
         let mut collector = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let now_ms = feed_eu_windows(&mut collector, "r-0", 3, 540, 360, 9 * MIB, 50 * MIB, 200);
         let range = base_range("r-0", 50 * MIB, true);
         let members = healthy_two_region_members();
-
         let fresh_report = advisor.advise(
             now_ms,
             std::slice::from_ref(&range),
@@ -1851,24 +1746,20 @@ mod tests {
         );
         assert_eq!(fresh_report.recommendations.len(), 1);
         assert_eq!(fresh_report.rtt_matrix_summary.tracked_pair_count, 2);
-
         let evicted = rtt.evict_stale(now_ms, 30_000);
         assert_eq!(evicted, MAX_RTT_SAMPLES_PER_PAIR * 2);
         assert_eq!(rtt.tracked_pair_count(), 0);
         assert!(rtt.region_pair_stats("us-east", "eu-west").is_none());
-
         let stale_report = advisor.advise(now_ms, &[range], &members, &collector, &rtt);
         assert!(stale_report.recommendations.is_empty());
         assert_eq!(stale_report.rtt_matrix_summary.tracked_pair_count, 0);
         assert!(stale_report.constraints_honored);
     }
-
     #[test]
     fn ninety_percent_traffic_shift_emits_single_dry_run_recommendation_with_accurate_savings() {
         let advisor = PlacementAdvisor::default();
         assert!(!advisor.config().auto_apply);
         assert!(advisor.is_dry_run_only());
-
         let mut rtt = RttMatrix::new(500, 1.0);
         for step in 1_u64..=10 {
             let ts = step * 10_000;
@@ -1876,12 +1767,10 @@ mod tests {
             assert!(rtt.observe_passive_rtt("us-east", "us-east", 1.0, ts));
             assert!(rtt.observe_passive_rtt("eu-west", "eu-west", 1.0, ts));
         }
-
         let mut collector = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let range = base_range("r-shift", 50 * MIB, false);
         let members = healthy_two_region_members();
         let mut now_ms: u64 = 0;
-
         for _ in 0..2 {
             assert!(collector.record_write("accounts", "r-shift", "us-east", 540));
             assert!(collector.record_fresh_read("accounts", "r-shift", "us-east", 360));
@@ -1900,7 +1789,6 @@ mod tests {
             &rtt,
         );
         assert!(phase1.recommendations.is_empty());
-
         for _ in 0..3 {
             assert!(collector.record_write("accounts", "r-shift", "eu-west", 540));
             assert!(collector.record_fresh_read("accounts", "r-shift", "eu-west", 360));
@@ -1911,7 +1799,6 @@ mod tests {
             now_ms += WINDOW_MS;
             assert_eq!(collector.roll_window(now_ms), 1);
         }
-
         let range_before = range.clone();
         let report = advisor.advise(
             now_ms,
@@ -1927,7 +1814,6 @@ mod tests {
         assert_eq!(report.suppressed_by_hysteresis_count, 0);
         assert_eq!(report.suppressed_by_cooldown_count, 0);
         assert_eq!(report.recommendations.len(), 1);
-
         let rec = &report.recommendations[0];
         assert_eq!(rec.collection, "accounts");
         assert_eq!(rec.range_id, "r-shift");
@@ -1940,7 +1826,6 @@ mod tests {
         assert!(rec.reason.contains("81.10ms"));
         assert!(rec.reason.contains("9.90ms"));
     }
-
     #[test]
     fn oscillating_52_48_traffic_produces_zero_recommendations_via_hysteresis_and_cooldown() {
         let advisor = PlacementAdvisor::default();
@@ -1948,7 +1833,6 @@ mod tests {
         assert!(rtt.observe_passive_rtt_symmetric("us-east", "eu-west", 90.0, 1_000));
         let members = healthy_two_region_members();
         let range = base_range("r-osc", 32 * MIB, false);
-
         let mut alternating = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let mut now_ms: u64 = 0;
         for step in 0_u64..6 {
@@ -1963,7 +1847,6 @@ mod tests {
             assert!(alternating.record_range_stats("accounts", "r-osc", 32 * MIB, 200));
             now_ms += WINDOW_MS;
             assert_eq!(alternating.roll_window(now_ms), 1);
-
             let report = advisor.advise(
                 now_ms,
                 std::slice::from_ref(&range),
@@ -1975,7 +1858,6 @@ mod tests {
             assert_eq!(report.suppressed_by_hysteresis_count, 1);
             assert!(report.constraints_honored);
         }
-
         let mut steady_margin = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let mut steady_now: u64 = 0;
         for _ in 0..6 {
@@ -1996,7 +1878,6 @@ mod tests {
         assert!(steady_report.recommendations.is_empty());
         assert_eq!(steady_report.suppressed_by_hysteresis_count, 1);
         assert_eq!(steady_report.suppressed_by_cooldown_count, 0);
-
         let mut recent_col = DemandTelemetryCollector::new(WINDOW_MS, DEFAULT_COOLDOWN_MS_MIN * 2);
         let recent_now = feed_eu_windows(
             &mut recent_col,
@@ -2016,7 +1897,6 @@ mod tests {
         assert_eq!(cooled_report.suppressed_by_cooldown_count, 1);
         assert!(cooled_report.constraints_honored);
     }
-
     #[test]
     fn pinned_and_region_constrained_ranges_never_emit_out_of_policy_recommendations() {
         let advisor = PlacementAdvisor::default();
@@ -2025,7 +1905,6 @@ mod tests {
         assert!(rtt.observe_passive_rtt_symmetric("us-east", "ap-south", 180.0, 10_000));
         assert!(rtt.observe_passive_rtt_symmetric("eu-west", "ap-south", 140.0, 10_000));
         let members = healthy_two_region_members();
-
         let range_ids = [
             "r-pinned",
             "r-allowed-us-only",
@@ -2044,14 +1923,12 @@ mod tests {
             now_ms += WINDOW_MS;
             assert_eq!(collector.roll_window(now_ms), 1);
         }
-
         let ranges = vec![
             base_range("r-pinned", 20 * MIB, true),
             base_range("r-allowed-us-only", 20 * MIB, true),
             base_range("r-required-us-only", 20 * MIB, true),
             base_range("r-required-uncovered", 20 * MIB, true),
         ];
-
         let mut constraints = BTreeMap::new();
         constraints.insert(
             ("accounts".to_owned(), "r-pinned".to_owned()),
@@ -2077,7 +1954,6 @@ mod tests {
                 allowed_regions: region_set(&["us-east", "eu-west", "ap-south"]),
             },
         );
-
         let report = advisor.advise_with_constraints(
             now_ms,
             &ranges,
@@ -2091,7 +1967,6 @@ mod tests {
         assert!(report.constraints_honored);
         assert_eq!(report.mode, ADVICE_MODE_DRY_RUN);
         assert!(!report.auto_apply);
-
         let mut policy_range = base_range("r-required-us-only", 20 * MIB, true);
         policy_range.policy = RangePolicyConstraint::from_hard_constraints(
             &HardPlacementConstraints {
@@ -2105,20 +1980,16 @@ mod tests {
         assert!(direct.recommendations.is_empty());
         assert_eq!(direct.suppressed_by_constraint_count, 1);
     }
-
     #[test]
     fn placement_advice_json_is_deterministic_and_enforces_dry_run_contract() {
         use super::super::demand_telemetry::RTT_OBSERVATION_MODE_PASSIVE;
-
         let advisor = PlacementAdvisor::default();
         let mut rtt = RttMatrix::new(500, 1.0);
         assert!(rtt.observe_passive_rtt_symmetric("us-east", "eu-west", 90.0, 50_000));
-
         let mut collector = DemandTelemetryCollector::new(WINDOW_MS, 0);
         let now_ms = feed_eu_windows(&mut collector, "r-0", 3, 540, 360, 9 * MIB, 50 * MIB, 200);
         let range = base_range("r-0", 50 * MIB, false);
         let members = healthy_two_region_members();
-
         let json_first = advisor.placement_advice_json(
             now_ms,
             std::slice::from_ref(&range),
@@ -2134,7 +2005,6 @@ mod tests {
             &rtt,
         );
         assert_eq!(json_first.to_string(), json_second.to_string());
-
         let strict_dry_run = PlacementAdvisor::new(AdvisorConfig {
             auto_apply: true,
             ..AdvisorConfig::default()
@@ -2142,7 +2012,6 @@ mod tests {
         let strict_json =
             strict_dry_run.placement_advice_json(now_ms, &[range], &members, &collector, &rtt);
         assert_eq!(strict_json.to_string(), json_first.to_string());
-
         assert_eq!(
             json_first.get("mode").and_then(serde_json::Value::as_str),
             Some(ADVICE_MODE_DRY_RUN)
@@ -2184,11 +2053,10 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some(RTT_OBSERVATION_MODE_PASSIVE)
         );
-
         let recs = json_first
             .get("recommendations")
             .and_then(serde_json::Value::as_array)
-            .expect("invariant: advice JSON includes recommendations array");
+            .expect("");
         assert_eq!(recs.len(), 1);
         let first = &recs[0];
         assert_eq!(
@@ -2220,12 +2088,12 @@ mod tests {
         let saving = first
             .get("estimated_latency_saving_ms")
             .and_then(serde_json::Value::as_f64)
-            .expect("invariant: estimated_latency_saving_ms is a number");
+            .expect("");
         assert!((saving - 89.0).abs() < 1e-6);
         let confidence = first
             .get("confidence")
             .and_then(serde_json::Value::as_f64)
-            .expect("invariant: confidence is a number");
+            .expect("");
         assert!(confidence > 0.7 && confidence <= 1.0);
         assert!(first
             .get("reason")

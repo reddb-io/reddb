@@ -37,11 +37,9 @@ impl RmgrId {
             _ => None,
         }
     }
-
     pub fn to_u8(self) -> u8 {
         self as u8
     }
-
     pub fn name(self) -> &'static str {
         match self {
             Self::Heap => "heap",
@@ -82,15 +80,12 @@ impl std::error::Error for RmgrError {}
 
 pub trait ResourceManager: Send + Sync {
     fn redo(&self, record: &[u8]) -> Result<(), RmgrError>;
-
     fn undo(&self, _record: &[u8]) -> Result<(), RmgrError> {
         Ok(())
     }
-
     fn desc(&self, record: &[u8]) -> String {
         format!("({} bytes opaque)", record.len())
     }
-
     fn name(&self) -> &'static str;
 }
 
@@ -108,7 +103,6 @@ impl RmgrRegistry {
         }
         Self { table }
     }
-
     pub fn register(mut self, id: RmgrId, rmgr: Box<dyn ResourceManager>) -> Self {
         let idx = id.to_u8() as usize;
         if idx >= self.table.len() {
@@ -117,13 +111,11 @@ impl RmgrRegistry {
         self.table[idx] = Some(rmgr);
         self
     }
-
     pub fn get(&self, id: RmgrId) -> Option<&dyn ResourceManager> {
         self.table
             .get(id.to_u8() as usize)
             .and_then(|slot| slot.as_deref())
     }
-
     pub fn dispatch_redo(&self, record: &[u8]) -> Result<(), RmgrError> {
         let id_byte = record.first().copied().unwrap_or(0);
         let id = RmgrId::from_u8(id_byte).ok_or(RmgrError::Unregistered(RmgrId::Reserved))?;

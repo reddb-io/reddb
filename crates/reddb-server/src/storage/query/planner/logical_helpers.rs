@@ -104,7 +104,6 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
         })
         .collect::<Vec<_>>();
     indexes.sort_by(|left, right| left.kind.cmp(&right.kind).then(left.name.cmp(&right.name)));
-
     if effective_table_filter(query).is_some() && is_document_like_collection(db, collection) {
         if let Some(index) = indexes
             .iter()
@@ -113,13 +112,11 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
             return AccessPathDecision {
                 path: "document_path_index_seek",
                 index_hint: Some(index.name.clone()),
-                reason: "document path/value index is declared, operational, and enabled"
-                    .to_string(),
+                reason: "document path/value index is declared, operational, and enabled".into(),
                 warning: None,
             };
         }
     }
-
     if let Some(index) = indexes
         .iter()
         .find(|status| status.kind == "btree" || status.kind == "text.fulltext")
@@ -127,21 +124,19 @@ pub(crate) fn table_access_path_hint(db: &RedDB, query: &TableQuery) -> AccessPa
         return AccessPathDecision {
             path: "index_seek",
             index_hint: Some(index.name.clone()),
-            reason: "structured or lexical index is declared, operational, and enabled".to_string(),
+            reason: "structured or lexical index is declared, operational, and enabled".into(),
             warning: None,
         };
     }
-
     let warning = view
         .statuses
         .iter()
         .find(|status| status.collection.as_deref() == Some(collection))
         .and_then(index_lifecycle_warning);
-
     AccessPathDecision {
         path: "table_scan",
         index_hint: None,
-        reason: "no usable declared operational index was available".to_string(),
+        reason: "no usable declared operational index was available".into(),
         warning,
     }
 }
@@ -340,7 +335,7 @@ pub(crate) fn vector_access_path_hint(
         return AccessPathDecision {
             path: "vector_exact_scan",
             index_hint: None,
-            reason: "MODE EXACT evaluates eligible vectors at full precision".to_string(),
+            reason: "MODE EXACT evaluates eligible vectors at full precision".into(),
             warning: None,
         };
     }
@@ -366,14 +361,13 @@ pub(crate) fn vector_access_path_hint(
                 .iter()
                 .find(|index| index.kind == "vector.turbo")
                 .map(|index| index.name.clone()),
-            reason: "runtime uses TurboQuant candidates followed by exact reranking".to_string(),
+            reason: "runtime uses TurboQuant candidates followed by exact reranking".into(),
             warning: None,
         };
     }
     let unused_ann = indexes
         .iter()
         .any(|index| matches!(index.kind.as_str(), "vector.hnsw" | "vector.inverted"));
-
     AccessPathDecision {
         path: "vector_exact_scan",
         index_hint: None,
@@ -398,15 +392,14 @@ pub(crate) fn graph_access_path_hint(db: &RedDB) -> AccessPathDecision {
         return AccessPathDecision {
             path: "graph_adjacency_expand",
             index_hint: Some(index.name.clone()),
-            reason: "graph adjacency index is declared, operational, and enabled".to_string(),
+            reason: "graph adjacency index is declared, operational, and enabled".into(),
             warning: None,
         };
     }
-
     AccessPathDecision {
         path: "graph_scan",
         index_hint: None,
-        reason: "no usable graph adjacency index was available".to_string(),
+        reason: "no usable graph adjacency index was available".into(),
         warning: view
             .statuses
             .iter()
@@ -599,15 +592,13 @@ pub(crate) fn query_expr_kind(expr: &QueryExpr) -> &'static str {
 mod tests {
     use crate::storage::query::planner::QueryPlanner;
     use reddb_rql::ast::{Projection, QueryExpr, TableQuery};
-
     fn make_simple_query() -> QueryExpr {
         QueryExpr::Table(TableQuery {
-            table: "hosts".to_string(),
+            table: "hosts".into(),
             columns: vec![Projection::All],
             ..Default::default()
         })
     }
-
     #[test]
     fn test_planner_creates_plan() {
         let mut planner = QueryPlanner::new();
@@ -615,7 +606,6 @@ mod tests {
         let plan = planner.plan(query);
         assert!(plan.cost.total > 0.0);
     }
-
     #[test]
     fn test_planner_caches_plans() {
         let mut planner = QueryPlanner::new();
@@ -626,20 +616,17 @@ mod tests {
         let _ = planner.plan(query);
         assert_eq!(planner.cache_stats().hits, 1);
     }
-
     #[test]
     fn test_cache_invalidation() {
         let mut planner = QueryPlanner::new();
         let query = make_simple_query();
         let _ = planner.plan(query.clone());
         assert_eq!(planner.cache_stats().size, 1);
-
         planner.clear_cache();
         assert_eq!(planner.cache_stats().size, 0);
     }
     use super::{expr_uses_document_path, filter_uses_document_path};
     use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter, Span};
-
     fn table_query(table: &str) -> TableQuery {
         match make_simple_query() {
             QueryExpr::Table(mut tq) => {
@@ -649,7 +636,6 @@ mod tests {
             _ => unreachable!(),
         }
     }
-
     fn col(table: &str, column: &str) -> Expr {
         Expr::Column {
             field: FieldRef::TableColumn {
@@ -659,7 +645,6 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     fn call(name: &str) -> Expr {
         Expr::FunctionCall {
             name: name.to_string(),
@@ -667,7 +652,6 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     #[test]
     fn tenant_iso_compareexpr_is_not_document_path() {
         let q = table_query("orders");
@@ -676,12 +660,8 @@ mod tests {
             op: CompareOp::Eq,
             rhs: call("CURRENT_TENANT"),
         };
-        assert!(
-            !filter_uses_document_path(&policy, &q),
-            "flat `col = CURRENT_TENANT()` must take the regular filter path"
-        );
+        assert!(!filter_uses_document_path(&policy, &q));
     }
-
     #[test]
     fn dotted_column_compareexpr_is_document_path() {
         let q = table_query("orders");
@@ -693,7 +673,6 @@ mod tests {
         assert!(expr_uses_document_path(&col("orders", "meta.region"), &q));
         assert!(filter_uses_document_path(&f, &q));
     }
-
     #[test]
     fn foreign_qualifier_compareexpr_is_document_path() {
         let q = table_query("orders");
@@ -704,12 +683,11 @@ mod tests {
         };
         assert!(filter_uses_document_path(&f, &q));
     }
-
     #[test]
     fn declared_models_classify_collections_as_the_catalog_does() {
         use crate::catalog::CollectionModel;
-        let runtime = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("in-memory runtime");
+        let runtime =
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         for sql in [
             "CREATE TABLE plain_rows (id INTEGER, name TEXT)",
             "INSERT INTO plain_rows (id, name) VALUES (1, 'a')",
@@ -726,11 +704,7 @@ mod tests {
                 .iter()
                 .find(|descriptor| descriptor.name == name)
                 .is_some_and(|descriptor| descriptor.model == CollectionModel::Document);
-            assert_eq!(
-                super::is_document_like_collection(&db, name),
-                expected,
-                "{name}"
-            );
+            assert_eq!(super::is_document_like_collection(&db, name), expected);
         }
         assert!(super::is_document_like_collection(&db, "loose_docs"));
     }

@@ -407,7 +407,6 @@ fn decode_secondary_indices(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn catalog() -> Vec<u8> {
         let mut data = Vec::new();
         encode_native_paged_metadata_header(
@@ -419,12 +418,11 @@ mod tests {
         );
         encode_native_paged_collection_root(&mut data, "rows", 70);
         data.extend_from_slice(&0u32.to_le_bytes());
-        encode_native_paged_retired_trees(&mut data, &[]).expect("retired");
-        encode_native_paged_deferred_pages(&mut data, &[]).expect("deferred");
-        encode_native_paged_ownership_epoch(&mut data, 7).expect("epoch");
+        encode_native_paged_retired_trees(&mut data, &[]).expect("");
+        encode_native_paged_deferred_pages(&mut data, &[]).expect("");
+        encode_native_paged_ownership_epoch(&mut data, 7).expect("");
         data
     }
-
     fn resume() -> CatalogResume {
         CatalogResume {
             verified_uuid_tables: BTreeMap::new(),
@@ -446,43 +444,40 @@ mod tests {
             )]),
         }
     }
-
     #[test]
     fn resume_roundtrip_and_legacy_absence() {
         let mut data = catalog();
-        assert_eq!(decode_catalog_resume(&data).expect("legacy"), None);
+        assert_eq!(decode_catalog_resume(&data).expect(""), None);
         let state = resume();
-        encode_catalog_resume(&mut data, &state).expect("encode");
-        assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
+        encode_catalog_resume(&mut data, &state).expect("");
+        assert_eq!(decode_catalog_resume(&data).expect(""), Some(state));
     }
-
     #[test]
     fn uuid_checks_round_trip_and_incomplete_hints_fall_back() {
         let mut state = resume();
         state.verified_uuid_tables.insert("rows".into(), [5; 32]);
         let mut data = catalog();
-        encode_catalog_resume(&mut data, &state).expect("encode");
-        assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
+        encode_catalog_resume(&mut data, &state).expect("");
+        assert_eq!(decode_catalog_resume(&data).expect(""), Some(state));
         let mut padded = data.clone();
         padded.resize(padded.len() + 4096, 0);
         assert_eq!(
-            decode_catalog_resume(&padded).expect("inline catalog"),
-            decode_catalog_resume(&data).expect("catalog")
+            decode_catalog_resume(&padded).expect(""),
+            decode_catalog_resume(&data).expect("")
         );
         data.pop();
         assert!(decode_catalog_resume(&data)
-            .expect("valid resume")
-            .expect("catalog")
+            .expect("")
+            .expect("")
             .verified_uuid_tables
             .is_empty());
     }
-
     fn secondary_resume() -> CatalogResume {
         let mut state = resume();
         state
             .collections
             .get_mut("rows")
-            .expect("rows")
+            .expect("")
             .secondary_indices
             .insert(
                 "email".into(),
@@ -494,26 +489,21 @@ mod tests {
             );
         state
     }
-
     #[test]
     fn secondary_roots_roundtrip_and_truncation_fail_closed() {
         let state = secondary_resume();
         let mut data = catalog();
         let start = data.len();
-        encode_catalog_resume(&mut data, &state).expect("secondary roots");
+        encode_catalog_resume(&mut data, &state).expect("");
         assert_eq!(&data[start + 4..start + 8], &5u32.to_le_bytes());
-        assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
+        assert_eq!(decode_catalog_resume(&data).expect(""), Some(state));
         for end in start + 4..data.len() {
-            assert!(
-                decode_catalog_resume(&data[..end]).is_err(),
-                "truncation at {end}"
-            );
+            assert!(decode_catalog_resume(&data[..end]).is_err());
         }
         let mut data = catalog();
-        encode_catalog_resume(&mut data, &resume()).expect("legacy");
+        encode_catalog_resume(&mut data, &resume()).expect("");
         assert_eq!(&data[start + 4..start + 8], &4u32.to_le_bytes());
     }
-
     #[test]
     fn metadata_expiry_projection_roundtrips_and_rejects_ambiguous_entries() {
         let mut state = resume();
@@ -521,7 +511,7 @@ mod tests {
         state
             .collections
             .get_mut("rows")
-            .expect("rows")
+            .expect("")
             .metadata_expiries = vec![
             MetadataExpiryResume {
                 deadline_ms: 1_000,
@@ -534,28 +524,20 @@ mod tests {
         ];
         let mut data = catalog();
         let start = data.len();
-        encode_catalog_resume(&mut data, &state).expect("TTL projection");
+        encode_catalog_resume(&mut data, &state).expect("");
         assert_eq!(&data[start + 4..start + 8], &6u32.to_le_bytes());
-        assert_eq!(
-            decode_catalog_resume(&data).expect("decode"),
-            Some(state.clone())
-        );
+        assert_eq!(decode_catalog_resume(&data).expect(""), Some(state.clone()));
         for end in start + 4..data.len() {
-            assert!(
-                decode_catalog_resume(&data[..end]).is_err(),
-                "truncation at {end}"
-            );
+            assert!(decode_catalog_resume(&data[..end]).is_err());
         }
-
         let expiries = &mut state
             .collections
             .get_mut("rows")
-            .expect("rows")
+            .expect("")
             .metadata_expiries;
         expiries[1].entity_id = 7;
         assert!(encode_catalog_resume(&mut catalog(), &state).is_err());
     }
-
     #[test]
     fn secondary_roots_cannot_alias_data_keys_or_other_indices() {
         for root in [70, 81, 91] {
@@ -563,7 +545,7 @@ mod tests {
             state
                 .collections
                 .get_mut("rows")
-                .expect("rows")
+                .expect("")
                 .secondary_indices
                 .insert(
                     "other".into(),
@@ -573,21 +555,14 @@ mod tests {
                         definition: [18; 32],
                     },
                 );
-            assert!(
-                encode_catalog_resume(&mut catalog(), &state).is_err(),
-                "alias {root}"
-            );
+            assert!(encode_catalog_resume(&mut catalog(), &state).is_err());
         }
         let mut data = catalog();
-        encode_catalog_resume(&mut data, &secondary_resume()).expect("secondary");
+        encode_catalog_resume(&mut data, &secondary_resume()).expect("");
         let root_position = data.len() - 40;
         data[root_position..root_position + 4].copy_from_slice(&70u32.to_le_bytes());
-        assert!(
-            decode_catalog_resume(&data).is_err(),
-            "corrupt alias on disk"
-        );
+        assert!(decode_catalog_resume(&data).is_err());
     }
-
     #[test]
     fn secondary_catalog_bounds_and_empty_tree_are_explicit() {
         for name in [String::new(), "x".repeat(SECONDARY_NAME_BYTES_MAX + 1)] {
@@ -595,7 +570,7 @@ mod tests {
             state
                 .collections
                 .get_mut("rows")
-                .expect("rows")
+                .expect("")
                 .secondary_indices
                 .insert(
                     name,
@@ -611,27 +586,23 @@ mod tests {
         state
             .collections
             .get_mut("rows")
-            .expect("rows")
+            .expect("")
             .secondary_indices
             .get_mut("email")
-            .expect("email")
+            .expect("")
             .root_page = 0;
         let mut data = catalog();
-        encode_catalog_resume(&mut data, &state).expect("empty secondary tree");
-        assert_eq!(decode_catalog_resume(&data).expect("decode"), Some(state));
+        encode_catalog_resume(&mut data, &state).expect("");
+        assert_eq!(decode_catalog_resume(&data).expect(""), Some(state));
         let codec_position = data.len() - 36;
         data[codec_position..codec_position + 4].fill(0);
-        assert!(
-            decode_catalog_resume(&data).is_err(),
-            "zero codec is invalid"
-        );
+        assert!(decode_catalog_resume(&data).is_err());
     }
-
     #[test]
     fn xid_resume_reads_v3_as_unknown_and_rejects_invalid_presence() {
         let mut data = catalog();
         let start = data.len();
-        encode_catalog_resume(&mut data, &resume()).expect("encode");
+        encode_catalog_resume(&mut data, &resume()).expect("");
         let presence = start + 16;
         let mut legacy = data.clone();
         legacy[start + 4..start + 8].copy_from_slice(&3u32.to_le_bytes());
@@ -639,81 +610,51 @@ mod tests {
         let mut expected = resume();
         expected.xid_high_water_mark = None;
         assert_eq!(
-            decode_catalog_resume(&legacy).expect("v3"),
+            decode_catalog_resume(&legacy).expect(""),
             Some(expected.clone())
         );
         data[presence] = 2;
         assert!(decode_catalog_resume(&data).is_err());
         data[presence] = 0;
-        assert!(
-            decode_catalog_resume(&data).is_err(),
-            "unknown markers must have zero payload"
-        );
+        assert!(decode_catalog_resume(&data).is_err());
         data[presence + 1..presence + 9].fill(0);
-        assert_eq!(
-            decode_catalog_resume(&data).expect("unknown"),
-            Some(expected)
-        );
+        assert_eq!(decode_catalog_resume(&data).expect(""), Some(expected));
     }
-
     #[test]
     fn resume_rejects_truncation_and_root_mismatch() {
         let mut data = catalog();
         let start = data.len();
-        encode_catalog_resume(&mut data, &resume()).expect("encode");
+        encode_catalog_resume(&mut data, &resume()).expect("");
         for end in start + 4..data.len() {
-            assert!(
-                decode_catalog_resume(&data[..end]).is_err(),
-                "truncated at {end}"
-            );
+            assert!(decode_catalog_resume(&data[..end]).is_err());
         }
         let mut mismatched = resume();
-        mismatched
-            .collections
-            .get_mut("rows")
-            .expect("rows")
-            .root_page += 1;
+        mismatched.collections.get_mut("rows").expect("").root_page += 1;
         let mut data = catalog();
-        encode_catalog_resume(&mut data, &mismatched).expect("encode mismatch");
+        encode_catalog_resume(&mut data, &mismatched).expect("");
         assert!(decode_catalog_resume(&data).is_err());
     }
     #[test]
     fn resume_preserves_missing_key_preparation_and_rejects_aliased_indexes() {
         let mut state = resume();
-        state
-            .collections
-            .get_mut("rows")
-            .expect("rows")
-            .key_index_root = None;
+        state.collections.get_mut("rows").expect("").key_index_root = None;
         let mut bytes = catalog();
-        encode_catalog_resume(&mut bytes, &state).expect("unprepared index marker");
-        assert_eq!(
-            decode_catalog_resume(&bytes).expect("missing key index"),
-            Some(state)
-        );
+        encode_catalog_resume(&mut bytes, &state).expect("");
+        assert_eq!(decode_catalog_resume(&bytes).expect(""), Some(state));
         let mut state = resume();
-        state
-            .collections
-            .get_mut("rows")
-            .expect("rows")
-            .key_index_root = Some(70);
+        state.collections.get_mut("rows").expect("").key_index_root = Some(70);
         assert!(encode_catalog_resume(&mut catalog(), &state).is_err());
         let mut bytes = catalog();
-        encode_catalog_resume(&mut bytes, &resume()).expect("paired roots");
+        encode_catalog_resume(&mut bytes, &resume()).expect("");
         let end = bytes.len();
         bytes[end - 4..].copy_from_slice(&70_u32.to_le_bytes());
-        assert!(
-            decode_catalog_resume(&bytes).is_err(),
-            "a key tree cannot alias a physical data tree"
-        );
+        assert!(decode_catalog_resume(&bytes).is_err());
     }
-
     #[test]
     fn exact_collection_aliases_share_derived_roots() {
         let mut state = secondary_resume();
-        let alias = state.collections.get("rows").expect("rows").clone();
+        let alias = state.collections.get("rows").expect("").clone();
         state.collections.insert("rows_alias".into(), alias);
-
         let mut data = Vec::new();
         encode_native_paged_metadata_header(
             &mut data,
@@ -725,23 +666,16 @@ mod tests {
         encode_native_paged_collection_root(&mut data, "rows", 70);
         encode_native_paged_collection_root(&mut data, "rows_alias", 70);
         data.extend_from_slice(&0u32.to_le_bytes());
-        encode_native_paged_retired_trees(&mut data, &[]).expect("retired");
-        encode_native_paged_deferred_pages(&mut data, &[]).expect("deferred");
-        encode_native_paged_ownership_epoch(&mut data, 7).expect("epoch");
-        encode_catalog_resume(&mut data, &state).expect("encode exact aliases");
-        assert_eq!(
-            decode_catalog_resume(&data).expect("decode exact aliases"),
-            Some(state.clone())
-        );
-
+        encode_native_paged_retired_trees(&mut data, &[]).expect("");
+        encode_native_paged_deferred_pages(&mut data, &[]).expect("");
+        encode_native_paged_ownership_epoch(&mut data, 7).expect("");
+        encode_catalog_resume(&mut data, &state).expect("");
+        assert_eq!(decode_catalog_resume(&data).expect(""), Some(state.clone()));
         state
             .collections
             .get_mut("rows_alias")
-            .expect("alias")
+            .expect("")
             .row_id_next += 1;
-        assert!(
-            encode_catalog_resume(&mut Vec::new(), &state).is_err(),
-            "shared derived roots require identical collection state"
-        );
+        assert!(encode_catalog_resume(&mut Vec::new(), &state).is_err());
     }
 }

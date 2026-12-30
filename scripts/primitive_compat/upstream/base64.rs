@@ -125,7 +125,7 @@ fn decode_malleability_cases() {
     check_vector(Standard, b"Hello", "SGVsbG8=");
     check_vector(Standard, b"Hell", "SGVsbA==");
     for input in ["SGVsbG9=", "SGVsbG9", "SGVsbA=", "SGVsbA", "SGVsbA===="] {
-        assert_eq!(Standard.decode(input), None, "{input}");
+        assert_eq!(Standard.decode(input), None);
     }
 }
 
@@ -185,7 +185,7 @@ fn decode_invalid_byte_at_every_position() {
         for byte in 0..=u8::MAX {
             if !byte.is_ascii_alphanumeric() && !b"+/=".contains(&byte) {
                 encoded[i] = byte;
-                assert!(Standard.decode(encoded).is_none(), "byte {byte} at {i}");
+                assert!(Standard.decode(encoded).is_none());
             }
         }
         encoded[i] = b'A';
@@ -232,10 +232,7 @@ fn decode_rejects_padding_before_the_last_data_symbol() {
             let last = encoded.len() - suffix.matches('=').count() - 1;
             for i in 0..last {
                 encoded[i] = b'=';
-                assert!(
-                    Standard.decode(&encoded).is_none(),
-                    "padding at {i} of {last}"
-                );
+                assert!(Standard.decode(&encoded).is_none(), "{i} {last}");
                 encoded[i] = b'A';
             }
         }

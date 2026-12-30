@@ -9,7 +9,6 @@ impl UnifiedStore {
         reddb_file::decode_native_registry_summary_page(&content)
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
-
     pub fn write_native_recovery_summary(
         &self,
         summary: &NativeRecoverySummary,
@@ -18,7 +17,6 @@ impl UnifiedStore {
         let data = reddb_file::encode_native_recovery_summary_page(summary);
         self.write_native_meta_page(existing_page, &data)
     }
-
     pub fn read_native_recovery_summary(
         &self,
         page_id: u32,
@@ -27,7 +25,6 @@ impl UnifiedStore {
         reddb_file::decode_native_recovery_summary_page(&content)
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
-
     pub fn write_native_catalog_summary(
         &self,
         summary: &NativeCatalogSummary,
@@ -36,7 +33,6 @@ impl UnifiedStore {
         let data = reddb_file::encode_native_catalog_summary_page(summary);
         self.write_native_meta_page(existing_page, &data)
     }
-
     pub fn read_native_catalog_summary(
         &self,
         page_id: u32,
@@ -45,7 +41,6 @@ impl UnifiedStore {
         reddb_file::decode_native_catalog_summary_page(&content)
             .map_err(|err| StoreError::Serialization(err.to_string()))
     }
-
     pub fn write_native_metadata_state_summary(
         &self,
         summary: &NativeMetadataStateSummary,
@@ -54,7 +49,6 @@ impl UnifiedStore {
         let data = reddb_file::encode_native_metadata_state_summary_page(summary);
         self.write_native_meta_page(existing_page, &data)
     }
-
     pub fn read_native_metadata_state_summary(
         &self,
         page_id: u32,

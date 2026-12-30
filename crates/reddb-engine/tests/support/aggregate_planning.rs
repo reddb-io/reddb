@@ -15,7 +15,7 @@ pub(super) fn aliases_and_hidden_reuse() {
     let query = parse_query(
         "SELECT SUM(total) AS amount FROM orders GROUP BY tenant HAVING SUM(total) > 20 ORDER BY SUM(total) DESC",
     );
-    let plan = prepare_aggregate_runtime_plan(&query).expect("visible aggregate alias");
+    let plan = prepare_aggregate_runtime_plan(&query).expect("");
     assert!(plan.hidden_aggregates.is_empty());
     assert_eq!(plan.aggregate_projections.len(), 1);
     let rows = finish(
@@ -23,21 +23,12 @@ pub(super) fn aliases_and_hidden_reuse() {
         &plan,
         vec![output("red", &[("amount", Value::Integer(30))])],
     );
-    assert_eq!(
-        rows.len(),
-        1,
-        "HAVING resolves SUM(total) through its visible alias"
-    );
-
+    assert_eq!(rows.len(), 1);
     let query = parse_query(
         "SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING SUM(total) > 20 ORDER BY SUM(total) DESC",
     );
-    let plan = prepare_aggregate_runtime_plan(&query).expect("hidden aggregate");
-    assert_eq!(
-        plan.hidden_aggregates.len(),
-        1,
-        "HAVING/ORDER BY share one hidden aggregate"
-    );
+    let plan = prepare_aggregate_runtime_plan(&query).expect("");
+    assert_eq!(plan.hidden_aggregates.len(), 1);
     assert_eq!(plan.aggregate_projections.len(), 2);
     let rows = finish(
         &query,
@@ -61,7 +52,7 @@ pub(super) fn projection_dedup_and_legacy_inputs() {
     let query = parse_query(
         "SELECT SUM(total) AS sum_a, SUM(total) AS sum_b FROM orders GROUP BY tenant HAVING SUM(total) >= 5",
     );
-    let plan = prepare_aggregate_runtime_plan(&query).expect("repeated visible aggregate");
+    let plan = prepare_aggregate_runtime_plan(&query).expect("");
     assert_eq!(plan.aggregate_projections.len(), 1);
     assert!(plan.hidden_aggregates.is_empty());
     let first_projection = &plan.aggregate_projections[0];
@@ -74,12 +65,7 @@ pub(super) fn projection_dedup_and_legacy_inputs() {
         &plan,
         vec![output("red", &[("sum_b", Value::Integer(5))])],
     );
-    assert_eq!(
-        rows.len(),
-        1,
-        "the native registry keeps the last visible alias for reference reuse"
-    );
-
+    assert_eq!(rows.len(), 1);
     let mut legacy = parse_query("SELECT COUNT(*) FROM orders");
     legacy.select_items.clear();
     legacy.columns = vec![projection("SUM", "total", "amount")];
@@ -89,7 +75,7 @@ pub(super) fn projection_dedup_and_legacy_inputs() {
         value: Value::Integer(1),
     });
     legacy.having_expr = Some(Expr::lit(Value::Boolean(false)));
-    let plan = prepare_aggregate_runtime_plan(&legacy).expect("legacy projection/filter authority");
+    let plan = prepare_aggregate_runtime_plan(&legacy).expect("");
     assert_eq!(plan.aggregate_projections.len(), 1);
     assert_eq!(
         finish(
@@ -108,7 +94,7 @@ pub(super) fn projection_dedup_and_legacy_inputs() {
         },
         alias: Some("n".into()),
     }];
-    let plan = prepare_aggregate_runtime_plan(&legacy).expect("canonical select authority");
+    let plan = prepare_aggregate_runtime_plan(&legacy).expect("");
     assert!(
         matches!(&plan.aggregate_projections[0], Projection::Function(name, _) if name == "COUNT:n")
     );
@@ -116,7 +102,7 @@ pub(super) fn projection_dedup_and_legacy_inputs() {
 
 pub(super) fn nested_expressions_and_ordering() {
     let query = parse_query("SELECT SUM(total) AS amount FROM orders GROUP BY tenant HAVING COALESCE(SUM(total), 0) BETWEEN 10 AND 40 AND SUM(total) IN (20, 30) AND SUM(total) IS NOT NULL ORDER BY CASE WHEN SUM(total) > 0 THEN -CAST(SUM(total) AS BIGINT) ELSE 0 END ASC, tenant ASC");
-    let plan = prepare_aggregate_runtime_plan(&query).expect("nested aggregate references");
+    let plan = prepare_aggregate_runtime_plan(&query).expect("");
     assert!(plan.hidden_aggregates.is_empty());
     let rows = finish(
         &query,
@@ -139,12 +125,8 @@ pub(super) fn nested_expressions_and_ordering() {
 
 pub(super) fn hidden_parameters_and_pagination() {
     let query = parse_query("SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING PERCENTILE(total, 0.25) = 10 ORDER BY PERCENTILE(total, 0.75) DESC, tenant ASC LIMIT 1 OFFSET 1");
-    let plan = prepare_aggregate_runtime_plan(&query).expect("parameter-sensitive registration");
-    assert_eq!(
-        plan.hidden_aggregates.len(),
-        2,
-        "parameters remain part of native signatures"
-    );
+    let plan = prepare_aggregate_runtime_plan(&query).expect("");
+    assert_eq!(plan.hidden_aggregates.len(), 2);
     assert_eq!(plan.aggregate_projections.len(), 3);
     let visible = reddb_rql::sql_lowering::effective_table_projections(&query);
     let mut rows = Vec::new();
@@ -155,7 +137,7 @@ pub(super) fn hidden_parameters_and_pagination() {
         for projection in visible.iter().chain(&plan.hidden_aggregates) {
             let (label, value) =
                 aggregate_projection_result_with_host(&Host, projection, &accumulated, &compiled)
-                    .expect("percentile output");
+                    .expect("");
             row.set(&label, value);
         }
         rows.push(row);
@@ -168,29 +150,22 @@ pub(super) fn hidden_parameters_and_pagination() {
         unreachable!()
     };
     *alias = Some("sum(total)".into());
-    let collision = prepare_aggregate_runtime_plan(&collision).expect("visible alias collision");
+    let collision = prepare_aggregate_runtime_plan(&collision).expect("");
     let mut labels = std::collections::HashSet::from(["sum(total)".to_string()]);
     for projection in &collision.hidden_aggregates {
-        let (_, label) = visible_aggregate_output_name(projection).expect("hidden output label");
-        assert!(
-            labels.insert(label),
-            "hidden labels never overwrite a visible alias or another aggregate"
-        );
+        let (_, label) = visible_aggregate_output_name(projection).expect("");
+        assert!(labels.insert(label));
     }
     let collision = parse_query("SELECT COUNT(*) AS __reddb_aggregate_0 FROM orders GROUP BY tenant HAVING PERCENTILE(total, 0.25) > 0 ORDER BY PERCENTILE(total, 0.75)");
-    let collision = prepare_aggregate_runtime_plan(&collision).expect("generated label collision");
+    let collision = prepare_aggregate_runtime_plan(&collision).expect("");
     let labels: Vec<_> = collision
         .hidden_aggregates
         .iter()
-        .map(|projection| {
-            visible_aggregate_output_name(projection)
-                .expect("hidden label")
-                .1
-        })
+        .map(|projection| visible_aggregate_output_name(projection).expect("").1)
         .collect();
     assert!(!labels.contains(&"__reddb_aggregate_0".to_string()));
     let query = parse_query("SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING MAX(total) >= 10 ORDER BY MAX(total) DESC, tenant ASC LIMIT 1 OFFSET 1");
-    let plan = prepare_aggregate_runtime_plan(&query).expect("hidden max pagination");
+    let plan = prepare_aggregate_runtime_plan(&query).expect("");
     let rows = finish(
         &query,
         &plan,
@@ -219,8 +194,7 @@ pub(super) fn signatures_and_unsupported_shapes() {
         Expr::col(field("total")),
         Expr::lit(Value::Integer(2)),
     );
-    let projection =
-        reddb_rql::sql_lowering::expr_to_projection(&expression).expect("native lowering");
+    let projection = reddb_rql::sql_lowering::expr_to_projection(&expression).expect("");
     assert_eq!(
         render_expr_signature(&expression).as_deref(),
         Some("ADD(total,2)")
@@ -233,18 +207,14 @@ pub(super) fn signatures_and_unsupported_shapes() {
     let query = parse_query(
         "SELECT COUNT(*) AS n FROM orders GROUP BY tenant HAVING PG_ADVISORY_LOCK(SUM(total)) > 0",
     );
-    let plan = prepare_aggregate_runtime_plan(&query).expect("the function remains host-owned");
-    assert_eq!(
-        plan.hidden_aggregates.len(),
-        1,
-        "nested known aggregate still materialized"
-    );
+    let plan = prepare_aggregate_runtime_plan(&query).expect("");
+    assert_eq!(plan.hidden_aggregates.len(), 1);
     let Some(Filter::CompareExpr {
         lhs: Expr::FunctionCall { name, .. },
         ..
     }) = plan.having
     else {
-        panic!("the outer function is preserved");
+        panic!();
     };
     assert_eq!(name, "PG_ADVISORY_LOCK");
 }
@@ -292,14 +262,8 @@ pub(super) fn depth_before_lowering_and_clone() {
                 query.where_expr = Some(rejected.clone());
             }
         }
-        assert!(
-            validate_aggregate_planning_depth(&query).is_err(),
-            "source slot {slot}"
-        );
-        assert!(
-            prepare_aggregate_runtime_plan(&query).is_err(),
-            "source slot {slot}"
-        );
+        assert!(validate_aggregate_planning_depth(&query).is_err());
+        assert!(prepare_aggregate_runtime_plan(&query).is_err());
     }
     let mut projection = Projection::Column("total".into());
     for _ in 0..=reddb_rql::limits::JSON_LITERAL_MAX_DEPTH {
@@ -367,9 +331,7 @@ pub(super) fn finish(
     let mut having = query.clone();
     having.filter = plan.having.clone();
     having.where_expr = None;
-    rows.retain(|row| {
-        super::super::record_filters::matches_where(row, &having, None).expect("planned HAVING")
-    });
+    rows.retain(|row| super::super::record_filters::matches_where(row, &having, None).expect(""));
     sort_records_by_order_by_with_host(&Host, &mut rows, &plan.order_by, None, None);
     rows.into_iter()
         .skip(usize::try_from(query.offset.unwrap_or(0)).unwrap_or(usize::MAX))

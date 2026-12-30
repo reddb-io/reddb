@@ -36,31 +36,26 @@ pub(super) fn try_read(
 ) -> RedDBResult<Option<Vec<UnifiedRecord>>> {
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref().unwrap_or(table_name);
-
     if !query_shape_eligible(db, query, table_name) {
         return Ok(None);
     }
-
     let Some(contract) = db.collection_contract_arc(table_name) else {
         return Ok(None);
     };
     if !contract_eligible(&contract) {
         return Ok(None);
     }
-
     let effective_projections = effective_table_projections(query);
     let Some(projections) =
         extract_covering_projections(&effective_projections, table_name, table_alias)
     else {
         return Ok(None);
     };
-
     let Some(order_clauses) =
         extract_covering_order_by(query, &projections, table_name, table_alias)
     else {
         return Ok(None);
     };
-
     let filter = super::super::bound_table_filter(db, query);
     if super::super::extract_point_entity_id(&filter).is_some()
         || super::super::helpers::extract_entity_ids_in_from_filter(&filter).is_some()
@@ -72,7 +67,6 @@ pub(super) fn try_read(
             return Ok(None);
         }
     }
-
     let mut filter_col_set = BTreeSet::new();
     if let Some(ref f) = filter {
         collect_filter_columns(f, table_name, query.alias.as_deref(), &mut filter_col_set);
@@ -83,7 +77,6 @@ pub(super) fn try_read(
         .iter()
         .map(|clause| clause.column.to_string())
         .collect();
-
     if !all_required_columns_lossless(
         &contract,
         &projected_columns,
@@ -92,7 +85,6 @@ pub(super) fn try_read(
     ) {
         return Ok(None);
     }
-
     let offset = match query.offset {
         Some(raw) => match usize::try_from(raw) {
             Ok(v) => v,
@@ -123,7 +115,6 @@ pub(super) fn try_read(
         offset,
         limit,
     };
-
     let Some(mut output) =
         indexes.try_covering_btree_scan(db, &request, |index_schema, values| {
             let Some(ref active_filter) = filter else {
@@ -141,7 +132,6 @@ pub(super) fn try_read(
     else {
         return Ok(None);
     };
-
     if !output.order_satisfied && !order_clauses.is_empty() {
         let mut order_slots = Vec::with_capacity(order_clauses.len());
         for clause in &order_clauses {
@@ -180,7 +170,6 @@ pub(super) fn try_read(
             }
         }
     }
-
     let mut proj_slots = Vec::with_capacity(projections.len());
     for (src, _) in &projections {
         let Some(slot) = output.index_columns.iter().position(|col| col == src) else {
@@ -194,7 +183,6 @@ pub(super) fn try_read(
             .map(|(_, out)| Arc::from(out.as_str()))
             .collect(),
     );
-
     let mut records = Vec::with_capacity(output.rows.len());
     for row in output.rows {
         let mut projected_values = Vec::with_capacity(proj_slots.len());
@@ -206,7 +194,6 @@ pub(super) fn try_read(
             projected_values,
         ));
     }
-
     if super::super::expression_residual::index_trace_enabled() {
         eprintln!(
             "covering_btree_scan table={table_name} index={} rows={} dirty_reconciled={}",
@@ -215,14 +202,12 @@ pub(super) fn try_read(
             output.dirty_reconciled
         );
     }
-
     #[cfg(test)]
     {
         COVERING_READS.with(|c| c.set(c.get() + 1));
         COVERING_ROWS_DECODED.with(|c| c.set(c.get() + records.len() as u64));
         COVERING_DIRTY_RECONCILED.with(|c| c.set(c.get() + output.dirty_reconciled));
     }
-
     Ok(Some(records))
 }
 
@@ -439,23 +424,18 @@ mod tests {
     use std::cell::Cell;
     use std::path::PathBuf;
     use std::sync::Arc;
-
     thread_local! {
         static HEAP_POINT_FETCHES: Cell<usize> = const { Cell::new(0) };
         static HEAP_SCANS_FORBIDDEN: Cell<bool> = const { Cell::new(true) };
     }
-
     struct CountingBacking(Arc<dyn CollectionRead + Send + Sync>);
-
     impl CollectionRead for CountingBacking {
         fn sealed_primary_image(&self) -> Option<(u32, [u8; 32])> {
             self.0.sealed_primary_image()
         }
-
         fn as_paged_source(&self) -> Option<&dyn std::any::Any> {
             self.0.as_paged_source()
         }
-
         fn get_record(
             &self,
             id: EntityId,
@@ -464,26 +444,25 @@ mod tests {
             HEAP_POINT_FETCHES.with(|c| c.set(c.get() + 1));
             self.0.get_record(id, limit)
         }
-
         fn cursor(&self) -> Result<Box<dyn CollectionCursor + '_>, StoreError> {
-            if HEAP_SCANS_FORBIDDEN.with(Cell::get) {
-                return Err(StoreError::Serialization(
+            crate::bail_if!(
+                HEAP_SCANS_FORBIDDEN.with(Cell::get),
+                StoreError::Serialization(
                     "unexpected primary-table scan during covering query".into(),
-                ));
-            }
+                )
+            );
             self.0.cursor()
         }
-
         fn owned_cursor(&self) -> Result<Box<dyn CollectionCursor>, StoreError> {
-            if HEAP_SCANS_FORBIDDEN.with(Cell::get) {
-                return Err(StoreError::Serialization(
+            crate::bail_if!(
+                HEAP_SCANS_FORBIDDEN.with(Cell::get),
+                StoreError::Serialization(
                     "unexpected primary-table owned scan during covering query".into(),
-                ));
-            }
+                )
+            );
             self.0.owned_cursor()
         }
     }
-
     struct AuthGuard;
     impl Drop for AuthGuard {
         fn drop(&mut self) {
@@ -491,14 +470,12 @@ mod tests {
             set_anonymous_request(false);
         }
     }
-
     struct ConnGuard;
     impl Drop for ConnGuard {
         fn drop(&mut self) {
             clear_current_connection_id();
         }
     }
-
     fn as_user<F, R>(username: &str, role: Role, f: F) -> R
     where
         F: FnOnce() -> R,
@@ -508,35 +485,23 @@ mod tests {
         set_current_auth_principal(UserId::platform(username), role);
         f()
     }
-
     fn open_persistent(path: PathBuf) -> RedDBRuntime {
-        let mut runtime =
-            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open runtime");
+        let mut runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
         runtime.stop_background_tasks_for_test();
         run(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
         runtime
     }
-
     fn run(runtime: &RedDBRuntime, sql: &str) {
         if let Err(err) = runtime.execute_query(sql) {
             panic!("{sql}: {err}");
         }
     }
-
     fn install_zero_heap_guard(runtime: &RedDBRuntime, table: &str) {
         let store = runtime.db().store();
-        let manager = store
-            .get_collection(table)
-            .expect("invariant: table collection exists");
-        let root = manager
-            .backing_root_page()
-            .expect("invariant: table is checkpointed");
-        let count = manager
-            .backing_count_at_root(root)
-            .expect("invariant: backing count matches root");
-        let inner = manager
-            .backing_source()
-            .expect("invariant: backing source installed");
+        let manager = store.get_collection(table).expect("");
+        let root = manager.backing_root_page().expect("");
+        let count = manager.backing_count_at_root(root).expect("");
+        let inner = manager.backing_source().expect("");
         manager.install_backing(
             Arc::new(CountingBacking(inner)),
             root,
@@ -545,7 +510,6 @@ mod tests {
             count,
         );
     }
-
     fn query_tuples(runtime: &RedDBRuntime, sql: &str, cols: &[&str]) -> Vec<Vec<Option<Value>>> {
         let res = runtime
             .execute_query(sql)
@@ -556,7 +520,6 @@ mod tests {
             .map(|rec| cols.iter().map(|c| rec.get(c).cloned()).collect())
             .collect()
     }
-
     fn query_full_scan_reference(
         runtime: &RedDBRuntime,
         sql: &str,
@@ -569,7 +532,6 @@ mod tests {
         HEAP_SCANS_FORBIDDEN.with(|f| f.set(prev_forbid));
         expected
     }
-
     fn build_large_payload_threads_fixture(
         dir: &tempfile::TempDir,
         row_count: i64,
@@ -599,38 +561,33 @@ mod tests {
             &runtime,
             "CREATE INDEX idx_threads_updated_only ON threads (updated_at) USING BTREE",
         );
-
         let large_payload = format!(r#"{{"blob":"{}"}}"#, "x".repeat(8 * 1024));
         for id in 1..=row_count {
             let project = if id % 3 == 0 { "proj-a" } else { "proj-b" };
             let archived = id % 5 == 0;
             let updated_at = 1_700_000_000 + (id * 7919) % 10_000;
             let title = format!("thread-{id:04}");
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO threads (id, project_id, archived, updated_at, title, payload_json)
+            runtime.exec_params(
+                "INSERT INTO threads (id, project_id, archived, updated_at, title, payload_json)
                      VALUES ($1, $2, $3, $4, $5, $6)",
-                    &[
-                        Value::Integer(id),
-                        Value::text(project),
-                        Value::Boolean(archived),
-                        Value::Integer(updated_at),
-                        Value::text(title),
-                        Value::text(large_payload.clone()),
-                    ],
-                )
-                .expect("insert thread row");
+                &[
+                    Value::Integer(id),
+                    Value::text(project),
+                    Value::Boolean(archived),
+                    Value::Integer(updated_at),
+                    Value::text(title),
+                    Value::text(large_payload.clone()),
+                ],
+            );
         }
-        runtime.flush().expect("checkpoint threads");
+        runtime.flush().expect("");
         drop(runtime);
-
         let reopened = open_persistent(path.clone());
         (path, reopened)
     }
-
     #[test]
     fn covering_range_respects_the_current_materialization_limit() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let (_path, runtime) = build_large_payload_threads_fixture(&dir, 16);
         let sql = "SELECT id FROM threads WHERE updated_at >= 1700000000";
         for (limit, expected_hits) in [(16, 1), (1, 0)] {
@@ -645,20 +602,18 @@ mod tests {
                 .into_iter()
                 .map(|row| match row[0] {
                     Some(Value::Integer(id)) => id,
-                    _ => panic!("unexpected id: {row:?}"),
+                    _ => panic!("{row:?}"),
                 })
                 .collect();
             ids.sort_unstable();
             assert_eq!(ids, (1..=16).collect::<Vec<_>>());
         }
     }
-
     #[test]
     fn clean_covering_ordered_end_and_range_scans_perform_zero_heap_fetches() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let (_path, runtime) = build_large_payload_threads_fixture(&dir, 400);
         install_zero_heap_guard(&runtime, "threads");
-
         let cases: &[(&str, &[&str])] = &[
             (
                 "SELECT id, updated_at FROM threads ORDER BY updated_at DESC LIMIT 50",
@@ -693,49 +648,34 @@ mod tests {
                 &["id", "title", "updated_at"],
             ),
         ];
-
         for &(sql, cols) in cases {
             HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
             HEAP_POINT_FETCHES.with(|c| c.set(0));
             let reads_before = COVERING_READS.with(Cell::get);
             let decoded_before = COVERING_ROWS_DECODED.with(Cell::get);
             let dirty_before = COVERING_DIRTY_RECONCILED.with(Cell::get);
-
             let actual = query_tuples(&runtime, sql, cols);
             let heap_fetches = HEAP_POINT_FETCHES.with(Cell::get);
             let covering_hits = COVERING_READS.with(Cell::get) - reads_before;
             let dirty_checks = COVERING_DIRTY_RECONCILED.with(Cell::get) - dirty_before;
             let decoded_rows = COVERING_ROWS_DECODED.with(Cell::get) - decoded_before;
-
-            assert_eq!(
-                covering_hits, 1,
-                "expected covering scan hit for query: {sql}"
-            );
-            assert_eq!(
-                heap_fetches, 0,
-                "clean covering scan must perform ZERO primary-table heap lookups: {sql}"
-            );
-            assert_eq!(
-                dirty_checks, 0,
-                "clean checkpointed table must reconcile 0 dirty overlay rows: {sql}"
-            );
-            assert_eq!(decoded_rows as usize, actual.len(), "{sql}");
-
+            assert_eq!(covering_hits, 1);
+            assert_eq!(heap_fetches, 0);
+            assert_eq!(dirty_checks, 0);
+            assert_eq!(decoded_rows as usize, actual.len());
             let mut expected = query_full_scan_reference(&runtime, sql, cols);
             let mut actual_cmp = actual.clone();
             if !sql.contains("ORDER BY") {
                 expected.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
                 actual_cmp.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
             }
-            assert_eq!(actual_cmp, expected, "exact parity failed for: {sql}");
+            assert_eq!(actual_cmp, expected);
         }
     }
-
     #[test]
     fn adversarial_mvcc_uncommitted_rolled_back_and_post_checkpoint_mutations() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let (_path, runtime) = build_large_payload_threads_fixture(&dir, 300);
-
         let sql_top = "SELECT id, updated_at FROM threads ORDER BY updated_at DESC LIMIT 20";
         let sql_range =
             "SELECT id, updated_at FROM threads WHERE updated_at >= 1700008000 AND updated_at <= 1700050000 ORDER BY updated_at DESC";
@@ -743,7 +683,7 @@ mod tests {
             for sql in [sql_top, sql_range] {
                 let actual = query_tuples(&runtime, sql, &["id", "updated_at"]);
                 let expected = query_full_scan_reference(&runtime, sql, &["id", "updated_at"]);
-                assert_eq!(actual, expected, "{label}: {sql}");
+                assert_eq!(actual, expected);
             }
         };
         install_zero_heap_guard(&runtime, "threads");
@@ -758,25 +698,14 @@ mod tests {
             "UPDATE threads SET updated_at = 1700025000 WHERE id = 5",
         );
         run(&runtime, "DELETE FROM threads WHERE id = 10");
-
         HEAP_SCANS_FORBIDDEN.with(|f| f.set(true));
         HEAP_POINT_FETCHES.with(|c| c.set(0));
         let hits_before = COVERING_READS.with(Cell::get);
         let dirty_before = COVERING_DIRTY_RECONCILED.with(Cell::get);
         let top_after_dml = query_tuples(&runtime, sql_top, &["id", "updated_at"]);
-        assert_eq!(
-            COVERING_READS.with(Cell::get) - hits_before,
-            1,
-            "post-checkpoint dirty overlay should still serve via PartialCover"
-        );
-        assert!(
-            COVERING_DIRTY_RECONCILED.with(Cell::get) > dirty_before,
-            "dirty overlay rows must be verified against live segment"
-        );
-        assert!(
-            HEAP_POINT_FETCHES.with(Cell::get) <= 4,
-            "only dirty overlay IDs (never the 297 clean base rows) may touch backing"
-        );
+        assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1);
+        assert!(COVERING_DIRTY_RECONCILED.with(Cell::get) > dirty_before);
+        assert!(HEAP_POINT_FETCHES.with(Cell::get) <= 4);
         assert_eq!(
             top_after_dml[0],
             vec![Some(Value::Integer(5)), Some(Value::Integer(1700025000))]
@@ -796,14 +725,9 @@ mod tests {
              VALUES (9002, 'proj-a', false, 1700040000, 'uncommitted', '{}')",
         );
         run(&runtime, "DELETE FROM threads WHERE id = 9001");
-
         let hits_in_tx = COVERING_READS.with(Cell::get);
         let own_view = query_tuples(&runtime, sql_top, &["id", "updated_at"]);
-        assert_eq!(
-            COVERING_READS.with(Cell::get),
-            hits_in_tx,
-            "must fail closed while transaction is active"
-        );
+        assert_eq!(COVERING_READS.with(Cell::get), hits_in_tx);
         assert_eq!(own_view[0][0], Some(Value::Integer(9002)));
         assert!(!own_view.iter().any(|r| r[0] == Some(Value::Integer(9001))));
         assert_exact("own uncommitted tx view");
@@ -829,23 +753,16 @@ mod tests {
         run(&runtime, "ROLLBACK");
         clear_current_connection_id();
         let after_rb_update = query_tuples(&runtime, sql_top, &["id", "updated_at"]);
-        assert!(
-            !after_rb_update
-                .iter()
-                .any(|r| r[1] == Some(Value::Integer(1700045000))),
-            "aborted update timestamp must never surface"
-        );
+        assert!(!after_rb_update
+            .iter()
+            .any(|r| r[1] == Some(Value::Integer(1700045000))));
         assert_exact("after rolled-back update");
     }
-
     #[test]
     fn adversarial_as_of_time_travel_bypasses_covering_scan() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let (_path, runtime) = build_large_payload_threads_fixture(&dir, 120);
-        runtime
-            .vcs_set_versioned("threads", true)
-            .expect("enable versioning");
-
+        runtime.vcs_set_versioned("threads", true).expect("");
         let before_xid = runtime.current_snapshot().xid;
         let expected_before = query_tuples(
             &runtime,
@@ -856,33 +773,26 @@ mod tests {
             &runtime,
             "UPDATE threads SET updated_at = 1700099999 WHERE id = 1",
         );
-        runtime.flush().expect("checkpoint after update");
-
+        runtime.flush().expect("");
         let as_of_sql = format!(
             "SELECT id, updated_at FROM threads AS OF SNAPSHOT {before_xid} ORDER BY updated_at DESC LIMIT 10"
         );
         let hits_before = COVERING_READS.with(Cell::get);
         let historical = query_tuples(&runtime, &as_of_sql, &["id", "updated_at"]);
-        assert_eq!(
-            COVERING_READS.with(Cell::get),
-            hits_before,
-            "AS OF time travel must never use current-state covering index"
-        );
+        assert_eq!(COVERING_READS.with(Cell::get), hits_before);
         assert_eq!(historical, expected_before);
     }
-
     #[test]
     fn adversarial_rls_and_column_masking_enforce_exact_policies() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("rls_masking_covering.rdb");
         let runtime = open_persistent(path);
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-        auth.bootstrap("admin", "admin-pw").expect("bootstrap");
+        auth.bootstrap("admin", "admin-pw").expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
         auth.create_user("reader", "reader-pw", Role::Read)
-            .expect("create reader");
+            .expect("");
         runtime.set_auth_store(Arc::clone(&auth));
-
         as_user("admin", Role::Admin, || {
             run(
                 &runtime,
@@ -922,7 +832,6 @@ mod tests {
                 &runtime,
                 "CREATE INDEX idx_masked_email_id ON masked_tbl (email, id) USING BTREE",
             );
-
             for id in 1..=60_i64 {
                 let owner = if id % 2 == 0 { "alice" } else { "bob" };
                 let email = format!("user{id}@example.com");
@@ -967,33 +876,25 @@ mod tests {
                 &runtime,
                 "ALTER TABLE rls_indexed ENABLE ROW LEVEL SECURITY",
             );
-            runtime.flush().expect("checkpoint rls + masking tables");
-            runtime
-                .flush()
-                .expect("publish secondary btree indexes for rls + masking tables");
+            runtime.flush().expect("");
+            runtime.flush().expect("");
         });
-
         install_zero_heap_guard(&runtime, "rls_indexed");
-
         as_user("reader", Role::Read, || {
             let unindexed_sql =
                 "SELECT id, updated_at FROM rls_unindexed ORDER BY updated_at DESC LIMIT 10";
             let hits_before = COVERING_READS.with(Cell::get);
             let rows = query_tuples(&runtime, unindexed_sql, &["id", "updated_at"]);
-            assert_eq!(
-                COVERING_READS.with(Cell::get),
-                hits_before,
-                "unindexed RLS column must fail closed"
-            );
+            assert_eq!(COVERING_READS.with(Cell::get), hits_before);
             let expected =
                 query_full_scan_reference(&runtime, unindexed_sql, &["id", "updated_at"]);
             assert_eq!(rows, expected);
             assert_eq!(rows.len(), 10);
             for row in &rows {
                 let Some(Value::Integer(id)) = row[0] else {
-                    panic!("expected integer id, got {:?}", row[0]);
+                    panic!("{:?}", row[0]);
                 };
-                assert_eq!(id % 2, 0, "RLS must hide bob's rows: id={id}");
+                assert_eq!(id % 2, 0);
             }
             let indexed_sql =
                 "SELECT id, updated_at FROM rls_indexed ORDER BY updated_at DESC LIMIT 10";
@@ -1001,52 +902,36 @@ mod tests {
             HEAP_POINT_FETCHES.with(|c| c.set(0));
             let hits_before = COVERING_READS.with(Cell::get);
             let covered_rows = query_tuples(&runtime, indexed_sql, &["id", "updated_at"]);
-            assert_eq!(
-                COVERING_READS.with(Cell::get) - hits_before,
-                1,
-                "indexed RLS policy column should serve via covering index"
-            );
-            assert_eq!(
-                HEAP_POINT_FETCHES.with(Cell::get),
-                0,
-                "indexed RLS covering scan must perform zero heap lookups"
-            );
+            assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1);
+            assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0);
             let expected_covered =
                 query_full_scan_reference(&runtime, indexed_sql, &["id", "updated_at"]);
             assert_eq!(covered_rows, expected_covered);
             assert_eq!(covered_rows.len(), 10);
             for row in &covered_rows {
                 let Some(Value::Integer(id)) = row[0] else {
-                    panic!("expected integer id, got {:?}", row[0]);
+                    panic!("{:?}", row[0]);
                 };
-                assert_eq!(id % 2, 0, "indexed RLS must hide bob's rows: id={id}");
+                assert_eq!(id % 2, 0);
             }
             let masked_sql = "SELECT id, email FROM masked_tbl ORDER BY email ASC LIMIT 5";
             let hits_before = COVERING_READS.with(Cell::get);
             let masked_rows = query_tuples(&runtime, masked_sql, &["id", "email"]);
-            assert_eq!(
-                COVERING_READS.with(Cell::get),
-                hits_before,
-                "masked table must fail closed for non-admin"
-            );
+            assert_eq!(COVERING_READS.with(Cell::get), hits_before);
             let expected_masked = query_full_scan_reference(&runtime, masked_sql, &["id", "email"]);
             assert_eq!(masked_rows, expected_masked);
             for row in &masked_rows {
                 let Some(Value::Text(ref email)) = row[1] else {
-                    panic!("expected masked text email, got {:?}", row[1]);
+                    panic!("{:?}", row[1]);
                 };
-                assert!(
-                    !email.starts_with("user"),
-                    "email must be masked for reader: {email}"
-                );
+                assert!(!email.starts_with("user"));
             }
         });
     }
-
     #[test]
     fn adversarial_oversized_text_nulls_duplicates_and_floats() {
         {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let runtime = open_persistent(dir.path().join("oversized.rdb"));
             run(&runtime, "CREATE TABLE notes (id INTEGER, label TEXT)");
             run(
@@ -1060,27 +945,20 @@ mod tests {
                 );
             }
             let huge = "z".repeat(2_000);
-            runtime
-                .execute_query_with_params(
-                    "INSERT INTO notes (id, label) VALUES ($1, $2)",
-                    &[Value::Integer(999), Value::text(huge.clone())],
-                )
-                .expect("insert oversized key");
-            runtime.flush().expect("checkpoint oversized");
-
+            runtime.exec_params(
+                "INSERT INTO notes (id, label) VALUES ($1, $2)",
+                &[Value::Integer(999), Value::text(huge.clone())],
+            );
+            runtime.flush().expect("");
             let sql = "SELECT id, label FROM notes ORDER BY label DESC LIMIT 5";
             let hits_before = COVERING_READS.with(Cell::get);
             let rows = query_tuples(&runtime, sql, &["id", "label"]);
-            assert_eq!(
-                COVERING_READS.with(Cell::get),
-                hits_before,
-                "SCAN_REQUIRED oversized key must fail closed"
-            );
+            assert_eq!(COVERING_READS.with(Cell::get), hits_before);
             assert_eq!(rows[0][0], Some(Value::Integer(999)));
             assert_eq!(rows[0][1], Some(Value::text(huge)));
         }
         {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("nulls_dups.rdb");
             let runtime = open_persistent(path.clone());
             run(
@@ -1107,9 +985,8 @@ mod tests {
                     &format!("INSERT INTO items (id, rank, payload) VALUES ({id}, {rank}, 'pad')"),
                 );
             }
-            runtime.flush().expect("checkpoint nulls_dups");
+            runtime.flush().expect("");
             drop(runtime);
-
             let reopened = open_persistent(path);
             install_zero_heap_guard(&reopened, "items");
             for sql in [
@@ -1126,20 +1003,19 @@ mod tests {
                 HEAP_POINT_FETCHES.with(|c| c.set(0));
                 let hits_before = COVERING_READS.with(Cell::get);
                 let actual = query_tuples(&reopened, sql, &["id", "rank"]);
-                assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1, "{sql}");
-                assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0, "{sql}");
-
+                assert_eq!(COVERING_READS.with(Cell::get) - hits_before, 1);
+                assert_eq!(HEAP_POINT_FETCHES.with(Cell::get), 0);
                 let mut expected = query_full_scan_reference(&reopened, sql, &["id", "rank"]);
                 let mut actual_cmp = actual;
                 if !sql.contains("ORDER BY") {
                     expected.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
                     actual_cmp.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
                 }
-                assert_eq!(actual_cmp, expected, "exact parity failed for: {sql}");
+                assert_eq!(actual_cmp, expected);
             }
         }
         {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let runtime = open_persistent(dir.path().join("floats.rdb"));
             run(&runtime, "CREATE TABLE metrics (id INTEGER, score FLOAT)");
             run(
@@ -1150,16 +1026,11 @@ mod tests {
                 &runtime,
                 "INSERT INTO metrics (id, score) VALUES (1, -0.0), (2, 0.0), (3, 1.5), (4, -2.5)",
             );
-            runtime.flush().expect("checkpoint floats");
-
+            runtime.flush().expect("");
             let sql = "SELECT id, score FROM metrics ORDER BY score DESC LIMIT 4";
             let hits_before = COVERING_READS.with(Cell::get);
             let actual = query_tuples(&runtime, sql, &["id", "score"]);
-            assert_eq!(
-                COVERING_READS.with(Cell::get),
-                hits_before,
-                "float index must fail closed"
-            );
+            assert_eq!(COVERING_READS.with(Cell::get), hits_before);
             let expected = query_full_scan_reference(&runtime, sql, &["id", "score"]);
             assert_eq!(actual, expected);
         }

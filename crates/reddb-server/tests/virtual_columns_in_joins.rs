@@ -1,7 +1,7 @@
 use reddb_server::RedDBRuntime;
 
 fn database() -> RedDBRuntime {
-    let db = RedDBRuntime::in_memory().expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE v (id INTEGER PRIMARY KEY, n INTEGER, \
          twice INTEGER GENERATED ALWAYS AS (n * 2) VIRTUAL, \
@@ -71,8 +71,8 @@ fn a_join_and_a_nested_select_read_the_value() {
         "SELECT oid FROM w WHERE amount IN (SELECT twice FROM v)",
     ] {
         let stored = run(&db, &sql.replace("twice", "tw"));
-        assert!(!stored.is_empty(), "{sql}");
-        assert_eq!(run(&db, sql), stored, "{sql}");
+        assert!(!stored.is_empty());
+        assert_eq!(run(&db, sql), stored);
     }
 }
 
@@ -81,12 +81,12 @@ fn a_join_shows_the_value_with_all_columns() {
     let db = database();
     let rows = db
         .execute_query("SELECT * FROM v JOIN w ON w.oid = v.id")
-        .expect("join")
+        .expect("")
         .result
         .records;
     assert_eq!(rows.len(), 3);
     for row in rows {
-        assert!(row.get("tw").is_some(), "{row:?}");
+        assert!(row.get("tw").is_some());
         assert_eq!(row.get("twice"), row.get("tw"));
     }
 }
@@ -100,7 +100,7 @@ fn a_delete_removes_the_rows_that_a_nested_select_finds() {
         "w WHERE NOT EXISTS (SELECT 1 FROM v WHERE v.twice = w.amount)",
         "w WHERE EXISTS (SELECT 1 FROM vw WHERE vw.twice = w.amount AND vw.id = 2)",
     ] {
-        let (table, _) = condition.split_once(' ').expect("table");
+        let (table, _) = condition.split_once(' ').expect("");
         let key = if table == "v" { "id" } else { "oid" };
         let [virtual_one, stored] =
             [condition.to_string(), condition.replace("twice", "tw")].map(|condition| {
@@ -108,19 +108,16 @@ fn a_delete_removes_the_rows_that_a_nested_select_finds() {
                 let all = run(&db, &format!("SELECT {key} FROM {table}")).len();
                 run(&db, &format!("DELETE FROM {condition}"));
                 let left = run(&db, &format!("SELECT {key} FROM {table}"));
-                assert!(
-                    !left.is_empty() && left.len() < all,
-                    "{condition}: {left:?}"
-                );
+                assert!(!left.is_empty() && left.len() < all);
                 left
             });
-        assert_eq!(virtual_one, stored, "{condition}");
+        assert_eq!(virtual_one, stored);
     }
 }
 
 #[test]
 fn a_join_computes_only_the_columns_that_it_names() {
-    let db = RedDBRuntime::in_memory().expect("runtime");
+    let db = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE z (id INTEGER PRIMARY KEY, n INTEGER)",
         "INSERT INTO z (id, n) VALUES (1, 5), (2, 0), (3, 2)",
@@ -140,7 +137,7 @@ fn a_join_computes_only_the_columns_that_it_names() {
         "SELECT id FROM z WHERE EXISTS (SELECT 1 FROM w WHERE w.oid = z.id)",
         "SELECT id, (SELECT amount FROM w WHERE w.oid = z.id) AS a FROM z",
     ] {
-        assert_eq!(run(&db, sql).len(), 3, "{sql}");
+        assert_eq!(run(&db, sql).len(), 3);
     }
     for sql in [
         "SELECT z.id, z.part FROM z JOIN w ON w.oid = z.id",
@@ -150,6 +147,6 @@ fn a_join_computes_only_the_columns_that_it_names() {
         "SELECT zv.id, zv.part FROM zv JOIN w ON w.oid = zv.id",
     ] {
         let error = db.execute_query(sql).map(|_| ()).expect_err(sql);
-        assert!(error.to_string().contains("division by zero"), "{error}");
+        assert!(error.to_string().contains("division by zero"));
     }
 }

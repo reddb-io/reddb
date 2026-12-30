@@ -60,7 +60,6 @@ fn virtual_values(
     if !contract_has_virtual_generated_columns(&contract) {
         return Ok(None);
     }
-
     let ordered = reddb_engine::catalog::schema::generated_order(&contract)
         .map_err(|err| RedDBError::Query(err.message))?;
     let mut virtual_exprs: HashMap<String, Expr> = HashMap::new();
@@ -687,10 +686,9 @@ fn rewrite_expr(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn wave_4b_virtual_generated_columns_pure_functions_and_alter_add() {
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
+        let rt = RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE v_orders (\
                 id UUID DEFAULT uuidv7() PRIMARY KEY, \
@@ -707,24 +705,16 @@ mod tests {
         assert!(rt
             .execute_query("INSERT INTO v_orders (email, price, qty) VALUES ('a@RedDB.IO', 10, 0)")
             .is_err());
-
         rt.exec("INSERT INTO v_orders (email, price, qty) VALUES ('Alice@RedDB.IO', 25, 4)");
         rt.exec("INSERT INTO v_orders (email, price, qty) VALUES ('Bob@Stone.COM', 15, 2)");
-        let mgr = rt
-            .db()
-            .store()
-            .get_collection("v_orders")
-            .expect("collection");
+        let mgr = rt.db().store().get_collection("v_orders").expect("");
         let entities = mgr.query_all(|_| true);
         assert_eq!(entities.len(), 2);
         for entity in &entities {
             let fields = crate::application::ports::entity_row_fields_snapshot(entity);
-            assert!(
-                !fields
-                    .iter()
-                    .any(|(name, _)| name == "total" || name == "email_domain"),
-                "VIRTUAL generated columns must NOT be stored on disk/WAL: {fields:?}"
-            );
+            assert!(!fields
+                .iter()
+                .any(|(name, _)| name == "total" || name == "email_domain"));
         }
         let all = rt.exec("SELECT * FROM v_orders ORDER BY total DESC");
         assert_eq!(all.result.records.len(), 2);
@@ -746,18 +736,15 @@ mod tests {
         );
         let id0 = match all.result.records[0].get("id") {
             Some(Value::Uuid(b)) => *b,
-            other => panic!("expected Value::Uuid, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         let id1 = match all.result.records[1].get("id") {
             Some(Value::Uuid(b)) => *b,
-            other => panic!("expected Value::Uuid, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         assert_eq!(id0[6] >> 4, 7);
         assert_eq!(id1[6] >> 4, 7);
-        assert!(
-            id1 > id0,
-            "second row's UUIDv7 must sort after first row's UUIDv7"
-        );
+        assert!(id1 > id0);
         let filtered = rt.exec("SELECT email_domain, total FROM v_orders WHERE total >= 50");
         assert_eq!(filtered.result.records.len(), 1);
         assert_eq!(
@@ -798,17 +785,14 @@ mod tests {
         let u2 = rt.exec("SELECT uuidv7() AS id");
         let b1 = match u1.result.records[0].get("id") {
             Some(Value::Uuid(b)) => *b,
-            other => panic!("expected Value::Uuid, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         let b2 = match u2.result.records[0].get("id") {
             Some(Value::Uuid(b)) => *b,
-            other => panic!("expected Value::Uuid, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         assert_eq!(b1[6] >> 4, 7);
-        assert!(
-            b2 > b1,
-            "repeated SELECT uuidv7() must never be result-cached and must stay monotonic"
-        );
+        assert!(b2 > b1);
         let analyzed =
             rt.exec("EXPLAIN ANALYZE SELECT email_domain, total FROM v_orders WHERE total >= 50");
         assert!(!analyzed.result.records.is_empty());

@@ -8,18 +8,13 @@ use crate::parser::{ParseError, Parser};
 
 impl<'a> Parser<'a> {
     pub fn parse_create_user_statement(&mut self) -> Result<CreateUserStmt, ParseError> {
-        if !self.consume_ident_ci("USER")? {
-            return Err(ParseError::expected(
-                vec!["USER"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("USER")?,
+            ParseError::expected(vec!["USER"], self.peek(), self.position(),)
+        );
         let (tenant, username) = self.parse_user_name()?;
-
         let mut password = None;
         let mut role = "read".to_string();
-
         let _ = self.consume(&Token::With)? || self.consume_ident_ci("WITH")?;
         loop {
             if self.consume_ident_ci("PASSWORD")? {
@@ -30,10 +25,8 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         let password = password
             .ok_or_else(|| ParseError::expected(vec!["PASSWORD"], self.peek(), self.position()))?;
-
         Ok(CreateUserStmt {
             tenant,
             username,
@@ -41,19 +34,15 @@ impl<'a> Parser<'a> {
             role,
         })
     }
-
     pub fn parse_grant_statement(&mut self) -> Result<GrantStmt, ParseError> {
         self.advance()?;
-
         let (actions, all, columns) = self.parse_privilege_list()?;
         self.expect(Token::On)?;
         let object_kind = self.parse_grant_object_kind()?;
         let objects = self.parse_grant_object_list(&object_kind)?;
         self.expect(Token::To)?;
         let principals = self.parse_grant_principal_list()?;
-
         let with_grant_option = self.consume_grant_option_suffix()?;
-
         Ok(GrantStmt {
             actions,
             columns,
@@ -64,18 +53,15 @@ impl<'a> Parser<'a> {
             all,
         })
     }
-
     pub fn parse_revoke_statement(&mut self) -> Result<RevokeStmt, ParseError> {
         self.advance()?;
         let grant_option_for = self.consume_grant_option_for_prefix()?;
-
         let (actions, all, columns) = self.parse_privilege_list()?;
         self.expect(Token::On)?;
         let object_kind = self.parse_grant_object_kind()?;
         let objects = self.parse_grant_object_list(&object_kind)?;
         self.expect(Token::From)?;
         let principals = self.parse_grant_principal_list()?;
-
         Ok(RevokeStmt {
             actions,
             columns,
@@ -86,37 +72,26 @@ impl<'a> Parser<'a> {
             all,
         })
     }
-
     pub fn parse_alter_user_statement(&mut self) -> Result<AlterUserStmt, ParseError> {
-        if !self.consume_ident_ci("USER")? {
-            return Err(ParseError::expected(
-                vec!["USER"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("USER")?,
+            ParseError::expected(vec!["USER"], self.peek(), self.position(),)
+        );
         let (tenant, username) = self.parse_user_name()?;
-
         let mut attributes = Vec::new();
         loop {
             if self.consume_ident_ci("VALID")? {
-                if !self.consume_ident_ci("UNTIL")? {
-                    return Err(ParseError::expected(
-                        vec!["UNTIL"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("UNTIL")?,
+                    ParseError::expected(vec!["UNTIL"], self.peek(), self.position(),)
+                );
                 let ts = self.parse_string()?;
                 attributes.push(AlterUserAttribute::ValidUntil(ts));
             } else if self.consume_ident_ci("CONNECTION")? {
-                if !self.consume(&Token::Limit)? && !self.consume_ident_ci("LIMIT")? {
-                    return Err(ParseError::expected(
-                        vec!["LIMIT"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume(&Token::Limit)? && !self.consume_ident_ci("LIMIT")?,
+                    ParseError::expected(vec!["LIMIT"], self.peek(), self.position(),)
+                );
                 let n = self.parse_integer()?;
                 attributes.push(AlterUserAttribute::ConnectionLimit(n));
             } else if self.consume(&Token::Enable)? {
@@ -124,40 +99,28 @@ impl<'a> Parser<'a> {
             } else if self.consume(&Token::Disable)? {
                 attributes.push(AlterUserAttribute::Disable);
             } else if self.consume(&Token::Set)? {
-                if !self.consume_ident_ci("SEARCH_PATH")? {
-                    return Err(ParseError::expected(
-                        vec!["search_path"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
-                if !self.consume(&Token::Eq)? && !self.consume(&Token::To)? {
-                    return Err(ParseError::expected(
-                        vec!["="],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume_ident_ci("SEARCH_PATH")?,
+                    ParseError::expected(vec!["search_path"], self.peek(), self.position(),)
+                );
+                crate::bail_if!(
+                    !self.consume(&Token::Eq)? && !self.consume(&Token::To)?,
+                    ParseError::expected(vec!["="], self.peek(), self.position(),)
+                );
                 let value = self.parse_string()?;
                 attributes.push(AlterUserAttribute::SetSearchPath(value));
             } else if self.consume(&Token::Add)? || self.consume_ident_ci("ADD")? {
-                if !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")? {
-                    return Err(ParseError::expected(
-                        vec!["GROUP"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")?,
+                    ParseError::expected(vec!["GROUP"], self.peek(), self.position(),)
+                );
                 let group = self.expect_ident()?;
                 attributes.push(AlterUserAttribute::AddGroup(group));
             } else if self.consume(&Token::Drop)? || self.consume_ident_ci("DROP")? {
-                if !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")? {
-                    return Err(ParseError::expected(
-                        vec!["GROUP"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !self.consume(&Token::Group)? && !self.consume_ident_ci("GROUP")?,
+                    ParseError::expected(vec!["GROUP"], self.peek(), self.position(),)
+                );
                 let group = self.expect_ident()?;
                 attributes.push(AlterUserAttribute::DropGroup(group));
             } else if self.consume_ident_ci("PASSWORD")? {
@@ -167,9 +130,9 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
-        if attributes.is_empty() {
-            return Err(ParseError::expected(
+        crate::bail_if!(
+            attributes.is_empty(),
+            ParseError::expected(
                 vec![
                     "VALID",
                     "CONNECTION",
@@ -182,43 +145,33 @@ impl<'a> Parser<'a> {
                 ],
                 self.peek(),
                 self.position(),
-            ));
-        }
-
+            )
+        );
         Ok(AlterUserStmt {
             tenant,
             username,
             attributes,
         })
     }
-
     pub fn parse_create_iam_policy_after_keywords(&mut self) -> Result<QueryExpr, ParseError> {
         let id = self.parse_string()?;
-        if !self.consume(&Token::As)? && !self.consume_ident_ci("AS")? {
-            return Err(ParseError::expected(
-                vec!["AS"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::As)? && !self.consume_ident_ci("AS")?,
+            ParseError::expected(vec!["AS"], self.peek(), self.position(),)
+        );
         let json = self.parse_string()?;
         Ok(QueryExpr::CreateIamPolicy { id, json })
     }
-
     pub fn parse_drop_iam_policy_after_keywords(&mut self) -> Result<QueryExpr, ParseError> {
         let id = self.parse_string()?;
         Ok(QueryExpr::DropIamPolicy { id })
     }
-
     pub fn parse_attach_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")?,
+            ParseError::expected(vec!["POLICY"], self.peek(), self.position(),)
+        );
         let policy_id = self.parse_string()?;
         self.expect(Token::To)?;
         let principal = self.parse_iam_principal_kind()?;
@@ -227,16 +180,12 @@ impl<'a> Parser<'a> {
             principal,
         })
     }
-
     pub fn parse_detach_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")?,
+            ParseError::expected(vec!["POLICY"], self.peek(), self.position(),)
+        );
         let policy_id = self.parse_string()?;
         self.expect(Token::From)?;
         let principal = self.parse_iam_principal_kind()?;
@@ -245,17 +194,13 @@ impl<'a> Parser<'a> {
             principal,
         })
     }
-
     pub fn parse_simulate_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let user = self.parse_iam_user_ref()?;
-        if !self.consume_ident_ci("ACTION")? {
-            return Err(ParseError::expected(
-                vec!["ACTION"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("ACTION")?,
+            ParseError::expected(vec!["ACTION"], self.peek(), self.position(),)
+        );
         let action = self.parse_iam_action_token()?;
         self.expect(Token::On)?;
         let resource = self.parse_iam_resource_ref()?;
@@ -265,55 +210,38 @@ impl<'a> Parser<'a> {
             resource,
         })
     }
-
     pub fn parse_migrate_policy_mode(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-        if !self.consume(&Token::Mode)? && !self.consume_ident_ci("MODE")? {
-            return Err(ParseError::expected(
-                vec!["MODE"],
-                self.peek(),
-                self.position(),
-            ));
-        }
-        if !self.consume(&Token::To)? && !self.consume_ident_ci("TO")? {
-            return Err(ParseError::expected(
-                vec!["TO"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")?,
+            ParseError::expected(vec!["POLICY"], self.peek(), self.position(),)
+        );
+        crate::bail_if!(
+            !self.consume(&Token::Mode)? && !self.consume_ident_ci("MODE")?,
+            ParseError::expected(vec!["MODE"], self.peek(), self.position(),)
+        );
+        crate::bail_if!(
+            !self.consume(&Token::To)? && !self.consume_ident_ci("TO")?,
+            ParseError::expected(vec!["TO"], self.peek(), self.position(),)
+        );
         let target = self.parse_string()?;
         let dry_run = if self.consume_ident_ci("DRY")? {
-            if !self.consume_ident_ci("RUN")? {
-                return Err(ParseError::expected(
-                    vec!["RUN"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("RUN")?,
+                ParseError::expected(vec!["RUN"], self.peek(), self.position(),)
+            );
             true
         } else {
             false
         };
         Ok(QueryExpr::MigratePolicyMode { target, dry_run })
     }
-
     pub fn parse_lint_policy(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
-        if !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")? {
-            return Err(ParseError::expected(
-                vec!["POLICY"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Policy)? && !self.consume_ident_ci("POLICY")?,
+            ParseError::expected(vec!["POLICY"], self.peek(), self.position(),)
+        );
         if self.consume(&Token::Json)? || self.consume_ident_ci("JSON")? {
             let json = self.parse_string()?;
             return Ok(QueryExpr::LintPolicy {
@@ -325,7 +253,6 @@ impl<'a> Parser<'a> {
             source: LintPolicySource::Id(id),
         })
     }
-
     pub fn parse_show_iam_after_show(&mut self) -> Result<Option<QueryExpr>, ParseError> {
         if self.consume_ident_ci("POLICIES")? {
             if self.consume(&Token::For)? || self.consume_ident_ci("FOR")? {
@@ -337,20 +264,14 @@ impl<'a> Parser<'a> {
             return Ok(Some(QueryExpr::ShowPolicies { filter: None }));
         }
         if self.consume_ident_ci("EFFECTIVE")? {
-            if !self.consume_ident_ci("PERMISSIONS")? {
-                return Err(ParseError::expected(
-                    vec!["PERMISSIONS"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
-            if !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")? {
-                return Err(ParseError::expected(
-                    vec!["FOR"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("PERMISSIONS")?,
+                ParseError::expected(vec!["PERMISSIONS"], self.peek(), self.position(),)
+            );
+            crate::bail_if!(
+                !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")?,
+                ParseError::expected(vec!["FOR"], self.peek(), self.position(),)
+            );
             let user = self.parse_iam_user_ref()?;
             let resource = if self.consume(&Token::On)? || self.consume_ident_ci("ON")? {
                 Some(self.parse_iam_resource_ref()?)
@@ -361,7 +282,6 @@ impl<'a> Parser<'a> {
         }
         Ok(None)
     }
-
     pub(crate) fn parse_iam_principal_kind(&mut self) -> Result<PolicyPrincipalRef, ParseError> {
         if self.consume_ident_ci("USER")? {
             let user = self.parse_iam_user_ref()?;
@@ -377,12 +297,10 @@ impl<'a> Parser<'a> {
             ))
         }
     }
-
     fn parse_iam_user_ref(&mut self) -> Result<PolicyUserRef, ParseError> {
         let (tenant, username) = self.parse_user_name()?;
         Ok(PolicyUserRef { tenant, username })
     }
-
     fn parse_iam_resource_ref(&mut self) -> Result<PolicyResourceRef, ParseError> {
         if matches!(self.peek(), Token::String(_)) {
             let raw = self.parse_string()?;
@@ -398,13 +316,10 @@ impl<'a> Parser<'a> {
             });
         }
         let kind = self.expect_ident_or_keyword()?.to_ascii_lowercase();
-        if !self.consume(&Token::Colon)? {
-            return Err(ParseError::expected(
-                vec![":"],
-                self.peek(),
-                self.position(),
-            ));
-        }
+        crate::bail_if!(
+            !self.consume(&Token::Colon)?,
+            ParseError::expected(vec![":"], self.peek(), self.position(),)
+        );
         let mut name = self.expect_ident_or_keyword()?;
         while self.consume(&Token::Dot)? {
             let next = self.expect_ident_or_keyword()?;
@@ -413,7 +328,6 @@ impl<'a> Parser<'a> {
         }
         Ok(PolicyResourceRef { kind, name })
     }
-
     fn parse_iam_action_token(&mut self) -> Result<String, ParseError> {
         if matches!(self.peek(), Token::String(_)) {
             return self.parse_string();
@@ -458,7 +372,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_privilege_list(
         &mut self,
     ) -> Result<(Vec<String>, bool, Option<Vec<String>>), ParseError> {
@@ -477,7 +390,6 @@ impl<'a> Parser<'a> {
         let columns = self.parse_optional_column_list()?;
         Ok((actions, false, columns))
     }
-
     fn parse_privilege_keyword(&mut self) -> Result<String, ParseError> {
         match self.peek() {
             Token::Select => {
@@ -526,7 +438,6 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_optional_column_list(&mut self) -> Result<Option<Vec<String>>, ParseError> {
         if !self.check(&Token::LParen) {
             return Ok(None);
@@ -542,7 +453,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::RParen)?;
         Ok(Some(cols))
     }
-
     fn parse_grant_object_kind(&mut self) -> Result<GrantObjectKind, ParseError> {
         if self.consume(&Token::Table)? {
             Ok(GrantObjectKind::Table)
@@ -556,7 +466,6 @@ impl<'a> Parser<'a> {
             Ok(GrantObjectKind::Table)
         }
     }
-
     fn parse_grant_object_list(
         &mut self,
         kind: &GrantObjectKind,
@@ -582,7 +491,6 @@ impl<'a> Parser<'a> {
         }
         Ok(out)
     }
-
     fn parse_grant_principal_list(&mut self) -> Result<Vec<GrantPrincipalRef>, ParseError> {
         let mut out = Vec::new();
         loop {
@@ -601,7 +509,6 @@ impl<'a> Parser<'a> {
         }
         Ok(out)
     }
-
     fn parse_user_name(&mut self) -> Result<(Option<String>, String), ParseError> {
         let first = self.expect_ident()?;
         if self.consume(&Token::Dot)? {
@@ -611,41 +518,35 @@ impl<'a> Parser<'a> {
             Ok((None, first))
         }
     }
-
     fn consume_grant_option_suffix(&mut self) -> Result<bool, ParseError> {
         if self.consume(&Token::With)? {
-            if !self.consume_ident_ci("GRANT")? {
-                return Err(ParseError::expected(
-                    vec!["GRANT"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
-            if !self.consume_ident_ci("OPTION")? {
-                return Err(ParseError::expected(
-                    vec!["OPTION"],
-                    self.peek(),
-                    self.position(),
-                ));
-            }
+            crate::bail_if!(
+                !self.consume_ident_ci("GRANT")?,
+                ParseError::expected(vec!["GRANT"], self.peek(), self.position(),)
+            );
+            crate::bail_if!(
+                !self.consume_ident_ci("OPTION")?,
+                ParseError::expected(vec!["OPTION"], self.peek(), self.position(),)
+            );
             Ok(true)
         } else {
             Ok(false)
         }
     }
-
     fn consume_grant_option_for_prefix(&mut self) -> Result<bool, ParseError> {
         let saved_pos = self.position();
         if !matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("GRANT")) {
             return Ok(false);
         }
         self.advance()?;
-        if !self.consume_ident_ci("OPTION")? {
-            return Err(ParseError::expected(vec!["OPTION"], self.peek(), saved_pos));
-        }
-        if !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")? {
-            return Err(ParseError::expected(vec!["FOR"], self.peek(), saved_pos));
-        }
+        crate::bail_if!(
+            !self.consume_ident_ci("OPTION")?,
+            ParseError::expected(vec!["OPTION"], self.peek(), saved_pos)
+        );
+        crate::bail_if!(
+            !self.consume(&Token::For)? && !self.consume_ident_ci("FOR")?,
+            ParseError::expected(vec!["FOR"], self.peek(), saved_pos)
+        );
         Ok(true)
     }
 }
@@ -653,19 +554,16 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn parser(input: &str) -> Parser<'_> {
-        Parser::new(input).unwrap_or_else(|err| panic!("failed to lex {input:?}: {err:?}"))
+        Parser::new(input).unwrap_or_else(|err| panic!("{input:?} {err:?}"))
     }
-
     #[test]
     fn parse_grant_statement_covers_columns_default_table_and_principals() {
         let grant = parser(
             "GRANT SELECT, UPDATE (id, email) ON public.users TO PUBLIC, GROUP analysts, tenant.alice WITH GRANT OPTION",
         )
         .parse_grant_statement()
-        .expect("grant");
-
+        .expect("");
         assert_eq!(grant.actions, vec!["SELECT", "UPDATE"]);
         assert_eq!(
             grant.columns.as_deref(),
@@ -687,15 +585,13 @@ mod tests {
         assert!(grant.with_grant_option);
         assert!(!grant.all);
     }
-
     #[test]
     fn parse_revoke_statement_covers_grant_option_for_all_and_function_objects() {
         let revoke = parser(
             "REVOKE GRANT OPTION FOR ALL PRIVILEGES (id) ON FUNCTION public.recalc FROM GROUP analysts",
         )
         .parse_revoke_statement()
-        .expect("revoke");
-
+        .expect("");
         assert!(revoke.grant_option_for);
         assert!(revoke.all);
         assert_eq!(revoke.actions, vec!["ALL"]);
@@ -707,47 +603,40 @@ mod tests {
             &revoke.principals[0],
             GrantPrincipalRef::Group(group) if group == "analysts"
         ));
-
         let revoke = parser("REVOKE USAGE ON SCHEMA analytics FROM bob")
             .parse_revoke_statement()
-            .expect("revoke without grant option");
+            .expect("");
         assert!(!revoke.grant_option_for);
         assert_eq!(revoke.object_kind, GrantObjectKind::Schema);
         assert_eq!(revoke.objects[0].name, "analytics");
     }
-
     #[test]
     fn parse_grant_and_revoke_option_errors_are_specific() {
         let err = parser("GRANT SELECT ON TABLE users TO alice WITH OPTION")
             .parse_grant_statement()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: GRANT"), "{err}");
-
+        assert!(err.to_string().contains("expected: GRANT"));
         let err = parser("GRANT SELECT ON TABLE users TO alice WITH GRANT")
             .parse_grant_statement()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: OPTION"), "{err}");
-
+        assert!(err.to_string().contains("expected: OPTION"));
         let err = parser("REVOKE GRANT SELECT ON TABLE users FROM alice")
             .parse_revoke_statement()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: OPTION"), "{err}");
-
+        assert!(err.to_string().contains("expected: OPTION"));
         let err = parser("REVOKE GRANT OPTION SELECT ON TABLE users FROM alice")
             .parse_revoke_statement()
             .unwrap_err();
-        assert!(err.to_string().contains("expected: FOR"), "{err}");
+        assert!(err.to_string().contains("expected: FOR"));
     }
-
     #[test]
     fn parse_alter_user_statement_covers_attribute_variants_and_errors() {
         let mut p = parser(
             "ALTER USER tenant.bob VALID UNTIL '2030-01-01' CONNECTION LIMIT 10 ENABLE \
              SET search_path TO 'public,analytics' ADD GROUP analysts DROP GROUP temp PASSWORD 'pw'",
         );
-        p.expect(Token::Alter).expect("ALTER");
-        let stmt = p.parse_alter_user_statement().expect("alter user");
-
+        p.expect(Token::Alter).expect("");
+        let stmt = p.parse_alter_user_statement().expect("");
         assert_eq!(stmt.tenant.as_deref(), Some("tenant"));
         assert_eq!(stmt.username, "bob");
         assert!(matches!(
@@ -775,60 +664,54 @@ mod tests {
             &stmt.attributes[6],
             AlterUserAttribute::Password(password) if password == "pw"
         ));
-
         let mut p = parser("ALTER USER alice");
-        p.expect(Token::Alter).expect("ALTER");
+        p.expect(Token::Alter).expect("");
         let err = p.parse_alter_user_statement().unwrap_err();
-        assert!(err.to_string().contains("expected:"), "{err}");
-
+        assert!(err.to_string().contains("expected:"));
         let mut p = parser("ALTER USER alice ADD ROLE analysts");
-        p.expect(Token::Alter).expect("ALTER");
+        p.expect(Token::Alter).expect("");
         let err = p.parse_alter_user_statement().unwrap_err();
-        assert!(err.to_string().contains("expected: GROUP"), "{err}");
+        assert!(err.to_string().contains("expected: GROUP"));
     }
-
     #[test]
     fn parse_create_user_statement_covers_role_and_password_errors() {
         let mut p = parser("CREATE USER tenant.alice WITH PASSWORD 'pw' ROLE admin");
-        p.expect(Token::Create).expect("CREATE");
-        let stmt = p.parse_create_user_statement().expect("create user");
+        p.expect(Token::Create).expect("");
+        let stmt = p.parse_create_user_statement().expect("");
         assert_eq!(stmt.tenant.as_deref(), Some("tenant"));
         assert_eq!(stmt.username, "alice");
         assert_eq!(stmt.password, "pw");
         assert_eq!(stmt.role, "admin");
-
         let mut p = parser("CREATE USER bob PASSWORD 'pw'");
-        p.expect(Token::Create).expect("CREATE");
-        let stmt = p.parse_create_user_statement().expect("create user");
+        p.expect(Token::Create).expect("");
+        let stmt = p.parse_create_user_statement().expect("");
         assert_eq!(stmt.tenant, None);
         assert_eq!(stmt.username, "bob");
         assert_eq!(stmt.role, "read");
-
         let mut p = parser("CREATE USER alice ROLE write");
-        p.expect(Token::Create).expect("CREATE");
+        p.expect(Token::Create).expect("");
         let err = p.parse_create_user_statement().unwrap_err();
-        assert!(err.to_string().contains("expected: PASSWORD"), "{err}");
+        assert!(err.to_string().contains("expected: PASSWORD"));
     }
-
     #[test]
     fn parse_iam_policy_helpers_cover_policy_sources_and_principals() {
         assert!(matches!(
             parser("'readonly' AS '{\"Statement\":[]}'")
                 .parse_create_iam_policy_after_keywords()
-                .expect("create iam policy"),
+                .expect(""),
             QueryExpr::CreateIamPolicy { ref id, ref json }
                 if id == "readonly" && json == "{\"Statement\":[]}"
         ));
         assert!(matches!(
             parser("'readonly'")
                 .parse_drop_iam_policy_after_keywords()
-                .expect("drop iam policy"),
+                .expect(""),
             QueryExpr::DropIamPolicy { ref id } if id == "readonly"
         ));
         assert!(matches!(
             parser("LINT POLICY JSON '{\"Statement\":[]}'")
                 .parse_lint_policy()
-                .expect("lint json"),
+                .expect(""),
             QueryExpr::LintPolicy {
                 source: LintPolicySource::Json(ref json),
             } if json == "{\"Statement\":[]}"
@@ -836,7 +719,7 @@ mod tests {
         assert!(matches!(
             parser("LINT POLICY 'readonly'")
                 .parse_lint_policy()
-                .expect("lint id"),
+                .expect(""),
             QueryExpr::LintPolicy {
                 source: LintPolicySource::Id(ref id),
             } if id == "readonly"
@@ -844,15 +727,14 @@ mod tests {
         assert!(matches!(
             parser("MIGRATE POLICY MODE TO 'policy_only' DRY RUN")
                 .parse_migrate_policy_mode()
-                .expect("migrate policy mode"),
+                .expect(""),
             QueryExpr::MigratePolicyMode { ref target, dry_run }
                 if target == "policy_only" && dry_run
         ));
-
         assert!(matches!(
             parser("ATTACH POLICY 'readonly' TO USER tenant.alice")
                 .parse_attach_policy()
-                .expect("attach policy"),
+                .expect(""),
             QueryExpr::AttachPolicy {
                 ref policy_id,
                 principal: PolicyPrincipalRef::User(ref user),
@@ -863,33 +745,31 @@ mod tests {
         assert!(matches!(
             parser("DETACH POLICY 'readonly' FROM GROUP analysts")
                 .parse_detach_policy()
-                .expect("detach policy"),
+                .expect(""),
             QueryExpr::DetachPolicy {
                 ref policy_id,
                 principal: PolicyPrincipalRef::Group(ref group),
             } if policy_id == "readonly" && group == "analysts"
         ));
     }
-
     #[test]
     fn parse_show_and_simulate_helpers_cover_resources_and_action_errors() {
         let mut p = parser("SHOW POLICIES FOR USER tenant.alice");
-        p.advance().expect("SHOW");
+        p.advance().expect("");
         assert!(matches!(
             p.parse_show_iam_after_show()
-                .expect("show policies")
-                .expect("iam show"),
+                .expect("")
+                .expect(""),
             QueryExpr::ShowPolicies {
                 filter: Some(PolicyPrincipalRef::User(ref user)),
             } if user.tenant.as_deref() == Some("tenant") && user.username == "alice"
         ));
-
         let mut p = parser("SHOW EFFECTIVE PERMISSIONS FOR alice ON TABLE:public.orders");
-        p.advance().expect("SHOW");
+        p.advance().expect("");
         assert!(matches!(
             p.parse_show_iam_after_show()
-                .expect("show effective")
-                .expect("iam show"),
+                .expect("")
+                .expect(""),
             QueryExpr::ShowEffectivePermissions {
                 ref user,
                 resource: Some(ref resource),
@@ -898,11 +778,10 @@ mod tests {
                 && resource.kind == "table"
                 && resource.name == "public.orders"
         ));
-
         assert!(matches!(
             parser("SIMULATE alice ACTION DELETE ON 'table:public.orders'")
                 .parse_simulate_policy()
-                .expect("simulate"),
+                .expect(""),
             QueryExpr::SimulatePolicy {
                 ref user,
                 ref action,
@@ -912,29 +791,23 @@ mod tests {
                 && resource.kind == "table"
                 && resource.name == "public.orders"
         ));
-
         let err = parser("SIMULATE alice ACTION 42 ON table:public.orders")
             .parse_simulate_policy()
             .unwrap_err();
-        assert!(
-            err.to_string().contains("expected: action keyword"),
-            "{err}"
-        );
-
+        assert!(err.to_string().contains("expected: action keyword"));
         let err = parser("SIMULATE alice ACTION SELECT ON 'missing-colon'")
             .parse_simulate_policy()
             .unwrap_err();
-        assert!(err.to_string().contains("kind:name"), "{err}");
+        assert!(err.to_string().contains("kind:name"));
     }
-
     #[test]
     fn parse_grant_and_revoke_unmask_privileges() {
         let QueryExpr::Grant(grant_table) =
             crate::parser::parse("GRANT UNMASK ON TABLE users TO analyst")
-                .expect("grant unmask table")
+                .expect("")
                 .query
         else {
-            panic!("expected Grant");
+            panic!();
         };
         assert_eq!(grant_table.actions, vec!["UNMASK".to_string()]);
         assert_eq!(grant_table.columns, None);
@@ -942,26 +815,24 @@ mod tests {
             grant_table.principals.as_slice(),
             [GrantPrincipalRef::User { tenant: None, name }] if name == "analyst"
         ));
-
         let QueryExpr::Grant(grant_cols) =
             crate::parser::parse("GRANT UNMASK (email, phone) ON TABLE users TO analyst")
-                .expect("grant unmask columns")
+                .expect("")
                 .query
         else {
-            panic!("expected Grant");
+            panic!();
         };
         assert_eq!(grant_cols.actions, vec!["UNMASK".to_string()]);
         assert_eq!(
             grant_cols.columns,
             Some(vec!["email".to_string(), "phone".to_string()])
         );
-
         let QueryExpr::Revoke(revoke_cols) =
             crate::parser::parse("REVOKE UNMASK (email) ON TABLE users FROM analyst")
-                .expect("revoke unmask columns")
+                .expect("")
                 .query
         else {
-            panic!("expected Revoke");
+            panic!();
         };
         assert_eq!(revoke_cols.actions, vec!["UNMASK".to_string()]);
         assert_eq!(revoke_cols.columns, Some(vec!["email".to_string()]));

@@ -18,15 +18,13 @@ use super::support::{backend_lock, with_provider_process};
 fn text(record: &UnifiedRecord, column: &str) -> String {
     match record.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text value for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn spawn_mock_embedding_server(embedding: &[f32]) -> (String, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("mock listener should bind");
-    let addr = listener
-        .local_addr()
-        .expect("mock listener should expose a local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     let embedding_json = embedding
         .iter()
         .map(|value| value.to_string())
@@ -35,22 +33,17 @@ fn spawn_mock_embedding_server(embedding: &[f32]) -> (String, thread::JoinHandle
     let body = format!(
         "{{\"object\":\"list\",\"data\":[{{\"object\":\"embedding\",\"index\":0,\"embedding\":[{embedding_json}]}}],\"model\":\"mock-embed\",\"usage\":{{\"prompt_tokens\":1,\"total_tokens\":1}}}}"
     );
-
     let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("mock server should accept");
-        super::support::mock_ai_provider::read_request(&mut stream)
-            .expect("complete embedding request");
+        let (mut stream, _) = listener.accept().expect("");
+        super::support::mock_ai_provider::read_request(&mut stream).expect("");
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
             body.len(),
             body
         );
-        stream
-            .write_all(response.as_bytes())
-            .expect("mock response should write");
-        stream.flush().expect("mock response should flush");
+        stream.write_all(response.as_bytes()).expect("");
+        stream.flush().expect("");
     });
-
     (format!("http://{addr}/v1"), handle)
 }
 
@@ -64,7 +57,6 @@ fn test_vector_search_with_text_source_uses_runtime_embeddings() {
 
 fn check_vector_search() {
     let rt = rt();
-
     exec(
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([1.0, 0.0], 'match-a')",
@@ -73,12 +65,10 @@ fn check_vector_search() {
         &rt,
         "INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.0, 1.0], 'match-b')",
     );
-
     let result = exec(
         &rt,
         "VECTOR SEARCH embeddings SIMILAR TO 'remote code execution' LIMIT 1",
     );
-
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(text(&result.result.records[0], "content"), "match-a");
     assert_eq!(text(&result.result.records[0], "red_entity_type"), "vector");
@@ -88,7 +78,6 @@ fn check_vector_search() {
 fn test_vector_search_with_reference_source_uses_stored_vector() {
     let rt = rt();
     let entity = EntityUseCases::new(&rt);
-
     let anchor = entity
         .create_vector(CreateVectorInput {
             collection: "refs".into(),
@@ -96,8 +85,7 @@ fn test_vector_search_with_reference_source_uses_stored_vector() {
             content: Some("anchor".into()),
             ..Default::default()
         })
-        .expect("anchor vector insert should succeed");
-
+        .expect("");
     entity
         .create_vector(CreateVectorInput {
             collection: "refs".into(),
@@ -105,8 +93,7 @@ fn test_vector_search_with_reference_source_uses_stored_vector() {
             content: Some("other".into()),
             ..Default::default()
         })
-        .expect("second vector insert should succeed");
-
+        .expect("");
     let result = exec(
         &rt,
         &format!(
@@ -114,7 +101,6 @@ fn test_vector_search_with_reference_source_uses_stored_vector() {
             anchor.id.raw()
         ),
     );
-
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(text(&result.result.records[0], "content"), "anchor");
     assert_eq!(text(&result.result.records[0], "red_entity_type"), "vector");
@@ -140,7 +126,7 @@ fn register_installed_local_model(rt: &RedDBRuntime, name: &str, dimensions: u32
             &format!("ai.models.{name}"),
             &reddb::json::Value::String(payload),
         )
-        .expect("register model entry");
+        .expect("");
 }
 
 #[test]
@@ -149,7 +135,6 @@ fn vector_search_excludes_pending_until_cdc_enrichment_attaches() {
     install_local_embedding_backend(Arc::new(FixedBackend {
         vector: vec![1.0, 0.0],
     }));
-
     let rt = rt();
     register_installed_local_model(&rt, "mini", 2);
     exec(
@@ -163,30 +148,19 @@ fn vector_search_excludes_pending_until_cdc_enrichment_attaches() {
         .execute_query("VECTOR SEARCH notes SIMILAR TO [1.0, 0.0] LIMIT 5")
         .map(|r| r.result.records.len())
         .unwrap_or(0);
-    assert_eq!(
-        pending, 0,
-        "pending row must be excluded from vector search"
-    );
-
+    assert_eq!(pending, 0);
     let mut consumer = CdcEnrichmentConsumer::with_defaults();
-    let stats = consumer.tick(&rt, 0).expect("enrichment tick");
-    assert_eq!(stats.attached, 1, "consumer attaches the pending vector");
-
+    let stats = consumer.tick(&rt, 0).expect("");
+    assert_eq!(stats.attached, 1);
     let result = exec(&rt, "VECTOR SEARCH notes SIMILAR TO [1.0, 0.0] LIMIT 5");
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "row is included once the enrichment consumer attaches the vector"
-    );
+    assert_eq!(result.result.records.len(), 1);
     assert_eq!(text(&result.result.records[0], "content"), "alpha");
-
     clear_local_embedding_backend_for_tests();
 }
 
 #[test]
 fn test_vector_search_with_subquery_source_uses_first_subquery_match() {
     let rt = rt();
-
     exec(
         &rt,
         "INSERT INTO refs VECTOR (dense, content) VALUES ([1.0, 0.0], 'anchor')",
@@ -195,14 +169,12 @@ fn test_vector_search_with_subquery_source_uses_first_subquery_match() {
         &rt,
         "INSERT INTO refs VECTOR (dense, content) VALUES ([0.0, 1.0], 'other')",
     );
-
     let result = exec(
         &rt,
         "VECTOR SEARCH refs \
          SIMILAR TO (VECTOR SEARCH refs SIMILAR TO [1.0, 0.0] LIMIT 1) \
          LIMIT 1",
     );
-
     assert_eq!(result.result.records.len(), 1);
     assert_eq!(text(&result.result.records[0], "content"), "anchor");
     assert_eq!(text(&result.result.records[0], "red_entity_type"), "vector");

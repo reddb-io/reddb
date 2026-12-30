@@ -14,16 +14,15 @@ fn materialized_view_survives_restart() {
         .name("materialized-view-survives-restart".to_string())
         .stack_size(16 * 1024 * 1024)
         .spawn(materialized_view_survives_restart_impl)
-        .expect("spawn materialized view persistence test")
+        .expect("")
         .join()
-        .expect("materialized view persistence test panicked");
+        .expect("");
 }
 
 fn materialized_view_survives_restart_impl() {
     let path = persistent_path("mv_persist_survives");
     {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("first open");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("");
         exec(&rt, "CREATE TABLE orders (id INT, total INT, status TEXT)");
         exec(
             &rt,
@@ -42,29 +41,19 @@ fn materialized_view_survives_restart_impl() {
             .into_iter()
             .map(|m| m.name)
             .collect();
-        assert!(
-            names.iter().any(|n| n == "paid_orders"),
-            "first boot: paid_orders must be present in materialized_view_metadata, got {names:?}",
-        );
-        rt.checkpoint().expect("flush before restart");
+        assert!(names.iter().any(|n| n == "paid_orders"));
+        rt.checkpoint().expect("");
     }
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("reopen");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("");
         let names: Vec<String> = rt
             .materialized_view_metadata()
             .into_iter()
             .map(|m| m.name)
             .collect();
-        assert!(
-            names.iter().any(|n| n == "paid_orders"),
-            "after restart: paid_orders must still be listed, got {names:?}",
-        );
+        assert!(names.iter().any(|n| n == "paid_orders"));
         let result = exec(&rt, "SELECT * FROM paid_orders");
-        assert_eq!(
-            result.result.records.len(),
-            0,
-            "post-rehydrate, materialized view reads from empty backing collection",
-        );
+        assert_eq!(result.result.records.len(), 0);
         let refreshed = exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
         assert_eq!(refreshed.statement_type, "refresh_materialized_view");
     }
@@ -74,23 +63,19 @@ fn materialized_view_survives_restart_impl() {
 fn drop_materialized_view_removes_persisted_descriptor() {
     let path = persistent_path("mv_persist_drop");
     {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("first open");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("");
         exec(&rt, "CREATE TABLE t (id INT)");
         exec(&rt, "CREATE MATERIALIZED VIEW v AS SELECT * FROM t");
         exec(&rt, "DROP MATERIALIZED VIEW v");
-        rt.checkpoint().expect("flush");
+        rt.checkpoint().expect("");
     }
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("reopen");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("");
         let names: Vec<String> = rt
             .materialized_view_metadata()
             .into_iter()
             .map(|m| m.name)
             .collect();
-        assert!(
-            !names.iter().any(|n| n == "v"),
-            "dropped view must not rehydrate, got {names:?}",
-        );
+        assert!(!names.iter().any(|n| n == "v"));
     }
 }

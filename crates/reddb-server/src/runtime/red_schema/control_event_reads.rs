@@ -24,13 +24,10 @@ fn denied(runtime: &RedDBRuntime) -> RedDBError {
 
 impl Snapshot {
     fn grow(&mut self, runtime: &RedDBRuntime, additional: usize) -> RedDBResult<()> {
-        if !self.reservation.try_grow(additional) {
-            return Err(denied(runtime));
-        }
+        crate::bail_if!(!self.reservation.try_grow(additional), denied(runtime));
         self.charged = self.charged.saturating_add(additional);
         Ok(())
     }
-
     fn bytes(&self, record: &UnifiedRecord) -> usize {
         CONTROL_EVENT_COLUMNS
             .iter()
@@ -45,7 +42,6 @@ impl Snapshot {
             .saturating_mul(2usize.saturating_add(self.sort_columns))
             .saturating_add(self.sort_columns.saturating_mul(128))
     }
-
     fn push(&mut self, runtime: &RedDBRuntime, record: UnifiedRecord) -> RedDBResult<()> {
         let bytes = self.bytes(&record);
         self.grow(runtime, bytes)?;
@@ -63,7 +59,6 @@ impl Snapshot {
         self.records.push(record);
         Ok(())
     }
-
     fn prune(&mut self, query: &TableQuery, db: &crate::RedDB, keep: usize) -> RedDBResult<()> {
         let old_capacity = self.records.capacity();
         super::super::join_filter::try_sort_records_by_order_by_with_db(
@@ -180,13 +175,14 @@ pub(super) fn read(
             skipped += 1;
             return Ok(false);
         }
-        if result.records.len() >= cap {
-            return Err(RedDBError::MaterializationLimitExceeded {
+        crate::bail_if!(
+            result.records.len() >= cap,
+            RedDBError::MaterializationLimitExceeded {
                 executor: "control_events",
                 limit: cap,
                 current: result.records.len().saturating_add(1),
-            });
-        }
+            }
+        );
         result.push(runtime, record)?;
         if ordered && result.records.len() >= keep.saturating_mul(2).max(64).min(cap) {
             result.prune(query, db.as_ref(), keep)?;

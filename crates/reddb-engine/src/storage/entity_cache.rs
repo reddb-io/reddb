@@ -38,7 +38,6 @@ impl Shard {
             capacity,
         }
     }
-
     fn get_read(&self, key: u64) -> Option<(String, UnifiedEntity)> {
         let entry = self.entries.get(&key)?;
         if !entry.visited.load(Ordering::Relaxed) {
@@ -46,7 +45,6 @@ impl Shard {
         }
         Some(entry.value.clone())
     }
-
     fn insert(&mut self, key: u64, value: (String, UnifiedEntity)) -> usize {
         if let Some(existing) = self.entries.get_mut(&key) {
             existing.value = value;
@@ -67,7 +65,6 @@ impl Shard {
         self.order.push_back(key);
         evicted
     }
-
     fn evict_one(&mut self) -> usize {
         while !self.order.is_empty() {
             if self.hand >= self.order.len() {
@@ -88,7 +85,6 @@ impl Shard {
         }
         0
     }
-
     fn remove(&mut self, key: u64) -> bool {
         if self.entries.remove(&key).is_some() {
             if let Some(pos) = self.order.iter().position(|&k| k == key) {
@@ -102,7 +98,6 @@ impl Shard {
             false
         }
     }
-
     fn retain<F>(&mut self, mut keep: F)
     where
         F: FnMut(u64, &(String, UnifiedEntity)) -> bool,
@@ -113,7 +108,6 @@ impl Shard {
             self.hand = 0;
         }
     }
-
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -130,7 +124,6 @@ impl EntityCache {
     pub fn new() -> Self {
         Self::with_capacity(DEFAULT_CAPACITY)
     }
-
     pub fn with_capacity(total_capacity: usize) -> Self {
         let per_shard = shard_capacity(total_capacity);
         let shards = std::array::from_fn(|_| RwLock::new(Shard::new(per_shard)));
@@ -141,12 +134,10 @@ impl EntityCache {
             evictions: AtomicU64::new(0),
         }
     }
-
     #[inline]
     fn shard_for(&self, key: u64) -> &RwLock<Shard> {
         &self.shards[(key & SHARD_MASK) as usize]
     }
-
     pub fn get(&self, key: u64) -> Option<(String, UnifiedEntity)> {
         let shard = self.shard_for(key).read();
         match shard.get_read(key) {
@@ -160,7 +151,6 @@ impl EntityCache {
             }
         }
     }
-
     pub fn insert(&self, key: u64, value: (String, UnifiedEntity)) {
         let mut shard = self.shard_for(key).write();
         let evicted = shard.insert(key, value);
@@ -168,7 +158,6 @@ impl EntityCache {
             self.evictions.fetch_add(evicted as u64, Ordering::Relaxed);
         }
     }
-
     pub fn remove(&self, key: u64) -> bool {
         let lock = self.shard_for(key);
         {
@@ -179,7 +168,6 @@ impl EntityCache {
         }
         lock.write().remove(key)
     }
-
     pub fn remove_many(&self, keys: impl IntoIterator<Item = u64>) {
         let mut buckets: [Vec<u64>; N_SHARDS] = std::array::from_fn(|_| Vec::new());
         for key in keys {
@@ -205,7 +193,6 @@ impl EntityCache {
             }
         }
     }
-
     pub fn retain<F>(&self, mut keep: F)
     where
         F: FnMut(u64, &(String, UnifiedEntity)) -> bool,
@@ -214,11 +201,9 @@ impl EntityCache {
             shard.write().retain(&mut keep);
         }
     }
-
     pub fn len(&self) -> usize {
         self.shards.iter().map(|s| s.read().entries.len()).sum()
     }
-
     pub fn hit_rate(&self) -> Option<f64> {
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
@@ -229,7 +214,6 @@ impl EntityCache {
             Some(hits as f64 / total as f64)
         }
     }
-
     pub fn stats(&self) -> EntityCacheStats {
         EntityCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -258,7 +242,6 @@ pub struct EntityCacheStats {
 mod tests {
     use super::*;
     use crate::storage::entity::{EntityData, EntityId, EntityKind, NodeData, UnifiedEntity};
-
     fn make_entity(id: u64) -> UnifiedEntity {
         UnifiedEntity::new(
             EntityId::new(id),
@@ -268,43 +251,37 @@ mod tests {
             EntityData::Node(Box::new(NodeData::new())),
         )
     }
-
     #[test]
     fn miss_then_hit_updates_counters() {
         let cache = EntityCache::new();
         assert!(cache.get(42).is_none());
         cache.insert(42, ("col".into(), make_entity(42)));
-        let got = cache.get(42).expect("should hit");
+        let got = cache.get(42).expect("");
         assert_eq!(got.0, "col");
         let stats = cache.stats();
         assert_eq!(stats.hits, 1);
         assert_eq!(stats.misses, 1);
         assert_eq!(cache.hit_rate(), Some(0.5));
     }
-
     #[test]
     fn lru_evicts_oldest_when_shard_full() {
         let cache = EntityCache::with_capacity(32);
         let s = 16;
-
         cache.insert(s, ("c".into(), make_entity(s)));
         cache.insert(s * 2, ("c".into(), make_entity(s * 2)));
         let _ = cache.get(s);
         cache.insert(s * 3, ("c".into(), make_entity(s * 3)));
-
-        assert!(cache.get(s).is_some(), "first key recently used, kept");
-        assert!(cache.get(s * 2).is_none(), "second key was LRU, evicted");
-        assert!(cache.get(s * 3).is_some(), "newest key kept");
+        assert!(cache.get(s).is_some());
+        assert!(cache.get(s * 2).is_none());
+        assert!(cache.get(s * 3).is_some());
         assert!(cache.stats().evictions >= 1);
     }
-
     #[test]
     fn remove_fast_path_skips_write_lock_on_cold_cache() {
         let cache = EntityCache::new();
         assert!(!cache.remove(123));
         assert_eq!(cache.len(), 0);
     }
-
     #[test]
     fn remove_many_handles_mixed_shards() {
         let cache = EntityCache::new();
@@ -315,7 +292,6 @@ mod tests {
         cache.remove_many(0..32);
         assert_eq!(cache.len(), 0);
     }
-
     #[test]
     fn retain_drops_entries_failing_predicate() {
         let cache = EntityCache::new();
@@ -325,7 +301,6 @@ mod tests {
         assert!(cache.get(1).is_some());
         assert!(cache.get(2).is_none());
     }
-
     #[test]
     fn hit_rate_none_until_first_lookup() {
         let cache = EntityCache::new();

@@ -9,18 +9,14 @@ fn definitions_key(table: &str) -> String {
 impl RedDBRuntime {
     fn check_rls_ddl(&self) -> RedDBResult<()> {
         self.check_write(write_gate::WriteKind::Drop)?;
-        if self
-            .inner
-            .transaction_state
-            .in_transaction(super::mvcc::current_connection_id())
-        {
-            return Err(RedDBError::Query(
-                "row policy DDL requires autocommit".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.inner
+                .transaction_state
+                .in_transaction(super::mvcc::current_connection_id()),
+            RedDBError::query("row policy DDL requires autocommit")
+        );
         Ok(())
     }
-
     pub(super) fn restore_rls_definitions(&self, table: &str) -> RedDBResult<()> {
         for (name, sql) in stored_definitions(&self.db().store(), table)? {
             let (mut policy, refused) = decode_definition(table, &name, &sql)?;
@@ -40,25 +36,23 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn store_rls_policy(&self, policy: &CreatePolicyQuery) -> RedDBResult<()> {
         self.check_rls_ddl()?;
-        let sql = policy.source_sql.as_deref().ok_or_else(|| {
-            RedDBError::Query("application row policy requires its defining SQL".into())
-        })?;
+        let sql = policy
+            .source_sql
+            .as_deref()
+            .ok_or_else(|| RedDBError::query("application row policy requires its defining SQL"))?;
         let (decoded, refused) = decode_definition(&policy.table, &policy.name, sql)?;
         if let Some(refused) = refused {
             return Err(RedDBError::Query(refused));
         }
-        if decoded.action != policy.action
-            || decoded.role != policy.role
-            || decoded.target_kind != policy.target_kind
-            || decoded.using != policy.using
-        {
-            return Err(RedDBError::Query(
-                "row policy differs from its defining SQL".into(),
-            ));
-        }
+        crate::bail_if!(
+            decoded.action != policy.action
+                || decoded.role != policy.role
+                || decoded.target_kind != policy.target_kind
+                || decoded.using != policy.using,
+            RedDBError::query("row policy differs from its defining SQL")
+        );
         let store = self.inner.db.snapshot().store();
         let _publication = store.vault_publication_lock.lock();
         let mut definitions = stored_definitions(&store, &policy.table)?;
@@ -72,7 +66,6 @@ impl RedDBRuntime {
         );
         self.publish_definition(&policy.table)
     }
-
     pub(super) fn remove_rls_policy(&self, table: &str, name: &str) -> RedDBResult<bool> {
         self.check_rls_ddl()?;
         let store = self.inner.db.snapshot().store();
@@ -89,7 +82,6 @@ impl RedDBRuntime {
         self.publish_definition(table)?;
         Ok(true)
     }
-
     pub(super) fn clear_dropped_rls_definitions(&self, table: &str) -> RedDBResult<()> {
         if !self.inner.rls_requires_policy.read().contains(table) {
             return Ok(());
@@ -113,10 +105,11 @@ pub(super) fn stored_definitions(
     match store.try_get_storage_metadata(&definitions_key(table))? {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
         Some(Value::Text(encoded)) => ::serde_json::from_str(&encoded)
-            .map_err(|_| RedDBError::Internal(format!("invalid row policy catalog for {table}"))),
-        _ => Err(RedDBError::Internal(format!(
+            .map_err(|_| crate::err!(Internal, "invalid row policy catalog for {table}")),
+        _ => Err(crate::err!(
+            Internal,
             "invalid row policy catalog for {table}"
-        ))),
+        )),
     }
 }
 
@@ -125,8 +118,7 @@ pub(super) fn save_definitions(
     table: &str,
     definitions: &BTreeMap<String, String>,
 ) -> RedDBResult<()> {
-    let encoded = ::serde_json::to_string(definitions)
-        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+    let encoded = ::serde_json::to_string(definitions).map_err(RedDBError::internal)?;
     store.try_set_storage_metadata(
         &definitions_key(table),
         &crate::serde_json::Value::String(encoded),
@@ -158,7 +150,8 @@ fn decode_definition(
             }
         }
     }
-    Err(RedDBError::Internal(format!(
+    Err(crate::err!(
+        Internal,
         "invalid stored row policy {name} on {table}"
-    )))
+    ))
 }

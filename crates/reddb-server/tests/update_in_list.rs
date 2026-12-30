@@ -11,7 +11,7 @@ fn open(path: &Path) -> RedDBRuntime {
     let options = RedDBOptions::persistent(path)
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(true);
-    RedDBRuntime::with_options(options).expect("open")
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn run(runtime: &RedDBRuntime, sql: &str) -> Result<u64, String> {
@@ -43,7 +43,6 @@ impl Random {
         self.0 ^= self.0 << 17;
         self.0 % end
     }
-
     fn list(&mut self, column: &str) -> String {
         let size = [1, 2, 5, 30, 150][self.below(5) as usize];
         let mut values: Vec<String> = (0..size)
@@ -66,7 +65,6 @@ impl Random {
         }
         values.join(", ")
     }
-
     fn condition(&mut self) -> String {
         let column = ["num", "email", "grp", "name"][self.below(4) as usize];
         let list = self.list(column);
@@ -80,7 +78,6 @@ impl Random {
             _ => format!("{column} IN ({list})"),
         }
     }
-
     fn statement(&mut self, next: &mut u64) -> String {
         *next += 1;
         match self.below(12) {
@@ -115,7 +112,7 @@ fn compare(runtime: &RedDBRuntime, random: &mut Random, next: &mut u64, statemen
                 &format!("SELECT num, email, grp, name, n FROM {table} ORDER BY num"),
             )
         };
-        assert_eq!(read("fast"), read("walk"), "after {after}");
+        assert_eq!(read("fast"), read("walk"));
     };
     let mut open = false;
     for step in 0..statements {
@@ -123,7 +120,7 @@ fn compare(runtime: &RedDBRuntime, random: &mut Random, next: &mut u64, statemen
         let fast = run(runtime, &sql.replace("$t", "fast"));
         let walk = run(runtime, &sql.replace("$t", "walk"));
         match (&fast, &walk) {
-            (Ok(fast), Ok(walk)) => assert_eq!(fast, walk, "{sql}"),
+            (Ok(fast), Ok(walk)) => assert_eq!(fast, walk),
             (Err(_), Err(_)) => {}
             other => panic!("{sql}: {other:?}"),
         }
@@ -132,23 +129,23 @@ fn compare(runtime: &RedDBRuntime, random: &mut Random, next: &mut u64, statemen
         }
         match random.below(10) {
             0 if !open => {
-                run(runtime, "BEGIN").expect("begin");
+                run(runtime, "BEGIN").expect("");
                 open = true;
             }
             1 if open => {
-                run(runtime, "ROLLBACK").expect("rollback");
+                run(runtime, "ROLLBACK").expect("");
                 open = false;
                 same_rows("ROLLBACK");
             }
             2 if open => {
-                run(runtime, "COMMIT").expect("commit");
+                run(runtime, "COMMIT").expect("");
                 open = false;
             }
             _ => {}
         }
     }
     if open {
-        run(runtime, "COMMIT").expect("commit");
+        run(runtime, "COMMIT").expect("");
     }
     same_rows("the last statement");
 }
@@ -182,12 +179,12 @@ fn two_tables(path: &Path) {
         );
         assert_eq!(run(&runtime, &sql), Ok(600));
     }
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
 }
 
 #[test]
 fn in_lists_change_the_same_rows_as_a_walk() {
-    let dir = tempfile::tempdir().expect("folder");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("in.rdb");
     two_tables(&path);
     for seed in [1, 2, 3] {
@@ -196,7 +193,7 @@ fn in_lists_change_the_same_rows_as_a_walk() {
         let runtime = open(&path);
         set_current_connection_id(756);
         compare(&runtime, &mut random, &mut next, 120);
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         compare(&runtime, &mut random, &mut next, 120);
         clear_current_connection_id();
     }
@@ -210,7 +207,7 @@ fn in_lists_as_parameters_and_very_long_lists() {
 }
 
 fn check_long_delete(items: i32) {
-    let dir = tempfile::tempdir().expect("folder");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("in.rdb");
     two_tables(&path);
     let runtime = open(&path);
@@ -221,7 +218,7 @@ fn check_long_delete(items: i32) {
                 .map(|done| done.affected_rows)
                 .map_err(|error| error.to_string().replace(table, "$t"))
         });
-        assert_eq!(fast, walk, "{sql}");
+        assert_eq!(fast, walk);
         fast
     };
     let numbers = [5, 5, 599, 7_000].map(Value::Integer);
@@ -260,20 +257,19 @@ fn check_long_delete(items: i32) {
     assert_eq!(read("walk"), before);
     let delete = |len| both(&format!("DELETE FROM $t WHERE num IN ({})", list(len)), &[]);
     let error = delete(16_386).expect_err("16,385 pairs exceed the shared IN budget");
-    assert!(error.contains("max_extra_in_tokens = 32768"), "{error}");
+    assert!(error.contains("max_extra_in_tokens = 32768"));
     for table in ["fast", "walk"] {
-        assert_eq!(read(table), before, "{table} changed after rejection");
+        assert_eq!(read(table), before);
     }
-
     assert_eq!(delete(items), Ok(300));
     for table in ["fast", "walk"] {
-        assert_eq!(read(table), before[..300], "{table} after {items} items");
+        assert_eq!(read(table), before[..300]);
     }
 }
 
 #[test]
 fn clients_that_change_the_same_keys_lose_no_update() {
-    let dir = tempfile::tempdir().expect("folder");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("in.rdb");
     two_tables(&path);
     let runtime = open(&path);
@@ -299,7 +295,7 @@ fn clients_that_change_the_same_keys_lose_no_update() {
                 })
             })
             .collect();
-        clients.into_iter().map(|c| c.join().expect("client")).sum()
+        clients.into_iter().map(|c| c.join().expect("")).sum()
     });
     assert!(changed > 0);
     let count = |sql: &str| rows(&runtime, sql);
@@ -312,7 +308,7 @@ fn clients_that_change_the_same_keys_lose_no_update() {
 
 #[test]
 fn in_lists_keep_to_the_rows_of_the_user() {
-    let dir = tempfile::tempdir().expect("folder");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("in.rdb");
     let runtime = open(&path);
     for sql in [
@@ -335,7 +331,7 @@ fn in_lists_keep_to_the_rows_of_the_user() {
         );
         assert_eq!(run(&runtime, &sql), Ok(200));
     }
-    runtime.flush().expect("checkpoint");
+    runtime.flush().expect("");
     let changed = |table: &str| {
         let found = runtime
             .scan_collection(table, None, 1_000)
@@ -348,7 +344,6 @@ fn in_lists_keep_to_the_rows_of_the_user() {
         };
         found.iter().filter_map(of).count()
     };
-
     set_current_auth_identity("clerk".into(), Role::Write);
     set_current_tenant("acme".into());
     let update = run(

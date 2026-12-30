@@ -28,8 +28,8 @@ fn ids(result: RedDBResult<RuntimeQueryResult>) -> Vec<i64> {
         .iter()
         .map(|row| match row.get("id") {
             Some(Value::Integer(id) | Value::BigInt(id)) => *id,
-            Some(Value::UnsignedInteger(id)) => i64::try_from(*id).expect("small"),
-            other => panic!("expected an id, found {other:?}"),
+            Some(Value::UnsignedInteger(id)) => i64::try_from(*id).expect(""),
+            other => panic!("{other:?}"),
         })
         .collect();
     ids.sort_unstable();
@@ -61,7 +61,7 @@ fn table(runtime: &RedDBRuntime, name: &str, deep: &str, using: &str) {
 
 #[test]
 fn no_statement_reaches_a_row_without_the_object_of_a_policy() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let mut wrong = Vec::new();
     let kinds = [", deep JSON", ""];
     for (kind, deep) in kinds.into_iter().enumerate() {
@@ -104,12 +104,12 @@ fn no_statement_reaches_a_row_without_the_object_of_a_policy() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
 fn a_row_with_the_object_stays_reachable() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for (number, (using, expected)) in [
         ("deep.n NOT IN (10)", vec![1]),
         ("NOT (deep.n = 10)", vec![1]),
@@ -124,8 +124,8 @@ fn a_row_with_the_object_stays_reachable() {
         let name = format!("t{number}");
         table(&runtime, &name, ", deep JSON", using);
         let grouped = format!("SELECT id FROM {name} GROUP BY id");
-        assert_eq!(ids(as_clerk(&runtime, &grouped)), expected, "{using}");
+        assert_eq!(ids(as_clerk(&runtime, &grouped)), expected);
         let deleted = format!("DELETE FROM {name} WHERE id > 0 RETURNING id");
-        assert_eq!(ids(as_clerk(&runtime, &deleted)), expected, "{using}");
+        assert_eq!(ids(as_clerk(&runtime, &deleted)), expected);
     }
 }

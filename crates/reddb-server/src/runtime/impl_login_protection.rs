@@ -58,7 +58,6 @@ impl RedDBRuntime {
         }
         super::execution_context::current_caller_is_privileged()
     }
-
     pub(crate) fn redact_sensitive_config_records(&self, result: &mut UnifiedResult) {
         if !self.may_read_engine_config() {
             result.records.retain(|record| {
@@ -87,13 +86,11 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(crate) fn authorize_red_config_write(&self, key: &str) -> RedDBResult<()> {
         validate_config_key_shape(key)?;
         self.check_managed_config_write_for_set_config(key)?;
         self.check_config_write_privilege(key)
     }
-
     pub(crate) fn authorize_keyed_red_config_write(&self, key: &str) -> RedDBResult<()> {
         validate_config_key_shape(key)?;
         self.check_managed_config_write_for_set_config(key)?;
@@ -102,7 +99,6 @@ impl RedDBRuntime {
             &format!("red.config/{}", key.to_ascii_lowercase()),
         )
     }
-
     pub(crate) fn check_red_config_writes(
         &self,
         writes: &[(String, Option<Value>)],
@@ -122,7 +118,6 @@ impl RedDBRuntime {
             .iter()
             .any(|(key, _)| crate::auth::login_config::setting(key).is_some()))
     }
-
     pub(crate) fn finish_red_config_writes(
         &self,
         writes: &[(String, Option<Value>)],
@@ -147,7 +142,6 @@ impl RedDBRuntime {
             (durability, backup) => durability.or(backup),
         }
     }
-
     pub fn reload_login_settings(&self) {
         let Some(auth_store) = self.auth_store() else {
             return;
@@ -160,7 +154,6 @@ impl RedDBRuntime {
         );
         auth_store.apply_login_settings(resolved);
     }
-
     pub(crate) fn login_settings(&self) -> Vec<crate::auth::login_config::Effective> {
         if let Some(auth_store) = self.auth_store() {
             return auth_store.login_settings().as_ref().clone();
@@ -173,7 +166,6 @@ impl RedDBRuntime {
         )
         .effective
     }
-
     pub(crate) fn audit_red_config_write(&self, key: &str, value: Option<&Value>) {
         use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
         let mut fields = vec![("key".to_string(), Sensitivity::raw(key))];
@@ -201,7 +193,6 @@ impl RedDBRuntime {
             );
         }
     }
-
     pub(crate) fn show_login_settings(
         &self,
         query: &str,
@@ -274,24 +265,17 @@ mod tests {
     use crate::runtime::execution_context::{
         clear_current_auth_identity, set_current_auth_identity,
     };
-
     fn runtime_with_auth() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let runtime = RedDBRuntime::mem();
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         runtime.set_auth_store(Arc::clone(&auth));
         (runtime, auth)
     }
-
     fn effective(auth: &AuthStore, key: &str) -> (String, SettingSource) {
         let settings = auth.login_settings();
-        let setting = settings.iter().find(|s| s.key == key).expect("listed");
+        let setting = settings.iter().find(|s| s.key == key).expect("");
         (setting.value.clone(), setting.source)
     }
-
     #[test]
     fn set_config_applies_login_settings_without_restart() {
         let (runtime, auth) = runtime_with_auth();
@@ -309,7 +293,6 @@ mod tests {
             effective(&auth, "auth.login.ban.max_retry"),
             ("5".to_string(), SettingSource::Default)
         );
-
         let shown = runtime.exec("SHOW CONFIG auth.login.principal");
         let row = shown
             .result
@@ -318,11 +301,10 @@ mod tests {
             .find(|r| {
                 matches!(r.get("key"), Some(Value::Text(k)) if k.as_ref() == "auth.login.principal.burst")
             })
-            .expect("burst row");
+            .expect("");
         assert!(matches!(row.get("value"), Some(Value::Text(v)) if v.as_ref() == "2"));
         assert!(matches!(row.get("source"), Some(Value::Text(v)) if v.as_ref() == "config"));
     }
-
     #[test]
     fn a_setting_that_would_not_require_a_login_is_refused() {
         let (runtime, _auth) = runtime_with_auth();
@@ -330,14 +312,13 @@ mod tests {
             let set = |value: &str| runtime.execute_query(&format!("SET CONFIG {key} = {value}"));
             for value in ["true", "'on'", "1"] {
                 let error = set(value).expect_err(key).to_string();
-                assert!(error.contains("--require-auth"), "{key} = {value}: {error}");
+                assert!(error.contains("--require-auth"));
                 let write = (key.to_string(), Some(Value::text(value)));
-                assert!(runtime.check_red_config_writes(&[write]).is_err(), "{key}");
+                assert!(runtime.check_red_config_writes(&[write]).is_err());
             }
             set("false").expect(key);
         }
     }
-
     #[test]
     fn invalid_values_are_refused_at_set_time() {
         let (runtime, auth) = runtime_with_auth();
@@ -349,7 +330,7 @@ mod tests {
             "SET CONFIG auth.session_ttl_secs = 10",
         ] {
             let error = runtime.execute_query(statement).expect_err(statement);
-            assert!(error.to_string().contains("invalid value"), "{error}");
+            assert!(error.to_string().contains("invalid value"));
         }
         assert_eq!(
             auth.login_guard().config().source.max_retry,
@@ -361,7 +342,6 @@ mod tests {
             .get_config("auth.login.ban.max_retry")
             .is_none());
     }
-
     #[test]
     fn only_admins_change_login_settings() {
         let (runtime, auth) = runtime_with_auth();
@@ -369,16 +349,14 @@ mod tests {
         let refused = runtime.execute_query("SET CONFIG auth.login.principal.burst = 0");
         clear_current_auth_identity();
         let error = refused.expect_err("write role refused");
-        assert!(error.to_string().contains("permission denied"), "{error}");
+        assert!(error.to_string().contains("permission denied"));
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 10);
-
         set_current_auth_identity("root".to_string(), Role::Admin);
         let allowed = runtime.execute_query("SET CONFIG auth.login.principal.burst = 20");
         clear_current_auth_identity();
-        allowed.expect("admin allowed");
+        allowed.expect("");
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 20);
     }
-
     #[test]
     fn session_ttl_is_read_from_config() {
         let (runtime, auth) = runtime_with_auth();
@@ -391,7 +369,6 @@ mod tests {
             ("120".to_string(), SettingSource::Config)
         );
     }
-
     #[test]
     fn changing_limits_mid_flight_keeps_buckets_and_bans() {
         let (runtime, auth) = runtime_with_auth();
@@ -417,7 +394,6 @@ mod tests {
             Err(AuthError::RateLimited(_))
         ));
     }
-
     #[test]
     fn keyed_config_writes_to_red_config_take_the_set_config_gate() {
         use reddb_rql::ast::ConfigCommand;
@@ -430,7 +406,6 @@ mod tests {
             tags: Vec::new(),
         };
         let run = |cmd: &ConfigCommand| runtime.execute_config_command("PUT CONFIG", cmd);
-
         set_current_auth_identity("writer".to_string(), Role::Write);
         let denied = run(&put("backup.destination", Value::text("s3://evil")));
         let denied_delete = run(&ConfigCommand::Delete {
@@ -446,7 +421,6 @@ mod tests {
             .expect_err("write role")
             .to_string()
             .contains("permission denied"));
-
         set_current_auth_identity("root".to_string(), Role::Admin);
         let out_of_range = run(&put(
             "auth.login.principal.burst",
@@ -458,7 +432,7 @@ mod tests {
             .expect_err("bounds")
             .to_string()
             .contains("invalid value"));
-        applied.expect("admin allowed");
+        applied.expect("");
         assert_eq!(auth.login_rate_limiter().config().principal.burst, 7);
     }
 }

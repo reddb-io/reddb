@@ -1,3 +1,4 @@
+use crate::storage::unified::devx::RedDB;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::storage::blockchain::{
@@ -29,7 +30,6 @@ impl ChainTip {
             hash: GENESIS_PREV_HASH,
         }
     }
-
     pub fn next(&self) -> ([u8; 32], u64) {
         let next_height = self.height.map(|h| h + 1).unwrap_or(0);
         (self.hash, next_height)
@@ -56,10 +56,7 @@ pub fn is_chain(store: &UnifiedStore, collection: &str) -> bool {
     try_is_chain(store, collection).unwrap_or(true)
 }
 
-pub fn try_is_chain_for_db(
-    db: &crate::storage::unified::devx::RedDB,
-    collection: &str,
-) -> RedDBResult<bool> {
+pub fn try_is_chain_for_db(db: &RedDB, collection: &str) -> RedDBResult<bool> {
     if let Some(contract) = db.collection_contract_arc(collection) {
         if contract.is_ledger() {
             return Ok(true);
@@ -68,7 +65,7 @@ pub fn try_is_chain_for_db(
     try_is_chain(&db.store(), collection)
 }
 
-pub fn is_chain_for_db(db: &crate::storage::unified::devx::RedDB, collection: &str) -> bool {
+pub fn is_chain_for_db(db: &RedDB, collection: &str) -> bool {
     try_is_chain_for_db(db, collection).unwrap_or(true)
 }
 
@@ -76,9 +73,7 @@ pub fn try_is_chain(store: &UnifiedStore, collection: &str) -> RedDBResult<bool>
     match store.try_get_config(&kind_key(collection))? {
         None => Ok(false),
         Some(Value::Text(kind)) => Ok(kind.as_ref() == CHAIN_KIND_TAG),
-        Some(_) => Err(RedDBError::Query(
-            "invalid persisted collection kind".into(),
-        )),
+        Some(_) => Err(RedDBError::query("invalid persisted collection kind")),
     }
 }
 
@@ -138,9 +133,7 @@ fn visit_chain_rows(
         |entity| {
             let result = match &entity.data {
                 EntityData::Row(row) => consume(row),
-                _ => Err(RedDBError::Query(
-                    "blockchain contains a non-row record".into(),
-                )),
+                _ => Err(RedDBError::query("blockchain contains a non-row record")),
             };
             match result {
                 Ok(()) => true,
@@ -161,9 +154,7 @@ fn chain_row_u64(row: &RowData, field: &str) -> RedDBResult<u64> {
     match row.get_field(field) {
         Some(Value::UnsignedInteger(value)) => Ok(*value),
         Some(Value::Integer(value)) if *value >= 0 => Ok(*value as u64),
-        _ => Err(RedDBError::Query(format!(
-            "invalid blockchain field {field}"
-        ))),
+        _ => Err(crate::err!(Query, "invalid blockchain field {field}")),
     }
 }
 
@@ -172,10 +163,8 @@ fn chain_row_hash(row: &RowData, field: &str) -> RedDBResult<[u8; 32]> {
         Some(Value::Blob(bytes)) => bytes
             .as_slice()
             .try_into()
-            .map_err(|_| RedDBError::Query(format!("invalid blockchain field {field}"))),
-        _ => Err(RedDBError::Query(format!(
-            "invalid blockchain field {field}"
-        ))),
+            .map_err(|_| crate::err!(Query, "invalid blockchain field {field}")),
+        _ => Err(crate::err!(Query, "invalid blockchain field {field}")),
     }
 }
 
@@ -210,7 +199,7 @@ pub fn chain_conflict_error(
         server_now_ms,
         reason.replace('"', "'")
     );
-    crate::api::RedDBError::InvalidOperation(format!("BlockchainConflict:{body}"))
+    crate::err!(InvalidOperation, "BlockchainConflict:{body}")
 }
 
 pub fn now_ms() -> u64 {
@@ -260,17 +249,11 @@ pub fn collect_blocks(store: &UnifiedStore, collection: &str) -> Option<Vec<Bloc
     try_collect_blocks(store, collection).ok().flatten()
 }
 
-pub fn collect_blocks_for_db(
-    db: &crate::storage::unified::devx::RedDB,
-    collection: &str,
-) -> Option<Vec<Block>> {
+pub fn collect_blocks_for_db(db: &RedDB, collection: &str) -> Option<Vec<Block>> {
     try_collect_blocks_for_db(db, collection).ok().flatten()
 }
 
-pub fn try_collect_blocks_for_db(
-    db: &crate::storage::unified::devx::RedDB,
-    collection: &str,
-) -> RedDBResult<Option<Vec<Block>>> {
+pub fn try_collect_blocks_for_db(db: &RedDB, collection: &str) -> RedDBResult<Option<Vec<Block>>> {
     if !try_is_chain_for_db(db, collection)? {
         return Ok(None);
     }
@@ -329,7 +312,7 @@ pub fn verify_chain_outcome(store: &UnifiedStore, collection: &str) -> Option<Ve
 }
 
 pub fn try_verify_chain_outcome_for_db(
-    db: &crate::storage::unified::devx::RedDB,
+    db: &RedDB,
     collection: &str,
 ) -> RedDBResult<Option<VerifyChainOutcome>> {
     let Some(blocks) = try_collect_blocks_for_db(db, collection)? else {
@@ -349,9 +332,10 @@ pub fn try_verify_chain_outcome(
 }
 
 fn verify_collected_blocks(blocks: &[Block]) -> RedDBResult<Option<VerifyChainOutcome>> {
-    if blocks.is_empty() {
-        return Err(RedDBError::Query("blockchain has no genesis block".into()));
-    }
+    crate::bail_if!(
+        blocks.is_empty(),
+        RedDBError::query("blockchain has no genesis block")
+    );
     let checked = blocks.len() as u64;
     Ok(Some(match verify_chain(blocks) {
         VerifyReport::Ok => VerifyChainOutcome {
@@ -409,8 +393,8 @@ pub fn try_is_integrity_broken_persisted(
         None => Ok(None),
         Some(Value::Text(tag)) if tag.as_ref() == INTEGRITY_BROKEN => Ok(Some(true)),
         Some(Value::Text(tag)) if tag.as_ref() == INTEGRITY_OK => Ok(Some(false)),
-        Some(_) => Err(RedDBError::Query(
-            "invalid persisted blockchain integrity flag".into(),
+        Some(_) => Err(RedDBError::query(
+            "invalid persisted blockchain integrity flag",
         )),
     }
 }
@@ -422,7 +406,6 @@ pub fn genesis_fields(timestamp_ms: u64) -> Vec<(String, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn reserved_columns_complete() {
         assert_eq!(RESERVED_COLUMNS.len(), 4);
@@ -431,7 +414,6 @@ mod tests {
         assert!(RESERVED_COLUMNS.contains(&COL_TIMESTAMP));
         assert!(RESERVED_COLUMNS.contains(&COL_HASH));
     }
-
     #[test]
     fn empty_tip_advances_to_genesis_height() {
         let tip = ChainTip::empty();
@@ -439,7 +421,6 @@ mod tests {
         assert_eq!(prev, GENESIS_PREV_HASH);
         assert_eq!(height, 0);
     }
-
     #[test]
     fn tip_with_height_advances_by_one() {
         let tip = ChainTip {
@@ -450,19 +431,17 @@ mod tests {
         assert_eq!(prev, [0xAB; 32]);
         assert_eq!(height, 8);
     }
-
     #[test]
     fn genesis_fields_carry_zero_prev_hash() {
         let fields = genesis_fields(1_700_000_000_000);
         let prev = fields.iter().find(|(k, _)| k == COL_PREV_HASH).unwrap();
         match &prev.1 {
             Value::Blob(b) => assert_eq!(&b[..], &[0u8; 32]),
-            _ => panic!("prev_hash must be Blob"),
+            _ => panic!(),
         }
         let height = fields.iter().find(|(k, _)| k == COL_BLOCK_HEIGHT).unwrap();
         assert_eq!(height.1, Value::UnsignedInteger(0));
     }
-
     #[test]
     fn canonical_payload_is_order_independent() {
         let a = vec![
@@ -475,7 +454,6 @@ mod tests {
         ];
         assert_eq!(canonical_payload(&a), canonical_payload(&b));
     }
-
     #[test]
     fn canonical_payload_skips_reserved_columns() {
         let fields = vec![
@@ -487,7 +465,6 @@ mod tests {
         let s = String::from_utf8(bytes).unwrap();
         assert_eq!(s, "user=alice;");
     }
-
     #[test]
     fn block_hash_matches_recompute() {
         let (fields, hash) =
@@ -503,7 +480,7 @@ mod tests {
         let stored = fields.iter().find(|(k, _)| k == COL_HASH).unwrap();
         match &stored.1 {
             Value::Blob(b) => assert_eq!(&b[..], &hash[..]),
-            _ => panic!("hash must be Blob"),
+            _ => panic!(),
         }
     }
 }

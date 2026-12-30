@@ -92,13 +92,11 @@ impl From<natural::NaturalError> for MultiParseError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_detect_sql() {
         assert_eq!(detect_mode("SELECT * FROM users"), QueryMode::Sql);
         assert_eq!(detect_mode("select name from hosts"), QueryMode::Sql);
     }
-
     #[test]
     fn test_detect_gremlin() {
         assert_eq!(detect_mode("g.V()"), QueryMode::Gremlin);
@@ -108,7 +106,6 @@ mod tests {
         );
         assert_eq!(detect_mode("__.out('knows')"), QueryMode::Gremlin);
     }
-
     #[test]
     fn test_detect_cypher() {
         assert_eq!(
@@ -117,7 +114,6 @@ mod tests {
         );
         assert_eq!(detect_mode("match (n:Host) return n"), QueryMode::Cypher);
     }
-
     #[test]
     fn test_detect_sparql() {
         assert_eq!(
@@ -129,7 +125,6 @@ mod tests {
             QueryMode::Sparql
         );
     }
-
     #[test]
     fn test_detect_path() {
         assert_eq!(
@@ -141,7 +136,6 @@ mod tests {
             QueryMode::Path
         );
     }
-
     #[test]
     fn test_detect_natural() {
         assert_eq!(detect_mode("find all hosts with ssh"), QueryMode::Natural);
@@ -154,7 +148,6 @@ mod tests {
             QueryMode::Natural
         );
     }
-
     #[test]
     fn sql_comments_do_not_change_the_statement_kind() {
         for sql in [
@@ -164,26 +157,22 @@ mod tests {
             "SELECT id -- ?s WHERE {\nFROM users",
             "SELECT '/* not a comment */' AS label FROM users",
         ] {
-            assert_eq!(detect_mode(sql), QueryMode::Sql, "{sql}");
-            assert!(matches!(parse_multi(sql), Ok(QueryExpr::Table(_))), "{sql}");
+            assert_eq!(detect_mode(sql), QueryMode::Sql);
+            assert!(matches!(parse_multi(sql), Ok(QueryExpr::Table(_))));
         }
         for empty in [
             "-- report",
             "/* ?s WHERE { */",
             "/* incomplete SELECT id FROM users",
         ] {
-            assert_eq!(detect_mode(empty), QueryMode::Unknown, "{empty}");
+            assert_eq!(detect_mode(empty), QueryMode::Unknown);
         }
     }
-
     #[test]
     fn sql_keyword_separators_follow_the_lexer() {
         for sep in ["\t", "\n", "\r\n", "/* note */", " -- note\n"] {
             let sql = format!("INSERT{sep}INTO users (id) VALUES (1)");
-            assert!(
-                matches!(parse_multi(&sql), Ok(QueryExpr::Insert(_))),
-                "{sql}"
-            );
+            assert!(matches!(parse_multi(&sql), Ok(QueryExpr::Insert(_))));
             assert_eq!(detect_mode(&format!("SHOW{sep}TABLES")), QueryMode::Sql);
             assert_eq!(
                 detect_mode(&format!("UPDATE{sep}users SET id = 1")),
@@ -196,7 +185,7 @@ mod tests {
             "DELETE FROM t WHERE a = ?x",
             "VECTOR SEARCH v SIMILAR TO [1] WHERE a = '?x :y'",
         ] {
-            assert_eq!(detect_mode(write), QueryMode::Sql, "{write}");
+            assert_eq!(detect_mode(write), QueryMode::Sql);
         }
         assert_eq!(detect_mode("INSERTION INTO t"), QueryMode::Unknown);
         assert_eq!(
@@ -208,7 +197,6 @@ mod tests {
             QueryMode::Sparql
         );
     }
-
     #[test]
     fn leading_comments_preserve_non_sql_modes() {
         for (sql, expected) in [
@@ -219,10 +207,7 @@ mod tests {
         ] {
             let commented = format!("/* ?s */ -- report\n{sql}");
             assert_eq!(detect_mode(&commented), expected);
-            assert!(
-                matches!(parse_multi(&commented), Ok(QueryExpr::Graph(_))),
-                "{sql}"
-            );
+            assert!(matches!(parse_multi(&commented), Ok(QueryExpr::Graph(_))));
         }
         assert_eq!(detect_mode("PATH\tFROM a TO b"), QueryMode::Path);
         assert!(!detect::has_with_prefix("/* tag */ WITHIN 1s SELECT 1"));
@@ -230,38 +215,34 @@ mod tests {
             "-- tag\nWiTh/* tag */t AS (SELECT 1) SELECT * FROM t"
         ));
     }
-
     #[test]
     fn parse_multi_routes_supported_modes_to_query_exprs() {
         assert!(matches!(
-            parse_multi("SELECT * FROM hosts").expect("sql"),
+            parse_multi("SELECT * FROM hosts").expect(""),
             QueryExpr::Table(_)
         ));
         assert!(matches!(
-            parse_multi("g.V().hasLabel('Host').limit(2)").expect("gremlin"),
+            parse_multi("g.V().hasLabel('Host').limit(2)").expect(""),
             QueryExpr::Graph(_)
         ));
         assert!(matches!(
-            parse_multi("SELECT ?s WHERE { ?s :name 'alice' }").expect("sparql"),
+            parse_multi("SELECT ?s WHERE { ?s :name 'alice' }").expect(""),
             QueryExpr::Graph(_)
         ));
         assert!(matches!(
-            parse_multi("find all hosts with ssh").expect("natural"),
+            parse_multi("find all hosts with ssh").expect(""),
             QueryExpr::Graph(_)
         ));
     }
-
     #[test]
     fn parse_multi_surfaces_parse_and_unknown_errors() {
         let err = parse_multi("SELECT * FROM").expect_err("bad SQL should fail");
         assert!(matches!(err, MultiParseError::Parse(_)));
         assert!(err.to_string().starts_with("Parse error:"));
-
         let err = parse_multi("").expect_err("empty should be unknown");
         assert!(matches!(err, MultiParseError::UnknownMode(ref q) if q.is_empty()));
         assert_eq!(err.to_string(), "Unknown query mode for: ");
     }
-
     #[test]
     fn multi_parse_error_display_covers_all_variants() {
         let cases = [
@@ -286,7 +267,6 @@ mod tests {
                 "Unknown query mode for: ???",
             ),
         ];
-
         for (err, expected) in cases {
             assert_eq!(err.to_string(), expected);
         }

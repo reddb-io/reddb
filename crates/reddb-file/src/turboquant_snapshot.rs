@@ -70,7 +70,6 @@ pub fn write_turboquant_snapshot(
         }
     }
     let body_crc = crc32(&body);
-
     let mut head = Vec::with_capacity(TURBOQUANT_SNAPSHOT_HEADER_BYTES);
     head.extend_from_slice(MAGIC);
     head.extend_from_slice(&VERSION.to_le_bytes());
@@ -83,7 +82,6 @@ pub fn write_turboquant_snapshot(
     let head_crc = crc32(&head);
     head.extend_from_slice(&head_crc.to_le_bytes());
     debug_assert_eq!(head.len(), TURBOQUANT_SNAPSHOT_HEADER_BYTES);
-
     {
         let file = File::create(&tmp)?;
         let mut w = BufWriter::new(&file);
@@ -103,13 +101,11 @@ pub fn read_turboquant_snapshot(
 ) -> Result<TurboQuantSnapshotPayload, TurboQuantSnapshotError> {
     let file = File::open(path)?;
     let mut r = BufReader::new(file);
-
     let mut head = [0u8; TURBOQUANT_SNAPSHOT_HEADER_BYTES];
     r.read_exact(&mut head).map_err(|e| match e.kind() {
         io::ErrorKind::UnexpectedEof => TurboQuantSnapshotError::Truncated,
         _ => TurboQuantSnapshotError::Io(e),
     })?;
-
     if &head[0..8] != MAGIC {
         return Err(TurboQuantSnapshotError::BadMagic);
     }
@@ -122,7 +118,6 @@ pub fn read_turboquant_snapshot(
     if head_crc_actual != head_crc_expected {
         return Err(TurboQuantSnapshotError::HeaderCrcMismatch);
     }
-
     let version = u16::from_le_bytes(head[8..10].try_into().unwrap());
     if version != VERSION {
         return Err(TurboQuantSnapshotError::UnsupportedVersion(version));
@@ -132,7 +127,6 @@ pub fn read_turboquant_snapshot(
     let lsn = u64::from_le_bytes(head[24..32].try_into().unwrap());
     let n_vectors = u64::from_le_bytes(head[32..40].try_into().unwrap()) as usize;
     let body_crc_expected = u32::from_le_bytes(head[40..44].try_into().unwrap());
-
     if dim != expected_dim {
         return Err(TurboQuantSnapshotError::DimensionMismatch {
             expected: expected_dim,
@@ -145,7 +139,6 @@ pub fn read_turboquant_snapshot(
             actual: seed,
         });
     }
-
     let record_bytes = 8 + 4 + dim as usize * 4;
     let mut body = vec![0u8; n_vectors * record_bytes];
     r.read_exact(&mut body).map_err(|e| match e.kind() {
@@ -156,7 +149,6 @@ pub fn read_turboquant_snapshot(
     if body_crc_actual != body_crc_expected {
         return Err(TurboQuantSnapshotError::BodyCrcMismatch);
     }
-
     let mut vectors = Vec::with_capacity(n_vectors);
     let mut off = 0usize;
     for _ in 0..n_vectors {
@@ -178,7 +170,6 @@ pub fn read_turboquant_snapshot(
         }
         vectors.push((id, v));
     }
-
     Ok(TurboQuantSnapshotPayload {
         dim,
         seed,
@@ -194,14 +185,12 @@ fn crc32(data: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn tmp(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("reddb-tv-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("c.tv")
     }
-
     #[test]
     fn round_trip_preserves_vectors_in_order() {
         let path = tmp("round-trip");
@@ -217,7 +206,6 @@ mod tests {
         assert_eq!(payload.vectors, vectors);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
-
     #[test]
     fn reads_and_writes_legacy_snapshot_checksums() {
         let legacy = [
@@ -234,7 +222,6 @@ mod tests {
         write_turboquant_snapshot(&path, 2, 123, 42, &payload.vectors).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), legacy);
     }
-
     #[test]
     fn read_rejects_bad_magic() {
         let path = tmp("bad-magic");
@@ -246,7 +233,6 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
-
     #[test]
     fn read_detects_body_crc_corruption() {
         let path = tmp("body-crc");
@@ -260,7 +246,6 @@ mod tests {
         assert!(matches!(err, TurboQuantSnapshotError::BodyCrcMismatch));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
-
     #[test]
     fn read_rejects_dimension_mismatch() {
         let path = tmp("dim");

@@ -239,7 +239,6 @@ fn render_code_list(names: &[&str]) -> String {
 pub fn rql_reference_markdown() -> String {
     let keywords = KEYWORDS;
     let functions = function_names();
-
     let mut out = String::new();
     out.push_str("# RedDB RQL Reference\n\n");
     out.push_str(
@@ -253,7 +252,6 @@ plus auxiliary `red.sketches` synopses and Tier B approximate SQL analytics.\n\n
 and the `reddb-io-types` function catalog. Do not edit by hand — regenerate from \
 the engine.\n\n",
     );
-
     out.push_str(&format!("## Keywords ({})\n\n", keywords.len()));
     out.push_str(
         "RQL recognises the following reserved keywords (case-insensitive at the \
@@ -261,10 +259,8 @@ lexer):\n\n",
     );
     out.push_str(&render_code_list(keywords));
     out.push_str("\n\n");
-
     out.push_str(&format!("## Functions ({})\n\n", functions.len()));
     out.push_str("RQL provides these built-in functions, grouped by kind:\n\n");
-
     for (kind, title) in [
         (FunctionKind::Aggregate, "Aggregate functions"),
         (FunctionKind::Scalar, "Scalar functions"),
@@ -404,108 +400,79 @@ pub fn explain_rql(input: &str) -> RqlExplanation {
 mod tests {
     use super::*;
     use crate::lexer::{Lexer, Token};
-
     #[test]
     fn keywords_are_recognised() {
         for &keyword in KEYWORDS {
             let mut lexer = Lexer::new(keyword);
             let spanned = lexer
                 .next_token()
-                .unwrap_or_else(|err| panic!("keyword {keyword:?} failed to lex: {err:?}"));
-            assert!(
-                !matches!(spanned.token, Token::Ident(_)),
-                "{keyword:?} is in the knowledge catalog but the lexer treats it as a \
-plain identifier — it is not a real RQL keyword"
-            );
+                .unwrap_or_else(|err| panic!("{keyword:?} {err:?}"));
+            assert!(!matches!(spanned.token, Token::Ident(_)));
         }
     }
-
     #[test]
     fn keyword_list_is_sorted_and_unique() {
         let mut sorted = KEYWORDS.to_vec();
         sorted.sort_unstable();
-        assert_eq!(KEYWORDS.to_vec(), sorted, "KEYWORDS must be sorted");
+        assert_eq!(KEYWORDS.to_vec(), sorted);
         sorted.dedup();
-        assert_eq!(
-            sorted.len(),
-            KEYWORDS.len(),
-            "KEYWORDS must not contain duplicates"
-        );
+        assert_eq!(sorted.len(), KEYWORDS.len());
     }
-
     #[test]
     fn non_keyword_lexes_as_identifier() {
         let mut lexer = Lexer::new("not_a_keyword_xyzzy");
-        let spanned = lexer.next_token().expect("lex");
+        let spanned = lexer.next_token().expect("");
         assert!(matches!(spanned.token, Token::Ident(_)));
     }
-
     #[test]
     fn reference_lists_every_function() {
         let reference = rql_reference_markdown();
         for name in function_names() {
-            assert!(
-                reference.contains(&format!("`{name}`")),
-                "function {name:?} from FUNCTION_CATALOG is missing from the generated \
-RQL reference"
-            );
+            assert!(reference.contains(&format!("`{name}`")));
         }
     }
-
     #[test]
     fn reference_lists_every_keyword() {
         let reference = rql_reference_markdown();
         for &keyword in KEYWORDS {
-            assert!(
-                reference.contains(&format!("`{keyword}`")),
-                "keyword {keyword:?} is missing from the generated RQL reference"
-            );
+            assert!(reference.contains(&format!("`{keyword}`")));
         }
     }
-
     #[test]
     fn reference_is_deterministic() {
         assert_eq!(rql_reference_markdown(), rql_reference_markdown());
     }
-
     #[test]
     fn validate_accepts_valid_select() {
         let verdict = validate_rql("SELECT * FROM users");
-        assert!(verdict.valid, "expected valid: {verdict:?}");
+        assert!(verdict.valid);
         assert_eq!(verdict.statement.as_deref(), Some("Table"));
         assert!(verdict.error.is_none());
     }
-
     #[test]
     fn validate_reports_with_clause() {
         let verdict = validate_rql("WITH t AS (SELECT * FROM users) SELECT * FROM t");
-        assert!(verdict.valid, "expected valid: {verdict:?}");
-        assert!(
-            verdict.has_with_clause,
-            "expected has_with_clause: {verdict:?}"
-        );
+        assert!(verdict.valid);
+        assert!(verdict.has_with_clause);
     }
-
     #[test]
     fn validate_rejects_invalid_with_structured_error() {
         let verdict = validate_rql("SELECT * FROM");
-        assert!(!verdict.valid, "expected invalid: {verdict:?}");
+        assert!(!verdict.valid);
         assert!(verdict.statement.is_none());
-        let err = verdict.error.expect("structured error");
-        assert!(!err.message.is_empty(), "message should be populated");
-        assert!(err.line >= 1, "line is 1-indexed: {err:?}");
-        assert!(!err.kind.is_empty(), "kind label should be populated");
+        let err = verdict.error.expect("");
+        assert!(!err.message.is_empty());
+        assert!(err.line >= 1);
+        assert!(!err.kind.is_empty());
     }
-
     #[test]
     fn explain_returns_ast_and_plan() {
         let explanation = explain_rql("SELECT * FROM users WHERE id = 1");
         assert!(explanation.validation.valid);
-        let ast = explanation.ast.expect("ast present");
-        assert!(ast.contains("Table"), "ast should render the query: {ast}");
+        let ast = explanation.ast.expect("");
+        assert!(ast.contains("Table"));
         assert!(explanation.optimized_ast.is_some());
     }
-
     #[test]
     fn explain_on_invalid_omits_ast() {
         let explanation = explain_rql("NOT REAL RQL @@@");
@@ -514,7 +481,6 @@ RQL reference"
         assert!(explanation.optimized_ast.is_none());
         assert!(explanation.applied_passes.is_empty());
     }
-
     #[test]
     fn llms_section_wraps_reference() {
         let section = rql_llms_section();

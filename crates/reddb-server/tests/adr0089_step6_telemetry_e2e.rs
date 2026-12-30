@@ -1,25 +1,3 @@
-//! ADR 0089 Step 6 live multi-node E2E qualification suite — Workload 1 (Regional Telemetry):
-//! 1. `step6_distributed_telemetry_time_bucket_and_histogram_match_reference_oracle`:
-//!    3-node multi-region cluster (`us-east`, `eu-west`, `ap-south`) with a
-//!    multi-range `metrics` table vs a standalone unpartitioned `RedDBRuntime`
-//!    reference oracle. Seeds diverse out-of-order timestamps (including bucket
-//!    boundary edges) and `latency_ms` observations (including `NULL`s and
-//!    values spanning every explicit histogram bucket) across all ranges and
-//!    regions; runs `TIME_BUCKET(5m)` + `COUNT(*)` + `HISTOGRAM_QUANTILE` /
-//!    `HISTOGRAM_MEAN` / `HISTOGRAM_COUNT` over `HISTOGRAM_STATE` via HTTP
-//!    `POST /query` from every region and asserts 100% bucket, count, quantile,
-//!    and mean parity against the reference oracle.
-//! 2. `step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_partial_freshness_when_opted_in`:
-//!    3-node regional telemetry cluster (`RF=1`, regional ownership across
-//!    `us-east`, `eu-west`, `ap-south`). Kills one region's owner with
-//!    `kill_and_release`, verifies HTTP `POST /query` fails closed with HTTP
-//!    `503` when `allow_partial_regions` is omitted or `false`, verifies
-//!    `allow_partial_regions: true` (body and `X-RedDB-Allow-Partial-Regions`
-//!    header) returns HTTP `200` with exact surviving-regions oracle parity and
-//!    `freshness` metadata labeling `completeness: "partial"`,
-//!    `omitted_partitions`, and the missing region, then restarts the killed
-//!    node on its persistent disk and verifies full 3-region coverage returns.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -292,10 +270,7 @@ async fn http_query_json_with_retry(
 }
 
 fn build_telemetry_seed_rows() -> Vec<(i64, String)> {
-    // Unequal bucket weights across 4 five-minute windows:
-    // bucket 0: 30 rows, bucket 1: 20 rows, bucket 2: 40 rows, bucket 3: 30 rows.
     const BUCKET_WEIGHTS: [u64; 12] = [0, 0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3];
-    // Latency table spans all explicit histogram intervals (<10, 10..=50, 50..=100, 100..=500, >500).
     const LATENCIES: [f64; 16] = [
         2.5, 6.0, 9.75, 10.0, 14.5, 28.0, 49.5, 50.0, 62.5, 88.0, 100.0, 145.0, 275.5, 499.0,
         500.0, 725.0,
@@ -303,7 +278,6 @@ fn build_telemetry_seed_rows() -> Vec<(i64, String)> {
     let mut rows = Vec::with_capacity(120);
     for id in 1..=120i64 {
         let idx = usize::try_from(id - 1).expect("positive seed index");
-        // Interleave bucket order so inserts arrive out-of-order across windows.
         let bucket_offset = BUCKET_WEIGHTS[(idx * 5 + 3) % BUCKET_WEIGHTS.len()];
         let intra_bucket_ns = match idx % 5 {
             0 => 0,
@@ -545,7 +519,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         params.lease_safety_margin_ms,
     );
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
     let mut cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -562,19 +535,16 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(level) = params.spread_key {
         cluster_cfg = cluster_cfg.with_spread_key(level);
     }
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("build per-node tokio runtime");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("attach runtime");
-
     let auth_store = Arc::new(AuthStore::new(AuthConfig {
         enabled: false,
         require_auth: false,
@@ -589,12 +559,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -659,7 +627,6 @@ async fn boot_regional_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
         let (listener, port) = bind_free_tcp();
@@ -671,7 +638,6 @@ async fn boot_regional_cluster(
         domains.insert((*node_id).to_owned(), fd);
         listeners.push(((*node_id).to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -694,7 +660,6 @@ async fn boot_regional_cluster(
         .await;
         nodes.push(node);
     }
-
     let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("peer count");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
@@ -718,10 +683,8 @@ async fn step6_distributed_telemetry_time_bucket_and_histogram_match_reference_o
         10_000,
     )
     .await;
-
     let oracle = RedDBRuntime::in_memory().expect("standalone reference oracle");
     exec_sql(&oracle, CREATE_METRICS_SQL).expect("create oracle metrics");
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, CREATE_METRICS_SQL).expect("create cluster metrics");
@@ -729,7 +692,6 @@ async fn step6_distributed_telemetry_time_bucket_and_histogram_match_reference_o
     .await
     .expect("join create cluster metrics");
     sync_all_nodes(&nodes);
-
     let metrics_coll = CollectionId::new("metrics").expect("metrics coll");
     let range_owners: BTreeSet<String> = nodes[0]
         .coordinator
@@ -757,7 +719,6 @@ async fn step6_distributed_telemetry_time_bucket_and_histogram_match_reference_o
         3,
         "metrics range owners must cover all 3 regions: {owner_regions:?}"
     );
-
     let seed_rows = build_telemetry_seed_rows();
     for (_, sql) in &seed_rows {
         exec_sql(&oracle, sql).expect("seed oracle metric row");
@@ -772,7 +733,6 @@ async fn step6_distributed_telemetry_time_bucket_and_histogram_match_reference_o
     .await
     .expect("join cluster seed writes");
     sync_all_nodes(&nodes);
-
     let oracle_rows = extract_telemetry_rows_from_runtime(&oracle, TELEMETRY_AGG_SQL);
     assert_eq!(
         oracle_rows.len(),
@@ -795,9 +755,6 @@ async fn step6_distributed_telemetry_time_bucket_and_histogram_match_reference_o
             && r.mean_ms.is_some()),
         "every bucket must emit valid histogram quantiles and mean"
     );
-
-    // Run distributed telemetry aggregation via HTTP POST /query from every regional node
-    // and assert 100% bucket, count, quantile, and mean parity with the standalone oracle.
     for node in &nodes {
         let region = node_region(&domains, &node.node_id);
         let resp =
@@ -809,7 +766,6 @@ async fn step6_distributed_telemetry_time_bucket_and_histogram_match_reference_o
             &format!("full-cluster telemetry from {} ({region})", node.node_id),
         );
     }
-
     let _ = oracle.graceful_shutdown(false);
     for node in nodes {
         node.kill_and_release().await;
@@ -825,9 +781,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         ("n2", "region=eu-west,zone=eu-west-a,host=h2,disk=d2"),
         ("n3", "region=ap-south,zone=ap-south-a,host=h3,disk=d3"),
     ];
-    // RF=1 regional telemetry keeps each region's ranges local to its regional owner so
-    // killing one region makes its ranges genuinely unreachable while the 2 surviving voters
-    // retain Supervisor Raft quorum.
     let (mut nodes, peers, domains) = boot_regional_cluster(
         dir.path(),
         "step6-telemetry-outage-cluster",
@@ -838,12 +791,10 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         60_000,
     )
     .await;
-
     let full_oracle = RedDBRuntime::in_memory().expect("full reference oracle");
     let surviving_oracle = RedDBRuntime::in_memory().expect("surviving regions reference oracle");
     exec_sql(&full_oracle, CREATE_METRICS_SQL).expect("create full oracle metrics");
     exec_sql(&surviving_oracle, CREATE_METRICS_SQL).expect("create surviving oracle metrics");
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, CREATE_METRICS_SQL).expect("create cluster metrics");
@@ -851,9 +802,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
     .await
     .expect("join create cluster metrics");
     sync_all_nodes(&nodes);
-
-    // Pick a non-leader regional node that owns metrics ranges so killing it keeps the
-    // control-plane leader immediately active and leaves its ranges unreachable.
     let metrics_coll = CollectionId::new("metrics").expect("metrics coll");
     let victim_idx = nodes
         .iter()
@@ -873,7 +821,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
             })
         })
         .expect("a regional node owns metrics ranges");
-
     let victim_id = nodes[victim_idx].node_id.clone();
     let victim_region = node_region(&domains, &victim_id).to_owned();
     let catalog_before = nodes[0].coordinator.catalog_snapshot();
@@ -891,9 +838,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         .filter(|&&r| r != victim_region)
         .map(|&r| r.to_owned())
         .collect();
-
-    // Seed all 120 telemetry rows into cluster and full oracle, and seed ONLY rows mapped to
-    // surviving ranges into `surviving_oracle`.
     let seed_rows = build_telemetry_seed_rows();
     let mut surviving_row_count = 0usize;
     for (id, sql) in &seed_rows {
@@ -911,7 +855,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         surviving_row_count > 0 && surviving_row_count < seed_rows.len(),
         "rows must split across victim and surviving regions: surviving={surviving_row_count}"
     );
-
     let cluster_sqls: Vec<String> = seed_rows.iter().map(|(_, sql)| sql.clone()).collect();
     let rt_seed = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -922,12 +865,9 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
     .await
     .expect("join cluster seed writes");
     sync_all_nodes(&nodes);
-
     let expected_full = extract_telemetry_rows_from_runtime(&full_oracle, TELEMETRY_AGG_SQL);
     let expected_surviving =
         extract_telemetry_rows_from_runtime(&surviving_oracle, TELEMETRY_AGG_SQL);
-
-    // Baseline pre-outage check: full coverage matches full oracle.
     let pre_outage =
         http_query_json_with_retry(nodes[0].runtime.clone(), TELEMETRY_AGG_SQL, None, &[]).await;
     assert_telemetry_parity(
@@ -935,20 +875,13 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         &expected_full,
         "pre-outage full cluster",
     );
-
-    // Kill the victim regional owner and release all file/runtime handles cleanly.
     let victim = nodes.remove(victim_idx);
     let victim_port = victim.grpc_port;
     let victim_path = victim.db_path.clone();
     victim.kill_and_release().await;
-
     wait_for_cluster_ready(&nodes, 1).await;
     sync_all_nodes(&nodes);
-
     let survivor_rt = nodes[0].runtime.clone();
-
-    // 1. Default (omitted allow_partial_regions) and explicit allow_partial_regions=false
-    //    MUST fail closed with HTTP 503.
     let (default_status, default_body) =
         http_post_query(survivor_rt.clone(), TELEMETRY_AGG_SQL, None, &[]).await;
     assert_eq!(
@@ -956,7 +889,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         "omitted allow_partial_regions must fail closed with 503 during region outage: {default_body}"
     );
     assert_eq!(default_body["ok"].as_bool(), Some(false));
-
     let (explicit_false_status, explicit_false_body) =
         http_post_query(survivor_rt.clone(), TELEMETRY_AGG_SQL, Some(false), &[]).await;
     assert_eq!(
@@ -965,9 +897,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
          {explicit_false_body}"
     );
     assert_eq!(explicit_false_body["ok"].as_bool(), Some(false));
-
-    // 2. Opt-in allow_partial_regions=true returns HTTP 200 with exact surviving-regions
-    //    aggregation parity AND explicit partial freshness metadata.
     let (partial_status, partial_body) =
         http_post_query(survivor_rt.clone(), TELEMETRY_AGG_SQL, Some(true), &[]).await;
     assert_eq!(
@@ -981,7 +910,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         &expected_surviving,
         "outage partial telemetry (body allow_partial_regions=true)",
     );
-
     let freshness = partial_body
         .get("freshness")
         .and_then(serde_json::Value::as_object)
@@ -995,7 +923,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         Some("partial"),
         "freshness.completeness must be 'partial': {freshness:?}"
     );
-
     let omitted_partitions = freshness
         .get("omitted_partitions")
         .and_then(serde_json::Value::as_array)
@@ -1031,7 +958,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         omitted_range_ids, victim_range_ids,
         "omitted_partitions must exactly match the killed node's owned ranges"
     );
-
     let regions_meta = freshness
         .get("regions")
         .and_then(serde_json::Value::as_object)
@@ -1068,8 +994,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
             "surviving region `{region}` must be marked present: {present_entry:?}"
         );
     }
-
-    // Also verify opt-in via HTTP header `X-RedDB-Allow-Partial-Regions: true`.
     let (hdr_status, hdr_body) = http_post_query(
         survivor_rt.clone(),
         TELEMETRY_AGG_SQL,
@@ -1090,9 +1014,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         &expected_surviving,
         "outage partial telemetry (X-RedDB-Allow-Partial-Regions header)",
     );
-
-    // 3. Restart the killed regional owner on its exact persistent disk and port,
-    //    then verify full 3-region coverage returns.
     let listener = bind_tcp_with_retry(victim_port).await;
     let restarted = boot_single_node(NodeBootParams {
         cluster_id: "step6-telemetry-outage-cluster".to_owned(),
@@ -1112,12 +1033,9 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
     })
     .await;
     nodes.push(restarted);
-
     wait_for_cluster_ready(&nodes, 2).await;
     wait_for_data_ready(&nodes).await;
     sync_all_nodes(&nodes);
-
-    // Default (strict, allow_partial_regions=false) succeeds again with 100% full oracle parity.
     let recovered_strict =
         http_query_json_with_retry(survivor_rt.clone(), TELEMETRY_AGG_SQL, Some(false), &[]).await;
     assert_telemetry_parity(
@@ -1125,8 +1043,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
         &expected_full,
         "post-restart strict telemetry",
     );
-
-    // Opt-in partial flag also reports full results and complete freshness with zero omitted ranges.
     let recovered_opt_in =
         http_query_json_with_retry(survivor_rt, TELEMETRY_AGG_SQL, Some(true), &[]).await;
     assert_telemetry_parity(
@@ -1154,7 +1070,6 @@ async fn step6_telemetry_region_kill_outage_fails_closed_by_default_and_serves_p
             "post-restart omitted_partitions must be empty: {omitted_after:?}"
         );
     }
-
     let _ = full_oracle.graceful_shutdown(false);
     let _ = surviving_oracle.graceful_shutdown(false);
     for node in nodes {

@@ -34,13 +34,11 @@ impl OddVectors {
             .map(|(column, length)| (table.to_string(), column.clone(), *length))
             .collect()
     }
-
     pub(crate) fn restored(&mut self, columns: Vec<Column>) {
         for column in columns {
             *self.rows.entry(column).or_default() += 1;
         }
     }
-
     pub(crate) fn warnings(&self) -> impl Iterator<Item = String> + '_ {
         self.rows.iter().map(|((table, column, length), rows)| {
             format!(

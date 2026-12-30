@@ -69,7 +69,6 @@ fn assert_shape(config: &ServerCommandConfig, expected: &[TransportKind]) {
     let set = transport_set(config);
     assert_eq!(kinds(config), expected);
     assert_eq!(primary(config), expected.first().copied());
-
     let mut readiness = TransportReadiness::default();
     let listeners: Vec<TcpListener> = set
         .descriptors()
@@ -81,11 +80,10 @@ fn assert_shape(config: &ServerCommandConfig, expected: &[TransportKind]) {
                 &descriptor.bind_addr,
                 descriptor.explicit,
             )
-            .expect("descriptor bind")
-            .expect("free loopback address")
+            .expect("")
+            .expect("")
         })
         .collect();
-
     assert_eq!(listeners.len(), expected.len());
     assert_eq!(
         readiness
@@ -129,12 +127,7 @@ fn dual_transport_set_signals_readiness() {
     let mut dual = config();
     dual.http_bind_addr = Some("127.0.0.1:0".to_string());
     dual.grpc_bind_addr = Some("127.0.0.1:0".to_string());
-
-    assert_eq!(
-        kinds(&dual),
-        vec![TransportKind::Http, TransportKind::Grpc],
-        "descriptor order is HTTP then gRPC"
-    );
+    assert_eq!(kinds(&dual), vec![TransportKind::Http, TransportKind::Grpc]);
     assert_eq!(primary(&dual), Some(TransportKind::Grpc));
 }
 
@@ -165,7 +158,6 @@ fn http_shape_includes_wire_and_postgres_in_readiness() {
     config.http_bind_addr = Some("127.0.0.1:0".to_string());
     config.wire_bind_addr = Some("127.0.0.1:0".to_string());
     config.pg_bind_addr = Some("127.0.0.1:0".to_string());
-
     assert_shape(
         &config,
         &[
@@ -182,7 +174,6 @@ fn grpc_shape_ignores_http_tls_bind() {
     config.grpc_bind_addr = Some("127.0.0.1:0".to_string());
     config.grpc_tls_bind_addr = Some("127.0.0.1:0".to_string());
     config.http_tls_bind_addr = Some("127.0.0.1:0".to_string());
-
     assert_eq!(
         kinds(&config),
         vec![TransportKind::Grpc, TransportKind::GrpcTls]
@@ -196,7 +187,6 @@ fn http_shape_ignores_grpc_tls_bind() {
     config.http_bind_addr = Some("127.0.0.1:0".to_string());
     config.http_tls_bind_addr = Some("127.0.0.1:0".to_string());
     config.grpc_tls_bind_addr = Some("127.0.0.1:0".to_string());
-
     assert_eq!(
         kinds(&config),
         vec![TransportKind::Http, TransportKind::Https]
@@ -213,7 +203,6 @@ fn wire_shapes_carry_only_the_postgres_sibling() {
     wire.http_tls_bind_addr = Some("127.0.0.1:0".to_string());
     wire.grpc_tls_bind_addr = Some("127.0.0.1:0".to_string());
     assert_shape(&wire, &[TransportKind::Wire, TransportKind::Postgres]);
-
     let mut wire_tls = config();
     wire_tls.wire_tls_bind_addr = Some("127.0.0.1:0".to_string());
     wire_tls.pg_bind_addr = Some("127.0.0.1:0".to_string());
@@ -232,7 +221,6 @@ fn only_the_shape_transport_is_primary() {
     config.wire_tls_bind_addr = Some("127.0.0.1:0".to_string());
     config.pg_bind_addr = Some("127.0.0.1:0".to_string());
     config.grpc_tls_bind_addr = Some("127.0.0.1:0".to_string());
-
     let set = transport_set(&config);
     let primaries: Vec<TransportKind> = set
         .descriptors()

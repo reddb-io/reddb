@@ -136,7 +136,6 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
     pub fn new(runtime: &'a P) -> Self {
         Self { runtime }
     }
-
     pub fn neighborhood(
         &self,
         input: GraphNeighborhoodInput,
@@ -149,7 +148,6 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
             input.projection,
         )
     }
-
     pub fn traverse(&self, input: GraphTraversalInput) -> RedDBResult<RuntimeGraphTraversalResult> {
         self.runtime.graph_traverse(
             &input.source,
@@ -160,7 +158,6 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
             input.projection,
         )
     }
-
     pub fn shortest_path(
         &self,
         input: GraphShortestPathInput,
@@ -174,7 +171,6 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
             input.projection,
         )
     }
-
     pub fn components(
         &self,
         input: GraphComponentsInput,
@@ -182,7 +178,6 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
         self.runtime
             .graph_components(input.mode, input.min_size, input.projection)
     }
-
     pub fn centrality(
         &self,
         input: GraphCentralityInput,
@@ -197,7 +192,6 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
             input.projection,
         )
     }
-
     pub fn communities(
         &self,
         input: GraphCommunitiesInput,
@@ -210,7 +204,6 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
             input.projection,
         )
     }
-
     pub fn clustering(
         &self,
         input: GraphClusteringInput,
@@ -218,7 +211,6 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
         self.runtime
             .graph_clustering(input.top_k, input.include_triangles, input.projection)
     }
-
     pub fn personalized_pagerank(
         &self,
         input: GraphPersonalizedPageRankInput,
@@ -232,7 +224,6 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
             input.projection,
         )
     }
-
     pub fn hits(&self, input: GraphHitsInput) -> RedDBResult<RuntimeGraphHitsResult> {
         self.runtime.graph_hits(
             input.top_k,
@@ -241,26 +232,22 @@ impl<'a, P: RuntimeGraphPort + ?Sized> GraphUseCases<'a, P> {
             input.projection,
         )
     }
-
     pub fn cycles(&self, input: GraphCyclesInput) -> RedDBResult<RuntimeGraphCyclesResult> {
         self.runtime
             .graph_cycles(input.max_length, input.max_cycles, input.projection)
     }
-
     pub fn topological_sort(
         &self,
         input: GraphTopologicalSortInput,
     ) -> RedDBResult<RuntimeGraphTopologicalSortResult> {
         self.runtime.graph_topological_sort(input.projection)
     }
-
     pub fn properties(
         &self,
         input: GraphPropertiesInput,
     ) -> RedDBResult<RuntimeGraphPropertiesResult> {
         self.runtime.graph_properties(input.projection)
     }
-
     pub fn resolve_projection(
         &self,
         name: Option<&str>,

@@ -12,11 +12,9 @@ fn n_threads_racing_for_one_lease_yield_exactly_one_winner() {
     let dir = support::temp_data_dir("chaos-lease-race");
     let prefix = dir.to_string_lossy().to_string();
     let store = Arc::new(LeaseStore::new(Arc::new(LocalBackend)).with_prefix(prefix.clone()));
-
     const CONTENDERS: usize = 8;
     let barrier = Arc::new(Barrier::new(CONTENDERS));
     let mut handles = Vec::with_capacity(CONTENDERS);
-
     for i in 0..CONTENDERS {
         let store = Arc::clone(&store);
         let barrier = Arc::clone(&barrier);
@@ -26,15 +24,13 @@ fn n_threads_racing_for_one_lease_yield_exactly_one_winner() {
             store.try_acquire("main", &holder_id, 60_000)
         }));
     }
-
     let mut wins = 0usize;
     let mut held_losses = 0usize;
     let mut race_losses = 0usize;
     let mut other_errs: Vec<String> = Vec::new();
     let mut winner_holder: Option<String> = None;
-
     for h in handles {
-        match h.join().expect("thread panic") {
+        match h.join().expect("") {
             Ok(lease) => {
                 wins += 1;
                 winner_holder = Some(lease.holder_id);
@@ -44,25 +40,10 @@ fn n_threads_racing_for_one_lease_yield_exactly_one_winner() {
             Err(other) => other_errs.push(format!("{other:?}")),
         }
     }
-
-    assert!(
-        other_errs.is_empty(),
-        "no contender should hit unexpected lease errors; got: {other_errs:?}"
-    );
-    assert_eq!(
-        wins, 1,
-        "exactly one contender must win; wins={wins} held={held_losses} race={race_losses}"
-    );
-    assert_eq!(
-        held_losses + race_losses,
-        CONTENDERS - 1,
-        "every loser must report Held or LostRace"
-    );
-    let observed = store.current("main").unwrap().expect("lease present");
-    assert_eq!(
-        Some(observed.holder_id.clone()),
-        winner_holder,
-        "current() must return the same holder we recorded as the winner"
-    );
-    assert_eq!(observed.generation, 1, "first acquire seeds generation 1");
+    assert!(other_errs.is_empty());
+    assert_eq!(wins, 1);
+    assert_eq!(held_losses + race_losses, CONTENDERS - 1);
+    let observed = store.current("main").unwrap().expect("");
+    assert_eq!(Some(observed.holder_id.clone()), winner_holder);
+    assert_eq!(observed.generation, 1);
 }

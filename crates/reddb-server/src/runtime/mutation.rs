@@ -1,3 +1,14 @@
+use crate::application::entity::AppliedEntityMutation;
+use crate::catalog::CollectionModel;
+use crate::catalog::{SubscriptionDescriptor, SubscriptionOperation, SubscriptionTargetKind};
+use crate::replication::cdc::ChangeOperation;
+use crate::runtime::lock_order::{CollectionTopology, TopologyRead, TopologyWrite};
+use crate::runtime::transactional_replication::{PendingPrimaryOutbox, StagedPrimaryOutbox};
+use crate::storage::memory_pools::MemoryPool;
+use crate::storage::unified::store::PendingResultCacheAppend;
+use crate::storage::unified::store::{StoreWalAction, StoreWalCaptureGuard};
+use crate::storage::unified::DeferredStoreWalActions;
+use reddb_rql::ast::PolicyAction;
 use reddb_types::encoding::hex;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,7 +25,7 @@ use reddb_types::Value;
 pub(crate) fn entity_write_error(error: crate::storage::StoreError) -> RedDBError {
     match error {
         crate::storage::StoreError::TooLargeToReplicate { .. } => error.into(),
-        other => RedDBError::Internal(format!("{other:?}")),
+        other => crate::err!(Internal, "{other:?}"),
     }
 }
 
@@ -35,13 +46,12 @@ pub(crate) struct PendingSingleRowCommit {
     pub(crate) fields: Vec<(String, Value)>,
     pub(crate) cdc_item_kind: &'static str,
     pub(crate) suppress_events: bool,
-    pub(crate) wal_pending: Option<crate::storage::unified::store::PendingResultCacheAppend>,
-    pub(crate) wal_actions: Vec<crate::storage::unified::store::StoreWalAction>,
-    pub(crate) primary_outbox:
-        Option<crate::runtime::transactional_replication::PendingPrimaryOutbox>,
+    pub(crate) wal_pending: Option<PendingResultCacheAppend>,
+    pub(crate) wal_actions: Vec<StoreWalAction>,
+    pub(crate) primary_outbox: Option<PendingPrimaryOutbox>,
     pub(crate) already_durable_primary: Option<(u64, u64)>,
     pub(crate) keyed_previous: Option<EntityId>,
-    pub(crate) keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction>,
+    pub(crate) keyed_rollback_before: Option<StoreWalAction>,
     pub(crate) keyed_previous_fields: Option<(EntityId, Vec<(String, Value)>)>,
 }
 
@@ -61,13 +71,13 @@ pub(crate) struct MutationEngine<'rt> {
 }
 
 pub(super) enum RowIndexTopologyGuard<'a> {
-    Read(crate::runtime::lock_order::TopologyRead<'a>),
-    Write(crate::runtime::lock_order::TopologyWrite<'a>),
+    Read(TopologyRead<'a>),
+    Write(TopologyWrite<'a>),
 }
 
 impl<'a> RowIndexTopologyGuard<'a> {
     pub(super) fn for_insert(
-        topology: &'a crate::runtime::lock_order::CollectionTopology,
+        topology: &'a CollectionTopology,
         needs_id_index: impl Fn() -> bool,
     ) -> Self {
         let shared = topology.read();
@@ -80,12 +90,10 @@ impl<'a> RowIndexTopologyGuard<'a> {
         }
         Self::Write(topology.write())
     }
-
     fn is_exclusive(&self) -> bool {
         matches!(self, Self::Write(_))
     }
-
-    fn into_read(self) -> crate::runtime::lock_order::TopologyRead<'a> {
+    fn into_read(self) -> TopologyRead<'a> {
         match self {
             Self::Read(guard) => guard,
             Self::Write(guard) => guard.downgrade(),
@@ -138,17 +146,14 @@ impl<'rt> MutationEngine<'rt> {
             after_admission: None,
         }
     }
-
     pub(crate) fn with_suppress_events(mut self) -> Self {
         self.suppress_events = true;
         self
     }
-
     pub(crate) fn for_keyed_write(mut self, previous: Option<EntityId>) -> Self {
         self.keyed_previous = Some(previous);
         self
     }
-
     pub(crate) fn apply(
         &self,
         collection: String,
@@ -158,7 +163,6 @@ impl<'rt> MutationEngine<'rt> {
         debug_assert!(pending.is_none());
         Ok(result)
     }
-
     pub(crate) fn apply_with_deferred_wal(
         &self,
         collection: String,
@@ -166,7 +170,6 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         self.apply_inner(collection, rows, true)
     }
-
     fn apply_inner(
         &self,
         collection: String,
@@ -179,11 +182,10 @@ impl<'rt> MutationEngine<'rt> {
         self.enforce_tenant_scope(&collection, &mut rows)?;
         let _row_policies = self
             .runtime
-            .prepare_entity_policies(&collection, &[reddb_rql::ast::PolicyAction::Insert])?;
+            .prepare_entity_policies(&collection, &[PolicyAction::Insert])?;
         self.enforce_insert_rls(&collection, &rows)?;
         self.runtime
             .apply_sync_moderation_gate(&collection, &mut rows)?;
-
         let topology_lock = self
             .runtime
             .index_store_ref()
@@ -219,7 +221,6 @@ impl<'rt> MutationEngine<'rt> {
             );
         }
     }
-
     pub(crate) fn apply_columnar_after_contract_unique_deferred(
         &self,
         collection: String,
@@ -242,7 +243,6 @@ impl<'rt> MutationEngine<'rt> {
             },
         )
     }
-
     pub(crate) fn apply_columnar_with_hints(
         &self,
         collection: String,
@@ -252,7 +252,6 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         self.apply_columnar_inner(collection, schema, rows, hints)
     }
-
     fn apply_columnar_inner(
         &self,
         collection: String,
@@ -266,7 +265,6 @@ impl<'rt> MutationEngine<'rt> {
         }
         let has_fk = self.runtime.participates_in_foreign_key(&collection);
         self.runtime.admit_row_insert(&collection)?;
-
         let topology_lock = self
             .runtime
             .index_store_ref()
@@ -311,7 +309,6 @@ impl<'rt> MutationEngine<'rt> {
             );
         }
     }
-
     fn apply_columnar_with_topology(
         &self,
         collection: String,
@@ -323,7 +320,6 @@ impl<'rt> MutationEngine<'rt> {
     ) -> RedDBResult<(MutationResult, Option<PendingSingleRowCommit>)> {
         let n = rows.len();
         let _branch_publication = has_fk.then(|| self.store.vault_publication_lock.lock());
-
         if !hints.skip_standalone_unique {
             self.runtime.enforce_unique_columnar_rows_with_options(
                 &collection,
@@ -332,7 +328,6 @@ impl<'rt> MutationEngine<'rt> {
                 hints.skip_contract_unique,
             )?;
         }
-
         let growth_bytes =
             crate::runtime::memory_admission::estimate_columnar_rows_growth(&schema, &rows);
         let index_growth_bytes = self
@@ -347,16 +342,14 @@ impl<'rt> MutationEngine<'rt> {
         let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
         self.runtime.check_memory_line(&collection, growth_bytes)?;
         let _reservation = self.runtime.admit_non_evictable_growth_lazy(
-            crate::storage::memory_pools::MemoryPool::SegmentArena,
+            MemoryPool::SegmentArena,
             || format!("insert into {collection}"),
             growth_bytes,
         )?;
-
         if topology_guard.is_exclusive() && self.needs_auto_id_index(&collection, &schema) {
             self.create_auto_id_index(&collection);
         }
         let topology_guard = topology_guard.into_read();
-
         let owned_indexed: Option<(Vec<String>, Vec<usize>)> = if hints.indexed_columns.is_some() {
             None
         } else {
@@ -410,7 +403,6 @@ impl<'rt> MutationEngine<'rt> {
                 (Arc::clone(&schema), None)
             }
         };
-
         let current_xid = self
             .runtime
             .write_xid_closing(&collection, None)
@@ -423,7 +415,6 @@ impl<'rt> MutationEngine<'rt> {
         let table_arc: Arc<str> = hints
             .table_arc
             .unwrap_or_else(|| Arc::from(collection.as_str()));
-
         let mut indexed_rows: Vec<Vec<Value>> = if has_secondary_indexes {
             Vec::with_capacity(n)
         } else {
@@ -485,7 +476,6 @@ impl<'rt> MutationEngine<'rt> {
             entity.set_xmin(current_xid);
             entities.push(entity);
         }
-
         if has_fk {
             self.runtime.validate_foreign_key_changes(
                 Some(&collection),
@@ -493,7 +483,6 @@ impl<'rt> MutationEngine<'rt> {
                 &[],
             )?;
         }
-
         if hypertable_ts_col_idx.is_some() {
             crate::runtime::chunk_list::list_chunks_of_new_rows(
                 &self.runtime.db(),
@@ -501,7 +490,6 @@ impl<'rt> MutationEngine<'rt> {
                 &entities,
             );
         }
-
         let publication = self
             .runtime
             .index_store_ref()
@@ -525,12 +513,12 @@ impl<'rt> MutationEngine<'rt> {
                         Ok(staged) => (id, None, Some(staged)),
                         Err(err) => {
                             let _ = self.store.apply_replayed_action(
-                            &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
-                                collection: collection.clone(),
-                                entity_id: id.raw(),
-                            },
-                            true,
-                        );
+                                &StoreWalAction::DeleteEntityRecord {
+                                    collection: collection.clone(),
+                                    entity_id: id.raw(),
+                                },
+                                true,
+                            );
                             return Err(err);
                         }
                     }
@@ -561,13 +549,7 @@ impl<'rt> MutationEngine<'rt> {
                     )
                     .map_err(RedDBError::Internal)
                 {
-                    if let Some(
-                        crate::runtime::transactional_replication::StagedPrimaryOutbox::PendingFsync {
-                            outbox,
-                            ..
-                        },
-                    ) = staged_primary
-                    {
+                    if let Some(StagedPrimaryOutbox::PendingFsync { outbox, .. }) = staged_primary {
                         let _ = self.runtime.finalize_staged_primary_outbox(
                             outbox,
                             Err(crate::storage::unified::StoreError::Io(
@@ -577,7 +559,7 @@ impl<'rt> MutationEngine<'rt> {
                     }
                     let _pub_guard = self.store.vault_publication_lock.lock();
                     let _ = self.store.apply_replayed_action(
-                        &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                        &StoreWalAction::DeleteEntityRecord {
                             collection: collection.clone(),
                             entity_id: id.raw(),
                         },
@@ -588,7 +570,6 @@ impl<'rt> MutationEngine<'rt> {
             }
             drop(publication);
             drop(topology_guard);
-
             if let Some(staged) = staged_primary {
                 let rollback_fields: Vec<(String, Value)> = if has_secondary_indexes {
                     indexed_schema
@@ -600,7 +581,7 @@ impl<'rt> MutationEngine<'rt> {
                     Vec::new()
                 };
                 let pending = match staged {
-                    crate::runtime::transactional_replication::StagedPrimaryOutbox::PendingFsync {
+                    StagedPrimaryOutbox::PendingFsync {
                         wal_pending,
                         wal_actions,
                         outbox,
@@ -618,27 +599,25 @@ impl<'rt> MutationEngine<'rt> {
                         keyed_rollback_before: None,
                         keyed_previous_fields: None,
                     },
-                    crate::runtime::transactional_replication::StagedPrimaryOutbox::AlreadyDurable {
-                        cdc_lsn,
-                        last_lsn,
-                    } => PendingSingleRowCommit {
-                        collection,
-                        id,
-                        fields: rollback_fields,
-                        cdc_item_kind,
-                        suppress_events: self.suppress_events,
-                        wal_pending: None,
-                        wal_actions: Vec::new(),
-                        primary_outbox: None,
-                        already_durable_primary: Some((cdc_lsn, last_lsn)),
-                        keyed_previous: None,
-                        keyed_rollback_before: None,
-                        keyed_previous_fields: None,
-                    },
+                    StagedPrimaryOutbox::AlreadyDurable { cdc_lsn, last_lsn } => {
+                        PendingSingleRowCommit {
+                            collection,
+                            id,
+                            fields: rollback_fields,
+                            cdc_item_kind,
+                            suppress_events: self.suppress_events,
+                            wal_pending: None,
+                            wal_actions: Vec::new(),
+                            primary_outbox: None,
+                            already_durable_primary: Some((cdc_lsn, last_lsn)),
+                            keyed_previous: None,
+                            keyed_rollback_before: None,
+                            keyed_previous_fields: None,
+                        }
+                    }
                 };
                 return Ok((MutationResult { ids: vec![id] }, Some(pending)));
             }
-
             if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
                 let rollback_fields: Vec<(String, Value)> = if has_secondary_indexes {
                     indexed_schema
@@ -668,7 +647,7 @@ impl<'rt> MutationEngine<'rt> {
                 ));
             }
             let lsn = self.runtime.cdc_emit_with_replaced_id(
-                crate::replication::cdc::ChangeOperation::Insert,
+                ChangeOperation::Insert,
                 &collection,
                 id.raw(),
                 cdc_item_kind,
@@ -680,13 +659,11 @@ impl<'rt> MutationEngine<'rt> {
             }
             return Ok((MutationResult { ids: vec![id] }, None));
         }
-
         let (ids, records) =
             self.runtime
                 .add_rows(&collection, cdc_item_kind, n, false, None, || {
                     self.store_batch(&collection, entities)
                 })?;
-
         if !hypertable_timestamps.is_empty() {
             let db_snap = self.runtime.db();
             let registry = db_snap.hypertables();
@@ -694,7 +671,6 @@ impl<'rt> MutationEngine<'rt> {
                 let _ = registry.route(&collection, ts_ns);
             }
         }
-
         if ci_enabled {
             for &id in &ids {
                 if let Some(entity) = self.store.get(&collection, id) {
@@ -705,7 +681,6 @@ impl<'rt> MutationEngine<'rt> {
             }
         }
         drop(_branch_publication);
-
         if has_secondary_indexes {
             self.runtime
                 .index_store_ref()
@@ -727,10 +702,8 @@ impl<'rt> MutationEngine<'rt> {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &ids, &lsns)?;
         }
-
         Ok((MutationResult { ids }, None))
     }
-
     fn enforce_tenant_scope(&self, collection: &str, rows: &mut [MutationRow]) -> RedDBResult<()> {
         if self.runtime.tenant_column(collection).is_none() {
             return Ok(());
@@ -740,7 +713,6 @@ impl<'rt> MutationEngine<'rt> {
         }
         Ok(())
     }
-
     fn enforce_insert_rls(&self, collection: &str, rows: &[MutationRow]) -> RedDBResult<()> {
         if !crate::runtime::execution_context::row_policies_limit_caller()
             || !crate::runtime::rls_injection::rls_is_enabled(self.runtime, collection)
@@ -752,24 +724,18 @@ impl<'rt> MutationEngine<'rt> {
         }
         Ok(())
     }
-
     pub(super) fn check_insert_row_policy(
         &self,
         collection: &str,
         fields: &[(String, Value)],
     ) -> RedDBResult<()> {
-        if !self.proposed_row_passes_policy(
-            collection,
-            fields,
-            reddb_rql::ast::PolicyAction::Insert,
-        )? {
-            return Err(RedDBError::Query(format!(
-                "insert into collection '{collection}' denied by row-level security"
-            )));
-        }
+        crate::bail_if!(
+            !self.proposed_row_passes_policy(collection, fields, PolicyAction::Insert,)?,
+            Query,
+            "insert into collection '{collection}' denied by row-level security"
+        );
         Ok(())
     }
-
     pub(super) fn proposed_row_passes_policy(
         &self,
         collection: &str,
@@ -793,7 +759,6 @@ impl<'rt> MutationEngine<'rt> {
             &entity,
         )
     }
-
     fn apply_with_topology(
         &self,
         collection: String,
@@ -815,7 +780,6 @@ impl<'rt> MutationEngine<'rt> {
         } else {
             self.runtime.enforce_unique_rows(&collection, &rows)?;
         }
-
         let growth_bytes = rows
             .iter()
             .map(|row| crate::runtime::memory_admission::estimate_row_growth(&row.fields))
@@ -828,11 +792,10 @@ impl<'rt> MutationEngine<'rt> {
         let growth_bytes = growth_bytes.saturating_add(index_growth_bytes);
         self.runtime.check_memory_line(&collection, growth_bytes)?;
         let _reservation = self.runtime.admit_non_evictable_growth(
-            crate::storage::memory_pools::MemoryPool::SegmentArena,
+            MemoryPool::SegmentArena,
             &format!("insert into {collection}"),
             growth_bytes,
         )?;
-
         #[cfg(test)]
         if let Some(hook) = self.after_admission {
             hook();
@@ -849,7 +812,6 @@ impl<'rt> MutationEngine<'rt> {
                 .map(|res| (res, None)),
         }
     }
-
     fn append_one(
         &self,
         collection: String,
@@ -886,7 +848,6 @@ impl<'rt> MutationEngine<'rt> {
         if versioned {
             self.runtime.stamp_vcs_creation(&collection, &mut entity)?;
         }
-
         if self.runtime.participates_in_foreign_key(&collection) {
             self.runtime.validate_foreign_key_changes(
                 Some(&collection),
@@ -935,8 +896,7 @@ impl<'rt> MutationEngine<'rt> {
             && (self.runtime.can_fuse_autocommit_primary_insert()
                 || self.store.wal_lane_count() > 0
                 || self.store.config().embedded_wal_path.is_some());
-        let mut keyed_rollback_before: Option<crate::storage::unified::store::StoreWalAction> =
-            None;
+        let mut keyed_rollback_before: Option<StoreWalAction> = None;
         let mut records = None;
         let (id, deferred_wal, staged_primary) = if can_defer_plain_wal {
             if self.runtime.can_fuse_autocommit_primary_insert() {
@@ -955,7 +915,7 @@ impl<'rt> MutationEngine<'rt> {
                     Ok(staged) => (id, None, Some(staged)),
                     Err(err) => {
                         let _ = self.store.apply_replayed_action(
-                            &crate::storage::unified::store::StoreWalAction::DeleteEntityRecord {
+                            &StoreWalAction::DeleteEntityRecord {
                                 collection: collection.clone(),
                                 entity_id: id.raw(),
                             },
@@ -1014,7 +974,7 @@ impl<'rt> MutationEngine<'rt> {
                     .map_err(entity_write_error)?;
                 let id = staged.id;
                 let rollback_before = staged.rollback_before;
-                let mut actions = crate::storage::unified::DeferredStoreWalActions::default();
+                let mut actions = DeferredStoreWalActions::default();
                 for action in staged.wal_actions {
                     actions.push(action);
                 }
@@ -1030,7 +990,7 @@ impl<'rt> MutationEngine<'rt> {
                             id,
                             rollback_before.as_ref(),
                         );
-                        return Err(RedDBError::Internal(format!("{err:?}")));
+                        crate::bail!(Internal, "{err:?}");
                     }
                 }
             }
@@ -1061,13 +1021,11 @@ impl<'rt> MutationEngine<'rt> {
             records = logged;
             (ids[0], None, None)
         };
-
         #[cfg(test)]
         self.runtime.index_store_ref().mutation_test_hook(
             &collection,
             super::index_store::MutationTestPhase::StoragePublished,
         );
-
         drop(branch_publication);
         if let Some((previous, ref fields)) = previous_fields {
             self.runtime
@@ -1088,13 +1046,7 @@ impl<'rt> MutationEngine<'rt> {
                     fields,
                 );
             }
-            if let Some(
-                crate::runtime::transactional_replication::StagedPrimaryOutbox::PendingFsync {
-                    outbox,
-                    ..
-                },
-            ) = staged_primary
-            {
+            if let Some(StagedPrimaryOutbox::PendingFsync { outbox, .. }) = staged_primary {
                 let _ = self.runtime.finalize_staged_primary_outbox(
                     outbox,
                     Err(crate::storage::unified::StoreError::Io(
@@ -1112,10 +1064,9 @@ impl<'rt> MutationEngine<'rt> {
         }
         drop(publication);
         drop(topology_guard);
-
         if let Some(staged) = staged_primary {
             let pending = match staged {
-                crate::runtime::transactional_replication::StagedPrimaryOutbox::PendingFsync {
+                StagedPrimaryOutbox::PendingFsync {
                     wal_pending,
                     wal_actions,
                     outbox,
@@ -1133,27 +1084,25 @@ impl<'rt> MutationEngine<'rt> {
                     keyed_rollback_before,
                     keyed_previous_fields: previous_fields,
                 },
-                crate::runtime::transactional_replication::StagedPrimaryOutbox::AlreadyDurable {
-                    cdc_lsn,
-                    last_lsn,
-                } => PendingSingleRowCommit {
-                    collection,
-                    id,
-                    fields: row.fields,
-                    cdc_item_kind,
-                    suppress_events: self.suppress_events,
-                    wal_pending: None,
-                    wal_actions: Vec::new(),
-                    primary_outbox: None,
-                    already_durable_primary: Some((cdc_lsn, last_lsn)),
-                    keyed_previous: self.keyed_previous.flatten(),
-                    keyed_rollback_before: None,
-                    keyed_previous_fields: None,
-                },
+                StagedPrimaryOutbox::AlreadyDurable { cdc_lsn, last_lsn } => {
+                    PendingSingleRowCommit {
+                        collection,
+                        id,
+                        fields: row.fields,
+                        cdc_item_kind,
+                        suppress_events: self.suppress_events,
+                        wal_pending: None,
+                        wal_actions: Vec::new(),
+                        primary_outbox: None,
+                        already_durable_primary: Some((cdc_lsn, last_lsn)),
+                        keyed_previous: self.keyed_previous.flatten(),
+                        keyed_rollback_before: None,
+                        keyed_previous_fields: None,
+                    }
+                }
             };
             return Ok((MutationResult { ids: vec![id] }, Some(pending)));
         }
-
         if let Some((wal_pending, wal_actions, _unversioned_before)) = deferred_wal {
             return Ok((
                 MutationResult { ids: vec![id] },
@@ -1179,7 +1128,7 @@ impl<'rt> MutationEngine<'rt> {
                 .announce_new_rows(&collection, cdc_item_kind, &[id], records)?
         } else {
             vec![self.runtime.cdc_emit_with_replaced_id(
-                crate::replication::cdc::ChangeOperation::Insert,
+                ChangeOperation::Insert,
                 &collection,
                 id.raw(),
                 cdc_item_kind,
@@ -1190,10 +1139,8 @@ impl<'rt> MutationEngine<'rt> {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &[id], &lsns)?;
         }
-
         Ok((MutationResult { ids: vec![id] }, None))
     }
-
     fn store_batch(
         &self,
         collection: &str,
@@ -1204,15 +1151,14 @@ impl<'rt> MutationEngine<'rt> {
             .store
             .bulk_insert(collection, entities)
             .map_err(entity_write_error)?;
-        if ids.len() != rows {
-            return Err(RedDBError::Internal(format!(
-                "bulk_insert returned {} ids for {rows} rows",
-                ids.len()
-            )));
-        }
+        crate::bail_if!(
+            ids.len() != rows,
+            Internal,
+            "bulk_insert returned {} ids for {rows} rows",
+            ids.len()
+        );
         Ok(ids)
     }
-
     fn append_batch(
         &self,
         collection: String,
@@ -1220,7 +1166,6 @@ impl<'rt> MutationEngine<'rt> {
         topology_guard: crate::runtime::lock_order::TopologyRead<'_>,
     ) -> RedDBResult<MutationResult> {
         let n = rows.len();
-
         let indexed_cols = self
             .runtime
             .index_store_ref()
@@ -1228,7 +1173,6 @@ impl<'rt> MutationEngine<'rt> {
         let has_secondary_indexes = !indexed_cols.is_empty();
         let filter_indexed_fields =
             has_secondary_indexes && !indexed_cols.iter().any(|col| col.contains('.'));
-
         let mut field_snapshots: Vec<Vec<(String, Value)>> = if has_secondary_indexes {
             Vec::with_capacity(n)
         } else {
@@ -1309,7 +1253,6 @@ impl<'rt> MutationEngine<'rt> {
                 }
                 Some((Arc::new(names), None))
             });
-
         for row in rows {
             if has_secondary_indexes {
                 if filter_indexed_fields {
@@ -1360,7 +1303,6 @@ impl<'rt> MutationEngine<'rt> {
             }
             entities.push(entity);
         }
-
         if self.runtime.participates_in_foreign_key(&collection) {
             self.runtime.validate_foreign_key_changes(
                 Some(&collection),
@@ -1383,7 +1325,7 @@ impl<'rt> MutationEngine<'rt> {
                 && !crate::storage::UnifiedStore::deferred_store_wal_capture_active()
             {
                 let pub_guard = self.store.vault_publication_lock.lock();
-                let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+                let capture = StoreWalCaptureGuard::begin(None);
                 Some((pub_guard, capture))
             } else {
                 None
@@ -1455,10 +1397,8 @@ impl<'rt> MutationEngine<'rt> {
             self.runtime
                 .emit_insert_events_for_collection(&collection, &ids, &lsns)?;
         }
-
         Ok(MutationResult { ids })
     }
-
     fn collection_cdc_item_kind_for_fields(
         &self,
         collection: &str,
@@ -1470,14 +1410,12 @@ impl<'rt> MutationEngine<'rt> {
             .collection_contract_arc(collection)
             .map(|contract| contract.declared_model)
         {
-            Some(crate::catalog::CollectionModel::KV)
-            | Some(crate::catalog::CollectionModel::VAULT) => "kv",
-            Some(crate::catalog::CollectionModel::Document) => "document",
+            Some(CollectionModel::KV) | Some(CollectionModel::VAULT) => "kv",
+            Some(CollectionModel::Document) => "document",
             _ if fields.is_some_and(Self::row_fields_are_kv) => "kv",
             _ => "row",
         }
     }
-
     fn row_fields_are_kv(fields: &[(String, Value)]) -> bool {
         fields.len() == 2
             && fields
@@ -1487,7 +1425,6 @@ impl<'rt> MutationEngine<'rt> {
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("value"))
     }
-
     fn maybe_auto_index_id(&self, collection: &str, fields: &[(String, Value)]) {
         let index_store = self.runtime.index_store_ref();
         if !index_store.needs_auto_id_index(collection, fields, self.store.config().auto_index_id) {
@@ -1495,13 +1432,11 @@ impl<'rt> MutationEngine<'rt> {
         }
         self.create_auto_id_index(collection);
     }
-
     fn needs_auto_id_index(&self, collection: &str, schema: &[String]) -> bool {
         self.runtime
             .index_store_ref()
             .needs_auto_id_index_for_schema(collection, schema, self.store.config().auto_index_id)
     }
-
     fn create_auto_id_index(&self, collection: &str) {
         let index_store = self.runtime.index_store_ref();
         let columns = vec!["id".to_string()];
@@ -1522,7 +1457,7 @@ impl<'rt> MutationEngine<'rt> {
             return;
         }
         let descriptor = super::index_store::RegisteredIndex {
-            name: "idx_id".to_string(),
+            name: "idx_id".into(),
             collection: collection.to_string(),
             columns,
             method: super::index_store::IndexMethodKind::Hash,
@@ -1569,18 +1504,12 @@ pub(crate) fn enforce_tenant_fields(
                 if let Some(active) = active_tenant.as_deref() {
                     let explicit =
                         crate::runtime::impl_dml_support::dotted_tenant_text(value, tail)?;
-                    if explicit.as_deref() != Some(active) {
-                        return Err(RedDBError::Query(format!(
-                            "tenant discriminator '{tenant_column}' must match active tenant '{active}'"
-                        )));
-                    }
+                    crate::bail_if!(explicit.as_deref() != Some(active), Query, "tenant discriminator '{tenant_column}' must match active tenant '{active}'");
                 }
             }
             Some((_, value)) => {
                 let Some(active) = active_tenant.as_deref() else {
-                    return Err(RedDBError::Query(format!(
-                        "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
-                    )));
+                    crate::bail!(Query, "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'");
                 };
                 *value = crate::runtime::impl_dml_support::merge_dotted_tenant(
                     value.clone(),
@@ -1590,9 +1519,7 @@ pub(crate) fn enforce_tenant_fields(
             }
             None => {
                 let Some(active) = active_tenant.as_deref() else {
-                    return Err(RedDBError::Query(format!(
-                        "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
-                    )));
+                    crate::bail!(Query, "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'");
                 };
                 fields.push((
                     root.to_string(),
@@ -1606,7 +1533,6 @@ pub(crate) fn enforce_tenant_fields(
         }
         return Ok(());
     }
-
     match fields
         .iter()
         .position(|(name, _)| name.eq_ignore_ascii_case(&tenant_column))
@@ -1616,18 +1542,14 @@ pub(crate) fn enforce_tenant_fields(
                 match &fields[index].1 {
                     Value::Text(value) if value.as_ref() == active => {}
                     _ => {
-                        return Err(RedDBError::Query(format!(
-                            "tenant discriminator '{tenant_column}' must match active tenant '{active}'"
-                        )))
+                        crate::bail!(Query, "tenant discriminator '{tenant_column}' must match active tenant '{active}'")
                     }
                 }
             }
         }
         None => {
             let Some(active) = active_tenant.as_deref() else {
-                return Err(RedDBError::Query(format!(
-                    "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'"
-                )));
+                crate::bail!(Query, "insert into tenant-scoped collection '{collection}' requires tenant discriminator '{tenant_column}'");
             };
             fields.push((tenant_column, Value::text(active)));
         }
@@ -1692,7 +1614,7 @@ impl crate::RedDBRuntime {
             cdc_lsn
         } else {
             self.cdc_emit_with_replaced_id(
-                crate::replication::cdc::ChangeOperation::Insert,
+                ChangeOperation::Insert,
                 &pending.collection,
                 pending.id.raw(),
                 pending.cdc_item_kind,
@@ -1704,7 +1626,6 @@ impl crate::RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn emit_insert_events_for_collection(
         &self,
         collection: &str,
@@ -1714,20 +1635,17 @@ impl crate::RedDBRuntime {
         if ids.is_empty() {
             return Ok(());
         }
-        if ids.len() != lsns.len() {
-            return Err(RedDBError::Internal(format!(
-                "insert event emission expected {} LSNs, got {}",
-                ids.len(),
-                lsns.len()
-            )));
-        }
-
-        let subscriptions =
-            self.event_subscriptions(collection, crate::catalog::SubscriptionOperation::Insert);
+        crate::bail_if!(
+            ids.len() != lsns.len(),
+            Internal,
+            "insert event emission expected {} LSNs, got {}",
+            ids.len(),
+            lsns.len()
+        );
+        let subscriptions = self.event_subscriptions(collection, SubscriptionOperation::Insert);
         if subscriptions.is_empty() {
             return Ok(());
         }
-
         let store = self.db().store();
         let stored = super::record_search::StoredRows::of(&self.db(), collection);
         for (&id, &lsn) in ids.iter().zip(lsns) {
@@ -1765,7 +1683,6 @@ impl crate::RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn collection_has_delete_subscriptions(&self, collection: &str) -> bool {
         let Some(contract) = self.db().collection_contract_arc(collection) else {
             return false;
@@ -1773,27 +1690,22 @@ impl crate::RedDBRuntime {
         contract.subscriptions.iter().any(|s| {
             s.enabled
                 && (s.ops_filter.is_empty()
-                    || s.ops_filter
-                        .contains(&crate::catalog::SubscriptionOperation::Delete))
+                    || s.ops_filter.contains(&SubscriptionOperation::Delete))
         })
     }
-
     pub(crate) fn emit_update_events_for_collection(
         &self,
         collection: &str,
-        applied: &[crate::application::entity::AppliedEntityMutation],
+        applied: &[AppliedEntityMutation],
         lsns: &[u64],
     ) -> RedDBResult<()> {
         if applied.is_empty() {
             return Ok(());
         }
-
-        let subscriptions =
-            self.event_subscriptions(collection, crate::catalog::SubscriptionOperation::Update);
+        let subscriptions = self.event_subscriptions(collection, SubscriptionOperation::Update);
         if subscriptions.is_empty() {
             return Ok(());
         }
-
         let stored = super::record_search::StoredRows::of(&self.db(), collection);
         for (mutation, &lsn) in applied.iter().zip(lsns) {
             let entity = stored.read(&mutation.entity);
@@ -1826,7 +1738,6 @@ impl crate::RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn emit_delete_events_for_collection(
         &self,
         collection: &str,
@@ -1837,22 +1748,17 @@ impl crate::RedDBRuntime {
         if deleted_ids.is_empty() {
             return Ok(());
         }
-
-        let subscriptions =
-            self.event_subscriptions(collection, crate::catalog::SubscriptionOperation::Delete);
+        let subscriptions = self.event_subscriptions(collection, SubscriptionOperation::Delete);
         if subscriptions.is_empty() {
             return Ok(());
         }
-
         let kind = match self
             .db()
             .collection_contract_arc(collection)
             .map(|contract| contract.declared_model)
         {
-            Some(crate::catalog::CollectionModel::Document) => "document",
-            Some(crate::catalog::CollectionModel::KV | crate::catalog::CollectionModel::VAULT) => {
-                "kv"
-            }
+            Some(CollectionModel::Document) => "document",
+            Some(CollectionModel::KV | CollectionModel::VAULT) => "kv",
             _ => "row",
         };
         for (&id, &lsn) in deleted_ids.iter().zip(lsns) {
@@ -1889,7 +1795,7 @@ impl crate::RedDBRuntime {
 
 pub(crate) fn emit_subscription_event(
     runtime: &crate::RedDBRuntime,
-    subscription: &crate::catalog::SubscriptionDescriptor,
+    subscription: &SubscriptionDescriptor,
     source_collection: &str,
     op: &str,
     key: Option<String>,
@@ -1897,10 +1803,10 @@ pub(crate) fn emit_subscription_event(
 ) -> RedDBResult<()> {
     let target = effective_queue_name(subscription);
     match subscription.target_kind {
-        crate::catalog::SubscriptionTargetKind::Queue => {
+        SubscriptionTargetKind::Queue => {
             runtime.enqueue_event_payload(&target, payload).map(|_| ())
         }
-        crate::catalog::SubscriptionTargetKind::Stream => {
+        SubscriptionTargetKind::Stream => {
             let mut hdr = JsonMap::new();
             hdr.insert(
                 "source".to_string(),
@@ -1923,9 +1829,7 @@ pub(crate) fn emit_subscription_event(
     }
 }
 
-pub(crate) fn effective_queue_name(
-    subscription: &crate::catalog::SubscriptionDescriptor,
-) -> String {
+pub(crate) fn effective_queue_name(subscription: &SubscriptionDescriptor) -> String {
     if !subscription.all_tenants {
         if let Some(tenant) = crate::runtime::impl_core::current_tenant() {
             return format!("{tenant}__{}", subscription.target_queue);
@@ -1958,7 +1862,7 @@ pub(crate) fn backfill_event_payload(
     let subject_id = event_subject_id(after, redact_fields, raw_entity_id);
     let event_id = backfill_event_id(collection, &subject_id, subscription_id);
     object.insert("event_id".to_string(), JsonValue::String(event_id.clone()));
-    object.insert("op".to_string(), JsonValue::String("insert".to_string()));
+    object.insert("op".to_string(), JsonValue::String("insert".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),
@@ -1983,7 +1887,7 @@ pub(crate) fn backfill_event_payload(
         redact_json_object(after.clone(), redact_fields, kind),
     );
     let bytes = crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode backfill event payload: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "encode backfill event payload: {err}"))?;
     Ok((event_id, bytes))
 }
 
@@ -2007,7 +1911,7 @@ fn insert_event_payload(
             "insert",
         )),
     );
-    object.insert("op".to_string(), JsonValue::String("insert".to_string()));
+    object.insert("op".to_string(), JsonValue::String("insert".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),
@@ -2031,7 +1935,7 @@ fn insert_event_payload(
         redact_json_object(after.clone(), redact_fields, kind),
     );
     crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode insert event payload: {err}")))
+        .map_err(|err| crate::err!(Internal, "encode insert event payload: {err}"))
 }
 
 fn deterministic_event_id(collection: &str, id: &str, lsn: u64, op: &str) -> String {
@@ -2060,15 +1964,13 @@ pub(crate) fn event_item_kind_for_entity(
         EntityData::Edge(_) => return "edge",
         _ => {}
     }
-
     match runtime
         .db()
         .collection_contract(collection)
         .map(|contract| contract.declared_model)
     {
-        Some(crate::catalog::CollectionModel::Document) => "document",
-        Some(crate::catalog::CollectionModel::KV)
-        | Some(crate::catalog::CollectionModel::VAULT) => "kv",
+        Some(CollectionModel::Document) => "document",
+        Some(CollectionModel::KV) | Some(CollectionModel::VAULT) => "kv",
         _ => "row",
     }
 }
@@ -2141,7 +2043,7 @@ fn redact_json_object(mut value: JsonValue, redact_fields: &[String], kind: &str
 }
 
 fn redacted_value() -> JsonValue {
-    JsonValue::String("[REDACTED]".to_string())
+    JsonValue::String("[REDACTED]".into())
 }
 
 fn redact_path(value: &mut JsonValue, path: &str) {
@@ -2329,12 +2231,9 @@ fn build_table_entity_shared(
 ) -> UnifiedEntity {
     let id = store.next_entity_id();
     let kind = EntityKind::TableRow { table, row_id: 0 };
-
     let mut row = RowData::new(Vec::new());
     row.named = Some(Box::new(fields.into_iter().collect()));
-
     let mut entity = UnifiedEntity::new(id, kind, EntityData::Row(row));
-
     for node_ref in node_links {
         entity.add_cross_ref(CrossRef::new(
             id,
@@ -2351,7 +2250,6 @@ fn build_table_entity_shared(
             RefType::RowToVector,
         ));
     }
-
     entity
 }
 
@@ -2359,9 +2257,7 @@ pub(crate) fn entity_row_json(entity: &UnifiedEntity) -> JsonValue {
     table_row_after_json(entity)
 }
 
-fn build_update_before_json(
-    mutation: &crate::application::entity::AppliedEntityMutation,
-) -> JsonValue {
+fn build_update_before_json(mutation: &AppliedEntityMutation) -> JsonValue {
     if mutation.modified_columns.is_empty() {
         return JsonValue::Object(JsonMap::new());
     }
@@ -2436,7 +2332,7 @@ fn update_event_payload(
             "update",
         )),
     );
-    object.insert("op".to_string(), JsonValue::String("update".to_string()));
+    object.insert("op".to_string(), JsonValue::String("update".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),
@@ -2463,7 +2359,7 @@ fn update_event_payload(
         redact_json_object(after.clone(), redact_fields, kind),
     );
     crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode update event payload: {err}")))
+        .map_err(|err| crate::err!(Internal, "encode update event payload: {err}"))
 }
 
 pub(crate) fn emit_truncate_event_for_collection(
@@ -2483,12 +2379,7 @@ pub(crate) fn emit_truncate_event_for_collection(
     if subscriptions.is_empty() {
         return Ok(());
     }
-    let lsn = runtime.cdc_emit(
-        crate::replication::cdc::ChangeOperation::Delete,
-        collection,
-        0,
-        "truncate",
-    )?;
+    let lsn = runtime.cdc_emit(ChangeOperation::Delete, collection, 0, "truncate")?;
     for subscription in &subscriptions {
         let payload = truncate_event_payload(collection, lsn, entities_count)?;
         emit_subscription_event(
@@ -2520,12 +2411,7 @@ pub(crate) fn emit_collection_dropped_event_for_collection(
     if subscriptions.is_empty() {
         return Ok(());
     }
-    let lsn = runtime.cdc_emit(
-        crate::replication::cdc::ChangeOperation::Delete,
-        collection,
-        0,
-        "collection_dropped",
-    )?;
+    let lsn = runtime.cdc_emit(ChangeOperation::Delete, collection, 0, "collection_dropped")?;
     for subscription in &subscriptions {
         let payload = collection_dropped_event_payload(collection, lsn, final_entities_count)?;
         emit_subscription_event(
@@ -2548,7 +2434,7 @@ fn truncate_event_payload(collection: &str, lsn: u64, entities_count: u64) -> Re
             collection, "truncate", lsn, "truncate",
         )),
     );
-    object.insert("op".to_string(), JsonValue::String("truncate".to_string()));
+    object.insert("op".to_string(), JsonValue::String("truncate".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),
@@ -2569,7 +2455,7 @@ fn truncate_event_payload(collection: &str, lsn: u64, entities_count: u64) -> Re
         JsonValue::Number(entities_count as f64),
     );
     crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode truncate event payload: {err}")))
+        .map_err(|err| crate::err!(Internal, "encode truncate event payload: {err}"))
 }
 
 fn collection_dropped_event_payload(
@@ -2589,7 +2475,7 @@ fn collection_dropped_event_payload(
     );
     object.insert(
         "op".to_string(),
-        JsonValue::String("collection_dropped".to_string()),
+        JsonValue::String("collection_dropped".into()),
     );
     object.insert(
         "collection".to_string(),
@@ -2610,9 +2496,8 @@ fn collection_dropped_event_payload(
         "final_entities_count".to_string(),
         JsonValue::Number(final_entities_count as f64),
     );
-    crate::json::to_vec(&JsonValue::Object(object)).map_err(|err| {
-        RedDBError::Internal(format!("encode collection_dropped event payload: {err}"))
-    })
+    crate::json::to_vec(&JsonValue::Object(object))
+        .map_err(|err| crate::err!(Internal, "encode collection_dropped event payload: {err}"))
 }
 
 fn delete_event_payload(
@@ -2635,7 +2520,7 @@ fn delete_event_payload(
             "delete",
         )),
     );
-    object.insert("op".to_string(), JsonValue::String("delete".to_string()));
+    object.insert("op".to_string(), JsonValue::String("delete".into()));
     object.insert(
         "collection".to_string(),
         JsonValue::String(collection.to_string()),
@@ -2659,7 +2544,7 @@ fn delete_event_payload(
     );
     object.insert("after".to_string(), JsonValue::Null);
     crate::json::to_vec(&JsonValue::Object(object))
-        .map_err(|err| RedDBError::Internal(format!("encode delete event payload: {err}")))
+        .map_err(|err| crate::err!(Internal, "encode delete event payload: {err}"))
 }
 
 #[cfg(test)]

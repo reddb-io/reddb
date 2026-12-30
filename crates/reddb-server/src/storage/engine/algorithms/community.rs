@@ -32,7 +32,6 @@ impl CommunitiesResult {
     pub fn largest(&self) -> Option<&Community> {
         self.communities.first()
     }
-
     pub fn community_of(&self, node_id: &str) -> Option<&Community> {
         self.communities
             .iter()
@@ -44,15 +43,12 @@ impl LabelPropagation {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn max_iterations(mut self, max: usize) -> Self {
         self.max_iterations = max;
         self
     }
-
     pub fn run(&self, graph: &GraphStore) -> CommunitiesResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-
         if nodes.is_empty() {
             return CommunitiesResult {
                 communities: Vec::new(),
@@ -62,10 +58,8 @@ impl LabelPropagation {
         }
         let mut labels: HashMap<String, String> =
             nodes.iter().map(|id| (id.clone(), id.clone())).collect();
-
         let mut converged = false;
         let mut iterations = 0;
-
         for iter in 0..self.max_iterations {
             iterations = iter + 1;
             let mut changed = false;
@@ -91,7 +85,6 @@ impl LabelPropagation {
                     }
                 }
             }
-
             if !changed {
                 converged = true;
                 break;
@@ -112,7 +105,6 @@ impl LabelPropagation {
             })
             .collect();
         communities.sort_by_key(|b| std::cmp::Reverse(b.size));
-
         CommunitiesResult {
             communities,
             iterations,
@@ -153,7 +145,6 @@ impl LouvainResult {
             .map(|(n, _)| n.clone())
             .collect()
     }
-
     pub fn community_sizes(&self) -> HashMap<usize, usize> {
         let mut sizes: HashMap<usize, usize> = HashMap::new();
         for &c in self.communities.values() {
@@ -167,20 +158,16 @@ impl Louvain {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn resolution(mut self, resolution: f64) -> Self {
         self.resolution = resolution;
         self
     }
-
     pub fn max_iterations(mut self, max: usize) -> Self {
         self.max_iterations = max;
         self
     }
-
     pub fn run(&self, graph: &GraphStore) -> LouvainResult {
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
-
         if nodes.is_empty() {
             return LouvainResult {
                 communities: HashMap::new(),
@@ -192,7 +179,6 @@ impl Louvain {
         let mut weights: HashMap<(String, String), f64> = HashMap::new();
         let mut node_strength: HashMap<String, f64> = HashMap::new();
         let mut total_weight = 0.0;
-
         for node in &nodes {
             for (_, target, _) in graph.outgoing_edges(node) {
                 if node != &target {
@@ -201,7 +187,6 @@ impl Louvain {
                     } else {
                         (target.clone(), node.clone())
                     };
-
                     let w = weights.entry(key).or_insert(0.0);
                     *w += 1.0;
                 }
@@ -212,7 +197,6 @@ impl Louvain {
             *node_strength.entry(b.clone()).or_insert(0.0) += w;
             total_weight += w;
         }
-
         if total_weight == 0.0 {
             let communities: HashMap<String, usize> = nodes
                 .iter()
@@ -237,19 +221,15 @@ impl Louvain {
             .map(|(i, n)| (i, *node_strength.get(n).unwrap_or(&0.0)))
             .collect();
         let mut comm_internal: HashMap<usize, f64> = HashMap::new();
-
         let mut passes = 0;
         let mut improved = true;
-
         while improved && passes < self.max_iterations {
             improved = false;
             passes += 1;
-
             for node in &nodes {
                 let current_comm = *communities.get(node).unwrap();
                 let node_w = *node_strength.get(node).unwrap_or(&0.0);
                 let mut neighbor_comm_weights: HashMap<usize, f64> = HashMap::new();
-
                 for ((a, b), w) in &weights {
                     if a == node {
                         let neighbor_comm = *communities.get(b).unwrap();
@@ -266,18 +246,14 @@ impl Louvain {
                     .copied()
                     .unwrap_or(0.0);
                 let current_total = *comm_total.get(&current_comm).unwrap_or(&0.0);
-
                 for (&target_comm, &weight_to_target) in &neighbor_comm_weights {
                     if target_comm == current_comm {
                         continue;
                     }
-
                     let target_total = *comm_total.get(&target_comm).unwrap_or(&0.0);
-
                     let delta = (weight_to_target - current_internal) / total_weight
                         - self.resolution * node_w * (target_total - current_total + node_w)
                             / (2.0 * total_weight * total_weight);
-
                     if delta > best_delta + self.min_improvement {
                         best_delta = delta;
                         best_comm = target_comm;
@@ -292,13 +268,11 @@ impl Louvain {
                         .copied()
                         .unwrap_or(0.0);
                     *comm_internal.entry(current_comm).or_insert(0.0) -= current_internal;
-
                     let new_internal = neighbor_comm_weights
                         .get(&best_comm)
                         .copied()
                         .unwrap_or(0.0);
                     *comm_internal.entry(best_comm).or_insert(0.0) += new_internal;
-
                     communities.insert(node.clone(), best_comm);
                 }
             }
@@ -309,20 +283,17 @@ impl Louvain {
             v.sort();
             v
         };
-
         let comm_map: HashMap<usize, usize> = unique_communities
             .iter()
             .enumerate()
             .map(|(new, &old)| (old, new))
             .collect();
-
         let remapped: HashMap<String, usize> = communities
             .into_iter()
             .map(|(n, c)| (n, *comm_map.get(&c).unwrap_or(&0)))
             .collect();
         let modularity =
             self.calculate_modularity(&remapped, &weights, &node_strength, total_weight);
-
         LouvainResult {
             count: unique_communities.len(),
             communities: remapped,
@@ -330,7 +301,6 @@ impl Louvain {
             passes,
         }
     }
-
     fn calculate_modularity(
         &self,
         communities: &HashMap<String, usize>,
@@ -341,19 +311,16 @@ impl Louvain {
         if total_weight == 0.0 {
             return 0.0;
         }
-
         let mut q = 0.0;
         for ((a, b), w) in weights {
             let ca = communities.get(a).unwrap();
             let cb = communities.get(b).unwrap();
-
             if ca == cb {
                 let ka = node_strength.get(a).unwrap_or(&0.0);
                 let kb = node_strength.get(b).unwrap_or(&0.0);
                 q += w - self.resolution * ka * kb / (2.0 * total_weight);
             }
         }
-
         q / total_weight
     }
 }

@@ -17,7 +17,6 @@ impl ReplicaClass {
             _ => ReplicaClass::Voting,
         }
     }
-
     pub fn may_cascade(self) -> bool {
         matches!(self, ReplicaClass::AsyncReadReplica)
     }
@@ -107,19 +106,15 @@ impl CascadeRelay {
             downstream: BTreeMap::new(),
         }
     }
-
     pub fn node_id(&self) -> &str {
         &self.node_id
     }
-
     pub fn record_self_applied(&mut self, lsn: u64) {
         self.self_applied_lsn = self.self_applied_lsn.max(lsn);
     }
-
     pub fn self_applied_lsn(&self) -> u64 {
         self.self_applied_lsn
     }
-
     pub fn register_downstream(&mut self, id: impl Into<String>, start_lsn: u64) -> u64 {
         let id = id.into();
         let slot = self
@@ -134,36 +129,29 @@ impl CascadeRelay {
         slot.sent_lsn = slot.sent_lsn.max(slot.confirmed_lsn);
         slot.confirmed_lsn
     }
-
     pub fn unregister_downstream(&mut self, id: &str) -> bool {
         self.downstream.remove(id).is_some()
     }
-
     pub fn record_downstream_ack(&mut self, id: &str, lsn: u64) {
         if let Some(slot) = self.downstream.get_mut(id) {
             slot.confirmed_lsn = slot.confirmed_lsn.max(lsn);
             slot.sent_lsn = slot.sent_lsn.max(slot.confirmed_lsn);
         }
     }
-
     pub fn note_forwarded(&mut self, id: &str, lsn: u64) {
         if let Some(slot) = self.downstream.get_mut(id) {
             slot.sent_lsn = slot.sent_lsn.max(lsn);
         }
     }
-
     pub fn downstream_ids(&self) -> Vec<String> {
         self.downstream.keys().cloned().collect()
     }
-
     pub fn downstream_slot(&self, id: &str) -> Option<&DownstreamSlot> {
         self.downstream.get(id)
     }
-
     pub fn downstream_count(&self) -> usize {
         self.downstream.len()
     }
-
     pub fn upstream_confirmed_lsn(&self) -> u64 {
         match self
             .downstream
@@ -175,22 +163,18 @@ impl CascadeRelay {
             None => self.self_applied_lsn,
         }
     }
-
     pub fn upstream_confirmed_bookmark(&self, term: u64) -> CausalBookmark {
         CausalBookmark::new(term, self.upstream_confirmed_lsn())
     }
-
     pub fn downstream_visible_frontier(&self, id: &str) -> Option<u64> {
         self.downstream
             .get(id)
             .map(|slot| slot.confirmed_lsn.min(self.self_applied_lsn))
     }
-
     pub fn downstream_can_serve(&self, id: &str, bookmark: &CausalBookmark) -> bool {
         self.downstream_visible_frontier(id)
             .is_some_and(|frontier| frontier >= bookmark.commit_lsn())
     }
-
     pub fn records_to_forward<'a, T>(
         &self,
         requested_since_lsn: u64,
@@ -208,14 +192,12 @@ impl CascadeRelay {
 mod tests {
     use super::*;
     use crate::replication::election::Member;
-
     #[test]
     fn no_requested_source_streams_from_primary() {
         let (choice, refusal) = plan_upstream("r1", ReplicaClass::AsyncReadReplica, None);
         assert_eq!(choice, UpstreamChoice::Primary);
         assert!(refusal.is_none());
     }
-
     #[test]
     fn async_read_replica_cascades_from_intermediate() {
         let up = CascadeUpstream::new("inter", "http://inter:55055");
@@ -224,7 +206,6 @@ mod tests {
         assert_eq!(choice, UpstreamChoice::Intermediate(up));
         assert!(refusal.is_none());
     }
-
     #[test]
     fn voting_member_refuses_cascade_and_falls_back_to_primary() {
         let up = CascadeUpstream::new("inter", "http://inter:55055");
@@ -232,7 +213,6 @@ mod tests {
         assert_eq!(choice, UpstreamChoice::Primary);
         assert_eq!(refusal, Some(CascadeRefusal::VotingMemberDirectOnly));
     }
-
     #[test]
     fn node_refuses_to_cascade_from_itself() {
         let up = CascadeUpstream::new("self", "http://self:55055");
@@ -240,7 +220,6 @@ mod tests {
         assert_eq!(choice, UpstreamChoice::Primary);
         assert_eq!(refusal, Some(CascadeRefusal::SelfReference));
     }
-
     #[test]
     fn class_from_member_keeps_voters_direct() {
         assert_eq!(
@@ -256,14 +235,12 @@ mod tests {
             ReplicaClass::AsyncReadReplica
         );
     }
-
     #[test]
     fn relay_with_no_downstream_reports_own_applied_frontier() {
         let mut relay = CascadeRelay::new("inter");
         relay.record_self_applied(42);
         assert_eq!(relay.upstream_confirmed_lsn(), 42);
     }
-
     #[test]
     fn register_downstream_holds_slot_and_is_idempotent() {
         let mut relay = CascadeRelay::new("inter");
@@ -272,7 +249,6 @@ mod tests {
         assert_eq!(relay.register_downstream("leaf", 5), 25);
         assert_eq!(relay.downstream_count(), 1);
     }
-
     #[test]
     fn slow_leaf_pins_chain_retention_frontier() {
         let mut relay = CascadeRelay::new("inter");
@@ -288,7 +264,6 @@ mod tests {
         relay.record_downstream_ack("slow", 100);
         assert_eq!(relay.upstream_confirmed_lsn(), 100);
     }
-
     #[test]
     fn releasing_slow_leaf_unblocks_frontier() {
         let mut relay = CascadeRelay::new("inter");
@@ -300,7 +275,6 @@ mod tests {
         assert_eq!(relay.upstream_confirmed_lsn(), 100);
         assert!(!relay.unregister_downstream("slow"));
     }
-
     #[test]
     fn acks_and_forwards_are_monotonic() {
         let mut relay = CascadeRelay::new("inter");
@@ -316,7 +290,6 @@ mod tests {
         relay.record_self_applied(20);
         assert_eq!(relay.self_applied_lsn(), 50);
     }
-
     #[test]
     fn records_to_forward_bounds_by_since_and_self_applied() {
         let mut relay = CascadeRelay::new("inter");
@@ -331,7 +304,6 @@ mod tests {
         let lsns: Vec<u64> = picked.iter().map(|(lsn, _)| *lsn).collect();
         assert_eq!(lsns, vec![3, 4, 5, 6]);
     }
-
     #[test]
     fn visible_frontier_is_monotonically_non_increasing_down_chain() {
         let mut relay = CascadeRelay::new("inter");
@@ -343,7 +315,6 @@ mod tests {
         assert_eq!(relay.downstream_visible_frontier("leaf"), Some(80));
         assert_eq!(relay.downstream_visible_frontier("unknown"), None);
     }
-
     #[test]
     fn downstream_can_serve_bookmark_only_when_frontier_covers_it() {
         let mut relay = CascadeRelay::new("inter");
@@ -356,7 +327,6 @@ mod tests {
         assert!(!relay.downstream_can_serve("leaf", &beyond));
         assert!(!relay.downstream_can_serve("missing", &within));
     }
-
     #[test]
     fn upstream_confirmed_bookmark_stamps_term() {
         let mut relay = CascadeRelay::new("inter");

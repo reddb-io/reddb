@@ -7,9 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Reddb.Http;
 using Xunit;
-
 namespace Reddb.Tests;
-
 public class HttpConnTests
 {
     [Fact]
@@ -28,17 +26,14 @@ public class HttpConnTests
         });
         using var client = new HttpClient(handler);
         var conn = new HttpConn(client, ownsClient: false, "http://example.test", "tok", TimeSpan.FromSeconds(5));
-
         await conn.QueryAsync(
             "SELECT * FROM docs WHERE id = $1 AND embedding <-> $2",
             42,
             new float[] { 1.0f, 2.0f });
-
         Assert.Equal(HttpMethod.Post, captured!.Method);
         Assert.Equal("http://example.test/query", captured.RequestUri!.ToString());
         Assert.Equal("Bearer", captured.Headers.Authorization!.Scheme);
         Assert.Equal("tok", captured.Headers.Authorization.Parameter);
-
         JsonObject body = JsonNode.Parse(capturedBody!)!.AsObject();
         Assert.Equal("SELECT * FROM docs WHERE id = $1 AND embedding <-> $2", (string)body["query"]!);
         Assert.False(body.ContainsKey("sql"));
@@ -46,7 +41,6 @@ public class HttpConnTests
         Assert.Equal(1.0d, (double)body["params"]![1]![0]!);
         Assert.Equal(2.0d, (double)body["params"]![1]![1]!);
     }
-
     [Fact]
     public async Task QueryAsync_WithoutParams_OmitsParams()
     {
@@ -61,23 +55,18 @@ public class HttpConnTests
         });
         using var client = new HttpClient(handler);
         var conn = new HttpConn(client, ownsClient: false, "http://example.test", null, TimeSpan.FromSeconds(5));
-
         await conn.QueryAsync("SELECT 1");
-
         JsonObject body = JsonNode.Parse(capturedBody!)!.AsObject();
         Assert.Equal("SELECT 1", (string)body["query"]!);
         Assert.False(body.ContainsKey("params"));
     }
-
     private sealed class CaptureHandler : HttpMessageHandler
     {
         private readonly Func<HttpRequestMessage, Task<HttpResponseMessage>> _handler;
-
         public CaptureHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler)
         {
             _handler = handler;
         }
-
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             => _handler(request);
     }

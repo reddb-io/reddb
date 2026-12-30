@@ -13,26 +13,22 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-
 class DumpRestore(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="reddb-dump-test-")
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.binary = os.environ["REDDB_BINARY_PATH"]
-
     def cli(self, *args, success=True, env=None):
         result = subprocess.run([self.binary, *map(str, args)], capture_output=True,
                                 text=True, encoding="utf-8", timeout=60, env=env)
         if success:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
-
     def dump(self, database, name):
         output = self.root / name
         self.cli("dump", "--path", database, "-o", output, env=self.environment(database))
         return output, [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
-
     def test_values_survive_dump_restore_and_reopen(self):
         source = self.root / "source.rdb"
         self.cli("query", "--path", source,
@@ -57,7 +53,6 @@ class DumpRestore(unittest.TestCase):
         _, restored = self.dump(target, "restored.jsonl")
         self.assertEqual([r for r in restored if r.get("collection") == "roundtrip"],
                          [r for r in records if r.get("collection") == "roundtrip"])
-
     def test_rows_with_generated_columns_come_back(self):
         source, target = self.root / "source.rdb", self.root / "target.rdb"
         for sql in ("CREATE TABLE sums (id INTEGER PRIMARY KEY, n INTEGER, "
@@ -66,16 +61,13 @@ class DumpRestore(unittest.TestCase):
                     "INSERT INTO sums (id, n) VALUES (1, 5), (2, 6)"):
             self.cli("query", "--path", source, sql)
         dump, records = self.dump(source, "source.jsonl")
-
         def stored(records):
             rows = [record["fields"] for record in records if record.get("collection") == "sums"]
             return [(row["id"], row["n"], row["triple"]) for row in rows]
-
         self.assertEqual(stored(records), [(1, 5, 15), (2, 6, 18)])
         self.cli("restore", "--path", target, "-i", dump)
         _, restored = self.dump(target, "restored.jsonl")
         self.assertEqual(stored(restored), stored(records))
-
     def test_named_values_survive_single_and_bulk_export(self):
         source = self.root / "source.rdb"
         target = self.root / "restored.rdb"
@@ -86,24 +78,20 @@ class DumpRestore(unittest.TestCase):
         self.cli("query", "--path", source,
                  "INSERT INTO batches (id, label, detail) VALUES "
                  "(3, 'same', NULL), (2, 'same', 'two'), (4, 'four', '')")
-
         expected = [
             {"id": 1, "label": "single", "detail": "one"},
             {"id": 2, "label": "same", "detail": "two"},
             {"id": 3, "label": "same", "detail": None},
             {"id": 4, "label": "four", "detail": ""},
         ]
-
         def check_rows(records):
             rows = [r["fields"] for r in records if r.get("collection") == "batches"]
             self.assertCountEqual(rows, expected)
-
         dump, exported = self.dump(source, "source.jsonl")
         check_rows(exported)
         self.cli("restore", "--path", target, "-i", dump)
         _, reopened = self.dump(target, "restored.jsonl")
         check_rows(reopened)
-
     def test_partial_restore_fails_in_text_and_json_modes(self):
         source = self.root / "invalid.jsonl"
         source.write_text('{"collection":"accepted","fields":{"id":1}}\nnot JSON\n', encoding="utf-8")
@@ -114,7 +102,6 @@ class DumpRestore(unittest.TestCase):
             self.assertIn("line 2", result.stderr)
             if flags:
                 self.assertFalse(json.loads(result.stderr.splitlines()[-1])["ok"])
-
     def test_restore_rejects_identifiers_containing_sql(self):
         source = self.root / "identifiers.jsonl"
         source.write_text(json.dumps({"collection": "rows; DROP TABLE protected",
@@ -123,7 +110,6 @@ class DumpRestore(unittest.TestCase):
                           success=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unsupported collection identifier", result.stderr)
-
     def test_incomplete_legacy_bulk_export_preserves_the_destination(self):
         dump = self.root / "legacy.jsonl"
         rows = [{"id": 1}, {}, {"id": 2}, {}]
@@ -149,7 +135,6 @@ class DumpRestore(unittest.TestCase):
                                           if r.get("collection") == "saved"], [{"id": 99}])
                     else:
                         self.assertFalse(dest.exists())
-
         source = self.root / "current.rdb"
         self.cli("query", "--path", source, "INSERT INTO saved (id) VALUES (99)")
         dump, records = self.dump(source, "current.jsonl")
@@ -162,7 +147,6 @@ class DumpRestore(unittest.TestCase):
         _, records = self.dump(dest, "current-after.jsonl")
         self.assertEqual([r["fields"] for r in records
                           if r.get("collection") == "saved"], [{"id": 99}])
-
     def test_restore_exact_number_envelopes(self):
         fields = {"signed": {"$int": "9223372036854775807"},
                   "unsigned": {"$uint": "18446744073709551615"},
@@ -174,7 +158,6 @@ class DumpRestore(unittest.TestCase):
         _, records = self.dump(target, "numbers-restored.jsonl")
         self.assertEqual([r["fields"] for r in records if r.get("collection") == "exact_numbers"],
                          [fields])
-
     def test_selected_collection_retains_config_and_override_preserves_it(self):
         source = self.root / "config-source.rdb"
         self.cli("query", "--path", source, "SET CONFIG demo.enabled = true")
@@ -197,7 +180,6 @@ class DumpRestore(unittest.TestCase):
         self.assertFalse(json.loads(query.stdout)["data"]["rows"][0]["enabled"])
         self.assertEqual([r["fields"] for r in restored if r.get("collection") == "renamed"],
                          [{"id": 1}])
-
     @staticmethod
     def environment(database):
         """With the certificate that `server` stored for this database, if any."""
@@ -205,7 +187,6 @@ class DumpRestore(unittest.TestCase):
         if not certificate.exists():
             return None
         return {**os.environ, "REDDB_CERTIFICATE_FILE": str(certificate)}
-
     @contextmanager
     def server(self, database, admin):
         """A server that is asked to make `admin` its first administrator."""
@@ -233,7 +214,6 @@ class DumpRestore(unittest.TestCase):
         finally:
             process.terminate()
             process.wait(60)
-
     @staticmethod
     def login(port, user):
         body = json.dumps({"username": user, "password": f"password-of-{user}"})
@@ -247,7 +227,6 @@ class DumpRestore(unittest.TestCase):
             return error.code
         except OSError:
             return 0
-
     def test_restore_leaves_the_first_administrator_to_the_target(self):
         dump = self.root / "with-users.jsonl"
         dump.write_text("\n".join(json.dumps({"collection": "red.config", "fields": fields})
@@ -257,20 +236,17 @@ class DumpRestore(unittest.TestCase):
             {"key": "system.bootstrap.first_admin_id", "value": "source"},
             {"key": "app.color", "value": "blue"},
         ]) + "\n", encoding="utf-8")
-
         def bootstrap(database):
             _, records = self.dump(database, "bootstrap.jsonl")
             settings = [r["fields"] for r in records if r.get("collection") == "red.config"]
             self.assertIn("blue", [s["value"] for s in settings if s["key"] == "app.color"])
             return sorted((s["key"], s["value"]) for s in settings
                           if s["key"].startswith("system.bootstrap."))
-
         fresh = self.root / "fresh.rdb"
         self.cli("restore", "--path", fresh, "-i", dump)
         self.assertEqual(bootstrap(fresh), [])
         with self.server(fresh, "first") as port:
             self.assertEqual(self.login(port, "first"), 200)
-
         used = self.root / "used.rdb"
         with self.server(used, "owner") as port:
             self.assertEqual(self.login(port, "owner"), 200)
@@ -282,7 +258,6 @@ class DumpRestore(unittest.TestCase):
         with self.server(used, "second") as port:
             self.assertEqual(self.login(port, "second"), 401)
             self.assertEqual(self.login(port, "owner"), 200)
-
     def test_restore_rejects_retired_config_collection(self):
         retired = self.root / "retired-config.jsonl"
         retired.write_text(json.dumps({
@@ -294,7 +269,6 @@ class DumpRestore(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("red_config", result.stderr)
         self.assertIn("retired", result.stderr)
-
     def test_restore_normalizes_legacy_keys_in_canonical_config(self):
         legacy = self.root / "legacy-config.jsonl"
         legacy.write_text("\n".join(json.dumps(record) for record in [{
@@ -327,7 +301,6 @@ class DumpRestore(unittest.TestCase):
         }]) + "\n", encoding="utf-8")
         target = self.root / "legacy-config.rdb"
         self.cli("restore", "--path", target, "-i", legacy)
-
         _, restored = self.dump(target, "legacy-config-restored.jsonl")
         rows = {r["fields"]["key"]: r["fields"]["value"] for r in restored
                 if r.get("collection") == "red.config"
@@ -358,6 +331,5 @@ class DumpRestore(unittest.TestCase):
             r.get("collection") == "red.config"
             and r["fields"].get("key", "").startswith("red.")
             for r in restored))
-
 if __name__ == "__main__":
     unittest.main()

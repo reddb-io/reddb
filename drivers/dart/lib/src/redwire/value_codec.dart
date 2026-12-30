@@ -1,10 +1,8 @@
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:typed_data';
-
 import '../value.dart';
 import 'frame.dart';
-
 class ValueCodec {
   static const int tagNull = 0x00;
   static const int tagBool = 0x01;
@@ -16,10 +14,8 @@ class ValueCodec {
   static const int tagJson = 0x07;
   static const int tagTimestamp = 0x08;
   static const int tagUuid = 0x09;
-
   static const int maxParamCount = 65536;
   static const int maxValuePayloadLen = MAX_FRAME_SIZE;
-
   static Uint8List encodeQueryWithParams(String sql, List<Object?> params) {
     if (params.length > maxParamCount) {
       throw ArgumentError.value(
@@ -36,7 +32,6 @@ class ValueCodec {
         'must be <= $maxValuePayloadLen bytes',
       );
     }
-
     final out = BytesBuilder(copy: false);
     out.add(_u32(sqlBytes.length));
     out.add(sqlBytes);
@@ -50,7 +45,6 @@ class ValueCodec {
     }
     return out.toBytes();
   }
-
   static Uint8List encodeValue(Object? value) {
     if (value is Value) {
       return _encodeWrapped(value);
@@ -89,13 +83,11 @@ class ValueCodec {
     }
     throw ArgumentError('unsupported param type ${value.runtimeType}');
   }
-
   static List<Object?> toHttpParams(List<Object?> params) {
     return [
       for (var i = 0; i < params.length; i++) _toHttpParam(params[i], i),
     ];
   }
-
   static Uint8List _encodeWrapped(Value value) {
     switch (value.kind) {
       case Value.kindBytes:
@@ -126,7 +118,6 @@ class ValueCodec {
         throw ArgumentError("unknown Value wrapper '${value.kind}'");
     }
   }
-
   static Object? _toHttpParam(Object? value, int index) {
     try {
       return _toHttpParamInner(value);
@@ -134,7 +125,6 @@ class ValueCodec {
       throw ArgumentError('param[$index]: $e');
     }
   }
-
   static Object? _toHttpParamInner(Object? value) {
     if (value is Value) {
       switch (value.kind) {
@@ -189,7 +179,6 @@ class ValueCodec {
     }
     throw ArgumentError('unsupported param type ${value.runtimeType}');
   }
-
   static Uint8List _encodeI64(int value, int tag) {
     if (value < -0x8000000000000000 || value > 0x7fffffffffffffff) {
       throw ArgumentError.value(value, 'value', 'outside signed i64 range');
@@ -199,14 +188,12 @@ class ValueCodec {
     ByteData.sublistView(out, 1).setInt64(0, value, Endian.little);
     return out;
   }
-
   static Uint8List _encodeF64(double value) {
     final out = Uint8List(9);
     out[0] = tagFloat;
     ByteData.sublistView(out, 1).setFloat64(0, value, Endian.little);
     return out;
   }
-
   static Uint8List _encodeLenPrefixed(int tag, Uint8List bytes) {
     if (bytes.length > maxValuePayloadLen) {
       throw ArgumentError.value(
@@ -221,7 +208,6 @@ class ValueCodec {
     out.setRange(5, out.length, bytes);
     return out;
   }
-
   static Uint8List _encodeVector(Float32List values) {
     final bytes = values.length * 4;
     if (bytes > maxValuePayloadLen) {
@@ -240,17 +226,14 @@ class ValueCodec {
     }
     return out;
   }
-
   static Uint8List _u32(int value) {
     final out = Uint8List(4);
     ByteData.sublistView(out).setUint32(0, value, Endian.little);
     return out;
   }
-
   static String _canonicalJson(Object? value) {
     return jsonEncode(_canonicalize(value));
   }
-
   static Object? _canonicalize(Object? value) {
     if (value is Value) {
       return _toHttpParamInner(value);
@@ -292,7 +275,6 @@ class ValueCodec {
     }
     throw ArgumentError('unsupported JSON param type ${value.runtimeType}');
   }
-
   static Uint8List _parseUuid(String uuid) {
     final hex = uuid.replaceAll('-', '').toLowerCase();
     final valid = RegExp(r'^[0-9a-f]{32}$').hasMatch(hex);
@@ -305,7 +287,6 @@ class ValueCodec {
     }
     return out;
   }
-
   static String _formatUuid(Uint8List bytes) {
     final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     return '${hex.substring(0, 8)}-'

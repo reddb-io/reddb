@@ -17,7 +17,6 @@ impl BaseBackupPlan {
             checkpoint_lsn,
         }
     }
-
     pub fn is_valid(self) -> bool {
         self.checkpoint_lsn >= self.start_lsn
     }
@@ -84,7 +83,6 @@ impl PrimaryReplicaBaseBackupManifest {
             vec![chunk],
         )
     }
-
     pub fn incremental(
         backup: BaseBackupPlan,
         snapshot_relative_path: impl Into<PathBuf>,
@@ -109,7 +107,6 @@ impl PrimaryReplicaBaseBackupManifest {
         manifest.validate()?;
         Ok(manifest)
     }
-
     pub fn validate(&self) -> RdbFileResult<()> {
         validate_relative_path(&self.snapshot_relative_path, "base backup snapshot")?;
         if self.chunks.is_empty() {
@@ -142,7 +139,6 @@ impl PrimaryReplicaBaseBackupManifest {
         }
         Ok(())
     }
-
     pub fn verify_chunk_bytes(
         &self,
         chunk: &BaseBackupChunkRef,
@@ -165,11 +161,9 @@ impl PrimaryReplicaBaseBackupManifest {
         }
         Ok(())
     }
-
     pub fn verify_snapshot_parts(&self, root: impl AsRef<Path>) -> RdbFileResult<()> {
         self.read_snapshot_parts(root).map(|_| ())
     }
-
     pub fn stage_chunk_part(
         &self,
         root: impl AsRef<Path>,
@@ -188,7 +182,6 @@ impl PrimaryReplicaBaseBackupManifest {
         self.verify_chunk_bytes(chunk, bytes)?;
         write_bytes_atomically(&root.as_ref().join(&chunk.relative_path), bytes)
     }
-
     pub fn recover_staged_chunk_parts(
         &self,
         root: impl AsRef<Path>,
@@ -211,7 +204,6 @@ impl PrimaryReplicaBaseBackupManifest {
         }
         Ok(recovered)
     }
-
     pub fn read_snapshot_parts(&self, root: impl AsRef<Path>) -> RdbFileResult<Vec<u8>> {
         self.validate()?;
         let root = root.as_ref();
@@ -240,15 +232,12 @@ impl PrimaryReplicaBaseBackupManifest {
         }
         Ok(snapshot)
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes_atomically(path.as_ref(), &self.encode())
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(PRIMARY_BASEBACKUP_MAGIC);
@@ -271,7 +260,6 @@ impl PrimaryReplicaBaseBackupManifest {
         put_u32(&mut out, checksum);
         out
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes, "primary-replica base backup manifest")?;
         let payload_end = bytes.len() - CHECKSUM_LEN;
@@ -358,19 +346,16 @@ impl PrimaryReplicaFilePlan {
         manifests.sort_by_key(|manifest| (manifest.timeline.0, manifest.checkpoint_lsn));
         Ok(manifests)
     }
-
     pub fn basebackup_parts_dir(&self, backup: &BaseBackupPlan) -> PathBuf {
         self.basebackup_dir()
             .join(basebackup_artifact_name(backup))
             .with_extension("redbase.parts")
     }
-
     pub fn basebackup_chunk_relative_path(&self, backup: &BaseBackupPlan, ordinal: u32) -> PathBuf {
         PathBuf::from(basebackup_artifact_name(backup))
             .with_extension("redbase.parts")
             .join(basebackup_chunk_file_name(ordinal))
     }
-
     pub fn write_basebackup_snapshot_parts(
         &self,
         backup: BaseBackupPlan,
@@ -408,7 +393,6 @@ impl PrimaryReplicaFilePlan {
             now_unix_nanos()
         ));
         fs::create_dir_all(&staging_dir)?;
-
         let mut chunks = Vec::new();
         for (index, part) in snapshot.chunks(chunk_bytes).enumerate() {
             let ordinal = u32::try_from(index).map_err(|_| {
@@ -434,10 +418,8 @@ impl PrimaryReplicaFilePlan {
         if let Ok(dir) = File::open(self.basebackup_dir()) {
             let _ = dir.sync_all();
         }
-
         Ok(manifest)
     }
-
     fn basebackup_manifest_for_snapshot(
         &self,
         backup: BaseBackupPlan,

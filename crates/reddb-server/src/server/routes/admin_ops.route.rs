@@ -858,7 +858,6 @@ fn admin_cluster_drain(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<H
         .get("remove_on_complete")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-
     match coord.drain_member_blocking(node_id) {
         Ok(report) => {
             let mut removed = false;
@@ -923,7 +922,6 @@ fn admin_cluster_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<
         .get("reason")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-
     if force {
         if reason.trim().is_empty() {
             return Some(json_error(
@@ -953,7 +951,6 @@ fn admin_cluster_remove(server: &RedDBServer, req: &RouteRequest<'_>) -> Option<
             Err(err) => Some(json_error(500, err.to_string())),
         };
     }
-
     match coord.remove_drained_member_blocking(node_id) {
         Ok(()) => {
             let payload = serde_json::json!({
@@ -1196,7 +1193,6 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
     let collection = body.get("collection").and_then(serde_json::Value::as_str);
     let range_id = body.get("range_id").and_then(serde_json::Value::as_u64);
     let new_owner_id = body.get("new_owner_id").and_then(serde_json::Value::as_str);
-
     if let (Some(coll), Some(rid), Some(owner)) = (collection, range_id, new_owner_id) {
         return match coord.rebalance_range_online_blocking(coll, rid, owner) {
             Ok(moved) => {
@@ -1212,7 +1208,6 @@ fn admin_cluster_rebalance(server: &RedDBServer, req: &RouteRequest<'_>) -> Opti
             Err(err) => Some(json_error(400, err.to_string())),
         };
     }
-
     match coord.rebalance_cluster_online_blocking(collection) {
         Ok(moved_ranges) => {
             let payload = serde_json::json!({
@@ -1271,7 +1266,6 @@ fn admin_cluster_range_backup(
         } else {
             "erasure"
         });
-
     if mode.eq_ignore_ascii_case("file") {
         let Some(path) = path_opt.filter(|p| !p.trim().is_empty()) else {
             return Some(json_error(
@@ -1299,7 +1293,6 @@ fn admin_cluster_range_backup(
             Err(err) => Some(json_error(400, err.to_string())),
         };
     }
-
     let data_shards = body
         .get("data_shards")
         .and_then(serde_json::Value::as_u64)
@@ -1370,7 +1363,6 @@ fn admin_cluster_range_restore(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let reason = body.get("reason").and_then(serde_json::Value::as_str);
-
     let outcome = if let Some(path) = body
         .get("path")
         .and_then(serde_json::Value::as_str)
@@ -1403,7 +1395,6 @@ fn admin_cluster_range_restore(
             "cluster range restore requires either `archive_id` (erasure archive) or `path` (physical range backup file)",
         ));
     };
-
     match outcome {
         Ok(restored) => {
             let payload = serde_json::json!({
@@ -1457,7 +1448,6 @@ fn admin_cluster_recovery_strict(
     use crate::cluster::live_coordinator::strict_recovery::{
         StrictRecoveryError, StrictRecoveryRequest,
     };
-
     let parsed: StrictRecoveryHttpBody = match serde_json::from_slice(req.body) {
         Ok(body) => body,
         Err(err) => {
@@ -1468,7 +1458,6 @@ fn admin_cluster_recovery_strict(
             ));
         }
     };
-
     let collection = parsed.collection.trim().to_owned();
     if collection.is_empty() || parsed.range_id == 0 {
         return Some(json_error_code(
@@ -1477,13 +1466,11 @@ fn admin_cluster_recovery_strict(
             "strict recovery requires a non-empty `collection` and `range_id` > 0",
         ));
     }
-
     let target_node_id = parsed
         .target_node_id
         .map(|node_id| node_id.trim().to_owned())
         .filter(|node_id| !node_id.is_empty());
     let reason = parsed.reason.trim().to_owned();
-
     let Some(coord) = server.runtime.cluster_coordinator() else {
         return Some(json_error_code(
             503,
@@ -1491,7 +1478,6 @@ fn admin_cluster_recovery_strict(
             "sharded cluster coordinator is not active on this node",
         ));
     };
-
     let recovery_request = StrictRecoveryRequest {
         collection,
         range_id: parsed.range_id,
@@ -1499,7 +1485,6 @@ fn admin_cluster_recovery_strict(
         target_node_id,
         reason,
     };
-
     Some(
         match coord.execute_manual_strict_recovery(recovery_request) {
             Ok(response) => strict_recovery_json_response(200, &response),
@@ -1738,7 +1723,6 @@ fn ec_collection_deny(
     {
         return Some(json_error(403, error.to_string()));
     }
-
     if crate::server::routes::common::collection_restricts_rows(server, collection) {
         return Some(json_error(
             403,
@@ -1864,7 +1848,6 @@ fn ops_cluster_drain_status(server: &RedDBServer, req: &RouteRequest<'_>) -> Opt
             crate::json::from_str(&payload.to_string()).unwrap_or(crate::json::Value::Null),
         ));
     }
-
     let draining: Vec<String> = coord.draining_peer_ids().into_iter().collect();
     let statuses: Vec<serde_json::Value> = draining
         .iter()
@@ -2096,7 +2079,6 @@ mod placement_advice_route_tests {
     use crate::RedDBRuntime;
     use std::collections::BTreeMap;
     use std::sync::Arc;
-
     fn send(
         server: &RedDBServer,
         method: &str,
@@ -2121,11 +2103,9 @@ mod placement_advice_route_tests {
             response.body.to_vec(),
         )
     }
-
     fn parse_json(body: &[u8]) -> serde_json::Value {
         serde_json::from_slice(body).expect("response body must be valid JSON")
     }
-
     #[test]
     fn placement_advice_route_registered_with_canonical_alias_and_ops_read_cluster_auth() {
         let catalog = crate::server::routes::discovered_route_catalog();
@@ -2157,12 +2137,10 @@ mod placement_advice_route_tests {
             Some("/cluster/placement/advice")
         );
     }
-
     #[test]
     fn placement_advice_standalone_returns_503_and_rejects_post_with_405() {
         let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
         let server = RedDBServer::new(runtime);
-
         for path in [
             "/v1/ops/cluster/placement/advice",
             "/cluster/placement/advice",
@@ -2176,7 +2154,6 @@ mod placement_advice_route_tests {
                 json.get("code").and_then(serde_json::Value::as_str),
                 Some("cluster_unavailable")
             );
-
             let mut query = BTreeMap::new();
             query.insert("collection".to_string(), "orders".to_string());
             let (filtered_status, _, filtered_body) = send(&server, "GET", path, query, None);
@@ -2187,12 +2164,10 @@ mod placement_advice_route_tests {
                     .and_then(serde_json::Value::as_str),
                 Some("cluster_unavailable")
             );
-
             let (post_status, _, _) = send(&server, "POST", path, BTreeMap::new(), None);
             assert_eq!(post_status, 405, "POST {path} must return 405");
         }
     }
-
     #[test]
     fn placement_advice_enforces_auth_and_ops_read_cluster_capability() {
         let runtime = RedDBRuntime::in_memory().expect("in-memory runtime");
@@ -2207,7 +2182,6 @@ mod placement_advice_route_tests {
             .expect("create wrong_resource user");
         auth.create_user("advice_reader", "pw", Role::Read)
             .expect("create advice_reader user");
-
         let wrong_resource_policy = Policy::from_json_str(
             r#"{"id":"p_cluster_status_only","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-status"]}]}"#,
         )
@@ -2219,7 +2193,6 @@ mod placement_advice_route_tests {
             "p_cluster_status_only",
         )
         .expect("attach wrong_resource policy");
-
         let advice_policy = Policy::from_json_str(
             r#"{"id":"p_cluster_advice_read","version":1,"statements":[{"effect":"allow","actions":["ops:read:cluster"],"resources":["ops:cluster-placement-advice"]}]}"#,
         )
@@ -2231,11 +2204,9 @@ mod placement_advice_route_tests {
             "p_cluster_advice_read",
         )
         .expect("attach advice policy");
-
         auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(Arc::clone(&auth));
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
-
         let no_cap_token = auth
             .authenticate("no_cap", "pw")
             .expect("login no_cap")
@@ -2248,21 +2219,18 @@ mod placement_advice_route_tests {
             .authenticate("advice_reader", "pw")
             .expect("login advice_reader")
             .token;
-
         for path in [
             "/v1/ops/cluster/placement/advice",
             "/cluster/placement/advice",
         ] {
             let (anon_status, _, _) = send(&server, "GET", path, BTreeMap::new(), None);
             assert_eq!(anon_status, 401, "anonymous GET {path} must return 401");
-
             let (invalid_status, _, _) =
                 send(&server, "GET", path, BTreeMap::new(), Some("invalid-token"));
             assert_eq!(
                 invalid_status, 401,
                 "invalid bearer GET {path} must return 401"
             );
-
             let (no_cap_status, _, no_cap_body) =
                 send(&server, "GET", path, BTreeMap::new(), Some(&no_cap_token));
             assert_eq!(
@@ -2288,7 +2256,6 @@ mod placement_advice_route_tests {
                     .and_then(serde_json::Value::as_str),
                 Some("cluster-placement-advice")
             );
-
             let (wrong_res_status, _, _) = send(
                 &server,
                 "GET",
@@ -2300,7 +2267,6 @@ mod placement_advice_route_tests {
                 wrong_res_status, 403,
                 "caller with only ops:cluster-status on {path} must return 403"
             );
-
             let (allowed_status, _, allowed_body) = send(
                 &server,
                 "GET",
@@ -2333,12 +2299,10 @@ mod admin_cluster_recovery_strict_tests {
     use crate::server::RedDBServer;
     use std::collections::BTreeMap;
     use std::sync::Arc;
-
     struct AdminTokenEnvGuard {
         name: &'static str,
         previous: Option<String>,
     }
-
     impl AdminTokenEnvGuard {
         fn unset(name: &'static str) -> Self {
             let previous = std::env::var(name).ok();
@@ -2346,7 +2310,6 @@ mod admin_cluster_recovery_strict_tests {
             Self { name, previous }
         }
     }
-
     impl Drop for AdminTokenEnvGuard {
         fn drop(&mut self) {
             match self.previous.take() {
@@ -2355,13 +2318,11 @@ mod admin_cluster_recovery_strict_tests {
             }
         }
     }
-
     fn standalone_server() -> RedDBServer {
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
         RedDBServer::new(runtime)
     }
-
     fn request(method: &str, path: &str, body: &[u8], bearer: Option<&str>) -> HttpRequest {
         let mut headers = BTreeMap::new();
         headers.insert("content-type".to_string(), "application/json".to_string());
@@ -2376,18 +2337,15 @@ mod admin_cluster_recovery_strict_tests {
             body: body.to_vec(),
         }
     }
-
     fn parse_json(body: &[u8]) -> serde_json::Value {
         serde_json::from_slice(body).expect("valid JSON response body")
     }
-
     #[test]
     fn strict_recovery_route_is_registered_with_v1_alias_and_admin_metadata() {
         let catalog = crate::server::discovered_route_catalog();
         let matched = catalog
             .find(RouteMethod::Post, "/cluster/recovery/strict")
             .expect("admin.cluster.recovery.strict route must be registered");
-
         assert_eq!(matched.spec.id, "admin.cluster.recovery.strict");
         assert_eq!(matched.spec.auth, RouteAuth::PlatformAdmin);
         assert_eq!(matched.spec.surfaces, ADMIN_SURFACES);
@@ -2398,7 +2356,6 @@ mod admin_cluster_recovery_strict_tests {
             Some("/cluster/recovery/strict".to_string())
         );
     }
-
     #[test]
     fn strict_recovery_rejects_invalid_json_and_invalid_fields_with_400() {
         let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
@@ -2406,7 +2363,6 @@ mod admin_cluster_recovery_strict_tests {
             .unwrap_or_else(|err| err.into_inner());
         let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
         let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-
         let server = standalone_server();
         for path in [
             "/v1/admin/cluster/recovery/strict",
@@ -2433,7 +2389,6 @@ mod admin_cluster_recovery_strict_tests {
             }
         }
     }
-
     #[test]
     fn strict_recovery_returns_503_when_cluster_coordinator_is_inactive() {
         let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
@@ -2441,10 +2396,8 @@ mod admin_cluster_recovery_strict_tests {
             .unwrap_or_else(|err| err.into_inner());
         let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
         let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-
         let server = standalone_server();
         let body = br#"{"collection":"orders","range_id":7,"allow_data_loss_override":false,"target_node_id":"node-b","reason":"region-a outage"}"#;
-
         for path in [
             "/v1/admin/cluster/recovery/strict",
             "/cluster/recovery/strict",
@@ -2461,7 +2414,6 @@ mod admin_cluster_recovery_strict_tests {
                 Some("cluster_unavailable")
             );
         }
-
         for path in [
             "/v1/admin/cluster/recovery/strict",
             "/cluster/recovery/strict",
@@ -2470,7 +2422,6 @@ mod admin_cluster_recovery_strict_tests {
             assert_eq!(response.status, 405, "GET {path} must return 405");
         }
     }
-
     #[test]
     fn strict_recovery_requires_platform_admin_when_auth_is_enabled() {
         let _lock = crate::server::RED_ADMIN_TOKEN_ENV_LOCK
@@ -2478,7 +2429,6 @@ mod admin_cluster_recovery_strict_tests {
             .unwrap_or_else(|err| err.into_inner());
         let _token = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN");
         let _token_file = AdminTokenEnvGuard::unset("RED_ADMIN_TOKEN_FILE");
-
         let runtime =
             RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("in-memory runtime");
         let store = Arc::new(AuthStore::new(AuthConfig {
@@ -2507,10 +2457,8 @@ mod admin_cluster_recovery_strict_tests {
             .create_api_key_in_tenant(Some("acme"), "tenant_admin", "k", Role::Admin)
             .expect("tenant admin key")
             .key;
-
         let server = RedDBServer::new(runtime).with_auth(store);
         let body = br#"{"collection":"orders","range_id":1,"reason":"dr drill"}"#;
-
         for path in [
             "/v1/admin/cluster/recovery/strict",
             "/cluster/recovery/strict",

@@ -16,16 +16,13 @@ impl FdwOptions {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn with(mut self, key: &str, value: &str) -> Self {
         self.values.insert(key.to_string(), value.to_string());
         self
     }
-
     pub fn get(&self, key: &str) -> Option<&str> {
         self.values.get(key).map(|s| s.as_str())
     }
-
     pub fn require(&self, key: &str) -> Result<&str, FdwError> {
         self.get(key)
             .ok_or_else(|| FdwError::MissingOption(key.to_string()))
@@ -72,14 +69,12 @@ pub trait WrapperState: Send + Sync {
 
 pub trait ForeignDataWrapper: Send + Sync {
     fn kind(&self) -> &'static str;
-
     fn build_server_state(
         &self,
         _options: &FdwOptions,
     ) -> Result<Option<Arc<dyn WrapperState>>, FdwError> {
         Ok(None)
     }
-
     fn validate_table(
         &self,
         _server_state: Option<&Arc<dyn WrapperState>>,
@@ -87,17 +82,14 @@ pub trait ForeignDataWrapper: Send + Sync {
     ) -> Result<(), FdwError> {
         Ok(())
     }
-
     fn scan(
         &self,
         server_state: Option<&Arc<dyn WrapperState>>,
         table_options: &FdwOptions,
     ) -> Result<Vec<UnifiedRecord>, FdwError>;
-
     fn supports_pushdown(&self) -> bool {
         false
     }
-
     fn estimated_row_count(
         &self,
         _server_state: Option<&Arc<dyn WrapperState>>,
@@ -147,13 +139,11 @@ impl ForeignTableRegistry {
         reg.register_wrapper(Arc::new(CsvForeignWrapper));
         reg
     }
-
     pub fn register_wrapper(&self, wrapper: Arc<dyn ForeignDataWrapper>) {
         self.wrappers
             .write()
             .insert(wrapper.kind().to_string(), wrapper);
     }
-
     pub fn create_server(
         &self,
         name: &str,
@@ -166,7 +156,6 @@ impl ForeignTableRegistry {
             .get(wrapper_kind)
             .cloned()
             .ok_or_else(|| FdwError::UnknownWrapper(wrapper_kind.to_string()))?;
-
         let wrapper_state = wrapper.build_server_state(&options)?;
         let server = ForeignServer {
             name: name.to_string(),
@@ -178,14 +167,12 @@ impl ForeignTableRegistry {
         self.servers.write().insert(name.to_string(), server);
         Ok(())
     }
-
     pub fn drop_server(&self, name: &str) -> bool {
         let mut tables = self.tables.write();
         tables.retain(|_, t| t.server_name != name);
         drop(tables);
         self.servers.write().remove(name).is_some()
     }
-
     pub fn create_foreign_table(&self, table: ForeignTable) -> Result<(), FdwError> {
         let server = self
             .server(&table.server_name)
@@ -197,23 +184,18 @@ impl ForeignTableRegistry {
         self.tables.write().insert(table.name.clone(), table);
         Ok(())
     }
-
     pub fn drop_foreign_table(&self, name: &str) -> bool {
         self.tables.write().remove(name).is_some()
     }
-
     pub fn is_foreign_table(&self, name: &str) -> bool {
         self.tables.read().contains_key(name)
     }
-
     pub fn foreign_table(&self, name: &str) -> Option<ForeignTable> {
         self.tables.read().get(name).cloned()
     }
-
     pub fn server(&self, name: &str) -> Option<ForeignServer> {
         self.servers.read().get(name).cloned()
     }
-
     pub fn scan(&self, table_name: &str) -> Result<Vec<UnifiedRecord>, FdwError> {
         let table = self
             .foreign_table(table_name)
@@ -221,17 +203,14 @@ impl ForeignTableRegistry {
         let server = self
             .server(&table.server_name)
             .ok_or_else(|| FdwError::NotFound(format!("server '{}'", table.server_name)))?;
-
         server.wrapper.scan(
             server.wrapper_state.as_ref(),
             &merged_options(&server, &table),
         )
     }
-
     pub fn list_servers(&self) -> Vec<String> {
         self.servers.read().keys().cloned().collect()
     }
-
     pub fn list_foreign_tables(&self) -> Vec<String> {
         self.tables.read().keys().cloned().collect()
     }
@@ -254,15 +233,13 @@ impl Default for ForeignTableRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn builtins_register_csv() {
         let reg = ForeignTableRegistry::with_builtins();
         reg.create_server("s1", "csv", FdwOptions::new().with("base_path", "/tmp"))
-            .expect("csv server create");
+            .expect("");
         assert!(reg.server("s1").is_some());
     }
-
     #[test]
     fn unknown_wrapper_rejected() {
         let reg = ForeignTableRegistry::with_builtins();
@@ -271,7 +248,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, FdwError::UnknownWrapper(_)));
     }
-
     #[test]
     fn foreign_table_needs_existing_server() {
         let reg = ForeignTableRegistry::with_builtins();
@@ -284,19 +260,18 @@ mod tests {
         let err = reg.create_foreign_table(table).unwrap_err();
         assert!(matches!(err, FdwError::NotFound(_)));
     }
-
     #[test]
     fn drop_server_cascades_tables() {
         let reg = ForeignTableRegistry::with_builtins();
         reg.create_server("s1", "csv", FdwOptions::new().with("base_path", "/tmp"))
-            .expect("server create");
+            .expect("");
         reg.create_foreign_table(ForeignTable {
             name: "t1".to_string(),
             server_name: "s1".to_string(),
             columns: Vec::new(),
             options: FdwOptions::new().with("path", "t1.csv"),
         })
-        .expect("table create");
+        .expect("");
         assert!(reg.is_foreign_table("t1"));
         assert!(reg.drop_server("s1"));
         assert!(!reg.is_foreign_table("t1"));

@@ -109,7 +109,7 @@ fn wait_until_waiting(manager: &LockManager, requests: u64) {
     while manager.stats().waiting != requests {
         assert!(
             Instant::now() < deadline,
-            "expected {requests} waiting requests, found {}",
+            "{requests} {}",
             manager.stats().waiting
         );
         thread::sleep(Duration::from_millis(1));
@@ -137,7 +137,6 @@ fn new_writes_queue_behind_waiting_ddl() {
         LockResult::Upgraded
     );
     assert!(m.release(read, b"t"));
-
     assert!(m.release(write, b"t"));
     assert_eq!(waiting_ddl.join().unwrap(), LockResult::Granted);
     assert_eq!(m.holds_lock(new_write, b"t"), None);
@@ -158,7 +157,6 @@ fn queued_writes_continue_when_ddl_gives_up() {
     };
     wait_until_waiting(&m, 1);
     let queued_write = acquire_in_thread(&m, new_write, b"t", LockMode::IntentExclusive);
-
     assert_eq!(waiting_ddl.join().unwrap(), LockResult::Timeout);
     assert_eq!(queued_write.join().unwrap(), LockResult::Granted);
     assert!(m.try_acquire_fast_intent(2).is_some());
@@ -175,10 +173,8 @@ fn deadlock_through_the_queue_is_detected() {
     wait_until_waiting(&m, 2);
     let queued_write = acquire_in_thread(&m, 1, b"b", LockMode::IntentExclusive);
     wait_until_waiting(&m, 3);
-
     let last = m.acquire(3, b"a", LockMode::IntentExclusive);
-    assert!(matches!(last, LockResult::Deadlock(_)), "{last:?}");
-
+    assert!(matches!(last, LockResult::Deadlock(_)));
     assert!(m.release(3, b"b"));
     assert_eq!(ddl_on_b.join().unwrap(), LockResult::Granted);
     assert!(m.release(2, b"b"));
@@ -198,14 +194,13 @@ fn a_nested_statement_passes_the_ddl_that_waits_for_its_outer_statement() {
         thread::spawn(move || LockerGuard::new(m).acquire(table(), LockMode::Exclusive))
     };
     wait_until_waiting(&m, 1);
-
     let mut nested = LockerGuard::new(m);
     nested
         .acquire(table(), LockMode::IntentExclusive)
-        .expect("the outer statement can only end after this one");
+        .expect("");
     drop(nested);
     drop(outer);
-    ddl.join().unwrap().expect("DDL runs after both");
+    ddl.join().unwrap().expect("");
 }
 
 #[test]
@@ -221,7 +216,7 @@ fn ddl_gets_its_turn_while_writes_overlap() {
                     let mut guard = LockerGuard::new(m.clone());
                     guard
                         .acquire(Resource::Collection("t".into()), LockMode::IntentExclusive)
-                        .expect("write");
+                        .expect("");
                     thread::sleep(Duration::from_millis(2));
                     writes += 1;
                 }
@@ -238,9 +233,9 @@ fn ddl_gets_its_turn_while_writes_overlap() {
         .collect();
     stop.store(true, Ordering::Release);
     for writer in writers {
-        assert!(writer.join().expect("writer") > 0);
+        assert!(writer.join().expect("") > 0);
     }
-    assert!(results.iter().all(Result::is_ok), "{results:?}");
+    assert!(results.iter().all(Result::is_ok));
 }
 
 #[test]
@@ -269,7 +264,7 @@ fn requests_that_give_up_leave_no_lock_behind() {
         })
         .collect();
     for thread in threads {
-        thread.join().expect("lock user");
+        thread.join().expect("");
     }
     assert_eq!(m.acquire(9, b"t", LockMode::Exclusive), LockResult::Granted);
     assert_eq!(m.stats().waiting, 0);

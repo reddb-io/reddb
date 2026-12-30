@@ -137,7 +137,6 @@ impl StmtResult {
             Self::FastRows { .. } => None,
         }
     }
-
     fn row_count(&self) -> usize {
         match self {
             Self::Direct(r) => r.result.records.len(),
@@ -188,7 +187,6 @@ impl ReddbStmt {
         }
         Self::prepare_inline(engine, sql)
     }
-
     fn prepare_inline(engine: &Arc<OpenEngine>, sql: &str) -> Result<Self, (ReddbStatus, String)> {
         let uses_user_placeholders = sql_has_user_placeholder(sql);
         let prepared = if uses_user_placeholders {
@@ -199,7 +197,6 @@ impl ReddbStmt {
                 .prepare_auto_parameterized(&engine.runtime, sql)
         }
         .map_err(|error| (ReddbStatus::CallError, error.to_string()))?;
-
         let ddl_epoch = engine
             .prepared
             .ddl_epoch(prepared.id)
@@ -208,7 +205,6 @@ impl ReddbStmt {
             resolve_fast_insert_cache(engine, sql, uses_user_placeholders, ddl_epoch);
         let fast_select_cache =
             resolve_fast_select_cache(engine, sql, uses_user_placeholders, ddl_epoch);
-
         Ok(Self {
             engine: Arc::downgrade(engine),
             sql: sql.to_string(),
@@ -234,7 +230,6 @@ impl ReddbStmt {
             fast_select_doc_hits: 0,
         })
     }
-
     fn reset(&mut self) {
         self.result = None;
         self.next_row = None;
@@ -242,13 +237,11 @@ impl ReddbStmt {
         self.uses_overflow_row = false;
         self.affected_rows = 0;
     }
-
     fn clear_bindings(&mut self) {
         for slot in &mut self.params {
             *slot = Value::Null;
         }
     }
-
     fn bind_slot(&mut self, index_1based: u32, value: Value) -> Result<(), (ReddbStatus, String)> {
         let idx = index_1based
             .checked_sub(1)
@@ -271,7 +264,6 @@ impl ReddbStmt {
         *slot = value;
         Ok(())
     }
-
     fn step(&mut self) -> Result<c_int, (ReddbStatus, String)> {
         if let Some(next_idx) = self.next_row {
             let has_row = self
@@ -289,7 +281,6 @@ impl ReddbStmt {
             self.overflow_row.clear();
             return Ok(REDDB_DONE);
         }
-
         let engine = self.engine.upgrade().ok_or_else(|| {
             (
                 ReddbStatus::CallError,
@@ -323,7 +314,6 @@ impl ReddbStmt {
                 );
             }
         }
-
         match self.execute_on_engine(&engine)? {
             StmtOutcome::FastInsertDml {
                 affected_rows,
@@ -395,7 +385,6 @@ impl ReddbStmt {
             }
         }
     }
-
     fn reprepare(&mut self, engine: &Arc<OpenEngine>) -> Result<(), (ReddbStatus, String)> {
         engine.prepared.release(self.prepared_id);
         let uses_user = self.uses_user_placeholders;
@@ -469,17 +458,14 @@ impl ReddbStmt {
         }
         Ok(())
     }
-
     #[cfg(test)]
     pub(crate) fn fast_insert_hit_counts(&self) -> (u64, u64) {
         (self.fast_insert_hits, self.fast_insert_tx_hits)
     }
-
     #[cfg(test)]
     pub(crate) fn fast_select_hit_counts(&self) -> (u64, u64) {
         (self.fast_select_hits, self.fast_select_doc_hits)
     }
-
     fn execute_on_engine(
         &mut self,
         engine: &Arc<OpenEngine>,
@@ -536,7 +522,6 @@ impl ReddbStmt {
             &self.params,
         )
     }
-
     fn current_record(&self) -> Option<&UnifiedRecord> {
         let current_idx = self.next_row?.checked_sub(1)?;
         self.result
@@ -546,7 +531,6 @@ impl ReddbStmt {
             .records
             .get(current_idx)
     }
-
     fn prepare_current_row_view(&mut self) {
         self.overflow_row.clear();
         self.uses_overflow_row = false;
@@ -586,7 +570,6 @@ impl ReddbStmt {
             self.overflow_row = entries;
         }
     }
-
     fn column_count(&self) -> usize {
         if let Some(StmtResult::FastRows { columns, rows }) = self.result.as_ref() {
             return self
@@ -602,7 +585,6 @@ impl ReddbStmt {
                 .map_or(0, |record| record.schema_values().len())
         }
     }
-
     fn column_name_at(&self, col_index: usize) -> Option<&str> {
         if let Some(StmtResult::FastRows { columns, rows }) = self.result.as_ref() {
             let current_idx = self.next_row?.checked_sub(1)?;
@@ -618,7 +600,6 @@ impl ReddbStmt {
                 .map(AsRef::as_ref)
         }
     }
-
     fn column_value_at(&self, col_index: usize) -> Option<&Value> {
         if let Some(StmtResult::FastRows { rows, .. }) = self.result.as_ref() {
             let current_idx = self.next_row?.checked_sub(1)?;
@@ -695,7 +676,6 @@ fn execute_prepared_core(
                 .map_err(|error| (ReddbStatus::CallError, error.to_string()))
         }
     };
-
     let tx_active = engine.tx_active();
     if session_scoped_sql || tx_active {
         engine.with_sql_tx_connection(|| run_direct(tx_active))

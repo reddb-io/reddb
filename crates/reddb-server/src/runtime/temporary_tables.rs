@@ -2,6 +2,7 @@ use super::authz::privilege::collect_nested_read_tables;
 use super::impl_core_result_cache_scopes::collect_table_refs;
 use super::{RedDBRuntime, RuntimeQueryResult};
 use crate::{RedDBError, RedDBResult};
+use reddb_engine::catalog::DeclaredColumnContract;
 use reddb_rql::ast::{
     Expr, FieldRef, InsertEntityType, MaintenanceCommand, QueryExpr, SelectItem, Span, TableSource,
 };
@@ -37,7 +38,6 @@ impl TemporaryTables {
             }
         }
     }
-
     pub(crate) fn may_create(sql: &str) -> bool {
         let start = sql.trim_start();
         start
@@ -46,7 +46,6 @@ impl TemporaryTables {
             || start.starts_with("--")
             || start.starts_with("/*")
     }
-
     pub(crate) fn try_execute(
         &mut self,
         primary: &RedDBRuntime,
@@ -94,7 +93,6 @@ impl TemporaryTables {
             result.statement_type = "create table";
             return Ok(Some(result));
         }
-
         let Some(engine) = self.engine.as_ref() else {
             return Ok(None);
         };
@@ -113,7 +111,6 @@ impl TemporaryTables {
             ));
         }
         reject_transaction(primary)?;
-
         if !parameters.is_empty() {
             expr = reddb_engine::query::parameters::bind(&expr, parameters)
                 .map_err(|err| RedDBError::Query(err.to_string()))?;
@@ -187,9 +184,7 @@ impl TemporaryTables {
     }
 }
 
-fn declared_projection(
-    columns: &[reddb_engine::catalog::DeclaredColumnContract],
-) -> Vec<SelectItem> {
+fn declared_projection(columns: &[DeclaredColumnContract]) -> Vec<SelectItem> {
     columns
         .iter()
         .map(|column| SelectItem::Expr {

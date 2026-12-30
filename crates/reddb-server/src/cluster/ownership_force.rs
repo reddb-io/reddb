@@ -13,7 +13,6 @@ impl ForceTransitionCapability {
     pub fn granted_to(operator: NodeIdentity) -> Self {
         Self { operator }
     }
-
     pub fn operator(&self) -> &NodeIdentity {
         &self.operator
     }
@@ -37,12 +36,9 @@ impl OperatorReason {
     pub fn new(text: impl Into<String>) -> Result<Self, EmptyOperatorReason> {
         let text = text.into();
         let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err(EmptyOperatorReason);
-        }
+        crate::bail_if!(trimmed.is_empty(), EmptyOperatorReason);
         Ok(Self(trimmed.to_string()))
     }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -75,30 +71,24 @@ impl ForcedTransitionRequest {
             reason: None,
         }
     }
-
     pub fn with_capability(mut self, capability: ForceTransitionCapability) -> Self {
         self.capability = Some(capability);
         self
     }
-
     pub fn with_reason(mut self, reason: OperatorReason) -> Self {
         self.reason = Some(reason);
         self
     }
-
     pub fn with_replicas(mut self, replicas: impl IntoIterator<Item = NodeIdentity>) -> Self {
         self.new_replicas = replicas.into_iter().collect();
         self
     }
-
     pub fn collection(&self) -> &CollectionId {
         &self.collection
     }
-
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
-
     pub fn target(&self) -> &NodeIdentity {
         &self.target
     }
@@ -169,38 +159,30 @@ impl ForcedTransitionAudit {
     pub fn attempted_at_ms(&self) -> u64 {
         self.attempted_at_ms
     }
-
     pub fn operator(&self) -> Option<&NodeIdentity> {
         self.operator.as_ref()
     }
-
     pub fn reason(&self) -> Option<&str> {
         self.reason.as_deref()
     }
-
     pub fn collection(&self) -> &CollectionId {
         &self.collection
     }
-
     pub fn range_id(&self) -> RangeId {
         self.range_id
     }
-
     pub fn target(&self) -> &NodeIdentity {
         &self.target
     }
-
     pub fn disposition(&self) -> &ForcedTransitionDisposition {
         &self.disposition
     }
-
     pub fn is_allowed(&self) -> bool {
         matches!(
             self.disposition,
             ForcedTransitionDisposition::Allowed { .. }
         )
     }
-
     pub fn fenced_old_owner(&self) -> bool {
         matches!(
             self.disposition,
@@ -252,7 +234,6 @@ pub fn force_transition(
 ) -> ForcedTransitionAudit {
     let operator = request.capability.as_ref().map(|c| c.operator().clone());
     let reason = request.reason.as_ref().map(|r| r.as_str().to_string());
-
     let audit = |disposition| ForcedTransitionAudit {
         attempted_at_ms: now_ms,
         operator: operator.clone(),
@@ -277,14 +258,12 @@ pub fn force_transition(
             ForceFailure::UnknownRange,
         ));
     };
-
     let previous_owner = current.owner().clone();
     let previous_epoch = current.epoch();
     let previous_version = current.version();
     let next = current.transfer_to(request.target.clone(), request.new_replicas.clone());
     let new_epoch = next.epoch();
     let new_version = next.version();
-
     match catalog.apply_update(next) {
         Ok(_) => audit(ForcedTransitionDisposition::Allowed {
             previous_owner,
@@ -306,15 +285,12 @@ mod tests {
     use crate::cluster::ownership::{
         OwnershipEpoch, PlacementMetadata, RangeBounds, RangeWriteReject, ShardKeyMode,
     };
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn catalog_with(owner: &str, replicas: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -331,42 +307,34 @@ mod tests {
             .unwrap();
         (catalog, orders)
     }
-
     fn capability(operator: &str) -> ForceTransitionCapability {
         ForceTransitionCapability::granted_to(ident(operator))
     }
-
     fn reason() -> OperatorReason {
         OperatorReason::new("primary AZ lost, promoting surviving copy").unwrap()
     }
-
     fn authorised_request(orders: &CollectionId, target: &str) -> ForcedTransitionRequest {
         ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident(target))
             .with_capability(capability("CN=operator-root"))
             .with_reason(reason())
     }
-
     #[test]
     fn operator_reason_rejects_blank_input() {
         assert_eq!(OperatorReason::new(""), Err(EmptyOperatorReason));
         assert_eq!(OperatorReason::new("   "), Err(EmptyOperatorReason));
         assert_eq!(OperatorReason::new("\t\n "), Err(EmptyOperatorReason));
     }
-
     #[test]
     fn operator_reason_trims_surrounding_whitespace() {
         let r = OperatorReason::new("  recover orders/1  ").unwrap();
         assert_eq!(r.as_str(), "recover orders/1");
     }
-
     #[test]
     fn force_denied_without_capability() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let req = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident("CN=node-b"))
             .with_reason(reason());
-
         let audit = force_transition(&mut catalog, &req, 1_000);
-
         assert!(!audit.is_allowed());
         assert_eq!(
             audit.disposition(),
@@ -378,15 +346,12 @@ mod tests {
         assert!(audit.to_string().contains("DENIED"));
         assert_eq!(audit.attempted_at_ms(), 1_000);
     }
-
     #[test]
     fn force_denied_without_reason() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let req = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident("CN=node-b"))
             .with_capability(capability("CN=operator-root"));
-
         let audit = force_transition(&mut catalog, &req, 2_000);
-
         assert!(!audit.is_allowed());
         assert_eq!(
             audit.disposition(),
@@ -397,7 +362,6 @@ mod tests {
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-a"));
     }
-
     #[test]
     fn missing_capability_is_reported_before_missing_reason() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -408,16 +372,13 @@ mod tests {
             &ForcedTransitionDisposition::Denied(ForceDenial::MissingCapability)
         );
     }
-
     #[test]
     fn authorised_force_bumps_epoch_and_moves_owner() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let req = ForcedTransitionRequest::new(orders.clone(), RangeId::new(1), ident("CN=node-z"))
             .with_capability(capability("CN=operator-root"))
             .with_reason(reason());
-
         let audit = force_transition(&mut catalog, &req, 5_000);
-
         assert!(audit.is_allowed());
         assert!(audit.fenced_old_owner());
         match audit.disposition() {
@@ -436,20 +397,17 @@ mod tests {
                 assert_eq!(previous_version.value(), 1);
                 assert_eq!(new_version.value(), 2);
             }
-            other => panic!("expected Allowed, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         let range = catalog.range(&orders, RangeId::new(1)).unwrap();
         assert_eq!(range.owner(), &ident("CN=node-z"));
         assert_eq!(range.epoch().value(), 2);
     }
-
     #[test]
     fn audit_evidence_records_operator_reason_and_boundary() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
         let req = authorised_request(&orders, "CN=node-b");
-
         let audit = force_transition(&mut catalog, &req, 7_777);
-
         assert_eq!(audit.operator(), Some(&ident("CN=operator-root")));
         assert_eq!(
             audit.reason(),
@@ -464,7 +422,6 @@ mod tests {
         assert!(line.contains("CN=node-a"));
         assert!(line.contains("CN=node-b"));
     }
-
     #[test]
     fn reappearing_old_owner_is_fenced_after_force() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b"]);
@@ -493,15 +450,12 @@ mod tests {
             .admit_public_write(&ident("CN=node-b"), &orders, b"k", current_epoch)
             .is_ok());
     }
-
     #[test]
     fn force_against_unknown_range_fails_and_is_audited() {
         let mut catalog = ShardOwnershipCatalog::new();
         let orders = collection("orders");
         let req = authorised_request(&orders, "CN=node-b");
-
         let audit = force_transition(&mut catalog, &req, 3_000);
-
         assert!(!audit.is_allowed());
         assert_eq!(
             audit.disposition(),
@@ -511,7 +465,6 @@ mod tests {
         assert!(audit.reason().is_some());
         assert!(audit.to_string().contains("FAILED"));
     }
-
     #[test]
     fn ordinary_safety_checks_are_untouched_by_the_force_path() {
         use crate::cluster::ownership_transition::{

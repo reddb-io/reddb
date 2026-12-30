@@ -1,4 +1,5 @@
 use super::*;
+use crate::storage::engine::PageType;
 
 impl UnifiedStore {
     pub(super) fn write_native_meta_page(
@@ -9,20 +10,15 @@ impl UnifiedStore {
         let Some(pager) = &self.pager else {
             return Ok((0, 0));
         };
-
         let page_id = match existing_page.filter(|page| *page != 0) {
             Some(page) => page,
             None => pager
-                .allocate_page(crate::storage::engine::PageType::NativeMeta)
+                .allocate_page(PageType::NativeMeta)
                 .map_err(|err| StoreError::Serialization(err.to_string()))?
                 .page_id(),
         };
-
         let checksum = reddb_file::native_store_page_checksum(data);
-        let mut page = crate::storage::engine::Page::new(
-            crate::storage::engine::PageType::NativeMeta,
-            page_id,
-        );
+        let mut page = crate::storage::engine::Page::new(PageType::NativeMeta, page_id);
         let bytes = page.as_bytes_mut();
         let content_start = crate::storage::engine::HEADER_SIZE;
         let copy_len = data.len().min(bytes.len() - content_start);
@@ -32,7 +28,6 @@ impl UnifiedStore {
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
         Ok((page_id, checksum))
     }
-
     pub(super) fn read_native_meta_page(
         &self,
         page_id: u32,
@@ -43,12 +38,10 @@ impl UnifiedStore {
                 "{label} requires paged mode"
             )));
         };
-        if page_id == 0 {
-            return Err(StoreError::Serialization(format!(
-                "{label} page is not set"
-            )));
-        }
-
+        crate::bail_if!(
+            page_id == 0,
+            StoreError::Serialization(format!("{label} page is not set"))
+        );
         let page = pager
             .read_page(page_id)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;

@@ -5,9 +5,7 @@ fn return_preference(headers: &Args) -> Result<Option<&str>> {
     for pair in headers.get("prefer").into_iter().flat_map(|s| s.split(',')) {
         if let Some((name, value)) = pair.trim().split_once('=') {
             if name.eq_ignore_ascii_case("return") {
-                if wanted.is_some() {
-                    return Err(bad());
-                }
+                crate::bail_if!(wanted.is_some(), bad());
                 wanted = Some(if value.eq_ignore_ascii_case("minimal") {
                     "minimal"
                 } else if value.eq_ignore_ascii_case("representation") {
@@ -34,9 +32,7 @@ fn mutation_key<'a>(
     let unique = reddb_engine::catalog::enforcement::resolved_uniqueness_rules(&contract)
         .iter()
         .any(|rule| rule.columns.as_slice() == [key]);
-    if !unique {
-        return Err(config_error());
-    }
+    crate::bail_if!(!unique, config_error());
     let kind = contract
         .declared_columns
         .iter()
@@ -70,18 +66,19 @@ pub(super) fn mutate(
     };
     match (method, path) {
         ("POST", []) if !spec.insert.is_empty() => {
-            if input.len() != spec.insert.len()
-                || spec.insert.iter().any(|k| !input.contains_key(k))
-            {
-                return Err(invalid());
-            }
+            crate::bail_if!(
+                input.len() != spec.insert.len()
+                    || spec.insert.iter().any(|k| !input.contains_key(k)),
+                invalid()
+            );
             insert_row(rt, name, spec, input, None)
         }
         ("PATCH", [id]) if !spec.update.is_empty() => {
             let (key, value) = mutation_key(rt, name, spec, id)?;
-            if input.is_empty() || input.keys().any(|k| !spec.update.contains(k)) {
-                return Err(invalid());
-            }
+            crate::bail_if!(
+                input.is_empty() || input.keys().any(|k| !spec.update.contains(k)),
+                invalid()
+            );
             let (cols, mut vals): (Vec<_>, Vec<_>) = input.into_iter().unzip();
             let assignments = cols
                 .iter()
@@ -94,16 +91,12 @@ pub(super) fn mutate(
                 assignments.join(","),
                 vals.len()
             );
-            if execute(rt, sql, &vals)?.affected_rows == 0 {
-                return Err(missing());
-            }
+            crate::bail_if!(execute(rt, sql, &vals)?.affected_rows == 0, missing());
             Ok(empty(204))
         }
         ("DELETE", [id]) if spec.delete => {
             let (key, value) = mutation_key(rt, name, spec, id)?;
-            if !input.is_empty() {
-                return Err(invalid());
-            }
+            crate::bail_if!(!input.is_empty(), invalid());
             let preference = return_preference(headers)?;
             let representation = preference == Some("representation");
             let res = if representation {
@@ -120,9 +113,7 @@ pub(super) fn mutate(
                 json_response(200, JsonValue::Object(row))
             } else {
                 let sql = format!("DELETE FROM {name} WHERE {key}=$1");
-                if execute(rt, sql, &[value])?.affected_rows == 0 {
-                    return Err(missing());
-                }
+                crate::bail_if!(execute(rt, sql, &[value])?.affected_rows == 0, missing());
                 empty(204)
             };
             if let Some(pref) = preference {
@@ -173,23 +164,22 @@ pub(super) fn queue(
     opts: &Args,
     body: &[u8],
 ) -> Result<HttpResponse> {
-    if method != "POST" {
-        return Err(json_error(405, "Use POST for a queue operation"));
-    }
-    if !opts.is_empty()
-        || !(body.is_empty()
-            || matches!(crate::json::from_slice(body),Ok(JsonValue::Object(o)) if o.is_empty()))
-    {
-        return Err(bad());
-    }
+    crate::bail_if!(
+        method != "POST",
+        json_error(405, "Use POST for a queue operation")
+    );
+    crate::bail_if!(
+        !opts.is_empty()
+            || !(body.is_empty()
+                || matches!(crate::json::from_slice(body),Ok(JsonValue::Object(o)) if o.is_empty())),
+        bad()
+    );
     let tenant = user
         .tenant
         .as_deref()
         .filter(|s| ident(s) && !s.contains("__"))
         .ok_or_else(|| json_error(403, "Tenant queue unavailable"))?;
-    if name.contains("__") {
-        return Err(config_error());
-    }
+    crate::bail_if!(name.contains("__"), config_error());
     let queue = format!("{tenant}__{name}");
     let sql = match path {
         ["deliveries"] => format!("QUEUE READ {queue} GROUP {group} CONSUMER rest COUNT 1"),

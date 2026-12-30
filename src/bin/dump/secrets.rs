@@ -63,7 +63,6 @@ impl Secrets {
             ..Self::default()
         }
     }
-
     pub(crate) fn find(
         &mut self,
         rt: &RedDBRuntime,
@@ -108,17 +107,14 @@ impl Secrets {
                 .collect(),
         )
     }
-
     pub(crate) fn left_out(&mut self, key: String) {
         self.left_out.push(key);
     }
-
     pub(crate) fn restored(&mut self, empty: Vec<String>) {
         for field in empty {
             *self.empty.entry(field).or_default() += 1;
         }
     }
-
     pub(crate) fn note(&self) -> Option<String> {
         (self.unclear > 0).then(|| {
             format!(
@@ -128,7 +124,6 @@ impl Secrets {
             )
         })
     }
-
     pub(crate) fn to_set(&self) -> Option<String> {
         let mut places: Vec<String> = self
             .empty

@@ -25,23 +25,14 @@ use std::fmt::Debug;
 
 pub trait Step: Send + Sync + Debug {
     fn id(&self) -> &str;
-
     fn name(&self) -> &str;
-
     fn labels(&self) -> &[String];
-
     fn add_label(&mut self, label: String);
-
     fn requirements(&self) -> &[TraverserRequirement];
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult;
-
     fn reset(&mut self);
-
     fn clone_step(&self) -> Box<dyn Step>;
-
     fn as_any(&self) -> &dyn Any;
-
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
@@ -89,7 +80,6 @@ impl StepResult {
     pub fn emit_one(traverser: Traverser) -> Self {
         StepResult::Emit(vec![traverser])
     }
-
     pub fn emit_many(traversers: Vec<Traverser>) -> Self {
         if traversers.is_empty() {
             StepResult::Filter
@@ -97,11 +87,9 @@ impl StepResult {
             StepResult::Emit(traversers)
         }
     }
-
     pub fn is_filter(&self) -> bool {
         matches!(self, StepResult::Filter)
     }
-
     pub fn has_traversers(&self) -> bool {
         match self {
             StepResult::Emit(t) => !t.is_empty(),
@@ -109,7 +97,6 @@ impl StepResult {
             _ => false,
         }
     }
-
     pub fn into_traversers(self) -> Vec<Traverser> {
         match self {
             StepResult::Emit(t) | StepResult::Hold(t) => t,
@@ -133,9 +120,7 @@ pub enum StepPosition {
 
 pub trait TraversalParent: Send + Sync {
     fn global_children(&self) -> Vec<&dyn Traversal>;
-
     fn local_children(&self) -> Vec<&dyn Traversal>;
-
     fn children(&self) -> Vec<&dyn Traversal> {
         let mut all = self.global_children();
         all.extend(self.local_children());
@@ -145,21 +130,13 @@ pub trait TraversalParent: Send + Sync {
 
 pub trait Traversal: Send + Sync + Debug {
     fn steps(&self) -> &[Box<dyn Step>];
-
     fn steps_mut(&mut self) -> &mut Vec<Box<dyn Step>>;
-
     fn add_step(&mut self, step: Box<dyn Step>);
-
     fn insert_step(&mut self, index: usize, step: Box<dyn Step>);
-
     fn remove_step(&mut self, index: usize) -> Box<dyn Step>;
-
     fn get_step(&self, index: usize) -> Option<&dyn Step>;
-
     fn find_step(&self, id: &str) -> Option<&dyn Step>;
-
     fn requirements(&self) -> Vec<TraverserRequirement>;
-
     fn reset(&mut self);
 }
 
@@ -176,14 +153,12 @@ impl BasicTraversal {
             requirements_cache: None,
         }
     }
-
     pub fn with_steps(steps: Vec<Box<dyn Step>>) -> Self {
         Self {
             steps,
             requirements_cache: None,
         }
     }
-
     fn invalidate_cache(&mut self) {
         self.requirements_cache = None;
     }
@@ -208,40 +183,32 @@ impl Traversal for BasicTraversal {
     fn steps(&self) -> &[Box<dyn Step>] {
         &self.steps
     }
-
     fn steps_mut(&mut self) -> &mut Vec<Box<dyn Step>> {
         self.invalidate_cache();
         &mut self.steps
     }
-
     fn add_step(&mut self, step: Box<dyn Step>) {
         self.invalidate_cache();
         self.steps.push(step);
     }
-
     fn insert_step(&mut self, index: usize, step: Box<dyn Step>) {
         self.invalidate_cache();
         self.steps.insert(index, step);
     }
-
     fn remove_step(&mut self, index: usize) -> Box<dyn Step> {
         self.invalidate_cache();
         self.steps.remove(index)
     }
-
     fn get_step(&self, index: usize) -> Option<&dyn Step> {
         self.steps.get(index).map(|s| s.as_ref())
     }
-
     fn find_step(&self, id: &str) -> Option<&dyn Step> {
         self.steps.iter().find(|s| s.id() == id).map(|s| s.as_ref())
     }
-
     fn requirements(&self) -> Vec<TraverserRequirement> {
         if let Some(ref cached) = self.requirements_cache {
             return cached.clone();
         }
-
         let mut reqs: Vec<TraverserRequirement> = Vec::new();
         for step in &self.steps {
             for req in step.requirements() {
@@ -252,7 +219,6 @@ impl Traversal for BasicTraversal {
         }
         reqs
     }
-
     fn reset(&mut self) {
         for step in &mut self.steps {
             step.reset();
@@ -263,21 +229,18 @@ impl Traversal for BasicTraversal {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_step_result_emit_one() {
         let traverser = Traverser::new("test");
         let result = StepResult::emit_one(traverser);
         assert!(result.has_traversers());
     }
-
     #[test]
     fn test_step_result_filter() {
         let result = StepResult::Filter;
         assert!(result.is_filter());
         assert!(!result.has_traversers());
     }
-
     #[test]
     fn test_step_result_into_traversers() {
         let t1 = Traverser::new("a");
@@ -286,7 +249,6 @@ mod tests {
         let traversers = result.into_traversers();
         assert_eq!(traversers.len(), 2);
     }
-
     #[test]
     fn test_basic_traversal() {
         let traversal = BasicTraversal::new();

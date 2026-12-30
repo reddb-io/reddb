@@ -56,7 +56,6 @@ impl MultiModeExecutor {
         let gremlin = GremlinExecutor::new(Arc::clone(&graph));
         let sparql = SparqlExecutor::new(Arc::clone(&graph));
         let natural = NaturalExecutor::new(Arc::clone(&graph));
-
         Self {
             unified,
             gremlin,
@@ -64,10 +63,8 @@ impl MultiModeExecutor {
             natural,
         }
     }
-
     pub fn execute(&self, query: &str) -> Result<ExecuteResult, ExecutionError> {
         let mode = detect_mode(query);
-
         match mode {
             QueryMode::Sql | QueryMode::Cypher | QueryMode::Path => {
                 let ast = parse_multi(query).map_err(|e| ExecutionError::new(e.to_string()))?;
@@ -112,7 +109,6 @@ impl MultiModeExecutor {
             ))),
         }
     }
-
     pub fn execute_as(
         &self,
         query: &str,
@@ -173,13 +169,11 @@ impl ExecuteResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn create_test_executor() -> MultiModeExecutor {
         let graph = Arc::new(GraphStore::new());
         let index = Arc::new(GraphTableIndex::new());
         MultiModeExecutor::new(graph, index)
     }
-
     #[test]
     fn test_gremlin_mode_detection() {
         let executor = create_test_executor();
@@ -187,7 +181,6 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(result.unwrap().mode, QueryMode::Gremlin);
     }
-
     #[test]
     fn test_sparql_mode_detection() {
         let executor = create_test_executor();
@@ -195,7 +188,6 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(result.unwrap().mode, QueryMode::Sparql);
     }
-
     #[test]
     fn test_natural_mode_detection() {
         let executor = create_test_executor();

@@ -44,15 +44,12 @@ impl IngestReport {
     pub fn total(&self) -> usize {
         self.rows.len() + self.failed.len()
     }
-
     pub fn accepted(&self) -> usize {
         self.rows.len()
     }
-
     pub fn rejected(&self) -> usize {
         self.failed.len()
     }
-
     pub fn ok(&self) -> bool {
         self.failed.is_empty()
     }
@@ -218,7 +215,6 @@ impl IngestSession {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn feed(&mut self, chunk: &[u8]) -> IngestReport {
         self.buffer.extend_from_slice(chunk);
         let mut report = IngestReport::default();
@@ -254,7 +250,6 @@ impl IngestSession {
         }
         report
     }
-
     pub fn finish(&mut self) -> IngestReport {
         if self.buffer.is_empty() {
             return IngestReport::default();
@@ -263,34 +258,27 @@ impl IngestSession {
         let tail_with_newline: Vec<u8> = tail.into_iter().chain(std::iter::once(b'\n')).collect();
         self.feed(&tail_with_newline)
     }
-
     pub fn total_accepted(&self) -> usize {
         self.total_accepted
     }
-
     pub fn total_rejected(&self) -> usize {
         self.total_rejected
     }
-
     pub fn buffered_bytes(&self) -> usize {
         self.buffer.len()
     }
 }
 
 pub fn ack_payload(accepted: usize, rejected: usize, failures: &[(usize, String)]) -> JsonValue {
-    let mut obj = Map::new();
-    obj.insert("ok".to_string(), JsonValue::Bool(rejected == 0));
-    obj.insert("accepted".to_string(), JsonValue::Number(accepted as f64));
-    obj.insert("rejected".to_string(), JsonValue::Number(rejected as f64));
+    let mut obj = crate::json_map!({
+        "ok": rejected == 0,
+        "accepted": accepted as f64,
+        "rejected": rejected as f64,
+    });
     if !failures.is_empty() {
         let details: Vec<JsonValue> = failures
             .iter()
-            .map(|(line, reason)| {
-                let mut o = Map::new();
-                o.insert("line".to_string(), JsonValue::Number(*line as f64));
-                o.insert("error".to_string(), JsonValue::String(reason.clone()));
-                JsonValue::Object(o)
-            })
+            .map(|(line, reason)| crate::json!({ "line": *line as f64, "error": reason.clone() }))
             .collect();
         obj.insert("failures".to_string(), JsonValue::Array(details));
     }
@@ -300,7 +288,6 @@ pub fn ack_payload(accepted: usize, rejected: usize, failures: &[(usize, String)
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn json_ingest_does_not_clamp_at_two_to_the_63rd() {
         let upper = 2f64.powi(63);
@@ -313,21 +300,18 @@ mod tests {
             Value::Integer(i64::MIN)
         );
     }
-
     fn val_text(v: &Value) -> Option<&str> {
         match v {
             Value::Text(s) => Some(s.as_ref()),
             _ => None,
         }
     }
-
     fn val_int(v: &Value) -> Option<i64> {
         match v {
             Value::Integer(n) => Some(*n),
             _ => None,
         }
     }
-
     #[test]
     fn content_type_detection_recognises_ndjson_variants() {
         assert_eq!(
@@ -347,7 +331,6 @@ mod tests {
             IngestContentType::Auto
         );
     }
-
     #[test]
     fn parse_json_array_body() {
         let body = br#"[
@@ -360,7 +343,6 @@ mod tests {
         assert_eq!(val_int(&report.rows[0]["ts"]), Some(1));
         assert_eq!(val_text(&report.rows[0]["msg"]), Some("hi"));
     }
-
     #[test]
     fn parse_single_object_body() {
         let body = br#"{"ts": 42, "msg": "alone"}"#;
@@ -368,7 +350,6 @@ mod tests {
         assert_eq!(report.accepted(), 1);
         assert_eq!(val_int(&report.rows[0]["ts"]), Some(42));
     }
-
     #[test]
     fn parse_envelope_with_rows_key() {
         let body = br#"{
@@ -382,7 +363,6 @@ mod tests {
         let report = parse_body(body, IngestContentType::Auto);
         assert_eq!(report.accepted(), 3);
     }
-
     #[test]
     fn parse_ndjson_body() {
         let body = b"{\"ts\":1}\n{\"ts\":2}\n{\"ts\":3}\n";
@@ -390,7 +370,6 @@ mod tests {
         assert_eq!(report.accepted(), 3);
         assert_eq!(report.rejected(), 0);
     }
-
     #[test]
     fn parse_ndjson_tolerates_blank_and_comment_lines() {
         let body = b"\n# comment\n{\"ts\":1}\n\n# another\n{\"ts\":2}\n";
@@ -398,7 +377,6 @@ mod tests {
         assert_eq!(report.accepted(), 2);
         assert_eq!(report.rejected(), 0);
     }
-
     #[test]
     fn parse_ndjson_reports_per_line_failures() {
         let body = b"{\"ts\":1}\nnot-json\n{\"ts\":3}\n";
@@ -407,7 +385,6 @@ mod tests {
         assert_eq!(report.rejected(), 1);
         assert_eq!(report.failed[0].0, 2);
     }
-
     #[test]
     fn parse_array_item_that_is_not_an_object_is_rejected_with_index() {
         let body = br#"[{"ts":1}, 42, {"ts":3}]"#;
@@ -416,7 +393,6 @@ mod tests {
         assert_eq!(report.rejected(), 1);
         assert_eq!(report.failed[0].0, 1);
     }
-
     #[test]
     fn numbers_preserve_integer_precision() {
         let body = br#"[{"a": 42, "b": 3.14, "c": 9999999999}]"#;
@@ -426,7 +402,6 @@ mod tests {
         assert!(matches!(row["b"], Value::Float(_)));
         assert_eq!(val_int(&row["c"]), Some(9999999999));
     }
-
     #[test]
     fn nested_object_flattens_to_text_by_default() {
         let body = br#"[{"payload": {"nested": "value"}}]"#;
@@ -435,7 +410,6 @@ mod tests {
         let text = val_text(&row["payload"]).unwrap_or("");
         assert!(text.contains("nested"));
     }
-
     #[test]
     fn session_emits_rows_as_newlines_arrive() {
         let mut s = IngestSession::new();
@@ -448,7 +422,6 @@ mod tests {
         assert_eq!(end.accepted(), 0);
         assert_eq!(s.total_accepted(), 2);
     }
-
     #[test]
     fn session_flushes_trailing_line_without_newline_on_finish() {
         let mut s = IngestSession::new();
@@ -461,7 +434,6 @@ mod tests {
         assert_eq!(end.accepted(), 1);
         assert_eq!(s.total_accepted(), 2);
     }
-
     #[test]
     fn session_carries_failures_with_cumulative_line_numbers() {
         let mut s = IngestSession::new();
@@ -470,14 +442,12 @@ mod tests {
         assert_eq!(s.total_accepted(), 2);
         assert_eq!(s.total_rejected(), 2);
     }
-
     #[test]
     fn session_tolerates_crlf_endings() {
         let mut s = IngestSession::new();
         s.feed(b"{\"ts\":1}\r\n{\"ts\":2}\r\n");
         assert_eq!(s.total_accepted(), 2);
     }
-
     #[test]
     fn ack_payload_shape_is_stable() {
         let ack = ack_payload(5, 0, &[]);
@@ -487,7 +457,6 @@ mod tests {
         assert!(obj.contains_key("rejected"));
         assert!(!obj.contains_key("failures"));
     }
-
     #[test]
     fn ack_payload_includes_failure_details_when_present() {
         let ack = ack_payload(2, 1, &[(3, "broken JSON".to_string())]);

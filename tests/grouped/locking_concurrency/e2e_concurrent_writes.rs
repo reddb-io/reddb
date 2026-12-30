@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec_ok as exec, rt as open_runtime};
 use std::sync::Arc;
 use std::thread;
@@ -6,15 +7,10 @@ use std::thread;
 fn insert_acquires_intent_exclusive_locks() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT, v INT)");
-
     let before = rt.lock_manager().stats();
     exec(&rt, "INSERT INTO t (id, v) VALUES (1, 10)");
     let after = rt.lock_manager().stats();
-    assert!(
-        after.requests >= before.requests + 2,
-        "INSERT should acquire ≥ 2 locks: delta = {}",
-        after.requests - before.requests,
-    );
+    assert!(after.requests >= before.requests + 2);
     assert!(after.granted >= before.granted + 2);
 }
 
@@ -23,7 +19,6 @@ fn update_acquires_intent_exclusive_locks() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT, v INT)");
     exec(&rt, "INSERT INTO t (id, v) VALUES (1, 10)");
-
     let before = rt.lock_manager().stats();
     exec(&rt, "UPDATE t SET v = 99 WHERE id = 1");
     let after = rt.lock_manager().stats();
@@ -35,7 +30,6 @@ fn delete_acquires_intent_exclusive_locks() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT)");
     exec(&rt, "INSERT INTO t (id) VALUES (1), (2)");
-
     let before = rt.lock_manager().stats();
     exec(&rt, "DELETE FROM t WHERE id = 1");
     let after = rt.lock_manager().stats();
@@ -48,7 +42,6 @@ fn twenty_threads_five_collections_do_not_deadlock() {
     for c in 0..5 {
         exec(&rt, &format!("CREATE TABLE c{c} (id INT, v INT)"));
     }
-
     let mut handles = Vec::new();
     for t in 0..20 {
         let r = Arc::clone(&rt);
@@ -62,10 +55,10 @@ fn twenty_threads_five_collections_do_not_deadlock() {
         }));
     }
     for h in handles {
-        h.join().expect("writer thread panicked");
+        h.join().expect("");
     }
     for c in 0..5 {
-        let r = rt.execute_query(&format!("SELECT * FROM c{c}")).unwrap();
-        assert!(!r.result.records.is_empty(), "c{c} empty");
+        let r = rt.exec(&format!("SELECT * FROM c{c}"));
+        assert!(!r.result.records.is_empty());
     }
 }

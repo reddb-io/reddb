@@ -1,9 +1,7 @@
 import { RedDBError } from './errors.js'
-
 const MAX_REPLICAS = 256
 export const TOPOLOGY_TRANSPORT_METADATA_KEY = 'x-reddb-topology-transport'
 const decoder = new TextDecoder('utf-8', { fatal: true })
-
 export function decodeTopology(bytes) {
   if (bytes.length < 5) throw new RedDBError('PROTOCOL', 'truncated topology')
   if (bytes[0] !== 1) return null
@@ -41,7 +39,6 @@ export function decodeTopology(bytes) {
   }
   return { version: 1, epoch, primary, replicas }
 }
-
 export function topologyAddress(address, protocol) {
   if (typeof address !== 'string' || address.length === 0 || address.length > 4096) return null
   try {
@@ -53,7 +50,6 @@ export function topologyAddress(address, protocol) {
     return null
   }
 }
-
 function sqlTokens(sql) {
   if (typeof sql !== 'string' || sql.length > 1_048_576) return null
   const tokens = []

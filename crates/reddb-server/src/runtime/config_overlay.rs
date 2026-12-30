@@ -66,7 +66,6 @@ pub fn apply_config_file(store: &UnifiedStore, path: &str, first_start: bool) ->
         );
         return 0;
     };
-
     let mut written = 0;
     let mut flat: Vec<(String, JsonValue)> = Vec::new();
     flatten_json("", &parsed, &mut flat);
@@ -202,7 +201,6 @@ fn flatten_json(prefix: &str, value: &JsonValue, out: &mut Vec<(String, JsonValu
 
 pub fn coerce_env_value(key: &str, raw: &str) -> Option<reddb_types::Value> {
     use reddb_types::Value;
-
     let default = default_for(key)?;
     match default {
         JsonValue::Bool(_) => match raw.to_ascii_lowercase().as_str() {
@@ -225,7 +223,6 @@ pub fn coerce_env_value(key: &str, raw: &str) -> Option<reddb_types::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn env_name_follows_convention() {
         assert_eq!(env_name_for("durability.mode"), "REDDB_DURABILITY_MODE");
@@ -238,7 +235,6 @@ mod tests {
             "REDDB_STORAGE_BULK_INSERT_MAX_BUFFERED_ROWS"
         );
     }
-
     #[test]
     fn coerce_bool_accepts_common_forms() {
         use reddb_types::Value;
@@ -260,7 +256,6 @@ mod tests {
         );
         assert!(coerce_env_value("concurrency.locking.enabled", "maybe").is_none());
     }
-
     #[test]
     fn coerce_number_rejects_garbage() {
         use reddb_types::Value;
@@ -270,15 +265,14 @@ mod tests {
         );
         assert!(coerce_env_value("storage.wal.max_interval_ms", "fast").is_none());
     }
-
     #[test]
     fn a_setting_that_asks_for_a_login_is_found() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("config.json");
-        let path = path.to_str().expect("path");
+        let path = path.to_str().expect("");
         let store = UnifiedStore::new();
         let found = || setting_that_asks_for_login(&store, path);
-        assert_eq!(found(), None, "no file");
+        assert_eq!(found(), None);
         for (text, setting) in [
             ("not JSON", None),
             (
@@ -291,9 +285,9 @@ mod tests {
             ),
             (r#"{"auth.enabled": "yes"}"#, Some("auth.enabled")),
         ] {
-            std::fs::write(path, text).expect("file");
+            std::fs::write(path, text).expect("");
             let expected = setting.map(|name| (name.to_string(), "the configuration file"));
-            assert_eq!(found(), expected, "{text}");
+            assert_eq!(found(), expected);
         }
         store.set_config_tree("auth.require_auth", &crate::json!(false));
         assert_eq!(found().map(|found| found.1), Some("the configuration file"));
@@ -301,21 +295,19 @@ mod tests {
         let expected = ("auth.require_auth".to_string(), "the stored settings");
         assert_eq!(found(), Some(expected));
     }
-
     #[test]
     fn settings_of_the_file_that_do_not_count_are_named() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("config.json");
-        let path = path.to_str().expect("path");
+        let path = path.to_str().expect("");
         let store = UnifiedStore::new();
-        assert!(unused_settings(&store, path).is_empty(), "no file");
+        assert!(unused_settings(&store, path).is_empty());
         for text in ["not JSON", "[1]"] {
-            std::fs::write(path, text).expect("file");
+            std::fs::write(path, text).expect("");
             let warnings = unused_settings(&store, path);
-            assert_eq!(warnings.len(), 1, "{text}");
-            assert!(warnings[0].contains("isn't a JSON object"), "{warnings:?}");
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains("isn't a JSON object"));
         }
-
         std::fs::write(
             path,
             r#"{
@@ -328,7 +320,7 @@ mod tests {
                 "policy": {"enforcement_mode": "legacy_rbac"}
             }"#,
         )
-        .expect("file");
+        .expect("");
         store.set_config_tree(
             "backup",
             &crate::json!({"enabled": false, "interval_secs": 3600}),
@@ -336,7 +328,7 @@ mod tests {
         store.set_config_tree("query.max_recursion_depth", &crate::json!(1000));
         store.set_config_tree("logging.level", &crate::json!("debug"));
         let warnings = unused_settings(&store, path);
-        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert_eq!(warnings.len(), 4);
         let all = warnings.join("\n");
         for text in [
             "`durability.mode` has no effect",
@@ -347,11 +339,11 @@ mod tests {
             "`backup.interval_secs`",
             "use MIGRATE POLICY MODE",
         ] {
-            assert!(all.contains(text), "{text}: {all}");
+            assert!(all.contains(text));
         }
-        assert!(!all.contains("max_recursion_depth"), "{all}");
-        assert!(!all.contains("logging.level"), "{all}");
-        assert_eq!(apply_config_file(&store, path, false), 1, "the new setting");
+        assert!(!all.contains("max_recursion_depth"));
+        assert!(!all.contains("logging.level"));
+        assert_eq!(apply_config_file(&store, path, false), 1);
         assert_eq!(
             store.get_config("backup.enabled"),
             Some(reddb_types::Value::Boolean(false))
@@ -366,7 +358,6 @@ mod tests {
         assert_eq!(store.get_config("policy.enforcement_mode"), None);
         assert_eq!(unused_settings(&store, path).len(), 3);
     }
-
     #[test]
     fn unknown_key_returns_none() {
         assert!(coerce_env_value("nonexistent.key", "42").is_none());

@@ -1,3 +1,5 @@
+use crate::storage::query::unified::ExecutionError;
+use crate::storage::StoreError;
 use std::cell::Cell;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -92,12 +94,8 @@ pub(crate) fn charge(work: u64) -> RedDBResult<()> {
     })
 }
 
-pub(crate) fn graph_work_check(
-) -> Option<fn(u64) -> Result<(), crate::storage::query::unified::ExecutionError>> {
-    active().then_some(|work| {
-        charge(work)
-            .map_err(|cause| crate::storage::query::unified::ExecutionError::new(cause.to_string()))
-    })
+pub(crate) fn graph_work_check() -> Option<fn(u64) -> Result<(), ExecutionError>> {
+    active().then_some(|work| charge(work).map_err(|cause| ExecutionError::new(cause.to_string())))
 }
 
 pub(crate) fn scan<T>(
@@ -124,14 +122,14 @@ pub(crate) fn scan<T>(
 }
 
 pub(crate) fn try_scan<T>(
-    visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, crate::storage::StoreError>,
+    visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, StoreError>,
     consume: impl FnMut(&UnifiedEntity) -> bool,
 ) -> RedDBResult<T> {
     scan(visit, consume)?.map_err(RedDBError::from)
 }
 
 pub(crate) fn try_scan_result<T>(
-    visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, crate::storage::StoreError>,
+    visit: impl FnOnce(&mut dyn FnMut(&UnifiedEntity) -> bool) -> Result<T, StoreError>,
     consume: impl FnMut(&UnifiedEntity) -> RedDBResult<bool>,
 ) -> RedDBResult<T> {
     visit_result(|consume| try_scan(visit, consume), consume)
@@ -163,7 +161,6 @@ pub(crate) fn visit_result<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn scan_fixture() -> UnifiedEntity {
         UnifiedEntity::table_row(
             crate::storage::unified::entity::EntityId::new(1),
@@ -172,7 +169,6 @@ mod tests {
             vec![],
         )
     }
-
     #[test]
     fn consumer_failure_rejects_partial_scan_without_a_call_budget() {
         assert!(!active());
@@ -200,7 +196,6 @@ mod tests {
             .contains("read memory limit fixture"));
         assert_eq!(consumed, 2);
     }
-
     #[test]
     fn first_consumer_failure_survives_a_later_visitor_failure() {
         let entity = scan_fixture();
@@ -214,12 +209,11 @@ mod tests {
         let error = result
             .expect_err("consumer failure must survive")
             .to_string();
-        assert!(error.contains("first consumer failure"), "{error}");
+        assert!(error.contains("first consumer failure"));
     }
-
     #[test]
     fn fallible_scan_charges_once_per_row_and_preserves_budget_exhaustion() {
-        let _scope = Scope::enter(3, 60_000).expect("budget");
+        let _scope = Scope::enter(3, 60_000).expect("");
         let entity = scan_fixture();
         let mut consumed = 0;
         let result = try_scan_result(
@@ -237,14 +231,13 @@ mod tests {
             },
         );
         let error = result.expect_err("fourth row exceeds budget").to_string();
-        assert!(error.contains("work_max"), "{error}");
-        assert_eq!(consumed, 3, "exact work boundary must remain usable");
+        assert!(error.contains("work_max"));
+        assert_eq!(consumed, 3);
     }
-
     #[test]
     fn fallible_index_visit_preserves_prepaid_work_and_successful_stop() {
-        let _scope = Scope::enter(3, 60_000).expect("budget");
-        charge(3).expect("index candidates charged before visitation");
+        let _scope = Scope::enter(3, 60_000).expect("");
+        charge(3).expect("");
         let entity = scan_fixture();
         let mut consumed = 0;
         let result = visit_result(
@@ -261,31 +254,30 @@ mod tests {
                 Ok(consumed < 2)
             },
         );
-        assert_eq!(result.expect("visitor must not double charge rows"), 17);
-        assert_eq!(consumed, 2, "normal stop remains successful");
-        charge(0).expect("exact prepaid boundary");
-        assert!(charge(1).is_err(), "prepaid work must not be reset");
+        assert_eq!(result.expect(""), 17);
+        assert_eq!(consumed, 2);
+        charge(0).expect("");
+        assert!(charge(1).is_err());
     }
-
     #[test]
     fn graph_pattern_expansion_consumes_the_call_budget() {
         use crate::storage::engine::GraphStore;
         use crate::storage::query::unified::UnifiedExecutor;
         let graph = GraphStore::new();
         for name in ["a", "b", "c", "d"] {
-            graph.add_node_with_label(name, name, "node").expect("node");
+            graph.add_node_with_label(name, name, "node").expect("");
         }
         for source in ["a", "b", "c", "d"] {
             for target in ["a", "b", "c", "d"] {
                 graph
                     .add_edge_with_label(source, target, "step", 1.0)
-                    .expect("edge");
+                    .expect("");
             }
         }
         let query =
             reddb_rql::modes::parse_multi("MATCH (a)-[:step]->(b)-[:step]->(c) RETURN a.id AS id")
-                .expect("pattern");
-        let scope = Scope::enter(10, 60_000).expect("budget");
+                .expect("");
+        let scope = Scope::enter(10, 60_000).expect("");
         let result = UnifiedExecutor::execute_on_with_graph_properties_checked(
             &graph,
             &query,
@@ -298,35 +290,30 @@ mod tests {
             .to_string()
             .contains("work_max"));
         drop(scope);
-        let result = UnifiedExecutor::execute_on(&graph, &query).expect("unbudgeted graph");
+        let result = UnifiedExecutor::execute_on(&graph, &query).expect("");
         assert_eq!(result.records.len(), 64);
     }
-
     #[test]
     fn exact_work_boundary_is_sticky_and_scope_does_not_leak() {
-        let scope = Scope::enter(3, 60_000).expect("budget");
-        charge(1).expect("first statement");
-        charge(2).expect("second statement consumes remaining work");
-        charge(0).expect("exact boundary");
+        let scope = Scope::enter(3, 60_000).expect("");
+        charge(1).expect("");
+        charge(2).expect("");
+        charge(0).expect("");
         assert!(charge(1)
             .expect_err("exhausted")
             .to_string()
             .contains("work_max"));
-        assert!(
-            charge(0).is_err(),
-            "exhaustion cannot be reset by a later phase"
-        );
+        assert!(charge(0).is_err());
         drop(scope);
-        charge(u64::MAX).expect("cleanup is unbudgeted");
-        let _next = Scope::enter(1, 60_000).expect("new call");
-        charge(1).expect("fresh budget");
+        charge(u64::MAX).expect("");
+        let _next = Scope::enter(1, 60_000).expect("");
+        charge(1).expect("");
     }
-
     #[test]
     fn deadline_is_observed_and_scope_is_thread_local() {
-        let _scope = Scope::enter(1_000, 1).expect("budget");
+        let _scope = Scope::enter(1_000, 1).expect("");
         CURRENT.with(|slot| {
-            let mut budget = slot.get().expect("active budget");
+            let mut budget = slot.get().expect("");
             budget.started = Instant::now() - Duration::from_secs(1);
             slot.set(Some(budget));
         });
@@ -336,32 +323,30 @@ mod tests {
             .contains("timeout_ms"));
         std::thread::spawn(|| {
             assert!(!active());
-            charge(u64::MAX).expect("other connection thread");
+            charge(u64::MAX).expect("");
         })
         .join()
-        .expect("worker");
+        .expect("");
     }
-
     #[test]
     fn charged_loop_observes_deadline_without_a_statement_boundary() {
-        let _scope = Scope::enter(1_000, 1).expect("budget");
+        let _scope = Scope::enter(1_000, 1).expect("");
         CURRENT.with(|slot| {
-            let mut budget = slot.get().expect("active budget");
+            let mut budget = slot.get().expect("");
             budget.started = Instant::now() - Duration::from_secs(1);
             slot.set(Some(budget));
         });
         for _ in 0..255 {
-            charge(1).expect("clock sample is deferred");
+            charge(1).expect("");
         }
         assert!(charge(1)
             .expect_err("periodic check")
             .to_string()
             .contains("timeout_ms"));
     }
-
     #[test]
     fn scan_stops_before_consuming_over_budget_entity() {
-        let _scope = Scope::enter(3, 60_000).expect("budget");
+        let _scope = Scope::enter(3, 60_000).expect("");
         let entity = UnifiedEntity::table_row(
             crate::storage::unified::entity::EntityId::new(1),
             "t",

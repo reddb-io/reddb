@@ -7,13 +7,12 @@ fn compressed_values_require_their_expanded_allocation_before_decode() {
         Value::Blob(vec![7; 256 * 1024]),
     ] {
         let bytes = value.to_bytes();
-        assert!(bytes.len() < 1024, "fixture must actually compress");
+        assert!(bytes.len() < 1024);
         assert!(matches!(
             Value::from_bytes_with_limit(&bytes, 4096),
             Err(ValueError::ReadLimitExceeded { .. })
         ));
-        let (decoded, consumed) =
-            Value::from_bytes_with_limit(&bytes, 1024 * 1024).expect("admitted expanded value");
+        let (decoded, consumed) = Value::from_bytes_with_limit(&bytes, 1024 * 1024).expect("");
         assert_eq!(decoded, value);
         assert_eq!(consumed, bytes.len());
     }
@@ -23,17 +22,14 @@ fn compressed_values_require_their_expanded_allocation_before_decode() {
 fn arrays_share_one_allowance_and_reserve_their_element_slots() {
     let values = Value::Array(vec![Value::text("a".repeat(4096)); 16]);
     let bytes = values.to_bytes();
-    assert!(
-        bytes.len() < 8192,
-        "encoded input fits; decoded children must share the allowance"
-    );
+    assert!(bytes.len() < 8192);
     assert!(matches!(
         Value::from_bytes_with_limit(&bytes, 8192),
         Err(ValueError::ReadLimitExceeded { .. })
     ));
     assert_eq!(
         Value::from_bytes_with_limit(&bytes, 256 * 1024)
-            .expect("array")
+            .expect("")
             .0,
         values
     );
@@ -57,10 +53,7 @@ fn impossible_lengths_and_nesting_fail_without_panicking_or_allocating_the_claim
         let mut bytes = vec![kind.to_byte()];
         bytes.extend_from_slice(&[0xff; 9]);
         bytes.push(1);
-        assert!(
-            Value::from_bytes_with_limit(&bytes, 4096).is_err(),
-            "{kind:?}"
-        );
+        assert!(Value::from_bytes_with_limit(&bytes, 4096).is_err());
     }
     let mut bytes = Vec::new();
     for _ in 0..256 {
@@ -80,7 +73,7 @@ fn impossible_lengths_and_nesting_fail_without_panicking_or_allocating_the_claim
         bytes.extend_from_slice(&[DataType::Array.to_byte(), 0]);
         let result = Value::from_bytes_with_limit(&bytes, 1024 * 1024);
         if depth == maximum {
-            assert_eq!(result.expect("exact depth boundary").1, bytes.len());
+            assert_eq!(result.expect("").1, bytes.len());
         } else {
             assert!(matches!(
                 result,
@@ -95,7 +88,7 @@ fn exact_allocation_boundary_is_admitted_and_truncated_payloads_still_fail() {
     let bytes = Value::text("small").to_bytes();
     let first_allowed = (0..4096)
         .find(|limit| Value::from_bytes_with_limit(&bytes, *limit).is_ok())
-        .expect("bounded small value");
+        .expect("");
     assert!(first_allowed > bytes.len());
     assert!(matches!(
         Value::from_bytes_with_limit(&bytes, first_allowed - 1),
@@ -103,7 +96,7 @@ fn exact_allocation_boundary_is_admitted_and_truncated_payloads_still_fail() {
     ));
     assert_eq!(
         Value::from_bytes_with_limit(&bytes, first_allowed)
-            .expect("exact boundary")
+            .expect("")
             .0,
         Value::text("small")
     );
@@ -127,21 +120,17 @@ fn bounded_and_legacy_decoders_agree_for_every_registered_uncompressed_tag() {
             bytes[1] = 4;
         }
         if kind == DataType::Cron {
-            let schedule = reddb_types::CronSchedule::new("0 0 * * *", "UTC").expect("schedule");
+            let schedule = reddb_types::CronSchedule::new("0 0 * * *", "UTC").expect("");
             let encoded = Value::Cron(std::sync::Arc::new(schedule)).to_bytes();
             bytes[..encoded.len()].copy_from_slice(&encoded);
         }
-        let expected = Value::from_bytes(&bytes).expect("valid zero/default payload");
+        let expected = Value::from_bytes(&bytes).expect("");
         assert_eq!(
-            Value::from_bytes_with_limit(&bytes, 4096).expect("bounded default"),
-            expected,
-            "{kind:?}"
+            Value::from_bytes_with_limit(&bytes, 4096).expect(""),
+            expected
         );
         for end in 0..expected.1 {
-            assert!(
-                Value::from_bytes_with_limit(&bytes[..end], 4096).is_err(),
-                "{kind:?}: {end}"
-            );
+            assert!(Value::from_bytes_with_limit(&bytes[..end], 4096).is_err());
         }
     }
 }
@@ -173,7 +162,7 @@ fn nonempty_references_vectors_and_nested_values_keep_their_canonical_layout() {
     ]);
     let bytes = value.to_bytes();
     assert_eq!(
-        Value::from_bytes_with_limit(&bytes, 64 * 1024).expect("canonical nested value"),
+        Value::from_bytes_with_limit(&bytes, 64 * 1024).expect(""),
         (value, bytes.len())
     );
     for end in 0..bytes.len() {
@@ -192,12 +181,12 @@ fn nonempty_references_vectors_and_nested_values_keep_their_canonical_layout() {
 fn frames_without_content_size_must_match_the_declared_expansion_exactly() {
     use std::io::Write;
     let plaintext = vec![b'x'; 1000];
-    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3).expect("encoder");
-    encoder.include_contentsize(false).expect("omit size hint");
-    encoder.write_all(&plaintext).expect("compress");
-    let frame = encoder.finish().expect("frame");
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3).expect("");
+    encoder.include_contentsize(false).expect("");
+    encoder.write_all(&plaintext).expect("");
+    let frame = encoder.finish().expect("");
     assert_eq!(
-        zstd::zstd_safe::get_frame_content_size(&frame).expect("frame header"),
+        zstd::zstd_safe::get_frame_content_size(&frame).expect(""),
         None
     );
     let encode_length = |mut length: usize, bytes: &mut Vec<u8>| loop {
@@ -221,15 +210,9 @@ fn frames_without_content_size_must_match_the_declared_expansion_exactly() {
                 } else {
                     Value::Blob(plaintext.clone())
                 };
-                assert_eq!(
-                    result.expect("valid frame without size hint"),
-                    (expected, bytes.len())
-                );
+                assert_eq!(result.expect(""), (expected, bytes.len()));
             } else {
-                assert!(
-                    result.is_err(),
-                    "{kind:?}: actual 1000, declared {declared}"
-                );
+                assert!(result.is_err());
             }
         }
     }
@@ -240,30 +223,23 @@ fn successive_value_frames_consume_one_allocation_allowance() {
     let value = Value::Array(vec![Value::Blob(vec![7; 2400])]);
     let bytes = value.to_bytes();
     let mut probe = 16 * 1024;
-    let (decoded, consumed) =
-        Value::from_bytes_with_budget(&bytes, &mut probe).expect("admitted value");
+    let (decoded, consumed) = Value::from_bytes_with_budget(&bytes, &mut probe).expect("");
     assert_eq!(decoded, value);
     assert_eq!(consumed, bytes.len());
     let cost = 16 * 1024 - probe;
-    assert!(
-        cost > 2400,
-        "account decoded slots and input as well as the blob"
-    );
+    assert!(cost > 2400);
     let mut remaining = 2 * cost - 1;
-    Value::from_bytes_with_budget(&bytes, &mut remaining).expect("first frame fits");
+    Value::from_bytes_with_budget(&bytes, &mut remaining).expect("");
     let before_failure = remaining;
     assert!(matches!(
         Value::from_bytes_with_budget(&bytes, &mut remaining),
         Err(ValueError::ReadLimitExceeded { .. })
     ));
-    assert_eq!(
-        remaining, before_failure,
-        "failed admission leaves the allowance unchanged"
-    );
+    assert_eq!(remaining, before_failure);
     remaining += 1;
     assert_eq!(
         Value::from_bytes_with_budget(&bytes, &mut remaining)
-            .expect("exact remaining allowance")
+            .expect("")
             .0,
         value
     );
@@ -280,7 +256,7 @@ fn malformed_frame_does_not_consume_the_shared_allowance() {
     let bytes = Value::Integer(7).to_bytes();
     assert_eq!(
         Value::from_bytes_with_budget(&bytes, &mut remaining)
-            .expect("retry valid frame")
+            .expect("")
             .0,
         Value::Integer(7)
     );

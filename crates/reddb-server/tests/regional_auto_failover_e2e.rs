@@ -1,28 +1,3 @@
-//! ADR 0089 Step 5 live multi-node E2E qualification suite for opt-in
-//! automatic regional failover, witness exclusion, sibling tail-fetch, and
-//! no-auto-failback on returning regional members:
-//! 1. `step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail_closed`:
-//!    2 data regions (`us-east` `n1`, `eu-west` `n2`) + 1 voting witness
-//!    (`ap-south` `w3`), verifying witness exclusion from both automatic
-//!    placement and explicit `OwnershipTransition` proposals, pre-kill strict
-//!    writes, and fail-closed strict-write halt without unsafe single-region
-//!    promotion after killing data node `n2` while supervisor Raft quorum
-//!    survives (`n1` + `w3`).
-//! 2. `step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and_preserves_writes`:
-//!    3 data regions (`us-east` `n1`, `eu-west` `n2`, `ap-south` `n3`), RF=3,
-//!    persistent disks, verifying default `automatic_regional_failover_enabled
-//!    == false` blocks failover and halts `orders/1`, real sibling lag gap
-//!    (`n2 > n3`) verified via live `ProbeRangeCursor` + `FetchRangeWalTail`,
-//!    opt-in `RegionalFailoverConfig::enabled_for_qualification()` promotion to
-//!    `epoch == 2` preserving 100% of confirmed rows, halt clearance, and
-//!    post-failover writes across surviving regions (`n2`, `n3`).
-//! 3. `step5_returning_lost_region_repairs_without_auto_failback`:
-//!    3-region failover after killing owner `n1`, promoting a survivor (`n2` or
-//!    `n3`), writing additional outage rows, restarting `n1` on its persistent
-//!    disk, waiting for mirror repair and convergence, and asserting `n1`
-//!    catches up to 100% physical parity while ownership remains pinned on the
-//!    promoted successor with no automatic failback.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -286,7 +261,6 @@ impl LiveClusterNode {
     fn grpc_addr(&self) -> String {
         format!("http://127.0.0.1:{}", self.grpc_port)
     }
-
     async fn pause_grpc(&mut self) {
         if let Some(task) = self.grpc_task.take() {
             task.abort();
@@ -299,7 +273,6 @@ impl LiveClusterNode {
             .await;
         }
     }
-
     async fn resume_grpc(&mut self) {
         assert!(
             self.grpc_task.is_none() && self.grpc_rt.is_none(),
@@ -323,7 +296,6 @@ impl LiveClusterNode {
         self.grpc_task = Some(task);
         self.grpc_rt = Some(grpc_rt);
     }
-
     async fn kill_and_release(mut self) {
         self.supervisor.stop();
         if let Some(task) = self.grpc_task.take() {
@@ -446,7 +418,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
             addrs,
         );
     }
-
     let cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -461,25 +432,21 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     .with_failover_unreachable_ms(params.failover_unreachable_ms)
     .with_failure_domains(params.domains)
     .with_spread_key(SpreadLevel::Region);
-
     assert_eq!(
         cluster_cfg.regional_failover,
         RegionalFailoverConfig::default(),
         "ClusterConfig.regional_failover must default to opt-in disabled"
     );
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("build per-node tokio runtime");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle)
         .expect("attach runtime");
-
     let grpc_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -490,7 +457,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     let grpc_task = grpc_rt.handle().spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -528,7 +494,6 @@ async fn boot_witness_node(
     .with_mode(SupervisorMode::ShardedCluster)
     .with_timings(40, 360, 80, 2_500, 2_200);
     sup_cfg.failure_domains = failure_domains;
-
     let supervisor = SupervisorNode::new_witness(&state_dir, sup_cfg).expect("boot witness");
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -545,7 +510,6 @@ async fn boot_witness_node(
     let grpc_task = node_rt.handle().spawn(async move {
         let _ = witness_server.serve_on(listener).await;
     });
-
     LiveWitnessNode {
         state_dir,
         supervisor,
@@ -571,7 +535,6 @@ async fn boot_three_region_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
         let (listener, port) = bind_free_tcp();
@@ -583,7 +546,6 @@ async fn boot_three_region_cluster(
         domains.insert(node_id.to_owned(), fd);
         listeners.push((node_id.to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -603,7 +565,6 @@ async fn boot_three_region_cluster(
         .await;
         nodes.push(node);
     }
-
     wait_for_cluster_ready(&nodes, 2).await;
     (nodes, peers, domains)
 }
@@ -828,11 +789,9 @@ fn three_region_orders_spec() -> StrictQuorumSpec {
 async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail_closed() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cluster_id = "step5-two-region-witness-halt";
-
     let (l1, p1) = bind_free_tcp();
     let (l2, p2) = bind_free_tcp();
     let (lw, pw) = bind_free_tcp();
-
     let fd1 = FailureDomainMap::parse_member_spec("region=us-east,zone=us-east-a,host=h1,disk=d1")
         .expect("fd1");
     let fd2 = FailureDomainMap::parse_member_spec("region=eu-west,zone=eu-west-a,host=h2,disk=d2")
@@ -840,7 +799,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
     let fdw =
         FailureDomainMap::parse_member_spec("region=ap-south,zone=ap-south-a,host=hw,disk=dw")
             .expect("fdw");
-
     let peers = vec![
         ClusterPeerInfo::data("n1", format!("http://127.0.0.1:{p1}"), "", "")
             .with_failure_domains(fd1.as_map().clone()),
@@ -853,7 +811,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
     domains.insert("n1".to_owned(), fd1);
     domains.insert("n2".to_owned(), fd2);
     domains.insert("w3".to_owned(), fdw.clone());
-
     let witness = boot_witness_node(
         dir.path().join("w3"),
         cluster_id,
@@ -878,7 +835,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         ElectionOutcome::NotElectable,
         "witness must refuse leadership candidacy"
     );
-
     let initial_voters = voters_from_peers(&peers, &domains);
     let mut data_nodes = Vec::with_capacity(2);
     for (node_id, port, listener) in [("n1", p1, l1), ("n2", p2, l2)] {
@@ -899,8 +855,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         data_nodes.push(node);
     }
     wait_for_cluster_ready(&data_nodes, 2).await;
-
-    // 1. Place `orders` (RF=2, 2 ranges across n1 & n2) and verify witness `w3` is excluded.
     let rt0 = data_nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT)")
@@ -909,7 +863,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
     .await
     .expect("join create orders");
     sync_all_nodes(&data_nodes);
-
     let orders_coll = CollectionId::new("orders").expect("orders coll");
     let placed_wires: Vec<WireRangeOwnership> = {
         let snap = find_leader(&data_nodes).coordinator.catalog_snapshot();
@@ -940,9 +893,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
             "RF=2 range holders must be exclusively data nodes n1 and n2"
         );
     }
-
-    // Explicitly propose witness `w3` as owner and as hot mirror via OwnershipTransition
-    // control-plane proposals -> `guard_placement_proposal` MUST reject every proposal.
     let leader_sup = Arc::clone(&find_leader(&data_nodes).supervisor);
     let witness_as_owner_create = ClusterCatalogEvent::EstablishCollection {
         collection: "witness_owner_rejected".to_owned(),
@@ -974,7 +924,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         "guard_placement_proposal must reject witness as EstablishCollection owner: \
          {owner_create_reply:?}"
     );
-
     let witness_as_mirror_create = ClusterCatalogEvent::EstablishCollection {
         collection: "witness_mirror_rejected".to_owned(),
         shard_column: "id".to_owned(),
@@ -1006,7 +955,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         "guard_placement_proposal must reject witness as EstablishCollection hot mirror: \
          {mirror_create_reply:?}"
     );
-
     let base_range = placed_wires[0].clone();
     let mut witness_owner_update = base_range.clone();
     witness_owner_update.owner_id = "w3".to_owned();
@@ -1027,7 +975,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         !owner_update_reply.committed && !owner_update_reply.error.is_empty(),
         "guard_placement_proposal must reject witness as UpdateRange owner: {owner_update_reply:?}"
     );
-
     let mut witness_mirror_update = base_range;
     witness_mirror_update.hot_mirror_replicas = vec!["w3".to_owned()];
     witness_mirror_update.catalog_version += 1;
@@ -1047,7 +994,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
          {mirror_update_reply:?}"
     );
     drop(leader_sup);
-
     sync_all_nodes(&data_nodes);
     {
         let snap = find_leader(&data_nodes).coordinator.catalog_snapshot();
@@ -1072,9 +1018,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
             assert!(!wire.hot_mirror_replicas.iter().any(|id| id == "w3"));
         }
     }
-
-    // 2. Configure regional strict ranges across us-east (n1) and eu-west (n2), verify
-    //    pre-kill writes succeed, and enable RegionalFailoverConfig::enabled_for_qualification().
     let n1_owned_range = placed_wires
         .iter()
         .find(|w| w.owner_id == "n1")
@@ -1085,7 +1028,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         .find(|w| w.owner_id == "n2")
         .expect("range owned by n2")
         .clone();
-
     for wire in &placed_wires {
         let mirror_id = wire.hot_mirror_replicas[0].as_str();
         let spec = StrictQuorumSpec {
@@ -1115,7 +1057,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
             );
         }
     }
-
     let rt_seed = data_nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         for id in 1..=8i64 {
@@ -1127,13 +1068,11 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
     })
     .await
     .expect("join pre-kill seed writes");
-
     let rt_check = data_nodes[0].runtime.clone();
     let pre_rows = tokio::task::spawn_blocking(move || read_all_rows(&rt_check, "orders"))
         .await
         .expect("join pre-kill read");
     assert_eq!(pre_rows.len(), 8, "all 8 pre-kill writes must commit");
-
     for node in &data_nodes {
         assert!(
             !node
@@ -1150,15 +1089,11 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
                 .automatic_regional_failover_enabled
         );
     }
-
-    // 3. Kill data node `n2`: supervisor Raft quorum survives (`n1` + witness `w3`),
-    //    YET strict writes HALT fail-closed with zero unsafe single-region promotion!
     let n2_idx = data_nodes
         .iter()
         .position(|n| n.node_id == "n2")
         .expect("n2 present");
     data_nodes.remove(n2_idx).kill_and_release().await;
-
     wait_for_cluster_ready(&data_nodes, 1).await;
     assert_eq!(data_nodes.len(), 1);
     assert_eq!(data_nodes[0].node_id, "n1");
@@ -1170,7 +1105,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         !witness.supervisor.is_control_leader(),
         "witness w3 must NEVER become control leader"
     );
-
     let cp_reply = data_nodes[0]
         .supervisor
         .propose_to_leader(
@@ -1183,9 +1117,7 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         cp_reply.committed,
         "supervisor Raft quorum (n1 + witness w3) must remain alive: {cp_reply:?}"
     );
-
     wait_until_peer_unreachable(&data_nodes, "n2", FAILOVER_UNREACHABLE_MS).await;
-
     let n1_coord = Arc::clone(&data_nodes[0].coordinator);
     n1_coord.check_regional_strict_write_capacity();
     let promoted = n1_coord.failover_unreachable_member("n2").await;
@@ -1193,7 +1125,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         promoted, 0,
         "2-region + witness losing a data region must NEVER perform single-region promotion"
     );
-
     sync_all_nodes(&data_nodes);
     let n2_range_after = range_wire(&n1_coord, "orders", n2_owned_range.range_id);
     assert_eq!(
@@ -1205,7 +1136,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         n2_range_after.ownership_epoch, 1,
         "range epoch must remain 1 when promotion is blocked"
     );
-
     for rid in [n1_owned_range.range_id, n2_owned_range.range_id] {
         let halt = n1_coord.regional_halt_reason("orders", rid);
         assert!(
@@ -1214,8 +1144,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         );
     }
     drop(n1_coord);
-
-    // Subsequent writes targeting BOTH n1's locally owned range AND n2's range MUST fail closed.
     let n1_target_id = find_id_for_range(&n1_owned_range, 100);
     let n2_target_id = find_id_for_range(&n2_owned_range, 500);
     let rt_after = data_nodes[0].runtime.clone();
@@ -1232,7 +1160,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
     })
     .await
     .expect("join halted write probes");
-
     assert!(
         res_n1_range.is_err(),
         "strict write to surviving owner n1's range must fail closed while halted: {res_n1_range:?}"
@@ -1241,13 +1168,11 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         res_n2_range.is_err(),
         "strict write to lost region n2's range must fail closed while halted: {res_n2_range:?}"
     );
-
     let local_rows = read_local_physical_rows(&data_nodes[0].runtime, "orders");
     assert!(
         !local_rows.contains_key(&n1_target_id) && !local_rows.contains_key(&n2_target_id),
         "halted writes must not persist into local storage"
     );
-
     let witness_has_rdb = std::fs::read_dir(&witness.state_dir)
         .expect("read witness dir")
         .filter_map(Result::ok)
@@ -1256,7 +1181,6 @@ async fn step5_two_region_plus_witness_data_region_kill_halts_strict_writes_fail
         !witness_has_rdb,
         "witness node must never create any .rdb data file"
     );
-
     witness.kill_and_release().await;
     for node in data_nodes {
         node.kill_and_release().await;
@@ -1269,8 +1193,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
     let dir = tempfile::tempdir().expect("tempdir");
     let (mut nodes, _, _) =
         boot_three_region_cluster(dir.path(), "step5-three-region-tail-fetch", 1).await;
-
-    // 1. Create single-range RF=3 `orders/1` owned by `n1`, mirrors `n2` and `n3`.
     let rt_create = find_node(&nodes, "n1").runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1282,7 +1204,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
     .await
     .expect("join create orders");
     sync_all_nodes(&nodes);
-
     let initial_wire = range_wire(&find_leader(&nodes).coordinator, "orders", 1);
     assert_eq!(initial_wire.owner_id, "n1", "orders/1 owner must be n1");
     let initial_mirrors: BTreeSet<&str> = initial_wire
@@ -1296,7 +1217,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         "orders/1 mirrors must be n2 and n3"
     );
     assert_eq!(initial_wire.ownership_epoch, 1);
-
     let spec = three_region_orders_spec();
     for node in &nodes {
         assert!(
@@ -1314,8 +1234,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
             Some(spec.clone())
         );
     }
-
-    // 2. Seed baseline committed rows 1..=6 replicated durably to n1, n2, and n3.
     let mut expected_rows = BTreeMap::new();
     for id in 1..=6i64 {
         expected_rows.insert(id, format!("seed-{id}"));
@@ -1331,7 +1249,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
     })
     .await
     .expect("join baseline seed writes");
-
     let n1_ref = find_node(&nodes, "n1");
     let base_n2 = wait_for_probe_lsn(n1_ref, find_node(&nodes, "n2"), "orders", 1, 1, 6).await;
     let base_n3 = wait_for_probe_lsn(n1_ref, find_node(&nodes, "n3"), "orders", 1, 1, 6).await;
@@ -1344,10 +1261,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         "baseline BLAKE3 tail hashes must match"
     );
     let baseline_lsn = base_n2.durable_lsn;
-
-    // 3. Inject a real sibling lag gap: partition n3's inbound gRPC listener while n1 commits
-    //    rows 7..=9 to n1 + n2 (2-of-3 quorum), then kill owner n1 BEFORE resuming n3 so n1
-    //    can never deliver rows 7..=9 to n3.
     {
         let n3_mut = nodes
             .iter_mut()
@@ -1355,7 +1268,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
             .expect("n3 present");
         n3_mut.pause_grpc().await;
     }
-
     for id in 7..=9i64 {
         expected_rows.insert(id, format!("lag-{id}"));
     }
@@ -1370,7 +1282,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
     })
     .await
     .expect("join lag-gap writes");
-
     let ahead_n2 = wait_for_probe_lsn(
         find_node(&nodes, "n1"),
         find_node(&nodes, "n2"),
@@ -1395,13 +1306,11 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         6,
         "partitioned n3 must remain at 6 baseline rows before owner n1 kill"
     );
-
     let n1_idx = nodes
         .iter()
         .position(|n| n.node_id == "n1")
         .expect("n1 present");
     nodes.remove(n1_idx).kill_and_release().await;
-
     {
         let n3_mut = nodes
             .iter_mut()
@@ -1409,12 +1318,8 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
             .expect("n3 present");
         n3_mut.resume_grpc().await;
     }
-
     wait_for_cluster_ready(&nodes, 1).await;
     wait_until_peer_unreachable(&nodes, "n1", FAILOVER_UNREACHABLE_MS).await;
-
-    // 4. Verify live gRPC ProbeRangeCursor observes n2 > n3 (both FullDurable, gap-free)
-    //    and FetchRangeWalTail serves the exact framed sibling delta (n3..=n2] from n2.
     let leader_ref = find_leader(&nodes);
     let probe_n2 = probe_cursor(leader_ref, find_node(&nodes, "n2"), "orders", 1, 1).await;
     let probe_n3 = probe_cursor(leader_ref, find_node(&nodes, "n3"), "orders", 1, 1).await;
@@ -1435,7 +1340,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         probe_n3.durable_lsn
     );
     assert_eq!(probe_n3.durable_lsn, baseline_lsn);
-
     let tail_reply = fetch_wal_tail(
         leader_ref,
         find_node(&nodes, "n2"),
@@ -1458,8 +1362,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         !tail_reply.wal.is_empty(),
         "framed sibling WAL delta payload must be non-empty"
     );
-
-    // 5. Default `automatic_regional_failover_enabled == false` MUST block failover and halt.
     let leader_coord = Arc::clone(&find_leader(&nodes).coordinator);
     let blocked_promoted = leader_coord.failover_unreachable_member("n1").await;
     assert_eq!(
@@ -1478,9 +1380,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         "blocked regional failover must halt orders/1 fail-closed"
     );
     drop(leader_coord);
-
-    // 6. Enable opt-in RegionalFailoverConfig::enabled_for_qualification(), clear halt,
-    //    and trigger live failover -> promotes survivor to epoch == 2 with 100% row parity.
     for node in &nodes {
         node.coordinator
             .set_regional_failover_config(RegionalFailoverConfig::enabled_for_qualification());
@@ -1492,7 +1391,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         let _ = node.coordinator.clear_regional_halt("orders", 1);
         assert!(node.coordinator.regional_halt_reason("orders", 1).is_none());
     }
-
     let promoted_wire = trigger_and_wait_for_promotion(&nodes, "n1", "orders", 1, 2).await;
     let promoted_owner = promoted_wire.owner_id.clone();
     assert!(
@@ -1510,7 +1408,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
             .is_none(),
         "halt must be cleared after successful regional promotion"
     );
-
     let new_owner_node = find_node(&nodes, &promoted_owner);
     assert_eq!(
         read_local_physical_rows(&new_owner_node.runtime, "orders"),
@@ -1524,9 +1421,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
             .await
             .expect("join post-promotion read");
     assert_eq!(sql_rows_after_failover, expected_rows);
-
-    // 7. Ensure surviving mirror catches up if it lagged, then verify post-failover writes
-    //    succeed across surviving regions (`n2`, `n3`).
     let other_survivor_id = if promoted_owner == "n2" { "n3" } else { "n2" };
     let catchup_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < catchup_deadline {
@@ -1540,7 +1434,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-
     for id in 10..=12i64 {
         expected_rows.insert(id, format!("post-{id}"));
     }
@@ -1555,7 +1448,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
     })
     .await
     .expect("join post-failover writes");
-
     let rt_final = find_node(&nodes, &promoted_owner).runtime.clone();
     let final_rows = tokio::task::spawn_blocking(move || read_all_rows(&rt_final, "orders"))
         .await
@@ -1564,7 +1456,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         final_rows, expected_rows,
         "post-failover reads must contain all 12 pre-kill, lag-gap, and post-failover rows"
     );
-
     let mirror_parity_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < mirror_parity_deadline {
         if read_local_physical_rows(&find_node(&nodes, other_survivor_id).runtime, "orders")
@@ -1579,7 +1470,6 @@ async fn step5_three_region_opt_in_auto_failover_executes_sibling_tail_fetch_and
         expected_rows,
         "surviving remote mirror `{other_survivor_id}` must replicate all post-failover writes"
     );
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1590,7 +1480,6 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
     let dir = tempfile::tempdir().expect("tempdir");
     let cluster_id = "step5-returning-region-no-failback";
     let (mut nodes, peers, domains) = boot_three_region_cluster(dir.path(), cluster_id, 1).await;
-
     let rt_create = find_node(&nodes, "n1").runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1602,11 +1491,9 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
     .await
     .expect("join create orders");
     sync_all_nodes(&nodes);
-
     let initial_wire = range_wire(&find_leader(&nodes).coordinator, "orders", 1);
     assert_eq!(initial_wire.owner_id, "n1", "orders/1 must start on n1");
     assert_eq!(initial_wire.ownership_epoch, 1);
-
     let spec = three_region_orders_spec();
     for node in &nodes {
         node.coordinator
@@ -1614,8 +1501,6 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
         node.coordinator
             .set_regional_failover_config(RegionalFailoverConfig::enabled_for_qualification());
     }
-
-    // 1. Seed pre-kill rows 1..=6 and verify replication across all 3 regions.
     let mut expected_rows = BTreeMap::new();
     for id in 1..=6i64 {
         expected_rows.insert(id, format!("pre-{id}"));
@@ -1631,12 +1516,9 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
     })
     .await
     .expect("join pre-kill seed writes");
-
     let n1_ref = find_node(&nodes, "n1");
     let _ = wait_for_probe_lsn(n1_ref, find_node(&nodes, "n2"), "orders", 1, 1, 6).await;
     let _ = wait_for_probe_lsn(n1_ref, find_node(&nodes, "n3"), "orders", 1, 1, 6).await;
-
-    // 2. Kill owner `n1`, promote a survivor (`n2` or `n3`) to epoch 2, and write outage rows.
     let n1_idx = nodes
         .iter()
         .position(|n| n.node_id == "n1")
@@ -1645,10 +1527,8 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
     let n1_port = dead_n1.grpc_port;
     let n1_path = dead_n1.db_path.clone();
     dead_n1.kill_and_release().await;
-
     wait_for_cluster_ready(&nodes, 1).await;
     wait_until_peer_unreachable(&nodes, "n1", FAILOVER_UNREACHABLE_MS).await;
-
     let promoted_wire = trigger_and_wait_for_promotion(&nodes, "n1", "orders", 1, 2).await;
     let promoted_owner = promoted_wire.owner_id.clone();
     assert!(
@@ -1656,7 +1536,6 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
         "promoted successor must be n2 or n3, got {promoted_owner}"
     );
     assert_eq!(promoted_wire.ownership_epoch, 2);
-
     for id in 7..=12i64 {
         expected_rows.insert(id, format!("outage-{id}"));
     }
@@ -1671,15 +1550,12 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
     })
     .await
     .expect("join outage writes");
-
     let rt_outage_check = find_node(&nodes, &promoted_owner).runtime.clone();
     let outage_observed =
         tokio::task::spawn_blocking(move || read_all_rows(&rt_outage_check, "orders"))
             .await
             .expect("join outage parity read");
     assert_eq!(outage_observed, expected_rows);
-
-    // 3. Restart `n1` on its exact persistent disk & port and let mirror repair converge.
     let listener = bind_tcp_with_retry(n1_port).await;
     let restarted_n1 = boot_single_node(NodeBootParams {
         cluster_id: cluster_id.to_owned(),
@@ -1699,9 +1575,7 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
         .coordinator
         .set_regional_failover_config(RegionalFailoverConfig::enabled_for_qualification());
     nodes.push(restarted_n1);
-
     wait_for_cluster_ready(&nodes, 2).await;
-
     let repair_deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < repair_deadline {
         sync_all_nodes(&nodes);
@@ -1709,7 +1583,6 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
         leader_coord.reconcile_cluster_health().await;
         drop(leader_coord);
         sync_all_nodes(&nodes);
-
         let wire = range_wire(&find_leader(&nodes).coordinator, "orders", 1);
         let n1_node = find_node(&nodes, "n1");
         let n1_is_mirror = wire.hot_mirror_replicas.iter().any(|id| id == "n1");
@@ -1721,14 +1594,11 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     wait_for_data_ready(&nodes).await;
-
-    // Assert returning `n1` caught up to 100% physical parity (all pre-kill + outage rows).
     let n1_repaired_rows = read_local_physical_rows(&find_node(&nodes, "n1").runtime, "orders");
     assert_eq!(
         n1_repaired_rows, expected_rows,
         "returning node n1 must catch up to 100% parity with all pre-kill + outage rows"
     );
-
     let owner_probe = probe_cursor(
         find_leader(&nodes),
         find_node(&nodes, &promoted_owner),
@@ -1748,9 +1618,6 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
         n1_probe.durable_lsn,
         owner_probe.durable_lsn
     );
-
-    // 4. Exercise multiple reconciliation cycles past the stability window and assert NO
-    //    automatic failback back to `n1` occurs under regional policy.
     let settle_rounds = 4usize;
     let round_sleep = Duration::from_millis((FAILOVER_UNREACHABLE_MS / 2).max(200));
     for _ in 0..settle_rounds {
@@ -1760,7 +1627,6 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
         drop(leader_coord);
         sync_all_nodes(&nodes);
     }
-
     for node in &nodes {
         let wire = range_wire(&node.coordinator, "orders", 1);
         assert_eq!(
@@ -1780,8 +1646,6 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
             node.node_id
         );
     }
-
-    // 5. Post-rejoin writes continue smoothly on the promoted successor and replicate to `n1`.
     for id in 13..=14i64 {
         expected_rows.insert(id, format!("rejoined-{id}"));
     }
@@ -1796,7 +1660,6 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
     })
     .await
     .expect("join post-rejoin writes");
-
     let final_deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < final_deadline {
         if read_local_physical_rows(&find_node(&nodes, "n1").runtime, "orders") == expected_rows {
@@ -1814,7 +1677,6 @@ async fn step5_returning_lost_region_repairs_without_auto_failback() {
         promoted_owner,
         "ownership must remain pinned on `{promoted_owner}` after post-rejoin writes"
     );
-
     for node in nodes {
         node.kill_and_release().await;
     }

@@ -7,15 +7,15 @@ use reddb::{RedDBOptions, RedDBRuntime};
 use reddb_types::Value;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect(""))
 }
 
 fn rid_of(value: &Value) -> u64 {
     match value {
         Value::UnsignedInteger(v) => *v,
         Value::Integer(v) => *v as u64,
-        Value::Text(v) => v.parse().expect("rid text -> u64"),
-        other => panic!("expected rid, got {other:?}"),
+        Value::Text(v) => v.parse().expect(""),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -28,12 +28,8 @@ fn insert_vector(rt: &RedDBRuntime, collection: &str, dense: &str, content: &str
         .result
         .records
         .first()
-        .unwrap_or_else(|| panic!("no RETURNING record for `{sql}`"));
-    rid_of(
-        record
-            .get("rid")
-            .unwrap_or_else(|| panic!("no rid in `{sql}`")),
-    )
+        .unwrap_or_else(|| panic!("{sql}"));
+    rid_of(record.get("rid").unwrap_or_else(|| panic!("{sql}")))
 }
 
 fn search_contents(rt: &RedDBRuntime, collection: &str, dense: &str, limit: usize) -> Vec<String> {
@@ -54,16 +50,11 @@ fn search_contents(rt: &RedDBRuntime, collection: &str, dense: &str, limit: usiz
 fn non_versioned_vector_delete_excludes_from_search() {
     let rt = rt();
     rt.exec("CREATE VECTOR pvec_del DIM 2 METRIC cosine");
-
     let rid_a = insert_vector(&rt, "pvec_del", "[1.0, 0.0]", "a");
     insert_vector(&rt, "pvec_del", "[0.0, 1.0]", "b");
     rt.exec(&format!("DELETE FROM pvec_del WHERE rid = {rid_a}"));
-
     let hits = search_contents(&rt, "pvec_del", "[1.0, 0.0]", 5);
-    assert!(
-        !hits.contains(&"a".to_string()),
-        "deleted vector 'a' must not appear in VECTOR SEARCH; got {hits:?}"
-    );
+    assert!(!hits.contains(&"a".to_string()));
 }
 
 #[test]
@@ -73,17 +64,11 @@ fn versioned_vector_search_excludes_tombstoned_version() {
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_search", true)
         .unwrap();
-
     let rid_v1 = insert_vector(&rt, "vvec_search", "[1.0, 0.0]", "v1");
     rt.exec(&format!("DELETE FROM vvec_search WHERE rid = {rid_v1}"));
     insert_vector(&rt, "vvec_search", "[1.0, 0.0]", "v2");
-
     let hits = search_contents(&rt, "vvec_search", "[1.0, 0.0]", 5);
-    assert_eq!(
-        hits,
-        vec!["v2".to_string()],
-        "live VECTOR SEARCH must return only the live version, not the tombstoned 'v1'"
-    );
+    assert_eq!(hits, vec!["v2".to_string()]);
 }
 
 #[test]
@@ -93,16 +78,11 @@ fn versioned_vector_delete_excludes_from_search() {
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_del", true)
         .unwrap();
-
     let rid = insert_vector(&rt, "vvec_del", "[1.0, 0.0]", "v1");
     insert_vector(&rt, "vvec_del", "[0.0, 1.0]", "keep");
     rt.exec(&format!("DELETE FROM vvec_del WHERE rid = {rid}"));
-
     let hits = search_contents(&rt, "vvec_del", "[1.0, 0.0]", 5);
-    assert!(
-        !hits.contains(&"v1".to_string()),
-        "tombstoned versioned vector 'v1' must not appear in search; got {hits:?}"
-    );
+    assert!(!hits.contains(&"v1".to_string()));
 }
 
 #[test]
@@ -113,7 +93,6 @@ fn versioned_vector_as_of_resolves_prior_version() {
     VcsUseCases::new(&*rt)
         .set_versioned("vvec_asof", true)
         .unwrap();
-
     let rid_v1 = insert_vector(&rt, "vvec_asof", "[1.0, 0.0]", "v1");
     let before = rt
         .vcs_commit(CreateCommitInput {
@@ -125,9 +104,8 @@ fn versioned_vector_as_of_resolves_prior_version() {
             allow_empty: true,
             ..Default::default()
         })
-        .expect("commit vector");
+        .expect("");
     rt.exec(&format!("DELETE FROM vvec_asof WHERE rid = {rid_v1}"));
-
     let historical = rt.exec(&format!(
         "SELECT content FROM vvec_asof AS OF COMMIT '{}'",
         before.hash,
@@ -143,16 +121,14 @@ fn versioned_vector_as_of_resolves_prior_version() {
 #[test]
 fn vector_autocommit_insert_history_survives_reopen() {
     use reddb::application::{Author, CreateCommitInput, CreateVectorInput};
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("vector-history.rdb");
     let before;
     let after;
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         runtime.exec("CREATE VECTOR vvec_recovery DIM 2 METRIC cosine");
-        runtime
-            .vcs_set_versioned("vvec_recovery", true)
-            .expect("versioned");
+        runtime.vcs_set_versioned("vvec_recovery", true).expect("");
         let commit = |message: &str| {
             runtime
                 .vcs_commit(CreateCommitInput {
@@ -164,7 +140,7 @@ fn vector_autocommit_insert_history_survives_reopen() {
                     allow_empty: true,
                     ..Default::default()
                 })
-                .expect("commit")
+                .expect("")
                 .hash
         };
         before = commit("before inserts");
@@ -176,11 +152,11 @@ fn vector_autocommit_insert_history_survives_reopen() {
                 content: Some("native".into()),
                 ..Default::default()
             })
-            .expect("native vector");
+            .expect("");
         after = commit("after inserts");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     for (hash, count) in [(&before, 0), (&after, 2)] {
         let result = runtime.exec(&format!(
             "SELECT content FROM vvec_recovery AS OF COMMIT '{hash}'",
@@ -211,7 +187,7 @@ fn vector_checkpoint_options(path: &std::path::Path, paged: bool) -> RedDBOption
     if paged {
         options
             .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-            .expect("paged profile")
+            .expect("")
     } else {
         options.with_bounded_disk_residency(false)
     }
@@ -222,30 +198,26 @@ fn prepare_vector_pending_delete(
     paged: bool,
     warm_checkpoint: bool,
 ) -> RedDBRuntime {
-    let runtime =
-        RedDBRuntime::with_options(vector_checkpoint_options(path, paged)).expect("runtime");
+    let runtime = RedDBRuntime::with_options(vector_checkpoint_options(path, paged)).expect("");
     set_current_connection_id(80004);
     runtime.exec("CREATE VECTOR vvec_recovery DIM 2 METRIC cosine");
-    runtime
-        .vcs_set_versioned("vvec_recovery", true)
-        .expect("versioned");
+    runtime.vcs_set_versioned("vvec_recovery", true).expect("");
     let id = insert_vector(&runtime, "vvec_recovery", "[1.0, 0.0]", "keep");
     if warm_checkpoint {
-        runtime.checkpoint().expect("publish checkpoint base");
+        runtime.checkpoint().expect("");
     }
     runtime.exec("BEGIN");
     runtime.exec(&format!("DELETE FROM vvec_recovery WHERE rid = {id}"));
-    runtime.checkpoint().expect("checkpoint with active delete");
+    runtime.checkpoint().expect("");
     runtime
 }
 
 fn check_vector_checkpoint_pending_delete(paged: bool, warm_checkpoint: bool) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("vector-live.rdb");
     let copy = directory.path().join("vector-copy.rdb");
     if paged {
-        let mut child =
-            std::process::Command::new(std::env::current_exe().expect("test executable"));
+        let mut child = std::process::Command::new(std::env::current_exe().expect(""));
         child.args([
             "--exact",
             "e2e_vcs_vector_mvcc_history::vector_paged_checkpoint_does_not_commit_pending_delete",
@@ -256,9 +228,9 @@ fn check_vector_checkpoint_pending_delete(paged: bool, warm_checkpoint: bool) {
         if warm_checkpoint {
             child.env("REDDB_TEST_VECTOR_CHECKPOINT_WARM", "1");
         }
-        assert!(child.status().expect("checkpoint child").success());
-        let recovered = RedDBRuntime::with_options(vector_checkpoint_options(&path, true))
-            .expect("recover after abrupt exit");
+        assert!(child.status().expect("").success());
+        let recovered =
+            RedDBRuntime::with_options(vector_checkpoint_options(&path, true)).expect("");
         assert_eq!(
             search_contents(&recovered, "vvec_recovery", "[1.0, 0.0]", 5),
             ["keep"]
@@ -266,23 +238,18 @@ fn check_vector_checkpoint_pending_delete(paged: bool, warm_checkpoint: bool) {
         return;
     }
     let runtime = prepare_vector_pending_delete(&path, paged, warm_checkpoint);
-    std::fs::copy(&path, &copy).expect("copy checkpoint");
+    std::fs::copy(&path, &copy).expect("");
     let wal = reddb_file::unified_wal_path(&path);
     if wal.exists() {
-        std::fs::copy(wal, reddb_file::unified_wal_path(&copy)).expect("copy WAL");
+        std::fs::copy(wal, reddb_file::unified_wal_path(&copy)).expect("");
     }
-    let recovered =
-        RedDBRuntime::with_options(vector_checkpoint_options(&copy, paged)).expect("recover");
+    let recovered = RedDBRuntime::with_options(vector_checkpoint_options(&copy, paged)).expect("");
     set_current_connection_id(80005);
     let hits = search_contents(&recovered, "vvec_recovery", "[1.0, 0.0]", 5);
     set_current_connection_id(80004);
     runtime.exec("ROLLBACK");
     clear_current_connection_id();
-    assert_eq!(
-        hits,
-        ["keep".to_string()],
-        "checkpoint must preserve committed data"
-    );
+    assert_eq!(hits, ["keep".to_string()]);
 }
 
 #[test]
@@ -294,25 +261,19 @@ fn concurrent_versioned_vector_delete_conflicts_on_second_commit() {
         .set_versioned("vvec_wc", true)
         .unwrap();
     let rid = insert_vector(&rt, "vvec_wc", "[1.0, 0.0]", "v1");
-
     set_current_connection_id(80002);
     rt.exec("BEGIN");
     set_current_connection_id(80003);
     rt.exec("BEGIN");
-
     set_current_connection_id(80002);
     rt.exec(&format!("DELETE FROM vvec_wc WHERE rid = {rid}"));
     set_current_connection_id(80003);
     rt.exec(&format!("DELETE FROM vvec_wc WHERE rid = {rid}"));
-
     set_current_connection_id(80002);
     rt.exec("COMMIT");
     set_current_connection_id(80003);
     let err = rt.exec_err("COMMIT");
     let msg = format!("{err:?}");
-    assert!(
-        msg.contains("serialization conflict"),
-        "expected serialization conflict, got: {msg}"
-    );
+    assert!(msg.contains("serialization conflict"));
     clear_current_connection_id();
 }

@@ -58,7 +58,6 @@ impl RedDBRuntime {
         crate::auth::locks::global().release_all(connection);
         self.db().store().open_positions.lock().remove(&connection);
     }
-
     pub(crate) fn refuse_open_transaction(&self) -> RedDBResult<()> {
         let connection = current_connection_id();
         if !self.connection_in_transaction(connection) {
@@ -73,18 +72,15 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
     use crate::api::RedDBOptions;
-
     fn runtime() -> RedDBRuntime {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY)");
         runtime
     }
-
     fn ids(runtime: &RedDBRuntime) -> usize {
         let rows = runtime.execute_query("SELECT id FROM orders");
-        rows.expect("orders").result.records.len()
+        rows.expect("").result.records.len()
     }
-
     #[test]
     fn an_unfinished_request_loses_only_its_own_writes() {
         let runtime = runtime();
@@ -96,36 +92,32 @@ mod tests {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let _other = RequestConnection::enter(&runtime);
-                    assert_eq!(ids(&runtime), 0, "the row is not committed");
+                    assert_eq!(ids(&runtime), 0);
                     runtime.exec("INSERT INTO orders (id) VALUES (2)");
-                    runtime.refuse_open_transaction().expect("autocommit");
+                    runtime.refuse_open_transaction().expect("");
                 });
             });
             let error = runtime.refuse_open_transaction().expect_err("left open");
-            assert!(error.to_string().contains("BatchQuery"), "{error}");
-            runtime.refuse_open_transaction().expect("rolled back");
+            assert!(error.to_string().contains("BatchQuery"));
+            runtime.refuse_open_transaction().expect("");
         }
         assert_eq!(current_connection_id(), before);
-        assert_eq!(ids(&runtime), 1, "only the committed row is left");
+        assert_eq!(ids(&runtime), 1);
         assert!(!runtime.inner.transaction_state.has_active_transactions());
     }
-
     #[test]
     fn a_panicking_request_rolls_back() {
         let runtime = runtime();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _request = RequestConnection::enter(&runtime);
-            runtime.execute_query("BEGIN").expect("begin");
-            runtime
-                .execute_query("INSERT INTO orders (id) VALUES (1)")
-                .expect("row");
-            panic!("handler failed");
+            runtime.exec("BEGIN");
+            runtime.exec("INSERT INTO orders (id) VALUES (1)");
+            panic!();
         }));
         assert!(panicked.is_err());
         assert_eq!(ids(&runtime), 0);
         assert!(!runtime.inner.transaction_state.has_active_transactions());
     }
-
     #[test]
     fn an_advisory_lock_ends_with_its_request() {
         let runtime = runtime();
@@ -134,12 +126,11 @@ mod tests {
         {
             let _request = RequestConnection::enter(&runtime);
             runtime.exec(&format!("SELECT pg_advisory_lock({key})"));
-            assert!(!locks.try_acquire(key, 1), "another client must wait");
+            assert!(!locks.try_acquire(key, 1));
         }
         assert!(locks.try_acquire(key, 1));
         assert!(locks.release(key, 1));
     }
-
     #[test]
     fn advisory_locks_end_with_their_connection() {
         let runtime = std::sync::Arc::new(runtime());
@@ -153,21 +144,19 @@ mod tests {
         };
         let keys = [305_001, 305_002];
         let other = 305_000;
-
-        let connection = runtime.acquire().expect("connection");
+        let connection = runtime.acquire().expect("");
         let first = connection.id();
         for key in keys {
             assert!(try_lock(first, key));
-            assert!(!try_lock(other, key), "the connection is open");
+            assert!(!try_lock(other, key));
         }
         drop(connection);
-        assert!(try_lock(other, keys[0]), "the connection is closed");
-        let connection = runtime.acquire().expect("connection");
+        assert!(try_lock(other, keys[0]));
+        let connection = runtime.acquire().expect("");
         assert_eq!(connection.id(), first);
         assert!(!try_lock(first, keys[0]));
         drop(connection);
-        assert!(!try_lock(other + 1, keys[0]), "not a lock of that one");
-
+        assert!(!try_lock(other + 1, keys[0]));
         let mut session =
             crate::rpc_stdio::EmbeddedRpcSession::new(std::sync::Arc::clone(&runtime));
         let request = format!(
@@ -175,17 +164,15 @@ mod tests {
             keys[1]
         );
         let (answer, _) = session.handle(&request);
-        assert!(!answer.contains("error"), "{answer}");
-        assert!(!try_lock(other, keys[1]), "the session is open");
+        assert!(!answer.contains("error"));
+        assert!(!try_lock(other, keys[1]));
         drop(session);
-        assert!(try_lock(other, keys[1]), "the session is closed");
+        assert!(try_lock(other, keys[1]));
         crate::auth::locks::global().release_all(other);
     }
-
     #[test]
     fn a_cancelled_statement_stops_waiting_for_its_lock() {
         use super::super::query_budget::RequestCancellation;
-
         let runtime = runtime();
         let locks = crate::auth::locks::global();
         let (key, owner, waiting) = (305_003, 305_010, 305_011);
@@ -198,15 +185,14 @@ mod tests {
                 runtime.execute_query(&format!("SELECT pg_advisory_lock({key})"))
             });
             std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(!statement.is_finished(), "another client has the lock");
+            assert!(!statement.is_finished());
             request.cancel();
-            let error = statement.join().expect("thread").expect_err("cancelled");
-            assert!(error.to_string().contains("cancelled"), "{error}");
+            let error = statement.join().expect("").expect_err("cancelled");
+            assert!(error.to_string().contains("cancelled"));
         });
         assert!(locks.release(key, owner));
         assert!(!locks.is_held(key));
     }
-
     #[test]
     fn requests_share_one_checkout() {
         let runtime = runtime();
@@ -221,15 +207,10 @@ mod tests {
         in_request("CHECKOUT draft");
         in_request("INSERT INTO orders (id) VALUES (2)");
         let rows = |sql: &str| in_request(sql).result.records.len();
-        assert_eq!(rows("SELECT id FROM orders"), 2, "still on the branch");
+        assert_eq!(rows("SELECT id FROM orders"), 2);
         in_request("CHECKOUT main");
-        assert_eq!(
-            rows("SELECT id FROM orders"),
-            1,
-            "the row stayed on the branch"
-        );
+        assert_eq!(rows("SELECT id FROM orders"), 1);
     }
-
     #[test]
     fn a_branch_that_requests_are_on_cannot_be_dropped() {
         let runtime = runtime();
@@ -248,7 +229,7 @@ mod tests {
         }
         let drop = "DROP BRANCH 'draft'";
         let previous = current_connection_id();
-        let connection = runtime.acquire().expect("connection");
+        let connection = runtime.acquire().expect("");
         let on_it = |sql: &str| {
             set_current_connection_id(connection.id());
             let answer = runtime.execute_query(sql);
@@ -257,37 +238,35 @@ mod tests {
         };
         for refused in [on_it(drop), in_request(drop)] {
             let error = refused.expect_err(drop).to_string();
-            assert!(error.contains("CHECKOUT"), "{error}");
+            assert!(error.contains("CHECKOUT"));
         }
-        let rows = in_request("SELECT id FROM orders").expect("rows");
-        assert_eq!(rows.result.records.len(), 1, "still on the branch");
-        on_it("CHECKOUT draft").expect("draft");
-        in_request("CHECKOUT main").expect("main");
-        assert!(in_request(drop).is_err(), "the connection is still on it");
+        let rows = in_request("SELECT id FROM orders").expect("");
+        assert_eq!(rows.result.records.len(), 1);
+        on_it("CHECKOUT draft").expect("");
+        in_request("CHECKOUT main").expect("");
+        assert!(in_request(drop).is_err());
         std::mem::drop(connection);
         in_request(drop).expect(drop);
     }
-
     fn copy_files(from: &std::path::Path, to: &std::path::Path) {
-        for entry in std::fs::read_dir(from).expect("directory") {
-            let entry = entry.expect("entry");
+        for entry in std::fs::read_dir(from).expect("") {
+            let entry = entry.expect("");
             let target = to.join(entry.file_name());
-            if entry.file_type().expect("type").is_dir() {
-                std::fs::create_dir_all(&target).expect("directory");
+            if entry.file_type().expect("").is_dir() {
+                std::fs::create_dir_all(&target).expect("");
                 copy_files(&entry.path(), &target);
             } else {
-                std::fs::copy(entry.path(), &target).expect("file");
+                std::fs::copy(entry.path(), &target).expect("");
             }
         }
     }
-
     #[test]
     fn a_branch_position_ends_with_its_connection() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("positions.rdb");
-        let stopped = tempfile::tempdir().expect("directory");
+        let stopped = tempfile::tempdir().expect("");
         let open = |path: &std::path::Path| {
-            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("runtime")
+            RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
         };
         let previous = current_connection_id();
         let run = |runtime: &RedDBRuntime, id: u64, sql: &str| {
@@ -316,7 +295,7 @@ mod tests {
             ] {
                 ok(&runtime, SHARED, sql);
             }
-            let connection = runtime.acquire().expect("connection");
+            let connection = runtime.acquire().expect("");
             let first = connection.id();
             for sql in [
                 "CHECKOUT draft",
@@ -326,7 +305,7 @@ mod tests {
                 ok(&runtime, first, sql);
             }
             drop(connection);
-            let connection = runtime.acquire().expect("connection");
+            let connection = runtime.acquire().expect("");
             assert_eq!(connection.id(), first);
             let main = notes(&runtime, SHARED);
             assert_eq!(notes(&runtime, first), main);
@@ -339,21 +318,21 @@ mod tests {
             assert_eq!(conflicts.records.len(), 2);
             let Some(reddb_types::Value::Text(one)) = conflicts.records[0].get("id").cloned()
             else {
-                panic!("a conflict has an id");
+                panic!();
             };
             ok(
                 &runtime,
                 first,
                 &format!("RESOLVE CONFLICT '{one}' USING THEIRS"),
             );
-            assert!(run(&runtime, SHARED, write).is_err(), "the merge waits");
+            assert!(run(&runtime, SHARED, write).is_err());
             drop(connection);
-            assert_eq!(notes(&runtime, SHARED), main, "nothing of the merge");
+            assert_eq!(notes(&runtime, SHARED), main);
             ok(&runtime, SHARED, write);
             ok(&runtime, SHARED, "DELETE FROM orders WHERE id = 3");
             ok(&runtime, SHARED, "CHECKPOINT 'after it'");
             ok(&runtime, SHARED, "CHECKOUT kept");
-            let connection = runtime.acquire().expect("connection");
+            let connection = runtime.acquire().expect("");
             ok(&runtime, first, "MERGE draft");
             assert!(run(&runtime, first, "CHECKPOINT 'merged'").is_err());
             let again = ok(&runtime, first, "SELECT id FROM red.conflicts").result;
@@ -362,14 +341,13 @@ mod tests {
             drop(connection);
             first
         };
-
         let runtime = open(&stopped.path().join("positions.rdb"));
         assert_eq!(
             notes(&runtime, SHARED)[0].1,
             Some(reddb_types::Value::text("a"))
         );
-        let connection = runtime.acquire().expect("connection");
-        assert_eq!(connection.id(), first, "numbers start again");
+        let connection = runtime.acquire().expect("");
+        assert_eq!(connection.id(), first);
         let note = |id| notes(&runtime, id)[0].1.clone();
         assert_eq!(note(first), Some(reddb_types::Value::text("main")));
         ok(
@@ -378,16 +356,14 @@ mod tests {
             "INSERT INTO orders (id, note) VALUES (4, 'free')",
         );
     }
-
     #[test]
     fn a_waiting_merge_can_be_given_up() {
         use super::super::masking::tests::{as_user, setup_auth_runtime};
         use crate::application::vcs::{Author, MergeInput, MergeOpts};
         use crate::auth::Role;
-
         let (runtime, auth) = setup_auth_runtime();
         auth.create_user("other", "other-pw", Role::Write)
-            .expect("user");
+            .expect("");
         let in_request = |who: &str, sql: &str| {
             let role = if who == "admin" {
                 Role::Admin
@@ -435,15 +411,14 @@ mod tests {
         let before = state();
         let branches = ok("writer", "SELECT name FROM red.branches").result;
         assert_eq!(branches.records.len(), 2);
-
         let write = "INSERT INTO orders (id, note) VALUES (2, 'new')";
         for who in ["writer", "admin"] {
             ok("writer", "MERGE draft");
-            assert!(in_request("other", write).is_err(), "the merge waits");
-            assert!(in_request("other", "MERGE ABORT").is_err(), "not theirs");
+            assert!(in_request("other", write).is_err());
+            assert!(in_request("other", "MERGE ABORT").is_err());
             ok(who, "MERGE ABORT");
-            assert_eq!(state(), before, "{who}");
-            assert!(in_request(who, "MERGE ABORT").is_err(), "nothing waits");
+            assert_eq!(state(), before);
+            assert!(in_request(who, "MERGE ABORT").is_err());
         }
         let outcome = as_user("writer", Role::Write, || {
             runtime.vcs_merge(MergeInput {
@@ -459,17 +434,15 @@ mod tests {
                 },
             })
         });
-        let outcome = outcome.expect("merge");
+        let outcome = outcome.expect("");
         assert_eq!((outcome.conflicts.len(), outcome.merge_state_id), (1, None));
         assert_eq!(state(), before);
         ok("other", write);
     }
-
     #[test]
     fn a_checkout_for_every_request_needs_an_administrator() {
         use super::super::masking::tests::{as_user, setup_auth_runtime};
         use crate::auth::Role;
-
         let (runtime, _auth) = setup_auth_runtime();
         let run = |who: &str, role, sql: &str| as_user(who, role, || runtime.execute_query(sql));
         let in_request = |who: &str, role, sql: &str| {
@@ -478,9 +451,7 @@ mod tests {
         };
         let branch = || {
             let result = in_request("admin", Role::Admin, "SELECT head_ref FROM red.status");
-            result.expect("status").result.records[0]
-                .get("head_ref")
-                .cloned()
+            result.expect("").result.records[0].get("head_ref").cloned()
         };
         let main = Some(reddb_types::Value::text("refs/heads/main"));
         let draft = Some(reddb_types::Value::text("refs/heads/draft"));
@@ -493,19 +464,17 @@ mod tests {
             in_request("admin", Role::Admin, sql).expect(sql);
         }
         assert_eq!(branch(), main);
-
         let refused = in_request("writer", Role::Write, "CHECKOUT draft").expect_err("a writer");
         let refused = refused.to_string();
-        assert!(refused.contains("administrator"), "{refused}");
+        assert!(refused.contains("administrator"));
         assert_eq!(branch(), main);
         let previous = current_connection_id();
-        let connection = runtime.acquire().expect("connection");
+        let connection = runtime.acquire().expect("");
         set_current_connection_id(connection.id());
-        run("writer", Role::Write, "CHECKOUT draft").expect("own connection");
+        run("writer", Role::Write, "CHECKOUT draft").expect("");
         set_current_connection_id(previous);
         assert_eq!(branch(), main);
-
-        in_request("admin", Role::Admin, "CHECKOUT draft").expect("administrator");
+        in_request("admin", Role::Admin, "CHECKOUT draft").expect("");
         assert_eq!(branch(), draft);
         assert!(in_request("writer", Role::Write, "CHECKOUT main").is_err());
         assert_eq!(branch(), draft);

@@ -21,7 +21,7 @@ fn commit(rt: &RedDBRuntime) -> String {
         allow_empty: true,
         ..Default::default()
     })
-    .expect("commit")
+    .expect("")
     .hash
 }
 fn checkout(rt: &RedDBRuntime, branch: &str) {
@@ -30,30 +30,30 @@ fn checkout(rt: &RedDBRuntime, branch: &str) {
         target: CheckoutTarget::Branch(branch.into()),
         force: false,
     })
-    .expect("checkout");
+    .expect("");
 }
 fn text(result: &reddb::runtime::RuntimeQueryResult, field: &str) -> String {
-    assert_eq!(result.result.records.len(), 1, "{result:?}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0]
         .get(field)
-        .unwrap_or_else(|| panic!("missing {field}: {result:?}"))
+        .unwrap_or_else(|| panic!("{field} {result:?}"))
     {
         Value::Text(value) => value.to_string(),
-        value => panic!("unexpected {field}: {value:?}"),
+        value => panic!("{field} {value:?}"),
     }
 }
 fn payloads(rt: &RedDBRuntime) -> Vec<String> {
     let mut values: Vec<_> = rt
         .scan_collection("items", None, 100)
-        .expect("visible messages")
+        .expect("")
         .items
         .into_iter()
         .map(|entity| match entity.data {
             reddb::storage::EntityData::QueueMessage(message) => match message.payload {
                 Value::Text(value) => value.to_string(),
-                value => panic!("payload: {value:?}"),
+                value => panic!("{value:?}"),
             },
-            data => panic!("expected queue message: {data:?}"),
+            data => panic!("{data:?}"),
         })
         .collect();
     values.sort();
@@ -63,14 +63,14 @@ fn payloads(rt: &RedDBRuntime) -> Vec<String> {
 #[test]
 fn queue_branches_keep_payload_history_and_independent_deliveries() {
     for paged in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("queue.rdb");
         let options = || {
             let options = RedDBOptions::persistent(&path);
             if paged {
                 options
                     .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-                    .expect("profile")
+                    .expect("")
             } else {
                 options
             }
@@ -78,29 +78,26 @@ fn queue_branches_keep_payload_history_and_independent_deliveries() {
         set_current_connection_id(9201);
         let (base, source, source_delivery);
         {
-            let rt = RedDBRuntime::with_options(options()).expect("runtime");
+            let rt = RedDBRuntime::with_options(options()).expect("");
             exec(&rt, "CREATE QUEUE items LOCK_DEADLINE_MS 600000");
             exec(&rt, "QUEUE GROUP CREATE items workers");
             exec(&rt, "QUEUE PUSH items 'base'");
             let main_delivery = read_delivery(&rt, "main");
-            rt.vcs_set_versioned("items", true).expect("versioned");
+            rt.vcs_set_versioned("items", true).expect("");
             base = commit(&rt);
             rt.vcs_branch_create(CreateBranchInput {
                 connection_id: 9201,
                 name: "agent".into(),
                 from: None,
             })
-            .expect("fork");
+            .expect("");
             checkout(&rt, "agent");
             assert!(exec(&rt, "QUEUE PENDING items GROUP workers")
                 .result
                 .records
                 .is_empty());
             let delivery = read_delivery(&rt, "agent");
-            assert_eq!(
-                delivery, main_delivery,
-                "the inherited payload keeps its identity"
-            );
+            assert_eq!(delivery, main_delivery);
             exec(&rt, &format!("QUEUE ACK items GROUP workers '{delivery}'"));
             assert!(payloads(&rt).is_empty());
             exec(&rt, "QUEUE PUSH items 'agent'");
@@ -139,7 +136,7 @@ fn queue_branches_keep_payload_history_and_independent_deliveries() {
                     opts: MergeOpts::default(),
                     author: author()
                 })
-                .expect("merge")
+                .expect("")
                 .is_clean());
             assert_eq!(payloads(&rt), ["agent", "main"]);
             assert!(rt
@@ -161,11 +158,11 @@ fn queue_branches_keep_payload_history_and_independent_deliveries() {
                     collection: Some("items".into()),
                     summary_only: false,
                 })
-                .expect("history");
+                .expect("");
             assert_eq!((diff.added, diff.removed), (1, 1));
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(options()).expect("reopen");
+        let rt = RedDBRuntime::with_options(options()).expect("");
         checkout(&rt, "main");
         assert_eq!(payloads(&rt), ["agent", "main"]);
         checkout(&rt, "agent");
@@ -201,27 +198,27 @@ fn read_delivery(rt: &RedDBRuntime, consumer: &str) -> String {
 #[test]
 fn queue_dedup_move_retry_and_purge_are_branch_local() {
     for paged in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("queue.rdb");
         let options = || {
             let options = RedDBOptions::persistent(&path);
             if paged {
                 options
                     .with_storage_profile(reddb::StorageDeployPreset::Serverless.selection())
-                    .expect("profile")
+                    .expect("")
             } else {
                 options
             }
         };
         set_current_connection_id(9201);
         {
-            let rt = RedDBRuntime::with_options(options()).expect("runtime");
+            let rt = RedDBRuntime::with_options(options()).expect("");
             for collection in ["items", "out"] {
                 exec(
                     &rt,
                     &format!("CREATE QUEUE {collection} DEDUP_WINDOW 600 s"),
                 );
-                rt.vcs_set_versioned(collection, true).expect("versioned");
+                rt.vcs_set_versioned(collection, true).expect("");
             }
             exec(&rt, "QUEUE GROUP CREATE items workers");
             let original = text(
@@ -234,7 +231,7 @@ fn queue_dedup_move_retry_and_purge_are_branch_local() {
                 name: "agent".into(),
                 from: None,
             })
-            .expect("fork");
+            .expect("");
             checkout(&rt, "agent");
             let pushed = text(
                 &exec(&rt, "QUEUE PUSH items 'agent' DEDUP 'key'"),
@@ -254,12 +251,7 @@ fn queue_dedup_move_retry_and_purge_are_branch_local() {
             assert_eq!(payloads(&rt), ["agent"]);
             exec(&rt, "ROLLBACK");
             assert_eq!(payloads(&rt), ["agent", "base"]);
-            assert_eq!(
-                rt.scan_collection("out", None, 10)
-                    .expect("rolled back destination")
-                    .total,
-                0
-            );
+            assert_eq!(rt.scan_collection("out", None, 10).expect("").total, 0);
             exec(&rt, "QUEUE MOVE FROM items TO out LIMIT 1");
             assert_eq!(payloads(&rt), ["agent"]);
             let delivery = read_delivery(&rt, "agent");
@@ -276,12 +268,7 @@ fn queue_dedup_move_retry_and_purge_are_branch_local() {
             commit(&rt);
             checkout(&rt, "main");
             assert_eq!(payloads(&rt), ["base"]);
-            assert_eq!(
-                rt.scan_collection("out", None, 10)
-                    .expect("isolated move")
-                    .total,
-                0
-            );
+            assert_eq!(rt.scan_collection("out", None, 10).expect("").total, 0);
             assert_eq!(
                 text(
                     &exec(&rt, "QUEUE PUSH items 'ignored' DEDUP 'key'"),
@@ -291,17 +278,12 @@ fn queue_dedup_move_retry_and_purge_are_branch_local() {
             );
             assert_eq!(text(&exec(&rt, "QUEUE POP items"), "payload"), "base");
             commit(&rt);
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         }
-        let rt = RedDBRuntime::with_options(options()).expect("reopen");
+        let rt = RedDBRuntime::with_options(options()).expect("");
         checkout(&rt, "agent");
         assert_eq!(payloads(&rt), ["agent"]);
-        assert_eq!(
-            rt.scan_collection("out", None, 10)
-                .expect("moved message")
-                .total,
-            1
-        );
+        assert_eq!(rt.scan_collection("out", None, 10).expect("").total, 1);
         assert!(exec(
             &rt,
             "QUEUE READ items GROUP workers CONSUMER agent COUNT 1 WAIT 1 ms"
@@ -313,22 +295,17 @@ fn queue_dedup_move_retry_and_purge_are_branch_local() {
         assert!(payloads(&rt).is_empty());
         checkout(&rt, "main");
         assert!(payloads(&rt).is_empty());
-        assert_eq!(
-            rt.scan_collection("out", None, 10)
-                .expect("main destination")
-                .total,
-            0
-        );
+        assert_eq!(rt.scan_collection("out", None, 10).expect("").total, 0);
         clear_current_connection_id();
     }
 }
 
 #[test]
 fn queue_fanout_acknowledgements_are_branch_local() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(9201);
     exec(&rt, "CREATE QUEUE items FANOUT");
-    rt.vcs_set_versioned("items", true).expect("versioned");
+    rt.vcs_set_versioned("items", true).expect("");
     for group in ["a", "b"] {
         exec(&rt, &format!("QUEUE GROUP CREATE items {group}"));
     }
@@ -339,7 +316,7 @@ fn queue_fanout_acknowledgements_are_branch_local() {
         name: "agent".into(),
         from: None,
     })
-    .expect("fork");
+    .expect("");
     checkout(&rt, "agent");
     let delivery = text(
         &exec(&rt, "QUEUE READ items GROUP a CONSUMER agent COUNT 1"),

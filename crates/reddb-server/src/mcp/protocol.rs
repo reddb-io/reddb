@@ -9,19 +9,15 @@ pub struct ServerJson;
 
 impl JsonRpcSerializer for ServerJson {
     type Value = JsonValue;
-
     fn null() -> JsonValue {
         JsonValue::Null
     }
-
     fn string(value: &str) -> JsonValue {
         JsonValue::String(value.to_string())
     }
-
     fn number(value: i64) -> JsonValue {
         JsonValue::Number(value as f64)
     }
-
     fn object(entries: Vec<(&'static str, JsonValue)>) -> JsonValue {
         let mut object = Map::new();
         for (key, value) in entries {
@@ -29,7 +25,6 @@ impl JsonRpcSerializer for ServerJson {
         }
         JsonValue::Object(object)
     }
-
     fn to_compact_string(value: &JsonValue) -> String {
         value.to_string_compact()
     }
@@ -51,7 +46,6 @@ pub fn build_notification(method: &str, params: JsonValue) -> String {
 mod tests {
     use super::*;
     use crate::json::from_str;
-
     #[test]
     fn test_build_result_message() {
         let id = JsonValue::Number(1.0);
@@ -62,7 +56,6 @@ mod tests {
         assert_eq!(parsed.get("id").and_then(|v| v.as_f64()), Some(1.0));
         assert_eq!(msg, r#"{"id":1,"jsonrpc":"2.0","result":true}"#);
     }
-
     #[test]
     fn test_build_error_message() {
         let id = JsonValue::Number(2.0);
@@ -80,7 +73,6 @@ mod tests {
             r#"{"error":{"code":-32601,"message":"method not found"},"id":2,"jsonrpc":"2.0"}"#
         );
     }
-
     #[test]
     fn test_build_notification() {
         let msg = build_notification("test/event", JsonValue::Null);
@@ -95,7 +87,6 @@ mod tests {
             r#"{"jsonrpc":"2.0","method":"test/event","params":null}"#
         );
     }
-
     #[test]
     fn test_read_payload_basic() {
         let body = r#"{"id":1}"#;
@@ -104,7 +95,6 @@ mod tests {
         let payload = read_payload(&mut reader).unwrap();
         assert_eq!(payload, Some(body.to_string()));
     }
-
     #[test]
     fn test_read_payload_eof() {
         let input = b"";

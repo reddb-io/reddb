@@ -38,7 +38,6 @@ impl RedDBServer {
             ),
         }
     }
-
     pub(crate) fn handle_edge_stream_status(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -54,7 +53,6 @@ impl RedDBServer {
                 Ok(identity) => identity,
                 Err(err) => return map_edge_wire_error(&err),
             };
-
         let service = match self.edge_sync_service() {
             Ok(service) => service,
             Err(err) => return map_edge_coordinator_error(&err),
@@ -84,7 +82,6 @@ impl RedDBServer {
             Err(err) => json_error(500, format!("failed to encode stream status: {err}")),
         }
     }
-
     pub(crate) fn handle_edge_stream_samples(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -108,7 +105,6 @@ impl RedDBServer {
                 Ok(identity) => identity,
                 Err(err) => return map_edge_wire_error(&err),
             };
-
         let service = match self.edge_sync_service() {
             Ok(service) => service,
             Err(err) => return map_edge_coordinator_error(&err),
@@ -149,7 +145,6 @@ impl RedDBServer {
             EdgeSyncService::PeerRelay(_) => peer_relay_no_custody_response(),
         }
     }
-
     pub(crate) fn handle_edge_ingest_batch(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -166,7 +161,6 @@ impl RedDBServer {
         if let Some(mismatch) = check_path_matches_stream(&device, &stream_name, &batch.stream) {
             return mismatch;
         }
-
         let caller_tenant = self.stream_tenant_for(req.headers);
         let service = match self.edge_sync_service() {
             Ok(service) => service,
@@ -190,7 +184,6 @@ impl RedDBServer {
             EdgeSyncService::PeerRelay(_) => peer_relay_no_custody_response(),
         }
     }
-
     pub(crate) fn handle_edge_ingest_relay(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -213,7 +206,6 @@ impl RedDBServer {
         {
             return mismatch;
         }
-
         let caller_tenant = self.stream_tenant_for(req.headers);
         let service = match self.edge_sync_service() {
             Ok(service) => service,
@@ -251,9 +243,6 @@ impl RedDBServer {
             }
         }
     }
-
-    /// `POST /v1/edge/internal/streams/:device/:stream/replicate` — local
-    /// peer-gateway replica commit without fan-out or receipt signing.
     pub(crate) fn handle_edge_internal_replicate(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -270,7 +259,6 @@ impl RedDBServer {
         if let Some(mismatch) = check_path_matches_stream(&device, &stream_name, &batch.stream) {
             return mismatch;
         }
-
         let caller_tenant = self.stream_tenant_for(req.headers);
         let service = match self.edge_sync_service() {
             Ok(service) => service,
@@ -289,9 +277,6 @@ impl RedDBServer {
             Err(err) => map_edge_coordinator_error(&err),
         }
     }
-
-    /// `GET /v1/edge/internal/streams/:device/:stream/status` — local
-    /// peer-gateway stream status without fan-out.
     pub(crate) fn handle_edge_internal_status(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -307,7 +292,6 @@ impl RedDBServer {
                 Ok(identity) => identity,
                 Err(err) => return map_edge_wire_error(&err),
             };
-
         let service = match self.edge_sync_service() {
             Ok(service) => service,
             Err(err) => return map_edge_coordinator_error(&err),
@@ -328,11 +312,6 @@ impl RedDBServer {
             Err(err) => json_error(500, format!("failed to encode stream status: {err}")),
         }
     }
-
-    /// `POST /v1/edge/streams/:device/:stream/drain` — flush local gateway
-    /// backlog to upstream cloud (verifying `CustodyTier::Cloud` receipt before
-    /// `RDES` -> `RDED` reclamation) or flush buffered peer-relay envelopes to
-    /// upstream `/relay`.
     pub(crate) fn handle_edge_drain(&self, req: &RouteRequest<'_>) -> HttpResponse {
         let (device, stream_name) = match extract_edge_path_ids(req) {
             Ok(ids) => ids,
@@ -348,7 +327,6 @@ impl RedDBServer {
                 Ok(identity) => identity,
                 Err(err) => return map_edge_wire_error(&err),
             };
-
         let service = match self.edge_sync_service() {
             Ok(service) => service,
             Err(err) => return map_edge_coordinator_error(&err),
@@ -379,7 +357,6 @@ impl RedDBServer {
             ),
         }
     }
-
     pub(crate) fn handle_edge_reject_cloud_mutation(&self) -> HttpResponse {
         json_error_code(
             403,
@@ -405,7 +382,6 @@ fn encode_custody_key_response(authority: &CustodyAuthority) -> HttpResponse {
         64,
         "invariant: Ed25519 verifying key hex is exactly 64 characters"
     );
-
     let mut body = SerdeMap::new();
     body.insert(
         "authority_id".to_string(),
@@ -455,7 +431,6 @@ fn encode_samples_response(
             }
         }
     }
-
     let mut body = SerdeMap::new();
     body.insert("stream".to_string(), stream_json);
     body.insert(
@@ -583,7 +558,6 @@ fn parse_drain_params(
     } else {
         None
     };
-
     if !body.iter().all(u8::is_ascii_whitespace) {
         let parsed = parse_serde_json_body(body)?;
         let obj = parsed
@@ -614,7 +588,6 @@ fn parse_drain_params(
             batch_records_max = Some(parsed);
         }
     }
-
     let resolved_gen = generation.unwrap_or(DEFAULT_GENERATION);
     let resolved_batch = batch_records_max.unwrap_or(DEFAULT_EDGE_DRAIN_BATCH_RECORDS);
     if resolved_batch == 0 || resolved_batch > EDGE_BATCH_RECORDS_MAX {
@@ -651,7 +624,6 @@ fn encode_ingest_response(
         Ok(value) => value,
         Err(err) => return json_error(500, format!("failed to encode stream status: {err}")),
     };
-
     let mut body = SerdeMap::new();
     body.insert("receipt".to_string(), receipt_json);
     body.insert("status".to_string(), status_json);
@@ -696,7 +668,6 @@ fn encode_gateway_ingest_response(
         Ok(value) => value,
         Err(err) => return json_error(500, format!("failed to encode stream status: {err}")),
     };
-
     let mut body = SerdeMap::new();
     body.insert("receipt".to_string(), receipt_json);
     body.insert("status".to_string(), status_json);

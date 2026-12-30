@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
-
 const root = new URL('../', import.meta.url)
 const lock = readFileSync(new URL('pnpm-lock.yaml', root), 'utf8').replaceAll('\r\n', '\n')
-
 function atLeast(actual, minimum) {
   const parts = value => value.split('.').map(Number)
   const left = parts(actual)
@@ -16,13 +14,11 @@ function atLeast(actual, minimum) {
   }
   return true
 }
-
 function lockBlock(name) {
   const start = lock.indexOf(`\n  ${name}:\n`)
   assert.notEqual(start, -1, `missing lockfile entry: ${name}`)
   return lock.slice(start + 1).split(/\n(?=  \S)/, 1)[0]
 }
-
 test('browser workspaces pin patched Vite in manifests and lockfile', () => {
   for (const workspace of ['packages/browser', 'packages/browser-example']) {
     const manifest = JSON.parse(readFileSync(new URL(`${workspace}/package.json`, root), 'utf8'))
@@ -37,7 +33,6 @@ test('browser workspaces pin patched Vite in manifests and lockfile', () => {
     assert.ok(atLeast(version, '8.3.7'), `lockfile retains vulnerable Vite ${version}`)
   }
 })
-
 test('resolved Vite uses patched Rolldown', () => {
   const snapshot = [...lock.matchAll(/^  vite@(\d+\.\d+\.\d+)\([^\n]*\):\n((?:    [^\n]*\n)*)/gm)]
   assert.ok(snapshot.length > 0, 'missing resolved Vite snapshot')

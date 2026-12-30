@@ -3,18 +3,14 @@ using Microsoft.AspNetCore.Components.Rendering;
 using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
 using Microsoft.JSInterop;
 using Reddb.Browser;
-
 var builder = WebAssemblyHostBuilder.CreateDefault(args);
 builder.RootComponents.Add<Probe>("#app");
 await builder.Build().RunAsync();
-
 public sealed class Probe : ComponentBase
 {
     [Inject] public IJSRuntime JS { get; set; } = default!;
-
     protected override void BuildRenderTree(RenderTreeBuilder builder) =>
         builder.AddContent(0, "Browser interop conformance");
-
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (!firstRender) return;

@@ -14,17 +14,13 @@ impl ReplicaRequestAuth {
             read_secret("REDDB_REPLICATION_API_KEY")?,
         )
     }
-
     fn from_values(principal: Option<String>, key: Option<String>) -> Result<Self, &'static str> {
         match (principal, key) {
             (None, None) => Ok(Self::default()),
             (Some(principal), Some(key)) => {
-                if principal.is_empty() || principal.trim() != principal || principal.contains('/')
+                crate::bail_if!(principal.is_empty() || principal.trim() != principal || principal.contains('/')
                     || principal.chars().any(char::is_control)
-                    || key.is_empty() || key.chars().any(char::is_whitespace)
-                {
-                    return Err("invalid replication credential configuration");
-                }
+                    || key.is_empty() || key.chars().any(char::is_whitespace), "invalid replication credential configuration");
                 let mut authorization: MetadataValue<Ascii> = format!("Bearer {key}")
                     .parse().map_err(|_| "invalid replication credential configuration")?;
                 authorization.set_sensitive(true);
@@ -33,17 +29,14 @@ impl ReplicaRequestAuth {
             _ => Err("replication requires both REDDB_REPLICATION_USERNAME and REDDB_REPLICATION_API_KEY"),
         }
     }
-
     pub(crate) fn principal(&self) -> Option<&str> {
         self.principal.as_deref()
     }
-
     pub(crate) fn request<T>(&self, message: T) -> Request<T> {
         let mut request = Request::new(message);
         self.authorize(&mut request);
         request
     }
-
     pub(crate) fn authorize<T>(&self, request: &mut Request<T>) {
         if let Some(authorization) = &self.authorization {
             request
@@ -65,9 +58,7 @@ fn read_secret(name: &str) -> Result<Option<String>, &'static str> {
             let value =
                 std::fs::read_to_string(path).map_err(|_| "cannot read replication secret file")?;
             let value = value.trim_end_matches(['\n', '\r']).to_string();
-            if value.is_empty() {
-                return Err("empty replication secret file");
-            }
+            crate::bail_if!(value.is_empty(), "empty replication secret file");
             Ok(Some(value))
         }
         (None, None) => Ok(None),
@@ -77,22 +68,17 @@ fn read_secret(name: &str) -> Result<Option<String>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn configured_requests_carry_sensitive_bearer_metadata() {
         let auth =
             ReplicaRequestAuth::from_values(Some("replica_a".into()), Some("test-key".into()))
-                .expect("valid test credentials");
+                .expect("");
         assert_eq!(auth.principal(), Some("replica_a"));
         let request = auth.request(());
-        let header = request
-            .metadata()
-            .get("authorization")
-            .expect("bearer header");
-        assert_eq!(header.to_str().expect("ASCII header"), "Bearer test-key");
+        let header = request.metadata().get("authorization").expect("");
+        assert_eq!(header.to_str().expect(""), "Bearer test-key");
         assert!(header.is_sensitive());
     }
-
     #[test]
     fn partial_and_malformed_credentials_fail_without_disclosing_secrets() {
         for (principal, key) in [
@@ -107,14 +93,13 @@ mod tests {
                 key.map(str::to_string),
             )
             .err()
-            .expect("invalid credentials rejected");
+            .expect("");
             assert!(!error.contains("test-key") && !error.contains("secret"));
         }
     }
-
     #[test]
     fn absent_credentials_do_not_invent_an_identity() {
-        let auth = ReplicaRequestAuth::from_values(None, None).expect("unconfigured");
+        let auth = ReplicaRequestAuth::from_values(None, None).expect("");
         assert!(auth.principal().is_none());
         assert!(auth.request(()).metadata().get("authorization").is_none());
     }

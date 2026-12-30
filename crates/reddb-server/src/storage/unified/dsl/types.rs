@@ -17,23 +17,18 @@ impl QueryResult {
             explanation: String::new(),
         }
     }
-
     pub fn len(&self) -> usize {
         self.matches.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.matches.is_empty()
     }
-
     pub fn top(&self, n: usize) -> Vec<&ScoredMatch> {
         self.matches.iter().take(n).collect()
     }
-
     pub fn iter(&self) -> impl Iterator<Item = &ScoredMatch> {
         self.matches.iter()
     }
-
     pub fn entities(&self) -> Vec<&UnifiedEntity> {
         self.matches.iter().map(|m| &m.entity).collect()
     }

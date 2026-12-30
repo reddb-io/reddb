@@ -12,16 +12,16 @@ const CHILD_PATH: &str = "REDDB_TEST_TRANSACTION_FLUSH_PATH";
 const CHILD_END: &str = "REDDB_TEST_TRANSACTION_FLUSH_END";
 
 fn open(path: &Path) -> RedDBRuntime {
-    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("open runtime")
+    RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("")
 }
 
 fn seed(path: &Path) {
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
             .with_storage_profile(StorageDeployPreset::Serverless.selection())
-            .expect("paged profile"),
+            .expect(""),
     )
-    .expect("paged runtime");
+    .expect("");
     for sql in [
         "CREATE TABLE tx_rows (id INTEGER, n INTEGER)",
         "CREATE UNIQUE INDEX tx_rows_id ON tx_rows (id)",
@@ -29,19 +29,19 @@ fn seed(path: &Path) {
     ] {
         runtime.exec(sql);
     }
-    runtime.checkpoint().expect("committed seed");
+    runtime.checkpoint().expect("");
 }
 
 fn verify(runtime: &RedDBRuntime, expected: &[(i64, i64)]) {
     let rows = runtime.exec("SELECT id,n FROM tx_rows ORDER BY id");
     assert_eq!(rows.result.records.len(), expected.len());
     for (row, (id, value)) in rows.result.records.iter().zip(expected) {
-        assert_eq!(row.get("id").expect("id").to_string(), id.to_string());
-        assert_eq!(row.get("n").expect("n").to_string(), value.to_string());
+        assert_eq!(row.get("id").expect("").to_string(), id.to_string());
+        assert_eq!(row.get("n").expect("").to_string(), value.to_string());
         let indexed = runtime.exec(&format!("SELECT n FROM tx_rows WHERE id={id}"));
         assert_eq!(indexed.result.records.len(), 1);
         assert_eq!(
-            indexed.result.records[0].get("n").expect("n").to_string(),
+            indexed.result.records[0].get("n").expect("").to_string(),
             value.to_string()
         );
     }
@@ -64,50 +64,41 @@ fn crash_case(name: &str, mutation: &str, committed: &[(i64, i64)]) {
         runtime.exec(mutation);
         clear_current_connection_id();
         let flush = || {
-            runtime
-                .db()
-                .store()
-                .pager()
-                .expect("paged fixture")
-                .flush()
-                .expect("incidental flush");
+            runtime.db().store().pager().expect("").flush().expect("");
         };
         flush();
-        let end = std::env::var(CHILD_END).expect("transaction outcome");
+        let end = std::env::var(CHILD_END).expect("");
         if !end.is_empty() {
             set_current_connection_id(42);
             runtime.exec(&end);
             clear_current_connection_id();
             flush();
         }
-        std::fs::write(path.with_extension("ready"), b"flushed").expect("crash marker");
+        std::fs::write(path.with_extension("ready"), b"flushed").expect("");
         loop {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
     for end in ["", "ROLLBACK", "COMMIT"] {
-        let directory = tempfile::tempdir().expect("isolated fixture");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("data.rdb");
         seed(&path);
         let mut child = CrashChild(
-            Command::new(std::env::current_exe().expect("test executable"))
+            Command::new(std::env::current_exe().expect(""))
                 .args(["--exact", name, "--nocapture"])
                 .env(CHILD_PATH, &path)
                 .env(CHILD_END, end)
                 .spawn()
-                .expect("spawn crash child"),
+                .expect(""),
         );
         let deadline = Instant::now() + Duration::from_secs(30);
         while !path.with_extension("ready").exists() && Instant::now() < deadline {
-            assert!(
-                child.0.try_wait().expect("child status").is_none(),
-                "child exited early"
-            );
+            assert!(child.0.try_wait().expect("").is_none());
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(path.with_extension("ready").exists(), "child timed out");
-        child.0.kill().expect("force termination");
-        assert!(!child.0.wait().expect("wait for termination").success());
+        assert!(path.with_extension("ready").exists());
+        child.0.kill().expect("");
+        assert!(!child.0.wait().expect("").success());
         let expected = if end == "COMMIT" {
             committed
         } else {
@@ -115,7 +106,7 @@ fn crash_case(name: &str, mutation: &str, committed: &[(i64, i64)]) {
         };
         let runtime = open(&path);
         verify(&runtime, expected);
-        runtime.checkpoint().expect("checkpoint recovered state");
+        runtime.checkpoint().expect("");
         drop(runtime);
         verify(&open(&path), expected);
     }

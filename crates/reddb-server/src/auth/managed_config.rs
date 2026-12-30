@@ -60,7 +60,6 @@ impl<'a> ManagedConfigGate<'a> {
     pub fn new(registry: &'a ConfigRegistry) -> Self {
         Self { registry }
     }
-
     pub fn check_write(
         &self,
         auth: &AuthStore,
@@ -78,10 +77,8 @@ impl<'a> ManagedConfigGate<'a> {
                 key: key.to_string(),
             };
         }
-
         let (kind, name) = split_required_resource(&entry.required_resource);
         let matched_resource = format!("{kind}:{name}");
-
         let resource = ResourceRef::new(kind, name);
         if !auth.check_policy_authz(actor, &entry.required_action, &resource, ctx) {
             return ManagedConfigDecision::Deny {
@@ -95,7 +92,6 @@ impl<'a> ManagedConfigGate<'a> {
                 reason: DenyReason::PolicyDenied,
             };
         }
-
         ManagedConfigDecision::Allow {
             entry_id: entry.id.clone(),
             entry_version: entry.version,
@@ -107,7 +103,6 @@ impl<'a> ManagedConfigGate<'a> {
             evidence: entry.evidence_requirement,
         }
     }
-
     pub fn check_red_config_write(
         &self,
         auth: &AuthStore,
@@ -136,7 +131,6 @@ impl<'a> ManagedConfigGate<'a> {
             key: content_key.to_string(),
         })
     }
-
     fn lookup_governing_entry(&self, key: &str) -> Option<ConfigRegistryEntry> {
         if let Some(e) = self.registry.get_active(key) {
             if e.resource_type == RESOURCE_TYPE_CONFIG_KEY {
@@ -171,11 +165,9 @@ mod tests {
     use crate::auth::store::PrincipalRef;
     use crate::auth::{AuthConfig, Role};
     use std::sync::Arc;
-
     fn store() -> Arc<AuthStore> {
         Arc::new(AuthStore::new(AuthConfig::default()))
     }
-
     fn registry_admin_ctx() -> EvalContext {
         EvalContext {
             now_ms: 1_700_000_000_000,
@@ -184,7 +176,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn allow_all_registry(id: &str) -> Policy {
         Policy::from_json_str(&format!(
             r#"{{
@@ -199,7 +190,6 @@ mod tests {
         ))
         .unwrap()
     }
-
     fn allow_config_write(id: &str, resource_glob: &str) -> Policy {
         Policy::from_json_str(&format!(
             r#"{{
@@ -214,7 +204,6 @@ mod tests {
         ))
         .unwrap()
     }
-
     fn deny_config_write(id: &str, resource_glob: &str) -> Policy {
         Policy::from_json_str(&format!(
             r#"{{
@@ -229,7 +218,6 @@ mod tests {
         ))
         .unwrap()
     }
-
     fn allow_all_config(id: &str) -> Policy {
         Policy::from_json_str(&format!(
             r#"{{
@@ -244,7 +232,6 @@ mod tests {
         ))
         .unwrap()
     }
-
     fn seed_registry_admin(store: &Arc<AuthStore>) -> UserId {
         store.create_user("seeder", "p", Role::Admin).unwrap();
         let uid = UserId::platform("seeder");
@@ -254,7 +241,6 @@ mod tests {
             .unwrap();
         uid
     }
-
     fn managed_key_draft(id: &str) -> ConfigRegistryDraft {
         ConfigRegistryDraft {
             id: id.to_string(),
@@ -268,7 +254,6 @@ mod tests {
             evidence_requirement: EvidenceRequirement::Metadata,
         }
     }
-
     fn managed_namespace_draft(id: &str) -> ConfigRegistryDraft {
         ConfigRegistryDraft {
             id: id.to_string(),
@@ -282,13 +267,11 @@ mod tests {
             evidence_requirement: EvidenceRequirement::Metadata,
         }
     }
-
     fn unmanaged_key_draft(id: &str) -> ConfigRegistryDraft {
         let mut d = managed_key_draft(id);
         d.managed = false;
         d
     }
-
     #[test]
     fn registry_entry_can_mark_a_config_key_as_managed() {
         let store = store();
@@ -303,7 +286,7 @@ mod tests {
                 1_000,
             )
             .unwrap();
-        assert!(entry.managed, "draft.managed must propagate to entry");
+        assert!(entry.managed);
         let unmanaged = reg
             .register(
                 &store,
@@ -315,7 +298,6 @@ mod tests {
             .unwrap();
         assert!(!unmanaged.managed);
     }
-
     #[test]
     fn canonical_content_keys_match_both_legacy_registry_prefixes() {
         for (registry_id, content_key) in [
@@ -341,24 +323,19 @@ mod tests {
                 principal_is_platform_scoped: true,
                 ..Default::default()
             };
-
             let decision = ManagedConfigGate::new(&registry).check_red_config_write(
                 &store,
                 &alice,
                 &ctx,
                 content_key,
             );
-            assert!(
-                matches!(
-                    decision,
-                    ManagedConfigDecision::Deny { ref entry_id, .. }
-                        if entry_id == registry_id
-                ),
-                "canonical key {content_key} bypassed managed registry {registry_id}: {decision:?}"
-            );
+            assert!(matches!(
+                decision,
+                ManagedConfigDecision::Deny { ref entry_id, .. }
+                    if entry_id == registry_id
+            ));
         }
     }
-
     #[test]
     fn ordinary_allow_all_user_is_allowed_on_managed_key() {
         let store = store();
@@ -369,7 +346,6 @@ mod tests {
         store
             .attach_policy(PrincipalRef::User(alice.clone()), "p-allow-cfg")
             .unwrap();
-
         let reg = ConfigRegistry::new();
         reg.register(
             &store,
@@ -379,7 +355,6 @@ mod tests {
             1_000,
         )
         .unwrap();
-
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
             now_ms: 1_700_000_000_001,
@@ -388,19 +363,15 @@ mod tests {
             ..Default::default()
         };
         let decision = gate.check_write(&store, &alice, &ctx, "red.config.audit.enabled");
-        assert!(
-            matches!(decision, ManagedConfigDecision::Allow { .. }),
-            "got {decision:?}"
-        );
+        assert!(matches!(decision, ManagedConfigDecision::Allow { .. }));
     }
-
     #[test]
     fn caller_with_matching_policy_is_allowed() {
         let store = store();
         let seeder = seed_registry_admin(&store);
         store
             .create_admin_user("ops", "p", Role::Admin, None)
-            .expect("create user");
+            .expect("");
         let ops = UserId::platform("ops");
         store
             .put_policy(allow_config_write(
@@ -411,7 +382,6 @@ mod tests {
         store
             .attach_policy(PrincipalRef::User(ops.clone()), "p-cfg-write")
             .unwrap();
-
         let reg = ConfigRegistry::new();
         reg.register(
             &store,
@@ -421,7 +391,6 @@ mod tests {
             1_000,
         )
         .unwrap();
-
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
             now_ms: 1_700_000_000_002,
@@ -430,13 +399,9 @@ mod tests {
             ..Default::default()
         };
         let decision = gate.check_write(&store, &ops, &ctx, "red.config.audit.enabled");
-        assert!(
-            matches!(decision, ManagedConfigDecision::Allow { .. }),
-            "got {decision:?}"
-        );
+        assert!(matches!(decision, ManagedConfigDecision::Allow { .. }));
         assert!(decision.permitted());
     }
-
     #[test]
     fn caller_without_matching_policy_is_policy_denied() {
         let store = store();
@@ -456,7 +421,6 @@ mod tests {
         store
             .attach_policy(PrincipalRef::User(ops.clone()), "p-unrelated")
             .unwrap();
-
         let reg = ConfigRegistry::new();
         reg.register(
             &store,
@@ -466,7 +430,6 @@ mod tests {
             1_000,
         )
         .unwrap();
-
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
             now_ms: 1_700_000_000_003,
@@ -476,12 +439,11 @@ mod tests {
         let decision = gate.check_write(&store, &ops, &ctx, "red.config.audit.enabled");
         match decision {
             ManagedConfigDecision::Deny { reason, .. } => {
-                assert!(matches!(reason, DenyReason::PolicyDenied), "got {reason:?}");
+                assert!(matches!(reason, DenyReason::PolicyDenied));
             }
-            other => panic!("expected Deny(PolicyDenied), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn explicit_deny_overrides_allow() {
         let store = store();
@@ -500,7 +462,6 @@ mod tests {
         store
             .attach_policy(PrincipalRef::User(ops.clone()), "p-deny")
             .unwrap();
-
         let reg = ConfigRegistry::new();
         reg.register(
             &store,
@@ -510,7 +471,6 @@ mod tests {
             1_000,
         )
         .unwrap();
-
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
             now_ms: 1_700_000_000_004,
@@ -521,25 +481,22 @@ mod tests {
         let decision = gate.check_write(&store, &ops, &ctx, "red.config.audit.enabled");
         match decision {
             ManagedConfigDecision::Deny { reason, .. } => {
-                assert!(matches!(reason, DenyReason::PolicyDenied), "got {reason:?}");
+                assert!(matches!(reason, DenyReason::PolicyDenied));
             }
-            other => panic!("expected Deny(PolicyDenied), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn deny_carries_resource_and_reason_for_control_event() {
         let store = store();
         let seeder = seed_registry_admin(&store);
         store.create_user("alice", "p", Role::Admin).unwrap();
         let alice = UserId::platform("alice");
-
         let reg = ConfigRegistry::new();
         let mut draft = managed_key_draft("red.config.backup.retention_days");
         draft.evidence_requirement = EvidenceRequirement::Full;
         reg.register(&store, &seeder, &registry_admin_ctx(), draft, 1_000)
             .unwrap();
-
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext {
             now_ms: 1_700_000_000_005,
@@ -562,15 +519,11 @@ mod tests {
                 assert_eq!(matched_action, "config:write");
                 assert_eq!(matched_resource, "config:red.config.backup.retention_days");
                 let rendered = reason.to_string();
-                assert!(
-                    rendered.contains("policy permission"),
-                    "reason should be Control-Event-renderable: {rendered}"
-                );
+                assert!(rendered.contains("policy permission"));
             }
-            other => panic!("expected Deny, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn non_managed_application_config_passes_through() {
         let store = store();
@@ -583,7 +536,6 @@ mod tests {
         assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }));
         assert!(d.permitted());
     }
-
     #[test]
     fn unmanaged_registry_entry_also_passes_through() {
         let store = store();
@@ -597,14 +549,12 @@ mod tests {
             1_000,
         )
         .unwrap();
-
         let gate = ManagedConfigGate::new(&reg);
         let ctx = EvalContext::default();
         let alice = UserId::platform("alice");
         let d = gate.check_write(&store, &alice, &ctx, "app.feature_flag");
         assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }));
     }
-
     #[test]
     fn namespace_entry_governs_descendant_keys() {
         let store = store();
@@ -618,14 +568,12 @@ mod tests {
             1_000,
         )
         .unwrap();
-
         let gate = ManagedConfigGate::new(&reg);
         let alice = UserId::platform("alice");
         let ctx = EvalContext {
             principal_is_platform_scoped: true,
             ..EvalContext::default()
         };
-
         for key in [
             "red.config.audit.enabled",
             "red.config.audit.sink.kafka.brokers",
@@ -640,16 +588,12 @@ mod tests {
                     assert_eq!(entry_id, "red.config.audit");
                     assert_eq!(matched_resource, "config:red.config.audit.*");
                 }
-                other => panic!("expected Deny for {key}, got {other:?}"),
+                other => panic!("{key} {other:?}"),
             }
         }
         let d = gate.check_write(&store, &alice, &ctx, "red.config.storage.tier");
-        assert!(
-            matches!(d, ManagedConfigDecision::PassThrough { .. }),
-            "got {d:?}"
-        );
+        assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }));
     }
-
     #[test]
     fn exact_key_entry_wins_over_namespace_entry() {
         let store = store();
@@ -667,7 +611,6 @@ mod tests {
             1_000,
         )
         .unwrap();
-
         let gate = ManagedConfigGate::new(&reg);
         let alice = UserId::platform("alice");
         let ctx = EvalContext {
@@ -675,14 +618,10 @@ mod tests {
             ..EvalContext::default()
         };
         let d = gate.check_write(&store, &alice, &ctx, "red.config.audit.enabled");
-        assert!(matches!(d, ManagedConfigDecision::Deny { .. }), "got {d:?}");
+        assert!(matches!(d, ManagedConfigDecision::Deny { .. }));
         let d = gate.check_write(&store, &alice, &ctx, "red.config.audit.sink");
-        assert!(
-            matches!(d, ManagedConfigDecision::PassThrough { .. }),
-            "got {d:?}"
-        );
+        assert!(matches!(d, ManagedConfigDecision::PassThrough { .. }));
     }
-
     #[test]
     fn entry_with_unrelated_resource_type_does_not_gate_config_writes() {
         let store = store();
@@ -692,17 +631,12 @@ mod tests {
         d.resource_type = "vault_path".into();
         reg.register(&store, &seeder, &registry_admin_ctx(), d, 1_000)
             .unwrap();
-
         let gate = ManagedConfigGate::new(&reg);
         let alice = UserId::platform("alice");
         let ctx = EvalContext::default();
         let dec = gate.check_write(&store, &alice, &ctx, "red.config.audit.enabled");
-        assert!(
-            matches!(dec, ManagedConfigDecision::PassThrough { .. }),
-            "got {dec:?}"
-        );
+        assert!(matches!(dec, ManagedConfigDecision::PassThrough { .. }));
     }
-
     #[test]
     fn split_required_resource_handles_bare_string() {
         assert_eq!(

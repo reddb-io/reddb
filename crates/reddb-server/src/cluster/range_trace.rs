@@ -26,7 +26,6 @@ impl RangeTouchKind {
             Self::BatchInsert => "batch_insert",
         }
     }
-
     pub fn is_scatter(self) -> bool {
         matches!(self, Self::ScatterRead | Self::ScatterWrite)
     }
@@ -58,44 +57,35 @@ impl QueryRangeTrace {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn record(&mut self, touch: RangeTouch) {
         self.recorded_events = self.recorded_events.saturating_add(1);
         self.touches.insert(touch);
     }
-
     pub fn merge(&mut self, other: &Self) {
         self.recorded_events = self.recorded_events.saturating_add(other.recorded_events);
         for touch in &other.touches {
             self.touches.insert(touch.clone());
         }
     }
-
     pub fn touches(&self) -> Vec<RangeTouch> {
         self.touches.iter().cloned().collect()
     }
-
     pub fn iter(&self) -> impl Iterator<Item = &RangeTouch> {
         self.touches.iter()
     }
-
     pub fn is_empty(&self) -> bool {
         self.touches.is_empty()
     }
-
     pub fn len(&self) -> usize {
         self.touches.len()
     }
-
     pub fn recorded_event_count(&self) -> usize {
         self.recorded_events
     }
-
     pub fn touched_range_ids(&self) -> Vec<u64> {
         let ids: BTreeSet<u64> = self.touches.iter().map(|touch| touch.range_id).collect();
         ids.into_iter().collect()
     }
-
     pub fn touched_partition_ids(&self) -> Vec<String> {
         let ids: BTreeSet<&str> = self
             .touches
@@ -104,7 +94,6 @@ impl QueryRangeTrace {
             .collect();
         ids.into_iter().map(ToOwned::to_owned).collect()
     }
-
     pub fn touched_owner_ids(&self) -> Vec<String> {
         let ids: BTreeSet<&str> = self
             .touches
@@ -113,20 +102,17 @@ impl QueryRangeTrace {
             .collect();
         ids.into_iter().map(ToOwned::to_owned).collect()
     }
-
     pub fn touches_only_ranges(&self, allowed_range_ids: &[u64]) -> bool {
         let allowed: BTreeSet<u64> = allowed_range_ids.iter().copied().collect();
         self.touches
             .iter()
             .all(|touch| allowed.contains(&touch.range_id))
     }
-
     pub fn touches_exact_ranges(&self, expected_range_ids: &[u64]) -> bool {
         let expected: BTreeSet<u64> = expected_range_ids.iter().copied().collect();
         let actual: BTreeSet<u64> = self.touches.iter().map(|touch| touch.range_id).collect();
         actual == expected
     }
-
     pub fn unexpected_range_ids(&self, allowed_range_ids: &[u64]) -> Vec<u64> {
         let allowed: BTreeSet<u64> = allowed_range_ids.iter().copied().collect();
         let unexpected: BTreeSet<u64> = self
@@ -137,11 +123,9 @@ impl QueryRangeTrace {
             .collect();
         unexpected.into_iter().collect()
     }
-
     pub fn has_scatter(&self) -> bool {
         self.touches.iter().any(|touch| touch.kind.is_scatter())
     }
-
     pub fn to_json_value(&self) -> Value {
         let touches: Vec<Value> = self
             .touches
@@ -179,7 +163,6 @@ impl Extend<RangeTouch> for QueryRangeTrace {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn touch(
         partition: Option<&str>,
         range_id: u64,
@@ -196,7 +179,6 @@ mod tests {
             kind,
         }
     }
-
     #[test]
     fn records_deduplicates_and_orders_deterministically() {
         let mut trace = QueryRangeTrace::new();
@@ -230,7 +212,6 @@ mod tests {
             RangeTouchKind::PointRead,
         ));
         trace.record(touch(None, 5, "eu-2", 2, RangeTouchKind::PointWrite));
-
         assert_eq!(trace.recorded_event_count(), 5);
         assert_eq!(trace.len(), 4);
         assert_eq!(trace.touched_range_ids(), vec![5, 10, 20]);
@@ -244,7 +225,6 @@ mod tests {
         );
         assert!(!trace.has_scatter());
     }
-
     #[test]
     fn assertion_helpers_catch_unexpected_scatter_and_leakage() {
         let mut pruned = QueryRangeTrace::new();
@@ -252,7 +232,6 @@ mod tests {
             touch(Some("eu:0"), 11, "eu-1", 1, RangeTouchKind::PrunedScan),
             touch(Some("eu:0"), 12, "eu-2", 1, RangeTouchKind::PrunedScan),
         ]);
-
         assert!(pruned.touches_only_ranges(&[11, 12, 13]));
         assert!(pruned.touches_exact_ranges(&[12, 11]));
         assert!(pruned.unexpected_range_ids(&[11, 12]).is_empty());
@@ -266,13 +245,11 @@ mod tests {
             RangeTouchKind::ScatterRead,
         ));
         pruned.merge(&leaked);
-
         assert!(!pruned.touches_only_ranges(&[11, 12]));
         assert!(!pruned.touches_exact_ranges(&[11, 12]));
         assert_eq!(pruned.unexpected_range_ids(&[11, 12]), vec![99]);
         assert!(pruned.has_scatter());
     }
-
     #[test]
     fn json_value_contract_is_deterministic_and_complete() {
         let mut trace = QueryRangeTrace::new();
@@ -284,17 +261,13 @@ mod tests {
             RangeTouchKind::PointRead,
         ));
         trace.record(touch(None, 7, "us-1", 2, RangeTouchKind::ScatterWrite));
-
         let payload = trace.to_json_value();
         assert_eq!(payload["touched_range_ids"], json!([7, 42]));
         assert_eq!(payload["touched_partition_ids"], json!(["eu:3600"]));
         assert_eq!(payload["touched_owner_ids"], json!(["eu-1", "us-1"]));
         assert_eq!(payload["has_scatter"], json!(true));
         assert_eq!(payload["recorded_events"], json!(2));
-
-        let touches = payload["touches"]
-            .as_array()
-            .expect("invariant: touches is a JSON array");
+        let touches = payload["touches"].as_array().expect("");
         assert_eq!(touches.len(), 2);
         assert_eq!(touches[0]["range_id"], json!(7));
         assert_eq!(touches[0]["logical_partition_id"], Value::Null);

@@ -18,54 +18,40 @@ fn restore_against_empty_backend_fails_with_not_found() {
     let restore_path = work.join("restore").join("data.rdb");
     std::fs::create_dir_all(&snapshot_dir).unwrap();
     std::fs::create_dir_all(&wal_dir).unwrap();
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         snapshot_dir.to_string_lossy().to_string(),
         wal_dir.to_string_lossy().to_string(),
     );
-
     let err = recovery
         .restore_to(0, &restore_path)
         .expect_err("restore against empty backend must fail closed");
     match err {
         BackendError::NotFound(msg) => {
-            assert!(
-                msg.to_lowercase().contains("snapshot"),
-                "error must point at the missing snapshot; got: {msg}"
-            );
+            assert!(msg.to_lowercase().contains("snapshot"));
         }
-        other => panic!("expected NotFound, got {other:?}"),
+        other => panic!("{other:?}"),
     }
-    assert!(
-        !restore_path.exists(),
-        "no destination DB must be created when restore fails"
-    );
+    assert!(!restore_path.exists());
 }
 
 #[test]
 fn restore_against_missing_prefix_fails_with_not_found_or_transport() {
     let work = temp_dir("missing-prefix");
     let restore_path = work.join("restore").join("data.rdb");
-
     let bogus_snapshot_prefix = work.join("does-not-exist").join("snapshots");
     let bogus_wal_prefix = work.join("does-not-exist").join("wal");
-
     let recovery = PointInTimeRecovery::new(
         Arc::new(LocalBackend),
         bogus_snapshot_prefix.to_string_lossy().to_string(),
         bogus_wal_prefix.to_string_lossy().to_string(),
     );
-
     let res = recovery.restore_to(0, &restore_path);
-    assert!(
-        res.is_err(),
-        "restore against missing prefix must surface an error"
-    );
+    assert!(res.is_err());
     let err = res.unwrap_err();
     match err {
         BackendError::NotFound(_) | BackendError::Transport(_) => {}
-        other => panic!("expected NotFound or Transport, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     assert!(!restore_path.exists());
 }

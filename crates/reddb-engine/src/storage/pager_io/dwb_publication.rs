@@ -64,7 +64,6 @@ impl GuardedAuthority {
         }
         Ok(())
     }
-
     pub(super) fn publish_both(
         &mut self,
         file: &mut impl VfsFile,
@@ -72,7 +71,6 @@ impl GuardedAuthority {
     ) -> Result<(), PagerIoError> {
         self.write_next(file, publication, reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT)
     }
-
     pub(super) fn publish_ready_single(
         &mut self,
         file: &mut impl VfsFile,
@@ -81,7 +79,6 @@ impl GuardedAuthority {
         assert_eq!(publication.phase, DwbPhase::Ready);
         self.write_next(file, publication, 1)
     }
-
     pub(super) fn consume(
         &mut self,
         file: &mut impl VfsFile,

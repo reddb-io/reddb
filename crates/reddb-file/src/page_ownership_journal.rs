@@ -17,7 +17,6 @@ impl PageOwnershipRecord {
     pub fn epoch(self) -> u64 {
         self.fields().1
     }
-
     fn fields(self) -> (u8, u64, u32) {
         match self {
             Self::Begin { epoch } => (1, epoch, 0),
@@ -31,12 +30,10 @@ impl PageOwnershipRecord {
 
 pub fn encode(record: PageOwnershipRecord) -> io::Result<[u8; RECORD_SIZE]> {
     let (kind, epoch, page_id) = record.fields();
-    if epoch == 0 || ((kind == 2 || kind == 3 || kind == 5) && page_id == 0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid ownership record",
-        ));
-    }
+    crate::bail_if!(
+        epoch == 0 || ((kind == 2 || kind == 3 || kind == 5) && page_id == 0),
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid ownership record",)
+    );
     let mut bytes = [0; RECORD_SIZE];
     bytes[..4].copy_from_slice(MAGIC);
     bytes[4] = VERSION;
@@ -49,29 +46,23 @@ pub fn encode(record: PageOwnershipRecord) -> io::Result<[u8; RECORD_SIZE]> {
 }
 
 pub fn decode(bytes: &[u8]) -> io::Result<PageOwnershipRecord> {
-    if bytes.len() != RECORD_SIZE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "incomplete ownership record",
-        ));
-    }
+    crate::bail_if!(
+        bytes.len() != RECORD_SIZE,
+        io::Error::new(io::ErrorKind::InvalidData, "incomplete ownership record",)
+    );
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ownership record");
-    if &bytes[..4] != MAGIC
-        || bytes[4] != VERSION
-        || bytes[6..8] != [0; 2]
-        || bytes[20..28] != [0; 8]
-    {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        &bytes[..4] != MAGIC
+            || bytes[4] != VERSION
+            || bytes[6..8] != [0; 2]
+            || bytes[20..28] != [0; 8],
+        invalid()
+    );
     let expected = u32::from_le_bytes(bytes[28..32].try_into().map_err(|_| invalid())?);
-    if crc32fast::hash(&bytes[..28]) != expected {
-        return Err(invalid());
-    }
+    crate::bail_if!(crc32fast::hash(&bytes[..28]) != expected, invalid());
     let epoch = u64::from_le_bytes(bytes[8..16].try_into().map_err(|_| invalid())?);
     let page_id = u32::from_le_bytes(bytes[16..20].try_into().map_err(|_| invalid())?);
-    if epoch == 0 {
-        return Err(invalid());
-    }
+    crate::bail_if!(epoch == 0, invalid());
     match (bytes[5], page_id) {
         (1, 0) => Ok(PageOwnershipRecord::Begin { epoch }),
         (2, 1..) => Ok(PageOwnershipRecord::Reserve { epoch, page_id }),
@@ -108,40 +99,30 @@ pub fn recovery_plan(
             "invalid ownership recovery state",
         )
     };
-    if pending.epoch == 0 || catalog_epoch > pending.epoch || page_count < first_allocatable_page {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        pending.epoch == 0 || catalog_epoch > pending.epoch || page_count < first_allocatable_page,
+        invalid()
+    );
     let published = catalog_epoch == pending.epoch;
     let mut release = std::collections::BTreeSet::new();
     let mut preserve = std::collections::BTreeSet::new();
-
     for &page in &pending.reserved_pages {
-        if page < first_allocatable_page {
-            return Err(invalid());
-        }
+        crate::bail_if!(page < first_allocatable_page, invalid());
         if page >= page_count {
-            if published {
-                return Err(invalid());
-            }
+            crate::bail_if!(published, invalid());
             continue;
         }
         if published {
-            if pending.retired_pages.contains(&page) {
-                return Err(invalid());
-            }
+            crate::bail_if!(pending.retired_pages.contains(&page), invalid());
             preserve.insert(page);
         } else {
             release.insert(page);
         }
     }
     for &page in &pending.detached_free_pages {
-        if page < first_allocatable_page {
-            return Err(invalid());
-        }
+        crate::bail_if!(page < first_allocatable_page, invalid());
         if page >= page_count {
-            if published {
-                return Err(invalid());
-            }
+            crate::bail_if!(published, invalid());
             continue;
         }
         if !preserve.contains(&page) {
@@ -149,13 +130,9 @@ pub fn recovery_plan(
         }
     }
     for &page in &pending.retired_pages {
-        if page < first_allocatable_page {
-            return Err(invalid());
-        }
+        crate::bail_if!(page < first_allocatable_page, invalid());
         if page >= page_count {
-            if published {
-                return Err(invalid());
-            }
+            crate::bail_if!(published, invalid());
             continue;
         }
         if published {
@@ -169,21 +146,17 @@ pub fn recovery_plan(
 }
 
 pub fn pending_epoch(bytes: &[u8]) -> io::Result<Option<PendingOwnershipEpoch>> {
-    if !bytes.len().is_multiple_of(RECORD_SIZE) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "incomplete ownership journal",
-        ));
-    }
+    crate::bail_if!(
+        !bytes.len().is_multiple_of(RECORD_SIZE),
+        io::Error::new(io::ErrorKind::InvalidData, "incomplete ownership journal",)
+    );
     let mut pending: Option<PendingOwnershipEpoch> = None;
     let mut last_epoch = 0;
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid ownership sequence");
     for frame in bytes.chunks_exact(RECORD_SIZE) {
         match decode(frame)? {
             PageOwnershipRecord::Begin { epoch } => {
-                if pending.is_some() || epoch <= last_epoch {
-                    return Err(invalid());
-                }
+                crate::bail_if!(pending.is_some() || epoch <= last_epoch, invalid());
                 pending = Some(PendingOwnershipEpoch {
                     epoch,
                     reserved_pages: Default::default(),
@@ -213,9 +186,10 @@ pub fn pending_epoch(bytes: &[u8]) -> io::Result<Option<PendingOwnershipEpoch>> 
                 current.detached_free_pages.insert(page_id);
             }
             PageOwnershipRecord::Finish { epoch } => {
-                if pending.as_ref().is_none_or(|value| value.epoch != epoch) {
-                    return Err(invalid());
-                }
+                crate::bail_if!(
+                    pending.as_ref().is_none_or(|value| value.epoch != epoch),
+                    invalid()
+                );
                 pending = None;
                 last_epoch = epoch;
             }
@@ -227,7 +201,6 @@ pub fn pending_epoch(bytes: &[u8]) -> io::Result<Option<PendingOwnershipEpoch>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn records_round_trip_and_reject_every_truncated_prefix() {
         for record in [
@@ -246,19 +219,18 @@ mod tests {
             },
             PageOwnershipRecord::Finish { epoch: 7 },
         ] {
-            let bytes = encode(record).expect("encode");
-            assert_eq!(decode(&bytes).expect("decode"), record);
+            let bytes = encode(record).expect("");
+            assert_eq!(decode(&bytes).expect(""), record);
             for size in 0..RECORD_SIZE {
-                assert!(decode(&bytes[..size]).is_err(), "truncated at {size}");
+                assert!(decode(&bytes[..size]).is_err());
             }
             for index in 0..RECORD_SIZE {
                 let mut damaged = bytes;
                 damaged[index] ^= 1;
-                assert!(decode(&damaged).is_err(), "corrupt byte {index}");
+                assert!(decode(&damaged).is_err());
             }
         }
     }
-
     #[test]
     fn invalid_epochs_and_reserved_page_zero_are_rejected() {
         assert!(encode(PageOwnershipRecord::Begin { epoch: 0 }).is_err());
@@ -278,13 +250,12 @@ mod tests {
         })
         .is_err());
     }
-
     #[test]
     fn journal_recovers_unfinished_epoch_and_rejects_invalid_sequence() {
         let bytes = |records: &[PageOwnershipRecord]| {
             records
                 .iter()
-                .flat_map(|record| encode(*record).expect("encode"))
+                .flat_map(|record| encode(*record).expect(""))
                 .collect::<Vec<_>>()
         };
         let begin = PageOwnershipRecord::Begin { epoch: 7 };
@@ -302,8 +273,8 @@ mod tests {
             page_id: 69,
         };
         let pending = pending_epoch(&bytes(&[begin, reserve, reserve, retire, detach]))
-            .expect("pending")
-            .expect("active epoch");
+            .expect("")
+            .expect("");
         assert_eq!(pending.epoch, 7);
         assert_eq!(pending.reserved_pages.into_iter().collect::<Vec<_>>(), [67]);
         assert_eq!(pending.retired_pages.into_iter().collect::<Vec<_>>(), [68]);
@@ -312,7 +283,7 @@ mod tests {
             [69]
         );
         assert_eq!(
-            pending_epoch(&bytes(&[begin, reserve, finish])).expect("finished"),
+            pending_epoch(&bytes(&[begin, reserve, finish])).expect(""),
             None
         );
         assert!(pending_epoch(&bytes(&[reserve])).is_err());
@@ -323,7 +294,6 @@ mod tests {
         partial.pop();
         assert!(pending_epoch(&partial).is_err());
     }
-
     #[test]
     fn recovery_plan_uses_catalog_epoch_and_preserves_published_reservations() {
         let pending = PendingOwnershipEpoch {
@@ -332,49 +302,30 @@ mod tests {
             retired_pages: [80].into_iter().collect(),
             detached_free_pages: [70, 72].into_iter().collect(),
         };
-        let before = recovery_plan(&pending, 6, 67, 100).expect("unpublished plan");
+        let before = recovery_plan(&pending, 6, 67, 100).expect("");
         assert_eq!(before.release, [70, 71, 72]);
         assert!(before.preserve.is_empty());
-        assert!(
-            recovery_plan(&pending, 7, 67, 100).is_err(),
-            "published page is outside the file"
-        );
-
+        assert!(recovery_plan(&pending, 7, 67, 100).is_err());
         let mut published = pending.clone();
         published.reserved_pages.remove(&120);
-        let after = recovery_plan(&published, 7, 67, 100).expect("published plan");
+        let after = recovery_plan(&published, 7, 67, 100).expect("");
         assert_eq!(after.preserve, [70, 71]);
         assert_eq!(after.release, [72, 80]);
         published.retired_pages.insert(70);
-        assert!(
-            recovery_plan(&published, 7, 67, 100).is_err(),
-            "ambiguous live page must not be freed"
-        );
+        assert!(recovery_plan(&published, 7, 67, 100).is_err());
         let mut given_back = pending.clone();
         given_back.retired_pages.insert(120);
-        assert_eq!(
-            recovery_plan(&given_back, 6, 67, 100).expect("unpublished plan"),
-            before
-        );
+        assert_eq!(recovery_plan(&given_back, 6, 67, 100).expect(""), before);
         given_back.detached_free_pages.insert(121);
-        assert_eq!(
-            recovery_plan(&given_back, 6, 67, 100).expect("unpublished plan"),
-            before
-        );
+        assert_eq!(recovery_plan(&given_back, 6, 67, 100).expect(""), before);
         published.retired_pages.remove(&70);
         assert!(recovery_plan(&published, 7, 67, 100).is_ok());
         let mut retired = published.clone();
         retired.retired_pages.insert(120);
         published.detached_free_pages.insert(120);
         for past in [retired, published] {
-            assert!(
-                recovery_plan(&past, 7, 67, 100).is_err(),
-                "a published epoch names only pages of the file"
-            );
+            assert!(recovery_plan(&past, 7, 67, 100).is_err());
         }
-        assert!(
-            recovery_plan(&pending, 8, 67, 100).is_err(),
-            "catalog must not outrun the journal"
-        );
+        assert!(recovery_plan(&pending, 8, 67, 100).is_err());
     }
 }

@@ -24,10 +24,8 @@ pub fn parse_citations(text: &str, sources_count: usize) -> CitationParseResult 
     let bytes = text.as_bytes();
     let mut citations: Vec<Citation> = Vec::new();
     let mut warnings: Vec<CitationWarning> = Vec::new();
-
     let mut i = 0usize;
     let mut in_fence = false;
-
     while i < bytes.len() {
         if is_line_start(bytes, i) {
             let line_first = first_non_ws_on_line(bytes, i);
@@ -41,12 +39,10 @@ pub fn parse_citations(text: &str, sources_count: usize) -> CitationParseResult 
                 continue;
             }
         }
-
         if in_fence {
             i += 1;
             continue;
         }
-
         if bytes[i] == b'[' {
             if i > 0 && bytes[i - 1] == b'\\' {
                 let backslashes = count_preceding_backslashes(bytes, i);
@@ -55,7 +51,6 @@ pub fn parse_citations(text: &str, sources_count: usize) -> CitationParseResult 
                     continue;
                 }
             }
-
             if i + 1 < bytes.len() && bytes[i + 1] == b'^' {
                 match read_marker(bytes, i) {
                     MarkerScan::Ok { marker, end } => {
@@ -96,7 +91,6 @@ pub fn parse_citations(text: &str, sources_count: usize) -> CitationParseResult 
                 }
             }
         }
-
         i += 1;
     }
 
@@ -105,19 +99,16 @@ pub fn parse_citations(text: &str, sources_count: usize) -> CitationParseResult 
         warnings,
     }
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CitationParseResult {
     pub citations: Vec<Citation>,
     pub warnings: Vec<CitationWarning>,
 }
-
 enum MarkerScan {
     Ok { marker: u32, end: usize },
     Malformed { end: usize, reason: String },
     NotAMarker,
 }
-
 fn read_marker(bytes: &[u8], start: usize) -> MarkerScan {
     let body_start = start + 2;
     if body_start >= bytes.len() {
@@ -190,14 +181,11 @@ fn read_marker(bytes: &[u8], start: usize) -> MarkerScan {
             reason: "marker must be ≥ 1".to_string(),
         };
     }
-
     MarkerScan::Ok { marker, end: j + 1 }
 }
-
 fn is_line_start(bytes: &[u8], i: usize) -> bool {
     i == 0 || bytes[i - 1] == b'\n'
 }
-
 fn first_non_ws_on_line(bytes: &[u8], i: usize) -> usize {
     let mut k = i;
     while k < bytes.len() && (bytes[k] == b' ' || bytes[k] == b'\t') {
@@ -205,7 +193,6 @@ fn first_non_ws_on_line(bytes: &[u8], i: usize) -> usize {
     }
     k
 }
-
 fn advance_to_newline(bytes: &[u8], i: usize) -> usize {
     let mut k = i;
     while k < bytes.len() && bytes[k] != b'\n' {

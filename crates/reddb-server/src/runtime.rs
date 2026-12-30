@@ -116,7 +116,6 @@ impl SystemInfo {
     pub fn should_parallelize() -> bool {
         reddb_engine::execution::should_parallelize()
     }
-
     pub fn collect() -> Self {
         Self {
             #[cfg(not(target_os = "wasi"))]
@@ -135,7 +134,6 @@ impl SystemInfo {
                 .unwrap_or_else(|_| "unknown".to_string()),
         }
     }
-
     #[cfg(target_os = "linux")]
     fn read_total_memory() -> u64 {
         std::fs::read_to_string("/proc/meminfo")
@@ -152,7 +150,6 @@ impl SystemInfo {
             })
             .unwrap_or(0)
     }
-
     #[cfg(target_os = "linux")]
     fn read_available_memory() -> u64 {
         std::fs::read_to_string("/proc/meminfo")
@@ -169,12 +166,10 @@ impl SystemInfo {
             })
             .unwrap_or(0)
     }
-
     #[cfg(not(target_os = "linux"))]
     fn read_total_memory() -> u64 {
         0
     }
-
     #[cfg(not(target_os = "linux"))]
     fn read_available_memory() -> u64 {
         0
@@ -238,12 +233,10 @@ impl MetricsIngestCounters {
         self.series_rejected
             .fetch_add(rejected_series, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn record_cardinality_budget_rejections(&self, rejected_series: u64) {
         self.series_rejected_cardinality_budget
             .fetch_add(rejected_series, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn snapshot(&self) -> MetricsIngestStats {
         MetricsIngestStats {
             samples_accepted: self.samples_accepted.load(AtomicOrdering::Relaxed),
@@ -275,7 +268,6 @@ impl MetricsTenantActivityCounters {
         );
         *inner.entry(key).or_insert(0) += 1;
     }
-
     pub(crate) fn snapshot(&self) -> Vec<MetricsTenantActivityStats> {
         let inner = self
             .inner
@@ -332,11 +324,9 @@ impl KvTagIndex {
         self.tag_to_entries.write().clear();
         self.key_to_tags.write().clear();
     }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.key_to_tags.read().is_empty() && self.tag_to_entries.read().is_empty()
     }
-
     pub(crate) fn clear_collection(&self, collection: &str) {
         if self.is_empty() {
             return;
@@ -348,7 +338,6 @@ impl KvTagIndex {
             .write()
             .retain(|(col, _), _| col != collection);
     }
-
     pub(crate) fn replace(&self, collection: &str, key: &str, id: EntityId, tags: &[String]) {
         let has_non_empty_tag = tags.iter().any(|tag| !tag.trim().is_empty());
         if !has_non_empty_tag && self.key_to_tags.read().is_empty() {
@@ -364,7 +353,6 @@ impl KvTagIndex {
         } else {
             BTreeSet::new()
         };
-
         let old_tags = {
             let mut key_to_tags = self.key_to_tags.write();
             if new_tags.is_empty() {
@@ -373,11 +361,9 @@ impl KvTagIndex {
                 key_to_tags.insert(entry_key.clone(), new_tags.clone())
             }
         };
-
         if old_tags.is_none() && new_tags.is_empty() {
             return;
         }
-
         let mut tag_to_entries = self.tag_to_entries.write();
         if let Some(old_tags) = old_tags {
             for tag in old_tags {
@@ -393,7 +379,6 @@ impl KvTagIndex {
                 }
             }
         }
-
         for tag in new_tags {
             tag_to_entries
                 .entry((collection.to_string(), tag))
@@ -401,7 +386,6 @@ impl KvTagIndex {
                 .insert(key.to_string(), id);
         }
     }
-
     pub(crate) fn remove(&self, collection: &str, key: &str) {
         if self.key_to_tags.read().is_empty() {
             return;
@@ -411,7 +395,6 @@ impl KvTagIndex {
         let Some(old_tags) = old_tags else {
             return;
         };
-
         let mut tag_to_entries = self.tag_to_entries.write();
         for tag in old_tags {
             let scoped = (collection.to_string(), tag);
@@ -426,7 +409,6 @@ impl KvTagIndex {
             }
         }
     }
-
     pub(crate) fn entries_for_tags(
         &self,
         collection: &str,
@@ -435,7 +417,6 @@ impl KvTagIndex {
         if tags.is_empty() {
             return Vec::new();
         }
-
         let tag_to_entries = self.tag_to_entries.read();
         let mut out: HashMap<String, EntityId> = HashMap::new();
         for tag in tags {
@@ -448,7 +429,6 @@ impl KvTagIndex {
         }
         out.into_iter().collect()
     }
-
     pub(crate) fn tags_for_key(&self, collection: &str, key: &str) -> Vec<String> {
         self.key_to_tags
             .read()
@@ -472,50 +452,39 @@ impl KvStatsCounters {
             watch_drops: self.watch_drops.load(AtomicOrdering::Relaxed),
         }
     }
-
     pub(crate) fn incr_puts(&self) {
         self.puts.fetch_add(1, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn incr_gets(&self) {
         self.gets.fetch_add(1, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn incr_deletes(&self) {
         self.deletes.fetch_add(1, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn incr_incrs(&self) {
         self.incrs.fetch_add(1, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn incr_cas_success(&self) {
         self.cas_success.fetch_add(1, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn incr_cas_conflict(&self) {
         self.cas_conflict.fetch_add(1, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn incr_watch_streams_active(&self) {
         self.watch_streams_active
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn decr_watch_streams_active(&self) {
         self.watch_streams_active
             .fetch_sub(1, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn watch_streams_active(&self) -> u64 {
         self.watch_streams_active.load(AtomicOrdering::Relaxed)
     }
-
     pub(crate) fn incr_watch_events_emitted(&self) {
         self.watch_events_emitted
             .fetch_add(1, AtomicOrdering::Relaxed);
     }
-
     pub(crate) fn add_watch_drops(&self, count: u64) {
         self.watch_drops.fetch_add(count, AtomicOrdering::Relaxed);
     }
@@ -535,6 +504,36 @@ pub struct RuntimeQueryResult {
 }
 
 impl RuntimeQueryResult {
+    pub(crate) fn new(
+        query: String,
+        mode: QueryMode,
+        statement: &'static str,
+        engine: &'static str,
+        result: UnifiedResult,
+        affected_rows: u64,
+        statement_type: &'static str,
+    ) -> Self {
+        Self {
+            query,
+            mode,
+            statement,
+            engine,
+            result,
+            affected_rows,
+            statement_type,
+            bookmark: None,
+            notice: None,
+        }
+    }
+    pub(crate) fn select(
+        query: String,
+        mode: QueryMode,
+        statement: &'static str,
+        engine: &'static str,
+        result: UnifiedResult,
+    ) -> Self {
+        Self::new(query, mode, statement, engine, result, 0, "select")
+    }
     pub(crate) fn is_materialized_read(&self) -> bool {
         self.statement_type == "select"
             && matches!(
@@ -542,7 +541,6 @@ impl RuntimeQueryResult {
                 "table" | "graph" | "join" | "path" | "vector" | "hybrid" | "select"
             )
     }
-
     pub fn dml_result(
         query: String,
         affected: u64,
@@ -561,14 +559,12 @@ impl RuntimeQueryResult {
             notice: None,
         }
     }
-
     pub fn ok_message(query: String, message: &str, statement_type: &'static str) -> Self {
         let mut result = UnifiedResult::empty();
         let mut record = UnifiedRecord::new();
         record.set("message", Value::text(message.to_string()));
         result.push(record);
         result.columns = vec!["message".to_string()];
-
         Self {
             query,
             mode: QueryMode::Sql,
@@ -581,7 +577,6 @@ impl RuntimeQueryResult {
             notice: None,
         }
     }
-
     pub fn ok_records(
         query: String,
         columns: Vec<String>,
@@ -597,7 +592,6 @@ impl RuntimeQueryResult {
             result.push(record);
         }
         result.columns = columns;
-
         Self {
             query,
             mode: QueryMode::Sql,
@@ -610,7 +604,6 @@ impl RuntimeQueryResult {
             notice: None,
         }
     }
-
     pub fn bookmark_token(&self) -> Option<&str> {
         self.bookmark.as_deref()
     }
@@ -693,7 +686,6 @@ impl QueryExecutionMetadataScope {
             finished: false,
         }
     }
-
     pub fn finish(mut self) -> QueryEnvelopeMetadata {
         self.finished = true;
         CURRENT_QUERY_REQUEST_OPTIONS
@@ -1144,7 +1136,6 @@ impl RmwRowLock {
             _table_guard: table_guard,
         }
     }
-
     fn try_lock(&self) -> Option<RmwRowLockGuard<'_>> {
         let table_guard = self.table_lock.try_read_recursive()?;
         let guard = self.mutex.try_lock()?;
@@ -1153,7 +1144,6 @@ impl RmwRowLock {
             _table_guard: table_guard,
         })
     }
-
     fn lock_owned(self: Arc<Self>) -> OwnedRmwRowLockGuard {
         let table_guard = self.table_lock.read_arc_recursive();
         let guard = self.mutex.lock_arc();
@@ -1184,7 +1174,6 @@ impl RmwLockTable {
     fn row_key(logical_id: crate::storage::EntityId) -> String {
         format!("row:{}", logical_id.raw())
     }
-
     fn new() -> Self {
         let shards = (0..RMW_LOCK_SHARDS)
             .map(|_| Arc::new(parking_lot::Mutex::new(HashMap::new())))
@@ -1195,7 +1184,6 @@ impl RmwLockTable {
             update_table_locks: parking_lot::RwLock::new(HashMap::new()),
         }
     }
-
     fn table_entry(&self, collection: &str) -> (Arc<str>, Arc<parking_lot::RwLock<()>>) {
         if let Some((col, lock)) = self.table_locks.read().get_key_value(collection) {
             return (Arc::clone(col), Arc::clone(lock));
@@ -1209,14 +1197,12 @@ impl RmwLockTable {
         tables.insert(Arc::clone(&col), Arc::clone(&lock));
         (col, lock)
     }
-
     fn lock_table_exclusive(&self, collection: &str) -> OwnedRmwTableWriteGuard {
         let (_, lock) = self.table_entry(collection);
         OwnedRmwTableWriteGuard {
             _guard: lock.write_arc(),
         }
     }
-
     fn update_table_lock(&self, collection: &str) -> Arc<parking_lot::RwLock<()>> {
         if let Some(lock) = self.update_table_locks.read().get(collection) {
             return Arc::clone(lock);
@@ -1229,15 +1215,12 @@ impl RmwLockTable {
         tables.insert(Arc::from(collection), Arc::clone(&lock));
         lock
     }
-
     fn lock_update_table_shared(&self, collection: &str) -> OwnedRmwUpdateTableGuard {
         OwnedRmwUpdateTableGuard::Shared(self.update_table_lock(collection).read_arc())
     }
-
     fn lock_update_table_exclusive(&self, collection: &str) -> OwnedRmwUpdateTableGuard {
         OwnedRmwUpdateTableGuard::Exclusive(self.update_table_lock(collection).write_arc())
     }
-
     fn lock_with_key(
         &self,
         map_key: RmwKey,
@@ -1261,7 +1244,6 @@ impl RmwLockTable {
         shard.insert(map_key, Arc::downgrade(&lock));
         lock
     }
-
     fn lock_row(&self, collection: &str, logical_id: crate::storage::EntityId) -> Arc<RmwRowLock> {
         let (col, table_lock) = self.table_entry(collection);
         self.lock_with_key(
@@ -1272,7 +1254,6 @@ impl RmwLockTable {
             table_lock,
         )
     }
-
     fn lock_all<'k>(
         &self,
         collection: &str,
@@ -1291,7 +1272,6 @@ impl RmwLockTable {
             .map(|name| self.lock_for(collection, name).lock_owned())
             .collect()
     }
-
     fn lock_for(&self, collection: &str, key: &str) -> Arc<RmwRowLock> {
         if let Some(rest) = key.strip_prefix("row:") {
             if let Ok(id) = rest.parse::<u64>() {
@@ -1319,16 +1299,13 @@ pub(crate) struct CheckpointProjectionStats {
 impl CheckpointProjectionStats {
     pub(crate) fn record_checkpoint(&self, lsn: u64, duration_ms: u64) {
         use std::sync::atomic::Ordering;
-
         self.last_materialized_lsn.store(lsn, Ordering::Relaxed);
         self.last_checkpoint_duration_ms
             .store(duration_ms, Ordering::Relaxed);
         self.checkpoints_completed.fetch_add(1, Ordering::Relaxed);
     }
-
     pub(crate) fn snapshot(&self, current_lsn: u64) -> CheckpointProjectionStatsSnapshot {
         use std::sync::atomic::Ordering;
-
         let last_materialized_lsn = self.last_materialized_lsn.load(Ordering::Relaxed);
         CheckpointProjectionStatsSnapshot {
             current_lsn,
@@ -1376,7 +1353,7 @@ impl Default for ScrubRuntimeState {
             last_run_unix_ms: 0,
             last_findings_count: 0,
             background_cursor: 0,
-            background_status: "idle".to_string(),
+            background_status: "idle".into(),
             background_verified_objects: 0,
             background_total_objects: 0,
             verified: reddb_file::StorageScrubVerifiedCounters::default(),
@@ -1626,7 +1603,6 @@ impl WeakRuntime {
     pub(crate) fn is(&self, other: &Self) -> bool {
         self.0.ptr_eq(&other.0)
     }
-
     pub(crate) fn upgrade(&self) -> Option<RedDBRuntime> {
         self.0.upgrade().map(|inner| RedDBRuntime {
             background_tasks: None,
@@ -1640,17 +1616,14 @@ impl RedDBRuntime {
         let enabled = self.inner.rls_enabled_tables.read();
         !enabled.is_empty() && enabled.contains(table)
     }
-
     #[cfg(test)]
     pub(crate) fn stop_background_tasks_for_test(&mut self) {
         drop(self.background_tasks.take());
     }
-
     #[cfg(test)]
     pub(crate) fn try_reclaim_history_burst_for_test(&self) -> usize {
         self.try_reclaim_history_burst()
     }
-
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn install_fast_lookup_sim_hook(
         &self,
@@ -1658,7 +1631,6 @@ impl RedDBRuntime {
     ) {
         *self.inner.fast_lookup_sim_hook.lock() = hook;
     }
-
     #[cfg(all(test, not(target_family = "wasm")))]
     pub(crate) fn fast_lookup_sim_arrive(
         &self,
@@ -1672,7 +1644,6 @@ impl RedDBRuntime {
             None => crate::cluster::live_coordinator::deterministic_sim::Decision::Continue,
         }
     }
-
     #[cfg(test)]
     pub(crate) fn checkpoints_completed_for_test(&self) -> u64 {
         self.inner
@@ -1680,19 +1651,16 @@ impl RedDBRuntime {
             .snapshot(0)
             .checkpoints_completed
     }
-
     pub(crate) fn execution_admission(
         &self,
     ) -> crate::transport::execution_admission::ExecutionAdmission {
         self.inner.execution_admission.read().clone()
     }
-
     pub(crate) fn execution_watchdog(
         &self,
     ) -> &crate::runtime::execution_watchdog::ExecutionWatchdog {
         &self.inner.execution_watchdog
     }
-
     pub(crate) fn configure_execution_admission(
         &self,
         active_max: usize,
@@ -1736,7 +1704,6 @@ impl RedDBRuntime {
             .store(queue_timeout_ms, AtomicOrdering::Release);
         admission
     }
-
     pub(crate) fn execution_queue_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(
             self.inner
@@ -1744,7 +1711,6 @@ impl RedDBRuntime {
                 .load(AtomicOrdering::Acquire),
         )
     }
-
     #[cfg(test)]
     pub(crate) fn configure_transaction_admission(
         &self,
@@ -1758,19 +1724,16 @@ impl RedDBRuntime {
             admin_reserve,
         );
     }
-
     #[cfg(test)]
     pub(crate) fn configure_pre_auth_admission(&self, active_max: usize, queued_max: usize) {
         self.execution_admission()
             .pre_auth()
             .reconfigure(active_max, queued_max);
     }
-
     #[cfg(test)]
     pub(crate) fn set_execution_admission_gate_disabled(&self, disabled: bool) {
         self.execution_admission().set_gate_disabled(disabled);
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub fn attach_cluster_coordinator(
         &self,
@@ -1790,7 +1753,6 @@ impl RedDBRuntime {
             .has_cluster_coordinator
             .store(true, AtomicOrdering::Release);
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub fn detach_cluster_coordinator(&self) {
         self.inner
@@ -1798,7 +1760,6 @@ impl RedDBRuntime {
             .store(false, AtomicOrdering::Release);
         *self.inner.cluster_coordinator.write() = None;
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[inline]
     pub fn cluster_coordinator(
@@ -1845,14 +1806,12 @@ impl CausalSession {
     pub fn bookmark_token(&self) -> Option<String> {
         self.bookmark.map(|bookmark| bookmark.encode())
     }
-
     pub fn inject_bookmark(&mut self, token: &str) -> RedDBResult<()> {
-        let bookmark = crate::replication::CausalBookmark::decode(token)
-            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let bookmark =
+            crate::replication::CausalBookmark::decode(token).map_err(RedDBError::invalid_op)?;
         self.bookmark = Some(bookmark);
         Ok(())
     }
-
     pub fn execute_query(&mut self, query: &str) -> RedDBResult<RuntimeQueryResult> {
         if let Some(bookmark) = self.bookmark {
             if let Some(read) = causal_select_text(query)? {
@@ -1872,19 +1831,16 @@ impl CausalSession {
 impl RedDBRuntime {
     pub(crate) fn require_fresh_causal_snapshot(&self, read: &str) -> RedDBResult<()> {
         let connection = execution_context::current_connection_id();
-        if self
-            .inner
-            .transaction_state
-            .context(connection)
-            .is_some_and(|context| {
-                context.isolation != crate::storage::transaction::IsolationLevel::ReadCommitted
-            })
-            || has_causal_historical_source(read)
-        {
-            return Err(RedDBError::InvalidOperation(
-                "causal reads require a fresh snapshot".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            self.inner
+                .transaction_state
+                .context(connection)
+                .is_some_and(|context| {
+                    context.isolation != crate::storage::transaction::IsolationLevel::ReadCommitted
+                })
+                || has_causal_historical_source(read),
+            RedDBError::invalid_op("causal reads require a fresh snapshot")
+        );
         Ok(())
     }
 }
@@ -1912,7 +1868,6 @@ fn has_causal_historical_source(query: &str) -> bool {
 
 pub(crate) fn causal_select_text(mut query: &str) -> RedDBResult<Option<&str>> {
     use reddb_rql::lexer::{Lexer, Spanned, Token};
-
     while let Some((_, inner)) =
         within_clause::try_strip_within_prefix(query).map_err(RedDBError::Query)?
     {
@@ -2322,24 +2277,19 @@ pub use self::statement_frame::EffectiveScope;
 fn ran_page_counter_test_in_child() -> bool {
     const CHILD: &str = "REDDB_PAGE_COUNTER_TEST";
     let thread = std::thread::current();
-    let name = thread.name().expect("test name");
+    let name = thread.name().expect("");
     if let Some(requested) = std::env::var_os(CHILD) {
         assert_eq!(requested, name);
         return false;
     }
-
-    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+    let child = std::process::Command::new(std::env::current_exe().expect(""))
         .args(["--exact", name, "--nocapture", "--color=never"])
         .env(CHILD, name)
         .output()
-        .expect("run page counter test");
+        .expect("");
     let stdout = String::from_utf8_lossy(&child.stdout);
     let stderr = String::from_utf8_lossy(&child.stderr);
-    assert!(
-        child.status.success() && stdout.contains("test result: ok. 1 passed;"),
-        "{name} exited with {}\n{stdout}{stderr}",
-        child.status
-    );
+    assert!(child.status.success() && stdout.contains("test result: ok. 1 passed;"));
     eprint!("{stderr}");
     true
 }
@@ -2359,13 +2309,11 @@ pub mod record_search_helpers {
     use crate::storage::query::UnifiedRecord;
     use crate::storage::UnifiedEntity;
     use std::collections::BTreeSet;
-
     pub fn entity_type_and_capabilities(
         entity: &UnifiedEntity,
     ) -> (&'static str, BTreeSet<String>) {
         super::record_search::runtime_entity_type_and_capabilities(entity)
     }
-
     pub fn any_record_from_entity(entity: UnifiedEntity) -> Option<UnifiedRecord> {
         super::record_search::runtime_any_record_from_entity(entity)
     }
@@ -2377,42 +2325,38 @@ mod query_envelope_metadata_tests {
     use crate::cluster::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};
     use crate::cluster::scatter_partial::{build_scatter_report, RegionFreshnessStatus};
     use std::collections::BTreeMap;
-
     fn sample_touch(range_id: u64, owner: &str) -> RangeTouch {
         RangeTouch {
-            collection: "orders".to_string(),
-            logical_partition_id: Some("eu:0".to_string()),
+            collection: "orders".into(),
+            logical_partition_id: Some("eu:0".into()),
             range_id,
             owner_id: owner.to_string(),
             ownership_epoch: 3,
             kind: RangeTouchKind::PrunedScan,
         }
     }
-
     #[test]
     fn scope_propagates_options_merges_traces_and_restores_nested_and_unwind_state() {
         assert!(current_query_request_options().is_none());
         let mut stray = QueryRangeTrace::new();
         stray.record(sample_touch(99, "eu-9"));
         record_query_range_trace(stray);
-
         let outer_opts = QueryRequestOptions {
-            operation_id: Some("op-outer".to_string()),
+            operation_id: Some("op-outer".into()),
             operation_created_at_ms: Some(1_700_000_000_000),
             allow_partial_regions: true,
             range_trace: true,
-            min_bookmark: Some("rbm2:outer".to_string()),
+            min_bookmark: Some("rbm2:outer".into()),
             bookmark_wait_timeout_ms: Some(5_000),
-            causal_fallback: Some("wait_then_forward".to_string()),
+            causal_fallback: Some("wait_then_forward".into()),
         };
         let outer_scope = QueryExecutionMetadataScope::enter(outer_opts.clone());
         assert_eq!(current_query_request_options(), Some(outer_opts.clone()));
-
         let mut trace_a = QueryRangeTrace::new();
         trace_a.record(sample_touch(10, "eu-1"));
         record_query_range_trace(trace_a);
         let inner_opts = QueryRequestOptions {
-            operation_id: Some("op-inner".to_string()),
+            operation_id: Some("op-inner".into()),
             ..QueryRequestOptions::default()
         };
         let inner_scope = QueryExecutionMetadataScope::enter(inner_opts.clone());
@@ -2431,21 +2375,20 @@ mod query_envelope_metadata_tests {
         assert_eq!(current_query_request_options(), Some(outer_opts.clone()));
         let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _panic_scope = QueryExecutionMetadataScope::enter(QueryRequestOptions {
-                operation_id: Some("op-panic".to_string()),
+                operation_id: Some("op-panic".into()),
                 ..QueryRequestOptions::default()
             });
             assert_eq!(
                 current_query_request_options().and_then(|o| o.operation_id),
                 Some("op-panic".to_string())
             );
-            panic!("simulated panic during query execution");
+            panic!();
         }));
         assert!(unwind_result.is_err());
         assert_eq!(current_query_request_options(), Some(outer_opts));
         let mut trace_b = QueryRangeTrace::new();
         trace_b.record(sample_touch(12, "eu-2"));
         record_query_range_trace(trace_b);
-
         let mut regions = BTreeMap::new();
         regions.insert(
             "eu-west".to_string(),
@@ -2455,10 +2398,8 @@ mod query_envelope_metadata_tests {
                 max_event_ts_ns: Some(1_700_000_000_000_000_000),
             },
         );
-        let report =
-            build_scatter_report(false, 7, regions, Vec::new()).expect("complete scatter report");
+        let report = build_scatter_report(false, 7, regions, Vec::new()).expect("");
         record_query_freshness(report.clone());
-
         let outer_meta = outer_scope.finish();
         assert!(current_query_request_options().is_none());
         assert!(!outer_meta.is_empty());

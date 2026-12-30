@@ -17,7 +17,6 @@ impl SweepLimit {
             SweepLimit::Millis(_) => None,
         }
     }
-
     fn millis_cap(self) -> Option<u32> {
         match self {
             SweepLimit::Millis(n) => Some(n),
@@ -115,18 +114,15 @@ impl BlobCacheSweeper {
                 .collect(),
         }
     }
-
     pub fn reclaim_orphans(cache: &BlobCache, limit: SweepLimit) -> OrphanReport {
         let started = Instant::now();
         let budget = Budget::new(limit, started);
         let _ = cache.stats();
-
         let mut report = OrphanReport::default();
         budget.observe(&mut report.elapsed_ms);
         report.truncated_due_to_limit = false;
         report
     }
-
     pub fn flush_namespace(cache: &BlobCache, namespace: &str) -> NamespaceFlushReport {
         let started = Instant::now();
         let generation_before = cache.current_generation(namespace);
@@ -178,11 +174,9 @@ impl Budget {
         self.entries_seen = self.entries_seen.saturating_add(1);
         self.exhausted()
     }
-
     fn elapsed_ms_capped(&self) -> u32 {
         u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX)
     }
-
     fn observe(self, elapsed_ms_field: &mut u32) {
         *elapsed_ms_field = self.elapsed_ms_capped();
     }
@@ -190,14 +184,12 @@ impl Budget {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::storage::cache::blob::{BlobCache, BlobCacheConfig, BlobCachePolicy, BlobCachePut};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
-
-    use super::*;
-    use crate::storage::cache::blob::{BlobCache, BlobCacheConfig, BlobCachePolicy, BlobCachePut};
-
     fn cache() -> BlobCache {
         BlobCache::new(
             BlobCacheConfig::default()
@@ -206,21 +198,18 @@ mod tests {
                 .with_max_namespaces(8),
         )
     }
-
     #[test]
     fn sweep_limit_entries_only_caps_entries() {
         let limit = SweepLimit::Entries(42);
         assert_eq!(limit.entries_cap(), Some(42));
         assert_eq!(limit.millis_cap(), None);
     }
-
     #[test]
     fn sweep_limit_millis_only_caps_millis() {
         let limit = SweepLimit::Millis(7);
         assert_eq!(limit.entries_cap(), None);
         assert_eq!(limit.millis_cap(), Some(7));
     }
-
     #[test]
     fn sweep_limit_either_caps_both() {
         let limit = SweepLimit::Either {
@@ -230,7 +219,6 @@ mod tests {
         assert_eq!(limit.entries_cap(), Some(100));
         assert_eq!(limit.millis_cap(), Some(5));
     }
-
     #[test]
     fn budget_entries_bound_fires_first() {
         let mut budget = Budget::new(SweepLimit::Entries(3), Instant::now());
@@ -240,7 +228,6 @@ mod tests {
         assert!(budget.tick());
         assert!(budget.exhausted());
     }
-
     #[test]
     fn budget_either_uses_first_bound_to_fire() {
         let mut budget = Budget::new(
@@ -252,25 +239,21 @@ mod tests {
         );
         budget.tick();
         thread::sleep(Duration::from_millis(5));
-        assert!(budget.exhausted(), "millis bound should fire first");
+        assert!(budget.exhausted());
     }
-
     #[test]
     fn sweep_expired_with_entries_limit_returns_report_within_bound() {
         let cache = cache();
         cache
             .put("n", "k", BlobCachePut::new(b"v".to_vec()))
             .unwrap();
-
         let report = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Entries(10));
-
         assert_eq!(report.entries_scanned, 0);
         assert_eq!(report.entries_evicted, 0);
         assert_eq!(report.bytes_reclaimed, 0);
         assert!(!report.truncated_due_to_limit);
         assert!(report.by_namespace.is_empty());
     }
-
     #[test]
     fn sweep_expired_with_millis_limit_honors_wall_clock_bound() {
         let cache = cache();
@@ -278,30 +261,19 @@ mod tests {
         let started = Instant::now();
         let report = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Millis(limit_ms));
         let observed_ms = started.elapsed().as_millis() as u32;
-        assert!(
-            observed_ms <= limit_ms + 50,
-            "sweep_expired should not block beyond limit; observed {observed_ms}ms vs cap {limit_ms}ms",
-        );
-        assert!(
-            report.elapsed_ms <= limit_ms + 50,
-            "report.elapsed_ms ({}) should be near or under cap ({})",
-            report.elapsed_ms,
-            limit_ms,
-        );
+        assert!(observed_ms <= limit_ms + 50);
+        assert!(report.elapsed_ms <= limit_ms + 50);
     }
-
     #[test]
     fn sweep_expired_does_not_remove_unexpired_entries() {
         let cache = cache();
         cache
             .put("alive", "k", BlobCachePut::new(b"v".to_vec()))
             .unwrap();
-
         let _ = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Entries(100));
-        let hit = cache.get("alive", "k").expect("entry survives sweep");
+        let hit = cache.get("alive", "k").expect("");
         assert_eq!(hit.value(), b"v");
     }
-
     #[test]
     fn sweep_expired_evicts_expired_but_not_unexpired() {
         let cache = cache();
@@ -316,16 +288,13 @@ mod tests {
         cache
             .put("n", "alive", BlobCachePut::new(b"y".to_vec()))
             .unwrap();
-
         let report = BlobCacheSweeper::sweep_expired(&cache, SweepLimit::Entries(10));
-
         assert_eq!(report.entries_evicted, 1);
         assert_eq!(report.entries_scanned, 1);
         assert!(report.bytes_reclaimed > 1);
         assert!(cache.get("n", "expired").is_none());
         assert!(cache.get("n", "alive").is_some());
     }
-
     #[test]
     fn reclaim_orphans_returns_well_formed_report() {
         let cache = cache();
@@ -335,36 +304,22 @@ mod tests {
         assert_eq!(report.bytes_reclaimed, 0);
         assert!(!report.truncated_due_to_limit);
     }
-
     #[test]
     fn flush_namespace_returns_within_foreground_fast_bound_and_bumps_generation() {
         let cache = cache();
         cache
             .put("ns", "k", BlobCachePut::new(b"v".to_vec()))
             .unwrap();
-
         let started = Instant::now();
         let report = BlobCacheSweeper::flush_namespace(&cache, "ns");
         let observed = started.elapsed();
-
         assert_eq!(report.namespace, "ns");
         assert_eq!(report.generation_before, 0);
         assert_eq!(report.generation_after, 1);
-        assert!(
-            observed < Duration::from_millis(5),
-            "flush_namespace should be foreground-fast; observed {observed:?}",
-        );
-        assert!(
-            report.elapsed_micros < 5_000,
-            "report.elapsed_micros should be <5ms; observed {}µs",
-            report.elapsed_micros,
-        );
-        assert!(
-            cache.get("ns", "k").is_none(),
-            "entry should be invisible after generation bump",
-        );
+        assert!(observed < Duration::from_millis(5));
+        assert!(report.elapsed_micros < 5_000);
+        assert!(cache.get("ns", "k").is_none());
     }
-
     #[test]
     fn flush_namespace_on_unknown_namespace_still_returns_well_formed_report() {
         let cache = cache();
@@ -373,20 +328,17 @@ mod tests {
         assert_eq!(report.generation_before, 0);
         assert_eq!(report.generation_after, 0);
     }
-
     #[test]
     fn concurrent_reads_never_block_during_sweep() {
         const READER_THREADS: usize = 8;
         const READS_PER_THREAD: usize = 5_000;
         const READER_SOFT_CAP: Duration = Duration::from_millis(500);
-
         let cache = Arc::new(cache());
         for i in 0..64 {
             cache
                 .put("ns", &format!("k{i}"), BlobCachePut::new(vec![i as u8; 32]))
                 .unwrap();
         }
-
         let stop = Arc::new(AtomicBool::new(false));
         let sweeper_cache = Arc::clone(&cache);
         let sweeper_stop = Arc::clone(&stop);
@@ -405,8 +357,7 @@ mod tests {
                 let _ = BlobCacheSweeper::reclaim_orphans(&sweeper_cache, SweepLimit::Millis(5));
             }
         });
-
-        running.recv().expect("sweeper started");
+        running.recv().expect("");
         let reader_handles: Vec<_> = (0..READER_THREADS)
             .map(|tid| {
                 let reader_cache = Arc::clone(&cache);
@@ -415,7 +366,7 @@ mod tests {
                     for i in 0..READS_PER_THREAD {
                         let index = (tid * 7 + i) % 64;
                         let key = format!("k{index}");
-                        let hit = reader_cache.get("ns", &key).expect("live cache entry");
+                        let hit = reader_cache.get("ns", &key).expect("");
                         assert_eq!(hit.value(), &[index as u8; 32]);
                     }
                     started.elapsed()
@@ -427,20 +378,14 @@ mod tests {
             .map(|handle| handle.join())
             .collect();
         stop.store(true, Ordering::Relaxed);
-        sweeper.join().expect("sweeper thread panicked");
-
+        sweeper.join().expect("");
         for (tid, reader) in readers.into_iter().enumerate() {
-            let elapsed = reader.expect("reader thread panicked");
+            let elapsed = reader.expect("");
             if std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some() {
-                assert!(
-                    elapsed < READER_SOFT_CAP,
-                    "reader {tid} took {elapsed:?}, exceeding soft cap {READER_SOFT_CAP:?} \
-                 — sweeper appears to be blocking reads",
-                );
+                assert!(elapsed < READER_SOFT_CAP);
             }
         }
     }
-
     #[test]
     fn flush_namespace_storm_does_not_block_other_namespace_reads() {
         let cache = Arc::new(cache());
@@ -450,7 +395,6 @@ mod tests {
         cache
             .put("flushed", "k", BlobCachePut::new(b"x".to_vec()))
             .unwrap();
-
         let stop = Arc::new(AtomicBool::new(false));
         let flush_cache = Arc::clone(&cache);
         let flush_stop = Arc::clone(&stop);
@@ -459,20 +403,14 @@ mod tests {
                 let _ = BlobCacheSweeper::flush_namespace(&flush_cache, "flushed");
             }
         });
-
         let started = Instant::now();
         for _ in 0..10_000 {
-            let hit = cache.get("readers", "k").expect("reader namespace alive");
+            let hit = cache.get("readers", "k").expect("");
             assert_eq!(hit.value(), b"hello");
         }
         let elapsed = started.elapsed();
-
         stop.store(true, Ordering::Relaxed);
-        flusher.join().expect("flusher panicked");
-
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "10k reads on a quiet namespace took {elapsed:?} — flush storm appears to block reads",
-        );
+        flusher.join().expect("");
+        assert!(elapsed < Duration::from_millis(500));
     }
 }

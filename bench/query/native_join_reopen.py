@@ -8,8 +8,6 @@ import random
 import shutil
 import subprocess
 import tempfile
-
-
 def run(binary, action, case, directory, trace=False):
     env = os.environ.copy()
     env.pop("RUST_LOG", None)
@@ -33,8 +31,6 @@ def run(binary, action, case, directory, trace=False):
                 if "database startup phase completed" in line or "join inputs ready" in line
             ]
         return result
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path, help="unmodified compact release")
@@ -82,7 +78,5 @@ def main():
                 results[key]["rounds"].append(sample)
             args.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
             print(f"Round {round_id + 1}/{args.rounds}", flush=True)
-
-
 if __name__ == "__main__":
     main()

@@ -13,13 +13,13 @@ impl Fixture {
     fn new() -> Self {
         let nonce = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .expect("system clock")
+            .expect("")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
             "reddb-bulk-boundary-{}-{nonce}",
             std::process::id()
         ));
-        std::fs::create_dir(&path).expect("create isolated fixture directory");
+        std::fs::create_dir(&path).expect("");
         Self(path)
     }
 }
@@ -43,7 +43,7 @@ fn next_leaf(page: &Page) -> u32 {
     u32::from_le_bytes(
         bytes[HEADER_SIZE + 4..HEADER_SIZE + 8]
             .try_into()
-            .expect("link"),
+            .expect(""),
     )
 }
 
@@ -56,7 +56,7 @@ fn interior_key_child(page: &Page, index: usize) -> (Vec<u8>, u32) {
     let child = u32::from_le_bytes(
         bytes[offset + 2 + len..offset + 6 + len]
             .try_into()
-            .expect("child"),
+            .expect(""),
     );
     (key, child)
 }
@@ -65,62 +65,46 @@ fn interior_key_child(page: &Page, index: usize) -> (Vec<u8>, u32) {
 fn batch_respects_ancestor_separator_after_first_key_is_deleted() {
     let fixture = Fixture::new();
     let path = fixture.0.join("ancestor.rdb");
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("open file");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
     let pager = Arc::new(
-        Pager::open_owned(file, path.clone(), PagerConfig::default(), NoWal, true)
-            .expect("create pager"),
+        Pager::open_owned(file, path.clone(), PagerConfig::default(), NoWal, true).expect(""),
     );
     let tree = BTree::new(pager.clone());
     let mut expected = BTreeMap::new();
     for id in (0..3200u32).step_by(2) {
         let key = format!("{id:08}{}", "x".repeat(512)).into_bytes();
-        tree.insert(&key, &[42; 300]).expect("seed");
+        tree.insert(&key, &[42; 300]).expect("");
         expected.insert(key, vec![42; 300]);
     }
-    let root = pager.read_page(tree.root_page_id()).expect("root");
-    assert_eq!(
-        root.page_type().expect("root type"),
-        PageType::BTreeInterior
-    );
+    let root = pager.read_page(tree.root_page_id()).expect("");
+    assert_eq!(root.page_type().expect(""), PageType::BTreeInterior);
     let (boundary, first_child) = interior_key_child(&root, 0);
     assert_eq!(
         pager
             .read_page(first_child)
-            .expect("child")
+            .expect("")
             .page_type()
-            .expect("child type"),
-        PageType::BTreeInterior,
-        "fixture must have multiple interior levels"
+            .expect(""),
+        PageType::BTreeInterior
     );
     let mut left_id = pager_io::FIRST_ALLOCATABLE_PAGE;
     let right_id = loop {
-        let page = pager.read_page(left_id).expect("left leaf");
+        let page = pager.read_page(left_id).expect("");
         let next = next_leaf(&page);
-        assert_ne!(next, 0, "ancestor separator must appear in the leaf chain");
-        let right = pager.read_page(next).expect("right leaf");
+        assert_ne!(next, 0);
+        let right = pager.read_page(next).expect("");
         if leaf_key(&right, 0) == boundary {
             break next;
         }
         left_id = next;
     };
-    assert!(tree.delete(&boundary).expect("delete boundary key"));
+    assert!(tree.delete(&boundary).expect(""));
     expected.remove(&boundary);
-    let root_after = pager
-        .read_page(tree.root_page_id())
-        .expect("root after delete");
-    assert_eq!(
-        interior_key_child(&root_after, 0).0,
-        boundary,
-        "ancestor retains the lower separator"
-    );
-    let right = pager.read_page(right_id).expect("right after delete");
-    assert!(
-        leaf_key(&right, 0) > boundary,
-        "deleted key leaves a gap in the right subtree"
-    );
-    let left = pager.read_page(left_id).expect("left after delete");
+    let root_after = pager.read_page(tree.root_page_id()).expect("");
+    assert_eq!(interior_key_child(&root_after, 0).0, boundary);
+    let right = pager.read_page(right_id).expect("");
+    assert!(leaf_key(&right, 0) > boundary);
+    let left = pager.read_page(left_id).expect("");
     let mut gap = leaf_key(&left, usize::from(left.cell_count()) - 1);
     gap.push(b'~');
     assert!(gap < boundary);
@@ -128,23 +112,20 @@ fn batch_respects_ancestor_separator_after_first_key_is_deleted() {
         (gap.clone(), b"left".to_vec()),
         (boundary.clone(), b"restored".to_vec()),
     ])
-    .expect("insert sorted keys spanning the ancestor separator");
+    .expect("");
     expected.insert(gap.clone(), b"left".to_vec());
     expected.insert(boundary.clone(), b"restored".to_vec());
-    assert_eq!(tree.get(&gap).expect("left lookup"), Some(b"left".to_vec()));
-    assert_eq!(
-        tree.get(&boundary).expect("right lookup"),
-        Some(b"restored".to_vec())
-    );
+    assert_eq!(tree.get(&gap).expect(""), Some(b"left".to_vec()));
+    assert_eq!(tree.get(&boundary).expect(""), Some(b"restored".to_vec()));
     let mut leaf_id = pager_io::FIRST_ALLOCATABLE_PAGE;
     let mut additions = Vec::new();
     loop {
-        let leaf = pager.read_page(leaf_id).expect("linked leaf");
+        let leaf = pager.read_page(leaf_id).expect("");
         let mut key = leaf_key(&leaf, usize::from(leaf.cell_count()) - 1);
         key.push(b'~');
         let next = next_leaf(&leaf);
         if next != 0 {
-            assert!(key < leaf_key(&pager.read_page(next).expect("next leaf"), 0));
+            assert!(key < leaf_key(&pager.read_page(next).expect(""), 0));
         }
         additions.push((key.clone(), b"gap".to_vec()));
         expected.insert(key, b"gap".to_vec());
@@ -154,64 +135,54 @@ fn batch_respects_ancestor_separator_after_first_key_is_deleted() {
         leaf_id = next;
     }
     assert!(additions.len() >= 3);
-    tree.bulk_insert_sorted(&additions)
-        .expect("batch across multilevel tree");
-    pager.sync().expect("persist multilevel tree");
+    tree.bulk_insert_sorted(&additions).expect("");
+    pager.sync().expect("");
     let root_id = tree.root_page_id();
     drop(tree);
     drop(pager);
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("reopen file");
-    let pager = Arc::new(
-        Pager::open_owned(file, path, PagerConfig::default(), NoWal, false).expect("reopen pager"),
-    );
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let pager =
+        Arc::new(Pager::open_owned(file, path, PagerConfig::default(), NoWal, false).expect(""));
     let recovered = BTree::with_root(pager, root_id);
-    let mut cursor = recovered.cursor_first().expect("recovered cursor");
+    let mut cursor = recovered.cursor_first().expect("");
     for entry in &expected {
         assert_eq!(
             cursor
                 .next()
-                .expect("ordered scan")
+                .expect("")
                 .as_ref()
                 .map(|(key, value)| (key, value)),
             Some(entry)
         );
-        assert_eq!(
-            recovered.get(entry.0).expect("lookup").as_ref(),
-            Some(entry.1)
-        );
+        assert_eq!(recovered.get(entry.0).expect("").as_ref(), Some(entry.1));
     }
-    assert!(cursor.next().expect("end").is_none());
+    assert!(cursor.next().expect("").is_none());
 }
 
 #[test]
 fn sorted_batch_crossing_populated_leaves_preserves_every_record_after_reopen() {
     let fixture = Fixture::new();
     let path = fixture.0.join("data.rdb");
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("open file");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
     let pager = Arc::new(
-        Pager::open_owned(file, path.clone(), PagerConfig::default(), NoWal, true)
-            .expect("create pager"),
+        Pager::open_owned(file, path.clone(), PagerConfig::default(), NoWal, true).expect(""),
     );
     let tree = BTree::new(pager.clone());
     let mut expected = BTreeMap::new();
     for id in 0..250u32 {
         let key = format!("z{id:04}").into_bytes();
-        tree.insert(&key, &[42; 300]).expect("seed");
+        tree.insert(&key, &[42; 300]).expect("");
         expected.insert(key, vec![42; 300]);
     }
     let mut leaf_id = pager_io::FIRST_ALLOCATABLE_PAGE;
     let mut additions = Vec::new();
     loop {
-        let leaf = pager.read_page(leaf_id).expect("read leaf");
+        let leaf = pager.read_page(leaf_id).expect("");
         let mut gap = leaf_key(&leaf, usize::from(leaf.cell_count()) - 1);
         gap.push(b'~');
         let next = next_leaf(&leaf);
         if next != 0 {
-            assert!(gap < leaf_key(&pager.read_page(next).expect("read sibling"), 0));
+            assert!(gap < leaf_key(&pager.read_page(next).expect(""), 0));
         }
         additions.push((gap.clone(), b"gap".to_vec()));
         expected.insert(gap, b"gap".to_vec());
@@ -220,76 +191,66 @@ fn sorted_batch_crossing_populated_leaves_preserves_every_record_after_reopen() 
         }
         leaf_id = next;
     }
-    assert!(additions.len() >= 3, "fixture must span multiple leaves");
-    tree.bulk_insert_sorted(&additions)
-        .expect("insert ordered batch");
-    let mut cursor = tree.cursor_first().expect("cursor");
+    assert!(additions.len() >= 3);
+    tree.bulk_insert_sorted(&additions).expect("");
+    let mut cursor = tree.cursor_first().expect("");
     for entry in &expected {
         assert_eq!(
             cursor
                 .next()
-                .expect("ordered scan")
+                .expect("")
                 .as_ref()
                 .map(|(key, value)| (key, value)),
             Some(entry)
         );
     }
-    assert!(cursor.next().expect("end").is_none());
+    assert!(cursor.next().expect("").is_none());
     drop(cursor);
-    pager.sync().expect("persist fixture");
+    pager.sync().expect("");
     let root = tree.root_page_id();
     drop(tree);
     drop(pager);
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("reopen file");
-    let reopened = Arc::new(
-        Pager::open_owned(file, path, PagerConfig::default(), NoWal, false).expect("reopen pager"),
-    );
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let reopened =
+        Arc::new(Pager::open_owned(file, path, PagerConfig::default(), NoWal, false).expect(""));
     let recovered = BTree::with_root(reopened, root);
-    let mut cursor = recovered.cursor_first().expect("recovered cursor");
+    let mut cursor = recovered.cursor_first().expect("");
     for entry in &expected {
         assert_eq!(
             cursor
                 .next()
-                .expect("recovered scan")
+                .expect("")
                 .as_ref()
                 .map(|(key, value)| (key, value)),
             Some(entry)
         );
-        assert_eq!(
-            recovered.get(entry.0).expect("point lookup").as_ref(),
-            Some(entry.1)
-        );
+        assert_eq!(recovered.get(entry.0).expect("").as_ref(), Some(entry.1));
     }
-    assert!(cursor.next().expect("end").is_none());
+    assert!(cursor.next().expect("").is_none());
 }
 
 #[test]
 fn duplicate_at_next_leaf_boundary_is_rejected_without_corrupting_existing_rows() {
     let fixture = Fixture::new();
     let path = fixture.0.join("duplicates.rdb");
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("open file");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
     let pager = Arc::new(
-        Pager::open_owned(file, path.clone(), PagerConfig::default(), NoWal, true)
-            .expect("create pager"),
+        Pager::open_owned(file, path.clone(), PagerConfig::default(), NoWal, true).expect(""),
     );
     let tree = BTree::new(pager.clone());
-    tree.insert(b"z0000", &[42; 300]).expect("seed");
+    tree.insert(b"z0000", &[42; 300]).expect("");
     let first_leaf = tree.root_page_id();
     let mut n = 0u32;
     while tree.root_page_id() == first_leaf {
         n += 1;
         tree.insert(format!("z{n:04}").as_bytes(), &[42; 300])
-            .expect("split fixture");
+            .expect("");
         assert!(n < 200);
     }
-    let left = pager.read_page(first_leaf).expect("left leaf");
+    let left = pager.read_page(first_leaf).expect("");
     let next = next_leaf(&left);
     assert_ne!(next, 0);
-    let right = pager.read_page(next).expect("right leaf");
+    let right = pager.read_page(next).expect("");
     let mut gap = leaf_key(&left, usize::from(left.cell_count()) - 1);
     gap.push(b'~');
     let duplicate = leaf_key(&right, 0);
@@ -300,36 +261,25 @@ fn duplicate_at_next_leaf_boundary_is_rejected_without_corrupting_existing_rows(
             (duplicate.clone(), b"wrong".to_vec()),
         ])
         .expect_err("existing key must be rejected");
-    assert!(
-        matches!(error, BTreeError::DuplicateKey),
-        "unexpected error: {error}"
-    );
-    assert_eq!(
-        tree.get(&duplicate).expect("original lookup"),
-        Some(vec![42; 300])
-    );
-    pager.sync().expect("persist after rejected batch");
+    assert!(matches!(error, BTreeError::DuplicateKey));
+    assert_eq!(tree.get(&duplicate).expect(""), Some(vec![42; 300]));
+    pager.sync().expect("");
     let root = tree.root_page_id();
     drop(tree);
     drop(pager);
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("reopen file");
-    let pager = Arc::new(
-        Pager::open_owned(file, path, PagerConfig::default(), NoWal, false).expect("reopen pager"),
-    );
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let pager =
+        Arc::new(Pager::open_owned(file, path, PagerConfig::default(), NoWal, false).expect(""));
     let recovered = BTree::with_root(pager, root);
     for id in 0..=n {
         assert_eq!(
-            recovered
-                .get(format!("z{id:04}").as_bytes())
-                .expect("lookup"),
+            recovered.get(format!("z{id:04}").as_bytes()).expect(""),
             Some(vec![42; 300])
         );
     }
-    let mut cursor = recovered.cursor_first().expect("cursor");
+    let mut cursor = recovered.cursor_first().expect("");
     let mut previous: Option<Vec<u8>> = None;
-    while let Some((key, _)) = cursor.next().expect("ordered scan") {
+    while let Some((key, _)) = cursor.next().expect("") {
         assert!(previous.as_ref().is_none_or(|prior| prior < &key));
         previous = Some(key);
     }
@@ -347,10 +297,9 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
     for compact in [first, !first] {
         let fixture = Fixture::new();
         let path = fixture.0.join("references.rdb");
-        let file = StdVfs.open(&path, OpenMode::create_keep()).expect("open");
+        let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
         let pager = Arc::new(
-            Pager::open_owned(file, path.clone(), PagerConfig::default(), NoWal, true)
-                .expect("pager"),
+            Pager::open_owned(file, path.clone(), PagerConfig::default(), NoWal, true).expect(""),
         );
         let tree = BTree::new(pager.clone());
         let encode = if compact {
@@ -376,30 +325,18 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
                 encode(&row, None, reddb_file::STORE_VERSION_CURRENT),
             ));
         }
-        tree.bulk_insert_sorted(&records)
-            .expect("bulk insert and split");
+        tree.bulk_insert_sorted(&records).expect("");
         if compact {
             let mut stored = vec![0];
             stored.extend_from_slice(&records[0].1);
-            assert!(
-                reddb_file::btree_value_layout::btree_reference_parts(&stored).is_some(),
-                "fixture needs a shareable vocabulary (record bytes {}, prefix {:?})",
-                stored.len(),
-                &stored[..8]
-            );
+            assert!(reddb_file::btree_value_layout::btree_reference_parts(&stored).is_some());
         }
         let root = tree.root_page_id();
-        let mut page = pager.read_page(root).expect("root");
-        while page.page_type().expect("page type") == PageType::BTreeInterior {
-            page = pager
-                .read_page(interior_key_child(&page, 0).1)
-                .expect("child");
+        let mut page = pager.read_page(root).expect("");
+        while page.page_type().expect("") == PageType::BTreeInterior {
+            page = pager.read_page(interior_key_child(&page, 0).1).expect("");
         }
-        assert_eq!(
-            page.right_child() != 0,
-            compact,
-            "packed leaves must own their vocabulary"
-        );
+        assert_eq!(page.right_child() != 0, compact);
         if compact {
             let mut pointers = std::collections::HashSet::new();
             let mut reused = 0;
@@ -415,12 +352,9 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
                     reused += 1;
                 }
             }
-            assert!(
-                reused > 0,
-                "multiple rows must reference the same dictionary entry"
-            );
+            assert!(reused > 0);
         }
-        let leaf = tree.get(&records[0].0).expect("first key").expect("value");
+        let leaf = tree.get(&records[0].0).expect("").expect("");
         assert_eq!(leaf, records[0].1);
         assert!(tree.get_with_budget(&records[0].0, leaf.len() - 1).is_err());
         let mut lookups = Vec::new();
@@ -428,47 +362,41 @@ fn reference_dictionary_survives_page_moves_and_reopen() {
             let start = Instant::now();
             for i in 0..records.len() {
                 let (key, value) = &records[(i * 4051) % records.len()];
-                assert_eq!(
-                    tree.get(key).expect("lookup").as_deref(),
-                    Some(value.as_slice())
-                );
+                assert_eq!(tree.get(key).expect("").as_deref(), Some(value.as_slice()));
             }
             lookups.push(start.elapsed().as_micros());
         }
         lookups.sort_unstable();
         println!("physical_lookup compact={compact} batch_us={}", lookups[2]);
-        let free_before = pager.free_page_count().expect("free count");
+        let free_before = pager.free_page_count().expect("");
         let start = Instant::now();
         for (i, (key, _)) in records.iter().enumerate() {
             if i % 5 != 0 {
-                assert!(tree.delete(key).expect("delete and rebalance"));
+                assert!(tree.delete(key).expect(""));
             }
         }
         let elapsed = start.elapsed().as_micros();
-        let freed = pager.free_page_count().expect("free count") - free_before;
-        assert!(freed > 1, "fixture must reclaim merged tree pages");
-        tree.upsert(&records[0].0, &records[1].1)
-            .expect("new vocabulary");
+        let freed = pager.free_page_count().expect("") - free_before;
+        assert!(freed > 1);
+        tree.upsert(&records[0].0, &records[1].1).expect("");
         assert_eq!(
-            tree.get(&records[0].0).expect("fetch").as_ref(),
+            tree.get(&records[0].0).expect("").as_ref(),
             Some(&records[1].1)
         );
-        tree.upsert(&records[0].0, &records[0].1)
-            .expect("restore vocabulary");
+        tree.upsert(&records[0].0, &records[0].1).expect("");
         let root_after = tree.root_page_id();
         assert!(root > 0 && root_after > 0);
-        pager.sync().expect("publish");
+        pager.sync().expect("");
         drop(tree);
         drop(pager);
-        let file = StdVfs.open(&path, OpenMode::create_keep()).expect("reopen");
+        let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
         let pager = Arc::new(
-            Pager::open_owned(file, path, PagerConfig::default(), NoWal, false)
-                .expect("cold pager"),
+            Pager::open_owned(file, path, PagerConfig::default(), NoWal, false).expect(""),
         );
         let tree = BTree::with_root(pager, root_after);
         for (i, (key, value)) in records.iter().enumerate() {
             assert_eq!(
-                tree.get(key).expect("lookup").as_ref(),
+                tree.get(key).expect("").as_ref(),
                 (i % 5 == 0).then_some(value)
             );
         }

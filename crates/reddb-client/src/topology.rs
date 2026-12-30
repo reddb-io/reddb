@@ -19,7 +19,6 @@ impl UriSeed {
             replicas: Vec::new(),
         }
     }
-
     pub fn cluster(primary: impl Into<String>, replicas: Vec<String>) -> Self {
         Self {
             primary: primary.into(),
@@ -53,14 +52,12 @@ impl ClusterMembership {
             epoch: 0,
         }
     }
-
     pub fn endpoint_addrs(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(1 + self.replicas.len());
         out.push(self.primary.addr.clone());
         out.extend(self.replicas.iter().map(|r| r.addr.clone()));
         out
     }
-
     pub fn replica_addrs(&self) -> Vec<String> {
         self.replicas.iter().map(|r| r.addr.clone()).collect()
     }
@@ -149,14 +146,12 @@ impl TopologyConsumer {
             replicas,
         } = payload;
         let _ = uri_seed;
-
         ClusterMembership {
             primary,
             replicas,
             epoch,
         }
     }
-
     pub fn consume_bytes(
         bytes: &[u8],
         uri_seed: Option<UriSeed>,
@@ -166,7 +161,6 @@ impl TopologyConsumer {
             None => Err(ConsumeError::UnknownVersion),
         }
     }
-
     pub fn consume_hello_ack(
         field: &str,
         uri_seed: Option<UriSeed>,
@@ -176,7 +170,6 @@ impl TopologyConsumer {
             Some(bytes) => Self::consume_bytes(&bytes, uri_seed),
         }
     }
-
     pub fn should_refresh(current_epoch: u64, observed_epoch: u64) -> bool {
         observed_epoch > current_epoch
     }
@@ -217,11 +210,9 @@ impl RefreshScheduler {
     pub fn new() -> Self {
         Self::with_interval(DEFAULT_REFRESH_INTERVAL)
     }
-
     pub fn with_interval(interval: Duration) -> Self {
         Self::with_interval_and_clock(interval, Box::new(SystemClock::default()))
     }
-
     pub fn with_interval_and_clock(
         interval: Duration,
         clock: Box<dyn Clock + Send + Sync>,
@@ -233,7 +224,6 @@ impl RefreshScheduler {
             force: false,
         }
     }
-
     pub fn should_refresh_now(&mut self) -> bool {
         if self.force {
             self.force = false;
@@ -246,11 +236,9 @@ impl RefreshScheduler {
             Some(last) => now.saturating_sub(last) >= interval_ms,
         }
     }
-
     pub fn mark_refreshed(&mut self) {
         self.last_refresh_ms = Some(self.clock.now_monotonic_ms());
     }
-
     pub fn force_now(&mut self) {
         self.force = true;
     }
@@ -293,7 +281,6 @@ mod tests {
         encode_topology, encode_topology_for_hello_ack, Endpoint as WireEndpoint, ReplicaInfo,
         Topology, TOPOLOGY_HEADER_SIZE, TOPOLOGY_WIRE_VERSION_V1,
     };
-
     fn fixture() -> Topology {
         Topology {
             epoch: 7,
@@ -320,27 +307,24 @@ mod tests {
             ],
         }
     }
-
     #[test]
     fn parse_round_trip_grpc_bytes() {
         let t = fixture();
         let bytes = encode_topology(&t);
-        let m = TopologyConsumer::consume_bytes(&bytes, None).expect("consume");
+        let m = TopologyConsumer::consume_bytes(&bytes, None).expect("");
         assert_eq!(m.epoch, 7);
         assert_eq!(m.primary, t.primary);
         assert_eq!(m.replicas, t.replicas);
     }
-
     #[test]
     fn parse_round_trip_hello_ack_field() {
         let t = fixture();
         let field = encode_topology_for_hello_ack(&t);
-        let m = TopologyConsumer::consume_hello_ack(&field, None).expect("consume");
+        let m = TopologyConsumer::consume_hello_ack(&field, None).expect("");
         assert_eq!(m.epoch, 7);
         assert_eq!(m.primary, t.primary);
         assert_eq!(m.replicas, t.replicas);
     }
-
     #[test]
     fn fixture_byte_stable_across_runs() {
         let t = fixture();
@@ -348,10 +332,9 @@ mod tests {
         let b = encode_topology(&t);
         assert_eq!(a, b);
         let field = encode_topology_for_hello_ack(&t);
-        let recovered = decode_base64(&field).expect("base64");
+        let recovered = decode_base64(&field).expect("");
         assert_eq!(recovered, a);
     }
-
     #[test]
     fn uri_addresses_build_canonical_membership() {
         let m = ClusterMembership::from_uri_addresses(
@@ -369,7 +352,6 @@ mod tests {
         assert!(m.replicas.iter().all(|r| r.healthy));
         assert!(m.replicas.iter().all(|r| r.region.is_empty()));
     }
-
     #[test]
     fn merge_uri_only_replicas_dropped() {
         let t = fixture();
@@ -382,15 +364,12 @@ mod tests {
             ],
         );
         let m = TopologyConsumer::consume(t.clone(), Some(seed));
-        assert_eq!(m.replicas.len(), 2, "URI-only replica must be dropped");
-        assert!(
-            m.replicas
-                .iter()
-                .all(|r| r.addr != "replica-stale.example.com:5050"),
-            "stale URI replica must not appear in membership"
-        );
+        assert_eq!(m.replicas.len(), 2);
+        assert!(m
+            .replicas
+            .iter()
+            .all(|r| r.addr != "replica-stale.example.com:5050"));
     }
-
     #[test]
     fn merge_advertised_only_replicas_added() {
         let t = fixture();
@@ -399,7 +378,6 @@ mod tests {
         assert_eq!(m.replicas.len(), 2);
         assert_eq!(m.replicas, t.replicas);
     }
-
     #[test]
     fn merge_intersection_uses_advertised_metadata() {
         let t = fixture();
@@ -412,13 +390,12 @@ mod tests {
             .replicas
             .iter()
             .find(|r| r.addr == "replica-a.example.com:5050")
-            .expect("advertised replica must be present");
+            .expect("");
         assert_eq!(merged_a.region, "us-east-1");
         assert!(merged_a.healthy);
         assert_eq!(merged_a.lag_ms, 12);
         assert_eq!(merged_a.last_applied_lsn, 4242);
     }
-
     #[test]
     fn merge_with_no_seed_keeps_full_advertisement() {
         let t = fixture();
@@ -427,29 +404,24 @@ mod tests {
         assert_eq!(m.replicas, t.replicas);
         assert_eq!(m.epoch, t.epoch);
     }
-
     #[test]
     fn should_refresh_skips_same_epoch() {
         assert!(!TopologyConsumer::should_refresh(7, 7));
     }
-
     #[test]
     fn should_refresh_advances_on_higher_epoch() {
         assert!(TopologyConsumer::should_refresh(7, 8));
     }
-
     #[test]
     fn should_refresh_treats_lower_epoch_as_stale() {
         assert!(!TopologyConsumer::should_refresh(7, 6));
     }
-
     #[test]
     fn malformed_truncated_blob_returns_typed_error() {
         let err = TopologyConsumer::consume_bytes(&[0x01, 0x00], None).unwrap_err();
         assert!(matches!(err, ConsumeError::Truncated));
         assert!(!err.is_recoverable());
     }
-
     #[test]
     fn malformed_body_length_mismatch_returns_typed_error() {
         let bytes = vec![0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
@@ -457,7 +429,6 @@ mod tests {
         assert!(matches!(err, ConsumeError::BodyLengthMismatch { .. }));
         assert!(!err.is_recoverable());
     }
-
     #[test]
     fn unknown_version_tag_is_recoverable() {
         let mut bytes = encode_topology(&fixture());
@@ -466,14 +437,12 @@ mod tests {
         assert!(matches!(err, ConsumeError::UnknownVersion));
         assert!(err.is_recoverable());
     }
-
     #[test]
     fn malformed_envelope_base64_is_recoverable() {
         let err = TopologyConsumer::consume_hello_ack("@not base64@", None).unwrap_err();
         assert!(matches!(err, ConsumeError::MalformedEnvelope));
         assert!(err.is_recoverable());
     }
-
     #[test]
     fn oversize_string_field_returns_typed_error() {
         let mut body = Vec::new();
@@ -485,13 +454,9 @@ mod tests {
         bytes.extend_from_slice(&body);
         assert_eq!(bytes.len(), TOPOLOGY_HEADER_SIZE + body.len());
         let err = TopologyConsumer::consume_bytes(&bytes, None).unwrap_err();
-        assert!(
-            matches!(err, ConsumeError::StringTooLong { .. }),
-            "expected StringTooLong, got {err:?}"
-        );
+        assert!(matches!(err, ConsumeError::StringTooLong { .. }));
         assert!(!err.is_recoverable());
     }
-
     #[test]
     fn invalid_utf8_string_returns_typed_error() {
         let mut body = Vec::new();
@@ -503,12 +468,8 @@ mod tests {
         bytes.extend_from_slice(&(body.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&body);
         let err = TopologyConsumer::consume_bytes(&bytes, None).unwrap_err();
-        assert!(
-            matches!(err, ConsumeError::InvalidUtf8),
-            "expected InvalidUtf8, got {err:?}"
-        );
+        assert!(matches!(err, ConsumeError::InvalidUtf8));
     }
-
     #[test]
     fn consume_does_not_panic_on_any_random_short_buffer() {
         for n in 0..10usize {
@@ -520,7 +481,6 @@ mod tests {
     struct FakeClock {
         ms: std::sync::Mutex<u64>,
     }
-
     impl FakeClock {
         fn new() -> Self {
             Self {
@@ -531,13 +491,11 @@ mod tests {
             *self.ms.lock().unwrap() += by.as_millis() as u64;
         }
     }
-
     impl Clock for FakeClock {
         fn now_monotonic_ms(&self) -> u64 {
             *self.ms.lock().unwrap()
         }
     }
-
     fn scheduler_with(clock: std::sync::Arc<FakeClock>, interval: Duration) -> RefreshScheduler {
         #[derive(Debug)]
         struct ArcClock(std::sync::Arc<FakeClock>);
@@ -548,14 +506,12 @@ mod tests {
         }
         RefreshScheduler::with_interval_and_clock(interval, Box::new(ArcClock(clock)))
     }
-
     #[test]
     fn fake_clock_first_call_refreshes_immediately() {
         let clock = std::sync::Arc::new(FakeClock::new());
         let mut s = scheduler_with(clock.clone(), Duration::from_secs(30));
-        assert!(s.should_refresh_now(), "first call must refresh");
+        assert!(s.should_refresh_now());
     }
-
     #[test]
     fn fake_clock_thirty_second_interval_holds_without_real_waits() {
         let clock = std::sync::Arc::new(FakeClock::new());
@@ -563,17 +519,10 @@ mod tests {
         assert!(s.should_refresh_now());
         s.mark_refreshed();
         clock.advance(Duration::from_millis(29_999));
-        assert!(
-            !s.should_refresh_now(),
-            "must not refresh before interval elapsed"
-        );
+        assert!(!s.should_refresh_now());
         clock.advance(Duration::from_millis(2));
-        assert!(
-            s.should_refresh_now(),
-            "must refresh once interval has elapsed"
-        );
+        assert!(s.should_refresh_now());
     }
-
     #[test]
     fn fake_clock_force_now_overrides_interval() {
         let clock = std::sync::Arc::new(FakeClock::new());
@@ -583,12 +532,11 @@ mod tests {
         clock.advance(Duration::from_millis(100));
         assert!(!s.should_refresh_now());
         s.force_now();
-        assert!(s.should_refresh_now(), "force_now must override the timer");
+        assert!(s.should_refresh_now());
         s.mark_refreshed();
         clock.advance(Duration::from_millis(100));
         assert!(!s.should_refresh_now());
     }
-
     #[test]
     fn default_interval_is_thirty_seconds() {
         assert_eq!(DEFAULT_REFRESH_INTERVAL, Duration::from_secs(30));

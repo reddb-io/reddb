@@ -14,8 +14,8 @@ const WINDOW: &str = "TS_ADAPTIVE_WINDOW('pay', 'ts', '', 0, 'amount', 0, 1500)"
 const SECRET: &str = "777001";
 
 fn runtime(policies: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let now = std::time::UNIX_EPOCH.elapsed().expect("time").as_nanos();
+    let runtime = RedDBRuntime::in_memory().expect("");
+    let now = std::time::UNIX_EPOCH.elapsed().expect("").as_nanos();
     root(
         &runtime,
         &[
@@ -63,14 +63,14 @@ fn runtime(policies: &[&str]) -> RedDBRuntime {
             ),
         ),
     ] {
-        store.create_user(user, "p", role).expect("user");
+        store.create_user(user, "p", role).expect("");
         let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
         store
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach policy");
+            .expect("");
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
@@ -107,7 +107,7 @@ fn scalar(runtime: &RedDBRuntime, expression: &str) -> Value {
     let result = runtime
         .execute_query(&format!("SELECT {expression} AS v"))
         .expect(expression);
-    result.result.records[0].get("v").cloned().expect("value")
+    result.result.records[0].get("v").cloned().expect("")
 }
 
 #[test]
@@ -126,23 +126,16 @@ fn a_function_reads_only_tables_that_the_user_may_select() {
     ];
     for (sql, _) in reads {
         let error = run(&runtime, "outsider", sql).expect_err(sql);
-        assert!(error.contains("pay"), "{sql}: {error}");
+        assert!(error.contains("pay"));
     }
-    assert_eq!(
-        scalar(&runtime, "CA_STATE('mine')"),
-        Value::Null,
-        "a refused registration must not stay"
-    );
+    assert_eq!(scalar(&runtime, "CA_STATE('mine')"), Value::Null);
     for (sql, expected) in reads {
         let seen = run(&runtime, "clerk", sql).expect(sql);
-        assert!(seen.contains(expected), "{sql}: {seen}");
+        assert!(seen.contains(expected));
     }
     let own = window.replace("pay", "plain");
-    let seen = run(&runtime, "outsider", &own).expect("own table");
-    assert!(
-        seen.contains("\"total\":11") || seen.contains("total\\\":11"),
-        "{seen}"
-    );
+    let seen = run(&runtime, "outsider", &own).expect("");
+    assert!(seen.contains("\"total\":11") || seen.contains("total\\\":11"));
 }
 
 #[test]
@@ -161,14 +154,12 @@ fn no_part_of_a_statement_shows_the_result_of_a_refused_function() {
         "SELECT * FROM plain".to_string(),
     ] {
         let seen = run(&runtime, "outsider", &sql).unwrap_or_default();
-        assert!(!seen.contains(SECRET), "{sql}: {seen}");
+        assert!(!seen.contains(SECRET));
     }
     let filter = format!("SELECT id FROM plain WHERE {WINDOW} <> ''");
     let seen = run(&runtime, "outsider", &filter).unwrap_or_default();
-    assert!(!seen.contains("id"), "{seen}");
-    assert!(run(&runtime, "clerk", &filter)
-        .expect("filter")
-        .contains("id"));
+    assert!(!seen.contains("id"));
+    assert!(run(&runtime, "clerk", &filter).expect("").contains("id"));
 }
 
 #[test]
@@ -187,10 +178,10 @@ fn a_filter_on_a_large_table_checks_the_function_too() {
         );
     }
     let sql = "SELECT id FROM large WHERE TS_ADAPTIVE_WINDOW('pay', 'ts', '', 0, 'amount', 0, 1500) <> '' AND id < 3";
-    let seen = run(&runtime, "clerk", sql).expect("allowed");
-    assert!(seen.contains("id"), "{seen}");
+    let seen = run(&runtime, "clerk", sql).expect("");
+    assert!(seen.contains("id"));
     let seen = run(&runtime, "partial", sql).unwrap_or_default();
-    assert!(!seen.contains("id"), "{seen}");
+    assert!(!seen.contains("id"));
 }
 
 #[test]
@@ -210,12 +201,11 @@ fn a_function_refuses_a_table_with_tenancy_or_row_policies() {
             "SELECT CA_REGISTER('mine', 'pay', '1s', 'total', 'sum', 'amount') AS v",
         ] {
             let error = run(&runtime, "clerk", sql).expect_err(sql);
-            assert!(error.contains("row policies"), "{sql}: {error}");
+            assert!(error.contains("row policies"));
         }
         assert_eq!(
             scalar(&runtime, "CA_QUERY('total', 0, 'total')"),
-            Value::Float(777001.0),
-            "embedded use has no user to check"
+            Value::Float(777001.0)
         );
     }
 }
@@ -235,11 +225,11 @@ fn a_function_reads_no_denied_or_masked_column() {
             format!("SELECT CA_REGISTER('mine', '{table}', '1s', 'total', 'sum', 'AMOUNT') AS v"),
         ] {
             let error = run(&runtime, user, &sql).expect_err(&sql);
-            assert!(error.to_lowercase().contains("amount"), "{sql}: {error}");
+            assert!(error.to_lowercase().contains("amount"));
         }
         let fee = format!("SELECT TS_ADAPTIVE_WINDOW('{table}', 'ts', '', 0, 'fee', 0, 1500) AS v");
         let seen = run(&runtime, user, &fee).expect(&fee);
-        assert!(seen.contains("33"), "{fee}: {seen}");
+        assert!(seen.contains("33"));
     }
     let error = run(
         &runtime,
@@ -247,7 +237,7 @@ fn a_function_reads_no_denied_or_masked_column() {
         "SELECT CA_QUERY('total', 0, 'total') AS v",
     )
     .expect_err("an aggregate over a denied column");
-    assert!(error.contains("amount"), "{error}");
+    assert!(error.contains("amount"));
 }
 
 #[test]
@@ -289,8 +279,8 @@ fn a_cached_answer_returns_only_to_its_user_tenant_and_namespace() {
             let seen = as_tenant(tenant, user, &get(namespace));
             let case = format!("{tenant:?} {user} {namespace}{from}: {seen}");
             match expected {
-                Some(answer) => assert!(seen.contains(answer), "{case}"),
-                None => assert!(!seen.contains("ANSWER"), "{case}"),
+                Some(answer) => assert!(seen.contains(answer)),
+                None => assert!(!seen.contains("ANSWER")),
             }
         }
     }
@@ -298,12 +288,12 @@ fn a_cached_answer_returns_only_to_its_user_tenant_and_namespace() {
         "SELECT id FROM plain WHERE SEMANTIC_CACHE_GET('mine', [1.0, 0.0]) = 'ANSWER-CLERK'";
     assert!(as_tenant(None, "clerk", filter).contains("id"));
     assert!(!as_tenant(None, "owner", filter).contains("id"));
-    let store = runtime.auth_store().expect("auth store");
-    store.delete_user("clerk").expect("delete");
-    store.create_user("clerk", "p", Role::Write).expect("user");
+    let store = runtime.auth_store().expect("");
+    store.delete_user("clerk").expect("");
+    store.create_user("clerk", "p", Role::Write).expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform("clerk")), "clerk")
-        .expect("attach policy");
+        .expect("");
     assert!(!as_tenant(None, "clerk", filter).contains("id"));
 }
 
@@ -325,7 +315,7 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
     for user in ["viewer", "clerk"] {
         for sql in changes {
             let error = run(&runtime, user, sql).expect_err(sql);
-            assert!(error.contains("permission denied"), "{sql}: {error}");
+            assert!(error.contains("permission denied"));
         }
     }
     assert_eq!(
@@ -333,7 +323,7 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
         Value::Integer(7_200_000_000_000)
     );
     let Value::Array(chunks) = scalar(&runtime, "HYPERTABLE_SHOW_CHUNKS('readings')") else {
-        panic!("chunks");
+        panic!();
     };
     assert_eq!(chunks.len(), 1);
     assert_eq!(
@@ -346,10 +336,10 @@ fn a_function_changes_only_what_the_user_may_alter_or_drop() {
         run(&runtime, "clerk", &sql)
     };
     for _ in 0..2 {
-        register("amount").expect("the same aggregate");
+        register("amount").expect("");
     }
     let error = register("id").expect_err("another aggregate");
-    assert!(error.contains("permission denied"), "{error}");
+    assert!(error.contains("permission denied"));
     for sql in changes {
         run(&runtime, "owner", sql).expect(sql);
     }
@@ -368,13 +358,13 @@ fn a_function_describes_only_what_the_user_may_select() {
     ];
     for sql in describes {
         let error = run(&runtime, "outsider", sql).expect_err(sql);
-        assert!(error.contains("permission denied"), "{sql}: {error}");
+        assert!(error.contains("permission denied"));
         run(&runtime, "clerk", sql).expect(sql);
         run(&runtime, "viewer", sql).expect(sql);
         runtime.execute_query(sql).expect(sql);
     }
-    let seen = run(&runtime, "clerk", describes[0]).expect("chunks");
-    assert!(seen.contains("readings:"), "{seen}");
+    let seen = run(&runtime, "clerk", describes[0]).expect("");
+    assert!(seen.contains("readings:"));
     root(
         &runtime,
         &["SELECT CA_REGISTER('visible_sum', 'plain', '1s', 'total', 'sum', 'amount')"],
@@ -386,13 +376,9 @@ fn a_function_describes_only_what_the_user_may_select() {
         ("SELECT CA_LIST() AS v FROM plain", "\"total\""),
     ] {
         let seen = run(&runtime, "outsider", sql).expect(sql);
-        assert!(!seen.contains(hidden), "{sql}: {seen}");
-        assert_eq!(
-            seen.contains("visible_sum"),
-            sql.contains("CA_LIST"),
-            "{sql}: {seen}"
-        );
+        assert!(!seen.contains(hidden));
+        assert_eq!(seen.contains("visible_sum"), sql.contains("CA_LIST"));
         let seen = run(&runtime, "clerk", sql).expect(sql);
-        assert!(seen.contains(hidden), "{sql}: {seen}");
+        assert!(seen.contains(hidden));
     }
 }

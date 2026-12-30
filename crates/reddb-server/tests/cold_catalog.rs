@@ -7,18 +7,16 @@ use runtime_ext::RuntimeTestExt;
 
 #[test]
 fn legacy_table_catalog_preserves_model_schema_and_count_after_cold_reopen() {
-    let directory = tempfile::tempdir().expect("private catalog fixture");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("catalog.rdb"))
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-        .expect("native paged legacy fixture")
+        .expect("")
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(false);
     let expected_indexes = {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("ordinary runtime");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         let store = runtime.db().store();
-        store
-            .create_collection("legacy_catalog_rows")
-            .expect("legacy collection");
+        store.create_collection("legacy_catalog_rows").expect("");
         for id in 1..=3 {
             store
                 .insert(
@@ -30,21 +28,20 @@ fn legacy_table_catalog_preserves_model_schema_and_count_after_cold_reopen() {
                         vec![Value::Integer(id as i64), Value::text("persisted")],
                     ),
                 )
-                .expect("legacy row without a declared contract");
+                .expect("");
         }
         assert_legacy_table_catalog(&runtime);
-        runtime.checkpoint().expect("persist ordinary fixture");
+        runtime.checkpoint().expect("");
         legacy_physical_indexes(&runtime)
     };
     let cold_options = RedDBOptions::persistent(directory.path().join("catalog.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(true);
     for _ in 0..2 {
-        let runtime =
-            RedDBRuntime::with_options(cold_options.clone()).expect("disk-resident reopen");
+        let runtime = RedDBRuntime::with_options(cold_options.clone()).expect("");
         assert_legacy_table_catalog(&runtime);
         assert_eq!(legacy_physical_indexes(&runtime), expected_indexes);
-        runtime.checkpoint().expect("checkpoint cold catalog");
+        runtime.checkpoint().expect("");
         assert_eq!(legacy_physical_indexes(&runtime), expected_indexes);
     }
 }
@@ -53,7 +50,7 @@ fn legacy_physical_indexes(runtime: &RedDBRuntime) -> Vec<(String, String, Strin
     let mut indexes = runtime
         .db()
         .physical_metadata()
-        .expect("physical metadata")
+        .expect("")
         .indexes
         .into_iter()
         .filter(|index| index.collection.as_deref() == Some("legacy_catalog_rows"))
@@ -67,10 +64,7 @@ fn legacy_physical_indexes(runtime: &RedDBRuntime) -> Vec<(String, String, Strin
         })
         .collect::<Vec<_>>();
     indexes.sort();
-    assert!(
-        !indexes.is_empty(),
-        "ordinary recovery has an index inventory"
-    );
+    assert!(!indexes.is_empty());
     indexes
 }
 
@@ -90,23 +84,21 @@ fn assert_legacy_table_catalog(runtime: &RedDBRuntime) {
     assert_eq!(
         count.result.records[0]
             .get("total")
-            .expect("count result")
+            .expect("")
             .display_string(),
         "3"
     );
 }
 
 fn cold_fixture() -> (tempfile::TempDir, RedDBRuntime) {
-    let directory = tempfile::tempdir().expect("private catalog fixture");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("catalog.rdb"))
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(true);
     {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("seed runtime");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         let store = runtime.db().store();
-        store
-            .create_collection("legacy_catalog_rows")
-            .expect("collection");
+        store.create_collection("legacy_catalog_rows").expect("");
         for id in 1..=3 {
             store
                 .insert(
@@ -118,11 +110,11 @@ fn cold_fixture() -> (tempfile::TempDir, RedDBRuntime) {
                         vec![Value::Integer(id as i64)],
                     ),
                 )
-                .expect("seed legacy row");
+                .expect("");
         }
-        runtime.checkpoint().expect("persist fixture");
+        runtime.checkpoint().expect("");
     }
-    let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     (directory, runtime)
 }
 
@@ -130,19 +122,17 @@ fn cold_fixture() -> (tempfile::TempDir, RedDBRuntime) {
 fn cold_catalog_merges_replacements_deletions_and_resident_inserts_once() {
     let (_directory, runtime) = cold_fixture();
     let store = runtime.db().store();
-    let manager = store
-        .get_collection("legacy_catalog_rows")
-        .expect("collection");
+    let manager = store.get_collection("legacy_catalog_rows").expect("");
     manager
         .update(UnifiedEntity::vector(
             EntityId::new(1_000_001),
             "legacy_catalog_rows",
             vec![1.0, 0.0],
         ))
-        .expect("replace a cold table row with a resident vector");
+        .expect("");
     store
         .delete("legacy_catalog_rows", EntityId::new(1_000_002))
-        .expect("delete cold row");
+        .expect("");
     store
         .insert(
             "legacy_catalog_rows",
@@ -153,25 +143,22 @@ fn cold_catalog_merges_replacements_deletions_and_resident_inserts_once() {
                 vec![Value::Integer(4)],
             ),
         )
-        .expect("resident insert");
+        .expect("");
     for checkpoint in [false, true] {
         if checkpoint {
-            runtime.checkpoint().expect("publish the merged generation");
+            runtime.checkpoint().expect("");
         }
-        let catalog = runtime.try_catalog().expect("authoritative catalog");
+        let catalog = runtime.try_catalog().expect("");
         let descriptor = catalog
             .collections
             .iter()
             .find(|collection| collection.name == "legacy_catalog_rows")
-            .expect("legacy collection");
+            .expect("");
         assert_eq!(
             descriptor.model,
             reddb_server::catalog::CollectionModel::TABLE
         );
-        assert_eq!(
-            descriptor.entities, 3,
-            "shadowed and deleted base rows are excluded"
-        );
+        assert_eq!(descriptor.entities, 3);
     }
 }
 
@@ -180,15 +167,13 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
     use reddb_engine::storage::page::{Page, PageType};
     let (directory, runtime) = cold_fixture();
     let store = runtime.db().store();
-    let manager = store
-        .get_collection("legacy_catalog_rows")
-        .expect("collection");
-    let root = manager.backing_root_page().expect("cold root");
-    let pager = store.pager().expect("native pager");
-    let original = pager.read_page(root).expect("original page");
+    let manager = store.get_collection("legacy_catalog_rows").expect("");
+    let root = manager.backing_root_page().expect("");
+    let pager = store.pager().expect("");
+    let original = pager.read_page(root).expect("");
     pager
         .write_page(root, Page::new(PageType::Overflow, root))
-        .expect("inject corruption into the disposable fixture");
+        .expect("");
     let results: Vec<_> = [
         "red.collections",
         "red.tables",
@@ -203,27 +188,19 @@ fn cold_catalog_propagates_corruption_instead_of_reporting_an_empty_collection()
         )
     })
     .collect();
-    pager
-        .write_page(root, original)
-        .expect("restore fixture page");
+    pager.write_page(root, original).expect("");
     for (view, result) in results {
         let error = result.expect_err("storage errors must not become a successful empty catalog");
-        assert!(
-            error.to_string().to_lowercase().contains("page"),
-            "{view}: {error}"
-        );
+        assert!(error.to_string().to_lowercase().contains("page"));
     }
     let fenced = runtime.exec_err("SELECT * FROM red.collections");
-    assert!(
-        fenced.to_string().contains("proof mutation failed"),
-        "{fenced}"
-    );
+    assert!(fenced.to_string().contains("proof mutation failed"));
     drop(manager);
     drop(store);
     drop(runtime);
     let options = RedDBOptions::persistent(directory.path().join("catalog.rdb"))
         .with_memory_budget(64 * 1024 * 1024);
-    let reopened = RedDBRuntime::with_options(options).expect("reopen restored generation");
+    let reopened = RedDBRuntime::with_options(options).expect("");
     assert_legacy_table_catalog(&reopened);
     let stats =
         reopened.exec("SELECT metric, value FROM red.stats WHERE collection = 'red.memory_budget'");
@@ -244,13 +221,10 @@ fn cold_catalog_shares_memory_admission_with_other_queries() {
     assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), occupied);
     accounting.release(MemoryPool::QueryBuffers, occupied);
     let error = result.expect_err("catalog cannot bypass shared query admission");
-    assert!(
-        matches!(
-            error,
-            reddb_server::RedDBError::MaterializationLimitExceeded { .. }
-        ),
-        "{error}"
-    );
+    assert!(matches!(
+        error,
+        reddb_server::RedDBError::MaterializationLimitExceeded { .. }
+    ));
     assert_legacy_table_catalog(&runtime);
     assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), 0);
 }

@@ -1,42 +1,39 @@
 use super::*;
+use crate::cluster::{CommitPolicyResolution, CommitPolicyViolation};
+use crate::replication::logical::ApplyErrorKind;
+use crate::replication::primary::ReplicaState;
+use crate::replication::AwaitOutcome;
 
 impl RedDBRuntime {
-    pub fn primary_replica_snapshots(&self) -> Vec<crate::replication::primary::ReplicaState> {
+    pub fn primary_replica_snapshots(&self) -> Vec<ReplicaState> {
         self.primary_replication()
             .map(|repl| repl.replica_snapshots())
             .unwrap_or_default()
     }
-
     pub fn primary_logical_head_lsn(&self) -> u64 {
         self.primary_replication()
             .map(|repl| repl.current_logical_lsn())
             .unwrap_or(0)
     }
-
     pub fn replication_full_resync_count(&self) -> u64 {
         self.primary_replication()
             .map(|repl| repl.full_resync_count())
             .unwrap_or(0)
     }
-
     pub fn replication_partial_resync_count(&self) -> u64 {
         self.primary_replication()
             .map(|repl| repl.partial_resync_count())
             .unwrap_or(0)
     }
-
     pub fn replication_reconnects_count(&self) -> u64 {
         self.inner.replica_link_metrics.reconnects_total()
     }
-
     pub fn replication_replica_id(&self) -> String {
         self.config_string("replication.replica_id", "")
     }
-
     pub fn observe_replica_link_state(&self, state: &str) {
         self.inner.replica_link_metrics.observe_state(state);
     }
-
     pub fn enforce_primary_replica_retention_limits(
         &self,
     ) -> Vec<(String, reddb_file::ReplicationSlotInvalidationCause)> {
@@ -44,11 +41,9 @@ impl RedDBRuntime {
             .map(|repl| repl.enforce_retention_limits(crate::utils::now_unix_millis() as u128))
             .unwrap_or_default()
     }
-
     pub fn node_id(&self) -> String {
         self.resolve_replica_id()
     }
-
     pub fn refresh_replication_flow_control(&self) -> bool {
         let flow = self.inner.write_gate.flow_control();
         if !flow.is_enabled() {
@@ -61,11 +56,9 @@ impl RedDBRuntime {
         let replicas = repl.replica_snapshots();
         flow.observe(&replicas, primary_lsn)
     }
-
     pub fn commit_policy(&self) -> crate::replication::CommitPolicy {
         self.configured_commit_policy().unwrap_or_default()
     }
-
     fn configured_commit_policy(&self) -> RedDBResult<crate::replication::CommitPolicy> {
         self.inner
             .commit_settings
@@ -73,12 +66,11 @@ impl RedDBRuntime {
             .clone()
             .map_err(RedDBError::InvalidConfig)
     }
-
     pub fn resolve_commit_policy(
         &self,
         model: crate::cluster::CollectionDataModel,
         collection_override: Option<crate::replication::CommitPolicy>,
-    ) -> Result<crate::cluster::CommitPolicyResolution, crate::cluster::CommitPolicyViolation> {
+    ) -> Result<CommitPolicyResolution, CommitPolicyViolation> {
         crate::cluster::resolve_commit_policy(
             self.commit_policy(),
             collection_override,
@@ -86,23 +78,20 @@ impl RedDBRuntime {
             crate::cluster::HaIntent::from_env(),
         )
     }
-
     pub fn resolve_request_commit_policy(
         &self,
         request_override: Option<crate::replication::CommitPolicy>,
-    ) -> Result<crate::cluster::CommitPolicyResolution, crate::cluster::CommitPolicyViolation> {
-        let floor = crate::cluster::CommitPolicyResolution {
+    ) -> Result<CommitPolicyResolution, CommitPolicyViolation> {
+        let floor = CommitPolicyResolution {
             effective: self.commit_policy(),
             source: crate::cluster::ResolutionSource::ClusterDefault,
             guardrail: crate::cluster::GuardrailDisposition::NotApplicable,
         };
         crate::cluster::resolve_request_commit_policy(floor, request_override)
     }
-
     pub fn primary_replica_durability(&self) -> reddb_file::ReplicationDurability {
         Self::primary_replica_durability_for_policy(self.commit_policy())
     }
-
     pub(crate) fn primary_replica_durability_for_policy(
         policy: crate::replication::CommitPolicy,
     ) -> reddb_file::ReplicationDurability {
@@ -115,29 +104,22 @@ impl RedDBRuntime {
             _ => reddb_file::ReplicationDurability::Async,
         }
     }
-
-    pub fn replica_apply_error_counts(
-        &self,
-    ) -> [(crate::replication::logical::ApplyErrorKind, u64); 6] {
+    pub fn replica_apply_error_counts(&self) -> [(ApplyErrorKind, u64); 6] {
         self.inner.replica_apply_metrics.snapshot()
     }
-
     pub fn replica_apply_throughput_counts(&self) -> (u64, u64) {
         self.inner.replica_apply_metrics.snapshot_throughput()
     }
-
     pub fn commit_waiter_snapshot(&self) -> Vec<(String, u64)> {
         self.primary_replication()
             .map(|repl| repl.commit_waiter.snapshot())
             .unwrap_or_default()
     }
-
     pub fn commit_waiter_metrics_snapshot(&self) -> (u64, u64, u64, u64) {
         self.primary_replication()
             .map(|repl| repl.commit_waiter.metrics_snapshot())
             .unwrap_or((0, 0, 0, 0))
     }
-
     pub fn commit_watermark(&self) -> u64 {
         match self.primary_replica_durability() {
             reddb_file::ReplicationDurability::RemoteWrite { quorum }
@@ -161,19 +143,17 @@ impl RedDBRuntime {
             _ => 0,
         }
     }
-
     pub fn await_replica_acks(
         &self,
         target_lsn: u64,
         count: u32,
         timeout: std::time::Duration,
-    ) -> crate::replication::AwaitOutcome {
+    ) -> AwaitOutcome {
         match self.primary_replication() {
             Some(repl) => repl.commit_waiter.await_acks(target_lsn, count, timeout),
-            None => crate::replication::AwaitOutcome::NotRequired,
+            None => AwaitOutcome::NotRequired,
         }
     }
-
     pub(crate) fn policy_to_wait_for(&self) -> Option<crate::replication::CommitPolicy> {
         use crate::replication::CommitPolicy;
         let policy = match self.validated_request_commit_policy(None) {
@@ -186,7 +166,6 @@ impl RedDBRuntime {
         }
         Some(policy)
     }
-
     pub(crate) fn write_under_commit_policy<T>(
         &self,
         write: impl FnOnce() -> T,
@@ -202,32 +181,26 @@ impl RedDBRuntime {
         }
         Ok(answer)
     }
-
-    pub fn enforce_commit_policy(
-        &self,
-        post_lsn: u64,
-    ) -> RedDBResult<crate::replication::AwaitOutcome> {
+    pub fn enforce_commit_policy(&self, post_lsn: u64) -> RedDBResult<AwaitOutcome> {
         let policy = self.configured_commit_policy()?;
         self.enforce_commit_policy_for_policy(post_lsn, policy)
     }
-
     pub fn enforce_commit_policy_for_request(
         &self,
         post_lsn: u64,
         request_override: Option<crate::replication::CommitPolicy>,
-    ) -> RedDBResult<crate::replication::AwaitOutcome> {
+    ) -> RedDBResult<AwaitOutcome> {
         let policy = self.validated_request_commit_policy(request_override)?;
         self.enforce_commit_policy_for_policy(post_lsn, policy)
     }
-
     pub(crate) fn enforce_commit_policy_for_policy(
         &self,
         post_lsn: u64,
         policy: crate::replication::CommitPolicy,
-    ) -> RedDBResult<crate::replication::AwaitOutcome> {
+    ) -> RedDBResult<AwaitOutcome> {
         self.validate_commit_policy(policy)?;
         if post_lsn == 0 {
-            return Ok(crate::replication::AwaitOutcome::NotRequired);
+            return Ok(AwaitOutcome::NotRequired);
         }
         if matches!(policy, crate::replication::CommitPolicy::Quorum) {
             let waited = match self.quorum_coordinator() {
@@ -236,12 +209,12 @@ impl RedDBRuntime {
                     .map_err(|err| err.to_string()),
                 #[cfg(not(target_family = "wasm"))]
                 None if self.cluster_coordinator().is_some() => {
-                    return Ok(crate::replication::AwaitOutcome::NotRequired)
+                    return Ok(AwaitOutcome::NotRequired)
                 }
                 None => Err("this node is no longer a replication primary".to_string()),
             };
             return match waited {
-                Ok(()) => Ok(crate::replication::AwaitOutcome::Reached(0)),
+                Ok(()) => Ok(AwaitOutcome::Reached(0)),
                 Err(detail) => {
                     tracing::warn!(
                         target: "reddb::commit",
@@ -256,15 +229,14 @@ impl RedDBRuntime {
                 }
             };
         }
-
         let n = match policy {
             crate::replication::CommitPolicy::AckN(n) if n > 0 => n,
-            _ => return Ok(crate::replication::AwaitOutcome::NotRequired),
+            _ => return Ok(AwaitOutcome::NotRequired),
         };
         let timeout = self.inner.commit_settings.ack_timeout;
         let timeout_ms = timeout.as_millis() as u64;
         let outcome = self.await_replica_acks(post_lsn, n, timeout);
-        if let crate::replication::AwaitOutcome::TimedOut { observed, required } = &outcome {
+        if let AwaitOutcome::TimedOut { observed, required } = &outcome {
             use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
             let fields = vec![
                 (
@@ -313,7 +285,6 @@ impl RedDBRuntime {
         }
         Ok(outcome)
     }
-
     pub(crate) fn validate_commit_policy(
         &self,
         policy: crate::replication::CommitPolicy,
@@ -321,30 +292,29 @@ impl RedDBRuntime {
         use crate::replication::CommitPolicy;
         match policy {
             CommitPolicy::Local | CommitPolicy::AckN(0) => Ok(()),
-            CommitPolicy::RemoteWal => Err(RedDBError::InvalidConfig(
-                "remote_wal commit acknowledgement is not implemented".into(),
+            CommitPolicy::RemoteWal => Err(RedDBError::invalid_config(
+                "remote_wal commit acknowledgement is not implemented",
             )),
-            CommitPolicy::AckN(n) if n > u32::from(u16::MAX) => Err(RedDBError::InvalidConfig(
-                "ack_n exceeds the supported replica quorum size".into(),
+            CommitPolicy::AckN(n) if n > u32::from(u16::MAX) => Err(RedDBError::invalid_config(
+                "ack_n exceeds the supported replica quorum size",
             )),
             #[cfg(not(target_family = "wasm"))]
             _ if self.cluster_coordinator().is_some() => Ok(()),
-            _ if self.primary_replication().is_none() => Err(RedDBError::InvalidConfig(
-                "synchronous commit policy requires a replication primary".into(),
+            _ if self.primary_replication().is_none() => Err(RedDBError::invalid_config(
+                "synchronous commit policy requires a replication primary",
             )),
             CommitPolicy::Quorum
                 if self
                     .quorum_coordinator()
                     .is_none_or(|q| q.config().is_async()) =>
             {
-                Err(RedDBError::InvalidConfig(
-                    "quorum commit policy requires a synchronous quorum configuration".into(),
+                Err(RedDBError::invalid_config(
+                    "quorum commit policy requires a synchronous quorum configuration",
                 ))
             }
             _ => Ok(()),
         }
     }
-
     pub(crate) fn validated_request_commit_policy(
         &self,
         request: Option<crate::replication::CommitPolicy>,
@@ -353,7 +323,7 @@ impl RedDBRuntime {
         if let Some(request) = request {
             reject_incomparable_commit_policies(configured, request)?;
         }
-        let floor = crate::cluster::CommitPolicyResolution {
+        let floor = CommitPolicyResolution {
             effective: configured,
             source: crate::cluster::ResolutionSource::ClusterDefault,
             guardrail: crate::cluster::GuardrailDisposition::NotApplicable,
@@ -391,11 +361,9 @@ pub(super) fn reject_incomparable_commit_policies(
     next: crate::replication::CommitPolicy,
 ) -> RedDBResult<()> {
     use crate::replication::CommitPolicy;
-    if matches!((prior, next), (CommitPolicy::AckN(n), CommitPolicy::Quorum) | (CommitPolicy::Quorum, CommitPolicy::AckN(n)) if n > 0)
-    {
-        return Err(RedDBError::InvalidConfig(
-            "cannot mix AckN and Quorum commit requirements".into(),
-        ));
-    }
+    crate::bail_if!(
+        matches!((prior, next), (CommitPolicy::AckN(n), CommitPolicy::Quorum) | (CommitPolicy::Quorum, CommitPolicy::AckN(n)) if n > 0),
+        RedDBError::invalid_config("cannot mix AckN and Quorum commit requirements")
+    );
     Ok(())
 }

@@ -11,8 +11,8 @@ use serde_json::{json, Value};
 fn spawn_http_server() -> (support::TempDbFile, String) {
     let (db, rt) = support::persistent_runtime("grimms-graph-http");
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     (db, addr.to_string())
 }
@@ -30,36 +30,29 @@ fn post_query(addr: &str, query: &str) -> Value {
         body.len(),
         body
     );
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
+        .expect("");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "expected 200 for query {query:?}, got:\n{response}"
-    );
+    stream.read_to_string(&mut response).expect("");
+    assert!(response.starts_with("HTTP/1.1 200"));
     let body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
-        .expect("HTTP response has body");
-    let parsed: Value = serde_json::from_str(body).expect("json body");
+        .expect("");
+    let parsed: Value = serde_json::from_str(body).expect("");
     assert_eq!(parsed.get("ok").and_then(Value::as_bool), Some(true));
     parsed
 }
 
 fn records(response: &Value) -> &[Value] {
-    response["result"]["records"]
-        .as_array()
-        .expect("result.records array")
+    response["result"]["records"].as_array().expect("")
 }
 
 fn value<'a>(record: &'a Value, column: &str) -> &'a Value {
@@ -71,25 +64,24 @@ fn first_value<'a>(record: &'a Value, columns: &[&str]) -> &'a Value {
         .iter()
         .map(|column| value(record, column))
         .find(|value| !value.is_null())
-        .unwrap_or_else(|| panic!("missing any of columns {columns:?} in {record}"))
+        .unwrap_or_else(|| panic!("{columns:?} {record}"))
 }
 
 fn number(record: &Value, column: &str) -> f64 {
     value(record, column)
         .as_f64()
-        .unwrap_or_else(|| panic!("expected numeric column {column} in {record}"))
+        .unwrap_or_else(|| panic!("{column} {record}"))
 }
 
 fn only_record(response: &Value) -> &Value {
     let rows = records(response);
-    assert_eq!(rows.len(), 1, "expected one record in {response}");
+    assert_eq!(rows.len(), 1);
     &rows[0]
 }
 
 #[test]
 fn http_query_grimms_graph_showcase_queries_match_embedded_contract() {
     let (_db, addr) = spawn_http_server();
-
     post_query(
         &addr,
         "INSERT INTO tales NODE (label, name) VALUES ('hansel', 'Hansel')",
@@ -103,21 +95,17 @@ fn http_query_grimms_graph_showcase_queries_match_embedded_contract() {
         "INSERT INTO tales EDGE (label, from, to, evidence) VALUES \
          ('HAS_TRAIT', 'hansel', 'gretel', 'siblings in the forest')",
     );
-
     let path = post_query(
         &addr,
         "GRAPH SHORTEST_PATH 'hansel' TO 'gretel' ALGORITHM dijkstra",
     );
     assert_eq!(records(&path).len(), 1);
     assert_eq!(value(&records(&path)[0], "hop_count"), &json!(1));
-
     let props = post_query(&addr, "GRAPH PROPERTIES 'hansel'");
     assert_eq!(records(&props).len(), 1);
     assert_eq!(value(&records(&props)[0], "name"), &json!("Hansel"));
-
     let centrality = post_query(&addr, "GRAPH CENTRALITY LIMIT 2");
     assert_eq!(records(&centrality).len(), 2);
-
     let matched = post_query(
         &addr,
         "MATCH (a)-[r:HAS_TRAIT]->(b) \
@@ -134,7 +122,6 @@ fn http_query_grimms_graph_showcase_queries_match_embedded_contract() {
 #[test]
 fn http_query_mini_grimms_multimodel_showcase_smoke() {
     let (_db, addr) = spawn_http_server();
-
     post_query(
         &addr,
         "CREATE TABLE tale_words (tale_slug TEXT, word TEXT, count INTEGER)",
@@ -156,7 +143,6 @@ fn http_query_mini_grimms_multimodel_showcase_smoke() {
         first_value(word_row, &["SUM(count)", "sum(count)"]),
         &json!(4)
     );
-
     post_query(
         &addr,
         "INSERT INTO settings KV (key, value) VALUES ('featured_tale', 'hansel-gretel')",
@@ -168,7 +154,6 @@ fn http_query_mini_grimms_multimodel_showcase_smoke() {
     let kv_row = only_record(&kv);
     assert_eq!(value(kv_row, "key"), &json!("featured_tale"));
     assert_eq!(value(kv_row, "value"), &json!("hansel-gretel"));
-
     post_query(&addr, "CREATE TIMESERIES tale_metrics RETENTION 7 d");
     post_query(
         &addr,
@@ -182,17 +167,14 @@ fn http_query_mini_grimms_multimodel_showcase_smoke() {
     let metric_row = only_record(&metrics);
     assert_eq!(value(metric_row, "metric"), &json!("tale.reads"));
     assert_eq!(number(metric_row, "value"), 2.0);
-
     post_query(&addr, "CREATE SKETCH tale_terms");
     post_query(&addr, "SKETCH ADD tale_terms 'forest' 3");
     let sketch = post_query(&addr, "SKETCH COUNT tale_terms 'forest'");
     assert_eq!(value(only_record(&sketch), "estimate"), &json!(3));
-
     post_query(&addr, "CREATE FILTER seen_tales");
     post_query(&addr, "FILTER ADD seen_tales 'hansel-gretel'");
     let filter = post_query(&addr, "FILTER CHECK seen_tales 'hansel-gretel'");
     assert_eq!(value(only_record(&filter), "exists"), &json!(true));
-
     post_query(&addr, "CREATE VECTOR tale_embeddings DIM 2 METRIC cosine");
     post_query(
         &addr,
@@ -208,7 +190,6 @@ fn http_query_mini_grimms_multimodel_showcase_smoke() {
         value(only_record(&vector), "content"),
         &json!("Hansel and Gretel")
     );
-
     post_query(&addr, "CREATE QUEUE insight_jobs");
     post_query(&addr, "QUEUE PUSH insight_jobs 'rank:hansel-gretel'");
     let job = post_query(&addr, "QUEUE READ insight_jobs CONSUMER worker1 COUNT 1");

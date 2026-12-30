@@ -1,14 +1,12 @@
 use super::super::evaluator::EvalError;
+use crate::query::runtime::field_resolution::DocumentSource;
 use reddb_rql::ast::{BinOp, CompareOp, Expr, FieldRef, UnaryOp};
 use reddb_types::Value;
 
 pub trait RuntimeExpressionHost {
-    fn document_source(
-        &self,
-    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
         None
     }
-
     fn secret_query_input(&self, value: Value) -> Option<Value>;
     fn resolve_field(&self, field: &FieldRef) -> Option<Value>;
     fn evaluate_special_function(
@@ -21,12 +19,9 @@ pub trait RuntimeExpressionHost {
 }
 
 pub trait FallibleRuntimeExpressionHost {
-    fn document_source(
-        &self,
-    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
         None
     }
-
     type Error;
     fn secret_query_input(&self, value: Value) -> Result<Option<Value>, Self::Error>;
     fn resolve_field(&self, field: &FieldRef) -> Result<Option<Value>, Self::Error>;
@@ -54,9 +49,7 @@ pub trait FallibleRuntimeExpressionHost {
 struct OptionalExpressionHost<'a, H>(&'a H);
 impl<H: RuntimeExpressionHost> FallibleRuntimeExpressionHost for OptionalExpressionHost<'_, H> {
     type Error = std::convert::Infallible;
-    fn document_source(
-        &self,
-    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
         self.0.document_source()
     }
     fn secret_query_input(&self, value: Value) -> Result<Option<Value>, Self::Error> {
@@ -692,7 +685,6 @@ pub(super) fn arith(op: BinOp, a: Value, b: Value) -> Result<Option<Value>, Nume
     } else if let (Some(left), Some(right)) = (value_as_integer(&a), value_as_integer(&b)) {
         return integer_arith(op, &a, &b, left, right);
     }
-
     let (Some(left), Some(right)) = (value_as_f64(&a), value_as_f64(&b)) else {
         return Ok(None);
     };
@@ -705,9 +697,10 @@ pub(super) fn arith(op: BinOp, a: Value, b: Value) -> Result<Option<Value>, Nume
         BinOp::Mod => left % right,
         _ => return Ok(None),
     };
-    if out.is_infinite() && left.is_finite() && right.is_finite() {
-        return Err(NumericOverflow);
-    }
+    crate::bail_if!(
+        out.is_infinite() && left.is_finite() && right.is_finite(),
+        NumericOverflow
+    );
     Ok(Some(Value::Float(out)))
 }
 
@@ -805,9 +798,7 @@ pub(crate) fn runtime_cast(
         (Value::Float(f), DT::Integer) => Value::Integer(f64_to_i64(*f).ok_or(NumericOverflow)?),
         (Value::Float(f), DT::BigInt) => Value::BigInt(f64_to_i64(*f).ok_or(NumericOverflow)?),
         (Value::Float(f), DT::UnsignedInteger) if *f >= 0.0 => {
-            if *f >= u64::MAX as f64 {
-                return Err(NumericOverflow);
-            }
+            crate::bail_if!(*f >= u64::MAX as f64, NumericOverflow);
             Value::UnsignedInteger(*f as u64)
         }
         (Value::Boolean(b), DT::Integer) => Value::Integer(if *b { 1 } else { 0 }),

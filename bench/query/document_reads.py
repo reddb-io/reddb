@@ -6,15 +6,10 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
-
 from multimodal_join import server, values
 from read_paths import payload, percentile, query
-
-
 def projected(seq):
     return {"seq": seq, "city": f"city-{seq % 29}", "sku": f"sku-{seq % 61}"}
-
-
 def seed(client, count):
     query(client, "SET CONFIG runtime.result_cache.enabled = false")
     query(client, "SET CONFIG storage.auto_checkpoint_pages = 0")
@@ -34,8 +29,6 @@ def seed(client, count):
         response = query(client, "INSERT INTO orders DOCUMENT VALUES " + ",".join(batch))
         if response.get("affected_rows") != len(batch):
             raise RuntimeError(f"incomplete batch at sequence {start}")
-
-
 def cases(count):
     probes = (0, 3, 11, 23)
     yield "nested_city", "customer.address.city = $1", [
@@ -50,8 +43,6 @@ def cases(count):
     yield "many_rows", "seq >= $1", [
         (n, range(n, count)) for n in (0, count // 8, count // 4, count // 2)
     ]
-
-
 def read(client, request, expected, phase):
     start = time.perf_counter_ns()
     response = client.request("POST", "/query", request)
@@ -64,8 +55,6 @@ def read(client, request, expected, phase):
         if row != projected(seq) or type(row["seq"]) is not int:
             raise RuntimeError(f"{phase} {request}: expected {projected(seq)}, got {row}")
     return elapsed_ms
-
-
 def measure(client, phase, count, rounds, expected_checkpoints):
     if values(client, "SHOW CONFIG runtime.result_cache.enabled")[0]["value"] is not False:
         raise RuntimeError(f"{phase}: result cache must be disabled")
@@ -91,8 +80,6 @@ def measure(client, phase, count, rounds, expected_checkpoints):
     if checkpoints != [{"value": expected_checkpoints}]:
         raise RuntimeError(f"{phase}: expected {expected_checkpoints} checkpoints, got {checkpoints}")
     return results
-
-
 def main():
     parser = argparse.ArgumentParser(
         description="Measure warm RedDB document reads over loopback HTTP, including JSON decoding."
@@ -104,7 +91,6 @@ def main():
     args = parser.parse_args()
     if not (64 <= args.documents <= 65536 and 1 <= args.rounds <= 100):
         parser.error("expected 64..65536 documents and 1..100 rounds")
-
     with tempfile.TemporaryDirectory(prefix="reddb-document-reads-") as temp:
         directory = Path(temp)
         binary = Path(shutil.copy2(args.binary.resolve(strict=True), directory))
@@ -133,7 +119,5 @@ def main():
                 client, "reopened", args.documents, args.rounds, expected_checkpoints=0
             )
     print(json.dumps(report, indent=2))
-
-
 if __name__ == "__main__":
     main()

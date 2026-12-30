@@ -3,8 +3,12 @@ use super::transactional_replication::StatementRecords;
 use super::*;
 use crate::application::entity::AppliedEntityMutation;
 use crate::application::ports::entity_row_fields_snapshot;
+use crate::replication::cdc::ChangeOperation;
 use crate::storage::transaction::snapshot::ClosedVersion;
+use crate::storage::unified::store::StoreWalCaptureGuard;
 use crate::storage::unified::store::{RowPublication, VersionedRowPublication};
+use crate::storage::unified::StoreError;
+use crate::storage::EntityKind;
 
 #[cfg(test)]
 thread_local! {
@@ -56,14 +60,11 @@ impl RedDBRuntime {
         if ids.is_empty() {
             return Ok(DeleteBatchResult::default());
         }
-
         let _indexed_mutation = self.begin_row_mutation(collection);
-
         let store = self.db().store();
         let Some(manager) = store.get_collection(collection) else {
             return Ok(DeleteBatchResult::default());
         };
-
         let bulk_table_lock = ids.len() > 256
             && self.current_xid().is_none()
             && !super::delete_publication::is_captured();
@@ -180,7 +181,7 @@ impl RedDBRuntime {
                     let Some(entity) = growing.get_ref(id) else {
                         return false;
                     };
-                    if !matches!(entity.kind, crate::storage::EntityKind::TableRow { .. })
+                    if !matches!(entity.kind, EntityKind::TableRow { .. })
                         || !matches!(entity.data, EntityData::Row(_))
                         || entity.xmax != 0
                         || entity.branch_version().is_some()
@@ -285,7 +286,7 @@ impl RedDBRuntime {
                 continue;
             };
             if active_xid.is_none()
-                && matches!(entity.kind, crate::storage::EntityKind::TableRow { .. })
+                && matches!(entity.kind, EntityKind::TableRow { .. })
                 && resolver.resolve_candidate(&entity).is_none()
             {
                 let Some(current) =
@@ -303,8 +304,7 @@ impl RedDBRuntime {
             let versioned_vector =
                 versioned_collection && matches!(entity.data, EntityData::Vector(_));
             if matches!(entity.data, EntityData::Row(_)) || versioned_graph || versioned_vector {
-                let visible = if matches!(entity.kind, crate::storage::EntityKind::TableRow { .. })
-                {
+                let visible = if matches!(entity.kind, EntityKind::TableRow { .. }) {
                     resolver.resolve_candidate(&entity).is_some()
                 } else if versioned_vector || versioned_graph {
                     resolver.resolve_read_candidate(&entity).is_some()
@@ -379,14 +379,12 @@ impl RedDBRuntime {
                 physical_delete_ids.push(id);
             }
         }
-
         if active_xid.is_some() && !physical_delete_ids.is_empty() {
             return Err(RedDBError::InvalidOperation(
                 "non-MVCC entity DELETE is not supported inside an explicit transaction"
                     .to_string(),
             ));
         }
-
         let mut affected = preimages.len() as u64;
         let mut changes = Vec::with_capacity(preimages.len() + physical_delete_ids.len());
         let owned_reservations = reservations.into_owned();
@@ -449,7 +447,7 @@ impl RedDBRuntime {
                         changes.push((
                             id,
                             self.cdc_emit_with_identity(
-                                crate::replication::cdc::ChangeOperation::Delete,
+                                ChangeOperation::Delete,
                                 collection,
                                 id.raw(),
                                 "entity",
@@ -461,8 +459,7 @@ impl RedDBRuntime {
                 }
             }
         }
-
-        let delete = crate::replication::cdc::ChangeOperation::Delete;
+        let delete = ChangeOperation::Delete;
         self.note_deleted_tenants(delete, collection, &physical_delete_ids);
         let deleted_ids = self.log_deletions(
             collection,
@@ -508,7 +505,7 @@ impl RedDBRuntime {
             changes.push((
                 *id,
                 self.cdc_emit_with_identity(
-                    crate::replication::cdc::ChangeOperation::Delete,
+                    ChangeOperation::Delete,
                     collection,
                     id.raw(),
                     "entity",
@@ -520,7 +517,6 @@ impl RedDBRuntime {
         if let Some(records) = records {
             records.send()?;
         }
-
         Ok(DeleteBatchResult {
             affected,
             changes,
@@ -529,7 +525,6 @@ impl RedDBRuntime {
             _reservations: owned_reservations,
         })
     }
-
     fn log_deletions<T>(
         &self,
         collection: &str,
@@ -541,7 +536,7 @@ impl RedDBRuntime {
         let Some(statement) = statement else {
             return write();
         };
-        let capture = crate::storage::unified::store::StoreWalCaptureGuard::begin(None);
+        let capture = StoreWalCaptureGuard::begin(None);
         let written = write();
         let actions = capture.finish();
         let written = written?;
@@ -550,14 +545,13 @@ impl RedDBRuntime {
         statement.last_lsn = self.finish_logged_records(logged)?.max(statement.last_lsn);
         Ok(written)
     }
-
     fn announce_deletions(
         &self,
         collection: &str,
         ids: &[EntityId],
         records_logged: bool,
     ) -> RedDBResult<Vec<u64>> {
-        let operation = crate::replication::cdc::ChangeOperation::Delete;
+        let operation = ChangeOperation::Delete;
         if !records_logged {
             return self.cdc_emit_batch_no_cache_invalidate(operation, collection, ids, "entity");
         }
@@ -569,7 +563,6 @@ impl RedDBRuntime {
             ids.iter().map(|id| id.raw()),
         ))
     }
-
     fn delete_candidate_matches_filter(
         &self,
         collection: &str,
@@ -603,7 +596,6 @@ impl RedDBRuntime {
         };
         filter.matches(self, collection, entity)
     }
-
     pub(super) fn flush_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
@@ -613,7 +605,6 @@ impl RedDBRuntime {
         if applied.is_empty() {
             return Ok(Vec::new());
         }
-
         let store = self.db().store();
         if store
             .context_index()
@@ -628,9 +619,7 @@ impl RedDBRuntime {
                     .map(|item| &item.entity),
             );
         }
-
         self.refresh_indexes_of_updates(applied)?;
-
         drop(topology_guard);
         #[cfg(test)]
         self.index_store_ref().mutation_test_hook(
@@ -642,7 +631,7 @@ impl RedDBRuntime {
             let kind = update_cdc_item_kind(self, &item.collection, &item.entity);
             if records.is_some() {
                 lsns.push(self.inner.cdc.emit(
-                    crate::replication::cdc::ChangeOperation::Update,
+                    ChangeOperation::Update,
                     &item.collection,
                     item.entity.logical_id().raw(),
                     kind,
@@ -650,7 +639,7 @@ impl RedDBRuntime {
                 continue;
             }
             let lsn = self.cdc_emit_prebuilt_with_columns(
-                crate::replication::cdc::ChangeOperation::Update,
+                ChangeOperation::Update,
                 &item.collection,
                 &item.entity,
                 kind,
@@ -666,7 +655,6 @@ impl RedDBRuntime {
         }
         Ok(lsns)
     }
-
     pub(crate) fn refresh_indexes_of_updates(
         &self,
         applied: &[AppliedEntityMutation],
@@ -685,7 +673,6 @@ impl RedDBRuntime {
         }
         refreshed
     }
-
     pub(crate) fn persist_updates_with_records(
         &self,
         applied: &[AppliedEntityMutation],
@@ -699,7 +686,7 @@ impl RedDBRuntime {
                 .map(|item| {
                     self.prebuilt_record(
                         0,
-                        crate::replication::cdc::ChangeOperation::Update,
+                        ChangeOperation::Update,
                         &item.collection,
                         &item.entity,
                         kind(self, &item.collection, &item.entity),
@@ -716,7 +703,6 @@ impl RedDBRuntime {
             self.with_deferred_store_wal_for_dml_chunk(&mut statement.last_lsn, write)
         }
     }
-
     pub(super) fn persist_update_chunk(
         &self,
         applied: &[AppliedEntityMutation],
@@ -748,7 +734,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn try_publish_grouped_update(&self, item: &AppliedEntityMutation) -> RedDBResult<bool> {
         let (Some(previous), Some(update)) = (&item.replaced_entity, &item.autocommit_update)
         else {
@@ -795,15 +780,11 @@ impl RedDBRuntime {
             .prepare_and_publish_rows(move |_, _| {
                 if runtime
                     .vcs_is_versioned(&publication.collection)
-                    .map_err(|error| {
-                        crate::storage::unified::StoreError::Io(std::io::Error::other(
-                            error.to_string(),
-                        ))
-                    })?
+                    .map_err(|error| StoreError::Io(std::io::Error::other(error.to_string())))?
                 {
-                    return Err(crate::storage::unified::StoreError::Io(
-                        std::io::Error::other("branch changed during update; retry the statement"),
-                    ));
+                    return Err(StoreError::Io(std::io::Error::other(
+                        "branch changed during update; retry the statement",
+                    )));
                 }
                 Ok((
                     RowPublication {
@@ -816,11 +797,10 @@ impl RedDBRuntime {
             .map_err(|error| RedDBError::Internal(error.to_string()))?;
         Ok(true)
     }
-
     fn refresh_update_secondary_indexes(&self, applied: &AppliedEntityMutation) -> RedDBResult<()> {
         #[cfg(test)]
         if FAIL_INDEX_ENTRY.take() {
-            return Err(RedDBError::Internal("injected index failure".to_string()));
+            return Err(RedDBError::Internal("injected index failure".into()));
         }
         if applied.pre_mutation_fields.is_empty() {
             return Ok(());
@@ -856,7 +836,6 @@ impl RedDBRuntime {
                 &post,
                 &indexed_cols,
             );
-
         if let Some(old_version) = applied.replaced_entity.as_ref() {
             let old_index_fields: Vec<(String, reddb_types::Value)> = pre
                 .iter()
@@ -880,7 +859,6 @@ impl RedDBRuntime {
                 .map_err(crate::RedDBError::Internal)?;
             return Ok(());
         }
-
         let damage = crate::application::entity::row_damage_vector(&pre, &post);
         if damage
             .touched_columns()

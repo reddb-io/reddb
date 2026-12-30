@@ -36,18 +36,10 @@ pub(crate) fn secret_sql_value_to_string(value: &Value) -> RedDBResult<String> {
         Value::UnsignedInteger(n) => Ok(n.to_string()),
         Value::Float(n) => Ok(n.to_string()),
         Value::Boolean(b) => Ok(b.to_string()),
-        Value::Null => Err(RedDBError::Query(
-            "SET SECRET key = NULL deletes the secret; use DELETE SECRET for explicit deletes"
-                .to_string(),
-        )),
-        Value::Password(_) | Value::Secret(_) => Err(RedDBError::Query(
-            "SET SECRET accepts plain scalar literals; PASSWORD() and SECRET() are for typed columns"
-                .to_string(),
-        )),
-        _ => Err(RedDBError::Query(format!(
-            "SET SECRET does not support value type {:?} yet",
-            value.data_type()
-        ))),
+        Value::Null => Err(RedDBError::query("SET SECRET key = NULL deletes the secret; use DELETE SECRET for explicit deletes")),
+        Value::Password(_) | Value::Secret(_) => Err(RedDBError::query("SET SECRET accepts plain scalar literals; PASSWORD() and SECRET() are for typed columns")),
+        _ => Err(crate::err!(Query, "SET SECRET does not support value type {:?} yet",
+            value.data_type())),
     }
 }
 
@@ -58,20 +50,15 @@ pub(crate) fn config_sql_value_to_json(value: &Value) -> RedDBResult<crate::serd
             value => test(value),
         }
     }
-    if any(value, |v| {
-        matches!(v, Value::Password(_) | Value::Secret(_))
-    }) {
-        return Err(RedDBError::Query(
+    crate::bail_if!(
+        any(value, |v| {
+            matches!(v, Value::Password(_) | Value::Secret(_))
+        }),
+        RedDBError::query(
             "SET CONFIG can't store PASSWORD() or SECRET(); use SET SECRET for a secret"
-                .to_string(),
-        ));
-    }
-    if any(value, |v| matches!(v, Value::Json(_) | Value::Blob(_))) {
-        return Err(RedDBError::Query(
-            "SET CONFIG can't store an object or binary data; set each key on its own, or write the object as text in quotes"
-                .to_string(),
-        ));
-    }
+        )
+    );
+    crate::bail_if!(any(value, |v| matches!(v, Value::Json(_) | Value::Blob(_))), RedDBError::query("SET CONFIG can't store an object or binary data; set each key on its own, or write the object as text in quotes"));
     Ok(match value {
         Value::Text(s) => crate::serde_json::Value::String(s.to_string()),
         Value::Integer(n) => crate::serde_json::Value::Number(*n as f64),
@@ -84,10 +71,9 @@ pub(crate) fn config_sql_value_to_json(value: &Value) -> RedDBResult<crate::serd
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn set_config_refuses_values_that_it_would_lose() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("SET CONFIG app.token = 'first'");
         for value in [
             "SECRET('five')",
@@ -101,12 +87,11 @@ mod tests {
                 .execute_query(&format!("SET CONFIG app.token = {value}"))
                 .expect_err(value)
                 .to_string();
-            assert!(error.contains("SET CONFIG can't store"), "{value}: {error}");
-            assert!(!error.contains("five"), "{value}: {error}");
+            assert!(error.contains("SET CONFIG can't store"));
+            assert!(!error.contains("five"));
         }
         let stored = runtime.db().store().get_config("app.token");
         assert_eq!(stored, Some(Value::text("first")));
-
         for (value, expected) in [
             ("[1, 2]", "[1, 2]"),
             (r#"'{"k": "five"}'"#, r#"{"k": "five"}"#),
@@ -118,7 +103,6 @@ mod tests {
             assert_eq!(stored, Some(Value::text(expected)));
         }
     }
-
     #[test]
     fn show_secrets_allows_only_user_managed_keys() {
         assert!(!show_secrets_allows_key("red.secret.aes_key"));
@@ -128,35 +112,29 @@ mod tests {
         assert!(!show_secrets_allows_key("red.config.ai.default.provider"));
         assert!(show_secrets_allows_key("acme.key"));
     }
-
     #[test]
     fn typed_config_readers_preserve_cold_values_and_live_updates() {
-        let directory = tempfile::tempdir().expect("config fixture");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("config.rdb"))
                 .with_memory_budget(32 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime");
+        .expect("");
         let store = runtime.db().store();
         store
             .try_set_config_tree(
                 "probe",
                 &crate::json!({"boolean": false, "integer": 42, "float": 1.5, "string": "saved"}),
             )
-            .expect("persist configuration");
+            .expect("");
         store
             .try_set_config_tree("queue.max_wait_ms", &crate::json!(1))
-            .expect("queue wait limit");
-        store.persist().expect("checkpoint");
-        let manager = store
-            .get_collection("red.config")
-            .expect("config collection");
-        assert!(manager.has_backing(), "fixture must read persisted rows");
-        assert!(
-            manager.query_all(|_| true).is_empty(),
-            "fixture must be cold"
-        );
+            .expect("");
+        store.persist().expect("");
+        let manager = store.get_collection("red.config").expect("");
+        assert!(manager.has_backing());
+        assert!(manager.query_all(|_| true).is_empty());
         assert_eq!(
             store.try_get_config("probe.integer").unwrap(),
             Some(Value::UnsignedInteger(42))
@@ -168,67 +146,57 @@ mod tests {
         assert!(runtime.redwire_queue_wait_cap_check(5).is_err());
         store
             .try_set_config_tree("probe.integer", &crate::json!(73))
-            .expect("live replacement");
+            .expect("");
         assert_eq!(runtime.config_u64("probe.integer", 9), 73);
         assert_eq!(runtime.config_u64("probe.missing", 9), 9);
     }
-
     #[test]
     fn show_config_lists_values_that_are_on_disk() {
-        let directory = tempfile::tempdir().expect("config fixture");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("config.rdb"))
                 .with_memory_budget(32 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime");
+        .expect("");
         let shown = |runtime: &RedDBRuntime| -> Vec<Value> {
             runtime
-                .exec("SHOW CONFIG probe.string")
-                .result
-                .records
+                .rows("SHOW CONFIG probe.string")
                 .iter()
                 .filter_map(|record| record.get("value").cloned())
                 .collect()
         };
         runtime.exec("SET CONFIG probe.string = 'saved'");
         let store = runtime.db().store();
-        store.persist().expect("checkpoint");
-        let manager = store
-            .get_collection("red.config")
-            .expect("config collection");
-        assert!(manager.has_backing(), "fixture must read persisted rows");
-        assert!(
-            manager.query_all(|_| true).is_empty(),
-            "fixture must be cold"
-        );
+        store.persist().expect("");
+        let manager = store.get_collection("red.config").expect("");
+        assert!(manager.has_backing());
+        assert!(manager.query_all(|_| true).is_empty());
         assert_eq!(shown(&runtime), vec![Value::text("saved")]);
         runtime.exec("SET CONFIG probe.string = 'newer'");
         assert_eq!(shown(&runtime), vec![Value::text("newer")]);
     }
-
     #[test]
     fn boot_defaults_and_overlay_preserve_cold_operator_configuration() {
-        let directory = tempfile::tempdir().expect("config fixture");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(directory.path().join("config.rdb"))
                 .with_memory_budget(32 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime");
+        .expect("");
         let store = runtime.db().store();
         store
             .try_set_config_tree("concurrency.locking.enabled", &crate::json!(false))
-            .expect("operator configuration");
-        store.persist().expect("checkpoint");
+            .expect("");
+        store.persist().expect("");
         super::super::config_matrix::heal_critical_keys(store.as_ref());
         assert_eq!(
             store.try_get_config("concurrency.locking.enabled").unwrap(),
             Some(Value::Boolean(false))
         );
         let overlay = directory.path().join("overlay.json");
-        std::fs::write(&overlay, r#"{"concurrency":{"locking":{"enabled":true}}}"#)
-            .expect("overlay fixture");
+        std::fs::write(&overlay, r#"{"concurrency":{"locking":{"enabled":true}}}"#).expect("");
         assert_eq!(
             super::super::config_overlay::apply_config_file(
                 store.as_ref(),
@@ -242,15 +210,10 @@ mod tests {
             Some(Value::Boolean(false))
         );
     }
-
     #[test]
     fn fresh_boot_never_persists_a_redundant_red_config_prefix() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let manager = runtime
-            .db()
-            .store()
-            .get_collection("red.config")
-            .expect("red.config");
+        let runtime = RedDBRuntime::mem();
+        let manager = runtime.db().store().get_collection("red.config").expect("");
         let mut invalid = Vec::new();
         manager.for_each_entity(|entity| {
             if let Some(Value::Text(key)) =
@@ -262,26 +225,19 @@ mod tests {
             }
             true
         });
-        assert!(
-            invalid.is_empty(),
-            "fresh red.config contains redundant prefixes: {invalid:?}"
-        );
+        assert!(invalid.is_empty());
     }
-
     #[test]
     fn sql_config_surfaces_reject_redundant_red_prefixes() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         for query in ["SET CONFIG red.auth.enabled = true", "SHOW CONFIG red.auth"] {
             let error = match runtime.execute_query(query) {
-                Ok(_) => panic!("legacy config key unexpectedly accepted: {query}"),
+                Ok(_) => panic!("{query}"),
                 Err(error) => error,
             };
-            assert!(
-                error
-                    .to_string()
-                    .contains("omit the redundant `red.` prefix"),
-                "unexpected error for {query}: {error}"
-            );
+            assert!(error
+                .to_string()
+                .contains("omit the redundant `red.` prefix"));
         }
     }
 }
@@ -307,11 +263,9 @@ fn insert_config_json_segments(
         *root = value;
         return;
     }
-
     if !matches!(root, crate::serde_json::Value::Object(_)) {
         *root = crate::serde_json::Value::Object(crate::serde_json::Map::new());
     }
-
     let crate::serde_json::Value::Object(map) = root else {
         return;
     };
@@ -362,25 +316,25 @@ impl RedDBRuntime {
         value: Option<String>,
     ) -> RedDBResult<()> {
         self.reject_vault_transaction()?;
-        if super::execution_context::current_tenant().is_some() {
-            return Err(RedDBError::Query(
-                "system provider credentials are platform-scoped".into(),
-            ));
-        }
-        let auth =
-            self.inner.auth_store.read().clone().ok_or_else(|| {
-                RedDBError::Query("secret storage requires an enabled vault".into())
-            })?;
+        crate::bail_if!(
+            super::execution_context::current_tenant().is_some(),
+            RedDBError::query("system provider credentials are platform-scoped")
+        );
+        let auth = self
+            .inner
+            .auth_store
+            .read()
+            .clone()
+            .ok_or_else(|| RedDBError::query("secret storage requires an enabled vault"))?;
         self.check_secret_write_privilege(&auth, key)?;
         match value {
             Some(value) => auth.vault_kv_try_set(key.into(), value),
             None => auth.vault_kv_try_delete(key).map(|_| ()),
         }
-        .map_err(|err| RedDBError::Query(err.to_string()))?;
+        .map_err(RedDBError::query)?;
         self.invalidate_result_cache();
         Ok(())
     }
-
     pub fn vault_kv_get(&self, key: &str) -> Option<String> {
         self.inner
             .auth_store
@@ -388,21 +342,18 @@ impl RedDBRuntime {
             .as_ref()
             .and_then(|store| store.vault_kv_get(key))
     }
-
     pub fn vault_kv_try_set(&self, key: String, value: String) -> RedDBResult<()> {
         let store = self.inner.auth_store.read().clone().ok_or_else(|| {
-            RedDBError::Query("secret storage requires an enabled, unsealed vault".to_string())
+            RedDBError::query("secret storage requires an enabled, unsealed vault")
         })?;
         store
             .vault_kv_try_set(key, value)
-            .map_err(|err| RedDBError::Query(err.to_string()))
+            .map_err(RedDBError::query)
     }
-
     pub(crate) fn secret_aes_key(&self) -> Option<[u8; 32]> {
         let guard = self.inner.auth_store.read();
         guard.as_ref().and_then(|s| s.vault_secret_key())
     }
-
     pub(crate) fn config_bool(&self, key: &str, default: bool) -> bool {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             if let Some(reddb_types::Value::Boolean(b)) =
@@ -418,11 +369,9 @@ impl RedDBRuntime {
             _ => default,
         }
     }
-
     pub(crate) fn binary_document_body_enabled(&self) -> bool {
         self.config_bool("storage.binary_document_body", true)
     }
-
     pub(crate) fn config_u64(&self, key: &str, default: u64) -> u64 {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             if let Some(Value::UnsignedInteger(value)) =
@@ -438,7 +387,6 @@ impl RedDBRuntime {
             _ => default,
         }
     }
-
     pub(crate) fn config_f64(&self, key: &str, default: f64) -> f64 {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             if let Ok(value) = raw.parse::<f64>() {
@@ -453,7 +401,6 @@ impl RedDBRuntime {
             _ => default,
         }
     }
-
     pub(crate) fn config_string(&self, key: &str, default: &str) -> String {
         if let Some(raw) = self.inner.env_config_overrides.get(key) {
             return raw.clone();
@@ -463,7 +410,6 @@ impl RedDBRuntime {
             _ => default.to_string(),
         }
     }
-
     pub(crate) fn secret_auto_encrypt(&self) -> bool {
         self.config_bool("secret.auto_encrypt", true)
     }

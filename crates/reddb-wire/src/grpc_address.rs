@@ -1,8 +1,6 @@
 pub fn grpc_endpoint(address: &str) -> Result<String, String> {
     let address = address.trim();
-    if address.is_empty() {
-        return Err("the server address is empty".into());
-    }
+    crate::bail_if!(address.is_empty(), "the server address is empty".into());
     let Some((scheme, host)) = address.split_once("://") else {
         return Ok(format!("http://{address}"));
     };
@@ -28,7 +26,6 @@ pub fn grpc_max_message_bytes() -> usize {
 #[cfg(test)]
 mod tests {
     use super::grpc_endpoint;
-
     #[test]
     fn a_scheme_never_becomes_the_host() {
         for (address, endpoint) in [
@@ -56,9 +53,9 @@ mod tests {
             "wss://db",
             "://db:55055",
         ] {
-            assert!(grpc_endpoint(address).is_err(), "{address}");
+            assert!(grpc_endpoint(address).is_err());
         }
         let refusal = grpc_endpoint("reds://user:secret@db:5050").unwrap_err();
-        assert!(!refusal.contains("secret"), "{refusal}");
+        assert!(!refusal.contains("secret"));
     }
 }

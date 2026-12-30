@@ -4,7 +4,7 @@ use crate::replication::election::{
 };
 
 fn identity(subject: &str) -> NodeIdentity {
-    NodeIdentity::from_certificate_subject(subject).expect("non-empty subject")
+    NodeIdentity::from_certificate_subject(subject).expect("")
 }
 
 fn witness(subject: &str) -> WitnessSupervisor<MemoryLastVoteStore> {
@@ -29,7 +29,7 @@ fn profile_maps_to_its_member_kind() {
 fn witness_supervisor_boots_no_data_plane() {
     let w = witness("CN=witness-1");
     assert_eq!(w.profile(), RuntimeProfile::Witness);
-    assert!(!w.boots_data_plane(), "a witness holds no data plane");
+    assert!(!w.boots_data_plane());
 }
 
 #[test]
@@ -37,12 +37,9 @@ fn witness_member_is_vote_only_and_not_electable() {
     let w = witness("CN=witness-1");
     let m = w.member();
     assert_eq!(m.kind, MemberKind::Witness);
-    assert_eq!(m.state, VotingState::Voting, "a witness always votes");
-    assert!(m.is_voter(), "a witness counts toward quorum");
-    assert!(
-        !m.is_electable(),
-        "a witness holds no data, so it can never be primary",
-    );
+    assert_eq!(m.state, VotingState::Voting);
+    assert!(m.is_voter());
+    assert!(!m.is_electable());
 }
 
 #[test]

@@ -23,17 +23,15 @@ struct OfflineFixture {
 #[test]
 #[ignore = "requires REDDB_OFFLINE_R2_FIXTURE and a fenced synthetic staging archive"]
 fn complete_offline_layout_survives_native_r2_transport_and_restore() {
-    let fixture_path = std::env::var("REDDB_OFFLINE_R2_FIXTURE").expect("explicit fixture path");
+    let fixture_path = std::env::var("REDDB_OFFLINE_R2_FIXTURE").expect("");
     let fixture: OfflineFixture =
-        serde_json::from_slice(&fs::read(fixture_path).expect("private fixture"))
-            .expect("fixture schema");
+        serde_json::from_slice(&fs::read(fixture_path).expect("")).expect("");
     assert!(fixture.endpoint.starts_with("https://"));
     assert!(fixture.bucket.contains("-stg-") && fixture.bucket.ends_with("-storage-qualification"));
     assert!(fixture.prefix.starts_with("qualification/") && fixture.prefix.ends_with('/'));
     assert_eq!(fixture.db_relative_path, "data.rdb");
     let source_hash =
-        reddb_file::SnapshotManifest::compute_snapshot_sha256(&fixture.snapshot_archive)
-            .expect("source archive digest");
+        reddb_file::SnapshotManifest::compute_snapshot_sha256(&fixture.snapshot_archive).expect("");
     assert_eq!(source_hash, fixture.expected_archive_sha256);
     let config = S3Config::generic(&fixture.endpoint, &fixture.bucket, "", "")
         .with_region("auto")
@@ -41,20 +39,18 @@ fn complete_offline_layout_survives_native_r2_transport_and_restore() {
     let backend = S3Backend::new(config).with_credentials_file(&fixture.first_credentials_file);
     backend
         .upload(&fixture.snapshot_archive, "offline-layout/full-store.tar")
-        .expect("native upload of complete fenced layout");
-    assert!(backend
-        .exists("offline-layout/full-store.tar")
-        .expect("remote HEAD"));
+        .expect("");
+    assert!(backend.exists("offline-layout/full-store.tar").expect(""));
     let restore_config = S3Config::generic(&fixture.endpoint, &fixture.bucket, "", "")
         .with_region("auto")
         .with_prefix(&fixture.prefix);
     let restore_backend =
         S3Backend::new(restore_config).with_credentials_file(&fixture.second_credentials_file);
-    let directory = tempfile::tempdir().expect("independent private restore directory");
+    let directory = tempfile::tempdir().expect("");
     let archive = directory.path().join("download.tar");
     restore_backend
         .download("offline-layout/full-store.tar", &archive)
-        .expect("native independent download");
+        .expect("");
     assert_eq!(
         reddb_file::SnapshotManifest::compute_snapshot_sha256(&archive).unwrap(),
         source_hash,
@@ -66,8 +62,8 @@ fn complete_offline_layout_survives_native_r2_transport_and_restore() {
         .arg(&archive)
         .arg(&destination)
         .output()
-        .expect("safe archive extractor (Python 3.12+)");
-    assert!(extract.status.success(), "archive extraction failed");
+        .expect("");
+    assert!(extract.status.success());
     let database = destination.join(&fixture.db_relative_path);
     assert!(database
         .with_extension("rdb.ops")
@@ -76,10 +72,10 @@ fn complete_offline_layout_survives_native_r2_transport_and_restore() {
     let mut options = RedDBOptions::persistent(&database);
     options.storage_profile.packaging =
         reddb_server::storage::StoragePackaging::OperationalDirectory;
-    let restored = RedDBRuntime::with_options(options).expect("independent operational runtime");
+    let restored = RedDBRuntime::with_options(options).expect("");
     let result = restored
         .execute_query("SELECT id, value FROM standard_persistence ORDER BY id")
-        .expect("restored native data")
+        .expect("")
         .result;
     assert_eq!(result.len(), 125);
     for (index, record) in result.records.iter().enumerate() {

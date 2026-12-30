@@ -46,7 +46,7 @@ fn find_row<'a>(records: &'a [UnifiedRecord], name: &str) -> Option<&'a UnifiedR
 fn text(row: &UnifiedRecord, column: &str) -> String {
     match row.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text column `{column}`, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -54,14 +54,14 @@ fn uint(row: &UnifiedRecord, column: &str) -> u64 {
     match row.get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned column `{column}`, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn boolean(row: &UnifiedRecord, column: &str) -> bool {
     match row.get(column) {
         Some(Value::Boolean(value)) => *value,
-        other => panic!("expected bool column `{column}`, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -78,21 +78,16 @@ fn names(records: &[UnifiedRecord]) -> HashSet<String> {
 fn assert_columns(actual: &[String], expected: &[&str]) {
     let actual: HashSet<&str> = actual.iter().map(String::as_str).collect();
     let expected: HashSet<&str> = expected.iter().copied().collect();
-    assert_eq!(
-        actual, expected,
-        "column set must match the typed-relation contract"
-    );
+    assert_eq!(actual, expected);
 }
 
 #[test]
 fn red_vectors_exposes_vector_shaped_columns() {
     let rt = open_runtime();
     exec(&rt, "CREATE VECTOR embeddings DIM 3 METRIC cosine");
-
     let result = select(&rt, "SELECT * FROM red.vectors");
     assert_columns(&result.result.columns, &VECTOR_COLUMNS);
-
-    let row = find_row(&result.result.records, "embeddings").expect("embeddings row");
+    let row = find_row(&result.result.records, "embeddings").expect("");
     assert_eq!(uint(row, "dimensions"), 3);
     assert_eq!(text(row, "metric"), "cosine");
     assert_eq!(text(row, "artifact_state"), "unavailable");
@@ -106,21 +101,11 @@ fn red_vectors_skips_tables_and_graphs() {
     exec(&rt, "CREATE TABLE plain_table (id INT)");
     exec(&rt, "CREATE VECTOR plain_vec DIM 2 METRIC l2");
     exec(&rt, "CREATE GRAPH plain_graph");
-
     let result = select(&rt, "SELECT name FROM red.vectors");
     let names = names(&result.result.records);
-    assert!(
-        names.contains("plain_vec"),
-        "plain_vec missing from red.vectors: {names:?}"
-    );
-    assert!(
-        !names.contains("plain_table"),
-        "red.vectors must not include tables: {names:?}"
-    );
-    assert!(
-        !names.contains("plain_graph"),
-        "red.vectors must not include graphs: {names:?}"
-    );
+    assert!(names.contains("plain_vec"));
+    assert!(!names.contains("plain_table"));
+    assert!(!names.contains("plain_graph"));
 }
 
 #[test]
@@ -139,21 +124,13 @@ fn red_graphs_exposes_graph_shaped_columns() {
         &rt,
         "INSERT INTO tales EDGE (label, from, to) VALUES ('HAS_TRAIT', 'hansel', 'gretel')",
     );
-
     let result = select(&rt, "SELECT * FROM red.graphs");
     assert_columns(&result.result.columns, &GRAPH_COLUMNS);
-
-    let row = find_row(&result.result.records, "tales").expect("tales row");
+    let row = find_row(&result.result.records, "tales").expect("");
     assert_eq!(uint(row, "node_count"), 2);
     assert_eq!(uint(row, "edge_count"), 1);
-    assert!(
-        boolean(row, "supports_viewport"),
-        "graph collections always support the viewport contract"
-    );
-    assert!(
-        boolean(row, "supports_algorithms"),
-        "graph algorithm commands are always available"
-    );
+    assert!(boolean(row, "supports_viewport"));
+    assert!(boolean(row, "supports_algorithms"));
     assert!(!boolean(row, "internal"));
 }
 
@@ -163,21 +140,11 @@ fn red_graphs_skips_tables_and_vectors() {
     exec(&rt, "CREATE TABLE only_table (id INT)");
     exec(&rt, "CREATE VECTOR only_vec DIM 2 METRIC l2");
     exec(&rt, "CREATE GRAPH only_graph");
-
     let result = select(&rt, "SELECT name FROM red.graphs");
     let names = names(&result.result.records);
-    assert!(
-        names.contains("only_graph"),
-        "only_graph missing: {names:?}"
-    );
-    assert!(
-        !names.contains("only_table"),
-        "red.graphs must not include tables: {names:?}"
-    );
-    assert!(
-        !names.contains("only_vec"),
-        "red.graphs must not include vector collections: {names:?}"
-    );
+    assert!(names.contains("only_graph"));
+    assert!(!names.contains("only_table"));
+    assert!(!names.contains("only_vec"));
 }
 
 #[test]
@@ -186,29 +153,15 @@ fn red_vector_and_graph_relations_respect_tenant_scope() {
     exec(&rt, "SET TENANT 'acme'");
     exec(&rt, "CREATE VECTOR acme_vecs DIM 2 METRIC cosine");
     exec(&rt, "CREATE GRAPH acme_graph");
-
     exec(&rt, "SET TENANT 'globex'");
     exec(&rt, "CREATE VECTOR globex_vecs DIM 4 METRIC l2");
     exec(&rt, "CREATE GRAPH globex_graph");
     let vecs = names(&select(&rt, "SELECT name FROM red.vectors").result.records);
-    assert!(
-        vecs.contains("globex_vecs"),
-        "globex sees its own vectors: {vecs:?}"
-    );
-    assert!(
-        !vecs.contains("acme_vecs"),
-        "globex must not see acme's vectors: {vecs:?}"
-    );
-
+    assert!(vecs.contains("globex_vecs"));
+    assert!(!vecs.contains("acme_vecs"));
     let graphs = names(&select(&rt, "SELECT name FROM red.graphs").result.records);
-    assert!(
-        graphs.contains("globex_graph"),
-        "globex sees its own graph: {graphs:?}"
-    );
-    assert!(
-        !graphs.contains("acme_graph"),
-        "globex must not see acme's graph: {graphs:?}"
-    );
+    assert!(graphs.contains("globex_graph"));
+    assert!(!graphs.contains("acme_graph"));
     exec(&rt, "SET TENANT NULL");
     let admin_vecs = names(&select(&rt, "SELECT name FROM red.vectors").result.records);
     assert!(admin_vecs.contains("acme_vecs"));

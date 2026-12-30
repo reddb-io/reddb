@@ -271,13 +271,11 @@ fn assert_missing_retired_proof_is_rejected(path: &Path) {
 fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
     if let Some(path) = std::env::var_os(CHILD) {
         let path = Path::new(&path);
-        let phase = std::env::var("REDDB_LEGACY_GENERATION_PHASE").expect("phase");
-        let runtime = open(path).expect("cold native open");
+        let phase = std::env::var("REDDB_LEGACY_GENERATION_PHASE").expect("");
+        let runtime = open(path).expect("");
         if phase == "before" || phase == "after" {
             assert_rows(&runtime, "original", true);
-            runtime
-                .execute_query("UPDATE records SET payload = 'committed' WHERE id = 1")
-                .expect("confirmed MVCC update");
+            runtime.exec("UPDATE records SET payload = 'committed' WHERE id = 1");
             std::env::set_var(
                 if phase == "before" {
                     "REDDB_TEST_EXIT_BEFORE_CATALOG_ROOT_PUBLICATION"
@@ -287,45 +285,29 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
                 "1",
             );
         } else if let Some(cycle) = phase.strip_prefix("cycle-") {
-            let cycle: usize = cycle.parse().expect("cycle number");
+            let cycle: usize = cycle.parse().expect("");
             let previous = if cycle == 0 {
                 "committed".to_string()
             } else {
                 format!("cycle-{}", cycle - 1)
             };
             assert_rows(&runtime, &previous, cycle.is_multiple_of(2));
-            runtime
-                .execute_query("INSERT INTO records (id,payload) VALUES (1,'forbidden')")
-                .expect_err("UNIQUE survives migration");
-            runtime
-                .execute_query(&format!(
-                    "UPDATE records SET payload = 'cycle-{cycle}' WHERE id = 1"
-                ))
-                .expect("new committed write");
-            runtime
-                .execute_query("INSERT INTO records (id,payload) VALUES (3,'progress')")
-                .expect("new indexed row");
-            runtime
-                .execute_query("DELETE FROM records WHERE id = 3")
-                .expect("delete transient row");
+            runtime.exec_err("INSERT INTO records (id,payload) VALUES (1,'forbidden')");
+            runtime.exec(&format!(
+                "UPDATE records SET payload = 'cycle-{cycle}' WHERE id = 1"
+            ));
+            runtime.exec("INSERT INTO records (id,payload) VALUES (3,'progress')");
+            runtime.exec("DELETE FROM records WHERE id = 3");
             if cycle.is_multiple_of(2) {
-                runtime
-                    .execute_query("DELETE FROM spills")
-                    .expect("retire overflow record");
+                runtime.exec("DELETE FROM spills");
             } else {
-                runtime
-                    .execute_query(&format!(
-                        "INSERT INTO spills (id,payload) VALUES (1,'{}')",
-                        payload()
-                    ))
-                    .expect("recreate overflow record");
+                runtime.exec(&format!(
+                    "INSERT INTO spills (id,payload) VALUES (1,'{}')",
+                    payload()
+                ));
             }
-            runtime
-                .execute_query("VACUUM records")
-                .expect("vacuum MVCC versions");
-            runtime
-                .execute_query("VACUUM spills")
-                .expect("vacuum overflow versions");
+            runtime.exec("VACUUM records");
+            runtime.exec("VACUUM spills");
             assert_rows(
                 &runtime,
                 &format!("cycle-{cycle}"),
@@ -334,29 +316,24 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
         } else {
             assert_rows(&runtime, "committed", true);
         }
-        runtime.checkpoint().expect("publish migrated generation");
+        runtime.checkpoint().expect("");
         std::process::exit(0);
     }
     for phase in ["after", "before", "one-slot"] {
-        let directory = tempfile::tempdir().expect("migration fixture");
+        let directory = tempfile::tempdir().expect("");
         let modern = directory.path().join("modern.rdb");
         seed(&modern);
         {
-            let runtime = open(&modern).expect("seed overflow collection");
-            runtime
-                .execute_query("CREATE TABLE spills (id INT, payload TEXT)")
-                .expect("overflow table");
-            runtime
-                .execute_query(&format!(
-                    "INSERT INTO spills (id,payload) VALUES (1,'{}')",
-                    payload()
-                ))
-                .expect("overflow row");
-            runtime.graceful_shutdown(false).expect("seed checkpoint");
+            let runtime = open(&modern).expect("");
+            runtime.exec("CREATE TABLE spills (id INT, payload TEXT)");
+            runtime.exec(&format!(
+                "INSERT INTO spills (id,payload) VALUES (1,'{}')",
+                payload()
+            ));
+            runtime.graceful_shutdown(false).expect("");
         }
         let legacy = directory.path().join("legacy.rdb");
-        crate::storage::compact::legacy_fixture::rewrite(&modern, &legacy)
-            .expect("construct pre-proof layout");
+        crate::storage::compact::legacy_fixture::rewrite(&modern, &legacy).expect("");
         let previous_pages = owned_pages(&legacy, false);
         run_child(
             &legacy,
@@ -365,11 +342,11 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
         );
         if phase == "one-slot" {
             super::catalog_publication_faults::publish_one_slot(&legacy);
-            let mut bytes = std::fs::read(&legacy).expect("partial publication");
-            let newest = reddb_file::select_paged_superblock(&bytes).expect("newest slot");
+            let mut bytes = std::fs::read(&legacy).expect("");
+            let newest = reddb_file::select_paged_superblock(&bytes).expect("");
             let start = newest.copy_index * reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE;
             bytes[start..start + reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE].fill(0);
-            std::fs::write(&legacy, bytes).expect("lose the newest publication slot");
+            std::fs::write(&legacy, bytes).expect("");
         }
         if phase == "before" {
             owned_pages(&legacy, false);
@@ -385,9 +362,6 @@ fn legacy_native_migration_survives_crash_and_reclaims_verified_generations() {
             run_child(&legacy, &format!("cycle-{cycle}"), 0);
             reused |= !owned_pages(&legacy, true).is_disjoint(&previous_pages);
         }
-        assert!(
-            reused,
-            "retired legacy pages must become reusable after publication fences"
-        );
+        assert!(reused);
     }
 }

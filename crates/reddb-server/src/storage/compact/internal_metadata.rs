@@ -119,7 +119,6 @@ impl Record {
             _ => Err("invalid internal metadata record".into()),
         }
     }
-
     pub fn rewrite(mut self, document: String) -> Result<Vec<u8>> {
         let crate::storage::EntityData::Row(row) = &mut self.entity.data else {
             return Err("physical metadata is not a row".into());

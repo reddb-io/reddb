@@ -81,15 +81,12 @@ impl StorageValueWriter {
             &self.heap_names
         }
     }
-
     pub fn intern_name_bounded(&mut self, name: &str, max_vocab_bytes: usize) -> Option<u32> {
         self.intern_with_limit(name, max_vocab_bytes.min(u16::MAX as usize))
     }
-
     fn intern(&mut self, name: &str) -> Option<u32> {
         self.intern_with_limit(name, u16::MAX as usize)
     }
-
     fn intern_with_limit(&mut self, name: &str, limit: usize) -> Option<u32> {
         let name_bytes = name.as_bytes();
         let name_len = name_bytes.len();
@@ -150,7 +147,6 @@ impl StorageValueWriter {
         }
         Some(offset)
     }
-
     pub fn write(&mut self, out: &mut Vec<u8>, value: &Value) {
         if let Some(mode) = self.compression {
             match value {
@@ -223,7 +219,6 @@ impl StorageValueWriter {
             out.extend_from_slice(&id.to_le_bytes());
         }
     }
-
     fn write_array(&mut self, out: &mut Vec<u8>, items: &[Value]) {
         if let Some((signed, _, _)) = items.first().and_then(number) {
             let mut variable = 0usize;
@@ -340,7 +335,6 @@ pub(super) fn read_array(r: &mut NativeReader<'_, '_>, tag: u8) -> RdbFileResult
 mod tests {
     use super::*;
     use crate::native_value::read_native_value;
-
     #[test]
     fn dense_values_round_trip_using_native_tags_and_never_grow() {
         for value in [
@@ -377,7 +371,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn busy_mirror_reuses_the_native_encoding_starting_at_two_kib() {
         for size in [2047, 2048, 16384] {
@@ -398,19 +391,16 @@ mod tests {
             assert_eq!(fast, expected);
         }
     }
-
     #[test]
     fn storage_value_writer_inline_and_spill_vocab_round_trip() {
         let mut w = StorageValueWriter::default();
         let mut seen = Vec::new();
         for name in ["items", "id", "org_id", "score", "title", "payload"] {
-            let off = w
-                .intern_name_bounded(name, 127)
-                .expect("fits compact budget");
+            let off = w.intern_name_bounded(name, 127).expect("");
             seen.push((name, off));
         }
-        assert!(w.heap_names.is_empty(), "must not spill to heap_names");
-        assert!(w.other.is_none(), "must not allocate HashMap");
+        assert!(w.heap_names.is_empty());
+        assert!(w.other.is_none());
         for (name, expected_off) in &seen {
             assert_eq!(w.intern_name_bounded(name, 127), Some(*expected_off));
         }
@@ -420,13 +410,13 @@ mod tests {
         let decoded = NativeReader::new(&out, &mut pos)
             .with_reference_names(w.names())
             .value()
-            .expect("decode inline rowref");
+            .expect("");
         assert_eq!(decoded, Value::RowRef("items".into(), 42));
         let mut wide = StorageValueWriter::default();
         let mut wide_offsets = Vec::new();
         for i in 0..24 {
             let name = format!("wide_column_identifier_{i:02}");
-            let off = wide.intern(&name).expect("wide intern");
+            let off = wide.intern(&name).expect("");
             wide_offsets.push((name, off));
         }
         assert!(!wide.heap_names.is_empty());
@@ -443,7 +433,7 @@ mod tests {
         let decoded_wide = NativeReader::new(&wide_out, &mut pos)
             .with_reference_names(wide.names())
             .value()
-            .expect("decode spilled rowref");
+            .expect("");
         assert_eq!(
             decoded_wide,
             Value::RowRef("wide_column_identifier_23".into(), 99)

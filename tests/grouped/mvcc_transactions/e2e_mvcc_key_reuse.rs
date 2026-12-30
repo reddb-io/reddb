@@ -27,54 +27,51 @@ fn insert(runtime: &RedDBRuntime, id: i64) -> reddb::RedDBResult<reddb::RuntimeQ
 #[test]
 fn mvcc_releases_committed_update_and_delete_keys() {
     let _connection = Connection::use_id(227801);
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
-    insert(&runtime, 1).expect("initial row");
+    insert(&runtime, 1).expect("");
     runtime.exec("UPDATE records SET id=2,email='email-2' WHERE id=1");
-    insert(&runtime, 1).expect("old primary and unique keys released");
+    insert(&runtime, 1).expect("");
     assert!(insert(&runtime, 2).is_err());
     assert!(runtime
         .execute_query("INSERT INTO records (id,email) VALUES (3,'email-2')")
         .is_err());
     runtime.exec("DELETE FROM records WHERE id=2");
-    insert(&runtime, 2).expect("deleted keys released");
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        2
-    );
+    insert(&runtime, 2).expect("");
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 2);
 }
 
 #[test]
 fn mvcc_releases_aborted_and_own_superseded_keys() {
     let _connection = Connection::use_id(227802);
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     runtime.exec("BEGIN");
-    insert(&runtime, 1).expect("pending insert");
+    insert(&runtime, 1).expect("");
     runtime.exec("ROLLBACK");
-    insert(&runtime, 1).expect("aborted insert releases key");
+    insert(&runtime, 1).expect("");
     runtime.exec("BEGIN");
     runtime.exec("UPDATE records SET id=2,email='email-2' WHERE id=1");
-    insert(&runtime, 1).expect("own superseded key reusable");
+    insert(&runtime, 1).expect("");
     runtime.exec("ROLLBACK");
-    assert!(insert(&runtime, 1).is_err(), "old key restored");
-    insert(&runtime, 2).expect("aborted replacement releases key");
+    assert!(insert(&runtime, 1).is_err());
+    insert(&runtime, 2).expect("");
 }
 
 #[test]
 fn mvcc_savepoint_key_release_preserves_parent_writes() {
     let _connection = Connection::use_id(227803);
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     runtime.exec("BEGIN");
-    insert(&runtime, 1).expect("parent insert");
+    insert(&runtime, 1).expect("");
     runtime.exec("SAVEPOINT s");
     runtime.exec("UPDATE records SET id=2,email='email-2' WHERE id=1");
-    insert(&runtime, 1).expect("own parent key released by child");
+    insert(&runtime, 1).expect("");
     runtime.exec("ROLLBACK TO SAVEPOINT s");
     assert!(insert(&runtime, 1).is_err());
     runtime.exec("SAVEPOINT released");
-    insert(&runtime, 2).expect("child key released");
+    insert(&runtime, 2).expect("");
     runtime.exec("RELEASE SAVEPOINT released");
     runtime.exec("COMMIT");
     assert!(insert(&runtime, 1).is_err());
@@ -84,49 +81,36 @@ fn mvcc_savepoint_key_release_preserves_parent_writes() {
 #[test]
 fn mvcc_key_conflicts_include_invisible_writers_and_future_commits() {
     let _connection = Connection::use_id(227804);
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     runtime.exec("BEGIN");
-    insert(&runtime, 1).expect("writer reserves key");
+    insert(&runtime, 1).expect("");
     set_current_connection_id(227805);
     runtime.exec("BEGIN");
-    assert!(runtime
-        .exec("SELECT * FROM records")
-        .result
-        .records
-        .is_empty());
-    assert!(
-        insert(&runtime, 1).is_err(),
-        "active invisible writer conflicts"
-    );
+    assert!(runtime.rows("SELECT * FROM records").is_empty());
+    assert!(insert(&runtime, 1).is_err());
     set_current_connection_id(227804);
     runtime.exec("ROLLBACK");
-    insert(&runtime, 2).expect("commit newer than reader snapshot");
+    insert(&runtime, 2).expect("");
     set_current_connection_id(227805);
-    assert!(
-        insert(&runtime, 2).is_err(),
-        "new committed key conflicts despite old snapshot"
-    );
-    insert(&runtime, 1).expect("aborted writer no longer conflicts");
+    assert!(insert(&runtime, 2).is_err());
+    insert(&runtime, 1).expect("");
     runtime.exec("COMMIT");
     set_current_connection_id(227804);
     runtime.exec("BEGIN");
     runtime.exec("DELETE FROM records WHERE id=1");
     set_current_connection_id(227805);
-    assert!(
-        insert(&runtime, 1).is_err(),
-        "another writer's pending deletion does not release key"
-    );
+    assert!(insert(&runtime, 1).is_err());
     set_current_connection_id(227804);
     runtime.exec("COMMIT");
     set_current_connection_id(227805);
-    insert(&runtime, 1).expect("committed deletion releases key");
+    insert(&runtime, 1).expect("");
 }
 
 #[test]
 fn mvcc_concurrent_key_admission_has_one_winner() {
     let _connection = Connection::use_id(227806);
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     for key in 1..=32 {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -144,62 +128,49 @@ fn mvcc_concurrent_key_admission_has_one_winner() {
                 .collect();
             workers
                 .into_iter()
-                .map(|worker| worker.join().expect("writer thread"))
+                .map(|worker| worker.join().expect(""))
                 .collect()
         });
-        assert_eq!(
-            outcomes.iter().filter(|success| **success).count(),
-            1,
-            "one admitted writer for key {key}"
-        );
+        assert_eq!(outcomes.iter().filter(|success| **success).count(), 1);
     }
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        32
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 32);
 }
 
 #[test]
 fn mvcc_reused_keys_survive_reopen() {
     let _connection = Connection::use_id(227810);
-    let directory = tempfile::tempdir().expect("temp directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("keys.rdb");
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         schema(&runtime);
-        insert(&runtime, 1).expect("first");
+        insert(&runtime, 1).expect("");
         runtime.exec("UPDATE records SET id=2,email='email-2' WHERE id=1");
-        insert(&runtime, 1).expect("reuse");
+        insert(&runtime, 1).expect("");
         runtime.exec("BEGIN");
-        insert(&runtime, 3).expect("pending");
+        insert(&runtime, 3).expect("");
         runtime.exec("ROLLBACK");
         runtime.exec("BEGIN");
         runtime.exec("UPDATE records SET id=4,email='email-4' WHERE id=1");
         runtime.exec("DELETE FROM records WHERE id=2");
         runtime.exec("ROLLBACK");
-        runtime
-            .db()
-            .flush()
-            .expect("flush excludes aborted versions");
+        runtime.db().flush().expect("");
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     assert!(insert(&runtime, 1).is_err());
     assert!(insert(&runtime, 2).is_err());
-    insert(&runtime, 3).expect("aborted key free after reopen");
-    insert(&runtime, 4).expect("aborted replacement key free after reopen");
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        4
-    );
+    insert(&runtime, 3).expect("");
+    insert(&runtime, 4).expect("");
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 4);
 }
 
 #[test]
 fn mvcc_concurrent_unique_update_and_insert_have_one_winner() {
     let _connection = Connection::use_id(227811);
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     for key in 1..=32 {
-        insert(&runtime, key).expect("initial row");
+        insert(&runtime, key).expect("");
         let barrier = std::sync::Barrier::new(2);
         let successes = std::thread::scope(|scope| {
             let update = scope.spawn(|| {
@@ -221,15 +192,12 @@ fn mvcc_concurrent_unique_update_and_insert_have_one_winner() {
                     ))
                     .is_ok()
             });
-            usize::from(update.join().expect("update writer"))
-                + usize::from(insert.join().expect("insert writer"))
+            usize::from(update.join().expect("")) + usize::from(insert.join().expect(""))
         });
-        assert_eq!(successes, 1, "one writer owns unique email for key {key}");
+        assert_eq!(successes, 1);
         assert_eq!(
             runtime
-                .exec(&format!("SELECT * FROM records WHERE email='shared-{key}'"))
-                .result
-                .records
+                .rows(&format!("SELECT * FROM records WHERE email='shared-{key}'"))
                 .len(),
             1
         );
@@ -239,31 +207,25 @@ fn mvcc_concurrent_unique_update_and_insert_have_one_winner() {
 #[test]
 fn mvcc_on_conflict_reuses_history_and_rejects_active_writer() {
     let _connection = Connection::use_id(227814);
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
-    insert(&runtime, 1).expect("initial row");
+    insert(&runtime, 1).expect("");
     runtime.exec("UPDATE records SET id=2,email='email-2' WHERE id=1");
     let query = "INSERT INTO records (id,email) VALUES (1,'email-1') ON CONFLICT (id) DO NOTHING";
     assert_eq!(runtime.exec(query).affected_rows, 1);
     assert_eq!(runtime.exec(query).affected_rows, 0);
     runtime.exec("BEGIN");
-    insert(&runtime, 3).expect("pending key");
+    insert(&runtime, 3).expect("");
     runtime.exec("SAVEPOINT nested");
     runtime.exec("INSERT INTO records (id,email) VALUES (3,'email-3') ON CONFLICT (id) DO UPDATE SET payload='own update'");
     set_current_connection_id(227815);
     let pending = "INSERT INTO records (id,email) VALUES (3,'email-3') ON CONFLICT (id) DO UPDATE SET payload='replacement'";
-    assert!(
-        runtime.execute_query(pending).is_err(),
-        "cannot update invisible writer"
-    );
+    assert!(runtime.execute_query(pending).is_err());
     set_current_connection_id(227814);
     runtime.exec("ROLLBACK");
     set_current_connection_id(227815);
     assert_eq!(runtime.exec(pending).affected_rows, 1);
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        3
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 3);
 }
 
 #[test]
@@ -271,7 +233,7 @@ fn mvcc_typed_single_and_batch_share_unique_admission() {
     use reddb::application::{CreateRowInput, CreateRowsBatchInput, RuntimeEntityPort};
     use reddb_types::Value;
     let _connection = Connection::use_id(227816);
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     schema(&runtime);
     for key in 1..=32 {
         let barrier = std::sync::Barrier::new(2);
@@ -307,13 +269,10 @@ fn mvcc_typed_single_and_batch_share_unique_admission() {
                 .collect();
             workers
                 .into_iter()
-                .map(|worker| worker.join().expect("typed writer"))
+                .map(|worker| worker.join().expect(""))
                 .collect::<Vec<_>>()
         });
         assert_eq!(outcomes.iter().filter(|success| **success).count(), 1);
     }
-    assert_eq!(
-        runtime.exec("SELECT * FROM records").result.records.len(),
-        32
-    );
+    assert_eq!(runtime.rows("SELECT * FROM records").len(), 32);
 }

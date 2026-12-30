@@ -28,7 +28,6 @@ impl FlagValue {
             FlagValue::Count(n) => n.to_string(),
         }
     }
-
     pub fn is_truthy(&self) -> bool {
         match self {
             FlagValue::Bool(b) => *b,
@@ -73,7 +72,6 @@ impl FlagSchema {
             hidden: false,
         }
     }
-
     pub fn boolean(long: &str) -> Self {
         Self {
             long: long.to_string(),
@@ -87,32 +85,26 @@ impl FlagSchema {
             hidden: false,
         }
     }
-
     pub fn with_short(mut self, short: char) -> Self {
         self.short = Some(short);
         self
     }
-
     pub fn with_description(mut self, desc: &str) -> Self {
         self.description = desc.to_string();
         self
     }
-
     pub fn with_default(mut self, default: &str) -> Self {
         self.default = Some(default.to_string());
         self
     }
-
     pub fn with_choices(mut self, choices: &[&str]) -> Self {
         self.choices = Some(choices.iter().map(|s| s.to_string()).collect());
         self
     }
-
     pub fn required(mut self) -> Self {
         self.required = true;
         self
     }
-
     pub fn hidden(mut self) -> Self {
         self.hidden = true;
         self
@@ -130,7 +122,6 @@ impl CommandPath {
     pub fn is_complete(&self) -> bool {
         self.resource.is_some() && self.verb.is_some()
     }
-
     pub fn canonical(&self) -> String {
         let mut parts = vec![self.domain.clone()];
         if let Some(ref r) = self.resource {
@@ -162,14 +153,12 @@ impl ParsedCommand {
             raw: Vec::new(),
         }
     }
-
     pub fn get_flag(&self, name: &str) -> Option<&str> {
         match self.flags.get(name)? {
             FlagValue::Str(s) => Some(s.as_str()),
             _ => None,
         }
     }
-
     pub fn has_flag(&self, name: &str) -> bool {
         self.flags.get(name).is_some_and(|v| v.is_truthy())
     }
@@ -198,7 +187,6 @@ pub fn global_flags() -> Vec<FlagSchema> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_flag_schema_builder() {
         let flag = FlagSchema::new("output")
@@ -207,7 +195,6 @@ mod tests {
             .with_default("text")
             .with_choices(&["text", "json"])
             .required();
-
         assert_eq!(flag.long, "output");
         assert_eq!(flag.short, Some('o'));
         assert_eq!(flag.description, "Output format");
@@ -219,13 +206,11 @@ mod tests {
         assert!(flag.required);
         assert!(flag.expects_value);
         assert_eq!(flag.value_type, ValueType::String);
-
         let bool_flag = FlagSchema::boolean("verbose").hidden();
         assert_eq!(bool_flag.value_type, ValueType::Bool);
         assert!(!bool_flag.expects_value);
         assert!(bool_flag.hidden);
     }
-
     #[test]
     fn test_flag_value_as_str() {
         assert_eq!(FlagValue::Bool(true).as_str_value(), "true");
@@ -235,7 +220,6 @@ mod tests {
         assert_eq!(FlagValue::Float(2.5).as_str_value(), "2.5");
         assert_eq!(FlagValue::Count(3).as_str_value(), "3");
     }
-
     #[test]
     fn test_flag_value_is_truthy() {
         assert!(FlagValue::Bool(true).is_truthy());
@@ -249,7 +233,6 @@ mod tests {
         assert!(FlagValue::Count(1).is_truthy());
         assert!(!FlagValue::Count(0).is_truthy());
     }
-
     #[test]
     fn test_command_path_canonical() {
         let full = CommandPath {
@@ -258,21 +241,18 @@ mod tests {
             verb: Some("start".into()),
         };
         assert_eq!(full.canonical(), "server/grpc/start");
-
         let partial = CommandPath {
             domain: "query".into(),
             resource: Some("sql".into()),
             verb: None,
         };
         assert_eq!(partial.canonical(), "query/sql");
-
         let domain_only = CommandPath {
             domain: "health".into(),
             ..Default::default()
         };
         assert_eq!(domain_only.canonical(), "health");
     }
-
     #[test]
     fn test_command_path_is_complete() {
         let complete = CommandPath {
@@ -281,51 +261,43 @@ mod tests {
             verb: Some("start".into()),
         };
         assert!(complete.is_complete());
-
         let incomplete = CommandPath {
             domain: "server".into(),
             resource: Some("grpc".into()),
             verb: None,
         };
         assert!(!incomplete.is_complete());
-
         let minimal = CommandPath {
             domain: "health".into(),
             ..Default::default()
         };
         assert!(!minimal.is_complete());
     }
-
     #[test]
     fn test_parsed_command_get_flag() {
         let mut cmd = ParsedCommand::new();
         cmd.flags
             .insert("output".into(), FlagValue::Str("json".into()));
         cmd.flags.insert("verbose".into(), FlagValue::Bool(true));
-
         assert_eq!(cmd.get_flag("output"), Some("json"));
         assert_eq!(cmd.get_flag("verbose"), None);
         assert_eq!(cmd.get_flag("missing"), None);
     }
-
     #[test]
     fn test_parsed_command_has_flag() {
         let mut cmd = ParsedCommand::new();
         cmd.flags.insert("verbose".into(), FlagValue::Bool(true));
         cmd.flags.insert("quiet".into(), FlagValue::Bool(false));
         cmd.flags.insert("count".into(), FlagValue::Count(3));
-
         assert!(cmd.has_flag("verbose"));
         assert!(!cmd.has_flag("quiet"));
         assert!(cmd.has_flag("count"));
         assert!(!cmd.has_flag("missing"));
     }
-
     #[test]
     fn test_global_flags_defined() {
         let flags = global_flags();
         assert!(flags.len() >= 6);
-
         let names: Vec<&str> = flags.iter().map(|f| f.long.as_str()).collect();
         assert!(names.contains(&"json"));
         assert!(names.contains(&"help"));
@@ -333,11 +305,9 @@ mod tests {
         assert!(names.contains(&"output"));
         assert!(names.contains(&"no-color"));
         assert!(names.contains(&"verbose"));
-
         let output = flags.iter().find(|f| f.long == "output").unwrap();
         assert!(output.expects_value);
         assert!(output.choices.is_some());
-
         let help = flags.iter().find(|f| f.long == "help").unwrap();
         assert_eq!(help.short, Some('h'));
         assert!(!help.expects_value);

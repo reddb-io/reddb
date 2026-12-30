@@ -31,7 +31,7 @@ fn duration_units_and_overflow() {
         (Value::text("18446744073709551615s"), None),
         (Value::text("18446744073709551615 seconds"), None),
     ] {
-        assert_eq!(time_bucket_duration(&value), expected, "{value:?}");
+        assert_eq!(time_bucket_duration(&value), expected);
     }
 }
 
@@ -62,7 +62,7 @@ fn timestamp_conversion_and_bounds() {
         (Value::text("100"), None),
         (Value::Null, None),
     ] {
-        assert_eq!(value_to_bucket_timestamp_ns(&value), expected, "{value:?}");
+        assert_eq!(value_to_bucket_timestamp_ns(&value), expected);
     }
 }
 

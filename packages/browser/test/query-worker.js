@@ -1,5 +1,4 @@
 import init, { runConformance, entityTimestamps, runtimeClockValues } from './wasm/conformance.js'
-
 try {
   await init()
   const realNow = Date.now

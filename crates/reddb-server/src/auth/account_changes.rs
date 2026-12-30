@@ -89,9 +89,10 @@ impl AuthStore {
         target: &UserId,
     ) -> Result<(), String> {
         let action = change.action();
-        if !self.check_user_lifecycle_authz(actor, actor_role, action, target) {
-            return Err(format!("policy denied {action} on user:{target}"));
-        }
+        crate::bail_if!(
+            !self.check_user_lifecycle_authz(actor, actor_role, action, target),
+            format!("policy denied {action} on user:{target}")
+        );
         if !self.iam_authorization_enabled() {
             return Ok(());
         }
@@ -116,7 +117,6 @@ impl AuthStore {
             }
         }
     }
-
     pub(super) fn may_give_everything(&self, actor: &UserId, role: Role) -> bool {
         (actor.tenant.is_none()
             && role == Role::Admin
@@ -124,7 +124,6 @@ impl AuthStore {
             || (self.may_manage(actor, role, "policy:put", None)
                 && self.may_manage(actor, role, "policy:attach", None))
     }
-
     fn may_manage(
         &self,
         actor: &UserId,
@@ -143,7 +142,6 @@ impl AuthStore {
         let ctx = self.eval_context_for_principal(actor, role, actor.tenant.clone());
         self.check_policy_authz_with_role(actor, action, &resource, &ctx, role)
     }
-
     fn may_change_group(
         &self,
         actor: &UserId,
@@ -151,9 +149,7 @@ impl AuthStore {
         group: &str,
         action: &str,
     ) -> Result<(), String> {
-        if actor.tenant.is_some() {
-            return Err("groups belong to the whole server; only an administrator without a tenant can change who is in them".to_string());
-        }
+        crate::bail_if!(actor.tenant.is_some(), "groups belong to the whole server; only an administrator without a tenant can change who is in them".to_string());
         if role == Role::Admin && !limits_an_administrator(&self.own_policies(actor)) {
             return Ok(());
         }
@@ -167,17 +163,13 @@ impl AuthStore {
                 policy.id
             ));
         }
-        if policies.is_empty()
+        crate::bail_if!(policies.is_empty()
             && action == "policy:attach"
-            && !self.may_manage(actor, role, action, None)
-        {
-            return Err(format!(
+            && !self.may_manage(actor, role, action, None), format!(
                 "policy denied {action} on policy:*; group `{group}` has no policies yet, but can get any"
             ));
-        }
         Ok(())
     }
-
     fn may_open_account(
         &self,
         actor: &UserId,
@@ -208,22 +200,21 @@ impl AuthStore {
                 && !bans.iter().any(|ban| holds(ban))
         };
         let unlimited = target_role == Role::Admin && !limits_an_administrator(&theirs);
-        if (unlimited || target_role > actor_role) && !everything {
-            return Err(format!(
+        crate::bail_if!((unlimited || target_role > actor_role) && !everything, format!(
                 "policy denied policy:attach on policy:*; user:{target} has fewer limits than user:{actor}"
             ));
-        }
         if everything && actor.tenant.is_some() {
             return Ok(());
         }
         for policy in theirs.iter().filter(|policy| has(policy, Effect::Allow)) {
             let shared = bans.is_empty() && mine.iter().any(|own| own.id == policy.id);
-            if !shared && !self.may_manage(actor, actor_role, "policy:attach", Some(policy)) {
-                return Err(format!(
+            crate::bail_if!(
+                !shared && !self.may_manage(actor, actor_role, "policy:attach", Some(policy)),
+                format!(
                     "policy denied policy:attach on policy:{}, which user:{target} holds",
                     policy.id
-                ));
-            }
+                )
+            );
         }
         let ban = bans
             .iter()
@@ -243,13 +234,11 @@ mod tests {
     use super::super::store::PrincipalRef;
     use super::super::AuthConfig;
     use super::*;
-
     const BOSS: &str = r#"{"effect":"allow","actions":["*"],"resources":["*"]}"#;
     const NARROW: &str = r#"{"effect":"allow","actions":["select"],"resources":["table:plain"]}"#;
     const BAN: &str = r#"{"effect":"deny","actions":["select"],"resources":["table:secret"]}"#;
     const NO_RIGHTS_WORK: &str =
         r#"{"effect":"deny","actions":["policy:*"],"resources":["policy:*"]}"#;
-
     fn people(mode: PolicyEnforcementMode) -> AuthStore {
         let store = AuthStore::new(AuthConfig {
             enabled: true,
@@ -274,8 +263,8 @@ mod tests {
         ] {
             let json = format!(r#"{{"id":"{id}","version":1,"statements":[{rules}]}}"#);
             store
-                .put_policy(Policy::from_json_str(&json).expect("policy"))
-                .expect("put");
+                .put_policy(Policy::from_json_str(&json).expect(""))
+                .expect("");
         }
         let users: [(Option<&str>, &str, Role, &[&str]); 15] = [
             (None, "boss", Role::Admin, &["p_boss"]),
@@ -307,10 +296,10 @@ mod tests {
         for (tenant, name, role, policies) in users {
             store
                 .create_user_in_tenant(tenant, name, "password", role)
-                .expect("user");
+                .expect("");
             for policy in policies {
                 let user = PrincipalRef::User(UserId::from_parts(tenant, name));
-                store.attach_policy(user, policy).expect("attach");
+                store.attach_policy(user, policy).expect("");
             }
         }
         for (group, policy) in [
@@ -320,11 +309,10 @@ mod tests {
         ] {
             store
                 .attach_policy(PrincipalRef::Group(group.into()), policy)
-                .expect("attach to a group");
+                .expect("");
         }
         store
     }
-
     fn may(store: &AuthStore, actor: &str, change: AccountChange<'_>, target: &str) -> bool {
         let id = |name: &str| match name.split_once('/') {
             Some((tenant, name)) => UserId::scoped(tenant, name),
@@ -334,13 +322,11 @@ mod tests {
             .authorize_account_change(&id(actor), Role::Admin, change, &id(target))
             .is_ok()
     }
-
     const OPENING: [AccountChange<'static>; 3] = [
         AccountChange::Password,
         AccountChange::CreateKey,
         AccountChange::Enable,
     ];
-
     #[test]
     fn nobody_opens_an_account_with_more_rights() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
@@ -361,15 +347,10 @@ mod tests {
                 ("narrow", "narrow", true),
                 ("banned", "banned", true),
             ] {
-                assert_eq!(
-                    may(&store, actor, change, target),
-                    expected,
-                    "{actor}, {change:?}, {target}"
-                );
+                assert_eq!(may(&store, actor, change, target), expected);
             }
         }
     }
-
     #[test]
     fn a_ban_on_accounts_holds_for_keys() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
@@ -383,11 +364,10 @@ mod tests {
             AccountChange::JoinGroup("readers"),
             AccountChange::LeaveGroup("bans"),
         ] {
-            assert!(!may(&store, "no_users", change, "nobody"), "{change:?}");
+            assert!(!may(&store, "no_users", change, "nobody"));
         }
         assert!(may(&store, "narrow", AccountChange::RevokeKey, "rich"));
     }
-
     #[test]
     fn only_who_may_attach_any_policy_creates_an_administrator_without_limits() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
@@ -399,13 +379,13 @@ mod tests {
             ("free", true),
         ] {
             let made = AccountChange::Create(Role::Admin);
-            assert_eq!(may(&store, actor, made, "new"), expected, "{actor}");
+            assert_eq!(may(&store, actor, made, "new"), expected);
             for role in [Role::Read, Role::Write] {
                 assert!(may(&store, actor, AccountChange::Create(role), "new"));
             }
         }
         let waiting = PrincipalRef::User(UserId::platform("waiting"));
-        store.attach_policy(waiting, "p_boss").expect("attach");
+        store.attach_policy(waiting, "p_boss").expect("");
         assert!(!may(
             &store,
             "narrow",
@@ -419,7 +399,6 @@ mod tests {
             "waiting"
         ));
     }
-
     #[test]
     fn groups_ask_like_attach_and_detach() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
@@ -442,14 +421,9 @@ mod tests {
             ("free", leave("bans"), true),
             ("acme/lead", join("readers"), false),
         ] {
-            assert_eq!(
-                may(&store, actor, change, actor),
-                expected,
-                "{actor}, {change:?}"
-            );
+            assert_eq!(may(&store, actor, change, actor), expected);
         }
     }
-
     #[test]
     fn an_administrator_of_a_tenant_stays_in_it() {
         for mode in [
@@ -474,7 +448,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn who_has_limits_gets_no_administrator_of_a_tenant_without_limits() {
         for mode in [
@@ -489,10 +462,10 @@ mod tests {
             ] {
                 store
                     .create_user_in_tenant(Some("acme"), name, "password", Role::Admin)
-                    .expect("user");
+                    .expect("");
                 for policy in policies {
                     let user = PrincipalRef::User(UserId::scoped("acme", name));
-                    store.attach_policy(user, policy).expect("attach");
+                    store.attach_policy(user, policy).expect("");
                 }
             }
             for (actor, expected) in [
@@ -506,34 +479,24 @@ mod tests {
                 ("acme/banned", false),
             ] {
                 let create = AccountChange::Create(Role::Admin);
-                assert_eq!(
-                    may(&store, actor, create, "acme/new"),
-                    expected,
-                    "{mode:?}, {actor}"
-                );
+                assert_eq!(may(&store, actor, create, "acme/new"), expected);
                 for change in OPENING {
-                    assert_eq!(
-                        may(&store, actor, change, "acme/lead2"),
-                        expected,
-                        "{mode:?}, {actor}, {change:?}"
-                    );
+                    assert_eq!(may(&store, actor, change, "acme/lead2"), expected);
                 }
             }
         }
     }
-
     #[test]
     fn a_ban_counts_where_the_role_opens_the_rest() {
         let store = people(PolicyEnforcementMode::LegacyRbac);
         for change in OPENING {
-            assert!(may(&store, "narrow", change, "nobody"), "{change:?}");
-            assert!(!may(&store, "narrow", change, "free"), "{change:?}");
-            assert!(!may(&store, "banned", change, "nobody"), "{change:?}");
-            assert!(may(&store, "helper", change, "rich"), "{change:?}");
-            assert!(may(&store, "free", change, "boss"), "{change:?}");
+            assert!(may(&store, "narrow", change, "nobody"));
+            assert!(!may(&store, "narrow", change, "free"));
+            assert!(!may(&store, "banned", change, "nobody"));
+            assert!(may(&store, "helper", change, "rich"));
+            assert!(may(&store, "free", change, "boss"));
         }
     }
-
     #[test]
     fn a_ban_on_one_account_is_not_avoided_through_another_administrator() {
         for mode in [
@@ -556,50 +519,49 @@ mod tests {
                 let id = format!("p_keep_{}", tenant.unwrap_or("boss"));
                 let json = format!(r#"{{"id":"{id}","version":1,"statements":[{rules}]}}"#);
                 store
-                    .put_policy(Policy::from_json_str(&json).expect("policy"))
-                    .expect("put");
+                    .put_policy(Policy::from_json_str(&json).expect(""))
+                    .expect("");
                 for name in ["kept_from", "only_bans"] {
                     store
                         .create_user_in_tenant(tenant, name, "password", Role::Admin)
-                        .expect("user");
+                        .expect("");
                 }
                 let attach = |name: &str, policy: &str| {
                     let user = PrincipalRef::User(UserId::from_parts(tenant, name));
-                    store.attach_policy(user, policy).expect("attach");
+                    store.attach_policy(user, policy).expect("");
                 };
                 attach("kept_from", &id);
                 attach("only_bans", "p_no_rights_work");
                 let full = |name: &str| tenant.map_or(name.to_string(), |t| format!("{t}/{name}"));
                 let (actor, other) = (full("kept_from"), full("only_bans"));
                 for change in OPENING {
-                    assert!(!may(&store, &actor, change, &other), "{mode:?}, {change:?}");
+                    assert!(!may(&store, &actor, change, &other));
                 }
                 let made = full("made");
                 let create = AccountChange::Create;
-                assert!(!may(&store, &actor, create(Role::Admin), &made), "{mode:?}");
-                assert!(may(&store, &actor, create(Role::Write), &made), "{mode:?}");
+                assert!(!may(&store, &actor, create(Role::Admin), &made));
+                assert!(may(&store, &actor, create(Role::Write), &made));
                 assert!(may(&store, &actor, AccountChange::Password, &actor));
             }
         }
     }
-
     #[test]
     fn nobody_opens_an_account_with_a_higher_role() {
         let store = people(PolicyEnforcementMode::PolicyOnly);
         let json = r#"{"id":"p_users","version":1,"statements":[{"effect":"allow","actions":["user:*"],"resources":["*"]}]}"#;
         store
-            .put_policy(Policy::from_json_str(json).expect("policy"))
-            .expect("put");
+            .put_policy(Policy::from_json_str(json).expect(""))
+            .expect("");
         let clerk = PrincipalRef::User(UserId::platform("nobody"));
-        store.attach_policy(clerk, "p_users").expect("attach");
+        store.attach_policy(clerk, "p_users").expect("");
         store
             .create_user("only_bans", "password", Role::Admin)
-            .expect("user");
+            .expect("");
         let limited = PrincipalRef::User(UserId::platform("only_bans"));
-        store.attach_policy(limited, "p_ban").expect("attach");
+        store.attach_policy(limited, "p_ban").expect("");
         store
             .create_user("plain", "password", Role::Write)
-            .expect("user");
+            .expect("");
         let try_it = |change, target: &str| {
             store
                 .authorize_account_change(
@@ -611,13 +573,12 @@ mod tests {
                 .is_ok()
         };
         for change in OPENING {
-            assert!(!try_it(change, "only_bans"), "{change:?}");
-            assert!(try_it(change, "plain"), "{change:?}");
+            assert!(!try_it(change, "only_bans"));
+            assert!(try_it(change, "plain"));
         }
         assert!(!try_it(AccountChange::Create(Role::Admin), "made"));
         assert!(try_it(AccountChange::Create(Role::Write), "made"));
     }
-
     #[test]
     fn before_the_first_policy_the_role_decides() {
         let store = AuthStore::new(AuthConfig {
@@ -629,7 +590,7 @@ mod tests {
             ("second", Role::Admin),
             ("ana", Role::Read),
         ] {
-            store.create_user(name, "password", role).expect("user");
+            store.create_user(name, "password", role).expect("");
         }
         for change in OPENING {
             assert!(may(&store, "second", change, "root"));
@@ -654,7 +615,6 @@ mod tests {
         );
         assert!(denied.is_err());
     }
-
     #[test]
     fn a_grant_passes_on_only_what_the_administrator_has() {
         use crate::auth::privileges::{Action, GrantPrincipal, Resource};
@@ -676,7 +636,7 @@ mod tests {
                 false,
                 None,
             );
-            assert_eq!(granted.is_ok(), expected, "{granter}, {table}: {granted:?}");
+            assert_eq!(granted.is_ok(), expected);
         }
     }
 }

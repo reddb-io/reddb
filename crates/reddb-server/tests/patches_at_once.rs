@@ -14,7 +14,7 @@ fn number(value: Option<&Value>) -> i64 {
         Some(Value::Integer(number)) => *number,
         Some(Value::UnsignedInteger(number)) => *number as i64,
         Some(Value::Float(number)) => *number as i64,
-        other => panic!("no number: {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -26,19 +26,19 @@ fn each_database(
     test: impl Fn(&RedDBRuntime, &str) -> Vec<String>,
     after: impl Fn(&RedDBRuntime, &str) -> Vec<String>,
 ) {
-    let memory = RedDBRuntime::in_memory().expect("runtime");
+    let memory = RedDBRuntime::in_memory().expect("");
     let mut wrong = test(&memory, "in memory");
     wrong.extend(after(&memory, "in memory"));
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(folder.path().join("data.rdb"));
     {
-        let files = RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let files = RedDBRuntime::with_options(options.clone()).expect("");
         wrong.extend(test(&files, "on disk"));
         wrong.extend(after(&files, "on disk"));
     }
-    let files = RedDBRuntime::with_options(options).expect("runtime");
+    let files = RedDBRuntime::with_options(options).expect("");
     wrong.extend(after(&files, "after a restart"));
-    assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
+    assert!(wrong.is_empty());
 }
 
 fn count(runtime: &RedDBRuntime, place: &str, condition: &str, expected: usize) -> Vec<String> {
@@ -70,9 +70,9 @@ fn fill(runtime: &RedDBRuntime, setup: &[String], wanted: fn(&EntityData) -> boo
     for sql in setup {
         run(runtime, sql);
     }
-    let page = runtime.scan_collection("t", None, 10).expect("scan");
+    let page = runtime.scan_collection("t", None, 10).expect("");
     let found = page.items.iter().find(|item| wanted(&item.data));
-    found.expect("an entity").id
+    found.expect("").id
 }
 
 fn patch(runtime: &RedDBRuntime, id: EntityId, payload: &str) -> Result<(), String> {
@@ -107,8 +107,8 @@ fn read_sql(runtime: &RedDBRuntime, _: EntityId) -> Vec<i64> {
 }
 
 fn read_properties(runtime: &RedDBRuntime, id: EntityId) -> Vec<i64> {
-    let entity = runtime.get_collection_entity("t", id).expect("read");
-    let entity = entity.expect("it is there");
+    let entity = runtime.get_collection_entity("t", id).expect("");
+    let entity = entity.expect("");
     let properties = match &entity.data {
         EntityData::Node(node) => &node.properties,
         EntityData::Edge(edge) => &edge.properties,
@@ -121,12 +121,12 @@ fn read_properties(runtime: &RedDBRuntime, id: EntityId) -> Vec<i64> {
 
 fn read_metadata(runtime: &RedDBRuntime, id: EntityId) -> Vec<i64> {
     let metadata = runtime.db().store().get_metadata("t", id);
-    let metadata = metadata.expect("metadata");
+    let metadata = metadata.expect("");
     (0..CLIENTS)
         .map(|i| match metadata.get(&format!("f{i}")) {
             Some(MetadataValue::Int(number)) => *number,
             Some(MetadataValue::Float(number)) => *number as i64,
-            other => panic!("no number: {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
@@ -155,7 +155,7 @@ fn check(
                 .collect();
             clients
                 .into_iter()
-                .map(|client| client.join().expect("client"))
+                .map(|client| client.join().expect(""))
                 .collect()
         });
         let found = read(runtime, id);
@@ -366,7 +366,7 @@ fn vectors() {
             matches!(data, EntityData::Vector(_))
         });
         let zeros = fields(|i| format!("\"f{i}\": 0"));
-        patch(runtime, id, &format!("{{\"metadata\": {{{zeros}}}}}")).expect("start");
+        patch(runtime, id, &format!("{{\"metadata\": {{{zeros}}}}}")).expect("");
         let change = |i: usize, value: i64, _: i64| {
             let payload = format!(r#"{{"metadata": {{"f{i}": {value}}}}}"#);
             patch(runtime, id, &payload).map(|()| value)
@@ -385,9 +385,9 @@ fn beside_a_delete(create: &str, insert: fn(i64) -> String, payload: fn(usize, i
         let mut rows_left = 0;
         for id in 1..=ROUNDS * 4 {
             run(runtime, &insert(id));
-            let page = runtime.scan_collection("t", None, 1000).expect("scan");
+            let page = runtime.scan_collection("t", None, 1000).expect("");
             let last = page.items.iter().map(|item| item.id).max();
-            let entity = last.expect("the new row");
+            let entity = last.expect("");
             let start = Barrier::new(4);
             let (deleted, patched) = std::thread::scope(|scope| {
                 let patches: Vec<_> = (0..3)
@@ -406,10 +406,10 @@ fn beside_a_delete(create: &str, insert: fn(i64) -> String, payload: fn(usize, i
                         id: entity,
                     })
                 });
-                let deleted = delete.join().expect("client");
+                let deleted = delete.join().expect("");
                 let patched: Vec<_> = patches
                     .into_iter()
-                    .map(|patch| patch.join().expect("client"))
+                    .map(|patch| patch.join().expect(""))
                     .collect();
                 (deleted, patched)
             });

@@ -4,10 +4,7 @@ use crate::common::*;
 fn server_does_not_redeclare_physical_metadata_core_json_format() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/physical/json_codec.rs"));
-    let server_non_test = server
-        .split("#[cfg(test)]")
-        .next()
-        .expect("physical/json_codec.rs has non-test source");
+    let server_non_test = server.split("#[cfg(test)]").next().expect("");
     let mut file = read(root.join("crates/reddb-file/src/physical_metadata.rs"));
     file.push_str(&read(
         root.join("crates/reddb-file/src/physical_metadata/json_helpers.rs"),
@@ -15,7 +12,6 @@ fn server_does_not_redeclare_physical_metadata_core_json_format() {
     file.push_str(&read(
         root.join("crates/reddb-file/src/physical_metadata/hypertable_codec.rs"),
     ));
-
     for forbidden in [
         "\"collection_roots\"",
         "\"free_set\"",
@@ -41,12 +37,8 @@ fn server_does_not_redeclare_physical_metadata_core_json_format() {
         "unsupported manifest event kind",
         "superblock.roots",
     ] {
-        assert!(
-            !server_non_test.contains(forbidden),
-            "physical metadata JSON field contract belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!server_non_test.contains(forbidden));
     }
-
     for required in [
         "encode_physical_superblock_json",
         "decode_physical_superblock_json",
@@ -76,12 +68,8 @@ fn server_does_not_redeclare_physical_metadata_core_json_format() {
         "\"columnar_page\"",
         "\"page_id\"",
     ] {
-        assert!(
-            file.contains(required),
-            "reddb-file should own physical metadata JSON contract {required}"
-        );
+        assert!(file.contains(required));
     }
-
     for required in [
         "reddb_file::encode_physical_superblock_json",
         "reddb_file::decode_physical_superblock_json",
@@ -103,10 +91,7 @@ fn server_does_not_redeclare_physical_metadata_core_json_format() {
         "reddb_file::decode_persisted_physical_hypertable_json",
         "file_json_to_server_json",
     ] {
-        assert!(
-            server.contains(required),
-            "server physical JSON codec should delegate through {required}"
-        );
+        assert!(server.contains(required));
     }
 }
 
@@ -116,7 +101,6 @@ fn server_uses_reddb_file_for_physical_metadata_paths() {
     let text = read(root.join("crates/reddb-server/src/physical/metadata_file.rs"));
     let registry =
         read(root.join("crates/reddb-server/src/storage/unified/devx/reddb/impl_registry.rs"));
-
     for forbidden in [
         ".meta.json",
         ".meta.rdbx",
@@ -124,12 +108,8 @@ fn server_uses_reddb_file_for_physical_metadata_paths() {
         ".export.",
         "sanitize_export_name",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "physical metadata filename contracts belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
-
     for required in [
         "reddb_file::layout::physical_metadata_json_path",
         "reddb_file::layout::physical_metadata_binary_path",
@@ -142,10 +122,7 @@ fn server_uses_reddb_file_for_physical_metadata_paths() {
         "reddb_file::write_physical_metadata_binary_document",
         "reddb_file::copy_physical_metadata_binary_to_journal",
     ] {
-        assert!(
-            text.contains(required),
-            "physical metadata pathing should route through {required}"
-        );
+        assert!(text.contains(required));
     }
     for forbidden in [
         "fs::read_dir",
@@ -153,19 +130,10 @@ fn server_uses_reddb_file_for_physical_metadata_paths() {
         "fs::copy(",
         "fs::remove_file(path)",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "physical metadata journal discovery/pruning belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
-    assert!(
-        registry.contains("reddb_file::copy_physical_export_data_file"),
-        "physical export data-file copy should route through reddb-file"
-    );
-    assert!(
-        !registry.contains("fs::copy(path, &export_data_path)"),
-        "physical export data-file copy belongs in reddb-file"
-    );
+    assert!(registry.contains("reddb_file::copy_physical_export_data_file"));
+    assert!(!registry.contains("fs::copy(path, &export_data_path)"));
 }
 
 #[test]
@@ -173,10 +141,7 @@ fn server_does_not_own_physical_metadata_document_codec() {
     let root = repo_root();
     let text = read(root.join("crates/reddb-server/src/physical/metadata_file.rs"));
     let json_codec = read(root.join("crates/reddb-server/src/physical/json_codec.rs"));
-    let json_codec_non_test = json_codec
-        .split("#[cfg(test)]")
-        .next()
-        .expect("json_codec.rs has non-test source");
+    let json_codec_non_test = json_codec.split("#[cfg(test)]").next().expect("");
     let catalog_codec = read(root.join("crates/reddb-engine/src/catalog/codec.rs"));
     let runtime_codecs = format!("{json_codec_non_test}\n{catalog_codec}");
     assert!(json_codec_non_test.contains("pub(super) use reddb_engine::catalog::codec::*;"));
@@ -191,7 +156,6 @@ fn server_does_not_own_physical_metadata_document_codec() {
         assert!(catalog_codec.contains(&format!("pub fn {moved}")));
     }
     let file = read(root.join("crates/reddb-file/src/physical_metadata.rs"));
-
     for forbidden in [
         "fs::read_to_string(path)",
         "fs::read(path)",
@@ -211,12 +175,8 @@ fn server_does_not_own_physical_metadata_document_codec() {
         "json_required(object, \"superblock\")",
         "json_required(object, \"snapshots\")",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "physical metadata document codec belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
-
     for required in [
         "PhysicalMetadataDocumentEnvelope",
         "encode_physical_metadata_document_root_json",
@@ -272,12 +232,8 @@ fn server_does_not_own_physical_metadata_document_codec() {
         "\"analytics_config\".to_string()",
         "\"table_def\".to_string()",
     ] {
-        assert!(
-            file.contains(required),
-            "reddb-file should own physical metadata document root {required}"
-        );
+        assert!(file.contains(required));
     }
-
     for forbidden in [
         "\"durability_mode\".to_string()",
         "\"group_commit_window_ms\".to_string()",
@@ -321,12 +277,8 @@ fn server_does_not_own_physical_metadata_document_codec() {
         "\"table_def\".to_string()",
         "expect_object(value, \"collection_contract\")",
     ] {
-        assert!(
-            !runtime_codecs.contains(forbidden),
-            "physical metadata fragment codec belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!runtime_codecs.contains(forbidden));
     }
-
     for required in [
         "encode_physical_schema_manifest_json",
         "decode_physical_schema_manifest_json",
@@ -357,10 +309,7 @@ fn server_does_not_own_physical_metadata_document_codec() {
         "collection_contract_to_persisted",
         "collection_contract_from_persisted",
     ] {
-        assert!(
-            runtime_codecs.contains(required),
-            "runtime physical metadata adapters should route through {required}"
-        );
+        assert!(runtime_codecs.contains(required));
     }
 }
 
@@ -369,39 +318,27 @@ fn server_does_not_own_physical_manifest_block_reference_contract() {
     let root = repo_root();
     let helpers = read(root.join("crates/reddb-server/src/physical/helpers.rs"));
     let file_types = read(root.join("crates/reddb-file/src/physical_metadata/types.rs"));
-
     for forbidden in [
         "fn manifest_block_reference",
         "checksum: ((root as u128) << 64) | sequence as u128",
         "\"__system__\".to_string()",
         "format!(\"superblock:{sequence}\")",
     ] {
-        assert!(
-            !helpers.contains(forbidden),
-            "physical manifest reference contracts belong in reddb-file, found {forbidden:?}"
-        );
+        assert!(!helpers.contains(forbidden));
     }
-
     for required in [
         "reddb_file::physical_manifest_block_reference",
         "reddb_file::physical_superblock_checkpoint_event",
     ] {
-        assert!(
-            helpers.contains(required),
-            "server physical metadata helpers should route through {required}"
-        );
+        assert!(helpers.contains(required));
     }
-
     for required in [
         "pub const PHYSICAL_SYSTEM_COLLECTION",
         "pub fn physical_manifest_block_reference",
         "pub fn physical_superblock_object_key",
         "pub fn physical_superblock_checkpoint_event",
     ] {
-        assert!(
-            file_types.contains(required),
-            "reddb-file should own physical manifest reference helper {required}"
-        );
+        assert!(file_types.contains(required));
     }
 }
 
@@ -411,7 +348,6 @@ fn server_does_not_redeclare_shm_file_format() {
     let text = read(root.join("crates/reddb-server/src/physical/shm.rs"));
     let file_layout = read(root.join("crates/reddb-file/src/layout.rs"));
     let file_shm = read(root.join("crates/reddb-file/src/shm.rs"));
-
     for forbidden in [
         "<data>.shm",
         "pub const SHM_MAGIC",
@@ -424,30 +360,20 @@ fn server_does_not_redeclare_shm_file_format() {
         ".encode()",
         "ShmHeader::decode",
     ] {
-        assert!(
-            !text.contains(forbidden),
-            "SHM binary file format belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!text.contains(forbidden));
     }
     assert!(
         file_layout.contains("pub fn shm_path")
             && file_layout.contains("SHM_FILE_SUFFIX")
-            && file_shm.contains("layout::shm_path"),
-        "reddb-file should own both SHM path and binary file contracts"
+            && file_shm.contains("layout::shm_path")
     );
-    assert!(
-        text.contains("pub use reddb_file::{ShmHeader"),
-        "server should reexport the SHM file contract from reddb-file"
-    );
+    assert!(text.contains("pub use reddb_file::{ShmHeader"));
     for required in [
         "reddb_file::initialize_shm_file",
         "reddb_file::read_shm_header_from_file",
         "reddb_file::write_shm_header_to_file",
     ] {
-        assert!(
-            text.contains(required),
-            "server SHM runtime should route file-format operations through {required}"
-        );
+        assert!(text.contains(required));
     }
 }
 
@@ -455,12 +381,8 @@ fn server_does_not_redeclare_shm_file_format() {
 fn server_does_not_own_spill_file_format() {
     let root = repo_root();
     let server = read(root.join("crates/reddb-server/src/storage/cache/spill.rs"));
-    let server_non_test = server
-        .split("#[cfg(test)]")
-        .next()
-        .expect("spill.rs has non-test source");
+    let server_non_test = server.split("#[cfg(test)]").next().expect("");
     let file = read(root.join("crates/reddb-file/src/spill.rs"));
-
     for forbidden in [
         "reddb-spill",
         "e == \"spill\"",
@@ -474,12 +396,8 @@ fn server_does_not_own_spill_file_format() {
         "wrapping_add(b as u32)",
         "crc32::crc32",
     ] {
-        assert!(
-            !server_non_test.contains(forbidden),
-            "spill file frame belongs in reddb-file, found {forbidden:?}"
-        );
+        assert!(!server_non_test.contains(forbidden));
     }
-
     for required in [
         "DEFAULT_SPILL_DIR_NAME",
         "SPILL_FILE_EXTENSION",
@@ -491,12 +409,8 @@ fn server_does_not_own_spill_file_format() {
         "decode_spill_file_frame",
         "spill_file_name",
     ] {
-        assert!(
-            file.contains(required),
-            "reddb-file should own spill contract {required}"
-        );
+        assert!(file.contains(required));
     }
-
     assert!(server_non_test.contains("reddb_file::default_spill_dir"));
     assert!(server_non_test.contains("reddb_file::is_spill_file_path"));
     assert!(server_non_test.contains("reddb_file::encode_spill_file_frame"));

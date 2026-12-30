@@ -228,7 +228,6 @@ impl ParseError {
             }
         }
     }
-
     pub fn format_json(&self) -> String {
         let escape = |s: &str| -> String {
             s.replace('\\', "\\\\")
@@ -236,7 +235,6 @@ impl ParseError {
                 .replace('\n', "\\n")
                 .replace('\t', "\\t")
         };
-
         match self {
             ParseError::UnknownFlag { flag, suggestions } => {
                 let suggestions_json: Vec<String> = suggestions
@@ -351,7 +349,6 @@ impl ParseError {
             }
         }
     }
-
     pub fn is_info(&self) -> bool {
         matches!(
             self,
@@ -377,7 +374,6 @@ pub fn suggest(input: &str, candidates: &[&str], max_results: usize) -> Vec<Stri
         .map(|&c| (levenshtein(input, c), c))
         .filter(|(d, _)| *d <= threshold)
         .collect();
-
     scored.sort_by_key(|(d, _)| *d);
     scored
         .into_iter()
@@ -389,29 +385,24 @@ pub fn suggest(input: &str, candidates: &[&str], max_results: usize) -> Vec<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_levenshtein_identical() {
         assert_eq!(levenshtein("hello", "hello"), 0);
     }
-
     #[test]
     fn test_levenshtein_one_char() {
         assert_eq!(levenshtein("cat", "hat"), 1);
     }
-
     #[test]
     fn test_levenshtein_transposition() {
         assert_eq!(levenshtein("ab", "ba"), 2);
     }
-
     #[test]
     fn test_levenshtein_empty() {
         assert_eq!(levenshtein("", "abc"), 3);
         assert_eq!(levenshtein("xyz", ""), 3);
         assert_eq!(levenshtein("", ""), 0);
     }
-
     #[test]
     fn test_suggest_finds_close_match() {
         let candidates = &["json", "yaml", "text"];
@@ -419,21 +410,18 @@ mod tests {
         assert!(!results.is_empty());
         assert_eq!(results[0], "json");
     }
-
     #[test]
     fn test_suggest_no_match_too_far() {
         let candidates = &["json", "yaml", "text"];
         let results = suggest("zzzzzzzzz", candidates, 3);
         assert!(results.is_empty());
     }
-
     #[test]
     fn test_suggest_respects_max_results() {
         let candidates = &["scan", "span", "stan", "plan", "swan"];
         let results = suggest("sca", candidates, 2);
         assert!(results.len() <= 2);
     }
-
     #[test]
     fn test_format_unknown_flag() {
         let err = ParseError::UnknownFlag {
@@ -445,7 +433,6 @@ mod tests {
         assert!(msg.contains("--jsno"));
         assert!(msg.contains("--json"));
     }
-
     #[test]
     fn test_format_unknown_command() {
         let err = ParseError::UnknownCommand {
@@ -457,7 +444,6 @@ mod tests {
         assert!(msg.contains("serv start"));
         assert!(msg.contains("server"));
     }
-
     #[test]
     fn test_format_invalid_choice() {
         let err = ParseError::InvalidChoice {
@@ -473,7 +459,6 @@ mod tests {
         assert!(msg.contains("json"));
         assert!(msg.contains("yaml"));
     }
-
     #[test]
     fn test_is_info_for_help() {
         let err = ParseError::HelpRequested {
@@ -481,7 +466,6 @@ mod tests {
         };
         assert!(err.is_info());
     }
-
     #[test]
     fn test_is_info_for_version() {
         let err = ParseError::VersionRequested {
@@ -489,25 +473,21 @@ mod tests {
         };
         assert!(err.is_info());
     }
-
     #[test]
     fn test_is_info_false_for_real_errors() {
         let err = ParseError::Other("something went wrong".to_string());
         assert!(!err.is_info());
-
         let err = ParseError::MissingRequired {
             flag: "--target".to_string(),
         };
         assert!(!err.is_info());
     }
-
     #[test]
     fn test_display_delegates_to_format_human() {
         let err = ParseError::Other("boom".to_string());
         let display = format!("{}", err);
         assert_eq!(display, err.format_human());
     }
-
     #[test]
     fn test_format_json_unknown_flag() {
         let err = ParseError::UnknownFlag {
@@ -519,7 +499,6 @@ mod tests {
         assert!(json.contains("\"flag\":\"--jsno\""));
         assert!(json.contains("\"--json\""));
     }
-
     #[test]
     fn test_format_json_escapes_special_chars() {
         let err = ParseError::Other("line1\nline2\t\"quoted\"".to_string());

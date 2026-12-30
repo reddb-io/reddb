@@ -16,9 +16,9 @@ fn run_with_large_stack(name: &str, f: fn()) {
         .name(name.to_string())
         .stack_size(16 * 1024 * 1024)
         .spawn(f)
-        .expect("spawn materialized view atomic refresh test")
+        .expect("")
         .join()
-        .expect("materialized view atomic refresh test panicked");
+        .expect("");
 }
 
 #[test]
@@ -30,7 +30,7 @@ fn refresh_writes_through_backing_collection_and_scrapes_live_count() {
 }
 
 fn refresh_writes_through_backing_collection_and_scrapes_live_count_impl() {
-    let rt = RedDBRuntime::in_memory().expect("rt");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE TABLE orders (id INT, total INT, status TEXT)");
     exec(
         &rt,
@@ -50,9 +50,9 @@ fn refresh_writes_through_backing_collection_and_scrapes_live_count_impl() {
         .materialized_view_metadata()
         .into_iter()
         .find(|m| m.name == "paid_orders")
-        .expect("metadata before refresh")
+        .expect("")
         .current_row_count;
-    assert_eq!(pre_count, 0, "live scrape: empty backing = 0 rows");
+    assert_eq!(pre_count, 0);
     exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
     let post = exec(&rt, "SELECT * FROM paid_orders");
     assert_eq!(post.result.records.len(), 2);
@@ -60,12 +60,9 @@ fn refresh_writes_through_backing_collection_and_scrapes_live_count_impl() {
         .materialized_view_metadata()
         .into_iter()
         .find(|m| m.name == "paid_orders")
-        .expect("metadata after refresh")
+        .expect("")
         .current_row_count;
-    assert_eq!(
-        post_count, 2,
-        "live scrape reflects backing-collection count"
-    );
+    assert_eq!(post_count, 2);
     exec(
         &rt,
         "INSERT INTO orders (id, total, status) VALUES (4, 400, 'paid')",
@@ -77,7 +74,7 @@ fn refresh_writes_through_backing_collection_and_scrapes_live_count_impl() {
         .materialized_view_metadata()
         .into_iter()
         .find(|m| m.name == "paid_orders")
-        .expect("metadata after 2nd refresh")
+        .expect("")
         .current_row_count;
     assert_eq!(next_count, 3);
 }
@@ -91,7 +88,7 @@ fn concurrent_reader_sees_old_or_new_never_partial() {
 }
 
 fn concurrent_reader_sees_old_or_new_never_partial_impl() {
-    let rt = Arc::new(RedDBRuntime::in_memory().expect("rt"));
+    let rt = Arc::new(RedDBRuntime::in_memory().expect(""));
     exec(&rt, "CREATE TABLE src (id INT, flag INT)");
     let mut values = String::new();
     let initial: i32 = 250;
@@ -118,7 +115,6 @@ fn concurrent_reader_sees_old_or_new_never_partial_impl() {
         values.push_str(&format!("({i}, 1)"));
     }
     exec(&rt, &format!("INSERT INTO src (id, flag) VALUES {values}"));
-
     let stop = Arc::new(AtomicBool::new(false));
     let mut readers = Vec::new();
     for _ in 0..4 {
@@ -127,7 +123,7 @@ fn concurrent_reader_sees_old_or_new_never_partial_impl() {
         readers.push(std::thread::spawn(move || {
             let mut observations = Vec::new();
             while !stop.load(Ordering::Relaxed) {
-                let r = rt.execute_query("SELECT * FROM mv").expect("select");
+                let r = rt.execute_query("SELECT * FROM mv").expect("");
                 observations.push(r.result.records.len());
             }
             observations
@@ -137,18 +133,14 @@ fn concurrent_reader_sees_old_or_new_never_partial_impl() {
     exec(&rt, "REFRESH MATERIALIZED VIEW mv");
     std::thread::sleep(Duration::from_millis(20));
     stop.store(true, Ordering::Relaxed);
-
     let allowed: [usize; 2] = [initial as usize, (initial + grow) as usize];
     let mut total_observations = 0usize;
     let mut saw_old = false;
     let mut saw_new = false;
     for reader in readers {
-        let obs = reader.join().expect("reader joined");
+        let obs = reader.join().expect("");
         for v in &obs {
-            assert!(
-                allowed.contains(v),
-                "reader observed partial state {v}; allowed = {allowed:?}"
-            );
+            assert!(allowed.contains(v));
             if *v == allowed[0] {
                 saw_old = true;
             }
@@ -158,8 +150,8 @@ fn concurrent_reader_sees_old_or_new_never_partial_impl() {
             total_observations += 1;
         }
     }
-    assert!(total_observations > 0, "readers produced no observations");
-    assert!(saw_new, "no reader observed the post-refresh state");
+    assert!(total_observations > 0);
+    assert!(saw_new);
     let _ = saw_old;
 }
 
@@ -174,7 +166,7 @@ fn refresh_survives_clean_restart() {
 fn refresh_survives_clean_restart_impl() {
     let path = persistent_path("mv_atomic_refresh_clean");
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("open");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("");
         exec(&rt, "CREATE TABLE orders (id INT, status TEXT)");
         exec(
             &rt,
@@ -189,23 +181,19 @@ fn refresh_survives_clean_restart_impl() {
         exec(&rt, "REFRESH MATERIALIZED VIEW paid_orders");
         let r = exec(&rt, "SELECT * FROM paid_orders");
         assert_eq!(r.result.records.len(), 2);
-        rt.checkpoint().expect("checkpoint before restart");
+        rt.checkpoint().expect("");
     }
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("reopen");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("");
         let r = exec(&rt, "SELECT * FROM paid_orders");
-        assert_eq!(
-            r.result.records.len(),
-            2,
-            "REFRESH must be durable across restart",
-        );
+        assert_eq!(r.result.records.len(), 2);
         let count = rt
             .materialized_view_metadata()
             .into_iter()
             .find(|m| m.name == "paid_orders")
-            .expect("metadata after reopen")
+            .expect("")
             .current_row_count;
-        assert_eq!(count, 2, "scraped count survives reopen");
+        assert_eq!(count, 2);
     }
 }
 
@@ -218,7 +206,7 @@ fn refresh_failure_leaves_prior_backing_intact() {
 }
 
 fn refresh_failure_leaves_prior_backing_intact_impl() {
-    let rt = RedDBRuntime::in_memory().expect("rt");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE TABLE src (id INT)");
     exec(&rt, "INSERT INTO src (id) VALUES (1), (2), (3)");
     exec(&rt, "CREATE MATERIALIZED VIEW mv AS SELECT id FROM src");
@@ -227,20 +215,16 @@ fn refresh_failure_leaves_prior_backing_intact_impl() {
     assert_eq!(before.result.records.len(), 3);
     exec(&rt, "DROP TABLE src");
     let result = rt.execute_query("REFRESH MATERIALIZED VIEW mv");
-    assert!(result.is_err(), "refresh against missing source must error");
+    assert!(result.is_err());
     let after = exec(&rt, "SELECT * FROM mv");
-    assert_eq!(
-        after.result.records.len(),
-        3,
-        "failed refresh must not partially mutate the backing collection"
-    );
+    assert_eq!(after.result.records.len(), 3);
     let count = rt
         .materialized_view_metadata()
         .into_iter()
         .find(|m| m.name == "mv")
-        .expect("metadata after failure")
+        .expect("")
         .current_row_count;
-    assert_eq!(count, 3, "live scrape still reflects prior 3 rows");
+    assert_eq!(count, 3);
 }
 
 #[test]
@@ -252,7 +236,7 @@ fn refresh_completes_within_reasonable_time_smoke() {
 }
 
 fn refresh_completes_within_reasonable_time_smoke_impl() {
-    let rt = RedDBRuntime::in_memory().expect("rt");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE TABLE src (id INT)");
     let mut values = String::new();
     for i in 0..500 {
@@ -263,14 +247,10 @@ fn refresh_completes_within_reasonable_time_smoke_impl() {
     }
     exec(&rt, &format!("INSERT INTO src (id) VALUES {values}"));
     exec(&rt, "CREATE MATERIALIZED VIEW mv AS SELECT id FROM src");
-
     let started = Instant::now();
     exec(&rt, "REFRESH MATERIALIZED VIEW mv");
     let elapsed = started.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(5),
-        "REFRESH on 500 rows took {elapsed:?}; expected well under 5s"
-    );
+    assert!(elapsed < Duration::from_secs(5));
     let r = exec(&rt, "SELECT * FROM mv");
     assert_eq!(r.result.records.len(), 500);
 }

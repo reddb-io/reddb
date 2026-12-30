@@ -46,11 +46,9 @@ impl JsonlImporter {
     pub fn new(config: JsonlConfig) -> Self {
         Self { config }
     }
-
     pub fn with_defaults() -> Self {
         Self::new(JsonlConfig::default())
     }
-
     pub fn import_file<P: AsRef<Path>>(
         &self,
         path: P,
@@ -60,7 +58,6 @@ impl JsonlImporter {
         let reader = BufReader::new(file);
         self.import_reader(reader, store)
     }
-
     pub fn import_reader<R: BufRead>(
         &self,
         reader: R,
@@ -68,16 +65,13 @@ impl JsonlImporter {
     ) -> Result<ImportStats, JsonlError> {
         let start = std::time::Instant::now();
         let mut stats = ImportStats::default();
-
         for (line_num, line_result) in reader.lines().enumerate() {
             if let Some(max) = self.config.max_lines {
                 if stats.lines_processed >= max {
                     break;
                 }
             }
-
             stats.lines_processed += 1;
-
             let line = match line_result {
                 Ok(l) => l,
                 Err(e) => {
@@ -105,11 +99,9 @@ impl JsonlImporter {
                 }
             }
         }
-
         stats.duration_ms = start.elapsed().as_millis() as u64;
         Ok(stats)
     }
-
     fn parse_and_insert(&self, line: &str, store: &mut Store) -> Result<(), String> {
         let json = parse_json_object(line)?;
         let embedding = if let Some(ref emb_field) = self.config.embedding_field {
@@ -141,7 +133,6 @@ impl JsonlImporter {
             {
                 continue;
             }
-
             named.insert(key.clone(), json_to_value(value));
         }
         let entity_id = store.next_entity_id();
@@ -172,11 +163,9 @@ impl JsonlImporter {
                 EntityData::Row(row_data),
             )
         };
-
         store
             .insert(&self.config.collection, entity)
             .map_err(|e| format!("Insert failed: {:?}", e))?;
-
         Ok(())
     }
 }
@@ -214,30 +203,23 @@ pub fn parse_json_object(s: &str) -> Result<HashMap<String, JsonValue>, String> 
         Some('{') => {}
         _ => return Err("Expected '{'".to_string()),
     }
-
     skip_whitespace(&mut chars);
     if chars.peek() == Some(&'}') {
         chars.next();
         return Ok(HashMap::new());
     }
-
     let mut result = HashMap::new();
-
     loop {
         skip_whitespace(&mut chars);
         let key = parse_string(&mut chars)?;
-
         skip_whitespace(&mut chars);
         match chars.next() {
             Some(':') => {}
             _ => return Err("Expected ':'".to_string()),
         }
-
         skip_whitespace(&mut chars);
         let value = parse_value(&mut chars)?;
-
         result.insert(key, value);
-
         skip_whitespace(&mut chars);
         match chars.next() {
             Some(',') => continue,
@@ -245,13 +227,11 @@ pub fn parse_json_object(s: &str) -> Result<HashMap<String, JsonValue>, String> 
             _ => return Err("Expected ',' or '}'".to_string()),
         }
     }
-
     Ok(result)
 }
 
 fn parse_value(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonValue, String> {
     skip_whitespace(chars);
-
     match chars.peek() {
         Some('"') => Ok(JsonValue::String(parse_string(chars)?)),
         Some('[') => parse_array(chars),
@@ -284,10 +264,8 @@ fn parse_string(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<Stri
         Some('"') => {}
         _ => return Err("Expected '\"'".to_string()),
     }
-
     let mut result = String::new();
     let mut escaped = false;
-
     loop {
         match chars.next() {
             Some('\\') if !escaped => {
@@ -317,13 +295,10 @@ fn parse_string(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<Stri
             None => return Err("Unterminated string".to_string()),
         }
     }
-
     Ok(result)
 }
-
 fn parse_number(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonValue, String> {
     let mut num_str = String::new();
-
     while let Some(&c) = chars.peek() {
         if c.is_ascii_digit() || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E' {
             num_str.push(c);
@@ -332,42 +307,34 @@ fn parse_number(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<Json
             break;
         }
     }
-
     num_str
         .parse::<f64>()
         .map(JsonValue::Number)
         .map_err(|_| "Invalid number".to_string())
 }
-
 fn parse_array(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonValue, String> {
     match chars.next() {
         Some('[') => {}
         _ => return Err("Expected '['".to_string()),
     }
-
     skip_whitespace(chars);
     if chars.peek() == Some(&']') {
         chars.next();
         return Ok(JsonValue::Array(Vec::new()));
     }
-
     let mut result = Vec::new();
-
     loop {
         skip_whitespace(chars);
         result.push(parse_value(chars)?);
         skip_whitespace(chars);
-
         match chars.next() {
             Some(',') => continue,
             Some(']') => break,
             _ => return Err("Expected ',' or ']'".to_string()),
         }
     }
-
     Ok(JsonValue::Array(result))
 }
-
 fn parse_bool(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonValue, String> {
     let mut word = String::new();
     while let Some(&c) = chars.peek() {
@@ -378,14 +345,12 @@ fn parse_bool(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonVa
             break;
         }
     }
-
     match word.as_str() {
         "true" => Ok(JsonValue::Bool(true)),
         "false" => Ok(JsonValue::Bool(false)),
         _ => Err(format!("Invalid boolean: {}", word)),
     }
 }
-
 fn parse_null(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonValue, String> {
     let mut word = String::new();
     while let Some(&c) = chars.peek() {
@@ -396,14 +361,12 @@ fn parse_null(chars: &mut std::iter::Peekable<std::str::Chars>) -> Result<JsonVa
             break;
         }
     }
-
     if word == "null" {
         Ok(JsonValue::Null)
     } else {
         Err(format!("Invalid null: {}", word))
     }
 }
-
 fn skip_whitespace(chars: &mut std::iter::Peekable<std::str::Chars>) {
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
@@ -413,7 +376,6 @@ fn skip_whitespace(chars: &mut std::iter::Peekable<std::str::Chars>) {
         }
     }
 }
-
 fn json_to_value(jv: &JsonValue) -> Value {
     match jv {
         JsonValue::Null => Value::Null,
@@ -433,7 +395,6 @@ fn json_to_value(jv: &JsonValue) -> Value {
         JsonValue::Object(_) => Value::text("[object]".to_string()),
     }
 }
-
 fn value_to_string(v: &Value) -> String {
     match v {
         Value::Null => "null".to_string(),
@@ -446,49 +407,38 @@ fn value_to_string(v: &Value) -> String {
         _ => "?".to_string(),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_parse_simple_object() {
         let json = r#"{"name": "Alice", "age": 30}"#;
         let parsed = parse_json_object(json).unwrap();
-
-        assert_eq!(
-            parsed.get("name"),
-            Some(&JsonValue::String("Alice".to_string()))
-        );
+        assert_eq!(parsed.get("name"), Some(&JsonValue::String("Alice".into())));
         assert!(
             matches!(parsed.get("age"), Some(JsonValue::Number(n)) if (*n - 30.0).abs() < 0.01)
         );
     }
-
     #[test]
     fn test_parse_with_array() {
         let json = r#"{"embedding": [0.1, 0.2, 0.3]}"#;
         let parsed = parse_json_object(json).unwrap();
-
         if let Some(JsonValue::Array(arr)) = parsed.get("embedding") {
             assert_eq!(arr.len(), 3);
         } else {
-            panic!("Expected array");
+            panic!();
         }
     }
-
     #[test]
     fn test_parse_nested() {
         let json = r#"{"user": {"name": "Bob"}}"#;
         let parsed = parse_json_object(json).unwrap();
-
         if let Some(JsonValue::Object(obj)) = parsed.get("user") {
-            assert_eq!(obj.get("name"), Some(&JsonValue::String("Bob".to_string())));
+            assert_eq!(obj.get("name"), Some(&JsonValue::String("Bob".into())));
         } else {
-            panic!("Expected nested object");
+            panic!();
         }
     }
-
     #[test]
     fn test_parse_escape_sequences() {
         let json = r#"{"text": "Hello\nWorld"}"#;
@@ -496,7 +446,7 @@ mod tests {
 
         assert_eq!(
             parsed.get("text"),
-            Some(&JsonValue::String("Hello\nWorld".to_string()))
+            Some(&JsonValue::String("Hello\nWorld".into()))
         );
     }
 
@@ -507,7 +457,7 @@ mod tests {
         assert_eq!(json_to_value(&JsonValue::Number(42.0)), Value::Integer(42));
         assert_eq!(json_to_value(&JsonValue::Number(2.5)), Value::Float(2.5));
         assert_eq!(
-            json_to_value(&JsonValue::String("test".to_string())),
+            json_to_value(&JsonValue::String("test".into())),
             Value::text("test".to_string())
         );
     }

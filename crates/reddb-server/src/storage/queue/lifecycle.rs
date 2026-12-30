@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use reddb_types::Value;
@@ -63,18 +62,15 @@ impl QueueTxn {
             context: None,
         }
     }
-
     pub(crate) fn with_context(context: Arc<dyn QueueTxnContext>) -> Self {
         Self {
             tombstones: Mutex::new(Vec::new()),
             context: Some(context),
         }
     }
-
     pub(crate) fn has_context(&self) -> bool {
         self.context.is_some()
     }
-
     pub(crate) fn record_pending_tombstone(
         &self,
         queue: &str,
@@ -92,7 +88,6 @@ impl QueueTxn {
             None => Ok(()),
         }
     }
-
     pub(crate) fn recorded_tombstones(&self) -> Vec<TombstoneRecord> {
         self.tombstones.lock().expect("queue txn poisoned").clone()
     }
@@ -106,18 +101,15 @@ impl Default for QueueTxn {
 
 pub(crate) trait QueueStore {
     fn available_messages(&self, queue: &str, side: QueueSide) -> Vec<MessageId>;
-
     fn admits(&self, _queue: &str, _message_id: MessageId) -> bool {
         true
     }
-
     fn find_pending_by_key(
         &self,
         queue: &str,
         message_id: MessageId,
         group: &str,
     ) -> Option<DeliveryId>;
-
     fn mark_pending(
         &self,
         txn: &QueueTxn,
@@ -127,7 +119,6 @@ pub(crate) trait QueueStore {
         consumer: &str,
         deadline: Instant,
     ) -> Result<DeliveryId>;
-
     fn mark_pending_for_read(
         &self,
         txn: &QueueTxn,
@@ -146,7 +137,6 @@ pub(crate) trait QueueStore {
         };
         Ok((delivery, attempts))
     }
-
     fn mark_pending_many_for_read(
         &self,
         txn: &QueueTxn,
@@ -164,38 +154,28 @@ pub(crate) trait QueueStore {
             })
             .collect()
     }
-
     fn release_pending(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()>;
-
     fn ack_pending(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()>;
-
     fn retire_for_group(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()>;
-
     fn available_messages_for_group(
         &self,
         queue: &str,
         group: &str,
         side: QueueSide,
     ) -> Vec<MessageId>;
-
     fn bump_attempt(&self, txn: &QueueTxn, delivery_id: &str) -> Result<BumpedAttempt>;
-
     fn release_failed(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         self.bump_attempt(txn, delivery_id)?;
         self.release_pending(txn, delivery_id)
     }
-
     fn read_pending_attempt(&self, delivery_id: &str) -> Result<BumpedAttempt>;
-
     fn refresh_pending_deadline(
         &self,
         txn: &QueueTxn,
         delivery_id: &str,
         deadline: Instant,
     ) -> Result<()>;
-
     fn read_max_attempts(&self, queue: &str, message_id: MessageId) -> u32;
-
     fn promote_dlq(
         &self,
         txn: &QueueTxn,
@@ -203,7 +183,6 @@ pub(crate) trait QueueStore {
         fanout: bool,
         dlq_target: &str,
     ) -> Result<()>;
-
     fn enqueue_dlq(
         &self,
         txn: &QueueTxn,
@@ -211,23 +190,14 @@ pub(crate) trait QueueStore {
         original: Value,
         ordering_key: Option<&str>,
     ) -> Result<()>;
-
     fn read_lock_deadline(&self, delivery_id: &str) -> Option<Instant>;
-
     fn read_message(&self, queue: &str, message_id: MessageId) -> Option<Value>;
-
     fn read_ordering_key(&self, queue: &str, message_id: MessageId) -> Option<String>;
-
     fn ordering_key_in_flight(&self, queue: &str, group: &str, ordering_key: &str) -> bool;
-
     fn read_pending_payload(&self, delivery_id: &str) -> Option<Value>;
-
     fn reclaim_expired(&self, txn: &QueueTxn, queue: &str, now: Instant) -> Result<()>;
-
     fn purge_queue(&self, txn: &QueueTxn, queue: &str) -> Result<usize>;
-
     fn pending_deliveries_for_queue(&self, queue: &str) -> Vec<PendingDeliveryView>;
-
     fn pop_available(
         &self,
         txn: &QueueTxn,
@@ -235,9 +205,7 @@ pub(crate) trait QueueStore {
         side: QueueSide,
         count: usize,
     ) -> Result<Vec<(MessageId, Value)>>;
-
     fn delete_with_state(&self, txn: &QueueTxn, queue: &str, message_id: MessageId) -> Result<()>;
-
     fn move_to_queue(
         &self,
         txn: &QueueTxn,
@@ -246,11 +214,8 @@ pub(crate) trait QueueStore {
         side: QueueSide,
         count: usize,
     ) -> Result<usize>;
-
     fn reclaim_expired_dedup(&self, txn: &QueueTxn, queue: &str, now_ns: u64) -> Result<usize>;
-
     fn find_dedup(&self, queue: &str, dedup_key: &str, now_ns: u64) -> Result<Option<MessageId>>;
-
     fn record_dedup(
         &self,
         txn: &QueueTxn,
@@ -331,37 +296,31 @@ impl InMemoryQueueStore {
             counter: Arc::new(AtomicU64::new(0)),
         }
     }
-
     pub(crate) fn seed_queue(&self, queue: &str, messages: Vec<MessageId>) {
         let mut state = self.state.lock().expect("state poisoned");
         state.queues.insert(queue.to_string(), messages);
     }
-
     pub(crate) fn dlq_snapshot(&self) -> Vec<DlqRecord> {
         self.state.lock().expect("state poisoned").dlq.clone()
     }
-
     pub(crate) fn seed_max_attempts(&self, queue: &str, message_id: MessageId, max_attempts: u32) {
         let mut state = self.state.lock().expect("state poisoned");
         state
             .max_attempts
             .insert((queue.to_string(), message_id), max_attempts);
     }
-
     pub(crate) fn seed_payload(&self, queue: &str, message_id: MessageId, payload: Value) {
         let mut state = self.state.lock().expect("state poisoned");
         state
             .payloads
             .insert((queue.to_string(), message_id), payload);
     }
-
     pub(crate) fn seed_ordering_key(&self, queue: &str, message_id: MessageId, key: &str) {
         let mut state = self.state.lock().expect("state poisoned");
         state
             .ordering_keys
             .insert((queue.to_string(), message_id), key.to_string());
     }
-
     fn next_delivery_id(&self) -> DeliveryId {
         let n = self.counter.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
@@ -398,7 +357,6 @@ impl QueueStore for InMemoryQueueStore {
         }
         out
     }
-
     fn mark_pending(
         &self,
         _txn: &QueueTxn,
@@ -439,7 +397,6 @@ impl QueueStore for InMemoryQueueStore {
         state.by_key.insert(key, delivery_id.clone());
         Ok(delivery_id)
     }
-
     fn find_pending_by_key(
         &self,
         queue: &str,
@@ -452,7 +409,6 @@ impl QueueStore for InMemoryQueueStore {
             .get(&(queue.to_string(), message_id, group.to_string()))
             .cloned()
     }
-
     fn release_pending(&self, _txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         let mut state = self.state.lock().expect("state poisoned");
         if let Some(entry) = state.pending.remove(delivery_id) {
@@ -461,7 +417,6 @@ impl QueueStore for InMemoryQueueStore {
         }
         Ok(())
     }
-
     fn ack_pending(&self, txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         let mut state = self.state.lock().expect("state poisoned");
         let entry = state
@@ -483,7 +438,6 @@ impl QueueStore for InMemoryQueueStore {
         drop(state);
         txn.record_pending_tombstone(&entry.queue, entry.message_id)
     }
-
     fn retire_for_group(&self, _txn: &QueueTxn, delivery_id: &str) -> Result<()> {
         let mut state = self.state.lock().expect("state poisoned");
         let entry = state
@@ -496,7 +450,6 @@ impl QueueStore for InMemoryQueueStore {
         state.acked.insert(key);
         Ok(())
     }
-
     fn available_messages_for_group(
         &self,
         queue: &str,
@@ -528,7 +481,6 @@ impl QueueStore for InMemoryQueueStore {
         }
         out
     }
-
     fn bump_attempt(&self, _txn: &QueueTxn, delivery_id: &str) -> Result<BumpedAttempt> {
         let mut state = self.state.lock().expect("state poisoned");
         let entry = state
@@ -551,7 +503,6 @@ impl QueueStore for InMemoryQueueStore {
             consumer,
         })
     }
-
     fn read_pending_attempt(&self, delivery_id: &str) -> Result<BumpedAttempt> {
         let state = self.state.lock().expect("state poisoned");
         let entry = state
@@ -566,7 +517,6 @@ impl QueueStore for InMemoryQueueStore {
             consumer: entry.consumer.clone(),
         })
     }
-
     fn refresh_pending_deadline(
         &self,
         _txn: &QueueTxn,
@@ -581,7 +531,6 @@ impl QueueStore for InMemoryQueueStore {
         pending.deadline = deadline;
         Ok(())
     }
-
     fn read_max_attempts(&self, queue: &str, message_id: MessageId) -> u32 {
         let state = self.state.lock().expect("state poisoned");
         state
@@ -590,7 +539,6 @@ impl QueueStore for InMemoryQueueStore {
             .copied()
             .unwrap_or(DEFAULT_READ_MAX_ATTEMPTS)
     }
-
     fn promote_dlq(
         &self,
         txn: &QueueTxn,
@@ -610,7 +558,6 @@ impl QueueStore for InMemoryQueueStore {
         }
         self.enqueue_dlq(txn, target, payload, key.as_deref())
     }
-
     fn enqueue_dlq(
         &self,
         _txn: &QueueTxn,
@@ -626,12 +573,10 @@ impl QueueStore for InMemoryQueueStore {
         });
         Ok(())
     }
-
     fn read_lock_deadline(&self, delivery_id: &str) -> Option<Instant> {
         let state = self.state.lock().expect("state poisoned");
         state.pending.get(delivery_id).map(|p| p.deadline)
     }
-
     fn read_message(&self, queue: &str, message_id: MessageId) -> Option<Value> {
         let state = self.state.lock().expect("state poisoned");
         state
@@ -639,7 +584,6 @@ impl QueueStore for InMemoryQueueStore {
             .get(&(queue.to_string(), message_id))
             .cloned()
     }
-
     fn read_ordering_key(&self, queue: &str, message_id: MessageId) -> Option<String> {
         let state = self.state.lock().expect("state poisoned");
         state
@@ -647,7 +591,6 @@ impl QueueStore for InMemoryQueueStore {
             .get(&(queue.to_string(), message_id))
             .cloned()
     }
-
     fn ordering_key_in_flight(&self, queue: &str, group: &str, ordering_key: &str) -> bool {
         let state = self.state.lock().expect("state poisoned");
         state.pending.values().any(|pending| {
@@ -659,7 +602,6 @@ impl QueueStore for InMemoryQueueStore {
                     .is_some_and(|key| key == ordering_key)
         })
     }
-
     fn read_pending_payload(&self, delivery_id: &str) -> Option<Value> {
         let state = self.state.lock().expect("state poisoned");
         let entry = state.pending.get(delivery_id)?;
@@ -668,7 +610,6 @@ impl QueueStore for InMemoryQueueStore {
             .get(&(entry.queue.clone(), entry.message_id))
             .cloned()
     }
-
     fn reclaim_expired(&self, _txn: &QueueTxn, queue: &str, now: Instant) -> Result<()> {
         let mut state = self.state.lock().expect("state poisoned");
         let expired: Vec<DeliveryId> = state
@@ -685,7 +626,6 @@ impl QueueStore for InMemoryQueueStore {
         }
         Ok(())
     }
-
     fn purge_queue(&self, txn: &QueueTxn, queue: &str) -> Result<usize> {
         let mut message_ids: Vec<MessageId> = {
             let state = self.state.lock().expect("state poisoned");
@@ -699,7 +639,6 @@ impl QueueStore for InMemoryQueueStore {
         };
         message_ids.sort_unstable();
         message_ids.dedup();
-
         {
             let mut state = self.state.lock().expect("state poisoned");
             let pending_to_remove: Vec<DeliveryId> = state
@@ -725,7 +664,6 @@ impl QueueStore for InMemoryQueueStore {
         }
         Ok(message_ids.len())
     }
-
     fn pending_deliveries_for_queue(&self, queue: &str) -> Vec<PendingDeliveryView> {
         let state = self.state.lock().expect("state poisoned");
         state
@@ -741,7 +679,6 @@ impl QueueStore for InMemoryQueueStore {
             })
             .collect()
     }
-
     fn pop_available(
         &self,
         txn: &QueueTxn,
@@ -797,7 +734,6 @@ impl QueueStore for InMemoryQueueStore {
         }
         Ok(popped)
     }
-
     fn delete_with_state(&self, txn: &QueueTxn, queue: &str, message_id: MessageId) -> Result<()> {
         let removed = {
             let mut state = self.state.lock().expect("state poisoned");
@@ -820,7 +756,6 @@ impl QueueStore for InMemoryQueueStore {
         }
         Ok(())
     }
-
     fn move_to_queue(
         &self,
         txn: &QueueTxn,
@@ -853,7 +788,6 @@ impl QueueStore for InMemoryQueueStore {
         }
         Ok(moved)
     }
-
     fn reclaim_expired_dedup(&self, _txn: &QueueTxn, queue: &str, now_ns: u64) -> Result<usize> {
         let mut state = self.state.lock().expect("state poisoned");
         let before = state.dedup.len();
@@ -862,7 +796,6 @@ impl QueueStore for InMemoryQueueStore {
             .retain(|(q, _), entry| q != queue || entry.expires_at_ns > now_ns);
         Ok(before.saturating_sub(state.dedup.len()))
     }
-
     fn find_dedup(&self, queue: &str, dedup_key: &str, now_ns: u64) -> Result<Option<MessageId>> {
         let state = self.state.lock().expect("state poisoned");
         Ok(state
@@ -871,7 +804,6 @@ impl QueueStore for InMemoryQueueStore {
             .filter(|entry| entry.expires_at_ns > now_ns)
             .map(|entry| entry.message_id))
     }
-
     fn record_dedup(
         &self,
         _txn: &QueueTxn,
@@ -920,15 +852,12 @@ fn base32_lower(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
-
     fn deadline_in(ms: u64) -> Instant {
         Instant::now() + Duration::from_millis(ms)
     }
-
     fn txn() -> QueueTxn {
         QueueTxn::new()
     }
-
     #[test]
     fn pop_available_drains_and_records_tombstones() {
         let store = InMemoryQueueStore::new();
@@ -948,7 +877,6 @@ mod tests {
         assert_eq!(stones[0].message_id, 10);
         assert_eq!(stones[1].message_id, 20);
     }
-
     #[test]
     fn pop_available_skips_pending_messages() {
         let store = InMemoryQueueStore::new();
@@ -966,7 +894,6 @@ mod tests {
             vec![20]
         );
     }
-
     #[test]
     fn delete_with_state_retires_and_records_tombstone() {
         let store = InMemoryQueueStore::new();
@@ -982,7 +909,6 @@ mod tests {
         store.delete_with_state(&t, "q", 10).unwrap();
         assert_eq!(t.recorded_tombstones().len(), 1);
     }
-
     #[test]
     fn move_to_queue_transfers_payloads_and_retires_source() {
         let store = InMemoryQueueStore::new();
@@ -1008,45 +934,22 @@ mod tests {
         let stones = t.recorded_tombstones();
         assert_eq!(stones.len(), 2);
     }
-
     #[test]
     fn dedup_key_lookup_survives_message_retirement_until_window_expires() {
         let store = InMemoryQueueStore::new();
         store.seed_queue("q", vec![10]);
         store.seed_payload("q", 10, Value::text("first"));
         let t = txn();
-
-        store
-            .record_dedup(&t, "q", "retry-1", 10, 2_000)
-            .expect("record dedup");
-        assert_eq!(
-            store
-                .find_dedup("q", "retry-1", 1_000)
-                .expect("dedup lookup"),
-            Some(10)
-        );
-
+        store.record_dedup(&t, "q", "retry-1", 10, 2_000).expect("");
+        assert_eq!(store.find_dedup("q", "retry-1", 1_000).expect(""), Some(10));
         let delivery = store
             .mark_pending(&t, "q", 10, "workers", "alice", deadline_in(1000))
-            .expect("mark pending");
-        store.ack_pending(&t, &delivery).expect("ack original");
-        assert_eq!(
-            store
-                .find_dedup("q", "retry-1", 1_500)
-                .expect("dedup lookup"),
-            Some(10),
-            "consuming the original message must not remove the dedup outcome",
-        );
-
+            .expect("");
+        store.ack_pending(&t, &delivery).expect("");
+        assert_eq!(store.find_dedup("q", "retry-1", 1_500).expect(""), Some(10));
         assert_eq!(store.reclaim_expired_dedup(&t, "q", 2_000).unwrap(), 1);
-        assert_eq!(
-            store
-                .find_dedup("q", "retry-1", 2_001)
-                .expect("dedup lookup"),
-            None
-        );
+        assert_eq!(store.find_dedup("q", "retry-1", 2_001).expect(""), None);
     }
-
     #[test]
     fn delivery_id_is_opaque_base32() {
         let store = InMemoryQueueStore::new();
@@ -1054,14 +957,10 @@ mod tests {
         let t = txn();
         let id = store
             .mark_pending(&t, "q", 1, "g", "c", deadline_in(1000))
-            .expect("mark");
-        assert!(!id.is_empty(), "delivery_id is empty");
-        assert!(
-            id.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')),
-            "delivery_id {id} not base32-lower"
-        );
+            .expect("");
+        assert!(!id.is_empty());
+        assert!(id.chars().all(|c| matches!(c, 'a'..='z' | '2'..='7')));
     }
-
     #[test]
     fn delivery_ids_are_unique() {
         let store = InMemoryQueueStore::new();
@@ -1075,7 +974,6 @@ mod tests {
             .unwrap();
         assert_ne!(a, b);
     }
-
     #[test]
     fn mark_pending_is_idempotent_on_same_key() {
         let store = InMemoryQueueStore::new();
@@ -1087,19 +985,14 @@ mod tests {
         let b = store
             .mark_pending(&t, "q", 1, "g", "c", deadline_in(2000))
             .unwrap();
-        assert_eq!(
-            a, b,
-            "same (queue, msg, group) should return same delivery_id"
-        );
+        assert_eq!(a, b);
     }
-
     #[test]
     fn release_pending_is_noop_on_unknown_id() {
         let store = InMemoryQueueStore::new();
         let t = txn();
         assert!(store.release_pending(&t, "does-not-exist").is_ok());
     }
-
     #[test]
     fn bump_attempt_returns_new_count() {
         let store = InMemoryQueueStore::new();
@@ -1115,7 +1008,6 @@ mod tests {
         assert_eq!(store.bump_attempt(&t, &id).unwrap().attempts, 2);
         assert_eq!(store.bump_attempt(&t, &id).unwrap().attempts, 3);
     }
-
     #[test]
     fn ack_and_delete_records_one_pending_tombstone_per_call() {
         let store = InMemoryQueueStore::new();
@@ -1133,10 +1025,7 @@ mod tests {
         let d3 = store
             .mark_pending(&t, "q", 3, "g", "c", deadline_in(1000))
             .unwrap();
-        assert!(
-            t.recorded_tombstones().is_empty(),
-            "mark_pending must not record tombstones"
-        );
+        assert!(t.recorded_tombstones().is_empty());
         store.ack_pending(&t, &d1).unwrap();
         store.ack_pending(&t, &d2).unwrap();
         assert_eq!(
@@ -1150,51 +1039,28 @@ mod tests {
                     queue: "q".to_string(),
                     message_id: 2
                 },
-            ],
-            "each ack_pending must record exactly one tombstone, in order",
+            ]
         );
         store.release_pending(&t, &d3).unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "release_pending must not record"
-        );
+        assert_eq!(t.recorded_tombstones().len(), 2);
         let d3 = store
             .mark_pending(&t, "q", 3, "g", "c", deadline_in(1000))
             .unwrap();
         store.bump_attempt(&t, &d3).unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "bump_attempt must not record"
-        );
+        assert_eq!(t.recorded_tombstones().len(), 2);
         store.retire_for_group(&t, &d3).unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "retire_for_group must not record"
-        );
+        assert_eq!(t.recorded_tombstones().len(), 2);
         store
             .reclaim_expired(&t, "q", Instant::now() + Duration::from_secs(60))
             .unwrap();
-        assert_eq!(
-            t.recorded_tombstones().len(),
-            2,
-            "reclaim_expired must not record"
-        );
+        assert_eq!(t.recorded_tombstones().len(), 2);
     }
-
     #[test]
     fn read_max_attempts_defaults_to_three_when_not_seeded() {
         let store = InMemoryQueueStore::new();
-        assert_eq!(
-            store.read_max_attempts("q", 1),
-            DEFAULT_READ_MAX_ATTEMPTS,
-            "unseeded message must return the crate-wide default",
-        );
+        assert_eq!(store.read_max_attempts("q", 1), DEFAULT_READ_MAX_ATTEMPTS);
         assert_eq!(DEFAULT_READ_MAX_ATTEMPTS, 3);
     }
-
     #[test]
     fn seed_max_attempts_overrides_default_per_message() {
         let store = InMemoryQueueStore::new();
@@ -1207,7 +1073,6 @@ mod tests {
             DEFAULT_READ_MAX_ATTEMPTS
         );
     }
-
     #[test]
     fn bump_attempt_unknown_id_errors() {
         let store = InMemoryQueueStore::new();
@@ -1215,7 +1080,6 @@ mod tests {
         let err = store.bump_attempt(&t, "nope").unwrap_err();
         assert!(matches!(err, QueueStoreError::UnknownDelivery(_)));
     }
-
     #[test]
     fn enqueue_dlq_records_original() {
         let store = InMemoryQueueStore::new();
@@ -1239,7 +1103,6 @@ mod tests {
         assert_eq!(snap[1].original, Value::Integer(42));
         assert_eq!(snap[1].ordering_key, None);
     }
-
     #[test]
     fn available_messages_skips_pending() {
         let store = InMemoryQueueStore::new();
@@ -1253,7 +1116,6 @@ mod tests {
         let avail_right = store.available_messages("q", QueueSide::Right);
         assert_eq!(avail_right, vec![3, 1]);
     }
-
     #[test]
     fn release_returns_message_to_available() {
         let store = InMemoryQueueStore::new();
@@ -1266,7 +1128,6 @@ mod tests {
         store.release_pending(&t, &id).unwrap();
         assert_eq!(store.available_messages("q", QueueSide::Left), vec![1]);
     }
-
     #[test]
     fn read_lock_deadline_reflects_pending_state() {
         let store = InMemoryQueueStore::new();
@@ -1278,7 +1139,6 @@ mod tests {
         store.release_pending(&t, &id).unwrap();
         assert_eq!(store.read_lock_deadline(&id), None);
     }
-
     #[test]
     fn mark_pending_refreshes_deadline_on_repeat() {
         let store = InMemoryQueueStore::new();
@@ -1291,7 +1151,6 @@ mod tests {
         assert_eq!(id, id2);
         assert_eq!(store.read_lock_deadline(&id), Some(d2));
     }
-
     #[test]
     fn mark_pending_unknown_queue_errors() {
         let store = InMemoryQueueStore::new();
@@ -1301,7 +1160,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, QueueStoreError::UnknownQueue(_)));
     }
-
     #[test]
     fn base32_lower_roundtrip_shape() {
         let s = base32_lower(&[0u8; 15]);

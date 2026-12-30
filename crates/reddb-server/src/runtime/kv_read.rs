@@ -100,7 +100,6 @@ impl<'a> KvReadResolver<'a> {
             collection,
         })
     }
-
     pub(crate) fn for_rest_kv(runtime: &'a RedDBRuntime, collection: &'a str) -> RedDBResult<Self> {
         crate::application::collection_contract_enforcer::ensure_collection_model_read(
             &runtime.db(),
@@ -113,7 +112,6 @@ impl<'a> KvReadResolver<'a> {
             collection,
         })
     }
-
     pub(crate) fn record(&self, key: &str) -> RedDBResult<Option<KvReadRecord>> {
         self.visible(key, |entity| KvReadRecord {
             id: entity.id,
@@ -122,15 +120,12 @@ impl<'a> KvReadResolver<'a> {
             value: super::impl_kv::kv_value_from_entity(entity),
         })
     }
-
     pub(super) fn owned_entity(&self, key: &str) -> RedDBResult<Option<UnifiedEntity>> {
         self.visible(key, Clone::clone)
     }
-
     pub(super) fn identity(&self, key: &str) -> RedDBResult<Option<EntityId>> {
         self.visible(key, |entity| entity.id)
     }
-
     fn visible<T>(
         &self,
         key: &str,
@@ -147,7 +142,6 @@ impl<'a> KvReadResolver<'a> {
             KeyLookup::Absent | KeyLookup::Hidden => None,
         })
     }
-
     fn lookup(&self, key: &str) -> RedDBResult<KeyLookup> {
         let newest = self.project(key, Clone::clone)?;
         let mut found = newest.is_some();
@@ -168,11 +162,9 @@ impl<'a> KvReadResolver<'a> {
             KeyLookup::Absent
         })
     }
-
     fn admits(&self, action: PolicyAction, entity: &UnifiedEntity) -> RedDBResult<bool> {
         entity_passes_rls_action(self.runtime, self.collection, action, entity)
     }
-
     fn live_rows(&self, key: &str) -> RedDBResult<Vec<UnifiedEntity>> {
         let store = self.runtime.db().store();
         let Some(manager) = store.get_collection(self.collection) else {
@@ -192,7 +184,6 @@ impl<'a> KvReadResolver<'a> {
             live_rows(&manager, key, &snapshot)
         })
     }
-
     pub(super) fn rows_to_remove(
         &self,
         key: &str,
@@ -213,7 +204,6 @@ impl<'a> KvReadResolver<'a> {
         }
         Ok(rows)
     }
-
     pub(super) fn check_write(&self, key: &str, replaces: bool) -> RedDBResult<()> {
         if !rls_is_enabled(self.runtime, self.collection) {
             return Ok(());
@@ -243,7 +233,6 @@ impl<'a> KvReadResolver<'a> {
             self.collection
         )))
     }
-
     pub(crate) fn value_with_manager(
         runtime: &RedDBRuntime,
         collection: &str,
@@ -255,7 +244,6 @@ impl<'a> KvReadResolver<'a> {
             super::impl_kv::kv_value_from_entity(entity).unwrap_or(Value::Null)
         })
     }
-
     fn project<T>(
         &self,
         key: &str,
@@ -421,7 +409,6 @@ pub(super) fn is_versioned(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn config_row(key: &str, value: &str) -> UnifiedEntity {
         UnifiedEntity::new(
             EntityId::new(0),
@@ -442,52 +429,45 @@ mod tests {
             }),
         )
     }
-
     #[test]
     fn red_config_reads_choose_the_newest_physical_row() {
         use crate::application::ports::RuntimeEntityPort;
-
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         let first = store
             .insert_auto("red.config", config_row("test.latest", "old"))
-            .expect("first config row");
+            .expect("");
         let latest = store
             .insert_auto("red.config", config_row("test.latest", "new"))
-            .expect("latest config row");
+            .expect("");
         assert!(latest > first);
-
         assert_eq!(
-            runtime.get_kv("red.config", "test.latest").expect("read"),
+            runtime.get_kv("red.config", "test.latest").expect(""),
             Some((Value::text("new"), latest))
         );
     }
-
     #[test]
     fn config_reads_are_cached_and_do_not_wait_for_the_publication_fence() {
-        let directory = tempfile::tempdir().expect("config fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join("config.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.db().store().set_config_tree(
             "probe",
             &crate::serde_json::json!({ "flag": "on", "unread": "first" }),
         );
-        seed.flush().expect("publish config");
+        seed.flush().expect("");
         drop(seed);
         let runtime = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options)
         })
-        .expect("cold runtime");
+        .expect("");
         let store = runtime.db().store();
-        assert!(store
-            .get_collection("red.config")
-            .expect("config collection")
-            .has_backing());
+        assert!(store.get_collection("red.config").expect("").has_backing());
         assert_eq!(store.get_config("probe.flag"), Some(Value::text("on")));
         let fence = store.vault_publication_lock.lock();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -501,12 +481,12 @@ mod tests {
         });
         let read = receiver
             .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("a config read must not wait for the publication fence");
+            .expect("");
         assert_eq!(read.0, Some(Value::text("on")));
         assert_eq!(read.1, Some(Value::text("first")));
         assert_eq!(read.2, None);
         drop(fence);
-        reader.join().expect("reader");
+        reader.join().expect("");
         assert_eq!(store.get_config("probe.absent"), None);
         store.set_config_tree(
             "probe",
@@ -515,33 +495,29 @@ mod tests {
         assert_eq!(store.get_config("probe.flag"), Some(Value::text("off")));
         assert_eq!(store.get_config("probe.absent"), Some(Value::text("now")));
     }
-
     #[test]
     fn cold_keyed_reads_match_resident_and_propagate_decode_failures() {
         use crate::application::ports::RuntimeEntityPort;
         use crate::storage::engine::BTree;
         use reddb_engine::storage::collection_read::PagedCollection;
         use std::sync::Arc;
-
-        let directory = tempfile::tempdir().expect("keyed fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(directory.path().join("cold-keys.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.exec("KV PUT cold_keys.item = 7");
-        let expected = runtime
-            .get_kv("cold_keys", "item")
-            .expect("resident REST read");
+        let expected = runtime.get_kv("cold_keys", "item").expect("");
         assert!(expected.is_some());
         let store = runtime.db().store();
-        store.persist().expect("publish");
-        let manager = store.get_collection("cold_keys").expect("keys");
-        let root = store.collection_root_page("cold_keys").expect("root");
+        store.persist().expect("");
+        let manager = store.get_collection("cold_keys").expect("");
+        let root = store.collection_root_page("cold_keys").expect("");
         let base = Arc::new(PagedCollection::new(Arc::new(BTree::with_root(
-            Arc::clone(store.pager().expect("pager")),
+            Arc::clone(store.pager().expect("")),
             root,
         ))));
         let count = manager.count() as u64;
@@ -552,11 +528,8 @@ mod tests {
             128 * 1024,
             count,
         );
-        assert_eq!(
-            runtime.get_kv("cold_keys", "item").expect("cold REST read"),
-            expected
-        );
-        assert_eq!(runtime.get_kv("cold_keys", "absent").expect("absent"), None);
+        assert_eq!(runtime.get_kv("cold_keys", "item").expect(""), expected);
+        assert_eq!(runtime.get_kv("cold_keys", "absent").expect(""), None);
         manager.install_backing(base, root, store.format_version(), 1, count);
         assert!(runtime.get_kv("cold_keys", "item").is_err());
         assert!(runtime.execute_query("KV GET cold_keys.item").is_err());
@@ -565,7 +538,6 @@ mod tests {
             .execute_query("KV LIST cold_keys LIMIT 1 OFFSET 1")
             .is_err());
     }
-
     #[test]
     fn cold_versioned_keys_keep_history_when_settings_are_paged() {
         use crate::application::ports::RuntimeEntityPort;
@@ -573,35 +545,30 @@ mod tests {
         use crate::storage::engine::BTree;
         use reddb_engine::storage::collection_read::PagedCollection;
         use std::sync::Arc;
-
-        let directory = tempfile::tempdir().expect("versioned keyed fixture");
+        let directory = tempfile::tempdir().expect("");
         let options =
             crate::RedDBOptions::persistent(directory.path().join("cold-versioned-keys.rdb"))
                 .with_memory_budget(128 * 1024 * 1024)
                 .with_storage_profile(
                     crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
                 )
-                .expect("profile");
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
-        runtime
-            .vcs_set_versioned("versioned_keys", true)
-            .expect("retain history");
+                .expect("");
+        let runtime = RedDBRuntime::with_options(options).expect("");
+        runtime.vcs_set_versioned("versioned_keys", true).expect("");
         runtime.exec("KV PUT versioned_keys.item = 7");
         runtime.exec("KV PUT versioned_keys.item = 9");
-        let expected = runtime
-            .get_kv("versioned_keys", "item")
-            .expect("resident value");
+        let expected = runtime.get_kv("versioned_keys", "item").expect("");
         assert_eq!(
             expected.as_ref().map(|(value, _)| value),
             Some(&Value::Integer(9))
         );
         let store = runtime.db().store();
-        store.persist().expect("publish history and settings");
+        store.persist().expect("");
         for collection in ["versioned_keys", vcs_collections::SETTINGS] {
-            let manager = store.get_collection(collection).expect("collection");
-            let root = store.collection_root_page(collection).expect("root");
+            let manager = store.get_collection(collection).expect("");
+            let root = store.collection_root_page(collection).expect("");
             let base = PagedCollection::new(Arc::new(BTree::with_root(
-                Arc::clone(store.pager().expect("pager")),
+                Arc::clone(store.pager().expect("")),
                 root,
             )));
             manager.install_backing(
@@ -612,26 +579,18 @@ mod tests {
                 manager.count() as u64,
             );
         }
-        assert!(runtime
-            .vcs_is_versioned("versioned_keys")
-            .expect("cold VCS settings"));
+        assert!(runtime.vcs_is_versioned("versioned_keys").expect(""));
         assert_eq!(
-            runtime
-                .get_kv("versioned_keys", "item")
-                .expect("cold latest version"),
+            runtime.get_kv("versioned_keys", "item").expect(""),
             expected
         );
         let result = runtime.exec("KV LIST versioned_keys");
         assert_eq!(result.result.records.len(), 1);
-        let manager = store
-            .get_collection(vcs_collections::SETTINGS)
-            .expect("settings");
-        let (base, _) = manager
-            .current_backing_overlay()
-            .expect("settings generation");
+        let manager = store.get_collection(vcs_collections::SETTINGS).expect("");
+        let (base, _) = manager.current_backing_overlay().expect("");
         let root = store
             .collection_root_page(vcs_collections::SETTINGS)
-            .expect("root");
+            .expect("");
         manager.install_backing(
             base,
             root,
@@ -644,43 +603,28 @@ mod tests {
         assert!(runtime
             .execute_query("KV PUT versioned_keys.item = 11")
             .is_err());
-        assert_eq!(
-            store
-                .get_collection("versioned_keys")
-                .expect("keys")
-                .count(),
-            2,
-            "failed settings reads must not silently turn versioned updates into replacements"
-        );
+        assert_eq!(store.get_collection("versioned_keys").expect("").count(), 2);
     }
-
     #[test]
     fn kv_read_resolver_requires_validation_and_preserves_legacy_policy_difference() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("KV PUT shared.item = 7");
-        let mut contract = runtime
-            .db()
-            .collection_contract("shared")
-            .expect("contract");
+        let mut contract = runtime.db().collection_contract("shared").expect("");
         contract.declared_model = CollectionModel::TABLE;
         runtime
             .db()
             .save_collection_contract(contract.clone())
-            .expect("implicit table");
+            .expect("");
         assert!(KvReadResolver::for_keyed_model(&runtime, CollectionModel::KV, "shared").is_err());
         assert!(KvReadResolver::for_rest_kv(&runtime, "shared")
-            .expect("legacy REST read")
+            .expect("")
             .record("item")
-            .expect("validated read")
+            .expect("")
             .is_some());
         contract.origin = crate::physical::ContractOrigin::Explicit;
-        runtime
-            .db()
-            .save_collection_contract(contract)
-            .expect("explicit table");
+        runtime.db().save_collection_contract(contract).expect("");
         assert!(KvReadResolver::for_rest_kv(&runtime, "shared").is_err());
     }
-
     #[test]
     fn b67_kv_get_and_sql_select_hide_expired_keys_resident_backed_and_rewritten_without_sweeper() {
         use crate::application::ports::RuntimeEntityPort;
@@ -688,50 +632,34 @@ mod tests {
         use crate::storage::unified::{Metadata, MetadataValue};
         use reddb_engine::storage::collection_read::PagedCollection;
         use std::sync::Arc;
-
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b67_kv_read.rdb"))
             .with_memory_budget(128 * 1024 * 1024);
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.exec("CREATE KV ttl_bench");
-
         let now_ms = current_unix_ms();
         let past_ms = now_ms.saturating_sub(5_000);
         let future_ms = now_ms.saturating_add(600_000);
         runtime.exec("KV PUT ttl_bench.k_exp = 'gone'");
         runtime.exec("KV PUT ttl_bench.k_live = 'stay'");
         let store = runtime.db().store();
-        let (_, exp_id) = runtime
-            .get_kv("ttl_bench", "k_exp")
-            .expect("get exp")
-            .expect("exp seeded");
-        let (_, live_id) = runtime
-            .get_kv("ttl_bench", "k_live")
-            .expect("get live")
-            .expect("live seeded");
+        let (_, exp_id) = runtime.get_kv("ttl_bench", "k_exp").expect("").expect("");
+        let (_, live_id) = runtime.get_kv("ttl_bench", "k_live").expect("").expect("");
         let mut exp_meta = Metadata::new();
         exp_meta.set("_expires_at", MetadataValue::Timestamp(past_ms));
         exp_meta.set("_ttl_ms", MetadataValue::Int(1_000));
-        store
-            .set_metadata("ttl_bench", exp_id, exp_meta)
-            .expect("set exp meta");
+        store.set_metadata("ttl_bench", exp_id, exp_meta).expect("");
         let mut live_meta = Metadata::new();
         live_meta.set("_expires_at", MetadataValue::Timestamp(future_ms));
         live_meta.set("_ttl_ms", MetadataValue::Int(600_000));
         store
             .set_metadata("ttl_bench", live_id, live_meta)
-            .expect("set live meta");
-        assert_eq!(
-            runtime
-                .get_kv("ttl_bench", "k_exp")
-                .expect("resident get exp"),
-            None,
-            "expired resident KV key must be hidden by KV GET without sweeper"
-        );
+            .expect("");
+        assert_eq!(runtime.get_kv("ttl_bench", "k_exp").expect(""), None);
         assert_eq!(
             runtime
                 .get_kv("ttl_bench", "k_live")
-                .expect("resident get live")
+                .expect("")
                 .map(|(v, _)| v),
             Some(Value::text("stay"))
         );
@@ -741,11 +669,11 @@ mod tests {
             sql_res.result.records[0].get("key"),
             Some(&Value::text("k_live"))
         );
-        store.persist().expect("persist");
-        let manager = store.get_collection("ttl_bench").expect("manager");
-        let root = store.collection_root_page("ttl_bench").expect("root");
+        store.persist().expect("");
+        let manager = store.get_collection("ttl_bench").expect("");
+        let root = store.collection_root_page("ttl_bench").expect("");
         let base = PagedCollection::new(Arc::new(BTree::with_root(
-            Arc::clone(store.pager().expect("pager")),
+            Arc::clone(store.pager().expect("")),
             root,
         )));
         manager.install_backing(
@@ -755,17 +683,11 @@ mod tests {
             128 * 1024,
             manager.count() as u64,
         );
-        assert_eq!(
-            runtime
-                .get_kv("ttl_bench", "k_exp")
-                .expect("backed get exp"),
-            None,
-            "expired backed KV key must remain hidden after paged decode"
-        );
+        assert_eq!(runtime.get_kv("ttl_bench", "k_exp").expect(""), None);
         assert_eq!(
             runtime
                 .get_kv("ttl_bench", "k_live")
-                .expect("backed get live")
+                .expect("")
                 .map(|(v, _)| v),
             Some(Value::text("stay"))
         );
@@ -779,7 +701,7 @@ mod tests {
         assert_eq!(
             runtime
                 .get_kv("ttl_bench", "k_exp")
-                .expect("get rewritten key")
+                .expect("")
                 .map(|(v, _)| v),
             Some(Value::text("reborn"))
         );

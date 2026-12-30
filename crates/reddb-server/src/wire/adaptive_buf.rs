@@ -43,7 +43,6 @@ impl AdaptiveWireSendBuf {
     pub(crate) fn capacity(&self) -> usize {
         self.buf.capacity()
     }
-
     pub(crate) async fn write_or_bypass<W: AsyncWrite + Unpin>(
         &mut self,
         writer: &mut W,
@@ -63,14 +62,12 @@ impl AdaptiveWireSendBuf {
         }
         Ok(())
     }
-
     pub(crate) async fn flush_chunk<W: AsyncWrite + Unpin>(
         &mut self,
         writer: &mut W,
     ) -> io::Result<()> {
         self.flush_buffer_only(writer).await
     }
-
     pub(crate) async fn flush_and_trim<W: AsyncWrite + Unpin>(
         &mut self,
         writer: &mut W,
@@ -82,7 +79,6 @@ impl AdaptiveWireSendBuf {
         }
         Ok(())
     }
-
     async fn flush_buffer_only<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> io::Result<()> {
         if !self.buf.is_empty() {
             writer.write_all(&self.buf).await?;
@@ -93,7 +89,6 @@ impl AdaptiveWireSendBuf {
         }
         Ok(())
     }
-
     #[cold]
     #[inline(never)]
     fn trim_oversized(&mut self) {
@@ -104,7 +99,6 @@ impl AdaptiveWireSendBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test]
     async fn adaptive_wire_buf_batches_bypasses_oversized_and_trims_to_frame_keep() {
         let mut sink = Vec::<u8>::new();
@@ -124,10 +118,6 @@ mod tests {
         send.flush_and_trim(&mut sink2).await.unwrap();
         assert_eq!(sink2.len(), 256 * 1024);
         assert_eq!(send.len(), 0);
-        assert_eq!(
-            send.capacity(),
-            FRAME_KEEP,
-            "oversized wire buffer must trim back to FRAME_KEEP (16 KiB)"
-        );
+        assert_eq!(send.capacity(), FRAME_KEEP);
     }
 }

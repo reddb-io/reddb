@@ -19,17 +19,16 @@ impl RedDBRuntime {
         let manager = store
             .get_collection(collection)
             .ok_or_else(|| RedDBError::NotFound(collection.into()))?;
-        if !store.is_paged()
-            || store.config().resident_memory_bytes_max.is_none()
-            || indexes.iter().any(|index| {
-                !matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
-            })
-        {
-            return Err(RedDBError::InvalidOperation(
+        crate::bail_if!(
+            !store.is_paged()
+                || store.config().resident_memory_bytes_max.is_none()
+                || indexes.iter().any(|index| {
+                    !matches!(index.method, IndexMethodKind::Hash | IndexMethodKind::BTree)
+                }),
+            RedDBError::invalid_op(
                 "persisted index verification requires disk-resident paged HASH/BTREE indexes"
-                    .into(),
-            ));
-        }
+            )
+        );
         let (_scratch, limit_bytes) = self.reserve_index_scan(&manager)?;
         let mut findings = Vec::new();
         for index in indexes {
@@ -56,20 +55,18 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn resident_serverless_indexes_reject_physical_projection_verification() {
-        let directory = tempfile::tempdir().expect("serverless index fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = crate::api::RedDBOptions::persistent(directory.path().join("index.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::Serverless.selection(),
             )
-            .expect("serverless profile");
-        let runtime = RedDBRuntime::with_options(options).expect("serverless runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.exec("CREATE TABLE records (id INTEGER)");
         runtime.exec("CREATE INDEX records_id ON records (id) USING HASH");
-
         let error = runtime
             .verify_persisted_indexes("records")
             .expect_err("resident index has no physical projection to verify");

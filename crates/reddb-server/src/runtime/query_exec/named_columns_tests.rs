@@ -17,7 +17,7 @@ fn rows(runtime: &RedDBRuntime, sql: &str) -> Vec<Fields> {
 
 #[test]
 fn a_row_has_the_same_fields_alone_and_among_others() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     let run = |sql: &str| {
         runtime.exec(sql);
     };
@@ -68,13 +68,13 @@ fn a_row_has_the_same_fields_alone_and_among_others() {
                 ] {
                     let sql = format!("SELECT {select} FROM {table} WHERE {condition}{order}");
                     let all = rows(&runtime, &sql);
-                    assert!(all.len() > 9, "{sql}");
+                    assert!(all.len() > 9);
                     for row in all {
                         let id = row["id"].to_string();
                         let sql = format!(
                             "SELECT {select} FROM {table} WHERE {condition} AND id = {id}{order}"
                         );
-                        assert_eq!(rows(&runtime, &sql), [row], "{indexed}: {sql}");
+                        assert_eq!(rows(&runtime, &sql), [row]);
                     }
                 }
             }

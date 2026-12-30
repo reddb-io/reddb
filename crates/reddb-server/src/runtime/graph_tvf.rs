@@ -2,7 +2,13 @@ use super::authz::policy_columns::parse_positive_iterations;
 use super::execution_context::{capture_current_snapshot, current_auth_identity};
 use super::rls_injection::{edge_passes_rls, node_passes_rls};
 use super::*;
+use crate::catalog::AnalyticsViewDescriptor;
+use crate::storage::engine::graph_algorithms::Weight;
+use crate::storage::query::unified::EdgeProperties;
+use crate::storage::unified::manager::SegmentManager;
 use crate::storage::unified::segment::GraphEntityKind;
+use crate::storage::unified::GraphNodeKind;
+use reddb_rql::ast::Filter;
 
 pub(crate) fn is_graph_tvf_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("components")
@@ -16,19 +22,14 @@ pub(crate) fn is_graph_tvf_name(name: &str) -> bool {
 
 fn analytics_view_algorithm(
     graph: &str,
-    view: &crate::catalog::AnalyticsViewDescriptor,
+    view: &AnalyticsViewDescriptor,
 ) -> RedDBResult<(String, Vec<(String, f64)>)> {
     use crate::catalog::AnalyticsOutput;
-
     let mut named_args: Vec<(String, f64)> = Vec::new();
     let algorithm = match view.output {
         AnalyticsOutput::Communities => {
             let algo = view.algorithm.as_deref().unwrap_or("louvain");
-            if !algo.eq_ignore_ascii_case("louvain") {
-                return Err(RedDBError::Query(format!(
-                    "analytics output 'communities' on graph '{graph}' has unsupported algorithm '{algo}' (expected louvain)"
-                )));
-            }
+            crate::bail_if!(!algo.eq_ignore_ascii_case("louvain"), Query, "analytics output 'communities' on graph '{graph}' has unsupported algorithm '{algo}' (expected louvain)");
             if let Some(resolution) = view.resolution {
                 named_args.push(("resolution".to_string(), resolution));
             }
@@ -36,13 +37,8 @@ fn analytics_view_algorithm(
         }
         AnalyticsOutput::Components => {
             if let Some(algo) = view.algorithm.as_deref() {
-                if !algo.eq_ignore_ascii_case("components")
-                    && !algo.eq_ignore_ascii_case("connected_components")
-                {
-                    return Err(RedDBError::Query(format!(
-                        "analytics output 'components' on graph '{graph}' has unsupported algorithm '{algo}' (expected connected_components)"
-                    )));
-                }
+                crate::bail_if!(!algo.eq_ignore_ascii_case("components")
+                    && !algo.eq_ignore_ascii_case("connected_components"), Query, "analytics output 'components' on graph '{graph}' has unsupported algorithm '{algo}' (expected connected_components)");
             }
             "components".to_string()
         }
@@ -68,9 +64,7 @@ fn analytics_view_algorithm(
                 }
                 "betweenness" => {}
                 other => {
-                    return Err(RedDBError::Query(format!(
-                        "analytics output 'centrality' on graph '{graph}' has unsupported algorithm '{other}' (expected pagerank, betweenness, or eigenvector)"
-                    )));
+                    crate::bail!(Query, "analytics output 'centrality' on graph '{graph}' has unsupported algorithm '{other}' (expected pagerank, betweenness, or eigenvector)");
                 }
             }
             algo
@@ -81,9 +75,10 @@ fn analytics_view_algorithm(
 
 fn reject_named_args(name: &str, named_args: &[(String, f64)]) -> RedDBResult<()> {
     if let Some((key, _)) = named_args.first() {
-        return Err(RedDBError::Query(format!(
+        crate::bail!(
+            Query,
             "table function '{name}' has no named argument '{key}'"
-        )));
+        );
     }
     Ok(())
 }
@@ -92,16 +87,17 @@ fn louvain_resolution(named_args: &[(String, f64)]) -> RedDBResult<f64> {
     let mut resolution = 1.0_f64;
     for (key, value) in named_args {
         if key.eq_ignore_ascii_case("resolution") {
-            if !value.is_finite() || *value <= 0.0 {
-                return Err(RedDBError::Query(format!(
-                    "table function 'louvain' resolution must be > 0, got {value}"
-                )));
-            }
+            crate::bail_if!(
+                !value.is_finite() || *value <= 0.0,
+                Query,
+                "table function 'louvain' resolution must be > 0, got {value}"
+            );
             resolution = *value;
         } else {
-            return Err(RedDBError::Query(format!(
+            crate::bail!(
+                Query,
                 "table function 'louvain' has no named argument '{key}' (expected 'resolution')"
-            )));
+            );
         }
     }
     Ok(resolution)
@@ -109,11 +105,7 @@ fn louvain_resolution(named_args: &[(String, f64)]) -> RedDBResult<f64> {
 
 pub(crate) fn abstract_degree_centrality(
     nodes: &[String],
-    edges: &[(
-        String,
-        String,
-        crate::storage::engine::graph_algorithms::Weight,
-    )],
+    edges: &[(String, String, Weight)],
 ) -> Vec<(String, usize)> {
     let mut degree: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for n in nodes {
@@ -174,9 +166,7 @@ fn inline_node_ids(
     }
     let columns = ordered_result_columns(result);
     let Some(first_col) = columns.first() else {
-        return Err(RedDBError::Query(format!(
-            "table function '{name}' inline form: `nodes` subquery must project at least one column (the node id)"
-        )));
+        crate::bail!(Query, "table function '{name}' inline form: `nodes` subquery must project at least one column (the node id)");
     };
     let mut ids = Vec::with_capacity(result.records.len());
     for record in &result.records {
@@ -190,23 +180,13 @@ fn inline_node_ids(
 fn inline_edges(
     name: &str,
     result: &crate::storage::query::unified::UnifiedResult,
-) -> RedDBResult<
-    Vec<(
-        String,
-        String,
-        crate::storage::engine::graph_algorithms::Weight,
-    )>,
-> {
+) -> RedDBResult<Vec<(String, String, Weight)>> {
     if result.records.is_empty() {
         return Ok(Vec::new());
     }
     let columns = ordered_result_columns(result);
-    if columns.len() < 2 {
-        return Err(RedDBError::Query(format!(
-            "table function '{name}' inline form: `edges` subquery must project at least two columns (source, target), got {}",
-            columns.len()
-        )));
-    }
+    crate::bail_if!(columns.len() < 2, Query, "table function '{name}' inline form: `edges` subquery must project at least two columns (source, target), got {}",
+            columns.len());
     let src_col = &columns[0];
     let dst_col = &columns[1];
     let weight_col = columns.get(2);
@@ -222,9 +202,7 @@ fn inline_edges(
             Some(col) => match record.get(col) {
                 None | Some(reddb_types::Value::Null) => 1.0,
                 Some(value) => value_to_weight(value).ok_or_else(|| {
-                    RedDBError::Query(format!(
-                        "table function '{name}' inline form: `edges` weight column must be numeric"
-                    ))
+                    crate::err!(Query, "table function '{name}' inline form: `edges` weight column must be numeric")
                 })?,
             },
             None => 1.0,
@@ -242,31 +220,21 @@ impl RedDBRuntime {
         edges_query: &QueryExpr,
         named_args: &[(String, f64)],
     ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
-        if !is_graph_tvf_name(name) {
-            return Err(RedDBError::Query(format!("unknown table function: {name}")));
-        }
-
+        crate::bail_if!(
+            !is_graph_tvf_name(name),
+            Query,
+            "unknown table function: {name}"
+        );
         let node_result = self.execute_query_expr(nodes_query.clone())?.result;
         let nodes = inline_node_ids(name, &node_result)?;
-
         let edge_result = self.execute_query_expr(edges_query.clone())?.result;
         let edges = inline_edges(name, &edge_result)?;
-
         self.dispatch_graph_algorithm(name, nodes, edges, named_args)
     }
-
     pub(crate) fn materialize_whole_graph_abstract(
         &self,
-    ) -> RedDBResult<(
-        Vec<String>,
-        Vec<(
-            String,
-            String,
-            crate::storage::engine::graph_algorithms::Weight,
-        )>,
-    )> {
+    ) -> RedDBResult<(Vec<String>, Vec<(String, String, Weight)>)> {
         use crate::storage::engine::graph_algorithms;
-
         let graph = super::graph_dsl::materialize_graph_with_projection(self, None)?;
         let nodes: Vec<String> = graph.iter_nodes().map(|n| n.id.clone()).collect();
         let edges: Vec<(String, String, graph_algorithms::Weight)> = graph
@@ -276,7 +244,6 @@ impl RedDBRuntime {
             .collect();
         Ok((nodes, edges))
     }
-
     pub(crate) fn try_resolve_analytics_view(
         &self,
         table: &TableQuery,
@@ -301,7 +268,6 @@ impl RedDBRuntime {
         let Some(output) = crate::catalog::AnalyticsOutput::from_str(output_name) else {
             return Ok(None);
         };
-
         let contracts = self.inner.db.snapshot().collection_contracts();
         let Some(contract) = contracts.iter().find(|c| c.name == graph_name) else {
             return Ok(None);
@@ -314,41 +280,27 @@ impl RedDBRuntime {
             .iter()
             .find(|view| view.output == output)
         else {
-            return Err(RedDBError::Query(format!(
-                "analytics output '{output_name}' is not enabled on graph '{graph_name}'; declare it with WITH ANALYTICS (...)"
-            )));
+            crate::bail!(Query, "analytics output '{output_name}' is not enabled on graph '{graph_name}'; declare it with WITH ANALYTICS (...)");
         };
         let parent_query = TableQuery::new(graph_name);
-        if self
+        crate::bail_if!(self
             .authorize_relational_table_select(parent_query, frame)?
-            .is_none()
-        {
-            return Err(RedDBError::Query(format!(
-                "permission denied: policy on graph '{graph_name}' denies analytics view '{output_name}'"
-            )));
-        }
-
+            .is_none(), Query, "permission denied: policy on graph '{graph_name}' denies analytics view '{output_name}'");
         let (algorithm, named_args) = analytics_view_algorithm(graph_name, view)?;
         let (nodes, edges) = self.materialize_whole_graph_abstract()?;
         let result = self.dispatch_graph_algorithm(&algorithm, nodes, edges, &named_args)?;
         Ok(Some(result))
     }
-
     pub(crate) fn dispatch_graph_algorithm(
         &self,
         name: &str,
         nodes: Vec<String>,
-        edges: Vec<(
-            String,
-            String,
-            crate::storage::engine::graph_algorithms::Weight,
-        )>,
+        edges: Vec<(String, String, Weight)>,
         named_args: &[(String, f64)],
     ) -> RedDBResult<crate::storage::query::unified::UnifiedResult> {
         use crate::storage::engine::graph_algorithms;
         use crate::storage::query::unified::UnifiedResult;
         use reddb_types::Value;
-
         if name.eq_ignore_ascii_case("components") {
             reject_named_args(name, named_args)?;
             let assignment = graph_algorithms::connected_components(&nodes, &edges);
@@ -362,7 +314,6 @@ impl RedDBRuntime {
             }
             return Ok(result);
         }
-
         if name.eq_ignore_ascii_case("louvain") {
             let resolution = louvain_resolution(named_args)?;
             let assignment = graph_algorithms::louvain(&nodes, &edges, resolution);
@@ -376,7 +327,6 @@ impl RedDBRuntime {
             }
             return Ok(result);
         }
-
         if name.eq_ignore_ascii_case("degree_centrality") {
             reject_named_args(name, named_args)?;
             let assignment = abstract_degree_centrality(&nodes, &edges);
@@ -389,17 +339,12 @@ impl RedDBRuntime {
             }
             return Ok(result);
         }
-
         if name.eq_ignore_ascii_case("shortest_path") {
             let mut src: Option<String> = None;
             let mut dst: Option<String> = None;
             let mut max_hops: Option<usize> = None;
             let as_node_id = |key: &str, value: f64| -> RedDBResult<String> {
-                if !value.is_finite() || value < 0.0 || value.fract() != 0.0 {
-                    return Err(RedDBError::Query(format!(
-                        "table function 'shortest_path' argument '{key}' must be a non-negative integer node id, got {value}"
-                    )));
-                }
+                crate::bail_if!(!value.is_finite() || value < 0.0 || value.fract() != 0.0, Query, "table function 'shortest_path' argument '{key}' must be a non-negative integer node id, got {value}");
                 Ok((value as i64).to_string())
             };
             for (key, value) in named_args {
@@ -408,27 +353,17 @@ impl RedDBRuntime {
                 } else if key.eq_ignore_ascii_case("dst") {
                     dst = Some(as_node_id("dst", *value)?);
                 } else if key.eq_ignore_ascii_case("max_hops") {
-                    if !value.is_finite() || *value < 0.0 || value.fract() != 0.0 {
-                        return Err(RedDBError::Query(format!(
-                            "table function 'shortest_path' max_hops must be a non-negative integer, got {value}"
-                        )));
-                    }
+                    crate::bail_if!(!value.is_finite() || *value < 0.0 || value.fract() != 0.0, Query, "table function 'shortest_path' max_hops must be a non-negative integer, got {value}");
                     max_hops = Some(*value as usize);
                 } else {
-                    return Err(RedDBError::Query(format!(
-                        "table function 'shortest_path' has no named argument '{key}' (expected 'src', 'dst', 'max_hops')"
-                    )));
+                    crate::bail!(Query, "table function 'shortest_path' has no named argument '{key}' (expected 'src', 'dst', 'max_hops')");
                 }
             }
             let src = src.ok_or_else(|| {
-                RedDBError::Query(
-                    "table function 'shortest_path' requires named argument 'src'".to_string(),
-                )
+                RedDBError::query("table function 'shortest_path' requires named argument 'src'")
             })?;
             let dst = dst.ok_or_else(|| {
-                RedDBError::Query(
-                    "table function 'shortest_path' requires named argument 'dst'".to_string(),
-                )
+                RedDBError::query("table function 'shortest_path' requires named argument 'dst'")
             })?;
             let mut result = UnifiedResult::with_columns(vec![
                 "hop".into(),
@@ -461,16 +396,14 @@ impl RedDBRuntime {
                 if key.eq_ignore_ascii_case("max_iterations") {
                     max_iterations = parse_positive_iterations("eigenvector", value)?;
                 } else if key.eq_ignore_ascii_case("tolerance") {
-                    if !value.is_finite() || *value <= 0.0 {
-                        return Err(RedDBError::Query(format!(
-                            "table function 'eigenvector' tolerance must be > 0, got {value}"
-                        )));
-                    }
+                    crate::bail_if!(
+                        !value.is_finite() || *value <= 0.0,
+                        Query,
+                        "table function 'eigenvector' tolerance must be > 0, got {value}"
+                    );
                     tolerance = *value;
                 } else {
-                    return Err(RedDBError::Query(format!(
-                        "table function 'eigenvector' has no named argument '{key}' (expected 'max_iterations' or 'tolerance')"
-                    )));
+                    crate::bail!(Query, "table function 'eigenvector' has no named argument '{key}' (expected 'max_iterations' or 'tolerance')");
                 }
             }
             return Ok(Self::centrality_result(graph_algorithms::eigenvector(
@@ -485,18 +418,16 @@ impl RedDBRuntime {
             let mut max_iterations = 100_usize;
             for (key, value) in named_args {
                 if key.eq_ignore_ascii_case("damping") {
-                    if !value.is_finite() || *value <= 0.0 || *value >= 1.0 {
-                        return Err(RedDBError::Query(format!(
-                            "table function 'pagerank' damping must be in (0, 1), got {value}"
-                        )));
-                    }
+                    crate::bail_if!(
+                        !value.is_finite() || *value <= 0.0 || *value >= 1.0,
+                        Query,
+                        "table function 'pagerank' damping must be in (0, 1), got {value}"
+                    );
                     damping = *value;
                 } else if key.eq_ignore_ascii_case("max_iterations") {
                     max_iterations = parse_positive_iterations("pagerank", value)?;
                 } else {
-                    return Err(RedDBError::Query(format!(
-                        "table function 'pagerank' has no named argument '{key}' (expected 'damping' or 'max_iterations')"
-                    )));
+                    crate::bail!(Query, "table function 'pagerank' has no named argument '{key}' (expected 'damping' or 'max_iterations')");
                 }
             }
             return Ok(Self::centrality_result(graph_algorithms::pagerank(
@@ -506,9 +437,8 @@ impl RedDBRuntime {
                 max_iterations,
             )));
         }
-        Err(RedDBError::Query(format!("unknown table function: {name}")))
+        Err(crate::err!(Query, "unknown table function: {name}"))
     }
-
     fn centrality_result(
         rows: Vec<(String, f64)>,
     ) -> crate::storage::query::unified::UnifiedResult {
@@ -523,17 +453,15 @@ impl RedDBRuntime {
         }
         result
     }
-
     pub(crate) fn materialize_graph_with_rls(
         &self,
     ) -> RedDBResult<(
         crate::storage::engine::GraphStore,
         std::collections::HashMap<String, std::collections::HashMap<String, reddb_types::Value>>,
-        crate::storage::query::unified::EdgeProperties,
+        EdgeProperties,
     )> {
         self.materialize_graph_filtered(None, true)
     }
-
     pub(super) fn materialize_graph_filtered(
         &self,
         projection: Option<&RuntimeGraphProjection>,
@@ -541,30 +469,26 @@ impl RedDBRuntime {
     ) -> RedDBResult<(
         crate::storage::engine::GraphStore,
         std::collections::HashMap<String, std::collections::HashMap<String, reddb_types::Value>>,
-        crate::storage::query::unified::EdgeProperties,
+        EdgeProperties,
     )> {
         use crate::storage::engine::GraphStore;
         use crate::storage::unified::entity::{EntityData, EntityKind};
         use reddb_rql::ast::{PolicyAction, PolicyTargetKind};
         use std::collections::{HashMap, HashSet};
-
         let store = self.inner.db.snapshot().store();
         let snap_ctx = capture_current_snapshot();
         let role = current_auth_identity().map(|(_, r)| r.as_str().to_string());
-
         let graph = GraphStore::new();
         let mut node_properties: HashMap<String, HashMap<String, reddb_types::Value>> =
             HashMap::new();
         let mut edge_properties: crate::storage::query::unified::EdgeProperties = HashMap::new();
         let mut allowed_nodes: HashSet<String> = HashSet::new();
         let mut endpoint_aliases: HashMap<String, Option<String>> = HashMap::new();
-        let mut node_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
-        let mut edge_rls: HashMap<String, Option<reddb_rql::ast::Filter>> = HashMap::new();
-
+        let mut node_rls: HashMap<String, Option<Filter>> = HashMap::new();
+        let mut edge_rls: HashMap<String, Option<Filter>> = HashMap::new();
         let mut collections = store.list_collections();
         self.retain_graph_readable(&mut collections);
         let _row_policies = self.prepare_read_policies(None)?;
-
         let node_labels =
             projection.and_then(|p| normalize_token_filter_list(p.node_labels.clone()));
         let node_types = projection.and_then(|p| normalize_token_filter_list(p.node_types.clone()));
@@ -596,7 +520,7 @@ impl RedDBRuntime {
                     let EntityKind::GraphNode(ref node) = entity.kind else {
                         return Ok(());
                     };
-                    let selected = |node: &crate::storage::unified::GraphNodeKind| {
+                    let selected = |node: &GraphNodeKind| {
                         matches_graph_node_projection(
                             &node.label,
                             &node.node_type,
@@ -627,7 +551,7 @@ impl RedDBRuntime {
                             &node.label,
                             &super::graph_node_label(&node.node_type),
                         )
-                        .map_err(|err| RedDBError::Query(err.to_string()))?;
+                        .map_err(RedDBError::query)?;
                     allowed_nodes.insert(id_str.clone());
                     if collect_properties {
                         if let EntityData::Node(node_data) = entity.data {
@@ -702,7 +626,7 @@ impl RedDBRuntime {
                     let edge_label = super::graph_edge_label(&edge.label);
                     graph
                         .add_edge_with_label(from_node, to_node, &edge_label, weight)
-                        .map_err(|err| RedDBError::Query(err.to_string()))?;
+                        .map_err(RedDBError::query)?;
                     if collect_properties {
                         if let EntityData::Edge(edge_data) = entity.data {
                             edge_properties.insert(
@@ -716,7 +640,6 @@ impl RedDBRuntime {
             )?;
         }
         let _ = (PolicyAction::Select, PolicyTargetKind::Nodes);
-
         Ok((graph, node_properties, edge_properties))
     }
 }
@@ -760,7 +683,7 @@ pub(super) fn resolve_materialized_graph_endpoint<'a>(
 
 pub(super) fn visit_graph_materialization_entities(
     store: &UnifiedStore,
-    manager: &crate::storage::unified::manager::SegmentManager,
+    manager: &SegmentManager,
     snapshot: Option<&super::impl_core::SnapshotContext>,
     kind: GraphEntityKind,
     mut visit: impl FnMut(UnifiedEntity) -> RedDBResult<()>,
@@ -783,7 +706,7 @@ pub(super) fn visit_graph_materialization_entities(
 }
 
 fn visit_resident_graph_materialization_entities(
-    manager: &crate::storage::unified::manager::SegmentManager,
+    manager: &SegmentManager,
     snapshot: Option<&super::impl_core::SnapshotContext>,
     kind: GraphEntityKind,
     mut visit: impl FnMut(crate::storage::unified::entity::UnifiedEntity) -> RedDBResult<()>,
@@ -813,20 +736,19 @@ fn visit_resident_graph_materialization_entities(
 mod pruning_tests {
     use super::*;
     use crate::storage::{EntityId, SegmentManager, UnifiedEntity};
-
     #[test]
     fn materialized_graph_reads_nodes_from_the_paged_checkpoint() {
-        let directory = tempfile::tempdir().expect("temporary graph database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("graph.rdb");
         let open = || {
             RedDBRuntime::with_options(
                 crate::RedDBOptions::persistent(&path)
                     .with_storage_profile(crate::StorageDeployPreset::Embedded.selection())
-                    .expect("paged storage profile")
+                    .expect("")
                     .with_bounded_disk_residency(true)
                     .with_memory_budget(1 << 30),
             )
-            .expect("persistent graph runtime")
+            .expect("")
         };
         let read = |runtime: &RedDBRuntime| {
             let reply = runtime.exec("MATCH (n:person) RETURN n.title AS title");
@@ -855,7 +777,7 @@ mod pruning_tests {
                          RETURN v.content AS name, n.title AS title"
                 ));
                 let rows = &reply.result.records;
-                assert_eq!(rows.len(), expected, "{join}: {rows:?}");
+                assert_eq!(rows.len(), expected);
                 let alice = Value::text("Alice");
                 assert_eq!(
                     rows.iter()
@@ -867,14 +789,13 @@ mod pruning_tests {
         };
         read(&runtime);
         check_join(&runtime);
-        runtime.checkpoint().expect("publish graph");
+        runtime.checkpoint().expect("");
         read(&runtime);
         drop(runtime);
         let reopened = open();
         read(&reopened);
         check_join(&reopened);
     }
-
     #[test]
     fn graph_materialization_bounds_temporary_payloads_and_propagates_callback_errors() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -887,7 +808,7 @@ mod pruning_tests {
                     "node",
                     HashMap::from([("payload".to_string(), Value::Blob(vec![7; 16 * 1024]))]),
                 ))
-                .expect("node");
+                .expect("");
         }
         let (_, baseline) = measure_allocations(|| {
             for entity in manager.scan_graph_kind(None, GraphEntityKind::Node) {
@@ -902,26 +823,19 @@ mod pruning_tests {
                 GraphEntityKind::Node,
                 |entity| {
                     count += 1;
-                    assert!(
-                        manager.get(entity.id).is_some(),
-                        "callback may re-enter storage"
-                    );
+                    assert!(manager.get(entity.id).is_some());
                     Ok(())
                 },
             )
         });
-        result.expect("materialization");
+        result.expect("");
         assert_eq!(count, 1024);
-        assert!(
-            allocations.peak_live_bytes < 8 * 1024 * 1024,
-            "{allocations:?}"
-        );
+        assert!(allocations.peak_live_bytes < 8 * 1024 * 1024);
         assert!(allocations.peak_live_bytes * 2 < baseline.peak_live_bytes);
         eprintln!(
             "graph materialization temporary peak: {} -> {} bytes",
             baseline.peak_live_bytes, allocations.peak_live_bytes
         );
-
         let mut count = 0;
         let error = visit_resident_graph_materialization_entities(
             &manager,
@@ -929,7 +843,7 @@ mod pruning_tests {
             GraphEntityKind::Node,
             |_| {
                 count += 1;
-                Err(RedDBError::Query("injected materialization failure".into()))
+                Err(RedDBError::query("injected materialization failure"))
             },
         )
         .expect_err("callback failure must stop the scan");
@@ -938,29 +852,28 @@ mod pruning_tests {
             .to_string()
             .contains("injected materialization failure"));
     }
-
     #[test]
     fn historical_endpoint_probes_consume_call_work() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let store = runtime.db().store();
         let manager = store.get_or_create_collection("history");
         for id in 1..=3 {
             manager
                 .insert(UnifiedEntity::vector(EntityId::new(id), "history", vec![]))
-                .expect("vector");
-            manager.force_seal().expect("seal");
+                .expect("");
+            manager.force_seal().expect("");
         }
         let mut historical =
             UnifiedEntity::graph_node(EntityId::new(100), "history", "node", Default::default());
         historical.set_logical_id(EntityId::new(99));
         historical.set_xmax(5);
-        manager.insert(historical).expect("historical node");
-        manager.force_seal().expect("seal node");
+        manager.insert(historical).expect("");
+        manager.force_seal().expect("");
         let allowed = std::collections::HashSet::from(["99".to_string()]);
         let collections = vec!["history".to_string()];
         let mut aliases = std::collections::HashMap::new();
         {
-            let _budget = super::super::function_budget::Scope::enter(2, 60_000).expect("budget");
+            let _budget = super::super::function_budget::Scope::enter(2, 60_000).expect("");
             let error = resolve_materialized_graph_endpoint(
                 "100",
                 &allowed,
@@ -969,14 +882,8 @@ mod pruning_tests {
                 &collections,
             )
             .expect_err("collection and segment probes exhaust budget");
-            assert!(
-                error.to_string().contains("execution work_max exceeded"),
-                "{error}"
-            );
-            assert!(
-                aliases.is_empty(),
-                "failed lookup cannot cache partial resolution"
-            );
+            assert!(error.to_string().contains("execution work_max exceeded"));
+            assert!(aliases.is_empty());
         }
         assert_eq!(
             resolve_materialized_graph_endpoint(
@@ -986,7 +893,7 @@ mod pruning_tests {
                 &store,
                 &collections,
             )
-            .expect("retained identity"),
+            .expect(""),
             Some("99")
         );
         for invalid in ["1", "missing", "101"] {
@@ -998,12 +905,11 @@ mod pruning_tests {
                     &store,
                     &collections,
                 )
-                .expect("absent node"),
+                .expect(""),
                 None
             );
         }
     }
-
     #[test]
     fn skipped_graph_segments_still_consume_call_work() {
         let manager = SegmentManager::new("vectors");
@@ -1014,20 +920,17 @@ mod pruning_tests {
                     "vectors",
                     vec![],
                 )])
-                .expect("vector segment");
-            manager.force_seal().expect("seal vectors");
+                .expect("");
+            manager.force_seal().expect("");
         }
-        let _budget = super::super::function_budget::Scope::enter(2, 60_000).expect("budget");
+        let _budget = super::super::function_budget::Scope::enter(2, 60_000).expect("");
         let error = visit_resident_graph_materialization_entities(
             &manager,
             None,
             GraphEntityKind::Node,
-            |_| panic!("vector payload must not be visited"),
+            |_| panic!(),
         )
         .expect_err("three segments exceed two work units");
-        assert!(
-            error.to_string().contains("execution work_max exceeded"),
-            "{error}"
-        );
+        assert!(error.to_string().contains("execution work_max exceeded"));
     }
 }

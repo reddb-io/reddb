@@ -48,15 +48,11 @@ pub(crate) enum LockIntent {
 
 pub(crate) trait ReadFrame {
     fn effective_scope(&self) -> Option<&str>;
-
     fn identity(&self) -> Option<(&str, Role)>;
-
     fn auth_principal(&self) -> Option<&crate::auth::UserId> {
         None
     }
-
     fn snapshot(&self) -> &Snapshot;
-
     fn snapshot_context(&self, runtime: &RedDBRuntime) -> SnapshotContext {
         SnapshotContext {
             branch: None,
@@ -68,17 +64,11 @@ pub(crate) trait ReadFrame {
             serializable_reader: None,
         }
     }
-
     fn as_of_floor(&self) -> Option<Xid>;
-
     fn cache_key(&self) -> &str;
-
     fn should_cache_result(&self) -> bool;
-
     fn required_privilege(&self) -> Privilege;
-
     fn lock_intent(&self) -> LockIntent;
-
     fn visible_collections(&self) -> Option<&std::collections::HashSet<String>>;
 }
 
@@ -163,11 +153,10 @@ fn reject_unresolvable_as_of(expr: &QueryExpr) -> RedDBResult<()> {
     if table.as_of.is_none() {
         return Ok(());
     }
-    Err(RedDBError::InvalidOperation(
+    Err(RedDBError::invalid_op(
         "AS OF cannot be resolved from a pre-parsed expression — \
          execute the statement text (execute_query / execute_prepared_query / \
-         execute_query_with_params) so the historical snapshot is resolved"
-            .to_string(),
+         execute_query_with_params) so the historical snapshot is resolved",
     ))
 }
 
@@ -448,10 +437,8 @@ impl StatementExecutionFrame {
         let identity = current_auth_identity();
         let required_privilege = classify_privilege(query);
         let lock_intent = classify_lock_intent(query);
-
         let auth_store = runtime.inner.auth_store.read().clone();
         let db_snapshot = runtime.inner.db.snapshot();
-
         Ok(Self {
             sql_time_ms: tx_context
                 .as_ref()
@@ -483,7 +470,6 @@ impl StatementExecutionFrame {
             row_arena: RefCell::new(None),
         })
     }
-
     pub(super) fn row_arena(&self) -> Rc<RefCell<super::query_exec::RowBufferArena>> {
         let mut slot = self.row_arena.borrow_mut();
         Rc::clone(
@@ -492,7 +478,6 @@ impl StatementExecutionFrame {
             }),
         )
     }
-
     pub(super) fn install(&self, runtime: &RedDBRuntime) -> StatementFrameGuards {
         StatementFrameGuards {
             _sql_time: SqlTimeGuard(SQL_TIME_MS.with(|time| time.replace(Some(self.sql_time_ms)))),
@@ -519,15 +504,12 @@ impl StatementExecutionFrame {
             }),
         }
     }
-
     pub(super) fn cache_key(&self) -> &str {
         &self.cache_key
     }
-
     pub(super) fn can_read_result_cache(&self) -> bool {
         <Self as ReadFrame>::should_cache_result(self)
     }
-
     pub(super) fn should_write_result_cache(&self, result: &RuntimeQueryResult) -> bool {
         <Self as ReadFrame>::should_cache_result(self)
             && !super::execution_context::universal_source_was_read()
@@ -541,7 +523,6 @@ impl StatementExecutionFrame {
             && result.result.pre_serialized_json.is_none()
             && (is_graph_tvf_engine(result.engine) || result.result.records.len() <= 5)
     }
-
     pub(super) fn read_result_cache(&self, runtime: &RedDBRuntime) -> Option<RuntimeQueryResult> {
         if runtime.resource_limits().read_execution_limits_enabled() {
             return None;
@@ -559,7 +540,6 @@ impl StatementExecutionFrame {
             None
         }
     }
-
     pub(super) fn write_result_cache(
         &self,
         runtime: &RedDBRuntime,
@@ -568,7 +548,6 @@ impl StatementExecutionFrame {
     ) {
         self.write_result_cache_for_query(runtime, result, scopes, None);
     }
-
     pub(super) fn write_result_cache_for_query(
         &self,
         runtime: &RedDBRuntime,
@@ -607,30 +586,28 @@ impl StatementExecutionFrame {
             );
         }
     }
-
     pub(super) fn prepare_cte(&self, query: &str) -> RedDBResult<Option<QueryExpr>> {
         if !has_with_prefix(query) {
             return Ok(None);
         }
-        let parsed =
-            reddb_rql::parser::parse(query).map_err(|err| RedDBError::Query(err.to_string()))?;
+        let parsed = reddb_rql::parser::parse(query).map_err(RedDBError::query)?;
         if parsed.with_clause.is_some() {
-            let rewritten = crate::storage::query::executors::inline_ctes(parsed)
-                .map_err(|err| RedDBError::Query(err.to_string()))?;
+            let rewritten =
+                crate::storage::query::executors::inline_ctes(parsed).map_err(RedDBError::query)?;
             return Ok(Some(rewritten));
         }
         Ok(None)
     }
-
     pub(super) fn prepare_statement(
         &self,
         runtime: &RedDBRuntime,
         query: &str,
     ) -> RedDBResult<PreparedStatement> {
         let mode = detect_mode(query);
-        if matches!(mode, QueryMode::Unknown) {
-            return Err(RedDBError::Query("unable to detect query mode".to_string()));
-        }
+        crate::bail_if!(
+            matches!(mode, QueryMode::Unknown),
+            RedDBError::query("unable to detect query mode")
+        );
         let first_word = split_command_word(query).0;
         let is_keyed_dsl =
             first_word.eq_ignore_ascii_case("KV") || first_word.eq_ignore_ascii_case("VAULT");
@@ -650,7 +627,6 @@ impl StatementExecutionFrame {
                 (shape, binds)
             }
         };
-
         let expr = if bypass_plan_cache {
             parse_multi(query).map_err(|err| RedDBError::Query(err.to_string()))?
         } else {
@@ -660,7 +636,6 @@ impl StatementExecutionFrame {
                 .read()
                 .peek(&cache_key)
                 .map(|cached| cached.statement_for(query, &prescan_binds));
-
             if let Some(statement) = cached {
                 match statement {
                     Some(statement) => statement,
@@ -697,10 +672,8 @@ impl StatementExecutionFrame {
             }
         };
         let expr = runtime.rewrite_view_refs(expr)?;
-
         Ok(PreparedStatement { expr, mode })
     }
-
     pub(super) fn check_query_privilege(
         &self,
         runtime: &RedDBRuntime,
@@ -728,7 +701,6 @@ impl StatementExecutionFrame {
             .check_query_privilege(expr)
             .map_err(|err| RedDBError::Query(format!("permission denied: {err}")))
     }
-
     pub(super) fn prepare_dispatch(
         &self,
         runtime: &RedDBRuntime,
@@ -757,12 +729,10 @@ impl StatementExecutionFrame {
             _lock: lock,
         }))
     }
-
     fn check_rights(&self, runtime: &RedDBRuntime, expr: &QueryExpr) -> RedDBResult<()> {
         runtime.validate_model_operations_before_auth(expr)?;
         self.check_query_privilege(runtime, expr)
     }
-
     fn try_short_circuit_if_not_exists(
         &self,
         runtime: &RedDBRuntime,
@@ -771,7 +741,6 @@ impl StatementExecutionFrame {
     ) -> RedDBResult<Option<super::RuntimeQueryResult>> {
         use crate::runtime::lock_manager::LockMode;
         use crate::runtime::locking::{LockerGuard, Resource};
-
         let is_candidate = matches!(
             expr,
             QueryExpr::CreateTable(q) if q.if_not_exists && !q.temporary
@@ -794,14 +763,12 @@ impl StatementExecutionFrame {
         } else {
             None
         };
-
         match expr {
             QueryExpr::CreateTable(q) => runtime.try_noop_create_table_if_not_exists(raw_query, q),
             QueryExpr::CreateIndex(q) => runtime.try_noop_create_index_if_not_exists(raw_query, q),
             _ => Ok(None),
         }
     }
-
     pub(super) fn release_snapshot_for_maintenance(&self, expr: &QueryExpr) {
         if matches!(
             expr,
@@ -810,7 +777,6 @@ impl StatementExecutionFrame {
             self.snapshot_retention.borrow_mut().take();
         }
     }
-
     pub(super) fn acquire_intent_locks(
         &self,
         runtime: &RedDBRuntime,
@@ -822,14 +788,12 @@ impl StatementExecutionFrame {
         lock_statement(runtime, expr)
     }
 }
-
 pub(super) fn lock_statement(
     runtime: &RedDBRuntime,
     expr: &QueryExpr,
 ) -> RedDBResult<Option<crate::runtime::locking::LockerGuard>> {
     use crate::runtime::lock_manager::LockMode;
     use crate::runtime::locking::{LockerGuard, Resource};
-
     if !runtime.config_bool("concurrency.locking.enabled", true) {
         return Ok(None);
     }
@@ -872,7 +836,6 @@ pub(super) fn lock_statement(
     }
     Ok(Some(guard))
 }
-
 impl ReadFrame for StatementExecutionFrame {
     fn snapshot_context(&self, runtime: &RedDBRuntime) -> SnapshotContext {
         SnapshotContext {
@@ -885,42 +848,33 @@ impl ReadFrame for StatementExecutionFrame {
             serializable_reader: self.serializable_reader,
         }
     }
-
     fn effective_scope(&self) -> Option<&str> {
         self.effective_scope.as_deref()
     }
-
     fn identity(&self) -> Option<(&str, Role)> {
         self.identity.as_ref().map(|(u, r)| (u.as_str(), *r))
     }
     fn auth_principal(&self) -> Option<&crate::auth::UserId> {
         self.auth_principal.as_ref()
     }
-
     fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
-
     fn as_of_floor(&self) -> Option<Xid> {
         self.as_of_floor
     }
-
     fn cache_key(&self) -> &str {
         &self.cache_key
     }
-
     fn should_cache_result(&self) -> bool {
         !self.is_volatile_query && self.cache_safe
     }
-
     fn required_privilege(&self) -> Privilege {
         self.required_privilege
     }
-
     fn lock_intent(&self) -> LockIntent {
         self.lock_intent
     }
-
     fn visible_collections(&self) -> Option<&HashSet<String>> {
         self.visible_collections
             .get_or_init(
@@ -937,7 +891,6 @@ impl ReadFrame for StatementExecutionFrame {
             .as_ref()
     }
 }
-
 pub struct EffectiveScope {
     pub(crate) captured_snapshot: Option<SnapshotContext>,
     pub(crate) tenant: Option<String>,
@@ -946,13 +899,11 @@ pub struct EffectiveScope {
     pub(crate) snapshot: Snapshot,
     pub(crate) visible_collections: Option<HashSet<String>>,
 }
-
 impl EffectiveScope {
     pub fn has_capability(&self, _capability: &str) -> bool {
         false
     }
 }
-
 impl ReadFrame for EffectiveScope {
     fn snapshot_context(&self, runtime: &RedDBRuntime) -> SnapshotContext {
         self.captured_snapshot
@@ -967,7 +918,6 @@ impl ReadFrame for EffectiveScope {
                 serializable_reader: None,
             })
     }
-
     fn effective_scope(&self) -> Option<&str> {
         self.tenant.as_deref()
     }
@@ -999,7 +949,6 @@ impl ReadFrame for EffectiveScope {
         self.visible_collections.as_ref()
     }
 }
-
 fn own_transaction_xids(
     ctx: Option<&crate::storage::transaction::snapshot::TxnContext>,
 ) -> HashSet<Xid> {
@@ -1015,7 +964,6 @@ fn own_transaction_xids(
     }
     set
 }
-
 impl RedDBRuntime {
     pub(crate) fn ai_scope(&self) -> EffectiveScope {
         let tenant = super::impl_core::current_tenant();
@@ -1045,21 +993,18 @@ impl RedDBRuntime {
         }
     }
 }
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::{LockIntent, Privilege, ReadFrame};
     use crate::auth::Role;
     use crate::storage::transaction::snapshot::{Snapshot, Xid};
     use std::collections::HashSet;
-
     pub(crate) struct FakeReadFrame {
         pub tenant: Option<String>,
         pub identity: Option<(String, Role)>,
         pub snapshot: Snapshot,
         pub visible: Option<HashSet<String>>,
     }
-
     impl FakeReadFrame {
         pub(crate) fn without_scope() -> Self {
             Self {
@@ -1072,7 +1017,6 @@ pub(crate) mod test_support {
                 visible: None,
             }
         }
-
         pub(crate) fn with_visible(visible: HashSet<String>) -> Self {
             Self {
                 tenant: Some("acme".to_string()),
@@ -1085,7 +1029,6 @@ pub(crate) mod test_support {
             }
         }
     }
-
     impl ReadFrame for FakeReadFrame {
         fn effective_scope(&self) -> Option<&str> {
             self.tenant.as_deref()
@@ -1116,7 +1059,6 @@ pub(crate) mod test_support {
         }
     }
 }
-
 impl RedDBRuntime {
     fn statement_snapshot(
         &self,
@@ -1125,16 +1067,15 @@ impl RedDBRuntime {
     ) -> RedDBResult<(Snapshot, Option<Xid>, SnapshotRetentionGuard)> {
         match peek_top_level_as_of_with_table(query) {
             Some((spec, Some(table))) => {
-                if !table.starts_with("red_")
-                    && !table.starts_with("red.")
-                    && !self.vcs_is_versioned(&table)?
-                {
-                    return Err(RedDBError::InvalidConfig(format!(
-                        "AS OF requires a versioned collection — \
+                crate::bail_if!(
+                    !table.starts_with("red_")
+                        && !table.starts_with("red.")
+                        && !self.vcs_is_versioned(&table)?,
+                    InvalidConfig,
+                    "AS OF requires a versioned collection — \
                          `{table}` has not opted in. \
                          Call vcs.set_versioned(\"{table}\", true) first."
-                    )));
-                }
+                );
                 let snapshot = self.vcs_resolve_snapshot(spec)?;
                 let xid = snapshot.xid;
                 let (snapshot, retention) = self.snapshot_manager().retain_snapshot(snapshot);
@@ -1162,7 +1103,6 @@ impl RedDBRuntime {
             },
         }
     }
-
     pub(super) fn result_cache_safe(&self, conn_id: u64) -> bool {
         let has_unsafe_xids = self
             .inner
@@ -1173,11 +1113,9 @@ impl RedDBRuntime {
         !has_unsafe_xids && !in_own_tx
     }
 }
-
 fn is_graph_tvf_engine(engine: &str) -> bool {
     matches!(engine, "runtime-graph-tvf" | "runtime-graph-tvf-inline")
 }
-
 fn caller_policies_depend_on_time(runtime: &RedDBRuntime) -> bool {
     let Some(store) = runtime
         .auth_store()
@@ -1192,7 +1130,6 @@ fn caller_policies_depend_on_time(runtime: &RedDBRuntime) -> bool {
             .any(|policy| policy.depends_on_time())
     })
 }
-
 pub(super) fn answer_cache_caller() -> String {
     use super::execution_context as context;
     let caller = (
@@ -1207,12 +1144,10 @@ pub(super) fn answer_cache_caller() -> String {
     );
     format!("{caller:?}")
 }
-
 pub(super) fn result_cache_key(query: &str) -> String {
     let caller = answer_cache_caller();
     format!("{}\u{001e}{query}\u{001e}{caller}", query.len())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,11 +1156,9 @@ mod tests {
         set_current_tenant,
     };
     use crate::runtime::RedDBRuntime;
-
     fn fresh_runtime() -> RedDBRuntime {
-        RedDBRuntime::in_memory().expect("in-memory runtime")
+        RedDBRuntime::in_memory().expect("")
     }
-
     #[test]
     fn a_local_tenant_holds_for_the_whole_statement() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -1344,15 +1277,15 @@ mod tests {
                 run("SET LOCAL TENANT 'acme'");
                 let names = run(&statement.replace("{t}", &table));
                 if !statement.contains("INSERT") && !statement.contains("MIGRATION") {
-                    assert_eq!(names, ["1"], "{table}: {statement}");
+                    assert_eq!(names, ["1"]);
                 }
                 let failing = format!(
                     "SELECT id FROM {table} WHERE id IN (SELECT num FROM side WHERE CAST('x' AS INT) = num)"
                 );
-                assert!(try_run(&failing).is_err(), "{failing}");
-                assert_eq!(run("SELECT CURRENT_TENANT()"), ["acme"], "{statement}");
+                assert!(try_run(&failing).is_err());
+                assert_eq!(run("SELECT CURRENT_TENANT()"), ["acme"]);
                 run("COMMIT");
-                assert_eq!(current_tenant(), None, "{statement}");
+                assert_eq!(current_tenant(), None);
                 run(&format!(
                     "ALTER TABLE {table} DISABLE {}",
                     if using.is_none() {
@@ -1373,17 +1306,16 @@ mod tests {
                     })
                     .collect();
                 rows.sort();
-                assert_eq!(rows, *expected, "{table}: {statement}");
+                assert_eq!(rows, *expected);
                 if children {
                     let left = run(&format!("SELECT num FROM child_{table}"));
-                    assert_eq!(left, ["2", "3"], "{table}: {statement}");
+                    assert_eq!(left, ["2", "3"]);
                 }
             }
         }
         clear_current_connection_id();
         reset_thread_locals();
     }
-
     #[test]
     fn work_for_another_tenant_puts_the_tenants_back() {
         use crate::runtime::ask_pipeline::AskScopeGuard;
@@ -1401,7 +1333,7 @@ mod tests {
             {
                 let frame =
                     StatementExecutionFrame::build(&runtime, StatementIdentity::Text("SELECT 1"))
-                        .expect("frame");
+                        .expect("");
                 assert_eq!(frame.effective_scope(), Some("local"));
                 let _guards = frame.install(&runtime);
                 {
@@ -1411,7 +1343,7 @@ mod tests {
                         &runtime,
                         StatementIdentity::Text("SELECT 2"),
                     )
-                    .expect("nested frame");
+                    .expect("");
                     let _nested = nested.install(&runtime);
                     assert_eq!(current_tenant().as_deref(), Some("other"));
                     assert_eq!(nested.effective_scope(), Some("other"));
@@ -1427,16 +1359,13 @@ mod tests {
         }
         reset_thread_locals();
     }
-
     enum HeldFrame {
         Ordinary,
         Nested,
         Historical,
     }
-
     fn verify_frame_survives_vacuum(delete: bool, kind: HeldFrame) {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
-
         reset_thread_locals();
         clear_current_connection_id();
         let runtime = fresh_runtime();
@@ -1444,15 +1373,13 @@ mod tests {
             set_current_connection_id(connection);
             let result = runtime.execute_query(sql);
             clear_current_connection_id();
-            result.expect("valid frame retention fixture statement")
+            result.expect("")
         };
         execute(1, "CREATE TABLE frame_rows (id TEXT, n INTEGER)");
         execute(1, "INSERT INTO frame_rows (id, n) VALUES ('row', 1)");
         let historical_xid = runtime.current_snapshot().xid;
         if matches!(kind, HeldFrame::Historical) {
-            runtime
-                .vcs_set_versioned("frame_rows", true)
-                .expect("enable historical reads");
+            runtime.vcs_set_versioned("frame_rows", true).expect("");
         }
         execute(2, "BEGIN");
         let query = if matches!(kind, HeldFrame::Historical) {
@@ -1460,13 +1387,13 @@ mod tests {
         } else {
             "SELECT id, n FROM frame_rows".to_string()
         };
-        let frame = StatementExecutionFrame::build(&runtime, StatementIdentity::Text(&query))
-            .expect("frame captures its snapshot");
+        let frame =
+            StatementExecutionFrame::build(&runtime, StatementIdentity::Text(&query)).expect("");
         let frame = if matches!(kind, HeldFrame::Nested) {
             let guards = frame.install(&runtime);
             let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("frame_rows"));
-            let nested = StatementExecutionFrame::build(&runtime, StatementIdentity::Expr(&expr))
-                .expect("nested frame inherits the protected snapshot");
+            let nested =
+                StatementExecutionFrame::build(&runtime, StatementIdentity::Expr(&expr)).expect("");
             drop(guards);
             drop(frame);
             nested
@@ -1490,19 +1417,9 @@ mod tests {
                 "frame_rows",
                 None,
             )
-            .expect("captured frame scan succeeds after vacuum");
-            assert_eq!(
-                records.len(),
-                1,
-                "vacuum reclaimed an active frame's visible row"
-            );
-            assert_eq!(
-                records[0]
-                    .get("n")
-                    .expect("selected value exists")
-                    .to_string(),
-                "1"
-            );
+            .expect("");
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].get("n").expect("").to_string(), "1");
         }
         drop(frame);
         execute(1, "VACUUM frame_rows");
@@ -1510,42 +1427,32 @@ mod tests {
             .db()
             .store()
             .get_collection("frame_rows")
-            .expect("fixture collection exists")
+            .expect("")
             .query_all(|_| true)
             .len();
-        assert_eq!(
-            physical,
-            usize::from(!delete),
-            "completed frame leaked its retention pin"
-        );
+        assert_eq!(physical, usize::from(!delete));
         clear_current_connection_id();
     }
-
     #[test]
     fn autocommit_frame_retains_update_until_scan_completes() {
         verify_frame_survives_vacuum(false, HeldFrame::Ordinary);
     }
-
     #[test]
     fn autocommit_frame_retains_delete_until_scan_completes() {
         verify_frame_survives_vacuum(true, HeldFrame::Ordinary);
     }
-
     #[test]
     fn nested_frame_retains_history_after_parent_frame_drops() {
         verify_frame_survives_vacuum(false, HeldFrame::Nested);
     }
-
     #[test]
     fn historical_frame_retains_history_until_scan_completes() {
         verify_frame_survives_vacuum(true, HeldFrame::Historical);
     }
-
     fn reset_thread_locals() {
         clear_current_tenant();
         clear_current_auth_identity();
     }
-
     #[test]
     fn sql_comments_and_whitespace_preserve_results() {
         reset_thread_locals();
@@ -1559,10 +1466,10 @@ mod tests {
             cte,
         ] {
             let rows = rt.exec(sql).result.records;
-            assert_eq!(rows.len(), 1, "{sql}");
+            assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get("id"), Some(&reddb_types::Value::Integer(1)));
         }
-        let plan = rt.explain_query(cte).expect("explain CTE");
+        let plan = rt.explain_query(cte).expect("");
         assert_eq!(plan.cte_materializations, ["t"]);
         rt.exec("INSERT\tINTO users (id) VALUES (2)");
         let sql = "-- report\nWITH t AS (SELECT id FROM users) SELECT id FROM t WHERE id = $1";
@@ -1573,19 +1480,17 @@ mod tests {
             assert_eq!(result.result.records[0].get("id"), Some(&value));
         }
     }
-
     #[test]
     fn autocommit_select_takes_live_snapshot() {
         reset_thread_locals();
         let rt = fresh_runtime();
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1"))
-            .expect("frame builds for SELECT 1");
+        let frame =
+            StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1")).expect("");
         let f: &dyn ReadFrame = &frame;
-        assert!(f.as_of_floor().is_none(), "live read has no AS OF floor");
+        assert!(f.as_of_floor().is_none());
         assert_eq!(f.snapshot().xid, rt.snapshot_manager().peek_next_xid() - 1);
         assert!(!f.snapshot().sees(rt.snapshot_manager().peek_next_xid(), 0));
     }
-
     #[test]
     fn autocommit_snapshot_does_not_lose_rows_after_index_publication() {
         reset_thread_locals();
@@ -1594,13 +1499,11 @@ mod tests {
         rt.exec("INSERT INTO frame_index_race (id, status) VALUES (1, 'old'), (2, 'old')");
         rt.exec("CREATE INDEX frame_status_hash ON frame_index_race (status) USING HASH");
         let sql = "SELECT id FROM frame_index_race WHERE status = 'old'";
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
-            .expect("capture autocommit snapshot");
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql)).expect("");
         rt.exec("UPDATE frame_index_race SET status = 'new' WHERE id = 1");
-        let reddb_rql::ast::QueryExpr::Table(query) =
-            reddb_rql::modes::parse_multi(sql).expect("parse")
+        let reddb_rql::ast::QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).expect("")
         else {
-            panic!("expected table query");
+            panic!();
         };
         let _guards = frame.install(&rt);
         let records =
@@ -1609,19 +1512,14 @@ mod tests {
                 &query,
                 Some(rt.index_store_ref()),
             )
-            .expect("read captured snapshot");
+            .expect("");
         let mut ids = records
             .iter()
-            .map(|record| record.get("id").expect("id").to_string())
+            .map(|record| record.get("id").expect("").to_string())
             .collect::<Vec<_>>();
         ids.sort();
-        assert_eq!(
-            ids,
-            ["1", "2"],
-            "current index omitted a visible historical row"
-        );
+        assert_eq!(ids, ["1", "2"]);
     }
-
     #[test]
     fn captured_dml_snapshot_finds_rows_after_index_publication() {
         reset_thread_locals();
@@ -1630,16 +1528,15 @@ mod tests {
         rt.exec("INSERT INTO frame_dml_race (id, status) VALUES (1, 'old'), (2, 'old')");
         rt.exec("CREATE INDEX frame_dml_status ON frame_dml_race (status) USING HASH");
         let sql = "DELETE FROM frame_dml_race WHERE status = 'old'";
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
-            .expect("capture DML snapshot");
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql)).expect("");
         rt.exec("UPDATE frame_dml_race SET status = 'new' WHERE id = 1");
         let reddb_rql::ast::QueryExpr::Table(query) =
             reddb_rql::modes::parse_multi("SELECT id FROM frame_dml_race WHERE status = 'old'")
-                .expect("parse filter")
+                .expect("")
         else {
-            panic!("expected table query")
+            panic!()
         };
-        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
+        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("");
         let _guards = frame.install(&rt);
         let ids = super::super::dml_target_scan::DmlTargetScan::new(
             &rt,
@@ -1648,14 +1545,9 @@ mod tests {
             None,
         )
         .find_target_ids()
-        .expect("find DML targets");
-        assert_eq!(
-            ids.len(),
-            2,
-            "DML target scan must discover both snapshot-visible rows"
-        );
+        .expect("");
+        assert_eq!(ids.len(), 2);
     }
-
     #[test]
     fn captured_snapshot_survives_indexed_update_and_delete_for_range_queries() {
         reset_thread_locals();
@@ -1664,14 +1556,12 @@ mod tests {
         rt.exec("INSERT INTO frame_range_race (id, score) VALUES (1, 10), (2, 20)");
         rt.exec("CREATE INDEX frame_score_range ON frame_range_race (score)");
         let sql = "SELECT id FROM frame_range_race WHERE score >= 10 AND score <= 20 ORDER BY id";
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
-            .expect("capture read snapshot");
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql)).expect("");
         rt.exec("UPDATE frame_range_race SET score = 99 WHERE id = 1");
         rt.exec("DELETE FROM frame_range_race WHERE id = 2");
-        let reddb_rql::ast::QueryExpr::Table(query) =
-            reddb_rql::modes::parse_multi(sql).expect("parse")
+        let reddb_rql::ast::QueryExpr::Table(query) = reddb_rql::modes::parse_multi(sql).expect("")
         else {
-            panic!("expected table query");
+            panic!();
         };
         let _guards = frame.install(&rt);
         let records =
@@ -1680,14 +1570,13 @@ mod tests {
                 &query,
                 Some(rt.index_store_ref()),
             )
-            .expect("read captured snapshot");
+            .expect("");
         let ids = records
             .iter()
-            .map(|record| record.get("id").expect("id").to_string())
+            .map(|record| record.get("id").expect("").to_string())
             .collect::<Vec<_>>();
         assert_eq!(ids, ["1", "2"]);
     }
-
     #[test]
     fn dml_target_scan_does_not_retry_inside_stored_function_budget() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1701,14 +1590,14 @@ mod tests {
             &rt,
             StatementIdentity::Text("DELETE FROM dml_budget_guard WHERE status = 'old'"),
         )
-        .expect("capture snapshot");
+        .expect("");
         let reddb_rql::ast::QueryExpr::Table(query) =
             reddb_rql::modes::parse_multi("SELECT id FROM dml_budget_guard WHERE status = 'old'")
-                .expect("parse filter")
+                .expect("")
         else {
-            panic!("expected table query")
+            panic!()
         };
-        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
+        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("");
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&calls);
         *rt.index_store_ref().mutation_hook.lock() = Some(Arc::new(move |collection, phase| {
@@ -1718,8 +1607,7 @@ mod tests {
                 observed.fetch_add(1, Ordering::SeqCst);
             }
         }));
-        let _budget = super::super::function_budget::Scope::enter(1_000, 10_000)
-            .expect("stored function budget");
+        let _budget = super::super::function_budget::Scope::enter(1_000, 10_000).expect("");
         let _guards = frame.install(&rt);
         let ids = super::super::dml_target_scan::DmlTargetScan::new(
             &rt,
@@ -1728,16 +1616,11 @@ mod tests {
             None,
         )
         .find_target_ids()
-        .expect("find DML targets");
+        .expect("");
         assert_eq!(ids.len(), 1);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "bounded stored functions must not retry indexed discovery"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         *rt.index_store_ref().mutation_hook.lock() = None;
     }
-
     #[test]
     fn dml_target_selection_preserves_snapshot_when_publication_races() {
         use std::sync::{mpsc, Arc, Mutex};
@@ -1751,14 +1634,14 @@ mod tests {
             &rt,
             StatementIdentity::Text("DELETE FROM dml_lookup_race WHERE status = 'old'"),
         )
-        .expect("capture snapshot");
+        .expect("");
         let reddb_rql::ast::QueryExpr::Table(query) =
             reddb_rql::modes::parse_multi("SELECT id FROM dml_lookup_race WHERE status = 'old'")
-                .expect("parse filter")
+                .expect("")
         else {
-            panic!("expected table query")
+            panic!()
         };
-        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("filter");
+        let filter = reddb_rql::sql_lowering::effective_table_filter(&query).expect("");
         let (started_tx, started_rx) = mpsc::channel();
         let (published_tx, published_rx) = mpsc::channel();
         let published_rx = Mutex::new(published_rx);
@@ -1768,30 +1651,27 @@ mod tests {
                 && phase == super::super::index_store::MutationTestPhase::DmlTargetSelectionStarted
                 && first.swap(false, std::sync::atomic::Ordering::SeqCst)
             {
-                started_tx.send(()).expect("notify writer");
+                started_tx.send(()).expect("");
                 published_rx
                     .lock()
                     .unwrap()
                     .recv_timeout(Duration::from_secs(10))
-                    .expect("writer published");
+                    .expect("");
             }
         }));
         std::thread::scope(|scope| {
             let writer_rt = &rt;
             let writer = scope.spawn(move || {
-                started_rx
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("lookup started");
+                started_rx.recv_timeout(Duration::from_secs(10)).expect("");
                 writer_rt.exec("UPDATE dml_lookup_race SET status = 'new' WHERE id = 1");
-                published_tx.send(()).expect("release lookup");
+                published_tx.send(()).expect("");
             });
             let limits = super::super::resource_limits::ResourceLimits {
                 max_query_duration: Some(Duration::from_secs(30)),
                 ..Default::default()
             };
             let slots = std::sync::atomic::AtomicU64::new(0);
-            let _budget = super::super::query_budget::Scope::enter(&limits, &slots)
-                .expect("query deadline scope");
+            let _budget = super::super::query_budget::Scope::enter(&limits, &slots).expect("");
             let _guards = frame.install(&rt);
             let ids = super::super::dml_target_scan::DmlTargetScan::new(
                 &rt,
@@ -1800,17 +1680,12 @@ mod tests {
                 None,
             )
             .find_target_ids()
-            .expect("find DML targets");
-            writer.join().expect("writer thread");
-            assert_eq!(
-                ids.len(),
-                2,
-                "racing publication must not omit a snapshot-visible row"
-            );
+            .expect("");
+            writer.join().expect("");
+            assert_eq!(ids.len(), 2);
         });
         *rt.index_store_ref().mutation_hook.lock() = None;
     }
-
     #[test]
     fn replica_replay_preserves_snapshots_across_insert_update_and_delete() {
         use crate::replication::cdc::{change_record_from_entity, ChangeOperation};
@@ -1824,14 +1699,13 @@ mod tests {
         replica
             .exec("CREATE INDEX replica_snapshot_status ON replica_snapshot (status) USING HASH");
         let sql = "SELECT id FROM replica_snapshot WHERE status = 'old'";
-        let capture = || {
-            StatementExecutionFrame::build(&replica, StatementIdentity::Text(sql)).expect("capture")
-        };
+        let capture =
+            || StatementExecutionFrame::build(&replica, StatementIdentity::Text(sql)).expect("");
         let read = |frame: &StatementExecutionFrame| {
             let reddb_rql::ast::QueryExpr::Table(query) =
-                reddb_rql::modes::parse_multi(sql).expect("parse")
+                reddb_rql::modes::parse_multi(sql).expect("")
             else {
-                panic!("table")
+                panic!()
             };
             let _guards = frame.install(&replica);
             super::super::query_exec::table::execute_runtime_canonical_table_query_indexed(
@@ -1839,7 +1713,7 @@ mod tests {
                 &query,
                 Some(replica.index_store_ref()),
             )
-            .expect("snapshot read")
+            .expect("")
             .len()
         };
         let empty = capture();
@@ -1869,19 +1743,15 @@ mod tests {
                     ),
                     ApplyMode::Replica,
                 )
-                .expect("replay");
+                .expect("");
         };
         replay(1, ChangeOperation::Insert);
-        assert_eq!(
-            read(&empty),
-            0,
-            "replay must not backdate an insert into an earlier snapshot"
-        );
+        assert_eq!(read(&empty), 0);
         let inserted = capture();
         source.exec("UPDATE replica_snapshot SET status = 'new' WHERE id = 1");
         replay(2, ChangeOperation::Update);
-        assert_eq!(read(&inserted), 1, "old version remains visible");
-        assert_eq!(read(&capture()), 0, "fresh snapshot uses the updated index");
+        assert_eq!(read(&inserted), 1);
+        assert_eq!(read(&capture()), 0);
         let all_sql = "SELECT id FROM replica_snapshot";
         let before_delete =
             StatementExecutionFrame::build(&replica, StatementIdentity::Text(all_sql)).unwrap();
@@ -1889,7 +1759,7 @@ mod tests {
         let reddb_rql::ast::QueryExpr::Table(query) =
             reddb_rql::modes::parse_multi(all_sql).unwrap()
         else {
-            panic!("table")
+            panic!()
         };
         {
             let _guards = before_delete.install(&replica);
@@ -1906,7 +1776,6 @@ mod tests {
         }
         assert_eq!(replica.exec(all_sql).result.records.len(), 0);
     }
-
     #[test]
     fn autocommit_index_reads_keep_old_rows_while_another_transaction_is_open() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -1916,7 +1785,7 @@ mod tests {
             set_current_connection_id(connection);
             let result = rt.execute_query(sql);
             clear_current_connection_id();
-            result.expect("statement")
+            result.expect("")
         };
         execute(1, "CREATE TABLE active_writer_rows (id INT, status TEXT)");
         execute(
@@ -1955,31 +1824,26 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn frame_captures_identity_and_scope() {
         reset_thread_locals();
         set_current_tenant("acme".to_string());
         set_current_auth_identity("alice".to_string(), Role::Write);
-
         let rt = fresh_runtime();
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1"))
-            .expect("frame builds");
+        let frame =
+            StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1")).expect("");
         let f: &dyn ReadFrame = &frame;
-
         assert_eq!(f.effective_scope(), Some("acme"));
-        let id = f.identity().expect("identity captured");
+        let id = f.identity().expect("");
         assert_eq!(id.0, "alice");
         assert!(matches!(id.1, Role::Write));
         assert!(
             f.cache_key().contains("acme") && f.cache_key().contains("alice"),
-            "cache key folds in scope + identity, got {:?}",
+            "{:?}",
             f.cache_key()
         );
-
         reset_thread_locals();
     }
-
     #[test]
     fn as_of_rejects_non_versioned_user_collection() {
         reset_thread_locals();
@@ -1989,22 +1853,16 @@ mod tests {
             StatementIdentity::Text("SELECT * FROM not_versioned AS OF COMMIT 'deadbeef'"),
         ) {
             Err(e) => e,
-            Ok(_) => panic!("AS OF on non-versioned user collection rejected"),
+            Ok(_) => panic!(),
         };
-
         let msg = format!("{err}");
-        assert!(
-            msg.contains("AS OF requires a versioned collection"),
-            "expected AS OF rejection, got: {msg}"
-        );
+        assert!(msg.contains("AS OF requires a versioned collection"));
     }
-
     #[test]
     fn select_path_routes_through_frame_cache_key() {
         reset_thread_locals();
         set_current_tenant("acme".to_string());
         set_current_auth_identity("alice".to_string(), Role::Read);
-
         let rt = fresh_runtime();
         let result = rt.exec("SELECT 1");
         assert_eq!(result.statement_type, "select");
@@ -2013,16 +1871,9 @@ mod tests {
             .0
             .keys()
             .any(|k| k.contains("acme") && k.contains("alice"));
-        assert!(
-            any_keyed_with_scope,
-            "expected at least one result-cache key carrying tenant+identity, \
-             got keys: {:?}",
-            cache.0.keys().collect::<Vec<_>>()
-        );
-
+        assert!(any_keyed_with_scope);
         reset_thread_locals();
     }
-
     #[test]
     fn volatile_select_does_not_populate_result_cache() {
         reset_thread_locals();
@@ -2031,24 +1882,19 @@ mod tests {
             &rt,
             StatementIdentity::Text("SELECT pg_advisory_unlock(1)"),
         )
-        .expect("frame");
+        .expect("");
         let f: &dyn ReadFrame = &frame;
-        assert!(
-            !f.should_cache_result(),
-            "volatile builtin must disable result-cache safety"
-        );
+        assert!(!f.should_cache_result());
         let _ = rt.exec("SELECT pg_advisory_unlock(1)");
         let cache = rt.inner.result_blob_entries.read();
         let key = result_cache_key("SELECT pg_advisory_unlock(1)");
         assert!(
             !cache.0.contains_key(&key),
-            "volatile SELECT must not populate result cache, found key {key:?} in {:?}",
+            "{key:?} {:?}",
             cache.0.keys().collect::<Vec<_>>()
         );
-
         reset_thread_locals();
     }
-
     #[test]
     fn every_caller_has_a_result_cache_key_of_its_own() {
         use crate::auth::UserId;
@@ -2090,41 +1936,35 @@ mod tests {
             set_current_auth_principal(UserId::platform("b"), Role::Read);
             let text = format!("WITHIN TENANT 'a' {within} SELECT 1");
             let (scope, inner) = crate::runtime::within_clause::try_strip_within_prefix(&text)
-                .expect("valid prefix")
-                .expect("a prefix");
+                .expect("")
+                .expect("");
             let _scope = ScopeOverrideGuard::install(scope);
             keys.insert(result_cache_key(inner));
         }
         reset_thread_locals();
-        assert_eq!(keys.len(), callers.len() + named.len(), "{keys:?}");
+        assert_eq!(keys.len(), callers.len() + named.len());
     }
-
     #[test]
     fn result_cache_populates_blob_path() {
         reset_thread_locals();
         let rt = fresh_runtime();
         let result = rt.exec("SELECT 1");
         assert_eq!(result.statement_type, "select");
-
         let key = result_cache_key("SELECT 1");
         rt.inner.result_blob_entries.write().5 = Some(std::time::Instant::now());
         rt.promote_volatile_result_cache_entry();
-        assert!(
-            rt.inner
-                .result_blob_cache
-                .get("runtime.result_cache", &key)
-                .is_some(),
-            "blob backend should stamp the Blob Cache path"
-        );
+        assert!(rt
+            .inner
+            .result_blob_cache
+            .get("runtime.result_cache", &key)
+            .is_some());
         assert!(rt.inner.result_blob_entries.read().0.contains_key(&key));
     }
-
     #[test]
     fn b172_time_conditions_are_not_outlived_by_a_cached_result() {
         use crate::auth::policies::Policy;
         use crate::auth::store::{AuthStore, PrincipalRef};
         use crate::auth::{AuthConfig, Role, UserId};
-
         reset_thread_locals();
         let rt = fresh_runtime();
         for sql in [
@@ -2133,11 +1973,7 @@ mod tests {
         ] {
             rt.execute_query(sql).expect(sql);
         }
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         for user in ["plain", "expiring", "future_deny", "windowed", "grouped"] {
             store.create_user(user, "pw", Role::Write).expect(user);
         }
@@ -2168,11 +2004,11 @@ mod tests {
         ] {
             let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
             store
-                .put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+                .put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
             store
                 .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-                .expect("attach policy");
+                .expect("");
         }
         store
             .attach_policy(PrincipalRef::User(UserId::platform("grouped")), "plain")
@@ -2184,7 +2020,7 @@ mod tests {
             set_current_auth_identity(user.to_string(), Role::Write);
             let result = rt.execute_query(sql);
             let safe = StatementExecutionFrame::build(&rt, StatementIdentity::Text(sql))
-                .expect("frame")
+                .expect("")
                 .can_read_result_cache();
             clear_current_auth_identity();
             (result.map(|result| result.result.records.len()), safe)
@@ -2196,16 +2032,16 @@ mod tests {
             ("future_deny", false),
         ] {
             let (rows, safe) = read(user);
-            assert_eq!(rows.expect(user), 1, "{user}");
-            assert_eq!(safe, cached, "{user}");
+            assert_eq!(rows.expect(user), 1);
+            assert_eq!(safe, cached);
         }
         assert!(!read("windowed").1);
 
         let wait = expires.saturating_sub(crate::utils::now_unix_millis());
         std::thread::sleep(std::time::Duration::from_millis(wait + 20));
-        assert!(read("expiring").0.is_err(), "the permission has expired");
-        assert!(read("future_deny").0.is_err(), "the denial has started");
-        assert_eq!(read("plain").0.expect("plain"), 1);
+        assert!(read("expiring").0.is_err());
+        assert!(read("future_deny").0.is_err());
+        assert_eq!(read("plain").0.expect(""), 1);
 
         store
             .attach_policy(
@@ -2213,7 +2049,7 @@ mod tests {
                 "expiring",
             )
             .unwrap();
-        assert!(!read("grouped").1, "a group policy with a time condition");
+        assert!(!read("grouped").1);
         reset_thread_locals();
     }
 
@@ -2223,13 +2059,11 @@ mod tests {
         let rt = fresh_runtime();
         let _ = rt.exec("SELECT pg_advisory_unlock(1)");
         let key = result_cache_key("SELECT pg_advisory_unlock(1)");
-        assert!(
-            rt.inner
-                .result_blob_cache
-                .get("runtime.result_cache", &key)
-                .is_none(),
-            "volatile SELECT must not populate blob result cache"
-        );
+        assert!(rt
+            .inner
+            .result_blob_cache
+            .get("runtime.result_cache", &key)
+            .is_none());
         assert!(!rt.inner.result_blob_entries.read().0.contains_key(&key));
     }
 
@@ -2241,18 +2075,11 @@ mod tests {
             &rt,
             StatementIdentity::Text("SELECT * FROM red.vcs.commits AS OF SNAPSHOT 1"),
         )
-        .expect("AS OF SNAPSHOT 1 on red.vcs.commits resolves");
+        .expect("");
         let f: &dyn ReadFrame = &frame;
-        assert_eq!(
-            f.as_of_floor(),
-            Some(1),
-            "AS OF SNAPSHOT 1 records xid=1 as the floor"
-        );
+        assert_eq!(f.as_of_floor(), Some(1));
         assert_eq!(f.snapshot().xid, 1);
-        assert!(
-            f.snapshot().in_progress.is_empty(),
-            "historical reads have no in-progress set"
-        );
+        assert!(f.snapshot().in_progress.is_empty());
     }
 
     #[test]
@@ -2317,10 +2144,10 @@ mod tests {
 
         for (q, want_priv, want_lock) in cases {
             let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text(q))
-                .unwrap_or_else(|e| panic!("frame builds for {q:?}: {e}"));
+                .unwrap_or_else(|e| panic!("{q:?} {e}"));
             let f: &dyn ReadFrame = &frame;
-            assert_eq!(f.required_privilege(), want_priv, "privilege for {q:?}");
-            assert_eq!(f.lock_intent(), want_lock, "lock intent for {q:?}");
+            assert_eq!(f.required_privilege(), want_priv);
+            assert_eq!(f.lock_intent(), want_lock);
         }
     }
 
@@ -2334,28 +2161,18 @@ mod tests {
             &rt,
             StatementIdentity::Text("INSERT INTO t (id) VALUES (1)"),
         )
-        .expect("frame builds for INSERT");
+        .expect("");
         let f: &dyn ReadFrame = &frame;
-        assert_eq!(
-            f.required_privilege(),
-            Privilege::Write,
-            "INSERT classified as Write"
-        );
-        let id = f.identity().expect("identity captured");
-        assert!(
-            !f.required_privilege().is_satisfied_by(id.1),
-            "Role::Read does not satisfy Privilege::Write — frame must deny"
-        );
+        assert_eq!(f.required_privilege(), Privilege::Write);
+        let id = f.identity().expect("");
+        assert!(!f.required_privilege().is_satisfied_by(id.1));
         use reddb_rql::ast::{QueryExpr, TableQuery};
         let expr = QueryExpr::Table(TableQuery::new("t"));
         let err = frame
             .check_query_privilege(&rt, &expr)
             .expect_err("denied via frame's coarse privilege gate");
         let msg = format!("{err}");
-        assert!(
-            msg.contains("permission denied") && msg.contains("Write"),
-            "expected frame-level Write deny, got: {msg}"
-        );
+        assert!(msg.contains("permission denied") && msg.contains("Write"));
 
         reset_thread_locals();
     }
@@ -2373,21 +2190,16 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(", ");
             rt.execute_query(&format!("INSERT INTO big (id) VALUES {values}"))
-                .unwrap_or_else(|err| panic!("insert rows {start}..{end}: {err:?}"));
+                .unwrap_or_else(|err| panic!("{start} {end} {err:?}"));
         }
 
         let result = rt.exec("SELECT id FROM big ORDER BY id");
         assert_eq!(result.statement_type, "select");
-        assert_eq!(
-            result.result.records.len(),
-            N,
-            "every inserted row streams back through the arena-backed channel"
-        );
+        assert_eq!(result.result.records.len(), N);
         for (i, record) in result.result.records.iter().enumerate() {
             assert_eq!(
                 record.get("id"),
-                Some(&reddb_types::Value::Integer(i as i64)),
-                "row {i} is byte-identical to the per-request-allocation baseline"
+                Some(&reddb_types::Value::Integer(i as i64))
             );
         }
 
@@ -2409,23 +2221,14 @@ mod tests {
             let path = manifest_dir.join(relative);
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
-            assert!(
-                text.contains(delegation),
-                "{relative} should delegate parameterized query execution through {delegation}"
-            );
-            assert!(
-                !text.contains("user_params::bind"),
-                "{relative} must not bind SQL params in the transport adapter"
-            );
+            assert!(text.contains(delegation));
+            assert!(!text.contains("user_params::bind"));
         }
-        let seam = std::fs::read_to_string(manifest_dir.join("src/runtime/query_request.rs"))
-            .expect("read src/runtime/query_request.rs");
-        assert!(
-            seam.contains("self.runtime.execute_bound_params("),
-            "the Request module must send bound SQL to the runtime"
-        );
-        let core = std::fs::read_to_string(manifest_dir.join("src/runtime/impl_core.rs"))
-            .expect("read src/runtime/impl_core.rs");
+        let seam =
+            std::fs::read_to_string(manifest_dir.join("src/runtime/query_request.rs")).expect("");
+        assert!(seam.contains("self.runtime.execute_bound_params("));
+        let core =
+            std::fs::read_to_string(manifest_dir.join("src/runtime/impl_core.rs")).expect("");
         let (_, direct) = core
             .split_once("pub fn execute_query_with_params(")
             .unwrap();
@@ -2443,19 +2246,14 @@ mod tests {
         reset_thread_locals();
         let rt = fresh_runtime();
 
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("BEGIN"))
-            .expect("frame builds for BEGIN");
+        let frame =
+            StatementExecutionFrame::build(&rt, StatementIdentity::Text("BEGIN")).expect("");
         let f: &dyn ReadFrame = &frame;
         assert_eq!(f.lock_intent(), LockIntent::None);
         use reddb_rql::ast::{QueryExpr, TableQuery};
         let expr = QueryExpr::Table(TableQuery::new("t"));
-        let guard = frame
-            .acquire_intent_locks(&rt, &expr)
-            .expect("no lock is attempted");
-        assert!(
-            guard.is_none(),
-            "BEGIN frame's lock_intent=None must short-circuit lock acquisition"
-        );
+        let guard = frame.acquire_intent_locks(&rt, &expr).expect("");
+        assert!(guard.is_none());
     }
 
     #[test]
@@ -2468,18 +2266,16 @@ mod tests {
             &rt,
             StatementIdentity::Text("SELECT * FROM nested_snap"),
         )
-        .expect("outer frame builds");
+        .expect("");
         let _outer_guards = outer.install(&rt);
         rt.exec("INSERT INTO nested_snap (id) VALUES (1)");
 
         let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("nested_snap"));
-        let nested = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr))
-            .expect("nested frame builds");
+        let nested = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr)).expect("");
 
         assert_eq!(
             ReadFrame::snapshot(&nested).xid,
-            ReadFrame::snapshot(&outer).xid,
-            "nested execution must inherit the outer statement's snapshot"
+            ReadFrame::snapshot(&outer).xid
         );
     }
 
@@ -2493,7 +2289,7 @@ mod tests {
             &rt,
             StatementIdentity::Text("SELECT * FROM nested_text_snap"),
         )
-        .expect("outer frame builds");
+        .expect("");
         let _outer_guards = outer.install(&rt);
         rt.exec("INSERT INTO nested_text_snap (id) VALUES (1)");
 
@@ -2501,13 +2297,11 @@ mod tests {
             &rt,
             StatementIdentity::Text("SELECT * FROM nested_text_snap"),
         )
-        .expect("nested frame builds");
+        .expect("");
 
         assert_ne!(
             ReadFrame::snapshot(&nested).xid,
-            ReadFrame::snapshot(&outer).xid,
-            "a nested text statement must mint a fresh snapshot, not inherit \
-             the enclosing statement's frozen view"
+            ReadFrame::snapshot(&outer).xid
         );
     }
 
@@ -2522,13 +2316,10 @@ mod tests {
 
         let err = match StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr)) {
             Err(err) => err,
-            Ok(_) => panic!("AS OF without statement text must be refused, not read live"),
+            Ok(_) => panic!(),
         };
         let msg = format!("{err}");
-        assert!(
-            msg.contains("AS OF cannot be resolved from a pre-parsed expression"),
-            "expected a loud AS OF refusal, got: {msg}"
-        );
+        assert!(msg.contains("AS OF cannot be resolved from a pre-parsed expression"));
     }
 
     #[test]
@@ -2537,14 +2328,10 @@ mod tests {
         let rt = fresh_runtime();
 
         let expr = QueryExpr::Table(reddb_rql::ast::TableQuery::new("t"));
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr))
-            .expect("expr frame builds");
+        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Expr(&expr)).expect("");
 
-        assert!(frame.cache_key().is_empty(), "expr frame has no cache key");
-        assert!(
-            !frame.can_read_result_cache(),
-            "expr frame must never serve from the result cache"
-        );
+        assert!(frame.cache_key().is_empty());
+        assert!(!frame.can_read_result_cache());
     }
 
     #[test]
@@ -2563,12 +2350,10 @@ mod tests {
         let blocker = std::thread::spawn(move || {
             let locks = blocker_rt.locks_to_change("busy_pub");
             let _locks = locks.lock();
-            ready_tx.send(()).expect("signal ready");
+            ready_tx.send(()).expect("");
             let _ = release_rx.recv_timeout(Duration::from_secs(30));
         });
-        ready_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("blocker acquired locks");
+        ready_rx.recv_timeout(Duration::from_secs(5)).expect("");
 
         let (done_tx, done_rx) = mpsc::channel();
         let worker_rt = rt.clone();
@@ -2580,35 +2365,23 @@ mod tests {
             let _ = done_tx.send((r1.map(|_| ()), r2.map(|_| ())));
         });
 
-        let (r1, r2) = done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("IF NOT EXISTS must not block on vault_publication_lock or topology_lock");
-        r1.expect("CREATE TABLE IF NOT EXISTS succeeds");
-        r2.expect("CREATE UNIQUE INDEX IF NOT EXISTS succeeds");
+        let (r1, r2) = done_rx.recv_timeout(Duration::from_secs(5)).expect("");
+        r1.expect("");
+        r2.expect("");
 
         let _ = release_tx.send(());
-        blocker.join().expect("blocker thread");
-        worker.join().expect("worker thread");
+        blocker.join().expect("");
+        worker.join().expect("");
     }
 
     #[test]
     fn wave_2_statement_frame_guards_stay_compact_and_lazy() {
-        assert!(
-            std::mem::size_of::<StatementFrameGuards>() <= 128,
-            "StatementFrameGuards must stay compact on the stack, got {} bytes",
-            std::mem::size_of::<StatementFrameGuards>()
-        );
-        let rt = RedDBRuntime::in_memory().expect("in_memory");
-        let frame = StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1"))
-            .expect("build frame");
-        assert!(
-            frame.row_arena.borrow().is_none(),
-            "row_arena must be allocated lazily"
-        );
-        assert!(
-            frame.visible_collections.get().is_none(),
-            "visible_collections must be resolved lazily"
-        );
+        assert!(std::mem::size_of::<StatementFrameGuards>() <= 128);
+        let rt = RedDBRuntime::in_memory().expect("");
+        let frame =
+            StatementExecutionFrame::build(&rt, StatementIdentity::Text("SELECT 1")).expect("");
+        assert!(frame.row_arena.borrow().is_none());
+        assert!(frame.visible_collections.get().is_none());
         let _arena = frame.row_arena();
         assert!(frame.row_arena.borrow().is_some());
         let _guards = frame.install(&rt);

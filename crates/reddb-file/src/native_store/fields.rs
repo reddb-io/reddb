@@ -8,18 +8,16 @@ pub(super) fn push_native_string(data: &mut Vec<u8>, value: &str) {
 }
 
 pub(super) fn read_native_string(content: &[u8], pos: &mut usize) -> RdbFileResult<String> {
-    if *pos + 2 > content.len() {
-        return Err(RdbFileError::InvalidOperation(
-            "truncated native string length".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        *pos + 2 > content.len(),
+        RdbFileError::InvalidOperation("truncated native string length".to_string(),)
+    );
     let len = u16::from_le_bytes([content[*pos], content[*pos + 1]]) as usize;
     *pos += 2;
-    if *pos + len > content.len() {
-        return Err(RdbFileError::InvalidOperation(
-            "truncated native string payload".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        *pos + len > content.len(),
+        RdbFileError::InvalidOperation("truncated native string payload".to_string(),)
+    );
     let value = String::from_utf8(content[*pos..*pos + len].to_vec())
         .map_err(|err| RdbFileError::InvalidOperation(err.to_string()))?;
     *pos += len;
@@ -38,11 +36,10 @@ pub(super) fn read_native_string_list(
     content: &[u8],
     pos: &mut usize,
 ) -> RdbFileResult<Vec<String>> {
-    if *pos + 2 > content.len() {
-        return Err(RdbFileError::InvalidOperation(
-            "truncated native string list count".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        *pos + 2 > content.len(),
+        RdbFileError::InvalidOperation("truncated native string list count".to_string(),)
+    );
     let count = u16::from_le_bytes([content[*pos], content[*pos + 1]]) as usize;
     *pos += 2;
     let mut values = Vec::with_capacity(count);
@@ -77,9 +74,10 @@ pub(super) fn read_flagged_u64(
     match content.get(*pos).copied() {
         Some(1) => {
             *pos += 1;
-            if *pos + 8 > content.len() {
-                return Err(RdbFileError::InvalidOperation(format!("truncated {label}")));
-            }
+            crate::bail_if!(
+                *pos + 8 > content.len(),
+                RdbFileError::InvalidOperation(format!("truncated {label}"))
+            );
             Ok(Some(read_u64(content, pos)))
         }
         Some(_) => {
@@ -98,9 +96,10 @@ pub(super) fn read_flagged_u128(
     match content.get(*pos).copied() {
         Some(1) => {
             *pos += 1;
-            if *pos + 16 > content.len() {
-                return Err(RdbFileError::InvalidOperation(format!("truncated {label}")));
-            }
+            crate::bail_if!(
+                *pos + 16 > content.len(),
+                RdbFileError::InvalidOperation(format!("truncated {label}"))
+            );
             Ok(Some(read_u128(content, pos)))
         }
         Some(_) => {

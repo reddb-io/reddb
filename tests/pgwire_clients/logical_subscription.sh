@@ -1,7 +1,4 @@
 #!/bin/sh
-# Run as an unprivileged user with PostgreSQL binaries in PATH.
-# With no argument this starts two PostgreSQL clusters. A RedDB executable
-# argument replaces the publisher. Both modes use fresh data and loopback.
 set -eu
 lab=$(mktemp -d)
 pub_port=${PG_TEST_PUBLISHER_PORT:-55438}
@@ -76,11 +73,9 @@ fi
 grep -q '25006' "$lab/readonly.log" || { cat "$lab/readonly.log" >&2; exit 1; }
 pub -c "INSERT INTO wire_items VALUES ('alpha',1,'snapshot'),('beta',1,'same key in other tenant')"
 pub -c 'CREATE PUBLICATION wire_pub FOR TABLE wire_items'
-# The subscriber's worker reads this temporary passfile on reconnect too.
 sub -c "CREATE SUBSCRIPTION wire_sub CONNECTION 'host=127.0.0.1 port=$pub_port dbname=$pub_db user=postgres passfile=$PGPASSFILE' PUBLICATION wire_pub"
 await_value "SELECT srsubstate FROM pg_subscription_rel WHERE srrelid='wire_items'::regclass" r
 await_value "SELECT label FROM wire_items WHERE tenant_id='alpha' AND id=1" snapshot
-
 sub -c 'ALTER SUBSCRIPTION wire_sub DISABLE'
 await_value 'SELECT count(*) FROM pg_stat_subscription WHERE pid IS NOT NULL' 0
 pub -c "BEGIN; INSERT INTO wire_items VALUES ('alpha',2,'aborted'); ROLLBACK"

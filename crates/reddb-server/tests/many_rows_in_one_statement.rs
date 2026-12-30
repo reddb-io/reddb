@@ -22,7 +22,7 @@ fn count(runtime: &RedDBRuntime, sql: &str) -> i64 {
 }
 
 fn table() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)");
     runtime
 }
@@ -62,7 +62,6 @@ fn many_rows_of_expressions_and_long_lists() {
         "INSERT INTO t (id, name) VALUES {rows} RETURNING id"
     ));
     assert_eq!(result.result.records.len(), ROWS);
-
     let every = |step: usize, item: &dyn Fn(usize) -> String| {
         (0..ROWS)
             .step_by(step)
@@ -127,9 +126,8 @@ fn many_plain_rows_in_a_transaction_and_from_a_signed_in_user() {
     }
     clear_current_connection_id();
     assert_eq!(count(&runtime, "SELECT COUNT(*) AS n FROM t"), ROWS as i64);
-
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    store.create_user("root", "p", Role::Admin).expect("user");
+    store.create_user("root", "p", Role::Admin).expect("");
     runtime.set_auth_store(store);
     set_current_auth_identity("root".to_string(), Role::Admin);
     let inserted = runtime
@@ -137,13 +135,13 @@ fn many_plain_rows_in_a_transaction_and_from_a_signed_in_user() {
         .map(|r| r.affected_rows);
     let all = count(&runtime, "SELECT COUNT(*) AS n FROM t");
     clear_current_auth_identity();
-    assert_eq!(inserted.expect("insert"), ROWS as u64);
+    assert_eq!(inserted.expect(""), ROWS as u64);
     assert_eq!(all, 2 * ROWS as i64);
 }
 
 #[test]
 fn many_vectors_as_text() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("CREATE VECTOR v DIM 128 METRIC cosine");
     let rows = (0..300)
         .map(|row| {
@@ -171,7 +169,7 @@ fn one_huge_row_is_refused_with_the_ways_out_and_stores_nothing() {
     ] {
         let error = runtime.exec_err(&sql).to_string();
         for part in ["max_tokens = 8192", "split the statement", "parameters"] {
-            assert!(error.contains(part), "{error}");
+            assert!(error.contains(part));
         }
     }
     assert_eq!(count(&runtime, "SELECT COUNT(*) AS n FROM t"), 0);

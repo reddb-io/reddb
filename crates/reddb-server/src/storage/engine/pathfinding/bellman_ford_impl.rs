@@ -6,12 +6,10 @@ impl BellmanFord {
         let n = nodes.len();
         let mut dist: HashMap<String, f64> = HashMap::new();
         let mut predecessor: HashMap<String, (String, String)> = HashMap::new();
-
         for node in &nodes {
             dist.insert(node.clone(), f64::INFINITY);
         }
         dist.insert(source.to_string(), 0.0);
-
         let mut nodes_visited = 0;
         for _ in 0..n - 1 {
             let mut changed = false;
@@ -21,7 +19,6 @@ impl BellmanFord {
                 if d == f64::INFINITY {
                     continue;
                 }
-
                 for (edge_type, neighbor, weight) in graph.outgoing_edges(node) {
                     let new_dist = d + weight as f64;
                     if new_dist < *dist.get(&neighbor).unwrap_or(&f64::INFINITY) {
@@ -41,7 +38,6 @@ impl BellmanFord {
             if d == f64::INFINITY {
                 continue;
             }
-
             for (_, neighbor, weight) in graph.outgoing_edges(node) {
                 let new_dist = d + weight as f64;
                 if new_dist < *dist.get(&neighbor).unwrap_or(&f64::INFINITY) {
@@ -59,7 +55,6 @@ impl BellmanFord {
             let mut path_nodes = vec![target.to_string()];
             let mut path_edges = Vec::new();
             let mut current = target.to_string();
-
             while let Some((pred, edge_type)) = predecessor.get(&current) {
                 path_nodes.push(pred.clone());
                 path_edges.push(edge_type.clone());
@@ -68,10 +63,8 @@ impl BellmanFord {
                     break;
                 }
             }
-
             path_nodes.reverse();
             path_edges.reverse();
-
             Some(Path {
                 nodes: path_nodes,
                 total_weight: *dist.get(target).unwrap_or(&0.0),
@@ -80,7 +73,6 @@ impl BellmanFord {
         } else {
             None
         };
-
         BellmanFordResult {
             path,
             distances: dist,

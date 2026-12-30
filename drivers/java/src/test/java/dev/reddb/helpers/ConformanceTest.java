@@ -1,5 +1,4 @@
 package dev.reddb.helpers;
-
 import com.fasterxml.jackson.databind.ObjectMapper;
 import dev.reddb.Conn;
 import dev.reddb.Reddb;
@@ -9,7 +8,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.condition.DisabledIfEnvironmentVariable;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
-
 import java.io.File;
 import java.io.IOException;
 import java.net.InetAddress;
@@ -23,30 +21,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
-
 import static org.junit.jupiter.api.Assertions.*;
-
-/**
- * SDK Helper Spec v1.0 conformance cases. The case IDs mirror
- * {@code docs/spec/sdk-helpers.md §12} verbatim (dots → underscores in
- * method names so cross-driver CI dashboards line up).
- *
- * <p>The Java driver does not embed the engine, so this harness spawns
- * one {@code red server} process per JUnit run. Gated on
- * {@code RED_SMOKE=1} and skippable via {@code RED_SKIP_SMOKE=1}.</p>
- */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @EnabledIfEnvironmentVariable(named = "RED_SMOKE", matches = "1")
 @DisabledIfEnvironmentVariable(named = "RED_SKIP_SMOKE", matches = "1")
 class ConformanceTest {
-
     private static final ObjectMapper JSON = new ObjectMapper();
-
     private Process proc;
     private Path dataDir;
     private Conn conn;
     private Helpers helpers;
-
     @BeforeAll
     void boot() throws Exception {
         File repoRoot = findRepoRoot();
@@ -60,7 +44,6 @@ class ConformanceTest {
         conn = waitForConnect("red://127.0.0.1:" + port, Duration.ofSeconds(60));
         helpers = Helpers.of(conn);
     }
-
     @AfterAll
     void teardown() throws Exception {
         if (conn != null) conn.close();
@@ -69,18 +52,13 @@ class ConformanceTest {
             if (!proc.waitFor(10, TimeUnit.SECONDS)) proc.destroyForcibly();
         }
     }
-
     private String uniq(String prefix) {
         return prefix + "_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
     }
-
-    // ---- generic ---------------------------------------------------
-
     @Test void TestConformance_generic_query_no_params() {
         byte[] body = conn.query("SELECT 1");
         assertTrue(new String(body, StandardCharsets.UTF_8).contains("\"ok\":true"));
     }
-
     @Test void TestConformance_generic_query_with_params() {
         String tbl = uniq("c_qp");
         conn.query("CREATE TABLE " + tbl + " (id INT, name TEXT)");
@@ -88,7 +66,6 @@ class ConformanceTest {
         byte[] body = conn.query("SELECT name FROM " + tbl + " WHERE id = $1", 42);
         assertTrue(new String(body, StandardCharsets.UTF_8).contains("alice"));
     }
-
     @Test void TestConformance_generic_insert_rid() {
         String col = uniq("c_ins");
         Envelopes.InsertResult r = helpers.documents().insert(col, Map.of("name", "alice"));
@@ -96,13 +73,7 @@ class ConformanceTest {
         assertNotNull(r.rid());
         assertFalse(r.rid().isEmpty());
     }
-
     @Test void TestConformance_generic_bulk_insert_rids() {
-        // empty no-op
-        // helpers.documents has no bulk; route through conn-level helper isn't
-        // exposed on Java's Conn surface as a single bulk envelope, but the
-        // spec lets drivers fall back to a transaction. We use multiple
-        // sequential inserts and assert affected == count.
         String col = uniq("c_bulk");
         List<String> rids = new ArrayList<>();
         rids.add(helpers.documents().insert(col, Map.of("i", 1)).rid());
@@ -110,7 +81,6 @@ class ConformanceTest {
         assertEquals(2, rids.size());
         for (String rid : rids) assertNotNull(rid);
     }
-
     @Test void TestConformance_generic_delete() {
         String col = uniq("c_del");
         String rid = helpers.documents().insert(col, Map.of("x", 1)).rid();
@@ -118,9 +88,6 @@ class ConformanceTest {
         assertEquals(1L, d.affected());
         assertTrue(d.deleted());
     }
-
-    // ---- documents -------------------------------------------------
-
     @Test void TestConformance_documents_crud_nested_patch() {
         String col = uniq("d_crud");
         String rid = helpers.documents().insert(col, Map.of("name", "alice", "age", 30)).rid();
@@ -133,7 +100,6 @@ class ConformanceTest {
         Envelopes.DeleteResult d = helpers.documents().delete(col, rid);
         assertTrue(d.deleted());
     }
-
     @Test void TestConformance_documents_delete_missing_no_error() {
         String col = uniq("d_dm");
         helpers.documents().insert(col, Map.of("k", 1));  // ensure collection
@@ -141,17 +107,12 @@ class ConformanceTest {
         assertEquals(0L, d.affected());
         assertFalse(d.deleted());
     }
-
     @Test void TestConformance_documents_patch_empty_rejects() {
         assertThrows(HelperException.InvalidArgument.class,
             () -> helpers.documents().patch("any_col", "any_rid", Map.of()));
     }
-
-    // ---- kv --------------------------------------------------------
-
     @Test void TestConformance_kv_exact_key_round_trip() {
         String coll = uniq("kvc");
-        // create collection by an insert through conn
         conn.query("CREATE KV " + coll);
         KvClient kv = helpers.kv(coll);
         kv.set("characters:hansel", "witch");
@@ -160,14 +121,12 @@ class ConformanceTest {
         Envelopes.ListResult out = kv.list(new KvClient.KvListOptions().prefix("characters:"));
         assertFalse(out.items().isEmpty());
     }
-
     @Test void TestConformance_kv_missing_get_returns_none() {
         String coll = uniq("kvc");
         conn.query("CREATE KV " + coll);
         Object v = helpers.kv(coll).get("nope");
         assertNull(v);
     }
-
     @Test void TestConformance_kv_delete_returns_envelope() {
         String coll = uniq("kvc");
         conn.query("CREATE KV " + coll);
@@ -176,9 +135,6 @@ class ConformanceTest {
         Envelopes.DeleteResult d = kv.delete("k");
         assertTrue(d.deleted());
     }
-
-    // ---- queues ----------------------------------------------------
-
     @Test void TestConformance_queues_fifo_peek_pop_len() {
         String qn = uniq("q_fifo");
         QueueClient q = helpers.queues();
@@ -193,14 +149,12 @@ class ConformanceTest {
         List<Object> p2 = q.pop(qn, 1);
         assertEquals(1, p2.size());
     }
-
     @Test void TestConformance_queues_empty_pop_returns_empty() {
         String qn = uniq("q_empty");
         helpers.queues().create(qn);
         List<Object> p = helpers.queues().pop(qn, 1);
         assertTrue(p.isEmpty());
     }
-
     @Test void TestConformance_queues_purge_resets_len() {
         String qn = uniq("q_purge");
         QueueClient q = helpers.queues();
@@ -210,9 +164,6 @@ class ConformanceTest {
         q.purge(qn);
         assertEquals(0L, q.len(qn));
     }
-
-    // ---- tx --------------------------------------------------------
-
     @Test void TestConformance_tx_commit_persists() {
         String col = uniq("tx_commit");
         helpers.documents().insert(col, Map.of("seed", true));  // ensure collection
@@ -223,7 +174,6 @@ class ConformanceTest {
         var got = helpers.documents().get(col, rid);
         assertNotNull(got);
     }
-
     @Test void TestConformance_tx_rollback_discards() {
         String col = uniq("tx_rb");
         helpers.documents().insert(col, Map.of("seed", true));  // ensure collection
@@ -234,18 +184,12 @@ class ConformanceTest {
         assertThrows(HelperException.NotFound.class,
             () -> helpers.documents().get(col, rid));
     }
-
-    // ---- errors ----------------------------------------------------
-
     @Test void TestConformance_errors_not_found_document_get() {
         String col = uniq("err_nf");
         helpers.documents().insert(col, Map.of("seed", true));  // ensure collection
         assertThrows(HelperException.NotFound.class,
             () -> helpers.documents().get(col, "no-such-rid"));
     }
-
-    // ---- provisional wire ------------------------------------------
-
     @Test void TestConformance_wire_probabilistic_hll_round_trip() {
         String name = uniq("hll");
         conn.query("CREATE HLL " + name);
@@ -255,15 +199,9 @@ class ConformanceTest {
         assertTrue(s.contains("count") || s.contains("cardinality"),
             "expected count or cardinality column: " + s);
     }
-
-    // ---- spec version constant -------------------------------------
-
     @Test void TestConformance_meta_spec_version() {
         assertEquals("1.0", Helpers.HELPER_SPEC_VERSION);
     }
-
-    // ---- support helpers ------------------------------------------
-
     private static List<String> redCommand(Path dataPath, int port) {
         String redBin = System.getenv("RED_BIN");
         List<String> cmd = new ArrayList<>();
@@ -284,7 +222,6 @@ class ConformanceTest {
         cmd.add("127.0.0.1:" + port);
         return cmd;
     }
-
     private static Conn waitForConnect(String uri, Duration timeout) throws Exception {
         long deadline = System.nanoTime() + timeout.toNanos();
         RuntimeException last = null;
@@ -307,13 +244,11 @@ class ConformanceTest {
         if (last != null) error.initCause(last);
         throw error;
     }
-
     private static int freePort() throws IOException {
         try (ServerSocket socket = new ServerSocket(0, 0, InetAddress.getByName("127.0.0.1"))) {
             return socket.getLocalPort();
         }
     }
-
     private static File findRepoRoot() {
         File f = new File("").getAbsoluteFile();
         while (f != null) {

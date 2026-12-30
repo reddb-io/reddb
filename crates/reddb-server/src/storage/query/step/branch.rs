@@ -26,17 +26,14 @@ impl ChooseStep {
             default_option: None,
         }
     }
-
     pub fn with_condition(mut self, condition: BasicTraversal) -> Self {
         self.condition = Some(condition);
         self
     }
-
     pub fn option(mut self, value: TraverserValue, traversal: BasicTraversal) -> Self {
         self.options.push((value, traversal));
         self
     }
-
     pub fn default(mut self, traversal: BasicTraversal) -> Self {
         self.default_option = Some(traversal);
         self
@@ -51,11 +48,9 @@ impl Default for ChooseStep {
 
 impl Step for ChooseStep {
     super::step_common_methods!("ChooseStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         if self.default_option.is_some() {
             StepResult::emit_one(traverser)
@@ -63,7 +58,6 @@ impl Step for ChooseStep {
             StepResult::Filter
         }
     }
-
     fn reset(&mut self) {}
 }
 
@@ -84,12 +78,10 @@ impl UnionStep {
             is_start: false,
         }
     }
-
     pub fn as_start(mut self) -> Self {
         self.is_start = true;
         self
     }
-
     pub fn get_branches(&self) -> &[BasicTraversal] {
         &self.branches
     }
@@ -97,16 +89,13 @@ impl UnionStep {
 
 impl Step for UnionStep {
     super::step_common_methods!("UnionStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let results: Vec<Traverser> = self.branches.iter().map(|_| traverser.split()).collect();
         StepResult::emit_many(results)
     }
-
     fn reset(&mut self) {
         for branch in &mut self.branches {
             branch.reset();
@@ -133,11 +122,9 @@ impl CoalesceStep {
 
 impl Step for CoalesceStep {
     super::step_common_methods!("CoalesceStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         if !self.branches.is_empty() {
             StepResult::emit_one(traverser)
@@ -145,7 +132,6 @@ impl Step for CoalesceStep {
             StepResult::Filter
         }
     }
-
     fn reset(&mut self) {
         for branch in &mut self.branches {
             branch.reset();
@@ -172,15 +158,12 @@ impl OptionalStep {
 
 impl Step for OptionalStep {
     super::step_common_methods!("OptionalStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {
         self.traversal.reset();
     }
@@ -203,7 +186,6 @@ impl RepeatStep {
     pub fn new(repeat_traversal: BasicTraversal) -> Self {
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
         Self {
             id: format!("repeat_{}", id),
             labels: Vec::new(),
@@ -216,37 +198,30 @@ impl RepeatStep {
             emit_first: false,
         }
     }
-
     pub fn with_name(mut self, name: String) -> Self {
         self.loop_name = name;
         self
     }
-
     pub fn until(mut self, traversal: BasicTraversal) -> Self {
         self.until_traversal = Some(traversal);
         self
     }
-
     pub fn emit(mut self, traversal: BasicTraversal) -> Self {
         self.emit_traversal = Some(traversal);
         self
     }
-
     pub fn times(mut self, times: u32) -> Self {
         self.times = Some(times);
         self
     }
-
     pub fn until_first(mut self) -> Self {
         self.until_first = true;
         self
     }
-
     pub fn emit_first(mut self) -> Self {
         self.emit_first = true;
         self
     }
-
     pub fn loop_name(&self) -> &str {
         &self.loop_name
     }
@@ -254,13 +229,11 @@ impl RepeatStep {
 
 impl Step for RepeatStep {
     super::step_common_methods!("RepeatStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         static REQS: &[TraverserRequirement] =
             &[TraverserRequirement::SingleLoop, TraverserRequirement::Path];
         REQS
     }
-
     fn process_traverser(&self, mut traverser: Traverser) -> StepResult {
         traverser.init_loop(&self.loop_name);
         if let Some(times) = self.times {
@@ -271,7 +244,6 @@ impl Step for RepeatStep {
         traverser.incr_loop(&self.loop_name);
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {
         self.repeat_traversal.reset();
         if let Some(ref mut t) = self.until_traversal {
@@ -302,15 +274,12 @@ impl LocalStep {
 
 impl Step for LocalStep {
     super::step_common_methods!("LocalStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         StepResult::emit_one(traverser)
     }
-
     fn reset(&mut self) {
         self.traversal.reset();
     }
@@ -319,71 +288,57 @@ impl Step for LocalStep {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_choose_step() {
         let step = ChooseStep::new();
         assert_eq!(step.name(), "ChooseStep");
     }
-
     #[test]
     fn test_union_step() {
         let branch1 = BasicTraversal::new();
         let branch2 = BasicTraversal::new();
         let step = UnionStep::new(vec![branch1, branch2]);
-
         assert_eq!(step.get_branches().len(), 2);
-
         let traverser = Traverser::new("v1");
         let result = step.process_traverser(traverser);
         if let StepResult::Emit(traversers) = result {
             assert_eq!(traversers.len(), 2);
         }
     }
-
     #[test]
     fn test_coalesce_step() {
         let step = CoalesceStep::new(vec![BasicTraversal::new()]);
         assert_eq!(step.name(), "CoalesceStep");
-
         let traverser = Traverser::new("v1");
         let result = step.process_traverser(traverser);
         assert!(matches!(result, StepResult::Emit(_)));
     }
-
     #[test]
     fn test_optional_step() {
         let step = OptionalStep::new(BasicTraversal::new());
         assert_eq!(step.name(), "OptionalStep");
-
         let traverser = Traverser::new("v1");
         let result = step.process_traverser(traverser);
         assert!(matches!(result, StepResult::Emit(_)));
     }
-
     #[test]
     fn test_repeat_step() {
         let repeat_t = BasicTraversal::new();
         let step = RepeatStep::new(repeat_t).times(3);
-
         assert_eq!(step.name(), "RepeatStep");
-
         let traverser = Traverser::new("v1");
         let result = step.process_traverser(traverser);
         if let StepResult::Emit(t) = result {
             assert_eq!(t[0].loop_count(step.loop_name()), 1);
         }
     }
-
     #[test]
     fn test_repeat_with_until_first() {
         let step = RepeatStep::new(BasicTraversal::new())
             .until_first()
             .times(5);
-
         assert!(step.until_first);
     }
-
     #[test]
     fn test_local_step() {
         let step = LocalStep::new(BasicTraversal::new());

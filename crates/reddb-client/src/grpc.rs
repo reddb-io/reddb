@@ -46,7 +46,6 @@ impl Endpoint {
     async fn connect(url: String, pool_size: usize) -> Result<Self> {
         Self::connect_with_tls(url, pool_size, None).await
     }
-
     async fn connect_with_tls(
         url: String,
         pool_size: usize,
@@ -78,12 +77,10 @@ impl Endpoint {
             next: AtomicUsize::new(0),
         })
     }
-
     fn pick(&self) -> RedDBClient {
         let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.pool.len();
         self.pool[idx].clone()
     }
-
     fn clone_pool(&self) -> Self {
         Self {
             url: self.url.clone(),
@@ -139,7 +136,6 @@ impl GrpcClient {
         }
         Ok(())
     }
-
     pub(crate) async fn topology_for_transport(
         &self,
         protocol: &str,
@@ -155,15 +151,12 @@ impl GrpcClient {
             })
             .map_err(|error| ClientError::new(ErrorCode::Protocol, error.to_string()))
     }
-
     pub async fn connect(endpoint: String) -> Result<Self> {
         Self::connect_with_pool_size(endpoint, DEFAULT_POOL_SIZE).await
     }
-
     pub async fn connect_with_pool_size(endpoint: String, pool_size: usize) -> Result<Self> {
         Self::connect_with_tls(endpoint, pool_size, None).await
     }
-
     pub(crate) async fn connect_with_tls(
         endpoint: String,
         pool_size: usize,
@@ -190,7 +183,6 @@ impl GrpcClient {
             router,
         })
     }
-
     pub async fn connect_cluster(
         primary: String,
         replicas: Vec<String>,
@@ -199,7 +191,6 @@ impl GrpcClient {
         Self::connect_cluster_with_pool_size(primary, replicas, force_primary, DEFAULT_POOL_SIZE)
             .await
     }
-
     pub async fn connect_cluster_with_pool_size(
         primary: String,
         replicas: Vec<String>,
@@ -234,15 +225,12 @@ impl GrpcClient {
             router,
         })
     }
-
     pub fn endpoint(&self) -> &str {
         &self.seed_endpoint
     }
-
     pub fn active_endpoint(&self) -> String {
         self.topology.read().unwrap().primary.url.clone()
     }
-
     pub fn replica_endpoints(&self) -> Vec<String> {
         self.topology
             .read()
@@ -252,7 +240,6 @@ impl GrpcClient {
             .map(|e| e.url.clone())
             .collect()
     }
-
     fn read_endpoint(&self) -> (RedDBClient, usize) {
         let idx = self.router.read().unwrap().pick_read_index();
         let topology = self.topology.read().unwrap();
@@ -264,7 +251,6 @@ impl GrpcClient {
             None => (topology.primary.pick(), 0),
         }
     }
-
     fn endpoint_by_addr(&self, addr: &str) -> (RedDBClient, usize) {
         let topology = self.topology.read().unwrap();
         if addr == topology.primary.url {
@@ -280,11 +266,9 @@ impl GrpcClient {
             None => (topology.primary.pick(), 0),
         }
     }
-
     fn primary_client(&self) -> RedDBClient {
         self.topology.read().unwrap().primary.pick()
     }
-
     pub fn update_membership(&self, new_membership: ClusterMembership) {
         self.router
             .write()
@@ -292,7 +276,6 @@ impl GrpcClient {
             .update_membership(new_membership.clone());
         self.topology.write().unwrap().membership = new_membership;
     }
-
     pub async fn apply_membership(&self, membership: &ClusterMembership) -> Result<()> {
         let _update = self.topology_update.lock().await;
         let replica_addrs = membership.replica_addrs();
@@ -303,7 +286,6 @@ impl GrpcClient {
             endpoints.extend(topology.replicas.iter().map(Endpoint::clone_pool));
             endpoints
         };
-
         let next_primary =
             if let Some(endpoint) = take_endpoint(&mut existing, &membership.primary.addr) {
                 endpoint
@@ -332,13 +314,11 @@ impl GrpcClient {
             .update_membership(membership.clone());
         Ok(())
     }
-
     pub async fn apply_topology(&self, primary_addr: &str, replica_addrs: &[String]) -> Result<()> {
         let membership =
             ClusterMembership::from_uri_addresses(primary_addr.to_string(), replica_addrs.to_vec());
         self.apply_membership(&membership).await
     }
-
     pub async fn refresh_topology(&self) -> Result<()> {
         let mut client = self.primary_client();
         let bytes = client
@@ -351,16 +331,13 @@ impl GrpcClient {
             })?;
         self.apply_membership(&membership).await
     }
-
     pub(crate) fn observe(&self, idx: usize, outcome: Outcome) {
         self.router.read().unwrap().observe_index(idx, outcome);
     }
-
     pub async fn query(&self, sql: &str) -> Result<QueryResult> {
         let mut client = self.primary_client();
         self.query_on_endpoint(&mut client, 0, sql).await
     }
-
     pub async fn query_with_options(
         &self,
         sql: &str,
@@ -368,7 +345,6 @@ impl GrpcClient {
     ) -> Result<QueryResult> {
         self.query_with_params_and_options(sql, &[], options).await
     }
-
     pub async fn query_with_params_and_options(
         &self,
         sql: &str,
@@ -398,7 +374,6 @@ impl GrpcClient {
         self.query_on_endpoint_with_params(&mut client, idx, sql, params)
             .await
     }
-
     pub async fn query_causal(
         &self,
         sql: &str,
@@ -407,7 +382,6 @@ impl GrpcClient {
     ) -> Result<QueryResult> {
         decode_query_reply(self.causal_query_reply(sql, &[], bookmark, &opts).await?)
     }
-
     async fn causal_query_reply(
         &self,
         sql: &str,
@@ -464,7 +438,6 @@ impl GrpcClient {
             .query
             .ok_or_else(|| ClientError::new(ErrorCode::Protocol, "missing causal query result"))
     }
-
     async fn query_on_endpoint_with_params(
         &self,
         client: &mut RedDBClient,
@@ -489,7 +462,6 @@ impl GrpcClient {
         };
         decode_query_reply(reply)
     }
-
     async fn query_on_endpoint(
         &self,
         client: &mut RedDBClient,
@@ -509,7 +481,6 @@ impl GrpcClient {
         };
         decode_query_reply(reply)
     }
-
     pub async fn query_with(&self, sql: &str, params: &[ParamValue]) -> Result<QueryResult> {
         if params.is_empty() {
             return self.query(sql).await;
@@ -533,11 +504,9 @@ impl GrpcClient {
         }
         Ok(result)
     }
-
     pub async fn query_json(&self, sql: &str, params: &[ParamValue]) -> Result<serde_json::Value> {
         self.query_json_with_options(sql, params, None).await
     }
-
     pub(crate) async fn query_json_with_options(
         &self,
         sql: &str,
@@ -576,7 +545,6 @@ impl GrpcClient {
         }
         Ok(value)
     }
-
     pub async fn health_json(&self) -> Result<serde_json::Value> {
         let reply = self
             .primary_client()
@@ -587,7 +555,6 @@ impl GrpcClient {
             serde_json::json!({"healthy": reply.healthy, "state": reply.state, "checked_at_unix_ms": reply.checked_at_unix_ms}),
         )
     }
-
     pub async fn insert(&self, collection: &str, payload: &JsonValue) -> Result<InsertResult> {
         if payload.as_object().is_none() {
             return Err(ClientError::new(
@@ -607,7 +574,6 @@ impl GrpcClient {
             id: Some(reply.id.to_string()),
         })
     }
-
     pub async fn bulk_insert(
         &self,
         collection: &str,
@@ -646,7 +612,6 @@ impl GrpcClient {
             ids: rids,
         })
     }
-
     pub async fn bulk_insert_json(
         &self,
         collection: &str,
@@ -672,7 +637,6 @@ impl GrpcClient {
             ids,
         })
     }
-
     pub async fn delete(&self, collection: &str, id: &str) -> Result<u64> {
         let id = id.parse::<u64>().map_err(|_| {
             ClientError::new(
@@ -687,11 +651,9 @@ impl GrpcClient {
             .map_err(query_rpc_error)?;
         Ok(1)
     }
-
     pub async fn close(&self) -> Result<()> {
         Ok(())
     }
-
     pub fn ingest_topology_bytes(
         &self,
         bytes: &[u8],
@@ -720,7 +682,6 @@ impl BookmarkWaiter for MembershipFrontierWaiter<'_> {
     fn elapsed(&self) -> Duration {
         self.started.elapsed()
     }
-
     fn poll(&mut self, target_addr: &str) -> u64 {
         std::thread::sleep(Duration::from_millis(1));
         self.topology
@@ -832,7 +793,6 @@ fn params_to_grpc_values(params: &[ParamValue]) -> Vec<reddb_grpc_proto::QueryVa
 mod tests {
     use super::*;
     use prost::Message;
-
     #[test]
     fn parse_query_json_extracts_rows_and_columns() {
         let input = r#"{"statement":"select","affected":0,"columns":["id","name"],"rows":[{"id":1,"name":"Alice"},{"id":2,"name":"Bob"}]}"#;
@@ -846,7 +806,6 @@ mod tests {
         assert_eq!(qr.rows[1][1].0, "name");
         assert!(matches!(&qr.rows[1][1].1, ValueOut::String(s) if s == "Bob"));
     }
-
     #[test]
     fn parse_query_json_handles_empty_rows() {
         let input = r#"{"statement":"select","affected":0,"columns":[],"rows":[]}"#;
@@ -854,45 +813,39 @@ mod tests {
         assert!(qr.rows.is_empty());
         assert!(qr.columns.is_empty());
     }
-
     #[test]
     fn grpc_params_match_shared_fixtures() {
         let manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../testdata/conformance/redwire/params/manifest.json"
         ))
-        .expect("manifest json");
-
-        for fixture in manifest["values"].as_array().expect("values array") {
-            let name = fixture["name"].as_str().expect("fixture name");
-            let expected = fixture["grpc_hex"].as_str().expect("fixture grpc_hex");
+        .expect("");
+        for fixture in manifest["values"].as_array().expect("") {
+            let name = fixture["name"].as_str().expect("");
+            let expected = fixture["grpc_hex"].as_str().expect("");
             let encoded = params_to_grpc_values(&[fixture_param_value(name)]);
-            assert_eq!(expected, hex(&encoded[0].encode_to_vec()), "{name}");
+            assert_eq!(expected, hex(&encoded[0].encode_to_vec()));
         }
-
-        for query in manifest["queries"].as_array().expect("queries array") {
+        for query in manifest["queries"].as_array().expect("") {
             let params = query["params"]
                 .as_array()
-                .expect("query params")
+                .expect("")
                 .iter()
-                .map(|param| fixture_param_value(param.as_str().expect("param name")))
+                .map(|param| fixture_param_value(param.as_str().expect("")))
                 .collect::<Vec<_>>();
             let request = reddb_grpc_proto::QueryRequest {
-                query: query["sql"].as_str().expect("query sql").to_string(),
+                query: query["sql"].as_str().expect("").to_string(),
                 entity_types: Vec::new(),
                 capabilities: Vec::new(),
                 params: params_to_grpc_values(&params),
             };
             assert_eq!(
-                query["grpc_request_hex"]
-                    .as_str()
-                    .expect("query grpc_request_hex"),
+                query["grpc_request_hex"].as_str().expect(""),
                 hex(&request.encode_to_vec()),
                 "{}",
                 query["name"].as_str().unwrap()
             );
         }
     }
-
     fn fixture_param_value(name: &str) -> ParamValue {
         match name {
             "null" => ParamValue::Null,
@@ -932,25 +885,21 @@ mod tests {
             "vector_empty" => ParamValue::Vector(Vec::new()),
             "vector_three" => ParamValue::Vector(vec![1.0, 2.0, -0.5]),
             "vector_128" => ParamValue::Vector((0..128).map(|value| value as f32).collect()),
-            other => panic!("unknown fixture {other}"),
+            other => panic!("{other}"),
         }
     }
-
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
-
     #[test]
     fn parse_query_json_tolerates_missing_fields() {
         let qr = parse_query_json("{}").unwrap();
         assert_eq!(qr.affected, 0);
         assert!(qr.rows.is_empty());
     }
-
     #[test]
     fn grpc_params_preserve_wire_value_variants() {
         use reddb_grpc_proto::query_value::Kind;
-
         let uuid = [0x11; 16];
         let params = vec![
             crate::params::Value::Null,
@@ -967,7 +916,6 @@ mod tests {
             crate::params::Value::Timestamp(1_779_999_000),
             crate::params::Value::Uuid(uuid),
         ];
-
         let encoded = params_to_grpc_values(&params);
         assert_eq!(encoded.len(), 10);
         assert!(matches!(encoded[0].kind, Some(Kind::NullValue(_))));

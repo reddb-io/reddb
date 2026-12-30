@@ -30,7 +30,6 @@ impl<'a> ColumnTypes<'a> {
             contract: OnceCell::new(),
         }
     }
-
     pub(super) fn get(&self, field: &FieldRef) -> Option<DataType> {
         let column = self.name_of(field)?;
         match self.declared(column) {
@@ -41,7 +40,6 @@ impl<'a> ColumnTypes<'a> {
                 .then_some(DataType::TimestampMs),
         }
     }
-
     fn name_of<'f>(&self, field: &'f FieldRef) -> Option<&'f str> {
         match field {
             FieldRef::TableColumn { table, column }
@@ -52,12 +50,10 @@ impl<'a> ColumnTypes<'a> {
             _ => None,
         }
     }
-
     fn declared(&self, column: &str) -> Option<&DeclaredColumnContract> {
         let columns = &self.contract()?.declared_columns;
         columns.iter().find(|declared| declared.name == column)
     }
-
     pub(super) fn literal(&self, field: &FieldRef, value: &Value) -> Option<Value> {
         let target = self.get(field)?;
         if target == DataType::Enum {
@@ -83,7 +79,6 @@ impl<'a> ColumnTypes<'a> {
         }
         typed
     }
-
     fn schedule(&self, field: &FieldRef, text: &str) -> Option<Value> {
         let declared = self.declared(self.name_of(field)?)?;
         let sql_type = SqlTypeName::parse_declared(&declared.data_type);
@@ -91,7 +86,6 @@ impl<'a> ColumnTypes<'a> {
         let rule = CronSchedule::parse(text.trim(), timezone).ok()?;
         Some(Value::Cron(Arc::new(rule)))
     }
-
     fn variant(&self, field: &FieldRef, value: &Value) -> Option<Value> {
         let name = match value {
             Value::Null | Value::EnumValue(_) => return None,
@@ -101,25 +95,21 @@ impl<'a> ColumnTypes<'a> {
         let variants = &self.declared(self.name_of(field)?)?.enum_variants;
         reddb_types::coerce::coerce(&name, DataType::Enum, Some(variants.as_slice())).ok()
     }
-
     fn contract(&self) -> Option<&CollectionContract> {
         self.contract
             .get_or_init(|| self.db.collection_contract_arc(self.table))
             .as_deref()
     }
-
     fn stores_moments(&self, field: &FieldRef) -> bool {
         self.name_of(field)
             .is_some_and(|column| self.declared(column).is_some() && !self.is_time_axis(column))
     }
-
     fn is_time_axis(&self, column: &str) -> bool {
         self.db
             .hypertables()
             .get(self.table)
             .is_some_and(|spec| spec.time_column == column)
     }
-
     fn is_time_column(&self, model: &CollectionModel, column: &str) -> bool {
         let built_in = matches!(
             column,

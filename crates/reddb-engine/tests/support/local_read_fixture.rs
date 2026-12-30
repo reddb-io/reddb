@@ -42,7 +42,7 @@ pub fn contract(name: &str) -> reddb_engine::catalog::CollectionContract {
         .collect(),
         ..Default::default()
     })
-    .expect("valid local read fixture schema")
+    .expect("")
 }
 
 pub fn row(id: u64, name: &str, total: i64) -> UnifiedEntity {
@@ -76,7 +76,7 @@ pub fn create<F: VfsFile>(file: F) -> Result<(), Box<dyn Error>> {
     };
     data.named
         .as_mut()
-        .expect("fixture named row")
+        .expect("")
         .insert("__moderation_status".into(), Value::text("pending"));
     for entity in [
         row(EXACT_ID, "Ana", 10),

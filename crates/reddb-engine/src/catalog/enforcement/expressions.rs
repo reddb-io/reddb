@@ -114,11 +114,9 @@ impl<'a> VirtualColumns<'a> {
             columns,
         }))
     }
-
     pub fn names(&self) -> impl Iterator<Item = &'a str> + '_ {
         self.columns.iter().map(|(name, _)| *name)
     }
-
     pub fn value(&self, name: &str, stored: &StoredValue<'_>) -> ContractResult<Value> {
         let row = VirtualRow {
             columns: self,
@@ -134,7 +132,6 @@ impl<'a> VirtualColumns<'a> {
             .ok_or_else(|| expression_error(name, "missing column type"))?;
         normalize_computed(&self.contract.name, rule, value)
     }
-
     fn rule(&self, name: &str) -> Option<&ResolvedColumnRule> {
         self.rules.iter().find(|rule| rule.name == name)
     }
@@ -149,7 +146,6 @@ impl Row for VirtualRow<'_, '_> {
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.try_get(field).ok().flatten()
     }
-
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         let FieldRef::TableColumn { table, column } = field else {
             return Ok(None);

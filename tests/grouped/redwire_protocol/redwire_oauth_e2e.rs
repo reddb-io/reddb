@@ -30,7 +30,6 @@ struct ServerHandles {
 
 async fn start_server() -> ServerHandles {
     let jwks = jwks_server::spawn(jwt_mint::build_jwks()).await;
-
     let mut config = OAuthConfig::default();
     config.enabled = true;
     config.issuer = jwks.issuer.clone();
@@ -41,13 +40,10 @@ async fn start_server() -> ServerHandles {
     config.default_role = Role::Read;
     config.map_to_existing_users = false;
     config.accept_bearer = true;
-
     let validator = OAuthValidator::with_verifier(config, jwt_mint::build_verifier());
     validator.set_jwks(vec![jwt_mint::build_jwk_for_validator()]);
-
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], free_port()));
-
-    let runtime = Arc::new(RedDBRuntime::in_memory().expect("rt"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     let cfg = RedWireConfig {
         bind_addr: addr.to_string(),
         auth_store: None,
@@ -55,12 +51,9 @@ async fn start_server() -> ServerHandles {
     };
     let issuer = jwks.issuer.clone();
     tokio::spawn(async move {
-        start_redwire_listener(cfg, runtime)
-            .await
-            .expect("RedWire server");
+        start_redwire_listener(cfg, runtime).await.expect("");
     });
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
     ServerHandles {
         addr,
         _jwks: jwks,
@@ -82,31 +75,19 @@ fn happy_claims(issuer: &str) -> Claims {
 }
 
 async fn run_handshake(addr: std::net::SocketAddr, jwt: &str) -> Frame {
-    let mut sock = TcpStream::connect(addr).await.expect("connect");
-    sock.write_all(&[REDWIRE_MAGIC, 0x01]).await.expect("magic");
+    let mut sock = TcpStream::connect(addr).await.expect("");
+    sock.write_all(&[REDWIRE_MAGIC, 0x01]).await.expect("");
     let hello_body = br#"{"versions":[1],"auth_methods":["oauth-jwt"],"features":0,"client_name":"oauth-smoke"}"#.to_vec();
     let hello = Frame::new(MessageKind::Hello, 1, hello_body);
-    sock.write_all(&encode_frame(&hello))
-        .await
-        .expect("write hello");
+    sock.write_all(&encode_frame(&hello)).await.expect("");
     let ack = read_frame(&mut sock).await;
-    assert_eq!(
-        ack.kind,
-        MessageKind::HelloAck,
-        "server should send HelloAck"
-    );
-    let ack_obj: serde_json::Value = serde_json::from_slice(&ack.payload).expect("ack json");
-    assert_eq!(
-        ack_obj["auth"].as_str(),
-        Some("oauth-jwt"),
-        "server should pick oauth-jwt; got {ack_obj}"
-    );
+    assert_eq!(ack.kind, MessageKind::HelloAck);
+    let ack_obj: serde_json::Value = serde_json::from_slice(&ack.payload).expect("");
+    assert_eq!(ack_obj["auth"].as_str(), Some("oauth-jwt"));
     let body = serde_json::json!({ "jwt": jwt });
-    let body_bytes = serde_json::to_vec(&body).expect("encode auth body");
+    let body_bytes = serde_json::to_vec(&body).expect("");
     let resp = Frame::new(MessageKind::AuthResponse, 2, body_bytes);
-    sock.write_all(&encode_frame(&resp))
-        .await
-        .expect("write auth response");
+    sock.write_all(&encode_frame(&resp)).await.expect("");
     read_frame(&mut sock).await
 }
 
@@ -115,30 +96,12 @@ async fn oauth_jwt_handshake_happy_path() {
     let server = start_server().await;
     let claims = happy_claims(&server.issuer);
     let jwt = jwt_mint::mint_rs256(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
-    assert_eq!(
-        final_frame.kind,
-        MessageKind::AuthOk,
-        "valid JWT should yield AuthOk; payload: {}",
-        String::from_utf8_lossy(&final_frame.payload)
-    );
-
-    let ok: serde_json::Value = serde_json::from_slice(&final_frame.payload).expect("AuthOk json");
-    assert_eq!(
-        ok["username"].as_str(),
-        Some("alice@example.com"),
-        "AuthOk username should match JWT sub; got {ok}"
-    );
-    assert_eq!(
-        ok["role"].as_str(),
-        Some("admin"),
-        "role claim 'admin' should map to Role::Admin"
-    );
-    assert!(
-        ok["session_id"].as_str().is_some_and(|s| !s.is_empty()),
-        "AuthOk should carry a non-empty session_id"
-    );
+    assert_eq!(final_frame.kind, MessageKind::AuthOk);
+    let ok: serde_json::Value = serde_json::from_slice(&final_frame.payload).expect("");
+    assert_eq!(ok["username"].as_str(), Some("alice@example.com"));
+    assert_eq!(ok["role"].as_str(), Some("admin"));
+    assert!(ok["session_id"].as_str().is_some_and(|s| !s.is_empty()));
     eprintln!(
         "happy path AuthOk payload = {}",
         String::from_utf8_lossy(&final_frame.payload)
@@ -154,14 +117,10 @@ async fn oauth_jwt_handshake_rejects_expired_token() {
     claims.nbf = now - 120;
     claims.iat = now - 120;
     let jwt = jwt_mint::mint_rs256(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);
-    assert!(
-        reason.contains("expired"),
-        "AuthFail reason should mention expiry; got {reason}"
-    );
+    assert!(reason.contains("expired"));
 }
 
 #[tokio::test]
@@ -170,14 +129,10 @@ async fn oauth_jwt_handshake_rejects_wrong_issuer() {
     let mut claims = happy_claims(&server.issuer);
     claims.iss = "https://evil.example.com".to_string();
     let jwt = jwt_mint::mint_rs256(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);
-    assert!(
-        reason.contains("issuer") || reason.contains("iss"),
-        "AuthFail reason should mention issuer mismatch; got {reason}"
-    );
+    assert!(reason.contains("issuer") || reason.contains("iss"));
 }
 
 #[tokio::test]
@@ -186,14 +141,10 @@ async fn oauth_jwt_handshake_rejects_wrong_audience() {
     let mut claims = happy_claims(&server.issuer);
     claims.aud = "some-other-service".to_string();
     let jwt = jwt_mint::mint_rs256(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);
-    assert!(
-        reason.contains("audience") || reason.contains("aud"),
-        "AuthFail reason should mention audience mismatch; got {reason}"
-    );
+    assert!(reason.contains("audience") || reason.contains("aud"));
 }
 
 #[tokio::test]
@@ -201,14 +152,10 @@ async fn oauth_jwt_handshake_rejects_tampered_signature() {
     let server = start_server().await;
     let claims = happy_claims(&server.issuer);
     let jwt = jwt_mint::mint_rs256_with_bogus_key(&claims);
-
     let final_frame = run_handshake(server.addr, &jwt).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);
-    assert!(
-        reason.contains("signature") || reason.contains("verif"),
-        "AuthFail reason should mention signature failure; got {reason}"
-    );
+    assert!(reason.contains("signature") || reason.contains("verif"));
 }
 
 #[tokio::test]
@@ -224,17 +171,13 @@ async fn oauth_jwt_handshake_rejects_unknown_kid() {
         serde_json::Value::String("rejected-kid".into()),
     );
     new_header.insert("typ".into(), serde_json::Value::String("JWT".into()));
-    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(new_header)).expect("header");
+    let header_bytes = serde_json::to_vec(&serde_json::Value::Object(new_header)).expect("");
     let header_b64 = base64_url_no_pad(&header_bytes);
     let tampered = format!("{}.{}.{}", header_b64, parts[1], parts[2]);
-
     let final_frame = run_handshake(server.addr, &tampered).await;
     assert_eq!(final_frame.kind, MessageKind::AuthFail);
     let reason = parse_reason(&final_frame.payload);
-    assert!(
-        reason.contains("signature") || reason.contains("JWK") || reason.contains("kid"),
-        "AuthFail reason should mention key lookup or signature; got {reason}"
-    );
+    assert!(reason.contains("signature") || reason.contains("JWK") || reason.contains("kid"));
 }
 
 fn parse_reason(payload: &[u8]) -> String {

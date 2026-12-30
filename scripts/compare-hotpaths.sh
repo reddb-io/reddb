@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Compare a trusted base revision and the current tree with identical probes.
 set -euo pipefail
-
 if [[ $# -lt 1 || $# -gt 2 || ( $# == 2 && $2 != --strict-timing ) ]]; then
   echo "usage: bash scripts/compare-hotpaths.sh <base-ref> [--strict-timing]" >&2
   exit 2
@@ -15,7 +13,6 @@ trap 'rm -rf -- "$base"' EXIT
 git archive "$commit" | tar -x -C "$base"
 bench=crates/reddb-server/benches/audit_hotpaths_bench.rs
 cp "$bench" "$base/$bench"
-
 build() {
   CARGO_TARGET_DIR="$PWD/target" cargo bench --locked --no-run -p reddb-io-server \
     --bench audit_hotpaths_bench --message-format=json-render-diagnostics |

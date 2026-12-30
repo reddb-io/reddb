@@ -67,7 +67,6 @@ impl WriteKind {
             WriteKind::History => "branch or checkpoint change",
         }
     }
-
     pub(crate) fn room_use(self) -> RoomUse {
         match self {
             WriteKind::Dml | WriteKind::Ddl | WriteKind::IndexBuild | WriteKind::History => {
@@ -98,7 +97,6 @@ impl LeaseGateState {
             _ => Self::NotRequired,
         }
     }
-
     pub fn label(self) -> &'static str {
         match self {
             Self::NotRequired => "not_required",
@@ -152,15 +150,12 @@ impl WriteGate {
             stopping: AtomicBool::new(false),
         }
     }
-
     pub(crate) fn begin_stop(&self) {
         self.stopping.store(true, Ordering::Release);
     }
-
     pub fn check(&self, kind: WriteKind) -> RedDBResult<()> {
         self.check_consent(kind).map(|_| ())
     }
-
     pub fn check_consent(&self, kind: WriteKind) -> RedDBResult<crate::application::WriteConsent> {
         let role = self.role_gate.load(Ordering::Acquire);
         if role != ROLE_OPEN {
@@ -169,59 +164,54 @@ impl WriteGate {
             } else {
                 "a replica"
             };
-            return Err(RedDBError::ReadOnly(format!(
+            crate::bail!(
+                ReadOnly,
                 "instance is {reason} — {} rejected on public surface; run it on the primary",
                 kind.label()
-            )));
+            );
         }
-        if self.stopping.load(Ordering::Acquire)
-            && matches!(
-                kind,
-                WriteKind::Dml
-                    | WriteKind::Delete
-                    | WriteKind::Ddl
-                    | WriteKind::Drop
-                    | WriteKind::IndexBuild
-                    | WriteKind::History
-            )
-        {
-            return Err(RedDBError::ReadOnly(format!(
-                "server is stopping — {} rejected; try again after the restart",
-                kind.label()
-            )));
-        }
-        if matches!(self.lease_state(), LeaseGateState::NotHeld) {
-            return Err(RedDBError::ReadOnly(format!(
-                "writer lease not held — {} rejected (serverless fence)",
-                kind.label()
-            )));
-        }
+        crate::bail_if!(
+            self.stopping.load(Ordering::Acquire)
+                && matches!(
+                    kind,
+                    WriteKind::Dml
+                        | WriteKind::Delete
+                        | WriteKind::Ddl
+                        | WriteKind::Drop
+                        | WriteKind::IndexBuild
+                        | WriteKind::History
+                ),
+            ReadOnly,
+            "server is stopping — {} rejected; try again after the restart",
+            kind.label()
+        );
+        crate::bail_if!(
+            matches!(self.lease_state(), LeaseGateState::NotHeld),
+            ReadOnly,
+            "writer lease not held — {} rejected (serverless fence)",
+            kind.label()
+        );
         self.check_ownership(kind)?;
-        if self.read_only.load(Ordering::Acquire) {
-            return Err(RedDBError::ReadOnly(format!(
-                "instance is configured read_only — {} rejected",
-                kind.label()
-            )));
-        }
-        if self.auto_paused.load(Ordering::Acquire) {
-            return Err(RedDBError::ReadOnly(format!(
-                "instance is paused — WAL archive lag exceeded threshold — {} rejected",
-                kind.label()
-            )));
-        }
-        if matches!(self.flow.try_admit(), Admission::Throttled) {
-            return Err(RedDBError::ReadOnly(format!(
-                "write admission throttled — in-quorum replica lag exceeded soft target ({} records) — {} rejected",
+        crate::bail_if!(
+            self.read_only.load(Ordering::Acquire),
+            ReadOnly,
+            "instance is configured read_only — {} rejected",
+            kind.label()
+        );
+        crate::bail_if!(
+            self.auto_paused.load(Ordering::Acquire),
+            ReadOnly,
+            "instance is paused — WAL archive lag exceeded threshold — {} rejected",
+            kind.label()
+        );
+        crate::bail_if!(matches!(self.flow.try_admit(), Admission::Throttled), ReadOnly, "write admission throttled — in-quorum replica lag exceeded soft target ({} records) — {} rejected",
                 self.flow.soft_target_lsn(),
-                kind.label()
-            )));
-        }
+                kind.label());
         Ok(crate::application::WriteConsent {
             kind,
             _seal: crate::application::WriteConsentSeal::new(),
         })
     }
-
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::Acquire)
             || self.auto_paused.load(Ordering::Acquire)
@@ -233,23 +223,18 @@ impl WriteGate {
                 .as_ref()
                 .is_some_and(|gate| gate.is_fenced())
     }
-
     pub fn is_manual_read_only(&self) -> bool {
         self.read_only.load(Ordering::Acquire)
     }
-
     pub fn is_auto_paused(&self) -> bool {
         self.auto_paused.load(Ordering::Acquire)
     }
-
     pub fn role(&self) -> ReplicationRole {
         self.role.read().clone()
     }
-
     pub fn is_replica(&self) -> bool {
         self.role_gate.load(Ordering::Acquire) == ROLE_REPLICA
     }
-
     pub(super) fn begin_demotion(&self) {
         let _ = self.role_gate.compare_exchange(
             ROLE_OPEN,
@@ -258,26 +243,21 @@ impl WriteGate {
             Ordering::Acquire,
         );
     }
-
     pub fn set_role(&self, new_role: ReplicationRole) {
         let gate = role_gate(&new_role);
         let mut guard = self.role.write();
         *guard = new_role;
         self.role_gate.store(gate, Ordering::Release);
     }
-
     pub fn flow_control(&self) -> &FlowController {
         &self.flow
     }
-
     pub fn is_flow_throttled(&self) -> bool {
         self.flow.is_throttled()
     }
-
     pub fn set_read_only(&self, enabled: bool) -> bool {
         self.read_only.swap(enabled, Ordering::AcqRel)
     }
-
     pub fn lease_state(&self) -> LeaseGateState {
         let state = LeaseGateState::from_u8(self.lease.load(Ordering::Acquire));
         if state == LeaseGateState::Held
@@ -291,7 +271,6 @@ impl WriteGate {
             state
         }
     }
-
     pub(crate) fn grant_lease_until(&self, deadline: std::time::Instant) -> LeaseGateState {
         *self.lease_deadline.write() = Some(deadline);
         LeaseGateState::from_u8(
@@ -299,33 +278,27 @@ impl WriteGate {
                 .swap(LeaseGateState::Held as u8, Ordering::AcqRel),
         )
     }
-
     pub(crate) fn lease_remaining(&self) -> std::time::Duration {
         self.lease_deadline
             .read()
             .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()))
             .unwrap_or_default()
     }
-
     pub fn configure_archive_lag_pause(&self, threshold_secs: u64, baseline_ms: u64) {
         self.pause_threshold_secs
             .store(threshold_secs, Ordering::Release);
         self.last_archive_at_ms
             .store(baseline_ms, Ordering::Release);
     }
-
     pub fn record_archive_success(&self, now_ms: u64) {
         self.last_archive_at_ms.store(now_ms, Ordering::Release);
     }
-
     pub fn archive_pause_threshold_secs(&self) -> u64 {
         self.pause_threshold_secs.load(Ordering::Acquire)
     }
-
     pub fn last_archive_at_ms(&self) -> u64 {
         self.last_archive_at_ms.load(Ordering::Acquire)
     }
-
     pub fn evaluate_archive_lag(&self, now_ms: u64) -> bool {
         let threshold = self.pause_threshold_secs.load(Ordering::Acquire);
         if threshold == 0 {
@@ -340,7 +313,6 @@ impl WriteGate {
         self.auto_paused.store(should_pause, Ordering::Release);
         should_pause
     }
-
     pub(crate) fn set_lease_state(&self, state: LeaseGateState) -> LeaseGateState {
         assert_ne!(
             state,
@@ -350,7 +322,6 @@ impl WriteGate {
         *self.lease_deadline.write() = None;
         LeaseGateState::from_u8(self.lease.swap(state as u8, Ordering::AcqRel))
     }
-
     fn check_ownership(&self, kind: WriteKind) -> RedDBResult<()> {
         let Some(gate) = self.ownership.read().as_ref().cloned() else {
             return Ok(());
@@ -365,17 +336,14 @@ impl WriteGate {
                     range_identity: detail.range_identity.clone(),
                 }
                 .emit_global();
-                Err(RedDBError::ReadOnly(format!(
-                    "ownership_fenced reason={} current_epoch={} range={} — {} rejected below routing",
+                Err(crate::err!(ReadOnly, "ownership_fenced reason={} current_epoch={} range={} — {} rejected below routing",
                     detail.reason,
                     detail.current_epoch,
                     detail.range_identity,
-                    kind.label()
-                )))
+                    kind.label()))
             }
         }
     }
-
     pub fn promote_primary_replica_owner(
         &self,
         new_owner_subject: &str,
@@ -388,7 +356,6 @@ impl WriteGate {
         };
         gate.promote_to(new_owner, new_term)
     }
-
     pub fn assume_primary_replica_owner(
         &self,
         self_owner_subject: &str,
@@ -407,14 +374,12 @@ impl WriteGate {
             }
         }
     }
-
     pub fn sync_primary_replica_term(&self, term: u64) {
         let mut guard = self.ownership.write();
         if let Some(gate) = guard.as_mut() {
             gate.sync_term(term);
         }
     }
-
     pub fn register_primary_replica_hot_mirror(&self, mirror_subject: &str) -> RedDBResult<()> {
         let mirror = node_identity(mirror_subject)?;
         let mut guard = self.ownership.write();
@@ -423,7 +388,6 @@ impl WriteGate {
         };
         gate.register_hot_mirror(mirror)
     }
-
     pub fn cooperative_handoff_primary_replica_owner(
         &self,
         new_owner_subject: &str,
@@ -458,7 +422,6 @@ impl WriteGate {
         .emit_global();
         Ok(outcome)
     }
-
     pub fn primary_replica_range_authority(&self) -> Option<RangeAuthority> {
         self.ownership
             .read()
@@ -519,7 +482,6 @@ impl OwnershipAdmissionGate {
             now_ms: 0,
         }
     }
-
     fn admit(&self) -> Result<(), DurableWriteReject> {
         admit_durable_write(
             &self.catalog,
@@ -532,11 +494,9 @@ impl OwnershipAdmissionGate {
         )
         .map(|_| ())
     }
-
     fn is_fenced(&self) -> bool {
         self.admit().is_err()
     }
-
     fn range_authority(&self) -> RangeAuthority {
         let epoch = self
             .catalog
@@ -549,25 +509,23 @@ impl OwnershipAdmissionGate {
             min_ownership_epoch: epoch,
         }
     }
-
     fn promote_to(&mut self, new_owner: NodeIdentity, new_term: u64) -> RedDBResult<()> {
         let current = self
             .catalog
             .range(&self.collection, self.range_id)
-            .ok_or_else(|| RedDBError::Internal("reserved global system range missing".into()))?
+            .ok_or_else(|| RedDBError::internal("reserved global system range missing"))?
             .clone();
         self.catalog
             .apply_update(current.transfer_to(new_owner, [self.node.clone()]))
-            .map_err(|err| RedDBError::Catalog(err.to_string()))?;
+            .map_err(RedDBError::catalog)?;
         self.current_term = SupervisorTerm::new(new_term);
         Ok(())
     }
-
     fn assume_owner(&mut self, self_owner: NodeIdentity, new_term: u64) -> RedDBResult<()> {
         let current = self
             .catalog
             .range(&self.collection, self.range_id)
-            .ok_or_else(|| RedDBError::Internal("reserved global system range missing".into()))?
+            .ok_or_else(|| RedDBError::internal("reserved global system range missing"))?
             .clone();
         let next_range = if current.owner() == &self_owner {
             current.clone()
@@ -583,7 +541,7 @@ impl OwnershipAdmissionGate {
             let updated = current.transfer_to(self_owner.clone(), replicas);
             self.catalog
                 .apply_update(updated.clone())
-                .map_err(|err| RedDBError::Catalog(err.to_string()))?;
+                .map_err(RedDBError::catalog)?;
             updated
         };
         let next_term = SupervisorTerm::new(new_term);
@@ -601,7 +559,6 @@ impl OwnershipAdmissionGate {
         self.holder = LeasedOwner::with_lease(lease);
         Ok(())
     }
-
     fn sync_term(&mut self, term: u64) {
         let next_term = SupervisorTerm::new(term);
         if next_term <= self.current_term {
@@ -627,12 +584,11 @@ impl OwnershipAdmissionGate {
             self.holder = LeasedOwner::with_lease(lease);
         }
     }
-
     fn register_hot_mirror(&mut self, mirror: NodeIdentity) -> RedDBResult<()> {
         let current = self
             .catalog
             .range(&self.collection, self.range_id)
-            .ok_or_else(|| RedDBError::Internal("reserved global system range missing".into()))?
+            .ok_or_else(|| RedDBError::internal("reserved global system range missing"))?
             .clone();
         if current.replicas().contains(&mirror) {
             return Ok(());
@@ -645,9 +601,8 @@ impl OwnershipAdmissionGate {
         self.catalog
             .apply_update(current.update_replicas(replicas))
             .map(|_| ())
-            .map_err(|err| RedDBError::Catalog(err.to_string()))
+            .map_err(RedDBError::catalog)
     }
-
     fn cooperative_handoff_to(
         &mut self,
         new_owner: NodeIdentity,
@@ -658,7 +613,7 @@ impl OwnershipAdmissionGate {
         let current = self
             .catalog
             .range(&self.collection, self.range_id)
-            .ok_or_else(|| RedDBError::Internal("reserved global system range missing".into()))?
+            .ok_or_else(|| RedDBError::internal("reserved global system range missing"))?
             .clone();
         let promotion = current
             .promote_hot_mirror(
@@ -677,7 +632,7 @@ impl OwnershipAdmissionGate {
         };
         self.catalog
             .apply_update(promotion.promoted().clone())
-            .map_err(|err| RedDBError::Catalog(err.to_string()))?;
+            .map_err(RedDBError::catalog)?;
         self.current_term = SupervisorTerm::new(new_term);
         Ok(outcome)
     }
@@ -709,7 +664,7 @@ impl OwnershipFenceDetail {
     fn from_reject(reject: &DurableWriteReject) -> Self {
         match reject {
             DurableWriteReject::NoRange { collection } => Self {
-                reason: "no_range".to_string(),
+                reason: "no_range".into(),
                 current_epoch: 0,
                 range_identity: collection.to_string(),
             },
@@ -719,7 +674,7 @@ impl OwnershipFenceDetail {
                 current_epoch,
                 ..
             } => Self {
-                reason: "stale_ownership".to_string(),
+                reason: "stale_ownership".into(),
                 current_epoch: current_epoch.value(),
                 range_identity: format!("{collection}/{range_id}"),
             },
@@ -729,7 +684,7 @@ impl OwnershipFenceDetail {
                 epoch,
                 ..
             } => Self {
-                reason: "not_owner".to_string(),
+                reason: "not_owner".into(),
                 current_epoch: epoch.value(),
                 range_identity: format!("{collection}/{range_id}"),
             },
@@ -757,8 +712,7 @@ fn fence_reason_label(reason: &crate::cluster::FenceReason) -> &'static str {
 }
 
 fn node_identity(subject: &str) -> RedDBResult<NodeIdentity> {
-    NodeIdentity::from_certificate_subject(subject)
-        .map_err(|err| RedDBError::InvalidConfig(err.to_string()))
+    NodeIdentity::from_certificate_subject(subject).map_err(RedDBError::invalid_config)
 }
 
 #[cfg(test)]
@@ -767,7 +721,6 @@ impl WriteGate {
         *self.ownership.write() =
             Some(OwnershipAdmissionGate::primary_replica(owner_subject, term));
     }
-
     fn promote_primary_replica_owner_for_test(&self, new_owner_subject: &str, new_term: u64) {
         self.promote_primary_replica_owner(new_owner_subject, new_term)
             .expect("test promotion succeeds");
@@ -777,7 +730,6 @@ impl WriteGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn gate(read_only: bool, role: ReplicationRole) -> WriteGate {
         WriteGate {
             read_only: AtomicBool::new(read_only),
@@ -793,19 +745,18 @@ mod tests {
             stopping: AtomicBool::new(false),
         }
     }
-
     #[test]
     fn a_stopped_server_refuses_writes_and_keeps_what_it_accepted() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("stopped.rdb"));
-        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("open");
+        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("");
         for sql in [
             "CREATE TABLE kept (id INTEGER PRIMARY KEY, n INTEGER)",
             "INSERT INTO kept (id, n) VALUES (1, 1)",
         ] {
             runtime.execute_query(sql).expect(sql);
         }
-        runtime.graceful_shutdown(false).expect("stop");
+        runtime.graceful_shutdown(false).expect("");
         for sql in [
             "INSERT INTO kept (id, n) VALUES (2, 1)",
             "INSERT INTO kept (id, n) VALUES (3, 1), (4, 1)",
@@ -814,7 +765,7 @@ mod tests {
             "CREATE TABLE late (id INTEGER)",
         ] {
             match runtime.execute_query(sql) {
-                Err(RedDBError::ReadOnly(why)) => assert!(why.contains("stopping"), "{sql}: {why}"),
+                Err(RedDBError::ReadOnly(why)) => assert!(why.contains("stopping")),
                 other => panic!("{sql}: {other:?}"),
             }
         }
@@ -824,11 +775,10 @@ mod tests {
         };
         assert_eq!(rows(&runtime), 1);
         drop(runtime);
-        let reopened = crate::RedDBRuntime::with_options(options).expect("reopen");
+        let reopened = crate::RedDBRuntime::with_options(options).expect("");
         assert_eq!(rows(&reopened), 1);
         reopened.exec("INSERT INTO kept (id, n) VALUES (2, 1)");
     }
-
     #[test]
     fn hot_promotion_regrants_ownership_and_opens_write_gate_while_demotion_fences() {
         let g = gate(
@@ -841,27 +791,24 @@ mod tests {
         assert!(g.is_replica());
         assert!(g.is_read_only());
         assert!(g.check(WriteKind::Dml).is_err());
-
         g.assume_primary_replica_owner("CN=replica-a,O=reddb", 2)
-            .expect("assume owner");
+            .expect("");
         g.set_role(ReplicationRole::Primary);
         assert!(!g.is_replica());
         assert!(!g.is_read_only());
         assert!(g.check(WriteKind::Dml).is_ok());
-        let auth = g.primary_replica_range_authority().expect("authority");
+        let auth = g.primary_replica_range_authority().expect("");
         assert_eq!(auth.min_term, 2);
         assert!(auth.min_ownership_epoch >= 1);
-
         g.set_role(ReplicationRole::Replica {
             primary_addr: "127.0.0.1:5051".into(),
         });
         g.promote_primary_replica_owner("CN=replica-b,O=reddb", 3)
-            .expect("fence old primary");
+            .expect("");
         assert!(g.is_replica());
         assert!(g.is_read_only());
         assert!(g.check(WriteKind::Dml).is_err());
     }
-
     #[test]
     fn standalone_allows_writes() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -869,14 +816,12 @@ mod tests {
         assert!(g.check(WriteKind::Ddl).is_ok());
         assert!(!g.is_read_only());
     }
-
     #[test]
     fn primary_allows_writes() {
         let g = gate(false, ReplicationRole::Primary);
         assert!(g.check(WriteKind::Dml).is_ok());
         assert!(!g.is_read_only());
     }
-
     #[test]
     fn replica_rejects_every_kind() {
         let g = gate(
@@ -896,22 +841,20 @@ mod tests {
             let err = g.check(kind).unwrap_err();
             match err {
                 RedDBError::ReadOnly(msg) => assert!(msg.contains("replica")),
-                other => panic!("expected ReadOnly, got {other:?}"),
+                other => panic!("{other:?}"),
             }
         }
         assert!(g.is_read_only());
     }
-
     #[test]
     fn read_only_flag_rejects_writes_on_standalone() {
         let g = gate(true, ReplicationRole::Standalone);
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => assert!(msg.contains("read_only")),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn lease_not_held_rejects_writes_on_primary() {
         let g = gate(false, ReplicationRole::Primary);
@@ -919,11 +862,10 @@ mod tests {
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => assert!(msg.contains("lease")),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert!(g.is_read_only());
     }
-
     #[test]
     fn lease_held_allows_writes_on_primary() {
         let g = gate(false, ReplicationRole::Primary);
@@ -931,7 +873,6 @@ mod tests {
         assert!(g.check(WriteKind::Dml).is_ok());
         assert!(!g.is_read_only());
     }
-
     #[test]
     fn expired_lease_rejects_every_write_kind_without_refresh() {
         let g = gate(false, ReplicationRole::Primary);
@@ -944,15 +885,11 @@ mod tests {
             WriteKind::Backup,
             WriteKind::Serverless,
         ] {
-            assert!(
-                g.check_consent(kind).is_err(),
-                "expired lease admitted {kind:?}"
-            );
+            assert!(g.check_consent(kind).is_err());
         }
         assert_eq!(g.lease_state(), LeaseGateState::NotHeld);
         assert!(g.is_read_only());
     }
-
     #[test]
     fn lease_state_transitions_return_previous() {
         let g = gate(false, ReplicationRole::Primary);
@@ -966,7 +903,6 @@ mod tests {
         );
         assert_eq!(g.lease_state(), LeaseGateState::NotHeld);
     }
-
     #[test]
     fn lease_loss_overrides_writable_read_only_flag() {
         let g = gate(false, ReplicationRole::Primary);
@@ -974,10 +910,9 @@ mod tests {
         let err = g.check(WriteKind::Ddl).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => assert!(msg.contains("lease")),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn archive_lag_disabled_threshold_is_noop() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -986,7 +921,6 @@ mod tests {
         assert!(!g.is_auto_paused());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn archive_lag_triggers_auto_pause_past_threshold() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -997,12 +931,11 @@ mod tests {
         assert!(g.is_auto_paused());
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
-            RedDBError::ReadOnly(msg) => assert!(msg.contains("WAL archive lag"), "{msg}"),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            RedDBError::ReadOnly(msg) => assert!(msg.contains("WAL archive lag")),
+            other => panic!("{other:?}"),
         }
         assert!(g.is_read_only());
     }
-
     #[test]
     fn archive_lag_auto_resume_after_recovery() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -1014,7 +947,6 @@ mod tests {
         assert!(!g.is_auto_paused());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn manual_read_only_blocks_auto_pause_writes_and_is_sticky() {
         let g = gate(true, ReplicationRole::Standalone);
@@ -1025,18 +957,17 @@ mod tests {
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => {
-                assert!(msg.contains("read_only"), "{msg}");
-                assert!(!msg.contains("WAL archive lag"), "{msg}");
+                assert!(msg.contains("read_only"));
+                assert!(!msg.contains("WAL archive lag"));
             }
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         g.record_archive_success(1_000_000 + 130_000);
         assert!(!g.evaluate_archive_lag(1_000_000 + 130_000));
-        assert!(g.is_manual_read_only(), "manual must stay set");
+        assert!(g.is_manual_read_only());
         assert!(!g.is_auto_paused());
         assert!(g.check(WriteKind::Dml).is_err());
     }
-
     #[test]
     fn manual_clearing_resumes_auto_evaluation() {
         let g = gate(true, ReplicationRole::Standalone);
@@ -1046,7 +977,6 @@ mod tests {
         assert!(g.evaluate_archive_lag(1_000_000 + 120_000));
         assert!(g.is_auto_paused());
     }
-
     #[test]
     fn archive_lag_pause_state_independent_from_manual_flag() {
         let g = gate(false, ReplicationRole::Standalone);
@@ -1060,7 +990,6 @@ mod tests {
         assert!(g.is_auto_paused());
         assert!(g.check(WriteKind::Dml).is_err());
     }
-
     fn gate_with_flow(soft_target: u64, quorum: crate::replication::QuorumConfig) -> WriteGate {
         WriteGate {
             read_only: AtomicBool::new(false),
@@ -1076,7 +1005,6 @@ mod tests {
             stopping: AtomicBool::new(false),
         }
     }
-
     fn flow_replica(
         id: &str,
         region: Option<&str>,
@@ -1091,7 +1019,6 @@ mod tests {
             ..Default::default()
         }
     }
-
     #[test]
     fn flow_throttle_rejects_writes_when_in_quorum_replica_lags_and_releases() {
         let g = gate_with_flow(100, crate::replication::QuorumConfig::sync(1));
@@ -1102,8 +1029,8 @@ mod tests {
         assert!(g.is_flow_throttled());
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
-            RedDBError::ReadOnly(msg) => assert!(msg.contains("throttled"), "{msg}"),
-            other => panic!("expected ReadOnly throttle, got {other:?}"),
+            RedDBError::ReadOnly(msg) => assert!(msg.contains("throttled")),
+            other => panic!("{other:?}"),
         }
         assert!(!g.is_read_only());
         g.flow_control()
@@ -1111,7 +1038,6 @@ mod tests {
         assert!(!g.is_flow_throttled());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn flow_throttle_excludes_async_read_replica() {
         let g = gate_with_flow(100, crate::replication::QuorumConfig::regions(["us"]));
@@ -1125,7 +1051,6 @@ mod tests {
         assert!(!g.is_flow_throttled());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn flow_throttle_disabled_by_default() {
         let g = gate(false, ReplicationRole::Primary);
@@ -1134,7 +1059,6 @@ mod tests {
         assert!(!g.is_flow_throttled());
         assert!(g.check(WriteKind::Dml).is_ok());
     }
-
     #[test]
     fn replica_role_overrides_missing_read_only_flag() {
         let g = gate(
@@ -1146,60 +1070,48 @@ mod tests {
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => assert!(msg.contains("replica")),
-            other => panic!("expected ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn replica_role_carries_apply_authority_but_stays_public_read_only() {
         let options = RedDBOptions::in_memory().with_replication(
             crate::replication::ReplicationConfig::replica("http://primary:55055").with_term(8),
         );
         let g = WriteGate::from_options(&options);
-
-        let authority = g
-            .primary_replica_range_authority()
-            .expect("replica apply authority");
+        let authority = g.primary_replica_range_authority().expect("");
         assert_eq!(authority.range_id, RESERVED_GLOBAL_SYSTEM_RANGE_ID);
         assert_eq!(authority.min_term, 8);
         assert_eq!(authority.min_ownership_epoch, 1);
-
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
-            RedDBError::ReadOnly(msg) => assert!(msg.contains("replica"), "{msg}"),
-            other => panic!("expected replica read-only, got {other:?}"),
+            RedDBError::ReadOnly(msg) => assert!(msg.contains("replica")),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn ownership_admission_fences_deposed_primary() {
         let g = gate(false, ReplicationRole::Primary);
         g.install_primary_replica_ownership_gate_for_test("CN=node-a,O=reddb", 7);
-
         assert!(g.check(WriteKind::Dml).is_ok());
-
         g.promote_primary_replica_owner_for_test("CN=node-b,O=reddb", 8);
         let err = g.check(WriteKind::Dml).unwrap_err();
         match err {
             RedDBError::ReadOnly(msg) => {
-                assert!(msg.contains("ownership_fenced"), "{msg}");
-                assert!(msg.contains("reason=stale_ownership"), "{msg}");
-                assert!(msg.contains("current_epoch=2"), "{msg}");
-                assert!(msg.contains("range=system.global/0"), "{msg}");
+                assert!(msg.contains("ownership_fenced"));
+                assert!(msg.contains("reason=stale_ownership"));
+                assert!(msg.contains("current_epoch=2"));
+                assert!(msg.contains("range=system.global/0"));
             }
-            other => panic!("expected ownership fencing ReadOnly, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn primary_replica_authority_reports_current_term_epoch_and_range() {
         let g = gate(false, ReplicationRole::Primary);
         g.install_primary_replica_ownership_gate_for_test("CN=node-a,O=reddb", 7);
         g.promote_primary_replica_owner_for_test("CN=node-b,O=reddb", 8);
-
-        let authority = g
-            .primary_replica_range_authority()
-            .expect("primary-replica authority");
+        let authority = g.primary_replica_range_authority().expect("");
         assert_eq!(authority.range_id, RESERVED_GLOBAL_SYSTEM_RANGE_ID);
         assert_eq!(authority.min_term, 8);
         assert_eq!(authority.min_ownership_epoch, 2);

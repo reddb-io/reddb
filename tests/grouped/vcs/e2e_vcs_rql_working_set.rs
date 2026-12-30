@@ -17,19 +17,19 @@ fn checkout_branch(rt: &RedDBRuntime, conn: u64, branch: &str) {
             target: CheckoutTarget::Branch(branch.to_string()),
             force: false,
         })
-        .expect("checkout branch");
+        .expect("");
 }
 
 fn text<'a>(record: &'a UnifiedRecord, field: &str) -> &'a str {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text field {field}, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn head_field(rt: &RedDBRuntime, field: &str) -> String {
     let status = rt.exec(&format!("SELECT {field} FROM red.status"));
-    assert_eq!(status.result.records.len(), 1, "expected one status row");
+    assert_eq!(status.result.records.len(), 1);
     text(&status.result.records[0], field).to_string()
 }
 
@@ -44,9 +44,7 @@ fn rql_checkpoint_creates_commit_at_head() {
     let rt = rt();
     set_current_connection_id(1);
     commit(&rt, 1, "root");
-
     rt.exec("CHECKPOINT 'rql checkpoint' AUTHOR 'Ada <ada@reddb.io>'");
-
     assert_eq!(head_commit_message(&rt), "rql checkpoint");
     clear_current_connection_id();
 }
@@ -62,10 +60,8 @@ fn rql_checkout_switches_head_ref() {
             from: Some(c1),
             connection_id: 2,
         })
-        .expect("branch");
-
+        .expect("");
     rt.exec("CHECKOUT feature");
-
     assert_eq!(head_field(&rt, "head_ref"), "refs/heads/feature");
     clear_current_connection_id();
 }
@@ -76,10 +72,8 @@ fn rql_reset_soft_and_hard_move_head() {
     set_current_connection_id(3);
     let c1 = commit(&rt, 3, "c1");
     commit(&rt, 3, "c2");
-
     rt.exec(&format!("RESET SOFT TO {c1}"));
     assert_eq!(head_field(&rt, "head_commit"), c1);
-
     rt.exec(&format!("RESET HARD TO {c1}"));
     assert_eq!(head_field(&rt, "head_commit"), c1);
     clear_current_connection_id();
@@ -96,15 +90,13 @@ fn rql_merge_fast_forward_then_checkpoint_round_trip() {
             from: None,
             connection_id: 4,
         })
-        .expect("branch");
+        .expect("");
     checkout_branch(&rt, 4, "feature");
     let feat = commit(&rt, 4, "feat-1");
-
     rt.exec("CHECKOUT main");
     rt.exec("MERGE 'feature'");
     assert_eq!(head_field(&rt, "head_ref"), "refs/heads/main");
     assert_eq!(head_field(&rt, "head_commit"), feat);
-
     rt.exec("CHECKPOINT 'post-merge'");
     assert_eq!(head_commit_message(&rt), "post-merge");
     clear_current_connection_id();
@@ -121,16 +113,12 @@ fn rql_cherry_pick_creates_commit_on_head() {
             from: None,
             connection_id: 5,
         })
-        .expect("branch");
+        .expect("");
     checkout_branch(&rt, 5, "feature");
     let feat = commit(&rt, 5, "feat payload");
     checkout_branch(&rt, 5, "main");
-
     rt.exec(&format!("CHERRY PICK {feat}"));
-    assert!(
-        head_commit_message(&rt).starts_with("cherry-pick: "),
-        "expected cherry-pick commit at head"
-    );
+    assert!(head_commit_message(&rt).starts_with("cherry-pick: "));
     clear_current_connection_id();
 }
 
@@ -141,12 +129,8 @@ fn rql_revert_creates_commit_on_head() {
     commit(&rt, 6, "root");
     let target = commit(&rt, 6, "feature: thing");
     commit(&rt, 6, "unrelated");
-
     rt.exec(&format!("REVERT {target}"));
-    assert!(
-        head_commit_message(&rt).starts_with("Revert \""),
-        "expected revert commit at head"
-    );
+    assert!(head_commit_message(&rt).starts_with("Revert \""));
     clear_current_connection_id();
 }
 
@@ -156,14 +140,8 @@ fn rql_resolve_conflict_reaches_port() {
     set_current_connection_id(7);
     commit(&rt, 7, "root");
     let theirs = rt.exec_err("RESOLVE CONFLICT 'missing/1' USING THEIRS");
-    assert!(
-        format!("{theirs}").to_lowercase().contains("not found"),
-        "expected not-found error, got `{theirs}`"
-    );
+    assert!(format!("{theirs}").to_lowercase().contains("not found"));
     let ours = rt.exec_err("RESOLVE CONFLICT 'missing/2' USING OURS");
-    assert!(
-        format!("{ours}").to_lowercase().contains("not found"),
-        "expected not-found error, got `{ours}`"
-    );
+    assert!(format!("{ours}").to_lowercase().contains("not found"));
     clear_current_connection_id();
 }

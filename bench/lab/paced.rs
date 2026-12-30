@@ -52,7 +52,6 @@ fn main() {
     assert!(clients.is_power_of_two() && clients <= 64 && n >= clients && n % clients == 0);
     let rate = args[3].parse::<u64>().unwrap();
     let hot = args[4] == "l1";
-
     let rows: Vec<_> = std::fs::read_to_string("expected")
         .unwrap()
         .lines()

@@ -33,11 +33,9 @@ impl Relation<'_> {
                 .alias
                 .is_some_and(|alias| qualifier.eq_ignore_ascii_case(alias))
     }
-
     fn masks(&self, column: &str) -> bool {
         self.plan.as_ref().is_some_and(|plan| plan.covers(column))
     }
-
     fn masks_any(&self, name: &str) -> bool {
         self.plan.as_ref().is_some_and(|plan| {
             let mut names = readable_names(name, plan.holds_documents()).into_iter();
@@ -205,7 +203,6 @@ impl RedDBRuntime {
             _ => Ok(()),
         }
     }
-
     pub(crate) fn check_masked_column_stays(&self, alter: &AlterTableQuery) -> RedDBResult<()> {
         for (index, operation) in alter.operations.iter().enumerate() {
             let (AlterOperation::DropColumn(column)
@@ -216,16 +213,11 @@ impl RedDBRuntime {
             let lifted = alter.operations[..index].iter().any(|earlier| {
                 matches!(earlier, AlterOperation::DropColumnMasking { column: name } if name == column)
             });
-            if !lifted && self.is_masked_column(&alter.name, column) {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "column `{column}` of `{0}` is masked and the stored rows keep its value; to change it anyway, first remove the mask with ALTER TABLE {0} ... DROP MASKED, which makes the stored value readable",
-                    alter.name
-                )));
-            }
+            crate::bail_if!(!lifted && self.is_masked_column(&alter.name, column), InvalidOperation, "column `{column}` of `{0}` is masked and the stored rows keep its value; to change it anyway, first remove the mask with ALTER TABLE {0} ... DROP MASKED, which makes the stored value readable",
+                    alter.name);
         }
         Ok(())
     }
-
     fn relation<'a>(&'a self, table: &'a str, alias: Option<&'a str>) -> Relation<'a> {
         Relation {
             runtime: self,
@@ -234,7 +226,6 @@ impl RedDBRuntime {
             plan: self.masking_plan_for_caller(table),
         }
     }
-
     fn written_relations<'a>(
         &'a self,
         table: &'a str,
@@ -247,7 +238,6 @@ impl RedDBRuntime {
         }
         relations
     }
-
     fn check_masked_condition(&self, expr: &QueryExpr) -> Result<(), String> {
         let (table, source, filter, condition, order_by) = match expr {
             QueryExpr::Update(update) => (
@@ -296,7 +286,6 @@ impl RedDBRuntime {
             Some(column) => Err(condition_refusal(column)),
         }
     }
-
     pub(crate) fn check_masked_outer_columns(
         &self,
         table: &str,
@@ -305,13 +294,13 @@ impl RedDBRuntime {
         let target = [self.relation(table, None)];
         match columns.iter().find(|name| reads_masked(name, &target)) {
             None => Ok(()),
-            Some(column) => Err(RedDBError::Query(format!(
+            Some(column) => Err(crate::err!(
+                Query,
                 "permission denied: {}",
                 condition_refusal(column)
-            ))),
+            )),
         }
     }
-
     fn check_masked_update(&self, update: &UpdateQuery) -> Result<(), String> {
         let relations = self.written_relations(&update.table, update.source.as_ref());
         for (index, (column, value)) in update.assignment_exprs.iter().enumerate() {
@@ -324,7 +313,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn check_masked_upsert(&self, insert: &InsertQuery) -> Result<(), String> {
         let Some(OnConflictAction::DoUpdate { assignments, .. }) =
             insert.on_conflict.as_ref().map(|clause| &clause.action)
@@ -349,7 +337,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn selects_masked(&self, body: &QueryExpr, position: Option<usize>) -> bool {
         let Ok(mut body) = self.rewrite_view_refs(body.clone()) else {
             return true;
@@ -400,7 +387,6 @@ impl RedDBRuntime {
                 })
         })
     }
-
     fn is_known_relation(&self, name: &str) -> bool {
         let db = self.inner.db.snapshot();
         db.store().get_collection(name).is_some()
@@ -408,7 +394,6 @@ impl RedDBRuntime {
             || super::red_schema::is_virtual_table(name)
             || self.inner.foreign_tables.is_foreign_table(name)
     }
-
     pub(crate) fn masked_views(&self, names: Option<&[&str]>) -> Vec<String> {
         if !self.has_masked_tables() || current_caller_is_privileged() {
             return Vec::new();
@@ -435,7 +420,6 @@ impl RedDBRuntime {
             .map(|view| view.name.clone())
             .collect()
     }
-
     pub(crate) fn check_masked_views(&self, names: &[&str]) -> Result<(), String> {
         match self.masked_views(Some(names)).first() {
             None => Ok(()),
@@ -444,7 +428,6 @@ impl RedDBRuntime {
             )),
         }
     }
-
     pub(crate) fn check_masked_source_stays(&self, name: &str) -> RedDBResult<()> {
         if !self.has_masked_tables() {
             return Ok(());
@@ -472,10 +455,8 @@ impl RedDBRuntime {
         });
         match kept {
             None => Ok(()),
-            Some(view) => Err(RedDBError::InvalidOperation(format!(
-                "materialized view `{}` can hold values of columns masked in `{name}`; drop that view first",
-                view.name
-            ))),
+            Some(view) => Err(crate::err!(InvalidOperation, "materialized view `{}` can hold values of columns masked in `{name}`; drop that view first",
+                view.name)),
         }
     }
 }

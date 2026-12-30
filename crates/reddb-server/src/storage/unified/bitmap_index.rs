@@ -46,7 +46,6 @@ impl BitmapColumnIndex {
             bitmap_memory_bytes: 0,
         }
     }
-
     pub fn insert(&mut self, entity_id: EntityId, value: &[u8]) {
         let offset = *self.id_to_offset.entry(entity_id).or_insert_with(|| {
             let off = self.next_offset;
@@ -62,7 +61,6 @@ impl BitmapColumnIndex {
         bitmap.insert(offset);
         self.bitmap_memory_bytes = self.bitmap_memory_bytes - before + bitmap.serialized_size();
     }
-
     pub fn remove(&mut self, entity_id: EntityId) {
         if let Some(offset) = self.id_to_offset.remove(&entity_id) {
             self.bitmaps.retain(|key, bitmap| {
@@ -79,7 +77,6 @@ impl BitmapColumnIndex {
             });
         }
     }
-
     pub fn get(&self, value: &[u8]) -> Vec<EntityId> {
         self.bitmaps
             .get(value)
@@ -90,30 +87,24 @@ impl BitmapColumnIndex {
             })
             .unwrap_or_default()
     }
-
     pub fn get_bitmap(&self, value: &[u8]) -> Option<&RoaringBitmap> {
         self.bitmaps.get(value)
     }
-
     pub fn count(&self, value: &[u8]) -> u64 {
         self.bitmaps.get(value).map(|bm| bm.len()).unwrap_or(0)
     }
-
     pub fn value_counts(&self) -> Vec<(Vec<u8>, u64)> {
         self.bitmaps
             .iter()
             .map(|(val, bm)| (val.clone(), bm.len()))
             .collect()
     }
-
     pub fn cardinality(&self) -> usize {
         self.bitmaps.len()
     }
-
     pub fn entity_count(&self) -> usize {
         self.id_to_offset.len()
     }
-
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.bitmap_memory_bytes
@@ -140,17 +131,14 @@ impl BitmapIndexManager {
         indices.retain(|(table, _), _| table != collection);
         indices.extend(prepared.indices.into_inner());
     }
-
     pub(crate) fn clear(&self) {
         self.indices.write().clear();
     }
-
     pub fn new() -> Self {
         Self {
             indices: RwLock::new(HashMap::new()),
         }
     }
-
     pub fn create_index(&self, collection: &str, column: &str) {
         let mut indices = self.indices.write();
         let key = (collection.to_string(), column.to_string());
@@ -158,14 +146,12 @@ impl BitmapIndexManager {
             .entry(key)
             .or_insert_with(|| BitmapColumnIndex::new(column));
     }
-
     pub fn drop_index(&self, collection: &str, column: &str) -> bool {
         let mut indices = self.indices.write();
         indices
             .remove(&(collection.to_string(), column.to_string()))
             .is_some()
     }
-
     pub fn insert(
         &self,
         collection: &str,
@@ -184,7 +170,6 @@ impl BitmapIndexManager {
             })
         }
     }
-
     pub fn remove(
         &self,
         collection: &str,
@@ -202,7 +187,6 @@ impl BitmapIndexManager {
             })
         }
     }
-
     pub fn count(
         &self,
         collection: &str,
@@ -219,7 +203,6 @@ impl BitmapIndexManager {
             })
         }
     }
-
     pub fn lookup(
         &self,
         collection: &str,
@@ -236,7 +219,6 @@ impl BitmapIndexManager {
             })
         }
     }
-
     pub fn value_counts(
         &self,
         collection: &str,
@@ -252,7 +234,6 @@ impl BitmapIndexManager {
             })
         }
     }
-
     pub fn index_stats(
         &self,
         collection: &str,
@@ -274,7 +255,6 @@ impl BitmapIndexManager {
             })
         }
     }
-
     pub fn memory_bytes(&self) -> u64 {
         self.indices
             .read()
@@ -302,7 +282,6 @@ pub struct BitmapIndexStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn assert_memory_accounting(index: &BitmapColumnIndex) {
         let recomputed = std::mem::size_of::<BitmapColumnIndex>()
             + index
@@ -314,7 +293,6 @@ mod tests {
             + index.offset_to_id.len() * 8;
         assert_eq!(index.memory_bytes(), recomputed);
     }
-
     #[test]
     fn memory_accounting_tracks_bitmap_transitions_and_reinsertion() {
         let mut index = BitmapColumnIndex::new("state");
@@ -344,7 +322,6 @@ mod tests {
         index.remove(EntityId::new(1));
         assert_memory_accounting(&index);
     }
-
     #[test]
     fn test_bitmap_basic() {
         let mut idx = BitmapColumnIndex::new("status");
@@ -353,7 +330,6 @@ mod tests {
         idx.insert(EntityId::new(3), b"inactive");
         idx.insert(EntityId::new(4), b"pending");
         idx.insert(EntityId::new(5), b"active");
-
         assert_eq!(idx.count(b"active"), 3);
         assert_eq!(idx.count(b"inactive"), 1);
         assert_eq!(idx.count(b"pending"), 1);
@@ -361,38 +337,32 @@ mod tests {
         assert_eq!(idx.cardinality(), 3);
         assert_eq!(idx.entity_count(), 5);
     }
-
     #[test]
     fn test_bitmap_get() {
         let mut idx = BitmapColumnIndex::new("role");
         idx.insert(EntityId::new(10), b"admin");
         idx.insert(EntityId::new(20), b"user");
         idx.insert(EntityId::new(30), b"admin");
-
         let admins = idx.get(b"admin");
         assert_eq!(admins.len(), 2);
         assert!(admins.contains(&EntityId::new(10)));
         assert!(admins.contains(&EntityId::new(30)));
     }
-
     #[test]
     fn test_bitmap_remove() {
         let mut idx = BitmapColumnIndex::new("status");
         idx.insert(EntityId::new(1), b"active");
         idx.insert(EntityId::new(2), b"active");
-
         idx.remove(EntityId::new(1));
         assert_eq!(idx.count(b"active"), 1);
         assert_eq!(idx.get(b"active"), vec![EntityId::new(2)]);
     }
-
     #[test]
     fn test_bitmap_and_or() {
         let mut status_idx = BitmapColumnIndex::new("status");
         status_idx.insert(EntityId::new(1), b"active");
         status_idx.insert(EntityId::new(2), b"active");
         status_idx.insert(EntityId::new(3), b"inactive");
-
         let mut role_idx = BitmapColumnIndex::new("role");
         role_idx.insert(EntityId::new(1), b"admin");
         role_idx.insert(EntityId::new(2), b"user");
@@ -404,7 +374,6 @@ mod tests {
         let union = bitmap_or(active_bm, admin_bm);
         assert_eq!(union.len(), 3);
     }
-
     #[test]
     fn test_bitmap_value_counts() {
         let mut idx = BitmapColumnIndex::new("color");
@@ -412,64 +381,50 @@ mod tests {
         idx.insert(EntityId::new(2), b"blue");
         idx.insert(EntityId::new(3), b"red");
         idx.insert(EntityId::new(4), b"green");
-
         let counts = idx.value_counts();
         assert_eq!(counts.len(), 3);
-
         let red_count = counts.iter().find(|(v, _)| v == b"red").map(|(_, c)| *c);
         assert_eq!(red_count, Some(2));
     }
-
     #[test]
     fn test_bitmap_manager() {
         let mgr = BitmapIndexManager::new();
         mgr.create_index("users", "status");
-
         mgr.insert("users", "status", EntityId::new(1), b"active")
-            .expect("bitmap insert should succeed");
+            .expect("");
         mgr.insert("users", "status", EntityId::new(2), b"active")
-            .expect("bitmap insert should succeed");
+            .expect("");
         mgr.insert("users", "status", EntityId::new(3), b"banned")
-            .expect("bitmap insert should succeed");
-
+            .expect("");
         assert_eq!(mgr.count("users", "status", b"active").unwrap(), 2);
         assert_eq!(mgr.count("users", "status", b"banned").unwrap(), 1);
-
         let results = mgr.lookup("users", "status", b"active").unwrap();
         assert_eq!(results.len(), 2);
-
         let stats = mgr.index_stats("users", "status").unwrap();
         assert_eq!(stats.cardinality, 2);
         assert_eq!(stats.entity_count, 3);
     }
-
     #[test]
     fn test_bitmap_manager_recovers_from_poisoned_lock() {
         let mgr = BitmapIndexManager::new();
         mgr.create_index("users", "status");
-
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = mgr.indices.write();
-            panic!("poison bitmap index manager");
+            panic!();
         }));
-
         mgr.insert("users", "status", EntityId::new(1), b"active")
-            .expect("bitmap insert should recover after poison");
-
+            .expect("");
         assert_eq!(
             mgr.lookup("users", "status", b"active").unwrap(),
             vec![EntityId::new(1)]
         );
     }
-
     #[test]
     fn test_bitmap_manager_lookup_missing_index_returns_error() {
         let mgr = BitmapIndexManager::new();
-
         let err = mgr
             .lookup("users", "status", b"active")
             .expect_err("lookup should fail when the bitmap index does not exist");
-
         assert_eq!(
             err,
             BitmapIndexError::MissingIndex {

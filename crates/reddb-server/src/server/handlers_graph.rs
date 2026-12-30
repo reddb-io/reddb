@@ -16,13 +16,11 @@ impl RedDBServer {
             Ok(input) => input,
             Err(err) => return json_error(400, err.to_string()),
         };
-
         crate::server::transport::run_use_case(
             || self.graph_use_cases().neighborhood(input),
             crate::presentation::graph_json::graph_neighborhood_json,
         )
     }
-
     pub(crate) fn handle_graph_traverse(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
@@ -38,13 +36,11 @@ impl RedDBServer {
             Ok(input) => input,
             Err(err) => return json_error(400, err.to_string()),
         };
-
         crate::server::transport::run_use_case(
             || self.graph_use_cases().traverse(input),
             crate::presentation::graph_json::graph_traversal_json,
         )
     }
-
     pub(crate) fn handle_graph_shortest_path(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
@@ -61,7 +57,6 @@ impl RedDBServer {
                 Ok(input) => input,
                 Err(err) => return json_error(400, err.to_string()),
             };
-
         crate::server::transport::run_use_case(
             || {
                 self.graph_use_cases()
@@ -70,7 +65,6 @@ impl RedDBServer {
             |result| crate::presentation::graph_json::graph_path_result_json(result, bidirectional),
         )
     }
-
     pub(crate) fn handle_graph_components(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -91,7 +85,6 @@ impl RedDBServer {
         ) {
             return response;
         }
-
         match self.graph_use_cases().components(input) {
             Ok(result) => {
                 if let Err(response) = self.complete_graph_analytics_job(
@@ -116,7 +109,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_graph_centrality(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -136,7 +128,6 @@ impl RedDBServer {
         {
             return response;
         }
-
         match self.graph_use_cases().centrality(input) {
             Ok(result) => {
                 if let Err(response) =
@@ -155,7 +146,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_graph_community(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -175,7 +165,6 @@ impl RedDBServer {
         {
             return response;
         }
-
         match self.graph_use_cases().communities(input) {
             Ok(result) => {
                 if let Err(response) =
@@ -194,7 +183,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_graph_clustering(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -215,7 +203,6 @@ impl RedDBServer {
         ) {
             return response;
         }
-
         match self.graph_use_cases().clustering(input) {
             Ok(result) => {
                 if let Err(response) = self.complete_graph_analytics_job(
@@ -240,7 +227,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_graph_personalized_pagerank(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
@@ -266,7 +252,6 @@ impl RedDBServer {
         ) {
             return response;
         }
-
         match self.graph_use_cases().personalized_pagerank(input) {
             Ok(result) => {
                 if let Err(response) = self.complete_graph_analytics_job(
@@ -291,7 +276,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_graph_hits(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -311,7 +295,6 @@ impl RedDBServer {
         ) {
             return response;
         }
-
         match self.graph_use_cases().hits(input) {
             Ok(result) => {
                 if let Err(response) = self.complete_graph_analytics_job(
@@ -336,7 +319,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_graph_cycles(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -357,7 +339,6 @@ impl RedDBServer {
         ) {
             return response;
         }
-
         match self.graph_use_cases().cycles(input) {
             Ok(result) => {
                 if let Err(response) = self.complete_graph_analytics_job(
@@ -382,7 +363,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_graph_topological_sort(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -403,7 +383,6 @@ impl RedDBServer {
         ) {
             return response;
         }
-
         match self.graph_use_cases().topological_sort(input) {
             Ok(result) => {
                 if let Err(response) = self.complete_graph_analytics_job(
@@ -428,7 +407,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_graph_properties(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -448,7 +426,6 @@ impl RedDBServer {
         ) {
             return response;
         }
-
         match self.graph_use_cases().properties(input) {
             Ok(result) => {
                 if let Err(response) = self.complete_graph_analytics_job(
@@ -473,7 +450,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_graph_projection_upsert(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
@@ -495,7 +471,6 @@ impl RedDBServer {
             Ok(input) => input,
             Err(err) => return json_error(400, err.to_string()),
         };
-
         crate::server::transport::run_use_case(
             || {
                 self.admin_use_cases().save_graph_projection(
@@ -507,7 +482,6 @@ impl RedDBServer {
             crate::presentation::admin_json::graph_projection_json,
         )
     }
-
     pub(crate) fn materialize_graph_projection_transition(&self, name: &str) -> HttpResponse {
         if let Err(err) = self
             .admin_use_cases()
@@ -515,7 +489,6 @@ impl RedDBServer {
         {
             return json_error(400, err.to_string());
         }
-
         match self.admin_use_cases().materialize_graph_projection(name) {
             Ok(projection) => json_response(
                 200,
@@ -527,49 +500,42 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_analytics_job_upsert(&self, body: Vec<u8>) -> HttpResponse {
         self.handle_analytics_job_transition(body, |kind, projection, metadata| {
             self.admin_use_cases()
                 .save_analytics_job(kind, projection, metadata)
         })
     }
-
     pub(crate) fn handle_analytics_job_start(&self, body: Vec<u8>) -> HttpResponse {
         self.handle_analytics_job_transition(body, |kind, projection, metadata| {
             self.admin_use_cases()
                 .start_analytics_job(kind, projection, metadata)
         })
     }
-
     pub(crate) fn handle_analytics_job_queue(&self, body: Vec<u8>) -> HttpResponse {
         self.handle_analytics_job_transition(body, |kind, projection, metadata| {
             self.admin_use_cases()
                 .queue_analytics_job(kind, projection, metadata)
         })
     }
-
     pub(crate) fn handle_analytics_job_fail(&self, body: Vec<u8>) -> HttpResponse {
         self.handle_analytics_job_transition(body, |kind, projection, metadata| {
             self.admin_use_cases()
                 .fail_analytics_job(kind, projection, metadata)
         })
     }
-
     pub(crate) fn handle_analytics_job_stale(&self, body: Vec<u8>) -> HttpResponse {
         self.handle_analytics_job_transition(body, |kind, projection, metadata| {
             self.admin_use_cases()
                 .mark_analytics_job_stale(kind, projection, metadata)
         })
     }
-
     pub(crate) fn handle_analytics_job_complete(&self, body: Vec<u8>) -> HttpResponse {
         self.handle_analytics_job_transition(body, |kind, projection, metadata| {
             self.admin_use_cases()
                 .complete_analytics_job(kind, projection, metadata)
         })
     }
-
     fn handle_analytics_job_transition<F>(&self, body: Vec<u8>, apply: F) -> HttpResponse
     where
         F: FnOnce(
@@ -587,13 +553,11 @@ impl RedDBServer {
                 Ok(input) => input,
                 Err(err) => return json_error(400, err.to_string()),
             };
-
         crate::server::transport::run_use_case(
             || apply(input.kind, input.projection, input.metadata),
             analytics_job_json,
         )
     }
-
     pub(crate) fn start_graph_analytics_job(
         &self,
         kind: &str,
@@ -613,7 +577,6 @@ impl RedDBServer {
             .map(|_| ())
             .map_err(|err| json_error(409, err.to_string()))
     }
-
     pub(crate) fn complete_graph_analytics_job(
         &self,
         kind: &str,
@@ -625,7 +588,6 @@ impl RedDBServer {
             .map(|_| ())
             .map_err(|err| json_error(409, err.to_string()))
     }
-
     pub(crate) fn fail_graph_analytics_job(
         &self,
         kind: &str,

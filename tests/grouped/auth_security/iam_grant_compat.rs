@@ -4,7 +4,6 @@ use reddb::auth::{AuthConfig, AuthStore, Role, UserId};
 #[test]
 fn grant_creates_synthetic_iam_policy() {
     use reddb::auth::policies::{ActionPattern, Effect, Policy, ResourcePattern, Statement};
-
     let store = AuthStore::new(AuthConfig::default());
     store.create_user("admin", "p", Role::Admin).unwrap();
     store.create_user("alice", "p", Role::Read).unwrap();
@@ -21,7 +20,6 @@ fn grant_creates_synthetic_iam_policy() {
             None,
         )
         .unwrap();
-
     let effective = store.effective_grants(&alice);
     assert_eq!(effective.len(), 1);
     let synthetic = Policy {
@@ -61,7 +59,6 @@ fn grant_creates_synthetic_iam_policy() {
 #[test]
 fn put_policy_rejects_synthetic_namespace() {
     use reddb::auth::policies::{ActionPattern, Effect, Policy, ResourcePattern, Statement};
-
     let store = AuthStore::new(AuthConfig::default());
     let p = Policy {
         id: "_grant_evil".into(),
@@ -95,7 +92,6 @@ fn attach_unknown_policy_fails() {
 #[test]
 fn detach_then_drop_clears_attachments() {
     use reddb::auth::policies::{ActionPattern, Effect, Policy, ResourcePattern, Statement};
-
     let store = AuthStore::new(AuthConfig::default());
     store.create_user("alice", "p", Role::Read).unwrap();
     let alice = UserId::platform("alice");

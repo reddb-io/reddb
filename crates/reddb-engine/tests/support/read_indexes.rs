@@ -40,7 +40,7 @@ fn document_tokens() {
             .collect::<Vec<_>>(),
         &mut binary,
     )
-    .expect("native document body");
+    .expect("");
     let textual = br#"{"name":"Alice Example","count":{"$uint":"9007199254740993"},"active":true}"#;
     let tokenize = |bytes: Vec<u8>| {
         let mut tokens = BTreeSet::new();
@@ -48,13 +48,9 @@ fn document_tokens() {
         tokens
     };
     let tokens = tokenize(binary.clone());
-    assert_eq!(
-        tokens,
-        tokenize(textual.to_vec()),
-        "binary and canonical tagged JSON bodies share tokens"
-    );
+    assert_eq!(tokens, tokenize(textual.to_vec()));
     for expected in ["alice", "example", "9007199254740993", "true"] {
-        assert!(tokens.contains(expected), "missing token {expected}");
+        assert!(tokens.contains(expected));
     }
     let mut bounded = BTreeSet::new();
     push_value_tokens(
@@ -73,10 +69,7 @@ fn replacement_and_scope() {
     let index = ContextIndex::new();
     let specific = row(1, "a", "body", Value::text("passport renewal"));
     index.index_entity("a", &specific);
-    assert!(
-        index.search("passport", 10, None).is_empty(),
-        "indexing is opt-in"
-    );
+    assert!(index.search("passport", 10, None).is_empty());
     for collection in ["a", "b"] {
         index.set_collection_enabled(collection, true);
     }
@@ -91,17 +84,10 @@ fn replacement_and_scope() {
     let scope = BTreeSet::from(["a".into()]);
     let ranked = index.search_bm25("passport renewal", 10, Some(&scope));
     assert_eq!(ranked[0].entity_id.raw(), 1);
-    assert!(
-        ranked[0].score > ranked[1].score,
-        "specific document ranks first"
-    );
+    assert!(ranked[0].score > ranked[1].score);
     assert_eq!(ids(index.search("passport", 10, None)), [1, 2, 3]);
     index.index_entity("a", &row(1, "a", "body", Value::text("updated")));
-    assert_eq!(
-        ids(index.search("passport", 10, Some(&scope))),
-        [2],
-        "replace removes old postings"
-    );
+    assert_eq!(ids(index.search("passport", 10, Some(&scope))), [2]);
     assert_eq!(
         ids(index.search_field("body", "updated", true, 10, None)),
         [1]
@@ -110,15 +96,8 @@ fn replacement_and_scope() {
     assert!(index.search("passport", 10, Some(&scope)).is_empty());
     index.set_collection_enabled("a", false);
     index.index_entity("a", &row(4, "a", "body", Value::text("disabled")));
-    assert!(
-        index.search("disabled", 10, None).is_empty(),
-        "disabled collections admit no new postings"
-    );
-    assert_eq!(
-        ids(index.search("updated", 10, None)),
-        [1],
-        "existing physical candidates remain until invalidated"
-    );
+    assert!(index.search("disabled", 10, None).is_empty());
+    assert_eq!(ids(index.search("updated", 10, None)), [1]);
     index.remove_entity(EntityId::new(1));
     assert!(index.search("updated", 10, None).is_empty());
     assert_eq!(ids(index.search("passport", 10, None)), [3]);
@@ -133,21 +112,14 @@ fn cache_invalidation() {
             ("a".into(), row(id, "a", "value", Value::Integer(id as i64))),
         );
     }
-    assert_eq!(cache.get(1).expect("cached row").0, "a");
+    assert_eq!(cache.get(1).expect("").0, "a");
     cache.insert(33, ("a".into(), row(33, "a", "value", Value::Null)));
-    assert!(
-        cache.get(17).is_none(),
-        "least recently used entry evicted within shard"
-    );
+    assert!(cache.get(17).is_none());
     assert!(cache.get(1).is_some());
     assert!(cache.get(33).is_some());
     assert_eq!(cache.stats().evictions, 1);
     cache.remove_many([1, 33, 999, 1]);
-    assert_eq!(
-        cache.len(),
-        0,
-        "batch invalidation tolerates missing/repeated keys"
-    );
+    assert_eq!(cache.len(), 0);
     assert!(!cache.remove(1));
     for (id, collection) in [(2, "a"), (3, "b")] {
         cache.insert(
@@ -160,6 +132,6 @@ fn cache_invalidation() {
     }
     cache.retain(|_, (collection, _)| collection != "a");
     assert!(cache.get(2).is_none());
-    assert_eq!(cache.get(3).expect("other collection retained").0, "b");
+    assert_eq!(cache.get(3).expect("").0, "b");
     assert_eq!(cache.len(), 1);
 }

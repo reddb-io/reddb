@@ -146,7 +146,7 @@ fn old_rows_with(
             suppress_events: false,
         })
     })
-    .expect("rows of an older version");
+    .expect("");
 }
 
 fn untyped_row(runtime: &RedDBRuntime, table: &str, fields: Vec<(&str, Value)>) {
@@ -162,11 +162,7 @@ fn untyped_row(runtime: &RedDBRuntime, table: &str, fields: Vec<(&str, Value)>) 
         },
         EntityData::Row(RowData::with_names(values, names)),
     );
-    runtime
-        .db()
-        .store()
-        .insert_auto(table, entity)
-        .expect("untyped row");
+    runtime.db().store().insert_auto(table, entity).expect("");
 }
 
 fn write_old_database(runtime: &RedDBRuntime) {
@@ -252,17 +248,17 @@ fn write_old_database(runtime: &RedDBRuntime) {
             "SELECT id FROM users WHERE VERIFY_PASSWORD(pw, 'zqoldtyped') = TRUE",
             BlobCachePut::new(b"zqoldtyped".to_vec()),
         )
-        .expect("cached query");
+        .expect("");
 }
 
 fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
-    for entry in std::fs::read_dir(dir).expect("folder") {
-        let path = entry.expect("entry").path();
+    for entry in std::fs::read_dir(dir).expect("") {
+        let path = entry.expect("").path();
         if path.is_dir() {
             found.extend(files(&path));
         } else {
-            found.insert(path.clone(), std::fs::read(&path).expect("file"));
+            found.insert(path.clone(), std::fs::read(&path).expect(""));
         }
     }
     found
@@ -295,7 +291,7 @@ fn counts(runtime: &RedDBRuntime) -> BTreeMap<String, usize> {
                         entities += 1;
                         true
                     })
-                    .expect("stored rows");
+                    .expect("");
             }
             (name, entities)
         })
@@ -309,56 +305,46 @@ fn repaired_copy_has_every_row_and_no_readable_secret() {
         .flat_map(|format| [(format, true), (format, false)])
     {
         let label = format!("{format:?}, checkpointed {checkpointed}");
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let old = dir.path().join("old");
-        std::fs::create_dir(&old).expect("old folder");
+        std::fs::create_dir(&old).expect("");
         let source = old.join("data.rdb");
         let key = key();
-        let runtime = open(&source, format, &key).expect("open");
+        let runtime = open(&source, format, &key).expect("");
         write_old_database(&runtime);
         if checkpointed {
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
         let expected = counts(&runtime);
-        assert_eq!(expected["users"], 5, "{label}");
-        assert_eq!(expected["expiring"], 1, "{label}");
+        assert_eq!(expected["users"], 5);
+        assert_eq!(expected["expiring"], 1);
         drop(runtime);
         for needle in ["zqold2", "zqoldtyped"] {
-            assert!(!files_with(&old, needle).is_empty(), "{label}: {needle}");
+            assert!(!files_with(&old, needle).is_empty());
         }
         let before = files(&old);
-
         let new = dir.path().join("new");
         let report =
             repair(&source, &new, format, &key).unwrap_or_else(|error| panic!("{label}: {error}"));
-        assert_eq!(files(&old), before, "{label}: the source changed");
-        assert!(!dir.path().join("new.repairing").exists(), "{label}");
+        assert_eq!(files(&old), before);
+        assert!(!dir.path().join("new.repairing").exists());
         let tables: Vec<_> = report.rows.keys().map(String::as_str).collect();
-        assert_eq!(
-            tables,
-            ["expiring", "lists", "many", "typed", "users"],
-            "{label}"
-        );
-        assert_eq!(report.rows["many"], 300, "{label}");
+        assert_eq!(tables, ["expiring", "lists", "many", "typed", "users"]);
+        assert_eq!(report.rows["many"], 300);
         assert_eq!(report.unknown, BTreeMap::from([("typed".to_string(), 1)]));
-        assert!(report.files.is_empty(), "{label}: {:?}", report.files);
+        assert!(report.files.is_empty());
         for needle in ["zqold", "@@plain@@"] {
-            assert_eq!(
-                files_with(&new, needle),
-                Vec::<PathBuf>::new(),
-                "{label}: {needle}"
-            );
+            assert_eq!(files_with(&new, needle), Vec::<PathBuf>::new());
         }
-
         for reopened in [false, true] {
             let label = format!("{label}, reopened {reopened}");
             let path = new.join("data.rdb");
             let options = options(&path, format)
-                .expect("options")
+                .expect("")
                 .with_background_work(reopened);
-            let runtime = open_with(options, &key).expect("open the new file");
+            let runtime = open_with(options, &key).expect("");
             if !reopened {
-                assert_eq!(counts(&runtime), expected, "{label}");
+                assert_eq!(counts(&runtime), expected);
             }
             for (table, predicate, rows) in [
                 ("users", "id = 1 AND VERIFY_PASSWORD(pw, 'right') = TRUE", 1),
@@ -387,22 +373,18 @@ fn repaired_copy_has_every_row_and_no_readable_secret() {
                 ("typed", "id = 2 AND tok = 'zqoldtok2'", 1),
                 ("clean", "id > 0", 2),
             ] {
-                assert_eq!(
-                    count(&runtime, table, predicate),
-                    rows,
-                    "{label}: {table}: {predicate}"
-                );
+                assert_eq!(count(&runtime, table, predicate), rows);
             }
-            let left = runtime.plaintext_secret_report().expect("report");
-            assert!(left.rows.is_empty(), "{label}: {:?}", left.rows);
-            assert_eq!(left.unknown["typed"], 1, "{label}");
+            let left = runtime.plaintext_secret_report().expect("");
+            assert!(left.rows.is_empty());
+            assert_eq!(left.unknown["typed"], 1);
             if !reopened {
                 run(
                     &runtime,
                     "INSERT INTO users (id, name, pw, tok) VALUES (10, 'x', PASSWORD('a'), SECRET('b')), (11, 'y', PASSWORD('c'), SECRET('d'))",
                 );
             } else {
-                assert_eq!(count(&runtime, "users", "tok = 'd'"), 1, "{label}");
+                assert_eq!(count(&runtime, "users", "tok = 'd'"), 1);
             }
         }
     }
@@ -411,52 +393,46 @@ fn repaired_copy_has_every_row_and_no_readable_secret() {
 #[test]
 fn refused_repair_leaves_nothing_behind() {
     for format in FORMATS {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let old = dir.path().join("old");
-        std::fs::create_dir(&old).expect("old folder");
+        std::fs::create_dir(&old).expect("");
         let source = old.join("data.rdb");
         let new = dir.path().join("new");
         let stage = dir.path().join("new.repairing");
         let key = key();
-        let runtime = open(&source, format, &key).expect("open");
+        let runtime = open(&source, format, &key).expect("");
         run(&runtime, "CREATE TABLE many (id INTEGER, tok SECRET)");
         old_rows(
             &runtime,
             "many",
             vec![vec![("id", Value::Integer(1)), ("tok", secret("zqold1"))]],
         );
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         let repair = |key: Option<&Arc<AuthStore>>| match key {
             Some(key) => repair(&source, &new, format, key),
             None => repair_plaintext_secrets(&source, &new, &|_, _| Err("no vault key".into()))
                 .map_err(|error| error.to_string()),
         };
-
         let error = repair(Some(&key)).expect_err("the database is open");
-        assert!(
-            error.contains("in use") || error.contains("already open"),
-            "{format:?}: {error}"
-        );
+        assert!(error.contains("in use") || error.contains("already open"));
         drop(runtime);
-
         assert_eq!(repair(None).expect_err("no key"), "no vault key");
-        assert!(!new.exists() && !stage.exists(), "{format:?}");
-
-        std::fs::create_dir(&stage).expect("stage");
+        assert!(!new.exists() && !stage.exists());
+        std::fs::create_dir(&stage).expect("");
         let error = repair(Some(&key)).expect_err("left over");
-        assert!(error.contains("left over"), "{format:?}: {error}");
-        assert!(stage.exists(), "{format:?}: only the user deletes it");
-        std::fs::remove_dir(&stage).expect("stage");
+        assert!(error.contains("left over"));
+        assert!(stage.exists());
+        std::fs::remove_dir(&stage).expect("");
         let unknown = reddb_file::support_dir_for(&source).join("wal");
-        std::fs::create_dir_all(&unknown).expect("unknown folder");
-        std::fs::write(unknown.join("log"), b"rows").expect("unknown log");
+        std::fs::create_dir_all(&unknown).expect("");
+        std::fs::write(unknown.join("log"), b"rows").expect("");
         let error = repair(Some(&key)).expect_err("unknown store");
-        assert!(error.contains("not supported"), "{format:?}: {error}");
-        assert!(!new.exists() && !stage.exists(), "{format:?}");
-        std::fs::remove_dir_all(&unknown).expect("unknown folder");
+        assert!(error.contains("not supported"));
+        assert!(!new.exists() && !stage.exists());
+        std::fs::remove_dir_all(&unknown).expect("");
         let other = dir.path().join("other.rdb");
-        let runtime = open(&other, format, &key).expect("another database");
-        runtime.checkpoint().expect("checkpoint");
+        let runtime = open(&other, format, &key).expect("");
+        runtime.checkpoint().expect("");
         drop(runtime);
         let error = repair_plaintext_secrets(&source, &new, &|path, read_only| {
             if read_only {
@@ -467,35 +443,30 @@ fn refused_repair_leaves_nothing_behind() {
         })
         .expect_err("a row is missing")
         .to_string();
-        assert!(
-            error.contains("'many' has 0 of 1 current rows"),
-            "{format:?}: {error}"
-        );
-        assert!(!new.exists() && !stage.exists(), "{format:?}");
-
+        assert!(error.contains("'many' has 0 of 1 current rows"));
+        assert!(!new.exists() && !stage.exists());
         let error = repair_plaintext_secrets(&source, &new, &|path, _| {
             open_with(options(path, format)?, &key)
         })
         .expect_err("the server may remove rows meanwhile")
         .to_string();
-        assert!(error.contains("background work"), "{format:?}: {error}");
-        assert!(!new.exists() && !stage.exists(), "{format:?}");
-
-        assert_eq!(repair(Some(&key)).expect("repair").rows["many"], 1);
+        assert!(error.contains("background work"));
+        assert!(!new.exists() && !stage.exists());
+        assert_eq!(repair(Some(&key)).expect("").rows["many"], 1);
         let error = repair(Some(&key)).expect_err("the destination exists");
-        assert!(error.contains("exists already"), "{format:?}: {error}");
+        assert!(error.contains("exists already"));
     }
 }
 
 #[test]
 fn old_row_copies_stay_behind() {
     for format in FORMATS {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let old = dir.path().join("old");
-        std::fs::create_dir(&old).expect("old folder");
+        std::fs::create_dir(&old).expect("");
         let source = old.join("data.rdb");
         let key = key();
-        let runtime = open(&source, format, &key).expect("open");
+        let runtime = open(&source, format, &key).expect("");
         run(
             &runtime,
             "CREATE TABLE events (id INT, msg TEXT) APPEND ONLY",
@@ -505,7 +476,6 @@ fn old_row_copies_stay_behind() {
             "INSERT INTO events (id, msg) VALUES (1, 'a'), (2, 'b')",
         );
         drop(runtime);
-
         let manifest = OperationalManifest::for_db_path(&source);
         let codec = AppendOnlySegmentCodec::None;
         for id in [1, 2] {
@@ -513,58 +483,55 @@ fn old_row_copies_stay_behind() {
                 primary_key: vec![id],
                 payload: b"@@plain@@zqoldcopy".to_vec(),
             };
-            let bytes = encode_append_only_segment(codec, &[row]).expect("segment");
+            let bytes = encode_append_only_segment(codec, &[row]).expect("");
             manifest
                 .publish_append_only_segment("events", id.into(), codec, &bytes)
-                .expect("publish");
+                .expect("");
         }
         let quarantined = manifest.quarantine_path_for_test("events-000000000003.raos");
-        std::fs::write(quarantined, "zqoldcopy").expect("quarantined file");
+        std::fs::write(quarantined, "zqoldcopy").expect("");
         let unpublished = manifest.append_only_segment_path_for_test("events-000000000004.raos");
-        std::fs::write(unpublished, "zqoldcopy").expect("unpublished file");
+        std::fs::write(unpublished, "zqoldcopy").expect("");
         let copies = |dir: &Path| {
             files(dir)
                 .into_keys()
                 .filter(|path| path.to_string_lossy().contains(".raos"))
                 .count()
         };
-        assert_eq!(copies(&old), 4, "{format:?}");
+        assert_eq!(copies(&old), 4);
         let before = files(&old);
-
         let new = dir.path().join("new");
         let report = repair(&source, &new, format, &key)
             .unwrap_or_else(|error| panic!("{format:?}: {error}"));
-        assert!(report.is_clean(), "{format:?}: {report:?}");
-        assert_eq!(files(&old), before, "{format:?}: the source changed");
-        assert_eq!(copies(&new), 0, "{format:?}");
+        assert!(report.is_clean());
+        assert_eq!(files(&old), before);
+        assert_eq!(copies(&new), 0);
         assert_eq!(files_with(&new, "zqoldcopy"), Vec::<PathBuf>::new());
-
         let path = new.join("data.rdb");
         for _ in 0..2 {
-            let options = options(&path, format).expect("options");
-            let runtime = open_with(options, &key).expect("open the new file");
-            assert_eq!(count(&runtime, "events", "id > 0"), 2, "{format:?}");
+            let options = options(&path, format).expect("");
+            let runtime = open_with(options, &key).expect("");
+            assert_eq!(count(&runtime, "events", "id > 0"), 2);
         }
         let left = OperationalManifest::for_db_path(&path).append_only_segments();
-        assert!(left.expect("manifest").is_empty(), "{format:?}");
+        assert!(left.expect("").is_empty());
     }
 }
 
 #[test]
 fn database_without_background_work_keeps_old_versions_and_expired_rows() {
     for format in FORMATS {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("data.rdb");
         let key = key();
-        let runtime = open(&path, format, &key).expect("open");
+        let runtime = open(&path, format, &key).expect("");
         write_old_database(&runtime);
         let expected = counts(&runtime);
         std::thread::sleep(std::time::Duration::from_secs(2));
         assert_eq!(runtime.try_reclaim_history_burst_for_test(), 0);
-        assert_eq!(counts(&runtime), expected, "{format:?}");
+        assert_eq!(counts(&runtime), expected);
         drop(runtime);
-
-        let server = open_with(options(&path, format).expect("options"), &key).expect("server");
+        let server = open_with(options(&path, format).expect(""), &key).expect("");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             server.sweep_individual_ttl_tick(1024);
@@ -573,10 +540,7 @@ fn database_without_background_work_keeps_old_versions_and_expired_rows() {
             if left["users"] == 3 && left["expiring"] == 0 {
                 break;
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{format:?}: the server did not clean up: {left:?}"
-            );
+            assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }

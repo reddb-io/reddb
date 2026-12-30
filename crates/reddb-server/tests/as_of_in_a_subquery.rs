@@ -9,7 +9,7 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 }
 
 fn start() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE users (id INT, email TEXT)",
         "ALTER TABLE users SET VERSIONED = true",
@@ -47,10 +47,10 @@ fn a_version_inside_the_statement_is_refused_and_nothing_changes() {
     let runtime = start();
     let refused = |sql: &str| {
         let error = match runtime.execute_query(sql) {
-            Ok(_) => panic!("{sql}: not refused"),
+            Ok(_) => panic!("{sql}"),
             Err(error) => error.to_string(),
         };
-        assert!(error.contains("AS OF works only"), "{sql}: {error}");
+        assert!(error.contains("AS OF works only"));
     };
     for past in [
         "users AS OF TAG 'v1'",
@@ -108,7 +108,7 @@ fn the_version_of_the_statement_counts_everywhere_in_it() {
         "SELECT email FROM users AS /* then */ OF TAG 'v1'",
         "SELECT email FROM users AS -- then\n OF TAG 'v1'",
     ] {
-        assert_eq!(values(&runtime, sql, "email"), ["old"], "{sql}");
+        assert_eq!(values(&runtime, sql, "email"), ["old"]);
     }
     assert_eq!(
         values(

@@ -458,7 +458,6 @@ fn grow_json_array(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn array_growth_budget_is_shared_and_rejection_keeps_arrays_intact() {
         let mut remaining = 3;
@@ -472,9 +471,8 @@ mod tests {
         assert_eq!(grow_json_array(&mut first, u64::MAX, &mut remaining), None);
         assert_eq!(first.len(), 2);
         assert_eq!(grow_json_array(&mut first, 0, &mut remaining), Some(0));
-        assert_eq!(remaining, 1, "an existing slot consumes no growth budget");
+        assert_eq!(remaining, 1);
     }
-
     #[test]
     fn sqlite_json_valid_type_and_array_length_semantics() {
         assert_eq!(
@@ -490,7 +488,6 @@ mod tests {
             json_valid_impl(&Value::Json(br#"[1,2]"#.to_vec())),
             Some(Value::Boolean(true))
         );
-
         assert_eq!(
             json_type_impl(&Value::text("null"), None),
             Some(Value::text("null"))
@@ -538,7 +535,6 @@ mod tests {
             Some(Value::Null)
         );
         assert_eq!(json_type_impl(&Value::Null, None), Some(Value::Null));
-
         let payload = Value::text(r#"{"items":[10,20,30],"name":"x"}"#);
         assert_eq!(
             json_array_length_impl(&Value::text("[1,2,3,4]"), None),
@@ -561,7 +557,6 @@ mod tests {
             Some(Value::Null)
         );
     }
-
     #[test]
     fn sqlite_json_remove_semantics() {
         let doc = Value::text(r#"{"a":1,"b":{"x":10,"y":20},"arr":[10,20,30,40]}"#);
@@ -573,7 +568,6 @@ mod tests {
                 other => panic!("expected Value::Json, got {other:?}"),
             }
         };
-
         let removed_multi = parse_out(json_remove_impl(
             &doc,
             &[Value::text("$.a"), Value::text("$.b.x")],
@@ -581,15 +575,11 @@ mod tests {
         assert!(removed_multi.get("a").is_none());
         assert!(removed_multi["b"].get("x").is_none());
         assert_eq!(removed_multi["b"]["y"].as_i64(), Some(20));
-
-        // Sequential removal shifts array indices just like SQLite.
         let removed_arr = parse_out(json_remove_impl(
             &Value::text("[10,20,30,40]"),
             &[Value::text("$[1]"), Value::text("$[1]")],
         ));
         assert_eq!(removed_arr.to_string_compact(), "[10,40]");
-
-        // Zero paths or missing/wide/null paths keep the JSON intact.
         assert_eq!(
             parse_out(json_remove_impl(&Value::text(r#"{"k":1}"#), &[])).to_string_compact(),
             r#"{"k":1}"#
@@ -606,8 +596,6 @@ mod tests {
             .to_string_compact(),
             r#"{"k":1}"#
         );
-
-        // Removing the root '$' or passing NULL input yields NULL.
         assert_eq!(
             json_remove_impl(&Value::text(r#"{"k":1}"#), &[Value::text("$")]),
             Some(Value::Null)
@@ -616,8 +604,6 @@ mod tests {
             json_remove_impl(&Value::Null, &[Value::text("$.k")]),
             Some(Value::Null)
         );
-
-        // Invalid JSON, non-text path, or malformed path errors (None).
         assert_eq!(
             json_remove_impl(&Value::text("not-json"), &[Value::text("$.k")]),
             None

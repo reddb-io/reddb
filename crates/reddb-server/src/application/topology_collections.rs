@@ -189,7 +189,6 @@ pub fn ensure(rt: &RedDBRuntime) -> RedDBResult<()> {
 pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<RefreshOutcome> {
     let edges = derive_edges(members);
     let fingerprint = fingerprint(members, &edges);
-
     let prev = read_meta(rt);
     let collection_populated = rt
         .db()
@@ -197,7 +196,6 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
         .get_collection(CLUSTER)
         .map(|c| !c.query_all(|_| true).is_empty())
         .unwrap_or(false);
-
     if let Some(prev) = prev.as_ref() {
         if prev.fingerprint == fingerprint && collection_populated {
             return Ok(RefreshOutcome {
@@ -207,7 +205,6 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
             });
         }
     }
-
     let store = rt.db().store();
     if let Some(manager) = store.get_collection(CLUSTER) {
         let ids: Vec<EntityId> = manager
@@ -219,7 +216,6 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
             let _ = store.delete(CLUSTER, id);
         }
     }
-
     let node_entities: Vec<UnifiedEntity> = members
         .iter()
         .map(|m| {
@@ -261,12 +257,10 @@ pub fn refresh(rt: &RedDBRuntime, members: &[ClusterMember]) -> RedDBResult<Refr
             .bulk_insert(CLUSTER, edge_entities)
             .map_err(|err| RedDBError::Internal(err.to_string()))?;
     }
-
     let graph_version = prev.map(|p| p.graph_version).unwrap_or(0) + 1;
     let computed_at = crate::utils::now_unix_millis();
     write_meta(rt, graph_version, computed_at, &fingerprint);
     rt.invalidate_result_cache();
-
     Ok(RefreshOutcome {
         changed: true,
         graph_version,
@@ -282,7 +276,6 @@ pub fn refresh_from_runtime(rt: &RedDBRuntime) -> RedDBResult<RefreshOutcome> {
         .primary_replication()
         .map(|repl| repl.wal_buffer.current_lsn())
         .unwrap_or(0);
-
     let now_ms = crate::utils::now_unix_millis() as u128;
     let mut members = Vec::new();
     members.push(ClusterMember {
@@ -376,7 +369,6 @@ pub fn build_graph_doc(
             Some((from_addr, to_addr, *weight as Weight))
         })
         .collect();
-
     let islands: HashMap<String, u64> =
         graph_algorithms::connected_components(&node_addrs, &algo_edges)
             .into_iter()
@@ -400,7 +392,6 @@ pub fn build_graph_doc(
     } else {
         HashMap::new()
     };
-
     let mut nodes: Vec<TopologyNode> = raw_nodes
         .into_iter()
         .map(|(_, addr, kind, region, healthy, lsn)| {
@@ -420,7 +411,6 @@ pub fn build_graph_doc(
         })
         .collect();
     nodes.sort_by(|a, b| a.id.cmp(&b.id));
-
     let mut edges: Vec<TopologyEdge> = algo_edges
         .iter()
         .zip(raw_edges.iter())
@@ -455,7 +445,6 @@ pub fn build_graph_doc(
         })
         .collect();
     groups.sort_by_key(|g| g.community_id);
-
     let island_count = nodes
         .iter()
         .map(|n| n.island_id)
@@ -470,7 +459,6 @@ pub fn build_graph_doc(
         edge_count: edges.len(),
         island_count,
     };
-
     Ok(TopologyGraphDoc {
         nodes,
         edges,
@@ -626,7 +614,6 @@ fn u64_prop(value: Option<&Value>) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn member(addr: &str, role: MemberRole, healthy: bool, lsn: u64) -> ClusterMember {
         ClusterMember {
             addr: addr.to_string(),
@@ -636,7 +623,6 @@ mod tests {
             last_applied_lsn: lsn,
         }
     }
-
     #[test]
     fn derive_edges_connects_only_healthy_replicas() {
         let members = vec![
@@ -645,18 +631,16 @@ mod tests {
             member("replica-b:5050", MemberRole::Replica, false, 0),
         ];
         let edges = derive_edges(&members);
-        assert_eq!(edges.len(), 1, "only the reachable replica gets an edge");
+        assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].source, "primary:5050");
         assert_eq!(edges[0].target, "replica-a:5050");
-        assert_eq!(edges[0].lag_lsn, 10, "lag_lsn = primary lsn - replica lsn");
+        assert_eq!(edges[0].lag_lsn, 10);
     }
-
     #[test]
     fn derive_edges_without_primary_is_empty() {
         let members = vec![member("replica-a:5050", MemberRole::Replica, true, 90)];
         assert!(derive_edges(&members).is_empty());
     }
-
     #[test]
     fn fingerprint_is_order_independent_but_change_sensitive() {
         let a = vec![
@@ -667,16 +651,13 @@ mod tests {
         b.reverse();
         assert_eq!(
             fingerprint(&a, &derive_edges(&a)),
-            fingerprint(&b, &derive_edges(&b)),
-            "member order must not affect the fingerprint"
+            fingerprint(&b, &derive_edges(&b))
         );
-
         let mut c = a.clone();
         c[1].healthy = false;
         assert_ne!(
             fingerprint(&a, &derive_edges(&a)),
-            fingerprint(&c, &derive_edges(&c)),
-            "flipping a replica's health must change the fingerprint"
+            fingerprint(&c, &derive_edges(&c))
         );
     }
 }

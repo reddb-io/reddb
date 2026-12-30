@@ -10,13 +10,12 @@ use std::sync::{Mutex, OnceLock};
 
 pub(super) fn event_filter(db: &RedDB, collection: &str, text: &str) -> RedDBResult<Filter> {
     let mut filter = reddb_rql::parser::parse_event_filter(text)
-        .map_err(|error| RedDBError::Query(format!("invalid event filter: {error}")))?;
+        .map_err(|error| crate::err!(Query, "invalid event filter: {error}"))?;
     let unsupported = |part: &Expr| matches!(part, Expr::Subquery { .. } | Expr::Parameter { .. });
-    if any_expr(&filter, &|expr| any_part(expr, unsupported)) {
-        return Err(RedDBError::Query(
-            "invalid event filter: subqueries and parameters aren't supported here".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        any_expr(&filter, &|expr| any_part(expr, unsupported)),
+        RedDBError::query("invalid event filter: subqueries and parameters aren't supported here")
+    );
     super::query_exec::bind_typed_filter(db, collection, collection, &mut filter);
     super::query_exec::hide_nested_fields(db, collection, collection, &mut filter);
     Ok(filter)
@@ -72,7 +71,6 @@ impl RedDBRuntime {
         }
         broken
     }
-
     pub(super) fn event_subscriptions(
         &self,
         collection: &str,
@@ -149,7 +147,6 @@ mod tests {
     use super::*;
     use crate::storage::EntityKind;
     use reddb_types::Value;
-
     #[test]
     fn a_stored_filter_that_cannot_be_tested_sends_nothing_and_says_so() {
         for (stored, works) in [
@@ -161,34 +158,28 @@ mod tests {
             ("no = 1 TO q REDACT ( note )", false),
             ("no IN ( SELECT no FROM t )", false),
         ] {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::mem();
             let run = |sql: &str| runtime.execute_query(sql).expect(sql);
             run("CREATE TABLE t (no INT, note TEXT) WITH EVENTS TO q WHERE no = 1");
             let db = runtime.db();
-            let mut contract = db.collection_contract("t").expect("contract");
+            let mut contract = db.collection_contract("t").expect("");
             contract.subscriptions[0].where_filter = Some(stored.to_string());
-            db.save_collection_contract(contract).expect("saved");
-
+            db.save_collection_contract(contract).expect("");
             run("INSERT INTO t (no, note) VALUES (1, 'a'), (2, 'b')");
             run("DELETE FROM t WHERE no > 0");
             let sent = db
                 .store()
                 .get_collection("q")
-                .expect("queue")
+                .expect("")
                 .query_all(|entity| matches!(entity.kind, EntityKind::QueueMessage { .. }))
                 .len();
-            assert_eq!(sent, if works { 2 } else { 0 }, "{stored}");
-
+            assert_eq!(sent, if works { 2 } else { 0 });
             assert_eq!(runtime.warn_about_event_filters(), usize::from(!works));
             let backfill = runtime.execute_query("EVENTS BACKFILL t TO q");
-            assert_eq!(backfill.is_ok(), works, "{stored}");
+            assert_eq!(backfill.is_ok(), works);
             let shown = run("SELECT filter_error FROM red.subscriptions");
             let error = shown.result.records[0].get("filter_error").cloned();
-            assert_eq!(
-                matches!(error, Some(Value::Null)),
-                works,
-                "{stored}: {error:?}"
-            );
+            assert_eq!(matches!(error, Some(Value::Null)), works);
         }
     }
 }

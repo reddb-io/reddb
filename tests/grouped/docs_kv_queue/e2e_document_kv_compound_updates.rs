@@ -7,15 +7,15 @@ use reddb_types::Value;
 fn int_field(record: &UnifiedRecord, field: &str) -> i64 {
     match record.get(field) {
         Some(Value::Integer(value)) => *value,
-        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect("u64 should fit i64"),
-        other => panic!("expected {field} integer field, got {other:?} in {record:?}"),
+        Some(Value::UnsignedInteger(value)) => i64::try_from(*value).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn text_field(record: &UnifiedRecord, field: &str) -> String {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref().to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -54,13 +54,11 @@ fn document_claim_updates_ordered_subset_with_returning() {
         &rt,
         r#"INSERT INTO doc_claim_tasks DOCUMENT VALUES ({"name":"middle","priority":20,"status":"ready"})"#,
     );
-
     let claimed = exec(
         &rt,
         "UPDATE doc_claim_tasks SET status = 'claimed' WHERE status = 'ready' \
          CLAIM LIMIT 2 ORDER BY priority ASC RETURNING name, status",
     );
-
     assert_eq!(claimed.affected_rows, 2);
     assert_eq!(returned_texts(&claimed, "name"), vec!["fast", "middle"]);
     assert_eq!(
@@ -95,13 +93,11 @@ fn kv_claim_uses_key_identity_for_ordered_subset_with_returning() {
         returned_texts(&inserted, "key"),
         vec!["fast", "middle", "slow"]
     );
-
     let claimed = exec(
         &rt,
         "UPDATE kv_claim_tasks SET value += 100 WHERE value >= 10 \
          CLAIM LIMIT 2 ORDER BY value ASC RETURNING value",
     );
-
     assert_eq!(claimed.affected_rows, 2);
     let values = claimed
         .result
@@ -141,7 +137,6 @@ fn document_claim_locks_skip_and_release_on_rollback() {
         &rt,
         r#"INSERT INTO doc_claim_lock_tasks DOCUMENT VALUES ({"name":"b","priority":20,"status":"ready"})"#,
     );
-
     exec(&rt, "BEGIN");
     let first = exec(
         &rt,
@@ -149,7 +144,6 @@ fn document_claim_locks_skip_and_release_on_rollback() {
          CLAIM LIMIT 1 ORDER BY priority ASC RETURNING name",
     );
     assert_eq!(returned_texts(&first, "name"), vec!["a"]);
-
     set_current_connection_id(145402);
     let second = exec(
         &rt,
@@ -158,10 +152,8 @@ fn document_claim_locks_skip_and_release_on_rollback() {
     );
     assert_eq!(second.affected_rows, 1);
     assert_eq!(returned_texts(&second, "name"), vec!["b"]);
-
     set_current_connection_id(145401);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(145402);
     let after_rollback = exec(
         &rt,
@@ -186,7 +178,6 @@ fn kv_claim_locks_skip_and_release_on_rollback_by_key() {
         &rt,
         "INSERT INTO kv_claim_lock_tasks KV (key, value) VALUES ('b', 20)",
     );
-
     exec(&rt, "BEGIN");
     let first = exec(
         &rt,
@@ -194,7 +185,6 @@ fn kv_claim_locks_skip_and_release_on_rollback_by_key() {
          CLAIM LIMIT 1 ORDER BY value ASC RETURNING value",
     );
     assert_eq!(int_field(only_record(&first), "value"), 110);
-
     set_current_connection_id(145404);
     let second = exec(
         &rt,
@@ -208,10 +198,8 @@ fn kv_claim_locks_skip_and_release_on_rollback_by_key() {
         "SELECT key FROM kv_claim_lock_tasks WHERE value >= 100 ORDER BY value ASC",
     );
     assert_eq!(returned_texts(&visible_claimed, "key"), vec!["b"]);
-
     set_current_connection_id(145403);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(145404);
     let after_rollback = exec(
         &rt,
@@ -242,7 +230,6 @@ fn document_compound_update_uses_top_level_where_and_post_image_returning() {
         &rt,
         r#"INSERT INTO doc_scores DOCUMENT VALUES ({"category":"inactive","name":"beta","score":100})"#,
     );
-
     let updated = exec(
         &rt,
         "UPDATE doc_scores SET score += 5 WHERE category = 'active' RETURNING name, score",
@@ -251,7 +238,6 @@ fn document_compound_update_uses_top_level_where_and_post_image_returning() {
     let returned = only_record(&updated);
     assert_eq!(text_field(returned, "name"), "alpha");
     assert_eq!(int_field(returned, "score"), 15);
-
     let active = exec(&rt, "SELECT score FROM doc_scores WHERE name = 'alpha'");
     assert_eq!(int_field(only_record(&active), "score"), 15);
     let inactive = exec(&rt, "SELECT score FROM doc_scores WHERE name = 'beta'");
@@ -270,7 +256,6 @@ fn kv_compound_update_uses_key_where_and_post_image_returning() {
         &rt,
         "INSERT INTO counters KV (key, value) VALUES ('misses', 3)",
     );
-
     let updated = exec(
         &rt,
         "UPDATE counters SET value += 7 WHERE key = 'hits' RETURNING value",
@@ -278,7 +263,6 @@ fn kv_compound_update_uses_key_where_and_post_image_returning() {
     assert_eq!(updated.affected_rows, 1);
     let returned = only_record(&updated);
     assert_eq!(int_field(returned, "value"), 17);
-
     let hits = exec(&rt, "SELECT value FROM counters WHERE key = 'hits'");
     assert_eq!(int_field(only_record(&hits), "value"), 17);
     let misses = exec(&rt, "SELECT value FROM counters WHERE key = 'misses'");
@@ -297,7 +281,6 @@ fn document_and_kv_compound_failures_abort_without_partial_write() {
         &rt,
         r#"INSERT INTO doc_invalid DOCUMENT VALUES ({"category":"batch","name":"bad","score":"text"})"#,
     );
-
     let doc_err = err_string(
         &rt,
         "UPDATE doc_invalid SET score += 1 WHERE category = 'batch'",
@@ -305,7 +288,6 @@ fn document_and_kv_compound_failures_abort_without_partial_write() {
     assert!(doc_err.contains("numeric field 'score'"));
     let ok_doc = exec(&rt, "SELECT score FROM doc_invalid WHERE name = 'ok'");
     assert_eq!(int_field(only_record(&ok_doc), "score"), 10);
-
     exec(&rt, "CREATE KV kv_invalid");
     exec(
         &rt,
@@ -323,7 +305,6 @@ fn document_and_kv_compound_failures_abort_without_partial_write() {
         &rt,
         "INSERT INTO kv_invalid KV (key, value) VALUES ('max', 9223372036854775807)",
     );
-
     let kv_err = err_string(&rt, "UPDATE kv_invalid SET value /= 0 WHERE key = 'ok'");
     assert!(kv_err.contains("division by zero"));
     let modulo_err = err_string(&rt, "UPDATE kv_invalid SET value %= 0 WHERE key = 'ok'");
@@ -342,7 +323,6 @@ fn document_and_kv_compound_failures_abort_without_partial_write() {
         int_field(only_record(&max_kv), "value"),
         9_223_372_036_854_775_807
     );
-
     let missing_err = err_string(&rt, "UPDATE kv_invalid SET missing += 1 WHERE key = 'ok'");
     assert!(missing_err.contains("existing numeric field 'missing'"));
 }
@@ -364,7 +344,6 @@ fn explicit_targets_keep_tenant_rls_scoped_to_matching_item_category() {
         "CREATE POLICY tenant_update ON tenant_docs FOR UPDATE USING (tenant_id = CURRENT_TENANT())",
     );
     exec(&rt, "ALTER TABLE tenant_docs ENABLE ROW LEVEL SECURITY");
-
     let updated = exec(
         &rt,
         "WITHIN TENANT 'acme' UPDATE tenant_docs SET score += 1 RETURNING name, score",

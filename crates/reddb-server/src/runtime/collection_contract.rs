@@ -29,39 +29,37 @@ impl CollectionContractGate {
         runtime.refuse_write_to_a_view(table)?;
         runtime.check_legacy_uuid_writable(table)?;
         if let Some(sketch_kind) = runtime.sketch_kind_for(table) {
-            return Err(RedDBError::InvalidOperation(format!(
-                "'{table}' is a '{sketch_kind}' sketch in red.sketches and does not allow '{}' writes",
-                kind.verb()
-            )));
+            crate::bail!(InvalidOperation, "'{table}' is a '{sketch_kind}' sketch in red.sketches and does not allow '{}' writes",
+                kind.verb());
         }
         let Some(contract) = runtime.db().collection_contract_arc(table) else {
             return Ok(());
         };
-
         if contract.append_only {
             match kind {
                 MutationKind::Update => {
-                    return Err(RedDBError::Query(format!(
+                    crate::bail!(
+                        Query,
                         "table '{}' is APPEND ONLY — UPDATE is rejected. \
                          Drop the APPEND ONLY clause (ALTER TABLE ... SET APPEND_ONLY = false) \
                          or insert a new row instead.",
                         table
-                    )));
+                    );
                 }
                 MutationKind::Delete if super::retention_sweeper::is_retention_delete(table) => {}
                 MutationKind::Delete => {
-                    return Err(RedDBError::Query(format!(
+                    crate::bail!(
+                        Query,
                         "table '{}' is APPEND ONLY — DELETE is rejected. \
                          Drop the APPEND ONLY clause (ALTER TABLE ... SET APPEND_ONLY = false) \
                          or use a retention policy / drop_chunks for time-series.",
                         table
-                    )));
+                    );
                 }
                 MutationKind::Insert => {}
             }
         }
         let _ = kind.verb();
-
         Ok(())
     }
 }
@@ -78,12 +76,12 @@ impl RedDBRuntime {
         };
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
         self.check_collection_privilege(action, collection)?;
-        if crate::runtime::blockchain_kind::try_is_chain_for_db(&self.db(), collection)? {
-            return Err(RedDBError::InvalidOperation(format!(
-                "BlockchainCollectionImmutable: {} not allowed on '{collection}'",
-                kind.verb()
-            )));
-        }
+        crate::bail_if!(
+            crate::runtime::blockchain_kind::try_is_chain_for_db(&self.db(), collection)?,
+            InvalidOperation,
+            "BlockchainCollectionImmutable: {} not allowed on '{collection}'",
+            kind.verb()
+        );
         let model = self
             .db()
             .collection_contract_arc(collection)
@@ -93,10 +91,8 @@ impl RedDBRuntime {
             Some(crate::catalog::CollectionModel::VAULT) => "VAULT",
             _ => return CollectionContractGate::check(self, collection, kind),
         };
-        Err(RedDBError::InvalidOperation(format!(
-            "'{collection}' is a {name} collection and does not allow '{}' by row id; use the {name} commands",
-            kind.verb()
-        )))
+        Err(crate::err!(InvalidOperation, "'{collection}' is a {name} collection and does not allow '{}' by row id; use the {name} commands",
+            kind.verb()))
     }
 }
 
@@ -106,7 +102,6 @@ mod tests {
     use crate::application::ports::RuntimeEntityPort;
     use crate::storage::EntityId;
     use crate::RedDBRuntime;
-
     fn rows(runtime: &RedDBRuntime, table: &str, value: &str) -> Vec<(u64, String)> {
         runtime.invalidate_result_cache();
         let answer = runtime.exec(&format!("SELECT * FROM {table}"));
@@ -115,29 +110,27 @@ mod tests {
             .records
             .iter()
             .map(|row| {
-                let id = row.get("rid").expect("rid").plain_text();
+                let id = row.get("rid").expect("").plain_text();
                 let value = row
                     .get(value)
                     .map_or("none".to_string(), |value| value.plain_text());
-                (id.parse().expect("a number"), value)
+                (id.parse().expect(""), value)
             })
             .collect();
         rows.sort();
         rows
     }
-
     fn patch(runtime: &RedDBRuntime, table: &str, id: u64, payload: &str) -> Result<(), String> {
         runtime
             .patch_entity(PatchEntityInput {
                 collection: table.to_string(),
                 id: EntityId::new(id),
-                payload: crate::json::from_str(payload).expect("payload"),
+                payload: crate::json::from_str(payload).expect(""),
                 operations: Vec::new(),
             })
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
-
     fn remove(runtime: &RedDBRuntime, table: &str, id: u64) -> Result<bool, String> {
         runtime
             .delete_entity(DeleteEntityInput {
@@ -147,10 +140,9 @@ mod tests {
             .map(|answer| answer.deleted)
             .map_err(|error| error.to_string())
     }
-
     #[test]
     fn calls_by_row_id_keep_append_only_rows_and_ledgers() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE entries (id BIGINT, v TEXT) APPEND ONLY",
             "INSERT INTO entries (id, v) VALUES (1, 'old'), (2, 'old'), (3, 'old')",
@@ -166,7 +158,7 @@ mod tests {
             ("sealed", "actor", "BlockchainCollectionImmutable"),
         ] {
             let before = rows(&runtime, table, value);
-            assert!(before.len() >= 3, "{before:?}");
+            assert!(before.len() >= 3);
             for &(id, _) in &before {
                 let fields = format!(r#"{{"fields": {{"{value}": "x"}}}}"#);
                 for answer in [
@@ -175,21 +167,18 @@ mod tests {
                     remove(&runtime, table, id),
                 ] {
                     let error = answer.expect_err("the call must be refused");
-                    assert!(error.contains(refusal), "{table} {id}: {error}");
+                    assert!(error.contains(refusal));
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
-            assert_eq!(rows(&runtime, table, value), before, "{table}");
+            assert_eq!(rows(&runtime, table, value), before);
         }
-        let chain = runtime
-            .verify_chain_for_collection("sealed")
-            .expect("a ledger");
-        assert!(chain.ok && chain.checked == 4, "{chain:?}");
+        let chain = runtime.verify_chain_for_collection("sealed").expect("");
+        assert!(chain.ok && chain.checked == 4);
     }
-
     #[test]
     fn calls_by_row_id_still_change_other_tables() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE plain (id BIGINT, v TEXT)",
             "INSERT INTO plain (id, v) VALUES (1, 'old')",
@@ -197,15 +186,14 @@ mod tests {
             runtime.execute_query(sql).expect(sql);
         }
         let id = rows(&runtime, "plain", "v")[0].0;
-        patch(&runtime, "plain", id, r#"{"fields": {"v": "x"}}"#).expect("change");
+        patch(&runtime, "plain", id, r#"{"fields": {"v": "x"}}"#).expect("");
         assert_eq!(rows(&runtime, "plain", "v"), [(id, "x".to_string())]);
         assert_eq!(remove(&runtime, "plain", id), Ok(true));
         assert!(rows(&runtime, "plain", "v").is_empty());
     }
-
     #[test]
     fn derived_fields_still_reach_an_append_only_table() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE entries (id BIGINT, v TEXT) APPEND ONLY",
             "INSERT INTO entries (id, v) VALUES (1, 'old')",
@@ -214,12 +202,12 @@ mod tests {
         }
         let id = rows(&runtime, "entries", "v")[0].0;
         let changed = runtime.patch_derived_fields(PatchEntityInput {
-            collection: "entries".to_string(),
+            collection: "entries".into(),
             id: EntityId::new(id),
-            payload: crate::json::from_str(r#"{"fields": {"v": "x"}}"#).expect("payload"),
+            payload: crate::json::from_str(r#"{"fields": {"v": "x"}}"#).expect(""),
             operations: Vec::new(),
         });
-        assert!(changed.is_ok(), "{:?}", changed.err());
+        assert!(changed.is_ok());
         assert_eq!(rows(&runtime, "entries", "v"), [(id, "x".to_string())]);
     }
 }

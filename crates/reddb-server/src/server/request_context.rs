@@ -26,24 +26,22 @@ impl RedDBServer {
 mod tests {
     use super::*;
     use crate::{RedDBError, RedDBRuntime};
-
     #[test]
     fn commit_policy_context_child() {
         if std::env::var_os("REDDB_COMMIT_CONTEXT_CHILD").is_none() {
             return;
         }
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let server = RedDBServer::new(runtime);
         let error = server
             .build_write_context(WriteKind::Dml, None, None)
             .err()
-            .expect("unsupported policy must not mint write consent");
-        assert!(matches!(error, RedDBError::InvalidConfig(_)), "{error}");
+            .expect("");
+        assert!(matches!(error, RedDBError::InvalidConfig(_)));
     }
-
     #[test]
     fn commit_policy_write_context_rejects_unsupported_configuration() {
-        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        let output = std::process::Command::new(std::env::current_exe().expect(""))
             .args([
                 "--exact",
                 "server::request_context::tests::commit_policy_context_child",
@@ -52,7 +50,7 @@ mod tests {
             .env("REDDB_COMMIT_CONTEXT_CHILD", "1")
             .env("RED_PRIMARY_COMMIT_POLICY", "remote_wal")
             .output()
-            .expect("run configured child");
-        assert!(output.status.success(), "{output:?}");
+            .expect("");
+        assert!(output.status.success());
     }
 }

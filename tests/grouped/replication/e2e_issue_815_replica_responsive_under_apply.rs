@@ -21,8 +21,7 @@ fn exec(query: &RedDBRuntime, sql: &str) {
 #[test]
 fn catalog_and_readiness_stay_responsive_during_large_reapply() {
     let path = temp_path("responsive");
-
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("open store");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(path.path())).expect("");
     {
         let query = &rt;
         for c in 0..8 {
@@ -35,7 +34,6 @@ fn catalog_and_readiness_stay_responsive_during_large_reapply() {
             }
         }
     }
-
     let stop = Arc::new(AtomicBool::new(false));
     let writes = Arc::new(AtomicU64::new(0));
     let writer = {
@@ -69,31 +67,13 @@ fn catalog_and_readiness_stay_responsive_during_large_reapply() {
         let _health = db.health();
         let elapsed = started.elapsed();
         max_latency = max_latency.max(elapsed);
-
-        assert!(
-            !snapshot.collections.is_empty(),
-            "catalog snapshot should observe the seeded collections"
-        );
-        assert!(
-            elapsed < per_call_budget,
-            "catalog/readiness call wedged under apply load: took {elapsed:?} \
-             (budget {per_call_budget:?}, max so far {max_latency:?})"
-        );
+        assert!(!snapshot.collections.is_empty());
+        assert!(elapsed < per_call_budget);
         iterations += 1;
     }
-
     stop.store(true, Ordering::Relaxed);
-    writer.join().expect("writer thread should join");
-
-    assert!(
-        iterations >= 5,
-        "expected several responsive catalog/readiness reads under load, got {iterations}"
-    );
-    assert!(
-        writes.load(Ordering::Relaxed) >= 1,
-        "writer should have made apply progress while reads ran — \
-         confirms reads and writes interleaved rather than serialising"
-    );
-
+    writer.join().expect("");
+    assert!(iterations >= 5);
+    assert!(writes.load(Ordering::Relaxed) >= 1);
     drop(rt);
 }

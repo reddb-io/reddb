@@ -1,4 +1,5 @@
 use super::*;
+use crate::cluster::failure_domain::SpreadLevel;
 
 fn same_grpc_authority(left: &str, right: &str) -> bool {
     fn authority(addr: &str) -> &str {
@@ -70,33 +71,27 @@ impl RangeWriteState {
             ack_drained: Arc::clone(&self.ack_drained),
         }
     }
-
     pub(super) fn ack_drained_notifier(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.ack_drained)
     }
-
     pub(super) fn awaiting_acks_count(&self) -> usize {
         usize::try_from(self.awaiting_acks.load(Ordering::SeqCst)).unwrap_or(usize::MAX)
     }
-
     pub(super) fn begin_transfer_drain(
         state: &Arc<Mutex<Self>>,
         version: u64,
     ) -> RedDBResult<TransferDrainGuard> {
         let mut guard = state.lock();
-        if guard
-            .handoff
-            .is_some_and(|(fenced_version, _)| fenced_version >= version)
-        {
-            return Err(RedDBError::InvalidOperation(
-                "range already fenced for handoff".into(),
-            ));
-        }
-        if guard.transfer_draining.is_some_and(|v| v >= version) {
-            return Err(RedDBError::InvalidOperation(
-                "range transfer drain already active".into(),
-            ));
-        }
+        crate::bail_if!(
+            guard
+                .handoff
+                .is_some_and(|(fenced_version, _)| fenced_version >= version),
+            RedDBError::invalid_op("range already fenced for handoff")
+        );
+        crate::bail_if!(
+            guard.transfer_draining.is_some_and(|v| v >= version),
+            RedDBError::invalid_op("range transfer drain already active")
+        );
         guard.transfer_draining = Some(version);
         drop(guard);
         Ok(TransferDrainGuard {
@@ -105,20 +100,16 @@ impl RangeWriteState {
             disarmed: false,
         })
     }
-
     pub(super) fn note_rollback(&mut self) {
         self.rollbacks += 1;
     }
-
     pub(super) fn handoff_revision(&self) -> RedDBResult<u64> {
-        if self.awaiting_acks_count() != 0 {
-            return Err(RedDBError::InvalidOperation(
-                "range writes awaiting mirror acknowledgement".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.awaiting_acks_count() != 0,
+            RedDBError::invalid_op("range writes awaiting mirror acknowledgement")
+        );
         Ok(self.rollbacks)
     }
-
     pub(super) fn fence_handoff(
         &mut self,
         version: u64,
@@ -126,15 +117,13 @@ impl RangeWriteState {
         copied_lsn: u64,
         current_lsn: u64,
     ) -> RedDBResult<()> {
-        if self.handoff_revision()? != revision || copied_lsn != current_lsn {
-            return Err(RedDBError::InvalidOperation(
-                "range changed during handoff".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.handoff_revision()? != revision || copied_lsn != current_lsn,
+            RedDBError::invalid_op("range changed during handoff")
+        );
         self.handoff = Some((version, Instant::now()));
         Ok(())
     }
-
     pub(super) fn required_acks(
         range: &RangeOwnership,
         policy: CommitPolicy,
@@ -147,7 +136,6 @@ impl RangeWriteState {
             CommitPolicy::RemoteWal => destinations,
         }
     }
-
     pub(super) fn check_transfer_fence(
         &mut self,
         coord: &LiveClusterCoordinator,
@@ -162,24 +150,22 @@ impl RangeWriteState {
                     *last = Instant::now();
                     coord.resolve_handoff(range);
                 }
-                return Err(RedDBError::ReadOnly(
-                    "stale ownership epoch during range transfer".into(),
+                return Err(RedDBError::read_only(
+                    "stale ownership epoch during range transfer",
                 ));
             }
             self.handoff = None;
             let _ = coord.prune_superseded_handoff_fence(range);
         }
         if let Some(version) = self.transfer_draining {
-            if range.version().value() <= version {
-                return Err(RedDBError::ReadOnly(
-                    "stale ownership epoch during range transfer".into(),
-                ));
-            }
+            crate::bail_if!(
+                range.version().value() <= version,
+                RedDBError::read_only("stale ownership epoch during range transfer")
+            );
             self.transfer_draining = None;
         }
         Ok(())
     }
-
     pub(super) fn targets(
         &mut self,
         coord: &LiveClusterCoordinator,
@@ -205,12 +191,12 @@ impl RangeWriteState {
         let mut needed = Self::required_acks(range, policy, addrs.len());
         self.include_pending(range.version().value(), &mut addrs, &mut needed);
         addrs.retain(|addr| !same_grpc_authority(addr, &coord.config.grpc_advertise_addr));
-        if needed > addrs.len() {
-            return Err(RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into()));
-        }
+        crate::bail_if!(
+            needed > addrs.len(),
+            RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into())
+        );
         Ok((addrs, needed))
     }
-
     fn include_pending(&mut self, version: u64, addrs: &mut Vec<String>, needed: &mut usize) {
         if let Some((previous, target)) = &self.pending {
             if version > *previous {
@@ -391,7 +377,6 @@ impl LiveClusterCoordinator {
                 .any(|id| live.contains(&node_id_from_identity(id)))
             && self.blocks_batch(range)
     }
-
     pub(super) async fn start_urgent_fill(self: &Arc<Self>, range: RangeOwnership) {
         let coord = Arc::clone(self);
         let term = self.supervisor.current_term();
@@ -424,7 +409,6 @@ impl LiveClusterCoordinator {
             _ = std::future::ready(()) => { tokio::spawn(transfer); }
         }
     }
-
     pub(super) async fn rebalance_hot_mirrors(
         self: &Arc<Self>,
         filter: Option<&str>,
@@ -466,10 +450,7 @@ impl LiveClusterCoordinator {
                 filter,
                 &attempted,
                 &self.failure_domains.read(),
-                self.config
-                    .spread_key
-                    .as_ref()
-                    .map(crate::cluster::failure_domain::SpreadLevel::as_key),
+                self.config.spread_key.as_ref().map(SpreadLevel::as_key),
             ) else {
                 return attempted.is_empty();
             };
@@ -515,7 +496,6 @@ impl LiveClusterCoordinator {
         }
         false
     }
-
     fn range_uses_endpoint(&self, range: &RangeOwnership, target: &str) -> bool {
         let peers = self.peers.read();
         same_grpc_authority(&self.config.grpc_advertise_addr, target)
@@ -525,7 +505,6 @@ impl LiveClusterCoordinator {
                     .is_some_and(|peer| same_grpc_authority(&peer.grpc_addr, target))
             })
     }
-
     pub(super) async fn catch_up_target_via_recovery_wal(
         &self,
         range: &RangeOwnership,
@@ -541,8 +520,7 @@ impl LiveClusterCoordinator {
         let range_id = id.value();
         let epoch = range.epoch().value();
         let write_term = term.max(1);
-        let stale =
-            || RedDBError::InvalidOperation("mirror placement or owner watermark changed".into());
+        let stale = || RedDBError::invalid_op("mirror placement or owner watermark changed");
         let mut sent_records = 0u64;
         let mut transient_retries = 0usize;
         let mut round = 0usize;
@@ -553,14 +531,14 @@ impl LiveClusterCoordinator {
             }
             self.sync_from_supervisor_log();
             let cur_lsn = self.local_range_applied_lsn(collection, range_id);
-            if self.catalog.read().range(coll, id) != Some(range)
-                || term != self.supervisor.current_term()
-                || !self.supervisor.has_valid_cluster_lease()
-                || self.supervisor.is_stopped()
-                || cur_lsn < synced_lsn
-            {
-                return Err(stale());
-            }
+            crate::bail_if!(
+                self.catalog.read().range(coll, id) != Some(range)
+                    || term != self.supervisor.current_term()
+                    || !self.supervisor.has_valid_cluster_lease()
+                    || self.supervisor.is_stopped()
+                    || cur_lsn < synced_lsn,
+                stale()
+            );
             if cur_lsn <= synced_lsn.saturating_add(convergence_lag) {
                 break;
             }
@@ -600,9 +578,7 @@ impl LiveClusterCoordinator {
                 };
                 round_rxs.push(rx);
             }
-            if round_rxs.is_empty() {
-                return Err(stale());
-            }
+            crate::bail_if!(round_rxs.is_empty(), stale());
             match await_all_mirror_batches(round_rxs, MIRROR_DELIVERY_TIMEOUT).await {
                 DeltaBatchAwait::Accepted => {
                     sent_records = sent_records.saturating_add(round_records);
@@ -638,26 +614,24 @@ impl LiveClusterCoordinator {
                         %reason,
                         "pre-cutover WAL delta delivery failed; preserving snapshot for retry"
                     );
-                    if transient_retries > PRE_CUTOVER_MAX_TRANSIENT_RETRIES {
-                        return Err(stale());
-                    }
+                    crate::bail_if!(
+                        transient_retries > PRE_CUTOVER_MAX_TRANSIENT_RETRIES,
+                        stale()
+                    );
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             }
         }
         Ok((sent_records, synced_lsn))
     }
-
     pub(super) async fn replace_hot_mirror(
         self: &Arc<Self>,
         req: &ClusterBackfillRangeRequest,
     ) -> RedDBResult<(u64, u64)> {
         self.sync_from_supervisor_log();
-        let coll = CollectionId::new(&req.collection)
-            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))?;
+        let coll = CollectionId::new(&req.collection).map_err(RedDBError::invalid_op)?;
         let id = RangeId::new(req.range_id);
-        let stale =
-            || RedDBError::InvalidOperation("mirror placement or owner watermark changed".into());
+        let stale = || RedDBError::invalid_op("mirror placement or owner watermark changed");
         let range = self
             .catalog
             .read()
@@ -668,19 +642,19 @@ impl LiveClusterCoordinator {
             .peer_info(&req.target_node_id)
             .filter(|p| !p.is_witness && !p.grpc_addr.is_empty())
             .ok_or_else(stale)?;
-        if self.is_member_draining(&target.node_id) {
-            return Err(RedDBError::InvalidOperation(format!(
-                "cannot place hot mirror on draining member `{}`",
-                target.node_id
-            )));
-        }
-        if range.owner() != &self.local_identity
-            || range.version().value() != req.expected_catalog_version
-            || self.range_uses_endpoint(&range, &target.grpc_addr)
-            || !self.supervisor.has_valid_cluster_lease()
-        {
-            return Err(stale());
-        }
+        crate::bail_if!(
+            self.is_member_draining(&target.node_id),
+            InvalidOperation,
+            "cannot place hot mirror on draining member `{}`",
+            target.node_id
+        );
+        crate::bail_if!(
+            range.owner() != &self.local_identity
+                || range.version().value() != req.expected_catalog_version
+                || self.range_uses_endpoint(&range, &target.grpc_addr)
+                || !self.supervisor.has_valid_cluster_lease(),
+            stale()
+        );
         let updated = if req.replace_mirror_id.is_empty() {
             vacant_slot(&range, &target.identity())
         } else {
@@ -694,15 +668,15 @@ impl LiveClusterCoordinator {
         let payload = serde_json::to_vec(&ClusterCatalogEvent::UpdateRange {
             range: WireRangeOwnership::from_range(&updated),
         })
-        .map_err(|err| RedDBError::Internal(err.to_string()))?;
+        .map_err(RedDBError::internal)?;
         let lock = self.range_write_lock(&req.collection, req.range_id);
         let replacement = Arc::clone(&lock.lock().replacement);
         let _transfer = if req.replace_mirror_id.is_empty() {
             replacement.lock().await
         } else {
-            replacement.try_lock().map_err(|_| {
-                RedDBError::InvalidOperation("mirror replacement already running".into())
-            })?
+            replacement
+                .try_lock()
+                .map_err(|_| RedDBError::invalid_op("mirror replacement already running"))?
         };
         let term = self.supervisor.current_term();
         let write_term = term.max(1);
@@ -713,9 +687,7 @@ impl LiveClusterCoordinator {
         );
         let (mut synced_sent, mut synced_lsn) = match pending {
             Some((version, addr)) if version == req.expected_catalog_version => {
-                if addr != target.grpc_addr {
-                    return Err(stale());
-                }
+                crate::bail_if!(addr != target.grpc_addr, stale());
                 (
                     0,
                     self.local_range_applied_lsn(&req.collection, req.range_id),
@@ -761,13 +733,13 @@ impl LiveClusterCoordinator {
                     let mut state = lock.lock();
                     self.sync_from_supervisor_log();
                     let cur_lsn = self.local_range_applied_lsn(&req.collection, req.range_id);
-                    if self.catalog.read().range(&coll, id) != Some(&range)
-                        || term != self.supervisor.current_term()
-                        || !self.supervisor.has_valid_cluster_lease()
-                        || cur_lsn < synced_lsn
-                    {
-                        return Err(stale());
-                    }
+                    crate::bail_if!(
+                        self.catalog.read().range(&coll, id) != Some(&range)
+                            || term != self.supervisor.current_term()
+                            || !self.supervisor.has_valid_cluster_lease()
+                            || cur_lsn < synced_lsn,
+                        stale()
+                    );
                     let mut extra_records = 0u64;
                     let mut rxs = Vec::new();
                     if !resuming_pending && cur_lsn > synced_lsn {
@@ -808,9 +780,7 @@ impl LiveClusterCoordinator {
                             };
                             rxs.push(rx);
                         }
-                        if rxs.is_empty() {
-                            return Err(stale());
-                        }
+                        crate::bail_if!(rxs.is_empty(), stale());
                     }
                     state.pending = Some((req.expected_catalog_version, target.grpc_addr.clone()));
                     (synced_sent.saturating_add(extra_records), cur_lsn, rxs)
@@ -849,9 +819,7 @@ impl LiveClusterCoordinator {
                                 state.pending = None;
                             }
                         }
-                        if is_fenced || attempt + 1 >= CUTOVER_MAX_ATTEMPTS {
-                            return Err(stale());
-                        }
+                        crate::bail_if!(is_fenced || attempt + 1 >= CUTOVER_MAX_ATTEMPTS, stale());
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
                 }
@@ -863,9 +831,7 @@ impl LiveClusterCoordinator {
             .propose_to_leader(DurableControlPlaneKind::OwnershipTransition, payload)
             .await
             .map_err(RedDBError::Internal)?;
-        if !reply.committed {
-            return Err(RedDBError::Internal(reply.error));
-        }
+        crate::bail_if!(!reply.committed, RedDBError::Internal(reply.error));
         Ok((final_synced_sent, final_synced_lsn))
     }
 }
@@ -884,9 +850,8 @@ impl LiveClusterCoordinator {
             .or_default()
             .insert(range_id, version);
         reddb_file::control_store::persist_range_handoffs(path, &fences)
-            .map_err(|e| RedDBError::Internal(format!("persist owner fence: {e}")))
+            .map_err(|e| crate::err!(Internal, "persist owner fence: {e}"))
     }
-
     pub(super) fn clear_handoff_fence_if_superseded(
         &self,
         path: &std::path::Path,
@@ -910,11 +875,10 @@ impl LiveClusterCoordinator {
             }
         }
         reddb_file::control_store::persist_range_handoffs(path, &next)
-            .map_err(|e| RedDBError::Internal(format!("prune owner fence: {e}")))?;
+            .map_err(|e| crate::err!(Internal, "prune owner fence: {e}"))?;
         *fences = next;
         Ok(true)
     }
-
     fn prune_superseded_handoff_fence(&self, range: &RangeOwnership) -> bool {
         let Some(path) = self
             .runtime
@@ -943,7 +907,6 @@ impl LiveClusterCoordinator {
             }
         }
     }
-
     pub(super) fn restore_handoff_fences(&self, path: &std::path::Path) -> Result<(), String> {
         let fences =
             reddb_file::control_store::load_range_handoffs(path).map_err(|e| e.to_string())?;
@@ -956,7 +919,6 @@ impl LiveClusterCoordinator {
         *self.handoff_fences.lock() = fences;
         Ok(())
     }
-
     fn resolve_handoff(&self, range: &RangeOwnership) {
         if self.prune_superseded_handoff_fence(range) {
             return;
@@ -986,7 +948,6 @@ impl LiveClusterCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn coordinator() -> Arc<LiveClusterCoordinator> {
         let peers = vec![
             ClusterPeerInfo::data("b", "127.0.0.1:5002", "", ""),
@@ -1000,7 +961,7 @@ mod tests {
         ];
         let config = ClusterConfig::new("cluster", "a", "127.0.0.1:5001", "", "", peers);
         let supervisor = SupervisorNode::new_data(
-            RedDBRuntime::in_memory().expect("runtime"),
+            RedDBRuntime::mem(),
             crate::replication::supervisor::SupervisorConfig::from_failover_profile(
                 "a",
                 "127.0.0.1:5001",
@@ -1010,10 +971,9 @@ mod tests {
         );
         LiveClusterCoordinator::new(config, supervisor)
     }
-
     fn range(rf: usize, mirrors: &[&str]) -> RangeOwnership {
         RangeOwnership::establish(
-            CollectionId::new("orders").expect("collection"),
+            CollectionId::new("orders").expect(""),
             RangeId::new(1),
             ShardKeyMode::Hash,
             RangeBounds::full(),
@@ -1022,7 +982,6 @@ mod tests {
             PlacementMetadata::with_replication_factor(rf),
         )
     }
-
     #[test]
     fn restart_retains_an_uncertain_owner_fence_until_a_committed_version_supersedes_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1050,7 +1009,6 @@ mod tests {
             .targets(&recovered, &barrier, CommitPolicy::Quorum)
             .is_ok());
     }
-
     #[test]
     fn handoff_rejects_writes_after_snapshot_and_fences_an_uncertain_commit() {
         let coord = coordinator();
@@ -1067,7 +1025,6 @@ mod tests {
         let new = old.update_replicas(old.hot_mirror_replicas().to_vec());
         assert!(state.targets(&coord, &new, CommitPolicy::Quorum).is_ok());
     }
-
     #[test]
     fn handoff_waits_for_every_ack_and_rejects_a_rolled_back_snapshot_at_the_same_lsn() {
         let mut state = RangeWriteState::default();
@@ -1084,7 +1041,6 @@ mod tests {
         let fresh = state.handoff_revision().unwrap();
         state.fence_handoff(1, fresh, 61, 61).unwrap();
     }
-
     #[tokio::test]
     async fn newer_membership_supersedes_the_previous_mirror_pass() {
         let coord = coordinator();
@@ -1111,11 +1067,9 @@ mod tests {
         );
         assert!(moved.is_empty());
     }
-
     #[test]
     fn only_an_independent_blocked_vacancy_can_overlap_failover() {
-        let (peer, lower, _) =
-            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, _) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
         let vacant = lower.update_replicas([node_identity_for_id("node-3")]);
         let mut live = std::collections::HashSet::from(["node-2".to_owned()]);
         assert!(!peer.urgent_local_vacancy(&vacant, &live, 3));
@@ -1128,7 +1082,6 @@ mod tests {
         live.clear();
         assert!(!peer.urgent_local_vacancy(&vacant, &live, 3));
     }
-
     #[test]
     fn filling_a_vacancy_keeps_existing_voters_and_never_overfills() {
         let current = range(3, &["b"]);
@@ -1146,12 +1099,10 @@ mod tests {
         let archived = current.with_compressed_archive_replicas([node_identity_for_id("e")]);
         assert!(vacant_slot(&archived, &node_identity_for_id("d")).is_none());
     }
-
     #[tokio::test]
     async fn stalled_mirror_proposal_cannot_delay_another_ranges_version_check() {
         use std::future::Future;
         use std::task::{Context, Poll, Waker};
-
         let coord = coordinator();
         let retry = |name: &str| {
             let mut wire = WireRangeOwnership::from_range(&range(3, &["b"]));
@@ -1176,7 +1127,6 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let mut stalled = std::pin::pin!(coord.replace_hot_mirror(&first));
         assert!(stalled.as_mut().poll(&mut cx).is_pending());
-
         let replacement = Arc::clone(&coord.range_write_lock("orders", 1).lock().replacement);
         let guard = replacement.lock().await;
         let mut other = std::pin::pin!(coord.replace_hot_mirror(&second));
@@ -1189,7 +1139,6 @@ mod tests {
             Poll::Ready(Err(RedDBError::InvalidOperation(msg))) if msg.contains("placement")
         ));
     }
-
     #[test]
     fn quorum_requires_configured_majority_after_promotion() {
         let coord = coordinator();
@@ -1198,13 +1147,13 @@ mod tests {
                 .targets(&coord, &range(rf, mirrors), CommitPolicy::Quorum)
                 .map(|(_, needed)| needed)
         };
-        assert_eq!(required(1, &[]).expect("owner is enough"), 0);
+        assert_eq!(required(1, &[]).expect(""), 0);
         for rf in [2, 3] {
             assert!(matches!(
                 required(rf, &[]),
                 Err(RedDBError::Query(msg)) if msg == MIRROR_QUORUM_UNAVAILABLE
             ));
-            assert_eq!(required(rf, &["b"]).expect("two copies"), 1);
+            assert_eq!(required(rf, &["b"]).expect(""), 1);
         }
         for invalid in [
             "missing",
@@ -1215,11 +1164,10 @@ mod tests {
             "self-slash",
             "witness",
         ] {
-            assert!(required(4, &["b", invalid]).is_err(), "{invalid}");
+            assert!(required(4, &["b", invalid]).is_err());
         }
-        assert_eq!(required(4, &["b", "c"]).expect("three copies"), 2);
+        assert_eq!(required(4, &["b", "c"]).expect(""), 2);
     }
-
     #[test]
     fn replacement_cannot_reset_the_owner_or_existing_mirror_through_an_alias() {
         let coord = coordinator();
@@ -1228,7 +1176,6 @@ mod tests {
         assert!(coord.range_uses_endpoint(&range, "http://127.0.0.1:5002/"));
         assert!(!coord.range_uses_endpoint(&range, "http://127.0.0.1:5003/"));
     }
-
     #[test]
     fn a_remote_commit_with_missing_acks_stays_uncertain_across_forwarding() {
         let err = RedDBError::CommitUncertain {
@@ -1242,7 +1189,6 @@ mod tests {
             FORWARD_UNCERTAIN
         );
     }
-
     #[test]
     fn forwarding_preserves_the_quorum_error_as_unavailable() {
         let err = RedDBError::Query(MIRROR_QUORUM_UNAVAILABLE.into());
@@ -1250,10 +1196,9 @@ mod tests {
         let bulk = LiveClusterCoordinator::bulk_reply(Err(err));
         assert!(!bulk.ok);
         assert_eq!(bulk.error, MIRROR_QUORUM_UNAVAILABLE);
-        let unrelated = RedDBError::Query("invalid column".into());
+        let unrelated = RedDBError::query("invalid column");
         assert_eq!(forward_error(&unrelated), unrelated.to_string());
     }
-
     #[test]
     fn archive_and_duplicate_pending_endpoint_cannot_supply_an_ack() {
         let coord = coordinator();
@@ -1265,9 +1210,7 @@ mod tests {
             (CommitPolicy::Quorum, 1),
             (CommitPolicy::RemoteWal, 1),
         ] {
-            let (addrs, needed) = state
-                .targets(&coord, &range, policy)
-                .expect("enough hot copies");
+            let (addrs, needed) = state.targets(&coord, &range, policy).expect("");
             assert_eq!(addrs, ["http://127.0.0.1:5002"]);
             assert_eq!(needed, expected);
         }
@@ -1283,7 +1226,6 @@ mod tests {
             assert!(state.targets(&coord, &range, CommitPolicy::Quorum).is_err());
         }
     }
-
     #[test]
     fn pending_replica_preserves_both_ack_thresholds_until_catalog_advances() {
         for (old_needed, joint_needed) in [(0, 0), (1, 2), (2, 3)] {
@@ -1304,7 +1246,6 @@ mod tests {
             assert!(state.pending.is_none());
         }
     }
-
     #[test]
     fn rebalance_repairs_shared_hosts_even_when_copy_counts_differ_by_only_one() {
         let peers = ["a", "b", "c", "d"].map(str::to_owned);
@@ -1339,7 +1280,6 @@ mod tests {
                 .is_none()
         );
     }
-
     #[test]
     fn next_mirror_move_excludes_draining_targets_and_prioritizes_draining_sources() {
         let peers = ["a", "b", "c", "d"].map(str::to_owned);
@@ -1378,7 +1318,7 @@ mod tests {
             &domains,
             Some("zone"),
         )
-        .expect("draining mirror c must be evacuated to d");
+        .expect("");
         assert_eq!(req.replace_mirror_id, "c");
         assert_eq!(req.target_node_id, "d");
         assert_eq!(
@@ -1390,22 +1330,21 @@ mod tests {
             RangeRole::Replica
         );
     }
-
     #[test]
     fn balance_counts_all_collections_but_only_moves_eligible_filtered_mirrors() {
         let peers = ["a", "b", "c", "d"].map(str::to_owned);
         let mut catalog = ShardOwnershipCatalog::new();
         for name in ["orders", "events", "metrics", "logs"] {
             let range = RangeOwnership::establish(
-                CollectionId::new(name).expect("collection"),
+                CollectionId::new(name).expect(""),
                 RangeId::new(1),
                 ShardKeyMode::Hash,
-                RangeBounds::new(RangeBound::Min, RangeBound::Max).expect("bounds"),
+                RangeBounds::new(RangeBound::Min, RangeBound::Max).expect(""),
                 node_identity_for_id("a"),
                 ["b", "c"].map(node_identity_for_id),
                 PlacementMetadata::with_replication_factor(3),
             );
-            catalog.apply_update(range).expect("place");
+            catalog.apply_update(range).expect("");
         }
         let mut attempted = BTreeMap::new();
         let domains = FailureDomains::default();
@@ -1429,12 +1368,12 @@ mod tests {
             &domains,
             None,
         )
-        .expect("filtered mirror move");
+        .expect("");
         assert_eq!(req.collection, "orders");
         assert_eq!(req.target_node_id, "d");
         let old = catalog
             .range(updated.collection(), updated.range_id())
-            .expect("orders");
+            .expect("");
         assert_eq!(updated.owner(), old.owner());
         assert_eq!(updated.epoch(), old.epoch());
         assert_eq!(updated.version().value(), old.version().value() + 1);
@@ -1457,7 +1396,7 @@ mod tests {
             None
         )
         .is_none());
-        catalog.apply_update(updated).expect("swap");
+        catalog.apply_update(updated).expect("");
         assert!(next_mirror_move(
             &catalog,
             &peers,
@@ -1469,9 +1408,7 @@ mod tests {
         )
         .is_some());
     }
-
     struct B33bBackfillOracle;
-
     impl B33bBackfillOracle {
         fn verify(
             base_snapshot_lsn: u64,
@@ -1489,66 +1426,57 @@ mod tests {
                 ));
             }
             let expected: Vec<u64> = ((base_snapshot_lsn + 1)..=expected_final_lsn).collect();
-            if delivered_lsns.len() != expected.len() {
-                return Err(format!(
+            crate::bail_if!(delivered_lsns.len() != expected.len(), format!(
                     "B-33b oracle violation: promoted with non-contiguous tail (expected {} records {}..={expected_final_lsn}, got {} records: {:?})",
                     expected.len(),
                     base_snapshot_lsn + 1,
                     delivered_lsns.len(),
                     delivered_lsns
                 ));
-            }
             for (idx, (&got, &want)) in delivered_lsns.iter().zip(expected.iter()).enumerate() {
-                if got != want {
-                    return Err(format!(
+                crate::bail_if!(got != want, format!(
                         "B-33b oracle violation: gap/reorder at tail index {idx}: expected lsn={want}, observed lsn={got}"
                     ));
-                }
             }
             Ok(())
         }
     }
-
     fn make_b33b_change_record(epoch: u64, term: u64, lsn: u64) -> ChangeRecord {
         ChangeRecord {
             term,
             lsn,
             timestamp: 1_700_000_000 + lsn,
             operation: ChangeOperation::Insert,
-            collection: "orders".to_string(),
+            collection: "orders".into(),
             entity_id: lsn,
-            entity_kind: "table_row".to_string(),
+            entity_kind: "table_row".into(),
             entity_bytes: Some(vec![lsn as u8; 16]),
             range_id: Some(1),
             ownership_epoch: Some(epoch),
             ..Default::default()
         }
     }
-
     fn run_b33b_two_actor_cutover(
         ctrl: &mut super::deterministic_sim::ChannelSimController,
         drive: impl FnOnce(&mut super::deterministic_sim::ChannelSimController) -> Result<(), String>,
     ) -> Result<(Vec<u64>, bool, u64), String> {
         use super::deterministic_sim::Point;
-
         let coord = coordinator();
         let initial_range = range(3, &["b"]);
         let epoch = initial_range.epoch().value();
         let ver = initial_range.version().value();
         let term = 1u64;
-        let target_addr = coord.peer_info("c").expect("peer c").grpc_addr;
+        let target_addr = coord.peer_info("c").expect("").grpc_addr;
         coord
             .catalog
             .write()
             .apply_update(initial_range.clone())
-            .expect("install range");
-
+            .expect("");
         let base_lsn = 10u64;
         let current_lsn = Arc::new(AtomicU64::new(base_lsn));
         let target_fifo = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
         let promoted = Arc::new(AtomicBool::new(false));
         let range_lock = coord.range_write_lock("orders", 1);
-
         let a_backfill = ctrl.actor(0);
         let a_writer = ctrl.actor(1);
         let append_source_writes = move |coord: &Arc<LiveClusterCoordinator>,
@@ -1569,13 +1497,13 @@ mod tests {
                 .catalog
                 .read()
                 .range(&CollectionId::new("orders").unwrap(), RangeId::new(1))
-                .expect("range")
+                .expect("")
                 .clone();
             let (targets, needed) = state
                 .targets(coord, &cur_range, CommitPolicy::Quorum)
-                .expect("quorum targets");
+                .expect("");
             if targets.iter().any(|addr| addr == t_addr) {
-                assert_eq!(needed, 2, "joint pending state must require old+new acks");
+                assert_eq!(needed, 2);
                 let mut q = fifo.lock();
                 for rec in &batch {
                     q.push(rec.lsn);
@@ -1607,7 +1535,7 @@ mod tests {
                                 &[frag.as_slice()],
                                 usize::MAX,
                             );
-                        for rec in decode_change_batch_binary(&framed).expect("decode frag") {
+                        for rec in decode_change_batch_binary(&framed).expect("") {
                             q.push(rec.lsn);
                         }
                     }
@@ -1640,7 +1568,7 @@ mod tests {
                                 &[frag.as_slice()],
                                 usize::MAX,
                             );
-                            for rec in decode_change_batch_binary(&framed).expect("decode frag") {
+                            for rec in decode_change_batch_binary(&framed).expect("") {
                                 q.push(rec.lsn);
                             }
                         }
@@ -1654,7 +1582,6 @@ mod tests {
                     true
                 }
             };
-
             if cutover_ok {
                 let _ = a_backfill.arrive(Point::PendingInstalled)?;
                 prom0.store(true, Ordering::Release);
@@ -1677,7 +1604,6 @@ mod tests {
             let _ = a_writer.arrive(Point::BeforeVisibility)?;
             Ok(())
         });
-
         let drive_res = drive(ctrl);
         if drive_res.is_err() {
             ctrl.release_all();
@@ -1687,17 +1613,14 @@ mod tests {
         drive_res?;
         r0?;
         r1?;
-
         let delivered = target_fifo.lock().clone();
         let is_promoted = promoted.load(Ordering::Acquire);
         let final_lsn = current_lsn.load(Ordering::Acquire);
         Ok((delivered, is_promoted, final_lsn))
     }
-
     #[test]
     fn m18_b33b_scripted_backfill_cutover_pending_write_and_replay() {
         use super::deterministic_sim::{ChannelSimController, Decision, Point, SimConfig, Step};
-
         let mut ctrl = ChannelSimController::new(SimConfig::new(
             "b33b_scripted_cutover",
             3301,
@@ -1719,26 +1642,22 @@ mod tests {
             c.expect_and_decide(Step::new(0, Point::BeforeVisibility, 0), Decision::Continue)?;
             Ok(())
         })
-        .expect("scripted B-33b run");
-
+        .expect("");
         assert_eq!(final_lsn, 87);
         assert!(promoted);
-        B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false)
-            .expect("B-33b oracle must hold across convergence + cutover + post-pending write");
+        B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false).expect("");
         let trace = ctrl.trace("b33b_scripted_ok");
         let mut replay_ctrl = ChannelSimController::new(trace.config.clone());
         let (rep_delivered, rep_promoted, rep_final) =
             run_b33b_two_actor_cutover(&mut replay_ctrl, |c| c.replay_recorded(&trace.decisions))
-                .expect("authoritative replay of B-33b trace");
+                .expect("");
         assert_eq!(rep_delivered, delivered);
         assert_eq!(rep_promoted, promoted);
         assert_eq!(rep_final, final_lsn);
     }
-
     #[test]
     fn m18_b33b_seeded_exploration_preserves_contiguity_across_interleavings() {
         use super::deterministic_sim::{ChannelSimController, SimConfig};
-
         let no_faults = HashMap::new();
         for seed in 1..=8_u64 {
             let mut ctrl = ChannelSimController::new(SimConfig::new(
@@ -1755,20 +1674,13 @@ mod tests {
                 }
                 Ok(())
             })
-            .unwrap_or_else(|err| panic!("seed {seed} failed: {err}"));
-            assert!(promoted, "seed {seed}: clean cutover must promote");
+            .unwrap_or_else(|err| panic!("{seed} {err}"));
+            assert!(promoted);
             assert_eq!(final_lsn, 87);
-            B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false).unwrap_or_else(
-                |err| {
-                    panic!(
-                        "seed {seed} violated B-33b oracle: {err}\n{}",
-                        ctrl.trace("oracle failure")
-                    )
-                },
-            );
+            B33bBackfillOracle::verify(10, final_lsn, &delivered, promoted, false)
+                .unwrap_or_else(|err| panic!("{seed} {err} {}", ctrl.trace("oracle failure")));
         }
     }
-
     #[test]
     fn m18_b33b_truncated_history_and_changed_owner_refuse_promotion_and_negative_control() {
         let coord = coordinator();
@@ -1779,7 +1691,7 @@ mod tests {
             .catalog
             .write()
             .apply_update(initial_range.clone())
-            .expect("install range");
+            .expect("");
         let partial: Vec<ChangeRecord> = (15..=20)
             .map(|lsn| make_b33b_change_record(epoch, term, lsn))
             .collect();
@@ -1788,40 +1700,23 @@ mod tests {
             .recovery_wal
             .lock()
             .delta_after("orders", 1, epoch, term, 10, 20);
-        assert!(
-            delta.is_none(),
-            "truncated RecoveryWal missing 11..=14 must return None and force reset/retry"
-        );
-        B33bBackfillOracle::verify(10, 20, &[], false, true)
-            .expect("explicit reset/retry without promotion satisfies oracle");
+        assert!(delta.is_none());
+        B33bBackfillOracle::verify(10, 20, &[], false, true).expect("");
         let transferred =
             initial_range.transfer_to(node_identity_for_id("b"), [node_identity_for_id("a")]);
-        coord
-            .catalog
-            .write()
-            .apply_update(transferred)
-            .expect("transfer owner");
+        coord.catalog.write().apply_update(transferred).expect("");
         let observed = coord
             .catalog
             .read()
             .range(&CollectionId::new("orders").unwrap(), RangeId::new(1))
             .cloned();
-        assert_ne!(
-            observed.as_ref(),
-            Some(&initial_range),
-            "changed owner must invalidate stale cutover placement"
-        );
-        B33bBackfillOracle::verify(10, 20, &[], false, true)
-            .expect("owner change abort without promotion satisfies oracle");
+        assert_ne!(observed.as_ref(), Some(&initial_range));
+        B33bBackfillOracle::verify(10, 20, &[], false, true).expect("");
         let broken_tail: Vec<u64> = (11..=20).filter(|&lsn| lsn != 13).collect();
         let err = B33bBackfillOracle::verify(10, 20, &broken_tail, true, false)
             .expect_err("negative control: skipped tail record lsn=13 MUST trip B-33b oracle");
-        assert!(
-            err.contains("non-contiguous tail") || err.contains("gap"),
-            "unexpected oracle error: {err}"
-        );
+        assert!(err.contains("non-contiguous tail") || err.contains("gap"));
     }
-
     #[tokio::test]
     async fn await_all_mirror_batches_detects_earlier_batch_failure_and_distinguishes_fencing() {
         let (tx1, rx1) = tokio::sync::oneshot::channel();
@@ -1849,10 +1744,9 @@ mod tests {
             DeltaBatchAwait::Fenced("stale epoch".into())
         );
     }
-
     #[test]
     fn transfer_drain_guard_aborts_cleanly_before_cutover_without_on_disk_fence() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("owner.rdb");
         let coord = coordinator();
         let current = range(3, &["b", "c"]);
@@ -1860,16 +1754,12 @@ mod tests {
         let id = current.range_id().value();
         let version = current.version().value();
         let lock = coord.range_write_lock(name, id);
-
         assert!(lock
             .lock()
             .targets(&coord, &current, CommitPolicy::Quorum)
             .is_ok());
-
-        let drain_guard =
-            RangeWriteState::begin_transfer_drain(&lock, version).expect("begin transfer drain");
+        let drain_guard = RangeWriteState::begin_transfer_drain(&lock, version).expect("");
         assert!(RangeWriteState::begin_transfer_drain(&lock, version).is_err());
-
         {
             let mut state = lock.lock();
             assert_eq!(state.transfer_draining, Some(version));
@@ -1888,7 +1778,7 @@ mod tests {
         }
         assert!(coord.handoff_fences.lock().is_empty());
         assert!(reddb_file::control_store::load_range_handoffs(&path)
-            .expect("load empty handoffs")
+            .expect("")
             .is_empty());
         drop(drain_guard);
         {
@@ -1902,10 +1792,9 @@ mod tests {
         }
         assert!(coord.handoff_fences.lock().is_empty());
         assert!(reddb_file::control_store::load_range_handoffs(&path)
-            .expect("load empty handoffs after abort")
+            .expect("")
             .is_empty());
-        let stale_guard =
-            RangeWriteState::begin_transfer_drain(&lock, version).expect("re-begin drain");
+        let stale_guard = RangeWriteState::begin_transfer_drain(&lock, version).expect("");
         let newer = current.update_replicas(current.hot_mirror_replicas().to_vec());
         let newer_version = newer.version().value();
         assert!(newer_version > version);
@@ -1914,17 +1803,15 @@ mod tests {
             assert!(state.targets(&coord, &newer, CommitPolicy::Quorum).is_ok());
             assert!(state.transfer_draining.is_none());
         }
-        let newer_guard =
-            RangeWriteState::begin_transfer_drain(&lock, newer_version).expect("newer drain");
+        let newer_guard = RangeWriteState::begin_transfer_drain(&lock, newer_version).expect("");
         drop(stale_guard);
         assert_eq!(lock.lock().transfer_draining, Some(newer_version));
         drop(newer_guard);
         assert!(lock.lock().transfer_draining.is_none());
     }
-
     #[test]
     fn handoff_fence_survives_crash_and_prunes_when_superseded() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("owner.rdb");
         let old = range(3, &["b", "c"]);
         let name = old.collection().as_str();
@@ -1932,17 +1819,14 @@ mod tests {
         let version = old.version().value();
         let source = coordinator();
         let lock = source.range_write_lock(name, id);
-        let mut drain_guard =
-            RangeWriteState::begin_transfer_drain(&lock, version).expect("begin drain");
+        let mut drain_guard = RangeWriteState::begin_transfer_drain(&lock, version).expect("");
         {
             let mut state = lock.lock();
-            let revision = state.handoff_revision().expect("no pending acks");
-            state
-                .fence_handoff(version, revision, 42, 42)
-                .expect("fence handoff");
+            let revision = state.handoff_revision().expect("");
+            state.fence_handoff(version, revision, 42, 42).expect("");
             source
                 .persist_handoff_fence(&path, name, id, version)
-                .expect("persist handoff fence");
+                .expect("");
         }
         drain_guard.disarm();
         assert!(lock.lock().transfer_draining.is_none());
@@ -1960,16 +1844,14 @@ mod tests {
         drop(lock);
         drop(source);
         let recovered = coordinator();
-        recovered
-            .restore_handoff_fences(&path)
-            .expect("restore handoff fences");
+        recovered.restore_handoff_fences(&path).expect("");
         assert!(!recovered
             .clear_handoff_fence_if_superseded(&path, name, id, version)
-            .expect("equal version must not prune"));
+            .expect(""));
         if version > 0 {
             assert!(!recovered
                 .clear_handoff_fence_if_superseded(&path, name, id, version - 1)
-                .expect("older version must not prune"));
+                .expect(""));
         }
         {
             let lock = recovered.range_write_lock(name, id);
@@ -1992,13 +1874,13 @@ mod tests {
         assert!(back_on_a.version().value() > version);
         assert!(recovered
             .clear_handoff_fence_if_superseded(&path, name, id, back_on_a.version().value())
-            .expect("superseded fence must prune"));
+            .expect(""));
         assert!(!recovered
             .clear_handoff_fence_if_superseded(&path, name, id, back_on_a.version().value())
-            .expect("repeat prune is idempotent"));
+            .expect(""));
         assert!(recovered.handoff_fences.lock().is_empty());
         assert!(reddb_file::control_store::load_range_handoffs(&path)
-            .expect("load pruned handoffs")
+            .expect("")
             .is_empty());
         assert!(recovered
             .range_write_lock(name, id)
@@ -2007,25 +1889,23 @@ mod tests {
             .is_ok());
         drop(recovered);
         let reopened = coordinator();
-        reopened
-            .restore_handoff_fences(&path)
-            .expect("restore pruned handoffs");
+        reopened.restore_handoff_fences(&path).expect("");
         assert!(reopened.handoff_fences.lock().is_empty());
         assert!(reopened.range_write_lock(name, id).lock().handoff.is_none());
         drop(reopened);
         {
-            let rt = RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&path))
-                .expect("persistent runtime");
+            let rt =
+                RedDBRuntime::with_options(crate::api::RedDBOptions::persistent(&path)).expect("");
             let wired = coordinator();
             let _ = wired.runtime.set(rt);
             wired
                 .persist_handoff_fence(&path, name, id, version)
-                .expect("persist active fence");
+                .expect("");
             wired.range_write_lock(name, id).lock().handoff = Some((version, Instant::now()));
             wired.resolve_handoff(&old);
             assert_eq!(
                 reddb_file::control_store::load_range_handoffs(&path)
-                    .expect("load active fence")
+                    .expect("")
                     .get(name)
                     .and_then(|entries| entries.get(&id))
                     .copied(),
@@ -2033,11 +1913,11 @@ mod tests {
             );
             wired.resolve_handoff(&back_on_a);
             assert!(reddb_file::control_store::load_range_handoffs(&path)
-                .expect("load fence pruned by resolve_handoff")
+                .expect("")
                 .is_empty());
             wired
                 .persist_handoff_fence(&path, name, id, version)
-                .expect("re-persist fence");
+                .expect("");
             wired.range_write_lock(name, id).lock().handoff = Some((version, Instant::now()));
             assert!(wired
                 .range_write_lock(name, id)
@@ -2045,61 +1925,44 @@ mod tests {
                 .targets(&wired, &back_on_a, CommitPolicy::Quorum)
                 .is_ok());
             assert!(reddb_file::control_store::load_range_handoffs(&path)
-                .expect("load fence pruned by targets")
+                .expect("")
                 .is_empty());
         }
     }
-
     #[tokio::test]
     async fn ack_drained_notify_fires_deterministically_when_final_pending_ack_drops() {
         use std::future::Future;
         use std::task::{Context, Waker};
-
         let state = RangeWriteState::default();
         assert_eq!(state.awaiting_acks_count(), 0);
         let notify = state.ack_drained_notifier();
-
         let ack1 = state.await_ack();
         let ack2 = state.await_ack();
         assert_eq!(state.awaiting_acks_count(), 2);
-
         let mut cx = Context::from_waker(Waker::noop());
         let mut drained = std::pin::pin!(notify.notified());
-        assert!(
-            drained.as_mut().poll(&mut cx).is_pending(),
-            "ack_drained must remain pending while 2 acks are in flight"
-        );
+        assert!(drained.as_mut().poll(&mut cx).is_pending());
         drop(ack1);
         assert_eq!(state.awaiting_acks_count(), 1);
-        assert!(
-            drained.as_mut().poll(&mut cx).is_pending(),
-            "ack_drained must remain pending while 1 ack is still in flight"
-        );
+        assert!(drained.as_mut().poll(&mut cx).is_pending());
         drop(ack2);
         assert_eq!(state.awaiting_acks_count(), 0);
-        assert!(
-            drained.as_mut().poll(&mut cx).is_ready(),
-            "ack_drained must fire immediately when final PendingRangeAck drops"
-        );
+        assert!(drained.as_mut().poll(&mut cx).is_ready());
         let ack3 = state.await_ack();
         assert_eq!(state.awaiting_acks_count(), 1);
         let notified = notify.notified();
         tokio::pin!(notified);
-        assert!(
-            !notified.as_mut().enable(),
-            "previous drain must not leave a stale permit"
-        );
+        assert!(!notified.as_mut().enable());
         let releaser = tokio::spawn(async move {
             tokio::task::yield_now().await;
             drop(ack3);
         });
         tokio::time::timeout(Duration::from_secs(2), notified)
             .await
-            .expect("ack_drained must wake waiter when final ack drops");
-        releaser.await.expect("releaser task");
+            .expect("");
+        releaser.await.expect("");
         assert_eq!(state.awaiting_acks_count(), 0);
     }
-
     #[tokio::test]
     async fn catch_up_target_via_recovery_wal_converges_and_aborts_on_mismatch() {
         let coord = coordinator();
@@ -2108,13 +1971,13 @@ mod tests {
             .catalog
             .write()
             .apply_update(current.clone())
-            .expect("install range");
+            .expect("");
         let term = coord.supervisor.current_term();
-        let target_addr = coord.peer_info("c").expect("peer c").grpc_addr;
+        let target_addr = coord.peer_info("c").expect("").grpc_addr;
         let (sent, synced_lsn) = coord
             .catch_up_target_via_recovery_wal(&current, "c", &target_addr, term, 0, 0)
             .await
-            .expect("already converged");
+            .expect("");
         assert_eq!((sent, synced_lsn), (0, 0));
         assert!(coord
             .catch_up_target_via_recovery_wal(
@@ -2139,11 +2002,7 @@ mod tests {
             .await
             .is_err());
         let bumped = current.update_replicas(current.hot_mirror_replicas().to_vec());
-        coord
-            .catalog
-            .write()
-            .apply_update(bumped)
-            .expect("bump catalog");
+        coord.catalog.write().apply_update(bumped).expect("");
         assert!(coord
             .catch_up_target_via_recovery_wal(
                 &current,
@@ -2156,36 +2015,32 @@ mod tests {
             .await
             .is_err());
     }
-
     fn run_transfer_drain_two_actor_sim(
         ctrl: &mut super::deterministic_sim::ChannelSimController,
         drive: impl FnOnce(&mut super::deterministic_sim::ChannelSimController) -> Result<(), String>,
     ) -> Result<(bool, bool, bool), String> {
         use super::deterministic_sim::{Decision, Point};
-
         let coord = coordinator();
         let initial = range(3, &["b", "c"]);
         let version = initial.version().value();
         let lock = coord.range_write_lock("orders", 1);
         let post_admitted = Arc::new(AtomicBool::new(false));
-
         let a_transfer = ctrl.actor(0);
         let a_writer = ctrl.actor(1);
-
         let lock0 = Arc::clone(&lock);
         let h0 = std::thread::spawn(move || -> Result<(), String> {
             let _ = a_transfer.arrive(Point::BeforeCutover)?;
             let mut drain_guard = RangeWriteState::begin_transfer_drain(&lock0, version)
                 .map_err(|err| format!("begin_transfer_drain failed: {err}"))?;
-            if lock0.lock().awaiting_acks_count() != 1 {
-                return Err("expected 1 in-flight ack when transfer drain began".into());
-            }
+            crate::bail_if!(
+                lock0.lock().awaiting_acks_count() != 1,
+                "expected 1 in-flight ack when transfer drain began".into()
+            );
             let decision = a_transfer.arrive(Point::PendingInstalled)?;
-            if lock0.lock().awaiting_acks_count() != 0 {
-                return Err(
-                    "expected 0 in-flight acks after writer dropped PendingRangeAck".into(),
-                );
-            }
+            crate::bail_if!(
+                lock0.lock().awaiting_acks_count() != 0,
+                "expected 0 in-flight acks after writer dropped PendingRangeAck".into()
+            );
             if decision == Decision::FailIo {
                 drop(drain_guard);
             } else {
@@ -2204,7 +2059,6 @@ mod tests {
             let _ = a_transfer.arrive(Point::BeforeVisibility)?;
             Ok(())
         });
-
         let coord1 = Arc::clone(&coord);
         let lock1 = Arc::clone(&lock);
         let initial1 = initial.clone();
@@ -2240,7 +2094,6 @@ mod tests {
             post1.store(admitted, Ordering::Release);
             Ok(())
         });
-
         let drive_res = drive(ctrl);
         if drive_res.is_err() {
             ctrl.release_all();
@@ -2250,7 +2103,6 @@ mod tests {
         drive_res?;
         r0?;
         r1?;
-
         let state = lock.lock();
         Ok((
             post_admitted.load(Ordering::Acquire),
@@ -2258,11 +2110,9 @@ mod tests {
             state.transfer_draining.is_some(),
         ))
     }
-
     #[test]
     fn m18_transfer_drain_abort_and_cutover_deterministic_sim() {
         use super::deterministic_sim::{ChannelSimController, Decision, Point, SimConfig, Step};
-
         let script = |c: &mut ChannelSimController, cutover: Decision| -> Result<(), String> {
             c.expect_and_decide(Step::new(1, Point::BeforeRemember, 0), Decision::Continue)?;
             c.wait_for_parked(Step::new(1, Point::BeforeSync, 0))?;
@@ -2285,18 +2135,17 @@ mod tests {
         ));
         let (admitted, has_handoff, has_drain) =
             run_transfer_drain_two_actor_sim(&mut abort_ctrl, |c| script(c, Decision::FailIo))
-                .expect("abort sim");
-        assert!(admitted, "writer admission must recover after drain abort");
-        assert!(!has_handoff, "abort must not install durable handoff");
-        assert!(!has_drain, "abort must clear transfer_draining");
-
+                .expect("");
+        assert!(admitted);
+        assert!(!has_handoff);
+        assert!(!has_drain);
         let abort_trace = abort_ctrl.trace("transfer_drain_abort_ok");
         let mut abort_replay = ChannelSimController::new(abort_trace.config.clone());
         assert_eq!(
             run_transfer_drain_two_actor_sim(&mut abort_replay, |c| {
                 c.replay_recorded(&abort_trace.decisions)
             })
-            .expect("abort replay"),
+            .expect(""),
             (true, false, false)
         );
         let mut cutover_ctrl = ChannelSimController::new(SimConfig::new(
@@ -2306,9 +2155,9 @@ mod tests {
         ));
         let (admitted, has_handoff, has_drain) =
             run_transfer_drain_two_actor_sim(&mut cutover_ctrl, |c| script(c, Decision::Continue))
-                .expect("cutover sim");
-        assert!(!admitted, "durable handoff must continue rejecting writes");
-        assert!(has_handoff, "cutover must retain durable handoff fence");
-        assert!(!has_drain, "disarm must clear transfer_draining");
+                .expect("");
+        assert!(!admitted);
+        assert!(has_handoff);
+        assert!(!has_drain);
     }
 }

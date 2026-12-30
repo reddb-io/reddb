@@ -209,7 +209,6 @@ fn read_bytes<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn stream_start_payload_round_trips() {
         let bytes = encode_bulk_stream_start_payload("events", &["id", "name"]).unwrap();
@@ -217,7 +216,6 @@ mod tests {
         assert_eq!(decoded.collection, "events");
         assert_eq!(decoded.columns, vec!["id", "name"]);
     }
-
     #[test]
     fn stream_rows_payload_round_trips_values() {
         let rows = vec![vec![WireValue::I64(7), WireValue::Text("Ada".into())]];
@@ -227,7 +225,6 @@ mod tests {
             rows
         );
     }
-
     #[test]
     fn stream_rows_payload_preserves_error_prefix() {
         let payload = vec![1, 0, 0, 0, 1];
@@ -238,28 +235,20 @@ mod tests {
             "stream rows: truncated i64 value"
         );
     }
-
     #[test]
     fn hostile_row_count_is_rejected_not_merely_under_allocated() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&u32::MAX.to_le_bytes());
         let err = decode_bulk_stream_rows_payload(&payload, 4)
             .expect_err("a row count with no rows behind it must be refused");
-        assert!(
-            matches!(err, BulkStreamError::RowCountOverflow),
-            "unexpected error: {err:?}"
-        );
+        assert!(matches!(err, BulkStreamError::RowCountOverflow));
     }
-
     #[test]
     fn zero_column_rows_frame_is_refused() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&0x0a7f_007fu32.to_le_bytes());
         let err = decode_bulk_stream_rows_payload(&payload, 0)
             .expect_err("a rows frame with no columns carries no data");
-        assert!(
-            matches!(err, BulkStreamError::RowWidthMismatch { .. }),
-            "unexpected error: {err:?}"
-        );
+        assert!(matches!(err, BulkStreamError::RowWidthMismatch { .. }));
     }
 }

@@ -71,34 +71,28 @@ where
         ) {
             return Ok(tokio::task::block_in_place(|| handle.block_on(future)));
         }
-
         return std::thread::Builder::new()
             .name("reddb-ai-blocking".to_string())
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|err| {
-                        crate::RedDBError::Query(format!("failed to start AI runtime: {err}"))
-                    })?;
+                    .map_err(|err| crate::err!(Query, "failed to start AI runtime: {err}"))?;
                 Ok(runtime.block_on(future))
             })
-            .map_err(|err| {
-                crate::RedDBError::Query(format!("failed to spawn AI runtime thread: {err}"))
-            })?
+            .map_err(|err| crate::err!(Query, "failed to spawn AI runtime thread: {err}"))?
             .join()
-            .map_err(|_| crate::RedDBError::Query("AI runtime thread panicked".to_string()))?;
+            .map_err(|_| crate::RedDBError::query("AI runtime thread panicked"))?;
     }
-
     #[cfg(target_family = "wasm")]
     if tokio::runtime::Handle::try_current().is_ok() {
-        return Err(crate::RedDBError::Query(
-            "cannot block an active single-threaded AI runtime".into(),
+        return Err(crate::RedDBError::query(
+            "cannot block an active single-threaded AI runtime",
         ));
     }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|err| crate::RedDBError::Query(format!("failed to start AI runtime: {err}")))?;
+        .map_err(|err| crate::err!(Query, "failed to start AI runtime: {err}"))?;
     Ok(runtime.block_on(future))
 }

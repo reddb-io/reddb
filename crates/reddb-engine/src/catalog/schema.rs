@@ -81,7 +81,6 @@ pub fn resolved_contract_columns(
             })
             .collect());
     }
-
     contract
         .declared_columns
         .iter()
@@ -193,23 +192,21 @@ fn validate_expressions(contract: &CollectionContract, check_types: bool) -> Sch
             .map(|column| column.data_type)
     };
     for column in &contract.declared_columns {
-        if column.generated.is_some() && column.default.is_some() {
-            return Err(expression_error(
-                &column.name,
-                "GENERATED cannot have DEFAULT",
-            ));
-        }
-        if column
-            .generated
-            .as_ref()
-            .is_some_and(|expression| expression.is_virtual())
-            && (column.primary_key || column.unique)
-        {
-            return Err(expression_error(
+        crate::bail_if!(
+            column.generated.is_some() && column.default.is_some(),
+            expression_error(&column.name, "GENERATED cannot have DEFAULT",)
+        );
+        crate::bail_if!(
+            column
+                .generated
+                .as_ref()
+                .is_some_and(|expression| expression.is_virtual())
+                && (column.primary_key || column.unique),
+            expression_error(
                 &column.name,
                 "virtual generated column cannot be PRIMARY KEY or UNIQUE; use STORED instead",
-            ));
-        }
+            )
+        );
         for (expression, check) in [(&column.generated, false), (&column.check, true)] {
             let Some(expression) = expression else {
                 continue;
@@ -221,9 +218,10 @@ fn validate_expressions(contract: &CollectionContract, check_types: bool) -> Sch
                 }
                 Err(_) => continue,
             };
-            if check && !matches!(typed.ty, DataType::Boolean | DataType::Nullable) {
-                return Err(expression_error(&column.name, "CHECK must produce BOOLEAN"));
-            }
+            crate::bail_if!(
+                check && !matches!(typed.ty, DataType::Boolean | DataType::Nullable),
+                expression_error(&column.name, "CHECK must produce BOOLEAN")
+            );
         }
     }
     generated_order(contract).map(|_| ())

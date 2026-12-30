@@ -71,7 +71,6 @@ impl FenceVerdict {
     pub fn is_admitted(&self) -> bool {
         matches!(self, Self::Admit { .. } | Self::Adopt { .. })
     }
-
     pub fn is_fenced(&self) -> bool {
         matches!(self, Self::Fenced(_))
     }
@@ -129,7 +128,6 @@ impl MemoryTermStore {
             inner: std::sync::Mutex::new(crate::replication::DEFAULT_REPLICATION_TERM),
         }
     }
-
     pub fn seeded(term: u64) -> Self {
         Self {
             inner: std::sync::Mutex::new(term),
@@ -141,7 +139,6 @@ impl TermStore for MemoryTermStore {
     fn load(&self) -> Result<u64, TermStoreError> {
         Ok(*self.inner.lock().expect("term store mutex"))
     }
-
     fn persist(&self, term: u64) -> Result<(), TermStoreError> {
         *self.inner.lock().expect("term store mutex") = term;
         Ok(())
@@ -152,7 +149,6 @@ impl TermStore for FileTermStore {
     fn load(&self) -> Result<u64, TermStoreError> {
         self.load_file().map_err(TermStoreError::from)
     }
-
     fn persist(&self, term: u64) -> Result<(), TermStoreError> {
         self.persist_file(term).map_err(TermStoreError::from)
     }
@@ -181,7 +177,6 @@ impl SharedTermStore {
             persist_lock: std::sync::Arc::new(parking_lot::Mutex::new(())),
         })
     }
-
     pub fn memory(term: u64) -> Self {
         Self {
             backing: std::sync::Arc::new(MemoryTermStore::seeded(term)),
@@ -189,7 +184,6 @@ impl SharedTermStore {
             persist_lock: std::sync::Arc::new(parking_lot::Mutex::new(())),
         }
     }
-
     #[inline]
     pub fn cached_term(&self) -> u64 {
         self.cached.load(std::sync::atomic::Ordering::Acquire)
@@ -200,7 +194,6 @@ impl TermStore for SharedTermStore {
     fn load(&self) -> Result<u64, TermStoreError> {
         Ok(self.cached.load(std::sync::atomic::Ordering::Acquire))
     }
-
     fn persist(&self, term: u64) -> Result<(), TermStoreError> {
         let _guard = self.persist_lock.lock();
         let current = self.cached.load(std::sync::atomic::Ordering::Acquire);
@@ -222,11 +215,9 @@ impl<S: TermStore> TermFence<S> {
     pub fn new(store: S) -> Self {
         Self { store }
     }
-
     pub fn current_term(&self) -> Result<u64, TermStoreError> {
         self.store.load()
     }
-
     pub fn classify(
         &self,
         boundary: FenceBoundary,
@@ -247,26 +238,21 @@ impl<S: TermStore> TermFence<S> {
             FenceVerdict::Admit { term: current }
         })
     }
-
     pub fn admit_record(&self, incoming_term: u64) -> Result<FenceVerdict, TermStoreError> {
         self.admit(FenceBoundary::Apply, incoming_term)
     }
-
     pub fn admit_handshake(&self, incoming_term: u64) -> Result<FenceVerdict, TermStoreError> {
         self.admit(FenceBoundary::Handshake, incoming_term)
     }
-
     pub fn admit_stream_handshake(
         &self,
         handshake: &StreamHandshake,
     ) -> Result<FenceVerdict, TermStoreError> {
         self.admit_handshake(handshake.term)
     }
-
     pub fn admit_lease_write(&self, lease_term: u64) -> Result<FenceVerdict, TermStoreError> {
         self.admit(FenceBoundary::Lease, lease_term)
     }
-
     fn admit(
         &self,
         boundary: FenceBoundary,
@@ -278,7 +264,6 @@ impl<S: TermStore> TermFence<S> {
         }
         Ok(verdict)
     }
-
     pub fn adopt(&self, new_term: u64) -> Result<(), TermStoreError> {
         let current = self.store.load()?;
         if new_term > current {
@@ -291,11 +276,9 @@ impl<S: TermStore> TermFence<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn fence(term: u64) -> TermFence<MemoryTermStore> {
         TermFence::new(MemoryTermStore::seeded(term))
     }
-
     #[test]
     fn apply_boundary_fences_stale_term() {
         let f = fence(5);
@@ -311,14 +294,12 @@ mod tests {
         assert!(verdict.is_fenced());
         assert_eq!(f.current_term().unwrap(), 5);
     }
-
     #[test]
     fn apply_boundary_admits_current_term() {
         let f = fence(5);
         assert_eq!(f.admit_record(5).unwrap(), FenceVerdict::Admit { term: 5 });
         assert_eq!(f.current_term().unwrap(), 5);
     }
-
     #[test]
     fn apply_boundary_adopts_higher_term_durably() {
         let f = fence(5);
@@ -329,7 +310,6 @@ mod tests {
         assert_eq!(f.current_term().unwrap(), 8);
         assert!(f.admit_record(5).unwrap().is_fenced());
     }
-
     #[test]
     fn handshake_boundary_fences_stale_term() {
         let f = fence(7);
@@ -344,7 +324,6 @@ mod tests {
         );
         assert!(verdict.is_fenced());
     }
-
     #[test]
     fn handshake_boundary_admits_current_and_adopts_higher() {
         let f = fence(7);
@@ -358,7 +337,6 @@ mod tests {
         );
         assert_eq!(f.current_term().unwrap(), 9);
     }
-
     #[test]
     fn returning_ex_primary_is_fenced_until_it_adopts_new_term() {
         let f = fence(5);
@@ -371,7 +349,6 @@ mod tests {
         f.adopt(6).unwrap();
         assert!(f.admit_record(6).unwrap().is_admitted());
     }
-
     #[test]
     fn classify_is_pure_and_does_not_adopt() {
         let f = fence(3);
@@ -379,9 +356,8 @@ mod tests {
             f.classify(FenceBoundary::Apply, 9).unwrap(),
             FenceVerdict::Adopt { new_term: 9 }
         );
-        assert_eq!(f.current_term().unwrap(), 3, "classify must not mutate");
+        assert_eq!(f.current_term().unwrap(), 3);
     }
-
     #[test]
     fn adopt_never_moves_term_backwards() {
         let f = fence(10);
@@ -390,7 +366,6 @@ mod tests {
         f.adopt(12).unwrap();
         assert_eq!(f.current_term().unwrap(), 12);
     }
-
     #[test]
     fn file_term_store_round_trips_and_defaults() {
         let path = std::env::temp_dir().join(format!(
@@ -414,7 +389,6 @@ mod tests {
         let reopened = TermFence::new(FileTermStore::new(&path));
         assert_eq!(reopened.current_term().unwrap(), 6);
         assert!(reopened.admit_record(5).unwrap().is_fenced());
-
         let _ = std::fs::remove_file(&path);
     }
 }

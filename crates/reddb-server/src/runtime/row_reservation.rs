@@ -1,4 +1,5 @@
 use super::{EntityId, OpenXid, RedDBError, RedDBResult, RedDBRuntime};
+use crate::storage::query::unified::UnifiedRecord;
 use crate::transport::execution_admission::LentSlot;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::cell::RefCell;
@@ -106,14 +107,12 @@ impl RowReservationState {
             })
             && !(locking_read && self.has_locked(owner, row))
     }
-
     fn has_locked(&self, owner: Owner, row: &(Arc<str>, EntityId)) -> bool {
         self.owners.get(row).is_some_and(|held| {
             held.iter()
                 .any(|(other, locked)| *locked && owner.same_transaction(*other))
         })
     }
-
     fn locked_rows(&self, owner: Owner, rows: &StatementRows<'_>) -> Vec<(Arc<str>, EntityId)> {
         let in_tables = self
             .owners
@@ -126,7 +125,6 @@ impl RowReservationState {
             .cloned()
             .collect()
     }
-
     fn table_is_locked(&self, owner: Owner, table: &str) -> bool {
         self.locking_read_count > 0
             && self.owners.iter().any(|((name, _), held)| {
@@ -136,7 +134,6 @@ impl RowReservationState {
                         .any(|(other, locked)| *locked && !owner.same_transaction(*other))
             })
     }
-
     fn reserve(&mut self, owner: Owner, row: &(Arc<str>, EntityId), locking_read: bool) {
         let held = self.owners.entry(row.clone()).or_default();
         if !held.contains(&(owner, locking_read)) {
@@ -163,7 +160,6 @@ impl Owner {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self::Statement(NEXT.fetch_add(1, Ordering::Relaxed))
     }
-
     fn same_transaction(self, other: Self) -> bool {
         matches!(
             (self, other),
@@ -244,7 +240,6 @@ impl RowReservations {
         self.changed.wait_until(state, deadline);
         true
     }
-
     pub(super) fn release(&self, conn: u64, since: u64) {
         let mut state = self.state.lock();
         let mut released = false;
@@ -279,7 +274,6 @@ impl RedDBRuntime {
             |(owner, _)| matches!(owner, Owner::Transaction { connection, .. } if *connection == conn),
         )
     }
-
     fn row_owner(&self) -> Owner {
         match self.current_xid().map(OpenXid::for_bookkeeping) {
             Some(xid) => Owner::Transaction {
@@ -289,7 +283,6 @@ impl RedDBRuntime {
             None => Owner::statement(),
         }
     }
-
     pub(super) fn again_after_locked_rows<T>(
         &self,
         query: &str,
@@ -330,7 +323,6 @@ impl RedDBRuntime {
             drop(held.replace(rows));
         }
     }
-
     fn wait_for_rows(
         &self,
         wanted: &[WantedRows],
@@ -395,9 +387,7 @@ impl RedDBRuntime {
                 if locked.len() < before {
                     deadline = now + PATIENCE;
                 }
-                if now >= deadline {
-                    return Err(row_locked());
-                }
+                crate::bail_if!(now >= deadline, row_locked());
                 until = deadline;
             }
             locks.wait(&mut state, &mut slot, self, until);
@@ -405,7 +395,6 @@ impl RedDBRuntime {
         drop(state);
         Ok(rows)
     }
-
     pub(super) fn reserve_table_bulk_write(&self, table: &str) -> RedDBResult<StatementRows<'_>> {
         debug_assert!(self.current_xid().is_none());
         let owner = Owner::statement();
@@ -419,9 +408,10 @@ impl RedDBRuntime {
                 table: table.clone(),
                 rows: None,
             };
-            if give_up_for(wanted) || !locks.wait(&mut state, &mut slot, self, deadline) {
-                return Err(row_locked());
-            }
+            crate::bail_if!(
+                give_up_for(wanted) || !locks.wait(&mut state, &mut slot, self, deadline),
+                row_locked()
+            );
         }
         let writers = state.table_writers.entry(table.clone()).or_default();
         writers.push(owner);
@@ -433,7 +423,6 @@ impl RedDBRuntime {
             transient_tables: vec![table],
         })
     }
-
     pub(crate) fn reserve_row(
         &self,
         collection: &str,
@@ -441,7 +430,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<StatementRows<'_>> {
         self.reserve_table_rows(collection, vec![id], false, false)
     }
-
     pub(crate) fn hold_row<'a>(
         &self,
         collection: &str,
@@ -451,7 +439,6 @@ impl RedDBRuntime {
         let locks = super::delete_publication::lock_delete_rows(self, collection, &[id])?;
         Ok(HeldRow { locks, reservation })
     }
-
     pub(super) fn reserve_table_rows(
         &self,
         table: &str,
@@ -483,12 +470,12 @@ impl RedDBRuntime {
                 table: table.clone(),
                 rows: Some(keys.iter().map(|(_, id)| *id).collect()),
             };
-            if nowait
-                || (!locking_read && give_up_for(wanted))
-                || !locks.wait(&mut state, &mut slot, self, deadline)
-            {
-                return Err(row_locked());
-            }
+            crate::bail_if!(
+                nowait
+                    || (!locking_read && give_up_for(wanted))
+                    || !locks.wait(&mut state, &mut slot, self, deadline),
+                row_locked()
+            );
         }
         for row in &keys {
             state.reserve(owner, row, locking_read);
@@ -516,10 +503,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<super::RuntimeQueryResult> {
         use reddb_rql::ast::{Expr, FieldRef, Projection, QueryExpr, SelectItem, TableSource};
         use reddb_types::Value;
-
         self.check_transaction_write()?;
         let unsupported =
-            || RedDBError::Query("FOR UPDATE requires SELECT * on one declared table".into());
+            || RedDBError::query("FOR UPDATE requires SELECT * on one declared table");
         let joined;
         let (query, identity, read_expr) = match (expr, relation) {
             (QueryExpr::Table(query), relation)
@@ -546,17 +532,17 @@ impl RedDBRuntime {
                         .iter()
                         .all(|item| matches!(item, SelectItem::Expr { .. })) =>
             {
-                if reddb_rql::sql_lowering::effective_join_projections(join)
-                    .iter()
-                    .any(|p| {
-                        matches!(p, Projection::Window { .. })
+                crate::bail_if!(
+                    reddb_rql::sql_lowering::effective_join_projections(join)
+                        .iter()
+                        .any(|p| {
+                            matches!(p, Projection::Window { .. })
                             || reddb_engine::query::runtime::aggregation::has_aggregate_projections(
                                 std::slice::from_ref(p),
                             )
-                    })
-                {
-                    return Err(unsupported());
-                }
+                        }),
+                    unsupported()
+                );
                 let query = joined_lock_target(expr, relation)?;
                 let mut read = join.clone();
                 let identity = format!("__reddb_lock_{}", crate::crypto::uuid::Uuid::new_v4());
@@ -582,9 +568,9 @@ impl RedDBRuntime {
         let table = quote(&query.table);
         let key = quote(&column.name);
         let privilege = reddb_rql::modes::parse_multi(&format!("UPDATE {table} SET {key} = NULL"))
-            .map_err(|err| RedDBError::Query(err.to_string()))?;
+            .map_err(RedDBError::query)?;
         self.check_query_privilege(&privilege)
-            .map_err(|err| RedDBError::Query(format!("permission denied: {err}")))?;
+            .map_err(|err| crate::err!(Query, "permission denied: {err}"))?;
         let identities = |result: &super::RuntimeQueryResult| -> RedDBResult<Vec<EntityId>> {
             result
                 .result
@@ -593,9 +579,7 @@ impl RedDBRuntime {
                 .map(|row| match row.get(&identity) {
                     Some(Value::UnsignedInteger(id)) => Ok(EntityId::new(*id)),
                     Some(Value::Integer(id)) if *id >= 0 => Ok(EntityId::new(*id as u64)),
-                    _ => Err(RedDBError::Internal(
-                        "locking lookup has no row identity".into(),
-                    )),
+                    _ => Err(RedDBError::internal("locking lookup has no row identity")),
                 })
                 .collect()
         };
@@ -610,12 +594,10 @@ impl RedDBRuntime {
         let mut after = identities(&result)?;
         after.sort_unstable();
         after.dedup();
-        if after != ids {
-            return Err(RedDBError::Query(
-                "concurrent row change during locking lookup".into(),
-            ));
-        }
-
+        crate::bail_if!(
+            after != ids,
+            RedDBError::query("concurrent row change during locking lookup")
+        );
         let columns: Vec<_> = match expr {
             QueryExpr::Join(_) => result
                 .result
@@ -641,10 +623,7 @@ impl RedDBRuntime {
                 .iter()
                 .map(|name| row.get(name).cloned().unwrap_or(Value::Null))
                 .collect();
-            *row = crate::storage::query::unified::UnifiedRecord::with_schema(
-                Arc::clone(&schema),
-                values,
-            );
+            *row = UnifiedRecord::with_schema(Arc::clone(&schema), values);
         }
         result.result.columns = columns;
         Ok(result)
@@ -656,7 +635,6 @@ fn joined_lock_target<'a>(
     name: &str,
 ) -> RedDBResult<&'a reddb_rql::ast::TableQuery> {
     use reddb_rql::ast::{JoinType, QueryExpr, TableSource};
-
     let mut inputs = vec![(expr, false)];
     let mut table = None;
     while let Some((input, nullable)) = inputs.pop() {
@@ -672,19 +650,17 @@ fn joined_lock_target<'a>(
                 inputs.push((&join.right, nullable || right));
             }
             QueryExpr::Table(query) if query.alias.as_deref().unwrap_or(&query.table) == name => {
-                if table.is_some()
-                    || nullable
-                    || query.as_of.is_some()
-                    || !matches!(query.source, None | Some(TableSource::Name(_)))
-                {
-                    return Err(RedDBError::Query(
-                        "FOR UPDATE OF requires one non-nullable base table".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    table.is_some()
+                        || nullable
+                        || query.as_of.is_some()
+                        || !matches!(query.source, None | Some(TableSource::Name(_))),
+                    RedDBError::query("FOR UPDATE OF requires one non-nullable base table")
+                );
                 table = Some(query);
             }
             _ => {}
         }
     }
-    table.ok_or_else(|| RedDBError::Query("FOR UPDATE OF relation does not exist".into()))
+    table.ok_or_else(|| RedDBError::query("FOR UPDATE OF relation does not exist"))
 }

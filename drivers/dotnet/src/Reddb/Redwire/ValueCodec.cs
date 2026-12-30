@@ -6,14 +6,7 @@ using System.Linq;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-
 namespace Reddb.Redwire;
-
-/// <summary>
-/// Parameter codec for RedWire <c>QueryWithParams</c> payloads.
-///
-/// Layout: <c>u32 sql_len | sql utf8 | u32 param_count | encoded values</c>.
-/// </summary>
 public static class ValueCodec
 {
     public const byte TagNull = 0x00;
@@ -26,22 +19,17 @@ public static class ValueCodec
     public const byte TagJson = 0x07;
     public const byte TagTimestamp = 0x08;
     public const byte TagUuid = 0x09;
-
     public const int MaxParamCount = 65_536;
     public const int MaxValuePayloadLen = Frame.MaxFrameSize;
-
     public readonly record struct Timestamp(long Seconds);
-
     public static byte[] EncodeQueryWithParams(string sql, object?[]? parameters)
     {
         object?[] values = parameters ?? Array.Empty<object?>();
         if (values.Length > MaxParamCount)
             throw new ArgumentException($"param_count {values.Length} > {MaxParamCount}", nameof(parameters));
-
         byte[] sqlBytes = Encoding.UTF8.GetBytes(sql);
         if (sqlBytes.Length > MaxValuePayloadLen)
             throw new ArgumentException($"sql_len {sqlBytes.Length} > {MaxValuePayloadLen}", nameof(sql));
-
         var encoded = new List<byte[]>(values.Length);
         int total = 4 + sqlBytes.Length + 4;
         for (int i = 0; i < values.Length; i++)
@@ -57,7 +45,6 @@ public static class ValueCodec
                 throw new ArgumentException($"param[{i}]: {ex.Message}", nameof(parameters), ex);
             }
         }
-
         byte[] output = new byte[total];
         BinaryPrimitives.WriteInt32LittleEndian(output.AsSpan(0, 4), sqlBytes.Length);
         sqlBytes.CopyTo(output.AsSpan(4));
@@ -71,7 +58,6 @@ public static class ValueCodec
         }
         return output;
     }
-
     public static byte[] EncodeValue(object? value)
     {
         if (value is null || value is DBNull) return new[] { TagNull };
@@ -94,7 +80,6 @@ public static class ValueCodec
         }
         throw new ArgumentException($"unsupported param type {value.GetType().FullName}");
     }
-
     public static JsonArray ToHttpParams(object?[]? parameters)
     {
         object?[] values = parameters ?? Array.Empty<object?>();
@@ -112,7 +97,6 @@ public static class ValueCodec
         }
         return output;
     }
-
     private static JsonNode? ToHttpParam(object? value)
     {
         if (value is null || value is DBNull) return null;
@@ -146,7 +130,6 @@ public static class ValueCodec
         if (IsJsonParam(value)) return Canonicalize(value);
         throw new ArgumentException($"unsupported param type {value.GetType().FullName}");
     }
-
     private static byte[] EncodeI64(byte tag, long value)
     {
         byte[] output = new byte[9];
@@ -154,7 +137,6 @@ public static class ValueCodec
         BinaryPrimitives.WriteInt64LittleEndian(output.AsSpan(1), value);
         return output;
     }
-
     private static byte[] EncodeF64(double value)
     {
         byte[] output = new byte[9];
@@ -162,7 +144,6 @@ public static class ValueCodec
         BinaryPrimitives.WriteInt64LittleEndian(output.AsSpan(1), BitConverter.DoubleToInt64Bits(value));
         return output;
     }
-
     private static byte[] EncodeLenPrefixed(byte tag, ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length > MaxValuePayloadLen)
@@ -173,7 +154,6 @@ public static class ValueCodec
         bytes.CopyTo(output.AsSpan(5));
         return output;
     }
-
     private static byte[] EncodeVector(ReadOnlySpan<float> values)
     {
         int bytes = checked(values.Length * 4);
@@ -190,7 +170,6 @@ public static class ValueCodec
         }
         return output;
     }
-
     private static byte[] EncodeUuid(Guid guid)
     {
         byte[] output = new byte[17];
@@ -198,7 +177,6 @@ public static class ValueCodec
         WriteUuidBytes(guid, output.AsSpan(1));
         return output;
     }
-
     private static long DateTimeToUnixSeconds(DateTime value)
     {
         DateTime utc = value.Kind == DateTimeKind.Unspecified
@@ -206,7 +184,6 @@ public static class ValueCodec
             : value.ToUniversalTime();
         return new DateTimeOffset(utc).ToUnixTimeSeconds();
     }
-
     private static void WriteUuidBytes(Guid guid, Span<byte> output)
     {
         string hex = guid.ToString("N");
@@ -215,14 +192,12 @@ public static class ValueCodec
             output[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16);
         }
     }
-
     private static JsonArray VectorToJson(ReadOnlySpan<float> vector)
     {
         var output = new JsonArray();
         foreach (float value in vector) output.Add((double)value);
         return output;
     }
-
     private static bool TryGetInt64(object value, out long result)
     {
         switch (value)
@@ -239,20 +214,17 @@ public static class ValueCodec
                 return false;
         }
     }
-
     private static bool IsJsonParam(object value)
     {
         if (value is JsonNode or JsonElement or JsonDocument) return true;
         if (value is string or byte[] or float[] or ReadOnlyMemory<float>) return false;
         return value is IDictionary or IEnumerable;
     }
-
     private static string CanonicalJson(object value)
     {
         JsonNode? node = Canonicalize(value);
         return node?.ToJsonString(new JsonSerializerOptions { WriteIndented = false }) ?? "null";
     }
-
     private static JsonNode? Canonicalize(object? value)
     {
         if (value is null || value is DBNull) return null;
@@ -300,7 +272,6 @@ public static class ValueCodec
         }
         return JsonSerializer.SerializeToNode(value, value.GetType());
     }
-
     private static JsonNode? CanonicalizeJsonElement(JsonElement element)
     {
         switch (element.ValueKind)

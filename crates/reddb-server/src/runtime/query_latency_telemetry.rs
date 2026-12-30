@@ -69,7 +69,6 @@ impl HistogramCell {
         self.sum_micros.fetch_add(micros, Ordering::Relaxed);
         self.count.fetch_add(1, Ordering::Relaxed);
     }
-
     fn load_into(&self, buckets: &mut [u64], sum_micros: &mut u64, count: &mut u64) {
         for (i, b) in self.buckets.iter().enumerate() {
             buckets[i] += b.load(Ordering::Relaxed);
@@ -96,7 +95,6 @@ impl QueryLatencyTelemetry {
     pub fn observe(&self, kind: QueryKind, seconds: f64) {
         self.cells[kind.index()].observe(seconds);
     }
-
     pub fn snapshot(&self) -> Vec<QueryLatencyHistogram> {
         QueryKind::ALL
             .iter()
@@ -119,7 +117,6 @@ impl QueryLatencyTelemetry {
             })
             .collect()
     }
-
     pub fn rollup(&self) -> QueryLatencyHistogram {
         let mut buckets = vec![0u64; QUERY_DURATION_BUCKETS_SECONDS.len()];
         let mut sum_micros = 0u64;
@@ -139,27 +136,24 @@ impl QueryLatencyTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn observe_buckets_are_cumulative_per_kind() {
         let t = QueryLatencyTelemetry::default();
         t.observe(QueryKind::Select, 0.002);
         t.observe(QueryKind::Select, 0.2);
-
         let snap = t.snapshot();
-        assert_eq!(snap.len(), 1, "only the select cell has samples");
+        assert_eq!(snap.len(), 1);
         let h = &snap[0];
         assert_eq!(h.kind, "select");
         assert_eq!(h.count, 2);
         assert!((h.sum_seconds - 0.202).abs() < 1e-6);
-        assert_eq!(h.bucket_counts[0], 0, "<=0.5ms catches neither");
-        assert_eq!(h.bucket_counts[1], 0, "<=1ms catches neither");
-        assert_eq!(h.bucket_counts[2], 1, "<=5ms catches the 2ms sample");
-        assert_eq!(h.bucket_counts[5], 1, "<=100ms still only 2ms");
-        assert_eq!(h.bucket_counts[6], 2, "<=500ms catches both");
-        assert_eq!(h.bucket_counts[9], 2, "<=10s catches both");
+        assert_eq!(h.bucket_counts[0], 0);
+        assert_eq!(h.bucket_counts[1], 0);
+        assert_eq!(h.bucket_counts[2], 1);
+        assert_eq!(h.bucket_counts[5], 1);
+        assert_eq!(h.bucket_counts[6], 2);
+        assert_eq!(h.bucket_counts[9], 2);
     }
-
     #[test]
     fn kinds_do_not_bleed_into_each_other() {
         let t = QueryLatencyTelemetry::default();
@@ -172,7 +166,6 @@ mod tests {
         assert!(kinds.contains(&"delete"));
         assert!(!kinds.contains(&"select"));
     }
-
     #[test]
     fn rollup_sums_across_kinds() {
         let t = QueryLatencyTelemetry::default();
@@ -184,13 +177,11 @@ mod tests {
         assert_eq!(roll.count, 3);
         assert_eq!(roll.bucket_counts[1], 3);
     }
-
     #[test]
     fn quantile_is_none_until_a_sample_exists() {
         let t = QueryLatencyTelemetry::default();
         assert_eq!(t.rollup().quantile(0.5), None);
     }
-
     #[test]
     fn quantiles_are_sane_for_a_known_distribution() {
         let t = QueryLatencyTelemetry::default();
@@ -201,21 +192,14 @@ mod tests {
             t.observe(QueryKind::Select, 0.2);
         }
         t.observe(QueryKind::Select, 4.0);
-
         let roll = t.rollup();
         assert_eq!(roll.count, 100);
         let p50 = roll.quantile(0.50).unwrap();
         let p95 = roll.quantile(0.95).unwrap();
         let p99 = roll.quantile(0.99).unwrap();
-        assert!(
-            p50 <= 0.01 + 1e-9,
-            "p50={p50} should be within the 10ms bucket"
-        );
-        assert!(
-            p95 > 0.01 && p95 <= 0.5,
-            "p95={p95} should be in the slow tail"
-        );
-        assert!(p99 >= 0.5, "p99={p99} should reflect the slow tail");
-        assert!(p50 <= p95 && p95 <= p99, "percentiles must be monotonic");
+        assert!(p50 <= 0.01 + 1e-9);
+        assert!(p95 > 0.01 && p95 <= 0.5);
+        assert!(p99 >= 0.5);
+        assert!(p50 <= p95 && p95 <= p99);
     }
 }

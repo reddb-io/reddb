@@ -9,11 +9,9 @@ import tempfile
 import threading
 import time
 import unittest
-
 _CHAOS_DIR = Path(__file__).resolve().parent
 if str(_CHAOS_DIR) not in sys.path:
     sys.path.insert(0, str(_CHAOS_DIR))
-
 from harness.cluster import Cluster, NodeSpec
 from harness.journal import (
     EVIDENCE_SCHEMA_VERSION,
@@ -30,10 +28,8 @@ from harness.runner import (
     select_scenarios,
 )
 import owner_loss
-
 QUALIFY_PY = _CHAOS_DIR / "qualify.py"
 OWNER_LOSS_PY = _CHAOS_DIR / "owner_loss.py"
-
 class _EchoHandler(socketserver.BaseRequestHandler):
     def handle(self):
         try:
@@ -47,21 +43,17 @@ class _EchoHandler(socketserver.BaseRequestHandler):
                 self.request.sendall(data)
         except OSError:
             return
-
 class _EchoServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
-
     def __init__(self):
         self.lock = threading.Lock()
         self.received = []
         self.got_data = threading.Event()
         super().__init__(("127.0.0.1", 0), _EchoHandler)
         threading.Thread(target=self.serve_forever, args=(0.05,), daemon=True).start()
-
     def close(self):
         self.shutdown()
         self.server_close()
-
 class ScenarioDiscoveryTest(unittest.TestCase):
     def test_discovers_step01_scenarios(self):
         scenarios = discover_scenarios()
@@ -73,7 +65,6 @@ class ScenarioDiscoveryTest(unittest.TestCase):
             self.assertTrue(s.ci)
         ci_scenarios = [s for s in scenarios if s.ci]
         self.assertEqual([s.name for s in ci_scenarios], ["step01.old", "step01.blank", "step01.partition"])
-
     def test_qualify_cli_list_plain_and_json(self):
         proc = subprocess.run(
             [sys.executable, "-B", str(QUALIFY_PY), "--list"],
@@ -84,7 +75,6 @@ class ScenarioDiscoveryTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for expected in ("step01.old", "step01.blank", "step01.partition"):
             self.assertIn(expected, proc.stdout)
-
         proc_json = subprocess.run(
             [sys.executable, "-B", str(QUALIFY_PY), "--list", "--json", "--suite", "step01"],
             capture_output=True,
@@ -97,7 +87,6 @@ class ScenarioDiscoveryTest(unittest.TestCase):
             [item["name"] for item in parsed],
             ["step01.old", "step01.blank", "step01.partition"],
         )
-
     def test_auto_discovers_step_and_workload_modules_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -113,7 +102,6 @@ class ScenarioDiscoveryTest(unittest.TestCase):
             )
             (root / "helper_ignored.py").write_text("raise RuntimeError('should not be imported')\n", encoding="utf-8")
             (root / "_private_ignored.py").write_text("raise RuntimeError('should not be imported')\n", encoding="utf-8")
-
             discovered = discover_scenarios(root)
             self.assertEqual([s.name for s in discovered], ["step02.join", "workload.credits"])
             ci_only = select_scenarios(discovered, ci_only=True)
@@ -122,7 +110,6 @@ class ScenarioDiscoveryTest(unittest.TestCase):
             self.assertEqual([s.name for s in by_suite], ["workload.credits"])
             with self.assertRaises(ValueError):
                 select_scenarios(discovered, suites=["nonexistent"])
-
     def test_owner_loss_shim_exports_and_help(self):
         for symbol in ("Cluster", "Relay", "ServerError", "owner_loss", "partition", "main", "NODES", "TABLE", "HOST"):
             self.assertTrue(hasattr(owner_loss, symbol), symbol)
@@ -135,14 +122,12 @@ class ScenarioDiscoveryTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--case", proc.stdout)
         self.assertIn("partition", proc.stdout)
-
 class HarnessJournalTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.journal = Journal(self.root / "client.jsonl")
-
     def test_crud_outcomes_and_uncertain_agreement(self):
         self.journal.record(1, "v1", "ack", op_id="op-1", kind="insert", latency_ms=4.5)
         self.journal.record(2, "v2", "ack", op_id="op-2", kind="insert", latency_ms=6.0)
@@ -152,11 +137,9 @@ class HarnessJournalTest(unittest.TestCase):
         self.journal.record(2, "v2-maybe", "uncertain", op_id="op-6", kind="update", latency_ms=11.0)
         self.journal.record(4, "v4", "ack", op_id="op-7", kind="insert", latency_ms=5.0)
         self.journal.record(4, None, "ack", op_id="op-8", kind="delete", latency_ms=4.0)
-
         valid = [(1, "v1-next"), (2, "v2-maybe")]
         resolved = self.journal.check(valid)
         self.assertEqual(resolved[2], "v2-maybe")
-
         with self.assertRaises(AssertionError):
             self.journal.check([(1, "v1-next"), (2, "v2")])
         with self.assertRaises(AssertionError):
@@ -165,13 +148,11 @@ class HarnessJournalTest(unittest.TestCase):
             self.journal.check([(1, "v1-rejected"), (2, "v2-maybe")])
         with self.assertRaises(AssertionError):
             self.journal.check(valid + [(3, "v3")])
-
     def test_negative_controls_detect_missing_duplicate_and_altered_rows(self):
         self.journal.record(10, "alpha", "ack", latency_ms=5.0)
         self.journal.record(20, "beta", "ack", latency_ms=9.0)
         self.journal.record(30, "gamma", "rejected", latency_ms=1.5)
         self.journal.record(40, "delta", "uncertain", latency_ms=12.0)
-
         valid = [(10, "alpha"), (20, "beta")]
         controls = self.journal.verify_negative_controls(valid)
         self.assertEqual(
@@ -180,21 +161,17 @@ class HarnessJournalTest(unittest.TestCase):
         )
         self.assertTrue(all(controls.values()))
         self.assertEqual(self.journal.observed, {})
-
         class BrokenJournal(Journal):
             def check(self, rows, *, record_observed=True):
                 return {}
-
         broken = BrokenJournal(self.root / "broken.jsonl")
         broken.record(10, "alpha", "ack")
         with self.assertRaises(AssertionError):
             broken.verify_negative_controls([(10, "alpha")])
-
     def test_evidence_bundle_schema_and_latency_percentiles(self):
         empty = compute_latency_percentiles([])
         self.assertEqual(empty["count"], 0)
         self.assertIsNone(empty["p50_ms"])
-
         stats = compute_latency_percentiles([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0])
         self.assertEqual(stats["count"], 10)
         self.assertEqual(stats["min_ms"], 10.0)
@@ -202,11 +179,9 @@ class HarnessJournalTest(unittest.TestCase):
         self.assertEqual(stats["p95_ms"], 100.0)
         self.assertEqual(stats["p99_ms"], 100.0)
         self.assertEqual(stats["max_ms"], 100.0)
-
         self.journal.record(1, "one", "ack", latency_ms=12.5)
         self.journal.record(2, "two", "rejected", latency_ms=4.0)
         self.journal.event("owner lost", owner="node-1")
-
         bundle = EvidenceBundle.from_journal(
             "step01.old",
             self.journal,
@@ -233,7 +208,6 @@ class HarnessJournalTest(unittest.TestCase):
         self.assertEqual(loaded["operations"]["ack"], 1)
         self.assertEqual(loaded["operations"]["rejected"], 1)
         self.assertEqual(len(loaded["fault_timeline"]), 1)
-
 class RelayTest(unittest.TestCase):
     def setUp(self):
         self.echo = _EchoServer()
@@ -241,13 +215,11 @@ class RelayTest(unittest.TestCase):
         self.relay = Relay(self.echo.server_address[1])
         self.addCleanup(self.relay.close)
         self.relay_addr = self.relay.server_address
-
     def _roundtrip(self, payload, timeout=2.0):
         with socket.create_connection(self.relay_addr, timeout=timeout) as sock:
             sock.settimeout(timeout)
             sock.sendall(payload)
             return sock.recv(len(payload))
-
     def test_delay_hook_adds_latency_and_resets_cleanly(self):
         self.assertEqual(self._roundtrip(b"ping"), b"ping")
         self.relay.set_delay(80)
@@ -256,10 +228,8 @@ class RelayTest(unittest.TestCase):
         elapsed = time.monotonic() - started
         self.assertEqual(reply, b"slow-ping")
         self.assertGreaterEqual(elapsed, 0.08)
-
         self.relay.set_delay(0)
         self.assertEqual(self._roundtrip(b"fast-again"), b"fast-again")
-
     def test_drop_replies_delivers_request_upstream_but_withholds_reply(self):
         self.echo.got_data.clear()
         self.relay.set_drop_replies(True)
@@ -271,16 +241,13 @@ class RelayTest(unittest.TestCase):
                 sock.recv(64)
         self.assertIn(b"commit-me", self.echo.received)
         self.assertGreater(self.relay.dropped_reply_bytes, 0)
-
         self.relay.heal()
         self.assertEqual(self._roundtrip(b"healed"), b"healed")
-
     def test_cut_breaks_existing_and_new_connections_until_healed(self):
         with socket.create_connection(self.relay_addr, timeout=2.0) as sock:
             sock.settimeout(1.0)
             sock.sendall(b"before-cut")
             self.assertEqual(sock.recv(64), b"before-cut")
-
             self.relay.cut()
             try:
                 sock.sendall(b"after-cut")
@@ -288,7 +255,6 @@ class RelayTest(unittest.TestCase):
                 self.assertEqual(data, b"")
             except OSError:
                 pass
-
         with socket.create_connection(self.relay_addr, timeout=2.0) as fresh:
             fresh.settimeout(1.0)
             try:
@@ -297,17 +263,13 @@ class RelayTest(unittest.TestCase):
                 self.assertEqual(data, b"")
             except OSError:
                 pass
-
         self.relay.heal()
         self.assertEqual(self._roundtrip(b"after-heal"), b"after-heal")
-
     def test_pause_and_resume(self):
         self.relay.pause()
         result = []
-
         def worker():
             result.append(self._roundtrip(b"paused-msg", timeout=3.0))
-
         thread = threading.Thread(target=worker)
         thread.start()
         time.sleep(0.1)
@@ -315,13 +277,11 @@ class RelayTest(unittest.TestCase):
         self.relay.resume()
         thread.join(timeout=3.0)
         self.assertEqual(result, [b"paused-msg"])
-
 class FileLockTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.lock_path = Path(temp.name) / "chaos.lock"
-
     def test_nonblocking_and_timeout_contention_within_process(self):
         first = FileLock(self.lock_path)
         second = FileLock(self.lock_path, timeout=0)
@@ -332,7 +292,6 @@ class FileLockTest(unittest.TestCase):
                     pass
         with second:
             pass
-
     def test_cross_process_lock_blocks_and_releases(self):
         holder_code = (
             "import sys\n"
@@ -352,24 +311,20 @@ class FileLockTest(unittest.TestCase):
             try:
                 ready = child.stdout.readline().strip()
                 self.assertEqual(ready, "LOCKED")
-
                 contender = FileLock(self.lock_path, timeout=0.15, poll_interval=0.02)
                 with self.assertRaises(LockTimeoutError):
                     with contender:
                         pass
-
                 child.stdin.write("release\n")
                 child.stdin.flush()
                 child.stdin.close()
                 self.assertEqual(child.wait(timeout=5), 0)
-
                 with FileLock(self.lock_path, timeout=2.0, poll_interval=0.02):
                     pass
             finally:
                 if child.poll() is None:
                     child.kill()
                     child.wait(timeout=5)
-
 class ClusterConfigTest(unittest.TestCase):
     def test_parameterized_nodes_regions_witnesses_and_handle_retention(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -396,24 +351,19 @@ class ClusterConfigTest(unittest.TestCase):
                 meta = cluster.topology_metadata()
                 self.assertEqual(meta["replication_factor"], 2)
                 self.assertEqual(meta["witnesses"], ["n3"])
-
                 class _FakeChild:
                     def __init__(self):
                         self.killed = False
                         self.waited = False
-
                     def poll(self):
                         return None if not self.waited else 0
-
                     def kill(self):
                         self.killed = True
-
                     def wait(self, timeout=None):
                         if not self.waited:
                             self.waited = True
                             raise subprocess.TimeoutExpired("fake", timeout)
                         return 0
-
                 fake = _FakeChild()
                 cluster.children["n1"] = fake
                 with self.assertRaises(subprocess.TimeoutExpired):
@@ -422,6 +372,5 @@ class ClusterConfigTest(unittest.TestCase):
                 self.assertIn("n1", cluster.children)
                 cluster.stop("n1")
                 self.assertNotIn("n1", cluster.children)
-
 if __name__ == "__main__":
     unittest.main()

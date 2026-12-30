@@ -2,8 +2,8 @@ use reddb_rql::ast::{PolicyPrincipalRef, QueryExpr};
 use reddb_rql::Parser;
 
 fn parse(sql: &str) -> QueryExpr {
-    let mut p = Parser::new(sql).expect("parser construct");
-    p.parse().expect("parse")
+    let mut p = Parser::new(sql).expect("");
+    p.parse().expect("")
 }
 
 #[test]
@@ -16,7 +16,7 @@ fn create_iam_policy_parses() {
             assert_eq!(id, "p1");
             assert!(body.contains("\"id\":\"p1\""));
         }
-        other => panic!("expected CreateIamPolicy, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -25,7 +25,7 @@ fn drop_iam_policy_parses() {
     let expr = parse("DROP POLICY 'p1'");
     match expr {
         QueryExpr::DropIamPolicy { id } => assert_eq!(id, "p1"),
-        other => panic!("expected DropIamPolicy, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -43,10 +43,10 @@ fn attach_policy_to_user_parses() {
                     assert_eq!(u.username, "alice");
                     assert!(u.tenant.is_none());
                 }
-                other => panic!("expected user principal, got {other:?}"),
+                other => panic!("{other:?}"),
             }
         }
-        other => panic!("expected AttachPolicy, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -61,10 +61,10 @@ fn attach_policy_to_group_parses() {
             assert_eq!(policy_id, "p1");
             match principal {
                 PolicyPrincipalRef::Group(g) => assert_eq!(g, "analysts"),
-                other => panic!("expected group principal, got {other:?}"),
+                other => panic!("{other:?}"),
             }
         }
-        other => panic!("expected AttachPolicy, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -74,7 +74,7 @@ fn detach_policy_parses() {
     matches!(expr, QueryExpr::DetachPolicy { .. });
     match expr {
         QueryExpr::DetachPolicy { policy_id, .. } => assert_eq!(policy_id, "p1"),
-        other => panic!("expected DetachPolicy, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -93,7 +93,7 @@ fn show_policies_for_user_parses() {
         } => {
             assert_eq!(u.username, "alice");
         }
-        other => panic!("expected ShowPolicies(User), got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -117,7 +117,7 @@ fn simulate_parses() {
             assert_eq!(resource.kind, "table");
             assert_eq!(resource.name, "public.orders");
         }
-        other => panic!("expected SimulatePolicy, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -129,7 +129,7 @@ fn migrate_policy_mode_parses_basic() {
             assert_eq!(target, "policy_only");
             assert!(!dry_run);
         }
-        other => panic!("expected MigratePolicyMode, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -141,6 +141,6 @@ fn migrate_policy_mode_parses_dry_run() {
             assert_eq!(target, "policy_only");
             assert!(dry_run);
         }
-        other => panic!("expected MigratePolicyMode(DRY RUN), got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }

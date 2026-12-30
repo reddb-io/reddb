@@ -9,7 +9,6 @@ use reddb_types::Value;
 fn document_body_param_bound_string_is_rejected() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT issue1721_events");
-
     let err = rt
         .execute_query_with_params(
             "INSERT INTO issue1721_events DOCUMENT VALUES ($1)",
@@ -17,10 +16,7 @@ fn document_body_param_bound_string_is_rejected() {
         )
         .expect_err("a parameter-bound string body must be rejected, not coerced");
     let message = err.to_string();
-    assert!(
-        message.contains("JSON_PARSE"),
-        "error should point at JSON_PARSE, got: {message}"
-    );
+    assert!(message.contains("JSON_PARSE"));
 }
 
 #[test]
@@ -34,13 +30,9 @@ fn document_body_via_json_parse_is_accepted() {
 fn json_column_string_literal_is_rejected() {
     let rt = runtime();
     rt.exec("CREATE TABLE issue1721_things (id INTEGER, payload JSON)");
-
     let err = rt.exec_err("INSERT INTO issue1721_things (id, payload) VALUES (1, '{\"a\":1}')");
     let message = err.to_string();
-    assert!(
-        message.contains("JSON_PARSE"),
-        "error should point at JSON_PARSE, got: {message}"
-    );
+    assert!(message.contains("JSON_PARSE"));
 }
 
 #[test]

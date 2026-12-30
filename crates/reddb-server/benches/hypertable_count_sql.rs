@@ -73,7 +73,6 @@ fn main() {
         .with_memory_budget(64 << 20)
         .with_auto_checkpoint(0);
     load_fixture(&options);
-
     for (window, start, end, expected) in [
         ("empty", 25_000, HOUR_NS - 1, 0),
         ("narrow", 12_345, 12_444, 100),

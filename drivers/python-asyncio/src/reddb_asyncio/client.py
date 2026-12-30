@@ -6,12 +6,9 @@ async surface: ``query``, ``insert``, ``bulk_insert``, ``get``,
 to whichever underlying client :func:`connect` chose for the given
 URI.
 """
-
 from __future__ import annotations
-
 from typing import Any
 from dataclasses import replace
-
 from .documents import DocumentClient
 from .errors import RedDBError, UnsupportedScheme
 from .http import HttpClient
@@ -29,9 +26,7 @@ from .secrets import SecretsClient
 from .redwire import RedwireClient, RedwireOptions
 from .url import ParsedUri, parse_uri, refuse_tls_files_without_tls
 from .routing import RoutingClient, endpoint
-
 __all__ = ["connect", "Reddb", "KvClient", "DocumentClient", "QueueClient", "SecretsClient"]
-
 async def connect(uri: str, **opts: Any) -> "Reddb":
     """Connect to a RedDB instance.
 
@@ -51,7 +46,6 @@ async def connect(uri: str, **opts: Any) -> "Reddb":
     not supported here — install the maturin ``reddb`` package for
     that.
     """
-
     parsed = parse_uri(uri)
     if parsed.kind == "embedded":
         raise NotImplementedError(
@@ -59,18 +53,15 @@ async def connect(uri: str, **opts: Any) -> "Reddb":
             "maturin `reddb` package for in-process databases."
         )
     refuse_tls_files_without_tls(parsed.kind, opts)
-
     protocol = {"redwire": "red", "redwire-tls": "reds"}.get(parsed.kind, parsed.kind)
     host = f"[{parsed.host}]" if ":" in (parsed.host or "") else parsed.host
     seed = endpoint(f"{protocol}://{host}:{parsed.port}{parsed.path or ''}", protocol)
     if not seed:
         raise UnsupportedScheme(f"unhandled URI kind: {parsed.kind!r}")
-
     async def dial(address: str) -> Any:
         target = parse_uri(address)
         target = replace(parsed, host=target.host, port=target.port, path=target.path)
         return (await _connect_direct(target, **opts)).transport
-
     initial = await dial(seed)
     router = RoutingClient(seed, initial, dial, protocol,
                            parsed.params.get("route", "").lower() == "primary")
@@ -79,14 +70,12 @@ async def connect(uri: str, **opts: Any) -> "Reddb":
     except BaseException:
         await router.close()
         raise
-
 async def _connect_direct(parsed: ParsedUri, **opts: Any) -> "Reddb":
     if parsed.kind in ("redwire", "redwire-tls"):
         return await _connect_redwire(parsed, **opts)
     if parsed.kind in ("http", "https"):
         return await _connect_http(parsed, **opts)
     raise UnsupportedScheme(f"unhandled URI kind: {parsed.kind!r}")
-
 async def _connect_redwire(parsed: ParsedUri, **opts: Any) -> "Reddb":
     auth_choice = opts.get("auth") or parsed.auth or _default_auth_for(parsed, opts)
     rw_opts = RedwireOptions(
@@ -106,7 +95,6 @@ async def _connect_redwire(parsed: ParsedUri, **opts: Any) -> "Reddb":
     )
     client = await RedwireClient.connect(rw_opts)
     return Reddb(_RedwireAdapter(client))
-
 async def _connect_http(parsed: ParsedUri, **opts: Any) -> "Reddb":
     host = f"[{parsed.host}]" if ":" in (parsed.host or "") else parsed.host
     base = f"{parsed.kind}://{host}:{parsed.port}{parsed.path or ''}"
@@ -130,7 +118,6 @@ async def _connect_http(parsed: ParsedUri, **opts: Any) -> "Reddb":
             opts.get("password") or parsed.password or "",
         )
     return Reddb(client)
-
 def _default_auth_for(parsed: ParsedUri, opts: dict[str, Any]) -> str:
     if opts.get("token") or parsed.token:
         return "bearer"
@@ -139,69 +126,51 @@ def _default_auth_for(parsed: ParsedUri, opts: dict[str, Any]) -> str:
     ):
         return "scram"
     return "anonymous"
-
 class _RedwireAdapter:
     """Wraps :class:`RedwireClient` so :class:`Reddb` can speak to either."""
-
     def __init__(self, client: RedwireClient) -> None:
         self._client = client
-
     async def topology(self, protocol: str) -> Any:
         return await self._client.topology(protocol)
-
     async def query(self, sql: str, params: list[Any] | None = None) -> dict[str, Any]:
         return await self._client.query(sql, params)
-
     async def execute(self, sql: str, params: list[Any] | None = None) -> dict[str, Any]:
         return await self.query(sql, params)
-
     async def insert(self, collection: str, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._client.insert(collection, payload)
-
     async def bulk_insert(self, collection: str, payloads: list[dict[str, Any]]) -> dict[str, Any]:
         return await self._client.bulk_insert(collection, payloads)
-
     async def get(self, collection: str, doc_id: str) -> dict[str, Any]:
         return await self._client.get(collection, doc_id)
-
     async def delete(self, collection: str, doc_id: str) -> dict[str, Any]:
         return await self._client.delete(collection, doc_id)
-
     async def ping(self) -> dict[str, Any]:
         await self._client.ping()
         return {"ok": True}
-
     async def close(self) -> None:
         await self._client.close()
-
     @property
     def session(self) -> dict[str, Any]:
         return self._client.session
-
 class Reddb:
     """Transport-agnostic handle returned by :func:`connect`.
 
     All methods are async. Use :meth:`close` (or ``async with``) to
     release the underlying socket.
     """
-
     def __init__(self, transport: Any) -> None:
         self._t = transport
         self.kv = KvClient(transport)
         self.documents = DocumentClient(self)
         self.queue = QueueClient(transport)
-
     def secrets(self, collection: str) -> SecretsClient:
         if not collection:
             raise RedDBError("secrets(collection) requires a non-empty collection", code="INVALID_ARGUMENT")
         return SecretsClient(self._t, collection)
-
     async def __aenter__(self) -> "Reddb":
         return self
-
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
-
     async def query(
         self,
         sql: str,
@@ -209,25 +178,21 @@ class Reddb:
     ) -> dict[str, Any]:
         normalized = normalize_params(params)
         return await self._t.query(sql, normalized if normalized else None)
-
     async def execute(
         self,
         sql: str,
         params: list[Any] | tuple[Any, ...] | None = None,
     ) -> dict[str, Any]:
         return await self.query(sql, params)
-
     async def query_with_options(self, sql: str, options: dict[str, Any],
                                  params: list[Any] | tuple[Any, ...] | None = None) -> dict[str, Any]:
         method = getattr(self._t, "query_with_options", None)
         if method is None:
             raise RedDBError("unsupported read consistency", code="CONSISTENCY_UNSUPPORTED")
         return await method(sql, options, normalize_params(params) or None)
-
     async def insert(self, collection: str, payload: dict[str, Any]) -> dict[str, Any]:
         result = await self._t.insert(collection, payload)
         return _normalize_insert(result)
-
     async def bulk_insert(self, collection: str, payloads: list[dict[str, Any]]) -> dict[str, Any]:
         if not payloads:
             raise RedDBError(
@@ -236,7 +201,6 @@ class Reddb:
             )
         result = await self._t.bulk_insert(collection, payloads)
         return _normalize_bulk_insert(result, len(payloads))
-
     async def exists(self, collection: str, rid: Any) -> dict[str, bool]:
         try:
             result = await self._t.get(collection, str(rid))
@@ -249,7 +213,6 @@ class Reddb:
             entity = result.get("entity", result)
             return {"exists": entity is not None and entity != {}}
         return {"exists": result is not None}
-
     async def transaction(self, callback: Any) -> Any:
         if not callable(callback):
             raise RedDBError(
@@ -267,24 +230,18 @@ class Reddb:
             except Exception:
                 pass
             raise
-
     async def get(self, collection: str, doc_id: str) -> dict[str, Any]:
         return await self._t.get(collection, doc_id)
-
     async def delete(self, collection: str, doc_id: str) -> dict[str, Any]:
         return await self._t.delete(collection, doc_id)
-
     async def ping(self) -> dict[str, Any]:
         return await self._t.ping()
-
     async def close(self) -> None:
         await self._t.close()
-
     @property
     def transport(self) -> Any:
         """Underlying transport handle (RedwireClient / HttpClient)."""
         return self._t
-
 def _normalize_insert(result: Any) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise RedDBError(
@@ -302,7 +259,6 @@ def _normalize_insert(result: Any) -> dict[str, Any]:
     out.setdefault("id", rid)
     out.setdefault("affected", 1)
     return out
-
 def _normalize_bulk_insert(result: Any, expected: int) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise RedDBError(

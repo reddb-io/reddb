@@ -26,11 +26,10 @@ fn mixed_width_leaf_split_preserves_all_values() {
             })
             .collect();
         if bulk {
-            tree.bulk_insert_sorted(&records)
-                .expect("mixed-width bulk split");
+            tree.bulk_insert_sorted(&records).expect("");
         } else {
             for (key, value) in &records {
-                tree.insert(key, value).expect("mixed-width single split");
+                tree.insert(key, value).expect("");
             }
         }
         pager.sync().unwrap();

@@ -81,11 +81,11 @@ const CORPUS: &[Restaurant] = &[
 ];
 
 fn runtime(indexed: bool) -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE VECTOR restaurants DIM 2 METRIC cosine");
     for row in CORPUS {
         rt.execute_query(&insert_sql(row)).unwrap_or_else(|err| {
-            panic!("insert {} should succeed: {err:?}", row.content);
+            panic!("{} {err:?}", row.content);
         });
     }
     if indexed {
@@ -123,13 +123,11 @@ fn geo_query(limit: usize) -> String {
 }
 
 fn hit_names(rt: &RedDBRuntime, sql: &str) -> Vec<String> {
-    rt.exec(sql)
-        .result
-        .records
+    rt.rows(sql)
         .iter()
         .map(|record| match record.get("content") {
             Some(Value::Text(value)) => value.to_string(),
-            other => panic!("expected content text, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
@@ -179,10 +177,8 @@ fn vector_geo_radius_filter_scores_only_entities_inside_radius() {
     let expected = exhaustive_oracle(2);
     let full_scan = runtime(false);
     let indexed = runtime(true);
-
     let full_scan_hits = hit_names(&full_scan, &geo_query(2));
     let indexed_hits = hit_names(&indexed, &geo_query(2));
-
     assert_eq!(full_scan_hits, expected);
     assert_eq!(indexed_hits, full_scan_hits);
     assert!(!full_scan_hits.contains(&"missing-perfect".to_string()));

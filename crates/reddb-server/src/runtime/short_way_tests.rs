@@ -1,3 +1,4 @@
+use crate::storage::profile::StorageDeployPreset;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -45,7 +46,6 @@ impl Client {
             _ => [true, true],
         }
     }
-
     async fn run(&mut self, sql: &str, values: &[i64]) {
         let list = values.iter().map(i64::to_string).collect::<Vec<_>>();
         let list = list.join(",");
@@ -61,7 +61,7 @@ impl Client {
                     format!(r#"{{"query":"{sql}","params":[{list}]}}"#)
                 };
                 let answer = server.handle_query(body.into_bytes());
-                assert_eq!(answer.status, 200, "{sql}");
+                assert_eq!(answer.status, 200);
             }
             Self::Grpc(client) => {
                 let params = values
@@ -100,16 +100,16 @@ impl Client {
                     (MessageKind::QueryWithParams, payload)
                 };
                 let answer = redwire(stream, kind, payload).await;
-                assert_eq!(answer.kind, MessageKind::Result, "{sql}");
+                assert_eq!(answer.kind, MessageKind::Result);
             }
             Self::RedWirePrepared(stream) => {
                 let payload = encode_prepare_payload(1, sql).unwrap();
                 let answer = redwire(stream, MessageKind::Prepare, payload).await;
-                assert_eq!(answer.kind, MessageKind::PreparedOk, "{sql}");
+                assert_eq!(answer.kind, MessageKind::PreparedOk);
                 let values: Vec<_> = values.iter().copied().map(WireValue::I64).collect();
                 let payload = encode_execute_prepared_payload(1, &values).unwrap();
                 let answer = redwire(stream, MessageKind::ExecutePrepared, payload).await;
-                assert_eq!(answer.kind, MessageKind::Result, "{sql}");
+                assert_eq!(answer.kind, MessageKind::Result);
             }
             Self::PgSimple(stream) => {
                 assert!(values.is_empty());
@@ -155,7 +155,7 @@ fn stdio(session: &mut EmbeddedRpcSession, method: &str, params: &str) -> crate:
     let line = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{{{params}}}}}"#);
     let (answer, _) = session.handle(&line);
     let parsed: crate::json::Value = crate::json::from_str(&answer).unwrap();
-    assert!(parsed.get("result").is_some(), "{line}: {answer}");
+    assert!(parsed.get("result").is_some());
     parsed
 }
 
@@ -194,7 +194,7 @@ async fn pg_ready(stream: &mut TcpStream, sql: &str) {
         let length = stream.read_u32().await.unwrap();
         let mut body = vec![0; length as usize - 4];
         stream.read_exact(&mut body).await.unwrap();
-        assert_ne!(tag, b'E', "{sql}: {}", String::from_utf8_lossy(&body));
+        assert_ne!(tag, b'E');
         if tag == b'Z' {
             return;
         }
@@ -235,14 +235,12 @@ async fn clients(runtime: &Arc<RedDBRuntime>) -> Vec<(&'static str, Client)> {
     let grpc = RedDbClient::connect(format!("http://{grpc}"))
         .await
         .unwrap();
-
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let wire = listener.local_addr().unwrap();
     let served = Arc::clone(runtime);
     tokio::spawn(async move {
         let _ = crate::wire::redwire::start_redwire_listener_on(listener, served).await;
     });
-
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pg = listener.local_addr().unwrap();
     let served = Arc::clone(runtime);
@@ -253,7 +251,6 @@ async fn clients(runtime: &Arc<RedDBRuntime>) -> Vec<(&'static str, Client)> {
     tokio::spawn(async move {
         let _ = crate::wire::postgres::start_pg_wire_listener_on(listener, config, served).await;
     });
-
     let http = crate::server::RedDBServer::new(runtime.as_ref().clone());
     let session = || EmbeddedRpcSession::new(Arc::clone(runtime));
     vec![
@@ -356,8 +353,7 @@ async fn missed(server: &str, runtime: Arc<RedDBRuntime>) -> Vec<String> {
         let forms = client.forms().into_iter().filter(|sends| *sends).count();
         assert_eq!(
             number(&runtime, &sql),
-            Some(Value::Integer(TIMES * forms as i64)),
-            "{name}"
+            Some(Value::Integer(TIMES * forms as i64))
         );
     }
     missed
@@ -369,7 +365,7 @@ fn left_out(missed: &str) -> bool {
 
 #[test]
 fn an_update_with_its_values_in_the_text_takes_the_short_way() {
-    let runtime = RedDBRuntime::in_memory().unwrap();
+    let runtime = RedDBRuntime::mem();
     for table in ["short", "long"] {
         for sql in [
             format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)"),
@@ -405,13 +401,13 @@ fn an_update_with_its_values_in_the_text_takes_the_short_way() {
     ] {
         let before = counted(&runtime)[0];
         let changed = runtime.execute_query(&format!("UPDATE short SET {set} WHERE id = 1"));
-        assert_eq!(counted(&runtime)[0] - before, u64::from(short), "{set}");
+        assert_eq!(counted(&runtime)[0] - before, u64::from(short));
         let sql = format!("UPDATE long SET {set} WHERE id IN (1)");
         let before = counted(&runtime)[0];
         let expected = runtime.execute_query(&sql);
-        assert_eq!(counted(&runtime)[0], before, "{sql}");
-        assert_eq!(changed.is_ok(), expected.is_ok(), "{set}");
-        assert_eq!(rows("short"), rows("long"), "{set}");
+        assert_eq!(counted(&runtime)[0], before);
+        assert_eq!(changed.is_ok(), expected.is_ok());
+        assert_eq!(rows("short"), rows("long"));
     }
     let before = plans();
     for n in 0..600 {
@@ -421,7 +417,7 @@ fn an_update_with_its_values_in_the_text_takes_the_short_way() {
             runtime.exec(&sql);
         }
     }
-    assert!(plans() <= before + 2, "a plan for every value");
+    assert!(plans() <= before + 2);
     assert_eq!(rows("short"), rows("long"));
     assert_eq!(
         rows("short")[1][1],
@@ -436,28 +432,26 @@ async fn every_client_reaches_the_short_ways_of_a_single_server() {
     let runtime = Arc::new(RedDBRuntime::with_options(options).unwrap());
     let missed = missed("single server", runtime).await;
     let missed: Vec<_> = missed.into_iter().filter(|way| !left_out(way)).collect();
-    assert!(missed.is_empty(), "{missed:#?}");
+    assert!(missed.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_client_reaches_the_short_ways_of_a_primary() {
     let directory = tempfile::tempdir().unwrap();
     let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
-        .with_storage_profile(
-            crate::storage::profile::StorageDeployPreset::PrimaryReplicaProductionHa.selection(),
-        )
+        .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
         .unwrap()
         .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
         .with_replication(crate::replication::ReplicationConfig::primary());
     let runtime = Arc::new(RedDBRuntime::with_options(options).unwrap());
     let missed = missed("primary", runtime).await;
     let missed: Vec<_> = missed.into_iter().filter(|way| !left_out(way)).collect();
-    assert!(missed.is_empty(), "{missed:#?}");
+    assert!(missed.is_empty());
 }
 
 #[tokio::test]
 async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
-    let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
+    let runtime = Arc::new(RedDBRuntime::mem());
     for table in ["open", "guarded"] {
         for sql in [
             format!("CREATE TABLE {table} (id INTEGER PRIMARY KEY, n INTEGER)"),
@@ -510,7 +504,7 @@ async fn a_read_with_a_login_or_a_row_policy_keeps_the_long_way() {
             super::impl_core::clear_current_auth_identity();
             let after = counted(&runtime);
             let took = [0, 1, 2].map(|way| after[way] - before[way]);
-            assert_eq!(took, short, "{name}, {table}, login: {login}");
+            assert_eq!(took, short);
         }
     }
     runtime.exec("ALTER TABLE guarded DISABLE ROW LEVEL SECURITY");

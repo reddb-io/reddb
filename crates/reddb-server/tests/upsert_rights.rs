@@ -14,7 +14,7 @@ const NOTE: &str = "DO UPDATE SET note = EXCLUDED.note";
 const SALARY: &str = "DO UPDATE SET note = EXCLUDED.note, salary = EXCLUDED.salary";
 
 fn runtime() -> (RedDBRuntime, Arc<AuthStore>) {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     root(
         &runtime,
         &[
@@ -39,7 +39,7 @@ fn runtime() -> (RedDBRuntime, Arc<AuthStore>) {
         ),
         ("reader", r#""select","insert","update""#, ""),
     ] {
-        store.create_user(user, "p", Role::Write).expect("user");
+        store.create_user(user, "p", Role::Write).expect("");
         let policy = format!(
             r#"{{"id":"{user}","version":1,"statements":[
                 {{"effect":"allow","actions":["select"],"resources":["table:src"]}},
@@ -47,13 +47,13 @@ fn runtime() -> (RedDBRuntime, Arc<AuthStore>) {
                   "resources":["database:*","collection:*","table:*"]}}{denied}]}}"#
         );
         store
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach policy");
+            .expect("");
     }
-    store.create_user("role", "p", Role::Write).expect("user");
+    store.create_user("role", "p", Role::Write).expect("");
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(Arc::clone(&store));
     (runtime, store)
@@ -118,30 +118,22 @@ fn an_upsert_needs_the_rights_of_the_update() {
         let before = stored(&runtime);
         for (existing, new) in upserts(1, action).iter().zip(&upserts(9, action)) {
             let answers = [existing, new].map(|sql| run(&runtime, user, sql).map(drop));
-            assert_eq!(answers[0], answers[1], "{user}: {existing}");
+            assert_eq!(answers[0], answers[1]);
             match &answers[0] {
-                Ok(()) => assert!(allowed, "{user} is not refused: {existing}"),
-                Err(error) => assert!(
-                    !allowed && error.contains("denied"),
-                    "{user}: {existing}: {error}"
-                ),
+                Ok(()) => assert!(allowed),
+                Err(error) => assert!(!allowed && error.contains("denied")),
             }
         }
         let after = stored(&runtime);
-        assert_eq!(after.len(), if allowed { 4 } else { 2 }, "{user} {action}");
-        assert_eq!(after == before, !allowed, "{user} {action}: {after:?}");
-
+        assert_eq!(after.len(), if allowed { 4 } else { 2 });
+        assert_eq!(after == before, !allowed);
         let Some((_, assignments)) = action.split_once(" SET ") else {
             continue;
         };
         let assignments = assignments.replace("EXCLUDED.", "");
         for collection in ["pay", "docs"] {
             let update = format!("UPDATE {collection} SET {assignments} WHERE id = 1");
-            assert_eq!(
-                run(&runtime, user, &update).is_ok(),
-                allowed,
-                "{user}: {update}"
-            );
+            assert_eq!(run(&runtime, user, &update).is_ok(), allowed);
         }
     }
 }
@@ -154,7 +146,7 @@ fn an_upsert_from_a_select_needs_the_rights_of_the_update() {
         "INSERT INTO pay (id, note) SELECT s_id AS id, s_note AS note FROM src ON CONFLICT (id) {NOTE}"
     );
     let refusal = run(&runtime, "inserter", &sql).map(drop).expect_err(&sql);
-    assert!(refusal.contains("denied"), "{refusal}");
+    assert!(refusal.contains("denied"));
     assert_eq!(stored(&runtime), before);
     run(&runtime, "editor", &sql).expect(&sql);
     assert_ne!(stored(&runtime), before);
@@ -168,7 +160,7 @@ fn an_upsert_that_returns_the_row_needs_the_right_to_read_it() {
         for id in [1, 9] {
             for sql in upserts(id, &format!("{NOTE} {returning}")) {
                 let refusal = run(&runtime, "editor", &sql).map(drop).expect_err(&sql);
-                assert!(refusal.contains("denied"), "{sql}: {refusal}");
+                assert!(refusal.contains("denied"));
             }
         }
     }
@@ -176,7 +168,7 @@ fn an_upsert_that_returns_the_row_needs_the_right_to_read_it() {
     for sql in upserts(1, &format!("{NOTE} RETURNING salary")) {
         let returned = run(&runtime, "reader", &sql).expect(&sql);
         let salary = format!("{:?}", returned.result.records[0].get("salary"));
-        assert!(salary.contains("9000"), "{sql}: {salary}");
+        assert!(salary.contains("9000"));
     }
 }
 
@@ -188,8 +180,7 @@ fn an_upsert_follows_the_update_where_roles_decide() {
         let update = format!("UPDATE {collection} SET note = 'new' WHERE id = 1");
         assert_eq!(
             run(&runtime, "role", upsert).is_ok(),
-            run(&runtime, "role", &update).is_ok(),
-            "{upsert}"
+            run(&runtime, "role", &update).is_ok()
         );
     }
 }
@@ -216,32 +207,20 @@ fn an_upsert_of_an_updated_document_obeys_row_policies_and_masks() {
             r#"INSERT INTO mail DOCUMENT VALUES ({{"id":{id},"owner":"reader","note":"d","email":"z"}}) ON CONFLICT (id) DO UPDATE SET note = {value} RETURNING id, note, email"#
         )
     };
-
-    let own = run(&runtime, "reader", &upsert(1, "EXCLUDED.note")).expect("own document");
+    let own = run(&runtime, "reader", &upsert(1, "EXCLUDED.note")).expect("");
     assert_eq!(own.affected_rows, 1);
     let shown = format!("{:?}", own.result.records[0].get("email"));
-    assert!(
-        shown.contains("***") && !shown.contains("alice@example.com"),
-        "{shown}"
-    );
-    let other = run(&runtime, "reader", &upsert(2, "EXCLUDED.note")).expect("other document");
+    assert!(shown.contains("***") && !shown.contains("alice@example.com"));
+    let other = run(&runtime, "reader", &upsert(2, "EXCLUDED.note")).expect("");
     assert_eq!(other.affected_rows, 0);
-    assert!(
-        other.result.records.is_empty(),
-        "{:?}",
-        other.result.records
-    );
+    assert!(other.result.records.is_empty());
     let copy = run(&runtime, "reader", &upsert(1, "mail.email")).map(drop);
-    assert!(
-        copy.as_ref().is_err_and(|error| error.contains("masked")),
-        "{copy:?}"
-    );
-
+    assert!(copy.as_ref().is_err_and(|error| error.contains("masked")));
     root(&runtime, &["ALTER TABLE mail DISABLE ROW LEVEL SECURITY"]);
     for (id, note) in [(1, "d"), (2, "c")] {
         let found = runtime.exec(&format!(
             "SELECT id FROM mail WHERE id = {id} AND note = '{note}'"
         ));
-        assert_eq!(found.result.records.len(), 1, "{id} {note}");
+        assert_eq!(found.result.records.len(), 1);
     }
 }

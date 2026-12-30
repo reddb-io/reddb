@@ -68,9 +68,7 @@ pub fn recover_and_check(dir: &Path) -> Result<RecoveryReport, RecoveryError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(RecoveryError::WalUnreadable(err.to_string())),
     };
-
     let (records, last_committed, torn_tail) = scan_wal_prefix(&wal_bytes)?;
-
     let sb_bytes = read_optional(&dir.join(SUPERBLOCK_FILE_NAME));
     let recovered_sb = superblock::recover(&sb_bytes);
     if sb_bytes.len() >= SUPERBLOCK_BYTES && recovered_sb.is_none() {
@@ -84,7 +82,6 @@ pub fn recover_and_check(dir: &Path) -> Result<RecoveryReport, RecoveryError> {
             });
         }
     }
-
     Ok(RecoveryReport {
         records_recovered: records,
         last_committed_lsn: last_committed,
@@ -104,16 +101,13 @@ fn scan_wal_prefix(bytes: &[u8]) -> Result<(u64, u64, u64), RecoveryError> {
         Ok(h) => h.version,
         Err(_) => return Ok((0, 0, bytes.len() as u64)),
     };
-
     let mut cursor = Cursor::new(bytes);
     cursor.set_position(WAL_FILE_HEADER_BYTES as u64);
-
     let mut records = 0u64;
     let mut last_committed = 0u64;
     let mut prev_begin = 0u64;
     let mut open_tx: Option<u64> = None;
     let mut last_valid_end = WAL_FILE_HEADER_BYTES as u64;
-
     loop {
         let record_start = usize::try_from(cursor.position())
             .map_err(|error| RecoveryError::WalUnreadable(error.to_string()))?;
@@ -134,12 +128,10 @@ fn scan_wal_prefix(bytes: &[u8]) -> Result<(u64, u64, u64), RecoveryError> {
             }
         }
     }
-
     let torn_tail = bytes.len() as u64 - last_valid_end;
     if torn_tail > 0 {
         ensure_no_record_after_tear(bytes, last_valid_end, version)?;
     }
-
     Ok((records, last_committed, torn_tail))
 }
 
@@ -232,7 +224,6 @@ fn read_optional(path: &Path) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::wal_workload::run_wal_workload;
-
     #[test]
     fn ownership_records_are_not_accepted_as_a_recovered_wal_prefix() {
         let directory = tempfile::tempdir().unwrap();
@@ -253,7 +244,6 @@ mod tests {
             assert!(crate::value_equivalence::recover_committed_values(directory.path()).is_err());
         }
     }
-
     #[test]
     fn fault_free_run_recovers_everything() {
         let dir = tempfile::tempdir().unwrap();
@@ -267,7 +257,6 @@ mod tests {
             Some(outcome.last_committed_lsn)
         );
     }
-
     #[test]
     fn empty_dir_is_clean_genesis() {
         let dir = tempfile::tempdir().unwrap();
@@ -276,7 +265,6 @@ mod tests {
         assert_eq!(report.last_committed_lsn, 0);
         assert_eq!(report.superblock_generation, None);
     }
-
     #[test]
     fn torn_tail_is_discarded_and_prefix_holds() {
         let dir = tempfile::tempdir().unwrap();
@@ -290,7 +278,6 @@ mod tests {
         assert!(report.torn_tail_bytes > 0);
         assert!(report.last_committed_lsn <= full_committed);
     }
-
     #[test]
     fn superblock_ahead_of_wal_is_rejected() {
         let dir = tempfile::tempdir().unwrap();

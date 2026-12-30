@@ -2,6 +2,16 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::cast_possible_truncation)]
 
+#[allow(unused_macros)]
+macro_rules! bail_if {
+    ($cond:expr, $err:expr $(,)?) => {
+        if $cond {
+            return Err($err);
+        }
+    };
+}
+pub(crate) use bail_if;
+
 pub mod auth;
 pub mod conn_string;
 pub mod edge_sync;

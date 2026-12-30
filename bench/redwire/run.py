@@ -19,16 +19,12 @@ import time
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
-
-
 def sha256(path):
     with path.open("rb") as handle:
         digest = hashlib.sha256()
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
         return digest.hexdigest()
-
-
 def stop_worker(child):
     if child.poll() is None:
         child.terminate()
@@ -37,8 +33,6 @@ def stop_worker(child):
     except subprocess.TimeoutExpired:
         child.kill()
         child.wait()
-
-
 def start_worker(stack, root, number, binary, secret, stderr=None):
     directory = root / str(number)
     directory.mkdir()
@@ -55,8 +49,6 @@ def start_worker(stack, root, number, binary, secret, stderr=None):
             raise RuntimeError(f"Worker {number} did not start, exit={child.poll()}")
         time.sleep(0.05)
     return json.loads(ready.read_text())
-
-
 def login(endpoint, tenant, secret):
     conn = http.client.HTTPConnection(endpoint, timeout=15)
     try:
@@ -69,8 +61,6 @@ def login(endpoint, tenant, secret):
         return json.load(reply)["access_token"]
     finally:
         conn.close()
-
-
 def measure_cluster(server, client, counts, warmup, duration, worker_log_dir=None,
                     logins_per_tenant=1):
     secret = secrets.token_hex(32)
@@ -108,8 +98,6 @@ def measure_cluster(server, client, counts, warmup, duration, worker_log_dir=Non
                 raise RuntimeError("Incomplete worker counts")
             runs.append(result)
         return runs
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("before", type=Path)
@@ -165,7 +153,5 @@ def main():
         summary[str(count)] = group
     report["median_across_rounds"] = summary
     args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
-
 if __name__ == "__main__":
     main()

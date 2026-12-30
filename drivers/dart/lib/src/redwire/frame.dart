@@ -1,18 +1,11 @@
 import 'dart:typed_data';
-
 import '../errors.dart';
 import 'codec.dart' show ZstdCodec;
-
 const int MAGIC = 0xFE;
-
 const int SUPPORTED_VERSION = 0x01;
-
 const int FRAME_HEADER_SIZE = 16;
-
 const int MAX_FRAME_SIZE = 16 * 1024 * 1024;
-
 const int KNOWN_FLAGS = 0x03;
-
 class MessageKind {
   static const int query = 0x01;
   static const int result = 0x02;
@@ -35,7 +28,6 @@ class MessageKind {
   static const int delete = 0x1A;
   static const int deleteOk = 0x1B;
   static const int queryWithParams = 0x28;
-
   static String name(int kind) {
     switch (kind) {
       case query:
@@ -85,14 +77,11 @@ class MessageKind {
     }
   }
 }
-
 const int FEATURE_PARAMS = 0x00000001;
-
 class Flags {
   static const int compressed = 0x01;
   static const int moreFrames = 0x02;
 }
-
 class FrameHeader {
   const FrameHeader({
     required this.length,
@@ -101,13 +90,11 @@ class FrameHeader {
     required this.streamId,
     required this.correlationId,
   });
-
   final int length;
   final int kind;
   final int flags;
   final int streamId;
   final int correlationId;
-
   factory FrameHeader.fromBytes(Uint8List header) {
     if (header.length < FRAME_HEADER_SIZE) {
       throw ProtocolError('frame header truncated: ${header.length} bytes');
@@ -126,7 +113,6 @@ class FrameHeader {
     );
   }
 }
-
 class Frame {
   Frame({
     required this.kind,
@@ -135,14 +121,12 @@ class Frame {
     this.flags = 0,
     this.streamId = 0,
   });
-
   final int kind;
   final int flags;
   final int streamId;
   final int correlationId;
   final Uint8List payload;
 }
-
 Uint8List encodeFrame(Frame frame, {ZstdCodec? zstd}) {
   Uint8List onWire = frame.payload;
   int outFlags = frame.flags & KNOWN_FLAGS;
@@ -168,7 +152,6 @@ Uint8List encodeFrame(Frame frame, {ZstdCodec? zstd}) {
   buf.setRange(FRAME_HEADER_SIZE, length, onWire);
   return buf;
 }
-
 ({Frame frame, int consumed})? decodeFrame(
   Uint8List bytes, {
   ZstdCodec? zstd,
@@ -178,17 +161,14 @@ Uint8List encodeFrame(Frame frame, {ZstdCodec? zstd}) {
     Uint8List.sublistView(bytes, 0, FRAME_HEADER_SIZE),
   );
   if (bytes.length < header.length) return null;
-
   if ((header.flags & ~KNOWN_FLAGS) != 0) {
     throw UnknownFlags(header.flags);
   }
-
   Uint8List payload = Uint8List.sublistView(
     bytes,
     FRAME_HEADER_SIZE,
     header.length,
   );
-
   if ((header.flags & Flags.compressed) != 0) {
     final plain = zstd?.decode(payload);
     if (plain == null) {
@@ -198,7 +178,6 @@ Uint8List encodeFrame(Frame frame, {ZstdCodec? zstd}) {
   } else {
     payload = Uint8List.fromList(payload);
   }
-
   return (
     frame: Frame(
       kind: header.kind,

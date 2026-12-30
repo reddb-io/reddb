@@ -1,9 +1,12 @@
 use crate::query::planning::shape::bind_user_param_query;
 use reddb_rql::ast::{
-    Expr, HybridQuery, JoinQuery, QueryExpr, SearchCommand, Span, VectorQuery, VectorSource,
+    CreateTableSelect, Expr, HybridQuery, JoinQuery, OnConflictAction, OnConflictClause,
+    Projection, QueryExpr, SearchCommand, SelectItem, Span, TableSource, VectorQuery, VectorSource,
+    WindowOrderItem, WindowSpec,
 };
 use reddb_rql::parser::{VectorBindings, VectorParameters};
 use reddb_rql::sql_lowering::{constant_value, expr_to_filter};
+use reddb_rql::stored_function::FunctionCommand;
 use reddb_types::vector_metadata::{MetadataFilter, MetadataValue};
 use reddb_types::Value;
 
@@ -15,28 +18,97 @@ pub struct ParameterRef {
 
 pub use reddb_rql::sql_lowering::expr_contains_parameter;
 
+fn param_at(params: &[Value], index: usize) -> Result<&Value, UserParamError> {
+    params.get(index).ok_or(UserParamError::Arity {
+        expected: index + 1,
+        got: params.len(),
+    })
+}
+
+fn type_mismatch<T>(slot: &'static str, value: &Value) -> Result<T, UserParamError> {
+    Err(UserParamError::TypeMismatch {
+        slot,
+        got: value_variant_name(value),
+    })
+}
+
+fn expect_text(value: &Value, slot: &'static str) -> Result<String, UserParamError> {
+    match value {
+        Value::Text(s) => Ok(s.to_string()),
+        other => type_mismatch(slot, other),
+    }
+}
+
+fn bind_positive_usize(
+    params: &[Value],
+    param: &mut Option<usize>,
+    target: &mut usize,
+    slot: &'static str,
+    non_pos_slot: &'static str,
+) -> Result<(), UserParamError> {
+    let Some(idx) = param.take() else {
+        return Ok(());
+    };
+    let value = param_at(params, idx)?;
+    *target = match &whole_number(value) {
+        Value::Integer(n) | Value::BigInt(n) if *n > 0 => *n as usize,
+        Value::UnsignedInteger(n) if *n > 0 => *n as usize,
+        Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
+            return type_mismatch(non_pos_slot, value);
+        }
+        other => return type_mismatch(slot, other),
+    };
+    Ok(())
+}
+
+fn bind_nonneg_u64(
+    params: &[Value],
+    param: &mut Option<usize>,
+    target: &mut Option<u64>,
+    slot: &'static str,
+    neg_slot: &'static str,
+) -> Result<(), UserParamError> {
+    let Some(idx) = param.take() else {
+        return Ok(());
+    };
+    let value = param_at(params, idx)?;
+    *target = match &whole_number(value) {
+        Value::Null => None,
+        Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
+        Value::UnsignedInteger(n) => Some(*n),
+        Value::Integer(_) | Value::BigInt(_) => return type_mismatch(neg_slot, value),
+        other => return type_mismatch(slot, other),
+    };
+    Ok(())
+}
+
+fn substitute_box(expr: Expr, params: &[Value]) -> Result<Box<Expr>, UserParamError> {
+    substitute_params_in_expr(expr, params).map(Box::new)
+}
+
+fn substitute_exprs(exprs: Vec<Expr>, params: &[Value]) -> Result<Vec<Expr>, UserParamError> {
+    exprs
+        .into_iter()
+        .map(|e| substitute_params_in_expr(e, params))
+        .collect()
+}
+
 fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserParamError> {
     match expr {
-        Expr::Parameter { index, span } => {
-            let value = params.get(index).ok_or(UserParamError::Arity {
-                expected: index + 1,
-                got: params.len(),
-            })?;
-            Ok(Expr::Literal {
-                value: value.clone(),
-                span,
-            })
-        }
+        Expr::Parameter { index, span } => Ok(Expr::Literal {
+            value: param_at(params, index)?.clone(),
+            span,
+        }),
         Expr::Literal { .. } | Expr::Column { .. } => Ok(expr),
         Expr::BinaryOp { op, lhs, rhs, span } => Ok(Expr::BinaryOp {
             op,
-            lhs: Box::new(substitute_params_in_expr(*lhs, params)?),
-            rhs: Box::new(substitute_params_in_expr(*rhs, params)?),
+            lhs: substitute_box(*lhs, params)?,
+            rhs: substitute_box(*rhs, params)?,
             span,
         }),
         Expr::UnaryOp { op, operand, span } => Ok(Expr::UnaryOp {
             op,
-            operand: Box::new(substitute_params_in_expr(*operand, params)?),
+            operand: substitute_box(*operand, params)?,
             span,
         }),
         Expr::Cast {
@@ -44,51 +116,38 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             target,
             span,
         } => Ok(Expr::Cast {
-            inner: Box::new(substitute_params_in_expr(*inner, params)?),
+            inner: substitute_box(*inner, params)?,
             target,
             span,
         }),
-        Expr::FunctionCall { name, args, span } => {
-            let new_args = args
-                .into_iter()
-                .map(|a| substitute_params_in_expr(a, params))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Expr::FunctionCall {
-                name,
-                args: new_args,
-                span,
-            })
-        }
+        Expr::FunctionCall { name, args, span } => Ok(Expr::FunctionCall {
+            name,
+            args: substitute_exprs(args, params)?,
+            span,
+        }),
         Expr::Case {
             branches,
             else_,
             span,
-        } => {
-            let new_branches = branches
+        } => Ok(Expr::Case {
+            branches: branches
                 .into_iter()
                 .map(|(c, v)| {
-                    Ok::<_, UserParamError>((
+                    Ok((
                         substitute_params_in_expr(c, params)?,
                         substitute_params_in_expr(v, params)?,
                     ))
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-            let new_else = match else_ {
-                Some(e) => Some(Box::new(substitute_params_in_expr(*e, params)?)),
-                None => None,
-            };
-            Ok(Expr::Case {
-                branches: new_branches,
-                else_: new_else,
-                span,
-            })
-        }
+                .collect::<Result<_, UserParamError>>()?,
+            else_: else_.map(|e| substitute_box(*e, params)).transpose()?,
+            span,
+        }),
         Expr::IsNull {
             operand,
             negated,
             span,
         } => Ok(Expr::IsNull {
-            operand: Box::new(substitute_params_in_expr(*operand, params)?),
+            operand: substitute_box(*operand, params)?,
             negated,
             span,
         }),
@@ -98,11 +157,8 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             negated,
             span,
         } => Ok(Expr::InList {
-            target: Box::new(substitute_params_in_expr(*target, params)?),
-            values: values
-                .into_iter()
-                .map(|v| substitute_params_in_expr(v, params))
-                .collect::<Result<Vec<_>, _>>()?,
+            target: substitute_box(*target, params)?,
+            values: substitute_exprs(values, params)?,
             negated,
             span,
         }),
@@ -113,9 +169,9 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             negated,
             span,
         } => Ok(Expr::Between {
-            target: Box::new(substitute_params_in_expr(*target, params)?),
-            low: Box::new(substitute_params_in_expr(*low, params)?),
-            high: Box::new(substitute_params_in_expr(*high, params)?),
+            target: substitute_box(*target, params)?,
+            low: substitute_box(*low, params)?,
+            high: substitute_box(*high, params)?,
             negated,
             span,
         }),
@@ -128,38 +184,26 @@ fn substitute_params_in_expr(expr: Expr, params: &[Value]) -> Result<Expr, UserP
             args,
             window,
             span,
-        } => {
-            let new_args = args
-                .into_iter()
-                .map(|a| substitute_params_in_expr(a, params))
-                .collect::<Result<Vec<_>, _>>()?;
-            let new_partition = window
-                .partition_by
-                .into_iter()
-                .map(|e| substitute_params_in_expr(e, params))
-                .collect::<Result<Vec<_>, _>>()?;
-            let new_order = window
-                .order_by
-                .into_iter()
-                .map(|o| {
-                    Ok::<_, UserParamError>(reddb_rql::ast::WindowOrderItem {
-                        expr: substitute_params_in_expr(o.expr, params)?,
-                        ascending: o.ascending,
-                        nulls_first: o.nulls_first,
+        } => Ok(Expr::WindowFunctionCall {
+            name,
+            args: substitute_exprs(args, params)?,
+            window: WindowSpec {
+                partition_by: substitute_exprs(window.partition_by, params)?,
+                order_by: window
+                    .order_by
+                    .into_iter()
+                    .map(|o| {
+                        Ok(WindowOrderItem {
+                            expr: substitute_params_in_expr(o.expr, params)?,
+                            ascending: o.ascending,
+                            nulls_first: o.nulls_first,
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Expr::WindowFunctionCall {
-                name,
-                args: new_args,
-                window: reddb_rql::ast::WindowSpec {
-                    partition_by: new_partition,
-                    order_by: new_order,
-                    frame: window.frame,
-                },
-                span,
-            })
-        }
+                    .collect::<Result<_, UserParamError>>()?,
+                frame: window.frame,
+            },
+            span,
+        }),
     }
 }
 
@@ -241,86 +285,33 @@ fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
                 collect_non_expr_indices(&source.query, out);
             }
         }
-        QueryExpr::SearchCommand(SearchCommand::Similar {
-            vector_param,
-            limit_param,
-            min_score_param,
-            text_param,
-            ..
-        }) => {
-            if let Some(idx) = vector_param {
-                out.push(*idx);
-            }
-            if let Some(idx) = limit_param {
-                out.push(*idx);
-            }
-            if let Some(idx) = min_score_param {
-                out.push(*idx);
-            }
-            if let Some(idx) = text_param {
-                out.push(*idx);
-            }
+        QueryExpr::SearchCommand(cmd) => {
+            use SearchCommand as Sc;
+            let slots = match cmd {
+                Sc::Similar {
+                    vector_param,
+                    limit_param,
+                    min_score_param,
+                    text_param,
+                    ..
+                } => [*vector_param, *limit_param, *min_score_param, *text_param],
+                Sc::Text {
+                    query_param,
+                    limit_param,
+                    ..
+                } => [*query_param, *limit_param, None, None],
+                Sc::Hybrid { limit_param, .. }
+                | Sc::SpatialRadius { limit_param, .. }
+                | Sc::SpatialBbox { limit_param, .. }
+                | Sc::SpatialWithinPolygon { limit_param, .. }
+                | Sc::Multimodal { limit_param, .. }
+                | Sc::Index { limit_param, .. }
+                | Sc::Context { limit_param, .. } => [*limit_param, None, None, None],
+                Sc::SpatialNearest { k_param, .. } => [*k_param, None, None, None],
+            };
+            out.extend(slots.into_iter().flatten());
         }
-        QueryExpr::SearchCommand(SearchCommand::Hybrid { limit_param, .. }) => {
-            if let Some(idx) = limit_param {
-                out.push(*idx);
-            }
-        }
-        QueryExpr::SearchCommand(SearchCommand::SpatialNearest { k_param, .. }) => {
-            if let Some(idx) = k_param {
-                out.push(*idx);
-            }
-        }
-        QueryExpr::SearchCommand(SearchCommand::SpatialRadius { limit_param, .. }) => {
-            if let Some(idx) = limit_param {
-                out.push(*idx);
-            }
-        }
-        QueryExpr::SearchCommand(SearchCommand::SpatialBbox { limit_param, .. }) => {
-            if let Some(idx) = limit_param {
-                out.push(*idx);
-            }
-        }
-        QueryExpr::SearchCommand(SearchCommand::SpatialWithinPolygon { limit_param, .. }) => {
-            if let Some(idx) = limit_param {
-                out.push(*idx);
-            }
-        }
-        QueryExpr::SearchCommand(SearchCommand::Text {
-            query_param,
-            limit_param,
-            ..
-        }) => {
-            if let Some(idx) = query_param {
-                out.push(*idx);
-            }
-            if let Some(idx) = limit_param {
-                out.push(*idx);
-            }
-        }
-        QueryExpr::SearchCommand(SearchCommand::Multimodal { limit_param, .. }) => {
-            if let Some(idx) = limit_param {
-                out.push(*idx);
-            }
-        }
-        QueryExpr::SearchCommand(SearchCommand::Index { limit_param, .. }) => {
-            if let Some(idx) = limit_param {
-                out.push(*idx);
-            }
-        }
-        QueryExpr::SearchCommand(SearchCommand::Context { limit_param, .. }) => {
-            if let Some(idx) = limit_param {
-                out.push(*idx);
-            }
-        }
-        QueryExpr::Table(q) => {
-            if let Some(idx) = q.limit_param {
-                out.push(idx);
-            }
-            if let Some(idx) = q.offset_param {
-                out.push(idx);
-            }
-        }
+        QueryExpr::Table(q) => out.extend([q.limit_param, q.offset_param].into_iter().flatten()),
         QueryExpr::Join(q) => {
             out.extend([q.limit_param, q.offset_param].into_iter().flatten());
             collect_non_expr_indices(&q.left, out);
@@ -331,11 +322,7 @@ fn collect_non_expr_indices(expr: &QueryExpr, out: &mut Vec<usize>) {
             collect_non_expr_indices(&q.structured, out);
             collect_vector_indices(&q.vector, out);
         }
-        QueryExpr::Ask(q) => {
-            if let Some(idx) = q.question_param {
-                out.push(idx);
-            }
-        }
+        QueryExpr::Ask(q) => out.extend(q.question_param),
         _ => {}
     }
 }
@@ -348,34 +335,29 @@ fn collect_vector_indices(query: &VectorQuery, out: &mut Vec<usize>) {
 
 pub fn validate(indices: &[usize], param_count: usize) -> Result<(), UserParamError> {
     let max_used = indices.iter().copied().max();
-
-    let expected = match max_used {
-        Some(m) => m + 1,
-        None => 0,
-    };
-
-    if expected != param_count {
-        return Err(UserParamError::Arity {
+    let expected = max_used.map_or(0, |m| m + 1);
+    crate::bail_if!(
+        expected != param_count,
+        UserParamError::Arity {
             expected,
             got: param_count,
-        });
-    }
-
+        }
+    );
     if let Some(max) = max_used {
         let mut seen = vec![false; max + 1];
         for &i in indices {
             seen[i] = true;
         }
         for (i, used) in seen.iter().enumerate() {
-            if !used {
-                return Err(UserParamError::Gap {
+            crate::bail_if!(
+                !used,
+                UserParamError::Gap {
                     missing: i + 1,
                     max: max + 1,
-                });
-            }
+                }
+            );
         }
     }
-
     Ok(())
 }
 
@@ -400,9 +382,7 @@ pub fn bind_with_vectors(
     let mut bound = bind_validated_parameters(expr, params, ordinary)?;
     let mut searches = vectors.searches().iter();
     fill_searches(&mut bound, &mut searches, params)?;
-    if searches.next().is_some() {
-        return Err(UserParamError::UnsupportedShape);
-    }
+    crate::bail_if!(searches.next().is_some(), UserParamError::UnsupportedShape);
     Ok(bound)
 }
 
@@ -450,8 +430,117 @@ pub fn bind_available_parameters(
             got: params.len(),
         });
     }
-
     bind_validated_parameters(expr, params, !indices.is_empty())
+}
+
+fn bind_search_command(
+    cmd: &SearchCommand,
+    params: &[Value],
+) -> Result<SearchCommand, UserParamError> {
+    use SearchCommand as Sc;
+    macro_rules! limit_slot {
+        ($target:expr, $param:expr, $prefix:literal) => {
+            Some((
+                $target,
+                $param,
+                concat!($prefix, " parameter"),
+                concat!($prefix, " parameter (must be > 0)"),
+            ))
+        };
+    }
+    let mut bound = cmd.clone();
+    let tail_limit = match &mut bound {
+        Sc::Similar {
+            vector,
+            text,
+            limit,
+            min_score,
+            vector_param,
+            limit_param,
+            min_score_param,
+            text_param,
+            ..
+        } => {
+            if let Some(idx) = vector_param.take() {
+                *vector = match param_at(params, idx)? {
+                    Value::Vector(v) => v.clone(),
+                    other => return type_mismatch("SEARCH SIMILAR vector parameter", other),
+                };
+            }
+            bind_positive_usize(
+                params,
+                limit_param,
+                limit,
+                "SEARCH SIMILAR LIMIT parameter",
+                "SEARCH SIMILAR LIMIT parameter (must be > 0)",
+            )?;
+            if let Some(idx) = min_score_param.take() {
+                *min_score = match param_at(params, idx)? {
+                    Value::Float(f) => *f as f32,
+                    Value::Integer(n) | Value::BigInt(n) => *n as f32,
+                    Value::UnsignedInteger(n) => *n as f32,
+                    other => return type_mismatch("SEARCH SIMILAR MIN_SCORE parameter", other),
+                };
+            }
+            if let Some(idx) = text_param.take() {
+                *text = Some(expect_text(
+                    param_at(params, idx)?,
+                    "SEARCH SIMILAR TEXT parameter",
+                )?);
+            }
+            None
+        }
+        Sc::Text {
+            query,
+            limit,
+            query_param,
+            limit_param,
+            ..
+        } => {
+            if let Some(idx) = query_param.take() {
+                *query = expect_text(param_at(params, idx)?, "SEARCH TEXT query parameter")?;
+            }
+            limit_slot!(limit, limit_param, "SEARCH TEXT LIMIT")
+        }
+        Sc::Hybrid {
+            limit, limit_param, ..
+        } => limit_slot!(limit, limit_param, "SEARCH HYBRID LIMIT"),
+        Sc::SpatialNearest { k, k_param, .. } => {
+            limit_slot!(k, k_param, "SEARCH SPATIAL NEAREST K")
+        }
+        Sc::SpatialRadius {
+            limit, limit_param, ..
+        } => {
+            limit_slot!(limit, limit_param, "SEARCH SPATIAL RADIUS LIMIT")
+        }
+        Sc::SpatialBbox {
+            limit, limit_param, ..
+        } => {
+            limit_slot!(limit, limit_param, "SEARCH SPATIAL BBOX LIMIT")
+        }
+        Sc::SpatialWithinPolygon {
+            limit, limit_param, ..
+        } => {
+            limit_slot!(limit, limit_param, "SEARCH SPATIAL WITHIN POLYGON LIMIT")
+        }
+        Sc::Multimodal {
+            limit, limit_param, ..
+        } => {
+            limit_slot!(limit, limit_param, "SEARCH MULTIMODAL LIMIT")
+        }
+        Sc::Index {
+            limit, limit_param, ..
+        } => limit_slot!(limit, limit_param, "SEARCH INDEX LIMIT"),
+        Sc::Context {
+            limit, limit_param, ..
+        } => {
+            limit_slot!(limit, limit_param, "SEARCH CONTEXT LIMIT")
+        }
+    };
+    if let Some((target, param, slot, non_pos_slot)) = tail_limit {
+        bind_positive_usize(params, param, target, slot, non_pos_slot)?;
+    }
+    Ok(bound)
 }
 
 fn bind_validated_parameters(
@@ -462,791 +551,194 @@ fn bind_validated_parameters(
     if !has_parameters {
         return Ok(expr.clone());
     }
-
-    if let QueryExpr::CreateTable(table) = expr {
-        if let Some(source) = &table.as_select {
+    match expr {
+        QueryExpr::CreateTable(table) if table.as_select.is_some() => {
+            let source = table.as_select.as_ref().expect("checked above");
             let mut bound = table.clone();
-            bound.as_select = Some(reddb_rql::ast::CreateTableSelect {
+            bound.as_select = Some(CreateTableSelect {
                 query: Box::new(bind_validated_parameters(&source.query, params, true)?),
                 sql: source.sql.clone(),
             });
-            return Ok(QueryExpr::CreateTable(bound));
+            Ok(QueryExpr::CreateTable(bound))
         }
-    }
-
-    if let QueryExpr::Function(command) = expr {
-        if let reddb_rql::stored_function::FunctionCommand::Call { name, arguments } =
-            command.as_ref()
+        QueryExpr::Function(command)
+            if matches!(command.as_ref(), FunctionCommand::Call { .. }) =>
         {
-            return Ok(QueryExpr::Function(Box::new(
-                reddb_rql::stored_function::FunctionCommand::Call {
-                    name: name.clone(),
-                    arguments: arguments
-                        .iter()
-                        .cloned()
-                        .map(|argument| substitute_params_in_expr(argument, params))
-                        .collect::<Result<_, _>>()?,
-                },
-            )));
+            let FunctionCommand::Call { name, arguments } = command.as_ref() else {
+                unreachable!()
+            };
+            Ok(QueryExpr::Function(Box::new(FunctionCommand::Call {
+                name: name.clone(),
+                arguments: substitute_exprs(arguments.clone(), params)?,
+            })))
         }
-    }
-
-    if let QueryExpr::Vector(vector) = expr {
-        return Ok(QueryExpr::Vector(bind_vector_subquery(vector, params)?));
-    }
-
-    if let QueryExpr::Hybrid(hybrid) = expr {
-        return Ok(QueryExpr::Hybrid(HybridQuery {
+        QueryExpr::Vector(vector) => Ok(QueryExpr::Vector(bind_vector_subquery(vector, params)?)),
+        QueryExpr::Hybrid(hybrid) => Ok(QueryExpr::Hybrid(HybridQuery {
             structured: Box::new(bind_available_parameters(&hybrid.structured, params)?),
             vector: bind_vector_subquery(&hybrid.vector, params)?,
             ..hybrid.clone()
-        }));
-    }
-    if let QueryExpr::SearchCommand(SearchCommand::Similar {
-        vector,
-        text,
-        provider,
-        collection,
-        limit,
-        min_score,
-        vector_param,
-        limit_param,
-        min_score_param,
-        text_param,
-    }) = expr
-    {
-        let mut bound_vector = vector.clone();
-        if let Some(idx) = vector_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            bound_vector = match value {
-                Value::Vector(v) => v.clone(),
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SIMILAR vector parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            };
+        })),
+        QueryExpr::SearchCommand(cmd) => {
+            Ok(QueryExpr::SearchCommand(bind_search_command(cmd, params)?))
         }
-        let bound_limit = if let Some(idx) = limit_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SIMILAR LIMIT parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SIMILAR LIMIT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
+        QueryExpr::Insert(insert) => {
+            let mut bound = insert.clone();
+            if let Some(source) = &mut bound.source {
+                **source = bind_available_parameters(source, params)?;
             }
-        } else {
-            *limit
-        };
-        let bound_min_score = if let Some(idx) = min_score_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match value {
-                Value::Float(f) => *f as f32,
-                Value::Integer(n) => *n as f32,
-                Value::UnsignedInteger(n) => *n as f32,
-                Value::BigInt(n) => *n as f32,
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SIMILAR MIN_SCORE parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *min_score
-        };
-        let bound_text = if let Some(idx) = text_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match value {
-                Value::Text(s) => Some(s.to_string()),
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SIMILAR TEXT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            text.clone()
-        };
-        return Ok(QueryExpr::SearchCommand(SearchCommand::Similar {
-            vector: bound_vector,
-            text: bound_text,
-            provider: provider.clone(),
-            collection: collection.clone(),
-            limit: bound_limit,
-            min_score: bound_min_score,
-            vector_param: None,
-            limit_param: None,
-            min_score_param: None,
-            text_param: None,
-        }));
-    }
-
-    if let QueryExpr::SearchCommand(SearchCommand::Hybrid {
-        vector,
-        query,
-        collection,
-        limit,
-        limit_param,
-    }) = expr
-    {
-        let bound_limit = if let Some(idx) = limit_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH HYBRID LIMIT parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH HYBRID LIMIT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *limit
-        };
-        return Ok(QueryExpr::SearchCommand(SearchCommand::Hybrid {
-            vector: vector.clone(),
-            query: query.clone(),
-            collection: collection.clone(),
-            limit: bound_limit,
-            limit_param: None,
-        }));
-    }
-
-    if let QueryExpr::SearchCommand(SearchCommand::SpatialNearest {
-        lat,
-        lon,
-        k,
-        collection,
-        column,
-        k_param,
-    }) = expr
-    {
-        let bound_k = if let Some(idx) = k_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SPATIAL NEAREST K parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SPATIAL NEAREST K parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *k
-        };
-        return Ok(QueryExpr::SearchCommand(SearchCommand::SpatialNearest {
-            lat: *lat,
-            lon: *lon,
-            k: bound_k,
-            collection: collection.clone(),
-            column: column.clone(),
-            k_param: None,
-        }));
-    }
-
-    if let QueryExpr::SearchCommand(SearchCommand::SpatialRadius {
-        center_lat,
-        center_lon,
-        radius_km,
-        collection,
-        column,
-        limit,
-        limit_param,
-    }) = expr
-    {
-        let bound_limit = if let Some(idx) = limit_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SPATIAL RADIUS LIMIT parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SPATIAL RADIUS LIMIT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *limit
-        };
-        return Ok(QueryExpr::SearchCommand(SearchCommand::SpatialRadius {
-            center_lat: *center_lat,
-            center_lon: *center_lon,
-            radius_km: *radius_km,
-            collection: collection.clone(),
-            column: column.clone(),
-            limit: bound_limit,
-            limit_param: None,
-        }));
-    }
-
-    if let QueryExpr::SearchCommand(SearchCommand::SpatialBbox {
-        min_lat,
-        min_lon,
-        max_lat,
-        max_lon,
-        collection,
-        column,
-        limit,
-        limit_param,
-    }) = expr
-    {
-        let bound_limit = if let Some(idx) = limit_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SPATIAL BBOX LIMIT parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SPATIAL BBOX LIMIT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *limit
-        };
-        return Ok(QueryExpr::SearchCommand(SearchCommand::SpatialBbox {
-            min_lat: *min_lat,
-            min_lon: *min_lon,
-            max_lat: *max_lat,
-            max_lon: *max_lon,
-            collection: collection.clone(),
-            column: column.clone(),
-            limit: bound_limit,
-            limit_param: None,
-        }));
-    }
-
-    if let QueryExpr::SearchCommand(SearchCommand::SpatialWithinPolygon {
-        vertices,
-        collection,
-        column,
-        limit,
-        limit_param,
-    }) = expr
-    {
-        let bound_limit = if let Some(idx) = limit_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SPATIAL WITHIN POLYGON LIMIT parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH SPATIAL WITHIN POLYGON LIMIT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *limit
-        };
-        return Ok(QueryExpr::SearchCommand(
-            SearchCommand::SpatialWithinPolygon {
-                vertices: vertices.clone(),
-                collection: collection.clone(),
-                column: column.clone(),
-                limit: bound_limit,
-                limit_param: None,
-            },
-        ));
-    }
-
-    if let QueryExpr::SearchCommand(SearchCommand::Text {
-        query,
-        collection,
-        limit,
-        fuzzy,
-        query_param,
-        limit_param,
-    }) = expr
-    {
-        let bound_query = if let Some(idx) = query_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match value {
-                Value::Text(s) => s.to_string(),
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH TEXT query parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            query.clone()
-        };
-        let bound_limit = if let Some(idx) = limit_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH TEXT LIMIT parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH TEXT LIMIT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *limit
-        };
-        return Ok(QueryExpr::SearchCommand(SearchCommand::Text {
-            query: bound_query,
-            collection: collection.clone(),
-            limit: bound_limit,
-            fuzzy: *fuzzy,
-            query_param: None,
-            limit_param: None,
-        }));
-    }
-
-    if let QueryExpr::SearchCommand(SearchCommand::Multimodal {
-        query,
-        collection,
-        limit,
-        limit_param,
-    }) = expr
-    {
-        let bound_limit = if let Some(idx) = limit_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH MULTIMODAL LIMIT parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH MULTIMODAL LIMIT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *limit
-        };
-        return Ok(QueryExpr::SearchCommand(SearchCommand::Multimodal {
-            query: query.clone(),
-            collection: collection.clone(),
-            limit: bound_limit,
-            limit_param: None,
-        }));
-    }
-
-    if let QueryExpr::SearchCommand(SearchCommand::Index {
-        index,
-        value,
-        collection,
-        limit,
-        exact,
-        limit_param,
-    }) = expr
-    {
-        let bound_limit = if let Some(idx) = limit_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH INDEX LIMIT parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH INDEX LIMIT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *limit
-        };
-        return Ok(QueryExpr::SearchCommand(SearchCommand::Index {
-            index: index.clone(),
-            value: value.clone(),
-            collection: collection.clone(),
-            limit: bound_limit,
-            exact: *exact,
-            limit_param: None,
-        }));
-    }
-
-    if let QueryExpr::SearchCommand(SearchCommand::Context {
-        query,
-        field,
-        collection,
-        limit,
-        depth,
-        limit_param,
-    }) = expr
-    {
-        let bound_limit = if let Some(idx) = limit_param {
-            let value = params.get(*idx).ok_or(UserParamError::Arity {
-                expected: idx + 1,
-                got: params.len(),
-            })?;
-            match &whole_number(value) {
-                Value::Integer(n) if *n > 0 => *n as usize,
-                Value::UnsignedInteger(n) if *n > 0 => *n as usize,
-                Value::BigInt(n) if *n > 0 => *n as usize,
-                Value::Integer(_) | Value::UnsignedInteger(_) | Value::BigInt(_) => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH CONTEXT LIMIT parameter (must be > 0)",
-                        got: value_variant_name(value),
-                    });
-                }
-                other => {
-                    return Err(UserParamError::TypeMismatch {
-                        slot: "SEARCH CONTEXT LIMIT parameter",
-                        got: value_variant_name(other),
-                    });
-                }
-            }
-        } else {
-            *limit
-        };
-        return Ok(QueryExpr::SearchCommand(SearchCommand::Context {
-            query: query.clone(),
-            field: field.clone(),
-            collection: collection.clone(),
-            limit: bound_limit,
-            depth: *depth,
-            limit_param: None,
-        }));
-    }
-
-    if let QueryExpr::Insert(insert) = expr {
-        let mut bound = insert.clone();
-        if let Some(source) = &mut bound.source {
-            **source = bind_available_parameters(source, params)?;
-        }
-        let mut new_values: Vec<Vec<Value>> = Vec::with_capacity(bound.value_exprs.len());
-        let new_exprs = bound
-            .value_exprs
-            .into_iter()
-            .map(|row| {
-                row.into_iter()
-                    .map(|e| substitute_params_in_expr(e, params))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        for row in &new_exprs {
-            let folded = row
+            let new_exprs = bound
+                .value_exprs
+                .into_iter()
+                .map(|row| substitute_exprs(row, params))
+                .collect::<Result<Vec<_>, _>>()?;
+            let new_values = new_exprs
                 .iter()
-                .cloned()
-                .map(|value| {
-                    let cast = matches!(value, Expr::Cast { .. });
-                    reddb_rql::sql_lowering::fold_insert_template_value(value).map_err(|_| {
-                        if cast {
-                            UserParamError::TypeMismatch {
-                                slot: "CAST in VALUES",
-                                got: "a value that can't have this type",
-                            }
-                        } else {
-                            UserParamError::UnsupportedShape
-                        }
-                    })
+                .map(|row| {
+                    row.iter()
+                        .cloned()
+                        .map(|value| {
+                            let cast = matches!(value, Expr::Cast { .. });
+                            reddb_rql::sql_lowering::fold_insert_template_value(value).map_err(
+                                |_| {
+                                    if cast {
+                                        UserParamError::TypeMismatch {
+                                            slot: "CAST in VALUES",
+                                            got: "a value that can't have this type",
+                                        }
+                                    } else {
+                                        UserParamError::UnsupportedShape
+                                    }
+                                },
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            new_values.push(folded);
-        }
-        if let Some(reddb_rql::ast::OnConflictClause {
-            action:
-                reddb_rql::ast::OnConflictAction::DoUpdate {
-                    assignments,
-                    predicate,
-                },
-            ..
-        }) = &mut bound.on_conflict
-        {
-            for (_, assignment) in assignments {
-                *assignment = substitute_params_in_expr(assignment.clone(), params)?;
-            }
-            if let Some(predicate) = predicate {
-                *predicate = substitute_params_in_expr(predicate.clone(), params)?;
-            }
-        }
-        bound.value_exprs = new_exprs;
-        bound.values = new_values;
-        return Ok(QueryExpr::Insert(bound));
-    }
-
-    if let QueryExpr::Update(update) = expr {
-        let mut bound = update.clone();
-        let assignment_exprs = bound
-            .assignment_exprs
-            .into_iter()
-            .map(|(column, expr)| Ok((column, substitute_params_in_expr(expr, params)?)))
-            .collect::<Result<Vec<_>, UserParamError>>()?;
-        let assignments = assignment_exprs
-            .iter()
-            .zip(bound.compound_assignment_ops.iter())
-            .filter_map(|((column, expr), compound_op)| {
-                if compound_op.is_some() {
-                    return None;
+            if let Some(OnConflictClause {
+                action:
+                    OnConflictAction::DoUpdate {
+                        assignments,
+                        predicate,
+                    },
+                ..
+            }) = &mut bound.on_conflict
+            {
+                for (_, assignment) in assignments {
+                    *assignment = substitute_params_in_expr(assignment.clone(), params)?;
                 }
-                constant_value(expr).map(|value| (column.clone(), value))
-            })
-            .collect();
-        let where_expr = bound
-            .where_expr
-            .map(|expr| substitute_params_in_expr(expr, params))
-            .transpose()?;
-        let filter = where_expr.as_ref().map(expr_to_filter);
-        for clause in &mut bound.order_by {
-            clause.expr = clause
-                .expr
-                .take()
-                .map(|expression| substitute_params_in_expr(expression, params))
+                if let Some(predicate) = predicate {
+                    *predicate = substitute_params_in_expr(predicate.clone(), params)?;
+                }
+            }
+            bound.value_exprs = new_exprs;
+            bound.values = new_values;
+            Ok(QueryExpr::Insert(bound))
+        }
+        QueryExpr::Update(update) => {
+            let mut bound = update.clone();
+            let assignment_exprs = bound
+                .assignment_exprs
+                .into_iter()
+                .map(|(column, expr)| Ok((column, substitute_params_in_expr(expr, params)?)))
+                .collect::<Result<Vec<_>, UserParamError>>()?;
+            let assignments = assignment_exprs
+                .iter()
+                .zip(bound.compound_assignment_ops.iter())
+                .filter_map(|((column, expr), compound_op)| {
+                    compound_op
+                        .is_none()
+                        .then(|| constant_value(expr).map(|value| (column.clone(), value)))
+                        .flatten()
+                })
+                .collect();
+            let where_expr = bound
+                .where_expr
+                .map(|expr| substitute_params_in_expr(expr, params))
                 .transpose()?;
-        }
-        bound.assignment_exprs = assignment_exprs;
-        bound.assignments = assignments;
-        if let Some(insert) = bound
-            .source
-            .as_mut()
-            .and_then(|source| source.merge_insert.as_mut())
-        {
-            for value in &mut insert.values {
-                *value = substitute_params_in_expr(value.clone(), params)?;
+            let filter = where_expr.as_ref().map(expr_to_filter);
+            for clause in &mut bound.order_by {
+                clause.expr = clause
+                    .expr
+                    .take()
+                    .map(|expression| substitute_params_in_expr(expression, params))
+                    .transpose()?;
             }
-        }
-        bound.where_expr = where_expr;
-        bound.filter = filter;
-        return Ok(QueryExpr::Update(bound));
-    }
-
-    if let QueryExpr::Delete(delete) = expr {
-        let mut bound = delete.clone();
-        let where_expr = bound
-            .where_expr
-            .map(|expr| substitute_params_in_expr(expr, params))
-            .transpose()?;
-        let filter = where_expr.as_ref().map(expr_to_filter);
-        bound.where_expr = where_expr;
-        bound.filter = filter;
-        return Ok(QueryExpr::Delete(bound));
-    }
-
-    if let QueryExpr::Ask(ask) = expr {
-        let Some(idx) = ask.question_param else {
-            return Ok(QueryExpr::Ask(ask.clone()));
-        };
-        let value = params.get(idx).ok_or(UserParamError::Arity {
-            expected: idx + 1,
-            got: params.len(),
-        })?;
-        let question = match value {
-            Value::Text(s) => s.to_string(),
-            other => {
-                return Err(UserParamError::TypeMismatch {
-                    slot: "ASK question parameter",
-                    got: value_variant_name(other),
-                });
+            if let Some(insert) = bound
+                .source
+                .as_mut()
+                .and_then(|source| source.merge_insert.as_mut())
+            {
+                for value in &mut insert.values {
+                    *value = substitute_params_in_expr(value.clone(), params)?;
+                }
             }
-        };
-        let mut bound = ask.clone();
-        bound.question = question;
-        bound.question_param = None;
-        return Ok(QueryExpr::Ask(bound));
-    }
-    if let QueryExpr::Join(join) = expr {
-        let expr = QueryExpr::Join(bind_joined_vector_searches(join, params)?);
-        let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(&expr, params) else {
-            return Err(UserParamError::UnsupportedShape);
-        };
-        for (index, slot, name) in [
-            (bound.limit_param.take(), &mut bound.limit, "JOIN LIMIT"),
-            (bound.offset_param.take(), &mut bound.offset, "JOIN OFFSET"),
-        ] {
-            if let Some(index) = index {
-                let value = params.get(index).ok_or(UserParamError::Arity {
-                    expected: index + 1,
-                    got: params.len(),
-                })?;
-                *slot = match &whole_number(value) {
-                    Value::Null => None,
-                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
-                    Value::UnsignedInteger(n) => Some(*n),
-                    _ => {
-                        return Err(UserParamError::TypeMismatch {
-                            slot: name,
-                            got: value_variant_name(value),
-                        })
-                    }
-                };
-            }
+            bound.assignment_exprs = assignment_exprs;
+            bound.assignments = assignments;
+            bound.where_expr = where_expr;
+            bound.filter = filter;
+            Ok(QueryExpr::Update(bound))
         }
-        return Ok(QueryExpr::Join(bound));
-    }
-    if let QueryExpr::Table(table) = expr {
-        if table.limit_param.is_some() || table.offset_param.is_some() {
-            let bound_inner =
-                bind_user_param_query(expr, params).ok_or(UserParamError::UnsupportedShape)?;
-            let mut bound_table = match bound_inner {
-                QueryExpr::Table(t) => t,
-                _ => return Err(UserParamError::UnsupportedShape),
+        QueryExpr::Delete(delete) => {
+            let mut bound = delete.clone();
+            bound.where_expr = bound
+                .where_expr
+                .map(|expr| substitute_params_in_expr(expr, params))
+                .transpose()?;
+            bound.filter = bound.where_expr.as_ref().map(expr_to_filter);
+            Ok(QueryExpr::Delete(bound))
+        }
+        QueryExpr::Ask(ask) => {
+            let mut bound = ask.clone();
+            if let Some(idx) = bound.question_param.take() {
+                bound.question = expect_text(param_at(params, idx)?, "ASK question parameter")?;
+            }
+            Ok(QueryExpr::Ask(bound))
+        }
+        QueryExpr::Join(join) => {
+            let expr = QueryExpr::Join(bind_joined_vector_searches(join, params)?);
+            let Some(QueryExpr::Join(mut bound)) = bind_user_param_query(&expr, params) else {
+                return Err(UserParamError::UnsupportedShape);
             };
-            if let Some(idx) = table.limit_param {
-                let value = params.get(idx).ok_or(UserParamError::Arity {
-                    expected: idx + 1,
-                    got: params.len(),
-                })?;
-                let n = match &whole_number(value) {
-                    Value::Null => None,
-                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
-                    Value::UnsignedInteger(n) => Some(*n),
-                    Value::Integer(_) | Value::BigInt(_) => {
-                        return Err(UserParamError::TypeMismatch {
-                            slot: "SELECT LIMIT parameter (must be >= 0)",
-                            got: value_variant_name(value),
-                        });
-                    }
-                    other => {
-                        return Err(UserParamError::TypeMismatch {
-                            slot: "SELECT LIMIT parameter",
-                            got: value_variant_name(other),
-                        });
-                    }
-                };
-                bound_table.limit = n;
-                bound_table.limit_param = None;
-            }
-            if let Some(idx) = table.offset_param {
-                let value = params.get(idx).ok_or(UserParamError::Arity {
-                    expected: idx + 1,
-                    got: params.len(),
-                })?;
-                let n = match &whole_number(value) {
-                    Value::Null => None,
-                    Value::Integer(n) | Value::BigInt(n) if *n >= 0 => Some(*n as u64),
-                    Value::UnsignedInteger(n) => Some(*n),
-                    Value::Integer(_) | Value::BigInt(_) => {
-                        return Err(UserParamError::TypeMismatch {
-                            slot: "SELECT OFFSET parameter (must be >= 0)",
-                            got: value_variant_name(value),
-                        });
-                    }
-                    other => {
-                        return Err(UserParamError::TypeMismatch {
-                            slot: "SELECT OFFSET parameter",
-                            got: value_variant_name(other),
-                        });
-                    }
-                };
-                bound_table.offset = n;
-                bound_table.offset_param = None;
-            }
-            return Ok(QueryExpr::Table(bound_table));
+            bind_nonneg_u64(
+                params,
+                &mut bound.limit_param,
+                &mut bound.limit,
+                "JOIN LIMIT",
+                "JOIN LIMIT",
+            )?;
+            bind_nonneg_u64(
+                params,
+                &mut bound.offset_param,
+                &mut bound.offset,
+                "JOIN OFFSET",
+                "JOIN OFFSET",
+            )?;
+            Ok(QueryExpr::Join(bound))
         }
+        QueryExpr::Table(table) if table.limit_param.is_some() || table.offset_param.is_some() => {
+            let Some(QueryExpr::Table(mut bound)) = bind_user_param_query(expr, params) else {
+                return Err(UserParamError::UnsupportedShape);
+            };
+            for (param, target, slot, neg_slot) in [
+                (
+                    &mut bound.limit_param,
+                    &mut bound.limit,
+                    "SELECT LIMIT parameter",
+                    "SELECT LIMIT parameter (must be >= 0)",
+                ),
+                (
+                    &mut bound.offset_param,
+                    &mut bound.offset,
+                    "SELECT OFFSET parameter",
+                    "SELECT OFFSET parameter (must be >= 0)",
+                ),
+            ] {
+                bind_nonneg_u64(params, param, target, slot, neg_slot)?;
+            }
+            Ok(QueryExpr::Table(bound))
+        }
+        _ => bind_user_param_query(expr, params).ok_or(UserParamError::UnsupportedShape),
     }
-
-    bind_user_param_query(expr, params).ok_or(UserParamError::UnsupportedShape)
 }
 
 fn bind_joined_vector_searches(
@@ -1280,30 +772,20 @@ fn fill_vector_parameters(
     slots: &VectorParameters,
     params: &[Value],
 ) -> Result<(), UserParamError> {
-    let value = |index: usize| {
-        params.get(index).ok_or(UserParamError::Arity {
-            expected: index + 1,
-            got: params.len(),
-        })
-    };
-    let mismatch = |slot, value: &Value| {
-        Err(UserParamError::TypeMismatch {
-            slot,
-            got: value_variant_name(value),
-        })
-    };
     if let Some(index) = slots.vector {
-        bound.query_vector = match value(index)? {
+        bound.query_vector = match param_at(params, index)? {
             Value::Vector(vector) => VectorSource::Literal(vector.clone()),
-            other => return mismatch("VECTOR SEARCH SIMILAR TO parameter must be a vector", other),
+            other => {
+                return type_mismatch("VECTOR SEARCH SIMILAR TO parameter must be a vector", other)
+            }
         };
     }
     if let Some(index) = slots.limit {
-        bound.k = match &whole_number(value(index)?) {
+        bound.k = match &whole_number(param_at(params, index)?) {
             Value::Integer(n) | Value::BigInt(n) if *n > 0 => *n as usize,
             Value::UnsignedInteger(n) if *n > 0 => *n as usize,
             other => {
-                return mismatch(
+                return type_mismatch(
                     "VECTOR SEARCH LIMIT parameter must be a whole number above 0",
                     other,
                 )
@@ -1311,24 +793,18 @@ fn fill_vector_parameters(
         };
     }
     if let Some(index) = slots.threshold {
-        bound.threshold = Some(match filter_parameter_value(value(index)?) {
+        let raw = param_at(params, index)?;
+        bound.threshold = Some(match filter_parameter_value(raw) {
             Ok(MetadataValue::Float(n)) => n as f32,
             Ok(MetadataValue::Integer(n)) => n as f32,
-            _ => {
-                return mismatch(
-                    "VECTOR SEARCH THRESHOLD parameter must be a number",
-                    value(index)?,
-                )
-            }
+            _ => return type_mismatch("VECTOR SEARCH THRESHOLD parameter must be a number", raw),
         });
     }
     let mut remaining = slots.filter.as_slice();
     if let Some(filter) = &mut bound.filter {
         bind_filter_parameters(filter, &mut 0, &mut remaining, params)?;
     }
-    if !remaining.is_empty() {
-        return Err(UserParamError::UnsupportedShape);
-    }
+    crate::bail_if!(!remaining.is_empty(), UserParamError::UnsupportedShape);
     Ok(())
 }
 
@@ -1346,10 +822,7 @@ fn bind_filter_parameters(
             return None;
         }
         *slots = &slots[1..];
-        Some(params.get(index).ok_or(UserParamError::Arity {
-            expected: index + 1,
-            got: params.len(),
-        }))
+        Some(param_at(params, index))
     };
     match filter {
         MetadataFilter::Eq(_, value)
@@ -1371,15 +844,7 @@ fn bind_filter_parameters(
         }
         MetadataFilter::Contains(_, text) => {
             if let Some(given) = parameter() {
-                *text = match given? {
-                    Value::Text(given) => given.to_string(),
-                    other => {
-                        return Err(UserParamError::TypeMismatch {
-                            slot: "VECTOR SEARCH CONTAINS parameter must be a text",
-                            got: value_variant_name(other),
-                        })
-                    }
-                };
+                *text = expect_text(given?, "VECTOR SEARCH CONTAINS parameter must be a text")?;
             }
         }
         MetadataFilter::And(filters) | MetadataFilter::Or(filters) => {
@@ -1408,10 +873,10 @@ fn filter_parameter_value(value: &Value) -> Result<MetadataValue, UserParamError
         }
         Value::Boolean(value) => MetadataValue::Bool(*value),
         other => {
-            return Err(UserParamError::TypeMismatch {
-                slot: "VECTOR SEARCH WHERE parameter must be a text, a number or a boolean",
-                got: value_variant_name(other),
-            })
+            return type_mismatch(
+                "VECTOR SEARCH WHERE parameter must be a text, a number or a boolean",
+                other,
+            )
         }
     })
 }
@@ -1445,11 +910,7 @@ fn value_variant_name(value: &Value) -> &'static str {
     }
 }
 
-fn visit_projection_parameters<F: FnMut(&Expr)>(
-    projection: &reddb_rql::ast::Projection,
-    visit: &mut F,
-) {
-    use reddb_rql::ast::{Projection, Span};
+fn visit_projection_parameters<F: FnMut(&Expr)>(projection: &Projection, visit: &mut F) {
     match projection {
         Projection::Column(column) | Projection::Alias(column, _)
             if column.starts_with(reddb_rql::sql_lowering::PARAMETER_PROJECTION_PREFIX) =>
@@ -1485,62 +946,51 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
             }
         }
         QueryExpr::Function(command) => {
-            if let reddb_rql::stored_function::FunctionCommand::Call { arguments, .. } =
-                command.as_ref()
-            {
-                for argument in arguments {
-                    visit_expr(argument, visit);
-                }
+            if let FunctionCommand::Call { arguments, .. } = command.as_ref() {
+                arguments.iter().for_each(|a| visit_expr(a, visit));
             }
         }
         QueryExpr::Table(q) => {
-            for item in &q.select_items {
-                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
-                    visit_expr(expr, visit);
-                }
-            }
-            if let Some(e) = &q.where_expr {
+            for e in q
+                .select_items
+                .iter()
+                .filter_map(|item| match item {
+                    SelectItem::Expr { expr, .. } => Some(expr),
+                    _ => None,
+                })
+                .chain(&q.where_expr)
+                .chain(&q.group_by_exprs)
+                .chain(&q.distinct_on)
+                .chain(q.grouping_sets.iter().flatten())
+                .chain(&q.having_expr)
+                .chain(q.order_by.iter().filter_map(|c| c.expr.as_ref()))
+            {
                 visit_expr(e, visit);
-            }
-            for e in &q.group_by_exprs {
-                visit_expr(e, visit);
-            }
-            for e in q.distinct_on.iter().chain(q.grouping_sets.iter().flatten()) {
-                visit_expr(e, visit);
-            }
-            if let Some(e) = &q.having_expr {
-                visit_expr(e, visit);
-            }
-            for clause in &q.order_by {
-                if let Some(e) = &clause.expr {
-                    visit_expr(e, visit);
-                }
             }
             match &q.source {
-                Some(reddb_rql::ast::TableSource::Subquery(inner)) => {
-                    visit_query_expr(inner, visit)
-                }
-                Some(reddb_rql::ast::TableSource::SetOperation { left, right, .. }) => {
+                Some(TableSource::Subquery(inner)) => visit_query_expr(inner, visit),
+                Some(
+                    TableSource::SetOperation { left, right, .. }
+                    | TableSource::Recursive {
+                        anchor: left,
+                        term: right,
+                        ..
+                    },
+                ) => {
                     visit_query_expr(left, visit);
                     visit_query_expr(right, visit);
                 }
-                Some(reddb_rql::ast::TableSource::Recursive { anchor, term, .. }) => {
-                    visit_query_expr(anchor, visit);
-                    visit_query_expr(term, visit);
+                Some(TableSource::Values { rows, .. }) => {
+                    rows.iter().flatten().for_each(|e| visit_expr(e, visit));
                 }
-                Some(reddb_rql::ast::TableSource::Values { rows, .. }) => {
-                    for expr in rows.iter().flatten() {
-                        visit_expr(expr, visit);
-                    }
-                }
-                Some(reddb_rql::ast::TableSource::Unnest { array, .. }) => visit_expr(array, visit),
+                Some(TableSource::Unnest { array, .. }) => visit_expr(array, visit),
                 _ => {}
             }
         }
         QueryExpr::Graph(q) => {
-            for projection in &q.return_ {
-                visit_projection_parameters(projection, visit);
-            }
+            q.return_
+                .iter()
+                .for_each(|p| visit_projection_parameters(p, visit));
             if let Some(filter) = &q.filter {
                 visit_expr(&reddb_rql::sql_lowering::filter_to_expr(filter), visit);
             }
@@ -1552,13 +1002,13 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                 visit_expr(having, visit);
             }
             for item in &q.return_items {
-                if let reddb_rql::ast::SelectItem::Expr { expr, .. } = item {
+                if let SelectItem::Expr { expr, .. } = item {
                     visit_expr(expr, visit);
                 }
             }
-            for projection in &q.return_ {
-                visit_projection_parameters(projection, visit);
-            }
+            q.return_
+                .iter()
+                .for_each(|p| visit_projection_parameters(p, visit));
             if let Some(filter) = &q.filter {
                 visit_expr(&reddb_rql::sql_lowering::filter_to_expr(filter), visit);
             }
@@ -1568,54 +1018,46 @@ pub fn visit_query_expr<F: FnMut(&Expr)>(expr: &QueryExpr, visit: &mut F) {
                 }
             }
         }
-        QueryExpr::Hybrid(q) => {
-            visit_query_expr(&q.structured, visit);
-        }
+        QueryExpr::Hybrid(q) => visit_query_expr(&q.structured, visit),
         QueryExpr::Insert(q) => {
             if let Some(source) = &q.source {
                 visit_query_expr(source, visit);
             }
-            for row in &q.value_exprs {
-                for e in row {
-                    visit_expr(e, visit);
-                }
-            }
-            if let Some(reddb_rql::ast::OnConflictClause {
+            q.value_exprs
+                .iter()
+                .flatten()
+                .for_each(|e| visit_expr(e, visit));
+            if let Some(OnConflictClause {
                 action:
-                    reddb_rql::ast::OnConflictAction::DoUpdate {
+                    OnConflictAction::DoUpdate {
                         assignments,
                         predicate,
                     },
                 ..
             }) = &q.on_conflict
             {
-                for (_, expression) in assignments {
-                    visit_expr(expression, visit);
-                }
-                if let Some(predicate) = predicate {
-                    visit_expr(predicate, visit);
-                }
+                assignments
+                    .iter()
+                    .map(|(_, e)| e)
+                    .chain(predicate)
+                    .for_each(|e| visit_expr(e, visit));
             }
         }
         QueryExpr::Update(q) => {
-            for clause in &q.order_by {
-                if let Some(expression) = &clause.expr {
-                    visit_expr(expression, visit);
-                }
-            }
-            for (_, e) in &q.assignment_exprs {
-                visit_expr(e, visit);
-            }
-            if let Some(insert) = q
-                .source
-                .as_ref()
-                .and_then(|source| source.merge_insert.as_ref())
+            for e in q
+                .order_by
+                .iter()
+                .filter_map(|c| c.expr.as_ref())
+                .chain(q.assignment_exprs.iter().map(|(_, e)| e))
+                .chain(
+                    q.source
+                        .as_ref()
+                        .and_then(|s| s.merge_insert.as_ref())
+                        .into_iter()
+                        .flat_map(|i| i.values.iter()),
+                )
+                .chain(&q.where_expr)
             {
-                for value in &insert.values {
-                    visit_expr(value, visit);
-                }
-            }
-            if let Some(e) = &q.where_expr {
                 visit_expr(e, visit);
             }
         }
@@ -1633,27 +1075,59 @@ pub use reddb_rql::ast::visit_expr;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reddb_rql::ast::TableQuery;
     use reddb_rql::modes::parse_multi;
-
     fn parse(sql: &str) -> QueryExpr {
-        parse_multi(sql).expect("parse")
+        parse_multi(sql).expect("")
     }
-
+    fn bind_sql(sql: &str, params: &[Value]) -> QueryExpr {
+        bind(&parse(sql), params).unwrap()
+    }
+    fn bind_table(sql: &str, params: &[Value]) -> TableQuery {
+        let QueryExpr::Table(t) = bind_sql(sql, params) else {
+            panic!();
+        };
+        t
+    }
+    fn bind_search_cmd(sql: &str, params: &[Value]) -> SearchCommand {
+        let QueryExpr::SearchCommand(c) = bind_sql(sql, params) else {
+            panic!();
+        };
+        c
+    }
+    fn assert_mismatch(sql: &str, params: &[Value], slot: &'static str, got: &'static str) {
+        assert_eq!(
+            bind(&parse(sql), params).unwrap_err(),
+            UserParamError::TypeMismatch { slot, got }
+        );
+    }
+    fn assert_mismatch_slot(sql: &str, params: &[Value], expected_slot: &'static str) {
+        assert!(matches!(
+            bind(&parse(sql), params).unwrap_err(),
+            UserParamError::TypeMismatch { slot, .. } if slot == expected_slot
+        ));
+    }
+    fn where_literals(table: &TableQuery) -> Vec<Value> {
+        let mut literals = Vec::new();
+        visit_expr(table.where_expr.as_ref().unwrap(), &mut |e| {
+            if let Expr::Literal { value, .. } = e {
+                literals.push(value.clone());
+            }
+        });
+        literals
+    }
     #[test]
     fn collect_indices_select_where() {
-        let q = parse("SELECT * FROM users WHERE id = $1 AND name = $2");
-        let mut ix = collect_indices(&q);
+        let mut ix = collect_indices(&parse("SELECT * FROM users WHERE id = $1 AND name = $2"));
         ix.sort();
         assert_eq!(ix, vec![0, 1]);
     }
-
     #[test]
     fn scan_parameters_reports_index_and_span() {
         let sql = "SELECT * FROM users WHERE id = $1 AND name = $2";
-        let q = parse(sql);
-        let params = scan_parameters(&q);
+        let params = scan_parameters(&parse(sql));
         assert_eq!(
-            params.iter().map(|param| param.index).collect::<Vec<_>>(),
+            params.iter().map(|p| p.index).collect::<Vec<_>>(),
             vec![0, 1]
         );
         assert_eq!(
@@ -1665,53 +1139,44 @@ mod tests {
             "$2"
         );
     }
-
     #[test]
     fn validate_ok() {
         assert!(validate(&[0, 1], 2).is_ok());
         assert!(validate(&[0, 1, 0], 2).is_ok());
         assert!(validate(&[], 0).is_ok());
     }
-
     #[test]
     fn validate_arity_too_few() {
-        let err = validate(&[0, 1], 1).unwrap_err();
-        assert!(matches!(
-            err,
+        assert_eq!(
+            validate(&[0, 1], 1).unwrap_err(),
             UserParamError::Arity {
                 expected: 2,
                 got: 1
             }
-        ));
+        );
     }
-
     #[test]
     fn validate_arity_too_many() {
-        let err = validate(&[0], 3).unwrap_err();
-        assert!(matches!(
-            err,
+        assert_eq!(
+            validate(&[0], 3).unwrap_err(),
             UserParamError::Arity {
                 expected: 1,
                 got: 3
             }
-        ));
+        );
     }
-
     #[test]
     fn validate_gap() {
-        let err = validate(&[0, 2], 3).unwrap_err();
-        assert!(matches!(err, UserParamError::Gap { missing: 2, .. }));
+        assert!(matches!(
+            validate(&[0, 2], 3).unwrap_err(),
+            UserParamError::Gap { missing: 2, .. }
+        ));
     }
-
     #[test]
     fn bind_substitutes_int_param() {
-        let q = parse("SELECT * FROM users WHERE id = $1");
-        let bound = bind(&q, &[Value::Integer(42)]).unwrap();
-        let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
-        };
+        let t = bind_table("SELECT * FROM users WHERE id = $1", &[Value::Integer(42)]);
         let Expr::BinaryOp { rhs, .. } = t.where_expr.unwrap() else {
-            panic!("expected BinaryOp");
+            panic!();
         };
         assert!(matches!(
             *rhs,
@@ -1721,34 +1186,29 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn bound_in_subquery_retains_outer_parameter_numbering() {
-        let query = parse(
-            "SELECT * FROM policy_rules WHERE policy_id IN (SELECT id FROM policies WHERE account_id = $2) AND id = $1",
-        );
         let values = [Value::text("rule"), Value::text("account")];
-        let bound = bind(&query, &values).expect("bind outer and inner parameters");
+        let bound = bind_sql(
+            "SELECT * FROM policy_rules WHERE policy_id IN (SELECT id FROM policies WHERE account_id = $2) AND id = $1",
+            &values,
+        );
         assert!(collect_indices(&bound).is_empty());
         let mut inspected_subquery = false;
         visit_query_expr(&bound, &mut |expr| {
             if let Expr::Subquery { query, .. } = expr {
                 inspected_subquery = true;
                 let QueryExpr::Table(table) = query.query.as_ref() else {
-                    panic!("expected a table subquery");
+                    panic!();
                 };
                 let Some(Expr::BinaryOp { rhs, .. }) = &table.where_expr else {
-                    panic!("expected an account predicate");
+                    panic!();
                 };
-                assert!(matches!(
-                    rhs.as_ref(),
-                    Expr::Literal { value, .. } if value == &values[1]
-                ));
+                assert!(matches!(rhs.as_ref(), Expr::Literal { value, .. } if value == &values[1]));
             }
         });
         assert!(inspected_subquery);
     }
-
     #[test]
     fn failed_in_subquery_bind_rejects_the_query() {
         let query = parse(
@@ -1756,70 +1216,52 @@ mod tests {
         );
         assert!(bind(&query, &[Value::Boolean(true)]).is_err());
     }
-
     #[test]
     fn bind_substitutes_question_numbered_param() {
-        let q = parse("SELECT * FROM users WHERE id = ?1 AND name = ?2");
-        let bound = bind(&q, &[Value::Integer(42), Value::text("Alice")]).unwrap();
-        let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
-        };
-        let mut literals: Vec<Value> = Vec::new();
-        visit_expr(&t.where_expr.unwrap(), &mut |e| {
-            if let Expr::Literal { value, .. } = e {
-                literals.push(value.clone());
-            }
-        });
+        let literals = where_literals(&bind_table(
+            "SELECT * FROM users WHERE id = ?1 AND name = ?2",
+            &[Value::Integer(42), Value::text("Alice")],
+        ));
         assert!(literals.iter().any(|v| matches!(v, Value::Integer(42))));
         assert!(literals
             .iter()
             .any(|v| matches!(v, Value::Text(s) if s.as_ref() == "Alice")));
     }
-
     #[test]
     fn bind_substitutes_text_and_null() {
-        let q = parse("SELECT * FROM users WHERE name = $1 AND deleted = $2");
-        let bound = bind(&q, &[Value::text("Alice"), Value::Null]).unwrap();
-        let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
-        };
-        let mut literals: Vec<Value> = Vec::new();
-        visit_expr(&t.where_expr.unwrap(), &mut |e| {
-            if let Expr::Literal { value, .. } = e {
-                literals.push(value.clone());
-            }
-        });
+        let literals = where_literals(&bind_table(
+            "SELECT * FROM users WHERE name = $1 AND deleted = $2",
+            &[Value::text("Alice"), Value::Null],
+        ));
         assert!(literals
             .iter()
             .any(|v| matches!(v, Value::Text(s) if s.as_ref() == "Alice")));
         assert!(literals.iter().any(|v| matches!(v, Value::Null)));
     }
-
     #[test]
     fn bind_search_similar_vector_param() {
-        let q = parse("SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5");
-        let bound = bind(&q, &[Value::Vector(vec![0.1, 0.2, 0.3])]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Similar {
+        let SearchCommand::Similar {
             vector,
             vector_param,
             collection,
             limit,
             ..
-        }) = bound
+        } = bind_search_cmd(
+            "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 5",
+            &[Value::Vector(vec![0.1, 0.2, 0.3])],
+        )
         else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert_eq!(vector, vec![0.1f32, 0.2, 0.3]);
-        assert_eq!(vector_param, None, "vector_param must be cleared post-bind");
+        assert_eq!(vector_param, None);
         assert_eq!(collection, "embeddings");
         assert_eq!(limit, 5);
     }
-
     fn bind_search(sql: &str, params: &[Value]) -> Result<QueryExpr, UserParamError> {
         let (parsed, vectors) = reddb_rql::parser::parse_for_binding(sql).expect(sql);
         bind_with_vectors(&parsed.query, &vectors, params)
     }
-
     #[test]
     fn vector_search_parameters_give_the_same_query_as_values_in_the_text() {
         let vector = Value::Vector(vec![0.5, -1.0]);
@@ -1868,14 +1310,9 @@ mod tests {
         for (with_parameters, with_values, params) in cases {
             let bound = bind_search(with_parameters, &params).expect(with_parameters);
             let clean = |query: &QueryExpr| strip_spans(&format!("{query:?}"));
-            assert_eq!(
-                clean(&bound),
-                clean(&parse(with_values)),
-                "{with_parameters}"
-            );
+            assert_eq!(clean(&bound), clean(&parse(with_values)));
         }
     }
-
     fn strip_spans(debug: &str) -> String {
         let mut out = String::new();
         let mut rest = debug;
@@ -1888,12 +1325,11 @@ mod tests {
                     depth += i32::from(c == '{') - i32::from(c == '}');
                     (c == '}' && depth == 0).then_some(at + i + 1)
                 })
-                .expect("a span ends");
+                .expect("");
             rest = &rest[end..];
         }
         out + rest
     }
-
     #[test]
     fn vector_slots_follow_their_join_source_and_survive_rebinding() {
         let sql = "FROM (VECTOR SEARCH a SIMILAR TO [0.5]) AS x \
@@ -1910,7 +1346,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn vector_search_refuses_values_of_the_wrong_type() {
         let vector = Value::Vector(vec![0.5]);
@@ -1961,77 +1396,63 @@ mod tests {
                 "expects 2, got 1",
             ),
         ] {
-            let error = bind_search(sql, &params).expect_err(sql).to_string();
-            assert!(error.contains(message), "{sql}: {error}");
+            assert!(bind_search(sql, &params)
+                .expect_err(sql)
+                .to_string()
+                .contains(message));
         }
         assert!(parse_multi("VECTOR SEARCH v SIMILAR TO $1 WHERE a = ?").is_err());
         let twice = parse("VECTOR SEARCH v SIMILAR TO [0.5] WHERE a = $1 WHERE b = 2");
         assert_eq!(collect_indices(&twice), Vec::<usize>::new());
     }
-
     #[test]
     fn bind_search_similar_limit_param() {
-        let q = parse("SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings LIMIT $1");
-        let bound = bind(&q, &[Value::Integer(25)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Similar {
-            limit,
-            limit_param,
-            min_score_param,
-            ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Similar");
-        };
-        assert_eq!(limit, 25);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
-        assert_eq!(min_score_param, None);
+        assert!(matches!(
+            bind_search_cmd(
+                "SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings LIMIT $1",
+                &[Value::Integer(25)],
+            ),
+            SearchCommand::Similar {
+                limit: 25,
+                limit_param: None,
+                min_score_param: None,
+                ..
+            }
+        ));
     }
-
     #[test]
     fn a_limit_takes_a_whole_float_only() {
         let q = parse("SELECT * FROM t LIMIT $1 OFFSET $2");
-        let QueryExpr::Table(bound) = bind(&q, &[Value::Float(5.0), Value::Float(2.0)]).unwrap()
-        else {
-            panic!("expected a table query");
-        };
+        let bound = bind_table(
+            "SELECT * FROM t LIMIT $1 OFFSET $2",
+            &[Value::Float(5.0), Value::Float(2.0)],
+        );
         assert_eq!((bound.limit, bound.offset), (Some(5), Some(2)));
         assert!(bind(&q, &[Value::Float(5.5), Value::Integer(0)]).is_err());
         assert!(bind(&q, &[Value::Float(-5.0), Value::Integer(0)]).is_err());
-
         let q = parse("SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings LIMIT $1");
         assert!(bind(&q, &[Value::Float(5.0)]).is_ok());
         assert!(bind(&q, &[Value::Float(0.5)]).is_err());
     }
-
     #[test]
     fn bind_search_similar_min_score_param() {
-        let q = parse("SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings MIN_SCORE $1");
-        let bound = bind(&q, &[Value::Float(0.42)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Similar {
+        let SearchCommand::Similar {
             min_score,
             min_score_param,
             ..
-        }) = bound
+        } = bind_search_cmd(
+            "SEARCH SIMILAR [0.1, 0.2] COLLECTION embeddings MIN_SCORE $1",
+            &[Value::Float(0.42)],
+        )
         else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert!((min_score - 0.42_f32).abs() < 1e-6);
         assert_eq!(min_score_param, None);
     }
-
     #[test]
     fn bind_search_similar_limit_and_min_score_together() {
-        let q = parse("SEARCH SIMILAR $1 COLLECTION embeddings LIMIT $2 MIN_SCORE $3");
-        let bound = bind(
-            &q,
-            &[
-                Value::Vector(vec![0.1, 0.2]),
-                Value::Integer(7),
-                Value::Float(0.9),
-            ],
-        )
-        .unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Similar {
+        let SearchCommand::Similar {
             limit,
             min_score,
             vector,
@@ -2039,119 +1460,99 @@ mod tests {
             limit_param,
             min_score_param,
             ..
-        }) = bound
+        } = bind_search_cmd(
+            "SEARCH SIMILAR $1 COLLECTION embeddings LIMIT $2 MIN_SCORE $3",
+            &[
+                Value::Vector(vec![0.1, 0.2]),
+                Value::Integer(7),
+                Value::Float(0.9),
+            ],
+        )
         else {
-            panic!("expected SearchCommand::Similar");
+            panic!();
         };
         assert_eq!(vector, vec![0.1_f32, 0.2]);
         assert_eq!(limit, 7);
         assert!((min_score - 0.9_f32).abs() < 1e-6);
-        assert_eq!(vector_param, None);
-        assert_eq!(limit_param, None);
-        assert_eq!(min_score_param, None);
+        assert_eq!(
+            (vector_param, limit_param, min_score_param),
+            (None, None, None)
+        );
     }
-
     #[test]
     fn bind_ask_question_param() {
-        let q = parse("ASK $1 USING openai LIMIT 1");
-        let bound = bind(&q, &[Value::text("why did incident FDD-12313 fail?")]).unwrap();
-        let QueryExpr::Ask(ask) = bound else {
-            panic!("expected Ask");
+        let QueryExpr::Ask(ask) = bind_sql(
+            "ASK $1 USING openai LIMIT 1",
+            &[Value::text("why did incident FDD-12313 fail?")],
+        ) else {
+            panic!();
         };
         assert_eq!(ask.question, "why did incident FDD-12313 fail?");
         assert_eq!(ask.question_param, None);
         assert_eq!(ask.provider.as_deref(), Some("openai"));
     }
-
-    #[test]
-    fn bind_ask_question_param_rejects_non_text() {
-        let q = parse("ASK $1 USING openai LIMIT 1");
-        let err = bind(&q, &[Value::Integer(42)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "ASK question parameter",
-                got: "integer"
-            }
-        ));
+    macro_rules! mismatch_tests {
+        ($($name:ident => $sql:expr, $param:expr, $slot:expr, $got:expr;)*) => {
+            $(#[test] fn $name() { assert_mismatch($sql, &[$param], $slot, $got); })*
+        };
     }
-
-    #[test]
-    fn bind_search_similar_limit_rejects_non_integer() {
-        let q = parse("SEARCH SIMILAR [0.1] COLLECTION e LIMIT $1");
-        let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SEARCH SIMILAR LIMIT parameter",
-                    got: "text"
+    macro_rules! search_limit_tests {
+        (@one $ok:ident, $zero:ident, $bad:ident, $sql_ok:literal, $sql_err:literal, $n:literal, $var:ident, $f:ident, $p:ident, $slot:literal) => {
+            #[test]
+            fn $ok() {
+                match bind_search_cmd($sql_ok, &[Value::Integer($n)]) {
+                    SearchCommand::$var { $f: $n, $p: None, .. } => {}
+                    other => panic!("{other:?}"),
                 }
-            ),
-            "got {err:?}"
-        );
+            }
+            #[test]
+            fn $zero() {
+                assert_mismatch_slot($sql_err, &[Value::Integer(0)], concat!($slot, " (must be > 0)"));
+            }
+            #[test]
+            fn $bad() {
+                assert_mismatch($sql_err, &[Value::text("five")], $slot, "text");
+            }
+        };
+        (@entry $ok:ident, $zero:ident, $bad:ident => $sql:literal; $n:literal, $var:ident, $slot:literal) => {
+            search_limit_tests!(@one $ok, $zero, $bad, $sql, $sql, $n, $var, limit, limit_param, $slot);
+        };
+        (@entry $ok:ident, $zero:ident, $bad:ident => $sql:literal; $n:literal, $var:ident($f:ident, $p:ident), $slot:literal) => {
+            search_limit_tests!(@one $ok, $zero, $bad, $sql, $sql, $n, $var, $f, $p, $slot);
+        };
+        (@entry $ok:ident, $zero:ident, $bad:ident => $sql_ok:literal | $sql_err:literal; $n:literal, $var:ident, $slot:literal) => {
+            search_limit_tests!(@one $ok, $zero, $bad, $sql_ok, $sql_err, $n, $var, limit, limit_param, $slot);
+        };
+        ($({ $($entry:tt)+ })*) => {
+            $(search_limit_tests!(@entry $($entry)+);)*
+        };
     }
-
+    mismatch_tests! {
+        bind_ask_question_param_rejects_non_text => "ASK $1 USING openai LIMIT 1", Value::Integer(42), "ASK question parameter", "integer";
+        bind_search_similar_limit_rejects_non_integer => "SEARCH SIMILAR [0.1] COLLECTION e LIMIT $1", Value::text("five"), "SEARCH SIMILAR LIMIT parameter", "text";
+        bind_search_similar_min_score_rejects_non_numeric => "SEARCH SIMILAR [0.1] COLLECTION e MIN_SCORE $1", Value::Vector(vec![1.0]), "SEARCH SIMILAR MIN_SCORE parameter", "vector";
+        bind_search_similar_rejects_non_vector_param => "SEARCH SIMILAR $1 COLLECTION embeddings", Value::Integer(42), "SEARCH SIMILAR vector parameter", "integer";
+        bind_search_text_query_rejects_non_text => "SEARCH TEXT $1 COLLECTION docs LIMIT 10", Value::Integer(42), "SEARCH TEXT query parameter", "integer";
+        bind_search_similar_text_rejects_non_text => "SEARCH SIMILAR TEXT $1 COLLECTION docs", Value::Integer(42), "SEARCH SIMILAR TEXT parameter", "integer";
+        bind_select_limit_rejects_non_integer => "SELECT * FROM users LIMIT $1", Value::text("ten"), "SELECT LIMIT parameter", "text";
+    }
     #[test]
     fn bind_search_similar_limit_rejects_zero_or_negative() {
-        let q = parse("SEARCH SIMILAR [0.1] COLLECTION e LIMIT $1");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH SIMILAR LIMIT parameter (must be > 0)",
-                ..
-            }
-        ));
-        let err = bind(&q, &[Value::Integer(-3)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH SIMILAR LIMIT parameter (must be > 0)",
-                ..
-            }
-        ));
+        for v in [0, -3] {
+            assert_mismatch_slot(
+                "SEARCH SIMILAR [0.1] COLLECTION e LIMIT $1",
+                &[Value::Integer(v)],
+                "SEARCH SIMILAR LIMIT parameter (must be > 0)",
+            );
+        }
     }
-
-    #[test]
-    fn bind_search_similar_min_score_rejects_non_numeric() {
-        let q = parse("SEARCH SIMILAR [0.1] COLLECTION e MIN_SCORE $1");
-        let err = bind(&q, &[Value::Vector(vec![1.0])]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH SIMILAR MIN_SCORE parameter",
-                got: "vector"
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_similar_rejects_non_vector_param() {
-        let q = parse("SEARCH SIMILAR $1 COLLECTION embeddings");
-        let err = bind(&q, &[Value::Integer(42)]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SEARCH SIMILAR vector parameter",
-                    got: "integer"
-                }
-            ),
-            "got {err:?}"
-        );
-    }
-
     #[test]
     fn bind_search_similar_empty_vector_param() {
-        let q = parse("SEARCH SIMILAR $1 COLLECTION embeddings");
-        let bound = bind(&q, &[Value::Vector(vec![])]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Similar { vector, .. }) = bound else {
-            panic!("expected SearchCommand::Similar");
-        };
-        assert!(vector.is_empty());
+        assert!(matches!(
+            bind_search_cmd("SEARCH SIMILAR $1 COLLECTION embeddings", &[Value::Vector(vec![])]),
+            SearchCommand::Similar { vector, .. } if vector.is_empty()
+        ));
     }
-
     #[test]
     fn bind_parameters_substitutes_all_wire_value_variants() {
         let q = parse(
@@ -2159,7 +1560,6 @@ mod tests {
              (n, ok, count, score, name, payload, dense, body, seen_at, ident) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         );
-        let uuid = [1_u8; 16];
         let params = vec![
             Value::Null,
             Value::Boolean(true),
@@ -2170,21 +1570,18 @@ mod tests {
             Value::Vector(vec![0.25, 0.5]),
             Value::Json(br#"{"a":1}"#.to_vec()),
             Value::Timestamp(1_700_000_000),
-            Value::Uuid(uuid),
+            Value::Uuid([1_u8; 16]),
         ];
-        let bound = bind_parameters(&q, &params).unwrap();
-        let QueryExpr::Insert(insert) = bound else {
-            panic!("expected Insert");
+        let QueryExpr::Insert(insert) = bind_parameters(&q, &params).unwrap() else {
+            panic!();
         };
         assert_eq!(insert.values, vec![params]);
     }
-
     #[test]
     fn bind_parameters_reuses_duplicate_index() {
         let q = parse("SELECT * FROM users WHERE id = $1 OR manager_id = $1");
-        let bound = bind_parameters(&q, &[Value::Integer(7)]).unwrap();
-        let QueryExpr::Table(table) = bound else {
-            panic!("expected Table");
+        let QueryExpr::Table(table) = bind_parameters(&q, &[Value::Integer(7)]).unwrap() else {
+            panic!();
         };
         assert!(table.where_expr.is_some());
         assert_eq!(
@@ -2192,477 +1589,87 @@ mod tests {
             Vec::<usize>::new()
         );
     }
-
-    #[test]
-    fn bind_search_hybrid_limit_param() {
-        let q = parse("SEARCH HYBRID SIMILAR [0.1, 0.2] TEXT 'q' COLLECTION svc LIMIT $1");
-        let bound = bind(&q, &[Value::Integer(30)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Hybrid {
-            limit, limit_param, ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Hybrid");
-        };
-        assert_eq!(limit, 30);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
+    search_limit_tests! {
+        { bind_search_hybrid_limit_param, bind_search_hybrid_limit_rejects_zero, bind_search_hybrid_limit_rejects_non_integer => "SEARCH HYBRID SIMILAR [0.1, 0.2] TEXT 'q' COLLECTION svc LIMIT $1" | "SEARCH HYBRID TEXT 'q' COLLECTION svc LIMIT $1"; 30, Hybrid, "SEARCH HYBRID LIMIT parameter" }
+        { bind_search_spatial_nearest_k_param, bind_search_spatial_nearest_k_rejects_zero, bind_search_spatial_nearest_k_rejects_non_integer => "SEARCH SPATIAL NEAREST 40.7128 74.0060 K $1 COLLECTION sites COLUMN location"; 7, SpatialNearest(k, k_param), "SEARCH SPATIAL NEAREST K parameter" }
+        { bind_search_text_limit_param, bind_search_text_limit_rejects_zero, bind_search_text_limit_rejects_non_integer => "SEARCH TEXT 'hello' COLLECTION docs LIMIT $1"; 15, Text, "SEARCH TEXT LIMIT parameter" }
+        { bind_search_multimodal_limit_param, bind_search_multimodal_limit_rejects_zero, bind_search_multimodal_limit_rejects_non_integer => "SEARCH MULTIMODAL 'user:123' COLLECTION people LIMIT $1" | "SEARCH MULTIMODAL 'k' COLLECTION people LIMIT $1"; 40, Multimodal, "SEARCH MULTIMODAL LIMIT parameter" }
+        { bind_search_index_limit_param, bind_search_index_limit_rejects_zero, bind_search_index_limit_rejects_non_integer => "SEARCH INDEX cpf VALUE '000.000.000-00' COLLECTION people LIMIT $1" | "SEARCH INDEX cpf VALUE 'x' COLLECTION people LIMIT $1"; 50, Index, "SEARCH INDEX LIMIT parameter" }
+        { bind_search_context_limit_param, bind_search_context_limit_rejects_zero, bind_search_context_limit_rejects_non_integer => "SEARCH CONTEXT 'hello' COLLECTION docs LIMIT $1"; 60, Context, "SEARCH CONTEXT LIMIT parameter" }
+        { bind_search_spatial_radius_limit_param, bind_search_spatial_radius_limit_rejects_zero, bind_search_spatial_radius_limit_rejects_non_integer => "SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT $1"; 50, SpatialRadius, "SEARCH SPATIAL RADIUS LIMIT parameter" }
+        { bind_search_spatial_bbox_limit_param, bind_search_spatial_bbox_limit_rejects_zero, bind_search_spatial_bbox_limit_rejects_non_integer => "SEARCH SPATIAL BBOX 0.0 0.0 1.0 1.0 COLLECTION sites COLUMN location LIMIT $1"; 50, SpatialBbox, "SEARCH SPATIAL BBOX LIMIT parameter" }
     }
-
     #[test]
     fn bind_search_hybrid_k_param() {
-        let q = parse("SEARCH HYBRID TEXT 'q' COLLECTION svc K $1");
-        let bound = bind(&q, &[Value::Integer(7)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Hybrid {
-            limit, limit_param, ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Hybrid");
-        };
-        assert_eq!(limit, 7);
-        assert_eq!(limit_param, None);
-    }
-
-    #[test]
-    fn bind_search_hybrid_limit_rejects_non_integer() {
-        let q = parse("SEARCH HYBRID TEXT 'q' COLLECTION svc LIMIT $1");
-        let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SEARCH HYBRID LIMIT parameter",
-                    got: "text"
-                }
+        assert!(matches!(
+            bind_search_cmd(
+                "SEARCH HYBRID TEXT 'q' COLLECTION svc K $1",
+                &[Value::Integer(7)]
             ),
-            "got {err:?}"
-        );
-    }
-
-    #[test]
-    fn bind_search_hybrid_limit_rejects_zero() {
-        let q = parse("SEARCH HYBRID TEXT 'q' COLLECTION svc LIMIT $1");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH HYBRID LIMIT parameter (must be > 0)",
+            SearchCommand::Hybrid {
+                limit: 7,
+                limit_param: None,
                 ..
             }
         ));
     }
-
-    #[test]
-    fn bind_search_spatial_nearest_k_param() {
-        let q =
-            parse("SEARCH SPATIAL NEAREST 40.7128 74.0060 K $1 COLLECTION sites COLUMN location");
-        let bound = bind(&q, &[Value::Integer(7)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::SpatialNearest { k, k_param, .. }) = bound
-        else {
-            panic!("expected SpatialNearest");
-        };
-        assert_eq!(k, 7);
-        assert_eq!(k_param, None, "k_param must be cleared post-bind");
-    }
-
-    #[test]
-    fn bind_search_spatial_nearest_k_rejects_zero() {
-        let q =
-            parse("SEARCH SPATIAL NEAREST 40.7128 74.0060 K $1 COLLECTION sites COLUMN location");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH SPATIAL NEAREST K parameter (must be > 0)",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_spatial_nearest_k_rejects_non_integer() {
-        let q =
-            parse("SEARCH SPATIAL NEAREST 40.7128 74.0060 K $1 COLLECTION sites COLUMN location");
-        let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH SPATIAL NEAREST K parameter",
-                got: "text"
-            }
-        ));
-    }
-
     #[test]
     fn bind_search_text_query_param() {
-        let q = parse("SEARCH TEXT $1 COLLECTION docs LIMIT 50");
-        let bound = bind(&q, &[Value::text("reddb")]).expect("bind SEARCH TEXT $1");
-        let QueryExpr::SearchCommand(SearchCommand::Text {
-            query,
-            collection,
-            limit,
-            query_param,
-            limit_param,
-            ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Text");
-        };
-        assert_eq!(query, "reddb");
-        assert_eq!(collection.as_deref(), Some("docs"));
-        assert_eq!(limit, 50);
-        assert_eq!(query_param, None, "query_param must be cleared post-bind");
-        assert_eq!(limit_param, None);
+        assert!(matches!(
+            bind_search_cmd("SEARCH TEXT $1 COLLECTION docs LIMIT 50", &[Value::text("reddb")]),
+            SearchCommand::Text { query, collection, limit: 50, query_param: None, limit_param: None, .. }
+                if query == "reddb" && collection.as_deref() == Some("docs")
+        ));
     }
-
     #[test]
     fn bind_search_text_query_and_limit_params() {
-        let q = parse("SEARCH TEXT $1 COLLECTION docs LIMIT $2");
-        let bound = bind(&q, &[Value::text("passport renewal"), Value::Integer(25)])
-            .expect("bind SEARCH TEXT $1 LIMIT $2");
-        let QueryExpr::SearchCommand(SearchCommand::Text {
-            query,
-            limit,
-            query_param,
-            limit_param,
-            ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Text");
-        };
-        assert_eq!(query, "passport renewal");
-        assert_eq!(limit, 25);
-        assert_eq!(query_param, None);
-        assert_eq!(limit_param, None);
-    }
-
-    #[test]
-    fn bind_search_text_query_rejects_non_text() {
-        let q = parse("SEARCH TEXT $1 COLLECTION docs LIMIT 10");
-        let err = bind(&q, &[Value::Integer(42)]).expect_err("non-text query param must fail");
         assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH TEXT query parameter",
-                got: "integer"
-            }
+            bind_search_cmd(
+                "SEARCH TEXT $1 COLLECTION docs LIMIT $2",
+                &[Value::text("passport renewal"), Value::Integer(25)],
+            ),
+            SearchCommand::Text { query, limit: 25, query_param: None, limit_param: None, .. }
+                if query == "passport renewal"
         ));
     }
-
-    #[test]
-    fn bind_search_text_limit_param() {
-        let q = parse("SEARCH TEXT 'hello' COLLECTION docs LIMIT $1");
-        let bound = bind(&q, &[Value::Integer(15)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Text {
-            limit, limit_param, ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Text");
-        };
-        assert_eq!(limit, 15);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
-    }
-
-    #[test]
-    fn bind_search_text_limit_rejects_zero() {
-        let q = parse("SEARCH TEXT 'hello' COLLECTION docs LIMIT $1");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH TEXT LIMIT parameter (must be > 0)",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_text_limit_rejects_non_integer() {
-        let q = parse("SEARCH TEXT 'hello' COLLECTION docs LIMIT $1");
-        let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH TEXT LIMIT parameter",
-                got: "text"
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_multimodal_limit_param() {
-        let q = parse("SEARCH MULTIMODAL 'user:123' COLLECTION people LIMIT $1");
-        let bound = bind(&q, &[Value::Integer(40)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Multimodal {
-            limit, limit_param, ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Multimodal");
-        };
-        assert_eq!(limit, 40);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
-    }
-
-    #[test]
-    fn bind_search_multimodal_limit_rejects_zero() {
-        let q = parse("SEARCH MULTIMODAL 'k' COLLECTION people LIMIT $1");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH MULTIMODAL LIMIT parameter (must be > 0)",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_multimodal_limit_rejects_non_integer() {
-        let q = parse("SEARCH MULTIMODAL 'k' COLLECTION people LIMIT $1");
-        let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH MULTIMODAL LIMIT parameter",
-                got: "text"
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_index_limit_param() {
-        let q = parse("SEARCH INDEX cpf VALUE '000.000.000-00' COLLECTION people LIMIT $1");
-        let bound = bind(&q, &[Value::Integer(50)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Index {
-            limit, limit_param, ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Index");
-        };
-        assert_eq!(limit, 50);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
-    }
-
-    #[test]
-    fn bind_search_index_limit_rejects_zero() {
-        let q = parse("SEARCH INDEX cpf VALUE 'x' COLLECTION people LIMIT $1");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH INDEX LIMIT parameter (must be > 0)",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_index_limit_rejects_non_integer() {
-        let q = parse("SEARCH INDEX cpf VALUE 'x' COLLECTION people LIMIT $1");
-        let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH INDEX LIMIT parameter",
-                got: "text"
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_context_limit_param() {
-        let q = parse("SEARCH CONTEXT 'hello' COLLECTION docs LIMIT $1");
-        let bound = bind(&q, &[Value::Integer(60)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Context {
-            limit, limit_param, ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Context");
-        };
-        assert_eq!(limit, 60);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
-    }
-
-    #[test]
-    fn bind_search_context_limit_rejects_zero() {
-        let q = parse("SEARCH CONTEXT 'hello' COLLECTION docs LIMIT $1");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH CONTEXT LIMIT parameter (must be > 0)",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_context_limit_rejects_non_integer() {
-        let q = parse("SEARCH CONTEXT 'hello' COLLECTION docs LIMIT $1");
-        let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH CONTEXT LIMIT parameter",
-                got: "text"
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_spatial_radius_limit_param() {
-        let q = parse(
-            "SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT $1",
-        );
-        let bound = bind(&q, &[Value::Integer(50)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::SpatialRadius {
-            limit, limit_param, ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::SpatialRadius");
-        };
-        assert_eq!(limit, 50);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
-    }
-
-    #[test]
-    fn bind_search_spatial_radius_limit_rejects_zero() {
-        let q = parse(
-            "SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT $1",
-        );
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH SPATIAL RADIUS LIMIT parameter (must be > 0)",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_spatial_radius_limit_rejects_non_integer() {
-        let q = parse(
-            "SEARCH SPATIAL RADIUS 48.8566 2.3522 10.0 COLLECTION sites COLUMN location LIMIT $1",
-        );
-        let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH SPATIAL RADIUS LIMIT parameter",
-                got: "text"
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_spatial_bbox_limit_param() {
-        let q =
-            parse("SEARCH SPATIAL BBOX 0.0 0.0 1.0 1.0 COLLECTION sites COLUMN location LIMIT $1");
-        let bound = bind(&q, &[Value::Integer(50)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::SpatialBbox {
-            limit, limit_param, ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::SpatialBbox");
-        };
-        assert_eq!(limit, 50);
-        assert_eq!(limit_param, None, "limit_param must be cleared post-bind");
-    }
-
-    #[test]
-    fn bind_search_spatial_bbox_limit_rejects_zero() {
-        let q =
-            parse("SEARCH SPATIAL BBOX 0.0 0.0 1.0 1.0 COLLECTION sites COLUMN location LIMIT $1");
-        let err = bind(&q, &[Value::Integer(0)]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH SPATIAL BBOX LIMIT parameter (must be > 0)",
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn bind_search_spatial_bbox_limit_rejects_non_integer() {
-        let q =
-            parse("SEARCH SPATIAL BBOX 0.0 0.0 1.0 1.0 COLLECTION sites COLUMN location LIMIT $1");
-        let err = bind(&q, &[Value::text("five")]).unwrap_err();
-        assert!(matches!(
-            err,
-            UserParamError::TypeMismatch {
-                slot: "SEARCH SPATIAL BBOX LIMIT parameter",
-                got: "text"
-            }
-        ));
-    }
-
     #[test]
     fn bind_search_similar_text_param() {
-        let q = parse("SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT 5 USING openai");
-        let bound = bind(&q, &[Value::text("find vulnerabilities")]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Similar {
-            vector,
-            text,
-            text_param,
-            collection,
-            limit,
-            provider,
-            ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Similar");
-        };
-        assert!(vector.is_empty());
-        assert_eq!(text.as_deref(), Some("find vulnerabilities"));
-        assert_eq!(text_param, None, "text_param must be cleared post-bind");
-        assert_eq!(collection, "docs");
-        assert_eq!(limit, 5);
-        assert_eq!(provider.as_deref(), Some("openai"));
-    }
-
-    #[test]
-    fn bind_search_similar_text_rejects_non_text() {
-        let q = parse("SEARCH SIMILAR TEXT $1 COLLECTION docs");
-        let err = bind(&q, &[Value::Integer(42)]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SEARCH SIMILAR TEXT parameter",
-                    got: "integer"
-                }
+        assert!(matches!(
+            bind_search_cmd(
+                "SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT 5 USING openai",
+                &[Value::text("find vulnerabilities")],
             ),
-            "got {err:?}"
-        );
+            SearchCommand::Similar {
+                vector, text, text_param: None, collection, limit: 5, provider, ..
+            } if vector.is_empty()
+                && text.as_deref() == Some("find vulnerabilities")
+                && collection == "docs"
+                && provider.as_deref() == Some("openai")
+        ));
     }
-
     #[test]
     fn bind_search_similar_text_with_limit_param() {
-        let q = parse("SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT $2");
-        let bound = bind(&q, &[Value::text("hello"), Value::Integer(11)]).unwrap();
-        let QueryExpr::SearchCommand(SearchCommand::Similar {
-            text,
-            text_param,
-            limit,
-            limit_param,
-            ..
-        }) = bound
-        else {
-            panic!("expected SearchCommand::Similar");
-        };
-        assert_eq!(text.as_deref(), Some("hello"));
-        assert_eq!(text_param, None);
-        assert_eq!(limit, 11);
-        assert_eq!(limit_param, None);
+        assert!(matches!(
+            bind_search_cmd(
+                "SEARCH SIMILAR TEXT $1 COLLECTION docs LIMIT $2",
+                &[Value::text("hello"), Value::Integer(11)],
+            ),
+            SearchCommand::Similar {
+                text,
+                text_param: None,
+                limit: 11,
+                limit_param: None,
+                ..
+            } if text.as_deref() == Some("hello")
+        ));
     }
-
     #[test]
     fn bind_insert_values_with_vector_param() {
-        let q = parse("INSERT INTO embeddings (dense, content) VALUES ($1, $2)");
-        let vec = Value::Vector(vec![0.1, 0.2, 0.3]);
-        let bound = bind(&q, &[vec.clone(), Value::text("doc text")]).unwrap();
-        let QueryExpr::Insert(insert) = bound else {
-            panic!("expected Insert");
+        let QueryExpr::Insert(insert) = bind_sql(
+            "INSERT INTO embeddings (dense, content) VALUES ($1, $2)",
+            &[Value::Vector(vec![0.1, 0.2, 0.3]), Value::text("doc text")],
+        ) else {
+            panic!();
         };
         assert_eq!(insert.values.len(), 1);
         assert_eq!(insert.values[0].len(), 2);
@@ -2670,76 +1677,65 @@ mod tests {
             matches!(insert.values[0][0], Value::Vector(ref v) if v == &vec![0.1f32, 0.2, 0.3])
         );
         assert!(matches!(insert.values[0][1], Value::Text(ref s) if s.as_ref() == "doc text"));
-        let row0 = &insert.value_exprs[0];
         assert!(matches!(
-            &row0[0],
+            &insert.value_exprs[0][0],
             Expr::Literal {
                 value: Value::Vector(_),
                 ..
             }
         ));
     }
-
     #[test]
     fn bind_insert_on_conflict_update_assignment_param() {
-        let query = parse(
+        let QueryExpr::Insert(insert) = bind_sql(
             "INSERT INTO users (email, name) VALUES ($1, $2) \
              ON CONFLICT (email) DO UPDATE SET name = $3",
-        );
-        let bound = bind(
-            &query,
             &[
                 Value::text("ada@example.com"),
                 Value::text("Ada"),
                 Value::text("Grace"),
             ],
-        )
-        .expect("all INSERT conflict parameters should bind");
-        let QueryExpr::Insert(insert) = bound else {
-            panic!("expected insert");
+        ) else {
+            panic!();
         };
-        let Some(reddb_rql::ast::OnConflictClause {
-            action: reddb_rql::ast::OnConflictAction::DoUpdate { assignments, .. },
+        let Some(OnConflictClause {
+            action: OnConflictAction::DoUpdate { assignments, .. },
             ..
         }) = insert.on_conflict
         else {
-            panic!("expected conflict update");
+            panic!();
         };
-
         assert!(matches!(
             assignments.as_slice(),
             [(column, Expr::Literal { value: Value::Text(value), .. })]
                 if column == "name" && value.as_ref() == "Grace"
         ));
     }
-
     #[test]
     fn bind_insert_arity_mismatch() {
-        let q = parse("INSERT INTO t (a, b) VALUES ($1, $2)");
-        let err = bind(&q, &[Value::Integer(1)]).unwrap_err();
-        assert!(matches!(
-            err,
+        assert_eq!(
+            bind(
+                &parse("INSERT INTO t (a, b) VALUES ($1, $2)"),
+                &[Value::Integer(1)]
+            )
+            .unwrap_err(),
             UserParamError::Arity {
                 expected: 2,
                 got: 1
             }
-        ));
+        );
     }
-
     #[test]
     fn bind_update_assignments_and_where_params() {
-        let q = parse("UPDATE users SET age = $1, active = $2 WHERE name = $3");
-        let bound = bind(
-            &q,
+        let QueryExpr::Update(update) = bind_sql(
+            "UPDATE users SET age = $1, active = $2 WHERE name = $3",
             &[
                 Value::Integer(31),
                 Value::Boolean(true),
                 Value::text("Alice"),
             ],
-        )
-        .unwrap();
-        let QueryExpr::Update(update) = bound else {
-            panic!("expected Update");
+        ) else {
+            panic!();
         };
         assert_eq!(update.assignments.len(), 2);
         assert!(matches!(update.assignments[0].1, Value::Integer(31)));
@@ -2747,127 +1743,81 @@ mod tests {
         assert!(update.where_expr.is_some());
         assert!(update.filter.is_some());
     }
-
     #[test]
     fn bind_delete_where_param() {
-        let q = parse("DELETE FROM users WHERE active = $1");
-        let bound = bind(&q, &[Value::Boolean(false)]).unwrap();
-        let QueryExpr::Delete(delete) = bound else {
-            panic!("expected Delete");
+        let QueryExpr::Delete(delete) = bind_sql(
+            "DELETE FROM users WHERE active = $1",
+            &[Value::Boolean(false)],
+        ) else {
+            panic!();
         };
         assert!(delete.where_expr.is_some());
         assert!(delete.filter.is_some());
     }
-
     #[test]
     fn bind_select_limit_param() {
-        let q = parse("SELECT * FROM users LIMIT $1");
-        let bound = bind(&q, &[Value::Integer(7)]).unwrap();
-        let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
-        };
-        assert_eq!(t.limit, Some(7));
-        assert_eq!(t.limit_param, None, "limit_param must be cleared post-bind");
-        assert_eq!(t.offset, None);
-        assert_eq!(t.offset_param, None);
+        let t = bind_table("SELECT * FROM users LIMIT $1", &[Value::Integer(7)]);
+        assert_eq!(
+            (t.limit, t.limit_param, t.offset, t.offset_param),
+            (Some(7), None, None, None)
+        );
     }
-
     #[test]
     fn bind_select_offset_param() {
-        let q = parse("SELECT * FROM users LIMIT 10 OFFSET $1");
-        let bound = bind(&q, &[Value::Integer(20)]).unwrap();
-        let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
-        };
-        assert_eq!(t.limit, Some(10));
-        assert_eq!(t.offset, Some(20));
-        assert_eq!(t.offset_param, None);
+        let t = bind_table(
+            "SELECT * FROM users LIMIT 10 OFFSET $1",
+            &[Value::Integer(20)],
+        );
+        assert_eq!(
+            (t.limit, t.offset, t.offset_param),
+            (Some(10), Some(20), None)
+        );
     }
-
     #[test]
     fn bind_select_limit_and_offset_params_together() {
-        let q = parse("SELECT * FROM users WHERE id = $1 LIMIT $2 OFFSET $3");
-        let bound = bind(
-            &q,
+        let t = bind_table(
+            "SELECT * FROM users WHERE id = $1 LIMIT $2 OFFSET $3",
             &[Value::Integer(5), Value::Integer(10), Value::Integer(20)],
-        )
-        .unwrap();
-        let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
-        };
-        assert_eq!(t.limit, Some(10));
-        assert_eq!(t.offset, Some(20));
-        assert_eq!(t.limit_param, None);
-        assert_eq!(t.offset_param, None);
+        );
+        assert_eq!(
+            (t.limit, t.offset, t.limit_param, t.offset_param),
+            (Some(10), Some(20), None, None)
+        );
         assert!(t.where_expr.is_some());
     }
-
     #[test]
     fn bind_select_offset_zero_is_valid() {
-        let q = parse("SELECT * FROM users LIMIT 10 OFFSET $1");
-        let bound = bind(&q, &[Value::Integer(0)]).unwrap();
-        let QueryExpr::Table(t) = bound else {
-            panic!("expected Table");
-        };
+        let t = bind_table(
+            "SELECT * FROM users LIMIT 10 OFFSET $1",
+            &[Value::Integer(0)],
+        );
         assert_eq!(t.offset, Some(0));
     }
-
     #[test]
     fn bind_select_limit_accepts_zero_and_rejects_negative() {
-        let q = parse("SELECT * FROM users LIMIT $1");
-        let QueryExpr::Table(bound) = bind(&q, &[Value::Integer(0)]).unwrap() else {
-            panic!("expected a table query");
-        };
-        assert_eq!(bound.limit, Some(0));
-        let err = bind(&q, &[Value::Integer(-1)]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SELECT LIMIT parameter (must be >= 0)",
-                    ..
-                }
-            ),
-            "got {err:?}"
+        assert_eq!(
+            bind_table("SELECT * FROM users LIMIT $1", &[Value::Integer(0)]).limit,
+            Some(0)
+        );
+        assert_mismatch_slot(
+            "SELECT * FROM users LIMIT $1",
+            &[Value::Integer(-1)],
+            "SELECT LIMIT parameter (must be >= 0)",
         );
     }
-
-    #[test]
-    fn bind_select_limit_rejects_non_integer() {
-        let q = parse("SELECT * FROM users LIMIT $1");
-        let err = bind(&q, &[Value::text("ten")]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SELECT LIMIT parameter",
-                    got: "text"
-                }
-            ),
-            "got {err:?}"
-        );
-    }
-
     #[test]
     fn bind_select_offset_rejects_negative() {
-        let q = parse("SELECT * FROM users LIMIT 10 OFFSET $1");
-        let err = bind(&q, &[Value::Integer(-1)]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                UserParamError::TypeMismatch {
-                    slot: "SELECT OFFSET parameter (must be >= 0)",
-                    ..
-                }
-            ),
-            "got {err:?}"
+        assert_mismatch_slot(
+            "SELECT * FROM users LIMIT 10 OFFSET $1",
+            &[Value::Integer(-1)],
+            "SELECT OFFSET parameter (must be >= 0)",
         );
     }
-
     #[test]
     fn bind_no_params_is_noop() {
-        let q = parse("SELECT * FROM users");
-        let bound = bind(&q, &[]).unwrap();
-        assert!(matches!(bound, QueryExpr::Table(_)));
+        assert!(matches!(
+            bind_sql("SELECT * FROM users", &[]),
+            QueryExpr::Table(_)
+        ));
     }
 }

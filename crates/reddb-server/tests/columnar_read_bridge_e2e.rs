@@ -39,7 +39,7 @@ fn insert_many(rt: &RedDBRuntime, collection: &str, row_count: u64) {
         rt.execute_query(&format!(
             "INSERT INTO {collection} (ts, value) VALUES {values}"
         ))
-        .unwrap_or_else(|e| panic!("insert batch {batch_start}..{batch_end}: {e}"));
+        .unwrap_or_else(|e| panic!("{batch_start} {batch_end} {e}"));
     }
 }
 
@@ -60,22 +60,19 @@ fn insert_chunk_rows(
 fn open_paged_runtime(path: &std::path::Path) -> RedDBRuntime {
     let options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless profile");
-    RedDBRuntime::with_options(options).expect("persistent runtime boots")
+        .expect("");
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn enable_columnar(rt: &RedDBRuntime, collection: &str, time_key: &str) {
     let db = rt.db();
-    let mut contract = db
-        .collection_contract(collection)
-        .expect("collection has a contract");
+    let mut contract = db.collection_contract(collection).expect("");
     contract.analytical_storage = Some(AnalyticalStorageConfig {
         columnar: true,
         time_key: time_key.to_string(),
         order_by_key: None,
     });
-    db.save_collection_contract(contract)
-        .expect("save columnar contract");
+    db.save_collection_contract(contract).expect("");
 }
 
 fn want(rows: &[(u64, i64)]) -> Vec<(u64, f64)> {
@@ -90,7 +87,7 @@ fn assert_recent_sql_rows(rt: &RedDBRuntime, collection: &str, start_ns: u64, wa
     if let Some(row) = result.result.records.first() {
         let ts = match row.get("ts") {
             Some(Value::Integer(n)) if *n >= 0 => *n as u64,
-            other => panic!("unexpected ts value: {other:?}"),
+            other => panic!("{other:?}"),
         };
         assert!(ts >= start_ns);
     }
@@ -98,74 +95,48 @@ fn assert_recent_sql_rows(rt: &RedDBRuntime, collection: &str, start_ns: u64, wa
 
 #[test]
 fn read_bridge_serves_row_and_columnar_chunks_after_enabling_columnar() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR");
     insert(&rt, "cpu", OLD_ROW);
-    assert_eq!(
-        rt.seal_hypertable_chunks("cpu").expect("seal row"),
-        0,
-        "the opt-out keeps existing chunks row-stored"
-    );
-    assert_eq!(
-        rt.columnar_chunk_count("cpu"),
-        0,
-        "pre-upgrade chunk is row-stored"
-    );
+    assert_eq!(rt.seal_hypertable_chunks("cpu").expect(""), 0);
+    assert_eq!(rt.columnar_chunk_count("cpu"), 0);
     enable_columnar(&rt, "cpu", "ts");
     insert(&rt, "cpu", NEW_PROJECTED);
-    assert_eq!(
-        rt.seal_hypertable_chunks("cpu").expect("seal columnar"),
-        1,
-        "the new chunk seals columnar; the pre-existing row chunk is skipped"
-    );
+    assert_eq!(rt.seal_hypertable_chunks("cpu").expect(""), 1);
     let chunks = rt.db().hypertables().show_chunks("cpu");
-    assert_eq!(chunks.len(), 2, "two chunks: one row, one columnar");
+    assert_eq!(chunks.len(), 2);
     let row_chunks = chunks.iter().filter(|c| !c.is_columnar()).count();
     let col_chunks = chunks.iter().filter(|c| c.is_columnar()).count();
-    assert_eq!(row_chunks, 1, "pre-existing chunk stays row-stored");
-    assert_eq!(col_chunks, 1, "new chunk is columnar (RDCC)");
+    assert_eq!(row_chunks, 1);
+    assert_eq!(col_chunks, 1);
     assert_eq!(rt.columnar_chunk_count("cpu"), 1);
     let old = chunks.iter().find(|c| c.id.start_ns == 0).unwrap();
-    assert!(
-        old.columnar_page.is_none(),
-        "enabling columnar must NOT rewrite the pre-existing row chunk"
-    );
-    let all = rt
-        .read_bridge_points("cpu", 0, u64::MAX)
-        .expect("read bridge");
+    assert!(old.columnar_page.is_none());
+    let all = rt.read_bridge_points("cpu", 0, u64::MAX).expect("");
     let mut expected = want(OLD_ROW);
     expected.extend(want(NEW_PROJECTED));
-    assert_eq!(
-        all, expected,
-        "every prior + new point is readable, in order"
-    );
+    assert_eq!(all, expected);
 }
 
 #[test]
 fn read_bridge_prunes_chunks_outside_the_query_range() {
-    let rt = RedDBRuntime::in_memory().expect("runtime boots");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h' NO COLUMNAR");
-
     insert(&rt, "cpu", OLD_ROW);
-    rt.seal_hypertable_chunks("cpu").expect("seal row");
+    rt.seal_hypertable_chunks("cpu").expect("");
     enable_columnar(&rt, "cpu", "ts");
     insert(&rt, "cpu", NEW_PROJECTED);
-    rt.seal_hypertable_chunks("cpu").expect("seal columnar");
-    let only_row = rt
-        .read_bridge_points("cpu", 0, HOUR_NS - 1)
-        .expect("read bridge");
-    assert_eq!(only_row, want(OLD_ROW), "row chunk served alone");
-    let only_col = rt
-        .read_bridge_points("cpu", HOUR_NS, u64::MAX)
-        .expect("read bridge");
-    assert_eq!(only_col, want(NEW_PROJECTED), "columnar chunk served alone");
+    rt.seal_hypertable_chunks("cpu").expect("");
+    let only_row = rt.read_bridge_points("cpu", 0, HOUR_NS - 1).expect("");
+    assert_eq!(only_row, want(OLD_ROW));
+    let only_col = rt.read_bridge_points("cpu", HOUR_NS, u64::MAX).expect("");
+    assert_eq!(only_col, want(NEW_PROJECTED));
 }
 
 #[test]
 fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("columnar.rdb");
-
     let before_range;
     let before_eq;
     {
@@ -173,68 +144,40 @@ fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
         rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
         insert_many(&rt, "cpu", GRANULE_ROWS_PLUS_ONE);
         insert(&rt, "cpu", &[(HOUR_NS + 1, 99)]);
-
-        rt.checkpoint().expect("checkpoint seals closed chunk");
+        rt.checkpoint().expect("");
         assert_eq!(rt.columnar_chunk_count("cpu"), 1);
         let chunks = rt.db().hypertables().show_chunks("cpu");
-        assert_eq!(chunks.len(), 2, "closed chunk plus open row tail");
+        assert_eq!(chunks.len(), 2);
         let chunk = chunks
             .iter()
             .find(|chunk| chunk.id.start_ns == 0)
-            .expect("closed chunk")
+            .expect("")
             .clone();
-        assert!(
-            chunk.columnar_page.is_some_and(|loc| loc.page_id != 0),
-            "columnar seal must record a real engine page location"
-        );
+        assert!(chunk.columnar_page.is_some_and(|loc| loc.page_id != 0));
         let tail = chunks
             .iter()
             .find(|chunk| chunk.id.start_ns == HOUR_NS)
-            .expect("tail chunk");
-        assert!(
-            !tail.sealed && tail.columnar_page.is_none(),
-            "checkpoint must leave the newest chunk on the row tail"
-        );
-        let metadata = rt.db().physical_metadata().expect("physical metadata");
+            .expect("");
+        assert!(!tail.sealed && tail.columnar_page.is_none());
+        let metadata = rt.db().physical_metadata().expect("");
         let persisted_chunk = metadata.hypertables[0]
             .chunks
             .iter()
             .find(|chunk| chunk.start_ns == 0)
-            .expect("persisted closed chunk");
-        assert!(
-            persisted_chunk.columnar_derived,
-            "persisted metadata must mark columnar blocks derived"
-        );
-
-        before_range = rt
-            .columnar_chunk_range_scan("cpu", 0, 100, 120)
-            .expect("pre-restart range scan");
-        assert!(
-            before_range.granules_scanned < before_range.granules_total,
-            "selective range scan should prune granules before restart"
-        );
-        before_eq = rt
-            .columnar_chunk_value_eq_scan("cpu", 0, 42.0)
-            .expect("pre-restart equality scan");
-
+            .expect("");
+        assert!(persisted_chunk.columnar_derived);
+        before_range = rt.columnar_chunk_range_scan("cpu", 0, 100, 120).expect("");
+        assert!(before_range.granules_scanned < before_range.granules_total);
+        before_eq = rt.columnar_chunk_value_eq_scan("cpu", 0, 42.0).expect("");
         assert_recent_sql_rows(&rt, "cpu", HOUR_NS, 1);
     }
-
     let rt = open_paged_runtime(&path);
-    let after_range = rt
-        .columnar_chunk_range_scan("cpu", 0, 100, 120)
-        .expect("post-restart range scan");
+    let after_range = rt.columnar_chunk_range_scan("cpu", 0, 100, 120).expect("");
     assert_eq!(after_range.points, before_range.points);
     assert_eq!(after_range.granules_total, before_range.granules_total);
     assert_eq!(after_range.granules_scanned, before_range.granules_scanned);
-    assert!(
-        after_range.granules_scanned < after_range.granules_total,
-        "durable range path should keep granule pruning observable"
-    );
-
-    let after_eq = rt
-        .columnar_chunk_value_eq_scan("cpu", 0, 42.0)
-        .expect("post-restart equality scan");
+    assert!(after_range.granules_scanned < after_range.granules_total);
+    let after_eq = rt.columnar_chunk_value_eq_scan("cpu", 0, 42.0).expect("");
     assert_eq!(after_eq.points, before_eq.points);
     assert_eq!(after_eq.granules_total, before_eq.granules_total);
     assert_eq!(after_eq.granules_scanned, before_eq.granules_scanned);
@@ -243,51 +186,31 @@ fn durable_columnar_blocks_survive_restart_and_keep_pruning() {
 #[test]
 fn checkpoint_columnar_budget_defers_closed_chunks_and_keeps_row_tail_fresh() {
     let options = RedDBOptions::in_memory().with_checkpoint_columnar_emission_budget_chunks(1);
-    let rt = RedDBRuntime::with_options(options).expect("runtime boots");
+    let rt = RedDBRuntime::with_options(options).expect("");
     rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
-
     let mut expected = Vec::new();
     for chunk_index in 0..4 {
         expected.extend(insert_chunk_rows(&rt, "cpu", chunk_index, 4));
     }
     expected.extend(insert_chunk_rows(&rt, "cpu", 4, 1));
-
-    rt.checkpoint().expect("first checkpoint");
-    assert_eq!(
-        rt.columnar_chunk_count("cpu"),
-        1,
-        "budget allows one closed chunk per checkpoint"
-    );
+    rt.checkpoint().expect("");
+    assert_eq!(rt.columnar_chunk_count("cpu"), 1);
     assert_eq!(
         rt.read_bridge_points("cpu", 0, u64::MAX).unwrap(),
         want(&expected)
     );
-
-    rt.checkpoint().expect("second checkpoint");
-    assert_eq!(
-        rt.columnar_chunk_count("cpu"),
-        2,
-        "deferred chunks are picked up on the next checkpoint"
-    );
-
-    rt.checkpoint().expect("third checkpoint");
-    rt.checkpoint().expect("fourth checkpoint");
-    assert_eq!(
-        rt.columnar_chunk_count("cpu"),
-        4,
-        "all closed chunks eventually seal"
-    );
-
+    rt.checkpoint().expect("");
+    assert_eq!(rt.columnar_chunk_count("cpu"), 2);
+    rt.checkpoint().expect("");
+    rt.checkpoint().expect("");
+    assert_eq!(rt.columnar_chunk_count("cpu"), 4);
     let tail = rt
         .db()
         .hypertables()
         .show_chunks("cpu")
         .into_iter()
         .find(|chunk| chunk.id.start_ns == 4 * HOUR_NS)
-        .expect("open tail chunk");
-    assert!(
-        !tail.sealed && tail.columnar_page.is_none(),
-        "the newest chunk remains row-backed"
-    );
+        .expect("");
+    assert!(!tail.sealed && tail.columnar_page.is_none());
     assert_recent_sql_rows(&rt, "cpu", 4 * HOUR_NS, 1);
 }

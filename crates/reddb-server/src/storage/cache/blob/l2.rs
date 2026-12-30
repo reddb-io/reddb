@@ -1,3 +1,4 @@
+use crate::storage::engine::{BTree, PageType, Pager};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +20,8 @@ use reddb_file::{
 type L2Synopsis = SplitBlockBloom;
 
 pub(super) struct BlobCacheL2 {
-    pager: Arc<crate::storage::engine::Pager>,
-    metadata: RwLock<crate::storage::engine::BTree>,
+    pager: Arc<Pager>,
+    metadata: RwLock<BTree>,
     synopsis: RwLock<HashMap<String, L2Synopsis>>,
     control: RwLock<L2Control>,
     control_path: PathBuf,
@@ -47,7 +48,6 @@ impl BlobCacheL2 {
             .flatten()
             .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_le_bytes))
     }
-
     pub(super) fn set_namespace_generation(
         &self,
         namespace: &str,
@@ -69,22 +69,18 @@ impl BlobCacheL2 {
             .write(&self.control_path)
             .map_err(|error| CacheError::L2Io(error.to_string()))
     }
-
     pub(super) fn open(path: PathBuf, bytes_max: u64) -> Result<Self, CacheError> {
         let control_path = blob_cache_control_path(&path);
         let control =
             L2Control::read(&control_path).map_err(|err| CacheError::L2Io(err.to_string()))?;
         let pager = Arc::new(
-            crate::storage::engine::Pager::open(
-                &path,
-                crate::storage::engine::PagerConfig::default(),
-            )
-            .map_err(|err| CacheError::L2Io(err.to_string()))?,
+            Pager::open(&path, crate::storage::engine::PagerConfig::default())
+                .map_err(|err| CacheError::L2Io(err.to_string()))?,
         );
         let metadata = if control.metadata_root == 0 {
-            crate::storage::engine::BTree::new(Arc::clone(&pager))
+            BTree::new(Arc::clone(&pager))
         } else {
-            crate::storage::engine::BTree::with_root(Arc::clone(&pager), control.metadata_root)
+            BTree::with_root(Arc::clone(&pager), control.metadata_root)
         };
         let synopsis = rebuild_l2_synopsis(&metadata);
         Ok(Self {
@@ -107,7 +103,6 @@ impl BlobCacheL2 {
             fault_after_blob_write: std::sync::atomic::AtomicBool::new(false),
         })
     }
-
     pub(super) fn get(&self, key: &BlobCacheKey, now_ms: u64, generation: u64) -> Option<Entry> {
         if !self.synopsis_may_contain(&key.namespace, &key.key) {
             self.negative_skips.fetch_add(1, Ordering::Relaxed);
@@ -170,7 +165,6 @@ impl BlobCacheL2 {
             extended: ExtendedTtlPolicy::off(),
         })
     }
-
     pub(super) fn put(
         &self,
         key: &BlobCacheKey,
@@ -199,7 +193,6 @@ impl BlobCacheL2 {
                 max: self.bytes_max,
             });
         }
-
         let framed = encode_compressed_l2_frame(&compressed);
         let (root_page, page_count, checksum) = self.write_blob_chain(&framed)?;
         #[cfg(test)]
@@ -209,7 +202,6 @@ impl BlobCacheL2 {
         {
             panic!("blob-cache L2 fault after blob write");
         }
-
         let record = L2Record {
             namespace: key.namespace.clone(),
             key: key.key.clone(),
@@ -231,7 +223,6 @@ impl BlobCacheL2 {
             .map_err(|err| CacheError::L2Io(err.to_string()))?;
         let new_root = metadata.root_page_id();
         drop(metadata);
-
         self.bytes_in_use.store(projected, Ordering::Relaxed);
         let mut control = self.control.write();
         control.metadata_root = new_root;
@@ -255,7 +246,6 @@ impl BlobCacheL2 {
         }
         Ok(())
     }
-
     pub(super) fn record_size(&self, key: &BlobCacheKey) -> u64 {
         let encoded_key = encode_l2_key(&key.namespace, &key.key);
         self.metadata
@@ -266,7 +256,6 @@ impl BlobCacheL2 {
             .and_then(|bytes| L2Record::decode(&bytes).ok())
             .map_or(0, |record| record.byte_len)
     }
-
     pub(super) fn update_expiry(
         &self,
         key: &BlobCacheKey,
@@ -294,7 +283,6 @@ impl BlobCacheL2 {
             .map_err(|err| CacheError::L2Io(err.to_string()))?;
         let new_root = metadata.root_page_id();
         drop(metadata);
-
         let mut control = self.control.write();
         control.metadata_root = new_root;
         control
@@ -302,7 +290,6 @@ impl BlobCacheL2 {
             .map_err(|err| CacheError::L2Io(err.to_string()))?;
         Ok(true)
     }
-
     pub(super) fn delete_key(&self, key: &BlobCacheKey) -> Option<u64> {
         let encoded_key = encode_l2_key(&key.namespace, &key.key);
         let metadata = self.metadata.write();
@@ -328,11 +315,9 @@ impl BlobCacheL2 {
         let _ = control.write(&self.control_path);
         Some(old_size)
     }
-
     pub(super) fn delete_namespace(&self, namespace: &str) -> usize {
         self.delete_where(|record| record.namespace == namespace)
     }
-
     pub(super) fn has_namespace(&self, namespace: &str) -> bool {
         let metadata = self.metadata.read();
         let mut cursor = match metadata.cursor_first() {
@@ -346,11 +331,9 @@ impl BlobCacheL2 {
         }
         false
     }
-
     pub(super) fn delete_prefix(&self, namespace: &str, prefix: &str) -> usize {
         self.delete_where(|record| record.namespace == namespace && record.key.starts_with(prefix))
     }
-
     fn delete_where(&self, predicate: impl Fn(&L2Record) -> bool) -> usize {
         let keys = {
             let metadata = self.metadata.read();
@@ -366,7 +349,6 @@ impl BlobCacheL2 {
             }
             keys
         };
-
         let mut removed = 0;
         for encoded in keys {
             let metadata = self.metadata.write();
@@ -385,7 +367,6 @@ impl BlobCacheL2 {
         self.persist_control();
         removed
     }
-
     fn evict_until_fits(&self, protected_key: &BlobCacheKey, needed_bytes: u64) -> u64 {
         let mut reclaimed = 0_u64;
         while reclaimed < needed_bytes {
@@ -407,7 +388,6 @@ impl BlobCacheL2 {
         }
         reclaimed
     }
-
     fn first_evictable_record(&self, protected_key: &BlobCacheKey) -> Option<(Vec<u8>, L2Record)> {
         let metadata = self.metadata.read();
         let mut cursor = metadata.cursor_first().ok()?;
@@ -422,7 +402,6 @@ impl BlobCacheL2 {
         }
         None
     }
-
     fn persist_control(&self) {
         let metadata_root = self.metadata.read().root_page_id();
         let bytes_in_use = self.bytes_in_use.load(Ordering::Relaxed);
@@ -431,57 +410,45 @@ impl BlobCacheL2 {
         control.bytes_in_use = bytes_in_use;
         let _ = control.write(&self.control_path);
     }
-
     pub(super) fn stats_bytes_in_use(&self) -> u64 {
         self.bytes_in_use.load(Ordering::Relaxed)
     }
-
     pub(super) fn stats_metadata_reads(&self) -> u64 {
         self.metadata_reads.load(Ordering::Relaxed)
     }
-
     pub(super) fn stats_negative_skips(&self) -> u64 {
         self.negative_skips.load(Ordering::Relaxed)
     }
-
     pub(super) fn stats_synopsis_metadata_reads(&self) -> u64 {
         self.synopsis_metadata_reads.load(Ordering::Relaxed)
     }
-
     pub(super) fn stats_synopsis_bytes(&self) -> u64 {
         self.synopsis.read().values().map(synopsis_heap_bytes).sum()
     }
-
     pub(super) fn resident_metadata_bytes(&self) -> u64 {
         let metadata_pages = self.pager.cache_len() as u64;
         metadata_pages
             .saturating_mul(crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES)
             .saturating_add(self.stats_synopsis_bytes())
     }
-
     pub(super) fn stats_compression_original_bytes(&self) -> u64 {
         self.compression_original_bytes_sum.load(Ordering::Relaxed)
     }
-
     pub(super) fn stats_compression_stored_bytes(&self) -> u64 {
         self.compression_stored_bytes_sum.load(Ordering::Relaxed)
     }
-
     pub(super) fn stats_compression_skipped_total(&self) -> u64 {
         self.compression_skipped_count.load(Ordering::Relaxed)
     }
-
     pub(super) fn stats_bytes_saved_total(&self) -> u64 {
         self.compression_bytes_saved.load(Ordering::Relaxed)
     }
-
     pub(super) fn synopsis_may_contain(&self, namespace: &str, key: &str) -> bool {
         self.synopsis
             .read()
             .get(namespace)
             .is_some_and(|filter| filter.probe_bytes(key.as_bytes()))
     }
-
     fn add_synopsis_key(&self, namespace: &str, key: &str) {
         self.synopsis
             .write()
@@ -489,18 +456,15 @@ impl BlobCacheL2 {
             .or_insert_with(|| L2Synopsis::with_capacity(DEFAULT_BLOB_SYNOPSIS_CAPACITY))
             .insert_bytes(key.as_bytes());
     }
-
     #[cfg(test)]
     pub(super) fn inject_synopsis_maybe_present(&self, namespace: &str, key: &str) {
         self.add_synopsis_key(namespace, key);
     }
-
     #[cfg(test)]
     pub(super) fn inject_fault_after_blob_write_once(&self) {
         self.fault_after_blob_write
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
-
     #[cfg(test)]
     pub(super) fn inject_v1_entry(
         &self,
@@ -542,7 +506,6 @@ impl BlobCacheL2 {
         self.add_synopsis_key(&key.namespace, &key.key);
         Ok(())
     }
-
     fn write_blob_chain(&self, payload: &[u8]) -> Result<(u32, u32, u32), CacheError> {
         if payload.is_empty() {
             return Ok((0, 0, 0));
@@ -553,7 +516,7 @@ impl BlobCacheL2 {
         for _ in payload.chunks(chunk_capacity) {
             page_ids.push(
                 self.pager
-                    .allocate_page(crate::storage::engine::PageType::NativeMeta)
+                    .allocate_page(PageType::NativeMeta)
                     .map_err(|err| CacheError::L2Io(err.to_string()))?
                     .page_id(),
             );
@@ -561,10 +524,7 @@ impl BlobCacheL2 {
         for (index, chunk) in payload.chunks(chunk_capacity).enumerate() {
             let page_id = page_ids[index];
             let next_page = page_ids.get(index + 1).copied().unwrap_or(0);
-            let mut page = crate::storage::engine::Page::new(
-                crate::storage::engine::PageType::NativeMeta,
-                page_id,
-            );
+            let mut page = crate::storage::engine::Page::new(PageType::NativeMeta, page_id);
             let bytes = page.as_bytes_mut();
             let start = crate::storage::engine::HEADER_SIZE;
             bytes[start..start + 4].copy_from_slice(L2_BLOB_MAGIC);
@@ -584,7 +544,6 @@ impl BlobCacheL2 {
             crate::storage::engine::crc32(payload),
         ))
     }
-
     fn read_blob_chain(&self, root_page: u32) -> Result<Vec<u8>, CacheError> {
         if root_page == 0 {
             return Ok(Vec::new());
@@ -627,7 +586,7 @@ fn synopsis_heap_bytes(filter: &L2Synopsis) -> u64 {
     (filter.num_blocks() * 32) as u64
 }
 
-fn rebuild_l2_synopsis(metadata: &crate::storage::engine::BTree) -> HashMap<String, L2Synopsis> {
+fn rebuild_l2_synopsis(metadata: &BTree) -> HashMap<String, L2Synopsis> {
     let mut synopsis: HashMap<String, L2Synopsis> = HashMap::new();
     let Ok(mut cursor) = metadata.cursor_first() else {
         return synopsis;
@@ -672,17 +631,15 @@ fn decode_compressed_l2_frame(bytes: &[u8]) -> Result<Compressed, CacheError> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     use super::super::{
         BlobCache, BlobCacheConfig, BlobCachePolicy, BlobCachePut, CachePresence, L1Admission,
         L2Compression,
     };
     use super::DEFAULT_BLOB_SYNOPSIS_CAPACITY;
     use crate::storage::primitives::split_block_bloom::SplitBlockBloom;
-
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
     fn l2_path(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -693,7 +650,6 @@ mod tests {
             std::process::id()
         ))
     }
-
     fn cleanup_l2(path: &Path) {
         let control = reddb_file::blob_cache_control_path(path);
         for sidecar in [
@@ -706,7 +662,6 @@ mod tests {
             let _ = std::fs::remove_file(sidecar);
         }
     }
-
     fn l2_cache(path: &Path) -> BlobCache {
         BlobCache::open_with_l2(
             BlobCacheConfig::default()
@@ -715,9 +670,8 @@ mod tests {
                 .with_max_namespaces(4)
                 .with_l2_path(path),
         )
-        .expect("l2_cache test helper")
+        .expect("")
     }
-
     fn l2_cache_with_compression(path: &Path, mode: L2Compression) -> BlobCache {
         BlobCache::open_with_l2(
             BlobCacheConfig::default()
@@ -727,9 +681,8 @@ mod tests {
                 .with_l2_path(path)
                 .with_l2_compression(mode),
         )
-        .expect("l2_cache_with_compression test helper")
+        .expect("")
     }
-
     fn lorem_4kb() -> Vec<u8> {
         let unit = b"Lorem ipsum dolor sit amet, consectetur adipiscing elit. \
                      Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. \
@@ -742,7 +695,6 @@ mod tests {
         out.truncate(4096);
         out
     }
-
     fn pseudo_random(seed: u64, len: usize) -> Vec<u8> {
         let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
         let mut out = Vec::with_capacity(len);
@@ -754,7 +706,6 @@ mod tests {
         }
         out
     }
-
     #[test]
     fn l2_round_trip_rehydrates_after_reopen_without_json_rows() {
         let path = l2_path("reopen-l2-module");
@@ -772,13 +723,12 @@ mod tests {
         }
         {
             let cache = l2_cache(&path);
-            let hit = cache.get("n", "k").expect("rehydrates from L2");
+            let hit = cache.get("n", "k").expect("");
             assert_eq!(&*hit.bytes, b"durable");
             assert_eq!(cache.stats().l2_bytes_in_use, 7);
         }
         cleanup_l2(&path);
     }
-
     #[test]
     fn l2_synopsis_reports_split_block_heap_bytes() {
         let path = l2_path("synopsis-split-block-bytes-l2-module");
@@ -791,16 +741,13 @@ mod tests {
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
             .unwrap();
-
         let expected =
             SplitBlockBloom::with_capacity(DEFAULT_BLOB_SYNOPSIS_CAPACITY).num_blocks() as u64 * 32;
         assert_eq!(expected, 16 * 1024);
         assert_eq!(cache.stats().synopsis_bytes, expected);
-
         drop(cache);
         cleanup_l2(&path);
     }
-
     #[test]
     fn l2_synopsis_rebuilds_from_metadata_on_reopen() {
         let path = l2_path("synopsis-rebuild-l2-module");
@@ -824,7 +771,6 @@ mod tests {
         }
         cleanup_l2(&path);
     }
-
     #[test]
     fn l2_synopsis_rebuilds_filter_with_same_hit_rate_after_reopen() {
         let path = l2_path("synopsis-bloom-rebuild-l2-module");
@@ -858,17 +804,14 @@ mod tests {
             }
         }
         assert_eq!(maybe_or_present, 0);
-
         drop(cache);
         cleanup_l2(&path);
     }
-
     #[test]
     fn l2_round_trip_compresses_text_payload_and_returns_original_bytes() {
         let path = l2_path("compression-text-l2-module");
         let cache = l2_cache_with_compression(&path, L2Compression::On);
         let payload = lorem_4kb();
-
         cache
             .put(
                 "n",
@@ -876,32 +819,22 @@ mod tests {
                 BlobCachePut::new(payload.clone())
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
-
-        let hit = cache.get("n", "doc").expect("L2 hit");
+            .expect("");
+        let hit = cache.get("n", "doc").expect("");
         assert_eq!(&*hit.bytes, &payload[..]);
-
         let stats = cache.stats();
-        assert!(
-            stats.l2_bytes_in_use < payload.len() as u64,
-            "expected stored bytes < {}, got {}",
-            payload.len(),
-            stats.l2_bytes_in_use
-        );
+        assert!(stats.l2_bytes_in_use < payload.len() as u64);
         assert_eq!(stats.l2_compression_skipped_total(), 0);
         assert!(stats.l2_compression_ratio_observed() > 1.0);
         assert!(stats.l2_bytes_saved_total() > 0);
-
         drop(cache);
         cleanup_l2(&path);
     }
-
     #[test]
     fn l2_round_trip_with_compression_off_stores_raw_bytes() {
         let path = l2_path("compression-off-l2-module");
         let cache = l2_cache_with_compression(&path, L2Compression::Off);
         let payload = lorem_4kb();
-
         cache
             .put(
                 "n",
@@ -909,28 +842,23 @@ mod tests {
                 BlobCachePut::new(payload.clone())
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
-
-        let hit = cache.get("n", "doc").expect("L2 hit");
+            .expect("");
+        let hit = cache.get("n", "doc").expect("");
         assert_eq!(&*hit.bytes, &payload[..]);
-
         let stats = cache.stats();
         assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
         assert_eq!(stats.l2_compression_skipped_total(), 1);
         assert_eq!(stats.l2_bytes_saved_total(), 0);
         assert_eq!(stats.l2_compression_ratio_observed(), 1.0);
-
         drop(cache);
         cleanup_l2(&path);
     }
-
     #[test]
     fn l2_round_trip_with_image_content_type_stores_raw() {
         let path = l2_path("compression-image-ct-l2-module");
         let cache = l2_cache_with_compression(&path, L2Compression::On);
         let payload = vec![0u8; 4096];
         let metadata = BTreeMap::from([("content-type".to_string(), "image/png".to_string())]);
-
         cache
             .put(
                 "n",
@@ -939,26 +867,21 @@ mod tests {
                     .with_content_metadata(metadata)
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
-
-        let hit = cache.get("n", "img").expect("L2 hit");
+            .expect("");
+        let hit = cache.get("n", "img").expect("");
         assert_eq!(&*hit.bytes, &payload[..]);
-
         let stats = cache.stats();
         assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
         assert_eq!(stats.l2_compression_skipped_total(), 1);
         assert_eq!(stats.l2_bytes_saved_total(), 0);
-
         drop(cache);
         cleanup_l2(&path);
     }
-
     #[test]
     fn l2_round_trip_with_high_entropy_payload_falls_back_to_raw_via_ratio_gate() {
         let path = l2_path("compression-entropy-l2-module");
         let cache = l2_cache_with_compression(&path, L2Compression::On);
         let payload = pseudo_random(0xCAFE_F00D, 8 * 1024);
-
         cache
             .put(
                 "n",
@@ -966,15 +889,12 @@ mod tests {
                 BlobCachePut::new(payload.clone())
                     .with_policy(BlobCachePolicy::default().l1_admission(L1Admission::Never)),
             )
-            .expect("put");
-
-        let hit = cache.get("n", "noise").expect("L2 hit");
+            .expect("");
+        let hit = cache.get("n", "noise").expect("");
         assert_eq!(&*hit.bytes, &payload[..]);
-
         let stats = cache.stats();
         assert_eq!(stats.l2_bytes_in_use, payload.len() as u64);
         assert_eq!(stats.l2_compression_skipped_total(), 1);
-
         drop(cache);
         cleanup_l2(&path);
     }

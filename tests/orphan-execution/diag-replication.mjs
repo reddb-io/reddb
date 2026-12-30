@@ -1,5 +1,4 @@
 import { connectRedwire } from '../../drivers/js-client/src/redwire.js'
-
 const read = async (port, label, keys) => {
   const c = await connectRedwire({ host: '127.0.0.1', port, clientName: `diag-${label}` })
   for (const key of keys) {
@@ -8,7 +7,6 @@ const read = async (port, label, keys) => {
   }
   c.socket.end()
 }
-
 const keys = ['repl:phase3', 'repl:test']
 await read(5050, 'primary', keys)
 await read(5051, 'replica', keys)

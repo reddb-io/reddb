@@ -199,7 +199,6 @@ pub fn topology_from_json(value: &Value) -> Option<Topology> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn tls_true_is_the_tls_scheme() {
         for (plain, secure) in [
@@ -214,9 +213,9 @@ mod tests {
             for value in ["true", "TRUE", "1"] {
                 let uri = format!("{plain}://db.example:7000?token=a&tls={value}");
                 let target = crate::parse(&uri).unwrap();
-                assert_eq!(target, expected, "{uri}");
+                assert_eq!(target, expected);
                 let protocol = routing_uri(&uri, &target).unwrap().protocol;
-                assert_eq!(protocol, secure.trim_start_matches("red+"), "{uri}");
+                assert_eq!(protocol, secure.trim_start_matches("red+"));
             }
             assert_eq!(
                 crate::parse(&format!("{plain}://db.example?tls=true")).unwrap(),
@@ -269,7 +268,6 @@ mod tests {
             crate::ConnectionTarget::GrpcCluster { primary, .. } if primary.starts_with("https://")
         ));
     }
-
     #[test]
     fn discovery_keeps_protocol_and_tls_boundaries() {
         let endpoints = routing_endpoints(&json!({
@@ -285,7 +283,6 @@ mod tests {
         assert_eq!(endpoints["red"], "red://node:5050");
         assert_eq!(endpoints["wss"], "wss://node:8443/redwire");
     }
-
     #[test]
     fn topology_count_is_validated_before_allocation() {
         let mut body = vec![0; 20];
@@ -298,13 +295,12 @@ mod tests {
             Err(crate::TopologyError::Truncated)
         );
     }
-
     #[test]
     fn cluster_auth_preserves_distinct_ports_without_embedding_credentials_in_routes() {
         let spec = crate::parse_with_auth(
             "grpc://alice:password@primary:55055,replica:55056?route=primary",
         )
-        .expect("cluster URI");
+        .expect("");
         assert_eq!(
             spec.auth,
             crate::ConnectionAuth::Basic {
@@ -321,16 +317,12 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn b118a_hash_slot_golden_vectors_match_canonical_blake3() {
         for &(key, expected_slot) in HASH_SLOT_GOLDEN_VECTORS {
             let slot = hash_shard_key_to_slot(key);
             assert!(slot < HASH_SLOT_COUNT);
-            assert_eq!(
-                slot, expected_slot,
-                "hash_shard_key_to_slot mismatch for key {key:?}: got {slot}, expected {expected_slot}"
-            );
+            assert_eq!(slot, expected_slot);
             assert_eq!(
                 hash_shard_key_to_range_key(key),
                 expected_slot.to_be_bytes()

@@ -29,11 +29,10 @@ pub(crate) fn write_many(store: &UnifiedStore, entries: &[(&str, &[u8])]) -> io:
     if entries.is_empty() {
         return Ok(());
     }
-    if UnifiedStore::deferred_store_wal_capture_active() {
-        return Err(io::Error::other(
-            "replication control metadata cannot join an uncommitted transaction",
-        ));
-    }
+    crate::bail_if!(
+        UnifiedStore::deferred_store_wal_capture_active(),
+        io::Error::other("replication control metadata cannot join an uncommitted transaction",)
+    );
     let _publication = store.vault_publication_lock.lock();
     for &(key, _) in entries {
         timeline_crash_point(key, "timeline_before_wal");

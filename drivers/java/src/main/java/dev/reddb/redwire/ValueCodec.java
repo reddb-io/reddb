@@ -1,12 +1,10 @@
 package dev.reddb.redwire;
-
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import dev.reddb.RedDBException;
-
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -17,12 +15,6 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-
-/**
- * Parameter codec for RedWire {@code QueryWithParams} payloads.
- *
- * Layout: {@code u32 sql_len | sql utf8 | u32 param_count | encoded values}.
- */
 public final class ValueCodec {
     public static final int TAG_NULL = 0x00;
     public static final int TAG_BOOL = 0x01;
@@ -34,16 +26,11 @@ public final class ValueCodec {
     public static final int TAG_JSON = 0x07;
     public static final int TAG_TIMESTAMP = 0x08;
     public static final int TAG_UUID = 0x09;
-
     public static final int MAX_PARAM_COUNT = 65_536;
     public static final int MAX_VALUE_PAYLOAD_LEN = Frame.MAX_FRAME_SIZE;
-
     private static final ObjectMapper MAPPER = new ObjectMapper();
-
     private ValueCodec() {}
-
     public record Timestamp(long seconds) {}
-
     public static byte[] encodeQueryWithParams(String sql, Object[] params) {
         Object[] values = params == null ? new Object[0] : params;
         if (values.length > MAX_PARAM_COUNT) {
@@ -53,7 +40,6 @@ public final class ValueCodec {
         if (sqlBytes.length > MAX_VALUE_PAYLOAD_LEN) {
             throw new IllegalArgumentException("sql_len " + sqlBytes.length + " > " + MAX_VALUE_PAYLOAD_LEN);
         }
-
         List<byte[]> encoded = new ArrayList<>(values.length);
         int total = 4 + sqlBytes.length + 4;
         for (int i = 0; i < values.length; i++) {
@@ -65,7 +51,6 @@ public final class ValueCodec {
                 throw new IllegalArgumentException("param[" + i + "]: " + e.getMessage(), e);
             }
         }
-
         ByteBuffer out = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN);
         out.putInt(sqlBytes.length);
         out.put(sqlBytes);
@@ -73,7 +58,6 @@ public final class ValueCodec {
         for (byte[] value : encoded) out.put(value);
         return out.array();
     }
-
     public static byte[] encodeValue(Object value) {
         if (value == null) return new byte[]{(byte) TAG_NULL};
         if (value instanceof Boolean b) return new byte[]{(byte) TAG_BOOL, (byte) (b ? 1 : 0)};
@@ -98,7 +82,6 @@ public final class ValueCodec {
         }
         throw new IllegalArgumentException("unsupported param type " + value.getClass().getName());
     }
-
     public static ArrayNode toHttpParams(Object[] params) {
         Object[] values = params == null ? new Object[0] : params;
         ArrayNode out = JsonNodeFactory.instance.arrayNode();
@@ -111,7 +94,6 @@ public final class ValueCodec {
         }
         return out;
     }
-
     private static JsonNode toHttpParam(Object value) {
         if (value == null) return JsonNodeFactory.instance.nullNode();
         if (value instanceof Boolean b) return JsonNodeFactory.instance.booleanNode(b);
@@ -152,14 +134,12 @@ public final class ValueCodec {
         }
         throw new IllegalArgumentException("unsupported param type " + value.getClass().getName());
     }
-
     private static byte[] encodeI64(long value, int tag) {
         ByteBuffer out = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN);
         out.put((byte) tag);
         out.putLong(value);
         return out.array();
     }
-
     private static byte[] encodeLenPrefixed(int tag, byte[] bytes) {
         if (bytes.length > MAX_VALUE_PAYLOAD_LEN) {
             throw new IllegalArgumentException("value len " + bytes.length + " > " + MAX_VALUE_PAYLOAD_LEN);
@@ -170,7 +150,6 @@ public final class ValueCodec {
         out.put(bytes);
         return out.array();
     }
-
     private static byte[] encodeVector(float[] values) {
         int bytes = values.length * 4;
         if (bytes > MAX_VALUE_PAYLOAD_LEN) {
@@ -182,7 +161,6 @@ public final class ValueCodec {
         for (float value : values) out.putFloat(value);
         return out.array();
     }
-
     private static byte[] encodeUuid(UUID uuid) {
         ByteBuffer out = ByteBuffer.allocate(17).order(ByteOrder.BIG_ENDIAN);
         out.put((byte) TAG_UUID);
@@ -190,7 +168,6 @@ public final class ValueCodec {
         out.putLong(uuid.getLeastSignificantBits());
         return out.array();
     }
-
     private static String canonicalJson(Object value) {
         try {
             return MAPPER.writeValueAsString(canonicalize(value));
@@ -198,7 +175,6 @@ public final class ValueCodec {
             throw new RedDBException.ProtocolError("json param encode failed: " + e.getMessage(), e);
         }
     }
-
     private static JsonNode canonicalize(Object value) {
         if (value == null) return JsonNodeFactory.instance.nullNode();
         if (value instanceof JsonNode node) {

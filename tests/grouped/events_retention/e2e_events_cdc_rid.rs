@@ -10,8 +10,8 @@ use reddb_types::Value;
 
 fn spawn_http(rt: RedDBRuntime) -> String {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("addr").to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("").to_string();
     thread::spawn(move || {
         let _ = server.serve_one_on(listener);
     });
@@ -19,26 +19,25 @@ fn spawn_http(rt: RedDBRuntime) -> String {
 }
 
 fn http_get(addr: &str, path: &str) -> (u16, serde_json::Value) {
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set timeout");
+        .expect("");
     let req = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {addr}\r\n\
          Connection: close\r\n\r\n"
     );
-    stream.write_all(req.as_bytes()).expect("write request");
+    stream.write_all(req.as_bytes()).expect("");
     let mut resp = String::new();
-    stream.read_to_string(&mut resp).expect("read response");
+    stream.read_to_string(&mut resp).expect("");
     let status = resp
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
     let body_idx = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    let json = serde_json::from_str(&resp[body_idx..])
-        .unwrap_or_else(|err| panic!("HTTP body should be JSON: {err}: {resp}"));
+    let json = serde_json::from_str(&resp[body_idx..]).unwrap_or_else(|err| panic!("{err} {resp}"));
     (status, json)
 }
 
@@ -47,7 +46,6 @@ fn row_event_payload_uses_public_item_identity() {
     let rt = runtime();
     exec(&rt, "CREATE TABLE users (id INT, email TEXT) WITH EVENTS");
     exec(&rt, "QUEUE GROUP CREATE users_events evt_readers");
-
     let inserted = exec(
         &rt,
         "INSERT INTO users (id, email) VALUES (42, 'ada@example.com') RETURNING rid",
@@ -55,16 +53,14 @@ fn row_event_payload_uses_public_item_identity() {
     let rid = match inserted.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected rid field, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-
     let payload = read_event_payload(&rt, "users_events");
-
     assert_eq!(payload["collection"], "users");
     assert_eq!(payload["kind"], "row");
     assert_eq!(payload["rid"].as_u64(), Some(rid));
-    assert!(payload.get("entity_id").is_none(), "payload = {payload}");
-    assert!(payload.get("entity_kind").is_none(), "payload = {payload}");
+    assert!(payload.get("entity_id").is_none());
+    assert!(payload.get("entity_kind").is_none());
 }
 
 #[test]
@@ -72,7 +68,6 @@ fn row_delete_event_payload_uses_public_item_identity() {
     let rt = runtime();
     exec(&rt, "CREATE TABLE users (id INT, email TEXT) WITH EVENTS");
     exec(&rt, "QUEUE GROUP CREATE users_events evt_readers");
-
     let inserted = exec(
         &rt,
         "INSERT INTO users (id, email) VALUES (7, 'del@example.com') RETURNING rid",
@@ -80,19 +75,17 @@ fn row_delete_event_payload_uses_public_item_identity() {
     let rid = match inserted.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected rid field, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     let _ = read_event_payload(&rt, "users_events");
-
     exec(&rt, "DELETE FROM users WHERE id = 7");
     let payload = read_event_payload(&rt, "users_events");
-
     assert_eq!(payload["op"], "delete");
     assert_eq!(payload["collection"], "users");
     assert_eq!(payload["kind"], "row");
     assert_eq!(payload["rid"].as_u64(), Some(rid));
-    assert!(payload.get("entity_id").is_none(), "payload = {payload}");
-    assert!(payload.get("entity_kind").is_none(), "payload = {payload}");
+    assert!(payload.get("entity_id").is_none());
+    assert!(payload.get("entity_kind").is_none());
 }
 
 #[test]
@@ -105,22 +98,20 @@ fn cdc_changes_payload_uses_public_item_identity_for_kv() {
     let rid = match inserted.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected rid field, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/changes?since_lsn=0&limit=10");
-
-    assert_eq!(status, 200, "body = {body}");
+    assert_eq!(status, 200);
     assert_eq!(body["ok"], true);
     let event = body["events"]
         .as_array()
         .and_then(|events| events.last())
-        .expect("cdc event");
+        .expect("");
     assert_eq!(event["operation"], "insert");
     assert_eq!(event["collection"], "config");
     assert_eq!(event["kind"], "kv");
     assert_eq!(event["rid"].as_u64(), Some(rid));
-    assert!(event.get("entity_id").is_none(), "body = {body}");
-    assert!(event.get("entity_kind").is_none(), "body = {body}");
+    assert!(event.get("entity_id").is_none());
+    assert!(event.get("entity_kind").is_none());
 }

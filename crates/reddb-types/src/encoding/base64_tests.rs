@@ -7,10 +7,10 @@ fn canonical_padding_and_alphabets() {
     for s in [
         "A", "AA", "AA=", "A===", "====", "AA=A", "A AA", "AB==", "AAB=", "-_8=", "AAAA====",
     ] {
-        assert_eq!(Standard.decode(s), None, "{s}");
+        assert_eq!(Standard.decode(s), None);
     }
     for s in ["A", "AA=", "AA==", "AB", "AAB", "+/8", "-_?", "AAAAA"] {
-        assert_eq!(UrlSafeNoPad.decode(s), None, "{s}");
+        assert_eq!(UrlSafeNoPad.decode(s), None);
     }
 }
 
@@ -109,7 +109,7 @@ fn invalid_symbols_and_noncanonical_trailing_bits() {
             for index in 0..4 {
                 let mut input = *b"AAAAAAAA";
                 input[index] = byte;
-                assert_eq!(codec.decode(input).is_some(), valid, "{input:?}");
+                assert_eq!(codec.decode(input).is_some(), valid);
             }
         }
         for sextet in 0..64u8 {
@@ -120,11 +120,7 @@ fn invalid_symbols_and_noncanonical_trailing_bits() {
                 if matches!(codec, Standard) {
                     input.extend_from_slice(padding.as_bytes());
                 }
-                assert_eq!(
-                    codec.decode(&input).is_some(),
-                    sextet & mask == 0,
-                    "{input:?}"
-                );
+                assert_eq!(codec.decode(&input).is_some(), sextet & mask == 0);
             }
         }
     }
@@ -143,11 +139,7 @@ fn lookup_tables_cover_every_pair_and_input_byte() {
             for byte in 0..=u8::MAX {
                 let index = alphabet.iter().position(|&symbol| symbol == byte);
                 let expected = index.map_or(1 << 31, |i| (i as u32) << (6 * (3 - lane)));
-                assert_eq!(
-                    table[usize::from(byte)],
-                    expected,
-                    "lane {lane}, byte {byte}"
-                );
+                assert_eq!(table[usize::from(byte)], expected);
             }
         }
     }

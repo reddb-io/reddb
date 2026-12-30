@@ -8,7 +8,7 @@ use reddb_types::{document_body_codec::decode_container_to_json, Value};
 use std::sync::Arc;
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE stock (id INT PRIMARY KEY, amount INT)",
         "INSERT INTO stock (id, amount) VALUES (1, 10), (2, 10)",
@@ -42,7 +42,7 @@ fn runtime() -> RedDBRuntime {
         ("writer", r#""*""#),
         ("guest", r#""table:words""#),
     ] {
-        store.create_user(user, "p", Role::Write).expect("user");
+        store.create_user(user, "p", Role::Write).expect("");
         let policy = format!(
             r#"{{"id":"{user}","version":1,"statements":[
                 {{"effect":"allow","actions":["select","insert","update","delete"],
@@ -50,11 +50,11 @@ fn runtime() -> RedDBRuntime {
                 {{"effect":"deny","actions":["select"],"resources":[{denied}]}}]}}"#
         );
         store
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach policy");
+            .expect("");
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
@@ -103,7 +103,7 @@ fn assert_refused(runtime: &RedDBRuntime, statements: &[&str]) {
             other => Some(format!("{sql}\n    {other:?}")),
         })
         .collect();
-    assert!(kept.is_empty(), "not refused:\n{}", kept.join("\n"));
+    assert!(kept.is_empty());
 }
 
 fn assert_rows(runtime: &RedDBRuntime, statements: &[(&str, usize)]) {
@@ -114,7 +114,7 @@ fn assert_rows(runtime: &RedDBRuntime, statements: &[(&str, usize)]) {
             other => Some(format!("{sql}\n    {other:?}, expected {rows}")),
         })
         .collect();
-    assert!(wrong.is_empty(), "wrong result:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -206,17 +206,14 @@ fn a_subquery_in_any_clause_needs_the_right_to_what_it_reads() {
             }
         }
     }
-    assert!(kept.is_empty(), "not refused:\n{}", kept.join("\n"));
+    assert!(kept.is_empty());
     for user in ["guest", "clerk"] {
         let sql = "SELECT s.id FROM stock s JOIN third t ON s.id = t.id WHERE s.id IN (SELECT id FROM third)";
-        assert_eq!(run(&runtime, user, sql), Ok(2), "{user}: {sql}");
+        assert_eq!(run(&runtime, user, sql), Ok(2));
         let sql =
             "SELECT ROW_NUMBER() OVER (ORDER BY s.id) AS r FROM stock s JOIN third t ON s.id = t.id";
         let error = run(&runtime, user, sql).expect_err(sql);
-        assert!(
-            error.contains("a window function in the select list"),
-            "{user}: {error}"
-        );
+        assert!(error.contains("a window function in the select list"));
     }
 }
 
@@ -308,9 +305,9 @@ fn a_join_needs_a_name_of_its_own_for_each_table() {
         "SELECT s.id FROM stock s JOIN frozen s ON s.id = s.s_id",
     ] {
         let error = clerk(&runtime, sql).expect_err(sql);
-        assert!(error.contains("give each its own alias"), "{sql}: {error}");
+        assert!(error.contains("give each its own alias"));
         for value in ["audit", "other"] {
-            assert!(!error.contains(value), "{sql}: {error}");
+            assert!(!error.contains(value));
         }
     }
     assert_refused(
@@ -692,13 +689,13 @@ fn a_whole_row_with_a_denied_column_is_refused() {
         let result = runtime.execute_query(sql);
         clear_current_auth_identity();
         let result = result.unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert_eq!(result.result.records.len(), 1, "{sql}");
+        assert_eq!(result.result.records.len(), 1);
         format!("{:?}", result.result.records[0].get("word"))
     };
     let updated = returned("UPDATE docs SET word = 'c' WHERE n = 2 RETURNING word");
-    assert!(updated.contains('c'), "{updated}");
+    assert!(updated.contains('c'));
     let deleted = returned("DELETE FROM docs WHERE n = 2 RETURNING n, word");
-    assert!(deleted.contains('c'), "{deleted}");
+    assert!(deleted.contains('c'));
 }
 
 #[test]
@@ -717,17 +714,17 @@ fn a_match_does_not_show_or_test_a_denied_property() {
         ("all", "column:graph.salary"),
         ("any", "column:*.salary"),
     ] {
-        store.create_user(user, "p", Role::Write).expect("user");
+        store.create_user(user, "p", Role::Write).expect("");
         let policy = format!(
             r#"{{"id":"{user}","version":1,"statements":[
                 {{"effect":"allow","actions":["*"],"resources":["*"]}},
                 {{"effect":"deny","actions":["select"],"resources":["{denied}"]}}]}}"#
         );
-        let policy = Policy::from_json_str(&policy).expect("policy");
-        store.put_policy(policy).expect("store policy");
+        let policy = Policy::from_json_str(&policy).expect("");
+        store.put_policy(policy).expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach policy");
+            .expect("");
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
@@ -746,16 +743,16 @@ fn a_match_does_not_show_or_test_a_denied_property() {
             "MATCH (m {salary: '9000'}) RETURN m.name",
         ] {
             let error = read(user, sql).expect_err(sql);
-            assert!(error.contains("column `salary`"), "{user}: {sql}: {error}");
+            assert!(error.contains("column `salary`"));
         }
         let sql = "GRAPH PROPERTIES 'ana'";
         let error = read(user, sql).expect_err(sql);
-        assert!(error.contains("a column of `net`"), "{user}: {error}");
-        assert!(!error.contains("salary"), "{user}: {error}");
-        let nodes = read(user, "MATCH (m) RETURN m").expect("the other properties");
-        assert!(nodes.contains("Ana") && nodes.contains("Bob"), "{nodes}");
-        assert!(!nodes.contains("9000"), "{user}: {nodes}");
-        assert!(read(user, "SELECT * FROM net").is_err(), "{user}");
+        assert!(error.contains("a column of `net`"));
+        assert!(!error.contains("salary"));
+        let nodes = read(user, "MATCH (m) RETURN m").expect("");
+        assert!(nodes.contains("Ana") && nodes.contains("Bob"));
+        assert!(!nodes.contains("9000"));
+        assert!(read(user, "SELECT * FROM net").is_err());
     }
     for sql in [
         "MATCH (m) RETURN m",
@@ -765,7 +762,7 @@ fn a_match_does_not_show_or_test_a_denied_property() {
         "SELECT * FROM net",
     ] {
         let seen = read("free", sql).expect(sql);
-        assert!(seen.contains("9000"), "{sql}: {seen}");
+        assert!(seen.contains("9000"));
     }
 }
 
@@ -814,7 +811,7 @@ fn an_object_with_a_denied_field_inside_is_refused() {
             ][..],
         ),
     ] {
-        store.create_user(user, "p", Role::Write).expect("user");
+        store.create_user(user, "p", Role::Write).expect("");
         let denied: Vec<_> = denied
             .iter()
             .map(|name| format!("\"column:{name}\""))
@@ -825,11 +822,11 @@ fn an_object_with_a_denied_field_inside_is_refused() {
                 {{"effect":"deny","actions":["select"],"resources":[{}]}}]}}"#,
             denied.join(",")
         );
-        let policy = Policy::from_json_str(&policy).expect("policy");
-        store.put_policy(policy).expect("store policy");
+        let policy = Policy::from_json_str(&policy).expect("");
+        store.put_policy(policy).expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach policy");
+            .expect("");
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
@@ -896,13 +893,9 @@ fn an_object_with_a_denied_field_inside_is_refused() {
             }
         }
     }
-    assert!(wrong.is_empty(), "not refused:\n{}", wrong.join("\n"));
-
+    assert!(wrong.is_empty());
     let error = run(&runtime, "any", "SELECT payload FROM staff").expect_err("denied");
-    assert!(
-        error.contains("column `payload` of `staff`") && !error.contains("salary"),
-        "{error}"
-    );
+    assert!(error.contains("column `payload` of `staff`") && !error.contains("salary"));
     for (sql, rows) in [
         ("SELECT n, word FROM staff", 2),
         ("SELECT payload.ok FROM staff", 2),
@@ -941,7 +934,7 @@ fn an_object_with_a_denied_field_inside_is_refused() {
             wrong.push(format!("free: {sql}\n    {seen:?}, expected 1"));
         }
     }
-    assert!(wrong.is_empty(), "wrong result:\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 fn values_of(result: &reddb_server::RuntimeQueryResult) -> String {
@@ -961,7 +954,7 @@ fn values_of(result: &reddb_server::RuntimeQueryResult) -> String {
 
 #[test]
 fn a_dropped_object_stays_refused_under_a_new_type() {
-    let dir = tempfile::tempdir().expect("folder");
+    let dir = tempfile::tempdir().expect("");
     let options = || RedDBOptions::persistent(dir.path().join("data.rdb"));
     let holds = r#"{"ok":1,"salary":"9000"}"#;
     let mut setup = vec!["CREATE TABLE plain (n INT)".to_string()];
@@ -989,16 +982,16 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
     }
     let policy = || {
         let store = Arc::new(AuthStore::new(AuthConfig::default()));
-        store.create_user("any", "p", Role::Write).expect("user");
+        store.create_user("any", "p", Role::Write).expect("");
         let policy = r#"{"id":"any","version":1,"statements":[
             {"effect":"allow","actions":["*"],"resources":["*"]},
             {"effect":"deny","actions":["select"],"resources":["column:*.salary"]}]}"#;
         store
-            .put_policy(Policy::from_json_str(policy).expect("policy"))
-            .expect("store policy");
+            .put_policy(Policy::from_json_str(policy).expect(""))
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform("any")), "any")
-            .expect("attach policy");
+            .expect("");
         store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         store
     };
@@ -1035,23 +1028,23 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
                 wrong.push(format!("{when}: {sql} does not work"));
             }
         }
-        assert!(still_there > 0, "{when}: no statement shows the old value");
+        assert!(still_there > 0);
         for sql in ["SELECT late FROM plain", "SELECT * FROM plain"] {
             if run(runtime, "any", sql) != Ok(1) {
                 wrong.push(format!("{when}: {sql} does not work"));
             }
         }
-        assert!(wrong.is_empty(), "wrong:\n{}", wrong.join("\n"));
+        assert!(wrong.is_empty());
     };
-    let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options()).expect("");
     for sql in &setup {
         runtime.execute_query(sql).expect(sql);
     }
     runtime.set_auth_store(policy());
     check(&runtime, "at once");
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     drop(runtime);
-    let runtime = RedDBRuntime::with_options(options()).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options()).expect("");
     runtime.set_auth_store(policy());
     check(&runtime, "after a restart");
 }
@@ -1059,18 +1052,18 @@ fn a_dropped_object_stays_refused_under_a_new_type() {
 #[test]
 fn kept_tag_names_are_never_old() {
     fn open(path: &std::path::Path) -> RedDBRuntime {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(path)).expect("");
         let store = Arc::new(AuthStore::new(AuthConfig::default()));
-        store.create_user("any", "p", Role::Write).expect("user");
+        store.create_user("any", "p", Role::Write).expect("");
         let policy = r#"{"id":"any","version":1,"statements":[
             {"effect":"allow","actions":["*"],"resources":["*"]},
             {"effect":"deny","actions":["select"],"resources":["column:*.city"]}]}"#;
         store
-            .put_policy(Policy::from_json_str(policy).expect("policy"))
-            .expect("store policy");
+            .put_policy(Policy::from_json_str(policy).expect(""))
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform("any")), "any")
-            .expect("attach policy");
+            .expect("");
         store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
         runtime.set_auth_store(store);
         runtime
@@ -1086,17 +1079,15 @@ fn kept_tag_names_are_never_old() {
     };
     let shows = |runtime: &RedDBRuntime, table: &str, rows: usize| {
         let seen = run(runtime, "any", &format!("SELECT tags FROM {table}"));
-        assert_eq!(seen, Ok(rows), "{table}");
+        assert_eq!(seen, Ok(rows));
     };
     let refuses = |runtime: &RedDBRuntime, table: &str| {
         let seen = run(runtime, "any", &format!("SELECT tags FROM {table}"));
-        assert!(
-            seen.as_ref()
-                .is_err_and(|error| error.contains("a policy denies you ")),
-            "{table}: {seen:?}"
-        );
+        assert!(seen
+            .as_ref()
+            .is_err_and(|error| error.contains("a policy denies you ")));
     };
-    let dir = tempfile::tempdir().expect("folder");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("data.rdb");
     let runtime = open(&path);
     for table in ["cpu", "net", "disk", "again", "undone"] {
@@ -1112,14 +1103,14 @@ fn kept_tag_names_are_never_old() {
     let in_memory = || {
         let store = runtime.db().store();
         let series = store.get_collection("red.timeseries.series");
-        series.expect("series").checkpoint_revisions()
+        series.expect("").checkpoint_revisions()
     };
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     shows(&runtime, "disk", 1);
     let before = in_memory();
     add(&runtime, "disk", "city");
-    runtime.checkpoint().expect("checkpoint");
-    assert_eq!(in_memory(), before, "the checkpoint left series in memory");
+    runtime.checkpoint().expect("");
+    assert_eq!(in_memory(), before);
     refuses(&runtime, "disk");
     shows(&runtime, "again", 1);
     must(&runtime, "DROP TIMESERIES again");
@@ -1141,7 +1132,7 @@ fn kept_tag_names_are_never_old() {
         refuses(&other, "cpu");
     }
     drop(other);
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     drop(runtime);
     let runtime = open(&path);
     shows(&runtime, "cpu", 1);
@@ -1162,7 +1153,7 @@ fn a_write_without_the_right_to_read_keeps_working() {
          ON CONFLICT (id) DO UPDATE SET note = EXCLUDED.note",
         "DELETE FROM pay WHERE id = 1",
     ] {
-        assert_eq!(run(&runtime, "writer", sql), Ok(1), "{sql}");
+        assert_eq!(run(&runtime, "writer", sql), Ok(1));
     }
 }
 
@@ -1200,17 +1191,17 @@ fn a_row_policy_may_use_a_column_that_the_user_cannot_read() {
 #[test]
 fn returning_everything_needs_the_right_to_read() {
     let runtime = runtime();
-    let store = runtime.auth_store().expect("users");
-    store.create_user("blind", "p", Role::Write).expect("user");
+    let store = runtime.auth_store().expect("");
+    store.create_user("blind", "p", Role::Write).expect("");
     let policy = r#"{"id":"blind","version":1,"statements":[{"effect":"allow",
         "actions":["insert","update","delete"],
         "resources":["database:*","table:*","collection:*"]}]}"#;
     store
-        .put_policy(Policy::from_json_str(policy).expect("policy"))
-        .expect("store policy");
+        .put_policy(Policy::from_json_str(policy).expect(""))
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform("blind")), "blind")
-        .expect("attach policy");
+        .expect("");
     for sql in [
         "UPDATE clean SET word = 'x' WHERE n = 1 RETURNING *",
         "UPDATE clean SET word = 'x' WHERE n = 1 RETURNING word",
@@ -1218,7 +1209,7 @@ fn returning_everything_needs_the_right_to_read() {
         "UPDATE stock SET amount = 1 WHERE id = 1 RETURNING *",
     ] {
         let answer = run(&runtime, "blind", sql);
-        assert!(answer.is_err(), "{sql}: {answer:?}");
+        assert!(answer.is_err());
     }
     assert_rows(
         &runtime,

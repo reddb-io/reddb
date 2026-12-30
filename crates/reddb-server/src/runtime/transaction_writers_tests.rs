@@ -60,7 +60,7 @@ fn one_transaction(server: &Server, connection: u64, random: &mut Random, new_id
     let conflict = |sql: &str| match server.try_run(connection, sql) {
         Ok(_) => false,
         Err(error) if error.to_string().contains("conflict") => true,
-        Err(error) => panic!("connection {connection}: {sql}: {error}"),
+        Err(error) => panic!("{connection} {sql} {error}"),
     };
     server.run(connection, "BEGIN");
     let mut saved = false;
@@ -94,8 +94,8 @@ fn one_transaction(server: &Server, connection: u64, random: &mut Random, new_id
             let found = rows(server, connection, &by_index);
             let after = rows(server, connection, &by_scan);
             let place = format!("connection {connection}, step {step}, after {sql}");
-            assert_eq!(before, after, "{place}: the snapshot moved: {by_scan}");
-            assert_eq!(found, before, "{place}: {by_index}");
+            assert_eq!(before, after);
+            assert_eq!(found, before);
         }
     }
     let ended = random.below(4) > 0 && !conflict("COMMIT");
@@ -151,7 +151,7 @@ fn eight_writers_read_what_their_snapshot_holds() {
                         _ => format!("UPDATE items SET owner = owner + 1 WHERE id = {id}"),
                     };
                     if let Err(error) = server.try_run(9, &sql) {
-                        assert!(error.to_string().contains("conflict"), "{sql}: {error}");
+                        assert!(error.to_string().contains("conflict"));
                     }
                     std::thread::sleep(Duration::from_millis(2));
                 }
@@ -159,13 +159,10 @@ fn eight_writers_read_what_their_snapshot_holds() {
         });
         let (by_index, by_list) = (by_index.into_inner(), by_list.into_inner());
         println!("WRITERS {method}, on disk: {on_disk}: {by_index} reads by index, {by_list} with the list");
-        assert!(
-            by_list > 0,
-            "{method}, on disk: {on_disk}: no read used the list"
-        );
+        assert!(by_list > 0);
         for v in 0..12 {
             let (one, every) = conditions(1, 0, v, 0);
-            assert_eq!(rows(&server, 1, &one), rows(&server, 1, &every), "{one}");
+            assert_eq!(rows(&server, 1, &one), rows(&server, 1, &every));
         }
     }
 }
@@ -184,7 +181,7 @@ fn a_row_is_found_while_its_update_is_undone() {
                 let server = Server::start(method, on_disk);
                 let row = vec![(5, 5, 1)];
                 server.run(1, "BEGIN");
-                assert_eq!(rows(&server, 1, "id = 5"), row, "{setup}");
+                assert_eq!(rows(&server, 1, "id = 5"), row);
                 for sql in [
                     "BEGIN",
                     "SAVEPOINT s",
@@ -198,22 +195,20 @@ fn a_row_is_found_while_its_update_is_undone() {
                 let first = AtomicBool::new(true);
                 server.at_phase(move |phase| {
                     if phase == pause && first.swap(false, Ordering::SeqCst) {
-                        paused.send(()).expect("test waits");
+                        paused.send(()).expect("");
                         let _ = may_go_on.lock().recv_timeout(Duration::from_secs(10));
                     }
                 });
                 std::thread::scope(|scope| {
                     let server = &server;
                     scope.spawn(move || server.run(2, undo));
-                    is_paused
-                        .recv_timeout(Duration::from_secs(20))
-                        .expect("the undo reached the pause");
+                    is_paused.recv_timeout(Duration::from_secs(20)).expect("");
                     let reads = [1, 3].map(|connection| {
                         let (read, is_read) = channel();
                         scope.spawn(move || {
                             let found = ["id = 5", "v = 5 AND owner < 9"]
                                 .map(|condition| rows(server, connection, condition));
-                            read.send(found).expect("test waits");
+                            read.send(found).expect("");
                         });
                         is_read
                     });
@@ -228,25 +223,24 @@ fn a_row_is_found_while_its_update_is_undone() {
                     let _ = go_on.send(());
                     for (early, read) in early.into_iter().zip(reads) {
                         let [by_id, by_value] = early.unwrap_or_else(|| {
-                            read.recv_timeout(Duration::from_secs(60))
-                                .expect("the read ended")
+                            read.recv_timeout(Duration::from_secs(60)).expect("")
                         });
-                        assert_eq!(by_id, row, "{setup}");
+                        assert_eq!(by_id, row);
                         let ids: Vec<i64> = by_value.iter().map(|row| row.0).collect();
-                        assert_eq!(ids, first_rows(5), "{setup}");
+                        assert_eq!(ids, first_rows(5));
                     }
                     let inserted = is_inserted.recv_timeout(Duration::from_secs(60));
-                    match inserted.expect("the insert ended") {
-                        Ok(count) => assert_eq!(count, 0, "{setup}: the key is taken"),
+                    match inserted.expect("") {
+                        Ok(count) => assert_eq!(count, 0),
                         Err(error) => {
-                            assert!(error.to_string().contains("conflict"), "{setup}: {error}");
+                            assert!(error.to_string().contains("conflict"));
                         }
                     }
                 });
                 let _ = server.try_run(2, "ROLLBACK");
                 for connection in [1, 3] {
                     let found = rows(&server, connection, "id = 5");
-                    assert_eq!(found, row, "{setup}: after the undo");
+                    assert_eq!(found, row);
                 }
                 server.run(1, "COMMIT");
             }

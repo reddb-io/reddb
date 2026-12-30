@@ -6,18 +6,19 @@ use reddb_types::{DataType, Value};
 pub(super) fn validate_definition(
     definition: &FunctionDefinition,
 ) -> RedDBResult<Vec<(String, QueryExpr)>> {
-    if definition.name.is_empty()
-        || definition.body.len() > reddb_rql::stored_function::FUNCTION_SOURCE_BYTES_MAX
-    {
-        return Err(error("invalid function name or body size"));
-    }
+    crate::bail_if!(
+        definition.name.is_empty()
+            || definition.body.len() > reddb_rql::stored_function::FUNCTION_SOURCE_BYTES_MAX,
+        error("invalid function name or body size")
+    );
     validate_parameters(&definition.parameters)?;
     match &definition.returns {
         FunctionReturn::Scalar(sql_type) => validate_type(sql_type)?,
         FunctionReturn::Table(columns) => {
-            if columns.is_empty() {
-                return Err(error("function return table must declare columns"));
-            }
+            crate::bail_if!(
+                columns.is_empty(),
+                error("function return table must declare columns")
+            );
             validate_parameters(columns)?;
         }
     }
@@ -25,12 +26,12 @@ pub(super) fn validate_definition(
         .map_err(|cause| error(cause.to_string()))?;
     for (_, statement) in &statements {
         validate_statement(statement, definition.effect)?;
-        if crate::storage::query::user_params::collect_indices(statement)
-            .iter()
-            .any(|index| *index >= definition.parameters.len())
-        {
-            return Err(error("function body references an undeclared parameter"));
-        }
+        crate::bail_if!(
+            crate::storage::query::user_params::collect_indices(statement)
+                .iter()
+                .any(|index| *index >= definition.parameters.len()),
+            error("function body references an undeclared parameter")
+        );
     }
     Ok(statements)
 }
@@ -38,16 +39,16 @@ pub(super) fn validate_definition(
 fn validate_parameters(
     parameters: &[reddb_rql::stored_function::FunctionParameter],
 ) -> RedDBResult<()> {
-    if parameters.len() > reddb_rql::stored_function::FUNCTION_PARAMETERS_MAX {
-        return Err(error(
-            "at most 32 parameters or result columns are supported",
-        ));
-    }
+    crate::bail_if!(
+        parameters.len() > reddb_rql::stored_function::FUNCTION_PARAMETERS_MAX,
+        error("at most 32 parameters or result columns are supported",)
+    );
     let mut names = std::collections::HashSet::new();
     for parameter in parameters {
-        if parameter.name.is_empty() || !names.insert(&parameter.name) {
-            return Err(error("invalid or duplicate parameter name"));
-        }
+        crate::bail_if!(
+            parameter.name.is_empty() || !names.insert(&parameter.name),
+            error("invalid or duplicate parameter name")
+        );
         validate_type(&parameter.sql_type)?;
     }
     Ok(())
@@ -60,27 +61,21 @@ fn validate_type(sql_type: &reddb_types::SqlTypeName) -> RedDBResult<()> {
 }
 
 pub(super) fn error(message: impl std::fmt::Display) -> RedDBError {
-    RedDBError::Query(format!("stored function: {message}"))
+    crate::err!(Query, "stored function: {message}")
 }
 
 pub(crate) fn validate_statement(statement: &QueryExpr, effect: FunctionEffect) -> RedDBResult<()> {
     let mut pending = vec![(statement, 0usize)];
     while let Some((query, depth)) = pending.pop() {
-        if depth > 32 {
-            return Err(error("query nesting exceeds 32"));
-        }
+        crate::bail_if!(depth > 32, error("query nesting exceeds 32"));
         let mut expressions = Vec::new();
         match query {
             QueryExpr::Table(table) => {
-                if effect == FunctionEffect::Pure && (!super::query_exec::table_query_is_implicit_scalar_select(table)
+                crate::bail_if!(effect == FunctionEffect::Pure && (!super::query_exec::table_query_is_implicit_scalar_select(table)
                         || table.where_expr.is_some() || table.filter.is_some()
                         || table.having_expr.is_some() || table.having.is_some()
-                        || !table.group_by_exprs.is_empty() || !table.order_by.is_empty()) {
-                    return Err(error("PURE functions cannot read collections"));
-                }
-                if depth > 0 && (table.limit_param.is_some() || table.offset_param.is_some()) {
-                    return Err(error("parameterized LIMIT/OFFSET in nested sources is not yet supported"));
-                }
+                        || !table.group_by_exprs.is_empty() || !table.order_by.is_empty()), error("PURE functions cannot read collections"));
+                crate::bail_if!(depth > 0 && (table.limit_param.is_some() || table.offset_param.is_some()), error("parameterized LIMIT/OFFSET in nested sources is not yet supported"));
                 match &table.source {
                     Some(TableSource::Subquery(query)) => pending.push((query, depth + 1)),
                     Some(TableSource::Name(_)) | None => {}
@@ -165,9 +160,7 @@ fn validate_projections(projections: &[Projection]) -> RedDBResult<()> {
         .map(|projection| (projection, 0usize))
         .collect();
     while let Some((projection, depth)) = pending.pop() {
-        if depth > 64 {
-            return Err(error("projection nesting exceeds 64"));
-        }
+        crate::bail_if!(depth > 64, error("projection nesting exceeds 64"));
         match projection {
             Projection::Function(name, arguments) => {
                 let name = name.split_once(':').map_or(name.as_str(), |(name, _)| name);
@@ -193,15 +186,13 @@ fn validate_projections(projections: &[Projection]) -> RedDBResult<()> {
 
 fn validate_callable(name: &str) -> RedDBResult<()> {
     let entries = reddb_types::function_catalog::lookup(name);
-    if entries.is_empty()
-        || entries
-            .iter()
-            .any(|entry| entry.kind == reddb_types::function_catalog::FunctionKind::Volatile)
-    {
-        return Err(error(format!(
-            "callable '{name}' has no admitted pure effect"
-        )));
-    }
+    crate::bail_if!(
+        entries.is_empty()
+            || entries
+                .iter()
+                .any(|entry| entry.kind == reddb_types::function_catalog::FunctionKind::Volatile),
+        error(format!("callable '{name}' has no admitted pure effect"))
+    );
     Ok(())
 }
 
@@ -212,9 +203,7 @@ pub(super) fn validate_expression(expression: &Expr) -> RedDBResult<()> {
 fn validate_expression_for_effect(expression: &Expr, scalar_only: bool) -> RedDBResult<()> {
     let mut pending = vec![(expression, 0usize)];
     while let Some((expression, depth)) = pending.pop() {
-        if depth > 64 {
-            return Err(error("expression nesting exceeds 64"));
-        }
+        crate::bail_if!(depth > 64, error("expression nesting exceeds 64"));
         let mut push = |expression| pending.push((expression, depth + 1));
         match expression {
             Expr::Literal { .. } | Expr::Parameter { .. } | Expr::Column { .. } => {}
@@ -250,15 +239,15 @@ fn validate_expression_for_effect(expression: &Expr, scalar_only: bool) -> RedDB
             }
             Expr::FunctionCall { name, args, .. } => {
                 validate_callable(name)?;
-                if scalar_only
-                    && reddb_types::function_catalog::lookup(name)
-                        .iter()
-                        .any(|entry| {
-                            entry.kind != reddb_types::function_catalog::FunctionKind::Scalar
-                        })
-                {
-                    return Err(error("PURE functions cannot aggregate storage rows"));
-                }
+                crate::bail_if!(
+                    scalar_only
+                        && reddb_types::function_catalog::lookup(name)
+                            .iter()
+                            .any(|entry| {
+                                entry.kind != reddb_types::function_catalog::FunctionKind::Scalar
+                            }),
+                    error("PURE functions cannot aggregate storage rows")
+                );
                 for argument in args {
                     push(argument);
                 }

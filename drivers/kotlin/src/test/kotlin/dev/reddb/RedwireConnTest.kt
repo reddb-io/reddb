@@ -1,5 +1,4 @@
 package dev.reddb
-
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
@@ -27,34 +26,16 @@ import org.junit.jupiter.api.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
-
-/**
- * Drives the handshake state machine over a pair of in-memory ktor
- * [ByteChannel]s, so we don't need a TCP listener. The "server"
- * coroutine reads/writes the opposite ends.
- */
 class RedwireConnTest {
-
     private val mapper: ObjectMapper = jacksonObjectMapper()
-
-    /**
-     * Bidirectional channel pair. `clientRead`/`clientWrite` are what
-     * the driver sees; `serverRead`/`serverWrite` are the matching
-     * ends the fake server uses.
-     */
     private class Pipes {
-        // Client writes -> server reads.
         val c2s = ByteChannel(autoFlush = true)
-        // Server writes -> client reads.
         val s2c = ByteChannel(autoFlush = true)
-
         val clientRead: ByteReadChannel get() = s2c
         val clientWrite: ByteWriteChannel get() = c2s
         val serverRead: ByteReadChannel get() = c2s
         val serverWrite: ByteWriteChannel get() = s2c
     }
-
-    /** Read one frame from the channel (server side). */
     private suspend fun readClientFrame(read: ByteReadChannel): Frame {
         val header = ByteArray(Frame.HEADER_SIZE)
         read.readFully(header, 0, Frame.HEADER_SIZE)
@@ -66,21 +47,17 @@ class RedwireConnTest {
         }
         return Frame.decode(full)
     }
-
     private suspend fun writeServerFrame(write: ByteWriteChannel, kind: Int, correlationId: Long, payload: ByteArray) {
         val f = Frame(kind, 0, 0, correlationId, payload)
         write.writeFully(Frame.encode(f))
         write.flush()
     }
-
-    /** Read the magic preamble + minor version byte. */
     private suspend fun readMagic(read: ByteReadChannel) {
         val magic = read.readByte().toInt() and 0xff
         val version = read.readByte().toInt() and 0xff
         assertEquals(0xfe, magic, "client did not send the magic 0xFE byte")
         assertEquals(1, version, "client did not send minor version 1")
     }
-
     @Test
     fun handshakeAnonymousSucceeds() = runBlocking {
         withTimeout(5_000) {
@@ -92,18 +69,15 @@ class RedwireConnTest {
                     assertEquals(MessageKind.Hello, hello.kind)
                     val helloJson = mapper.readTree(hello.payload)
                     assertTrue(helloJson.get("auth_methods").toString().contains("anonymous"))
-
                     val ack: ObjectNode = mapper.createObjectNode().apply {
                         put("auth", "anonymous")
                         put("version", 1)
                         put("features", 0)
                     }
                     writeServerFrame(p.serverWrite, MessageKind.HelloAck, hello.correlationId, mapper.writeValueAsBytes(ack))
-
                     val resp = readClientFrame(p.serverRead)
                     assertEquals(MessageKind.AuthResponse, resp.kind)
                     assertEquals(0, resp.payload.size)
-
                     val ok: ObjectNode = mapper.createObjectNode().apply {
                         put("session_id", "rwsess-test-anon")
                         put("username", "anonymous")
@@ -111,7 +85,6 @@ class RedwireConnTest {
                     }
                     writeServerFrame(p.serverWrite, MessageKind.AuthOk, resp.correlationId, mapper.writeValueAsBytes(ok))
                 }
-
                 val res = RedwireConn.performHandshake(
                     p.clientRead, p.clientWrite, null, null, null, "test-driver"
                 )
@@ -120,7 +93,6 @@ class RedwireConnTest {
             }
         }
     }
-
     @Test
     fun handshakeBearerSucceeds() = runBlocking {
         withTimeout(5_000) {
@@ -131,22 +103,18 @@ class RedwireConnTest {
                     val hello = readClientFrame(p.serverRead)
                     val helloJson = mapper.readTree(hello.payload)
                     assertTrue(helloJson.get("auth_methods").toString().contains("bearer"))
-
                     val ack: ObjectNode = mapper.createObjectNode().apply {
                         put("auth", "bearer")
                     }
                     writeServerFrame(p.serverWrite, MessageKind.HelloAck, hello.correlationId, mapper.writeValueAsBytes(ack))
-
                     val resp = readClientFrame(p.serverRead)
                     val r = mapper.readTree(resp.payload)
                     assertEquals("the-token", r.get("token").asText())
-
                     val ok: ObjectNode = mapper.createObjectNode().apply {
                         put("session_id", "rwsess-test-bearer")
                     }
                     writeServerFrame(p.serverWrite, MessageKind.AuthOk, resp.correlationId, mapper.writeValueAsBytes(ok))
                 }
-
                 val res = RedwireConn.performHandshake(
                     p.clientRead, p.clientWrite, null, null, "the-token", "test-driver"
                 )
@@ -155,7 +123,6 @@ class RedwireConnTest {
             }
         }
     }
-
     @Test
     fun authFailAtHelloAckThrowsAuthRefused() = runBlocking {
         withTimeout(5_000) {
@@ -179,7 +146,6 @@ class RedwireConnTest {
             assertTrue(err.message!!.contains("no overlapping auth method"), err.message)
         }
     }
-
     @Test
     fun authFailAtAuthOkThrowsAuthRefused() = runBlocking {
         withTimeout(5_000) {
@@ -190,7 +156,6 @@ class RedwireConnTest {
                     val hello = readClientFrame(p.serverRead)
                     val ack: ObjectNode = mapper.createObjectNode().apply { put("auth", "bearer") }
                     writeServerFrame(p.serverWrite, MessageKind.HelloAck, hello.correlationId, mapper.writeValueAsBytes(ack))
-
                     val resp = readClientFrame(p.serverRead)
                     val reason: ObjectNode = mapper.createObjectNode().apply { put("reason", "bearer token invalid") }
                     writeServerFrame(p.serverWrite, MessageKind.AuthFail, resp.correlationId, mapper.writeValueAsBytes(reason))
@@ -205,7 +170,6 @@ class RedwireConnTest {
             assertTrue(err.message!!.contains("bearer token invalid"))
         }
     }
-
     @Test
     fun serverPicksUnsupportedAuthMethodThrowsProtocol() = runBlocking {
         withTimeout(5_000) {
@@ -227,7 +191,6 @@ class RedwireConnTest {
             assertTrue(err.message!!.contains("made-up-method"))
         }
     }
-
     @Test
     fun malformedHelloAckJsonRaisesProtocolError() = runBlocking {
         withTimeout(5_000) {
@@ -248,7 +211,6 @@ class RedwireConnTest {
             serverJob.await()
         }
     }
-
     @Test
     fun queryWithParamsUsesQueryWithParamsFrame() = runBlocking {
         withTimeout(5_000) {
@@ -262,14 +224,12 @@ class RedwireConnTest {
                         put("features", Frame.FEATURE_PARAMS)
                     }
                     writeServerFrame(p.serverWrite, MessageKind.HelloAck, hello.correlationId, mapper.writeValueAsBytes(ack))
-
                     val resp = readClientFrame(p.serverRead)
                     val ok: ObjectNode = mapper.createObjectNode().apply {
                         put("session_id", "rwsess-test-params")
                         put("features", Frame.FEATURE_PARAMS)
                     }
                     writeServerFrame(p.serverWrite, MessageKind.AuthOk, resp.correlationId, mapper.writeValueAsBytes(ok))
-
                     val q = readClientFrame(p.serverRead)
                     assertEquals(MessageKind.QueryWithParams, q.kind)
                     val payload = ByteBuffer.wrap(q.payload).order(ByteOrder.LITTLE_ENDIAN)
@@ -291,13 +251,10 @@ class RedwireConnTest {
                     assertEquals(1.0f, payload.float)
                     assertEquals(2.0f, payload.float)
                     assertEquals(3.0f, payload.float)
-
                     val result: ObjectNode = mapper.createObjectNode().put("ok", true)
                     writeServerFrame(p.serverWrite, MessageKind.Result, q.correlationId, mapper.writeValueAsBytes(result))
-
                     readClientFrame(p.serverRead)
                 }
-
                 val res = RedwireConn.performHandshake(
                     p.clientRead, p.clientWrite, null, null, null, "test-driver"
                 )
@@ -310,7 +267,6 @@ class RedwireConnTest {
             }
         }
     }
-
     @Test
     fun queryWithParamsRequiresFeatureParams() = runBlocking {
         withTimeout(5_000) {
@@ -324,7 +280,6 @@ class RedwireConnTest {
                         put("features", 0)
                     }
                     writeServerFrame(p.serverWrite, MessageKind.HelloAck, hello.correlationId, mapper.writeValueAsBytes(ack))
-
                     val resp = readClientFrame(p.serverRead)
                     val ok: ObjectNode = mapper.createObjectNode().apply {
                         put("session_id", "rwsess-test-no-params")
@@ -332,7 +287,6 @@ class RedwireConnTest {
                     }
                     writeServerFrame(p.serverWrite, MessageKind.AuthOk, resp.correlationId, mapper.writeValueAsBytes(ok))
                 }
-
                 val res = RedwireConn.performHandshake(
                     p.clientRead, p.clientWrite, null, null, null, "test-driver"
                 )
@@ -345,7 +299,6 @@ class RedwireConnTest {
             }
         }
     }
-
     @Test
     fun queryWithEmptyParamsUsesFullResultFrame() = runBlocking {
         withTimeout(5_000) {
@@ -359,22 +312,18 @@ class RedwireConnTest {
                         put("features", Frame.FEATURE_PARAMS)
                     }
                     writeServerFrame(p.serverWrite, MessageKind.HelloAck, hello.correlationId, mapper.writeValueAsBytes(ack))
-
                     val resp = readClientFrame(p.serverRead)
                     val ok: ObjectNode = mapper.createObjectNode().apply {
                         put("session_id", "rwsess-test-empty-params")
                         put("features", Frame.FEATURE_PARAMS)
                     }
                     writeServerFrame(p.serverWrite, MessageKind.AuthOk, resp.correlationId, mapper.writeValueAsBytes(ok))
-
                     val q = readClientFrame(p.serverRead)
                     assertEquals(MessageKind.QueryWithParams, q.kind)
                     assertArrayEquals(dev.reddb.redwire.ValueCodec.encodeQueryWithParams("SELECT 1", emptyArray()), q.payload)
                     writeServerFrame(p.serverWrite, MessageKind.Result, q.correlationId, "{}".toByteArray(StandardCharsets.UTF_8))
-
                     readClientFrame(p.serverRead)
                 }
-
                 val res = RedwireConn.performHandshake(
                     p.clientRead, p.clientWrite, null, null, null, "test-driver"
                 )
@@ -385,7 +334,6 @@ class RedwireConnTest {
             }
         }
     }
-
     @Test
     fun clientSendsMagicByteFirst() = runBlocking {
         withTimeout(5_000) {

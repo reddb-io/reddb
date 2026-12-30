@@ -1,4 +1,6 @@
 use super::*;
+use crate::replication::CommitPolicy;
+use crate::runtime::query_request::ParamValue;
 use crate::runtime::{
     MAX_BOOKMARK_WAIT_TIMEOUT_MS, MAX_QUERY_MIN_BOOKMARK_BYTES, MAX_QUERY_OPERATION_ID_BYTES,
 };
@@ -7,8 +9,8 @@ struct RawBodyQueryRequest {
     query: String,
     entity_types: Option<Vec<String>>,
     capabilities: Option<Vec<String>>,
-    commit_policy: Option<crate::replication::CommitPolicy>,
-    params: Option<Vec<crate::runtime::query_request::ParamValue>>,
+    commit_policy: Option<CommitPolicy>,
+    params: Option<Vec<ParamValue>>,
     operation_id: Option<String>,
     operation_created_at_ms: Option<u64>,
     allow_partial_regions: Option<bool>,
@@ -106,7 +108,6 @@ pub(crate) fn extract_query_request_with_http_context(
         "X-RedDB-Min-Bookmark",
     )?;
     let query_range_trace = parse_query_bool(query_params, "range_trace", "INVALID_RANGE_TRACE")?;
-
     Ok(ParsedQueryRequest {
         query: raw.query,
         entity_types: raw.entity_types,
@@ -134,19 +135,16 @@ fn parse_query_request_body(body: &[u8]) -> Result<RawBodyQueryRequest, HttpResp
     let text =
         std::str::from_utf8(body).map_err(|_| json_error(400, "request body must be UTF-8"))?;
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Err(json_error(400, "missing query body"));
-    }
-
+    crate::bail_if!(trimmed.is_empty(), json_error(400, "missing query body"));
     if trimmed.starts_with('{') {
         let parsed = parse_json(trimmed)
             .map_err(|err| json_error(400, format!("invalid JSON body: {err}")))?;
         let json = JsonValue::from(parsed);
         if let Some(query) = json.get("query").and_then(JsonValue::as_str) {
-            if query.trim().is_empty() {
-                return Err(json_error(400, "query field cannot be empty"));
-            }
-
+            crate::bail_if!(
+                query.trim().is_empty(),
+                json_error(400, "query field cannot be empty")
+            );
             let (entity_types, capabilities) =
                 crate::application::query_payload::parse_json_search_selection(&json)
                     .map_err(|err| json_error(400, err.to_string()))?;
@@ -183,7 +181,6 @@ fn parse_query_request_body(body: &[u8]) -> Result<RawBodyQueryRequest, HttpResp
             )?
             .map(|timeout_ms| timeout_ms.min(MAX_BOOKMARK_WAIT_TIMEOUT_MS));
             let causal_fallback = parse_causal_fallback_field(&json)?;
-
             return Ok(RawBodyQueryRequest {
                 query: query.to_string(),
                 entity_types,
@@ -204,7 +201,6 @@ fn parse_query_request_body(body: &[u8]) -> Result<RawBodyQueryRequest, HttpResp
             "JSON body must contain a string field named 'query'",
         ));
     }
-
     Ok(RawBodyQueryRequest {
         query: trimmed.to_string(),
         entity_types: None,
@@ -228,27 +224,26 @@ fn validate_bounded_token(
     label: &str,
 ) -> Result<String, HttpResponse> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(json_error_code(
-            400,
-            code,
-            format!("'{label}' cannot be empty"),
-        ));
-    }
-    if trimmed.len() > max_bytes {
-        return Err(json_error_code(
+    crate::bail_if!(
+        trimmed.is_empty(),
+        json_error_code(400, code, format!("'{label}' cannot be empty"),)
+    );
+    crate::bail_if!(
+        trimmed.len() > max_bytes,
+        json_error_code(
             400,
             code,
             format!("'{label}' exceeds maximum length of {max_bytes} bytes"),
-        ));
-    }
-    if trimmed.bytes().any(|b| b.is_ascii_control()) {
-        return Err(json_error_code(
+        )
+    );
+    crate::bail_if!(
+        trimmed.bytes().any(|b| b.is_ascii_control()),
+        json_error_code(
             400,
             code,
             format!("'{label}' must not contain control characters"),
-        ));
-    }
+        )
+    );
     Ok(trimmed.to_string())
 }
 
@@ -405,20 +400,18 @@ fn parse_query_bool(
     parse_strict_http_bool(raw, code, name).map(Some)
 }
 
-fn parse_commit_policy_field(
-    json: &JsonValue,
-) -> Result<Option<crate::replication::CommitPolicy>, HttpResponse> {
+fn parse_commit_policy_field(json: &JsonValue) -> Result<Option<CommitPolicy>, HttpResponse> {
     match json.get("commit_policy") {
         None => Ok(None),
-        Some(JsonValue::String(value)) => crate::replication::CommitPolicy::parse_strict(value)
-            .map(Some)
-            .ok_or_else(|| {
+        Some(JsonValue::String(value)) => {
+            CommitPolicy::parse_strict(value).map(Some).ok_or_else(|| {
                 json_error_code(
                     400,
                     "INVALID_COMMIT_POLICY",
                     format!("invalid commit_policy value '{value}'"),
                 )
-            }),
+            })
+        }
         Some(_) => Err(json_error_code(
             400,
             "INVALID_COMMIT_POLICY",
@@ -427,14 +420,12 @@ fn parse_commit_policy_field(
     }
 }
 
-fn parse_params_field(
-    json: &JsonValue,
-) -> Result<Option<Vec<crate::runtime::query_request::ParamValue>>, HttpResponse> {
+fn parse_params_field(json: &JsonValue) -> Result<Option<Vec<ParamValue>>, HttpResponse> {
     match json.get("params") {
         None => Ok(None),
         Some(JsonValue::Array(items)) => items
             .iter()
-            .map(crate::runtime::query_request::ParamValue::decode_json)
+            .map(ParamValue::decode_json)
             .collect::<Result<Vec<_>, _>>()
             .map(Some)
             .map_err(|message| json_error_code(400, "INVALID_PARAMS", message)),
@@ -464,11 +455,10 @@ pub(crate) fn parse_json_body_allow_empty(body: &[u8]) -> Result<JsonValue, Http
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn latency_reserve_classifier_accepts_only_trivial_scalar_queries() {
         for sql in ["SELECT 1", " select 1; ", "SELECT 1 AS health"] {
-            assert!(is_trivial_scalar_sql(sql), "{sql}");
+            assert!(is_trivial_scalar_sql(sql));
         }
         for sql in [
             "SELECT 1 FROM users",
@@ -476,7 +466,7 @@ mod tests {
             "SELECT 1; DELETE FROM users",
             "WITH value AS (SELECT 1) SELECT * FROM value",
         ] {
-            assert!(!is_trivial_scalar_sql(sql), "{sql}");
+            assert!(!is_trivial_scalar_sql(sql));
         }
         assert!(is_trivial_scalar_query(br#"{"query":"SELECT 1"}"#));
         assert!(!is_trivial_scalar_query(
@@ -486,7 +476,6 @@ mod tests {
             br#"{"query":"SELECT * FROM users"}"#
         ));
     }
-
     fn expect_parsed(
         res: Result<ParsedQueryRequest, HttpResponse>,
         label: &str,
@@ -494,13 +483,12 @@ mod tests {
         match res {
             Ok(parsed) => parsed,
             Err(resp) => panic!(
-                "{label}: unexpected HTTP {}: {}",
+                "{label} {} {}",
                 resp.status,
                 String::from_utf8_lossy(&resp.body)
             ),
         }
     }
-
     #[test]
     fn extract_query_request_defaults_additive_fields_for_json_and_raw_sql() {
         for body in [
@@ -518,7 +506,6 @@ mod tests {
             assert_eq!(parsed.causal_fallback, None);
         }
     }
-
     #[test]
     fn extract_query_request_parses_all_additive_json_fields_and_clamps_timeout() {
         let body = br#"{
@@ -554,15 +541,10 @@ mod tests {
                  \"causal_fallback\":\"fail_closed\"}}"
             );
             let req = expect_parsed(extract_query_request(payload.as_bytes()), "valid timeout");
-            assert_eq!(
-                req.bookmark_wait_timeout_ms,
-                Some(expected),
-                "{raw_timeout}"
-            );
+            assert_eq!(req.bookmark_wait_timeout_ms, Some(expected));
             assert_eq!(req.causal_fallback.as_deref(), Some("fail_closed"));
         }
     }
-
     #[test]
     fn extract_query_request_with_http_context_parses_headers_query_and_precedence() {
         let mut headers = BTreeMap::new();
@@ -628,12 +610,10 @@ mod tests {
         assert!(!body_wins.range_trace);
         assert_eq!(body_wins.min_bookmark.as_deref(), Some("rbm2:body"));
     }
-
     #[test]
     fn extract_query_request_rejects_invalid_additive_inputs_fail_closed() {
         let overlong_op_id = "x".repeat(MAX_QUERY_OPERATION_ID_BYTES + 1);
         let overlong_bookmark = "b".repeat(MAX_QUERY_MIN_BOOKMARK_BYTES + 1);
-
         let invalid_bodies = [
             r#"{"query":"SELECT 1","operation_id":""}"#.to_string(),
             r#"{"query":"SELECT 1","operation_id":"   "}"#.to_string(),
@@ -668,11 +648,10 @@ mod tests {
             r#"{"query":"SELECT 1","causal_fallback":"WAIT_THEN_FORWARD"}"#.to_string(),
             r#"{"query":"SELECT 1","causal_fallback":true}"#.to_string(),
         ];
-
         for body in invalid_bodies {
             let err = extract_query_request(body.as_bytes())
                 .expect_err(&format!("expected 400 for body: {body}"));
-            assert_eq!(err.status, 400, "body: {body}");
+            assert_eq!(err.status, 400);
         }
         let valid_body = br#"{"query":"SELECT 1","operation_id":"ok","range_trace":false}"#;
         let bad_header_cases = [
@@ -687,9 +666,8 @@ mod tests {
             let err =
                 extract_query_request_with_http_context(valid_body, &headers, &BTreeMap::new())
                     .expect_err(&format!("expected 400 for header {name}={val}"));
-            assert_eq!(err.status, 400, "header {name}={val}");
+            assert_eq!(err.status, 400);
         }
-
         let mut bad_query = BTreeMap::new();
         bad_query.insert("range_trace".to_string(), "definitely".to_string());
         let err = extract_query_request_with_http_context(valid_body, &BTreeMap::new(), &bad_query)

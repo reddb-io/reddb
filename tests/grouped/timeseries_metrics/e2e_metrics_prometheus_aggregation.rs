@@ -59,7 +59,7 @@ fn ingest_fixture(rt: &RedDBRuntime) -> i64 {
         ],
     };
     let (status, body) = post_remote_write(rt.clone(), "sre", &request);
-    assert_eq!(status, 204, "remote_write fixture should ingest: {body}");
+    assert_eq!(status, 204);
     start
 }
 
@@ -70,9 +70,7 @@ fn prom_query(rt: &RedDBRuntime, promql: &str, time: &str) -> (u16, JsonValue) {
         encode_query_value(time)
     );
     let (status, body) = get(rt.clone(), &path);
-    let json = serde_json::from_str(&body).unwrap_or_else(|err| {
-        panic!("Prometheus response should be JSON, status={status}, err={err}, body={body}")
-    });
+    let json = serde_json::from_str(&body).unwrap_or_else(|err| panic!("{status} {err} {body}"));
     (status, json)
 }
 
@@ -91,9 +89,7 @@ fn query_range(
         encode_query_value(step)
     );
     let (status, body) = get(rt.clone(), &path);
-    let json = serde_json::from_str(&body).unwrap_or_else(|err| {
-        panic!("Prometheus range response should be JSON, status={status}, err={err}, body={body}")
-    });
+    let json = serde_json::from_str(&body).unwrap_or_else(|err| panic!("{status} {err} {body}"));
     (status, json)
 }
 
@@ -101,55 +97,50 @@ fn result_for_service<'a>(results: &'a [JsonValue], service: &str) -> &'a JsonVa
     results
         .iter()
         .find(|result| result["metric"]["service"] == service)
-        .unwrap_or_else(|| panic!("missing service={service} in {results:?}"))
+        .unwrap_or_else(|| panic!("{service} {results:?}"))
 }
 
 #[test]
 fn prometheus_aggregation_grouping_and_arithmetic_work_for_instant_queries() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let start = ingest_fixture(&rt);
     let instant = (start + 10).to_string();
-
     let (status, response) = prom_query(
         &rt,
         "sum by (service) (rate(http_requests_total[10s]))",
         &instant,
     );
-    assert_eq!(status, 200, "response={response}");
-    let results = response["data"]["result"].as_array().expect("vector");
+    assert_eq!(status, 200);
+    let results = response["data"]["result"].as_array().expect("");
     assert_eq!(results.len(), 2);
     assert_eq!(result_for_service(results, "checkout")["value"][1], "4");
     assert_eq!(result_for_service(results, "billing")["value"][1], "2");
-
     let (status, response) = prom_query(
         &rt,
         "avg without (instance) (rate(http_requests_total[10s]))",
         &instant,
     );
-    assert_eq!(status, 200, "response={response}");
-    let results = response["data"]["result"].as_array().expect("vector");
+    assert_eq!(status, 200);
+    let results = response["data"]["result"].as_array().expect("");
     assert_eq!(result_for_service(results, "checkout")["value"][1], "2");
-
     let (status, response) = prom_query(
         &rt,
         "sum by (service) (rate(http_requests_total[10s])) * 60",
         &instant,
     );
-    assert_eq!(status, 200, "response={response}");
-    let results = response["data"]["result"].as_array().expect("vector");
+    assert_eq!(status, 200);
+    let results = response["data"]["result"].as_array().expect("");
     assert_eq!(result_for_service(results, "checkout")["value"][1], "240");
-
     let (status, response) = prom_query(&rt, "count(rate(http_requests_total[10s]))", &instant);
-    assert_eq!(status, 200, "response={response}");
+    assert_eq!(status, 200);
     assert_eq!(response["data"]["result"][0]["value"][1], "3");
 }
 
 #[test]
 fn prometheus_aggregation_range_and_unsupported_vector_matching_are_clear() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let start = ingest_fixture(&rt);
     let instant = (start + 10).to_string();
-
     let (status, response) = query_range(
         &rt,
         "sum by (service) (rate(http_requests_total[10s]))",
@@ -157,33 +148,29 @@ fn prometheus_aggregation_range_and_unsupported_vector_matching_are_clear() {
         &(start + 20).to_string(),
         "10s",
     );
-    assert_eq!(status, 200, "response={response}");
+    assert_eq!(status, 200);
     assert_eq!(response["data"]["resultType"], "matrix");
-    let results = response["data"]["result"].as_array().expect("matrix");
+    let results = response["data"]["result"].as_array().expect("");
     assert_eq!(
         result_for_service(results, "checkout")["values"],
         serde_json::json!([[start + 10, "4"], [start + 20, "3"]])
     );
-
     let (status, response) = prom_query(
         &rt,
         "rate(http_requests_total[10s]) / rate(http_requests_total[10s])",
         &instant,
     );
-    assert_eq!(status, 422, "response={response}");
+    assert_eq!(status, 422);
     assert_eq!(response["status"], "error");
     assert_eq!(response["errorType"], "bad_data");
-    assert!(
-        response["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("vector matching")),
-        "clear vector matching error expected: {response}"
-    );
+    assert!(response["error"]
+        .as_str()
+        .is_some_and(|error| error.contains("vector matching")));
 }
 
 #[test]
 fn prometheus_over_time_windows_use_raw_samples_per_series() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre");
     let stale = f64::from_bits(0x7ff0_0000_0000_0002);
     let request = WriteRequest {
@@ -217,9 +204,8 @@ fn prometheus_over_time_windows_use_raw_samples_per_series() {
             &request,
             &headers,
         );
-        assert_eq!(status, 204, "{body}");
+        assert_eq!(status, 204);
     }
-
     for (function, first, second, last, worker) in [
         ("avg_over_time", "2", "5", "-5", "7"),
         ("min_over_time", "-4", "1", "-5", "7"),
@@ -229,41 +215,33 @@ fn prometheus_over_time_windows_use_raw_samples_per_series() {
     ] {
         let query = format!("{function}(load[10s])");
         let (status, response) = prom_query(&rt, &query, "20");
-        assert_eq!(status, 200, "{query}: {response}");
+        assert_eq!(status, 200);
         assert_eq!(response["data"]["resultType"], "vector");
-        let results = response["data"]["result"].as_array().expect("vector");
-        assert_eq!(results.len(), 2, "{query}");
+        let results = response["data"]["result"].as_array().expect("");
+        assert_eq!(results.len(), 2);
         for (service, expected) in [("api", first), ("worker", worker)] {
             let result = result_for_service(results, service);
             assert_eq!(result["metric"], serde_json::json!({"service": service}));
-            assert_eq!(
-                result["value"],
-                serde_json::json!([20, expected]),
-                "{query}"
-            );
+            assert_eq!(result["value"], serde_json::json!([20, expected]));
         }
-
         let (status, response) = query_range(&rt, &query, "20", "35", "5s");
-        assert_eq!(status, 200, "{query}: {response}");
+        assert_eq!(status, 200);
         assert_eq!(response["data"]["resultType"], "matrix");
-        let results = response["data"]["result"].as_array().expect("matrix");
-        assert_eq!(results.len(), 2, "{query}");
+        let results = response["data"]["result"].as_array().expect("");
+        assert_eq!(results.len(), 2);
         let api = result_for_service(results, "api");
         assert_eq!(api["metric"], serde_json::json!({"service": "api"}));
         assert_eq!(
             api["values"],
-            serde_json::json!([[20, first], [25, second], [35, last]]),
-            "{query}"
+            serde_json::json!([[20, first], [25, second], [35, last]])
         );
         assert_eq!(
             result_for_service(results, "worker")["values"],
-            serde_json::json!([[20, worker]]),
-            "{query}"
+            serde_json::json!([[20, worker]])
         );
     }
-
     let (status, response) = prom_query(&rt, "count_over_time(load[10s])", "30");
-    assert_eq!(status, 200, "{response}");
+    assert_eq!(status, 200);
     assert_eq!(response["data"]["result"], serde_json::json!([]));
     let (status, response) = query_range(
         &rt,
@@ -272,20 +250,20 @@ fn prometheus_over_time_windows_use_raw_samples_per_series() {
         "35",
         "5s",
     );
-    assert_eq!(status, 200, "{response}");
+    assert_eq!(status, 200);
     assert_eq!(response["data"]["result"], serde_json::json!([]));
     let (status, response) = prom_query(
         &rt,
         r#"sum(avg_over_time(load{service!="worker"}[10s])) * 2"#,
         "20",
     );
-    assert_eq!(status, 200, "{response}");
+    assert_eq!(status, 200);
     assert_eq!(response["data"]["result"][0]["value"][1], "4");
 }
 
 #[test]
 fn prometheus_over_time_respects_epoch_millisecond_boundaries() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre");
     let request = WriteRequest {
         timeseries: vec![TimeSeries {
@@ -298,31 +276,26 @@ fn prometheus_over_time_respects_epoch_millisecond_boundaries() {
         }],
     };
     let (status, body) = post_remote_write(rt.clone(), "sre", &request);
-    assert_eq!(status, 204, "{body}");
-
+    assert_eq!(status, 204);
     let query = "sum_over_time(load[1ms])";
     for (time, expected) in [("1704067200.000999999", "3"), ("1704067200.001", "7")] {
         let (status, response) = prom_query(&rt, query, time);
-        assert_eq!(status, 200, "{response}");
-        assert_eq!(
-            response["data"]["result"][0]["value"][1], expected,
-            "{response}"
-        );
+        assert_eq!(status, 200);
+        assert_eq!(response["data"]["result"][0]["value"][1], expected);
     }
-
     let (status, response) = query_range(&rt, query, "1704067200.001", "1704067200.002", "1ms");
-    assert_eq!(status, 200, "{response}");
+    assert_eq!(status, 200);
     let points = response["data"]["result"][0]["values"]
         .as_array()
-        .expect("window values");
-    assert_eq!(points.len(), 2, "{response}");
+        .expect("");
+    assert_eq!(points.len(), 2);
     assert_eq!(points[0][1], "7");
     assert_eq!(points[1][1], "11");
 }
 
 #[test]
 fn prometheus_avg_over_time_stays_finite_when_the_sum_overflows() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     exec(&rt, "CREATE METRICS sre");
     let request = WriteRequest {
         timeseries: vec![TimeSeries {
@@ -331,26 +304,26 @@ fn prometheus_avg_over_time_stays_finite_when_the_sum_overflows() {
         }],
     };
     let (status, body) = post_remote_write(rt.clone(), "sre", &request);
-    assert_eq!(status, 204, "{body}");
+    assert_eq!(status, 204);
     let (status, response) = prom_query(&rt, "avg_over_time(load[2s])", "11");
-    assert_eq!(status, 200, "{response}");
+    assert_eq!(status, 200);
     let mean = response["data"]["result"][0]["value"][1]
         .as_str()
-        .expect("sample value")
+        .expect("")
         .parse::<f64>()
-        .expect("numeric average");
+        .expect("");
     assert_eq!(mean, 1e308);
 }
 
 #[test]
 fn prometheus_over_time_uses_latest_timestamp_and_admitted_series() {
     crate::timeseries_remaining_shared::with_metrics_budget("2", || {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         let start = ingest_fixture(&rt);
         let query = encode_query_value("sum(sum_over_time(http_requests_total[10s]))");
         let (status, body) = get(rt, &format!("/api/v1/query?query={query}"));
-        assert_eq!(status, 200, "{body}");
-        let response: JsonValue = serde_json::from_str(&body).expect("instant query response");
+        assert_eq!(status, 200);
+        let response: JsonValue = serde_json::from_str(&body).expect("");
         assert_eq!(
             response["data"]["result"][0]["value"],
             serde_json::json!([start + 20, "70"])
@@ -360,18 +333,18 @@ fn prometheus_over_time_uses_latest_timestamp_and_admitted_series() {
 
 #[test]
 fn prometheus_over_time_validates_windows_and_range_budget() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     for query in [
         "avg_over_time(load)",
         "max_over_time(load[0s])",
         "sum_over_time(load[5m], load[5m])",
     ] {
         let (status, response) = prom_query(&rt, query, "20");
-        assert_eq!(status, 422, "{query}: {response}");
+        assert_eq!(status, 422);
         assert_eq!(response["errorType"], "bad_data");
     }
     let (status, response) = query_range(&rt, "min_over_time(load[1m])", "0", "11000", "1s");
-    assert_eq!(status, 400, "{response}");
+    assert_eq!(status, 400);
     assert_eq!(response["errorType"], "bad_data");
     let (status, response) = query_range(
         &rt,
@@ -380,6 +353,6 @@ fn prometheus_over_time_validates_windows_and_range_budget() {
         "18446744073.709551615",
         "0.000000001",
     );
-    assert_eq!(status, 400, "{response}");
+    assert_eq!(status, 400);
     assert_eq!(response["errorType"], "bad_data");
 }

@@ -13,13 +13,12 @@ fn session_clause_persists_across_restart() {
         let rt = path.open_runtime();
         let q = &rt;
         q.exec("CREATE TIMESERIES events WITH SESSION_KEY user_id SESSION_GAP 30 m");
-
         let snapshot = rt.db().catalog_model_snapshot();
         let descriptor = snapshot
             .collections
             .iter()
             .find(|c| c.name == "events")
-            .expect("events descriptor present after create");
+            .expect("");
         assert_eq!(descriptor.session_key.as_deref(), Some("user_id"));
         assert_eq!(descriptor.session_gap_ms, Some(30 * 60_000));
         rt
@@ -31,7 +30,7 @@ fn session_clause_persists_across_restart() {
             .collections
             .iter()
             .find(|c| c.name == "events")
-            .expect("events descriptor present after restart");
+            .expect("");
         assert_eq!(descriptor.session_key.as_deref(), Some("user_id"));
         assert_eq!(descriptor.session_gap_ms, Some(30 * 60_000));
         let q = &rt;
@@ -41,28 +40,24 @@ fn session_clause_persists_across_restart() {
                         FROM red.collections WHERE name = 'events'"
                     .into(),
             })
-            .expect("select from red.collections");
-        let row = result
-            .result
-            .records
-            .first()
-            .expect("at least one row for events");
+            .expect("");
+        let row = result.result.records.first().expect("");
         use reddb_types::Value;
-        match row.get("session_key").expect("session_key column") {
+        match row.get("session_key").expect("") {
             Value::Text(s) => assert_eq!(&**s, "user_id"),
-            other => panic!("expected Text, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-        match row.get("session_gap_ms").expect("session_gap_ms column") {
+        match row.get("session_gap_ms").expect("") {
             Value::UnsignedInteger(ms) => assert_eq!(*ms, 30 * 60_000),
             Value::Integer(ms) => assert_eq!(*ms, (30 * 60_000) as i64),
-            other => panic!("expected integer, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
 }
 
 #[test]
 fn timeseries_without_clause_keeps_session_fields_null() {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
     q.exec("CREATE TIMESERIES bare RETENTION 1 d");
     let snapshot = rt.db().catalog_model_snapshot();
@@ -70,7 +65,7 @@ fn timeseries_without_clause_keeps_session_fields_null() {
         .collections
         .iter()
         .find(|c| c.name == "bare")
-        .expect("descriptor present");
+        .expect("");
     assert!(descriptor.session_key.is_none());
     assert!(descriptor.session_gap_ms.is_none());
 }

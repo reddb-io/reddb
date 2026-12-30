@@ -89,11 +89,9 @@ impl TurboCollectionState {
             indexed_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
-
     pub fn indexed_lsn(&self) -> u64 {
         self.indexed_lsn.load(std::sync::atomic::Ordering::Acquire)
     }
-
     pub fn advance_indexed_lsn(&self, lsn: u64) -> u64 {
         let prev = self
             .indexed_lsn
@@ -106,11 +104,9 @@ impl TurboCollectionState {
             prev
         }
     }
-
     pub fn indexed_notify(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.indexed_notify)
     }
-
     pub async fn wait_for_indexed_lsn(&self, min_lsn: u64, timeout: Duration) -> bool {
         if self.indexed_lsn() >= min_lsn {
             return true;
@@ -135,19 +131,15 @@ impl TurboCollectionState {
             Err(_) => self.indexed_lsn() >= min_lsn,
         }
     }
-
     pub fn set_snapshot_path(&self, path: Option<PathBuf>) {
         *self.snapshot_path.lock() = path;
     }
-
     pub fn snapshot_path(&self) -> Option<PathBuf> {
         self.snapshot_path.lock().clone()
     }
-
     pub fn is_ready(&self) -> bool {
         self.ready.load(std::sync::atomic::Ordering::Acquire)
     }
-
     fn mark_ready(&self) {
         self.ready.store(true, std::sync::atomic::Ordering::Release);
         let (lock, cv) = &*self.ready_signal;
@@ -155,7 +147,6 @@ impl TurboCollectionState {
         *flag = true;
         cv.notify_all();
     }
-
     pub fn wait_until_ready(&self, timeout: Duration) -> bool {
         if self.is_ready() {
             return true;
@@ -171,7 +162,6 @@ impl TurboCollectionState {
         let _ = cv.wait_for(&mut flag, timeout);
         *flag
     }
-
     pub fn ensure_populated(
         &self,
         store: &UnifiedStore,
@@ -226,7 +216,6 @@ impl TurboCollectionState {
         self.mark_ready();
         Ok(())
     }
-
     pub(crate) fn refresh(&self, id: EntityId, dense: &[f32]) {
         if dense.len() != self.dim {
             return;
@@ -236,7 +225,6 @@ impl TurboCollectionState {
             index.insert_slice(id, dense);
         }
     }
-
     pub fn dump_snapshot_async(
         self: &Arc<Self>,
         store: &Arc<UnifiedStore>,
@@ -254,7 +242,6 @@ impl TurboCollectionState {
         let ids: Vec<EntityId> = self.index.read().persisted_ids().to_vec();
         let store_weak = Arc::downgrade(store);
         let collection_name = collection.to_owned();
-
         let path_for_worker = path.clone();
         let handle = std::thread::Builder::new()
             .name("turbo-snapshot-dump".to_string())
@@ -287,16 +274,13 @@ impl TurboCollectionState {
                 }
             })
             .ok();
-
         *self.prev_snapshot_join.lock() = handle;
     }
-
     pub fn wait_snapshot(&self) {
         if let Some(prev) = self.prev_snapshot_join.lock().take() {
             let _ = prev.join();
         }
     }
-
     pub fn background_rebuild(
         &self,
         store: &UnifiedStore,
@@ -351,7 +335,6 @@ pub fn ready_flag_from_catalog(store: &UnifiedStore, collection: &str) -> bool {
 mod tests {
     use super::*;
     use crate::storage::unified::UnifiedStore;
-
     #[test]
     fn mark_and_detect_turbo_kind() {
         let store = UnifiedStore::new();
@@ -359,7 +342,6 @@ mod tests {
         mark_as_turbo(&store, "v");
         assert!(is_turbo(&store, "v"));
     }
-
     #[test]
     fn turbo_indexed_lsn_is_monotonic_and_starts_at_zero() {
         let state = TurboCollectionState::new(4, DistanceMetric::Cosine);
@@ -371,7 +353,6 @@ mod tests {
         assert_eq!(state.advance_indexed_lsn(10), 10);
         assert_eq!(state.indexed_lsn(), 10);
     }
-
     #[tokio::test]
     async fn turbo_wait_for_indexed_lsn_wakes_immediately_and_times_out_when_lagging() {
         let state = Arc::new(TurboCollectionState::new(4, DistanceMetric::Cosine));
@@ -388,6 +369,6 @@ mod tests {
             assert_eq!(writer.advance_indexed_lsn(10), 10);
         });
         assert!(state.wait_for_indexed_lsn(10, Duration::from_secs(2)).await);
-        updater.await.expect("invariant: updater task completed");
+        updater.await.expect("");
     }
 }

@@ -2,23 +2,17 @@ import { existsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { dirname, resolve } from 'node:path'
-
 import { connect, RedDBError, uriToArgs } from '../src/index.js'
-
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_BINARY = resolve(HERE, '..', '..', '..', 'target', 'debug', 'red')
-
 const BINARY = process.env.REDDB_BINARY_PATH || DEFAULT_BINARY
-
 if (!existsSync(BINARY)) {
   console.error(`SKIP: binary not found at ${BINARY}`)
   console.error('Run "cargo build" first or set REDDB_BINARY_PATH.')
   process.exit(0)
 }
-
 let passed = 0
 let failed = 0
-
 async function test(name, fn) {
   try {
     await fn()
@@ -29,25 +23,20 @@ async function test(name, fn) {
     failed++
   }
 }
-
 function assert(cond, msg) {
   if (!cond) throw new Error(`assertion failed: ${msg}`)
 }
-
 function assertEqual(actual, expected, msg) {
   if (actual !== expected) {
     throw new Error(`${msg}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`)
   }
 }
-
 console.log(`reddb JS driver smoke test (binary: ${BINARY})`)
 console.log(`runtime: ${detectRuntime()}`)
-
 await test('uriToArgs memory://', async () => {
   const args = uriToArgs('memory://')
   assert(JSON.stringify(args) === JSON.stringify(['rpc', '--stdio', '--memory']), `got ${args}`)
 })
-
 await test('uriToArgs file:///abs', async () => {
   const args = uriToArgs('file:///tmp/foo.rdb')
   assert(
@@ -55,7 +44,6 @@ await test('uriToArgs file:///abs', async () => {
     `got ${args}`,
   )
 })
-
 await test('uriToArgs grpc:// rejects with EMBEDDED_ONLY', async () => {
   try {
     uriToArgs('grpc://localhost:55055')
@@ -65,7 +53,6 @@ await test('uriToArgs grpc:// rejects with EMBEDDED_ONLY', async () => {
     assertEqual(err.code, 'EMBEDDED_ONLY', 'code')
   }
 })
-
 await test('uriToArgs unknown scheme throws', async () => {
   try {
     uriToArgs('mongodb://localhost')
@@ -74,7 +61,6 @@ await test('uriToArgs unknown scheme throws', async () => {
     assert(err instanceof RedDBError, 'expected RedDBError')
   }
 })
-
 await test('connect memory:// then version()', async () => {
   const db = await connect('memory://', { binary: BINARY })
   const v = await db.version()
@@ -82,14 +68,12 @@ await test('connect memory:// then version()', async () => {
   assertEqual(v.protocol, '1.0', 'protocol version')
   await db.close()
 })
-
 await test('health() returns ok=true', async () => {
   const db = await connect('memory://', { binary: BINARY })
   const h = await db.health()
   assertEqual(h.ok, true, 'ok')
   await db.close()
 })
-
 await test('insert + query round trip', async () => {
   const db = await connect('memory://', { binary: BINARY })
   const ins1 = await db.insert('users', { name: 'Alice', age: 30 })
@@ -107,7 +91,6 @@ await test('insert + query round trip', async () => {
   assert(JSON.stringify(names) === JSON.stringify(['Alice', 'Bob']), `names: ${names}`)
   await db.close()
 })
-
 await test('bulkInsert affects N rows', async () => {
   const db = await connect('memory://', { binary: BINARY })
   const r = await db.bulkInsert('items', [{ name: 'a' }, { name: 'b' }, { name: 'c' }])
@@ -119,17 +102,14 @@ await test('bulkInsert affects N rows', async () => {
   assertEqual(q.rows.length, 3, 'rows count')
   await db.close()
 })
-
 await test('transaction commits success and rolls back thrown callback', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.query('CREATE TABLE users (id INTEGER, name TEXT)')
-
   const committed = await db.transaction(async (tx) => {
     await tx.insert('users', { id: 1, name: 'Ada' })
     return 'committed'
   })
   assertEqual(committed, 'committed', 'return value passthrough')
-
   try {
     await db.transaction(async (tx) => {
       await tx.insert('users', { id: 2, name: 'Grace' })
@@ -139,14 +119,11 @@ await test('transaction commits success and rolls back thrown callback', async (
   } catch (err) {
     assertEqual(err.message, 'boom', 'original error rethrown')
   }
-
   const result = await db.query('SELECT * FROM users')
   assertEqual(result.rows.length, 1, 'rolled-back row is not visible')
   assertEqual(result.rows[0].name, 'Ada', 'committed row remains visible')
-
   await db.close()
 })
-
 await test('queue client round trips push pop peek len purge over stdio', async () => {
   const db = await connect('memory://', { binary: BINARY })
   assert(typeof db.queue.push === 'function', 'queue.push exists')
@@ -154,35 +131,28 @@ await test('queue client round trips push pop peek len purge over stdio', async 
   assert(typeof db.queue.peek === 'function', 'queue.peek exists')
   assert(typeof db.queue.len === 'function', 'queue.len exists')
   assert(typeof db.queue.purge === 'function', 'queue.purge exists')
-
   await db.query('CREATE QUEUE jobs')
   await db.queue.push('jobs', 'alpha')
   await db.queue.push('jobs', 42)
   await db.queue.push('jobs', { task: 'ship', retries: 2 })
-
   assertEqual(await db.queue.len('jobs'), 3, 'queue length after pushes')
   const peeked = await db.queue.peek('jobs', 3)
   assertEqual(peeked[0], 'alpha', 'peek string payload')
   assertEqual(peeked[1], 42, 'peek number payload')
   assertEqual(peeked[2].task, 'ship', 'peek JSON task')
   assertEqual(peeked[2].retries, 2, 'peek JSON retries')
-
   assertEqual((await db.queue.pop('jobs'))[0], 'alpha', 'default pop count is one')
   assertEqual((await db.queue.pop('jobs', 0)).length, 0, 'pop zero returns empty array')
   const remaining = await db.queue.pop('jobs', 2)
   assertEqual(remaining.length, 2, 'pop count returns remaining values')
-
   await db.queue.push('jobs', 'purge-me')
   await db.queue.purge('jobs')
   assertEqual(await db.queue.len('jobs'), 0, 'purge clears queue')
-
   await db.query('CREATE QUEUE urgent PRIORITY')
   await db.queue.push('urgent', { task: 'deploy' }, { priority: 10 })
   assertEqual((await db.queue.peek('urgent'))[0].task, 'deploy', 'priority push payload')
-
   await db.close()
 })
-
 await test('document helpers insert get list patch delete over stdio', async () => {
   const db = await connect('memory://', { binary: BINARY })
   assert(typeof db.documents.insert === 'function', 'documents.insert exists')
@@ -190,7 +160,6 @@ await test('document helpers insert get list patch delete over stdio', async () 
   assert(typeof db.documents.list === 'function', 'documents.list exists')
   assert(typeof db.documents.patch === 'function', 'documents.patch exists')
   assert(typeof db.documents.delete === 'function', 'documents.delete exists')
-
   const inserted = await db.documents.insert('events', {
     event_type: 'login',
     attempts: 1,
@@ -199,22 +168,18 @@ await test('document helpers insert get list patch delete over stdio', async () 
   assertEqual(inserted.affected, 1, 'document insert affected')
   assert(inserted.rid !== undefined && inserted.rid !== null, 'document rid')
   assertEqual(inserted.item.event_type, 'login', 'insert returned document field')
-
   const fetched = await db.documents.get('events', inserted.rid)
   assertEqual(fetched.event_type, 'login', 'document get field')
   assertEqual(fetched.body.details.ip, '10.0.0.7', 'document nested body')
-
   const patched = await db.documents.patch('events', inserted.rid, {
     attempts: 2,
     reviewed: true,
   })
   assertEqual(patched.attempts, 2, 'document patch number')
   assertEqual(patched.reviewed, true, 'document patch boolean')
-
   const listed = await db.documents.list('events', { filter: "event_type = 'login'", limit: 10 })
   assertEqual(listed.items.length, 1, 'document list count')
   assertEqual(listed.items[0].rid, inserted.rid, 'document list rid')
-
   const deleted = await db.documents.delete('events', inserted.rid)
   assertEqual(deleted.affected, 1, 'document delete affected')
   try {
@@ -224,10 +189,8 @@ await test('document helpers insert get list patch delete over stdio', async () 
     assert(err instanceof RedDBError, 'document missing RedDBError')
     assertEqual(err.code, 'NOT_FOUND', 'document missing code')
   }
-
   await db.close()
 })
-
 await test('kv.incr enforces a per-user minute quota over stdio', async () => {
   const db = await connect('memory://', { binary: BINARY })
   try {
@@ -250,44 +213,35 @@ await test('kv.incr enforces a per-user minute quota over stdio', async () => {
     await db.close()
   }
 })
-
 await test('kv helpers preserve namespaced keys exactly over stdio', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.query('CREATE KV settings')
   const kv = db.kv('settings')
-
   await kv.put('characters:hansel', 'crumbs')
   assertEqual(await kv.get('characters:hansel'), 'crumbs', 'namespaced key get')
   assertEqual((await kv.exists('characters:hansel')).exists, true, 'namespaced key exists')
-
   const listed = await kv.list({ prefix: 'characters:', limit: 10 })
   assertEqual(listed.items.length, 1, 'namespaced key list count')
   assertEqual(listed.items[0].key, 'characters:hansel', 'namespaced key list exact')
   assertEqual(listed.items[0].value, 'crumbs', 'namespaced key list value')
-
   const deleted = await kv.delete('characters:hansel')
   assertEqual(deleted.affected, 1, 'namespaced key delete affected')
   assertEqual((await kv.exists('characters:hansel')).exists, false, 'namespaced key deleted')
   assertEqual(await kv.get('characters:hansel'), null, 'deleted key get null')
-
   await db.close()
 })
-
 await test('db helpers exist list and from round trip over stdio', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.query('CREATE TABLE users (id INTEGER, name TEXT)')
   await db.insert('users', { id: 1, name: 'Alice' })
   await db.insert('users', { id: 2, name: 'Bob' })
-
   assertEqual(await db.exists('users'), true, 'users exists')
   assertEqual(await db.exists('missing_users'), false, 'missing collection does not exist')
-
   const collections = await db.list()
   const users = collections.find((collection) => collection.name === 'users')
   assert(users, 'users is listed')
   assertEqual(users.model, 'table', 'users model')
   assert(Array.isArray(users.capabilities), 'capabilities array')
-
   const rows = await db
     .from('users')
     .select('id', 'name')
@@ -295,26 +249,20 @@ await test('db helpers exist list and from round trip over stdio', async () => {
     .run()
   assertEqual(rows.length, 1, 'builder row count')
   assertEqual(rows[0].name, 'Bob', 'builder row value')
-
   await db.close()
 })
-
 await test('parameterized query: $N int + text + null bindings', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.query('CREATE TABLE u (id INTEGER, name TEXT, nickname TEXT)')
   await db.insert('u', { id: 1, name: 'Alice', nickname: 'al' })
   await db.insert('u', { id: 2, name: 'Bob', nickname: 'bo' })
-
   const r1 = await db.query('SELECT * FROM u WHERE id = $1 AND name = $2', 1, 'Alice')
   assertEqual(r1.rows.length, 1, 'one row matches')
   assertEqual(r1.rows[0].name, 'Alice', 'name match')
-
   const r2 = await db.query('SELECT * FROM u WHERE name = $1', [null])
   assertEqual(r2.rows.length, 0, 'no rows for null name')
-
   const r3 = await db.query('SELECT * FROM u')
   assertEqual(r3.rows.length, 2, 'legacy two rows')
-
   const inserted = await db.execute(
     'INSERT INTO u (id, name, nickname) VALUES ($1, $2, $3)',
     3,
@@ -322,15 +270,12 @@ await test('parameterized query: $N int + text + null bindings', async () => {
     null,
   )
   assertEqual(inserted.affected, 1, 'execute with params affected')
-
   await db.close()
 })
-
 await test('parameterized query: typed value params round trip', async () => {
   const db = await connect('memory://', { binary: BINARY })
   const seenAt = new Date('2024-01-02T03:04:05.006Z')
   const uuid = '00112233-4455-6677-8899-aabbccddeeff'
-
   await db.query(
     'CREATE TABLE typed_params (ok BOOLEAN, score FLOAT, payload BLOB, body JSON, seen_at TIMESTAMP, ident UUID)',
   )
@@ -339,7 +284,6 @@ await test('parameterized query: typed value params round trip', async () => {
     [true, Number.NaN, new Uint8Array([0xde, 0xad, 0xbe, 0xef]), { b: [1, true], a: null }, seenAt, uuid],
   )
   assertEqual(inserted.affected, 1, 'typed insert affected')
-
   const result = await db.query('SELECT * FROM typed_params')
   assertEqual(result.rows.length, 1, 'one typed row')
   const row = result.rows[0]
@@ -351,10 +295,8 @@ await test('parameterized query: typed value params round trip', async () => {
   assert(row.seen_at instanceof Date, 'timestamp returns Date')
   assertEqual(row.seen_at.toISOString(), seenAt.toISOString(), 'timestamp value')
   assertEqual(row.ident, uuid, 'uuid string')
-
   await db.close()
 })
-
 await test('parameterized query: arity mismatch rejects with INVALID_PARAMS', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.query('CREATE TABLE pp (id INTEGER)')
@@ -367,7 +309,6 @@ await test('parameterized query: arity mismatch rejects with INVALID_PARAMS', as
   }
   await db.close()
 })
-
 await test('parameterized SEARCH SIMILAR $N with vector param (#355)', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.query(
@@ -376,21 +317,18 @@ await test('parameterized SEARCH SIMILAR $N with vector param (#355)', async () 
   await db.query(
     "INSERT INTO embeddings VECTOR (dense, content) VALUES ([0.0, 1.0], 'database')",
   )
-
   const r1 = await db.query(
     'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 1',
     [[1.0, 0.0]],
   )
   assertEqual(r1.rows.length, 1, 'one row')
   assertEqual(r1.rows[0].score, 1, 'closest vector scores exactly')
-
   const r2 = await db.query(
     'SEARCH SIMILAR $1 COLLECTION embeddings LIMIT 1',
     [new Float32Array([0.0, 1.0])],
   )
   assertEqual(r2.rows.length, 1, 'one row')
   assertEqual(r2.rows[0].score, 1, 'closest vector scores exactly')
-
   try {
     await db.query('SEARCH SIMILAR $1 COLLECTION embeddings', [42])
     throw new Error('expected reject')
@@ -398,10 +336,8 @@ await test('parameterized SEARCH SIMILAR $N with vector param (#355)', async () 
     assert(err instanceof RedDBError, 'RedDBError')
     assertEqual(err.code, 'INVALID_PARAMS', 'code')
   }
-
   await db.close()
 })
-
 await test('parameterized INSERT VALUES with vector param (#355)', async () => {
   const db = await connect('memory://', { binary: BINARY })
   const vec = [0.7, 0.7]
@@ -418,7 +354,6 @@ await test('parameterized INSERT VALUES with vector param (#355)', async () => {
   assertEqual(r.rows[0].score, 1, 'matches inserted vector')
   await db.close()
 })
-
 await test('embedded stdio ASK returns the full citation envelope (#406)', async () => {
   const provider = await startAskProvider()
   const previousEnv = {
@@ -429,7 +364,6 @@ await test('embedded stdio ASK returns the full citation envelope (#406)', async
   process.env.REDDB_AI_PROVIDER = 'ollama'
   process.env.REDDB_AI_MODEL = 'mock-ask'
   process.env.REDDB_OLLAMA_API_BASE = provider.baseUrl
-
   let db
   try {
     db = await connect('memory://', { binary: BINARY })
@@ -437,9 +371,7 @@ await test('embedded stdio ASK returns the full citation envelope (#406)', async
     await db.query(
       "INSERT INTO travel (id, passport, notes) VALUES (1, 'PT-002', 'incident FDD-12313 escalated')",
     )
-
     const result = await db.query("ASK 'passport FDD-12313'")
-
     assertEqual(result.answer, 'FDD-12313 escalated [^1].', 'answer')
     assertEqual(result.provider, 'ollama', 'provider')
     assertEqual(result.model, 'mock-ask', 'model')
@@ -461,7 +393,6 @@ await test('embedded stdio ASK returns the full citation envelope (#406)', async
     assert(Array.isArray(result.validation.errors), 'validation errors')
     assert(!('rows' in result), 'ASK result is not row-wrapped')
     assert(!('budget_usd' in result || 'budget_used_usd' in result), 'unmetered ASK omits budget fields')
-
     const metered = await db.query("ASK 'passport FDD-12313' EFFORT LOW BUDGET 0.01 NOCACHE")
     assertEqual(metered.answer, result.answer, 'metered answer')
     assertEqual(metered.reasoning.max_plan_steps, 1, 'LOW caps the plan at one step')
@@ -474,7 +405,6 @@ await test('embedded stdio ASK returns the full citation envelope (#406)', async
     await provider.close()
   }
 })
-
 await test('query error rejects with RedDBError', async () => {
   const db = await connect('memory://', { binary: BINARY })
   try {
@@ -486,7 +416,6 @@ await test('query error rejects with RedDBError', async () => {
   }
   await db.close()
 })
-
 await test('pipelined calls keep order', async () => {
   const db = await connect('memory://', { binary: BINARY })
   const [v1, v2, v3] = await Promise.all([db.version(), db.health(), db.version()])
@@ -495,13 +424,11 @@ await test('pipelined calls keep order', async () => {
   assertEqual(v3.protocol, '1.0', 'v3 protocol')
   await db.close()
 })
-
 await test('close() lets the binary exit', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.close()
   await db.close()
 })
-
 await test('calls after close reject', async () => {
   const db = await connect('memory://', { binary: BINARY })
   await db.close()
@@ -513,16 +440,13 @@ await test('calls after close reject', async () => {
     assertEqual(err.code, 'CLIENT_CLOSED', 'error code')
   }
 })
-
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed > 0 ? 1 : 0)
-
 function detectRuntime() {
   if (typeof globalThis.Bun !== 'undefined') return `bun ${globalThis.Bun.version}`
   if (typeof globalThis.Deno !== 'undefined') return `deno ${globalThis.Deno.version.deno}`
   return `node ${process.version}`
 }
-
 function restoreEnv(previousEnv) {
   for (const [key, value] of Object.entries(previousEnv)) {
     if (value === undefined) {
@@ -532,7 +456,6 @@ function restoreEnv(previousEnv) {
     }
   }
 }
-
 function startAskProvider() {
   let planned = false
   const server = createServer(async (req, res) => {
@@ -589,7 +512,6 @@ function startAskProvider() {
     })
   })
 }
-
 async function drain(req) {
   for await (const _chunk of req) {
   }

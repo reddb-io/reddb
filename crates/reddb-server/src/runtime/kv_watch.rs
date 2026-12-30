@@ -42,7 +42,6 @@ impl<'a> KvWatchStream<'a> {
             idle_timeout_ms,
         )
     }
-
     pub(crate) fn subscribe_prefix(
         cdc: &'a CdcBuffer,
         stats: &'a KvStatsCounters,
@@ -60,7 +59,6 @@ impl<'a> KvWatchStream<'a> {
             idle_timeout_ms,
         )
     }
-
     fn new(
         cdc: &'a CdcBuffer,
         stats: &'a KvStatsCounters,
@@ -83,7 +81,6 @@ impl<'a> KvWatchStream<'a> {
             active: true,
         }
     }
-
     pub fn poll_next(&mut self) -> Option<KvWatchEvent> {
         if !self.active {
             return None;
@@ -93,26 +90,21 @@ impl<'a> KvWatchStream<'a> {
             return None;
         }
         self.last_activity = Instant::now();
-
         if self.buffer.is_empty() {
             self.fill_buffer();
         }
-
         self.buffer.pop_front().map(|mut event| {
             event.dropped_event_count = self.dropped_event_count;
             event
         })
     }
-
     pub fn dropped_event_count(&self) -> u64 {
         self.dropped_event_count
     }
-
     pub fn record_drop_count(&mut self, count: u64) {
         self.dropped_event_count = self.dropped_event_count.saturating_add(count);
         self.stats.add_watch_drops(count);
     }
-
     fn fill_buffer(&mut self) {
         if let Some(oldest_lsn) = self.cdc.oldest_lsn() {
             if self.cursor_lsn + 1 < oldest_lsn {
@@ -120,7 +112,6 @@ impl<'a> KvWatchStream<'a> {
                 self.cursor_lsn = oldest_lsn - 1;
             }
         }
-
         for event in self.cdc.poll(self.cursor_lsn, WATCH_POLL_BATCH) {
             self.cursor_lsn = event.lsn;
             let Some(kv) = event.kv else {
@@ -137,7 +128,6 @@ impl<'a> KvWatchStream<'a> {
             self.buffer.push_back(kv);
         }
     }
-
     fn matches(&self, event: &KvWatchEvent) -> bool {
         if event.collection != self.collection {
             return false;
@@ -147,7 +137,6 @@ impl<'a> KvWatchStream<'a> {
             KvWatchMatch::Prefix(prefix) => event.key.starts_with(prefix),
         }
     }
-
     fn close(&mut self) {
         if self.active {
             self.active = false;

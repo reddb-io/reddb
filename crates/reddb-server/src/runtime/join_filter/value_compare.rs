@@ -28,10 +28,9 @@ pub(in crate::runtime) fn refuse_unnamed_variant(
     if is_variant(left) == is_variant(right) || left.is_null() || right.is_null() {
         return Ok(());
     }
-    Err(crate::RedDBError::Query(
+    Err(crate::RedDBError::query(
         "an ENUM column can be compared with text only in the WHERE of a query on its own table, \
-         not on the result of a view, a subquery or GROUP BY"
-            .into(),
+         not on the result of a view, a subquery or GROUP BY",
     ))
 }
 
@@ -48,11 +47,10 @@ pub(in crate::runtime) fn try_secret_runtime_input(
         };
         value = decoded;
     }
-    if matches!(value, Value::Secret(_)) {
-        return Err(crate::RedDBError::Query(
-            "secret value nesting limit exceeded".into(),
-        ));
-    }
+    crate::bail_if!(
+        matches!(value, Value::Secret(_)),
+        crate::RedDBError::query("secret value nesting limit exceeded")
+    );
     Ok(Some(value))
 }
 

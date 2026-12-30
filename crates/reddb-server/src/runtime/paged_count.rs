@@ -9,12 +9,11 @@ impl super::RedDBRuntime {
         }
         Ok(())
     }
-
     #[cfg(not(test))]
     pub(super) fn start_count_projection_worker(&self) {
         use std::sync::atomic::Ordering;
         let weak = std::sync::Arc::downgrade(&self.inner);
-        self.background_tasks.as_ref().expect("foreground runtime").spawn(
+        self.background_tasks.as_ref().expect("").spawn(
             std::thread::Builder::new().name("reddb-count-projection".into()),
             move |stopped| {
                 let mut build = None;
@@ -55,7 +54,6 @@ mod tests {
     use reddb_engine::storage::collection_read::{CollectionCursor, CollectionRead, EncodedRecord};
     use reddb_types::Value;
     use std::sync::Arc;
-
     struct NoPayloadReads;
     impl CollectionRead for NoPayloadReads {
         fn get_record(&self, _: EntityId, _: usize) -> Result<Option<EncodedRecord>, StoreError> {
@@ -74,16 +72,15 @@ mod tests {
             ))
         }
     }
-
     fn fixture() -> (tempfile::TempDir, RedDBRuntime, RedDBOptions) {
-        let directory = tempfile::tempdir().expect("COUNT fixture");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("count.rdb"))
             .with_memory_budget(64 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec("CREATE TABLE count_rows (id INTEGER, payload TEXT)");
         for id in 0..12 {
             seed.exec_params(
@@ -94,30 +91,28 @@ mod tests {
                 ],
             );
         }
-        seed.flush().expect("seed checkpoint");
+        seed.flush().expect("");
         drop(seed);
         let runtime = open(&options);
         runtime
             .db()
             .store()
             .register_count_index("count_rows")
-            .expect("prepare synchronous test projection");
-        runtime.flush().expect("prepare count projection");
+            .expect("");
+        runtime.flush().expect("");
         (directory, runtime, options)
     }
-
     fn open(options: &RedDBOptions) -> RedDBRuntime {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options.clone())
         })
-        .expect("cold runtime")
+        .expect("")
     }
-
     fn deny_payload_reads(runtime: &RedDBRuntime) {
         let store = runtime.db().store();
-        let manager = store.get_collection("count_rows").expect("collection");
-        let root = manager.backing_root_page().expect("prepared root");
-        let count = manager.backing_count_at_root(root).expect("physical count");
+        let manager = store.get_collection("count_rows").expect("");
+        let root = manager.backing_root_page().expect("");
+        let count = manager.backing_count_at_root(root).expect("");
         manager.install_backing(
             Arc::new(NoPayloadReads),
             root,
@@ -126,16 +121,14 @@ mod tests {
             count,
         );
     }
-
     fn count(runtime: &RedDBRuntime) -> u64 {
         let result = runtime.exec("SELECT COUNT(*) AS n FROM count_rows");
-        match result.result.records[0].get("n").expect("n") {
+        match result.result.records[0].get("n").expect("") {
             Value::UnsignedInteger(n) => *n,
             Value::Integer(n) => *n as u64,
-            value => panic!("unexpected count {value:?}"),
+            value => panic!("{value:?}"),
         }
     }
-
     #[test]
     fn paged_count_matches_rows_after_contested_delete_and_savepoint_rollback() {
         use crate::runtime::mvcc::{clear_current_connection_id, set_current_connection_id};
@@ -171,7 +164,6 @@ mod tests {
         clear_current_connection_id();
         assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn paged_count_reopen_reads_no_row_payloads() {
         let (_directory, runtime, options) = fixture();
@@ -181,7 +173,6 @@ mod tests {
         deny_payload_reads(&runtime);
         assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn paged_count_excludes_expired_rows_before_the_sweeper_deletes_them() {
         let (_directory, mut runtime, _options) = fixture();
@@ -192,42 +183,35 @@ mod tests {
             .db()
             .store()
             .get_collection("count_rows")
-            .expect("count collection")
+            .expect("")
             .restore_metadata_expiry_projection(&[], false);
-
         assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn missing_count_projection_falls_back_until_the_next_checkpoint() {
         let (_directory, runtime, options) = fixture();
         let store = runtime.db().store();
         store.unregister_secondary_index("count_rows", "\0reddb/visibility-count-v1");
         store.drop_collection("red.topology.cluster").unwrap();
-        store.persist().expect("publish missing projection");
+        store.persist().expect("");
         drop(store);
         drop(runtime);
-
         let runtime = open(&options);
         let store = runtime.db().store();
         assert_eq!(
             store.try_count_from_index("count_rows", None).unwrap(),
             None
         );
-        assert_eq!(count(&runtime), 12, "scan fallback remains exact");
-        let mut build = store
-            .start_count_build("count_rows")
-            .unwrap()
-            .expect("deferred build");
+        assert_eq!(count(&runtime), 12);
+        let mut build = store.start_count_build("count_rows").unwrap().expect("");
         while !build.step(&store).unwrap() {}
         assert_eq!(
             store.try_count_from_index("count_rows", None).unwrap(),
             Some(12)
         );
         deny_payload_reads(&runtime);
-        assert_eq!(count(&runtime), 12, "prepared count needs no payloads");
+        assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn paged_count_overlay_checkpoint_and_rollback_preserve_exact_count() {
         let (_directory, runtime, options) = fixture();
@@ -249,13 +233,12 @@ mod tests {
         assert_eq!(count(&runtime), 11);
         runtime.exec("ROLLBACK");
         assert_eq!(count(&runtime), 12);
-        runtime.flush().expect("checkpoint");
+        runtime.flush().expect("");
         drop(runtime);
         let runtime = open(&options);
         deny_payload_reads(&runtime);
         assert_eq!(count(&runtime), 12);
     }
-
     #[test]
     fn paged_count_filtered_and_column_counts_keep_payload_scan() {
         let (_directory, runtime, _options) = fixture();
@@ -266,10 +249,7 @@ mod tests {
             "SELECT id, COUNT(*) FROM count_rows GROUP BY id",
         ] {
             let error = runtime.exec_err(sql);
-            assert!(
-                error.to_string().contains("unexpected COUNT payload"),
-                "{sql}: {error}"
-            );
+            assert!(error.to_string().contains("unexpected COUNT payload"));
         }
         for sql in [
             "SELECT COUNT(*) AS n FROM count_rows LIMIT 0",
@@ -283,7 +263,6 @@ mod tests {
                 .is_empty());
         }
     }
-
     #[test]
     fn paged_count_concurrent_readers_writes_and_checkpoints_finish() {
         let (_directory, runtime, _options) = fixture();
@@ -303,26 +282,26 @@ mod tests {
                             "INSERT INTO count_rows (id, payload) VALUES ({}, 'concurrent')",
                             100 + round
                         ));
-                        runtime.flush().expect("checkpoint live row");
+                        runtime.flush().expect("");
                         runtime.exec(&format!(
                             "DELETE FROM count_rows WHERE id = {}",
                             100 + round
                         ));
                     } else {
                         let observed = count(&runtime);
-                        assert!((12..=13).contains(&observed), "snapshot count {observed}");
+                        assert!((12..=13).contains(&observed));
                     }
                 }
-                send.send(()).expect("completion");
+                send.send(()).expect("");
             }));
         }
         for _ in 0..5 {
             receive
                 .recv_timeout(std::time::Duration::from_secs(60))
-                .expect("no publication lock inversion");
+                .expect("");
         }
         for worker in workers {
-            worker.join().expect("worker");
+            worker.join().expect("");
         }
         assert_eq!(count(&runtime), 12);
     }

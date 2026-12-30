@@ -1,16 +1,13 @@
 const isBun = typeof globalThis.Bun !== 'undefined' && typeof globalThis.Bun.spawn === 'function'
 const isDeno = typeof globalThis.Deno !== 'undefined' && typeof globalThis.Deno.Command === 'function'
-
 export async function spawnRed(binary, args) {
   if (isBun) return spawnBun(binary, args)
   if (isDeno) return spawnDeno(binary, args)
   return spawnNode(binary, args)
 }
-
 async function spawnNode(binary, args) {
   const { spawn } = await import('node:child_process')
   const child = spawn(binary, args, { stdio: ['pipe', 'pipe', 'inherit'] })
-
   return {
     runtime: 'node',
     stdin: {
@@ -34,7 +31,6 @@ async function spawnNode(binary, args) {
     },
   }
 }
-
 function spawnBun(binary, args) {
   const child = globalThis.Bun.spawn({
     cmd: [binary, ...args],
@@ -42,9 +38,7 @@ function spawnBun(binary, args) {
     stdout: 'pipe',
     stderr: 'inherit',
   })
-
   const writer = child.stdin.getWriter ? child.stdin.getWriter() : null
-
   return {
     runtime: 'bun',
     stdin: {
@@ -73,7 +67,6 @@ function spawnBun(binary, args) {
     },
   }
 }
-
 async function* bunStdoutToAsyncIterable(stream) {
   const reader = stream.getReader()
   try {
@@ -86,7 +79,6 @@ async function* bunStdoutToAsyncIterable(stream) {
     reader.releaseLock()
   }
 }
-
 async function spawnDeno(binary, args) {
   const cmd = new globalThis.Deno.Command(binary, {
     args,
@@ -96,7 +88,6 @@ async function spawnDeno(binary, args) {
   })
   const child = cmd.spawn()
   const writer = child.stdin.getWriter()
-
   return {
     runtime: 'deno',
     stdin: {
@@ -123,7 +114,6 @@ async function spawnDeno(binary, args) {
     },
   }
 }
-
 async function* denoStdoutToAsyncIterable(stream) {
   const reader = stream.getReader()
   try {

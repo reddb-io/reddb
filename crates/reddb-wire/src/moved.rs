@@ -73,9 +73,7 @@ pub fn decode_moved_redirect(bytes: &[u8]) -> Result<MovedRedirect, MovedRedirec
         .as_object()
         .ok_or(MovedRedirectError::ExpectedObject)?;
     let code = required_str(obj, "code")?;
-    if code != MOVED_CODE {
-        return Err(MovedRedirectError::InvalidField("code"));
-    }
+    crate::bail_if!(code != MOVED_CODE, MovedRedirectError::InvalidField("code"));
     Ok(MovedRedirect {
         slot: optional_u64(obj, "slot")?,
         collection: required_str(obj, "collection")?.to_string(),
@@ -129,36 +127,28 @@ fn optional_u64(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn payload() -> MovedRedirect {
         MovedRedirect {
             slot: Some(42),
-            collection: "orders".to_string(),
+            collection: "orders".into(),
             range_id: 7,
-            owner_addr: "node-b:5050".to_string(),
+            owner_addr: "node-b:5050".into(),
             ownership_epoch: 9,
             catalog_version: 11,
-            reason: "transaction".to_string(),
+            reason: "transaction".into(),
         }
     }
-
     #[test]
     fn moved_payload_round_trips_owner_epoch_version_and_slot() {
         let encoded = encode_moved_redirect(&payload());
-        let decoded = decode_moved_redirect(&encoded).expect("decode MOVED");
-
+        let decoded = decode_moved_redirect(&encoded).expect("");
         assert_eq!(decoded, payload());
     }
-
     #[test]
     fn moved_frame_uses_server_to_client_kind() {
         let frame = build_moved_redirect_frame(99, &payload());
-
         assert_eq!(frame.kind, MessageKind::MovedRedirect);
         assert_eq!(frame.correlation_id, 99);
-        assert_eq!(
-            decode_moved_redirect(&frame.payload).expect("decode frame payload"),
-            payload()
-        );
+        assert_eq!(decode_moved_redirect(&frame.payload).expect(""), payload());
     }
 }

@@ -62,7 +62,6 @@ impl RedDBRuntime {
         }
         Ok(result)
     }
-
     pub(crate) fn store_whole_entity_list<T, E>(
         &self,
         count: usize,
@@ -76,7 +75,7 @@ impl RedDBRuntime {
             self.with_deferred_store_wal_if_transaction(|| {
                 write().map_err(|error| {
                     refused = Some(error);
-                    RedDBError::InvalidOperation("an item of the list was refused".to_string())
+                    RedDBError::InvalidOperation("an item of the list was refused".into())
                 })
             })
         })?;
@@ -91,13 +90,12 @@ impl RedDBRuntime {
 mod tests {
     use super::*;
     use crate::RedDBOptions;
-
     #[test]
     fn a_list_that_is_too_large_for_the_replicas_is_refused_before_its_first_item() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("primary.rdb"))
             .with_replication(crate::replication::ReplicationConfig::primary());
-        let primary = RedDBRuntime::with_options(options).expect("primary");
+        let primary = RedDBRuntime::with_options(options).expect("");
         let store = |runtime: &RedDBRuntime, count| {
             let mut started = false;
             let stored = runtime.store_whole_list(count, || {
@@ -109,19 +107,18 @@ mod tests {
         };
         assert_eq!(store(&primary, MAX_PENDING_RECORDS), Ok(()));
         let refused = store(&primary, MAX_PENDING_RECORDS + 1).expect_err("too large");
-        assert!(refused.contains("65536"), "{refused}");
-        let alone = RedDBRuntime::in_memory().expect("runtime");
+        assert!(refused.contains("65536"));
+        let alone = RedDBRuntime::mem();
         assert_eq!(store(&alone, MAX_PENDING_RECORDS + 1), Ok(()));
     }
-
     #[test]
     fn a_panic_takes_the_items_back() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         runtime.exec("CREATE TABLE t (id INT)");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             runtime.store_whole_list(2, || -> Result<(), RedDBError> {
                 runtime.execute_query("INSERT INTO t (id) VALUES (1)")?;
-                panic!("the second item");
+                panic!();
             })
         }));
         assert!(panicked.is_err());

@@ -87,19 +87,16 @@ impl WalArchiveTap {
             }),
         }
     }
-
     pub(crate) fn reset_cursor(&self, wal_generation: u64, wal_offset: u64, format_version: u8) {
         let mut state = self.state.lock();
         state.wal_generation = wal_generation;
         state.wal_offset = wal_offset;
         state.wal_format_version = format_version;
     }
-
     pub(crate) fn capture(&self, wal_path: &Path, wal_generation: u64, end: u64) -> io::Result<()> {
         let mut state = self.state.lock();
         Self::capture_locked(&mut state, wal_path, wal_generation, end)
     }
-
     fn capture_locked(
         state: &mut TapState,
         wal_path: &Path,
@@ -173,7 +170,6 @@ impl WalArchiveTap {
         state.wal_offset = start + complete as u64;
         Ok(())
     }
-
     pub(crate) fn seal_if_due(
         &self,
         now: Instant,
@@ -196,7 +192,6 @@ impl WalArchiveTap {
         Self::seal_locked(&mut state)?;
         Ok(true)
     }
-
     fn seal_locked(state: &mut TapState) -> io::Result<()> {
         if state.pending.frames == 0 {
             return Ok(());
@@ -230,7 +225,6 @@ impl WalArchiveTap {
         });
         Ok(())
     }
-
     pub(crate) fn cut(
         &self,
         wal_path: &Path,
@@ -247,7 +241,6 @@ impl WalArchiveTap {
             prev_sha256: state.last_sealed_sha,
         })
     }
-
     pub(crate) fn upload_front_below<E>(
         &self,
         limit_lsn: u64,
@@ -281,7 +274,6 @@ impl WalArchiveTap {
             }
         }
     }
-
     pub(crate) fn status(&self) -> WalArchiveTapStatus {
         let state = self.state.lock();
         let oldest_sealed = state
@@ -301,7 +293,6 @@ impl WalArchiveTap {
             captured_bytes_total: state.captured_bytes_total,
         }
     }
-
     pub(crate) fn sealed_end(&self) -> Option<reddb_file::ServerlessStreamPosition> {
         let state = self.state.lock();
         (state.discontinuity.is_none() && state.pending.frames == 0).then(|| {
@@ -311,11 +302,9 @@ impl WalArchiveTap {
             }
         })
     }
-
     pub(crate) fn discontinuity(&self) -> Option<String> {
         self.state.lock().discontinuity.clone()
     }
-
     pub(crate) fn restart_after_discontinuity(
         &self,
         wal_generation: u64,
@@ -342,33 +331,27 @@ impl super::UnifiedStore {
             .as_ref()
             .ok_or_else(|| io::Error::other("store has no commit WAL to archive"))
     }
-
     pub(crate) fn attach_wal_archive_tap(
         &self,
         tap: std::sync::Arc<WalArchiveTap>,
     ) -> io::Result<()> {
         self.archive_commit()?.attach_archive_tap(tap)
     }
-
     pub(crate) fn wal_archive_tap(&self) -> Option<std::sync::Arc<WalArchiveTap>> {
         self.commit.as_ref().and_then(|commit| commit.archive_tap())
     }
-
     pub(crate) fn capture_wal_archive_frames(&self) -> io::Result<()> {
         self.archive_commit()?.capture_archive_frames()
     }
-
     pub(crate) fn cut_wal_archive_generation(
         &self,
         destination: &Path,
     ) -> io::Result<WalArchiveCut> {
         self.archive_commit()?.cut_archive_generation(destination)
     }
-
     pub(crate) fn restart_wal_archive_after_discontinuity(&self) -> io::Result<()> {
         self.archive_commit()?.restart_archive_after_discontinuity()
     }
-
     pub(crate) fn commit_wal_path(&self) -> Option<std::path::PathBuf> {
         self.commit
             .as_ref()

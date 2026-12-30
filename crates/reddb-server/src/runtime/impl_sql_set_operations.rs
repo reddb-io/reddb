@@ -23,7 +23,6 @@ impl RedDBRuntime {
             ));
         }
         resolve_set_order_by(order_by, &columns)?;
-
         let materialized = left.records.len().saturating_add(right.records.len());
         super::materialization_limit::guard(&self.db(), "SQL set operation", materialized)?;
         super::query_budget::charge(materialized as u64)?;
@@ -48,7 +47,6 @@ impl RedDBRuntime {
             )
             .saturating_add(value_bytes.saturating_mul(2));
         reservation.admit_growth(workspace_bytes as u64, "SQL set operation")?;
-
         let mut left = set_rows(left);
         let mut right = set_rows(right);
         coerce_set_columns(&mut left, &mut right, columns.len())?;

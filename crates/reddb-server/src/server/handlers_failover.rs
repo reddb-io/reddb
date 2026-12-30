@@ -1,4 +1,6 @@
 use super::*;
+use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
+use reddb_wire::replication::{FailoverPromotionReply, FailoverPromotionRequest};
 
 fn default_holder_id() -> String {
     if let Some(explicit) = crate::utils::env_with_file_fallback("RED_LEASE_HOLDER_ID") {
@@ -18,8 +20,8 @@ impl RedDBServer {
         ) {
             let reason = "promotion only allowed on a replica (current role is not Replica)";
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::FailoverPromotion,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::FailoverPromotion,
+                Outcome::Denied,
                 "failover_promote",
                 Some("replication:role".to_string()),
                 Some(reason.to_string()),
@@ -32,8 +34,8 @@ impl RedDBServer {
         let Some(backend) = self.runtime.db().options().remote_backend_atomic.clone() else {
             let reason = "promotion requires a CAS-capable remote backend (use s3, fs, or http with RED_HTTP_CONDITIONAL_WRITES=true)";
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::FailoverPromotion,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::FailoverPromotion,
+                Outcome::Denied,
                 "failover_promote",
                 Some("replication:backend".to_string()),
                 Some(reason.to_string()),
@@ -43,7 +45,6 @@ impl RedDBServer {
             }
             return json_error(412, reason);
         };
-
         let applied_lsn = self.runtime.config_u64("replication.last_applied_lsn", 0);
         let last_seen_primary_lsn = self
             .runtime
@@ -55,41 +56,35 @@ impl RedDBServer {
                 "promotion refused — replica apply state `{health}` is not promotion-ready"
             );
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::ReplicationSafety,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::ReplicationSafety,
+                Outcome::Denied,
                 "promotion_refused",
                 Some("replication:apply_health".to_string()),
                 Some(reason.clone()),
-                vec![(
-                    "apply_health".to_string(),
-                    crate::runtime::control_events::Sensitivity::raw(health),
-                )],
+                vec![("apply_health".to_string(), Sensitivity::raw(health))],
             ) {
                 return json_error(500, err.to_string());
             }
             return json_error(409, reason);
         }
-
         if applied_lsn < last_seen_primary_lsn {
             let reason = format!(
                 "promotion refused — replica applied LSN {applied_lsn} is behind last seen primary LSN {last_seen_primary_lsn}"
             );
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::ReplicationSafety,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::ReplicationSafety,
+                Outcome::Denied,
                 "promotion_refused",
                 Some("replication:apply_lag".to_string()),
                 Some(reason.clone()),
                 vec![
                     (
                         "applied_lsn".to_string(),
-                        crate::runtime::control_events::Sensitivity::raw(applied_lsn.to_string()),
+                        Sensitivity::raw(applied_lsn.to_string()),
                     ),
                     (
                         "last_seen_primary_lsn".to_string(),
-                        crate::runtime::control_events::Sensitivity::raw(
-                            last_seen_primary_lsn.to_string(),
-                        ),
+                        Sensitivity::raw(last_seen_primary_lsn.to_string()),
                     ),
                 ],
             ) {
@@ -100,7 +95,7 @@ impl RedDBServer {
         let (holder_id, ttl_ms) = if body.is_empty() {
             (default_holder_id(), 60_000u64)
         } else {
-            match reddb_wire::replication::FailoverPromotionRequest::decode_json(&body) {
+            match FailoverPromotionRequest::decode_json(&body) {
                 Ok(request) => (
                     request.holder_id.unwrap_or_else(default_holder_id),
                     request.ttl_ms.unwrap_or(60_000),
@@ -108,8 +103,8 @@ impl RedDBServer {
                 Err(err) => {
                     let reason = err.to_string();
                     if let Err(emit_err) = self.runtime.emit_control_event(
-                        crate::runtime::control_events::EventKind::FailoverPromotion,
-                        crate::runtime::control_events::Outcome::Error,
+                        EventKind::FailoverPromotion,
+                        Outcome::Error,
                         "failover_promote",
                         Some("replication:request".to_string()),
                         Some(reason.clone()),
@@ -121,7 +116,6 @@ impl RedDBServer {
                 }
             }
         };
-
         let database_key = self
             .runtime
             .db()
@@ -134,13 +128,12 @@ impl RedDBServer {
         let Some(promotion_term) = current_term.checked_add(1) else {
             return json_error(409, "promotion refused — replication term exhausted");
         };
-
         let replica_id = self.runtime.resolve_replica_id();
         if let Err(err) = self.runtime.validate_replica_relay_history(&replica_id) {
             let reason = format!("promotion refused — {err}");
             if let Err(err) = self.runtime.emit_control_event(
-                crate::runtime::control_events::EventKind::ReplicationSafety,
-                crate::runtime::control_events::Outcome::Denied,
+                EventKind::ReplicationSafety,
+                Outcome::Denied,
                 "promotion_refused",
                 Some("replication:relay".to_string()),
                 Some(reason.clone()),
@@ -150,7 +143,6 @@ impl RedDBServer {
             }
             return json_error(409, reason);
         }
-
         match crate::runtime::lease_lifecycle::admin_promote_lease(
             &store,
             self.runtime.audit_log(),
@@ -172,23 +164,19 @@ impl RedDBServer {
                             "promotion acquired lease but failed to promote in-process: {err}"
                         );
                         if let Err(emit_err) = self.runtime.emit_control_event(
-                            crate::runtime::control_events::EventKind::FailoverPromotion,
-                            crate::runtime::control_events::Outcome::Error,
+                            EventKind::FailoverPromotion,
+                            Outcome::Error,
                             "failover_promote",
                             Some(format!("replication:database:{database_key}")),
                             Some(reason.clone()),
                             vec![
                                 (
                                     "holder_id".to_string(),
-                                    crate::runtime::control_events::Sensitivity::raw(
-                                        lease.holder_id.clone(),
-                                    ),
+                                    Sensitivity::raw(lease.holder_id.clone()),
                                 ),
                                 (
                                     "applied_lsn".to_string(),
-                                    crate::runtime::control_events::Sensitivity::raw(
-                                        applied_lsn.to_string(),
-                                    ),
+                                    Sensitivity::raw(applied_lsn.to_string()),
                                 ),
                             ],
                         ) {
@@ -215,49 +203,35 @@ impl RedDBServer {
                 };
                 let timeline_id = outcome.timeline;
                 if let Err(err) = self.runtime.emit_control_event(
-                    crate::runtime::control_events::EventKind::FailoverPromotion,
-                    crate::runtime::control_events::Outcome::Allowed,
+                    EventKind::FailoverPromotion,
+                    Outcome::Allowed,
                     "failover_promote",
                     Some(format!("replication:database:{database_key}")),
                     None,
                     vec![
-                        (
-                            "holder_id".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(&lease.holder_id),
-                        ),
+                        ("holder_id".to_string(), Sensitivity::raw(&lease.holder_id)),
                         (
                             "generation".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(
-                                lease.generation.to_string(),
-                            ),
+                            Sensitivity::raw(lease.generation.to_string()),
                         ),
-                        (
-                            "ttl_ms".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(ttl_ms.to_string()),
-                        ),
+                        ("ttl_ms".to_string(), Sensitivity::raw(ttl_ms.to_string())),
                         (
                             "term".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(
-                                promotion_term.to_string(),
-                            ),
+                            Sensitivity::raw(promotion_term.to_string()),
                         ),
                         (
                             "timeline".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(
-                                timeline_id.0.to_string(),
-                            ),
+                            Sensitivity::raw(timeline_id.0.to_string()),
                         ),
                         (
                             "applied_lsn".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(
-                                applied_lsn.to_string(),
-                            ),
+                            Sensitivity::raw(applied_lsn.to_string()),
                         ),
                     ],
                 ) {
                     return json_error(500, err.to_string());
                 }
-                let reply = reddb_wire::replication::FailoverPromotionReply::promoted(
+                let reply = FailoverPromotionReply::promoted(
                     lease.holder_id,
                     lease.generation,
                     lease.acquired_at_ms,
@@ -267,30 +241,20 @@ impl RedDBServer {
                     applied_lsn,
                 );
                 let value: JsonValue = crate::json::from_slice(&reply.encode_json())
-                    .unwrap_or_else(|_| {
-                        let mut object = Map::new();
-                        object.insert("ok".to_string(), JsonValue::Bool(true));
-                        JsonValue::Object(object)
-                    });
+                    .unwrap_or_else(|_| crate::json!({ "ok": true }));
                 json_response(200, value)
             }
             Err(err) => {
                 let reason = format!("promotion refused: {err}");
                 if let Err(emit_err) = self.runtime.emit_control_event(
-                    crate::runtime::control_events::EventKind::FailoverPromotion,
-                    crate::runtime::control_events::Outcome::Denied,
+                    EventKind::FailoverPromotion,
+                    Outcome::Denied,
                     "failover_promote",
                     Some(format!("replication:database:{database_key}")),
                     Some(reason.clone()),
                     vec![
-                        (
-                            "holder_id".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(holder_id),
-                        ),
-                        (
-                            "ttl_ms".to_string(),
-                            crate::runtime::control_events::Sensitivity::raw(ttl_ms.to_string()),
-                        ),
+                        ("holder_id".to_string(), Sensitivity::raw(holder_id)),
+                        ("ttl_ms".to_string(), Sensitivity::raw(ttl_ms.to_string())),
                     ],
                 ) {
                     return json_error(500, emit_err.to_string());
@@ -313,7 +277,6 @@ mod tests {
     use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
     fn promote_request() -> Vec<u8> {
         reddb_wire::replication::FailoverPromotionRequest {
             holder_id: Some("replica-a".to_string()),
@@ -321,12 +284,10 @@ mod tests {
         }
         .encode_json()
     }
-
     const CHILD_ENV: &str = "REDDB_FAILOVER_PROMOTE_CRASH_CHILD";
     const DATA_PATH_ENV: &str = "REDDB_FAILOVER_PROMOTE_CRASH_DATA_PATH";
     const DATABASE_KEY_ENV: &str = "REDDB_FAILOVER_PROMOTE_CRASH_DATABASE_KEY";
     const CRASH_ENV: &str = "REDDB_PRIMARY_REPLICA_CRASH_AT";
-
     fn temp_data_path(name: &str) -> PathBuf {
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -339,7 +300,6 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         dir.join("main.rdb")
     }
-
     fn cleanup(data_path: &Path, database_key: &str) {
         let _ = std::fs::remove_file(data_path);
         let _ = std::fs::remove_dir_all(
@@ -360,7 +320,6 @@ mod tests {
             Path::new(&lease_key),
         ));
     }
-
     fn replica_runtime_for_promote(data_path: &Path, database_key: &str) -> RedDBRuntime {
         let backend = Arc::new(LocalBackend);
         let mut options = RedDBOptions::persistent(data_path)
@@ -368,7 +327,7 @@ mod tests {
             .with_replica_loop_enabled(false)
             .with_atomic_remote_backend(backend);
         options.remote_key = Some(database_key.to_string());
-        let runtime = RedDBRuntime::with_options(options).expect("runtime boots");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.db().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -379,32 +338,25 @@ mod tests {
         );
         runtime
     }
-
     #[test]
     fn admin_failover_promote_records_timeline_history_before_success() {
         let data_path = temp_data_path("timeline_history");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         cleanup(&data_path, &database_key);
-
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         let server = RedDBServer::new(runtime.clone());
-
         let response = server.handle_admin_failover_promote(promote_request());
-        let body = String::from_utf8(response.body.to_vec()).expect("response body");
-
-        assert_eq!(response.status, 200, "{body}");
-        assert!(body.contains(r#""term":2"#), "{body}");
-        assert!(body.contains(r#""timeline":2"#), "{body}");
-        assert!(body.contains(r#""applied_lsn":42"#), "{body}");
-
-        let path = runtime
-            .primary_replica_timeline_history_path()
-            .expect("timeline history path");
-        assert!(!path.exists(), "timeline metadata stays inside database");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
+        assert_eq!(response.status, 200);
+        assert!(body.contains(r#""term":2"#));
+        assert!(body.contains(r#""timeline":2"#));
+        assert!(body.contains(r#""applied_lsn":42"#));
+        let path = runtime.primary_replica_timeline_history_path().expect("");
+        assert!(!path.exists());
         let timeline = runtime
             .primary_replica_timeline_history()
-            .expect("read timeline")
-            .expect("history");
+            .expect("")
+            .expect("");
         assert_eq!(timeline.current(), Some(reddb_file::TimelineId(2)));
         assert_eq!(timeline.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
         assert_eq!(timeline.entries[1].reason, "promote replica-a");
@@ -412,13 +364,11 @@ mod tests {
         assert_eq!(runtime.current_replication_term(), 2);
         assert!(runtime.primary_replication().is_some());
         runtime.exec("CREATE TABLE post_promote_live (id INT)");
-
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn a_promoted_server_keeps_its_lease_in_the_configured_place() {
-        let root = tempfile::tempdir().expect("lease folder");
+        let root = tempfile::tempdir().expect("");
         let prefix = format!("{}/kept/", root.path().display());
         if crate::ran_with_test_env(&[
             ("RED_LEASE_REQUIRED", "true"),
@@ -426,67 +376,55 @@ mod tests {
         ]) {
             return;
         }
-        let prefix = std::env::var("RED_LEASE_PREFIX").expect("lease prefix");
+        let prefix = std::env::var("RED_LEASE_PREFIX").expect("");
         let data_path = temp_data_path("kept_lease");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         let mut options = runtime.db().options().clone();
         assert!(
             crate::runtime::lease_loop::prepare_lease_loop_if_required(&mut options)
-                .expect("a replica can start with RED_LEASE_REQUIRED")
-                .is_none(),
-            "a replica leaves the lease to its primary"
+                .expect("")
+                .is_none()
         );
-
         let response =
             RedDBServer::new(runtime.clone()).handle_admin_failover_promote(promote_request());
-        let body = String::from_utf8(response.body.to_vec()).expect("response body");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
         assert_eq!(response.status, 200, "{body}");
-
-        let lifecycle = runtime
-            .lease_lifecycle()
-            .expect("the promoted server renews its lease");
+        let lifecycle = runtime.lease_lifecycle().expect("");
         assert!(lifecycle.is_held());
-        lifecycle.refresh().expect("renew the lease");
+        lifecycle.refresh().expect("");
         let bytes = std::fs::read(reddb_file::serverless_writer_lease_key(
             &prefix,
             &database_key,
         ))
-        .expect("the lease is below RED_LEASE_PREFIX");
-        let lease =
-            reddb_file::decode_serverless_writer_lease_json(&bytes).expect("decode the lease");
+        .expect("");
+        let lease = reddb_file::decode_serverless_writer_lease_json(&bytes).expect("");
         assert_eq!((lease.holder_id.as_str(), lease.term), ("replica-a", 2));
         runtime.exec("CREATE TABLE kept_lease (id INT)");
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn admin_failover_promote_refuses_connecting_replica_without_observed_frontier() {
         let data_path = temp_data_path("connecting");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         cleanup(&data_path, &database_key);
-
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         runtime
             .db()
             .store()
             .set_config_tree("replication", &crate::json!({ "state": "connecting" }));
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_admin_failover_promote(promote_request());
-        let body = String::from_utf8(response.body.to_vec()).expect("response body");
-
-        assert_eq!(response.status, 409, "{body}");
-        assert!(body.contains("not promotion-ready"), "{body}");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
+        assert_eq!(response.status, 409);
+        assert!(body.contains("not promotion-ready"));
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn admin_failover_promote_refuses_replica_behind_seen_primary() {
         let data_path = temp_data_path("behind_primary");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         cleanup(&data_path, &database_key);
-
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         runtime.db().store().set_config_tree(
             "replication",
@@ -497,29 +435,25 @@ mod tests {
             }),
         );
         let server = RedDBServer::new(runtime);
-
         let response = server.handle_admin_failover_promote(promote_request());
-        let body = String::from_utf8(response.body.to_vec()).expect("response body");
-
-        assert_eq!(response.status, 409, "{body}");
-        assert!(body.contains("applied LSN 41"), "{body}");
-        assert!(body.contains("primary LSN 42"), "{body}");
+        let body = String::from_utf8(response.body.to_vec()).expect("");
+        assert_eq!(response.status, 409);
+        assert!(body.contains("applied LSN 41"));
+        assert!(body.contains("primary LSN 42"));
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn admin_failover_promotion_waits_for_an_in_flight_checkpoint() {
         let data_path = temp_data_path("checkpoint_race");
         let database_key = format!("admin-promote-{}", crate::utils::now_unix_nanos());
         cleanup(&data_path, &database_key);
-
         {
             let seed = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&data_path)
                     .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                    .expect("native replication profile"),
+                    .expect(""),
             )
-            .expect("seed runtime");
+            .expect("");
             let payload = "x".repeat(128 * 1024);
             for table in 0..8 {
                 seed.exec(&format!(
@@ -531,18 +465,17 @@ mod tests {
                     ));
                 }
             }
-            seed.checkpoint().expect("seed checkpoint");
+            seed.checkpoint().expect("");
         }
-
         let backend = Arc::new(LocalBackend);
         let mut options = RedDBOptions::persistent(&data_path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("native replica profile")
+            .expect("")
             .with_replication(ReplicationConfig::replica("http://primary:5050"))
             .with_replica_loop_enabled(false)
             .with_atomic_remote_backend(backend);
         options.remote_key = Some(database_key.clone());
-        let runtime = Arc::new(RedDBRuntime::with_options(options).expect("replica runtime"));
+        let runtime = Arc::new(RedDBRuntime::with_options(options).expect(""));
         runtime.db().store().set_config_tree(
             "replication",
             &crate::json!({
@@ -556,18 +489,15 @@ mod tests {
                 .db()
                 .store()
                 .get_collection(&format!("checkpoint_pad_{table}"))
-                .expect("checkpoint padding collection");
+                .expect("");
             for mut entity in manager.query_all(|_| true) {
                 entity.updated_at = entity.updated_at.saturating_add(1);
-                manager.update(entity).expect("dirty checkpoint page");
+                manager.update(entity).expect("");
             }
         }
-
-        let pager = Arc::clone(runtime.db().store().pager().expect("paged store"));
-        let pages_before = pager.page_count().expect("page count before checkpoint");
-        let free_before = pager
-            .free_page_count()
-            .expect("free pages before checkpoint");
+        let pager = Arc::clone(runtime.db().store().pager().expect(""));
+        let pages_before = pager.page_count().expect("");
+        let free_before = pager.free_page_count().expect("");
         let (publishing_tx, publishing_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let checkpoint = {
@@ -576,21 +506,18 @@ mod tests {
                 let store = runtime.db().store();
                 crate::storage::unified::store::set_checkpoint_hook(move || {
                     assert!(store.vault_publication_lock.is_owned_by_current_thread());
-                    publishing_tx.send(()).expect("report publication");
-                    release_rx
-                        .recv_timeout(Duration::from_secs(120))
-                        .expect("release checkpoint");
+                    publishing_tx.send(()).expect("");
+                    release_rx.recv_timeout(Duration::from_secs(120)).expect("");
                 });
-                runtime.checkpoint().expect("concurrent checkpoint");
+                runtime.checkpoint().expect("");
             })
         };
-
         publishing_rx
             .recv_timeout(Duration::from_secs(30))
-            .expect("checkpoint reached page publication");
+            .expect("");
         assert!(
-            pager.page_count().expect("checkpoint page progress") > pages_before
-                || pager.free_page_count().expect("free-page progress") != free_before
+            pager.page_count().expect("") > pages_before
+                || pager.free_page_count().expect("") != free_before
         );
         let (waiting_tx, waiting_rx) = mpsc::channel();
         let (promotion_tx, promotion_rx) = mpsc::channel();
@@ -605,67 +532,58 @@ mod tests {
                 let response = server.handle_admin_failover_promote(promote_request());
                 promotion_tx
                     .send((response.status, response.body.to_vec()))
-                    .expect("report promotion result");
+                    .expect("");
             })
         };
-        waiting_rx
-            .recv_timeout(Duration::from_secs(30))
-            .expect("promotion reached the replication progress read");
-        assert!(
-            matches!(
-                promotion_rx.recv_timeout(Duration::from_millis(10)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ),
-            "promotion returned while checkpoint publication was still in flight"
-        );
+        waiting_rx.recv_timeout(Duration::from_secs(30)).expect("");
+        assert!(matches!(
+            promotion_rx.recv_timeout(Duration::from_millis(10)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
         assert!(runtime.is_replica());
-        release_tx.send(()).expect("allow checkpoint to publish");
-        checkpoint.join().expect("checkpoint thread");
+        release_tx.send(()).expect("");
+        checkpoint.join().expect("");
         let (status, body) = promotion_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("promotion completes after checkpoint");
-        promotion.join().expect("promotion thread");
-        let body = String::from_utf8(body).expect("promotion response body");
-        assert_eq!(status, 200, "{body}");
+            .expect("");
+        promotion.join().expect("");
+        let body = String::from_utf8(body).expect("");
+        assert_eq!(status, 200);
         assert!(!runtime.is_replica());
-
         let history = runtime
             .primary_replica_timeline_history()
-            .expect("read promoted timeline")
-            .expect("promoted timeline");
+            .expect("")
+            .expect("");
         assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
         assert_eq!(history.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
         drop(pager);
         drop(runtime);
-
         let reopened = RedDBRuntime::with_options(
             RedDBOptions::persistent(&data_path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("cold native profile")
+                .expect("")
                 .with_read_only(true),
         )
-        .expect("cold open after checkpoint and promotion");
+        .expect("");
         for table in 0..8 {
             let rows = reopened.exec(&format!(
                 "SELECT id FROM checkpoint_pad_{table} ORDER BY id"
             ));
-            assert_eq!(rows.result.records.len(), 16, "checkpoint_pad_{table}");
+            assert_eq!(rows.result.records.len(), 16);
         }
         let history = reopened
             .primary_replica_timeline_history()
-            .expect("cold promoted timeline")
-            .expect("cold timeline");
+            .expect("")
+            .expect("");
         assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
         drop(reopened);
         cleanup(&data_path, &database_key);
     }
-
     #[test]
     fn admin_failover_promote_timeline_write_survives_atomic_crash_points() {
         if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
             return;
         }
-
         for point in [
             "timeline_before_wal",
             "timeline_after_wal",
@@ -674,7 +592,6 @@ mod tests {
             let data_path = temp_data_path(&format!("timeline_crash_{point}"));
             let database_key = format!("admin-promote-crash-{}", crate::utils::now_unix_nanos());
             cleanup(&data_path, &database_key);
-
             let root = crate::replication::primary::PrimaryReplication::primary_replica_root_for(
                 &data_path,
             );
@@ -682,9 +599,8 @@ mod tests {
                 reddb_file::PrimaryReplicaFilePlan::new(&root, reddb_file::TimelineId::initial());
             reddb_file::TimelineHistory::new(1)
                 .write_to_path(plan.timeline_history_path())
-                .expect("write initial timeline history");
-
-            let child = Command::new(std::env::current_exe().expect("current test exe"))
+                .expect("");
+            let child = Command::new(std::env::current_exe().expect(""))
                 .arg("admin_failover_promote_timeline_crash_child")
                 .arg("--nocapture")
                 .env(CHILD_ENV, "1")
@@ -692,44 +608,37 @@ mod tests {
                 .env(DATABASE_KEY_ENV, &database_key)
                 .env(CRASH_ENV, point)
                 .status()
-                .expect("run crash child");
-            assert_eq!(
-                child.code(),
-                Some(173),
-                "child should crash at {point}, status={child:?}"
-            );
-
+                .expect("");
+            assert_eq!(child.code(), Some(173));
             let recovered = replica_runtime_for_promote(&data_path, &database_key);
             let history = recovered
                 .primary_replica_timeline_history()
-                .expect("read timeline")
-                .expect("history");
+                .expect("")
+                .expect("");
             if point == "timeline_after_sync" {
                 assert_eq!(history.current(), Some(reddb_file::TimelineId(2)));
             }
             assert!(
                 history.current() == Some(reddb_file::TimelineId(1))
                     || history.current() == Some(reddb_file::TimelineId(2)),
-                "timeline must be old or new after {point}, got {:?}",
+                "{point} {:?}",
                 history.current()
             );
             if history.current() == Some(reddb_file::TimelineId(2)) {
                 assert_eq!(history.ancestor_lsn(reddb_file::TimelineId(2)), Some(42));
                 assert_eq!(history.entries[1].reason, "promote replica-a");
             }
-
             drop(recovered);
             cleanup(&data_path, &database_key);
         }
     }
-
     #[test]
     fn admin_failover_promote_timeline_crash_child() -> ExitCode {
         if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
             return ExitCode::SUCCESS;
         }
-        let data_path = PathBuf::from(std::env::var(DATA_PATH_ENV).expect("data path env"));
-        let database_key = std::env::var(DATABASE_KEY_ENV).expect("database key env");
+        let data_path = PathBuf::from(std::env::var(DATA_PATH_ENV).expect(""));
+        let database_key = std::env::var(DATABASE_KEY_ENV).expect("");
         let runtime = replica_runtime_for_promote(&data_path, &database_key);
         let server = RedDBServer::new(runtime);
         let _ = server.handle_admin_failover_promote(promote_request());

@@ -1,5 +1,4 @@
-use crate::runtime_ext::rt;
-use crate::runtime_ext::RuntimeTestExt;
+use crate::runtime_ext::{rt, RuntimeTestExt};
 use reddb::RedDBRuntime;
 
 fn affected_rows(rt: &RedDBRuntime, sql: &str) -> u64 {
@@ -32,12 +31,11 @@ fn batched_migration_idempotent_where_clause_protects_against_replay() {
         &rt,
         "UPDATE replay_targets SET status = 'done' WHERE status = 'pending'",
     );
-    assert_eq!(r1, 20, "first run sets all 20 rows to 'done'");
-    assert_eq!(r2, 0, "second run is a no-op (WHERE excludes them)");
-    assert_eq!(r3, 0, "third run is a no-op");
-
+    assert_eq!(r1, 20);
+    assert_eq!(r2, 0);
+    assert_eq!(r3, 0);
     let done = count_with_predicate(&rt, "replay_targets", "status = 'done'");
-    assert_eq!(done, 20, "every row is exactly 'done' after replay");
+    assert_eq!(done, 20);
 }
 
 #[test]
@@ -49,15 +47,13 @@ fn update_limit_caps_affected_rows() {
             "INSERT INTO limit_targets (id, status) VALUES ({i}, 'pending')"
         ));
     }
-
     let r = affected_rows(
         &rt,
         "UPDATE limit_targets SET status = 'done' WHERE status = 'pending' LIMIT 7",
     );
-    assert_eq!(r, 7, "LIMIT 7 should cap the UPDATE to 7 rows");
-
+    assert_eq!(r, 7);
     let still_pending = count_with_predicate(&rt, "limit_targets", "status = 'pending'");
-    assert_eq!(still_pending, 43, "43 rows still pending after first batch");
+    assert_eq!(still_pending, 43);
 }
 
 #[test]
@@ -69,18 +65,14 @@ fn apply_migration_batched_runs_to_completion_in_chunks() {
             "INSERT INTO batch_targets (id, status) VALUES ({i}, 'pending')"
         ));
     }
-
     rt.exec(
         "CREATE MIGRATION mark_pending_done \
          BATCH 7 ROWS AS \
          UPDATE batch_targets SET status = 'done' WHERE status = 'pending'",
     );
-
     rt.exec("APPLY MIGRATION mark_pending_done");
-
     let done = count_with_predicate(&rt, "batch_targets", "status = 'done'");
-    assert_eq!(done, 25, "every row should be 'done' after batched apply");
-
+    assert_eq!(done, 25);
     let pending = count_with_predicate(&rt, "batch_targets", "status = 'pending'");
-    assert_eq!(pending, 0, "no row should be left 'pending'");
+    assert_eq!(pending, 0);
 }

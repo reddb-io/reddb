@@ -36,19 +36,18 @@ fn http_post_json(addr: SocketAddr, path: &str, body: &str) -> serde_json::Value
          Content-Type: application/json\r\nContent-Length: {len}\r\n\r\n{body}",
         len = body.len(),
     );
-    let mut stream = std::net::TcpStream::connect(addr).expect("http connect");
+    let mut stream = std::net::TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("read timeout");
+        .expect("");
     stream
         .set_write_timeout(Some(Duration::from_secs(10)))
-        .expect("write timeout");
-    stream.write_all(req.as_bytes()).expect("http write");
+        .expect("");
+    stream.write_all(req.as_bytes()).expect("");
     let mut raw = String::new();
-    stream.read_to_string(&mut raw).expect("http read");
+    stream.read_to_string(&mut raw).expect("");
     let body_str = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
-    serde_json::from_str(body_str)
-        .unwrap_or_else(|e| panic!("HTTP response not valid JSON: {e}\nraw:\n{raw}"))
+    serde_json::from_str(body_str).unwrap_or_else(|e| panic!("{e} {raw}"))
 }
 
 async fn await_tcp(port: u16) {
@@ -62,7 +61,7 @@ async fn await_tcp(port: u16) {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("127.0.0.1:{port} never came up within 10 s");
+    panic!("{port}");
 }
 
 fn norm_cell_value_out(v: &ValueOut) -> String {
@@ -134,10 +133,10 @@ async fn drive_grpc(port: u16) -> NormResult {
 async fn drive_grpc_sql(port: u16, sql: &str) -> NormResult {
     await_tcp(port).await;
     let ep = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
-        .expect("grpc endpoint")
+        .expect("")
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5));
-    let ch = ep.connect().await.expect("grpc connect");
+    let ch = ep.connect().await.expect("");
     let mut client = RedDbClient::new(ch);
     let reply = client
         .query(QueryRequest {
@@ -147,10 +146,9 @@ async fn drive_grpc_sql(port: u16, sql: &str) -> NormResult {
             params: vec![],
         })
         .await
-        .expect("grpc query rpc")
+        .expect("")
         .into_inner();
-    let result_json: serde_json::Value =
-        serde_json::from_str(&reply.result_json).expect("grpc result_json");
+    let result_json: serde_json::Value = serde_json::from_str(&reply.result_json).expect("");
     let envelope = json!({
         "statement": reply.statement,
         "affected_rows": reply.record_count,
@@ -169,11 +167,8 @@ async fn drive_redwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous),
     )
     .await
-    .expect("redwire connect");
-    let qr = c
-        .query_with(sql, &[ClientValue::Int(0)])
-        .await
-        .expect("redwire query_with");
+    .expect("");
+    let qr = c.query_with(sql, &[ClientValue::Int(0)]).await.expect("");
     let _ = c.close().await;
     norm_from_query_result(&qr)
 }
@@ -183,8 +178,8 @@ async fn drive_redwire_command_sql(addr: SocketAddr, sql: &str) {
         ConnectOptions::new(addr.ip().to_string(), addr.port()).with_auth(Auth::Anonymous),
     )
     .await
-    .expect("redwire connect");
-    c.query(sql).await.expect("redwire query");
+    .expect("");
+    c.query(sql).await.expect("");
     let _ = c.close().await;
 }
 
@@ -194,44 +189,36 @@ async fn drive_pgwire(addr: SocketAddr) -> NormResult {
 
 async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut s = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("pgwire connect");
+    let mut s = tokio::net::TcpStream::connect(addr).await.expect("");
     let mut payload: Vec<u8> = Vec::new();
     payload.extend_from_slice(&(196_608u32).to_be_bytes());
     payload.extend_from_slice(b"user\0reddb\0");
     payload.push(0);
     let total_len = (payload.len() + 4) as u32;
-    s.write_all(&total_len.to_be_bytes())
-        .await
-        .expect("pg startup len");
-    s.write_all(&payload).await.expect("pg startup payload");
+    s.write_all(&total_len.to_be_bytes()).await.expect("");
+    s.write_all(&payload).await.expect("");
     loop {
-        let tag = s.read_u8().await.expect("pg startup tag");
-        let body_len = (s.read_i32().await.expect("pg startup len") as usize).saturating_sub(4);
+        let tag = s.read_u8().await.expect("");
+        let body_len = (s.read_i32().await.expect("") as usize).saturating_sub(4);
         let mut body = vec![0u8; body_len];
-        s.read_exact(&mut body).await.expect("pg startup body");
+        s.read_exact(&mut body).await.expect("");
         if tag == b'Z' {
             break;
         }
     }
     let sql = format!("{sql}\0");
     let qmsg_len = (sql.len() + 4) as u32;
-    s.write_all(&[b'Q']).await.expect("pg Q tag");
-    s.write_all(&qmsg_len.to_be_bytes())
-        .await
-        .expect("pg Q len");
-    s.write_all(sql.as_bytes()).await.expect("pg Q sql");
+    s.write_all(&[b'Q']).await.expect("");
+    s.write_all(&qmsg_len.to_be_bytes()).await.expect("");
+    s.write_all(sql.as_bytes()).await.expect("");
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut error: Option<String> = None;
-
     loop {
-        let tag = s.read_u8().await.expect("pg response tag");
-        let body_len = (s.read_i32().await.expect("pg response len") as usize).saturating_sub(4);
+        let tag = s.read_u8().await.expect("");
+        let body_len = (s.read_i32().await.expect("") as usize).saturating_sub(4);
         let mut body = vec![0u8; body_len];
-        s.read_exact(&mut body).await.expect("pg response body");
-
+        s.read_exact(&mut body).await.expect("");
         match tag {
             b'T' => {
                 let col_count = i16::from_be_bytes([body[0], body[1]]) as usize;
@@ -241,10 +228,8 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
                         .iter()
                         .position(|&b| b == 0)
                         .map(|o| pos + o)
-                        .expect("pg column name null terminator");
-                    let name = std::str::from_utf8(&body[pos..end])
-                        .expect("pg column name utf8")
-                        .to_string();
+                        .expect("");
+                    let name = std::str::from_utf8(&body[pos..end]).expect("").to_string();
                     columns.push(name);
                     pos = end + 1 + 18;
                 }
@@ -266,7 +251,7 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
                     } else {
                         let n = cell_len as usize;
                         let s = std::str::from_utf8(&body[pos..pos + n])
-                            .expect("pg cell utf8")
+                            .expect("")
                             .to_string();
                         row.push(s);
                         pos += n;
@@ -282,14 +267,9 @@ async fn drive_pgwire_sql(addr: SocketAddr, sql: &str) -> NormResult {
         }
     }
     let _ = s.write_all(&[b'X', 0, 0, 0, 4]).await;
-
     if let Some(error) = error {
-        panic!(
-            "pgwire query failed for `{}`: {error}",
-            sql.trim_end_matches('\0')
-        );
+        panic!("{} {error}", sql.trim_end_matches('\0'));
     }
-
     (columns, rows)
 }
 
@@ -361,16 +341,12 @@ fn assert_document_crud_trace_shape(trace: &DocumentCrudTrace) {
         "replacement".to_string(),
         "done".to_string(),
     ]];
-
     assert_eq!(trace[0].0, "after_insert");
     assert_eq!(trace[0].1 .0, expected_columns);
     assert_eq!(trace[0].1 .1, expected_insert);
     assert_eq!(trace[1].0, "after_partial_update");
     assert_eq!(trace[1].1 .0, expected_columns);
-    assert_eq!(
-        trace[1].1 .1, expected_partial,
-        "partial document update must preserve sibling fields"
-    );
+    assert_eq!(trace[1].1 .1, expected_partial);
     assert_eq!(trace[2].0, "after_replace");
     assert_eq!(trace[2].1 .0, expected_columns);
     assert_eq!(trace[2].1 .1, expected_replace);
@@ -474,8 +450,7 @@ async fn run_pgwire_document_crud(addr: SocketAddr, collection: &str) -> Documen
 
 #[tokio::test]
 async fn cross_transport_select_results_are_equivalent() {
-    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
-
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     runtime.exec(&format!("CREATE TABLE {TABLE} (id INTEGER, label TEXT)"));
     runtime.exec(&format!(
         "INSERT INTO {TABLE} (id, label) VALUES (1, 'alpha')"
@@ -487,12 +462,12 @@ async fn cross_transport_select_results_are_equivalent() {
         "INSERT INTO {TABLE} (id, label) VALUES (3, 'gamma')"
     ));
     let embedded = drive_embedded(&runtime);
-    let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
-    let http_addr = http_listener.local_addr().expect("http addr");
+    let http_listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let http_addr = http_listener.local_addr().expect("");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
     let http = drive_http(http_addr);
-    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let grpc_port = grpc_listener.local_addr().expect("").port();
     let grpc_opts = GrpcServerOptions {
         bind_addr: format!("127.0.0.1:{grpc_port}"),
         tls: None,
@@ -500,16 +475,13 @@ async fn cross_transport_select_results_are_equivalent() {
     let grpc_auth = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(runtime.as_ref().clone(), grpc_opts, grpc_auth);
     tokio::spawn(async move {
-        grpc_server
-            .serve_on(grpc_listener)
-            .await
-            .expect("gRPC server");
+        grpc_server.serve_on(grpc_listener).await.expect("");
     });
     let grpc = drive_grpc(grpc_port).await;
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("redwire bind");
-    let wire_addr = wire_listener.local_addr().expect("redwire addr");
+        .expect("");
+    let wire_addr = wire_listener.local_addr().expect("");
     tokio::spawn({
         let rt = Arc::clone(&runtime);
         async move {
@@ -519,8 +491,8 @@ async fn cross_transport_select_results_are_equivalent() {
     let redwire = drive_redwire(wire_addr).await;
     let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind PG wire");
-    let pg_addr = pg_listener.local_addr().expect("PG wire address");
+        .expect("");
+    let pg_addr = pg_listener.local_addr().expect("");
     let pg_cfg = PgWireConfig {
         bind_addr: pg_addr.to_string(),
         ..PgWireConfig::default()
@@ -530,7 +502,7 @@ async fn cross_transport_select_results_are_equivalent() {
         async move {
             start_pg_wire_listener_on(pg_listener, pg_cfg, rt)
                 .await
-                .expect("PG wire server");
+                .expect("");
         }
     });
     let pgwire = drive_pgwire(pg_addr).await;
@@ -541,54 +513,29 @@ async fn cross_transport_select_results_are_equivalent() {
         ("redwire", &redwire),
         ("pgwire", &pgwire),
     ];
-
     let (base_name, (base_cols, base_rows)) = all[0];
     for (name, (cols, rows)) in &all[1..] {
-        assert_eq!(
-            base_cols, cols,
-            "column mismatch: {base_name}={base_cols:?} vs {name}={cols:?}",
-        );
-        assert_eq!(
-            base_rows.len(),
-            rows.len(),
-            "row count mismatch: {base_name}={} vs {name}={}",
-            base_rows.len(),
-            rows.len(),
-        );
+        assert_eq!(base_cols, cols);
+        assert_eq!(base_rows.len(), rows.len());
         for (i, (br, or)) in base_rows.iter().zip(rows.iter()).enumerate() {
-            assert_eq!(
-                br, or,
-                "row {i} mismatch: {base_name} vs {name}\n  {base_name}={br:?}\n  {name}={or:?}",
-            );
+            assert_eq!(br, or);
         }
     }
     assert_eq!(base_cols, &["id".to_string(), "label".to_string()]);
-    assert_eq!(base_rows.len(), 3, "expected 3 rows from all transports");
-    assert_eq!(
-        base_rows[0],
-        vec!["1".to_string(), "alpha".to_string()],
-        "row 0 sanity"
-    );
-    assert_eq!(
-        base_rows[1],
-        vec!["2".to_string(), "beta".to_string()],
-        "row 1 sanity"
-    );
-    assert_eq!(
-        base_rows[2],
-        vec!["3".to_string(), "gamma".to_string()],
-        "row 2 sanity"
-    );
+    assert_eq!(base_rows.len(), 3);
+    assert_eq!(base_rows[0], vec!["1".to_string(), "alpha".to_string()]);
+    assert_eq!(base_rows[1], vec!["2".to_string(), "beta".to_string()]);
+    assert_eq!(base_rows[2], vec!["3".to_string(), "gamma".to_string()]);
 }
 
 #[tokio::test]
 async fn cross_transport_document_crud_results_are_equivalent() {
-    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
-    let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
-    let http_addr = http_listener.local_addr().expect("http addr");
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
+    let http_listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let http_addr = http_listener.local_addr().expect("");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
-    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let grpc_port = grpc_listener.local_addr().expect("").port();
     let grpc_opts = GrpcServerOptions {
         bind_addr: format!("127.0.0.1:{grpc_port}"),
         tls: None,
@@ -596,16 +543,13 @@ async fn cross_transport_document_crud_results_are_equivalent() {
     let grpc_auth = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(runtime.as_ref().clone(), grpc_opts, grpc_auth);
     tokio::spawn(async move {
-        grpc_server
-            .serve_on(grpc_listener)
-            .await
-            .expect("gRPC server");
+        grpc_server.serve_on(grpc_listener).await.expect("");
     });
     await_tcp(grpc_port).await;
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("redwire bind");
-    let wire_addr = wire_listener.local_addr().expect("redwire addr");
+        .expect("");
+    let wire_addr = wire_listener.local_addr().expect("");
     tokio::spawn({
         let rt = Arc::clone(&runtime);
         async move {
@@ -615,8 +559,8 @@ async fn cross_transport_document_crud_results_are_equivalent() {
     await_tcp(wire_addr.port()).await;
     let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind PG wire");
-    let pg_addr = pg_listener.local_addr().expect("PG wire address");
+        .expect("");
+    let pg_addr = pg_listener.local_addr().expect("");
     let pg_cfg = PgWireConfig {
         bind_addr: pg_addr.to_string(),
         ..PgWireConfig::default()
@@ -626,16 +570,14 @@ async fn cross_transport_document_crud_results_are_equivalent() {
         async move {
             start_pg_wire_listener_on(pg_listener, pg_cfg, rt)
                 .await
-                .expect("PG wire server");
+                .expect("");
         }
     });
-
     let embedded = run_embedded_document_crud(&runtime, "doc_crud_embedded");
     let http = run_http_document_crud(http_addr, "doc_crud_http");
     let grpc = run_grpc_document_crud(grpc_port, "doc_crud_grpc").await;
     let redwire = run_redwire_document_crud(wire_addr, "doc_crud_redwire").await;
     let pgwire = run_pgwire_document_crud(pg_addr, "doc_crud_pgwire").await;
-
     for (name, trace) in [
         ("embedded", &embedded),
         ("http", &http),
@@ -644,10 +586,7 @@ async fn cross_transport_document_crud_results_are_equivalent() {
         ("pgwire", &pgwire),
     ] {
         assert_document_crud_trace_shape(trace);
-        assert_eq!(
-            &embedded, trace,
-            "document CRUD trace diverged for {name}; embedded={embedded:?}, {name}={trace:?}",
-        );
+        assert_eq!(&embedded, trace);
     }
 }
 
@@ -659,11 +598,11 @@ struct Servers {
 }
 
 async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
-    let http_listener = TcpListener::bind("127.0.0.1:0").expect("http bind");
-    let http_addr = http_listener.local_addr().expect("http addr");
+    let http_listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let http_addr = http_listener.local_addr().expect("");
     RedDBServer::new(runtime.as_ref().clone()).serve_in_background_on(http_listener);
-    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind gRPC");
-    let grpc_port = grpc_listener.local_addr().expect("gRPC address").port();
+    let grpc_listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let grpc_port = grpc_listener.local_addr().expect("").port();
     let grpc_opts = GrpcServerOptions {
         bind_addr: format!("127.0.0.1:{grpc_port}"),
         tls: None,
@@ -671,16 +610,13 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
     let grpc_auth = Arc::new(AuthStore::new(AuthConfig::default()));
     let grpc_server = RedDBGrpcServer::with_options(runtime.as_ref().clone(), grpc_opts, grpc_auth);
     tokio::spawn(async move {
-        grpc_server
-            .serve_on(grpc_listener)
-            .await
-            .expect("gRPC server");
+        grpc_server.serve_on(grpc_listener).await.expect("");
     });
     await_tcp(grpc_port).await;
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("redwire bind");
-    let wire_addr = wire_listener.local_addr().expect("redwire addr");
+        .expect("");
+    let wire_addr = wire_listener.local_addr().expect("");
     tokio::spawn({
         let rt = Arc::clone(runtime);
         async move {
@@ -690,8 +626,8 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
     await_tcp(wire_addr.port()).await;
     let pg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind PG wire");
-    let pg_addr = pg_listener.local_addr().expect("PG wire address");
+        .expect("");
+    let pg_addr = pg_listener.local_addr().expect("");
     let pg_cfg = PgWireConfig {
         bind_addr: pg_addr.to_string(),
         ..PgWireConfig::default()
@@ -701,10 +637,9 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
         async move {
             start_pg_wire_listener_on(pg_listener, pg_cfg, rt)
                 .await
-                .expect("PG wire server");
+                .expect("");
         }
     });
-
     Servers {
         http: http_addr,
         grpc: grpc_port,
@@ -715,8 +650,7 @@ async fn start_servers(runtime: &Arc<RedDBRuntime>) -> Servers {
 
 #[tokio::test]
 async fn cross_transport_bigint_results_are_equivalent() {
-    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
-
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     runtime
         .exec(
             "CREATE TABLE xport_bigint (id BIGSERIAL PRIMARY KEY, big_num BIGINT NOT NULL, note TEXT NULL)",
@@ -727,23 +661,19 @@ async fn cross_transport_bigint_results_are_equivalent() {
              (9007199254740993, 'beyond_js_safe'), \
              (-123456789012345, NULL)",
     );
-
     let sql = "SELECT id, big_num, note FROM xport_bigint ORDER BY id";
     let sql_redwire = "SELECT id, big_num, note FROM xport_bigint WHERE id > $1 ORDER BY id";
-
     let Servers {
         http: http_addr,
         grpc: grpc_port,
         redwire: wire_addr,
         pgwire: pg_addr,
     } = start_servers(&runtime).await;
-
     let embedded = drive_embedded_sql(&runtime, sql);
     let http = drive_http_sql(http_addr, sql);
     let grpc = drive_grpc_sql(grpc_port, sql).await;
     let redwire = drive_redwire_sql(wire_addr, sql_redwire).await;
     let pgwire = drive_pgwire_sql(pg_addr, sql).await;
-
     assert_eq!(
         embedded.1,
         vec![
@@ -758,10 +688,7 @@ async fn cross_transport_bigint_results_are_equivalent() {
         ("redwire", &redwire),
         ("pgwire", &pgwire),
     ] {
-        assert_eq!(
-            &embedded, actual,
-            "BIGINT cross-transport result diverged for {name}: embedded={embedded:?}, {name}={actual:?}"
-        );
+        assert_eq!(&embedded, actual);
     }
     runtime.exec("CREATE TABLE xport_document (id INT, doc JSON)");
     runtime.exec(r#"INSERT INTO xport_document (id, doc) VALUES (1, {"$int":"5"})"#);
@@ -775,7 +702,7 @@ async fn cross_transport_bigint_results_are_equivalent() {
 
 #[tokio::test]
 async fn every_transport_returns_the_columns_of_a_changed_row() {
-    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     for sql in [
         "CREATE TABLE xport_upsert (id INTEGER PRIMARY KEY, name TEXT, n INTEGER)",
         "INSERT INTO xport_upsert (id, name, n) VALUES (1, 'kept', 1)",
@@ -803,11 +730,11 @@ async fn every_transport_returns_the_columns_of_a_changed_row() {
             drive_pgwire_sql(servers.pgwire, &write("7")).await,
         ),
     ] {
-        assert_eq!(rows.len(), 1, "{transport}: {rows:?}");
+        assert_eq!(rows.len(), 1);
         for (column, value) in [("id", "1"), ("name", "kept"), ("n", n)] {
             let place = columns.iter().position(|name| name == column);
             let place = place.unwrap_or_else(|| panic!("{transport}: {column}: {columns:?}"));
-            assert_eq!(rows[0][place], value, "{transport}: {column}");
+            assert_eq!(rows[0][place], value);
         }
     }
 }

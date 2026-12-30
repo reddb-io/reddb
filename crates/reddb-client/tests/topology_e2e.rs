@@ -80,7 +80,6 @@ impl RedDb for MockServer {
     type StreamWalBidiStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
     >;
-
     async fn kv_watch(
         &self,
         _request: Request<KvWatchRequest>,
@@ -89,7 +88,6 @@ impl RedDb for MockServer {
             std::iter::empty::<Result<KvWatchEvent, Status>>(),
         ))))
     }
-
     async fn ask_stream(
         &self,
         _request: Request<AskRequest>,
@@ -98,7 +96,6 @@ impl RedDb for MockServer {
             std::iter::empty::<Result<AskStreamEvent, Status>>(),
         ))))
     }
-
     async fn stream_wal_records(
         &self,
         _request: Request<WalStreamRequest>,
@@ -107,7 +104,6 @@ impl RedDb for MockServer {
             "topology mock does not serve WAL records",
         ))
     }
-
     async fn stream_wal_bidi(
         &self,
         _request: Request<tonic::Streaming<WalStreamBidiRequest>>,
@@ -116,7 +112,6 @@ impl RedDb for MockServer {
             "topology mock does not serve bidi WAL records",
         ))
     }
-
     async fn query(&self, request: Request<QueryRequest>) -> Result<Response<QueryReply>, Status> {
         if request
             .metadata()
@@ -148,21 +143,18 @@ impl RedDb for MockServer {
             affected_rows: 0,
         }))
     }
-
     async fn query_causal(
         &self,
         _request: Request<CausalQueryRequest>,
     ) -> Result<Response<CausalQueryReply>, Status> {
         Err(Status::unimplemented("mock legacy gRPC server"))
     }
-
     async fn batch_insert(
         &self,
         _request: Request<tonic::Streaming<BatchInsertChunk>>,
     ) -> Result<Response<BatchInsertReply>, Status> {
         Ok(Response::new(BatchInsertReply { ok: true, count: 0 }))
     }
-
     async fn topology(
         &self,
         _request: Request<TopologyRequest>,
@@ -178,7 +170,6 @@ impl RedDb for MockServer {
             topology_bytes: bytes,
         }))
     }
-
     async fn create_row(
         &self,
         _request: Request<JsonCreateRequest>,
@@ -186,7 +177,6 @@ impl RedDb for MockServer {
         self.counters.insert.fetch_add(1, Ordering::Relaxed);
         Ok(Response::new(ok_entity_reply(1)))
     }
-
     stub_rpc!(create_row_typed, TypedCreateRowRequest, EntityReply);
     stub_rpc!(bulk_create_rows, JsonBulkCreateRequest, BulkEntityReply);
     stub_rpc!(health, Empty, HealthReply);
@@ -358,7 +348,7 @@ async fn legacy_grpc_server_rejects_causal_queries_without_executing_plain_sql()
     let (address, counters, shutdown) = spawn_mock(Role::Primary, topology).await;
     let client = GrpcClient::connect(format!("http://{address}"))
         .await
-        .expect("legacy mock");
+        .expect("");
     let error = client
         .query_causal(
             "SELECT 1",
@@ -390,7 +380,7 @@ async fn spawn_mock_with_tls(
     tokio::spawn(async move {
         let mut server = Server::builder();
         if let Some(tls) = tls {
-            server = server.tls_config(tls).expect("mock TLS");
+            server = server.tls_config(tls).expect("");
         }
         server
             .add_service(RedDbServer::new(mock))
@@ -432,10 +422,10 @@ const N_READS: usize = 300;
 #[tokio::test]
 async fn high_level_grpc_and_enabled_grpcs_discover_without_manual_refresh() {
     let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
-    let directory = tempfile::tempdir().expect("certificate directory");
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("");
+    let directory = tempfile::tempdir().expect("");
     let certificate = directory.path().join("ca.pem");
-    std::fs::write(&certificate, cert.pem()).expect("test CA");
+    std::fs::write(&certificate, cert.pem()).expect("");
     let protocols = if cfg!(feature = "redwire-tls") {
         &["grpc", "grpcs"][..]
     } else {
@@ -471,8 +461,8 @@ async fn high_level_grpc_and_enabled_grpcs_discover_without_manual_refresh() {
                 rebootstrapping: false,
             }],
         };
-        *bytes.lock().expect("topology bytes") = encode_topology(&topology);
-        let mut uri = url::Url::parse(&format!("{protocol}://{primary}")).expect("test URI");
+        *bytes.lock().expect("") = encode_topology(&topology);
+        let mut uri = url::Url::parse(&format!("{protocol}://{primary}")).expect("");
         if protocol == "grpcs" {
             uri.query_pairs_mut()
                 .append_pair("ca", &certificate.to_string_lossy());
@@ -483,54 +473,47 @@ async fn high_level_grpc_and_enabled_grpcs_discover_without_manual_refresh() {
             .expect(protocol);
         db.query_with_options("SELECT * FROM users", QueryOptions::local())
             .await
-            .expect("replica read");
-        assert_eq!(replica_count.query.load(Ordering::Relaxed), 1, "{protocol}");
-        assert_eq!(primary_count.query.load(Ordering::Relaxed), 0, "{protocol}");
+            .expect("");
+        assert_eq!(replica_count.query.load(Ordering::Relaxed), 1);
+        assert_eq!(primary_count.query.load(Ordering::Relaxed), 0);
         db.query("UPDATE users SET name = 'updated'")
             .await
-            .expect("SQL mutation");
-        db.query("/* pin */ BEGIN").await.expect("begin");
-        db.query("SELECT * FROM users")
-            .await
-            .expect("transaction read");
-        db.query("ROLLBACK").await.expect("rollback");
-        assert_eq!(primary_count.query.load(Ordering::Relaxed), 4, "{protocol}");
+            .expect("");
+        db.query("/* pin */ BEGIN").await.expect("");
+        db.query("SELECT * FROM users").await.expect("");
+        db.query("ROLLBACK").await.expect("");
+        assert_eq!(primary_count.query.load(Ordering::Relaxed), 4);
         db.query_with_options("SELECT * FROM users", reddb_client::QueryOptions::strong())
             .await
-            .expect("strong read");
-        assert_eq!(primary_count.query.load(Ordering::Relaxed), 5, "{protocol}");
+            .expect("");
+        assert_eq!(primary_count.query.load(Ordering::Relaxed), 5);
         assert_eq!(
             primary_count.authenticated_queries.load(Ordering::Relaxed),
-            5,
-            "{protocol}"
+            5
         );
         assert_eq!(
             replica_count.authenticated_queries.load(Ordering::Relaxed),
-            1,
-            "{protocol}"
+            1
         );
         let raw = db
             .query_json("UPDATE raw_metadata", &[], None)
             .await
-            .expect("raw binding envelope");
-        assert_eq!(raw["affected"], 7, "{protocol}");
-        assert_eq!(raw["statement"], "update", "{protocol}");
-        assert_eq!(primary_count.query.load(Ordering::Relaxed), 6, "{protocol}");
-        db.close().await.expect("close");
-        let query = uri.query().expect("test query parameters");
+            .expect("");
+        assert_eq!(raw["affected"], 7);
+        assert_eq!(raw["statement"], "update");
+        assert_eq!(primary_count.query.load(Ordering::Relaxed), 6);
+        db.close().await.expect("");
+        let query = uri.query().expect("");
         let bootstrap = format!("{protocol}://{primary},{replica}?{query}");
-        let db = reddb_client::Reddb::connect(&bootstrap)
-            .await
-            .expect("multi-host seed with distinct ports");
+        let db = reddb_client::Reddb::connect(&bootstrap).await.expect("");
         db.query_with_options("SELECT * FROM users", QueryOptions::local())
             .await
-            .expect("multi-host read");
+            .expect("");
         assert_eq!(
             replica_count.authenticated_queries.load(Ordering::Relaxed),
-            2,
-            "{protocol}"
+            2
         );
-        db.close().await.expect("close multi-host");
+        db.close().await.expect("");
         let _ = primary_shutdown.send(());
         let _ = replica_shutdown.send(());
     }
@@ -545,26 +528,21 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
     let (replica_b_addr, replica_b_counters, replica_b_shutdown) =
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
-
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
     let primary_url = format!("http://{primary_addr}");
     let client = GrpcClient::connect_cluster(primary_url.clone(), Vec::new(), false)
         .await
-        .expect("connect primary-only");
-    client.refresh_topology().await.expect("refresh_topology");
-    assert_eq!(
-        primary_counters.topology.load(Ordering::Relaxed),
-        1,
-        "topology RPC must hit the primary exactly once"
-    );
+        .expect("");
+    client.refresh_topology().await.expect("");
+    assert_eq!(primary_counters.topology.load(Ordering::Relaxed), 1);
     let reps = client.replica_endpoints();
-    assert_eq!(reps.len(), 2, "client must dial both advertised replicas");
+    assert_eq!(reps.len(), 2);
     for _ in 0..N_READS {
         client
             .query_with_options("select 1", QueryOptions::local())
             .await
-            .expect("query");
+            .expect("");
     }
     let p = primary_counters.query.load(Ordering::Relaxed);
     let a = replica_a_counters.query.load(Ordering::Relaxed);
@@ -573,15 +551,8 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
         "distribution: primary={p} replica_a={a} replica_b={b} (total={})",
         p + a + b
     );
-    assert_eq!(
-        p + a + b,
-        N_READS as u64,
-        "every read must land on exactly one mock"
-    );
-    assert_eq!(
-        p, 0,
-        "primary must receive zero reads with discovery on; got {p}"
-    );
+    assert_eq!(p + a + b, N_READS as u64);
+    assert_eq!(p, 0);
     assert_eq!(a + b, N_READS as u64);
     eprintln!("inter-replica spread (informational): a={a} b={b}");
     let pre_writes_primary = primary_counters.insert.load(Ordering::Relaxed);
@@ -593,23 +564,11 @@ async fn topology_e2e_distributes_reads_across_discovered_replicas() {
     for i in 0..10u64 {
         let v =
             reddb_client::JsonValue::object(vec![("v", reddb_client::JsonValue::number(i as f64))]);
-        client.insert("widgets", &v).await.expect("insert");
+        client.insert("widgets", &v).await.expect("");
     }
-    assert_eq!(
-        primary_counters.insert.load(Ordering::Relaxed),
-        10,
-        "all 10 writes must land on the primary"
-    );
-    assert_eq!(
-        replica_a_counters.insert.load(Ordering::Relaxed),
-        0,
-        "writes must never reach replica_a"
-    );
-    assert_eq!(
-        replica_b_counters.insert.load(Ordering::Relaxed),
-        0,
-        "writes must never reach replica_b"
-    );
+    assert_eq!(primary_counters.insert.load(Ordering::Relaxed), 10);
+    assert_eq!(replica_a_counters.insert.load(Ordering::Relaxed), 0);
+    assert_eq!(replica_b_counters.insert.load(Ordering::Relaxed), 0);
     let _ = primary_shutdown.send(());
     let _ = replica_a_shutdown.send(());
     let _ = replica_b_shutdown.send(());
@@ -624,14 +583,13 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
     let (replica_b_addr, replica_b_counters, replica_b_shutdown) =
         spawn_mock(Role::Replica, topology_bytes.clone()).await;
-
     *topology_bytes.lock().unwrap() =
         make_topology_bytes(&primary_addr, &[replica_a_addr, replica_b_addr]);
     let primary_url = format!("http://{primary_addr}");
     let client = GrpcClient::connect_cluster(primary_url, Vec::new(), false)
         .await
-        .expect("connect");
-    client.refresh_topology().await.expect("refresh");
+        .expect("");
+    client.refresh_topology().await.expect("");
     #[derive(Debug)]
     struct FakeClock {
         ms: Mutex<u64>,
@@ -665,36 +623,24 @@ async fn topology_e2e_deregister_reflected_within_refresh_interval() {
     scheduler.mark_refreshed();
     *topology_bytes.lock().unwrap() = make_topology_bytes(&primary_addr, &[replica_a_addr]);
     clock.advance_ms(29_999);
-    assert!(
-        !scheduler.should_refresh_now(),
-        "must not refresh before 30s elapses"
-    );
+    assert!(!scheduler.should_refresh_now());
     let _ = replica_a_counters.query.swap(0, Ordering::Relaxed);
     let _ = replica_b_counters.query.swap(0, Ordering::Relaxed);
     clock.advance_ms(2);
-    assert!(
-        scheduler.should_refresh_now(),
-        "must refresh once 30s elapses"
-    );
-    client.refresh_topology().await.expect("refresh");
+    assert!(scheduler.should_refresh_now());
+    client.refresh_topology().await.expect("");
     scheduler.mark_refreshed();
     let reps = client.replica_endpoints();
-    assert_eq!(reps.len(), 1, "deregistered replica must drop from pool");
-    assert!(
-        reps[0].contains(&format!("{}", replica_a_addr)),
-        "surviving replica should be replica_a, got {reps:?}"
-    );
+    assert_eq!(reps.len(), 1);
+    assert!(reps[0].contains(&format!("{}", replica_a_addr)));
     for _ in 0..200 {
         client
             .query_with_options("select 1", QueryOptions::local())
             .await
-            .expect("query");
+            .expect("");
     }
     let post_b = replica_b_counters.query.load(Ordering::Relaxed);
-    assert_eq!(
-        post_b, 0,
-        "deregistered replica_b must receive zero reads after the refresh"
-    );
+    assert_eq!(post_b, 0);
     let _ = primary_shutdown.send(());
     let _ = replica_a_shutdown.send(());
     let _ = replica_b_shutdown.send(());
@@ -714,23 +660,20 @@ async fn topology_e2e_force_primary_preserves_pre_prd_baseline() {
     let primary_url = format!("http://{primary_addr}");
     let client = GrpcClient::connect_cluster(primary_url, Vec::new(), true)
         .await
-        .expect("connect force_primary");
-    client.refresh_topology().await.expect("refresh");
-
+        .expect("");
+    client.refresh_topology().await.expect("");
     for _ in 0..N_READS {
         client
             .query_with_options("select 1", QueryOptions::local())
             .await
-            .expect("query");
+            .expect("");
     }
     assert_eq!(
         primary_counters.query.load(Ordering::Relaxed),
-        N_READS as u64,
-        "force_primary=true must pin every read to the primary"
+        N_READS as u64
     );
     assert_eq!(replica_a_counters.query.load(Ordering::Relaxed), 0);
     assert_eq!(replica_b_counters.query.load(Ordering::Relaxed), 0);
-
     let _ = primary_shutdown.send(());
     let _ = replica_a_shutdown.send(());
     let _ = replica_b_shutdown.send(());

@@ -20,9 +20,7 @@ pub mod vector_search_grammar;
 
 pub trait HardenedParser {
     type Error: std::fmt::Debug + std::fmt::Display;
-
     fn parse(input: &str) -> Result<(), Self::Error>;
-
     fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error>;
 }
 
@@ -30,11 +28,9 @@ pub struct RqlHardenedParser;
 
 impl HardenedParser for RqlHardenedParser {
     type Error = ParseError;
-
     fn parse(input: &str) -> Result<(), Self::Error> {
         parser::parse(input).map(|_| ())
     }
-
     fn parse_with_limits(input: &str, limits: ParserLimits) -> Result<(), Self::Error> {
         let mut p = parser::Parser::with_limits(input, limits)?;
         p.parse().map(|_| ())
@@ -51,12 +47,12 @@ pub fn run_adversarial_corpus(label: &str, inputs: Vec<(&'static str, String)>) 
                     assert_no_panic_on::<RqlHardenedParser>(&input);
                 }));
                 if result.is_err() {
-                    panic!("{label} adversarial corpus entry {name} panicked");
+                    panic!("{label} {name}");
                 }
             }
         })
-        .expect("spawn corpus thread");
-    handle.join().expect("corpus thread panic");
+        .expect("");
+    handle.join().expect("");
 }
 
 pub fn fmt_parse_error(input: &str) -> String {
@@ -86,7 +82,7 @@ pub fn assert_no_panic_on<P: HardenedParser>(input: &str) {
             .or_else(|| panic.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "<non-string panic payload>".to_string());
         panic!(
-            "parser panicked on input ({} bytes): {}\n\nfirst 256 bytes: {:?}",
+            "{} {} {:?}",
             input.len(),
             msg,
             &input.chars().take(256).collect::<String>(),

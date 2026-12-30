@@ -1,30 +1,16 @@
 <?php
-/**
- * Implements `kv.*` from the SDK Helper Spec.
- */
-
 declare(strict_types=1);
-
 namespace Reddb\Helpers;
-
 final class Kv
 {
     public function __construct(
         private readonly Querier $q,
         public readonly string $collection = 'kv_default',
     ) {}
-
-    /**
-     * @param array{collection?:string,tags?:list<string>,expireMs?:int} $opts
-     */
     public function set(string $key, mixed $value, array $opts = []): void
     {
         $this->put($key, $value, $opts);
     }
-
-    /**
-     * @param array{collection?:string,tags?:list<string>,expireMs?:int} $opts
-     */
     public function put(string $key, mixed $value, array $opts = []): void
     {
         $coll = (string)($opts['collection'] ?? '');
@@ -41,7 +27,6 @@ final class Kv
         $path = Sql::kvPath($coll, $key);
         $this->q->query(sprintf('KV PUT %s = %s%s%s', $path, $lit, $expire, $tagClause));
     }
-
     public function get(string $key, ?string $collection = null): mixed
     {
         $coll = $collection !== null && $collection !== '' ? $collection : $this->collection;
@@ -51,12 +36,10 @@ final class Kv
         if ($row === null) return null;
         return $row['value'] ?? null;
     }
-
     public function exists(string $key, ?string $collection = null): ExistsResult
     {
         return new ExistsResult($this->get($key, $collection) !== null);
     }
-
     public function delete(string $key, ?string $collection = null): DeleteResult
     {
         $coll = $collection !== null && $collection !== '' ? $collection : $this->collection;
@@ -64,10 +47,6 @@ final class Kv
         $body = $this->q->query('KV DELETE ' . $path);
         return new DeleteResult(Sql::affectedFromBody($body));
     }
-
-    /**
-     * @param array{collection?:string,limit?:int,prefix?:string} $opts
-     */
     public function list(array $opts = []): ListResult
     {
         $coll = (string)($opts['collection'] ?? '');

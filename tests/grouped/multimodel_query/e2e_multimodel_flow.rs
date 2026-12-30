@@ -11,10 +11,8 @@ use support::{
 #[test]
 fn e2e_multimodel_sql_fixture_embedded() {
     let rt = rt();
-
     build_sql_fixture(&rt);
     assert_shared_query_behavior(&rt);
-
     apply_end_to_end_mutations(&rt);
     assert_end_to_end_query_behavior(&rt);
 }
@@ -22,10 +20,8 @@ fn e2e_multimodel_sql_fixture_embedded() {
 #[test]
 fn e2e_multimodel_api_fixture_embedded() {
     let rt = rt();
-
     build_api_fixture(&rt);
     assert_shared_query_behavior(&rt);
-
     apply_end_to_end_mutations(&rt);
     assert_end_to_end_query_behavior(&rt);
 }
@@ -34,16 +30,13 @@ fn e2e_multimodel_api_fixture_embedded() {
 fn e2e_multimodel_sql_fixture_persistent_reopen() {
     let path = PersistentDbPath::new("e2e_sql_flow");
     let rt = path.open_runtime();
-
     build_sql_fixture(&rt);
     apply_end_to_end_mutations(&rt);
     assert_end_to_end_query_behavior(&rt);
-
     let before = logical_snapshot(&rt);
     let rt = checkpoint_and_reopen(&path, rt);
     let after = logical_snapshot(&rt);
-
-    assert_eq!(after, before, "logical snapshot should survive reopen");
+    assert_eq!(after, before);
     assert_end_to_end_query_behavior(&rt);
 }
 
@@ -51,15 +44,12 @@ fn e2e_multimodel_sql_fixture_persistent_reopen() {
 fn e2e_multimodel_api_fixture_persistent_reopen() {
     let path = PersistentDbPath::new("e2e_api_flow");
     let rt = path.open_runtime();
-
     build_api_fixture(&rt);
     apply_end_to_end_mutations(&rt);
     assert_end_to_end_query_behavior(&rt);
-
     let before = logical_snapshot(&rt);
     let rt = checkpoint_and_reopen(&path, rt);
     let after = logical_snapshot(&rt);
-
-    assert_eq!(after, before, "logical snapshot should survive reopen");
+    assert_eq!(after, before);
     assert_end_to_end_query_behavior(&rt);
 }

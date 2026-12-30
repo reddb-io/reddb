@@ -25,29 +25,24 @@ impl TextSearchBuilder {
             fuzzy: false,
         }
     }
-
     pub fn in_collection(mut self, name: impl Into<String>) -> Self {
         self.collections
             .get_or_insert_with(Vec::new)
             .push(name.into());
         self
     }
-
     pub fn in_field(mut self, field: impl Into<String>) -> Self {
         self.fields.get_or_insert_with(Vec::new).push(field.into());
         self
     }
-
     pub fn fuzzy(mut self) -> Self {
         self.fuzzy = true;
         self
     }
-
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
-
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_text_query(self, store)
     }

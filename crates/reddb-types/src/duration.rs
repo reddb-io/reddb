@@ -29,7 +29,6 @@ pub fn parse_duration_ns(s: &str) -> Option<u64> {
     } else {
         return None;
     };
-
     let num: u64 = num_str.parse().ok()?;
     let multiplier = match unit {
         "ms" => 1_000_000,
@@ -39,7 +38,6 @@ pub fn parse_duration_ns(s: &str) -> Option<u64> {
         "d" => 86_400_000_000_000,
         _ => return None,
     };
-
     num.checked_mul(multiplier)
 }
 
@@ -57,7 +55,6 @@ fn long_form_multiplier(unit: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn compact_and_long_duration_overflow_is_rejected() {
         assert_eq!(parse_duration_ns("18446744073709551615s"), None);
@@ -67,7 +64,6 @@ mod tests {
             Some(18_446_744_073_000_000_000)
         );
     }
-
     #[test]
     fn test_parse_duration() {
         assert_eq!(parse_duration_ns("5m"), Some(300_000_000_000));
@@ -78,7 +74,6 @@ mod tests {
         assert_eq!(parse_duration_ns("raw"), Some(0));
         assert_eq!(parse_duration_ns("invalid"), None);
     }
-
     #[test]
     fn test_parse_duration_long_form() {
         assert_eq!(parse_duration_ns("1 day"), Some(86_400_000_000_000));

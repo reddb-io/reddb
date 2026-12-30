@@ -139,64 +139,65 @@ impl Publications {
 }
 impl Resource {
     fn validate(&self, name: &str) -> Result<()> {
-        if !ident(name) || name.starts_with('_') || name.eq_ignore_ascii_case("red") {
-            return Err(config_error());
-        }
+        crate::bail_if!(
+            !ident(name) || name.starts_with('_') || name.eq_ignore_ascii_case("red"),
+            config_error()
+        );
         #[cfg(not(target_os = "wasi"))]
         if let Some(visitor) = &self.visitor_insert {
             visitor.validate(name, self)?;
         }
         if let Some(namespace) = &self.cache_namespace {
-            if !valid_segment(namespace)
-                || !self.fields.is_empty()
-                || self.key.is_some()
-                || self.time.is_some()
-                || self.nested_only
-                || !self.relations.is_empty()
-                || !self.insert.is_empty()
-                || self.generate_key
-                || !self.update.is_empty()
-                || self.delete
-                || self.queue_group.is_some()
-            {
-                return Err(config_error());
-            }
+            crate::bail_if!(
+                !valid_segment(namespace)
+                    || !self.fields.is_empty()
+                    || self.key.is_some()
+                    || self.time.is_some()
+                    || self.nested_only
+                    || !self.relations.is_empty()
+                    || !self.insert.is_empty()
+                    || self.generate_key
+                    || !self.update.is_empty()
+                    || self.delete
+                    || self.queue_group.is_some(),
+                config_error()
+            );
             return Ok(());
         }
         let spec = self;
         let published = |field: &String| spec.fields.contains(field);
-        if spec.fields.len() > 64
-            || spec
-                .fields
-                .iter()
-                .any(|s| !ident(s) || s.eq_ignore_ascii_case("rid"))
-            || spec
-                .key
-                .iter()
-                .chain(&spec.time)
-                .chain(&spec.insert)
-                .chain(&spec.update)
-                .any(|k| !published(k))
-            || spec.key.as_ref().is_some_and(|k| {
-                spec.update.contains(k) || (spec.generate_key && spec.insert.contains(k))
-            })
-            || (spec.generate_key && spec.key.is_none())
-            || spec.queue_group.iter().any(|g| !ident(g))
-            || (spec.queue_group.is_none() && spec.fields.is_empty())
-            || spec.relations.iter().any(|(k, r)| {
-                !ident(k)
-                    || spec.fields.contains(k)
-                    || !published(&r.local)
-                    || !ident(&r.target)
-                    || !ident(&r.foreign)
-                    || r.via
-                        .iter()
-                        .flatten()
-                        .any(|s| !ident(s) || s.starts_with('_'))
-            })
-        {
-            return Err(config_error());
-        }
+        crate::bail_if!(
+            spec.fields.len() > 64
+                || spec
+                    .fields
+                    .iter()
+                    .any(|s| !ident(s) || s.eq_ignore_ascii_case("rid"))
+                || spec
+                    .key
+                    .iter()
+                    .chain(&spec.time)
+                    .chain(&spec.insert)
+                    .chain(&spec.update)
+                    .any(|k| !published(k))
+                || spec.key.as_ref().is_some_and(|k| {
+                    spec.update.contains(k) || (spec.generate_key && spec.insert.contains(k))
+                })
+                || (spec.generate_key && spec.key.is_none())
+                || spec.queue_group.iter().any(|g| !ident(g))
+                || (spec.queue_group.is_none() && spec.fields.is_empty())
+                || spec.relations.iter().any(|(k, r)| {
+                    !ident(k)
+                        || spec.fields.contains(k)
+                        || !published(&r.local)
+                        || !ident(&r.target)
+                        || !ident(&r.foreign)
+                        || r.via
+                            .iter()
+                            .flatten()
+                            .any(|s| !ident(s) || s.starts_with('_'))
+                }),
+            config_error()
+        );
         Ok(())
     }
     fn order(&self) -> Vec<String> {
@@ -227,16 +228,15 @@ fn integer(rt: &RedDBRuntime, key: &str, default: i64) -> Result<i64> {
 fn args(query: &Args) -> Result<Args> {
     let mut out = Args::new();
     let raw = query.get("").map(String::as_str).unwrap_or("");
-    if raw.len() > 4096 {
-        return Err(bad());
-    }
+    crate::bail_if!(raw.len() > 4096, bad());
     for pair in raw.split('&').filter(|_| !raw.is_empty()) {
         let (k, v) = pair.split_once('=').ok_or_else(bad)?;
         let decode =
             |s: &str| super::percent_decode_path_segment(&s.replace('+', " ")).map_err(|_| bad());
-        if out.len() >= 8 || out.insert(decode(k)?, decode(v)?).is_some() {
-            return Err(bad());
-        }
+        crate::bail_if!(
+            out.len() >= 8 || out.insert(decode(k)?, decode(v)?).is_some(),
+            bad()
+        );
     }
     Ok(out)
 }
@@ -362,49 +362,52 @@ impl RedDBServer {
                 current_auth_principal().ok_or_else(|| json_error(401, "Session required"))?;
             let (_, role) =
                 current_auth_identity().ok_or_else(|| json_error(401, "Session required"))?;
-            if !self
-                .runtime
-                .auth_store()
-                .is_some_and(|store| store.is_enabled())
-            {
-                return Err(json_error(503, "REST policies unavailable"));
-            }
-            if !matches!(
-                config(&self.runtime, "rest.enabled")?,
-                Some(Value::Boolean(true))
-            ) {
-                return Err(missing());
-            }
+            crate::bail_if!(
+                !self
+                    .runtime
+                    .auth_store()
+                    .is_some_and(|store| store.is_enabled()),
+                json_error(503, "REST policies unavailable")
+            );
+            crate::bail_if!(
+                !matches!(
+                    config(&self.runtime, "rest.enabled")?,
+                    Some(Value::Boolean(true))
+                ),
+                missing()
+            );
             self.charge_rest_request(&principal)?;
-            if method != "GET" && !role.can_write() {
-                return Err(json_error(403, "forbidden"));
-            }
+            crate::bail_if!(
+                method != "GET" && !role.can_write(),
+                json_error(403, "forbidden")
+            );
             let path_parts: Vec<_> = path
                 .strip_prefix("/rest/v1/")
                 .ok_or_else(missing)?
                 .split('/')
                 .collect();
-            if path_parts.len() > 4 || !path_parts.iter().all(|s| valid_segment(s)) {
-                return Err(bad());
-            }
+            crate::bail_if!(
+                path_parts.len() > 4 || !path_parts.iter().all(|s| valid_segment(s)),
+                bad()
+            );
             let _live_policies = crate::runtime::execution_context::UncachedResults::enter();
             let name = path_parts[0];
             let catalog = self.rest_publications.snapshot(&self.runtime)?;
             let spec = catalog.get(name).ok_or_else(missing)?;
-            if spec.nested_only {
-                return Err(missing());
-            }
+            crate::bail_if!(spec.nested_only, missing());
             let opts = args(query)?;
-            if body.len() > MAX_BODY_BYTES {
-                return Err(json_error(413, "Body too large"));
-            }
+            crate::bail_if!(
+                body.len() > MAX_BODY_BYTES,
+                json_error(413, "Body too large")
+            );
             if let Some(namespace) = &spec.cache_namespace {
                 let [_, key] = path_parts.as_slice() else {
                     return Err(missing());
                 };
-                if !opts.is_empty() || (method != "PUT" && !body.is_empty()) {
-                    return Err(bad());
-                }
+                crate::bail_if!(
+                    !opts.is_empty() || (method != "PUT" && !body.is_empty()),
+                    bad()
+                );
                 let (operation, action) = match method {
                     "GET" => ("get", "cache:read"),
                     "PUT" => ("put", "cache:write"),
@@ -426,9 +429,7 @@ impl RedDBServer {
                 );
             }
             if method == "GET" {
-                if !body.is_empty() {
-                    return Err(bad());
-                }
+                crate::bail_if!(!body.is_empty(), bad());
                 let cache = match config(&self.runtime, "rest.cache.enabled")? {
                     Some(Value::Boolean(true)) => {
                         Some(crate::runtime::rest_read_cache::RestReads::enter())
@@ -452,9 +453,7 @@ impl RedDBServer {
                     cache.as_ref().map_or("bypass", |c| c.status()),
                 );
             }
-            if !opts.is_empty() {
-                return Err(bad());
-            }
+            crate::bail_if!(!opts.is_empty(), bad());
             write::mutate(
                 &self.runtime,
                 method,

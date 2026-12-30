@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Check real container data placement and persistence; pass a locally built image."""
-
 import argparse
 import json
 import os
@@ -12,12 +11,8 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-
-
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
-
-
 def wait_ready(name):
     port = docker("port", name, "5000/tcp").rsplit(":", 1)[1]
     base = f"http://127.0.0.1:{port}"
@@ -28,8 +23,6 @@ def wait_ready(name):
         except (urllib.error.URLError, TimeoutError):
             time.sleep(0.5)
     raise RuntimeError(f"container did not become ready: {docker('logs', name)}")
-
-
 def query(base, sql):
     request = urllib.request.Request(
         base + "/query", json.dumps({"query": sql}).encode(),
@@ -39,8 +32,6 @@ def query(base, sql):
         result = json.load(response)
     assert result.get("ok") is True, result
     return result
-
-
 def data_files(name):
     process = subprocess.Popen(
         ["docker", "cp", f"{name}:/data/.", "-"], stdout=subprocess.PIPE,
@@ -50,8 +41,6 @@ def data_files(name):
                  for item in archive if item.isfile()}
     assert process.wait() == 0
     return files
-
-
 def check_case(image, case, expected, env=(), args=(), bind=False):
     name = "reddb-path-smoke-" + uuid.uuid4().hex[:12]
     volume = name + "-data"
@@ -93,8 +82,6 @@ def check_case(image, case, expected, env=(), args=(), bind=False):
             subprocess.run(["docker", "rm", "-v", name], capture_output=True, check=True)
             if not bind:
                 docker("volume", "rm", volume)
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="Server image built from docker/Dockerfile.release or Dockerfile")

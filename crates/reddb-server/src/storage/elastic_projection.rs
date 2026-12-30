@@ -332,7 +332,6 @@ impl SqlProjectionGeneration {
             .saturating_sub(start)
             .min(ROWS_PER_ELASTIC_TILE)
     }
-
     fn locate_base_slot(&self, entity_id: u64) -> Option<(usize, usize)> {
         if self.base_row_count == 0 {
             return None;
@@ -541,7 +540,6 @@ impl TestHooks {
     pub(crate) fn set_change_after_cut(&self, change: impl FnOnce() + Send + 'static) {
         *self.change_after_cut.lock() = Some(Box::new(change));
     }
-
     fn take_change_after_cut(&self) -> Option<TestChange> {
         self.change_after_cut.lock().take()
     }
@@ -665,7 +663,6 @@ impl ElasticSqlProjectionCache {
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn stats(&self) -> ElasticSqlProjectionStats {
         let cached_entries = self.state.lock().entries.len() as u64;
         ElasticSqlProjectionStats {
@@ -705,7 +702,6 @@ impl ElasticSqlProjectionCache {
             fallback_repair_aborted: self.fallback_repair_aborted.load(Ordering::Relaxed),
         }
     }
-
     pub fn shed_under_pressure(&self, quarters: u64, drop_all: bool) {
         let evicted_gens: Vec<Arc<SqlProjectionGeneration>> = {
             let mut state = self.state.lock();
@@ -750,11 +746,9 @@ impl ElasticSqlProjectionCache {
             }
         }
     }
-
     fn retire_generation(&self, gen: Arc<SqlProjectionGeneration>) {
         self.retire_replaced_generation(gen, None);
     }
-
     fn retire_replaced_generation(
         &self,
         old_gen: Arc<SqlProjectionGeneration>,
@@ -781,7 +775,6 @@ impl ElasticSqlProjectionCache {
             self.pool.retire_tiles(tiles);
         }
     }
-
     fn acquire_or_build_generation(
         &self,
         manager: &SegmentManager,
@@ -807,7 +800,6 @@ impl ElasticSqlProjectionCache {
             self.record_fallback(FallbackReason::PoolDisabled);
             return Ok(None);
         }
-
         let key = SqlProjectionKey {
             manager_addr: (manager as *const SegmentManager) as usize,
             collection: request.collection.to_owned(),
@@ -820,10 +812,8 @@ impl ElasticSqlProjectionCache {
             schema_fingerprint: request.schema_fingerprint,
             ddl_epoch: request.ddl_epoch,
         };
-
         let min_rows = self.min_backed_rows.load(Ordering::Relaxed);
         let min_obs = self.min_observations_to_build.load(Ordering::Relaxed) as u32;
-
         enum Action {
             Serve(Arc<SqlProjectionGeneration>),
             Repair {
@@ -840,7 +830,6 @@ impl ElasticSqlProjectionCache {
             },
             Bypass(FallbackReason),
         }
-
         let mut repair_turn = None;
         let action = loop {
             let outcome = manager.try_with_pinned_backing(|view| {
@@ -860,7 +849,6 @@ impl ElasticSqlProjectionCache {
                 let captured_at = self.clock.fetch_add(1, Ordering::SeqCst);
                 let current_revisions = manager.checkpoint_revisions();
                 let current_removed = sorted_dedup_removed(manager);
-
                 let existing = {
                     let mut state = self.state.lock();
                     if state.entries.contains_key(&key) {
@@ -873,7 +861,6 @@ impl ElasticSqlProjectionCache {
                         None
                     }
                 };
-
                 if let Some(prev) = existing {
                     if prev.cut == current_cut {
                         let holds_all_versions =
@@ -981,7 +968,6 @@ impl ElasticSqlProjectionCache {
                     Ok(Action::Bypass(FallbackReason::WarmingObservations))
                 }
             })?;
-
             let Some(action) = outcome else {
                 self.record_fallback(FallbackReason::BackingUnpinned);
                 return Ok(None);
@@ -995,7 +981,6 @@ impl ElasticSqlProjectionCache {
         if !matches!(action, Action::Repair { .. }) {
             repair_turn = None;
         }
-
         match action {
             Action::Serve(gen) => Ok(Some(gen)),
             Action::Bypass(reason) => {
@@ -1110,14 +1095,12 @@ impl ElasticSqlProjectionCache {
             }
         }
     }
-
     fn repair_turn(&self, key: &SqlProjectionKey) -> &Mutex<()> {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         key.hash(&mut hasher);
         &self.repair_turns[(hasher.finish() % REPAIR_TURNS as u64) as usize]
     }
-
     fn take_build_turn(&self, key: &SqlProjectionKey) -> Option<BuildTurn<'_>> {
         let mut state = self.state.lock();
         if state.entries.contains_key(key) || !state.building.insert(key.clone()) {
@@ -1128,7 +1111,6 @@ impl ElasticSqlProjectionCache {
             key: key.clone(),
         })
     }
-
     fn install_generation(
         &self,
         key: SqlProjectionKey,
@@ -1173,7 +1155,6 @@ impl ElasticSqlProjectionCache {
         }
         replaced
     }
-
     fn build_generation_pinned(
         &self,
         manager: &SegmentManager,
@@ -1206,7 +1187,6 @@ impl ElasticSqlProjectionCache {
         else {
             return Ok(Err(FallbackReason::BudgetDenied));
         };
-
         let mut base_row_count = 0usize;
         let mut base_tile_max_ids: Vec<u64> = Vec::with_capacity(initial_tile_count);
         let mut text_dict = TextGroupDict::default();
@@ -1223,7 +1203,6 @@ impl ElasticSqlProjectionCache {
                 return Ok(Err(FallbackReason::UnsupportedValue));
             }
             prev_entity_id = Some(raw_id);
-
             let slot_global = base_row_count;
             let tile_idx = slot_global / ROWS_PER_ELASTIC_TILE;
             let slot_in_tile = slot_global % ROWS_PER_ELASTIC_TILE;
@@ -1238,7 +1217,6 @@ impl ElasticSqlProjectionCache {
                     }
                 }
             }
-
             let row = if view.is_removed(rec_id) {
                 cursor.skip_record()?;
                 CompactProjRow::absent(raw_id)
@@ -1263,7 +1241,6 @@ impl ElasticSqlProjectionCache {
                 };
                 row
             };
-
             write_tile_row_at(&mut base_tiles_mut[tile_idx], slot_in_tile, &row);
             if base_tile_max_ids.len() == tile_idx {
                 base_tile_max_ids.push(raw_id);
@@ -1443,7 +1420,6 @@ impl ElasticSqlProjectionCache {
             }
             return Ok(Err(FallbackReason::BudgetDenied));
         };
-
         let base_tiles: Vec<ElasticTile> = base_tiles_mut
             .into_iter()
             .map(ElasticTileMut::freeze)
@@ -1458,7 +1434,6 @@ impl ElasticSqlProjectionCache {
             &overlay_tiles,
             overlay_row_count,
         );
-
         Ok(Ok(Arc::new(SqlProjectionGeneration {
             cut,
             captured_at,
@@ -1501,7 +1476,6 @@ impl ElasticSqlProjectionCache {
         {
             return Ok(Err(FallbackReason::RepairAborted));
         }
-
         let boundary = key.boundary_tag();
         let limit_bytes = view.read_bytes_max();
         const WORDS_PER_TILE: usize = ROWS_PER_ELASTIC_TILE / 64;
@@ -1523,7 +1497,6 @@ impl ElasticSqlProjectionCache {
         else {
             return Ok(Err(FallbackReason::BudgetDenied));
         };
-
         let mut text_dict = prev.text_dict.clone();
         let mut all_agg_values_int = prev.all_agg_values_int;
         let mut xid_bounds = (prev.min_xid, prev.max_xid);
@@ -1539,7 +1512,6 @@ impl ElasticSqlProjectionCache {
             tile_mut
                 .as_mut_slice()
                 .copy_from_slice(prev.base_tiles[tile_idx].as_slice());
-
             for (word_idx, mut mask) in words.into_iter().enumerate() {
                 while mask != 0 {
                     let bit = mask.trailing_zeros() as usize;
@@ -1660,14 +1632,11 @@ impl ElasticSqlProjectionCache {
             }
             return Ok(Err(FallbackReason::BudgetDenied));
         };
-
         let (min_xid, max_xid) = xid_bounds;
-
         self.repaired_base_slots
             .fetch_add(repaired_slots_count, Ordering::Relaxed);
         self.repaired_overlay_rows
             .fetch_add(repaired_overlay_count, Ordering::Relaxed);
-
         Ok(Ok(Arc::new(SqlProjectionGeneration {
             cut: prev.cut.clone(),
             captured_at,
@@ -1685,7 +1654,6 @@ impl ElasticSqlProjectionCache {
             _aux_guard: aux_guard,
         })))
     }
-
     pub fn try_scan_projected(
         &self,
         manager: &SegmentManager,
@@ -1743,9 +1711,7 @@ impl ElasticSqlProjectionCache {
         else {
             return Ok(ElasticProjectionScanOutcome::Fallback);
         };
-
         let covered = self.note_coverage(&gen, snapshot);
-
         let scan_started = Instant::now();
         let can_parallel = !cfg!(target_family = "wasm")
             && allow_parallel
@@ -1775,7 +1741,6 @@ impl ElasticSqlProjectionCache {
                 }
             }
         }
-
         let outcome = Self::scan_generation_serial(
             &gen,
             snapshot,
@@ -1797,7 +1762,6 @@ impl ElasticSqlProjectionCache {
             }
         }
     }
-
     fn note_coverage(
         &self,
         gen: &SqlProjectionGeneration,
@@ -1821,7 +1785,6 @@ impl ElasticSqlProjectionCache {
         }
         false
     }
-
     fn scan_generation_serial(
         gen: &SqlProjectionGeneration,
         snapshot: Option<&SnapshotContext>,
@@ -1923,8 +1886,8 @@ impl ElasticSqlProjectionCache {
                                 continue;
                             }
                             let Some(gkey) = decode_fold_group_key(&row, &gen.text_dict) else {
-                                return Err(RedDBError::Internal(
-                                    "elastic projection group key decode failed".into(),
+                                return Err(RedDBError::internal(
+                                    "elastic projection group key decode failed",
                                 ));
                             };
                             if let Some(st) = local.get_mut(&gkey) {
@@ -1948,14 +1911,11 @@ impl ElasticSqlProjectionCache {
                 .into_iter()
                 .map(|h| {
                     h.join().unwrap_or_else(|_| {
-                        Err(RedDBError::Internal(
-                            "elastic projection worker panicked".into(),
-                        ))
+                        Err(RedDBError::internal("elastic projection worker panicked"))
                     })
                 })
                 .collect()
         });
-
         for part in part_results {
             let local = part?;
             for (gkey, st) in local {
@@ -2006,7 +1966,6 @@ impl ElasticSqlProjectionCache {
                 }
             }
         }
-
         Ok(Some(merged))
     }
 }
@@ -2161,7 +2120,6 @@ impl<'a> BaseRowReader<'a> {
             vocab: LeafVocabCache::default(),
         }
     }
-
     fn pack(
         &mut self,
         view: &PinnedBackingView<'_>,
@@ -2220,7 +2178,6 @@ fn compact_row_from_projected(
         BorrowedGroupValue::Text(s) => (GROUP_KIND_TEXT, i64::from(text_dict.intern(s)?)),
         BorrowedGroupValue::Uuid(_) | BorrowedGroupValue::Unsupported => return None,
     };
-
     let mut flags = FLAG_PRESENT | (group_kind << GROUP_KIND_SHIFT);
     let mut val_bits = [0u64; MAX_ELASTIC_AGG_SLOTS];
     for slot in 0..agg_slot_count {
@@ -2242,7 +2199,6 @@ fn compact_row_from_projected(
             }
         }
     }
-
     Some(CompactProjRow {
         entity_id,
         xmin,
@@ -2263,7 +2219,6 @@ fn compact_row_from_entity(
         return Some(CompactProjRow::absent(entity.id.raw()));
     }
     let row = entity.data.as_row()?;
-
     let group_val = row
         .get_field_at(request.group_col_idx, request.group_col_name)
         .unwrap_or(&Value::Null);
@@ -2276,7 +2231,6 @@ fn compact_row_from_entity(
         Value::Text(s) => (GROUP_KIND_TEXT, i64::from(text_dict.intern(s.as_ref())?)),
         _ => return None,
     };
-
     let mut flags = FLAG_PRESENT | (group_kind << GROUP_KIND_SHIFT);
     let mut val_bits = [0u64; MAX_ELASTIC_AGG_SLOTS];
     for (slot, (&col_name, &col_idx)) in request
@@ -2312,7 +2266,6 @@ fn compact_row_from_entity(
             }
         }
     }
-
     Some(CompactProjRow {
         entity_id: entity.id.raw(),
         xmin: entity.xmin,
@@ -2513,7 +2466,6 @@ mod tests {
     use super::*;
     use crate::{RedDBOptions, RedDBRuntime};
     use std::collections::BTreeMap;
-
     fn open_persistent_runtime(
         dir: &tempfile::TempDir,
         name: &str,
@@ -2521,11 +2473,10 @@ mod tests {
     ) -> RedDBRuntime {
         let options =
             RedDBOptions::persistent(dir.path().join(name)).with_memory_budget(budget_bytes);
-        let mut rt = RedDBRuntime::with_options(options).expect("open persistent runtime");
+        let mut rt = RedDBRuntime::with_options(options).expect("");
         rt.stop_background_tasks_for_test();
         rt
     }
-
     fn run_group_agg_map(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, (i64, i64)> {
         let res = rt.exec(sql);
         let cols = &res.result.columns;
@@ -2534,19 +2485,18 @@ mod tests {
             let key = format!("{:?}", rec.get(&cols[0]).unwrap_or(&Value::Null));
             let cnt = match rec.get(&cols[1]).unwrap_or(&Value::Null) {
                 Value::Integer(n) => *n,
-                other => panic!("expected integer count, got {other:?}"),
+                other => panic!("{other:?}"),
             };
             let sum = match rec.get(&cols[2]).unwrap_or(&Value::Null) {
                 Value::Integer(n) => *n,
                 Value::Float(f) => *f as i64,
                 Value::Null => 0,
-                other => panic!("expected numeric sum, got {other:?}"),
+                other => panic!("{other:?}"),
             };
             out.insert(key, (cnt, sum));
         }
         out
     }
-
     #[test]
     fn compact_proj_row_round_trips_all_supported_kinds() {
         let mut dict = TextGroupDict::default();
@@ -2563,7 +2513,7 @@ mod tests {
             &mut dict,
             &mut all_int,
         )
-        .expect("compact row");
+        .expect("");
         assert!(!all_int);
         let mut buf = [0u8; COMPACT_PROJ_ROW_BYTES];
         row.encode_into(&mut buf);
@@ -2580,12 +2530,10 @@ mod tests {
         assert!(!decoded.agg_is_int(1));
         assert_eq!(decoded.agg_as_f64(2), None);
     }
-
     #[test]
     fn stage2_projection_builds_repairs_preserves_backing_free_and_matches_exact_oracle() {
-        let dir = tempfile::tempdir().expect("stage2 fixture");
+        let dir = tempfile::tempdir().expect("");
         let rt = open_persistent_runtime(&dir, "stage2.rdb", 512 * 1024 * 1024);
-
         rt.exec(
             "CREATE TABLE accounts (id INTEGER PRIMARY KEY, tenant TEXT, balance INTEGER, payload TEXT)",
         );
@@ -2611,25 +2559,16 @@ mod tests {
                 batch.clear();
             }
         }
-        rt.checkpoint().expect("initial checkpoint");
-
-        let manager = rt
-            .db()
-            .store()
-            .get_collection("accounts")
-            .expect("accounts");
-        assert!(
-            manager.has_backing(),
-            "table must be backed after checkpoint"
-        );
-
+        rt.checkpoint().expect("");
+        let manager = rt.db().store().get_collection("accounts").expect("");
+        assert!(manager.has_backing());
         let sql =
             "SELECT tenant, COUNT(*), SUM(balance) FROM accounts GROUP BY tenant ORDER BY tenant";
         let oracle_initial = run_group_agg_map(&rt, sql);
         let stats1 = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
-            .expect("projection cache initialized");
+            .expect("");
         assert_eq!(stats1.builds, 0);
         let run2 = run_group_agg_map(&rt, sql);
         assert_eq!(run2, oracle_initial);
@@ -2640,10 +2579,7 @@ mod tests {
         assert_eq!(stats2.builds, 1);
         assert_eq!(stats2.hits, 1);
         assert!(stats2.covered_snapshot_scans >= 1);
-        assert!(
-            manager.backing_is_free(),
-            "elastic projection must never retain any Arc/Weak handle to backing.source"
-        );
+        assert!(manager.backing_is_free());
         assert!(rt.memory_accounting().elastic_accel_bytes() > 0);
         let run3 = run_group_agg_map(&rt, sql);
         assert_eq!(run3, oracle_initial);
@@ -2678,17 +2614,12 @@ mod tests {
         rt.memory_accounting()
             .shed_elastic_accelerators_under_pressure(1, Some((95, 100)), true, 0);
         assert_eq!(rt.memory_accounting().elastic_accel_bytes(), 0);
-
         let exact_oracle_after = run_group_agg_map(&rt, sql);
-        assert_eq!(
-            after_repair, exact_oracle_after,
-            "repaired projection must match exact reader 100% across UPDATE/DELETE/INSERT/NULLs"
-        );
+        assert_eq!(after_repair, exact_oracle_after);
     }
-
     #[test]
     fn stage2_projection_bypasses_edge_256mib_and_tx_local_writes_and_preserves_mvcc_snapshots() {
-        let dir_edge = tempfile::tempdir().expect("edge fixture");
+        let dir_edge = tempfile::tempdir().expect("");
         let rt_edge = open_persistent_runtime(&dir_edge, "edge.rdb", 256 * 1024 * 1024);
         rt_edge.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER, v INTEGER)");
         let mut batch = Vec::with_capacity(250);
@@ -2715,7 +2646,7 @@ mod tests {
             0
         );
         assert_eq!(rt_edge.memory_accounting().elastic_accel_bytes(), 0);
-        let dir_tx = tempfile::tempdir().expect("tx fixture");
+        let dir_tx = tempfile::tempdir().expect("");
         let rt_tx = open_persistent_runtime(&dir_tx, "tx.rdb", 512 * 1024 * 1024);
         rt_tx.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for chunk in 0..5 {
@@ -2730,7 +2661,6 @@ mod tests {
             ));
         }
         rt_tx.checkpoint().unwrap();
-
         let sql = "SELECT grp, COUNT(*), SUM(amt) FROM items GROUP BY grp ORDER BY grp";
         let _obs1 = run_group_agg_map(&rt_tx, sql);
         let before = run_group_agg_map(&rt_tx, sql);
@@ -2757,15 +2687,9 @@ mod tests {
             .memory_accounting()
             .elastic_sql_projection_stats()
             .unwrap();
-        assert!(
-            st_dense.refills >= 1,
-            "dense edit (>= 35% dirty) must refill instead of sparse-patching: {st_dense:?}"
-        );
+        assert!(st_dense.refills >= 1);
         let pool_dense = rt_tx.memory_accounting().elastic_slab_pool_stats().unwrap();
-        assert!(
-            pool_dense.tile_reuses >= 1,
-            "refill must recycle existing 64 KiB slabs: {pool_dense:?}"
-        );
+        assert!(pool_dense.tile_reuses >= 1);
         rt_tx
             .memory_accounting()
             .shed_elastic_accelerators_under_pressure(1, Some((95, 100)), true, 0);
@@ -2773,12 +2697,10 @@ mod tests {
         let dense_oracle = run_group_agg_map(&rt_tx, sql);
         assert_eq!(after_dense, dense_oracle);
     }
-
     #[test]
     fn stage2_parallel_exact_int_pushdown_min_max_dense_refill_and_reopen_parity() {
-        let dir = tempfile::tempdir().expect("stage2 parallel fixture");
+        let dir = tempfile::tempdir().expect("");
         let rt = open_persistent_runtime(&dir, "stage2_par.rdb", 1024 * 1024 * 1024);
-
         rt.exec(
             "CREATE TABLE ledger (id INTEGER PRIMARY KEY, region TEXT, amount INTEGER, pad TEXT)",
         );
@@ -2799,7 +2721,7 @@ mod tests {
                 batch.clear();
             }
         }
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         let sum_sql =
             "SELECT region, COUNT(*), SUM(amount) FROM ledger GROUP BY region ORDER BY region";
         let t_oracle_start = std::time::Instant::now();
@@ -2812,7 +2734,6 @@ mod tests {
                 .builds,
             0
         );
-
         let t_build_start = std::time::Instant::now();
         let build_res = run_group_agg_map(&rt, sum_sql);
         let build_us = t_build_start.elapsed().as_micros();
@@ -2824,7 +2745,6 @@ mod tests {
                 .builds,
             1
         );
-
         let t_hit_start = std::time::Instant::now();
         let mut hit_res = BTreeMap::new();
         for _ in 0..4 {
@@ -2845,24 +2765,20 @@ mod tests {
                 .elastic_sql_projection_stats()
                 .unwrap()
                 .builds,
-            1,
-            "aggregate_pushdown_dispatch must reuse the same cached projection generation"
+            1
         );
-
         let st = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
             .unwrap();
         assert!(st.hits >= 9);
         assert!(st.covered_snapshot_scans >= 9);
-        assert!(
-            rt.db()
-                .store()
-                .get_collection("ledger")
-                .expect("ledger")
-                .backing_is_free(),
-            "parallel cached projection must keep backing_is_free() == true"
-        );
+        assert!(rt
+            .db()
+            .store()
+            .get_collection("ledger")
+            .expect("")
+            .backing_is_free());
         eprintln!(
             "STAGE2_SHOWDOWN rows={total_rows} exact_backed_us={oracle_us} build_us={build_us} elastic_1w_us={avg_serial_us} ({:.2}x) elastic_par_us={avg_hit_us} ({:.2}x) parallel_hits={} covered_scans={} pool_stats={:?}",
             oracle_us as f64 / avg_serial_us.max(1) as f64,
@@ -2895,7 +2811,7 @@ mod tests {
         assert_eq!(mm1_map, to_map(mm2));
         assert_eq!(mm1_map, to_map(mm3));
         rt.exec("UPDATE ledger SET amount = amount + 500 WHERE id <= 20");
-        rt.checkpoint().expect("re-checkpoint");
+        rt.checkpoint().expect("");
         let after_ckpt = run_group_agg_map(&rt, sum_sql);
         assert!(
             rt.memory_accounting()
@@ -2909,7 +2825,6 @@ mod tests {
         let reopen_oracle = run_group_agg_map(&rt2, sum_sql);
         assert_eq!(after_ckpt, reopen_oracle);
     }
-
     fn sum_fallback_reasons(st: &ElasticSqlProjectionStats) -> u64 {
         st.fallback_unsupported_shape
             + st.fallback_snapshot_ineligible
@@ -2924,12 +2839,10 @@ mod tests {
             + st.fallback_unsupported_value
             + st.fallback_repair_aborted
     }
-
     #[test]
     fn m14_c5_fallback_reasons_sum_to_fallbacks_and_mvcc_gc_recovery_avoids_cliff() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let rt = open_persistent_runtime(&dir, "c5_gc_recovery.rdb", 2 * 1024 * 1024 * 1024);
-
         rt.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for start in (0..2_400i64).step_by(300) {
             let values = (start..start + 300)
@@ -2940,14 +2853,13 @@ mod tests {
                 "INSERT INTO orders (id, grp, amt) VALUES {values}"
             ));
         }
-        rt.checkpoint().expect("initial checkpoint");
-
+        rt.checkpoint().expect("");
         let sql = "SELECT grp, COUNT(*), SUM(amt) FROM orders GROUP BY grp";
         let expected = run_group_agg_map(&rt, sql);
         let st1 = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
-            .expect("stats");
+            .expect("");
         assert_eq!(st1.fallbacks, 1);
         assert_eq!(st1.fallback_warming_observations, 1);
         assert_eq!(sum_fallback_reasons(&st1), st1.fallbacks);
@@ -2956,14 +2868,14 @@ mod tests {
         let st2 = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
-            .expect("stats");
+            .expect("");
         assert_eq!(st2.builds, 1);
         assert_eq!(st2.hits, 2);
         assert_eq!(st2.serial_hits + st2.parallel_hits, st2.hits);
         assert!(st2.last_effective_workers >= 1);
         assert_eq!(sum_fallback_reasons(&st2), st2.fallbacks);
         rt.exec("UPDATE orders SET amt = amt + 5 WHERE id < 400");
-        rt.checkpoint().expect("forced checkpoint after updates");
+        rt.checkpoint().expect("");
         let rt_bg = rt.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -2978,64 +2890,47 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         });
-
         let mut post_hits = 0u64;
         for _ in 0..6 {
             let _ = run_group_agg_map(&rt, sql);
             let s = rt
                 .memory_accounting()
                 .elastic_sql_projection_stats()
-                .expect("stats");
+                .expect("");
             if s.hits > st2.hits {
                 post_hits = s.hits - st2.hits;
             }
         }
         stop.store(true, Ordering::Relaxed);
-        writer.join().expect("join writer");
+        writer.join().expect("");
         let final_agg = run_group_agg_map(&rt, sql);
         let st_final = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
-            .expect("stats");
+            .expect("");
+        assert!(st_final.invalidations >= 1);
         assert!(
-            st_final.invalidations >= 1,
-            "forced checkpoint must invalidate prior cut: {st_final:?}"
+            post_hits >= 3 && (st_final.builds + st_final.refills) >= 2 && st_final.refills >= 1
         );
-        assert!(
-            post_hits >= 3 && (st_final.builds + st_final.refills) >= 2 && st_final.refills >= 1,
-            "post-checkpoint projection must rebuild cleanly via refill without 6-query fallback cliff: post_hits={post_hits} stats={st_final:?}"
-        );
-        assert!(
-            st_final.fallbacks <= 2,
-            "post-checkpoint recovery must not fall into a multi-query fallback cliff: {st_final:?}"
-        );
-        assert_eq!(
-            sum_fallback_reasons(&st_final),
-            st_final.fallbacks,
-            "every fallback must be attributed to exactly one reason: {st_final:?}"
-        );
-        assert!(
-            rt.db()
-                .store()
-                .get_collection("orders")
-                .expect("orders")
-                .backing_is_free(),
-            "projection must keep backing_is_free() == true"
-        );
+        assert!(st_final.fallbacks <= 2);
+        assert_eq!(sum_fallback_reasons(&st_final), st_final.fallbacks);
+        assert!(rt
+            .db()
+            .store()
+            .get_collection("orders")
+            .expect("")
+            .backing_is_free());
         drop(rt);
         let rt_oracle = open_persistent_runtime(&dir, "c5_gc_recovery.rdb", 256 * 1024 * 1024);
         assert_eq!(final_agg, run_group_agg_map(&rt_oracle, sql));
     }
-
     #[test]
     fn m14_c5_cpu_only_yielding_preserves_elastic_projection_while_memory_pressure_evicts() {
         use crate::utils::hardware_governor::{
             CgroupCpuTick, HardwareGreedMode, HostPressureSample, PsiMetric,
         };
-
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let rt = open_persistent_runtime(&dir, "c5_cpu_yield.rdb", 2 * 1024 * 1024 * 1024);
-
         rt.exec("CREATE TABLE sales (id INTEGER PRIMARY KEY, grp INTEGER, amt INTEGER)");
         for start in (0..1_500i64).step_by(300) {
             let values = (start..start + 300)
@@ -3044,15 +2939,14 @@ mod tests {
                 .join(",");
             rt.exec(&format!("INSERT INTO sales (id, grp, amt) VALUES {values}"));
         }
-        rt.checkpoint().expect("checkpoint");
-
+        rt.checkpoint().expect("");
         let sql = "SELECT grp, COUNT(*), SUM(amt) FROM sales GROUP BY grp";
         let expected = run_group_agg_map(&rt, sql);
         assert_eq!(run_group_agg_map(&rt, sql), expected);
         let before = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
-            .expect("stats");
+            .expect("");
         assert_eq!(before.cached_entries, 1);
         assert_eq!(before.hits, 1);
         let gov = rt.hardware_governor();
@@ -3082,10 +2976,7 @@ mod tests {
             2.0,
         );
         assert_eq!(cpu_posture.mode, HardwareGreedMode::Yielding);
-        assert!(
-            !cpu_posture.pause_elastic_borrowing,
-            "CPU-only CFS throttling with abundant free RAM must not pause elastic borrowing"
-        );
+        assert!(!cpu_posture.pause_elastic_borrowing);
         assert!(!cpu_posture.pressure_trim_requested);
         rt.memory_accounting().apply_governor_posture(
             cpu_posture.elastic_reserve_bp,
@@ -3102,15 +2993,14 @@ mod tests {
         assert!(
             !rt.memory_accounting()
                 .elastic_slab_pool_stats()
-                .expect("slab stats")
-                .frozen,
-            "elastic slab pool must stay unfrozen under pure CPU throttling"
+                .expect("")
+                .frozen
         );
         assert_eq!(run_group_agg_map(&rt, sql), expected);
         let after_cpu = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
-            .expect("stats");
+            .expect("");
         assert_eq!(after_cpu.cached_entries, 1);
         assert_eq!(after_cpu.hits, 2);
         assert_eq!(after_cpu.pressure_evictions, 0);
@@ -3127,10 +3017,7 @@ mod tests {
             2.0,
         );
         assert_eq!(mem_posture.mode, HardwareGreedMode::Yielding);
-        assert!(
-            mem_posture.pause_elastic_borrowing,
-            "real memory pressure must pause elastic borrowing"
-        );
+        assert!(mem_posture.pause_elastic_borrowing);
         assert!(mem_posture.pressure_trim_requested);
         rt.memory_accounting().apply_governor_posture(
             mem_posture.elastic_reserve_bp,
@@ -3147,21 +3034,20 @@ mod tests {
         assert!(
             rt.memory_accounting()
                 .elastic_slab_pool_stats()
-                .expect("slab stats")
-                .frozen,
-            "real memory pressure must freeze elastic slab pool"
+                .expect("")
+                .frozen
         );
         let after_mem = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
-            .expect("stats");
+            .expect("");
         assert_eq!(after_mem.cached_entries, 0);
         assert!(after_mem.pressure_evictions >= 1);
         assert_eq!(run_group_agg_map(&rt, sql), expected);
         let after_frozen = rt
             .memory_accounting()
             .elastic_sql_projection_stats()
-            .expect("stats");
+            .expect("");
         assert!(after_frozen.fallback_admissions_paused >= 1);
         assert_eq!(sum_fallback_reasons(&after_frozen), after_frozen.fallbacks);
     }

@@ -26,7 +26,7 @@ enum ReservationAttempt {
 }
 
 fn in_memory_runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime should open in-memory")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn persistent_runtime(db: &support::TempDbFile) -> RedDBRuntime {
@@ -34,9 +34,9 @@ fn persistent_runtime(db: &support::TempDbFile) -> RedDBRuntime {
         RedDBOptions::persistent(db.path())
             .with_durability_mode(DurabilityMode::WalDurableGrouped)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-            .expect("primary-replica operational profile"),
+            .expect(""),
     )
-    .expect("persistent runtime")
+    .expect("")
 }
 
 fn setup_reservation_schema(rt: &RedDBRuntime) {
@@ -67,7 +67,7 @@ fn setup_reservation_schema(rt: &RedDBRuntime) {
 fn text(record: &reddb::storage::query::UnifiedRecord, column: &str) -> String {
     match record.get(column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -75,7 +75,7 @@ fn int(record: &reddb::storage::query::UnifiedRecord, column: &str) -> i64 {
     match record.get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer for {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -105,7 +105,6 @@ fn reserve_units(rt: &RedDBRuntime, key: &str, requested: i64) -> ReservationAtt
             units_claimed,
         };
     }
-
     let reservation_id = format!("resv-{key}");
     exec(rt, "BEGIN");
     let claimed = exec(
@@ -117,10 +116,7 @@ fn reserve_units(rt: &RedDBRuntime, key: &str, requested: i64) -> ReservationAtt
              CLAIM EXACT {requested} ORDER BY unit_id ASC RETURNING unit_id"
         ),
     );
-    assert_eq!(
-        claimed.affected_rows, requested as u64,
-        "recipe should use CLAIM EXACT so partial reservations are not committed"
-    );
+    assert_eq!(claimed.affected_rows, requested as u64);
     exec(
         rt,
         &format!(
@@ -137,7 +133,6 @@ fn reserve_units(rt: &RedDBRuntime, key: &str, requested: i64) -> ReservationAtt
         ),
     );
     exec(rt, "COMMIT");
-
     ReservationAttempt::Created {
         reservation_id,
         units_claimed: requested,
@@ -146,9 +141,9 @@ fn reserve_units(rt: &RedDBRuntime, key: &str, requested: i64) -> ReservationAtt
 
 fn store_commit_batches(wal_path: &Path) -> Vec<Vec<Vec<u8>>> {
     WalReader::open(wal_path)
-        .expect("wal opens")
+        .expect("")
         .iter()
-        .map(|record| record.expect("wal record decodes").1)
+        .map(|record| record.expect("").1)
         .filter_map(|record| match record {
             WalRecord::TxCommitBatch { actions, .. } => Some(actions),
             _ => None,
@@ -157,15 +152,15 @@ fn store_commit_batches(wal_path: &Path) -> Vec<Vec<Vec<u8>>> {
 }
 
 fn commit_batch_span_containing(wal_path: &Path, needle: &str) -> (u64, u64) {
-    let mut records = WalReader::open(wal_path).expect("wal opens").iter();
+    let mut records = WalReader::open(wal_path).expect("").iter();
     while let Some(record) = records.next() {
-        let (start, record) = record.expect("wal records decode");
+        let (start, record) = record.expect("");
         if matches!(record, WalRecord::TxCommitBatch { ref actions, .. } if batch_contains_text(actions, needle))
         {
             return (start, records.next_record_lsn());
         }
     }
-    panic!("missing commit batch containing {needle}")
+    panic!("{needle}")
 }
 
 fn action_contains_text(action: &[u8], needle: &str) -> bool {
@@ -182,7 +177,7 @@ fn batch_contains_text(actions: &[Vec<u8>], needle: &str) -> bool {
 
 fn batch_entity_payload_contains_text(actions: &[Vec<u8>], needle: &str) -> bool {
     actions.iter().any(|bytes| {
-        let action = StoreWalAction::decode(bytes).expect("store WAL action decodes");
+        let action = StoreWalAction::decode(bytes).expect("");
         match action {
             StoreWalAction::UpsertEntityRecord { record, .. } => {
                 action_contains_text(&record, needle)
@@ -197,7 +192,7 @@ fn batch_entity_payload_contains_text(actions: &[Vec<u8>], needle: &str) -> bool
 
 fn batch_mutates_collection(actions: &[Vec<u8>], expected: &str) -> bool {
     actions.iter().any(|bytes| {
-        let action = StoreWalAction::decode(bytes).expect("store WAL action decodes");
+        let action = StoreWalAction::decode(bytes).expect("");
         match action {
             StoreWalAction::UpsertEntityRecord { collection, .. }
             | StoreWalAction::DeleteEntityRecord { collection, .. }
@@ -213,35 +208,24 @@ fn tear_wal_record_at(path: &Path, record_start: u64, record_end: u64) {
         .read(true)
         .write(true)
         .open(path)
-        .expect("open wal");
-    let len = file.metadata().expect("wal metadata").len();
+        .expect("");
+    let len = file.metadata().expect("").len();
     assert!(record_end <= len && record_end > reddb_file::WAL_FILE_HEADER_BYTES as u64);
-    file.set_len(record_end - 1).expect("truncate wal");
-    file.sync_all().expect("sync truncated wal");
+    file.set_len(record_end - 1).expect("");
+    file.sync_all().expect("");
     drop(file);
-
     let mut saw_torn_record = false;
-    for item in WalReader::open(path).expect("truncated wal opens").iter() {
+    for item in WalReader::open(path).expect("").iter() {
         match item {
-            Ok((lsn, _)) => assert!(
-                lsn < record_start,
-                "the selected commit batch remained complete after truncation"
-            ),
+            Ok((lsn, _)) => assert!(lsn < record_start),
             Err(error) => {
-                assert_eq!(
-                    error.kind(),
-                    std::io::ErrorKind::UnexpectedEof,
-                    "truncated commit batch must decode as an incomplete WAL tail: {error}"
-                );
+                assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
                 saw_torn_record = true;
                 break;
             }
         }
     }
-    assert!(
-        saw_torn_record,
-        "truncated WAL must expose an incomplete tail"
-    );
+    assert!(saw_torn_record);
 }
 
 fn units_reserved_for(rt: &RedDBRuntime, key: &str) -> usize {
@@ -267,25 +251,15 @@ fn queued_work_count(rt: &RedDBRuntime) -> usize {
 
 #[test]
 fn transactions_doc_includes_canonical_reservation_recipe_without_external_coordinator() {
-    assert!(
-        TRANSACTIONS_DOC.contains("## Canonical reservation recipe"),
-        "transactions docs must include the canonical reservation recipe"
-    );
-    assert!(
-        TRANSACTIONS_DOC.contains("idempotency key"),
-        "recipe must name the application-defined idempotency key"
-    );
-    assert!(
-        !TRANSACTIONS_DOC.contains("Redis"),
-        "recipe must not present Redis as required coordination infrastructure"
-    );
+    assert!(TRANSACTIONS_DOC.contains("## Canonical reservation recipe"));
+    assert!(TRANSACTIONS_DOC.contains("idempotency key"));
+    assert!(!TRANSACTIONS_DOC.contains("Redis"));
 }
 
 #[test]
 fn reservation_recipe_claims_units_key_and_queue_work_in_one_transaction() {
     let rt = in_memory_runtime();
     setup_reservation_schema(&rt);
-
     set_current_connection_id(145601);
     let first = reserve_units(&rt, "reserve-1", 2);
     assert_eq!(
@@ -295,7 +269,6 @@ fn reservation_recipe_claims_units_key_and_queue_work_in_one_transaction() {
             units_claimed: 2,
         }
     );
-
     let retry = reserve_units(&rt, "reserve-1", 2);
     assert_eq!(
         retry,
@@ -304,14 +277,12 @@ fn reservation_recipe_claims_units_key_and_queue_work_in_one_transaction() {
             units_claimed: 2,
         }
     );
-
     assert_eq!(
         row_count(
             &rt,
             "SELECT unit_id FROM inventory_units WHERE reservation_key = 'reserve-1'"
         ),
-        2,
-        "retry must not claim duplicate resource units"
+        2
     );
     assert_eq!(
         row_count(
@@ -319,16 +290,14 @@ fn reservation_recipe_claims_units_key_and_queue_work_in_one_transaction() {
             "SELECT reservation_id FROM reservation_idempotency \
              WHERE idempotency_key = 'reserve-1'"
         ),
-        1,
-        "retry must not create a duplicate idempotency outcome"
+        1
     );
     assert_eq!(
         exec(&rt, "QUEUE PEEK reservation_work 10")
             .result
             .records
             .len(),
-        1,
-        "retry must not enqueue duplicate downstream work"
+        1
     );
     clear_current_connection_id();
 }
@@ -337,7 +306,6 @@ fn reservation_recipe_claims_units_key_and_queue_work_in_one_transaction() {
 fn reservation_rollback_discards_claim_key_and_queue_work() {
     let rt = in_memory_runtime();
     setup_reservation_schema(&rt);
-
     set_current_connection_id(145602);
     exec(&rt, "BEGIN");
     exec(
@@ -359,14 +327,12 @@ fn reservation_rollback_discards_claim_key_and_queue_work() {
          {kind: 'reservation_claimed', reservation_id: 'resv-rollback-key'}",
     );
     exec(&rt, "ROLLBACK");
-
     assert_eq!(
         row_count(
             &rt,
             "SELECT unit_id FROM inventory_units WHERE reservation_key = 'rollback-key'"
         ),
-        0,
-        "rollback must remove claimed resource state"
+        0
     );
     assert_eq!(
         row_count(
@@ -374,16 +340,14 @@ fn reservation_rollback_discards_claim_key_and_queue_work() {
             "SELECT reservation_id FROM reservation_idempotency \
              WHERE idempotency_key = 'rollback-key'"
         ),
-        0,
-        "rollback must remove the idempotency outcome"
+        0
     );
     assert_eq!(
         exec(&rt, "QUEUE PEEK reservation_work 10")
             .result
             .records
             .len(),
-        0,
-        "rollback must remove queued downstream work"
+        0
     );
     clear_current_connection_id();
 }
@@ -392,11 +356,9 @@ fn reservation_rollback_discards_claim_key_and_queue_work() {
 fn reservation_commit_has_no_wal_prefix_with_claim_without_key_or_work() {
     let db = support::temp_db_file("transactional-reservation-recipe");
     let wal_path = reddb_file::unified_wal_path(db.path());
-
     let rt = persistent_runtime(&db);
     setup_reservation_schema(&rt);
     let before_batches = store_commit_batches(&wal_path).len();
-
     set_current_connection_id(145603);
     let outcome = reserve_units(&rt, "reserve-wal", 1);
     assert_eq!(
@@ -407,7 +369,6 @@ fn reservation_commit_has_no_wal_prefix_with_claim_without_key_or_work() {
         }
     );
     clear_current_connection_id();
-
     let batches = store_commit_batches(&wal_path);
     let new_batches = &batches[before_batches..];
     let reservation_batch = new_batches
@@ -417,25 +378,24 @@ fn reservation_commit_has_no_wal_prefix_with_claim_without_key_or_work() {
                 && batch_mutates_collection(actions, "inventory_units")
         })
         .next()
-        .expect("the reservation transaction must create a durable commit batch");
-    assert!(
-        batch_mutates_collection(reservation_batch, "inventory_units"),
-        "commit batch must include the claimed resource table"
-    );
-    assert!(
-        batch_mutates_collection(reservation_batch, "reservation_idempotency"),
-        "commit batch must include the idempotency key table"
-    );
-    assert!(
-        batch_mutates_collection(reservation_batch, "reservation_work"),
-        "commit batch must include downstream queue work"
-    );
+        .expect("");
+    assert!(batch_mutates_collection(
+        reservation_batch,
+        "inventory_units"
+    ));
+    assert!(batch_mutates_collection(
+        reservation_batch,
+        "reservation_idempotency"
+    ));
+    assert!(batch_mutates_collection(
+        reservation_batch,
+        "reservation_work"
+    ));
 }
 
 #[test]
 fn reservation_commit_recovers_all_three_effects_after_reopen() {
     let db = support::temp_db_file("transactional-reservation-recipe-recover");
-
     {
         let rt = persistent_runtime(&db);
         setup_reservation_schema(&rt);
@@ -453,21 +413,12 @@ fn reservation_commit_recovers_all_three_effects_after_reopen() {
     {
         let rt = persistent_runtime(&db);
         set_current_connection_id(145607);
-        assert_eq!(
-            units_reserved_for(&rt, "reserve-durable"),
-            2,
-            "recovery must expose every claimed resource unit"
-        );
+        assert_eq!(units_reserved_for(&rt, "reserve-durable"), 2);
         assert_eq!(
             existing_reservation(&rt, "reserve-durable"),
-            Some(("resv-reserve-durable".to_string(), 2)),
-            "recovery must expose the idempotency key outcome"
+            Some(("resv-reserve-durable".to_string(), 2))
         );
-        assert_eq!(
-            queued_work_count(&rt),
-            1,
-            "recovery must expose the queued downstream work"
-        );
+        assert_eq!(queued_work_count(&rt), 1);
         clear_current_connection_id();
     }
 }
@@ -477,14 +428,12 @@ fn torn_reservation_commit_batch_recovers_none_of_the_three_effects() {
     let db = support::temp_db_file("transactional-reservation-recipe-torn");
     let stable_db_image = db.path().with_extension("stable-copy");
     let wal_path = reddb_file::unified_wal_path(db.path());
-
     {
         let rt = persistent_runtime(&db);
         setup_reservation_schema(&rt);
-        rt.checkpoint().expect("checkpoint stable prefix");
+        rt.checkpoint().expect("");
     }
-    std::fs::copy(db.path(), &stable_db_image).expect("copy stable db image");
-
+    std::fs::copy(db.path(), &stable_db_image).expect("");
     {
         let rt = persistent_runtime(&db);
         set_current_connection_id(145608);
@@ -500,33 +449,16 @@ fn torn_reservation_commit_batch_recovers_none_of_the_three_effects() {
     }
     let (reservation_record_start, reservation_record_end) =
         commit_batch_span_containing(&wal_path, "reserve-crash");
-    std::fs::copy(&stable_db_image, db.path()).expect("restore stable db image");
+    std::fs::copy(&stable_db_image, db.path()).expect("");
     let _ = std::fs::remove_file(&stable_db_image);
     tear_wal_record_at(&wal_path, reservation_record_start, reservation_record_end);
-
     {
         let rt = persistent_runtime(&db);
         set_current_connection_id(145609);
-        assert_eq!(
-            units_reserved_for(&rt, "reserve-crash"),
-            0,
-            "torn commit must leave the resource unreserved"
-        );
-        assert_eq!(
-            available_unit_count(&rt),
-            3,
-            "every unit must remain available after a torn reservation commit"
-        );
-        assert_eq!(
-            existing_reservation(&rt, "reserve-crash"),
-            None,
-            "torn commit must leave the idempotency key absent"
-        );
-        assert_eq!(
-            queued_work_count(&rt),
-            0,
-            "torn commit must emit no downstream queue work"
-        );
+        assert_eq!(units_reserved_for(&rt, "reserve-crash"), 0);
+        assert_eq!(available_unit_count(&rt), 3);
+        assert_eq!(existing_reservation(&rt, "reserve-crash"), None);
+        assert_eq!(queued_work_count(&rt), 0);
         clear_current_connection_id();
     }
 }

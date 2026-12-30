@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Verified, persistent-connection KV diagnostics; no competitor-lead claims."""
-
 import argparse
 import concurrent.futures
 import hashlib
@@ -15,10 +14,8 @@ import threading
 import time
 import zlib
 from pathlib import Path
-
 class ProtocolError(RuntimeError):
     pass
-
 def artifact_state(path):
     """Read quiescent V2 superblock telemetry; not a full integrity check.
 
@@ -54,15 +51,12 @@ def artifact_state(path):
             remaining -= len(chunk)
     state["snapshot_sha256"] = digest.hexdigest()
     return state
-
 def payload(index, size, generation=0):
     token = hashlib.sha256(f"{generation}:{index}".encode()).hexdigest()
     return (token * math.ceil(size / len(token)))[:size]
-
 def percentile(values, fraction):
     ordered = sorted(values)
     return ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]
-
 class RespClient:
     def __init__(self, host, port, collection, fence_writes=False):
         self.socket = socket.create_connection((host, port), timeout=30)
@@ -70,11 +64,9 @@ class RespClient:
         self.reader = self.socket.makefile("rb")
         self.collection = collection
         self.fence_writes = fence_writes
-
     def close(self):
         self.reader.close()
         self.socket.close()
-
     @staticmethod
     def encode(parts):
         result = [f"*{len(parts)}\r\n".encode()]
@@ -82,11 +74,9 @@ class RespClient:
             raw = str(part).encode()
             result.extend((f"${len(raw)}\r\n".encode(), raw, b"\r\n"))
         return b"".join(result)
-
     def command(self, *parts):
         self.socket.sendall(self.encode(parts))
         return self.read()
-
     def read(self, depth=0):
         if depth > 8:
             raise ProtocolError("RESP nesting limit exceeded")
@@ -116,7 +106,6 @@ class RespClient:
                 raise ProtocolError("invalid RESP array size")
             return [self.read(depth + 1) for _ in range(count)]
         raise ProtocolError(f"unsupported RESP prefix {prefix!r}")
-
     def batch(self, operation, indices, size, generation=0):
         commands = []
         expected = []
@@ -133,7 +122,6 @@ class RespClient:
             actual = self.read()
             if actual != value:
                 raise ProtocolError(f"incorrect {operation} response: {actual!r}")
-
 class RedClient:
     def __init__(self, host, port, collection, query=False):
         self.connection = http.client.HTTPConnection(host, port, timeout=30)
@@ -141,10 +129,8 @@ class RedClient:
         self.connection.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.collection = collection
         self.query = query
-
     def close(self):
         self.connection.close()
-
     def request(self, method, path, body=None):
         data = None if body is None else json.dumps(body).encode()
         self.connection.request(method, path, data, {"Content-Type": "application/json"})
@@ -156,7 +142,6 @@ class RedClient:
         if result.get("ok") is False or "error" in result:
             raise ProtocolError(f"query error: {result}")
         return result
-
     def batch(self, operation, indices, size, generation=0):
         if len(indices) > 1:
             return self.pipeline(operation, indices, size, generation)
@@ -176,21 +161,16 @@ class RedClient:
                                   None if operation == "get" else {"value": value})
             if operation == "get" and result.get("value") != value:
                 raise ProtocolError(f"incorrect REST readback: {result}")
-
     def pipeline(self, operation, indices, size, generation):
         class SharedReader:
             def __init__(self, reader):
                 self.reader = reader
-
             def makefile(self, *args, **kwargs):
                 return self
-
             def __getattr__(self, name):
                 return getattr(self.reader, name)
-
             def close(self):
                 pass
-
         requests = []
         for index in indices:
             value = payload(index, size, generation)
@@ -225,16 +205,13 @@ class RedClient:
                         result = rows[0]["values"]
                     if result.get("value") != payload(index, size, generation):
                         raise ProtocolError(f"incorrect pipelined readback: {result}")
-
 def client(args):
     if args.engine.startswith("reddb"):
         return RedClient(args.host, args.port, args.collection, args.engine == "reddb-query")
     return RespClient(args.host, args.port, args.collection, args.fence_writes)
-
 def verify(args, generations=None, indices=None):
     indices = range(args.keys) if indices is None else sorted(set(indices))
     workers = min(args.verification_workers, len(indices))
-
     def check(partition):
         connection = client(args)
         try:
@@ -243,7 +220,6 @@ def verify(args, generations=None, indices=None):
                 connection.batch("get", [index], args.value_bytes, generation)
         finally:
             connection.close()
-
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [executor.submit(check, indices[worker::workers]) for worker in range(workers)]
         for future in futures:
@@ -254,7 +230,6 @@ def verify(args, generations=None, indices=None):
         digest.update(f"k{index}\0{payload(index, args.value_bytes, generation)}\n".encode())
     return {"keys_checked": len(indices), "expected_sha256": digest.hexdigest(),
             "verification_workers": workers}
-
 def prepare(args):
     connection = client(args)
     try:
@@ -263,13 +238,11 @@ def prepare(args):
     finally:
         connection.close()
     return verify(args)
-
 def measure(args, round_index, generations):
     clock = {}
     barrier = threading.Barrier(args.workers + 1, timeout=60,
                                 action=lambda: clock.update(start=time.perf_counter(),
                                                             unix_ms=int(time.time() * 1000)))
-
     def worker(worker_index):
         connection = client(args)
         try:
@@ -296,7 +269,6 @@ def measure(args, round_index, generations):
             raise
         finally:
             connection.close()
-
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as executor:
         futures = [executor.submit(worker, index) for index in range(args.workers)]
         try:
@@ -320,7 +292,6 @@ def measure(args, round_index, generations):
         "batch_p999_us": percentile(latencies, .999),
         "batch_max_us": max(latencies, default=0), "errors": 0,
     }
-
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--engine", choices=["reddb-rest", "reddb-query", "redis", "kividb"], required=True)
@@ -373,7 +344,6 @@ def arguments():
     if not args.collection.replace("_", "").isalnum() or not args.collection[0].isalpha():
         parser.error("collection must be an unquoted identifier")
     return args
-
 def main():
     args = arguments()
     result = {
@@ -436,6 +406,5 @@ def main():
     finally:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-
 if __name__ == "__main__":
     main()

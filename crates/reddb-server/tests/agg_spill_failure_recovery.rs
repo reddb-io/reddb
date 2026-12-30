@@ -7,23 +7,21 @@ use reddb_server::storage::query::executors::agg_spill::{
 };
 
 fn batches(limit: usize) -> (tempfile::TempDir, SpilledHashAgg<u64, CountState>) {
-    let directory = tempfile::tempdir().expect("private spill directory");
+    let directory = tempfile::tempdir().expect("");
     let mut aggregation = SpilledHashAgg::new(directory.path(), limit, 1);
     for key in 1..=3 {
-        aggregation
-            .accumulate(key, CountState(key))
-            .expect("accumulate");
-        aggregation.spill_partition().expect("write batch");
+        aggregation.accumulate(key, CountState(key)).expect("");
+        aggregation.spill_partition().expect("");
     }
     (directory, aggregation)
 }
 
 fn assert_no_owned_files(directory: &std::path::Path) {
     let entries: Vec<_> = std::fs::read_dir(directory)
-        .expect("read private directory")
-        .map(|entry| entry.expect("directory entry").file_name())
+        .expect("")
+        .map(|entry| entry.expect("").file_name())
         .collect();
-    assert!(entries.is_empty(), "owned spill files remain: {entries:?}");
+    assert!(entries.is_empty());
 }
 
 #[test]
@@ -43,40 +41,25 @@ fn truncated_batches_are_errors_and_release_all_owned_files() {
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(directory.path().join("spill_0.bin"))
-            .expect("owned first batch");
-        file.set_len(length).expect("truncate private batch");
+            .expect("");
+        file.set_len(length).expect("");
         drop(file);
-        assert!(
-            aggregation.drain().is_err(),
-            "truncation to {length} bytes must not lose an acknowledged group silently"
-        );
+        assert!(aggregation.drain().is_err());
         assert_no_owned_files(directory.path());
     }
 }
 
 #[test]
 fn primitive_codecs_distinguish_empty_input_from_partial_headers() {
-    assert_eq!(u64::decode(&mut &[][..]).expect("clean EOF"), None);
-    assert_eq!(String::decode(&mut &[][..]).expect("clean EOF"), None);
+    assert_eq!(u64::decode(&mut &[][..]).expect(""), None);
+    assert_eq!(String::decode(&mut &[][..]).expect(""), None);
     for length in 1..8 {
-        assert!(
-            u64::decode(&mut &vec![0_u8; length][..]).is_err(),
-            "partial u64 header {length}"
-        );
-        assert!(
-            i64::decode(&mut &vec![0_u8; length][..]).is_err(),
-            "partial i64 header {length}"
-        );
-        assert!(
-            f64::decode(&mut &vec![0_u8; length][..]).is_err(),
-            "partial f64 header {length}"
-        );
+        assert!(u64::decode(&mut &vec![0_u8; length][..]).is_err());
+        assert!(i64::decode(&mut &vec![0_u8; length][..]).is_err());
+        assert!(f64::decode(&mut &vec![0_u8; length][..]).is_err());
     }
     for length in 1..4 {
-        assert!(
-            String::decode(&mut &vec![0_u8; length][..]).is_err(),
-            "partial string header {length}"
-        );
+        assert!(String::decode(&mut &vec![0_u8; length][..]).is_err());
     }
 }
 
@@ -100,7 +83,6 @@ impl SpillCodec for FlakyState {
         }
         self.value.encode(writer)
     }
-
     fn decode<R: Read>(reader: &mut R) -> Result<Option<Self>, SpillError> {
         Ok(u64::decode(reader)?.map(|value| Self {
             value,
@@ -118,7 +100,7 @@ impl SpillCodec for FlakyState {
 
 #[test]
 fn failed_encode_removes_partial_file_before_aggregation_drop() {
-    let directory = tempfile::tempdir().expect("private directory");
+    let directory = tempfile::tempdir().expect("");
     let mut aggregation = SpilledHashAgg::new(directory.path(), 1024, 1);
     aggregation
         .accumulate(
@@ -128,7 +110,7 @@ fn failed_encode_removes_partial_file_before_aggregation_drop() {
                 fail: Arc::new(AtomicBool::new(true)),
             },
         )
-        .expect("accumulate");
+        .expect("");
     assert!(aggregation.spill_partition().is_err());
     assert_no_owned_files(directory.path());
     drop(aggregation);
@@ -137,7 +119,7 @@ fn failed_encode_removes_partial_file_before_aggregation_drop() {
 
 #[test]
 fn failed_spill_preserves_groups_for_an_exact_retry() {
-    let directory = tempfile::tempdir().expect("private directory");
+    let directory = tempfile::tempdir().expect("");
     let fail = Arc::new(AtomicBool::new(true));
     let mut aggregation = SpilledHashAgg::new(directory.path(), 1024, 1);
     aggregation
@@ -148,62 +130,51 @@ fn failed_spill_preserves_groups_for_an_exact_retry() {
                 fail: Arc::clone(&fail),
             },
         )
-        .expect("accumulate");
+        .expect("");
     assert!(aggregation.spill_partition().is_err());
-    assert_eq!(
-        aggregation.in_memory_groups(),
-        1,
-        "failure must preserve the pre-spill group"
-    );
+    assert_eq!(aggregation.in_memory_groups(), 1);
     fail.store(false, Ordering::Relaxed);
-    aggregation.spill_partition().expect("retry encoding");
-    let merged = aggregation.drain().expect("merge retried spill");
+    aggregation.spill_partition().expect("");
+    let merged = aggregation.drain().expect("");
     assert_eq!(merged.len(), 1);
-    assert_eq!(merged.get(&7).expect("original key").value, 5);
+    assert_eq!(merged.get(&7).expect("").value, 5);
     assert_no_owned_files(directory.path());
 }
 
 #[test]
 fn failed_exclusive_create_preserves_a_file_the_aggregation_does_not_own() {
-    let directory = tempfile::tempdir().expect("private directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("spill_0.bin");
-    std::fs::write(&path, b"preexisting-file").expect("fixture collision");
+    std::fs::write(&path, b"preexisting-file").expect("");
     let mut aggregation = SpilledHashAgg::new(directory.path(), 1024, 1);
-    aggregation
-        .accumulate(7_u64, CountState(5))
-        .expect("accumulate");
+    aggregation.accumulate(7_u64, CountState(5)).expect("");
     assert!(aggregation.spill_partition().is_err());
     drop(aggregation);
-    assert_eq!(
-        std::fs::read(&path).expect("unowned file remains"),
-        b"preexisting-file"
-    );
+    assert_eq!(std::fs::read(&path).expect(""), b"preexisting-file");
 }
 
 #[test]
 fn repeated_failures_and_successes_reuse_one_directory_without_growth() {
-    let directory = tempfile::tempdir().expect("reused private directory");
+    let directory = tempfile::tempdir().expect("");
     for cycle in 0..120 {
         let limit = if cycle % 3 == 0 { 8 } else { 64 };
         let mut aggregation = SpilledHashAgg::new(directory.path(), limit, 1);
         for key in 1_u64..=3 {
-            aggregation
-                .accumulate(key, CountState(key))
-                .expect("new group");
-            aggregation.spill_partition().expect("owned batch");
+            aggregation.accumulate(key, CountState(key)).expect("");
+            aggregation.spill_partition().expect("");
         }
         if cycle % 3 == 1 {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(directory.path().join("spill_0.bin"))
-                .expect("owned batch")
+                .expect("")
                 .set_len(11)
-                .expect("inject interrupted state");
+                .expect("");
         }
         match cycle % 3 {
-            0 | 1 => assert!(aggregation.drain().is_err(), "fault cycle {cycle}"),
+            0 | 1 => assert!(aggregation.drain().is_err()),
             _ => {
-                let groups = aggregation.drain().expect("successful merge");
+                let groups = aggregation.drain().expect("");
                 assert_eq!(groups.len(), 3);
                 assert_eq!(groups.values().map(|state| state.0).sum::<u64>(), 6);
             }
@@ -249,18 +220,16 @@ fn partition_drain_handles_both_streamed_and_buffered_keys() {
 
 #[test]
 fn partition_drain_merges_each_key_once_across_batches_and_residual() {
-    let directory = tempfile::tempdir().expect("private spill");
+    let directory = tempfile::tempdir().expect("");
     let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
     for batch in 1..=4 {
         for key in 0..128 {
             if key == 0 || (key + batch) % 3 != 0 {
-                aggregation
-                    .accumulate(key, CountState(batch))
-                    .expect("accumulate");
+                aggregation.accumulate(key, CountState(batch)).expect("");
             }
         }
         if batch < 4 {
-            aggregation.spill_partition().expect("write batch");
+            aggregation.spill_partition().expect("");
         }
     }
     let mut seen = std::collections::HashMap::new();
@@ -269,13 +238,13 @@ fn partition_drain_merges_each_key_once_across_batches_and_residual() {
             128,
             |groups| {
                 for (key, count) in groups {
-                    assert!(seen.insert(key, count.0).is_none(), "duplicate group {key}");
+                    assert!(seen.insert(key, count.0).is_none());
                 }
                 Ok(())
             },
             std::convert::identity,
         )
-        .expect("drain partitioned groups");
+        .expect("");
     assert_eq!(seen.len(), 128);
     for key in 0..128 {
         let expected: u64 = (1..=4)
@@ -288,14 +257,12 @@ fn partition_drain_merges_each_key_once_across_batches_and_residual() {
 
 #[test]
 fn partition_drain_releases_files_when_merge_exceeds_its_limit() {
-    let directory = tempfile::tempdir().expect("private spill");
+    let directory = tempfile::tempdir().expect("");
     let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
     for key in 0_u64..128 {
-        aggregation
-            .accumulate(key, CountState(1))
-            .expect("accumulate");
+        aggregation.accumulate(key, CountState(1)).expect("");
     }
-    aggregation.spill_partition().expect("write batch");
+    aggregation.spill_partition().expect("");
     let result = aggregation.try_drain_partitions(1, |_| Ok(()), std::convert::identity);
     assert!(matches!(
         result,
@@ -306,25 +273,21 @@ fn partition_drain_releases_files_when_merge_exceeds_its_limit() {
 
 #[test]
 fn partition_drain_preserves_the_float_fold_order() {
-    let directory = tempfile::tempdir().expect("private spill");
+    let directory = tempfile::tempdir().expect("");
     let mut aggregation = SpilledHashAgg::new(directory.path(), 4096, 1);
     for value in [-1e16_f64, 1.0] {
-        aggregation
-            .accumulate(7_u64, SumState(value))
-            .expect("partial sum");
-        aggregation.spill_partition().expect("write batch");
+        aggregation.accumulate(7_u64, SumState(value)).expect("");
+        aggregation.spill_partition().expect("");
     }
-    aggregation
-        .accumulate(7, SumState(1e16))
-        .expect("residual sum");
-    let groups = aggregation.drain().expect("merge partial sums");
-    assert_eq!(groups[&7].0, 1.0, "residual, first batch, second batch");
+    aggregation.accumulate(7, SumState(1e16)).expect("");
+    let groups = aggregation.drain().expect("");
+    assert_eq!(groups[&7].0, 1.0);
     assert_no_owned_files(directory.path());
 }
 
 #[test]
 fn partition_drain_budgets_decoding_per_input_range() {
-    let directory = tempfile::tempdir().expect("private spill");
+    let directory = tempfile::tempdir().expect("");
     let mut aggregation = SpilledHashAgg::new(directory.path(), 48, 1);
     let fail = Arc::new(AtomicBool::new(false));
     for value in [5, 6] {
@@ -336,8 +299,8 @@ fn partition_drain_budgets_decoding_per_input_range() {
                     fail: Arc::clone(&fail),
                 },
             )
-            .expect("partial state");
-        aggregation.spill_partition().expect("write batch");
+            .expect("");
+        aggregation.spill_partition().expect("");
     }
     aggregation
         .try_drain_partitions(
@@ -349,7 +312,7 @@ fn partition_drain_budgets_decoding_per_input_range() {
             },
             std::convert::identity,
         )
-        .expect("each range fits the decode budget, and their key merges in place");
+        .expect("");
     assert_no_owned_files(directory.path());
 }
 
@@ -379,29 +342,26 @@ fn decoders_accept_short_reads_and_interrupted_reads_without_losing_records() {
         interrupt: true,
     };
     assert_eq!(
-        u64::decode(&mut reader).expect("complete short reads"),
+        u64::decode(&mut reader).expect(""),
         Some(0x0102_0304_0506_0708)
     );
-    assert_eq!(u64::decode(&mut reader).expect("clean EOF"), None);
+    assert_eq!(u64::decode(&mut reader).expect(""), None);
     let mut reader = ShortReader {
         bytes: &encoded[..7],
         interrupt: true,
     };
     assert!(u64::decode(&mut reader).is_err());
     let mut encoded = Vec::new();
-    "abc"
-        .to_string()
-        .encode(&mut encoded)
-        .expect("string record");
+    "abc".to_string().encode(&mut encoded).expect("");
     let mut reader = ShortReader {
         bytes: &encoded,
         interrupt: true,
     };
     assert_eq!(
-        String::decode(&mut reader).expect("string short reads"),
+        String::decode(&mut reader).expect(""),
         Some("abc".to_string())
     );
-    assert_eq!(String::decode(&mut reader).expect("string EOF"), None);
+    assert_eq!(String::decode(&mut reader).expect(""), None);
 }
 
 #[test]
@@ -411,7 +371,7 @@ fn length_admission_precedes_string_allocation_and_rejects_count_overflow() {
     let prefix = 100_000_u32.to_le_bytes();
     let error = String::decode_with_budget(&mut &prefix[..], &mut budget)
         .expect_err("oversized string length");
-    assert!(error.to_string().contains("allocation limit"), "{error}");
+    assert!(error.to_string().contains("allocation limit"));
     assert_eq!(budget.remaining_bytes(), 4096);
     assert!(budget.charge_elements::<u64>(usize::MAX).is_err());
     assert_eq!(budget.remaining_bytes(), 4096);
@@ -429,20 +389,18 @@ fn spill_drain_does_not_fall_back_to_an_unbounded_custom_decoder() {
             1_u64.encode(writer)
         }
         fn decode<R: Read>(_reader: &mut R) -> Result<Option<Self>, SpillError> {
-            panic!("unbounded legacy decoder must not run")
+            panic!()
         }
     }
-    let directory = tempfile::tempdir().expect("private legacy spill");
+    let directory = tempfile::tempdir().expect("");
     let mut aggregation = SpilledHashAgg::new(directory.path(), 1024, 1);
-    aggregation
-        .accumulate(1_u64, LegacyState)
-        .expect("accumulate");
-    aggregation.spill_partition().expect("encode legacy state");
+    aggregation.accumulate(1_u64, LegacyState).expect("");
+    aggregation.spill_partition().expect("");
     match aggregation.drain() {
         Err(SpillError::Codec(message)) => {
-            assert!(message.contains("bounded spill decoding"), "{message}")
+            assert!(message.contains("bounded spill decoding"))
         }
-        _ => panic!("unsupported bounded codec must fail before invoking the legacy decoder"),
+        _ => panic!(),
     }
     assert_no_owned_files(directory.path());
 }

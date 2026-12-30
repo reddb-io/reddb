@@ -1,10 +1,11 @@
 use super::*;
+use crate::application::serverless_payload::{DeploymentProfileToken, ServerlessWarmupScopeToken};
+use crate::storage::unified::devx::PhysicalAuthorityStatus;
 
 impl GrpcRuntime {
     pub(crate) fn resolve_auth(&self, metadata: &MetadataMap) -> AuthResult {
         self.resolve_auth_with_identity(metadata).result
     }
-
     pub(crate) fn resolve_auth_with_identity(&self, metadata: &MetadataMap) -> ResolvedGrpcAuth {
         let token = grpc_token(metadata);
         if let Some(token_str) = token {
@@ -74,7 +75,6 @@ impl GrpcRuntime {
                 };
             }
         }
-
         if self.oauth_validator().is_some() {
             return ResolvedGrpcAuth {
                 result: AuthResult::Denied(if token.is_some() {
@@ -90,11 +90,9 @@ impl GrpcRuntime {
             identity: None,
         }
     }
-
     pub(crate) fn oauth_validator(&self) -> Option<std::sync::Arc<crate::auth::OAuthValidator>> {
         self.oauth_validator.clone()
     }
-
     pub(crate) async fn replicated_write<T: Send + 'static>(
         &self,
         write: impl FnOnce() -> Result<T, Status> + Send + 'static,
@@ -108,7 +106,6 @@ impl GrpcRuntime {
             .map_err(|err| Status::deadline_exceeded(err.to_string()))?;
         Ok(reply)
     }
-
     pub(crate) fn start_graph_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -124,7 +121,6 @@ impl GrpcRuntime {
             .map(|_| ())
             .map_err(to_status)
     }
-
     pub(crate) fn complete_graph_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -136,7 +132,6 @@ impl GrpcRuntime {
             .map(|_| ())
             .map_err(to_status)
     }
-
     pub(crate) fn fail_graph_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -235,7 +230,6 @@ pub(crate) fn grpc_token(metadata: &MetadataMap) -> Option<&str> {
             return Some(value[prefix.len()..].trim());
         }
     }
-
     metadata.get("x-reddb-token")?.to_str().ok()
 }
 
@@ -316,27 +310,23 @@ pub(crate) fn grpc_parse_serverless_reclaim_operations(
 pub(crate) fn grpc_parse_serverless_warmup_scopes(
     payload: &JsonValue,
 ) -> Result<Vec<GrpcServerlessWarmupScope>, String> {
-    crate::application::serverless_payload::parse_serverless_warmup_scopes(payload).map(
-        |scopes| {
-            scopes
-                .into_iter()
-                .map(|scope| match scope {
-                    crate::application::serverless_payload::ServerlessWarmupScopeToken::Indexes => {
-                        GrpcServerlessWarmupScope::Indexes
-                    }
-                    crate::application::serverless_payload::ServerlessWarmupScopeToken::GraphProjections => {
-                        GrpcServerlessWarmupScope::GraphProjections
-                    }
-                    crate::application::serverless_payload::ServerlessWarmupScopeToken::AnalyticsJobs => {
-                        GrpcServerlessWarmupScope::AnalyticsJobs
-                    }
-                    crate::application::serverless_payload::ServerlessWarmupScopeToken::NativeArtifacts => {
-                        GrpcServerlessWarmupScope::NativeArtifacts
-                    }
-                })
-                .collect()
-        },
-    )
+    crate::application::serverless_payload::parse_serverless_warmup_scopes(payload).map(|scopes| {
+        scopes
+            .into_iter()
+            .map(|scope| match scope {
+                ServerlessWarmupScopeToken::Indexes => GrpcServerlessWarmupScope::Indexes,
+                ServerlessWarmupScopeToken::GraphProjections => {
+                    GrpcServerlessWarmupScope::GraphProjections
+                }
+                ServerlessWarmupScopeToken::AnalyticsJobs => {
+                    GrpcServerlessWarmupScope::AnalyticsJobs
+                }
+                ServerlessWarmupScopeToken::NativeArtifacts => {
+                    GrpcServerlessWarmupScope::NativeArtifacts
+                }
+            })
+            .collect()
+    })
 }
 
 pub(crate) fn grpc_serverless_readiness_summary_to_json(
@@ -344,7 +334,7 @@ pub(crate) fn grpc_serverless_readiness_summary_to_json(
     write_ready: bool,
     repair_ready: bool,
     health: &crate::health::HealthReport,
-    authority: &crate::storage::unified::devx::PhysicalAuthorityStatus,
+    authority: &PhysicalAuthorityStatus,
 ) -> JsonValue {
     crate::presentation::serverless_json::serverless_readiness_summary_json(
         query_ready,
@@ -367,15 +357,9 @@ pub(crate) enum GrpcDeploymentProfile {
 pub(crate) fn grpc_deployment_profile_from_token(value: &str) -> Option<GrpcDeploymentProfile> {
     crate::application::serverless_payload::deployment_profile_from_token(value).map(|profile| {
         match profile {
-            crate::application::serverless_payload::DeploymentProfileToken::Embedded => {
-                GrpcDeploymentProfile::Embedded
-            }
-            crate::application::serverless_payload::DeploymentProfileToken::Server => {
-                GrpcDeploymentProfile::Server
-            }
-            crate::application::serverless_payload::DeploymentProfileToken::Serverless => {
-                GrpcDeploymentProfile::Serverless
-            }
+            DeploymentProfileToken::Embedded => GrpcDeploymentProfile::Embedded,
+            DeploymentProfileToken::Server => GrpcDeploymentProfile::Server,
+            DeploymentProfileToken::Serverless => GrpcDeploymentProfile::Serverless,
         }
     })
 }

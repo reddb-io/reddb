@@ -43,7 +43,6 @@ impl LivePlacementTelemetryHub {
             )),
         }
     }
-
     pub fn record_passive_peer_rtt(
         &self,
         local_region: &str,
@@ -64,7 +63,6 @@ impl LivePlacementTelemetryHub {
             let _ = matrix.observe_passive_rtt(local, peer, rtt_ms, now_ms);
         }
     }
-
     pub fn record_range_write(
         &self,
         collection: &str,
@@ -83,7 +81,6 @@ impl LivePlacementTelemetryHub {
         let _ = collector.roll_window(now_ms);
         let _ = collector.record_write(collection, &range_key, origin_region, count);
     }
-
     pub fn record_range_fresh_read(
         &self,
         collection: &str,
@@ -102,7 +99,6 @@ impl LivePlacementTelemetryHub {
         let _ = collector.roll_window(now_ms);
         let _ = collector.record_fresh_read(collection, &range_key, origin_region, count);
     }
-
     pub fn record_range_wan_bytes(
         &self,
         collection: &str,
@@ -120,7 +116,6 @@ impl LivePlacementTelemetryHub {
         let _ = collector.roll_window(now_ms);
         let _ = collector.record_wan_bytes(collection, &range_key, intra_bytes, cross_bytes);
     }
-
     pub fn roll_and_evict(&self, now_ms: u64) {
         {
             let mut collector = self.demand.lock();
@@ -131,7 +126,6 @@ impl LivePlacementTelemetryHub {
             let _ = matrix.evict_stale(now_ms, DEFAULT_RTT_SAMPLE_MAX_AGE_MS);
         }
     }
-
     pub fn build_advice_json(
         &self,
         now_ms: u64,
@@ -143,7 +137,6 @@ impl LivePlacementTelemetryHub {
         let normalized_filter = collection_filter
             .map(str::trim)
             .filter(|filter| !filter.is_empty());
-
         let mut filtered_ranges: Vec<RangePlacementState> = ranges
             .iter()
             .filter(|range| normalized_filter.is_none_or(|filter| range.collection == filter))
@@ -154,7 +147,6 @@ impl LivePlacementTelemetryHub {
                 .cmp(&right.collection)
                 .then_with(|| left.range_id.cmp(&right.range_id))
         });
-
         let demand_snapshot = {
             let mut collector = self.demand.lock();
             let _ = collector.roll_window(now_ms);
@@ -169,7 +161,6 @@ impl LivePlacementTelemetryHub {
             rtt_snapshot.is_passive_only(),
             "invariant: live placement RTT matrix must remain passive_only"
         );
-
         let mut effective_config = config.unwrap_or_default();
         effective_config.auto_apply = false;
         let advisor = PlacementAdvisor::new(effective_config.clone());
@@ -177,7 +168,6 @@ impl LivePlacementTelemetryHub {
             advisor.is_dry_run_only(),
             "invariant: live placement advice must always run in dry_run mode"
         );
-
         let advice_json = advisor.placement_advice_json(
             now_ms,
             &filtered_ranges,
@@ -196,12 +186,10 @@ impl LivePlacementTelemetryHub {
             !simulation.auto_apply_enabled,
             "invariant: placement advisor simulation must never enable auto_apply"
         );
-
         let eligible_member_count = members
             .iter()
             .filter(|member| member.is_eligible_target())
             .count();
-
         assemble_advice_payload(AdvicePayloadInputs {
             now_ms,
             collection_filter: normalized_filter,
@@ -213,7 +201,6 @@ impl LivePlacementTelemetryHub {
             rtt_matrix_json: rtt_snapshot.snapshot_json(now_ms),
         })
     }
-
     pub fn rtt_snapshot_json(&self, now_ms: u64) -> serde_json::Value {
         let matrix = self.rtt_matrix.read();
         assert!(
@@ -234,7 +221,6 @@ pub(super) fn build_range_placement_states(
     let database_name = normalize_database_name(database);
     let known_regions = collect_known_data_regions(catalog, peers, failure_domains);
     let mut states = Vec::with_capacity(catalog.range_count());
-
     for range in catalog.entries() {
         let current_owner_id = node_id_from_identity(range.owner());
         let owner_peer = peers.get(&current_owner_id);
@@ -262,7 +248,6 @@ pub(super) fn build_range_placement_states(
             policy,
         });
     }
-
     states.sort_by(|left, right| {
         left.collection
             .cmp(&right.collection)
@@ -299,7 +284,6 @@ pub(super) fn build_region_capacity_views(
             is_draining,
         });
     }
-
     views.sort_by(|left, right| {
         left.region
             .cmp(&right.region)
@@ -323,7 +307,6 @@ fn assemble_advice_payload(inputs: AdvicePayloadInputs<'_>) -> serde_json::Value
     let serde_json::Value::Object(mut object) = inputs.advice_json else {
         panic!("invariant: PlacementAdviceReport always serializes to a JSON object");
     };
-
     let mut rejected = inputs.rejected;
     rejected.sort_by(|left, right| {
         left.collection
@@ -342,7 +325,6 @@ fn assemble_advice_payload(inputs: AdvicePayloadInputs<'_>) -> serde_json::Value
             })
         })
         .collect();
-
     object.insert("ok".to_owned(), serde_json::Value::Bool(true));
     object.insert(
         "mode".to_owned(),
@@ -377,7 +359,6 @@ fn assemble_advice_payload(inputs: AdvicePayloadInputs<'_>) -> serde_json::Value
         "guardrails".to_owned(),
         build_guardrails_json(inputs.config),
     );
-
     let payload = serde_json::Value::Object(object);
     assert_advice_payload_invariants(&payload);
     payload
@@ -569,14 +550,11 @@ mod tests {
         CollectionId, PlacementMetadata, RangeBounds, RangeId, ShardKeyMode,
     };
     use crate::cluster::placement_policy::PlacementPolicyLayer;
-
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-
     fn region_set(regions: &[&str]) -> BTreeSet<String> {
         regions.iter().map(|region| (*region).to_owned()).collect()
     }
-
     fn peer_map() -> BTreeMap<String, ClusterPeerInfo> {
         let mut peers = BTreeMap::new();
         peers.insert(
@@ -606,7 +584,6 @@ mod tests {
         );
         peers
     }
-
     fn standard_failure_domains() -> FailureDomains {
         FailureDomains::parse_strict(
             "us-1=region=us-east:host=h1;\
@@ -617,7 +594,6 @@ mod tests {
         )
         .expect("invariant: test failure domains parse cleanly")
     }
-
     fn standard_storage_bytes() -> BTreeMap<String, (u64, u64)> {
         BTreeMap::from([
             ("us-1".to_owned(), (20 * GIB, 100 * GIB)),
@@ -627,7 +603,6 @@ mod tests {
             ("eu-drain".to_owned(), (5 * GIB, 100 * GIB)),
         ])
     }
-
     fn insert_range(
         catalog: &mut ShardOwnershipCatalog,
         collection: &str,
@@ -649,7 +624,6 @@ mod tests {
             .apply_update(entry)
             .expect("invariant: catalog accepts test range");
     }
-
     fn record_dominant_eu_windows(
         hub: &LivePlacementTelemetryHub,
         collection: &str,
@@ -664,7 +638,6 @@ mod tests {
             hub.record_range_wan_bytes(collection, range_id, MIB, 9 * MIB, ts);
         }
     }
-
     #[test]
     fn end_to_end_passive_rtt_and_multi_region_demand_emits_dry_run_advice() {
         let peers = peer_map();
@@ -672,7 +645,6 @@ mod tests {
         let draining = BTreeSet::from(["eu-drain".to_owned()]);
         let storage = standard_storage_bytes();
         let members = build_region_capacity_views(&peers, &draining, &domains, Some(&storage));
-
         assert_eq!(members.len(), 5);
         assert!(members
             .iter()
@@ -682,10 +654,8 @@ mod tests {
             .iter()
             .find(|m| m.member_id == "eu-drain")
             .is_some_and(|m| m.is_draining && !m.is_active_data && !m.is_eligible_target()));
-
         let mut catalog = ShardOwnershipCatalog::new();
         insert_range(&mut catalog, "orders", 1, "us-1", &["eu-1"]);
-
         let mut policy_store = PlacementPolicyStore::new();
         let _ = policy_store
             .set_collection_policy(
@@ -697,7 +667,6 @@ mod tests {
                 },
             )
             .expect("invariant: valid orders policy");
-
         let ranges = build_range_placement_states(
             &catalog,
             &peers,
@@ -710,13 +679,11 @@ mod tests {
         assert_eq!(ranges[0].range_id, "1");
         assert_eq!(ranges[0].current_owner_id, "us-1");
         assert_eq!(ranges[0].current_owner_region, "us-east");
-
         let hub = LivePlacementTelemetryHub::new(0);
         for &ts in &[10_000_u64, 70_000, 130_000] {
             hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, ts, true);
         }
         record_dominant_eu_windows(&hub, "orders", 1, &[10_000, 70_000, 130_000]);
-
         let requested_config = PlacementAdvisorConfig {
             auto_apply: true,
             ..PlacementAdvisorConfig::default()
@@ -731,7 +698,6 @@ mod tests {
         let repeat =
             hub.build_advice_json(180_000, None, &ranges, &members, Some(requested_config));
         assert_eq!(payload.to_string(), repeat.to_string());
-
         assert_eq!(
             payload.get("ok").and_then(serde_json::Value::as_bool),
             Some(true)
@@ -791,7 +757,6 @@ mod tests {
                 .and_then(serde_json::Value::as_bool),
             Some(false)
         );
-
         let recommendations = payload
             .get("recommendations")
             .and_then(serde_json::Value::as_array)
@@ -831,26 +796,22 @@ mod tests {
             .and_then(serde_json::Value::as_f64)
             .expect("invariant: estimated_latency_saving_ms is numeric");
         assert!((saving_ms - 71.2).abs() < 1e-6);
-
         let skipped = payload
             .get("skipped")
             .and_then(serde_json::Value::as_array)
             .expect("invariant: payload includes skipped array");
         assert!(skipped.is_empty());
     }
-
     #[test]
     fn hysteresis_and_hard_residency_constraints_block_marginal_and_disallowed_moves() {
         let peers = peer_map();
         let domains = standard_failure_domains();
         let draining = BTreeSet::new();
         let members = build_region_capacity_views(&peers, &draining, &domains, None);
-
         let mut catalog = ShardOwnershipCatalog::new();
         insert_range(&mut catalog, "marginal", 1, "us-1", &["eu-1"]);
         insert_range(&mut catalog, "pinned_us", 1, "us-1", &["eu-1"]);
         insert_range(&mut catalog, "us_residency", 1, "us-1", &["eu-1"]);
-
         let mut policy_store = PlacementPolicyStore::new();
         let _ = policy_store
             .set_collection_policy(
@@ -873,7 +834,6 @@ mod tests {
                 },
             )
             .expect("invariant: valid us-only residency policy");
-
         let ranges = build_range_placement_states(
             &catalog,
             &peers,
@@ -882,21 +842,17 @@ mod tests {
             "default",
         );
         assert_eq!(ranges.len(), 3);
-
         let hub = LivePlacementTelemetryHub::new(0);
         hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, 10_000, true);
         for &ts in &[10_000_u64, 70_000, 130_000] {
             hub.record_range_write("marginal", 1, "eu-west", 520, ts);
             hub.record_range_write("marginal", 1, "us-east", 480, ts);
             hub.record_range_wan_bytes("marginal", 1, 5 * MIB, 5 * MIB, ts);
-
             hub.record_range_write("pinned_us", 1, "eu-west", 1_000, ts);
             hub.record_range_wan_bytes("pinned_us", 1, 0, 10 * MIB, ts);
-
             hub.record_range_write("us_residency", 1, "eu-west", 1_000, ts);
             hub.record_range_wan_bytes("us_residency", 1, 0, 10 * MIB, ts);
         }
-
         let payload = hub.build_advice_json(180_000, None, &ranges, &members, None);
         assert_eq!(
             payload.get("ok").and_then(serde_json::Value::as_bool),
@@ -937,7 +893,6 @@ mod tests {
                 .and_then(serde_json::Value::as_u64),
             Some(2)
         );
-
         let skipped = payload
             .get("skipped")
             .and_then(serde_json::Value::as_array)
@@ -965,25 +920,21 @@ mod tests {
             Some(&"DisallowedByPolicy")
         );
     }
-
     #[test]
     fn collection_filter_isolates_target_collection_cleanly() {
         let peers = peer_map();
         let domains = standard_failure_domains();
         let members = build_region_capacity_views(&peers, &BTreeSet::new(), &domains, None);
-
         let mut catalog = ShardOwnershipCatalog::new();
         insert_range(&mut catalog, "orders", 1, "us-1", &["eu-1"]);
         insert_range(&mut catalog, "sessions", 1, "us-1", &["eu-1"]);
         let ranges = build_range_placement_states(&catalog, &peers, &domains, None, "default");
-
         let hub = LivePlacementTelemetryHub::new(0);
         hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, 10_000, true);
         for &ts in &[10_000, 70_000, 130_000] {
             record_dominant_eu_windows(&hub, "orders", 1, &[ts]);
             record_dominant_eu_windows(&hub, "sessions", 1, &[ts]);
         }
-
         let unfiltered = hub.build_advice_json(180_000, None, &ranges, &members, None);
         assert_eq!(
             unfiltered
@@ -1002,10 +953,8 @@ mod tests {
             unfiltered.get("collection_filter"),
             Some(&serde_json::Value::Null)
         );
-
         let blank_filter = hub.build_advice_json(180_000, Some("   "), &ranges, &members, None);
         assert_eq!(unfiltered.to_string(), blank_filter.to_string());
-
         let orders_only = hub.build_advice_json(180_000, Some(" orders "), &ranges, &members, None);
         assert_eq!(
             orders_only
@@ -1030,7 +979,6 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("orders")
         );
-
         let missing = hub.build_advice_json(180_000, Some("nonexistent"), &ranges, &members, None);
         assert_eq!(
             missing.get("ok").and_then(serde_json::Value::as_bool),
@@ -1060,18 +1008,15 @@ mod tests {
             Some(0)
         );
     }
-
     #[test]
     fn stale_rtt_evicts_cleanly_and_invalid_rtt_inputs_are_ignored_fail_closed() {
         let hub = LivePlacementTelemetryHub::new(0);
-
         hub.record_passive_peer_rtt("", "eu-west", 50.0, 1_000, true);
         hub.record_passive_peer_rtt("us-east", "   ", 50.0, 1_000, false);
         hub.record_passive_peer_rtt("us-east", "eu-west", -0.5, 1_000, true);
         hub.record_passive_peer_rtt("us-east", "eu-west", f64::NAN, 1_000, true);
         hub.record_passive_peer_rtt("us-east", "eu-west", f64::INFINITY, 1_000, true);
         hub.record_passive_peer_rtt("us-east", "eu-west", f64::NEG_INFINITY, 1_000, false);
-
         let empty_snap = hub.rtt_snapshot_json(1_000);
         assert_eq!(
             empty_snap.get("mode").and_then(serde_json::Value::as_str),
@@ -1083,11 +1028,9 @@ mod tests {
                 .and_then(serde_json::Value::as_u64),
             Some(0)
         );
-
         hub.record_passive_peer_rtt("us-east", "eu-west", 90.0, 1_000, true);
         hub.record_passive_peer_rtt("us-east", "eu-west", f64::NAN, 2_000, true);
         hub.record_passive_peer_rtt("us-east", "eu-west", -10.0, 2_000, true);
-
         let valid_snap = hub.rtt_snapshot_json(5_000);
         assert_eq!(
             valid_snap
@@ -1106,16 +1049,13 @@ mod tests {
                 .and_then(serde_json::Value::as_u64),
             Some(1)
         );
-
         let peers = peer_map();
         let domains = standard_failure_domains();
         let members = build_region_capacity_views(&peers, &BTreeSet::new(), &domains, None);
         let mut catalog = ShardOwnershipCatalog::new();
         insert_range(&mut catalog, "orders", 1, "us-1", &["eu-1"]);
         let ranges = build_range_placement_states(&catalog, &peers, &domains, None, "default");
-
         record_dominant_eu_windows(&hub, "orders", 1, &[190_000, 250_000, 310_000]);
-
         let expired_now_ms: u64 = 360_000;
         assert!(expired_now_ms.saturating_sub(1_000) > DEFAULT_RTT_SAMPLE_MAX_AGE_MS);
         let stale_payload = hub.build_advice_json(expired_now_ms, None, &ranges, &members, None);
@@ -1158,7 +1098,6 @@ mod tests {
             skipped[0].get("reason").and_then(serde_json::Value::as_str),
             Some("MissingRttTelemetry")
         );
-
         hub.record_passive_peer_rtt("us-east", "ap-south", 180.0, 400_000, false);
         assert_eq!(
             hub.rtt_snapshot_json(400_000)
@@ -1174,7 +1113,6 @@ mod tests {
             Some(0)
         );
     }
-
     #[test]
     fn placement_builders_resolve_peer_fallback_domains_and_partition_policies() {
         let mut peers = BTreeMap::new();
@@ -1204,7 +1142,6 @@ mod tests {
                 "10.0.9.1:7001",
             ),
         );
-
         let domains = FailureDomains::parse_strict("us-1=region=us-east:host=h1")
             .expect("invariant: valid failure domain map");
         let members = build_region_capacity_views(&peers, &BTreeSet::new(), &domains, None);
@@ -1217,7 +1154,6 @@ mod tests {
         );
         assert_eq!(members[1].member_id, "us-1");
         assert_eq!(members[1].region, "us-east");
-
         let mut catalog = ShardOwnershipCatalog::new();
         let events = CollectionId::new("events").expect("invariant: valid collection id");
         let partitioned_range = RangeOwnership::establish(
@@ -1233,9 +1169,7 @@ mod tests {
         let _ = catalog
             .apply_update(partitioned_range)
             .expect("invariant: catalog accepts partitioned range");
-
         insert_range(&mut catalog, "unlabeled_coll", 1, "unlabeled", &[]);
-
         let mut policy_store = PlacementPolicyStore::new();
         let _ = policy_store
             .set_partition_policy(
@@ -1249,7 +1183,6 @@ mod tests {
                 },
             )
             .expect("invariant: valid partition policy");
-
         let states =
             build_range_placement_states(&catalog, &peers, &domains, Some(&policy_store), "");
         assert_eq!(states.len(), 1);

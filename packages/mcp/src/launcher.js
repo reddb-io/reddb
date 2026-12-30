@@ -1,13 +1,9 @@
 #!/usr/bin/env node
-
 import { createRequire } from 'node:module'
-
 import { ensureBinary, DEFAULT_REPO } from './binary.js'
 import { spawnMcp } from './spawn.js'
-
 const require = createRequire(import.meta.url)
 const pkg = require('../package.json')
-
 ensureBinary({ version: pkg.version })
   .then((binary) => {
     const child = spawnMcp(binary, process.argv.slice(2))
@@ -23,7 +19,6 @@ ensureBinary({ version: pkg.version })
     process.stderr.write(formatFailure(err))
     process.exit(1)
   })
-
 function formatFailure(err) {
   const repo = process.env.REDDB_MCP_REPO || DEFAULT_REPO
   const escapeHatches =
@@ -34,7 +29,6 @@ function formatFailure(err) {
     `             export REDDB_BIN="$(command -v red)"\n` +
     `         - Download a release binary manually from\n` +
     `             https://github.com/${repo}/releases\n`
-
   if (err && err.code === 'UNSUPPORTED_PLATFORM') {
     return (
       `reddb-mcp: no prebuilt red binary for ${process.platform}/${process.arch}.\n` +

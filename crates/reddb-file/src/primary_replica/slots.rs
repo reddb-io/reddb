@@ -22,7 +22,6 @@ impl ReplicationDurability {
             | Self::RemoteApply { quorum } => quorum,
         }
     }
-
     pub fn is_satisfied(self, commit_lsn: u64, acks: &[ReplicaAck]) -> bool {
         match self {
             Self::Async => true,
@@ -60,7 +59,6 @@ impl ReplicaAck {
             applied_lsn: 0,
         }
     }
-
     pub fn with_positions(
         replica_id: impl Into<String>,
         timeline: TimelineId,
@@ -80,11 +78,9 @@ impl ReplicaAck {
         ack.validate()?;
         Ok(ack)
     }
-
     pub fn retention_floor_lsn(&self) -> u64 {
         self.flushed_lsn.min(self.applied_lsn)
     }
-
     pub(crate) fn validate(&self) -> RdbFileResult<()> {
         if self.applied_lsn > self.flushed_lsn
             || self.flushed_lsn > self.written_lsn
@@ -114,7 +110,6 @@ impl ReplicationSlotInvalidationCause {
             Self::IdleTimeout => "idle-timeout",
         }
     }
-
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "wal-removed" => Some(Self::WalRemoved),
@@ -154,13 +149,11 @@ impl ReplicationSlot {
             invalidated_at_unix_ms: None,
         }
     }
-
     pub fn confirmed_lsn(&self) -> u64 {
         self.confirmed_write_lsn
             .max(self.confirmed_flush_lsn)
             .max(self.confirmed_apply_lsn)
     }
-
     pub fn mark_invalidated(
         &mut self,
         reason: ReplicationSlotInvalidationCause,
@@ -170,7 +163,6 @@ impl ReplicationSlot {
         self.invalidation_reason = Some(reason);
         self.invalidated_at_unix_ms = Some(invalidated_at_unix_ms);
     }
-
     pub fn update_ack(&mut self, ack: &ReplicaAck) -> RdbFileResult<()> {
         if self.replica_id != ack.replica_id {
             return Err(RdbFileError::InvalidOperation(format!(
@@ -191,7 +183,6 @@ impl ReplicationSlot {
         self.restart_lsn = self.restart_lsn.max(self.retention_floor_lsn());
         Ok(())
     }
-
     pub fn retention_floor_lsn(&self) -> u64 {
         self.confirmed_flush_lsn.min(self.confirmed_apply_lsn)
     }
@@ -210,7 +201,6 @@ impl ReplicationSlotCatalog {
             slots: Vec::new(),
         }
     }
-
     pub fn upsert(&mut self, slot: ReplicationSlot) -> RdbFileResult<()> {
         if slot.timeline != self.timeline {
             return Err(RdbFileError::InvalidOperation(format!(
@@ -231,7 +221,6 @@ impl ReplicationSlotCatalog {
             .sort_by(|left, right| left.replica_id.cmp(&right.replica_id));
         Ok(())
     }
-
     pub fn retention_floor_lsn(&self) -> Option<u64> {
         self.slots
             .iter()
@@ -239,19 +228,15 @@ impl ReplicationSlotCatalog {
             .map(ReplicationSlot::retention_floor_lsn)
             .min()
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes_atomically(path.as_ref(), &self.encode()?)
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn read_legacy_json_from_path(path: impl AsRef<Path>, now_ms: u128) -> RdbFileResult<Self> {
         Self::decode_legacy_json(&fs::read(path)?, now_ms)
     }
-
     pub fn write_legacy_json_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
@@ -267,7 +252,6 @@ impl ReplicationSlotCatalog {
         fs::rename(&temp_path, path)?;
         Ok(())
     }
-
     pub fn encode(&self) -> RdbFileResult<Vec<u8>> {
         let mut out = Vec::new();
         out.extend_from_slice(REPLICATION_SLOT_CATALOG_MAGIC);
@@ -300,7 +284,6 @@ impl ReplicationSlotCatalog {
         put_u32(&mut out, checksum);
         Ok(out)
     }
-
     pub fn encode_legacy_json(&self) -> RdbFileResult<Vec<u8>> {
         let slots_json = self
             .slots
@@ -340,7 +323,6 @@ impl ReplicationSlotCatalog {
         serde_json::to_vec_pretty(&JsonValue::Object(root))
             .map_err(|err| RdbFileError::InvalidOperation(format!("encode legacy slots: {err}")))
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes, "replication slot catalog")?;
         let payload_end = bytes.len() - CHECKSUM_LEN;
@@ -412,7 +394,6 @@ impl ReplicationSlotCatalog {
         reject_trailing_bytes(bytes, cursor, payload_end, "replication slot catalog")?;
         Ok(catalog)
     }
-
     pub fn decode_legacy_json(bytes: &[u8], now_ms: u128) -> RdbFileResult<Self> {
         let value: JsonValue = serde_json::from_slice(bytes).map_err(|err| {
             RdbFileError::InvalidOperation(format!("decode legacy replication slots: {err}"))

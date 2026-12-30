@@ -14,8 +14,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
     let dir = support::temp_data_dir("ai-provider-gate");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
-        .expect("runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb"))).expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.create_user("alice", "p", Role::Admin).unwrap();
     store.create_user("bob", "p", Role::Admin).unwrap();
@@ -68,10 +67,7 @@ fn ask_using_denied_provider_fails_at_planner() {
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("ASK 'what is going on' USING openai")
     }));
-    assert!(
-        err.contains(&gate_error_msg("alice", "openai")),
-        "expected gate error, got: {err}"
-    );
+    assert!(err.contains(&gate_error_msg("alice", "openai")));
 }
 
 #[test]
@@ -91,10 +87,7 @@ fn ask_using_allowed_provider_passes_the_gate() {
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("ASK 'what is going on' USING huggingface")
     }));
-    assert!(
-        !err.contains("is not allowed to use AI provider"),
-        "huggingface should pass the gate; got gate error: {err}"
-    );
+    assert!(!err.contains("is not allowed to use AI provider"));
 }
 
 #[test]
@@ -103,10 +96,7 @@ fn ask_back_compat_no_policy_attached_passes_the_gate() {
     let err = err_text(as_user("bob", Role::Admin, || {
         rt.execute_query("ASK 'hello' USING openai")
     }));
-    assert!(
-        !err.contains("is not allowed to use AI provider"),
-        "default-allow back-compat must not produce a gate error; got: {err}"
-    );
+    assert!(!err.contains("is not allowed to use AI provider"));
 }
 
 #[test]
@@ -123,25 +113,14 @@ fn ask_gate_records_planner_audit_event_on_deny() {
             ]
         }"#,
     );
-
     let _ = as_user("alice", Role::Admin, || {
         rt.execute_query("ASK 'what is going on' USING openai")
     });
     assert!(rt.audit_log().wait_idle(std::time::Duration::from_secs(2)));
-
-    let body = std::fs::read_to_string(rt.audit_log().path()).expect("read flushed audit log");
-    assert!(
-        body.contains("ai.provider.gate"),
-        "expected ai.provider.gate audit event; audit:\n{body}"
-    );
-    assert!(
-        body.contains("\"outcome\":\"denied\""),
-        "expected deny outcome in audit; audit:\n{body}"
-    );
-    assert!(
-        !body.contains("ai.credential.resolve"),
-        "credential resolver must not run when the gate denied; audit:\n{body}"
-    );
+    let body = std::fs::read_to_string(rt.audit_log().path()).expect("");
+    assert!(body.contains("ai.provider.gate"));
+    assert!(body.contains("\"outcome\":\"denied\""));
+    assert!(!body.contains("ai.credential.resolve"));
 }
 
 #[test]
@@ -161,10 +140,7 @@ fn embed_function_uses_the_same_gate() {
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("SELECT EMBED('hello', 'openai') AS e")
     }));
-    assert!(
-        err.contains(&gate_error_msg("alice", "openai")),
-        "expected gate error, got: {err}"
-    );
+    assert!(err.contains(&gate_error_msg("alice", "openai")));
 }
 
 #[test]
@@ -182,7 +158,6 @@ fn a_deny_also_counts_within_another_tenant() {
             ]
         }"#,
     );
-
     for statement in [
         "SELECT EMBED('hello', 'openai') AS e",
         "ASK 'what is going on' USING openai",
@@ -201,10 +176,7 @@ fn a_deny_also_counts_within_another_tenant() {
         });
         for (how, result) in [("WITHIN", within), ("SET LOCAL", local)] {
             let err = err_text(result);
-            assert!(
-                err.contains(&gate_error_msg("alice", "openai")),
-                "{how} {statement}: {err}"
-            );
+            assert!(err.contains(&gate_error_msg("alice", "openai")));
         }
     }
 }
@@ -235,10 +207,7 @@ fn a_deny_counts_for_a_user_of_a_tenant() {
         clear_current_auth_identity();
         clear_current_tenant();
         let err = err_text(result);
-        assert!(
-            err.contains(&gate_error_msg("tina", "openai")),
-            "{id}: {err}"
-        );
+        assert!(err.contains(&gate_error_msg("tina", "openai")));
         store.detach_policy(user, id).unwrap();
     }
 }
@@ -271,10 +240,7 @@ fn an_allow_for_one_provider_refuses_no_other() {
         clear_current_tenant();
         if let Err(error) = result {
             let error = error.to_string();
-            assert!(
-                !error.contains(&gate_error_msg("tina", provider)),
-                "{provider}: {error}"
-            );
+            assert!(!error.contains(&gate_error_msg("tina", provider)));
         }
     }
 }
@@ -301,10 +267,7 @@ fn insert_auto_embed_using_denied_provider_fails_at_planner() {
              WITH AUTO EMBED (body) USING openai",
         )
     }));
-    assert!(
-        err.contains(&gate_error_msg("alice", "openai")),
-        "expected gate error, got: {err}"
-    );
+    assert!(err.contains(&gate_error_msg("alice", "openai")));
 }
 
 #[test]
@@ -329,10 +292,7 @@ fn insert_auto_embed_using_allowed_provider_passes_the_gate() {
              WITH AUTO EMBED (body) USING huggingface",
         )
     }));
-    assert!(
-        !err.contains("is not allowed to use AI provider"),
-        "huggingface should pass the gate; got gate error: {err}"
-    );
+    assert!(!err.contains("is not allowed to use AI provider"));
 }
 
 #[test]
@@ -353,10 +313,7 @@ fn search_similar_using_denied_provider_fails_at_planner() {
     let err = err_text(as_user("alice", Role::Admin, || {
         rt.execute_query("SEARCH SIMILAR TEXT 'hello world' COLLECTION notes USING openai")
     }));
-    assert!(
-        err.contains(&gate_error_msg("alice", "openai")),
-        "expected gate error, got: {err}"
-    );
+    assert!(err.contains(&gate_error_msg("alice", "openai")));
 }
 
 #[test]
@@ -373,14 +330,10 @@ fn wildcard_ai_provider_deny_blocks_all_providers() {
             ]
         }"#,
     );
-
     for provider in ["openai", "huggingface", "anthropic", "groq"] {
         let err = err_text(as_user("alice", Role::Admin, || {
             rt.execute_query(&format!("ASK 'hello' USING {provider}"))
         }));
-        assert!(
-            err.contains(&gate_error_msg("alice", provider)),
-            "expected gate error for {provider}, got: {err}"
-        );
+        assert!(err.contains(&gate_error_msg("alice", provider)));
     }
 }

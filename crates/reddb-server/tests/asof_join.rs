@@ -72,10 +72,7 @@ fn asof_checks_only_referenced_lookup_columns() {
         format!("SELECT * {keyed}"),
     ] {
         let error = rt.execute_query(&sql).map(|_| ()).expect_err(&sql);
-        assert!(
-            error.to_string().contains("permission denied"),
-            "{sql}: {error}"
-        );
+        assert!(error.to_string().contains("permission denied"));
     }
 }
 

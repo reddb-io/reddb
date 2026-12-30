@@ -21,7 +21,6 @@ impl RedDBRuntime {
             })
             .collect()
     }
-
     pub(crate) fn client_topology(&self, protocol: &str, auth: &AuthResult) -> Topology {
         let db = self.db();
         let is_replica = self.is_replica();
@@ -66,7 +65,6 @@ impl RedDBRuntime {
         });
         topology
     }
-
     pub(crate) fn register_routing_endpoints(&self, replica_id: &str, endpoints: RoutingEndpoints) {
         let Some(replication) = self.primary_replication() else {
             return;
@@ -80,7 +78,6 @@ impl RedDBRuntime {
             replication.bump_topology_epoch();
         }
     }
-
     pub(crate) fn cache_routing_primary_endpoints(&self, endpoints: Option<RoutingEndpoints>) {
         if let Some(endpoints) = endpoints {
             *self.inner.routing_primary_endpoints.write() = endpoints;
@@ -91,12 +88,11 @@ impl RedDBRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn projects_registered_endpoints_for_every_protocol_and_redacts_anonymous() {
         let mut options = crate::RedDBOptions::in_memory();
         options.replication = crate::replication::ReplicationConfig::primary();
-        let runtime = RedDBRuntime::with_options(options).expect("primary runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let mut configuration = crate::json::Map::new();
         let mut endpoints = RoutingEndpoints::new();
         for (index, protocol) in ROUTING_PROTOCOLS.iter().enumerate() {
@@ -117,13 +113,13 @@ mod tests {
             .set_config_tree("routing", &crate::json::Value::Object(configuration));
         runtime
             .primary_replication()
-            .expect("replication")
+            .expect("")
             .register_replica("replica-id".to_string());
         runtime.register_routing_endpoints("replica-id", endpoints.clone());
         let auth = AuthResult::password("reader", crate::auth::Role::Read);
         for protocol in ROUTING_PROTOCOLS {
             let topology = runtime.client_topology(protocol, &auth);
-            assert_eq!(topology.replicas.len(), 1, "{protocol}");
+            assert_eq!(topology.replicas.len(), 1);
             assert_eq!(topology.replicas[0].addr, endpoints[protocol]);
             assert!(topology
                 .primary
@@ -135,13 +131,12 @@ mod tests {
                 .is_empty());
         }
     }
-
     #[test]
     fn replica_discovery_returns_upstream_addresses_without_guessing_ports() {
         let mut options = crate::RedDBOptions::in_memory();
         options.replication =
             crate::replication::ReplicationConfig::replica("http://primary:55055".to_string());
-        let runtime = RedDBRuntime::with_options(options).expect("replica runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         runtime.cache_routing_primary_endpoints(Some(RoutingEndpoints::from([
             ("https".to_string(), "https://public:8443".to_string()),
             ("red".to_string(), "red://private:5050".to_string()),

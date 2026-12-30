@@ -62,7 +62,6 @@ impl QuotaBucket {
             QuotaOutcome::Granted | QuotaOutcome::NotConfigured => Ok(()),
         }
     }
-
     pub fn new(rate_per_sec: f64, burst: f64) -> Self {
         let rate_per_sec = rate_per_sec.max(0.0);
         let burst = if burst > 0.0 { burst } else { rate_per_sec };
@@ -72,7 +71,6 @@ impl QuotaBucket {
             buckets: Mutex::new(HashMap::new()),
         }
     }
-
     pub fn from_env() -> Self {
         let rate = std::env::var("RED_MAX_QPS_PER_CALLER")
             .ok()
@@ -86,11 +84,9 @@ impl QuotaBucket {
             .unwrap_or(rate);
         Self::new(rate, burst)
     }
-
     pub fn is_configured(&self) -> bool {
         self.rate_per_sec > 0.0
     }
-
     pub fn consume(&self, principal: &str) -> QuotaOutcome {
         if !self.is_configured() {
             return QuotaOutcome::NotConfigured;
@@ -113,7 +109,6 @@ impl QuotaBucket {
             .as_secs_f64();
         bucket.tokens = (bucket.tokens + elapsed * self.rate_per_sec).min(self.burst);
         bucket.last_refill = now;
-
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
             QuotaOutcome::Granted
@@ -122,7 +117,6 @@ impl QuotaBucket {
             QuotaOutcome::Throttled
         }
     }
-
     pub fn rejection_snapshot(&self) -> Vec<(String, u64)> {
         let buckets = self.buckets.lock().expect("quota bucket mutex");
         let mut v: Vec<(String, u64)> = buckets
@@ -132,11 +126,9 @@ impl QuotaBucket {
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
     }
-
     pub fn evict_idle(&self) {
         self.evict_idle_at(Instant::now());
     }
-
     fn evict_idle_at(&self, now: Instant) {
         let mut buckets = self.buckets.lock().expect("quota bucket mutex");
         buckets.retain(|_, b| {
@@ -144,7 +136,6 @@ impl QuotaBucket {
             idle < EVICT_AFTER || b.tokens + idle.as_secs_f64() * self.rate_per_sec < self.burst
         });
     }
-
     pub fn retry_after_secs(&self) -> u64 {
         if self.rate_per_sec <= 0.0 {
             return 1;
@@ -156,7 +147,6 @@ impl QuotaBucket {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn unconfigured_bucket_grants_everything() {
         let q = QuotaBucket::new(0.0, 0.0);
@@ -164,7 +154,6 @@ mod tests {
             assert_eq!(q.consume("alice"), QuotaOutcome::NotConfigured);
         }
     }
-
     #[test]
     fn drains_burst_then_throttles() {
         let q = QuotaBucket::new(10.0, 5.0);
@@ -173,7 +162,6 @@ mod tests {
         }
         assert_eq!(q.consume("bob"), QuotaOutcome::Throttled);
     }
-
     #[test]
     fn refills_at_configured_rate() {
         let q = QuotaBucket::new(100.0, 1.0);
@@ -182,7 +170,6 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(q.consume("c"), QuotaOutcome::Granted);
     }
-
     #[test]
     fn principals_isolate() {
         let q = QuotaBucket::new(10.0, 1.0);
@@ -190,7 +177,6 @@ mod tests {
         assert_eq!(q.consume("alice"), QuotaOutcome::Throttled);
         assert_eq!(q.consume("bob"), QuotaOutcome::Granted);
     }
-
     #[test]
     fn rejection_snapshot_counts_throttled_calls() {
         let q = QuotaBucket::new(1.0, 1.0);
@@ -200,7 +186,6 @@ mod tests {
         let snap = q.rejection_snapshot();
         assert_eq!(snap, vec![("d".to_string(), 2)]);
     }
-
     #[test]
     fn a_used_bucket_is_removed_when_it_is_full_again() {
         let q = QuotaBucket::new(1.0, 1_000.0);
@@ -216,7 +201,6 @@ mod tests {
         q.evict_idle_at(now + Duration::from_secs(1_100));
         assert_eq!(q.rejection_snapshot(), vec![]);
     }
-
     #[test]
     fn the_number_of_buckets_has_a_limit() {
         let q = QuotaBucket::new(0.001, 1.0);
@@ -229,19 +213,14 @@ mod tests {
         }
         assert!(q.rejection_snapshot().len() <= MAX_BUCKETS);
     }
-
     #[test]
     fn the_label_of_a_user_hides_the_name_and_keeps_tenants_apart() {
         let label = user_caller(Some("acme"), "alice");
-        assert!(
-            label.starts_with("user:") && !label.contains("alice"),
-            "{label}"
-        );
+        assert!(label.starts_with("user:") && !label.contains("alice"));
         assert_eq!(label, user_caller(Some("acme"), "alice"));
         assert_ne!(label, user_caller(None, "alice"));
         assert_ne!(label, user_caller(Some("globex"), "alice"));
     }
-
     #[test]
     fn only_the_plain_end_of_a_transaction_is_free() {
         for sql in [
@@ -251,7 +230,7 @@ mod tests {
             "Commit Work;",
             "ABORT TRANSACTION",
         ] {
-            assert!(ends_transaction(sql), "{sql}");
+            assert!(ends_transaction(sql));
         }
         for sql in [
             "",
@@ -261,10 +240,9 @@ mod tests {
             "COMMIT PREPARED 'x'",
             "SELECT 1",
         ] {
-            assert!(!ends_transaction(sql), "{sql}");
+            assert!(!ends_transaction(sql));
         }
     }
-
     #[test]
     fn retry_after_inverse_of_rate() {
         assert_eq!(QuotaBucket::new(1.0, 1.0).retry_after_secs(), 1);

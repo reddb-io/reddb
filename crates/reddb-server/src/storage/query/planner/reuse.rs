@@ -101,13 +101,11 @@ fn drop_repeated_fields(statement: &mut QueryExpr) {
 mod tests {
     use super::super::shape::parameterize_query_expr;
     use super::*;
-
     fn reusable(sql: &str) -> bool {
         let parsed = parse_multi(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         parameterize_query_expr(&parsed)
             .is_some_and(|form| takes_other_values(sql, &form.shape, form.parameter_count))
     }
-
     #[test]
     fn common_statements_stay_reusable() {
         for sql in [
@@ -132,10 +130,9 @@ mod tests {
             "UPDATE t SET n = n + 5 WHERE id = 1",
             "DELETE FROM t WHERE id = 5",
         ] {
-            assert!(reusable(sql), "{sql}");
+            assert!(reusable(sql));
         }
     }
-
     #[test]
     fn a_form_that_mixes_up_values_is_refused() {
         for sql in [
@@ -153,10 +150,9 @@ mod tests {
             "SELECT DISTINCT ON (n % 20) id FROM t WHERE n > 5",
             "SELECT DISTINCT ON (n % 5) id FROM t WHERE n > 5",
         ] {
-            assert!(!reusable(sql), "{sql}");
+            assert!(!reusable(sql));
         }
     }
-
     #[test]
     fn prepared_statements_ask_only_for_values_with_a_clear_place() {
         let asks = |sql: &str| {
@@ -200,19 +196,18 @@ mod tests {
                 "SELECT a.id + 5 AS v FROM a JOIN b ON a.id = b.id WHERE b.n = 6 ORDER BY 1",
             ),
         ] {
-            assert_eq!(asks(sql), values, "{sql}");
+            assert_eq!(asks(sql), values);
         }
     }
-
     #[test]
     fn values_of_another_kind_need_their_own_statement() {
-        let select = parse_multi("SELECT id FROM t WHERE n NOT IN (1, 2)").expect("select");
-        let insert = parse_multi("INSERT INTO t (id, n) VALUES (1, 2)").expect("insert");
+        let select = parse_multi("SELECT id FROM t WHERE n NOT IN (1, 2)").expect("");
+        let insert = parse_multi("INSERT INTO t (id, n) VALUES (1, 2)").expect("");
         let values = |sql: &str| normalize_and_extract(sql).1;
         let first = values("1, 2");
         assert!(same_kinds(&select, &first, &values("3, 4")));
         for other in ["3, NULL", "3, 'a'", "3, true", "3, 4.5", "3"] {
-            assert!(!same_kinds(&select, &first, &values(other)), "{other}");
+            assert!(!same_kinds(&select, &first, &values(other)));
         }
         assert!(same_kinds(&insert, &first, &values("3, NULL")));
         assert!(same_kinds(&insert, &first, &values("3, 'a'")));

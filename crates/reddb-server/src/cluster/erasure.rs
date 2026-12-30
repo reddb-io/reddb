@@ -148,11 +148,9 @@ impl ErasureShard {
     pub fn is_data_shard(&self) -> bool {
         self.shard_index < self.data_shards
     }
-
     pub fn verify_shard_crc(&self) -> bool {
         crc32fast::hash(&self.bytes) == self.shard_crc32
     }
-
     pub fn encode_file(&self) -> Result<Vec<u8>, ErasureError> {
         let id_bytes = self.archive_id.as_bytes();
         if id_bytes.len() > u16::MAX as usize {
@@ -180,7 +178,6 @@ impl ErasureShard {
         out.extend_from_slice(&self.bytes);
         Ok(out)
     }
-
     pub fn decode_file(raw: &[u8]) -> Result<Self, ErasureError> {
         if raw.len() < 30 {
             return Err(ErasureError::MalformedShardFile(
@@ -293,7 +290,6 @@ pub fn encode_erasure_shards(
     let original_len = payload.len() as u64;
     let payload_crc32 = crc32fast::hash(payload);
     let shard_len = payload.len().div_ceil(k).max(1);
-
     let mut data_bufs: Vec<Vec<u8>> = Vec::with_capacity(k);
     for j in 0..k {
         let start = j * shard_len;
@@ -304,7 +300,6 @@ pub fn encode_erasure_shards(
         }
         data_bufs.push(buf);
     }
-
     let mut out = Vec::with_capacity(k + m);
     for (j, buf) in data_bufs.iter().enumerate() {
         let shard_crc32 = crc32fast::hash(buf);
@@ -319,7 +314,6 @@ pub fn encode_erasure_shards(
             bytes: buf.clone(),
         });
     }
-
     for i in 0..m {
         let row = k + i;
         let mut parity = vec![0u8; shard_len];
@@ -339,7 +333,6 @@ pub fn encode_erasure_shards(
             bytes: parity,
         });
     }
-
     Ok(out)
 }
 
@@ -349,7 +342,6 @@ fn invert_gf_matrix(mut a: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, ErasureError> {
     for (i, row) in inv.iter_mut().enumerate() {
         row[i] = 1;
     }
-
     for col in 0..k {
         let Some(pivot_row) = (col..k).find(|&r| a[r][col] != 0) else {
             return Err(ErasureError::SingularMatrix);
@@ -383,7 +375,6 @@ fn invert_gf_matrix(mut a: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, ErasureError> {
             }
         }
     }
-
     Ok(inv)
 }
 
@@ -398,10 +389,8 @@ pub fn decode_erasure_shards(
     let k = usize::from(expected_data_shards);
     let total = k + usize::from(expected_parity_shards);
     let expected_shard_len = (expected_original_len as usize).div_ceil(k).max(1);
-
     let mut valid_by_idx: BTreeMap<usize, &ErasureShard> = BTreeMap::new();
     let mut corrupt_rejected = 0usize;
-
     for shard in candidate_shards {
         let idx = usize::from(shard.shard_index);
         let meta_ok = shard.data_shards == expected_data_shards
@@ -416,7 +405,6 @@ pub fn decode_erasure_shards(
         }
         valid_by_idx.entry(idx).or_insert(shard);
     }
-
     if valid_by_idx.len() < k {
         return Err(ErasureError::InsufficientShards {
             needed: expected_data_shards,
@@ -447,7 +435,6 @@ pub fn decode_erasure_shards(
     let selected: Vec<(usize, &ErasureShard)> = valid_by_idx.into_iter().take(k).collect();
     let data_shards_used = selected.iter().filter(|(idx, _)| *idx < k).count();
     let parity_shards_used = k - data_shards_used;
-
     let mut sub_matrix = vec![vec![0u8; k]; k];
     for (row_pos, &(shard_idx, _)) in selected.iter().enumerate() {
         for (col, entry) in sub_matrix[row_pos].iter_mut().enumerate() {
@@ -455,14 +442,12 @@ pub fn decode_erasure_shards(
         }
     }
     let inv = invert_gf_matrix(sub_matrix)?;
-
     let mut present_data: BTreeMap<usize, &[u8]> = BTreeMap::new();
     for &(idx, shard) in &selected {
         if idx < k {
             present_data.insert(idx, shard.bytes.as_slice());
         }
     }
-
     let mut payload = Vec::with_capacity(k * expected_shard_len);
     let mut scratch = vec![0u8; expected_shard_len];
     for (data_col, coefficients) in inv.iter().enumerate() {
@@ -478,7 +463,6 @@ pub fn decode_erasure_shards(
         payload.extend_from_slice(&scratch);
     }
     payload.truncate(expected_original_len as usize);
-
     let computed = crc32fast::hash(&payload);
     if computed != expected_payload_crc32 {
         return Err(ErasureError::PayloadChecksumMismatch {
@@ -486,7 +470,6 @@ pub fn decode_erasure_shards(
             computed,
         });
     }
-
     Ok(ErasureDecodeOutcome {
         payload,
         data_shards_used,
@@ -498,7 +481,6 @@ pub fn decode_erasure_shards(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn choose_indices(n: usize, k: usize) -> Vec<Vec<usize>> {
         fn rec(start: usize, n: usize, k: usize, cur: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
             if cur.len() == k {
@@ -515,12 +497,11 @@ mod tests {
         rec(0, n, k, &mut Vec::new(), &mut out);
         out
     }
-
     #[test]
     fn gf256_field_axioms_and_inverses() {
         for a in 1u8..=255 {
             let inv = gf_inv(a);
-            assert_eq!(gf_mul(a, inv), 1, "a={a} inv={inv}");
+            assert_eq!(gf_mul(a, inv), 1);
             assert_eq!(gf_mul(inv, a), 1);
             assert_eq!(gf_mul(a, 0), 0);
             assert_eq!(gf_mul(0, a), 0);
@@ -535,30 +516,25 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn rs_2_plus_1_4_plus_2_and_6_plus_3_exhaustive_failure_subsets() {
         let payload: Vec<u8> = (0..13_579usize)
             .map(|i| ((i.wrapping_mul(31) ^ (i >> 3)) & 0xff) as u8)
             .collect();
         let payload_crc = crc32fast::hash(&payload);
-
         for (k, m) in [(2u8, 1u8), (4u8, 2u8), (6u8, 3u8)] {
             let shards = encode_erasure_shards(format!("arch-{k}-{m}"), &payload, k, m).unwrap();
             assert_eq!(shards.len(), usize::from(k + m));
             let total_shard_bytes: usize = shards.iter().map(|s| s.bytes.len()).sum();
             let ratio = total_shard_bytes as f64 / payload.len() as f64;
-            assert!(
-                ratio <= 1.51,
-                "RS {k}+{m} overhead ratio {ratio:.3} should be ~1.5x (half of RF=3 3.0x)"
-            );
+            assert!(ratio <= 1.51);
             let subsets = choose_indices(usize::from(k + m), usize::from(k));
             for subset in subsets {
                 let surviving: Vec<ErasureShard> =
                     subset.iter().map(|&idx| shards[idx].clone()).collect();
                 let decoded =
                     decode_erasure_shards(&surviving, k, m, payload.len() as u64, payload_crc)
-                        .expect("every k-subset of Cauchy RS shards must decode");
+                        .expect("");
                 assert_eq!(decoded.payload, payload);
                 assert_eq!(decoded.corrupt_shards_rejected, 0);
                 let expected_parity = subset.iter().filter(|&&idx| idx >= usize::from(k)).count();
@@ -566,7 +542,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn rs_detects_and_heals_corrupted_bitrot_shards() {
         let payload: Vec<u8> = (0..40_963usize).map(|i| (i * 17 % 251) as u8).collect();
@@ -574,21 +549,20 @@ mod tests {
         let mut shards_2_1 = encode_erasure_shards("arch-bitrot-21", &payload, 2, 1).unwrap();
         shards_2_1[0].bytes[123] ^= 0x40;
         assert!(!shards_2_1[0].verify_shard_crc());
-        let decoded = decode_erasure_shards(&shards_2_1, 2, 1, payload.len() as u64, payload_crc)
-            .expect("2+1 must detect bit-rot via CRC32 and heal from parity");
+        let decoded =
+            decode_erasure_shards(&shards_2_1, 2, 1, payload.len() as u64, payload_crc).expect("");
         assert_eq!(decoded.payload, payload);
         assert_eq!(decoded.corrupt_shards_rejected, 1);
         assert_eq!(decoded.parity_shards_used, 1);
         let mut shards_4_2 = encode_erasure_shards("arch-bitrot-42", &payload, 4, 2).unwrap();
         shards_4_2[1].bytes[0] ^= 0xff;
         shards_4_2[3].bytes[500] ^= 0x01;
-        let decoded = decode_erasure_shards(&shards_4_2, 4, 2, payload.len() as u64, payload_crc)
-            .expect("4+2 must detect 2 corrupt data shards and heal from both parities");
+        let decoded =
+            decode_erasure_shards(&shards_4_2, 4, 2, payload.len() as u64, payload_crc).expect("");
         assert_eq!(decoded.payload, payload);
         assert_eq!(decoded.corrupt_shards_rejected, 2);
         assert_eq!(decoded.parity_shards_used, 2);
     }
-
     #[test]
     fn rs_handles_empty_single_byte_and_large_unaligned_payloads() {
         for len in [0usize, 1, 2, 3, 7, 4097, 1_048_579] {
@@ -603,11 +577,10 @@ mod tests {
             ];
             let decoded =
                 decode_erasure_shards(&surviving, 4, 2, payload.len() as u64, crc).unwrap();
-            assert_eq!(decoded.payload, payload, "failed for payload len={len}");
+            assert_eq!(decoded.payload, payload);
             assert_eq!(decoded.parity_shards_used, 2);
         }
     }
-
     #[test]
     fn rs_rejects_insufficient_shards_and_shard_file_roundtrip() {
         let payload = b"sealed-hypertable-rdcc-chunk-payload-example-0123456789";

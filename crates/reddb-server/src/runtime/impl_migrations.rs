@@ -8,9 +8,8 @@ use super::execution_context::{
 };
 use super::*;
 use crate::application::migration_collections as mc;
-use crate::application::migration_graph;
-use crate::application::migration_inference;
 use crate::application::vcs::{Author, CreateCommitInput};
+use crate::application::{migration_graph, migration_inference};
 use crate::auth::{Role, UserId};
 use crate::runtime::within_clause::{FieldOverride, ScopeOverride};
 use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
@@ -125,18 +124,15 @@ impl Creator {
             role,
         })
     }
-
     fn account(rt: &RedDBRuntime, id: &UserId) -> Option<u64> {
         let user = rt
             .auth_store()?
             .get_user(id.tenant.as_deref(), &id.username)?;
         Some(u64::try_from(user.created_at).unwrap_or(u64::MAX))
     }
-
     fn id(&self) -> UserId {
         UserId::from_parts(self.tenant.as_deref(), &self.user)
     }
-
     fn rights(&self, rt: &RedDBRuntime, name: &str) -> RedDBResult<Rights> {
         let id = self.id();
         let caller =
@@ -152,11 +148,12 @@ impl Creator {
                 .filter(|_| Self::account(rt, &id) == Some(account))
                 .map(|role| role.min(self.role))
                 .ok_or_else(|| {
-                    RedDBError::Query(format!(
+                    crate::err!(
+                        Query,
                         "migration '{name}' was not run: the user `{id}`, who stored it, has no \
                          active account any more. To run it with your own rights, read it with \
                          EXPLAIN MIGRATION {name} and store it again under a new name"
-                    ))
+                    )
                 })?,
         };
         Ok(Rights::Creator(id, role))
@@ -170,9 +167,10 @@ fn rights_of(rt: &RedDBRuntime, name: &str, fields: &Fields) -> RedDBResult<Righ
     match fields.get(CREATED_BY) {
         Some(Value::Json(creator)) => ::serde_json::from_slice::<Creator>(creator)
             .map_err(|error| {
-                RedDBError::Internal(format!(
+                crate::err!(
+                    Internal,
                     "migration '{name}' was not run: nobody can tell who stored it: {error}"
-                ))
+                )
             })?
             .rights(rt, name),
         _ if current_auth_identity().is_some() => Ok(Rights::CallerIfNamed),
@@ -230,7 +228,7 @@ fn insert_meta_row(
                 }),
             ),
         )
-        .map_err(|e| RedDBError::Internal(e.to_string()))
+        .map_err(RedDBError::internal)
 }
 
 type Fields = HashMap<String, Value>;
@@ -277,11 +275,11 @@ fn update_migration<const N: usize>(
     name: &str,
     changes: [(&str, Value); N],
 ) -> RedDBResult<()> {
-    let manager = store.get_collection(mc::MIGRATIONS).ok_or_else(|| {
-        RedDBError::Internal("red.migration.definitions collection not found".to_string())
-    })?;
+    let manager = store
+        .get_collection(mc::MIGRATIONS)
+        .ok_or_else(|| RedDBError::internal("red.migration.definitions collection not found"))?;
     let (mut entity, mut fields) = find_migration(store, name)?
-        .ok_or_else(|| RedDBError::NotFound(format!("migration '{name}' not found")))?;
+        .ok_or_else(|| crate::err!(NotFound, "migration '{name}' not found"))?;
     for (key, value) in changes {
         fields.insert(key.to_string(), value);
     }
@@ -292,10 +290,10 @@ fn update_migration<const N: usize>(
     let _publication = store.vault_publication_lock.lock();
     manager
         .update(entity.clone())
-        .map_err(|e| RedDBError::Internal(e.to_string()))?;
+        .map_err(RedDBError::internal)?;
     store
         .persist_entities_to_pager(mc::MIGRATIONS, &[entity])
-        .map_err(|e| RedDBError::Internal(e.to_string()))
+        .map_err(RedDBError::internal)
 }
 
 fn record_outcome<const N: usize>(
@@ -303,11 +301,7 @@ fn record_outcome<const N: usize>(
     name: &str,
     changes: [(&str, Value); N],
 ) -> RedDBResult<()> {
-    let sync = || {
-        store
-            .sync_control_metadata()
-            .map_err(|e| RedDBError::Internal(e.to_string()))
-    };
+    let sync = || store.sync_control_metadata().map_err(RedDBError::internal);
     sync()?;
     update_migration(store, name, changes)?;
     sync()
@@ -334,31 +328,28 @@ impl RedDBRuntime {
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
-
-        if find_migration(store, &q.name)?.is_some() {
-            return Err(RedDBError::Query(format!(
-                "migration '{}' already exists",
-                q.name
-            )));
-        }
-
+        crate::bail_if!(
+            find_migration(store, &q.name)?.is_some(),
+            Query,
+            "migration '{}' already exists",
+            q.name
+        );
         for dep in &q.depends_on {
-            if find_migration(store, dep)?.is_none() {
-                return Err(RedDBError::Query(format!(
-                    "migration '{dep}' referenced in DEPENDS ON does not exist"
-                )));
-            }
+            crate::bail_if!(
+                find_migration(store, dep)?.is_none(),
+                Query,
+                "migration '{dep}' referenced in DEPENDS ON does not exist"
+            );
         }
         let existing_edges = load_all_edges(store)?;
         for dep in &q.depends_on {
-            if migration_graph::would_create_cycle(&existing_edges, q.name.as_str(), dep) {
-                return Err(RedDBError::Query(format!(
-                    "adding DEPENDS ON '{dep}' to migration '{}' would create a dependency cycle",
-                    q.name
-                )));
-            }
+            crate::bail_if!(
+                migration_graph::would_create_cycle(&existing_edges, q.name.as_str(), dep),
+                Query,
+                "adding DEPENDS ON '{dep}' to migration '{}' would create a dependency cycle",
+                q.name
+            );
         }
-
         let mut fields: HashMap<String, Value> = HashMap::new();
         fields.insert("name".to_string(), Value::text(q.name.as_str()));
         fields.insert("status".to_string(), Value::text("pending"));
@@ -378,8 +369,7 @@ impl RedDBRuntime {
         };
         fields.insert("author".to_string(), Value::text(author.as_str()));
         if let Some(creator) = creator {
-            let creator = ::serde_json::to_vec(&creator)
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+            let creator = ::serde_json::to_vec(&creator).map_err(RedDBError::internal)?;
             fields.insert(CREATED_BY.to_string(), Value::Json(creator));
         }
         fields.insert("created_at".to_string(), Value::TimestampMs(now_ms()));
@@ -395,7 +385,6 @@ impl RedDBRuntime {
                 .unwrap_or(Value::Null),
         );
         insert_meta_row(store, mc::MIGRATIONS, fields)?;
-
         for dep in &q.depends_on {
             let mut dep_fields: HashMap<String, Value> = HashMap::new();
             dep_fields.insert("migration_id".to_string(), Value::text(q.name.as_str()));
@@ -432,14 +421,12 @@ impl RedDBRuntime {
                 let _ = insert_meta_row(store, mc::MIGRATION_DEPS, dep_fields);
             }
         }
-
         Ok(RuntimeQueryResult::ok_message(
             raw_query.to_string(),
             &format!("migration '{}' registered (pending)", q.name),
             "create_migration",
         ))
     }
-
     pub fn execute_apply_migration(
         &self,
         raw_query: &str,
@@ -452,13 +439,11 @@ impl RedDBRuntime {
             .for_tenant
             .as_deref()
             .map(super::execution_context::ForTenantGuard::install);
-
         match &q.target {
             ApplyMigrationTarget::Named(name) => self.apply_single_migration(raw_query, name),
             ApplyMigrationTarget::All => self.apply_all_pending(raw_query),
         }
     }
-
     fn apply_all_pending(&self, raw_query: &str) -> RedDBResult<RuntimeQueryResult> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
@@ -474,7 +459,7 @@ impl RedDBRuntime {
         let mut messages: Vec<String> = Vec::new();
         for name in pending {
             let (_, fields) = find_migration(store, &name)?
-                .ok_or_else(|| RedDBError::NotFound(format!("migration '{name}' not found")))?;
+                .ok_or_else(|| crate::err!(NotFound, "migration '{name}' not found"))?;
             let left_out = match rights_of(self, &name, &fields) {
                 Ok(Rights::CallerIfNamed) => format!(
                     "nobody knows who stored it. It would run with your rights: read it with \
@@ -505,7 +490,6 @@ impl RedDBRuntime {
             "apply_migration",
         ))
     }
-
     fn apply_migration_all_tenants(
         &self,
         raw_query: &str,
@@ -545,11 +529,9 @@ impl RedDBRuntime {
             "apply_migration",
         ))
     }
-
     fn list_known_tenants(&self) -> Vec<String> {
-        let auth_store = match self.inner.auth_store.read().clone() {
-            Some(s) => s,
-            None => return Vec::new(),
+        let Some(auth_store) = self.inner.auth_store.read().clone() else {
+            return Vec::new();
         };
         let users = auth_store.list_users_scoped(None);
         let mut tenants: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -562,7 +544,6 @@ impl RedDBRuntime {
         out.sort();
         out
     }
-
     fn collect_pending_migrations(&self, store: &UnifiedStore) -> RedDBResult<Vec<String>> {
         let rows = meta_rows(store, mc::MIGRATIONS)?;
         let mut seen: std::collections::HashSet<&str> = rows
@@ -586,7 +567,6 @@ impl RedDBRuntime {
             .collect();
         Ok(migration_graph::topological_sort(&pending, &relevant_edges).unwrap_or(pending))
     }
-
     fn apply_single_migration(
         &self,
         raw_query: &str,
@@ -594,12 +574,9 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
-
         let (_, fields) = find_migration(store, name)?
-            .ok_or_else(|| RedDBError::NotFound(format!("migration '{name}' not found")))?;
-
+            .ok_or_else(|| crate::err!(NotFound, "migration '{name}' not found"))?;
         let status = fields.get("status").and_then(|v| val_text(v)).unwrap_or("");
-
         if status == "applied" {
             return Ok(RuntimeQueryResult::ok_message(
                 raw_query.to_string(),
@@ -615,20 +592,20 @@ impl RedDBRuntime {
                         .get("status")
                         .and_then(|v| val_text(v))
                         .unwrap_or("");
-                    if dep_status != "applied" {
-                        return Err(RedDBError::Query(format!(
-                            "migration '{name}' depends on '{dep}' which is not yet applied"
-                        )));
-                    }
+                    crate::bail_if!(
+                        dep_status != "applied",
+                        Query,
+                        "migration '{name}' depends on '{dep}' which is not yet applied"
+                    );
                 }
                 None => {
-                    return Err(RedDBError::Query(format!(
+                    crate::bail!(
+                        Query,
                         "migration '{name}' depends on '{dep}' which does not exist"
-                    )));
+                    );
                 }
             }
         }
-
         let body = fields
             .get("body")
             .and_then(|v| val_text(v))
@@ -656,7 +633,6 @@ impl RedDBRuntime {
             self.apply_statements(name, &body)
         };
         drop(scope);
-
         match apply_result {
             Err(e) => {
                 let err_msg = e.to_string();
@@ -668,9 +644,7 @@ impl RedDBRuntime {
                         ("error", Value::text(err_msg.as_str())),
                     ],
                 );
-                Err(RedDBError::Query(format!(
-                    "migration '{name}' failed: {err_msg}"
-                )))
+                Err(crate::err!(Query, "migration '{name}' failed: {err_msg}"))
             }
             Ok(rows_processed) => {
                 let author = migration_author(self);
@@ -693,9 +667,7 @@ impl RedDBRuntime {
                                 ("error", Value::text(err_msg.as_str())),
                             ],
                         );
-                        return Err(RedDBError::Query(format!(
-                            "migration '{name}' applied but {err_msg}"
-                        )));
+                        crate::bail!(Query, "migration '{name}' applied but {err_msg}");
                     }
                 };
                 record_outcome(
@@ -708,9 +680,10 @@ impl RedDBRuntime {
                     ],
                 )
                 .map_err(|e| {
-                    RedDBError::Internal(format!(
+                    crate::err!(
+                        Internal,
                         "migration '{name}' ran, but could not be marked as applied: {e}"
-                    ))
+                    )
                 })?;
                 let msg = if no_rollback {
                     format!(
@@ -727,16 +700,13 @@ impl RedDBRuntime {
             }
         }
     }
-
     fn apply_statements(&self, name: &str, body: &str) -> RedDBResult<u64> {
         for stmt in split_statements(body) {
-            self.execute_query(stmt).map_err(|e| {
-                RedDBError::Query(format!("statement in migration '{name}' failed: {e}"))
-            })?;
+            self.execute_query(stmt)
+                .map_err(|e| crate::err!(Query, "statement in migration '{name}' failed: {e}"))?;
         }
         Ok(0)
     }
-
     fn apply_batched(
         &self,
         store: &UnifiedStore,
@@ -748,9 +718,9 @@ impl RedDBRuntime {
         let mut total = initial_processed;
         loop {
             let batch_body = format!("{body} LIMIT {batch_size}");
-            let result = self.execute_query(&batch_body).map_err(|e| {
-                RedDBError::Query(format!("batch in migration '{name}' failed: {e}"))
-            })?;
+            let result = self
+                .execute_query(&batch_body)
+                .map_err(|e| crate::err!(Query, "batch in migration '{name}' failed: {e}"))?;
             let affected = result.affected_rows;
             total += affected;
             let _ = update_migration(
@@ -764,20 +734,19 @@ impl RedDBRuntime {
         }
         Ok(total)
     }
-
     pub fn execute_rollback_migration(
         &self,
         _raw_query: &str,
         q: &RollbackMigrationQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
-        Err(RedDBError::Query(format!(
+        Err(crate::err!(
+            Query,
             "migration '{}' was not rolled back and nothing changed: ROLLBACK MIGRATION is \
              turned off, because it could also remove rows that others wrote. To undo the \
              migration, write a new one that reverses the change",
             q.name
-        )))
+        ))
     }
-
     pub fn execute_explain_migration(
         &self,
         raw_query: &str,
@@ -785,7 +754,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let store_arc = self.inner.db.snapshot().store();
         let store: &UnifiedStore = &store_arc;
-
         let columns = vec![
             "migration".to_string(),
             "status".to_string(),
@@ -794,7 +762,6 @@ impl RedDBRuntime {
             "estimated_rows".to_string(),
             "lock_duration_ms".to_string(),
         ];
-
         if q.name == "*" {
             let mut rows = Vec::new();
             for name in self.collect_pending_migrations(store)? {
@@ -810,10 +777,8 @@ impl RedDBRuntime {
                 "explain_migration",
             ));
         }
-
         let (_, fields) = find_migration(store, &q.name)?
-            .ok_or_else(|| RedDBError::NotFound(format!("migration '{}' not found", q.name)))?;
-
+            .ok_or_else(|| crate::err!(NotFound, "migration '{}' not found", q.name))?;
         Ok(RuntimeQueryResult::ok_records(
             raw_query.to_string(),
             columns,
@@ -833,7 +798,6 @@ fn explain_migration_row(name: &str, fields: &HashMap<String, Value>) -> Vec<(St
         .get("kind")
         .and_then(|v| val_text(v))
         .unwrap_or("schema");
-
     vec![
         ("migration".to_string(), Value::text(name)),
         ("status".to_string(), Value::text(status)),
@@ -849,7 +813,6 @@ mod tests {
     use super::*;
     use crate::api::DurabilityMode;
     use crate::RedDBOptions;
-
     fn open(path: &std::path::Path) -> RedDBRuntime {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
@@ -857,9 +820,8 @@ mod tests {
                 .with_bounded_disk_residency(true)
                 .with_durability_mode(DurabilityMode::Strict),
         )
-        .expect("runtime")
+        .expect("")
     }
-
     #[test]
     fn a_semicolon_ends_a_statement_only_between_tokens() {
         assert_eq!(
@@ -874,11 +836,10 @@ mod tests {
         assert_eq!(split_statements("a; 'open; b"), ["a", "'open", "b"]);
         assert!(split_statements(" ; -- nothing").is_empty());
     }
-
     #[test]
     fn a_migration_keeps_its_text() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
-        let run = |sql: &str| runtime.exec(sql).result.records;
+        let runtime = RedDBRuntime::mem();
+        let run = |sql: &str| runtime.rows(sql);
         run("CREATE TABLE notes (id INT, note TEXT, half FLOAT)");
         run(
             "CREATE MIGRATION seed AS INSERT INTO notes (id, note) VALUES (5, 'a;b'), \
@@ -890,7 +851,6 @@ mod tests {
         assert_eq!(rows[0].get("half"), Some(&Value::Float(2.5)));
         assert_eq!(rows[1].get("note"), Some(&Value::text("it's")));
     }
-
     fn message(runtime: &RedDBRuntime, sql: &str) -> String {
         match runtime.execute_query(sql) {
             Ok(done) => done
@@ -904,41 +864,35 @@ mod tests {
             Err(error) => error.to_string(),
         }
     }
-
     fn expect(runtime: &RedDBRuntime, sql: &str, expected: &str) {
         let message = message(runtime, sql);
-        assert!(message.contains(expected), "{sql}: {message}");
+        assert!(message.contains(expected));
     }
-
     fn status(runtime: &RedDBRuntime, name: &str) -> String {
         let answer = runtime.exec(&format!("EXPLAIN MIGRATION {name}"));
         let status = answer.result.records[0].get("status");
-        status.and_then(val_text).expect("status").to_string()
+        status.and_then(val_text).expect("").to_string()
     }
-
     fn balance(runtime: &RedDBRuntime) -> i64 {
         let answer = runtime.exec("SELECT n FROM accounts WHERE id = 1");
         let balance = answer.result.records[0].get("n");
-        balance.and_then(Value::as_integer).expect("n")
+        balance.and_then(Value::as_integer).expect("")
     }
-
     const PREPARE: [&str; 4] = [
         "CREATE TABLE accounts (id INTEGER, n INTEGER)",
         "INSERT INTO accounts (id, n) VALUES (1, 100)",
         "CREATE MIGRATION add_ten AS UPDATE accounts SET n = n + 10 WHERE id = 1",
         "APPLY MIGRATION add_ten",
     ];
-
     fn prepare(runtime: &RedDBRuntime) {
         for sql in PREPARE {
             runtime.exec(sql);
         }
     }
-
     #[test]
     fn b322_migrations_on_disk_are_found() {
         for restart in [false, true] {
-            let directory = tempfile::tempdir().expect("fixture");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("migrations.rdb");
             let mut runtime = open(&path);
             prepare(&runtime);
@@ -947,21 +901,17 @@ mod tests {
                 "CREATE MIGRATION second DEPENDS ON add_ten AS CREATE TABLE second (id INTEGER)",
                 "registered",
             );
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             let store = runtime.db().store();
             for collection in [mc::MIGRATIONS, mc::MIGRATION_DEPS] {
                 let manager = store.get_collection(collection).expect(collection);
-                assert!(
-                    manager.query_all(|_| true).is_empty(),
-                    "the checkpoint must move the rows to disk for this test"
-                );
+                assert!(manager.query_all(|_| true).is_empty());
             }
             drop(store);
             if restart {
                 drop(runtime);
                 runtime = open(&path);
             }
-
             assert_eq!(status(&runtime, "add_ten"), "applied");
             assert_eq!(status(&runtime, "second"), "pending");
             expect(
@@ -982,57 +932,53 @@ mod tests {
                 "applied 2 migration(s): applied: second; applied: third",
             );
             assert_eq!(balance(&runtime), 110);
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             drop(runtime);
             let runtime = open(&path);
             for name in ["add_ten", "second", "third"] {
-                assert_eq!(status(&runtime, name), "applied", "{name}");
+                assert_eq!(status(&runtime, name), "applied");
             }
         }
     }
-
     #[test]
     fn b322_a_name_stored_twice_counts_as_applied() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         prepare(&runtime);
         let store = runtime.db().store();
-        let (_, mut fields) = find_migration(&store, "add_ten")
-            .expect("read")
-            .expect("add_ten");
+        let (_, mut fields) = find_migration(&store, "add_ten").expect("").expect("");
         fields.insert("status".to_string(), Value::text("pending"));
-        insert_meta_row(&store, mc::MIGRATIONS, fields).expect("second row");
+        insert_meta_row(&store, mc::MIGRATIONS, fields).expect("");
         expect(&runtime, "APPLY MIGRATION *", "no pending migrations");
         expect(&runtime, "APPLY MIGRATION add_ten", "already applied");
         assert_eq!(balance(&runtime), 110);
     }
-
     #[test]
     fn b322_migration_status_survives_a_crash() {
         const CHILD: &str = "REDDB_TEST_MIGRATION_CRASH_PATH";
         const MODE: &str = "REDDB_TEST_MIGRATION_CRASH_MODE";
         let open_as = |path: &std::path::Path, mode: &str| {
-            let (durability, _) = DurabilityMode::parse_spec(mode).expect("mode");
+            let (durability, _) = DurabilityMode::parse_spec(mode).expect("");
             let mut options = RedDBOptions::persistent(path)
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_bounded_disk_residency(true)
                 .with_durability_mode(durability);
             options.wal_lanes = Some(4);
-            RedDBRuntime::with_options(options).expect("runtime")
+            RedDBRuntime::with_options(options).expect("")
         };
         if let Some(path) = std::env::var_os(CHILD) {
-            let mode = std::env::var(MODE).expect("mode");
+            let mode = std::env::var(MODE).expect("");
             let runtime = open_as(std::path::Path::new(&path), &mode);
             prepare(&runtime);
             runtime.exec("CREATE MIGRATION add_thousand AS UPDATE accounts SET n = n + 1000");
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             expect(&runtime, "APPLY MIGRATION add_thousand", "applied");
             println!("answered");
             std::process::abort();
         }
         for mode in ["strict", "grouped", "async"] {
-            let directory = tempfile::tempdir().expect("fixture");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("migrations.rdb");
-            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            let child = std::process::Command::new(std::env::current_exe().expect(""))
                 .args([
                     "--exact",
                     "--nocapture",
@@ -1041,26 +987,20 @@ mod tests {
                 .env(CHILD, &path)
                 .env(MODE, mode)
                 .output()
-                .expect("child");
-            assert!(
-                String::from_utf8_lossy(&child.stdout).contains("answered"),
-                "{mode}: {}",
-                String::from_utf8_lossy(&child.stderr)
-            );
-
+                .expect("");
+            assert!(String::from_utf8_lossy(&child.stdout).contains("answered"));
             let runtime = open_as(&path, mode);
             for name in ["add_ten", "add_thousand"] {
-                assert_eq!(status(&runtime, name), "applied", "{mode}: {name}");
+                assert_eq!(status(&runtime, name), "applied");
             }
             expect(&runtime, "APPLY MIGRATION *", "no pending migrations");
-            assert_eq!(balance(&runtime), 1110, "{mode}");
+            assert_eq!(balance(&runtime), 1110);
         }
     }
-
     fn rows(runtime: &RedDBRuntime) -> Vec<(i64, i64)> {
         let answer = runtime.exec("SELECT id, n FROM accounts ORDER BY id");
         let field = |record: &crate::storage::query::unified::UnifiedRecord, name: &str| {
-            record.get(name).and_then(Value::as_integer).expect("value")
+            record.get(name).and_then(Value::as_integer).expect("")
         };
         let records = &answer.result.records;
         records
@@ -1068,10 +1008,9 @@ mod tests {
             .map(|r| (field(r, "id"), field(r, "n")))
             .collect()
     }
-
     #[test]
     fn b347_rollback_migration_changes_nothing() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "CREATE TABLE accounts (id INTEGER, n INTEGER)",
             "ALTER TABLE accounts SET VERSIONED = true",
@@ -1084,9 +1023,8 @@ mod tests {
         ] {
             runtime.exec(sql);
         }
-
         let error = runtime.exec_err("ROLLBACK MIGRATION add_one").to_string();
-        assert!(error.contains("was not rolled back"), "{error}");
+        assert!(error.contains("was not rolled back"));
         assert_eq!(rows(&runtime), [(1, 111), (2, 500)]);
         assert_eq!(status(&runtime, "add_one"), "applied");
     }

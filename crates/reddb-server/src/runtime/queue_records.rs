@@ -37,7 +37,6 @@ impl QueueRecords {
         self.runtime.note_commit_receipt(last_lsn);
         self.runtime.send_logged_records(last_lsn)
     }
-
     pub(super) fn log_with_rows(records: &Option<Arc<Self>>) -> Option<Arc<dyn RowRecords>> {
         records
             .clone()
@@ -151,11 +150,9 @@ impl RowRecords for QueueRecords {
             StoreError::Internal(error.to_string())
         })
     }
-
     fn together(&self) -> bool {
         self.together
     }
-
     fn logged(&self, rows: Vec<PublishedRow>, last_lsn: u64) {
         *self.logged.lock() = Some((rows, last_lsn));
     }
@@ -181,7 +178,6 @@ impl RedDBRuntime {
             && !UnifiedStore::deferred_store_wal_capture_active()
             && super::vcs_queue::runtime(store).is_none()
     }
-
     pub(super) fn queue_records(&self, together: bool) -> Option<Arc<QueueRecords>> {
         if self.primary_replication().is_none() || !self.queue_autocommit(&self.db().store()) {
             return None;
@@ -192,7 +188,6 @@ impl RedDBRuntime {
             logged: parking_lot::Mutex::new(None),
         }))
     }
-
     fn announce_queue_rows(&self, rows: &[PublishedRow]) {
         let mut previous = None;
         for row in rows {
@@ -208,7 +203,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn store_queue_rows(
         &self,
         rows: RowPublication,
@@ -216,7 +210,6 @@ impl RedDBRuntime {
         let stored = self.store_queue_rows_unless(rows, false, |_, _| Ok(None::<()>))?;
         Ok(stored.expect("nothing refuses the rows"))
     }
-
     pub(super) fn store_queue_rows_unless<T: Send + 'static>(
         &self,
         mut rows: RowPublication,

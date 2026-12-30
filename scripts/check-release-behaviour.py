@@ -24,20 +24,16 @@ import subprocess
 import sys
 import tempfile
 import time
-
 STILL, REPAIRED, UNKNOWN = "still there", "repaired", "can't tell"
 CHECKS, BINARY, OLD, ROOT = [], None, None, None
 PASSWORD = "made-up-password-1"
-
 def check(title):
     def add(function):
         CHECKS.append((title, function))
         return function
     return add
-
 class Refused(Exception):
     pass
-
 def free_ports(count):
     sockets = [socket.socket() for _ in range(count)]
     for s in sockets:
@@ -46,21 +42,17 @@ def free_ports(count):
     for s in sockets:
         s.close()
     return ports
-
 def clean_env(extra=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("RED_", "REDDB_", "RUST_LOG"))}
     env.update(extra or {})
     return env
-
 class Server:
     """One server in a folder of its own. `notes` keeps what the running check did."""
-
     def __init__(self, *options, env=None, folder=None, binary=None):
         self.folder = pathlib.Path(folder or tempfile.mkdtemp(dir=ROOT))
         self.binary = binary or BINARY
         self.options, self.env, self.notes, self.token, self.process = options, env or {}, [], None, None
         self.start()
-
     def start(self):
         self.http, self.grpc, self.wire, self.pg = free_ports(4)
         self.log = self.folder / "server.log"
@@ -80,7 +72,6 @@ class Server:
             except OSError:
                 time.sleep(0.1)
         raise RuntimeError("the server did not answer in 60 seconds")
-
     def stop(self, kill=False):
         if self.process and self.process.poll() is None:
             self.process.kill() if kill else self.process.terminate()
@@ -89,7 +80,6 @@ class Server:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait(30)
-
     def restart(self, kill=False, options=None, env=None, binary=None):
         self.stop(kill)
         self.options = self.options if options is None else options
@@ -97,7 +87,6 @@ class Server:
         self.binary = binary or self.binary
         self.notes.append("-- " + ("kill" if kill else "stop") + " and start")
         return self.start()
-
     def send(self, method, path, body=None, token=None, timeout=60, quiet=False):
         connection = http.client.HTTPConnection("127.0.0.1", self.http, timeout=timeout)
         headers = {"content-type": "application/json"}
@@ -113,11 +102,9 @@ class Server:
             shown = "" if body is None else " " + json.dumps(body, ensure_ascii=False)
             self.note(f"{method} {path}{shown}", f"{reply.status} {text}")
         return reply.status, text
-
     def note(self, what, answer):
         cut = lambda s, n: s if len(s) <= n else s[:n] + f"… ({len(s)} characters)"
         self.notes.append(f"{cut(what, 500)}\n      → {cut(' '.join(str(answer).split()), 400)}")
-
     def sql(self, text, params=None, token=None, timeout=60, quiet=False):
         """Rows as dictionaries. An error answer is raised as Refused."""
         body = {"query": text} if params is None else {"query": text, "params": params}
@@ -136,18 +123,15 @@ class Server:
         if not quiet:
             self.note(shown, json.dumps(rows, ensure_ascii=False) if rows else f"ok, affected {reply.get('affected_rows')}, no rows")
         return rows
-
     def make(self, *statements):
         for statement in statements:
             self.sql(statement, quiet=True)
             self.notes.append(statement if len(statement) < 500 else statement[:500] + "…")
-
     def attempt(self, text, **options):
         try:
             return self.sql(text, **options)
         except Refused as error:
             return str(error)
-
     def psql(self, *statements, user=None):
         """All statements in one PostgreSQL session."""
         command = ["psql", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=0", "-h", "127.0.0.1", "-p", str(self.pg),
@@ -159,7 +143,6 @@ class Server:
         answer = (done.stdout + done.stderr).strip()
         self.note("one session: " + "; ".join(statements), answer)
         return answer
-
     def rows(self, table, count, make, size=2000, token=None):
         """Bulk load. `make(i)` returns the fields of row i, from 1."""
         for first in range(1, count + 1, size):
@@ -168,12 +151,10 @@ class Server:
             if status not in (200, 201):
                 raise RuntimeError(f"bulk load: {status} {text[:200]}")
         self.notes.append(f"-- {count} rows loaded into {table} with /bulk/rows")
-
 def red(*arguments, env=None, folder=None, stdin=None, timeout=60):
     done = subprocess.run([BINARY, *arguments], capture_output=True, text=True, timeout=timeout, input=stdin or "",
                           env=clean_env(env), cwd=folder or tempfile.mkdtemp(dir=ROOT))
     return done.returncode, (done.stdout + done.stderr).strip()
-
 def judge(answer, right, wrong=None):
     if answer == right:
         return REPAIRED
@@ -182,10 +163,8 @@ def judge(answer, right, wrong=None):
     if wrong is None or answer == wrong:
         return STILL
     return UNKNOWN
-
 def column(rows, name):
     return rows if isinstance(rows, str) else [r.get(name) for r in rows]
-
 def number(value):
     if isinstance(value, dict) and len(value) == 1:
         value = next(iter(value.values()))
@@ -193,10 +172,8 @@ def number(value):
         return int(value)
     except (TypeError, ValueError):
         return value
-
 def is_error(answer):
     return isinstance(answer, str) and answer[:3].isdigit()
-
 @check("ROLLBACK and tree commands")
 def _(s):
     bad, ran = [], 0
@@ -219,7 +196,6 @@ def _(s):
         elif "ERROR" in answer:
             s.notes.append(f"-- {name}: refused inside the transaction, nothing changed")
     return (STILL, "changed after ROLLBACK: " + ", ".join(bad)) if bad else (REPAIRED, f"{ran} commands, all as before")
-
 @check("Column names after a WITH name")
 def _(s):
     s.make("CREATE TABLE wa (id INTEGER)", "CREATE TABLE wb (n INTEGER)", "INSERT INTO wa (id) VALUES (1), (2)")
@@ -227,7 +203,6 @@ def _(s):
     s.attempt("WITH q (x) AS (SELECT id FROM wa) INSERT INTO wb (n) SELECT x FROM q")
     stored = column(s.attempt("SELECT n FROM wb ORDER BY n"), "n")
     return judge([read, stored], [[1, 2], [1, 2]])
-
 @check("Field inside an object in ORDER BY with LIMIT")
 def _(s):
     s.make("CREATE DOCUMENT od")
@@ -236,7 +211,6 @@ def _(s):
     answer = [column(s.attempt(f"SELECT id FROM od ORDER BY {f}"), "id") for f in
               ("deep.n ASC LIMIT 1", "deep.n DESC LIMIT 1", "deep.n ASC", "od.body.deep.n ASC")]
     return judge(answer, [[2], [4], [2, 3, 1, 5, 4], [2, 3, 1, 5, 4]])
-
 @check("JOIN and a column that the INSERT left out")
 def _(s):
     s.make("CREATE TABLE jo (id INTEGER, note TEXT, email TEXT)", "CREATE TABLE jp (id INTEGER, email TEXT)",
@@ -250,13 +224,11 @@ def _(s):
     empty = s.sql("SELECT o.id AS id FROM jo o JOIN jp p ON o.id = p.id WHERE o.email IS NULL ORDER BY o.id")
     return judge([column(plain, "mail"), column(added, "mail"), column(empty, "id")],
                  [["h1", None, None, None], [None, None], [2, 3, 5]])
-
 @check("Calculation with an alias that is also a field name")
 def _(s):
     s.make("CREATE DOCUMENT ca", 'INSERT INTO ca DOCUMENT VALUES ({"id": 1, "a": "x", "info": {"n": -7}})')
     control = column(s.sql("SELECT ABS(z.info.n) AS v FROM ca z"), "v")
     return judge([control, column(s.attempt("SELECT ABS(a.info.n) AS v FROM ca a"), "v")], [[7], [7]], [[7], [None]])
-
 @check("INSERT … KV on an existing key")
 def _(s):
     s.make("CREATE KV ik")
@@ -264,13 +236,11 @@ def _(s):
     s.attempt("INSERT INTO ik KV (key, value) VALUES ('a', 2)")
     rows = s.sql("SELECT key, value FROM ik")
     return (REPAIRED if len(rows) == 1 else STILL), f"{len(rows)} rows with the key"
-
 @check("JSON parameter 2.0 over HTTP")
 def _(s):
     s.make("CREATE TABLE np (n INTEGER)", "INSERT INTO np (n) VALUES (5)")
     return judge([column(s.attempt("SELECT n / $1 AS v FROM np", params=[2.0]), "v"),
                   column(s.attempt("SELECT n / $1 AS v FROM np", params=[2.5]), "v")], [[2.5], [2]], [[2], [2]])
-
 @check("JSON parameter 2.0 in a prepared gRPC statement")
 def _(s):
     stub, pb = grpc_client(s)
@@ -279,7 +249,6 @@ def _(s):
     reply = stub.ExecutePrepared(pb.ExecutePreparedRequest(prepared_id=prepared.prepared_id, bind_json=["2.0"]))
     s.note("ExecutePrepared SELECT n / $1 AS v FROM gp, bind 2.0", reply.result_json)
     return (REPAIRED if "2.5" in reply.result_json else STILL), ""
-
 @check("Unknown function name in a condition")
 def _(s):
     s.make("CREATE TABLE uf (id INTEGER, n INTEGER)", "INSERT INTO uf (id, n) VALUES (1, 1), (2, 2)")
@@ -287,7 +256,6 @@ def _(s):
                s.attempt("SELECT id FROM uf WHERE NOT (no_such_function(n) = 1)"),
                s.attempt("DELETE FROM uf WHERE NOT (no_such_function(n) = 1)")]
     return (REPAIRED if all(map(is_error, answers)) else STILL), f"{sum(map(is_error, answers))} of 3 refused"
-
 @check("JOIN of two ENUM columns with different lists")
 def _(s):
     s.make("CREATE TABLE ea (id INTEGER, s ENUM('new','paid','sent'))", "CREATE TABLE eb (id INTEGER, s ENUM('sent','new','paid'))",
@@ -296,7 +264,6 @@ def _(s):
     if is_error(rows):
         return UNKNOWN
     return judge(sorted((r["x"], r["y"]) for r in rows), [(1, 1), (2, 2), (3, 3)])
-
 @check("JOIN with a view that has a GROUP BY")
 def _(s):
     s.make("CREATE TABLE gt (shop TEXT, n INTEGER)", "INSERT INTO gt (shop, n) VALUES ('a',1),('a',2),('a',3),('b',4)",
@@ -307,7 +274,6 @@ def _(s):
     if is_error(rows):
         return UNKNOWN
     return judge([(r.get("shop"), r.get("total")) for r in rows], [("a", 3), ("b", 1)])
-
 @check("Documents saved with storage.binary_document_body = false")
 def _(_s):
     s = Server()
@@ -319,7 +285,6 @@ def _(_s):
                       column(s.attempt("SELECT id FROM tb WHERE city NOT IN ('Rio', 'Lima')"), "id")], [[1], []])
     finally:
         s.stop()
-
 @check("INSERT into a view")
 def _(s):
     s.make("CREATE TABLE vt (id INTEGER, n INTEGER)", "INSERT INTO vt (id, n) VALUES (1, 1)", "CREATE VIEW vv AS SELECT id, n FROM vt")
@@ -327,7 +292,6 @@ def _(s):
     stored = column(s.sql("SELECT id FROM vt ORDER BY id"), "id")
     s.attempt("SELECT id FROM vv ORDER BY id")
     return REPAIRED if is_error(answer) or stored == [1, 9] else STILL
-
 @check("SEARCH TEXT inside documents")
 def _(s):
     s.make("CREATE DOCUMENT sd", 'INSERT INTO sd DOCUMENT VALUES ({"id": 1, "note": "the zebra sleeps"})',
@@ -337,7 +301,6 @@ def _(s):
     if is_error(control) or not control:
         return UNKNOWN, "the same search in a table found nothing"
     return REPAIRED if found and not is_error(found) else STILL
-
 @check("Graph functions with the nodes of other graphs")
 def _(s):
     s.make("CREATE GRAPH g_one", "CREATE GRAPH g_two", "INSERT INTO g_one NODE (label, name) VALUES ('p', 'a'), ('p', 'b')",
@@ -347,7 +310,6 @@ def _(s):
     if not all(isinstance(c, int) for c in counts):
         return UNKNOWN
     return (REPAIRED if counts == [2, 2] else STILL), f"2 nodes in the graph, {counts[0]} and {counts[1]} in the answers"
-
 @check("Columns collection and kind")
 def _(s):
     s.make("CREATE GRAPH ck_graph", "INSERT INTO ck_graph NODE (label, name) VALUES ('person', 'n1')",
@@ -359,14 +321,12 @@ def _(s):
         if is_error(rows) or len(rows) != 1 or rows[0].get("collection") != name or not rows[0].get("kind"):
             wrong.append(name)
     return (STILL, "wrong for " + ", ".join(wrong)) if wrong else REPAIRED
-
 @check("New column name in a lookup by row ID")
 def _(s):
     s.make("CREATE TABLE ra (id INTEGER, note TEXT)", "INSERT INTO ra (id, note) VALUES (1, 'hello')")
     rid = number(s.sql("SELECT rid FROM ra")[0]["rid"])
     return judge([column(s.attempt(f"SELECT note AS x FROM ra WHERE {c} = {rid}"), "x") for c in ("rid", "_entity_id")],
                  [["hello"], ["hello"]])
-
 @check("Document by row ID over gRPC")
 def _(s):
     stub, pb = grpc_client(s)
@@ -380,7 +340,6 @@ def _(s):
         except ValueError:
             bad += 1
     return (STILL if bad else REPAIRED), f"{bad} of 3 answers wrong"
-
 @check("ROLLBACK MIGRATION")
 def _(s):
     s.make("CREATE TABLE mt (id INTEGER, n INTEGER)", "INSERT INTO mt (id, n) VALUES (1, 1)",
@@ -388,7 +347,6 @@ def _(s):
     answer = s.attempt("ROLLBACK MIGRATION mig_one")
     rows = [(r["id"], r["n"]) for r in s.sql("SELECT id, n FROM mt ORDER BY id")]
     return (STILL, "refused, as documented") if is_error(answer) else judge(rows, [(1, 1), (2, 2)])
-
 @check("MAX of a FLOAT above 9.2e18")
 def _(s):
     s.make("CREATE TABLE mf (g TEXT, f FLOAT)", "INSERT INTO mf (g, f) VALUES ('a', 5e18), ('a', 1e19), ('a', 3e19), ('a', 2e19)")
@@ -399,14 +357,12 @@ def _(s):
     except (TypeError, ValueError):
         return UNKNOWN
     return judge(answer, [[3e19], [3e19], [1e19]])
-
 @check("TIME compared with a bad text")
 def _(s):
     s.make("CREATE TABLE tt (id INTEGER, at TIME)", "INSERT INTO tt (id, at) VALUES (1, '08:00:00'), (2, '09:00:00')")
     s.sql("SELECT id FROM tt WHERE at = '08:00:00'")
     answers = [s.attempt(f"SELECT id FROM tt WHERE at {o} 'not a time'") for o in ("=", "<>", ">")]
     return (REPAIRED if all(map(is_error, answers)) else STILL), f"{sum(map(is_error, answers))} of 3 give an error"
-
 @check("SUM of whole numbers over a JOIN")
 def _(s):
     s.make("CREATE TABLE sa (id INTEGER, big BIGINT)", "INSERT INTO sa (id, big) VALUES (1, 9007199254740993), (2, 2)",
@@ -417,7 +373,6 @@ def _(s):
     joined = answer if isinstance(answer, str) else [number(v) for v in answer]
     exact = joined == [9007199254740995] and not any(isinstance(v, float) for v in answer) and "." not in small
     return (UNKNOWN if alone != [9007199254740995] else REPAIRED if exact else STILL), f"alone {alone}, joined {answer}"
-
 @check("Backslash in LIKE and ILIKE")
 def _(s):
     s.make("CREATE TABLE lk (id INTEGER, t TEXT)")
@@ -425,7 +380,6 @@ def _(s):
         s.sql(f"INSERT INTO lk (id, t) VALUES ({i}, $1)", params=[t])
     a, b = (column(s.attempt(f"SELECT id FROM lk WHERE t {o} '50\\%' ORDER BY id"), "id") for o in ("LIKE", "ILIKE"))
     return (REPAIRED if a == b else STILL), f"LIKE {a}, ILIKE {b}"
-
 @check("COPY … HEADER false")
 def _(s):
     path = s.folder / "people.csv"
@@ -436,7 +390,6 @@ def _(s):
     if not rows:
         return UNKNOWN
     return judge(sorted((number(r.get("id")), r.get("name")) for r in rows), [(7, "Ana"), (8, "Bia")])
-
 @check("Objects inside a log entry")
 def _(s):
     entry = {"message": "m", "ctx": {"a": 1, "list": [1, {"b": 2}]}}
@@ -447,13 +400,11 @@ def _(s):
     s.attempt("SELECT ctx FROM app")
     entries = json.loads(text).get("entries") or [{}]
     return judge(entries[0].get("ctx"), entry["ctx"])
-
 @check("red insert without --path or --bind")
 def _(s):
     code, text = red("insert", "users", '{"name": "Ana"}')
     s.note("red insert users '{\"name\": \"Ana\"}'", f"exit code {code}: {text}")
     return STILL if code == 0 else REPAIRED
-
 @check("Commit policy quorum without a replica")
 def _(_s):
     s = Server("--role", "primary", env={"RED_PRIMARY_COMMIT_POLICY": "quorum", "RED_REPLICATION_QUORUM_MODE": "sync",
@@ -467,12 +418,10 @@ def _(_s):
         return (REPAIRED if all(answers) else STILL), f"refused: CREATE {answers[0]}, INSERT {answers[1]}, /rows {answers[2]}, /bulk/rows {answers[3]}"
     finally:
         s.stop()
-
 def lease_env(root, archive):
     env = {"RED_BACKEND": "fs", "RED_FS_PATH": str(root / "store"), "RED_BACKUP_ON_SHUTDOWN": "true", "RED_AUTO_RESTORE": "true",
            "RED_LEASE_REQUIRED": "true", "RED_LEASE_TTL_SECS": "5"}
     return env | ({"RED_SERVERLESS_WAL_ARCHIVE": "true"} if archive else {})
-
 @check("Restart with a lease and a log archive")
 def _(_s):
     notes, wrong, ran = _s.notes, [], 0
@@ -502,7 +451,6 @@ def _(_s):
             finally:
                 s.stop()
     return (STILL if wrong else REPAIRED if ran else UNKNOWN), f"{ran} cases, wrong: {wrong or 'none'}"
-
 @check("Restart with a lease when only data.rdb is missing")
 def _(_s):
     mixed, ran = [], 0
@@ -534,7 +482,6 @@ def _(_s):
             s.stop()
             _s.notes += s.notes
     return (STILL if mixed else REPAIRED if ran == 2 else UNKNOWN), f"copy and old log mixed: {mixed or 'no'} ([1] is the older copy, [2, 10] are the newest rows)"
-
 @check("/health after an export")
 def _(_s):
     s = Server()
@@ -549,7 +496,6 @@ def _(_s):
         return (UNKNOWN if before != 200 else REPAIRED if after[:2] == [200, 200] else STILL), f"before {before}, after {after}, after a checkpoint {later}"
     finally:
         s.stop()
-
 def many_creates(s, prefix, statement="CREATE TABLE {t} (id INTEGER)"):
     """Tables created at once: errors, and how many of those tables exist anyway."""
     def one(i):
@@ -565,12 +511,10 @@ def many_creates(s, prefix, statement="CREATE TABLE {t} (id INTEGER)"):
     exist = sum(not is_error(s.attempt(f"SELECT id FROM {prefix}{i}")) for i, _ in errors)
     s.notes[:] = kept + [f"-- 240 times {statement} from 8 connections: {len(errors)} errors, {exist} of these tables exist. First error: {errors[0][1][:300] if errors else 'none'}"]
     return len(errors)
-
 @check("Tables created at once on a single server")
 def _(s):
     errors = many_creates(s, "many")
     return (STILL if errors else REPAIRED), f"{errors} of 240 answered an error"
-
 @check("Tables created at once on a primary")
 def _(_s):
     s = Server("--role", "primary")
@@ -580,7 +524,6 @@ def _(_s):
         return (STILL if any(errors) else REPAIRED), f"errors: {errors[0]} of 240 CREATE TABLE, {errors[1]} of 240 first INSERT"
     finally:
         s.stop()
-
 def seconds(s, text, times=3):
     best = 1e9
     for _ in range(times):
@@ -592,7 +535,6 @@ def seconds(s, text, times=3):
         best = min(best, time.monotonic() - start)
     s.notes.append(f"{text}\n      → {best:.3f} s")
     return best
-
 @check("Range on an indexed column after many updates and deletes")
 def _(_s):
     s = Server()
@@ -614,7 +556,6 @@ def _(_s):
         return (STILL if slow > 1 else REPAIRED if slow < max(0.05, fresh * 4) else UNKNOWN), f"fresh {fresh:.3f} s, after the changes {used:.3f} s, after a checkpoint {saved:.3f} s"
     finally:
         s.stop()
-
 @check("UPDATE of 9,000 rows on a primary and on a single server")
 def _(_s):
     took, memory = {}, {}
@@ -630,7 +571,6 @@ def _(_s):
         _s.notes += s.notes
     ratio = took["primary"] / took["standalone"]
     return (STILL if ratio > 3 else REPAIRED if ratio < 2 else UNKNOWN), f"single server {took['standalone']:.2f} s, primary {took['primary']:.2f} s, {ratio:.1f} times; memory after the load {memory} MB"
-
 @check("INSERT … SELECT … NOT EXISTS")
 def _(s):
     s.make("CREATE TABLE ia (id INTEGER PRIMARY KEY, n INTEGER)", "CREATE TABLE ib (id INTEGER PRIMARY KEY, n INTEGER)", "CREATE TABLE ic (id INTEGER PRIMARY KEY, n INTEGER)")
@@ -640,7 +580,6 @@ def _(s):
     slow = seconds(s, "INSERT INTO ib (id, n) SELECT a.id, a.n FROM ia a WHERE NOT EXISTS (SELECT 1 FROM ib b WHERE b.id = a.id)", 1)
     count = s.sql("SELECT COUNT(*) AS c FROM ib")
     return (UNKNOWN if number(count[0]["c"]) != 5000 else STILL if slow > plain * 5 and slow > 0.5 else REPAIRED), f"plain {plain:.2f} s for 5,000 rows, with NOT EXISTS {slow:.2f} s for 2,500 rows"
-
 @check("INSERT … ON CONFLICT DO NOTHING")
 def _(s):
     times = {}
@@ -655,7 +594,6 @@ def _(s):
     s.notes = [n if len(n) < 700 else n[:100] + "… → " + n.rsplit("→", 1)[-1] for n in s.notes]
     slow = any(max(new, old) > max(0.05, plain * 5) for plain, new, old in times.values())
     return (STILL if slow else REPAIRED), "1,000 rows into " + "; ".join(f"{k:,}: plain {a:.3f} s, new keys {b:.3f} s, existing keys {c:.3f} s" for k, (a, b, c) in times.items())
-
 @check("Advisory lock after the PostgreSQL connection closes")
 def _(s):
     first = s.psql("SELECT PG_TRY_ADVISORY_LOCK(4711)")
@@ -664,7 +602,6 @@ def _(s):
     if first not in ("t", "true"):
         return UNKNOWN
     return REPAIRED if second in ("t", "true") else STILL
-
 @check("IN and NOT IN with an empty subquery")
 def _(s):
     s.make("CREATE TABLE ea1 (id INTEGER)", "INSERT INTO ea1 (id) VALUES (1), (2)", "CREATE TABLE ea2 (id INTEGER)")
@@ -675,27 +612,23 @@ def _(s):
     labels = ("NOT (id IN …)", "id NOT IN …", "id IN …", "id IN … again", "id IN … with psql")
     bad = [l for l, a, r in zip(labels, answers, ([1, 2], [1, 2], [], [], "")) if a != r]
     return (STILL, "wrong: " + ", ".join(bad)) if bad else REPAIRED
-
 @check("UPDATE with EXISTS in the condition")
 def _(s):
     s.make("CREATE TABLE ux (id INTEGER, n INTEGER)", "INSERT INTO ux (id, n) VALUES (1, 0), (2, 0)", "CREATE TABLE uy (id INTEGER)", "INSERT INTO uy (id) VALUES (2)")
     s.attempt("UPDATE ux SET n = 1 WHERE EXISTS (SELECT 1 FROM uy WHERE uy.id = ux.id)")
     return judge(column(s.sql("SELECT n FROM ux ORDER BY id"), "n"), [0, 1])
-
 @check("Migration with a semicolon inside a text")
 def _(s):
     s.make("CREATE TABLE ms (id INTEGER, t TEXT)")
     s.attempt("CREATE MIGRATION mig_text AS INSERT INTO ms (id, t) VALUES (1, 'a;b')")
     s.attempt("APPLY MIGRATION mig_text")
     return judge(column(s.sql("SELECT t FROM ms"), "t"), ["a;b"])
-
 @check("FROM ANY with a parameter in LIMIT")
 def _(s):
     s.make("CREATE TABLE fa (id INTEGER)", "INSERT INTO fa (id) VALUES (1)")
     s.attempt("FROM ANY LIMIT 1", quiet=True)
     answer = s.attempt("FROM ANY LIMIT $1", params=[1])
     return STILL if is_error(answer) else REPAIRED
-
 @check("Edge to nodes that don't exist")
 def _(s):
     s.make("CREATE GRAPH eg")
@@ -703,7 +636,6 @@ def _(s):
     if status in (404, 405) or "missing" in text and "field" in text:
         return UNKNOWN
     return STILL if status < 300 else REPAIRED
-
 @check("Filters of /hybrid/search")
 def _(s):
     s.make("CREATE DOCUMENT hs", 'INSERT INTO hs DOCUMENT VALUES ({"id": 1, "team": "red", "note": "zebra"})', 'INSERT INTO hs DOCUMENT VALUES ({"id": 2, "team": "blue", "note": "zebra"})',
@@ -716,7 +648,6 @@ def _(s):
         found[name] = [count({})] + [count({"filters": [{"field": "team", "op": "eq", "value": team}]}) for team in ("red", "green")]
     right = {name: counts == [2, 1, 0] for name, counts in found.items()}
     return (REPAIRED if all(right.values()) else STILL), f"answers without a filter, with red, with green: documents {found['hs']}, table {found['ht2']}; right: 2, 1, 0"
-
 @check("Views after a restart")
 def _(_s):
     s = Server()
@@ -729,7 +660,6 @@ def _(_s):
         return judge(column(answer, "id"), [1]) if not is_error(answer) else STILL
     finally:
         s.stop()
-
 @check("SCRUB with a damaged log")
 def _(_s):
     results = {}
@@ -758,7 +688,6 @@ def _(_s):
             _s.notes += s.notes
     values = results.values()
     return (STILL if "damage not reported" in values else REPAIRED if "damage reported" in values else UNKNOWN), json.dumps(results)
-
 @check("REDDB_HTTP_HANDLER_TIMEOUT_MS")
 def _(_s):
     codes = {}
@@ -776,7 +705,6 @@ def _(_s):
             s.stop()
         _s.notes += s.notes[-2:]
     return (UNKNOWN if codes["option"] == 200 else REPAIRED if codes["variable"] == codes["option"] else STILL), f"answers {codes}"
-
 @check("SET CONFIG logging.format")
 def _(_s):
     s = Server()
@@ -796,7 +724,6 @@ def _(_s):
         return (UNKNOWN if not option else REPAIRED if stored else STILL), f"JSON lines with the stored setting: {stored}, with --log-format json: {option}"
     finally:
         s.stop()
-
 @check("Variables with a wrong name")
 def _(_s):
     s = Server(env={"RED_REPLICATION_MODE": "replica", "RED_PRIMARY_ADDR": "http://127.0.0.1:1"})
@@ -808,7 +735,6 @@ def _(_s):
         return (STILL if accepted and not warned else REPAIRED), f"accepts writes: {accepted}, warning in the log: {warned}"
     finally:
         s.stop()
-
 @check("Configuration file on the first start")
 def _(_s):
     root = pathlib.Path(tempfile.mkdtemp(dir=ROOT))
@@ -822,13 +748,11 @@ def _(_s):
         return REPAIRED if "1234" in json.dumps(rows) else STILL
     finally:
         s.stop()
-
 @check("red status --bind")
 def _(s):
     code, text = red("status", "--bind", f"127.0.0.1:{free_ports(1)[0]}")
     s.note("red status --bind (nothing listens there)", f"exit code {code}: {text}")
     return STILL if code == 0 else REPAIRED
-
 @check("red admin cache sweep with options")
 def _(s):
     texts = []
@@ -837,7 +761,6 @@ def _(s):
         s.note("red admin cache " + " ".join(arguments) + " --bind …", f"exit code {code}: {text}")
         texts.append(text)
     return STILL if any("unknown flag" in t.lower() for t in texts) else REPAIRED
-
 @check("red auth create-user")
 def _(s):
     codes = []
@@ -846,7 +769,6 @@ def _(s):
         s.note("red auth " + " ".join(arguments).replace(PASSWORD, "…"), f"exit code {code}: {text}")
         codes.append(code)
     return (STILL if 0 in codes else REPAIRED), f"exit codes {codes}; no server and no file was named"
-
 @check("Size of a small database in one file")
 def _(s):
     folder = pathlib.Path(tempfile.mkdtemp(dir=ROOT))
@@ -866,7 +788,6 @@ def _(s):
     s.note("a server with the preset embedded, one row, normal stop", json.dumps(sizes))
     total.append(sum(sizes.values()))
     return (STILL if max(total) > 4_000_000 else REPAIRED), "MB: " + ", ".join(f"{t / 1e6:.1f}" for t in total)
-
 @check("red dump with a graph and a time series")
 def _(_s):
     s = Server()
@@ -883,7 +804,6 @@ def _(_s):
         return (REPAIRED if len(found) == 3 else STILL), f"in the dump: {found or 'none of the three'}"
     finally:
         s.stop()
-
 @check("red dump with a password column")
 def _(_s):
     s = Server()
@@ -897,7 +817,6 @@ def _(_s):
         return (STILL if "***" in dump else REPAIRED), "the dump must not pass *** as a value"
     finally:
         s.stop()
-
 @check("Approximate vector search against exact search")
 def _(s):
     import random
@@ -918,7 +837,6 @@ def _(s):
             times[mode].append(time.monotonic() - begin)
     exact, near = (sorted(t)[30] * 1000 for t in times.values())
     return (STILL if near > exact * 1.1 else REPAIRED), f"20,000 vectors of 64 numbers, median of 60: exact {exact:.2f} ms, approximate {near:.2f} ms"
-
 def old_folder(rows):
     """A folder made by the old program, opened with the new one."""
     s = Server(binary=OLD)
@@ -929,10 +847,8 @@ def old_folder(rows):
     s.send("POST", "/checkpoint", {})
     s.stop()
     return s
-
 def red_version(binary):
     return subprocess.run([binary, "version"], capture_output=True, text=True, env=clean_env(), cwd=ROOT).stdout.strip()
-
 @check("Range on an indexed column in an old folder")
 def _(_s):
     if not OLD:
@@ -951,7 +867,6 @@ def _(_s):
         return (STILL if half > 1 else REPAIRED), f"half-open range {half:.3f} s, with BETWEEN {both:.3f} s"
     finally:
         s.stop()
-
 @check("Vault for an old folder without one")
 def _(_s):
     if not OLD:
@@ -969,9 +884,7 @@ def _(_s):
         return STILL, str(error)[:200]
     finally:
         s.stop()
-
 LOGIN = {}
-
 def login_server():
     """One server with an administrator, shared by the checks below."""
     if "server" not in LOGIN:
@@ -982,24 +895,20 @@ def login_server():
         LOGIN["server"] = s
     LOGIN["server"].notes = []
     return LOGIN["server"]
-
 def login(s, name, password=PASSWORD):
     status, text = s.send("POST", "/auth/login", {"username": name, "password": password}, quiet=True)
     if status != 200:
         raise RuntimeError(f"login of {name}: {status} {text[:200]}")
     return json.loads(text)["token"]
-
 def user(s, name, role):
     status, text = s.send("POST", "/auth/users", {"username": name, "password": PASSWORD, "role": role}, quiet=True)
     if status not in (200, 201):
         raise RuntimeError(f"user {name}: {status} {text[:200]}")
     s.notes.append(f"-- user {name} with the role {role}")
     return login(s, name)
-
 def policy(s, name, actions, resources, to):
     body = {"id": name, "version": 1, "statements": [{"effect": "allow", "actions": actions, "resources": resources}]}
     s.make(f"CREATE POLICY '{name}' AS '{json.dumps(body)}'", f"ATTACH POLICY '{name}' TO USER {to}")
-
 @check("SQL over HTTP with the role read")
 def _(_s):
     s = login_server()
@@ -1010,7 +919,6 @@ def _(_s):
     s.notes.append("-- as reader_one:")
     status, _ = s.send("POST", "/query", {"query": "SELECT id FROM lr"}, token)
     return STILL if status in (401, 403) else REPAIRED if status == 200 else UNKNOWN
-
 @check("Own password over HTTP with the role read")
 def _(_s):
     s = login_server()
@@ -1019,7 +927,6 @@ def _(_s):
     status, text = s.send("POST", "/auth/change-password", {"username": "reader_two", "old_password": PASSWORD, "new_password": PASSWORD + "x"}, token, quiet=True)
     s.note("POST /auth/change-password as reader_two", f"{status} {text}")
     return STILL if status in (401, 403) else REPAIRED if status == 200 else UNKNOWN
-
 @check("WITH for a user with rights on one table")
 def _(_s):
     s = login_server()
@@ -1031,7 +938,6 @@ def _(_s):
     control = s.attempt("SELECT id FROM lw", token=token)
     answer = s.attempt("WITH q AS (SELECT id FROM lw) SELECT id FROM q", token=token)
     return UNKNOWN if is_error(control) else STILL if is_error(answer) else REPAIRED
-
 @check("REVOKE INSERT and the right to read")
 def _(_s):
     s = login_server()
@@ -1043,7 +949,6 @@ def _(_s):
     s.make("REVOKE INSERT ON TABLE lv FROM writer_two")
     after = s.attempt("SELECT id FROM lv", token=token)
     return UNKNOWN if is_error(before) else STILL if is_error(after) else REPAIRED
-
 @check("Insert over HTTP and gRPC with a GRANT")
 def _(_s):
     s = login_server()
@@ -1058,7 +963,6 @@ def _(_s):
     grpc_answer = grpc_try(s, "Query", "INSERT INTO li (id) VALUES (4)", token)
     ok = row < 300 and bulk < 300 and grpc_answer == "OK"
     return (UNKNOWN if is_error(control) else REPAIRED if ok else STILL), f"/rows {row}, /bulk/rows {bulk}, gRPC {grpc_answer}"
-
 @check("Refused EXPLAIN over gRPC")
 def _(_s):
     s = login_server()
@@ -1072,7 +976,6 @@ def _(_s):
     if control != "OK" or "OK" in codes:
         return UNKNOWN, f"allowed table {control}, other table {codes}"
     return (REPAIRED if codes == ["PERMISSION_DENIED"] * 2 else STILL), f"allowed table {control}, other table {codes}"
-
 @check("Vault keys named like a keyword")
 def _(_s):
     s = login_server()
@@ -1080,7 +983,6 @@ def _(_s):
     s.make("CREATE VAULT keywords WITH OWN MASTER KEY", "VAULT PUT keywords.select = 'made-up'", "VAULT PUT keywords.plain = 'made-up'")
     text = json.dumps(s.sql("LIST VAULT keywords"))
     return REPAIRED if '"select"' in text else STILL if "SELECT" in text else UNKNOWN
-
 @check("--auth with REDDB_USERNAME and without --require-auth")
 def _(_s):
     s = Server("--auth", env={"REDDB_USERNAME": "root", "REDDB_PASSWORD": PASSWORD})
@@ -1094,7 +996,6 @@ def _(_s):
         return REPAIRED if status == 200 or told else STILL
     finally:
         s.stop()
-
 @check("MIN and MAX in a JOIN with a masked column")
 def _(_s):
     s = login_server()
@@ -1108,7 +1009,6 @@ def _(_s):
     control = s.attempt("SELECT a.n AS n FROM ma a JOIN mb b ON a.id = b.id", token=token)
     answer = s.attempt("SELECT MAX(a.n) AS m FROM ma a JOIN mb b ON a.id = b.id", token=token)
     return UNKNOWN if is_error(control) else STILL if is_error(answer) else judge(column(answer, "m"), [9])
-
 @check("First INSERT in a cluster into a table that nobody created")
 def _(s):
     path = pathlib.Path(__file__).with_name("test-cluster-native.py")
@@ -1116,7 +1016,6 @@ def _(s):
     native = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(native)
     found = {}
-
     def instead(query):
         for n in range(3):
             table = f"nobody{n}"
@@ -1126,14 +1025,11 @@ def _(s):
             time.sleep(1)
             found[table] = sorted(r["id"] for r in query(f"SELECT id FROM {table}"))
         raise KeyboardInterrupt
-
     asked, ports = native.request, []
-
     def remember(port, path, sql=None):
         if port not in ports:
             ports.append(port)
         return asked(port, path, sql)
-
     native.request, native.seed = remember, instead
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
         try:
@@ -1142,9 +1038,7 @@ def _(s):
             pass
     s.note("three servers, one table through each: INSERT INTO nobody0 (id, t) VALUES (1, 'v1'), … (8, 'v8'), also nobody1 and nobody2; then SELECT id", json.dumps(found))
     return (REPAIRED if found and all(v == list(range(1, 9)) for v in found.values()) else STILL if found else UNKNOWN), ""
-
 GRPC = {}
-
 def grpc_client(s):
     import grpc
     if not GRPC:
@@ -1157,7 +1051,6 @@ def grpc_client(s):
         import reddb_pb2_grpc
         GRPC.update(pb=reddb_pb2, stubs=reddb_pb2_grpc)
     return GRPC["stubs"].RedDbStub(grpc.insecure_channel(f"127.0.0.1:{s.grpc}")), GRPC["pb"]
-
 def grpc_try(s, method, text, token):
     import grpc
     stub, pb = grpc_client(s)
@@ -1168,7 +1061,6 @@ def grpc_try(s, method, text, token):
         code, detail = error.code().name, error.details()
     s.note(f"gRPC {method}: {text}", f"{code} {detail}")
     return code
-
 @check("Every documented function and type example")
 def _(_s):
     s = Server()
@@ -1181,7 +1073,6 @@ def _(_s):
         return (REPAIRED if done.returncode == 0 else STILL if done.returncode == 2 else UNKNOWN), lines[-1] if lines else "no answer"
     finally:
         s.stop()
-
 def main():
     global BINARY, OLD, ROOT
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1225,6 +1116,5 @@ def main():
     print({v: sum(r["result"] == v for r in results) for v in (STILL, REPAIRED, UNKNOWN)})
     if options.json:
         options.json.write_text(json.dumps(results, indent=1, ensure_ascii=False))
-
 if __name__ == "__main__":
     main()

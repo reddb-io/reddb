@@ -19,7 +19,7 @@ fn field(runtime: &RedDBRuntime, label: &str, name: &str) -> i64 {
     set_current_connection_id(9);
     let answer = runtime.execute_query(&sql).expect(&sql);
     let records = &answer.result.records;
-    assert_eq!(records.len(), 1, "{sql}");
+    assert_eq!(records.len(), 1);
     match records[0].get(name) {
         Some(Value::Integer(n) | Value::BigInt(n)) => *n,
         Some(Value::Float(n)) => *n as i64,
@@ -30,12 +30,12 @@ fn field(runtime: &RedDBRuntime, label: &str, name: &str) -> i64 {
 fn graph(directory: &tempfile::TempDir, keeps_versions: bool) -> Arc<RedDBRuntime> {
     let options =
         crate::RedDBOptions::persistent(directory.path().join("graph.rdb")).with_auto_checkpoint(0);
-    let runtime = Arc::new(RedDBRuntime::with_options(options).expect("runtime"));
-    on(&runtime, 1, "CREATE GRAPH g").expect("graph");
+    let runtime = Arc::new(RedDBRuntime::with_options(options).expect(""));
+    on(&runtime, 1, "CREATE GRAPH g").expect("");
     if keeps_versions {
-        runtime.vcs_set_versioned("g", true).expect("versions");
+        runtime.vcs_set_versioned("g", true).expect("");
     }
-    let keeps = runtime.update_keeps_old_version("g").expect("graph");
+    let keeps = runtime.update_keeps_old_version("g").expect("");
     assert_eq!(keeps, keeps_versions);
     for sql in [
         "INSERT INTO g NODE (label, a, b, base) VALUES ('node', 0, 0, 1)",
@@ -53,7 +53,7 @@ fn two_updates_of_one_node_or_edge_keep_both_changes() {
     for keeps_versions in [false, true] {
         for (target, label) in [("NODES", "node"), ("EDGES", "edge")] {
             for computed in [false, true] {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let runtime = graph(&directory, keeps_versions);
                 let start = Arc::new(Barrier::new(3));
                 let (answer, answers) = mpsc::channel();
@@ -74,7 +74,7 @@ fn two_updates_of_one_node_or_edge_keep_both_changes() {
                                 );
                                 start.wait();
                                 let changed = on(&runtime, client, &sql);
-                                answer.send((name, changed)).expect("the test reads");
+                                answer.send((name, changed)).expect("");
                             }
                         })
                     })
@@ -82,11 +82,11 @@ fn two_updates_of_one_node_or_edge_keep_both_changes() {
                 let (mut lost, mut refused, mut reason) = (0, 0, String::new());
                 for round in 1..=ROUNDS {
                     start.wait();
-                    let both = [(); 2].map(|()| answers.recv().expect("answer"));
+                    let both = [(); 2].map(|()| answers.recv().expect(""));
                     for (name, changed) in both {
                         match changed {
                             Ok(rows) => {
-                                assert_eq!(rows, 1, "{target} {name}");
+                                assert_eq!(rows, 1);
                                 lost += i64::from(field(&runtime, label, name) != round);
                             }
                             Err(error) => {
@@ -97,7 +97,7 @@ fn two_updates_of_one_node_or_edge_keep_both_changes() {
                     }
                 }
                 for thread in threads {
-                    thread.join().expect("thread");
+                    thread.join().expect("");
                 }
                 let what =
                     format!("{target}, keeps versions {keeps_versions}, computed {computed}");
@@ -109,14 +109,14 @@ fn two_updates_of_one_node_or_edge_keep_both_changes() {
             }
         }
     }
-    assert!(wrong.is_empty(), "lost changes: {wrong:#?}");
+    assert!(wrong.is_empty());
 }
 
 #[test]
 fn a_node_or_edge_counts_on_from_its_last_value() {
     let mut wrong = Vec::new();
     for keeps_versions in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let runtime = graph(&directory, keeps_versions);
         for (target, label) in [("NODES", "node"), ("EDGES", "edge")] {
             let sql = format!("UPDATE g {target} SET a = a + 1 WHERE label = '{label}'");
@@ -130,12 +130,12 @@ fn a_node_or_edge_counts_on_from_its_last_value() {
             }
         }
     }
-    assert!(wrong.is_empty(), "wrong counts: {wrong:#?}");
+    assert!(wrong.is_empty());
 }
 
 #[test]
 fn updates_of_many_nodes_do_not_wait_for_each_other_for_ever() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = graph(&directory, false);
     for n in 0..40 {
         let sql = format!("INSERT INTO g NODE (label, a, b, n) VALUES ('many-{n}', 0, 0, {n})");
@@ -149,7 +149,7 @@ fn updates_of_many_nodes_do_not_wait_for_each_other_for_ever() {
         "SET d = {} WHERE label = 'many-7'",
         "SET e = {} WHERE label = 'many-7'",
     ];
-    on(&runtime, 1, "UPDATE g NODES SET c = 0 WHERE n >= 0").expect("start value");
+    on(&runtime, 1, "UPDATE g NODES SET c = 0 WHERE n >= 0").expect("");
     for (client, change) in (1..).zip(clients) {
         let (runtime, done) = (Arc::clone(&runtime), done.clone());
         std::thread::spawn(move || {
@@ -167,33 +167,28 @@ fn updates_of_many_nodes_do_not_wait_for_each_other_for_ever() {
     for ended in 0..clients.len() {
         let left = until.saturating_duration_since(Instant::now());
         let Ok((change, wrong)) = is_done.recv_timeout(left) else {
-            panic!("only {ended} of {} clients have ended", clients.len());
+            panic!("{ended} {}", clients.len());
         };
-        assert!(
-            wrong.is_empty(),
-            "{change}: {} of 100: {:?}",
-            wrong.len(),
-            wrong[0]
-        );
+        assert!(wrong.is_empty());
     }
     for label in ["many-0", "many-7", "many-39"] {
         for name in ["a", "b", "c"] {
-            assert_eq!(field(&runtime, label, name), 100, "{label}, {name}");
+            assert_eq!(field(&runtime, label, name), 100);
         }
     }
     for name in ["d", "e"] {
-        assert_eq!(field(&runtime, "many-7", name), 100, "{name}");
+        assert_eq!(field(&runtime, "many-7", name), 100);
     }
 }
 
 #[test]
 #[ignore = "a measurement, started by hand"]
 fn speed_of_updates_of_one_node_by_one_client() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = graph(&directory, false);
     let update = |round: u32| {
         let sql = format!("UPDATE g NODES SET a = {round} WHERE label = 'node'");
-        on(&runtime, 1, &sql).expect("UPDATE");
+        on(&runtime, 1, &sql).expect("");
     };
     (0..500).for_each(update);
     let start = Instant::now();

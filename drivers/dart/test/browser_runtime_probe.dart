@@ -1,14 +1,11 @@
 import 'dart:js_interop';
-
 import 'package:reddb/reddb_browser.dart';
-
 @JS('reddbBrowserModule')
 external JSObject get module;
 @JS('probeComplete')
 external void complete(JSAny? value);
 @JS('probeFailed')
 external void failed(JSString message);
-
 Future<void> main() async {
   BrowserRuntime? runtime;
   try {
@@ -51,7 +48,6 @@ Future<void> main() async {
     await runtime?.close();
   }
 }
-
 Future<Object> databaseProbe() async {
   BrowserDatabaseSession? session;
   BrowserDatabaseSession? peer;

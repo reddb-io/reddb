@@ -48,7 +48,6 @@ impl FastWatchdogSlot {
             .store(now.saturating_add(timeout_ms), Ordering::Release);
         FastWatchdogGuard { slot: self }
     }
-
     fn overdue_secs(&self, now_ms: u64) -> Option<u64> {
         let deadline = self.deadline_ms.load(Ordering::Acquire);
         if deadline == 0 || now_ms < deadline {
@@ -100,12 +99,10 @@ impl ExecutionWatchdog {
             parked_checks: Arc::clone(&self.parked_checks),
         })
     }
-
     #[cfg(test)]
     pub(crate) fn parked_checks(&self) -> usize {
         self.parked_checks.load(Ordering::Acquire)
     }
-
     pub(crate) fn register_fast_slot(&self, origin: &'static str) -> Arc<FastWatchdogSlot> {
         let slot = Arc::new(FastWatchdogSlot {
             deadline_ms: AtomicU64::new(0),
@@ -117,7 +114,6 @@ impl ExecutionWatchdog {
         slots.push(Arc::downgrade(&slot));
         slot
     }
-
     fn has_overdue_fast_slot(&self) -> bool {
         let slots = self.fast_slots.lock();
         if slots.is_empty() {
@@ -129,11 +125,9 @@ impl ExecutionWatchdog {
                 .is_some_and(|slot| slot.overdue_secs(now).is_some())
         })
     }
-
     pub(crate) fn is_ready(&self) -> bool {
         self.timed_out_inflight.load(Ordering::Acquire) == 0 && !self.has_overdue_fast_slot()
     }
-
     pub(crate) fn overdue_executions(&self) -> (usize, Vec<OverdueExecution>) {
         let mut listed = Vec::new();
         let mut total = 0usize;
@@ -223,13 +217,11 @@ impl ExecutionTicket {
             (None, None) => "<unlabelled execution>".to_string(),
         }
     }
-
     pub(crate) fn set_origin(&self, origin: String) {
         if let Ok(mut slot) = self.origin_label.lock() {
             *slot = Some(bounded_label(origin));
         }
     }
-
     pub(crate) fn label_scope(self: &Arc<Self>) -> ExecutionLabelScope {
         let previous = LABEL_TICKET.with(|slot| slot.borrow_mut().replace(Arc::clone(self)));
         ExecutionLabelScope {
@@ -237,13 +229,11 @@ impl ExecutionTicket {
             _thread: PhantomData,
         }
     }
-
     pub(crate) fn report_until_settled(self: &Arc<Self>) {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(report_while_overdue(Arc::clone(self)));
         }
     }
-
     fn report_overdue(&self) {
         tracing::warn!(
             target: "reddb::watchdog",
@@ -252,22 +242,18 @@ impl ExecutionTicket {
             "execution exceeded its deadline and is still running; it occupies one place for statements until it finishes"
         );
     }
-
     fn publish_overdue(&self) {
         if let Ok(mut overdue) = self.overdue.lock() {
             overdue.retain(|ticket| ticket.upgrade().is_some_and(|ticket| ticket.is_overdue()));
             overdue.push(self.this.clone());
         }
     }
-
     fn is_overdue(&self) -> bool {
         phase(self.state.load(Ordering::Acquire)) == TIMED_OUT
     }
-
     pub(crate) fn completion(self: &Arc<Self>) -> ExecutionCompletion {
         ExecutionCompletion(Arc::clone(self))
     }
-
     pub(crate) fn install(self: &Arc<Self>) -> ExecutionTicketScope {
         let previous = CURRENT_TICKET.with(|slot| slot.borrow_mut().replace(Arc::clone(self)));
         ExecutionTicketScope {
@@ -275,7 +261,6 @@ impl ExecutionTicket {
             _thread: PhantomData,
         }
     }
-
     pub(crate) fn mark_timed_out(&self) -> bool {
         self.timed_out_inflight.fetch_add(1, Ordering::AcqRel);
         let mut word = self.state.load(Ordering::Acquire);
@@ -299,7 +284,6 @@ impl ExecutionTicket {
             }
         }
     }
-
     fn span_clock(&self) -> Duration {
         #[cfg(test)]
         if let Some(elapsed) = self.frozen_elapsed.get() {
@@ -307,7 +291,6 @@ impl ExecutionTicket {
         }
         self.origin.elapsed()
     }
-
     pub(crate) fn mark_timed_out_if_overdue(&self, deadline: Duration) -> DeadlineCheck {
         loop {
             let word = self.state.load(Ordering::Acquire);
@@ -342,7 +325,6 @@ impl ExecutionTicket {
             self.timed_out_inflight.fetch_sub(1, Ordering::AcqRel);
         }
     }
-
     fn park(&self) -> bool {
         let mut word = self.state.load(Ordering::Acquire);
         loop {
@@ -360,7 +342,6 @@ impl ExecutionTicket {
             }
         }
     }
-
     fn resume(&self) {
         let now_us = u64::try_from(self.span_clock().as_micros()).unwrap_or(u64::MAX >> 2);
         let resumed = (now_us << SPAN_SHIFT) | RUNNING;
@@ -377,7 +358,6 @@ impl ExecutionTicket {
             }
         }
     }
-
     fn mark_completed(&self) {
         let previous = self.state.swap(COMPLETED, Ordering::AcqRel);
         if phase(previous) == TIMED_OUT {
@@ -498,7 +478,6 @@ impl Drop for ExecutionCompletion {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn overdue_execution_is_named_by_its_statement() {
         let watchdog = ExecutionWatchdog::default();
@@ -527,12 +506,10 @@ mod tests {
         ticket.mark_timed_out();
         assert!(ticket.is_overdue());
     }
-
     #[test]
     fn readiness_names_the_overdue_executions_until_they_finish() {
         let watchdog = ExecutionWatchdog::default();
         assert_eq!(watchdog.overdue_executions(), (0, Vec::new()));
-
         let within_deadline = watchdog.start();
         let from_http = watchdog.start();
         from_http.set_origin("HTTP POST /query".to_string());
@@ -558,7 +535,6 @@ mod tests {
         assert!(watchdog.is_ready());
         drop(within_deadline);
     }
-
     #[test]
     fn overdue_listing_is_bounded_but_the_count_is_exact() {
         let watchdog = ExecutionWatchdog::default();
@@ -573,30 +549,24 @@ mod tests {
         assert_eq!(count, tickets.len());
         assert_eq!(listed.len(), OVERDUE_LISTED_MAX);
     }
-
     #[test]
     fn timeout_degrades_until_that_worker_completes() {
         let watchdog = ExecutionWatchdog::default();
         let ticket = watchdog.start();
         let completion = ticket.completion();
-
         ticket.mark_timed_out();
         assert!(!watchdog.is_ready());
-
         drop(completion);
         assert!(watchdog.is_ready());
     }
-
     #[test]
     fn completion_wins_a_race_with_a_late_timeout() {
         let watchdog = ExecutionWatchdog::default();
         let ticket = watchdog.start();
         drop(ticket.completion());
-
         ticket.mark_timed_out();
         assert!(watchdog.is_ready());
     }
-
     #[test]
     fn every_timed_out_worker_must_finish_before_readiness_recovers() {
         let watchdog = ExecutionWatchdog::default();
@@ -606,25 +576,21 @@ mod tests {
         let second_completion = second.completion();
         first.mark_timed_out();
         second.mark_timed_out();
-
         drop(first_completion);
         assert!(!watchdog.is_ready());
         drop(second_completion);
         assert!(watchdog.is_ready());
     }
-
     #[test]
     fn running_span_past_the_deadline_is_marked() {
         let watchdog = ExecutionWatchdog::default();
         let ticket = watchdog.start();
         let _completion = ticket.completion();
-
         assert!(matches!(
             ticket.mark_timed_out_if_overdue(Duration::from_secs(60)),
             DeadlineCheck::Pending(_)
         ));
         assert!(watchdog.is_ready());
-
         assert_eq!(
             ticket.mark_timed_out_if_overdue(Duration::ZERO),
             DeadlineCheck::TimedOut
@@ -635,31 +601,26 @@ mod tests {
             DeadlineCheck::Settled
         );
     }
-
     #[test]
     fn parked_execution_is_never_marked() {
         let watchdog = ExecutionWatchdog::default();
         let ticket = watchdog.start();
         let _completion = ticket.completion();
         let _scope = ticket.install();
-
         let parked = park_current_execution();
         assert_eq!(
             ticket.mark_timed_out_if_overdue(Duration::ZERO),
             DeadlineCheck::Parked
         );
-        assert!(!ticket.mark_timed_out(), "parked worker is not wedged");
+        assert!(!ticket.mark_timed_out());
         assert!(watchdog.is_ready());
         drop(parked);
-
         assert_eq!(
             ticket.mark_timed_out_if_overdue(Duration::ZERO),
-            DeadlineCheck::TimedOut,
-            "a resumed worker is watched again"
+            DeadlineCheck::TimedOut
         );
         assert!(!watchdog.is_ready());
     }
-
     #[test]
     fn resume_restarts_the_deadline() {
         let watchdog = ExecutionWatchdog::default();
@@ -667,7 +628,6 @@ mod tests {
         let _completion = ticket.completion();
         let _scope = ticket.install();
         let deadline = Duration::from_millis(40);
-
         let parked = park_current_execution();
         let timed = std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some();
         if timed {
@@ -680,18 +640,13 @@ mod tests {
             DeadlineCheck::Parked
         ));
         drop(parked);
-
         match ticket.mark_timed_out_if_overdue(deadline) {
             DeadlineCheck::Pending(remaining) if !timed => assert_eq!(remaining, deadline),
-            DeadlineCheck::Pending(remaining) => assert!(
-                remaining > deadline / 2,
-                "parked time must not count toward the deadline: {remaining:?}"
-            ),
-            other => panic!("resumed span must start fresh, got {other:?}"),
+            DeadlineCheck::Pending(remaining) => assert!(remaining > deadline / 2),
+            other => panic!("{other:?}"),
         }
         assert!(watchdog.is_ready());
     }
-
     #[test]
     fn parking_does_not_clear_a_timeout() {
         let watchdog = ExecutionWatchdog::default();
@@ -699,19 +654,16 @@ mod tests {
         let completion = ticket.completion();
         let _scope = ticket.install();
         assert!(ticket.mark_timed_out());
-
         drop(park_current_execution());
-        assert!(!watchdog.is_ready(), "only completion recovers readiness");
+        assert!(!watchdog.is_ready());
         drop(completion);
         assert!(watchdog.is_ready());
     }
-
     #[test]
     fn park_without_installed_ticket_is_a_noop() {
         let parked = park_current_execution();
         assert!(parked.ticket.is_none());
     }
-
     #[test]
     fn ticket_scope_restores_the_enclosing_ticket() {
         let watchdog = ExecutionWatchdog::default();
@@ -719,7 +671,6 @@ mod tests {
         let inner = watchdog.start();
         let _outer_scope = outer.install();
         drop(inner.install());
-
         let parked = park_current_execution();
         assert_eq!(
             outer.mark_timed_out_if_overdue(Duration::ZERO),
@@ -727,7 +678,6 @@ mod tests {
         );
         drop(parked);
     }
-
     #[tokio::test]
     async fn marker_skips_parked_spans_and_trips_on_a_stuck_resume() {
         let watchdog = ExecutionWatchdog::default();
@@ -736,40 +686,31 @@ mod tests {
         let deadline = Duration::from_millis(50);
         assert!(ticket.park());
         let marker = tokio::spawn(enforce_deadline(Arc::clone(&ticket), deadline));
-
         tokio::time::sleep(deadline * 4).await;
-        assert!(watchdog.is_ready(), "a parked long-poll is not wedged");
+        assert!(watchdog.is_ready());
         assert!(!marker.is_finished());
-
         ticket.resume();
         tokio::time::timeout(deadline * 20, marker)
             .await
-            .expect("marker trips a stuck resumed span")
-            .expect("marker task");
-        assert!(!watchdog.is_ready(), "a stuck resumed worker still trips");
+            .expect("")
+            .expect("");
+        assert!(!watchdog.is_ready());
     }
-
     #[test]
     fn fast_watchdog_slot_tracks_overdue_and_recovers_on_drop() {
         let watchdog = ExecutionWatchdog::default();
         let slot = watchdog.register_fast_slot("RedWire");
         assert!(watchdog.is_ready());
         assert_eq!(watchdog.overdue_executions().0, 0);
-
         let guard = slot.arm(Duration::from_millis(5));
         std::thread::sleep(Duration::from_millis(20));
-
-        assert!(
-            !watchdog.is_ready(),
-            "overdue fast slot must degrade readiness"
-        );
+        assert!(!watchdog.is_ready());
         let (total, listed) = watchdog.overdue_executions();
         assert_eq!(total, 1);
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].origin.as_deref(), Some("RedWire"));
-
         drop(guard);
-        assert!(watchdog.is_ready(), "dropping guard must restore readiness");
+        assert!(watchdog.is_ready());
         assert_eq!(watchdog.overdue_executions().0, 0);
         assert_eq!(std::mem::align_of::<FastWatchdogSlot>(), 128);
     }

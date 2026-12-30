@@ -12,10 +12,10 @@ fn run(runtime: &RedDBRuntime, sql: &str) {
 
 fn refused(runtime: &RedDBRuntime, sql: &str) {
     let error = match runtime.execute_query(sql) {
-        Ok(_) => panic!("{sql}: accepted"),
+        Ok(_) => panic!("{sql}"),
         Err(error) => error.to_string(),
     };
-    assert!(error.contains(AT_MEMORY_LIMIT), "{sql}: {error}");
+    assert!(error.contains(AT_MEMORY_LIMIT));
 }
 
 fn count(runtime: &RedDBRuntime, table: &str) -> usize {
@@ -61,23 +61,22 @@ const GROWTH: [&str; 10] = [
 
 #[test]
 fn a_primary_at_its_limit_refuses_growth_and_still_reads_and_deletes() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let runtime = RedDBRuntime::with_options(primary(dir.path())).expect("runtime");
+    let dir = tempfile::tempdir().expect("");
+    let runtime = RedDBRuntime::with_options(primary(dir.path())).expect("");
     assert!(runtime.keeps_rows_in_memory() && runtime.may_refuse_growth());
     for sql in SETUP {
         run(&runtime, sql);
     }
-
     use_memory(&runtime, LINE_PERCENT);
     for sql in GROWTH {
         refused(&runtime, sql);
     }
-    assert_eq!(count(&runtime, "t"), 3, "nothing changed");
+    assert_eq!(count(&runtime, "t"), 3);
     run(&runtime, "SELECT n, COUNT(*) FROM t GROUP BY n ORDER BY n");
     run(&runtime, "DELETE FROM t WHERE id = 3");
     run(&runtime, "VACUUM");
     assert_eq!(count(&runtime, "t"), 2);
-    let seen = runtime.memory_line().expect("measured");
+    let seen = runtime.memory_line().expect("");
     assert!(seen.refuses && seen.refused_total >= GROWTH.len() as u64);
     use_memory(&runtime, RESUME_PERCENT);
     refused(&runtime, GROWTH[0]);
@@ -88,12 +87,12 @@ fn a_primary_at_its_limit_refuses_growth_and_still_reads_and_deletes() {
         }
     }
     assert_eq!(count(&runtime, "t"), 3);
-    assert!(!runtime.memory_line().expect("measured").refuses);
+    assert!(!runtime.memory_line().expect("").refuses);
 }
 
 #[test]
 fn a_server_without_a_data_file_refuses_a_short_update_too() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     assert!(runtime.primary_replication().is_none() && runtime.keeps_rows_in_memory());
     for sql in SETUP {
         run(&runtime, sql);
@@ -105,11 +104,10 @@ fn a_server_without_a_data_file_refuses_a_short_update_too() {
     let sql = "UPDATE t SET n = n + 1 WHERE id = 1";
     run(&runtime, sql);
     assert_eq!(one(&runtime), Some(Value::Integer(2)));
-
     use_memory(&runtime, LINE_PERCENT);
     refused(&runtime, sql);
     refused(&runtime, "UPDATE t SET n = 9 WHERE id = 1");
-    assert_eq!(one(&runtime), Some(Value::Integer(2)), "nothing changed");
+    assert_eq!(one(&runtime), Some(Value::Integer(2)));
     use_memory(&runtime, RESUME_PERCENT - 1);
     run(&runtime, sql);
     assert_eq!(one(&runtime), Some(Value::Integer(3)));
@@ -117,40 +115,38 @@ fn a_server_without_a_data_file_refuses_a_short_update_too() {
 
 #[test]
 fn the_line_leaves_a_server_alone_that_keeps_its_rows_on_disk() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(dir.path().join("data.rdb"));
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     assert!(!runtime.keeps_rows_in_memory());
     use_memory(&runtime, 100);
     for sql in SETUP.into_iter().chain([GROWTH[0], GROWTH[2], GROWTH[3]]) {
         run(&runtime, sql);
     }
-    assert_eq!(runtime.memory_line(), None, "it doesn't even measure");
+    assert_eq!(runtime.memory_line(), None);
 }
 
 #[test]
 fn a_replica_does_not_refuse_what_its_primary_sends() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tempfile::tempdir().expect("");
     let replica = ReplicationConfig::replica("http://127.0.0.1:1");
     let options = RedDBOptions::persistent(dir.path().join("data.rdb"))
         .with_replication(replica)
         .with_replica_loop_enabled(false);
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     use_memory(&runtime, 100);
-    runtime
-        .check_memory_line("t", MIB)
-        .expect("a replica follows");
+    runtime.check_memory_line("t", MIB).expect("");
 }
 
 #[test]
 fn a_statement_must_fit_into_the_rest() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     use_memory(&runtime, LINE_PERCENT - 10);
     let check = |growth| runtime.check_memory_line("t", growth);
     let error = check(60 * MIB).expect_err("120 MiB don't fit into 100");
-    assert!(error.to_string().contains("smaller statements"), "{error}");
-    check(40 * MIB).expect("80 MiB fit");
-    assert!(!runtime.memory_line().expect("measured").refuses);
+    assert!(error.to_string().contains("smaller statements"));
+    check(40 * MIB).expect("");
+    assert!(!runtime.memory_line().expect("").refuses);
     let counted = runtime.memory_accounting().admission_committed_bytes();
     let accepted = runtime
         .inner
@@ -158,27 +154,24 @@ fn a_statement_must_fit_into_the_rest() {
         .accepted_until
         .load(Ordering::Acquire);
     assert!(accepted > counted && accepted - counted <= 26 * MIB);
-
     use_memory(&runtime, 100);
     check(1).expect_err("full");
-    runtime
-        .check_memory_line("red.config", MIB)
-        .expect("the server's own records");
+    runtime.check_memory_line("red.config", MIB).expect("");
 }
 
 #[test]
 fn a_large_delete_must_fit_too() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let runtime = RedDBRuntime::with_options(primary(dir.path())).expect("runtime");
+    let dir = tempfile::tempdir().expect("");
+    let runtime = RedDBRuntime::with_options(primary(dir.path())).expect("");
     use_memory(&runtime, 90);
     run(&runtime, "CREATE TABLE t (id INTEGER, txt TEXT)");
     let check = |rows| runtime.check_memory_for_delete("t", rows);
-    check(50_000).expect("33 MiB fit into 50");
+    check(50_000).expect("");
     let error = check(100_000).expect_err("66 MiB don't").to_string();
-    assert!(error.contains(AT_MEMORY_LIMIT), "{error}");
-    assert!(error.contains("at most 74898 rows"), "{error}");
+    assert!(error.contains(AT_MEMORY_LIMIT));
+    assert!(error.contains("at most 74898 rows"));
     use_memory(&runtime, 100);
-    check(10_000).expect("a small one always works");
+    check(10_000).expect("");
     check(10_001).expect_err("no room at all");
     use_memory(&runtime, 10);
     let text = "x".repeat(10_000);
@@ -189,17 +182,17 @@ fn a_large_delete_must_fit_too() {
         );
     }
     use_memory(&runtime, 90);
-    check(1_000).expect("29 MiB fit into 50");
+    check(1_000).expect("");
     check(3_000).expect_err("87 MiB don't");
     use_memory(&runtime, 100);
-    check(100).expect("a few rows always work");
+    check(100).expect("");
     check(1_000).expect_err("no room at all");
 }
 
 #[test]
 fn truncate_and_vacuum_free_memory_as_they_go() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let open = || RedDBRuntime::with_options(primary(dir.path())).expect("runtime");
+    let dir = tempfile::tempdir().expect("");
+    let open = || RedDBRuntime::with_options(primary(dir.path())).expect("");
     let runtime = open();
     let rows: Vec<_> = (0..450).map(|id| format!("({id}, {id})")).collect();
     for table in ["a", "b", "c"] {

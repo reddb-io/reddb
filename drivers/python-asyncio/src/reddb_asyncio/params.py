@@ -1,26 +1,19 @@
 """Query parameter conversion helpers shared by HTTP and RedWire."""
-
 from __future__ import annotations
-
 import base64
 import datetime as _datetime
 import decimal as _decimal
 import math
 from typing import Any
-
 _MIN_I64 = -(2**63)
 _MAX_I64 = 2**63 - 1
 _MAX_U64 = 2**64 - 1
-
-
 def normalize_params(params: Any) -> list[Any]:
     if params is None:
         return []
     if not isinstance(params, (list, tuple)):
         raise TypeError("params must be a list or tuple")
     return [to_json_param(value) for value in params]
-
-
 def to_json_param(value: Any) -> Any:
     if value is None or isinstance(value, (bool, str)):
         return value
@@ -55,8 +48,6 @@ def to_json_param(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(k): to_json_param(v) for k, v in value.items()}
     raise TypeError(f"unsupported query parameter type: {type(value).__name__}")
-
-
 def normalize_json_value(value: Any) -> Any:
     if isinstance(value, list):
         return [normalize_json_value(item) for item in value]

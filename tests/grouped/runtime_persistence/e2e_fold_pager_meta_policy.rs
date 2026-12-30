@@ -15,30 +15,23 @@ fn meta_shadow_path(data: &Path) -> PathBuf {
 fn pager_meta_options(path: &Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-        .expect("production HA profile should expose pager metadata")
+        .expect("")
 }
 
 #[test]
 fn folded_meta_skips_meta_shadow_and_data_round_trips() {
     let db = support::temp_db_file("fold_on");
     let path = db.path();
-
     {
-        let rt =
-            RedDBRuntime::with_options(pager_meta_options(path)).expect("persistent runtime opens");
+        let rt = RedDBRuntime::with_options(pager_meta_options(path)).expect("");
         rt.exec("CREATE TABLE fold_on_a (name TEXT)");
         rt.exec("INSERT INTO fold_on_a (name) VALUES ('alpha')");
-        rt.checkpoint().expect("flush");
+        rt.checkpoint().expect("");
     }
-
     let shadow = meta_shadow_path(path);
-    assert!(
-        !shadow.exists(),
-        "<data>-meta shadow must never be written: {shadow:?}",
-    );
+    assert!(!shadow.exists());
     {
-        let rt = RedDBRuntime::with_options(pager_meta_options(path))
-            .expect("persistent runtime reopens");
+        let rt = RedDBRuntime::with_options(pager_meta_options(path)).expect("");
         let _ = rt.exec("SELECT name FROM fold_on_a");
     }
 }
@@ -51,19 +44,15 @@ fn massive_catalog_forces_meta_overflow_chain() {
     let names: Vec<String> = (0..COLLECTIONS)
         .map(|i| format!("collection_with_a_padded_name_{i:05}"))
         .collect();
-
     {
-        let rt =
-            RedDBRuntime::with_options(pager_meta_options(path)).expect("persistent runtime opens");
+        let rt = RedDBRuntime::with_options(pager_meta_options(path)).expect("");
         for name in &names {
             rt.exec(&format!("CREATE TABLE {name} (id INTEGER)"));
         }
-        rt.checkpoint().expect("flush");
+        rt.checkpoint().expect("");
     }
-
     {
-        let rt = RedDBRuntime::with_options(pager_meta_options(path))
-            .expect("persistent runtime reopens");
+        let rt = RedDBRuntime::with_options(pager_meta_options(path)).expect("");
         for name in &names {
             let _ = rt.exec(&format!("SELECT * FROM {name}"));
         }
@@ -75,24 +64,18 @@ fn freelist_trunk_chain_handles_many_pages() {
     use reddb::storage::engine::freelist::{FreeList, FREE_IDS_PER_TRUNK};
     use reddb::storage::engine::page::PageType;
     let total = FREE_IDS_PER_TRUNK * 3 + 7;
-
     let mut fl = FreeList::new();
     for i in 0..total {
         fl.free(i as u32);
     }
     assert_eq!(fl.total_free() as usize, total);
-
     let mut next_trunk_id = 1_000_000u32;
     let trunks = fl.flush_to_trunks(0, || {
         let id = next_trunk_id;
         next_trunk_id += 1;
         id
     });
-    assert!(
-        trunks.len() >= 3,
-        "expected at least 3 trunk pages, got {}",
-        trunks.len()
-    );
+    assert!(trunks.len() >= 3);
     for trunk in &trunks {
         assert_eq!(trunk.page_type().unwrap(), PageType::FreelistTrunk);
     }
@@ -103,16 +86,16 @@ fn freelist_trunk_chain_handles_many_pages() {
     let mut cur = head;
     let mut seen = std::collections::HashSet::new();
     while cur != 0 {
-        assert!(seen.insert(cur), "trunk chain cycle at {cur}");
-        let page = by_id.get(&cur).expect("trunk reachable in chain");
-        match reload.load_from_trunk(page).expect("load trunk") {
+        assert!(seen.insert(cur));
+        let page = by_id.get(&cur).expect("");
+        match reload.load_from_trunk(page).expect("") {
             Some(next) => cur = next,
             None => break,
         }
     }
     assert!(
         reload.total_free() as usize >= total,
-        "reloaded freelist lost ids: {} < {}",
+        "{} {}",
         reload.total_free(),
         total
     );

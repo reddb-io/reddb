@@ -2,10 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn rust_files(root: &Path, files: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(root).expect("engine source directory should be readable") {
-        let path = entry
-            .expect("engine source entry should be readable")
-            .path();
+    for entry in fs::read_dir(root).expect("") {
+        let path = entry.expect("").path();
         if path.is_dir() {
             rust_files(&path, files);
         } else if path.extension().is_some_and(|extension| extension == "rs") {
@@ -24,7 +22,6 @@ fn engine_layers_do_not_import_presentation() {
         "entity_render.rs",
         "query_payload_render.rs",
     ];
-
     for (layer, root_modules) in [
         ("runtime", None),
         ("storage", None),
@@ -36,9 +33,8 @@ fn engine_layers_do_not_import_presentation() {
             Some(modules) => files.extend(modules.iter().map(|module| source.join(module))),
             None => rust_files(&source.join(layer), &mut files),
         }
-
         for file in files {
-            let contents = fs::read_to_string(&file).expect("engine source should be readable");
+            let contents = fs::read_to_string(&file).expect("");
             for (index, line) in contents.lines().enumerate() {
                 let code = line.split("//").next().unwrap_or_default();
                 if code.contains("presentation::") {
@@ -47,10 +43,5 @@ fn engine_layers_do_not_import_presentation() {
             }
         }
     }
-
-    assert!(
-        violations.is_empty(),
-        "engine layers must not import presentation:\n{}",
-        violations.join("\n")
-    );
+    assert!(violations.is_empty());
 }

@@ -31,7 +31,6 @@ impl<'a> HotMirrorInputs<'a> {
             catch_up: Vec::new(),
         }
     }
-
     pub fn with_catch_up(mut self, evidence: CatchUpEvidence) -> Self {
         self.catch_up.push(evidence);
         self
@@ -81,7 +80,6 @@ impl HotMirrorFailoverEvidence {
                 range.epoch() == self.epoch.new && range.owner() == &self.promoted_owner
             })
     }
-
     fn from_transition(outcome: TransitionOutcome) -> Self {
         Self {
             workflow: "hot-mirror-zero-rpo",
@@ -119,15 +117,12 @@ impl HotMirrorFailoverPlan {
     pub fn previous_owner(&self) -> &NodeIdentity {
         &self.previous_owner
     }
-
     pub fn eligible_candidates(&self) -> &[NodeIdentity] {
         &self.eligible_candidates
     }
-
     pub fn ineligible_candidates(&self) -> &[HotMirrorFailoverCandidate] {
         &self.ineligible_candidates
     }
-
     fn evidence_for(&self, candidate: &NodeIdentity) -> Option<CatchUpEvidence> {
         self.eligible_evidence
             .iter()
@@ -185,11 +180,9 @@ pub fn plan_hot_mirror_failover(
             collection: inputs.collection.clone(),
             range_id: inputs.range_id,
         })?;
-
     let mut eligible_candidates = Vec::new();
     let mut eligible_evidence = Vec::new();
     let mut ineligible_candidates = Vec::new();
-
     for replica in range.replicas() {
         let Some(evidence) = inputs
             .catch_up
@@ -205,7 +198,6 @@ pub fn plan_hot_mirror_failover(
             });
             continue;
         };
-
         if evidence.covers(inputs.watermark) {
             eligible_candidates.push(replica.clone());
             eligible_evidence.push(evidence.clone());
@@ -219,7 +211,6 @@ pub fn plan_hot_mirror_failover(
             });
         }
     }
-
     Ok(HotMirrorFailoverPlan {
         collection: inputs.collection.clone(),
         range_id: inputs.range_id,
@@ -263,7 +254,6 @@ pub fn execute_hot_mirror_failover(
             .filter(|replica| *replica != candidate)
             .cloned(),
     );
-
     run_transition(catalog, &request)
         .map(HotMirrorFailoverEvidence::from_transition)
         .map_err(HotMirrorFailoverError::Transition)
@@ -281,15 +271,12 @@ mod tests {
         admit_durable_write, DurableWriteReject, LeasedOwner, OwnershipLease, SupervisorTerm,
     };
     use crate::cluster::ownership_transition::{CatchUpEvidence, CommitWatermark};
-
     fn collection(name: &str) -> CollectionId {
         CollectionId::new(name).unwrap()
     }
-
     fn ident(cn: &str) -> NodeIdentity {
         NodeIdentity::from_certificate_subject(cn).unwrap()
     }
-
     fn catalog_with(owner: &str, replicas: &[&str]) -> (ShardOwnershipCatalog, CollectionId) {
         let orders = collection("orders");
         let mut catalog = ShardOwnershipCatalog::new();
@@ -306,7 +293,6 @@ mod tests {
             .unwrap();
         (catalog, orders)
     }
-
     #[test]
     fn a_committed_plan_can_lose_to_an_earlier_mirror_update() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
@@ -319,21 +305,18 @@ mod tests {
         let evidence =
             execute_hot_mirror_failover(&mut scratch, &plan, &ident("CN=node-b")).unwrap();
         assert!(evidence.is_current(&scratch));
-
         let original = catalog.range(&orders, id).unwrap().clone();
         let changed = original.update_replicas([ident("CN=node-b")]);
         catalog.apply_update(changed).unwrap();
         let proposed = scratch.range(&orders, id).unwrap().clone();
         assert!(catalog.apply_update(proposed).is_err());
         assert!(!evidence.is_current(&catalog));
-
         let different = original.transfer_to(ident("CN=node-c"), [ident("CN=node-b")]);
         assert_eq!(different.epoch(), evidence.epoch.new);
         let mut other = ShardOwnershipCatalog::new();
         other.apply_update(different).unwrap();
         assert!(!evidence.is_current(&other));
     }
-
     #[test]
     fn hot_mirror_failover_promotes_only_a_candidate_covering_the_watermark() {
         let (mut catalog, orders) = catalog_with("CN=node-a", &["CN=node-b", "CN=node-c"]);
@@ -341,15 +324,13 @@ mod tests {
         let inputs = HotMirrorInputs::new(&catalog, orders.clone(), RangeId::new(1), watermark)
             .with_catch_up(CatchUpEvidence::new(ident("CN=node-b"), 7, 400))
             .with_catch_up(CatchUpEvidence::new(ident("CN=node-c"), 7, 399));
-
-        let plan = plan_hot_mirror_failover(&inputs).expect("range is known");
+        let plan = plan_hot_mirror_failover(&inputs).expect("");
         assert_eq!(plan.previous_owner(), &ident("CN=node-a"));
         assert_eq!(plan.eligible_candidates(), &[ident("CN=node-b")]);
         assert_eq!(
             plan.ineligible_candidates()[0].candidate,
             ident("CN=node-c")
         );
-
         let stale = execute_hot_mirror_failover(&mut catalog, &plan, &ident("CN=node-c"))
             .expect_err("behind candidate is refused");
         assert!(matches!(
@@ -360,7 +341,6 @@ mod tests {
             catalog.range(&orders, RangeId::new(1)).unwrap().owner(),
             &ident("CN=node-a")
         );
-
         let old_epoch = catalog.range(&orders, RangeId::new(1)).unwrap().epoch();
         let old_owner_lease = LeasedOwner::with_lease(OwnershipLease::grant(
             SupervisorTerm::genesis(),
@@ -371,7 +351,6 @@ mod tests {
             0,
             60_000,
         ));
-
         let evidence =
             execute_hot_mirror_failover(&mut catalog, &plan, &ident("CN=node-b")).unwrap();
         assert_eq!(evidence.range.collection, orders);
@@ -380,7 +359,6 @@ mod tests {
         assert_eq!(evidence.watermark, watermark);
         assert_eq!(evidence.watermark_outcome, WatermarkOutcome::Covered);
         assert!(evidence.epoch.new > evidence.epoch.previous);
-
         let reject = admit_durable_write(
             &catalog,
             &old_owner_lease,

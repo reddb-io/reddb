@@ -22,7 +22,6 @@ impl BinOp {
     pub fn is_distinctness_comparison(self) -> bool {
         matches!(self, Self::IsDistinctFrom | Self::IsNotDistinctFrom)
     }
-
     pub fn precedence(self) -> u8 {
         match self {
             BinOp::Or => 10,
@@ -39,7 +38,6 @@ impl BinOp {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn precedence_groups_match_parser_contract() {
         assert_eq!(BinOp::Or.precedence(), 10);
@@ -52,14 +50,14 @@ mod tests {
             BinOp::Gt,
             BinOp::Ge,
         ] {
-            assert_eq!(op.precedence(), 30, "{op:?}");
+            assert_eq!(op.precedence(), 30);
         }
         assert_eq!(BinOp::Concat.precedence(), 40);
         for op in [BinOp::Add, BinOp::Sub] {
-            assert_eq!(op.precedence(), 50, "{op:?}");
+            assert_eq!(op.precedence(), 50);
         }
         for op in [BinOp::Mul, BinOp::Div, BinOp::Mod] {
-            assert_eq!(op.precedence(), 60, "{op:?}");
+            assert_eq!(op.precedence(), 60);
         }
     }
 }

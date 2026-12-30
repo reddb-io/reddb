@@ -16,18 +16,14 @@ Run after ``maturin develop``::
 
     python -m pytest drivers/python/tests/test_conformance.py
 """
-
 import sys
-
 import reddb
-
 def test_generic_query_quoted_identifiers():
     with reddb.connect("memory://") as db:
         db.query('CREATE TABLE "select" ("key name" INT, "text value" TEXT)')
         db.query('INSERT INTO "select" ("key name", "text value") VALUES ($1,$2)', 1, "hello")
         result = db.query('SELECT "text value" FROM "select" WHERE "key name"=$1', 1)
         assert result["rows"][0]["text value"] == "hello"
-
 def test_generic_query_no_params():
     with reddb.connect("memory://") as db:
         db.query("CREATE TABLE conf_q1 (name TEXT)")
@@ -35,7 +31,6 @@ def test_generic_query_no_params():
         r = db.query("SELECT name FROM conf_q1")
         assert "columns" in r and "rows" in r and "affected" in r
         assert any(row.get("name") == "alice" for row in r["rows"])
-
 def test_generic_query_with_params():
     with reddb.connect("memory://") as db:
         db.query("CREATE TABLE conf_q2 (id INT, name TEXT)")
@@ -43,20 +38,17 @@ def test_generic_query_with_params():
         db.insert("conf_q2", {"id": 2, "name": "bob"})
         r = db.query("SELECT name FROM conf_q2 WHERE id = $1", 2)
         assert [row["name"] for row in r["rows"]] == ["bob"]
-
 def test_generic_insert_rid():
     with reddb.connect("memory://") as db:
         r = db.insert("conf_ins", {"name": "alice"})
         assert r["affected"] == 1
         assert int(r["rid"]) > 0
         assert r["id"] == r["rid"]
-
 def test_generic_bulk_insert_rids():
     with reddb.connect("memory://") as db:
         empty = db.bulk_insert("conf_bulk", [])
         assert empty["affected"] == 0
         assert empty["rids"] == []
-
         many = db.bulk_insert(
             "conf_bulk",
             [{"name": "a"}, {"name": "b"}, {"name": "c"}],
@@ -64,13 +56,11 @@ def test_generic_bulk_insert_rids():
         assert many["affected"] == 3
         assert len(many["rids"]) == 3
         assert len(set(str(r) for r in many["rids"])) == 3
-
 def test_generic_delete():
     with reddb.connect("memory://") as db:
         ins = db.insert("conf_del", {"name": "alice"})
         r = db.delete("conf_del", str(ins["rid"]))
         assert r["affected"] == 1
-
 def test_documents_crud_nested_patch():
     with reddb.connect("memory://") as db:
         inserted = db.documents.insert(
@@ -79,21 +69,16 @@ def test_documents_crud_nested_patch():
         )
         assert inserted["affected"] == 1
         rid = str(inserted["rid"])
-
         fetched = db.documents.get("conf_events", rid)
         assert str(fetched["rid"]) == rid
         assert fetched["event_type"] == "login"
-
         listed = db.documents.list("conf_events", limit=10)
         assert len(listed["items"]) >= 1
-
         patched = db.documents.patch("conf_events", rid, {"attempts": 3})
         assert patched["event_type"] == "login"
-
         deleted = db.documents.delete("conf_events", rid)
         assert deleted["affected"] == 1
         assert deleted["deleted"] is True
-
 def test_documents_delete_missing_no_error():
     with reddb.connect("memory://") as db:
         ins = db.documents.insert("conf_events_missing", {"k": "v"})
@@ -101,7 +86,6 @@ def test_documents_delete_missing_no_error():
         r = db.documents.delete("conf_events_missing", "999999999")
         assert r["affected"] == 0
         assert r["deleted"] is False
-
 def test_documents_patch_empty_rejects():
     with reddb.connect("memory://") as db:
         ins = db.documents.insert("conf_events_patch", {"k": "v"})
@@ -112,7 +96,6 @@ def test_documents_patch_empty_rejects():
             assert "INVALID_ARGUMENT" in str(exc), f"expected INVALID_ARGUMENT, got {exc}"
         else:
             raise AssertionError("expected INVALID_ARGUMENT on empty patch")
-
 def test_kv_exact_key_round_trip():
     with reddb.connect("memory://") as db:
         key = "characters:hansel"
@@ -123,12 +106,10 @@ def test_kv_exact_key_round_trip():
         assert listed["items"] == [
             {"key": "characters:hansel", "value": {"role": "finder", "steps": 7}}
         ]
-
 def test_kv_missing_get_returns_none():
     with reddb.connect("memory://") as db:
         db.kv.set("conf_kv_missing", "present", {"v": 1})
         assert db.kv.get("conf_kv_missing", "absent") is None
-
 def test_kv_delete_returns_envelope():
     with reddb.connect("memory://") as db:
         key = "to-delete"
@@ -137,29 +118,23 @@ def test_kv_delete_returns_envelope():
         assert r["affected"] == 1
         assert r["deleted"] is True
         assert db.kv.exists("conf_kv_del", key) == {"exists": False}
-
 def test_queues_fifo_peek_pop_len():
     with reddb.connect("memory://") as db:
         db.queues.create("conf_q")
         db.queues.push("conf_q", {"n": 1})
         db.queues.push("conf_q", {"n": 2})
-
         assert db.queues.len("conf_q") == 2
-
         peeked = db.queues.peek("conf_q", 1)
         assert len(peeked["items"]) == 1
         assert db.queues.len("conf_q") == 2
-
         popped = db.queues.pop("conf_q")
         assert len(popped["items"]) == 1
         assert db.queues.len("conf_q") == 1
-
 def test_queues_empty_pop_returns_empty():
     with reddb.connect("memory://") as db:
         db.queues.create("conf_q_empty")
         r = db.queues.pop("conf_q_empty")
         assert r["items"] == []
-
 def test_queues_purge_resets_len():
     with reddb.connect("memory://") as db:
         db.queues.create("conf_q_purge")
@@ -168,7 +143,6 @@ def test_queues_purge_resets_len():
         assert db.queues.len("conf_q_purge") == 3
         db.queues.purge("conf_q_purge")
         assert db.queues.len("conf_q_purge") == 0
-
 def test_tx_commit_persists():
     with reddb.connect("memory://") as db:
         db.query("CREATE TABLE conf_tx_commit (name TEXT)")
@@ -177,7 +151,6 @@ def test_tx_commit_persists():
         db.tx.commit()
         r = db.query("SELECT name FROM conf_tx_commit WHERE name = 'keep'")
         assert len(r["rows"]) == 1
-
 def test_tx_rollback_discards():
     with reddb.connect("memory://") as db:
         db.query("CREATE TABLE conf_tx_rb (name TEXT)")
@@ -186,7 +159,6 @@ def test_tx_rollback_discards():
         db.tx.rollback()
         r = db.query("SELECT name FROM conf_tx_rb WHERE name = 'drop'")
         assert r["rows"] == []
-
 def test_errors_invalid_argument_empty_sql():
     with reddb.connect("memory://") as db:
         try:
@@ -195,7 +167,6 @@ def test_errors_invalid_argument_empty_sql():
             assert "INVALID_ARGUMENT" in str(exc), f"expected INVALID_ARGUMENT, got {exc}"
         else:
             raise AssertionError("expected INVALID_ARGUMENT on empty SQL")
-
 def test_errors_not_found_document_get():
     with reddb.connect("memory://") as db:
         ins = db.documents.insert("conf_errors_nf", {"k": "v"})
@@ -206,19 +177,16 @@ def test_errors_not_found_document_get():
             assert "NOT_FOUND" in str(exc), f"expected NOT_FOUND, got {exc}"
         else:
             raise AssertionError("expected NOT_FOUND on missing rid")
-
 def test_wire_vectors_sql_round_trip():
     with reddb.connect("memory://") as db:
         db.query("CREATE VECTOR conf_vec DIM 3 METRIC cosine")
         db.query("INSERT INTO conf_vec VECTOR (dense) VALUES ([0.1, 0.2, 0.3])")
         r = db.query("SEARCH SIMILAR $1 COLLECTION conf_vec LIMIT 5", [0.1, 0.2, 0.3])
         assert "rows" in r and len(r["rows"]) >= 1
-
 def test_wire_graph_sql_round_trip():
     with reddb.connect("memory://") as db:
         r = db.query("MATCH (a)-[r]->(b) RETURN a, b")
         assert "rows" in r
-
 def test_wire_timeseries_sql_round_trip():
     with reddb.connect("memory://") as db:
         db.query("CREATE TIMESERIES conf_cpu RETENTION 90 d")
@@ -228,7 +196,6 @@ def test_wire_timeseries_sql_round_trip():
         )
         r = db.query("SELECT * FROM conf_cpu")
         assert "rows" in r and len(r["rows"]) >= 1
-
 def test_wire_probabilistic_hll_round_trip():
     with reddb.connect("memory://") as db:
         db.query("CREATE HLL conf_visitors")
@@ -239,12 +206,10 @@ def test_wire_probabilistic_hll_round_trip():
         count = row.get("count", row.get("cardinality"))
         assert count is not None, f"HLL COUNT must return count/cardinality, got {row}"
         assert float(count) >= 1
-
 def test_helper_spec_version_is_advertised():
     assert reddb.helper_spec_version == "1.0"
     with reddb.connect("memory://") as db:
         assert db.helper_spec_version == "1.0"
-
 if __name__ == "__main__":
     cases = [
         ("generic.query.no_params", test_generic_query_no_params),

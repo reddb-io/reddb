@@ -27,25 +27,19 @@ pub fn run_wal_workload(dir: &Path, seed: u64) -> io::Result<WorkloadOutcome> {
 
 pub fn run_wal_workload_on<V: Vfs>(vfs: &V, dir: &Path, seed: u64) -> io::Result<WorkloadOutcome> {
     let mut rng = SplitMix64::new(seed ^ 0x5741_4C5F_5345_4544);
-
     let wal_path = dir.join(WAL_FILE_NAME);
     let sb_path = dir.join(SUPERBLOCK_FILE_NAME);
-
     let mut wal = vfs.open(&wal_path, OpenMode::create_truncate())?;
     wal.write_all(&encode_wal_file_header())?;
     wal.sync_all()?;
-
     let num_tx = 8 + rng.below(24);
     let checkpoint_interval = 3 + rng.below(3);
-
     let mut last_committed_lsn = 0u64;
     let mut generation = 0u64;
     let mut checkpoints = 0u64;
     let mut committed = 0u64;
-
     for tx_id in 1..=num_tx {
         append_frame(&mut wal, &MainWalRecordFrame::Begin { tx_id })?;
-
         let pages = 1 + rng.below(4);
         for page_index in 0..pages {
             let page_id = u32::try_from(tx_id * 16 + page_index).unwrap_or(u32::MAX);
@@ -61,12 +55,10 @@ pub fn run_wal_workload_on<V: Vfs>(vfs: &V, dir: &Path, seed: u64) -> io::Result
                 },
             )?;
         }
-
         append_frame(&mut wal, &MainWalRecordFrame::Commit { tx_id })?;
         wal.sync_all()?;
         last_committed_lsn = tx_id;
         committed = tx_id;
-
         if tx_id % checkpoint_interval == 0 {
             append_frame(&mut wal, &MainWalRecordFrame::Checkpoint { lsn: tx_id })?;
             wal.sync_all()?;
@@ -79,7 +71,6 @@ pub fn run_wal_workload_on<V: Vfs>(vfs: &V, dir: &Path, seed: u64) -> io::Result
     write_superblock(vfs, &sb_path, generation, last_committed_lsn)?;
     write_manifest_atomic(vfs, dir, generation, last_committed_lsn)?;
     checkpoints += 1;
-
     Ok(WorkloadOutcome {
         transactions_committed: committed,
         last_committed_lsn,
@@ -119,12 +110,10 @@ fn write_manifest_atomic<V: Vfs>(
     let temp = dir.join(MANIFEST_TEMP_NAME);
     let live = dir.join(MANIFEST_FILE_NAME);
     let bytes = encode_manifest(generation, committed_lsn);
-
     let mut file = vfs.open(&temp, OpenMode::create_truncate())?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
-
     vfs.rename(&temp, &live)?;
     vfs.sync_dir(dir)
 }
@@ -164,7 +153,6 @@ fn crc32(bytes: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn fault_free_workload_commits_everything() {
         let dir = tempfile::tempdir().unwrap();
@@ -175,7 +163,6 @@ mod tests {
         assert!(dir.path().join(SUPERBLOCK_FILE_NAME).exists());
         assert!(dir.path().join(MANIFEST_FILE_NAME).exists());
     }
-
     #[test]
     fn same_seed_produces_identical_wal_bytes() {
         let dir_a = tempfile::tempdir().unwrap();
@@ -184,16 +171,14 @@ mod tests {
         run_wal_workload(dir_b.path(), 777).unwrap();
         let wal_a = std::fs::read(dir_a.path().join(WAL_FILE_NAME)).unwrap();
         let wal_b = std::fs::read(dir_b.path().join(WAL_FILE_NAME)).unwrap();
-        assert_eq!(wal_a, wal_b, "same seed must yield byte-identical WAL");
+        assert_eq!(wal_a, wal_b);
     }
-
     #[test]
     fn sim_and_std_produce_identical_wal_without_faults() {
         use crate::vfs::{SimFaultConfig, SimVfs};
         let std_dir = tempfile::tempdir().unwrap();
         run_wal_workload(std_dir.path(), 4242).unwrap();
         let std_wal = std::fs::read(std_dir.path().join(WAL_FILE_NAME)).unwrap();
-
         let sim = SimVfs::new(0, SimFaultConfig::none());
         run_wal_workload_on(&sim, Path::new("/sim"), 4242).unwrap();
         let sim_wal = sim
@@ -201,10 +186,8 @@ mod tests {
             .get(Path::new("/sim").join(WAL_FILE_NAME).as_path())
             .cloned()
             .unwrap();
-
-        assert_eq!(std_wal, sim_wal, "Vfs routing must not change WAL bytes");
+        assert_eq!(std_wal, sim_wal);
     }
-
     #[test]
     fn manifest_roundtrips_and_rejects_tears() {
         let bytes = encode_manifest(7, 42);

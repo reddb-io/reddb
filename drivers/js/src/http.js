@@ -1,5 +1,4 @@
 import { RedDBError } from './protocol.js'
-
 export class HttpRpcClient {
   constructor({ baseUrl, token }) {
     if (typeof baseUrl !== 'string' || baseUrl.length === 0) {
@@ -8,14 +7,11 @@ export class HttpRpcClient {
     this.baseUrl = baseUrl.replace(/\/$/, '')
     this.token = token ?? null
   }
-
   setToken(token) {
     this.token = token
   }
-
   async close() {
   }
-
   async call(method, params = {}) {
     const route = ROUTES[method]
     if (!route) {
@@ -28,7 +24,6 @@ export class HttpRpcClient {
     const response = await fetch(url, this.attachAuth(init))
     return parseResponse(response)
   }
-
   attachAuth(init) {
     const headers = new Headers(init.headers || {})
     if (this.token && !headers.has('authorization')) {
@@ -40,7 +35,6 @@ export class HttpRpcClient {
     return { ...init, headers }
   }
 }
-
 async function parseResponse(response) {
   const text = await response.text()
   let body = null
@@ -65,7 +59,6 @@ async function parseResponse(response) {
   }
   return body
 }
-
 const ROUTES = {
   health: (base) => ({ url: `${base}/health`, init: { method: 'GET' } }),
   version: (base) => ({ url: `${base}/admin/version`, init: { method: 'GET' } }),

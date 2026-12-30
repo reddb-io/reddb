@@ -105,7 +105,6 @@ impl CopyPosition {
             log_bytes: copy.selected_superblock.wal_live_bytes,
         })
     }
-
     fn is_after(&self, other: &Self) -> Option<bool> {
         (self.created_at_unix_ms == other.created_at_unix_ms)
             .then_some((self.generation, self.log_bytes) > (other.generation, other.log_bytes))
@@ -155,22 +154,18 @@ impl PointInTimeRecovery {
             last_copy_key: None,
         }
     }
-
     pub(crate) fn with_last_copy(mut self, key: Option<String>) -> Self {
         self.last_copy_key = key;
         self
     }
-
     pub fn with_head_key(mut self, head_key: impl Into<String>) -> Self {
         self.head_key = head_key.into();
         self
     }
-
     pub fn allow_incomplete(mut self, allow: bool) -> Self {
         self.allow_incomplete = allow;
         self
     }
-
     fn check_complete(
         &self,
         plan: &RestorePlan,
@@ -193,7 +188,6 @@ impl PointInTimeRecovery {
             ))),
         }
     }
-
     fn other_log_folder(&self, plan: &RestorePlan) -> String {
         let folder = self.wal_prefix.trim_end_matches('/');
         match &plan.newest_backup {
@@ -203,7 +197,6 @@ impl PointInTimeRecovery {
             _ => String::new(),
         }
     }
-
     fn has_change_after_target(&self, plan: &RestorePlan) -> Result<bool, BackendError> {
         if plan.target_time == 0 {
             return Ok(false);
@@ -222,7 +215,6 @@ impl PointInTimeRecovery {
         }
         Ok(false)
     }
-
     fn take_newer_last_copy(
         &self,
         plan: &RestorePlan,
@@ -291,7 +283,6 @@ impl PointInTimeRecovery {
         );
         Ok(Some(reached))
     }
-
     pub fn plan_restore(&self, target_time: u64) -> Result<RestorePlan, BackendError> {
         let newest_backup = match load_backup_head(self.backend.as_ref(), &self.head_key) {
             Ok(Some(newest)) => Ok(newest),
@@ -308,7 +299,6 @@ impl PointInTimeRecovery {
                     "no snapshot available at or before target timestamp {target_time}"
                 ))
             })?;
-
         let (covered, needed): (Vec<_>, Vec<_>) = self
             .list_wal_segments()?
             .into_iter()
@@ -323,7 +313,6 @@ impl PointInTimeRecovery {
             .max()
             .unwrap_or(selected.base_lsn);
         let wal_segments = needed.into_iter().map(|segment| segment.key).collect();
-
         Ok(RestorePlan {
             timeline_id: selected.timeline_id.clone(),
             snapshot_key: selected.key.clone(),
@@ -338,7 +327,6 @@ impl PointInTimeRecovery {
             snapshot_sha256: selected.snapshot_sha256.clone(),
         })
     }
-
     pub fn restore_to(
         &self,
         target_time: u64,
@@ -347,16 +335,13 @@ impl PointInTimeRecovery {
         let plan = self.plan_restore(target_time)?;
         self.execute_restore(&plan, dest_path)
     }
-
     pub fn execute_restore(
         &self,
         plan: &RestorePlan,
         dest_path: &Path,
     ) -> Result<RecoveryResult, BackendError> {
         if let Err(missing) = self.check_complete(plan, plan.log_end) {
-            if !self.has_change_after_target(plan)? {
-                return Err(missing);
-            }
+            crate::bail_if!(!self.has_change_after_target(plan)?, missing);
         }
         if let Some(parent) = dest_path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
@@ -365,14 +350,14 @@ impl PointInTimeRecovery {
                 ))
             })?;
         }
-
         let downloaded = self.backend.download(&plan.snapshot_key, dest_path)?;
-        if !downloaded {
-            return Err(BackendError::NotFound(format!(
+        crate::bail_if!(
+            !downloaded,
+            BackendError::NotFound(format!(
                 "snapshot '{}' disappeared during restore",
                 plan.snapshot_key
-            )));
-        }
+            ))
+        );
         match &plan.snapshot_sha256 {
             Some(expected) => {
                 let computed = reddb_file::SnapshotManifest::compute_snapshot_sha256(dest_path)
@@ -382,8 +367,7 @@ impl PointInTimeRecovery {
                             plan.snapshot_key
                         ))
                     })?;
-                if !computed.eq_ignore_ascii_case(expected) {
-                    return Err(BackendError::Internal(format!(
+                crate::bail_if!(!computed.eq_ignore_ascii_case(expected), BackendError::Internal(format!(
                         "snapshot integrity check failed for '{}': manifest sha256 {} != computed sha256 {}; \
                          downloaded file kept at {} for forensics",
                         plan.snapshot_key,
@@ -391,7 +375,6 @@ impl PointInTimeRecovery {
                         computed,
                         dest_path.display(),
                     )));
-                }
             }
             None => {
                 tracing::warn!(
@@ -401,7 +384,6 @@ impl PointInTimeRecovery {
                 );
             }
         }
-
         if let Some(recovered_to_lsn) = self.take_newer_last_copy(plan, dest_path)? {
             return Ok(RecoveryResult {
                 snapshot_used: plan.snapshot_id,
@@ -412,11 +394,9 @@ impl PointInTimeRecovery {
                 warning: None,
             });
         }
-
         let db = RedDB::open(dest_path).map_err(|err| {
             BackendError::Internal(format!("open restore database failed: {err}"))
         })?;
-
         let mut wal_segments_replayed = 0usize;
         let mut records_applied = 0u64;
         let mut recovered_to_lsn = plan.base_lsn;
@@ -425,7 +405,6 @@ impl PointInTimeRecovery {
         let applier = LogicalChangeApplier::new(plan.base_lsn);
         let mut prev_segment_sha: Option<String> = None;
         let mut reached_target = false;
-
         for (segment_idx, segment_key) in plan.wal_segments.iter().enumerate() {
             let manifest = super::load_wal_segment_manifest(self.backend.as_ref(), segment_key)?;
             let (records, computed_sha) =
@@ -466,13 +445,11 @@ impl PointInTimeRecovery {
                 }
                 match (&m.prev_hash, &prev_segment_sha) {
                     (Some(declared), Some(actual)) => {
-                        if !declared.eq_ignore_ascii_case(actual) {
-                            return Err(BackendError::Internal(format!(
+                        crate::bail_if!(!declared.eq_ignore_ascii_case(actual), BackendError::Internal(format!(
                                 "wal segment hash chain broken at '{segment_key}' (index {segment_idx}): \
                                  declared prev_hash {declared} != prior segment sha256 {actual}; \
                                  a segment was removed, reordered, or replaced",
                             )));
-                        }
                     }
                     (Some(declared), None) => {
                         return Err(BackendError::Internal(format!(
@@ -496,7 +473,6 @@ impl PointInTimeRecovery {
             } else {
                 prev_segment_sha = None;
             }
-
             let mut segment_applied = false;
             for record in records {
                 if record.lsn <= plan.base_lsn {
@@ -530,7 +506,6 @@ impl PointInTimeRecovery {
                 break;
             }
         }
-
         if records_applied > 0 {
             crate::runtime::note_restore(&db.store()).map_err(|err| {
                 BackendError::Internal(format!("mark the restored database failed: {err}"))
@@ -544,7 +519,6 @@ impl PointInTimeRecovery {
         } else {
             self.check_complete(plan, read_to_lsn)?
         };
-
         Ok(RecoveryResult {
             snapshot_used: plan.snapshot_id,
             wal_segments_replayed,
@@ -554,12 +528,10 @@ impl PointInTimeRecovery {
             warning,
         })
     }
-
     pub fn list_restore_points(&self) -> Result<Vec<RestorePoint>, BackendError> {
         let snapshots = self.list_snapshots()?;
         let wal_segments = self.list_wal_segments()?;
         let mut out = Vec::new();
-
         for snapshot in snapshots {
             let wal_segment_count = wal_segments
                 .iter()
@@ -572,11 +544,9 @@ impl PointInTimeRecovery {
                 latest_recoverable_time: snapshot.snapshot_time,
             });
         }
-
         out.sort_by_key(|point| point.snapshot_time);
         Ok(out)
     }
-
     fn list_snapshots(&self) -> Result<Vec<SnapshotDescriptor>, BackendError> {
         let snapshots = self.backend.list(&self.snapshot_prefix)?;
         let mut out = Vec::new();
@@ -603,7 +573,6 @@ impl PointInTimeRecovery {
                         .unwrap_or_else(|| ("main".to_string(), 0));
                     (snapshot_id, snapshot_time, timeline_id, base_lsn, None)
                 };
-
             out.push(SnapshotDescriptor {
                 key,
                 snapshot_id,
@@ -616,7 +585,6 @@ impl PointInTimeRecovery {
         out.sort_by_key(|snapshot| snapshot.snapshot_time);
         Ok(out)
     }
-
     fn list_wal_segments(&self) -> Result<Vec<WalSegmentDescriptor>, BackendError> {
         let keys = self.backend.list(&self.wal_prefix)?;
         let mut out = Vec::new();
@@ -634,7 +602,6 @@ impl PointInTimeRecovery {
         out.sort_by_key(|segment| segment.lsn_start);
         Ok(out)
     }
-
     fn load_current_head(&self) -> Option<reddb_file::BackupHead> {
         load_backup_head(self.backend.as_ref(), &self.head_key)
             .ok()
@@ -647,7 +614,6 @@ mod tests {
     use super::*;
     use crate::storage::backend::LocalBackend;
     use crate::storage::wal::publish_snapshot_manifest;
-
     #[test]
     fn restore_to_downloads_latest_snapshot_before_target() {
         let temp_dir =
@@ -656,7 +622,6 @@ mod tests {
         let restore_path = temp_dir.join("restore").join("data.rdb");
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&snapshot_dir).unwrap();
-
         let snapshot1 = std::path::PathBuf::from(reddb_file::archived_snapshot_key(
             &reddb_file::backup_snapshot_dir_prefix(&temp_dir),
             1,
@@ -672,7 +637,7 @@ mod tests {
         publish_snapshot_manifest(
             &LocalBackend,
             &reddb_file::SnapshotManifest {
-                timeline_id: "main".to_string(),
+                timeline_id: "main".into(),
                 snapshot_key: snapshot1.to_string_lossy().to_string(),
                 snapshot_id: 1,
                 snapshot_time: 100,
@@ -686,7 +651,7 @@ mod tests {
         publish_snapshot_manifest(
             &LocalBackend,
             &reddb_file::SnapshotManifest {
-                timeline_id: "main".to_string(),
+                timeline_id: "main".into(),
                 snapshot_key: snapshot2.to_string_lossy().to_string(),
                 snapshot_id: 2,
                 snapshot_time: 200,
@@ -697,7 +662,6 @@ mod tests {
             },
         )
         .unwrap();
-
         let recovery = PointInTimeRecovery::new(
             Arc::new(LocalBackend),
             snapshot_dir.to_string_lossy().to_string(),
@@ -705,15 +669,12 @@ mod tests {
                 .to_string_lossy()
                 .to_string(),
         );
-
         let result = recovery.restore_to(150, &restore_path).unwrap();
         assert_eq!(result.snapshot_used, 1);
         assert_eq!(result.recovered_to_time, 100);
         assert!(restore_path.exists());
-
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
-
     fn run_chain_restore(
         tag: &str,
         base_lsn: u64,
@@ -738,7 +699,6 @@ mod tests {
         let restore_path = temp_dir.join("restore").join("data.rdb");
         std::fs::create_dir_all(&snapshot_dir).unwrap();
         std::fs::create_dir_all(&wal_dir).unwrap();
-
         let snapshot_path = std::path::PathBuf::from(reddb_file::archived_snapshot_key(
             &reddb_file::backup_snapshot_dir_prefix(&temp_dir),
             1,
@@ -748,7 +708,7 @@ mod tests {
         publish_snapshot_manifest(
             &LocalBackend,
             &reddb_file::SnapshotManifest {
-                timeline_id: "main".to_string(),
+                timeline_id: "main".into(),
                 snapshot_key: snapshot_path.to_string_lossy().to_string(),
                 snapshot_id: 1,
                 snapshot_time: 100,
@@ -759,7 +719,6 @@ mod tests {
             },
         )
         .unwrap();
-
         let wal_prefix = reddb_file::backup_wal_dir_prefix(&temp_dir);
         let mk = |lsn: u64| {
             let timestamp = [101, 103, 102][lsn as usize - 1];
@@ -791,7 +750,6 @@ mod tests {
                 None,
             )
         };
-
         let mut metas = Vec::new();
         let mut prev: Option<String> = None;
         for lsn in [1u64, 2, 3] {
@@ -803,13 +761,11 @@ mod tests {
                 prev.clone(),
             )
             .unwrap()
-            .expect("archived");
+            .expect("");
             prev = m.sha256.clone();
             metas.push(m);
         }
-
         mutate(&LocalBackend, &metas);
-
         let recovery = PointInTimeRecovery::new(
             Arc::new(LocalBackend),
             snapshot_dir.to_string_lossy().to_string(),
@@ -819,7 +775,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         result
     }
-
     #[test]
     fn copies_of_different_databases_are_not_compared() {
         let copy = |created_at_unix_ms, generation, log_bytes| CopyPosition {
@@ -833,7 +788,6 @@ mod tests {
         assert_eq!(copy(1, 4, 9).is_after(&copy(1, 5, 0)), Some(false));
         assert_eq!(copy(1, 9, 0).is_after(&copy(2, 4, 0)), None);
     }
-
     #[test]
     fn a_restore_knows_whether_it_is_complete() {
         let check = |target_time, reached, archived, current_lsn| {
@@ -874,20 +828,17 @@ mod tests {
         assert!(matches!(check(0, 20, 0, 5), Missing(_)));
         assert_eq!(check(0, 30, 90, 30), Complete);
     }
-
     #[test]
     fn restore_succeeds_with_intact_chain() {
         let result = run_chain_restore("intact", 0, 0, |_, _| {});
-        let r = result.expect("intact chain restore must succeed");
+        let r = result.expect("");
         assert_eq!(r.wal_segments_replayed, 3);
     }
-
     #[test]
     fn restore_continues_from_a_snapshot_in_the_middle_of_the_chain() {
-        let r = run_chain_restore("middle", 2, 0, |_, _| {}).expect("restore");
+        let r = run_chain_restore("middle", 2, 0, |_, _| {}).expect("");
         assert_eq!((r.wal_segments_replayed, r.recovered_to_lsn), (1, 3));
     }
-
     #[test]
     fn restore_refuses_a_segment_that_does_not_follow_the_snapshot() {
         for missing in [false, true] {
@@ -903,29 +854,26 @@ mod tests {
                 }
             });
             let message = result.expect_err("another chain").to_string();
-            assert!(message.contains("chain"), "{message}");
+            assert!(message.contains("chain"));
         }
     }
-
     #[test]
     fn restore_refuses_a_missing_segment() {
         for base_lsn in [0, 1] {
             let result = run_chain_restore("missing", base_lsn, 0, |backend, metas| {
                 let manifest = reddb_file::wal_segment_manifest_key(&metas[1].key);
-                backend.delete(&metas[1].key).expect("delete segment");
-                backend.delete(&manifest).expect("delete manifest");
+                backend.delete(&metas[1].key).expect("");
+                backend.delete(&manifest).expect("");
             });
             let message = result.expect_err("a missing segment").to_string();
-            assert!(message.contains("chain"), "{message}");
+            assert!(message.contains("chain"));
         }
     }
-
     #[test]
     fn restore_stops_at_the_first_change_after_the_target() {
-        let r = run_chain_restore("target", 0, 102, |_, _| {}).expect("restore");
+        let r = run_chain_restore("target", 0, 102, |_, _| {}).expect("");
         assert_eq!((r.records_applied, r.recovered_to_lsn), (1, 1));
     }
-
     #[test]
     fn restore_fails_closed_on_chain_break() {
         let result = run_chain_restore("chainbreak", 0, 0, |backend, metas| {
@@ -937,12 +885,8 @@ mod tests {
         });
         let err = result.expect_err("chain break must fail closed");
         let msg = err.to_string();
-        assert!(
-            msg.contains("chain"),
-            "error must mention chain; got: {msg}"
-        );
+        assert!(msg.contains("chain"));
     }
-
     #[test]
     fn restore_fails_closed_on_sha256_corruption() {
         let result = run_chain_restore("shacorrupt", 0, 0, |backend, metas| {
@@ -954,9 +898,6 @@ mod tests {
         });
         let err = result.expect_err("sha mismatch must fail closed");
         let msg = err.to_string();
-        assert!(
-            msg.contains("integrity") || msg.contains("sha256"),
-            "error must mention integrity/sha256; got: {msg}"
-        );
+        assert!(msg.contains("integrity") || msg.contains("sha256"));
     }
 }

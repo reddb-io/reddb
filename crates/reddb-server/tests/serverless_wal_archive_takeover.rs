@@ -15,11 +15,11 @@ use reddb_server::{RedDBOptions, RedDBRuntime};
 fn boot(dir: &Path, remote_key: &str) -> (RedDBRuntime, Option<LeaseBootPlan>) {
     let mut options = RedDBOptions::persistent(dir.join("data.rdb"))
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("serverless preset")
+        .expect("")
         .with_remote_backend(Arc::new(LocalBackend), remote_key)
         .with_atomic_remote_backend(Arc::new(LocalBackend));
-    let plan = prepare_lease_loop_if_required(&mut options).expect("restore before the lease");
-    let runtime = RedDBRuntime::with_options(options).expect("open restored store");
+    let plan = prepare_lease_loop_if_required(&mut options).expect("");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     (runtime, plan)
 }
 
@@ -33,62 +33,55 @@ fn wait_archived(runtime: &RedDBRuntime, remote_key: &str) {
         "INSERT INTO archive_fence (tag) VALUES ('{MARKER}')"
     ));
     let prefix = reddb_file::serverless_wal_prefix(remote_key);
-    let archive = runtime
-        .serverless_wal_archive()
-        .expect("generation mode")
-        .clone();
+    let archive = runtime.serverless_wal_archive().expect("").clone();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let status = archive.status();
         if status.lag_bytes == 0
             && status.last_archived_lsn >= status.captured_lsn
-            && LocalBackend
-                .list(&prefix)
-                .expect("list WAL")
-                .iter()
-                .any(|key| {
-                    key.ends_with(".seg")
-                        && std::fs::read(key)
-                            .expect("read archived segment")
-                            .windows(MARKER.len())
-                            .any(|part| part == MARKER.as_bytes())
-                })
+            && LocalBackend.list(&prefix).expect("").iter().any(|key| {
+                key.ends_with(".seg")
+                    && std::fs::read(key)
+                        .expect("")
+                        .windows(MARKER.len())
+                        .any(|part| part == MARKER.as_bytes())
+            })
         {
             return;
         }
-        assert!(Instant::now() < deadline, "archive never caught up");
+        assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
 fn assert_archived_without_marks(folder: &Path, remote_key: &str) {
     let log = reddb_file::layout::unified_wal_path(&folder.join("data.rdb"));
-    let bytes = std::fs::read(&log).expect("log");
+    let bytes = std::fs::read(&log).expect("");
     let header = bytes[..reddb_file::WAL_FILE_HEADER_BYTES].try_into();
-    let header = reddb_file::decode_wal_file_header(&header.expect("header")).expect("header");
-    assert!(header.marked, "the writer marks its log");
+    let header = reddb_file::decode_wal_file_header(&header.expect("")).expect("");
+    assert!(header.marked);
     let segments = LocalBackend.list(&reddb_file::serverless_wal_prefix(remote_key));
-    let segments = segments.expect("list WAL").into_iter();
+    let segments = segments.expect("").into_iter();
     let mut records = 0;
     for key in segments.filter(|key| key.ends_with(".seg")) {
-        let segment = std::fs::read(&key).expect("segment");
-        let segment = reddb_file::decode_serverless_wal_segment(&segment).expect("segment");
+        let segment = std::fs::read(&key).expect("");
+        let segment = reddb_file::decode_serverless_wal_segment(&segment).expect("");
         for frame in segment.frames {
             let version = segment.header.wal_format_version;
             let (_, frame) =
                 reddb_file::decode_main_wal_record_frame(&mut frame.as_slice(), version, 1)
-                    .expect("record")
-                    .expect("record");
-            assert!(!reddb_file::is_wal_wave_mark(&frame), "a mark in {key}");
+                    .expect("")
+                    .expect("");
+            assert!(!reddb_file::is_wal_wave_mark(&frame));
             records += 1;
         }
     }
-    assert!(records > 5, "{records} records");
+    assert!(records > 5);
 }
 
 #[test]
 fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
-    let root = tempfile::tempdir_in(".").expect("root");
+    let root = tempfile::tempdir_in(".").expect("");
     unsafe {
         std::env::set_var("RED_LEASE_REQUIRED", "true");
         std::env::set_var("RED_SERVERLESS_WAL_ARCHIVE", "true");
@@ -99,13 +92,12 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
             format!("{}/leases/", root.path().display()),
         );
     }
-    let remote_key = Path::new(root.path().file_name().expect("temporary directory"))
+    let remote_key = Path::new(root.path().file_name().expect(""))
         .join("remote")
         .join("main.rdb");
     let remote_key = remote_key.to_string_lossy().to_string();
-
     let (a, plan) = boot(&root.path().join("a"), &remote_key);
-    start_prepared_lease_loop(&a, plan).expect("first writer claims");
+    start_prepared_lease_loop(&a, plan).expect("");
     a.exec("CREATE TABLE takeover_rows (id INT)");
     a.exec("CREATE TABLE archive_fence (tag TEXT)");
     for id in 1..=5 {
@@ -118,18 +110,13 @@ fn successor_refuses_to_claim_over_wal_flushed_after_its_restore() {
     for id in 6..=10 {
         a.exec(&format!("INSERT INTO takeover_rows (id) VALUES ({id})"));
     }
-    a.graceful_shutdown(false).expect("graceful sleep");
+    a.graceful_shutdown(false).expect("");
     drop(a);
-
     let err = start_prepared_lease_loop(&b, plan_b).expect_err("stale restore must not claim");
-    assert!(
-        err.to_string().contains("previous writer archived WAL"),
-        "{err}"
-    );
+    assert!(err.to_string().contains("previous writer archived WAL"));
     drop(b);
-
     let (c, plan_c) = boot(&root.path().join("c"), &remote_key);
-    start_prepared_lease_loop(&c, plan_c).expect("a fresh restore claims");
-    assert_eq!(rows(&c), 10, "nothing A flushed before releasing is lost");
-    c.graceful_shutdown(false).expect("close");
+    start_prepared_lease_loop(&c, plan_c).expect("");
+    assert_eq!(rows(&c), 10);
+    c.graceful_shutdown(false).expect("");
 }

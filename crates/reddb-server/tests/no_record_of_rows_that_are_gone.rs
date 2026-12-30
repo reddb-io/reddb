@@ -14,12 +14,12 @@ fn on(runtime: &RedDBRuntime, client: u64, sql: &str) {
 }
 
 fn files_have_the_mark(directory: &Path) -> bool {
-    std::fs::read_dir(directory).expect("files").any(|file| {
-        let file = file.expect("file");
-        if file.file_type().expect("type").is_dir() {
+    std::fs::read_dir(directory).expect("").any(|file| {
+        let file = file.expect("");
+        if file.file_type().expect("").is_dir() {
             return files_have_the_mark(&file.path());
         }
-        let bytes = std::fs::read(file.path()).expect("read");
+        let bytes = std::fs::read(file.path()).expect("");
         bytes
             .windows(MARK.len())
             .any(|bytes| bytes == MARK.as_bytes())
@@ -42,13 +42,13 @@ fn a_commit_leaves_no_record_of_rows_that_are_gone() {
             format!("UPDATE t SET name = '{MARK}' WHERE id = 1"),
         ] {
             for change in changes {
-                let directory = tempfile::tempdir().expect("directory");
+                let directory = tempfile::tempdir().expect("");
                 let path = directory.path().join("t.rdb");
                 let mut options = RedDBOptions::persistent(path).with_auto_checkpoint(0);
                 if primary {
                     options = options.with_replication(ReplicationConfig::primary());
                 }
-                let runtime = RedDBRuntime::with_options(options).expect("runtime");
+                let runtime = RedDBRuntime::with_options(options).expect("");
                 on(&runtime, 2, CREATE);
                 on(&runtime, 2, "CREATE TABLE other (id INT PRIMARY KEY)");
                 on(&runtime, 2, "INSERT INTO t (id, name) VALUES (1, 'a')");
@@ -68,5 +68,5 @@ fn a_commit_leaves_no_record_of_rows_that_are_gone() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty());
 }

@@ -23,57 +23,37 @@ const SETUP_SQL: [&str; 2] = [
 
 fn tags_object(row: &UnifiedRecord) -> JsonValue {
     match row.get("tags") {
-        Some(Value::Json(bytes)) => reddb::json::from_slice(bytes)
-            .unwrap_or_else(|err| panic!("tags column must be valid JSON: {err}")),
-        other => panic!("expected tags column as Value::Json, got {other:?}"),
+        Some(Value::Json(bytes)) => reddb::json::from_slice(bytes).expect(""),
+        other => panic!("{other:?}"),
     }
 }
 
 fn assert_representative_payload(tags: &JsonValue) {
     let object = match tags {
         JsonValue::Object(map) => map,
-        other => panic!("tags must be a JSON object, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-
-    assert_eq!(
-        object.get("host").and_then(JsonValue::as_str),
-        Some("srv1"),
-        "string tag values must remain strings (not double-encoded)"
-    );
-
+    assert_eq!(object.get("host").and_then(JsonValue::as_str), Some("srv1"));
     let port = object.get("port").unwrap_or(&JsonValue::Null);
-    assert!(
-        matches!(port, JsonValue::Number(_) | JsonValue::Integer(_)),
-        "numeric tag value must round-trip as JSON number, got {port:?}"
-    );
+    assert!(matches!(port, JsonValue::Number(_) | JsonValue::Integer(_)));
     assert_eq!(port.as_i64(), Some(8080));
-
     let active = object.get("active").unwrap_or(&JsonValue::Null);
-    assert!(
-        matches!(active, JsonValue::Bool(true)),
-        "boolean tag value must round-trip as JSON bool, got {active:?}"
-    );
-
+    assert!(matches!(active, JsonValue::Bool(true)));
     let missing = object.get("missing").unwrap_or(&JsonValue::Bool(true));
-    assert!(
-        matches!(missing, JsonValue::Null),
-        "null tag value must round-trip as JSON null, got {missing:?}"
-    );
-
+    assert!(matches!(missing, JsonValue::Null));
     match object.get("roles") {
         Some(JsonValue::Array(items)) => {
             let labels: Vec<&str> = items.iter().filter_map(JsonValue::as_str).collect();
-            assert_eq!(labels, vec!["edge", "cache"], "array tag preserves order");
+            assert_eq!(labels, vec!["edge", "cache"]);
         }
-        other => panic!("array tag must round-trip as JSON array, got {other:?}"),
+        other => panic!("{other:?}"),
     }
-
     match object.get("owner") {
         Some(JsonValue::Object(owner)) => {
             assert_eq!(owner.get("team").and_then(JsonValue::as_str), Some("ops"));
             assert_eq!(owner.get("tier").and_then(JsonValue::as_i64), Some(2));
         }
-        other => panic!("nested object tag must round-trip as JSON object, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -83,7 +63,6 @@ fn sql_select_tags_returns_json_typed_values() {
     for sql in SETUP_SQL {
         exec(&rt, sql);
     }
-
     let result = exec(&rt, "SELECT metric, tags FROM host_metrics");
     let row = only_record(&result);
     let tags = tags_object(row);
@@ -93,8 +72,8 @@ fn sql_select_tags_returns_json_typed_values() {
 fn spawn_http_server() -> (support::TempDbFile, String) {
     let (db, rt) = support::persistent_runtime("timeseries-tags-http");
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-    let addr = listener.local_addr().expect("local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let addr = listener.local_addr().expect("");
     server.serve_in_background_on(listener);
     (db, addr.to_string())
 }
@@ -112,57 +91,46 @@ fn post_query(addr: &str, query: &str) -> SerdeValue {
         body.len(),
         body
     );
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("read timeout");
+        .expect("");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
-    assert!(
-        response.starts_with("HTTP/1.1 200"),
-        "expected 200 for query {query:?}, got:\n{response}"
-    );
+    stream.read_to_string(&mut response).expect("");
+    assert!(response.starts_with("HTTP/1.1 200"));
     let response_body = response
         .split_once("\r\n\r\n")
         .map(|(_, body)| body)
-        .expect("HTTP response has body");
-    serde_json::from_str(response_body).expect("json body")
+        .expect("");
+    serde_json::from_str(response_body).expect("")
 }
 
 #[test]
 fn http_query_tags_match_sql_shape() {
     let (_db, addr) = spawn_http_server();
-
     for sql in SETUP_SQL {
         let _ = post_query(&addr, sql);
     }
-
     let response = post_query(&addr, "SELECT metric, tags FROM host_metrics");
-    let records = response["result"]["records"]
-        .as_array()
-        .expect("result.records array");
-    assert_eq!(records.len(), 1, "expected one row, got {records:?}");
+    let records = response["result"]["records"].as_array().expect("");
+    assert_eq!(records.len(), 1);
     let row = &records[0];
     let tags_value = row
         .get("values")
         .and_then(|v| v.get("tags"))
         .or_else(|| row.get("tags"))
-        .unwrap_or_else(|| panic!("tags column missing from HTTP row: {row}"));
-    let parsed: JsonValue = reddb::json::from_str(&tags_value.to_string())
-        .unwrap_or_else(|err| panic!("HTTP tags must be valid JSON: {err}"));
+        .unwrap_or_else(|| panic!("{row}"));
+    let parsed: JsonValue = reddb::json::from_str(&tags_value.to_string()).expect("");
     assert_representative_payload(&parsed);
-
     let metric_value = row
         .get("values")
         .and_then(|v| v.get("metric"))
         .or_else(|| row.get("metric"))
-        .unwrap_or_else(|| panic!("metric column missing: {row}"));
+        .unwrap_or_else(|| panic!("{row}"));
     assert_eq!(metric_value, &json!("cpu.idle"));
 }

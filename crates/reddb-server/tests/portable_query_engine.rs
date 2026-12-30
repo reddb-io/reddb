@@ -11,36 +11,29 @@ fn shared_snapshot_version_conformance() {
     for (_, run) in snapshot::CASES {
         run();
     }
-    let directory = tempfile::tempdir().expect("native snapshot fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("snapshot.rdb");
     std::fs::write(
         &path,
         include_bytes!("../../reddb-engine/tests/fixtures/native-store-v12.rdst"),
     )
-    .expect("native dump");
-    let store = reddb_server::storage::UnifiedStore::load_from_file(&path)
-        .expect("native restore of frozen snapshot");
+    .expect("");
+    let store = reddb_server::storage::UnifiedStore::load_from_file(&path).expect("");
     assert!(store.get_collection("empty").is_some());
     assert_eq!(store.aux_metadata(), b"opaque catalog");
     for entity in codec_corpus::entities() {
         let manager = store
             .get_collection(&format!("codec_{}", entity.id.raw()))
-            .expect("native collection");
+            .expect("");
         assert_eq!(manager.count(), 1);
+        assert_eq!(manager.get(entity.id).expect("").kind, entity.kind);
         assert_eq!(
-            manager.get(entity.id).expect("native entity").kind,
-            entity.kind
-        );
-        assert_eq!(
-            manager
-                .get_metadata(entity.id)
-                .expect("native metadata")
-                .fields,
+            manager.get_metadata(entity.id).expect("").fields,
             metadata_corpus::metadata().fields
         );
     }
-    store.save_to_file(&path).expect("native re-export");
-    snapshot::verify_native_snapshot(&std::fs::read(&path).expect("re-exported snapshot"));
+    store.save_to_file(&path).expect("");
+    snapshot::verify_native_snapshot(&std::fs::read(&path).expect(""));
 }
 
 #[path = "../../reddb-engine/tests/support/codec_corpus.rs"]
@@ -65,9 +58,8 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
     use reddb_engine::query::{local_database::LocalDatabase, parameters, planning::shape};
     use reddb_file::{OpenMode, StdVfs, Vfs};
     use reddb_server::storage::query::user_params as native;
-
     let parsed = reddb_rql::parse_frontend("SELECT id FROM bindings WHERE id = $1")
-        .expect("parameter AST")
+        .expect("")
         .into_query_expr();
     let parameter: parameters::ParameterRef = native::scan_parameters(&parsed)[0];
     assert_eq!(parameter.index, 0);
@@ -80,19 +72,15 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
         }
     ));
     let _: shape::ParameterizedQuery =
-        reddb_server::storage::query::planner::shape::parameterize_query_expr(&parsed)
-            .expect("native shape helper returns the shared type");
-
-    let directory = tempfile::tempdir().expect("local parameter database");
+        reddb_server::storage::query::planner::shape::parameterize_query_expr(&parsed).expect("");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("parameters.rdb");
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("open local file");
-    let mut local = LocalDatabase::create(file, &path, 1000).expect("create portable database");
-    let runtime = RedDBRuntime::in_memory().expect("native runtime");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let mut local = LocalDatabase::create(file, &path, 1000).expect("");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let create = "CREATE TABLE bindings (id INTEGER PRIMARY KEY, body TEXT)";
     runtime.exec(create);
-    local.query(create, 1000).expect("portable schema");
+    local.query(create, 1000).expect("");
     let text = "O'Reilly'); DELETE FROM bindings; --\0🦊";
     for (sql, values) in [
         (
@@ -124,9 +112,7 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
         Value::Integer(0),
     ];
     let native = runtime.exec_params(sql, &values).result;
-    let portable = local
-        .query_with_params(sql, &values, 2000)
-        .expect("portable parameters");
+    let portable = local.query_with_params(sql, &values, 2000).expect("");
     assert_eq!(native.columns, portable.columns);
     let native_rows: Vec<Vec<Value>> = native
         .records
@@ -152,15 +138,14 @@ fn native_parameter_paths_keep_shared_types_and_execution() {
 
 #[test]
 fn portable_scalar_corpus_matches_the_native_runtime() {
-    let runtime = RedDBRuntime::in_memory().expect("native in-memory runtime opens");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let cases: json::Value =
-        json::from_str(include_str!("../../reddb-engine/tests/scalar-cases.json"))
-            .expect("checked-in corpus is valid JSON");
-    for case in cases.as_array().expect("corpus is an array") {
-        let sql = case["sql"].as_str().expect("case has SQL");
+        json::from_str(include_str!("../../reddb-engine/tests/scalar-cases.json")).expect("");
+    for case in cases.as_array().expect("") {
+        let sql = case["sql"].as_str().expect("");
         let portable = scalar::execute(sql).expect(sql);
         let native = runtime.execute_query(sql).expect(sql).result;
-        assert_eq!(native.columns, portable.columns, "{sql}");
+        assert_eq!(native.columns, portable.columns);
         let native_rows: Vec<Vec<json::Value>> = native
             .records
             .iter()
@@ -177,7 +162,7 @@ fn portable_scalar_corpus_matches_the_native_runtime() {
             .iter()
             .map(|row| row.iter().map(Value::to_json).collect())
             .collect();
-        assert_eq!(native_rows, portable_rows, "{sql}");
+        assert_eq!(native_rows, portable_rows);
     }
 }
 
@@ -185,24 +170,18 @@ fn portable_scalar_corpus_matches_the_native_runtime() {
 fn native_collection_paths_keep_the_shared_lifecycle_type() {
     use reddb_engine::storage::manager::{ManagerConfig, SegmentManager};
     use reddb_server::storage as native;
-
     let manager: native::SegmentManager =
         SegmentManager::with_config("shared", ManagerConfig::default());
     let _: native::ManagerStats = manager.stats();
     let store = native::UnifiedStore::new();
-    store
-        .create_collection("shared")
-        .expect("native collection");
-    let _: std::sync::Arc<SegmentManager> = store
-        .get_collection("shared")
-        .expect("shared native manager");
+    store.create_collection("shared").expect("");
+    let _: std::sync::Arc<SegmentManager> = store.get_collection("shared").expect("");
 }
 
 #[test]
 fn native_public_operator_paths_keep_the_same_types() {
     use reddb_engine::query::{engine::binding, executor, filter};
     use reddb_server::storage::query as native;
-
     let _: native::QueryPlan = executor::QueryPlan::new("people");
     let _: native::Filter = filter::Filter::ge("age", Value::Integer(18));
     let _: native::Binding = binding::Binding::empty();
@@ -212,29 +191,24 @@ fn native_public_operator_paths_keep_the_same_types() {
 fn shared_pages_round_trip_through_the_native_pager() {
     use reddb_engine::storage::page::{Page, PageType};
     use reddb_server::storage::engine::{pager::Pager, FreeList, PageCache};
-
     let _: FreeList = reddb_engine::storage::freelist::FreeList::new();
     let _: PageCache = reddb_engine::storage::page_cache::PageCache::new(16);
-    let directory = tempfile::tempdir().expect("temporary database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("shared-pages.rdb");
     let id = {
-        let pager = Pager::open_default(&path).expect("native pager opens");
-        let mut page: Page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate page");
-        page.insert_cell(b"key", b"portable value")
-            .expect("cell fits");
+        let pager = Pager::open_default(&path).expect("");
+        let mut page: Page = pager.allocate_page(PageType::BTreeLeaf).expect("");
+        page.insert_cell(b"key", b"portable value").expect("");
         let id = page.page_id();
-        pager.write_page(id, page).expect("write shared page");
-        pager.sync().expect("page and allocation are durable");
+        pager.write_page(id, page).expect("");
+        pager.sync().expect("");
         id
     };
-    let pager = Pager::open_default(&path).expect("native pager reopens");
-    let page: Page = pager.read_page(id).expect("read persisted shared page");
-    page.verify_checksum()
-        .expect("checksum survives native I/O");
+    let pager = Pager::open_default(&path).expect("");
+    let page: Page = pager.read_page(id).expect("");
+    page.verify_checksum().expect("");
     assert_eq!(
-        page.read_cell(0).expect("cell survives restart"),
+        page.read_cell(0).expect(""),
         (b"key".to_vec(), b"portable value".to_vec())
     );
 }
@@ -244,18 +218,15 @@ fn portable_page_io_updates_a_native_pager_file() {
     use reddb_engine::storage::{page::PageType, pager_io};
     use reddb_file::BorrowedStdFile;
     use reddb_server::storage::engine::pager::Pager;
-
-    let directory = tempfile::tempdir().expect("temporary database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("portable-pager.rdb");
     let id = {
-        let pager = Pager::open_default(&path).expect("native pager creates a file");
-        let mut page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate page");
-        page.insert_cell(b"key", b"before").expect("cell fits");
+        let pager = Pager::open_default(&path).expect("");
+        let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
+        page.insert_cell(b"key", b"before").expect("");
         let id = page.page_id();
-        pager.write_page(id, page).expect("write page");
-        pager.sync().expect("sync page and allocation");
+        pager.write_page(id, page).expect("");
+        pager.sync().expect("");
         id
     };
     {
@@ -263,24 +234,18 @@ fn portable_page_io_updates_a_native_pager_file() {
             .read(true)
             .write(true)
             .open(&path)
-            .expect("open closed native file");
+            .expect("");
         let mut file = BorrowedStdFile(&mut file);
-        let mut page =
-            pager_io::read_page(&mut file, id, true).expect("portable read of native page");
-        assert_eq!(page.read_cell(0).expect("native cell").1, b"before");
+        let mut page = pager_io::read_page(&mut file, id, true).expect("");
+        assert_eq!(page.read_cell(0).expect("").1, b"before");
         page = reddb_engine::storage::page::Page::new(PageType::BTreeLeaf, id);
-        page.insert_cell(b"key", b"after").expect("new cell fits");
+        page.insert_cell(b"key", b"after").expect("");
         page.update_checksum();
-        pager_io::write_pages(&mut file, &[(id, page)], true).expect("portable protected write");
+        pager_io::write_pages(&mut file, &[(id, page)], true).expect("");
     }
-    let pager = Pager::open_default(&path).expect("native pager reopens portable write");
+    let pager = Pager::open_default(&path).expect("");
     assert_eq!(
-        pager
-            .read_page(id)
-            .expect("native page")
-            .read_cell(0)
-            .expect("updated cell")
-            .1,
+        pager.read_page(id).expect("").read_cell(0).expect("").1,
         b"after"
     );
 }
@@ -291,50 +256,40 @@ fn native_pager_recovers_the_shared_dwb_frame_after_a_torn_home_write() {
     use reddb_file::{BorrowedStdFile, VfsFile};
     use reddb_server::storage::engine::pager::Pager;
     use std::io::SeekFrom;
-
-    let directory = tempfile::tempdir().expect("temporary database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("portable-torn-page.rdb");
     let id = {
-        let pager = Pager::open_default(&path).expect("native pager creates a file");
-        let mut page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("allocate page");
-        page.insert_cell(b"key", b"before").expect("cell fits");
+        let pager = Pager::open_default(&path).expect("");
+        let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
+        page.insert_cell(b"key", b"before").expect("");
         let id = page.page_id();
-        pager.write_page(id, page).expect("write page");
-        pager.sync().expect("sync page and allocation");
+        pager.write_page(id, page).expect("");
+        pager.sync().expect("");
         id
     };
     let mut page = reddb_engine::storage::page::Page::new(PageType::BTreeLeaf, id);
-    page.insert_cell(b"key", b"after").expect("new cell fits");
+    page.insert_cell(b"key", b"after").expect("");
     page.update_checksum();
     {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
-            .expect("open closed native file");
+            .expect("");
         let mut file = BorrowedStdFile(&mut file);
         let frame = reddb_file::encode_paged_dwb_frame([(id, page.as_bytes())]);
         file.seek(SeekFrom::Start(pager_io::dwb_zone_offset()))
-            .expect("seek DWB");
-        file.write_all(&frame).expect("stage complete DWB frame");
-        file.sync_all().expect("DWB is durable before home write");
+            .expect("");
+        file.write_all(&frame).expect("");
+        file.sync_all().expect("");
         file.seek(SeekFrom::Start(u64::from(id) * PAGE_SIZE as u64))
-            .expect("seek home page");
-        file.write_all(&page.as_bytes()[..PAGE_SIZE / 2])
-            .expect("torn home-page prefix");
-        file.sync_all().expect("fixture torn page reaches storage");
+            .expect("");
+        file.write_all(&page.as_bytes()[..PAGE_SIZE / 2]).expect("");
+        file.sync_all().expect("");
         assert!(pager_io::read_page(&mut file, id, true).is_err());
     }
-    let pager = Pager::open_default(&path).expect("native open replays the shared DWB frame");
-    assert_eq!(
-        pager
-            .read_page(id)
-            .expect("recovered native page")
-            .as_bytes(),
-        page.as_bytes()
-    );
+    let pager = Pager::open_default(&path).expect("");
+    assert_eq!(pager.read_page(id).expect("").as_bytes(), page.as_bytes());
 }
 
 #[test]
@@ -342,47 +297,35 @@ fn shared_page_io_preserves_opaque_crypto_envelopes_and_authentication() {
     use reddb_engine::storage::{page::Page, page::PAGE_SIZE, pager_io};
     use reddb_file::BorrowedStdFile;
     use reddb_server::storage::encryption::{page_encryptor::OVERHEAD, PageEncryptor, SecureKey};
-
-    let directory = tempfile::tempdir().expect("temporary page I/O directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("cipher-pages.rdb");
     let id = pager_io::FIRST_ALLOCATABLE_PAGE;
     let encryptor = PageEncryptor::new(SecureKey::new(&[0x42; 32]));
     let plaintext = vec![0x5a; PAGE_SIZE - OVERHEAD];
     let ciphertext = encryptor.encrypt(id, &plaintext);
-    let page = Page::from_slice(&ciphertext).expect("canonical envelope fills one page");
+    let page = Page::from_slice(&ciphertext).expect("");
     {
         let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)
-            .expect("new page I/O fixture");
-        pager_io::write_pages(&mut BorrowedStdFile(&mut file), &[(id, page)], true)
-            .expect("protected opaque page write");
+            .expect("");
+        pager_io::write_pages(&mut BorrowedStdFile(&mut file), &[(id, page)], true).expect("");
     }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&path)
-        .expect("reopen persisted page I/O fixture");
+        .expect("");
     let mut file = BorrowedStdFile(&mut file);
-    let mut page =
-        pager_io::read_page(&mut file, id, false).expect("read envelope without a page CRC");
+    let mut page = pager_io::read_page(&mut file, id, false).expect("");
     assert_eq!(page.as_bytes().as_slice(), ciphertext);
-    assert_eq!(
-        encryptor
-            .decrypt(id, page.as_bytes())
-            .expect("authenticate persisted envelope"),
-        plaintext
-    );
+    assert_eq!(encryptor.decrypt(id, page.as_bytes()).expect(""), plaintext);
     page.as_bytes_mut()[200] ^= 1;
-    pager_io::write_pages(&mut file, &[(id, page)], true)
-        .expect("persist tampered envelope fixture");
-    let page = pager_io::read_page(&mut file, id, false).expect("read opaque bytes");
-    assert!(
-        encryptor.decrypt(id, page.as_bytes()).is_err(),
-        "authentication still rejects tampering"
-    );
+    pager_io::write_pages(&mut file, &[(id, page)], true).expect("");
+    let page = pager_io::read_page(&mut file, id, false).expect("");
+    assert!(encryptor.decrypt(id, page.as_bytes()).is_err());
 }
 
 #[test]
@@ -393,72 +336,56 @@ fn native_and_portable_pagers_share_allocation_and_checkpoint_state() {
     };
     use reddb_file::{OpenMode, StdVfs, Vfs};
     use reddb_server::storage::engine::pager::Pager;
-
-    let directory = tempfile::tempdir().expect("temporary database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("shared-orchestration.rdb");
     let id = {
-        let pager = Pager::open_default(&path).expect("native create");
-        let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("allocate");
+        let pager = Pager::open_default(&path).expect("");
+        let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
         let id = page.page_id();
-        page.insert_cell(b"native", b"before").expect("cell fits");
-        pager.write_page(id, page).expect("write");
-        pager.sync().expect("native data and allocation durable");
-        pager
-            .set_checkpoint_in_progress(true, 42)
-            .expect("checkpoint start");
+        page.insert_cell(b"native", b"before").expect("");
+        pager.write_page(id, page).expect("");
+        pager.sync().expect("");
+        pager.set_checkpoint_in_progress(true, 42).expect("");
         id
     };
     let portable_id = {
-        let file = StdVfs
-            .open(&path, OpenMode::create_keep())
-            .expect("owned file after native close");
+        let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
         let pager =
             PortablePager::open_owned(file, path.clone(), PortableConfig::default(), NoWal, false)
-                .expect("portable open");
-        assert!(pager.header().expect("header").checkpoint_in_progress);
+                .expect("");
+        assert!(pager.header().expect("").checkpoint_in_progress);
         assert_eq!(
-            pager
-                .read_page(id)
-                .expect("native page")
-                .read_cell(0)
-                .expect("native cell")
-                .1,
+            pager.read_page(id).expect("").read_cell(0).expect("").1,
             b"before"
         );
-        pager.enable_deferred_reclamation().expect("defer frees");
-        pager.free_page(id).expect("defer native page");
-        pager
-            .complete_deferred_publication(&[], &[id])
-            .expect("publish removal");
-        pager.sync().expect("persist portable freelist");
-        let mut page = pager
-            .allocate_page(PageType::BTreeLeaf)
-            .expect("portable allocation");
+        pager.enable_deferred_reclamation().expect("");
+        pager.free_page(id).expect("");
+        pager.complete_deferred_publication(&[], &[id]).expect("");
+        pager.sync().expect("");
+        let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
         let portable_id = page.page_id();
-        page.insert_cell(b"portable", b"after").expect("cell fits");
-        pager.write_page(portable_id, page).expect("portable write");
-        pager
-            .sync()
-            .expect("data and both allocation roots durable");
-        pager.complete_checkpoint(42).expect("checkpoint complete");
+        page.insert_cell(b"portable", b"after").expect("");
+        pager.write_page(portable_id, page).expect("");
+        pager.sync().expect("");
+        pager.complete_checkpoint(42).expect("");
         portable_id
     };
-    let pager = Pager::open_default(&path).expect("native reopen");
+    let pager = Pager::open_default(&path).expect("");
     assert_eq!(
         pager
             .read_page(portable_id)
-            .expect("portable page")
+            .expect("")
             .read_cell(0)
-            .expect("portable cell")
+            .expect("")
             .1,
         b"after"
     );
-    assert_eq!(pager.header().expect("header").checkpoint_lsn, 42);
-    assert!(!pager.header().expect("header").checkpoint_in_progress);
+    assert_eq!(pager.header().expect("").checkpoint_lsn, 42);
+    assert!(!pager.header().expect("").checkpoint_in_progress);
     assert_ne!(
         pager
             .allocate_page(PageType::BTreeLeaf)
-            .expect("next native allocation")
+            .expect("")
             .page_id(),
         portable_id
     );
@@ -472,8 +399,7 @@ fn native_and_portable_btrees_share_records_splits_overflow_and_reclamation() {
     use reddb_file::{OpenMode, StdVfs, Vfs};
     use reddb_server::storage::engine::{BTree, Pager, PagerConfig};
     use std::sync::Arc;
-
-    let directory = tempfile::tempdir().expect("fixture directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("portable-tree.rdb");
     {
         let pager = Arc::new(
@@ -484,32 +410,28 @@ fn native_and_portable_btrees_share_records_splits_overflow_and_reclamation() {
                     ..PagerConfig::default()
                 },
             )
-            .expect("native pager"),
+            .expect(""),
         );
         let tree = BTree::new(Arc::clone(&pager));
         let _: &reddb_engine::storage::btree::BTree<Pager> = &tree;
-        btree_fixture::seed(&tree).expect("native tree with inline/compressed/overflow values");
-        btree_fixture::verify(&tree, false).expect("native records match fixture");
-        pager.sync().expect("persist children before root");
-        btree_fixture::publish_root(pager.as_ref(), tree.root_page_id()).expect("root");
-        pager.sync().expect("native publication");
+        btree_fixture::seed(&tree).expect("");
+        btree_fixture::verify(&tree, false).expect("");
+        pager.sync().expect("");
+        btree_fixture::publish_root(pager.as_ref(), tree.root_page_id()).expect("");
+        pager.sync().expect("");
     }
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("closed native file");
-    btree_fixture::run(file, 1).expect("portable tree updates native records");
-    let pager = Arc::new(Pager::open_default(&path).expect("native reopen"));
-    let root = btree_fixture::read_root(pager.as_ref()).expect("portable root");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    btree_fixture::run(file, 1).expect("");
+    let pager = Arc::new(Pager::open_default(&path).expect(""));
+    let root = btree_fixture::read_root(pager.as_ref()).expect("");
     let tree = BTree::with_root(pager, root);
-    btree_fixture::verify(&tree, true)
-        .expect("native cursor and point reads see portable mutations");
+    btree_fixture::verify(&tree, true).expect("");
 }
 
 #[test]
 fn native_mvcc_paths_use_the_shared_manager_and_entity_identity() {
     use reddb_engine::transaction::{state::TransactionState, IsolationLevel, SnapshotManager};
     use reddb_server::storage::{transaction as native, EntityId};
-
     let id: EntityId = reddb_engine::storage::entity_id::EntityId::new(1024);
     assert_eq!(id.raw(), 1024);
     assert_eq!(id.to_string(), "e1024");
@@ -527,9 +449,7 @@ fn native_mvcc_paths_use_the_shared_manager_and_entity_identity() {
         &captured.in_progress,
         &std::collections::HashSet::new()
     ));
-    state
-        .commit(1, |_| Ok::<_, ()>(()))
-        .expect("commit prepares");
+    state.commit(1, |_| Ok::<_, ()>(())).expect("");
     let committed = manager.fresh_read_snapshot();
     assert!(native::is_visible(
         writer,
@@ -538,10 +458,7 @@ fn native_mvcc_paths_use_the_shared_manager_and_entity_identity() {
         &committed.in_progress,
         &std::collections::HashSet::new()
     ));
-    assert!(
-        !captured.sees(writer, 0),
-        "earlier snapshot keeps its exclusions"
-    );
+    assert!(!captured.sees(writer, 0));
 }
 
 #[test]
@@ -550,19 +467,17 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
     use reddb_engine::transaction::read::{resolve_logical_id, visibility_check, SnapshotContext};
     use reddb_server::storage::StorageDeployPreset;
     use std::collections::HashSet;
-
     for paged in [false, true] {
-        let directory = tempfile::tempdir().expect("temporary entity database");
+        let directory = tempfile::tempdir().expect("");
         let mut options = RedDBOptions::persistent(directory.path().join("entities.rdb"))
             .with_bounded_disk_residency(false);
         if paged {
             options = options
                 .with_storage_profile(StorageDeployPreset::Serverless.selection())
-                .expect("paged fixture profile");
+                .expect("");
         }
         let (logical_id, physical_id, created_at, updated_at) = {
-            let runtime =
-                RedDBRuntime::with_options(options.clone()).expect("native runtime opens");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             for sql in [
                 "CREATE TABLE entity_rows (id INTEGER, n INTEGER)",
                 "INSERT INTO entity_rows (id,n) VALUES (1,7)",
@@ -572,14 +487,14 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
             ] {
                 runtime.exec(sql);
             }
-            runtime.checkpoint().expect("committed row checkpoint");
+            runtime.checkpoint().expect("");
             let rows = runtime
                 .db()
                 .store()
                 .get_collection("entity_rows")
-                .expect("collection exists")
+                .expect("")
                 .query_all(|entity| entity.xmax == 0);
-            let entity: &UnifiedEntity = rows.first().expect("one committed row");
+            let entity: &UnifiedEntity = rows.first().expect("");
             assert_eq!(rows.len(), 1);
             assert!(entity.has_explicit_logical_id());
             (
@@ -589,7 +504,7 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
                 entity.updated_at,
             )
         };
-        let runtime = RedDBRuntime::with_options(options).expect("native database reopens");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let context: reddb_server::runtime::mvcc::SnapshotContext = SnapshotContext {
             branch: None,
             snapshot: runtime.current_snapshot(),
@@ -608,12 +523,12 @@ fn shared_entity_reads_use_native_persisted_rows_and_timestamps() {
                 history,
                 |entity| visibility_check(&context, entity.xmin, entity.xmax),
             )
-            .expect("shared selector resolves native persisted row");
+            .expect("");
             assert_eq!(entity.id, physical_id);
             assert_eq!(entity.created_at, created_at);
             assert_eq!(entity.updated_at, updated_at);
             assert_eq!(
-                entity.data.as_row().expect("table row").get_field("n"),
+                entity.data.as_row().expect("").get_field("n"),
                 Some(&Value::Integer(8))
             );
             assert!(reddb_server::runtime::mvcc::entity_visible_with_context(
@@ -631,8 +546,7 @@ fn native_moderation_gate_stays_ahead_of_shared_mvcc_reads() {
     use reddb_engine::storage::entity::{EntityData, EntityId, RowData, UnifiedEntity};
     use reddb_engine::transaction::read::{visibility_check, SnapshotContext};
     use std::collections::HashSet;
-
-    let runtime = RedDBRuntime::in_memory().expect("native runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let context = SnapshotContext {
         branch: None,
         snapshot: runtime.current_snapshot(),
@@ -665,14 +579,11 @@ fn shared_entity_codec_preserves_native_dump_payloads_and_metadata() {
     use reddb_engine::storage::entity::EntityData;
     use reddb_engine::storage::entity_codec::write_entity_binary;
     use reddb_server::storage::UnifiedStore;
-
-    let directory = tempfile::tempdir().expect("native dump fixture");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("codec.rdb");
     let store = UnifiedStore::new();
     let metadata = metadata_corpus::metadata();
-    store
-        .create_collection("empty")
-        .expect("empty collection registry");
+    store.create_collection("empty").expect("");
     store.set_aux_metadata(b"opaque catalog".to_vec());
     let mut expected = vec![];
     for mut entity in codec_corpus::entities() {
@@ -686,30 +597,25 @@ fn shared_entity_codec_preserves_native_dump_payloads_and_metadata() {
             }
         }
         let collection = format!("codec_{}", entity.id.raw());
-        let id = store
-            .insert_auto(&collection, entity)
-            .expect("native insertion");
-        let manager = store.get_collection(&collection).expect("collection");
-        manager
-            .set_metadata(id, metadata.clone())
-            .expect("native metadata");
-        let stored = manager.get(id).expect("native entity");
+        let id = store.insert_auto(&collection, entity).expect("");
+        let manager = store.get_collection(&collection).expect("");
+        manager.set_metadata(id, metadata.clone()).expect("");
+        let stored = manager.get(id).expect("");
         let mut encoded = vec![];
         write_entity_binary(&mut encoded, &stored, reddb_file::STORE_VERSION_CURRENT);
         expected.push((collection, id, encoded));
     }
-    store.save_to_file(&path).expect("native dump saved");
+    store.save_to_file(&path).expect("");
     drop(store);
     let mut restored = snapshot::Restored::default();
-    let dump = std::fs::read(&path).expect("native snapshot bytes");
+    let dump = std::fs::read(&path).expect("");
     assert_eq!(
-        reddb_engine::storage::snapshot::visit_snapshot(&dump, &mut restored)
-            .expect("shared snapshot reader"),
-        reddb_file::decode_native_store_header(&dump).expect("stored snapshot version"),
+        reddb_engine::storage::snapshot::visit_snapshot(&dump, &mut restored).expect(""),
+        reddb_file::decode_native_store_header(&dump).expect(""),
     );
     assert!(restored.collections["empty"].is_empty());
     assert_eq!(restored.auxiliary, b"opaque catalog");
-    let reopened = UnifiedStore::load_from_file(&path).expect("native dump reopens");
+    let reopened = UnifiedStore::load_from_file(&path).expect("");
     assert!(reopened.get_collection("empty").is_some());
     assert_eq!(reopened.aux_metadata(), b"opaque catalog");
     for (collection, id, bytes) in expected {
@@ -720,22 +626,14 @@ fn shared_entity_codec_preserves_native_dump_payloads_and_metadata() {
             shared_entity,
             reddb_file::STORE_VERSION_CURRENT,
         );
-        assert_eq!(encoded, bytes, "shared snapshot for {collection}");
-        assert_eq!(
-            shared_metadata.as_ref().expect("shared metadata").fields,
-            metadata.fields
-        );
-        let manager = reopened
-            .get_collection(&collection)
-            .expect("restored collection");
-        let entity = manager.get(id).expect("restored entity");
+        assert_eq!(encoded, bytes);
+        assert_eq!(shared_metadata.as_ref().expect("").fields, metadata.fields);
+        let manager = reopened.get_collection(&collection).expect("");
+        let entity = manager.get(id).expect("");
         let mut encoded = vec![];
         write_entity_binary(&mut encoded, &entity, reddb_file::STORE_VERSION_CURRENT);
-        assert_eq!(encoded, bytes, "payload for {collection}");
-        assert_eq!(
-            manager.get_metadata(id).expect("metadata").fields,
-            metadata.fields
-        );
+        assert_eq!(encoded, bytes);
+        assert_eq!(manager.get_metadata(id).expect("").fields, metadata.fields);
     }
 }
 
@@ -745,23 +643,22 @@ fn shared_records_materialize_native_persisted_query_rows() {
         records::runtime_table_record_from_entity_ref_with_schema, unified::UnifiedResult,
     };
     use reddb_server::storage::StorageDeployPreset;
-
     for paged in [false, true] {
-        let directory = tempfile::tempdir().expect("query record database");
+        let directory = tempfile::tempdir().expect("");
         let mut options = RedDBOptions::persistent(directory.path().join("records.rdb"))
             .with_bounded_disk_residency(false);
         if paged {
             options = options
                 .with_storage_profile(StorageDeployPreset::Serverless.selection())
-                .expect("paged profile");
+                .expect("");
         }
         {
-            let runtime = RedDBRuntime::with_options(options.clone()).expect("native open");
+            let runtime = RedDBRuntime::with_options(options.clone()).expect("");
             runtime.exec("CREATE TABLE portable_records (id INTEGER, answer INTEGER)");
             runtime.exec("INSERT INTO portable_records (id,answer) VALUES (1,42)");
-            runtime.checkpoint().expect("native checkpoint");
+            runtime.checkpoint().expect("");
         }
-        let runtime = RedDBRuntime::with_options(options).expect("native reopen");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let result: UnifiedResult = runtime
             .exec("SELECT * FROM portable_records WHERE id = 1")
             .result;
@@ -770,18 +667,14 @@ fn shared_records_materialize_native_persisted_query_rows() {
             .db()
             .store()
             .get_collection("portable_records")
-            .expect("native collection");
+            .expect("");
         let schema = manager.column_schema();
         let rows = manager.query_all(|entity| entity.xmax == 0);
         assert_eq!(rows.len(), 1);
-        let record = runtime_table_record_from_entity_ref_with_schema(&rows[0], schema.as_ref())
-            .expect("shared native record");
+        let record =
+            runtime_table_record_from_entity_ref_with_schema(&rows[0], schema.as_ref()).expect("");
         for column in ["id", "answer", "rid"] {
-            assert_eq!(
-                record.get(column),
-                result.records[0].get(column),
-                "{column}, paged={paged}"
-            );
+            assert_eq!(record.get(column), result.records[0].get(column));
         }
     }
 }
@@ -794,29 +687,23 @@ fn native_store_read_indexes_keep_the_shared_types() {
         entity_cache::EntityCacheStats,
     };
     let store = reddb_server::storage::UnifiedStore::new();
-    store
-        .create_collection("documents")
-        .expect("native collection");
+    store.create_collection("documents").expect("");
     let index: &ContextIndex = store.context_index();
     index.set_collection_enabled("documents", true);
     let mut bytes = Vec::new();
     reddb_types::document_body_codec::encode(&[("name", &Value::text("Alice"))], &mut bytes)
-        .expect("binary document body");
+        .expect("");
     let mut entity = UnifiedEntity::table_row(EntityId::new(1024), "documents", 1, vec![]);
     entity.data = EntityData::Row(RowData::with_names(
         vec![Value::Json(bytes)],
         vec!["body".into()],
     ));
-    store
-        .insert_auto("documents", entity)
-        .expect("native insertion indexes body");
+    store.insert_auto("documents", entity).expect("");
     assert_eq!(index.search("alice", 10, None)[0].entity_id.raw(), 1024);
     assert!(store.get_any(EntityId::new(1024)).is_some());
     let cached: EntityCacheStats = store.entity_cache_stats();
     assert_eq!(cached.entries, 1);
-    store
-        .drop_collection("documents")
-        .expect("native collection drop");
+    store.drop_collection("documents").expect("");
     assert!(index.search("alice", 10, None).is_empty());
     assert_eq!(store.entity_cache_stats().entries, 0);
 }
@@ -825,7 +712,7 @@ fn native_store_read_indexes_keep_the_shared_types() {
 fn native_table_planning_keeps_catalog_estimates_and_shared_type_authority() {
     use reddb_engine::query::logical_plan::{CanonicalLogicalPlan, CardinalityEstimate};
     use reddb_server::storage::query::planner::build_canonical_plan;
-    let runtime = RedDBRuntime::in_memory().expect("native runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE shared_plan (id INT, total INT)",
         "INSERT INTO shared_plan (id, total) VALUES (1, 10), (2, 20), (3, 30)",
@@ -835,7 +722,7 @@ fn native_table_planning_keeps_catalog_estimates_and_shared_type_authority() {
     let expression = reddb_rql::parse_frontend(
         "SELECT total FROM shared_plan WHERE total >= 10 ORDER BY total DESC LIMIT 1 OFFSET 1",
     )
-    .expect("canonical frontend")
+    .expect("")
     .into_query_expr();
     let plan: CanonicalLogicalPlan = build_canonical_plan(&runtime.db(), &expression);
     let mut node = &plan.root;
@@ -858,10 +745,7 @@ fn native_table_planning_keeps_catalog_estimates_and_shared_type_authority() {
             "table_scan"
         ]
     );
-    assert_eq!(
-        node.estimated_rows, 3.0,
-        "native host reads the live collection count"
-    );
+    assert_eq!(node.estimated_rows, 3.0);
     assert_eq!(node.estimated_confidence, 0.85);
     assert_eq!(node.source.as_deref(), Some("shared_plan"));
     assert_eq!(node.details["access_path"], "table_scan");

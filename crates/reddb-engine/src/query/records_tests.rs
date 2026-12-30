@@ -6,7 +6,6 @@ use std::sync::Arc;
 #[test]
 fn timeseries_tags_match_canonical_json_bytes() {
     use std::collections::HashMap;
-
     let mut tags = HashMap::new();
     let check = |tags: &HashMap<String, String>| {
         let expected = crate::json::Value::Object(
@@ -51,7 +50,7 @@ fn entity(row: RowData) -> UnifiedEntity {
 fn document(fields: &[(&str, Value)], beside: &[(&str, Value)]) -> UnifiedEntity {
     let fields: Vec<_> = fields.iter().map(|(name, value)| (*name, value)).collect();
     let mut body = Vec::new();
-    reddb_types::document_body_codec::encode(&fields, &mut body).expect("document");
+    reddb_types::document_body_codec::encode(&fields, &mut body).expect("");
     let mut names = vec!["body".to_string()];
     let mut values = vec![Value::Json(body)];
     for (name, value) in beside {
@@ -74,7 +73,7 @@ fn fields(record: &UnifiedRecord) -> BTreeMap<String, Value> {
         .iter_fields()
         .map(|(name, value)| (name.to_string(), value.clone()))
         .collect();
-    assert_eq!(fields.len(), record.field_count(), "a name is there twice");
+    assert_eq!(fields.len(), record.field_count());
     fields
 }
 
@@ -120,21 +119,21 @@ fn a_document_has_the_same_fields_in_both_layouts() {
         document(&[], &beside),
         document(&[], &[]),
     ] {
-        let row = entity.data.as_row().expect("row");
+        let row = entity.data.as_row().expect("");
         let Some(Value::Json(body)) = row.get_field("body") else {
-            panic!("no document")
+            panic!()
         };
         for list in LISTS {
             let columns = names(list);
             let mut expected = row_fields_by_name(&entity, row, &columns);
-            for (name, value) in document_body::body_fields(body).expect("fields") {
+            for (name, value) in document_body::body_fields(body).expect("") {
                 if columns.contains(&name) {
                     expected.set(&name, value);
                 }
             }
-            let record = runtime_document_record_from_entity_ref_projected(&entity, &columns)
-                .expect("record");
-            assert_eq!(fields(&record), fields(&expected), "{list:?}");
+            let record =
+                runtime_document_record_from_entity_ref_projected(&entity, &columns).expect("");
+            assert_eq!(fields(&record), fields(&expected));
         }
     }
 }
@@ -156,13 +155,13 @@ fn a_table_row_has_the_same_fields_in_both_layouts() {
         table_row(&all[..1]),
         entity(RowData::with_names(vec![int(1)], vec!["a".into()])),
     ] {
-        let row = entity.data.as_row().expect("row");
+        let row = entity.data.as_row().expect("");
         for list in LISTS {
             let columns = names(list);
             let expected = fields(&row_fields_by_name(&entity, row, &columns));
             let record =
-                runtime_table_record_from_entity_ref_projected(&entity, &columns).expect("record");
-            assert_eq!(fields(&record), expected, "{list:?}");
+                runtime_table_record_from_entity_ref_projected(&entity, &columns).expect("");
+            assert_eq!(fields(&record), expected);
             let Some(schema) = &row.schema else { continue };
             let places: Vec<_> = columns
                 .iter()
@@ -171,7 +170,7 @@ fn a_table_row_has_the_same_fields_in_both_layouts() {
                 .collect();
             if let Some(record) = runtime_table_record_with_col_indices(&entity, &columns, &places)
             {
-                assert_eq!(fields(&record), expected, "by place: {list:?}");
+                assert_eq!(fields(&record), expected);
             }
         }
     }
@@ -189,16 +188,13 @@ fn rows_with_every_column_share_one_layout() {
             runtime_table_record_from_entity_ref_projected(&row, &columns),
             runtime_table_record_with_col_indices(&row, &columns, &[(0, 0), (1, 1)]),
         ]
-        .map(|record| record.expect("record"))
+        .map(|record| record.expect(""))
     };
     let (first, second) = (record(1), record(2));
     for record in first.iter().chain(&second) {
         assert!(record.overflow().is_none());
         let (layout, shared) = (record.columnar_schema(), first[0].columnar_schema());
-        assert!(Arc::ptr_eq(
-            layout.expect("layout"),
-            shared.expect("layout")
-        ));
+        assert!(Arc::ptr_eq(layout.expect(""), shared.expect("")));
     }
 }
 
@@ -226,7 +222,7 @@ fn a_built_record_has_the_last_value_of_every_name() {
                     expected.insert(name.to_string(), value);
                 }
                 let record = builder.finish();
-                assert_eq!(fields(&record), expected, "{first:?}, {second:?}");
+                assert_eq!(fields(&record), expected);
                 for (name, value) in &expected {
                     assert_eq!(record.get(name), Some(value));
                 }
@@ -242,7 +238,7 @@ fn whole_rows(entity: &UnifiedEntity) -> [UnifiedRecord; 4] {
         runtime_table_record_lean(entity.clone()),
         runtime_table_record_lean_ref(entity),
     ]
-    .map(|record| record.expect("record"))
+    .map(|record| record.expect(""))
 }
 
 #[test]
@@ -262,7 +258,7 @@ fn whole_rows_share_their_names() {
     };
     let stored = |a| {
         let mut entity = document(a);
-        let row = entity.data.as_row().expect("row");
+        let row = entity.data.as_row().expect("");
         let mut fields: Vec<_> = row
             .iter_fields()
             .map(|(n, v)| (n.to_string(), v.clone()))
@@ -287,8 +283,8 @@ fn whole_rows_share_their_names() {
         for (first, second) in whole_rows(&first).iter().zip(&whole_rows(&second)) {
             assert!(first.overflow().is_none() && second.overflow().is_none());
             assert!(Arc::ptr_eq(
-                first.columnar_schema().expect("layout"),
-                second.columnar_schema().expect("layout")
+                first.columnar_schema().expect(""),
+                second.columnar_schema().expect("")
             ));
             assert_eq!(first.get("a"), Some(&Value::Integer(1)));
             assert_eq!(second.get("a"), Some(&Value::Integer(2)));
@@ -355,8 +351,8 @@ fn points_and_nodes_share_their_names() {
             let (first, second) = (read(&first).expect(kind), read(&second).expect(kind));
             assert!(first.overflow().is_none() && second.overflow().is_none());
             assert!(Arc::ptr_eq(
-                first.columnar_schema().expect("layout"),
-                second.columnar_schema().expect("layout")
+                first.columnar_schema().expect(""),
+                second.columnar_schema().expect("")
             ));
             assert_eq!(fields(&first).len(), fields(&second).len());
             assert_eq!(first.get("value"), Some(&Value::Float(1.0)));

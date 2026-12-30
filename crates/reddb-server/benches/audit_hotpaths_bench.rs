@@ -136,13 +136,11 @@ fn bench_sealed_hypertable_unfiltered(metrics: &mut BenchMetrics) {
     const ROWS_PER_HOUR: u64 = 10_000;
     const BATCH: u64 = 250;
     const SAMPLES: usize = 9;
-
     let dir = tempfile::tempdir().expect("tempdir");
     let options = RedDBOptions::persistent(dir.path().join("sealed.rdb"))
         .with_bounded_disk_residency(true)
         .with_memory_budget(64 << 20)
         .with_auto_checkpoint(0);
-
     {
         let rt = RedDBRuntime::with_options(options.clone()).expect("open");
         rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
@@ -169,7 +167,6 @@ fn bench_sealed_hypertable_unfiltered(metrics: &mut BenchMetrics) {
             .expect("compact sealed blocks");
         rt.checkpoint().expect("checkpoint");
     }
-
     let rt = RedDBRuntime::with_options(options).expect("reopen");
     rt.execute_query("SET CONFIG runtime.result_cache.enabled = false")
         .expect("disable cache");
@@ -179,7 +176,6 @@ fn bench_sealed_hypertable_unfiltered(metrics: &mut BenchMetrics) {
         warm.result.records[0].get("n"),
         Some(&Value::Integer(10_000))
     );
-
     let mut samples_seq = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let t0 = Instant::now();
@@ -236,7 +232,6 @@ fn send_http_post_keepalive_auth(
     );
     stream.write_all(req.as_bytes()).expect("write req");
     stream.flush().expect("flush req");
-
     let mut status_line = String::new();
     reader.read_line(&mut status_line).expect("read status");
     let mut content_len = 0usize;
@@ -285,13 +280,11 @@ fn bench_http_post_query(metrics: &mut BenchMetrics) {
         "INSERT INTO users (id, name, score) VALUES {tuples}"
     ))
     .expect("seed users");
-
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server = RedDBServer::with_options(rt, ServerOptions::default());
     let _handle = server.serve_in_background_on(listener);
     std::thread::sleep(Duration::from_millis(80));
-
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream.set_nodelay(true).expect("nodelay");
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
@@ -373,12 +366,10 @@ fn bench_where_rid_in(metrics: &mut BenchMetrics) {
         .collect::<Vec<_>>()
         .join(", ");
     let q = format!("SELECT rid, code, label FROM items WHERE rid IN ({rid_list})");
-
     let warm = rt.execute_query(&q).expect("warm rid in");
     assert_eq!(warm.result.records.len(), 6);
     let rows_scanned = warm.result.stats.rows_scanned;
     metrics.where_rid_in_rows_scanned = Some(rows_scanned);
-
     let mut samples = Vec::with_capacity(40);
     for _ in 0..40 {
         let t0 = Instant::now();
@@ -459,7 +450,6 @@ fn bench_graph_adjacency_index(metrics: &mut BenchMetrics) {
         })
         .collect();
     assert_eq!(node_ids.len(), 400);
-
     let t0 = Instant::now();
     for e in 0..1_000usize {
         let src = node_ids[e % 400];
@@ -590,7 +580,6 @@ fn bench_rql_lexer_parse(metrics: &mut BenchMetrics) {
           AND monthly_recurring_revenue_cents >= 50000 \
           AND active_workspace_member_count > 10 \
         ORDER BY last_authenticated_session_timestamp DESC LIMIT 100";
-
     for _ in 0..200 {
         let _ = reddb_rql::modes::parse_multi(query).expect("warm parse");
     }
@@ -678,7 +667,6 @@ fn bench_growing_segment_bulk_insert(metrics: &mut BenchMetrics) {
             )
         })
         .collect();
-
     let mut samples = Vec::with_capacity(5);
     let mut flat_should_seal = false;
     for _ in 0..5 {
@@ -718,12 +706,7 @@ fn bench_http_post_query_authed(metrics: &mut BenchMetrics) {
         "INSERT INTO users (id, name, score) VALUES {tuples}"
     ))
     .expect("seed users");
-
-    let auth = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server =
@@ -753,7 +736,6 @@ fn bench_http_post_query_authed(metrics: &mut BenchMetrics) {
     );
     let _handle = server.serve_in_background_on(listener);
     std::thread::sleep(Duration::from_millis(80));
-
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream.set_nodelay(true).expect("nodelay");
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
@@ -859,7 +841,6 @@ fn bench_turboquant_concurrent_6t(metrics: &mut BenchMetrics) {
         total += h.join().expect("join rw");
     }
     let rw_ms = t0.elapsed().as_secs_f64() * 1e3;
-
     let inner = Arc::try_unwrap(rw).ok().expect("unwrap rw").into_inner();
     let mtx = Arc::new(std::sync::Mutex::new(inner));
     let t1 = Instant::now();
@@ -899,7 +880,6 @@ fn bench_redwire_frame_decode(metrics: &mut BenchMetrics) {
         decode_frame_parts, decode_frame_parts_owned, encode_frame, Frame, MessageKind,
         FRAME_HEADER_SIZE,
     };
-
     const PAYLOAD_BYTES: usize = 4096;
     const ITERS: usize = 100_000;
     let payload = vec![0x5Au8; PAYLOAD_BYTES];
@@ -961,17 +941,14 @@ fn bench_http_select_1000_rows(metrics: &mut BenchMetrics) {
         ))
         .expect("seed catalog_items");
     }
-
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server = RedDBServer::with_options(rt, ServerOptions::default());
     let _handle = server.serve_in_background_on(listener);
     std::thread::sleep(Duration::from_millis(80));
-
     let mut stream = TcpStream::connect(addr).expect("connect");
     stream.set_nodelay(true).expect("nodelay");
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-
     let body = r#"{"query":"SELECT id, sku, title, category, price, active FROM catalog_items LIMIT 1000"}"#;
     let mut payload_bytes = 0usize;
     for _ in 0..5 {
@@ -1000,7 +977,6 @@ fn bench_disk_space_10k_rows(metrics: &mut BenchMetrics) {
     let regions = ["us-east-1", "us-west-2", "eu-west-1", "sa-east-1"];
     let plans = ["free", "pro", "team", "enterprise"];
     let statuses = ["paid", "pending", "refunded"];
-
     let run_profile = |paged: bool| -> (u64, f64, usize, usize) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("orders.rdb");
@@ -1073,7 +1049,6 @@ fn bench_disk_space_10k_rows(metrics: &mut BenchMetrics) {
         };
         (file_bytes, bpr, shared, snap_bytes)
     };
-
     let (paged_bytes, paged_bpr, paged_dict_pages, _) = run_profile(true);
     let (emb_bytes, emb_bpr, emb_rer3, emb_snap_bytes) = run_profile(false);
     let emb_snap_bpr = emb_snap_bytes as f64 / N as f64;
@@ -1217,7 +1192,6 @@ fn bench_dwb_checkpoint_fsyncs(metrics: &mut BenchMetrics) {
         .with_file(|f| f.durable.borrow().clone())
         .expect("baseline");
     drop(pager);
-
     let mut p1 = Page::new(PageType::BTreeLeaf, home);
     p1.insert_cell(b"k", b"after").expect("cell");
     p1.update_checksum();
@@ -1260,7 +1234,6 @@ fn bench_groupby_high_cardinality(metrics: &mut BenchMetrics) {
         }
         rt.execute_query(&sql).expect("insert events batch");
     }
-
     let query =
         "SELECT user_id, COUNT(*) AS cnt, SUM(amount) AS total FROM events GROUP BY user_id";
     let warm = rt.execute_query(query).expect("warm group by");
@@ -1282,7 +1255,6 @@ fn bench_groupby_high_cardinality(metrics: &mut BenchMetrics) {
     );
     let group_count = warm.result.records.len();
     assert_eq!(group_count, GROUPS, "expected all 50k distinct groups");
-
     let mut samples = Vec::with_capacity(7);
     for _ in 0..7 {
         let t0 = Instant::now();
@@ -1308,7 +1280,6 @@ fn bench_hash_join_25k(metrics: &mut BenchMetrics) {
         .expect("create j_users");
     rt.execute_query("CREATE TABLE j_orders (oid BIGINT, user_id BIGINT, amount BIGINT)")
         .expect("create j_orders");
-
     let tiers = ["free", "pro", "team", "enterprise"];
     for batch in (0..USERS).step_by(BATCH) {
         let end = (batch + BATCH).min(USERS);
@@ -1337,12 +1308,10 @@ fn bench_hash_join_25k(metrics: &mut BenchMetrics) {
         }
         rt.execute_query(&sql).expect("insert j_orders");
     }
-
     let query = "SELECT j_orders.oid, j_orders.amount, j_users.tier \
                  FROM j_orders INNER JOIN j_users ON j_orders.user_id = j_users.id";
     let warm = rt.execute_query(query).expect("warm join");
     assert_eq!(warm.result.records.len(), ORDERS, "join row count mismatch");
-
     let mut samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t0 = Instant::now();

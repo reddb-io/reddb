@@ -42,7 +42,6 @@ impl BaseBackupRequest {
         }
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -85,7 +84,6 @@ impl BaseBackupManifestChunk {
         );
         JsonValue::Object(obj)
     }
-
     fn from_json(value: &JsonValue) -> Result<Self> {
         let obj = value
             .as_object()
@@ -167,7 +165,6 @@ impl BaseBackupChunk {
             basebackup_chunk: None,
         }
     }
-
     pub fn encode_json(&self) -> Vec<u8> {
         let mut obj = serde_json::Map::new();
         obj.insert(
@@ -229,7 +226,6 @@ impl BaseBackupChunk {
         }
         insert_opt_hex(&mut obj, "metadata_binary_hex", &self.metadata_binary);
         insert_opt_hex(&mut obj, "metadata_json_hex", &self.metadata_json);
-
         obj.insert(
             "basebackup_available".to_string(),
             JsonValue::Bool(self.basebackup_available),
@@ -280,7 +276,6 @@ impl BaseBackupChunk {
         }
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         let basebackup_chunks = match obj.get("basebackup_chunks") {
@@ -325,7 +320,6 @@ impl BaseBackupChunk {
             basebackup_chunk: decode_opt_hex(&obj, BASEBACKUP_CHUNK_HEX_FIELD)?,
         })
     }
-
     pub fn required_basebackup_manifest(&self) -> Result<Option<&[u8]>> {
         if !self.basebackup_available {
             return Ok(None);
@@ -337,7 +331,6 @@ impl BaseBackupChunk {
                 BASEBACKUP_MANIFEST_HEX_FIELD,
             ))
     }
-
     pub fn basebackup_chunk_part(&self) -> Result<Option<BaseBackupChunkPart<'_>>> {
         match (
             self.basebackup_chunk_ordinal,
@@ -381,7 +374,6 @@ fn decode_opt_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn basebackup_request_round_trips() {
         let request = BaseBackupRequest {
@@ -395,7 +387,6 @@ mod tests {
             request
         );
     }
-
     #[test]
     fn basebackup_chunk_constructor_sets_wire_defaults() {
         let chunk = BaseBackupChunk::new("replica-a", 7);
@@ -407,7 +398,6 @@ mod tests {
         assert!(!chunk.basebackup_available);
         assert!(chunk.basebackup_chunks.is_empty());
     }
-
     #[test]
     fn basebackup_chunk_round_trips_manifest_and_payload_chunk() {
         let chunk = BaseBackupChunk {
@@ -448,7 +438,6 @@ mod tests {
             chunk
         );
     }
-
     #[test]
     fn basebackup_chunk_helpers_own_required_wire_field_validation() {
         let mut chunk = BaseBackupChunk::new("replica-a", 7);
@@ -457,19 +446,16 @@ mod tests {
             chunk.required_basebackup_manifest().unwrap_err(),
             ReplicationPayloadError::MissingField(BASEBACKUP_MANIFEST_HEX_FIELD)
         );
-
         chunk.basebackup_manifest = Some(b"manifest".to_vec());
         assert_eq!(
             chunk.required_basebackup_manifest().unwrap(),
             Some(&b"manifest"[..])
         );
-
         chunk.basebackup_chunk_ordinal = Some(2);
         assert_eq!(
             chunk.basebackup_chunk_part().unwrap_err(),
             ReplicationPayloadError::InvalidField(BASEBACKUP_CHUNK_PAIR_FIELD)
         );
-
         chunk.basebackup_chunk = Some(b"part".to_vec());
         assert_eq!(
             chunk.basebackup_chunk_part().unwrap(),

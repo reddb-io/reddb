@@ -16,26 +16,27 @@ impl RedDBServer {
         let result = (|| {
             let caller =
                 current_auth_principal().ok_or_else(|| json_error(401, "Session required"))?;
-            if caller.tenant.is_some() || !matches!(current_auth_identity(), Some((_, Role::Admin)))
-            {
-                return Err(json_error(403, "A platform administrator is required"));
-            }
-            if !ident(name) || name.starts_with('_') || name.eq_ignore_ascii_case("red") {
-                return Err(bad());
-            }
+            crate::bail_if!(
+                caller.tenant.is_some()
+                    || !matches!(current_auth_identity(), Some((_, Role::Admin))),
+                json_error(403, "A platform administrator is required")
+            );
+            crate::bail_if!(
+                !ident(name) || name.starts_with('_') || name.eq_ignore_ascii_case("red"),
+                bad()
+            );
             let opts = args(request.query)?;
             if request.method == "GET" {
                 self.runtime
                     .check_config_read_privilege()
                     .map_err(|_| json_error(403, "forbidden"))?;
-                if opts.keys().any(|k| k != "tenant") || !request.body.is_empty() {
-                    return Err(bad());
-                }
+                crate::bail_if!(
+                    opts.keys().any(|k| k != "tenant") || !request.body.is_empty(),
+                    bad()
+                );
                 return self.describe_publication(name, opts.get("tenant").map(String::as_str));
             }
-            if !opts.is_empty() {
-                return Err(bad());
-            }
+            crate::bail_if!(!opts.is_empty(), bad());
             let rt = &self.runtime;
             rt.check_managed_config_write_for_set_config(CATALOG_KEY)
                 .and_then(|_| rt.check_config_write_privilege(CATALOG_KEY))
@@ -80,16 +81,13 @@ impl RedDBServer {
             .unwrap_or_else(|e| e)
             .with_header("cache-control", http::HeaderValue::from_static("no-store"))
     }
-
     fn manage_visitor(
         &self,
         name: &str,
         request: &super::super::route_catalog::RouteRequest<'_>,
     ) -> Result<HttpResponse> {
         let rt = &self.runtime;
-        if !request.body.is_empty() {
-            return Err(bad());
-        }
+        crate::bail_if!(!request.body.is_empty(), bad());
         let id = format!("rest_visitor_insert_{name}");
         let action = if request.method == "PUT" {
             "policy:attach"
@@ -104,20 +102,17 @@ impl RedDBServer {
                 return Err(err);
             }
             let auth = rt.auth_store().ok_or_else(config_error)?;
-            if !auth.is_enabled()
+            crate::bail_if!(!auth.is_enabled()
                 || !auth.config().require_auth
-                || !auth.iam_authorization_enabled()
-            {
-                return Err(json_error(422, "Enable required authentication and configure native IAM before allowing visitors"));
-            }
+                || !auth.iam_authorization_enabled(), json_error(422, "Enable required authentication and configure native IAM before allowing visitors"));
             let catalog = self.rest_publications.snapshot(rt)?;
-            if catalog
-                .get(name)
-                .and_then(|s| s.visitor_insert.as_ref())
-                .is_none()
-            {
-                return Err(json_error(422, "Publish the visitor intake relation first"));
-            }
+            crate::bail_if!(
+                catalog
+                    .get(name)
+                    .and_then(|s| s.visitor_insert.as_ref())
+                    .is_none(),
+                json_error(422, "Publish the visitor intake relation first")
+            );
             validate_table(rt, &catalog, name)?;
             let rule = json!({"id":id,"version":1,"statements":[{"effect":"allow","actions":["insert"],
                 "resources":[format!("table:{name}")],"condition":{"tenant_match":true}}]});
@@ -138,7 +133,6 @@ impl RedDBServer {
             &id,
         )))
     }
-
     fn update_publication(&self, name: &str, replacement: Option<&Json>) -> Result<()> {
         let rt = &self.runtime;
         let db = rt.db();
@@ -176,9 +170,10 @@ impl RedDBServer {
                     .remove("visitor_insert");
             }
             let encoded = serde_json::to_string(&catalog).map_err(|_| config_error())?;
-            if encoded.len() > 256 * 1024 {
-                return Err(json_error(413, "Publication catalog too large"));
-            }
+            crate::bail_if!(
+                encoded.len() > 256 * 1024,
+                json_error(413, "Publication catalog too large")
+            );
             let parsed: Catalog = serde_json::from_str(&encoded)
                 .map_err(|e| json_error(422, format!("Invalid publication: {e}")))?;
             for (collection, spec) in &parsed {
@@ -204,7 +199,6 @@ impl RedDBServer {
         }
         Err(json_error(409, "Publication changed concurrently; retry"))
     }
-
     fn describe_publication(&self, name: &str, tenant: Option<&str>) -> Result<HttpResponse> {
         let rt = &self.runtime;
         let catalog = self.rest_publications.snapshot(rt)?;
@@ -301,24 +295,24 @@ pub(super) fn validate_visitor(
         .db()
         .collection_contract_arc(&rel.target)
         .ok_or_else(config_error)?;
-    if catalog
-        .get(&rel.target)
-        .and_then(|parent| parent.key.as_deref())
-        != Some(rel.foreign.as_str())
-        || rt.tenant_column(&rel.target).is_none()
-        || !parent.declared_columns.iter().any(|c| {
-            c.name == v.open_field
-                && matches!(
-                    c.data_type.to_ascii_uppercase().as_str(),
-                    "BOOL" | "BOOLEAN"
-                )
-        })
-    {
-        return Err(json_error(
+    crate::bail_if!(
+        catalog
+            .get(&rel.target)
+            .and_then(|parent| parent.key.as_deref())
+            != Some(rel.foreign.as_str())
+            || rt.tenant_column(&rel.target).is_none()
+            || !parent.declared_columns.iter().any(|c| {
+                c.name == v.open_field
+                    && matches!(
+                        c.data_type.to_ascii_uppercase().as_str(),
+                        "BOOL" | "BOOLEAN"
+                    )
+            }),
+        json_error(
             422,
             "Visitor intake requires a tenanted parent, its public key and a boolean open field",
-        ));
-    }
+        )
+    );
     visitor::visitor_conflict_columns(rt, source, spec, rel, &v.deduplicate_by).map_err(|_| {
         json_error(
             422,

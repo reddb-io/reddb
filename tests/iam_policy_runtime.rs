@@ -15,8 +15,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
     let dir = support::temp_data_dir("iam-policy-runtime");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
-        .expect("runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb"))).expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
     store.create_user("admin", "p", Role::Admin).unwrap();
@@ -64,12 +63,12 @@ fn attach_tenant_policy(store: &AuthStore, tenant: &str, policy_json: &str) {
 fn text_field(result: &reddb::runtime::RuntimeQueryResult, column: &str) -> String {
     match result.result.records[0].get(column).unwrap() {
         reddb_types::Value::Text(value) => value.to_string(),
-        other => panic!("expected text field {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn attach_policy(store: &AuthStore, user: reddb::auth::UserId, policy: &str) {
-    let policy = reddb::auth::policies::Policy::from_json_str(policy).expect("valid policy");
+    let policy = reddb::auth::policies::Policy::from_json_str(policy).expect("");
     let id = policy.id.clone();
     store.put_policy(policy).unwrap();
     store
@@ -86,15 +85,10 @@ fn sql_create_attach_and_show_iam_policy_applies_at_runtime() {
     store
         .put_policy(reddb::auth::policies::Policy::from_json_str(other).unwrap())
         .unwrap();
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")
     });
-    assert!(
-        denied.is_err(),
-        "PolicyOnly user should not read without an attached policy"
-    );
-
+    assert!(denied.is_err());
     let policy = r#"{"id":"sql-read-orders","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:orders"]}]}"#;
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
     as_user("admin", Role::Admin, || {
@@ -102,25 +96,19 @@ fn sql_create_attach_and_show_iam_policy_applies_at_runtime() {
         rt.exec("ATTACH POLICY 'sql-read-orders' TO USER alice");
     });
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
-
     let show = as_user("admin", Role::Admin, || {
         rt.exec("SHOW POLICIES FOR USER alice")
     });
-    assert!(
-        show.result.records.iter().any(|record| {
-            matches!(
-                record.get("id"),
-                Some(reddb_types::Value::Text(id)) if id.as_ref() == "sql-read-orders"
-            )
-        }),
-        "SHOW POLICIES should expose the SQL-created policy: {:?}",
-        show.result.records
-    );
-
+    assert!(show.result.records.iter().any(|record| {
+        matches!(
+            record.get("id"),
+            Some(reddb_types::Value::Text(id)) if id.as_ref() == "sql-read-orders"
+        )
+    }));
     let allowed = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")
     })
-    .expect("attached SQL-created policy should allow SELECT");
+    .expect("");
     assert_eq!(allowed.result.records.len(), 1);
 }
 
@@ -164,36 +152,28 @@ fn admin_explicit_deny_matches_between_simulator_and_sql_path() {
         rt.execute_query("SELECT id, email FROM users")
     });
     let err = err_string(denied);
-    assert!(
-        err.contains("column `email` of `users`"),
-        "SQL path got {err}"
-    );
+    assert!(err.contains("column `email` of `users`"));
     let sim = store.simulate(
         &reddb::auth::UserId::platform("admin"),
         "select",
         &reddb::auth::policies::ResourceRef::new("column", "users.email"),
         reddb::auth::store::SimCtx::default(),
     );
-    assert!(
-        matches!(sim.decision, reddb::auth::policies::Decision::Deny { .. }),
-        "simulator should deny admin on explicit deny, got {:?}",
-        sim.decision
-    );
+    assert!(matches!(
+        sim.decision,
+        reddb::auth::policies::Decision::Deny { .. }
+    ));
     let allowed_sim = store.simulate(
         &reddb::auth::UserId::platform("admin"),
         "select",
         &reddb::auth::policies::ResourceRef::new("column", "users.name"),
         reddb::auth::store::SimCtx::default(),
     );
-    assert!(
-        matches!(
-            allowed_sim.decision,
-            reddb::auth::policies::Decision::Allow { .. }
-                | reddb::auth::policies::Decision::AdminBypass
-        ),
-        "simulator should allow admin on non-denied resource, got {:?}",
-        allowed_sim.decision
-    );
+    assert!(matches!(
+        allowed_sim.decision,
+        reddb::auth::policies::Decision::Allow { .. }
+            | reddb::auth::policies::Decision::AdminBypass
+    ));
 }
 
 #[test]
@@ -208,7 +188,6 @@ fn select_column_policy_allows_safe_projection() {
             {"effect":"deny","actions":["select"],"resources":["column:users.email"]}
         ]"#,
     );
-
     let read = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id, name FROM users")
     })
@@ -228,16 +207,12 @@ fn subscription_create_requires_select_on_source() {
             {"effect":"allow","actions":["create"],"resources":["collection:users"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("CREATE TABLE users (id INT, email TEXT) WITH EVENTS TO audit")
     }));
-    assert!(err.contains("action=`select`"), "got {err}");
-    assert!(err.contains("table:users"), "got {err}");
-    assert!(
-        rt.db().collection_contract("users").is_none(),
-        "denied DDL must not create source table"
-    );
+    assert!(err.contains("action=`select`"));
+    assert!(err.contains("table:users"));
+    assert!(rt.db().collection_contract("users").is_none());
 }
 
 #[test]
@@ -252,16 +227,12 @@ fn subscription_alter_requires_write_on_target_queue() {
             {"effect":"allow","actions":["alter"],"resources":["collection:users"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("ALTER TABLE users ADD SUBSCRIPTION audit_sub TO audit")
     }));
-    assert!(err.contains("action=`write`"), "got {err}");
-    assert!(err.contains("queue:audit"), "got {err}");
-    assert!(
-        rt.db().collection_contract("audit").is_none(),
-        "denied DDL must not auto-create target queue"
-    );
+    assert!(err.contains("action=`write`"));
+    assert!(err.contains("queue:audit"));
+    assert!(rt.db().collection_contract("audit").is_none());
 }
 
 #[test]
@@ -278,16 +249,12 @@ fn subscription_redact_covers_column_policy_without_warning() {
             {"effect":"deny","actions":["select"],"resources":["column:users.email"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.execute_query("ALTER TABLE users ADD SUBSCRIPTION audit_sub TO audit REDACT (email)")
     })
     .unwrap();
     let body = audit_body(&rt);
-    assert!(
-        !body.contains("subscription_redact_gap"),
-        "covered REDACT should not emit warning audit: {body}"
-    );
+    assert!(!body.contains("subscription_redact_gap"));
 }
 
 #[test]
@@ -304,25 +271,15 @@ fn subscription_redact_gap_warns_but_allows_ddl() {
             {"effect":"deny","actions":["select"],"resources":["column:users.email"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.execute_query("ALTER TABLE users ADD SUBSCRIPTION audit_sub TO audit REDACT (name)")
     })
     .unwrap();
-    let contract = rt
-        .db()
-        .collection_contract("users")
-        .expect("users contract");
-    assert!(
-        contract.subscriptions.iter().any(|s| s.name == "audit_sub"),
-        "DDL should be allowed despite redact warning"
-    );
+    let contract = rt.db().collection_contract("users").expect("");
+    assert!(contract.subscriptions.iter().any(|s| s.name == "audit_sub"));
     let body = audit_body(&rt);
-    assert!(
-        body.contains("subscription_redact_gap"),
-        "audit missing: {body}"
-    );
-    assert!(body.contains("email"), "gap column missing: {body}");
+    assert!(body.contains("subscription_redact_gap"));
+    assert!(body.contains("email"));
 }
 
 #[test]
@@ -337,11 +294,10 @@ fn select_column_policy_denies_explicit_column() {
             {"effect":"deny","actions":["select"],"resources":["column:users.email"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id, email FROM users")
     }));
-    assert!(err.contains("column `email` of `users`"), "got {err}");
+    assert!(err.contains("column `email` of `users`"));
 }
 
 #[test]
@@ -355,11 +311,10 @@ fn select_column_policy_requires_table_allow_even_with_column_allow() {
             {"effect":"allow","actions":["select"],"resources":["column:users.id"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("SELECT id FROM users")
     }));
-    assert!(err.contains("table:users"), "got {err}");
+    assert!(err.contains("table:users"));
 }
 
 #[test]
@@ -374,14 +329,10 @@ fn select_column_policy_denies_wildcard_when_any_declared_column_denied() {
             {"effect":"deny","actions":["select"],"resources":["column:users.email"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM users")
     }));
-    assert!(
-        err.contains("a column of `users`") && !err.contains("email"),
-        "got {err}"
-    );
+    assert!(err.contains("a column of `users`") && !err.contains("email"));
 }
 
 #[test]
@@ -401,19 +352,14 @@ fn select_column_policy_resolves_aliases_across_table_joins() {
             {"effect":"deny","actions":["select"],"resources":["column:users.email"]}
         ]"#,
     );
-
     let allowed = as_user("alice", Role::Write, || {
         rt.execute_query("FROM users u JOIN orders o ON u.id = o.user_id RETURN u.name, o.total")
     });
-    assert!(
-        allowed.is_ok(),
-        "join projection should be allowed: {allowed:?}"
-    );
-
+    assert!(allowed.is_ok());
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("FROM users u JOIN orders o ON u.id = o.user_id RETURN u.email, o.total")
     }));
-    assert!(err.contains("column `email` of `users`"), "got {err}");
+    assert!(err.contains("column `email` of `users`"));
 }
 
 #[test]
@@ -421,7 +367,6 @@ fn runtime_uses_attached_iam_policy_for_dml() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE orders (id INT)");
     rt.exec("INSERT INTO orders (id) VALUES (1)");
-
     let policy = r#"{
         "id":"read-orders",
         "version":1,
@@ -438,16 +383,14 @@ fn runtime_uses_attached_iam_policy_for_dml() {
             "read-orders",
         )
         .unwrap();
-
     let read = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")
     });
-    assert!(read.is_ok(), "read should be allowed: {read:?}");
-
+    assert!(read.is_ok());
     let write = as_user("alice", Role::Write, || {
         rt.execute_query("INSERT INTO orders (id) VALUES (2)")
     });
-    assert!(write.is_err(), "write should be denied by default");
+    assert!(write.is_err());
 }
 
 #[test]
@@ -465,13 +408,11 @@ fn update_set_column_policy_allows_allowed_target() {
             ]
         }"#,
     );
-
     let updated = as_user("alice", Role::Write, || {
         rt.execute_query("UPDATE accounts SET status = 'active' WHERE id = 1")
     })
-    .expect("status update should be allowed");
+    .expect("");
     assert_eq!(updated.affected_rows, 1);
-
     let selected = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT status FROM accounts WHERE id = 1")
     })
@@ -495,17 +436,12 @@ fn update_set_column_policy_blocks_denied_target_column() {
             ]
         }"#,
     );
-
     let err = as_user("alice", Role::Write, || {
         rt.execute_query("UPDATE accounts SET secret = 's2' WHERE id = 1")
     })
     .unwrap_err();
     let msg = format!("{err}");
-    assert!(
-        msg.contains("column:accounts.secret") && msg.contains("denied by IAM column policy"),
-        "unexpected error: {msg}"
-    );
-
+    assert!(msg.contains("column:accounts.secret") && msg.contains("denied by IAM column policy"));
     let selected = rt.exec("SELECT secret FROM accounts WHERE id = 1");
     assert_eq!(text_field(&selected, "secret"), "s1");
 }
@@ -526,17 +462,12 @@ fn update_set_column_policy_blocks_multi_column_update_when_one_target_is_denied
             ]
         }"#,
     );
-
     let err = as_user("alice", Role::Write, || {
         rt.execute_query("UPDATE accounts SET status = 'active', secret = 's2' WHERE id = 1")
     })
     .unwrap_err();
     let msg = format!("{err}");
-    assert!(
-        msg.contains("column:accounts.secret"),
-        "unexpected error: {msg}"
-    );
-
+    assert!(msg.contains("column:accounts.secret"));
     let selected = rt.exec("SELECT status, secret FROM accounts WHERE id = 1");
     assert_eq!(text_field(&selected, "status"), "old");
     assert_eq!(text_field(&selected, "secret"), "s1");
@@ -557,17 +488,12 @@ fn update_set_column_allow_does_not_bypass_missing_table_allow() {
             ]
         }"#,
     );
-
     let err = as_user("alice", Role::Write, || {
         rt.execute_query("UPDATE accounts SET status = 'active' WHERE id = 1")
     })
     .unwrap_err();
     let msg = format!("{err}");
-    assert!(
-        msg.contains("table:accounts") && msg.contains("denied by IAM policy"),
-        "unexpected error: {msg}"
-    );
-
+    assert!(msg.contains("table:accounts") && msg.contains("denied by IAM policy"));
     let selected = rt.exec("SELECT status FROM accounts WHERE id = 1");
     assert_eq!(text_field(&selected, "status"), "old");
 }
@@ -577,7 +503,6 @@ fn update_set_column_policy_uses_tenant_context() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE accounts (id INT, status TEXT, secret TEXT)");
     rt.exec("INSERT INTO accounts (id, status, secret) VALUES (1, 'old', 's1')");
-
     attach_tenant_policy(
         &store,
         "acme",
@@ -590,23 +515,17 @@ fn update_set_column_policy_uses_tenant_context() {
             ]
         }"#,
     );
-
     let updated = as_tenant_user("acme", "alice", Role::Write, || {
         rt.execute_query("UPDATE accounts SET status = 'active' WHERE id = 1")
     })
-    .expect("tenant-scoped status update should be allowed");
+    .expect("");
     assert_eq!(updated.affected_rows, 1);
-
     let err = as_tenant_user("acme", "alice", Role::Write, || {
         rt.execute_query("UPDATE accounts SET secret = 's2' WHERE id = 1")
     })
     .unwrap_err();
     let msg = format!("{err}");
-    assert!(
-        msg.contains("column:accounts.secret"),
-        "unexpected error: {msg}"
-    );
-
+    assert!(msg.contains("column:accounts.secret"));
     let selected = rt.exec("SELECT status, secret FROM accounts WHERE id = 1");
     assert_eq!(text_field(&selected, "status"), "active");
     assert_eq!(text_field(&selected, "secret"), "s1");
@@ -628,15 +547,11 @@ fn vector_search_blocks_denied_content_projection() {
             ]
         }"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1")
     });
     let err = denied.expect_err("content projection should be denied");
-    assert!(
-        err.to_string().contains("column:embeddings.content"),
-        "unexpected error: {err:?}"
-    );
+    assert!(err.to_string().contains("column:embeddings.content"));
 }
 
 #[test]
@@ -655,15 +570,11 @@ fn graph_match_blocks_denied_node_property_projection() {
             ]
         }"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("MATCH (n:User) RETURN n.secret")
     });
     let err = denied.expect_err("graph property projection should be denied");
-    assert!(
-        err.to_string().contains("column `secret` of `graph`"),
-        "unexpected error: {err:?}"
-    );
+    assert!(err.to_string().contains("column `secret` of `graph`"));
 }
 
 #[test]
@@ -685,15 +596,11 @@ fn timeseries_select_blocks_denied_tags_projection() {
             ]
         }"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT tags FROM metrics")
     });
     let err = denied.expect_err("timeseries tags projection should be denied");
-    assert!(
-        err.to_string().contains("column `tags` of `metrics`"),
-        "unexpected error: {err:?}"
-    );
+    assert!(err.to_string().contains("column `tags` of `metrics`"));
 }
 
 #[test]
@@ -710,16 +617,11 @@ fn kv_invalidate_tags_requires_iam_action() {
             ]
         }"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("INVALIDATE TAGS [user:42] FROM sessions")
     });
     let err = denied.expect_err("kv:invalidate should be required");
-    assert!(
-        err.to_string().contains("kv:invalidate"),
-        "unexpected error: {err:?}"
-    );
-
+    assert!(err.to_string().contains("kv:invalidate"));
     attach_platform_policy(
         &store,
         r#"{
@@ -730,7 +632,6 @@ fn kv_invalidate_tags_requires_iam_action() {
             ]
         }"#,
     );
-
     let allowed = as_user("alice", Role::Write, || {
         rt.execute_query("INVALIDATE TAGS [user:42] FROM sessions")
     })
@@ -745,7 +646,6 @@ fn destructive_ddl_requires_drop_or_truncate_policy_before_mutation() {
     rt.exec("INSERT INTO ddl_drop_guard (id) VALUES (1)");
     rt.exec("CREATE TABLE ddl_truncate_guard (id INT)");
     rt.exec("INSERT INTO ddl_truncate_guard (id) VALUES (1)");
-
     attach_alice_policy(
         &store,
         "ddl-wrong-actions",
@@ -754,38 +654,19 @@ fn destructive_ddl_requires_drop_or_truncate_policy_before_mutation() {
             {"effect":"allow","actions":["drop"],"resources":["collection:ddl_truncate_guard"]}
         ]"#,
     );
-
     let denied_drop = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("DROP TABLE ddl_drop_guard")
     }));
-    assert!(denied_drop.contains("action=`drop`"), "got {denied_drop}");
-    assert!(
-        denied_drop.contains("collection:ddl_drop_guard"),
-        "got {denied_drop}"
-    );
-    assert!(
-        rt.db().collection_contract("ddl_drop_guard").is_some(),
-        "denied DROP must leave the table contract intact"
-    );
-
+    assert!(denied_drop.contains("action=`drop`"));
+    assert!(denied_drop.contains("collection:ddl_drop_guard"));
+    assert!(rt.db().collection_contract("ddl_drop_guard").is_some());
     let denied_truncate = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("TRUNCATE TABLE ddl_truncate_guard")
     }));
-    assert!(
-        denied_truncate.contains("action=`truncate`"),
-        "got {denied_truncate}"
-    );
-    assert!(
-        denied_truncate.contains("collection:ddl_truncate_guard"),
-        "got {denied_truncate}"
-    );
+    assert!(denied_truncate.contains("action=`truncate`"));
+    assert!(denied_truncate.contains("collection:ddl_truncate_guard"));
     let rows_after_denied_truncate = rt.exec("SELECT id FROM ddl_truncate_guard");
-    assert_eq!(
-        rows_after_denied_truncate.result.records.len(),
-        1,
-        "denied TRUNCATE must leave rows intact"
-    );
-
+    assert_eq!(rows_after_denied_truncate.result.records.len(), 1);
     attach_alice_policy(
         &store,
         "ddl-destructive-actions",
@@ -794,33 +675,24 @@ fn destructive_ddl_requires_drop_or_truncate_policy_before_mutation() {
             {"effect":"allow","actions":["truncate"],"resources":["collection:ddl_truncate_guard"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.execute_query("TRUNCATE TABLE ddl_truncate_guard")
     })
     .unwrap();
     let rows_after_allowed_truncate = rt.exec("SELECT id FROM ddl_truncate_guard");
     assert!(rows_after_allowed_truncate.result.records.is_empty());
-    assert!(
-        rt.db().collection_contract("ddl_truncate_guard").is_some(),
-        "allowed TRUNCATE must preserve the table contract"
-    );
-
+    assert!(rt.db().collection_contract("ddl_truncate_guard").is_some());
     as_user("alice", Role::Write, || {
         rt.execute_query("DROP COLLECTION ddl_drop_guard")
     })
     .unwrap();
-    assert!(
-        rt.db().collection_contract("ddl_drop_guard").is_none(),
-        "allowed polymorphic DROP COLLECTION must remove the table contract"
-    );
-
+    assert!(rt.db().collection_contract("ddl_drop_guard").is_none());
     let audit = audit_body(&rt);
-    assert!(audit.contains("\"principal\":\"alice\""), "audit: {audit}");
-    assert!(audit.contains("\"action\":\"drop\""), "audit: {audit}");
-    assert!(audit.contains("\"action\":\"truncate\""), "audit: {audit}");
-    assert!(audit.contains("\"outcome\":\"denied\""), "audit: {audit}");
-    assert!(audit.contains("\"outcome\":\"success\""), "audit: {audit}");
+    assert!(audit.contains("\"principal\":\"alice\""));
+    assert!(audit.contains("\"action\":\"drop\""));
+    assert!(audit.contains("\"action\":\"truncate\""));
+    assert!(audit.contains("\"outcome\":\"denied\""));
+    assert!(audit.contains("\"outcome\":\"success\""));
 }
 
 #[test]
@@ -828,7 +700,6 @@ fn group_policy_applies_through_alter_user_membership() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE orders (id INT)");
     rt.exec("INSERT INTO orders (id) VALUES (1)");
-
     let policy = r#"{
         "id":"group-read-orders",
         "version":1,
@@ -845,47 +716,38 @@ fn group_policy_applies_through_alter_user_membership() {
             "group-read-orders",
         )
         .unwrap();
-
     let show = as_user("admin", Role::Admin, || {
         rt.exec("SHOW POLICIES FOR GROUP analysts")
     });
     assert_eq!(show.result.records.len(), 2);
     let header_id = match show.result.records[0].get("id").unwrap() {
         reddb_types::Value::Text(text) => text.to_string(),
-        other => panic!("expected text id, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     assert_eq!(header_id, "<enforcement_mode>");
     let header_json = match show.result.records[0].get("json").unwrap() {
         reddb_types::Value::Text(text) => text.to_string(),
-        other => panic!("expected text json, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert!(
-        header_json.contains("\"enforcement_mode\":\"policy_only\""),
-        "header reports active mode: {header_json}",
-    );
-
+    assert!(header_json.contains("\"enforcement_mode\":\"policy_only\""));
     as_user("admin", Role::Admin, || {
         rt.exec("ALTER USER alice ADD GROUP analysts");
     });
-
     let read = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")
     });
-    assert!(read.is_ok(), "group policy should allow read: {read:?}");
-
+    assert!(read.is_ok());
     let write = as_user("alice", Role::Write, || {
         rt.execute_query("INSERT INTO orders (id) VALUES (2)")
     });
-    assert!(write.is_err(), "group policy should not allow writes");
-
+    assert!(write.is_err());
     as_user("admin", Role::Admin, || {
         rt.exec("ALTER USER alice DROP GROUP analysts");
     });
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")
     });
-    assert!(denied.is_err(), "dropping the group should remove access");
+    assert!(denied.is_err());
 }
 
 #[test]
@@ -893,28 +755,21 @@ fn grant_to_public_compiles_to_implicit_public_policy() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE orders (id INT)");
     rt.exec("INSERT INTO orders (id) VALUES (1)");
-
     as_user("admin", Role::Admin, || {
         rt.exec("GRANT SELECT ON TABLE orders TO PUBLIC");
     });
-
     assert!(store.iam_authorization_enabled());
     let public_read = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")
     });
-    assert!(
-        public_read.is_ok(),
-        "PUBLIC grant should allow every principal: {public_read:?}"
-    );
-
+    assert!(public_read.is_ok());
     as_user("admin", Role::Admin, || {
         rt.exec("REVOKE SELECT ON TABLE orders FROM PUBLIC");
     });
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")
     });
-    assert!(denied.is_err(), "PUBLIC revoke should remove the IAM allow");
+    assert!(denied.is_err());
 }
 
 #[test]
@@ -922,15 +777,10 @@ fn revoke_removes_synthetic_grant_policy() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE orders (id INT)");
     rt.exec("INSERT INTO orders (id) VALUES (1)");
-
     let grant_result = as_user("admin", Role::Admin, || {
         rt.exec("GRANT SELECT ON TABLE orders TO alice")
     });
-    assert_eq!(
-        grant_result.statement_type, "grant",
-        "grant result: statement={} engine={} query={}",
-        grant_result.statement, grant_result.engine, grant_result.query
-    );
+    assert_eq!(grant_result.statement_type, "grant");
     assert_eq!(grant_result.affected_rows, 0);
     assert_eq!(
         store
@@ -939,34 +789,21 @@ fn revoke_removes_synthetic_grant_policy() {
         1
     );
     let after_grant: Vec<String> = store.list_policies().iter().map(|p| p.id.clone()).collect();
-    assert!(
-        after_grant.iter().any(|id| id.starts_with("_grant_")),
-        "GRANT should create a synthetic policy, got {after_grant:?}"
-    );
+    assert!(after_grant.iter().any(|id| id.starts_with("_grant_")));
     assert!(store.iam_authorization_enabled());
-
     let read = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")
     });
-    assert!(
-        read.is_ok(),
-        "grant should compile to an allow policy: {read:?}"
-    );
-
+    assert!(read.is_ok());
     as_user("admin", Role::Admin, || {
         rt.exec("REVOKE SELECT ON TABLE orders FROM alice");
     });
-
     let remaining: Vec<String> = store.list_policies().iter().map(|p| p.id.clone()).collect();
-    assert!(
-        remaining.is_empty(),
-        "synthetic policies should be removed, still have {remaining:?}"
-    );
-
+    assert!(remaining.is_empty());
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM orders")
     });
-    assert!(denied.is_err(), "revoke should remove the allow policy");
+    assert!(denied.is_err());
 }
 
 fn rights_on_orders(rt: &RedDBRuntime) -> [bool; 4] {
@@ -1031,11 +868,11 @@ fn revoke_takes_away_only_what_it_names() {
                 as_user("admin", Role::Admin, || rt.execute_query(&sql))
                     .unwrap_or_else(|error| panic!("{sql}: {error}"));
             }
-            assert_eq!(rights_on_orders(&rt), expected, "{grantee}: {steps:?}");
-            assert_eq!(store.list_policies().len(), policies, "{steps:?}");
+            assert_eq!(rights_on_orders(&rt), expected);
+            assert_eq!(store.list_policies().len(), policies);
             if grantee == "alice" {
                 let alice = reddb::auth::UserId::platform("alice");
-                assert_eq!(store.effective_grants(&alice).len(), policies, "{steps:?}");
+                assert_eq!(store.effective_grants(&alice).len(), policies);
             }
         }
     }
@@ -1055,9 +892,8 @@ fn with_needs_only_the_rights_to_the_tables_it_reads() {
     as_user("admin", Role::Admin, || {
         rt.execute_query("GRANT SELECT ON TABLE orders TO alice")
     })
-    .expect("grant");
+    .expect("");
     let read = |sql: &str| as_user("alice", Role::Write, || rt.execute_query(sql));
-
     for (sql, rows) in [
         ("WITH q AS (SELECT id FROM orders) SELECT * FROM q", 2),
         ("WITH q AS (SELECT id FROM orders) SELECT id FROM q", 2),
@@ -1071,7 +907,7 @@ fn with_needs_only_the_rights_to_the_tables_it_reads() {
         ),
     ] {
         let seen = read(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
-        assert_eq!(seen.result.records.len(), rows, "{sql}");
+        assert_eq!(seen.result.records.len(), rows);
     }
     for sql in [
         "WITH q AS (SELECT id FROM salaries) SELECT * FROM q",
@@ -1083,7 +919,7 @@ fn with_needs_only_the_rights_to_the_tables_it_reads() {
         "WITH salaries AS (SELECT id FROM salaries) SELECT id FROM salaries",
     ] {
         let error = read(sql).expect_err(sql).to_string();
-        assert!(error.contains("table:salaries"), "{sql}: {error}");
+        assert!(error.contains("table:salaries"));
     }
 }
 
@@ -1091,7 +927,6 @@ fn with_needs_only_the_rights_to_the_tables_it_reads() {
 fn insert_column_policy_allows_named_columns_with_table_allow() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE orders (id INT, note TEXT)");
-
     attach_policy(
         &store,
         reddb::auth::UserId::platform("alice"),
@@ -1103,21 +938,16 @@ fn insert_column_policy_allows_named_columns_with_table_allow() {
             ]
         }"#,
     );
-
     let insert = as_user("alice", Role::Write, || {
         rt.execute_query("INSERT INTO orders (id, note) VALUES (1, 'ok')")
     });
-    assert!(
-        insert.is_ok(),
-        "table allow should allow insert: {insert:?}"
-    );
+    assert!(insert.is_ok());
 }
 
 #[test]
 fn insert_column_policy_denies_explicit_denied_column() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE orders (id INT, public TEXT, secret TEXT)");
-
     attach_policy(
         &store,
         reddb::auth::UserId::platform("alice"),
@@ -1130,22 +960,17 @@ fn insert_column_policy_denies_explicit_denied_column() {
             ]
         }"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("INSERT INTO orders (id, secret) VALUES (1, 'nope')")
     });
     let err = denied.expect_err("denied column should block insert");
-    assert!(
-        err.to_string().contains("column:orders.secret"),
-        "expected denied column in error, got {err}"
-    );
+    assert!(err.to_string().contains("column:orders.secret"));
 }
 
 #[test]
 fn insert_column_policy_ignores_omitted_denied_columns() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE orders (id INT, public TEXT, secret TEXT)");
-
     attach_policy(
         &store,
         reddb::auth::UserId::platform("alice"),
@@ -1158,21 +983,16 @@ fn insert_column_policy_ignores_omitted_denied_columns() {
             ]
         }"#,
     );
-
     let insert = as_user("alice", Role::Write, || {
         rt.execute_query("INSERT INTO orders (id, public) VALUES (1, 'ok')")
     });
-    assert!(
-        insert.is_ok(),
-        "omitted denied column should not be treated as a write target: {insert:?}"
-    );
+    assert!(insert.is_ok());
 }
 
 #[test]
 fn insert_column_policy_denies_tenant_auto_fill_target() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE events (id INT, tenant_id TEXT) TENANT BY (tenant_id)");
-
     attach_policy(
         &store,
         reddb::auth::UserId::from_parts(Some("acme"), "alice"),
@@ -1185,23 +1005,17 @@ fn insert_column_policy_denies_tenant_auto_fill_target() {
             ]
         }"#,
     );
-
     let denied = as_tenant_user("acme", "alice", Role::Write, || {
         rt.execute_query("INSERT INTO events (id) VALUES (1)")
     });
-
     let err = denied.expect_err("auto-filled tenant column should be policy checked");
-    assert!(
-        err.to_string().contains("column:events.tenant_id"),
-        "expected implicit tenant column in error, got {err}"
-    );
+    assert!(err.to_string().contains("column:events.tenant_id"));
 }
 
 #[test]
 fn insert_column_policy_applies_to_multi_row_insert() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE orders (id INT, note TEXT)");
-
     attach_policy(
         &store,
         reddb::auth::UserId::platform("alice"),
@@ -1213,11 +1027,10 @@ fn insert_column_policy_applies_to_multi_row_insert() {
             ]
         }"#,
     );
-
     let insert = as_user("alice", Role::Write, || {
         rt.execute_query("INSERT INTO orders (id, note) VALUES (1, 'a'), (2, 'b')")
     })
-    .expect("multi-row insert should be allowed");
+    .expect("");
     assert_eq!(insert.affected_rows, 2);
 }
 
@@ -1225,7 +1038,6 @@ fn insert_column_policy_applies_to_multi_row_insert() {
 fn insert_column_allow_does_not_bypass_missing_table_allow() {
     let (_dir, rt, store) = runtime_with_auth();
     rt.exec("CREATE TABLE orders (id INT)");
-
     attach_policy(
         &store,
         reddb::auth::UserId::platform("alice"),
@@ -1237,15 +1049,11 @@ fn insert_column_allow_does_not_bypass_missing_table_allow() {
             ]
         }"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("INSERT INTO orders (id) VALUES (1)")
     });
     let err = denied.expect_err("column allow must not replace table allow");
-    assert!(
-        err.to_string().contains("table:orders"),
-        "expected missing table allow denial, got {err}"
-    );
+    assert!(err.to_string().contains("table:orders"));
 }
 
 #[test]
@@ -1260,11 +1068,10 @@ fn document_json_path_projection_allows_non_denied_path() {
             {"effect":"deny","actions":["select"],"resources":["column:docs.body.secret"]}
         ]"#,
     );
-
     let read = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT body.public FROM docs")
     });
-    assert!(read.is_ok(), "allowed path should read: {read:?}");
+    assert!(read.is_ok());
 }
 
 #[test]
@@ -1279,11 +1086,10 @@ fn document_json_path_projection_denies_explicit_path() {
             {"effect":"deny","actions":["select"],"resources":["column:docs.body.secret"]}
         ]"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT body.secret FROM docs")
     });
-    assert!(denied.is_err(), "denied path should fail");
+    assert!(denied.is_err());
 }
 
 #[test]
@@ -1298,11 +1104,10 @@ fn document_json_column_projection_denies_base_document_column() {
             {"effect":"deny","actions":["select"],"resources":["column:docs.body"]}
         ]"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT body FROM docs")
     });
-    assert!(denied.is_err(), "denied document column should fail");
+    assert!(denied.is_err());
 }
 
 #[test]
@@ -1317,14 +1122,10 @@ fn document_json_wildcard_projection_checks_column_wildcard_policy() {
             {"effect":"deny","actions":["select"],"resources":["column:docs.*"]}
         ]"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT * FROM docs")
     });
-    assert!(
-        denied.is_err(),
-        "wildcard projection should consult column:*"
-    );
+    assert!(denied.is_err());
 }
 
 #[test]
@@ -1339,9 +1140,8 @@ fn document_json_table_allow_does_not_bypass_document_path_deny() {
             {"effect":"deny","actions":["select"],"resources":["column:docs.body.nested.secret"]}
         ]"#,
     );
-
     let denied = as_user("alice", Role::Write, || {
         rt.execute_query("SELECT body.nested.secret FROM docs")
     });
-    assert!(denied.is_err(), "table allow must not bypass path deny");
+    assert!(denied.is_err());
 }

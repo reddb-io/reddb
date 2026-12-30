@@ -69,7 +69,6 @@ impl Predicate {
             value: PredicateValue::Single(value),
         }
     }
-
     pub fn ne(column: impl Into<String>, value: Value) -> Self {
         Self {
             column: column.into(),
@@ -77,7 +76,6 @@ impl Predicate {
             value: PredicateValue::Single(value),
         }
     }
-
     pub fn lt(column: impl Into<String>, value: Value) -> Self {
         Self {
             column: column.into(),
@@ -85,7 +83,6 @@ impl Predicate {
             value: PredicateValue::Single(value),
         }
     }
-
     pub fn le(column: impl Into<String>, value: Value) -> Self {
         Self {
             column: column.into(),
@@ -93,7 +90,6 @@ impl Predicate {
             value: PredicateValue::Single(value),
         }
     }
-
     pub fn gt(column: impl Into<String>, value: Value) -> Self {
         Self {
             column: column.into(),
@@ -101,7 +97,6 @@ impl Predicate {
             value: PredicateValue::Single(value),
         }
     }
-
     pub fn ge(column: impl Into<String>, value: Value) -> Self {
         Self {
             column: column.into(),
@@ -109,7 +104,6 @@ impl Predicate {
             value: PredicateValue::Single(value),
         }
     }
-
     pub fn between(column: impl Into<String>, low: Value, high: Value) -> Self {
         Self {
             column: column.into(),
@@ -117,7 +111,6 @@ impl Predicate {
             value: PredicateValue::Range(low, high),
         }
     }
-
     pub fn in_list(column: impl Into<String>, values: Vec<Value>) -> Self {
         Self {
             column: column.into(),
@@ -125,7 +118,6 @@ impl Predicate {
             value: PredicateValue::List(values),
         }
     }
-
     pub fn not_in(column: impl Into<String>, values: Vec<Value>) -> Self {
         Self {
             column: column.into(),
@@ -133,7 +125,6 @@ impl Predicate {
             value: PredicateValue::List(values),
         }
     }
-
     pub fn like(column: impl Into<String>, pattern: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -141,7 +132,6 @@ impl Predicate {
             value: PredicateValue::Pattern(pattern.into()),
         }
     }
-
     pub fn not_like(column: impl Into<String>, pattern: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -149,7 +139,6 @@ impl Predicate {
             value: PredicateValue::Pattern(pattern.into()),
         }
     }
-
     pub fn is_null(column: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -157,7 +146,6 @@ impl Predicate {
             value: PredicateValue::None,
         }
     }
-
     pub fn is_not_null(column: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -165,7 +153,6 @@ impl Predicate {
             value: PredicateValue::None,
         }
     }
-
     pub fn contains(column: impl Into<String>, value: Value) -> Self {
         Self {
             column: column.into(),
@@ -173,7 +160,6 @@ impl Predicate {
             value: PredicateValue::Single(value),
         }
     }
-
     pub fn starts_with(column: impl Into<String>, prefix: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -181,7 +167,6 @@ impl Predicate {
             value: PredicateValue::Pattern(prefix.into()),
         }
     }
-
     pub fn ends_with(column: impl Into<String>, suffix: impl Into<String>) -> Self {
         Self {
             column: column.into(),
@@ -189,7 +174,6 @@ impl Predicate {
             value: PredicateValue::Pattern(suffix.into()),
         }
     }
-
     pub fn evaluate(&self, column_value: &Value) -> bool {
         match (&self.op, &self.value) {
             (FilterOp::Eq, PredicateValue::Single(v)) => column_value == v,
@@ -253,7 +237,6 @@ impl Predicate {
 fn match_like_pattern(text: &str, pattern: &str) -> bool {
     let mut text_chars = text.chars().peekable();
     let mut pattern_chars = pattern.chars().peekable();
-
     match_like_recursive(&mut text_chars, &mut pattern_chars)
 }
 
@@ -314,63 +297,48 @@ impl Filter {
     pub fn from_predicate(predicate: Predicate) -> Self {
         Filter::Predicate(predicate)
     }
-
     pub fn eq(column: impl Into<String>, value: Value) -> Self {
         Filter::Predicate(Predicate::eq(column, value))
     }
-
     pub fn ne(column: impl Into<String>, value: Value) -> Self {
         Filter::Predicate(Predicate::ne(column, value))
     }
-
     pub fn lt(column: impl Into<String>, value: Value) -> Self {
         Filter::Predicate(Predicate::lt(column, value))
     }
-
     pub fn le(column: impl Into<String>, value: Value) -> Self {
         Filter::Predicate(Predicate::le(column, value))
     }
-
     pub fn gt(column: impl Into<String>, value: Value) -> Self {
         Filter::Predicate(Predicate::gt(column, value))
     }
-
     pub fn ge(column: impl Into<String>, value: Value) -> Self {
         Filter::Predicate(Predicate::ge(column, value))
     }
-
     pub fn between(column: impl Into<String>, low: Value, high: Value) -> Self {
         Filter::Predicate(Predicate::between(column, low, high))
     }
-
     pub fn in_list(column: impl Into<String>, values: Vec<Value>) -> Self {
         Filter::Predicate(Predicate::in_list(column, values))
     }
-
     pub fn like(column: impl Into<String>, pattern: impl Into<String>) -> Self {
         Filter::Predicate(Predicate::like(column, pattern))
     }
-
     pub fn is_null(column: impl Into<String>) -> Self {
         Filter::Predicate(Predicate::is_null(column))
     }
-
     pub fn is_not_null(column: impl Into<String>) -> Self {
         Filter::Predicate(Predicate::is_not_null(column))
     }
-
     pub fn and(filters: Vec<Filter>) -> Self {
         Filter::And(filters)
     }
-
     pub fn or(filters: Vec<Filter>) -> Self {
         Filter::Or(filters)
     }
-
     pub fn not(filter: Filter) -> Self {
         Filter::Not(Box::new(filter))
     }
-
     pub fn and_filter(self, other: Filter) -> Self {
         match self {
             Filter::And(mut filters) => {
@@ -380,7 +348,6 @@ impl Filter {
             _ => Filter::And(vec![self, other]),
         }
     }
-
     pub fn or_filter(self, other: Filter) -> Self {
         match self {
             Filter::Or(mut filters) => {
@@ -390,7 +357,6 @@ impl Filter {
             _ => Filter::Or(vec![self, other]),
         }
     }
-
     pub fn evaluate(&self, get_value: &impl Fn(&str) -> Option<Value>) -> bool {
         match self {
             Filter::Predicate(pred) => {
@@ -405,7 +371,6 @@ impl Filter {
             Filter::Not(filter) => !filter.evaluate(get_value),
         }
     }
-
     pub fn references_column(&self, column: &str) -> bool {
         match self {
             Filter::Predicate(pred) => pred.column == column,
@@ -415,13 +380,11 @@ impl Filter {
             Filter::Not(filter) => filter.references_column(column),
         }
     }
-
     pub fn referenced_columns(&self) -> Vec<&str> {
         let mut columns = Vec::new();
         self.collect_columns(&mut columns);
         columns
     }
-
     fn collect_columns<'a>(&'a self, columns: &mut Vec<&'a str>) {
         match self {
             Filter::Predicate(pred) => {
@@ -442,7 +405,6 @@ impl Filter {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn make_row() -> impl Fn(&str) -> Option<Value> {
         |col: &str| -> Option<Value> {
             match col {
@@ -456,21 +418,18 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn test_predicate_eq() {
         let pred = Predicate::eq("name", Value::text("Alice".to_string()));
         assert!(pred.evaluate(&Value::text("Alice".to_string())));
         assert!(!pred.evaluate(&Value::text("Bob".to_string())));
     }
-
     #[test]
     fn test_predicate_ne() {
         let pred = Predicate::ne("name", Value::text("Bob".to_string()));
         assert!(pred.evaluate(&Value::text("Alice".to_string())));
         assert!(!pred.evaluate(&Value::text("Bob".to_string())));
     }
-
     #[test]
     fn test_predicate_lt() {
         let pred = Predicate::lt("age", Value::Integer(30));
@@ -478,7 +437,6 @@ mod tests {
         assert!(!pred.evaluate(&Value::Integer(30)));
         assert!(!pred.evaluate(&Value::Integer(35)));
     }
-
     #[test]
     fn test_predicate_le() {
         let pred = Predicate::le("age", Value::Integer(30));
@@ -486,7 +444,6 @@ mod tests {
         assert!(pred.evaluate(&Value::Integer(30)));
         assert!(!pred.evaluate(&Value::Integer(35)));
     }
-
     #[test]
     fn test_predicate_gt() {
         let pred = Predicate::gt("age", Value::Integer(20));
@@ -494,7 +451,6 @@ mod tests {
         assert!(!pred.evaluate(&Value::Integer(20)));
         assert!(!pred.evaluate(&Value::Integer(15)));
     }
-
     #[test]
     fn test_predicate_ge() {
         let pred = Predicate::ge("age", Value::Integer(20));
@@ -502,7 +458,6 @@ mod tests {
         assert!(pred.evaluate(&Value::Integer(20)));
         assert!(!pred.evaluate(&Value::Integer(15)));
     }
-
     #[test]
     fn test_predicate_between() {
         let pred = Predicate::between("age", Value::Integer(20), Value::Integer(30));
@@ -512,7 +467,6 @@ mod tests {
         assert!(!pred.evaluate(&Value::Integer(19)));
         assert!(!pred.evaluate(&Value::Integer(31)));
     }
-
     #[test]
     fn test_predicate_in() {
         let pred = Predicate::in_list(
@@ -526,14 +480,12 @@ mod tests {
         assert!(pred.evaluate(&Value::text("Bob".to_string())));
         assert!(!pred.evaluate(&Value::text("Charlie".to_string())));
     }
-
     #[test]
     fn test_predicate_not_in() {
         let pred = Predicate::not_in("name", vec![Value::text("Alice".to_string())]);
         assert!(!pred.evaluate(&Value::text("Alice".to_string())));
         assert!(pred.evaluate(&Value::text("Bob".to_string())));
     }
-
     #[test]
     fn test_predicate_like() {
         let pred = Predicate::like("email", "%@example.com");
@@ -546,28 +498,24 @@ mod tests {
         let pred3 = Predicate::like("email", "a%@%.com");
         assert!(pred3.evaluate(&Value::text("alice@example.com".to_string())));
     }
-
     #[test]
     fn test_predicate_is_null() {
         let pred = Predicate::is_null("nullable");
         assert!(pred.evaluate(&Value::Null));
         assert!(!pred.evaluate(&Value::Integer(0)));
     }
-
     #[test]
     fn test_predicate_is_not_null() {
         let pred = Predicate::is_not_null("name");
         assert!(pred.evaluate(&Value::text("Alice".to_string())));
         assert!(!pred.evaluate(&Value::Null));
     }
-
     #[test]
     fn test_predicate_contains() {
         let pred = Predicate::contains("email", Value::text("@example".to_string()));
         assert!(pred.evaluate(&Value::text("alice@example.com".to_string())));
         assert!(!pred.evaluate(&Value::text("alice@gmail.com".to_string())));
     }
-
     #[test]
     fn test_predicate_starts_with() {
         let pred = Predicate::starts_with("name", "Al");
@@ -575,14 +523,12 @@ mod tests {
         assert!(pred.evaluate(&Value::text("Albert".to_string())));
         assert!(!pred.evaluate(&Value::text("Bob".to_string())));
     }
-
     #[test]
     fn test_predicate_ends_with() {
         let pred = Predicate::ends_with("email", ".com");
         assert!(pred.evaluate(&Value::text("alice@example.com".to_string())));
         assert!(!pred.evaluate(&Value::text("alice@example.org".to_string())));
     }
-
     #[test]
     fn test_filter_evaluate() {
         let row = make_row();
@@ -591,63 +537,50 @@ mod tests {
         let filter = Filter::gt("age", Value::Integer(20));
         assert!(filter.evaluate(&row));
     }
-
     #[test]
     fn test_filter_and() {
         let row = make_row();
-
         let filter = Filter::and(vec![
             Filter::eq("name", Value::text("Alice".to_string())),
             Filter::gt("age", Value::Integer(20)),
         ]);
         assert!(filter.evaluate(&row));
-
         let filter = Filter::and(vec![
             Filter::eq("name", Value::text("Alice".to_string())),
             Filter::gt("age", Value::Integer(30)),
         ]);
         assert!(!filter.evaluate(&row));
     }
-
     #[test]
     fn test_filter_or() {
         let row = make_row();
-
         let filter = Filter::or(vec![
             Filter::eq("name", Value::text("Bob".to_string())),
             Filter::gt("age", Value::Integer(20)),
         ]);
         assert!(filter.evaluate(&row));
-
         let filter = Filter::or(vec![
             Filter::eq("name", Value::text("Bob".to_string())),
             Filter::lt("age", Value::Integer(20)),
         ]);
         assert!(!filter.evaluate(&row));
     }
-
     #[test]
     fn test_filter_not() {
         let row = make_row();
-
         let filter = Filter::not(Filter::eq("name", Value::text("Bob".to_string())));
         assert!(filter.evaluate(&row));
-
         let filter = Filter::not(Filter::eq("name", Value::text("Alice".to_string())));
         assert!(!filter.evaluate(&row));
     }
-
     #[test]
     fn test_filter_chain() {
         let row = make_row();
-
         let filter = Filter::eq("name", Value::text("Alice".to_string()))
             .and_filter(Filter::gt("age", Value::Integer(20)))
             .and_filter(Filter::lt("age", Value::Integer(30)));
-
         assert!(filter.evaluate(&row));
     }
-
     #[test]
     fn test_filter_referenced_columns() {
         let filter = Filter::and(vec![
@@ -657,21 +590,18 @@ mod tests {
                 Filter::lt("score", Value::Float(100.0)),
             ]),
         ]);
-
         let columns = filter.referenced_columns();
         assert!(columns.contains(&"name"));
         assert!(columns.contains(&"age"));
         assert!(columns.contains(&"score"));
         assert_eq!(columns.len(), 3);
     }
-
     #[test]
     fn test_cross_type_comparison() {
         let pred = Predicate::lt("value", Value::Float(30.5));
         assert!(pred.evaluate(&Value::Integer(30)));
         assert!(!pred.evaluate(&Value::Integer(31)));
     }
-
     #[test]
     fn test_like_edge_cases() {
         let pred = Predicate::like("text", "");

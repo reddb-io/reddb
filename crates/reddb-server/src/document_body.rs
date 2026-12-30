@@ -45,55 +45,46 @@ pub(crate) fn serialize_document_body(body: &JsonValue, binary: bool) -> RedDBRe
             let refs: Vec<_> = typed.iter().map(|(key, value)| (*key, value)).collect();
             let mut out = Vec::new();
             document_body_codec::encode(&refs, &mut out).map_err(|err| {
-                RedDBError::Query(format!("failed to encode binary document body: {err}"))
+                crate::err!(Query, "failed to encode binary document body: {err}")
             })?;
             return Ok(out);
         }
     }
-    json_to_vec(body)
-        .map_err(|err| RedDBError::Query(format!("failed to serialize document body: {err}")))
+    json_to_vec(body).map_err(|err| crate::err!(Query, "failed to serialize document body: {err}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn parse(text: &str) -> JsonValue {
-        crate::json::from_str(text).expect("valid JSON fixture")
+        crate::json::from_str(text).expect("")
     }
-
     fn body() -> JsonValue {
         parse(
             r#"{"name":"Alice","age":30,"email":"alice@example.com",
                "tags":["admin","ops"],"profile":{"city":"SP","active":true}}"#,
         )
     }
-
     #[test]
     fn binary_off_emits_plain_json_bytes() {
-        let bytes = serialize_document_body(&body(), false).expect("serialize");
-        assert!(!is_binary_container(&bytes), "flag off must stay JSON");
+        let bytes = serialize_document_body(&body(), false).expect("");
+        assert!(!is_binary_container(&bytes));
         assert_eq!(bytes.first(), Some(&b'{'));
         assert!(decode_container_to_json(&bytes).is_none());
     }
-
     #[test]
     fn binary_on_emits_container_that_decodes_to_equal_json() {
         let original = body();
-        let bytes = serialize_document_body(&original, true).expect("serialize");
-        assert!(is_binary_container(&bytes), "flag on must produce RDOC");
-        let decoded = decode_container_to_json(&bytes).expect("decode");
-        assert_eq!(
-            decoded, original,
-            "binary body must round-trip to equal JSON"
-        );
+        let bytes = serialize_document_body(&original, true).expect("");
+        assert!(is_binary_container(&bytes));
+        let decoded = decode_container_to_json(&bytes).expect("");
+        assert_eq!(decoded, original);
     }
-
     #[test]
     fn high_precision_decimal_body_field_round_trips_exactly() {
         let original = parse(r#"{"amount":3.14159265358979323846,"big":18446744073709551616}"#);
-        let bytes = serialize_document_body(&original, true).expect("serialize");
-        let decoded = decode_container_to_json(&bytes).expect("decode");
+        let bytes = serialize_document_body(&original, true).expect("");
+        let decoded = decode_container_to_json(&bytes).expect("");
         let expected = parse(
             r#"{"amount":{"$decimal":"3.14159265358979323846"},"big":{"$decimal":"18446744073709551616"}}"#,
         );
@@ -107,7 +98,6 @@ mod tests {
             r#"{"amount":{"$decimal":"3.14159265358979323846"},"big":{"$decimal":"18446744073709551616"}}"#
         );
     }
-
     #[test]
     fn a_body_that_is_stored_again_keeps_every_value() {
         let original = parse(
@@ -116,47 +106,38 @@ mod tests {
                 "own":{"$decimal":"18446744073709551615"},"list":[18446744073709551615],
                 "text":"18446744073709551615","none":null,"yes":true}"#,
         );
-        let bytes = serialize_document_body(&original, true).expect("serialize");
-        let again = decode_container_to_stored_json(&bytes).expect("decode");
+        let bytes = serialize_document_body(&original, true).expect("");
+        let again = decode_container_to_stored_json(&bytes).expect("");
         assert_eq!(serialize_document_body(&again, true).unwrap(), bytes);
         assert_eq!(decode_container_to_stored_json(b"{}"), None);
     }
-
     #[test]
     fn non_object_body_falls_back_to_json_even_with_binary_on() {
-        let scalar = JsonValue::String("just-a-string".to_string());
-        let bytes = serialize_document_body(&scalar, true).expect("serialize");
+        let scalar = JsonValue::String("just-a-string".into());
+        let bytes = serialize_document_body(&scalar, true).expect("");
         assert!(!is_binary_container(&bytes));
-        assert_eq!(
-            json_to_vec(&scalar).unwrap(),
-            bytes,
-            "non-object body must serialise as plain JSON"
-        );
+        assert_eq!(json_to_vec(&scalar).unwrap(), bytes);
     }
-
     #[test]
     fn rich_semantic_string_types_survive_round_trip() {
         let original = parse(
             r##"{"email":"user@example.com","ipv4":"127.0.0.1",
                "subnet":"10.0.0.0/8","color":"#DEADBE","url":"https://reddb.io"}"##,
         );
-        let bytes = serialize_document_body(&original, true).expect("serialize");
-        let decoded = decode_container_to_json(&bytes).expect("decode");
+        let bytes = serialize_document_body(&original, true).expect("");
+        let decoded = decode_container_to_json(&bytes).expect("");
         assert_eq!(decoded, original);
     }
-
     #[test]
     fn read_body_field_offset_reads_from_binary_body() {
-        let bytes = serialize_document_body(&body(), true).expect("serialize");
+        let bytes = serialize_document_body(&body(), true).expect("");
         assert_eq!(read_body_field(&bytes, "name"), Some(Value::text("Alice")));
         assert_eq!(read_body_field(&bytes, "age"), Some(Value::Integer(30)));
         assert_eq!(read_body_field(&bytes, "missing"), None);
     }
-
     #[test]
     fn b147h_numeric_document_encoding_borrows_field_names() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
-
         let mut fields = Map::new();
         for i in 0..128 {
             fields.insert(format!("métrica_{i}"), JsonValue::Integer(i));
@@ -165,9 +146,8 @@ mod tests {
         let (bytes, count) =
             measure_allocations(|| serialize_document_body(&original, true).unwrap());
         assert_eq!(decode_container_to_json(&bytes), Some(original));
-        assert!(count.allocs < 32, "{count:?}");
+        assert!(count.allocs < 32);
     }
-
     #[test]
     fn numeric_field_reads_do_not_allocate_offset_tables() {
         use crate::storage::no_malloc_hot_paths::measure_allocations;
@@ -179,7 +159,7 @@ mod tests {
             .map(|(key, value)| (key.as_str(), value))
             .collect();
         let mut bytes = Vec::new();
-        document_body_codec::encode(&references, &mut bytes).expect("numeric body");
+        document_body_codec::encode(&references, &mut bytes).expect("");
         let (_, allocations) = measure_allocations(|| {
             for _ in 0..1000 {
                 for index in [0, 50, 99] {
@@ -192,32 +172,29 @@ mod tests {
                 }
             }
         });
-        assert_eq!(allocations.allocs, 0, "{allocations:?}");
+        assert_eq!(allocations.allocs, 0);
     }
-
     #[test]
     fn body_field_helpers_ignore_plain_json_bodies() {
-        let bytes = serialize_document_body(&body(), false).expect("serialize");
+        let bytes = serialize_document_body(&body(), false).expect("");
         assert_eq!(read_body_field(&bytes, "name"), None);
         assert_eq!(body_fields(&bytes), None);
         assert_eq!(container_field_names(&bytes), None);
     }
-
     #[test]
     fn body_fields_and_names_cover_top_level_keys() {
-        let bytes = serialize_document_body(&body(), true).expect("serialize");
-        let names = container_field_names(&bytes).expect("names");
+        let bytes = serialize_document_body(&body(), true).expect("");
+        let names = container_field_names(&bytes).expect("");
         for key in ["name", "age", "email", "tags", "profile"] {
-            assert!(names.contains(&key.to_string()), "missing {key}");
+            assert!(names.contains(&key.to_string()));
         }
-        let fields = body_fields(&bytes).expect("fields");
+        let fields = body_fields(&bytes).expect("");
         assert_eq!(fields.len(), names.len());
     }
-
     #[test]
     fn empty_object_round_trips() {
         let original = parse("{}");
-        let bytes = serialize_document_body(&original, true).expect("serialize");
+        let bytes = serialize_document_body(&original, true).expect("");
         assert!(is_binary_container(&bytes));
         assert_eq!(decode_container_to_json(&bytes), Some(original));
     }

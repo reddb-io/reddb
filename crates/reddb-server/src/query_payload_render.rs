@@ -40,19 +40,13 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         Value::NodeRef(value) => JsonValue::String(value.clone()),
         Value::EdgeRef(value) => JsonValue::String(value.clone()),
         Value::VectorRef(collection, id) => {
-            let mut object = Map::new();
-            object.insert(
-                "collection".to_string(),
-                JsonValue::String(collection.to_string()),
-            );
-            object.insert("id".to_string(), exact_u64_to_json(*id));
-            JsonValue::Object(object)
+            crate::json!({
+                "collection": collection.to_string(),
+                "id": exact_u64_to_json(*id),
+            })
         }
         Value::RowRef(table, row_id) => {
-            let mut object = Map::new();
-            object.insert("table".to_string(), JsonValue::String(table.to_string()));
-            object.insert("row_id".to_string(), exact_u64_to_json(*row_id));
-            JsonValue::Object(object)
+            crate::json!({ "table": table.to_string(), "row_id": exact_u64_to_json(*row_id) })
         }
         Value::Color([r, g, b]) => JsonValue::String(format!("#{:02X}{:02X}{:02X}", r, g, b)),
         Value::Email(s) => JsonValue::String(s.clone()),
@@ -116,41 +110,26 @@ pub(crate) fn storage_value_to_json(value: &Value) -> JsonValue {
         Value::AssetCode(code) => JsonValue::String(code.clone()),
         Value::Temperature(_) | Value::Cron(_) => value.to_json(),
         Value::Money(money) => {
-            let mut object = Map::new();
-            object.insert(
-                "asset_code".to_string(),
-                JsonValue::String(money.asset_code.clone()),
-            );
-            object.insert(
-                "minor_units".to_string(),
-                exact_i64_to_json(money.minor_units),
-            );
-            object.insert(
-                "scale".to_string(),
-                exact_i64_to_json(i64::from(money.scale)),
-            );
-            JsonValue::Object(object)
+            crate::json!({
+                "asset_code": money.asset_code.clone(),
+                "minor_units": exact_i64_to_json(money.minor_units),
+                "scale": exact_i64_to_json(i64::from(money.scale)),
+            })
         }
         Value::ColorAlpha([r, g, b, a]) => {
             JsonValue::String(format!("#{:02X}{:02X}{:02X}{:02X}", r, g, b, a))
         }
         Value::BigInt(v) => exact_i64_to_json(*v),
         Value::KeyRef(pair) => {
-            let mut object = Map::new();
-            object.insert("collection".to_string(), JsonValue::String(pair.0.clone()));
-            object.insert("key".to_string(), JsonValue::String(pair.1.clone()));
-            JsonValue::Object(object)
+            crate::json!({ "collection": pair.0.clone(), "key": pair.1.clone() })
         }
         Value::DocRef(col, id) => {
-            let mut object = Map::new();
-            object.insert("collection".to_string(), JsonValue::String(col.to_string()));
-            object.insert("id".to_string(), exact_u64_to_json(*id));
-            JsonValue::Object(object)
+            crate::json!({ "collection": col.to_string(), "id": exact_u64_to_json(*id) })
         }
         Value::TableRef(name) => JsonValue::String(name.clone()),
         Value::PageRef(page_id) => exact_u64_to_json(u64::from(*page_id)),
-        Value::Secret(_) => JsonValue::String("***".to_string()),
-        Value::Password(_) => JsonValue::String("***".to_string()),
+        Value::Secret(_) => JsonValue::String("***".into()),
+        Value::Password(_) => JsonValue::String("***".into()),
     }
 }
 
@@ -185,10 +164,7 @@ pub(crate) fn storage_json_bytes_to_json(bytes: &[u8]) -> JsonValue {
     json_from_slice::<JsonValue>(bytes).unwrap_or_else(|_| {
         JsonValue::Object(
             [
-                (
-                    "code".to_string(),
-                    JsonValue::String("INVALID_JSON".to_string()),
-                ),
+                ("code".to_string(), JsonValue::String("INVALID_JSON".into())),
                 ("hex".to_string(), JsonValue::String(hex::encode(bytes))),
             ]
             .into_iter()
@@ -262,7 +238,6 @@ pub(crate) fn projected_values_json(
             .map(|(key, value)| (key.to_string(), storage_value_to_json(value)))
             .collect();
     }
-
     columns
         .iter()
         .filter_map(|column| {
@@ -310,88 +285,47 @@ fn is_record_metadata_key(key: &str) -> bool {
 }
 
 fn matched_node_json(node: &MatchedNode) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::String(node.id.clone()));
-    object.insert("label".to_string(), JsonValue::String(node.label.clone()));
-    object.insert(
-        "node_type".to_string(),
-        JsonValue::String(node.node_label.clone()),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "id": node.id.clone(),
+        "label": node.label.clone(),
+        "node_type": node.node_label.clone(),
+    })
 }
 
 fn matched_edge_json(edge: &MatchedEdge) -> JsonValue {
-    let mut object = Map::new();
-    object.insert("from".to_string(), JsonValue::String(edge.from.clone()));
-    object.insert("to".to_string(), JsonValue::String(edge.to.clone()));
-    object.insert(
-        "edge_type".to_string(),
-        JsonValue::String(edge.edge_label.clone()),
-    );
-    object.insert("weight".to_string(), JsonValue::Number(edge.weight as f64));
-    JsonValue::Object(object)
+    crate::json!({
+        "from": edge.from.clone(),
+        "to": edge.to.clone(),
+        "edge_type": edge.edge_label.clone(),
+        "weight": edge.weight as f64,
+    })
 }
 
 fn graph_path_json(path: &GraphPath) -> JsonValue {
-    let mut object = Map::new();
-    object.insert(
-        "nodes".to_string(),
-        JsonValue::Array(path.nodes.iter().cloned().map(JsonValue::String).collect()),
-    );
-    object.insert(
-        "edges".to_string(),
-        JsonValue::Array(path.edges.iter().map(matched_edge_json).collect()),
-    );
-    object.insert(
-        "total_weight".to_string(),
-        JsonValue::Number(path.total_weight as f64),
-    );
-    JsonValue::Object(object)
+    crate::json!({
+        "nodes": JsonValue::Array(path.nodes.iter().cloned().map(JsonValue::String).collect()),
+        "edges": JsonValue::Array(path.edges.iter().map(matched_edge_json).collect()),
+        "total_weight": path.total_weight as f64,
+    })
 }
 
 fn vector_search_result_json(result: &VectorSearchResult) -> JsonValue {
     let score = 1.0 / (1.0 + result.distance);
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::Number(result.id as f64));
-    object.insert("entity_id".to_string(), JsonValue::Number(result.id as f64));
-    object.insert("rid".to_string(), JsonValue::Number(result.id as f64));
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(result.collection.clone()),
-    );
-    object.insert(
-        "red_collection".to_string(),
-        JsonValue::String(result.collection.clone()),
-    );
-    object.insert(
-        "red_kind".to_string(),
-        JsonValue::String("vector".to_string()),
-    );
-    object.insert(
-        "red_entity_type".to_string(),
-        JsonValue::String("vector".to_string()),
-    );
-    object.insert(
-        "red_capabilities".to_string(),
-        JsonValue::String("vector,similarity,embedding".to_string()),
-    );
-    object.insert("_score".to_string(), JsonValue::Number(score as f64));
-    object.insert("final_score".to_string(), JsonValue::Number(score as f64));
-    object.insert(
-        "distance".to_string(),
-        JsonValue::Number(result.distance as f64),
-    );
-    object.insert(
-        "_distance".to_string(),
-        JsonValue::Number(result.distance as f64),
-    );
-    object.insert(
-        "vector_distance".to_string(),
-        JsonValue::Number(result.distance as f64),
-    );
-    object.insert(
-        "vector".to_string(),
-        match &result.vector {
+    crate::json!({
+        "id": result.id as f64,
+        "entity_id": result.id as f64,
+        "rid": result.id as f64,
+        "collection": result.collection.clone(),
+        "red_collection": result.collection.clone(),
+        "red_kind": "vector",
+        "red_entity_type": "vector",
+        "red_capabilities": "vector,similarity,embedding",
+        "_score": score as f64,
+        "final_score": score as f64,
+        "distance": result.distance as f64,
+        "_distance": result.distance as f64,
+        "vector_distance": result.distance as f64,
+        "vector": match &result.vector {
             Some(vector) => JsonValue::Array(
                 vector
                     .iter()
@@ -400,10 +334,7 @@ fn vector_search_result_json(result: &VectorSearchResult) -> JsonValue {
             ),
             None => JsonValue::Null,
         },
-    );
-    object.insert(
-        "metadata".to_string(),
-        match &result.metadata {
+        "metadata": match &result.metadata {
             Some(metadata) => JsonValue::Object(
                 metadata
                     .iter()
@@ -412,17 +343,11 @@ fn vector_search_result_json(result: &VectorSearchResult) -> JsonValue {
             ),
             None => JsonValue::Null,
         },
-    );
-    object.insert(
-        "linked_node".to_string(),
-        match &result.linked_node {
+        "linked_node": match &result.linked_node {
             Some(value) => JsonValue::String(value.clone()),
             None => JsonValue::Null,
         },
-    );
-    object.insert(
-        "linked_row".to_string(),
-        match &result.linked_row {
+        "linked_row": match &result.linked_row {
             Some((table, row_id)) => {
                 let mut linked = Map::new();
                 linked.insert("table".to_string(), JsonValue::String(table.clone()));
@@ -431,8 +356,7 @@ fn vector_search_result_json(result: &VectorSearchResult) -> JsonValue {
             }
             None => JsonValue::Null,
         },
-    );
-    JsonValue::Object(object)
+    })
 }
 
 pub(crate) fn write_storage_value_json<W: std::fmt::Write + ?Sized>(
@@ -440,7 +364,6 @@ pub(crate) fn write_storage_value_json<W: std::fmt::Write + ?Sized>(
     value: &Value,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_i64, write_quoted_string};
-
     match value {
         Value::Null => out.write_str("null"),
         Value::Boolean(b) => out.write_str(if *b { "true" } else { "false" }),
@@ -625,7 +548,6 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
         }
         out.write_str("}")?;
     }
-
     out.write_str(",\"nodes\":{")?;
     if !record.nodes.is_empty() {
         let mut keys: Vec<(&String, &MatchedNode)> = record.nodes.iter().collect();
@@ -702,7 +624,6 @@ pub(crate) fn write_unified_record_json<W: std::fmt::Write + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn large_numbers_keep_their_value() {
         for (number, text) in [
@@ -714,7 +635,7 @@ mod tests {
         ] {
             let value = Value::Float(number);
             let mut out = String::new();
-            write_storage_value_json(&mut out, &value).expect("write");
+            write_storage_value_json(&mut out, &value).expect("");
             assert_eq!(out, text);
             assert_eq!(out, storage_value_to_json(&value).to_string_compact());
         }

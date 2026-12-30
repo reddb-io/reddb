@@ -9,7 +9,6 @@ import {
   hashShardKeyToSlot,
 } from './index'
 import { frame } from './test/frame-fixture'
-
 const string = (value: string) => { const text=Buffer.from(value); const size=Buffer.alloc(4);size.writeUInt32LE(text.length);return Buffer.concat([size,text]) }
 function topology(primary: string, replica: string) {
   const epoch=Buffer.alloc(8),count=Buffer.alloc(4),lag=Buffer.alloc(4)
@@ -18,7 +17,6 @@ function topology(primary: string, replica: string) {
   const header=Buffer.alloc(5);header[0]=1;header.writeUInt32LE(body.length,1)
   return Buffer.concat([header,body])
 }
-
 test('native Bun TCP discovers, retains bearer auth, pins and never replays effects',async()=>{
   const sockets=new Set<Socket>(), calls: [string,string][]=[]
   let primary='',replica=''
@@ -72,17 +70,14 @@ test('native Bun TCP discovers, retains bearer auth, pins and never replays effe
     await Promise.all([writer.server,reader.server].map(server=>new Promise<void>(resolve=>server.close(()=>resolve()))))
   }
 })
-
 test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primary-fallback, single-endpoint, and sharded 0x31 MOVED + hot_mirror_replicas', async () => {
   assert.equal(HASH_SLOT_COUNT, 16384)
   for (const [keyBytes, expectedSlot] of HASH_SLOT_GOLDEN_VECTORS) {
     assert.equal(hashShardKeyToSlot(keyBytes), expectedSlot)
   }
-
   const sockets = new Set<Socket>()
   let movedOnce = false
   let owner2HostPort = ''
-
   const makePeer = async (
     label: string,
     opts: {
@@ -147,11 +142,9 @@ test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primar
       queries,
     }
   }
-
   let primaryAddr = ''
   let replicaAddr = ''
   let replicaHealthy = true
-
   const primary = await makePeer('primary', {
     onTopology: () => {
       if (!replicaHealthy) {
@@ -197,7 +190,6 @@ test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primar
   primaryAddr = primary.redAddr
   replicaAddr = replica.redAddr
   owner2HostPort = replica.hostPort
-
   const httpSeed = createHttpServer((req, res) => {
     res.setHeader('content-type', 'application/json')
     if (req.url === '/cluster/topology') {
@@ -241,7 +233,6 @@ test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primar
   const httpAddr = httpSeed.address()
   assert(httpAddr && typeof httpAddr === 'object')
   const clusterHttpSeed = `http://127.0.0.1:${httpAddr.port}`
-
   try {
     const ro = await connect(primary.hostPort, { mode: 'read-only', maxLagMs: 50 })
     assert.equal(ro.connectionMode, 'read-only')
@@ -251,13 +242,11 @@ test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primar
     assert.equal(primary.queries.length, 0)
     await assert.rejects(ro.query('INSERT INTO t VALUES (1)'), (err: any) => err.code === 'READ_ONLY')
     ro.close()
-
     replicaHealthy = false
     const roStrict = await connect(`${primary.hostPort}?mode=read-only`)
     await assert.rejects(roStrict.query('SELECT 1'), (err: any) => err.code === 'READ_ONLY')
     assert.equal(primary.queries.length, 0)
     roStrict.close()
-
     replicaHealthy = true
     const replicaHellosBefore = replica.hellos.length
     const se = await connect(primary.hostPort, { mode: 'read-only', routing: 'single-endpoint' })
@@ -265,12 +254,10 @@ test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primar
     assert.equal(JSON.parse(await se.query('SELECT 1')).label, 'primary')
     assert.equal(replica.hellos.length, replicaHellosBefore, 'single-endpoint must not dial peers')
     se.close()
-
     const shardedRw = await connect(primary.hostPort, { routing: 'direct', clusterHttpSeed })
     assert.equal(JSON.parse(await shardedRw.queryForKey('orders', 'orders:1001', "SELECT 'TRIGGER_MOVED'")).label, 'replica')
     assert.equal(movedOnce, true)
     shardedRw.close()
-
     const shardedDrop = await connect(primary.hostPort, { routing: 'direct', clusterHttpSeed })
     const pBefore = primary.queries.length
     await assert.rejects(shardedDrop.queryForKey('orders', 'orders:1001', "INSERT INTO orders VALUES ('DROP_WRITE')"))
@@ -282,7 +269,6 @@ test('b118d: Bun driver BLAKE3 golden vectors, Hello.read_only, strict no-primar
     )
     assert.equal(replica.queries.length, rBeforeTx, 'MOVED reason=transaction must never auto-retry')
     shardedDrop.close()
-
     const shardedRo = await connect(primary.hostPort, { mode: 'read-only', routing: 'direct', clusterHttpSeed })
     assert.equal(JSON.parse(await shardedRo.queryForKey('orders', 'tenant-1', 'SELECT 1')).label, 'mirror2')
     await assert.rejects(

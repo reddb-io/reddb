@@ -63,7 +63,6 @@ impl ReadStreamConfig {
             page_size: safe_page_size,
         }
     }
-
     pub const fn effective_combine_pages(&self) -> usize {
         let safe_page = if self.page_size < 512 {
             512
@@ -95,7 +94,6 @@ impl ContiguousRun {
     pub const fn byte_offset(self, page_size: usize) -> u64 {
         self.start_page.saturating_mul(page_size as u64)
     }
-
     pub const fn byte_len(self, page_size: usize) -> usize {
         self.page_count.saturating_mul(page_size)
     }
@@ -219,20 +217,16 @@ impl ReadStreamPlanner {
             cache_hit_decays: 0,
         }
     }
-
     pub const fn config(&self) -> ReadStreamConfig {
         self.config
     }
-
     pub const fn current_distance(&self) -> usize {
         self.current_distance
     }
-
     pub fn reconfigure(&mut self, config: ReadStreamConfig) {
         self.config = config;
         self.current_distance = self.current_distance.clamp(1, config.readahead_distance);
     }
-
     pub fn set_max_readahead_distance(&mut self, max_pages: usize) {
         let clamped = max_pages.max(1);
         self.config.readahead_distance = clamped;
@@ -240,12 +234,10 @@ impl ReadStreamPlanner {
             self.current_distance = clamped;
         }
     }
-
     pub fn reset(&mut self) {
         self.current_distance = 1;
         self.last_page = None;
     }
-
     pub fn record_miss(&mut self, page_id: u64) -> usize {
         let max_dist = self.config.readahead_distance.max(1);
         if let Some(prev) = self.last_page {
@@ -272,7 +264,6 @@ impl ReadStreamPlanner {
         self.last_page = Some(page_id);
         self.current_distance
     }
-
     pub fn record_hit(&mut self) -> usize {
         if self.current_distance > 1 {
             self.current_distance = (self.current_distance / 2).max(1);
@@ -281,7 +272,6 @@ impl ReadStreamPlanner {
         }
         self.current_distance
     }
-
     pub fn plan_lookahead_runs(&self, upcoming_pages: &[u64]) -> Vec<ContiguousRun> {
         let take = upcoming_pages.len().min(self.current_distance.max(1));
         coalesce_page_runs(
@@ -289,7 +279,6 @@ impl ReadStreamPlanner {
             self.config.effective_combine_pages(),
         )
     }
-
     pub fn plan_sequential_runs(&self, start_page: u64, max_pages: usize) -> Vec<ContiguousRun> {
         let total = max_pages.min(self.current_distance.max(1));
         if total == 0 {
@@ -308,7 +297,6 @@ impl ReadStreamPlanner {
         }
         runs
     }
-
     pub fn snapshot(&self, executor: Option<&ReadStreamExecutor>) -> ReadStreamSnapshot {
         let (
             backend,
@@ -374,21 +362,16 @@ mod linux_uring {
     use std::os::unix::io::RawFd;
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
-
     const SYS_IO_URING_SETUP: libc::c_long = 425;
     const SYS_IO_URING_ENTER: libc::c_long = 426;
-
     const IORING_OFF_SQ_RING: libc::off_t = 0;
     const IORING_OFF_CQ_RING: libc::off_t = 0x8000_0000;
     const IORING_OFF_SQES: libc::off_t = 0x1000_0000;
-
     const IORING_FEAT_SINGLE_MMAP: u32 = 1 << 0;
     const IORING_ENTER_GETEVENTS: u32 = 1 << 0;
     const IORING_OP_NOP: u8 = 0;
     const IORING_OP_READ: u8 = 22;
-
     const RING_ENTRIES: u32 = 64;
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     struct IoSqringOffsets {
@@ -402,7 +385,6 @@ mod linux_uring {
         resv1: u32,
         user_addr: u64,
     }
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     struct IoCqringOffsets {
@@ -416,7 +398,6 @@ mod linux_uring {
         resv1: u32,
         user_addr: u64,
     }
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     struct IoUringParams {
@@ -431,7 +412,6 @@ mod linux_uring {
         sq_off: IoSqringOffsets,
         cq_off: IoCqringOffsets,
     }
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     struct IoUringSqe {
@@ -449,7 +429,6 @@ mod linux_uring {
         splice_fd_in: i32,
         pad2: [u64; 2],
     }
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     struct IoUringCqe {
@@ -457,7 +436,6 @@ mod linux_uring {
         res: i32,
         flags: u32,
     }
-
     pub(super) struct IoUringReadRing {
         ring_fd: RawFd,
         sq_ring_ptr: *mut u8,
@@ -478,7 +456,6 @@ mod linux_uring {
         max_batch: usize,
     }
     unsafe impl Send for IoUringReadRing {}
-
     impl Drop for IoUringReadRing {
         fn drop(&mut self) {
             unsafe {
@@ -497,7 +474,6 @@ mod linux_uring {
             }
         }
     }
-
     impl IoUringReadRing {
         pub(super) fn try_probe() -> Option<Self> {
             if env_disabled() {
@@ -516,7 +492,6 @@ mod linux_uring {
             }
             let ring_fd = fd as RawFd;
             let single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
-
             let sq_sz =
                 (params.sq_off.array as usize) + (params.sq_entries as usize) * size_of::<u32>();
             let cq_sz = (params.cq_off.cqes as usize)
@@ -524,7 +499,6 @@ mod linux_uring {
             let sq_ring_size = if single_mmap { sq_sz.max(cq_sz) } else { sq_sz };
             let cq_ring_size = cq_sz;
             let sqes_size = (params.sq_entries as usize) * size_of::<IoUringSqe>();
-
             let sq_ring_ptr = unsafe {
                 libc::mmap(
                     ptr::null_mut(),
@@ -539,7 +513,6 @@ mod linux_uring {
                 unsafe { libc::close(ring_fd) };
                 return None;
             }
-
             let cq_ring_ptr = if single_mmap {
                 sq_ring_ptr
             } else {
@@ -562,7 +535,6 @@ mod linux_uring {
                 }
                 p
             };
-
             let sqes_ptr = unsafe {
                 libc::mmap(
                     ptr::null_mut(),
@@ -583,7 +555,6 @@ mod linux_uring {
                 }
                 return None;
             }
-
             let sq_mask = unsafe {
                 ptr::read(
                     sq_ring_ptr
@@ -631,7 +602,6 @@ mod linux_uring {
             }
             Some(ring)
         }
-
         fn submit_and_wait(&mut self, sqes: &[IoUringSqe]) -> io::Result<Vec<(u64, i32)>> {
             if sqes.is_empty() {
                 return Ok(Vec::new());
@@ -645,7 +615,6 @@ mod linux_uring {
                 let _ = sq_head.load(Ordering::Acquire);
                 let mut tail = sq_tail.load(Ordering::Relaxed);
                 let sq_array = unsafe { self.sq_ring_ptr.add(self.sq_array_off).cast::<u32>() };
-
                 for sqe in chunk {
                     let slot = tail & self.sq_mask;
                     unsafe {
@@ -655,7 +624,6 @@ mod linux_uring {
                     tail = tail.wrapping_add(1);
                 }
                 sq_tail.store(tail, Ordering::Release);
-
                 let needed = chunk.len() as u32;
                 let mut submitted = 0u32;
                 let mut reaped = 0u32;
@@ -665,7 +633,6 @@ mod linux_uring {
                     unsafe { &*(self.cq_ring_ptr.add(self.cq_tail_off).cast::<AtomicU32>()) };
                 let cqes_base =
                     unsafe { self.cq_ring_ptr.add(self.cq_cqes_off).cast::<IoUringCqe>() };
-
                 while reaped < needed {
                     let to_submit = needed - submitted;
                     let min_complete = needed - reaped;
@@ -688,7 +655,6 @@ mod linux_uring {
                         return Err(err);
                     }
                     submitted = submitted.saturating_add(rc as u32).min(needed);
-
                     let mut head = cq_head.load(Ordering::Relaxed);
                     let c_tail = cq_tail.load(Ordering::Acquire);
                     while head != c_tail && reaped < needed {
@@ -703,7 +669,6 @@ mod linux_uring {
             }
             Ok(results)
         }
-
         pub(super) fn read_runs(
             &mut self,
             fd: RawFd,
@@ -730,9 +695,7 @@ mod linux_uring {
             for (idx_u64, res) in cqes {
                 let idx = idx_u64 as usize;
                 let expected = runs[idx].byte_len(page_size);
-                if res < 0 {
-                    return Err(io::Error::from_raw_os_error(-res));
-                }
+                crate::bail_if!(res < 0, io::Error::from_raw_os_error(-res));
                 let got = res as usize;
                 if got < expected {
                     let mut done = got;
@@ -754,12 +717,13 @@ mod linux_uring {
                             }
                             return Err(err);
                         }
-                        if n == 0 {
-                            return Err(io::Error::new(
+                        crate::bail_if!(
+                            n == 0,
+                            io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "unexpected EOF during io_uring coalesced page read",
-                            ));
-                        }
+                            )
+                        );
                         done += n as usize;
                     }
                 }
@@ -767,7 +731,6 @@ mod linux_uring {
             Ok(())
         }
     }
-
     fn env_disabled() -> bool {
         match std::env::var("REDDB_READ_IO_URING") {
             Ok(v) => matches!(
@@ -805,7 +768,6 @@ impl ReadStreamExecutor {
             counters: ReadStreamCounters::default(),
         }
     }
-
     pub fn backend_kind(&self) -> ReadStreamBackendKind {
         #[cfg(all(
             target_os = "linux",
@@ -832,7 +794,6 @@ impl ReadStreamExecutor {
             ReadStreamBackendKind::Portable
         }
     }
-
     #[cfg(not(target_os = "espidf"))]
     pub fn prefetch_runs(
         &mut self,
@@ -843,7 +804,6 @@ impl ReadStreamExecutor {
         if runs.is_empty() {
             return Ok(());
         }
-
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
@@ -852,14 +812,11 @@ impl ReadStreamExecutor {
                 let off = run.byte_offset(page_size) as libc::off_t;
                 let len = run.byte_len(page_size) as libc::off_t;
                 let rc = unsafe { libc::posix_fadvise(fd, off, len, libc::POSIX_FADV_WILLNEED) };
-                if rc != 0 {
-                    return Err(io::Error::from_raw_os_error(rc));
-                }
+                crate::bail_if!(rc != 0, io::Error::from_raw_os_error(rc));
             }
             self.counters.record_runs(runs, false, false);
             Ok(())
         }
-
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::io::AsRawFd;
@@ -874,7 +831,6 @@ impl ReadStreamExecutor {
             self.counters.record_runs(runs, false, false);
             Ok(())
         }
-
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (file, page_size);
@@ -882,7 +838,6 @@ impl ReadStreamExecutor {
             Ok(())
         }
     }
-
     #[cfg(not(target_os = "espidf"))]
     pub fn read_runs(
         &mut self,
@@ -897,7 +852,6 @@ impl ReadStreamExecutor {
             .iter()
             .map(|r| vec![0u8; r.byte_len(page_size)])
             .collect();
-
         #[cfg(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
@@ -923,7 +877,6 @@ impl ReadStreamExecutor {
                 }
             }
         }
-
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -947,19 +900,19 @@ impl ReadStreamExecutor {
                         }
                         return Err(err);
                     }
-                    if n == 0 {
-                        return Err(io::Error::new(
+                    crate::bail_if!(
+                        n == 0,
+                        io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "unexpected EOF during preadv coalesced page read",
-                        ));
-                    }
+                        )
+                    );
                     done += n as usize;
                 }
             }
             self.counters.record_runs(runs, true, false);
             Ok(buffers)
         }
-
         #[cfg(not(unix))]
         {
             for (run, buf) in runs.iter().zip(buffers.iter_mut()) {
@@ -984,13 +937,11 @@ impl ReadStreamExecutor {
 mod tests {
     use super::*;
     use std::io::Write;
-
     #[test]
     fn sequential_cold_misses_ramp_exponentially_to_readahead_ceiling() {
         let cfg = ReadStreamConfig::new(16, 8, 16 * 1024);
         let mut planner = ReadStreamPlanner::new(cfg);
         assert_eq!(planner.current_distance(), 1);
-
         assert_eq!(planner.record_miss(10), 1);
         assert_eq!(planner.record_miss(11), 2);
         assert_eq!(planner.record_miss(12), 4);
@@ -998,7 +949,6 @@ mod tests {
         assert_eq!(planner.record_miss(14), 16);
         assert_eq!(planner.record_miss(15), 16);
     }
-
     #[test]
     fn buffer_pool_hits_decay_distance_and_random_jumps_reset_to_one() {
         let cfg = ReadStreamConfig::new(16, 8, 16 * 1024);
@@ -1007,7 +957,6 @@ mod tests {
             planner.record_miss(p);
         }
         assert_eq!(planner.current_distance(), 16);
-
         assert_eq!(planner.record_hit(), 8);
         assert_eq!(planner.record_hit(), 4);
         assert_eq!(planner.record_hit(), 2);
@@ -1019,14 +968,12 @@ mod tests {
         assert!(planner.current_distance() >= 4);
         assert_eq!(planner.record_miss(9_999), 1);
     }
-
     #[test]
     fn combine_distance_caps_contiguous_runs_at_128kib_independently_of_readahead() {
         let cfg_4k = ReadStreamConfig::new(32, 64, 4096);
         assert_eq!(cfg_4k.effective_combine_pages(), 32);
         let cfg_16k = ReadStreamConfig::new(24, 32, 16 * 1024);
         assert_eq!(cfg_16k.effective_combine_pages(), 8);
-
         let mut planner = ReadStreamPlanner::new(cfg_16k);
         for p in 0..=6 {
             planner.record_miss(p);
@@ -1051,7 +998,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn coalesce_preserves_fragmented_btree_leaf_order_while_merging_adjacent_spans() {
         let pages = [10, 11, 12, 40, 41, 7, 8, 9, 10];
@@ -1078,7 +1024,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn governor_yielding_throttles_max_readahead_distance_live() {
         let cfg = ReadStreamConfig::new(32, 8, 16 * 1024);
@@ -1091,21 +1036,19 @@ mod tests {
         assert_eq!(planner.current_distance(), 8);
         assert_eq!(planner.plan_sequential_runs(50, 32).len(), 1);
     }
-
     #[test]
     fn executor_reads_and_prefetches_coalesced_runs_with_exact_byte_parity() {
         let page_size = 4096usize;
         let total_pages = 20u64;
-        let mut tmp = tempfile::NamedTempFile::new().expect("temp file");
+        let mut tmp = tempfile::NamedTempFile::new().expect("");
         for page_id in 0..total_pages {
             let mut page = vec![0u8; page_size];
             for (i, b) in page.iter_mut().enumerate() {
                 *b = ((page_id as usize * 31 + i * 7) & 0xFF) as u8;
             }
-            tmp.write_all(&page).expect("write page");
+            tmp.write_all(&page).expect("");
         }
-        tmp.flush().expect("flush");
-
+        tmp.flush().expect("");
         let cfg = ReadStreamConfig::new(16, 4, page_size);
         let mut planner = ReadStreamPlanner::new(cfg);
         for p in 0..=4 {
@@ -1114,26 +1057,21 @@ mod tests {
         let target_pages = [2u64, 3, 4, 5, 10, 11, 15];
         let runs = planner.plan_lookahead_runs(&target_pages);
         assert_eq!(runs.len(), 3);
-
         let mut exec = ReadStreamExecutor::new();
         exec.prefetch_runs(tmp.as_file(), &runs, page_size)
-            .expect("prefetch runs");
-        let bufs = exec
-            .read_runs(tmp.as_file(), &runs, page_size)
-            .expect("read runs");
+            .expect("");
+        let bufs = exec.read_runs(tmp.as_file(), &runs, page_size).expect("");
         assert_eq!(bufs.len(), runs.len());
-
         for (run, buf) in runs.iter().zip(bufs.iter()) {
             for rel in 0..run.page_count {
                 let page_id = run.start_page + rel as u64;
                 let slice = &buf[rel * page_size..(rel + 1) * page_size];
                 for (i, &b) in slice.iter().enumerate() {
                     let expected = ((page_id as usize * 31 + i * 7) & 0xFF) as u8;
-                    assert_eq!(b, expected, "mismatch on page {page_id} byte {i}");
+                    assert_eq!(b, expected);
                 }
             }
         }
-
         let snap = planner.snapshot(Some(&exec));
         assert_eq!(snap.pages_prefetched, 7);
         assert_eq!(snap.pages_read_batched, 7);
@@ -1151,7 +1089,7 @@ mod tests {
                 assert_eq!(snap.fadvise_hits, 3);
                 assert_eq!(snap.preadv_hits, 3);
             }
-            None => panic!("expected active backend kind"),
+            None => panic!(),
         }
         let before_hit = planner.current_distance();
         assert!(before_hit > 1);

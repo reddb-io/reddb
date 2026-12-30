@@ -1,24 +1,17 @@
 using System.Buffers.Binary;
 using System.Text;
 using System.Text.Json.Nodes;
-
 namespace Reddb;
-
-/// <summary>Consistency for explicitly declared reads.</summary>
 public enum ReadConsistency { Strong, Local, BoundedStaleness }
 public sealed record ReadOptions(ReadConsistency Consistency, TimeSpan MaxLag = default);
-
 internal interface ITopologySource
 {
     ValueTask<JsonObject?> TopologyAsync(string protocol, CancellationToken cancellationToken);
 }
-
-// Contract authority: reddb-wire::topology; shared conformance fixtures pin the bytes.
 internal static class TopologyCodec
 {
     internal const byte Kind = 0x32;
     internal const int Feature = 2;
-
     internal static JsonObject? Decode(ReadOnlyMemory<byte> memory)
     {
         byte[] bytes = memory.ToArray();
@@ -56,7 +49,6 @@ internal static class TopologyCodec
             foreach (JsonNode? replica in replicas) replica!["rebootstrapping"] = Take(1)[0] != 0;
         return new JsonObject { ["version"] = 1, ["epoch"] = epoch, ["primary"] = primary, ["replicas"] = replicas };
     }
-
     internal static string? Address(string? address, string protocol)
     {
         if (string.IsNullOrEmpty(address) || address.Length > 4096) return null;
@@ -67,7 +59,6 @@ internal static class TopologyCodec
         return uri.AbsoluteUri.TrimEnd('/');
     }
 }
-
 internal static class RoutingSql
 {
     internal static (string State, bool Read) Policy(string sql)
@@ -89,7 +80,6 @@ internal static class RoutingSql
             if (tokens[index + 1] == "(" && (tokens[index] == "#identifier" || char.IsLetter(tokens[index][0]) || tokens[index][0] == '_') && !functions.Contains(tokens[index])) read = false;
         return ("primary", read);
     }
-
     private static List<string>? Tokens(string sql)
     {
         if (sql.Length > 1_048_576) return null;

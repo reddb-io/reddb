@@ -39,11 +39,9 @@ impl TypedModel {
             })
             .collect()
     }
-
     pub fn all_committed(&self) -> Vec<RecoveredTx> {
         self.committed_through(u64::MAX)
     }
-
     pub fn last_committed_lsn(&self) -> u64 {
         self.txs.last().map_or(0, |tx| tx.tx_id)
     }
@@ -137,10 +135,8 @@ pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
     let mut rng = SplitMix64::new(seed ^ 0x5641_4C5F_4551);
     let mut corpus = canonical_value_corpus();
     shuffle(&mut corpus, &mut rng);
-
     let wal_path = dir.join(WAL_FILE_NAME);
     let sb_path = dir.join(SUPERBLOCK_FILE_NAME);
-
     let mut wal = OpenOptions::new()
         .create(true)
         .write(true)
@@ -148,23 +144,19 @@ pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
         .open(&wal_path)?;
     wal.write_all(&encode_wal_file_header())?;
     wal.sync_all()?;
-
     let mut offset = WAL_FILE_HEADER_BYTES as u64;
     let checkpoint_interval = 3 + rng.below(3);
-
     let mut txs = Vec::new();
     let mut generation = 0u64;
     let mut next_page_id = 0u64;
     let mut tx_id = 0u64;
     let mut cursor = 0usize;
-
     while cursor < corpus.len() {
         tx_id += 1;
         let remaining = corpus.len() - cursor;
         let take = (1 + usize::try_from(rng.below(4)).unwrap_or(0)).min(remaining);
         let values: Vec<Value> = corpus[cursor..cursor + take].to_vec();
         cursor += take;
-
         append_frame(&mut wal, &mut offset, &MainWalRecordFrame::Begin { tx_id })?;
         for value in &values {
             let mut data = Vec::new();
@@ -184,13 +176,11 @@ pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
         append_frame(&mut wal, &mut offset, &MainWalRecordFrame::Commit { tx_id })?;
         wal.sync_all()?;
         let commit_end_offset = offset;
-
         txs.push(CommittedTx {
             tx_id,
             values,
             commit_end_offset,
         });
-
         if tx_id.is_multiple_of(checkpoint_interval) {
             append_frame(
                 &mut wal,
@@ -203,7 +193,6 @@ pub fn run_typed_workload(dir: &Path, seed: u64) -> io::Result<TypedModel> {
         }
     }
     write_superblock(&sb_path, generation, tx_id)?;
-
     Ok(TypedModel {
         txs,
         format_version: reddb_file::wal_header::WAL_FILE_VERSION,
@@ -216,7 +205,6 @@ pub fn recover_committed_values(dir: &Path) -> Result<Vec<RecoveredTx>, Equivale
         Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(err) => return Err(EquivalenceError::WalUnreadable(err.to_string())),
     };
-
     if wal_bytes.len() < WAL_FILE_HEADER_BYTES {
         return Ok(Vec::new());
     }
@@ -226,10 +214,8 @@ pub fn recover_committed_values(dir: &Path) -> Result<Vec<RecoveredTx>, Equivale
         Ok(h) => h.version,
         Err(_) => return Ok(Vec::new()),
     };
-
     let mut reader = Cursor::new(&wal_bytes);
     reader.set_position(WAL_FILE_HEADER_BYTES as u64);
-
     let mut committed = Vec::new();
     let mut open: Option<(u64, Vec<Value>)> = None;
     loop {
@@ -280,7 +266,6 @@ pub fn recover_committed_values(dir: &Path) -> Result<Vec<RecoveredTx>, Equivale
             _ => {}
         }
     }
-
     Ok(committed)
 }
 
@@ -318,18 +303,16 @@ fn write_superblock(path: &Path, generation: u64, committed_lsn: u64) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn corpus_covers_every_value_variant_round_trip() {
         for original in canonical_value_corpus() {
             let mut bytes = Vec::new();
             value_codec::encode(&original, &mut bytes);
-            let (decoded, consumed) = value_codec::decode(&bytes).expect("decode");
+            let (decoded, consumed) = value_codec::decode(&bytes).expect("");
             assert_eq!(consumed, bytes.len());
             assert_eq!(decoded, original);
         }
     }
-
     #[test]
     fn fault_free_run_recovers_every_committed_value() {
         let dir = tempfile::tempdir().unwrap();
@@ -339,11 +322,9 @@ mod tests {
             union.extend(tx.values.iter().cloned());
         }
         assert_eq!(union.len(), canonical_value_corpus().len());
-
         let recovered = recover_committed_values(dir.path()).unwrap();
         assert_eq!(recovered, model.all_committed());
     }
-
     #[test]
     fn same_seed_produces_identical_model_and_bytes() {
         let dir_a = tempfile::tempdir().unwrap();
@@ -353,9 +334,8 @@ mod tests {
         assert_eq!(model_a, model_b);
         let wal_a = std::fs::read(dir_a.path().join(WAL_FILE_NAME)).unwrap();
         let wal_b = std::fs::read(dir_b.path().join(WAL_FILE_NAME)).unwrap();
-        assert_eq!(wal_a, wal_b, "same seed must yield byte-identical WAL");
+        assert_eq!(wal_a, wal_b);
     }
-
     #[test]
     fn truncated_wal_recovers_exactly_the_committed_prefix() {
         let dir = tempfile::tempdir().unwrap();
@@ -367,15 +347,10 @@ mod tests {
                 let truncated = &wal_bytes[..usize::try_from(cut).unwrap()];
                 std::fs::write(crashed.path().join(WAL_FILE_NAME), truncated).unwrap();
                 let recovered = recover_committed_values(crashed.path()).unwrap();
-                assert_eq!(
-                    recovered,
-                    model.committed_through(cut),
-                    "value equivalence broke at cut={cut}"
-                );
+                assert_eq!(recovered, model.committed_through(cut));
             }
         }
     }
-
     #[test]
     fn empty_dir_recovers_nothing() {
         let dir = tempfile::tempdir().unwrap();

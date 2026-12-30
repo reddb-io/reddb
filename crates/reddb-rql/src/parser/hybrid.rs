@@ -20,12 +20,9 @@ impl<'a> Parser<'a> {
         };
         self.expect(Token::Vector)?;
         self.expect(Token::Search)?;
-
         let collection = self.parse_collection_name()?;
-
         self.expect(Token::Similar)?;
         self.expect(Token::To)?;
-
         let query_vector = self.parse_vector_operand()?;
         let filter = if self.consume(&Token::Where)? {
             Some(self.parse_vector_where()?)
@@ -37,7 +34,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         let mode = if self.consume(&Token::Mode)? {
             self.parse_vector_search_mode()?
         } else {
@@ -61,7 +57,6 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-
         Ok(QueryExpr::Hybrid(HybridQuery {
             alias: None,
             structured: Box::new(structured),
@@ -70,7 +65,6 @@ impl<'a> Parser<'a> {
             limit,
         }))
     }
-
     fn parse_fusion_strategy(&mut self) -> Result<FusionStrategy, ParseError> {
         match self.peek() {
             Token::Rerank => {

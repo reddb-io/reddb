@@ -163,11 +163,9 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn secret(bytes: &[u8]) -> Value {
         Value::Secret(bytes.to_vec())
     }
-
     #[test]
     fn only_hashes_and_ciphertext_are_protected() {
         let hash = crate::auth::store::hash_password("right");
@@ -179,7 +177,7 @@ mod tests {
             Value::text("@@plain@@ is only text here"),
             Value::Array(vec![secret(&[7; 40]), Value::Integer(1)]),
         ] {
-            assert!(unprotected_value(&value).is_none(), "{value:?}");
+            assert!(unprotected_value(&value).is_none());
         }
         for value in [
             Value::Password("@@plain@@pw".into()),
@@ -192,10 +190,9 @@ mod tests {
             Value::Array(vec![Value::Integer(1), Value::Password("pw".into())]),
             Value::Array(vec![Value::Array(vec![secret(b"short")])]),
         ] {
-            assert!(unprotected_value(&value).is_some(), "{value:?}");
+            assert!(unprotected_value(&value).is_some());
         }
     }
-
     #[test]
     fn the_error_names_the_column_and_not_the_value() {
         let entity = UnifiedEntity::new(
@@ -210,7 +207,7 @@ mod tests {
             )),
         );
         let error = ensure_protected("users", &entity).unwrap_err().to_string();
-        assert!(error.contains("'users.pw'"), "{error}");
-        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains("'users.pw'"));
+        assert!(!error.contains("hunter2"));
     }
 }

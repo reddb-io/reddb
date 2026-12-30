@@ -3,7 +3,6 @@ import assert from 'node:assert/strict'
 import { RedDB } from '../src/core/reddb.js'
 import { normalizeQueryParams } from '../src/core/serialization.js'
 import { decodeFrame, encodeQueryWithParams, Features, MessageKind, RedWireClient } from '../src/redwire-core.js'
-
 test('binary normalization preserves typed views and their exact wire values', () => {
   for (const value of [
     new Float32Array([0.25, -0, Infinity, -Infinity, NaN]),
@@ -23,7 +22,6 @@ test('binary normalization preserves typed views and their exact wire values', (
     assert.deepEqual(encodeQueryWithParams('SELECT $1', binary), encodeQueryWithParams('SELECT $1', json))
   }
 })
-
 test('detached typed views are rejected instead of becoming empty binary values', () => {
   for (const View of [Float32Array, Float64Array, Uint8Array]) {
     const value = new View(2)
@@ -32,7 +30,6 @@ test('detached typed views are rejected instead of becoming empty binary values'
     assert.throws(() => normalizeQueryParams([[value]], true), TypeError)
   }
 })
-
 test('out-of-bounds resizable views retain the existing validation and encoding', (context) => {
   if (!ArrayBuffer.prototype.resize) { context.skip('Resizable ArrayBuffer unavailable'); return }
   for (const View of [Float32Array, Float64Array, Uint8Array]) {
@@ -47,7 +44,6 @@ test('out-of-bounds resizable views retain the existing validation and encoding'
     }
   }
 })
-
 test('binary normalization retains validation, parameter spreading and exact scalar envelopes', () => {
   const values = [new Date(0), 9007199254740993n, null, true, 'text', { x: 1 }, [1, 2]]
   assert.deepEqual(normalizeQueryParams([values], true), normalizeQueryParams([values]))
@@ -56,7 +52,6 @@ test('binary normalization retains validation, parameter spreading and exact sca
     assert.throws(() => normalizeQueryParams([[value]], true), { code: 'UNSUPPORTED_PARAM' })
   }
 })
-
 test('RedDB query opts into binary parameters only for the RedWire transport', async () => {
   const vector = new Float32Array([0.5, 0.25])
   const bytes = Uint8Array.of(0, 255)
@@ -79,7 +74,6 @@ test('RedDB query opts into binary parameters only for the RedWire transport', a
   const transport = new RedWireClient({}, {}, '', 0)
   assert.equal(transport.binaryQueryParams, true)
 })
-
 test('mutating caller-owned typed views after query returns does not alter the sent request', async () => {
   const vector = new Float32Array([0.5, -0.25])
   const bytes = Uint8Array.of(0, 127, 255).subarray(1)

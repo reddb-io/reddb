@@ -102,7 +102,6 @@ impl ConnectionScheme {
             _ => None,
         }
     }
-
     pub fn uri_prefix(self) -> &'static str {
         match self {
             Self::Memory => "memory://",
@@ -120,7 +119,6 @@ impl ConnectionScheme {
             Self::Https => "https://",
         }
     }
-
     pub fn transport(self) -> &'static str {
         match self {
             Self::Memory => "embedded in-memory engine",
@@ -132,7 +130,6 @@ impl ConnectionScheme {
             Self::Http | Self::Https => "HTTP REST",
         }
     }
-
     pub fn mode(self) -> &'static str {
         match self {
             Self::Memory | Self::Temporary | Self::File => "embedded",
@@ -148,7 +145,6 @@ impl ConnectionScheme {
             | Self::Https => "remote",
         }
     }
-
     pub fn example(self) -> &'static str {
         match self {
             Self::Memory => "memory://",
@@ -166,7 +162,6 @@ impl ConnectionScheme {
             Self::Https => "https://db.example.com:443",
         }
     }
-
     pub fn notes(self) -> &'static str {
         match self {
             Self::Memory => "Process-local database backed by RAM.",
@@ -260,7 +255,6 @@ impl ConnectionAuth {
     pub fn bearer(token: impl Into<String>) -> Self {
         Self::Bearer(token.into())
     }
-
     pub fn is_bearer(&self) -> bool {
         matches!(self, Self::Bearer(_))
     }
@@ -322,7 +316,6 @@ pub fn parse_with_limits(
             "empty connection string",
         ));
     }
-
     if uri.len() > limits.max_uri_bytes {
         return Err(ParseError::new(
             ParseErrorKind::LimitExceeded,
@@ -335,14 +328,12 @@ pub fn parse_with_limits(
     }
     let normalised = apply_tls_param(normalise_scheme(uri))?;
     let uri = normalised.as_str();
-
     if uri == "memory://" || uri == "memory:" {
         return Ok(ConnectionTarget::Memory);
     }
     if uri == "tmp://" || uri == "tmp:" {
         return Ok(ConnectionTarget::Temporary);
     }
-
     if let Some(rest) = uri.strip_prefix("file://") {
         if rest.is_empty() {
             return Err(ParseError::new(
@@ -354,7 +345,6 @@ pub fn parse_with_limits(
             path: file_uri_path(rest),
         });
     }
-
     if let Some(cluster) = try_parse_grpc_cluster(uri, &limits)? {
         return Ok(cluster);
     }
@@ -371,12 +361,9 @@ pub fn parse_with_limits(
             ));
         }
     }
-
     let parsed = Url::parse(uri)
         .map_err(|e| ParseError::new(ParseErrorKind::InvalidUri, format!("{e}: {uri}")))?;
-
     enforce_query_param_limit(&parsed, &limits)?;
-
     match ConnectionScheme::from_uri_scheme(parsed.scheme()) {
         Some(ConnectionScheme::Red | ConnectionScheme::Reds) => {
             let host = parsed.host_str().ok_or_else(|| {
@@ -477,7 +464,6 @@ fn file_uri_path(path: &str) -> PathBuf {
     }
     PathBuf::from(path)
 }
-
 pub(crate) fn normalise_scheme(uri: &str) -> String {
     match uri.find(':') {
         Some(i) => {
@@ -497,7 +483,6 @@ pub(crate) fn normalise_scheme(uri: &str) -> String {
         None => uri.to_string(),
     }
 }
-
 pub(crate) fn apply_tls_param(uri: String) -> Result<String, ParseError> {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return Ok(uri);
@@ -565,7 +550,6 @@ pub(crate) fn apply_tls_param(uri: String) -> Result<String, ParseError> {
         _ => Ok(format!("{scheme}://{rest}")),
     }
 }
-
 fn auth_from_uri_userinfo(uri: &str) -> Result<ConnectionAuth, ParseError> {
     if matches!(uri, "memory://" | "memory:" | "tmp://" | "tmp:") || uri.starts_with("file://") {
         return Ok(ConnectionAuth::Anonymous);
@@ -602,12 +586,10 @@ fn auth_from_uri_userinfo(uri: &str) -> Result<ConnectionAuth, ParseError> {
         None => Ok(ConnectionAuth::ApiKey(username.to_string())),
     }
 }
-
 fn redact_connection_uri(uri: &str) -> String {
     let uri = redact_uri_userinfo(uri);
     redact_uri_query_secrets(&uri)
 }
-
 fn redact_uri_userinfo(uri: &str) -> String {
     let Some(scheme_end) = uri.find("://") else {
         return uri.to_string();
@@ -634,7 +616,6 @@ fn redact_uri_userinfo(uri: &str) -> String {
         &uri[authority_start + at..]
     )
 }
-
 fn redact_uri_query_secrets(uri: &str) -> String {
     let Some(query_start) = uri.find('?') else {
         return uri.to_string();
@@ -664,7 +645,6 @@ fn redact_uri_query_secrets(uri: &str) -> String {
     redacted.push_str(&uri[query_end..]);
     redacted
 }
-
 fn sensitive_query_name(raw: &str) -> bool {
     let mut decoded = Vec::with_capacity(raw.len());
     let bytes = raw.as_bytes();
@@ -708,7 +688,6 @@ fn sensitive_query_name(raw: &str) -> bool {
                 || normalized.ends_with("cert")
                 || normalized.ends_with("ca")))
 }
-
 fn enforce_query_param_limit(url: &Url, limits: &ConnStringLimits) -> Result<(), ParseError> {
     let Some(q) = url.query() else {
         return Ok(());
@@ -728,7 +707,6 @@ fn enforce_query_param_limit(url: &Url, limits: &ConnStringLimits) -> Result<(),
     }
     Ok(())
 }
-
 fn try_parse_grpc_cluster(
     uri: &str,
     limits: &ConnStringLimits,
@@ -740,7 +718,6 @@ fn try_parse_grpc_cluster(
     } else {
         return Ok(None);
     };
-
     let (host_part, query_part) = match rest.find('?') {
         Some(i) => (&rest[..i], Some(&rest[i + 1..])),
         None => (rest, None),
@@ -749,11 +726,9 @@ fn try_parse_grpc_cluster(
         .rsplit_once('@')
         .map(|(_, hosts)| hosts)
         .unwrap_or(host_part);
-
     if !host_part.contains(',') {
         return Ok(None);
     }
-
     let raw_count = host_part.split(',').count();
     if raw_count > limits.max_cluster_hosts {
         return Err(ParseError::new(
@@ -764,7 +739,6 @@ fn try_parse_grpc_cluster(
             ),
         ));
     }
-
     let mut endpoints: Vec<String> = Vec::with_capacity(raw_count);
     for raw in host_part.split(',') {
         let raw = raw.trim();
@@ -821,7 +795,6 @@ fn try_parse_grpc_cluster(
         }
         endpoints.push(format!("{endpoint_scheme}://{host}:{port}"));
     }
-
     if let Some(q) = query_part {
         let qcount = if q.is_empty() {
             0
@@ -838,7 +811,6 @@ fn try_parse_grpc_cluster(
             ));
         }
     }
-
     let force_primary = query_part
         .map(|q| {
             q.split('&').any(|kv| {
@@ -849,7 +821,6 @@ fn try_parse_grpc_cluster(
             })
         })
         .unwrap_or(false);
-
     let mut iter = endpoints.into_iter();
     let primary = iter.next().expect("split on ',' yields at least one entry");
     let replicas: Vec<String> = iter.collect();

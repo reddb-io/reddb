@@ -7,39 +7,37 @@ fn rt() -> RedDBRuntime {
 }
 
 fn field<'a>(row: &'a reddb::storage::query::unified::UnifiedRecord, name: &str) -> &'a Value {
-    row.get(name)
-        .unwrap_or_else(|| panic!("missing field {name}: {row:?}"))
+    row.get(name).unwrap_or_else(|| panic!("{name} {row:?}"))
 }
 
 fn text(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> String {
     match field(row, name) {
         Value::Text(value) => value.to_string(),
-        other => panic!("expected text field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn integer(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> i64 {
     match field(row, name) {
         Value::Integer(value) => *value,
-        other => panic!("expected integer field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn boolean(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) -> bool {
     match field(row, name) {
         Value::Boolean(value) => *value,
-        other => panic!("expected boolean field {name}, got {other:?}"),
+        other => panic!("{name} {other:?}"),
     }
 }
 
 fn null(row: &reddb::storage::query::unified::UnifiedRecord, name: &str) {
-    assert_eq!(field(row, name), &Value::Null, "expected null field {name}");
+    assert_eq!(field(row, name), &Value::Null);
 }
 
 #[test]
 fn config_create_update_rotate_history_and_tombstone_delete() {
     let rt = rt();
-
     let created = rt.exec("PUT CONFIG app_settings theme = 'dark'");
     let row = &created.result.records[0];
     assert_eq!(text(row, "collection"), "app_settings");
@@ -47,13 +45,10 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
     assert_eq!(integer(row, "version"), 1);
     null(row, "value_type");
     null(row, "schema_version");
-
     let updated = rt.exec("PUT CONFIG app_settings theme = 'light'");
     assert_eq!(integer(&updated.result.records[0], "version"), 2);
-
     let rotated = rt.exec("ROTATE CONFIG app_settings theme = 'blue'");
     assert_eq!(integer(&rotated.result.records[0], "version"), 3);
-
     let current = rt.exec("GET CONFIG app_settings theme");
     let row = &current.result.records[0];
     assert_eq!(field(row, "value"), &Value::text("blue"));
@@ -62,7 +57,6 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
     null(row, "schema_version");
     assert!(!boolean(row, "tombstone"));
     assert_eq!(field(row, "tags"), &Value::Null);
-
     let history = rt.exec("HISTORY CONFIG app_settings theme");
     assert_eq!(history.result.records.len(), 3);
     assert_eq!(integer(&history.result.records[0], "version"), 1);
@@ -77,10 +71,8 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
         field(&history.result.records[2], "value"),
         &Value::text("blue")
     );
-
     let deleted = rt.exec("DELETE CONFIG app_settings theme");
     assert_eq!(integer(&deleted.result.records[0], "version"), 4);
-
     let current = rt.exec("GET CONFIG app_settings theme");
     let row = &current.result.records[0];
     assert_eq!(field(row, "value"), &Value::Null);
@@ -88,7 +80,6 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
     null(row, "value_type");
     null(row, "schema_version");
     assert!(boolean(row, "tombstone"));
-
     let history = rt.exec("HISTORY CONFIG app_settings theme");
     assert_eq!(history.result.records.len(), 4);
     let tombstone = &history.result.records[3];
@@ -101,28 +92,23 @@ fn config_create_update_rotate_history_and_tombstone_delete() {
 #[test]
 fn config_schema_type_is_validated_and_versioned() {
     let rt = rt();
-
     let created = rt.exec("PUT CONFIG app_settings feature_flag = true TYPE bool");
     let row = &created.result.records[0];
     assert_eq!(text(row, "value_type"), "bool");
     assert_eq!(integer(row, "schema_version"), 1);
-
     let err = rt
         .exec_err("ROTATE CONFIG app_settings feature_flag = 'yes'")
         .to_string();
-    assert!(err.contains("type mismatch"), "{err}");
-
+    assert!(err.contains("type mismatch"));
     let changed = rt.exec("ROTATE CONFIG app_settings feature_flag = 'enabled' TYPE string");
     let row = &changed.result.records[0];
     assert_eq!(text(row, "value_type"), "string");
     assert_eq!(integer(row, "schema_version"), 2);
-
     let current = rt.exec("GET CONFIG app_settings feature_flag");
     let row = &current.result.records[0];
     assert_eq!(field(row, "value"), &Value::text("enabled"));
     assert_eq!(text(row, "value_type"), "string");
     assert_eq!(integer(row, "schema_version"), 2);
-
     let history = rt.exec("HISTORY CONFIG app_settings feature_flag");
     assert_eq!(history.result.records.len(), 2);
     assert_eq!(text(&history.result.records[0], "value_type"), "bool");
@@ -134,7 +120,6 @@ fn config_schema_type_is_validated_and_versioned() {
 #[test]
 fn config_accepts_supported_schema_types_but_plain_kv_stays_schemaless() {
     let rt = rt();
-
     for sql in [
         "PUT CONFIG typed bool_value = false WITH TYPE bool",
         "PUT CONFIG typed int_value = 42 WITH TYPE int",
@@ -145,12 +130,10 @@ fn config_accepts_supported_schema_types_but_plain_kv_stays_schemaless() {
     ] {
         rt.exec(sql);
     }
-
     let err = rt
         .exec_err("PUT CONFIG typed url_value = 'not-a-url' WITH TYPE url")
         .to_string();
-    assert!(err.contains("type mismatch"), "{err}");
-
+    assert!(err.contains("type mismatch"));
     rt.exec("PUT CONFIG typed flexible = 1");
     rt.exec("ROTATE CONFIG typed flexible = 'now text'");
     let current = rt.exec("GET CONFIG typed flexible");
@@ -158,7 +141,6 @@ fn config_accepts_supported_schema_types_but_plain_kv_stays_schemaless() {
     assert_eq!(field(row, "value"), &Value::text("now text"));
     null(row, "value_type");
     null(row, "schema_version");
-
     rt.exec("KV PUT normal_key = 'free text'");
     rt.exec("KV PUT normal_key = 99");
 }
@@ -166,7 +148,6 @@ fn config_accepts_supported_schema_types_but_plain_kv_stays_schemaless() {
 #[test]
 fn config_rejects_kv_only_volatility_operations() {
     let rt = rt();
-
     for sql in [
         "PUT CONFIG app_settings ttl_key = 'v' EXPIRE 1 s",
         "ROTATE CONFIG app_settings ttl_key = 'v2' TTL 10",
@@ -176,18 +157,16 @@ fn config_rejects_kv_only_volatility_operations() {
         "INVALIDATE CONFIG app_settings ttl_key",
     ] {
         let err = rt.execute_query(sql).expect_err(sql).to_string();
-        assert!(err.contains("INVALID_OPERATION"), "{sql}: {err}");
+        assert!(err.contains("INVALID_OPERATION"));
     }
 }
 
 #[test]
 fn config_history_is_bounded() {
     let rt = rt();
-
     for version in 1..=18 {
         rt.exec(&format!("ROTATE CONFIG app_settings bounded = {version}"));
     }
-
     let history = rt.exec("HISTORY CONFIG app_settings bounded");
     assert_eq!(history.result.records.len(), 16);
     assert_eq!(integer(&history.result.records[0], "version"), 3);
@@ -204,10 +183,10 @@ fn a_setting_in_single_quotes_is_refused_and_not_ignored() {
     ] {
         let error = rt.execute_query(statement).expect_err(statement);
         let error = error.to_string();
-        assert!(error.contains("SET CONFIG app.color"), "{error}");
+        assert!(error.contains("SET CONFIG app.color"));
     }
     let shown = rt.exec("SHOW CONFIG app.color");
     let shown = format!("{:?}", shown.result.records);
-    assert!(shown.contains("blue"), "{shown}");
+    assert!(shown.contains("blue"));
     rt.exec("PUT CONFIG app_settings 'theme' = 'dark'");
 }

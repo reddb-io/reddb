@@ -38,11 +38,9 @@ impl QueueSubscriptionState {
             cancel_notify: Notify::new(),
         }
     }
-
     fn available_credits(&self) -> u32 {
         self.credits.load(Ordering::Acquire)
     }
-
     fn consume_credits(&self, n: u32) {
         let _ = self
             .credits
@@ -50,7 +48,6 @@ impl QueueSubscriptionState {
                 Some(cur.saturating_sub(n))
             });
     }
-
     fn refill_credits(&self, add: u32) {
         if add == 0 {
             return;
@@ -62,11 +59,9 @@ impl QueueSubscriptionState {
             });
         self.credit_notify.notify_one();
     }
-
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
-
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.cancel_notify.notify_waiters();
@@ -82,7 +77,6 @@ impl QueueSubscriptionRegistry {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
     pub(crate) fn register(
         &self,
         stream_id: u16,
@@ -96,7 +90,6 @@ impl QueueSubscriptionRegistry {
         map.insert(stream_id, Arc::clone(&state));
         Some(state)
     }
-
     pub(crate) fn refill_credits(&self, stream_id: u16, count: u32) {
         if stream_id == 0 || count == 0 {
             return;
@@ -105,7 +98,6 @@ impl QueueSubscriptionRegistry {
             state.refill_credits(count);
         }
     }
-
     pub(crate) fn cancel(&self, stream_id: u16) -> bool {
         if let Some(state) = self.active.lock().remove(&stream_id) {
             state.cancel();
@@ -114,7 +106,6 @@ impl QueueSubscriptionRegistry {
             false
         }
     }
-
     pub(crate) fn remove(&self, stream_id: u16) {
         self.active.lock().remove(&stream_id);
     }
@@ -162,13 +153,11 @@ fn queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         BinaryQueueSide::Right => QueueSide::Right,
         BinaryQueueSide::Left => QueueSide::Left,
     };
-
     #[cfg(not(target_family = "wasm"))]
     let is_clustered = runtime.cluster_coordinator().is_some();
     #[cfg(target_family = "wasm")]
     let is_clustered = false;
     let notify_queue = is_clustered.then(|| req.queue.clone());
-
     let sql_owned;
     let raw_sql: &str = if !is_clustered {
         if req.payloads.len() == 1 {
@@ -205,7 +194,6 @@ fn queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
         }
         &sql_owned
     };
-
     let mut values: Vec<Value> = req
         .payloads
         .into_iter()
@@ -231,7 +219,6 @@ fn queue_push(runtime: &RedDBRuntime, frame: &Frame) -> Frame {
             available: None,
         })
     };
-
     let result = match runtime.execute_prepared_query_clustered(raw_sql, expr) {
         Ok(res) => res,
         Err(err) => {
@@ -272,12 +259,10 @@ fn queue_ack(runtime: &RedDBRuntime, frame: &Frame, subs: &QueueSubscriptionRegi
         Err(err) => return build_error_frame_lossy(frame.correlation_id, &err.to_string()),
     };
     let count = req.message_ids.len() as u16;
-
     #[cfg(not(target_family = "wasm"))]
     let is_clustered = runtime.cluster_coordinator().is_some();
     #[cfg(target_family = "wasm")]
     let is_clustered = false;
-
     let id_strings: Vec<String> = req.message_ids.iter().map(|id| id.to_string()).collect();
     let sql_owned;
     let raw_sql: &str = if !is_clustered {
@@ -294,13 +279,11 @@ fn queue_ack(runtime: &RedDBRuntime, frame: &Frame, subs: &QueueSubscriptionRegi
         );
         &sql_owned
     };
-
     let expr = QueryExpr::QueueCommand(QueueCommand::AckBatch {
         queue: req.queue,
         group: req.group,
         message_ids: id_strings,
     });
-
     let acknowledged = runtime.execute_prepared_query_clustered(raw_sql, expr);
     let stored = matches!(
         acknowledged,
@@ -315,7 +298,6 @@ fn queue_ack(runtime: &RedDBRuntime, frame: &Frame, subs: &QueueSubscriptionRegi
             &crate::api::client_facing_message(&err),
         );
     }
-
     let mut reply = build_dispatch_reply_frame(
         frame.correlation_id,
         MessageKind::BulkOk,
@@ -345,7 +327,6 @@ pub(crate) async fn run_queue_subscribe_task(
         }
         return;
     }
-
     let req = match decode_queue_subscribe(&frame.payload) {
         Ok(req) => req,
         Err(err) => {
@@ -360,7 +341,6 @@ pub(crate) async fn run_queue_subscribe_task(
             return;
         }
     };
-
     let (resolved_group, wait_scope) = match runtime
         .redwire_queue_subscribe_resolve(
             &req.queue,
@@ -384,7 +364,6 @@ pub(crate) async fn run_queue_subscribe_task(
             return;
         }
     };
-
     let Some(state) = subs.register(sid, req.prefetch_credits) else {
         if let Ok(ef) = qw::build_queue_wait_error_frame(
             corr_id,
@@ -407,7 +386,6 @@ pub(crate) async fn run_queue_subscribe_task(
             return;
         }
     }
-
     let registry = runtime.queue_wait_registry();
     let max_batch = usize::from(req.max_batch).clamp(1, 256);
     #[cfg(not(target_family = "wasm"))]
@@ -423,12 +401,10 @@ pub(crate) async fn run_queue_subscribe_task(
             &crate::api::client_facing_message(&err),
         )
     };
-
     loop {
         if state.is_cancelled() || registry.is_cancelled() {
             break;
         }
-
         let credits = state.available_credits();
         if credits == 0 {
             let credit_fut = state.credit_notify.notified();
@@ -482,7 +458,6 @@ pub(crate) async fn run_queue_subscribe_task(
                 return;
             }
         };
-
         if !delivered.is_empty() {
             consecutive_empty = 0;
             let count = delivered.len() as u32;
@@ -529,7 +504,6 @@ pub(crate) async fn run_queue_subscribe_task(
             }
             None => Instant::now() + max_park,
         };
-
         let cancel_fut = state.cancel_notify.notified();
         tokio::pin!(cancel_fut);
         if state.is_cancelled() {
@@ -546,7 +520,6 @@ pub(crate) async fn run_queue_subscribe_task(
             _ = &mut cancel_fut => break,
         }
     }
-
     subs.remove(sid);
     if let Ok(end) = build_stream_frame(
         corr_id,
@@ -571,47 +544,42 @@ mod tests {
     };
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
-
     async fn connect_anonymous(addr: std::net::SocketAddr) -> TcpStream {
-        let mut s = TcpStream::connect(addr).await.expect("connect");
-        s.write_all(&[REDWIRE_MAGIC, 0x01]).await.expect("magic");
-        let hello = build_client_hello_frame(1, ["anonymous"], 0, None).expect("hello");
-        s.write_all(&encode_frame(&hello))
-            .await
-            .expect("send hello");
-        let ack = read_frame_async(&mut s).await.expect("hello ack");
+        let mut s = TcpStream::connect(addr).await.expect("");
+        s.write_all(&[REDWIRE_MAGIC, 0x01]).await.expect("");
+        let hello = build_client_hello_frame(1, ["anonymous"], 0, None).expect("");
+        s.write_all(&encode_frame(&hello)).await.expect("");
+        let ack = read_frame_async(&mut s).await.expect("");
         assert_eq!(ack.kind, MessageKind::HelloAck);
         let auth = build_request_frame(
             2,
             MessageKind::AuthResponse,
             build_auth_response_anonymous_payload(),
         )
-        .expect("auth");
-        s.write_all(&encode_frame(&auth)).await.expect("send auth");
-        let auth_ok = read_frame_async(&mut s).await.expect("auth ok");
+        .expect("");
+        s.write_all(&encode_frame(&auth)).await.expect("");
+        let auth_ok = read_frame_async(&mut s).await.expect("");
         assert_eq!(auth_ok.kind, MessageKind::AuthOk);
         s
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn redwire_binary_queue_push_credit_subscribe_ack_refill_and_cancel() {
-        let rt = Arc::new(RedDBRuntime::in_memory().expect("rt"));
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+        let rt = Arc::new(RedDBRuntime::mem());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+        let addr = listener.local_addr().expect("");
         let rt_srv = Arc::clone(&rt);
         let server = tokio::spawn(async move {
             let _ = start_redwire_listener_on(listener, rt_srv).await;
         });
-
         let mut client = connect_anonymous(addr).await;
         for (cid, sql) in [
             (10, "CREATE QUEUE qstream LEASE_DURABILITY VOLATILE"),
             (11, "QUEUE GROUP CREATE qstream workers"),
         ] {
-            let f = build_query_frame(cid, sql).expect("query");
-            client.write_all(&encode_frame(&f)).await.expect("write");
-            let r = read_frame_async(&mut client).await.expect("reply");
-            assert_eq!(r.kind, MessageKind::Result, "sql failed: {sql}");
+            let f = build_query_frame(cid, sql).expect("");
+            client.write_all(&encode_frame(&f)).await.expect("");
+            let r = read_frame_async(&mut client).await.expect("");
+            assert_eq!(r.kind, MessageKind::Result);
         }
         let push_payload = encode_queue_push(&QueuePushRequest {
             queue: "qstream".into(),
@@ -620,16 +588,15 @@ mod tests {
                 .map(|i| BinaryQueuePayload::Text(format!("job-{i}")))
                 .collect(),
         })
-        .expect("encode push");
-        let push_frame =
-            build_request_frame(12, MessageKind::QueuePush, push_payload).expect("push frame");
+        .expect("");
+        let push_frame = build_request_frame(12, MessageKind::QueuePush, push_payload).expect("");
         client
             .write_all(&encode_frame(&push_frame))
             .await
-            .expect("send push");
-        let push_ok = read_frame_async(&mut client).await.expect("push ok");
+            .expect("");
+        let push_ok = read_frame_async(&mut client).await.expect("");
         assert_eq!(push_ok.kind, MessageKind::BulkOk);
-        let pushed_ids = decode_queue_push_ok(&push_ok.payload).expect("decode ids");
+        let pushed_ids = decode_queue_push_ok(&push_ok.payload).expect("");
         assert_eq!(pushed_ids.len(), 6);
         let sub_payload = encode_queue_subscribe(&QueueSubscribeRequest {
             queue: "qstream".into(),
@@ -638,32 +605,26 @@ mod tests {
             prefetch_credits: 4,
             max_batch: 2,
         })
-        .expect("encode sub");
+        .expect("");
         let sub_frame =
-            build_stream_frame(13, 7, MessageKind::QueueSubscribe, sub_payload).expect("sub frame");
-        client
-            .write_all(&encode_frame(&sub_frame))
-            .await
-            .expect("send sub");
-
-        let open_ack = read_frame_async(&mut client).await.expect("open ack");
+            build_stream_frame(13, 7, MessageKind::QueueSubscribe, sub_payload).expect("");
+        client.write_all(&encode_frame(&sub_frame)).await.expect("");
+        let open_ack = read_frame_async(&mut client).await.expect("");
         assert_eq!(open_ack.kind, MessageKind::OpenAck);
         assert_eq!(open_ack.stream_id, 7);
-        let b1 = read_frame_async(&mut client).await.expect("batch 1");
+        let b1 = read_frame_async(&mut client).await.expect("");
         assert_eq!(b1.kind, MessageKind::QueueEventPush);
         assert_eq!(b1.stream_id, 7);
-        let msgs1 = decode_queue_push_batch_event(&b1.payload).expect("decode b1");
+        let msgs1 = decode_queue_push_batch_event(&b1.payload).expect("");
         assert_eq!(msgs1.len(), 2);
-
-        let b2 = read_frame_async(&mut client).await.expect("batch 2");
+        let b2 = read_frame_async(&mut client).await.expect("");
         assert_eq!(b2.kind, MessageKind::QueueEventPush);
-        let msgs2 = decode_queue_push_batch_event(&b2.payload).expect("decode b2");
+        let msgs2 = decode_queue_push_batch_event(&b2.payload).expect("");
         assert_eq!(msgs2.len(), 2);
         assert!(
             tokio::time::timeout(Duration::from_millis(80), read_frame_async(&mut client))
                 .await
-                .is_err(),
-            "subscription must respect zero prefetch credits"
+                .is_err()
         );
         let ack_ids: Vec<u64> = msgs1
             .iter()
@@ -676,41 +637,36 @@ mod tests {
             message_ids: ack_ids,
             auto_refill_credits: true,
         })
-        .expect("encode ack");
-        let ack_frame =
-            build_stream_frame(14, 7, MessageKind::QueueAck, ack_payload).expect("ack frame");
-        client
-            .write_all(&encode_frame(&ack_frame))
-            .await
-            .expect("send ack");
+        .expect("");
+        let ack_frame = build_stream_frame(14, 7, MessageKind::QueueAck, ack_payload).expect("");
+        client.write_all(&encode_frame(&ack_frame)).await.expect("");
         let mut got_ack_ok = false;
         let mut msgs3 = Vec::new();
         for _ in 0..2 {
             let f = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut client))
                 .await
-                .expect("timely reply/push")
-                .expect("frame");
+                .expect("")
+                .expect("");
             match f.kind {
                 MessageKind::BulkOk => {
-                    assert_eq!(decode_queue_ack_ok(&f.payload).expect("ack ok"), 4);
+                    assert_eq!(decode_queue_ack_ok(&f.payload).expect(""), 4);
                     got_ack_ok = true;
                 }
                 MessageKind::QueueEventPush => {
-                    msgs3 = decode_queue_push_batch_event(&f.payload).expect("decode b3");
+                    msgs3 = decode_queue_push_batch_event(&f.payload).expect("");
                 }
-                other => panic!("unexpected frame: {other:?}"),
+                other => panic!("{other:?}"),
             }
         }
         assert!(got_ack_ok);
         assert_eq!(msgs3.len(), 2);
-
         let all_payloads: Vec<String> = msgs1
             .iter()
             .chain(msgs2.iter())
             .chain(msgs3.iter())
             .map(|m| match &m.payload {
                 BinaryQueuePayload::Text(s) => s.clone(),
-                other => panic!("unexpected payload: {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect();
         assert_eq!(
@@ -727,29 +683,20 @@ mod tests {
                 message_ids: msgs3.iter().map(|m| m.message_id).collect(),
                 auto_refill_credits: false,
             })
-            .expect("ack2"),
+            .expect(""),
         )
-        .expect("ack2 frame");
-        client
-            .write_all(&encode_frame(&ack2))
-            .await
-            .expect("send ack2");
-        let ack2_ok = read_frame_async(&mut client).await.expect("ack2 ok");
+        .expect("");
+        client.write_all(&encode_frame(&ack2)).await.expect("");
+        let ack2_ok = read_frame_async(&mut client).await.expect("");
         assert_eq!(ack2_ok.kind, MessageKind::BulkOk);
-
-        let cancel =
-            build_stream_frame(16, 7, MessageKind::StreamCancel, Vec::new()).expect("cancel");
-        client
-            .write_all(&encode_frame(&cancel))
-            .await
-            .expect("send cancel");
+        let cancel = build_stream_frame(16, 7, MessageKind::StreamCancel, Vec::new()).expect("");
+        client.write_all(&encode_frame(&cancel)).await.expect("");
         let end = tokio::time::timeout(Duration::from_secs(3), read_frame_async(&mut client))
             .await
-            .expect("stream end")
-            .expect("frame");
+            .expect("")
+            .expect("");
         assert_eq!(end.kind, MessageKind::StreamEnd);
         assert_eq!(end.stream_id, 7);
-
         let len_res = rt.exec("QUEUE LEN qstream");
         assert_eq!(
             len_res.result.records[0].get("len"),
@@ -757,7 +704,6 @@ mod tests {
         );
         server.abort();
     }
-
     #[test]
     fn clustered_wait_poll_interval_scales_smoothly_and_caps_at_50ms() {
         use crate::runtime::impl_queue::clustered_wait_poll_interval;
@@ -773,20 +719,16 @@ mod tests {
             Duration::from_millis(50)
         );
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn queue_read_count_zero_validates_group_without_claiming_messages() {
-        let rt = Arc::new(RedDBRuntime::in_memory().expect("rt"));
+        let rt = Arc::new(RedDBRuntime::mem());
         rt.exec("CREATE QUEUE qzero LEASE_DURABILITY VOLATILE");
         rt.exec("QUEUE GROUP CREATE qzero workers");
         rt.exec("QUEUE PUSH qzero 'stay-ready'");
         let probe = rt.exec("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 0");
         assert!(probe.result.records.is_empty());
         let err = rt.exec_err("QUEUE READ qzero GROUP missing_grp CONSUMER c0 COUNT 0");
-        assert!(
-            err.to_string().contains("missing_grp"),
-            "unexpected error: {err}"
-        );
+        assert!(err.to_string().contains("missing_grp"));
         let real = rt.exec("QUEUE READ qzero GROUP workers CONSUMER c0 COUNT 1");
         assert_eq!(real.result.records.len(), 1);
     }

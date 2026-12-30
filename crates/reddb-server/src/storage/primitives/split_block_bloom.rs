@@ -76,7 +76,6 @@ impl SplitBlockBloom {
         }
         true
     }
-
     pub(crate) fn compact(&mut self) {
         let original_len = self.blocks.len();
         while self.blocks.len() > 1 {
@@ -106,15 +105,12 @@ impl SplitBlockBloom {
             self.blocks.shrink_to_fit();
         }
     }
-
     pub fn num_blocks(&self) -> usize {
         self.blocks.len()
     }
-
     pub fn byte_size(&self) -> usize {
         self.blocks.len() * 32
     }
-
     pub fn union_inplace(&mut self, other: &SplitBlockBloom) -> bool {
         if self.blocks.len() != other.blocks.len() {
             return false;
@@ -126,7 +122,6 @@ impl SplitBlockBloom {
         }
         true
     }
-
     pub fn fill_ratio(&self) -> f64 {
         let total_words = self.blocks.len() * 8;
         if total_words == 0 {
@@ -140,7 +135,6 @@ impl SplitBlockBloom {
             .count();
         filled_words as f64 / total_words as f64
     }
-
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(4 + self.blocks.len() * 32);
         out.extend_from_slice(&(self.blocks.len() as u32).to_le_bytes());
@@ -151,7 +145,6 @@ impl SplitBlockBloom {
         }
         out
     }
-
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         if bytes.len() < 4 {
             return None;
@@ -212,7 +205,6 @@ pub fn hash_value_u32(v: &reddb_types::Value) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_insert_then_probe() {
         let mut bloom = SplitBlockBloom::with_capacity(100);
@@ -220,10 +212,9 @@ mod tests {
             bloom.insert(i);
         }
         for i in 0u32..100 {
-            assert!(bloom.probe(i), "false negative for key {i}");
+            assert!(bloom.probe(i));
         }
     }
-
     #[test]
     fn test_absent_key_may_return_false() {
         let mut bloom = SplitBlockBloom::with_capacity(1000);
@@ -231,10 +222,9 @@ mod tests {
             bloom.insert(i * 2);
         }
         for i in 0u32..1000 {
-            assert!(bloom.probe(i * 2), "false negative for key {}", i * 2);
+            assert!(bloom.probe(i * 2));
         }
     }
-
     #[test]
     fn to_bytes_from_bytes_round_trips_and_keeps_no_false_negatives() {
         let mut bloom = SplitBlockBloom::with_capacity(500);
@@ -242,13 +232,12 @@ mod tests {
             bloom.insert(i.wrapping_mul(2_654_435_761));
         }
         let blob = bloom.to_bytes();
-        let restored = SplitBlockBloom::from_bytes(&blob).expect("round-trips");
+        let restored = SplitBlockBloom::from_bytes(&blob).expect("");
         assert_eq!(restored, bloom);
         for i in 0u32..500 {
             assert!(restored.probe(i.wrapping_mul(2_654_435_761)));
         }
     }
-
     #[test]
     fn compact_preserves_keys_and_serialized_routing() {
         for distinct in [1u64, 4, 16, 64, 128, 200, 255, 256] {
@@ -259,7 +248,7 @@ mod tests {
             let original_size = bloom.byte_size();
             bloom.compact();
             assert!(bloom.byte_size() < original_size);
-            let restored = SplitBlockBloom::from_bytes(&bloom.to_bytes()).expect("compacted bloom");
+            let restored = SplitBlockBloom::from_bytes(&bloom.to_bytes()).expect("");
             for value in 0..distinct {
                 assert!(restored.probe(hash_bytes_u32(&value.to_le_bytes())));
             }
@@ -268,7 +257,6 @@ mod tests {
             assert_eq!(bloom, compacted);
         }
     }
-
     #[test]
     fn compact_preserves_byte_key_routing_and_dense_filters() {
         let mut sparse = SplitBlockBloom::with_capacity(8192);
@@ -276,24 +264,18 @@ mod tests {
             sparse.insert_bytes(&value.to_le_bytes());
         }
         sparse.compact();
-        let restored =
-            SplitBlockBloom::from_bytes(&sparse.to_bytes()).expect("compacted byte bloom");
+        let restored = SplitBlockBloom::from_bytes(&sparse.to_bytes()).expect("");
         for value in 0u64..16 {
             assert!(restored.probe_bytes(&value.to_le_bytes()));
         }
-
         let mut dense = SplitBlockBloom::with_capacity(128);
         for value in 0u64..128 {
             dense.insert(hash_bytes_u32(&value.to_le_bytes()));
         }
         let original = dense.clone();
         dense.compact();
-        assert_eq!(
-            dense, original,
-            "dense filters should not pay for a rebuild"
-        );
+        assert_eq!(dense, original);
     }
-
     #[test]
     fn from_bytes_rejects_truncated_or_non_power_of_two() {
         assert!(SplitBlockBloom::from_bytes(&[]).is_none());
@@ -301,14 +283,12 @@ mod tests {
         assert!(SplitBlockBloom::from_bytes(&3u32.to_le_bytes()).is_none());
         assert!(SplitBlockBloom::from_bytes(&2u32.to_le_bytes()).is_none());
     }
-
     #[test]
     fn hash_bytes_u32_is_stable_across_calls() {
         let a = hash_bytes_u32(&7u64.to_le_bytes());
         let b = hash_bytes_u32(&7u64.to_le_bytes());
         assert_eq!(a, b);
     }
-
     #[test]
     fn test_false_positive_rate_approximately_one_percent() {
         const N: usize = 10_000;
@@ -324,9 +304,8 @@ mod tests {
             }
         }
         let fpr = fp as f64 / probes as f64;
-        assert!(fpr < 0.05, "FPR too high: {fpr:.3}");
+        assert!(fpr < 0.05);
     }
-
     #[test]
     fn insert_bytes_has_no_false_negatives() {
         const N: usize = 10_000;
@@ -335,13 +314,9 @@ mod tests {
             bloom.insert_bytes(&byte_key(i));
         }
         for i in 0..N as u64 {
-            assert!(
-                bloom.probe_bytes(&byte_key(i)),
-                "false negative for key {i}"
-            );
+            assert!(bloom.probe_bytes(&byte_key(i)));
         }
     }
-
     #[test]
     fn insert_bytes_false_positive_rate_stays_below_two_percent() {
         const N: usize = 10_000;
@@ -357,9 +332,8 @@ mod tests {
             }
         }
         let fpr = fp as f64 / probes as f64;
-        assert!(fpr < 0.02, "FPR too high: {fpr:.3}");
+        assert!(fpr < 0.02);
     }
-
     #[test]
     fn bytes_round_trip_keeps_no_false_negatives() {
         const N: usize = 10_000;
@@ -368,16 +342,12 @@ mod tests {
             bloom.insert_bytes(&byte_key(i));
         }
         let blob = bloom.to_bytes();
-        let restored = SplitBlockBloom::from_bytes(&blob).expect("round-trips");
+        let restored = SplitBlockBloom::from_bytes(&blob).expect("");
         assert_eq!(restored, bloom);
         for i in 0..N as u64 {
-            assert!(
-                restored.probe_bytes(&byte_key(i)),
-                "false negative for key {i}"
-            );
+            assert!(restored.probe_bytes(&byte_key(i)));
         }
     }
-
     #[test]
     fn bytes_hashing_agrees_across_filters() {
         const N: usize = 10_000;
@@ -392,30 +362,25 @@ mod tests {
         for i in 0..N as u64 {
             let key = byte_key(i);
             assert_eq!(a.probe_bytes(&key), b.probe_bytes(&key));
-            assert!(a.probe_bytes(&key), "false negative for key {i}");
+            assert!(a.probe_bytes(&key));
         }
     }
-
     #[test]
     fn union_inplace_merges_matching_block_counts() {
         let mut a = SplitBlockBloom::with_capacity(1024);
         let mut b = SplitBlockBloom::with_capacity(1024);
         a.insert_bytes(b"one");
         b.insert_bytes(b"two");
-
         assert!(a.union_inplace(&b));
         assert!(a.probe_bytes(b"one"));
         assert!(a.probe_bytes(b"two"));
     }
-
     #[test]
     fn union_inplace_rejects_mismatched_block_counts() {
         let mut a = SplitBlockBloom::with_capacity(1024);
         let b = SplitBlockBloom::with_capacity(4096);
-
         assert!(!a.union_inplace(&b));
     }
-
     fn byte_key(i: u64) -> [u8; 16] {
         let mut key = [0u8; 16];
         key[..8].copy_from_slice(&i.to_le_bytes());

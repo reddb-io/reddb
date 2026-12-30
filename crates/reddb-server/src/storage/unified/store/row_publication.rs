@@ -25,9 +25,7 @@ pub(crate) trait RowRecords: Send + Sync {
         actions: DeferredStoreWalActions,
         rows: &[RecordedRows],
     ) -> Result<u64, StoreError>;
-
     fn together(&self) -> bool;
-
     fn logged(&self, rows: Vec<PublishedRow>, last_lsn: u64);
 }
 
@@ -102,7 +100,6 @@ impl UnifiedStore {
         let stripes = &self.row_publications.counter_generations;
         &stripes[hash.finish() as usize % stripes.len()].0
     }
-
     pub(crate) fn read_keyed<T>(
         &self,
         collection: &str,
@@ -127,7 +124,6 @@ impl UnifiedStore {
         let _publication = self.vault_publication_lock.lock();
         read()
     }
-
     pub(crate) fn can_group_same_table_updates(&self) -> bool {
         #[cfg(test)]
         if super::commit_bench::SERIAL_POINT_UPDATES.load(Ordering::Relaxed) {
@@ -135,7 +131,6 @@ impl UnifiedStore {
         }
         self.can_group_row_updates()
     }
-
     pub(crate) fn can_group_row_updates(&self) -> bool {
         #[cfg(test)]
         if super::commit_bench::legacy_updates() {
@@ -147,7 +142,6 @@ impl UnifiedStore {
             && !Self::deferred_store_wal_capture_active()
             && !self.vault_publication_lock.is_owned_by_current_thread()
     }
-
     pub(crate) fn publish_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         assert!(!Self::deferred_store_wal_capture_active());
         self.validate_row_publication(&rows)?;
@@ -160,7 +154,6 @@ impl UnifiedStore {
         let bytes = self.row_publication_bytes(&rows)?;
         self.enqueue_row_preparation(Box::new(move |_, _, _| Ok(rows)), bytes, false)
     }
-
     pub(crate) fn prepare_and_publish_rows<T: Send + 'static>(
         &self,
         prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T), StoreError>
@@ -169,7 +162,6 @@ impl UnifiedStore {
     ) -> Result<T, StoreError> {
         self.prepare_rows(false, move |store, previous, _| prepare(store, previous))
     }
-
     pub(crate) fn prepare_and_publish_queue_rows<T: Send + 'static>(
         &self,
         prepare: impl FnOnce(&UnifiedStore, &[RowPublication]) -> Result<(RowPublication, T), StoreError>
@@ -178,16 +170,13 @@ impl UnifiedStore {
     ) -> Result<T, StoreError> {
         self.prepare_rows(true, move |store, previous, _| prepare(store, previous))
     }
-
     pub(crate) fn publish_queue_rows(&self, rows: RowPublication) -> Result<(), StoreError> {
         self.prepare_and_publish_queue_rows(move |_, _| Ok((rows, ())))
     }
-
     #[cfg(test)]
     pub(crate) fn test_row_groups(&self) -> usize {
         self.row_publications.state.lock().groups
     }
-
     pub(crate) fn prepare_queue_rows_with_discard<T: Send + 'static>(
         &self,
         prepare: impl FnOnce(
@@ -200,7 +189,6 @@ impl UnifiedStore {
     ) -> Result<T, StoreError> {
         self.prepare_rows(true, prepare)
     }
-
     fn prepare_rows<T: Send + 'static>(
         &self,
         early: bool,
@@ -229,7 +217,6 @@ impl UnifiedStore {
             .expect("successful preparation produces a result");
         Ok(value)
     }
-
     fn row_publication_bytes(&self, rows: &RowPublication) -> Result<u64, StoreError> {
         let estimate_entity =
             |collection: &str, entity: &UnifiedEntity, has_metadata: bool| -> u64 {
@@ -265,7 +252,6 @@ impl UnifiedStore {
         }
         Ok(bytes)
     }
-
     fn validate_row_publication(&self, rows: &RowPublication) -> Result<(), StoreError> {
         for (collection, entity, _) in rows.inserts.iter().chain(&rows.replacements) {
             super::config_keys::validate_config_entity(collection, entity)?;
@@ -286,7 +272,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn enqueue_row_preparation(
         &self,
         prepare: RowPreparation,
@@ -443,14 +428,12 @@ impl UnifiedStore {
             }
         }
     }
-
     fn can_wait_without_lock(&self) -> bool {
         self.config.embedded_wal_path.is_none()
             && self.wal_lane_count() == 1
             && self.effective_durability_mode() == DurabilityMode::WalDurableGrouped
             && !self.is_read_only()
     }
-
     pub(crate) fn wait_for_queued_log(&self) -> Result<(), StoreError> {
         self.vault_publication_lock.wait_for_exclusive_writer();
         match &self.commit {
@@ -460,7 +443,6 @@ impl UnifiedStore {
             _ => Ok(()),
         }
     }
-
     fn answer_when_on_disk(&self, group: Unanswered) {
         let on_disk = match group.logged {
             Logged::Nothing => self.wait_for_queued_log(),
@@ -575,12 +557,10 @@ impl UnifiedStore {
         let _ = flush(&mut rows, &mut results, &mut discards);
         unanswered
     }
-
     fn publish_row_group(&self, rows: Vec<RowPublication>) -> Result<(), StoreError> {
         self.publish_row_group_with_transients(rows, &[], None, None, false)
             .map(|_| ())
     }
-
     pub(super) fn publish_control_rows(
         &self,
         rows: RowPublication,
@@ -589,7 +569,6 @@ impl UnifiedStore {
         self.publish_row_group_with_transients(vec![rows], &[], Some(replay_wal), None, false)
             .map(|_| ())
     }
-
     pub(crate) fn publish_keyed_chain(
         &self,
         collection: &str,
@@ -630,7 +609,6 @@ impl UnifiedStore {
         self.publish_row_group_with_transients(rows, &ids, None, None, false)?;
         Ok(true)
     }
-
     pub(crate) fn publish_rows_with_outbox(
         &self,
         rows: RowPublication,
@@ -640,7 +618,6 @@ impl UnifiedStore {
         self.publish_row_group_with_transients(vec![rows], &[], None, Some(Box::new(commit)), false)
             .map(|_| ())
     }
-
     fn publish_row_group_with_transients(
         &self,
         rows: Vec<RowPublication>,
@@ -702,11 +679,10 @@ impl UnifiedStore {
                         .map(|update| (&update.collection, update.previous.id, Some(update))),
                 )
             {
-                if !deleted_ids.insert((collection.as_str(), id)) {
-                    return Err(StoreError::Io(std::io::Error::other(
-                        "overlapping row publications",
-                    )));
-                }
+                crate::bail_if!(
+                    !deleted_ids.insert((collection.as_str(), id)),
+                    StoreError::Io(std::io::Error::other("overlapping row publications",))
+                );
                 if transients.contains(&id) {
                     continue;
                 }
@@ -723,14 +699,14 @@ impl UnifiedStore {
                             (fetched.xmin, fetched.xmax, fetched.logical_id())
                         }
                     };
-                    if cur_xmin != update.previous.xmin
-                        || cur_xmax != update.previous_xmax
-                        || cur_logical != update.previous.logical_id()
-                    {
-                        return Err(StoreError::Io(std::io::Error::other(
+                    crate::bail_if!(
+                        cur_xmin != update.previous.xmin
+                            || cur_xmax != update.previous_xmax
+                            || cur_logical != update.previous.logical_id(),
+                        StoreError::Io(std::io::Error::other(
                             "serialization conflict: row changed before grouped update publication",
-                        )));
-                    }
+                        ))
+                    );
                     let metadata = self.try_get_metadata(collection, id, usize::MAX)?;
                     let mut preimage = update.previous.clone();
                     preimage.set_xmax(update.previous_xmax);
@@ -909,7 +885,6 @@ impl UnifiedStore {
         }
         Ok(logged)
     }
-
     fn restore_rows(
         &self,
         inserted: Vec<(String, EntityId)>,
@@ -950,7 +925,6 @@ impl UnifiedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn row(key: usize) -> UnifiedEntity {
         UnifiedEntity::table_row(
             EntityId::new(0),
@@ -959,11 +933,10 @@ mod tests {
             vec![Value::Integer(key as i64)],
         )
     }
-
     #[test]
     fn prepared_publication_failure_restores_every_accepted_request() {
         let store = UnifiedStore::new();
-        let original = store.insert_auto("keys", row(1)).expect("source");
+        let original = store.insert_auto("keys", row(1)).expect("");
         let first = Arc::new(parking_lot::Mutex::new(None));
         let second = Arc::new(parking_lot::Mutex::new(None));
         let invalid = Arc::new(parking_lot::Mutex::new(None));
@@ -987,7 +960,7 @@ mod tests {
             },
             Request {
                 prepare: Box::new(|_, previous, _| {
-                    assert_eq!(previous.len(), 1, "earlier reservation is visible");
+                    assert_eq!(previous.len(), 1);
                     Err(StoreError::Io(std::io::Error::other("invalid request")))
                 }),
                 bytes: 0,
@@ -997,7 +970,7 @@ mod tests {
             },
             Request {
                 prepare: Box::new(|_, previous, _| {
-                    assert_eq!(previous.len(), 1, "rejected request has no plan");
+                    assert_eq!(previous.len(), 1);
                     Ok(RowPublication {
                         inserts: vec![("keys".into(), row(3), None)],
                         ..Default::default()
@@ -1010,33 +983,32 @@ mod tests {
             },
         ]);
         assert!(waiting.is_empty());
-        assert!(first.lock().as_ref().expect("first result").is_err());
-        assert!(second.lock().as_ref().expect("second result").is_err());
+        assert!(first.lock().as_ref().expect("").is_err());
+        assert!(second.lock().as_ref().expect("").is_err());
         assert!(invalid
             .lock()
             .as_ref()
-            .expect("invalid result")
+            .expect("")
             .as_ref()
             .expect_err("rejected")
             .contains("invalid request"));
-        assert_eq!(store.get_collection("keys").expect("keys").count(), 1);
+        assert_eq!(store.get_collection("keys").expect("").count(), 1);
         assert_eq!(
             store
                 .get("keys", original)
-                .expect("restored source")
+                .expect("")
                 .data
                 .as_row()
-                .expect("row")
+                .expect("")
                 .columns,
             vec![Value::Integer(1)]
         );
         assert!(!UnifiedStore::deferred_store_wal_capture_active());
     }
-
     #[test]
     fn split_failure_discards_both_plans_before_preparing_the_next_request() {
         let store = UnifiedStore::new();
-        store.create_collection("keys").expect("collection");
+        store.create_collection("keys").expect("");
         let staged = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let results: Vec<_> = (0..4)
             .map(|_| Arc::new(parking_lot::Mutex::new(None)))
@@ -1058,7 +1030,7 @@ mod tests {
                         if index == 3 {
                             assert!(previous.is_empty());
                             assert_eq!(*staged.lock(), [0]);
-                            assert_eq!(store.get_collection("keys").expect("keys").count(), 1);
+                            assert_eq!(store.get_collection("keys").expect("").count(), 1);
                         }
                         staged.lock().push(index);
                         *discard = Some(Box::new(move || staged.lock().retain(|&i| i != index)));
@@ -1077,7 +1049,7 @@ mod tests {
         assert!(store.publish_prepared_group(requests).is_empty());
         let replies = results
             .iter()
-            .map(|result| result.lock().take().expect("reply"))
+            .map(|result| result.lock().take().expect(""))
             .collect::<Vec<_>>();
         assert!(replies[0].is_ok() && replies[3].is_ok());
         assert!(replies[1]
@@ -1086,9 +1058,8 @@ mod tests {
             .contains("injected row publication failure"));
         assert_eq!(replies[1], replies[2]);
         assert_eq!(*staged.lock(), [0, 3]);
-        assert_eq!(store.get_collection("keys").expect("keys").count(), 2);
+        assert_eq!(store.get_collection("keys").expect("").count(), 2);
     }
-
     #[test]
     fn rejected_preparation_does_not_abort_valid_publications() {
         let store = UnifiedStore::new();
@@ -1117,25 +1088,24 @@ mod tests {
             },
         ]);
         assert!(waiting.is_empty());
-        assert!(invalid.lock().as_ref().expect("invalid result").is_err());
-        assert!(valid.lock().as_ref().expect("valid result").is_ok());
-        assert_eq!(store.get_collection("keys").expect("keys").count(), 1);
+        assert!(invalid.lock().as_ref().expect("").is_err());
+        assert!(valid.lock().as_ref().expect("").is_ok());
+        assert_eq!(store.get_collection("keys").expect("").count(), 1);
     }
-
     #[cfg(unix)]
     #[test]
     fn prepared_publications_obey_byte_limit_and_recover() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("prepared.rdb");
         let mut config =
             UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
         config.group_commit.max_wal_bytes = 1;
-        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
-        store.create_collection("keys").expect("collection");
+        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+        store.create_collection("keys").expect("");
         let results: Vec<_> = (0..4)
             .map(|_| Arc::new(parking_lot::Mutex::new(None)))
             .collect();
-        let before = store.commit.as_ref().expect("coordinator").fsync_count();
+        let before = store.commit.as_ref().expect("").fsync_count();
         let waiting = store.publish_prepared_group(
             results
                 .iter()
@@ -1155,28 +1125,23 @@ mod tests {
                 .collect(),
         );
         assert!(waiting.is_empty());
-        assert_eq!(
-            store.commit.as_ref().expect("coordinator").fsync_count() - before,
-            4,
-            "each oversized request must publish alone"
-        );
+        assert_eq!(store.commit.as_ref().expect("").fsync_count() - before, 4);
         assert!(results
             .iter()
-            .all(|result| result.lock().as_ref().expect("result").is_ok()));
+            .all(|result| result.lock().as_ref().expect("").is_ok()));
         drop(store);
         for _ in 0..3 {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("cold boot");
-            assert_eq!(store.get_collection("keys").expect("keys").count(), 4);
-            store.persist().expect("checkpoint");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+            assert_eq!(store.get_collection("keys").expect("").count(), 4);
+            store.persist().expect("");
         }
     }
-
     #[cfg(unix)]
     #[test]
     fn native_publications_share_fsync_and_survive_checkpoint_and_cold_boot() {
         const WRITERS: usize = 8;
         for bounded in [false, true] {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let path = directory.path().join("group.rdb");
             let mut config = UnifiedStoreConfig::default()
                 .with_durability_mode(DurabilityMode::WalDurableGrouped);
@@ -1185,10 +1150,9 @@ mod tests {
             if bounded {
                 config.resident_memory_bytes_max = Some(64 * 1024 * 1024);
             }
-            let store =
-                Arc::new(UnifiedStore::open_with_config(&path, config.clone()).expect("open"));
-            store.create_collection("keys").expect("collection");
-            let before = store.commit.as_ref().expect("coordinator").fsync_count();
+            let store = Arc::new(UnifiedStore::open_with_config(&path, config.clone()).expect(""));
+            store.create_collection("keys").expect("");
+            let before = store.commit.as_ref().expect("").fsync_count();
             let start = Arc::new(std::sync::Barrier::new(WRITERS));
             let writers: Vec<_> = (0..WRITERS)
                 .map(|key| {
@@ -1198,53 +1162,51 @@ mod tests {
                         start.wait();
                         store
                             .write_keyed_row("keys", row(key), None, None)
-                            .expect("durable row")
+                            .expect("")
                     })
                 })
                 .collect();
             let ids: Vec<_> = writers
                 .into_iter()
-                .map(|writer| writer.join().expect("writer"))
+                .map(|writer| writer.join().expect(""))
                 .collect();
-            let fsyncs = store.commit.as_ref().expect("coordinator").fsync_count() - before;
-            assert!(fsyncs > 0 && fsyncs < WRITERS as u64, "{fsyncs} fsyncs");
-            store.persist().expect("checkpoint");
+            let fsyncs = store.commit.as_ref().expect("").fsync_count() - before;
+            assert!(fsyncs > 0 && fsyncs < WRITERS as u64);
+            store.persist().expect("");
             drop(store);
             for _ in 0..3 {
-                let store =
-                    UnifiedStore::open_with_config(&path, config.clone()).expect("cold boot");
+                let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
                 for (key, id) in ids.iter().enumerate() {
                     assert_eq!(
                         store
                             .try_get("keys", *id, usize::MAX)
-                            .expect("read")
-                            .expect("row")
+                            .expect("")
+                            .expect("")
                             .data
                             .as_row()
-                            .expect("row data")
+                            .expect("")
                             .columns,
-                        row(key).data.as_row().expect("expected row").columns
+                        row(key).data.as_row().expect("").columns
                     );
                 }
-                store.persist().expect("repeat checkpoint");
+                store.persist().expect("");
             }
         }
     }
-
     #[cfg(unix)]
     #[test]
     fn concurrent_publication_checkpoint_and_failed_replacement_recover() {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("concurrent.rdb");
         let mut config =
             UnifiedStoreConfig::default().with_durability_mode(DurabilityMode::WalDurableGrouped);
         config.resident_memory_bytes_max = Some(64 * 1024 * 1024);
-        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("open");
-        store.create_collection("keys").expect("keys");
+        let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
+        store.create_collection("keys").expect("");
         let ids = std::thread::scope(|scope| {
             let checkpoint = scope.spawn(|| {
                 for _ in 0..4 {
-                    store.persist().expect("concurrent checkpoint");
+                    store.persist().expect("");
                 }
             });
             let writers: Vec<_> = (0..8)
@@ -1253,15 +1215,15 @@ mod tests {
                     scope.spawn(move || {
                         store
                             .write_keyed_row("keys", row(key), None, None)
-                            .expect("publish")
+                            .expect("")
                     })
                 })
                 .collect();
             let ids: Vec<_> = writers
                 .into_iter()
-                .map(|writer| writer.join().expect("writer"))
+                .map(|writer| writer.join().expect(""))
                 .collect();
-            checkpoint.join().expect("checkpoint");
+            checkpoint.join().expect("");
             ids
         });
         store
@@ -1270,29 +1232,25 @@ mod tests {
         assert!(store
             .write_keyed_row("keys", row(99), None, Some(ids[0]))
             .is_err());
-        store.persist().expect("checkpoint restored preimage");
+        store.persist().expect("");
         drop(store);
         for _ in 0..3 {
-            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("cold boot");
+            let store = UnifiedStore::open_with_config(&path, config.clone()).expect("");
             for (key, id) in ids.iter().enumerate() {
-                let value = store
-                    .try_get("keys", *id, usize::MAX)
-                    .expect("read")
-                    .expect("row");
+                let value = store.try_get("keys", *id, usize::MAX).expect("").expect("");
                 assert_eq!(
-                    value.data.as_row().expect("row").columns,
+                    value.data.as_row().expect("").columns,
                     vec![Value::Integer(key as i64)]
                 );
             }
-            store.persist().expect("checkpoint");
+            store.persist().expect("");
         }
     }
-
     #[test]
     fn failed_compound_publication_restores_all_rows() {
         let store = UnifiedStore::new();
-        let first = store.insert_auto("keys", row(1)).expect("first");
-        let second = store.insert_auto("keys", row(2)).expect("second");
+        let first = store.insert_auto("keys", row(1)).expect("");
+        let second = store.insert_auto("keys", row(2)).expect("");
         store
             .test_fail_deferred_wal_append
             .store(true, Ordering::Release);
@@ -1304,26 +1262,26 @@ mod tests {
             })
             .is_err());
         assert!(!UnifiedStore::deferred_store_wal_capture_active());
-        assert_eq!(store.get_collection("keys").expect("keys").count(), 2);
+        assert_eq!(store.get_collection("keys").expect("").count(), 2);
         assert_eq!(
             store
                 .get("keys", first)
-                .expect("restored first")
+                .expect("")
                 .data
                 .as_row()
-                .expect("row")
+                .expect("")
                 .columns,
-            row(1).data.as_row().expect("row").columns
+            row(1).data.as_row().expect("").columns
         );
         assert_eq!(
             store
                 .get("keys", second)
-                .expect("restored second")
+                .expect("")
                 .data
                 .as_row()
-                .expect("row")
+                .expect("")
                 .columns,
-            row(2).data.as_row().expect("row").columns
+            row(2).data.as_row().expect("").columns
         );
     }
 }

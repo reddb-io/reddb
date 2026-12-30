@@ -6,21 +6,21 @@ use reddb_types::Value;
 
 fn single_i64(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn single_u64(rt: &RedDBRuntime, sql: &str, column: &str) -> u64 {
     let result = rt.exec(sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}");
+    assert_eq!(result.result.records.len(), 1);
     match result.result.records[0].get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) => *value as u64,
-        other => panic!("expected integer {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -35,17 +35,14 @@ fn historical_snapshot_logical_row_lookup_agrees_with_scan() {
         "SELECT rid FROM mvcc_lookup_update WHERE id = 1",
         "rid",
     );
-
     set_current_connection_id(44302);
     exec(&rt, "BEGIN");
     assert_eq!(
         single_i64(&rt, "SELECT v FROM mvcc_lookup_update WHERE id = 1", "v"),
         10
     );
-
     set_current_connection_id(44303);
     exec(&rt, "UPDATE mvcc_lookup_update SET v = 99 WHERE id = 1");
-
     set_current_connection_id(44302);
     let lookup_v = single_i64(
         &rt,
@@ -56,6 +53,5 @@ fn historical_snapshot_logical_row_lookup_agrees_with_scan() {
     assert_eq!(lookup_v, scan_v);
     assert_eq!(lookup_v, 10);
     exec(&rt, "ROLLBACK");
-
     clear_current_connection_id();
 }

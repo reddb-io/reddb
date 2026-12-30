@@ -16,7 +16,6 @@ impl PhysicalMetadataFile {
             manifest.created_at_unix_ms = previous.manifest.created_at_unix_ms;
         }
         manifest.updated_at_unix_ms = now;
-
         let sequence = previous
             .map(|previous| previous.superblock.sequence.saturating_add(1))
             .unwrap_or(1);
@@ -29,7 +28,6 @@ impl PhysicalMetadataFile {
             sequence,
         ));
         trim_manifest_history(&mut manifest_events);
-
         let superblock = SuperblockHeader {
             format_version: REDDB_FORMAT_VERSION,
             sequence,
@@ -42,7 +40,6 @@ impl PhysicalMetadataFile {
                 .unwrap_or_default(),
             collection_roots,
         };
-
         let mut snapshots = previous
             .map(|previous| previous.snapshots.clone())
             .unwrap_or_default();
@@ -54,7 +51,6 @@ impl PhysicalMetadataFile {
             total_entities: catalog.total_entities,
         });
         trim_snapshot_history(&mut snapshots, manifest.options.snapshot_retention);
-
         Self {
             protocol_version: PHYSICAL_METADATA_PROTOCOL_VERSION.to_string(),
             generated_at_unix_ms: now,
@@ -92,43 +88,34 @@ impl PhysicalMetadataFile {
             snapshots,
         }
     }
-
     pub fn metadata_path_for(data_path: &Path) -> PathBuf {
         reddb_file::layout::physical_metadata_json_path(data_path)
     }
-
     pub fn metadata_binary_path_for(data_path: &Path) -> PathBuf {
         reddb_file::layout::physical_metadata_binary_path(data_path)
     }
-
     pub fn metadata_journal_path_for(data_path: &Path, sequence: u64) -> PathBuf {
         reddb_file::layout::physical_metadata_journal_path(data_path, sequence)
     }
-
     pub fn export_data_path_for(data_path: &Path, name: &str) -> PathBuf {
         reddb_file::layout::physical_export_data_path(data_path, name)
     }
-
     pub fn load_for_data_path(data_path: &Path) -> io::Result<Self> {
         Self::load_for_data_path_with_source(data_path).map(|(metadata, _)| metadata)
     }
-
     pub fn load_for_data_path_with_source(
         data_path: &Path,
     ) -> io::Result<(Self, PhysicalMetadataSource)> {
         Self::load_for_data_path_with_repair(data_path, true)
     }
-
     pub fn inspect_for_data_path(data_path: &Path) -> io::Result<Self> {
         Self::inspect_for_data_path_with_source(data_path).map(|(metadata, _)| metadata)
     }
-
     pub fn inspect_for_data_path_with_source(
         data_path: &Path,
     ) -> io::Result<(Self, PhysicalMetadataSource)> {
         Self::load_for_data_path_with_repair(data_path, false)
     }
-
     fn load_for_data_path_with_repair(
         data_path: &Path,
         repair_primary: bool,
@@ -172,7 +159,6 @@ impl PhysicalMetadataFile {
             (healed, PhysicalMetadataSource::Json)
         })
     }
-
     pub fn save_for_data_path(&self, data_path: &Path) -> io::Result<PathBuf> {
         let binary_path = Self::metadata_binary_path_for(data_path);
         if binary_path.exists() && super::seqn_journal_enabled() {
@@ -193,7 +179,6 @@ impl PhysicalMetadataFile {
         }
         Ok(binary_path)
     }
-
     pub fn load_from_path(path: &Path) -> io::Result<Self> {
         let text = reddb_file::read_physical_metadata_document(path).map_err(|err| {
             io::Error::new(
@@ -203,13 +188,11 @@ impl PhysicalMetadataFile {
         })?;
         Self::from_document_json(&text, "invalid physical metadata JSON")
     }
-
     pub fn save_to_path(&self, path: &Path) -> io::Result<()> {
         let text = self.to_document_json(true)?;
         reddb_file::write_physical_metadata_json_document(path, &text)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
     }
-
     pub fn load_from_binary_path(path: &Path) -> io::Result<Self> {
         let text = reddb_file::read_physical_metadata_document(path).map_err(|err| {
             io::Error::new(
@@ -219,24 +202,20 @@ impl PhysicalMetadataFile {
         })?;
         Self::from_document_json(&text, "invalid physical metadata binary")
     }
-
     pub fn save_to_binary_path(&self, path: &Path) -> io::Result<()> {
         let text = self.to_document_json(false)?;
         reddb_file::write_physical_metadata_binary_document(path, &text)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
     }
-
     pub fn journal_paths_for_data_path(data_path: &Path) -> io::Result<Vec<PathBuf>> {
         reddb_file::list_physical_metadata_journal_paths(data_path)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
     }
-
     pub fn prune_journal_for_data_path(&self, data_path: &Path) -> io::Result<()> {
         let retention = super::seqn_journal_retention();
         reddb_file::prune_physical_metadata_journal_paths(data_path, retention)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
     }
-
     pub fn heal_primary_metadata_for_data_path(&self, data_path: &Path) -> io::Result<()> {
         let binary_path = Self::metadata_binary_path_for(data_path);
         self.save_to_binary_path(&binary_path)?;
@@ -246,14 +225,12 @@ impl PhysicalMetadataFile {
         }
         Ok(())
     }
-
     pub fn mark_recovery(&self, source: PhysicalMetadataSource) -> Self {
         let mut metadata = self.clone();
         metadata.last_loaded_from = Some(source.as_str().to_string());
         metadata.last_healed_at_unix_ms = Some(unix_ms_now());
         metadata
     }
-
     pub fn to_json_value(&self) -> JsonValue {
         let json = self
             .to_document_json(false)
@@ -261,11 +238,9 @@ impl PhysicalMetadataFile {
         crate::json::from_str::<JsonValue>(&json)
             .expect("reddb-file emitted JSON the server can parse")
     }
-
     pub fn from_json_value(value: &JsonValue) -> io::Result<Self> {
         Self::from_document_json(&value.to_string_compact(), "invalid physical metadata JSON")
     }
-
     pub(crate) fn to_document_json(&self, pretty: bool) -> io::Result<String> {
         let contracts = self
             .collection_contracts
@@ -274,7 +249,6 @@ impl PhysicalMetadataFile {
             .collect();
         Self::encode_envelope(&self.to_document_envelope(contracts), pretty)
     }
-
     pub(super) fn encode_envelope(
         envelope: &reddb_file::PhysicalMetadataDocumentEnvelope,
         pretty: bool,
@@ -282,13 +256,11 @@ impl PhysicalMetadataFile {
         reddb_file::encode_physical_metadata_document_root_json(envelope, pretty)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
     }
-
     pub(crate) fn from_document_json(text: &str, context: &'static str) -> io::Result<Self> {
         let mut envelope = Self::decode_envelope(text, context)?;
         let contracts = std::mem::take(&mut envelope.collection_contracts_json);
         Self::from_document_parts(envelope, &contracts, &HashMap::new())
     }
-
     pub(super) fn decode_envelope(
         text: &str,
         context: &'static str,
@@ -296,7 +268,6 @@ impl PhysicalMetadataFile {
         reddb_file::decode_physical_metadata_document_root_json(text)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, format!("{context}: {err}")))
     }
-
     pub(super) fn to_document_envelope(
         &self,
         collection_contracts_json: Vec<String>,
@@ -350,7 +321,6 @@ impl PhysicalMetadataFile {
                 .collect(),
         }
     }
-
     pub(super) fn from_document_parts(
         envelope: reddb_file::PhysicalMetadataDocumentEnvelope,
         contracts: &[String],
@@ -420,7 +390,6 @@ impl PhysicalMetadataFile {
         metadata.canonicalize_system_collection_names()?;
         Ok(metadata)
     }
-
     pub(super) fn as_read_back(&self) -> io::Result<Self> {
         let mut metadata = self.clone();
         metadata.manifest = manifest_from_json(&manifest_to_json(&self.manifest))?;
@@ -428,7 +397,6 @@ impl PhysicalMetadataFile {
         metadata.canonicalize_system_collection_names()?;
         Ok(metadata)
     }
-
     fn canonicalize_system_collection_names(&mut self) -> io::Result<()> {
         canonicalize_map_keys(&mut self.catalog.stats_by_collection, "catalog statistics")?;
         canonicalize_map_keys(
@@ -439,7 +407,6 @@ impl PhysicalMetadataFile {
             &mut self.superblock.collection_roots,
             "physical collection roots",
         )?;
-
         reddb_engine::storage::system_collection_names::migration_plan(
             self.collection_contracts
                 .iter()
@@ -569,7 +536,6 @@ fn parse_document_fragments<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn physical_catalog_names_migrate_and_collisions_fail_closed() {
         let mut metadata = PhysicalMetadataFile::from_state(
@@ -591,14 +557,12 @@ mod tests {
             .collection_ttl_defaults_ms
             .insert("red_queue_meta".to_string(), 5000);
         metadata.canonicalize_system_collection_names().unwrap();
-
         assert!(metadata
             .catalog
             .stats_by_collection
             .contains_key("red.queue.meta"));
         assert_eq!(metadata.superblock.collection_roots["red.queue.meta"], 41);
         assert_eq!(metadata.collection_ttl_defaults_ms["red.queue.meta"], 5000);
-
         metadata
             .superblock
             .collection_roots

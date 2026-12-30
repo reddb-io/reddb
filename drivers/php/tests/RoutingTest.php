@@ -4,7 +4,6 @@ namespace Reddb\Tests;
 use PHPUnit\Framework\TestCase;
 use Reddb\{Conn, TopologySource, Topology, RoutingSql, RoutedConn, ReadOptions};
 use Reddb\RedDBException\NetworkError;
-
 final class RoutingTest extends TestCase {
     public function testSharedFixtures(): void {
         $root = dirname(__DIR__, 3) . '/testdata/conformance/topology/';

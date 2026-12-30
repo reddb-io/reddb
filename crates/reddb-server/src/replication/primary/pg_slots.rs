@@ -32,7 +32,6 @@ impl PgSlots {
             ..Self::default()
         })
     }
-
     fn recover_if_needed(&mut self, store: &UnifiedStore) -> io::Result<()> {
         if self.needs_sync {
             store.sync_control_metadata().map_err(io::Error::other)?;
@@ -41,7 +40,6 @@ impl PgSlots {
         }
         Ok(())
     }
-
     pub(super) fn floor(&self) -> Option<u64> {
         if self.needs_sync {
             return Some(0);
@@ -72,7 +70,6 @@ impl PrimaryReplication {
         state.slots = next;
         Ok(result)
     }
-
     pub(crate) fn create_pg_slot(
         &self,
         name: &str,
@@ -110,7 +107,6 @@ impl PrimaryReplication {
             Ok(confirmed)
         })
     }
-
     pub(crate) fn drop_pg_slot(&self, name: &str, database: &str) -> io::Result<()> {
         self.edit_pg_slots(|slots, active| {
             if slots.get(name).is_none_or(|slot| slot.database != database) {

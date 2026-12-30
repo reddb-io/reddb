@@ -104,17 +104,14 @@ impl RouteTree {
                     .insert(alias.clone(), verb.clone());
             }
         }
-
         Self {
             domains: tree_domains,
             aliases: tree_aliases,
         }
     }
-
     pub fn resolve(&self, tokens: &[Token]) -> RouteResolution {
         let mut positionals: Vec<&str> = Vec::new();
         let mut first_non_pos_idx: Option<usize> = None;
-
         for (i, token) in tokens.iter().enumerate() {
             match token {
                 Token::Positional(val) => positionals.push(val.as_str()),
@@ -144,7 +141,6 @@ impl RouteTree {
                 suggestions: self.domain_names(),
             };
         }
-
         let first = positionals[0];
         if GLOBAL_COMMANDS.contains(&first) {
             return RouteResolution::GlobalCommand {
@@ -165,7 +161,6 @@ impl RouteTree {
                 suggestions,
             };
         };
-
         let domain_entry = self.domains.get(&domain).expect("domain just resolved");
         if positionals.len() == 1 {
             return RouteResolution::PartialDomain {
@@ -173,7 +168,6 @@ impl RouteTree {
                 remaining_tokens: build_remaining(1),
             };
         }
-
         let second = positionals[1];
         let resource = if domain_entry.resources.contains_key(second) {
             second.to_string()
@@ -203,7 +197,6 @@ impl RouteTree {
                 remaining_tokens: build_remaining(2),
             };
         }
-
         let third = positionals[2];
         let resource_entry = domain_entry
             .resources
@@ -219,7 +212,6 @@ impl RouteTree {
                 remaining_tokens: build_remaining(3),
             };
         }
-
         if let Some(canonical_verb) = resource_entry.verb_aliases.get(third) {
             return RouteResolution::Resolved {
                 path: CommandPath {
@@ -245,13 +237,11 @@ impl RouteTree {
             remaining_tokens: build_remaining(2),
         }
     }
-
     pub fn domains(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.domains.keys().map(|s| s.as_str()).collect();
         names.sort();
         names
     }
-
     pub fn resources(&self, domain: &str) -> Vec<&str> {
         self.domains
             .get(domain)
@@ -262,7 +252,6 @@ impl RouteTree {
             })
             .unwrap_or_default()
     }
-
     pub fn verbs(&self, domain: &str, resource: &str) -> Vec<&str> {
         self.domains
             .get(domain)
@@ -274,13 +263,11 @@ impl RouteTree {
             })
             .unwrap_or_default()
     }
-
     fn domain_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self.domains.keys().cloned().collect();
         names.sort();
         names
     }
-
     fn try_compat_swap(
         &self,
         domain: &str,
@@ -294,15 +281,12 @@ impl RouteTree {
         } else {
             domain_entry.aliases.get(second_token)?.clone()
         };
-
         let resource_entry = domain_entry.resources.get(&swapped_resource)?;
-
         let swapped_verb = if resource_entry.verbs.contains(first_token) {
             first_token.to_string()
         } else {
             resource_entry.verb_aliases.get(first_token)?.clone()
         };
-
         Some(RouteResolution::Resolved {
             path: CommandPath {
                 domain: domain.to_string(),
@@ -318,7 +302,6 @@ impl RouteTree {
 mod tests {
     use super::*;
     use crate::cli::token::Token;
-
     fn test_tree() -> RouteTree {
         let domains = vec![
             ("data".into(), vec![]),
@@ -354,18 +337,15 @@ mod tests {
         ];
         RouteTree::build(&domains, &resources, &verbs)
     }
-
     fn pos(s: &str) -> Token {
         Token::Positional(s.to_string())
     }
-
     fn long_flag(name: &str) -> Token {
         Token::LongFlag {
             name: name.to_string(),
             value: None,
         }
     }
-
     #[test]
     fn test_resolve_full_command() {
         let tree = test_tree();
@@ -380,10 +360,9 @@ mod tests {
                 assert_eq!(path.verb.as_deref(), Some("list"));
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected Resolved, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_resolve_with_aliases() {
         let tree = test_tree();
@@ -398,10 +377,9 @@ mod tests {
                 assert_eq!(path.verb.as_deref(), Some("start"));
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected Resolved, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_resolve_global_help() {
         let tree = test_tree();
@@ -414,10 +392,9 @@ mod tests {
                 assert_eq!(name, "help");
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected GlobalCommand, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_resolve_global_version() {
         let tree = test_tree();
@@ -430,10 +407,9 @@ mod tests {
                 assert_eq!(name, "version");
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected GlobalCommand, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_resolve_partial_domain() {
         let tree = test_tree();
@@ -446,10 +422,9 @@ mod tests {
                 assert_eq!(domain, "data");
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected PartialDomain, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_resolve_partial_resource() {
         let tree = test_tree();
@@ -464,10 +439,9 @@ mod tests {
                 assert_eq!(resource, "collection");
                 assert!(remaining_tokens.is_empty());
             }
-            other => panic!("expected PartialResource, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_resolve_unknown_domain() {
         let tree = test_tree();
@@ -480,10 +454,9 @@ mod tests {
                 assert_eq!(toks, vec!["daat", "collection", "list"]);
                 assert!(suggestions.contains(&"data".to_string()));
             }
-            other => panic!("expected Unknown, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_resolve_compat_translation() {
         let tree = test_tree();
@@ -494,10 +467,9 @@ mod tests {
                 assert_eq!(path.resource.as_deref(), Some("collection"));
                 assert_eq!(path.verb.as_deref(), Some("list"));
             }
-            other => panic!("expected Resolved via compat swap, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_resolve_with_remaining_tokens() {
         let tree = test_tree();
@@ -520,10 +492,9 @@ mod tests {
                 assert_eq!(remaining_tokens.len(), 3);
                 assert_eq!(remaining_tokens[0], pos("--path"));
             }
-            other => panic!("expected Resolved, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_domains_and_resources_listing() {
         let tree = test_tree();
@@ -532,11 +503,9 @@ mod tests {
         assert!(domains.contains(&"server"));
         assert!(domains.contains(&"index"));
         assert!(domains.contains(&"graph"));
-
         let resources = tree.resources("server");
         assert!(resources.contains(&"grpc"));
         assert!(resources.contains(&"http"));
-
         let verbs = tree.verbs("data", "collection");
         assert!(verbs.contains(&"list"));
         assert!(verbs.contains(&"create"));

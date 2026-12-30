@@ -5,7 +5,6 @@ const decoder = new TextDecoder()
 function normalize(text) {
   return text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
 }
-
 async function asset(digest, extension) {
   if (!/^[a-f0-9]{64}$/.test(digest)) throw Error('Invalid search asset')
   const url = new URL(digest + extension, root)
@@ -24,7 +23,6 @@ async function asset(digest, extension) {
   const stream = new Response(bytes).body.pipeThrough(new DecompressionStream('gzip'))
   return new Response(stream).arrayBuffer()
 }
-
 async function load() {
   const manifest = await (await fetch(new URL('manifest.json', root), { cache: 'no-cache' })).json()
   const model = asset(manifest.model, '.bin').catch(() => null)
@@ -72,7 +70,6 @@ async function load() {
     })
   }
 }
-
 const ready = load().catch(() => null)
 self.onmessage = async ({ data: { id, query } }) => {
   try {

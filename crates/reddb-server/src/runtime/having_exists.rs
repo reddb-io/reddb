@@ -72,12 +72,10 @@ impl RedDBRuntime {
                 None,
             );
         }
-
-        if table.source.is_some() && !matches!(table.source, Some(TableSource::Name(_))) {
-            return Err(query_error(
-                "HAVING EXISTS requires an ordinary outer table",
-            ));
-        }
+        crate::bail_if!(
+            table.source.is_some() && !matches!(table.source, Some(TableSource::Name(_))),
+            query_error("HAVING EXISTS requires an ordinary outer table",)
+        );
         let groups = prepare_aggregate_group_bindings(&table).map_err(query_error)?;
         let outer = Relation::new(self, &table)?;
         let outer_query = written_table(&table.table, table.alias.as_deref());
@@ -116,7 +114,6 @@ impl RedDBRuntime {
         table.having_expr = Some(having);
         table.having = None;
         self.check_table_column_projection_authz_with_columns(&table, frame, outer_columns)?;
-
         let exists = |query: &QueryExpr, parameters: &[Value]| {
             let bound = bind(query, parameters).map_err(|err| query_error(err.to_string()))?;
             let QueryExpr::Table(inner) = bound else {
@@ -135,7 +132,6 @@ impl RedDBRuntime {
             Some(&exists),
         )
     }
-
     fn resolve_where_exists<'a>(
         &'a self,
         table: &mut TableQuery,
@@ -146,11 +142,10 @@ impl RedDBRuntime {
         if !has_exists {
             return Ok(None);
         }
-        if table.as_of.is_some() || !matches!(table.source, None | Some(TableSource::Name(_))) {
-            return Err(query_error(
-                "WHERE EXISTS requires a current ordinary outer table",
-            ));
-        }
+        crate::bail_if!(
+            table.as_of.is_some() || !matches!(table.source, None | Some(TableSource::Name(_))),
+            query_error("WHERE EXISTS requires a current ordinary outer table",)
+        );
         let mut filter = reddb_rql::sql_lowering::effective_table_filter(table)
             .expect("invariant: WHERE EXISTS has a predicate");
         let mut plan = RowExists::prepare(
@@ -196,7 +191,6 @@ impl RedDBRuntime {
         table.filter = Some(selected);
         Ok(Some(plan.memory))
     }
-
     fn having_exists_matches(&self, inner: &TableQuery) -> RedDBResult<bool> {
         if inner.limit == Some(0) {
             return Ok(false);
@@ -241,7 +235,6 @@ impl RedDBRuntime {
         )?;
         Ok(!records.is_empty())
     }
-
     fn bind_exists(
         &self,
         inner: &mut TableQuery,
@@ -250,20 +243,21 @@ impl RedDBRuntime {
         groups: Option<&[AggregateGroupBinding]>,
         frame: &dyn ReadFrame,
     ) -> RedDBResult<(Vec<Expr>, Option<Vec<UnifiedRecord>>)> {
-        if !matches!(
-            inner.source,
-            None | Some(TableSource::Name(_) | TableSource::Subquery(_))
-        ) || !only_tests_rows(inner)
-        {
-            return Err(query_error("unsupported SELECT shape in HAVING EXISTS"));
-        }
+        crate::bail_if!(
+            !matches!(
+                inner.source,
+                None | Some(TableSource::Name(_) | TableSource::Subquery(_))
+            ) || !only_tests_rows(inner),
+            query_error("unsupported SELECT shape in HAVING EXISTS")
+        );
         let local = Relation::new(self, inner)?;
-        if groups.is_none() && !local.has_known_columns() {
-            return Err(query_error(format!(
+        crate::bail_if!(
+            groups.is_none() && !local.has_known_columns(),
+            query_error(format!(
                 "EXISTS requires a declared inner table: {}",
                 inner.table
-            )));
-        }
+            ))
+        );
         if local.is_select() && inner.where_expr.is_none() {
             inner.where_expr = inner
                 .filter
@@ -281,14 +275,11 @@ impl RedDBRuntime {
                         &local
                     };
                     if let FieldRef::TableColumn { column, .. } = field {
-                        if (groups.is_none() || relation.is_select())
-                            && relation.has(column) == Has::No
-                        {
-                            return Err(query_error(format!(
-                                "unknown column {}.{}",
-                                relation.name, column
-                            )));
-                        }
+                        crate::bail_if!(
+                            (groups.is_none() || relation.is_select())
+                                && relation.has(column) == Has::No,
+                            query_error(format!("unknown column {}.{}", relation.name, column))
+                        );
                     }
                 }
                 let outer_arg = match expr {
@@ -311,11 +302,10 @@ impl RedDBRuntime {
                         }
                     }
                     Expr::FunctionCall { name, args, .. } if is_aggregate_function(name) => {
-                        if groups.is_none() {
-                            return Err(query_error(
-                                "aggregate functions are not allowed in WHERE",
-                            ));
-                        }
+                        crate::bail_if!(
+                            groups.is_none(),
+                            query_error("aggregate functions are not allowed in WHERE",)
+                        );
                         let mut outer_only = true;
                         let mut contains_column = false;
                         for arg in args {
@@ -334,11 +324,10 @@ impl RedDBRuntime {
                                 Ok(false)
                             })?;
                         }
-                        if !outer_only || !contains_column {
-                            return Err(query_error(
-                                "aggregate functions are not allowed in WHERE",
-                            ));
-                        }
+                        crate::bail_if!(
+                            !outer_only || !contains_column,
+                            query_error("aggregate functions are not allowed in WHERE",)
+                        );
                         expr.clone()
                     }
                     Expr::Parameter { .. } => {
@@ -353,7 +342,6 @@ impl RedDBRuntime {
             })?;
             inner.filter = None;
         }
-
         if local.is_select() {
             match self.select_behind_view(&local, inner, only_tests_rows)? {
                 Some(behind) => {
@@ -409,7 +397,6 @@ impl RedDBRuntime {
         super::virtual_columns::expand_virtual_generated_columns(self, inner)?;
         Ok((parameters, None))
     }
-
     fn any_row_matches(&self, rows: &[UnifiedRecord], inner: TableQuery) -> RedDBResult<bool> {
         if inner.limit == Some(0) {
             return Ok(false);
@@ -635,7 +622,6 @@ impl<'a> RowExists<'a> {
         *filter = expr_to_filter(&predicate);
         Ok(Some(plan))
     }
-
     pub(super) fn matches(&self, query: &QueryExpr, params: &[Value]) -> RedDBResult<bool> {
         let QueryExpr::Table(inner) =
             bind(query, params).map_err(|err| query_error(err.to_string()))?

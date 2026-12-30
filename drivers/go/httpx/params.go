@@ -1,5 +1,4 @@
 package httpx
-
 import (
 	"encoding/base64"
 	"fmt"
@@ -7,9 +6,7 @@ import (
 	"strconv"
 	"time"
 )
-
 type UUID [16]byte
-
 func paramToJSON(v any) (any, error) {
 	switch x := v.(type) {
 	case nil:
@@ -60,7 +57,6 @@ func paramToJSON(v any) (any, error) {
 	}
 	return nil, fmt.Errorf("unsupported param type %T", v)
 }
-
 func formatUUID(u UUID) string {
 	const hex = "0123456789abcdef"
 	out := make([]byte, 36)
@@ -82,7 +78,6 @@ func formatUUID(u UUID) string {
 	}
 	return string(out)
 }
-
 func derefPointer(v any) any {
 	switch p := v.(type) {
 	case *bool:
@@ -128,7 +123,6 @@ func derefPointer(v any) any {
 	}
 	return nil
 }
-
 func isNilPointer(v any) bool {
 	switch p := v.(type) {
 	case *bool:

@@ -1,6 +1,5 @@
 import { BrowserError, RUNTIME_ABI_VERSION, VALUE_ENCODING, MAX_QUERY_PARAMETERS, MAX_DATABASE_BACKUP_BYTES } from './protocol.js'
 export { BrowserError } from './protocol.js'
-
 function createClient(suppliedWorker, embeddedOptions) {
   const budget = embeddedOptions?.memoryBudgetBytes
   if (budget !== undefined && (!Number.isSafeInteger(budget) || budget <= 0)) {
@@ -15,7 +14,6 @@ function createClient(suppliedWorker, embeddedOptions) {
   let sequence = 0
   let closed = false
   let terminated = false
-
   function shutdown(error = new BrowserError('CLOSED', 'This runtime handle is closed')) {
     closed = true
     for (const request of pending.values()) request.reject(error)
@@ -23,7 +21,6 @@ function createClient(suppliedWorker, embeddedOptions) {
     if (!terminated) worker.terminate()
     terminated = true
   }
-
   worker.onmessage = ({ data }) => {
     if (terminated) return
     if (data?.abiVersion !== RUNTIME_ABI_VERSION) {
@@ -46,7 +43,6 @@ function createClient(suppliedWorker, embeddedOptions) {
   }
   worker.onerror = (event) => shutdown(new BrowserError('WORKER_FAILED', event.message || 'RedDB worker failed'))
   worker.onmessageerror = () => shutdown(new BrowserError('WORKER_FAILED', 'Unable to decode a worker response'))
-
   function call(method, params = {}) {
     if (closed) return Promise.reject(new BrowserError('CLOSED', 'This runtime handle is closed'))
     const id = ++sequence
@@ -56,7 +52,6 @@ function createClient(suppliedWorker, embeddedOptions) {
       catch (error) { pending.delete(id); reject(error) }
     })
   }
-
   const ready = (embeddedOptions ? call('openEmbedded', embeddedOptions) : call('initialize')).then(info => {
     if (embeddedOptions) return info
     if (info?.abiVersion !== RUNTIME_ABI_VERSION || info.valueEncoding !== VALUE_ENCODING
@@ -78,7 +73,6 @@ function createClient(suppliedWorker, embeddedOptions) {
     },
   }
 }
-
 function runtimeMethods(client) {
   const query = (method, sql) => typeof sql === 'string'
     ? client.call(method, { sql })
@@ -89,13 +83,11 @@ function runtimeMethods(client) {
     executeScalar: sql => query('executeScalar', sql),
   }
 }
-
 export async function createRuntime({ worker } = {}) {
   const client = createClient(worker)
   await client.ready
   return { ...runtimeMethods(client), close() { client.shutdown(); return Promise.resolve() } }
 }
-
 export function createInteropRuntime({ worker } = {}) {
   let client
   let ready
@@ -131,13 +123,11 @@ export function createInteropRuntime({ worker } = {}) {
     close() { closed = true; client?.shutdown() },
   }
 }
-
 function requireStorage() {
   if (!globalThis.isSecureContext || !globalThis.Worker || !globalThis.navigator?.storage?.getDirectory || !globalThis.navigator?.locks) {
     throw new BrowserError('STORAGE_UNSUPPORTED', 'RedDB Browser requires HTTPS, module Workers, OPFS and Web Locks')
   }
 }
-
 export async function probeBrowser({ worker } = {}) {
   if (!globalThis.Worker || !globalThis.WebAssembly?.instantiateStreaming) {
     worker?.terminate()
@@ -156,7 +146,6 @@ export async function probeBrowser({ worker } = {}) {
     await client.closeFile()
   }
 }
-
 function validateFileOptions(name, create) {
   if (typeof create !== 'boolean') throw new BrowserError('INVALID_ARGUMENT', 'Expected a boolean create option')
   if (typeof name !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,79}$/.test(name)) {
@@ -164,7 +153,6 @@ function validateFileOptions(name, create) {
   }
   requireStorage()
 }
-
 async function openClientFile(client, name, create, backup, method) {
   const info = await client.ready
   const sqlDatabase = method === 'openDatabase' || method === 'restoreDatabase'
@@ -178,7 +166,6 @@ async function openClientFile(client, name, create, backup, method) {
   }
   await client.call(method, sqlDatabase ? { name, create, ...(backup === undefined ? {} : { backup }) } : { name })
 }
-
 async function openFile({ name, worker, create = false, backup } = {}, method = 'open') {
   validateFileOptions(name, create)
   const client = createClient(worker)
@@ -186,7 +173,6 @@ async function openFile({ name, worker, create = false, backup } = {}, method = 
   catch (error) { client.shutdown(error); throw error }
   return client
 }
-
 export async function openArtifact(options) {
   const client = await openFile(options)
   const { call } = client
@@ -200,11 +186,9 @@ export async function openArtifact(options) {
     close: client.closeFile,
   }
 }
-
 export async function openDatabase(options) {
   return databaseMethods(await openFile(options, 'openDatabase'))
 }
-
 export async function openEmbedded({ name, create = false, worker, backup, initialSql = [], memoryBudgetBytes, allowProviderRequests = false } = {}) {
   if (name !== undefined) validateFileOptions(name, create)
   if (!Array.isArray(initialSql) || initialSql.some(sql => typeof sql !== 'string')) {
@@ -227,12 +211,10 @@ export async function openEmbedded({ name, create = false, worker, backup, initi
     close: client.closeFile,
   }
 }
-
 function loadEmbeddedDriver() {
   const moduleUrl = new URL('./wasm/embedded-driver.js', import.meta.url)
   return import(/* @vite-ignore */ moduleUrl.href)
 }
-
 export async function connect(uri, { worker, auth, memoryBudgetBytes, allowProviderRequests = false } = {}) {
   const { RedDB, RedDBError, parseUri } = await loadEmbeddedDriver()
   const parsed = parseUri(uri)
@@ -253,7 +235,6 @@ export async function connect(uri, { worker, auth, memoryBudgetBytes, allowProvi
     close: client.closeFile,
   }, { transport: 'embedded' })
 }
-
 export async function createDatabaseSession({ worker } = {}) {
   requireStorage()
   const client = createClient(worker)
@@ -300,7 +281,6 @@ export async function createDatabaseSession({ worker } = {}) {
     },
   }
 }
-
 export function createInteropDatabaseSession(options = {}) {
   let ready
   try { ready = createDatabaseSession(options) }
@@ -359,18 +339,15 @@ export function createInteropDatabaseSession(options = {}) {
     },
   }
 }
-
 function validateBackup(backup) {
   if (!(backup instanceof Uint8Array) || !backup.byteLength || backup.byteLength > MAX_DATABASE_BACKUP_BYTES) {
     throw new BrowserError('INVALID_ARGUMENT', 'Expected a nonempty .rdb backup of at most 256 MiB as Uint8Array')
   }
 }
-
 export async function restoreDatabase(options) {
   validateBackup(options?.backup)
   return databaseMethods(await openFile(options, 'restoreDatabase'))
 }
-
 function databaseMethods(client) {
   return {
     vault: {

@@ -80,16 +80,16 @@ fn stopped_and_opened(
 
 fn copy_directory(from: &Path, to: &Path) {
     let files: Vec<_> = std::fs::read_dir(from)
-        .expect("files")
-        .map(|file| file.expect("file"))
+        .expect("")
+        .map(|file| file.expect(""))
         .collect();
-    std::fs::create_dir(to).expect("directory");
+    std::fs::create_dir(to).expect("");
     for file in files {
         let target = to.join(file.file_name());
-        if file.file_type().expect("type").is_dir() {
+        if file.file_type().expect("").is_dir() {
             copy_directory(&file.path(), &target);
         } else {
-            std::fs::copy(file.path(), target).expect("copy");
+            std::fs::copy(file.path(), target).expect("");
         }
     }
 }
@@ -100,16 +100,16 @@ fn a_stop_after_a_drop_beside_an_open_transaction_changes_nothing() {
     for (primary, reads_first) in [(false, false), (true, false), (false, true), (true, true)] {
         for (write_name, write) in WRITES {
             for (change_name, change) in CHANGES {
-                let directory = tempfile::tempdir().expect("directory");
-                let runtime = open(&directory.path().join("t.rdb"), primary).expect("runtime");
+                let directory = tempfile::tempdir().expect("");
+                let runtime = open(&directory.path().join("t.rdb"), primary).expect("");
                 for sql in [
                     "CREATE TABLE parents (id INT PRIMARY KEY)",
                     "CREATE TABLE t (id INT PRIMARY KEY, n INT)",
                     "INSERT INTO t (id, n) VALUES (1, 1), (2, 2)",
                 ] {
-                    assert_eq!(on(&runtime, SECOND, sql), "ok", "{sql}");
+                    assert_eq!(on(&runtime, SECOND, sql), "ok");
                 }
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
                 let mut answers = vec![on(&runtime, FIRST, "BEGIN")];
                 let read = "SELECT id, n FROM t ORDER BY id";
                 answers.push(on(&runtime, FIRST, if reads_first { read } else { write }));
@@ -143,10 +143,5 @@ fn a_stop_after_a_drop_beside_an_open_transaction_changes_nothing() {
             }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} of 48 cases:\n{}",
-        wrong.len(),
-        wrong.join("\n")
-    );
+    assert!(wrong.is_empty());
 }

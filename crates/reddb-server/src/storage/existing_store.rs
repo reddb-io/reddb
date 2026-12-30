@@ -41,15 +41,9 @@ pub fn probe_existing_store(path: &Path) -> Result<(), MissingStoreReason> {
         }
         Err(_) => return Err(MissingStoreReason::NotRegularFile),
     };
-    if metadata.is_dir() {
-        return Err(MissingStoreReason::PathIsDirectory);
-    }
-    if !metadata.is_file() {
-        return Err(MissingStoreReason::NotRegularFile);
-    }
-    if metadata.len() == 0 {
-        return Err(MissingStoreReason::EmptyFile);
-    }
+    crate::bail_if!(metadata.is_dir(), MissingStoreReason::PathIsDirectory);
+    crate::bail_if!(!metadata.is_file(), MissingStoreReason::NotRegularFile);
+    crate::bail_if!(metadata.len() == 0, MissingStoreReason::EmptyFile);
     let mut head = Vec::with_capacity(PROBE_BYTES);
     std::fs::File::open(path)
         .and_then(|file| file.take(PROBE_BYTES as u64).read_to_end(&mut head))
@@ -87,7 +81,6 @@ pub fn require_existing_store(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn missing_empty_directory_and_leftovers_are_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -116,7 +109,6 @@ mod tests {
             Err(MissingStoreReason::NoStoreSignature)
         );
     }
-
     #[test]
     fn store_signatures_are_accepted() {
         let dir = tempfile::tempdir().unwrap();
@@ -125,20 +117,17 @@ mod tests {
         reddb_file::init_database_header_page(&mut paged[4096..], 1).unwrap();
         std::fs::write(&data, &paged).unwrap();
         assert_eq!(probe_existing_store(&data), Ok(()));
-
         let mut embedded = vec![0u8; 8192];
         embedded[..8].copy_from_slice(EMBEDDED_SUPERBLOCK_MAGIC);
         std::fs::write(&data, &embedded).unwrap();
         assert_eq!(probe_existing_store(&data), Ok(()));
-
         std::fs::write(&data, reddb_file::STORE_MAGIC).unwrap();
         assert_eq!(probe_existing_store(&data), Ok(()));
     }
-
     #[test]
     fn refusal_message_carries_the_stable_code() {
         let message = require_existing_store(Path::new("/nonexistent/data.rdb")).unwrap_err();
-        assert!(message.starts_with("RED_DATA_MISSING: "), "{message}");
-        assert!(message.contains("--no-create-if-missing"), "{message}");
+        assert!(message.starts_with("RED_DATA_MISSING: "));
+        assert!(message.contains("--no-create-if-missing"));
     }
 }

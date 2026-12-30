@@ -183,7 +183,6 @@ mod tests {
     use super::*;
     const PARIS_LAT: f64 = 48.8566;
     const PARIS_LON: f64 = 2.3522;
-
     #[test]
     fn round_trip_within_cell_tolerance() {
         for (lat, lon, res) in [
@@ -193,33 +192,24 @@ mod tests {
             (51.5074, -0.1278, 12),
         ] {
             let cell = lat_lng_to_cell(lat, lon, res);
-            assert_ne!(cell, 0, "cell should encode for ({lat},{lon})@{res}");
+            assert_ne!(cell, 0);
             let (rlat, rlon) = cell_to_lat_lng(cell);
-            assert!(
-                (rlat - lat).abs() < 0.05 && (rlon - lon).abs() < 0.05,
-                "round-trip drift too large: ({lat},{lon}) -> ({rlat},{rlon})"
-            );
+            assert!((rlat - lat).abs() < 0.05 && (rlon - lon).abs() < 0.05);
         }
     }
-
     #[test]
     fn grid_disk_k1_returns_self_plus_six_neighbors() {
         let cell = lat_lng_to_cell(PARIS_LAT, PARIS_LON, 9);
         let ring = grid_disk(cell, 1);
-        assert_eq!(ring.len(), 7, "k=1 disk over a hexagon is self + 6");
-        assert!(
-            ring.contains(&cell),
-            "the disk must include the center cell"
-        );
+        assert_eq!(ring.len(), 7);
+        assert!(ring.contains(&cell));
     }
-
     #[test]
     fn grid_disk_k0_is_just_self() {
         let cell = lat_lng_to_cell(PARIS_LAT, PARIS_LON, 9);
         let ring = grid_disk(cell, 0);
         assert_eq!(ring, vec![cell]);
     }
-
     #[test]
     fn cell_to_parent_truncates_resolution() {
         let fine = lat_lng_to_cell(PARIS_LAT, PARIS_LON, 9);
@@ -228,30 +218,23 @@ mod tests {
         assert_eq!(coarse, lat_lng_to_cell(PARIS_LAT, PARIS_LON, 5));
         assert_eq!(cell_to_parent(fine, 12), 0);
     }
-
     #[test]
     fn edge_length_km_is_positive_and_shrinks_with_resolution() {
         let coarse = edge_length_km(5);
         let fine = edge_length_km(12);
         assert!(coarse > 0.0 && fine > 0.0);
-        assert!(coarse > fine, "edge length must shrink as resolution grows");
+        assert!(coarse > fine);
         assert!(edge_length_km(200) > 0.0);
     }
-
     #[test]
     fn radius_cover_ring_grows_with_radius_and_caps() {
-        let small = radius_cover_ring(0.1, 9).expect("small radius must cover");
-        let large = radius_cover_ring(5.0, 9).expect("larger radius must cover");
-        assert!(small >= 1, "the cover always includes the neighbour ring");
-        assert!(large > small, "a wider radius needs a wider ring");
-        assert_eq!(
-            radius_cover_ring(20_000.0, 15),
-            None,
-            "a cover beyond MAX_COVER_RING must decline, not truncate"
-        );
+        let small = radius_cover_ring(0.1, 9).expect("");
+        let large = radius_cover_ring(5.0, 9).expect("");
+        assert!(small >= 1);
+        assert!(large > small);
+        assert_eq!(radius_cover_ring(20_000.0, 15), None);
         assert_eq!(radius_cover_ring(f64::NAN, 9), None);
     }
-
     #[test]
     fn radius_cover_ring_stays_a_superset_of_the_radius() {
         for res in [5u8, 7, 9, 12] {
@@ -260,14 +243,10 @@ mod tests {
                 let Some(k) = radius_cover_ring(radius_km, res) else {
                     continue;
                 };
-                assert!(
-                    f64::from(k) * edge >= radius_km,
-                    "ring {k} at res {res} must reach {radius_km} km (edge {edge})"
-                );
+                assert!(f64::from(k) * edge >= radius_km);
             }
         }
     }
-
     #[test]
     fn radius_cover_ring_holds_every_point_of_the_disk() {
         let mut centers = vec![(PARIS_LAT, PARIS_LON), (-34.60943, -58.38186)];
@@ -279,32 +258,24 @@ mod tests {
                 centers.extend(cell.boundary().iter().map(|v| (v.lat(), v.lng())));
             }
         }
-        assert!(
-            centers.len() > 1_000,
-            "expected corners around 12 pentagons"
-        );
-
+        assert!(centers.len() > 1_000);
         let res = 9;
         for (lat, lon) in centers {
             let center = lat_lng_to_cell(lat, lon, res);
             for edges in [0.95, 1.95, 3.95] {
                 let radius_km = edges * edge_length_km(res);
-                let ring = radius_cover_ring(radius_km, res).expect("small radius");
+                let ring = radius_cover_ring(radius_km, res).expect("");
                 let cover = grid_disk(center, ring);
                 for bearing in 0..24 {
                     let angle = f64::from(bearing) * std::f64::consts::TAU / 24.0;
                     let degrees = radius_km * 0.999 / 111.2;
                     let point_lat = lat + degrees * angle.cos();
                     let point_lon = lon + degrees * angle.sin() / lat.to_radians().cos();
-                    assert!(
-                        cover.contains(&lat_lng_to_cell(point_lat, point_lon, res)),
-                        "ring {ring} around ({lat}, {lon}) misses ({point_lat}, {point_lon})"
-                    );
+                    assert!(cover.contains(&lat_lng_to_cell(point_lat, point_lon, res)));
                 }
             }
         }
     }
-
     #[test]
     fn no_corner_is_farther_than_the_longest_reach() {
         let mut longest = 0.0_f64;
@@ -316,13 +287,13 @@ mod tests {
         }
         for res in [7, 9, 12, 15] {
             for base in CellIndex::base_cells() {
-                let cell = base.center_child(clamp_resolution(res)).expect("child");
+                let cell = base.center_child(clamp_resolution(res)).expect("");
                 for cell in cell.grid_disk::<Vec<CellIndex>>(4) {
                     longest = longest.max(cell_reach_km(cell) / edge_length_km(res));
                 }
             }
         }
-        assert!(longest > 1.0 && longest < MAX_REACH_EDGES, "{longest}");
+        assert!(longest > 1.0 && longest < MAX_REACH_EDGES);
     }
     const CENTERS: &[(f64, f64)] = &[
         (PARIS_LAT, PARIS_LON),
@@ -336,17 +307,15 @@ mod tests {
         (-90.0, 45.0),
         (-89.5, -179.9),
     ];
-
     fn centers() -> Vec<(f64, f64)> {
         let pentagon = CellIndex::base_cells()
             .find(|cell| cell.is_pentagon())
             .map(LatLng::from)
-            .expect("pentagon");
+            .expect("");
         let mut centers = CENTERS.to_vec();
         centers.push((pentagon.lat(), pentagon.lng()));
         centers
     }
-
     fn points_within(lat: f64, lon: f64, radius_km: f64) -> Vec<(f64, f64)> {
         (0..600)
             .map(|step| {
@@ -357,27 +326,22 @@ mod tests {
             .filter(|p| crate::geo::haversine_km(lat, lon, p.0, p.1) <= radius_km)
             .collect()
     }
-
     #[test]
     fn radius_cover_holds_the_circle_and_little_more() {
         for (lat, lon) in centers() {
             for res in [0, 3, 7, 9] {
                 for edges in [0.0, 0.01, 0.4, 1.0, 3.6, 12.0] {
                     let radius_km = edges * edge_length_km(res);
-                    let cover = radius_cover_cells(lat, lon, radius_km, res).expect("cover");
+                    let cover = radius_cover_cells(lat, lon, radius_km, res).expect("");
                     for (lat, lon) in points_within(lat, lon, radius_km) {
-                        assert!(
-                            cover.contains(&lat_lng_to_cell(lat, lon, res)),
-                            "res {res}, {radius_km} km around {lat} {lon}"
-                        );
+                        assert!(cover.contains(&lat_lng_to_cell(lat, lon, res)));
                     }
                 }
             }
         }
-        let cover = radius_cover_cells(PARIS_LAT, PARIS_LON, 5.0, 7).expect("cover");
-        assert!((18..=32).contains(&cover.len()), "{} cells", cover.len());
+        let cover = radius_cover_cells(PARIS_LAT, PARIS_LON, 5.0, 7).expect("");
+        assert!((18..=32).contains(&cover.len()));
     }
-
     #[test]
     fn bbox_cover_holds_the_box_and_little_more() {
         for (lat, lon) in centers() {
@@ -387,24 +351,20 @@ mod tests {
                     let (low, high) = ((lat - half).max(-90.0), (lat + half).min(90.0));
                     let (left, right) = ((lon - half).max(-180.0), (lon + half).min(180.0));
                     let bbox = [low, left, high, right];
-                    let cover = bbox_cover_cells(bbox, res).expect("cover");
+                    let cover = bbox_cover_cells(bbox, res).expect("");
                     for step in 0..=400 {
                         let (up, along) =
                             (f64::from(step / 20) / 20.0, f64::from(step % 20) / 19.0);
                         let point = (low + (high - low) * up, left + (right - left) * along);
-                        assert!(
-                            cover.contains(&lat_lng_to_cell(point.0, point.1, res)),
-                            "res {res}, {bbox:?} misses {point:?}"
-                        );
+                        assert!(cover.contains(&lat_lng_to_cell(point.0, point.1, res)));
                     }
                 }
             }
         }
-        let cover = bbox_cover_cells([48.838, 2.330, 48.874, 2.374], 7).expect("cover");
-        assert!(cover.len() < 16, "{} cells", cover.len());
+        let cover = bbox_cover_cells([48.838, 2.330, 48.874, 2.374], 7).expect("");
+        assert!(cover.len() < 16);
         assert_eq!(bbox_cover_cells([-10.0, -100.0, 10.0, 100.0], 0), None);
     }
-
     #[test]
     fn invalid_inputs_are_sentinelled() {
         assert_eq!(lat_lng_to_cell(f64::NAN, 0.0, 9), 0);

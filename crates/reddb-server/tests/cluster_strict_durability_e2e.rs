@@ -1,26 +1,3 @@
-//! ADR 0089 Step 4 live multi-node E2E qualification suite for strict cross-region
-//! durability, durable op-dedup idempotency across retries and crash restarts, and
-//! fail-closed manual strict recovery over HTTP:
-//! 1. `step4_strict_cross_region_quorum_enforces_durability_and_rejects_degraded_writes`:
-//!    3-node, 3-region (`us-east`, `eu-west`, `ap-south`) RF=3 cluster with
-//!    `StrictRangeWriteConfig` requiring cross-region `FullDurable` acks
-//!    (`min_regions >= 2`). Verifies writes succeed while quorum regions are healthy,
-//!    fail closed when a remote region is killed or the range is halted, and resume
-//!    cleanly once quorum regions recover.
-//! 2. `step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_restart`:
-//!    Persistent 3-node cluster executing SQL mutations with `operation_id` and
-//!    `operation_created_at_ms` over HTTP `POST /query` (`serve_one_on`). Replays the
-//!    exact same `operation_id` both before and after owner crash-restart, asserting
-//!    exact-once debits, zero duplicate rows, and fail-closed payload conflict rejection.
-//! 3. `step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_endpoint_after_owner_kill`:
-//!    Persistent 3-node cluster with strict ranges: kills the range owner
-//!    (`kill_and_release`), verifies `failover_unreachable_member` refuses automatic
-//!    failover and halts the ranges, then exercises `POST /v1/admin/cluster/recovery/strict`
-//!    (`serve_one_on`) for invalid input (`400`), safe quorum recovery (`200` promoting
-//!    the highest-LSN replica, clearing the halt, preserving all acknowledged writes,
-//!    and resuming writes), and unsafe recovery (`409` with `requires_data_loss_override: true`
-//!    until `allow_data_loss_override: true` with a non-empty `reason` is supplied).
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -442,7 +419,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         params.lease_safety_margin_ms,
     );
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
     let mut cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -459,19 +435,16 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(level) = params.spread_key {
         cluster_cfg = cluster_cfg.with_spread_key(level);
     }
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("build per-node tokio runtime");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("attach runtime");
-
     let auth_store = Arc::new(AuthStore::new(AuthConfig {
         enabled: false,
         require_auth: false,
@@ -486,12 +459,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -520,7 +491,6 @@ async fn boot_regional_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
         let (listener, port) = bind_free_tcp();
@@ -532,7 +502,6 @@ async fn boot_regional_cluster(
         domains.insert((*node_id).to_owned(), fd);
         listeners.push(((*node_id).to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -555,7 +524,6 @@ async fn boot_regional_cluster(
         .await;
         nodes.push(node);
     }
-
     let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("peer count");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
@@ -760,7 +728,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
         700,
     )
     .await;
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -771,7 +738,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
     })
     .await
     .expect("join create strict_ledger");
-
     sync_all_nodes(&nodes);
     let range = range_snapshot(&nodes[0].coordinator, "strict_ledger", 1);
     let owner_id = node_id_from_identity(range.owner());
@@ -785,7 +751,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
         2,
         "RF=3 strict_ledger range must have 2 remote mirrors"
     );
-
     let mut distinct_regions = BTreeSet::new();
     distinct_regions.insert(node_region(&domains, &owner_id));
     for mid in &mirror_ids {
@@ -796,10 +761,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
         3,
         "strict_ledger copies must span all 3 regions: {distinct_regions:?}"
     );
-
-    // Require owner region + both remote FullDurable regions (3 total regions >= 2).
-    // Killing a single remote region drops surviving remote regions to 1 < 2 while keeping
-    // the 2/3 supervisor Raft lease healthy, isolating strict durability enforcement.
     let strict_cfg = build_strict_range_config(&range, &domains, &[], 2, 2, false);
     for node in &nodes {
         node.coordinator
@@ -814,9 +775,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
             .strict_writes()
             .allows_auto_failover("strict_ledger", 1));
     }
-
-    // Verify FullDurable eligibility directly on StrictWriteRegistry: non-FullDurable acks
-    // (AsyncWal / Witness) cannot satisfy cross-region strict quorum.
     let owner_desc = ReplicaDescriptor::new(
         &owner_id,
         node_region(&domains, &owner_id),
@@ -863,8 +821,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
             .expect("evaluate degraded async_wal acks"),
         StrictAckVerdict::Unsatisfied { .. }
     ));
-
-    // Phase 1: Healthy 3-region writes succeed and replicate to all 3 regions.
     let mut expected_rows: Vec<VaultRow> = Vec::new();
     let owner_idx = find_node_index(&nodes, &owner_id);
     let rt_owner = nodes[owner_idx].runtime.clone();
@@ -883,15 +839,11 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
     })
     .await
     .expect("join healthy strict writes");
-
     expected_rows.push((1, 150, "healthy-1".to_owned()));
     for id in 2..=5i64 {
         expected_rows.push((id, id * 100, format!("healthy-{id}")));
     }
     wait_for_vault_parity(&nodes, "strict_ledger", &expected_rows).await;
-
-    // Phase 2: Kill one remote region replica so strict cross-region quorum (2 remote regions)
-    // cannot be satisfied while supervisor 2/3 lease remains healthy.
     let victim_idx = nodes
         .iter()
         .position(|n| n.node_id != owner_id && !n.supervisor.is_control_leader())
@@ -902,7 +854,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
     let victim_port = victim.grpc_port;
     let victim_path = victim.db_path.clone();
     victim.kill_and_release().await;
-
     wait_for_cluster_ready(&nodes, 1).await;
     let owner_idx = find_node_index(&nodes, &owner_id);
     wait_for_peer_unreachable(&nodes[owner_idx], &victim_id, 700).await;
@@ -910,7 +861,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
         nodes[owner_idx].supervisor.has_valid_cluster_lease(),
         "surviving 2/3 cluster must retain valid lease so rejection comes from strict durability"
     );
-
     let rt_degraded = nodes[owner_idx].runtime.clone();
     let degraded_res = tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -924,7 +874,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
         degraded_res.is_err(),
         "strict write must fail closed when remote FullDurable region count falls below quorum"
     );
-
     let (http_status, http_body) = http_post_query_with_op(
         nodes[owner_idx].runtime.clone(),
         "INSERT INTO strict_ledger (id, amount, tag) VALUES (101, 999, 'degraded-http-reject')",
@@ -937,9 +886,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
         http_status >= 400 || http_body["ok"].as_bool() != Some(true),
         "HTTP strict write during degraded region quorum must fail closed: status={http_status}, body={http_body}"
     );
-
-    // Phase 3: Restart the killed remote node; once all 3 regions are healthy again, strict
-    // writes resume and replicate across all 3 nodes.
     let listener = bind_tcp_with_retry(victim_port).await;
     let restarted = boot_single_node(NodeBootParams {
         cluster_id: "step4-strict-quorum-cluster".to_owned(),
@@ -963,11 +909,9 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
         .configure_strict_range("strict_ledger", 1, strict_cfg)
         .expect("reapply strict config on restarted node");
     nodes.push(restarted);
-
     wait_for_cluster_ready(&nodes, 2).await;
     wait_for_data_ready(&nodes).await;
     sync_all_nodes(&nodes);
-
     let owner_idx = find_node_index(&nodes, &owner_id);
     let rt_recovered = nodes[owner_idx].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -979,8 +923,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
     .await
     .expect("join post-recovery strict write");
     expected_rows.push((200, 2000, "recovered-200".to_owned()));
-
-    // Verify explicit range halt also fails closed before unhalting.
     nodes[owner_idx].coordinator.strict_writes().halt_range(
         "strict_ledger",
         1,
@@ -1011,7 +953,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
         cleared.is_some(),
         "clear_halt must return prior halt reason"
     );
-
     let rt_after_unhalt = nodes[owner_idx].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql_with_retry(
@@ -1022,9 +963,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
     .await
     .expect("join post-unhalt strict write");
     expected_rows.push((201, 2010, "unhalted-201".to_owned()));
-
-    // Confirm all acknowledged rows survive on every node (ignoring any unacknowledged
-    // local artifact from degraded writes if the implementation checked post-write).
     for node in &nodes {
         let rt = node.runtime.clone();
         let rows =
@@ -1044,7 +982,6 @@ async fn step4_strict_cross_region_quorum_enforces_durability_and_rejects_degrad
             node.node_id
         );
     }
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1068,7 +1005,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         10_000,
     )
     .await;
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1084,17 +1020,12 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
     })
     .await
     .expect("join create op-dedup tables");
-
     sync_all_nodes(&nodes);
     let wallet_range = range_snapshot(&nodes[0].coordinator, "wallet_accounts", 1);
     let owner_id = node_id_from_identity(wallet_range.owner());
     ensure_range_owner(&nodes, "debit_journal", 1, &owner_id).await;
-
     let owner_idx = find_node_index(&nodes, &owner_id);
-    // Verify coordinator exposes its live op-dedup coordinator.
     let _op_dedup_ref = nodes[owner_idx].coordinator.op_dedup();
-
-    // Seed initial wallet balance = 1000.
     let rt_seed = nodes[owner_idx].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql_with_retry(
@@ -1104,14 +1035,10 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
     })
     .await
     .expect("join seed wallet_accounts");
-
     let op_ts_ms = current_epoch_ms();
     let debit_sql = "UPDATE wallet_accounts SET balance = balance - 150 WHERE account_id = 1";
     let journal_sql =
         "INSERT INTO debit_journal (account_id, delta, note) VALUES (1, -150, 'escrow-debit-1')";
-
-    // Execute mutation with operation_id over HTTP POST /query (serve_one_on) and replay
-    // both via JSON body `operation_id` and via `X-RedDB-Operation-Id` header before restart.
     let _ = http_post_query_ok_with_retry(
         nodes[owner_idx].runtime.clone(),
         debit_sql,
@@ -1136,8 +1063,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         &[("X-RedDB-Operation-Id", "op-debit-acct-1")],
     )
     .await;
-
-    // Insert non-PK journal row with operation_id and replay twice before restart.
     for _ in 0..3 {
         let _ = http_post_query_ok_with_retry(
             nodes[owner_idx].runtime.clone(),
@@ -1148,7 +1073,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         )
         .await;
     }
-
     let check_wallet_and_journal = |rt: &RedDBRuntime| -> (i64, usize) {
         let bal_res = exec_sql(
             rt,
@@ -1164,7 +1088,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         .expect("select debit_journal");
         (balance, j_res.result.records.len())
     };
-
     let rt_pre = nodes[owner_idx].runtime.clone();
     let (pre_balance, pre_journal_count) =
         tokio::task::spawn_blocking(move || check_wallet_and_journal(&rt_pre))
@@ -1178,14 +1101,11 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         pre_journal_count, 1,
         "replayed INSERT operation_id must produce zero duplicate rows before restart"
     );
-
-    // Crash-kill the range owner and restart it on the exact same persistent disk path.
     let victim = nodes.remove(owner_idx);
     let victim_id = victim.node_id.clone();
     let victim_port = victim.grpc_port;
     let victim_path = victim.db_path.clone();
     victim.kill_and_release().await;
-
     let listener = bind_tcp_with_retry(victim_port).await;
     let restarted = boot_single_node(NodeBootParams {
         cluster_id: "step4-op-dedup-cluster".to_owned(),
@@ -1205,16 +1125,12 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
     })
     .await;
     nodes.push(restarted);
-
     wait_for_cluster_ready(&nodes, 2).await;
     wait_for_data_ready(&nodes).await;
     sync_all_nodes(&nodes);
-
     let current_owner_id =
         node_id_from_identity(range_snapshot(&nodes[0].coordinator, "wallet_accounts", 1).owner());
     let current_owner_idx = find_node_index(&nodes, &current_owner_id);
-
-    // Replay the exact same operation_ids AFTER owner crash-restart!
     let _ = http_post_query_ok_with_retry(
         nodes[current_owner_idx].runtime.clone(),
         debit_sql,
@@ -1239,7 +1155,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         &[],
     )
     .await;
-
     let rt_post = nodes[current_owner_idx].runtime.clone();
     let (post_balance, post_journal_count) =
         tokio::task::spawn_blocking(move || check_wallet_and_journal(&rt_post))
@@ -1253,8 +1168,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         post_journal_count, 1,
         "replayed INSERT operation_id after crash-restart must keep exactly 1 journal row"
     );
-
-    // Conflicting SQL payload reusing an already-committed operation_id must fail closed.
     let (conflict_status, conflict_body) = http_post_query_with_op(
         nodes[current_owner_idx].runtime.clone(),
         "UPDATE wallet_accounts SET balance = balance - 999 WHERE account_id = 1",
@@ -1267,8 +1180,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         conflict_status >= 400 || conflict_body["ok"].as_bool() != Some(true),
         "reusing operation_id with mismatched payload must fail closed: status={conflict_status}, body={conflict_body}"
     );
-
-    // A fresh operation_id executes normally after crash-restart.
     let _ = http_post_query_ok_with_retry(
         nodes[current_owner_idx].runtime.clone(),
         "UPDATE wallet_accounts SET balance = balance - 50 WHERE account_id = 1",
@@ -1285,8 +1196,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         &[],
     )
     .await;
-
-    // Verify all 3 nodes observe the exact-once final state (balance = 800, 2 journal rows).
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         let mut converged = true;
@@ -1319,7 +1228,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
-
     for node in &nodes {
         let rt = node.runtime.clone();
         let (bal, cnt) = tokio::task::spawn_blocking(move || check_wallet_and_journal(&rt))
@@ -1328,7 +1236,6 @@ async fn step4_op_dedup_prevents_duplicate_mutations_across_retries_and_crash_re
         assert_eq!(bal, 800, "wallet balance mismatch on `{}`", node.node_id);
         assert_eq!(cnt, 2, "debit_journal count mismatch on `{}`", node.node_id);
     }
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1353,7 +1260,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         700,
     )
     .await;
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1369,29 +1275,20 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
     })
     .await
     .expect("join create strict recovery tables");
-
     sync_all_nodes(&nodes);
     let vault_range = range_snapshot(&nodes[0].coordinator, "strict_vault", 1);
     let orig_owner_id = node_id_from_identity(vault_range.owner());
     ensure_range_owner(&nodes, "strict_override_vault", 1, &orig_owner_id).await;
-
     let vault_range = range_snapshot(&nodes[0].coordinator, "strict_vault", 1);
     let override_range = range_snapshot(&nodes[0].coordinator, "strict_override_vault", 1);
     let vault_epoch_before = vault_range.epoch().value();
     let override_epoch_before = override_range.epoch().value();
-
-    // `strict_vault/1`: 1 owner + 2 remote FullDurable regions (remote_write_regions_min=1,
-    // remote_recovery_quorum_min=2). After owner kill, both surviving remote replicas are
-    // reachable, satisfying safe manual recovery AND allowing post-recovery writes across
-    // the 2 surviving regions.
     let safe_cfg = build_strict_range_config(&vault_range, &domains, &[], 1, 2, false);
     for node in &nodes {
         node.coordinator
             .configure_strict_range("strict_vault", 1, safe_cfg.clone())
             .expect("configure strict_vault range 1");
     }
-
-    // Seed acknowledged pre-kill writes on both strict tables.
     let owner_idx = find_node_index(&nodes, &orig_owner_id);
     let rt_seed = nodes[owner_idx].runtime.clone();
     tokio::task::spawn_blocking(move || {
@@ -1421,7 +1318,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
     })
     .await
     .expect("join pre-kill strict vault writes");
-
     let mut expected_vault = vec![(1, 150, "pre-kill-1".to_owned())];
     for id in 2..=5i64 {
         expected_vault.push((id, id * 100, format!("pre-kill-{id}")));
@@ -1429,14 +1325,8 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
     let expected_override: Vec<VaultRow> = (1..=3i64)
         .map(|id| (id, id * 10, format!("override-pre-{id}")))
         .collect();
-
     wait_for_vault_parity(&nodes, "strict_vault", &expected_vault).await;
     wait_for_vault_parity(&nodes, "strict_override_vault", &expected_override).await;
-
-    // `strict_override_vault/1`: requires 3 remote FullDurable replicas for recovery quorum
-    // (the 2 surviving mirrors + an unreachable 3rd remote region `sa-east`). Safe recovery
-    // cannot verify quorum and must fail with HTTP 409 (`requires_data_loss_override: true`)
-    // until an explicit operator override with non-empty reason is supplied.
     let missing_remote = ReplicaDescriptor::new(
         "n4-sa-offline",
         "sa-east",
@@ -1449,16 +1339,11 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
             .configure_strict_range("strict_override_vault", 1, override_cfg.clone())
             .expect("configure strict_override_vault range 1");
     }
-
-    // Kill the owner cleanly (`kill_and_release`).
     let victim = nodes.remove(owner_idx);
     victim.kill_and_release().await;
-
     wait_for_cluster_ready(&nodes, 1).await;
     let leader = find_leader(&nodes);
     wait_for_peer_unreachable(leader, &orig_owner_id, 700).await;
-
-    // Automatic failover MUST refuse promotion for strict ranges and halt them.
     let promoted_count = leader
         .coordinator
         .failover_unreachable_member(&orig_owner_id)
@@ -1468,7 +1353,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         "failover_unreachable_member must refuse automatic failover for strict ranges"
     );
     sync_all_nodes(&nodes);
-
     let vault_after_auto = range_snapshot(&leader.coordinator, "strict_vault", 1);
     assert_eq!(
         node_id_from_identity(vault_after_auto.owner()),
@@ -1502,8 +1386,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
             .is_halted("strict_override_vault", 1),
         "refused strict auto-failover must halt strict_override_vault/1"
     );
-
-    // Invalid input on POST /v1/admin/cluster/recovery/strict returns HTTP 400.
     let (bad_coll_status, _) = http_post_strict_recovery(
         leader.runtime.clone(),
         serde_json::json!({
@@ -1519,7 +1401,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         bad_coll_status, 400,
         "empty collection must return HTTP 400"
     );
-
     let (bad_range_status, _) = http_post_strict_recovery(
         leader.runtime.clone(),
         serde_json::json!({
@@ -1532,9 +1413,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
     )
     .await;
     assert_eq!(bad_range_status, 400, "range_id=0 must return HTTP 400");
-
-    // Capture surviving replicas' applied LSNs before safe recovery to verify highest-LSN
-    // replica promotion.
     let pre_recovery_lsns: BTreeMap<String, u64> = nodes
         .iter()
         .map(|n| {
@@ -1549,8 +1427,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         max_surviving_lsn > 0,
         "surviving replicas must hold committed pre-kill LSNs: {pre_recovery_lsns:?}"
     );
-
-    // Safe manual recovery on `strict_vault/1` succeeds with HTTP 200.
     let (safe_status, safe_json) = http_post_strict_recovery(
         leader.runtime.clone(),
         serde_json::json!({
@@ -1567,7 +1443,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         "safe strict recovery must return HTTP 200: {safe_json}"
     );
     sync_all_nodes(&nodes);
-
     let vault_recovered = range_snapshot(&leader.coordinator, "strict_vault", 1);
     let promoted_owner = node_id_from_identity(vault_recovered.owner());
     assert_ne!(
@@ -1622,8 +1497,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
             }
         }
     }
-
-    // All pre-kill acknowledged writes must be preserved after safe recovery.
     let rt_check = nodes[promoted_idx].runtime.clone();
     let recovered_rows =
         tokio::task::spawn_blocking(move || query_vault_rows_routed(&rt_check, "strict_vault"))
@@ -1633,8 +1506,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         recovered_rows, expected_vault,
         "all acknowledged pre-kill writes must survive safe manual strict recovery"
     );
-
-    // Writes must resume cleanly on the newly promoted owner across the 2 surviving regions.
     let rt_resume = nodes[promoted_idx].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql_with_retry(
@@ -1648,13 +1519,9 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
     })
     .await
     .expect("join post-recovery writes");
-
     expected_vault[1].1 = 250;
     expected_vault.push((6, 600, "post-recovery-6".to_owned()));
     wait_for_vault_parity(&nodes, "strict_vault", &expected_vault).await;
-
-    // Unsafe recovery on `strict_override_vault/1` (quorum 3 cannot be met with 2 surviving
-    // replicas): without override -> HTTP 409 with `requires_data_loss_override: true`.
     let (unsafe_status, unsafe_json) = http_post_strict_recovery(
         leader.runtime.clone(),
         serde_json::json!({
@@ -1683,8 +1550,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         orig_owner_id,
         "refused unsafe recovery must leave ownership unchanged"
     );
-
-    // Override with empty reason must be rejected (400 or 409, never 200).
     let (empty_reason_status, empty_reason_json) = http_post_strict_recovery(
         leader.runtime.clone(),
         serde_json::json!({
@@ -1701,8 +1566,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         "data-loss override with empty reason must be rejected (400/409): \
          status={empty_reason_status}, body={empty_reason_json}"
     );
-
-    // Override with `allow_data_loss_override: true` and non-empty `reason` succeeds (200).
     let (override_status, override_json) = http_post_strict_recovery(
         leader.runtime.clone(),
         serde_json::json!({
@@ -1719,7 +1582,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         "overridden strict recovery with non-empty reason must return HTTP 200: {override_json}"
     );
     sync_all_nodes(&nodes);
-
     let override_after = range_snapshot(&leader.coordinator, "strict_override_vault", 1);
     let override_owner = node_id_from_identity(override_after.owner());
     assert_ne!(
@@ -1737,7 +1599,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
             .is_halted("strict_override_vault", 1),
         "overridden recovery must clear strict write halt"
     );
-
     let override_owner_idx = find_node_index(&nodes, &override_owner);
     let rt_override_check = nodes[override_owner_idx].runtime.clone();
     let override_rows = tokio::task::spawn_blocking(move || {
@@ -1749,7 +1610,6 @@ async fn step4_strict_range_blocks_auto_failover_and_recovers_via_manual_http_en
         override_rows, expected_override,
         "acknowledged pre-kill writes on strict_override_vault must survive forced promotion"
     );
-
     for node in nodes {
         node.kill_and_release().await;
     }

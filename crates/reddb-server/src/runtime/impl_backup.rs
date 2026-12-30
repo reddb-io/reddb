@@ -1,14 +1,14 @@
 use super::*;
+use crate::replication::scheduler::{BackupResult, BackupStatus};
+use crate::replication::AwaitOutcome;
 
 impl RedDBRuntime {
-    pub fn backup_status(&self) -> crate::replication::scheduler::BackupStatus {
+    pub fn backup_status(&self) -> BackupStatus {
         self.inner.backup_scheduler.status()
     }
-
     pub fn result_blob_cache(&self) -> &crate::storage::cache::BlobCache {
         &self.inner.result_blob_cache
     }
-
     pub fn wal_archive_progress(&self) -> (u64, u64) {
         let current_lsn = self
             .primary_replication()
@@ -17,28 +17,21 @@ impl RedDBRuntime {
         let last_archived_lsn = self.config_u64("timeline.last_archived_lsn", 0);
         (current_lsn, last_archived_lsn)
     }
-
-    pub fn trigger_backup(&self) -> RedDBResult<crate::replication::scheduler::BackupResult> {
+    pub fn trigger_backup(&self) -> RedDBResult<BackupResult> {
         self.run_backup(false)
     }
-
-    pub(super) fn run_backup(
-        &self,
-        scheduled: bool,
-    ) -> RedDBResult<crate::replication::scheduler::BackupResult> {
+    pub(super) fn run_backup(&self, scheduled: bool) -> RedDBResult<BackupResult> {
         let result = (|| {
             self.check_write(crate::runtime::write_gate::WriteKind::Backup)?;
             self.assert_remote_write_allowed("admin/backup")?;
             if let Some(problem) = self.online_backup_problem() {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "no backup was made: {problem}"
-                )));
+                crate::bail!(InvalidOperation, "no backup was made: {problem}");
             }
             let started = std::time::Instant::now();
             if let Some(primary) = self.primary_replication() {
                 primary
                     .complete_logical_spool()
-                    .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                    .map_err(RedDBError::internal)?;
             }
             let (snapshot, snapshot_payload, current_lsn, _log_hold) = {
                 let store = self.inner.db.snapshot().store();
@@ -66,7 +59,6 @@ impl RedDBRuntime {
                 (snapshot, payload, current_lsn, log_hold)
             };
             let mut uploaded_to = None;
-
             if let (Some(backend), Some(path)) = (
                 &self.inner.db.snapshot().remote_backend,
                 self.inner.db.snapshot().path(),
@@ -89,7 +81,7 @@ impl RedDBRuntime {
                     snapshot.snapshot_id,
                     &snapshot_prefix,
                 )
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
                 let snapshot_place = backend.local_path(&snapshot_key).map_or_else(
                     || format!("{}: {snapshot_key}", backend.name()),
                     |path| path.display().to_string(),
@@ -136,14 +128,13 @@ impl RedDBRuntime {
                     crate::storage::wal::publish_snapshot_manifest(backend.as_ref(), &manifest)
                         .map(|_| ())
                 }
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
                 let prev_segment_hash = self.config_string("timeline.last_segment_hash", "");
                 let prev_hash_arg = if prev_segment_hash.is_empty() {
                     None
                 } else {
                     Some(prev_segment_hash)
                 };
-
                 let archived_lsn = if let Some(primary) = self.primary_replication() {
                     let oldest = primary
                         .logical_wal_spool
@@ -151,15 +142,11 @@ impl RedDBRuntime {
                         .and_then(|spool| spool.oldest_lsn().ok().flatten())
                         .or_else(|| primary.wal_buffer.oldest_lsn())
                         .unwrap_or(last_archived_lsn);
-                    if last_archived_lsn > 0 && last_archived_lsn < oldest.saturating_sub(1) {
-                        return Err(RedDBError::Internal(format!(
-                            "logical WAL gap detected: last_archived_lsn={last_archived_lsn}, oldest_available_lsn={oldest}"
-                        )));
-                    }
+                    crate::bail_if!(last_archived_lsn > 0 && last_archived_lsn < oldest.saturating_sub(1), Internal, "logical WAL gap detected: last_archived_lsn={last_archived_lsn}, oldest_available_lsn={oldest}");
                     let mut records = if let Some(spool) = &primary.logical_wal_spool {
                         spool
                             .read_since(last_archived_lsn, usize::MAX)
-                            .map_err(|err| RedDBError::Internal(err.to_string()))?
+                            .map_err(RedDBError::internal)?
                     } else {
                         primary.wal_buffer.read_since(last_archived_lsn, usize::MAX)
                     };
@@ -175,7 +162,7 @@ impl RedDBRuntime {
                         &records,
                         prev_hash_arg,
                     )
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?
+                    .map_err(RedDBError::internal)?
                     {
                         if let Err(error) = self.prune_archived_replication_log(meta.lsn_end) {
                             tracing::warn!(%error, "failed to clean up the replication log after a backup");
@@ -199,7 +186,6 @@ impl RedDBRuntime {
                 } else {
                     last_archived_lsn
                 };
-
                 let head = reddb_file::BackupHead {
                     timeline_id,
                     snapshot_key,
@@ -210,7 +196,7 @@ impl RedDBRuntime {
                     wal_prefix,
                 };
                 crate::storage::wal::publish_backup_head(backend.as_ref(), &head_key, &head)
-                    .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                    .map_err(RedDBError::internal)?;
                 self.inner.db.snapshot().store().set_config_tree(
                     "timeline",
                     &crate::json!({
@@ -234,7 +220,7 @@ impl RedDBRuntime {
                         let timeout = self.inner.commit_settings.ack_timeout;
                         let outcome = self.await_replica_acks(archived_lsn, n, timeout);
                         match outcome {
-                            crate::replication::AwaitOutcome::Reached(count) => {
+                            AwaitOutcome::Reached(count) => {
                                 tracing::debug!(
                                     target: "reddb::backup",
                                     archived_lsn,
@@ -243,7 +229,7 @@ impl RedDBRuntime {
                                     "ack_n: replicas synced before backup return"
                                 );
                             }
-                            crate::replication::AwaitOutcome::TimedOut { observed, required } => {
+                            AwaitOutcome::TimedOut { observed, required } => {
                                 tracing::warn!(
                                     target: "reddb::backup",
                                     archived_lsn,
@@ -253,7 +239,7 @@ impl RedDBRuntime {
                                     "ack_n: timed out waiting for replicas; backup uploaded but DR posture degraded"
                                 );
                             }
-                            crate::replication::AwaitOutcome::NotRequired => {}
+                            AwaitOutcome::NotRequired => {}
                         }
                     }
                     _ => {}
@@ -293,11 +279,9 @@ impl RedDBRuntime {
                         );
                     }
                 }
-
                 uploaded_to = Some(snapshot_place);
             }
-
-            Ok(crate::replication::scheduler::BackupResult {
+            Ok(BackupResult {
                 snapshot_id: snapshot.snapshot_id,
                 uploaded: uploaded_to.is_some(),
                 uploaded_to,
@@ -305,7 +289,6 @@ impl RedDBRuntime {
                 timestamp: snapshot.created_at_unix_ms as u64,
             })
         })();
-
         use crate::runtime::control_events::{EventKind, Outcome, Sensitivity};
         let (current_lsn, last_archived_lsn) = self.wal_archive_progress();
         let mut fields = vec![

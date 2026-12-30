@@ -1,13 +1,10 @@
 import { RedDB, RedDBError } from './wasm/embedded-driver.js'
 import { openEmbeddedRuntime } from './wasm/embedded-host.js'
-
 let compiled
-
 async function bundledModule() {
   const { readFile } = await import('node:fs/promises')
   return WebAssembly.compile(await readFile(new URL('./wasm/reddb_ffi.wasm', import.meta.url)))
 }
-
 export async function connectMemory({ module, memoryBudgetBytes } = {}) {
   if (memoryBudgetBytes !== undefined && (!Number.isSafeInteger(memoryBudgetBytes) || memoryBudgetBytes <= 0)) {
     throw new RedDBError('INVALID_ARGUMENT', 'memoryBudgetBytes must be a positive safe integer')

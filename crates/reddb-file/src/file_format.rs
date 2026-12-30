@@ -267,7 +267,6 @@ pub fn write_paged_cell(
     if offset + total_len > PAGED_PAGE_SIZE {
         return false;
     }
-
     page[offset..offset + 2].copy_from_slice(&key_len.to_le_bytes());
     page[offset + 2..offset + 6].copy_from_slice(&value_len.to_le_bytes());
     page[offset + PAGED_CELL_HEADER_SIZE..offset + PAGED_CELL_HEADER_SIZE + key.len()]
@@ -513,17 +512,14 @@ pub fn encode_paged_dwb_frame<'a>(
     let pages: Vec<_> = pages.into_iter().collect();
     let total = PAGED_DWB_HEADER_SIZE + pages.len() * PAGED_DWB_ENTRY_SIZE;
     let mut out = Vec::with_capacity(total);
-
     out.extend_from_slice(&encode_paged_dwb_header(
         u32::try_from(pages.len()).expect("DWB count fits u32"),
         0,
     ));
-
     for (page_id, page) in pages {
         out.extend_from_slice(&page_id.to_le_bytes());
         out.extend_from_slice(page);
     }
-
     let checksum = crc32(&out[PAGED_DWB_HEADER_SIZE..]);
     out[8..12].copy_from_slice(&checksum.to_le_bytes());
     out
@@ -539,7 +535,6 @@ pub fn decode_paged_dwb_frame(bytes: &[u8]) -> Result<Vec<PagedDwbEntry>, PagedD
             got: bytes.len(),
         });
     }
-
     let actual_checksum = crc32(&bytes[PAGED_DWB_HEADER_SIZE..expected_len]);
     if actual_checksum != stored_checksum {
         return Err(PagedDwbFrameError::ChecksumMismatch {
@@ -547,7 +542,6 @@ pub fn decode_paged_dwb_frame(bytes: &[u8]) -> Result<Vec<PagedDwbEntry>, PagedD
             actual: actual_checksum,
         });
     }
-
     let mut offset = PAGED_DWB_HEADER_SIZE;
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
@@ -597,7 +591,6 @@ impl DatabaseHeader {
         self.version == PAGE_RECOVERY_READ_ONLY_FILE_VERSION
             || self.required_capabilities & FILE_CAPABILITY_RECOVERY_READ_ONLY != 0
     }
-
     pub fn requires_disk_residency(&self) -> bool {
         if self.version < PAGE_REQUIRED_CAPABILITIES_FILE_VERSION {
             page_format_is_disk_resident(self.version)
@@ -832,7 +825,6 @@ fn decode_database_header_fields(
     if !database_header_magic_matches(page) {
         return Err(DatabaseHeaderError::InvalidMagic);
     }
-
     let version = read_u32(page, DB_VERSION_OFFSET)?;
     let page_size = read_u32(page, DB_PAGE_SIZE_OFFSET)?;
     if page_size != PAGED_PAGE_SIZE as u32 {
@@ -1179,7 +1171,6 @@ fn write_u64(bytes: &mut [u8], offset: usize, value: u64) -> Result<(), Database
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn sealed_zone(gen_a: Option<u64>, gen_b: Option<u64>) -> Vec<u8> {
         let mut zone = vec![0u8; PAGED_SUPERBLOCK_ZONE_SIZE];
         for (copy_index, generation) in [gen_a, gen_b].into_iter().enumerate() {
@@ -1188,12 +1179,11 @@ mod tests {
             };
             let start = copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
             let slot = &mut zone[start..start + PAGED_SUPERBLOCK_SLOT_SIZE];
-            init_database_header_page(slot, 3).expect("init header");
-            seal_paged_superblock_slot(slot, copy_index, generation).expect("seal slot");
+            init_database_header_page(slot, 3).expect("");
+            seal_paged_superblock_slot(slot, copy_index, generation).expect("");
         }
         zone
     }
-
     #[test]
     fn superblock_zone_fits_two_sector_aligned_slots_before_page_one() {
         assert_eq!(PAGED_SUPERBLOCK_SLOT_SIZE, 4096);
@@ -1203,20 +1193,14 @@ mod tests {
         assert_eq!(paged_superblock_slot_offset(0), 0);
         assert_eq!(paged_superblock_slot_offset(1), 4096);
     }
-
     #[test]
     fn sealed_slot_round_trips_generation_and_keeps_the_header_readable() {
         let mut slot = vec![0u8; PAGED_SUPERBLOCK_SLOT_SIZE];
-        init_database_header_page(&mut slot, 7).expect("init header");
-        seal_paged_superblock_slot(&mut slot, 1, 42).expect("seal slot");
-
+        init_database_header_page(&mut slot, 7).expect("");
+        seal_paged_superblock_slot(&mut slot, 1, 42).expect("");
         assert_eq!(paged_superblock_slot_generation(&slot, 1), Some(42));
-        assert_eq!(
-            database_header_page_count(&slot).expect("database_header_page_count() should succeed"),
-            7
-        );
+        assert_eq!(database_header_page_count(&slot).expect(""), 7);
     }
-
     #[test]
     fn selection_prefers_the_newest_valid_copy_and_survives_one_torn_slot() {
         let zone = sealed_zone(Some(4), Some(5));
@@ -1237,14 +1221,12 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn a_misdirected_slot_copy_is_rejected_not_read_as_an_older_generation() {
         let zone = sealed_zone(Some(9), None);
         let (slot_zero, _) = zone.split_at(PAGED_SUPERBLOCK_SLOT_SIZE);
         assert_eq!(paged_superblock_slot_generation(slot_zero, 1), None);
     }
-
     #[test]
     fn both_copies_invalid_yields_no_selection() {
         assert_eq!(
@@ -1252,13 +1234,11 @@ mod tests {
             None
         );
         assert_eq!(select_paged_superblock(&[]), None);
-
         let mut zone = sealed_zone(Some(1), Some(2));
         zone[64] ^= 0xFF;
         zone[PAGED_SUPERBLOCK_SLOT_SIZE + 64] ^= 0xFF;
         assert_eq!(select_paged_superblock(&zone), None);
     }
-
     #[test]
     fn the_next_copy_to_write_is_always_the_stale_one() {
         assert_eq!(paged_superblock_next_copy(None), 0);
@@ -1277,13 +1257,11 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn bit_rot_anywhere_in_the_slot_payload_fails_the_crc() {
         let mut slot = vec![0u8; PAGED_SUPERBLOCK_SLOT_SIZE];
-        init_database_header_page(&mut slot, 3).expect("init header");
-        seal_paged_superblock_slot(&mut slot, 0, 1).expect("seal slot");
-
+        init_database_header_page(&mut slot, 3).expect("");
+        seal_paged_superblock_slot(&mut slot, 0, 1).expect("");
         for offset in [
             0,
             40,
@@ -1292,14 +1270,9 @@ mod tests {
         ] {
             let mut rotted = slot.clone();
             rotted[offset] ^= 0x01;
-            assert_eq!(
-                paged_superblock_slot_generation(&rotted, 0),
-                None,
-                "bit rot at offset {offset} must fail the slot CRC"
-            );
+            assert_eq!(paged_superblock_slot_generation(&rotted, 0), None);
         }
     }
-
     #[test]
     fn paged_page_header_round_trips_raw_layout() {
         let header = PagedPageHeader {
@@ -1314,18 +1287,14 @@ mod tests {
             lsn: 66,
             checksum: 55,
         };
-
         let encoded = encode_paged_page_header(&header);
-
         assert_eq!(encoded.len(), PAGED_PAGE_HEADER_SIZE);
         assert_eq!(decode_paged_page_header(&encoded), header);
     }
-
     #[test]
     fn paged_page_header_accessors_update_expected_offsets() {
         let mut page = [0u8; PAGED_PAGE_SIZE];
         page[0] = 13;
-
         set_paged_page_cell_count(&mut page, 2);
         set_paged_page_free_start(&mut page, 34);
         set_paged_page_free_end(&mut page, 4096);
@@ -1333,7 +1302,6 @@ mod tests {
         set_paged_page_right_child(&mut page, 8);
         set_paged_page_lsn(&mut page, 9);
         set_paged_page_checksum(&mut page, 10);
-
         assert_eq!(paged_page_type(&page), 13);
         assert_eq!(paged_page_cell_count(&page), 2);
         assert_eq!(paged_page_free_start(&page), 34);
@@ -1345,39 +1313,32 @@ mod tests {
         clear_paged_page_checksum(&mut page);
         assert_eq!(paged_page_checksum(&page), 0);
     }
-
     #[test]
     fn paged_cell_helpers_round_trip_pointer_and_payload() {
         let mut page = [0u8; PAGED_PAGE_SIZE];
         let pointer = (PAGED_PAGE_SIZE - 14) as u16;
-
         assert!(write_paged_cell(&mut page, pointer, b"key", b"value"));
         assert!(set_paged_cell_pointer(&mut page, 0, pointer));
-
         assert_eq!(paged_cell_pointer(&page, 0), Some(pointer));
-        let cell = paged_cell_bytes(&page, pointer).expect("cell bytes");
-        let (key, value) = paged_cell_key_value(cell).expect("key value");
-
+        let cell = paged_cell_bytes(&page, pointer).expect("");
+        let (key, value) = paged_cell_key_value(cell).expect("");
         assert_eq!(key, b"key");
         assert_eq!(value, b"value");
         assert_eq!(paged_cell_total_len(&page, pointer), Some(14));
     }
-
     #[test]
     fn database_header_field_helpers_preserve_page_zero_offsets() {
         let mut page = vec![0u8; PAGED_PAGE_SIZE];
-
-        init_database_header_page(&mut page, 7).expect("init database header page");
-        set_database_header_version(&mut page, PAGE_FILE_VERSION + 1).expect("set version");
-        set_database_header_page_count(&mut page, 9).expect("set page count");
-        set_database_header_freelist_head(&mut page, 4).expect("set freelist head");
-
+        init_database_header_page(&mut page, 7).expect("");
+        set_database_header_version(&mut page, PAGE_FILE_VERSION + 1).expect("");
+        set_database_header_page_count(&mut page, 9).expect("");
+        set_database_header_freelist_head(&mut page, 4).expect("");
         assert!(database_header_magic_matches(&page));
         assert!(matches!(
             decode_database_header(&page),
             Err(DatabaseHeaderError::UnsupportedDatabaseVersion { .. })
         ));
-        set_database_header_version(&mut page, PAGE_FILE_VERSION).expect("restore version");
+        set_database_header_version(&mut page, PAGE_FILE_VERSION).expect("");
         assert_eq!(
             database_header_page_size(&page).unwrap(),
             PAGED_PAGE_SIZE as u32
@@ -1385,7 +1346,6 @@ mod tests {
         assert_eq!(database_header_page_count(&page).unwrap(), 9);
         assert_eq!(database_header_freelist_head(&page).unwrap(), 4);
     }
-
     #[test]
     fn required_capabilities_round_trip_and_unknown_bits_fail_before_page_reads() {
         let mut page = vec![0u8; PAGED_SUPERBLOCK_SLOT_SIZE];
@@ -1394,16 +1354,14 @@ mod tests {
             required_capabilities: FILE_CAPABILITY_TEMPERATURE,
             ..DatabaseHeader::default()
         };
-        encode_database_header(&mut page, &header).expect("encode capabilities");
+        encode_database_header(&mut page, &header).expect("");
         assert_eq!(
             decode_database_header(&page)
-                .expect("supported capabilities")
+                .expect("")
                 .required_capabilities,
             FILE_CAPABILITY_TEMPERATURE
         );
-
-        set_database_header_required_capabilities(&mut page, 1 << 63)
-            .expect("set unknown capability");
+        set_database_header_required_capabilities(&mut page, 1 << 63).expect("");
         assert_eq!(
             decode_database_header(&page),
             Err(DatabaseHeaderError::UnsupportedRequiredCapabilities(
@@ -1411,7 +1369,6 @@ mod tests {
             ))
         );
     }
-
     #[test]
     fn disk_residency_moves_from_legacy_version_to_explicit_capability() {
         let legacy = DatabaseHeader {
@@ -1419,59 +1376,49 @@ mod tests {
             ..DatabaseHeader::default()
         };
         assert!(legacy.requires_disk_residency());
-
         let resident_result_cache = DatabaseHeader {
             version: PAGE_RESULT_CACHE_FILE_VERSION,
             ..DatabaseHeader::default()
         };
         assert!(!resident_result_cache.requires_disk_residency());
-
         let disk_result_cache = DatabaseHeader {
             version: PAGE_RESULT_CACHE_DISK_FILE_VERSION,
             ..DatabaseHeader::default()
         };
         assert!(disk_result_cache.requires_disk_residency());
-
         let temperature_only = DatabaseHeader {
             version: PAGE_REQUIRED_CAPABILITIES_FILE_VERSION,
             required_capabilities: FILE_CAPABILITY_TEMPERATURE,
             ..DatabaseHeader::default()
         };
         assert!(!temperature_only.requires_disk_residency());
-
         let disk_resident = DatabaseHeader {
             required_capabilities: FILE_CAPABILITY_DISK_RESIDENCY,
             ..temperature_only
         };
         assert!(disk_resident.requires_disk_residency());
     }
-
     #[test]
     fn legacy_headers_ignore_the_reserved_capability_bytes() {
         let mut page = vec![0u8; PAGED_SUPERBLOCK_SLOT_SIZE];
-        init_database_header_page(&mut page, 7).expect("init header");
-        set_database_header_required_capabilities(&mut page, u64::MAX)
-            .expect("fill reserved bytes");
-
+        init_database_header_page(&mut page, 7).expect("");
+        set_database_header_required_capabilities(&mut page, u64::MAX).expect("");
         assert_eq!(
             decode_database_header(&page)
-                .expect("legacy header")
+                .expect("")
                 .required_capabilities,
             0
         );
     }
-
     #[test]
     fn paged_dwb_frame_round_trips_entries_and_validates_checksum() {
         let mut page = [0u8; PAGED_PAGE_SIZE];
         page[0] = 7;
         let frame = encode_paged_dwb_frame([(42, &page)]);
-
-        let entries = decode_paged_dwb_frame(&frame).expect("decode DWB frame");
+        let entries = decode_paged_dwb_frame(&frame).expect("");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].page_id, 42);
         assert_eq!(entries[0].page, page);
-
         let mut corrupted = frame;
         let last = corrupted.len() - 1;
         corrupted[last] ^= 0xFF;
@@ -1480,7 +1427,6 @@ mod tests {
             Err(PagedDwbFrameError::ChecksumMismatch { .. })
         ));
     }
-
     #[test]
     fn paged_encryption_header_round_trips_marker_and_raw_bytes() {
         let header = PagedEncryptionHeader {
@@ -1489,15 +1435,11 @@ mod tests {
         };
         let mut page = vec![0u8; PAGED_PAGE_SIZE];
         let bytes = encode_paged_encryption_header(&header);
-
-        write_paged_encryption_marker_and_header(&mut page, &bytes)
-            .expect("write encryption marker");
-
+        write_paged_encryption_marker_and_header(&mut page, &bytes).expect("");
         assert!(paged_encryption_marker_present(&page));
-        let raw = paged_encryption_header_bytes(&page).expect("header bytes");
+        let raw = paged_encryption_header_bytes(&page).expect("");
         assert_eq!(decode_paged_encryption_header(raw).unwrap(), header);
     }
-
     #[test]
     fn database_header_round_trips_page_zero_contract() {
         let header = DatabaseHeader {
@@ -1542,14 +1484,11 @@ mod tests {
             },
         };
         let mut page = vec![0u8; PAGED_PAGE_SIZE];
-
-        encode_database_header(&mut page, &header).expect("encode header");
-
+        encode_database_header(&mut page, &header).expect("");
         assert!(database_header_magic_matches(&page));
-        let decoded = decode_database_header(&page).expect("decode header");
+        let decoded = decode_database_header(&page).expect("");
         assert_eq!(decoded, header);
     }
-
     #[test]
     fn database_header_rejects_newer_versions() {
         let mut page = vec![0u8; PAGED_PAGE_SIZE];
@@ -1557,8 +1496,7 @@ mod tests {
             version: PAGE_FILE_VERSION + 1,
             ..DatabaseHeader::default()
         };
-        encode_database_header(&mut page, &header).expect("encode header");
-
+        encode_database_header(&mut page, &header).expect("");
         assert!(matches!(
             decode_database_header(&page),
             Err(DatabaseHeaderError::UnsupportedDatabaseVersion { .. })

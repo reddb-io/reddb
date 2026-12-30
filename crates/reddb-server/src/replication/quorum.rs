@@ -24,14 +24,12 @@ impl QuorumConfig {
             timeout: None,
         }
     }
-
     pub fn sync(min_replicas: usize) -> Self {
         Self {
             mode: QuorumMode::Sync { min_replicas },
             timeout: Some(Duration::from_secs(5)),
         }
     }
-
     pub fn regions<I, S>(regions: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -44,17 +42,14 @@ impl QuorumConfig {
             timeout: Some(Duration::from_secs(10)),
         }
     }
-
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
         self
     }
-
     pub fn without_timeout(mut self) -> Self {
         self.timeout = None;
         self
     }
-
     pub fn is_async(&self) -> bool {
         matches!(self.mode, QuorumMode::Async)
     }
@@ -129,27 +124,22 @@ impl QuorumCoordinator {
             regions: parking_lot::RwLock::new(std::collections::HashMap::new()),
         }
     }
-
     pub fn bind_replica_region(&self, replica_id: &str, region: &str) {
         self.regions
             .write()
             .insert(replica_id.to_string(), region.to_string());
     }
-
     pub fn unbind_replica(&self, replica_id: &str) {
         self.regions.write().remove(replica_id);
     }
-
     pub fn connected_regions(&self) -> HashSet<String> {
         self.regions.read().values().cloned().collect()
     }
-
     pub fn wait_for_quorum(&self, target_lsn: u64) -> Result<(), QuorumError> {
         if self.config.is_async() {
             return Ok(());
         }
         self.validate_preconditions()?;
-
         let timeout = self.config.timeout;
         let start = std::time::Instant::now();
         let reached = match &self.config.mode {
@@ -172,7 +162,6 @@ impl QuorumCoordinator {
             acked_regions: self.acked_regions(target_lsn),
         })
     }
-
     pub fn has_quorum(&self, target_lsn: u64) -> bool {
         match &self.config.mode {
             QuorumMode::Async => true,
@@ -188,7 +177,6 @@ impl QuorumCoordinator {
             }
         }
     }
-
     fn validate_preconditions(&self) -> Result<(), QuorumError> {
         match &self.config.mode {
             QuorumMode::Async => Ok(()),
@@ -217,7 +205,6 @@ impl QuorumCoordinator {
             }
         }
     }
-
     fn acked_regions(&self, target_lsn: u64) -> HashSet<String> {
         let replicas = self
             .primary
@@ -231,7 +218,6 @@ impl QuorumCoordinator {
             .filter_map(|r| regions.get(&r.id).cloned())
             .collect()
     }
-
     pub fn commit_watermark(&self) -> u64 {
         match &self.config.mode {
             QuorumMode::Async => 0,
@@ -242,7 +228,6 @@ impl QuorumCoordinator {
             QuorumMode::Regions { required } => self.region_commit_watermark(required),
         }
     }
-
     fn region_commit_watermark(&self, required: &HashSet<String>) -> u64 {
         if required.is_empty() {
             return 0;
@@ -267,7 +252,6 @@ impl QuorumCoordinator {
         }
         watermark
     }
-
     pub fn safe_replay_lsn(&self) -> Option<u64> {
         let replicas = self
             .primary
@@ -276,7 +260,6 @@ impl QuorumCoordinator {
             .unwrap_or_else(|e| e.into_inner());
         replicas.iter().map(|r| r.last_durable_lsn).min()
     }
-
     pub fn config(&self) -> &QuorumConfig {
         &self.config
     }
@@ -285,18 +268,15 @@ impl QuorumCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn primary() -> Arc<PrimaryReplication> {
         Arc::new(PrimaryReplication::new(None))
     }
-
     #[test]
     fn async_mode_returns_immediately() {
         let p = primary();
         let q = QuorumCoordinator::new(Arc::clone(&p), QuorumConfig::async_commit());
         assert!(q.wait_for_quorum(42).is_ok());
     }
-
     #[test]
     fn sync_mode_fails_when_too_few_replicas() {
         let p = primary();
@@ -309,10 +289,9 @@ mod tests {
                 assert_eq!(required, 2);
                 assert_eq!(connected, 0);
             }
-            other => panic!("expected InsufficientReplicas, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn sync_mode_returns_when_enough_acks() {
         let p = primary();
@@ -326,7 +305,6 @@ mod tests {
         );
         assert!(q.wait_for_quorum(10).is_ok());
     }
-
     #[test]
     fn region_mode_needs_all_regions_acked() {
         let p = primary();
@@ -343,7 +321,6 @@ mod tests {
         p.ack_replica("eu_a", 50);
         assert!(q.has_quorum(50));
     }
-
     #[test]
     fn region_mode_requires_durable_lsn_for_watermark() {
         let p = primary();
@@ -355,17 +332,14 @@ mod tests {
         );
         q.bind_replica_region("us_a", "us");
         q.bind_replica_region("eu_a", "eu");
-
         p.ack_replica_lsn("us_a", 50, 50);
         p.ack_replica_lsn("eu_a", 50, 40);
         assert!(!q.has_quorum(50));
         assert_eq!(q.commit_watermark(), 40);
-
         p.ack_replica_lsn("eu_a", 50, 50);
         assert!(q.has_quorum(50));
         assert_eq!(q.commit_watermark(), 50);
     }
-
     #[test]
     fn region_mode_wait_wakes_on_durable_ack() {
         let p = primary();
@@ -377,19 +351,13 @@ mod tests {
         ));
         q.bind_replica_region("us_a", "us");
         q.bind_replica_region("eu_a", "eu");
-
         let waiter = Arc::clone(&q);
         let handle = std::thread::spawn(move || waiter.wait_for_quorum(75));
         std::thread::sleep(Duration::from_millis(20));
         p.ack_replica_lsn("us_a", 75, 75);
         p.ack_replica_lsn("eu_a", 75, 75);
-
-        handle
-            .join()
-            .expect("waiter thread")
-            .expect("quorum should release after durable acks");
+        handle.join().expect("").expect("");
     }
-
     #[test]
     fn region_mode_rejects_missing_regions_upfront() {
         let p = primary();
@@ -403,10 +371,9 @@ mod tests {
             Err(QuorumError::MissingRegions { missing }) => {
                 assert_eq!(missing, vec!["eu".to_string()]);
             }
-            other => panic!("expected MissingRegions, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn safe_replay_lsn_is_min_across_replicas() {
         let p = primary();

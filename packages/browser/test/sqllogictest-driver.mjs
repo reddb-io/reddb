@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { chromium, firefox, webkit } from 'playwright'
-
 const name = process.env.REDDB_CONFORMANCE_BROWSER || 'chromium'
 const storage = process.env.REDDB_CONFORMANCE_STORAGE || 'opfs'
 if (!['opfs', 'memory'].includes(storage)) throw new Error('Expected opfs or memory for REDDB_CONFORMANCE_STORAGE')

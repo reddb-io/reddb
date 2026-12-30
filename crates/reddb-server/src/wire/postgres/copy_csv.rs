@@ -131,11 +131,9 @@ fn parse_copy_options(
     let mut header = false;
     let mut quote: Option<u8> = None;
     let mut escape: Option<u8> = None;
-
     if tokens.is_empty() {
         return Ok(CopyOptions::defaults_for(CopyFormat::Text));
     }
-
     let mut slice = tokens;
     if slice.first().is_some_and(|t| t.token == Token::With) {
         slice = &slice[1..];
@@ -143,7 +141,6 @@ fn parse_copy_options(
             return Err("COPY WITH requires options");
         }
     }
-
     if slice.first().is_some_and(|t| t.token == Token::LParen) {
         let [_, inner @ .., close] = slice else {
             return Err("unterminated COPY option list");
@@ -345,7 +342,6 @@ fn parse_copy_options(
             }
         }
     }
-
     if format == CopyFormat::Text && (quote.is_some() || escape.is_some()) {
         return Err("COPY QUOTE and ESCAPE require FORMAT csv");
     }
@@ -638,7 +634,6 @@ fn unescape_pg_text_field(raw: &str) -> Result<std::borrow::Cow<'_, str>, &'stat
         .map(std::borrow::Cow::Owned)
         .map_err(|_| "COPY text escape produced invalid UTF-8")
 }
-
 struct StreamingCopyDecoder {
     options: CopyOptions,
     column_names: std::sync::Arc<Vec<String>>,
@@ -649,7 +644,6 @@ struct StreamingCopyDecoder {
     total_bytes: usize,
     rows: Vec<Vec<Value>>,
 }
-
 impl StreamingCopyDecoder {
     fn new(
         column_names: std::sync::Arc<Vec<String>>,
@@ -668,7 +662,6 @@ impl StreamingCopyDecoder {
             rows: Vec::new(),
         }
     }
-
     #[cfg(test)]
     fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), (&'static str, String)> {
         if self.eof_marker_seen || chunk.is_empty() {
@@ -678,7 +671,6 @@ impl StreamingCopyDecoder {
         self.carry.extend_from_slice(chunk);
         self.consume_appended(start)
     }
-
     fn consume_appended(&mut self, start: usize) -> Result<(), (&'static str, String)> {
         if self.eof_marker_seen {
             self.carry.truncate(start);
@@ -704,7 +696,6 @@ impl StreamingCopyDecoder {
             CopyFormat::Csv => self.drain_csv_records(false),
         }
     }
-
     fn finish(
         mut self,
     ) -> Result<(std::sync::Arc<Vec<String>>, Vec<Vec<Value>>), (&'static str, String)> {
@@ -716,12 +707,10 @@ impl StreamingCopyDecoder {
         }
         Ok((self.column_names, self.rows))
     }
-
     fn drain_text_lines(&mut self, eof: bool) -> Result<(), (&'static str, String)> {
         let mut consumed = 0usize;
         let delim = self.options.delimiter;
         let expected_cols = self.column_names.len();
-
         loop {
             let remaining = &self.carry[consumed..];
             if remaining.is_empty() {
@@ -747,13 +736,11 @@ impl StreamingCopyDecoder {
                 }
                 None => break,
             };
-
             if line_bytes == b"\\." {
                 self.eof_marker_seen = true;
                 self.carry.clear();
                 return Ok(());
             }
-
             let line = std::str::from_utf8(line_bytes)
                 .map_err(|_| ("22021", "COPY data is not UTF-8".into()))?;
             let skip_header = self.header_pending;
@@ -801,13 +788,11 @@ impl StreamingCopyDecoder {
                 self.rows.push(row);
             }
         }
-
         if consumed > 0 {
             self.carry.drain(..consumed);
         }
         Ok(())
     }
-
     fn drain_csv_records(&mut self, eof: bool) -> Result<(), (&'static str, String)> {
         let delim = self.options.delimiter;
         let quote = self.options.quote;
@@ -815,7 +800,6 @@ impl StreamingCopyDecoder {
         let expected_cols = self.column_names.len();
         let mut consumed = 0usize;
         let mut quoted_buf: Vec<u8> = Vec::new();
-
         while consumed < self.carry.len() {
             let slice = &self.carry[consumed..];
             if slice.starts_with(b"\\.") {
@@ -856,7 +840,6 @@ impl StreamingCopyDecoder {
             };
             let mut col_idx = 0usize;
             let mut record_complete = false;
-
             loop {
                 if pos < slice.len() && slice[pos] == quote {
                     pos += 1;
@@ -956,7 +939,6 @@ impl StreamingCopyDecoder {
                         row.push(val);
                     }
                     col_idx += 1;
-
                     if pos >= slice.len() {
                         if eof {
                             record_complete = true;
@@ -1058,7 +1040,6 @@ impl StreamingCopyDecoder {
                     }
                 }
             }
-
             if !record_complete {
                 break;
             }
@@ -1072,14 +1053,12 @@ impl StreamingCopyDecoder {
                 self.rows.push(row);
             }
         }
-
         if consumed > 0 {
             self.carry.drain(..consumed);
         }
         Ok(())
     }
 }
-
 async fn import<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     runtime: &RedDBRuntime,
@@ -1167,17 +1146,14 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
             .await;
         }
     };
-
     let count = u16::try_from(column_names.len())
         .map_err(|_| PgWireError::Protocol("too many COPY columns".into()))?;
     write_frame(stream, &BackendMessage::CopyIn(count)).await?;
     stream.flush().await?;
-
     let mut decoder =
         StreamingCopyDecoder::new(std::sync::Arc::new(column_names), column_types, options);
     let mut stream_error: Option<(&'static str, String)> = None;
     let mut discard_buf: Vec<u8> = Vec::new();
-
     loop {
         let start = if stream_error.is_none() {
             decoder.carry.len()
@@ -1218,16 +1194,13 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
-
     if let Some((sqlstate, message)) = stream_error {
         return send_error(stream, sqlstate, &message).await;
     }
-
     let (column_names, rows) = match decoder.finish() {
         Ok(pair) => pair,
         Err((sqlstate, message)) => return send_error(stream, sqlstate, &message).await,
     };
-
     let inserted = if rows.is_empty() {
         0
     } else {
@@ -1256,14 +1229,12 @@ async fn import<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     };
-
     write_frame(
         stream,
         &BackendMessage::CommandComplete(format!("COPY {inserted}")),
     )
     .await
 }
-
 fn escape_pg_text_bytes(bytes: &[u8], delimiter: u8, out: &mut Vec<u8>) {
     for &b in bytes {
         match b {
@@ -1282,7 +1253,6 @@ fn escape_pg_text_bytes(bytes: &[u8], delimiter: u8, out: &mut Vec<u8>) {
         }
     }
 }
-
 async fn export<S: AsyncWrite + Unpin>(
     stream: &mut S,
     runtime: &RedDBRuntime,
@@ -1373,11 +1343,9 @@ async fn export<S: AsyncWrite + Unpin>(
     )
     .await
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn decode_with(
         chunks: &[&[u8]],
         cols: &[(&str, Option<DataType>)],
@@ -1391,7 +1359,6 @@ mod tests {
         }
         Ok(dec.finish()?.1)
     }
-
     #[test]
     fn csv_keeps_null_empty_and_multiline_values_distinct() {
         let cols = [("a", None), ("b", None), ("c", None)];
@@ -1400,7 +1367,7 @@ mod tests {
             &cols,
             CopyOptions::defaults_for(CopyFormat::Csv),
         )
-        .expect("valid CSV");
+        .expect("");
         assert_eq!(rows[0], [Value::text("1"), Value::Null, Value::text("")]);
         assert_eq!(
             rows[1],
@@ -1416,7 +1383,7 @@ mod tests {
                 &[("a", None)],
                 CopyOptions::defaults_for(CopyFormat::Csv)
             )
-            .expect("quoted data and legacy end marker"),
+            .expect(""),
             vec![vec![Value::text("\\.")]],
         );
         assert!(decode_with(
@@ -1432,7 +1399,6 @@ mod tests {
         )
         .is_err());
     }
-
     #[test]
     fn text_format_decodes_escapes_nulls_types_and_split_frames() {
         let cols = [
@@ -1445,8 +1411,8 @@ mod tests {
             b"42\thello\\tworld\\n",
             b"line2\tt\t\\N\n99\tback\\\\slash\tf\t\\x41\\102\n\\.\n",
         ];
-        let rows = decode_with(chunks, &cols, CopyOptions::defaults_for(CopyFormat::Text))
-            .expect("valid text COPY");
+        let rows =
+            decode_with(chunks, &cols, CopyOptions::defaults_for(CopyFormat::Text)).expect("");
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0],
@@ -1467,7 +1433,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn parser_accepts_text_default_csv_with_header_and_legacy_syntax() {
         let Some(Ok(CopyCommand::Import {
@@ -1476,40 +1441,36 @@ mod tests {
             options,
         })) = parse("COPY public.ledger (id, amount) FROM STDIN;")
         else {
-            panic!("expected default text COPY");
+            panic!();
         };
         assert_eq!(table, "ledger");
         assert_eq!(columns, vec!["id", "amount"]);
         assert_eq!(options.format, CopyFormat::Text);
         assert_eq!(options.delimiter, b'\t');
         assert_eq!(options.null_string, "\\N");
-
         let Some(Ok(CopyCommand::Import { options, .. })) =
             parse("COPY ledger FROM STDIN (FORMAT csv, HEADER true, DELIMITER ';', NULL 'NULL')")
         else {
-            panic!("expected CSV COPY with parenthesized options");
+            panic!();
         };
         assert_eq!(options.format, CopyFormat::Csv);
         assert!(options.header);
         assert_eq!(options.delimiter, b';');
         assert_eq!(options.null_string, "NULL");
-
         let Some(Ok(CopyCommand::Import { options, .. })) =
             parse("COPY ledger FROM STDIN WITH CSV HEADER DELIMITER '|' NULL 'NA'")
         else {
-            panic!("expected legacy CSV COPY");
+            panic!();
         };
         assert_eq!(options.format, CopyFormat::Csv);
         assert!(options.header);
         assert_eq!(options.delimiter, b'|');
         assert_eq!(options.null_string, "NA");
-
         assert!(matches!(
             parse("COPY ledger FROM STDIN WITH (FORMAT binary)"),
             Some(Err(_))
         ));
     }
-
     #[test]
     fn csv_header_and_split_quoted_chunks_stream_cleanly() {
         let cols = [
@@ -1519,7 +1480,7 @@ mod tests {
         let mut opts = CopyOptions::defaults_for(CopyFormat::Csv);
         opts.header = true;
         let chunks: &[&[u8]] = &[b"id,body\r\n1,\"hel", b"lo\"\"w", b"orld\"\r\n2,plain\n"];
-        let rows = decode_with(chunks, &cols, opts).expect("valid split CSV");
+        let rows = decode_with(chunks, &cols, opts).expect("");
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0],
@@ -1527,7 +1488,6 @@ mod tests {
         );
         assert_eq!(rows[1], vec![Value::Integer(2), Value::text("plain")]);
     }
-
     async fn write_client_frame<W: AsyncWrite + Unpin>(stream: &mut W, tag: u8, payload: &[u8]) {
         let len = u32::try_from(payload.len() + 4).unwrap().to_be_bytes();
         stream.write_all(&[tag]).await.unwrap();
@@ -1535,7 +1495,6 @@ mod tests {
         stream.write_all(payload).await.unwrap();
         stream.flush().await.unwrap();
     }
-
     async fn read_backend_tag_and_body<R: AsyncRead + Unpin>(stream: &mut R) -> (u8, Vec<u8>) {
         use tokio::io::AsyncReadExt;
         let mut header = [0u8; 5];
@@ -1545,10 +1504,9 @@ mod tests {
         stream.read_exact(&mut body).await.unwrap();
         (header[0], body)
     }
-
     #[tokio::test]
     async fn pgwire_copy_from_stdin_text_csv_copyfail_and_error_drain() {
-        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        let rt = std::sync::Arc::new(RedDBRuntime::mem());
         rt.exec("CREATE TABLE ledger (id BIGINT PRIMARY KEY, label TEXT NOT NULL, active BOOLEAN)");
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
@@ -1562,7 +1520,7 @@ mod tests {
             .await
         });
         let (tag, _) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'G', "server must send CopyInResponse");
+        assert_eq!(tag, b'G');
         write_client_frame(&mut client, b'd', b"1\talpha\\t1\tt\n2\tbe").await;
         write_client_frame(&mut client, b'd', b"ta\t\\N\n").await;
         write_client_frame(&mut client, b'c', b"").await;
@@ -1597,7 +1555,7 @@ mod tests {
         write_client_frame(&mut client, b'd', b"99\tshould_abort\tt\n").await;
         write_client_frame(&mut client, b'f', b"client aborted\0").await;
         let (tag, body) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(tag, b'E', "CopyFail must yield ErrorResponse");
+        assert_eq!(tag, b'E');
         assert!(String::from_utf8_lossy(&body).contains("57014"));
         assert!(handle_task.await.unwrap().unwrap());
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
@@ -1610,10 +1568,7 @@ mod tests {
         write_client_frame(&mut client, b'd', b"102\ttrailing_after_err\tf\n").await;
         write_client_frame(&mut client, b'c', b"").await;
         let (tag, body) = read_backend_tag_and_body(&mut client).await;
-        assert_eq!(
-            tag, b'E',
-            "malformed row must yield ErrorResponse after drain"
-        );
+        assert_eq!(tag, b'E');
         assert!(String::from_utf8_lossy(&body).contains("22P04"));
         assert!(handle_task.await.unwrap().unwrap());
         let res = rt.exec("SELECT id, label, active FROM ledger ORDER BY id ASC");
@@ -1643,13 +1598,12 @@ mod tests {
             &cols,
             opts,
         )
-        .expect("PG 18 CSV ESCAPE semantics");
+        .expect("");
         assert_eq!(rows[0], vec![Value::Integer(1), Value::text("literal!x")]);
         assert_eq!(rows[1], vec![Value::Integer(2), Value::text("a\"b")]);
         assert_eq!(rows[2], vec![Value::Integer(3), Value::text("a!b")]);
         assert_eq!(rows[3], vec![Value::Integer(4), Value::text("tail!")]);
     }
-
     #[test]
     fn text_custom_delimiter_escapes_on_export_and_splits_unescaped_on_import() {
         let cols = [
@@ -1670,7 +1624,7 @@ mod tests {
             &cols,
             opts,
         )
-        .expect("PG 18 text custom DELIMITER semantics");
+        .expect("");
         assert_eq!(
             rows[0],
             vec![
@@ -1692,10 +1646,9 @@ mod tests {
             vec![Value::Integer(3), Value::Null, Value::text("tail|end")]
         );
     }
-
     #[tokio::test]
     async fn pgwire_copy_round_trip_custom_text_delimiter_and_csv_escape() {
-        let rt = std::sync::Arc::new(RedDBRuntime::in_memory().expect("in_memory"));
+        let rt = std::sync::Arc::new(RedDBRuntime::mem());
         rt.exec("CREATE TABLE items (id BIGINT PRIMARY KEY, status TEXT, note TEXT)");
         rt.exec(
             "INSERT INTO items (id, status, note) VALUES \
@@ -1722,19 +1675,14 @@ mod tests {
             match tag {
                 b'd' => wire_payload.extend_from_slice(&body),
                 b'c' => break,
-                other => panic!("unexpected tag {other}"),
+                other => panic!("{other}"),
             }
         }
         let (tag, body) = read_backend_tag_and_body(&mut client).await;
         assert_eq!(tag, b'C');
         assert_eq!(&body, b"COPY 3\0");
         assert!(export_task.await.unwrap().unwrap());
-        assert!(
-            String::from_utf8_lossy(&wire_payload).contains("azul\\|verde"),
-            "TEXT export with DELIMITER '|' must escape '|' as '\\|': {:?}",
-            String::from_utf8_lossy(&wire_payload)
-        );
-
+        assert!(String::from_utf8_lossy(&wire_payload).contains("azul\\|verde"));
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let rt_clone = std::sync::Arc::clone(&rt);
         let import_task = tokio::spawn(async move {

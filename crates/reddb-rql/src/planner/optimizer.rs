@@ -3,9 +3,7 @@ use crate::sql_lowering::{effective_table_filter, effective_vector_filter};
 
 pub trait OptimizationPass: Send + Sync {
     fn name(&self) -> &str;
-
     fn apply(&self, query: QueryExpr) -> QueryExpr;
-
     fn benefit(&self) -> u32;
 }
 
@@ -23,46 +21,36 @@ impl QueryOptimizer {
             Box::new(IndexSelectionPass),
             Box::new(LimitPushdownPass),
         ];
-
         Self {
             passes,
             cost_based: true,
         }
     }
-
     pub fn add_pass(&mut self, pass: Box<dyn OptimizationPass>) {
         self.passes.push(pass);
         self.passes.sort_by_key(|b| std::cmp::Reverse(b.benefit()));
     }
-
     pub fn optimize(&self, query: QueryExpr) -> (QueryExpr, Vec<String>) {
         let mut optimized = query;
         let mut applied_passes = Vec::new();
-
         for pass in &self.passes {
             let before = format!("{:?}", optimized);
             optimized = pass.apply(optimized);
             let after = format!("{:?}", optimized);
-
             if before != after {
                 applied_passes.push(pass.name().to_string());
             }
         }
-
         (optimized, applied_passes)
     }
-
     pub fn optimize_with_hints(&self, query: QueryExpr, hints: &OptimizationHints) -> QueryExpr {
         let mut optimized = query;
-
         for pass in &self.passes {
             if hints.disabled_passes.contains(&pass.name().to_string()) {
                 continue;
             }
-
             optimized = pass.apply(optimized);
         }
-
         optimized
     }
 }
@@ -87,14 +75,12 @@ impl OptimizationPass for PredicatePushdownPass {
     fn name(&self) -> &str {
         "PredicatePushdown"
     }
-
     fn apply(&self, query: QueryExpr) -> QueryExpr {
         match query {
             QueryExpr::Join(jq) => self.optimize_join(jq),
             other => other,
         }
     }
-
     fn benefit(&self) -> u32 {
         100
     }
@@ -104,7 +90,6 @@ impl PredicatePushdownPass {
     fn optimize_join(&self, query: JoinQuery) -> QueryExpr {
         let left = self.apply(*query.left);
         let right = self.apply(*query.right);
-
         QueryExpr::Join(JoinQuery {
             left: Box::new(left),
             right: Box::new(right),
@@ -119,13 +104,11 @@ impl OptimizationPass for ProjectionPushdownPass {
     fn name(&self) -> &str {
         "ProjectionPushdown"
     }
-
     fn apply(&self, query: QueryExpr) -> QueryExpr {
         match query {
             QueryExpr::Join(jq) => {
                 let left = self.apply(*jq.left);
                 let right = self.apply(*jq.right);
-
                 QueryExpr::Join(JoinQuery {
                     left: Box::new(left),
                     right: Box::new(right),
@@ -136,7 +119,6 @@ impl OptimizationPass for ProjectionPushdownPass {
             other => other,
         }
     }
-
     fn benefit(&self) -> u32 {
         80
     }
@@ -148,14 +130,12 @@ impl OptimizationPass for JoinReorderingPass {
     fn name(&self) -> &str {
         "JoinReordering"
     }
-
     fn apply(&self, query: QueryExpr) -> QueryExpr {
         match query {
             QueryExpr::Join(jq) => self.optimize_join_order(jq),
             other => other,
         }
     }
-
     fn benefit(&self) -> u32 {
         90
     }
@@ -206,7 +186,6 @@ impl JoinReorderingPass {
             QueryExpr::Join(query)
         }
     }
-
     fn estimate_size(query: &QueryExpr) -> f64 {
         match query {
             QueryExpr::Table(tq) => {
@@ -249,7 +228,6 @@ impl OptimizationPass for IndexSelectionPass {
     fn name(&self) -> &str {
         "IndexSelection"
     }
-
     fn apply(&self, query: QueryExpr) -> QueryExpr {
         match query {
             QueryExpr::Table(mut tq) => {
@@ -264,7 +242,6 @@ impl OptimizationPass for IndexSelectionPass {
             other => other,
         }
     }
-
     fn benefit(&self) -> u32 {
         70
     }
@@ -315,7 +292,6 @@ impl IndexSelectionPass {
             _ => None,
         }
     }
-
     fn field_name(field: &crate::ast::FieldRef) -> String {
         match field {
             crate::ast::FieldRef::TableColumn { column, .. } => column.clone(),
@@ -336,13 +312,11 @@ impl OptimizationPass for LimitPushdownPass {
     fn name(&self) -> &str {
         "LimitPushdown"
     }
-
     fn apply(&self, query: QueryExpr) -> QueryExpr {
         match query {
             QueryExpr::Join(jq) => {
                 let left = self.apply(*jq.left);
                 let right = self.apply(*jq.right);
-
                 QueryExpr::Join(JoinQuery {
                     left: Box::new(left),
                     right: Box::new(right),
@@ -352,7 +326,6 @@ impl OptimizationPass for LimitPushdownPass {
             other => other,
         }
     }
-
     fn benefit(&self) -> u32 {
         60
     }
@@ -373,7 +346,6 @@ mod tests {
         TableQuery,
     };
     use reddb_types::Value;
-
     fn make_table_query(name: &str) -> QueryExpr {
         QueryExpr::Table(TableQuery {
             table: name.to_string(),
@@ -382,33 +354,27 @@ mod tests {
             ..Default::default()
         })
     }
-
     #[test]
     fn test_optimizer_applies_passes() {
         let optimizer = QueryOptimizer::new();
         let query = make_table_query("hosts");
-
         let (optimized, _) = optimizer.optimize(query);
         assert!(matches!(optimized, QueryExpr::Table(_)));
     }
-
     #[test]
     fn test_join_reordering() {
         let optimizer = QueryOptimizer::new();
-
         let small = QueryExpr::Table(TableQuery {
             table: "small".to_string(),
             columns: vec![Projection::All],
             limit: Some(10),
             ..Default::default()
         });
-
         let large = QueryExpr::Table(TableQuery {
             table: "large".to_string(),
             columns: vec![Projection::All],
             ..Default::default()
         });
-
         let join = QueryExpr::Join(JoinQuery {
             left: Box::new(large.clone()),
             right: Box::new(small.clone()),
@@ -436,7 +402,6 @@ mod tests {
             return_items: Vec::new(),
             return_: Vec::new(),
         });
-
         let (optimized, passes) = optimizer.optimize(join);
         assert!(passes.iter().any(|pass| pass == "JoinReordering"));
         if let QueryExpr::Join(jq) = optimized {
@@ -449,16 +414,13 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn optimize_with_hints_can_disable_join_reordering() {
         let optimizer = QueryOptimizer::new();
-
         let large = make_table_query("large");
         let mut small_table = TableQuery::new("small");
         small_table.limit = Some(1);
         let small = QueryExpr::Table(small_table);
-
         let join = QueryExpr::Join(JoinQuery {
             left: Box::new(large),
             right: Box::new(small),
@@ -490,22 +452,19 @@ mod tests {
             disabled_passes: vec!["JoinReordering".to_string()],
             ..OptimizationHints::default()
         };
-
         let optimized = optimizer.optimize_with_hints(join, &hints);
         let QueryExpr::Join(join) = optimized else {
-            panic!("expected join query");
+            panic!();
         };
         let QueryExpr::Table(left) = join.left.as_ref() else {
-            panic!("expected table on left side");
+            panic!();
         };
-
         assert_eq!(left.table, "large");
         assert!(matches!(
             &join.on.left_field,
             FieldRef::TableColumn { table, column } if table == "large" && column == "id"
         ));
     }
-
     #[test]
     fn optimizer_sets_index_hint_on_table_filters() {
         let optimizer = QueryOptimizer::new();
@@ -515,21 +474,15 @@ mod tests {
             op: CompareOp::Eq,
             value: Value::Integer(7),
         });
-
         let (optimized, passes) = optimizer.optimize(QueryExpr::Table(table));
         let QueryExpr::Table(table) = optimized else {
-            panic!("expected table query");
+            panic!();
         };
-        let hint = table
-            .expand
-            .and_then(|expand| expand.index_hint)
-            .expect("expected optimizer index hint");
-
+        let hint = table.expand.and_then(|expand| expand.index_hint).expect("");
         assert!(passes.iter().any(|pass| pass == "IndexSelection"));
         assert_eq!(hint.method, IndexHintMethod::Hash);
         assert_eq!(hint.column, "host_id");
     }
-
     #[test]
     fn index_selection_analyzes_supported_filter_shapes() {
         let range = IndexSelectionPass::analyze_filter(&Filter::Between {
@@ -537,24 +490,21 @@ mod tests {
             low: Value::Integer(1),
             high: Value::Integer(9),
         })
-        .expect("expected range hint");
+        .expect("");
         assert_eq!(range.method, IndexHintMethod::BTree);
         assert_eq!(range.column, "score");
-
         let bitmap = IndexSelectionPass::analyze_filter(&Filter::In {
             field: FieldRef::edge_prop("e", "kind"),
             values: vec![Value::text("http"), Value::text("ssh")],
         })
-        .expect("expected bitmap hint");
+        .expect("");
         assert_eq!(bitmap.method, IndexHintMethod::Bitmap);
         assert_eq!(bitmap.column, "kind");
-
         assert!(IndexSelectionPass::analyze_filter(&Filter::In {
             field: FieldRef::column("", "status"),
             values: (0..11).map(Value::Integer).collect(),
         })
         .is_none());
-
         let fallback_right = IndexSelectionPass::analyze_filter(&Filter::And(
             Box::new(Filter::IsNull(FieldRef::column("", "deleted_at"))),
             Box::new(Filter::Compare {
@@ -563,7 +513,7 @@ mod tests {
                 value: Value::Integer(1),
             }),
         ))
-        .expect("expected right-side AND hint");
+        .expect("");
         assert_eq!(fallback_right.method, IndexHintMethod::Hash);
         assert_eq!(fallback_right.column, "n.id");
     }

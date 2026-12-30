@@ -1,4 +1,9 @@
 use super::*;
+use crate::runtime::continuous_materialized_view::MaterializedViewDescriptor;
+use crate::storage::unified::EntityId;
+use crate::storage::EntityData;
+use crate::telemetry::operator_event::OperatorEvent;
+use std::sync::atomic::Ordering;
 
 impl RedDBRuntime {
     pub(super) fn forget_dropped_table_rls(&self, table: &str) -> RedDBResult<()> {
@@ -24,11 +29,10 @@ impl RedDBRuntime {
             tables.remove(table);
             self.inner
                 .rls_enabled_count
-                .store(tables.len(), std::sync::atomic::Ordering::Release);
+                .store(tables.len(), Ordering::Release);
         }
         Ok(())
     }
-
     pub(super) fn require_application_rls_policy(&self, table: &str) -> RedDBResult<()> {
         self.db().store().try_set_config_tree(
             &format!("rls.required.{table}"),
@@ -37,10 +41,8 @@ impl RedDBRuntime {
         self.inner.rls_requires_policy.write().insert(table.into());
         Ok(())
     }
-
     pub(crate) fn rehydrate_tenant_tables(&self) -> RedDBResult<()> {
         use reddb_types::Value;
-
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection("red.config") else {
             return Ok(());
@@ -84,7 +86,7 @@ impl RedDBRuntime {
                         tables.insert(table.into());
                         self.inner
                             .rls_enabled_count
-                            .store(tables.len(), std::sync::atomic::Ordering::Release);
+                            .store(tables.len(), Ordering::Release);
                     }
                     self.inner.rls_requires_policy.write().insert(table.into());
                     continue;
@@ -107,9 +109,7 @@ impl RedDBRuntime {
                     }
                 }
             }
-            return Err(RedDBError::Internal(format!(
-                "invalid row security marker: {key}"
-            )));
+            crate::bail!(Internal, "invalid row security marker: {key}");
         }
         let tables = self.inner.rls_requires_policy.read().clone();
         for table in tables {
@@ -117,14 +117,13 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn rehydrate_materialized_view_descriptors(&self) -> RedDBResult<()> {
         let store = self.inner.db.snapshot().store();
         let descriptors = crate::runtime::continuous_materialized_view::load_all(store.as_ref())?;
         for descriptor in descriptors {
             match self.load_materialized_view(&descriptor) {
                 Err(RedDBError::Query(detail)) => {
-                    crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
+                    OperatorEvent::SchemaCorruption {
                         collection:
                             crate::runtime::continuous_materialized_view::CATALOG_COLLECTION
                                 .to_string(),
@@ -139,23 +138,24 @@ impl RedDBRuntime {
         self.invalidate_plan_cache();
         Ok(())
     }
-
     pub(super) fn load_materialized_view(
         &self,
-        descriptor: &crate::runtime::continuous_materialized_view::MaterializedViewDescriptor,
+        descriptor: &MaterializedViewDescriptor,
     ) -> RedDBResult<()> {
         let (parsed, _) =
             reddb_rql::parser::parse_stored(&descriptor.source_sql).map_err(|err| {
-                RedDBError::Query(format!(
+                crate::err!(
+                    Query,
                     "failed to re-parse materialized-view source for {}: {err}",
                     descriptor.name
-                ))
+                )
             })?;
         let reddb_rql::ast::QueryExpr::CreateView(create) = parsed.query else {
-            return Err(RedDBError::Query(format!(
+            crate::bail!(
+                Query,
                 "materialized-view source for {} did not re-parse as CREATE VIEW",
                 descriptor.name
-            )));
+            );
         };
         let view_name = create.name.clone();
         self.inner
@@ -178,12 +178,9 @@ impl RedDBRuntime {
         self.note_altered_view(&view_name);
         self.ensure_materialized_view_backing(&view_name)
             .map_err(|err| {
-                RedDBError::Query(format!(
-                    "failed to rehydrate backing collection for materialized view {view_name}: {err}"
-                ))
+                crate::err!(Query, "failed to rehydrate backing collection for materialized view {view_name}: {err}")
             })
     }
-
     pub(crate) fn rehydrate_declared_column_schemas(&self) {
         let store = self.inner.db.snapshot().store();
         for contract in self.inner.db.snapshot().collection_contracts() {
@@ -208,12 +205,10 @@ impl RedDBRuntime {
             manager.compact_recovered_rows();
         }
     }
-
     pub fn register_tenant_table(&self, table: &str, column: &str) {
         self.install_tenant_policy(table, column);
         self.ensure_tenant_index(table, column);
     }
-
     pub(crate) fn install_tenant_policy(&self, table: &str, column: &str) {
         use reddb_rql::ast::{CompareOp, CreatePolicyQuery, Expr, FieldRef, Filter, Span};
         let column = self.tenant_column_name(table, column);
@@ -229,7 +224,7 @@ impl RedDBRuntime {
             span: Span::synthetic(),
         };
         let rhs = Expr::FunctionCall {
-            name: "CURRENT_TENANT".to_string(),
+            name: "CURRENT_TENANT".into(),
             args: Vec::new(),
             span: Span::synthetic(),
         };
@@ -238,10 +233,9 @@ impl RedDBRuntime {
             op: CompareOp::Eq,
             rhs,
         };
-
         let policy = CreatePolicyQuery {
             source_sql: None,
-            name: "__tenant_iso".to_string(),
+            name: "__tenant_iso".into(),
             table: table.to_string(),
             action: None,
             role: None,
@@ -257,10 +251,9 @@ impl RedDBRuntime {
             tables.insert(table.to_string());
             self.inner
                 .rls_enabled_count
-                .store(tables.len(), std::sync::atomic::Ordering::Release);
+                .store(tables.len(), Ordering::Release);
         }
     }
-
     pub(crate) fn ensure_tenant_index(&self, table: &str, column: &str) {
         if column.contains('.') {
             return;
@@ -282,20 +275,16 @@ impl RedDBRuntime {
         {
             return;
         }
-
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(table) else {
             return;
         };
         let entities = manager.query_all(|_| true);
-        let entity_fields: Vec<(
-            crate::storage::unified::EntityId,
-            Vec<(String, reddb_types::Value)>,
-        )> = entities
+        let entity_fields: Vec<(EntityId, Vec<(String, reddb_types::Value)>)> = entities
             .iter()
             .map(|e| {
                 let fields = match &e.data {
-                    crate::storage::EntityData::Row(row) => {
+                    EntityData::Row(row) => {
                         if let Some(ref named) = row.named {
                             named.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
                         } else if let Some(ref schema) = row.schema {
@@ -308,7 +297,7 @@ impl RedDBRuntime {
                             Vec::new()
                         }
                     }
-                    crate::storage::EntityData::Node(node) => node
+                    EntityData::Node(node) => node
                         .properties
                         .iter()
                         .map(|(k, v)| (k.clone(), v.clone()))
@@ -318,7 +307,6 @@ impl RedDBRuntime {
                 (e.id, fields)
             })
             .collect();
-
         let columns = vec![column.to_string()];
         self.snapshot_manager().index_built(table);
         if self
@@ -347,11 +335,9 @@ impl RedDBRuntime {
             });
         self.invalidate_plan_cache();
     }
-
     pub(crate) fn ensure_primary_key_index(&self, table: &str, pk_columns: &[String]) {
         self.ensure_primary_key_index_inner(table, pk_columns, true);
     }
-
     fn ensure_primary_key_index_inner(&self, table: &str, pk_columns: &[String], persist: bool) {
         if pk_columns.is_empty() || pk_columns.iter().any(|c| c.contains('.')) {
             return;
@@ -377,7 +363,6 @@ impl RedDBRuntime {
         }) {
             return;
         }
-
         let store = self.inner.db.snapshot().store();
         let Some(manager) = store.get_collection(table) else {
             return;
@@ -386,14 +371,11 @@ impl RedDBRuntime {
             return;
         }
         let entities = manager.query_all(|_| true);
-        let entity_fields: Vec<(
-            crate::storage::unified::EntityId,
-            Vec<(String, reddb_types::Value)>,
-        )> = entities
+        let entity_fields: Vec<(EntityId, Vec<(String, reddb_types::Value)>)> = entities
             .iter()
             .map(|e| {
                 let fields = match &e.data {
-                    crate::storage::EntityData::Row(row) => row
+                    EntityData::Row(row) => row
                         .iter_fields()
                         .map(|(k, v)| (k.to_string(), v.clone()))
                         .collect(),
@@ -402,7 +384,6 @@ impl RedDBRuntime {
                 (e.id, fields)
             })
             .collect();
-
         let columns = pk_columns.to_vec();
         self.inner.index_store.bind_uuid_columns(table, &self.db());
         self.snapshot_manager().index_built(table);
@@ -437,7 +418,6 @@ impl RedDBRuntime {
         }
         self.invalidate_plan_cache();
     }
-
     pub(crate) fn rehydrate_primary_key_indexes(&self) {
         let contracts = self.inner.db.snapshot().collection_contracts();
         for contract in contracts {
@@ -453,18 +433,15 @@ impl RedDBRuntime {
             self.ensure_primary_key_index_inner(&contract.name, &table_def.primary_key, false);
         }
     }
-
     pub(super) fn drop_tenant_index(&self, table: &str) {
         let topology_lock = self.inner.index_store.collection_topology_lock(table);
         let _topology_guard = topology_lock.write();
         let index_name = format!("__tenant_idx_{table}");
         self.inner.index_store.drop_index(&index_name, table);
     }
-
     pub fn tenant_column(&self, table: &str) -> Option<String> {
         self.inner.tenant_tables.read().get(table).cloned()
     }
-
     pub fn unregister_tenant_table(&self, table: &str) {
         self.inner.tenant_tables.write().remove(table);
         self.inner
@@ -483,10 +460,9 @@ impl RedDBRuntime {
             tables.remove(table);
             self.inner
                 .rls_enabled_count
-                .store(tables.len(), std::sync::atomic::Ordering::Release);
+                .store(tables.len(), Ordering::Release);
         }
     }
-
     pub(crate) fn refresh_table_planner_stats(&self, table: &str) {
         if table == crate::storage::query::planner::stats_catalog::STATS_COLLECTION
             || table == crate::storage::cache::blob::INTERNAL_L2_COLLECTION
@@ -510,11 +486,9 @@ impl RedDBRuntime {
         }
         self.invalidate_plan_cache();
     }
-
     pub(crate) fn note_table_write(&self, table: &str) {
         self.note_table_write_with_ranges(table, false);
     }
-
     pub(super) fn note_table_write_with_ranges(&self, table: &str, native_row_update: bool) {
         super::row_reservation::statement_has_changed();
         let already_dirty = self.inner.planner_dirty_tables.read().contains(table);

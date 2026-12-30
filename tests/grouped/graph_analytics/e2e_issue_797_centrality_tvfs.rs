@@ -8,27 +8,22 @@ use std::collections::BTreeMap;
 use support::PersistentDbPath;
 
 fn run_centrality(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, f64> {
-    let result = rt.execute_query(sql).expect("centrality query");
-    assert_eq!(
-        result.engine, "runtime-graph-tvf",
-        "centrality TVF must route through the TVF executor"
-    );
+    let result = rt.execute_query(sql).expect("");
+    assert_eq!(result.engine, "runtime-graph-tvf");
     let unified = result.result;
     assert_eq!(
         unified.columns,
-        vec!["node_id".to_string(), "score".to_string()],
-        "columns must be node_id, score"
+        vec!["node_id".to_string(), "score".to_string()]
     );
-
     let mut map = BTreeMap::new();
     for rec in &unified.records {
-        let node = match rec.get("node_id").expect("node_id present") {
+        let node = match rec.get("node_id").expect("") {
             Value::Text(s) => s.to_string(),
-            other => panic!("node_id should be Text, got {other:?}"),
+            other => panic!("{other:?}"),
         };
-        let score = match rec.get("score").expect("score present") {
+        let score = match rec.get("score").expect("") {
             Value::Float(f) => *f,
-            other => panic!("score should be Float, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         map.insert(node, score);
     }
@@ -53,21 +48,12 @@ fn betweenness_tvf_ranks_hub_highest() {
     let rt = db.open_runtime();
     let (hub, leaves) = build_graph(&rt);
     let map = run_centrality(&rt, "SELECT * FROM betweenness(g)");
-    assert_eq!(map.len(), 4, "all nodes scored: {map:?}");
+    assert_eq!(map.len(), 4);
     for leaf in &leaves {
-        assert!(
-            map[&hub] >= map[leaf],
-            "hub betweenness {} >= leaf {} {}",
-            map[&hub],
-            leaf,
-            map[leaf]
-        );
+        assert!(map[&hub] >= map[leaf]);
     }
-    assert!(map[&hub] > 0.0, "hub has positive betweenness");
-    assert!(
-        map[&leaves[2]].abs() < 1e-9,
-        "pure-spoke leaf3 has zero betweenness"
-    );
+    assert!(map[&hub] > 0.0);
+    assert!(map[&leaves[2]].abs() < 1e-9);
     assert_eq!(map, run_centrality(&rt, "SELECT * FROM betweenness(g)"));
 }
 
@@ -82,11 +68,10 @@ fn eigenvector_tvf_ranks_hub_highest_and_is_normalised() {
     );
     assert_eq!(map.len(), 4);
     for leaf in &leaves {
-        assert!(map[&hub] >= map[leaf], "hub eigenvector >= leaf {leaf}");
+        assert!(map[&hub] >= map[leaf]);
     }
     let sumsq: f64 = map.values().map(|v| v * v).sum();
-    assert!((sumsq - 1.0).abs() < 1e-6, "unit L2 norm, got {sumsq}");
-
+    assert!((sumsq - 1.0).abs() < 1e-6);
     assert_eq!(
         map,
         run_centrality(
@@ -104,10 +89,10 @@ fn pagerank_tvf_ranks_hub_highest_and_sums_to_one() {
     let map = run_centrality(&rt, "SELECT * FROM pagerank(g)");
     assert_eq!(map.len(), 4);
     for leaf in &leaves {
-        assert!(map[&hub] >= map[leaf], "hub pagerank >= leaf {leaf}");
+        assert!(map[&hub] >= map[leaf]);
     }
     let sum: f64 = map.values().sum();
-    assert!((sum - 1.0).abs() < 1e-9, "PageRank sums to 1, got {sum}");
+    assert!((sum - 1.0).abs() < 1e-9);
     let map2 = run_centrality(
         &rt,
         "SELECT * FROM pagerank(g, damping => 0.85, max_iterations => 100)",
@@ -122,7 +107,6 @@ fn centrality_family_produces_distinct_sensible_rankings() {
     let db = PersistentDbPath::new("issue_797_centrality_family");
     let rt = db.open_runtime();
     let (hub, _leaves) = build_graph(&rt);
-
     let bet = run_centrality(&rt, "SELECT * FROM betweenness(g)");
     let eig = run_centrality(&rt, "SELECT * FROM eigenvector(g)");
     let pr = run_centrality(&rt, "SELECT * FROM pagerank(g)");
@@ -137,12 +121,10 @@ fn centrality_family_produces_distinct_sensible_rankings() {
     assert_eq!(top(&pr), hub);
     assert_ne!(
         bet.values().cloned().collect::<Vec<_>>(),
-        pr.values().cloned().collect::<Vec<_>>(),
-        "betweenness and pagerank are distinct measures"
+        pr.values().cloned().collect::<Vec<_>>()
     );
     assert_ne!(
         eig.values().cloned().collect::<Vec<_>>(),
-        pr.values().cloned().collect::<Vec<_>>(),
-        "eigenvector and pagerank are distinct measures"
+        pr.values().cloned().collect::<Vec<_>>()
     );
 }

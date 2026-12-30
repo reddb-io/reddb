@@ -23,26 +23,28 @@ pub trait RuntimeTestExt {
     fn exec(&self, query: &str) -> RuntimeQueryResult;
     fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult;
     fn exec_err(&self, query: &str) -> RedDBError;
+    #[track_caller]
+    fn rows(&self, query: &str) -> Vec<UnifiedRecord> {
+        self.exec(query).result.records
+    }
 }
 
 impl RuntimeTestExt for RedDBRuntime {
     #[track_caller]
     fn exec(&self, query: &str) -> RuntimeQueryResult {
         self.execute_query(query)
-            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+            .unwrap_or_else(|err| panic!("{query} {err:?}"))
     }
-
     #[track_caller]
     fn exec_params(&self, query: &str, params: &[Value]) -> RuntimeQueryResult {
         self.execute_query_with_params(query, params)
-            .unwrap_or_else(|err| panic!("query failed: {query}\nerror: {err:?}"))
+            .unwrap_or_else(|err| panic!("{query} {err:?}"))
     }
-
     #[track_caller]
     fn exec_err(&self, query: &str) -> RedDBError {
         match self.execute_query(query) {
             Err(err) => err,
-            Ok(res) => panic!("expected query to fail: {query}\ngot: {res:?}"),
+            Ok(res) => panic!("{query} {res:?}"),
         }
     }
 }
@@ -59,7 +61,7 @@ pub fn exec_ok(rt: &RedDBRuntime, sql: &str) {
 
 #[track_caller]
 pub fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("in-memory runtime")
+    RedDBRuntime::in_memory().expect("")
 }
 
 pub fn red_binary() -> PathBuf {
@@ -67,25 +69,20 @@ pub fn red_binary() -> PathBuf {
 }
 
 pub fn bind_port() -> (TcpListener, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port");
-    let port = listener.local_addr().expect("local address").port();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let port = listener.local_addr().expect("").port();
     (listener, port)
 }
 
 pub fn only_record(result: &RuntimeQueryResult) -> &UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for query `{}`",
-        result.query
-    );
+    assert_eq!(result.result.records.len(), 1);
     &result.result.records[0]
 }
 
 pub fn text<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -93,7 +90,7 @@ pub fn uint_value(row: &UnifiedRecord, column: &str) -> u64 {
     match row.get(column) {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) if *value >= 0 => *value as u64,
-        other => panic!("expected unsigned integer column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
@@ -113,17 +110,17 @@ pub fn attach_alice_policy(store: &AuthStore, id: &str, statements: &str) {
     }}"#
     );
     store
-        .put_policy(Policy::from_json_str(&policy).expect("valid policy JSON"))
-        .expect("put policy");
+        .put_policy(Policy::from_json_str(&policy).expect(""))
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform("alice")), id)
-        .expect("attach policy");
+        .expect("");
 }
 
 pub fn author() -> Author {
     Author {
-        name: "test".to_string(),
-        email: "test@reddb.io".to_string(),
+        name: "test".into(),
+        email: "test@reddb.io".into(),
     }
 }
 
@@ -136,7 +133,7 @@ pub fn commit(rt: &RedDBRuntime, conn: u64, msg: &str) -> String {
             allow_empty: true,
             ..Default::default()
         })
-        .expect("commit")
+        .expect("")
         .hash
 }
 
@@ -144,14 +141,14 @@ pub fn graph_node_id(rt: &RedDBRuntime, collection: &str, label: &str) -> String
     rt.db()
         .store()
         .get_collection(collection)
-        .unwrap_or_else(|| panic!("collection '{collection}' should exist"))
+        .unwrap_or_else(|| panic!("{collection}"))
         .query_all(|_| true)
         .into_iter()
         .find_map(|entity| match &entity.kind {
             EntityKind::GraphNode(node) if node.label == label => Some(entity.id.raw().to_string()),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("graph node '{label}' not found in '{collection}'"))
+        .unwrap_or_else(|| panic!("{label} {collection}"))
 }
 
 pub fn make_node(rt: &RedDBRuntime, collection: &str, label: &str) -> String {
@@ -176,12 +173,10 @@ pub fn read_event_payload(rt: &RedDBRuntime, queue: &str) -> JsonValue {
         .records
         .into_iter()
         .next()
-        .unwrap_or_else(|| panic!("no event in queue {queue}"));
+        .unwrap_or_else(|| panic!("{queue}"));
     match record.get("payload") {
-        Some(Value::Json(bytes)) => {
-            serde_json::from_slice(bytes).expect("event payload should be valid JSON")
-        }
-        other => panic!("expected Json payload, got {other:?}"),
+        Some(Value::Json(bytes)) => serde_json::from_slice(bytes).expect(""),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -203,19 +198,17 @@ pub fn http_request(
     } else {
         request.push_str("\r\n");
     }
-
-    let mut stream = TcpStream::connect(addr).expect("connect");
+    let mut stream = TcpStream::connect(addr).expect("");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .expect("set read timeout");
+        .expect("");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .expect("set write timeout");
-    stream.write_all(request.as_bytes()).expect("write request");
-    stream.flush().expect("flush request");
-
+        .expect("");
+    stream.write_all(request.as_bytes()).expect("");
+    stream.flush().expect("");
     let mut response = String::new();
-    stream.read_to_string(&mut response).expect("read response");
+    stream.read_to_string(&mut response).expect("");
     let status = response
         .split_whitespace()
         .nth(1)
@@ -231,14 +224,14 @@ pub fn http_request(
 
 pub async fn read_frame(sock: &mut tokio::net::TcpStream) -> Frame {
     let mut header = [0u8; 16];
-    sock.read_exact(&mut header).await.expect("read header");
+    sock.read_exact(&mut header).await.expect("");
     let len = u32::from_le_bytes([header[0], header[1], header[2], header[3]]) as usize;
     let mut buf = vec![0u8; len];
     buf[..16].copy_from_slice(&header);
     if len > 16 {
-        sock.read_exact(&mut buf[16..]).await.expect("read body");
+        sock.read_exact(&mut buf[16..]).await.expect("");
     }
-    decode_frame(&buf).expect("decode").0
+    decode_frame(&buf).expect("").0
 }
 
 pub async fn wait_for_port(port: u16, max_ms: u64) {
@@ -252,5 +245,5 @@ pub async fn wait_for_port(port: u16, max_ms: u64) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("server never came up on port {port}");
+    panic!("{port}");
 }

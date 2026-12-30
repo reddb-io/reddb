@@ -24,17 +24,14 @@ unsafe impl GlobalAlloc for QueryAllocator {
         record_allocation(layout.size());
         unsafe { System.alloc(layout) }
     }
-
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record_allocation(layout.size());
         unsafe { System.alloc_zeroed(layout) }
     }
-
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         record_allocation(size);
         unsafe { System.realloc(ptr, layout, size) }
     }
-
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) }
     }
@@ -47,7 +44,7 @@ const GRAPH_QUERY: &str = "MATCH (a)-[:step]->(b) RETURN b.name AS name";
 const GRAPH_CALL: &str = "CALL materialized_names()";
 
 fn mixed_graph_fixture(sealed: bool, vector_count: usize) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for query in [
         "SET CONFIG runtime.result_cache.enabled = false",
         "INSERT INTO mixed_graph NODE (label, name) VALUES ('alice', 'Alice')",
@@ -64,18 +61,12 @@ fn mixed_graph_fixture(sealed: bool, vector_count: usize) -> RedDBRuntime {
                 "mixed_graph",
                 UnifiedEntity::vector(id, "mixed_graph", vec![1.0; 16_384]),
             )
-            .expect("fixture vector");
+            .expect("");
     }
-    let manager = store
-        .get_collection("mixed_graph")
-        .expect("mixed collection");
-    assert_eq!(
-        manager.stats().sealed_count,
-        0,
-        "fixture stays in one segment"
-    );
+    let manager = store.get_collection("mixed_graph").expect("");
+    assert_eq!(manager.stats().sealed_count, 0);
     if sealed {
-        manager.force_seal().expect("seal fixture");
+        manager.force_seal().expect("");
         assert_eq!(manager.stats().sealed_count, 1);
     }
     runtime.exec(&format!(
@@ -111,7 +102,7 @@ fn measured_query(
     let scope = AllocationScope;
     let result = runtime.execute_query(query);
     drop(scope);
-    validate(&result.expect("graph read"));
+    validate(&result.expect(""));
     (
         ALLOCATED_BYTES.with(Cell::get),
         LARGEST_ALLOCATION.with(Cell::get),
@@ -133,14 +124,8 @@ fn graph_reads_do_not_copy_vector_payloads_from_mixed_collections() {
         }
     }
     for (allocated_bytes, largest) in measurements {
-        assert!(
-            largest < 64 * 1024,
-            "copied unrelated payload: {largest} bytes"
-        );
-        assert!(
-            allocated_bytes < 512 * 1024,
-            "graph read allocated {allocated_bytes} bytes"
-        );
+        assert!(largest < 64 * 1024);
+        assert!(allocated_bytes < 512 * 1024);
     }
 }
 
@@ -155,24 +140,13 @@ fn native_topology_does_not_copy_unrelated_vector_payloads() {
                 .result
                 .records
                 .iter()
-                .map(|row| {
-                    row.get("label")
-                        .expect("label")
-                        .as_text()
-                        .expect("text label")
-                })
+                .map(|row| row.get("label").expect("").as_text().expect(""))
                 .collect();
             labels.sort();
             assert_eq!(labels, ["alice", "bob"]);
         });
-        assert!(
-            largest < 64 * 1024,
-            "copied unrelated payload: {largest} bytes"
-        );
-        assert!(
-            allocated_bytes < 512 * 1024,
-            "native graph allocated {allocated_bytes} bytes"
-        );
+        assert!(largest < 64 * 1024);
+        assert!(allocated_bytes < 512 * 1024);
     }
 }
 
@@ -181,10 +155,7 @@ fn graph_budget_still_counts_non_graph_scan_candidates() {
     let runtime = mixed_graph_fixture(false, 32);
     runtime.exec("SET CONFIG functions.execution.work_max = 20");
     let error = runtime.exec_err(GRAPH_CALL);
-    assert!(
-        error.to_string().contains("execution work_max exceeded"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("execution work_max exceeded"));
     assert_graph_result(&runtime.exec(GRAPH_QUERY));
 }
 
@@ -198,9 +169,9 @@ fn graph_budget_skips_segments_without_graph_items() {
             let store = runtime.db().store();
             store
                 .get_collection("mixed_graph")
-                .expect("graph")
+                .expect("")
                 .force_seal()
-                .expect("seal graph");
+                .expect("");
             let collection = if same_collection {
                 "mixed_graph"
             } else {
@@ -209,15 +180,13 @@ fn graph_budget_skips_segments_without_graph_items() {
             let vectors = (0..1024)
                 .map(|_| UnifiedEntity::vector(store.next_entity_id(), collection, vec![1.0]))
                 .collect();
-            store
-                .bulk_insert(collection, vectors)
-                .expect("vector-only segment");
+            store.bulk_insert(collection, vectors).expect("");
             if sealed {
                 store
                     .get_collection(collection)
-                    .expect("vectors")
+                    .expect("")
                     .force_seal()
-                    .expect("seal vectors");
+                    .expect("");
             }
             assert_graph_result(&runtime.exec(GRAPH_CALL));
             assert_graph_result(&runtime.exec(GRAPH_QUERY));
@@ -227,11 +196,10 @@ fn graph_budget_skips_segments_without_graph_items() {
 
 #[test]
 fn graph_pruning_rebuilds_after_reopen_and_versioned_rollback() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("graph.rdb");
     for reopening in [false, true] {
-        let runtime =
-            RedDBRuntime::with_options(reddb::RedDBOptions::persistent(&path)).expect("open");
+        let runtime = RedDBRuntime::with_options(reddb::RedDBOptions::persistent(&path)).expect("");
         runtime.exec("SET CONFIG runtime.result_cache.enabled = false");
         if !reopening {
             for query in [
@@ -244,14 +212,14 @@ fn graph_pruning_rebuilds_after_reopen_and_versioned_rollback() {
         }
         reddb::application::VcsUseCases::new(&runtime)
             .set_versioned("mixed_graph", true)
-            .expect("versioned graph");
+            .expect("");
         runtime
             .db()
             .store()
             .get_collection("mixed_graph")
-            .expect("graph")
+            .expect("")
             .force_seal()
-            .expect("seal graph");
+            .expect("");
         assert_graph_result(&runtime.exec(GRAPH_QUERY));
         runtime.exec("BEGIN");
         runtime.exec("UPDATE mixed_graph NODES SET name = 'Changed' WHERE name = 'Bob'");
@@ -290,9 +258,7 @@ fn search_graph_does_not_clone_unreachable_node_or_vector_payloads() {
             .store()
             .context_index()
             .set_collection_enabled("mixed_graph", true);
-        runtime
-            .search_context_input(request.clone())
-            .expect("index seed");
+        runtime.search_context_input(request.clone()).expect("");
         let store = runtime.db().store();
         for index in 0..64 {
             let node = UnifiedEntity::graph_node(
@@ -301,28 +267,28 @@ fn search_graph_does_not_clone_unreachable_node_or_vector_payloads() {
                 "Other",
                 HashMap::from([("payload".into(), Value::text("x".repeat(65_536)))]),
             );
-            store.insert("mixed_graph", node).expect("unreachable node");
+            store.insert("mixed_graph", node).expect("");
         }
         if sealed {
             store
                 .get_collection("mixed_graph")
-                .expect("collection")
+                .expect("")
                 .force_seal()
-                .expect("seal");
+                .expect("");
         }
         request.global_scan = Some(false);
         request.reindex = Some(false);
-        runtime.search_context_input(request.clone()).expect("warm");
+        runtime.search_context_input(request.clone()).expect("");
         ALLOCATED_BYTES.with(|total| total.set(0));
         LARGEST_ALLOCATION.with(|largest| largest.set(0));
         TRACK_ALLOCATIONS.with(|enabled| enabled.set(true));
         let result = runtime.search_context_input(request);
         TRACK_ALLOCATIONS.with(|enabled| enabled.set(false));
-        assert_eq!(result.expect("search").graph.nodes.len(), 2);
+        assert_eq!(result.expect("").graph.nodes.len(), 2);
         let largest = LARGEST_ALLOCATION.with(Cell::get);
         let total = ALLOCATED_BYTES.with(Cell::get);
-        assert!(largest < 65_536, "unrelated payload copied: {largest}");
-        assert!(total < 512 * 1024, "search allocated {total}");
+        assert!(largest < 65_536);
+        assert!(total < 512 * 1024);
     }
 }
 
@@ -351,7 +317,7 @@ fn search_graph_index_cost_does_not_grow_with_unreachable_graph() {
         assert_eq!(
             runtime
                 .search_context_input(request.clone())
-                .expect("index seed")
+                .expect("")
                 .graph
                 .nodes
                 .len(),
@@ -375,15 +341,13 @@ fn search_graph_index_cost_does_not_grow_with_unreachable_graph() {
                 HashMap::new(),
             ));
         }
-        store
-            .bulk_insert("mixed_graph", unrelated)
-            .expect("unreachable graph");
+        store.bulk_insert("mixed_graph", unrelated).expect("");
         if sealed {
             store
                 .get_collection("mixed_graph")
-                .expect("collection")
+                .expect("")
                 .force_seal()
-                .expect("seal");
+                .expect("");
         }
         request.global_scan = Some(false);
         request.reindex = Some(false);
@@ -391,11 +355,8 @@ fn search_graph_index_cost_does_not_grow_with_unreachable_graph() {
         TRACK_ALLOCATIONS.with(|enabled| enabled.set(true));
         let result = runtime.search_context_input(request);
         TRACK_ALLOCATIONS.with(|enabled| enabled.set(false));
-        assert_eq!(result.expect("indexed expansion").graph.nodes.len(), 2);
+        assert_eq!(result.expect("").graph.nodes.len(), 2);
         let total = ALLOCATED_BYTES.with(Cell::get);
-        assert!(
-            total < 512 * 1024,
-            "unreachable graph expanded allocation to {total}"
-        );
+        assert!(total < 512 * 1024);
     }
 }

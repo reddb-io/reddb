@@ -1,6 +1,5 @@
 import { fareHistorySql } from '../browser-example/src/fare-series.ts'
 import { flightQuery } from '../browser-example/src/docs-flights.ts'
-
 export const sections = [
   { id: 'introduction', label: 'Introduction', compactLabel: 'Intro', entry: 'getting-started',
     description: 'Learn how collections work and run your first query.', icon: 'M3 4q5-2 9 1q4-3 9-1v15q-5-2-9 1q-4-3-9-1z M12 5v15' },
@@ -19,7 +18,6 @@ export const sections = [
   { id: 'lab', label: 'Lab', entry: 'lab',
     description: 'Change flight routes and fares, then inspect the results in your browser.', icon: 'M9 3h6 M10 3v7L4 20h16l-6-10V3 M7 15h10' },
 ]
-
 export const collectionGroups = {
   'Choose a model': [
     { slug: 'tables', title: 'Tables', summary: 'Model shared fields, keys and joins.', moved: ['records'] },
@@ -44,26 +42,21 @@ export const collectionGroups = {
     { slug: 'airports', title: 'Airport examples', summary: 'Run table, document and graph queries in your browser.', moved: ['browser-examples', 'airport-tables', 'airport-documents', 'airport-graph', 'orlando-sao-paulo-rio-london'] },
   ],
 }
-
 export const typeGroups = {
   'Choosing a type': ['overview', 'validation'],
   'Values and units': ['primitives', 'temporal', 'temperature'],
   'Domain types': ['network', 'geo', 'locale'],
   'Links and credentials': ['references', 'secrets'],
 }
-
 export const families = {
   types: Object.values(typeGroups).flat(),
   graph: ['model', 'pathfinding', 'centrality', 'community', 'cycles', 'properties', 'topology'],
   vectors: ['hnsw', 'ivf', 'quantization', 'simd', 'tiered-search'],
 }
-
 const lisbonDistance = '(latitude - 38.781)*(latitude - 38.781) + (longitude + 9.136)*(longitude + 9.136)'
 const madridDistance = '(latitude - 40.493)*(latitude - 40.493) + (longitude + 3.572)*(longitude + 3.572)'
 const routeAirports = "FROM flight_airport_locations\nWHERE code IN ('LIS', 'MAD', 'FCO') ORDER BY code"
-
 const tripAirports = "('MCO', 'GRU', 'GIG', 'LHR')"
-
 export const examples = {
   restNotes: ['Read the published notes', 'SELECT id, body FROM notes ORDER BY id'],
   itinerary: ['Plan a flight itinerary', flightQuery('flight-stops', ['LIS'], ['CIA', 'FCO']), [['Run example', 'Lisbon', 'Rome']]],
@@ -103,7 +96,6 @@ export const examples = {
   quantization: ['Encode longitude as one bit', `SELECT code, CASE WHEN longitude >= 0.0 THEN 1 ELSE 0 END AS east_bit\n${routeAirports}`],
   simd: ['Project airport coordinates', `SELECT code, latitude*2 + longitude*3 AS dot_product\n${routeAirports}`],
 }
-
 export const graphActions = {
   bfs: 'Find path', centrality: 'Count degrees', cycles: 'Check for cycles',
   topology: 'Sort nodes', community: 'Find weak components', properties: 'Inspect graph',
@@ -111,9 +103,7 @@ export const graphActions = {
 for (const [id, label] of Object.entries(graphActions)) {
   if (id !== 'bfs') examples[id] = [label, examples.bfs[1]]
 }
-
 examples.topology = ['Sort outbound flight legs', 'SELECT origin, destination FROM flight_network\nWHERE route_id >= 1 AND route_id <= 6 ORDER BY route_id']
-
 export function exampleFor(family, slug) {
   if (family === 'vectors') return Object.hasOwn(examples, slug) ? slug : 'nearest'
   if (family === 'graph') return slug === 'pathfinding' ? 'bfs' : Object.hasOwn(graphActions, slug) ? slug : 'neighbors'

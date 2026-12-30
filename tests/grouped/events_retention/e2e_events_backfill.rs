@@ -10,10 +10,8 @@ fn read_event_payloads(rt: &RedDBRuntime, queue: &str, count: u64) -> Vec<serde_
         .records
         .into_iter()
         .map(|record| match record.get("payload") {
-            Some(Value::Json(bytes)) => {
-                serde_json::from_slice(bytes).expect("event payload should be valid JSON")
-            }
-            other => panic!("expected Json payload, got {other:?}"),
+            Some(Value::Json(bytes)) => serde_json::from_slice(bytes).expect(""),
+            other => panic!("{other:?}"),
         })
         .collect()
 }
@@ -23,7 +21,7 @@ fn queue_len(rt: &RedDBRuntime, queue: &str) -> u64 {
     match result.result.records[0].get("len") {
         Some(Value::UnsignedInteger(value)) => *value,
         Some(Value::Integer(value)) => *value as u64,
-        other => panic!("expected queue len integer, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -36,13 +34,11 @@ fn backfill_enqueues_synthetic_events_with_where_and_limit() {
         "INSERT INTO users (id, email, status) VALUES (1, 'a@example.com', 'active'), (2, 'b@example.com', 'inactive'), (3, 'c@example.com', 'active')",
     );
     exec(&rt, "ALTER TABLE users ADD SUBSCRIPTION audit_sub TO audit");
-
     let result = exec(
         &rt,
         "EVENTS BACKFILL users WHERE status = 'active' TO audit LIMIT 1",
     );
     assert_eq!(result.affected_rows, 1);
-
     let payloads = read_event_payloads(&rt, "audit", 5);
     assert_eq!(payloads.len(), 1);
     assert_eq!(payloads[0]["synthetic"], serde_json::Value::Bool(true));
@@ -71,10 +67,8 @@ fn backfill_rerun_is_idempotent_and_uses_subscription_redact() {
         &rt,
         "ALTER TABLE accounts ADD SUBSCRIPTION masked TO audit REDACT (email)",
     );
-
     exec(&rt, "EVENTS BACKFILL accounts TO audit");
     exec(&rt, "EVENTS BACKFILL accounts TO audit");
-
     assert_eq!(queue_len(&rt, "audit"), 2);
     let payloads = read_event_payloads(&rt, "audit", 5);
     assert_eq!(payloads.len(), 2);
@@ -99,19 +93,15 @@ fn backfill_respects_tenant_scope() {
         &rt,
         "CREATE TABLE users (id INT, tenant_id TEXT, name TEXT) TENANT BY (tenant_id)",
     );
-
     set_current_tenant("acme".to_string());
     exec(&rt, "INSERT INTO users (id, name) VALUES (1, 'Alice')");
     set_current_tenant("globex".to_string());
     exec(&rt, "INSERT INTO users (id, name) VALUES (2, 'Bob')");
     clear_current_tenant();
-
     exec(&rt, "ALTER TABLE users ADD SUBSCRIPTION audit_sub TO audit");
-
     set_current_tenant("acme".to_string());
     exec(&rt, "EVENTS BACKFILL users TO audit");
     clear_current_tenant();
-
     let payloads = read_event_payloads(&rt, "acme__audit", 5);
     assert_eq!(payloads.len(), 1);
     assert_eq!(
@@ -122,8 +112,5 @@ fn backfill_respects_tenant_scope() {
         payloads[0]["after"]["name"],
         serde_json::Value::String("Alice".into())
     );
-    assert!(
-        rt.db().collection_contract("globex__audit").is_none(),
-        "backfill under acme must not create a globex queue"
-    );
+    assert!(rt.db().collection_contract("globex__audit").is_none());
 }

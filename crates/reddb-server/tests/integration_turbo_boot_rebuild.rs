@@ -26,7 +26,7 @@ fn db_path(tag: &str) -> TempDb {
     let dir = tempfile::Builder::new()
         .prefix(&format!("reddb-test-turbo-boot-rebuild-{tag}-"))
         .tempdir()
-        .expect("temp dir");
+        .expect("");
     let path = dir.path().join("reddb.rdb");
     TempDb { _dir: dir, path }
 }
@@ -56,15 +56,13 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
     let n = 2 * BLOCK_LANES + 5;
     let vectors: Vec<Vec<f32>> = (0..n).map(synth_vector).collect();
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-            .expect("runtime boots persistent");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE COLLECTION turbo_boot KIND vector.turbo DIM 8 METRIC cosine");
         for (i, v) in vectors.iter().enumerate() {
             insert_vector(&rt, "turbo_boot", i, v);
         }
     }
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-        .expect("runtime reopens persistent");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let query = vectors[n - 1].clone();
     let query_lit = query
         .iter()
@@ -74,7 +72,6 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
     let runtime_hits = rt.exec(&format!(
         "VECTOR SEARCH turbo_boot SIMILAR TO [{query_lit}] LIMIT 5"
     ));
-
     fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
         let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
         let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -91,19 +88,14 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
         .map(|(i, v)| (i, cosine_distance(&query, v)))
         .collect();
     scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    assert_eq!(
-        runtime_hits.result.len(),
-        5,
-        "runtime returns top-5 after boot rebuild"
-    );
+    assert_eq!(runtime_hits.result.len(), 5);
     let runtime_contents: Vec<String> = runtime_hits
         .result
         .records
         .iter()
         .map(|r| match r.get("content") {
             Some(reddb_types::Value::Text(s)) => s.to_string(),
-            other => panic!("expected text content, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     let oracle_contents: Vec<String> = scored
@@ -111,10 +103,7 @@ fn turbo_collection_recovers_partial_block_tail_after_restart() {
         .take(5)
         .map(|(i, _)| format!("v{i}"))
         .collect();
-    assert_eq!(
-        runtime_contents, oracle_contents,
-        "runtime ordering must match exact scalar oracle after boot rebuild",
-    );
+    assert_eq!(runtime_contents, oracle_contents);
 }
 
 #[test]
@@ -123,23 +112,19 @@ fn turbo_recovery_is_deterministic_across_restarts() {
     let n = BLOCK_LANES + 7;
     let vectors: Vec<Vec<f32>> = (0..n).map(synth_vector).collect();
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-            .expect("runtime boots persistent");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE COLLECTION turbo_det KIND vector.turbo DIM 8 METRIC cosine");
         for (i, v) in vectors.iter().enumerate() {
             insert_vector(&rt, "turbo_det", i, v);
         }
     }
-
     let query_lit = vectors[0]
         .iter()
         .map(|v| format!("{v}"))
         .collect::<Vec<_>>()
         .join(", ");
-
     let run = || -> Vec<String> {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-            .expect("runtime reopens persistent");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         let hits = rt.exec(&format!(
             "VECTOR SEARCH turbo_det SIMILAR TO [{query_lit}] LIMIT 5"
         ));
@@ -148,14 +133,13 @@ fn turbo_recovery_is_deterministic_across_restarts() {
             .iter()
             .map(|r| match r.get("content") {
                 Some(reddb_types::Value::Text(s)) => s.to_string(),
-                other => panic!("expected text content, got {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect()
     };
-
     let a = run();
     let b = run();
-    assert_eq!(a, b, "two restarts produce identical recovery state");
+    assert_eq!(a, b);
 }
 
 #[test]
@@ -169,7 +153,7 @@ fn a_start_with_an_insert_does_not_grow_the_file_by_a_megabyte() {
                 .with_memory_budget(64 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("runtime opens");
+        .expect("");
         for n in 0..COLLECTIONS {
             let name = format!("codes{n}");
             if start == 0 {
@@ -179,13 +163,10 @@ fn a_start_with_an_insert_does_not_grow_the_file_by_a_megabyte() {
             }
             insert_vector(&rt, &name, start, &synth_vector(start));
         }
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         drop(rt);
-        sizes.push(std::fs::metadata(&*path).expect("data file").len());
+        sizes.push(std::fs::metadata(&*path).expect("").len());
     }
     let grown = sizes[5] - sizes[1];
-    assert!(
-        grown < 1024 * 1024,
-        "four starts with {COLLECTIONS} small INSERTs each: {sizes:?}"
-    );
+    assert!(grown < 1024 * 1024);
 }

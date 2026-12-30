@@ -120,7 +120,6 @@ fn input_schema() -> Value {
         "required".into(),
         Value::Array(vec![Value::String("question".into())]),
     );
-
     let mut props = Map::new();
     props.insert(
         "question".into(),
@@ -148,7 +147,6 @@ fn options_schema() -> Value {
             "Per-call overrides mirroring `ASK '...'` SQL clauses. All fields optional.".into(),
         ),
     );
-
     let mut p = Map::new();
     p.insert(
         "strict".into(),
@@ -214,7 +212,6 @@ fn options_schema() -> Value {
             ),
         ]),
     );
-
     let mut cache_obj = Map::new();
     cache_obj.insert("type".into(), Value::String("object".into()));
     cache_obj.insert("additionalProperties".into(), Value::Bool(false));
@@ -236,7 +233,6 @@ fn options_schema() -> Value {
     );
     cache_obj.insert("properties".into(), Value::Object(cache_props));
     p.insert("cache".into(), Value::Object(cache_obj));
-
     p.insert(
         "nocache".into(),
         prop_with(&[
@@ -249,7 +245,6 @@ fn options_schema() -> Value {
             ),
         ]),
     );
-
     s.insert("properties".into(), Value::Object(p));
     Value::Object(s)
 }
@@ -294,7 +289,6 @@ pub fn parse(args: &Value) -> Result<AskInvocation, ParseError> {
         Value::Object(m) => m,
         _ => return Err(ParseError::NotAnObject),
     };
-
     let question = match obj.get("question") {
         Some(Value::String(s)) => {
             let trimmed = s.trim();
@@ -306,7 +300,6 @@ pub fn parse(args: &Value) -> Result<AskInvocation, ParseError> {
         Some(_) => return Err(ParseError::QuestionWrongType),
         None => return Err(ParseError::MissingQuestion),
     };
-
     let mut inv = AskInvocation {
         question,
         strict: None,
@@ -320,13 +313,11 @@ pub fn parse(args: &Value) -> Result<AskInvocation, ParseError> {
         cache_ttl: None,
         nocache: None,
     };
-
     for key in obj.keys() {
         if key != "question" && key != "options" {
             return Err(ParseError::UnknownOption { path: key.clone() });
         }
     }
-
     if let Some(opts_v) = obj.get("options") {
         let opts = match opts_v {
             Value::Object(m) => m,
@@ -339,11 +330,9 @@ pub fn parse(args: &Value) -> Result<AskInvocation, ParseError> {
         };
         parse_options(opts, &mut inv)?;
     }
-
     if inv.cache_ttl.is_some() && matches!(inv.nocache, Some(true)) {
         return Err(ParseError::CacheAndNocache);
     }
-
     Ok(inv)
 }
 
@@ -516,13 +505,9 @@ fn expect_f64(v: &Value, path: &str) -> Result<f64, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn json(s: &str) -> Value {
-        crate::utils::json::parse_json(s)
-            .expect("valid test json")
-            .into()
+        crate::utils::json::parse_json(s).expect("").into()
     }
-
     #[test]
     fn descriptor_top_level_keys_pinned() {
         let d = descriptor();
@@ -531,7 +516,6 @@ mod tests {
         keys.sort();
         assert_eq!(keys, vec!["description", "inputSchema", "name"]);
     }
-
     #[test]
     fn descriptor_name_is_reddb_ask() {
         assert_eq!(
@@ -540,7 +524,6 @@ mod tests {
         );
         assert_eq!(TOOL_NAME, "reddb.ask");
     }
-
     #[test]
     fn description_emphasises_grounding() {
         let desc = descriptor()
@@ -548,11 +531,10 @@ mod tests {
             .and_then(|v| v.as_str())
             .unwrap()
             .to_string();
-        assert!(desc.contains("citation"), "description: {desc}");
-        assert!(desc.contains("sources_flat"), "description: {desc}");
-        assert!(desc.contains("URN"), "description: {desc}");
+        assert!(desc.contains("citation"));
+        assert!(desc.contains("sources_flat"));
+        assert!(desc.contains("URN"));
     }
-
     #[test]
     fn input_schema_requires_question_only() {
         let schema = descriptor().get("inputSchema").cloned().unwrap();
@@ -561,7 +543,6 @@ mod tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0].as_str(), Some("question"));
     }
-
     #[test]
     fn input_schema_rejects_additional_properties() {
         let schema = descriptor().get("inputSchema").cloned().unwrap();
@@ -579,7 +560,6 @@ mod tests {
             Some(false)
         );
     }
-
     #[test]
     fn input_schema_options_keys_match_parser() {
         let schema = descriptor().get("inputSchema").cloned().unwrap();
@@ -612,7 +592,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn input_schema_ranges_pinned() {
         let schema = descriptor().get("inputSchema").cloned().unwrap();
@@ -632,21 +611,18 @@ mod tests {
         let temp = opts.get("temperature").cloned().unwrap();
         assert_eq!(temp.get("maximum").and_then(|v| v.as_f64()), Some(2.0));
     }
-
     #[test]
     fn descriptor_is_deterministic() {
         let a = descriptor().to_string_compact();
         let b = descriptor().to_string_compact();
         assert_eq!(a, b);
     }
-
     #[test]
     fn parse_minimal_question_only() {
         let inv = parse(&json(r#"{"question":"hi"}"#)).unwrap();
         assert_eq!(inv.question, "hi");
         assert!(inv.strict.is_none() && inv.limit.is_none() && inv.cache_ttl.is_none());
     }
-
     #[test]
     fn parse_full_options() {
         let v = json(
@@ -677,43 +653,36 @@ mod tests {
         assert_eq!(inv.cache_ttl.as_deref(), Some("5m"));
         assert!(inv.nocache.is_none());
     }
-
     #[test]
     fn parse_nocache_alone() {
         let inv = parse(&json(r#"{"question":"q","options":{"nocache":true}}"#)).unwrap();
         assert_eq!(inv.nocache, Some(true));
         assert!(inv.cache_ttl.is_none());
     }
-
     #[test]
     fn parse_preserves_untrimmed_question() {
         let inv = parse(&json(r#"{"question":"  hi  "}"#)).unwrap();
         assert_eq!(inv.question, "  hi  ");
     }
-
     #[test]
     fn parse_seed_zero_preserved() {
         let inv = parse(&json(r#"{"question":"q","options":{"seed":0}}"#)).unwrap();
         assert_eq!(inv.seed, Some(0));
     }
-
     #[test]
     fn parse_temperature_zero_preserved() {
         let inv = parse(&json(r#"{"question":"q","options":{"temperature":0}}"#)).unwrap();
         assert_eq!(inv.temperature, Some(0.0));
     }
-
     #[test]
     fn parse_rejects_non_object_args() {
         let err = parse(&json("[]")).unwrap_err();
         assert_eq!(err, ParseError::NotAnObject);
     }
-
     #[test]
     fn parse_rejects_missing_question() {
         assert_eq!(parse(&json("{}")).unwrap_err(), ParseError::MissingQuestion);
     }
-
     #[test]
     fn parse_rejects_empty_question() {
         assert_eq!(
@@ -721,7 +690,6 @@ mod tests {
             ParseError::MissingQuestion
         );
     }
-
     #[test]
     fn parse_rejects_non_string_question() {
         assert_eq!(
@@ -729,7 +697,6 @@ mod tests {
             ParseError::QuestionWrongType
         );
     }
-
     #[test]
     fn parse_rejects_unknown_top_level_key() {
         let err = parse(&json(r#"{"question":"q","extra":1}"#)).unwrap_err();
@@ -740,7 +707,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn parse_rejects_unknown_option_key() {
         let err = parse(&json(r#"{"question":"q","options":{"tempurature":0}}"#)).unwrap_err();
@@ -751,7 +717,6 @@ mod tests {
             }
         );
     }
-
     #[test]
     fn parse_rejects_options_not_object() {
         let err = parse(&json(r#"{"question":"q","options":"strict"}"#)).unwrap_err();
@@ -760,46 +725,41 @@ mod tests {
                 assert_eq!(path, "options");
                 assert_eq!(expected, "object");
             }
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn parse_rejects_limit_out_of_range_high() {
         let err = parse(&json(r#"{"question":"q","options":{"limit":201}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.limit"),
-            _ => panic!("wrong variant: {err:?}"),
+            _ => panic!("{err:?}"),
         }
     }
-
     #[test]
     fn parse_rejects_limit_zero() {
         let err = parse(&json(r#"{"question":"q","options":{"limit":0}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.limit"),
-            _ => panic!("wrong variant: {err:?}"),
+            _ => panic!("{err:?}"),
         }
     }
-
     #[test]
     fn parse_rejects_min_score_above_one() {
         let err = parse(&json(r#"{"question":"q","options":{"min_score":1.5}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.min_score"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn parse_rejects_temperature_negative() {
         let err = parse(&json(r#"{"question":"q","options":{"temperature":-0.1}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.temperature"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn parse_rejects_non_integer_seed() {
         let err = parse(&json(r#"{"question":"q","options":{"seed":1.5}}"#)).unwrap_err();
@@ -808,19 +768,17 @@ mod tests {
                 assert_eq!(path, "options.seed");
                 assert_eq!(expected, "integer");
             }
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn parse_rejects_negative_seed() {
         let err = parse(&json(r#"{"question":"q","options":{"seed":-1}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.seed"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn parse_rejects_cache_without_ttl() {
         let err = parse(&json(r#"{"question":"q","options":{"cache":{}}}"#)).unwrap_err();
@@ -829,10 +787,9 @@ mod tests {
                 assert_eq!(path, "options.cache.ttl");
                 assert_eq!(expected, "string");
             }
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn parse_rejects_cache_extra_key() {
         let err = parse(&json(
@@ -841,10 +798,9 @@ mod tests {
         .unwrap_err();
         match err {
             ParseError::UnknownOption { path } => assert_eq!(path, "options.cache.mode"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn parse_rejects_cache_and_nocache_together() {
         let err = parse(&json(
@@ -853,7 +809,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, ParseError::CacheAndNocache);
     }
-
     #[test]
     fn parse_allows_nocache_false_with_cache() {
         let inv = parse(&json(
@@ -863,16 +818,14 @@ mod tests {
         assert_eq!(inv.cache_ttl.as_deref(), Some("5m"));
         assert_eq!(inv.nocache, Some(false));
     }
-
     #[test]
     fn parse_rejects_empty_using_string() {
         let err = parse(&json(r#"{"question":"q","options":{"using":""}}"#)).unwrap_err();
         match err {
             ParseError::OutOfRange { path, .. } => assert_eq!(path, "options.using"),
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn parse_rejects_using_wrong_type() {
         let err = parse(&json(r#"{"question":"q","options":{"using":1}}"#)).unwrap_err();
@@ -881,16 +834,14 @@ mod tests {
                 assert_eq!(path, "options.using");
                 assert_eq!(expected, "string");
             }
-            _ => panic!("wrong variant"),
+            _ => panic!(),
         }
     }
-
     #[test]
     fn parse_is_deterministic() {
         let v = json(r#"{"question":"q","options":{"strict":true,"limit":10,"seed":7}}"#);
         assert_eq!(parse(&v).unwrap(), parse(&v).unwrap());
     }
-
     #[test]
     fn remote_rql_rendering_escapes_question_and_option_literals() {
         let invocation = parse(&json(
@@ -909,8 +860,7 @@ mod tests {
               }
             }"#,
         ))
-        .expect("valid MCP ASK invocation");
-
+        .expect("");
         let rql = invocation.to_rql();
         assert_eq!(
             rql,
@@ -918,16 +868,14 @@ mod tests {
              'vendor''s-model' LIMIT 7 MIN_SCORE 0.75 DEPTH 2 TEMPERATURE 0 SEED 42 \
              STRICT ON CACHE TTL '5m'"
         );
-        reddb_rql::modes::parse_multi(&rql).expect("rendered ASK must parse as production RQL");
+        reddb_rql::modes::parse_multi(&rql).expect("");
     }
-
     #[test]
     fn remote_rql_rendering_preserves_nocache_and_lenient_mode() {
         let invocation = parse(&json(
             r#"{"question":"summarize incidents","options":{"strict":false,"nocache":true}}"#,
         ))
-        .expect("valid MCP ASK invocation");
-
+        .expect("");
         assert_eq!(
             invocation.to_rql(),
             "ASK 'summarize incidents' STRICT OFF NOCACHE"

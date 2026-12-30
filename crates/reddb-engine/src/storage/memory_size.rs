@@ -188,7 +188,6 @@ pub fn entity_bytes(entity: &UnifiedEntity) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn nested_arrays_charge_slots_and_variable_payloads_per_owner() {
         let shared = Value::text("shared payload");
@@ -200,7 +199,6 @@ mod tests {
         let another_owner = value.clone();
         assert_eq!(value_heap_bytes(&value), value_heap_bytes(&another_owner));
     }
-
     #[test]
     fn excessively_nested_api_values_fail_closed() {
         let mut value = Value::Null;

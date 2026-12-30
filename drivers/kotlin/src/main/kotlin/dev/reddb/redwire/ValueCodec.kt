@@ -1,5 +1,4 @@
 package dev.reddb.redwire
-
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ArrayNode
@@ -13,12 +12,6 @@ import java.nio.charset.StandardCharsets
 import java.time.Instant
 import java.util.Base64
 import java.util.UUID
-
-/**
- * Parameter codec for RedWire QueryWithParams payloads.
- *
- * Layout: u32 sql_len | sql utf8 | u32 param_count | encoded values.
- */
 public object ValueCodec {
     public const val TAG_NULL: Int = 0x00
     public const val TAG_BOOL: Int = 0x01
@@ -30,14 +23,10 @@ public object ValueCodec {
     public const val TAG_JSON: Int = 0x07
     public const val TAG_TIMESTAMP: Int = 0x08
     public const val TAG_UUID: Int = 0x09
-
     public const val MAX_PARAM_COUNT: Int = 65_536
     public const val MAX_VALUE_PAYLOAD_LEN: Int = Frame.MAX_FRAME_SIZE
-
     private val mapper: ObjectMapper = jacksonObjectMapper()
-
     public data class Timestamp(public val seconds: Long)
-
     public fun encodeQueryWithParams(sql: String, params: Array<out Any?>?): ByteArray {
         val values = params ?: emptyArray()
         require(values.size <= MAX_PARAM_COUNT) {
@@ -47,7 +36,6 @@ public object ValueCodec {
         require(sqlBytes.size <= MAX_VALUE_PAYLOAD_LEN) {
             "sql_len ${sqlBytes.size} > $MAX_VALUE_PAYLOAD_LEN"
         }
-
         val encoded = ArrayList<ByteArray>(values.size)
         var total = 4 + sqlBytes.size + 4
         for (i in values.indices) {
@@ -59,7 +47,6 @@ public object ValueCodec {
                 throw IllegalArgumentException("param[$i]: ${e.message}", e)
             }
         }
-
         val out = ByteBuffer.allocate(total).order(ByteOrder.LITTLE_ENDIAN)
         out.putInt(sqlBytes.size)
         out.put(sqlBytes)
@@ -67,7 +54,6 @@ public object ValueCodec {
         for (value in encoded) out.put(value)
         return out.array()
     }
-
     public fun encodeValue(value: Any?): ByteArray {
         return when (value) {
             null -> byteArrayOf(TAG_NULL.toByte())
@@ -94,7 +80,6 @@ public object ValueCodec {
             else -> throw IllegalArgumentException("unsupported param type ${value::class.java.name}")
         }
     }
-
     public fun toHttpParams(params: Array<out Any?>?): ArrayNode {
         val values = params ?: emptyArray()
         val out = JsonNodeFactory.instance.arrayNode()
@@ -107,7 +92,6 @@ public object ValueCodec {
         }
         return out
     }
-
     private fun toHttpParam(value: Any?): JsonNode {
         return when (value) {
             null -> JsonNodeFactory.instance.nullNode()
@@ -142,21 +126,18 @@ public object ValueCodec {
             else -> throw IllegalArgumentException("unsupported param type ${value::class.java.name}")
         }
     }
-
     private fun encodeI64(value: Long, tag: Int): ByteArray {
         val out = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
         out.put(tag.toByte())
         out.putLong(value)
         return out.array()
     }
-
     private fun encodeF64(value: Double): ByteArray {
         val out = ByteBuffer.allocate(9).order(ByteOrder.LITTLE_ENDIAN)
         out.put(TAG_FLOAT.toByte())
         out.putDouble(value)
         return out.array()
     }
-
     private fun encodeLenPrefixed(tag: Int, bytes: ByteArray): ByteArray {
         require(bytes.size <= MAX_VALUE_PAYLOAD_LEN) {
             "value len ${bytes.size} > $MAX_VALUE_PAYLOAD_LEN"
@@ -167,7 +148,6 @@ public object ValueCodec {
         out.put(bytes)
         return out.array()
     }
-
     private fun encodeVector(values: FloatArray): ByteArray {
         val bytes = values.size * 4
         require(bytes <= MAX_VALUE_PAYLOAD_LEN) {
@@ -179,7 +159,6 @@ public object ValueCodec {
         for (value in values) out.putFloat(value)
         return out.array()
     }
-
     private fun encodeUuid(uuid: UUID): ByteArray {
         val out = ByteBuffer.allocate(17).order(ByteOrder.BIG_ENDIAN)
         out.put(TAG_UUID.toByte())
@@ -187,10 +166,8 @@ public object ValueCodec {
         out.putLong(uuid.leastSignificantBits)
         return out.array()
     }
-
     private fun encodeJson(value: Any?): ByteArray =
         encodeLenPrefixed(TAG_JSON, canonicalJson(value).toByteArray(StandardCharsets.UTF_8))
-
     private fun canonicalJson(value: Any?): String {
         return try {
             mapper.writeValueAsString(canonicalize(value))
@@ -198,7 +175,6 @@ public object ValueCodec {
             throw RedDBException.ProtocolError("json param encode failed: ${e.message}", e)
         }
     }
-
     private fun canonicalize(value: Any?): JsonNode {
         return when (value) {
             null -> JsonNodeFactory.instance.nullNode()
@@ -233,13 +209,11 @@ public object ValueCodec {
             else -> mapper.valueToTree(value)
         }
     }
-
     private fun vectorNode(values: FloatArray): ArrayNode {
         val out = JsonNodeFactory.instance.arrayNode()
         for (value in values) out.add(value.toDouble())
         return out
     }
-
     private fun isFloatList(value: List<*>): Boolean =
         value.all { it is Float }
 }

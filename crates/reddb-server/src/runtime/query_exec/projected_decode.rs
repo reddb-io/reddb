@@ -55,7 +55,6 @@ pub(super) fn enter_query_scope(db: &RedDB, query: &TableQuery) -> ProjectedDeco
     if FORCE_FULL_DECODE_FOR_TEST.with(std::cell::Cell::get) {
         return push_scope(None);
     }
-
     let next = db
         .store()
         .get_collection(&query.table)
@@ -165,14 +164,12 @@ pub(super) fn compute_required_columns(db: &RedDB, query: &TableQuery) -> Option
     if !query_eligible_for_projected_decode(db, query) {
         return None;
     }
-
     let table_name = query.table.as_str();
     let table_alias = query.alias.as_deref();
     let projections = effective_table_projections(query);
     if projections.is_empty() || super::runtime_projections_use_document_path(&projections, query) {
         return None;
     }
-
     let mut columns = BTreeSet::new();
     if !collect_query_clause_columns(
         db,
@@ -184,7 +181,6 @@ pub(super) fn compute_required_columns(db: &RedDB, query: &TableQuery) -> Option
     ) {
         return None;
     }
-
     add_contract_and_envelope_columns(db, table_name, &mut columns);
     Some(columns.into_iter().collect())
 }
@@ -199,19 +195,16 @@ fn query_eligible_for_projected_decode(db: &RedDB, query: &TableQuery) -> bool {
     {
         return false;
     }
-
     if let Some(contract) = db.collection_contract_arc(&query.table) {
         if !contract.declared_model.is_table() {
             return false;
         }
     }
-
     if let Some(plan) = crate::runtime::masking::active_plan_for_table(&query.table) {
         if plan.holds_documents() {
             return false;
         }
     }
-
     true
 }
 
@@ -238,7 +231,6 @@ fn collect_query_clause_columns(
             return false;
         }
     }
-
     let bound_filter = super::super::bound_table_filter(db, query);
     if let Some(ref filter) = bound_filter {
         if super::runtime_filter_uses_document_path(filter, query)
@@ -259,7 +251,6 @@ fn collect_query_clause_columns(
             return false;
         }
     }
-
     for order in &query.order_by {
         if let Some(ref expr) = order.expr {
             if !collect_safe_expr(expr, table_name, table_alias, columns) {
@@ -269,7 +260,6 @@ fn collect_query_clause_columns(
             return false;
         }
     }
-
     for expr in effective_table_group_by_exprs(query) {
         if !collect_safe_expr(&expr, table_name, table_alias, columns) {
             return false;
@@ -523,7 +513,6 @@ mod tests {
     use reddb_types::Value;
     use std::sync::Arc;
     use std::time::Instant;
-
     fn without_projected_decode<R>(f: impl FnOnce() -> R) -> R {
         struct Reset(bool);
         impl Drop for Reset {
@@ -535,23 +524,18 @@ mod tests {
         let _reset = Reset(previous);
         f()
     }
-
     fn parse_table_query(sql: &str) -> TableQuery {
-        let parsed = reddb_rql::parser::parse(sql)
-            .expect("invariant: valid test SQL")
-            .query;
+        let parsed = reddb_rql::parser::parse(sql).expect("").query;
         match parsed {
             QueryExpr::Table(query) => query,
-            other => panic!("expected TableQuery, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     fn exec(runtime: &RedDBRuntime, sql: &str) {
         runtime
             .execute_query(sql)
-            .unwrap_or_else(|err| panic!("SQL failed `{sql}`: {err}"));
+            .unwrap_or_else(|err| panic!("{sql} {err}"));
     }
-
     fn extract_column(
         result: &crate::runtime::RuntimeQueryResult,
         column: &str,
@@ -563,11 +547,9 @@ mod tests {
             .map(|row| row.get(column).cloned())
             .collect()
     }
-
     #[test]
     fn projected_decode_preserves_legacy_order_by_inputs() {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("invariant: runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
         exec(
             &runtime,
             r#"CREATE TABLE evolving (seq INTEGER, "kind" TEXT, payload TEXT)"#,
@@ -576,40 +558,30 @@ mod tests {
         let query = parse_table_query(
             "SELECT seq AS n FROM evolving WHERE seq > 0 ORDER BY red_kind LIMIT 1",
         );
-        let cols = compute_required_columns(&runtime.db(), &query).expect("narrow projection");
+        let cols = compute_required_columns(&runtime.db(), &query).expect("");
         for required in ["seq", "red_kind", "kind"] {
-            assert!(
-                cols.iter().any(|c| c == required),
-                "missing {required} in {cols:?}"
-            );
+            assert!(cols.iter().any(|c| c == required));
         }
         assert!(!cols.iter().any(|c| c == "payload"));
     }
-
     #[test]
     fn required_columns_covers_select_where_order_by_and_rejects_unsafe_shapes() {
-        let runtime =
-            RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("invariant: runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::in_memory()).expect("");
         exec(
             &runtime,
             "CREATE TABLE msgs (message_id TEXT, thread_id TEXT, seq INTEGER, status TEXT, payload_json TEXT)",
         );
         exec(&runtime, "CREATE DOCUMENT docs");
         let db = runtime.db();
-
         let narrow = parse_table_query(
             "SELECT message_id FROM msgs WHERE thread_id = 't-1' AND status IS NOT NULL ORDER BY seq DESC",
         );
-        let cols = compute_required_columns(&db, &narrow)
-            .expect("invariant: narrow table SELECT is projectable");
+        let cols = compute_required_columns(&db, &narrow).expect("");
         assert!(cols.iter().any(|c| c == "message_id"));
         assert!(cols.iter().any(|c| c == "thread_id"));
         assert!(cols.iter().any(|c| c == "status"));
         assert!(cols.iter().any(|c| c == "seq"));
-        assert!(
-            !cols.iter().any(|c| c == "payload_json"),
-            "unused wide column must stay excluded: {cols:?}"
-        );
+        assert!(!cols.iter().any(|c| c == "payload_json"));
         let star = parse_table_query("SELECT * FROM msgs WHERE thread_id = 't-1'");
         assert!(compute_required_columns(&db, &star).is_none());
         let doc_query = parse_table_query("SELECT title FROM docs WHERE status = 'ok'");
@@ -619,18 +591,16 @@ mod tests {
         );
         assert!(compute_required_columns(&db, &exists_query).is_none());
     }
-
     fn seed_paged_wide_messages(path: &std::path::Path) -> RedDBRuntime {
         let open = || {
             RedDBRuntime::with_options(
                 RedDBOptions::persistent(path).with_bounded_disk_residency(true),
             )
-            .expect("invariant: open persistent runtime")
+            .expect("")
         };
         let payload =
             "{\"role\":\"assistant\",\"content\":\"0123456789abcdef_payload_chunk\"}".repeat(140);
         assert!(payload.len() >= 8192);
-
         {
             let seed = open();
             exec(
@@ -670,31 +640,25 @@ mod tests {
                     ),
                 );
             }
-            seed.checkpoint().expect("invariant: checkpoint 5000 rows");
+            seed.checkpoint().expect("");
         }
-
         let runtime = open();
         exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
-        assert!(
-            runtime
-                .db()
-                .store()
-                .get_collection("orchestration_v2_projection_messages")
-                .expect("invariant: table exists")
-                .has_backing(),
-            "reopened table must be page-backed"
-        );
+        assert!(runtime
+            .db()
+            .store()
+            .get_collection("orchestration_v2_projection_messages")
+            .expect("")
+            .has_backing());
         runtime
     }
-
     fn verify_mvcc_uncommitted_parity(runtime: &RedDBRuntime) {
         let run_conn = |conn_id: u64, sql: &str| {
             set_current_connection_id(91_000 + conn_id);
             let res = runtime.execute_query(sql);
             clear_current_connection_id();
-            res.unwrap_or_else(|e| panic!("conn {conn_id} `{sql}`: {e}"))
+            res.unwrap_or_else(|e| panic!("{conn_id} {sql} {e}"))
         };
-
         run_conn(1, "BEGIN");
         run_conn(
             1,
@@ -704,10 +668,8 @@ mod tests {
             1,
             "DELETE FROM orchestration_v2_projection_messages WHERE seq = 5",
         );
-
         let mvcc_sql = "SELECT message_id FROM orchestration_v2_projection_messages \
              WHERE thread_id = 'thread-hot' AND seq <= 15 ORDER BY seq ASC";
-
         let conn1_proj = run_conn(1, mvcc_sql);
         let conn1_full = without_projected_decode(|| run_conn(1, mvcc_sql));
         assert_eq!(
@@ -722,7 +684,6 @@ mod tests {
                 Some(Value::text("msg-000015")),
             ]
         );
-
         let conn2_proj = run_conn(2, mvcc_sql);
         let conn2_full = without_projected_decode(|| run_conn(2, mvcc_sql));
         assert_eq!(
@@ -738,7 +699,6 @@ mod tests {
                 Some(Value::text("msg-000015")),
             ]
         );
-
         run_conn(1, "ROLLBACK");
         let after_rollback = run_conn(1, mvcc_sql);
         assert_eq!(
@@ -746,13 +706,11 @@ mod tests {
             extract_column(&conn2_full, "message_id")
         );
     }
-
     #[test]
     fn paged_narrow_select_matches_full_decode_and_skips_zstd_decompression() {
-        let dir = tempfile::tempdir().expect("invariant: tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("projected_messages.rdb");
         let runtime = seed_paged_wide_messages(&path);
-
         let queries = [
             "SELECT message_id FROM orchestration_v2_projection_messages WHERE thread_id = 'thread-hot'",
             "SELECT message_id FROM orchestration_v2_projection_messages WHERE thread_id = 'thread-hot' AND status IS NOT NULL ORDER BY seq DESC",
@@ -762,44 +720,36 @@ mod tests {
         for sql in queries {
             let projected = runtime
                 .execute_query(sql)
-                .unwrap_or_else(|e| panic!("projected `{sql}`: {e}"));
+                .unwrap_or_else(|e| panic!("{sql} {e}"));
             let full = without_projected_decode(|| {
                 runtime
                     .execute_query(sql)
-                    .unwrap_or_else(|e| panic!("full `{sql}`: {e}"))
+                    .unwrap_or_else(|e| panic!("{sql} {e}"))
             });
             assert_eq!(
                 extract_column(&projected, "message_id"),
-                extract_column(&full, "message_id"),
-                "exact parity mismatch for `{sql}`"
+                extract_column(&full, "message_id")
             );
-            assert!(
-                !projected.result.records.is_empty(),
-                "expected matching rows for `{sql}`"
-            );
+            assert!(!projected.result.records.is_empty());
         }
-
         let narrow_sql =
             "SELECT message_id FROM orchestration_v2_projection_messages WHERE thread_id = 'thread-hot'";
         let wide_sql =
             "SELECT message_id, payload_json FROM orchestration_v2_projection_messages WHERE thread_id = 'thread-hot'";
-
         let t_narrow_start = Instant::now();
         let (narrow_res, narrow_alloc) =
             crate::storage::no_malloc_hot_paths::measure_allocations(|| {
                 runtime.execute_query(narrow_sql)
             });
         let narrow_ms = t_narrow_start.elapsed().as_secs_f64() * 1000.0;
-        let narrow_res = narrow_res.expect("invariant: narrow query succeeds");
-
+        let narrow_res = narrow_res.expect("");
         let t_wide_start = Instant::now();
         let (wide_res, wide_alloc) =
             crate::storage::no_malloc_hot_paths::measure_allocations(|| {
                 runtime.execute_query(wide_sql)
             });
         let wide_ms = t_wide_start.elapsed().as_secs_f64() * 1000.0;
-        let wide_res = wide_res.expect("invariant: wide query succeeds");
-
+        let wide_res = wide_res.expect("");
         assert_eq!(narrow_res.result.records.len(), 1000);
         assert_eq!(
             extract_column(&narrow_res, "message_id"),
@@ -809,27 +759,18 @@ mod tests {
             "projected_decode 5k-row (1k hot hits, 8.5 KiB Zstd payload): narrow={narrow_ms:.2}ms ({} B alloc) vs wide={wide_ms:.2}ms ({} B alloc)",
             narrow_alloc.allocated_bytes, wide_alloc.allocated_bytes
         );
-        assert!(
-            narrow_alloc.allocated_bytes * 2 < wide_alloc.allocated_bytes,
-            "narrow projected SELECT must avoid wide payload allocation: narrow={} B vs wide={} B",
-            narrow_alloc.allocated_bytes,
-            wide_alloc.allocated_bytes
-        );
-
+        assert!(narrow_alloc.allocated_bytes * 2 < wide_alloc.allocated_bytes);
         verify_mvcc_uncommitted_parity(&runtime);
     }
-
     #[test]
     fn paged_projected_decode_preserves_rls_and_column_masking() {
-        let dir = tempfile::tempdir().expect("invariant: tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("projected_rls_masking.rdb");
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-        auth.bootstrap("admin", "admin-pw")
-            .expect("invariant: bootstrap");
+        auth.bootstrap("admin", "admin-pw").expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
         auth.create_user("analyst", "analyst-pw", Role::Read)
-            .expect("invariant: analyst user");
-
+            .expect("");
         let as_role = |username: &str, role: Role, f: &dyn Fn()| {
             struct Guard;
             impl Drop for Guard {
@@ -843,16 +784,14 @@ mod tests {
             set_current_auth_principal(UserId::platform(username), role);
             f();
         };
-
         let open_with_auth = || {
             let rt = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
             )
-            .expect("invariant: open persistent auth runtime");
+            .expect("");
             rt.set_auth_store(Arc::clone(&auth));
             rt
         };
-
         let wide_payload = "{\"secret\":\"not_selected_payload\"}".repeat(300);
         {
             let seed = open_with_auth();
@@ -886,9 +825,8 @@ mod tests {
                     "CREATE POLICY own_rows ON sec_msgs USING (owner = 'analyst' AND email <> 'boss@example.com')",
                 );
             });
-            seed.checkpoint().expect("invariant: checkpoint rls table");
+            seed.checkpoint().expect("");
         }
-
         let runtime = open_with_auth();
         as_role("admin", Role::Admin, &|| {
             exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
@@ -897,17 +835,12 @@ mod tests {
             .db()
             .store()
             .get_collection("sec_msgs")
-            .expect("invariant: sec_msgs exists")
+            .expect("")
             .has_backing());
-
         as_role("analyst", Role::Read, &|| {
             let sql = "SELECT id, email FROM sec_msgs WHERE thread_id = 't-1'";
-            let projected = runtime
-                .execute_query(sql)
-                .expect("invariant: rls projected");
-            let full = without_projected_decode(|| {
-                runtime.execute_query(sql).expect("invariant: rls full")
-            });
+            let projected = runtime.exec(sql);
+            let full = without_projected_decode(|| runtime.exec(sql));
             assert_eq!(projected.result.records.len(), 1);
             assert_eq!(
                 extract_column(&projected, "id"),
@@ -923,13 +856,11 @@ mod tests {
             );
         });
     }
-
     #[test]
     fn optimizer_index_hint_preserves_projected_decode_and_fast_point_lookup_projects_wide_rows() {
         let dir = tempfile::tempdir().expect("invariant: tempdir");
         let path = dir.path().join("hint_and_fast_proj.rdb");
-        let wide_payload = "{\"chunk\":\"0123456789abcdef\"}".repeat(4_096); // ~114 KiB
-
+        let wide_payload = "{\"chunk\":\"0123456789abcdef\"}".repeat(4_096);
         {
             let seed = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
@@ -963,15 +894,11 @@ mod tests {
             seed.checkpoint()
                 .expect("invariant: checkpoint wide_threads");
         }
-
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::persistent(&path).with_bounded_disk_residency(true),
         )
         .expect("invariant: reopen runtime");
         exec(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
-
-        // 1. Optimizer-attached index_hint alone must NOT disable projected decode,
-        //    whereas actual graph/cross_refs expansion MUST still disable it.
         let parsed = reddb_rql::modes::parse_multi(
             "SELECT id, title FROM wide_threads WHERE group_id = 'hot-group'",
         )
@@ -996,7 +923,6 @@ mod tests {
         assert!(cols.iter().any(|c| c == "title"));
         assert!(cols.iter().any(|c| c == "group_id"));
         assert!(!cols.iter().any(|c| c == "payload_json"));
-
         planned_tq.expand.as_mut().expect("expand").graph = true;
         assert!(
             compute_required_columns(&db, &planned_tq).is_none(),
@@ -1008,8 +934,6 @@ mod tests {
             compute_required_columns(&db, &planned_tq).is_none(),
             "cross_refs expansion must opt out of projected decode"
         );
-
-        // 2. Narrow single-row PK lookup and >8-row FK lookup on paged wide rows match full decode.
         let pk_sql = "SELECT id, title FROM wide_threads WHERE id = $1";
         let pk_proj = runtime
             .execute_query_with_params(pk_sql, &[Value::text("thread-05")])
@@ -1029,7 +953,6 @@ mod tests {
             pk_full.result.records[0].get("payload_json"),
             Some(&Value::text(wide_payload))
         );
-
         let fk_sql = "SELECT id, title FROM wide_threads WHERE group_id = $1";
         let fk_proj = runtime
             .execute_query_with_params(fk_sql, &[Value::text("hot-group")])
@@ -1055,8 +978,6 @@ mod tests {
         proj_titles.sort_by_key(|pair| format!("{pair:?}"));
         full_titles.sort_by_key(|pair| format!("{pair:?}"));
         assert_eq!(proj_titles, full_titles);
-
-        // 3. Bounded LIMIT on high-fanout (> 8 rows) paged HASH index stops early and matches full decode.
         for limit in [1usize, 3] {
             let lim_sql =
                 format!("SELECT id, title FROM wide_threads WHERE group_id = $1 LIMIT {limit}");

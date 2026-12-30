@@ -32,7 +32,6 @@ impl CheckpointStats {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
-
     pub fn snapshot(&self) -> CheckpointStatsSnapshot {
         CheckpointStatsSnapshot {
             checkpoints_completed: self.checkpoints_completed.load(Ordering::Relaxed),
@@ -55,9 +54,7 @@ pub struct CheckpointStatsSnapshot {
 
 pub trait CheckpointDriver: Send + Sync {
     fn current_wal_bytes(&self) -> u64;
-
     fn last_checkpoint_wal_bytes(&self) -> u64;
-
     fn run_checkpoint(&self) -> CheckpointResult;
 }
 
@@ -90,23 +87,19 @@ pub fn spawn(driver: Arc<dyn CheckpointDriver>, config: CheckpointConfig) -> Che
     let stats = CheckpointStats::new();
     let stop_clone = Arc::clone(&stop);
     let stats_clone = Arc::clone(&stats);
-
     std::thread::spawn(move || {
         let mut last_checkpoint_at = Instant::now();
         loop {
             if stop_clone.load(Ordering::Acquire) {
                 break;
             }
-
             let elapsed = last_checkpoint_at.elapsed();
             let wal_grown = driver.current_wal_bytes() - driver.last_checkpoint_wal_bytes();
-
             let trigger = elapsed >= config.timeout || wal_grown >= config.max_wal_bytes;
             if trigger {
                 let start = Instant::now();
                 let result = driver.run_checkpoint();
                 let duration = start.elapsed();
-
                 stats_clone
                     .checkpoints_completed
                     .fetch_add(1, Ordering::Relaxed);
@@ -122,12 +115,10 @@ pub fn spawn(driver: Arc<dyn CheckpointDriver>, config: CheckpointConfig) -> Che
                 stats_clone
                     .last_checkpoint_duration_ms
                     .store(duration.as_millis() as u64, Ordering::Relaxed);
-
                 last_checkpoint_at = Instant::now();
             }
             std::thread::sleep(Duration::from_secs(1));
         }
     });
-
     CheckpointerHandle { stop, stats }
 }

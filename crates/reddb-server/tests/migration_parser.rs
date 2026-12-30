@@ -21,7 +21,6 @@ proptest! {
         max_shrink_iters: 64,
         ..ProptestConfig::default()
     })]
-
     #[test]
     fn proptest_create_migration_roundtrips(s in migration_grammar::create_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -30,7 +29,6 @@ proptest! {
             "create migration did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_apply_migration_roundtrips(s in migration_grammar::apply_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -39,7 +37,6 @@ proptest! {
             "apply migration did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_rollback_migration_roundtrips(s in migration_grammar::rollback_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -48,7 +45,6 @@ proptest! {
             "rollback migration did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_explain_migration_roundtrips(s in migration_grammar::explain_migration_stmt()) {
         harness::roundtrip_property::<MigrationParser>(&s);
@@ -57,7 +53,6 @@ proptest! {
             "explain migration did not parse: {}", s
         );
     }
-
     #[test]
     fn proptest_migration_arbitrary_suffix_no_panic(
         prefix in prop_oneof![
@@ -71,7 +66,6 @@ proptest! {
         let s = format!("{}{}", prefix, suffix);
         harness::roundtrip_property::<MigrationParser>(&s);
     }
-
     #[test]
     fn proptest_migration_input_size_limit_enforced(len in 200usize..2000) {
         let limits = ParserLimits {
@@ -89,7 +83,7 @@ use reddb_rql::ast::{ApplyMigrationTarget, QueryExpr};
 
 fn parse_query(input: &str) -> QueryExpr {
     parser::parse(input)
-        .unwrap_or_else(|e| panic!("expected ok for {input:?}, got error: {e}"))
+        .unwrap_or_else(|e| panic!("{input:?} {e}"))
         .query
 }
 
@@ -101,7 +95,7 @@ fn create_migration_with_single_dependency_parses() {
             assert_eq!(cm.name, "m1");
             assert_eq!(cm.depends_on, vec!["m0".to_string()]);
         }
-        other => panic!("expected CreateMigration, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -114,7 +108,7 @@ fn create_migration_with_multiple_dependencies_parses() {
             assert_eq!(cm.name, "m1");
             assert_eq!(cm.depends_on, vec!["m0".to_string(), "m_alpha".to_string()]);
         }
-        other => panic!("expected CreateMigration, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -126,7 +120,7 @@ fn apply_migration_for_tenant_parses_with_tenant_scope() {
             assert!(matches!(am.target, ApplyMigrationTarget::Named(ref n) if n == "m1"));
             assert_eq!(am.for_tenant.as_deref(), Some("t1"));
         }
-        other => panic!("expected ApplyMigration, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -134,14 +128,7 @@ fn apply_migration_for_tenant_parses_with_tenant_scope() {
 fn apply_without_migration_keyword_returns_parse_error() {
     let result = parser::parse("APPLY m1");
     let err = result.expect_err("APPLY <name> without MIGRATION must error");
-    assert!(
-        matches!(err.kind, parser::ParseErrorKind::Syntax),
-        "expected Syntax error, got {:?}",
-        err.kind
-    );
+    assert!(matches!(err.kind, parser::ParseErrorKind::Syntax));
     let msg = err.to_string();
-    assert!(
-        msg.contains("MIGRATION"),
-        "error should mention the missing MIGRATION keyword, got: {msg}"
-    );
+    assert!(msg.contains("MIGRATION"));
 }

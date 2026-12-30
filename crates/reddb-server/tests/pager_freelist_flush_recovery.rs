@@ -33,10 +33,6 @@ fn freelist_publication_preserves_an_evicted_dirty_page() {
     }
     let pager = Pager::open_default(&path).unwrap();
     for id in keep {
-        assert_eq!(
-            &pager.read_page(id).unwrap().content()[..8],
-            b"retained",
-            "page {id}"
-        );
+        assert_eq!(&pager.read_page(id).unwrap().content()[..8], b"retained");
     }
 }

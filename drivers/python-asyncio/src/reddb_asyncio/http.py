@@ -22,19 +22,13 @@ Method                      Endpoint
 ``login``                   ``POST /auth/login``
 ==========================  =================================================
 """
-
 from __future__ import annotations
-
 from typing import Any
 from urllib.parse import quote
-
 import httpx
-
 from .errors import EngineError, HttpError
 from .params import normalize_json_value, normalize_params
-
 DEFAULT_TIMEOUT_SECS: float = 30.0
-
 class HttpClient:
     """Thin async HTTP client matching the RedWire surface.
 
@@ -42,7 +36,6 @@ class HttpClient:
     in case. Pass ``token`` to attach ``Authorization: Bearer ...`` to
     every request.
     """
-
     def __init__(
         self,
         *,
@@ -64,21 +57,16 @@ class HttpClient:
                 headers={"accept": "application/json"},
             )
         self._client = client
-
     @property
     def token(self) -> str | None:
         return self._token
-
     def set_token(self, token: str | None) -> None:
         self._token = token
-
     async def close(self) -> None:
         if self._owns_client:
             await self._client.aclose()
-
     async def topology(self, protocol: str) -> dict[str, Any]:
         return await self._request("GET", "/v1/topology", params={"transport": protocol})
-
     async def login(self, username: str, password: str) -> dict[str, Any]:
         """POST /auth/login → returns the parsed response. Stores the token
         on the client so subsequent calls carry it automatically.
@@ -88,7 +76,6 @@ class HttpClient:
         if isinstance(token, str):
             self.set_token(token)
         return body if isinstance(body, dict) else {"raw": body}
-
     async def query(
         self,
         sql: str,
@@ -98,30 +85,24 @@ class HttpClient:
         if params is not None:
             body["params"] = normalize_params(params)
         return await self._post_json("/query", body)
-
     async def execute(
         self,
         sql: str,
         params: list[Any] | tuple[Any, ...] | None = None,
     ) -> dict[str, Any]:
         return await self.query(sql, params)
-
     async def insert(self, collection: str, payload: dict[str, Any]) -> dict[str, Any]:
         return await self._post_json(f"/collections/{quote(collection)}/rows", payload)
-
     async def bulk_insert(self, collection: str, payloads: list[dict[str, Any]]) -> dict[str, Any]:
         return await self._post_json(
             f"/collections/{quote(collection)}/bulk/rows", {"rows": payloads}
         )
-
     async def get(self, collection: str, doc_id: str) -> dict[str, Any]:
         url = f"/collections/{quote(collection)}/{quote(str(doc_id))}"
         return await self._request("GET", url)
-
     async def delete(self, collection: str, doc_id: str) -> dict[str, Any]:
         url = f"/collections/{quote(collection)}/{quote(str(doc_id))}"
         return await self._request("DELETE", url)
-
     async def kv_watch(
         self,
         key: str,
@@ -141,12 +122,10 @@ class HttpClient:
             params=params or None,
         )
         import json
-
         for block in text.split("\n\n"):
             for line in block.splitlines():
                 if line.startswith("data: "):
                     yield normalize_json_value(json.loads(line[6:]))
-
     async def kv_watch_prefix(
         self,
         prefix: str,
@@ -159,23 +138,18 @@ class HttpClient:
             f"{prefix}.*", collection=collection, since_lsn=since_lsn, limit=limit
         ):
             yield event
-
     async def scan(self, collection: str, **params: Any) -> dict[str, Any]:
         url = f"/collections/{quote(collection)}/scan"
         return await self._request("GET", url, params=params or None)
-
     async def ping(self) -> dict[str, Any]:
         return await self._request("GET", "/health")
-
     async def health(self) -> dict[str, Any]:  # alias
         return await self.ping()
-
     def _headers(self) -> dict[str, str]:
         h: dict[str, str] = {}
         if self._token:
             h["authorization"] = f"Bearer {self._token}"
         return h
-
     async def _request(
         self,
         method: str,
@@ -195,7 +169,6 @@ class HttpClient:
         except httpx.HTTPError as exc:  # pragma: no cover - network
             raise HttpError(str(exc), status=0, body="") from exc
         return _parse_response(response)
-
     async def _request_text(
         self,
         method: str,
@@ -215,7 +188,6 @@ class HttpClient:
         if response.is_error:
             _parse_response(response)
         return response.text
-
     async def _post_json(self, path: str, body: Any) -> Any:
         headers = {**self._headers(), "content-type": "application/json"}
         try:
@@ -223,7 +195,6 @@ class HttpClient:
         except httpx.HTTPError as exc:  # pragma: no cover - network
             raise HttpError(str(exc), status=0, body="") from exc
         return _parse_response(response)
-
 def _parse_response(response: httpx.Response) -> Any:
     text = response.text
     parsed: Any = None
@@ -275,5 +246,4 @@ def _parse_response(response: httpx.Response) -> Any:
             )
         return normalize_json_value(parsed.get("result", parsed))
     return normalize_json_value(parsed)
-
 __all__ = ["HttpClient", "DEFAULT_TIMEOUT_SECS"]

@@ -66,7 +66,6 @@ pub fn resolve_page_cache_construction_slots(
     };
     use crate::utils::hardware_governor::HardwareGreedMode;
     use reddb_engine::storage::page_cache::MIN_CACHE_CAPACITY;
-
     let legacy_shares = BudgetShares::resolve(budget, profile);
     let system_cap_slots = match profile {
         DeployProfile::Serverless => legacy_shares.page_cache_slots(),
@@ -78,7 +77,6 @@ pub fn resolve_page_cache_construction_slots(
                 .max(MIN_CACHE_CAPACITY)
         }
     };
-
     if let Some(explicit) = explicit_cache_pages {
         return explicit.clamp(MIN_CACHE_CAPACITY, system_cap_slots);
     }
@@ -104,7 +102,6 @@ impl MorselExecutionPlan {
             min_parallel_rows: HTAP_MIN_PARALLEL_ROWS,
         }
     }
-
     pub const fn new(workers: usize, morsel_rows: usize, min_parallel_rows: usize) -> Self {
         let clamped_workers = if workers == 0 {
             1
@@ -124,7 +121,6 @@ impl MorselExecutionPlan {
             min_parallel_rows,
         }
     }
-
     pub const fn should_parallelize(&self, row_count: usize) -> bool {
         self.workers > 1 && row_count >= self.min_parallel_rows
     }
@@ -188,7 +184,6 @@ impl AutoTuningPlan {
             }
         }
     }
-
     pub const fn read_stream_config(
         &self,
         page_size: usize,
@@ -200,7 +195,6 @@ impl AutoTuningPlan {
             page_size,
         )
     }
-
     pub const fn effective_page_cache_budget_bytes(
         &self,
         mode: crate::utils::hardware_governor::HardwareGreedMode,
@@ -217,7 +211,6 @@ impl AutoTuningPlan {
             }
         }
     }
-
     pub const fn page_cache_capacity_pages(
         &self,
         mode: crate::utils::hardware_governor::HardwareGreedMode,
@@ -232,7 +225,6 @@ impl AutoTuningPlan {
             pages as usize
         }
     }
-
     pub const fn effective_htap_workers(
         &self,
         row_count: usize,
@@ -270,7 +262,6 @@ impl AutoTuningPlan {
             }
         }
     }
-
     pub const fn morsel_execution_plan(
         &self,
         row_count: usize,
@@ -293,7 +284,6 @@ impl HardwareEnvelope {
     pub const fn cpu_quota_source_str(&self) -> &'static str {
         self.cpu_quota_source.as_str()
     }
-
     pub fn detect(
         memory_budget: MemoryBudget,
         data_path: Option<&Path>,
@@ -313,7 +303,6 @@ impl HardwareEnvelope {
             storage,
         )
     }
-
     pub fn from_parts(
         effective_vcpus: f64,
         cpu_quota_source: CpuQuotaSource,
@@ -340,26 +329,21 @@ impl HardwareEnvelope {
             fs_kind: storage.fs.kind,
         }
     }
-
     pub fn derive_tuning_plan(&self, profile: DeployProfile) -> AutoTuningPlan {
         let is_serverless = matches!(profile, DeployProfile::Serverless);
         let vcpus_ceil = self.effective_vcpus.ceil().max(1.0) as usize;
-
         let tokio_workers = if is_serverless {
             vcpus_ceil.clamp(1, 4)
         } else {
             vcpus_ceil.clamp(2, 16)
         };
-
         let io_execution_workers = if is_serverless {
             (self.effective_vcpus * 4.0).round().clamp(8.0, 32.0) as usize
         } else {
             (self.effective_vcpus * 8.0).round().clamp(16.0, 128.0) as usize
         };
-
         let http_max_handlers = (io_execution_workers.saturating_mul(4)).clamp(64, 512);
         let wal_lanes = 1;
-
         let tight_disk = self.available_disk_bytes > 0 && self.available_disk_bytes < 512 * MIB;
         let wal_prealloc_bytes = if is_serverless {
             2 * MIB
@@ -389,7 +373,6 @@ impl HardwareEnvelope {
                 }
             }
         };
-
         let mut checkpoint_wal_trigger_bytes = if is_serverless {
             8 * MIB
         } else {
@@ -399,7 +382,6 @@ impl HardwareEnvelope {
             let disk_cap = (self.available_disk_bytes / 8).max(4 * MIB);
             checkpoint_wal_trigger_bytes = checkpoint_wal_trigger_bytes.min(disk_cap);
         }
-
         let snapshot_apply_concurrency = if is_serverless
             || self.memory_budget_bytes <= (3 * GIB) / 2
             || matches!(self.storage_tier, StorageTier::SdOrNetwork)
@@ -410,7 +392,6 @@ impl HardwareEnvelope {
         } else {
             (vcpus_ceil / 2).clamp(2, 4)
         };
-
         let replication_wal_buffer_bytes = if is_serverless {
             (4 * MIB) as usize
         } else if self.memory_budget_bytes >= 4 * GIB {
@@ -420,7 +401,6 @@ impl HardwareEnvelope {
             let scaled = (self.memory_budget_bytes / 32).clamp(8 * MIB, 128 * MIB);
             usize::try_from(scaled).unwrap_or((128 * MIB) as usize)
         };
-
         let adaptive_shares = crate::storage::memory_pools::BudgetShares::resolve_adaptive(
             self.memory_budget,
             profile,
@@ -429,7 +409,6 @@ impl HardwareEnvelope {
             adaptive_shares.share_bytes(crate::storage::memory_pools::MemoryPool::PageCache);
         let query_l2_cache_budget_bytes =
             adaptive_shares.share_bytes(crate::storage::memory_pools::MemoryPool::QueryBuffers);
-
         let cluster_shipper_concurrency = if is_serverless {
             2
         } else {
@@ -459,7 +438,6 @@ impl HardwareEnvelope {
         } else {
             32
         };
-
         let htap_parallel_workers = if is_serverless {
             1
         } else {
@@ -473,7 +451,6 @@ impl HardwareEnvelope {
         } else {
             HTAP_DEFAULT_MORSEL_ROWS
         };
-
         AutoTuningPlan {
             tokio_workers,
             io_execution_workers,
@@ -494,7 +471,6 @@ impl HardwareEnvelope {
             bg_maintenance_low_priority: true,
         }
     }
-
     pub fn log_once(&self, plan: &AutoTuningPlan) {
         static LOGGED: Once = Once::new();
         LOGGED.call_once(|| {
@@ -566,14 +542,12 @@ mod tests {
     use super::*;
     use crate::storage::memory_budget::MemoryBudgetSource;
     use reddb_file::fs_probe::FsProfile;
-
     fn budget(bytes: u64) -> MemoryBudget {
         MemoryBudget {
             resolved_bytes: bytes,
             source: MemoryBudgetSource::CgroupV2,
         }
     }
-
     #[test]
     fn raspberry_pi_microsd_plan_uses_single_wal_lane_and_adaptive_group_commit() {
         let storage = StorageHardwareProbe {
@@ -591,7 +565,6 @@ mod tests {
             storage,
         );
         let plan = env.derive_tuning_plan(DeployProfile::Embedded);
-
         assert_eq!(env.cpu_quota_source_str(), "cgroup_v2");
         assert_eq!(plan.tokio_workers, 3);
         assert_eq!(plan.io_execution_workers, 24);
@@ -605,7 +578,6 @@ mod tests {
         assert_eq!(plan.combine_distance, 16);
         assert!(plan.bg_maintenance_low_priority);
     }
-
     #[test]
     fn multi_core_nvme_server_uses_single_wal_lane_by_default_and_zero_sleep_leader_election() {
         let storage = StorageHardwareProbe {
@@ -618,7 +590,6 @@ mod tests {
         let env =
             HardwareEnvelope::from_parts(8.0, CpuQuotaSource::Host, 8, budget(16 * GIB), storage);
         let plan = env.derive_tuning_plan(DeployProfile::Cluster);
-
         assert_eq!(plan.tokio_workers, 8);
         assert_eq!(plan.io_execution_workers, 64);
         assert_eq!(plan.wal_lanes, 1);
@@ -648,7 +619,6 @@ mod tests {
         assert_eq!(stream_cfg.readahead_distance, 24);
         assert_eq!(stream_cfg.effective_combine_pages(), 8);
     }
-
     #[test]
     fn serverless_256_mib_stays_strictly_bounded() {
         let storage = StorageHardwareProbe {
@@ -666,7 +636,6 @@ mod tests {
             storage,
         );
         let plan = env.derive_tuning_plan(DeployProfile::Serverless);
-
         assert_eq!(plan.wal_lanes, 1);
         assert_eq!(plan.wal_prealloc_bytes, 2 * MIB);
         assert_eq!(plan.checkpoint_wal_trigger_bytes, 8 * MIB);
@@ -676,7 +645,6 @@ mod tests {
         assert_eq!(plan.readahead_distance, 4);
         assert_eq!(plan.combine_distance, 8);
     }
-
     #[test]
     fn tight_disk_caps_wal_prealloc_and_checkpoint_trigger() {
         let storage = StorageHardwareProbe {
@@ -689,11 +657,9 @@ mod tests {
         let env =
             HardwareEnvelope::from_parts(4.0, CpuQuotaSource::Host, 4, budget(4 * GIB), storage);
         let plan = env.derive_tuning_plan(DeployProfile::Embedded);
-
         assert_eq!(plan.wal_prealloc_bytes, 4 * MIB);
         assert_eq!(plan.checkpoint_wal_trigger_bytes, 16 * MIB);
     }
-
     #[test]
     fn big_ram_32_gib_and_128_gib_auto_scale_page_cache_l2_and_replication_wal() {
         let storage = StorageHardwareProbe {
@@ -734,7 +700,6 @@ mod tests {
                 crate::utils::hardware_governor::HardwareGreedMode::Greedy
             ) > 1_000_000
         );
-
         let env8 = HardwareEnvelope::from_parts(
             8.0,
             CpuQuotaSource::CgroupV2,
@@ -753,11 +718,9 @@ mod tests {
             ((8 * GIB) / 10) as usize
         );
     }
-
     #[test]
     fn htap_morsel_workers_scale_across_vcpus_and_yield_cleanly() {
         use crate::utils::hardware_governor::HardwareGreedMode;
-
         let storage = StorageHardwareProbe {
             fs: FsProfile::from_linux_magic(0xEF53, 4096),
             tier: StorageTier::Nvme,
@@ -820,17 +783,14 @@ mod tests {
             1
         );
     }
-
     #[test]
     fn background_thread_priority_helper_never_panics() {
         let handle = std::thread::spawn(apply_background_thread_priority);
-        let _ = handle.join().expect("thread joined cleanly");
+        let _ = handle.join().expect("");
     }
-
     #[test]
     fn adaptive_cache_and_arena_follow_boot_overrides_and_pressure() {
         use crate::storage::memory_pools::{BudgetShares, MemoryAccounting, MemoryPool};
-
         let profile = DeployProfile::Cluster;
         for (gib, arena, slots) in [
             (4, 1_717_984_000, 78_643),
@@ -865,7 +825,6 @@ mod tests {
                 assert_eq!(capacity(Some(512), off), 512);
                 assert_eq!(capacity(Some(usize::MAX), off), max_pages);
             }
-
             let accounting = MemoryAccounting::from_shares(b, shares);
             let usable = b.resolved_bytes - accounting.elastic_reserve_bytes();
             assert!(usable <= shares.total_share_bytes());
@@ -880,12 +839,10 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn page_cache_construction_slots_scales_for_big_ram_preserves_overrides_and_rollback() {
         use crate::storage::memory_pools::BudgetShares;
         use crate::utils::hardware_governor::HardwareGreedMode;
-
         let storage = StorageHardwareProbe {
             fs: FsProfile::from_linux_magic(0xEF53, 4096),
             tier: StorageTier::Nvme,
@@ -926,8 +883,7 @@ mod tests {
                 Some(500_000),
                 false,
             ),
-            legacy_sv,
-            "serverless cap must never be exceeded by explicit override"
+            legacy_sv
         );
         let b_pi = budget(3 * GIB);
         let env_pi =
@@ -955,14 +911,10 @@ mod tests {
             auto8,
             plan8.page_cache_capacity_pages(HardwareGreedMode::Greedy)
         );
-        assert!(
-            auto8 > legacy8 * 2,
-            "8 GiB construction slots {auto8} must exceed 2x legacy {legacy8}"
-        );
+        assert!(auto8 > legacy8 * 2);
         assert_eq!(
             resolve_page_cache_construction_slots(b8, DeployProfile::Embedded, &plan8, None, true,),
-            legacy8,
-            "REDDB_DISABLE_AUTOTUNED_PAGE_CACHE_BUDGET rollback must restore legacy 20% slots"
+            legacy8
         );
         let b32 = budget(32 * GIB);
         let env32 = HardwareEnvelope::from_parts(16.0, CpuQuotaSource::CgroupV2, 32, b32, storage);
@@ -979,10 +931,7 @@ mod tests {
             auto32,
             plan32.page_cache_capacity_pages(HardwareGreedMode::Greedy)
         );
-        assert!(
-            auto32 > legacy32 * 3,
-            "32 GiB construction slots {auto32} must exceed 3x legacy {legacy32}"
-        );
+        assert!(auto32 > legacy32 * 3);
         assert_eq!(
             resolve_page_cache_construction_slots(
                 b32,
@@ -991,8 +940,7 @@ mod tests {
                 Some(512),
                 false,
             ),
-            512,
-            "explicit user cache_pages override must be preserved verbatim"
+            512
         );
         let b64m = budget(64 * MIB);
         let capped = resolve_page_cache_construction_slots(
@@ -1003,14 +951,10 @@ mod tests {
             false,
         );
         assert!(
-            (capped as u64) * crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES <= 64 * MIB,
-            "oversized explicit override must stay strictly inside process memory budget"
+            (capped as u64) * crate::storage::memory_pools::PAGE_CACHE_PAGE_SIZE_BYTES <= 64 * MIB
         );
         let shares_auto = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, false);
         let shares_legacy = resolve_boot_memory_shares_with_flag(b32, DeployProfile::Cluster, true);
-        assert!(
-            shares_auto.page_cache_slots() > shares_legacy.page_cache_slots() * 3,
-            "boot shares must align 1:1 with Big-RAM PageCache construction capacity"
-        );
+        assert!(shares_auto.page_cache_slots() > shares_legacy.page_cache_slots() * 3);
     }
 }

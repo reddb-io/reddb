@@ -1,5 +1,4 @@
 package dev.reddb;
-
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
@@ -8,30 +7,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
-
-/**
- * Connection-string parser for the Java driver. Mirrors
- * `drivers/js/src/url.js` semantics: one URL covers every transport.
- *
- * Supported shapes:
- * <pre>
- *   red://[user[:pass]@]host[:port][?...]      plain RedWire (TCP)
- *   reds://[user[:pass]@]host[:port][?...]     RedWire over TLS
- *   http://host[:port]/                        HTTP (REST)
- *   https://host[:port]/                       HTTPS
- *   file:///abs/path/file.rdb  red:///abs/path  embedded single-file
- *   memory://  red://memory                    embedded in-memory
- * </pre>
- *
- * Default ports follow the RedDB listener contract: RedWire 5050,
- * HTTP 5000, HTTPS 55555.
- */
 public final class Url {
-    /** Default RedWire port. */
     public static final int DEFAULT_PORT = 5050;
-
     public enum Kind { REDWIRE, REDWIRE_TLS, HTTP, HTTPS, EMBEDDED_FILE, EMBEDDED_MEMORY }
-
     private final String original;
     private final Kind kind;
     private final String host;
@@ -42,7 +20,6 @@ public final class Url {
     private final String token;
     private final String apiKey;
     private final Map<String, String> params;
-
     private Url(Builder b) {
         this.original = b.original;
         this.kind = b.kind;
@@ -55,7 +32,6 @@ public final class Url {
         this.apiKey = b.apiKey;
         this.params = b.params == null ? Collections.emptyMap() : Collections.unmodifiableMap(b.params);
     }
-
     public String original() { return original; }
     public Kind kind() { return kind; }
     public String host() { return host; }
@@ -66,26 +42,14 @@ public final class Url {
     public String token() { return token; }
     public String apiKey() { return apiKey; }
     public Map<String, String> params() { return params; }
-
-    /** True for `red://` and `reds://` (the binary protocol). */
     public boolean isRedwire() { return kind == Kind.REDWIRE || kind == Kind.REDWIRE_TLS; }
-
-    /** True for `reds://` or `https://`. */
     public boolean isTls() { return kind == Kind.REDWIRE_TLS || kind == Kind.HTTPS; }
-
-    /** True for either embedded variant. */
     public boolean isEmbedded() { return kind == Kind.EMBEDDED_FILE || kind == Kind.EMBEDDED_MEMORY; }
-
-    /**
-     * Parse any supported URI string.
-     * @throws IllegalArgumentException for unsupported schemes / malformed inputs
-     */
     public static Url parse(String uri) {
         if (uri == null || uri.isEmpty()) {
             throw new IllegalArgumentException(
                 "connect requires a URI string (e.g. 'red://localhost:5050')");
         }
-        // Embedded shortcuts — canonical memory:// / file:// plus red:// aliases.
         if (uri.equals("memory:") || uri.equals("memory://")
             || uri.equals("red:") || uri.equals("red:/") || uri.equals("red://")
             || uri.equals("red://memory") || uri.equals("red://memory/")
@@ -111,7 +75,6 @@ public final class Url {
             return new Builder().original(uri).kind(Kind.EMBEDDED_FILE)
                 .path(parsed.getPath()).build();
         }
-
         String scheme = schemeOf(uri);
         Kind kind = kindFromScheme(scheme);
         if (kind == null) {
@@ -119,7 +82,6 @@ public final class Url {
                 "unsupported URI scheme: '" + scheme + "' in '" + uri + "'."
                     + " Supported: red, reds, http, https");
         }
-
         URI parsed = parseAsJavaUri(uri);
         String host = parsed.getHost();
         if (host == null || host.isEmpty()) {
@@ -130,7 +92,6 @@ public final class Url {
         kind = kindFromParams(kind, params);
         int port = parsed.getPort();
         if (port < 0) port = defaultPortFor(kind);
-
         String userInfo = parsed.getRawUserInfo();
         String username = null;
         String password = null;
@@ -143,13 +104,10 @@ public final class Url {
                 username = decode(userInfo);
             }
         }
-
         String token = params.get("token");
         String apiKey = params.containsKey("apiKey") ? params.get("apiKey") : params.get("api_key");
-
         String path = parsed.getRawPath();
         if (path != null && (path.isEmpty() || path.equals("/"))) path = null;
-
         return new Builder()
             .original(uri).kind(kind)
             .host(host).port(port).path(path)
@@ -158,7 +116,6 @@ public final class Url {
             .params(params)
             .build();
     }
-
     private static String schemeOf(String uri) {
         int colon = uri.indexOf(':');
         if (colon <= 0) {
@@ -166,7 +123,6 @@ public final class Url {
         }
         return uri.substring(0, colon).toLowerCase(Locale.ROOT);
     }
-
     private static Kind kindFromScheme(String scheme) {
         switch (scheme) {
             case "red": return Kind.REDWIRE;
@@ -176,13 +132,6 @@ public final class Url {
             default: return null;
         }
     }
-
-    /**
-     * An address that asks for TLS gets it or is an error. {@code proto=} picks the transport
-     * of {@code red://}. A TLS transport there, {@code tls=true|1} and every {@code sslmode=}
-     * except {@code disable} mean the same as the TLS scheme. TLS always checks the certificate
-     * and the host name. {@code ca}, {@code cert} and {@code key} need TLS.
-     */
     private static Kind kindFromParams(Kind kind, Map<String, String> params) {
         Kind proto = kindFromProto(params.getOrDefault("proto", "").toLowerCase(Locale.ROOT));
         if (kind == Kind.REDWIRE) kind = proto;
@@ -209,7 +158,6 @@ public final class Url {
         }
         return kind;
     }
-
     private static Kind kindFromProto(String proto) {
         switch (proto) {
             case "": case "redwire": case "grpc": return Kind.REDWIRE;
@@ -223,7 +171,6 @@ public final class Url {
                 return kind;
         }
     }
-
     private static int defaultPortFor(Kind kind) {
         switch (kind) {
             case HTTP: return 5000;
@@ -231,16 +178,13 @@ public final class Url {
             default: return DEFAULT_PORT;
         }
     }
-
     private static URI parseAsJavaUri(String uri) {
-        // java.net.URI is happy with red:// and reds:// (any scheme is fine).
         try {
             return new URI(uri);
         } catch (URISyntaxException e) {
             throw new IllegalArgumentException("failed to parse URI '" + uri + "': " + e.getMessage(), e);
         }
     }
-
     private static Map<String, String> parseQuery(String raw) {
         Map<String, String> out = new LinkedHashMap<>();
         if (raw == null || raw.isEmpty()) return out;
@@ -253,12 +197,9 @@ public final class Url {
         }
         return out;
     }
-
     private static String decode(String s) {
         return URLDecoder.decode(s, StandardCharsets.UTF_8);
     }
-
-    /** Internal builder — keeps the public type immutable. */
     static final class Builder {
         String original;
         Kind kind;
@@ -270,7 +211,6 @@ public final class Url {
         String token;
         String apiKey;
         Map<String, String> params;
-
         Builder original(String v) { this.original = v; return this; }
         Builder kind(Kind v) { this.kind = v; return this; }
         Builder host(String v) { this.host = v; return this; }

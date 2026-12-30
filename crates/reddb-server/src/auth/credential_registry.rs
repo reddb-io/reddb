@@ -76,7 +76,6 @@ impl CredentialRegistry {
     pub fn memory() -> Self {
         Self::Memory(Mutex::default())
     }
-
     pub fn persistent(opts: &RedDBOptions, path: Option<&std::path::Path>) -> Option<Self> {
         if opts.remote_backend.is_some() {
             return Some(match (&opts.remote_backend_atomic, &opts.remote_key) {
@@ -91,7 +90,6 @@ impl CredentialRegistry {
         }
         Some(path.map_or(Self::Unsupported, Self::local))
     }
-
     pub(crate) fn local(path: &std::path::Path) -> Self {
         match reddb_file::layout::credential_registry_path(path).to_str() {
             Some(key) => Self::Local {
@@ -102,7 +100,6 @@ impl CredentialRegistry {
             None => Self::Unsupported,
         }
     }
-
     pub(super) fn refresh_count(&self) -> Result<usize, String> {
         let count = |g: &Grants| g.keys().filter(|k| k.starts_with("r:")).count();
         match self {

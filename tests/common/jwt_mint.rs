@@ -77,9 +77,8 @@ impl Claims {
 pub fn mint_rs256(claims: &Claims) -> String {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(KID.to_string());
-    let key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM.as_bytes())
-        .expect("test private PEM should parse");
-    jsonwebtoken::encode(&header, &claims.to_json(), &key).expect("JWT mint should succeed")
+    let key = EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_PEM.as_bytes()).expect("");
+    jsonwebtoken::encode(&header, &claims.to_json(), &key).expect("")
 }
 
 pub fn mint_rs256_with_bogus_key(claims: &Claims) -> String {
@@ -147,8 +146,7 @@ pub fn build_jwks() -> serde_json::Value {
 }
 
 pub fn build_verifier() -> reddb::auth::oauth::JwtVerifier {
-    let decoding_key = DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes())
-        .expect("test public PEM should parse");
+    let decoding_key = DecodingKey::from_rsa_pem(TEST_RSA_PUBLIC_PEM.as_bytes()).expect("");
     Box::new(move |_jwk, signing_input, signature| {
         let signing_input_str = std::str::from_utf8(signing_input)
             .map_err(|_| "signing_input not utf-8".to_string())?;

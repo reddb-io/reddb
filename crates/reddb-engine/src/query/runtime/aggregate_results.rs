@@ -81,7 +81,6 @@ impl<'a, H: AggregateResultHost> AggregateResults<'a, H> {
             columns: Vec::new(),
         }
     }
-
     pub fn extend<'group>(
         &mut self,
         groups: impl ExactSizeIterator<Item = AggregateGroupRef<'group>>,
@@ -97,7 +96,6 @@ impl<'a, H: AggregateResultHost> AggregateResults<'a, H> {
             &mut self.columns,
         )
     }
-
     pub fn finish(self) -> Result<UnifiedResult, H::Error> {
         finish_group_records(
             self.host,
@@ -123,7 +121,6 @@ fn append_group_records<'a, H: AggregateResultHost>(
         ..
     } = *context;
     let has_group_by = !runtime_plan.group_bindings.is_empty();
-
     for group in groups {
         let mut record = UnifiedRecord::new();
         if has_group_by {
@@ -155,7 +152,6 @@ fn append_group_records<'a, H: AggregateResultHost>(
                 }
             }
         }
-
         for proj in &runtime_plan.hidden_aggregates {
             match try_aggregate_projection_result_with_host(host, proj, group.state, agg_plan) {
                 Ok(Some((result_name, result_val))) => {
@@ -169,7 +165,6 @@ fn append_group_records<'a, H: AggregateResultHost>(
                 }
             }
         }
-
         if runtime_plan
             .having
             .as_ref()
@@ -187,7 +182,6 @@ fn append_group_records<'a, H: AggregateResultHost>(
             records.push(record);
         }
     }
-
     Ok(())
 }
 
@@ -260,11 +254,9 @@ fn finish_group_records<H: AggregateResultHost>(
             records.push(record);
         }
     }
-
     if !runtime_plan.order_by.is_empty() {
         host.try_sort_records(&mut records, &runtime_plan.order_by)?;
     }
-
     if let Some(offset) = query.offset {
         let offset = usize::try_from(offset).unwrap_or(usize::MAX);
         if offset < records.len() {
@@ -273,11 +265,9 @@ fn finish_group_records<H: AggregateResultHost>(
             records.clear();
         }
     }
-
     if let Some(limit) = query.limit {
         records.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
     }
-
     if let Some(sensitivity_source) = sensitivity_source {
         for record in &mut records {
             for projection in effective_projections

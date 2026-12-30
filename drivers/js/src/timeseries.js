@@ -1,14 +1,11 @@
 import { sqlIdentifier, sqlIdentifierPath } from './db-helpers.js'
 import { RedDBError } from './protocol.js'
-
 const DEFAULT_PAGE_SIZE = 100
 const MAX_U64 = (1n << 64n) - 1n
-
 export class TimeSeriesClient {
   constructor(db) {
     this.db = db
   }
-
   async write(collection, samples) {
     const table = seriesName(collection)
     if (!Array.isArray(samples) || samples.length > 16_384) {
@@ -33,19 +30,16 @@ export class TimeSeriesClient {
     )
     return { affected }
   }
-
   async range(collection, options) {
     const query = selectSeries(collection, options, true)
     const rows = await readPage(this.db, query, options.limit)
     return rows.map(point)
   }
-
   async latest(collection, options = {}) {
     const { sql, params } = selectSeries(collection, options, false)
     const { rows } = await this.db.query(`${sql} ORDER BY timestamp DESC, rid DESC LIMIT 1`, params)
     return rows.length ? point(rows[0]) : null
   }
-
   async *stream(collection, options) {
     const query = selectSeries(collection, options, true)
     const { batchSize = DEFAULT_PAGE_SIZE } = options
@@ -72,7 +66,6 @@ export class TimeSeriesClient {
     }
   }
 }
-
 function selectSeries(collection, options, requireRange) {
   const table = seriesName(collection)
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
@@ -94,7 +87,6 @@ function selectSeries(collection, options, requireRange) {
   const where = filters.length ? ` WHERE ${filters.join(' AND ')}` : ''
   return { sql: `SELECT metric, value, tags, timestamp, rid FROM ${table}${where}`, params }
 }
-
 async function readPage(db, query, limit = DEFAULT_PAGE_SIZE, after) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 10_000) {
     throw new RedDBError('INVALID_ARGUMENT', 'page size must be an integer from 1 to 10000')
@@ -113,32 +105,27 @@ async function readPage(db, query, limit = DEFAULT_PAGE_SIZE, after) {
   }
   return rows
 }
-
 function isUint64(value) {
   return (typeof value === 'bigint' || Number.isSafeInteger(value)) && value >= 0 && value <= MAX_U64
 }
-
 function point({ metric, value, tags, timestamp }) {
   if (!isUint64(timestamp)) {
     throw new RedDBError('INVALID_RESPONSE', 'expected an exact time-series timestamp')
   }
   return { metric, value, tags: tags ?? {}, timestamp: BigInt(timestamp) }
 }
-
 function seriesName(collection) {
   if (typeof collection !== 'string') {
     throw new RedDBError('INVALID_IDENTIFIER', 'expected a time-series collection name')
   }
   return sqlIdentifierPath(collection)
 }
-
 function metricName(metric) {
   if (typeof metric !== 'string' || !metric.trim()) {
     throw new RedDBError('INVALID_ARGUMENT', 'metric must be a non-empty string')
   }
   return metric
 }
-
 function tagEntries(tags = {}) {
   if (!tags || Object.getPrototypeOf(tags) !== Object.prototype) {
     throw new RedDBError('INVALID_ARGUMENT', 'tags must be an object')
@@ -152,7 +139,6 @@ function tagEntries(tags = {}) {
   }
   return entries
 }
-
 function nanoseconds(value) {
   if ((typeof value !== 'bigint' && !Number.isSafeInteger(value)) || value < 0) {
     throw new RedDBError('INVALID_ARGUMENT', 'expected non-negative nanoseconds as a bigint or safe integer')

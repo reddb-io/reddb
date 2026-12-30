@@ -13,23 +13,19 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn equal_slices_match() {
         assert!(constant_time_eq(b"hello", b"hello"));
     }
-
     #[test]
     fn different_content_fails() {
         assert!(!constant_time_eq(b"hello", b"world"));
     }
-
     #[test]
     fn different_lengths_fail_without_panic() {
         assert!(!constant_time_eq(b"x", b"xx"));
         assert!(!constant_time_eq(b"", b"x"));
     }
-
     #[test]
     fn empty_slices_match() {
         assert!(constant_time_eq(b"", b""));

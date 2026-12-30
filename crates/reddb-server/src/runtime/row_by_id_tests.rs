@@ -10,21 +10,21 @@ fn open(path: &Path) -> RedDBRuntime {
         RedDBOptions::persistent(path)
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped),
     )
-    .expect("open")
+    .expect("")
 }
 
 fn killed(directory: &Path) -> (tempfile::TempDir, RedDBRuntime) {
-    let copy = tempfile::tempdir().expect("copy");
+    let copy = tempfile::tempdir().expect("");
     let mut folders = vec![(directory.to_path_buf(), copy.path().to_path_buf())];
     while let Some((from, to)) = folders.pop() {
-        std::fs::create_dir_all(&to).expect("folder");
-        for file in std::fs::read_dir(&from).expect("files") {
-            let file = file.expect("file");
+        std::fs::create_dir_all(&to).expect("");
+        for file in std::fs::read_dir(&from).expect("") {
+            let file = file.expect("");
             let to = to.join(file.file_name());
-            if file.file_type().expect("type").is_dir() {
+            if file.file_type().expect("").is_dir() {
                 folders.push((file.path(), to));
             } else {
-                std::fs::copy(file.path(), to).expect("copy a file");
+                std::fs::copy(file.path(), to).expect("");
             }
         }
     }
@@ -231,7 +231,7 @@ fn call(runtime: &RedDBRuntime, client: u64, id: u64, remove: bool) -> Result<bo
             .patch_entity(PatchEntityInput {
                 collection,
                 id,
-                payload: crate::json::from_str(r#"{"fields": {"v": "x"}}"#).expect("payload"),
+                payload: crate::json::from_str(r#"{"fields": {"v": "x"}}"#).expect(""),
                 operations: Vec::new(),
             })
             .map(|_| true)
@@ -240,17 +240,17 @@ fn call(runtime: &RedDBRuntime, client: u64, id: u64, remove: bool) -> Result<bo
 }
 
 fn prepared(setup: &[&str], saved: bool) -> (tempfile::TempDir, RedDBRuntime, u64) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = open(&directory.path().join("rows.rdb"));
     for sql in setup {
         run(&runtime, 9, sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
     if saved {
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
-    let found = run(&runtime, 9, "SELECT * FROM d WHERE id = 2").expect("row 2");
-    let id = found.result.records[0].get("rid").expect("rid");
-    let id = id.plain_text().parse().expect("a number");
+    let found = run(&runtime, 9, "SELECT * FROM d WHERE id = 2").expect("");
+    let id = found.result.records[0].get("rid").expect("");
+    let id = id.plain_text().parse().expect("");
     (directory, runtime, id)
 }
 
@@ -311,7 +311,7 @@ fn a_call_by_row_id_does_what_sql_does() {
             }
         }
     }
-    assert_eq!(wrong, 0, "wrong cases, see the lines above");
+    assert_eq!(wrong, 0);
 }
 
 #[test]
@@ -322,9 +322,9 @@ fn an_older_transaction_still_sees_the_row() {
             for remove in [false, true] {
                 let (_directory, runtime, id) = prepared(setup, false);
                 if updated {
-                    run(&runtime, 1, CHANGE).expect("UPDATE");
+                    run(&runtime, 1, CHANGE).expect("");
                 }
-                run(&runtime, 2, "BEGIN").expect("BEGIN");
+                run(&runtime, 2, "BEGIN").expect("");
                 let before = rows(&runtime, 2);
                 let answer = call(&runtime, 1, id, remove);
                 let after = rows(&runtime, 2);
@@ -339,5 +339,5 @@ fn an_older_transaction_still_sees_the_row() {
             }
         }
     }
-    assert_eq!(wrong, 0, "wrong cases, see the lines above");
+    assert_eq!(wrong, 0);
 }

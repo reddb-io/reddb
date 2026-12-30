@@ -58,7 +58,6 @@ impl GraphQueryBuilder {
             limit: None,
         }
     }
-
     pub fn from_id(id: EntityId) -> Self {
         Self {
             start: GraphStartPoint::EntityId(id),
@@ -69,7 +68,6 @@ impl GraphQueryBuilder {
             limit: None,
         }
     }
-
     pub fn traverse(mut self, edge_label: impl Into<String>) -> Self {
         self.traversals.push(TraversalStep {
             edge_label: Some(edge_label.into()),
@@ -78,7 +76,6 @@ impl GraphQueryBuilder {
         });
         self
     }
-
     pub fn out(mut self) -> Self {
         self.traversals.push(TraversalStep {
             edge_label: None,
@@ -87,7 +84,6 @@ impl GraphQueryBuilder {
         });
         self
     }
-
     pub fn in_(mut self) -> Self {
         self.traversals.push(TraversalStep {
             edge_label: None,
@@ -96,7 +92,6 @@ impl GraphQueryBuilder {
         });
         self
     }
-
     pub fn both(mut self) -> Self {
         self.traversals.push(TraversalStep {
             edge_label: None,
@@ -105,26 +100,21 @@ impl GraphQueryBuilder {
         });
         self
     }
-
     pub fn depth(mut self, depth: u32) -> Self {
         self.max_depth = depth;
         self
     }
-
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
-
     pub fn ranked_by(mut self, vector: &[f32]) -> Self {
         self.ranking_vector = Some(vector.to_vec());
         self
     }
-
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
-
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_graph_query(self, store)
     }

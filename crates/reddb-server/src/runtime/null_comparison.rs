@@ -22,10 +22,9 @@ pub(super) fn matches_through_null(statement: &QueryExpr) -> bool {
 }
 
 pub(super) fn refusal() -> RedDBError {
-    RedDBError::Query(
+    RedDBError::query(
         "the condition of this write compares with NULL using <> or NOT, which could change \
-         every row; use IS NULL or IS NOT NULL"
-            .to_string(),
+         every row; use IS NULL or IS NOT NULL",
     )
 }
 
@@ -107,13 +106,11 @@ fn is_null(expr: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn refused(sql: &str) -> bool {
         let parsed =
             reddb_rql::modes::parse_multi(sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
         matches_through_null(&parsed)
     }
-
     #[test]
     fn a_condition_that_matches_through_null_is_refused() {
         for condition in [
@@ -130,20 +127,13 @@ mod tests {
             "n NOT BETWEEN NULL AND 5",
             "NOT (id = 1 AND n = NULL)",
         ] {
-            assert!(
-                refused(&format!("DELETE FROM t WHERE {condition}")),
-                "{condition}"
-            );
-            assert!(
-                refused(&format!("UPDATE t SET n = 1 WHERE {condition}")),
-                "{condition}"
-            );
+            assert!(refused(&format!("DELETE FROM t WHERE {condition}")));
+            assert!(refused(&format!("UPDATE t SET n = 1 WHERE {condition}")));
         }
         assert!(refused(
             "INSERT INTO t (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET n = 2 WHERE t.n <> NULL"
         ));
     }
-
     #[test]
     fn other_conditions_stay() {
         for sql in [
@@ -167,7 +157,7 @@ mod tests {
             "UPDATE t SET n = 1 FROM u WHERE t.id = u.id AND t.n <> NULL",
             "SELECT id FROM t WHERE n <> NULL",
         ] {
-            assert!(!refused(sql), "{sql}");
+            assert!(!refused(sql));
         }
     }
 }

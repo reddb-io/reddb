@@ -21,7 +21,6 @@ impl TlsConfig {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn from_files(
         ca: Option<&Path>,
         client_cert: Option<&Path>,
@@ -43,12 +42,10 @@ impl TlsConfig {
             ..Default::default()
         })
     }
-
     pub fn with_servername(mut self, name: impl Into<String>) -> Self {
         self.servername = Some(name.into());
         self
     }
-
     pub fn with_dangerous_accept_invalid_certs(mut self, accept: bool) -> Self {
         self.dangerous_accept_invalid_certs = accept;
         self
@@ -61,7 +58,6 @@ pub(super) async fn wrap_client(
     cfg: &TlsConfig,
 ) -> Result<TlsStream<TcpStream>> {
     let _ = rustls::crypto::ring::default_provider().install_default();
-
     let mut roots = RootCertStore::empty();
     if let Some(pem) = &cfg.ca_pem {
         let mut reader = std::io::BufReader::new(&pem[..]);
@@ -74,9 +70,7 @@ pub(super) async fn wrap_client(
     } else {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
-
     let builder = ClientConfig::builder().with_root_certificates(roots);
-
     let client_config = match (&cfg.client_cert_pem, &cfg.client_key_pem) {
         (Some(cert_pem), Some(key_pem)) => {
             let certs = load_certs(cert_pem)?;
@@ -93,12 +87,10 @@ pub(super) async fn wrap_client(
         }
         (None, None) => builder.with_no_client_auth(),
     };
-
     let connector = TlsConnector::from(Arc::new(client_config));
     let server_name_str = cfg.servername.as_deref().unwrap_or(host);
     let server_name = ServerName::try_from(server_name_str.to_string())
         .map_err(|e| ClientError::new(ErrorCode::Protocol, format!("servername: {e}")))?;
-
     let tls_stream = connector
         .connect(server_name, tcp)
         .await

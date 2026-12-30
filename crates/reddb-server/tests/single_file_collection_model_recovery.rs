@@ -15,30 +15,17 @@ fn kv_collection_model_survives_single_file_restart() {
     let dir = tempfile::Builder::new()
         .prefix("reddb-kv-model-recovery-")
         .tempdir()
-        .expect("temp dir");
+        .expect("");
     let path = dir.path().join("data.rdb");
-
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-            .expect("runtime boots persistent (single-file)");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE KV sessions");
         rt.exec("KV PUT sessions.token = 'abc123'");
-
-        assert_eq!(
-            declared_model(&rt, "sessions"),
-            Some(CollectionModel::KV),
-            "model should be Kv before restart"
-        );
+        assert_eq!(declared_model(&rt, "sessions"), Some(CollectionModel::KV));
     }
-
     {
-        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path))
-            .expect("runtime reopens persistent (single-file)");
-        assert_eq!(
-            declared_model(&rt, "sessions"),
-            Some(CollectionModel::KV),
-            "KV collection must not come back as a table after a restart"
-        );
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
+        assert_eq!(declared_model(&rt, "sessions"), Some(CollectionModel::KV));
     }
 }
 
@@ -111,44 +98,27 @@ fn qualify_kv_kill(mode: &str, test_name: &str) {
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         while !path.with_extension("ready").exists() {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "{mode}: writer exited before ACK"
-            );
+            assert!(child.try_wait().unwrap().is_none());
             if Instant::now() >= deadline {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                panic!("{mode}: writer did not acknowledge fixture within 30 seconds");
+                panic!("{mode}");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         child.kill().unwrap();
-        assert!(
-            !child.wait().unwrap().success(),
-            "writer must die uncleanly"
-        );
+        assert!(!child.wait().unwrap().success());
         for reopen in 0..3 {
             let runtime = RedDBRuntime::with_options(options(&path, mode)).unwrap();
             assert_eq!(
                 declared_model(&runtime, "sessions"),
-                Some(CollectionModel::KV),
-                "{mode}: reopen {reopen} lost native model"
+                Some(CollectionModel::KV)
             );
             let result = runtime.exec("KV GET sessions.token");
-            assert!(
-                !result.result.records.is_empty(),
-                "{mode}: lost acknowledged KV value"
-            );
-            assert!(
-                result
-                    .result
-                    .records
-                    .iter()
-                    .any(|record| record.get("value")
-                        == Some(&reddb_types::Value::text("acknowledged"))),
-                "{mode}: wrong KV payload: {:?}",
-                result.result.records
-            );
+            assert!(!result.result.records.is_empty());
+            assert!(result.result.records.iter().any(
+                |record| record.get("value") == Some(&reddb_types::Value::text("acknowledged"))
+            ));
             runtime.checkpoint().unwrap();
         }
     }

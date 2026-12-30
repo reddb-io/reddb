@@ -10,7 +10,6 @@ mod tests {
     use crate::storage::engine::pager::Pager;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-
     fn temp_db_path() -> PathBuf {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -22,18 +21,15 @@ mod tests {
         ));
         path
     }
-
     fn cleanup(path: &std::path::Path) {
         let _ = std::fs::remove_file(path);
         for sidecar in reddb_file::layout::pager_shadow_sidecar_paths(path) {
             let _ = std::fs::remove_file(sidecar);
         }
     }
-
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect()
     }
-
     #[test]
     fn pages_needed_boundaries() {
         assert_eq!(pages_needed(0), 1);
@@ -43,7 +39,6 @@ mod tests {
         assert_eq!(pages_needed(OVERFLOW_PAYLOAD_PER_PAGE * 4), 4);
         assert_eq!(pages_needed(OVERFLOW_PAYLOAD_PER_PAGE * 4 + 1), 5);
     }
-
     fn roundtrip(pager: &Pager, len: usize) {
         let chain = OverflowChain::new(pager);
         let data = pattern(len);
@@ -54,7 +49,6 @@ mod tests {
         assert_eq!(read_back, data);
         chain.free(head).unwrap();
     }
-
     #[test]
     fn store_read_roundtrips_across_sizes() {
         let path = temp_db_path();
@@ -73,7 +67,6 @@ mod tests {
         }
         cleanup(&path);
     }
-
     #[test]
     fn store_empty_value_produces_single_page() {
         let path = temp_db_path();
@@ -86,18 +79,11 @@ mod tests {
             assert_eq!(total, 0);
             let bytes = chain.read(head, total).unwrap();
             assert!(bytes.is_empty());
-
-            assert_eq!(
-                pager.page_count().unwrap(),
-                pages_before + 1,
-                "empty value allocates exactly one terminating head page"
-            );
-
+            assert_eq!(pager.page_count().unwrap(), pages_before + 1);
             chain.free(head).unwrap();
         }
         cleanup(&path);
     }
-
     #[test]
     fn read_with_wrong_total_len_errors() {
         let path = temp_db_path();
@@ -111,12 +97,10 @@ mod tests {
             assert!(matches!(err, OverflowError::LengthMismatch { .. }));
             let err = chain.read(head, total + 10).unwrap_err();
             assert!(matches!(err, OverflowError::LengthMismatch { .. }));
-
             chain.free(head).unwrap();
         }
         cleanup(&path);
     }
-
     #[test]
     fn free_returns_pages_to_freelist_observably() {
         let path = temp_db_path();
@@ -124,30 +108,22 @@ mod tests {
         {
             let pager = Pager::open_default(&path).unwrap();
             let chain = OverflowChain::new(&pager);
-
             let len = OVERFLOW_PAYLOAD_PER_PAGE * 6 + 17;
             let n = pages_needed(len);
             let data = pattern(len);
-
             let before_alloc = pager.page_count().unwrap();
             let (head, _) = chain.store(&data).unwrap();
             let after_alloc = pager.page_count().unwrap();
             assert_eq!((after_alloc - before_alloc) as usize, n);
-
             chain.free(head).unwrap();
             let after_free = pager.page_count().unwrap();
             let (head2, _) = chain.store(&data).unwrap();
             let after_realloc = pager.page_count().unwrap();
-            assert_eq!(
-                after_realloc, after_free,
-                "second store should reuse freed pages"
-            );
-
+            assert_eq!(after_realloc, after_free);
             chain.free(head2).unwrap();
         }
         cleanup(&path);
     }
-
     #[test]
     fn free_then_store_reuses_pages_exact_count() {
         let path = temp_db_path();
@@ -155,13 +131,11 @@ mod tests {
         {
             let pager = Pager::open_default(&path).unwrap();
             let chain = OverflowChain::new(&pager);
-
             let len = OVERFLOW_PAYLOAD_PER_PAGE * 4;
             let (head, _) = chain.store(&pattern(len)).unwrap();
             let baseline = pager.page_count().unwrap();
             chain.free(head).unwrap();
             assert_eq!(pager.page_count().unwrap(), baseline);
-
             let (head2, _) = chain.store(&pattern(len)).unwrap();
             assert_eq!(pager.page_count().unwrap(), baseline);
             chain.free(head2).unwrap();

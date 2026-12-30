@@ -6,12 +6,10 @@ const status = document.querySelector('#nano-status')
 const release = document.querySelector('#nano-release')
 const releases = release.href
 const supported = window.isSecureContext && typeof navigator.serial?.requestPort === 'function'
-
 function message(text, error = false) {
   status.textContent = text
   status.toggleAttribute('data-error', error)
 }
-
 async function download(image) {
   const response = await fetch('./' + image.version + '.bin', { redirect: 'error' })
   if (!response.ok) throw Error('Firmware download failed. Reload this page and retry.')
@@ -23,7 +21,6 @@ async function download(image) {
   }
   return data
 }
-
 async function flash(image) {
   let transport
   let writing = false
@@ -46,7 +43,6 @@ async function flash(image) {
     if (security.parsedFlags.SECURE_BOOT_EN || security.flashCryptCnt !== 0) {
       throw Error('This test image requires a board without secure boot or flash encryption. Nothing was written.')
     }
-
     const last = data.findLastIndex(byte => byte !== 0xff)
     if (last < 0) throw Error('Empty firmware. Nothing was written.')
     const program = data.subarray(0, Math.ceil((last + 1) / 4096) * 4096)
@@ -92,7 +88,6 @@ async function flash(image) {
     version.disabled = consent.disabled = false
   }
 }
-
 async function start() {
   const response = await fetch('./firmware.json', { cache: 'no-store' })
   if (!response.ok) throw Error()
@@ -124,7 +119,6 @@ async function start() {
     if (consent.checked && !install.disabled) flash(images[version.selectedIndex])
   })
 }
-
 start().catch(() => {
   version.replaceChildren(new Option('Releases unavailable'))
   message('Could not load the firmware list. Reload this page or check GitHub.', true)

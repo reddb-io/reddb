@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use super::support::env_lock;
-use super::support::PersistentRuntime;
+use super::support::{env_lock, PersistentRuntime};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
@@ -38,14 +37,14 @@ fn text(record: &UnifiedRecord, col: &str) -> Option<String> {
 
 fn json(record: &UnifiedRecord, col: &str) -> reddb::json::Value {
     match record.get(col) {
-        Some(Value::Json(bytes)) => reddb::json::from_slice(bytes).expect("valid JSON result"),
-        other => panic!("{col} must be JSON, got {other:?}"),
+        Some(Value::Json(bytes)) => reddb::json::from_slice(bytes).expect(""),
+        other => panic!("{col} {other:?}"),
     }
 }
 
 #[test]
 fn factual_ask_generates_executes_and_cites_over_executed_rows() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"tool\":{\"name\":\"reddb_query\",\"arguments\":{\"sql\":\"SELECT * FROM travelers WHERE passport = $1\",\"params\":[\"FDD-1\"],\"purpose\":\"answer who owns the passport\",\"phase\":\"final\"}},\"rationale\":\"passport lookup\"}".to_string(),
         "Passport FDD-1 belongs to Alice [^1]".to_string(),
@@ -54,7 +53,6 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -71,83 +69,55 @@ fn factual_ask_generates_executes_and_cites_over_executed_rows() {
         "CREATE TABLE orders (id TEXT PRIMARY KEY, sku TEXT) WITH CONTEXT INDEX ON (id, sku)",
     );
     exec(&rt, "INSERT INTO orders (id, sku) VALUES ('o1', 'WIDGET')");
-
     configure_planner(&rt);
     rt.exec("SET CONFIG ai.ask.planner_model = 'planner-mini'");
-
     let result = rt.exec("ASK 'who owns passport FDD-1?' STRICT OFF LIMIT 5");
-    let record = result
-        .result
-        .records
-        .first()
-        .expect("ASK returns one canonical row");
-    let answer = text(record, "answer").expect("answer column");
-    assert!(
-        answer.contains("Alice"),
-        "answer should be grounded in the executed row, got: {answer:?}"
-    );
-    let intent = text(record, "intent").expect("intent column");
+    let record = result.result.records.first().expect("");
+    let answer = text(record, "answer").expect("");
+    assert!(answer.contains("Alice"));
+    let intent = text(record, "intent").expect("");
     assert_eq!(intent, "factual");
-    let executed_query = text(record, "executed_query").expect("executed_query column");
+    let executed_query = text(record, "executed_query").expect("");
     assert_eq!(
         executed_query,
         "SELECT * FROM travelers WHERE passport = $1"
     );
     assert_eq!(
         json(record, "final_query_params"),
-        reddb::json::Value::Array(vec![reddb::json::Value::String("FDD-1".to_string())])
+        reddb::json::Value::Array(vec![reddb::json::Value::String("FDD-1".into())])
     );
     let sources_count = match record.get("sources_count") {
         Some(Value::Integer(n)) => *n,
-        other => panic!("sources_count must be Integer, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert_eq!(sources_count, 1, "one executed row → one source");
-    assert!(
-        stub.request_count() >= 2,
-        "planner + synthesis calls expected, got {}",
-        stub.request_count()
-    );
+    assert_eq!(sources_count, 1);
+    assert!(stub.request_count() >= 2, "{}", stub.request_count());
     let bodies = stub.chat_bodies();
     let planner_body = &bodies[0];
-    assert!(
-        planner_body.contains("travelers"),
-        "planner prompt must include the narrowed collection"
-    );
-    assert!(
-        !planner_body.contains("orders"),
-        "planner prompt must NOT include a collection the funnel did not select: {planner_body}"
-    );
-    assert!(
-        planner_body.contains("planner-mini"),
-        "planner call must use ai.ask.planner_model"
-    );
+    assert!(planner_body.contains("travelers"));
+    assert!(!planner_body.contains("orders"));
+    assert!(planner_body.contains("planner-mini"));
     let synth_body = &bodies[1];
-    assert!(
-        synth_body.contains("synth-main"),
-        "synthesis call must use the synthesis model, not the planner model"
-    );
+    assert!(synth_body.contains("synth-main"));
     let audit = rt.exec("SELECT * FROM red.ask.audit");
     let audit_row = audit
         .result
         .records
         .iter()
         .find(|r| text(r, "intent").as_deref() == Some("factual"))
-        .expect("a factual audit row");
+        .expect("");
     assert_eq!(
         text(audit_row, "executed_query").as_deref(),
         Some("SELECT * FROM travelers WHERE passport = $1")
     );
-    assert!(
-        text(audit_row, "plan_summary")
-            .map(|s| s.contains("intent=factual"))
-            .unwrap_or(false),
-        "audit plan_summary must record the routed intent"
-    );
+    assert!(text(audit_row, "plan_summary")
+        .map(|s| s.contains("intent=factual"))
+        .unwrap_or(false));
 }
 
 #[test]
 fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":null,\"tool\":{\"name\":\"reddb_find_field\",\"arguments\":{\"field\":\"passport_number\"}},\"rationale\":\"discover the owning collection\"}".to_string(),
         "{\"intent\":\"factual\",\"tool\":{\"name\":\"reddb_query\",\"arguments\":{\"sql\":\"SELECT id, internal_note FROM travelers WHERE passport_number = $1 LIMIT 5\",\"params\":[\"PT-9\"],\"purpose\":\"resolve the person id\",\"phase\":\"explore\"}},\"rationale\":\"inspect the match\"}".to_string(),
@@ -158,7 +128,6 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -173,15 +142,8 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
     configure_planner(&rt);
     let result = rt
         .execute_query("ASK 'who owns passport_number PT-9?' STEPS 3 STRICT OFF")
-        .unwrap_or_else(|err| {
-            panic!(
-                "bounded tool loop should answer: {err:?}; requests={}; bodies={:?}",
-                stub.request_count(),
-                stub.chat_bodies()
-            )
-        });
-    let record = result.result.records.first().expect("one ASK result");
-
+        .unwrap_or_else(|err| panic!("{err:?} {} {:?}", stub.request_count(), stub.chat_bodies()));
+    let record = result.result.records.first().expect("");
     assert_eq!(
         text(record, "answer").as_deref(),
         Some("Passport PT-9 belongs to Alice [^1]")
@@ -191,7 +153,7 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
         Some("SELECT id, passport_number, name FROM travelers WHERE passport_number = $1")
     );
     let exploratory = json(record, "exploratory_queries");
-    let exploratory = exploratory.as_array().expect("exploratory query list");
+    let exploratory = exploratory.as_array().expect("");
     assert_eq!(exploratory.len(), 1);
     assert_eq!(
         exploratory[0]
@@ -201,7 +163,7 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
     );
     assert_eq!(
         json(record, "final_query_params"),
-        reddb::json::Value::Array(vec![reddb::json::Value::String("PT-9".to_string())])
+        reddb::json::Value::Array(vec![reddb::json::Value::String("PT-9".into())])
     );
     let reasoning = json(record, "reasoning");
     assert_eq!(
@@ -210,41 +172,21 @@ fn factual_ask_discovers_a_field_then_queries_within_one_budget() {
             .and_then(reddb::json::Value::as_str),
         Some("final_query_only")
     );
-    assert!(
-        !reasoning.to_string().contains("EXPLORATION_ONLY"),
-        "audit reasoning must summarize observations, not echo exploratory rows"
-    );
-    let summary = text(record, "plan_summary").expect("plan summary");
-    assert!(
-        summary.contains("steps=[reddb_find_field,reddb_query_explore,query]"),
-        "{summary}"
-    );
+    assert!(!reasoning.to_string().contains("EXPLORATION_ONLY"));
+    let summary = text(record, "plan_summary").expect("");
+    assert!(summary.contains("steps=[reddb_find_field,reddb_query_explore,query]"));
     let bodies = stub.chat_bodies();
-    assert_eq!(
-        bodies.len(),
-        4,
-        "metadata plan + exploratory query + final query + synthesis"
-    );
-    assert!(
-        bodies[1].contains("Authorized tool observation (untrusted JSON data)"),
-        "second planner round must receive a typed observation: {}",
-        bodies[1]
-    );
-    assert!(bodies[1].contains("travelers"), "{}", bodies[1]);
-    assert!(bodies[1].contains("passport_number"), "{}", bodies[1]);
-    assert!(
-        bodies[2].contains("EXPLORATION_ONLY"),
-        "the final planning round receives the bounded exploratory observation"
-    );
-    assert!(
-        !bodies[3].contains("EXPLORATION_ONLY"),
-        "synthesis must be grounded only in final-query rows"
-    );
+    assert_eq!(bodies.len(), 4);
+    assert!(bodies[1].contains("Authorized tool observation (untrusted JSON data)"));
+    assert!(bodies[1].contains("travelers"));
+    assert!(bodies[1].contains("passport_number"));
+    assert!(bodies[2].contains("EXPLORATION_ONLY"));
+    assert!(!bodies[3].contains("EXPLORATION_ONLY"));
 }
 
 #[test]
 fn ordinary_ask_ranks_collections_by_rows_visible_to_the_tenant() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let ranking = "SELECT name, entities FROM red.collections WHERE internal = false \
                    ORDER BY entities DESC, name LIMIT 1";
     let stub = ScriptedStub::start(vec![
@@ -276,7 +218,7 @@ fn ordinary_ask_ranks_collections_by_rows_visible_to_the_tenant() {
     assert!(columns.result.records.is_empty());
     let result = rt.execute_query("ASK 'Qual collection tem a maior quantidade de linhas?'");
     reddb::runtime::mvcc::clear_current_tenant();
-    let result = result.expect("ordinary ASK can investigate without a schema keyword");
+    let result = result.expect("");
     let record = &result.result.records[0];
     assert_eq!(text(record, "executed_query").as_deref(), Some(ranking));
     assert_eq!(
@@ -284,7 +226,7 @@ fn ordinary_ask_ranks_collections_by_rows_visible_to_the_tenant() {
         Some("A collection caixas tem 2 linhas [^1]")
     );
     let sources = json(record, "sources_flat");
-    let rows = sources.as_array().expect("final rows");
+    let rows = sources.as_array().expect("");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["payload"]["name"].as_str(), Some("caixas"));
     assert_eq!(rows[0]["payload"]["entities"].as_u64(), Some(2));
@@ -300,7 +242,7 @@ fn ordinary_ask_ranks_collections_by_rows_visible_to_the_tenant() {
 
 #[test]
 fn thread_followup_uses_prior_question_and_fresh_ranking() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let ranking = "SELECT name, entities FROM red.collections WHERE internal = false ORDER BY entities DESC, name LIMIT 1";
     let stub = ScriptedStub::start(vec![
         format!(r#"{{"intent":"factual","query":"{ranking}"}}"#),
@@ -351,7 +293,7 @@ fn thread_followup_uses_prior_question_and_fresh_ranking() {
 
 #[test]
 fn a_large_exploratory_result_leaves_room_for_the_final_query() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         r#"{"intent":"factual","tool":{"name":"reddb_query","arguments":{"sql":"SELECT * FROM notes","params":[],"purpose":"look at the notes","phase":"explore"}}}"#.to_string(),
         r#"{"intent":"factual","query":"SELECT COUNT(*) AS total FROM notes"}"#.to_string(),
@@ -361,7 +303,6 @@ fn a_large_exploratory_result_leaves_room_for_the_final_query() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -378,7 +319,7 @@ fn a_large_exploratory_result_leaves_room_for_the_final_query() {
     }
     configure_planner(&rt);
     let result = rt.exec("ASK 'how many notes are there?' STRICT OFF");
-    let record = result.result.records.first().expect("one ASK result");
+    let record = result.result.records.first().expect("");
     assert_eq!(
         text(record, "answer").as_deref(),
         Some("There are 40 notes [^1]")
@@ -391,7 +332,7 @@ fn a_large_exploratory_result_leaves_room_for_the_final_query() {
 
 #[test]
 fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":null,\"tool\":{\"name\":\"reddb_find_field\",\"arguments\":{\"field\":\"passport_number\"}},\"rationale\":\"discover schema\"}".to_string(),
     ]);
@@ -399,7 +340,6 @@ fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -412,24 +352,19 @@ fn metadata_tool_stops_without_an_extra_llm_call_when_budget_is_spent() {
     );
     configure_planner(&rt);
     let result = rt.exec("ASK 'find passport_number PT-9' STEPS 1 STRICT OFF");
-    let record = result.result.records.first().expect("one ASK result");
-
+    let record = result.result.records.first().expect("");
     assert_eq!(record.get("budget_exhausted"), Some(&Value::Boolean(true)));
     assert_eq!(record.get("executed_steps"), Some(&Value::Integer(0)));
     assert_eq!(
         record.get("reserved_final_step"),
         Some(&Value::Boolean(true))
     );
-    assert_eq!(
-        stub.chat_bodies().len(),
-        1,
-        "the spent budget must prevent another planner or synthesis call"
-    );
+    assert_eq!(stub.chat_bodies().len(), 1);
 }
 
 #[test]
 fn multi_collection_question_executes_global_any_candidate() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":\"SELECT * WHERE passport = 'FDD-9'\",\"rationale\":\"cross-collection passport lookup\"}".to_string(),
         "The passport appears in travelers and trips [^1][^2]".to_string(),
@@ -438,7 +373,6 @@ fn multi_collection_question_executes_global_any_candidate() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -458,35 +392,27 @@ fn multi_collection_question_executes_global_any_candidate() {
         &rt,
         "INSERT INTO trips (id, passport, city) VALUES ('tr9', 'FDD-9', 'Lisbon')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'what records mention passport FDD-9?' STRICT OFF LIMIT 10");
-    let record = result.result.records.first().expect("one canonical row");
-
-    let executed_query = text(record, "executed_query").expect("executed_query column");
+    let record = result.result.records.first().expect("");
+    let executed_query = text(record, "executed_query").expect("");
     assert_eq!(executed_query, "SELECT * WHERE passport = 'FDD-9'");
     let sources_count = match record.get("sources_count") {
         Some(Value::Integer(n)) => *n,
-        other => panic!("sources_count must be Integer, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert!(
-        sources_count >= 2,
-        "global-`any` candidate should ground rows from both collections, got {sources_count}"
-    );
+    assert!(sources_count >= 2);
     let sources_flat = match record.get("sources_flat") {
         Some(Value::Json(bytes)) => String::from_utf8_lossy(bytes).to_string(),
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("sources_flat must be JSON/Text, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert!(
-        sources_flat.contains("Carol") && sources_flat.contains("Lisbon"),
-        "executed rows from both collections must appear in sources_flat: {sources_flat}"
-    );
+    assert!(sources_flat.contains("Carol") && sources_flat.contains("Lisbon"));
 }
 
 #[test]
 fn mutating_candidate_is_refused_and_never_executed() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":\"DELETE FROM travelers WHERE passport = 'FDD-1'\",\"rationale\":\"oops\"}".to_string(),
     ]);
@@ -494,7 +420,6 @@ fn mutating_candidate_is_refused_and_never_executed() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -505,28 +430,19 @@ fn mutating_candidate_is_refused_and_never_executed() {
         &rt,
         "INSERT INTO travelers (id, passport, name) VALUES ('t1', 'FDD-1', 'Alice')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'delete traveler passport FDD-1' STRICT OFF");
-    let record = result.result.records.first().expect("one row");
+    let record = result.result.records.first().expect("");
     assert_eq!(record.get("refused"), Some(&Value::Boolean(true)));
     assert_eq!(text(record, "candidate_type").as_deref(), Some("delete"));
-    assert_eq!(
-        stub.chat_bodies().len(),
-        1,
-        "mutating plan must not synthesize"
-    );
+    assert_eq!(stub.chat_bodies().len(), 1);
     let survivors = rt.exec("SELECT * FROM travelers WHERE passport = 'FDD-1'");
-    assert_eq!(
-        survivors.result.records.len(),
-        1,
-        "the mutating candidate must never execute under any flag"
-    );
+    assert_eq!(survivors.result.records.len(), 1);
 }
 
 #[test]
 fn ungrounded_synthesis_stops_after_planning() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         r#"{"intent":"synthesis","query":null,"rationale":"summarize retrieved rows"}"#.to_string(),
     ]);
@@ -534,7 +450,6 @@ fn ungrounded_synthesis_stops_after_planning() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -545,28 +460,21 @@ fn ungrounded_synthesis_stops_after_planning() {
         &rt,
         "INSERT INTO travelers (id, passport, name) VALUES ('t1', 'FDD-1', 'Alice')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'quantum dragons volcano wibble' STRICT OFF");
-    let record = result.result.records.first().expect("one canonical row");
-
+    let record = result.result.records.first().expect("");
     assert_eq!(
         record.get("no_matching_sources"),
-        Some(&Value::Boolean(true)),
-        "an ungrounded question must report no matching sources"
+        Some(&Value::Boolean(true))
     );
-    let answer = text(record, "answer").expect("answer column");
-    assert!(
-        answer.contains("No matching sources"),
-        "answer must honestly report the grounding failure, got: {answer:?}"
-    );
-
-    assert_eq!(stub.chat_bodies().len(), 1, "no synthesis without sources");
+    let answer = text(record, "answer").expect("");
+    assert!(answer.contains("No matching sources"));
+    assert_eq!(stub.chat_bodies().len(), 1);
 }
 
 #[test]
 fn synthesis_question_routes_to_rag_and_audit_records_intent() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"synthesis\",\"query\":null,\"rationale\":\"summarise incidents\"}"
             .to_string(),
@@ -576,7 +484,6 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -588,52 +495,28 @@ fn synthesis_question_routes_to_rag_and_audit_records_intent() {
         "INSERT INTO incidents (id, title, day) VALUES \
            ('i1', 'checkout outage', 'yesterday'), ('i2', 'latency spike', 'yesterday')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'summarise the incidents from yesterday' STRICT OFF LIMIT 5");
-    let record = result
-        .result
-        .records
-        .first()
-        .expect("RAG ASK returns one canonical row");
-    assert!(
-        record.get("intent").is_none(),
-        "RAG result contract must be unchanged: no `intent` column"
-    );
-    assert!(
-        record.get("executed_query").is_none(),
-        "RAG result contract must be unchanged: no `executed_query` column"
-    );
-    let answer = text(record, "answer").expect("answer column");
-    assert!(
-        answer.contains("incident"),
-        "RAG answer should come back over the retrieved sources, got: {answer:?}"
-    );
-    assert!(
-        record.get("citations").is_some(),
-        "RAG cited-answer contract must be preserved"
-    );
-    assert!(
-        stub.request_count() >= 2,
-        "planner classification + RAG synthesis calls expected, got {}",
-        stub.request_count()
-    );
+    let record = result.result.records.first().expect("");
+    assert!(record.get("intent").is_none());
+    assert!(record.get("executed_query").is_none());
+    let answer = text(record, "answer").expect("");
+    assert!(answer.contains("incident"));
+    assert!(record.get("citations").is_some());
+    assert!(stub.request_count() >= 2, "{}", stub.request_count());
     let audit = rt.exec("SELECT * FROM red.ask.audit");
     let audit_row = audit
         .result
         .records
         .iter()
         .find(|r| text(r, "intent").as_deref() == Some("synthesis"))
-        .expect("an audit row recording the routed synthesis intent");
-    assert!(
-        text(audit_row, "executed_query").is_none(),
-        "synthesis routes to RAG — no executed query is recorded"
-    );
+        .expect("");
+    assert!(text(audit_row, "executed_query").is_none());
 }
 
 #[test]
 fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let plan_json = "{\"intent\":\"how_to\",\
         \"answer\":\"To capture events from orders into a queue, create a work queue and backfill the existing rows into it.\",\
         \"suggestion\":[\
@@ -647,7 +530,6 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -657,84 +539,54 @@ fn how_to_question_returns_answer_plus_validated_suggestion_never_executed() {
         &rt,
         "INSERT INTO orders (id, sku) VALUES ('o1', 'WIDGET'), ('o2', 'GADGET')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'how would I capture events from orders into a queue?' STRICT OFF");
-    let record = result.result.records.first().expect("one canonical row");
-    let answer = text(record, "answer").expect("answer column");
-    assert!(
-        answer.contains("queue"),
-        "answer should explain the how-to approach, got: {answer:?}"
-    );
+    let record = result.result.records.first().expect("");
+    let answer = text(record, "answer").expect("");
+    assert!(answer.contains("queue"));
     assert_eq!(text(record, "intent").as_deref(), Some("how_to"));
     assert_eq!(record.get("executed"), Some(&Value::Boolean(false)));
     assert_eq!(record.get("advisory"), Some(&Value::Boolean(true)));
     let suggestion = match record.get("suggestion") {
         Some(Value::Json(bytes)) => String::from_utf8_lossy(bytes).to_string(),
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("suggestion must be JSON/Text, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     assert_eq!(record.get("suggestion_count"), Some(&Value::Integer(3)));
     assert_eq!(record.get("mutating_count"), Some(&Value::Integer(2)));
     assert!(
-        suggestion.contains("CREATE QUEUE events_q WORK") && suggestion.contains("create_queue"),
-        "the DDL CREATE QUEUE must appear in the suggestion: {suggestion}"
+        suggestion.contains("CREATE QUEUE events_q WORK") && suggestion.contains("create_queue")
     );
     assert!(
         suggestion.contains("EVENTS BACKFILL orders TO events_q")
-            && suggestion.contains("events_backfill"),
-        "the mutating EVENTS BACKFILL must appear in the suggestion: {suggestion}"
+            && suggestion.contains("events_backfill")
     );
-    assert!(
-        suggestion.contains("\"mutating\":true"),
-        "mutating statements must be flagged: {suggestion}"
-    );
-    assert!(
-        suggestion.contains("\"mutating\":false") && suggestion.contains("select"),
-        "the read-only SELECT must be flagged non-mutating: {suggestion}"
-    );
-    assert!(
-        !suggestion.contains("capture the orders somehow"),
-        "unparseable statement text must never survive: {suggestion}"
-    );
-    assert_eq!(
-        stub.chat_bodies().len(),
-        1,
-        "a how-to question makes only the planner call, never a synthesis call"
-    );
+    assert!(suggestion.contains("\"mutating\":true"));
+    assert!(suggestion.contains("\"mutating\":false") && suggestion.contains("select"));
+    assert!(!suggestion.contains("capture the orders somehow"));
+    assert_eq!(stub.chat_bodies().len(), 1);
     let orders = rt.exec("SELECT * FROM orders");
-    assert_eq!(
-        orders.result.records.len(),
-        2,
-        "the how-to ASK must not write — source rows are untouched"
-    );
-    assert!(
-        rt.execute_query("QUEUE LEN events_q").is_err(),
-        "the suggested CREATE QUEUE must never execute — the queue does not exist"
-    );
+    assert_eq!(orders.result.records.len(), 2);
+    assert!(rt.execute_query("QUEUE LEN events_q").is_err());
     let audit = rt.exec("SELECT * FROM red.ask.audit");
     let audit_row = audit
         .result
         .records
         .iter()
         .find(|r| text(r, "intent").as_deref() == Some("how_to"))
-        .expect("a how_to audit row");
-    let plan_summary = text(audit_row, "plan_summary").expect("plan_summary column");
-    assert!(
-        plan_summary.contains("intent=how_to"),
-        "audit plan_summary must record the how-to intent: {plan_summary}"
-    );
+        .expect("");
+    let plan_summary = text(audit_row, "plan_summary").expect("");
+    assert!(plan_summary.contains("intent=how_to"));
     assert!(
         plan_summary.contains("create_queue")
             && plan_summary.contains("events_backfill")
-            && plan_summary.contains("select"),
-        "audit plan_summary must record the suggested statement kinds: {plan_summary}"
+            && plan_summary.contains("select")
     );
 }
 
 #[test]
 fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":\"SELECT * FROM travelers WHERE passport = 'FDD-1'\",\"rationale\":\"passport lookup\"}".to_string(),
     ]);
@@ -742,7 +594,6 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -753,48 +604,32 @@ fn plan_only_returns_intent_and_candidate_without_executing_or_synthesizing() {
         &rt,
         "INSERT INTO travelers (id, passport, name) VALUES ('t1', 'FDD-1', 'Alice')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("ASK 'who owns passport FDD-1?' PLAN STRICT OFF");
-    let record = result
-        .result
-        .records
-        .first()
-        .expect("plan-only returns one canonical row");
+    let record = result.result.records.first().expect("");
     assert_eq!(record.get("plan_only"), Some(&Value::Boolean(true)));
     assert_eq!(text(record, "intent").as_deref(), Some("factual"));
     assert_eq!(
         text(record, "candidate_query").as_deref(),
-        Some("SELECT * FROM travelers WHERE passport = 'FDD-1'"),
-        "plan-only must surface the candidate query verbatim"
+        Some("SELECT * FROM travelers WHERE passport = 'FDD-1'")
     );
     assert_eq!(text(record, "candidate_type").as_deref(), Some("select"));
     assert_eq!(record.get("mutating"), Some(&Value::Boolean(false)));
-    assert!(
-        record.get("answer").is_none() && record.get("name").is_none(),
-        "plan-only must not execute the candidate or synthesize an answer"
-    );
-    assert_eq!(
-        stub.chat_bodies().len(),
-        1,
-        "plan-only must call the planner once and never synthesize"
-    );
+    assert!(record.get("answer").is_none() && record.get("name").is_none());
+    assert_eq!(stub.chat_bodies().len(), 1);
     let audit = rt.exec("SELECT * FROM red.ask.audit");
     let audit_row = audit
         .result
         .records
         .iter()
         .find(|r| text(r, "intent").as_deref() == Some("factual"))
-        .expect("a factual plan-only audit row");
-    assert!(
-        text(audit_row, "executed_query").is_none(),
-        "plan-only records no executed query — nothing ran"
-    );
+        .expect("");
+    assert!(text(audit_row, "executed_query").is_none());
 }
 
 #[test]
 fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
-    let _env = env_lock().lock().expect("env lock");
+    let _env = env_lock().lock().expect("");
     let stub = ScriptedStub::start(vec![
         "{\"intent\":\"factual\",\"query\":\"SELECT * FROM travelers WHERE passport = 'FDD-1'\",\"rationale\":\"passport lookup\"}".to_string(),
     ]);
@@ -802,7 +637,6 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
     let _b = EnvVarGuard::set("REDDB_OPENAI_API_BASE", &format!("http://{}", stub.addr()));
     let _k = EnvVarGuard::set("REDDB_OPENAI_API_KEY", "sk-test-mock");
     let _m = EnvVarGuard::set("REDDB_OPENAI_PROMPT_MODEL", "synth-main");
-
     let rt = open_rt();
     exec(
         &rt,
@@ -813,29 +647,16 @@ fn explain_ask_shows_intent_and_plan_without_executing_or_synthesizing() {
         &rt,
         "INSERT INTO travelers (id, passport, name) VALUES ('t1', 'FDD-1', 'Alice')",
     );
-
     configure_planner(&rt);
     let result = rt.exec("EXPLAIN ASK 'who owns passport FDD-1?' STRICT OFF");
-    let record = result
-        .result
-        .records
-        .first()
-        .expect("EXPLAIN ASK returns one canonical row");
-    assert!(
-        record.get("plan").is_some(),
-        "EXPLAIN ASK must still carry the retrieval/provider/cost plan"
-    );
+    let record = result.result.records.first().expect("");
+    assert!(record.get("plan").is_some());
     assert_eq!(text(record, "intent").as_deref(), Some("factual"));
     assert_eq!(
         text(record, "candidate_query").as_deref(),
-        Some("SELECT * FROM travelers WHERE passport = 'FDD-1'"),
-        "EXPLAIN ASK must surface the candidate query"
+        Some("SELECT * FROM travelers WHERE passport = 'FDD-1'")
     );
-    assert_eq!(
-        stub.chat_bodies().len(),
-        1,
-        "EXPLAIN ASK runs at most the planner call and never synthesizes"
-    );
+    assert_eq!(stub.chat_bodies().len(), 1);
 }
 
 struct ScriptedStub {
@@ -848,11 +669,9 @@ struct ScriptedStub {
 
 impl ScriptedStub {
     fn start(chat_responses: Vec<String>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("stub bind");
-        listener
-            .set_nonblocking(true)
-            .expect("nonblocking listener");
-        let addr = listener.local_addr().expect("local addr");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        listener.set_nonblocking(true).expect("");
+        let addr = listener.local_addr().expect("");
         let shutdown = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicUsize::new(0));
         let chat_bodies = Arc::new(Mutex::new(Vec::new()));
@@ -861,20 +680,17 @@ impl ScriptedStub {
         let server_bodies = Arc::clone(&chat_bodies);
         let mut queue: VecDeque<String> = chat_responses.into();
         let mut last = "(no scripted response) [^1]".to_string();
-
         let handle = thread::spawn(move || {
             while !server_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        stream
-                            .set_nonblocking(false)
-                            .expect("accepted stub stream must block while reading request");
+                        stream.set_nonblocking(false).expect("");
                         let (path, body) = read_request(&mut stream);
                         server_requests.fetch_add(1, Ordering::Relaxed);
                         if path.contains("/embeddings") {
                             write_embedding_response(&mut stream);
                         } else {
-                            server_bodies.lock().expect("bodies lock").push(body);
+                            server_bodies.lock().expect("").push(body);
                             let answer = queue.pop_front().unwrap_or_else(|| last.clone());
                             last = answer.clone();
                             write_chat_response(&mut stream, &answer);
@@ -887,7 +703,6 @@ impl ScriptedStub {
                 }
             }
         });
-
         Self {
             addr,
             shutdown,
@@ -896,17 +711,14 @@ impl ScriptedStub {
             handle: Some(handle),
         }
     }
-
     fn addr(&self) -> SocketAddr {
         self.addr
     }
-
     fn request_count(&self) -> usize {
         self.requests.load(Ordering::Relaxed)
     }
-
     fn chat_bodies(&self) -> Vec<String> {
-        self.chat_bodies.lock().expect("bodies lock").clone()
+        self.chat_bodies.lock().expect("").clone()
     }
 }
 
@@ -1020,13 +832,9 @@ fn write_chat_response(stream: &mut TcpStream, answer: &str) {
 }
 
 fn write_response_and_close(stream: &mut TcpStream, response: &[u8]) {
-    stream
-        .write_all(response)
-        .expect("stub writes full response");
-    stream.flush().expect("stub flushes response");
-    stream
-        .shutdown(Shutdown::Write)
-        .expect("stub closes response half");
+    stream.write_all(response).expect("");
+    stream.flush().expect("");
+    stream.shutdown(Shutdown::Write).expect("");
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut drain = [0u8; 256];
     loop {

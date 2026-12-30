@@ -3,7 +3,7 @@ use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in setup {
         run(&runtime, sql);
     }
@@ -32,22 +32,14 @@ fn assert_same_columns(
     let new = run(runtime, &write(1));
     let before = run(runtime, &write(2));
     for (result, stored) in [(&new, 1), (&before, 2)] {
-        assert_eq!(result.records.len(), 1, "{result:?}");
+        assert_eq!(result.records.len(), 1);
         for column in columns {
-            assert!(
-                result.columns.iter().any(|name| name == column),
-                "{column}: {:?}",
-                result.columns
-            );
-            assert!(
-                result.records[0].get(column).is_some(),
-                "{column}: {result:?}"
-            );
+            assert!(result.columns.iter().any(|name| name == column));
+            assert!(result.records[0].get(column).is_some());
         }
         assert_eq!(
             result.records[0].get(changed),
-            Some(&Value::Integer(stored)),
-            "{result:?}"
+            Some(&Value::Integer(stored))
         );
     }
     assert_eq!(sorted_columns(&new), sorted_columns(&before));
@@ -116,7 +108,7 @@ fn a_row_that_is_left_alone_is_not_returned() {
         "INSERT INTO stock (id, name) VALUES (1, 'b'), (2, 'c') \
          ON CONFLICT (id) DO NOTHING RETURNING *",
     );
-    assert_eq!(result.records.len(), 1, "{result:?}");
+    assert_eq!(result.records.len(), 1);
     assert_eq!(result.records[0].get("id"), Some(&Value::Integer(2)));
     assert!(result.columns.iter().any(|name| name == "name"));
 }

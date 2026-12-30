@@ -51,36 +51,29 @@ impl CachedPlan {
             lru_seq: 0,
         }
     }
-
     pub fn with_shape_key(mut self, shape_key: impl Into<String>) -> Self {
         self.shape_key = Some(shape_key.into());
         self
     }
-
     pub fn with_exact_query(mut self, query: impl Into<String>) -> Self {
         let s: String = query.into();
         self.exact_query = Some(std::sync::Arc::<str>::from(s));
         self
     }
-
     pub fn with_parameter_count(mut self, parameter_count: usize) -> Self {
         self.parameter_count = parameter_count;
         self
     }
-
     pub fn is_expired(&self, ttl: Duration) -> bool {
         self.cached_at.elapsed() > ttl
     }
-
     pub fn touch(&mut self) {
         self.access_count += 1;
         self.last_accessed = Instant::now();
     }
-
     pub fn matches_exact_query(&self, query: &str) -> bool {
         self.exact_query.as_deref() == Some(query)
     }
-
     pub fn statement_for(&self, query: &str, values: &[Value]) -> Option<QueryExpr> {
         let first = self.exact_query.as_deref()?;
         if first == query {
@@ -102,11 +95,9 @@ impl CachedPlan {
         }
         shape::bind_parameterized_query(form, values, self.parameter_count)
     }
-
     pub fn needs_replan(&self) -> bool {
         self.replan_pending
     }
-
     pub fn record_observation(&mut self, rows_scanned: u64) {
         self.last_observed_rows_scanned = Some(rows_scanned);
         match (self.state, self.expected_rows_scanned) {
@@ -158,17 +149,14 @@ impl PlanCache {
             misses: 0,
         }
     }
-
     fn next_seq(&mut self) -> u64 {
         self.clock += 1;
         self.clock
     }
-
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = ttl;
         self
     }
-
     pub fn peek(&self, key: &str) -> Option<&CachedPlan> {
         let entry = self.entries.get(key)?;
         if entry.needs_replan() || entry.is_expired(self.ttl) {
@@ -176,7 +164,6 @@ impl PlanCache {
         }
         Some(entry.as_ref())
     }
-
     pub fn get(&mut self, key: &str) -> Option<&CachedPlan> {
         if self
             .entries
@@ -207,7 +194,6 @@ impl PlanCache {
         self.hits += 1;
         self.entries.get(key).map(|entry| entry.as_ref())
     }
-
     pub fn insert(&mut self, key: String, mut plan: CachedPlan) {
         if self.entries.contains_key(&key) {
             self.remove(&key);
@@ -218,11 +204,9 @@ impl PlanCache {
         plan.lru_seq = self.next_seq();
         self.entries.insert(key, Box::new(plan));
     }
-
     pub fn remove(&mut self, key: &str) -> Option<CachedPlan> {
         self.entries.remove(key).map(|entry| *entry)
     }
-
     pub fn invalidate<F>(&mut self, predicate: F)
     where
         F: Fn(&str) -> bool,
@@ -233,16 +217,13 @@ impl PlanCache {
             .filter(|k| predicate(k))
             .cloned()
             .collect();
-
         for key in keys_to_remove {
             self.remove(&key);
         }
     }
-
     pub fn clear(&mut self) {
         self.entries.clear();
     }
-
     pub fn stats(&self) -> CacheStats {
         CacheStats {
             hits: self.hits,
@@ -251,7 +232,6 @@ impl PlanCache {
             capacity: self.capacity,
         }
     }
-
     fn evict_lru(&mut self) {
         let victim = self
             .entries
@@ -262,7 +242,6 @@ impl PlanCache {
             self.remove(&key);
         }
     }
-
     pub fn prune_expired(&mut self) {
         let expired: Vec<String> = self
             .entries
@@ -270,12 +249,10 @@ impl PlanCache {
             .filter(|(_, v)| v.is_expired(self.ttl))
             .map(|(k, _)| k.clone())
             .collect();
-
         for key in expired {
             self.remove(&key);
         }
     }
-
     pub fn record_observation(&mut self, key: &str, rows_scanned: u64) {
         if let Some(entry) = self.entries.get_mut(key) {
             entry.record_observation(rows_scanned);
@@ -294,7 +271,6 @@ mod tests {
     use super::*;
     use crate::storage::query::planner::cost::PlanCost;
     use reddb_rql::ast::{Projection, QueryExpr, TableQuery};
-
     fn make_test_plan() -> QueryPlan {
         QueryPlan::new(
             QueryExpr::Table(TableQuery {
@@ -310,31 +286,25 @@ mod tests {
             PlanCost::default(),
         )
     }
-
     #[test]
     fn test_cache_insert_and_get() {
         let mut cache = PlanCache::new(10);
         let plan = CachedPlan::new(make_test_plan());
-
         cache.insert("query1".to_string(), plan);
         assert!(cache.get("query1").is_some());
         assert!(cache.get("query2").is_none());
     }
-
     #[test]
     fn test_cache_lru_eviction() {
         let mut cache = PlanCache::new(2);
-
         cache.insert("q1".to_string(), CachedPlan::new(make_test_plan()));
         cache.insert("q2".to_string(), CachedPlan::new(make_test_plan()));
         let _ = cache.get("q1");
         cache.insert("q3".to_string(), CachedPlan::new(make_test_plan()));
-
         assert!(cache.get("q1").is_some());
         assert!(cache.get("q2").is_none());
         assert!(cache.get("q3").is_some());
     }
-
     #[test]
     fn test_cache_stats() {
         let mut cache = PlanCache::new(10);
@@ -342,12 +312,10 @@ mod tests {
         let _ = cache.get("q1");
         let _ = cache.get("q2");
         let _ = cache.get("q1");
-
         let stats = cache.stats();
         assert_eq!(stats.hits, 2);
         assert_eq!(stats.misses, 1);
     }
-
     #[test]
     fn test_cache_invalidation() {
         let mut cache = PlanCache::new(10);
@@ -361,12 +329,10 @@ mod tests {
         );
         cache.insert("users_query".to_string(), CachedPlan::new(make_test_plan()));
         cache.invalidate(|k| k.starts_with("hosts_"));
-
         assert!(cache.get("hosts_query1").is_none());
         assert!(cache.get("hosts_query2").is_none());
         assert!(cache.get("users_query").is_some());
     }
-
     #[test]
     fn lru_eviction_picks_least_recently_used_victim() {
         let mut cache = PlanCache::new(3);
@@ -376,25 +342,18 @@ mod tests {
         assert!(cache.get("a").is_some());
         assert!(cache.get("c").is_some());
         cache.insert("d".to_string(), CachedPlan::new(make_test_plan()));
-
-        assert!(
-            cache.peek("b").is_none(),
-            "b was least-recently-used and must be the eviction victim"
-        );
+        assert!(cache.peek("b").is_none());
         assert!(cache.peek("a").is_some());
         assert!(cache.peek("c").is_some());
         assert!(cache.peek("d").is_some());
     }
-
     #[test]
     fn active_entry_forces_replan_after_large_regression() {
         let mut cache = PlanCache::new(10);
         cache.insert("q1".to_string(), CachedPlan::new(make_test_plan()));
-
         cache.record_observation("q1", 10);
         cache.record_observation("q1", 10);
         cache.record_observation("q1", 500);
-
         assert!(cache.get("q1").is_none());
     }
 }

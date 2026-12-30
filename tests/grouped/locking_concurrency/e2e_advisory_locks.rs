@@ -7,7 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 fn rt() -> Arc<RedDBRuntime> {
-    Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime"))
+    Arc::new(RedDBRuntime::in_memory().expect(""))
 }
 
 fn eval_bool(rt: &RedDBRuntime, sql: &str) -> bool {
@@ -16,66 +16,37 @@ fn eval_bool(rt: &RedDBRuntime, sql: &str) -> bool {
         .result
         .records
         .first()
-        .unwrap_or_else(|| panic!("{sql}: no record"));
-    let (_, v) = rec
-        .iter_fields()
-        .next()
-        .unwrap_or_else(|| panic!("{sql}: empty record"));
+        .unwrap_or_else(|| panic!("{sql}"));
+    let (_, v) = rec.iter_fields().next().unwrap_or_else(|| panic!("{sql}"));
     match v {
         Value::Boolean(b) => *b,
-        other => panic!("{sql}: expected bool, got {other:?}"),
+        other => panic!("{sql} {other:?}"),
     }
 }
 
 #[test]
 fn try_advisory_lock_succeeds_then_blocks_other_conn() {
     let rt = rt();
-
     set_current_connection_id(501);
-    assert!(
-        eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"),
-        "first conn acquires"
-    );
-    assert!(
-        eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"),
-        "same conn is reentrant"
-    );
-
+    assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"));
+    assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"));
     set_current_connection_id(502);
-    assert!(
-        !eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"),
-        "other conn must fail"
-    );
-
+    assert!(!eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"));
     set_current_connection_id(501);
-    assert!(
-        eval_bool(&rt, "SELECT pg_advisory_unlock(42)"),
-        "owner releases"
-    );
-
+    assert!(eval_bool(&rt, "SELECT pg_advisory_unlock(42)"));
     set_current_connection_id(502);
-    assert!(
-        eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"),
-        "second conn acquires after release"
-    );
+    assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(42)"));
     eval_bool(&rt, "SELECT pg_advisory_unlock(42)");
-
     clear_current_connection_id();
 }
 
 #[test]
 fn unlock_by_non_owner_returns_false() {
     let rt = rt();
-
     set_current_connection_id(601);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(7)"));
-
     set_current_connection_id(602);
-    assert!(
-        !eval_bool(&rt, "SELECT pg_advisory_unlock(7)"),
-        "non-owner unlock is a no-op bool=false"
-    );
-
+    assert!(!eval_bool(&rt, "SELECT pg_advisory_unlock(7)"));
     set_current_connection_id(601);
     assert!(eval_bool(&rt, "SELECT pg_advisory_unlock(7)"));
     clear_current_connection_id();
@@ -88,24 +59,21 @@ fn unlock_all_drops_every_held_lock() {
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(10)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(20)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(30)"));
-
     let result = rt.exec("SELECT pg_advisory_unlock_all()");
     match result.result.records[0].iter_fields().next().unwrap().1 {
-        Value::Integer(n) => assert_eq!(*n, 3, "released 3 locks"),
-        other => panic!("expected integer count, got {other:?}"),
+        Value::Integer(n) => assert_eq!(*n, 3),
+        other => panic!("{other:?}"),
     }
     set_current_connection_id(702);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(10)"));
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(20)"));
     let _ = rt.exec("SELECT pg_advisory_unlock_all()");
-
     clear_current_connection_id();
 }
 
 #[test]
 fn blocking_advisory_lock_waits_for_release() {
     let rt = rt();
-
     set_current_connection_id(801);
     assert!(eval_bool(&rt, "SELECT pg_try_advisory_lock(99)"));
     let rt_c = Arc::clone(&rt);
@@ -115,20 +83,18 @@ fn blocking_advisory_lock_waits_for_release() {
         let owned = rt_c.exec("SELECT pg_advisory_unlock(99)");
         let worker_owned = match owned.result.records[0].iter_fields().next().unwrap().1 {
             Value::Boolean(b) => *b,
-            other => panic!("expected bool, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         worker_owned
     });
     thread::sleep(Duration::from_millis(100));
     set_current_connection_id(801);
     assert!(eval_bool(&rt, "SELECT pg_advisory_unlock(99)"));
-
-    let worker_owned = if handle.join().expect("worker thread") {
+    let worker_owned = if handle.join().expect("") {
         true
     } else {
         false
     };
-    assert!(worker_owned, "worker acquired after main released");
-
+    assert!(worker_owned);
     clear_current_connection_id();
 }

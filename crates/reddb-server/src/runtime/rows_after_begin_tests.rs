@@ -7,7 +7,7 @@ fn open(directory: &tempfile::TempDir) -> Arc<RedDBRuntime> {
     let options = crate::RedDBOptions::persistent(directory.path().join("lock.rdb"))
         .with_bounded_disk_residency(true)
         .with_memory_budget(128 * 1024 * 1024);
-    Arc::new(RedDBRuntime::with_options(options).expect("runtime"))
+    Arc::new(RedDBRuntime::with_options(options).expect(""))
 }
 
 fn on(runtime: &RedDBRuntime, client: u64, sql: &str) -> Result<u64, String> {
@@ -41,7 +41,7 @@ fn a_transaction_leaves_rows_alone_that_it_cannot_see() {
             "DELETE FROM seen WHERE id = 100",
             "DELETE FROM seen WHERE id >= 100",
         ] {
-            let directory = tempfile::tempdir().expect("directory");
+            let directory = tempfile::tempdir().expect("");
             let runtime = open(&directory);
             for sql in [
                 "CREATE TABLE seen (id INTEGER PRIMARY KEY, n INTEGER)",
@@ -50,8 +50,8 @@ fn a_transaction_leaves_rows_alone_that_it_cannot_see() {
                 on(&runtime, 1, sql).expect(sql);
             }
             on(&runtime, 1, level).expect(level);
-            on(&runtime, 1, "UPDATE seen SET n = 3 WHERE id = 1").expect("own row");
-            on(&runtime, 2, "INSERT INTO seen (id, n) VALUES (100, 0)").expect("a new row");
+            on(&runtime, 1, "UPDATE seen SET n = 3 WHERE id = 1").expect("");
+            on(&runtime, 2, "INSERT INTO seen (id, n) VALUES (100, 0)").expect("");
             set_current_connection_id(1);
             let select = "SELECT id FROM seen WHERE id = 100";
             let read = runtime.execute_query(select).expect(select);
@@ -70,5 +70,5 @@ fn a_transaction_leaves_rows_alone_that_it_cannot_see() {
             }
         }
     }
-    assert!(wrong.is_empty(), "wrong for {wrong:#?}");
+    assert!(wrong.is_empty());
 }

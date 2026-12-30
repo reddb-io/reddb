@@ -60,7 +60,6 @@ impl LimitKind {
             LimitKind::QueryBudget => "budget_usd",
         }
     }
-
     pub fn http_status(self) -> u16 {
         match self {
             LimitKind::Timeout => 504,
@@ -89,7 +88,6 @@ pub fn evaluate(usage: &Usage, daily: &DailyState, settings: &Settings, now: Now
             ),
         );
     }
-
     if usage.sources_bytes > settings.max_sources_bytes {
         return reject(
             LimitKind::SourcesBytes,
@@ -99,7 +97,6 @@ pub fn evaluate(usage: &Usage, daily: &DailyState, settings: &Settings, now: Now
             ),
         );
     }
-
     if usage.completion_tokens > settings.max_completion_tokens {
         return reject(
             LimitKind::CompletionTokens,
@@ -109,7 +106,6 @@ pub fn evaluate(usage: &Usage, daily: &DailyState, settings: &Settings, now: Now
             ),
         );
     }
-
     if usage.elapsed_ms > settings.timeout_ms {
         return reject(
             LimitKind::Timeout,
@@ -119,7 +115,6 @@ pub fn evaluate(usage: &Usage, daily: &DailyState, settings: &Settings, now: Now
             ),
         );
     }
-
     if let Some(cap) = settings.daily_cost_cap_usd {
         let effective_spent = if same_utc_day(daily.day_epoch_secs, now.epoch_secs) {
             daily.spent_usd
@@ -134,7 +129,6 @@ pub fn evaluate(usage: &Usage, daily: &DailyState, settings: &Settings, now: Now
             );
         }
     }
-
     Decision::Allow
 }
 
@@ -159,23 +153,18 @@ fn same_utc_day(a: i64, b: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn settings() -> Settings {
         Settings::default()
     }
-
     fn now_at(epoch_secs: i64) -> Now {
         Now { epoch_secs }
     }
-
     fn fresh_state() -> DailyState {
         DailyState::default()
     }
-
     fn ok_usage() -> Usage {
         Usage::default()
     }
-
     #[test]
     fn at_limit_is_allowed() {
         let s = settings();
@@ -188,7 +177,6 @@ mod tests {
         };
         assert_eq!(evaluate(&u, &fresh_state(), &s, now_at(0)), Decision::Allow);
     }
-
     #[test]
     fn one_over_prompt_tokens_rejects_413() {
         let s = settings();
@@ -207,10 +195,9 @@ mod tests {
                 assert_eq!(http_status, 413);
                 assert!(detail.contains("max_prompt_tokens"));
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn over_sources_bytes_rejects_413() {
         let s = settings();
@@ -226,10 +213,9 @@ mod tests {
                 assert_eq!(limit, LimitKind::SourcesBytes);
                 assert_eq!(http_status, 413);
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn over_completion_tokens_rejects_413() {
         let s = settings();
@@ -245,10 +231,9 @@ mod tests {
                 assert_eq!(limit, LimitKind::CompletionTokens);
                 assert_eq!(http_status, 413);
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn over_timeout_rejects_504() {
         let s = settings();
@@ -264,10 +249,9 @@ mod tests {
                 assert_eq!(limit, LimitKind::Timeout);
                 assert_eq!(http_status, 504);
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn daily_cap_none_means_unlimited() {
         let s = Settings {
@@ -284,7 +268,6 @@ mod tests {
         };
         assert_eq!(evaluate(&u, &daily, &s, now_at(0)), Decision::Allow);
     }
-
     #[test]
     fn daily_cap_blocks_when_projected_exceeds() {
         let s = Settings {
@@ -307,10 +290,9 @@ mod tests {
                 assert_eq!(limit, LimitKind::DailyCostCap);
                 assert_eq!(http_status, 413);
             }
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn daily_cap_allows_at_exact_cap() {
         let s = Settings {
@@ -327,7 +309,6 @@ mod tests {
         };
         assert_eq!(evaluate(&u, &daily, &s, now_at(0)), Decision::Allow);
     }
-
     #[test]
     fn daily_cap_resets_at_utc_midnight() {
         let s = Settings {
@@ -346,11 +327,9 @@ mod tests {
         };
         assert_eq!(
             evaluate(&u, &daily, &s, now_at(day_one_start_plus_1)),
-            Decision::Allow,
-            "stale spend from yesterday must not count against today",
+            Decision::Allow
         );
     }
-
     #[test]
     fn daily_cap_same_day_other_seconds_does_not_reset() {
         let s = Settings {
@@ -375,7 +354,6 @@ mod tests {
             }
         ));
     }
-
     #[test]
     fn prompt_check_fires_before_completion_check() {
         let s = settings();
@@ -387,10 +365,9 @@ mod tests {
         let d = evaluate(&u, &fresh_state(), &s, now_at(0));
         match d {
             Decision::Reject { limit, .. } => assert_eq!(limit, LimitKind::PromptTokens),
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn timeout_check_fires_before_daily_cap() {
         let s = Settings {
@@ -405,10 +382,9 @@ mod tests {
         let d = evaluate(&u, &fresh_state(), &s, now_at(0));
         match d {
             Decision::Reject { limit, .. } => assert_eq!(limit, LimitKind::Timeout),
-            other => panic!("expected Reject, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn separate_daily_states_do_not_interact() {
         let s = Settings {
@@ -436,7 +412,6 @@ mod tests {
         ));
         assert_eq!(evaluate(&u, &tenant_b, &s, now_at(0)), Decision::Allow);
     }
-
     #[test]
     fn field_names_match_settings_keys() {
         assert_eq!(LimitKind::PromptTokens.field_name(), "max_prompt_tokens");
@@ -448,7 +423,6 @@ mod tests {
         assert_eq!(LimitKind::Timeout.field_name(), "timeout_ms");
         assert_eq!(LimitKind::DailyCostCap.field_name(), "daily_cost_cap_usd");
     }
-
     #[test]
     fn http_status_mapping() {
         assert_eq!(LimitKind::PromptTokens.http_status(), 413);
@@ -457,7 +431,6 @@ mod tests {
         assert_eq!(LimitKind::DailyCostCap.http_status(), 413);
         assert_eq!(LimitKind::Timeout.http_status(), 504);
     }
-
     #[test]
     fn defaults_match_spec() {
         let s = Settings::default();
@@ -467,7 +440,6 @@ mod tests {
         assert_eq!(s.timeout_ms, 30_000);
         assert_eq!(s.daily_cost_cap_usd, None);
     }
-
     #[test]
     fn evaluation_is_deterministic() {
         let s = Settings {
@@ -489,7 +461,6 @@ mod tests {
         let b = evaluate(&u, &daily, &s, now_at(500));
         assert_eq!(a, b);
     }
-
     #[test]
     fn same_utc_day_negative_epoch() {
         assert!(same_utc_day(-1, -1));
@@ -497,7 +468,6 @@ mod tests {
         assert!(same_utc_day(0, SECS_PER_DAY - 1));
         assert!(!same_utc_day(0, SECS_PER_DAY));
     }
-
     #[test]
     fn utc_day_start_handles_negative_epoch() {
         assert_eq!(utc_day_start_epoch_secs(0), 0);

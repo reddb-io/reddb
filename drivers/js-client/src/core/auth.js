@@ -1,10 +1,8 @@
 import { RedDBError } from './errors.js'
-
 export const LOGIN_RATE_LIMITED = 'AUTH_LOGIN_RATE_LIMITED'
 export const DEFAULT_RETRY_AFTER_MS = 5_000
 export const MIN_RETRY_AFTER_MS = 1_000
 export const MAX_RETRY_AFTER_MS = 300_000
-
 export function parseRetryAfter(value, now = Date.now()) {
   if (value == null) return null
   const text = String(value).trim()
@@ -17,7 +15,6 @@ export function parseRetryAfter(value, now = Date.now()) {
   } else return null
   return Math.min(MAX_RETRY_AFTER_MS, Math.max(MIN_RETRY_AFTER_MS, ms))
 }
-
 export async function login(loginUrl, { username, password }, { fetch: fetchImpl = globalThis.fetch, signal, now = Date.now } = {}) {
   if (typeof loginUrl !== 'string' || !loginUrl.startsWith('http')) {
     throw new TypeError("login() requires an http(s):// URL pointing at /auth/login")
@@ -63,7 +60,6 @@ export async function login(loginUrl, { username, password }, { fetch: fetchImpl
   const serverDateMs = Date.parse(response.headers?.get?.('date') ?? '')
   return Number.isFinite(serverDateMs) ? { ...body, serverDateMs } : body
 }
-
 export function mergeAuthFromUri(parsed, optionAuth) {
   const out = {
     token: parsed.token ?? parsed.apiKey ?? null,

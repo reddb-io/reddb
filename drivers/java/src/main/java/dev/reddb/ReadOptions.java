@@ -1,9 +1,6 @@
 package dev.reddb;
-
 import java.time.Duration;
 import java.util.Objects;
-
-/** Explicit read consistency; arbitrary query/execute calls stay on the writer. */
 public record ReadOptions(Consistency consistency, Duration maxLag) {
     public enum Consistency { STRONG, LOCAL, BOUNDED_STALENESS }
     public ReadOptions {

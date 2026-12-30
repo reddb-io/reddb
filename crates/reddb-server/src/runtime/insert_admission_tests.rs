@@ -137,14 +137,14 @@ fn insert(runtime: &RedDBRuntime, road: Road, table: &str, rows: usize) -> Resul
 fn contents(runtime: &RedDBRuntime, table: &str) -> (usize, i64) {
     let mut rows = 0;
     let mut sum = 0;
-    let manager = runtime.db().store().get_collection(table).expect("table");
+    let manager = runtime.db().store().get_collection(table).expect("");
     manager.for_each_entity(|entity| {
         if entity.xmax == 0 {
-            let row = entity.data.as_row().expect("table row");
+            let row = entity.data.as_row().expect("");
             rows += 1;
             sum += match row.get_field("n") {
                 Some(Value::Integer(n) | Value::BigInt(n)) => *n,
-                other => panic!("unexpected value for n: {other:?}"),
+                other => panic!("{other:?}"),
             };
         }
         true
@@ -153,9 +153,9 @@ fn contents(runtime: &RedDBRuntime, table: &str) -> (usize, i64) {
 }
 
 fn runtime_with_tables() -> (tempfile::TempDir, RedDBRuntime) {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = tempfile::tempdir().expect("");
     let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(dir.path().join("data.rdb")))
-        .expect("runtime");
+        .expect("");
     for statement in [
         "CREATE TABLE keyed (id INTEGER PRIMARY KEY, n INTEGER)",
         "CREATE TABLE plain (id INTEGER, n INTEGER)",
@@ -183,11 +183,7 @@ fn no_caller(tenant: Option<&str>) -> SnapshotBundle {
 }
 
 fn policy_only_store() -> Arc<AuthStore> {
-    let store = Arc::new(AuthStore::new(AuthConfig {
-        enabled: true,
-        require_auth: true,
-        ..AuthConfig::default()
-    }));
+    let store = Arc::new(AuthStore::new(AuthConfig::strict()));
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     store
 }
@@ -200,9 +196,9 @@ fn install_users(runtime: &RedDBRuntime) -> Vec<(SnapshotBundle, bool)> {
                 Policy::from_json_str(&format!(
                     r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["collection:*","table:*"]}}]}}"#
                 ))
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
+            .expect("");
     }
     let users = [
         ("no_grant", Role::Write, None, false),
@@ -213,11 +209,11 @@ fn install_users(runtime: &RedDBRuntime) -> Vec<(SnapshotBundle, bool)> {
     let callers = users
         .into_iter()
         .map(|(name, role, policy, allowed)| {
-            store.create_user(name, "password", role).expect("user");
+            store.create_user(name, "password", role).expect("");
             if let Some(policy) = policy {
                 store
                     .attach_policy(PrincipalRef::User(UserId::platform(name)), policy)
-                    .expect("attach policy");
+                    .expect("");
             }
             (caller(name, role), allowed)
         })
@@ -231,7 +227,7 @@ fn every_insert_road_needs_the_insert_permission() {
     let (_dir, runtime) = runtime_with_tables();
     let mut wrong = Vec::new();
     for (bundle, allowed) in install_users(&runtime) {
-        let name = bundle.auth.as_ref().expect("caller").0.clone();
+        let name = bundle.auth.as_ref().expect("").0.clone();
         for table in TABLES {
             for road in ROADS {
                 for rows in [1, 2, 3] {
@@ -249,7 +245,7 @@ fn every_insert_road_needs_the_insert_permission() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 fn updates() -> Vec<(&'static str, Vec<Value>)> {
@@ -300,19 +296,13 @@ fn a_server_that_refuses_writes_refuses_them_on_every_road() {
         for road in ROADS {
             for rows in [1, 2, 3] {
                 let before = contents(&runtime, table).0;
-                insert(&runtime, road, table, rows).unwrap_or_else(|error| {
-                    panic!("writable: {road:?} of {rows} row(s) into {table}: {error}")
-                });
-                assert_eq!(
-                    contents(&runtime, table).0 - before,
-                    rows,
-                    "{road:?} {table}"
-                );
+                insert(&runtime, road, table, rows)
+                    .unwrap_or_else(|error| panic!("{road:?} {rows} {table} {error}"));
+                assert_eq!(contents(&runtime, table).0 - before, rows);
             }
         }
     }
     assert_eq!(fast_updates(&runtime), vec![Some(true); 3]);
-
     let refuse: [(&str, fn(&RedDBRuntime)); 3] = [
         ("read-only", |runtime| {
             runtime.write_gate().set_read_only(true);
@@ -359,12 +349,9 @@ fn a_server_that_refuses_writes_refuses_them_on_every_road() {
         runtime
             .write_gate()
             .set_lease_state(LeaseGateState::NotRequired);
-        assert!(
-            insert(&runtime, Road::WireBinary, "keyed", 2).is_ok(),
-            "{state}: the test must leave the server writable again"
-        );
+        assert!(insert(&runtime, Road::WireBinary, "keyed", 2).is_ok());
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -398,11 +385,7 @@ fn columnar_writers_keep_rows_in_the_active_tenant() {
                             )
                         }
                     });
-                    assert_eq!(
-                        result.is_ok(),
-                        allowed,
-                        "{count} row(s) of '{org}' into {table}, prevalidated {prevalidated}: {result:?}"
-                    );
+                    assert_eq!(result.is_ok(), allowed);
                 }
             }
         }
@@ -416,8 +399,8 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
         runtime.write_gate().set_read_only(true);
         for (statement, params) in updates() {
             let before = contents(&runtime, "keyed");
-            assert!(!call(statement, &params), "{who}, read-only: {statement}");
-            assert_eq!(contents(&runtime, "keyed"), before, "{who}: {statement}");
+            assert!(!call(statement, &params));
+            assert_eq!(contents(&runtime, "keyed"), before);
         }
         runtime.write_gate().set_read_only(false);
     };
@@ -425,14 +408,13 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
     refused_when_read_only("no login", &|statement, params| {
         run_update(&runtime, statement, params)
     });
-
     let store = policy_only_store();
     store
         .create_user("no_grant", "password", Role::Write)
-        .expect("user");
+        .expect("");
     store
         .create_user("updater", "password", Role::Write)
-        .expect("user");
+        .expect("");
     runtime.set_auth_store(Arc::clone(&store));
     let updater = caller("updater", Role::Write);
     let no_grant = caller("no_grant", Role::Write);
@@ -447,15 +429,15 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
             Policy::from_json_str(
                 r#"{"id":"may_update","version":1,"statements":[{"effect":"allow","actions":["select","update"],"resources":["collection:*","table:*","column:*"]}]}"#,
             )
-            .expect("policy"),
+            .expect(""),
         )
-        .expect("put policy");
+        .expect("");
     store
         .attach_policy(
             PrincipalRef::User(UserId::platform("updater")),
             "may_update",
         )
-        .expect("attach policy");
+        .expect("");
     for (user, answer) in [(&updater, Some(true)), (&no_grant, None)] {
         assert_eq!(
             with_snapshot_bundle(user, || fast_updates(&runtime)),
@@ -464,16 +446,14 @@ fn a_logged_in_update_takes_the_fast_path_only_with_the_right() {
     }
     for (statement, params) in updates().into_iter().take(3) {
         let before = contents(&runtime, "keyed");
-        assert!(
-            !with_snapshot_bundle(&no_grant, || run_update(&runtime, statement, &params)),
-            "no grant: {statement}"
-        );
-        assert_eq!(contents(&runtime, "keyed"), before, "no grant: {statement}");
-        assert!(
-            with_snapshot_bundle(&updater, || run_update(&runtime, statement, &params)),
-            "updater: {statement}"
-        );
-        assert_ne!(contents(&runtime, "keyed"), before, "updater: {statement}");
+        assert!(!with_snapshot_bundle(&no_grant, || run_update(
+            &runtime, statement, &params
+        )));
+        assert_eq!(contents(&runtime, "keyed"), before);
+        assert!(with_snapshot_bundle(&updater, || run_update(
+            &runtime, statement, &params
+        )));
+        assert_ne!(contents(&runtime, "keyed"), before);
     }
     refused_when_read_only("updater", &|statement, params| {
         with_snapshot_bundle(&updater, || run_update(&runtime, statement, params))
@@ -501,18 +481,15 @@ fn a_denied_column_is_denied_on_every_road() {
                 Policy::from_json_str(&format!(
                     r#"{{"id":"{id}","version":1,"statements":[{statements}]}}"#
                 ))
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("put policy");
-        store
-            .create_user(id, "password", Role::Write)
-            .expect("user");
+            .expect("");
+        store.create_user(id, "password", Role::Write).expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform(id)), id)
-            .expect("attach policy");
+            .expect("");
     }
     runtime.set_auth_store(store);
-
     let mut wrong = Vec::new();
     for (name, allowed) in [("all_columns", true), ("not_n", false)] {
         let user = caller(name, Role::Write);
@@ -532,7 +509,7 @@ fn a_denied_column_is_denied_on_every_road() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
     let not_n = caller("not_n", Role::Write);
     with_snapshot_bundle(&not_n, || {
         runtime.create_row(crate::application::CreateRowInput {
@@ -541,14 +518,13 @@ fn a_denied_column_is_denied_on_every_road() {
             ..Default::default()
         })
     })
-    .expect("the denied column has a default");
+    .expect("");
     assert_eq!(contents(&runtime, "defaulted"), (1, 5));
 }
 
 #[test]
 fn a_refused_insert_does_not_tell_whether_the_key_exists() {
     use crate::application::{CreateRowInput, CreateRowsBatchInput};
-
     let (_dir, runtime) = runtime_with_tables();
     runtime.exec("INSERT INTO keyed (id, n) VALUES (700, 1)");
     install_users(&runtime);
@@ -585,10 +561,7 @@ fn a_refused_insert_does_not_tell_whether_the_key_exists() {
     };
     let before = contents(&runtime, "keyed");
     let there = answers(700);
-    assert!(
-        there.iter().all(|error| error.contains("action=`insert`")),
-        "{there:?}"
-    );
+    assert!(there.iter().all(|error| error.contains("action=`insert`")));
     assert_eq!(there, answers(800));
     assert_eq!(contents(&runtime, "keyed"), before);
 }
@@ -606,7 +579,7 @@ fn a_ledger_only_takes_rows_from_sql() {
             .db()
             .store()
             .get_collection(table)
-            .expect("ledger")
+            .expect("")
             .count()
     };
     let mut wrong = Vec::new();
@@ -626,14 +599,11 @@ fn a_ledger_only_takes_rows_from_sql() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
     let outcome =
         crate::runtime::blockchain_kind::try_verify_chain_outcome_for_db(&runtime.db(), "chain")
-            .expect("verify");
-    assert!(
-        outcome.is_some_and(|outcome| outcome.ok),
-        "the chain is whole"
-    );
+            .expect("");
+    assert!(outcome.is_some_and(|outcome| outcome.ok));
 }
 
 const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
@@ -649,13 +619,8 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
     ("runtime/mutation.rs", "apply_columnar_with_topology"),
     ("runtime/mutation.rs", "store_batch"),
     ("runtime/impl_kv/transactions.rs", "store_vault_write"),
-    ("runtime/impl_queue.rs", "enqueue_event_payload_raw"),
-    ("runtime/impl_queue.rs", "execute_queue_command_inner"),
-    ("runtime/impl_queue.rs", "insert_moved_queue_message"),
-    (
-        "runtime/impl_queue.rs",
-        "insert_moved_queue_message_payload",
-    ),
+    ("runtime/impl_queue.rs", "exec_queue_push"),
+    ("runtime/impl_queue.rs", "insert_with_meta"),
     ("runtime/impl_stream.rs", "stream_append_direct"),
     (
         "server/handlers_metrics.rs",
@@ -703,14 +668,10 @@ const DIRECT_STORE_WRITERS: &[(&str, &str)] = &[
         "runtime/impl_serverless.rs",
         "serverless_collection_snapshot_bytes",
     ),
-    ("runtime/impl_timeseries.rs", "intern"),
-    ("runtime/impl_timeseries.rs", "intern_timeseries_insert"),
+    ("runtime/impl_timeseries.rs", "insert_series_row"),
     ("runtime/impl_timeseries.rs", "maintain_tag_index"),
-    (
-        "runtime/impl_timeseries.rs",
-        "maintain_timeseries_tag_index",
-    ),
-    ("runtime/impl_timeseries.rs", "save_timeseries_metadata"),
+    ("runtime/impl_timeseries.rs", "maintain_tag_index_rows"),
+    ("runtime/impl_timeseries.rs", "save_ts_meta"),
     ("runtime/mvcc_lifecycle.rs", "insert_vcs_state_version"),
     ("runtime/query_audit.rs", "emit"),
     ("runtime/stream_storage_index.rs", "meta_ensure_group"),
@@ -729,8 +690,8 @@ fn every_direct_store_writer_is_known() {
         ".insert_vault_version(",
     ];
     fn visit(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("source folder") {
-            let path = entry.expect("entry").path();
+        for entry in std::fs::read_dir(dir).expect("") {
+            let path = entry.expect("").path();
             if path.is_dir() {
                 visit(&path, files);
             } else {
@@ -749,7 +710,6 @@ fn every_direct_store_writer_is_known() {
         let end = start.find(|c: char| !c.is_alphanumeric() && c != '_')?;
         (matches!(start.as_bytes()[end], b'(' | b'<') && end > 0).then(|| &start[..end])
     }
-
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     visit(&root, &mut files);
@@ -757,7 +717,7 @@ fn every_direct_store_writer_is_known() {
     for path in files {
         let name = path
             .strip_prefix(&root)
-            .expect("below src")
+            .expect("")
             .to_string_lossy()
             .replace('\\', "/");
         if !name.ends_with(".rs")
@@ -801,13 +761,7 @@ fn every_direct_store_writer_is_known() {
         .map(|(file, function)| (file.to_string(), function.to_string()))
         .collect();
     let new: Vec<_> = found.difference(&known).collect();
-    assert!(
-        new.is_empty(),
-        "new functions write to the store directly: {new:?}. Client rows must pass `admit_row_insert` first; see DIRECT_STORE_WRITERS"
-    );
+    assert!(new.is_empty());
     let gone: Vec<_> = known.difference(&found).collect();
-    assert!(
-        gone.is_empty(),
-        "remove from DIRECT_STORE_WRITERS: {gone:?}"
-    );
+    assert!(gone.is_empty());
 }

@@ -90,10 +90,7 @@ fn ungranted_user_gets_permission_denied() {
     )
     .unwrap_err();
     let s = format!("{err}");
-    assert!(
-        s.contains("permission denied"),
-        "expected permission denied, got {s}"
-    );
+    assert!(s.contains("permission denied"));
 }
 
 #[test]
@@ -101,7 +98,6 @@ fn permission_cache_populates_on_allow() {
     let store = AuthStore::new(AuthConfig::default());
     store.create_user("admin", "p", Role::Admin).unwrap();
     store.create_user("alice", "p", Role::Read).unwrap();
-
     let admin = UserId::platform("admin");
     store
         .grant(
@@ -114,7 +110,6 @@ fn permission_cache_populates_on_allow() {
             None,
         )
         .unwrap();
-
     let ctx = ctx("alice", Role::Read);
     let r = Resource::table_from_name("orders");
     assert!(store.check_grant(&ctx, Action::Select, &r).is_ok());
@@ -127,7 +122,6 @@ fn revoke_invalidates_cache() {
     let store = AuthStore::new(AuthConfig::default());
     store.create_user("admin", "p", Role::Admin).unwrap();
     store.create_user("alice", "p", Role::Read).unwrap();
-
     let admin = UserId::platform("admin");
     let alice = UserId::platform("alice");
     store
@@ -141,7 +135,6 @@ fn revoke_invalidates_cache() {
             None,
         )
         .unwrap();
-
     let ctx_alice = ctx("alice", Role::Read);
     let r = Resource::table_from_name("orders");
     assert!(store.check_grant(&ctx_alice, Action::Select, &r).is_ok());
@@ -169,7 +162,7 @@ fn revoke_invalidates_cache() {
         .check_grant(&ctx_alice, Action::Select, &r)
         .unwrap_err();
     let s = format!("{err}");
-    assert!(s.contains("permission denied"), "expected denial, got {s}");
+    assert!(s.contains("permission denied"));
 }
 
 #[test]

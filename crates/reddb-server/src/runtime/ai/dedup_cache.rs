@@ -39,11 +39,9 @@ impl EmbeddingDedupCache {
             misses: AtomicU64::new(0),
         }
     }
-
     pub fn get(&self, text: &str) -> Option<Vec<f32>> {
         self.get_scoped(&[], text)
     }
-
     pub fn get_scoped(&self, scope: &[&str], text: &str) -> Option<Vec<f32>> {
         let key = hash(scope, text);
         let mut guard = self.inner.lock();
@@ -66,11 +64,9 @@ impl EmbeddingDedupCache {
             }
         }
     }
-
     pub fn insert(&self, text: &str, embedding: Vec<f32>) {
         self.insert_scoped(&[], text, embedding);
     }
-
     pub fn insert_scoped(&self, scope: &[&str], text: &str, embedding: Vec<f32>) {
         let key = hash(scope, text);
         self.inner.lock().put(
@@ -81,11 +77,9 @@ impl EmbeddingDedupCache {
             },
         );
     }
-
     pub fn hits(&self) -> u64 {
         self.hits.load(Ordering::Relaxed)
     }
-
     pub fn misses(&self) -> u64 {
         self.misses.load(Ordering::Relaxed)
     }
@@ -103,11 +97,9 @@ fn hash(scope: &[&str], text: &str) -> HashKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn cache(size: usize, ttl_ms: u64) -> EmbeddingDedupCache {
         EmbeddingDedupCache::new(size, Duration::from_millis(ttl_ms))
     }
-
     #[test]
     fn miss_then_hit() {
         let c = cache(16, 60_000);
@@ -118,7 +110,6 @@ mod tests {
         assert_eq!(c.hits(), 1);
         assert_eq!(c.misses(), 1);
     }
-
     #[test]
     fn lru_eviction() {
         let c = cache(2, 60_000);
@@ -130,7 +121,6 @@ mod tests {
         assert!(c.get("a").is_some());
         assert!(c.get("c").is_some());
     }
-
     #[test]
     fn ttl_expired_treated_as_miss() {
         let c = cache(16, 1);
@@ -138,13 +128,11 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         assert!(c.get("x").is_none());
     }
-
     #[test]
     fn dedup_1000_inputs_10_unique() {
         let c = cache(1024, 60_000);
         let unique: Vec<String> = (0..10).map(|i| format!("text {i}")).collect();
         let inputs: Vec<String> = (0..1000).map(|i| unique[i % 10].clone()).collect();
-
         let mut miss_count = 0usize;
         let mut embeddings: Vec<Vec<f32>> = Vec::with_capacity(inputs.len());
         for text in &inputs {
@@ -157,8 +145,7 @@ mod tests {
                 embeddings.push(emb);
             }
         }
-
-        assert_eq!(miss_count, 10, "only 10 unique texts → 10 provider calls");
+        assert_eq!(miss_count, 10);
         assert_eq!(embeddings.len(), 1000);
         assert_eq!(c.misses(), 10);
         assert_eq!(c.hits(), 990);

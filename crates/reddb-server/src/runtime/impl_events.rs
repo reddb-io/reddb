@@ -9,7 +9,6 @@ impl RedDBRuntime {
         query: &EventsBackfillQuery,
     ) -> RedDBResult<RuntimeQueryResult> {
         self.check_write(crate::runtime::write_gate::WriteKind::Dml)?;
-
         let contract = self
             .db()
             .collection_contract_arc(&query.collection)
@@ -19,7 +18,6 @@ impl RedDBRuntime {
                 "queues cannot be event backfill sources".to_string(),
             ));
         }
-
         let subscription = contract
             .subscriptions
             .iter()
@@ -31,7 +29,6 @@ impl RedDBRuntime {
                     query.collection, query.target_queue
                 ))
             })?;
-
         let command_filter = match query.where_filter.as_deref() {
             Some(text) => Some(super::event_filter::event_filter(
                 &self.db(),
@@ -73,7 +70,6 @@ impl RedDBRuntime {
         } else {
             None
         };
-
         let store = self.inner.db.snapshot().store();
         let manager = store
             .get_collection(&query.collection)
@@ -82,7 +78,6 @@ impl RedDBRuntime {
             .expect("event backfill executes inside a statement snapshot");
         let mut entities = manager.scan(Some(&snap_ctx), |_| true);
         entities.sort_by_key(|entity| entity.id.raw());
-
         let effective_queue = crate::runtime::mutation::effective_queue_name(&subscription);
         let mut existing_event_ids = match subscription.target_kind {
             crate::catalog::SubscriptionTargetKind::Queue => {
@@ -96,7 +91,6 @@ impl RedDBRuntime {
         let mut matched = 0u64;
         let mut enqueued = 0u64;
         let mut skipped = 0u64;
-
         for entity in entities {
             if !row_matches(&command_filter, &entity)?
                 || !row_matches(&subscription_filter, &entity)?
@@ -109,12 +103,10 @@ impl RedDBRuntime {
             if !row_matches_filter(self, &query.collection, &entity, rls_filter.as_ref()) {
                 continue;
             }
-
             if query.limit.is_some_and(|limit| matched >= limit) {
                 break;
             }
             matched += 1;
-
             let after = crate::runtime::mutation::entity_row_json(&entity);
             let (event_id, payload) = crate::runtime::mutation::backfill_event_payload(
                 &query.collection,
@@ -132,7 +124,6 @@ impl RedDBRuntime {
                 skipped += 1;
                 continue;
             }
-
             crate::runtime::mutation::emit_subscription_event(
                 self,
                 &subscription,
@@ -144,7 +135,6 @@ impl RedDBRuntime {
             existing_event_ids.insert(event_id);
             enqueued += 1;
         }
-
         self.invalidate_result_cache_for_table(&effective_queue);
         Ok(backfill_result(
             raw_query,
@@ -282,7 +272,6 @@ fn backfill_result(
     record.set("skipped", Value::UnsignedInteger(skipped));
     record.set("queue", Value::text(queue.to_string()));
     result.push(record);
-
     RuntimeQueryResult {
         query: raw_query.to_string(),
         mode: QueryMode::Sql,

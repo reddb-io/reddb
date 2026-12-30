@@ -1,4 +1,5 @@
 use super::*;
+use crate::catalog::CollectionModel;
 use crate::storage::unified::store::RowPublication;
 use crate::storage::unified::{Metadata, MetadataValue};
 use reddb_engine::storage::entity::compute_entity_field_bloom;
@@ -70,9 +71,7 @@ fn merge_values(
     path: &str,
     depth: usize,
 ) -> Result<HashMap<String, Value>, String> {
-    if depth > 64 {
-        return Err(path.into());
-    }
+    crate::bail_if!(depth > 64, path.into());
     let keys: BTreeSet<_> = base
         .keys()
         .chain(ours.keys())
@@ -116,9 +115,7 @@ fn merge_values(
                             &decode(o)?,
                             &decode(t)?,
                         );
-                        if !merged.is_clean() {
-                            return Err(path);
-                        }
+                        crate::bail_if!(!merged.is_clean(), path);
                         crate::json::to_vec(&merged.merged).map_err(|_| path.clone())?
                     };
                 Some(Value::Json(bytes))
@@ -297,8 +294,7 @@ pub(super) fn read_conflicts(runtime: &RedDBRuntime, state: &str) -> RedDBResult
         return Ok(Vec::new());
     };
     let hash = |name| {
-        row_text(&row, name)
-            .ok_or_else(|| RedDBError::Internal(format!("merge state missing {name}")))
+        row_text(&row, name).ok_or_else(|| crate::err!(Internal, "merge state missing {name}"))
     };
     let contexts = [
         runtime.vcs_commit_read_context(&hash("base")?)?,
@@ -369,21 +365,19 @@ fn plan_contexts(
                 }
             }
             for (context, images) in contexts.iter().zip(&mut images) {
-                if snapshot_sees_entity(context, &entity)
-                    && images
-                        .insert(
-                            entity.logical_id().raw(),
-                            Image {
-                                entity: entity.clone(),
-                                metadata: metadata.clone(),
-                            },
-                        )
-                        .is_some()
-                {
-                    return Err(RedDBError::Internal(
-                        "vcs: multiple visible physical versions".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    snapshot_sees_entity(context, &entity)
+                        && images
+                            .insert(
+                                entity.logical_id().raw(),
+                                Image {
+                                    entity: entity.clone(),
+                                    metadata: metadata.clone(),
+                                },
+                            )
+                            .is_some(),
+                    RedDBError::internal("vcs: multiple visible physical versions")
+                );
             }
         }
         if runtime
@@ -392,9 +386,7 @@ fn plan_contexts(
             .is_some_and(|contract| {
                 matches!(
                     contract.declared_model,
-                    crate::catalog::CollectionModel::KV
-                        | crate::catalog::CollectionModel::CONFIG
-                        | crate::catalog::CollectionModel::VAULT
+                    CollectionModel::KV | CollectionModel::CONFIG | CollectionModel::VAULT
                 )
             })
         {
@@ -581,20 +573,18 @@ fn validate_collection_result(
     };
     let native_retirement = matches!(
         contract.declared_model,
-        crate::catalog::CollectionModel::Queue
-            | crate::catalog::CollectionModel::METRICS
-            | crate::catalog::CollectionModel::TIME_SERIES
+        CollectionModel::Queue | CollectionModel::METRICS | CollectionModel::TIME_SERIES
     );
-    if contract.append_only
-        && !moving_head
-        && changes
-            .iter()
-            .any(|change| change.before.is_some() && (change.after.is_some() || !native_retirement))
-    {
-        return Err(RedDBError::InvalidOperation(format!(
-            "collection '{collection}' is append-only"
-        )));
-    }
+    crate::bail_if!(
+        contract.append_only
+            && !moving_head
+            && changes
+                .iter()
+                .any(|change| change.before.is_some()
+                    && (change.after.is_some() || !native_retirement)),
+        InvalidOperation,
+        "collection '{collection}' is append-only"
+    );
     contract.timestamps_enabled = false;
     let enforcer = CollectionContractEnforcer::new(&contract);
     for change in changes.iter_mut() {
@@ -613,11 +603,7 @@ fn validate_collection_result(
                 .normalize_update_at(fields, 0)?
                 .into_iter()
                 .collect();
-            if moving_head && row.named.as_deref() != Some(&normalized) {
-                return Err(RedDBError::InvalidOperation(format!(
-                    "historical rows in '{collection}' require migration under the current contract; use a data merge"
-                )));
-            }
+            crate::bail_if!(moving_head && row.named.as_deref() != Some(&normalized), InvalidOperation, "historical rows in '{collection}' require migration under the current contract; use a data merge");
             row.named = Some(Box::new(normalized));
             row.schema = None;
             row.columns.clear();
@@ -667,12 +653,12 @@ fn validate_collection_result(
         let mut keys = HashSet::new();
         for row in &rows {
             if let Some(key) = super::super::index_store::unique_index_key(&index.columns, row) {
-                if !keys.insert(key) {
-                    return Err(RedDBError::Query(format!(
-                        "duplicate key violates unique index '{}' on collection '{collection}'",
-                        index.name
-                    )));
-                }
+                crate::bail_if!(
+                    !keys.insert(key),
+                    Query,
+                    "duplicate key violates unique index '{}' on collection '{collection}'",
+                    index.name
+                );
             }
         }
     }
@@ -768,9 +754,9 @@ pub(super) fn finish_pending(
 ) -> RedDBResult<Commit> {
     let store = runtime.db().store();
     let row = metadata_row(&store, vc::MERGE_STATE, state)?
-        .ok_or_else(|| RedDBError::Internal("missing pending merge state".into()))?;
+        .ok_or_else(|| RedDBError::internal("missing pending merge state"))?;
     let field = |name: &str| {
-        row_text(&row, name).ok_or_else(|| RedDBError::Internal(format!("missing merge {name}")))
+        row_text(&row, name).ok_or_else(|| crate::err!(Internal, "missing merge {name}"))
     };
     let (branch, base, ours, theirs) = (
         field("branch")?,
@@ -778,29 +764,26 @@ pub(super) fn finish_pending(
         field("ours")?,
         field("theirs")?,
     );
-    if load_ref(&store, &branch)?
-        .map(|reference| reference.target)
-        .as_deref()
-        != Some(&ours)
-    {
-        return Err(RedDBError::InvalidOperation(
-            "branch HEAD changed during pending merge".into(),
-        ));
-    }
+    crate::bail_if!(
+        load_ref(&store, &branch)?
+            .map(|reference| reference.target)
+            .as_deref()
+            != Some(&ours),
+        RedDBError::invalid_op("branch HEAD changed during pending merge")
+    );
     branches::ensure_clean(runtime, input.connection_id, &ours)?;
     let plan = plan(runtime, &base, &ours, &theirs, state)?;
-    if !plan.conflicts.is_empty() {
-        return Err(RedDBError::InvalidOperation(
-            "resolve all pending merge conflicts before committing".into(),
-        ));
-    }
+    crate::bail_if!(
+        !plan.conflicts.is_empty(),
+        RedDBError::invalid_op("resolve all pending merge conflicts before committing")
+    );
     let snapshot_manager = runtime.snapshot_manager();
     let mut snapshot = capture_commit_snapshot(&snapshot_manager);
     let parents = vec![ours, theirs];
     let mut parent_height = 0;
     for parent in &parents {
         let commit = load_commit(&store, parent)?
-            .ok_or_else(|| RedDBError::Internal("vcs: missing merge parent".into()))?;
+            .ok_or_else(|| RedDBError::internal("vcs: missing merge parent"))?;
         parent_height = parent_height.max(commit.height);
     }
     let timestamp_ms = now_ms();
@@ -846,25 +829,21 @@ pub(super) fn apply_delta(
     let store = runtime.db().store();
     let (branch, workset_head) =
         load_workset(&store, connection)?.unwrap_or_else(|| (vc::DEFAULT_BRANCH_REF.into(), None));
-    if !branch.starts_with(vc::BRANCH_REF_PREFIX) {
-        return Err(RedDBError::InvalidOperation(
-            "cannot apply history to a detached or tag checkout".into(),
-        ));
-    }
+    crate::bail_if!(
+        !branch.starts_with(vc::BRANCH_REF_PREFIX),
+        RedDBError::invalid_op("cannot apply history to a detached or tag checkout")
+    );
     let head = load_ref(&store, &branch)?
         .map(|reference| reference.target)
         .or(workset_head)
         .filter(|hash| !hash.is_empty())
-        .ok_or_else(|| {
-            RedDBError::InvalidOperation("cannot apply history to an empty HEAD".into())
-        })?;
+        .ok_or_else(|| RedDBError::invalid_op("cannot apply history to an empty HEAD"))?;
     branches::ensure_clean(runtime, connection, &head)?;
     let plan = plan(runtime, base, &head, source, "delta")?;
-    if !plan.conflicts.is_empty() {
-        return Err(RedDBError::InvalidOperation(
-            "history change conflicts with HEAD; data and HEAD are unchanged".into(),
-        ));
-    }
+    crate::bail_if!(
+        !plan.conflicts.is_empty(),
+        RedDBError::invalid_op("history change conflicts with HEAD; data and HEAD are unchanged")
+    );
     let snapshot_manager = runtime.snapshot_manager();
     let mut snapshot = capture_commit_snapshot(&snapshot_manager);
     let parents = vec![head.clone()];

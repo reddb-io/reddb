@@ -77,7 +77,7 @@ fn raw_control_bytes_inside_json_keys_and_values_are_rejected() {
     for byte in 0..=31u8 {
         let c = char::from(byte);
         for input in [format!("\"a{c}中\""), format!("{{\"{c}\":0}}")] {
-            assert!(parse_json(&input).is_err(), "{input:?}");
+            assert!(parse_json(&input).is_err());
         }
     }
 }
@@ -123,7 +123,7 @@ fn each_string_escape_survives_keys_pretty_printing_and_every_output_limit() {
     let expected = r#"{"a\"\\\n\r\t\b\f\u0001中":["a\"\\\n\r\t\b\f\u0001中",true,false,-7,1.25,18446744073709551615,null],"z":{},"zz":[]}"#;
     assert_eq!(doc.to_string(), expected);
     for n in 0..expected.len() {
-        assert_eq!(doc.to_string_compact_limited(n), None, "limit {n}");
+        assert_eq!(doc.to_string_compact_limited(n), None);
     }
     assert_eq!(
         doc.to_string_compact_limited(expected.len()).unwrap(),
@@ -174,7 +174,7 @@ fn typed_rows_round_trip_and_reject_invalid_elements_anywhere() {
     assert_eq!(json::from_slice::<Row>(&encoded).unwrap(), rows);
     for invalid in ["[]", "[0]", "[0,1,2]", "[0,256]", "[-1,0]", "[false,0]"] {
         let input = format!(r#"{{"a":[1,2],"b":{invalid}}}"#);
-        assert!(json::from_str::<Row>(&input).is_err(), "{input}");
+        assert!(json::from_str::<Row>(&input).is_err());
     }
     assert_eq!(json::from_str::<[u8; 0]>("[]").unwrap(), [0u8; 0]);
     assert_eq!(
@@ -267,14 +267,11 @@ fn malformed_and_truncated_documents_never_yield_partial_results() {
         r#""\uZZZZ""#,
         r#""\u1""#,
     ] {
-        assert!(parse_json(invalid).is_err(), "{invalid:?}");
+        assert!(parse_json(invalid).is_err());
     }
     let input = " \t\r\n{\"中\" : [null,true,false,[],{},\"𠀀\\/\",-2.5E+1,1e-3]}";
     for end in 0..input.len() {
-        assert!(
-            json::from_slice::<Value>(&input.as_bytes()[..end]).is_err(),
-            "{end}"
-        );
+        assert!(json::from_slice::<Value>(&input.as_bytes()[..end]).is_err());
     }
     let parsed = json::from_str::<Value>(input).unwrap();
     assert_eq!(
@@ -365,7 +362,7 @@ fn scientific_integers_keep_exact_decimal_value_in_both_writers() {
         let legacy = parse_json(s).unwrap();
         let canonical = json::from_str::<Value>(s).unwrap();
         for output in [legacy.to_string(), canonical.to_string()] {
-            assert!(output == expected || output == s, "{s} became {output}");
+            assert!(output == expected || output == s);
         }
         assert_eq!(json::from_str::<u64>(s).ok(), expected.parse().ok());
         assert_eq!(json::from_str::<i64>(s).ok(), expected.parse().ok());
@@ -397,13 +394,11 @@ fn invalid_decimal_in_a_late_field_cannot_publish_a_partial_object() {
     let mut doc = Value::Null;
     doc["a"] = Value::Decimal("9007199254740993".into());
     doc["键\n"] = Value::Decimal("1e+".into());
-
     assert_eq!(doc["键\n"].as_f64(), None);
     assert_eq!(JsonValue::Decimal("1e+".into()).as_f64(), None);
     assert!(json::to_string_pretty(&doc).is_err());
     assert_eq!(doc.to_string_pretty(), "null");
     assert_eq!(doc.to_string_compact_limited(1024), None);
-
     doc["键\n"] = Value::Decimal("1e+2".into());
     let pretty = doc.to_string_pretty();
     assert_eq!(
@@ -540,11 +535,8 @@ fn json_v1_is_strict_even_for_nested_inputs() {
         b"01",
         b"1e+",
     ] {
-        assert!(json::canonicalize_v1(input).is_err(), "{input:?}");
-        assert!(
-            json::canonicalize_v1_owned(input.to_vec()).is_err(),
-            "{input:?}"
-        );
+        assert!(json::canonicalize_v1(input).is_err());
+        assert!(json::canonicalize_v1_owned(input.to_vec()).is_err());
     }
     for input in [
         "1e-400",

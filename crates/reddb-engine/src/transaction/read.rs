@@ -1,3 +1,4 @@
+use crate::storage::entity::UnifiedEntity;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -26,7 +27,6 @@ impl SnapshotContext {
             || self.branch.is_some()
             || self.writer_began_after(collection)
     }
-
     pub fn writer_began_after(&self, collection: &str) -> bool {
         if self.own_xids.is_empty() {
             self.manager
@@ -36,7 +36,6 @@ impl SnapshotContext {
                 .others_changed(&self.snapshot, &self.own_xids, collection)
         }
     }
-
     pub fn hides_contested_predecessor(&self, id: crate::storage::entity::EntityId) -> bool {
         self.manager.hides_contested_predecessor(
             id,
@@ -52,10 +51,7 @@ pub struct BranchReadView {
     pub epochs: std::collections::BTreeMap<u64, super::snapshot::Snapshot>,
 }
 
-pub fn entity_reserves_unique_key(
-    ctx: &SnapshotContext,
-    entity: &crate::storage::entity::UnifiedEntity,
-) -> bool {
+pub fn entity_reserves_unique_key(ctx: &SnapshotContext, entity: &UnifiedEntity) -> bool {
     let (Some(view), Some(version)) = (&ctx.branch, entity.branch_version()) else {
         return ctx
             .manager
@@ -91,10 +87,7 @@ pub fn entity_reserves_unique_key(
             .any(|&(epoch, xid)| deleted(epoch, xid))
 }
 
-pub fn entity_visibility_check(
-    ctx: &SnapshotContext,
-    entity: &crate::storage::entity::UnifiedEntity,
-) -> bool {
+pub fn entity_visibility_check(ctx: &SnapshotContext, entity: &UnifiedEntity) -> bool {
     if (entity.xmax != 0 || entity.branch_version().is_some())
         && ctx.hides_contested_predecessor(entity.id)
     {
@@ -118,10 +111,7 @@ pub fn entity_visibility_check(
             .any(|&(epoch, xid)| visible_xid(epoch, xid))
 }
 
-pub fn record_serializable_read(
-    ctx: &SnapshotContext,
-    entity: &crate::storage::entity::UnifiedEntity,
-) {
+pub fn record_serializable_read(ctx: &SnapshotContext, entity: &UnifiedEntity) {
     let Some(reader) = ctx.serializable_reader else {
         return;
     };
@@ -161,13 +151,12 @@ pub trait TableRowVersionStore {
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
-    ) -> Vec<crate::storage::entity::UnifiedEntity>;
-
+    ) -> Vec<UnifiedEntity>;
     fn get_table_row_by_logical_id(
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
-    ) -> Option<crate::storage::entity::UnifiedEntity>;
+    ) -> Option<UnifiedEntity>;
 }
 
 pub fn resolve_logical_id(
@@ -175,8 +164,8 @@ pub fn resolve_logical_id(
     collection: &str,
     logical_id: crate::storage::entity::EntityId,
     select_versions: bool,
-    mut visible: impl FnMut(&crate::storage::entity::UnifiedEntity) -> bool,
-) -> Option<crate::storage::entity::UnifiedEntity> {
+    mut visible: impl FnMut(&UnifiedEntity) -> bool,
+) -> Option<UnifiedEntity> {
     if select_versions {
         return store
             .table_row_versions_by_logical_id(collection, logical_id)
@@ -191,25 +180,22 @@ pub fn resolve_logical_id(
 
 pub trait FallibleTableRowVersionStore {
     type Error;
-
     fn try_get_table_row_by_logical_id(
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
-    ) -> Result<Option<crate::storage::entity::UnifiedEntity>, Self::Error>;
-
+    ) -> Result<Option<UnifiedEntity>, Self::Error>;
     fn try_for_each_table_row_version(
         &self,
         collection: &str,
         logical_id: crate::storage::entity::EntityId,
-        visit: impl FnMut(&crate::storage::entity::UnifiedEntity) -> bool,
+        visit: impl FnMut(&UnifiedEntity) -> bool,
     ) -> Result<(), Self::Error>;
-
     fn try_live_table_row_head(
         &self,
         _collection: &str,
         _logical_id: crate::storage::entity::EntityId,
-    ) -> Result<Option<crate::storage::entity::UnifiedEntity>, Self::Error> {
+    ) -> Result<Option<UnifiedEntity>, Self::Error> {
         Ok(None)
     }
 }
@@ -219,8 +205,8 @@ pub fn try_resolve_logical_id<S: FallibleTableRowVersionStore>(
     collection: &str,
     logical_id: crate::storage::entity::EntityId,
     select_versions: bool,
-    mut visible: impl FnMut(&crate::storage::entity::UnifiedEntity) -> bool,
-) -> Result<Option<crate::storage::entity::UnifiedEntity>, S::Error> {
+    mut visible: impl FnMut(&UnifiedEntity) -> bool,
+) -> Result<Option<UnifiedEntity>, S::Error> {
     if !select_versions {
         return store
             .try_get_table_row_by_logical_id(collection, logical_id)
@@ -231,7 +217,7 @@ pub fn try_resolve_logical_id<S: FallibleTableRowVersionStore>(
             return Ok(Some(head));
         }
     }
-    let mut selected: Option<crate::storage::entity::UnifiedEntity> = None;
+    let mut selected: Option<UnifiedEntity> = None;
     store.try_for_each_table_row_version(collection, logical_id, |entity| {
         if visible(entity) && selected.as_ref().is_none_or(|old| entity.xmin >= old.xmin) {
             selected = Some(entity.clone());
@@ -247,7 +233,6 @@ mod branch_tests {
     use crate::storage::entity::{EntityId, UnifiedEntity};
     use crate::transaction::snapshot::{Snapshot, SnapshotManager};
     use std::collections::{BTreeMap, HashSet};
-
     fn context(epoch: u64, inherited: u64) -> SnapshotContext {
         let mut epochs = BTreeMap::from([(
             0,
@@ -279,7 +264,6 @@ mod branch_tests {
             serializable_reader: None,
         }
     }
-
     #[test]
     fn sibling_updates_and_deletes_have_independent_visibility() {
         let mut base = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![]);
@@ -295,10 +279,7 @@ mod branch_tests {
         assert!(entity_visibility_check(&second, &base));
         base.set_branch_xmax(2, 50);
         base.set_branch_xmax(1, 0);
-        assert!(
-            entity_visibility_check(&first, &base),
-            "rollback only revives its branch"
-        );
+        assert!(entity_visibility_check(&first, &base));
         assert!(!entity_visibility_check(&second, &base));
         let mut replacement = base.clone();
         replacement.set_branch_origin(1);
@@ -308,7 +289,6 @@ mod branch_tests {
         assert!(!entity_visibility_check(&main, &replacement));
         assert!(!entity_visibility_check(&second, &replacement));
     }
-
     #[test]
     fn active_and_aborted_branch_deletes_remain_invisible() {
         let mut entity = UnifiedEntity::table_row(EntityId::new(1), "items", 1, vec![]);
@@ -316,10 +296,10 @@ mod branch_tests {
         entity.set_xmin(10);
         entity.set_branch_xmax(1, 40);
         let mut reader = context(1, 20);
-        Arc::make_mut(reader.branch.as_mut().expect("view"))
+        Arc::make_mut(reader.branch.as_mut().expect(""))
             .epochs
             .get_mut(&1)
-            .expect("writer epoch")
+            .expect("")
             .in_progress
             .insert(40);
         assert!(entity_visibility_check(&reader, &entity));

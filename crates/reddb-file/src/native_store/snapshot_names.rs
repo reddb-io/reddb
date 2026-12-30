@@ -63,7 +63,6 @@ impl<'a> SnapshotNamesReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn snapshot_slots_stay_local_and_full_dictionaries_inline_new_names() {
         let mut writer = SnapshotNamesWriter::default();

@@ -1,10 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
+use std::{fs, io};
 
 fn recover_read_guard<'a, T>(lock: &'a RwLock<T>) -> RwLockReadGuard<'a, T> {
     match lock.read() {
@@ -59,27 +58,22 @@ impl SpillConfig {
             access_decay: 0.95,
         }
     }
-
     pub fn max_memory(mut self, bytes: usize) -> Self {
         self.max_memory = bytes;
         self
     }
-
     pub fn spill_threshold(mut self, threshold: f64) -> Self {
         self.spill_threshold = threshold.clamp(0.1, 0.99);
         self
     }
-
     pub fn spill_dir<P: AsRef<Path>>(mut self, path: P) -> Self {
         self.spill_dir = path.as_ref().to_path_buf();
         self
     }
-
     pub fn target_after_spill(mut self, target: f64) -> Self {
         self.target_after_spill = target.clamp(0.1, 0.9);
         self
     }
-
     pub fn min_spill_size(mut self, size: usize) -> Self {
         self.min_spill_size = size;
         self
@@ -115,19 +109,16 @@ impl SegmentInfo {
             spill_path: RwLock::new(None),
         }
     }
-
     fn touch(&self) {
         self.access_count.fetch_add(1, Ordering::Relaxed);
         self.access_score.fetch_add(10, Ordering::Relaxed);
         *recover_write_guard(&self.last_access) = Instant::now();
     }
-
     fn decay_score(&self, factor: f64) {
         let current = self.access_score.load(Ordering::Relaxed);
         let new = (current as f64 * factor) as u64;
         self.access_score.store(new.max(1), Ordering::Relaxed);
     }
-
     fn coldness_score(&self) -> u64 {
         let access = self.access_score.load(Ordering::Relaxed).max(1);
         let size = self.size.load(Ordering::Relaxed) as u64;
@@ -156,7 +147,6 @@ impl SpillStats {
             self.current_memory as f64 / self.max_memory as f64
         }
     }
-
     pub fn at_threshold(&self, threshold: f64) -> bool {
         self.utilization() >= threshold
     }

@@ -20,7 +20,6 @@ impl ServerlessHydrationRequest {
             content_hash: extent.content_hash,
         }
     }
-
     pub fn validate_payload(&self, payload: &[u8]) -> RdbFileResult<()> {
         if payload.len() as u64 != self.bytes {
             return Err(RdbFileError::InvalidOperation(format!(
@@ -59,7 +58,6 @@ impl ServerlessHydrationPlan {
     pub fn total_bytes(&self) -> u64 {
         self.requests.iter().map(|request| request.bytes).sum()
     }
-
     pub fn is_empty(&self) -> bool {
         self.requests.is_empty()
     }
@@ -88,7 +86,6 @@ impl ServerlessFilePlan {
         }
         Ok(hydrated)
     }
-
     pub fn hydrate_local_plan_cached(
         &self,
         plan: &ServerlessHydrationPlan,
@@ -106,7 +103,6 @@ impl ServerlessFilePlan {
         }
         Ok(hydrated)
     }
-
     pub fn hydrate_local_request(
         &self,
         request: &ServerlessHydrationRequest,
@@ -140,7 +136,6 @@ impl ServerlessFilePlan {
             payload,
         })
     }
-
     pub fn hydrate_local_request_cached(
         &self,
         request: &ServerlessHydrationRequest,
@@ -160,14 +155,12 @@ impl ServerlessFilePlan {
         cache.enforce_max_bytes(self.cache_policy.max_hot_bytes)?;
         Ok(range)
     }
-
     pub fn prefetch_hot_extents(
         &self,
         index: &ServerlessExtentIndex,
     ) -> RdbFileResult<Vec<ServerlessHydratedRange>> {
         self.hydrate_local_plan(&index.hot_hydration_plan())
     }
-
     pub fn prefetch_hot_extents_cached(
         &self,
         index: &ServerlessExtentIndex,

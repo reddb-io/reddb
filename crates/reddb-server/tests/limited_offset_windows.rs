@@ -5,7 +5,7 @@ use reddb_server::RedDBRuntime;
 use runtime_ext::RuntimeTestExt;
 
 fn fixture() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("fixture runtime opens");
+    let runtime = RedDBRuntime::in_memory().expect("");
     runtime.exec("CREATE TABLE page_rows (id INTEGER)");
     for id in 0..10 {
         runtime.exec(&format!("INSERT INTO page_rows (id) VALUES ({id})"));
@@ -19,12 +19,7 @@ fn identifiers(runtime: &RedDBRuntime, query: &str) -> Vec<String> {
         .result
         .records
         .iter()
-        .map(|record| {
-            record
-                .get("id")
-                .expect("selected identifier exists")
-                .to_string()
-        })
+        .map(|record| record.get("id").expect("").to_string())
         .collect()
 }
 
@@ -108,14 +103,8 @@ fn finite_windows_preserve_explicit_projection_aliases() {
     let result = runtime.exec("SELECT id AS selected_id FROM page_rows LIMIT 2 OFFSET 3");
     assert_eq!(result.result.records.len(), 2);
     for (record, expected) in result.result.records.iter().zip(expected.iter().skip(3)) {
-        assert_eq!(
-            record.get("selected_id").expect("alias exists").to_string(),
-            *expected
-        );
-        assert!(
-            record.get("id").is_none(),
-            "unselected source column leaked"
-        );
+        assert_eq!(record.get("selected_id").expect("").to_string(), *expected);
+        assert!(record.get("id").is_none());
     }
 }
 
@@ -126,7 +115,7 @@ fn snapshot_windows_skip_only_visible_versions() {
         set_current_connection_id(connection);
         let result = runtime.execute_query(query);
         clear_current_connection_id();
-        result.expect("valid transactional fixture statement")
+        result.expect("")
     };
     execute(10, "BEGIN ISOLATION LEVEL SNAPSHOT");
     assert_eq!(
@@ -138,8 +127,8 @@ fn snapshot_windows_skip_only_visible_versions() {
     let before = execute(10, "SELECT id FROM page_rows").result.records;
     assert_eq!(before.len(), 10);
     for record in &before {
-        let id = record.get("id").expect("visible id exists").to_string();
-        assert!(id.parse::<u64>().expect("integer id") < 10);
+        let id = record.get("id").expect("").to_string();
+        assert!(id.parse::<u64>().expect("") < 10);
     }
     let page = execute(10, "SELECT id FROM page_rows LIMIT 4 OFFSET 3")
         .result
@@ -159,6 +148,6 @@ fn snapshot_windows_skip_only_visible_versions() {
     assert_eq!(page.len(), 4);
     for (record, expected) in page.iter().zip(all.iter().skip(7)) {
         assert_eq!(record.get("id"), expected.get("id"));
-        assert_ne!(record.get("id").expect("id exists").to_string(), "777");
+        assert_ne!(record.get("id").expect("").to_string(), "777");
     }
 }

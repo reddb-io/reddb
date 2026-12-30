@@ -1,8 +1,6 @@
 """Native model regressions. Verify values as multisets to expose duplicates."""
-
 import json
 from collections import Counter
-
 START = 1796601600000000000
 STEP = 600000000000
 PET = dict(pet=1, tutor=1, nome="pet-1", tipo="cao", ficha=dict(vacinas=1), anexo="x")
@@ -42,10 +40,8 @@ TABLES = {
     ),
 }
 MORE_NODES = "INSERT INTO vinculos NODE (label,node_type,codigo) VALUES ('pet2','pet',2),('pet3','pet',3)"
-
 def bag(records, fields):
     return Counter(json.dumps({key: row[key] for key in fields}, sort_keys=True) for row in records)
-
 def check(query, event, node, phase):
     for name, (_, _, projection, expected) in TABLES.items():
         if name == "vinculos" and phase == "cluster":

@@ -1,26 +1,18 @@
 package dev.reddb.helpers;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-
-/** Implements {@code documents.*} from the SDK Helper Spec. */
 public final class DocumentClient {
     private final Querier q;
     DocumentClient(Querier q) { this.q = q; }
-
-    /** Tweaks list result ordering and bounds. */
     public static final class ListOptions {
         public int limit = 0;
         public String orderBy = null;
         public String filter = null;
-
         public ListOptions limit(int v) { this.limit = v; return this; }
         public ListOptions orderBy(String v) { this.orderBy = v; return this; }
         public ListOptions filter(String v) { this.filter = v; return this; }
     }
-
-    /** Insert one document. Returns spec {@link Envelopes.InsertResult}. */
     public Envelopes.InsertResult insert(String collection, Map<String, Object> document) {
         if (document == null) {
             throw new HelperException.InvalidArgument("documents.insert document must be an object");
@@ -40,8 +32,6 @@ public final class DocumentClient {
         if (affected == 0L) affected = 1L;
         return new Envelopes.InsertResult(affected, Sql.ridString(row.get("rid")), row);
     }
-
-    /** Fetch one document by rid. Throws {@link HelperException.NotFound} when missing. */
     public Map<String, Object> get(String collection, String rid) {
         String sql = "SELECT * FROM " + Sql.sqlIdentifierPath(collection)
             + " WHERE rid = $1 LIMIT 1";
@@ -54,8 +44,6 @@ public final class DocumentClient {
         }
         return row;
     }
-
-    /** List up to {@code opts.limit} rows ordered by {@code opts.orderBy} (default {@code rid ASC}). */
     public Envelopes.ListResult list(String collection, ListOptions opts) {
         if (opts == null) opts = new ListOptions();
         int limit = Sql.normalizeLimit(opts.limit);
@@ -66,8 +54,6 @@ public final class DocumentClient {
         byte[] body = q.query(sql);
         return new Envelopes.ListResult(Sql.allRows(body));
     }
-
-    /** Top-level patch one document. JSON-pointer paths rejected. */
     public Map<String, Object> patch(String collection, String rid, Map<String, Object> patch) {
         if (patch == null || patch.isEmpty()) {
             throw new HelperException.InvalidArgument(
@@ -93,14 +79,11 @@ public final class DocumentClient {
         }
         return row;
     }
-
-    /** Remove a document by rid. */
     public Envelopes.DeleteResult delete(String collection, String rid) {
         String sql = "DELETE FROM " + Sql.sqlIdentifierPath(collection) + " WHERE rid = $1";
         byte[] body = q.query(sql, rid);
         return new Envelopes.DeleteResult(Sql.affectedFromBody(body));
     }
-
     private void ensureCollection(String collection) {
         try {
             q.query("CREATE DOCUMENT " + Sql.sqlIdentifierPath(collection));

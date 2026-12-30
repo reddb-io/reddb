@@ -9,7 +9,6 @@ binary. Only addresses and the data directory are rewritten for localhost.
 Requires helm and PyYAML:
     python3 scripts/test-helm-release-boot.py --binary target/debug/red --rounds 5
 """
-
 import argparse
 import base64
 import http.client
@@ -24,9 +23,7 @@ import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
-
 import yaml
-
 ROOT = Path(__file__).resolve().parent.parent
 CHART = ROOT / "charts" / "reddb"
 NAMESPACE = "reddb-test"
@@ -36,7 +33,6 @@ CREDENTIALS = {"REDDB_USERNAME": "admin", "REDDB_PASSWORD": "boot-test-password"
                "REDDB_VAULT_PASSPHRASE": "boot-test-passphrase"}
 OPERATOR_SECRETS = {"reddb-vault": {"vault-passphrase": CREDENTIALS["REDDB_VAULT_PASSPHRASE"]}}
 API_KEY_DIR = "/run/secrets/reddb-replication/"
-
 def image_env():
     env = {}
     for line in (ROOT / "docker" / "Dockerfile.release").read_text(encoding="utf-8").splitlines():
@@ -44,20 +40,17 @@ def image_env():
             env.update(pair.split("=", 1) for pair in shlex.split(line[4:]))
     assert env["REDDB_BOOTSTRAP_PRESET"] == "production" and env["REDDB_REQUIRE_AUTH"] == "true"
     return env
-
 def render(*args):
     output = subprocess.run(
         [shutil.which("helm"), "template", "smoke", str(CHART), "--namespace", NAMESPACE, *args],
         check=True, capture_output=True, encoding="utf-8").stdout
     return [doc for doc in yaml.safe_load_all(output) if doc]
-
 def extra_env(values):
     args = []
     for index, (name, value) in enumerate(values.items()):
         args += ["--set-string", f"config.extraEnv[{index}].name={name}",
                  "--set-string", f"config.extraEnv[{index}].value={value}"]
     return args
-
 def container_env(docs, container, pod):
     """Image ENV, then container env in order. Later duplicates win, as in a pod."""
     secrets = dict(OPERATOR_SECRETS)
@@ -78,10 +71,8 @@ def container_env(docs, container, pod):
             value = re.sub(r"\$\((\w+)\)", lambda m: env.get(m[1], m[0]), entry.get("value") or "")
         env[entry["name"]] = value
     return env
-
 class Release:
     """One rendered release whose pods run as local processes."""
-
     def __init__(self, stack, root, *args):
         self.stack, self.root, self.docs = stack, root, render(*args)
         self.pods, self.ports, self.processes = {}, {}, {}
@@ -99,7 +90,6 @@ class Release:
                     listener = sockets.enter_context(socket.socket())
                     listener.bind(("127.0.0.1", 0))
                     self.ports[pod][port] = listener.getsockname()[1]
-
     def localize(self, value, pod):
         value = re.sub(r"([\w-]+)\.[\w.-]+\.svc\.cluster\.local:(\d+)",
                        lambda m: f"127.0.0.1:{self.ports[m[1]][int(m[2])]}", value)
@@ -108,7 +98,6 @@ class Release:
         if value.startswith(API_KEY_DIR):
             return (self.keys / value.removeprefix(API_KEY_DIR)).as_posix()
         return re.sub(r"^/data\b", lambda _: (self.root / pod).as_posix(), value)
-
     def start(self, pod):
         container = self.pods[pod]
         (self.root / pod).mkdir(exist_ok=True)
@@ -122,15 +111,12 @@ class Release:
         self.stack.callback(lambda: (process.kill(), process.wait(timeout=15)))
         self.processes[pod] = process
         return process
-
     def restart(self, pod):
         self.processes[pod].kill()
         self.processes[pod].wait(timeout=15)
         self.wait_ready(pod, self.start(pod))
-
     def log(self, pod):
         return (self.root / f"{pod}.log").read_text(encoding="utf-8", errors="replace")
-
     def request(self, pod, path, payload=None, token=None):
         """GET, or POST `payload`: a SQL string or a JSON body."""
         connection = http.client.HTTPConnection("127.0.0.1", self.ports[pod][5000], timeout=15)
@@ -144,7 +130,6 @@ class Release:
             return response.status, response.read().decode("utf-8", "replace")
         finally:
             connection.close()
-
     def wait_ready(self, pod, process, timeout=90):
         deadline, last = time.monotonic() + timeout, None
         while time.monotonic() < deadline:
@@ -158,14 +143,12 @@ class Release:
                 last = error
             time.sleep(0.1)
         raise AssertionError(f"{pod} not ready ({last}):\n{self.log(pod)[-2000:]}")
-
     def login(self, pod):
         secret = next(d["stringData"] for d in self.docs
                       if d["kind"] == "Secret" and "password" in d["stringData"])
         status, body = self.request(pod, "/auth/login", {k: secret[k] for k in ("username", "password")})
         assert status == 200, f"{pod}: login: {status} {body[:300]}"
         return json.loads(body)["token"]
-
     def query(self, pod, sql, token=None):
         status, body = self.request(pod, "/query", sql, token)
         assert status == 200, f"{pod}: {sql}: {status} {body[:500]}"
@@ -174,12 +157,10 @@ class Release:
         if "rows" in document:
             return document["rows"]
         return [r["values"] for r in document.get("result", {}).get("records", [])]
-
 def release(root, name, *args):
     stack = ExitStack()
     (root / name).mkdir()
     return stack, Release(stack, root / name, *args)
-
 def check_cluster(root):
     stack, r = release(root, "cluster", *CLUSTER, "--set", "router.enabled=true")
     with stack:
@@ -195,7 +176,6 @@ def check_cluster(root):
             assert [(x["id"], x["v"]) for x in rows] == [(1, "a"), (2, "b"), (3, "c")], (pod, rows)
         for pod, process in processes.items():
             assert process.poll() is None, f"{pod} exited after serving"
-
 def replicate(r, primary, replicas, tokens):
     """A row written on the primary must reach every replica, which stays read-only."""
     r.query(primary, "CREATE TABLE boot (id INTEGER PRIMARY KEY, v TEXT)", tokens[primary])
@@ -212,14 +192,12 @@ def replicate(r, primary, replicas, tokens):
             time.sleep(0.2)
         status, body = r.request(pod, "/query", "INSERT INTO boot (id, v) VALUES (2, 'b')", tokens[pod])
         assert status >= 400, f"{pod} accepted a write: {body[:300]}"
-
 def create_replica_credentials(r, primary, replicas, token):
     """The "Replica credentials" steps of charts/reddb/README.md."""
     def post(path, body):
         status, text = r.request(primary, path, body, token)
         assert status in (200, 201), f"{path}: {status} {text[:300]}"
         return json.loads(text)
-
     policy = json.dumps({"id": "replication", "version": 1, "statements": [
         {"effect": "allow", "actions": ["cluster:replication:stream", "cluster:replication:ack"],
          "resources": ["cluster:replication"]}]})
@@ -230,7 +208,6 @@ def create_replica_credentials(r, primary, replicas, token):
         keys[pod] = post("/auth/api-keys", {"username": pod, "name": "replication", "role": "read"})["key"]
         r.query(primary, f"ATTACH POLICY 'replication' TO USER \"{pod}\"", token)
     return keys
-
 def check_primary_replica(root, name, authenticated, *args):
     stack, r = release(root, name, "-f", str(CHART / "ci" / "primary-replica-values.yaml"),
                        "--set", "replica.replicaCount=2", *args)
@@ -254,7 +231,6 @@ def check_primary_replica(root, name, authenticated, *args):
         for pod in (primary, *replicas):
             status, body = r.request(pod, "/query", "SELECT 1 AS x")
             assert status == (401 if authenticated else 200), f"{name}: {pod}: {status} {body[:300]}"
-
 def check_replica_without_key(root):
     """An authenticated replica must not serve an empty database when its key is wrong."""
     stack, r = release(root, "replica-without-key", "-f", str(CHART / "ci" / "primary-replica-values.yaml"),
@@ -272,7 +248,6 @@ def check_replica_without_key(root):
                 status = None
             assert status != 200, f"{replica} became ready without a valid key"
             time.sleep(0.2)
-
 def check_refused(root, name, pod, expected, *args):
     """The pod must exit on its own instead of serving."""
     stack, r = release(root, name, *args)
@@ -283,7 +258,6 @@ def check_refused(root, name, pod, expected, *args):
         except subprocess.TimeoutExpired:
             raise AssertionError(f"{name}: expected {pod} to refuse to start:\n{r.log(pod)[-2000:]}")
         assert code != 0 and re.search(expected, r.log(pod)), f"{name}: {code}\n{r.log(pod)[-2000:]}"
-
 def check_standalone(root, name, anonymous, *args):
     stack, r = release(root, name, *args)
     with stack:
@@ -295,7 +269,6 @@ def check_standalone(root, name, anonymous, *args):
             r.query(pod, "CREATE TABLE kept (id INTEGER)", r.login(pod))
             r.restart(pod)
             r.query(pod, "SELECT id FROM kept", r.login(pod))
-
 def main():
     anonymous = ["--set", "auth.enabled=false"]
     vault = ["--set", "auth.vaultPassphrase.existingSecret=reddb-vault"]
@@ -319,7 +292,6 @@ def main():
                           *CLUSTER, "--set", "auth.vault.enabled=true",
                           "--set", f"auth.vault.certificate.value={'ab' * 32}")
         print(f"round {number}/{ROUNDS}: rendered pods booted with the release image ENV", flush=True)
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)

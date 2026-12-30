@@ -25,35 +25,27 @@ impl WindowFuncType {
     pub fn row_number() -> Self {
         Self::RowNumber
     }
-
     pub fn rank() -> Self {
         Self::Rank
     }
-
     pub fn dense_rank() -> Self {
         Self::DenseRank
     }
-
     pub fn ntile(n: i64) -> Self {
         Self::Ntile(n)
     }
-
     pub fn lag(var: Var, offset: i64, default: Option<Value>) -> Self {
         Self::Lag(var, offset, default)
     }
-
     pub fn lead(var: Var, offset: i64, default: Option<Value>) -> Self {
         Self::Lead(var, offset, default)
     }
-
     pub fn first_value(var: Var) -> Self {
         Self::FirstValue(var)
     }
-
     pub fn last_value(var: Var) -> Self {
         Self::LastValue(var)
     }
-
     pub fn aggregate(name: &str, var: Var) -> Self {
         Self::Aggregate(name.to_uppercase(), var)
     }
@@ -113,7 +105,6 @@ impl FrameSpec {
             exclude: FrameExclude::NoOthers,
         }
     }
-
     pub fn running() -> Self {
         Self {
             frame_type: FrameType::Rows,
@@ -122,7 +113,6 @@ impl FrameSpec {
             exclude: FrameExclude::NoOthers,
         }
     }
-
     pub fn sliding(n: i64) -> Self {
         Self {
             frame_type: FrameType::Rows,
@@ -162,12 +152,10 @@ impl WindowOrderBy {
             nulls: NullsOrder::Last,
         }
     }
-
     pub fn desc(mut self) -> Self {
         self.direction = SortDirection::Desc;
         self
     }
-
     pub fn nulls_first(mut self) -> Self {
         self.nulls = NullsOrder::First;
         self
@@ -189,12 +177,10 @@ impl WindowDef {
             ..Default::default()
         }
     }
-
     pub fn with_order_by(mut self, order: Vec<WindowOrderBy>) -> Self {
         self.order_by = order;
         self
     }
-
     pub fn with_frame(mut self, frame: FrameSpec) -> Self {
         self.frame = frame;
         self
@@ -232,18 +218,14 @@ impl WindowExecutor {
             return bindings;
         }
         let mut result = bindings;
-
         for func in functions {
             result = Self::apply_window_function(&result, func);
         }
-
         result
     }
-
     fn apply_window_function(bindings: &[Binding], func: &WindowFunc) -> Vec<Binding> {
         let partitions = Self::partition_bindings(bindings, &func.window.partition_by);
         let mut result: Vec<Option<Binding>> = vec![None; bindings.len()];
-
         for (_key, mut partition) in partitions {
             Self::sort_partition(&mut partition, &func.window.order_by);
             let computed = Self::compute_for_partition(&partition, func);
@@ -253,14 +235,12 @@ impl WindowExecutor {
                 }
             }
         }
-
         result
             .into_iter()
             .enumerate()
             .map(|(idx, binding)| binding.unwrap_or_else(|| bindings[idx].clone()))
             .collect()
     }
-
     fn partition_bindings(
         bindings: &[Binding],
         partition_by: &[Var],
@@ -274,20 +254,16 @@ impl WindowExecutor {
                 .collect();
             return vec![(vec![], entries)];
         }
-
         let mut partitions: HashMap<Vec<Option<Value>>, Vec<IndexedBinding>> = HashMap::new();
         let mut key_order: Vec<Vec<Option<Value>>> = Vec::new();
-
         for (index, binding) in bindings.iter().cloned().enumerate() {
             let key_values: Vec<Option<Value>> = partition_by
                 .iter()
                 .map(|v| binding.get(v).cloned())
                 .collect();
-
             if !partitions.contains_key(&key_values) {
                 key_order.push(key_values.clone());
             }
-
             partitions
                 .entry(key_values)
                 .or_default()
@@ -298,17 +274,14 @@ impl WindowExecutor {
             .filter_map(|values| partitions.remove(&values).map(|rows| (values, rows)))
             .collect()
     }
-
     fn sort_partition(partition: &mut [IndexedBinding], order_by: &[WindowOrderBy]) {
         if order_by.is_empty() {
             return;
         }
-
         partition.sort_by(|a, b| {
             for spec in order_by {
                 let val_a = a.binding.get(&spec.var);
                 let val_b = b.binding.get(&spec.var);
-
                 let cmp = match (val_a, val_b) {
                     (None, None) => Ordering::Equal,
                     (None, Some(_)) => match spec.nulls {
@@ -321,7 +294,6 @@ impl WindowExecutor {
                     },
                     (Some(a), Some(b)) => total_compare_values(a, b),
                 };
-
                 if cmp != Ordering::Equal {
                     return match spec.direction {
                         SortDirection::Asc => cmp,
@@ -332,14 +304,12 @@ impl WindowExecutor {
             a.index.cmp(&b.index)
         });
     }
-
     fn compute_for_partition(
         partition: &[IndexedBinding],
         func: &WindowFunc,
     ) -> Vec<IndexedBinding> {
         let partition_size = partition.len();
         let peer_groups = Self::compute_peer_groups(partition, &func.window.order_by);
-
         partition
             .iter()
             .enumerate()
@@ -358,21 +328,17 @@ impl WindowExecutor {
             })
             .collect()
     }
-
     fn compute_peer_groups(partition: &[IndexedBinding], order_by: &[WindowOrderBy]) -> Vec<usize> {
         if order_by.is_empty() {
             return vec![0; partition.len()];
         }
-
         let mut groups = Vec::with_capacity(partition.len());
         let mut current_group = 0;
-
         for (idx, indexed) in partition.iter().enumerate() {
             if idx == 0 {
                 groups.push(0);
                 continue;
             }
-
             let prev = &partition[idx - 1].binding;
             let binding = &indexed.binding;
             let is_peer = order_by.iter().all(|spec| {
@@ -384,16 +350,13 @@ impl WindowExecutor {
                     _ => false,
                 }
             });
-
             if !is_peer {
                 current_group += 1;
             }
             groups.push(current_group);
         }
-
         groups
     }
-
     fn compute_value(
         partition: &[IndexedBinding],
         row_idx: usize,
@@ -403,7 +366,6 @@ impl WindowExecutor {
     ) -> Value {
         match &func.func_type {
             WindowFuncType::RowNumber => Value::Integer((row_idx + 1) as i64),
-
             WindowFuncType::Rank => {
                 let current_group = peer_groups[row_idx];
                 let first_in_group = peer_groups
@@ -412,9 +374,7 @@ impl WindowExecutor {
                     .unwrap();
                 Value::Integer((first_in_group + 1) as i64)
             }
-
             WindowFuncType::DenseRank => Value::Integer((peer_groups[row_idx] + 1) as i64),
-
             WindowFuncType::Ntile(n) => {
                 let n = *n as usize;
                 if n == 0 || partition_size == 0 {
@@ -434,7 +394,6 @@ impl WindowExecutor {
                 }
                 Value::Integer(bucket as i64)
             }
-
             WindowFuncType::PercentRank => {
                 if partition_size <= 1 {
                     return Value::Float(0.0);
@@ -447,7 +406,6 @@ impl WindowExecutor {
                 let rank = first_in_group as f64;
                 Value::Float(rank / (partition_size - 1) as f64)
             }
-
             WindowFuncType::CumeDist => {
                 let current_group = peer_groups[row_idx];
                 let count = peer_groups.iter().filter(|&&g| g <= current_group).count();
@@ -466,7 +424,6 @@ impl WindowExecutor {
                     .cloned()
                     .unwrap_or(Value::Null)
             }
-
             WindowFuncType::LastValue(var) => {
                 let (_, end) = Self::get_frame_bounds(
                     row_idx,
@@ -484,7 +441,6 @@ impl WindowExecutor {
                     Value::Null
                 }
             }
-
             WindowFuncType::NthValue(var, n) => {
                 let (start, end) = Self::get_frame_bounds(
                     row_idx,
@@ -507,7 +463,6 @@ impl WindowExecutor {
                     Value::Null
                 }
             }
-
             WindowFuncType::Lag(var, offset, default) => {
                 let offset = *offset as usize;
                 if row_idx >= offset {
@@ -520,7 +475,6 @@ impl WindowExecutor {
                     default.clone().unwrap_or(Value::Null)
                 }
             }
-
             WindowFuncType::Lead(var, offset, default) => {
                 let offset = *offset as usize;
                 let target = row_idx + offset;
@@ -541,7 +495,6 @@ impl WindowExecutor {
                     peer_groups,
                     &func.window.frame,
                 );
-
                 if let Some(mut aggregator) = create_aggregator(agg_name) {
                     for i in start..end {
                         if let Some(binding) = partition.get(i) {
@@ -556,7 +509,6 @@ impl WindowExecutor {
             }
         }
     }
-
     fn get_frame_bounds(
         row_idx: usize,
         partition_size: usize,
@@ -601,7 +553,6 @@ impl WindowExecutor {
             },
             FrameBound::UnboundedFollowing => partition_size,
         };
-
         let end = match &frame.end {
             FrameBound::UnboundedFollowing => partition_size,
             FrameBound::CurrentRow => match frame.frame_type {
@@ -640,7 +591,6 @@ impl WindowExecutor {
             },
             FrameBound::UnboundedPreceding => 0,
         };
-
         (
             start.min(partition_size),
             end.min(partition_size).max(start),
@@ -651,22 +601,17 @@ impl WindowExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn make_binding(pairs: &[(&str, Value)]) -> Binding {
         if pairs.is_empty() {
             return Binding::empty();
         }
-
         let mut result = Binding::one(Var::new(pairs[0].0), pairs[0].1.clone());
-
         for (k, v) in pairs.iter().skip(1) {
             let next = Binding::one(Var::new(k), v.clone());
             result = result.merge(&next).unwrap_or(result);
         }
-
         result
     }
-
     fn get_values(bindings: &[Binding], var: &str) -> Vec<i64> {
         let v = Var::new(var);
         bindings
@@ -678,36 +623,32 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn test_row_number() {
         let bindings = vec![
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("salary", Value::Integer(100)),
             ]),
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("salary", Value::Integer(200)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("salary", Value::Integer(150)),
             ]),
         ];
-
         let func = WindowFunc::new(
             WindowFuncType::RowNumber,
             Var::new("rn"),
             WindowDef::partition_by(vec![Var::new("dept")])
                 .with_order_by(vec![WindowOrderBy::new(Var::new("salary"))]),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
         let rns = get_values(&result, "rn");
         assert_eq!(rns, vec![1, 2, 1]);
     }
-
     #[test]
     fn test_rank_with_ties() {
         let bindings = vec![
@@ -716,18 +657,15 @@ mod tests {
             make_binding(&[("score", Value::Integer(90))]),
             make_binding(&[("score", Value::Integer(80))]),
         ];
-
         let func = WindowFunc::new(
             WindowFuncType::Rank,
             Var::new("rank"),
             WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("score")).desc()]),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
         let ranks = get_values(&result, "rank");
         assert_eq!(ranks, vec![1, 1, 3, 4]);
     }
-
     #[test]
     fn test_dense_rank() {
         let bindings = vec![
@@ -735,67 +673,55 @@ mod tests {
             make_binding(&[("score", Value::Integer(100))]),
             make_binding(&[("score", Value::Integer(90))]),
         ];
-
         let func = WindowFunc::new(
             WindowFuncType::DenseRank,
             Var::new("drank"),
             WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("score")).desc()]),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
         let ranks = get_values(&result, "drank");
         assert_eq!(ranks, vec![1, 1, 2]);
     }
-
     #[test]
     fn test_ntile() {
         let bindings: Vec<Binding> = (1..=10)
             .map(|i| make_binding(&[("val", Value::Integer(i))]))
             .collect();
-
         let func = WindowFunc::new(
             WindowFuncType::Ntile(4),
             Var::new("bucket"),
             WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("val"))]),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
         let buckets = get_values(&result, "bucket");
         assert_eq!(buckets, vec![1, 1, 1, 2, 2, 2, 3, 3, 4, 4]);
     }
-
     #[test]
     fn test_lag_lead() {
         let bindings: Vec<Binding> = (1..=5)
             .map(|i| make_binding(&[("val", Value::Integer(i))]))
             .collect();
-
         let lag_func = WindowFunc::new(
             WindowFuncType::Lag(Var::new("val"), 1, Some(Value::Integer(0))),
             Var::new("prev"),
             WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("val"))]),
         );
-
         let lead_func = WindowFunc::new(
             WindowFuncType::Lead(Var::new("val"), 1, Some(Value::Integer(0))),
             Var::new("next"),
             WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("val"))]),
         );
-
         let result = WindowExecutor::execute(bindings, &[lag_func, lead_func]);
         let prevs = get_values(&result, "prev");
         let nexts = get_values(&result, "next");
-
         assert_eq!(prevs, vec![0, 1, 2, 3, 4]);
         assert_eq!(nexts, vec![2, 3, 4, 5, 0]);
     }
-
     #[test]
     fn test_running_sum() {
         let bindings: Vec<Binding> = (1..=5)
             .map(|i| make_binding(&[("val", Value::Integer(i))]))
             .collect();
-
         let func = WindowFunc::new(
             WindowFuncType::Aggregate("SUM".to_string(), Var::new("val")),
             Var::new("running_sum"),
@@ -803,18 +729,15 @@ mod tests {
                 .with_order_by(vec![WindowOrderBy::new(Var::new("val"))])
                 .with_frame(FrameSpec::running()),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
         let sums = get_values(&result, "running_sum");
         assert_eq!(sums, vec![1, 3, 6, 10, 15]);
     }
-
     #[test]
     fn test_first_last_value() {
         let bindings: Vec<Binding> = (1..=5)
             .map(|i| make_binding(&[("val", Value::Integer(i))]))
             .collect();
-
         let first_func = WindowFunc::new(
             WindowFuncType::FirstValue(Var::new("val")),
             Var::new("first"),
@@ -822,7 +745,6 @@ mod tests {
                 .with_order_by(vec![WindowOrderBy::new(Var::new("val"))])
                 .with_frame(FrameSpec::entire_partition()),
         );
-
         let last_func = WindowFunc::new(
             WindowFuncType::LastValue(Var::new("val")),
             Var::new("last"),
@@ -830,76 +752,68 @@ mod tests {
                 .with_order_by(vec![WindowOrderBy::new(Var::new("val"))])
                 .with_frame(FrameSpec::entire_partition()),
         );
-
         let result = WindowExecutor::execute(bindings, &[first_func, last_func]);
         let firsts = get_values(&result, "first");
         let lasts = get_values(&result, "last");
-
         assert_eq!(firsts, vec![1, 1, 1, 1, 1]);
         assert_eq!(lasts, vec![5, 5, 5, 5, 5]);
     }
-
     #[test]
     fn test_partitioned_sum() {
         let bindings = vec![
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("salary", Value::Integer(100)),
             ]),
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("salary", Value::Integer(200)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("salary", Value::Integer(150)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("salary", Value::Integer(250)),
             ]),
         ];
-
         let func = WindowFunc::new(
             WindowFuncType::Aggregate("SUM".to_string(), Var::new("salary")),
             Var::new("dept_total"),
             WindowDef::partition_by(vec![Var::new("dept")])
                 .with_frame(FrameSpec::entire_partition()),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
         let totals = get_values(&result, "dept_total");
         assert_eq!(totals, vec![300, 300, 400, 400]);
     }
-
     #[test]
     fn test_window_preserves_input_order() {
         let bindings = vec![
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("seq", Value::Integer(1)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("seq", Value::Integer(1)),
             ]),
             make_binding(&[
-                ("dept", Value::String("A".to_string())),
+                ("dept", Value::String("A".into())),
                 ("seq", Value::Integer(2)),
             ]),
             make_binding(&[
-                ("dept", Value::String("B".to_string())),
+                ("dept", Value::String("B".into())),
                 ("seq", Value::Integer(2)),
             ]),
         ];
-
         let func = WindowFunc::new(
             WindowFuncType::RowNumber,
             Var::new("rn"),
             WindowDef::partition_by(vec![Var::new("dept")])
                 .with_order_by(vec![WindowOrderBy::new(Var::new("seq"))]),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
         let dept_var = Var::new("dept");
         let depts: Vec<String> = result
@@ -910,34 +824,24 @@ mod tests {
                 _ => None,
             })
             .collect();
-
         assert_eq!(depts, vec!["A", "B", "A", "B"]);
         assert_eq!(get_values(&result, "rn"), vec![1, 1, 2, 2]);
     }
-
     #[test]
     fn test_percent_rank() {
         let bindings: Vec<Binding> = (1..=4)
             .map(|i| make_binding(&[("val", Value::Integer(i))]))
             .collect();
-
         let func = WindowFunc::new(
             WindowFuncType::PercentRank,
             Var::new("prank"),
             WindowDef::default().with_order_by(vec![WindowOrderBy::new(Var::new("val"))]),
         );
-
         let result = WindowExecutor::execute(bindings, &[func]);
         for (i, binding) in result.iter().enumerate() {
             if let Some(Value::Float(pr)) = binding.get(&Var::new("prank")) {
                 let expected = i as f64 / 3.0;
-                assert!(
-                    (pr - expected).abs() < 0.001,
-                    "Row {}: expected {}, got {}",
-                    i,
-                    expected,
-                    pr
-                );
+                assert!((pr - expected).abs() < 0.001);
             }
         }
     }

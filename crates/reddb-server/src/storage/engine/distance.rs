@@ -10,7 +10,6 @@ pub use reddb_types::distance::DistanceMetric;
 #[inline]
 pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "Vector dimensions must match");
-
     let mut sum = 0.0f32;
     let len = a.len();
     let chunks = len / 4;
@@ -26,7 +25,6 @@ pub fn l2_squared(a: &[f32], b: &[f32]) -> f32 {
         let d = a[i] - b[i];
         sum += d * d;
     }
-
     sum
 }
 
@@ -38,7 +36,6 @@ pub fn l2(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len(), "Vector dimensions must match");
-
     let mut sum = 0.0f32;
     let len = a.len();
     let chunks = len / 4;
@@ -52,7 +49,6 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     for i in (chunks * 4)..len {
         sum += a[i] * b[i];
     }
-
     sum
 }
 
@@ -70,11 +66,9 @@ pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
     let dot = dot_product(a, b);
     let norm_a = l2_norm(a);
     let norm_b = l2_norm(b);
-
     if norm_a == 0.0 || norm_b == 0.0 {
         return 1.0;
     }
-
     let similarity = dot / (norm_a * norm_b);
     let similarity = similarity.clamp(-1.0, 1.0);
     1.0 - similarity
@@ -212,69 +206,59 @@ impl Ord for ReverseDistanceResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_l2_squared_identical() {
         let a = vec![1.0, 2.0, 3.0];
         let b = vec![1.0, 2.0, 3.0];
         assert_eq!(l2_squared(&a, &b), 0.0);
     }
-
     #[test]
     fn test_l2_squared_simple() {
         let a = vec![0.0, 0.0, 0.0];
         let b = vec![1.0, 0.0, 0.0];
         assert_eq!(l2_squared(&a, &b), 1.0);
     }
-
     #[test]
     fn test_l2_squared_3d() {
         let a = vec![0.0, 0.0, 0.0];
         let b = vec![1.0, 2.0, 2.0];
         assert_eq!(l2_squared(&a, &b), 9.0);
     }
-
     #[test]
     fn test_l2_distance() {
         let a = vec![0.0, 0.0, 0.0];
         let b = vec![1.0, 2.0, 2.0];
         assert_eq!(l2(&a, &b), 3.0);
     }
-
     #[test]
     fn test_dot_product() {
         let a = vec![1.0, 2.0, 3.0];
         let b = vec![4.0, 5.0, 6.0];
         assert_eq!(dot_product(&a, &b), 32.0);
     }
-
     #[test]
     fn test_l2_norm() {
         let v = vec![3.0, 4.0];
         assert_eq!(l2_norm(&v), 5.0);
     }
-
     #[test]
     fn test_cosine_distance_identical() {
         let a = vec![1.0, 0.0, 0.0];
         let b = vec![1.0, 0.0, 0.0];
         assert!((cosine_distance(&a, &b) - 0.0).abs() < 1e-6);
     }
-
     #[test]
     fn test_cosine_distance_orthogonal() {
         let a = vec![1.0, 0.0];
         let b = vec![0.0, 1.0];
         assert!((cosine_distance(&a, &b) - 1.0).abs() < 1e-6);
     }
-
     #[test]
     fn test_cosine_distance_opposite() {
         let a = vec![1.0, 0.0];
         let b = vec![-1.0, 0.0];
         assert!((cosine_distance(&a, &b) - 2.0).abs() < 1e-6);
     }
-
     #[test]
     fn test_normalize() {
         let mut v = vec![3.0, 4.0];
@@ -283,26 +267,22 @@ mod tests {
         assert!((v[1] - 0.8).abs() < 1e-6);
         assert!((l2_norm(&v) - 1.0).abs() < 1e-6);
     }
-
     #[test]
     fn test_inner_product_distance() {
         let a = vec![1.0, 0.0];
         let b = vec![1.0, 0.0];
         assert_eq!(inner_product_distance(&a, &b), -1.0);
     }
-
     #[test]
     fn test_distance_result_ordering() {
         let r1 = DistanceResult::new(1, 0.5);
         let r2 = DistanceResult::new(2, 1.0);
         assert!(r1 < r2);
     }
-
     #[test]
     fn test_long_vector() {
         let a: Vec<f32> = (0..100).map(|i| i as f32).collect();
         let b: Vec<f32> = (0..100).map(|i| (i + 1) as f32).collect();
-
         let dist = l2_squared(&a, &b);
         assert_eq!(dist, 100.0);
     }

@@ -1,3 +1,4 @@
+use crate::storage::query::evaluator::EvalError;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -72,16 +73,11 @@ impl Case {
 fn evaluator_divergence_matrix_matches_v1_report() {
     let produced = render_matrix();
     if std::env::var_os("REDDB_UPDATE_EVALUATOR_MATRIX").is_some() {
-        std::fs::write(MATRIX_PATH, produced).expect("write evaluator divergence matrix");
+        std::fs::write(MATRIX_PATH, produced).expect("");
         return;
     }
     let committed = COMMITTED_MATRIX.replace("\r\n", "\n");
-    assert_eq!(
-        produced, committed,
-        "evaluator divergence matrix drifted; inspect the semantic change, then regenerate with \
-         REDDB_UPDATE_EVALUATOR_MATRIX=1 cargo test -p reddb-io-server --lib \
-         evaluator_divergence_matrix_matches_v1_report"
-    );
+    assert_eq!(produced, committed);
 }
 
 fn cases() -> Vec<Case> {
@@ -325,7 +321,6 @@ operand.\n\n\
 | family / case | typed-expr | runtime-expr | runtime-filter | legacy-filter | compiled-filter | types-compare | runtime-compare | executor-compare |\n\
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
     );
-
     for case in cases() {
         out.push_str("| ");
         out.push_str(case.family);
@@ -338,7 +333,6 @@ operand.\n\n\
         }
         out.push_str(" |\n");
     }
-
     out.push_str(
         "\n## Regeneration\n\n\
 After reviewing an intentional semantic change, regenerate with:\n\n\
@@ -357,15 +351,9 @@ fn eval_typed_expr(case: &Case) -> String {
     let row = |field: &FieldRef| resolve_runtime_field(&record, field, None, None);
     match crate::storage::query::evaluator::evaluate(&expr, &row) {
         Ok(value) => render_value(&value),
-        Err(crate::storage::query::evaluator::EvalError::ArithmeticOverflow { .. }) => {
-            "error:overflow".to_string()
-        }
-        Err(crate::storage::query::evaluator::EvalError::DivisionByZero) => {
-            "error:division-by-zero".to_string()
-        }
-        Err(crate::storage::query::evaluator::EvalError::UnknownColumn(_)) => {
-            "error:missing-column".to_string()
-        }
+        Err(EvalError::ArithmeticOverflow { .. }) => "error:overflow".to_string(),
+        Err(EvalError::DivisionByZero) => "error:division-by-zero".to_string(),
+        Err(EvalError::UnknownColumn(_)) => "error:missing-column".to_string(),
         Err(error) => format!("error:{error}"),
     }
 }

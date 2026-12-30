@@ -96,7 +96,6 @@ fn open_and_measure(data_dir: &PathBuf, remote_dir: Option<&PathBuf>) -> Sample 
     let t0 = Instant::now();
     let rt = RedDBRuntime::with_options(opts).expect("reopen");
     let open_ms = t0.elapsed().as_millis() as u64;
-
     let phases = rt.lifecycle().cold_start_phases();
     let mut s = Sample {
         open_ms,
@@ -141,7 +140,6 @@ impl Scenario {
             ),
         }
     }
-
     fn name(self) -> &'static str {
         match self {
             Scenario::Warm => "warm",
@@ -170,7 +168,6 @@ fn main() {
     let iters = env_u64("COLD_START_ITERS", 20) as usize;
     let warmup = env_u64("COLD_START_WARMUP", 2) as usize;
     let keep_dir = std::env::var("COLD_START_KEEP_DIR").is_ok();
-
     let provided_dir = env_path("COLD_START_DATA_DIR");
     let provided_remote = env_path("COLD_START_REMOTE_DIR");
     let data_dir = provided_dir
@@ -179,7 +176,6 @@ fn main() {
     let remote_dir = provided_remote
         .clone()
         .unwrap_or_else(|| fresh_tmp_dir("remote"));
-
     eprintln!(
         "[cold-start-bench] scenario={} size_mb={} data_dir={} remote_dir={}",
         scenario.name(),
@@ -217,7 +213,6 @@ fn main() {
         }
         drop(rt);
     }
-
     let data_bytes = dir_size_bytes(&data_dir);
     let remote_bytes = if scenario == Scenario::ColdRemote {
         dir_size_bytes(&remote_dir)
@@ -229,7 +224,6 @@ fn main() {
         data_bytes / 1_048_576,
         remote_bytes / 1_048_576
     );
-
     let total_iters = warmup + iters;
     let mut samples: Vec<Sample> = Vec::with_capacity(iters);
     for i in 0..total_iters {
@@ -261,7 +255,6 @@ fn main() {
         );
         samples.push(s);
     }
-
     if !keep_dir {
         if provided_dir.is_none() {
             let _ = std::fs::remove_dir_all(&data_dir);
@@ -270,14 +263,12 @@ fn main() {
             let _ = std::fs::remove_dir_all(&remote_dir);
         }
     }
-
     let mut opens: Vec<u64> = samples.iter().map(|s| s.open_ms).collect();
     let mut totals: Vec<u64> = samples.iter().map(|s| s.total_ms).collect();
     let mut restores: Vec<u64> = samples.iter().map(|s| s.restore_ms).collect();
     opens.sort_unstable();
     totals.sort_unstable();
     restores.sort_unstable();
-
     println!(
         "{{\"scenario\":\"{}\",\"size_mb\":{},\"iters\":{},\"data_bytes\":{},\"remote_bytes\":{},\"open_ms_p50\":{},\"open_ms_p95\":{},\"open_ms_p99\":{},\"total_ms_p50\":{},\"total_ms_p95\":{},\"total_ms_p99\":{},\"restore_ms_p50\":{},\"restore_ms_p95\":{}}}",
         scenario.name(),

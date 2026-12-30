@@ -188,14 +188,12 @@ impl PublicationFence {
             }
         });
     }
-
     pub(super) fn wait_for_exclusive_writer(&self) {
         if !self.is_owned_by_current_thread() {
             let slot = THREAD_BARRIER_SLOT.with(|&slot| slot);
             drop(self.barrier_slots[slot].0.read());
         }
     }
-
     pub(crate) fn lock(&self) -> PublicationFenceGuard<'_> {
         let (exclusive_depth, shared_depth, _) = self.thread_state();
         assert_eq!(
@@ -222,7 +220,6 @@ impl PublicationFence {
             released: false,
         }
     }
-
     pub(crate) fn try_lock(&self) -> Option<PublicationFenceGuard<'_>> {
         let (exclusive_depth, shared_depth, _) = self.thread_state();
         if shared_depth > 0 {
@@ -254,7 +251,6 @@ impl PublicationFence {
             released: false,
         })
     }
-
     pub(crate) fn try_lock_for(&self, timeout: Duration) -> Option<PublicationFenceGuard<'_>> {
         let (exclusive_depth, shared_depth, _) = self.thread_state();
         if shared_depth > 0 {
@@ -287,7 +283,6 @@ impl PublicationFence {
             released: false,
         })
     }
-
     pub(crate) fn lock_collection(&self, collection: &str) -> PublicationFenceGuard<'_> {
         let (exclusive_depth, shared_depth, active_stripe) = self.thread_state();
         if exclusive_depth > 0 {
@@ -366,7 +361,6 @@ impl<'a> PublicationFenceGuard<'a> {
             GuardKind::ExclusiveOuter(_) | GuardKind::ExclusiveReentrant
         )
     }
-
     pub(crate) fn unlock_fair(mut self) {
         self.released = true;
         match &mut self.kind {
@@ -435,7 +429,6 @@ impl Drop for PublicationFenceGuard<'_> {
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
-
     fn distinct_collection_names(count: usize) -> Vec<String> {
         let mut names = Vec::with_capacity(count);
         let mut stripes = std::collections::HashSet::new();
@@ -449,9 +442,8 @@ mod tests {
                 }
             }
         }
-        panic!("could not find {count} distinct collection stripe names");
+        panic!("{count}");
     }
-
     #[test]
     fn b106_publication_fence_reentrancy_exclusion_and_upgrade_guard() {
         let fence = Arc::new(PublicationFence::new());
@@ -465,18 +457,14 @@ mod tests {
             assert!(fence.is_owned_by_current_thread());
             assert!(fence.is_exclusively_owned_by_current_thread());
             assert!(!fence.is_shared_owned_by_current_thread());
-
-            let nested_excl = fence.try_lock().expect("reentrant exclusive try_lock");
+            let nested_excl = fence.try_lock().expect("");
             assert!(nested_excl.is_exclusive());
-            let nested_timed = fence
-                .try_lock_for(Duration::from_millis(5))
-                .expect("reentrant exclusive try_lock_for");
+            let nested_timed = fence.try_lock_for(Duration::from_millis(5)).expect("");
             assert!(nested_timed.is_exclusive());
             let nested_col = fence.lock_collection(&cols[0]);
             assert!(nested_col.is_exclusive());
             let nested_col_other = fence.lock_collection(&cols[1]);
             assert!(nested_col_other.is_exclusive());
-
             drop(nested_col_other);
             drop(nested_col);
             drop(nested_timed);
@@ -500,20 +488,13 @@ mod tests {
             let upgrade = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _illegal = fence.lock();
             }));
-            assert!(
-                upgrade.is_err(),
-                "upgrading shared collection fence to exclusive barrier must panic"
-            );
+            assert!(upgrade.is_err());
             if COLLECTION_STRIPES > 1 {
                 let cross_col = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _illegal = fence.lock_collection(&cols[1]);
                 }));
-                assert!(
-                    cross_col.is_err(),
-                    "locking a second collection stripe under shared fence must panic"
-                );
+                assert!(cross_col.is_err());
             }
-
             shared.unlock_fair();
         }
         assert!(!fence.is_owned_by_current_thread());
@@ -544,20 +525,11 @@ mod tests {
             release_w.wait();
         });
         entered.wait();
-        assert!(
-            fence.try_lock().is_none(),
-            "exclusive try_lock must fail while a collection fence is held"
-        );
-        assert!(
-            fence.try_lock_for(Duration::from_millis(10)).is_none(),
-            "exclusive try_lock_for must time out while a collection fence is held"
-        );
+        assert!(fence.try_lock().is_none());
+        assert!(fence.try_lock_for(Duration::from_millis(10)).is_none());
         release.wait();
-        holder.join().expect("holder thread");
-
-        let exclusive = fence
-            .try_lock()
-            .expect("exclusive try_lock succeeds after collection fence drops");
+        holder.join().expect("");
+        let exclusive = fence.try_lock().expect("");
         assert!(fence.is_exclusively_owned_by_current_thread());
         drop(exclusive);
         assert!(!fence.is_owned_by_current_thread());

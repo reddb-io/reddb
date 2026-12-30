@@ -102,7 +102,6 @@ impl AcpServer {
             next_session: AtomicU64::new(1),
         }
     }
-
     pub fn run_stdio(&self) {
         let (output_tx, output_rx) = mpsc::sync_channel::<String>(OUTPUT_QUEUE_CAPACITY);
         thread::spawn(move || {
@@ -114,7 +113,6 @@ impl AcpServer {
                 }
             }
         });
-
         let stdin = io::stdin();
         let mut reader = io::BufReader::new(stdin.lock());
         let mut line = Vec::new();
@@ -151,7 +149,6 @@ impl AcpServer {
                     continue;
                 }
             };
-
             match self.dispatch(&message) {
                 Dispatch::Message(message) => {
                     let _ = output_tx.send(message);
@@ -172,10 +169,8 @@ impl AcpServer {
                 Dispatch::None => {}
             }
         }
-
         self.cancel_all();
     }
-
     fn dispatch(&self, message: &JsonValue) -> Dispatch {
         if message.get("jsonrpc").and_then(JsonValue::as_str) != Some("2.0") {
             return Dispatch::Message(protocol::build_error_message(
@@ -205,7 +200,6 @@ impl AcpServer {
             ));
         }
         let params = message.get("params");
-
         if method == "initialize" {
             return Dispatch::Message(self.initialize(id, params));
         }
@@ -223,7 +217,6 @@ impl AcpServer {
                 "ACP v2 request id must not be null",
             ));
         }
-
         match method {
             "session/new" => Dispatch::Message(self.new_session(protocol_version, id, params)),
             "session/list" if protocol_version == ProtocolVersion::V2 => {
@@ -245,7 +238,6 @@ impl AcpServer {
             )),
         }
     }
-
     fn initialize(&self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> String {
         if id.is_none() {
             return protocol::build_error_message(None, -32600, "initialize requires an id");
@@ -265,7 +257,6 @@ impl AcpServer {
         if self.state.lock().protocol_version.is_some() {
             return protocol::build_error_message(id, -32600, "connection is already initialized");
         }
-
         let protocol_version = if requested_version >= ACP_PROTOCOL_V2 {
             ProtocolVersion::V2
         } else {
@@ -294,13 +285,11 @@ impl AcpServer {
             }
         }
         self.state.lock().protocol_version = Some(protocol_version);
-
         match protocol_version {
             ProtocolVersion::V1 => initialize_v1(id),
             ProtocolVersion::V2 => initialize_v2(id),
         }
     }
-
     fn new_session(
         &self,
         protocol_version: ProtocolVersion,
@@ -340,7 +329,6 @@ impl AcpServer {
                 "unadvertised session capabilities are not supported",
             );
         }
-
         let mut state = self.state.lock();
         if state.sessions.len() >= MAX_SESSIONS {
             return protocol::build_error_message(id, -32603, "session limit reached");
@@ -361,12 +349,8 @@ impl AcpServer {
                 next_tool_call: AtomicU64::new(1),
             }),
         );
-
-        let mut result = Map::new();
-        result.insert("sessionId".into(), JsonValue::String(session_id));
-        protocol::build_result_message(id, JsonValue::Object(result))
+        protocol::build_result_message(id, crate::json!({ "sessionId": session_id }))
     }
-
     fn list_sessions(&self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> Dispatch {
         if id.is_none() {
             return Dispatch::Message(protocol::build_error_message(
@@ -403,7 +387,6 @@ impl AcpServer {
                 "session/list cursor is not valid for an unpaginated result",
             ));
         }
-
         let state = self.state.lock();
         let mut sessions = state
             .sessions
@@ -416,15 +399,11 @@ impl AcpServer {
                 .and_then(JsonValue::as_str)
                 .cmp(&right.get("sessionId").and_then(JsonValue::as_str))
         });
-
-        let mut result = Map::new();
-        result.insert("sessions".into(), JsonValue::Array(sessions));
         Dispatch::Message(protocol::build_result_message(
             id,
-            JsonValue::Object(result),
+            crate::json!({ "sessions": JsonValue::Array(sessions) }),
         ))
     }
-
     fn resume_session(&self, id: Option<&JsonValue>, params: Option<&JsonValue>) -> Dispatch {
         if id.is_none() {
             return Dispatch::Message(protocol::build_error_message(
@@ -480,7 +459,6 @@ impl AcpServer {
                 "unsupported session/resume option",
             ));
         }
-
         let state_update = if session.active.lock().is_some() {
             v2_state_update(session_id, "running", None, None)
         } else {
@@ -489,7 +467,6 @@ impl AcpServer {
         let response = protocol::build_result_message(id, JsonValue::Object(Map::new()));
         Dispatch::Messages(vec![state_update, response])
     }
-
     fn prompt(
         &self,
         protocol_version: ProtocolVersion,
@@ -540,7 +517,6 @@ impl AcpServer {
                 ));
             }
         };
-
         let mut active = session.active.lock();
         if active.is_some() {
             return Dispatch::Message(protocol::build_error_message(
@@ -554,18 +530,17 @@ impl AcpServer {
             cancelled: Arc::new(AtomicBool::new(false)),
         });
         drop(active);
-
         let prompt = params.get("prompt").cloned().unwrap_or(JsonValue::Null);
         let user_message_id = (protocol_version == ProtocolVersion::V2).then(|| {
             let sequence = session.next_message.fetch_add(1, Ordering::Relaxed);
             format!("message-{sequence}")
         });
         let accepted = user_message_id.as_ref().map(|message_id| {
-            let mut result = Map::new();
-            result.insert("messageId".into(), JsonValue::String(message_id.clone()));
-            protocol::build_result_message(Some(&id), JsonValue::Object(result))
+            protocol::build_result_message(
+                Some(&id),
+                crate::json!({ "messageId": message_id.clone() }),
+            )
         });
-
         Dispatch::Prompt {
             job: PromptJob {
                 id,
@@ -579,7 +554,6 @@ impl AcpServer {
             accepted,
         }
     }
-
     fn cancel(&self, params: Option<&JsonValue>) {
         let Some(session_id) = params
             .and_then(|value| value.get("sessionId"))
@@ -595,7 +569,6 @@ impl AcpServer {
             }
         }
     }
-
     fn close_session(
         &self,
         protocol_version: ProtocolVersion,
@@ -628,7 +601,6 @@ impl AcpServer {
         }
         protocol::build_result_message(id, JsonValue::Object(Map::new()))
     }
-
     fn cancel_all(&self) {
         for session in self.state.lock().sessions.values() {
             if let Some(active) = session.active.lock().as_ref() {
@@ -640,69 +612,49 @@ impl AcpServer {
 }
 
 fn initialize_v1(id: Option<&JsonValue>) -> String {
-    let mut prompt_capabilities = Map::new();
-    prompt_capabilities.insert("audio".into(), JsonValue::Bool(false));
-    prompt_capabilities.insert("embeddedContext".into(), JsonValue::Bool(false));
-    prompt_capabilities.insert("image".into(), JsonValue::Bool(false));
-
-    let mut mcp_capabilities = Map::new();
-    mcp_capabilities.insert("http".into(), JsonValue::Bool(false));
-    mcp_capabilities.insert("sse".into(), JsonValue::Bool(false));
-
+    let prompt_capabilities =
+        crate::json_map!({ "audio": false, "embeddedContext": false, "image": false });
+    let mcp_capabilities = crate::json_map!({ "http": false, "sse": false });
     let mut session_capabilities = Map::new();
     session_capabilities.insert("close".into(), JsonValue::Object(Map::new()));
-
-    let mut capabilities = Map::new();
-    capabilities.insert("auth".into(), JsonValue::Object(Map::new()));
-    capabilities.insert("loadSession".into(), JsonValue::Bool(false));
-    capabilities.insert(
-        "mcpCapabilities".into(),
-        JsonValue::Object(mcp_capabilities),
-    );
-    capabilities.insert(
-        "promptCapabilities".into(),
-        JsonValue::Object(prompt_capabilities),
-    );
-    capabilities.insert(
-        "sessionCapabilities".into(),
-        JsonValue::Object(session_capabilities),
-    );
-
-    let mut result = Map::new();
-    result.insert("agentCapabilities".into(), JsonValue::Object(capabilities));
-    result.insert("agentInfo".into(), agent_info());
-    result.insert("authMethods".into(), JsonValue::Array(Vec::new()));
-    result.insert(
-        "protocolVersion".into(),
-        JsonValue::Integer(ACP_PROTOCOL_V1),
-    );
-    protocol::build_result_message(id, JsonValue::Object(result))
+    let capabilities = crate::json_map!({
+        "auth": JsonValue::Object(Map::new()),
+        "loadSession": false,
+        "mcpCapabilities": JsonValue::Object(mcp_capabilities),
+        "promptCapabilities": JsonValue::Object(prompt_capabilities),
+        "sessionCapabilities": JsonValue::Object(session_capabilities),
+    });
+    protocol::build_result_message(
+        id,
+        crate::json!({
+            "agentCapabilities": JsonValue::Object(capabilities),
+            "agentInfo": agent_info(),
+            "authMethods": JsonValue::Array(Vec::new()),
+            "protocolVersion": JsonValue::Integer(ACP_PROTOCOL_V1),
+        }),
+    )
 }
 
 fn initialize_v2(id: Option<&JsonValue>) -> String {
     let mut capabilities = Map::new();
     capabilities.insert("session".into(), JsonValue::Object(Map::new()));
-
-    let mut result = Map::new();
-    result.insert("authMethods".into(), JsonValue::Array(Vec::new()));
-    result.insert("capabilities".into(), JsonValue::Object(capabilities));
-    result.insert("info".into(), agent_info());
-    result.insert(
-        "protocolVersion".into(),
-        JsonValue::Integer(ACP_PROTOCOL_V2),
-    );
-    protocol::build_result_message(id, JsonValue::Object(result))
+    protocol::build_result_message(
+        id,
+        crate::json!({
+            "authMethods": JsonValue::Array(Vec::new()),
+            "capabilities": JsonValue::Object(capabilities),
+            "info": agent_info(),
+            "protocolVersion": JsonValue::Integer(ACP_PROTOCOL_V2),
+        }),
+    )
 }
 
 fn agent_info() -> JsonValue {
-    let mut info = Map::new();
-    info.insert("name".into(), JsonValue::String("reddb".into()));
-    info.insert("title".into(), JsonValue::String("RedDB ASK".into()));
-    info.insert(
-        "version".into(),
-        JsonValue::String(env!("CARGO_PKG_VERSION").into()),
-    );
-    JsonValue::Object(info)
+    crate::json!({
+        "name": JsonValue::String("reddb".into()),
+        "title": JsonValue::String("RedDB ASK".into()),
+        "version": JsonValue::String(env!("CARGO_PKG_VERSION").into()),
+    })
 }
 
 fn has_unadvertised_session_options(params: &JsonValue) -> bool {
@@ -719,13 +671,7 @@ fn has_unadvertised_session_options(params: &JsonValue) -> bool {
 }
 
 fn session_info(session_id: &str, session: &AcpSession) -> JsonValue {
-    let mut info = Map::new();
-    info.insert("cwd".into(), JsonValue::String(session.cwd.to_string()));
-    info.insert(
-        "sessionId".into(),
-        JsonValue::String(session_id.to_string()),
-    );
-    JsonValue::Object(info)
+    crate::json!({ "cwd": session.cwd.to_string(), "sessionId": session_id.to_string() })
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<BoundedLine> {
@@ -742,7 +688,6 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Resu
                 BoundedLine::Message
             });
         }
-
         let newline = available.iter().position(|byte| *byte == b'\n');
         let consumed = newline.map_or(available.len(), |index| index + 1);
         let payload_bytes = newline.unwrap_or(consumed);
@@ -754,7 +699,6 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Resu
             }
         }
         reader.consume(consumed);
-
         if newline.is_some() {
             return Ok(if too_large {
                 BoundedLine::TooLarge
@@ -840,7 +784,6 @@ fn run_prompt(runtime: RedDBRuntime, job: PromptJob, output: mpsc::SyncSender<St
         let thread = job.session.ask_thread.lock().clone();
         runtime.execute_ask("ASK <acp>", &ask_query(job.question, thread))
     });
-
     let cancelled = active.cancelled.load(Ordering::Acquire);
     if cancelled {
         let message = match job.protocol_version {
@@ -923,7 +866,6 @@ fn turn_messages_v1(
     {
         messages.push(v1_text_update(session_id, "agent_thought_chunk", summary));
     }
-
     if let Some(steps) = envelope
         .get("reasoning")
         .and_then(|reasoning| reasoning.get("steps"))
@@ -934,7 +876,6 @@ fn turn_messages_v1(
             messages.push(v1_tool_update(session_id, tool_call_id, step));
         }
     }
-
     let answer = envelope
         .get("answer")
         .and_then(JsonValue::as_str)
@@ -944,15 +885,12 @@ fn turn_messages_v1(
 }
 
 fn v1_text_update(session_id: &str, kind: &str, text: &str) -> String {
-    let mut content = Map::new();
-    content.insert("text".into(), JsonValue::String(text.to_string()));
-    content.insert("type".into(), JsonValue::String("text".into()));
-
-    let mut update = Map::new();
-    update.insert("content".into(), JsonValue::Object(content));
-    update.insert("sessionUpdate".into(), JsonValue::String(kind.to_string()));
-
-    session_update(session_id, JsonValue::Object(update))
+    let content =
+        crate::json_map!({ "text": text.to_string(), "type": JsonValue::String("text".into()) });
+    session_update(
+        session_id,
+        crate::json!({ "content": JsonValue::Object(content), "sessionUpdate": kind.to_string() }),
+    )
 }
 
 fn v1_tool_update(session_id: &str, sequence: u64, step: &JsonValue) -> String {
@@ -964,10 +902,7 @@ fn v1_tool_update(session_id: &str, sequence: u64, step: &JsonValue) -> String {
         .get("purpose")
         .and_then(JsonValue::as_str)
         .unwrap_or(name);
-
-    let mut update = Map::new();
-    update.insert("name".into(), JsonValue::String(name.to_string()));
-    update.insert("rawInput".into(), step.clone());
+    let mut update = crate::json_map!({ "name": name.to_string(), "rawInput": step.clone() });
     if let Some(output) = step.get("observation") {
         update.insert("rawOutput".into(), output.clone());
     }
@@ -1000,7 +935,6 @@ fn turn_messages_v2(session_id: &str, envelope: &JsonValue, session: &AcpSession
             JsonValue::Array(vec![text_content(summary)]),
         ));
     }
-
     if let Some(steps) = envelope
         .get("reasoning")
         .and_then(|reasoning| reasoning.get("steps"))
@@ -1011,7 +945,6 @@ fn turn_messages_v2(session_id: &str, envelope: &JsonValue, session: &AcpSession
             messages.push(v2_tool_update(session_id, sequence, step));
         }
     }
-
     let answer = envelope
         .get("answer")
         .and_then(JsonValue::as_str)
@@ -1032,21 +965,18 @@ fn next_message_id(session: &AcpSession) -> String {
 }
 
 fn text_content(text: &str) -> JsonValue {
-    let mut content = Map::new();
-    content.insert("text".into(), JsonValue::String(text.to_string()));
-    content.insert("type".into(), JsonValue::String("text".into()));
-    JsonValue::Object(content)
+    crate::json!({ "text": text.to_string(), "type": JsonValue::String("text".into()) })
 }
 
 fn v2_message_update(session_id: &str, kind: &str, message_id: &str, content: JsonValue) -> String {
-    let mut update = Map::new();
-    update.insert("content".into(), content);
-    update.insert(
-        "messageId".into(),
-        JsonValue::String(message_id.to_string()),
-    );
-    update.insert("sessionUpdate".into(), JsonValue::String(kind.to_string()));
-    session_update(session_id, JsonValue::Object(update))
+    session_update(
+        session_id,
+        crate::json!({
+            "content": content,
+            "messageId": message_id.to_string(),
+            "sessionUpdate": kind.to_string(),
+        }),
+    )
 }
 
 fn v2_tool_update(session_id: &str, sequence: u64, step: &JsonValue) -> String {
@@ -1058,11 +988,11 @@ fn v2_tool_update(session_id: &str, sequence: u64, step: &JsonValue) -> String {
         .get("purpose")
         .and_then(JsonValue::as_str)
         .unwrap_or(name);
-
-    let mut update = Map::new();
-    update.insert("kind".into(), JsonValue::String("search".into()));
-    update.insert("name".into(), JsonValue::String(name.to_string()));
-    update.insert("rawInput".into(), step.clone());
+    let mut update = crate::json_map!({
+        "kind": JsonValue::String("search".into()),
+        "name": name.to_string(),
+        "rawInput": step.clone(),
+    });
     if let Some(output) = step.get("observation") {
         update.insert("rawOutput".into(), output.clone());
     }
@@ -1085,12 +1015,10 @@ fn v2_state_update(
     stop_reason: Option<&str>,
     error_message: Option<&str>,
 ) -> String {
-    let mut update = Map::new();
-    update.insert(
-        "sessionUpdate".into(),
-        JsonValue::String("state_update".into()),
-    );
-    update.insert("state".into(), JsonValue::String(state.to_string()));
+    let mut update = crate::json_map!({
+        "sessionUpdate": JsonValue::String("state_update".into()),
+        "state": state.to_string(),
+    });
     if let Some(stop_reason) = stop_reason {
         update.insert(
             "stopReason".into(),
@@ -1098,44 +1026,37 @@ fn v2_state_update(
         );
     }
     if let Some(message) = error_message {
-        let mut error = Map::new();
-        error.insert("code".into(), JsonValue::Integer(-32603));
-        error.insert("message".into(), JsonValue::String(message.to_string()));
-        update.insert("error".into(), JsonValue::Object(error));
+        update.insert(
+            "error".into(),
+            crate::json!({ "code": JsonValue::Integer(-32603), "message": message.to_string() }),
+        );
     }
     session_update(session_id, JsonValue::Object(update))
 }
 
 fn session_update(session_id: &str, update: JsonValue) -> String {
-    let mut params = Map::new();
-    params.insert(
-        "sessionId".into(),
-        JsonValue::String(session_id.to_string()),
-    );
-    params.insert("update".into(), update);
-    protocol::build_notification("session/update", JsonValue::Object(params))
+    protocol::build_notification(
+        "session/update",
+        crate::json!({ "sessionId": session_id.to_string(), "update": update }),
+    )
 }
 
 fn prompt_response(id: &JsonValue, stop_reason: &str) -> String {
-    let mut result = Map::new();
-    result.insert(
-        "stopReason".into(),
-        JsonValue::String(stop_reason.to_string()),
-    );
-    protocol::build_result_message(Some(id), JsonValue::Object(result))
+    protocol::build_result_message(
+        Some(id),
+        crate::json!({ "stopReason": stop_reason.to_string() }),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn oversized_line_is_drained_without_hiding_the_next_message() {
         let mut input = vec![b'x'; MAX_MESSAGE_BYTES + 1];
         input.extend_from_slice(b"\n{}\n");
         let mut reader = io::Cursor::new(input);
         let mut line = Vec::new();
-
         assert!(matches!(
             read_bounded_line(&mut reader, &mut line).unwrap(),
             BoundedLine::TooLarge
@@ -1147,7 +1068,6 @@ mod tests {
         ));
         assert_eq!(line, b"{}\n");
     }
-
     fn object(entries: Vec<(&str, JsonValue)>) -> JsonValue {
         JsonValue::Object(
             entries
@@ -1156,7 +1076,6 @@ mod tests {
                 .collect(),
         )
     }
-
     fn request(id: i64, method: &str, params: JsonValue) -> JsonValue {
         object(vec![
             ("id", JsonValue::Integer(id)),
@@ -1165,9 +1084,8 @@ mod tests {
             ("params", params),
         ])
     }
-
     fn initialized_server() -> AcpServer {
-        let server = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let server = AcpServer::new(RedDBRuntime::mem());
         let response = server.dispatch(&request(
             1,
             "initialize",
@@ -1176,9 +1094,8 @@ mod tests {
         assert!(matches!(response, Dispatch::Message(_)));
         server
     }
-
     fn initialized_v2_server() -> AcpServer {
-        let server = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let server = AcpServer::new(RedDBRuntime::mem());
         let response = server.dispatch(&request(
             1,
             "initialize",
@@ -1196,7 +1113,6 @@ mod tests {
         assert!(matches!(response, Dispatch::Message(_)));
         server
     }
-
     fn new_session(server: &AcpServer) -> (String, Arc<AcpSession>) {
         let params = object(vec![
             (
@@ -1207,7 +1123,7 @@ mod tests {
         ]);
         let Dispatch::Message(response) = server.dispatch(&request(2, "session/new", params))
         else {
-            panic!("new session response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let session_id = response
@@ -1225,7 +1141,6 @@ mod tests {
             .unwrap();
         (session_id, session)
     }
-
     fn new_v2_session(server: &AcpServer) -> (String, Arc<AcpSession>) {
         let params = object(vec![(
             "cwd",
@@ -1233,7 +1148,7 @@ mod tests {
         )]);
         let Dispatch::Message(response) = server.dispatch(&request(2, "session/new", params))
         else {
-            panic!("new session response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let session_id = response
@@ -1251,16 +1166,15 @@ mod tests {
             .unwrap();
         (session_id, session)
     }
-
     #[test]
     fn initialize_advertises_only_implemented_capabilities() {
-        let server = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let server = AcpServer::new(RedDBRuntime::mem());
         let Dispatch::Message(response) = server.dispatch(&request(
             1,
             "initialize",
             object(vec![("protocolVersion", JsonValue::Integer(1))]),
         )) else {
-            panic!("initialize response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let result = response.get("result").unwrap();
@@ -1285,19 +1199,17 @@ mod tests {
             .and_then(|sessions| sessions.get("close"))
             .is_some());
     }
-
     #[test]
     fn initialize_negotiates_v2_and_rejects_unsupported_versions() {
-        let server = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let server = AcpServer::new(RedDBRuntime::mem());
         let Dispatch::Message(missing_info) = server.dispatch(&request(
             1,
             "initialize",
             object(vec![("protocolVersion", JsonValue::Integer(2))]),
         )) else {
-            panic!("initialize response");
+            panic!();
         };
         assert!(missing_info.contains("requires info.name and info.version"));
-
         let Dispatch::Message(response) = server.dispatch(&request(
             2,
             "initialize",
@@ -1312,7 +1224,7 @@ mod tests {
                 ("protocolVersion", JsonValue::Integer(9)),
             ]),
         )) else {
-            panic!("initialize response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let result = response.get("result").unwrap();
@@ -1327,18 +1239,16 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(result.get("agentCapabilities").is_none());
-
-        let unsupported = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let unsupported = AcpServer::new(RedDBRuntime::mem());
         let Dispatch::Message(response) = unsupported.dispatch(&request(
             1,
             "initialize",
             object(vec![("protocolVersion", JsonValue::Integer(0))]),
         )) else {
-            panic!("initialize response");
+            panic!();
         };
         assert!(response.contains("-32022"));
-
-        let null_id = AcpServer::new(RedDBRuntime::in_memory().unwrap());
+        let null_id = AcpServer::new(RedDBRuntime::mem());
         let message = object(vec![
             ("id", JsonValue::Null),
             ("jsonrpc", JsonValue::String("2.0".into())),
@@ -1358,20 +1268,18 @@ mod tests {
             ),
         ]);
         let Dispatch::Message(response) = null_id.dispatch(&message) else {
-            panic!("initialize response");
+            panic!();
         };
         assert!(response.contains("must not be null"));
     }
-
     #[test]
     fn v2_baseline_lists_and_resumes_connection_sessions() {
         let server = initialized_v2_server();
         let (session_id, session) = new_v2_session(&server);
-
         let Dispatch::Message(response) =
             server.dispatch(&request(3, "session/list", object(Vec::new())))
         else {
-            panic!("list response");
+            panic!();
         };
         let response: JsonValue = json_from_str(&response).unwrap();
         let sessions = response
@@ -1384,24 +1292,22 @@ mod tests {
             sessions[0].get("sessionId").and_then(JsonValue::as_str),
             Some(session_id.as_str())
         );
-
         let params = object(vec![
             ("cwd", JsonValue::String(session.cwd.clone())),
             ("sessionId", JsonValue::String(session_id)),
         ]);
         let Dispatch::Messages(messages) = server.dispatch(&request(4, "session/resume", params))
         else {
-            panic!("resume response");
+            panic!();
         };
         assert_eq!(messages.len(), 2);
         assert!(messages[0].contains("state_update"));
         assert!(messages[0].contains("idle"));
         assert!(messages[1].contains("\"result\":{}"));
     }
-
     #[test]
     fn session_creation_requires_initialize_and_rejects_external_mcp() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         let server = AcpServer::new(runtime);
         let params = object(vec![
             (
@@ -1412,10 +1318,9 @@ mod tests {
         ]);
         let Dispatch::Message(response) = server.dispatch(&request(1, "session/new", params))
         else {
-            panic!("new session response");
+            panic!();
         };
         assert!(response.contains("initialize must be called first"));
-
         let server = initialized_server();
         let params = object(vec![
             (
@@ -1426,11 +1331,10 @@ mod tests {
         ]);
         let Dispatch::Message(response) = server.dispatch(&request(2, "session/new", params))
         else {
-            panic!("new session response");
+            panic!();
         };
         assert!(response.contains("external MCP servers are not supported"));
     }
-
     #[test]
     fn prompt_accepts_text_and_baseline_resource_links() {
         let params = object(vec![(
@@ -1452,7 +1356,6 @@ mod tests {
             "Find the owner\n\nReferenced resource: passport (reddb://people/123)"
         );
     }
-
     #[test]
     fn session_captures_identity_but_not_a_stale_snapshot() {
         struct ResetIdentity;
@@ -1468,10 +1371,8 @@ mod tests {
             crate::auth::UserId::scoped("tenant-a", "alice"),
             crate::auth::Role::Read,
         );
-
         let server = initialized_server();
         let (_, session) = new_session(&server);
-
         crate::runtime::impl_core::set_current_tenant("tenant-b".into());
         execution_context::set_current_auth_principal(
             crate::auth::UserId::scoped("tenant-b", "bob"),
@@ -1495,7 +1396,6 @@ mod tests {
             Some("alice")
         );
         assert!(session.identity.snapshot.is_none());
-
         let scope = execution_context::with_snapshot_bundle(&session.identity, || {
             server.runtime.ai_scope()
         });
@@ -1515,7 +1415,6 @@ mod tests {
             Some((Some("tenant-a"), "alice"))
         );
     }
-
     #[test]
     fn cancel_notification_reaches_the_active_query_token() {
         let server = initialized_server();
@@ -1534,7 +1433,6 @@ mod tests {
             server.dispatch(&request(3, "session/prompt", prompt)),
             Dispatch::Prompt { .. }
         ));
-
         let cancel = object(vec![
             ("jsonrpc", JsonValue::String("2.0".into())),
             ("method", JsonValue::String("session/cancel".into())),
@@ -1552,7 +1450,6 @@ mod tests {
             .cancelled
             .load(Ordering::Acquire));
     }
-
     #[test]
     fn ask_trace_becomes_thought_tools_and_answer_updates() {
         let step = object(vec![
@@ -1580,12 +1477,10 @@ mod tests {
         assert!(messages[1].contains("reddb_final_query"));
         assert!(messages[1].contains("SELECT name FROM people"));
         assert!(messages[2].contains("Ana is active."));
-
         let next_messages = turn_messages_v1("s-1", &envelope, &next_tool_call);
         assert!(messages[1].contains("reddb-1"));
         assert!(next_messages[1].contains("reddb-2"));
     }
-
     #[test]
     fn v2_prompt_acknowledges_insertion_and_uses_upsert_updates() {
         let server = initialized_v2_server();
@@ -1603,7 +1498,7 @@ mod tests {
         let Dispatch::Prompt { job, accepted } =
             server.dispatch(&request(3, "session/prompt", prompt))
         else {
-            panic!("prompt job");
+            panic!();
         };
         let accepted: JsonValue = json_from_str(&accepted.unwrap()).unwrap();
         assert_eq!(
@@ -1614,7 +1509,6 @@ mod tests {
             job.user_message_id.as_deref()
         );
         assert_eq!(job.protocol_version, ProtocolVersion::V2);
-
         let step = object(vec![
             ("purpose", JsonValue::String("Validate the answer".into())),
             ("tool", JsonValue::String("reddb_final_query".into())),

@@ -24,7 +24,6 @@ impl ConnectionAdmission {
             transport,
         }
     }
-
     pub(crate) fn try_admit(&self) -> Option<ConnectionPermit> {
         match Arc::clone(&self.semaphore).try_acquire_owned() {
             Ok(permit) => Some(permit),
@@ -98,33 +97,30 @@ pub(crate) fn connection_peer() -> Option<std::net::IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn admission_refuses_once_every_permit_is_held() {
         let admission = ConnectionAdmission {
             semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
             transport: "test",
         };
-        let first = admission.try_admit().expect("first connection admitted");
-        let second = admission.try_admit().expect("second connection admitted");
-        assert!(admission.try_admit().is_none(), "listener is at capacity");
+        let first = admission.try_admit().expect("");
+        let second = admission.try_admit().expect("");
+        assert!(admission.try_admit().is_none());
         drop(first);
-        assert!(admission.try_admit().is_some(), "slot reused after close");
+        assert!(admission.try_admit().is_some());
         drop(second);
     }
-
     #[test]
     fn handshake_deadline_is_overridable_and_disablable() {
         let previous = std::env::var(HANDSHAKE_TIMEOUT_ENV).ok();
         std::env::set_var(HANDSHAKE_TIMEOUT_ENV, "0");
-        assert_eq!(handshake_deadline(), None, "0 disables the deadline");
+        assert_eq!(handshake_deadline(), None);
         std::env::set_var(HANDSHAKE_TIMEOUT_ENV, "42");
         assert_eq!(handshake_deadline(), Some(Duration::from_secs(42)));
         std::env::set_var(HANDSHAKE_TIMEOUT_ENV, "not-a-number");
         assert_eq!(
             handshake_deadline(),
-            Some(Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS)),
-            "a malformed value falls back to the default rather than failing to boot"
+            Some(Duration::from_secs(DEFAULT_HANDSHAKE_TIMEOUT_SECS))
         );
         match previous {
             Some(value) => std::env::set_var(HANDSHAKE_TIMEOUT_ENV, value),

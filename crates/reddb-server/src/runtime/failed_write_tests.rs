@@ -137,7 +137,7 @@ const STATEMENTS: &[(&[&str], &str)] = &[
 ];
 
 fn open(role: &str) -> (tempfile::TempDir, RedDBRuntime) {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = start(&directory.path().join("data.rdb"), role);
     (directory, runtime)
 }
@@ -145,13 +145,13 @@ fn open(role: &str) -> (tempfile::TempDir, RedDBRuntime) {
 fn start(path: &std::path::Path, role: &str) -> RedDBRuntime {
     let mut options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-        .expect("profile")
+        .expect("")
         .with_durability_mode(DurabilityMode::WalDurableGrouped);
     if role == "primary" {
         options = options.with_replication(ReplicationConfig::primary());
     }
-    let runtime = RedDBRuntime::with_options(options).expect("runtime");
-    let workers = runtime.background_tasks.as_ref().expect("workers");
+    let runtime = RedDBRuntime::with_options(options).expect("");
+    let workers = runtime.background_tasks.as_ref().expect("");
     workers.shutdown();
     runtime
 }
@@ -191,7 +191,7 @@ fn a_write_that_the_log_refuses_changes_nothing() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -269,17 +269,17 @@ fn a_write_that_does_not_fit_changes_nothing_and_can_be_repeated() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(wrong.is_empty());
 }
 
 fn sent_rows(runtime: &RedDBRuntime) -> usize {
     use crate::replication::cdc::{ChangeOperation, ChangeRecord};
-    let primary = runtime.primary_replication().expect("primary");
-    primary.sync_durable_projections().expect("written");
-    let records = primary.logical_wal_spool.as_ref().expect("records");
-    let records = records.read_since(0, 10_000).expect("records");
+    let primary = runtime.primary_replication().expect("");
+    primary.sync_durable_projections().expect("");
+    let records = primary.logical_wal_spool.as_ref().expect("");
+    let records = records.read_since(0, 10_000).expect("");
     let is_row = |(_, bytes): &(u64, Vec<u8>)| {
-        let record = ChangeRecord::decode(bytes).expect("record");
+        let record = ChangeRecord::decode(bytes).expect("");
         record.collection == "t" && record.operation == ChangeOperation::Insert
     };
     records.iter().filter(|record| is_row(record)).count()
@@ -308,13 +308,13 @@ fn a_wrong_row_stops_the_whole_insert() {
         for (setup, insert, right) in cases {
             let (_directory, runtime) = open(role);
             runtime.execute_query(setup).expect(setup);
-            assert!(runtime.execute_query(insert).is_err(), "{role}: {insert}");
+            assert!(runtime.execute_query(insert).is_err());
             let rows = runtime.exec("SELECT * FROM t");
-            assert_eq!(rows.result.records.len(), 0, "{role}: {insert}");
+            assert_eq!(rows.result.records.len(), 0);
             if role == "primary" {
-                assert_eq!(sent_rows(&runtime), 0, "{insert}");
+                assert_eq!(sent_rows(&runtime), 0);
                 runtime.execute_query(right).expect(right);
-                assert_eq!(sent_rows(&runtime), 1, "{right}");
+                assert_eq!(sent_rows(&runtime), 1);
             }
         }
     }
@@ -324,17 +324,17 @@ fn a_wrong_row_stops_the_whole_insert() {
 fn a_point_in_time_takes_only_a_number() {
     let (_directory, runtime) = open("single server");
     let run = |sql: &str| runtime.execute_query(sql);
-    run("CREATE TIMESERIES t").expect("series");
-    run("CREATE TABLE f (value FLOAT)").expect("table");
+    run("CREATE TIMESERIES t").expect("");
+    run("CREATE TABLE f (value FLOAT)").expect("");
     let empty = || {
-        run("DROP TIMESERIES t").expect("drop");
-        run("CREATE TIMESERIES t").expect("series");
-        run("DELETE FROM f").expect("empty");
+        run("DROP TIMESERIES t").expect("");
+        run("CREATE TIMESERIES t").expect("");
+        run("DELETE FROM f").expect("");
     };
     let stored = |table: &str| {
-        let rows = run(&format!("SELECT value FROM {table}")).expect("rows");
+        let rows = run(&format!("SELECT value FROM {table}")).expect("");
         let rows = rows.result.records;
-        assert!(rows.len() <= 1, "{table}: {} rows", rows.len());
+        assert!(rows.len() <= 1);
         rows.first().map(|row| match row.get("value") {
             Some(Value::Float(number)) => number.to_string(),
             other => panic!("{table}: {other:?}"),
@@ -360,19 +360,19 @@ fn a_point_in_time_takes_only_a_number() {
         let point = format!("INSERT INTO t (metric, value) VALUES ('load', {value})");
         let row = format!("INSERT INTO f (value) VALUES ({value})");
         let (point, row) = (run(&point).map(|_| ()), run(&row).map(|_| ()));
-        assert_eq!(point.is_ok(), row.is_ok(), "{value}: {point:?}, {row:?}");
-        assert_eq!(stored("t"), stored("f"), "{value}");
+        assert_eq!(point.is_ok(), row.is_ok());
+        assert_eq!(stored("t"), stored("f"));
         if let Err(error) = point {
             let error = error.to_string();
-            assert!(error.contains("metric 'load'"), "{value}: {error}");
+            assert!(error.contains("metric 'load'"));
         }
     }
     empty();
     let error = run("INSERT INTO t (metric, value) VALUES ('load', NULL)").map(|_| ());
     let error = error.expect_err("NULL").to_string();
-    assert!(error.contains("metric 'load'"), "{error}");
+    assert!(error.contains("metric 'load'"));
     assert_eq!(stored("t"), None);
-    run("INSERT INTO t (metric) VALUES ('load')").expect("without a value");
+    run("INSERT INTO t (metric) VALUES ('load')").expect("");
     assert_eq!(stored("t").as_deref(), Some("1"));
 }
 
@@ -402,7 +402,7 @@ fn a_refused_insert_can_be_repeated() {
             let run = |sql: &str| runtime.execute_query(sql);
             run(setup).expect(setup);
             let state = || {
-                let rows = run("SELECT * FROM t").expect("rows").result.records.len();
+                let rows = run("SELECT * FROM t").expect("").result.records.len();
                 let keys = ["id = 1", "n = 6"].map(|filter| {
                     let found = run(&format!("SELECT * FROM t WHERE {filter}"));
                     found.map_or(0, |found| found.result.records.len())
@@ -417,15 +417,14 @@ fn a_refused_insert_can_be_repeated() {
             let refuse = &runtime.db().store().test_fail_deferred_wal_append;
             refuse.store(true, SeqCst);
             let refused = run(insert).map(|_| ()).expect_err(insert).to_string();
-            assert!(refused.contains("injected"), "{role}: {insert}: {refused}");
-            assert!(!refuse.load(SeqCst), "{role}: {insert}");
-            assert_eq!(state(), before, "{role}: {insert}");
-
+            assert!(refused.contains("injected"));
+            assert!(!refuse.load(SeqCst));
+            assert_eq!(state(), before);
             run(insert).unwrap_or_else(|error| panic!("{role}: {insert}: {error}"));
             let (rows, _, sent) = state();
-            assert_eq!(rows, 2, "{role}: {insert}");
+            assert_eq!(rows, 2);
             if events > 0 {
-                assert_eq!(sent, Some(events.to_string()), "{role}: {insert}");
+                assert_eq!(sent, Some(events.to_string()));
             }
         }
     }

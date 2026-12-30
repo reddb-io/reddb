@@ -14,7 +14,6 @@ impl DenseVector {
     pub fn new(values: Vec<f32>) -> Self {
         Self { values }
     }
-
     pub fn as_slice(&self) -> &[f32] {
         &self.values
     }
@@ -47,22 +46,18 @@ impl SimilarityQuery {
             distance_threshold: None,
         }
     }
-
     pub fn with_distance(mut self, distance: DistanceMetric) -> Self {
         self.distance = distance;
         self
     }
-
     pub fn with_filter(mut self, filter: Filter) -> Self {
         self.filter = Some(filter);
         self
     }
-
     pub fn with_probes(mut self, n_probes: usize) -> Self {
         self.n_probes = Some(n_probes);
         self
     }
-
     pub fn with_threshold(mut self, threshold: f32) -> Self {
         self.distance_threshold = Some(threshold);
         self
@@ -86,14 +81,12 @@ impl SimilarityResult {
             metadata: None,
         }
     }
-
     pub fn with_metric(id: VectorId, distance: f32, metric: DistanceMetric) -> Self {
         let score = match metric {
             DistanceMetric::Cosine => 1.0 - distance,
             DistanceMetric::InnerProduct => -distance,
             DistanceMetric::L2 => 1.0 / (1.0 + distance),
         };
-
         Self {
             id,
             distance,
@@ -101,7 +94,6 @@ impl SimilarityResult {
             metadata: None,
         }
     }
-
     pub fn with_metadata(mut self, metadata: HashMap<String, Value>) -> Self {
         self.metadata = Some(metadata);
         self
@@ -127,7 +119,6 @@ impl SimilarityResultSet {
             search_time_us: 0,
         }
     }
-
     pub fn from_results(
         results: Vec<SearchResult>,
         dimension: usize,
@@ -137,7 +128,6 @@ impl SimilarityResultSet {
             .into_iter()
             .map(|r| SimilarityResult::with_metric(r.id, r.distance, distance))
             .collect();
-
         Self {
             results: similarity_results,
             dimension,
@@ -146,26 +136,21 @@ impl SimilarityResultSet {
             search_time_us: 0,
         }
     }
-
     pub fn len(&self) -> usize {
         self.results.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.results.is_empty()
     }
-
     pub fn top_ids(&self, k: usize) -> Vec<VectorId> {
         self.results.iter().take(k).map(|r| r.id).collect()
     }
-
     pub fn above_score(&self, threshold: f32) -> Vec<&SimilarityResult> {
         self.results
             .iter()
             .filter(|r| r.score >= threshold)
             .collect()
     }
-
     pub fn apply_limits(mut self, limits: QueryLimits) -> Self {
         self.results = limits.apply(self.results);
         self
@@ -174,22 +159,16 @@ impl SimilarityResultSet {
 
 pub trait VectorIndex: Send + Sync {
     fn search(&self, query: &DenseVector, k: usize) -> Vec<SearchResult>;
-
     fn search_with_params(
         &self,
         query: &DenseVector,
         k: usize,
         n_probes: Option<usize>,
     ) -> Vec<SearchResult>;
-
     fn get(&self, id: VectorId) -> Option<DenseVector>;
-
     fn dimension(&self) -> usize;
-
     fn distance_metric(&self) -> DistanceMetric;
-
     fn len(&self) -> usize;
-
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -199,7 +178,6 @@ impl VectorIndex for VectorCollection {
     fn search(&self, query: &DenseVector, k: usize) -> Vec<SearchResult> {
         VectorCollection::search(self, query.as_slice(), k)
     }
-
     fn search_with_params(
         &self,
         query: &DenseVector,
@@ -208,19 +186,15 @@ impl VectorIndex for VectorCollection {
     ) -> Vec<SearchResult> {
         VectorCollection::search(self, query.as_slice(), k)
     }
-
     fn get(&self, id: VectorId) -> Option<DenseVector> {
         VectorCollection::get(self, id).map(|vec| DenseVector::new(vec.clone()))
     }
-
     fn dimension(&self) -> usize {
         self.dimension
     }
-
     fn distance_metric(&self) -> DistanceMetric {
         self.metric
     }
-
     fn len(&self) -> usize {
         self.len()
     }
@@ -241,14 +215,11 @@ pub fn execute_similarity_search(
     } else {
         index.search_with_params(&query.vector, query.k, query.n_probes)
     };
-
     let search_time = start.elapsed().as_micros() as u64;
-
     let mut result_set =
         SimilarityResultSet::from_results(results, index.dimension(), index.distance_metric());
     result_set.search_time_us = search_time;
     result_set.vectors_searched = Some(index.len());
-
     result_set
 }
 
@@ -283,9 +254,7 @@ where
             result
         })
         .collect();
-
     let search_time = start.elapsed().as_micros() as u64;
-
     SimilarityResultSet {
         results,
         dimension: index.dimension(),
@@ -298,7 +267,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn create_test_index() -> VectorCollection {
         let mut collection = VectorCollection::new("test", 3).with_metric(DistanceMetric::Cosine);
         let _ = collection.insert(vec![1.0, 0.0, 0.0], None);
@@ -306,22 +274,17 @@ mod tests {
         let _ = collection.insert(vec![0.0, 0.0, 1.0], None);
         let _ = collection.insert(vec![0.7, 0.7, 0.0], None);
         let _ = collection.insert(vec![0.5, 0.5, 0.7], None);
-
         collection
     }
-
     #[test]
     fn test_similarity_query_basic() {
         let index = create_test_index();
-
         let query = SimilarityQuery::new(DenseVector::new(vec![1.0, 0.0, 0.0]), 3);
         let results = execute_similarity_search(&index, &query);
-
         assert_eq!(results.len(), 3);
         assert_eq!(results.results[0].id, 0);
         assert!(results.results[0].distance < 0.01);
     }
-
     #[test]
     fn test_similarity_result_score() {
         let result = SimilarityResult::with_metric(1, 0.0, DistanceMetric::Cosine);
@@ -329,45 +292,35 @@ mod tests {
         let result = SimilarityResult::with_metric(1, 1.0, DistanceMetric::Cosine);
         assert!(result.score < 0.01);
     }
-
     #[test]
     fn test_similarity_result_set_top_ids() {
         let index = create_test_index();
-
         let query = SimilarityQuery::new(DenseVector::new(vec![1.0, 0.0, 0.0]), 5);
         let results = execute_similarity_search(&index, &query);
-
         let top3 = results.top_ids(3);
         assert_eq!(top3.len(), 3);
         assert_eq!(top3[0], 0);
     }
-
     #[test]
     fn test_similarity_threshold() {
         let index = create_test_index();
         let query =
             SimilarityQuery::new(DenseVector::new(vec![1.0, 0.0, 0.0]), 10).with_threshold(0.5);
-
         let results = execute_similarity_search(&index, &query);
         for result in &results.results {
             assert!(result.distance <= 0.5);
         }
     }
-
     #[test]
     fn test_vector_index_trait() {
         let index = create_test_index();
-
         let index_ref: &dyn VectorIndex = &index;
-
         assert_eq!(index_ref.dimension(), 3);
         assert_eq!(index_ref.len(), 5);
         assert!(!index_ref.is_empty());
-
         let vec = index_ref.get(0).unwrap();
         assert_eq!(vec.as_slice(), &[1.0, 0.0, 0.0]);
     }
-
     #[test]
     fn test_above_score_filter() {
         let results = SimilarityResultSet {
@@ -381,24 +334,20 @@ mod tests {
             vectors_searched: Some(100),
             search_time_us: 100,
         };
-
         let above_05 = results.above_score(0.5);
         assert_eq!(above_05.len(), 2);
     }
-
     #[test]
     fn test_similarity_query_builder() {
         let query = SimilarityQuery::new(DenseVector::new(vec![1.0, 0.0, 0.0]), 10)
             .with_distance(DistanceMetric::L2)
             .with_probes(5)
             .with_threshold(1.0);
-
         assert_eq!(query.k, 10);
         assert_eq!(query.distance, DistanceMetric::L2);
         assert_eq!(query.n_probes, Some(5));
         assert_eq!(query.distance_threshold, Some(1.0));
     }
-
     #[test]
     fn test_hybrid_search_with_filter() {
         let index = create_test_index();
@@ -436,11 +385,9 @@ mod tests {
         ]
         .into_iter()
         .collect();
-
         let filter = Filter::eq("category", Value::text("A".to_string()));
         let query = SimilarityQuery::new(DenseVector::new(vec![1.0, 0.0, 0.0]), 5)
             .with_filter(filter.clone());
-
         let results = execute_hybrid_search(
             &index,
             &query,
@@ -460,7 +407,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn test_apply_limits() {
         let results = SimilarityResultSet {
@@ -472,7 +418,6 @@ mod tests {
             vectors_searched: Some(100),
             search_time_us: 100,
         };
-
         let limited = results.apply_limits(QueryLimits::none().offset(2).limit(3));
         assert_eq!(limited.len(), 3);
         assert_eq!(limited.results[0].id, 2);

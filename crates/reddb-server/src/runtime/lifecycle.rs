@@ -23,7 +23,6 @@ impl Phase {
             _ => Phase::Stopped,
         }
     }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Phase::Starting => "starting",
@@ -33,11 +32,9 @@ impl Phase {
             Phase::Stopped => "stopped",
         }
     }
-
     pub fn accepts_writes(self) -> bool {
         matches!(self, Phase::Ready)
     }
-
     pub fn accepts_queries(self) -> bool {
         matches!(self, Phase::Ready | Phase::Draining)
     }
@@ -136,7 +133,6 @@ impl Lifecycle {
             report: RwLock::new(LifecycleReport::default()),
         }
     }
-
     pub fn mark_restore_started(&self) {
         let _ = self.restore_started_at_ms.compare_exchange(
             0,
@@ -185,7 +181,6 @@ impl Lifecycle {
             Ordering::Acquire,
         );
     }
-
     pub fn set_restore_started_at_ms(&self, ms: u64) {
         let _ =
             self.restore_started_at_ms
@@ -212,7 +207,6 @@ impl Lifecycle {
             Ordering::Acquire,
         );
     }
-
     pub fn cold_start_phases(&self) -> ColdStartPhases {
         ColdStartPhases {
             started_at_ms: self.started_at_ms,
@@ -225,34 +219,27 @@ impl Lifecycle {
             ready_at_ms: self.ready_at_ms.load(Ordering::Acquire),
         }
     }
-
     pub fn phase(&self) -> Phase {
         Phase::from_u8(self.phase.load(Ordering::Acquire))
     }
-
     pub fn started_at_ms(&self) -> u64 {
         self.started_at_ms
     }
-
     pub fn ready_at_ms(&self) -> Option<u64> {
         match self.ready_at_ms.load(Ordering::Acquire) {
             0 => None,
             v => Some(v),
         }
     }
-
     pub fn not_ready_reason(&self) -> Option<String> {
         self.report.read().not_ready_reason.clone()
     }
-
     pub fn shutdown_report(&self) -> Option<ShutdownReport> {
         self.report.read().shutdown.clone()
     }
-
     pub fn set_starting_reason(&self, reason: impl Into<String>) {
         self.report.write().not_ready_reason = Some(reason.into());
     }
-
     pub fn mark_ready(&self) -> bool {
         let prev = self
             .phase
@@ -269,7 +256,6 @@ impl Lifecycle {
         }
         prev
     }
-
     pub fn mark_draining(&self) {
         let _ = self.phase.compare_exchange(
             Phase::Ready as u8,
@@ -278,7 +264,6 @@ impl Lifecycle {
             Ordering::Acquire,
         );
     }
-
     pub fn begin_shutdown(&self) -> bool {
         loop {
             let current = self.phase.load(Ordering::Acquire);
@@ -302,7 +287,6 @@ impl Lifecycle {
             }
         }
     }
-
     pub fn finish_shutdown(&self, report: ShutdownReport) {
         self.report.write().shutdown = Some(report);
         self.phase.store(Phase::Stopped as u8, Ordering::Release);

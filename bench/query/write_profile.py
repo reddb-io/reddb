@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Count sync syscalls around checked writes; traced timings are not capacity measurements."""
-
 import argparse
 import collections
 import json
@@ -8,10 +7,8 @@ import re
 import sys
 import time
 from pathlib import Path
-
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kv"))
 from local_matrix import command, inspect
-
 def parse_trace(text):
     pending = {}
     calls = []
@@ -42,7 +39,6 @@ def parse_trace(text):
         elif "fsync(" in body or "fdatasync(" in body or "resumed>" in body:
             unmatched.append(line)
     return {"calls": calls, "pending": pending, "unmatched": unmatched}
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", default="reddb-write-profile-20261020")
@@ -58,7 +54,6 @@ def main():
               "engine_revision": args.engine_revision,
               "binary_sha256": args.binary_sha256,
               "started_unix_ms": int(time.time() * 1000)}
-
     def ready():
         code = ("import sys;sys.path.insert(0,'/bench/kv');from compare import RedClient;"
                 f"c=RedClient('{args.server}',5000,'probe');print(c.request('GET','/health/live'));c.close()")
@@ -69,7 +64,6 @@ def main():
             except RuntimeError:
                 time.sleep(1)
         raise RuntimeError("profiling server not ready")
-
     def run(name, operation="get", workers=1, *extra):
         return command("docker", "exec", args.client, "python", "/bench/kv/compare.py",
                        "--engine", "reddb-rest", "--host", args.server, "--port", "5000",
@@ -77,7 +71,6 @@ def main():
                        "--rounds", "1", "--warmup", "0", "--profile", "strace",
                        "--workers", str(workers), "--operation", operation,
                        "--out", "/results/" + name + ".json", *extra, timeout=180)
-
     try:
         command("docker", "start", args.client, args.server)
         ready()
@@ -136,6 +129,5 @@ def main():
         result["finished_unix_ms"] = int(time.time() * 1000)
         filename = "write-profile-stacks.json" if args.stack_traces else "write-profile.json"
         (args.out / filename).write_bytes((json.dumps(result, indent=2) + "\n").encode())
-
 if __name__ == "__main__":
     main()

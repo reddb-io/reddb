@@ -55,9 +55,7 @@ impl SubBatchSender for AiTransportSender {
             let http_req = AiHttpRequest::post_json(request.provider.as_str(), url, payload)
                 .model(request.model.clone())
                 .header("authorization", format!("Bearer {}", request.api_key));
-
             let response = self.transport.request(http_req).await?;
-
             let parsed = crate::ai::parse_embedding_response(&response.body).map_err(|msg| {
                 AiTransportError {
                     provider: request.provider.clone(),
@@ -67,7 +65,6 @@ impl SubBatchSender for AiTransportSender {
                     message: msg,
                 }
             })?;
-
             Ok(SubBatchResponse {
                 embeddings: parsed.embeddings,
                 model: parsed.model,
@@ -100,14 +97,12 @@ impl AiBatchClient<AiTransportSender> {
             audit_log: None,
         }
     }
-
     pub fn from_runtime(runtime: &crate::runtime::RedDBRuntime) -> Self {
         use crate::runtime::ai::dedup_cache::{
             CONFIG_DEDUP_ENABLED, CONFIG_DEDUP_LRU_SIZE, CONFIG_DEDUP_TTL_MS,
         };
         use crate::runtime::ai::text_chunker::{CONFIG_CHUNK_MODE, CONFIG_MAX_TOKENS};
         use std::time::Duration;
-
         let transport = AiTransport::from_runtime(runtime);
         let dedup_enabled = runtime.config_bool(CONFIG_DEDUP_ENABLED, false);
         let dedup_cache = if dedup_enabled {
@@ -123,7 +118,6 @@ impl AiBatchClient<AiTransportSender> {
         };
         let chunk_mode = ChunkMode::from_str(&runtime.config_string(CONFIG_CHUNK_MODE, "single"));
         let max_tokens = runtime.config_u64(CONFIG_MAX_TOKENS, DEFAULT_MAX_TOKENS as u64) as usize;
-
         Self {
             sender: AiTransportSender { transport },
             max_batch_size_override: None,
@@ -146,32 +140,26 @@ impl<S: SubBatchSender> AiBatchClient<S> {
             audit_log: None,
         }
     }
-
     pub fn with_max_batch_size(mut self, size: usize) -> Self {
         self.max_batch_size_override = Some(size.max(1));
         self
     }
-
     pub fn with_dedup_cache(mut self, cache: Arc<EmbeddingDedupCache>) -> Self {
         self.dedup_cache = Some(cache);
         self
     }
-
     pub fn with_chunk_mode(mut self, mode: ChunkMode) -> Self {
         self.chunk_mode = mode;
         self
     }
-
     pub fn with_max_tokens(mut self, max: usize) -> Self {
         self.max_tokens = max.max(1);
         self
     }
-
     pub fn with_audit_log(mut self, audit_log: Arc<AuditLogger>) -> Self {
         self.audit_log = Some(audit_log);
         self
     }
-
     pub async fn embed_batch(
         &self,
         provider: &AiProvider,
@@ -188,7 +176,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
         )
         .await
     }
-
     pub async fn embed_batch_at(
         &self,
         provider: &AiProvider,
@@ -200,7 +187,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
         if texts.is_empty() {
             return Ok(vec![]);
         }
-
         let max_batch = self
             .max_batch_size_override
             .unwrap_or_else(|| default_max_batch_size(provider));
@@ -226,7 +212,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
             std::collections::HashMap::new();
         let mut unique_texts_to_embed: Vec<String> = Vec::new();
         let mut pos_to_unique: Vec<Option<usize>> = vec![None; texts.len()];
-
         for (i, text) in chunked_texts.iter().enumerate() {
             if text.trim().is_empty() {
                 result[i] = Some(vec![]);
@@ -250,7 +235,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
             pos_to_unique[i] = Some(unique_idx);
         }
         let mut unique_embeddings: Vec<Vec<f32>> = vec![vec![]; unique_texts_to_embed.len()];
-
         for chunk in unique_texts_to_embed.chunks(max_batch) {
             crate::runtime::ai::metrics::record_batch_size(provider.token(), chunk.len());
             let chunk_start = {
@@ -258,7 +242,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
                 let ptr = chunk.as_ptr();
                 (ptr as usize - base as usize) / std::mem::size_of::<String>()
             };
-
             let request = SubBatchRequest {
                 provider: provider.token().to_string(),
                 api_key: api_key.to_string(),
@@ -266,7 +249,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
                 model: model.to_string(),
                 inputs: chunk.to_vec(),
             };
-
             let response = match self.sender.send(request).await {
                 Ok(response) => response,
                 Err(err) => {
@@ -293,7 +275,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
                 token_metric,
             );
             let embeddings = response.embeddings;
-
             if embeddings.len() != chunk.len() {
                 let err = AiTransportError {
                     provider: provider.token().to_string(),
@@ -309,7 +290,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
                 self.record_error_audit(provider.token(), &err);
                 return Err(err);
             }
-
             for (j, embedding) in embeddings.into_iter().enumerate() {
                 let unique_idx = chunk_start + j;
                 if let Some(cache) = &self.dedup_cache {
@@ -327,7 +307,6 @@ impl<S: SubBatchSender> AiBatchClient<S> {
                 result[i] = Some(unique_embeddings[unique_idx].clone());
             }
         }
-
         self.record_batch_audit(BatchAudit {
             provider: provider.token(),
             model,
@@ -340,10 +319,8 @@ impl<S: SubBatchSender> AiBatchClient<S> {
             total_wait_ms,
             prompt_tokens: prompt_tokens_total,
         });
-
         Ok(result.into_iter().map(|v| v.unwrap_or_default()).collect())
     }
-
     fn record_batch_audit(&self, audit: BatchAudit<'_>) {
         tracing::info!(
             target: "reddb::developer",
@@ -357,57 +334,28 @@ impl<S: SubBatchSender> AiBatchClient<S> {
             chunked = audit.chunked,
             "ai embedding batch completed"
         );
-
         let Some(audit_log) = &self.audit_log else {
             return;
         };
-        let mut details = Map::new();
-        details.insert(
-            "provider".to_string(),
-            JsonValue::String(audit.provider.to_string()),
-        );
-        details.insert(
-            "model".to_string(),
-            JsonValue::String(audit.model.to_string()),
-        );
-        details.insert(
-            "batch_size".to_string(),
-            JsonValue::Number(audit.batch_size as f64),
-        );
-        details.insert(
-            "total_tokens".to_string(),
-            JsonValue::Number(audit.total_tokens as f64),
-        );
-        details.insert(
-            "duration_ms".to_string(),
-            JsonValue::Number(audit.duration_ms as f64),
-        );
-        details.insert(
-            "retries".to_string(),
-            JsonValue::Number(audit.retries as f64),
-        );
-        details.insert(
-            "dedup_hits".to_string(),
-            JsonValue::Number(audit.dedup_hits as f64),
-        );
-        details.insert("chunked".to_string(), JsonValue::Bool(audit.chunked));
-        details.insert(
-            "total_wait_ms".to_string(),
-            JsonValue::Number(audit.total_wait_ms as f64),
-        );
-        details.insert(
-            "prompt_tokens".to_string(),
-            JsonValue::Number(audit.prompt_tokens as f64),
-        );
         audit_log.record(
             "ai/embedding_batch",
             "system",
             audit.provider,
             "ok",
-            JsonValue::Object(details),
+            crate::json!({
+                "provider": audit.provider.to_string(),
+                "model": audit.model.to_string(),
+                "batch_size": audit.batch_size as f64,
+                "total_tokens": audit.total_tokens as f64,
+                "duration_ms": audit.duration_ms as f64,
+                "retries": audit.retries as f64,
+                "dedup_hits": audit.dedup_hits as f64,
+                "chunked": audit.chunked,
+                "total_wait_ms": audit.total_wait_ms as f64,
+                "prompt_tokens": audit.prompt_tokens as f64,
+            }),
         );
     }
-
     fn record_error_audit(&self, provider: &str, err: &AiTransportError) {
         tracing::warn!(
             target: "reddb::developer",
@@ -417,35 +365,22 @@ impl<S: SubBatchSender> AiBatchClient<S> {
             total_wait_ms = err.total_wait_ms,
             "ai embedding provider error"
         );
-
         let Some(audit_log) = &self.audit_log else {
             return;
         };
-        let mut details = Map::new();
-        details.insert(
-            "provider".to_string(),
-            JsonValue::String(provider.to_string()),
-        );
-        details.insert(
-            "status_code".to_string(),
-            err.status_code
-                .map(|status| JsonValue::Number(status as f64))
-                .unwrap_or(JsonValue::Null),
-        );
-        details.insert(
-            "attempt_count".to_string(),
-            JsonValue::Number(err.attempt_count as f64),
-        );
-        details.insert(
-            "total_wait_ms".to_string(),
-            JsonValue::Number(err.total_wait_ms as f64),
-        );
         audit_log.record(
             "ai/embedding_error",
             "system",
             provider,
             "error",
-            JsonValue::Object(details),
+            crate::json!({
+                "provider": provider.to_string(),
+                "status_code": err.status_code
+                    .map(|status| JsonValue::Number(status as f64))
+                    .unwrap_or(JsonValue::Null),
+                "attempt_count": err.attempt_count as f64,
+                "total_wait_ms": err.total_wait_ms as f64,
+            }),
         );
     }
 }
@@ -488,12 +423,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
-
     struct MockSender {
         call_count: Arc<AtomicUsize>,
         dims: usize,
     }
-
     impl SubBatchSender for MockSender {
         fn send(
             &self,
@@ -514,7 +447,6 @@ mod tests {
             }
         }
     }
-
     fn mock_client(dims: usize) -> (AiBatchClient<MockSender>, Arc<AtomicUsize>) {
         let counter = Arc::new(AtomicUsize::new(0));
         let client = AiBatchClient::with_sender(MockSender {
@@ -523,7 +455,6 @@ mod tests {
         });
         (client, counter)
     }
-
     #[tokio::test]
     async fn embed_three_texts_returns_three_vectors() {
         let (client, _) = mock_client(3);
@@ -539,7 +470,6 @@ mod tests {
         assert_eq!(result.len(), 3);
         assert!(result.iter().all(|v| v.len() == 3));
     }
-
     #[tokio::test]
     async fn embed_empty_input_zero_requests() {
         let (client, counter) = mock_client(3);
@@ -550,7 +480,6 @@ mod tests {
         assert!(result.is_empty());
         assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
-
     #[tokio::test]
     async fn embed_1000_inputs_single_request_openai() {
         let (client, counter) = mock_client(4);
@@ -562,7 +491,6 @@ mod tests {
         assert_eq!(result.len(), 1000);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
-
     #[tokio::test]
     async fn embed_splits_when_over_max_batch() {
         let (client, counter) = mock_client(2);
@@ -575,7 +503,6 @@ mod tests {
         assert_eq!(result.len(), 7);
         assert_eq!(counter.load(Ordering::SeqCst), 3);
     }
-
     #[tokio::test]
     async fn embed_records_batch_size_and_token_metrics() {
         let (client, _) = mock_client(2);
@@ -590,23 +517,16 @@ mod tests {
             )
             .await
             .unwrap();
-
         let mut body = String::new();
         crate::runtime::ai::metrics::render_ai_metrics(&mut body);
-        assert!(
-            body.contains(
-                "reddb_ai_embedding_batch_size_count{provider=\"test_batch_metrics_provider\"} 2"
-            ),
-            "{body}"
-        );
+        assert!(body.contains(
+            "reddb_ai_embedding_batch_size_count{provider=\"test_batch_metrics_provider\"} 2"
+        ));
         assert!(
             body.contains(
                 "reddb_ai_text_tokens_total{provider=\"test_batch_metrics_provider\",model=\"test-batch-metrics-model\"} 6"
-            ),
-            "{body}"
-        );
+            ));
     }
-
     #[tokio::test]
     async fn embed_empty_strings_skipped_positions_preserved() {
         let (client, counter) = mock_client(2);
@@ -621,17 +541,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.len(), 4);
-        assert!(result[0].is_empty(), "empty string → empty vec");
-        assert_eq!(result[1].len(), 2, "hello → embedding");
-        assert!(result[2].is_empty(), "whitespace-only → empty vec");
-        assert_eq!(result[3].len(), 2, "world → embedding");
+        assert!(result[0].is_empty());
+        assert_eq!(result[1].len(), 2);
+        assert!(result[2].is_empty());
+        assert_eq!(result[3].len(), 2);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }
-
     #[tokio::test]
     async fn embed_error_propagated() {
         struct ErrorSender;
-
         impl SubBatchSender for ErrorSender {
             fn send(
                 &self,
@@ -649,7 +567,6 @@ mod tests {
                 }
             }
         }
-
         let client = AiBatchClient::with_sender(ErrorSender);
         let err = client
             .embed_batch(
@@ -663,7 +580,6 @@ mod tests {
         assert_eq!(err.status_code, Some(500));
         assert_eq!(err.attempt_count, 3);
     }
-
     #[tokio::test]
     async fn embed_writes_structured_audit_line_when_logger_attached() {
         let (client, _) = mock_client(2);
@@ -671,7 +587,6 @@ mod tests {
         let audit_path = dir.path().join(".audit.log");
         let audit_log = Arc::new(AuditLogger::with_max_bytes(audit_path, 1024 * 1024));
         let provider = AiProvider::Custom("test_audit_provider".to_string());
-
         let _ = client
             .with_audit_log(Arc::clone(&audit_log))
             .embed_batch(
@@ -682,29 +597,23 @@ mod tests {
             )
             .await
             .unwrap();
-
         assert!(audit_log.wait_idle(Duration::from_secs(2)));
         let body = std::fs::read_to_string(audit_log.path()).unwrap();
-        assert!(body.contains("\"action\":\"ai/embedding_batch\""), "{body}");
-        assert!(
-            body.contains("\"provider\":\"test_audit_provider\""),
-            "{body}"
-        );
-        assert!(body.contains("\"model\":\"test-audit-model\""), "{body}");
-        assert!(body.contains("\"batch_size\":2"), "{body}");
-        assert!(body.contains("\"total_tokens\":2"), "{body}");
-        assert!(body.contains("\"duration_ms\""), "{body}");
-        assert!(body.contains("\"retries\":0"), "{body}");
-        assert!(body.contains("\"dedup_hits\":0"), "{body}");
-        assert!(body.contains("\"chunked\":false"), "{body}");
+        assert!(body.contains("\"action\":\"ai/embedding_batch\""));
+        assert!(body.contains("\"provider\":\"test_audit_provider\""));
+        assert!(body.contains("\"model\":\"test-audit-model\""));
+        assert!(body.contains("\"batch_size\":2"));
+        assert!(body.contains("\"total_tokens\":2"));
+        assert!(body.contains("\"duration_ms\""));
+        assert!(body.contains("\"retries\":0"));
+        assert!(body.contains("\"dedup_hits\":0"));
+        assert!(body.contains("\"chunked\":false"));
     }
-
     #[tokio::test]
     async fn embed_order_preserved_across_batches() {
         struct BatchNumberSender {
             call_count: Arc<AtomicUsize>,
         }
-
         impl SubBatchSender for BatchNumberSender {
             fn send(
                 &self,
@@ -725,7 +634,6 @@ mod tests {
                 }
             }
         }
-
         let counter = Arc::new(AtomicUsize::new(0));
         let client = AiBatchClient::with_sender(BatchNumberSender {
             call_count: Arc::clone(&counter),
@@ -736,7 +644,6 @@ mod tests {
             .embed_batch(&AiProvider::OpenAi, "model", "key", texts)
             .await
             .unwrap();
-
         assert_eq!(result.len(), 5);
         assert_eq!(counter.load(Ordering::SeqCst), 2);
         assert_eq!(result[0], vec![0.0]);
@@ -745,17 +652,14 @@ mod tests {
         assert_eq!(result[3], vec![1.0]);
         assert_eq!(result[4], vec![1.0]);
     }
-
     #[tokio::test]
     async fn default_max_batch_size_openai_is_2048() {
         assert_eq!(default_max_batch_size(&AiProvider::OpenAi), 2048);
     }
-
     #[tokio::test]
     async fn default_max_batch_size_ollama_is_256() {
         assert_eq!(default_max_batch_size(&AiProvider::Ollama), 256);
     }
-
     #[tokio::test]
     async fn dedup_cache_never_reuses_vectors_across_connections_or_models() {
         let (client, counter) = mock_client(2);
@@ -806,32 +710,24 @@ mod tests {
                         vec!["same text".to_string()],
                     )
                     .await
-                    .expect("embedding");
-                assert_eq!(
-                    counter.load(Ordering::SeqCst),
-                    index + 1,
-                    "new connection misses, same connection hits"
-                );
+                    .expect("");
+                assert_eq!(counter.load(Ordering::SeqCst), index + 1);
             }
         }
     }
-
     #[tokio::test]
     async fn dedup_on_1000_inputs_10_unique_sends_10_to_provider() {
         let (base_client, counter) = mock_client(4);
         let cache = Arc::new(EmbeddingDedupCache::new(1024, Duration::from_secs(60)));
         let client = base_client.with_dedup_cache(Arc::clone(&cache));
-
         let unique: Vec<String> = (0..10).map(|i| format!("unique text {i}")).collect();
         let texts: Vec<String> = (0..1000).map(|i| unique[i % 10].clone()).collect();
-
         let result = client
             .embed_batch(&AiProvider::OpenAi, "model", "key", texts.clone())
             .await
             .unwrap();
-
         assert_eq!(result.len(), 1000);
-        assert_eq!(counter.load(Ordering::SeqCst), 1, "1 sub-batch request");
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
         assert_eq!(cache.misses(), 1000);
         assert_eq!(cache.hits(), 0);
         let result2 = client
@@ -839,14 +735,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result2.len(), 1000);
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            1,
-            "still 1 provider request total"
-        );
-        assert_eq!(cache.hits(), 1000, "all 1000 hit cache on second call");
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.hits(), 1000);
     }
-
     #[tokio::test]
     async fn dedup_off_by_default_all_texts_sent() {
         let (client, counter) = mock_client(4);
@@ -862,18 +753,15 @@ mod tests {
             .unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
-
     #[tokio::test]
     async fn chunker_long_text_truncated_to_first_chunk_single_mode() {
         let (base_client, counter) = mock_client(2);
         let client = base_client.with_max_tokens(10);
-
         let long_text = "a".repeat(200);
         let result = client
             .embed_batch(&AiProvider::OpenAi, "model", "key", vec![long_text])
             .await
             .unwrap();
-
         assert_eq!(result.len(), 1);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
     }

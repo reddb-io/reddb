@@ -95,20 +95,17 @@ fn measure(
             }
             for row in &result.result.records {
                 let Some(Value::Integer(id)) = row.get("id") else {
-                    panic!("unexpected job ID {row:?}")
+                    panic!("{row:?}")
                 };
                 let Some(Value::TimestampMs(at) | Value::BigInt(at) | Value::Integer(at)) =
                     row.get("at_time")
                 else {
-                    panic!("unexpected start {row:?}")
+                    panic!("{row:?}")
                 };
                 answers[index].push((*id, *at));
             }
         }
-        assert_eq!(
-            answers[0], answers[1],
-            "strategies must return the same ordered occurrences"
-        );
+        assert_eq!(answers[0], answers[1]);
         count = answers[0].len();
     }
     let [rules, slots] = samples.each_mut().map(|sample| {
@@ -122,7 +119,7 @@ fn measure(
 #[ignore = "local SQL latency and logical index-entry measurement"]
 fn agenda_queries() {
     for dense in [false, true] {
-        let rt = RedDBRuntime::in_memory().expect("memory runtime");
+        let rt = RedDBRuntime::in_memory().expect("");
         let slot_count = load(&rt, dense);
         println!(
             "dense={dense} rules={} slots={slot_count} rule_index_entries={} slot_index_entries={}",
@@ -171,7 +168,7 @@ fn agenda_queries() {
             assert_eq!(count, expected);
             let rules = rt
                 .execute_query(&format!("SELECT id FROM jobs {where_room}"))
-                .expect("count the input rows admitted by the resource filter")
+                .expect("")
                 .result
                 .records
                 .len();

@@ -23,8 +23,7 @@ fn migrate_from_redis_help_declares_cli_status() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("run red migrate-from-redis --help");
-
+        .expect("");
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("red migrate-from-redis"));
@@ -50,13 +49,8 @@ fn migrate_from_redis_dry_run_validates_connectivity_without_writes() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("run red migrate-from-redis --dry-run");
-
-    assert!(
-        output.status.success(),
-        "dry-run failed; stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .expect("");
+    assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     let body: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(body["ok"], true);
@@ -85,8 +79,7 @@ fn migrate_from_redis_dual_write_mode_points_to_application_helper() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
-        .expect("run red migrate-from-redis --phase dual-write");
-
+        .expect("");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let body: serde_json::Value = serde_json::from_str(&stderr).unwrap();

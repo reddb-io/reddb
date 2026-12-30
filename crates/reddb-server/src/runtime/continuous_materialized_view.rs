@@ -1,7 +1,9 @@
 use crate::api::{RedDBError, RedDBResult};
 use crate::replication::cdc::ChangeRecord;
 use crate::storage::unified::entity::{EntityData, EntityId, EntityKind, RowData, UnifiedEntity};
+use crate::storage::unified::UnifiedStore;
 use reddb_types::Value;
+use std::collections::HashMap;
 
 pub const CATALOG_COLLECTION: &str = "red.materialized_view.definitions";
 
@@ -33,7 +35,7 @@ pub struct MaterializedViewDescriptor {
 
 impl MaterializedViewDescriptor {
     fn to_row_entity(&self) -> UnifiedEntity {
-        let mut named = std::collections::HashMap::new();
+        let mut named = HashMap::new();
         named.insert("name".to_string(), Value::text(self.name.clone()));
         named.insert(
             "source_sql".to_string(),
@@ -166,7 +168,7 @@ fn decode_row_with_schema(
 }
 
 pub(crate) fn persist_descriptor(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     descriptor: &MaterializedViewDescriptor,
 ) -> RedDBResult<()> {
     if is_saved(store, descriptor)? {
@@ -178,23 +180,21 @@ pub(crate) fn persist_descriptor(
     store
         .insert_auto(CATALOG_COLLECTION, entity)
         .map_err(|err| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "persist materialized-view descriptor {}: {err}",
                 descriptor.name
-            ))
+            )
         })?;
     Ok(())
 }
 
-pub(crate) fn remove_by_name(
-    store: &crate::storage::unified::UnifiedStore,
-    name: &str,
-) -> RedDBResult<()> {
+pub(crate) fn remove_by_name(store: &UnifiedStore, name: &str) -> RedDBResult<()> {
     remove_rows(store, name, |_, _, _| true)
 }
 
 fn remove_rows(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     name: &str,
     remove: impl Fn(EntityId, Option<&str>, bool) -> bool,
 ) -> RedDBResult<()> {
@@ -221,22 +221,19 @@ fn remove_rows(
             }
             true
         })
-        .map_err(|err| {
-            RedDBError::Internal(format!("scan materialized-view descriptors: {err}"))
-        })?;
+        .map_err(|err| crate::err!(Internal, "scan materialized-view descriptors: {err}"))?;
     for id in to_delete {
         store.delete(CATALOG_COLLECTION, id).map_err(|err| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "delete materialized-view descriptor row for {name}: {err}"
-            ))
+            )
         })?;
     }
     Ok(())
 }
 
-pub(crate) fn load_all(
-    store: &crate::storage::unified::UnifiedStore,
-) -> RedDBResult<Vec<MaterializedViewDescriptor>> {
+pub(crate) fn load_all(store: &UnifiedStore) -> RedDBResult<Vec<MaterializedViewDescriptor>> {
     let Some(manager) = store.get_collection(CATALOG_COLLECTION) else {
         return Ok(Vec::new());
     };
@@ -249,14 +246,12 @@ pub(crate) fn load_all(
             }
             true
         })
-        .map_err(|err| {
-            RedDBError::Internal(format!("load materialized-view descriptors: {err}"))
-        })?;
+        .map_err(|err| crate::err!(Internal, "load materialized-view descriptors: {err}"))?;
     Ok(descriptors)
 }
 
 pub(crate) fn load(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     name: &str,
 ) -> RedDBResult<Option<MaterializedViewDescriptor>> {
     let mut saved = load_all(store)?.into_iter();
@@ -264,7 +259,7 @@ pub(crate) fn load(
 }
 
 pub(crate) fn definition_saved_at(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     name: &str,
 ) -> RedDBResult<Option<(EntityId, u64)>> {
     let Some(manager) = store.get_collection(CATALOG_COLLECTION) else {
@@ -284,16 +279,11 @@ pub(crate) fn definition_saved_at(
             }
             true
         })
-        .map_err(|err| {
-            RedDBError::Internal(format!("load materialized-view descriptors: {err}"))
-        })?;
+        .map_err(|err| crate::err!(Internal, "load materialized-view descriptors: {err}"))?;
     Ok(newest)
 }
 
-fn is_saved(
-    store: &crate::storage::unified::UnifiedStore,
-    view: &MaterializedViewDescriptor,
-) -> RedDBResult<bool> {
+fn is_saved(store: &UnifiedStore, view: &MaterializedViewDescriptor) -> RedDBResult<bool> {
     let saved = load_all(store)?;
     Ok(saved
         .iter()
@@ -308,15 +298,16 @@ pub(crate) fn of_refresh(record: &ChangeRecord) -> RedDBResult<Option<Materializ
     ::serde_json::from_value(view.clone())
         .map(Some)
         .map_err(|error| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "read the definition of materialized view {}: {error}",
                 record.collection
-            ))
+            )
         })
 }
 
 pub(crate) fn rows_can_stay(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     view: &MaterializedViewDescriptor,
 ) -> RedDBResult<bool> {
     if load(store, &view.name)?.is_some() {
@@ -330,7 +321,7 @@ pub(crate) fn rows_can_stay(
 }
 
 pub(crate) fn follow_descriptor(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     view: &MaterializedViewDescriptor,
 ) -> RedDBResult<()> {
     if is_saved(store, view)? {
@@ -340,16 +331,17 @@ pub(crate) fn follow_descriptor(
     let saved = store
         .insert_auto(CATALOG_COLLECTION, view.to_row_entity())
         .map_err(|err| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "save the definition of materialized view {}: {err}",
                 view.name
-            ))
+            )
         })?;
     remove_rows(store, &view.name, |id, _, _| id != saved)
 }
 
 pub(crate) fn record_owner_tenant(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     name: &str,
     tenant: &str,
 ) -> RedDBResult<()> {
@@ -360,7 +352,7 @@ pub(crate) fn record_owner_tenant(
     {
         return Ok(());
     }
-    let named = std::collections::HashMap::from([
+    let named = HashMap::from([
         ("name".to_string(), Value::text(name)),
         ("owner_tenant".to_string(), Value::text(tenant)),
     ]);
@@ -380,15 +372,16 @@ pub(crate) fn record_owner_tenant(
             ),
         )
         .map_err(|err| {
-            RedDBError::Internal(format!(
+            crate::err!(
+                Internal,
                 "record the owner of materialized view {name}: {err}"
-            ))
+            )
         })?;
     Ok(())
 }
 
 pub(crate) fn forget_other_owners(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     name: &str,
     tenant: Option<&str>,
 ) -> RedDBResult<()> {
@@ -404,7 +397,7 @@ pub(crate) struct ViewOwnership {
 }
 
 pub(crate) fn view_ownership(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     names: Option<&[&str]>,
 ) -> RedDBResult<Vec<ViewOwnership>> {
     let Some(manager) = store
@@ -436,7 +429,7 @@ pub(crate) fn view_ownership(
             }
             true
         })
-        .map_err(|err| RedDBError::Internal(format!("scan materialized-view owners: {err}")))?;
+        .map_err(|err| crate::err!(Internal, "scan materialized-view owners: {err}"))?;
     Ok(found)
 }
 
@@ -452,7 +445,6 @@ fn field<'a>(row: &'a RowData, schema: Option<&Vec<String>>, name: &str) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn row_entity_roundtrips_through_decode() {
         let d = MaterializedViewDescriptor {
@@ -467,10 +459,9 @@ mod tests {
             )),
         };
         let entity = d.to_row_entity();
-        let back = decode_row(&entity).expect("decode");
+        let back = decode_row(&entity).expect("");
         assert_eq!(d, back);
     }
-
     #[test]
     fn null_options_decode_to_none() {
         let d = MaterializedViewDescriptor {
@@ -482,7 +473,7 @@ mod tests {
             owner: None,
         };
         let entity = d.to_row_entity();
-        let back = decode_row(&entity).expect("decode");
+        let back = decode_row(&entity).expect("");
         assert!(back.refresh_every_ms.is_none());
         assert!(back.retention_duration_ms.is_none());
     }

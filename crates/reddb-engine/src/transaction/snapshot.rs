@@ -54,7 +54,6 @@ impl<T> CachePadded<T> {
 
 impl<T> std::ops::Deref for CachePadded<T> {
     type Target = T;
-
     #[inline]
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -186,7 +185,6 @@ impl ClosedRows {
             self.dropped = newest.number;
         }
     }
-
     fn make_room(&mut self, more: usize, oldest_needed: impl Fn() -> Xid) {
         let wanted = self.entries.len() + more;
         if wanted <= CLOSED_ROWS_FREE.max(self.entries.capacity()) && wanted <= CLOSED_ROWS_MAX {
@@ -218,7 +216,6 @@ impl ManagerState {
                 .is_none_or(|scope| scope.contains(collection)),
         }
     }
-
     fn listed_since(&self, xid: Xid, collection: &str) -> ControlFlow<(), Option<Xid>> {
         let first = match (self.transactions.get(&xid), self.scopes.get(&xid)) {
             (Some(transaction), _) => transaction.changed.get(collection),
@@ -244,7 +241,6 @@ impl ManagerState {
             Some(_) => ControlFlow::Break(()),
         }
     }
-
     fn note_unlisted(&mut self, collection: &Arc<str>, number: Xid) {
         let newest = self
             .last_unlisted
@@ -252,7 +248,6 @@ impl ManagerState {
             .or_default();
         *newest = number.max(*newest);
     }
-
     fn may_have_changed(&self, xid: Xid) -> bool {
         match (self.transactions.get(&xid), self.scopes.get(&xid)) {
             (Some(transaction), _) => !transaction.changed.is_empty(),
@@ -260,21 +255,18 @@ impl ManagerState {
             _ => true,
         }
     }
-
     fn scoped_name(&self, collection: &str) -> Arc<str> {
         match self.last_scoped.get_key_value(collection) {
             Some((known, _)) => Arc::clone(known),
             None => Arc::from(collection),
         }
     }
-
     fn remember_scope(&mut self, xid: Xid, scope: WriterScope) {
         if self.scopes.len() == SCOPED_WRITER_HISTORY {
             self.scopes.pop_first();
         }
         self.scopes.insert(xid, scope);
     }
-
     fn finish_transaction(&mut self, xid: Xid) {
         if let Some(transaction) = self.transactions.remove(&xid) {
             self.remember_scope(xid, WriterScope::Many(transaction.changed));
@@ -348,7 +340,6 @@ impl SnapshotManager {
             self.active_wait_cv.notify_all();
         }
     }
-
     pub fn begin(&self) -> Xid {
         self.begin_inner(false, None)
     }
@@ -356,7 +347,6 @@ impl SnapshotManager {
     pub fn begin_cache_coherent_update(&self) -> Xid {
         self.begin_inner(true, None)
     }
-
     pub fn begin_in(&self, collection: &str) -> Xid {
         self.begin_inner(false, Some((collection, false)))
     }
@@ -364,7 +354,6 @@ impl SnapshotManager {
     pub fn begin_cache_coherent_update_in(&self, collection: &str) -> Xid {
         self.begin_inner(true, Some((collection, false)))
     }
-
     pub fn begin_listed_in(&self, collection: &str) -> Xid {
         self.begin_inner(false, Some((collection, true)))
     }
@@ -372,7 +361,6 @@ impl SnapshotManager {
     pub fn begin_cache_coherent_listed_in(&self, collection: &str) -> Xid {
         self.begin_inner(true, Some((collection, true)))
     }
-
     pub fn begin_transaction(&self) -> Xid {
         let mut state = self.state.write();
         let mut pool = self.autocommit_pool.lock();
@@ -390,15 +378,12 @@ impl SnapshotManager {
         self.visibility_revision.fetch_add(1, Ordering::Release);
         xid
     }
-
     pub fn will_change(&self, xid: Xid, collection: &str) {
         self.will_change_inner(xid, collection, false);
     }
-
     pub fn will_change_listed(&self, xid: Xid, collection: &str) {
         self.will_change_inner(xid, collection, true);
     }
-
     fn will_change_inner(&self, xid: Xid, collection: &str, listed: bool) {
         let known = |state: &ManagerState| {
             state.transactions.get(&xid).is_none_or(|transaction| {
@@ -442,7 +427,6 @@ impl SnapshotManager {
         }
         self.visibility_revision.fetch_add(1, Ordering::Release);
     }
-
     pub fn will_close<I>(&self, xid: Xid, collection: &str, rows: I)
     where
         I: IntoIterator<Item = ClosedVersion>,
@@ -473,7 +457,6 @@ impl SnapshotManager {
             version,
         }));
     }
-
     pub fn forget_closed(&self, collection: &str) {
         if let Some(list) = self.closed.read().get(collection) {
             let mut list = list.write();
@@ -481,7 +464,6 @@ impl SnapshotManager {
             list.dropped = self.next_xid.load(Ordering::Relaxed);
         }
     }
-
     pub fn closed_since(
         &self,
         snapshot: &Snapshot,
@@ -492,7 +474,6 @@ impl SnapshotManager {
         let closed = self.closed_by_others_since(snapshot, own, collection, max)?;
         Some(closed.into_iter().map(|(_, version)| version).collect())
     }
-
     pub fn closed_by_others_since(
         &self,
         snapshot: &Snapshot,
@@ -551,20 +532,16 @@ impl SnapshotManager {
         }
         Some(rows)
     }
-
     pub fn opened(&self) {
         self.opened_at
             .store(self.next_xid.load(Ordering::Relaxed), Ordering::Release);
     }
-
     pub fn closed_in_this_run(&self, xmax: Xid) -> bool {
         xmax >= self.opened_at.load(Ordering::Acquire) && !self.is_aborted(xmax)
     }
-
     pub fn counts_as_writer_of(&self, xid: Xid, collection: &str) -> bool {
         self.state.read().may_change(xid, collection)
     }
-
     fn begin_inner(&self, cache_coherent: bool, scope: Option<(&str, bool)>) -> Xid {
         let mut state = self.state.write();
         let mut pool = self.autocommit_pool.lock();
@@ -592,7 +569,6 @@ impl SnapshotManager {
         self.visibility_revision.fetch_add(1, Ordering::Release);
         xid
     }
-
     pub fn fresh_read_snapshot(&self) -> Snapshot {
         if self.active_count.load(Ordering::Relaxed) == 0 {
             let snap = self.fresh_read_snapshot_arc();
@@ -601,7 +577,6 @@ impl SnapshotManager {
         let state = self.state.read();
         self.fresh_read_snapshot_locked(&state)
     }
-
     pub fn fresh_read_snapshot_arc(&self) -> Arc<Snapshot> {
         if self.active_count.load(Ordering::Relaxed) == 0 {
             let vis = self.visibility_revision.load(Ordering::Acquire);
@@ -642,7 +617,6 @@ impl SnapshotManager {
         let state = self.state.read();
         Arc::new(self.fresh_read_snapshot_locked(&state))
     }
-
     pub fn fresh_snapshot_of_active(&self) -> Snapshot {
         let state = self.state.read();
         let mut pool = self.autocommit_pool.lock();
@@ -653,7 +627,6 @@ impl SnapshotManager {
             in_progress: state.active.iter().copied().collect(),
         }
     }
-
     fn fresh_read_snapshot_locked(&self, state: &ManagerState) -> Snapshot {
         let pool = self.autocommit_pool.lock();
         let xid = self.next_xid.load(Ordering::Relaxed).saturating_sub(1);
@@ -661,7 +634,6 @@ impl SnapshotManager {
         in_progress.extend(pool.next..pool.end);
         Snapshot { xid, in_progress }
     }
-
     pub fn snapshot_hides_writers(&self, snapshot: &Snapshot) -> bool {
         let pool = self.autocommit_pool.lock();
         snapshot
@@ -669,7 +641,6 @@ impl SnapshotManager {
             .iter()
             .any(|xid| !(pool.next..pool.end).contains(xid))
     }
-
     pub fn snapshot_hides_real_writers(&self, snapshot: &Snapshot) -> bool {
         if self.replays_changes.load(Ordering::Acquire) {
             return self.snapshot_hides_writers(snapshot);
@@ -681,7 +652,6 @@ impl SnapshotManager {
             .iter()
             .any(|xid| !pool.reserved(*xid) && state.may_have_changed(*xid))
     }
-
     pub fn real_writer_began_after(&self, snapshot: &Snapshot) -> bool {
         if self.replays_changes.load(Ordering::Acquire) {
             let current = self.fresh_read_snapshot();
@@ -691,7 +661,6 @@ impl SnapshotManager {
         }
         self.last_real_xid.load(Ordering::Acquire) > snapshot.xid
     }
-
     pub fn snapshot_hides_real_writers_of(&self, snapshot: &Snapshot, collection: &str) -> bool {
         if self.replays_changes.load(Ordering::Acquire) {
             return self.snapshot_hides_writers(snapshot);
@@ -703,7 +672,6 @@ impl SnapshotManager {
             .iter()
             .any(|xid| !pool.reserved(*xid) && state.may_change(*xid, collection))
     }
-
     pub fn await_real_writers_of(&self, collection: &str, wait: std::time::Duration) -> bool {
         let pending = || {
             let state = self.state.read();
@@ -722,11 +690,9 @@ impl SnapshotManager {
         };
         self.await_writers(wait, pending)
     }
-
     pub fn await_finished(&self, xid: Xid, wait: std::time::Duration) -> bool {
         self.await_writers(wait, || self.is_active(xid).then_some(false))
     }
-
     fn await_writers(&self, wait: std::time::Duration, pending: impl Fn() -> Option<bool>) -> bool {
         match pending() {
             None => return true,
@@ -741,7 +707,6 @@ impl SnapshotManager {
         }
         self.active_waiters.fetch_add(1, Ordering::AcqRel);
         let _guard = WaiterGuard(&self.active_waiters);
-
         let deadline = std::time::Instant::now() + wait;
         loop {
             let seq = *self.active_wait_mu.lock();
@@ -759,7 +724,6 @@ impl SnapshotManager {
             }
         }
     }
-
     pub fn real_writer_of_began_after(&self, snapshot: &Snapshot, collection: &str) -> bool {
         if self.replays_changes.load(Ordering::Acquire) {
             return self.real_writer_began_after(snapshot);
@@ -772,7 +736,6 @@ impl SnapshotManager {
                 .get(collection)
                 .is_some_and(|xid| *xid > snapshot.xid)
     }
-
     pub fn others_changed(
         &self,
         snapshot: &Snapshot,
@@ -813,28 +776,23 @@ impl SnapshotManager {
         }
         false
     }
-
     pub fn index_built(&self, collection: &str) {
         let xid = self.begin_in(collection);
         self.commit(xid);
     }
-
     pub fn allocate_replayed_xid(&self) -> Xid {
         self.replays_changes.store(true, Ordering::Release);
         self.allocate_committed_xid()
     }
-
     pub fn replays_changes(&self) -> bool {
         self.replays_changes.load(Ordering::Acquire)
     }
-
     pub fn fresh_retained_snapshot(self: &Arc<Self>) -> (Snapshot, SnapshotRetentionGuard) {
         let mut state = self.state.write();
         let snapshot = self.fresh_read_snapshot_locked(&state);
         let guard = self.retain_snapshot_locked(&snapshot, &mut state);
         (snapshot, guard)
     }
-
     pub fn retain_snapshot(
         self: &Arc<Self>,
         snapshot: Snapshot,
@@ -843,7 +801,6 @@ impl SnapshotManager {
         let guard = self.retain_snapshot_locked(&snapshot, &mut state);
         (snapshot, guard)
     }
-
     fn retain_snapshot_locked(
         self: &Arc<Self>,
         snapshot: &Snapshot,
@@ -860,7 +817,6 @@ impl SnapshotManager {
             horizon,
         }
     }
-
     pub fn snapshot(&self, xid: Xid) -> Snapshot {
         let mut state = self.state.write();
         let pool = self.autocommit_pool.lock();
@@ -877,7 +833,6 @@ impl SnapshotManager {
         }
         Snapshot { xid, in_progress }
     }
-
     pub fn commit(&self, xid: Xid) {
         let mut state = self.state.write();
         self.logged.lock().remove(&xid);
@@ -900,7 +855,6 @@ impl SnapshotManager {
             self.notify_active_waiters();
         }
     }
-
     pub fn allocate_committed_xid(&self) -> Xid {
         let mut pool = self.autocommit_pool.lock();
         if pool.next >= pool.end {
@@ -919,7 +873,6 @@ impl SnapshotManager {
         self.autocommit_issued.fetch_add(1, Ordering::Release);
         xid
     }
-
     pub fn rollback(&self, xid: Xid) {
         let mut state = self.state.write();
         self.logged.lock().remove(&xid);
@@ -951,18 +904,15 @@ impl SnapshotManager {
             self.notify_active_waiters();
         }
     }
-
     pub fn begin_serializable(&self, xid: Xid) {
         self.state.write().serializable.entry(xid).or_default();
     }
-
     pub fn record_serializable_read(&self, reader: Xid, collection: &str, logical_id: EntityId) {
         let mut state = self.state.write();
         if let Some(ssi) = state.serializable.get_mut(&reader) {
             ssi.read_set.insert((collection.to_string(), logical_id));
         }
     }
-
     pub fn record_serializable_vault_read(
         &self,
         reader: Xid,
@@ -978,7 +928,6 @@ impl SnapshotManager {
             ));
         }
     }
-
     pub fn serializable_vault_commit_would_be_dangerous(
         &self,
         writer: Xid,
@@ -1007,7 +956,6 @@ impl SnapshotManager {
             .collect();
         Self::serializable_readers_would_be_dangerous(&mut state, writer, readers)
     }
-
     pub fn serializable_commit_would_be_dangerous(
         &self,
         writer: Xid,
@@ -1016,12 +964,10 @@ impl SnapshotManager {
         if write_set.is_empty() {
             return false;
         }
-
         let mut state = self.state.write();
         if !state.serializable.contains_key(&writer) {
             return false;
         }
-
         let readers: Vec<Xid> = state
             .serializable
             .iter()
@@ -1033,10 +979,8 @@ impl SnapshotManager {
                 }
             })
             .collect();
-
         Self::serializable_readers_would_be_dangerous(&mut state, writer, readers)
     }
-
     fn serializable_readers_would_be_dangerous(
         state: &mut ManagerState,
         writer: Xid,
@@ -1050,7 +994,6 @@ impl SnapshotManager {
                 writer_state.incoming_rw.insert(reader);
             }
         }
-
         let Some(writer_state) = state.serializable.get(&writer) else {
             return false;
         };
@@ -1061,13 +1004,11 @@ impl SnapshotManager {
             .any(|xid| state.serializable.get(xid).is_some_and(|ssi| ssi.committed));
         has_incoming && has_outgoing_to_committed
     }
-
     fn prune_serializable_state(state: &mut ManagerState) {
         if state.active.is_empty() {
             state.serializable.clear();
         }
     }
-
     pub fn snapshot_covers_count(&self, snapshot: &Snapshot, min: Xid, max: Xid) -> bool {
         let affects_count = |xid: &Xid| (min..=max).contains(xid);
         max <= snapshot.xid
@@ -1082,26 +1023,21 @@ impl SnapshotManager {
         }
         self.state.read().aborted.contains(&xid)
     }
-
     pub fn note_undoing(&self, xid: Xid) {
         if self.is_active(xid) {
             self.undoing.lock().insert(xid);
         }
     }
-
     pub fn is_undone(&self, xid: Xid) -> bool {
         self.undoing.lock().contains(&xid) || self.is_aborted(xid)
     }
-
     pub fn note_logged(&self, xid: Xid) {
         self.logged.lock().insert(xid);
     }
-
     pub fn checkpoint_excluded_state(&self) -> (u64, HashSet<Xid>) {
         let (revision, excluded, _) = self.checkpoint_projection_state();
         (revision, excluded)
     }
-
     pub fn checkpoint_projection_state(&self) -> (u64, HashSet<Xid>, u64) {
         let state = self.state.read();
         let mut excluded = state.aborted.clone();
@@ -1121,7 +1057,6 @@ impl SnapshotManager {
         }
         self.state.read().active.contains(&xid)
     }
-
     pub fn try_autocommit_point_visible(&self, xmin: Xid, xmax: Xid) -> Option<bool> {
         if self.replays_changes.load(Ordering::Acquire) {
             return None;
@@ -1145,12 +1080,10 @@ impl SnapshotManager {
         }
         Some(true)
     }
-
     pub fn is_idle_for_point_read(&self) -> bool {
         !self.replays_changes.load(Ordering::Acquire)
             && self.active_count.load(Ordering::Acquire) == 0
     }
-
     pub fn record_contested_predecessor(&self, row: EntityId, epoch: Option<u64>, writer: Xid) {
         let mut state = self.state.write();
         if state.active.contains(&writer) {
@@ -1161,7 +1094,6 @@ impl SnapshotManager {
                 .insert((row, epoch));
         }
     }
-
     pub(super) fn hides_contested_predecessor(
         &self,
         row: EntityId,
@@ -1178,7 +1110,6 @@ impl SnapshotManager {
             })
         })
     }
-
     pub fn row_reserves_unique_key(&self, xmin: Xid, xmax: Xid, own_xids: &HashSet<Xid>) -> bool {
         if self.active_count.load(Ordering::SeqCst) == 0
             && self.aborted_count.load(Ordering::SeqCst) == 0
@@ -1197,7 +1128,6 @@ impl SnapshotManager {
         }
         !own_xids.contains(&xmax) && state.active.contains(&xmax)
     }
-
     pub fn oldest_active_xid(&self) -> Option<Xid> {
         if self.active_count.load(Ordering::Acquire) == 0 {
             return None;
@@ -1212,7 +1142,6 @@ impl SnapshotManager {
         let state = self.state.read();
         state.active.len() != state.cache_coherent_updates.len()
     }
-
     pub fn oldest_required_xid(&self) -> Option<Xid> {
         let state = self.state.read();
         state
@@ -1224,7 +1153,6 @@ impl SnapshotManager {
             .copied()
             .min()
     }
-
     pub fn oldest_live_required_xid(&self) -> Option<Xid> {
         let state = self.state.read();
         state
@@ -1235,15 +1163,12 @@ impl SnapshotManager {
             .copied()
             .min()
     }
-
     pub fn oldest_pinned_xid(&self) -> Option<Xid> {
         self.state.read().pinned.keys().copied().min()
     }
-
     pub fn peek_next_xid(&self) -> Xid {
         self.next_xid.load(Ordering::Relaxed)
     }
-
     pub fn observe_committed_xid(&self, xid: Xid) {
         if xid == XID_NONE {
             return;
@@ -1265,7 +1190,6 @@ impl SnapshotManager {
         }
         self.autocommit_issued.fetch_add(1, Ordering::Release);
     }
-
     pub fn prune_aborted(&self, below: Xid) {
         let mut state = self.state.write();
         let ManagerState {
@@ -1278,7 +1202,6 @@ impl SnapshotManager {
             self.visibility_revision.fetch_add(1, Ordering::Release);
         }
     }
-
     pub fn pin(&self, xid: Xid) {
         if xid == XID_NONE {
             return;
@@ -1286,7 +1209,6 @@ impl SnapshotManager {
         let mut state = self.state.write();
         *state.pinned.entry(xid).or_insert(0) += 1;
     }
-
     pub fn unpin(&self, xid: Xid) {
         if xid == XID_NONE {
             return;
@@ -1300,11 +1222,9 @@ impl SnapshotManager {
             }
         }
     }
-
     pub fn is_pinned(&self, xid: Xid) -> bool {
         self.state.read().pinned.contains_key(&xid)
     }
-
     pub fn pin_count(&self, xid: Xid) -> u32 {
         self.state.read().pinned.get(&xid).copied().unwrap_or(0)
     }
@@ -1319,7 +1239,6 @@ impl Default for SnapshotManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn xids_are_monotonic() {
         let m = SnapshotManager::new();
@@ -1328,7 +1247,6 @@ mod tests {
         let c = m.begin();
         assert!(a < b && b < c);
     }
-
     #[test]
     fn snapshot_excludes_concurrent_writers() {
         let m = SnapshotManager::new();
@@ -1338,20 +1256,17 @@ mod tests {
         assert!(snap.in_progress.contains(&writer));
         assert!(!snap.sees(writer, XID_NONE));
     }
-
     #[test]
     fn fresh_read_snapshot_sees_latest_committed_hides_active() {
         let m = SnapshotManager::new();
         let committed = m.begin();
         m.commit(committed);
         let active = m.begin();
-
         let snap = m.fresh_read_snapshot();
         assert!(snap.sees(committed, XID_NONE));
         assert!(!snap.sees(active, XID_NONE));
         assert!(snap.in_progress.contains(&active));
     }
-
     #[test]
     fn fresh_read_snapshot_refreshes_between_calls() {
         let m = SnapshotManager::new();
@@ -1362,7 +1277,6 @@ mod tests {
         let second = m.fresh_read_snapshot();
         assert!(second.sees(later, XID_NONE));
     }
-
     #[test]
     fn committed_rows_become_visible() {
         let m = SnapshotManager::new();
@@ -1372,7 +1286,6 @@ mod tests {
         let snap = m.snapshot(reader);
         assert!(snap.sees(writer, XID_NONE));
     }
-
     #[test]
     fn rolled_back_writers_stay_hidden() {
         let m = SnapshotManager::new();
@@ -1380,7 +1293,6 @@ mod tests {
         m.rollback(writer);
         assert!(m.is_aborted(writer));
     }
-
     #[test]
     fn a_writer_counts_as_undone_from_the_start_of_its_undo() {
         let m = SnapshotManager::new();
@@ -1394,7 +1306,6 @@ mod tests {
         m.commit(other);
         assert!(!m.is_undone(other));
     }
-
     #[test]
     fn pre_mvcc_rows_always_visible() {
         let m = SnapshotManager::new();
@@ -1402,7 +1313,6 @@ mod tests {
         let snap = m.snapshot(reader);
         assert!(snap.sees(XID_NONE, XID_NONE));
     }
-
     #[test]
     fn deletion_xmax_respected() {
         let m = SnapshotManager::new();
@@ -1414,7 +1324,6 @@ mod tests {
         let snap = m.snapshot(reader);
         assert!(!snap.sees(creator, deleter));
     }
-
     #[test]
     fn pin_blocks_prune_of_aborted_xid() {
         let m = SnapshotManager::new();
@@ -1428,7 +1337,6 @@ mod tests {
         m.prune_aborted(writer + 1);
         assert!(!m.is_aborted(writer));
     }
-
     #[test]
     fn pin_is_reference_counted() {
         let m = SnapshotManager::new();
@@ -1445,7 +1353,6 @@ mod tests {
         m.unpin(x);
         assert_eq!(m.pin_count(x), 0);
     }
-
     #[test]
     fn pin_xid_none_is_noop() {
         let m = SnapshotManager::new();
@@ -1453,21 +1360,14 @@ mod tests {
         assert!(!m.is_pinned(XID_NONE));
         assert_eq!(m.pin_count(XID_NONE), 0);
     }
-
     #[test]
     fn reserved_autocommit_slots_are_not_writers_until_issued() {
         let m = SnapshotManager::new();
         let insert = m.allocate_committed_xid();
         let quiet = m.fresh_read_snapshot();
-        assert!(
-            !quiet.in_progress.is_empty(),
-            "unissued slots stay hidden from the snapshot"
-        );
+        assert!(!quiet.in_progress.is_empty());
         assert!(!quiet.in_progress.contains(&insert));
-        assert!(
-            !m.snapshot_hides_writers(&quiet),
-            "slots that wrote nothing must not look like in-flight writers"
-        );
+        assert!(!m.snapshot_hides_writers(&quiet));
         let later = m.allocate_committed_xid();
         assert!(quiet.in_progress.contains(&later));
         assert!(m.snapshot_hides_writers(&quiet));
@@ -1478,7 +1378,6 @@ mod tests {
         assert!(m.snapshot_hides_writers(&concurrent));
         assert!(!m.snapshot_hides_writers(&m.fresh_read_snapshot()));
     }
-
     #[test]
     fn a_snapshot_of_active_transactions_lists_no_reserved_numbers() {
         let m = SnapshotManager::new();
@@ -1491,7 +1390,6 @@ mod tests {
         let later = m.allocate_committed_xid();
         assert!(later > quiet.xid);
         assert!(!quiet.sees(later, XID_NONE));
-
         let writer = m.begin();
         m.allocate_committed_xid();
         let busy = m.fresh_snapshot_of_active();
@@ -1499,7 +1397,6 @@ mod tests {
         m.commit(writer);
         assert!(m.fresh_snapshot_of_active().in_progress.is_empty());
     }
-
     #[test]
     fn autocommit_inserts_are_not_real_writers() {
         let m = SnapshotManager::new();
@@ -1526,7 +1423,6 @@ mod tests {
         assert!(!m.snapshot_hides_real_writers(&after));
         assert!(!m.real_writer_began_after(&after));
     }
-
     #[test]
     fn a_writer_of_one_collection_is_not_a_writer_of_another() {
         let m = SnapshotManager::new();
@@ -1550,7 +1446,6 @@ mod tests {
         assert!(!m.snapshot_hides_real_writers_of(&after, "orders"));
         assert!(!m.real_writer_of_began_after(&after, "orders"));
     }
-
     #[test]
     fn waiting_for_writers_of_a_collection_ignores_other_collections() {
         let m = Arc::new(SnapshotManager::new());
@@ -1566,12 +1461,11 @@ mod tests {
             })
         };
         assert!(m.await_real_writers_of("orders", std::time::Duration::from_secs(5)));
-        finisher.join().expect("finisher");
+        finisher.join().expect("");
         let transaction = m.begin();
         assert!(!m.await_real_writers_of("customers", short));
         m.commit(transaction);
     }
-
     #[test]
     fn a_transaction_is_a_writer_from_its_first_change_of_a_collection() {
         let m = SnapshotManager::new();
@@ -1580,11 +1474,10 @@ mod tests {
         assert!(!m.snapshot_hides_real_writers(&before));
         assert!(!m.snapshot_hides_real_writers_of(&before, "orders"));
         assert!(!m.real_writer_of_began_after(&before, "orders"));
-
         m.will_change(transaction, "orders");
         let number = m.peek_next_xid();
         m.will_change(transaction, "orders");
-        assert_eq!(m.peek_next_xid(), number, "one number per collection");
+        assert_eq!(m.peek_next_xid(), number);
         assert!(m.real_writer_of_began_after(&before, "orders"));
         assert!(!m.real_writer_of_began_after(&before, "customers"));
         let during = m.fresh_read_snapshot();
@@ -1603,22 +1496,20 @@ mod tests {
         assert!(!m.snapshot_hides_real_writers_of(&during, "customers"));
         assert!(!m.snapshot_hides_real_writers(&m.fresh_read_snapshot()));
     }
-
     #[test]
     fn a_transaction_tells_its_own_changes_from_those_of_others() {
         let m = SnapshotManager::new();
         m.commit(m.begin_in("orders"));
         let earlier = m.begin_transaction();
         m.will_change(earlier, "items");
-
         let me = m.begin_transaction();
         let snapshot = m.snapshot(me);
         let mut own = HashSet::from([me]);
         let others = |own: &HashSet<Xid>, name| m.others_changed(&snapshot, own, name);
         assert!(!others(&own, "orders"));
-        assert!(others(&own, "items"), "changed before and still open");
+        assert!(others(&own, "items"));
         m.commit(earlier);
-        assert!(others(&own, "items"), "hidden after its end, too");
+        assert!(others(&own, "items"));
         m.will_change(me, "orders");
         let savepoint = m.begin_transaction();
         own.insert(savepoint);
@@ -1645,13 +1536,11 @@ mod tests {
         m.commit(m.begin());
         assert!(others(&own, "quiet"));
     }
-
     fn closed(m: &SnapshotManager, snapshot: &Snapshot, own: &[Xid]) -> Option<Vec<u64>> {
         let own = own.iter().copied().collect();
         let rows = m.closed_since(snapshot, &own, "orders", 1_000)?;
         Some(rows.into_iter().map(|row| row.id.raw()).collect())
     }
-
     fn close(m: &SnapshotManager, xid: Xid, rows: std::ops::Range<u64>) {
         let version = |id| ClosedVersion {
             id: EntityId::new(id),
@@ -1660,20 +1549,17 @@ mod tests {
         let rows: Vec<_> = rows.map(version).collect();
         m.will_close(xid, "orders", rows);
     }
-
     fn update(m: &SnapshotManager, row: u64) {
         let xid = m.begin_listed_in("orders");
         close(m, xid, row..row + 1);
         m.commit(xid);
     }
-
     #[test]
     fn a_snapshot_finds_the_versions_closed_since() {
         let m = SnapshotManager::new();
         update(&m, 1);
         let before = m.fresh_read_snapshot();
         assert_eq!(closed(&m, &before, &[]), Some(vec![]));
-
         let open = m.begin_listed_in("orders");
         close(&m, open, 2..4);
         let during = m.fresh_read_snapshot();
@@ -1695,7 +1581,6 @@ mod tests {
         m.rollback(undone);
         assert_eq!(closed(&m, &before, &[]), Some(vec![2, 3, 4, 5]));
     }
-
     #[test]
     fn a_transaction_that_stays_open_keeps_its_entries() {
         let m = SnapshotManager::new();
@@ -1715,7 +1600,6 @@ mod tests {
         assert_eq!(closed(&m, &early, &[]).map(|rows| rows.len()), Some(502));
         assert_eq!(closed(&m, &m.fresh_read_snapshot(), &[]), Some(vec![]));
     }
-
     #[test]
     fn an_undone_savepoint_is_no_longer_an_own_change() {
         let m = SnapshotManager::new();
@@ -1728,7 +1612,6 @@ mod tests {
         m.rollback(savepoint);
         assert_eq!(closed(&m, &snapshot, &[me]), Some(vec![1]));
     }
-
     #[test]
     fn a_writer_that_lists_nothing_makes_the_list_useless() {
         for change in [
@@ -1757,7 +1640,6 @@ mod tests {
             change(&m);
             assert_eq!(closed(&m, &before, &[]), None);
         }
-
         let m = SnapshotManager::new();
         let transaction = m.begin_transaction();
         m.will_change_listed(transaction, "orders");
@@ -1770,7 +1652,6 @@ mod tests {
         assert_eq!(closed(&m, &during, &[]), None);
         assert_eq!(closed(&m, &m.fresh_read_snapshot(), &[]), Some(vec![]));
     }
-
     #[test]
     fn a_full_list_forgets_nothing_in_silence() {
         let m = SnapshotManager::new();
@@ -1784,7 +1665,7 @@ mod tests {
         assert_eq!(all(&before).map(|rows| rows.len()), Some(CLOSED_ROWS_MAX));
         let later = m.fresh_read_snapshot();
         update(&m, count);
-        assert_eq!(all(&before), None, "its oldest entry is gone");
+        assert_eq!(all(&before), None);
         let newest = ClosedVersion {
             id: EntityId::new(count),
             row: Some(EntityId::new(count + 1_000)),
@@ -1801,10 +1682,9 @@ mod tests {
             update(&quiet, row);
         }
         let list = quiet.closed.read()["orders"].read().entries.capacity();
-        assert!(list <= 2 * CLOSED_ROWS_FREE, "{list}");
+        assert!(list <= 2 * CLOSED_ROWS_FREE);
         assert!(quiet.closed.read().get("customers").is_none());
     }
-
     #[test]
     fn a_change_of_a_whole_table_is_not_listed_row_by_row() {
         let m = SnapshotManager::new();
@@ -1822,7 +1702,6 @@ mod tests {
         assert_eq!(closed(&m, &after, &[]), None);
         assert_eq!(closed(&m, &m.fresh_read_snapshot(), &[]), Some(vec![]));
     }
-
     #[test]
     fn numbers_from_before_the_start_are_not_of_this_run() {
         let m = SnapshotManager::new();
@@ -1841,7 +1720,6 @@ mod tests {
         assert_eq!(closed(&m, &first, &[]), Some(vec![]));
         assert_eq!(closed(&m, &Snapshot { xid: 49, ..first }, &[]), None);
     }
-
     #[test]
     fn nobody_waits_for_a_transaction_that_stays_open() {
         let m = SnapshotManager::new();
@@ -1856,7 +1734,6 @@ mod tests {
         m.rollback(transaction);
         assert!(m.await_real_writers_of("orders", wait));
     }
-
     #[test]
     fn a_forgotten_scope_counts_for_every_collection() {
         let m = SnapshotManager::new();
@@ -1867,13 +1744,9 @@ mod tests {
             let later = m.begin_in("orders");
             m.commit(later);
         }
-        assert!(
-            m.snapshot_hides_real_writers_of(&during, "customers"),
-            "a writer whose scope left the history must count everywhere"
-        );
+        assert!(m.snapshot_hides_real_writers_of(&during, "customers"));
         m.commit(first);
     }
-
     #[test]
     fn a_replayed_change_makes_every_hidden_xid_a_writer() {
         let m = SnapshotManager::new();
@@ -1888,7 +1761,6 @@ mod tests {
         assert!(!m.snapshot_hides_real_writers(&after));
         assert!(!m.real_writer_began_after(&after));
     }
-
     #[test]
     fn a_forgotten_insert_reservation_counts_as_a_writer() {
         let m = SnapshotManager::new();
@@ -1897,12 +1769,8 @@ mod tests {
         for _ in 0..(AUTOCOMMIT_POOL_BATCH_HISTORY as u64 + 2) * AUTOCOMMIT_POOL_BATCH {
             m.allocate_committed_xid();
         }
-        assert!(
-            m.snapshot_hides_real_writers(&old),
-            "a reservation that left the history must err towards a writer"
-        );
+        assert!(m.snapshot_hides_real_writers(&old));
     }
-
     #[test]
     fn allocate_committed_xid_is_monotonic_and_unique() {
         let m = SnapshotManager::new();
@@ -1910,12 +1778,11 @@ mod tests {
         let mut last = 0u64;
         for _ in 0..50 {
             let x = m.allocate_committed_xid();
-            assert!(x > last, "xids must be strictly increasing: {x} > {last}");
-            assert!(seen.insert(x), "duplicate xid handed out: {x}");
+            assert!(x > last);
+            assert!(seen.insert(x));
             last = x;
         }
     }
-
     #[test]
     fn mixed_allocations_preserve_transaction_order_and_reclaim_horizon() {
         let manager = Arc::new(SnapshotManager::new());
@@ -1923,26 +1790,18 @@ mod tests {
         let deletion = manager.begin();
         manager.commit(deletion);
         let next_insert = manager.allocate_committed_xid();
-        assert!(
-            next_insert > deletion,
-            "a later insert cannot reuse an older reserved xid"
-        );
+        assert!(next_insert > deletion);
         let (snapshot, _retention) = manager.fresh_retained_snapshot();
         assert!(!snapshot.sees(old, deletion));
         assert!(snapshot.sees(next_insert, XID_NONE));
-        assert!(
-            manager.oldest_required_xid().expect("retained statement") > deletion,
-            "unused allocator slots cannot keep already visible deletes resident"
-        );
+        assert!(manager.oldest_required_xid().expect("") > deletion);
     }
-
     #[test]
     fn allocate_committed_xid_skips_active_set() {
         let m = SnapshotManager::new();
         let _x = m.allocate_committed_xid();
         assert_eq!(m.oldest_active_xid(), None);
     }
-
     #[test]
     fn allocate_committed_xid_visible_to_subsequent_snapshots() {
         let m = SnapshotManager::new();
@@ -1953,7 +1812,6 @@ mod tests {
         assert!(!m.is_aborted(writer));
         assert!(snap.sees(writer, XID_NONE));
     }
-
     #[test]
     fn allocate_committed_xid_does_not_block_concurrent_begin() {
         let m = SnapshotManager::new();
@@ -1964,7 +1822,6 @@ mod tests {
         assert!(tx < auto1 && auto1 < auto2);
         assert_eq!(m.oldest_active_xid(), None);
     }
-
     #[test]
     fn oldest_active_is_min_live_xid() {
         let m = SnapshotManager::new();
@@ -1976,7 +1833,6 @@ mod tests {
         m.commit(b);
         assert_eq!(m.oldest_active_xid(), None);
     }
-
     #[test]
     fn cache_coherent_updates_remain_active_without_hiding_other_writers() {
         let manager = SnapshotManager::new();
@@ -2005,7 +1861,6 @@ mod tests {
         assert!(fresh.sees(future, XID_NONE));
         assert!(!fresh.sees(old, future));
     }
-
     #[test]
     fn snapshots_hide_autocommit_writers_allocated_after_begin() {
         let manager = SnapshotManager::new();
@@ -2014,7 +1869,7 @@ mod tests {
         let transaction_snapshot = manager.snapshot(reader);
         let statement_snapshot = manager.fresh_read_snapshot();
         let future = manager.allocate_committed_xid();
-        assert!(future > reader, "begin retires the older reserved range");
+        assert!(future > reader);
         for snapshot in [transaction_snapshot, statement_snapshot] {
             assert!(snapshot.sees(old, XID_NONE));
             assert!(!snapshot.sees(future, XID_NONE));
@@ -2023,7 +1878,6 @@ mod tests {
         assert!(manager.fresh_read_snapshot().sees(future, XID_NONE));
         manager.rollback(reader);
     }
-
     #[test]
     fn retiring_unused_slots_preserves_an_older_readers_history() {
         let manager = Arc::new(SnapshotManager::new());
@@ -2035,16 +1889,10 @@ mod tests {
         let (_current, _current_retention) = manager.fresh_retained_snapshot();
         assert!(snapshot.sees(old, deletion));
         assert!(!snapshot.sees(next_insert, XID_NONE));
-        assert!(manager.oldest_required_xid().expect("old reader retained") <= deletion);
+        assert!(manager.oldest_required_xid().expect("") <= deletion);
         drop(retention);
-        assert!(
-            manager
-                .oldest_required_xid()
-                .expect("current reader retained")
-                > deletion
-        );
+        assert!(manager.oldest_required_xid().expect("") > deletion);
     }
-
     #[test]
     fn replay_retires_reserved_xids_without_changing_captured_snapshots() {
         let manager = SnapshotManager::new();
@@ -2055,7 +1903,6 @@ mod tests {
         assert!(!captured.sees(replayed, XID_NONE));
         assert!(manager.fresh_read_snapshot().sees(replayed, XID_NONE));
         assert!(manager.allocate_committed_xid() > replayed);
-
         let beyond_pool = manager.peek_next_xid() + 10;
         let captured = manager.fresh_read_snapshot();
         manager.observe_committed_xid(beyond_pool);
@@ -2063,7 +1910,6 @@ mod tests {
         assert!(manager.fresh_read_snapshot().sees(beyond_pool, XID_NONE));
         assert!(manager.allocate_committed_xid() > beyond_pool);
     }
-
     #[test]
     fn snapshot_manager_isolates_hot_write_and_read_cache_lines() {
         assert_eq!(std::mem::align_of::<SnapshotManager>(), 128);
@@ -2079,16 +1925,12 @@ mod tests {
         assert_ne!(next_xid_addr / 128, state_addr / 128);
         assert_ne!(vis_addr / 128, cache_addr / 128);
     }
-
     #[test]
     fn fresh_read_snapshot_arc_reuses_cached_snapshot_when_idle_and_invalidates_on_write() {
         let mgr = SnapshotManager::new();
         let s1 = mgr.fresh_read_snapshot_arc();
         let s2 = mgr.fresh_read_snapshot_arc();
-        assert!(
-            Arc::ptr_eq(&s1, &s2),
-            "idle readers must reuse the same Arc<Snapshot>"
-        );
+        assert!(Arc::ptr_eq(&s1, &s2));
         let c1 = mgr.allocate_committed_xid();
         let s3 = mgr.fresh_read_snapshot_arc();
         assert!(!Arc::ptr_eq(&s2, &s3));
@@ -2098,21 +1940,17 @@ mod tests {
         assert!(!Arc::ptr_eq(&s3, &s4));
         assert!(!s4.sees(active, XID_NONE));
         mgr.commit(active);
-
         let s5 = mgr.fresh_read_snapshot_arc();
         let s6 = mgr.fresh_read_snapshot_arc();
         assert!(Arc::ptr_eq(&s5, &s6));
         assert!(s5.sees(active, XID_NONE));
     }
-
     #[test]
     fn try_autocommit_point_visible_lock_free_handles_commit_active_and_rollback() {
         let mgr = SnapshotManager::new();
         assert!(mgr.is_idle_for_point_read());
-
         let c1 = mgr.allocate_committed_xid();
         assert_eq!(mgr.try_autocommit_point_visible(c1, XID_NONE), Some(true));
-
         let active = mgr.begin();
         assert!(!mgr.is_idle_for_point_read());
         assert_eq!(mgr.try_autocommit_point_visible(c1, XID_NONE), Some(true));
@@ -2140,7 +1978,6 @@ mod tests {
         assert_eq!(mgr.aborted_count.load(Ordering::Acquire), 0);
         assert_eq!(mgr.try_autocommit_point_visible(c1, XID_NONE), Some(true));
     }
-
     #[test]
     fn m14_lock_free_is_aborted_is_active_and_unique_key_reservation_transitions() {
         let mgr = SnapshotManager::new();
@@ -2152,7 +1989,6 @@ mod tests {
         assert!(!mgr.has_cache_unsafe_active_xids());
         assert!(mgr.row_reserves_unique_key(c1, XID_NONE, &empty_own));
         assert!(!mgr.row_reserves_unique_key(c1, c1 + 1, &empty_own));
-
         let snap = mgr.fresh_read_snapshot();
         assert!(mgr.snapshot_covers_count(&snap, 1, c1));
         let active = mgr.begin();

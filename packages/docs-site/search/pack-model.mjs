@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
-
 const revision = '4b7425b7053e9976684c939bb1715f718d75b175'
 async function pinned(file, digest) {
   const local = process.argv[2]

@@ -14,13 +14,11 @@ import tempfile
 import time
 import urllib.request
 from contextlib import ExitStack, contextmanager
-
 ROOT = Path.cwd()
 ORDERS = list(itertools.permutations("ABC"))
 FIELDS = ["ops_s"] + [
     prefix + str(q) for prefix in ("p", "planned", "delay") for q in (50, 95, 99, 999)
 ]
-
 def install(arm, artifact):
     binary = ROOT / arm
     if "url" in artifact:
@@ -36,7 +34,6 @@ def install(arm, artifact):
     if "url" in artifact and version != "reddb " + artifact["name"][1:]:
         raise ValueError(f"Unexpected release version {version}")
     return version
-
 def request(conn, method, path, data=None):
     conn.request(method, path, data, {"Content-Type": "application/json"})
     response = conn.getresponse()
@@ -44,7 +41,6 @@ def request(conn, method, path, data=None):
     if response.status != 200:
         raise ValueError(f"{method} {path} returned {response.status}")
     return body.decode()
-
 def seed(conn, directory, tier):
     with (directory / "expected").open("x", encoding="ascii") as out:
         for i in range(64):
@@ -66,7 +62,6 @@ def seed(conn, directory, tier):
                 size_bytes=4096,
             )
             print(json.dumps(expected, sort_keys=True, separators=(",", ":")), file=out)
-
 @contextmanager
 def server(arm, tier, cores, workers=None):
     env = dict(
@@ -132,14 +127,11 @@ def server(arm, tier, cores, workers=None):
                     proc.kill()
                     proc.wait()
             proc.stdin.close()
-
 def counters(conn, tier, workers=2):
     metrics = request(conn, "GET", "/metrics").splitlines()
     conn.close()
-
     def read(metric, parse=int):
         return parse(next(line.split()[1] for line in metrics if line.startswith(metric + " ")))
-
     ns = '{namespace="__all__"'
     if read("reddb_execution_active_limit") != workers:
         raise ValueError(f"Expected {workers} execution workers")
@@ -157,7 +149,6 @@ def counters(conn, tier, workers=2):
         seconds = read(name + "_sum" + label, float)
         result[key + "_us"] = round(seconds * 1e6)
     return result
-
 def interval(before, after):
     delta = {key: value - before[key] for key, value in after.items()}
     if min(delta.values()) < 0 or not delta["wait_count"] or not delta["handler_count"]:
@@ -167,14 +158,11 @@ def interval(before, after):
         admission_us=delta["wait_us"] / delta["wait_count"],
         handler_us=delta["handler_us"] / delta["handler_count"],
     )
-
 def cpu_us(pid):
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     return (int(fields[11]) + int(fields[12])) * 1e6 / os.sysconf("SC_CLK_TCK")
-
 def quota():
     return dict(line.split() for line in Path("/sys/fs/cgroup/cpu.stat").read_text().splitlines())
-
 def sample(target, tier, rate, count, core, clients=32, workers=2):
     proc, conn, directory = target
     before = counters(conn, tier, workers)
@@ -205,7 +193,6 @@ def sample(target, tier, rate, count, core, clients=32, workers=2):
         throttled_us=int(end["throttled_usec"]) - int(start["throttled_usec"]),
         **dict(zip(FIELDS, map(float, values[1:]))),
     )
-
 def sweep(cores, smoke):
     for block in range(1 if smoke else 4):
         for tier in ("l1", "l2") if block % 2 == 0 else ("l2", "l1"):
@@ -234,7 +221,6 @@ def sweep(cores, smoke):
                                 clients=clients,
                             )
                             print(json.dumps(row, allow_nan=False), flush=True)
-
 def main(config):
     cores = sorted(os.sched_getaffinity(0))
     if len(cores) < 3:
@@ -274,6 +260,5 @@ def main(config):
                             row = sample(servers[arm], tier, rate, count, cores[-1])
                             row.update(tier=tier, rate=rate, block=block, slot=slot, arm=arm)
                             print(json.dumps(row, allow_nan=False), flush=True)
-
 if __name__ == "__main__":
     main(json.loads(base64.b64decode(sys.argv[1])))

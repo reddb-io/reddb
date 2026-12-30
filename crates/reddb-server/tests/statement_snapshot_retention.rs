@@ -10,11 +10,11 @@ fn execute(runtime: &RedDBRuntime, connection: u64, query: &str) -> RuntimeQuery
     set_current_connection_id(connection);
     let result = runtime.execute_query(query);
     clear_current_connection_id();
-    result.expect("valid snapshot retention fixture statement")
+    result.expect("")
 }
 
 fn verify_waiting_statement_retains_history(delete: bool) {
-    let runtime = Arc::new(RedDBRuntime::in_memory().expect("in-memory runtime opens"));
+    let runtime = Arc::new(RedDBRuntime::in_memory().expect(""));
     execute(&runtime, 1, "CREATE TABLE frame_rows (id TEXT, n INTEGER)");
     execute(&runtime, 1, "CREATE TABLE frame_gate (id TEXT)");
     execute(
@@ -24,14 +24,13 @@ fn verify_waiting_statement_retains_history(delete: bool) {
     );
     execute(&runtime, 1, "INSERT INTO frame_gate (id) VALUES ('row')");
     execute(&runtime, 2, "BEGIN");
-
     let locks = runtime.lock_manager();
     let mut gate = LockerGuard::new(locks.clone());
     gate.acquire(
         Resource::Collection("frame_gate".to_string()),
         LockMode::Exclusive,
     )
-    .expect("fixture holds the gate collection");
+    .expect("");
     let reader_runtime = runtime.clone();
     let reader = std::thread::spawn(move || {
         execute(
@@ -58,18 +57,11 @@ fn verify_waiting_statement_retains_history(delete: bool) {
         execute(&runtime, 1, "VACUUM frame_rows");
     }
     drop(gate);
-    let result = reader.join().expect("waiting reader terminates");
-    assert!(waited, "query never reached its dispatch lock");
+    let result = reader.join().expect("");
+    assert!(waited);
+    assert_eq!(result.result.records.len(), 1);
     assert_eq!(
-        result.result.records.len(),
-        1,
-        "VACUUM reclaimed the waiting query's visible row"
-    );
-    assert_eq!(
-        result.result.records[0]
-            .get("n")
-            .expect("projected value exists")
-            .to_string(),
+        result.result.records[0].get("n").expect("").to_string(),
         "1"
     );
     execute(&runtime, 1, "VACUUM frame_rows");
@@ -77,14 +69,10 @@ fn verify_waiting_statement_retains_history(delete: bool) {
         .db()
         .store()
         .get_collection("frame_rows")
-        .expect("fixture collection remains")
+        .expect("")
         .query_all(|_| true)
         .len();
-    assert_eq!(
-        physical,
-        usize::from(!delete),
-        "completed query retained obsolete history"
-    );
+    assert_eq!(physical, usize::from(!delete));
 }
 
 #[test]

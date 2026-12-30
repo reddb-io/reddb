@@ -65,7 +65,6 @@ impl BumpArena {
     pub fn new() -> Self {
         Self::with_capacity(INITIAL_KEEPER_BYTES)
     }
-
     pub fn with_capacity(initial_bytes: usize) -> Self {
         let cap = initial_bytes.max(INITIAL_KEEPER_BYTES);
         let keeper_base = RawSlab::new(cap, SLAB_ALIGN);
@@ -156,7 +155,6 @@ impl BumpArena {
         let bytes = self.alloc_slice_copy(s.as_bytes());
         unsafe { std::str::from_utf8_unchecked(bytes) }
     }
-
     pub fn reset(&mut self) {
         let overflow = self.overflow_slabs.get_mut();
         if !overflow.is_empty() {
@@ -204,7 +202,6 @@ impl BumpArena {
         }
         self.alloc_slow(size, align)
     }
-
     #[cold]
     #[inline(never)]
     fn alloc_slow(&self, size: usize, align: usize) -> *mut u8 {
@@ -242,18 +239,15 @@ const fn align_up(addr: usize, align: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn bump_arena_allocates_aligned_values_and_reuses_keeper_base_on_reset() {
         let mut arena = BumpArena::new();
         let initial_addr = arena.keeper_base_addr();
         assert_eq!(arena.keeper_capacity(), INITIAL_KEEPER_BYTES);
-
         let a = arena.alloc(42_u64);
         let b = arena.alloc_str("reddb-wave5f");
         let c = arena.alloc_slice_copy(&[1_u32, 2, 3, 4]);
         let d = arena.alloc(0xdead_beef_u128);
-
         assert_eq!(*a, 42);
         assert_eq!(b, "reddb-wave5f");
         assert_eq!(c, &[1, 2, 3, 4]);
@@ -261,17 +255,11 @@ mod tests {
         assert_eq!((d as *const u128 as usize) % mem::align_of::<u128>(), 0);
         assert_eq!(arena.overflow_slab_count(), 0);
         assert!(arena.allocated_bytes() >= 8 + 12 + 16 + 16);
-
         arena.reset();
         assert_eq!(arena.allocated_bytes(), 0);
         assert_eq!(arena.overflow_slab_count(), 0);
-        assert_eq!(
-            arena.keeper_base_addr(),
-            initial_addr,
-            "reset() must reuse keeper_base in O(1) without reallocating"
-        );
+        assert_eq!(arena.keeper_base_addr(), initial_addr);
     }
-
     #[test]
     fn bump_arena_spills_overflow_slabs_and_reclaims_them_on_reset() {
         let mut arena = BumpArena::new();
@@ -283,27 +271,20 @@ mod tests {
         assert_eq!(big2[0], 0xBB);
         assert_eq!(big2[big2.len() - 1], 0xBB);
         assert!(arena.overflow_slab_count() >= 2);
-
         arena.reset();
         assert_eq!(arena.overflow_slab_count(), 0);
         assert_eq!(arena.allocated_bytes(), 0);
         assert_eq!(arena.keeper_base_addr(), initial_addr);
         assert!(arena.keeper_capacity() <= MAX_RETAINED_BYTES);
     }
-
     #[test]
     fn bump_arena_trims_oversized_initial_keeper_on_reset() {
         let mut arena = BumpArena::with_capacity(256 * 1024);
         assert_eq!(arena.keeper_capacity(), 256 * 1024);
         let _ = arena.alloc_slice_copy(&[7_u8; 1024]);
         arena.reset();
-        assert_eq!(
-            arena.keeper_capacity(),
-            MAX_RETAINED_BYTES,
-            "oversized keeper_base must trim back to MAX_RETAINED_BYTES on reset"
-        );
+        assert_eq!(arena.keeper_capacity(), MAX_RETAINED_BYTES);
     }
-
     #[test]
     fn bump_arena_handles_zst_and_empty_slices() {
         let arena = BumpArena::new();

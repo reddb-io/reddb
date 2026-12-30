@@ -208,12 +208,10 @@ pub fn redwire_magic_match(peek: &[u8]) -> RedWireMagicMatch {
 #[cfg(test)]
 mod startup_tests {
     use super::*;
-
     #[test]
     fn preface_uses_magic_and_supported_minor() {
         assert_eq!(supported_client_preface(), [0xfe, MAX_KNOWN_MINOR_VERSION]);
     }
-
     #[test]
     fn startup_validation_rejects_bad_magic_and_future_minor() {
         assert_eq!(validate_startup_magic(REDWIRE_MAGIC), Ok(()));
@@ -227,7 +225,6 @@ mod startup_tests {
             Err(StartupError::UnsupportedMinor { .. })
         ));
     }
-
     #[test]
     fn magic_match_classifies_peek_buffer() {
         assert_eq!(redwire_magic_match(&[]), RedWireMagicMatch::Pending);

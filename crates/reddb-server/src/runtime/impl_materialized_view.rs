@@ -5,11 +5,19 @@ use super::execution_context::{
 };
 use super::within_clause::{FieldOverride, ScopeOverride};
 use super::*;
+use crate::catalog::CollectionModel;
+#[cfg(not(target_family = "wasm"))]
+use crate::cluster::LiveClusterCoordinator;
+use crate::replication::CommitPolicy;
+use crate::runtime::retention_sweeper::SweeperState;
+use crate::storage::cache::result::MaterializedViewMetadata;
+use crate::storage::unified::UnifiedStore;
+use crate::storage::{EntityId, EntityKind, SegmentManager, UnifiedEntity};
+use reddb_rql::ast::CreateViewQuery;
+use std::collections::{BTreeMap, HashSet};
 
 impl RedDBRuntime {
-    pub fn materialized_view_metadata(
-        &self,
-    ) -> Vec<crate::storage::cache::result::MaterializedViewMetadata> {
+    pub fn materialized_view_metadata(&self) -> Vec<MaterializedViewMetadata> {
         let store = self.inner.db.snapshot().store();
         let mut entries = self.inner.materialized_views.read().metadata();
         for entry in &mut entries {
@@ -19,13 +27,9 @@ impl RedDBRuntime {
         }
         entries
     }
-
-    pub(crate) fn retention_sweeper_snapshot(
-        &self,
-    ) -> Vec<(String, crate::runtime::retention_sweeper::SweeperState)> {
+    pub(crate) fn retention_sweeper_snapshot(&self) -> Vec<(String, SweeperState)> {
         self.inner.retention_sweeper.read().snapshot()
     }
-
     pub fn sweep_retention_tick(&self, batch_size: usize) {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -33,24 +37,21 @@ impl RedDBRuntime {
             .unwrap_or(0);
         self.sweep_retention_tick_at(batch_size, now_ms);
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn owns_collection_range_for_sweep(&self, collection: &str) -> bool {
         self.cluster_coordinator()
             .as_ref()
             .is_none_or(|c| c.local_node_owns_collection_range(collection, None))
     }
-
     #[cfg(target_family = "wasm")]
     fn owns_collection_range_for_sweep(&self, _collection: &str) -> bool {
         true
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn cluster_placed_shard_column(
         &self,
         collection: &str,
-    ) -> Option<(Arc<crate::cluster::LiveClusterCoordinator>, String)> {
+    ) -> Option<(Arc<LiveClusterCoordinator>, String)> {
         let coord = self.cluster_coordinator()?;
         let coll_id = crate::cluster::CollectionId::new(collection).ok()?;
         let placed = coord
@@ -63,16 +64,15 @@ impl RedDBRuntime {
             (coord, shard_col)
         })
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn collect_owned_expired_ttl_candidates(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
-        manager: &crate::storage::SegmentManager,
+        manager: &SegmentManager,
         now_ms: u64,
         limit: usize,
-    ) -> (Vec<crate::storage::EntityId>, bool) {
+    ) -> (Vec<EntityId>, bool) {
         let Some(coord) = self.cluster_coordinator() else {
             let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
             let has_more = candidates.len() > limit;
@@ -92,8 +92,7 @@ impl RedDBRuntime {
             }
             cursor = page.last().copied();
             let exhausted = page.len() < page_size;
-            let mut page_ids: Vec<crate::storage::EntityId> =
-                page.into_iter().map(|(_, id)| id).collect();
+            let mut page_ids: Vec<EntityId> = page.into_iter().map(|(_, id)| id).collect();
             self.retain_owned_sweep_candidates(store, collection, &mut page_ids);
             for id in page_ids {
                 if owned.len() < limit {
@@ -107,35 +106,33 @@ impl RedDBRuntime {
             }
         }
     }
-
     #[cfg(target_family = "wasm")]
     fn collect_owned_expired_ttl_candidates(
         &self,
-        _store: &crate::storage::unified::UnifiedStore,
+        _store: &UnifiedStore,
         _collection: &str,
-        manager: &crate::storage::SegmentManager,
+        manager: &SegmentManager,
         now_ms: u64,
         limit: usize,
-    ) -> (Vec<crate::storage::EntityId>, bool) {
+    ) -> (Vec<EntityId>, bool) {
         let mut candidates = manager.expired_metadata_ids(now_ms, limit.saturating_add(1));
         let has_more = candidates.len() > limit;
         candidates.truncate(limit);
         (candidates, has_more)
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn execute_replicated_retention_deletes(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
-        candidates: Vec<crate::storage::EntityId>,
+        candidates: Vec<EntityId>,
         explicit_retention: bool,
         ts_column: &str,
         cutoff: i64,
         now_ms: u64,
     ) -> RedDBResult<u64> {
         let table = quote_maintenance_identifier(collection);
-        let run_local = |ids: Vec<crate::storage::EntityId>| -> RedDBResult<u64> {
+        let run_local = |ids: Vec<EntityId>| -> RedDBResult<u64> {
             let res = if explicit_retention {
                 super::retention_sweeper::with_explicit_retention_delete_candidates(
                     ids,
@@ -176,7 +173,7 @@ impl RedDBRuntime {
                         coord.intercept_query(
                             &stmt,
                             std::slice::from_ref(&shard_val),
-                            Some(crate::replication::CommitPolicy::Local),
+                            Some(CommitPolicy::Local),
                             0,
                             true,
                         )
@@ -191,7 +188,7 @@ impl RedDBRuntime {
                         coord.intercept_query(
                             &stmt,
                             std::slice::from_ref(&shard_val),
-                            Some(crate::replication::CommitPolicy::Local),
+                            Some(CommitPolicy::Local),
                             0,
                             true,
                         )
@@ -209,19 +206,18 @@ impl RedDBRuntime {
         }
         Ok(total_deleted)
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn execute_replicated_ttl_deletes(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
-        candidates: Vec<crate::storage::EntityId>,
-        cascade_ids: std::collections::HashSet<crate::storage::EntityId>,
+        candidates: Vec<EntityId>,
+        cascade_ids: std::collections::HashSet<EntityId>,
         now_ms: u64,
     ) -> RedDBResult<u64> {
         let table = quote_maintenance_identifier(collection);
-        let run_local = |ids: Vec<crate::storage::EntityId>,
-                         cascades: std::collections::HashSet<crate::storage::EntityId>|
+        let run_local = |ids: Vec<EntityId>,
+                         cascades: std::collections::HashSet<EntityId>|
          -> RedDBResult<u64> {
             let statement = format!("DELETE FROM {table} WHERE rid >= 0");
             let res = super::retention_sweeper::with_ttl_delete_candidates_and_cascades(
@@ -243,7 +239,7 @@ impl RedDBRuntime {
         let mut total_deleted = 0u64;
         for (_, (shard_val, group_ids)) in grouped {
             let group_cascades = if cascade_ids.is_empty() {
-                std::collections::HashSet::new()
+                HashSet::new()
             } else {
                 group_ids
                     .iter()
@@ -260,7 +256,7 @@ impl RedDBRuntime {
                     coord.intercept_query(
                         &stmt,
                         std::slice::from_ref(&shard_val),
-                        Some(crate::replication::CommitPolicy::Local),
+                        Some(CommitPolicy::Local),
                         0,
                         true,
                     )
@@ -274,7 +270,7 @@ impl RedDBRuntime {
         }
         if !fallback.is_empty() {
             let fallback_cascades = if cascade_ids.is_empty() {
-                std::collections::HashSet::new()
+                HashSet::new()
             } else {
                 fallback
                     .iter()
@@ -286,13 +282,12 @@ impl RedDBRuntime {
         }
         Ok(total_deleted)
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn retain_owned_sweep_candidates(
         &self,
-        store: &crate::storage::unified::UnifiedStore,
+        store: &UnifiedStore,
         collection: &str,
-        candidates: &mut Vec<crate::storage::EntityId>,
+        candidates: &mut Vec<EntityId>,
     ) {
         if let Some(coord) = self.cluster_coordinator() {
             candidates.retain(|id| {
@@ -304,21 +299,18 @@ impl RedDBRuntime {
             });
         }
     }
-
     #[cfg(target_family = "wasm")]
     fn retain_owned_sweep_candidates(
         &self,
-        _store: &crate::storage::unified::UnifiedStore,
+        _store: &UnifiedStore,
         _collection: &str,
-        _candidates: &mut Vec<crate::storage::EntityId>,
+        _candidates: &mut Vec<EntityId>,
     ) {
     }
-
     pub(crate) fn sweep_retention_tick_at(&self, batch_size: usize, now_ms: u64) {
         if batch_size == 0 || self.inner.db.snapshot().is_replica_role() {
             return;
         }
-
         let db = self.inner.db.snapshot();
         let store = db.store();
         let mut collections = store.list_collections();
@@ -337,7 +329,7 @@ impl RedDBRuntime {
                 continue;
             }
             let Some(retention_ms) = contract.retention_duration_ms else {
-                if contract.declared_model == crate::catalog::CollectionModel::Stream
+                if contract.declared_model == CollectionModel::Stream
                     && self.owns_collection_range_for_sweep(name)
                 {
                     let cfg = contract.effective_stream_config();
@@ -357,7 +349,7 @@ impl RedDBRuntime {
                 }
                 continue;
             };
-            if contract.declared_model == crate::catalog::CollectionModel::Stream
+            if contract.declared_model == CollectionModel::Stream
                 && self.owns_collection_range_for_sweep(name)
             {
                 let cfg = contract.effective_stream_config();
@@ -384,7 +376,6 @@ impl RedDBRuntime {
                         .record_segments_retired(name, dropped, now_ms);
                 }
             }
-
             if remaining == 0 {
                 continue;
             }
@@ -395,19 +386,19 @@ impl RedDBRuntime {
             if allowance == 0 {
                 continue;
             }
-            let ledger_expired = |entity: &crate::storage::UnifiedEntity| {
+            let ledger_expired = |entity: &UnifiedEntity| {
                 super::control_events_retention::is_expired(entity, cutoff)
             };
-            let stream_expired = |entity: &crate::storage::UnifiedEntity| {
+            let stream_expired = |entity: &UnifiedEntity| {
                 super::retention_filter::explicit_policy_expired(&contract, entity, now_ms)
             };
-            let ordered: Option<&dyn Fn(&crate::storage::UnifiedEntity) -> bool> = if (name
+            let ordered: Option<&dyn Fn(&UnifiedEntity) -> bool> = if (name
                 == super::control_events::CONTROL_EVENTS_COLLECTION
-                || contract.declared_model == crate::catalog::CollectionModel::Stream)
+                || contract.declared_model == CollectionModel::Stream)
                 && ts_column == "created_at"
             {
                 Some(&ledger_expired)
-            } else if contract.declared_model == crate::catalog::CollectionModel::Stream
+            } else if contract.declared_model == CollectionModel::Stream
                 && contract.retention_column.is_some()
             {
                 Some(&stream_expired)
@@ -539,14 +530,12 @@ impl RedDBRuntime {
                     "retention sweep activity"
                 );
             }
-
             self.inner
                 .retention_sweeper
                 .write()
                 .record_tick(name, deleted, pending, now_ms);
         }
     }
-
     pub fn sweep_individual_ttl_tick(&self, batch_size: usize) -> u64 {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -554,7 +543,6 @@ impl RedDBRuntime {
             .unwrap_or(0);
         self.sweep_individual_ttl_tick_at(batch_size, now_ms)
     }
-
     pub(crate) fn sweep_individual_ttl_tick_at(&self, batch_size: usize, now_ms: u64) -> u64 {
         if batch_size == 0 || self.inner.db.snapshot().is_replica_role() {
             return 0;
@@ -565,7 +553,6 @@ impl RedDBRuntime {
         {
             return 0;
         }
-
         let db = self.inner.db.snapshot();
         let store = db.store();
         let batch_size = if store.config().resident_memory_bytes_max.is_some() {
@@ -583,7 +570,6 @@ impl RedDBRuntime {
                 collections.rotate_left(start);
             }
         }
-
         let mut remaining = batch_size;
         let mut swept_total = 0u64;
         for (index, collection) in collections.iter().enumerate() {
@@ -625,14 +611,14 @@ impl RedDBRuntime {
                 continue;
             }
             remaining = remaining.saturating_sub(candidates.len());
-            let mut cascade_ids = std::collections::HashSet::new();
+            let mut cascade_ids = HashSet::new();
             let is_graph = contract
                 .as_ref()
                 .is_some_and(|c| c.declared_model.is_graph());
-            let mut expired_node_refs = std::collections::HashSet::new();
+            let mut expired_node_refs = HashSet::new();
             for id in &candidates {
                 if let Ok(Some(entity)) = store.try_get(collection, *id, usize::MAX) {
-                    if let crate::storage::EntityKind::GraphNode(node) = &entity.kind {
+                    if let EntityKind::GraphNode(node) = &entity.kind {
                         expired_node_refs.insert(entity.id.raw().to_string());
                         if !node.label.is_empty() {
                             expired_node_refs.insert(node.label.clone());
@@ -644,10 +630,10 @@ impl RedDBRuntime {
                 let existing_set: std::collections::HashSet<_> =
                     candidates.iter().copied().collect();
                 let _ = manager.try_for_each_entity(usize::MAX, |entity| {
-                    if !crate::storage::SegmentManager::scan_entity_visible(None, entity) {
+                    if !SegmentManager::scan_entity_visible(None, entity) {
                         return true;
                     }
-                    if let crate::storage::EntityKind::GraphEdge(edge) = &entity.kind {
+                    if let EntityKind::GraphEdge(edge) = &entity.kind {
                         if (expired_node_refs.contains(&edge.from_node)
                             || expired_node_refs.contains(&edge.to_node))
                             && !existing_set.contains(&entity.id)
@@ -659,7 +645,6 @@ impl RedDBRuntime {
                 });
                 candidates.extend(cascade_ids.iter().copied());
             }
-
             #[cfg(not(target_family = "wasm"))]
             let result = self.execute_replicated_ttl_deletes(
                 &store,
@@ -705,7 +690,6 @@ impl RedDBRuntime {
         }
         swept_total
     }
-
     pub(in crate::runtime) fn authentication_enabled(
         &self,
     ) -> Option<Arc<crate::auth::store::AuthStore>> {
@@ -715,7 +699,6 @@ impl RedDBRuntime {
             .clone()
             .filter(|store| store.is_enabled())
     }
-
     pub(super) fn materialized_view_owner(&self) -> RedDBResult<Option<MaterializedViewOwner>> {
         let Some(auth_store) = self.authentication_enabled() else {
             return Ok(None);
@@ -728,42 +711,32 @@ impl RedDBRuntime {
             }));
         };
         let owner = caller_account(&username);
-        if !auth_store
+        crate::bail_if!(!auth_store
             .get_user(owner.tenant.as_deref(), &owner.username)
-            .is_some_and(|user| user.enabled)
-        {
-            return Err(RedDBError::Query(format!(
-                "permission denied: a materialized view needs an owner among this server's users, and `{owner}` is not one"
-            )));
-        }
+            .is_some_and(|user| user.enabled), Query, "permission denied: a materialized view needs an owner among this server's users, and `{owner}` is not one");
         Ok(Some(MaterializedViewOwner::User(owner, role)))
     }
-
     pub(super) fn refuse_taken_view_name(&self, name: &str) -> RedDBResult<()> {
-        if self
-            .inner
-            .db
-            .snapshot()
-            .store()
-            .get_collection(name)
-            .is_some()
-        {
-            return Err(RedDBError::Query(format!(
-                "collection {name} already exists; a view needs a name of its own"
-            )));
-        }
+        crate::bail_if!(
+            self.inner
+                .db
+                .snapshot()
+                .store()
+                .get_collection(name)
+                .is_some(),
+            Query,
+            "collection {name} already exists; a view needs a name of its own"
+        );
         Ok(())
     }
-
     pub(crate) fn refuse_name_of_a_view(&self, name: &str) -> RedDBResult<()> {
-        if self.inner.views.read().contains_key(name) {
-            return Err(RedDBError::Query(format!(
-                "view {name} already exists; a collection needs a name of its own"
-            )));
-        }
+        crate::bail_if!(
+            self.inner.views.read().contains_key(name),
+            Query,
+            "view {name} already exists; a collection needs a name of its own"
+        );
         Ok(())
     }
-
     pub(crate) fn refuse_write_to_a_view(&self, name: &str) -> RedDBResult<()> {
         let materialized = match self.inner.views.read().get(name) {
             Some(view) => view.materialized,
@@ -783,14 +756,13 @@ impl RedDBRuntime {
         {
             return Ok(());
         }
-        Err(RedDBError::InvalidOperation(format!(
+        Err(crate::err!(
+            InvalidOperation,
             "{name} is a view and takes no writes; write to the collections it reads"
-        )))
+        ))
     }
-
     pub(super) fn holds_rows_of_a_view(&self, name: &str) -> RedDBResult<bool> {
         use crate::runtime::continuous_materialized_view::view_ownership;
-
         let db = self.inner.db.snapshot();
         let store = db.store();
         if view_ownership(store.as_ref(), Some(&[name]))?.is_empty() {
@@ -816,24 +788,21 @@ impl RedDBRuntime {
                 older_row |= entity.created_at < made_at;
                 !older_row
             })
-            .map_err(|err| RedDBError::Internal(format!("read the rows of view {name}: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "read the rows of view {name}: {err}"))?;
         Ok(!older_row)
     }
-
     pub(super) fn has_contract_of_a_view(&self, name: &str) -> RedDBResult<bool> {
         use crate::runtime::continuous_materialized_view::view_ownership;
-
         let db = self.inner.db.snapshot();
         Ok(db
             .collection_contract_arc(name)
             .is_some_and(|contract| may_be_made_for_a_view(&contract))
             && !view_ownership(db.store().as_ref(), Some(&[name]))?.is_empty())
     }
-
     pub(super) fn restore_backing_of_a_view(
         &self,
         name: &str,
-        view: &Arc<reddb_rql::ast::CreateViewQuery>,
+        view: &Arc<CreateViewQuery>,
     ) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         if db.store().get_collection(name).is_some() && db.collection_contract_arc(name).is_some() {
@@ -848,7 +817,6 @@ impl RedDBRuntime {
             Ok(())
         })
     }
-
     pub(super) fn note_altered_view(&self, name: &str) {
         let db = self.inner.db.snapshot();
         let altered = !db.options().read_only
@@ -861,7 +829,6 @@ impl RedDBRuntime {
             self.inner.altered_views.lock().insert(name.to_string());
         }
     }
-
     fn restore_contract_of_a_view(&self, name: &str) -> RedDBResult<()> {
         if self.inner.altered_views.lock().contains(name) {
             self.restore_contract_by_rows(name)?;
@@ -869,10 +836,8 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn restore_contract_by_rows(&self, name: &str) -> RedDBResult<()> {
         use crate::runtime::continuous_materialized_view::definition_saved_at;
-
         let db = self.inner.db.snapshot();
         let Some(mut contract) = db.collection_contract(name) else {
             return Ok(());
@@ -898,9 +863,7 @@ impl RedDBRuntime {
                         || entity.logical_id().raw() <= definition.raw();
                     !other_row
                 })
-                .map_err(|err| {
-                    RedDBError::Internal(format!("read the rows of view {name}: {err}"))
-                })?;
+                .map_err(|err| crate::err!(Internal, "read the rows of view {name}: {err}"))?;
         }
         if other_row {
             return Ok(());
@@ -908,9 +871,8 @@ impl RedDBRuntime {
         contract.version = contract.version.saturating_add(1);
         db.save_collection_contract(contract)
             .map(|_| ())
-            .map_err(|err| RedDBError::Internal(err.to_string()))
+            .map_err(RedDBError::internal)
     }
-
     pub(super) fn prepare_materialized_view_backing(
         &self,
         name: &str,
@@ -918,7 +880,6 @@ impl RedDBRuntime {
         owner: Option<&MaterializedViewOwner>,
     ) -> RedDBResult<()> {
         use crate::runtime::continuous_materialized_view::load_all;
-
         let store = self.inner.db.snapshot().store();
         if store.get_collection(name).is_none() {
             return Ok(());
@@ -934,18 +895,14 @@ impl RedDBRuntime {
         if !unchanged {
             store
                 .refresh_collection(name, Vec::new())
-                .map_err(|err| RedDBError::Internal(err.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         Ok(())
     }
-
     pub(super) fn materialized_view_to_refresh(
         &self,
         name: &str,
-    ) -> RedDBResult<(
-        Option<Arc<reddb_rql::ast::CreateViewQuery>>,
-        Option<MaterializedViewOwner>,
-    )> {
+    ) -> RedDBResult<(Option<Arc<CreateViewQuery>>, Option<MaterializedViewOwner>)> {
         let views = self.inner.views.hold();
         let view = views.get(name).cloned();
         let owner = if view.as_ref().is_some_and(|view| view.materialized)
@@ -961,7 +918,6 @@ impl RedDBRuntime {
         };
         Ok((view, owner))
     }
-
     pub(super) fn run_materialized_view_body(
         &self,
         name: &str,
@@ -982,9 +938,7 @@ impl RedDBRuntime {
                     .get_user(owner.tenant.as_deref(), &owner.username)
                     .filter(|user| user.enabled)
                     .ok_or_else(|| {
-                        RedDBError::Query(format!(
-                            "permission denied: the owner of materialized view {name}, `{owner}`, is no longer an enabled user; recreate it with CREATE OR REPLACE MATERIALIZED VIEW"
-                        ))
+                        crate::err!(Query, "permission denied: the owner of materialized view {name}, `{owner}`, is no longer an enabled user; recreate it with CREATE OR REPLACE MATERIALIZED VIEW")
                     })?;
                 bundle.auth = Some((owner.username.clone(), user.role.min(role)));
                 bundle.tenant = owner.tenant.clone();
@@ -993,9 +947,7 @@ impl RedDBRuntime {
             Some(MaterializedViewOwner::System) => {}
             Some(MaterializedViewOwner::Anonymous) => bundle.anonymous = true,
             None => {
-                return Err(RedDBError::Query(format!(
-                    "permission denied: materialized view {name} has no recorded owner, so it is not refreshed while authentication is enabled; recreate it with CREATE OR REPLACE MATERIALIZED VIEW"
-                )))
+                crate::bail!(Query, "permission denied: materialized view {name} has no recorded owner, so it is not refreshed while authentication is enabled; recreate it with CREATE OR REPLACE MATERIALIZED VIEW")
             }
         }
         let scope = ScopeOverride {
@@ -1011,7 +963,6 @@ impl RedDBRuntime {
             self.execute_query_expr(body.clone())
         })
     }
-
     fn materialized_view_last_error(&self, name: &str) -> Option<String> {
         self.inner
             .materialized_views
@@ -1021,7 +972,6 @@ impl RedDBRuntime {
             .find(|view| view.name == name)
             .and_then(|view| view.last_error)
     }
-
     pub fn refresh_due_materialized_views(&self) {
         if self.write_gate().is_read_only() {
             return;
@@ -1045,7 +995,7 @@ impl RedDBRuntime {
 
 fn may_be_made_for_a_view(contract: &crate::physical::CollectionContract) -> bool {
     contract.origin == crate::physical::ContractOrigin::Implicit
-        && contract.declared_model == crate::catalog::CollectionModel::TABLE
+        && contract.declared_model == CollectionModel::TABLE
         && contract.table_def.is_none()
 }
 
@@ -1061,7 +1011,7 @@ fn quote_maintenance_identifier(identifier: &str) -> String {
 
 #[cfg(not(target_family = "wasm"))]
 fn extract_sql_shard_value(
-    entity: &crate::storage::UnifiedEntity,
+    entity: &UnifiedEntity,
     shard_col: &str,
     collection_schema: Option<&[String]>,
 ) -> Option<reddb_types::Value> {
@@ -1108,24 +1058,21 @@ fn extract_sql_shard_value(
 
 #[cfg(not(target_family = "wasm"))]
 type GroupedShardCandidates = (
-    std::collections::BTreeMap<Vec<u8>, (reddb_types::Value, Vec<crate::storage::EntityId>)>,
-    Vec<crate::storage::EntityId>,
+    BTreeMap<Vec<u8>, (reddb_types::Value, Vec<EntityId>)>,
+    Vec<EntityId>,
 );
 
 #[cfg(not(target_family = "wasm"))]
 fn partition_sweep_candidates_by_shard_value(
-    store: &crate::storage::unified::UnifiedStore,
+    store: &UnifiedStore,
     collection: &str,
     shard_col: &str,
-    candidates: Vec<crate::storage::EntityId>,
+    candidates: Vec<EntityId>,
 ) -> GroupedShardCandidates {
     let collection_schema = store
         .get_collection(collection)
         .and_then(|manager| manager.column_schema());
-    let mut grouped = std::collections::BTreeMap::<
-        Vec<u8>,
-        (reddb_types::Value, Vec<crate::storage::EntityId>),
-    >::new();
+    let mut grouped = BTreeMap::<Vec<u8>, (reddb_types::Value, Vec<EntityId>)>::new();
     let mut fallback = Vec::new();
     for id in candidates {
         let shard_val = store
@@ -1156,36 +1103,22 @@ fn partition_sweep_candidates_by_shard_value(
 #[cfg(test)]
 mod universal_ttl_tests {
     use super::*;
-
     #[test]
     fn ledger_rejects_per_row_ttl_and_retention_policies() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE COLLECTION audit KIND blockchain");
-
         let ttl_err = rt.exec_err("INSERT INTO audit (action) VALUES ('login') WITH TTL 60s");
-        assert!(
-            format!("{ttl_err:?}").contains("hash chain"),
-            "unexpected error: {ttl_err:?}"
-        );
-
+        assert!(format!("{ttl_err:?}").contains("hash chain"));
         let exp_err = rt
             .exec_err("INSERT INTO audit (action) VALUES ('login') WITH EXPIRES AT 9999999999000");
-        assert!(
-            format!("{exp_err:?}").contains("hash chain"),
-            "unexpected error: {exp_err:?}"
-        );
-
+        assert!(format!("{exp_err:?}").contains("hash chain"));
         let ret_err = rt.exec_err("ALTER COLLECTION audit SET RETENTION 7d");
-        assert!(
-            format!("{ret_err:?}").contains("hash chain"),
-            "unexpected error: {ret_err:?}"
-        );
+        assert!(format!("{ret_err:?}").contains("hash chain"));
         rt.exec("INSERT INTO audit (action) VALUES ('login')");
     }
-
     #[test]
     fn graph_node_ttl_expiry_cascades_incident_edges() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE GRAPH social");
         rt.exec(
             "INSERT INTO social NODE (label, node_type) VALUES ('alice', 'Person') WITH EXPIRES AT 1000000",
@@ -1195,13 +1128,9 @@ mod universal_ttl_tests {
         rt.exec("INSERT INTO social EDGE (from, to, label) VALUES ('alice', 'bob', 'KNOWS')");
         rt.exec("INSERT INTO social EDGE (from, to, label) VALUES ('bob', 'carol', 'KNOWS')");
         let swept = rt.sweep_individual_ttl_tick_at(64, 2_000_000);
-        assert_eq!(
-            swept, 2,
-            "expected expired node alice + incident edge alice->bob to be swept"
-        );
-
+        assert_eq!(swept, 2);
         let store = rt.db().store();
-        let manager = store.get_collection("social").expect("social graph");
+        let manager = store.get_collection("social").expect("");
         let mut remaining_nodes = Vec::new();
         let mut remaining_edges = Vec::new();
         for entity in manager.query_all(|_| true) {
@@ -1217,36 +1146,25 @@ mod universal_ttl_tests {
         }
         remaining_nodes.sort();
         assert_eq!(remaining_nodes, vec!["bob", "carol"]);
-        assert_eq!(
-            remaining_edges.len(),
-            1,
-            "only bob->carol edge should remain, got {remaining_edges:?}"
-        );
+        assert_eq!(remaining_edges.len(), 1);
     }
-
     #[test]
     fn hypertable_retention_sweep_drops_expired_chunks_in_o1() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE HYPERTABLE telemetry TIME_COLUMN ts CHUNK_INTERVAL '1s' TTL '5s'");
         let db = rt.db();
         let ht = db.hypertables();
-        ht.route("telemetry", 1_000 * 1_000_000).expect("old chunk");
-        ht.route("telemetry", 100_000 * 1_000_000)
-            .expect("fresh chunk");
+        ht.route("telemetry", 1_000 * 1_000_000).expect("");
+        ht.route("telemetry", 100_000 * 1_000_000).expect("");
         assert_eq!(ht.show_chunks("telemetry").len(), 2);
         rt.sweep_retention_tick_at(64, 100_000);
         assert_eq!(ht.show_chunks("telemetry").len(), 1);
         let state = rt.inner.retention_sweeper.read().get("telemetry");
-        assert!(
-            state.segments_retired_total >= 1,
-            "expected at least 1 retired chunk, got {}",
-            state.segments_retired_total
-        );
+        assert!(state.segments_retired_total >= 1);
     }
-
     #[test]
     fn stream_retention_sweep_expires_old_entries_in_order() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::mem();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1260,24 +1178,19 @@ mod universal_ttl_tests {
             "INSERT INTO events (created_at, payload) VALUES ({now_ms}, 'fresh')"
         ));
         rt.exec("ALTER COLLECTION events SET RETENTION 5 s");
-
         rt.sweep_retention_tick_at(64, now_ms);
         let state = rt.inner.retention_sweeper.read().get("events");
-        assert_eq!(
-            state.rows_swept_total, 1,
-            "expected 1 expired stream row swept"
-        );
-        let rows = rt.exec("SELECT payload FROM events").result.records;
-        assert_eq!(rows.len(), 1, "only fresh event should remain: {rows:?}");
+        assert_eq!(state.rows_swept_total, 1);
+        let rows = rt.rows("SELECT payload FROM events");
+        assert_eq!(rows.len(), 1);
         assert_eq!(
             rows[0].get("payload"),
             Some(&reddb_types::Value::text("fresh"))
         );
     }
-
     #[test]
     fn b67_sql_with_ttl_anchors_exact_ms_deadline_across_second_boundary() {
-        let rt = RedDBRuntime::in_memory().expect("runtime");
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE TABLE ttl_exact (id INT, note TEXT)");
         let before_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1288,32 +1201,26 @@ mod universal_ttl_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-
         let db = rt.db();
-        let manager = db.store().get_collection("ttl_exact").expect("manager");
+        let manager = db.store().get_collection("ttl_exact").expect("");
         let entries = manager.metadata_expiry_entries();
         assert_eq!(entries.len(), 1);
         let (deadline, id) = entries[0];
         assert!(
             deadline >= before_ms.saturating_add(1_000)
                 && deadline <= after_ms.saturating_add(1_000),
-            "1s TTL deadline {deadline} must stay within exact-ms [{}, {}]",
+            "{deadline} {} {}",
             before_ms.saturating_add(1_000),
             after_ms.saturating_add(1_000)
         );
-        let entity = manager.get(id).expect("entity");
-        assert!(
-            !db.try_entity_expired_at("ttl_exact", &entity, before_ms.saturating_add(500))
-                .expect("check 500ms"),
-            "1s TTL must never expire at 500 ms"
-        );
-        assert!(
-            db.try_entity_expired_at("ttl_exact", &entity, after_ms.saturating_add(1_000))
-                .expect("check 1000ms"),
-            "1s TTL must be expired once 1000 ms has elapsed"
-        );
+        let entity = manager.get(id).expect("");
+        assert!(!db
+            .try_entity_expired_at("ttl_exact", &entity, before_ms.saturating_add(500))
+            .expect(""));
+        assert!(db
+            .try_entity_expired_at("ttl_exact", &entity, after_ms.saturating_add(1_000))
+            .expect(""));
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn b67_owned_ttl_sweep_is_not_starved_by_earlier_mirror_deadlines() {
@@ -1325,16 +1232,14 @@ mod universal_ttl_tests {
         use crate::replication::supervisor::{SupervisorConfig, SupervisorMode, SupervisorNode};
         use crate::replication::FailoverProfile;
         use reddb_file::{DurableControlPlaneKind, FileControlPlaneLog};
-
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("starvation.rdb");
         let cp_path = dir.path().join("control_plane.log");
         let tokio_rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("tokio");
-        let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path))
-            .expect("open runtime");
+            .expect("");
+        let rt = RedDBRuntime::with_options(crate::RedDBOptions::persistent(&db_path)).expect("");
         let peers = vec![
             ClusterPeerInfo::data(
                 "node-1",
@@ -1374,48 +1279,47 @@ mod universal_ttl_tests {
         let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
         coordinator
             .attach_runtime(rt.clone(), tokio_rt.handle().clone())
-            .expect("attach coordinator");
-
+            .expect("");
         rt.exec("CREATE KV starve_kv");
         let split = PRODUCTION_HASH_SLOT_COUNT / 2;
         let cp_log = FileControlPlaneLog::new(&cp_path);
         let payload = serde_json::to_vec(&ClusterCatalogEvent::EstablishCollection {
-            collection: "starve_kv".to_string(),
-            shard_column: "key".to_string(),
-            shard_key_mode: "hash".to_string(),
+            collection: "starve_kv".into(),
+            shard_column: "key".into(),
+            shard_key_mode: "hash".into(),
             ranges: vec![
                 WireRangeOwnership {
-                    collection: "starve_kv".to_string(),
+                    collection: "starve_kv".into(),
                     range_id: 1,
                     slot_start: 0,
                     slot_end: split,
-                    owner_id: "node-2".to_string(),
+                    owner_id: "node-2".into(),
                     hot_mirror_replicas: vec!["node-1".to_string()],
                     replication_factor: 2,
                     ownership_epoch: 1,
                     catalog_version: 1,
-                    shard_key_mode: "hash".to_string(),
+                    shard_key_mode: "hash".into(),
                 },
                 WireRangeOwnership {
-                    collection: "starve_kv".to_string(),
+                    collection: "starve_kv".into(),
                     range_id: 2,
                     slot_start: split,
                     slot_end: PRODUCTION_HASH_SLOT_COUNT,
-                    owner_id: "node-1".to_string(),
+                    owner_id: "node-1".into(),
                     hot_mirror_replicas: vec!["node-2".to_string()],
                     replication_factor: 2,
                     ownership_epoch: 1,
                     catalog_version: 1,
-                    shard_key_mode: "hash".to_string(),
+                    shard_key_mode: "hash".into(),
                 },
             ],
             time_bucket_ns: None,
         })
-        .expect("serialize event");
+        .expect("");
         let entry = cp_log
             .append(1, DurableControlPlaneKind::OwnershipTransition, payload)
-            .expect("append");
-        cp_log.commit_entry(&entry).expect("commit");
+            .expect("");
+        cp_log.commit_entry(&entry).expect("");
         coordinator.sync_from_control_log(&cp_log);
         let mut mirror_keys = Vec::new();
         let mut owned_keys = Vec::new();
@@ -1433,45 +1337,34 @@ mod universal_ttl_tests {
         }
         assert_eq!(mirror_keys.len(), 80);
         assert_eq!(owned_keys.len(), 5);
-
         let store = rt.db().store();
         for (i, key) in mirror_keys.iter().enumerate() {
             rt.exec(&format!("KV PUT starve_kv.{key} = 'm'"));
-            let (_, id) = rt
-                .get_kv("starve_kv", key)
-                .expect("get mirror key")
-                .expect("mirror key exists");
+            let (_, id) = rt.get_kv("starve_kv", key).expect("").expect("");
             let mut meta = crate::storage::unified::Metadata::new();
             meta.set(
                 "_expires_at",
                 crate::storage::unified::MetadataValue::Timestamp(1_000 + i as u64),
             );
-            store.set_metadata("starve_kv", id, meta).expect("set meta");
+            store.set_metadata("starve_kv", id, meta).expect("");
         }
         for (i, key) in owned_keys.iter().enumerate() {
             rt.exec(&format!("KV PUT starve_kv.{key} = 'o'"));
-            let (_, id) = rt
-                .get_kv("starve_kv", key)
-                .expect("get owned key")
-                .expect("owned key exists");
+            let (_, id) = rt.get_kv("starve_kv", key).expect("").expect("");
             let mut meta = crate::storage::unified::Metadata::new();
             meta.set(
                 "_expires_at",
                 crate::storage::unified::MetadataValue::Timestamp(2_000 + i as u64),
             );
-            store.set_metadata("starve_kv", id, meta).expect("set meta");
+            store.set_metadata("starve_kv", id, meta).expect("");
         }
         let swept = rt.sweep_individual_ttl_tick_at(8, 5_000);
-        assert_eq!(swept, 5, "all 5 owned rows must be swept in one tick");
-        let manager = store.get_collection("starve_kv").expect("manager");
+        assert_eq!(swept, 5);
+        let manager = store.get_collection("starve_kv").expect("");
         let visible_remaining = manager.scan(None, |_| true).len();
-        assert_eq!(
-            visible_remaining, 80,
-            "all 80 hot-mirror rows must remain untouched until their owner replicates deletes"
-        );
+        assert_eq!(visible_remaining, 80);
         supervisor.stop();
     }
-
     #[cfg(not(target_family = "wasm"))]
     #[test]
     fn b67_three_node_cluster_replicated_ttl_sweep_clears_all_mirrors_and_persists_across_restart()
@@ -1488,8 +1381,7 @@ mod universal_ttl_tests {
         };
         use crate::replication::{CommitPolicy, FailoverProfile};
         use reddb_file::{DurableControlPlaneKind, FileControlPlaneLog};
-
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let node_ids = ["n1", "n2", "n3"];
         let db_paths: Vec<_> = (0..3)
             .map(|i| dir.path().join(format!("{}.rdb", node_ids[i])))
@@ -1498,13 +1390,13 @@ mod universal_ttl_tests {
             .worker_threads(4)
             .enable_all()
             .build()
-            .expect("cluster tokio runtime");
+            .expect("");
         cluster_rt.block_on(async {
             let mut listeners = Vec::new();
             let mut addrs = Vec::new();
             for _ in 0..3 {
-                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-                addrs.push(listener.local_addr().expect("addr").to_string());
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+                addrs.push(listener.local_addr().expect("").to_string());
                 listeners.push(listener);
             }
             let urls: Vec<String> = addrs.iter().map(|a| format!("http://{a}")).collect();
@@ -1514,7 +1406,6 @@ mod universal_ttl_tests {
             let all_sup_peers: Vec<SupervisorPeer> = (0..3)
                 .map(|i| SupervisorPeer::data(node_ids[i], &urls[i]))
                 .collect();
-
             let cp_path = dir.path().join("control_plane.log");
             let n_ranges: u16 = 6;
             let stride = PRODUCTION_HASH_SLOT_COUNT / n_ranges;
@@ -1530,7 +1421,7 @@ mod universal_ttl_tests {
                 let r1 = (owner_idx + 1) % 3;
                 let r2 = (owner_idx + 2) % 3;
                 ranges.push(WireRangeOwnership {
-                    collection: "bench_kv".to_string(),
+                    collection: "bench_kv".into(),
                     range_id: u64::from(idx) + 1,
                     slot_start,
                     slot_end,
@@ -1539,35 +1430,33 @@ mod universal_ttl_tests {
                     replication_factor: 3,
                     ownership_epoch: 1,
                     catalog_version: 1,
-                    shard_key_mode: "hash".to_string(),
+                    shard_key_mode: "hash".into(),
                 });
             }
             let cp_log = FileControlPlaneLog::new(&cp_path);
             let payload = serde_json::to_vec(&ClusterCatalogEvent::EstablishCollection {
-                collection: "bench_kv".to_string(),
-                shard_column: "key".to_string(),
-                shard_key_mode: "hash".to_string(),
+                collection: "bench_kv".into(),
+                shard_column: "key".into(),
+                shard_key_mode: "hash".into(),
                 ranges,
                 time_bucket_ns: None,
             })
-            .expect("serialize catalog");
+            .expect("");
             let cp_entry = cp_log
                 .append(1, DurableControlPlaneKind::OwnershipTransition, payload)
-                .expect("append catalog");
-            cp_log.commit_entry(&cp_entry).expect("commit catalog");
-
+                .expect("");
+            cp_log.commit_entry(&cp_entry).expect("");
             let mut runtimes = Vec::new();
             let mut coords = Vec::new();
             let mut supervisors = Vec::new();
             let mut servers = Vec::new();
-
             for (i, listener) in listeners.into_iter().enumerate() {
                 let mut rt = RedDBRuntime::with_options(
                     crate::RedDBOptions::persistent(&db_paths[i])
                         .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
-                        .expect("cluster preset"),
+                        .expect(""),
                 )
-                .expect("persistent runtime");
+                .expect("");
                 rt.stop_background_tasks_for_test();
                 let sup_cfg = SupervisorConfig::from_failover_profile(
                     node_ids[i],
@@ -1589,10 +1478,9 @@ mod universal_ttl_tests {
                 let coord = LiveClusterCoordinator::new(cfg, Arc::clone(&sup));
                 coord
                     .attach_runtime(rt.clone(), tokio::runtime::Handle::current())
-                    .expect("attach coordinator");
+                    .expect("");
                 coord.sync_from_control_log(&cp_log);
                 rt.exec("CREATE KV bench_kv");
-
                 let server = RedDBGrpcServer::with_options(
                     rt.clone(),
                     GrpcServerOptions {
@@ -1619,7 +1507,7 @@ mod universal_ttl_tests {
                     let sql = format!("KV PUT bench_kv.ttl_{i:02} = 'v_{i}' EXPIRE 2s");
                     coord0
                         .intercept_query(&sql, &[], Some(CommitPolicy::Quorum), 0, false)
-                        .expect("quorum ttl put");
+                        .expect("");
                 }
                 coord0
                     .intercept_query(
@@ -1629,10 +1517,10 @@ mod universal_ttl_tests {
                         0,
                         false,
                     )
-                    .expect("quorum permanent put");
+                    .expect("");
             })
             .await
-            .expect("seed cluster ttl");
+            .expect("");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let counts: Vec<usize> = runtimes
@@ -1647,10 +1535,7 @@ mod universal_ttl_tests {
                 if counts == vec![31, 31, 31] {
                     break;
                 }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "expected 31 replicated rows on all 3 nodes before sweep, got {counts:?}"
-                );
+                assert!(std::time::Instant::now() < deadline);
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             let future_ms = std::time::SystemTime::now()
@@ -1665,13 +1550,10 @@ mod universal_ttl_tests {
                     rt_clone.sweep_individual_ttl_tick_at(256, future_ms)
                 })
                 .await
-                .expect("sweep join");
+                .expect("");
                 total_swept += swept;
             }
-            assert_eq!(
-                total_swept, 30,
-                "exactly 30 owned expired rows must be swept across the 3 range owners"
-            );
+            assert_eq!(total_swept, 30);
             let converge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let visible_counts: Vec<usize> = runtimes
@@ -1686,13 +1568,9 @@ mod universal_ttl_tests {
                 if visible_counts == vec![1, 1, 1] {
                     break;
                 }
-                assert!(
-                    std::time::Instant::now() < converge_deadline,
-                    "hot mirrors must reclaim all 30 expired rows via replicated deletes; remaining visible counts={visible_counts:?}"
-                );
+                assert!(std::time::Instant::now() < converge_deadline);
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-
             for task in servers {
                 task.abort();
                 let _ = task.await;
@@ -1701,8 +1579,8 @@ mod universal_ttl_tests {
                 sup.stop();
             }
             for rt in &runtimes {
-                rt.checkpoint().expect("checkpoint");
-                rt.graceful_shutdown(true).expect("shutdown");
+                rt.checkpoint().expect("");
+                rt.graceful_shutdown(true).expect("");
                 rt.detach_cluster_coordinator();
             }
             drop(coords);
@@ -1714,55 +1592,24 @@ mod universal_ttl_tests {
             let reopened = RedDBRuntime::with_options(
                 crate::RedDBOptions::persistent(path)
                     .with_storage_profile(crate::StorageDeployPreset::Cluster.selection())
-                    .expect("reopen cluster preset"),
+                    .expect(""),
             )
-            .unwrap_or_else(|err| panic!("reopen runtime {}: {err}", node_ids[i]));
-            let manager = reopened
-                .db()
-                .store()
-                .get_collection("bench_kv")
-                .expect("bench_kv exists");
+            .unwrap_or_else(|err| panic!("{} {err}", node_ids[i]));
+            let manager = reopened.db().store().get_collection("bench_kv").expect("");
             let visible_count = manager.scan(None, |_| true).len();
-            assert_eq!(
-                visible_count, 1,
-                "node {} must have exactly 1 live row (`ttl_z`) after restart, got {visible_count}",
-                node_ids[i]
-            );
-            assert_eq!(
-                manager.scheduled_metadata_expiry_count(),
-                0,
-                "node {} must have 0 scheduled TTL expiries after restart",
-                node_ids[i]
-            );
-            let list = reopened.exec("KV LIST bench_kv PREFIX ttl_").result.records;
-            assert_eq!(
-                list.len(),
-                1,
-                "node {} post-restart KV LIST must return only ttl_z",
-                node_ids[i]
-            );
+            assert_eq!(visible_count, 1);
+            assert_eq!(manager.scheduled_metadata_expiry_count(), 0);
+            let list = reopened.rows("KV LIST bench_kv PREFIX ttl_");
+            assert_eq!(list.len(), 1);
             assert_eq!(list[0].get("key"), Some(&reddb_types::Value::text("ttl_z")));
-            let sql_rows = reopened
-                .exec("SELECT key, value FROM bench_kv ORDER BY key")
-                .result
-                .records;
-            assert_eq!(
-                sql_rows.len(),
-                1,
-                "node {} post-restart SQL SELECT must return only ttl_z",
-                node_ids[i]
-            );
+            let sql_rows = reopened.rows("SELECT key, value FROM bench_kv ORDER BY key");
+            assert_eq!(sql_rows.len(), 1);
             assert_eq!(
                 sql_rows[0].get("key"),
                 Some(&reddb_types::Value::text("ttl_z"))
             );
-            assert_eq!(
-                reopened
-                    .get_kv("bench_kv", "ttl_00")
-                    .expect("post-restart kv get"),
-                None
-            );
-            reopened.graceful_shutdown(true).expect("reopen shutdown");
+            assert_eq!(reopened.get_kv("bench_kv", "ttl_00").expect(""), None);
+            reopened.graceful_shutdown(true).expect("");
         }
     }
 }

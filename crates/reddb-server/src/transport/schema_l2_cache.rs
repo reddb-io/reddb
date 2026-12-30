@@ -67,7 +67,6 @@ where
             evictions: AtomicU64::new(0),
         }
     }
-
     pub fn get(&self, key: &K) -> Option<Arc<V>> {
         let guard = self.map.read();
         if let Some(entry) = guard.entries.get(key) {
@@ -76,12 +75,10 @@ where
         }
         None
     }
-
     pub fn get_or_build(&self, key: K, build: impl FnOnce() -> V) -> Arc<V> {
         let Ok(value) = self.try_get_or_build(key, || Ok::<V, std::convert::Infallible>(build()));
         value
     }
-
     pub fn try_get_or_build<E>(
         &self,
         key: K,
@@ -105,7 +102,6 @@ where
             }
             guard.global_generation
         };
-
         self.misses.fetch_add(1, Ordering::Relaxed);
         let built = match build() {
             Ok(v) => Arc::new(v),
@@ -138,26 +134,22 @@ where
                 );
             }
         }
-
         drop(_singleflight_guard);
         self.prune_unused_key_lock(&key, &key_lock);
         Ok(built)
     }
-
     pub fn invalidate_key(&self, key: &K) -> bool {
         let mut guard = self.map.write();
         guard.global_generation = guard.global_generation.wrapping_add(1);
         self.invalidations.fetch_add(1, Ordering::Relaxed);
         guard.entries.remove(key).is_some()
     }
-
     pub fn invalidate_all(&self) {
         let mut guard = self.map.write();
         guard.global_generation = guard.global_generation.wrapping_add(1);
         guard.entries.clear();
         self.invalidations.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn stats(&self) -> SchemaL2CacheStats {
         let entries = self.map.read().entries.len();
         SchemaL2CacheStats {
@@ -170,7 +162,6 @@ where
             evictions: self.evictions.load(Ordering::Relaxed),
         }
     }
-
     fn acquire_key_lock(&self, key: &K) -> Arc<Mutex<()>> {
         let mut locks = self.key_locks.lock();
         Arc::clone(
@@ -179,7 +170,6 @@ where
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
     }
-
     fn prune_unused_key_lock(&self, key: &K, held: &Arc<Mutex<()>>) {
         let mut locks = self.key_locks.lock();
         if let Some(existing) = locks.get(key) {
@@ -195,13 +185,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Barrier;
-
     #[test]
     fn singleflight_coalesces_128_concurrent_reconnect_sessions_to_one_build() {
         let cache = Arc::new(SharedSchemaL2Cache::<String, String>::new(64));
         let builds = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(128));
-
         let mut handles = Vec::with_capacity(128);
         for _ in 0..128 {
             let c = Arc::clone(&cache);
@@ -216,26 +204,20 @@ mod tests {
                 })
             }));
         }
-
         let results: Vec<Arc<String>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert_eq!(builds.load(Ordering::SeqCst), 1, "must build exactly once");
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
         for ptr in &results {
-            assert!(
-                Arc::ptr_eq(&results[0], ptr),
-                "all 128 sessions must share ONE immutable Arc descriptor"
-            );
+            assert!(Arc::ptr_eq(&results[0], ptr));
         }
         let stats = cache.stats();
         assert_eq!(stats.misses, 1);
         assert_eq!(stats.entries, 1);
         assert!(stats.hits >= 127);
     }
-
     #[test]
     fn distinct_keys_build_in_parallel_without_cross_key_blocking() {
         let cache = Arc::new(SharedSchemaL2Cache::<String, usize>::new(64));
         let both_building = Arc::new(Barrier::new(2));
-
         let c1 = Arc::clone(&cache);
         let b1 = Arc::clone(&both_building);
         let t1 = std::thread::spawn(move || {
@@ -244,7 +226,6 @@ mod tests {
                 1
             })
         });
-
         let c2 = Arc::clone(&cache);
         let b2 = Arc::clone(&both_building);
         let t2 = std::thread::spawn(move || {
@@ -253,18 +234,15 @@ mod tests {
                 2
             })
         });
-
         assert_eq!(*t1.join().unwrap(), 1);
         assert_eq!(*t2.join().unwrap(), 2);
         assert_eq!(cache.stats().entries, 2);
     }
-
     #[test]
     fn concurrent_invalidation_prevents_stale_build_publication() {
         let cache = Arc::new(SharedSchemaL2Cache::<String, u32>::new(16));
         let entered = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
-
         let c_builder = Arc::clone(&cache);
         let e_b = Arc::clone(&entered);
         let r_b = Arc::clone(&release);
@@ -275,18 +253,15 @@ mod tests {
                 1
             })
         });
-
         entered.wait();
         cache.invalidate_key(&"users".into());
         release.wait();
-
         assert_eq!(*t.join().unwrap(), 1);
         assert!(cache.get(&"users".into()).is_none());
         let fresh = cache.get_or_build("users".into(), || 2);
         assert_eq!(*fresh, 2);
         assert_eq!(*cache.get(&"users".into()).unwrap(), 2);
     }
-
     #[test]
     fn enforces_max_entries_eviction_and_does_not_cache_errors() {
         let cache = SharedSchemaL2Cache::<usize, usize>::new(2);
@@ -294,7 +269,6 @@ mod tests {
             .try_get_or_build(1, || Err::<usize, &str>("boom"))
             .is_err());
         assert!(cache.get(&1).is_none());
-
         assert_eq!(*cache.get_or_build(1, || 10), 10);
         assert_eq!(*cache.get_or_build(2, || 20), 20);
         assert_eq!(*cache.get_or_build(3, || 30), 30);

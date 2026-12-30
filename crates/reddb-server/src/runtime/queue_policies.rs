@@ -28,7 +28,6 @@ impl RedDBRuntime {
     fn checks_queue_messages(&self, queue: &str) -> bool {
         self.is_rls_enabled(queue) && row_policies_limit_caller()
     }
-
     pub(super) fn prepare_queue_policies(
         &self,
         cmd: &QueueCommand,
@@ -64,7 +63,6 @@ impl RedDBRuntime {
         }
         Ok(scope)
     }
-
     pub(super) fn fill_message_tenant(&self, cmd: &QueueCommand) -> Option<QueueCommand> {
         let (QueueCommand::Push { queue, .. } | QueueCommand::PushBatch { queue, .. }) = cmd else {
             return None;
@@ -93,7 +91,6 @@ impl RedDBRuntime {
         }
         Some(filled)
     }
-
     fn queue_message_access(
         &self,
         queue: &str,
@@ -111,7 +108,6 @@ impl RedDBRuntime {
         }
         Ok(Some(true))
     }
-
     pub(super) fn queue_message_admitted(
         &self,
         queue: &str,
@@ -130,7 +126,6 @@ impl RedDBRuntime {
             }
         }
     }
-
     pub(super) fn check_queue_delivery(
         &self,
         queue: &str,
@@ -151,7 +146,6 @@ impl RedDBRuntime {
             )),
         })
     }
-
     pub(super) fn check_queue_ack(&self, queue: &str, message_id: EntityId) -> RedDBResult<()> {
         if self.queue_message_admitted(queue, message_id, &[PolicyAction::Select])
             && !self.queue_message_admitted(queue, message_id, &[PolicyAction::Delete])
@@ -162,7 +156,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn check_queue_push<'a>(
         &self,
         queue: &str,
@@ -199,7 +192,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(super) fn find_queue_duplicate(
         &self,
         store: &UnifiedStore,
@@ -238,7 +230,6 @@ impl RedDBRuntime {
         }
         Ok(None)
     }
-
     pub(super) fn queue_dedup_tenant(&self, queue: &str) -> Option<String> {
         self.checks_queue_messages(queue)
             .then(current_tenant)

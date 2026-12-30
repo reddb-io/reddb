@@ -42,6 +42,47 @@ pub(crate) const ADMIN_TOKEN_MIDDLEWARE: &[RouteMiddleware] = &[
     RouteMiddleware::QuotaGate,
 ];
 
+macro_rules! route_entry {
+    ($id:literal, $m:ident, $p:literal, [$($am:ident $a:literal : $ar:literal),+ $(,)?], $h:expr) => {{
+        const ALIASES: &[crate::server::route_catalog::RouteAlias] = &[$(
+            crate::server::route_catalog::RouteAlias::canonical(
+                crate::server::route_catalog::RouteMethod::$am,
+                $a,
+                $ar,
+            )
+        ),+];
+        crate::server::route_catalog::RouteEntry::with_aliases(
+            $id,
+            crate::server::route_catalog::RouteMethod::$m,
+            $p,
+            ALIASES,
+            $h,
+        )
+    }};
+    ($id:literal, $m:ident, $p:literal, $a:literal : $ar:literal, $h:expr) => {
+        crate::server::routes::common::route_entry!($id, $m, $p, [$m $a : $ar], $h)
+    };
+    ($id:literal, $m:ident, $p:literal, $h:expr) => {
+        crate::server::route_catalog::RouteEntry::new(
+            $id,
+            crate::server::route_catalog::RouteMethod::$m,
+            $p,
+            $h,
+        )
+    };
+}
+
+macro_rules! routes {
+    ($reason:literal; $($m:ident $p:literal => $a:literal | $id:literal => $h:expr),* $(,)?) => {
+        &[$(crate::server::routes::common::route_entry!($id, $m, $p, $a : $reason, $h)),*]
+    };
+    ($($m:ident $p:literal | $id:literal => $h:expr),* $(,)?) => {
+        &[$(crate::server::routes::common::route_entry!($id, $m, $p, $h)),*]
+    };
+}
+
+pub(crate) use {route_entry, routes};
+
 pub(crate) fn collection_access_deny(
     server: &RedDBServer,
     req: &RouteRequest<'_>,

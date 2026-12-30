@@ -69,7 +69,7 @@ pub fn persisted() -> PhysicalCollectionContract {
 }
 
 fn contract() -> CollectionContract {
-    collection_contract_from_persisted(persisted()).expect("valid contract")
+    collection_contract_from_persisted(persisted()).expect("")
 }
 
 fn contract_round_trip() {
@@ -134,20 +134,14 @@ fn contract_round_trip() {
                 model: "vision".into(),
             }),
         });
-        let native_json = reddb_file::encode_physical_collection_contract_json(&expected)
-            .expect("canonical file codec");
-        let decoded =
-            collection_contract_from_persisted(expected.clone()).expect("runtime mapping");
+        let native_json =
+            reddb_file::encode_physical_collection_contract_json(&expected).expect("");
+        let decoded = collection_contract_from_persisted(expected.clone()).expect("");
         assert_eq!(collection_contract_to_persisted(&decoded), expected);
-        let native_value = reddb_engine::json::from_str(&native_json)
-            .expect("canonical file codec must emit valid JSON");
-        assert_eq!(
-            collection_contract_to_json(&decoded),
-            native_value,
-            "runtime and file codecs must preserve the same JSON value"
-        );
+        let native_value = reddb_engine::json::from_str(&native_json).expect("");
+        assert_eq!(collection_contract_to_json(&decoded), native_value);
         let bytes = serialize_collection_contracts(&[decoded]);
-        let restored = deserialize_collection_contracts(&bytes).expect("contract blob");
+        let restored = deserialize_collection_contracts(&bytes).expect("");
         assert_eq!(collection_contract_to_persisted(&restored[0]), expected);
     }
 }
@@ -155,12 +149,9 @@ fn contract_round_trip() {
 fn legacy_defaults_and_corruption() {
     let legacy = reddb_engine::json::from_str(
         r#"{"name":"legacy","declared_model":"document","schema_mode":"dynamic","origin":"implicit","version":1,"created_at_unix_ms":0,"updated_at_unix_ms":0}"#,
-    ).expect("legacy JSON");
-    let decoded = collection_contract_from_json(&legacy).expect("legacy contract");
-    assert!(
-        decoded.context_index_enabled,
-        "legacy default stays enabled"
-    );
+    ).expect("");
+    let decoded = collection_contract_from_json(&legacy).expect("");
+    assert!(decoded.context_index_enabled);
     assert!(!decoded.timestamps_enabled);
     assert!(!decoded.append_only);
     assert!(decoded.declared_columns.is_empty());
@@ -171,20 +162,14 @@ fn legacy_defaults_and_corruption() {
         let mut value = collection_contract_to_json(&contract());
         value[field] = reddb_types::json::Value::String("invalid".into());
         let error = collection_contract_from_json(&value).expect_err("invalid persisted contract");
-        assert!(
-            is_collection_contract_decode_error(&error),
-            "typed failure for {field}"
-        );
+        assert!(is_collection_contract_decode_error(&error));
     }
     for retired in ["mixed", "hll", "sketch", "filter"] {
         let mut legacy = collection_contract_to_json(&contract());
         legacy["declared_model"] = reddb_types::json::Value::String(retired.into());
         let error = collection_contract_from_json(&legacy)
             .expect_err("retired collection model must fail closed");
-        assert!(
-            is_collection_contract_decode_error(&error),
-            "typed failure for retired model {retired}"
-        );
+        assert!(is_collection_contract_decode_error(&error));
     }
     let named = |name: &str, model: &str| {
         let mut value = collection_contract_to_json(&contract());
@@ -203,7 +188,7 @@ fn legacy_defaults_and_corruption() {
         named("hits", "sketch"),
         named("seen", "filter"),
     ]))
-    .expect("catalog with old sketches");
+    .expect("");
     assert_eq!(restored.len(), 1);
     assert_eq!(restored[0].name, "people");
     let error = deserialize_collection_contracts(&blob(vec![
@@ -213,12 +198,12 @@ fn legacy_defaults_and_corruption() {
     ]))
     .expect_err("mixed collections");
     assert!(is_collection_contract_decode_error(&error));
-    assert!(error.to_string().contains("one, two"), "{error}");
+    assert!(error.to_string().contains("one, two"));
 }
 
 fn schema_resolution() {
     let mut contract = contract();
-    let columns = resolved_contract_columns(&contract).expect("declared rules");
+    let columns = resolved_contract_columns(&contract).expect("");
     assert_eq!(columns[0].data_type, DataType::Integer);
     assert!(columns[0].not_null);
     assert_eq!(columns[0].default.as_deref(), Some("1"));
@@ -237,9 +222,9 @@ fn schema_resolution() {
     });
     contract.declared_columns.clear();
     let value = collection_contract_to_json(&contract);
-    let restored = collection_contract_from_json(&value).expect("table definition payload");
+    let restored = collection_contract_from_json(&value).expect("");
     assert_eq!(restored.table_def, contract.table_def);
-    let columns = resolved_contract_columns(&restored).expect("table rules");
+    let columns = resolved_contract_columns(&restored).expect("");
     assert_eq!(columns.len(), 1);
     assert_eq!(columns[0].name, "status");
     assert_eq!(columns[0].data_type, DataType::Enum);
@@ -253,7 +238,7 @@ fn stored_expression_admission() {
     assert!(has_contract_expressions(&contract));
     assert_eq!(
         generated_order(&contract)
-            .expect("dependency order")
+            .expect("")
             .iter()
             .map(|column| column.name.as_str())
             .collect::<Vec<_>>(),
@@ -281,11 +266,11 @@ fn immutable_cache_and_invalidation() {
     let mut current = contract();
     current.version = 4;
     cache.insert(current.clone());
-    let updated = cache.get_or_load(|| panic!("already cached"));
+    let updated = cache.get_or_load(|| panic!());
     assert_eq!(original["orders"].version, 3);
     assert_eq!(updated["orders"].version, 4);
-    assert_eq!(cache.remove("orders").expect("removed").version, 4);
-    assert!(cache.get_or_load(|| panic!("cached removal")).is_empty());
+    assert_eq!(cache.remove("orders").expect("").version, 4);
+    assert!(cache.get_or_load(|| panic!()).is_empty());
     cache.invalidate();
     let mut loads = 0;
     let rebuilt = cache.get_or_load(|| {
@@ -295,9 +280,9 @@ fn immutable_cache_and_invalidation() {
         }
         vec![current.clone()]
     });
-    assert_eq!(loads, 2, "cannot publish across an invalidation");
+    assert_eq!(loads, 2);
     cache.replace(Default::default());
-    assert!(cache.get_or_load(|| panic!("replaced")).is_empty());
+    assert!(cache.get_or_load(|| panic!()).is_empty());
     assert_eq!(rebuilt["orders"].version, 4);
     assert!(!Arc::ptr_eq(&original, &updated));
     for remove in [false, true] {
@@ -325,14 +310,13 @@ pub fn snapshot_fixture() -> Vec<u8> {
 }
 
 pub fn verify_snapshot(bytes: &[u8]) -> u32 {
-    let (store, _) = ResidentStore::from_snapshot(bytes, &ManagerConfig::default(), true, 1000)
-        .expect("canonical snapshot recovery");
+    let (store, _) =
+        ResidentStore::from_snapshot(bytes, &ManagerConfig::default(), true, 1000).expect("");
     assert!(store.get_collection("orders").is_some());
-    let contracts =
-        deserialize_collection_contracts(&store.aux_metadata()).expect("recovered catalog");
+    let contracts = deserialize_collection_contracts(&store.aux_metadata()).expect("");
     assert_eq!(contracts.len(), 1);
     assert_eq!(collection_contract_to_persisted(&contracts[0]), persisted());
-    validate_contract_expressions(&contracts[0]).expect("schema survives restart");
+    validate_contract_expressions(&contracts[0]).expect("");
     1
 }
 
@@ -347,7 +331,7 @@ fn stored_expression_types() {
     let mut table = persisted();
     table.context_index_fields.clear();
     table.declared_columns = vec![price, label];
-    let opened = collection_contract_from_persisted(table).expect("a stored table opens");
+    let opened = collection_contract_from_persisted(table).expect("");
     validate_contract_expressions(&opened).expect_err("refused for a new table");
 }
 

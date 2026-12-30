@@ -45,20 +45,12 @@ pub fn verify_recovery(store: &ResidentStore) -> u32 {
     let entities = super::record_corpus::entities();
     let metadata = super::metadata_corpus::metadata();
     assert_eq!(store.list_collections().len(), entities.len() + 1);
-    assert_eq!(
-        store
-            .get_collection("empty")
-            .expect("empty collection")
-            .count(),
-        0
-    );
+    assert_eq!(store.get_collection("empty").expect("").count(), 0);
     assert_eq!(store.query_all(|_| true).len(), entities.len());
     for entity in &entities {
         let collection = format!("record_{}", entity.id.raw());
-        let manager = store
-            .get_collection(&collection)
-            .expect("replayed collection");
-        let (owner, found) = store.get_any(entity.id).expect("replayed entity");
+        let manager = store.get_collection(&collection).expect("");
+        let (owner, found) = store.get_any(entity.id).expect("");
         assert_eq!(owner, collection);
         assert_eq!(manager.count(), 1);
         assert_eq!(
@@ -66,7 +58,7 @@ pub fn verify_recovery(store: &ResidentStore) -> u32 {
             serialize_entity_record(entity, Some(&metadata), 12)
         );
     }
-    u32::try_from(entities.len()).expect("fixture count fits u32")
+    u32::try_from(entities.len()).expect("")
 }
 
 fn recovery_fixture() {
@@ -153,16 +145,8 @@ fn canonical_action_frames() {
     ];
     for (action, expected) in actions().into_iter().zip(expected) {
         let bytes = action.encode();
-        assert_eq!(
-            decode_store_wal_action_frame(&bytes).expect("canonical frame"),
-            expected
-        );
-        assert_eq!(
-            StoreWalAction::decode(&bytes)
-                .expect("typed decode")
-                .encode(),
-            bytes
-        );
+        assert_eq!(decode_store_wal_action_frame(&bytes).expect(""), expected);
+        assert_eq!(StoreWalAction::decode(&bytes).expect("").encode(), bytes);
     }
 }
 
@@ -170,10 +154,7 @@ fn impossible_counts_and_truncation() {
     for action in actions() {
         let bytes = action.encode();
         for end in 0..bytes.len() {
-            assert!(
-                StoreWalAction::decode(&bytes[..end]).is_err(),
-                "incomplete action at {end}"
-            );
+            assert!(StoreWalAction::decode(&bytes[..end]).is_err());
         }
     }
     for tag in [5, 6] {
@@ -190,10 +171,10 @@ fn impossible_counts_and_truncation() {
 }
 
 fn replay(store: &ResidentStore, action: StoreWalAction) {
-    let action = StoreWalAction::decode(&action.encode()).expect("persisted action");
+    let action = StoreWalAction::decode(&action.encode()).expect("");
     store
         .apply_replayed_action(&action, 12, &ManagerConfig::default())
-        .expect("resident replay");
+        .expect("");
 }
 
 fn aux_metadata_replay() {
@@ -219,10 +200,8 @@ fn entity_record_replay() {
             &store,
             StoreWalAction::upsert_entity(&collection, entity, Some(&metadata), 12),
         );
-        let manager = store
-            .get_collection(&collection)
-            .expect("recovered collection");
-        let found = manager.get(entity.id).expect("recovered entity");
+        let manager = store.get_collection(&collection).expect("");
+        let found = manager.get(entity.id).expect("");
         assert_eq!(
             serialize_entity_record(&found, manager.get_metadata(entity.id).as_ref(), 12),
             serialize_entity_record(entity, Some(&metadata), 12)
@@ -238,10 +217,7 @@ fn entity_record_replay() {
                 entity_id: entity.id.raw(),
             },
         );
-        assert!(
-            store.get_any(entity.id).is_none(),
-            "replay invalidates the entity cache"
-        );
+        assert!(store.get_any(entity.id).is_none());
         replay(
             &store,
             StoreWalAction::DeleteEntityRecord {
@@ -298,7 +274,7 @@ fn host_index_boundaries() {
     let record = serialize_entity_record(&node, None, 12);
     store
         .apply_replayed_upsert("nodes", &record, 12, &config)
-        .expect("node");
+        .expect("");
     assert!(store.get_any(node.id).is_some());
     let called = Cell::new(false);
     store
@@ -309,14 +285,14 @@ fn host_index_boundaries() {
             assert_eq!(store.lookup_graph_nodes_by_label("Person"), [node.id]);
             assert_eq!(store.context_index().search("alice", 10, None).len(), 1);
         })
-        .expect("delete");
+        .expect("");
     assert!(called.get());
     assert!(store.get_refs_from(node.id).is_empty());
     assert!(store.lookup_graph_nodes_by_label("Person").is_empty());
     assert!(store.context_index().search("alice", 10, None).is_empty());
     store
         .apply_replayed_upsert("nodes", &record, 12, &config)
-        .expect("restore node");
+        .expect("");
     assert!(store.get_any(node.id).is_some());
     called.set(false);
     store
@@ -324,19 +300,15 @@ fn host_index_boundaries() {
             called.set(true);
             assert!(store.get_collection("nodes").is_none());
             assert!(store.get_refs_from(node.id).is_empty());
-            assert_eq!(
-                store.entity_cache_stats().entries,
-                1,
-                "native cache cleanup follows pager retirement"
-            );
+            assert_eq!(store.entity_cache_stats().entries, 1);
         })
-        .expect("drop");
+        .expect("");
     assert!(called.get());
     assert_eq!(store.entity_cache_stats().entries, 0);
     assert!(store.lookup_graph_nodes_by_label("Person").is_empty());
     store
-        .drop_collection_in_memory("nodes", || panic!("missing collection has no retirement"))
-        .expect("idempotent drop");
+        .drop_collection_in_memory("nodes", || panic!())
+        .expect("");
 }
 
 fn atomic_resident_refresh() {
@@ -361,7 +333,7 @@ fn atomic_resident_refresh() {
             records: records(&[1, 2]),
         },
     );
-    let before = store.get_collection("view").expect("old reader");
+    let before = store.get_collection("view").expect("");
     assert!(store.get_any(EntityId::new(1)).is_some());
     replay(
         &store,
@@ -370,8 +342,8 @@ fn atomic_resident_refresh() {
             records: records(&[3]),
         },
     );
-    assert_eq!(before.count(), 2, "readers retain the prior manager");
-    let after = store.get_collection("view").expect("new reader");
+    assert_eq!(before.count(), 2);
+    let after = store.get_collection("view").expect("");
     assert_eq!(after.count(), 1);
     assert_eq!(after.query_all(|_| true)[0].id.raw(), 3);
     assert!(store.get_any(EntityId::new(1)).is_none());
@@ -383,12 +355,6 @@ fn atomic_resident_refresh() {
             records: vec![],
         },
     );
-    assert_eq!(
-        store
-            .get_collection("view")
-            .expect("empty refreshed collection")
-            .count(),
-        0
-    );
-    assert_eq!(after.count(), 1, "the previous generation remains intact");
+    assert_eq!(store.get_collection("view").expect("").count(), 0);
+    assert_eq!(after.count(), 1);
 }

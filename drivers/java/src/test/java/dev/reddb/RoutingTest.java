@@ -1,5 +1,4 @@
 package dev.reddb;
-
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
@@ -7,7 +6,6 @@ import java.nio.file.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
-
 class RoutingTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static Path fixtures() {

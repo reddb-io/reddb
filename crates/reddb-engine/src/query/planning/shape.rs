@@ -1,4 +1,5 @@
 use crate::query::parameters::bind_available_parameters;
+use reddb_rql::ast::Filter;
 use reddb_rql::ast::{
     BinOp, DeleteQuery, Expr, FusionStrategy, GraphPattern, GraphQuery, HybridQuery, InsertQuery,
     JoinQuery, NodePattern, NodeSelector, OrderByClause, PathQuery, Projection, PropertyFilter,
@@ -112,13 +113,11 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
         }
         None => None,
     };
-
     let select_items = query
         .select_items
         .iter()
         .map(|item| parameterize_select_item(item, next_index))
         .collect::<Option<Vec<_>>>()?;
-
     let where_expr = query
         .where_expr
         .as_ref()
@@ -129,7 +128,6 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
                 .as_ref()
                 .map(|filter| parameterize_expr(&filter_to_expr(filter), next_index))
         });
-
     let group_by_exprs = if !query.group_by_exprs.is_empty() {
         query
             .group_by_exprs
@@ -139,7 +137,6 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
     } else {
         Vec::new()
     };
-
     let having_expr = query
         .having_expr
         .as_ref()
@@ -150,13 +147,11 @@ fn parameterize_table_query(query: &TableQuery, next_index: &mut usize) -> Optio
                 .as_ref()
                 .map(|filter| parameterize_expr(&filter_to_expr(filter), next_index))
         });
-
     let order_by = query
         .order_by
         .iter()
         .map(|clause| parameterize_order_by(clause, next_index))
         .collect::<Option<Vec<_>>>()?;
-
     Some(TableQuery {
         table: query.table.clone(),
         source,
@@ -1120,14 +1115,11 @@ fn bind_path_query(query: &PathQuery, binds: &[Value]) -> Option<PathQuery> {
     })
 }
 
-fn parameterize_filter(
-    filter: &reddb_rql::ast::Filter,
-    next_index: &mut usize,
-) -> reddb_rql::ast::Filter {
+fn parameterize_filter(filter: &Filter, next_index: &mut usize) -> Filter {
     expr_to_filter(&parameterize_expr(&filter_to_expr(filter), next_index))
 }
 
-fn bind_filter(filter: &reddb_rql::ast::Filter, binds: &[Value]) -> Option<reddb_rql::ast::Filter> {
+fn bind_filter(filter: &Filter, binds: &[Value]) -> Option<Filter> {
     Some(expr_to_filter(&bind_expr(&filter_to_expr(filter), binds)?))
 }
 
@@ -1827,7 +1819,6 @@ mod tests {
     use super::*;
     use reddb_rql::ast::{BinOp, FieldRef, SelectItem, TableQuery};
     use reddb_rql::modes::parse_multi;
-
     #[test]
     fn table_shape_round_trips_with_new_binds() {
         let query = QueryExpr::Table(TableQuery {
@@ -1859,55 +1850,50 @@ mod tests {
             }),
             ..Default::default()
         });
-
         let prepared = parameterize_query_expr(&query).unwrap();
         assert_eq!(prepared.parameter_count, 1);
-
         let rebound = bind_parameterized_query(
             &prepared.shape,
             &[Value::Integer(42)],
             prepared.parameter_count,
         )
         .unwrap();
-
         let QueryExpr::Table(bound_table) = rebound else {
-            panic!("expected table query");
+            panic!();
         };
         match bound_table.where_expr.unwrap() {
             Expr::BinaryOp { rhs, .. } => match *rhs {
                 Expr::Literal { value, .. } => assert_eq!(value, Value::Integer(42)),
-                other => panic!("expected rebound literal, got {other:?}"),
+                other => panic!("{other:?}"),
             },
-            other => panic!("expected binary op, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn user_param_binding_preserves_literal_projection_columns() {
         let query = parse_multi("SELECT $1").unwrap();
         let rebound = bind_user_param_query(&query, &[Value::Integer(42)]).unwrap();
         let QueryExpr::Table(bound_table) = rebound else {
-            panic!("expected table query");
+            panic!();
         };
         assert_eq!(
             bound_table.columns,
             vec![Projection::Column("LIT:42".into())]
         );
     }
-
     #[test]
     fn folded_negative_literals_preserve_sign_on_rebind() {
         let update = parse_multi("UPDATE ledger SET delta = -5 WHERE amount = -10").unwrap();
-        let prepared = parameterize_query_expr(&update).expect("parameterize update");
+        let prepared = parameterize_query_expr(&update).expect("");
         assert_eq!(prepared.parameter_count, 2);
         let rebound = bind_parameterized_query(
             &prepared.shape,
             &[Value::Integer(9), Value::Integer(25)],
             prepared.parameter_count,
         )
-        .expect("rebind update");
+        .expect("");
         let QueryExpr::Update(bound) = rebound else {
-            panic!("expected update query");
+            panic!();
         };
         assert_eq!(
             bound.assignments,

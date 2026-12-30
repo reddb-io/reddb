@@ -5,7 +5,7 @@ pub(crate) fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
-        .expect("crates/reddb-file has workspace root two levels up")
+        .expect("")
         .to_path_buf()
 }
 
@@ -22,10 +22,9 @@ pub(crate) fn rust_files_under(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(path) = stack.pop() {
-        let entries =
-            fs::read_dir(&path).unwrap_or_else(|err| panic!("read_dir {}: {err}", path.display()));
+        let entries = fs::read_dir(&path).unwrap_or_else(|err| panic!("{} {err}", path.display()));
         for entry in entries {
-            let path = entry.expect("dir entry").path();
+            let path = entry.expect("").path();
             if path.is_dir() {
                 stack.push(path);
             } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {

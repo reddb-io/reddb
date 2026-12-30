@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
-
 export async function verifyCloudLogin(browser, root) {
   const page = await browser.newPage()
   const account = 'mock-account-grant'

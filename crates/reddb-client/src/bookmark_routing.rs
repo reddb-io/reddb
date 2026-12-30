@@ -18,7 +18,6 @@ impl WriteEndpoint {
     pub fn serves_term(&self, term: u64) -> bool {
         self.term == term
     }
-
     pub fn endpoint(&self) -> Endpoint {
         Endpoint {
             addr: self.addr.clone(),
@@ -52,7 +51,6 @@ impl ReadEndpoint {
             bookmark_eligible: eligible,
         }
     }
-
     fn endpoint(&self) -> Endpoint {
         Endpoint {
             addr: self.addr.clone(),
@@ -128,19 +126,16 @@ impl QueryOptions {
             consistency: ReadConsistency::Strong,
         }
     }
-
     pub fn causal(bookmark: BookmarkTarget, opts: CausalReadOptions) -> Self {
         Self {
             consistency: ReadConsistency::Causal { bookmark, opts },
         }
     }
-
     pub fn bounded_staleness(max_lag: Duration) -> Self {
         Self {
             consistency: ReadConsistency::BoundedStaleness { max_lag },
         }
     }
-
     pub fn local() -> Self {
         Self {
             consistency: ReadConsistency::Local,
@@ -162,17 +157,14 @@ impl CausalReadOptions {
             fallback: CausalFallback::Primary,
         }
     }
-
     pub fn prefer_region(mut self, region: impl Into<String>) -> Self {
         self.preferred_region = Some(region.into());
         self
     }
-
     pub fn with_fallback(mut self, fallback: CausalFallback) -> Self {
         self.fallback = fallback;
         self
     }
-
     pub fn fail_closed_on_deadline(mut self) -> Self {
         self.fallback = CausalFallback::FailClosed;
         self
@@ -203,22 +195,18 @@ impl RoutingTable {
             epoch,
         }
     }
-
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
-
     pub fn write_endpoint(&self) -> &WriteEndpoint {
         &self.write
     }
-
     pub fn read_endpoints(&self, bookmark: BookmarkTarget) -> Vec<ReadEndpoint> {
         self.replicas
             .iter()
             .map(|r| ReadEndpoint::from_replica(r, bookmark))
             .collect()
     }
-
     fn pick_target_index(&self, preferred_region: Option<&str>) -> Option<usize> {
         if let Some(region) = preferred_region {
             if let Some(i) = self
@@ -233,7 +221,6 @@ impl RoutingTable {
             .iter()
             .position(|r| r.healthy && !r.rebootstrapping)
     }
-
     #[cfg(feature = "grpc")]
     pub(crate) fn causal_rpc_endpoints(
         &self,
@@ -249,7 +236,6 @@ impl RoutingTable {
             .endpoint;
         (target, Some(fallback))
     }
-
     pub fn route_causal_read(
         &self,
         bookmark: BookmarkTarget,
@@ -257,7 +243,6 @@ impl RoutingTable {
         waiter: &mut dyn BookmarkWaiter,
     ) -> RouteDecision {
         let target_idx = self.pick_target_index(opts.preferred_region.as_deref());
-
         if let Some(idx) = target_idx {
             let target = &self.replicas[idx];
             if target.last_applied_lsn >= bookmark.commit_lsn() {
@@ -286,7 +271,6 @@ impl RoutingTable {
         }
         self.fall_back(bookmark, None, waiter.elapsed())
     }
-
     pub fn route_read(
         &self,
         options: &QueryOptions,
@@ -305,7 +289,6 @@ impl RoutingTable {
             ReadConsistency::Local => self.route_local(),
         }
     }
-
     fn route_bounded_staleness(&self, max_lag: Duration) -> RouteDecision {
         let max_lag_ms = max_lag.as_millis().min(u32::MAX as u128) as u32;
         match self
@@ -328,7 +311,6 @@ impl RoutingTable {
             },
         }
     }
-
     fn route_local(&self) -> RouteDecision {
         match self.replicas.iter().find(|r| r.healthy) {
             Some(r) => RouteDecision {
@@ -346,7 +328,6 @@ impl RoutingTable {
             },
         }
     }
-
     fn fall_back(
         &self,
         bookmark: BookmarkTarget,
@@ -378,14 +359,12 @@ impl RoutingTable {
 mod tests {
     use super::*;
     use reddb_wire::topology::Endpoint as WireEndpoint;
-
     fn primary() -> WireEndpoint {
         WireEndpoint {
             addr: "primary:5050".into(),
             region: "us-east-1".into(),
         }
     }
-
     fn replica(addr: &str, region: &str, healthy: bool, frontier: u64) -> ReplicaInfo {
         ReplicaInfo {
             addr: addr.into(),
@@ -396,7 +375,6 @@ mod tests {
             rebootstrapping: false,
         }
     }
-
     fn lagging_replica(
         addr: &str,
         region: &str,
@@ -413,7 +391,6 @@ mod tests {
             rebootstrapping: false,
         }
     }
-
     fn rebuilding_replica(addr: &str, region: &str, frontier: u64) -> ReplicaInfo {
         ReplicaInfo {
             addr: addr.into(),
@@ -424,7 +401,6 @@ mod tests {
             rebootstrapping: true,
         }
     }
-
     fn membership(replicas: Vec<ReplicaInfo>) -> ClusterMembership {
         ClusterMembership {
             primary: primary(),
@@ -432,7 +408,6 @@ mod tests {
             epoch: 3,
         }
     }
-
     struct ScriptedWaiter {
         steps: Vec<u64>,
         idx: usize,
@@ -440,7 +415,6 @@ mod tests {
         elapsed: Duration,
         polled_addrs: Vec<String>,
     }
-
     impl ScriptedWaiter {
         fn new(steps: Vec<u64>, tick: Duration) -> Self {
             Self {
@@ -452,7 +426,6 @@ mod tests {
             }
         }
     }
-
     impl BookmarkWaiter for ScriptedWaiter {
         fn elapsed(&self) -> Duration {
             self.elapsed
@@ -470,7 +443,6 @@ mod tests {
             v
         }
     }
-
     #[test]
     fn write_endpoint_is_primary_keyed_by_term() {
         let table = RoutingTable::from_membership(membership(vec![]), 9);
@@ -481,7 +453,6 @@ mod tests {
         assert!(w.serves_term(9));
         assert!(!w.serves_term(10));
     }
-
     #[test]
     fn read_endpoints_carry_frontier_and_eligibility() {
         let table = RoutingTable::from_membership(
@@ -503,7 +474,6 @@ mod tests {
         assert!(!reads[2].healthy);
         assert!(!reads[2].bookmark_eligible);
     }
-
     #[test]
     fn eligibility_boundary_is_inclusive_at_commit_lsn() {
         let table =
@@ -511,7 +481,6 @@ mod tests {
         let reads = table.read_endpoints(BookmarkTarget::new(1, 100));
         assert!(reads[0].bookmark_eligible);
     }
-
     #[test]
     fn rebootstrapping_replica_is_never_bookmark_eligible_despite_frontier() {
         let table = RoutingTable::from_membership(
@@ -521,12 +490,8 @@ mod tests {
         let reads = table.read_endpoints(BookmarkTarget::new(1, 100));
         assert_eq!(reads[0].frontier_lsn, 999);
         assert!(reads[0].rebootstrapping);
-        assert!(
-            !reads[0].bookmark_eligible,
-            "a rebuilding node must never be bookmark-eligible"
-        );
+        assert!(!reads[0].bookmark_eligible);
     }
-
     #[test]
     fn route_skips_rebuilding_node_and_falls_back_to_caught_up_peer() {
         let table = RoutingTable::from_membership(
@@ -544,12 +509,8 @@ mod tests {
         );
         assert_eq!(decision.endpoint.addr, "caught-up:5050");
         assert!(!decision.kind.is_fallback());
-        assert!(
-            waiter.polled_addrs.iter().all(|a| a != "rebuild:5050"),
-            "must never poll a rebuilding node"
-        );
+        assert!(waiter.polled_addrs.iter().all(|a| a != "rebuild:5050"));
     }
-
     #[test]
     fn route_falls_back_to_primary_when_every_replica_is_rebuilding() {
         let table = RoutingTable::from_membership(
@@ -567,12 +528,8 @@ mod tests {
         );
         assert_eq!(decision.kind, RouteKind::FallbackPrimary);
         assert_eq!(decision.endpoint.addr, "primary:5050");
-        assert!(
-            waiter.polled_addrs.is_empty(),
-            "no rebuilding node should be polled"
-        );
+        assert!(waiter.polled_addrs.is_empty());
     }
-
     #[test]
     fn rebuilding_node_excluded_as_fallback_target() {
         let table = RoutingTable::from_membership(
@@ -591,7 +548,6 @@ mod tests {
         assert_eq!(decision.kind, RouteKind::FallbackPrimary);
         assert_eq!(decision.endpoint.addr, "primary:5050");
     }
-
     #[test]
     fn route_picks_eligible_target_without_waiting() {
         let table = RoutingTable::from_membership(
@@ -607,9 +563,8 @@ mod tests {
         assert_eq!(decision.kind, RouteKind::EligibleTarget);
         assert_eq!(decision.endpoint.addr, "r-ok:5050");
         assert_eq!(decision.waited, Duration::ZERO);
-        assert!(waiter.polled_addrs.is_empty(), "must not poll on fast path");
+        assert!(waiter.polled_addrs.is_empty());
     }
-
     #[test]
     fn route_prefers_region_for_the_target() {
         let table = RoutingTable::from_membership(
@@ -628,7 +583,6 @@ mod tests {
         );
         assert_eq!(decision.endpoint.addr, "west:5050");
     }
-
     #[test]
     fn route_waits_and_routes_to_target_once_it_catches_up() {
         let table = RoutingTable::from_membership(
@@ -646,7 +600,6 @@ mod tests {
         assert_eq!(decision.waited, Duration::from_millis(30));
         assert_eq!(waiter.polled_addrs.len(), 3);
     }
-
     #[test]
     fn route_falls_back_to_caught_up_replica_when_target_stays_behind() {
         let table = RoutingTable::from_membership(
@@ -667,7 +620,6 @@ mod tests {
         assert!(decision.waited >= Duration::from_millis(25));
         assert!(waiter.polled_addrs.iter().all(|a| a == "east-lag:5050"));
     }
-
     #[test]
     fn route_falls_back_to_primary_when_no_replica_is_caught_up() {
         let table = RoutingTable::from_membership(
@@ -687,7 +639,6 @@ mod tests {
         assert_eq!(decision.endpoint.addr, "primary:5050");
         assert!(decision.kind.is_fallback());
     }
-
     #[test]
     fn route_falls_back_to_primary_when_no_replica_is_healthy() {
         let table = RoutingTable::from_membership(
@@ -704,7 +655,6 @@ mod tests {
         assert_eq!(decision.endpoint.addr, "primary:5050");
         assert!(waiter.polled_addrs.is_empty());
     }
-
     #[test]
     fn route_falls_back_to_primary_when_no_replicas_advertised() {
         let table = RoutingTable::from_membership(membership(vec![]), 1);
@@ -717,7 +667,6 @@ mod tests {
         assert_eq!(decision.kind, RouteKind::FallbackPrimary);
         assert_eq!(decision.endpoint.addr, "primary:5050");
     }
-
     #[test]
     fn lagging_replica_never_errors_always_resolves_an_endpoint() {
         let shapes = vec![
@@ -740,7 +689,6 @@ mod tests {
             assert!(!decision.endpoint.addr.is_empty());
         }
     }
-
     #[test]
     fn route_read_strong_uses_primary_without_polling() {
         let table = RoutingTable::from_membership(
@@ -753,7 +701,6 @@ mod tests {
         assert_eq!(decision.endpoint.addr, "primary:5050");
         assert!(waiter.polled_addrs.is_empty());
     }
-
     #[test]
     fn route_read_bounded_staleness_respects_declared_lag_bound() {
         let table = RoutingTable::from_membership(
@@ -771,7 +718,6 @@ mod tests {
         assert_eq!(decision.kind, RouteKind::BoundedStalenessReplica);
         assert_eq!(decision.endpoint.addr, "fresh-enough:5050");
         assert!(waiter.polled_addrs.is_empty());
-
         let fallback = table.route_read(
             &QueryOptions::bounded_staleness(Duration::from_millis(10)),
             &mut waiter,
@@ -779,7 +725,6 @@ mod tests {
         assert_eq!(fallback.kind, RouteKind::FallbackPrimary);
         assert_eq!(fallback.endpoint.addr, "primary:5050");
     }
-
     #[test]
     fn route_read_local_never_blocks_on_freshness() {
         let table = RoutingTable::from_membership(

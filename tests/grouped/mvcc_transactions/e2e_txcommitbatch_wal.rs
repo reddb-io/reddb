@@ -17,9 +17,9 @@ fn db_open(db: &support::TempDbFile) -> RedDBRuntime {
         RedDBOptions::persistent(db.path())
             .with_durability_mode(DurabilityMode::WalDurableGrouped)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-            .expect("primary-replica operational profile"),
+            .expect(""),
     )
-    .expect("persistent runtime")
+    .expect("")
 }
 
 fn db_wal_path(db: &support::TempDbFile) -> PathBuf {
@@ -31,7 +31,7 @@ fn rid(rt: &RedDBRuntime, table: &str, id: i64) -> u64 {
     match result.result.records[0].get("rid") {
         Some(Value::UnsignedInteger(id)) => *id,
         Some(Value::Integer(id)) => *id as u64,
-        other => panic!("expected rid, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -68,27 +68,22 @@ fn truncate_wal_tail(path: &Path, bytes: u64) {
         .read(true)
         .write(true)
         .open(path)
-        .expect("open wal");
-    let mut records = WalReader::open(path).expect("open wal").iter();
+        .expect("");
+    let mut records = WalReader::open(path).expect("").iter();
     let mut end = None;
     while let Some(record) = records.next() {
-        if matches!(
-            record.expect("decode wal").1,
-            WalRecord::TxCommitBatch { .. }
-        ) {
+        if matches!(record.expect("").1, WalRecord::TxCommitBatch { .. }) {
             end = Some(records.next_record_lsn());
         }
     }
     drop(records);
-    file.set_len(end.expect("commit batch") - bytes)
-        .expect("truncate wal");
-    file.sync_all().expect("sync truncated wal");
+    file.set_len(end.expect("") - bytes).expect("");
+    file.sync_all().expect("");
 }
 
 #[test]
 fn autocommit_insert_update_delete_recover_from_commit_batches() {
     let db = support::temp_db_file("txcommitbatch-wal-recover");
-
     let (keep, deleted) = {
         let rt = db_open(&db);
         set_current_connection_id(44001);
@@ -110,7 +105,6 @@ fn autocommit_insert_update_delete_recover_from_commit_batches() {
         clear_current_connection_id();
         (keep, deleted)
     };
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44002);
@@ -119,32 +113,20 @@ fn autocommit_insert_update_delete_recover_from_commit_batches() {
             Some("updated")
         );
         assert_eq!(label_for(&rt, "txb_recover", deleted), None);
-
         let store = rt.db().store();
-        let manager = store
-            .get_collection("txb_recover")
-            .expect("txb_recover collection");
+        let manager = store.get_collection("txb_recover").expect("");
         let versions =
             manager.query_all(|entity| entity.logical_id() == reddb::storage::EntityId::new(keep));
-        assert_eq!(
-            versions.len(),
-            2,
-            "UPDATE replay should keep old and new versions"
-        );
-        assert!(
-            versions.iter().any(|entity| entity.xmax != 0),
-            "old UPDATE version should replay as tombstoned history"
-        );
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().any(|entity| entity.xmax != 0));
         clear_current_connection_id();
     }
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44003);
         assert_eq!(
             label_for(&rt, "txb_recover", keep).as_deref(),
-            Some("updated"),
-            "replaying the same WAL batches twice must be idempotent"
+            Some("updated")
         );
         clear_current_connection_id();
     }
@@ -154,7 +136,6 @@ fn autocommit_insert_update_delete_recover_from_commit_batches() {
 fn truncated_commit_batch_is_absent_after_recovery() {
     let db = support::temp_db_file("txcommitbatch-wal-truncated");
     let stable_db_image = db.path().with_extension("stable-copy");
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44011);
@@ -163,10 +144,10 @@ fn truncated_commit_batch_is_absent_after_recovery() {
             &rt,
             "INSERT INTO txb_truncated (id, label) VALUES (1, 'base')",
         );
-        rt.checkpoint().expect("checkpoint stable prefix");
+        rt.checkpoint().expect("");
         clear_current_connection_id();
     }
-    std::fs::copy(db.path(), &stable_db_image).expect("copy stable db image");
+    std::fs::copy(db.path(), &stable_db_image).expect("");
     {
         let rt = db_open(&db);
         set_current_connection_id(44011);
@@ -176,11 +157,9 @@ fn truncated_commit_batch_is_absent_after_recovery() {
         );
         clear_current_connection_id();
     }
-
-    std::fs::copy(&stable_db_image, db.path()).expect("restore stable db image");
+    std::fs::copy(&stable_db_image, db.path()).expect("");
     let _ = std::fs::remove_file(&stable_db_image);
     truncate_wal_tail(&db_wal_path(&db), 1);
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44012);
@@ -189,10 +168,7 @@ fn truncated_commit_batch_is_absent_after_recovery() {
             label_for(&rt, "txb_truncated", base).as_deref(),
             Some("base")
         );
-        assert!(
-            !has_user_id(&rt, "txb_truncated", 2),
-            "torn commit batch must not replay"
-        );
+        assert!(!has_user_id(&rt, "txb_truncated", 2));
         clear_current_connection_id();
     }
 }
@@ -200,7 +176,6 @@ fn truncated_commit_batch_is_absent_after_recovery() {
 #[test]
 fn autocommit_table_mutations_write_tx_commit_batch_records() {
     let db = support::temp_db_file("txcommitbatch-wal-record-shape");
-
     {
         let rt = db_open(&db);
         set_current_connection_id(44021);
@@ -218,12 +193,8 @@ fn autocommit_table_mutations_write_tx_commit_batch_records() {
         exec(&rt, &format!("DELETE FROM txb_shape WHERE rid = {deleted}"));
         clear_current_connection_id();
     }
-
-    let reader = WalReader::open(db_wal_path(&db)).expect("open wal");
-    let records: Vec<WalRecord> = reader
-        .iter()
-        .map(|entry| entry.expect("valid wal record").1)
-        .collect();
+    let reader = WalReader::open(db_wal_path(&db)).expect("");
+    let records: Vec<WalRecord> = reader.iter().map(|entry| entry.expect("").1).collect();
     let batches = records
         .iter()
         .filter(|record| matches!(record, WalRecord::TxCommitBatch { .. }))
@@ -232,13 +203,6 @@ fn autocommit_table_mutations_write_tx_commit_batch_records() {
         .iter()
         .filter(|record| matches!(record, WalRecord::PageWrite { .. }))
         .count();
-
-    assert!(
-        batches >= 4,
-        "CREATE TABLE plus INSERT/UPDATE/DELETE should use commit batches, got {batches}"
-    );
-    assert_eq!(
-        page_writes, 0,
-        "store WAL should not split batches into PageWrite records"
-    );
+    assert!(batches >= 4);
+    assert_eq!(page_writes, 0);
 }

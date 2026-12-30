@@ -5,17 +5,11 @@ const RPC_STDIO: &str = include_str!("../../../crates/reddb-server/src/rpc_stdio
 const LIMITATIONS_DOC: &str = include_str!("../../../docs/legacy/reference/limitations.md");
 
 fn assert_contains(haystack: &str, needle: &str) {
-    assert!(
-        haystack.contains(needle),
-        "expected documentation to contain: {needle}"
-    );
+    assert!(haystack.contains(needle));
 }
 
 fn assert_not_contains(haystack: &str, needle: &str) {
-    assert!(
-        !haystack.contains(needle),
-        "documentation must not overclaim with: {needle}"
-    );
+    assert!(!haystack.contains(needle));
 }
 
 #[test]
@@ -91,7 +85,6 @@ fn docs_do_not_claim_history_store_mvcc_for_every_model() {
     ] {
         assert_not_contains(TRANSACTIONS_DOC, forbidden);
     }
-
     assert_contains(
         TRANSACTIONS_DOC,
         "Non-table models keep their existing documented transaction behavior",
@@ -112,7 +105,6 @@ fn internal_transaction_docs_do_not_name_retired_commit_lock() {
         assert_not_contains(haystack, "commit_lock");
         assert_not_contains(haystack, "global commit lock");
     }
-
     assert_contains(TRANSACTION_MODULE_README, "SnapshotManager");
     assert_contains(TRANSACTION_MODULE_README, "first-committer-wins");
     assert_contains(TRANSACTION_MODULE_README, "sub-xid");

@@ -106,7 +106,6 @@ fn canonicalize_file_uri(input: &str, cwd: &Path) -> Result<String, String> {
     if path_part.is_empty() {
         return Err("file:// URI has no path".to_string());
     }
-
     #[cfg(windows)]
     let path_part = match path_part.as_bytes() {
         [b'/', drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => &path_part[1..],
@@ -118,7 +117,6 @@ fn canonicalize_file_uri(input: &str, cwd: &Path) -> Result<String, String> {
     } else {
         cwd.join(raw)
     };
-
     let mut normalized = PathBuf::new();
     for component in absolute.components() {
         match component {
@@ -129,7 +127,6 @@ fn canonicalize_file_uri(input: &str, cwd: &Path) -> Result<String, String> {
             other => normalized.push(other.as_os_str()),
         }
     }
-
     let rendered = normalized
         .to_str()
         .ok_or_else(|| "resolved path is not valid UTF-8".to_string())?;
@@ -151,7 +148,6 @@ impl DeepLinkEnv for OsDeepLinkEnv {
         }
         os_handler_registered()
     }
-
     fn open_url(&self, url: &str) -> Result<(), String> {
         open_url_with_os_handler(url)
     }
@@ -220,12 +216,10 @@ fn open_url_with_os_handler(url: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
-
     struct FakeEnv {
         registered: bool,
         opened: RefCell<Vec<String>>,
     }
-
     impl FakeEnv {
         fn new(registered: bool) -> Self {
             Self {
@@ -234,7 +228,6 @@ mod tests {
             }
         }
     }
-
     impl DeepLinkEnv for FakeEnv {
         fn handler_registered(&self) -> bool {
             self.registered
@@ -244,7 +237,6 @@ mod tests {
             Ok(())
         }
     }
-
     #[test]
     fn mode_from_flags_resolves_precedence() {
         assert_eq!(DispatchMode::from_flags(false, false), DispatchMode::Auto);
@@ -252,7 +244,6 @@ mod tests {
         assert_eq!(DispatchMode::from_flags(false, true), DispatchMode::Desktop);
         assert_eq!(DispatchMode::from_flags(true, true), DispatchMode::Server);
     }
-
     #[test]
     fn build_deep_link_keeps_file_uri_shape() {
         assert_eq!(
@@ -260,7 +251,6 @@ mod tests {
             "redui://?connect=file:///home/user/data.rdb"
         );
     }
-
     #[test]
     fn build_deep_link_encodes_query_breaking_chars() {
         assert_eq!(
@@ -268,7 +258,6 @@ mod tests {
             "redui://?connect=file:///tmp/my%20db%3Fx%26y%23z.rdb"
         );
     }
-
     #[test]
     fn build_deep_link_passes_remote_scheme() {
         assert_eq!(
@@ -276,7 +265,6 @@ mod tests {
             "redui://?connect=reds://db.internal:5050"
         );
     }
-
     #[test]
     fn canonicalize_resolves_relative_file_uri_against_cwd() {
         let cwd = Path::new("/work/project");
@@ -289,7 +277,6 @@ mod tests {
             "file:///work/sib/data.rdb"
         );
     }
-
     #[test]
     fn canonicalize_keeps_absolute_file_uri() {
         let cwd = Path::new("/elsewhere");
@@ -298,7 +285,6 @@ mod tests {
             "file:///abs/data.rdb"
         );
     }
-
     #[test]
     #[cfg(windows)]
     fn canonicalize_windows_drive_round_trips_through_the_wire_parser() {
@@ -307,11 +293,10 @@ mod tests {
         assert_eq!(uri, "file:///C:/work/db/data.rdb");
         assert_eq!(canonicalize_target_uri(&uri, cwd).unwrap(), uri);
         let reddb_wire::ConnectionTarget::File { path } = reddb_wire::parse(&uri).unwrap() else {
-            panic!("local file expected");
+            panic!();
         };
         assert_eq!(path, Path::new(r"C:\work\db\data.rdb"));
     }
-
     #[test]
     fn canonicalize_passes_remote_targets_through() {
         let cwd = Path::new("/work");
@@ -324,7 +309,6 @@ mod tests {
             "red+wss://edge.example/redwire"
         );
     }
-
     #[test]
     fn auto_with_handler_hands_off_with_canonical_deep_link() {
         let env = FakeEnv::new(true);
@@ -341,7 +325,6 @@ mod tests {
             vec!["redui://?connect=file:///work/data.rdb".to_string()]
         );
     }
-
     #[test]
     fn auto_without_handler_falls_back_with_upsell_and_opens_nothing() {
         let env = FakeEnv::new(false);
@@ -349,7 +332,6 @@ mod tests {
         assert_eq!(outcome, DispatchOutcome::ServeBrowser { upsell: true });
         assert!(env.opened.borrow().is_empty());
     }
-
     #[test]
     fn server_mode_forces_browser_without_probing_or_opening() {
         let env = FakeEnv::new(true);
@@ -357,7 +339,6 @@ mod tests {
         assert_eq!(outcome, DispatchOutcome::ServeBrowser { upsell: false });
         assert!(env.opened.borrow().is_empty());
     }
-
     #[test]
     fn desktop_mode_with_handler_hands_off() {
         let env = FakeEnv::new(true);
@@ -370,7 +351,6 @@ mod tests {
         );
         assert_eq!(env.opened.borrow().len(), 1);
     }
-
     #[test]
     fn desktop_mode_without_handler_reports_not_installed() {
         let env = FakeEnv::new(false);
@@ -378,7 +358,6 @@ mod tests {
         assert_eq!(outcome, DispatchOutcome::DesktopNotInstalled);
         assert!(env.opened.borrow().is_empty());
     }
-
     #[test]
     fn handoff_deep_link_carries_the_nonce_url_not_the_secret() {
         let handoff = "http://127.0.0.1:54321/handoff/0123456789abcdef0123456789abcdef";
@@ -392,7 +371,6 @@ mod tests {
         assert!(!link.contains("Bearer"));
         assert!(link.contains("/handoff/"));
     }
-
     #[test]
     fn deep_link_never_carries_a_credential() {
         let env = FakeEnv::new(true);
@@ -404,7 +382,7 @@ mod tests {
             assert!(!deep_link.contains("auth"));
             assert_eq!(deep_link, "redui://?connect=red://db.internal:5050");
         } else {
-            panic!("expected handoff");
+            panic!();
         }
     }
 }

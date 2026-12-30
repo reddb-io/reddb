@@ -49,7 +49,6 @@ pub fn tool_annotations(
     session_capability: crate::mcp::capability::McpCapability,
 ) -> JsonValue {
     use crate::mcp::capability::{tool_capability, McpCapability};
-
     let (read_only, destructive, idempotent, open_world) = match tool_name {
         "reddb_query" => {
             if session_capability == McpCapability::ReadOnly {
@@ -88,13 +87,12 @@ pub fn tool_annotations(
             McpCapability::Write | McpCapability::Admin => (false, true, false, false),
         },
     };
-
-    let mut ann = Map::new();
-    ann.insert("readOnlyHint".to_string(), JsonValue::Bool(read_only));
-    ann.insert("destructiveHint".to_string(), JsonValue::Bool(destructive));
-    ann.insert("idempotentHint".to_string(), JsonValue::Bool(idempotent));
-    ann.insert("openWorldHint".to_string(), JsonValue::Bool(open_world));
-    JsonValue::Object(ann)
+    crate::json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    })
 }
 
 fn descriptor_description(tool_name: &str, description: &str, command_id: &str) -> String {
@@ -246,45 +244,29 @@ fn schema_with_nested(properties: Vec<(&str, JsonValue)>, required: Vec<&str>) -
     for (name, descriptor) in properties {
         props.insert(name.to_string(), descriptor);
     }
-
-    let mut obj = Map::new();
-    obj.insert("type".to_string(), JsonValue::String("object".to_string()));
-    obj.insert("properties".to_string(), JsonValue::Object(props));
-    obj.insert(
-        "required".to_string(),
-        JsonValue::Array(
+    crate::json!({
+        "type": "object",
+        "properties": JsonValue::Object(props),
+        "required": JsonValue::Array(
             required
                 .into_iter()
                 .map(|s| JsonValue::String(s.to_string()))
                 .collect(),
         ),
-    );
-    obj.insert("additionalProperties".to_string(), JsonValue::Bool(false));
-    JsonValue::Object(obj)
+        "additionalProperties": false,
+    })
 }
 
 fn typed_field(field_type: &str, description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert(
-        "type".to_string(),
-        JsonValue::String(field_type.to_string()),
-    );
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    crate::json!({ "type": field_type.to_string(), "description": description.to_string() })
 }
 
 fn array_field(item_type: &str, description: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert("type".to_string(), JsonValue::String("array".to_string()));
-    f.insert("items".to_string(), type_field(item_type));
-    f.insert(
-        "description".to_string(),
-        JsonValue::String(description.to_string()),
-    );
-    JsonValue::Object(f)
+    crate::json!({
+        "type": "array",
+        "items": type_field(item_type),
+        "description": description.to_string(),
+    })
 }
 
 fn string_field(description: &str) -> JsonValue {
@@ -304,12 +286,7 @@ fn boolean_field(description: &str) -> JsonValue {
 }
 
 fn type_field(field_type: &str) -> JsonValue {
-    let mut f = Map::new();
-    f.insert(
-        "type".to_string(),
-        JsonValue::String(field_type.to_string()),
-    );
-    JsonValue::Object(f)
+    crate::json!({ "type": field_type.to_string() })
 }
 
 fn object_field(description: &str) -> JsonValue {
@@ -396,9 +373,9 @@ pub fn all_tools() -> Vec<ToolDef> {
                     ("collection", string_field("Collection name")),
                     ("key", string_field("Key to set")),
                     ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("Value to store (string, number, boolean, or null)".to_string()));
-                        JsonValue::Object(f)
+                        crate::json!({
+                            "description": "Value to store (string, number, boolean, or null)",
+                        })
                     }),
                     ("tags", string_array_field("Optional KV invalidation tags")),
                     ("metadata", object_field("Optional metadata key/value pairs")),
@@ -424,9 +401,9 @@ pub fn all_tools() -> Vec<ToolDef> {
                     ("collection", string_field("Config collection name")),
                     ("key", string_field("Config key to set")),
                     ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("Value to store, or an object when paired with secret_ref".to_string()));
-                        JsonValue::Object(f)
+                        crate::json!({
+                            "description": "Value to store, or an object when paired with secret_ref",
+                        })
                     }),
                     ("secret_ref", object_field("Optional { collection, key } Vault SecretRef")),
                     ("tags", string_array_field("Optional Config tags")),
@@ -452,9 +429,7 @@ pub fn all_tools() -> Vec<ToolDef> {
                     ("collection", string_field("Vault collection name")),
                     ("key", string_field("Vault key to set")),
                     ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("Secret value to seal".to_string()));
-                        JsonValue::Object(f)
+                        crate::json!({ "description": "Secret value to seal" })
                     }),
                     ("tags", string_array_field("Optional Vault tags")),
                 ],
@@ -492,12 +467,12 @@ pub fn all_tools() -> Vec<ToolDef> {
                     ("query", string_field("Search query string")),
                     ("collections", {
                         let mut items = Map::new();
-                        items.insert("type".to_string(), JsonValue::String("string".to_string()));
-                        let mut f = Map::new();
-                        f.insert("type".to_string(), JsonValue::String("array".to_string()));
-                        f.insert("items".to_string(), JsonValue::Object(items));
-                        f.insert("description".to_string(), JsonValue::String("Optional list of collections to search".to_string()));
-                        JsonValue::Object(f)
+                        items.insert("type".to_string(), JsonValue::String("string".into()));
+                        crate::json!({
+                            "type": "array",
+                            "items": JsonValue::Object(items),
+                            "description": "Optional list of collections to search",
+                        })
                     }),
                     ("limit", integer_field("Maximum number of results (default 10)")),
                     ("fuzzy", boolean_field("Enable fuzzy matching (default false)")),
@@ -653,11 +628,9 @@ pub fn all_tools() -> Vec<ToolDef> {
                 vec![
                     ("type", string_field("Type name to look up: a canonical RedDB type (e.g. \"INTEGER\", \"TEXT\") or a common SQL alias (e.g. \"int\", \"string\"), case-insensitive.")),
                     ("value", {
-                        let mut f = Map::new();
-                        f.insert("description".to_string(), JsonValue::String("A literal JSON value (null, boolean, number, string, array, or object) whose canonical type to look up. Used only when `type` is omitted.".to_string()));
-                        f.insert(
-                            "anyOf".to_string(),
-                            JsonValue::Array(vec![
+                        crate::json!({
+                            "description": "A literal JSON value (null, boolean, number, string, array, or object) whose canonical type to look up. Used only when `type` is omitted.",
+                            "anyOf": JsonValue::Array(vec![
                                 type_field("null"),
                                 type_field("boolean"),
                                 type_field("number"),
@@ -665,8 +638,7 @@ pub fn all_tools() -> Vec<ToolDef> {
                                 type_field("array"),
                                 type_field("object"),
                             ]),
-                        );
-                        JsonValue::Object(f)
+                        })
                     }),
                 ],
                 vec![],
@@ -736,54 +708,35 @@ pub fn all_tools() -> Vec<ToolDef> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn embedded_identity_authorizes_the_full_tool_catalog() {
         for tool in all_tools() {
             authorize_tool(&tool.name, McpIdentityPosture::EmbeddedImplicitAdmin)
-                .unwrap_or_else(|err| panic!("embedded tool {} was denied: {err}", tool.name));
+                .unwrap_or_else(|err| panic!("{} {err}", tool.name));
         }
         authorize_tool(
             crate::runtime::ai::mcp_ask_tool::TOOL_NAME,
             McpIdentityPosture::EmbeddedImplicitAdmin,
         )
-        .expect("embedded reddb.ask is authorized");
+        .expect("");
     }
-
     #[test]
     fn tool_descriptors_document_catalog_authorization_posture() {
         for tool in all_tools() {
             let description = tool.descriptor_description();
-            assert!(
-                description.contains("Embedded/local mode runs as implicit admin"),
-                "embedded posture missing from {}: {}",
-                tool.name,
-                description
-            );
-            assert!(
-                description.contains("Remote mode requires credentials"),
-                "remote posture missing from {}: {}",
-                tool.name,
-                description
-            );
-            assert!(
-                description.contains(tool.command_id),
-                "canonical command id {} missing from {} descriptor",
-                tool.command_id,
-                tool.name
-            );
+            assert!(description.contains("Embedded/local mode runs as implicit admin"));
+            assert!(description.contains("Remote mode requires credentials"));
+            assert!(description.contains(tool.command_id));
         }
-
         let ask = ask_descriptor();
         let ask_description = ask
             .get("description")
             .and_then(JsonValue::as_str)
-            .expect("reddb.ask description");
+            .expect("");
         assert!(ask_description.contains("Embedded/local mode runs as implicit admin"));
         assert!(ask_description.contains("Remote mode requires credentials"));
         assert!(ask_description.contains("ai.ask"));
     }
-
     #[test]
     fn test_all_tools_defined() {
         let tools = all_tools();
@@ -825,14 +778,13 @@ mod tests {
         assert!(names.contains(&"reddb_type_of"));
         assert!(names.contains(&"reddb_explain_connection"));
     }
-
     #[test]
     fn test_rql_validate_tool_schema() {
         let tools = all_tools();
         let tool = tools
             .iter()
             .find(|t| t.name == "reddb_rql_validate")
-            .expect("reddb_rql_validate registered");
+            .expect("");
         let props = tool
             .input_schema
             .get("properties")
@@ -847,14 +799,13 @@ mod tests {
         let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
         assert!(required_strs.contains(&"rql"));
     }
-
     #[test]
     fn test_rql_explain_tool_schema() {
         let tools = all_tools();
         let tool = tools
             .iter()
             .find(|t| t.name == "reddb_rql_explain")
-            .expect("reddb_rql_explain registered");
+            .expect("");
         let props = tool
             .input_schema
             .get("properties")
@@ -869,25 +820,21 @@ mod tests {
         let required_strs: Vec<&str> = required.iter().filter_map(|v| v.as_str()).collect();
         assert!(required_strs.contains(&"rql"));
     }
-
     #[test]
     fn test_tool_schemas_have_type() {
         for tool in all_tools() {
             assert_eq!(
                 tool.input_schema.get("type").and_then(|v| v.as_str()),
-                Some("object"),
-                "tool '{}' schema must have type=object",
-                tool.name,
+                Some("object")
             );
         }
     }
-
     fn tool_schema(name: &str) -> (Map<String, JsonValue>, Vec<String>) {
         let tools = all_tools();
         let tool = tools
             .into_iter()
             .find(|t| t.name == name)
-            .unwrap_or_else(|| panic!("tool {name} should exist"));
+            .unwrap_or_else(|| panic!("{name}"));
         let props = tool
             .input_schema
             .get("properties")
@@ -904,7 +851,6 @@ mod tests {
             .collect();
         (props, required)
     }
-
     #[test]
     fn test_query_tool_schema_exposes_optional_params_array() {
         let (props, required) = tool_schema("reddb_query");
@@ -914,12 +860,11 @@ mod tests {
             .get("items")
             .and_then(|v| v.get("anyOf"))
             .and_then(|v| v.as_array())
-            .expect("query params enumerate the supported JSON value types");
+            .expect("");
         assert_eq!(accepted_param_types.len(), 6);
         assert!(required.iter().any(|s| s == "sql"));
         assert!(!required.iter().any(|s| s == "params"));
     }
-
     #[test]
     fn test_update_tool_schema() {
         let (props, required) = tool_schema("reddb_update");
@@ -930,7 +875,6 @@ mod tests {
         assert!(required.iter().any(|s| s == "set"));
         assert!(!required.iter().any(|s| s == "where_filter"));
     }
-
     #[test]
     fn test_scan_tool_schema() {
         let (props, required) = tool_schema("reddb_scan");
@@ -941,14 +885,12 @@ mod tests {
         assert!(!required.iter().any(|s| s == "limit"));
         assert!(!required.iter().any(|s| s == "offset"));
     }
-
     #[test]
     fn test_graph_centrality_tool_schema() {
         let (props, required) = tool_schema("reddb_graph_centrality");
         assert!(props.contains_key("algorithm"));
         assert!(required.iter().any(|s| s == "algorithm"));
     }
-
     #[test]
     fn test_graph_community_tool_schema() {
         let (props, required) = tool_schema("reddb_graph_community");
@@ -957,14 +899,12 @@ mod tests {
         assert!(required.iter().any(|s| s == "algorithm"));
         assert!(!required.iter().any(|s| s == "max_iterations"));
     }
-
     #[test]
     fn test_graph_components_tool_schema() {
         let (props, required) = tool_schema("reddb_graph_components");
         assert!(props.contains_key("mode"));
         assert!(required.is_empty());
     }
-
     #[test]
     fn test_graph_cycles_tool_schema() {
         let (props, required) = tool_schema("reddb_graph_cycles");
@@ -972,13 +912,11 @@ mod tests {
         assert!(props.contains_key("max_cycles"));
         assert!(required.is_empty());
     }
-
     #[test]
     fn test_graph_clustering_tool_schema() {
         let (props, _) = tool_schema("reddb_graph_clustering");
         assert!(props.is_empty());
     }
-
     #[test]
     fn test_create_collection_tool_schema() {
         let (props, required) = tool_schema("reddb_create_collection");
@@ -992,14 +930,12 @@ mod tests {
         );
         assert!(required.iter().any(|s| s == "name"));
     }
-
     #[test]
     fn test_drop_collection_tool_schema() {
         let (props, required) = tool_schema("reddb_drop_collection");
         assert!(props.contains_key("name"));
         assert!(required.iter().any(|s| s == "name"));
     }
-
     #[test]
     fn test_type_of_tool_schema() {
         let (props, required) = tool_schema("reddb_type_of");

@@ -8,7 +8,6 @@ const NUM_SHARDS: usize = 16;
 fn fnv_hash(data: &[u8]) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
-
     let mut hash = FNV_OFFSET;
     for byte in data {
         hash ^= *byte as u64;
@@ -27,14 +26,12 @@ impl RowKey {
     pub fn new(table_id: u16, row_id: u64) -> Self {
         Self { table_id, row_id }
     }
-
     pub fn from_table_ref(tref: &TableRef) -> Self {
         Self {
             table_id: tref.table_id,
             row_id: tref.row_id,
         }
     }
-
     fn to_bytes(&self) -> [u8; 10] {
         reddb_file::encode_graph_table_ref(reddb_file::GraphTableRef {
             table_id: self.table_id,
@@ -55,18 +52,15 @@ impl NodeToRowIndex {
         }
         Self { shards }
     }
-
     fn shard_for(&self, node_id: &str) -> usize {
         (fnv_hash(node_id.as_bytes()) as usize) % NUM_SHARDS
     }
-
     fn insert(&self, node_id: String, table_ref: TableRef) {
         let shard = self.shard_for(&node_id);
         if let Ok(mut map) = self.shards[shard].write() {
             map.insert(node_id, table_ref);
         }
     }
-
     fn get(&self, node_id: &str) -> Option<TableRef> {
         let shard = self.shard_for(node_id);
         if let Ok(map) = self.shards[shard].read() {
@@ -75,7 +69,6 @@ impl NodeToRowIndex {
             None
         }
     }
-
     fn remove(&self, node_id: &str) -> Option<TableRef> {
         let shard = self.shard_for(node_id);
         if let Ok(mut map) = self.shards[shard].write() {
@@ -84,7 +77,6 @@ impl NodeToRowIndex {
             None
         }
     }
-
     fn contains(&self, node_id: &str) -> bool {
         let shard = self.shard_for(node_id);
         if let Ok(map) = self.shards[shard].read() {
@@ -93,7 +85,6 @@ impl NodeToRowIndex {
             false
         }
     }
-
     fn len(&self) -> usize {
         self.shards
             .iter()
@@ -115,18 +106,15 @@ impl RowToNodeIndex {
         }
         Self { shards }
     }
-
     fn shard_for(&self, key: &RowKey) -> usize {
         (fnv_hash(&key.to_bytes()) as usize) % NUM_SHARDS
     }
-
     fn insert(&self, key: RowKey, node_id: String) {
         let shard = self.shard_for(&key);
         if let Ok(mut map) = self.shards[shard].write() {
             map.insert(key, node_id);
         }
     }
-
     fn get(&self, key: &RowKey) -> Option<String> {
         let shard = self.shard_for(key);
         if let Ok(map) = self.shards[shard].read() {
@@ -135,7 +123,6 @@ impl RowToNodeIndex {
             None
         }
     }
-
     fn remove(&self, key: &RowKey) -> Option<String> {
         let shard = self.shard_for(key);
         if let Ok(mut map) = self.shards[shard].write() {
@@ -144,7 +131,6 @@ impl RowToNodeIndex {
             None
         }
     }
-
     fn contains(&self, key: &RowKey) -> bool {
         let shard = self.shard_for(key);
         if let Ok(map) = self.shards[shard].read() {
@@ -153,7 +139,6 @@ impl RowToNodeIndex {
             false
         }
     }
-
     fn nodes_for_table(&self, table_id: u16) -> Vec<(u64, String)> {
         let mut results = Vec::new();
         for shard in &self.shards {
@@ -167,7 +152,6 @@ impl RowToNodeIndex {
         }
         results
     }
-
     fn len(&self) -> usize {
         self.shards
             .iter()
@@ -189,15 +173,12 @@ impl GraphTableIndex {
             row_to_node: RowToNodeIndex::new(),
         }
     }
-
     pub fn link(&self, node_id: &str, table_id: u16, row_id: u64) {
         let table_ref = TableRef::new(table_id, row_id);
         let row_key = RowKey::new(table_id, row_id);
-
         self.node_to_row.insert(node_id.to_string(), table_ref);
         self.row_to_node.insert(row_key, node_id.to_string());
     }
-
     pub fn unlink_node(&self, node_id: &str) -> Option<TableRef> {
         if let Some(table_ref) = self.node_to_row.remove(node_id) {
             let row_key = RowKey::from_table_ref(&table_ref);
@@ -207,7 +188,6 @@ impl GraphTableIndex {
             None
         }
     }
-
     pub fn unlink_row(&self, table_id: u16, row_id: u64) -> Option<String> {
         let row_key = RowKey::new(table_id, row_id);
         if let Some(node_id) = self.row_to_node.remove(&row_key) {
@@ -217,29 +197,23 @@ impl GraphTableIndex {
             None
         }
     }
-
     pub fn get_row_for_node(&self, node_id: &str) -> Option<TableRef> {
         self.node_to_row.get(node_id)
     }
-
     pub fn get_node_for_row(&self, table_id: u16, row_id: u64) -> Option<String> {
         let row_key = RowKey::new(table_id, row_id);
         self.row_to_node.get(&row_key)
     }
-
     pub fn is_node_linked(&self, node_id: &str) -> bool {
         self.node_to_row.contains(node_id)
     }
-
     pub fn is_row_linked(&self, table_id: u16, row_id: u64) -> bool {
         let row_key = RowKey::new(table_id, row_id);
         self.row_to_node.contains(&row_key)
     }
-
     pub fn nodes_for_table(&self, table_id: u16) -> Vec<(u64, String)> {
         self.row_to_node.nodes_for_table(table_id)
     }
-
     pub fn stats(&self) -> GraphTableIndexStats {
         GraphTableIndexStats {
             node_to_row_count: self.node_to_row.len(),
@@ -247,7 +221,6 @@ impl GraphTableIndex {
             num_shards: NUM_SHARDS,
         }
     }
-
     pub fn clear(&self) {
         for shard in &self.node_to_row.shards {
             if let Ok(mut map) = shard.write() {
@@ -260,7 +233,6 @@ impl GraphTableIndex {
             }
         }
     }
-
     pub fn serialize(&self) -> Vec<u8> {
         let mut mappings = Vec::new();
         for shard in &self.node_to_row.shards {
@@ -276,11 +248,9 @@ impl GraphTableIndex {
                 }
             }
         }
-
         reddb_file::encode_graph_table_index_frame(&mappings)
             .expect("in-memory graph-table index should encode")
     }
-
     pub fn deserialize(data: &[u8]) -> Result<Self, GraphTableIndexError> {
         let index = Self::new();
         let mappings = reddb_file::decode_graph_table_index_frame(data)
@@ -292,7 +262,6 @@ impl GraphTableIndex {
                 mapping.table_ref.row_id,
             );
         }
-
         Ok(index)
     }
 }
@@ -328,11 +297,9 @@ impl std::error::Error for GraphTableIndexError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_link_and_lookup() {
         let index = GraphTableIndex::new();
-
         index.link("host:192.168.1.1", 1, 100);
         index.link("service:ssh", 2, 200);
         let tref = index.get_row_for_node("host:192.168.1.1").unwrap();
@@ -343,72 +310,55 @@ mod tests {
         assert!(index.get_row_for_node("unknown").is_none());
         assert!(index.get_node_for_row(99, 999).is_none());
     }
-
     #[test]
     fn test_unlink() {
         let index = GraphTableIndex::new();
-
         index.link("node1", 1, 10);
         assert!(index.is_node_linked("node1"));
         assert!(index.is_row_linked(1, 10));
         let tref = index.unlink_node("node1").unwrap();
         assert_eq!(tref.table_id, 1);
         assert_eq!(tref.row_id, 10);
-
         assert!(!index.is_node_linked("node1"));
         assert!(!index.is_row_linked(1, 10));
     }
-
     #[test]
     fn test_unlink_by_row() {
         let index = GraphTableIndex::new();
-
         index.link("node2", 2, 20);
-
         let node_id = index.unlink_row(2, 20).unwrap();
         assert_eq!(node_id, "node2");
-
         assert!(!index.is_node_linked("node2"));
         assert!(!index.is_row_linked(2, 20));
     }
-
     #[test]
     fn test_nodes_for_table() {
         let index = GraphTableIndex::new();
-
         index.link("host:1", 1, 100);
         index.link("host:2", 1, 101);
         index.link("host:3", 1, 102);
         index.link("service:1", 2, 200);
-
         let hosts = index.nodes_for_table(1);
         assert_eq!(hosts.len(), 3);
-
         let services = index.nodes_for_table(2);
         assert_eq!(services.len(), 1);
     }
-
     #[test]
     fn test_serialization() {
         let index = GraphTableIndex::new();
-
         index.link("node:a", 1, 100);
         index.link("node:b", 2, 200);
         index.link("node:c", 1, 300);
-
         let bytes = index.serialize();
         let restored = GraphTableIndex::deserialize(&bytes).unwrap();
-
         assert_eq!(restored.stats().node_to_row_count, 3);
         assert_eq!(restored.get_row_for_node("node:a").unwrap().row_id, 100);
         assert_eq!(restored.get_node_for_row(2, 200).unwrap(), "node:b");
     }
-
     #[test]
     fn test_concurrent_access() {
         use std::sync::Arc;
         use std::thread;
-
         let index = Arc::new(GraphTableIndex::new());
         let mut handles = vec![];
         for i in 0..10 {
@@ -429,11 +379,9 @@ mod tests {
                 }
             }));
         }
-
         for h in handles {
             h.join().unwrap();
         }
-
         assert_eq!(index.stats().node_to_row_count, 1000);
     }
 }

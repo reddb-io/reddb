@@ -111,7 +111,6 @@ impl Session {
             log: Arc::default(),
         })
     }
-
     pub fn status(&self) -> TransactionStatus {
         if !self.runtime.connection_in_transaction(self.connection_id) {
             TransactionStatus::Idle
@@ -121,7 +120,6 @@ impl Session {
             TransactionStatus::InTransaction
         }
     }
-
     pub fn enter(&self) -> ConnectionScope {
         let previous_conn = execution_context::current_connection_id();
         execution_context::set_current_connection_id(self.connection_id);
@@ -132,19 +130,15 @@ impl Session {
             _log: ConnectionLog::enter(Some(Arc::clone(&self.log))),
         }
     }
-
     pub fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::Relaxed)
     }
-
     pub fn initial_read_only(&self) -> bool {
         self.initial_read_only
     }
-
     pub fn set_read_only(&self, read_only: bool) {
         self.read_only.store(read_only, Ordering::Relaxed);
     }
-
     pub fn application_name(&self, change: Option<Option<&str>>) -> String {
         let mut name = self.application_name.lock().expect("PG session settings");
         if let Some(change) = change {
@@ -152,7 +146,6 @@ impl Session {
         }
         name.clone()
     }
-
     pub fn listen(&self, channel: String) -> bool {
         let mut state = self
             .backend
@@ -165,7 +158,6 @@ impl Session {
         state.channels.insert(channel);
         true
     }
-
     pub fn unlisten(&self, channel: Option<&str>) {
         let mut state = self
             .backend
@@ -178,7 +170,6 @@ impl Session {
             state.channels.clear();
         }
     }
-
     pub fn publish(&self, channel: &str, payload: &str) -> bool {
         let sessions = self.sessions.lock().expect("PG session registry");
         let mut targets = Vec::new();
@@ -205,7 +196,6 @@ impl Session {
         }
         true
     }
-
     pub fn take_notifications(&self) -> VecDeque<Notification> {
         std::mem::take(
             &mut self
@@ -216,15 +206,12 @@ impl Session {
                 .pending,
         )
     }
-
     pub fn notification_signal(&self) -> Arc<tokio::sync::Notify> {
         Arc::clone(&self.backend.signal)
     }
-
     pub fn key(&self) -> &[u8] {
         &self.backend.key
     }
-
     pub fn begin(&self) -> RunningQuery {
         let token = RequestCancellation::new();
         *self.backend.running.lock().expect("PG query state") = Some(token.clone());

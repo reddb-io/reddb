@@ -4,7 +4,7 @@ const MAKEFILE: &str = include_str!("../Makefile");
 const LANES_DOC: &str = include_str!("../docs/legacy/testing/nextest-lanes.md");
 
 fn assert_contains(haystack: &str, needle: &str) {
-    assert!(haystack.contains(needle), "expected to contain: {needle}");
+    assert!(haystack.contains(needle));
 }
 
 #[test]

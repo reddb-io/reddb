@@ -31,30 +31,26 @@ fn emit(runtime: &RedDBRuntime, action: String, scope: Option<&str>, payload_byt
                 )]),
             },
         )
-        .expect("durable event");
+        .expect("");
 }
 
 #[test]
 fn audit_view_reads_cold_and_new_events_after_reopen() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("audit.rdb"))
         .with_memory_budget(32 * 1024 * 1024)
         .with_bounded_disk_residency(true);
     {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         for index in 0..4 {
             emit(&runtime, format!("cold.{index}"), Some("tenant-a"), 128);
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
-    let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     let before = runtime
         .exec("SELECT action FROM red.control_events WHERE action LIKE 'cold.%' ORDER BY action");
-    assert_eq!(
-        before.result.records.len(),
-        4,
-        "persisted audit rows must remain visible"
-    );
+    assert_eq!(before.result.records.len(), 4);
     emit(&runtime, "cold.4".into(), Some("tenant-a"), 128);
     let result = runtime.exec("SELECT e.action AS event FROM red.control_events AS e WHERE e.action LIKE 'cold.%' ORDER BY e.action DESC LIMIT 2 OFFSET 1");
     assert_eq!(
@@ -69,19 +65,18 @@ fn audit_view_reads_cold_and_new_events_after_reopen() {
 }
 
 fn cold_fixture(rows: usize, payload_bytes: usize) -> (tempfile::TempDir, RedDBRuntime) {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("audit.rdb"))
         .with_memory_budget(32 * 1024 * 1024)
         .with_bounded_disk_residency(true);
     {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("create");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         assert_eq!(
             runtime.db().store().set_config_tree(
                 "runtime.mvcc.autovacuum.enabled",
                 &reddb_server::serde_json::Value::Bool(false),
             ),
-            1,
-            "persist one fixture-only config without emitting a control event"
+            1
         );
         for index in 0..rows {
             emit(
@@ -93,9 +88,9 @@ fn cold_fixture(rows: usize, payload_bytes: usize) -> (tempfile::TempDir, RedDBR
         }
         emit(&runtime, "other-tenant".into(), Some("tenant-b"), 0);
         emit(&runtime, "global".into(), None, 0);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
-    let runtime = RedDBRuntime::with_options(options).expect("cold reopen");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     (directory, runtime)
 }
 
@@ -163,17 +158,14 @@ fn cold_audit_top_window_is_bounded_and_unlimited_reads_obey_cap() {
         assert_no_query_buffers(&runtime);
     }
     let error = runtime.exec_err("SELECT action FROM red.control_events ORDER BY action");
-    assert!(
-        matches!(
-            error,
-            reddb_server::RedDBError::MaterializationLimitExceeded {
-                executor: "control_events",
-                limit: 32,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
+    assert!(matches!(
+        error,
+        reddb_server::RedDBError::MaterializationLimitExceeded {
+            executor: "control_events",
+            limit: 32,
+            ..
+        }
+    ));
     assert_no_query_buffers(&runtime);
     let result = runtime.exec(
         "SELECT action FROM red.control_events WHERE action LIKE 'cold.%' LIMIT 4 OFFSET 1000",
@@ -192,17 +184,14 @@ fn cold_audit_top_window_is_bounded_and_unlimited_reads_obey_cap() {
     assert_no_query_buffers(&runtime);
     runtime.exec("SET CONFIG stream.executor.max_materialized_rows = 0");
     let error = runtime.exec_err("SELECT * FROM red.control_events ORDER BY action");
-    assert!(
-        matches!(
-            error,
-            reddb_server::RedDBError::MaterializationLimitExceeded {
-                executor: "control_events",
-                limit: 33_554_432,
-                ..
-            }
-        ),
-        "{error:?}"
-    );
+    assert!(matches!(
+        error,
+        reddb_server::RedDBError::MaterializationLimitExceeded {
+            executor: "control_events",
+            limit: 33_554_432,
+            ..
+        }
+    ));
     assert_no_query_buffers(&runtime);
     assert_eq!(
         runtime
@@ -220,10 +209,7 @@ fn cold_audit_rejects_oversized_decode_and_releases_scratch() {
     let (_directory, runtime) = cold_fixture(1, 3 * 1024 * 1024);
     let error = runtime.exec_err("SELECT * FROM red.control_events");
     let message = error.to_string();
-    assert!(
-        message.contains("budget") || message.contains("limit"),
-        "{message}"
-    );
+    assert!(message.contains("budget") || message.contains("limit"));
     assert_no_query_buffers(&runtime);
     assert!(runtime
         .exec("SELECT * FROM red.control_events LIMIT 0")
@@ -240,30 +226,25 @@ fn cold_audit_does_not_hide_corrupt_backing_pages() {
         .db()
         .store()
         .get_collection("red.control_events")
-        .expect("ledger");
-    let root = manager.backing_root_page().expect("cold root");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
-    let original = pager.read_page(root).expect("original fixture page");
+        .expect("");
+    let root = manager.backing_root_page().expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
+    let original = pager.read_page(root).expect("");
     pager
         .write_page(root, Page::new(PageType::Overflow, root))
-        .expect("inject wrong page type in disposable fixture");
+        .expect("");
     let result = runtime.execute_query("SELECT * FROM red.control_events");
-    pager
-        .write_page(root, original)
-        .expect("restore fixture before shutdown");
+    pager.write_page(root, original).expect("");
     let error = result.expect_err("corruption must not look like an empty ledger");
-    assert!(error.to_string().to_lowercase().contains("page"), "{error}");
+    assert!(error.to_string().to_lowercase().contains("page"));
     assert_no_query_buffers(&runtime);
     let fenced = runtime.exec_err("SELECT * FROM red.control_events");
-    assert!(
-        fenced.to_string().contains("proof mutation failed"),
-        "{fenced}"
-    );
+    assert!(fenced.to_string().contains("proof mutation failed"));
     let options = runtime.db().options().clone();
     drop(pager);
     drop(manager);
     drop(runtime);
-    let runtime = RedDBRuntime::with_options(options).expect("reopen after repair");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     assert_eq!(
         runtime
             .exec("SELECT * FROM red.control_events")
@@ -282,20 +263,13 @@ fn cold_audit_shares_admission_with_other_queries() {
     let occupied = runtime.memory_budget().resolved_bytes;
     accounting.charge(MemoryPool::QueryBuffers, occupied);
     let result = runtime.execute_query("SELECT * FROM red.control_events");
-    assert_eq!(
-        accounting.used_bytes(MemoryPool::QueryBuffers),
-        occupied,
-        "failed query must not leak or release another owner"
-    );
+    assert_eq!(accounting.used_bytes(MemoryPool::QueryBuffers), occupied);
     accounting.release(MemoryPool::QueryBuffers, occupied);
     let error = result.expect_err("shared pool exhaustion");
-    assert!(
-        matches!(
-            error,
-            reddb_server::RedDBError::MaterializationLimitExceeded { .. }
-        ),
-        "{error:?}"
-    );
+    assert!(matches!(
+        error,
+        reddb_server::RedDBError::MaterializationLimitExceeded { .. }
+    ));
     assert_eq!(
         runtime
             .exec("SELECT * FROM red.control_events")
@@ -346,16 +320,16 @@ fn newest_audit_page_reads_only_its_index_candidates() {
     let store = runtime.db().store();
     let root = store
         .get_collection("red.control_events")
-        .expect("ledger")
+        .expect("")
         .backing_root_page()
-        .expect("root");
+        .expect("");
     let reads = Arc::new(AtomicUsize::new(0));
-    let manager = store.get_collection("red.control_events").expect("ledger");
+    let manager = store.get_collection("red.control_events").expect("");
     manager.install_backing(
         Arc::new(NoScan {
             inner: Arc::new(PagedCollection::new(Arc::new(
                 reddb_server::storage::engine::BTree::with_root(
-                    Arc::clone(store.pager().expect("pager")),
+                    Arc::clone(store.pager().expect("")),
                     root,
                 ),
             ))),
@@ -375,10 +349,7 @@ fn newest_audit_page_reads_only_its_index_candidates() {
             assert_eq!(actual.get(column), expected.get(column));
         }
     }
-    assert!(
-        reads.load(Ordering::Relaxed) <= 10,
-        "read only the requested base window"
-    );
+    assert!(reads.load(Ordering::Relaxed) <= 10);
     emit(&runtime, "hot.after-reopen".into(), Some("tenant-a"), 128);
     reads.store(0, Ordering::Relaxed);
     let hot = runtime
@@ -435,17 +406,17 @@ fn audit_index_keeps_overlay_deletes_filters_and_checkpoint_reopens() {
         .with_memory_budget(32 * 1024 * 1024)
         .with_bounded_disk_residency(true);
     let store = runtime.db().store();
-    let manager = store.get_collection("red.control_events").expect("ledger");
+    let manager = store.get_collection("red.control_events").expect("");
     let mut removed = None;
     manager
         .try_scan_for_each(None, 2 * 1024 * 1024, |row| {
             removed = Some(row.id);
             false
         })
-        .expect("source row");
+        .expect("");
     store
-        .delete("red.control_events", removed.expect("row"))
-        .expect("delete base row");
+        .delete("red.control_events", removed.expect(""))
+        .expect("");
     emit(
         &runtime,
         "cold.new-after-delete".into(),
@@ -453,12 +424,12 @@ fn audit_index_keeps_overlay_deletes_filters_and_checkpoint_reopens() {
         128,
     );
     assert_latest_matches_scan(&runtime);
-    runtime.checkpoint().expect("publish deletion and overlay");
+    runtime.checkpoint().expect("");
     drop(manager);
     drop(store);
     drop(runtime);
     for round in 0..3 {
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("prepared reopen");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         assert_latest_matches_scan(&runtime);
         emit(
             &runtime,
@@ -467,9 +438,7 @@ fn audit_index_keeps_overlay_deletes_filters_and_checkpoint_reopens() {
             128,
         );
         assert_latest_matches_scan(&runtime);
-        runtime
-            .checkpoint()
-            .expect("sparse append maintains native postings");
+        runtime.checkpoint().expect("");
     }
 }
 
@@ -478,31 +447,29 @@ fn audit_index_falls_back_for_legacy_ids_in_overlay_and_on_disk() {
     use reddb_server::storage::{EntityData, EntityId};
     let (directory, runtime) = cold_fixture(8, 128);
     let store = runtime.db().store();
-    let manager = store.get_collection("red.control_events").expect("ledger");
+    let manager = store.get_collection("red.control_events").expect("");
     let mut legacy = None;
     manager
         .try_scan_for_each(None, 2 * 1024 * 1024, |row| {
             legacy = Some(row.clone());
             false
         })
-        .expect("fixture row");
-    let mut legacy = legacy.expect("row");
+        .expect("");
+    let mut legacy = legacy.expect("");
     legacy.id = EntityId::new(0);
     let EntityData::Row(row) = &mut legacy.data else {
-        panic!("row")
+        panic!()
     };
-    let fields = row.named.as_mut().expect("named ledger fields");
+    let fields = row.named.as_mut().expect("");
     fields.insert("id".into(), Value::text("legacy-short-id"));
     fields.insert("ts".into(), Value::Integer(i64::MAX));
-    store
-        .insert_auto("red.control_events", legacy)
-        .expect("legacy row");
+    store.insert_auto("red.control_events", legacy).expect("");
     let sql = "SELECT id FROM red.control_events ORDER BY ts DESC, id DESC LIMIT 1";
     assert_eq!(
         runtime.exec(sql).result.records[0].get("id"),
         Some(&Value::text("legacy-short-id"))
     );
-    runtime.checkpoint().expect("publish fallback marker");
+    runtime.checkpoint().expect("");
     drop(manager);
     drop(store);
     drop(runtime);
@@ -511,7 +478,7 @@ fn audit_index_falls_back_for_legacy_ids_in_overlay_and_on_disk() {
             .with_memory_budget(32 * 1024 * 1024)
             .with_bounded_disk_residency(true),
     )
-    .expect("reopen marker");
+    .expect("");
     assert_eq!(
         runtime.exec(sql).result.records[0].get("id"),
         Some(&Value::text("legacy-short-id"))
@@ -528,7 +495,7 @@ fn crash_reopen_with_new_collection_keeps_prepared_audit_roots() {
                 .with_memory_budget(32 * 1024 * 1024)
                 .with_bounded_disk_residency(true),
         )
-        .expect("child reopen");
+        .expect("");
         runtime.exec("CREATE KV audit_recovery_pending_count");
         runtime.exec("KV PUT audit_recovery_pending_count.marker = 'acknowledged'");
         emit(&runtime, "cold.after-crash".into(), Some("tenant-a"), 128);
@@ -537,19 +504,17 @@ fn crash_reopen_with_new_collection_keeps_prepared_audit_roots() {
     let (directory, runtime) = cold_fixture(2048, 2048);
     runtime.exec("CREATE TABLE audit_boot_catalog (id INT, bucket INT)");
     runtime.exec("CREATE INDEX audit_boot_bucket ON audit_boot_catalog (bucket) USING BTREE");
-    runtime
-        .checkpoint()
-        .expect("prepared ledger with a runtime index registry");
+    runtime.checkpoint().expect("");
     let root = runtime
         .db()
         .store()
         .get_collection("red.control_events")
-        .expect("ledger")
+        .expect("")
         .backing_root_page()
-        .expect("prepared root");
+        .expect("");
     drop(runtime);
     let path = directory.path().join("audit.rdb");
-    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+    let child = std::process::Command::new(std::env::current_exe().expect(""))
         .args([
             "--exact",
             "crash_reopen_with_new_collection_keeps_prepared_audit_roots",
@@ -557,27 +522,22 @@ fn crash_reopen_with_new_collection_keeps_prepared_audit_roots() {
         ])
         .env(CHILD, &path)
         .output()
-        .expect("crash fixture process");
-    assert_eq!(
-        child.status.code(),
-        Some(71),
-        "{}",
-        String::from_utf8_lossy(&child.stderr)
-    );
+        .expect("");
+    assert_eq!(child.status.code(), Some(71));
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
             .with_memory_budget(32 * 1024 * 1024)
             .with_bounded_disk_residency(true),
     )
-    .expect("recover pending new collection");
+    .expect("");
     let recovered_root = runtime
         .db()
         .store()
         .get_collection("red.control_events")
-        .expect("ledger")
+        .expect("")
         .backing_root_page()
-        .expect("recovered root");
-    assert_eq!(recovered_root, root, "a missing projection on a new collection must not rewrite historical audit data before its projector is registered");
+        .expect("");
+    assert_eq!(recovered_root, root);
     assert_eq!(
         runtime
             .exec("KV GET audit_recovery_pending_count.marker")

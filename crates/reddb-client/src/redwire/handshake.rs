@@ -53,7 +53,6 @@ where
             ));
         }
     };
-
     if chosen_auth == "scram-sha-256" {
         return match &opts.auth {
             Auth::Basic { user, pass } => run_scram(stream, user, pass).await,
@@ -121,11 +120,9 @@ where
     })?;
     let mut handshake = ScramClientHandshake::new(username, password, base64_std(&nonce_bytes))
         .map_err(scram_error)?;
-
     let client_first = expect_scram_response(handshake.start())?;
     let first_frame = build_auth_response_frame(2, client_first).map_err(frame_build_err)?;
     io::write_frame(stream, &first_frame).await?;
-
     let server_first = io::read_frame(stream).await?;
     let client_final = match handshake.step(server_first.kind, &server_first.payload) {
         Ok(output) => expect_scram_output_response(output)?,
@@ -134,7 +131,6 @@ where
     };
     let final_frame = build_auth_response_frame(3, client_final).map_err(frame_build_err)?;
     io::write_frame(stream, &final_frame).await?;
-
     let server_final = io::read_frame(stream).await?;
     match handshake.step(server_final.kind, &server_final.payload) {
         Ok(ScramClientOutput::Authenticated(auth_ok)) => Ok(HandshakeOutcome::Authenticated {

@@ -3,45 +3,25 @@ use super::op::*;
 
 pub trait OpVisitor {
     fn visit_bgp(&mut self, _op: &OpBGP) {}
-
     fn visit_triple(&mut self, _op: &OpTriple) {}
-
     fn visit_join(&mut self, _op: &OpJoin) {}
-
     fn visit_left_join(&mut self, _op: &OpLeftJoin) {}
-
     fn visit_filter(&mut self, _op: &OpFilter) {}
-
     fn visit_union(&mut self, _op: &OpUnion) {}
-
     fn visit_project(&mut self, _op: &OpProject) {}
-
     fn visit_distinct(&mut self, _op: &OpDistinct) {}
-
     fn visit_reduced(&mut self, _op: &OpReduced) {}
-
     fn visit_slice(&mut self, _op: &OpSlice) {}
-
     fn visit_order(&mut self, _op: &OpOrder) {}
-
     fn visit_group(&mut self, _op: &OpGroup) {}
-
     fn visit_extend(&mut self, _op: &OpExtend) {}
-
     fn visit_minus(&mut self, _op: &OpMinus) {}
-
     fn visit_right_join(&mut self, _op: &OpRightJoin) {}
-
     fn visit_cross_join(&mut self, _op: &OpCrossJoin) {}
-
     fn visit_intersect(&mut self, _op: &OpIntersect) {}
-
     fn visit_table(&mut self, _op: &OpTable) {}
-
     fn visit_sequence(&mut self, _op: &OpSequence) {}
-
     fn visit_disjunction(&mut self, _op: &OpDisjunction) {}
-
     fn visit_null(&mut self, _op: &OpNull) {}
 }
 
@@ -145,15 +125,12 @@ pub trait OpTransform {
     fn transform_bgp(&mut self, op: OpBGP) -> Op {
         Op::BGP(op)
     }
-
     fn transform_triple(&mut self, op: OpTriple) -> Op {
         Op::Triple(op)
     }
-
     fn transform_join(&mut self, left: Op, right: Op, _original: &OpJoin) -> Op {
         Op::Join(OpJoin::new(left, right))
     }
-
     fn transform_left_join(&mut self, left: Op, right: Op, original: &OpLeftJoin) -> Op {
         Op::LeftJoin(OpLeftJoin {
             left: Box::new(left),
@@ -161,7 +138,6 @@ pub trait OpTransform {
             filter: original.filter.clone(),
         })
     }
-
     fn transform_right_join(&mut self, left: Op, right: Op, original: &OpRightJoin) -> Op {
         Op::RightJoin(OpRightJoin {
             left: Box::new(left),
@@ -169,58 +145,48 @@ pub trait OpTransform {
             filter: original.filter.clone(),
         })
     }
-
     fn transform_cross_join(&mut self, left: Op, right: Op, _original: &OpCrossJoin) -> Op {
         Op::CrossJoin(OpCrossJoin {
             left: Box::new(left),
             right: Box::new(right),
         })
     }
-
     fn transform_intersect(&mut self, left: Op, right: Op, _original: &OpIntersect) -> Op {
         Op::Intersect(OpIntersect {
             left: Box::new(left),
             right: Box::new(right),
         })
     }
-
     fn transform_filter(&mut self, sub_op: Op, original: &OpFilter) -> Op {
         Op::Filter(OpFilter {
             filter: original.filter.clone(),
             sub_op: Box::new(sub_op),
         })
     }
-
     fn transform_union(&mut self, left: Op, right: Op, _original: &OpUnion) -> Op {
         Op::Union(OpUnion::new(left, right))
     }
-
     fn transform_project(&mut self, sub_op: Op, original: &OpProject) -> Op {
         Op::Project(OpProject {
             vars: original.vars.clone(),
             sub_op: Box::new(sub_op),
         })
     }
-
     fn transform_distinct(&mut self, sub_op: Op, _original: &OpDistinct) -> Op {
         Op::Distinct(OpDistinct::new(sub_op))
     }
-
     fn transform_reduced(&mut self, sub_op: Op, _original: &OpReduced) -> Op {
         Op::Reduced(OpReduced::new(sub_op))
     }
-
     fn transform_slice(&mut self, sub_op: Op, original: &OpSlice) -> Op {
         Op::Slice(OpSlice::new(sub_op, original.offset, original.limit))
     }
-
     fn transform_order(&mut self, sub_op: Op, original: &OpOrder) -> Op {
         Op::Order(OpOrder {
             sub_op: Box::new(sub_op),
             keys: original.keys.clone(),
         })
     }
-
     fn transform_group(&mut self, sub_op: Op, original: &OpGroup) -> Op {
         Op::Group(OpGroup {
             sub_op: Box::new(sub_op),
@@ -228,7 +194,6 @@ pub trait OpTransform {
             aggregates: original.aggregates.clone(),
         })
     }
-
     fn transform_extend(&mut self, sub_op: Op, original: &OpExtend) -> Op {
         Op::Extend(OpExtend {
             sub_op: Box::new(sub_op),
@@ -236,23 +201,18 @@ pub trait OpTransform {
             expr: original.expr.clone(),
         })
     }
-
     fn transform_minus(&mut self, left: Op, right: Op, _original: &OpMinus) -> Op {
         Op::Minus(OpMinus::new(left, right))
     }
-
     fn transform_table(&mut self, op: OpTable) -> Op {
         Op::Table(op)
     }
-
     fn transform_sequence(&mut self, ops: Vec<Op>, _original: &OpSequence) -> Op {
         Op::Sequence(OpSequence::new(ops))
     }
-
     fn transform_disjunction(&mut self, ops: Vec<Op>, _original: &OpDisjunction) -> Op {
         Op::Disjunction(OpDisjunction::new(ops))
     }
-
     fn transform_null(&mut self, op: OpNull) -> Op {
         Op::Null(op)
     }
@@ -387,18 +347,15 @@ impl TransformPushFilter {
             pending_filters: Vec::new(),
         }
     }
-
     fn filter_uses_only(&self, filter: &FilterExpr, vars: &[Var]) -> bool {
         let filter_vars = self.extract_filter_vars(filter);
         filter_vars.iter().all(|v| vars.contains(v))
     }
-
     fn extract_filter_vars(&self, filter: &FilterExpr) -> Vec<Var> {
         let mut vars = Vec::new();
         Self::collect_filter_vars(filter, &mut vars);
         vars
     }
-
     fn collect_filter_vars(filter: &FilterExpr, vars: &mut Vec<Var>) {
         match filter {
             FilterExpr::Eq(l, r)
@@ -440,7 +397,6 @@ impl TransformPushFilter {
             FilterExpr::True | FilterExpr::False => {}
         }
     }
-
     fn collect_term_vars(term: &ExprTerm, vars: &mut Vec<Var>) {
         match term {
             ExprTerm::Var(v) => {
@@ -462,12 +418,10 @@ impl TransformPushFilter {
             ExprTerm::Const(_) => {}
         }
     }
-
     fn apply_pending_filters(&mut self, op: Op) -> Op {
         if self.pending_filters.is_empty() {
             return op;
         }
-
         let op_vars = op.vars();
         let mut applicable = Vec::new();
         let mut remaining = Vec::new();
@@ -479,9 +433,7 @@ impl TransformPushFilter {
                 remaining.push(filter);
             }
         }
-
         self.pending_filters = remaining;
-
         let mut result = op;
         for filter in applicable {
             result = Op::Filter(OpFilter::new(filter, result));
@@ -495,23 +447,18 @@ impl OpTransform for TransformPushFilter {
         self.pending_filters.push(original.filter.clone());
         self.apply_pending_filters(sub_op)
     }
-
     fn transform_join(&mut self, left: Op, right: Op, _original: &OpJoin) -> Op {
         let left = self.apply_pending_filters(left);
         let right = self.apply_pending_filters(right);
-
         let result = Op::Join(OpJoin::new(left, right));
         self.apply_pending_filters(result)
     }
-
     fn transform_bgp(&mut self, op: OpBGP) -> Op {
         self.apply_pending_filters(Op::BGP(op))
     }
-
     fn transform_triple(&mut self, op: OpTriple) -> Op {
         self.apply_pending_filters(Op::Triple(op))
     }
-
     fn transform_table(&mut self, op: OpTable) -> Op {
         self.apply_pending_filters(Op::Table(op))
     }
@@ -526,13 +473,11 @@ impl VarCollector {
     pub fn new() -> Self {
         Self { vars: Vec::new() }
     }
-
     pub fn collect(op: &Op) -> Vec<Var> {
         let mut collector = Self::new();
         walk_op(&mut collector, op);
         collector.vars
     }
-
     fn add_var(&mut self, var: &Var) {
         if !self.vars.contains(var) {
             self.vars.push(var.clone());
@@ -548,19 +493,16 @@ impl OpVisitor for VarCollector {
             }
         }
     }
-
     fn visit_triple(&mut self, op: &OpTriple) {
         for v in op.triple.vars() {
             self.add_var(&v);
         }
     }
-
     fn visit_project(&mut self, op: &OpProject) {
         for v in &op.vars {
             self.add_var(v);
         }
     }
-
     fn visit_group(&mut self, op: &OpGroup) {
         for v in &op.group_vars {
             self.add_var(v);
@@ -569,11 +511,9 @@ impl OpVisitor for VarCollector {
             self.add_var(v);
         }
     }
-
     fn visit_extend(&mut self, op: &OpExtend) {
         self.add_var(&op.var);
     }
-
     fn visit_table(&mut self, op: &OpTable) {
         for v in &op.vars {
             self.add_var(v);
@@ -594,16 +534,13 @@ impl OpPrinter {
             output: String::new(),
         }
     }
-
     pub fn print(op: &Op) -> String {
         let mut printer = Self::new();
         printer.print_op(op);
         printer.output
     }
-
     fn print_op(&mut self, op: &Op) {
         let indent_str = "  ".repeat(self.indent);
-
         match op {
             Op::BGP(o) => {
                 self.output.push_str(&format!("{}BGP\n", indent_str));
@@ -775,7 +712,6 @@ impl OpStats {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn collect(op: &Op) -> Self {
         let mut stats = Self::new();
         walk_op(&mut stats, op);
@@ -789,75 +725,58 @@ impl OpVisitor for OpStats {
         self.triple_count += op.triples.len();
         self.total_ops += 1;
     }
-
     fn visit_triple(&mut self, _op: &OpTriple) {
         self.triple_count += 1;
         self.total_ops += 1;
     }
-
     fn visit_join(&mut self, _op: &OpJoin) {
         self.join_count += 1;
         self.total_ops += 1;
     }
-
     fn visit_filter(&mut self, _op: &OpFilter) {
         self.filter_count += 1;
         self.total_ops += 1;
     }
-
     fn visit_union(&mut self, _op: &OpUnion) {
         self.union_count += 1;
         self.total_ops += 1;
     }
-
     fn visit_left_join(&mut self, _op: &OpLeftJoin) {
         self.total_ops += 1;
     }
-
     fn visit_project(&mut self, _op: &OpProject) {
         self.total_ops += 1;
     }
-
     fn visit_distinct(&mut self, _op: &OpDistinct) {
         self.total_ops += 1;
     }
-
     fn visit_reduced(&mut self, _op: &OpReduced) {
         self.total_ops += 1;
     }
-
     fn visit_slice(&mut self, _op: &OpSlice) {
         self.total_ops += 1;
     }
-
     fn visit_order(&mut self, _op: &OpOrder) {
         self.total_ops += 1;
     }
-
     fn visit_group(&mut self, _op: &OpGroup) {
         self.total_ops += 1;
     }
-
     fn visit_extend(&mut self, _op: &OpExtend) {
         self.total_ops += 1;
     }
-
     fn visit_minus(&mut self, _op: &OpMinus) {
         self.total_ops += 1;
     }
-
     fn visit_table(&mut self, _op: &OpTable) {
         self.total_ops += 1;
     }
-
     fn visit_sequence(&mut self, _op: &OpSequence) {
         self.total_ops += 1;
     }
-
     fn visit_disjunction(&mut self, _op: &OpDisjunction) {
         self.total_ops += 1;
     }
-
     fn visit_null(&mut self, _op: &OpNull) {
         self.total_ops += 1;
     }
@@ -867,7 +786,6 @@ impl OpVisitor for OpStats {
 mod tests {
     use super::super::binding::Value;
     use super::*;
-
     fn make_bgp() -> OpBGP {
         let mut bgp = OpBGP::new();
         bgp.add(Triple::new(
@@ -877,41 +795,33 @@ mod tests {
         ));
         bgp
     }
-
     #[test]
     fn test_walk_op() {
         let bgp = make_bgp();
         let filter = Op::Filter(OpFilter::new(FilterExpr::True, Op::BGP(bgp)));
-
         let mut stats = OpStats::new();
         walk_op(&mut stats, &filter);
-
         assert_eq!(stats.bgp_count, 1);
         assert_eq!(stats.filter_count, 1);
         assert_eq!(stats.total_ops, 2);
     }
-
     #[test]
     fn test_transform_copy() {
         let bgp = make_bgp();
         let op = Op::BGP(bgp);
-
         let mut copy = TransformCopy::new();
         let result = transform_op(&mut copy, op.clone());
         assert!(matches!(result, Op::BGP(_)));
     }
-
     #[test]
     fn test_var_collector() {
         let bgp = make_bgp();
         let op = Op::BGP(bgp);
-
         let vars = VarCollector::collect(&op);
         assert_eq!(vars.len(), 2);
         assert!(vars.contains(&Var::new("s")));
         assert!(vars.contains(&Var::new("o")));
     }
-
     #[test]
     fn test_op_printer() {
         let bgp = make_bgp();
@@ -919,26 +829,21 @@ mod tests {
             FilterExpr::True,
             Op::Project(OpProject::new(vec![Var::new("s")], Op::BGP(bgp))),
         ));
-
         let output = OpPrinter::print(&filter);
         assert!(output.contains("Filter"));
         assert!(output.contains("Project"));
         assert!(output.contains("BGP"));
     }
-
     #[test]
     fn test_op_stats() {
         let bgp1 = make_bgp();
         let bgp2 = make_bgp();
-
         let join = Op::Join(OpJoin::new(Op::BGP(bgp1), Op::BGP(bgp2)));
-
         let stats = OpStats::collect(&join);
         assert_eq!(stats.bgp_count, 2);
         assert_eq!(stats.join_count, 1);
         assert_eq!(stats.triple_count, 2);
     }
-
     #[test]
     fn test_push_filter_transform() {
         let mut bgp1 = OpBGP::new();
@@ -947,7 +852,6 @@ mod tests {
             Pattern::Uri("name".to_string()),
             Pattern::Var(Var::new("name")),
         ));
-
         let mut bgp2 = OpBGP::new();
         bgp2.add(Triple::new(
             Pattern::Var(Var::new("s")),
@@ -958,12 +862,10 @@ mod tests {
             ExprTerm::Var(Var::new("age")),
             ExprTerm::Const(Value::Integer(18)),
         );
-
         let op = Op::Filter(OpFilter::new(
             filter,
             Op::Join(OpJoin::new(Op::BGP(bgp1), Op::BGP(bgp2))),
         ));
-
         let mut transform = TransformPushFilter::new();
         let result = transform_op(&mut transform, op);
         let stats = OpStats::collect(&result);

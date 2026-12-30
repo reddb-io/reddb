@@ -5,7 +5,7 @@ use reddb_server::{RedDBError, RedDBRuntime};
 use runtime_ext::RuntimeTestExt;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 const PAGE_VIEW_SCHEMA: &str =
@@ -15,16 +15,14 @@ const PAGE_VIEW_SCHEMA: &str =
 fn schema_persisted_and_surfaced_via_virtual_table() {
     let rt = rt();
     let store = rt.db().store();
-    let version = registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA)
-        .expect("register page_view");
+    let version = registry::register(store.as_ref(), "page_view", PAGE_VIEW_SCHEMA).expect("");
     assert_eq!(version, 1);
-    let (v, schema) = registry::latest(store.as_ref(), "page_view").expect("latest present");
+    let (v, schema) = registry::latest(store.as_ref(), "page_view").expect("");
     assert_eq!(v, 1);
     assert!(schema.contains("\"url\""));
-
     let res = rt.exec("SELECT event_name, version FROM red.schema_registry");
     let rows = &res.result.records;
-    assert_eq!(rows.len(), 1, "expected one schema row, got {:?}", rows);
+    assert_eq!(rows.len(), 1);
 }
 
 #[test]
@@ -50,16 +48,10 @@ fn insert_missing_required_field_rejected() {
         );
     match err {
         RedDBError::InvalidOperation(body) => {
-            assert!(
-                body.contains("AnalyticsSchemaError:MissingRequiredField"),
-                "unexpected body: {body}"
-            );
-            assert!(
-                body.contains(":url"),
-                "expected field 'url' in body: {body}"
-            );
+            assert!(body.contains("AnalyticsSchemaError:MissingRequiredField"));
+            assert!(body.contains(":url"));
         }
-        other => panic!("expected InvalidOperation, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -75,12 +67,9 @@ fn insert_unknown_field_rejected() {
         );
     match err {
         RedDBError::InvalidOperation(body) => {
-            assert!(
-                body.contains("AnalyticsSchemaError:UnknownField"),
-                "unexpected body: {body}"
-            );
+            assert!(body.contains("AnalyticsSchemaError:UnknownField"));
         }
-        other => panic!("expected InvalidOperation, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -102,16 +91,11 @@ fn red_schema_registry_surfaces_every_version() {
                           "discount_code":{"type":"string"}},
             "required":["amount"]}"#,
     )
-    .expect("additive evolution");
+    .expect("");
     assert_eq!(v2, 2);
-
     let res = rt.exec("SELECT event_name, version FROM red.schema_registry");
     let rows = &res.result.records;
-    assert_eq!(
-        rows.len(),
-        2,
-        "expected both versions surfaced, got {rows:?}"
-    );
+    assert_eq!(rows.len(), 2);
 }
 
 #[test]
@@ -138,7 +122,7 @@ fn breaking_change_rejected_at_register() {
                     if from == "amount" && to == "total"
             )));
         }
-        other => panic!("expected BreakingChange, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 

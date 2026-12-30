@@ -24,11 +24,10 @@ pub const TIMEOUT: Duration = Duration::from_secs(20);
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub fn file_server() -> (RedDBServer, tempfile::TempDir) {
-    let dir = tempfile::tempdir().expect("temp dir");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("ui.rdb");
     let runtime =
-        RedDBRuntime::with_options(RedDBOptions::persistent(path.to_str().expect("utf-8 path")))
-            .expect("runtime opens file db");
+        RedDBRuntime::with_options(RedDBOptions::persistent(path.to_str().expect(""))).expect("");
     (RedDBServer::new(runtime), dir)
 }
 
@@ -36,33 +35,31 @@ pub fn ws_request(
     url: &str,
     origin: &str,
 ) -> tokio_tungstenite::tungstenite::handshake::client::Request {
-    let mut req = url.into_client_request().expect("client request");
-    req.headers_mut().insert(
-        "Origin",
-        HeaderEscapeGuard::header_value(origin).expect("origin value"),
-    );
+    let mut req = url.into_client_request().expect("");
+    req.headers_mut()
+        .insert("Origin", HeaderEscapeGuard::header_value(origin).expect(""));
     req
 }
 
 pub async fn send_frame(ws: &mut WsStream, frame: &Frame) {
     ws.send(Message::Binary(Bytes::from(frame_to_bytes(frame))))
         .await
-        .expect("send frame");
+        .expect("");
 }
 
 pub async fn next_frame(ws: &mut WsStream, buf: &mut Vec<u8>) -> Frame {
     loop {
-        if let Some(frame) = drain_next_frame(buf).expect("decode frame") {
+        if let Some(frame) = drain_next_frame(buf).expect("") {
             return frame;
         }
         let msg = timeout(TIMEOUT, ws.next())
             .await
-            .expect("frame within budget")
-            .expect("ws stream open")
-            .expect("ws message");
+            .expect("")
+            .expect("")
+            .expect("");
         match msg {
             Message::Binary(bytes) => buf.extend_from_slice(&bytes),
-            Message::Close(_) => panic!("ws closed before a full frame arrived"),
+            Message::Close(_) => panic!(),
             _ => {}
         }
     }
@@ -74,20 +71,17 @@ pub async fn handshake_without_token(ws: &mut WsStream, buf: &mut Vec<u8>, clien
         MAX_KNOWN_MINOR_VERSION,
     ])))
     .await
-    .expect("send preamble");
-
+    .expect("");
     send_frame(
         ws,
-        &build_client_hello_frame(1, ["anonymous"], 0, Some(client)).expect("hello frame"),
+        &build_client_hello_frame(1, ["anonymous"], 0, Some(client)).expect(""),
     )
     .await;
     let ack = next_frame(ws, buf).await;
-    assert_eq!(ack.kind, MessageKind::HelloAck, "expected HelloAck");
-
+    assert_eq!(ack.kind, MessageKind::HelloAck);
     send_frame(
         ws,
-        &build_auth_response_frame(2, build_auth_response_anonymous_payload())
-            .expect("auth response frame"),
+        &build_auth_response_frame(2, build_auth_response_anonymous_payload()).expect(""),
     )
     .await;
     next_frame(ws, buf).await
@@ -95,25 +89,17 @@ pub async fn handshake_without_token(ws: &mut WsStream, buf: &mut Vec<u8>, clien
 
 pub async fn anonymous_handshake(ws: &mut WsStream, buf: &mut Vec<u8>) {
     let ok = handshake_without_token(ws, buf, "ui-bridge-e2e").await;
-    assert_eq!(
-        ok.kind,
-        MessageKind::AuthOk,
-        "anonymous handshake should AuthOk: {}",
-        String::from_utf8_lossy(&ok.payload)
-    );
+    assert_eq!(ok.kind, MessageKind::AuthOk);
 }
 
 pub async fn http_get(addr: SocketAddr, path: &str) -> String {
-    let mut stream = TcpStream::connect(addr).await.expect("connect http");
+    let mut stream = TcpStream::connect(addr).await.expect("");
     let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .expect("write GET");
+    stream.write_all(request.as_bytes()).await.expect("");
     let mut raw = Vec::new();
     timeout(TIMEOUT, stream.read_to_end(&mut raw))
         .await
-        .expect("read within budget")
-        .expect("read response");
+        .expect("")
+        .expect("");
     String::from_utf8_lossy(&raw).into_owned()
 }

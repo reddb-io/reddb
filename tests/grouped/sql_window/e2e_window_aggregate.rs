@@ -1,12 +1,12 @@
+use crate::runtime_ext::RuntimeTestExt;
 use reddb::application::ExecuteQueryInput;
 use reddb::RedDBRuntime;
 use reddb_types::Value;
 
 fn setup_purchases() -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("in-memory runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let q = &rt;
-    q.execute_query("CREATE TABLE purchases (id INTEGER, user_id TEXT, ts BIGINT, amount BIGINT)")
-        .expect("create purchases table");
+    q.exec("CREATE TABLE purchases (id INTEGER, user_id TEXT, ts BIGINT, amount BIGINT)");
     rt
 }
 
@@ -17,43 +17,37 @@ fn insert_purchase(rt: &RedDBRuntime, id: i64, user: &str, ts: i64, amount: i64)
                 "INSERT INTO purchases (id, user_id, ts, amount) VALUES ({id}, '{user}', {ts}, {amount})"
             ),
         })
-        .expect("insert purchase");
+        .expect("");
 }
 
 fn id_int(row: &reddb::storage::query::unified::UnifiedRecord) -> i64 {
-    match row.get("id").expect("id column") {
+    match row.get("id").expect("") {
         Value::Integer(v) => *v,
         Value::BigInt(v) => *v,
         Value::UnsignedInteger(v) => *v as i64,
-        other => panic!("expected integer id, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
 fn col_int(row: &reddb::storage::query::unified::UnifiedRecord, col: &str) -> i64 {
-    match row
-        .get(col)
-        .unwrap_or_else(|| panic!("column {col} missing"))
-    {
+    match row.get(col).unwrap_or_else(|| panic!("{col}")) {
         Value::Integer(v) => *v,
         Value::BigInt(v) => *v,
         Value::UnsignedInteger(v) => *v as i64,
-        other => panic!("expected integer {col}, got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
 fn col_f64(row: &reddb::storage::query::unified::UnifiedRecord, col: &str) -> f64 {
-    match row
-        .get(col)
-        .unwrap_or_else(|| panic!("column {col} missing"))
-    {
+    match row.get(col).unwrap_or_else(|| panic!("{col}")) {
         Value::Float(v) => *v,
         Value::Integer(v) | Value::BigInt(v) => *v as f64,
-        other => panic!("expected float {col}, got {other:?}"),
+        other => panic!("{col} {other:?}"),
     }
 }
 
 fn run(rt: &RedDBRuntime, query: &str) -> Vec<reddb::storage::query::unified::UnifiedRecord> {
-    rt.execute_query(query).expect("query").result.records
+    rt.rows(query)
 }
 
 #[test]
@@ -64,7 +58,6 @@ fn sum_partition_by_only_uses_full_partition_as_frame() {
     insert_purchase(&rt, 3, "u1", 300, 30);
     insert_purchase(&rt, 4, "u2", 100, 7);
     insert_purchase(&rt, 5, "u2", 200, 9);
-
     let rows = run(
         &rt,
         "SELECT id, user_id, SUM(amount) OVER (PARTITION BY user_id) AS total \
@@ -76,10 +69,10 @@ fn sum_partition_by_only_uses_full_partition_as_frame() {
         .map(|r| (id_int(r), col_int(r, "total")))
         .collect();
     for &id in &[1i64, 2, 3] {
-        assert_eq!(by_id[&id], 60, "u1 total");
+        assert_eq!(by_id[&id], 60);
     }
     for &id in &[4i64, 5] {
-        assert_eq!(by_id[&id], 16, "u2 total");
+        assert_eq!(by_id[&id], 16);
     }
 }
 
@@ -89,7 +82,6 @@ fn count_avg_min_max_unordered_aggregate_over_partition() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 20);
     insert_purchase(&rt, 3, "u1", 300, 30);
-
     let rows = run(
         &rt,
         "SELECT id, \
@@ -113,7 +105,6 @@ fn sum_ordered_default_frame_is_running_total() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 20);
     insert_purchase(&rt, 3, "u1", 300, 30);
-
     let rows = run(
         &rt,
         "SELECT id, ts, \
@@ -135,7 +126,6 @@ fn range_default_with_ties_groups_peers() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 100, 5);
     insert_purchase(&rt, 3, "u1", 200, 30);
-
     let rows = run(
         &rt,
         "SELECT id, SUM(amount) OVER (PARTITION BY user_id ORDER BY ts) AS running \
@@ -156,7 +146,6 @@ fn rows_unbounded_preceding_current_row_is_per_row_running() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 100, 5);
     insert_purchase(&rt, 3, "u1", 200, 30);
-
     let rows = run(
         &rt,
         "SELECT id, SUM(amount) OVER (PARTITION BY user_id ORDER BY ts \
@@ -168,15 +157,9 @@ fn rows_unbounded_preceding_current_row_is_per_row_running() {
         .map(|r| (id_int(r), col_int(r, "running")))
         .collect();
     let peer_totals: Vec<i64> = vec![by_id[&1], by_id[&2]];
-    assert!(
-        peer_totals.contains(&15),
-        "second peer must see both: {peer_totals:?}"
-    );
-    let first_peer = *peer_totals.iter().find(|&&v| v != 15).expect("first peer");
-    assert!(
-        first_peer == 5 || first_peer == 10,
-        "first peer must see just one row's amount, got {first_peer}"
-    );
+    assert!(peer_totals.contains(&15));
+    let first_peer = *peer_totals.iter().find(|&&v| v != 15).expect("");
+    assert!(first_peer == 5 || first_peer == 10);
     assert_eq!(by_id[&3], 45);
 }
 
@@ -188,7 +171,6 @@ fn rows_n_preceding_current_row_is_trailing_window() {
     insert_purchase(&rt, 3, "u1", 300, 30);
     insert_purchase(&rt, 4, "u1", 400, 40);
     insert_purchase(&rt, 5, "u1", 500, 50);
-
     let rows = run(
         &rt,
         "SELECT id, \
@@ -221,7 +203,6 @@ fn count_min_max_in_trailing_rows_frame() {
     insert_purchase(&rt, 2, "u1", 200, 40);
     insert_purchase(&rt, 3, "u1", 300, 20);
     insert_purchase(&rt, 4, "u1", 400, 30);
-
     let rows = run(
         &rt,
         "SELECT id, \
@@ -254,7 +235,6 @@ fn slice_7b_window_functions_still_work_alongside_aggregate_over() {
     insert_purchase(&rt, 1, "u1", 100, 10);
     insert_purchase(&rt, 2, "u1", 200, 20);
     insert_purchase(&rt, 3, "u1", 300, 30);
-
     let rows = run(
         &rt,
         "SELECT id, \

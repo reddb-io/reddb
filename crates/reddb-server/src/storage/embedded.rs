@@ -59,7 +59,6 @@ impl EmbeddedAsyncState {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn ensure_worker_started(self: &Arc<Self>, buf: &mut EmbeddedAsyncBuffer) {
         if buf.worker_running || buf.closed {
@@ -74,7 +73,6 @@ impl EmbeddedAsyncState {
             buf.worker_running = false;
         }
     }
-
     #[cfg(not(target_family = "wasm"))]
     fn worker_loop(weak: Weak<Self>) {
         loop {
@@ -116,10 +114,8 @@ impl EmbeddedAsyncState {
                 buf.flushing = true;
                 (drained, drained_bytes, drained_statements, drained_oldest)
             };
-
             let (drained_payloads, drained_bytes, drained_statements, drained_oldest) = drained;
             let result = EmbeddedRdbArtifact::append_wal_payloads(&state.path, &drained_payloads);
-
             let mut buf = state.lock_buf();
             buf.flushing = false;
             match result {
@@ -156,7 +152,6 @@ impl EmbeddedSnapshotFence {
     pub(crate) fn none() -> Self {
         Self { state: None }
     }
-
     pub(crate) fn commit_snapshot(mut self) {
         if let Some(state) = self.state.take() {
             let mut buf = state.lock_buf();
@@ -217,7 +212,6 @@ impl EmbeddedCommitSession {
             DurabilityMode::Async => EMBEDDED_MODE_ASYNC,
         }
     }
-
     fn decode_mode(code: u8) -> Option<DurabilityMode> {
         match code {
             EMBEDDED_MODE_STRICT => Some(DurabilityMode::Strict),
@@ -226,11 +220,9 @@ impl EmbeddedCommitSession {
             _ => None,
         }
     }
-
     pub(crate) fn live_durability_mode(&self) -> Option<DurabilityMode> {
         Self::decode_mode(self.live_mode.load(Ordering::Acquire))
     }
-
     pub(crate) fn set_live_durability(&self, mode: DurabilityMode, window_ms: Option<u64>) {
         if matches!(mode, DurabilityMode::Async) {
             let effective_ms = window_ms
@@ -244,7 +236,6 @@ impl EmbeddedCommitSession {
             .store(Self::encode_mode(mode), Ordering::Release);
         self.async_state.changed.notify_all();
     }
-
     pub(crate) fn set_collection_async_window_ms(&self, collection: &str, window_ms: Option<u64>) {
         let mut map = self.collection_async_windows.write();
         match window_ms {
@@ -265,26 +256,21 @@ impl EmbeddedCommitSession {
             }
         }
     }
-
     pub(crate) fn collection_async_window_ms(&self, collection: &str) -> Option<u64> {
         self.collection_async_windows
             .read()
             .get(collection)
             .copied()
     }
-
     pub(crate) fn wal_flush_count(&self) -> u64 {
         self.wal_flush_count.load(Ordering::Acquire)
     }
-
     pub(crate) fn note_physical_flush(&self) {
         self.wal_flush_count.fetch_add(1, Ordering::Relaxed);
     }
-
     pub(crate) fn note_wal_free_bytes(&self, open: &EmbeddedRdbOpen) {
         update_wal_free_bytes(&self.wal_free_bytes, open);
     }
-
     pub(crate) fn plan_wal_overflow(&self, burst_window: Duration) -> (u32, u64) {
         let state = self.wal_overflow_state.lock();
         let in_burst = state
@@ -297,7 +283,6 @@ impl EmbeddedCommitSession {
         };
         (next_streak, state.last_wal_region_bytes)
     }
-
     pub(crate) fn record_wal_overflow_checkpoint(&self, streak: u32, new_wal_region_bytes: u64) {
         let mut state = self.wal_overflow_state.lock();
         state.last_overflow_at = Some(Instant::now());
@@ -306,15 +291,12 @@ impl EmbeddedCommitSession {
         self.wal_overflow_checkpoints
             .fetch_add(1, Ordering::Relaxed);
     }
-
     pub(crate) fn wal_overflow_checkpoint_count(&self) -> u64 {
         self.wal_overflow_checkpoints.load(Ordering::Acquire)
     }
-
     pub(crate) fn async_buffered_count(&self) -> u64 {
         self.async_state.lock_buf().payloads.len() as u64
     }
-
     pub(crate) fn begin_snapshot_fence(&self) -> EmbeddedSnapshotFence {
         let mut buf = self.async_state.lock_buf();
         while buf.flushing {
@@ -329,7 +311,6 @@ impl EmbeddedCommitSession {
             state: Some(Arc::clone(&self.async_state)),
         }
     }
-
     pub(crate) fn enqueue_async_payloads(
         &self,
         payloads: Vec<Vec<u8>>,
@@ -364,7 +345,6 @@ impl EmbeddedCommitSession {
         if buf.oldest.is_none() {
             buf.oldest = Some(Instant::now());
         }
-
         #[cfg(target_family = "wasm")]
         let wasm_window_elapsed = {
             let ms = self.async_state.window_ms.load(Ordering::Acquire).max(1);
@@ -373,7 +353,6 @@ impl EmbeddedCommitSession {
         };
         #[cfg(not(target_family = "wasm"))]
         let wasm_window_elapsed = false;
-
         let known_free = self.wal_free_bytes.load(Ordering::Acquire);
         let exceeds_known_wal_free = known_free != u64::MAX && buf.bytes > known_free;
         let flush_now = buf.needs_overflow_checkpoint
@@ -381,7 +360,6 @@ impl EmbeddedCommitSession {
             || buf.bytes >= EMBEDDED_ASYNC_MAX_BYTES
             || buf.statements >= EMBEDDED_ASYNC_MAX_STATEMENTS
             || wasm_window_elapsed;
-
         if flush_now {
             while buf.flushing {
                 buf = self
@@ -402,16 +380,13 @@ impl EmbeddedCommitSession {
             buf.needs_overflow_checkpoint = false;
             return Ok(Some(drained));
         }
-
         #[cfg(not(target_family = "wasm"))]
         self.async_state.ensure_worker_started(&mut buf);
-
         if was_empty {
             self.async_state.changed.notify_all();
         }
         Ok(None)
     }
-
     pub(crate) fn drain_async_payloads(&self) -> RedDBResult<Vec<Vec<u8>>> {
         let mut buf = self.async_state.lock_buf();
         while buf.flushing {
@@ -433,7 +408,6 @@ impl EmbeddedCommitSession {
         buf.needs_overflow_checkpoint = false;
         Ok(drained)
     }
-
     pub(crate) fn fence_interrupted_write(&self) {
         self.inner.fence_interrupted_write();
     }
@@ -557,7 +531,6 @@ impl EmbeddedRdbArtifact {
     pub fn create(path: impl AsRef<Path>) -> RedDBResult<EmbeddedRdbOpen> {
         map_result(reddb_file::EmbeddedRdbArtifact::create(path))
     }
-
     pub fn create_with_snapshot(
         path: impl AsRef<Path>,
         snapshot: &[u8],
@@ -566,15 +539,12 @@ impl EmbeddedRdbArtifact {
             path, snapshot,
         ))
     }
-
     pub fn open(path: impl AsRef<Path>) -> RedDBResult<EmbeddedRdbOpen> {
         map_result(reddb_file::EmbeddedRdbArtifact::open(path))
     }
-
     pub(crate) fn try_open(path: impl AsRef<Path>) -> RedDBResult<EmbeddedRdbOpen> {
         map_result(reddb_file::EmbeddedRdbArtifact::try_open(path))
     }
-
     pub(crate) fn try_open_with_snapshot(
         path: impl AsRef<Path>,
     ) -> RedDBResult<(EmbeddedRdbOpen, Option<Vec<u8>>)> {
@@ -582,7 +552,6 @@ impl EmbeddedRdbArtifact {
             path,
         ))
     }
-
     pub(crate) fn check_recovered_wal(open: &EmbeddedRdbOpen) -> RedDBResult<()> {
         map_result(open.check_wal())?;
         if let Some(tail) = open.ignored_wal_tail {
@@ -596,33 +565,27 @@ impl EmbeddedRdbArtifact {
         }
         Ok(())
     }
-
     pub(crate) fn try_open_strict_manifest(path: impl AsRef<Path>) -> RedDBResult<EmbeddedRdbOpen> {
         map_result(reddb_file::EmbeddedRdbArtifact::try_open_strict_manifest(
             path,
         ))
     }
-
     pub fn open_with_snapshot(
         path: impl AsRef<Path>,
     ) -> RedDBResult<(EmbeddedRdbOpen, Option<Vec<u8>>)> {
         map_result(reddb_file::EmbeddedRdbArtifact::open_with_snapshot(path))
     }
-
     pub fn open_strict_manifest(path: impl AsRef<Path>) -> RedDBResult<EmbeddedRdbOpen> {
         map_result(reddb_file::EmbeddedRdbArtifact::open_strict_manifest(path))
     }
-
     pub fn read_snapshot(open: &EmbeddedRdbOpen) -> RedDBResult<Option<Vec<u8>>> {
         map_result(reddb_file::EmbeddedRdbArtifact::read_snapshot(open))
     }
-
     pub fn write_snapshot(path: impl AsRef<Path>, snapshot: &[u8]) -> RedDBResult<EmbeddedRdbOpen> {
         map_result(reddb_file::EmbeddedRdbArtifact::write_snapshot(
             path, snapshot,
         ))
     }
-
     pub fn compact_snapshot(
         path: impl AsRef<Path>,
         snapshot: &[u8],
@@ -631,19 +594,16 @@ impl EmbeddedRdbArtifact {
             path, snapshot,
         ))
     }
-
     pub fn mirror_active_superblock(path: impl AsRef<Path>) -> RedDBResult<EmbeddedRdbOpen> {
         map_result(reddb_file::EmbeddedRdbArtifact::mirror_active_superblock(
             path,
         ))
     }
-
     pub fn wal_payloads_encoded_len(payloads: &[Vec<u8>]) -> RedDBResult<u64> {
         map_result(reddb_file::EmbeddedRdbArtifact::wal_payloads_encoded_len(
             payloads,
         ))
     }
-
     pub fn write_snapshot_with_wal_capacity(
         path: impl AsRef<Path>,
         snapshot: &[u8],
@@ -657,11 +617,9 @@ impl EmbeddedRdbArtifact {
             ),
         )
     }
-
     pub fn read_wal_payloads(open: &EmbeddedRdbOpen) -> RedDBResult<Vec<Vec<u8>>> {
         map_result(reddb_file::EmbeddedRdbArtifact::read_wal_payloads(open))
     }
-
     pub fn append_wal_payloads(
         path: impl AsRef<Path>,
         payloads: &[Vec<u8>],

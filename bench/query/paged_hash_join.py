@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Pair two RedDB builds on the unchanged multimodal join fixture and SQL."""
-
 import argparse
 import hashlib
 import json
@@ -9,13 +8,8 @@ import shutil
 import statistics
 import time
 from pathlib import Path
-
 from multimodal_join import check_rows, literal, measure, query, server, values
-
-
 TRACE_FILTER = "warn,reddb_server::runtime::query_exec::join::paged_documents=debug"
-
-
 def dirty_workload(fixture):
     keys = fixture["owner_ids"]
     documents = fixture["documents"]
@@ -34,16 +28,12 @@ def dirty_workload(fixture):
         {"owner": keys[0], "seq": 2},
     ])
     return statements, sorted(expected, key=lambda row: (row["owner"], row["seq"]))
-
-
 def join_trace(log):
     trace = log.read_text(encoding="utf-8")
     matches = re.findall(r"paged HASH document join.*?(candidates=\d+[^\r\n]*)", trace)
     if not matches:
         return {}
     return {name: int(value) for name, value in re.findall(r"(\w+)=(\d+)", matches[-1])}
-
-
 def pending_updates(fixture, count):
     start = 3
     end = start + count
@@ -57,32 +47,24 @@ def pending_updates(fixture, count):
         f"UPDATE join_documents SET owner = {owner} WHERE {scope}",
         f"SELECT COUNT(*) AS pending_count FROM join_documents WHERE {scope} AND owner = {owner}",
     )
-
-
 def verify_pending(client, sql, expected):
     rows = values(client, sql)
     count = rows[0].get("pending_count") if len(rows) == 1 else None
     if type(count) is not int or count != expected:
         raise RuntimeError(f"expected {expected} pending updates: {rows}")
     return count
-
-
 def binary_identity(binary, revision):
     digest = hashlib.sha256()
     with binary.open("rb") as executable:
         for chunk in iter(lambda: executable.read(1024 * 1024), b""):
             digest.update(chunk)
     return {"revision": revision, "binary_sha256": digest.hexdigest()}
-
-
 def copy_database(source, target):
     target.mkdir()
     shutil.copy2(source / "join.rdb", target / "join.rdb")
     wal = source / "join.rdb-uwal"
     if wal.exists():
         shutil.copy2(wal, target / wal.name)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for case in ("before", "after"):
@@ -175,7 +157,6 @@ def main():
                     report["publication"][name]["live_projected_records"] = trace["projected_records"]
                 if pending_query:
                     report["publication"][name]["live_pending_updates"] = live_pending_updates
-
         with server(cases["after"][0], directory / "after", "verify", TRACE_FILTER) as (client, _):
             check_rows(values(client, statement), expected, "published candidate")
         trace = join_trace(directory / "after" / "verify.log")
@@ -195,7 +176,6 @@ def main():
             live_rows = report["publication"]["after"]["live_resident_rows"] or 0
             if min(live_rows, trace.get("resident_rows", 0)) < args.pending_updates:
                 raise RuntimeError("candidate did not examine the whole pending batch")
-
         for round_index in range(args.rounds):
             order = tuple(cases) if round_index % 2 == 0 else tuple(reversed(cases))
             for name in order:
@@ -229,7 +209,5 @@ def main():
         report["complete"] = True
     finally:
         (directory / "comparison.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
-
 if __name__ == "__main__":
     main()

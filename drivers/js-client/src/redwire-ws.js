@@ -1,10 +1,7 @@
 import { RedDBError } from './protocol.js'
 import { connectRedwireOverSocket } from './redwire-core.js'
-
 export const REDWIRE_WS_PATH = '/redwire'
-
 export const REDWIRE_WS_SUBPROTOCOL = 'reddb.redwire.v1'
-
 function toBytes(data) {
   if (data instanceof ArrayBuffer) return new Uint8Array(data)
   if (ArrayBuffer.isView(data)) {
@@ -12,15 +9,12 @@ function toBytes(data) {
   }
   return null
 }
-
 export class WebSocketDuplex {
   constructor(ws) {
     this.ws = ws
     this._handlers = { data: [], error: [], end: [], close: [] }
     this._closed = false
-
     if ('binaryType' in ws) ws.binaryType = 'arraybuffer'
-
     ws.addEventListener('message', (ev) => {
       const bytes = toBytes(ev.data)
       if (bytes) this._emit('data', bytes)
@@ -34,16 +28,13 @@ export class WebSocketDuplex {
       this._emit('close')
     })
   }
-
   on(event, cb) {
     if (this._handlers[event]) this._handlers[event].push(cb)
     return this
   }
-
   _emit(event, arg) {
     for (const cb of this._handlers[event] ?? []) cb(arg)
   }
-
   write(bytes, cb) {
     try {
       this.ws.send(bytes)
@@ -54,7 +45,6 @@ export class WebSocketDuplex {
     }
     return true
   }
-
   end() {
     this._closed = true
     try {
@@ -63,7 +53,6 @@ export class WebSocketDuplex {
     }
   }
 }
-
 function waitOpen(ws) {
   return new Promise((resolve, reject) => {
     if (ws.readyState === 1 /* OPEN */) {
@@ -92,10 +81,8 @@ function waitOpen(ws) {
     ws.addEventListener('close', onClose)
   })
 }
-
 export async function connectRedwireWs(opts = {}) {
   const { url, auth, clientName, subprotocol = REDWIRE_WS_SUBPROTOCOL } = opts
-
   if (opts.socket) {
     return await connectRedwireOverSocket(opts.socket, {
       auth,
@@ -103,7 +90,6 @@ export async function connectRedwireWs(opts = {}) {
       readOnly: opts.readOnly === true,
     })
   }
-
   const WS = opts.WebSocketImpl ?? globalThis.WebSocket
   if (typeof WS !== 'function') {
     throw new RedDBError(
@@ -117,7 +103,6 @@ export async function connectRedwireWs(opts = {}) {
       `redwire websocket requires a ws:// or wss:// url, got '${url}'`,
     )
   }
-
   const ws = new WS(url, subprotocol)
   if ('binaryType' in ws) ws.binaryType = 'arraybuffer'
   const abort = () => ws.close()
@@ -125,7 +110,6 @@ export async function connectRedwireWs(opts = {}) {
   opts.signal?.addEventListener('abort', abort, { once: true })
   try { await waitOpen(ws) }
   finally { opts.signal?.removeEventListener('abort', abort) }
-
   const duplex = new WebSocketDuplex(ws)
   return await connectRedwireOverSocket(duplex, {
     auth,

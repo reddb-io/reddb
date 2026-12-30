@@ -13,15 +13,12 @@ fn int_cell(rt: &RedDBRuntime, sql: &str, column: &str) -> i64 {
     match result.result.records[0].get(column) {
         Some(Value::Integer(value)) => *value,
         Some(Value::UnsignedInteger(value)) => *value as i64,
-        other => panic!("expected integer column {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn assert_serialization_conflict(message: &str) {
-    assert!(
-        message.contains("serialization conflict"),
-        "expected serialization conflict, got {message}"
-    );
+    assert!(message.contains("serialization conflict"));
 }
 
 #[test]
@@ -36,7 +33,6 @@ fn snapshot_write_skew_allows_both_commits() {
         &rt,
         "INSERT INTO ssi_snapshot_accounts (id, balance) VALUES (1, 100), (2, 100)",
     );
-
     set_current_connection_id(164_702);
     exec(&rt, "BEGIN ISOLATION LEVEL SNAPSHOT");
     assert_eq!(
@@ -47,7 +43,6 @@ fn snapshot_write_skew_allows_both_commits() {
         ),
         200
     );
-
     set_current_connection_id(164_703);
     exec(&rt, "BEGIN ISOLATION LEVEL SNAPSHOT");
     assert_eq!(
@@ -58,7 +53,6 @@ fn snapshot_write_skew_allows_both_commits() {
         ),
         200
     );
-
     set_current_connection_id(164_702);
     exec(
         &rt,
@@ -69,12 +63,10 @@ fn snapshot_write_skew_allows_both_commits() {
         &rt,
         "UPDATE ssi_snapshot_accounts SET balance = -100 WHERE id = 2",
     );
-
     set_current_connection_id(164_702);
     exec(&rt, "COMMIT");
     set_current_connection_id(164_703);
     exec(&rt, "COMMIT");
-
     set_current_connection_id(164_704);
     assert_eq!(
         int_cell(
@@ -99,7 +91,6 @@ fn serializable_write_skew_aborts_one_commit() {
         &rt,
         "INSERT INTO ssi_serializable_accounts (id, balance) VALUES (1, 100), (2, 100)",
     );
-
     set_current_connection_id(164_712);
     exec(&rt, "BEGIN ISOLATION LEVEL SERIALIZABLE");
     assert_eq!(
@@ -110,7 +101,6 @@ fn serializable_write_skew_aborts_one_commit() {
         ),
         200
     );
-
     set_current_connection_id(164_713);
     exec(&rt, "BEGIN ISOLATION LEVEL SERIALIZABLE");
     assert_eq!(
@@ -121,7 +111,6 @@ fn serializable_write_skew_aborts_one_commit() {
         ),
         200
     );
-
     set_current_connection_id(164_712);
     exec(
         &rt,
@@ -132,12 +121,10 @@ fn serializable_write_skew_aborts_one_commit() {
         &rt,
         "UPDATE ssi_serializable_accounts SET balance = -100 WHERE id = 2",
     );
-
     set_current_connection_id(164_712);
     exec(&rt, "COMMIT");
     set_current_connection_id(164_713);
     assert_serialization_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(164_714);
     assert_eq!(
         int_cell(
@@ -184,7 +171,6 @@ fn serializable_three_transaction_dangerous_structure_aborts_pivot() {
         &rt,
         "INSERT INTO ssi_dangerous_chain (id, value) VALUES (1, 10), (2, 20)",
     );
-
     set_current_connection_id(164_722);
     exec(&rt, "BEGIN ISOLATION LEVEL SERIALIZABLE");
     assert_eq!(
@@ -195,7 +181,6 @@ fn serializable_three_transaction_dangerous_structure_aborts_pivot() {
         ),
         10
     );
-
     set_current_connection_id(164_723);
     exec(&rt, "BEGIN ISOLATION LEVEL SERIALIZABLE");
     assert_eq!(
@@ -206,7 +191,6 @@ fn serializable_three_transaction_dangerous_structure_aborts_pivot() {
         ),
         20
     );
-
     set_current_connection_id(164_724);
     exec(&rt, "BEGIN ISOLATION LEVEL SERIALIZABLE");
     exec(
@@ -214,17 +198,14 @@ fn serializable_three_transaction_dangerous_structure_aborts_pivot() {
         "UPDATE ssi_dangerous_chain SET value = 21 WHERE id = 2",
     );
     exec(&rt, "COMMIT");
-
     set_current_connection_id(164_723);
     exec(
         &rt,
         "UPDATE ssi_dangerous_chain SET value = 11 WHERE id = 1",
     );
     assert_serialization_conflict(&exec_err(&rt, "COMMIT"));
-
     set_current_connection_id(164_722);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(164_725);
     assert_eq!(
         int_cell(

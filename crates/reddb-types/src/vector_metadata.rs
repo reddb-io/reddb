@@ -17,25 +17,21 @@ impl MetadataValue {
             .map(|ord| ord == std::cmp::Ordering::Equal)
             .unwrap_or(false)
     }
-
     pub fn compare(&self, other: &MetadataValue) -> Option<std::cmp::Ordering> {
         compare_metadata_values(self, other)
     }
-
     pub fn contains_str(&self, needle: &str) -> bool {
         match self {
             MetadataValue::String(s) => s.contains(needle),
             _ => false,
         }
     }
-
     pub fn starts_with(&self, prefix: &str) -> bool {
         match self {
             MetadataValue::String(s) => s.starts_with(prefix),
             _ => false,
         }
     }
-
     pub fn ends_with(&self, suffix: &str) -> bool {
         match self {
             MetadataValue::String(s) => s.ends_with(suffix),
@@ -72,7 +68,6 @@ impl<'a> MetadataValueRef<'a> {
             (a, b) => compare_metadata_values(&a.into(), b),
         }
     }
-
     fn text(self) -> Option<&'a str> {
         match self {
             Self::String(s) => Some(s),
@@ -174,7 +169,6 @@ impl MetadataEntry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn insert(&mut self, key: impl Into<String>, value: MetadataValue) {
         let key = key.into();
         match value {
@@ -198,11 +192,9 @@ impl MetadataEntry {
             }
         }
     }
-
     pub fn get(&self, key: &str) -> Option<MetadataValue> {
         self.get_ref(key).map(MetadataValue::from)
     }
-
     pub fn get_ref(&self, key: &str) -> Option<MetadataValueRef<'_>> {
         if let Some(s) = self.strings.get(key) {
             return Some(MetadataValueRef::String(s));
@@ -215,14 +207,12 @@ impl MetadataEntry {
         }
         self.bools.get(key).map(|b| MetadataValueRef::Bool(*b))
     }
-
     pub fn contains_key(&self, key: &str) -> bool {
         self.strings.contains_key(key)
             || self.integers.contains_key(key)
             || self.floats.contains_key(key)
             || self.bools.contains_key(key)
     }
-
     pub fn keys(&self) -> Vec<String> {
         let mut keys: Vec<String> = Vec::new();
         keys.extend(self.strings.keys().cloned());
@@ -231,7 +221,6 @@ impl MetadataEntry {
         keys.extend(self.bools.keys().cloned());
         keys
     }
-
     pub fn is_empty(&self) -> bool {
         self.strings.is_empty()
             && self.integers.is_empty()
@@ -270,31 +259,24 @@ impl MetadataFilter {
     pub fn eq(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Eq(key.into(), value.into())
     }
-
     pub fn ne(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Ne(key.into(), value.into())
     }
-
     pub fn gt(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Gt(key.into(), value.into())
     }
-
     pub fn gte(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Gte(key.into(), value.into())
     }
-
     pub fn lt(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Lt(key.into(), value.into())
     }
-
     pub fn lte(key: impl Into<String>, value: impl Into<MetadataValue>) -> Self {
         MetadataFilter::Lte(key.into(), value.into())
     }
-
     pub fn and(filters: Vec<MetadataFilter>) -> Self {
         MetadataFilter::And(filters)
     }
-
     pub fn or(filters: Vec<MetadataFilter>) -> Self {
         MetadataFilter::Or(filters)
     }
@@ -302,21 +284,17 @@ impl MetadataFilter {
     pub fn not(filter: MetadataFilter) -> Self {
         MetadataFilter::Not(Box::new(filter))
     }
-
     pub fn matches(&self, entry: &MetadataEntry) -> bool {
         self.matches_with(&|key| entry.get_ref(key))
     }
-
     pub fn matches_with<'v>(&self, field: &impl Fn(&str) -> Option<MetadataValueRef<'v>>) -> bool {
         self.evaluate_with(field) == Some(true)
     }
-
     pub fn evaluate_with<'v>(
         &self,
         field: &impl Fn(&str) -> Option<MetadataValueRef<'v>>,
     ) -> Option<bool> {
         use std::cmp::Ordering;
-
         let order = |key: &str, value: &MetadataValue, matches: fn(Ordering) -> bool| {
             let found = field(key)?;
             (*value != MetadataValue::Null).then(|| found.compare(value).is_some_and(matches))
@@ -385,14 +363,12 @@ pub fn any_true(conditions: impl Iterator<Item = Option<bool>>) -> Option<bool> 
 mod tests {
     use super::*;
     use std::cmp::Ordering;
-
     #[test]
     fn metadata_values_compare_and_match_by_type() {
         assert!(MetadataValue::from("red database").contains_str("data"));
         assert!(MetadataValue::from("red database").starts_with("red"));
         assert!(MetadataValue::from("red database").ends_with("base"));
         assert!(!MetadataValue::from(42_i64).contains_str("42"));
-
         assert!(MetadataValue::from(10_i64).matches_eq(&MetadataValue::from(10_i64)));
         assert!(!MetadataValue::from(10_i64).matches_eq(&MetadataValue::from(11_i64)));
         assert_eq!(
@@ -404,7 +380,6 @@ mod tests {
             None
         );
     }
-
     #[test]
     fn borrowed_values_compare_like_owned_ones() {
         let values = [
@@ -426,15 +401,10 @@ mod tests {
                 continue;
             };
             for right in &values {
-                assert_eq!(
-                    borrowed.compare(right),
-                    left.compare(right),
-                    "{left:?} {right:?}"
-                );
+                assert_eq!(borrowed.compare(right), left.compare(right));
             }
         }
     }
-
     #[test]
     fn metadata_values_convert_to_canonical_keys() {
         assert!(metadata_value_to_canonical_key(&MetadataValue::from("alpha")).is_some());
@@ -442,50 +412,41 @@ mod tests {
         assert!(metadata_value_to_canonical_key(&MetadataValue::from(1.5_f64)).is_some());
         assert!(metadata_value_to_canonical_key(&MetadataValue::from(true)).is_some());
     }
-
     #[test]
     fn metadata_entry_inserts_gets_keys_and_removes_nulls() {
         let mut entry = MetadataEntry::new();
         assert!(entry.is_empty());
-
         entry.insert("title", MetadataValue::from("Graph Guide"));
         entry.insert("pages", MetadataValue::from(100_i64));
         entry.insert("score", MetadataValue::from(0.75_f64));
         entry.insert("published", MetadataValue::from(true));
-
         assert_eq!(entry.get("title"), Some(MetadataValue::from("Graph Guide")));
         assert_eq!(entry.get("pages"), Some(MetadataValue::from(100_i64)));
         assert_eq!(entry.get("score"), Some(MetadataValue::from(0.75_f64)));
         assert_eq!(entry.get("published"), Some(MetadataValue::from(true)));
         assert!(entry.contains_key("title"));
         assert!(!entry.is_empty());
-
         let mut keys = entry.keys();
         keys.sort();
         assert_eq!(keys, vec!["pages", "published", "score", "title"]);
-
         entry.insert("title", MetadataValue::Null);
         assert_eq!(entry.get("title"), None);
         assert!(!entry.contains_key("title"));
     }
-
     #[test]
     fn metadata_filters_cover_comparison_membership_and_strings() {
         let mut entry = MetadataEntry::new();
         entry.insert("title", MetadataValue::from("Graph Guide"));
         entry.insert("pages", MetadataValue::from(100_i64));
-
         assert!(MetadataFilter::eq("title", "Graph Guide").matches(&entry));
         assert!(!MetadataFilter::eq("title", "Other").matches(&entry));
         assert!(MetadataFilter::ne("title", "Other").matches(&entry));
         assert!(!MetadataFilter::ne("missing", "anything").matches(&entry));
-
         assert!(MetadataFilter::gt("pages", 99_i64).matches(&entry));
         assert!(MetadataFilter::gte("pages", 100_i64).matches(&entry));
         assert!(MetadataFilter::lt("pages", 101_i64).matches(&entry));
         assert!(MetadataFilter::lte("pages", 100_i64).matches(&entry));
         assert!(!MetadataFilter::gt("missing", 1_i64).matches(&entry));
-
         assert!(MetadataFilter::In(
             "pages".to_string(),
             vec![MetadataValue::from(1_i64), MetadataValue::from(100_i64)]
@@ -500,14 +461,12 @@ mod tests {
             !MetadataFilter::NotIn("missing".to_string(), vec![MetadataValue::from(1_i64)])
                 .matches(&entry)
         );
-
         assert!(MetadataFilter::Contains("title".to_string(), "Guide".to_string()).matches(&entry));
         assert!(
             MetadataFilter::StartsWith("title".to_string(), "Graph".to_string()).matches(&entry)
         );
         assert!(MetadataFilter::EndsWith("title".to_string(), "Guide".to_string()).matches(&entry));
     }
-
     #[test]
     fn a_missing_value_makes_a_condition_unknown() {
         use MetadataFilter as F;
@@ -564,17 +523,15 @@ mod tests {
             let evaluate = |value: Option<&MetadataValue>| {
                 filter.evaluate_with(&|_| value.and_then(MetadataValue::borrowed))
             };
-            assert_eq!(evaluate(Some(&five)), with, "{filter:?}");
-            assert_eq!(evaluate(None), without, "{filter:?} without the field");
+            assert_eq!(evaluate(Some(&five)), with);
+            assert_eq!(evaluate(None), without);
         }
     }
-
     #[test]
     fn metadata_filters_cover_existence_and_boolean_composition() {
         let mut entry = MetadataEntry::new();
         entry.insert("title", MetadataValue::from("Graph Guide"));
         entry.insert("pages", MetadataValue::from(100_i64));
-
         assert!(MetadataFilter::Exists("title".to_string()).matches(&entry));
         assert!(MetadataFilter::NotExists("missing".to_string()).matches(&entry));
         assert!(MetadataFilter::and(vec![

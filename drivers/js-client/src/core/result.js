@@ -1,18 +1,15 @@
 function isObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
-
 function firstNumber(...candidates) {
   for (const candidate of candidates) {
     if (typeof candidate === 'number' || typeof candidate === 'bigint') return candidate
   }
   return undefined
 }
-
 function recordToRow(record) {
   return isObject(record) && isObject(record.values) ? record.values : record
 }
-
 function columnNames(raw, body) {
   if (Array.isArray(body.columns)) return body.columns
   if (Array.isArray(raw.columns)) return raw.columns
@@ -22,7 +19,6 @@ function columnNames(raw, body) {
   }
   return []
 }
-
 export function normalizeQueryResult(raw) {
   if (!isObject(raw)) return raw
   const body = isObject(raw.result) ? raw.result : raw
@@ -31,7 +27,6 @@ export function normalizeQueryResult(raw) {
   if (!records && !hasRows && !('affected_rows' in raw) && !('affected' in raw) && !isObject(raw.result)) {
     return raw
   }
-
   const rows = Array.isArray(body.rows)
     ? body.rows
     : Array.isArray(raw.rows)
@@ -39,7 +34,6 @@ export function normalizeQueryResult(raw) {
       : records
         ? records.map(recordToRow)
         : []
-
   const result = {
     statement: raw.statement_type ?? raw.statement ?? body.statement ?? '',
     affected: firstNumber(raw.affected, raw.affected_rows, body.affected, body.affected_rows) ?? 0,

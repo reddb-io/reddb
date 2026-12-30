@@ -33,24 +33,15 @@ fn run_seed(seed: u64, cfg: SimFaultConfig) -> RecoveryReport {
         Err(err) => {
             let msg = err.to_string();
             let os = err.raw_os_error();
-            assert!(
-                msg.contains(POWER_CUT_MESSAGE) || os == Some(28) || os == Some(5),
-                "SEED={seed}: unexpected workload error: {err}"
-            );
+            assert!(msg.contains(POWER_CUT_MESSAGE) || os == Some(28) || os == Some(5));
         }
     }
-
     let crash_dir = tempfile::tempdir().unwrap();
     vfs.materialize(crash_dir.path()).unwrap();
-
     let report = match recover_and_check(crash_dir.path()) {
         Ok(report) => report,
-        Err(err) => panic!(
-            "recovery invariant violated for SEED={seed}: {err}\n\
-             reproduce with: SEED={seed} cargo nextest run -p unreliable-libc --test sim_power_cut_recovery"
-        ),
+        Err(err) => panic!("{seed} {err} {seed}"),
     };
-
     assert_manifest_consistent(seed, crash_dir.path(), &report);
     report
 }
@@ -58,11 +49,7 @@ fn run_seed(seed: u64, cfg: SimFaultConfig) -> RecoveryReport {
 fn assert_manifest_consistent(seed: u64, dir: &Path, report: &RecoveryReport) {
     let manifest = std::fs::read(dir.join(MANIFEST_FILE_NAME)).unwrap_or_default();
     if let Some((_generation, committed_lsn)) = decode_manifest(&manifest) {
-        assert!(
-            committed_lsn <= report.last_committed_lsn,
-            "SEED={seed}: manifest committed_lsn {committed_lsn} ahead of WAL {}",
-            report.last_committed_lsn
-        );
+        assert!(committed_lsn <= report.last_committed_lsn);
     }
     assert_ne!(MANIFEST_FILE_NAME, MANIFEST_TEMP_NAME);
 }
@@ -82,7 +69,7 @@ fn power_cut_recovery_holds_across_seeds() {
     for seed in seeds() {
         let report = run_seed(seed, config_for(seed));
         if let Some(sb_lsn) = report.superblock_committed_lsn {
-            assert!(sb_lsn <= report.last_committed_lsn, "SEED={seed}");
+            assert!(sb_lsn <= report.last_committed_lsn);
         }
     }
 }
@@ -112,7 +99,7 @@ fn fault_free_sim_run_recovers_everything() {
 fn same_seed_recovers_identically() {
     let a = run_seed(4242, config_for(4242));
     let b = run_seed(4242, config_for(4242));
-    assert_eq!(a, b, "recovery must be reproducible by seed");
+    assert_eq!(a, b);
 }
 
 #[test]
@@ -147,14 +134,9 @@ fn same_seed_produces_byte_identical_buggify_trace_log() {
         let _ = run_seed(seed, config_for(seed));
         guard.trace()
     }
-
     let first = trace_for(4242);
     let second = trace_for(4242);
-    assert_eq!(
-        first, second,
-        "same seed must produce byte-identical trace logs"
-    );
-
+    assert_eq!(first, second);
     let trace = String::from_utf8(first).unwrap();
     assert!(trace.contains("env=REDDB_TURBO_CRASH_AT"));
     assert!(trace.contains("point=simvfs_"));
@@ -188,7 +170,6 @@ impl FaultOutcome {
     fn classes(&self) -> BTreeSet<FaultClass> {
         self.faults.iter().map(|record| record.class).collect()
     }
-
     fn touched_a_recovered_object(&self) -> bool {
         self.faults
             .iter()
@@ -201,16 +182,11 @@ fn run_fault_seed(seed: u64, cfg: SimFaultConfig) -> FaultOutcome {
     if let Err(err) = run_wal_workload_on(&vfs, Path::new(SIM_DIR), seed) {
         let msg = err.to_string();
         let os = err.raw_os_error();
-        assert!(
-            msg.contains(POWER_CUT_MESSAGE) || os == Some(28) || os == Some(5),
-            "SEED={seed}: unexpected workload error: {err}"
-        );
+        assert!(msg.contains(POWER_CUT_MESSAGE) || os == Some(28) || os == Some(5));
     }
-
     let crash_dir = tempfile::tempdir().unwrap();
     vfs.materialize(crash_dir.path()).unwrap();
     let recovery = recover_and_check(crash_dir.path());
-
     FaultOutcome {
         faults: vfs.fault_log(),
         recovery,
@@ -220,36 +196,24 @@ fn run_fault_seed(seed: u64, cfg: SimFaultConfig) -> FaultOutcome {
 #[test]
 fn all_four_fault_classes_are_injected_logged_and_attributable() {
     let mut observed: BTreeSet<FaultClass> = BTreeSet::new();
-
     for seed in fault_seeds() {
         let outcome = run_fault_seed(seed, fault_class_config_for(seed));
         observed.extend(outcome.classes());
-
         for record in &outcome.faults {
-            assert!(!record.file.is_empty(), "SEED={seed}: fault names no file");
-            assert!(
-                record.length > 0,
-                "SEED={seed}: fault covers no bytes: {record}"
-            );
+            assert!(!record.file.is_empty());
+            assert!(record.length > 0);
         }
-
         match &outcome.recovery {
             Ok(report) => {
                 if let Some(sb_lsn) = report.superblock_committed_lsn {
-                    assert!(sb_lsn <= report.last_committed_lsn, "SEED={seed}");
+                    assert!(sb_lsn <= report.last_committed_lsn);
                 }
             }
             Err(err) => {
-                assert!(
-                    !outcome.faults.is_empty(),
-                    "SEED={seed}: oracle violated with no injected fault: {err}\n\
-                     reproduce with: SEED={seed} cargo nextest run -p unreliable-libc \
-                     --test sim_power_cut_recovery"
-                );
+                assert!(!outcome.faults.is_empty());
                 assert!(
                     outcome.touched_a_recovered_object(),
-                    "SEED={seed}: oracle violated but every fault hit a staging file: {err}\n\
-                     fault log:\n{}",
+                    "{seed} {err} {}",
                     outcome
                         .faults
                         .iter()
@@ -259,12 +223,10 @@ fn all_four_fault_classes_are_injected_logged_and_attributable() {
             }
         }
     }
-
     if std::env::var("SEED").is_err() {
         assert_eq!(
             observed,
-            FaultClass::ALL.into_iter().collect::<BTreeSet<_>>(),
-            "the campaign must exercise every named class across the sweep"
+            FaultClass::ALL.into_iter().collect::<BTreeSet<_>>()
         );
     }
 }
@@ -273,13 +235,10 @@ fn all_four_fault_classes_are_injected_logged_and_attributable() {
 fn named_classes_are_off_in_the_crash_only_campaign() {
     for seed in fault_seeds() {
         let outcome = run_fault_seed(seed, config_for(seed));
-        assert!(
-            outcome.faults.is_empty(),
-            "SEED={seed}: a crash-only campaign must inject no named fault"
-        );
+        assert!(outcome.faults.is_empty());
         outcome
             .recovery
-            .unwrap_or_else(|err| panic!("SEED={seed}: crash-only recovery must hold: {err}"));
+            .unwrap_or_else(|err| panic!("{seed} {err}"));
     }
 }
 
@@ -292,11 +251,10 @@ fn same_seed_produces_an_identical_fault_schedule() {
             .map(|record| format!("{record}\n"))
             .collect::<String>()
     };
-
     let first = schedule(4242);
-    assert!(!first.is_empty(), "seed 4242 must inject something");
-    assert_eq!(first, schedule(4242), "same seed → same fault schedule");
-    assert_ne!(first, schedule(4243), "different seeds must diverge");
+    assert!(!first.is_empty());
+    assert_eq!(first, schedule(4242));
+    assert_ne!(first, schedule(4243));
 }
 
 #[test]
@@ -315,39 +273,25 @@ fn crash_plus_torn_write_composes_deterministically() {
             .collect::<String>();
         (log, format!("{:?}", outcome.recovery))
     };
-
     for seed in 0..16u64 {
         let first = run(seed);
-        assert!(
-            first.0.contains("class=torn_write") || first.1.contains("Ok"),
-            "SEED={seed}: a torn write must either land or leave recovery clean"
-        );
-        assert_eq!(
-            first,
-            run(seed),
-            "SEED={seed}: crash + torn_write must replay"
-        );
+        assert!(first.0.contains("class=torn_write") || first.1.contains("Ok"));
+        assert_eq!(first, run(seed));
     }
 }
 
 #[test]
 fn bit_rot_in_the_wal_is_detected_not_silently_accepted() {
     let cfg = SimFaultConfig::none().with_fault_class(FaultClass::BitRot, 1_000_000);
-
     for seed in 0..32u64 {
         let outcome = run_fault_seed(seed, cfg);
-
         let rotted_wal = outcome.faults.iter().any(|record| {
             record.class == FaultClass::BitRot && record.file.ends_with(WAL_FILE_NAME)
         });
-        assert!(rotted_wal, "SEED={seed}: bit_rot at 1e6 must rot the WAL");
-
+        assert!(rotted_wal);
         match outcome.recovery {
             Err(_) => {}
-            Ok(report) => assert!(
-                report.torn_tail_bytes > 0,
-                "SEED={seed}: a rotted WAL recovered clean — silent corruption"
-            ),
+            Ok(report) => assert!(report.torn_tail_bytes > 0),
         }
     }
 }
@@ -359,7 +303,7 @@ fn lost_writes_never_resurrect_a_commit() {
         let outcome = run_fault_seed(seed, cfg);
         if let Ok(report) = outcome.recovery {
             if let Some(sb_lsn) = report.superblock_committed_lsn {
-                assert!(sb_lsn <= report.last_committed_lsn, "SEED={seed}");
+                assert!(sb_lsn <= report.last_committed_lsn);
             }
         }
     }

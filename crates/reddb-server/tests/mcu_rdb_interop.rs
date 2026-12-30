@@ -4,18 +4,16 @@ use reddb_server::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
 
 #[test]
 fn canonical_server_reads_mcu_paged_rdb() {
-    let directory = tempfile::tempdir().expect("temporary interoperability database");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("mcu.rdb");
-    let file = StdVfs
-        .open(&path, OpenMode::create_keep())
-        .expect("create MCU file");
-    let mut database = PagedLocalDatabase::create(file).expect("create MCU database");
+    let file = StdVfs.open(&path, OpenMode::create_keep()).expect("");
+    let mut database = PagedLocalDatabase::create(file).expect("");
     database
         .query(
             "CREATE TABLE measurements (recorded_at BIGINT PRIMARY KEY, temperature TEMPERATURE NOT NULL)",
             1_000,
         )
-        .expect("create canonical table");
+        .expect("");
     database
         .query(
             "INSERT INTO measurements VALUES \
@@ -24,31 +22,26 @@ fn canonical_server_reads_mcu_paged_rdb() {
              (3, CAST('293.15 K' AS TEMPERATURE))",
             2_000,
         )
-        .expect("insert canonical rows");
+        .expect("");
     drop(database.into_inner());
-
     let options = RedDBOptions::persistent(&path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-        .expect("native paged profile")
+        .expect("")
         .with_memory_budget(64 * 1024 * 1024)
         .with_bounded_disk_residency(false)
         .with_read_only(true);
-    let runtime = RedDBRuntime::with_options(options).expect("canonical server opens MCU .rdb");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     let result = runtime
         .execute_query("SELECT recorded_at, temperature FROM measurements ORDER BY recorded_at")
-        .expect("canonical server queries MCU rows");
+        .expect("");
     let rows: Vec<_> = result
         .result
         .records
         .iter()
         .map(|row| {
             (
-                row.get("recorded_at")
-                    .expect("recorded_at")
-                    .display_string(),
-                row.get("temperature")
-                    .expect("temperature")
-                    .display_string(),
+                row.get("recorded_at").expect("").display_string(),
+                row.get("temperature").expect("").display_string(),
             )
         })
         .collect();

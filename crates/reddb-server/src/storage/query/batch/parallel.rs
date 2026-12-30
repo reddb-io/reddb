@@ -29,7 +29,6 @@ impl MorselSlice {
     pub const fn len(&self) -> usize {
         self.end_row.saturating_sub(self.start_row)
     }
-
     #[inline]
     pub const fn is_empty(&self) -> bool {
         self.len() == 0
@@ -78,7 +77,6 @@ pub fn parallel_sum_f64_with(data: &[f64], min_parallel_len: usize) -> f64 {
     if cfg!(target_family = "wasm") || workers <= 1 || data.len() < min_parallel_len {
         return sum_f64(data);
     }
-
     #[cfg(not(target_family = "wasm"))]
     {
         let morsel_len = HTAP_DEFAULT_MORSEL_ROWS.max(1024);
@@ -113,7 +111,6 @@ pub fn parallel_sum_f64_with(data: &[f64], min_parallel_len: usize) -> f64 {
         });
         partials.into_iter().sum()
     }
-
     #[cfg(target_family = "wasm")]
     {
         sum_f64(data)
@@ -159,7 +156,6 @@ fn process_morsel(
     let vis_slice = mvcc_visibility
         .and_then(|slices| slices.get(morsel.batch_idx))
         .and_then(|slice| slice.get(morsel.start_row..morsel.end_row));
-
     match (predicate, vis_slice) {
         (Some(pred), Some(vis)) => {
             let mut mask = evaluate_predicate_range(batch, range.clone(), pred);
@@ -201,10 +197,8 @@ pub fn morsel_parallel_aggregate(
             },
         );
     }
-
     let morsels = build_morsel_slices(batches, plan.morsel_rows);
     let morsel_count = morsels.len();
-
     if cfg!(target_family = "wasm") || !plan.should_parallelize(total_rows) || morsel_count <= 1 {
         let mut local: IndexMap<Vec<GroupKeyPart>, Vec<PartialAggregateState>> = IndexMap::new();
         for morsel in &morsels {
@@ -228,7 +222,6 @@ pub fn morsel_parallel_aggregate(
             },
         );
     }
-
     #[cfg(not(target_family = "wasm"))]
     {
         let active_workers = plan.workers.min(morsel_count).max(1);
@@ -265,7 +258,6 @@ pub fn morsel_parallel_aggregate(
                     .map(|h| h.join().expect("morsel aggregate worker panicked"))
                     .collect()
             });
-
         let merged = merge_partial_group_maps(partials);
         (
             finalize_group_map(merged, specs),
@@ -277,7 +269,6 @@ pub fn morsel_parallel_aggregate(
             },
         )
     }
-
     #[cfg(target_family = "wasm")]
     {
         unreachable!("wasm branch returns above")
@@ -332,11 +323,9 @@ mod tests {
     use crate::utils::hardware_envelope::{HardwareEnvelope, StorageHardwareProbe, StorageTier};
     use reddb_file::fs_probe::FsProfile;
     use std::sync::Arc;
-
     fn synthetic_sum_sample() -> Vec<f64> {
         (0..10_000).map(|i| i as f64 * 0.25).collect()
     }
-
     #[test]
     fn parallel_sum_matches_scalar_on_large_input() {
         let data = synthetic_sum_sample();
@@ -344,14 +333,12 @@ mod tests {
         let actual = parallel_sum_f64(&data);
         assert!((expected - actual).abs() < 1e-4);
     }
-
     #[test]
     fn parallel_sum_falls_back_under_threshold() {
         let data = vec![1.0; 100];
         let actual = parallel_sum_f64(&data);
         assert!((actual - 100.0).abs() < 1e-9);
     }
-
     fn batch_with_regions() -> ColumnBatch {
         let schema = Arc::new(Schema::new(vec![
             Field {
@@ -379,7 +366,6 @@ mod tests {
             ],
         )
     }
-
     fn large_htap_batch(rows: usize) -> ColumnBatch {
         let schema = Arc::new(Schema::new(vec![
             Field {
@@ -411,7 +397,6 @@ mod tests {
         let mut int_valid = Vec::with_capacity(rows);
         let mut f64_data = Vec::with_capacity(rows);
         let mut f64_valid = Vec::with_capacity(rows);
-
         for i in 0..rows {
             if i % 17 == 0 {
                 region_data.push(String::new());
@@ -441,7 +426,6 @@ mod tests {
                 f64_valid.push(true);
             }
         }
-
         ColumnBatch::new(
             schema,
             vec![
@@ -464,29 +448,19 @@ mod tests {
             ],
         )
     }
-
     fn assert_rows_bit_identical(expected: &[AggregateRow], actual: &[AggregateRow]) {
-        assert_eq!(expected.len(), actual.len(), "group count mismatch");
+        assert_eq!(expected.len(), actual.len());
         for (e, a) in expected.iter().zip(actual.iter()) {
-            assert_eq!(e.key, a.key, "group key mismatch");
-            assert_eq!(e.results.len(), a.results.len(), "result arity mismatch");
+            assert_eq!(e.key, a.key);
+            assert_eq!(e.results.len(), a.results.len());
             for (er, ar) in e.results.iter().zip(a.results.iter()) {
                 assert_eq!(er.op, ar.op);
                 assert_eq!(er.column, ar.column);
-                assert_eq!(er.count, ar.count, "count mismatch for key {:?}", e.key);
-                assert_eq!(
-                    er.value.to_bits(),
-                    ar.value.to_bits(),
-                    "bit-identical mismatch for key {:?} op {:?}: expected {} vs actual {}",
-                    e.key,
-                    er.op,
-                    er.value,
-                    ar.value
-                );
+                assert_eq!(er.count, ar.count);
+                assert_eq!(er.value.to_bits(), ar.value.to_bits());
             }
         }
     }
-
     #[test]
     fn parallel_aggregate_merges_partials_correctly() {
         let b1 = batch_with_regions();
@@ -511,7 +485,6 @@ mod tests {
         assert!((a.results[0].value - 12.0).abs() < 1e-9);
         assert!((b.results[0].value - 60.0).abs() < 1e-9);
     }
-
     #[test]
     fn parallel_aggregate_handles_avg_via_partial_reconstruction() {
         let b1 = batch_with_regions();
@@ -530,7 +503,6 @@ mod tests {
             .unwrap();
         assert!((a.results[0].value - 2.0).abs() < 1e-9);
     }
-
     #[test]
     fn parallel_aggregate_count_across_batches() {
         let batches: Vec<ColumnBatch> = (0..4).map(|_| batch_with_regions()).collect();
@@ -545,7 +517,6 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].results[0].value, 20.0);
     }
-
     #[test]
     fn parallel_aggregate_empty_input_is_empty_output() {
         let out = parallel_aggregate(
@@ -558,7 +529,6 @@ mod tests {
         );
         assert!(out.is_empty());
     }
-
     #[test]
     fn morsel_parallel_is_bit_identical_to_single_threaded_across_all_ops_and_nulls() {
         let batch = large_htap_batch(32_768);
@@ -633,7 +603,6 @@ mod tests {
         );
         assert_rows_bit_identical(&scalar_base, &scalar_par);
     }
-
     #[test]
     fn morsel_parallel_matches_single_threaded_with_where_filter_and_mvcc_visibility() {
         let b1 = large_htap_batch(12_000);
@@ -641,7 +610,6 @@ mod tests {
         let vis1: Vec<bool> = (0..12_000).map(|i| i % 5 != 0).collect();
         let vis2: Vec<bool> = (0..12_000).map(|i| i % 7 != 0).collect();
         let vis_slices: [&[bool]; 2] = [&vis1, &vis2];
-
         let pred = Predicate::And(vec![
             Predicate::GtEq {
                 column: 1,
@@ -674,7 +642,6 @@ mod tests {
                 op: AggregateOp::Avg,
             },
         ];
-
         let batches = [b1, b2];
         let (seq_rows, seq_stats) = morsel_parallel_aggregate(
             &batches,
@@ -685,7 +652,6 @@ mod tests {
             MorselExecutionPlan::single_threaded(),
         );
         assert!(seq_stats.fell_back_single_threaded);
-
         let (par_rows, par_stats) = morsel_parallel_aggregate(
             &batches,
             &[0],
@@ -711,7 +677,6 @@ mod tests {
         );
         assert!(empty_par.is_empty());
     }
-
     #[test]
     fn morsel_tuning_coupling_yields_under_contention_and_small_scans() {
         let storage = StorageHardwareProbe {

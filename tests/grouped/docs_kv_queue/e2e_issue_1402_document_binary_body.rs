@@ -14,7 +14,7 @@ fn enable_binary_body(rt: &RedDBRuntime) {
 fn text_field<'a>(row: &'a reddb::storage::query::UnifiedRecord, field: &str) -> String {
     match row.get(field) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected {field} text, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -25,19 +25,17 @@ fn body_json_extract(rt: &RedDBRuntime, collection: &str, field: &str) -> String
     let column = format!("JSON_EXTRACT(body, '$.{field}')");
     match out.result.records[0].get(&column) {
         Some(Value::Text(value)) => value.to_string(),
-        other => panic!("expected text at {column}, got {other:?}"),
+        other => panic!("{column} {other:?}"),
     }
 }
 
 fn body_bytes(rt: &RedDBRuntime, collection: &str) -> Vec<u8> {
-    let page = rt
-        .scan_collection(collection, None, 1)
-        .expect("scan_collection");
-    assert_eq!(page.items.len(), 1, "exactly one document");
-    let row = page.items[0].data.as_row().expect("row");
+    let page = rt.scan_collection(collection, None, 1).expect("");
+    assert_eq!(page.items.len(), 1);
+    let row = page.items[0].data.as_row().expect("");
     match row.get_field("body") {
         Some(Value::Json(bytes)) => bytes.clone(),
-        other => panic!("expected body Json, got {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -49,13 +47,8 @@ fn flag_on_stores_body_as_binary_container() {
     enable_binary_body(&rt);
     rt.exec("CREATE DOCUMENT events");
     rt.exec(r#"INSERT INTO events DOCUMENT VALUES ({"event_type":"login","attempts":2})"#);
-
     let bytes = body_bytes(&rt, "events");
-    assert_eq!(
-        &bytes[..4],
-        RDOC_MAGIC,
-        "flag on must store the native binary container"
-    );
+    assert_eq!(&bytes[..4], RDOC_MAGIC);
 }
 
 #[test]
@@ -63,13 +56,8 @@ fn default_stores_body_as_binary_container() {
     let rt = runtime();
     rt.exec("CREATE DOCUMENT events");
     rt.exec(r#"INSERT INTO events DOCUMENT VALUES ({"event_type":"login","attempts":2})"#);
-
     let bytes = body_bytes(&rt, "events");
-    assert_eq!(
-        &bytes[..4],
-        RDOC_MAGIC,
-        "default must store the native binary container"
-    );
+    assert_eq!(&bytes[..4], RDOC_MAGIC);
 }
 
 #[test]
@@ -113,12 +101,7 @@ fn explicit_true_observable_behaviour_matches_default() {
         ));
         observed
     }
-
-    assert_eq!(
-        observe(false),
-        observe(true),
-        "explicit true reads must match default reads"
-    );
+    assert_eq!(observe(false), observe(true));
 }
 
 #[test]
@@ -129,9 +112,8 @@ fn rich_types_survive_write_then_read() {
     rt.exec(
         r##"INSERT INTO assets DOCUMENT VALUES ({"email":"user@example.com","ipv4":"127.0.0.1","subnet":"10.0.0.0/8","color":"#DEADBE"})"##,
     );
-
     let bytes = body_bytes(&rt, "assets");
-    assert_eq!(&bytes[..4], RDOC_MAGIC, "stored binary");
+    assert_eq!(&bytes[..4], RDOC_MAGIC);
     for (field, expected) in [
         ("email", "user@example.com"),
         ("ipv4", "127.0.0.1"),
@@ -140,8 +122,7 @@ fn rich_types_survive_write_then_read() {
     ] {
         assert_eq!(
             body_json_extract(&rt, "assets", field),
-            format!("\"{expected}\""),
-            "rich type {field} must survive"
+            format!("\"{expected}\"")
         );
     }
 }
@@ -152,7 +133,6 @@ fn update_set_keeps_binary_body_in_sync() {
     enable_binary_body(&rt);
     rt.exec("CREATE DOCUMENT users");
     rt.exec(r#"INSERT INTO users DOCUMENT VALUES ({"name":"Alice","tier":"free"})"#);
-
     rt.exec("UPDATE users SET tier = 'pro' WHERE name = 'Alice'");
     assert_eq!(&body_bytes(&rt, "users")[..4], RDOC_MAGIC);
     let col = rt.exec("SELECT tier FROM users");

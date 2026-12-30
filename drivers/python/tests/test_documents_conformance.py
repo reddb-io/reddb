@@ -16,11 +16,8 @@ Run after ``maturin develop``::
 
     python -m pytest drivers/python/tests/test_documents_conformance.py
 """
-
 import sys
-
 import reddb
-
 def test_documents_crud_nested_patch():
     with reddb.connect("memory://") as db:
         inserted = db.documents.insert(
@@ -29,21 +26,16 @@ def test_documents_crud_nested_patch():
         )
         assert inserted["affected"] == 1
         rid = str(inserted["rid"])
-
         fetched = db.documents.get("conf_events", rid)
         assert str(fetched["rid"]) == rid
         assert fetched["event_type"] == "login"
-
         listed = db.documents.list("conf_events", limit=10)
         assert len(listed["items"]) >= 1
-
         patched = db.documents.patch("conf_events", rid, {"attempts": 3})
         assert patched["event_type"] == "login"
-
         deleted = db.documents.delete("conf_events", rid)
         assert deleted["affected"] == 1
         assert deleted["deleted"] is True
-
 def test_documents_delete_missing_no_error():
     with reddb.connect("memory://") as db:
         ins = db.documents.insert("conf_events_missing", {"k": "v"})
@@ -51,7 +43,6 @@ def test_documents_delete_missing_no_error():
         r = db.documents.delete("conf_events_missing", "999999999")
         assert r["affected"] == 0
         assert r["deleted"] is False
-
 def test_documents_patch_empty_rejects():
     with reddb.connect("memory://") as db:
         ins = db.documents.insert("conf_events_patch", {"k": "v"})
@@ -62,7 +53,6 @@ def test_documents_patch_empty_rejects():
             assert "INVALID_ARGUMENT" in str(exc), f"expected INVALID_ARGUMENT, got {exc}"
         else:
             raise AssertionError("expected INVALID_ARGUMENT on empty patch")
-
 def test_errors_not_found_document_get():
     with reddb.connect("memory://") as db:
         ins = db.documents.insert("conf_errors_nf", {"k": "v"})
@@ -73,7 +63,6 @@ def test_errors_not_found_document_get():
             assert "NOT_FOUND" in str(exc), f"expected NOT_FOUND, got {exc}"
         else:
             raise AssertionError("expected NOT_FOUND on missing rid")
-
 if __name__ == "__main__":
     cases = [
         ("documents.crud_nested_patch", test_documents_crud_nested_patch),

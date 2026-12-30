@@ -21,7 +21,6 @@ fn replica_applier_fails_closed_on_lsn_collision_diff_payload() {
     let path = temp_path("divergence");
     let db = RedDB::open(&path).unwrap();
     let applier = LogicalChangeApplier::new(0);
-
     assert_eq!(
         applier
             .apply(&db, &record(7, b"original"), ApplyMode::Replica)
@@ -37,9 +36,9 @@ fn replica_applier_fails_closed_on_lsn_collision_diff_payload() {
             lsn, expected, got, ..
         } => {
             assert_eq!(lsn, 7);
-            assert_ne!(expected, got, "hashes must differ");
+            assert_ne!(expected, got);
         }
-        other => panic!("expected Divergence, got {other:?}"),
+        other => panic!("{other:?}"),
     }
     assert_eq!(
         applier

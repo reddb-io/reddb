@@ -1,13 +1,15 @@
 use super::helpers::*;
 use super::*;
+use crate::application::vcs::{LogRange, StatusInput};
 use crate::runtime::request_connection::lasting_connection_id;
+use crate::storage::transaction::IsolationLevel;
 
 fn isolation_level_name(level: crate::storage::transaction::IsolationLevel) -> &'static str {
     match level {
-        crate::storage::transaction::IsolationLevel::ReadUncommitted => "read_uncommitted",
-        crate::storage::transaction::IsolationLevel::ReadCommitted => "read_committed",
-        crate::storage::transaction::IsolationLevel::SnapshotIsolation => "snapshot_isolation",
-        crate::storage::transaction::IsolationLevel::Serializable => "serializable",
+        IsolationLevel::ReadUncommitted => "read_uncommitted",
+        IsolationLevel::ReadCommitted => "read_committed",
+        IsolationLevel::SnapshotIsolation => "snapshot_isolation",
+        IsolationLevel::Serializable => "serializable",
     }
 }
 
@@ -23,13 +25,13 @@ pub(super) fn commits_snapshot(
     );
     let hash = hash_filter(query);
     let range = if let Some(hash) = hash.clone() {
-        crate::application::vcs::LogRange {
+        LogRange {
             to: Some(hash),
             limit: Some(1),
             ..Default::default()
         }
     } else {
-        crate::application::vcs::LogRange::default()
+        LogRange::default()
     };
     Ok(runtime
         .vcs_log(crate::application::vcs::LogInput {
@@ -111,7 +113,7 @@ pub(super) fn status_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<Unified
             .map(|name| Arc::<str>::from(*name))
             .collect::<Vec<_>>(),
     );
-    let status = runtime.vcs_status(crate::application::vcs::StatusInput {
+    let status = runtime.vcs_status(StatusInput {
         connection_id: lasting_connection_id(),
     })?;
     let isolation = runtime
@@ -139,12 +141,8 @@ pub(super) fn status_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<Unified
                 .unwrap_or(Value::Null),
             isolation
                 .map(|level| match level {
-                    crate::storage::transaction::IsolationLevel::ReadCommitted => {
-                        Value::text("read_committed")
-                    }
-                    crate::storage::transaction::IsolationLevel::Serializable => {
-                        Value::text("serializable")
-                    }
+                    IsolationLevel::ReadCommitted => Value::text("read_committed"),
+                    IsolationLevel::Serializable => Value::text("serializable"),
                     _ => Value::text("snapshot_isolation"),
                 })
                 .unwrap_or(Value::Null),
@@ -159,7 +157,7 @@ pub(super) fn conflicts_snapshot(runtime: &RedDBRuntime) -> RedDBResult<Vec<Unif
             .map(|name| Arc::<str>::from(*name))
             .collect::<Vec<_>>(),
     );
-    let status = runtime.vcs_status(crate::application::vcs::StatusInput {
+    let status = runtime.vcs_status(StatusInput {
         connection_id: lasting_connection_id(),
     })?;
     let Some(merge_state_id) = status.merge_state_id else {

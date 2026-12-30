@@ -22,7 +22,6 @@ impl VertexSourceStep {
             vertex_type: None,
         }
     }
-
     pub fn with_ids(ids: Vec<String>) -> Self {
         Self {
             id: format!("V_{}", ids.first().unwrap_or(&"0".to_string())),
@@ -31,7 +30,6 @@ impl VertexSourceStep {
             vertex_type: None,
         }
     }
-
     pub fn with_type(vertex_type: String) -> Self {
         Self {
             id: format!("V_{}", vertex_type),
@@ -40,16 +38,13 @@ impl VertexSourceStep {
             vertex_type: Some(vertex_type),
         }
     }
-
     pub fn with_id(mut self, id: String) -> Self {
         self.id = id;
         self
     }
-
     pub fn vertex_ids(&self) -> &[String] {
         &self.vertex_ids
     }
-
     pub fn vertex_type(&self) -> Option<&str> {
         self.vertex_type.as_deref()
     }
@@ -63,15 +58,12 @@ impl Default for VertexSourceStep {
 
 impl Step for VertexSourceStep {
     super::step_common_methods!("VertexSourceStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, _traverser: Traverser) -> StepResult {
         StepResult::Filter
     }
-
     fn reset(&mut self) {}
 }
 
@@ -101,7 +93,6 @@ impl EdgeSourceStep {
             edge_type: None,
         }
     }
-
     pub fn with_ids(ids: Vec<String>) -> Self {
         Self {
             id: format!("E_{}", ids.first().unwrap_or(&"0".to_string())),
@@ -110,7 +101,6 @@ impl EdgeSourceStep {
             edge_type: None,
         }
     }
-
     pub fn with_type(edge_type: String) -> Self {
         Self {
             id: format!("E_{}", edge_type),
@@ -119,16 +109,13 @@ impl EdgeSourceStep {
             edge_type: Some(edge_type),
         }
     }
-
     pub fn with_id(mut self, id: String) -> Self {
         self.id = id;
         self
     }
-
     pub fn edge_ids(&self) -> &[String] {
         &self.edge_ids
     }
-
     pub fn edge_type(&self) -> Option<&str> {
         self.edge_type.as_deref()
     }
@@ -142,15 +129,12 @@ impl Default for EdgeSourceStep {
 
 impl Step for EdgeSourceStep {
     super::step_common_methods!("EdgeSourceStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, _traverser: Traverser) -> StepResult {
         StepResult::Filter
     }
-
     fn reset(&mut self) {}
 }
 
@@ -185,7 +169,6 @@ impl InjectStep {
             values,
         }
     }
-
     pub fn with_id(mut self, id: String) -> Self {
         self.id = id;
         self
@@ -194,11 +177,9 @@ impl InjectStep {
 
 impl Step for InjectStep {
     super::step_common_methods!("InjectStep");
-
     fn requirements(&self) -> &[TraverserRequirement] {
         &[]
     }
-
     fn process_traverser(&self, traverser: Traverser) -> StepResult {
         let mut result = vec![traverser];
         for value in &self.values {
@@ -206,7 +187,6 @@ impl Step for InjectStep {
         }
         StepResult::Emit(result)
     }
-
     fn reset(&mut self) {}
 }
 
@@ -222,7 +202,6 @@ impl SourceStep for InjectStep {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_vertex_source_all() {
         let step = VertexSourceStep::new();
@@ -230,39 +209,32 @@ mod tests {
         assert!(step.vertex_ids().is_empty());
         assert!(step.vertex_type().is_none());
     }
-
     #[test]
     fn test_vertex_source_with_ids() {
         let step = VertexSourceStep::with_ids(vec!["v1".to_string(), "v2".to_string()]);
         assert_eq!(step.vertex_ids().len(), 2);
-
         let traversers = step.generate_traversers();
         assert_eq!(traversers.len(), 2);
     }
-
     #[test]
     fn test_vertex_source_with_type() {
         let step = VertexSourceStep::with_type("Host".to_string());
         assert_eq!(step.vertex_type(), Some("Host"));
     }
-
     #[test]
     fn test_edge_source() {
         let step = EdgeSourceStep::new();
         assert_eq!(step.name(), "EdgeSourceStep");
     }
-
     #[test]
     fn test_inject_step() {
         let step = InjectStep::new(vec![
             TraverserValue::String("hello".to_string()),
             TraverserValue::Integer(42),
         ]);
-
         let traversers = step.generate_traversers();
         assert_eq!(traversers.len(), 2);
     }
-
     #[test]
     fn test_step_labels() {
         let mut step = VertexSourceStep::new();

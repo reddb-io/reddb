@@ -55,7 +55,6 @@ impl TableMaskingPlan {
         let own_tenant = names.any(|name| name.eq_ignore_ascii_case("tenant"));
         Self::new(columns, generated, &contract.declared_model, own_tenant)
     }
-
     fn new<'a>(
         columns: Vec<(String, ColumnMaskingFunction)>,
         generated: impl Iterator<Item = (&'a str, &'a SchemaExpression)>,
@@ -78,7 +77,6 @@ impl TableMaskingPlan {
                 .collect(),
         })
     }
-
     fn without(&self, unmasked: impl Fn(&str) -> bool) -> Option<Self> {
         let mut plan = self.clone();
         plan.columns.retain(|(column, _)| !unmasked(column));
@@ -102,7 +100,6 @@ impl TableMaskingPlan {
         }
         (!plan.columns.is_empty()).then_some(plan)
     }
-
     fn and_also(&self, earlier: &Self) -> Self {
         let mut plan = self.clone();
         for (column, function) in &earlier.columns {
@@ -112,15 +109,12 @@ impl TableMaskingPlan {
         }
         plan
     }
-
     pub(super) fn masked_columns(&self) -> impl Iterator<Item = &str> {
         self.columns.iter().map(|(name, _)| name.as_str())
     }
-
     pub(super) fn holds_documents(&self) -> bool {
         self.documents
     }
-
     pub(super) fn covers(&self, column: &str) -> bool {
         let (root, rest) = column.split_once('.').unwrap_or((column, ""));
         let masks = |name: &str| self.function_for(name).is_some();
@@ -135,7 +129,6 @@ impl TableMaskingPlan {
             || (self.graph && root.eq_ignore_ascii_case("properties")))
             && (rest.is_empty() || masks(rest) || masks(rest.split('.').next().unwrap_or(rest)))
     }
-
     fn mask_body(&self, body: &mut Value) {
         let masked = match body {
             Value::Json(bytes) | Value::Blob(bytes) => {
@@ -157,7 +150,6 @@ impl TableMaskingPlan {
             Err(()) => *body = Value::Null,
         }
     }
-
     fn masked_body_bytes(&self, bytes: &[u8], binary: bool) -> Result<Option<Vec<u8>>, ()> {
         let mut touched = false;
         if binary {
@@ -203,17 +195,14 @@ impl TableMaskingPlan {
             .find(|(name, _)| name.eq_ignore_ascii_case(column))
             .map(|(_, func)| func)
     }
-
     fn repeats_tenant(&self, name: &str) -> bool {
         name.eq_ignore_ascii_case("rtenant")
             || (!self.own_tenant && name.eq_ignore_ascii_case("tenant"))
     }
-
     fn tenant_function(&self) -> Option<&ColumnMaskingFunction> {
         self.function_for("tenant_id")
             .or_else(|| self.function_for("tenant"))
     }
-
     fn mask_fields(&self, fields: &mut HashMap<String, Value>) {
         for (name, value) in fields {
             if let Some(func) = self.function_for(name) {
@@ -221,7 +210,6 @@ impl TableMaskingPlan {
             }
         }
     }
-
     fn mask_tag(&self, name: &str, value: &mut JsonValue) -> bool {
         let Some(func) = self
             .function_for(name)
@@ -233,7 +221,6 @@ impl TableMaskingPlan {
             .map_or(JsonValue::Null, |stored| func.mask_value(&stored).to_json());
         true
     }
-
     fn mask_tags(&self, tags: &Value) -> Value {
         let Value::Json(bytes) = tags else {
             return Value::Null;
@@ -246,7 +233,6 @@ impl TableMaskingPlan {
         }
         crate::json::to_vec(&JsonValue::Object(fields)).map_or(Value::Null, Value::Json)
     }
-
     fn mask_text(&self, name: &str, text: &mut String) {
         if let Some(func) = self.function_for(name) {
             *text = match func.mask_value(&Value::text(text.as_str())) {
@@ -255,7 +241,6 @@ impl TableMaskingPlan {
             };
         }
     }
-
     pub(crate) fn mask_entity_in_place(
         &self,
         entity: &mut UnifiedEntity,
@@ -336,7 +321,6 @@ impl TableMaskingPlan {
             }
         }
     }
-
     pub(crate) fn mask_record(&self, record: &mut UnifiedRecord) {
         let label = self.graph.then(|| record.get("label").cloned()).flatten();
         let tenant = record.get("rtenant").cloned();
@@ -436,7 +420,6 @@ impl ActiveMaskingGuard {
             previous_scope,
         }
     }
-
     pub(super) fn enter_again(runtime: &RedDBRuntime) -> Self {
         let guard = Self::enter(runtime);
         if let Some(earlier) = &guard.previous_scope {
@@ -490,7 +473,6 @@ impl SuspendedMasking {
             scope: ACTIVE_MASKING_SCOPE.with(|cell| cell.borrow_mut().take()),
         }
     }
-
     pub(super) fn hides_columns(&self) -> bool {
         self.present || self.outer == Some(true)
     }
@@ -665,7 +647,6 @@ impl RedDBRuntime {
     pub(crate) fn has_masked_tables(&self) -> bool {
         self.inner.masked_tables_count.load(Ordering::Relaxed) > 0
     }
-
     pub(crate) fn sync_table_masking_from_contract(&self, contract: &CollectionContract) {
         let key = canonical_masking_table_key(&contract.name);
         let plan = TableMaskingPlan::from_contract(contract).map(Arc::new);
@@ -679,7 +660,6 @@ impl RedDBRuntime {
         }
         self.masks_changed(&guard);
     }
-
     pub(crate) fn remove_table_masking(&self, table: &str) {
         if !self.has_masked_tables() {
             return;
@@ -690,14 +670,12 @@ impl RedDBRuntime {
             self.masks_changed(&guard);
         }
     }
-
     fn masks_changed(&self, masks: &HashMap<String, Arc<TableMaskingPlan>>) {
         self.inner
             .masked_tables_count
             .store(masks.len(), Ordering::Release);
         self.inner.ddl_epoch.fetch_add(1, Ordering::Release);
     }
-
     pub(crate) fn hydrate_table_masking_from_contracts(&self) {
         let contracts = self.inner.db.snapshot().collection_contracts();
         let mut guard = self.inner.masked_tables.write();
@@ -709,7 +687,6 @@ impl RedDBRuntime {
         }
         self.masks_changed(&guard);
     }
-
     pub(crate) fn mask_entity_for_caller(
         &self,
         collection: &str,
@@ -729,7 +706,6 @@ impl RedDBRuntime {
     pub(crate) fn has_active_masking_for(&self, table: &str) -> bool {
         self.masking_plan_for_caller(table).is_some()
     }
-
     pub(super) fn is_masked_table(&self, table: &str) -> bool {
         self.has_masked_tables()
             && self
@@ -738,7 +714,6 @@ impl RedDBRuntime {
                 .read()
                 .contains_key(&canonical_masking_table_key(table))
     }
-
     pub(super) fn is_masked_column(&self, table: &str, column: &str) -> bool {
         self.has_masked_tables()
             && self
@@ -748,7 +723,6 @@ impl RedDBRuntime {
                 .get(&canonical_masking_table_key(table))
                 .is_some_and(|plan| plan.function_for(column).is_some())
     }
-
     pub(super) fn masking_plan_for_caller(&self, table: &str) -> Option<TableMaskingPlan> {
         if !self.has_masked_tables() || current_caller_is_privileged() {
             return None;
@@ -757,7 +731,6 @@ impl RedDBRuntime {
         let plan = self.inner.masked_tables.read().get(&key).cloned()?;
         self.filter_plan_for_current_caller(table, &plan)
     }
-
     pub(super) fn masking_plan_of_new_table(
         &self,
         create: &CreateTableQuery,
@@ -779,7 +752,6 @@ impl RedDBRuntime {
         let plan = TableMaskingPlan::new(columns, generated, &create.collection_model, own_tenant)?;
         self.filter_plan_for_current_caller(&create.name, &plan)
     }
-
     fn build_caller_masking_scope(&self) -> Option<Arc<ActiveMaskingScope>> {
         if !self.has_masked_tables() || current_caller_is_privileged() {
             return None;
@@ -809,7 +781,6 @@ impl RedDBRuntime {
             }))
         }
     }
-
     fn filter_plan_for_current_caller(
         &self,
         table: &str,
@@ -832,8 +803,6 @@ impl RedDBRuntime {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::sync::Arc;
-
     use crate::api::RedDBOptions;
     use crate::auth::store::AuthStore;
     use crate::auth::{AuthConfig, Role, UserId};
@@ -842,7 +811,7 @@ pub(super) mod tests {
     };
     use crate::runtime::RedDBRuntime;
     use reddb_types::Value;
-
+    use std::sync::Arc;
     struct AuthGuard;
     impl Drop for AuthGuard {
         fn drop(&mut self) {
@@ -850,7 +819,6 @@ pub(super) mod tests {
             set_anonymous_request(false);
         }
     }
-
     pub(in crate::runtime) fn as_user<F, R>(username: &str, role: Role, f: F) -> R
     where
         F: FnOnce() -> R,
@@ -860,7 +828,6 @@ pub(super) mod tests {
         set_current_auth_principal(UserId::platform(username), role);
         f()
     }
-
     fn as_anonymous<F, R>(f: F) -> R
     where
         F: FnOnce() -> R,
@@ -870,20 +837,18 @@ pub(super) mod tests {
         set_anonymous_request(true);
         f()
     }
-
     pub(in crate::runtime) fn setup_auth_runtime() -> (RedDBRuntime, Arc<AuthStore>) {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-        auth.bootstrap("admin", "admin-pw").expect("bootstrap");
+        auth.bootstrap("admin", "admin-pw").expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
         auth.create_user("analyst", "analyst-pw", Role::Read)
-            .expect("create analyst");
+            .expect("");
         auth.create_user("writer", "writer-pw", Role::Write)
-            .expect("create writer");
+            .expect("");
         runtime.set_auth_store(Arc::clone(&auth));
         (runtime, auth)
     }
-
     fn single_str(res: &crate::runtime::RuntimeQueryResult, col: &str) -> String {
         res.result.records[0]
             .get(col)
@@ -894,7 +859,6 @@ pub(super) mod tests {
             .unwrap_or("")
             .to_string()
     }
-
     #[test]
     fn dynamic_pii_masking_all_functions_roles_and_null_preservation() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -946,12 +910,9 @@ pub(super) mod tests {
             assert_eq!(row.get("card"), Some(&Value::text("***************4242")));
             let hashed: &str = match row.get("token") {
                 Some(Value::Text(s)) => s.as_ref(),
-                other => panic!("expected masked hash text, got {other:?}"),
+                other => panic!("{other:?}"),
             };
-            assert!(
-                hashed.starts_with("sha256:"),
-                "unexpected hash value: {hashed}"
-            );
+            assert!(hashed.starts_with("sha256:"));
             assert_ne!(hashed, "tok_live_abc");
             assert_eq!(row.get("salary"), Some(&Value::Integer(0)));
             assert_eq!(row.get("note"), Some(&Value::Null));
@@ -960,11 +921,7 @@ pub(super) mod tests {
                 .exec("SELECT email, phone, ssn, salary, secret_code FROM customers WHERE id = 2");
             assert_eq!(null_row.result.records.len(), 1);
             for col in ["email", "phone", "ssn", "salary", "secret_code"] {
-                assert_eq!(
-                    null_row.result.records[0].get(col),
-                    Some(&Value::Null),
-                    "NULL must be preserved for {col}"
-                );
+                assert_eq!(null_row.result.records[0].get(col), Some(&Value::Null));
             }
         });
         as_anonymous(|| {
@@ -973,7 +930,6 @@ pub(super) mod tests {
             assert_eq!(single_str(&res, "ssn"), "***-**-6789");
         });
     }
-
     #[test]
     fn dynamic_pii_masking_grant_revoke_unmask_table_and_column_scoping() {
         let (runtime, auth) = setup_auth_runtime();
@@ -991,7 +947,6 @@ pub(super) mod tests {
             );
             runtime.exec("GRANT ALL ON TABLE users TO analyst");
         });
-
         as_user("analyst", Role::Read, || {
             let res = runtime.exec("SELECT email, ssn FROM users WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "a***@example.com");
@@ -1030,7 +985,6 @@ pub(super) mod tests {
             assert_eq!(single_str(&res, "ssn"), "***-**-6789");
         });
     }
-
     #[test]
     fn dynamic_pii_masking_anti_leak_where_index_expr_group_join_cte_cache_and_dml() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -1058,7 +1012,6 @@ pub(super) mod tests {
             let res = runtime.exec("SELECT id, email, ssn FROM accounts WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "alice@example.com");
         });
-
         as_user("analyst", Role::Read, || {
             let res = runtime.exec("SELECT id, email, ssn FROM accounts WHERE id = 1");
             assert_eq!(single_str(&res, "email"), "a***@example.com");
@@ -1120,20 +1073,17 @@ pub(super) mod tests {
             assert_eq!(single_str(&check, "ssn"), "123-45-6789");
         });
     }
-
     #[test]
     fn dynamic_pii_masking_alter_table_and_persistent_reopen() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("masking_persist.rdb");
         let auth = Arc::new(AuthStore::new(AuthConfig::default()));
-        auth.bootstrap("admin", "admin-pw").expect("bootstrap");
+        auth.bootstrap("admin", "admin-pw").expect("");
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::LegacyRbac);
         auth.create_user("analyst", "analyst-pw", Role::Read)
-            .expect("create analyst");
-
+            .expect("");
         {
-            let runtime =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("open");
+            let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
             runtime.set_auth_store(Arc::clone(&auth));
             as_user("admin", Role::Admin, || {
                 runtime.exec("CREATE TABLE profiles (id INT PRIMARY KEY, email TEXT, phone TEXT)");
@@ -1149,7 +1099,6 @@ pub(super) mod tests {
                 runtime.exec("ALTER TABLE profiles ADD COLUMN backup TEXT MASKED WITH REDACT");
                 runtime.exec("UPDATE profiles SET backup = 'top-secret' WHERE id = 1");
             });
-
             as_user("analyst", Role::Read, || {
                 let res = runtime.exec("SELECT email, phone, backup FROM profiles WHERE id = 1");
                 assert_eq!(single_str(&res, "email"), "b***@acme.io");
@@ -1159,10 +1108,9 @@ pub(super) mod tests {
         }
         {
             let reopened =
-                RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("reopen");
+                RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
             reopened.set_auth_store(Arc::clone(&auth));
             assert!(reopened.has_masked_tables());
-
             as_user("analyst", Role::Read, || {
                 let res = reopened.exec("SELECT email, phone, backup FROM profiles WHERE id = 1");
                 assert_eq!(single_str(&res, "email"), "b***@acme.io");
@@ -1185,7 +1133,6 @@ pub(super) mod tests {
     }
     pub(in crate::runtime) const RAW: &str = "alice@example.com";
     pub(in crate::runtime) const MASKED: &str = "a***@example.com";
-
     pub(in crate::runtime) fn seen(res: &crate::runtime::RuntimeQueryResult) -> String {
         let mut out = String::new();
         for record in &res.result.records {
@@ -1202,7 +1149,6 @@ pub(super) mod tests {
         }
         out
     }
-
     pub(in crate::runtime) fn setup_documents(runtime: &RedDBRuntime, binary: bool) {
         as_user("admin", Role::Admin, || {
             for statement in [
@@ -1225,37 +1171,31 @@ pub(super) mod tests {
             assert_eq!(stored.result.records.len(), 2);
             let body = stored.result.records[0].get("body");
             if let Some(Value::Json(bytes)) = body {
-                assert!(
-                    seen(&stored).contains(RAW),
-                    "{binary}: {} bytes",
-                    bytes.len()
-                );
+                assert!(seen(&stored).contains(RAW));
             }
         });
     }
-
     fn stored_bodies(runtime: &RedDBRuntime) -> Vec<(crate::storage::EntityId, String)> {
         let mut rows = Vec::new();
         runtime
             .db()
             .store()
             .get_collection("docs")
-            .expect("docs")
+            .expect("")
             .try_scan_for_each(None, usize::MAX, |entity| {
-                let row = entity.data.as_row().expect("row");
+                let row = entity.data.as_row().expect("");
                 let Some(Value::Json(bytes)) = row.get_field("body") else {
-                    panic!("no body in {row:?}");
+                    panic!("{row:?}");
                 };
                 let body = crate::document_body::decode_container_to_json(bytes)
-                    .unwrap_or_else(|| crate::json::from_slice(bytes).expect("body"));
+                    .unwrap_or_else(|| crate::json::from_slice(bytes).expect(""));
                 rows.push((entity.id, body.to_string_compact()));
                 true
             })
-            .expect("scan");
+            .expect("");
         rows.sort_by_key(|(id, _)| id.raw());
         rows
     }
-
     #[test]
     fn no_statement_shows_a_masked_field_of_a_document() {
         for binary in [true, false] {
@@ -1300,12 +1240,9 @@ pub(super) mod tests {
                     let text =
                         seen(&result.unwrap_or_else(|error| panic!("{who} {read}: {error}")));
                     let lower = text.to_lowercase();
-                    assert!(!lower.contains(RAW), "{binary} {who} {read}: {text}");
-                    assert!(!text.contains("4111"), "{binary} {who} {read}: {text}");
-                    assert!(
-                        lower.contains(MASKED) || !raw.to_lowercase().contains(RAW),
-                        "{binary} {who} {read}: the masked form replaces the value: {text}"
-                    );
+                    assert!(!lower.contains(RAW));
+                    assert!(!text.contains("4111"));
+                    assert!(lower.contains(MASKED) || !raw.to_lowercase().contains(RAW));
                 };
                 check(
                     "analyst",
@@ -1313,16 +1250,13 @@ pub(super) mod tests {
                 );
             }
             let expected = if binary { reads.len() } else { 7 };
-            assert!(
-                shown >= expected,
-                "{binary}: only {shown} reads show anything"
-            );
+            assert!(shown >= expected);
             let city = as_user("analyst", Role::Read, || {
                 runtime.execute_query("SELECT body FROM docs WHERE n = 1")
             });
-            let city = seen(&city.expect("other fields"));
+            let city = seen(&city.expect(""));
             if binary {
-                assert!(city.contains("Rio"), "{city}");
+                assert!(city.contains("Rio"));
             }
             let anonymous = as_anonymous(|| runtime.execute_query("SELECT * FROM docs"));
             if let Ok(rows) = anonymous {
@@ -1330,7 +1264,6 @@ pub(super) mod tests {
             }
         }
     }
-
     #[test]
     fn a_row_read_by_its_id_shows_the_masked_form() {
         for binary in [true, false] {
@@ -1345,7 +1278,7 @@ pub(super) mod tests {
                 }
             });
             for (table, field) in [("people", "email"), ("docs", "body")] {
-                let id = runtime.scan_collection(table, None, 1).expect("scan").items[0]
+                let id = runtime.scan_collection(table, None, 1).expect("").items[0]
                     .logical_id()
                     .raw();
                 for read in [
@@ -1357,20 +1290,19 @@ pub(super) mod tests {
                     let run = |who: &str, role| {
                         let result = as_user(who, role, || runtime.execute_query(&read))
                             .unwrap_or_else(|error| panic!("{who} {read}: {error}"));
-                        assert_eq!(result.result.records.len(), 1, "{who} {read}");
+                        assert_eq!(result.result.records.len(), 1);
                         let json = result.result.pre_serialized_json.clone();
                         seen(&result) + &json.unwrap_or_default()
                     };
                     let stored = run("admin", Role::Admin);
-                    assert!(stored.contains(RAW), "{binary} {read}: {stored}");
+                    assert!(stored.contains(RAW));
                     let text = run("analyst", Role::Read);
-                    assert!(!text.contains(RAW), "{binary} {read}: {text}");
-                    assert!(text.contains(MASKED), "{binary} {read}: {text}");
+                    assert!(!text.contains(RAW));
+                    assert!(text.contains(MASKED));
                 }
             }
         }
     }
-
     #[test]
     fn past_states_do_not_show_a_masked_column() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -1402,30 +1334,28 @@ pub(super) mod tests {
             result
         };
         let check = |read: &str| {
-            assert!(seen(&admin(read)).contains(RAW), "{read}");
+            assert!(seen(&admin(read)).contains(RAW));
             let refused = |who: &str| {
                 let error = member(who, read).expect_err(read).to_string();
-                assert!(error.contains("masked"), "{read}: {error}");
-                assert!(!error.contains(RAW), "{read}: {error}");
+                assert!(error.contains("masked"));
+                assert!(!error.contains(RAW));
             };
             refused("writer");
             admin("GRANT UNMASK ON TABLE people TO writer");
             let result = member("writer", read);
-            assert!(seen(&result.expect(read)).contains(RAW), "{read}");
+            assert!(seen(&result.expect(read)).contains(RAW));
             admin("REVOKE UNMASK ON TABLE people FROM writer");
             refused("writer");
         };
         check("SELECT * FROM red.diff('one', 'side')");
-
         as_user("writer", Role::Write, || {
             runtime.execute_query("MERGE side")
         })
-        .expect("a merge shows no values");
-        member("writer", "SELECT * FROM red.status").expect("the number of conflicts");
+        .expect("");
+        member("writer", "SELECT * FROM red.status").expect("");
         check("SELECT * FROM red.conflicts");
         crate::runtime::execution_context::clear_current_connection_id();
     }
-
     #[test]
     fn the_tenant_of_a_row_shows_the_mask_of_its_field() {
         let (runtime, _auth) = setup_auth_runtime();
@@ -1476,7 +1406,7 @@ pub(super) mod tests {
             if table != "papers" {
                 let sql = format!("SELECT rtenant FROM {table} WHERE n = 1");
                 let text = shown("admin", Role::Admin, &sql);
-                assert!(text.contains("HIDDEN-1"), "{sql}: {text}");
+                assert!(text.contains("HIDDEN-1"));
             }
             for column in ["rtenant", "tenant"] {
                 if (table, column) == ("pair", "tenant") {
@@ -1497,30 +1427,22 @@ pub(super) mod tests {
                 }
             }
         }
-        assert!(
-            wrong.is_empty(),
-            "{}",
-            wrong.join(
-                "
-"
-            )
-        );
+        assert!(wrong.is_empty());
         let sql = "SELECT tenant FROM pair WHERE tenant = 'open'";
         assert!(shown("writer", Role::Write, sql).contains("open"));
         let sql = "UPDATE pair SET note = 'a' WHERE n = 1 RETURNING *";
         let text = shown("writer", Role::Write, sql);
-        assert!(text.contains("open"), "{sql}: {text}");
+        assert!(text.contains("open"));
         run(
             "writer",
             Role::Write,
             "UPDATE pair SET note = 'x' WHERE tenant = 'open'",
         )
-        .expect("a column without a mask");
-        run("admin", Role::Admin, "GRANT UNMASK ON TABLE shop TO writer").expect("grant");
+        .expect("");
+        run("admin", Role::Admin, "GRANT UNMASK ON TABLE shop TO writer").expect("");
         let text = shown("writer", Role::Write, "SELECT rtenant FROM shop");
-        assert!(text.contains("HIDDEN-1"), "{text}");
+        assert!(text.contains("HIDDEN-1"));
     }
-
     #[test]
     fn a_filter_does_not_confirm_a_masked_field_of_a_document() {
         for binary in [true, false] {
@@ -1539,8 +1461,7 @@ pub(super) mod tests {
                 if binary || user != "admin" {
                     assert_eq!(
                         total.result.records[0].get("c"),
-                        Some(&Value::Integer(rows as i64)),
-                        "{binary} {user} {filter}"
+                        Some(&Value::Integer(rows as i64))
                     );
                 }
                 rows
@@ -1559,12 +1480,9 @@ pub(super) mod tests {
                 let guess = filter.replace("VALUE", RAW);
                 let found = count("admin", Role::Admin, &guess);
                 if binary || (filter.contains("body") && !filter.starts_with("n ")) {
-                    assert!(
-                        found > 0,
-                        "{binary} {filter}: the control finds the document"
-                    );
+                    assert!(found > 0);
                 }
-                assert_eq!(count("analyst", Role::Read, &guess), 0, "{binary} {filter}");
+                assert_eq!(count("analyst", Role::Read, &guess), 0);
             }
             assert_eq!(
                 count("analyst", Role::Read, &format!("body.email = '{MASKED}'")),
@@ -1572,12 +1490,11 @@ pub(super) mod tests {
             );
         }
     }
-
     #[test]
     fn a_write_keeps_the_value_the_writer_cannot_see() {
         use crate::application::ports::RuntimeEntityPort;
         for binary in [true, false] {
-            let dir = tempfile::tempdir().expect("directory");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("masked_fields.rdb");
             let auth = {
                 let (_, auth) = setup_auth_runtime();
@@ -1585,7 +1502,7 @@ pub(super) mod tests {
             };
             let open = || {
                 let runtime =
-                    RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+                    RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
                 runtime.set_auth_store(Arc::clone(&auth));
                 runtime
             };
@@ -1599,15 +1516,14 @@ pub(super) mod tests {
                 .map(|(id, _)| id)
                 .collect();
             as_user("writer", Role::Write, || {
-                let page = runtime.scan_collection("docs", None, 10).expect("scan");
+                let page = runtime.scan_collection("docs", None, 10).expect("");
                 for item in &page.items {
                     let text = entity_text(item);
-                    assert!(!text.contains(RAW) && text.contains(MASKED), "{text}");
+                    assert!(!text.contains(RAW) && text.contains(MASKED));
                 }
-                let one = runtime.get_collection_entity("docs", ids[0]).expect("get");
-                let text = entity_text(&one.expect("document"));
-                assert!(!text.contains(RAW) && text.contains(MASKED), "{text}");
-
+                let one = runtime.get_collection_entity("docs", ids[0]).expect("");
+                let text = entity_text(&one.expect(""));
+                assert!(!text.contains(RAW) && text.contains(MASKED));
                 let patched = runtime
                     .patch_entity(crate::application::PatchEntityInput {
                         collection: "docs".to_string(),
@@ -1615,11 +1531,10 @@ pub(super) mod tests {
                         payload: crate::json!({"fields": crate::json!({"note": "patched"})}),
                         operations: Vec::new(),
                     })
-                    .expect("patch");
-                let text = entity_text(patched.entity.as_ref().expect("reply"));
-                assert!(!text.contains(RAW) && !text.contains("4111"), "{text}");
-                assert!(text.contains(MASKED) && text.contains("patched"), "{text}");
-
+                    .expect("");
+                let text = entity_text(patched.entity.as_ref().expect(""));
+                assert!(!text.contains(RAW) && !text.contains("4111"));
+                assert!(text.contains(MASKED) && text.contains("patched"));
                 for statement in [
                     "UPDATE docs SET note = 'updated' WHERE n = 2 RETURNING *",
                     "UPDATE docs SET note = 'updated' WHERE n = 2 RETURNING body",
@@ -1627,24 +1542,15 @@ pub(super) mod tests {
                 ] {
                     let result = runtime.execute_query(statement).expect(statement);
                     let text = seen(&result);
-                    assert!(
-                        !text.contains(RAW) && !text.contains("4222"),
-                        "{statement}: {text}"
-                    );
+                    assert!(!text.contains(RAW) && !text.contains("4222"));
                 }
             });
             let check = |runtime: &RedDBRuntime| {
                 let bodies: Vec<_> = stored_bodies(runtime).into_iter().map(|(_, b)| b).collect();
-                assert!(bodies.len() >= 2, "{bodies:?}");
+                assert!(bodies.len() >= 2);
                 for body in &bodies {
-                    assert!(
-                        body.contains(RAW) && !body.contains("***"),
-                        "{binary}: {body}"
-                    );
-                    assert!(
-                        body.contains("4111") || body.contains("4222"),
-                        "{binary}: {body}"
-                    );
+                    assert!(body.contains(RAW) && !body.contains("***"));
+                    assert!(body.contains("4111") || body.contains("4222"));
                 }
             };
             check(&runtime);
@@ -1652,28 +1558,20 @@ pub(super) mod tests {
                 let gone = runtime.exec("DELETE FROM docs WHERE rid = 999999 RETURNING *");
                 assert_eq!(gone.result.records.len(), 0);
             });
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
             drop(runtime);
-
             let runtime = open();
             check(&runtime);
             let rows = as_user("writer", Role::Write, || runtime.exec("SELECT * FROM docs"));
             let text = seen(&rows);
-            assert!(
-                !text.contains(RAW) && text.contains(MASKED),
-                "{binary}: {text}"
-            );
+            assert!(!text.contains(RAW) && text.contains(MASKED));
             as_user("admin", Role::Admin, || {
                 runtime.exec("GRANT UNMASK ON docs TO writer");
             });
             let rows = as_user("writer", Role::Write, || runtime.exec("SELECT * FROM docs"));
-            assert!(
-                seen(&rows).contains(RAW),
-                "{binary}: UNMASK shows the value"
-            );
+            assert!(seen(&rows).contains(RAW));
         }
     }
-
     #[test]
     fn a_body_that_cannot_be_masked_becomes_null() {
         let plan = |documents| super::TableMaskingPlan {
@@ -1685,8 +1583,8 @@ pub(super) mod tests {
             generated: [].into(),
         };
         let text = r#"{"Email":"alice@example.com","n":1}"#;
-        let json = crate::json::from_str(text).expect("json");
-        let binary = crate::document_body::serialize_document_body(&json, true).expect("binary");
+        let json = crate::json::from_str(text).expect("");
+        let binary = crate::document_body::serialize_document_body(&json, true).expect("");
         let mut damaged = binary.clone();
         damaged.truncate(12);
         let masked = |documents: bool, value: Value| {
@@ -1696,10 +1594,10 @@ pub(super) mod tests {
         };
         for documents in [true, false] {
             let Value::Json(bytes) = masked(documents, Value::Json(binary.clone())) else {
-                panic!("a binary body stays a body");
+                panic!();
             };
             assert!(crate::document_body::is_binary_container(&bytes));
-            let body = crate::document_body::decode_container_to_json(&bytes).expect("decode");
+            let body = crate::document_body::decode_container_to_json(&bytes).expect("");
             assert_eq!(
                 body.to_string_compact(),
                 r#"{"Email":"a***@example.com","n":1}"#
@@ -1708,13 +1606,13 @@ pub(super) mod tests {
         }
         for value in [Value::Json(text.as_bytes().to_vec()), Value::text(text)] {
             let Value::Json(bytes) = masked(true, value.clone()) else {
-                panic!("a plain body stays a body");
+                panic!();
             };
             assert_eq!(
-                String::from_utf8(bytes).expect("text"),
+                String::from_utf8(bytes).expect(""),
                 r#"{"Email":"a***@example.com","n":1}"#
             );
-            assert_eq!(masked(false, value.clone()), value, "a column of a table");
+            assert_eq!(masked(false, value.clone()), value);
         }
         assert_eq!(
             masked(true, Value::Json(b"{\"email\":".to_vec())),
@@ -1728,7 +1626,7 @@ pub(super) mod tests {
             assert_eq!(masked(true, value.clone()), value);
         }
         let untouched = Value::Json(br#"{"n": 1}"#.to_vec());
-        assert_eq!(masked(true, untouched.clone()), untouched, "same bytes");
+        assert_eq!(masked(true, untouched.clone()), untouched);
         assert!(plan(true).covers("body.email") && plan(false).covers("email.x"));
         assert!(plan(true).covers("body") && plan(true).covers("BODY.email.x"));
         assert!(!plan(true).covers("body.note") && !plan(true).covers("body.note.email"));

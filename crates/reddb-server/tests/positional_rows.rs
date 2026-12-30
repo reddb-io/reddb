@@ -23,8 +23,8 @@ const APP: Caller = Some((None, "app"));
 fn open(path: &Path) -> RedDBRuntime {
     let options = RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("paged fixture");
-    RedDBRuntime::with_options(options).expect("runtime opens")
+        .expect("");
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn run(runtime: &RedDBRuntime, caller: Caller, sql: &str) -> String {
@@ -98,7 +98,7 @@ fn fixture(path: &Path) {
                 id + 1,
                 values(id),
             );
-            store.insert(&old, entity).expect("old row");
+            store.insert(&old, entity).expect("");
             let c = match &values(id)[2] {
                 Value::Null => "NULL".to_string(),
                 value => value.to_string(),
@@ -116,18 +116,18 @@ fn fixture(path: &Path) {
         exec(&format!("ALTER TABLE new_{table} ADD COLUMN later INTEGER"));
         exec(&format!("ALTER TABLE old_{table} ADD COLUMN later INTEGER"));
     }
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
 }
 
 fn rows_without_names(path: &Path) -> usize {
-    let store = UnifiedStore::open(path).expect("store opens");
+    let store = UnifiedStore::open(path).expect("");
     let mut rows = 0;
     for table in ["old_plain", "old_tenant"] {
         store
             .get_collection(table)
             .expect(table)
             .for_each_entity(|entity| {
-                let row = entity.data.as_row().expect("table row");
+                let row = entity.data.as_row().expect("");
                 rows += usize::from(row.named.is_none() && row.schema.is_none());
                 true
             });
@@ -170,15 +170,13 @@ const WRITES: &[&str] = &[
 
 #[test]
 fn rows_without_names_answer_like_rows_with_names() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("old.rdb");
     fixture(&path);
     assert_eq!(
         rows_without_names(&path),
-        2 * usize::try_from(ROWS).expect("few rows"),
-        "the fixture must hold rows without names"
+        2 * usize::try_from(ROWS).expect("")
     );
-
     let mut wrong = Vec::new();
     let mut compare = |runtime: &RedDBRuntime, start: &str, caller: Caller, sql: &str| {
         for table in ["plain", "tenant"] {
@@ -208,7 +206,7 @@ fn rows_without_names_answer_like_rows_with_names() {
                 compare(&runtime, "writes,", caller, sql);
             }
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
     let runtime = open(&path);
     for caller in [ROOT, ANA, APP] {
@@ -216,7 +214,7 @@ fn rows_without_names_answer_like_rows_with_names() {
             compare(&runtime, "second start,", caller, sql);
         }
     }
-    assert!(wrong.is_empty(), "{}\n{}", wrong.len(), wrong.join("\n"));
+    assert!(wrong.is_empty());
     let count = "SELECT COUNT(*) AS q FROM old_tenant";
     assert!(run(&runtime, APP, count).contains("Integer(0)"));
     assert!(!run(&runtime, ANA, count).contains("Integer(0)"));
@@ -224,7 +222,7 @@ fn rows_without_names_answer_like_rows_with_names() {
 
 #[test]
 fn masks_and_denied_columns_hold_for_rows_without_names() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("old.rdb");
     fixture(&path);
     let runtime = open(&path);
@@ -232,7 +230,7 @@ fn masks_and_denied_columns_hold_for_rows_without_names() {
         enabled: true,
         ..AuthConfig::default()
     }));
-    auth.create_user("ben", "p", Role::Write).expect("user");
+    auth.create_user("ben", "p", Role::Write).expect("");
     runtime.set_auth_store(Arc::clone(&auth));
     let ben = PrincipalRef::User(UserId::platform("ben"));
     auth.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
@@ -240,15 +238,15 @@ fn masks_and_denied_columns_hold_for_rows_without_names() {
         {"effect":"allow","actions":["select"],"resources":["table:*","column:*"]},
         {"effect":"deny","actions":["select"],
          "resources":["column:old_plain.org","column:new_plain.org"]}]}"#;
-    auth.put_policy(Policy::from_json_str(policy).expect("policy"))
-        .expect("stored policy");
-    auth.attach_policy(ben, "ben").expect("attached policy");
+    auth.put_policy(Policy::from_json_str(policy).expect(""))
+        .expect("");
+    auth.attach_policy(ben, "ben").expect("");
     for age in ["old", "new"] {
         runtime
             .execute_query(&format!(
                 "ALTER TABLE {age}_plain ALTER COLUMN n SET MASKED WITH DEFAULT"
             ))
-            .expect("mask");
+            .expect("");
     }
     for sql in [
         "SELECT * FROM {t} WHERE id < 5",
@@ -267,10 +265,7 @@ fn masks_and_denied_columns_hold_for_rows_without_names() {
         let [old, new] = ["old_plain", "new_plain"].map(|table| {
             run(&runtime, Some((None, "ben")), &sql.replace("{t}", table)).replace(table, "t")
         });
-        assert_eq!(old, new, "{sql}");
-        assert!(
-            !old.contains("n3") && !old.contains("globex"),
-            "{sql}: {old}"
-        );
+        assert_eq!(old, new);
+        assert!(!old.contains("n3") && !old.contains("globex"));
     }
 }

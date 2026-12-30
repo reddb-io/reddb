@@ -57,7 +57,6 @@ fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> St
     let mut preserve_numeric_literal = false;
     while i < bytes.len() {
         let b = bytes[i];
-
         if b.is_ascii_whitespace() {
             if !last_was_space {
                 out.push(' ');
@@ -66,7 +65,6 @@ fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> St
             i += 1;
             continue;
         }
-
         if b == b'\'' {
             let start = i;
             i += 1;
@@ -101,7 +99,6 @@ fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> St
             last_was_space = false;
             continue;
         }
-
         if b == b'"' {
             let start = i;
             i = quoted_identifier_end(bytes, i);
@@ -109,7 +106,6 @@ fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> St
             last_was_space = false;
             continue;
         }
-
         if b.is_ascii_digit() {
             let start = i;
             while i < bytes.len()
@@ -147,7 +143,6 @@ fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> St
             last_was_space = false;
             continue;
         }
-
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
@@ -182,7 +177,6 @@ fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> St
             last_was_space = false;
             continue;
         }
-
         if b.is_ascii() {
             out.push(b as char);
             i += 1;
@@ -194,11 +188,9 @@ fn normalize_with(sql: &str, mut literal: impl FnMut(Range<usize>, Value)) -> St
         preserve_numeric_literal = false;
         last_was_space = false;
     }
-
     if out.ends_with(' ') {
         out.pop();
     }
-
     out
 }
 
@@ -272,7 +264,6 @@ pub fn extract_literal_bindings(sql: &str) -> Result<Vec<Value>, String> {
     let mut lexer = Lexer::new(sql);
     let mut binds = Vec::new();
     let mut skip_next_numeric = false;
-
     loop {
         let spanned = lexer.next_token().map_err(|err| err.to_string())?;
         match spanned.token {
@@ -313,14 +304,12 @@ pub fn extract_literal_bindings(sql: &str) -> Result<Vec<Value>, String> {
             }
         }
     }
-
     Ok(binds)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn integer_literals_collapse() {
         assert_eq!(
@@ -328,7 +317,6 @@ mod tests {
             normalize_cache_key("SELECT * FROM t WHERE id = 2"),
         );
     }
-
     #[test]
     fn string_literals_collapse() {
         assert_eq!(
@@ -336,7 +324,6 @@ mod tests {
             normalize_cache_key("SELECT * FROM t WHERE name = 'bob'"),
         );
     }
-
     #[test]
     fn case_insensitive_keywords() {
         assert_eq!(
@@ -344,7 +331,6 @@ mod tests {
             normalize_cache_key("SELECT * FROM t"),
         );
     }
-
     #[test]
     fn whitespace_collapses() {
         assert_eq!(
@@ -352,7 +338,6 @@ mod tests {
             normalize_cache_key("SELECT * FROM t"),
         );
     }
-
     #[test]
     fn different_shape_different_key() {
         assert_ne!(
@@ -360,7 +345,6 @@ mod tests {
             normalize_cache_key("SELECT * FROM b WHERE x = 1"),
         );
     }
-
     #[test]
     fn float_and_scientific_collapse() {
         assert_eq!(
@@ -368,7 +352,6 @@ mod tests {
             normalize_cache_key("SELECT 3.14"),
         );
     }
-
     #[test]
     fn null_and_boolean_are_literals() {
         assert_eq!(
@@ -376,7 +359,6 @@ mod tests {
             normalize_cache_key("WHERE x = TRUE"),
         );
     }
-
     #[test]
     fn null_after_is_belongs_to_the_condition() {
         for (sql, key) in [
@@ -396,7 +378,6 @@ mod tests {
             ("WHERE a IS DISTINCT FROM ?".to_string(), vec![Value::Null])
         );
     }
-
     #[test]
     fn quoted_identifiers_preserved() {
         assert_ne!(
@@ -404,7 +385,6 @@ mod tests {
             normalize_cache_key(r#"SELECT "other" FROM t"#),
         );
     }
-
     #[test]
     fn unquoted_identifier_case_is_preserved() {
         assert_ne!(
@@ -416,7 +396,6 @@ mod tests {
             normalize_and_extract("SELECT name FROM docs WHERE userid = 1").0,
         );
     }
-
     #[test]
     fn limit_and_offset_literals_remain_in_shape() {
         assert_ne!(
@@ -428,7 +407,6 @@ mod tests {
             normalize_cache_key("SELECT * FROM t WHERE id = 2 OFFSET 20"),
         );
     }
-
     #[test]
     fn normalize_and_extract_agrees_with_separate_paths() {
         let queries = [
@@ -440,21 +418,14 @@ mod tests {
         ];
         for q in queries {
             let (fk, fb) = normalize_and_extract(q);
-            assert_eq!(fk, normalize_cache_key(q), "cache_key mismatch for: {q}");
+            assert_eq!(fk, normalize_cache_key(q));
             let sep = extract_literal_bindings(q).unwrap();
-            assert_eq!(
-                fb.len(),
-                sep.len(),
-                "bind count mismatch for {q}: fused={:?} sep={:?}",
-                fb,
-                sep
-            );
+            assert_eq!(fb.len(), sep.len());
             for (a, b) in fb.iter().zip(sep.iter()) {
-                assert_eq!(format!("{a:?}"), format!("{b:?}"), "bind mismatch for {q}");
+                assert_eq!(format!("{a:?}"), format!("{b:?}"));
             }
         }
     }
-
     #[test]
     fn extract_literal_bindings_skips_limit_and_offset() {
         let binds =
@@ -462,7 +433,6 @@ mod tests {
                 .unwrap();
         assert_eq!(binds, vec![Value::Integer(18), Value::Boolean(true)]);
     }
-
     #[test]
     fn normalize_and_extract_preserves_utf8_after_escaped_apostrophe_and_outside_quotes() {
         let queries = [
@@ -473,9 +443,9 @@ mod tests {
         ];
         for q in queries {
             let (fk, fb) = normalize_and_extract(q);
-            assert_eq!(fk, normalize_cache_key(q), "cache_key mismatch for: {q}");
-            let sep = extract_literal_bindings(q).expect("lexer bindings");
-            assert_eq!(fb, sep, "UTF-8 binding mismatch for: {q}");
+            assert_eq!(fk, normalize_cache_key(q));
+            let sep = extract_literal_bindings(q).expect("");
+            assert_eq!(fb, sep);
         }
         let (_, binds) = normalize_and_extract("UPDATE docs SET name = 'd''água' WHERE id = 7");
         assert_eq!(binds, vec![Value::text("d'água"), Value::Integer(7)]);
@@ -503,7 +473,6 @@ fn quoted_identifier_end(bytes: &[u8], start: usize) -> usize {
 #[cfg(test)]
 mod quoted_identifier_tests {
     use super::*;
-
     #[test]
     fn escaped_identifier_digits_are_not_literal_parameters() {
         for name in [r#""a\"1""#, r#""a""1""#, r#""back\\slash 12""#] {

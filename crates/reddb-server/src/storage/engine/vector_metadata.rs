@@ -22,7 +22,6 @@ impl KeyIndex {
     fn new() -> Self {
         Self::default()
     }
-
     fn insert(&mut self, id: NodeId, value: &MetadataValue) {
         if *value != MetadataValue::Null {
             self.all_ids.insert(id);
@@ -39,7 +38,6 @@ impl KeyIndex {
             }
             MetadataValue::Float(_) | MetadataValue::Null => {}
         }
-
         if let Some(key) = metadata_value_to_canonical_key(value) {
             match self.range_family {
                 Some(existing) if existing != key.family() => self.has_mixed_families = true,
@@ -49,7 +47,6 @@ impl KeyIndex {
             self.ordered_index.entry(key).or_default().insert(id);
         }
     }
-
     fn remove(&mut self, id: NodeId, value: &MetadataValue) {
         self.all_ids.remove(&id);
         match value {
@@ -70,7 +67,6 @@ impl KeyIndex {
             }
             _ => {}
         }
-
         if let Some(key) = metadata_value_to_canonical_key(value) {
             if let Some(ids) = self.ordered_index.get_mut(&key) {
                 ids.remove(&id);
@@ -80,7 +76,6 @@ impl KeyIndex {
             }
         }
     }
-
     fn exact_match_ids(&self, value: &MetadataValue) -> Option<HashSet<NodeId>> {
         match value {
             MetadataValue::String(s) => Some(self.string_index.get(s).cloned().unwrap_or_default()),
@@ -94,11 +89,9 @@ impl KeyIndex {
                 .map(|key| self.ordered_index.get(&key).cloned().unwrap_or_default()),
         }
     }
-
     fn supports_range_key(&self, key: &CanonicalKey) -> bool {
         !self.has_mixed_families && self.range_family == Some(key.family())
     }
-
     fn range_match_ids(
         &self,
         value: &MetadataValue,
@@ -108,7 +101,6 @@ impl KeyIndex {
         if !self.supports_range_key(&key) {
             return None;
         }
-
         let mut out = HashSet::new();
         match op {
             MetadataRangeOp::Gt => {
@@ -172,15 +164,12 @@ impl MetadataStore {
             indexes: HashMap::new(),
         }
     }
-
     pub fn len(&self) -> usize {
         self.entries.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-
     pub fn insert(&mut self, id: NodeId, entry: MetadataEntry) {
         if let Some(old_entry) = self.entries.get(&id) {
             for key in old_entry.keys() {
@@ -199,14 +188,11 @@ impl MetadataStore {
                     .insert(id, &value);
             }
         }
-
         self.entries.insert(id, entry);
     }
-
     pub fn get(&self, id: NodeId) -> Option<&MetadataEntry> {
         self.entries.get(&id)
     }
-
     pub fn remove(&mut self, id: NodeId) -> Option<MetadataEntry> {
         if let Some(entry) = self.entries.remove(&id) {
             for key in entry.keys() {
@@ -221,11 +207,9 @@ impl MetadataStore {
             None
         }
     }
-
     pub fn filter(&self, filter: &MetadataFilter) -> HashSet<NodeId> {
         self.filter_internal(filter)
     }
-
     fn filter_internal(&self, filter: &MetadataFilter) -> HashSet<NodeId> {
         match filter {
             MetadataFilter::Eq(key, value) => self
@@ -363,7 +347,6 @@ impl MetadataStore {
             _ => self.scan(filter),
         }
     }
-
     fn scan(&self, filter: &MetadataFilter) -> HashSet<NodeId> {
         self.entries
             .iter()
@@ -371,7 +354,6 @@ impl MetadataStore {
             .map(|(id, _)| *id)
             .collect()
     }
-
     fn with_other_values<'v>(
         &self,
         filter: &MetadataFilter,
@@ -410,49 +392,39 @@ impl Default for MetadataStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_metadata_entry() {
         let mut entry = MetadataEntry::new();
-        entry.insert("name", MetadataValue::String("test".to_string()));
+        entry.insert("name", MetadataValue::String("test".into()));
         entry.insert("count", MetadataValue::Integer(42));
         entry.insert("score", MetadataValue::Float(2.5));
         entry.insert("active", MetadataValue::Bool(true));
-
         assert_eq!(
             entry.get("name"),
-            Some(MetadataValue::String("test".to_string()))
+            Some(MetadataValue::String("test".into()))
         );
         assert_eq!(entry.get("count"), Some(MetadataValue::Integer(42)));
         assert!(entry.get("score").is_some());
         assert_eq!(entry.get("active"), Some(MetadataValue::Bool(true)));
         assert!(entry.get("nonexistent").is_none());
     }
-
     #[test]
     fn test_filter_eq() {
         let mut store = MetadataStore::new();
-
         let mut entry1 = MetadataEntry::new();
-        entry1.insert("type", MetadataValue::String("host".to_string()));
-
+        entry1.insert("type", MetadataValue::String("host".into()));
         let mut entry2 = MetadataEntry::new();
-        entry2.insert("type", MetadataValue::String("service".to_string()));
-
+        entry2.insert("type", MetadataValue::String("service".into()));
         store.insert(1, entry1);
         store.insert(2, entry2);
-
         let filter = MetadataFilter::eq("type", "host");
         let results = store.filter(&filter);
-
         assert_eq!(results.len(), 1);
         assert!(results.contains(&1));
     }
-
     #[test]
     fn test_filter_comparison() {
         let mut store = MetadataStore::new();
-
         for i in 0..10 {
             let mut entry = MetadataEntry::new();
             entry.insert("score", MetadataValue::Integer(i));
@@ -468,157 +440,118 @@ mod tests {
         let results = store.filter(&filter);
         assert_eq!(results.len(), 3);
     }
-
     #[test]
     fn test_filter_and() {
         let mut store = MetadataStore::new();
-
         let mut entry1 = MetadataEntry::new();
-        entry1.insert("type", MetadataValue::String("host".to_string()));
+        entry1.insert("type", MetadataValue::String("host".into()));
         entry1.insert("active", MetadataValue::Bool(true));
-
         let mut entry2 = MetadataEntry::new();
-        entry2.insert("type", MetadataValue::String("host".to_string()));
+        entry2.insert("type", MetadataValue::String("host".into()));
         entry2.insert("active", MetadataValue::Bool(false));
-
         let mut entry3 = MetadataEntry::new();
-        entry3.insert("type", MetadataValue::String("service".to_string()));
+        entry3.insert("type", MetadataValue::String("service".into()));
         entry3.insert("active", MetadataValue::Bool(true));
-
         store.insert(1, entry1);
         store.insert(2, entry2);
         store.insert(3, entry3);
-
         let filter = MetadataFilter::and(vec![
             MetadataFilter::eq("type", "host"),
             MetadataFilter::eq("active", true),
         ]);
         let results = store.filter(&filter);
-
         assert_eq!(results.len(), 1);
         assert!(results.contains(&1));
     }
-
     #[test]
     fn test_filter_or() {
         let mut store = MetadataStore::new();
-
         let mut entry1 = MetadataEntry::new();
-        entry1.insert("type", MetadataValue::String("host".to_string()));
-
+        entry1.insert("type", MetadataValue::String("host".into()));
         let mut entry2 = MetadataEntry::new();
-        entry2.insert("type", MetadataValue::String("service".to_string()));
-
+        entry2.insert("type", MetadataValue::String("service".into()));
         let mut entry3 = MetadataEntry::new();
-        entry3.insert("type", MetadataValue::String("network".to_string()));
-
+        entry3.insert("type", MetadataValue::String("network".into()));
         store.insert(1, entry1);
         store.insert(2, entry2);
         store.insert(3, entry3);
-
         let filter = MetadataFilter::or(vec![
             MetadataFilter::eq("type", "host"),
             MetadataFilter::eq("type", "service"),
         ]);
         let results = store.filter(&filter);
-
         assert_eq!(results.len(), 2);
         assert!(results.contains(&1));
         assert!(results.contains(&2));
     }
-
     #[test]
     fn test_filter_contains() {
         let mut store = MetadataStore::new();
-
         let mut entry1 = MetadataEntry::new();
         entry1.insert(
             "description",
-            MetadataValue::String("SSH vulnerability".to_string()),
+            MetadataValue::String("SSH vulnerability".into()),
         );
-
         let mut entry2 = MetadataEntry::new();
-        entry2.insert(
-            "description",
-            MetadataValue::String("HTTP server".to_string()),
-        );
-
+        entry2.insert("description", MetadataValue::String("HTTP server".into()));
         store.insert(1, entry1);
         store.insert(2, entry2);
-
         let filter =
             MetadataFilter::Contains("description".to_string(), "vulnerability".to_string());
         let results = store.filter(&filter);
-
         assert_eq!(results.len(), 1);
         assert!(results.contains(&1));
     }
-
     #[test]
     fn test_filter_in() {
         let mut store = MetadataStore::new();
-
         for i in 0..5 {
             let mut entry = MetadataEntry::new();
             entry.insert("id", MetadataValue::Integer(i));
             store.insert(i as u64, entry);
         }
-
         let filter = MetadataFilter::In(
             "id".to_string(),
             vec![MetadataValue::Integer(1), MetadataValue::Integer(3)],
         );
         let results = store.filter(&filter);
-
         assert_eq!(results.len(), 2);
         assert!(results.contains(&1));
         assert!(results.contains(&3));
     }
-
     #[test]
     fn test_remove_updates_index() {
         let mut store = MetadataStore::new();
-
         let mut entry = MetadataEntry::new();
-        entry.insert("type", MetadataValue::String("host".to_string()));
+        entry.insert("type", MetadataValue::String("host".into()));
         store.insert(1, entry);
-
         assert_eq!(store.filter(&MetadataFilter::eq("type", "host")).len(), 1);
-
         store.remove(1);
-
         assert_eq!(store.filter(&MetadataFilter::eq("type", "host")).len(), 0);
     }
-
     #[test]
     fn test_filter_float_eq_uses_canonical_index() {
         let mut store = MetadataStore::new();
-
         let mut entry1 = MetadataEntry::new();
         entry1.insert("score", MetadataValue::Float(1.5));
         store.insert(1, entry1);
-
         let mut entry2 = MetadataEntry::new();
         entry2.insert("score", MetadataValue::Float(2.5));
         store.insert(2, entry2);
-
         let results = store.filter(&MetadataFilter::eq("score", MetadataValue::Float(2.5)));
         assert_eq!(results, HashSet::from([2]));
     }
-
     #[test]
     fn test_filter_string_range_uses_ordered_index() {
         let mut store = MetadataStore::new();
-
         for (id, tier) in [(1, "alpha"), (2, "bravo"), (3, "delta")] {
             let mut entry = MetadataEntry::new();
             entry.insert("tier", MetadataValue::String(tier.to_string()));
             store.insert(id, entry);
         }
-
         let results = store.filter(&MetadataFilter::gte(
             "tier",
-            MetadataValue::String("bravo".to_string()),
+            MetadataValue::String("bravo".into()),
         ));
         assert_eq!(results, HashSet::from([2, 3]));
     }

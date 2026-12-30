@@ -13,7 +13,7 @@ fn open(path: &Path) -> RedDBRuntime {
             .with_memory_budget(256 * 1024 * 1024)
             .with_durability_mode(DurabilityMode::Strict),
     )
-    .expect("open")
+    .expect("")
 }
 
 fn run(db: &RedDBRuntime, connection: u64, sql: &str) {
@@ -26,22 +26,22 @@ fn ids(store: &UnifiedStore, collection: &str) -> Vec<EntityId> {
     let mut ids = Vec::new();
     store
         .get_collection(collection)
-        .expect("collection")
+        .expect("")
         .try_for_each_entity(usize::MAX, |entity| {
             ids.push(entity.id);
             true
         })
-        .expect("scan");
+        .expect("");
     ids
 }
 
 fn published_targets(store: &UnifiedStore, row: EntityId) -> Vec<EntityId> {
     let bytes = store.btree_indices.read()["links"]
         .get(&row.raw().to_be_bytes())
-        .expect("read published row")
-        .expect("published row");
-    let (entity, _) = UnifiedStore::deserialize_entity_record(&bytes, store.format_version())
-        .expect("decode published row");
+        .expect("")
+        .expect("");
+    let (entity, _) =
+        UnifiedStore::deserialize_entity_record(&bytes, store.format_version()).expect("");
     entity
         .cross_refs()
         .iter()
@@ -51,7 +51,7 @@ fn published_targets(store: &UnifiedStore, row: EntityId) -> Vec<EntityId> {
 
 fn checkpoint(db: &RedDBRuntime) -> Vec<String> {
     super::take_republished_collections();
-    db.checkpoint().expect("checkpoint");
+    db.checkpoint().expect("");
     super::take_republished_collections()
         .iter()
         .filter_map(|entry| entry.split(':').next().map(str::to_owned))
@@ -61,7 +61,7 @@ fn checkpoint(db: &RedDBRuntime) -> Vec<String> {
 #[test]
 fn a_hidden_node_costs_a_copy_only_of_the_collection_that_references_it() {
     for commits in [true, false] {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("hidden-refs.rdb");
         let db = open(&path);
         run(&db, WRITER, "CREATE TABLE quiet (v INTEGER)");
@@ -71,10 +71,9 @@ fn a_hidden_node_costs_a_copy_only_of_the_collection_that_references_it() {
         run(&db, WRITER, "INSERT INTO links (v) VALUES (7)");
         checkpoint(&db);
         checkpoint(&db);
-
         let store = db.db().store();
         run(&db, WRITER, "INSERT INTO links (v) VALUES (8)");
-        let row = *ids(&store, "links").iter().max().expect("new row");
+        let row = *ids(&store, "links").iter().max().expect("");
         run(&db, OTHER, "BEGIN");
         run(
             &db,
@@ -84,19 +83,16 @@ fn a_hidden_node_costs_a_copy_only_of_the_collection_that_references_it() {
         let node = ids(&store, "g")[0];
         store
             .add_cross_ref("links", row, "g", node, RefType::RelatedTo, 1.0)
-            .expect("reference the open node");
-
+            .expect("");
         let copied = checkpoint(&db);
-        assert!(copied.contains(&"links".to_owned()), "{copied:?}");
-        assert!(!copied.contains(&"quiet".to_owned()), "{copied:?}");
+        assert!(copied.contains(&"links".to_owned()));
+        assert!(!copied.contains(&"quiet".to_owned()));
         assert_eq!(published_targets(&store, row), Vec::<EntityId>::new());
-
         run(&db, OTHER, if commits { "COMMIT" } else { "ROLLBACK" });
         let copied = checkpoint(&db);
-        assert!(!copied.contains(&"quiet".to_owned()), "{copied:?}");
+        assert!(!copied.contains(&"quiet".to_owned()));
         let visible = if commits { vec![node] } else { Vec::new() };
         assert_eq!(published_targets(&store, row), visible);
-
         drop(store);
         drop(db);
         let db = open(&path);

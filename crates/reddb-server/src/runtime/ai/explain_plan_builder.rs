@@ -118,7 +118,7 @@ fn cost_value(c: EstimatedCost) -> Value {
 
 fn fusion_value(limit: u32, k: u32) -> Value {
     obj(vec![
-        ("algorithm", Value::String("rrf".to_string())),
+        ("algorithm", Value::String("rrf".into())),
         ("k_constant", Value::Number(k as f64)),
         ("limit", Value::Number(limit as f64)),
     ])
@@ -157,7 +157,6 @@ pub fn build(inputs: &Inputs<'_>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn provider_openai() -> ProviderSelection {
         ProviderSelection {
             name: "openai".to_string(),
@@ -166,7 +165,6 @@ mod tests {
             supports_seed: true,
         }
     }
-
     fn provider_anthropic() -> ProviderSelection {
         ProviderSelection {
             name: "anthropic".to_string(),
@@ -175,7 +173,6 @@ mod tests {
             supports_seed: false,
         }
     }
-
     fn default_buckets() -> Vec<BucketPlan> {
         vec![
             BucketPlan {
@@ -195,7 +192,6 @@ mod tests {
             },
         ]
     }
-
     fn fixture<'a>(
         provider: &'a ProviderSelection,
         retrieval: &'a [BucketPlan],
@@ -218,13 +214,12 @@ mod tests {
             },
         }
     }
-
     #[test]
     fn build_emits_pinned_top_level_keys() {
         let p = provider_openai();
         let b = default_buckets();
         let v = build(&fixture(&p, &b, &[], Determinism::default()));
-        let obj = v.as_object().expect("top-level object");
+        let obj = v.as_object().expect("");
         let keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
         assert_eq!(
             keys,
@@ -241,7 +236,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn build_is_deterministic_across_calls() {
         let p = provider_openai();
@@ -258,7 +252,6 @@ mod tests {
         let b2 = build(&fixture(&p, &b, &s, d));
         assert_eq!(a.to_string_compact(), b2.to_string_compact());
     }
-
     #[test]
     fn mode_serializes_as_lowercase_words() {
         let p = provider_openai();
@@ -272,7 +265,6 @@ mod tests {
         let v2 = build(&inp2);
         assert_eq!(v2.get("mode").and_then(|x| x.as_str()), Some("strict"));
     }
-
     #[test]
     fn determinism_omits_seed_when_provider_does_not_support_it() {
         let p = provider_anthropic();
@@ -286,7 +278,6 @@ mod tests {
         assert!(det.contains_key("temperature"));
         assert!(!det.contains_key("seed"));
     }
-
     #[test]
     fn determinism_omits_temperature_for_local_class_providers() {
         let p = ProviderSelection {
@@ -304,7 +295,6 @@ mod tests {
         let det = v.get("determinism").and_then(|x| x.as_object()).unwrap();
         assert!(det.is_empty());
     }
-
     #[test]
     fn seed_zero_is_preserved_distinct_from_none() {
         let p = provider_openai();
@@ -318,7 +308,6 @@ mod tests {
         assert!(det.contains_key("seed"));
         assert_eq!(det.get("seed").and_then(|x| x.as_u64()), Some(0));
     }
-
     #[test]
     fn retrieval_preserves_input_order_per_bucket() {
         let p = provider_openai();
@@ -331,7 +320,6 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["bm25", "vector", "graph"]);
     }
-
     #[test]
     fn retrieval_carries_per_bucket_min_score() {
         let p = provider_openai();
@@ -340,11 +328,10 @@ mod tests {
         let buckets = v.get("retrieval").and_then(|x| x.as_array()).unwrap();
         let vector = &buckets[1];
         let v_score = vector.get("min_score").and_then(|x| x.as_f64()).unwrap();
-        assert!((v_score - 0.7).abs() < 1e-6, "got {v_score}");
+        assert!((v_score - 0.7).abs() < 1e-6);
         let bm25 = &buckets[0];
         assert_eq!(bm25.get("min_score").and_then(|x| x.as_f64()), Some(0.0));
     }
-
     #[test]
     fn sources_emit_one_indexed_rank() {
         let p = provider_openai();
@@ -371,7 +358,6 @@ mod tests {
             .collect();
         assert_eq!(ranks, vec![1, 2, 3]);
     }
-
     #[test]
     fn sources_preserve_input_order() {
         let p = provider_openai();
@@ -394,7 +380,6 @@ mod tests {
             .collect();
         assert_eq!(urns, vec!["urn:z", "urn:a"]);
     }
-
     #[test]
     fn empty_sources_is_well_formed() {
         let p = provider_openai();
@@ -403,7 +388,6 @@ mod tests {
         let arr = v.get("sources").and_then(|x| x.as_array()).unwrap();
         assert!(arr.is_empty());
     }
-
     #[test]
     fn empty_retrieval_is_well_formed() {
         let p = provider_openai();
@@ -411,7 +395,6 @@ mod tests {
         let arr = v.get("retrieval").and_then(|x| x.as_array()).unwrap();
         assert!(arr.is_empty());
     }
-
     #[test]
     fn fusion_section_pins_rrf_and_k_constant() {
         let p = provider_openai();
@@ -425,7 +408,6 @@ mod tests {
         assert_eq!(fusion.get("k_constant").and_then(|x| x.as_u64()), Some(60));
         assert_eq!(fusion.get("limit").and_then(|x| x.as_u64()), Some(20));
     }
-
     #[test]
     fn provider_section_carries_capability_flags() {
         let p = provider_anthropic();
@@ -442,7 +424,6 @@ mod tests {
             Some(false)
         );
     }
-
     #[test]
     fn estimated_cost_pins_keys_and_values() {
         let p = provider_openai();
@@ -457,7 +438,6 @@ mod tests {
             Some(1024)
         );
     }
-
     #[test]
     fn question_is_passed_through_verbatim() {
         let p = provider_openai();
@@ -468,7 +448,6 @@ mod tests {
         let v = build(&inp);
         assert_eq!(v.get("question").and_then(|x| x.as_str()), Some(q));
     }
-
     #[test]
     fn depth_is_pass_through_u32() {
         let p = provider_openai();

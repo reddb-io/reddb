@@ -2,7 +2,6 @@ import { RedDBError } from './protocol.js'
 import { classifyNdjsonFrame, splitLines } from './core/ndjson.js'
 import { normalizeQueryResult } from './core/result.js'
 import { normalizeExactNumbers, serializeJsonValue } from './core/serialization.js'
-
 export class HttpRpcClient {
   constructor({ baseUrl, token, readOnly = false }) {
     if (typeof baseUrl !== 'string' || baseUrl.length === 0) {
@@ -12,14 +11,11 @@ export class HttpRpcClient {
     this.token = token ?? null
     this.readOnly = readOnly === true
   }
-
   setToken(token) {
     this.token = token
   }
-
   async close() {
   }
-
   async call(method, params = {}) {
     const route = ROUTES[method]
     if (!route) {
@@ -38,7 +34,6 @@ export class HttpRpcClient {
     }
     return parseResponse(response)
   }
-
   attachAuth(init) {
     const headers = new Headers(init.headers || {})
     if (this.token && !headers.has('authorization')) {
@@ -52,7 +47,6 @@ export class HttpRpcClient {
     }
     return { ...init, headers }
   }
-
   authHeaders(extra = {}) {
     const headers = new Headers(extra)
     if (this.token && !headers.has('authorization')) {
@@ -63,7 +57,6 @@ export class HttpRpcClient {
     }
     return headers
   }
-
   async streamSelect({ sql, cursor, signal } = {}) {
     const controller = new AbortController()
     linkSignal(signal, controller)
@@ -94,7 +87,6 @@ export class HttpRpcClient {
       },
     }
   }
-
   async streamInput({ target, columns, signal } = {}) {
     const controller = new AbortController()
     linkSignal(signal, controller)
@@ -108,7 +100,6 @@ export class HttpRpcClient {
       signal: controller.signal,
     })
     fetchPromise.catch(() => {})
-
     let opened = false
     let cols = Array.isArray(columns) && columns.length > 0 ? columns.slice() : null
     const encodeLine = (obj) => writer.write(`${JSON.stringify(serializeJsonValue(obj))}\n`)
@@ -126,7 +117,6 @@ export class HttpRpcClient {
         await writer.write(`${JSON.stringify({ open: { target, columns: cols } })}\n`)
       opened = true
     }
-
     return {
       async write(row) {
         await ensureOpen(row)
@@ -149,7 +139,6 @@ export class HttpRpcClient {
     }
   }
 }
-
 function linkSignal(signal, controller) {
   if (!signal) return
   if (signal.aborted) {
@@ -158,7 +147,6 @@ function linkSignal(signal, controller) {
   }
   signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true })
 }
-
 async function throwHttpStreamRefusal(response) {
   const text = await response.text().catch(() => '')
   let body = null
@@ -174,7 +162,6 @@ async function throwHttpStreamRefusal(response) {
     body?.error || body?.message || `stream refused with status ${response.status}`
   throw new RedDBError(code, message, body)
 }
-
 async function* ndjsonFrameIterator(reader, controller) {
   const decoder = new TextDecoder()
   let buffer = ''
@@ -197,7 +184,6 @@ async function* ndjsonFrameIterator(reader, controller) {
     controller.abort()
   }
 }
-
 async function readInputTerminal(response) {
   const text = await response.text()
   if (!response.ok) {
@@ -222,7 +208,6 @@ async function readInputTerminal(response) {
   }
   return end
 }
-
 async function parseResponse(response, { envelope = false } = {}) {
   const text = await response.text()
   let body = null
@@ -255,7 +240,6 @@ async function parseResponse(response, { envelope = false } = {}) {
   }
   return normalizeExactNumbers(body)
 }
-
 const ROUTES = {
   topology: (base, { transport = new URL(base).protocol.slice(0, -1) }) => ({
     url: `${base}/v1/topology?transport=${encodeURIComponent(transport)}`,

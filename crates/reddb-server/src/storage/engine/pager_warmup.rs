@@ -148,7 +148,6 @@ pub(crate) fn encode_warmup_manifest(
     if clean.len() > MAX_WARMUP_MANIFEST_PAGES {
         clean.truncate(MAX_WARMUP_MANIFEST_PAGES);
     }
-
     let flags: u16 = if encrypted { 1 } else { 0 };
     let total_len = WARMUP_MANIFEST_HEADER_LEN + clean.len() * 4 + WARMUP_MANIFEST_CRC_LEN;
     let mut buf = Vec::with_capacity(total_len);
@@ -205,7 +204,6 @@ pub(crate) fn decode_warmup_manifest(bytes: &[u8]) -> Result<Vec<u32>, WarmupDec
     if bytes.len() != expected_len {
         return Err(WarmupDecodeError::LengthMismatch);
     }
-
     let payload_end = bytes.len() - WARMUP_MANIFEST_CRC_LEN;
     let stored_crc = u32::from_le_bytes([
         bytes[payload_end],
@@ -217,7 +215,6 @@ pub(crate) fn decode_warmup_manifest(bytes: &[u8]) -> Result<Vec<u32>, WarmupDec
     if stored_crc != computed_crc {
         return Err(WarmupDecodeError::ChecksumMismatch);
     }
-
     let mut page_ids = Vec::with_capacity(entry_count);
     let mut prev: Option<u32> = None;
     for chunk in bytes[WARMUP_MANIFEST_HEADER_LEN..payload_end].chunks_exact(4) {
@@ -238,7 +235,6 @@ pub(crate) fn write_warmup_manifest_atomic(db_path: &Path, bytes: &[u8]) -> std:
     let mut tmp_os = dest.as_os_str().to_os_string();
     tmp_os.push(format!(".tmp.{}.{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp_os);
-
     let mut f = fs::File::create(&tmp)?;
     f.write_all(bytes)?;
     f.flush()?;
@@ -281,11 +277,10 @@ mod tests {
     use super::*;
     use crate::storage::engine::page::PageType;
     use crate::storage::engine::pager::{Pager, PagerConfig};
-
     #[test]
     fn codec_round_trips_and_rejects_corrupt_truncated_and_unsorted_manifests() {
         let encoded = encode_warmup_manifest(500, false, &[120, 70, 90, 70, 3, 600, 88]);
-        let decoded = decode_warmup_manifest(&encoded).expect("valid manifest");
+        let decoded = decode_warmup_manifest(&encoded).expect("");
         assert_eq!(decoded, vec![70, 88, 90, 120]);
         let mut flipped = encoded.clone();
         flipped[25] ^= 0x01;
@@ -316,13 +311,11 @@ mod tests {
             Err(WarmupDecodeError::UnsortedOrOutOfRange)
         );
     }
-
     #[test]
     fn pager_persists_hot_manifest_prewarms_cold_open_and_survives_corruption_and_rollback() {
         let _lock = warmup_manifest_override_lock();
-        let dir = tempfile::tempdir().expect("warmup tempdir");
+        let dir = tempfile::tempdir().expect("");
         let db_path = dir.path().join("serverless-warmup.rdb");
-
         let mut allocated = Vec::new();
         {
             let pager = Pager::open(
@@ -332,20 +325,20 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("create pager");
+            .expect("");
             for i in 0..24u64 {
-                let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("alloc");
+                let mut page = pager.allocate_page(PageType::BTreeLeaf).expect("");
                 let id = page.page_id();
                 page.content_mut()[..8].copy_from_slice(&i.to_le_bytes());
-                pager.write_page(id, page).expect("write");
+                pager.write_page(id, page).expect("");
                 allocated.push(id);
             }
-            pager.sync().expect("sync writes");
+            pager.sync().expect("");
             for &id in &allocated[..10] {
-                let _ = pager.read_page(id).expect("warm read");
+                let _ = pager.read_page(id).expect("");
             }
             let saved = pager.persist_warmup_manifest();
-            assert!(saved >= 10, "expected >= 10 hot pages saved, got {saved}");
+            assert!(saved >= 10);
         }
         assert!(warmup_manifest_path(&db_path).exists());
         let before = warmup_manifest_stats_snapshot();
@@ -358,25 +351,21 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("cold reopen with warmup manifest");
+            .expect("");
             let after = warmup_manifest_stats_snapshot();
             assert!(after.loads_total > before.loads_total);
             assert!(after.pages_prewarmed_total >= before.pages_prewarmed_total + 10);
             assert!(after.bytes_prewarmed_total > before.bytes_prewarmed_total);
             for (idx, &id) in allocated[..10].iter().enumerate() {
-                let (page, was_hit) = reopened.read_page_observed(id).expect("prewarmed read");
-                assert!(
-                    was_hit,
-                    "expected hot page {id} (idx {idx}) to be pre-warmed in PageCache on cold open"
-                );
+                let (page, was_hit) = reopened.read_page_observed(id).expect("");
+                assert!(was_hit);
                 assert_eq!(
                     u64::from_le_bytes(page.content()[..8].try_into().unwrap()),
                     idx as u64
                 );
             }
         }
-        fs::write(warmup_manifest_path(&db_path), b"CORRUPTED_WARMUP_GARBAGE")
-            .expect("corrupt manifest");
+        fs::write(warmup_manifest_path(&db_path), b"CORRUPTED_WARMUP_GARBAGE").expect("");
         let pre_corrupt = warmup_manifest_stats_snapshot();
         {
             let reopened = Pager::open(
@@ -388,19 +377,19 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("open must succeed despite corrupt warmup manifest");
+            .expect("");
             assert!(
                 warmup_manifest_stats_snapshot().corrupt_fallbacks_total
                     > pre_corrupt.corrupt_fallbacks_total
             );
-            let page = reopened.read_page(allocated[0]).expect("fallback read");
+            let page = reopened.read_page(allocated[0]).expect("");
             assert_eq!(
                 u64::from_le_bytes(page.content()[..8].try_into().unwrap()),
                 0
             );
         }
         let valid_bytes = encode_warmup_manifest(500, false, &allocated[..10]);
-        write_warmup_manifest_atomic(&db_path, &valid_bytes).expect("restore valid manifest");
+        write_warmup_manifest_atomic(&db_path, &valid_bytes).expect("");
         {
             let _off = ScopedWarmupManifestOverride::force(false);
             let snap_pre = warmup_manifest_stats_snapshot();
@@ -413,11 +402,9 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("open with rollback switch");
-            let (_, was_hit) = reopened
-                .read_page_observed(allocated[0])
-                .expect("cold read");
-            assert!(!was_hit, "rollback switch must skip cold pre-warm");
+            .expect("");
+            let (_, was_hit) = reopened.read_page_observed(allocated[0]).expect("");
+            assert!(!was_hit);
             assert_eq!(reopened.persist_warmup_manifest(), 0);
             let snap_post = warmup_manifest_stats_snapshot();
             assert_eq!(snap_post.loads_total, snap_pre.loads_total);

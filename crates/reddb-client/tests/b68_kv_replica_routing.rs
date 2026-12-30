@@ -40,12 +40,12 @@ fn wire_reply(frame: Frame, node: &str, topology: &Topology) -> Frame {
                 "records": [{ "node": node }],
                 "affected": 0,
             }))
-            .expect("query result JSON"),
+            .expect(""),
         ),
         MessageKind::Bye => (MessageKind::Bye, Vec::new()),
-        other => panic!("unexpected mock RedWire request {other:?}"),
+        other => panic!("{other:?}"),
     };
-    redwire::build_reply_frame(frame.correlation_id, kind, payload).expect("mock frame")
+    redwire::build_reply_frame(frame.correlation_id, kind, payload).expect("")
 }
 
 async fn serve_wire<S>(
@@ -103,7 +103,7 @@ async fn serve_http<S>(
         }
         request.push(byte[0]);
     }
-    let headers = String::from_utf8(request).expect("HTTP headers");
+    let headers = String::from_utf8(request).expect("");
     let length = headers
         .lines()
         .find_map(|line| {
@@ -149,13 +149,8 @@ async fn start_counted_node(
     topology: Membership,
     drop_kv_put: bool,
 ) -> (String, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("test listener");
-    let address = format!(
-        "{protocol}://{}",
-        listener.local_addr().expect("listener address")
-    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let address = format!("{protocol}://{}", listener.local_addr().expect(""));
     let protocol = protocol.to_string();
     let queries = Arc::new(AtomicU64::new(0));
     let counter = Arc::clone(&queries);
@@ -178,7 +173,7 @@ async fn start_counted_node(
 fn node_label(result: &reddb_client::QueryResult) -> String {
     match &result.rows[0][0].1 {
         ValueOut::String(s) => s.clone(),
-        other => panic!("unexpected node column value: {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -203,7 +198,6 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
             start_counted_node(protocol, "r3", Arc::clone(&topology), false).await;
         let (r4_rebootstrap, r4_q, r4_task) =
             start_counted_node(protocol, "r4", Arc::clone(&topology), false).await;
-
         {
             let mut membership = topology.write().await;
             membership.primary.addr = primary.clone();
@@ -240,8 +234,7 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
                 rebootstrapping: true,
             });
         }
-
-        let mut uri = url::Url::parse(&primary).expect("test URI");
+        let mut uri = url::Url::parse(&primary).expect("");
         uri.query_pairs_mut().append_pair("token", "test-token");
         let db = Reddb::connect(uri.as_str()).await.expect(protocol);
         let bounded = QueryOptions::bounded_staleness(Duration::from_millis(50));
@@ -260,25 +253,19 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
                 let res = db
                     .query_with_options(sql, bounded.clone())
                     .await
-                    .unwrap_or_else(|e| panic!("{protocol} round {round} failed for {sql}: {e}"));
+                    .unwrap_or_else(|e| panic!("{protocol} {round} {sql} {e}"));
                 let node = node_label(&res);
-                assert!(
-                    node == "r1" || node == "r2",
-                    "{protocol}: expected eligible replica r1/r2 for `{sql}`, got {node}"
-                );
+                assert!(node == "r1" || node == "r2");
                 seq.push(node);
             }
         }
-        assert_eq!(primary_q.load(Ordering::SeqCst), 0, "{protocol}");
-        assert_eq!(r3_q.load(Ordering::SeqCst), 0, "{protocol}");
-        assert_eq!(r4_q.load(Ordering::SeqCst), 0, "{protocol}");
+        assert_eq!(primary_q.load(Ordering::SeqCst), 0);
+        assert_eq!(r3_q.load(Ordering::SeqCst), 0);
+        assert_eq!(r4_q.load(Ordering::SeqCst), 0);
         let c1 = r1_q.load(Ordering::SeqCst);
         let c2 = r2_q.load(Ordering::SeqCst);
-        assert_eq!(c1 + c2, 84, "{protocol}");
-        assert!(
-            c1 >= 6 && c2 >= 6,
-            "{protocol}: B-61 smooth weighted RR must spread KV reads across r1 & r2 (r1={c1}, r2={c2})"
-        );
+        assert_eq!(c1 + c2, 84);
+        assert!(c1 >= 6 && c2 >= 6);
         let mut last = String::new();
         let mut run = 0usize;
         let mut max_run = 0usize;
@@ -287,21 +274,15 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
             last = node.clone();
             max_run = max_run.max(run);
         }
-        assert!(
-            max_run <= 20,
-            "{protocol}: smooth RR must avoid long burst runs (max_run={max_run}, r1={c1}, r2={c2})"
-        );
+        assert!(max_run <= 20);
         let before_primary = primary_q.load(Ordering::SeqCst);
         for sql in ["KV GET bench_kv.k1", "KV LIST bench_kv LIMIT 5"] {
             let res = db
                 .query_with_options(sql, QueryOptions::local())
                 .await
-                .expect("eventual kv read");
+                .expect("");
             let node = node_label(&res);
-            assert!(
-                matches!(node.as_str(), "r1" | "r2" | "r3"),
-                "{protocol}: eventual KV read must hit healthy non-rebootstrapping replica, got {node}"
-            );
+            assert!(matches!(node.as_str(), "r1" | "r2" | "r3"));
         }
         assert_eq!(primary_q.load(Ordering::SeqCst), before_primary);
         assert_eq!(r4_q.load(Ordering::SeqCst), 0);
@@ -309,21 +290,13 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
         let r2_before = r2_q.load(Ordering::SeqCst);
         let r3_before = r3_q.load(Ordering::SeqCst);
         for sql in ["KV GET bench_kv.k1", "KV LIST bench_kv LIMIT 5"] {
-            let default_res = db.query(sql).await.expect("default query");
-            assert_eq!(
-                node_label(&default_res),
-                "primary",
-                "{protocol} default `{sql}`"
-            );
+            let default_res = db.query(sql).await.expect("");
+            assert_eq!(node_label(&default_res), "primary");
             let strong_res = db
                 .query_with_options(sql, QueryOptions::strong())
                 .await
-                .expect("strong query");
-            assert_eq!(
-                node_label(&strong_res),
-                "primary",
-                "{protocol} strong `{sql}`"
-            );
+                .expect("");
+            assert_eq!(node_label(&strong_res), "primary");
         }
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
@@ -362,25 +335,21 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
             let res = db
                 .query_with_options(sql, QueryOptions::local())
                 .await
-                .unwrap_or_else(|e| panic!("{protocol} fail-closed `{sql}` error: {e}"));
-            assert_eq!(
-                node_label(&res),
-                "primary",
-                "{protocol}: `{sql}` must fail closed to primary even under Eventual"
-            );
+                .unwrap_or_else(|e| panic!("{protocol} {sql} {e}"));
+            assert_eq!(node_label(&res), "primary");
         }
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
         assert_eq!(r3_q.load(Ordering::SeqCst), r3_before);
-        db.query("BEGIN").await.expect("begin");
+        db.query("BEGIN").await.expect("");
         for sql in ["KV GET bench_kv.k1", "KV LIST bench_kv LIMIT 5"] {
             let res = db
                 .query_with_options(sql, QueryOptions::local())
                 .await
-                .expect("in-txn kv read");
-            assert_eq!(node_label(&res), "primary", "{protocol} in-txn `{sql}`");
+                .expect("");
+            assert_eq!(node_label(&res), "primary");
         }
-        db.query("ROLLBACK").await.expect("rollback");
+        db.query("ROLLBACK").await.expect("");
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
         assert_eq!(r3_q.load(Ordering::SeqCst), r3_before);
@@ -395,30 +364,20 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
                 )
                 .await
                 .expect_err("non-grpc causal must fail closed");
-            assert_eq!(
-                err.code,
-                ErrorCode::ConsistencyUnsupported,
-                "{protocol} `{sql}`"
-            );
+            assert_eq!(err.code, ErrorCode::ConsistencyUnsupported);
         }
-        let mut force_uri = url::Url::parse(&primary).expect("force URI");
+        let mut force_uri = url::Url::parse(&primary).expect("");
         force_uri
             .query_pairs_mut()
             .append_pair("token", "test-token");
         force_uri.query_pairs_mut().append_pair("route", "primary");
-        let pinned = Reddb::connect(force_uri.as_str())
-            .await
-            .expect("connect force primary");
+        let pinned = Reddb::connect(force_uri.as_str()).await.expect("");
         for sql in ["KV GET bench_kv.k1", "KV LIST bench_kv LIMIT 5"] {
             let res = pinned
                 .query_with_options(sql, QueryOptions::local())
                 .await
-                .expect("force-primary kv read");
-            assert_eq!(
-                node_label(&res),
-                "primary",
-                "{protocol} route=primary `{sql}`"
-            );
+                .expect("");
+            assert_eq!(node_label(&res), "primary");
         }
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
@@ -429,14 +388,13 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
                 QueryOptions::local(),
             )
             .await
-            .expect("multi-statement stays on primary");
-        assert_eq!(node_label(&multi), "primary", "{protocol} multi-statement");
+            .expect("");
+        assert_eq!(node_label(&multi), "primary");
         assert_eq!(r1_q.load(Ordering::SeqCst), r1_before);
         assert_eq!(r2_q.load(Ordering::SeqCst), r2_before);
         assert_eq!(r3_q.load(Ordering::SeqCst), r3_before);
-
-        pinned.close().await.expect("close pinned");
-        db.close().await.expect("close db");
+        pinned.close().await.expect("");
+        db.close().await.expect("");
         let drop_topo = Arc::new(RwLock::new(Topology {
             epoch: 1,
             primary: Endpoint {
@@ -460,29 +418,19 @@ async fn b68_kv_get_and_list_route_to_replicas_with_smooth_rr_and_fail_closed_co
                 ..Default::default()
             });
         }
-        let mut drop_uri = url::Url::parse(&drop_primary).expect("drop URI");
+        let mut drop_uri = url::Url::parse(&drop_primary).expect("");
         drop_uri
             .query_pairs_mut()
             .append_pair("token", "test-token");
-        let drop_db = Reddb::connect(drop_uri.as_str())
-            .await
-            .expect("connect drop");
+        let drop_db = Reddb::connect(drop_uri.as_str()).await.expect("");
         let err = drop_db
             .query_with_options("KV PUT bench_kv.k1 = 'v1'", QueryOptions::local())
             .await
             .expect_err("dropped KV PUT must return error without retry");
-        assert!(
-            matches!(err.code, ErrorCode::Network | ErrorCode::IoError),
-            "{protocol}: expected Network/IoError, got {err:?}"
-        );
-        assert_eq!(
-            drop_primary_q.load(Ordering::SeqCst),
-            1,
-            "{protocol}: KV PUT must never be retried"
-        );
-        assert_eq!(drop_replica_q.load(Ordering::SeqCst), 0, "{protocol}");
-        drop_db.close().await.expect("close drop_db");
-
+        assert!(matches!(err.code, ErrorCode::Network | ErrorCode::IoError));
+        assert_eq!(drop_primary_q.load(Ordering::SeqCst), 1);
+        assert_eq!(drop_replica_q.load(Ordering::SeqCst), 0);
+        drop_db.close().await.expect("");
         drop_primary_task.abort();
         drop_replica_task.abort();
         primary_task.abort();
@@ -521,7 +469,6 @@ impl GrpcNodeState {
             topology_bytes: Mutex::new(Vec::new()),
         })
     }
-
     fn set_topology(&self, topo: &Topology) {
         *self.topology_bytes.lock().unwrap() = encode_topology(topo);
     }
@@ -566,7 +513,6 @@ impl RedDb for B68GrpcMock {
     type StreamWalBidiStream = ::core::pin::Pin<
         Box<dyn tokio_stream::Stream<Item = Result<WalStreamChunk, Status>> + Send + 'static>,
     >;
-
     async fn kv_watch(
         &self,
         _request: Request<KvWatchRequest>,
@@ -575,7 +521,6 @@ impl RedDb for B68GrpcMock {
             std::iter::empty::<Result<KvWatchEvent, Status>>(),
         ))))
     }
-
     async fn ask_stream(
         &self,
         _request: Request<AskRequest>,
@@ -584,21 +529,18 @@ impl RedDb for B68GrpcMock {
             std::iter::empty::<Result<AskStreamEvent, Status>>(),
         ))))
     }
-
     async fn stream_wal_records(
         &self,
         _request: Request<WalStreamRequest>,
     ) -> Result<Response<Self::StreamWalRecordsStream>, Status> {
         Err(Status::unimplemented("mock"))
     }
-
     async fn stream_wal_bidi(
         &self,
         _request: Request<tonic::Streaming<WalStreamBidiRequest>>,
     ) -> Result<Response<Self::StreamWalBidiStream>, Status> {
         Err(Status::unimplemented("mock"))
     }
-
     async fn query(&self, request: Request<QueryRequest>) -> Result<Response<QueryReply>, Status> {
         let req = request.into_inner();
         self.state.plain_queries.fetch_add(1, Ordering::SeqCst);
@@ -620,7 +562,6 @@ impl RedDb for B68GrpcMock {
             affected_rows: 0,
         }))
     }
-
     async fn query_causal(
         &self,
         request: Request<CausalQueryRequest>,
@@ -634,7 +575,6 @@ impl RedDb for B68GrpcMock {
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         *self.state.last_sql.lock().unwrap() = Some(query.query);
         *self.state.last_bookmark.lock().unwrap() = Some(req.bookmark.clone());
-
         if self.state.rebootstrapping.load(Ordering::SeqCst) {
             return Err(Status::internal("node is re-bootstrapping"));
         }
@@ -656,7 +596,6 @@ impl RedDb for B68GrpcMock {
                 applied
             )));
         }
-
         Ok(Response::new(CausalQueryReply {
             query: Some(QueryReply {
                 ok: true,
@@ -678,14 +617,12 @@ impl RedDb for B68GrpcMock {
             execution_us: 1,
         }))
     }
-
     async fn batch_insert(
         &self,
         _request: Request<tonic::Streaming<BatchInsertChunk>>,
     ) -> Result<Response<BatchInsertReply>, Status> {
         Ok(Response::new(BatchInsertReply { ok: true, count: 0 }))
     }
-
     async fn topology(
         &self,
         _request: Request<TopologyRequest>,
@@ -698,7 +635,6 @@ impl RedDb for B68GrpcMock {
             topology_bytes: bytes,
         }))
     }
-
     stub_grpc!(create_row, JsonCreateRequest, EntityReply);
     stub_grpc!(create_row_typed, TypedCreateRowRequest, EntityReply);
     stub_grpc!(bulk_create_rows, JsonBulkCreateRequest, BulkEntityReply);
@@ -861,10 +797,8 @@ impl RedDb for B68GrpcMock {
 async fn spawn_grpc_mock(
     state: Arc<GrpcNodeState>,
 ) -> (SocketAddr, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind grpc listener");
-    let addr = listener.local_addr().expect("grpc local addr");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let addr = listener.local_addr().expect("");
     let incoming = TcpListenerStream::new(listener);
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
@@ -884,11 +818,9 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
     let primary = GrpcNodeState::new("primary", true, 3, 150);
     let r1 = GrpcNodeState::new("r1", false, 3, 120);
     let r2_lagging = GrpcNodeState::new("r2", false, 3, 50);
-
     let (p_addr, p_stop, p_handle) = spawn_grpc_mock(Arc::clone(&primary)).await;
     let (r1_addr, r1_stop, r1_handle) = spawn_grpc_mock(Arc::clone(&r1)).await;
     let (r2_addr, r2_stop, r2_handle) = spawn_grpc_mock(Arc::clone(&r2_lagging)).await;
-
     let topo = Topology {
         epoch: 3,
         primary: Endpoint {
@@ -917,10 +849,7 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
     primary.set_topology(&topo);
     r1.set_topology(&topo);
     r2_lagging.set_topology(&topo);
-
-    let db = Reddb::connect(&format!("grpc://{p_addr}"))
-        .await
-        .expect("connect grpc");
+    let db = Reddb::connect(&format!("grpc://{p_addr}")).await.expect("");
     let bookmark = CausalBookmark::new(3, 100);
     let causal_opts = QueryOptions::causal(
         bookmark,
@@ -934,8 +863,8 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
         let res = db
             .query_with_options(sql, causal_opts.clone())
             .await
-            .unwrap_or_else(|e| panic!("causal `{sql}` failed: {e}"));
-        assert_eq!(node_label(&res), "r1", "expected caught-up r1 for `{sql}`");
+            .unwrap_or_else(|e| panic!("{sql} {e}"));
+        assert_eq!(node_label(&res), "r1");
         assert_eq!(
             r1.last_bookmark.lock().unwrap().as_deref(),
             Some(bookmark.encode().as_str())
@@ -954,10 +883,7 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
         .query_with_options("KV GET bench_kv.k000001", stale_term_opts)
         .await
         .expect_err("stale term causal KV GET must fail closed");
-    assert!(
-        err.message.contains("term mismatch"),
-        "expected term mismatch error, got {err:?}"
-    );
+    assert!(err.message.contains("term mismatch"));
     let future_lsn_opts = QueryOptions::causal(
         CausalBookmark::new(3, 200),
         CausalReadOptions::with_deadline(Duration::from_millis(100))
@@ -967,22 +893,18 @@ async fn b68_kv_get_and_list_causal_enforces_b60_term_and_lsn_fail_closed() {
         .query_with_options("KV LIST bench_kv LIMIT 10", future_lsn_opts)
         .await
         .expect_err("future LSN causal KV LIST must fail closed");
-    assert!(
-        err.message.contains("timed out") || err.message.contains("target lsn"),
-        "expected causal deadline error, got {err:?}"
-    );
+    assert!(err.message.contains("timed out") || err.message.contains("target lsn"));
     let primary_before = primary.causal_queries.load(Ordering::SeqCst);
     let res = db
         .query_with_options("KV PUT bench_kv.k1 = 'v1'", causal_opts)
         .await
-        .expect("KV PUT stays on primary");
+        .expect("");
     assert_eq!(node_label(&res), "primary");
     assert_eq!(
         primary.causal_queries.load(Ordering::SeqCst),
         primary_before + 1
     );
-
-    db.close().await.expect("close grpc db");
+    db.close().await.expect("");
     let _ = p_stop.send(());
     let _ = r1_stop.send(());
     let _ = r2_stop.send(());

@@ -6,7 +6,6 @@ import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { connect } from '../drivers/js-client/src/index.js'
-
 const binary = process.env.RED_BIN
 assert.ok(binary, 'RED_BIN must identify the built RedDB server')
 const directory = await mkdtemp(join(tmpdir(), 'reddb-remote-cache-'))

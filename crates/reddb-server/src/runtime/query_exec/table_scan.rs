@@ -238,12 +238,10 @@ fn attempt(
     let morsel_plan = rt
         .auto_tuning_plan()
         .morsel_execution_plan(manifest.rows, rt.hardware_governor().mode());
-
     if !cfg!(target_family = "wasm") && morsel_plan.workers > 1 && total_groups >= 2 {
         #[cfg(not(target_family = "wasm"))]
         {
             use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
             struct WorkerAccum {
                 sums: Vec<i128>,
                 sum_agg_counts: Vec<u64>,
@@ -254,7 +252,6 @@ fn attempt(
                 skipped: usize,
                 columns: BTreeMap<String, (usize, usize)>,
             }
-
             let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
             if cancel.check().is_err() {
                 return None;
@@ -265,7 +262,6 @@ fn attempt(
             let sum_slots = state.sum_slot_count();
             let sum_count_slots = state.sum_agg_counts.len();
             let count_only_slots = state.count_only.len();
-
             let worker_results: Vec<Option<WorkerAccum>> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(active_workers);
                 for _ in 0..active_workers {
@@ -365,7 +361,6 @@ fn attempt(
                     })
                     .collect()
             });
-
             if failed.load(Ordering::Acquire) {
                 return None;
             }
@@ -400,7 +395,6 @@ fn attempt(
             return Some(state);
         }
     }
-
     let mut selected = vec![true; BATCH_SIZE];
     'group: for group in 0..total_groups {
         crate::runtime::query_budget::charge(0).ok()?;

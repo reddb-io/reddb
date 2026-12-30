@@ -98,7 +98,6 @@ pub fn try_aggregate_projection_result_with_host<H: AggregateHost>(
     if !is_aggregate_function(func_name) {
         return Ok(None);
     }
-
     let slot_key = aggregate_storage_key_for(func_name, args);
     let col_name = match aggregate_argument_key(args) {
         Some(name) => name,
@@ -110,7 +109,6 @@ pub fn try_aggregate_projection_result_with_host<H: AggregateHost>(
         .map_or((args.as_slice(), None), |(inputs, filter)| {
             (inputs, Some(filter))
         });
-
     let Some(result_value) = (match func_name {
         "COUNT" => {
             if col_name == "*" && filter.is_none() {
@@ -341,7 +339,6 @@ pub fn try_aggregate_projection_result_with_host<H: AggregateHost>(
     }) else {
         return Ok(None);
     };
-
     Ok(Some((result_name, result_value)))
 }
 
@@ -388,7 +385,6 @@ pub fn aggregate_output_name(
         }
         return invocation;
     }
-
     if column_name == "*" {
         format!("{}(*)", func_name.to_lowercase())
     } else {
@@ -689,7 +685,6 @@ impl CompiledAggPlan {
         let mut sum_count_needs_sq: Vec<bool> = Vec::new();
         let mut histogram_state_templates: Vec<HistogramSlotState> = Vec::new();
         let mut histogram_merge_templates: Vec<HistogramSlotState> = Vec::new();
-
         for proj in projections {
             let Projection::Function(func, args) = proj else {
                 proj_slots.push(ProjSlot::CountStar);
@@ -697,7 +692,6 @@ impl CompiledAggPlan {
             };
             let func_name = base_function_name(func);
             let col_name = aggregate_argument_key(args).unwrap_or_default();
-
             if func_name == "COUNT"
                 && col_name == "*"
                 && aggregate_filter_projection(args).is_none()
@@ -705,12 +699,10 @@ impl CompiledAggPlan {
                 proj_slots.push(ProjSlot::CountStar);
                 continue;
             }
-
             let Some(group) = func_storage_group(func_name) else {
                 proj_slots.push(ProjSlot::CountStar);
                 continue;
             };
-
             let key = (group, aggregate_storage_key_for(func_name, args));
             let mut fresh = false;
             let idx = *slot_key_to_idx.entry(key).or_insert_with(|| {
@@ -732,12 +724,10 @@ impl CompiledAggPlan {
             {
                 sum_count_needs_sq[idx] = true;
             }
-
             if !fresh {
                 proj_slots.push(ProjSlot::Shared);
                 continue;
             }
-
             let ps = match group {
                 AggStorageGroup::SumCount => {
                     if func_name == "STDDEV" || func_name == "VARIANCE" {
@@ -773,7 +763,6 @@ impl CompiledAggPlan {
                 }
             }
         }
-
         Some(CompiledAggPlan {
             proj_slots,
             n_sum_count: counters[0],
@@ -797,7 +786,6 @@ impl CompiledAggPlan {
             result_slot_map: slot_key_to_idx,
         })
     }
-
     pub fn first_histogram_error(&self) -> Option<&str> {
         self.histogram_state_templates
             .iter()
@@ -807,32 +795,26 @@ impl CompiledAggPlan {
                 _ => None,
             })
     }
-
     fn slot_for(&self, group: AggStorageGroup, argument_key: &str) -> Option<usize> {
         self.result_slot_map
             .get(&(group, argument_key.to_string()))
             .copied()
     }
-
     pub fn sum_count_slot(&self, arguments: &[Projection]) -> Option<usize> {
         self.slot_for(AggStorageGroup::SumCount, &aggregate_storage_key(arguments))
     }
-
     pub fn count_slot(&self, arguments: &[Projection]) -> Option<usize> {
         self.slot_for(AggStorageGroup::Count, &aggregate_storage_key(arguments))
     }
-
     pub fn sum_distinct_slot(&self, arguments: &[Projection]) -> Option<usize> {
         self.slot_for(
             AggStorageGroup::SumDistinct,
             &aggregate_storage_key(arguments),
         )
     }
-
     pub fn min_slot(&self, arguments: &[Projection]) -> Option<usize> {
         self.slot_for(AggStorageGroup::Min, &aggregate_storage_key(arguments))
     }
-
     pub fn max_slot(&self, arguments: &[Projection]) -> Option<usize> {
         self.slot_for(AggStorageGroup::Max, &aggregate_storage_key(arguments))
     }
@@ -983,7 +965,6 @@ impl SlottedAggState {
     pub fn spill_sums(&self) -> (&[f64], &[i128], &[bool]) {
         (&self.sums, &self.sum_ints, &self.sum_has_float)
     }
-
     pub fn with_spilled_sums(
         count: u64,
         sums: Vec<f64>,
@@ -1206,7 +1187,6 @@ fn sum_distinct_values(values: &BTreeSet<CanonicalKey>) -> Value {
             .map(Value::Integer)
             .unwrap_or_else(|_| Value::DecimalText(integers.to_string()));
     }
-
     let scale = i128::from(DECIMAL_FACTOR);
     let whole = integers + decimals.div_euclid(scale);
     let fraction = decimals.rem_euclid(scale);
@@ -1263,7 +1243,6 @@ fn projection_depth_allowed(projections: &[Projection]) -> bool {
 impl SlottedAggState {
     pub fn accumulate<H: AggregateHost>(&mut self, host: &H, slot: &ProjSlot, val: Value) {
         let state = self;
-
         match slot {
             ProjSlot::CountStar | ProjSlot::Shared => {}
             ProjSlot::CountOnly(idx) => {
@@ -1748,7 +1727,6 @@ fn merge_histogram_slot(dst: &mut HistogramSlotState, src: HistogramSlotState) {
 mod histogram_aggregate_tests {
     use super::*;
     use crate::query::runtime::value_functions::evaluate_histogram_function;
-
     struct TestHost;
     impl AggregateHost for TestHost {
         fn compare_values(&self, _left: &Value, _right: &Value) -> Option<std::cmp::Ordering> {
@@ -1758,11 +1736,9 @@ mod histogram_aggregate_tests {
             None
         }
     }
-
     fn lit_num(n: &str) -> Projection {
         Projection::Column(format!("LIT:{n}"))
     }
-
     fn hist_state_proj(col: &str, bounds: &[&str]) -> Projection {
         let mut args = Vec::with_capacity(bounds.len() + 1);
         args.push(Projection::Column(col.to_string()));
@@ -1771,14 +1747,12 @@ mod histogram_aggregate_tests {
         }
         Projection::Function("HISTOGRAM_STATE".to_string(), args)
     }
-
     fn hist_merge_proj(col: &str) -> Projection {
         Projection::Function(
             "HISTOGRAM_MERGE".to_string(),
             vec![Projection::Column(col.to_string())],
         )
     }
-
     #[test]
     fn histogram_state_merge_and_scalars_match_combined_across_unequal_regions() {
         let bounds = ["10", "50", "100", "500"];
@@ -1787,11 +1761,8 @@ mod histogram_aggregate_tests {
         let region_c: Vec<f64> = vec![
             1.0, 2.0, 10.0, 50.0, 50.5, 99.0, 100.0, 250.0, 499.0, 500.0, 750.0, 900.0, 1200.0,
         ];
-
         let state_proj = hist_state_proj("latency_ms", &bounds);
-        let state_plan = CompiledAggPlan::compile(std::slice::from_ref(&state_proj))
-            .expect("compile state plan");
-
+        let state_plan = CompiledAggPlan::compile(std::slice::from_ref(&state_proj)).expect("");
         let run_region = |samples: &[f64]| -> Value {
             let mut st = SlottedAggState::new(&state_plan);
             for &sample in samples {
@@ -1800,11 +1771,10 @@ mod histogram_aggregate_tests {
             }
             let (_, blob) =
                 try_aggregate_projection_result_with_host(&TestHost, &state_proj, &st, &state_plan)
-                    .expect("region state ok")
-                    .expect("region state value");
+                    .expect("")
+                    .expect("");
             blob
         };
-
         let blob_a = run_region(&region_a);
         let blob_b = run_region(&region_b);
         let blob_c = run_region(&region_c);
@@ -1814,8 +1784,7 @@ mod histogram_aggregate_tests {
         all_samples.extend_from_slice(&region_c);
         let combined_blob = run_region(&all_samples);
         let merge_proj = hist_merge_proj("hist");
-        let merge_plan = CompiledAggPlan::compile(std::slice::from_ref(&merge_proj))
-            .expect("compile merge plan");
+        let merge_plan = CompiledAggPlan::compile(std::slice::from_ref(&merge_proj)).expect("");
         let mut merged_state = SlottedAggState::new(&merge_plan);
         for val in [blob_a, Value::Null, blob_b, blob_c] {
             merged_state.count += 1;
@@ -1827,8 +1796,8 @@ mod histogram_aggregate_tests {
             &merged_state,
             &merge_plan,
         )
-        .expect("merge ok")
-        .expect("merge value");
+        .expect("")
+        .expect("");
         assert_eq!(merged_blob, combined_blob);
         assert_eq!(
             evaluate_histogram_function("HISTOGRAM_COUNT", std::slice::from_ref(&merged_blob)),
@@ -1848,10 +1817,9 @@ mod histogram_aggregate_tests {
                 "HISTOGRAM_QUANTILE",
                 &[combined_blob.clone(), Value::Float(q)],
             );
-            assert_eq!(from_merged, from_combined, "quantile mismatch at q={q}");
+            assert_eq!(from_merged, from_combined);
         }
     }
-
     #[test]
     fn histogram_state_supports_negative_bounds_distinct_slots_and_empty_nulls() {
         let neg_ten = Projection::Function("SUB".to_string(), vec![lit_num("0"), lit_num("10")]);
@@ -1873,7 +1841,7 @@ mod histogram_aggregate_tests {
             ],
         );
         let projections = [proj_a.clone(), proj_b.clone()];
-        let plan = CompiledAggPlan::compile(&projections).expect("plan");
+        let plan = CompiledAggPlan::compile(&projections).expect("");
         assert!(plan.first_histogram_error().is_none());
         let empty = SlottedAggState::new(&plan);
         assert_eq!(
@@ -1890,27 +1858,26 @@ mod histogram_aggregate_tests {
             st.accumulate(&TestHost, slot, Value::Float(20.0));
         }
         let (_, val_a) = try_aggregate_projection_result_with_host(&TestHost, &proj_a, &st, &plan)
-            .expect("a ok")
-            .expect("a some");
+            .expect("")
+            .expect("");
         let (_, val_b) = try_aggregate_projection_result_with_host(&TestHost, &proj_b, &st, &plan)
-            .expect("b ok")
-            .expect("b some");
+            .expect("")
+            .expect("");
         let Value::Blob(bytes_a) = val_a else {
-            panic!("expected blob a");
+            panic!();
         };
         let Value::Blob(bytes_b) = val_b else {
-            panic!("expected blob b");
+            panic!();
         };
-        let decoded_a = ExplicitBucketHistogram::decode_binary(&bytes_a).expect("decode a");
-        let decoded_b = ExplicitBucketHistogram::decode_binary(&bytes_b).expect("decode b");
+        let decoded_a = ExplicitBucketHistogram::decode_binary(&bytes_a).expect("");
+        let decoded_b = ExplicitBucketHistogram::decode_binary(&bytes_b).expect("");
         assert_eq!(decoded_a.bounds(), &[-10.0, 0.0, 10.0]);
         assert_eq!(decoded_b.bounds(), &[5.0, 50.0]);
     }
-
     #[test]
     fn histogram_aggregates_fail_closed_on_invalid_bounds_corrupt_bytes_and_mismatches() {
         let bad_bounds = hist_state_proj("latency_ms", &["50", "10"]);
-        let bad_plan = CompiledAggPlan::compile(std::slice::from_ref(&bad_bounds)).expect("plan");
+        let bad_plan = CompiledAggPlan::compile(std::slice::from_ref(&bad_bounds)).expect("");
         assert!(bad_plan.first_histogram_error().is_some());
         let empty = SlottedAggState::new(&bad_plan);
         assert!(try_aggregate_projection_result_with_host(
@@ -1921,18 +1888,15 @@ mod histogram_aggregate_tests {
         )
         .is_err());
         let no_bounds = hist_state_proj("latency_ms", &[]);
-        let no_bounds_plan =
-            CompiledAggPlan::compile(std::slice::from_ref(&no_bounds)).expect("plan");
+        let no_bounds_plan = CompiledAggPlan::compile(std::slice::from_ref(&no_bounds)).expect("");
         assert!(no_bounds_plan.first_histogram_error().is_some());
-
         let too_many_strings: Vec<String> = (1..=513).map(|i| i.to_string()).collect();
         let too_many_refs: Vec<&str> = too_many_strings.iter().map(String::as_str).collect();
         let too_many = hist_state_proj("latency_ms", &too_many_refs);
-        let too_many_plan =
-            CompiledAggPlan::compile(std::slice::from_ref(&too_many)).expect("plan");
+        let too_many_plan = CompiledAggPlan::compile(std::slice::from_ref(&too_many)).expect("");
         assert!(too_many_plan.first_histogram_error().is_some());
         let ok_proj = hist_state_proj("latency_ms", &["10", "50"]);
-        let ok_plan = CompiledAggPlan::compile(std::slice::from_ref(&ok_proj)).expect("plan");
+        let ok_plan = CompiledAggPlan::compile(std::slice::from_ref(&ok_proj)).expect("");
         let mut nan_state = SlottedAggState::new(&ok_plan);
         nan_state.accumulate(&TestHost, &ok_plan.proj_slots[0], Value::Float(f64::NAN));
         assert!(try_aggregate_projection_result_with_host(
@@ -1940,13 +1904,11 @@ mod histogram_aggregate_tests {
         )
         .is_err());
         let merge_proj = hist_merge_proj("h");
-        let merge_plan = CompiledAggPlan::compile(std::slice::from_ref(&merge_proj)).expect("plan");
-
-        let mut h1 = ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("h1");
-        h1.observe(15.0).expect("obs1");
-        let mut h2 = ExplicitBucketHistogram::new(vec![10.0, 60.0]).expect("h2");
-        h2.observe(15.0).expect("obs2");
-
+        let merge_plan = CompiledAggPlan::compile(std::slice::from_ref(&merge_proj)).expect("");
+        let mut h1 = ExplicitBucketHistogram::new(vec![10.0, 50.0]).expect("");
+        h1.observe(15.0).expect("");
+        let mut h2 = ExplicitBucketHistogram::new(vec![10.0, 60.0]).expect("");
+        h2.observe(15.0).expect("");
         let mut mismatch_state = SlottedAggState::new(&merge_plan);
         mismatch_state.accumulate(
             &TestHost,
@@ -1965,8 +1927,7 @@ mod histogram_aggregate_tests {
             &merge_plan,
         )
         .expect_err("incompatible schema must fail closed");
-        assert!(err.contains("incompatible histogram bound"), "err={err}");
-
+        assert!(err.contains("incompatible histogram bound"));
         let mut corrupt_state = SlottedAggState::new(&merge_plan);
         corrupt_state.accumulate(
             &TestHost,

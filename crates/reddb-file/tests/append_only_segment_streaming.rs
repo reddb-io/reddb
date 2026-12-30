@@ -38,12 +38,9 @@ fn read_in_steps(
             assert_eq!(actual, rows);
             return;
         }
-        assert!(
-            progress.file_bytes > 0 || progress.plain_bytes > 0 || progress.rows > 0,
-            "stream stalled"
-        );
+        assert!(progress.file_bytes > 0 || progress.plain_bytes > 0 || progress.rows > 0);
     }
-    panic!("stream did not complete");
+    panic!();
 }
 
 #[test]
@@ -83,10 +80,7 @@ fn incremental_segment_reader_reaches_rows_in_large_compressed_files() {
         })
         .collect::<Vec<_>>();
     let bytes = encode_append_only_segment(AppendOnlySegmentCodec::Zstd, &rows).unwrap();
-    assert!(
-        bytes.len() > 1024 * 1024,
-        "fixture exceeds the previous compressed-file limit"
-    );
+    assert!(bytes.len() > 1024 * 1024);
     read_in_steps(AppendOnlySegmentCodec::Zstd, &rows, 8192, 8192, 9);
 }
 
@@ -111,10 +105,7 @@ fn incremental_segment_reader_never_completes_on_corruption() {
             other => break other,
         }
     };
-    assert!(
-        result.is_err(),
-        "corruption must not produce a verified stream"
-    );
+    assert!(result.is_err());
 }
 
 fn replace_uncompressed_body(original: &[u8], body: &[u8]) -> Vec<u8> {
@@ -150,15 +141,12 @@ fn assert_stream_rejects(bytes: &[u8], row_limit: usize) {
         match reader.step(7, 11, 1, |_| Ok(())) {
             Err(_) => return,
             Ok(progress) => {
-                assert!(
-                    !progress.complete,
-                    "malformed input must never become verified"
-                );
+                assert!(!progress.complete);
                 assert!(progress.file_bytes > 0 || progress.plain_bytes > 0 || progress.rows > 0);
             }
         }
     }
-    panic!("invalid stream did not terminate");
+    panic!();
 }
 
 #[test]
@@ -197,15 +185,15 @@ fn header_row_and_zstd_window_above_old_limits_resume_with_bounded_reads() {
     let plain = serde_json::to_vec(&serde_json::json!([{
         "primary_key_hex": "01", "payload_hex": hex::encode(&payload)
     }]))
-    .expect("row JSON");
+    .expect("");
     assert!(plain.len() > 16 * 1024 * 1024);
-    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("encoder");
-    encoder.window_log(24).expect("16 MiB window");
-    encoder.include_contentsize(false).expect("stream frame");
-    encoder.write_all(&plain).expect("encode");
-    let body = encoder.finish().expect("finish frame");
-    let mut old_decoder = zstd::stream::read::Decoder::new(body.as_slice()).expect("decoder");
-    old_decoder.window_log_max(23).expect("old window limit");
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).expect("");
+    encoder.window_log(24).expect("");
+    encoder.include_contentsize(false).expect("");
+    encoder.write_all(&plain).expect("");
+    let body = encoder.finish().expect("");
+    let mut old_decoder = zstd::stream::read::Decoder::new(body.as_slice()).expect("");
+    old_decoder.window_log_max(23).expect("");
     assert!(old_decoder.read_to_end(&mut Vec::new()).is_err());
     let header = serde_json::to_vec(&serde_json::json!({
         "version": 1, "codec": "zstd", "chunk_size": 512 * 1024,
@@ -214,30 +202,26 @@ fn header_row_and_zstd_window_above_old_limits_resume_with_bounded_reads() {
             "bits_hex": "00".repeat(9 * 1024 * 1024) },
         "chunk_checksums": append_only_segment_chunk_checksums(&body)
     }))
-    .expect("large header");
+    .expect("");
     assert!(header.len() > 16 * 1024 * 1024);
     let mut bytes = b"RDBAOS01".to_vec();
-    bytes.extend_from_slice(
-        &u32::try_from(header.len())
-            .expect("header length")
-            .to_le_bytes(),
-    );
+    bytes.extend_from_slice(&u32::try_from(header.len()).expect("").to_le_bytes());
     bytes.extend_from_slice(&(body.len() as u64).to_le_bytes());
     bytes.extend_from_slice(&crc32fast::hash(&header).to_le_bytes());
     bytes.extend_from_slice(&crc32fast::hash(&body).to_le_bytes());
     bytes.extend_from_slice(&header);
     bytes.extend_from_slice(&body);
-    let directory = tempfile::tempdir().expect("temp");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("large.raos");
-    std::fs::write(&path, &bytes).expect("segment");
+    std::fs::write(&path, &bytes).expect("");
     for interrupted in [true, false] {
-        let file = StdVfs.open(&path, OpenMode::read_only()).expect("open");
+        let file = StdVfs.open(&path, OpenMode::read_only()).expect("");
         let mut reader = StreamingAppendOnlySegment::new(
             file,
             append_only_segment_chunk_checksums(&bytes),
             2 * reddb_file::BTREE_VALUE_MAX_SIZE + 1024,
         )
-        .expect("reader");
+        .expect("");
         let mut rows = 0;
         let mut completed = false;
         for _ in 0..100 {
@@ -248,7 +232,7 @@ fn header_row_and_zstd_window_above_old_limits_resume_with_bounded_reads() {
                     rows += 1;
                     Ok(())
                 })
-                .expect("bounded validation");
+                .expect("");
             assert!(progress.file_bytes <= 1024 * 1024);
             assert!(progress.plain_bytes <= 1024 * 1024);
             if interrupted {

@@ -50,9 +50,7 @@ pub fn migration_plan<'a>(
     let mut plan = Vec::new();
     for &(legacy, canonical) in LEGACY_NAMES {
         if existing.contains(legacy) {
-            if existing.contains(canonical) {
-                return Err((legacy, canonical));
-            }
+            crate::bail_if!(existing.contains(canonical), (legacy, canonical));
             plan.push((legacy, canonical));
         }
     }
@@ -63,7 +61,6 @@ pub fn migration_plan<'a>(
 mod tests {
     use super::*;
     use std::collections::HashSet;
-
     #[test]
     fn mappings_are_unique_and_do_not_match_other_names() {
         let mut legacy_names = HashSet::new();
@@ -79,11 +76,9 @@ mod tests {
         assert_eq!(canonical_name("red_queue_meta_user"), None);
         assert_eq!(canonical_name("users"), None);
     }
-
     #[test]
     fn migration_plan_rejects_collisions_and_is_idempotent() {
-        let plan = migration_plan(["users", "red_stats", "red_queue_meta"])
-            .expect("distinct destinations");
+        let plan = migration_plan(["users", "red_stats", "red_queue_meta"]).expect("");
         assert_eq!(
             plan,
             vec![
@@ -100,7 +95,6 @@ mod tests {
             Err(("red_queue_meta", "red.queue.meta")),
         );
     }
-
     #[test]
     fn retired_names_are_never_mapped() {
         for &(retired, canonical, _) in RETIRED_NAMES {
@@ -109,7 +103,6 @@ mod tests {
             assert!(canonical.starts_with("red."));
         }
     }
-
     #[test]
     fn retired_config_spelling_is_not_mapped() {
         assert_eq!(canonical_name("red_config"), None);

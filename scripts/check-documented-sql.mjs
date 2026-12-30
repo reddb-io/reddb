@@ -1,9 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises'
 import { functionChecks, functionSetup } from '../packages/docs-site/functions.mjs'
-
 const server = process.argv[2]
 const types = new URL('../docs/legacy/types/', import.meta.url)
-
 async function query(text) {
   const reply = await fetch(server + '/query', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ query: text }),
@@ -14,7 +12,6 @@ async function query(text) {
 }
 const show = value => value == null ? 'NULL' : typeof value !== 'object' ? String(value)
   : value.$uint ?? value.$int ?? value.$decimal ?? JSON.stringify(value)
-
 const checks = [...functionChecks]
 for (const file of (await readdir(types)).filter(name => name.endsWith('.md')).sort()) {
   const text = (await readFile(new URL(file, types), 'utf8')).replaceAll('\r\n', '\n')
@@ -23,7 +20,6 @@ for (const file of (await readdir(types)).filter(name => name.endsWith('.md')).s
     if (sql) checks.push({ call: file + ' ' + section.split('\n')[0], query: sql, part: /<mark>(.*?)<\/mark>/.exec(section)[1] })
   }
 }
-
 let wrong = 0
 for (const statement of functionSetup) await query(statement)
 for (const { query: text, call, expected, includes, part } of checks) {

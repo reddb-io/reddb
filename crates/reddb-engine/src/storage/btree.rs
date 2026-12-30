@@ -142,7 +142,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
             SearchResult::NotFound(_) => Ok(None),
         }
     }
-
     pub fn contains(&mut self, key: &[u8]) -> BTreeResult<bool> {
         if !self.holds(key)? {
             self.leaf = self.tree.leaf_for(key)?;
@@ -152,7 +151,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
             None => false,
         })
     }
-
     pub fn has_prefix(&mut self, prefix: &[u8]) -> BTreeResult<bool> {
         if !self.holds(prefix)? {
             self.leaf = self.tree.leaf_for(prefix)?;
@@ -183,7 +181,6 @@ impl<P: PageStore> SortedProbe<'_, P> {
             }
         }
     }
-
     fn holds(&mut self, key: &[u8]) -> BTreeResult<bool> {
         let ascends = key >= self.last.as_slice();
         self.last.clear();
@@ -235,17 +232,15 @@ impl<P: PageStore> BTree<P> {
                 break;
             }
             page = self.pager.read_page(right)?;
-            if page.page_type()? != PageType::BTreeLeaf {
-                return Err(BTreeError::Corrupted(
-                    "invalid right-sibling page type in last_key".into(),
-                ));
-            }
+            crate::bail_if!(
+                page.page_type()? != PageType::BTreeLeaf,
+                BTreeError::Corrupted("invalid right-sibling page type in last_key".into(),)
+            );
         }
-        if read_next_leaf(&page) != 0 {
-            return Err(BTreeError::Corrupted(
-                "rightmost leaf hop limit exceeded in last_key".into(),
-            ));
-        }
+        crate::bail_if!(
+            read_next_leaf(&page) != 0,
+            BTreeError::Corrupted("rightmost leaf hop limit exceeded in last_key".into(),)
+        );
         let cells = usize::from(page.cell_count());
         if cells > 0 {
             return Ok(Some(read_leaf_cell_borrowed(&page, cells - 1)?.0.to_vec()));
@@ -256,11 +251,10 @@ impl<P: PageStore> BTree<P> {
         }
         for _ in 0..MAX_SIBLING_HOPS {
             let prev_page = self.pager.read_page(prev)?;
-            if prev_page.page_type()? != PageType::BTreeLeaf {
-                return Err(BTreeError::Corrupted(
-                    "invalid prev-sibling page type in last_key".into(),
-                ));
-            }
+            crate::bail_if!(
+                prev_page.page_type()? != PageType::BTreeLeaf,
+                BTreeError::Corrupted("invalid prev-sibling page type in last_key".into(),)
+            );
             let prev_cells = usize::from(prev_page.cell_count());
             if prev_cells > 0 {
                 return Ok(Some(
@@ -305,7 +299,6 @@ impl<P: PageStore> BTreeCursor<P> {
                 .map(|_| RingBufferContext::bulk_read()),
         }
     }
-
     #[inline]
     fn read_cursor_page(&mut self, page_id: u32) -> Result<Page, PagerError> {
         match self.scan_ring.as_mut() {
@@ -313,23 +306,20 @@ impl<P: PageStore> BTreeCursor<P> {
             None => self.pager.read_page(page_id),
         }
     }
-
     pub(crate) fn with_immutable_leaves(mut self) -> Self {
         self.immutable = true;
         self
     }
-
     fn prepare_immutable_leaf(&mut self) -> BTreeResult<bool> {
         if self.leaf_page_id == 0 {
             return Ok(false);
         }
         if self.immutable_leaf.is_none() {
             let page = self.read_cursor_page(self.leaf_page_id)?;
-            if page.page_type()? != PageType::BTreeLeaf {
-                return Err(BTreeError::Corrupted(
-                    "cursor reached a non-leaf page".into(),
-                ));
-            }
+            crate::bail_if!(
+                page.page_type()? != PageType::BTreeLeaf,
+                BTreeError::Corrupted("cursor reached a non-leaf page".into(),)
+            );
             self.immutable_leaf = Some(page);
         }
         if self.position
@@ -368,7 +358,6 @@ impl<P: PageStore> BTreeCursor<P> {
         self.prefetched_next = false;
         Ok(true)
     }
-
     #[cfg(feature = "full")]
     pub(crate) fn peek_key_with<T>(
         &mut self,
@@ -388,7 +377,6 @@ impl<P: PageStore> BTreeCursor<P> {
             read_leaf_cell_borrowed(&page, self.position)?.0,
         )))
     }
-
     pub fn peek_key(&mut self) -> BTreeResult<Option<Vec<u8>>> {
         if self.immutable {
             if !self.prepare_immutable_leaf()? {
@@ -404,7 +392,6 @@ impl<P: PageStore> BTreeCursor<P> {
         };
         Ok(Some(read_leaf_cell(&page, self.position)?.0))
     }
-
     pub fn peek_fixed_key<const N: usize>(&mut self) -> BTreeResult<Option<Option<[u8; N]>>> {
         if self.immutable {
             if !self.prepare_immutable_leaf()? {
@@ -420,7 +407,6 @@ impl<P: PageStore> BTreeCursor<P> {
         let key = read_leaf_cell_borrowed(&page, self.position)?.0;
         Ok(Some(key.try_into().ok()))
     }
-
     pub fn visit_next_borrowed<R>(
         &mut self,
         limit_bytes: usize,
@@ -461,7 +447,6 @@ impl<P: PageStore> BTreeCursor<P> {
         self.position += 1;
         Ok(Some(result))
     }
-
     pub fn immutable_leaf_position(&mut self) -> BTreeResult<Option<(u32, usize, usize)>> {
         if !self.immutable {
             return Ok(None);
@@ -477,7 +462,6 @@ impl<P: PageStore> BTreeCursor<P> {
         );
         Ok(Some((self.leaf_page_id, cells, self.position)))
     }
-
     pub fn skip_next(&mut self) -> BTreeResult<bool> {
         if self.immutable {
             if !self.prepare_immutable_leaf()? {
@@ -492,17 +476,15 @@ impl<P: PageStore> BTreeCursor<P> {
         self.position += 1;
         Ok(true)
     }
-
     fn prepare_next_leaf(&mut self) -> BTreeResult<Option<Page>> {
         if self.leaf_page_id == 0 {
             return Ok(None);
         }
         let page = self.read_cursor_page(self.leaf_page_id)?;
-        if page.page_type()? != PageType::BTreeLeaf {
-            return Err(BTreeError::Corrupted(
-                "cursor reached a non-leaf page".into(),
-            ));
-        }
+        crate::bail_if!(
+            page.page_type()? != PageType::BTreeLeaf,
+            BTreeError::Corrupted("cursor reached a non-leaf page".into(),)
+        );
         if self.position < usize::from(page.cell_count()) {
             return Ok(Some(page));
         }
@@ -516,31 +498,26 @@ impl<P: PageStore> BTreeCursor<P> {
             return Ok(None);
         };
         let first_key = read_leaf_cell(&next_page, 0)?.0;
-        if leaf_high_key(&page)?
-            .as_ref()
-            .is_some_and(|key| first_key <= *key)
-        {
-            return Err(BTreeError::Corrupted(
-                "leaf chain does not advance its key range".into(),
-            ));
-        }
+        crate::bail_if!(
+            leaf_high_key(&page)?
+                .as_ref()
+                .is_some_and(|key| first_key <= *key),
+            BTreeError::Corrupted("leaf chain does not advance its key range".into(),)
+        );
         self.leaf_page_id = next;
         self.position = 0;
         self.prefetched_next = false;
         Ok(Some(next_page))
     }
-
     pub fn next_with_budget(
         &mut self,
         limit_bytes: usize,
     ) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         self.next_impl(limit_bytes)
     }
-
     pub fn next(&mut self) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         self.next_impl(usize::MAX)
     }
-
     fn next_impl(&mut self, limit_bytes: usize) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         if self.immutable {
             return self.next_immutable(limit_bytes);
@@ -565,11 +542,10 @@ impl<P: PageStore> BTreeCursor<P> {
             let pos = self.position;
             let already_prefetched = self.prefetched_next;
             let step = self.pager.with_read_page(self.leaf_page_id, |page| {
-                if page.page_type()? != PageType::BTreeLeaf {
-                    return Err(BTreeError::Corrupted(
-                        "cursor reached a non-leaf page".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    page.page_type()? != PageType::BTreeLeaf,
+                    BTreeError::Corrupted("cursor reached a non-leaf page".into(),)
+                );
                 let cell_count = page.cell_count() as usize;
                 let prefetch_next =
                     if !already_prefetched && pos >= cell_count / 2 && cell_count > 0 {
@@ -596,13 +572,14 @@ impl<P: PageStore> BTreeCursor<P> {
                         is_compressed: false,
                         payload,
                     } => {
-                        if payload.len() > limit_bytes {
-                            return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+                        crate::bail_if!(
+                            payload.len() > limit_bytes,
+                            value_layout::ValueLayoutError::ReadLimitExceeded {
                                 required_bytes: payload.len(),
                                 limit_bytes,
                             }
-                            .into());
-                        }
+                            .into()
+                        );
                         Ok(BorrowedNextStep::FoundInline {
                             key: key.to_vec(),
                             value: payload.to_vec(),
@@ -670,13 +647,11 @@ impl<P: PageStore> BTreeCursor<P> {
                 BorrowedNextStep::NeedNextLeaf => {}
             }
         }
-
         let page = self.read_cursor_page(self.leaf_page_id)?;
-        if page.page_type()? != PageType::BTreeLeaf {
-            return Err(BTreeError::Corrupted(
-                "cursor reached a non-leaf page".into(),
-            ));
-        }
+        crate::bail_if!(
+            page.page_type()? != PageType::BTreeLeaf,
+            BTreeError::Corrupted("cursor reached a non-leaf page".into(),)
+        );
         let cell_count = page.cell_count() as usize;
         if !self.prefetched_next && self.position >= cell_count / 2 && cell_count > 0 {
             let next_leaf = read_next_leaf(&page);
@@ -701,12 +676,10 @@ impl<P: PageStore> BTreeCursor<P> {
             return Ok(None);
         };
         let previous_high_key = leaf_high_key(&page)?;
-
         self.leaf_page_id = next_leaf;
         self.position = 0;
         self.prefetched_next = false;
         let page = next_page;
-
         let (key, stored) = read_leaf_cell_borrowed(&page, 0)?;
         if previous_high_key
             .as_ref()
@@ -721,7 +694,6 @@ impl<P: PageStore> BTreeCursor<P> {
         self.position = 1;
         Ok(Some((key.to_vec(), value)))
     }
-
     fn next_immutable(&mut self, limit_bytes: usize) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         if !self.prepare_immutable_leaf()? {
             return Ok(None);
@@ -739,19 +711,15 @@ impl<P: PageStore> BTreeCursor<P> {
         self.position += 1;
         Ok(Some((key.to_vec(), value)))
     }
-
     pub fn peek(&self) -> BTreeResult<Option<(Vec<u8>, Vec<u8>)>> {
         if self.leaf_page_id == 0 {
             return Ok(None);
         }
-
         let page = self.pager.read_page(self.leaf_page_id)?;
         let cell_count = page.cell_count() as usize;
-
         if self.position >= cell_count {
             return Ok(None);
         }
-
         let (key, stored) = read_leaf_cell(&page, self.position)?;
         let value = value_layout::decode(self.pager.as_ref(), &stored)?;
         Ok(Some((key, value)))
@@ -779,11 +747,10 @@ impl<P: PageStore> BTree<P> {
             let (next_leaf, leaf_high, overflow_keys) = self.pager.with_read_page(
                 leaf_id,
                 |page| -> BTreeResult<(u32, Option<Vec<u8>>, Vec<Vec<u8>>)> {
-                    if page.page_type()? != PageType::BTreeLeaf {
-                        return Err(BTreeError::Corrupted(
-                            "cursor reached a non-leaf page".into(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        page.page_type()? != PageType::BTreeLeaf,
+                        BTreeError::Corrupted("cursor reached a non-leaf page".into(),)
+                    );
                     let next_leaf = read_next_leaf(page);
                     if next_leaf != 0 {
                         self.pager.prefetch_hint(next_leaf);
@@ -793,14 +760,12 @@ impl<P: PageStore> BTree<P> {
                         return Ok((next_leaf, None, Vec::new()));
                     }
                     let first_key = read_leaf_cell_borrowed(page, 0)?.0;
-                    if prev_high_key
-                        .as_ref()
-                        .is_some_and(|prev| first_key <= prev.as_slice())
-                    {
-                        return Err(BTreeError::Corrupted(
-                            "leaf chain does not advance its key range".into(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        prev_high_key
+                            .as_ref()
+                            .is_some_and(|prev| first_key <= prev.as_slice()),
+                        BTreeError::Corrupted("leaf chain does not advance its key range".into(),)
+                    );
                     let mut last_dict: Option<(u16, &[u8])> = None;
                     let mut overflow_keys = Vec::new();
                     let mut scratch = Vec::new();
@@ -824,13 +789,14 @@ impl<P: PageStore> BTree<P> {
                                 }
                             };
                             let size = 4 + names.len() + stored.len() - 3;
-                            if size > limit_bytes {
-                                return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+                            crate::bail_if!(
+                                size > limit_bytes,
+                                value_layout::ValueLayoutError::ReadLimitExceeded {
                                     required_bytes: size,
                                     limit_bytes,
                                 }
-                                .into());
-                            }
+                                .into()
+                            );
                             if !visit(
                                 key,
                                 BorrowedLeafValue::SharedVocab {
@@ -892,7 +858,6 @@ impl<P: PageStore> BTree<P> {
         }
         Ok(keep_going)
     }
-
     pub fn collect_leaf_page_ids(&self) -> BTreeResult<Vec<u32>> {
         const MAX_TREE_DEPTH: usize = 64;
         let root_id = self.root_page_id();
@@ -910,20 +875,22 @@ impl<P: PageStore> BTree<P> {
                     let mut next_level = Vec::with_capacity(level.len().saturating_mul(64));
                     for node_id in level {
                         let children = self.pager.with_read_page(node_id, |page| {
-                            if page.page_type()? != PageType::BTreeInterior {
-                                return Err(BTreeError::Corrupted(
+                            crate::bail_if!(
+                                page.page_type()? != PageType::BTreeInterior,
+                                BTreeError::Corrupted(
                                     "expected B-tree interior page while collecting leaves".into(),
-                                ));
-                            }
+                                )
+                            );
                             let cell_count = usize::from(page.cell_count());
                             let mut out = Vec::with_capacity(cell_count + 1);
                             for idx in 0..cell_count {
                                 let (_, child) = read_interior_cell_borrowed(page, idx)?;
-                                if child == 0 {
-                                    return Err(BTreeError::Corrupted(
+                                crate::bail_if!(
+                                    child == 0,
+                                    BTreeError::Corrupted(
                                         "interior page contains zero child pointer".into(),
-                                    ));
-                                }
+                                    )
+                                );
                                 out.push(child);
                             }
                             let right = page.right_child();
@@ -932,11 +899,12 @@ impl<P: PageStore> BTree<P> {
                                     out.push(right);
                                 }
                             } else {
-                                if right == 0 {
-                                    return Err(BTreeError::Corrupted(
+                                crate::bail_if!(
+                                    right == 0,
+                                    BTreeError::Corrupted(
                                         "interior page missing right child pointer".into(),
-                                    ));
-                                }
+                                    )
+                                );
                                 out.push(right);
                             }
                             Ok(out)
@@ -959,7 +927,6 @@ impl<P: PageStore> BTree<P> {
             "B-tree depth exceeded safety limit while collecting leaves".into(),
         ))
     }
-
     pub fn visit_borrowed_leaf_pages(
         &self,
         all_leaf_ids: &[u32],
@@ -967,11 +934,10 @@ impl<P: PageStore> BTree<P> {
         limit_bytes: usize,
         mut visit: impl FnMut(&[u8], BorrowedLeafValue<'_>) -> BTreeResult<bool>,
     ) -> BTreeResult<(bool, BorrowedLeafVisitStats)> {
-        if range.end > all_leaf_ids.len() || range.start > range.end {
-            return Err(BTreeError::Corrupted(
-                "borrowed leaf slice range out of bounds".into(),
-            ));
-        }
+        crate::bail_if!(
+            range.end > all_leaf_ids.len() || range.start > range.end,
+            BTreeError::Corrupted("borrowed leaf slice range out of bounds".into(),)
+        );
         let mut prev_high_key: Option<Vec<u8>> = None;
         let mut keep_going = true;
         let mut stats = BorrowedLeafVisitStats::default();
@@ -989,17 +955,17 @@ impl<P: PageStore> BTree<P> {
             let (leaf_high, overflow_keys) = self.pager.with_read_page(
                 leaf_id,
                 |page| -> BTreeResult<(Option<Vec<u8>>, Vec<Vec<u8>>)> {
-                    if page.page_type()? != PageType::BTreeLeaf {
-                        return Err(BTreeError::Corrupted(
-                            "borrowed leaf slice reached a non-leaf page".into(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        page.page_type()? != PageType::BTreeLeaf,
+                        BTreeError::Corrupted("borrowed leaf slice reached a non-leaf page".into(),)
+                    );
                     let next_leaf = read_next_leaf(page);
-                    if next_leaf != expected_next {
-                        return Err(BTreeError::Corrupted(
+                    crate::bail_if!(
+                        next_leaf != expected_next,
+                        BTreeError::Corrupted(
                             "leaf sibling pointer disagrees with interior directory".into(),
-                        ));
-                    }
+                        )
+                    );
                     if prefetch_target != 0 {
                         self.pager.prefetch_hint(prefetch_target);
                     }
@@ -1008,14 +974,12 @@ impl<P: PageStore> BTree<P> {
                         return Ok((None, Vec::new()));
                     }
                     let first_key = read_leaf_cell_borrowed(page, 0)?.0;
-                    if prev_high_key
-                        .as_ref()
-                        .is_some_and(|prev| first_key <= prev.as_slice())
-                    {
-                        return Err(BTreeError::Corrupted(
-                            "leaf slice does not advance its key range".into(),
-                        ));
-                    }
+                    crate::bail_if!(
+                        prev_high_key
+                            .as_ref()
+                            .is_some_and(|prev| first_key <= prev.as_slice()),
+                        BTreeError::Corrupted("leaf slice does not advance its key range".into(),)
+                    );
                     let mut last_dict: Option<(u16, &[u8])> = None;
                     let mut overflow_keys = Vec::new();
                     let mut scratch = Vec::new();
@@ -1039,13 +1003,14 @@ impl<P: PageStore> BTree<P> {
                                 }
                             };
                             let size = 4 + names.len() + stored.len() - 3;
-                            if size > limit_bytes {
-                                return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+                            crate::bail_if!(
+                                size > limit_bytes,
+                                value_layout::ValueLayoutError::ReadLimitExceeded {
                                     required_bytes: size,
                                     limit_bytes,
                                 }
-                                .into());
-                            }
+                                .into()
+                            );
                             if !visit(
                                 key,
                                 BorrowedLeafValue::SharedVocab {
@@ -1144,18 +1109,15 @@ fn search_leaf(page: &Page, key: &[u8]) -> BTreeResult<SearchResult> {
     let cell_count = page.cell_count() as usize;
     let mut low = 0;
     let mut high = cell_count;
-
     while low < high {
         let mid = (low + high) / 2;
         let (cell_key, _) = read_leaf_cell_borrowed(page, mid)?;
-
         match cell_key.cmp(key) {
             Ordering::Less => low = mid + 1,
             Ordering::Greater => high = mid,
             Ordering::Equal => return Ok(SearchResult::Found(mid)),
         }
     }
-
     Ok(SearchResult::NotFound(low))
 }
 
@@ -1219,9 +1181,10 @@ fn leaf_slot_offset_for(index: usize) -> usize {
 fn leaf_read_slot(page: &Page, index: usize) -> BTreeResult<usize> {
     let data = page.as_bytes();
     let slot_pos = leaf_slot_offset_for(index);
-    if slot_pos + 2 > PAGE_SIZE {
-        return Err(BTreeError::Corrupted("slot array overflows page".into()));
-    }
+    crate::bail_if!(
+        slot_pos + 2 > PAGE_SIZE,
+        BTreeError::Corrupted("slot array overflows page".into())
+    );
     Ok(u16::from_le_bytes([data[slot_pos], data[slot_pos + 1]]) as usize)
 }
 
@@ -1229,9 +1192,10 @@ fn leaf_read_slot(page: &Page, index: usize) -> BTreeResult<usize> {
 fn leaf_write_slot(page: &mut Page, index: usize, cell_offset: u16) -> BTreeResult<()> {
     let data = page.as_bytes_mut();
     let slot_pos = leaf_slot_offset_for(index);
-    if slot_pos + 2 > PAGE_SIZE {
-        return Err(BTreeError::Corrupted("slot array overflows page".into()));
-    }
+    crate::bail_if!(
+        slot_pos + 2 > PAGE_SIZE,
+        BTreeError::Corrupted("slot array overflows page".into())
+    );
     data[slot_pos..slot_pos + 2].copy_from_slice(&cell_offset.to_le_bytes());
     Ok(())
 }
@@ -1342,11 +1306,10 @@ fn next_occupied_leaf_with_strategy<P: PageStore + ?Sized>(
             Some(ring) => pager.read_page_with_strategy(next, ring)?,
             None => pager.read_page(next)?,
         };
-        if candidate.page_type()? != PageType::BTreeLeaf {
-            return Err(BTreeError::Corrupted(
-                "leaf chain reached a non-leaf page".into(),
-            ));
-        }
+        crate::bail_if!(
+            candidate.page_type()? != PageType::BTreeLeaf,
+            BTreeError::Corrupted("leaf chain reached a non-leaf page".into(),)
+        );
         if candidate.cell_count() > 0 {
             return Ok(Some((next, candidate)));
         }
@@ -1396,13 +1359,14 @@ fn borrow_leaf_value<'a, P: PageStore>(
             is_compressed: false,
             payload,
         } => {
-            if payload.len() > limit {
-                return Err(value_layout::ValueLayoutError::ReadLimitExceeded {
+            crate::bail_if!(
+                payload.len() > limit,
+                value_layout::ValueLayoutError::ReadLimitExceeded {
                     required_bytes: payload.len(),
                     limit_bytes: limit,
                 }
-                .into());
-            }
+                .into()
+            );
             Ok(BorrowedLeafValue::Raw(payload))
         }
         _ => Ok(BorrowedLeafValue::Owned(value_layout::decode_with_budget(
@@ -1426,20 +1390,23 @@ fn decode_leaf_value<P: PageStore>(
 
 fn read_leaf_cell_borrowed(page: &Page, index: usize) -> BTreeResult<(&[u8], &[u8])> {
     let cell_count = page.cell_count() as usize;
-    if index >= cell_count {
-        return Err(BTreeError::Corrupted("Cell index out of range".into()));
-    }
+    crate::bail_if!(
+        index >= cell_count,
+        BTreeError::Corrupted("Cell index out of range".into())
+    );
     let offset = leaf_read_slot(page, index)?;
     let data = page.as_bytes();
-    if offset + 4 > PAGE_SIZE {
-        return Err(BTreeError::Corrupted("cell header out of range".into()));
-    }
+    crate::bail_if!(
+        offset + 4 > PAGE_SIZE,
+        BTreeError::Corrupted("cell header out of range".into())
+    );
     let key_len = u16::from_le_bytes([data[offset], data[offset + 1]]) as usize;
     let val_len = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
     let end = offset + 4 + key_len + val_len;
-    if end > PAGE_SIZE {
-        return Err(BTreeError::Corrupted("cell body out of range".into()));
-    }
+    crate::bail_if!(
+        end > PAGE_SIZE,
+        BTreeError::Corrupted("cell body out of range".into())
+    );
     let key = &data[offset + 4..offset + 4 + key_len];
     let value = &data[offset + 4 + key_len..end];
     Ok((key, value))
@@ -1477,9 +1444,10 @@ fn append_leaf_cell<'a>(
     let packed = reference_dictionary::pack(page, value, cache)?;
     let size = 4 + key.len() + packed.len();
     let start = leaf_cells_start(page);
-    if slot_end + size > start {
-        return Err(BTreeError::Corrupted("leaf rebuild overflowed page".into()));
-    }
+    crate::bail_if!(
+        slot_end + size > start,
+        BTreeError::Corrupted("leaf rebuild overflowed page".into())
+    );
     let at = start - size;
     let cell = &mut page.as_bytes_mut()[at..start];
     cell[..2].copy_from_slice(&(key.len() as u16).to_le_bytes());
@@ -1524,24 +1492,21 @@ pub(crate) fn overwrite_leaf_value(
 ) -> BTreeResult<()> {
     let cell_offset = leaf_read_slot(page, index)?;
     let data = page.as_bytes();
-    if cell_offset + 4 > data.len() {
-        return Err(BTreeError::Corrupted(
-            "leaf cell header out of bounds".into(),
-        ));
-    }
+    crate::bail_if!(
+        cell_offset + 4 > data.len(),
+        BTreeError::Corrupted("leaf cell header out of bounds".into(),)
+    );
     let k_len = u16::from_le_bytes([data[cell_offset], data[cell_offset + 1]]) as usize;
     let old_v_len = u16::from_le_bytes([data[cell_offset + 2], data[cell_offset + 3]]) as usize;
-    if new_value.len() > old_v_len {
-        return Err(BTreeError::Corrupted(
-            "overwrite_leaf_value: new value larger than slot".into(),
-        ));
-    }
+    crate::bail_if!(
+        new_value.len() > old_v_len,
+        BTreeError::Corrupted("overwrite_leaf_value: new value larger than slot".into(),)
+    );
     let value_start = cell_offset + 4 + k_len;
-    if value_start + new_value.len() > data.len() {
-        return Err(BTreeError::Corrupted(
-            "leaf cell value out of bounds".into(),
-        ));
-    }
+    crate::bail_if!(
+        value_start + new_value.len() > data.len(),
+        BTreeError::Corrupted("leaf cell value out of bounds".into(),)
+    );
     let data = page.as_bytes_mut();
     if new_value.len() != old_v_len {
         let new_len = new_value.len() as u16;
@@ -1588,9 +1553,10 @@ fn insert_into_leaf(page: &mut Page, key: &[u8], value: &[u8]) -> BTreeResult<()
 
 fn delete_from_leaf(page: &mut Page, index: usize) -> BTreeResult<()> {
     let cell_count = page.cell_count() as usize;
-    if index >= cell_count {
-        return Err(BTreeError::Corrupted("delete index out of range".into()));
-    }
+    crate::bail_if!(
+        index >= cell_count,
+        BTreeError::Corrupted("delete index out of range".into())
+    );
     if page.right_child() != 0 {
         let (key, stored) = read_leaf_cell_borrowed(page, index)?;
         reference_dictionary::account_removal(page, 6 + key.len() + stored.len());
@@ -1679,11 +1645,10 @@ fn interior_slot_offset_for(index: usize) -> usize {
 fn interior_read_slot(page: &Page, index: usize) -> BTreeResult<usize> {
     let data = page.as_bytes();
     let slot_pos = interior_slot_offset_for(index);
-    if slot_pos + 2 > PAGE_SIZE {
-        return Err(BTreeError::Corrupted(
-            "interior slot array overflows page".into(),
-        ));
-    }
+    crate::bail_if!(
+        slot_pos + 2 > PAGE_SIZE,
+        BTreeError::Corrupted("interior slot array overflows page".into(),)
+    );
     Ok(u16::from_le_bytes([data[slot_pos], data[slot_pos + 1]]) as usize)
 }
 
@@ -1691,11 +1656,10 @@ fn interior_read_slot(page: &Page, index: usize) -> BTreeResult<usize> {
 fn interior_write_slot(page: &mut Page, index: usize, cell_offset: u16) -> BTreeResult<()> {
     let data = page.as_bytes_mut();
     let slot_pos = interior_slot_offset_for(index);
-    if slot_pos + 2 > PAGE_SIZE {
-        return Err(BTreeError::Corrupted(
-            "interior slot array overflows page".into(),
-        ));
-    }
+    crate::bail_if!(
+        slot_pos + 2 > PAGE_SIZE,
+        BTreeError::Corrupted("interior slot array overflows page".into(),)
+    );
     data[slot_pos..slot_pos + 2].copy_from_slice(&cell_offset.to_le_bytes());
     Ok(())
 }
@@ -1740,23 +1704,22 @@ fn interior_child_slot(page: &Page, child: u32) -> BTreeResult<Option<(usize, Op
 
 fn read_interior_cell_borrowed(page: &Page, index: usize) -> BTreeResult<(&[u8], u32)> {
     let cell_count = page.cell_count() as usize;
-    if index >= cell_count {
-        return Err(BTreeError::Corrupted("Cell index out of range".into()));
-    }
+    crate::bail_if!(
+        index >= cell_count,
+        BTreeError::Corrupted("Cell index out of range".into())
+    );
     let offset = interior_read_slot(page, index)?;
     let data = page.as_bytes();
-    if offset + 2 > PAGE_SIZE {
-        return Err(BTreeError::Corrupted(
-            "interior cell header out of range".into(),
-        ));
-    }
+    crate::bail_if!(
+        offset + 2 > PAGE_SIZE,
+        BTreeError::Corrupted("interior cell header out of range".into(),)
+    );
     let key_len = u16::from_le_bytes([data[offset], data[offset + 1]]) as usize;
     let end = offset + 2 + key_len + 4;
-    if end > PAGE_SIZE {
-        return Err(BTreeError::Corrupted(
-            "interior cell body out of range".into(),
-        ));
-    }
+    crate::bail_if!(
+        end > PAGE_SIZE,
+        BTreeError::Corrupted("interior cell body out of range".into(),)
+    );
     let key = &data[offset + 2..offset + 2 + key_len];
     let child = u32::from_le_bytes([
         data[offset + 2 + key_len],
@@ -1771,13 +1734,11 @@ fn read_interior_keys_children(page: &Page) -> BTreeResult<(Vec<Vec<u8>>, Vec<u3
     let cell_count = page.cell_count() as usize;
     let mut keys = Vec::with_capacity(cell_count);
     let mut children = Vec::with_capacity(cell_count + 1);
-
     for i in 0..cell_count {
         let (key, child) = read_interior_cell(page, i)?;
         keys.push(key);
         children.push(child);
     }
-
     if cell_count == 0 {
         let right_child = page.right_child();
         if right_child != 0 {
@@ -1786,33 +1747,28 @@ fn read_interior_keys_children(page: &Page) -> BTreeResult<(Vec<Vec<u8>>, Vec<u3
     } else {
         children.push(page.right_child());
     }
-
     Ok((keys, children))
 }
 
 fn write_interior_entries(page: &mut Page, keys: &[Vec<u8>], children: &[u32]) -> BTreeResult<()> {
-    if !keys.is_empty() && children.len() != keys.len() + 1 {
-        return Err(BTreeError::Corrupted(
-            "Interior keys/children length mismatch".into(),
-        ));
-    }
-
+    crate::bail_if!(
+        !keys.is_empty() && children.len() != keys.len() + 1,
+        BTreeError::Corrupted("Interior keys/children length mismatch".into(),)
+    );
     clear_interior_cells(page);
     if keys.is_empty() {
         let right_child = children.first().copied().unwrap_or(0);
         page.set_right_child(right_child);
         return Ok(());
     }
-
     for (i, key) in keys.iter().enumerate() {
         let cell_size = 2 + key.len() + 4;
         let cells_start = interior_cells_start(page);
         let slot_end = INTERIOR_DATA_OFFSET + (i + 1) * 2;
-        if slot_end + cell_size > cells_start {
-            return Err(BTreeError::Corrupted(
-                "interior rebuild overflowed page".into(),
-            ));
-        }
+        crate::bail_if!(
+            slot_end + cell_size > cells_start,
+            BTreeError::Corrupted("interior rebuild overflowed page".into(),)
+        );
         let cell_offset = cells_start - cell_size;
         {
             let data = page.as_bytes_mut();
@@ -1868,9 +1824,10 @@ fn insert_into_interior(
     let cell_size = 2 + key.len() + 4;
     let slot_end_after = INTERIOR_DATA_OFFSET + (cell_count + 1) * 2;
     let cells_start = interior_cells_start(page);
-    if slot_end_after + cell_size > cells_start {
-        return Err(BTreeError::Corrupted("interior page full".into()));
-    }
+    crate::bail_if!(
+        slot_end_after + cell_size > cells_start,
+        BTreeError::Corrupted("interior page full".into())
+    );
     let cell_offset = cells_start - cell_size;
     {
         let data = page.as_bytes_mut();

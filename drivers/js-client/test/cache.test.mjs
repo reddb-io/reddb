@@ -2,9 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-
 import { connect } from '../src/index.js'
-
 async function startMockServer(handlers) {
   const defaultHandlers = {
     'POST /query': () => readinessOk(),
@@ -41,7 +39,6 @@ async function startMockServer(handlers) {
     close: () => new Promise((resolve) => server.close(resolve)),
   }
 }
-
 function readinessOk() {
   return {
     ok: true,
@@ -51,11 +48,9 @@ function readinessOk() {
     rows: [{ 1: 1 }],
   }
 }
-
 function b64(str) {
   return Buffer.from(str).toString('base64')
 }
-
 test('cache.get returns Uint8Array on hit', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock' }),
@@ -70,7 +65,6 @@ test('cache.get returns Uint8Array on hit', async () => {
     await stub.close()
   }
 })
-
 test('cache.get returns null on miss', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock' }),
@@ -84,7 +78,6 @@ test('cache.get returns null on miss', async () => {
     await stub.close()
   }
 })
-
 test('cache.getEntry decodes the value and preserves TTL metadata', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock' }),
@@ -108,7 +101,6 @@ test('cache.getEntry decodes the value and preserves TTL metadata', async () => 
     await stub.close()
   }
 })
-
 test('cache.getMany decodes values and preserves metadata', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock' }),
@@ -132,7 +124,6 @@ test('cache.getMany decodes values and preserves metadata', async () => {
     await stub.close()
   }
 })
-
 test('cache.put sends PUT with base64-encoded value', async () => {
   let captured = null
   const stub = await startMockServer({
@@ -152,7 +143,6 @@ test('cache.put sends PUT with base64-encoded value', async () => {
     await stub.close()
   }
 })
-
 test('cache.put encodes Uint8Array value', async () => {
   let captured = null
   const stub = await startMockServer({
@@ -173,7 +163,6 @@ test('cache.put encodes Uint8Array value', async () => {
     await stub.close()
   }
 })
-
 test('cache.putMany encodes all values in one request', async () => {
   let captured = null
   const stub = await startMockServer({
@@ -197,7 +186,6 @@ test('cache.putMany encodes all values in one request', async () => {
     await stub.close()
   }
 })
-
 test('cache.exists returns status field', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock' }),
@@ -211,7 +199,6 @@ test('cache.exists returns status field', async () => {
     await stub.close()
   }
 })
-
 test('cache.exists returns maybe when status missing', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock' }),
@@ -225,7 +212,6 @@ test('cache.exists returns maybe when status missing', async () => {
     await stub.close()
   }
 })
-
 test('cache expiry methods patch TTL without rewriting values', async () => {
   const bodies = []
   const stub = await startMockServer({
@@ -249,7 +235,6 @@ test('cache expiry methods patch TTL without rewriting values', async () => {
     await stub.close()
   }
 })
-
 test('cache.invalidate sends DELETE to entry URL', async () => {
   let method = null
   const stub = await startMockServer({
@@ -267,7 +252,6 @@ test('cache.invalidate sends DELETE to entry URL', async () => {
     await stub.close()
   }
 })
-
 test('cache.invalidatePrefix sends DELETE with prefix query param', async () => {
   let captured = null
   const stub = await startMockServer({
@@ -286,7 +270,6 @@ test('cache.invalidatePrefix sends DELETE with prefix query param', async () => 
     await stub.close()
   }
 })
-
 test('cache.invalidateTags sends POST without reserving a cache key', async () => {
   let captured = null
   const stub = await startMockServer({
@@ -305,7 +288,6 @@ test('cache.invalidateTags sends POST without reserving a cache key', async () =
     await stub.close()
   }
 })
-
 test('cache.flushNamespace uses the caller-scoped namespace endpoint', async () => {
   let captured = null
   const stub = await startMockServer({
@@ -323,7 +305,6 @@ test('cache.flushNamespace uses the caller-scoped namespace endpoint', async () 
     await stub.close()
   }
 })
-
 test('db.cache is a CacheClient instance', async () => {
   const { CacheClient } = await import('../src/cache.js')
   const stub = await startMockServer({

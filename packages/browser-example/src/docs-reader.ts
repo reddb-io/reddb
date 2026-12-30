@@ -7,10 +7,8 @@ import DocsNativeValues from './DocsNativeValues.svelte'
 import type { Result } from './docs-graph'
 import DocsNavigation from './DocsNavigation.svelte'
 import { surface } from './docs-ui'
-
 const icons: Record<string, typeof BookOpen> = { Introduction: BookOpen, Collections: Layers, Types: Type, Queries: Terminal, Engine: Cpu, Drivers: Plug, Deployment: Server, Lab: FlaskConical }
 let navigation: ComponentProps<typeof DocsTools>['navigation']
-
 function readNavigation(nav: HTMLElement) {
   const rail = nav.classList.contains('rail')
   const anchors = [...nav.querySelectorAll<HTMLAnchorElement>(rail ? 'a' : '.nav-group a')]
@@ -65,13 +63,11 @@ if (toolsHost) {
     inline.set(host.dataset.nativeValues!, lab.show)
   }
 }
-
 const tour = document.querySelector<HTMLElement>('[data-model-tour]')
 if (tour) {
   const target = surface(tour, 'comfortable')
   void import('./CollectionTour.svelte').then(({ default: CollectionTour }) => mount(CollectionTour, { target }))
 }
-
 const restLab = document.querySelector<HTMLElement>('[data-rest-lab]')
 if (restLab) {
   listenRest()

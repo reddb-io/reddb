@@ -36,14 +36,12 @@ impl Router {
             peek_buf_size: HTTP_2_PREFACE.len(),
         }
     }
-
     pub(crate) fn default_tcp() -> Self {
         Self::new(
             vec![Box::new(H2Detector), Box::new(HttpDetector)],
             Protocol::Wire,
         )
     }
-
     pub(crate) fn classify(&self, peek: &[u8]) -> ProbeStep {
         let mut any_pending = false;
         for det in &self.detectors {
@@ -59,11 +57,9 @@ impl Router {
             ProbeStep::NoMatch
         }
     }
-
     pub(crate) async fn detect(&self, stream: &TcpStream) -> io::Result<Protocol> {
         let started_at = Instant::now();
         let mut peek_buf = vec![0_u8; self.peek_buf_size];
-
         loop {
             let read = stream.peek(&mut peek_buf).await?;
             if read == 0 {
@@ -87,7 +83,6 @@ impl Router {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn default_router_classifies_h2_preface_as_grpc() {
         let router = Router::default_tcp();
@@ -96,7 +91,6 @@ mod tests {
             ProbeStep::Match(Protocol::Grpc)
         );
     }
-
     #[test]
     fn default_router_classifies_http_methods() {
         let router = Router::default_tcp();
@@ -109,7 +103,6 @@ mod tests {
             ProbeStep::Match(Protocol::Http)
         );
     }
-
     #[test]
     fn default_router_falls_back_to_wire_for_binary_frames() {
         let router = Router::default_tcp();
@@ -118,19 +111,16 @@ mod tests {
             ProbeStep::NoMatch
         );
     }
-
     #[test]
     fn default_router_keeps_partial_h2_preface_pending() {
         let router = Router::default_tcp();
         assert_eq!(router.classify(b"PRI * HTTP/2.0\r\n"), ProbeStep::Pending);
     }
-
     #[test]
     fn default_router_keeps_partial_http_method_pending() {
         let router = Router::default_tcp();
         assert_eq!(router.classify(b"PO"), ProbeStep::Pending);
     }
-
     #[test]
     fn first_match_wins_when_multiple_detectors_could_match() {
         struct AlwaysHttp;

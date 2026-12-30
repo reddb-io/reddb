@@ -1,4 +1,9 @@
+use crate::replication::quorum::QuorumMode;
+use crate::runtime::schema_vocabulary::SchemaVocabulary;
+use crate::runtime::write_gate::LeaseGateState;
+use crate::storage::cache::result::MaterializedViewCache;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::replication::fence::{FileTermStore, SharedTermStore, TermFence};
@@ -11,15 +16,14 @@ const ONLINE_REBOOTSTRAP_CUTOVER_TIMEOUT: std::time::Duration = std::time::Durat
 const ONLINE_REBOOTSTRAP_RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(2);
 
 pub(super) struct ReplicaLoopHandle {
-    stopped: Arc<std::sync::atomic::AtomicBool>,
+    stopped: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ReplicaLoopHandle {
     fn stop_and_join(&mut self) {
-        self.stopped
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.stopped.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
         if let Some(handle) = self.thread.take() {
             handle.thread().unpark();
@@ -60,9 +64,7 @@ impl RuntimeReplicationState {
                 let vote_path = reddb_file::layout::election_last_vote_path(data_path);
                 let store = FileTermStore::with_default_term(&term_path, options.replication.term);
                 let shared = SharedTermStore::from_store(store, options.replication.term).map_err(
-                    |err| {
-                        RedDBError::Internal(format!("open durable replication term store: {err}"))
-                    },
+                    |err| crate::err!(Internal, "open durable replication term store: {err}"),
                 )?;
                 (shared, Some(vote_path))
             } else {
@@ -134,11 +136,9 @@ impl RedDBRuntime {
     pub fn is_replica(&self) -> bool {
         self.inner.write_gate.is_replica()
     }
-
     pub fn primary_replication(&self) -> Option<Arc<PrimaryReplication>> {
         self.inner.replication_state.primary.read().clone()
     }
-
     pub fn quorum_coordinator(&self) -> Option<Arc<QuorumCoordinator>> {
         self.inner.replication_state.quorum.read().clone()
     }
@@ -146,26 +146,22 @@ impl RedDBRuntime {
     pub fn current_replication_term(&self) -> u64 {
         self.inner.replication_state.term_store.cached_term()
     }
-
     pub fn adopt_replication_term(&self, term: u64) -> RedDBResult<u64> {
         self.inner
             .replication_state
             .term_fence
             .adopt(term)
-            .map_err(|err| RedDBError::Internal(format!("persist replication term: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "persist replication term: {err}"))?;
         let adopted = self.current_replication_term();
         self.inner.write_gate.sync_primary_replica_term(adopted);
         Ok(adopted)
     }
-
     pub(crate) fn term_fence(&self) -> &TermFence<SharedTermStore> {
         &self.inner.replication_state.term_fence
     }
-
     pub(crate) fn shared_term_store(&self) -> SharedTermStore {
         self.inner.replication_state.term_store.clone()
     }
-
     pub fn election_last_vote_path(&self) -> Option<PathBuf> {
         self.inner.replication_state.last_vote_path.clone()
     }
@@ -173,18 +169,13 @@ impl RedDBRuntime {
     pub fn is_rebootstrapping(&self) -> bool {
         self.inner.db.is_rebootstrapping()
     }
-
     pub fn db_causal(&self) -> RedDBResult<Arc<RedDB>> {
-        self.inner
-            .db
-            .read_causal()
-            .map_err(|err| RedDBError::InvalidOperation(err.to_string()))
+        self.inner.db.read_causal().map_err(RedDBError::invalid_op)
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn start_replica_loop(&self, primary_addr: String) {
         self.stop_replica_loop();
-        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
         let shutdown_notify = Arc::new(tokio::sync::Notify::new());
         let worker_stopped = Arc::clone(&stopped);
         let worker_notify = Arc::clone(&shutdown_notify);
@@ -211,14 +202,12 @@ impl RedDBRuntime {
             });
         }
     }
-
     pub(crate) fn stop_replica_loop(&self) {
         let existing = self.inner.replication_state.replica_loop.lock().take();
         if let Some(mut handle) = existing {
             handle.stop_and_join();
         }
     }
-
     pub fn promote_to_primary_in_process(
         &self,
         actor_id: &str,
@@ -226,23 +215,20 @@ impl RedDBRuntime {
         applied_lsn: u64,
     ) -> RedDBResult<HotPromotionOutcome> {
         let _role_guard = self.inner.replication_state.role_transition_lock.lock();
-        if !self.is_replica() {
-            return Err(RedDBError::InvalidOperation(
-                "hot promotion requires current role to be Replica".into(),
-            ));
-        }
+        crate::bail_if!(
+            !self.is_replica(),
+            RedDBError::invalid_op("hot promotion requires current role to be Replica")
+        );
         let current_term = self.current_replication_term();
-        if new_term < current_term {
-            return Err(RedDBError::InvalidOperation(format!(
-                "hot promotion term {new_term} is older than current term {current_term}"
-            )));
-        }
+        crate::bail_if!(
+            new_term < current_term,
+            InvalidOperation,
+            "hot promotion term {new_term} is older than current term {current_term}"
+        );
         self.stop_replica_loop();
-
         let cutover = self.inner.replication_state.swap_cutover_lock.write();
         let db = self.db();
         let store = db.store();
-
         self.validate_replica_relay_history(actor_id)?;
         let settings = crate::ec::config::EcRegistry::read_settings(&store)?;
         let adopted_term = self.adopt_replication_term(new_term)?;
@@ -250,20 +236,18 @@ impl RedDBRuntime {
         let timeline = history
             .current()
             .unwrap_or_else(reddb_file::TimelineId::initial);
-
         let mut promoted_cfg = db.options().replication.clone();
         promoted_cfg.role = ReplicationRole::Primary;
         promoted_cfg.term = adopted_term;
-
         let primary = Arc::new(
             PrimaryReplication::new_with_store(db.path(), &promoted_cfg, Arc::clone(&store))
                 .map_err(|err| {
-                    RedDBError::Internal(format!(
+                    crate::err!(
+                        Internal,
                         "initialize primary replication on hot promotion: {err}"
-                    ))
+                    )
                 })?,
         );
-
         let promotion_lsn = history
             .entries
             .last()
@@ -279,21 +263,18 @@ impl RedDBRuntime {
             .max(spool_lsn)
             .max(self.config_u64("replication.last_applied_lsn", 0))
             .max(self.config_u64("timeline.last_archived_lsn", 0));
-
         self.inner.cdc.set_current_lsn(floor_lsn);
         self.inner
             .logical_allocated_lsn
-            .store(floor_lsn, std::sync::atomic::Ordering::Release);
+            .store(floor_lsn, Ordering::Release);
         primary.wal_buffer.set_current_lsn(floor_lsn);
         if let Some(spool) = &primary.logical_wal_spool {
             spool.restore_lsn_floor(floor_lsn);
         }
-
         let quorum = Arc::new(QuorumCoordinator::new(
             Arc::clone(&primary),
             promoted_cfg.quorum.clone(),
         ));
-
         primary.tell_the_disk_room(&store);
         *self.inner.replication_state.primary.write() = Some(Arc::clone(&primary));
         *self.inner.replication_state.quorum.write() = Some(quorum);
@@ -305,11 +286,9 @@ impl RedDBRuntime {
         self.inner.ec_registry.replace_settings(settings);
         self.inner.write_gate.set_role(ReplicationRole::Primary);
         self.start_ec_worker_if_needed(&cutover);
-
         *self.inner.routing_primary_endpoints.write() = Default::default();
         primary.bump_topology_epoch();
         self.publish_replica_watermark(None);
-
         tracing::info!(
             target: "reddb::replication::failover",
             actor_id,
@@ -319,7 +298,6 @@ impl RedDBRuntime {
             head_lsn = floor_lsn,
             "hot-promoted replica to primary in-process"
         );
-
         Ok(HotPromotionOutcome {
             term: adopted_term,
             timeline,
@@ -327,7 +305,6 @@ impl RedDBRuntime {
             head_lsn: floor_lsn,
         })
     }
-
     pub fn demote_to_replica_in_process(
         &self,
         primary_addr: String,
@@ -335,11 +312,11 @@ impl RedDBRuntime {
     ) -> RedDBResult<HotDemotionOutcome> {
         let _role_guard = self.inner.replication_state.role_transition_lock.lock();
         let current_term = self.current_replication_term();
-        if new_term < current_term {
-            return Err(RedDBError::InvalidOperation(format!(
-                "hot demotion term {new_term} is older than current term {current_term}"
-            )));
-        }
+        crate::bail_if!(
+            new_term < current_term,
+            InvalidOperation,
+            "hot demotion term {new_term} is older than current term {current_term}"
+        );
         let new_role = ReplicationRole::Replica {
             primary_addr: primary_addr.clone(),
         };
@@ -354,13 +331,11 @@ impl RedDBRuntime {
             .inner
             .write_gate
             .promote_primary_replica_owner(&new_owner_subject, new_term);
-
         let adopted_term = if new_term > current_term {
             self.adopt_replication_term(new_term)?
         } else {
             current_term
         };
-
         let db = self.db();
         let store = db.store();
         let old_primary = {
@@ -370,7 +345,6 @@ impl RedDBRuntime {
             *self.inner.replication_state.quorum.write() = None;
             self.inner.replication_state.primary.write().take()
         };
-
         let demoted_head_lsn = old_primary
             .as_ref()
             .map(|primary| primary.current_logical_lsn())
@@ -385,7 +359,6 @@ impl RedDBRuntime {
                 .min(after),
             _ => demoted_head_lsn,
         };
-
         if let Some(primary) = old_primary {
             primary.shutdown();
         }
@@ -404,25 +377,21 @@ impl RedDBRuntime {
                 last_lsn: demoted_head_lsn,
             },
         ));
-
         #[cfg(not(target_family = "wasm"))]
         if db.options().replica_loop_enabled && !db.options().read_only {
             self.start_replica_loop(primary_addr.clone());
         }
-
         tracing::info!(
             target: "reddb::replication::failover",
             term = adopted_term,
             primary_addr = %primary_addr,
             "hot-demoted primary to replica in-process"
         );
-
         Ok(HotDemotionOutcome {
             term: adopted_term,
             primary_addr,
         })
     }
-
     pub fn repoint_replica_primary(&self, new_primary_addr: String) -> RedDBResult<bool> {
         let _role_guard = self.inner.replication_state.role_transition_lock.lock();
         match self.replication_role() {
@@ -431,8 +400,8 @@ impl RedDBRuntime {
             }
             ReplicationRole::Replica { .. } => {}
             _ => {
-                return Err(RedDBError::InvalidOperation(
-                    "repoint_replica_primary is only valid on a replica".into(),
+                return Err(RedDBError::invalid_op(
+                    "repoint_replica_primary is only valid on a replica",
                 ));
             }
         }
@@ -451,7 +420,6 @@ impl RedDBRuntime {
         );
         Ok(true)
     }
-
     pub fn current_durable_logical_lsn(&self) -> u64 {
         if let Some(primary) = self.primary_replication() {
             return primary.current_logical_lsn();
@@ -466,7 +434,6 @@ impl RedDBRuntime {
             })
             .unwrap_or(0)
     }
-
     pub fn current_commit_watermark(&self) -> u64 {
         if let Some(primary) = self.primary_replication() {
             let mut acked: Vec<u64> = primary
@@ -477,10 +444,10 @@ impl RedDBRuntime {
             acked.sort_unstable_by(|a, b| b.cmp(a));
             if let Some(quorum) = self.quorum_coordinator() {
                 match &quorum.config().mode {
-                    crate::replication::quorum::QuorumMode::Async => {
+                    QuorumMode::Async => {
                         return acked.first().copied().unwrap_or(0);
                     }
-                    crate::replication::quorum::QuorumMode::Sync { min_replicas } => {
+                    QuorumMode::Sync { min_replicas } => {
                         if *min_replicas == 0 {
                             return acked.first().copied().unwrap_or(0);
                         }
@@ -489,7 +456,7 @@ impl RedDBRuntime {
                             .copied()
                             .unwrap_or(0);
                     }
-                    crate::replication::quorum::QuorumMode::Regions { .. } => {
+                    QuorumMode::Regions { .. } => {
                         return acked.last().copied().unwrap_or(0);
                     }
                 }
@@ -498,62 +465,51 @@ impl RedDBRuntime {
         }
         self.current_durable_logical_lsn()
     }
-
     pub fn renew_supervisor_lease(&self, deadline: std::time::Instant) {
         self.inner.write_gate.grant_lease_until(deadline);
     }
-
     pub fn fence_supervisor_lease_loss(&self) {
         self.inner
             .write_gate
-            .set_lease_state(crate::runtime::write_gate::LeaseGateState::NotHeld);
+            .set_lease_state(LeaseGateState::NotHeld);
     }
-
     pub fn supervisor_lease_remaining_ms(&self) -> u64 {
-        if matches!(
-            self.inner.write_gate.lease_state(),
-            crate::runtime::write_gate::LeaseGateState::Held
-        ) {
+        if matches!(self.inner.write_gate.lease_state(), LeaseGateState::Held) {
             self.inner.write_gate.lease_remaining().as_millis() as u64
         } else {
             0
         }
     }
-
     pub fn complete_online_rebootstrap(
         &self,
         expected_checkpoint_lsn: u64,
     ) -> RedDBResult<OnlineRebootstrapOutcome> {
         let _cutover_guard = self.inner.replication_state.swap_cutover_lock.write();
-        if !self.is_replica() {
-            return Err(RedDBError::InvalidOperation(
-                "online rebootstrap swap is only allowed on a replica".into(),
-            ));
-        }
+        crate::bail_if!(
+            !self.is_replica(),
+            RedDBError::invalid_op("online rebootstrap swap is only allowed on a replica")
+        );
         let current_db = self.db();
         let data_path = current_db
             .options()
             .data_path
             .clone()
-            .ok_or_else(|| RedDBError::Internal("replica data path unavailable".into()))?;
-
+            .ok_or_else(|| RedDBError::internal("replica data path unavailable"))?;
         let ready = reddb_file::read_rebootstrap_ready_marker(&data_path).map_err(|err| {
-            RedDBError::Internal(format!("read rebootstrap ready marker before swap: {err}"))
+            crate::err!(Internal, "read rebootstrap ready marker before swap: {err}")
         })?;
-        if expected_checkpoint_lsn > 0 && ready.checkpoint_lsn != expected_checkpoint_lsn {
-            return Err(RedDBError::Internal(format!(
-                "rebootstrap ready marker checkpoint_lsn {} != expected {}",
-                ready.checkpoint_lsn, expected_checkpoint_lsn
-            )));
-        }
-
+        crate::bail_if!(
+            expected_checkpoint_lsn > 0 && ready.checkpoint_lsn != expected_checkpoint_lsn,
+            Internal,
+            "rebootstrap ready marker checkpoint_lsn {} != expected {}",
+            ready.checkpoint_lsn,
+            expected_checkpoint_lsn
+        );
         self.inner.db.begin_rebootstrap();
-
         let mut reopen_options = current_db.options().clone();
         reopen_options.replication.role = self.replication_role();
         reopen_options.replication.term = self.current_replication_term();
         drop(current_db);
-
         let open_fresh = |options: &RedDBOptions| -> RedDBResult<Arc<RedDB>> {
             let mut fresh =
                 RedDB::open_with_options(options).map_err(|err| match err
@@ -582,7 +538,7 @@ impl RedDBRuntime {
         let (fresh_db, settings) = {
             if !close_old_first {
                 reddb_file::promote_rebootstrap_pending_database(&data_path).map_err(|err| {
-                    RedDBError::Internal(format!("promote rebootstrap pending database: {err}"))
+                    crate::err!(Internal, "promote rebootstrap pending database: {err}")
                 })?;
                 let (fresh, settings) = match open_replacement() {
                     Ok(fresh) => fresh,
@@ -603,7 +559,6 @@ impl RedDBRuntime {
                 self.inner.result_blob_cache.detach_internal_l2();
                 self.inner.runtime_ledger.detach_store();
                 self.inner.query_audit.detach_store();
-
                 let deadline = std::time::Instant::now() + ONLINE_REBOOTSTRAP_CUTOVER_TIMEOUT;
                 let mut swapped_fresh = None;
                 let mut reopened_old: Option<Arc<RedDB>> = None;
@@ -628,9 +583,7 @@ impl RedDBRuntime {
                         {
                             reopened_old = reopen_old();
                             return Err((
-                                RedDBError::Internal(format!(
-                                    "promote rebootstrap pending database: {err}"
-                                )),
+                                crate::err!(Internal, "promote rebootstrap pending database: {err}"),
                                 reopened_old.clone(),
                             ));
                         }
@@ -665,9 +618,7 @@ impl RedDBRuntime {
                                     .runtime_ledger
                                     .rebind_store(Arc::clone(&restored_store));
                                 self.inner.query_audit.rebind_store(restored_store);
-                                return Err(RedDBError::Internal(
-                                    "online rebootstrap cutover timed out waiting for in-flight readers to release old store handles".into(),
-                                ));
+                                return Err(RedDBError::internal("online rebootstrap cutover timed out waiting for in-flight readers to release old store handles"));
                             }
                             std::thread::sleep(ONLINE_REBOOTSTRAP_RETRY_SLEEP);
                         }
@@ -692,37 +643,32 @@ impl RedDBRuntime {
                 swapped_fresh.expect("successful exclusive swap installed the replacement")
             }
         };
-
         self.inner.ec_registry.replace_settings(settings);
         let new_store = fresh_db.store();
         self.inner
             .result_blob_cache
             .rebind_internal_l2(Arc::clone(&new_store))
-            .map_err(|err| RedDBError::Internal(format!("rebind blob cache L2: {err:?}")))?;
+            .map_err(|err| crate::err!(Internal, "rebind blob cache L2: {err:?}"))?;
         self.inner
             .runtime_ledger
             .rebind_store(Arc::clone(&new_store));
         self.inner.query_audit.rebind_store(new_store);
         self.rehydrate_after_db_swap(&fresh_db)?;
         self.inner.db.finish_rebootstrap();
-
         let token = self.config_string("replication.rebootstrap_snapshot_token", "");
         let snapshot_token = (!token.is_empty()).then_some(token);
-
         tracing::info!(
             target: "reddb::replication::rebootstrap",
             checkpoint_lsn = ready.checkpoint_lsn,
             timeline = ready.timeline.0,
             "completed online SwapDb rebootstrap without restart"
         );
-
         Ok(OnlineRebootstrapOutcome {
             checkpoint_lsn: ready.checkpoint_lsn,
             timeline: ready.timeline,
             snapshot_token,
         })
     }
-
     fn rehydrate_after_db_swap(&self, fresh_db: &Arc<RedDB>) -> RedDBResult<()> {
         self.inner.query_cache.write().clear();
         self.inner.fast_point_lookup_cache.write().clear();
@@ -740,7 +686,7 @@ impl RedDBRuntime {
             blob_entries.6 = 0;
             self.inner
                 .result_cache_revision
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                .fetch_add(1, Ordering::SeqCst);
             let ask_empty = self.inner.ask_answer_cache_entries.read().0.is_empty();
             if ask_empty
                 && !self
@@ -750,7 +696,7 @@ impl RedDBRuntime {
             {
                 self.inner
                     .result_cache_populated
-                    .store(false, std::sync::atomic::Ordering::Release);
+                    .store(false, Ordering::Release);
             }
         }
         self.inner.sealed_series.write().clear();
@@ -759,50 +705,42 @@ impl RedDBRuntime {
         self.inner.integrity_tombstones.lock().clear();
         self.inner
             .integrity_tombstones_state
-            .store(0, std::sync::atomic::Ordering::Release);
+            .store(0, Ordering::Release);
         self.inner.views.write().clear();
-        *self.inner.materialized_views.write() =
-            crate::storage::cache::result::MaterializedViewCache::default();
+        *self.inner.materialized_views.write() = MaterializedViewCache::default();
         self.inner.tenant_tables.write().clear();
         self.inner.rls_policies.write().clear();
         self.inner.rls_enabled_tables.write().clear();
-        self.inner
-            .rls_enabled_count
-            .store(0, std::sync::atomic::Ordering::Release);
+        self.inner.rls_enabled_count.store(0, Ordering::Release);
         self.inner.rls_requires_policy.write().clear();
-        *self.inner.schema_vocabulary.write() =
-            crate::runtime::schema_vocabulary::SchemaVocabulary::new();
+        *self.inner.schema_vocabulary.write() = SchemaVocabulary::new();
         self.inner.kv_tag_index.clear();
         self.inner.probabilistic.clear();
         self.inner.index_store.clear_all();
-
         let reloaded_functions = function_catalog::FunctionCatalog::load(fresh_db)?;
         *self.inner.functions.write() = reloaded_functions;
-
         self.rehydrate_snapshot_xid_floor()?;
         self.rehydrate_vcs_snapshot_pins()?;
         self.bootstrap_system_keyed_collections()
-            .map_err(|err| RedDBError::Internal(format!("bootstrap system collections: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "bootstrap system collections: {err}"))?;
         self.rehydrate_declared_column_schemas();
         super::control_event_index::prepare(self)?;
         super::queue_storage_index::prepare(self)?;
         self.rehydrate_runtime_index_registry()?;
         self.rehydrate_kv_tags()?;
         self.load_probabilistic_state()
-            .map_err(|err| RedDBError::Internal(format!("load probabilistic state: {err}")))?;
+            .map_err(|err| crate::err!(Internal, "load probabilistic state: {err}"))?;
         self.rehydrate_tenant_tables()?;
         self.hydrate_table_masking_from_contracts();
         let auth = self.inner.auth_store.read().clone();
         if let (Some(auth), Some(pager)) = (auth, fresh_db.store().pager()) {
             auth.replace_pager(Arc::clone(pager))
-                .map_err(|error| RedDBError::Internal(error.to_string()))?;
+                .map_err(RedDBError::internal)?;
         }
         self.rehydrate_primary_key_indexes();
         self.rehydrate_materialized_view_descriptors()?;
         fresh_db.store().reserve_user_id_floor();
-        self.inner
-            .ddl_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.inner.ddl_epoch.fetch_add(1, Ordering::AcqRel);
         self.publish_replica_watermark(None);
         Ok(())
     }
@@ -813,23 +751,21 @@ mod tests {
     use super::*;
     use crate::replication::{AwaitOutcome, CausalBookmark, ReplicationConfig};
     use crate::storage::StorageDeployPreset;
-
     #[test]
     fn durable_file_term_store_survives_reopen_and_fences_lower_cli_term() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("term_fence.rdb");
-
         {
             let options =
                 RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
-            let runtime = RedDBRuntime::with_options(options).expect("boot primary");
+            let runtime = RedDBRuntime::with_options(options).expect("");
             assert_eq!(runtime.current_replication_term(), 1);
-            assert_eq!(runtime.adopt_replication_term(7).expect("adopt term 7"), 7);
+            assert_eq!(runtime.adopt_replication_term(7).expect(""), 7);
             assert_eq!(runtime.current_replication_term(), 7);
         }
         let options =
             RedDBOptions::persistent(&path).with_replication(ReplicationConfig::primary());
-        let reopened = RedDBRuntime::with_options(options).expect("reopen primary");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         assert_eq!(reopened.current_replication_term(), 7);
         assert!(matches!(
             reopened
@@ -838,15 +774,14 @@ mod tests {
             Ok(crate::replication::FenceVerdict::Fenced(_))
         ));
     }
-
     #[test]
     fn a_promoted_replica_leaves_as_much_room_as_a_primary() {
         use crate::storage::unified::store::disk_room::RoomUse;
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let open = |name: &str, replication: Option<ReplicationConfig>| {
             let mut options = RedDBOptions::persistent(folder.path().join(name))
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("paged profile")
+                .expect("")
                 .with_replica_loop_enabled(false);
             if let Some(replication) = replication {
                 options = options.with_replication(replication);
@@ -863,60 +798,53 @@ mod tests {
         let primary = open("primary.rdb", Some(ReplicationConfig::primary()));
         let of_a_primary = room_to_delete(&primary);
         let alone = open("replica.rdb", None);
-        alone.checkpoint().expect("saved");
+        alone.checkpoint().expect("");
         drop(alone);
         let replica = ReplicationConfig::replica("127.0.0.1:1");
         let replica = open("replica.rdb", Some(replica));
         assert!(room_to_delete(&replica) < of_a_primary);
         replica
             .promote_to_primary_in_process("replica-a", 2, 10)
-            .expect("promoted");
+            .expect("");
         assert_eq!(room_to_delete(&replica), of_a_primary);
     }
-
     #[test]
     fn hot_promote_and_hot_demote_roundtrip_without_restart() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("hot_flip.rdb");
         {
             let seed = RedDBRuntime::with_options(
                 RedDBOptions::persistent(&path).with_bounded_disk_residency(false),
             )
-            .expect("seed local db");
-            seed.checkpoint().expect("seed checkpoint");
+            .expect("");
+            seed.checkpoint().expect("");
         }
         let options = RedDBOptions::persistent(&path)
             .with_replication(ReplicationConfig::replica("127.0.0.1:1"))
             .with_replica_loop_enabled(false);
-        let runtime = RedDBRuntime::with_options(options).expect("boot replica");
-
+        let runtime = RedDBRuntime::with_options(options).expect("");
         assert!(runtime.is_replica());
         assert!(runtime.primary_replication().is_none());
         assert!(runtime
             .execute_query("CREATE TABLE before_flip (id INT)")
             .is_err());
-
         let promoted = runtime
             .promote_to_primary_in_process("replica-a", 2, 10)
-            .expect("hot promote");
+            .expect("");
         assert_eq!(promoted.term, 2);
         assert_eq!(promoted.timeline, reddb_file::TimelineId(2));
         assert!(!runtime.is_replica());
         assert_eq!(runtime.current_replication_term(), 2);
         assert!(runtime.primary_replication().is_some());
-
         runtime.exec("CREATE TABLE after_flip (id INT, label TEXT)");
         runtime.exec("INSERT INTO after_flip (id, label) VALUES (1, 'hot')");
         let rows = runtime.exec("SELECT id, label FROM after_flip");
         assert_eq!(rows.result.records.len(), 1);
         assert!(runtime.primary_logical_head_lsn() > 10);
-
-        let old_primary = runtime
-            .primary_replication()
-            .expect("primary active before demote");
+        let old_primary = runtime.primary_replication().expect("");
         let demoted = runtime
             .demote_to_replica_in_process("127.0.0.1:1".into(), 3)
-            .expect("hot demote");
+            .expect("");
         assert_eq!(demoted.term, 3);
         assert!(runtime.is_replica());
         assert_eq!(runtime.current_replication_term(), 3);
@@ -926,30 +854,28 @@ mod tests {
             .execute_query("INSERT INTO after_flip (id, label) VALUES (2, 'fenced')")
             .is_err());
     }
-
     #[test]
     fn hot_demote_follows_from_before_the_records_of_its_start() {
         for since_start in ["nothing", "confirmed", "written"] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("old_primary.rdb");
             let open = || {
                 let options = RedDBOptions::persistent(&path)
                     .with_replication(ReplicationConfig::primary())
                     .with_replica_loop_enabled(false);
-                RedDBRuntime::with_options(options).expect("boot primary")
+                RedDBRuntime::with_options(options).expect("")
             };
             let runtime = open();
             runtime.exec("CREATE TABLE kept (id INT)");
             let stopped_at = runtime.primary_logical_head_lsn();
             drop(runtime);
-
             let runtime = open();
             let started_at = runtime.primary_logical_head_lsn();
             assert!(started_at > stopped_at);
             let expected = match since_start {
                 "nothing" => stopped_at,
                 "confirmed" => {
-                    let primary = runtime.primary_replication().expect("primary");
+                    let primary = runtime.primary_replication().expect("");
                     assert_eq!(primary.register_replica("replica".into()), started_at);
                     started_at
                 }
@@ -960,24 +886,18 @@ mod tests {
             };
             runtime
                 .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
-                .expect("demote primary");
-            assert_eq!(
-                runtime.current_durable_logical_lsn(),
-                expected,
-                "{since_start}"
-            );
+                .expect("");
+            assert_eq!(runtime.current_durable_logical_lsn(), expected);
         }
     }
-
     #[test]
     fn hot_demote_wakes_blocked_commit_waiter_immediately() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("demote_wake.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_replication(ReplicationConfig::primary())
             .with_replica_loop_enabled(false);
-        let runtime = RedDBRuntime::with_options(options).expect("boot primary");
-
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let parked = runtime
             .primary_replication()
             .unwrap()
@@ -988,63 +908,55 @@ mod tests {
         let handle = std::thread::spawn(move || {
             waiter_rt.await_replica_acks(999, 1, std::time::Duration::from_secs(30))
         });
-
         parked
             .recv_timeout(std::time::Duration::from_secs(2))
-            .expect("commit waiter parked");
+            .expect("");
         runtime
             .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
-            .expect("demote primary");
-
-        let outcome = handle.join().expect("waiter thread joined");
+            .expect("");
+        let outcome = handle.join().expect("");
         assert!(matches!(outcome, AwaitOutcome::TimedOut { .. }));
         assert!(
             started.elapsed() < std::time::Duration::from_secs(3),
-            "demotion must abort blocked commit waiters immediately, took {:?}",
+            "{:?}",
             started.elapsed()
         );
     }
-
     #[test]
     fn online_swapdb_rebootstrap_refuses_causal_serves_noncausal_and_preserves_term() {
         online_swap(|path| {
             RedDBOptions::persistent(path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("profile")
+                .expect("")
         });
     }
-
     #[test]
     fn online_swapdb_rebootstrap_works_with_single_file_storage() {
         online_swap(|path| RedDBOptions::persistent(path).with_bounded_disk_residency(false));
     }
-
     #[test]
     fn online_swapdb_rebootstrap_works_with_four_logs() {
         online_swap(|path| {
             let mut options = RedDBOptions::persistent(path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("profile");
+                .expect("");
             options.wal_lanes = Some(4);
             options
         });
     }
-
     fn create_items(runtime: &RedDBRuntime, tenant: &str) {
         crate::runtime::mvcc::set_current_tenant(tenant.into());
         let created = runtime.execute_query("CREATE TABLE items (id INT PRIMARY KEY, tag TEXT)");
         crate::runtime::mvcc::clear_current_tenant();
-        created.expect("create items");
+        created.expect("");
     }
-
     fn online_swap(options: impl Fn(&std::path::Path) -> RedDBOptions) {
         use crate::ec::config::{EcFieldConfig, EcMode, EcReducer};
-
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let replica_path = dir.path().join("replica.rdb");
         let pending_path = reddb_file::layout::rebootstrap_pending_path(&replica_path);
         {
-            let seed_v1 = RedDBRuntime::with_options(options(&replica_path)).expect("seed v1");
+            let seed_v1 = RedDBRuntime::with_options(options(&replica_path)).expect("");
             for sql in [
                 r#"SET CONFIG ec.wallets.fields = '["balance", "retired"]'"#,
                 "SET CONFIG ec.wallets.balance.reducer = 'max'",
@@ -1055,16 +967,15 @@ mod tests {
             }
             create_items(&seed_v1, "globex");
             seed_v1.exec("INSERT INTO items (id, tag) VALUES (1, 'v1-old')");
-            seed_v1.checkpoint().expect("checkpoint v1");
+            seed_v1.checkpoint().expect("");
             for id in 2..=40 {
                 seed_v1.exec(&format!(
                     "INSERT INTO items (id, tag) VALUES ({id}, 'v1-late')"
                 ));
             }
         }
-
         let wallet = {
-            let seed_v2 = RedDBRuntime::with_options(options(&pending_path)).expect("seed v2");
+            let seed_v2 = RedDBRuntime::with_options(options(&pending_path)).expect("");
             for sql in [
                 r#"SET CONFIG ec.wallets.fields = '["balance", "arrivals"]'"#,
                 "SET CONFIG ec.wallets.balance.mode = 'sync'",
@@ -1078,11 +989,11 @@ mod tests {
                 .db()
                 .row("wallets", vec![("arrivals", Value::Float(10.0))])
                 .save()
-                .expect("wallet")
+                .expect("")
                 .raw();
             seed_v2
                 .ec_add("wallets", "arrivals", wallet, 7.0, None)
-                .expect("pending arrival");
+                .expect("");
             create_items(&seed_v2, "acme");
             seed_v2.exec("INSERT INTO items (id, tag) VALUES (42, 'v2-fresh')");
             seed_v2.db().store().set_config_tree(
@@ -1092,7 +1003,7 @@ mod tests {
                     "rebootstrap_snapshot_token": "tok-online-25",
                 }),
             );
-            seed_v2.checkpoint().expect("checkpoint v2");
+            seed_v2.checkpoint().expect("");
             wallet
         };
         reddb_file::write_rebootstrap_ready_marker(
@@ -1103,16 +1014,14 @@ mod tests {
                 timeline: reddb_file::TimelineId(2),
             },
         )
-        .expect("write ready marker");
-        reddb_file::discard_ready_rebootstrap_marker(&replica_path).expect("defer marker");
-
+        .expect("");
+        reddb_file::discard_ready_rebootstrap_marker(&replica_path).expect("");
         let runtime = RedDBRuntime::with_options(
             options(&replica_path)
                 .with_replication(ReplicationConfig::replica("127.0.0.1:1"))
                 .with_replica_loop_enabled(false),
         )
-        .expect("boot live replica");
-
+        .expect("");
         let registry = &runtime.inner.ec_registry;
         let worker = &runtime.inner.ec_worker;
         assert!(!worker.is_running());
@@ -1120,9 +1029,7 @@ mod tests {
         manual.mode = EcMode::Sync;
         runtime.ec_register_field(manual);
         let check_previous = || {
-            let balance = registry
-                .get("wallets", "balance")
-                .expect("original balance");
+            let balance = registry.get("wallets", "balance").expect("");
             assert_eq!(balance.mode, EcMode::Async);
             assert_eq!(balance.reducer, EcReducer::Max);
             assert_eq!(balance.consolidation_interval_secs, 3600);
@@ -1132,7 +1039,7 @@ mod tests {
             assert!(!worker.is_running());
         };
         check_previous();
-        assert_eq!(runtime.adopt_replication_term(5).expect("adopt term 5"), 5);
+        assert_eq!(runtime.adopt_replication_term(5).expect(""), 5);
         reddb_file::write_rebootstrap_ready_marker(
             &replica_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -1141,11 +1048,11 @@ mod tests {
                 timeline: reddb_file::TimelineId(2),
             },
         )
-        .expect("rewrite ready marker");
+        .expect("");
         let good_copy = dir.path().join("good-copy.rdb");
-        std::fs::rename(&pending_path, &good_copy).expect("set the good copy aside");
+        std::fs::rename(&pending_path, &good_copy).expect("");
         crate::storage::EmbeddedRdbArtifact::create_with_snapshot(&pending_path, b"RDST broken")
-            .expect("write a broken copy");
+            .expect("");
         runtime
             .complete_online_rebootstrap(25)
             .expect_err("a broken copy cannot be opened");
@@ -1169,7 +1076,7 @@ mod tests {
         assert!(runtime.db_causal().is_err());
         assert!(!reddb_file::layout::rebootstrap_ready_marker_path(&replica_path).exists());
         assert!(!reddb_file::layout::rebootstrap_previous_path(&replica_path).exists());
-        std::fs::rename(&good_copy, &pending_path).expect("put the good copy back");
+        std::fs::rename(&good_copy, &pending_path).expect("");
         reddb_file::write_rebootstrap_ready_marker(
             &replica_path,
             &reddb_file::ReplicaRebootstrapReadyMarker {
@@ -1178,7 +1085,7 @@ mod tests {
                 timeline: reddb_file::TimelineId(2),
             },
         )
-        .expect("write the marker of the good copy");
+        .expect("");
         runtime.inner.db.begin_rebootstrap();
         assert!(runtime.is_rebootstrapping());
         let pre_rows = runtime.exec("SELECT id, tag FROM items WHERE id = 1");
@@ -1194,20 +1101,14 @@ mod tests {
                 std::time::Duration::from_millis(20),
             )
             .expect_err("causal wait must refuse during rebootstrap");
-        assert!(
-            causal_err.to_string().contains("re-bootstrapping"),
-            "unexpected error: {causal_err}"
-        );
-        let outcome = runtime
-            .complete_online_rebootstrap(25)
-            .expect("online SwapDb rebootstrap succeeds");
+        assert!(causal_err.to_string().contains("re-bootstrapping"));
+        let outcome = runtime.complete_online_rebootstrap(25).expect("");
         assert_eq!(outcome.checkpoint_lsn, 25);
         assert_eq!(outcome.timeline, reddb_file::TimelineId(2));
         assert_eq!(outcome.snapshot_token.as_deref(), Some("tok-online-25"));
         assert!(!runtime.is_rebootstrapping());
         assert!(runtime.db_causal().is_ok());
-
-        let balance = registry.get("wallets", "balance").expect("new balance");
+        let balance = registry.get("wallets", "balance").expect("");
         assert_eq!(balance.mode, EcMode::Sync);
         assert_eq!(balance.reducer, EcReducer::Min);
         assert_eq!(balance.consolidation_interval_secs, 7200);
@@ -1240,27 +1141,24 @@ mod tests {
             Some(&Value::text("v2-fresh"))
         );
     }
-
     #[test]
     fn swap_db_exclusive_swap_returns_busy_without_deadlocking_in_flight_readers() {
         let swap = crate::replication::swap_db::SwapDb::new(vec![1u64, 2, 3]);
         swap.begin_rebootstrap();
         let held_reader = swap.read_noncausal();
-
         let busy: Result<(), ExclusiveSwapError<&str>> =
             swap.try_exclusive_swap(|_old| Ok(Arc::new(vec![9u64])));
         assert!(matches!(busy, Err(ExclusiveSwapError::Busy)));
         assert_eq!(*swap.read_noncausal(), vec![1u64, 2, 3]);
         assert!(swap.is_rebootstrapping());
-
         drop(held_reader);
         swap.try_exclusive_swap::<_, &str>(|old| {
             drop(old);
             Ok(Arc::new(vec![9u64, 10]))
         })
-        .expect("exclusive swap succeeds once reader drops");
+        .expect("");
         swap.finish_rebootstrap();
         assert!(!swap.is_rebootstrapping());
-        assert_eq!(*swap.read_causal().expect("causal ok"), vec![9u64, 10]);
+        assert_eq!(*swap.read_causal().expect(""), vec![9u64, 10]);
     }
 }

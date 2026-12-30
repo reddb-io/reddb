@@ -1,5 +1,8 @@
 extern crate reddb_server as reddb;
 
+#[path = "support/runtime_ext.rs"]
+mod runtime_ext;
+
 #[path = "../../../tests/grouped/runtime_persistence/vault_capacity.rs"]
 mod capacity;
 #[path = "../../../tests/grouped/runtime_persistence/vault_chain_recovery.rs"]

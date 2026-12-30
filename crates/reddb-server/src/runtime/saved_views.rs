@@ -4,6 +4,8 @@ use super::execution_context::{
     anonymous_request_active, current_auth_identity, current_auth_principal,
 };
 use super::*;
+use crate::storage::UnifiedStore;
+use crate::telemetry::operator_event::OperatorEvent;
 use reddb_rql::ast::CreateViewQuery;
 use std::collections::BTreeMap;
 
@@ -17,12 +19,12 @@ pub(super) struct SavedView {
 
 impl RedDBRuntime {
     pub(super) fn define_view(&self, view: &CreateViewQuery, sql: &str) -> RedDBResult<()> {
-        if !read(&view.name, sql).is_some_and(|saved| same_body(&saved.query, &view.query)) {
-            return Err(RedDBError::Query(format!(
-                "view {} differs from its CREATE VIEW statement",
-                view.name
-            )));
-        }
+        crate::bail_if!(
+            !read(&view.name, sql).is_some_and(|saved| same_body(&saved.query, &view.query)),
+            Query,
+            "view {} differs from its CREATE VIEW statement",
+            view.name
+        );
         let replaced = self.inner.views.read().get(&view.name).cloned();
         if replaced.is_some_and(|view| view.materialized) {
             self.forget_materialized_view(&view.name)?;
@@ -38,7 +40,6 @@ impl RedDBRuntime {
             .insert(view.name.clone(), Arc::new(view.clone()));
         Ok(())
     }
-
     pub(super) fn forget_saved_view(&self, name: &str) -> RedDBResult<bool> {
         let saved = stored(&self.db().store())?.contains_key(name);
         if saved {
@@ -46,7 +47,6 @@ impl RedDBRuntime {
         }
         Ok(saved)
     }
-
     pub(super) fn forget_materialized_view(&self, name: &str) -> RedDBResult<()> {
         self.inner.materialized_views.write().remove(name);
         if self.holds_rows_of_a_view(name)? {
@@ -54,7 +54,6 @@ impl RedDBRuntime {
         }
         materialized_view::remove_by_name(&self.db().store(), name)
     }
-
     fn creator_of_a_view(&self) -> Option<MaterializedViewOwner> {
         self.authentication_enabled()?;
         match current_auth_identity() {
@@ -65,7 +64,6 @@ impl RedDBRuntime {
             None => Some(MaterializedViewOwner::System),
         }
     }
-
     pub(super) fn load_saved_views(&self) {
         let views = stored(&self.db().store()).unwrap_or_else(|error| {
             report("red.storage.metadata", error.to_string());
@@ -75,7 +73,6 @@ impl RedDBRuntime {
             self.use_saved_view(&name, &view);
         }
     }
-
     fn use_saved_view(&self, name: &str, view: &SavedView) {
         let Some(definition) = read(name, &view.sql) else {
             return report(name, format!("the definition of view {name} is unreadable"));
@@ -108,15 +105,15 @@ fn same_body(left: &QueryExpr, right: &QueryExpr) -> bool {
 }
 
 fn report(collection: &str, detail: String) {
-    crate::telemetry::operator_event::OperatorEvent::SchemaCorruption {
+    OperatorEvent::SchemaCorruption {
         collection: collection.to_string(),
         detail,
     }
     .emit_global();
 }
 
-fn stored(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, SavedView>> {
-    let unreadable = || RedDBError::Internal("the saved views are unreadable".into());
+fn stored(store: &UnifiedStore) -> RedDBResult<BTreeMap<String, SavedView>> {
+    let unreadable = || RedDBError::internal("the saved views are unreadable");
     match store.try_get_storage_metadata(DEFINITIONS_KEY)? {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
         Some(Value::Text(views)) => ::serde_json::from_str(&views).map_err(|_| unreadable()),
@@ -124,25 +121,20 @@ fn stored(store: &crate::storage::UnifiedStore) -> RedDBResult<BTreeMap<String, 
     }
 }
 
-pub(super) fn save(
-    store: &crate::storage::UnifiedStore,
-    name: &str,
-    change: &ViewChange,
-) -> RedDBResult<()> {
+pub(super) fn save(store: &UnifiedStore, name: &str, change: &ViewChange) -> RedDBResult<()> {
     let mut views = stored(store)?;
     match change {
         ViewChange::Defined(view) => views.insert(name.to_string(), view.clone()),
         ViewChange::Dropped => views.remove(name),
     };
-    let views =
-        ::serde_json::to_string(&views).map_err(|error| RedDBError::Internal(error.to_string()))?;
+    let views = ::serde_json::to_string(&views).map_err(RedDBError::internal)?;
     store.try_set_storage_metadata(DEFINITIONS_KEY, &crate::serde_json::Value::String(views))?;
     store.sync_control_metadata()?;
     Ok(())
 }
 
 pub(super) fn follow(
-    store: &crate::storage::UnifiedStore,
+    store: &UnifiedStore,
     runtime: Option<&RedDBRuntime>,
     name: &str,
     change: &ViewChange,

@@ -21,7 +21,7 @@ const CERTIFICATE: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191
 fn options(path: &Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::Serverless.selection())
-        .expect("paged storage profile")
+        .expect("")
 }
 
 struct Scope;
@@ -46,11 +46,10 @@ fn scope(tenant: Option<&str>, username: Option<&str>, role: Role) -> Scope {
 }
 
 fn open(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
-    let runtime = RedDBRuntime::with_options(options(path)).expect("runtime");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
+    let runtime = RedDBRuntime::with_options(options(path)).expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
     let auth = Arc::new(
-        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE)
-            .expect("vault"),
+        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE).expect(""),
     );
     auth.ensure_vault_secret_key();
     runtime.set_auth_store(Arc::clone(&auth));
@@ -59,28 +58,24 @@ fn open(path: &Path) -> (RedDBRuntime, Arc<AuthStore>) {
 
 fn value(runtime: &RedDBRuntime, sql: &str, column: &str) -> Value {
     let result = runtime.exec(sql);
-    result.result.records[0]
-        .get(column)
-        .expect("column")
-        .clone()
+    result.result.records[0].get(column).expect("").clone()
 }
 
 fn grant(auth: &AuthStore, user: UserId, id: &str, statements: &str) {
     let json = format!(r#"{{"id":"{id}","version":1,"statements":{statements}}}"#);
-    auth.put_policy(Policy::from_json_str(&json).expect("policy"))
-        .expect("store policy");
-    auth.attach_policy(PrincipalRef::User(user), id)
-        .expect("attach policy");
+    auth.put_policy(Policy::from_json_str(&json).expect(""))
+        .expect("");
+    auth.attach_policy(PrincipalRef::User(user), id).expect("");
 }
 
 fn contains_plaintext(path: &Path, probe: &[u8]) -> bool {
-    std::fs::read_dir(path).expect("directory").any(|entry| {
-        let path = entry.expect("entry").path();
+    std::fs::read_dir(path).expect("").any(|entry| {
+        let path = entry.expect("").path();
         if path.is_dir() {
             contains_plaintext(&path, probe)
         } else {
             std::fs::read(path)
-                .expect("file")
+                .expect("")
                 .windows(probe.len())
                 .any(|bytes| bytes == probe)
         }
@@ -90,14 +85,14 @@ fn contains_plaintext(path: &Path, probe: &[u8]) -> bool {
 #[test]
 fn window_outputs_remain_secret_when_the_destination_row_has_null_or_public_input() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, _) = open(&directory.path().join("window-null.rdb"));
     runtime.exec("CREATE TABLE typed_windows (id INTEGER, token SECRET)");
     runtime
         .db()
         .store()
         .create_collection("mixed_windows")
-        .expect("untyped windows");
+        .expect("");
     for table in ["typed_windows", "mixed_windows"] {
         runtime
             .exec(&format!(
@@ -117,13 +112,13 @@ fn window_outputs_remain_secret_when_the_destination_row_has_null_or_public_inpu
             let mut has_secret_result = false;
             for record in &result.result.records {
                 assert!(matches!(record.get("id"), Some(Value::Integer(_))));
-                match record.get("value").expect("window result") {
+                match record.get("value").expect("") {
                     Value::Secret(_) => has_secret_result = true,
                     Value::Null => {}
-                    exposed => panic!("{table}: {expression} exposed {exposed:?}"),
+                    exposed => panic!("{table} {expression} {exposed:?}"),
                 }
             }
-            assert!(has_secret_result, "{table}: {expression}");
+            assert!(has_secret_result);
         }
         assert_eq!(
             runtime
@@ -144,31 +139,27 @@ fn window_outputs_remain_secret_when_the_destination_row_has_null_or_public_inpu
             .result
             .records
             .iter()
-            .all(|record| { record.get("value").expect("value").display_string() == "***" }));
+            .all(|record| { record.get("value").expect("").display_string() == "***" }));
     }
 }
 
 #[test]
 fn sealed_large_tables_filter_secret_columns_in_the_statement_context() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, _) = open(&directory.path().join("large.rdb"));
     runtime.exec("SET SECRET token = 'synthetic-large-filter'");
     runtime.exec("CREATE TABLE typed (id INTEGER, token SECRET)");
-    runtime
-        .db()
-        .store()
-        .create_collection("untyped")
-        .expect("untyped collection");
+    runtime.db().store().create_collection("untyped").expect("");
     for table in ["typed", "untyped"] {
-        let collection = runtime.db().store().get_collection(table).expect("table");
+        let collection = runtime.db().store().get_collection(table).expect("");
         for batch in 0..20 {
             let rows = (batch * 512..(batch + 1) * 512)
                 .map(|id| format!("({id}, SECRET('synthetic-large-filter'))"))
                 .collect::<Vec<_>>()
                 .join(", ");
             runtime.exec(&format!("INSERT INTO {table} (id, token) VALUES {rows}"));
-            collection.force_seal().expect("seal segment");
+            collection.force_seal().expect("");
         }
         assert_eq!(collection.count(), 10240);
         for predicate in [
@@ -177,12 +168,12 @@ fn sealed_large_tables_filter_secret_columns_in_the_statement_context() {
             "token = $secrets.default.token",
         ] {
             let result = runtime.exec(&format!("SELECT id, token FROM {table} WHERE {predicate}"));
-            assert_eq!(result.result.records.len(), 10240, "{table}: {predicate}");
+            assert_eq!(result.result.records.len(), 10240);
             assert!(result
                 .result
                 .records
                 .iter()
-                .all(|record| { record.get("token").expect("token").display_string() == "***" }));
+                .all(|record| { record.get("token").expect("").display_string() == "***" }));
         }
         assert_eq!(
             value(
@@ -198,7 +189,7 @@ fn sealed_large_tables_filter_secret_columns_in_the_statement_context() {
 #[test]
 fn references_and_vault_commands_share_default_and_named_entries() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, _) = open(&directory.path().join("vault.rdb"));
     runtime.exec("SET SECRET acme.token = 'match-me'");
     assert_eq!(
@@ -244,7 +235,7 @@ fn references_and_vault_commands_share_default_and_named_entries() {
 #[test]
 fn secret_columns_filter_on_plaintext_and_reference_updates_stay_encrypted_after_restart() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("columns.rdb");
     let probe = "synthetic_reference_assignment_contract_20261003";
     {
@@ -291,20 +282,13 @@ fn secret_columns_filter_on_plaintext_and_reference_updates_stay_encrypted_after
                 |error| !error.to_string().contains(probe),
                 |result| !format!("{:?}", result.result).contains(probe)
             ));
-        let collection = runtime
-            .db()
-            .store()
-            .get_collection("accounts")
-            .expect("accounts");
+        let collection = runtime.db().store().get_collection("accounts").expect("");
         for entity in collection.query_all(|_| true) {
             if let EntityData::Row(row) = entity.data {
-                assert!(
-                    matches!(row.get_field("token"), Some(Value::Secret(_))),
-                    "plaintext secret in storage"
-                );
+                assert!(matches!(row.get_field("token"), Some(Value::Secret(_))));
             }
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
     assert!(!contains_plaintext(directory.path(), probe.as_bytes()));
     let (runtime, _) = open(&path);
@@ -325,7 +309,7 @@ fn secret_columns_filter_on_plaintext_and_reference_updates_stay_encrypted_after
 #[test]
 fn transformed_and_nested_secret_expressions_are_computed_but_masked() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, _) = open(&directory.path().join("expressions.rdb"));
     runtime.exec("SET SECRET token = 'eight123'");
     runtime.exec("CREATE TABLE probes (id INTEGER, token SECRET)");
@@ -352,8 +336,7 @@ fn transformed_and_nested_secret_expressions_are_computed_but_masked() {
                 }
             )
             .display_string(),
-            "***",
-            "{sql}"
+            "***"
         );
     }
     assert_eq!(
@@ -377,7 +360,6 @@ fn transformed_and_nested_secret_expressions_are_computed_but_masked() {
     assert!(runtime
         .execute_query("UPDATE probes SET id = LENGTH($secrets.default.token)")
         .is_err());
-
     runtime.exec("CREATE TABLE matches (token TEXT)");
     runtime.exec("INSERT INTO matches (token) VALUES ('eight123')");
     assert_eq!(
@@ -399,8 +381,7 @@ fn transformed_and_nested_secret_expressions_are_computed_but_masked() {
                 .result
                 .records
                 .len(),
-            1,
-            "{predicate}"
+            1
         );
     }
 }
@@ -408,7 +389,7 @@ fn transformed_and_nested_secret_expressions_are_computed_but_masked() {
 #[test]
 fn tenant_secret_values_versions_lists_and_watch_events_are_isolated() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, _) = open(&directory.path().join("tenants.rdb"));
     runtime.exec("CREATE VAULT app");
     runtime.exec("VAULT PUT app.token = 'platform'");
@@ -447,7 +428,7 @@ fn tenant_secret_values_versions_lists_and_watch_events_are_isolated() {
 #[test]
 fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_admin() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, auth) = open(&directory.path().join("permissions.rdb"));
     runtime.exec("CREATE VAULT acme");
     runtime.exec("VAULT PUT acme.a.b.c.token = 'allowed'");
@@ -455,7 +436,7 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
     runtime.exec("CREATE TABLE probes (id INTEGER, token TEXT)");
     runtime.exec("INSERT INTO probes (id, token) VALUES (1, 'allowed'), (2, 'outside')");
     auth.create_user("reader", "synthetic-password", Role::Read)
-        .expect("reader");
+        .expect("");
     {
         let _scope = scope(None, Some("reader"), Role::Read);
         assert!(runtime
@@ -472,7 +453,7 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
         );
     }
     auth.create_user("admin", "synthetic-password", Role::Admin)
-        .expect("admin");
+        .expect("");
     grant(
         &auth,
         UserId::platform("reader"),
@@ -519,7 +500,7 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
         );
     }
     auth.detach_policy(PrincipalRef::User(UserId::platform("reader")), "use-prefix")
-        .expect("revoke");
+        .expect("");
     grant(
         &auth,
         UserId::platform("reader"),
@@ -555,7 +536,7 @@ fn use_and_reveal_are_separate_prefix_grants_can_be_revoked_and_deny_applies_to_
 #[test]
 fn tenant_user_grants_use_only_local_entries_and_platform_sharing_is_explicit() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, auth) = open(&directory.path().join("sharing.rdb"));
     runtime.exec("CREATE VAULT app");
     runtime.exec("VAULT PUT app.token = 'shared'");
@@ -566,7 +547,7 @@ fn tenant_user_grants_use_only_local_entries_and_platform_sharing_is_explicit() 
         runtime.exec("VAULT PUT app.token = 'local'");
     }
     auth.create_user_in_tenant(Some("acme"), "a", "synthetic-password", Role::Read)
-        .expect("tenant user");
+        .expect("");
     grant(
         &auth,
         UserId::from_parts(Some("acme"), "a"),
@@ -622,15 +603,14 @@ fn tenant_user_grants_use_only_local_entries_and_platform_sharing_is_explicit() 
 #[test]
 fn vault_administration_in_transactions_is_rejected_and_failed_creation_leaves_no_collection() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("transactions.rdb");
-    let runtime = RedDBRuntime::with_options(options(&path)).expect("runtime");
+    let runtime = RedDBRuntime::with_options(options(&path)).expect("");
     assert!(runtime.execute_query("CREATE VAULT failed").is_err());
     assert!(runtime.db().store().get_collection("failed").is_none());
-    let pager = runtime.db().store().pager().cloned().expect("pager");
+    let pager = runtime.db().store().pager().cloned().expect("");
     let auth = Arc::new(
-        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE)
-            .expect("vault"),
+        AuthStore::with_vault_certificate(AuthConfig::default(), pager, CERTIFICATE).expect(""),
     );
     runtime.set_auth_store(auth);
     runtime.exec("CREATE VAULT failed");
@@ -650,16 +630,16 @@ fn vault_administration_in_transactions_is_rejected_and_failed_creation_leaves_n
 #[test]
 fn bootstrap_preserves_chosen_certificate_and_passphrase_survives_reopen_and_export() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
-    let runtime = RedDBRuntime::with_options(options(&directory.path().join("certificate.rdb")))
-        .expect("runtime");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
+    let directory = tempfile::tempdir().expect("");
+    let runtime =
+        RedDBRuntime::with_options(options(&directory.path().join("certificate.rdb"))).expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
     let auth =
         AuthStore::with_vault_certificate(AuthConfig::default(), Arc::clone(&pager), CERTIFICATE)
-            .expect("certificate");
+            .expect("");
     assert_eq!(
         auth.bootstrap("admin", "synthetic-login-password")
-            .expect("bootstrap")
+            .expect("")
             .certificate
             .as_deref(),
         Some(CERTIFICATE)
@@ -669,28 +649,27 @@ fn bootstrap_preserves_chosen_certificate_and_passphrase_survives_reopen_and_exp
         Arc::clone(&pager),
         CERTIFICATE
     )
-    .expect("reopen")
+    .expect("")
     .is_bootstrapped());
     assert!(
         AuthStore::with_vault_certificate(AuthConfig::default(), pager, "human-password")
             .err()
-            .expect("malformed certificate")
+            .expect("")
             .to_string()
             .contains("hexadecimal")
     );
-
-    let runtime = RedDBRuntime::with_options(options(&directory.path().join("passphrase.rdb")))
-        .expect("runtime");
-    let pager = runtime.db().store().pager().cloned().expect("pager");
+    let runtime =
+        RedDBRuntime::with_options(options(&directory.path().join("passphrase.rdb"))).expect("");
+    let pager = runtime.db().store().pager().cloned().expect("");
     let auth = AuthStore::with_vault_passphrase(
         AuthConfig::default(),
         Arc::clone(&pager),
         "minha senha arbitraria",
     )
-    .expect("passphrase");
+    .expect("");
     assert!(auth
         .bootstrap("admin", "independent-login-password")
-        .expect("bootstrap")
+        .expect("")
         .certificate
         .is_none());
     assert!(AuthStore::with_vault_passphrase(
@@ -710,17 +689,17 @@ fn bootstrap_preserves_chosen_certificate_and_passphrase_survives_reopen_and_exp
         Arc::clone(&pager),
         "minha senha arbitraria"
     )
-    .expect("passphrase reopen")
+    .expect("")
     .is_bootstrapped());
-    let vault = Vault::with_passphrase(&pager, "minha senha arbitraria").expect("vault");
+    let vault = Vault::with_passphrase(&pager, "minha senha arbitraria").expect("");
     let state = VaultState {
         kv: std::collections::HashMap::from([("probe".into(), "synthetic-secret".into())]),
         ..VaultState::default()
     };
-    let exported = vault.seal_logical_export(&state).expect("export");
+    let exported = vault.seal_logical_export(&state).expect("");
     assert_eq!(
         Vault::unseal_logical_export_with_passphrase(&exported, "minha senha arbitraria")
-            .expect("import")
+            .expect("")
             .kv["probe"],
         "synthetic-secret"
     );
@@ -730,28 +709,28 @@ fn bootstrap_preserves_chosen_certificate_and_passphrase_survives_reopen_and_exp
 #[test]
 fn tenant_admin_policies_and_bare_users_are_scoped_to_the_session() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, auth) = open(&directory.path().join("policy-tenant.rdb"));
     runtime.exec("CREATE VAULT app");
     runtime.exec("VAULT PUT app.token = 'platform-only'");
     auth.create_user("a", "synthetic-password", Role::Read)
-        .expect("platform a");
+        .expect("");
     auth.create_user_in_tenant(Some("acme"), "a", "synthetic-password", Role::Read)
-        .expect("tenant a");
+        .expect("");
     auth.create_user_in_tenant(Some("acme"), "owner", "synthetic-password", Role::Admin)
-        .expect("tenant owner");
+        .expect("");
     {
         let _scope = scope(Some("acme"), None, Role::Admin);
         runtime.exec("VAULT PUT app.token = 'local-only'");
     }
-    let mut policy = Policy::from_json_str(r#"{"id":"local-owner","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#).expect("policy");
+    let mut policy = Policy::from_json_str(r#"{"id":"local-owner","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#).expect("");
     policy.tenant = Some("acme".into());
-    auth.put_policy(policy).expect("owner policy");
+    auth.put_policy(policy).expect("");
     auth.attach_policy(
         PrincipalRef::User(UserId::from_parts(Some("acme"), "owner")),
         "local-owner",
     )
-    .expect("attach");
+    .expect("");
     {
         let _scope = scope(Some("acme"), Some("owner"), Role::Admin);
         assert_eq!(
@@ -771,10 +750,7 @@ fn tenant_admin_policies_and_bare_users_are_scoped_to_the_session() {
     }
     assert!(auth.effective_policies(&UserId::platform("a")).is_empty());
     assert_eq!(
-        auth.get_policy("local-use")
-            .expect("policy")
-            .tenant
-            .as_deref(),
+        auth.get_policy("local-use").expect("").tenant.as_deref(),
         Some("acme")
     );
     let _scope = scope(Some("acme"), Some("a"), Role::Read);
@@ -795,13 +771,9 @@ fn tenant_admin_policies_and_bare_users_are_scoped_to_the_session() {
 #[test]
 fn untyped_secret_columns_preserve_encryption_and_aggregation_sensitivity() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, _) = open(&directory.path().join("untyped.rdb"));
-    runtime
-        .db()
-        .store()
-        .create_collection("loose")
-        .expect("untyped legacy collection");
+    runtime.db().store().create_collection("loose").expect("");
     runtime.exec("INSERT INTO loose (id, token) VALUES (1, SECRET('original'))");
     runtime.exec("UPDATE loose SET token = 'replacement'");
     assert_eq!(
@@ -827,18 +799,10 @@ fn untyped_secret_columns_preserve_encryption_and_aggregation_sensitivity() {
     );
     let ordered =
         runtime.exec("SELECT COUNT(*) AS count FROM loose GROUP BY id ORDER BY MIN(token)");
-    assert!(
-        !format!("{:?}", ordered.result.records).contains("replacement"),
-        "{:?}",
-        ordered.result.records
-    );
+    assert!(!format!("{:?}", ordered.result.records).contains("replacement"));
     let aggregate = runtime
         .exec("SELECT COUNT(*) AS count FROM loose GROUP BY id HAVING MIN(token) = 'replacement'");
-    assert!(
-        !format!("{:?}", aggregate.result.records).contains("replacement"),
-        "{:?}",
-        aggregate.result.records
-    );
+    assert!(!format!("{:?}", aggregate.result.records).contains("replacement"));
     assert_eq!(aggregate.result.records.len(), 1);
     assert_eq!(
         runtime
@@ -853,7 +817,7 @@ fn untyped_secret_columns_preserve_encryption_and_aggregation_sensitivity() {
 #[test]
 fn concurrent_vault_writes_allocate_unique_ordered_versions() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, _) = open(&directory.path().join("concurrent.rdb"));
     runtime.exec("CREATE VAULT app");
     let runtime = Arc::new(runtime);
@@ -873,14 +837,14 @@ fn concurrent_vault_writes_allocate_unique_ordered_versions() {
         })
         .collect();
     for thread in threads {
-        thread.join().expect("writer");
+        thread.join().expect("");
     }
     let history = runtime.exec("VAULT HISTORY app.token");
     let versions: Vec<_> = history
         .result
         .records
         .iter()
-        .map(|row| row.get("version").cloned().expect("version"))
+        .map(|row| row.get("version").cloned().expect(""))
         .collect();
     assert_eq!(versions, (1..=32).map(Value::Integer).collect::<Vec<_>>());
 }
@@ -889,12 +853,12 @@ fn concurrent_vault_writes_allocate_unique_ordered_versions() {
 fn legacy_platform_secrets_remain_usable_without_exposing_internal_keys_or_resurrecting_purged_values(
 ) {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (runtime, auth) = open(&directory.path().join("legacy.rdb"));
     auth.vault_kv_try_set("old.token".into(), "legacy-value".into())
-        .expect("legacy fixture");
+        .expect("");
     auth.vault_kv_try_set("red.iam.synthetic".into(), "internal-value".into())
-        .expect("internal fixture");
+        .expect("");
     assert_eq!(
         value(&runtime, "VAULT REVEAL red.vault.old.token", "value"),
         Value::text("legacy-value")
@@ -926,14 +890,14 @@ fn legacy_platform_secrets_remain_usable_without_exposing_internal_keys_or_resur
         "UPDATE red.vault SET value = 'plaintext'",
         "DELETE FROM red.vault",
     ] {
-        assert!(runtime.execute_query(sql).is_err(), "{sql}");
+        assert!(runtime.execute_query(sql).is_err());
     }
 }
 
 #[test]
 fn native_vault_dump_restores_versions_tenants_and_metadata_with_imported_keys() {
     let _scope = scope(None, None, Role::Admin);
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let (source, source_auth) = open(&directory.path().join("source.rdb"));
     source.exec("CREATE VAULT app WITH OWN MASTER KEY");
     source.exec("VAULT PUT app.token = 'platform-v1' TAGS ['scope-tag']");
@@ -942,15 +906,13 @@ fn native_vault_dump_restores_versions_tenants_and_metadata_with_imported_keys()
         let _scope = scope(Some("acme"), None, Role::Admin);
         source.exec("VAULT PUT app.token = 'tenant-value'");
     }
-    let records = source
-        .export_vault_collection_records("app")
-        .expect("native dump");
+    let records = source.export_vault_collection_records("app").expect("");
     assert_eq!(records.len(), 3);
     assert!(!records.join("").contains("platform-v1"));
     let (destination, destination_auth) = open(&directory.path().join("destination.rdb"));
     destination_auth
         .vault_kv_try_import(source_auth.vault_kv_snapshot())
-        .expect("import source keys");
+        .expect("");
     assert!(destination
         .import_vault_collection_records(
             "invalid",
@@ -962,7 +924,7 @@ fn native_vault_dump_restores_versions_tenants_and_metadata_with_imported_keys()
     assert_eq!(
         destination
             .import_vault_collection_records("app", &records, source.db().store().format_version())
-            .expect("restore"),
+            .expect(""),
         3
     );
     let restored_history = destination.exec("VAULT HISTORY app.token");
@@ -993,5 +955,5 @@ fn native_vault_dump_restores_versions_tenants_and_metadata_with_imported_keys()
     assert!(destination
         .import_vault_collection_records("app", &records, source.db().store().format_version())
         .is_err());
-    destination.checkpoint().expect("checkpoint");
+    destination.checkpoint().expect("");
 }

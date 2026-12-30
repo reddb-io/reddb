@@ -24,7 +24,6 @@ fn reachable_btree_pages(store: &UnifiedStore, root_page: u32) -> Option<u64> {
     let pager = store.pager()?;
     let mut stack = vec![root_page];
     let mut visited = HashSet::new();
-
     while let Some(page_id) = stack.pop() {
         if page_id == 0 || visited.contains(&page_id) {
             continue;
@@ -33,7 +32,6 @@ fn reachable_btree_pages(store: &UnifiedStore, root_page: u32) -> Option<u64> {
             return None;
         }
         visited.insert(page_id);
-
         let page = pager.read_page(page_id).ok()?;
         match page.page_type().ok()? {
             PageType::BTreeLeaf => {}
@@ -41,7 +39,6 @@ fn reachable_btree_pages(store: &UnifiedStore, root_page: u32) -> Option<u64> {
             _ => return None,
         }
     }
-
     Some(visited.len() as u64)
 }
 
@@ -49,7 +46,6 @@ fn interior_children(page: &crate::storage::engine::Page) -> Option<Vec<u32>> {
     let data = page.as_bytes();
     let cell_count = page.cell_count() as usize;
     let mut children = Vec::with_capacity(cell_count + 1);
-
     for index in 0..cell_count {
         let slot_pos = INTERIOR_DATA_OFFSET.checked_add(index.checked_mul(2)?)?;
         if slot_pos + 2 > PAGE_SIZE {
@@ -71,11 +67,9 @@ fn interior_children(page: &crate::storage::engine::Page) -> Option<Vec<u32>> {
             data[child_pos + 3],
         ]));
     }
-
     let right_child = page.right_child();
     if right_child != 0 {
         children.push(right_child);
     }
-
     Some(children)
 }

@@ -6,7 +6,7 @@ use reddb_types::Value;
 
 #[test]
 fn parameter_cache_rebinds_types_and_preserves_arity_errors() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let query = "SELECT $1 AS bound_value";
     for value in [
         Value::Integer(i64::MAX),
@@ -36,11 +36,11 @@ fn parameter_cache_rebinds_types_and_preserves_arity_errors() {
 
 #[test]
 fn parameter_cache_preserves_transactions_and_recreated_schema() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let rt = RedDBRuntime::with_options(RedDBOptions::persistent(
         directory.path().join("params.rdb"),
     ))
-    .expect("runtime");
+    .expect("");
     rt.exec("CREATE TABLE items (id INT PRIMARY KEY, payload TEXT)");
     let insert = "INSERT INTO items (id,payload) VALUES ($1,$2)";
     rt.exec("BEGIN");
@@ -68,7 +68,7 @@ fn parameter_cache_preserves_transactions_and_recreated_schema() {
 
 #[test]
 fn parameter_cache_rechecks_identity_and_policy_changes() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     for query in [
         "CREATE TABLE guarded (id INT, owner TEXT)",
         "INSERT INTO guarded (id,owner) VALUES (1,'alice'),(2,'bob')",
@@ -82,7 +82,7 @@ fn parameter_cache_rechecks_identity_and_policy_changes() {
         set_current_auth_identity(user.into(), Role::Read);
         let result = rt.execute_query_with_params(query, &[Value::Integer(0)]);
         clear_current_auth_identity();
-        let result = result.expect("scoped query");
+        let result = result.expect("");
         assert_eq!(result.result.records.len(), 1);
         assert_eq!(
             result.result.records[0].get("id"),
@@ -93,12 +93,12 @@ fn parameter_cache_rechecks_identity_and_policy_changes() {
     set_current_auth_identity("alice".into(), Role::Read);
     let result = rt.execute_query_with_params(query, &[Value::Integer(0)]);
     clear_current_auth_identity();
-    assert!(result.expect("default denial").result.records.is_empty());
+    assert!(result.expect("").result.records.is_empty());
 }
 
 #[test]
 fn parameter_cache_resolves_current_configuration() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE TABLE probes (id INT)");
     rt.exec("INSERT INTO probes (id) VALUES (1)");
     let query = "SELECT $config.mode AS cfg_mode FROM probes WHERE id=$1";

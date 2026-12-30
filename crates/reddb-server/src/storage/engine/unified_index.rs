@@ -43,15 +43,12 @@ impl StorageRef {
     pub fn node(id: impl Into<String>) -> Self {
         StorageRef::Node(id.into())
     }
-
     pub fn edge(id: impl Into<String>) -> Self {
         StorageRef::Edge(id.into())
     }
-
     pub fn vector(collection: impl Into<String>, vector_id: u64) -> Self {
         StorageRef::Vector(VectorKey::new(collection, vector_id))
     }
-
     pub fn row(table: impl Into<String>, row_id: u64) -> Self {
         StorageRef::Row(RowKey::new(table, row_id))
     }
@@ -72,7 +69,6 @@ impl CrossRef {
             metadata: None,
         }
     }
-
     pub fn with_metadata(mut self, key: &str, value: &str) -> Self {
         self.metadata
             .get_or_insert_with(HashMap::new)
@@ -111,7 +107,6 @@ impl UnifiedIndex {
             row_to_vectors: RwLock::new(HashMap::new()),
         }
     }
-
     pub fn link_node_to_vector(&self, node_id: &str, collection: &str, vector_id: u64) {
         let key = VectorKey::new(collection, vector_id);
         if let Ok(mut map) = self.node_to_vectors.write() {
@@ -123,7 +118,6 @@ impl UnifiedIndex {
             map.insert(key, node_id.to_string());
         }
     }
-
     pub fn get_node_vectors(&self, node_id: &str) -> Vec<VectorKey> {
         self.node_to_vectors
             .read()
@@ -131,7 +125,6 @@ impl UnifiedIndex {
             .and_then(|map| map.get(node_id).cloned())
             .unwrap_or_default()
     }
-
     pub fn get_vector_node(&self, collection: &str, vector_id: u64) -> Option<String> {
         let key = VectorKey::new(collection, vector_id);
         self.vector_to_node
@@ -139,7 +132,6 @@ impl UnifiedIndex {
             .ok()
             .and_then(|map| map.get(&key).cloned())
     }
-
     pub fn unlink_node_from_vector(&self, node_id: &str, collection: &str, vector_id: u64) {
         let key = VectorKey::new(collection, vector_id);
         if let Ok(mut map) = self.node_to_vectors.write() {
@@ -154,7 +146,6 @@ impl UnifiedIndex {
             map.remove(&key);
         }
     }
-
     pub fn link_node_to_row(&self, node_id: &str, table: &str, row_id: u64) {
         let key = RowKey::new(table, row_id);
         if let Ok(mut map) = self.node_to_rows.write() {
@@ -166,7 +157,6 @@ impl UnifiedIndex {
             map.insert(key, node_id.to_string());
         }
     }
-
     pub fn get_node_rows(&self, node_id: &str) -> Vec<RowKey> {
         self.node_to_rows
             .read()
@@ -174,7 +164,6 @@ impl UnifiedIndex {
             .and_then(|map| map.get(node_id).cloned())
             .unwrap_or_default()
     }
-
     pub fn get_row_node(&self, table: &str, row_id: u64) -> Option<String> {
         let key = RowKey::new(table, row_id);
         self.row_to_node
@@ -182,7 +171,6 @@ impl UnifiedIndex {
             .ok()
             .and_then(|map| map.get(&key).cloned())
     }
-
     pub fn unlink_node_from_row(&self, node_id: &str, table: &str, row_id: u64) {
         let key = RowKey::new(table, row_id);
         if let Ok(mut map) = self.node_to_rows.write() {
@@ -197,7 +185,6 @@ impl UnifiedIndex {
             map.remove(&key);
         }
     }
-
     pub fn register_edge(&self, edge_id: &str, source_node: &str, target_node: &str) {
         if let Ok(mut map) = self.edge_to_nodes.write() {
             map.insert(
@@ -206,20 +193,17 @@ impl UnifiedIndex {
             );
         }
     }
-
     pub fn get_edge_nodes(&self, edge_id: &str) -> Option<(String, String)> {
         self.edge_to_nodes
             .read()
             .ok()
             .and_then(|map| map.get(edge_id).cloned())
     }
-
     pub fn unregister_edge(&self, edge_id: &str) {
         if let Ok(mut map) = self.edge_to_nodes.write() {
             map.remove(edge_id);
         }
     }
-
     pub fn link_vector_to_row(&self, collection: &str, vector_id: u64, table: &str, row_id: u64) {
         let vkey = VectorKey::new(collection, vector_id);
         let rkey = RowKey::new(table, row_id);
@@ -230,7 +214,6 @@ impl UnifiedIndex {
             map.entry(rkey).or_insert_with(Vec::new).push(vkey);
         }
     }
-
     pub fn get_vector_row(&self, collection: &str, vector_id: u64) -> Option<RowKey> {
         let key = VectorKey::new(collection, vector_id);
         self.vector_to_row
@@ -238,7 +221,6 @@ impl UnifiedIndex {
             .ok()
             .and_then(|map| map.get(&key).cloned())
     }
-
     pub fn get_row_vectors(&self, table: &str, row_id: u64) -> Vec<VectorKey> {
         let key = RowKey::new(table, row_id);
         self.row_to_vectors
@@ -247,10 +229,8 @@ impl UnifiedIndex {
             .and_then(|map| map.get(&key).cloned())
             .unwrap_or_default()
     }
-
     pub fn resolve(&self, source: &StorageRef) -> Vec<StorageRef> {
         let mut results = Vec::new();
-
         match source {
             StorageRef::Node(node_id) => {
                 for vkey in self.get_node_vectors(node_id) {
@@ -283,15 +263,12 @@ impl UnifiedIndex {
                 }
             }
         }
-
         results
     }
-
     pub fn resolve_transitive(&self, source: &StorageRef, max_depth: usize) -> Vec<StorageRef> {
         let mut visited = std::collections::HashSet::new();
         let mut results = Vec::new();
         let mut frontier = vec![source.clone()];
-
         for _ in 0..max_depth {
             let mut next_frontier = Vec::new();
             for current in frontier {
@@ -310,10 +287,8 @@ impl UnifiedIndex {
             }
             frontier = next_frontier;
         }
-
         results
     }
-
     pub fn remove_node(&self, node_id: &str) {
         if let Ok(mut nv) = self.node_to_vectors.write() {
             if let Some(vectors) = nv.remove(node_id) {
@@ -334,7 +309,6 @@ impl UnifiedIndex {
             }
         }
     }
-
     pub fn remove_vector(&self, collection: &str, vector_id: u64) {
         let key = VectorKey::new(collection, vector_id);
         if let Ok(mut vn) = self.vector_to_node.write() {
@@ -362,7 +336,6 @@ impl UnifiedIndex {
             }
         }
     }
-
     pub fn stats(&self) -> UnifiedIndexStats {
         let node_to_vector_count = self
             .node_to_vectors
@@ -375,7 +348,6 @@ impl UnifiedIndex {
             .map(|m| m.values().map(|v| v.len()).sum())
             .unwrap_or(0);
         let vector_to_row_count = self.vector_to_row.read().map(|m| m.len()).unwrap_or(0);
-
         UnifiedIndexStats {
             node_to_vector_count,
             node_to_row_count,
@@ -383,7 +355,6 @@ impl UnifiedIndex {
             total_refs: node_to_vector_count + node_to_row_count + vector_to_row_count,
         }
     }
-
     pub fn clear(&self) {
         if let Ok(mut m) = self.node_to_vectors.write() {
             m.clear();
@@ -418,7 +389,6 @@ impl Default for UnifiedIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_node_vector_linking() {
         let idx = UnifiedIndex::new();
@@ -430,7 +400,6 @@ mod tests {
         let node = idx.get_vector_node("embeddings", 42);
         assert_eq!(node, Some("host:1".to_string()));
     }
-
     #[test]
     fn test_node_row_linking() {
         let idx = UnifiedIndex::new();
@@ -442,7 +411,6 @@ mod tests {
         let node = idx.get_row_node("hosts", 100);
         assert_eq!(node, Some("host:1".to_string()));
     }
-
     #[test]
     fn test_resolve() {
         let idx = UnifiedIndex::new();
@@ -454,7 +422,6 @@ mod tests {
         assert_eq!(refs.len(), 1);
         assert!(matches!(&refs[0], StorageRef::Node(id) if id == "host:1"));
     }
-
     #[test]
     fn test_transitive_resolve() {
         let idx = UnifiedIndex::new();
@@ -468,29 +435,24 @@ mod tests {
             |r| matches!(r, StorageRef::Vector(vk) if vk.collection == "embeddings" && vk.vector_id == 42)
         ));
     }
-
     #[test]
     fn test_multiple_vectors_per_node() {
         let idx = UnifiedIndex::new();
         idx.link_node_to_vector("host:1", "embeddings", 1);
         idx.link_node_to_vector("host:1", "embeddings", 2);
         idx.link_node_to_vector("host:1", "descriptions", 1);
-
         let vectors = idx.get_node_vectors("host:1");
         assert_eq!(vectors.len(), 3);
     }
-
     #[test]
     fn test_unlink() {
         let idx = UnifiedIndex::new();
         idx.link_node_to_vector("host:1", "embeddings", 42);
         assert!(idx.get_vector_node("embeddings", 42).is_some());
-
         idx.unlink_node_from_vector("host:1", "embeddings", 42);
         assert!(idx.get_vector_node("embeddings", 42).is_none());
         assert!(idx.get_node_vectors("host:1").is_empty());
     }
-
     #[test]
     fn test_stats() {
         let idx = UnifiedIndex::new();
@@ -498,7 +460,6 @@ mod tests {
         idx.link_node_to_vector("host:1", "embeddings", 2);
         idx.link_node_to_row("host:1", "hosts", 100);
         idx.link_vector_to_row("embeddings", 3, "hosts", 200);
-
         let stats = idx.stats();
         assert_eq!(stats.node_to_vector_count, 2);
         assert_eq!(stats.node_to_row_count, 1);

@@ -5,13 +5,7 @@ use reddb_types::Value;
 fn first_record<'a>(
     result: &'a reddb::runtime::RuntimeQueryResult,
 ) -> &'a reddb::storage::query::UnifiedRecord {
-    assert_eq!(
-        result.result.records.len(),
-        1,
-        "expected one row for `{}`; got {:?}",
-        result.query,
-        result.result.records
-    );
+    assert_eq!(result.result.records.len(), 1);
     &result.result.records[0]
 }
 
@@ -23,11 +17,11 @@ fn text_value(record: &reddb::storage::query::UnifiedRecord, names: &[&str]) -> 
                 Value::Integer(value) => value.to_string(),
                 Value::UnsignedInteger(value) => value.to_string(),
                 Value::Float(value) => value.to_string(),
-                other => panic!("expected text-compatible {name}, got {other:?} in {record:?}"),
+                other => panic!("{name} {other:?} {record:?}"),
             };
         }
     }
-    panic!("missing any of {names:?} in {record:?}");
+    panic!("{names:?} {record:?}");
 }
 
 fn int_value(record: &reddb::storage::query::UnifiedRecord, names: &[&str]) -> i64 {
@@ -36,11 +30,11 @@ fn int_value(record: &reddb::storage::query::UnifiedRecord, names: &[&str]) -> i
             return match value {
                 Value::Integer(value) => *value,
                 Value::UnsignedInteger(value) => *value as i64,
-                other => panic!("expected integer {name}, got {other:?} in {record:?}"),
+                other => panic!("{name} {other:?} {record:?}"),
             };
         }
     }
-    panic!("missing any of {names:?} in {record:?}");
+    panic!("{names:?} {record:?}");
 }
 
 fn ids_from(rt: &RedDBRuntime, sql: &str) -> Vec<i64> {
@@ -86,7 +80,6 @@ fn seed_users_orders_regions(rt: &RedDBRuntime) {
 fn subquery_can_nest_inside_subquery() {
     let rt = runtime();
     seed_users_orders_regions(&rt);
-
     let ids = ids_from(
         &rt,
         "SELECT id FROM users \
@@ -98,7 +91,6 @@ fn subquery_can_nest_inside_subquery() {
          ) \
          ORDER BY id",
     );
-
     assert_eq!(ids, vec![1, 3]);
 }
 
@@ -106,7 +98,6 @@ fn subquery_can_nest_inside_subquery() {
 fn from_subquery_can_itself_contain_from_and_where_subqueries() {
     let rt = runtime();
     seed_users_orders_regions(&rt);
-
     let ids = ids_from(
         &rt,
         "SELECT id FROM ( \
@@ -117,7 +108,6 @@ fn from_subquery_can_itself_contain_from_and_where_subqueries() {
          ) AS buyers \
          ORDER BY id",
     );
-
     assert_eq!(ids, vec![3, 4]);
 }
 
@@ -134,7 +124,6 @@ fn join_accepts_subquery_side_and_kv_json_side() {
         &rt,
         "KV PUT profiles.carol = {\"user\":{\"plan\":\"pro\",\"tier\":2}}",
     );
-
     let result = exec(
         &rt,
         "SELECT u.id, p.value.user.plan AS plan \
@@ -163,7 +152,6 @@ fn join_accepts_table_and_timeseries_collection() {
          ('checkout.latency', 42.0, {\"service\":\"checkout\"}, 1704067200000000000), \
          ('search.latency', 7.0, {\"service\":\"search\"}, 1704067200000000001)",
     );
-
     let result = exec(
         &rt,
         "SELECT s.id, m.value AS metric_value \
@@ -187,7 +175,6 @@ fn graph_table_function_subqueries_can_reference_ctes_and_nested_subqueries() {
         &rt,
         "INSERT INTO gedges (src, dst) VALUES (1, 2), (2, 3), (3, 4)",
     );
-
     let result = exec(
         &rt,
         "WITH enabled_nodes AS (SELECT id FROM gnodes WHERE enabled = true) \
@@ -200,20 +187,13 @@ fn graph_table_function_subqueries_can_reference_ctes_and_nested_subqueries() {
              ) \
          )",
     );
-
     assert_eq!(result.engine, "runtime-graph-tvf-inline");
-    assert_eq!(
-        result.result.records.len(),
-        3,
-        "records={:?}",
-        result.result.records
-    );
+    assert_eq!(result.result.records.len(), 3);
 }
 
 #[test]
 fn bare_json_literals_insert_into_documents_kv_and_table_json_columns() {
     let rt = runtime();
-
     exec(&rt, "CREATE DOCUMENT docs_json");
     exec(
         &rt,
@@ -225,7 +205,6 @@ fn bare_json_literals_insert_into_documents_kv_and_table_json_columns() {
         "SELECT body.user.name AS name FROM docs_json WHERE body.user.active = true",
     );
     assert_eq!(text_value(first_record(&doc), &["name"]), "Ada");
-
     exec(&rt, "CREATE KV kv_json");
     exec(
         &rt,
@@ -236,7 +215,6 @@ fn bare_json_literals_insert_into_documents_kv_and_table_json_columns() {
         "SELECT value.user.plan AS plan FROM kv_json WHERE key = 'profile'",
     );
     assert_eq!(text_value(first_record(&kv), &["plan"]), "pro");
-
     exec(&rt, "CREATE TABLE table_json (id INT, payload JSON)");
     exec(
         &rt,

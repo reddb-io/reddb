@@ -20,7 +20,6 @@ impl Severity {
             Self::Critical => "critical",
         }
     }
-
     pub fn as_upper(&self) -> &'static str {
         match self {
             Self::Info => "INFO",
@@ -30,7 +29,6 @@ impl Severity {
             Self::Critical => "CRITICAL",
         }
     }
-
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "info" | "informational" | "none" => Some(Self::Info),
@@ -41,7 +39,6 @@ impl Severity {
             _ => None,
         }
     }
-
     pub fn cvss_range(&self) -> (f32, f32) {
         match self {
             Self::Info => (0.0, 0.0),
@@ -51,7 +48,6 @@ impl Severity {
             Self::Critical => (9.0, 10.0),
         }
     }
-
     pub fn from_cvss(score: f32) -> Self {
         if score >= 9.0 {
             Self::Critical
@@ -65,7 +61,6 @@ impl Severity {
             Self::Info
         }
     }
-
     pub fn weight(&self) -> u8 {
         match self {
             Self::Info => 0,
@@ -75,7 +70,6 @@ impl Severity {
             Self::Critical => 4,
         }
     }
-
     pub fn color_code(&self) -> &'static str {
         match self {
             Self::Info => "\x1b[37m",

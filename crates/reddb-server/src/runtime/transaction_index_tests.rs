@@ -23,10 +23,10 @@ pub(super) struct Server {
 
 impl Server {
     pub(super) fn start(method: &str, on_disk: bool) -> Self {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"))
             .with_bounded_disk_residency(on_disk);
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let by_index = Arc::new(AtomicUsize::new(0));
         let server = Self {
             runtime,
@@ -62,7 +62,6 @@ impl Server {
         }
         server
     }
-
     pub(super) fn at_phase(&self, action: impl Fn(MutationTestPhase) + Send + Sync + 'static) {
         let count = Arc::clone(&self.by_index);
         let hook = move |table: &str, phase| {
@@ -79,7 +78,6 @@ impl Server {
             .index_store_ref()
             .set_mutation_test_hook(Some(Arc::new(hook)));
     }
-
     pub(super) fn try_run(
         &self,
         connection: u64,
@@ -99,17 +97,14 @@ impl Server {
         clear_current_connection_id();
         result
     }
-
     pub(super) fn run(&self, connection: u64, sql: &str) -> u64 {
         self.try_run(connection, sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"))
             .affected_rows
     }
-
     pub(super) fn checkpoint(&self) {
-        self.runtime.flush().expect("checkpoint");
+        self.runtime.flush().expect("");
     }
-
     fn ids(&self, connection: u64, condition: &str) -> Vec<i64> {
         let sql = format!("SELECT id FROM items WHERE {condition}");
         let answer = self
@@ -127,19 +122,14 @@ impl Server {
         ids.sort_unstable();
         ids
     }
-
     fn with_value(&self, connection: u64, v: i64) -> (Vec<i64>, bool) {
         let before = self.by_index.load(Ordering::SeqCst);
         let found = self.ids(connection, &format!("v = {v}"));
         let allowed = self.by_index.load(Ordering::SeqCst) > before;
-        assert_eq!(
-            found,
-            self.ids(connection, &format!("v + 0 = {v}")),
-            "v = {v}"
-        );
+        assert_eq!(found, self.ids(connection, &format!("v + 0 = {v}")));
         let range = self.ids(connection, &format!("v >= {v} AND v < {}", v + 2));
         let every = format!("v + 0 >= {v} AND v + 0 < {}", v + 2);
-        assert_eq!(range, self.ids(connection, &every), "{every}");
+        assert_eq!(range, self.ids(connection, &every));
         (found, allowed)
     }
 }
@@ -190,7 +180,6 @@ fn a_transaction_finds_its_own_changes_through_an_index() {
                 check(6, vec![], true);
                 server.run(1, "INSERT INTO items (id, v, owner) VALUES (6, 6, 1)");
                 check(6, vec![6], true);
-
                 server.run(1, "SAVEPOINT here");
                 assert_eq!(server.run(1, "UPDATE items SET v = 50 WHERE v = 5"), 12);
                 check(5, vec![], true);
@@ -211,7 +200,7 @@ fn a_transaction_finds_its_own_changes_through_an_index() {
                 for id in [8, 6, 1000] {
                     server.run(1, &format!("BEGIN{level}"));
                     let sql = format!("INSERT INTO items (id, v, owner) VALUES ({id}, 8, 1)");
-                    assert!(server.try_run(1, &sql).is_err(), "the key {id} is taken");
+                    assert!(server.try_run(1, &sql).is_err());
                     server.run(1, "ROLLBACK");
                 }
             }
@@ -229,7 +218,6 @@ fn a_transaction_reads_the_table_when_others_changed_it() {
             server.run(2, "UPDATE items SET v = 50 WHERE id = 5");
             server.run(3, "BEGIN");
             server.run(3, "INSERT INTO others (id) VALUES (1)");
-
             server.run(1, "BEGIN");
             let unchanged = |step: &str| {
                 for (v, expected) in [(5, first_rows(5)), (50, vec![]), (6, first_rows(6))] {
@@ -258,7 +246,7 @@ fn a_transaction_reads_the_table_when_others_changed_it() {
             server.run(1, "BEGIN");
             assert!(server.with_value(1, 9).1);
             server.run(2, "INSERT INTO items (id, v, owner) VALUES (2000, 9, 1)");
-            assert_eq!(server.with_value(1, 9), (first_rows(9), true), "only added");
+            assert_eq!(server.with_value(1, 9), (first_rows(9), true));
             server.run(2, "UPDATE items SET v = 90 WHERE id = 9");
             assert_eq!(server.with_value(1, 9), (first_rows(9), false));
             server.run(1, "UPDATE items SET v = 9 WHERE id = 10");
@@ -279,16 +267,16 @@ fn an_index_built_later_does_not_answer_for_an_older_transaction() {
             assert_eq!(server.with_value(1, 5), (first_rows(5), true));
             server.run(2, "UPDATE items SET v = 50 WHERE id = 5");
             server.run(2, &format!("CREATE {how} items_v ON items (v) USING BTREE"));
-            assert_eq!(server.with_value(1, 5), (first_rows(5), false), "{how}");
+            assert_eq!(server.with_value(1, 5), (first_rows(5), false));
             server.run(1, "COMMIT");
             server.run(1, "BEGIN");
             assert!(server.with_value(1, 6).1);
             server.run(2, "DROP INDEX items_v ON items");
             server.run(2, &format!("CREATE {how} items_v ON items (v) USING BTREE"));
-            assert_eq!(server.with_value(1, 6), (first_rows(6), false), "{how}");
+            assert_eq!(server.with_value(1, 6), (first_rows(6), false));
             server.run(1, "COMMIT");
             server.run(1, "BEGIN");
-            assert_eq!(server.with_value(1, 6), (first_rows(6), true), "{how}");
+            assert_eq!(server.with_value(1, 6), (first_rows(6), true));
             server.run(1, "COMMIT");
         }
     }
@@ -331,7 +319,6 @@ fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
                 assert_eq!(found, expected, "{setup}");
                 allowed
             };
-
             server.run(2, "BEGIN");
             assert_eq!(server.run(2, "UPDATE items SET v = 50 WHERE id = 5"), 1);
             server.run(1, "BEGIN");
@@ -346,7 +333,6 @@ fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
                 check("another owner", &first);
             }
             server.run(1, "COMMIT");
-
             let now: &[i64] = if tenancy {
                 &[1, 65, 125, 185, 245]
             } else {
@@ -354,10 +340,7 @@ fn row_policies_and_tenancy_give_the_answer_of_a_full_read() {
             };
             server.run(1, "BEGIN");
             let allowed = check("a new transaction", now);
-            assert!(
-                allowed || tenancy,
-                "{method}: the policy kept the index away"
-            );
+            assert!(allowed || tenancy);
             assert_eq!(server.run(2, "UPDATE items SET v = 50 WHERE id = 125"), 1);
             assert!(!check("changed again", now));
             server.run(1, "COMMIT");
@@ -426,7 +409,7 @@ fn random_transactions_get_the_answer_of_a_full_read() {
                     } else {
                         format!("UPDATE items SET v = {to} WHERE {}", mine("v"))
                     };
-                    assert_eq!(server.run(connection, &sql), every, "step {step}: {sql}");
+                    assert_eq!(server.run(connection, &sql), every);
                 }
                 11 if random(8) == 0 => server.checkpoint(),
                 12 if !open && random(12) == 0 => {
@@ -443,8 +426,5 @@ fn random_transactions_get_the_answer_of_a_full_read() {
             }
         }
     }
-    assert!(
-        inside_by_index > 100,
-        "only {inside_by_index} reads by index"
-    );
+    assert!(inside_by_index > 100);
 }

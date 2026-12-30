@@ -9,7 +9,7 @@ use runtime_ext::RuntimeTestExt;
 use std::sync::Arc;
 
 fn rt() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime boots")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -76,7 +76,7 @@ fn record_with_name<'a>(
                 Some(Value::Text(s)) if s.as_ref() == needle
             )
         })
-        .unwrap_or_else(|| panic!("no record with name='{needle}'"))
+        .unwrap_or_else(|| panic!("{needle}"))
 }
 
 #[test]
@@ -88,16 +88,15 @@ fn signed_collection_accepts_valid_signature() {
     let payload = canonical_for(&[("name", "alice")]);
     let sig = sign_payload(&sk, &payload);
     rt.exec(&signed_insert_sql("sc", "alice", &pk, &sig));
-
     let res = rt.exec("SELECT * FROM sc");
     let row = record_with_name(&res, "alice");
     let stored_pk = match row.get("signer_pubkey") {
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("expected Text signer_pubkey, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     let stored_sig = match row.get("signature") {
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("expected Text signature, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     assert_eq!(stored_pk, hex_encode(&pk));
     assert_eq!(stored_sig, hex_encode(&sig));
@@ -110,12 +109,9 @@ fn signed_collection_rejects_missing_signature_fields() {
     create_signed_collection(&rt, "sc", &[&sk]);
     let err = rt.exec_err("INSERT INTO sc (name) VALUES ('alice')");
     let crate::RedDBError::InvalidOperation(msg) = &err else {
-        panic!("expected InvalidOperation, got {err:?}");
+        panic!("{err:?}");
     };
-    assert!(
-        msg.starts_with("SignedWriteError:MissingSignatureFields"),
-        "got {msg}"
-    );
+    assert!(msg.starts_with("SignedWriteError:MissingSignatureFields"));
 }
 
 #[test]
@@ -129,12 +125,9 @@ fn signed_collection_rejects_unknown_signer() {
     let sig = sign_payload(&stranger, &payload);
     let err = rt.exec_err(&signed_insert_sql("sc", "alice", &pk, &sig));
     let RedDBError::InvalidOperation(msg) = &err else {
-        panic!("expected InvalidOperation, got {err:?}");
+        panic!("{err:?}");
     };
-    assert!(
-        msg.starts_with("SignedWriteError:UnknownSigner"),
-        "got {msg}"
-    );
+    assert!(msg.starts_with("SignedWriteError:UnknownSigner"));
 }
 
 #[test]
@@ -147,12 +140,9 @@ fn signed_collection_rejects_tampered_payload_as_invalid_signature() {
     let sig = sign_payload(&sk, &signed_payload);
     let err = rt.exec_err(&signed_insert_sql("sc", "mallory", &pk, &sig));
     let RedDBError::InvalidOperation(msg) = &err else {
-        panic!("expected InvalidOperation, got {err:?}");
+        panic!("{err:?}");
     };
-    assert!(
-        msg.starts_with("SignedWriteError:InvalidSignature"),
-        "got {msg}"
-    );
+    assert!(msg.starts_with("SignedWriteError:InvalidSignature"));
 }
 
 #[test]
@@ -182,14 +172,14 @@ fn alter_collection_add_revoke_signer_round_trip_with_history() {
         "SELECT * FROM sc WHERE signer_pubkey = '{}'",
         hex_encode(&pk2)
     ));
-    assert_eq!(res.result.records.len(), 1, "past row remains readable");
+    assert_eq!(res.result.records.len(), 1);
     let stored_pk_hex = match res.result.records[0].get("signer_pubkey") {
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("expected Text signer_pubkey, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     let stored_sig_hex = match res.result.records[0].get("signature") {
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("expected Text signature, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     let stored_pk = decode_hex(&stored_pk_hex).unwrap();
     let stored_sig = decode_hex(&stored_sig_hex).unwrap();
@@ -197,18 +187,14 @@ fn alter_collection_add_revoke_signer_round_trip_with_history() {
     pk_arr.copy_from_slice(&stored_pk);
     let mut sig_arr = [0u8; SIGNATURE_LEN];
     sig_arr.copy_from_slice(&stored_sig);
-    reverify_row(&pk_arr, &sig_arr, &payload)
-        .expect("standalone Ed25519 verifier accepts the stored row");
+    reverify_row(&pk_arr, &sig_arr, &payload).expect("");
     let payload2 = canonical_for(&[("name", "after-revoke")]);
     let sig2b = sign_payload(&sk2, &payload2);
     let err = rt.exec_err(&signed_insert_sql("sc", "after-revoke", &pk2, &sig2b));
     let RedDBError::InvalidOperation(msg) = &err else {
-        panic!("expected InvalidOperation, got {err:?}");
+        panic!("{err:?}");
     };
-    assert!(
-        msg.starts_with("SignedWriteError:RevokedSigner"),
-        "got {msg}"
-    );
+    assert!(msg.starts_with("SignedWriteError:RevokedSigner"));
     let payload1 = canonical_for(&[("name", "from-sk1")]);
     let sig1 = sign_payload(&sk1, &payload1);
     rt.exec(&signed_insert_sql(
@@ -225,7 +211,6 @@ fn where_signer_pubkey_filter_returns_only_matching_rows() {
     let sk_a = signing_key(1);
     let sk_b = signing_key(2);
     create_signed_collection(&rt, "sc", &[&sk_a, &sk_b]);
-
     let pk_a = pubkey_of(&sk_a);
     let pk_b = pubkey_of(&sk_b);
     let payload_a = canonical_for(&[("name", "from-a")]);
@@ -262,7 +247,6 @@ fn concurrent_inserts_from_two_distinct_signers_both_land() {
     let sk_a = signing_key(1);
     let sk_b = signing_key(2);
     create_signed_collection(&rt, "sc", &[&sk_a, &sk_b]);
-
     let pk_a = pubkey_of(&sk_a);
     let pk_b = pubkey_of(&sk_b);
     let payload_a = canonical_for(&[("name", "alpha")]);
@@ -271,14 +255,12 @@ fn concurrent_inserts_from_two_distinct_signers_both_land() {
     let sig_b = sign_payload(&sk_b, &payload_b);
     let stmt_a = signed_insert_sql("sc", "alpha", &pk_a, &sig_a);
     let stmt_b = signed_insert_sql("sc", "bravo", &pk_b, &sig_b);
-
     let rt_a = Arc::clone(&rt);
     let rt_b = Arc::clone(&rt);
     let h_a = std::thread::spawn(move || rt_a.execute_query(&stmt_a));
     let h_b = std::thread::spawn(move || rt_b.execute_query(&stmt_b));
-    h_a.join().expect("join a").expect("a accepted");
-    h_b.join().expect("join b").expect("b accepted");
-
+    h_a.join().expect("").expect("");
+    h_b.join().expect("").expect("");
     let res = rt.exec("SELECT * FROM sc");
     assert_eq!(res.result.records.len(), 3);
     let _ = record_with_name(&res, "alpha");
@@ -298,20 +280,19 @@ fn standalone_verifier_round_trips_canonical_payload() {
     let row = record_with_name(&res, "carol");
     let stored_pk_hex = match row.get("signer_pubkey") {
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("text expected, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     let stored_sig_hex = match row.get("signature") {
         Some(Value::Text(s)) => s.to_string(),
-        other => panic!("text expected, got {other:?}"),
+        other => panic!("{other:?}"),
     };
     let stored_pk = decode_hex(&stored_pk_hex).unwrap();
     let stored_sig = decode_hex(&stored_sig_hex).unwrap();
     let vk =
         VerifyingKey::from_bytes(<&[u8; SIGNER_PUBKEY_LEN]>::try_from(&stored_pk[..]).unwrap())
-            .expect("vk parses");
+            .expect("");
     let mut sig_arr = [0u8; SIGNATURE_LEN];
     sig_arr.copy_from_slice(&stored_sig);
     let signature = ed25519_dalek::Signature::from_bytes(&sig_arr);
-    vk.verify(&payload, &signature)
-        .expect("standalone ed25519_dalek verifier accepts stored row");
+    vk.verify(&payload, &signature).expect("");
 }

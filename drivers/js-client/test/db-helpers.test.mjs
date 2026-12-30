@@ -1,8 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-
 import { RedDB, RedDBError } from '../src/index.js'
-
 function fakeDb(handler) {
   const calls = []
   const client = {
@@ -14,7 +12,6 @@ function fakeDb(handler) {
   }
   return { db: new RedDB(client), calls }
 }
-
 test('db.exists returns true and false from SHOW COLLECTIONS without throwing', async () => {
   const { db, calls } = fakeDb((_, params) => {
     if (params.sql.includes("'users'")) {
@@ -22,7 +19,6 @@ test('db.exists returns true and false from SHOW COLLECTIONS without throwing', 
     }
     return { rows: [] }
   })
-
   assert.equal(await db.exists('users'), true)
   assert.equal(await db.exists('missing'), false)
   assert.deepEqual(calls.map((call) => call.params.sql), [
@@ -30,7 +26,6 @@ test('db.exists returns true and false from SHOW COLLECTIONS without throwing', 
     "SHOW COLLECTIONS WHERE name = 'missing'",
   ])
 })
-
 test('db.list returns collection metadata with capabilities array', async () => {
   const { db } = fakeDb(() => ({
     rows: [
@@ -38,24 +33,20 @@ test('db.list returns collection metadata with capabilities array', async () => 
       { name: 'jobs', model: 'queue', capabilities: ['push'] },
     ],
   }))
-
   assert.deepEqual(await db.list(), [
     { name: 'users', model: 'table', entities: 2, capabilities: [] },
     { name: 'jobs', model: 'queue', capabilities: ['push'] },
   ])
 })
-
 test('db.from builds typed SELECT queries and returns rows', async () => {
   const { db, calls } = fakeDb(() => ({
     rows: [{ id: 2, name: 'Bob' }],
   }))
-
   const rows = await db
     .from('users')
     .select('id', 'name')
     .where('id = $1', 2)
     .run()
-
   assert.deepEqual(rows, [{ id: 2, name: 'Bob' }])
   assert.deepEqual(calls[0], {
     method: 'query',
@@ -65,7 +56,6 @@ test('db.from builds typed SELECT queries and returns rows', async () => {
     },
   })
 })
-
 test('chained where calls preserve each predicate and its parameter order', async () => {
   const { db, calls } = fakeDb()
   const first = db.from('bookings').select('id').where('id = $1 OR id = $2', [1, 2])
@@ -79,19 +69,16 @@ test('chained where calls preserve each predicate and its parameter order', asyn
     { sql: 'SELECT id FROM bookings WHERE id = $1 OR id = $2', params: [1, 2] },
   ])
 })
-
 test('db.from validates identifiers before query dispatch', async () => {
   const { db, calls } = fakeDb(() => {
     throw new Error('query should not be dispatched')
   })
-
   await assert.rejects(
     () => db.from('bad-name').select('id').run(),
     (err) => err instanceof RedDBError && err.code === 'INVALID_IDENTIFIER',
   )
   assert.equal(calls.length, 0)
 })
-
 test('documents.insert emits the inline JSON literal form (ADR 0067 #1709)', async () => {
   const { db, calls } = fakeDb((_, params) => {
     if (params.sql.startsWith('INSERT')) {
@@ -99,9 +86,7 @@ test('documents.insert emits the inline JSON literal form (ADR 0067 #1709)', asy
     }
     return { rows: [] }
   })
-
   await db.documents.insert('events', { level: 'info' })
-
   const insertSql = calls
     .map((call) => call.params.sql)
     .find((sql) => sql.startsWith('INSERT'))

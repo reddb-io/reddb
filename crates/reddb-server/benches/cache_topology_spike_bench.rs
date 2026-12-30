@@ -29,7 +29,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
         }
         System.alloc(layout)
     }
-
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         System.dealloc(ptr, layout);
     }
@@ -55,7 +54,6 @@ impl Workload {
             Self::MixedWriteHeavy,
         ]
     }
-
     fn name(self) -> &'static str {
         match self {
             Self::PointReadHotL1 => "point-read-hot-l1",
@@ -81,7 +79,6 @@ impl Candidate {
             Self::PromoteOnSecondHit,
         ]
     }
-
     fn name(self) -> &'static str {
         match self {
             Self::BaselineShipped => "baseline-shipped",
@@ -89,7 +86,6 @@ impl Candidate {
             Self::PromoteOnSecondHit => "promote-on-second-hit",
         }
     }
-
     fn hypothesis(self) -> &'static str {
         match self {
             Self::BaselineShipped => {
@@ -174,7 +170,6 @@ impl BaselineTopology {
             keys,
         }
     }
-
     fn read(&mut self, idx: usize) -> bool {
         if idx % 4 == 0 {
             self.page_cache.get((idx % WORKING_SET) as u32).is_some()
@@ -184,7 +179,6 @@ impl BaselineTopology {
                 .is_some()
         }
     }
-
     fn write(&mut self, idx: usize) {
         let key_idx = idx % WORKING_SET;
         self.blob_cache
@@ -195,7 +189,6 @@ impl BaselineTopology {
             )
             .expect("baseline write");
     }
-
     fn stats_since(&self, before_blob_l2_reads: u64, before_page_hits: u64) -> TopologyStats {
         let blob = self.blob_cache.stats();
         let page = self.page_cache.stats();
@@ -212,11 +205,9 @@ impl BaselineTopology {
             writes: blob.insertions(),
         }
     }
-
     fn raw_l2_reads(&self) -> u64 {
         self.blob_cache.stats().l2_metadata_reads()
     }
-
     fn raw_page_hits(&self) -> u64 {
         self.page_cache.stats().hits
     }
@@ -268,7 +259,6 @@ impl SlotArenaTopology {
         topology.stats = TopologyStats::default();
         topology
     }
-
     fn read(&mut self, idx: usize) -> bool {
         let key = idx % WORKING_SET;
         if let Some(&slot_idx) = self.index.get(&(key as u64)) {
@@ -287,18 +277,15 @@ impl SlotArenaTopology {
         self.stats.misses += 1;
         false
     }
-
     fn write(&mut self, idx: usize) {
         let key = idx % self.l2_present.len();
         self.l2_present[key] = true;
         self.install(key);
         self.stats.writes += 1;
     }
-
     fn stats(&self) -> TopologyStats {
         self.stats
     }
-
     fn should_promote(&mut self, key: usize) -> bool {
         if !self.promote_on_second_hit {
             return true;
@@ -311,7 +298,6 @@ impl SlotArenaTopology {
             false
         }
     }
-
     fn install(&mut self, key: usize) {
         let key = key as u64;
         if let Some(&slot_idx) = self.index.get(&key) {
@@ -331,7 +317,6 @@ impl SlotArenaTopology {
         };
         self.index.insert(key, slot_idx);
     }
-
     fn victim_slot(&mut self) -> usize {
         loop {
             let idx = self.hand;
@@ -357,21 +342,18 @@ impl Topology {
             Candidate::PromoteOnSecondHit => Self::SlotArena(SlotArenaTopology::new(true)),
         }
     }
-
     fn read(&mut self, idx: usize) -> bool {
         match self {
             Self::Baseline(topology) => topology.read(idx),
             Self::SlotArena(topology) => topology.read(idx),
         }
     }
-
     fn write(&mut self, idx: usize) {
         match self {
             Self::Baseline(topology) => topology.write(idx),
             Self::SlotArena(topology) => topology.write(idx),
         }
     }
-
     fn stats(&self, before_blob_l2_reads: u64, before_page_hits: u64) -> TopologyStats {
         match self {
             Self::Baseline(topology) => {
@@ -380,14 +362,12 @@ impl Topology {
             Self::SlotArena(topology) => topology.stats(),
         }
     }
-
     fn raw_l2_reads(&self) -> u64 {
         match self {
             Self::Baseline(topology) => topology.raw_l2_reads(),
             Self::SlotArena(_) => 0,
         }
     }
-
     fn raw_page_hits(&self) -> u64 {
         match self {
             Self::Baseline(topology) => topology.raw_page_hits(),
@@ -400,7 +380,6 @@ fn cache_topology_spike(c: &mut Criterion) {
     let rows = run_matrix();
     assert_boundary_crossing(&rows);
     maybe_write_report(&rows);
-
     let mut group = c.benchmark_group("cache-topology-spike");
     group.sample_size(10);
     group.measurement_time(Duration::from_secs(1));

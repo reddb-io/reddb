@@ -150,7 +150,6 @@ impl IndexStore {
             .reserve_candidate_memory(bytes)
             .map_err(read_error)
     }
-
     fn collect_candidates_from_sample<I>(&self, ids: I) -> RedDBResult<HashCandidates>
     where
         I: Iterator<Item = EntityId> + Clone,
@@ -176,7 +175,6 @@ impl IndexStore {
             None => result.into(),
         })
     }
-
     pub(crate) fn collect_candidates<I>(&self, ids: I) -> RedDBResult<HashCandidates>
     where
         I: Iterator<Item = EntityId> + Clone,
@@ -184,7 +182,6 @@ impl IndexStore {
         self.hash.sample_candidate_memory().map_err(read_error)?;
         self.collect_candidates_from_sample(ids)
     }
-
     pub(crate) fn candidate_set<I>(&self, ids: I) -> RedDBResult<CandidateSet>
     where
         I: Iterator<Item = u64> + Clone,
@@ -203,7 +200,6 @@ impl IndexStore {
             _owner: owner,
         })
     }
-
     pub(crate) fn candidate_bitmap(&self, mut ids: HashCandidates) -> RedDBResult<CandidateBitmap> {
         ids.as_mut_slice().sort_unstable_by_key(|id| id.raw());
         let bytes = bitmap_workspace_bytes(&ids)?;
@@ -217,7 +213,6 @@ impl IndexStore {
             _owner: owner,
         })
     }
-
     pub(crate) fn intersect_candidates(
         &self,
         lists: Vec<HashCandidates>,
@@ -225,7 +220,6 @@ impl IndexStore {
         let (ids, _) = self.intersect_candidates_with_trace(lists)?;
         Ok(ids)
     }
-
     fn intersect_candidates_with_trace(
         &self,
         mut lists: Vec<HashCandidates>,
@@ -235,7 +229,6 @@ impl IndexStore {
         const STRAT_SORTED: u8 = 2;
         const STRAT_TINY: u8 = 4;
         const STRAT_BITMAP: u8 = 8;
-
         if lists.is_empty() || lists.iter().any(|list| list.is_empty()) {
             return Ok((Vec::new().into(), STRAT_EMPTY));
         }
@@ -244,16 +237,13 @@ impl IndexStore {
             sort_and_dedup_candidates(&mut only);
             return Ok((only, STRAT_SINGLE));
         }
-
         lists.sort_unstable_by_key(|list| list.len());
         let mut iter = lists.into_iter();
         let mut acc = iter.next().expect("len >= 2");
         let original_acc_len = acc.len();
         sort_and_dedup_candidates(&mut acc);
         let mut used_mask = 0u8;
-
         let mut acc_bitmap: Option<CandidateBitmap> = None;
-
         for other in iter {
             if let Some(bm) = acc_bitmap.take() {
                 if bm.is_empty() {
@@ -278,7 +268,6 @@ impl IndexStore {
                     continue;
                 }
             }
-
             if acc.is_empty() {
                 return Ok((Vec::new().into(), used_mask));
             }
@@ -313,7 +302,6 @@ impl IndexStore {
             acc = Vec::new().into();
             acc_bitmap = Some(bm);
         }
-
         if let Some(bm) = acc_bitmap {
             if bm.is_empty() {
                 return Ok((Vec::new().into(), used_mask));
@@ -322,7 +310,6 @@ impl IndexStore {
             drop(bm);
             return Ok((result, used_mask));
         }
-
         if acc.is_empty() {
             return Ok((Vec::new().into(), used_mask));
         }
@@ -332,10 +319,8 @@ impl IndexStore {
                 return Ok((shrunk, used_mask));
             }
         }
-
         Ok((acc, used_mask))
     }
-
     #[cfg(test)]
     pub(crate) fn intersect_candidates_strategy_for_test(
         &self,
@@ -352,7 +337,6 @@ impl IndexStore {
         };
         Ok((ids, strategy))
     }
-
     pub(crate) fn sorted_range_candidates(
         &self,
         collection: &str,
@@ -393,7 +377,6 @@ impl IndexStore {
             .take(limit);
         self.collect_candidates_from_sample(ids).map(Some)
     }
-
     pub(crate) fn sorted_in_candidates(
         &self,
         collection: &str,
@@ -424,7 +407,6 @@ impl IndexStore {
             .take(limit);
         self.collect_candidates_from_sample(ids).map(Some)
     }
-
     pub(crate) fn composite_range_candidates(
         &self,
         collection: &str,
@@ -550,18 +532,13 @@ mod tests {
     use super::*;
     use crate::storage::unified::hash_index::{HashCandidateAdmission, HashIndexError};
     use std::sync::{Arc, Weak};
-
     struct ReplaceDuringSample {
         store: Weak<IndexStore>,
     }
     impl HashCandidateAdmission for ReplaceDuringSample {
         fn sample(&self) -> Result<(), HashIndexError> {
             let store = self.store.upgrade().unwrap();
-            let mut indices = store
-                .sorted
-                .indices
-                .try_write()
-                .expect("sample must run outside index read lock");
+            let mut indices = store.sorted.indices.try_write().expect("");
             let mut replacement = SortedColumnIndex::new();
             replacement.insert(
                 CanonicalKey::Signed(CanonicalKeyFamily::Integer, 1),
@@ -572,20 +549,17 @@ mod tests {
         }
         fn reserve(&self, bytes: usize) -> Result<Box<dyn Send + Sync>, HashIndexError> {
             assert_eq!(bytes, std::mem::size_of::<EntityId>());
-            assert!(
-                self.store
-                    .upgrade()
-                    .unwrap()
-                    .sorted
-                    .indices
-                    .try_write()
-                    .is_none(),
-                "freeze the selected generation until copying completes"
-            );
+            assert!(self
+                .store
+                .upgrade()
+                .unwrap()
+                .sorted
+                .indices
+                .try_write()
+                .is_none());
             Ok(Box::new(()))
         }
     }
-
     #[test]
     fn sorted_candidate_sampling_is_unlocked_and_selects_the_current_generation() {
         let store = Arc::new(IndexStore::new());
@@ -618,7 +592,6 @@ mod tests {
             .unwrap();
         assert_eq!(ids, vec![EntityId::new(99)]);
     }
-
     fn bitmap_oracle(store: &IndexStore, lists: &[Vec<EntityId>]) -> Vec<EntityId> {
         if lists.is_empty() || lists.iter().any(|l| l.is_empty()) {
             return Vec::new();
@@ -634,7 +607,6 @@ mod tests {
         }
         acc.iter().map(EntityId::new).collect()
     }
-
     #[test]
     fn intersect_candidates_selects_sorted_tiny_and_bitmap_strategies_cleanly() {
         let store = IndexStore::new();
@@ -712,7 +684,6 @@ mod tests {
         assert_eq!(got.as_ref(), expected_3way.as_slice());
         assert_eq!(strat, IntersectionStrategy::Hybrid);
     }
-
     #[test]
     fn intersect_candidates_matches_roaring_oracle_across_2500_randomized_trials_and_extremes() {
         let store = IndexStore::new();
@@ -723,7 +694,6 @@ mod tests {
             state ^= state << 17;
             state
         };
-
         for i in 0..2500usize {
             let mut a: Vec<EntityId> = (0..(i % 66))
                 .map(|_| EntityId::new(next_rand() % 100))
@@ -743,7 +713,7 @@ mod tests {
             let got = store
                 .intersect_candidates(vec![a.into(), b.into()])
                 .unwrap();
-            assert_eq!(got.as_ref(), expected.as_slice(), "trial {i}");
+            assert_eq!(got.as_ref(), expected.as_slice());
         }
     }
 }

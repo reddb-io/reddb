@@ -1,5 +1,4 @@
 package httpx
-
 import (
 	"context"
 	"encoding/json"
@@ -11,7 +10,6 @@ import (
 	"testing"
 	"time"
 )
-
 func fakeServer(t *testing.T) (*httptest.Server, *recorder) {
 	t.Helper()
 	rec := &recorder{}
@@ -81,14 +79,12 @@ func fakeServer(t *testing.T) (*httptest.Server, *recorder) {
 	t.Cleanup(srv.Close)
 	return srv, rec
 }
-
 type recorder struct {
 	path     string
 	method   string
 	auth     string
 	lastBody map[string]any
 }
-
 func TestClient_LoginStoresToken(t *testing.T) {
 	srv, _ := fakeServer(t)
 	c, err := NewClient(Options{BaseURL: srv.URL})
@@ -106,7 +102,6 @@ func TestClient_LoginStoresToken(t *testing.T) {
 		t.Errorf("client did not retain token")
 	}
 }
-
 func TestClient_EnablesHTTP2OnCustomTransport(t *testing.T) {
 	c, err := NewClient(Options{BaseURL: "https://example.test"})
 	if err != nil {
@@ -117,7 +112,6 @@ func TestClient_EnablesHTTP2OnCustomTransport(t *testing.T) {
 		t.Fatalf("HTTP/2 not enabled: %#v", c.httpc.Transport)
 	}
 }
-
 func TestClient_QuerySendsAuthHeader(t *testing.T) {
 	srv, rec := fakeServer(t)
 	c, _ := NewClient(Options{BaseURL: srv.URL, Token: "preset"})
@@ -131,7 +125,6 @@ func TestClient_QuerySendsAuthHeader(t *testing.T) {
 		t.Errorf("body = %v", rec.lastBody)
 	}
 }
-
 func TestClient_QuerySerializesLargeUintParamEnvelope(t *testing.T) {
 	srv, rec := fakeServer(t)
 	c, _ := NewClient(Options{BaseURL: srv.URL})
@@ -144,7 +137,6 @@ func TestClient_QuerySerializesLargeUintParamEnvelope(t *testing.T) {
 		t.Fatalf("$uint = %#v", got)
 	}
 }
-
 func TestClient_QueryDecodesExactNumberEnvelopes(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/query", func(w http.ResponseWriter, _ *http.Request) {
@@ -152,7 +144,6 @@ func TestClient_QueryDecodesExactNumberEnvelopes(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-
 	c, _ := NewClient(Options{BaseURL: srv.URL})
 	out, err := c.Query(context.Background(), "SELECT exact")
 	if err != nil {
@@ -169,7 +160,6 @@ func TestClient_QueryDecodesExactNumberEnvelopes(t *testing.T) {
 		t.Fatalf("d = %#v", row["d"])
 	}
 }
-
 func TestClient_QueryRejectsSupersededExactNumberEnvelope(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/query", func(w http.ResponseWriter, _ *http.Request) {
@@ -177,14 +167,12 @@ func TestClient_QueryRejectsSupersededExactNumberEnvelope(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-
 	c, _ := NewClient(Options{BaseURL: srv.URL})
 	_, err := c.Query(context.Background(), "SELECT old")
 	if err == nil || !strings.Contains(err.Error(), "superseded exact-number envelope") {
 		t.Fatalf("err = %v", err)
 	}
 }
-
 func TestClient_Health(t *testing.T) {
 	srv, _ := fakeServer(t)
 	c, _ := NewClient(Options{BaseURL: srv.URL})
@@ -197,11 +185,9 @@ func TestClient_Health(t *testing.T) {
 		t.Errorf("got %v", out)
 	}
 }
-
 func TestClient_Insert_GetDelete(t *testing.T) {
 	srv, rec := fakeServer(t)
 	c, _ := NewClient(Options{BaseURL: srv.URL})
-
 	if _, err := c.Insert(context.Background(), "users", map[string]any{"name": "alice"}); err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +197,6 @@ func TestClient_Insert_GetDelete(t *testing.T) {
 	if rec.method != http.MethodPost {
 		t.Errorf("insert method %q", rec.method)
 	}
-
 	out, err := c.Get(context.Background(), "users", "abc-123")
 	if err != nil {
 		t.Fatal(err)
@@ -220,7 +205,6 @@ func TestClient_Insert_GetDelete(t *testing.T) {
 	if !ok || !strings.HasSuffix(obj["id"].(string), "users/abc-123") {
 		t.Errorf("get returned %v", out)
 	}
-
 	if _, err := c.Delete(context.Background(), "users", "abc-123"); err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +212,6 @@ func TestClient_Insert_GetDelete(t *testing.T) {
 		t.Errorf("delete method %q", rec.method)
 	}
 }
-
 func TestClient_BulkInsert(t *testing.T) {
 	srv, _ := fakeServer(t)
 	c, _ := NewClient(Options{BaseURL: srv.URL})
@@ -240,7 +223,6 @@ func TestClient_BulkInsert(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
 func TestClient_ServerErrorEnvelope(t *testing.T) {
 	srv, _ := fakeServer(t)
 	c, _ := NewClient(Options{BaseURL: srv.URL})
@@ -257,7 +239,6 @@ func TestClient_ServerErrorEnvelope(t *testing.T) {
 		t.Errorf("got %v", perr)
 	}
 }
-
 func TestClient_Raw500(t *testing.T) {
 	srv, _ := fakeServer(t)
 	c, _ := NewClient(Options{BaseURL: srv.URL})
@@ -270,7 +251,6 @@ func TestClient_Raw500(t *testing.T) {
 		t.Error("expected error for 500")
 	}
 }
-
 func TestClient_StructuredOverloadError(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/query", func(w http.ResponseWriter, _ *http.Request) {
@@ -280,7 +260,6 @@ func TestClient_StructuredOverloadError(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-
 	c, _ := NewClient(Options{BaseURL: srv.URL})
 	_, err := c.Query(context.Background(), "SELECT 1")
 	var responseError *ResponseError
@@ -294,7 +273,6 @@ func TestClient_StructuredOverloadError(t *testing.T) {
 		t.Fatalf("retry after = %s", responseError.RetryAfter)
 	}
 }
-
 func TestClient_Scan(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/scan", func(w http.ResponseWriter, r *http.Request) {

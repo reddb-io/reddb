@@ -1,5 +1,4 @@
 """Run the opt-in failover gate inside a disposable Docker-hosted K3s cluster."""
-
 import argparse
 import concurrent.futures
 import gzip
@@ -11,16 +10,13 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-
 SOURCE = Path(__file__).resolve().parent
 K3S = "rancher/k3s:v1.32.5-k3s1"
 PYTHON = "python:3.12-slim-trixie"
 WORKERS = ["mirror-1", "mirror-2", "mirror-3"]
 NAMESPACE = "reddb-chaos"
-
 def docker(*args, data=None, timeout=150):
     return subprocess.check_output(["docker", *args], input=data, timeout=timeout).decode().strip()
-
 def pod(name):
     member = name in WORKERS
     memory = "2Gi" if member else "512Mi"
@@ -50,7 +46,6 @@ def pod(name):
             )],
         ),
     )
-
 def provision(cluster, binary, digest, affinity):
     k = ["exec", "-i", cluster, "kubectl"]
     for _ in range(90):
@@ -93,13 +88,10 @@ path.chmod(0o700)
     with tempfile.TemporaryDirectory() as temp:
         load = Path(temp) / "load"
         subprocess.run(["cc", "-O2", SOURCE / "load.c", "-o", load], check=True)
-
         def deploy(name):
             command = [*k, "exec", "-i", name, "--", "python", "-c", unpack]
-
             def put(target, data):
                 docker(*command, target, hashlib.sha256(data).hexdigest(), data=gzip.compress(data))
-
             config = dict(secret=secret, nodes=[addresses[n] for n in WORKERS],
                           client=addresses["client"], name=name, sha=digest, cpus=affinity.get(name))
             put("config", json.dumps(config).encode())
@@ -116,7 +108,6 @@ with open('node.log', 'ab') as log:
     subprocess.Popen(['python', '-u', 'node.py'], stdin=subprocess.DEVNULL,
                      stdout=log, stderr=log, start_new_session=True)
 """)
-
         with concurrent.futures.ThreadPoolExecutor(len(names)) as pool:
             list(pool.map(deploy, names))
     docker(*k, "exec", "client", "--", "python", "-c", """
@@ -134,7 +125,6 @@ for node in json.loads(Path("config").read_bytes())["nodes"]:
             time.sleep(0.1)
 """)
     return k
-
 def exercise(k, output, name, gap):
     trace = output / (name + ".jsonl")
     with trace.open("xb") as log:
@@ -157,7 +147,6 @@ for path in sorted(Path(sys.argv[1]).glob('*.log')):
     if process.returncode or not events or events[-1]["stage"] != "done":
         return dict(name=name, issues=["client exited before completion"], errors=1, cycles=[])
     return events[-1]["result"]
-
 def run(args):
     affinity = {}
     if args.cpu_pairs:
@@ -172,10 +161,8 @@ def run(args):
     name = "reddb-chaos-" + secrets.token_hex(8)
     label = "reddb.chaos=" + name
     summary = dict(sha256=digest, lab=name, rounds=args.rounds, affinity=affinity, cases=[], cleaned=False)
-
     def save():
         (output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-
     save()
     network = cluster = None
     try:
@@ -220,7 +207,6 @@ def run(args):
         save()
         if not summary["cleaned"]:
             raise RuntimeError(f"cleanup failed for {name}")
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("red", type=Path)

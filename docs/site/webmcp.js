@@ -1,11 +1,9 @@
 const root = new URL('./', import.meta.url)
-
 async function index() {
   const api = await import('./pagefind/pagefind.js')
   await api.options({ baseUrl: root.pathname })
   return api
 }
-
 const tools = [
   {
     name: 'search_reddb_docs',
@@ -41,7 +39,6 @@ const tools = [
     },
   },
 ]
-
 const context = document.modelContext ?? navigator.modelContext
 if (context?.registerTool) {
   for (const tool of tools) {

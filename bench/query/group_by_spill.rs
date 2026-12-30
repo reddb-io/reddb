@@ -32,12 +32,10 @@ unsafe impl GlobalAlloc for CountingAllocator {
         }
         ptr
     }
-
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Relaxed);
         unsafe { System.dealloc(ptr, layout) };
     }
-
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !ptr.is_null() {
@@ -116,7 +114,6 @@ fn run(directory: &std::path::Path) -> Result<(), agg_spill::SpillError> {
             }
             Ok(())
         };
-
     #[cfg(legacy_spill)]
     {
         let mut verify = verify;
@@ -124,7 +121,6 @@ fn run(directory: &std::path::Path) -> Result<(), agg_spill::SpillError> {
     }
     #[cfg(not(legacy_spill))]
     aggregation.try_drain_partitions(WORK_BYTES / ENTRY_BYTES, verify, std::convert::identity)?;
-
     let drain = drain_start.elapsed();
     let elapsed = start.elapsed();
     let peak_drain = PEAK.load(Relaxed).saturating_sub(before);

@@ -46,7 +46,7 @@ pub(super) fn probe() -> Option<&'static Probe> {
 }
 
 pub(super) fn add_elapsed(counter: &AtomicU64, start: Instant) {
-    let elapsed = u64::try_from(start.elapsed().as_nanos()).expect("diagnostic duration fits u64");
+    let elapsed = u64::try_from(start.elapsed().as_nanos()).expect("");
     counter.fetch_add(elapsed, Ordering::Relaxed);
 }
 
@@ -69,7 +69,6 @@ impl Case {
         };
         format!("{}-{keys}", self.writers)
     }
-
     fn table_count(self) -> usize {
         if self.independent_tables {
             self.writers
@@ -77,7 +76,6 @@ impl Case {
             1
         }
     }
-
     fn table_name(self, key: usize) -> String {
         if self.independent_tables {
             format!("counters_{}", key % self.writers)
@@ -109,7 +107,7 @@ fn open(path: &Path) -> RedDBRuntime {
             .with_bounded_disk_residency(true)
             .with_memory_budget(1 << 30),
     )
-    .expect("open file-backed runtime");
+    .expect("");
     assert!(runtime.stats().paged_mode);
     runtime
 }
@@ -123,33 +121,27 @@ fn child(case_path: &Path) -> ! {
         std::env::var(SERIAL_POINT_UPDATES_ENV).is_ok_and(|value| value == "1"),
         Ordering::Relaxed,
     );
-    let case: Case = serde_json::from_slice(
-        &std::fs::read(case_path.join("case.json")).expect("read case configuration"),
-    )
-    .expect("parse case configuration");
+    let case: Case =
+        serde_json::from_slice(&std::fs::read(case_path.join("case.json")).expect("")).expect("");
     let path = case_path.join("data.rdb");
     let runtime = open(&path);
     for table in 0..case.table_count() {
         let name = case.table_name(table);
-        runtime
-            .execute_query(&format!(
-                "CREATE TABLE {name} (id INTEGER PRIMARY KEY, n INTEGER)"
-            ))
-            .expect("create counters");
+        runtime.exec(&format!(
+            "CREATE TABLE {name} (id INTEGER PRIMARY KEY, n INTEGER)"
+        ));
         let rows = (table..SEED_ROWS)
             .step_by(case.table_count())
             .map(|id| format!("({id}, 0)"))
             .collect::<Vec<_>>();
-        runtime
-            .execute_query(&format!(
-                "INSERT INTO {name} (id, n) VALUES {}",
-                rows.join(",")
-            ))
-            .expect("seed counters");
+        runtime.exec(&format!(
+            "INSERT INTO {name} (id, n) VALUES {}",
+            rows.join(",")
+        ));
     }
-    runtime.checkpoint().expect("checkpoint fixture");
+    runtime.checkpoint().expect("");
     let store = runtime.db().store();
-    let coordinator = store.commit.as_ref().expect("active main WAL coordinator");
+    let coordinator = store.commit.as_ref().expect("");
     let initial_syncs = coordinator.fsync_count();
     let probe = PROBE.get_or_init(Probe::default);
     let ready = Barrier::new(case.writers + 1);
@@ -169,11 +161,9 @@ fn child(case_path: &Path) -> ! {
                     ready.wait();
                     for _ in (writer..case.operations).step_by(case.writers) {
                         let start = Instant::now();
-                        let reply = runtime.execute_query(&sql).expect("update counter");
+                        let reply = runtime.exec(&sql);
                         assert_eq!(reply.affected_rows, 1);
-                        samples.push(
-                            u64::try_from(start.elapsed().as_nanos()).expect("sample fits u64"),
-                        );
+                        samples.push(u64::try_from(start.elapsed().as_nanos()).expect(""));
                     }
                     clear_current_connection_id();
                     (id, samples)
@@ -183,11 +173,11 @@ fn child(case_path: &Path) -> ! {
         let start = Instant::now();
         ready.wait();
         for thread in threads {
-            let (id, mut samples) = thread.join().expect("workload writer");
+            let (id, mut samples) = thread.join().expect("");
             acknowledged_per_key[id] += samples.len();
             operation_ns.append(&mut samples);
         }
-        u64::try_from(start.elapsed().as_nanos()).expect("workload duration fits u64")
+        u64::try_from(start.elapsed().as_nanos()).expect("")
     });
     assert_eq!(operation_ns.len(), case.operations);
     let measurement = Measurement {
@@ -198,30 +188,28 @@ fn child(case_path: &Path) -> ! {
             super::commit::StoreCommitCoordinator::resolve_window(&store.config.group_commit)
                 .as_micros(),
         )
-        .expect("diagnostic window fits u64"),
+        .expect(""),
         acknowledged_per_key,
         elapsed_ns,
         operation_ns,
         wal_syncs_total: coordinator.fsync_count() - initial_syncs,
         wal_bytes_before_exit: std::fs::metadata(reddb_file::layout::unified_wal_path(&path))
-            .expect("locate persisted WAL")
+            .expect("")
             .len(),
-        probe: serde_json::to_value(probe).expect("encode probe counters"),
+        probe: serde_json::to_value(probe).expect(""),
     };
     std::fs::write(
         case_path.join("measurement.json"),
-        serde_json::to_vec(&measurement).expect("encode measurement"),
+        serde_json::to_vec(&measurement).expect(""),
     )
-    .expect("save acknowledged operations and metrics");
+    .expect("");
     std::process::exit(CRASH_EXIT);
 }
 
 fn verify(runtime: &RedDBRuntime, case: Case, expected: &[usize]) {
     for table in 0..case.table_count() {
         let name = case.table_name(table);
-        let result = runtime
-            .execute_query(&format!("SELECT id, n FROM {name} ORDER BY id"))
-            .expect("read recovered counters");
+        let result = runtime.exec(&format!("SELECT id, n FROM {name} ORDER BY id"));
         let expected = expected
             .iter()
             .enumerate()
@@ -231,8 +219,8 @@ fn verify(runtime: &RedDBRuntime, case: Case, expected: &[usize]) {
         assert_eq!(rows.len(), expected.len());
         for (record, (id, n)) in rows.iter().zip(expected) {
             let integer = |name| match record.get(name) {
-                Some(Value::UnsignedInteger(n)) => usize::try_from(*n).expect("counter fits usize"),
-                Some(Value::Integer(n)) => usize::try_from(*n).expect("counter is nonnegative"),
+                Some(Value::UnsignedInteger(n)) => usize::try_from(*n).expect(""),
+                Some(Value::Integer(n)) => usize::try_from(*n).expect(""),
                 other => panic!("expected integer {name}, got {other:?}"),
             };
             assert_eq!((integer("id"), integer("n")), (id, *n));
@@ -247,13 +235,13 @@ fn persistent_commit_matrix() {
         child(Path::new(&case_path));
     }
     let operations = std::env::var(OPERATIONS)
-        .map(|value| value.parse().expect("positive diagnostic operation count"))
+        .map(|value| value.parse().expect(""))
         .unwrap_or(46_000);
     assert!(operations > 0);
     let filter = std::env::var(CASE_FILTER).ok();
     let report = std::env::var_os(REPORT);
     let mut measurements = Vec::new();
-    let directory = tempfile::tempdir().expect("commit benchmark workspace");
+    let directory = tempfile::tempdir().expect("");
     for writers in [1, 8, 32, 64] {
         for (shared_key, independent_tables) in [(false, false), (true, false), (false, true)] {
             if writers == 1 && (shared_key || independent_tables) {
@@ -271,28 +259,22 @@ fn persistent_commit_matrix() {
             }
             println!("commit diagnostic starting {label}");
             let folder = directory.path().join(&label);
-            std::fs::create_dir(&folder).expect("create case directory");
+            std::fs::create_dir(&folder).expect("");
             std::fs::write(
                 folder.join("case.json"),
-                serde_json::to_vec(&case).expect("encode case"),
+                serde_json::to_vec(&case).expect(""),
             )
-            .expect("save case configuration");
-            let status =
-                std::process::Command::new(std::env::current_exe().expect("test executable"))
-                    .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
-                    .env(CASE_PATH, &folder)
-                    .env("REDDB_RUNTIME_RESULT_CACHE_ENABLED", "false")
-                    .status()
-                    .expect("run durable workload child");
-            assert_eq!(
-                status.code(),
-                Some(CRASH_EXIT),
-                "{label} child did not reach abrupt exit"
-            );
-            let sample: Measurement = serde_json::from_slice(
-                &std::fs::read(folder.join("measurement.json")).expect("read measurement"),
-            )
-            .expect("parse measurement");
+            .expect("");
+            let status = std::process::Command::new(std::env::current_exe().expect(""))
+                .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
+                .env(CASE_PATH, &folder)
+                .env("REDDB_RUNTIME_RESULT_CACHE_ENABLED", "false")
+                .status()
+                .expect("");
+            assert_eq!(status.code(), Some(CRASH_EXIT));
+            let sample: Measurement =
+                serde_json::from_slice(&std::fs::read(folder.join("measurement.json")).expect(""))
+                    .expect("");
             assert_eq!(
                 sample.acknowledged_per_key.iter().sum::<usize>(),
                 operations
@@ -301,21 +283,15 @@ fn persistent_commit_matrix() {
             let path = folder.join("data.rdb");
             let recovered = open(&path);
             verify(&recovered, case, &sample.acknowledged_per_key);
-            recovered
-                .checkpoint()
-                .expect("checkpoint restored counters");
+            recovered.checkpoint().expect("");
             drop(recovered);
             verify(&open(&path), case, &sample.acknowledged_per_key);
             println!("commit diagnostic verified {label} after exit and reopen");
             measurements.push(sample);
             if let Some(report) = &report {
-                std::fs::write(
-                    report,
-                    serde_json::to_vec(&measurements).expect("encode report"),
-                )
-                .expect("save recovered cases");
+                std::fs::write(report, serde_json::to_vec(&measurements).expect("")).expect("");
             }
         }
     }
-    assert!(!measurements.is_empty(), "select an existing case");
+    assert!(!measurements.is_empty());
 }

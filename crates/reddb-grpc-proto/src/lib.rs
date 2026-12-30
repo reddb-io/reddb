@@ -20,15 +20,12 @@ mod runtime_type_tests {
         ] {
             assert!(super::tonic::metadata::MetadataValue::try_from(input).is_err());
         }
-        let value = super::tonic::metadata::MetadataValue::try_from("Bearer example-test-token")
-            .expect("valid authorization metadata");
+        let value =
+            super::tonic::metadata::MetadataValue::try_from("Bearer example-test-token").expect("");
         let mut request = super::tonic::Request::new(super::Empty {});
         request.metadata_mut().insert("authorization", value);
         assert_eq!(
-            request
-                .metadata()
-                .get("authorization")
-                .expect("metadata preserved"),
+            request.metadata().get("authorization").expect(""),
             "Bearer example-test-token"
         );
     }
@@ -47,7 +44,6 @@ pub use reddb_wire::{
 #[cfg(test)]
 mod topology_tests {
     use super::*;
-
     fn fixture() -> Topology {
         Topology {
             epoch: 7,
@@ -65,7 +61,6 @@ mod topology_tests {
             }],
         }
     }
-
     #[test]
     fn topology_round_trip_through_grpc_message() {
         let t = fixture();
@@ -74,12 +69,9 @@ mod topology_tests {
             topology_bytes: canonical.clone(),
         };
         assert_eq!(reply.topology_bytes, canonical);
-        let decoded = decode_topology(&reply.topology_bytes)
-            .expect("decode")
-            .expect("v1 known");
+        let decoded = decode_topology(&reply.topology_bytes).expect("").expect("");
         assert_eq!(decoded, t);
     }
-
     #[test]
     fn topology_unknown_version_drops_cleanly() {
         let t = fixture();
@@ -88,7 +80,7 @@ mod topology_tests {
         let reply = TopologyReply {
             topology_bytes: bytes,
         };
-        let decoded = decode_topology(&reply.topology_bytes).expect("decode");
+        let decoded = decode_topology(&reply.topology_bytes).expect("");
         assert!(decoded.is_none());
     }
 }

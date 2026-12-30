@@ -55,15 +55,12 @@ impl SchemaVocabulary {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn lookup(&self, token: &str) -> &[VocabHit] {
-        let key = match normalise(token) {
-            Some(k) => k,
-            None => return &[],
+        let Some(key) = normalise(token) else {
+            return &[];
         };
         self.inverted.get(&key).map(|v| v.as_slice()).unwrap_or(&[])
     }
-
     pub fn on_ddl(&mut self, event: DdlEvent) {
         match event {
             DdlEvent::CreateCollection {
@@ -114,7 +111,6 @@ impl SchemaVocabulary {
             }
         }
     }
-
     pub fn update_descriptions(
         &mut self,
         collection: &str,
@@ -134,7 +130,7 @@ impl SchemaVocabulary {
                     VocabHit {
                         collection: collection.to_string(),
                         column: None,
-                        type_tag: Some("description".to_string()),
+                        type_tag: Some("description".into()),
                     },
                 );
             }
@@ -146,13 +142,12 @@ impl SchemaVocabulary {
                     VocabHit {
                         collection: collection.to_string(),
                         column: Some(column.clone()),
-                        type_tag: Some("description".to_string()),
+                        type_tag: Some("description".into()),
                     },
                 );
             }
         }
     }
-
     fn insert_collection(
         &mut self,
         collection: &str,
@@ -195,13 +190,12 @@ impl SchemaVocabulary {
                     VocabHit {
                         collection: collection.to_string(),
                         column: None,
-                        type_tag: Some("description".to_string()),
+                        type_tag: Some("description".into()),
                     },
                 );
             }
         }
     }
-
     fn insert_index(&mut self, collection: &str, index: &str, columns: &[ColumnName]) {
         self.insert_token(
             index,
@@ -222,7 +216,6 @@ impl SchemaVocabulary {
             );
         }
     }
-
     fn insert_token(&mut self, raw: &str, hit: VocabHit) {
         let Some(key) = normalise(raw) else { return };
         let bucket = self.inverted.entry(key).or_default();
@@ -230,7 +223,6 @@ impl SchemaVocabulary {
             bucket.push(hit);
         }
     }
-
     fn purge_collection_entries(&mut self, collection: &str) {
         let mut empty_keys: Vec<String> = Vec::new();
         for (key, bucket) in self.inverted.iter_mut() {
@@ -243,7 +235,6 @@ impl SchemaVocabulary {
             self.inverted.remove(&key);
         }
     }
-
     fn remove_token_for<F>(&mut self, raw: &str, collection: &str, predicate: F)
     where
         F: Fn(&VocabHit) -> bool,
@@ -257,12 +248,10 @@ impl SchemaVocabulary {
             self.inverted.remove(&key);
         }
     }
-
     #[cfg(test)]
     pub(crate) fn token_count(&self) -> usize {
         self.inverted.len()
     }
-
     #[cfg(test)]
     pub(crate) fn collections(&self) -> HashSet<String> {
         self.inverted
@@ -280,7 +269,6 @@ pub fn normalise(raw: &str) -> Option<String> {
         }
         buf.push(ch);
     }
-
     let lowered = buf.to_lowercase();
     let trimmed = lowered.trim_matches(|c: char| !c.is_alphanumeric());
     if trimmed.is_empty() {
@@ -441,7 +429,6 @@ fn tokenise_description(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn create_event(name: &str, columns: &[&str]) -> DdlEvent {
         DdlEvent::CreateCollection {
             collection: name.to_string(),
@@ -450,13 +437,11 @@ mod tests {
             description: None,
         }
     }
-
     #[test]
     fn normalisation_lowercases() {
         assert_eq!(normalise("PASSPORT").as_deref(), Some("passport"));
         assert_eq!(normalise("Passport").as_deref(), Some("passport"));
     }
-
     #[test]
     fn normalisation_strips_accents() {
         let lowered = normalise("passport").unwrap();
@@ -472,21 +457,18 @@ mod tests {
         assert_eq!(pt_upper, "passaporte");
         assert_eq!(pt_accented, "passaporte");
     }
-
     #[test]
     fn normalisation_strips_surrounding_punctuation() {
         assert_eq!(normalise("---email---").as_deref(), Some("email"));
         assert_eq!(normalise("?id?").as_deref(), Some("id"));
         assert_eq!(normalise("snake_case").as_deref(), Some("snake_case"));
     }
-
     #[test]
     fn normalisation_returns_none_for_empty_or_punct_only() {
         assert!(normalise("").is_none());
         assert!(normalise("---").is_none());
         assert!(normalise("   ").is_none());
     }
-
     #[test]
     fn lookup_finds_collection_name_hit() {
         let mut vocab = SchemaVocabulary::new();
@@ -496,7 +478,6 @@ mod tests {
         assert_eq!(hits[0].collection, "passports");
         assert!(hits[0].column.is_none());
     }
-
     #[test]
     fn lookup_finds_column_hits_across_collections() {
         let mut vocab = SchemaVocabulary::new();
@@ -508,7 +489,6 @@ mod tests {
         assert!(collections.contains("orders"));
         assert!(id_hits.iter().all(|h| h.column.as_deref() == Some("id")));
     }
-
     #[test]
     fn lookup_is_accent_fold_aware() {
         let mut vocab = SchemaVocabulary::new();
@@ -517,7 +497,6 @@ mod tests {
         assert_eq!(via_accents.len(), 1);
         assert_eq!(via_accents[0].collection, "passaporte");
     }
-
     #[test]
     fn drop_collection_invalidates_completely() {
         let mut vocab = SchemaVocabulary::new();
@@ -525,7 +504,7 @@ mod tests {
         vocab.on_ddl(create_event("orders", &["id"]));
         assert!(!vocab.lookup("users").is_empty());
         vocab.on_ddl(DdlEvent::DropCollection {
-            collection: "users".to_string(),
+            collection: "users".into(),
         });
         assert!(vocab.lookup("users").is_empty());
         assert!(vocab.lookup("email").is_empty());
@@ -533,13 +512,12 @@ mod tests {
         assert_eq!(id_hits.len(), 1);
         assert_eq!(id_hits[0].collection, "orders");
     }
-
     #[test]
     fn alter_collection_replaces_column_set() {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(create_event("users", &["id", "email"]));
         vocab.on_ddl(DdlEvent::AlterCollection {
-            collection: "users".to_string(),
+            collection: "users".into(),
             columns: vec!["id".to_string(), "username".to_string()],
             type_tags: Vec::new(),
             description: None,
@@ -549,14 +527,13 @@ mod tests {
         assert_eq!(username_hits.len(), 1);
         assert_eq!(username_hits[0].column.as_deref(), Some("username"));
     }
-
     #[test]
     fn index_create_and_drop_round_trip() {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(create_event("users", &["email"]));
         vocab.on_ddl(DdlEvent::CreateIndex {
-            collection: "users".to_string(),
-            index: "idx_users_email".to_string(),
+            collection: "users".into(),
+            index: "idx_users_email".into(),
             columns: vec!["email".to_string()],
         });
         let idx_hits = vocab.lookup("idx_users_email");
@@ -567,35 +544,33 @@ mod tests {
             .map(|t| t.starts_with("index:"))
             .unwrap_or(false));
         vocab.on_ddl(DdlEvent::DropIndex {
-            collection: "users".to_string(),
-            index: "idx_users_email".to_string(),
+            collection: "users".into(),
+            index: "idx_users_email".into(),
         });
         assert!(vocab.lookup("idx_users_email").is_empty());
     }
-
     #[test]
     fn policy_create_and_drop_round_trip() {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(create_event("users", &["id"]));
         vocab.on_ddl(DdlEvent::CreatePolicy {
-            collection: "users".to_string(),
-            policy: "tenant_isolation".to_string(),
+            collection: "users".into(),
+            policy: "tenant_isolation".into(),
         });
         let hits = vocab.lookup("tenant_isolation");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].collection, "users");
         vocab.on_ddl(DdlEvent::DropPolicy {
-            collection: "users".to_string(),
-            policy: "tenant_isolation".to_string(),
+            collection: "users".into(),
+            policy: "tenant_isolation".into(),
         });
         assert!(vocab.lookup("tenant_isolation").is_empty());
     }
-
     #[test]
     fn type_tags_resolve_doc_shape_discriminators() {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(DdlEvent::CreateCollection {
-            collection: "events".to_string(),
+            collection: "events".into(),
             columns: vec!["id".to_string(), "type".to_string()],
             type_tags: vec!["payment".to_string(), "refund".to_string()],
             description: None,
@@ -605,26 +580,24 @@ mod tests {
         assert_eq!(hits[0].collection, "events");
         assert_eq!(hits[0].type_tag.as_deref(), Some("payment"));
     }
-
     #[test]
     fn description_words_resolve_to_collection() {
         let mut vocab = SchemaVocabulary::new();
         vocab.on_ddl(DdlEvent::CreateCollection {
-            collection: "users".to_string(),
+            collection: "users".into(),
             columns: vec!["id".to_string()],
             type_tags: Vec::new(),
-            description: Some("Customer accounts and sign-in info".to_string()),
+            description: Some("Customer accounts and sign-in info".into()),
         });
         let hits = vocab.lookup("customer");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].collection, "users");
     }
-
     #[test]
     fn replacing_descriptions_removes_old_words_and_indexes_column_words() {
         let mut vocabulary = SchemaVocabulary::new();
         vocabulary.on_ddl(DdlEvent::CreateCollection {
-            collection: "readings".to_string(),
+            collection: "readings".into(),
             columns: vec!["email".to_string()],
             type_tags: Vec::new(),
             description: None,
@@ -644,18 +617,15 @@ mod tests {
         assert!(!vocabulary.lookup("current").is_empty());
     }
     use proptest::prelude::*;
-
     fn ascii_ident() -> impl Strategy<Value = String> {
         "[a-z][a-z0-9_]{0,8}".prop_map(|s| s)
     }
-
     fn schema_strategy() -> impl Strategy<Value = Vec<(String, Vec<String>)>> {
         prop::collection::vec(
             (ascii_ident(), prop::collection::vec(ascii_ident(), 0..6)),
             1..6,
         )
     }
-
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: 256,

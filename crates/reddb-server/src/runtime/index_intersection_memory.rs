@@ -2,7 +2,6 @@
 mod tests {
     use crate::wire::query_direct::try_handle_query_binary_direct;
     use crate::{RedDBOptions, RedDBRuntime};
-
     fn fixture() -> RedDBRuntime {
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(16 * 1024 * 1024),
@@ -26,11 +25,9 @@ mod tests {
         }
         runtime
     }
-
     #[test]
     fn hash_range_intersection_preserves_order_offset_and_projection() {
         use reddb_types::Value;
-
         let runtime = fixture();
         runtime.exec("CREATE INDEX intersection_a_hash ON intersection_budget (a) USING HASH");
         for predicate in [
@@ -59,8 +56,7 @@ mod tests {
                     expected
                         .into_iter()
                         .map(|v| Some(Value::Integer(v)))
-                        .collect::<Vec<_>>(),
-                    "{sql}"
+                        .collect::<Vec<_>>()
                 );
             }
         }
@@ -80,17 +76,12 @@ mod tests {
                 Some(Value::Integer(4056))
             ]
         );
-        assert!(
-            result.result.records.iter().all(|r| r.get("id").is_none()),
-            "temporary sort columns must not leak into the projection"
-        );
+        assert!(result.result.records.iter().all(|r| r.get("id").is_none()));
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn hash_bitmap_intersection_preserves_order_offset_and_projection() {
         use reddb_types::Value;
-
         let runtime = RedDBRuntime::with_options(
             RedDBOptions::in_memory().with_memory_budget(16 * 1024 * 1024),
         )
@@ -131,8 +122,7 @@ mod tests {
                     expected
                         .into_iter()
                         .map(|v| Some(Value::Integer(v)))
-                        .collect::<Vec<_>>(),
-                    "{sql}"
+                        .collect::<Vec<_>>()
                 );
             }
             let sql = format!(
@@ -150,14 +140,12 @@ mod tests {
                     Some(Value::Integer(22)),
                     Some(Value::Integer(18)),
                     Some(Value::Integer(14))
-                ],
-                "{sql}"
+                ]
             );
             assert!(result.result.records.iter().all(|r| r.get("id").is_none()));
         }
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn sorted_intersection_rejects_candidate_allocations_before_a_small_reply() {
         let runtime = fixture();
@@ -168,12 +156,8 @@ mod tests {
             .try_reserve_query_buffer(available as usize - 4096)
             .unwrap();
         let sql = "SELECT id FROM intersection_budget WHERE a BETWEEN 0 AND 4095 AND b BETWEEN 0 AND 4095 LIMIT 1";
-        let reply = try_handle_query_binary_direct(&runtime, sql).expect("direct indexed query");
-        assert_eq!(
-            reply[4],
-            reddb_wire::legacy::MSG_ERROR,
-            "LIMIT 1 must not permit unadmitted 4096-ID candidate lists and intersection scratch"
-        );
+        let reply = try_handle_query_binary_direct(&runtime, sql).expect("");
+        assert_eq!(reply[4], reddb_wire::legacy::MSG_ERROR);
         assert!(String::from_utf8_lossy(&reply[5..]).contains("memory budget"));
         drop(reply);
         drop(held);
@@ -185,7 +169,6 @@ mod tests {
             .memory_accounting()
             .used_bytes(crate::storage::memory_pools::MemoryPool::QueryBuffers)
     }
-
     fn hold_except(
         runtime: &RedDBRuntime,
         bytes: usize,
@@ -197,7 +180,6 @@ mod tests {
             .try_reserve_query_buffer(available as usize - bytes)
             .unwrap()
     }
-
     fn range(column: &str) -> reddb_rql::ast::Filter {
         reddb_rql::ast::Filter::Between {
             field: reddb_rql::ast::FieldRef::TableColumn {
@@ -208,7 +190,6 @@ mod tests {
             high: reddb_types::Value::Integer(4095),
         }
     }
-
     #[test]
     fn sorted_intersection_admits_leaves_set_and_output_and_keeps_the_result_owner() {
         use crate::runtime::query_exec::try_sorted_index_lookup;
@@ -232,23 +213,15 @@ mod tests {
             let before = used(&runtime);
             let error = try_sorted_index_lookup(&filter, "intersection_budget", store, Some(1))
                 .unwrap_err();
-            assert!(error.to_string().contains("memory budget"), "{error}");
-            assert_eq!(
-                used(&runtime),
-                before,
-                "failed lookup releases every temporary owner"
-            );
+            assert!(error.to_string().contains("memory budget"));
+            assert_eq!(used(&runtime), before);
             drop(held);
         }
         let result = try_sorted_index_lookup(&filter, "intersection_budget", store, None)
             .unwrap()
             .unwrap();
         assert_eq!(result.len(), 4096);
-        assert_eq!(
-            used(&runtime) as usize,
-            one,
-            "only the final candidate allocation remains"
-        );
+        assert_eq!(used(&runtime) as usize, one);
         runtime.refresh_memory_accounting();
         let mut iter = result.into_iter();
         assert!(iter.next().is_some());
@@ -256,7 +229,6 @@ mod tests {
         drop(iter);
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn index_intersection_dml_failures_preserve_rows_and_release_memory() {
         let runtime = fixture();
@@ -267,7 +239,7 @@ mod tests {
         ] {
             let held = hold_except(&runtime, 4096);
             let error = runtime.exec_err(sql);
-            assert!(error.to_string().contains("budget"), "{error}");
+            assert!(error.to_string().contains("budget"));
             drop(held);
         }
         let after = runtime.exec("SELECT id,a,b FROM intersection_budget ORDER BY id");
@@ -279,7 +251,6 @@ mod tests {
         }
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn candidate_bitmap_budget_covers_measured_heap_peak_and_full_width_ids() {
         use crate::storage::EntityId;
@@ -305,7 +276,7 @@ mod tests {
                 });
             assert!(
                 used(&runtime) >= allocations.peak_live_bytes as u64,
-                "{} ids: charged {}, peak {}",
+                "{} {} {}",
                 raw.len(),
                 used(&runtime),
                 allocations.peak_live_bytes
@@ -323,14 +294,10 @@ mod tests {
         let mut low = store.candidate_bitmap(low).unwrap();
         let high = store.candidate_bitmap(high).unwrap();
         low.intersect_with(&high);
-        assert!(
-            low.is_empty(),
-            "distinct 64-bit IDs must never alias through a u32 cast"
-        );
+        assert!(low.is_empty());
         drop((low, high));
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn candidate_bitmap_intersections_cover_conversion_and_removal_scratch() {
         use crate::storage::{no_malloc_hot_paths::measure_allocations, EntityId};
@@ -357,7 +324,6 @@ mod tests {
             assert_eq!(used(&runtime), 0);
         }
     }
-
     #[test]
     fn candidate_bitmap_denial_releases_input_and_retry_succeeds() {
         use crate::storage::EntityId;
@@ -369,12 +335,9 @@ mod tests {
         let input_charge = used(&runtime);
         let held = hold_except(&runtime, 4096);
         let baseline = used(&runtime) - input_charge;
-        let error = store
-            .candidate_bitmap(input)
-            .err()
-            .expect("bitmap must be refused");
+        let error = store.candidate_bitmap(input).err().expect("");
         assert!(error.to_string().contains("memory budget"));
-        assert_eq!(used(&runtime), baseline, "denial releases the input owner");
+        assert_eq!(used(&runtime), baseline);
         drop(held);
         let input = store
             .collect_candidates((0..8192).map(EntityId::new))
@@ -384,7 +347,6 @@ mod tests {
         drop(bitmap);
         assert_eq!(used(&runtime), 0);
     }
-
     #[test]
     fn candidate_sets_share_the_budget_across_one_four_and_sixteen_owners() {
         use std::sync::{

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Compare selective RQL table/document joins on a local persistent RedDB."""
-
 import argparse
 import base64
 import contextlib
@@ -15,24 +14,17 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-
 import psutil
-
 from read_paths import RedClient, query
-
 CASES = ("join", "projected", "prefiltered")
-
 class ResultMismatch(RuntimeError):
     pass
-
 def literal(value):
     if isinstance(value, str):
         return "'" + value.replace("'", "''") + "'"
     return str(value)
-
 def owner_key(index, key_type):
     return f"chave-{index:05d}-café" if key_type == "text" else index
-
 def queries(keys):
     select = "SELECT o.id AS owner, p.seq AS seq FROM "
     join = " p JOIN join_owners o ON p.owner = o.id ORDER BY owner, seq"
@@ -47,16 +39,13 @@ def queries(keys):
         "projected": select + f"({projected})" + join,
         "prefiltered": select + f"({probe})" + join,
     }, probe, rid_probe
-
 def values(client, sql):
     return [row["values"] for row in query(client, sql)["result"]["records"]]
-
 def check_rows(rows, expected, case):
     if rows != expected or any(type(row[field]) is not type(want[field])
                                for row, want in zip(rows, expected)
                                for field in ("owner", "seq")):
         raise ResultMismatch(f"incorrect results for {case}: {rows[:20]}")
-
 @contextlib.contextmanager
 def server(binary, directory, name, log_filter="warn"):
     with socket.socket() as listener:
@@ -102,7 +91,6 @@ def server(binary, directory, name, log_filter="warn"):
             if process.poll() is None:
                 process.kill()
             process.wait(timeout=30)
-
 def seed(client, documents, body_bytes, keys, key_type, matches_per_key=2):
     sql_type = "TEXT" if key_type == "text" else "INTEGER"
     query(client, f"CREATE TABLE join_owners (id {sql_type} PRIMARY KEY)")
@@ -130,22 +118,18 @@ def seed(client, documents, body_bytes, keys, key_type, matches_per_key=2):
         response = query(client, "INSERT INTO join_documents DOCUMENT VALUES " + ",".join(batch))
         if response.get("affected_rows") != len(batch):
             raise RuntimeError(f"incomplete fixture at sequence {start}")
-
     query(client, "CREATE INDEX join_document_owner ON join_documents (owner) USING HASH")
     client.request("POST", "/checkpoint")
     return expected
-
 def measure(client, process, statements, expected, case):
     start_rss = process.memory_info().rss
     before_reads = process.io_counters().read_bytes
     peak_rss = start_rss
     stop = threading.Event()
-
     def sample():
         nonlocal peak_rss
         while not stop.wait(0.002):
             peak_rss = max(peak_rss, process.memory_info().rss)
-
     sampler = threading.Thread(target=sample)
     sampler.start()
     try:
@@ -164,7 +148,6 @@ def measure(client, process, statements, expected, case):
         "rss_bytes_peak": max(peak_rss, process.memory_info().rss),
         "verified_rows": len(rows),
     }
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -184,7 +167,6 @@ def main():
             and 2 <= args.matches_per_key < 2 * (args.documents // 16)
             and 1 <= args.rounds <= 30 and 0 <= args.warm_queries <= 30):
         parser.error("invalid bounded workload")
-
     binary = args.binary.resolve(strict=True)
     directory = args.out.resolve()
     step = args.documents // 16
@@ -259,6 +241,5 @@ def main():
         report["complete"] = True
     finally:
         (directory / "result.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-
 if __name__ == "__main__":
     main()

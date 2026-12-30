@@ -29,7 +29,6 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-
     match run_stage(&dir, stage) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

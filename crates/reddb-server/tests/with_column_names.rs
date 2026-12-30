@@ -2,7 +2,7 @@ use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE wa (id INT, name TEXT)",
         "INSERT INTO wa (id, name) VALUES (1, 'one'), (2, 'two'), (3, 'two')",
@@ -104,7 +104,7 @@ fn the_column_list_names_the_columns() {
         ),
     ] {
         let got = answer(&runtime, sql, columns);
-        assert_eq!(got, expected, "{sql}");
+        assert_eq!(got, expected);
     }
 }
 
@@ -137,7 +137,7 @@ fn a_column_list_that_does_not_fit_is_an_error() {
         ),
     ] {
         let error = runtime.execute_query(sql).expect_err(sql).to_string();
-        assert!(error.contains(expected), "{sql}: {error}");
+        assert!(error.contains(expected));
     }
     assert_eq!(answer(&runtime, "SELECT n FROM wb", &["n"]).len(), 2);
 }

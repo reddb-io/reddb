@@ -24,13 +24,11 @@ impl RedDBRuntime {
         if model == Some(CollectionModel::Document) && input.operations.is_empty() {
             self.check_columns_read(&input.collection, fields_or_orders(&input.payload))?;
         }
-        if model == Some(CollectionModel::KV)
-            && columns.iter().any(|name| name.eq_ignore_ascii_case("key"))
-        {
-            return Err(RedDBError::Query(
-                "KV key cannot be updated; delete and insert a new key instead".to_string(),
-            ));
-        }
+        crate::bail_if!(
+            model == Some(CollectionModel::KV)
+                && columns.iter().any(|name| name.eq_ignore_ascii_case("key")),
+            RedDBError::query("KV key cannot be updated; delete and insert a new key instead")
+        );
         let identity = contract
             .iter()
             .filter_map(|contract| contract.table_def.as_ref())
@@ -43,10 +41,11 @@ impl RedDBRuntime {
                     && columns.contains(&column.name)
             });
         match identity {
-            Some(column) => Err(RedDBError::Query(format!(
+            Some(column) => Err(crate::err!(
+                Query,
                 "cannot update identity column '{}' to a non-default value",
                 column.name
-            ))),
+            )),
             None => Ok(()),
         }
     }
@@ -179,16 +178,14 @@ mod tests {
     use super::*;
     use crate::application::entity::{PatchEntityOperation, PatchEntityOperationType};
     use crate::storage::EntityId;
-
     fn names(payload: &str, operations: &[(&str, &str)], document: bool) -> Vec<String> {
         let input = input(payload, operations);
         patched_columns(&input, document).into_iter().collect()
     }
-
     fn input(payload: &str, operations: &[(&str, &str)]) -> PatchEntityInput {
-        let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("json");
+        let json = |text: &str| crate::json::from_str::<JsonValue>(text).expect("");
         PatchEntityInput {
-            collection: "t".to_string(),
+            collection: "t".into(),
             id: EntityId::new(1),
             payload: json(payload),
             operations: operations
@@ -201,7 +198,6 @@ mod tests {
                 .collect(),
         }
     }
-
     #[test]
     fn a_patch_with_a_lifetime_names_the_fields_that_it_replaces() {
         let replaced = |payload: &str| -> Vec<String> {
@@ -212,12 +208,11 @@ mod tests {
         assert_eq!(replaced(r#"{"body":{"a":{"b":1}}}"#), ["a.b"]);
         for lifetime in [r#""ttl":"30m""#, r#""ttl_ms":5,"expires_at":9"#] {
             let names = replaced(&format!(r#"{{"body":{{"a":{{"b":1}}}},{lifetime}}}"#));
-            assert!(names.contains(&"a.b".to_string()), "{lifetime}: {names:?}");
+            assert!(names.contains(&"a.b".to_string()));
         }
         assert_eq!(replaced(r#"{"a":1,"ttl":5}"#), ["a", "ttl"]);
         assert!(replaced(r#"{"body":5,"ttl":5}"#).contains(&"body".to_string()));
     }
-
     #[test]
     fn a_patch_names_every_column_it_writes() {
         assert_eq!(names(r#"{"fields":{"a":1,"b":2}}"#, &[], false), ["a", "b"]);
@@ -236,11 +231,9 @@ mod tests {
             ["a", "a.b", "a.b.d", "c"]
         );
     }
-
     #[test]
     fn every_field_that_a_patch_can_change_is_named_before_the_document_is_read() {
         use crate::application::patch_payload::{document_fields, lifetime_orders};
-
         let payloads = [
             r#"{"a":{"b":1}}"#,
             r#"{"a":1,"ttl":5}"#,
@@ -275,20 +268,16 @@ mod tests {
             let input = input(payload, &[]);
             let named = replaced_fields(&input, true);
             for document in documents {
-                let stored: JsonValue = crate::json::from_str(document).expect("json");
+                let stored: JsonValue = crate::json::from_str(document).expect("");
                 let orders = lifetime_orders(&input.payload, &stored);
                 let mut changed = BTreeSet::new();
                 add_merged(&mut changed, "", &document_fields(&input.payload, &orders));
                 changes += changed.len();
-                assert!(
-                    changed.is_subset(&named),
-                    "{payload} on {document}: {changed:?} is not all in {named:?}"
-                );
+                assert!(changed.is_subset(&named));
             }
         }
-        assert!(changes > 0, "no payload changed a field");
+        assert!(changes > 0);
     }
-
     #[test]
     fn a_patch_of_a_document_names_its_fields_with_and_without_body() {
         let cases: [(&str, &[(&str, &str)]); 6] = [
@@ -302,10 +291,7 @@ mod tests {
         for (payload, operations) in cases {
             let names = names(payload, operations, true);
             for name in ["a", "a.b", "body.a", "body.a.b"] {
-                assert!(
-                    names.iter().any(|found| found == name),
-                    "{payload} {operations:?}: {name} is not in {names:?}"
-                );
+                assert!(names.iter().any(|found| found == name));
             }
         }
     }

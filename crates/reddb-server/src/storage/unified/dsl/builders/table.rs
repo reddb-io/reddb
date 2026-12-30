@@ -34,39 +34,31 @@ impl TableQueryBuilder {
             with_embeddings: false,
         }
     }
-
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
-
     pub fn order_by(mut self, field: impl Into<String>, order: SortOrder) -> Self {
         self.order_by = Some((field.into(), order));
         self
     }
-
     pub fn order_by_asc(self, field: impl Into<String>) -> Self {
         self.order_by(field, SortOrder::Asc)
     }
-
     pub fn order_by_desc(self, field: impl Into<String>) -> Self {
         self.order_by(field, SortOrder::Desc)
     }
-
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
-
     pub fn offset(mut self, n: usize) -> Self {
         self.offset = n;
         self
     }
-
     pub fn with_embeddings(mut self) -> Self {
         self.with_embeddings = true;
         self
     }
-
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_table_query(self, store)
     }
@@ -93,16 +85,13 @@ impl ScanQueryBuilder {
             limit: None,
         }
     }
-
     pub fn where_(self, field: impl Into<String>) -> WhereClause<Self> {
         WhereClause::new(self, field.into())
     }
-
     pub fn limit(mut self, n: usize) -> Self {
         self.limit = Some(n);
         self
     }
-
     pub fn execute(self, store: &Arc<UnifiedStore>) -> Result<QueryResult, ExecutionError> {
         execute_scan_query(self, store)
     }

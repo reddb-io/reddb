@@ -17,11 +17,11 @@ struct Server {
 
 impl Server {
     fn start(key: &str, method: &str, on_disk: bool, rows: usize) -> Self {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"))
             .with_bounded_disk_residency(on_disk);
         let server = Self {
-            runtime: RedDBRuntime::with_options(options.clone()).expect("runtime"),
+            runtime: RedDBRuntime::with_options(options.clone()).expect(""),
             options,
             _directory: directory,
         };
@@ -45,27 +45,23 @@ impl Server {
             ));
         }
         if on_disk {
-            server.runtime.flush().expect("checkpoint");
+            server.runtime.flush().expect("");
         }
         server.no_result_cache();
         server
     }
-
     fn no_result_cache(&self) {
         self.must("SET CONFIG runtime.result_cache.enabled = false");
     }
-
     fn must(&self, sql: &str) {
         self.run(1, sql).expect(sql);
     }
-
     fn run(&self, connection: u64, sql: &str) -> Answer {
         set_current_connection_id(71_500 + connection);
         let result = self.runtime.execute_query(sql);
         clear_current_connection_id();
         result
     }
-
     fn restart(self) -> Self {
         let Self {
             runtime,
@@ -74,14 +70,13 @@ impl Server {
         } = self;
         drop(runtime);
         let server = Self {
-            runtime: RedDBRuntime::with_options(options.clone()).expect("restart"),
+            runtime: RedDBRuntime::with_options(options.clone()).expect(""),
             options,
             _directory,
         };
         server.no_result_cache();
         server
     }
-
     fn ids(&self, connection: u64, condition: &str) -> Vec<i64> {
         let sql = format!("SELECT id FROM items WHERE {condition}");
         let answer = self
@@ -99,9 +94,8 @@ impl Server {
         ids.sort_unstable();
         ids
     }
-
     fn all(&self) -> Vec<(i64, i64)> {
-        let answer = self.run(1, "SELECT id, v FROM items").expect("all rows");
+        let answer = self.run(1, "SELECT id, v FROM items").expect("");
         let number =
             |row: &crate::storage::query::unified::UnifiedRecord, name: &str| match row.get(name) {
                 Some(Value::Integer(number) | Value::BigInt(number)) => *number,
@@ -111,11 +105,9 @@ impl Server {
         rows.map(|row| (number(row, "id"), number(row, "v")))
             .collect()
     }
-
     fn faults(&self, id: usize) -> Vec<String> {
         self.faults_beside(id, &self.all())
     }
-
     fn faults_beside(&self, id: usize, all: &[(i64, i64)]) -> Vec<String> {
         let mut faults = Vec::new();
         for id in [id, id + MOVED] {
@@ -240,10 +232,10 @@ fn two_writers(key: &str, method: &str, on_disk: bool) {
         println!("PAIRS {key}, {method}, disk {on_disk} {when}: {now} wrong");
         wrong += now;
     };
-    server.runtime.flush().expect("checkpoint");
+    server.runtime.flush().expect("");
     check(&server, "after a checkpoint");
     check(&server.restart(), "after a restart");
-    assert_eq!(wrong, 0, "{key}, {method}, disk {on_disk}");
+    assert_eq!(wrong, 0);
 }
 
 fn key_of_an_open_writer(key: &str, method: &str, on_disk: bool) {
@@ -286,7 +278,7 @@ fn key_of_an_open_writer(key: &str, method: &str, on_disk: bool) {
             server.run(2, &sql).expect(&sql);
         }
         if *checkpoint {
-            server.runtime.flush().expect("checkpoint");
+            server.runtime.flush().expect("");
         }
         let mut faults = server.faults(id);
         let other = other
@@ -316,7 +308,7 @@ fn key_of_an_open_writer(key: &str, method: &str, on_disk: bool) {
         "OPENS {key}, {method}, disk {on_disk}: {} cases, {wrong} wrong",
         cases.len()
     );
-    server.runtime.flush().expect("checkpoint");
+    server.runtime.flush().expect("");
     let server = server.restart();
     let all = server.all();
     for (id, story) in stories.iter().enumerate() {
@@ -326,7 +318,7 @@ fn key_of_an_open_writer(key: &str, method: &str, on_disk: bool) {
             println!("OPEN after a restart {story}: {faults:?}");
         }
     }
-    assert_eq!(wrong, 0, "{key}, {method}, disk {on_disk}");
+    assert_eq!(wrong, 0);
 }
 
 #[test]
@@ -419,7 +411,7 @@ fn an_insert_during_an_undo_finds_the_key() {
                     let hook: Arc<dyn Fn(&str, MutationTestPhase) + Send + Sync> =
                         Arc::new(move |table: &str, phase| {
                             if table == "items" && phase == pause && first.swap(false, Ordering::SeqCst) {
-                                paused.send(()).expect("test waits");
+                                paused.send(()).expect("");
                                 let _ = may_go_on.lock().recv_timeout(Duration::from_secs(10));
                             }
                         });
@@ -428,7 +420,7 @@ fn an_insert_during_an_undo_finds_the_key() {
                     let answer = std::thread::scope(|scope| {
                         let server = &server;
                         let undone = scope.spawn(move || server.run(2, undo).map(|_| ()));
-                        is_paused.recv_timeout(Duration::from_secs(20)).expect("paused");
+                        is_paused.recv_timeout(Duration::from_secs(20)).expect("");
                         let (done, is_done) = channel();
                         scope.spawn(move || {
                             let answer = server.run(4, insert);
@@ -440,10 +432,10 @@ fn an_insert_during_an_undo_finds_the_key() {
                         let answer = is_done.recv_timeout(Duration::from_millis(300)).unwrap_or_else(|_| {
                             early = false;
                             let _ = go_on.send(());
-                            is_done.recv_timeout(Duration::from_secs(60)).expect("inserted")
+                            is_done.recv_timeout(Duration::from_secs(60)).expect("")
                         });
                         let _ = go_on.send(());
-                        undone.join().expect("undo thread").expect("undo");
+                        undone.join().expect("").expect("");
                         answer
                     });
                     let _ = server.run(2, "ROLLBACK");

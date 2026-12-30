@@ -37,7 +37,6 @@ impl RedDBRuntime {
             let tail = &tail[1..];
             return self.inject_dotted_tenant(query, root, tail);
         }
-
         let Some(tenant_id) = crate::runtime::impl_core::current_tenant() else {
             return Err(RedDBError::Query(format!(
                 "INSERT into tenant-scoped table '{}' requires an active tenant — \
@@ -45,7 +44,6 @@ impl RedDBRuntime {
                 query.table, tenant_col
             )));
         };
-
         let mut augmented = query.clone();
         augmented.columns.push(tenant_col);
         let lit = Value::text(tenant_id.clone());
@@ -60,7 +58,6 @@ impl RedDBRuntime {
         }
         Ok(Some(augmented))
     }
-
     fn inject_dotted_tenant(
         &self,
         query: &InsertQuery,
@@ -73,7 +70,6 @@ impl RedDBRuntime {
             .columns
             .iter()
             .position(|c| c.eq_ignore_ascii_case(root));
-
         if let Some(idx) = root_idx {
             for row in augmented.values.iter_mut() {
                 let Some(slot) = row.get_mut(idx) else {
@@ -134,7 +130,6 @@ impl RedDBRuntime {
                 });
             }
         }
-
         Ok(Some(augmented))
     }
 }

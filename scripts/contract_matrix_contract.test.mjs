@@ -4,16 +4,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-
 const repoRoot = path.resolve(import.meta.dirname, "..");
-
 function read(relativePath) {
   return fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
 }
-
 const MATRIX = "docs/legacy/conformance/public-surface-contract-matrix.json";
 const VERIFIER = "scripts/verify-contract-matrix.mjs";
-
 test("contract matrix is machine-readable JSON with promises, surfaces, statuses", () => {
   const matrix = JSON.parse(read(MATRIX));
   assert.ok(Array.isArray(matrix.promises) && matrix.promises.length > 0);
@@ -33,7 +29,6 @@ test("contract matrix is machine-readable JSON with promises, surfaces, statuses
     }
   }
 });
-
 test("every supported/partial cell names an existing test", () => {
   const matrix = JSON.parse(read(MATRIX));
   for (const promise of matrix.promises) {
@@ -53,12 +48,10 @@ test("every supported/partial cell names an existing test", () => {
     }
   }
 });
-
 test("verifier exits 0 on the checked-in matrix", () => {
   const out = execFileSync("node", [VERIFIER], { cwd: repoRoot, encoding: "utf8" });
   assert.match(out, /every supported\/partial cell has a backing test/);
 });
-
 test("verifier exits non-zero on a supported cell with no/dangling test", () => {
   const matrix = JSON.parse(read(MATRIX));
   matrix.promises[0].cells.sql = { status: "supported", tests: ["tests/__no_such_file__.rs"] };
@@ -73,7 +66,6 @@ test("verifier exits non-zero on a supported cell with no/dangling test", () => 
     fs.rmSync(tmp, { force: true });
   }
 });
-
 test("contract matrix gate is wired into CI and the release workflow", () => {
   const ci = read(".github/workflows/ci.yml");
   const release = read(".github/workflows/release.yml");
@@ -82,13 +74,11 @@ test("contract matrix gate is wired into CI and the release workflow", () => {
   assert.match(release, /node scripts\/verify-contract-matrix\.mjs/);
   assert.match(release, /release-blocking/i);
 });
-
 test("release-policy ownership is recorded for human sign-off (HITL)", () => {
   const codeowners = read(".github/CODEOWNERS");
   assert.match(codeowners, /docs\/legacy\/conformance\//);
   assert.match(codeowners, /verify-contract-matrix\.mjs/);
 });
-
 test("docs explain how to add and remove a promised feature", () => {
   const doc = read("docs/legacy/conformance/public-surface-contract-matrix.md");
   assert.match(doc, /## Adding a promised feature/i);

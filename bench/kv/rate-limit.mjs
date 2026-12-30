@@ -6,7 +6,6 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { connect } from '@reddb-io/client'
 import { createClient } from 'redis'
 import { Agent, setGlobalDispatcher } from 'undici'
-
 const [engine, url, mode, tokenArg, opsArg, roundArg] = process.argv.slice(2)
 assert.ok(['reddb', 'redis'].includes(engine))
 assert.ok(['load', 'replay', 'clock', 'recover'].includes(mode))
@@ -19,7 +18,6 @@ const limit = 100
 const ttl = 120_000
 const prefix = randomUUID()
 const lua = "local n = redis.call('INCR', KEYS[1]); redis.call('PEXPIRE', KEYS[1], ARGV[1]); return n"
-
 async function open() {
   if (engine === 'reddb') {
     const agent = new Agent({ connections: workers, pipelining: 1 })
@@ -60,11 +58,9 @@ async function open() {
     close: () => Promise.all(sockets.map(s => s.close())),
   }
 }
-
 function windowKey(token, timeMs) {
   return `${prefix}:${token}:${Math.floor(timeMs / 60_000)}`
 }
-
 async function load(store) {
   assert.ok(Number.isSafeInteger(tokens) && tokens > 0 && tokens <= ops)
   assert.ok(Number.isSafeInteger(ops) && ops >= workers)
@@ -161,7 +157,6 @@ async function load(store) {
     p99Ms: latencyMs[Math.ceil(0.99 * ops) - 1], allowed: admissions, blocked: ops - admissions - errors,
     errors, verifiedStored, perMinute }
 }
-
 async function checkClock(store) {
   if (Date.now() % 60_000 > 45_000) await sleep(60_000 - Date.now() % 60_000 + 20)
   const first = windowKey('clock', Date.now())
@@ -185,7 +180,6 @@ async function checkClock(store) {
   assert.equal(await store.incr(0, short, 1000), 1)
   return { engine, realMinuteReset: true, priorCount: 101, nextCount: 1, ttlExpiry: true }
 }
-
 const store = await open()
 try {
   if (mode === 'recover') {

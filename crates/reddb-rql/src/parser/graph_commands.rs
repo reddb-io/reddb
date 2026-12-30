@@ -35,14 +35,12 @@ impl<'a> Parser<'a> {
             )),
         }
     }
-
     fn parse_graph_neighborhood(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let source = self.parse_string()?;
         let mut depth = 3;
         let mut direction = "outgoing".to_string();
         let mut edge_labels = None;
-
         loop {
             if self.consume(&Token::Depth)? {
                 depth = self.parse_integer()? as u32;
@@ -54,7 +52,6 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-
         Ok(QueryExpr::GraphCommand(GraphCommand::Neighborhood {
             source,
             depth,
@@ -62,7 +59,6 @@ impl<'a> Parser<'a> {
             edge_labels,
         }))
     }
-
     fn parse_graph_shortest_path(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let _ = self.consume(&Token::From)?;
@@ -96,7 +92,6 @@ impl<'a> Parser<'a> {
             order_by,
         }))
     }
-
     fn parse_graph_traverse(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let _ = self.consume(&Token::From)?;
@@ -126,7 +121,6 @@ impl<'a> Parser<'a> {
             edge_labels,
         }))
     }
-
     fn parse_graph_edge_label_list(&mut self) -> Result<Vec<String>, ParseError> {
         self.expect(Token::In)?;
         self.expect(Token::LParen)?;
@@ -140,7 +134,6 @@ impl<'a> Parser<'a> {
         self.expect(Token::RParen)?;
         Ok(labels)
     }
-
     fn parse_graph_centrality(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let mut algorithm: Option<String> = None;
@@ -164,7 +157,6 @@ impl<'a> Parser<'a> {
             order_by,
         }))
     }
-
     fn parse_graph_community(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let mut algorithm: Option<String> = None;
@@ -184,13 +176,10 @@ impl<'a> Parser<'a> {
                 limit = Some(n as u32);
             } else if !return_assignments && self.consume(&Token::Return)? {
                 let target = self.expect_ident_or_keyword()?;
-                if !target.eq_ignore_ascii_case("assignments") {
-                    return Err(ParseError::expected(
-                        vec!["ASSIGNMENTS"],
-                        self.peek(),
-                        self.position(),
-                    ));
-                }
+                crate::bail_if!(
+                    !target.eq_ignore_ascii_case("assignments"),
+                    ParseError::expected(vec!["ASSIGNMENTS"], self.peek(), self.position(),)
+                );
                 return_assignments = true;
             } else {
                 break;
@@ -204,7 +193,6 @@ impl<'a> Parser<'a> {
             return_assignments,
         }))
     }
-
     fn parse_graph_components(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let mut mode: Option<String> = None;
@@ -228,7 +216,6 @@ impl<'a> Parser<'a> {
             order_by,
         }))
     }
-
     fn parse_graph_order_by_tail(&mut self) -> Result<GraphCommandOrderBy, ParseError> {
         self.expect(Token::By)?;
         let metric = self.expect_ident_or_keyword()?;
@@ -240,7 +227,6 @@ impl<'a> Parser<'a> {
         };
         Ok(GraphCommandOrderBy { metric, ascending })
     }
-
     fn parse_graph_cycles(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let max_length = if self.consume(&Token::MaxLength)? {
@@ -250,17 +236,14 @@ impl<'a> Parser<'a> {
         };
         Ok(QueryExpr::GraphCommand(GraphCommand::Cycles { max_length }))
     }
-
     fn parse_graph_clustering(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         Ok(QueryExpr::GraphCommand(GraphCommand::Clustering))
     }
-
     fn parse_graph_topological_sort(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         Ok(QueryExpr::GraphCommand(GraphCommand::TopologicalSort))
     }
-
     fn parse_graph_properties(&mut self) -> Result<QueryExpr, ParseError> {
         self.advance()?;
         let source = if matches!(self.peek(), Token::String(_)) {

@@ -2,9 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-
 import { connect, RedDB, RedDBError } from '../src/index.js'
-
 async function startMockServer(handlers) {
   const defaultHandlers = {
     'POST /query': () => readinessOk(),
@@ -41,7 +39,6 @@ async function startMockServer(handlers) {
     close: () => new Promise((resolve) => server.close(resolve)),
   }
 }
-
 function readinessOk() {
   return {
     ok: true,
@@ -51,7 +48,6 @@ function readinessOk() {
     rows: [{ 1: 1 }],
   }
 }
-
 test('connect(http://) returns a RedDB handle', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock-0.0.0' }),
@@ -64,7 +60,6 @@ test('connect(http://) returns a RedDB handle', async () => {
     await stub.close()
   }
 })
-
 test('connect(http://) uses SELECT 1 readiness instead of degraded health', async () => {
   let readinessQueries = 0
   const stub = await startMockServer({
@@ -87,7 +82,6 @@ test('connect(http://) uses SELECT 1 readiness instead of degraded health', asyn
     await stub.close()
   }
 })
-
 test('connect(http://) round-trips query() through the mock', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock-0.0.0' }),
@@ -111,7 +105,6 @@ test('connect(http://) round-trips query() through the mock', async () => {
     await stub.close()
   }
 })
-
 test('connect(http://) sends query varargs and execute params', async () => {
   const seen = []
   const stub = await startMockServer({
@@ -136,7 +129,6 @@ test('connect(http://) sends query varargs and execute params', async () => {
     const inserted = await db.execute('INSERT INTO t (payload) VALUES ($1)', [
       new Uint8Array([0xde, 0xad]),
     ])
-
     assert.deepEqual(seen[0], {
       query: 'SELECT * FROM t WHERE id = $1 AND name = $2',
       params: [42, 'Ada'],
@@ -151,7 +143,6 @@ test('connect(http://) sends query varargs and execute params', async () => {
     await stub.close()
   }
 })
-
 test('connect(http://) insert() returns affected count and assigned id', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock-0.0.0' }),
@@ -171,7 +162,6 @@ test('connect(http://) insert() returns affected count and assigned id', async (
     await stub.close()
   }
 })
-
 test('connect(http://) surfaces server errors as RedDBError', async () => {
   const stub = await startMockServer({
     'GET /health': () => ({ ok: true, version: 'mock-0.0.0' }),
@@ -200,7 +190,6 @@ test('connect(http://) surfaces server errors as RedDBError', async () => {
     await stub.close()
   }
 })
-
 test('connect(http://) honours auth.token (Bearer header)', async () => {
   let seenAuth = null
   const stub = await startMockServer({
@@ -217,7 +206,6 @@ test('connect(http://) honours auth.token (Bearer header)', async () => {
     await stub.close()
   }
 })
-
 test('domain clients expose explicit kv config and vault surfaces', async () => {
   const seen = []
   const stub = await startMockServer({
@@ -250,7 +238,6 @@ test('domain clients expose explicit kv config and vault surfaces', async () => 
     await db.vault('secrets').reveal('api_key')
     await db.secrets('secrets').reveal('api_key')
     assert.throws(() => db.secrets(), /non-empty collection/)
-
     assert.equal(seen[0], "KV PUT sessions.token = 'abc'")
     assert.equal(seen[1], 'PUT CONFIG app api_key = SECRET_REF(vault, secrets.api_key)')
     assert.equal(seen[2], 'RESOLVE CONFIG app api_key')
@@ -263,7 +250,6 @@ test('domain clients expose explicit kv config and vault surfaces', async () => 
     await stub.close()
   }
 })
-
 test('config and vault clients reject volatile options before query dispatch', async () => {
   const seen = []
   const stub = await startMockServer({

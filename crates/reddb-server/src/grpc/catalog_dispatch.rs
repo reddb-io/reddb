@@ -9,8 +9,8 @@ use std::task::{Context, Poll};
 use tonic::codegen::{Body, Service, StdError};
 use tonic::server::NamedService;
 
-const REPLICATION_STREAM_ACTION: &str = "cluster:replication:stream";
-const REPLICATION_ACK_ACTION: &str = "cluster:replication:ack";
+const REP_STREAM: &str = "cluster:replication:stream";
+const REP_ACK: &str = "cluster:replication:ack";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GrpcAuthClass {
@@ -28,514 +28,274 @@ struct GrpcCommandBinding {
     auth: GrpcAuthClass,
 }
 
-macro_rules! binding {
-    ($rpc:literal, $command_id:literal, $auth:expr) => {
-        GrpcCommandBinding {
-            rpc: $rpc,
-            command_id: $command_id,
-            auth: $auth,
-        }
-    };
+const fn b(rpc: &'static str, command_id: &'static str, auth: GrpcAuthClass) -> GrpcCommandBinding {
+    GrpcCommandBinding {
+        rpc,
+        command_id,
+        auth,
+    }
 }
 
+use GrpcAuthClass::*;
+
 const GRPC_COMMAND_BINDINGS: &[GrpcCommandBinding] = &[
-    binding!("Health", "ops.health.aggregate", GrpcAuthClass::Open),
-    binding!("Ready", "ops.ready.aggregate", GrpcAuthClass::Open),
-    binding!("Stats", "physical.stats", GrpcAuthClass::Read),
-    binding!("Collections", "collections.list", GrpcAuthClass::Read),
-    binding!("CatalogReadiness", "catalog.readiness", GrpcAuthClass::Read),
-    binding!(
-        "DeploymentProfiles",
-        "ops.deployment.profiles",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "CollectionReadiness",
-        "catalog.collections.readiness",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("Health", "ops.health.aggregate", Open),
+    b("Ready", "ops.ready.aggregate", Open),
+    b("Stats", "physical.stats", Read),
+    b("Collections", "collections.list", Read),
+    b("CatalogReadiness", "catalog.readiness", Read),
+    b("DeploymentProfiles", "ops.deployment.profiles", Read),
+    b("CollectionReadiness", "catalog.collections.readiness", Read),
+    b(
         "CollectionAttention",
         "catalog.collections.readiness_attention",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
-        "CatalogAttentionSummary",
-        "catalog.attention",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "CatalogConsistency",
-        "catalog.consistency",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "ServerlessAttach",
-        "serverless.attach",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "ServerlessWarmup",
-        "serverless.warmup",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "ServerlessReclaim",
-        "serverless.reclaim",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "DeclaredIndexes",
-        "catalog.indexes.declared",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "OperationalIndexes",
-        "catalog.indexes.operational",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "IndexStatuses",
-        "catalog.indexes.status",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "IndexAttention",
-        "catalog.indexes.attention",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("CatalogAttentionSummary", "catalog.attention", Read),
+    b("CatalogConsistency", "catalog.consistency", Read),
+    b("ServerlessAttach", "serverless.attach", Write),
+    b("ServerlessWarmup", "serverless.warmup", Write),
+    b("ServerlessReclaim", "serverless.reclaim", Write),
+    b("DeclaredIndexes", "catalog.indexes.declared", Read),
+    b("OperationalIndexes", "catalog.indexes.operational", Read),
+    b("IndexStatuses", "catalog.indexes.status", Read),
+    b("IndexAttention", "catalog.indexes.attention", Read),
+    b(
         "DeclaredGraphProjections",
         "catalog.graph.projections.declared",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "OperationalGraphProjections",
         "catalog.graph.projections.operational",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "GraphProjectionStatuses",
         "catalog.graph.projections.status",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "GraphProjectionAttention",
         "catalog.graph.projections.attention",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "DeclaredAnalyticsJobs",
         "catalog.analytics_jobs.declared",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "OperationalAnalyticsJobs",
         "catalog.analytics_jobs.operational",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "AnalyticsJobStatuses",
         "catalog.analytics_jobs.status",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "AnalyticsJobAttention",
         "catalog.analytics_jobs.attention",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!("PhysicalMetadata", "physical.metadata", GrpcAuthClass::Read),
-    binding!(
-        "NativeHeader",
-        "physical.native_header",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("PhysicalMetadata", "physical.metadata", Read),
+    b("NativeHeader", "physical.native_header", Read),
+    b(
         "NativeCollectionRoots",
         "physical.native_collection_roots",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
-        "NativeManifestSummary",
-        "physical.native_manifest",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "NativeRegistrySummary",
-        "physical.native_registry",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "NativeRecoverySummary",
-        "physical.native_recovery",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "NativeCatalogSummary",
-        "physical.native_catalog",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("NativeManifestSummary", "physical.native_manifest", Read),
+    b("NativeRegistrySummary", "physical.native_registry", Read),
+    b("NativeRecoverySummary", "physical.native_recovery", Read),
+    b("NativeCatalogSummary", "physical.native_catalog", Read),
+    b(
         "NativeMetadataStateSummary",
         "physical.native_metadata_state",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
-        "PhysicalAuthority",
-        "physical.authority",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "NativePhysicalState",
-        "physical.native_state",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("PhysicalAuthority", "physical.authority", Read),
+    b("NativePhysicalState", "physical.native_state", Read),
+    b(
         "NativeVectorArtifacts",
         "physical.native_vector_artifacts",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "InspectNativeVectorArtifacts",
         "physical.native_vector_artifacts.inspect",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "InspectNativeVectorArtifact",
         "physical.collections.vector_artifacts.inspect",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
+    b(
         "NativeHeaderRepairPolicy",
         "physical.native_header.repair_policy",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!(
-        "RepairNativeHeader",
-        "physical.native_header.repair",
-        GrpcAuthClass::Write
-    ),
-    binding!(
+    b("RepairNativeHeader", "physical.native_header.repair", Write),
+    b(
         "WarmupNativeVectorArtifacts",
         "physical.native_vector_artifacts.warmup",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
+    b(
         "WarmupNativeVectorArtifact",
         "physical.collections.vector_artifacts.warmup",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
+    b(
         "RepairNativePhysicalState",
         "physical.native_state.repair",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
+    b(
         "RebuildPhysicalMetadata",
         "physical.metadata.rebuild",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!("Manifest", "physical.manifest", GrpcAuthClass::Read),
-    binding!("Roots", "physical.roots", GrpcAuthClass::Read),
-    binding!("Snapshots", "physical.snapshots", GrpcAuthClass::Read),
-    binding!("Exports", "physical.exports", GrpcAuthClass::Read),
-    binding!("Indexes", "physical.indexes", GrpcAuthClass::Read),
-    binding!("SetIndexEnabled", "indexes.action", GrpcAuthClass::Write),
-    binding!("MarkIndexBuilding", "indexes.action", GrpcAuthClass::Write),
-    binding!("MarkIndexReady", "indexes.action", GrpcAuthClass::Write),
-    binding!("FailIndex", "indexes.action", GrpcAuthClass::Write),
-    binding!("MarkIndexStale", "indexes.action", GrpcAuthClass::Write),
-    binding!("WarmupIndex", "indexes.action", GrpcAuthClass::Write),
-    binding!(
-        "RebuildIndexes",
-        "physical.indexes.rebuild",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "GraphProjections",
-        "graph.projections.list",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "SaveGraphProjection",
-        "graph.projections.upsert",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "SaveAnalyticsJob",
-        "graph.jobs.upsert",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "QueueAnalyticsJob",
-        "graph.jobs.queue",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "StartAnalyticsJob",
-        "graph.jobs.start",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CompleteAnalyticsJob",
-        "graph.jobs.complete",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "MarkAnalyticsJobStale",
-        "graph.jobs.stale",
-        GrpcAuthClass::Write
-    ),
-    binding!("FailAnalyticsJob", "graph.jobs.fail", GrpcAuthClass::Write),
-    binding!(
+    b("Manifest", "physical.manifest", Read),
+    b("Roots", "physical.roots", Read),
+    b("Snapshots", "physical.snapshots", Read),
+    b("Exports", "physical.exports", Read),
+    b("Indexes", "physical.indexes", Read),
+    b("SetIndexEnabled", "indexes.action", Write),
+    b("MarkIndexBuilding", "indexes.action", Write),
+    b("MarkIndexReady", "indexes.action", Write),
+    b("FailIndex", "indexes.action", Write),
+    b("MarkIndexStale", "indexes.action", Write),
+    b("WarmupIndex", "indexes.action", Write),
+    b("RebuildIndexes", "physical.indexes.rebuild", Write),
+    b("GraphProjections", "graph.projections.list", Read),
+    b("SaveGraphProjection", "graph.projections.upsert", Write),
+    b("SaveAnalyticsJob", "graph.jobs.upsert", Write),
+    b("QueueAnalyticsJob", "graph.jobs.queue", Write),
+    b("StartAnalyticsJob", "graph.jobs.start", Write),
+    b("CompleteAnalyticsJob", "graph.jobs.complete", Write),
+    b("MarkAnalyticsJobStale", "graph.jobs.stale", Write),
+    b("FailAnalyticsJob", "graph.jobs.fail", Write),
+    b(
         "MaterializeGraphProjection",
         "graph.projections.materialize",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
+    b(
         "MarkGraphProjectionMaterializing",
         "graph.projections.materializing",
-        GrpcAuthClass::Write
+        Write,
     ),
-    binding!(
-        "MarkGraphProjectionStale",
-        "graph.projections.stale",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "FailGraphProjection",
-        "graph.projections.fail",
-        GrpcAuthClass::Write
-    ),
-    binding!("AnalyticsJobs", "graph.jobs.list", GrpcAuthClass::Read),
-    binding!("Scan", "collections.scan", GrpcAuthClass::Read),
-    binding!("ExplainQuery", "query.explain", GrpcAuthClass::Read),
-    binding!("Query", "query.execute", GrpcAuthClass::Read),
-    binding!("QueryCausal", "query.execute", GrpcAuthClass::Read),
-    binding!("BatchQuery", "query.execute", GrpcAuthClass::Read),
-    binding!("PrepareQuery", "query.execute", GrpcAuthClass::Read),
-    binding!("ExecutePrepared", "query.execute", GrpcAuthClass::Read),
-    binding!("Search", "query.search", GrpcAuthClass::Read),
-    binding!("TextSearch", "query.text_search", GrpcAuthClass::Read),
-    binding!(
-        "MultimodalSearch",
-        "query.multimodal_search",
-        GrpcAuthClass::Read
-    ),
-    binding!("HybridSearch", "query.hybrid_search", GrpcAuthClass::Read),
-    binding!("ContextSearch", "query.context", GrpcAuthClass::Read),
-    binding!("Similar", "collections.similar", GrpcAuthClass::Read),
-    binding!("IvfSearch", "collections.ivf.search", GrpcAuthClass::Read),
-    binding!(
-        "GraphNeighborhood",
-        "graph.neighborhood",
-        GrpcAuthClass::Read
-    ),
-    binding!("GraphTraverse", "graph.traverse", GrpcAuthClass::Read),
-    binding!(
-        "GraphShortestPath",
-        "graph.shortest_path",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "GraphComponents",
-        "graph.analytics.components",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "GraphCentrality",
-        "graph.analytics.centrality",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "GraphCommunity",
-        "graph.analytics.community",
-        GrpcAuthClass::Read
-    ),
-    binding!(
-        "GraphClustering",
-        "graph.analytics.clustering",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("MarkGraphProjectionStale", "graph.projections.stale", Write),
+    b("FailGraphProjection", "graph.projections.fail", Write),
+    b("AnalyticsJobs", "graph.jobs.list", Read),
+    b("Scan", "collections.scan", Read),
+    b("ExplainQuery", "query.explain", Read),
+    b("Query", "query.execute", Read),
+    b("QueryCausal", "query.execute", Read),
+    b("BatchQuery", "query.execute", Read),
+    b("PrepareQuery", "query.execute", Read),
+    b("ExecutePrepared", "query.execute", Read),
+    b("Search", "query.search", Read),
+    b("TextSearch", "query.text_search", Read),
+    b("MultimodalSearch", "query.multimodal_search", Read),
+    b("HybridSearch", "query.hybrid_search", Read),
+    b("ContextSearch", "query.context", Read),
+    b("Similar", "collections.similar", Read),
+    b("IvfSearch", "collections.ivf.search", Read),
+    b("GraphNeighborhood", "graph.neighborhood", Read),
+    b("GraphTraverse", "graph.traverse", Read),
+    b("GraphShortestPath", "graph.shortest_path", Read),
+    b("GraphComponents", "graph.analytics.components", Read),
+    b("GraphCentrality", "graph.analytics.centrality", Read),
+    b("GraphCommunity", "graph.analytics.community", Read),
+    b("GraphClustering", "graph.analytics.clustering", Read),
+    b(
         "GraphPersonalizedPagerank",
         "graph.analytics.pagerank_personalized",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!("GraphHits", "graph.analytics.hits", GrpcAuthClass::Read),
-    binding!("GraphCycles", "graph.analytics.cycles", GrpcAuthClass::Read),
-    binding!(
+    b("GraphHits", "graph.analytics.hits", Read),
+    b("GraphCycles", "graph.analytics.cycles", Read),
+    b(
         "GraphTopologicalSort",
         "graph.analytics.topological_sort",
-        GrpcAuthClass::Read
+        Read,
     ),
-    binding!("CreateRow", "collections.rows.create", GrpcAuthClass::Write),
-    binding!(
-        "CreateRowTyped",
-        "collections.rows.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateNode",
-        "collections.nodes.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateEdge",
-        "collections.edges.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateVector",
-        "collections.vectors.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateDocument",
-        "collections.documents.create",
-        GrpcAuthClass::Write
-    ),
-    binding!("CreateKv", "kv.dynamic.kv", GrpcAuthClass::Write),
-    binding!("KvWatch", "collections.entities.get", GrpcAuthClass::Read),
-    binding!(
-        "BulkCreateRows",
-        "collections.bulk.rows",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkInsertBinary",
-        "collections.batch.insert",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BatchInsert",
-        "collections.batch.insert",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkCreateNodes",
-        "collections.bulk.nodes",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkCreateEdges",
-        "collections.bulk.edges",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkCreateVectors",
-        "collections.bulk.vectors",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "BulkCreateDocuments",
-        "collections.bulk.documents",
-        GrpcAuthClass::Write
-    ),
-    binding!("Ask", "ai.ask", GrpcAuthClass::Read),
-    binding!("AskStream", "ai.ask", GrpcAuthClass::Read),
-    binding!("Embeddings", "ai.embeddings", GrpcAuthClass::Write),
-    binding!("AiPrompt", "ai.prompt", GrpcAuthClass::Write),
-    binding!("AiCredentials", "ai.credentials", GrpcAuthClass::Write),
-    binding!(
-        "PatchEntity",
-        "collections.entities.patch",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateSnapshot",
-        "physical.snapshot.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "CreateExport",
-        "physical.export.create",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "ApplyRetention",
-        "physical.retention.apply",
-        GrpcAuthClass::Write
-    ),
-    binding!(
-        "DeleteEntity",
-        "collections.entities.delete",
-        GrpcAuthClass::Write
-    ),
-    binding!("Checkpoint", "physical.checkpoint", GrpcAuthClass::Write),
-    binding!("Topology", "client.topology", GrpcAuthClass::Open),
-    binding!(
+    b("CreateRow", "collections.rows.create", Write),
+    b("CreateRowTyped", "collections.rows.create", Write),
+    b("CreateNode", "collections.nodes.create", Write),
+    b("CreateEdge", "collections.edges.create", Write),
+    b("CreateVector", "collections.vectors.create", Write),
+    b("CreateDocument", "collections.documents.create", Write),
+    b("CreateKv", "kv.dynamic.kv", Write),
+    b("KvWatch", "collections.entities.get", Read),
+    b("BulkCreateRows", "collections.bulk.rows", Write),
+    b("BulkInsertBinary", "collections.batch.insert", Write),
+    b("BatchInsert", "collections.batch.insert", Write),
+    b("BulkCreateNodes", "collections.bulk.nodes", Write),
+    b("BulkCreateEdges", "collections.bulk.edges", Write),
+    b("BulkCreateVectors", "collections.bulk.vectors", Write),
+    b("BulkCreateDocuments", "collections.bulk.documents", Write),
+    b("Ask", "ai.ask", Read),
+    b("AskStream", "ai.ask", Read),
+    b("Embeddings", "ai.embeddings", Write),
+    b("AiPrompt", "ai.prompt", Write),
+    b("AiCredentials", "ai.credentials", Write),
+    b("PatchEntity", "collections.entities.patch", Write),
+    b("CreateSnapshot", "physical.snapshot.create", Write),
+    b("CreateExport", "physical.export.create", Write),
+    b("ApplyRetention", "physical.retention.apply", Write),
+    b("DeleteEntity", "collections.entities.delete", Write),
+    b("Checkpoint", "physical.checkpoint", Write),
+    b("Topology", "client.topology", Open),
+    b(
         "ExchangeReplicaVolumes",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
-        "ReplicationStatus",
-        "ops.replication.status",
-        GrpcAuthClass::Read
-    ),
-    binding!(
+    b("ReplicationStatus", "ops.replication.status", Read),
+    b(
         "StreamWalRecords",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
+    b(
         "StreamWalBidi",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
+    b(
         "PullWalRecords",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
+    b(
         "ReplicationSnapshot",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
+        Replication(REP_STREAM),
     ),
-    binding!(
-        "SubmitAskSideEffects",
-        "ai.ask",
-        GrpcAuthClass::Replication(REPLICATION_STREAM_ACTION)
-    ),
-    binding!(
+    b("SubmitAskSideEffects", "ai.ask", Replication(REP_STREAM)),
+    b(
         "AckReplicaLsn",
         "ops.replication.snapshot",
-        GrpcAuthClass::Replication(REPLICATION_ACK_ACTION)
+        Replication(REP_ACK),
     ),
-    binding!(
-        "CreateCollection",
-        "collections.create",
-        GrpcAuthClass::Write
-    ),
-    binding!("DropCollection", "collections.drop", GrpcAuthClass::Admin),
-    binding!(
-        "DescribeCollection",
-        "collections.schema",
-        GrpcAuthClass::Read
-    ),
-    binding!("AuthBootstrap", "auth.bootstrap", GrpcAuthClass::Open),
-    binding!("AuthLogin", "auth.login", GrpcAuthClass::Open),
-    binding!("AuthCreateUser", "auth.users.create", GrpcAuthClass::Admin),
-    binding!("AuthDeleteUser", "auth.users.delete", GrpcAuthClass::Admin),
-    binding!("AuthListUsers", "auth.users.list", GrpcAuthClass::Admin),
-    binding!(
-        "AuthCreateApiKey",
-        "auth.api_keys.create",
-        GrpcAuthClass::Admin
-    ),
-    binding!(
-        "AuthRevokeApiKey",
-        "auth.api_keys.delete",
-        GrpcAuthClass::Admin
-    ),
-    binding!(
-        "AuthChangePassword",
-        "auth.change_password",
-        GrpcAuthClass::Open
-    ),
-    binding!("AuthWhoAmI", "auth.whoami", GrpcAuthClass::Open),
+    b("CreateCollection", "collections.create", Write),
+    b("DropCollection", "collections.drop", Admin),
+    b("DescribeCollection", "collections.schema", Read),
+    b("AuthBootstrap", "auth.bootstrap", Open),
+    b("AuthLogin", "auth.login", Open),
+    b("AuthCreateUser", "auth.users.create", Admin),
+    b("AuthDeleteUser", "auth.users.delete", Admin),
+    b("AuthListUsers", "auth.users.list", Admin),
+    b("AuthCreateApiKey", "auth.api_keys.create", Admin),
+    b("AuthRevokeApiKey", "auth.api_keys.delete", Admin),
+    b("AuthChangePassword", "auth.change_password", Open),
+    b("AuthWhoAmI", "auth.whoami", Open),
 ];
 
 #[derive(Clone, Debug)]
@@ -569,11 +329,9 @@ where
     type Future = std::pin::Pin<
         Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>,
     >;
-
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         <RedDbServer<GrpcRuntime> as Service<http::Request<B>>>::poll_ready(&mut self.inner, cx)
     }
-
     fn call(&mut self, mut request: http::Request<B>) -> Self::Future {
         let peer = crate::runtime::execution_context::RequestPeer::from(peer_ip(&request));
         let _peer = crate::runtime::execution_context::RequestPeerGuard::install(peer);
@@ -640,7 +398,6 @@ fn count_call(
     metadata: &MetadataMap,
 ) -> Result<(), Status> {
     use crate::runtime::quota_bucket::{token_caller, user_caller, ANONYMOUS_CALLER};
-
     if matches!(binding.auth, GrpcAuthClass::Replication(_))
         || matches!(binding.rpc, "Health" | "Ready" | "Topology")
     {
@@ -685,7 +442,6 @@ fn authorize_binding(
             identity: Some(identity),
         });
     }
-
     let resolved = runtime.resolve_auth_with_identity(metadata);
     let auth = &resolved.result;
     let principal = resolved.identity.as_ref().map(|(id, _)| id);
@@ -710,7 +466,6 @@ fn authorize_binding(
             _ => {}
         }
     }
-
     let tenant = resolved
         .identity
         .as_ref()
@@ -744,7 +499,6 @@ fn authorize_binding(
             .check_write(crate::runtime::write_gate::WriteKind::Dml)
             .map_err(|error| Status::failed_precondition(error.to_string()))?;
     }
-
     Ok(GrpcDispatchContext {
         identity: resolved.identity,
     })
@@ -754,7 +508,7 @@ pub(super) fn principal_can_ack_replication(
     auth_store: &AuthStore,
     principal: &crate::auth::UserId,
 ) -> bool {
-    auth_store.may_replicate(principal, REPLICATION_ACK_ACTION)
+    auth_store.may_replicate(principal, REP_ACK)
 }
 
 fn authorize_replication_capability(
@@ -767,7 +521,6 @@ fn authorize_replication_capability(
         AuthResult::Denied(reason) => return Err(Status::unauthenticated(reason.clone())),
         AuthResult::Anonymous => return Err(Status::unauthenticated("authentication required")),
     }
-
     let (principal, role) = resolved
         .identity
         .clone()
@@ -787,7 +540,6 @@ fn authorize_replication_capability(
 
 fn peer_ip<B>(request: &http::Request<B>) -> Option<std::net::IpAddr> {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
-
     let extensions = request.extensions();
     extensions
         .get::<TcpConnectInfo>()
@@ -802,7 +554,6 @@ fn peer_ip<B>(request: &http::Request<B>) -> Option<std::net::IpAddr> {
 
 fn resolve_peer_auth<B>(request: &http::Request<B>) -> Result<Option<AuthResult>, Status> {
     use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
-
     let Some(certs) = request
         .extensions()
         .get::<TlsConnectInfo<TcpConnectInfo>>()
@@ -849,7 +600,6 @@ impl CommandPolicyEngine for GrpcCommandPolicyEngine<'_> {
         {
             return false;
         }
-
         let principal = crate::auth::UserId::from_parts(self.tenant, username);
         let mut resource = ResourceRef::new(
             "command",
@@ -868,7 +618,6 @@ impl CommandPolicyEngine for GrpcCommandPolicyEngine<'_> {
         };
         let policies = self.auth_store.effective_policies(&principal);
         let policy_refs: Vec<_> = policies.iter().map(Arc::as_ref).collect();
-
         match policies::evaluate(&policy_refs, action, &resource, &context) {
             policies::Decision::Deny { .. } => false,
             policies::Decision::Allow { .. } => true,
@@ -929,7 +678,6 @@ struct AccountStream<T> {
 
 impl<T> tokio_stream::Stream for AccountStream<T> {
     type Item = Result<T, Status>;
-
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.ended.as_mut().poll(cx).is_ready() {
             let ended = Status::unauthenticated("stream closed: the user was removed or changed");
@@ -955,7 +703,6 @@ pub(super) fn account_stream<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test]
     async fn a_stream_ends_when_its_user_or_api_key_is_removed() {
         use tokio_stream::StreamExt;
@@ -982,9 +729,8 @@ mod tests {
         by_key.send(Ok(1)).await.unwrap();
         assert_eq!(password_stream.next().await.unwrap().unwrap(), 1);
         assert_eq!(key_stream.next().await.unwrap().unwrap(), 1);
-
         let ended = |item: Option<Result<u8, Status>>| {
-            let status = item.expect("status").expect_err("ended");
+            let status = item.expect("").expect_err("ended");
             assert_eq!(status.code(), tonic::Code::Unauthenticated);
         };
         store.revoke_api_key(&key).unwrap();
@@ -1003,13 +749,11 @@ mod tests {
         ReplicationStream,
         ReplicationAck,
     }
-
     macro_rules! guard {
         ($rpc:literal, $guard:ident) => {
             ($rpc, PrePrGuard::$guard)
         };
     }
-
     const PRE_PR_GRPC_GUARDS: &[(&str, PrePrGuard)] = &[
         guard!("Health", NoGuard),
         guard!("Ready", NoGuard),
@@ -1153,7 +897,6 @@ mod tests {
         guard!("AuthChangePassword", NoGuard),
         guard!("AuthWhoAmI", NoGuard),
     ];
-
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Principal {
         Anonymous,
@@ -1161,14 +904,12 @@ mod tests {
         Write,
         Admin,
     }
-
     const PRINCIPALS: &[Principal] = &[
         Principal::Anonymous,
         Principal::Read,
         Principal::Write,
         Principal::Admin,
     ];
-
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum Outcome {
         Allow,
@@ -1176,7 +917,6 @@ mod tests {
         PermissionDenied,
         Other,
     }
-
     fn expected_outcome(guard: PrePrGuard, principal: Principal) -> Outcome {
         match (guard, principal) {
             (PrePrGuard::NoGuard, _) => Outcome::Allow,
@@ -1194,43 +934,33 @@ mod tests {
             }
         }
     }
-
     struct Harness {
         grpc: GrpcRuntime,
         read_key: String,
         write_key: String,
         admin_key: String,
     }
-
     impl Harness {
         fn new() -> Self {
             let runtime =
-                RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
-            let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig {
-                enabled: true,
-                require_auth: true,
-                ..crate::auth::AuthConfig::default()
-            }));
-            auth_store
-                .create_user("reader", "p", Role::Read)
-                .expect("reader");
+                RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
+            let auth_store = Arc::new(AuthStore::new(crate::auth::AuthConfig::strict()));
+            auth_store.create_user("reader", "p", Role::Read).expect("");
             auth_store
                 .create_user("writer", "p", Role::Write)
-                .expect("writer");
-            auth_store
-                .create_user("root", "p", Role::Admin)
-                .expect("root");
+                .expect("");
+            auth_store.create_user("root", "p", Role::Admin).expect("");
             let read_key = auth_store
                 .create_api_key("reader", "read", Role::Read)
-                .expect("read key")
+                .expect("")
                 .key;
             let write_key = auth_store
                 .create_api_key("writer", "write", Role::Write)
-                .expect("write key")
+                .expect("")
                 .key;
             let admin_key = auth_store
                 .create_api_key("root", "admin", Role::Admin)
-                .expect("admin key")
+                .expect("")
                 .key;
             Self {
                 grpc: GrpcRuntime {
@@ -1244,7 +974,6 @@ mod tests {
                 admin_key,
             }
         }
-
         fn metadata(&self, principal: Principal) -> MetadataMap {
             let mut metadata = MetadataMap::new();
             let key = match principal {
@@ -1253,13 +982,9 @@ mod tests {
                 Principal::Write => &self.write_key,
                 Principal::Admin => &self.admin_key,
             };
-            metadata.insert(
-                "authorization",
-                format!("Bearer {key}").parse().expect("metadata value"),
-            );
+            metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
             metadata
         }
-
         fn decide(&self, binding: &GrpcCommandBinding, principal: Principal) -> Outcome {
             outcome(authorize_binding(
                 &self.grpc,
@@ -1269,7 +994,6 @@ mod tests {
             ))
         }
     }
-
     #[test]
     fn tenant_bearer_remains_structured_in_grpc_dispatch() {
         let harness = Harness::new();
@@ -1277,27 +1001,22 @@ mod tests {
             .grpc
             .auth_store
             .create_user_in_tenant(Some("acme"), "alice", "p", Role::Read)
-            .expect("tenant user");
+            .expect("");
         let key = harness
             .grpc
             .auth_store
             .create_api_key_in_tenant(Some("acme"), "alice", "grpc", Role::Read)
-            .expect("tenant key")
+            .expect("")
             .key;
         let mut metadata = MetadataMap::new();
-        metadata.insert(
-            "authorization",
-            format!("Bearer {key}").parse().expect("metadata value"),
-        );
-
-        let context = authorize_binding(&harness.grpc, binding("Query"), &metadata, None)
-            .expect("tenant query authorization");
+        metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
+        let context =
+            authorize_binding(&harness.grpc, binding("Query"), &metadata, None).expect("");
         assert_eq!(
             context.identity,
             Some((crate::auth::UserId::scoped("acme", "alice"), Role::Read))
         );
     }
-
     #[test]
     fn a_policy_gives_a_reader_no_writing_command() {
         use crate::auth::store::PrincipalRef;
@@ -1308,16 +1027,16 @@ mod tests {
                 crate::auth::policies::Policy::from_json_str(
                     r#"{"id":"all","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
                 )
-                .expect("policy"),
+                .expect(""),
             )
-            .expect("save policy");
+            .expect("");
         for user in ["reader", "writer"] {
             store
                 .attach_policy(
                     PrincipalRef::User(crate::auth::UserId::platform(user)),
                     "all",
                 )
-                .expect("attach");
+                .expect("");
         }
         let mut writing = 0;
         for rpc in GRPC_COMMAND_BINDINGS {
@@ -1342,16 +1061,15 @@ mod tests {
                     continue;
                 }
                 let decided = harness.decide(rpc, principal);
-                assert_eq!(decided, expected, "{} as {principal:?}", rpc.rpc);
+                assert_eq!(decided, expected);
             }
         }
-        assert!(writing >= 48, "{writing}");
+        assert!(writing >= 48);
         assert_eq!(
             harness.decide(binding("AnalyticsJobs"), Principal::Read),
             Outcome::Allow
         );
     }
-
     #[test]
     fn work_on_the_stored_files_needs_a_user_without_a_tenant() {
         let harness = Harness::new();
@@ -1360,23 +1078,18 @@ mod tests {
             let name = role.as_str();
             store
                 .create_user_in_tenant(Some("acme"), name, "p", role)
-                .expect("tenant user");
+                .expect("");
             let key = store
                 .create_api_key_in_tenant(Some("acme"), name, "grpc", role)
-                .expect("tenant key")
+                .expect("")
                 .key;
             let mut metadata = MetadataMap::new();
-            metadata.insert(
-                "authorization",
-                format!("Bearer {key}").parse().expect("metadata value"),
-            );
+            metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
             for rpc in ["Checkpoint", "ApplyRetention", "CreateSnapshot"] {
                 let rpc = binding(rpc);
                 assert_eq!(
                     outcome(authorize_binding(&harness.grpc, rpc, &metadata, None)),
-                    Outcome::PermissionDenied,
-                    "{name}: {}",
-                    rpc.rpc
+                    Outcome::PermissionDenied
                 );
                 assert_eq!(harness.decide(rpc, Principal::Write), Outcome::Allow);
                 assert_eq!(
@@ -1386,7 +1099,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn work_on_the_stored_files_follows_the_same_rule_with_oauth_only() {
         let mut harness = Harness::new();
@@ -1429,7 +1141,7 @@ mod tests {
                 );
                 metadata.insert(
                     "authorization",
-                    format!("Bearer {token}").parse().expect("metadata value"),
+                    format!("Bearer {token}").parse().expect(""),
                 );
             }
             outcome(authorize_binding(
@@ -1442,18 +1154,13 @@ mod tests {
         for rpc in ["Checkpoint", "ApplyRetention", "CreateSnapshot"] {
             for role in ["write", "admin"] {
                 let user = format!(r#""role":"{role}""#);
-                assert_eq!(ask(rpc, Some(&user)), Outcome::Allow, "{role}: {rpc}");
+                assert_eq!(ask(rpc, Some(&user)), Outcome::Allow);
                 let user = format!(r#""role":"{role}","tenant":"acme""#);
-                assert_eq!(
-                    ask(rpc, Some(&user)),
-                    Outcome::PermissionDenied,
-                    "{role}: {rpc}"
-                );
+                assert_eq!(ask(rpc, Some(&user)), Outcome::PermissionDenied);
             }
-            assert_eq!(ask(rpc, None), Outcome::Unauthenticated, "{rpc}");
+            assert_eq!(ask(rpc, None), Outcome::Unauthenticated);
         }
     }
-
     fn outcome(result: Result<GrpcDispatchContext, Status>) -> Outcome {
         match result {
             Ok(_) => Outcome::Allow,
@@ -1464,29 +1171,26 @@ mod tests {
             },
         }
     }
-
     fn binding(rpc: &str) -> &'static GrpcCommandBinding {
         GRPC_COMMAND_BINDINGS
             .iter()
             .find(|binding| binding.rpc == rpc)
-            .unwrap_or_else(|| panic!("no binding for {rpc}"))
+            .unwrap_or_else(|| panic!("{rpc}"))
     }
-
     fn install_replication_policy(store: &AuthStore, username: &str, id: &str, action: &str) {
         let policy_json = format!(
             r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":["{action}"],"resources":["cluster:replication"]}}]}}"#
         );
         store
-            .put_policy(crate::auth::policies::Policy::from_json_str(&policy_json).expect("policy"))
-            .expect("put policy");
+            .put_policy(crate::auth::policies::Policy::from_json_str(&policy_json).expect(""))
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform(username)),
                 id,
             )
-            .expect("attach policy");
+            .expect("");
     }
-
     fn exposed_rpc_names() -> Vec<&'static str> {
         include_str!("../../../reddb-grpc-proto/proto/reddb.proto")
             .lines()
@@ -1494,7 +1198,6 @@ mod tests {
             .filter_map(|line| line.split_once('(').map(|(name, _)| name))
             .collect()
     }
-
     #[test]
     fn grpc_catalog_bindings_cover_every_exposed_rpc() {
         let exposed = exposed_rpc_names();
@@ -1502,20 +1205,13 @@ mod tests {
             .iter()
             .map(|binding| binding.rpc)
             .collect();
-
         assert_eq!(bound, exposed);
         for binding in GRPC_COMMAND_BINDINGS {
-            assert!(
-                crate::server::command_catalog()
-                    .command(binding.command_id)
-                    .is_some(),
-                "gRPC method {} maps to unknown command {}",
-                binding.rpc,
-                binding.command_id
-            );
+            assert!(crate::server::command_catalog()
+                .command(binding.command_id)
+                .is_some());
         }
     }
-
     #[test]
     fn pre_pr_guard_table_covers_every_binding() {
         let bound: Vec<&str> = GRPC_COMMAND_BINDINGS
@@ -1525,13 +1221,11 @@ mod tests {
         let recorded: Vec<&str> = PRE_PR_GRPC_GUARDS.iter().map(|(rpc, _)| *rpc).collect();
         assert_eq!(recorded, bound);
     }
-
     #[test]
     fn grpc_dispatch_matches_pre_pr_auth_matrix() {
         let harness = Harness::new();
         let mut checked = 0usize;
         let mut mismatches = Vec::new();
-
         for (rpc, guard) in PRE_PR_GRPC_GUARDS {
             let binding = binding(rpc);
             for principal in PRINCIPALS {
@@ -1545,11 +1239,9 @@ mod tests {
                 }
             }
         }
-
-        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        assert!(mismatches.is_empty());
         assert_eq!(checked, GRPC_COMMAND_BINDINGS.len() * PRINCIPALS.len());
     }
-
     #[test]
     fn grpc_dispatch_preserves_tenant_scoped_identity() {
         let harness = Harness::new();
@@ -1557,27 +1249,22 @@ mod tests {
             .grpc
             .auth_store
             .create_user_in_tenant(Some("acme"), "tenant-admin", "p", Role::Admin)
-            .expect("tenant admin");
+            .expect("");
         let key = harness
             .grpc
             .auth_store
             .create_api_key_in_tenant(Some("acme"), "tenant-admin", "admin", Role::Admin)
-            .expect("tenant admin key")
+            .expect("")
             .key;
         let mut metadata = MetadataMap::new();
-        metadata.insert(
-            "authorization",
-            format!("Bearer {key}").parse().expect("metadata value"),
-        );
-
-        let context = authorize_binding(&harness.grpc, binding("AuthCreateUser"), &metadata, None)
-            .expect("tenant admin authorization");
-        let (identity, role) = context.identity.expect("typed identity");
+        metadata.insert("authorization", format!("Bearer {key}").parse().expect(""));
+        let context =
+            authorize_binding(&harness.grpc, binding("AuthCreateUser"), &metadata, None).expect("");
+        let (identity, role) = context.identity.expect("");
         assert_eq!(identity.username, "tenant-admin");
         assert_eq!(identity.tenant.as_deref(), Some("acme"));
         assert_eq!(role, Role::Admin);
     }
-
     #[test]
     fn replication_capabilities_are_policy_only_and_split() {
         let harness = Harness::new();
@@ -1585,15 +1272,9 @@ mod tests {
             &harness.grpc.auth_store,
             "reader",
             "p_stream_only",
-            REPLICATION_STREAM_ACTION,
+            REP_STREAM,
         );
-        install_replication_policy(
-            &harness.grpc.auth_store,
-            "writer",
-            "p_ack_only",
-            REPLICATION_ACK_ACTION,
-        );
-
+        install_replication_policy(&harness.grpc.auth_store, "writer", "p_ack_only", REP_ACK);
         for rpc in [
             "ExchangeReplicaVolumes",
             "StreamWalRecords",
@@ -1604,13 +1285,11 @@ mod tests {
         ] {
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Read),
-                Outcome::Allow,
-                "{rpc} with the stream capability"
+                Outcome::Allow
             );
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Write),
-                Outcome::PermissionDenied,
-                "{rpc} with only the ack capability"
+                Outcome::PermissionDenied
             );
         }
         assert_eq!(
@@ -1622,7 +1301,6 @@ mod tests {
             Outcome::PermissionDenied,
         );
     }
-
     #[test]
     fn b290_a_statement_needs_no_second_right_for_its_command() {
         let harness = Harness::new();
@@ -1637,35 +1315,29 @@ mod tests {
             "ExplainQuery",
         ] {
             for user in [Principal::Read, Principal::Write] {
-                assert_eq!(
-                    harness.decide(binding(rpc), user),
-                    Outcome::Allow,
-                    "{rpc}: {user:?}"
-                );
+                assert_eq!(harness.decide(binding(rpc), user), Outcome::Allow);
             }
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Anonymous),
-                Outcome::Unauthenticated,
-                "{rpc}"
+                Outcome::Unauthenticated
             );
         }
         for rpc in ["Scan", "Stats", "CreateRow", "BulkInsertBinary"] {
             assert_eq!(
                 harness.decide(binding(rpc), Principal::Write),
-                Outcome::Unauthenticated,
-                "{rpc}"
+                Outcome::Unauthenticated
             );
         }
         let policy = r#"{"id":"no_queries","version":1,"statements":[{"effect":"deny","actions":["select"],"resources":["command:client:query.execute"]}]}"#;
         store
-            .put_policy(crate::auth::policies::Policy::from_json_str(policy).expect("policy"))
-            .expect("put policy");
+            .put_policy(crate::auth::policies::Policy::from_json_str(policy).expect(""))
+            .expect("");
         store
             .attach_policy(
                 crate::auth::store::PrincipalRef::User(crate::auth::UserId::platform("writer")),
                 "no_queries",
             )
-            .expect("attach policy");
+            .expect("");
         assert_eq!(
             harness.decide(binding("Query"), Principal::Write),
             Outcome::Unauthenticated,
@@ -1675,22 +1347,15 @@ mod tests {
             Outcome::Allow,
         );
     }
-
     #[test]
     fn replication_bindings_follow_explicit_no_auth_mode() {
-        let runtime =
-            RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("runtime");
+        let runtime = RedDBRuntime::with_options(crate::api::RedDBOptions::in_memory()).expect("");
         let grpc = GrpcRuntime {
             runtime,
-            auth_store: Arc::new(AuthStore::new(crate::auth::AuthConfig {
-                enabled: false,
-                require_auth: false,
-                ..crate::auth::AuthConfig::default()
-            })),
+            auth_store: Arc::new(AuthStore::new(crate::auth::AuthConfig::default())),
             prepared_registry: Arc::new(PreparedRegistry::new()),
             oauth_validator: None,
         };
-
         for rpc in [
             "ExchangeReplicaVolumes",
             "StreamWalRecords",
@@ -1701,11 +1366,10 @@ mod tests {
             "AckReplicaLsn",
         ] {
             let context = authorize_binding(&grpc, binding(rpc), &MetadataMap::new(), None)
-                .unwrap_or_else(|error| panic!("{rpc} rejected in --no-auth mode: {error}"));
-            assert_eq!(context.identity, None, "{rpc} must stay anonymous");
+                .unwrap_or_else(|error| panic!("{rpc} {error}"));
+            assert_eq!(context.identity, None);
         }
     }
-
     #[test]
     fn mtls_peer_identity_is_scoped_to_replication_bindings() {
         let peer_bound: Vec<&str> = GRPC_COMMAND_BINDINGS
@@ -1725,7 +1389,6 @@ mod tests {
                 "AckReplicaLsn",
             ]
         );
-
         let harness = Harness::new();
         let peer_auth = AuthResult::Authenticated {
             principal: crate::auth::UserId::platform("node-a"),

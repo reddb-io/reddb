@@ -2,7 +2,6 @@ import * as pagefind from 'pagefind'
 import { writeFile } from 'node:fs/promises'
 import { decodeHTML } from 'entities'
 import { resolve } from 'node:path'
-
 export async function writeSearchIndex(pages, output) {
   const { index, errors } = await pagefind.createIndex({
     rootSelector: 'article', forceLanguage: 'en', writePlayground: false,

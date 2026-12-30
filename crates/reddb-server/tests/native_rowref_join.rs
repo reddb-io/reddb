@@ -84,7 +84,7 @@ fn check_reference_join(
                     let marker = |name| match row.get(name) {
                         Some(Value::Integer(v)) => *v,
                         None | Some(Value::Null) => 0,
-                        other => panic!("unexpected marker {other:?}"),
+                        other => panic!("{other:?}"),
                     };
                     (marker("lm"), marker("rm"))
                 })
@@ -94,7 +94,7 @@ fn check_reference_join(
                 matched.extend([(0, 4), (4, 0)]);
                 matched.sort_unstable();
             }
-            assert_eq!(pairs, matched, "{join}, mixed side {mixed_side:?}");
+            assert_eq!(pairs, matched);
         }
     }
 }

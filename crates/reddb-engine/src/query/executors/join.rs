@@ -1,5 +1,6 @@
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use super::super::engine::binding::{Binding, Value, Var};
@@ -31,7 +32,6 @@ impl JoinCondition {
             JoinCondition::None => Vec::new(),
         }
     }
-
     pub fn right_vars(&self) -> Vec<Var> {
         match self {
             JoinCondition::Eq(_, right) => vec![right.clone()],
@@ -85,7 +85,6 @@ pub fn choose_strategy(stats: &JoinStats, condition: &JoinCondition) -> JoinStra
     if matches!(condition, JoinCondition::Eq(_, _) | JoinCondition::And(_)) {
         return JoinStrategy::Hash;
     }
-
     JoinStrategy::NestedLoop
 }
 
@@ -164,7 +163,6 @@ pub fn hash_join(
 ) -> Vec<Binding> {
     let left_keys = condition.left_vars();
     let right_keys = condition.right_vars();
-
     if left_keys.is_empty() {
         return nested_loop_join(left, right, condition, join_type);
     }
@@ -189,8 +187,7 @@ pub fn hash_join(
         }
     }
     let mut results = Vec::new();
-    let mut matched_build: std::collections::HashSet<usize> = std::collections::HashSet::new();
-
+    let mut matched_build: std::collections::HashSet<usize> = HashSet::new();
     for probe_binding in probe_side {
         let matches = hash_table
             .get(&key_hash(&hash_state, probe_binding, probe_keys))
@@ -200,7 +197,6 @@ pub fn hash_join(
                     .find(|(key, _)| key_matches(key, probe_binding, probe_keys))
                     .map(|(_, bindings)| bindings)
             });
-
         let mut had_match = false;
         if let Some(build_bindings) = matches {
             for &build_binding in build_bindings {
@@ -245,8 +241,7 @@ pub fn hash_join(
     }
     match (join_type, is_left_build) {
         (JoinType::Left, true) => {
-            let mut all_left_matched: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
+            let mut all_left_matched: std::collections::HashSet<usize> = HashSet::new();
             for binding in &results {
                 for (idx, left_binding) in left.iter().enumerate() {
                     if bindings_match(binding, left_binding, &left_keys) {
@@ -261,8 +256,7 @@ pub fn hash_join(
             }
         }
         (JoinType::Right, false) => {
-            let mut all_right_matched: std::collections::HashSet<usize> =
-                std::collections::HashSet::new();
+            let mut all_right_matched: std::collections::HashSet<usize> = HashSet::new();
             for binding in &results {
                 for (idx, right_binding) in right.iter().enumerate() {
                     if bindings_match(binding, right_binding, &right_keys) {
@@ -278,7 +272,6 @@ pub fn hash_join(
         }
         _ => {}
     }
-
     results
 }
 
@@ -303,16 +296,13 @@ pub fn nested_loop_join(
     let mut results = Vec::new();
     let mut left_matched = vec![false; left.len()];
     let mut right_matched = vec![false; right.len()];
-
     for (left_idx, left_binding) in left.iter().enumerate() {
         let mut found_match = false;
-
         for (right_idx, right_binding) in right.iter().enumerate() {
             if check_condition(left_binding, right_binding, condition) {
                 found_match = true;
                 left_matched[left_idx] = true;
                 right_matched[right_idx] = true;
-
                 let merged = merge_bindings(left_binding, right_binding);
                 results.push(merged);
             }
@@ -328,7 +318,6 @@ pub fn nested_loop_join(
             }
         }
     }
-
     results
 }
 
@@ -355,26 +344,21 @@ pub fn merge_join(
 ) -> Vec<Binding> {
     let left_keys = condition.left_vars();
     let right_keys = condition.right_vars();
-
     if left_keys.is_empty() || right_keys.is_empty() {
         return nested_loop_join(left, right, condition, join_type);
     }
     let mut left_sorted = left;
     let mut right_sorted = right;
-
     left_sorted.sort_by(|a, b| compare_by_keys(a, b, &left_keys));
     right_sorted.sort_by(|a, b| compare_by_keys(a, b, &right_keys));
-
     let mut results = Vec::new();
     let mut left_idx = 0;
     let mut right_idx = 0;
     let mut left_matched = vec![false; left_sorted.len()];
     let mut right_matched = vec![false; right_sorted.len()];
-
     while left_idx < left_sorted.len() && right_idx < right_sorted.len() {
         let left_key = extract_key(&left_sorted[left_idx], &left_keys);
         let right_key = extract_key(&right_sorted[right_idx], &right_keys);
-
         match compare_keys(&left_key, &right_key) {
             std::cmp::Ordering::Less => {
                 if matches!(join_type, JoinType::Left | JoinType::FullOuter)
@@ -399,10 +383,8 @@ pub fn merge_join(
                     if compare_keys(&left_key, &current_right_key) != std::cmp::Ordering::Equal {
                         break;
                     }
-
                     left_matched[left_idx] = true;
                     right_matched[right_idx] = true;
-
                     let merged = merge_bindings(&left_sorted[left_idx], &right_sorted[right_idx]);
                     results.push(merged);
                     right_idx += 1;
@@ -446,14 +428,12 @@ pub fn merge_join(
         }
         left_idx += 1;
     }
-
     while right_idx < right_sorted.len() {
         if matches!(join_type, JoinType::Right | JoinType::FullOuter) && !right_matched[right_idx] {
             results.push(right_sorted[right_idx].clone());
         }
         right_idx += 1;
     }
-
     results
 }
 
@@ -513,9 +493,7 @@ pub fn execute_join(
         right_sorted: false,
         condition_selectivity: 1.0,
     });
-
     let strategy = choose_strategy(&actual_stats, &condition);
-
     match strategy {
         JoinStrategy::Hash => hash_join(left, right, &condition, join_type),
         JoinStrategy::NestedLoop => nested_loop_join(left, right, &condition, join_type),
@@ -526,22 +504,17 @@ pub fn execute_join(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn make_binding(pairs: &[(&str, &str)]) -> Binding {
         if pairs.is_empty() {
             return Binding::empty();
         }
-
         let mut result = Binding::one(Var::new(pairs[0].0), Value::String(pairs[0].1.to_string()));
-
         for (k, v) in pairs.iter().skip(1) {
             let next = Binding::one(Var::new(k), Value::String(v.to_string()));
             result = result.merge(&next).unwrap_or(result);
         }
-
         result
     }
-
     #[test]
     fn test_inner_join() {
         let left = vec![
@@ -549,25 +522,21 @@ mod tests {
             make_binding(&[("id", "2"), ("name", "Bob")]),
             make_binding(&[("id", "3"), ("name", "Charlie")]),
         ];
-
         let right = vec![
             make_binding(&[("user_id", "1"), ("score", "100")]),
             make_binding(&[("user_id", "2"), ("score", "90")]),
             make_binding(&[("user_id", "4"), ("score", "80")]),
         ];
-
         let condition = JoinCondition::Eq(Var::new("id"), Var::new("user_id"));
         let results = execute_join(left, right, condition, JoinType::Inner, None);
-
         assert_eq!(results.len(), 2);
         assert!(results
             .iter()
-            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Alice".to_string()))));
+            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Alice".into()))));
         assert!(results
             .iter()
-            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Bob".to_string()))));
+            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Bob".into()))));
     }
-
     #[test]
     fn test_left_join() {
         let left = vec![
@@ -575,61 +544,47 @@ mod tests {
             make_binding(&[("id", "2"), ("name", "Bob")]),
             make_binding(&[("id", "3"), ("name", "Charlie")]),
         ];
-
         let right = vec![make_binding(&[("user_id", "1"), ("score", "100")])];
-
         let condition = JoinCondition::Eq(Var::new("id"), Var::new("user_id"));
         let results = execute_join(left, right, condition, JoinType::Left, None);
-
         assert_eq!(results.len(), 3);
         assert!(results
             .iter()
-            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Charlie".to_string()))));
+            .any(|b| b.get(&Var::new("name")) == Some(&Value::String("Charlie".into()))));
     }
-
     #[test]
     fn test_right_join() {
         let left = vec![make_binding(&[("id", "1"), ("name", "Alice")])];
-
         let right = vec![
             make_binding(&[("user_id", "1"), ("score", "100")]),
             make_binding(&[("user_id", "2"), ("score", "90")]),
             make_binding(&[("user_id", "3"), ("score", "80")]),
         ];
-
         let condition = JoinCondition::Eq(Var::new("id"), Var::new("user_id"));
         let results = execute_join(left, right, condition, JoinType::Right, None);
-
         assert_eq!(results.len(), 3);
     }
-
     #[test]
     fn test_cross_join() {
         let left = vec![make_binding(&[("a", "1")]), make_binding(&[("a", "2")])];
-
         let right = vec![
             make_binding(&[("b", "x")]),
             make_binding(&[("b", "y")]),
             make_binding(&[("b", "z")]),
         ];
-
         let results = execute_join(left, right, JoinCondition::None, JoinType::Cross, None);
-
         assert_eq!(results.len(), 6);
     }
-
     #[test]
     fn test_merge_join() {
         let left = vec![
             make_binding(&[("id", "1"), ("name", "Alice")]),
             make_binding(&[("id", "2"), ("name", "Bob")]),
         ];
-
         let right = vec![
             make_binding(&[("id", "1"), ("dept", "Eng")]),
             make_binding(&[("id", "2"), ("dept", "Sales")]),
         ];
-
         let condition = JoinCondition::Eq(Var::new("id"), Var::new("id"));
         let stats = JoinStats {
             left_cardinality: 2,
@@ -638,11 +593,9 @@ mod tests {
             right_sorted: true,
             condition_selectivity: 1.0,
         };
-
         let results = execute_join(left, right, condition, JoinType::Inner, Some(stats));
         assert_eq!(results.len(), 2);
     }
-
     #[test]
     fn test_strategy_selection() {
         let stats = JoinStats {
@@ -679,25 +632,19 @@ mod tests {
             JoinStrategy::Merge
         );
     }
-
     fn key_row(k: Option<Value>, tag_var: &str, tag: &str) -> Binding {
         let row = Binding::one(Var::new(tag_var), Value::String(tag.to_string()));
         match k {
-            Some(value) => row
-                .merge(&Binding::one(Var::new("k"), value))
-                .expect("no conflicting binding"),
+            Some(value) => row.merge(&Binding::one(Var::new("k"), value)).expect(""),
             None => row,
         }
     }
-
     fn left_row(k: Option<Value>, tag: &str) -> Binding {
         key_row(k, "lt", tag)
     }
-
     fn right_row(k: Option<Value>, tag: &str) -> Binding {
         key_row(k, "rt", tag)
     }
-
     fn fingerprint(binding: &Binding) -> String {
         let field = |name: &str| match binding.get(&Var::new(name)) {
             Some(value) => format!("{value:?}"),
@@ -705,7 +652,6 @@ mod tests {
         };
         format!("lt={} rt={} k={}", field("lt"), field("rt"), field("k"))
     }
-
     fn reference_inner_matches(left: &[Binding], right: &[Binding], keys: &[Var]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for l in left {
@@ -718,18 +664,15 @@ mod tests {
         out.sort();
         out
     }
-
     #[test]
     fn null_and_absent_keys_collide_in_hash_but_stay_distinct_in_equality() {
         let keys = [Var::new("k")];
         let null_row = left_row(Some(Value::Null), "null");
         let absent_row = left_row(None, "absent");
-
         let state = RandomState::new();
         assert_eq!(
             key_hash(&state, &null_row, &keys),
-            key_hash(&state, &absent_row, &keys),
-            "NULL and an absent column are expected to share a hash bucket"
+            key_hash(&state, &absent_row, &keys)
         );
         assert!(key_matches(
             &extract_key(&null_row, &keys),
@@ -747,7 +690,6 @@ mod tests {
             &keys
         ));
     }
-
     #[test]
     fn hash_join_matches_are_identical_to_the_owned_key_reference() {
         let left = vec![
@@ -773,17 +715,12 @@ mod tests {
             (left.clone(), right[..left.len()].to_vec()),
         ] {
             let expected = reference_inner_matches(&l, &r, &keys);
-
             let mut actual: Vec<String> = hash_join(l, r, &condition, JoinType::Inner)
                 .iter()
                 .map(fingerprint)
                 .collect();
             actual.sort();
-
-            assert_eq!(
-                actual, expected,
-                "hash join diverged from the owned-key reference"
-            );
+            assert_eq!(actual, expected);
         }
     }
 }

@@ -86,7 +86,6 @@ impl NaturalParser {
     pub fn parse(input: &str) -> Result<NaturalQuery, NaturalError> {
         let text = Self::normalize(input);
         let tokens: Vec<&str> = text.split_whitespace().collect();
-
         if tokens.is_empty() {
             return Err(NaturalError {
                 message: "Empty query".to_string(),
@@ -98,7 +97,6 @@ impl NaturalParser {
         let filters = Self::extract_filters(&text);
         let relationship = Self::detect_relationship(&text, &primary, &secondary);
         let limit = Self::extract_limit(&text);
-
         Ok(NaturalQuery {
             intent,
             primary_entity: primary,
@@ -109,7 +107,6 @@ impl NaturalParser {
             limit,
         })
     }
-
     fn normalize(input: &str) -> String {
         let trimmed = input.trim();
         let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
@@ -140,10 +137,8 @@ impl NaturalParser {
             .collect::<Vec<_>>()
             .join(" ")
     }
-
     fn detect_intent(tokens: &[&str]) -> QueryIntent {
         let first = tokens.first().copied().unwrap_or("");
-
         match first {
             "find" | "search" | "list" | "get" | "fetch" | "retrieve" => QueryIntent::Find,
             "show" | "display" | "view" | "describe" | "detail" | "details" => QueryIntent::Show,
@@ -160,7 +155,6 @@ impl NaturalParser {
             _ => QueryIntent::Find,
         }
     }
-
     fn extract_entities(text: &str) -> Vec<ExtractedEntity> {
         let mut entities = Vec::new();
         let mut alias_counter = 0;
@@ -240,12 +234,10 @@ impl NaturalParser {
                 None,
             ),
         ];
-
         for (entity_type, keywords, _) in entity_patterns {
             for keyword in keywords.iter() {
                 if text.contains(keyword) {
                     let value = Self::extract_entity_value(text, keyword);
-
                     entities.push(ExtractedEntity {
                         entity_type: entity_type.clone(),
                         value,
@@ -285,13 +277,10 @@ impl NaturalParser {
                 alias_counter += 1;
             }
         }
-
         entities
     }
-
     fn extract_entity_value(text: &str, keyword: &str) -> Option<String> {
         let parts: Vec<&str> = text.split_whitespace().collect();
-
         for (i, part) in parts.iter().enumerate() {
             if *part == keyword {
                 if let Some(next) = parts.get(i + 1) {
@@ -316,10 +305,8 @@ impl NaturalParser {
                 }
             }
         }
-
         None
     }
-
     fn is_ip_address(s: &str) -> bool {
         let parts: Vec<&str> = s.split('.').collect();
         if parts.len() != 4 {
@@ -327,7 +314,6 @@ impl NaturalParser {
         }
         parts.iter().all(|p| p.parse::<u8>().is_ok())
     }
-
     fn determine_entity_types(
         entities: &[ExtractedEntity],
         text: &str,
@@ -350,13 +336,10 @@ impl NaturalParser {
             }
             return (None, None);
         }
-
         let primary = entities.first().map(|e| e.entity_type.clone());
         let secondary = entities.get(1).map(|e| e.entity_type.clone());
-
         (primary, secondary)
     }
-
     fn extract_filters(text: &str) -> Vec<PropertyFilter> {
         let mut filters = Vec::new();
         if text.contains("port") {
@@ -418,10 +401,8 @@ impl NaturalParser {
                 value: "open".to_string(),
             });
         }
-
         filters
     }
-
     fn detect_relationship(
         text: &str,
         primary: &Option<EntityType>,
@@ -468,10 +449,8 @@ impl NaturalParser {
             _ => None,
         }
     }
-
     fn extract_limit(text: &str) -> Option<u64> {
         let patterns = [("top ", 4), ("first ", 6), ("limit ", 6), ("show ", 5)];
-
         for (pattern, skip) in patterns {
             if let Some(pos) = text.find(pattern) {
                 let after = &text[pos + skip..];
@@ -481,7 +460,6 @@ impl NaturalParser {
                 }
             }
         }
-
         None
     }
 }
@@ -503,7 +481,6 @@ impl NaturalQuery {
                 EntityType::Certificate => Some("certificate".to_string()),
                 _ => None,
             };
-
             let mut properties: Vec<AstPropertyFilter> = Vec::new();
             if let Some(ref value) = entity.value {
                 properties.push(AstPropertyFilter {
@@ -512,7 +489,6 @@ impl NaturalQuery {
                     value: Value::text(value.clone()),
                 });
             }
-
             nodes.push(NodePattern {
                 alias: entity.alias.clone(),
                 node_label: node_type.clone(),
@@ -537,7 +513,6 @@ impl NaturalQuery {
                     }
                     .to_string(),
                 );
-
                 edges.push(EdgePattern {
                     alias: None,
                     from: nodes[0].alias.clone(),
@@ -584,7 +559,6 @@ impl NaturalQuery {
                     EntityType::Vulnerability => Some("vulnerability".to_string()),
                     _ => None,
                 };
-
                 nodes.push(NodePattern {
                     alias: "n0".to_string(),
                     node_label,
@@ -599,7 +573,6 @@ impl NaturalQuery {
             let first = iter.next().unwrap();
             Some(iter.fold(first, |acc, f| Filter::And(Box::new(acc), Box::new(f))))
         };
-
         QueryExpr::Graph(GraphQuery {
             alias: None,
             pattern: GraphPattern { nodes, edges },
@@ -613,14 +586,12 @@ impl NaturalQuery {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn graph(expr: QueryExpr) -> GraphQuery {
         match expr {
             QueryExpr::Graph(graph) => graph,
-            other => panic!("expected graph query, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     fn entity(entity_type: EntityType, alias: &str) -> ExtractedEntity {
         ExtractedEntity {
             entity_type,
@@ -628,7 +599,6 @@ mod tests {
             alias: alias.to_string(),
         }
     }
-
     #[test]
     fn test_parse_find_hosts() {
         let q = NaturalParser::parse("find all hosts with ssh open").unwrap();
@@ -639,7 +609,6 @@ mod tests {
             .iter()
             .any(|f| f.property == "service" && f.value == "ssh"));
     }
-
     #[test]
     fn test_parse_show_credentials() {
         let q = NaturalParser::parse("show me credentials for user admin").unwrap();
@@ -650,7 +619,6 @@ mod tests {
             .any(|e| e.entity_type == EntityType::Credential));
         assert!(q.entities.iter().any(|e| e.entity_type == EntityType::User));
     }
-
     #[test]
     fn test_parse_with_ip() {
         let q = NaturalParser::parse("what vulnerabilities affect host 10.0.0.1").unwrap();
@@ -663,13 +631,11 @@ mod tests {
             .iter()
             .any(|e| e.entity_type == EntityType::Vulnerability));
     }
-
     #[test]
     fn test_parse_count() {
         let q = NaturalParser::parse("how many hosts have port 22 open").unwrap();
         assert_eq!(q.intent, QueryIntent::Count);
     }
-
     #[test]
     fn test_parse_weak_passwords() {
         let q = NaturalParser::parse("list users with weak passwords").unwrap();
@@ -678,7 +644,6 @@ mod tests {
             .iter()
             .any(|f| f.property == "strength" && f.value == "weak"));
     }
-
     #[test]
     fn test_parse_critical_vulns() {
         let q = NaturalParser::parse("show critical vulnerabilities").unwrap();
@@ -687,39 +652,33 @@ mod tests {
             .iter()
             .any(|f| f.property == "severity" && f.value == "critical"));
     }
-
     #[test]
     fn test_parse_quoted() {
         let q = NaturalParser::parse("\"find hosts connected to 10.0.0.1\"").unwrap();
         assert_eq!(q.intent, QueryIntent::Find);
         assert!(q.relationship == Some(RelationshipType::ConnectsTo));
     }
-
     #[test]
     fn test_parse_with_limit() {
         let q = NaturalParser::parse("show top 10 vulnerable hosts").unwrap();
         assert_eq!(q.limit, Some(10));
     }
-
     #[test]
     fn test_to_query_expr() {
         let q = NaturalParser::parse("find all hosts with ssh").unwrap();
         let expr = q.to_query_expr();
         assert!(matches!(expr, QueryExpr::Graph(_)));
     }
-
     #[test]
     fn test_detect_relationship() {
         let q = NaturalParser::parse("credentials that can access host 10.0.0.1").unwrap();
         assert_eq!(q.relationship, Some(RelationshipType::AuthAccess));
     }
-
     #[test]
     fn test_parse_rejects_empty_after_normalization() {
         let err = NaturalParser::parse(" ?! ").unwrap_err();
         assert_eq!(err.message, "Empty query");
     }
-
     #[test]
     fn test_parse_intent_variants() {
         let cases = [
@@ -732,13 +691,11 @@ mod tests {
             ("which services are public", QueryIntent::Find),
             ("unexpected words", QueryIntent::Find),
         ];
-
         for (input, expected) in cases {
             let q = NaturalParser::parse(input).unwrap();
-            assert_eq!(q.intent, expected, "{input}");
+            assert_eq!(q.intent, expected);
         }
     }
-
     #[test]
     fn test_parse_entities_from_values_and_identifiers() {
         let user = NaturalParser::parse("show user the admin").unwrap();
@@ -746,19 +703,16 @@ mod tests {
             .entities
             .iter()
             .any(|e| e.entity_type == EntityType::User && e.value == Some("admin".to_string())));
-
         let host = NaturalParser::parse("find 192.168.1.10").unwrap();
         assert!(host.entities.iter().any(|e| {
             e.entity_type == EntityType::Host && e.value == Some("192.168.1.10".to_string())
         }));
-
         let cve = NaturalParser::parse("show cve:2024-1234").unwrap();
         assert!(cve.entities.iter().any(|e| {
             e.entity_type == EntityType::Vulnerability
                 && e.value == Some("CVE-2024-1234".to_string())
         }));
     }
-
     #[test]
     fn test_parse_filter_variants() {
         let high = NaturalParser::parse("find high vulnerabilities").unwrap();
@@ -766,13 +720,11 @@ mod tests {
             .filters
             .iter()
             .any(|f| f.property == "severity" && f.op == CompareOp::Ge && f.value == "7.0"));
-
         let medium = NaturalParser::parse("find medium vulnerabilities").unwrap();
         assert!(medium
             .filters
             .iter()
             .any(|f| f.property == "severity" && f.op == CompareOp::Ge && f.value == "4.0"));
-
         let public_rdp = NaturalParser::parse("find public rdp services").unwrap();
         assert!(public_rdp
             .filters
@@ -782,11 +734,9 @@ mod tests {
             .filters
             .iter()
             .any(|f| f.property == "status" && f.value == "open"));
-
         let zero_port = NaturalParser::parse("find hosts with port 0").unwrap();
         assert!(!zero_port.filters.iter().any(|f| f.property == "port"));
     }
-
     #[test]
     fn test_parse_limit_variants() {
         let cases = [
@@ -797,13 +747,11 @@ mod tests {
             ("show hosts", None),
             ("top hosts", None),
         ];
-
         for (input, expected) in cases {
             let q = NaturalParser::parse(input).unwrap();
-            assert_eq!(q.limit, expected, "{input}");
+            assert_eq!(q.limit, expected);
         }
     }
-
     #[test]
     fn test_parse_explicit_relationship_phrases() {
         let cases = [
@@ -828,13 +776,11 @@ mod tests {
                 RelationshipType::AuthAccess,
             ),
         ];
-
         for (input, expected) in cases {
             let q = NaturalParser::parse(input).unwrap();
-            assert_eq!(q.relationship, Some(expected), "{input}");
+            assert_eq!(q.relationship, Some(expected));
         }
     }
-
     #[test]
     fn test_parse_inferred_relationships_from_entity_pairs() {
         let cases = [
@@ -848,16 +794,13 @@ mod tests {
             ),
             ("find cves for 10.0.0.1", RelationshipType::Affects),
         ];
-
         for (input, expected) in cases {
             let q = NaturalParser::parse(input).unwrap();
-            assert_eq!(q.relationship, Some(expected), "{input}");
+            assert_eq!(q.relationship, Some(expected));
         }
-
         let unrelated = NaturalParser::parse("find domains certificates").unwrap();
         assert_eq!(unrelated.relationship, None);
     }
-
     #[test]
     fn test_unknown_text_falls_back_to_find_without_entities() {
         let q = NaturalParser::parse("unmapped gibberish").unwrap();
@@ -867,18 +810,15 @@ mod tests {
         assert!(q.entities.is_empty());
         assert!(q.filters.is_empty());
         assert_eq!(q.relationship, None);
-
         let graph = graph(q.to_query_expr());
         assert!(graph.pattern.nodes.is_empty());
         assert!(graph.pattern.edges.is_empty());
         assert_eq!(graph.limit, None);
     }
-
     #[test]
     fn test_to_query_expr_builds_count_projection_limit_and_nested_filters() {
         let q = NaturalParser::parse("count top 2 hosts with ssh open").unwrap();
         let graph = graph(q.to_query_expr());
-
         assert_eq!(graph.limit, Some(2));
         assert!(matches!(graph.filter, Some(Filter::And(_, _))));
         match graph.return_.as_slice() {
@@ -886,10 +826,9 @@ mod tests {
                 assert_eq!(alias, "e0");
                 assert_eq!(name, "count");
             }
-            other => panic!("unexpected projection: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn test_to_query_expr_maps_all_relationship_edge_labels() {
         let cases = [
@@ -905,7 +844,6 @@ mod tests {
             (RelationshipType::RunsOn, "contains"),
             (RelationshipType::Exposes, "has_endpoint"),
         ];
-
         for (relationship, expected_label) in cases {
             let debug_name = format!("{relationship:?}");
             let q = NaturalQuery {
@@ -921,19 +859,13 @@ mod tests {
                 limit: None,
             };
             let graph = graph(q.to_query_expr());
-
-            assert_eq!(graph.pattern.edges.len(), 1, "{debug_name}");
+            assert_eq!(graph.pattern.edges.len(), 1);
             let edge = &graph.pattern.edges[0];
-            assert_eq!(edge.from, "source", "{debug_name}");
-            assert_eq!(edge.to, "target", "{debug_name}");
-            assert_eq!(
-                edge.edge_label.as_deref(),
-                Some(expected_label),
-                "{debug_name}"
-            );
+            assert_eq!(edge.from, "source");
+            assert_eq!(edge.to, "target");
+            assert_eq!(edge.edge_label.as_deref(), Some(expected_label));
         }
     }
-
     #[test]
     fn test_to_query_expr_skips_edge_without_two_nodes() {
         let q = NaturalQuery {
@@ -945,12 +877,10 @@ mod tests {
             relationship: Some(RelationshipType::ConnectsTo),
             limit: None,
         };
-
         let graph = graph(q.to_query_expr());
         assert_eq!(graph.pattern.nodes.len(), 1);
         assert!(graph.pattern.edges.is_empty());
     }
-
     #[test]
     fn test_to_query_expr_maps_entity_labels_and_id_properties() {
         let cases = [
@@ -984,14 +914,12 @@ mod tests {
             limit: None,
         };
         let graph = graph(q.to_query_expr());
-
         for (node, (_, expected_label)) in graph.pattern.nodes.iter().zip(cases.iter()) {
             assert_eq!(node.node_label.as_deref(), *expected_label);
             assert_eq!(node.properties.len(), 1);
             assert_eq!(node.properties[0].name, "id");
         }
     }
-
     #[test]
     fn test_to_query_expr_creates_default_node_from_primary_entity() {
         let cases = [
@@ -1002,7 +930,6 @@ mod tests {
             (EntityType::Vulnerability, Some("vulnerability")),
             (EntityType::Network, None),
         ];
-
         for (entity_type, expected_label) in cases {
             let q = NaturalQuery {
                 intent: QueryIntent::Find,
@@ -1014,7 +941,6 @@ mod tests {
                 limit: None,
             };
             let graph = graph(q.to_query_expr());
-
             assert_eq!(graph.pattern.nodes.len(), 1);
             assert_eq!(graph.pattern.nodes[0].alias, "n0");
             assert_eq!(graph.pattern.nodes[0].node_label.as_deref(), expected_label);

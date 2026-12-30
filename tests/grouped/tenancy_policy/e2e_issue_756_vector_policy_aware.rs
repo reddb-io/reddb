@@ -11,8 +11,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
     let dir = support::temp_data_dir("issue-756");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
-        .expect("runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb"))).expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
     store.create_user("admin", "p", Role::Admin).unwrap();
@@ -45,12 +44,9 @@ fn catalog_advertises_granular_vector_actions() {
         "vector:admin",
         "vector:*",
     ] {
-        assert!(is_valid_action(action), "missing catalog entry: {action}");
-        let entry = lookup(action).expect("lookup entry");
-        assert!(
-            !entry.gates_description.is_empty(),
-            "{action} missing gates_description",
-        );
+        assert!(is_valid_action(action));
+        let entry = lookup(action).expect("");
+        assert!(!entry.gates_description.is_empty());
     }
 }
 
@@ -66,7 +62,6 @@ fn search_allowed_with_vector_search_grant() {
             {"effect":"allow","actions":["select"],"resources":["table:embeddings","column:embeddings.content"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.execute_query("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1")
     })
@@ -84,13 +79,12 @@ fn search_denied_returns_structured_reason() {
             {"effect":"allow","actions":["vector:read"],"resources":["vector:embeddings"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1")
     }));
-    assert!(err.contains("action=`vector:search`"), "got {err}");
-    assert!(err.contains("resource=`vector:embeddings`"), "got {err}");
-    assert!(err.contains("denied by IAM policy"), "got {err}");
+    assert!(err.contains("action=`vector:search`"));
+    assert!(err.contains("resource=`vector:embeddings`"));
+    assert!(err.contains("denied by IAM policy"));
 }
 
 #[test]
@@ -105,12 +99,11 @@ fn search_denied_when_grant_is_on_different_collection() {
             {"effect":"allow","actions":["vector:search"],"resources":["vector:other_vecs"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1")
     }));
-    assert!(err.contains("action=`vector:search`"), "got {err}");
-    assert!(err.contains("resource=`vector:embeddings`"), "got {err}");
+    assert!(err.contains("action=`vector:search`"));
+    assert!(err.contains("resource=`vector:embeddings`"));
 }
 
 #[test]
@@ -124,12 +117,11 @@ fn search_similar_text_form_uses_vector_search_action() {
             {"effect":"allow","actions":["vector:read"],"resources":["vector:embeddings"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Write, || {
         rt.execute_query("SEARCH SIMILAR [1.0, 0.0] COLLECTION embeddings LIMIT 1")
     }));
-    assert!(err.contains("action=`vector:search`"), "got {err}");
-    assert!(err.contains("resource=`vector:embeddings`"), "got {err}");
+    assert!(err.contains("action=`vector:search`"));
+    assert!(err.contains("resource=`vector:embeddings`"));
 }
 
 #[test]
@@ -144,7 +136,6 @@ fn vector_wildcard_grants_search() {
             {"effect":"allow","actions":["select"],"resources":["table:embeddings","column:embeddings.content"]}
         ]"#,
     );
-
     as_user("alice", Role::Write, || {
         rt.exec("VECTOR SEARCH embeddings SIMILAR TO [1.0, 0.0] LIMIT 1");
     });
@@ -153,7 +144,6 @@ fn vector_wildcard_grants_search() {
 #[test]
 fn search_grant_does_not_unlock_artifact_admin_verbs() {
     use reddb::auth::policies::ResourceRef;
-
     let (_dir, _rt, store) = runtime_with_auth();
     attach_alice_policy(
         &store,
@@ -162,7 +152,6 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
             {"effect":"allow","actions":["vector:search"],"resources":["vector:embeddings"]}
         ]"#,
     );
-
     let resource = ResourceRef::new("vector".to_string(), "embeddings".to_string());
     let ctx = reddb::auth::policies::EvalContext {
         principal_is_platform_scoped: true,
@@ -181,17 +170,19 @@ fn search_grant_does_not_unlock_artifact_admin_verbs() {
         "vector:artifact:rebuild",
         "vector:admin",
     ] {
-        assert!(
-            !store.check_policy_authz_with_role(&principal, verb, &resource, &ctx, Role::Write,),
-            "{verb} must not be implied by a vector:search grant",
-        );
+        assert!(!store.check_policy_authz_with_role(
+            &principal,
+            verb,
+            &resource,
+            &ctx,
+            Role::Write,
+        ));
     }
 }
 
 #[test]
 fn vector_admin_verb_is_independently_grantable() {
     use reddb::auth::policies::ResourceRef;
-
     let (_dir, _rt, store) = runtime_with_auth();
     attach_alice_policy(
         &store,
@@ -200,7 +191,6 @@ fn vector_admin_verb_is_independently_grantable() {
             {"effect":"allow","actions":["vector:admin"],"resources":["vector:embeddings"]}
         ]"#,
     );
-
     let resource = ResourceRef::new("vector".to_string(), "embeddings".to_string());
     let ctx = reddb::auth::policies::EvalContext {
         principal_is_platform_scoped: true,
@@ -214,14 +204,11 @@ fn vector_admin_verb_is_independently_grantable() {
         &ctx,
         Role::Write
     ));
-    assert!(
-        !store.check_policy_authz_with_role(
-            &principal,
-            "vector:search",
-            &resource,
-            &ctx,
-            Role::Write
-        ),
-        "vector:admin grant must not imply vector:search",
-    );
+    assert!(!store.check_policy_authz_with_role(
+        &principal,
+        "vector:search",
+        &resource,
+        &ctx,
+        Role::Write
+    ));
 }

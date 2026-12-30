@@ -83,7 +83,6 @@ fn bench_display(c: &mut Criterion) {
         ("nested/16x16", nested_array(16, 16)),
         ("mixed/64", mixed_array(64)),
     ];
-
     let mut group = c.benchmark_group("array_display_string");
     for (name, value) in &cases {
         assert_eq!(
@@ -113,7 +112,6 @@ fn bench_plain(c: &mut Criterion) {
         ("nested/16x16", nested_array(16, 16)),
         ("mixed/64", mixed_array(64)),
     ];
-
     let mut group = c.benchmark_group("array_plain_text");
     for (name, value) in &cases {
         assert_eq!(

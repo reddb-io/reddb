@@ -116,7 +116,6 @@ impl PreparedBulkWalAction {
             row_count: entities.len(),
         })
     }
-
     #[inline]
     pub(crate) fn action_bytes(&self) -> &[u8] {
         self.preframed.bytes()
@@ -161,7 +160,6 @@ impl CheckpointWalBatch {
         )?;
         Ok((bytes, batch))
     }
-
     pub(super) fn from_encoded_actions(
         frame_len: usize,
         actions: &[Vec<u8>],
@@ -184,7 +182,6 @@ impl CheckpointWalBatch {
         })?;
         Ok(batch)
     }
-
     pub(super) fn from_precomputed(
         collection: &str,
         pre_refs: &[PrecomputedWalRowRef],
@@ -230,7 +227,6 @@ impl CheckpointWalBatch {
             unlisted: Unlisted::Nothing,
         })
     }
-
     pub(super) fn replayed(
         span: std::ops::Range<u64>,
         actions: &[Vec<u8>],
@@ -238,7 +234,6 @@ impl CheckpointWalBatch {
     ) -> Self {
         Self::replayed_for_lane(span, actions, generation, 0)
     }
-
     pub(super) fn replayed_for_lane(
         span: std::ops::Range<u64>,
         actions: &[Vec<u8>],
@@ -261,14 +256,12 @@ impl CheckpointWalBatch {
         }
         batch
     }
-
     pub(super) fn unknown() -> Self {
         Self {
             unlisted: Unlisted::Everything,
             ..Self::default()
         }
     }
-
     fn list_only_collections(&mut self) {
         if self.unlisted == Unlisted::Nothing {
             self.unlisted = Unlisted::Collections(Default::default());
@@ -278,12 +271,10 @@ impl CheckpointWalBatch {
         }
         self.bytes = 0;
     }
-
     fn leave_out(&mut self, collection: &str) {
         self.list_only_collections();
         self.add_unlisted(collection);
     }
-
     fn add_unlisted(&mut self, collection: &str) {
         if let Unlisted::Collections(names) = &mut self.unlisted {
             if !names.contains(collection) {
@@ -291,7 +282,6 @@ impl CheckpointWalBatch {
             }
         }
     }
-
     fn visit_action(
         &mut self,
         action_offset: u64,
@@ -351,11 +341,9 @@ impl CheckpointWalBatch {
             Ok(())
         })
     }
-
     pub(super) fn relocate(&mut self, start_lsn: u64) -> std::io::Result<()> {
         self.relocate_on_lane(start_lsn, 0)
     }
-
     pub(super) fn relocate_on_lane(&mut self, start_lsn: u64, lane: u8) -> std::io::Result<()> {
         for row in &mut self.rows {
             row.reference.lane = lane;
@@ -379,15 +367,12 @@ impl WalRowReferences {
     pub(super) fn row_count(&self) -> usize {
         self.total_rows
     }
-
     pub(super) fn memory_bytes(&self) -> usize {
         self.bytes
     }
-
     pub(super) fn get(&self, collection: &str, id: EntityId) -> Option<WalRowReference> {
         self.collections.get(collection)?.get(&id).copied()
     }
-
     pub(super) fn remember(&mut self, batch: CheckpointWalBatch, limit: usize) -> bool {
         if batch.unlisted == Unlisted::Everything || self.bytes > limit {
             *self = Self::default();
@@ -450,7 +435,6 @@ impl WalRowReferences {
         }
         all_retained
     }
-
     fn forget_collection(&mut self, name: &str) {
         if let Some(rows) = self.collections.remove(name) {
             self.total_rows = self.total_rows.saturating_sub(rows.len());
@@ -459,7 +443,6 @@ impl WalRowReferences {
                 .saturating_sub(rows.len().saturating_mul(row_reference_bytes(name)));
         }
     }
-
     pub(super) fn carry_past_tail_cut(&mut self, generation: u64) {
         for bucket in self.collections.values_mut() {
             for reference in bucket.values_mut() {
@@ -467,14 +450,12 @@ impl WalRowReferences {
             }
         }
     }
-
     pub(super) fn retain_collections(&mut self, kept: &std::collections::HashSet<&str>) {
         self.collections
             .retain(|name, _| kept.contains(name.as_str()));
         self.collections.shrink_to_fit();
         self.recount();
     }
-
     fn recount(&mut self) {
         let mut total_rows = 0usize;
         let mut bytes = 0usize;
@@ -513,7 +494,6 @@ impl<'a> CheckpointWalReader<'a> {
             lanes: std::array::from_fn(|_| None),
         }
     }
-
     fn lane_path(&self, lane_id: usize) -> Option<std::path::PathBuf> {
         let commit = self.store.commit.as_ref()?;
         let primary = commit.wal_path();
@@ -523,7 +503,6 @@ impl<'a> CheckpointWalReader<'a> {
             Some(reddb_file::unified_wal_lane_path(primary, lane_id))
         }
     }
-
     fn ensure_lane(
         &mut self,
         lane_id: usize,
@@ -582,7 +561,6 @@ impl<'a> CheckpointWalReader<'a> {
         }
         Ok(self.lanes[lane_id].as_mut())
     }
-
     fn check_post_read_generation(&self, lane_id: usize, generation: u64, end: u64) -> bool {
         if !self.verify_after_read {
             return true;
@@ -591,14 +569,12 @@ impl<'a> CheckpointWalReader<'a> {
             .paged_wal_durable_lsn(lane_id, generation)
             .is_some_and(|lsn| end <= lsn)
     }
-
     pub(super) fn checkpoint_row_matches(
         &mut self,
         reference: WalRowReference,
         expected: &[u8],
     ) -> std::io::Result<bool> {
         use std::io::{Read, Seek, SeekFrom};
-
         let len = reference.length as usize;
         if expected.len() != len {
             return Ok(false);
@@ -611,7 +587,6 @@ impl<'a> CheckpointWalReader<'a> {
             })?;
         let lane_id = reference.lane as usize;
         let verify_after_read = self.verify_after_read;
-
         if len <= CHECKPOINT_WAL_WINDOW_BYTES {
             let (checksum_ok, bytes_match, truncated) = {
                 let Some(open) = self.ensure_lane(lane_id, reference.generation, end)? else {
@@ -670,12 +645,13 @@ impl<'a> CheckpointWalReader<'a> {
                 self.lanes[lane_id] = None;
                 return Ok(false);
             }
-            if !checksum_ok {
-                return Err(std::io::Error::new(
+            crate::bail_if!(
+                !checksum_ok,
+                std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "checkpoint WAL proof checksum mismatch",
-                ));
-            }
+                )
+            );
             return Ok(bytes_match);
         }
         let (checksum_ok, bytes_match, truncated) = {
@@ -727,21 +703,20 @@ impl<'a> CheckpointWalReader<'a> {
             self.lanes[lane_id] = None;
             return Ok(false);
         }
-        if !checksum_ok {
-            return Err(std::io::Error::new(
+        crate::bail_if!(
+            !checksum_ok,
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "checkpoint WAL proof checksum mismatch",
-            ));
-        }
+            )
+        );
         Ok(bytes_match)
     }
-
     pub(super) fn checkpoint_row_bytes(
         &mut self,
         reference: WalRowReference,
     ) -> std::io::Result<Vec<u8>> {
         use std::io::{Read, Seek, SeekFrom};
-
         let len = reference.length as usize;
         let end = reference
             .offset
@@ -763,12 +738,13 @@ impl<'a> CheckpointWalReader<'a> {
             if !in_window {
                 let available = open.durable_lsn.saturating_sub(reference.offset);
                 let to_read = (available.min(CHECKPOINT_WAL_WINDOW_BYTES as u64)) as usize;
-                if to_read < len {
-                    return Err(std::io::Error::new(
+                crate::bail_if!(
+                    to_read < len,
+                    std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
                         "checkpoint WAL reference changed during projection",
-                    ));
-                }
+                    )
+                );
                 open.file.seek(SeekFrom::Start(reference.offset))?;
                 open.file.read_exact(&mut open.buf[..to_read])?;
                 open.buf_start = reference.offset;
@@ -776,23 +752,25 @@ impl<'a> CheckpointWalReader<'a> {
             }
             let rel = (reference.offset - open.buf_start) as usize;
             let slice = &open.buf[rel..rel + len];
-            if crc32fast::hash(slice) != reference.checksum {
-                return Err(std::io::Error::new(
+            crate::bail_if!(
+                crc32fast::hash(slice) != reference.checksum,
+                std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "checkpoint WAL proof checksum mismatch",
-                ));
-            }
+                )
+            );
             return Ok(slice.to_vec());
         }
         open.file.seek(SeekFrom::Start(reference.offset))?;
         let mut bytes = vec![0u8; len];
         open.file.read_exact(&mut bytes)?;
-        if crc32fast::hash(&bytes) != reference.checksum {
-            return Err(std::io::Error::new(
+        crate::bail_if!(
+            crc32fast::hash(&bytes) != reference.checksum,
+            std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "checkpoint WAL proof checksum mismatch",
-            ));
-        }
+            )
+        );
         Ok(bytes)
     }
 }
@@ -801,7 +779,6 @@ impl<'a> CheckpointWalReader<'a> {
 mod tests {
     use super::super::commit::{StoreCommitCoordinator, StoreWalAction};
     use super::*;
-
     fn action() -> (StoreWalAction, Vec<u8>) {
         let mut entity = UnifiedEntity::table_row(EntityId::new(7), "rows", 0, vec![]);
         entity.data = EntityData::Row(RowData::with_names(
@@ -817,13 +794,11 @@ mod tests {
             record,
         )
     }
-
     #[test]
     fn replayed_references_cover_the_exact_bytes_in_current_and_legacy_commit_frames() {
         use crate::storage::wal::WalRecord;
         use reddb_file::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
         use std::io::Cursor;
-
         let (action, record) = action();
         let actions = vec![
             StoreWalAction::CreateCollection {
@@ -833,7 +808,7 @@ mod tests {
             action.encode(),
         ];
         let frame = reddb_file::MainWalRecordFrame::TxCommitBatch { tx_id: 1, actions };
-        let current = reddb_file::encode_main_wal_record_frame(&frame, 1).expect("encode commit");
+        let current = reddb_file::encode_main_wal_record_frame(&frame, 1).expect("");
         for version in [WAL_FILE_VERSION, WAL_FILE_VERSION_V2] {
             let mut encoded = current.clone();
             if version == WAL_FILE_VERSION_V2 {
@@ -845,22 +820,21 @@ mod tests {
             let mut reader = Cursor::new(&encoded);
             let (_, WalRecord::TxCommitBatch { actions, .. }) =
                 WalRecord::read_with_format_version(&mut reader, version)
-                    .expect("validate commit CRC")
-                    .expect("decode commit frame")
+                    .expect("")
+                    .expect("")
             else {
-                panic!("expected a commit batch");
+                panic!();
             };
             let batch = CheckpointWalBatch::replayed(start..start + reader.position(), &actions, 7);
             assert_eq!(batch.unlisted, Unlisted::Nothing);
             assert_eq!(batch.rows.len(), 1);
             let reference = batch.rows[0].reference;
             assert_eq!(reference.generation, 7);
-            let offset = usize::try_from(reference.offset - start).expect("offset in frame");
+            let offset = usize::try_from(reference.offset - start).expect("");
             assert_eq!(&encoded[offset..offset + reference.length as usize], record);
             assert_eq!(reference.checksum, crc32fast::hash(&record));
         }
     }
-
     #[test]
     fn a_large_commit_forgets_only_its_own_collections() {
         const TOO_MANY: usize = ROW_REFERENCES_MAX + 1;
@@ -893,15 +867,13 @@ mod tests {
         ];
         let listed = |collection: &str| {
             let encoded = [one(collection).encode()];
-            CheckpointWalBatch::encode(1, &encoded, 0)
-                .expect("encode")
-                .1
+            CheckpointWalBatch::encode(1, &encoded, 0).expect("").1
         };
         for (packed, actions) in commits {
             let encoded: Vec<_> = actions.iter().map(StoreWalAction::encode).collect();
-            let (frame, written) = CheckpointWalBatch::encode(1, &encoded, 0).expect("encode");
-            let committed = CheckpointWalBatch::from_encoded_actions(frame.len(), &encoded, 0)
-                .expect("read the actions");
+            let (frame, written) = CheckpointWalBatch::encode(1, &encoded, 0).expect("");
+            let committed =
+                CheckpointWalBatch::from_encoded_actions(frame.len(), &encoded, 0).expect("");
             let replayed = CheckpointWalBatch::replayed(0..frame.len() as u64, &encoded, 0);
             for (way, batch) in [
                 ("written", written),
@@ -912,29 +884,27 @@ mod tests {
                 for collection in ["large", "beside", "other"] {
                     assert!(list.remember(listed(collection), LIMIT));
                 }
-                assert!(!list.remember(batch, LIMIT), "{packed}, {way}");
+                assert!(!list.remember(batch, LIMIT));
                 let id = EntityId::new(7);
-                assert!(list.get("large", id).is_none(), "{packed}, {way}");
-                assert!(list.get("beside", id).is_none(), "{packed}, {way}");
-                assert!(list.get("other", id).is_some(), "{packed}, {way}");
-                assert_eq!(list.row_count(), 1, "{packed}, {way}");
+                assert!(list.get("large", id).is_none());
+                assert!(list.get("beside", id).is_none());
+                assert!(list.get("other", id).is_some());
+                assert_eq!(list.row_count(), 1);
                 let mut fresh = WalRowReferences::default();
                 fresh.remember(listed("other"), LIMIT);
-                assert_eq!(list.memory_bytes(), fresh.memory_bytes(), "{packed}, {way}");
+                assert_eq!(list.memory_bytes(), fresh.memory_bytes());
             }
         }
     }
-
     #[test]
     fn an_unreadable_commit_forgets_everything() {
         let mut list = WalRowReferences::default();
         let encoded = [action().0.encode()];
-        let (_, batch) = CheckpointWalBatch::encode(1, &encoded, 0).expect("encode");
+        let (_, batch) = CheckpointWalBatch::encode(1, &encoded, 0).expect("");
         assert!(list.remember(batch, usize::MAX));
         assert!(!list.remember(CheckpointWalBatch::unknown(), usize::MAX));
         assert_eq!((list.row_count(), list.memory_bytes()), (0, 0));
     }
-
     #[test]
     fn reference_matches_committed_bytes_in_strict_and_grouped_modes() {
         for mode in [DurabilityMode::Strict, DurabilityMode::WalDurableGrouped] {
@@ -959,7 +929,6 @@ mod tests {
                 .unwrap());
         }
     }
-
     #[test]
     fn truncation_invalidates_proofs_even_when_identical_bytes_reuse_the_lsn() {
         let directory = tempfile::tempdir().unwrap();
@@ -981,7 +950,6 @@ mod tests {
         assert!(!coordinator.checkpoint_row_matches(old, &record).unwrap());
         assert!(coordinator.checkpoint_row_matches(new, &record).unwrap());
     }
-
     #[test]
     fn corrupt_proof_bytes_fail_closed() {
         use std::io::{Seek, SeekFrom, Write};
@@ -1005,7 +973,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
-
     #[cfg(not(target_family = "wasm"))]
     mod m18_b33a {
         use super::*;
@@ -1018,7 +985,6 @@ mod tests {
         use std::collections::HashMap;
         use std::sync::Arc;
         use std::time::Duration;
-
         fn table_row_action(
             collection: &str,
             id: u64,
@@ -1040,15 +1006,12 @@ mod tests {
                 record,
             )
         }
-
         fn zero_window_group_commit() -> crate::api::GroupCommitOptions {
             let mut cfg = crate::api::GroupCommitOptions::default();
             cfg.window_us_override = Some(0);
             cfg
         }
-
         struct B33aSparseCheckpointOracle;
-
         impl B33aSparseCheckpointOracle {
             fn check_remembered(
                 coordinator: &StoreCommitCoordinator,
@@ -1061,61 +1024,54 @@ mod tests {
                 let got = got.ok_or_else(|| {
                     format!("B-33a oracle [{context}]: missing WAL row reference")
                 })?;
-                if got.generation != expected_ref.generation {
-                    return Err(format!(
+                crate::bail_if!(
+                    got.generation != expected_ref.generation,
+                    format!(
                         "B-33a oracle [{context}]: stale generation: got gen={} expected gen={}",
                         got.generation, expected_ref.generation
-                    ));
-                }
-                if got.lane != expected_ref.lane || got.offset != expected_ref.offset {
-                    return Err(format!(
+                    )
+                );
+                crate::bail_if!(got.lane != expected_ref.lane || got.offset != expected_ref.offset, format!(
                         "B-33a oracle [{context}]: stale replacement: got (lane={}, offset={}) expected (lane={}, offset={})",
                         got.lane, got.offset, expected_ref.lane, expected_ref.offset
                     ));
-                }
                 let expected_crc = crc32fast::hash(expected_bytes);
-                if got.checksum != expected_crc || got.length as usize != expected_bytes.len() {
-                    return Err(format!(
+                crate::bail_if!(got.checksum != expected_crc || got.length as usize != expected_bytes.len(), format!(
                         "B-33a oracle [{context}]: checksum/length mismatch: got (len={}, crc={:#x}) expected (len={}, crc={:#x})",
                         got.length,
                         got.checksum,
                         expected_bytes.len(),
                         expected_crc
                     ));
-                }
                 let matches_expected = coordinator
                     .checkpoint_row_matches(got, expected_bytes)
                     .map_err(|err| {
                         format!("B-33a oracle [{context}]: WAL proof I/O error: {err}")
                     })?;
-                if !matches_expected {
-                    return Err(format!(
+                crate::bail_if!(!matches_expected, format!(
                         "B-33a oracle [{context}]: stored reference does not prove expected durable WAL bytes (gen={}, lane={}, offset={})",
                         got.generation, got.lane, got.offset
                     ));
-                }
                 let materialized = coordinator.checkpoint_row_bytes(got).map_err(|err| {
                     format!("B-33a oracle [{context}]: failed to materialize WAL bytes: {err}")
                 })?;
-                if materialized != expected_bytes {
-                    return Err(format!(
+                crate::bail_if!(
+                    materialized != expected_bytes,
+                    format!(
                         "B-33a oracle [{context}]: materialized bytes differ from expected payload"
-                    ));
-                }
+                    )
+                );
                 if let Some(stale) = stale_bytes {
-                    if stale != expected_bytes
-                        && coordinator
-                            .checkpoint_row_matches(got, stale)
-                            .unwrap_or(false)
-                    {
-                        return Err(format!(
-                            "B-33a oracle [{context}]: reference still matches stale bytes!"
-                        ));
-                    }
+                    crate::bail_if!(
+                        stale != expected_bytes
+                            && coordinator
+                                .checkpoint_row_matches(got, stale)
+                                .unwrap_or(false),
+                        format!("B-33a oracle [{context}]: reference still matches stale bytes!")
+                    );
                 }
                 Ok(())
             }
-
             fn check_no_unintended_republish(
                 republished: &[String],
                 collection: &str,
@@ -1128,26 +1084,21 @@ mod tests {
                         entry.starts_with(&prefix) || entry.contains("differs from its WAL record")
                     })
                     .collect();
-                if !hits.is_empty() {
-                    return Err(format!(
+                crate::bail_if!(!hits.is_empty(), format!(
                         "B-33a oracle [{context}]: unintended full republish / WAL mismatch for {collection}: {hits:?}"
                     ));
-                }
                 Ok(())
             }
         }
-
         #[derive(Clone, Copy)]
         enum BuggyRememberMode {
             ReversedOrdering,
             GlobalCrossLaneClock,
         }
-
         struct BuggyWalRowReferences {
             mode: BuggyRememberMode,
             rows: HashMap<(String, EntityId), WalRowReference>,
         }
-
         impl BuggyWalRowReferences {
             fn new(mode: BuggyRememberMode) -> Self {
                 Self {
@@ -1155,11 +1106,9 @@ mod tests {
                     rows: HashMap::new(),
                 }
             }
-
             fn get(&self, collection: &str, id: EntityId) -> Option<WalRowReference> {
                 self.rows.get(&(collection.to_owned(), id)).copied()
             }
-
             fn remember(&mut self, batch: CheckpointWalBatch) {
                 for row in batch.rows {
                     let key = (row.collection.to_string(), row.id);
@@ -1189,7 +1138,6 @@ mod tests {
                 }
             }
         }
-
         fn deliver_two_batches_reversed(
             name: &str,
             seed: u64,
@@ -1203,62 +1151,52 @@ mod tests {
             let mut ctrl = ChannelSimController::new(cfg);
             let actor_a = ctrl.actor(0);
             let actor_b = ctrl.actor(1);
-
             let refs_a = Arc::clone(&refs);
             let t_a = std::thread::spawn(move || {
                 assert_eq!(
-                    actor_a.arrive(Point::ProofReady).expect("a proof ready"),
+                    actor_a.arrive(Point::ProofReady).expect(""),
                     Decision::Continue
                 );
                 assert_eq!(
-                    actor_a
-                        .arrive(Point::BeforeRemember)
-                        .expect("a before remember"),
+                    actor_a.arrive(Point::BeforeRemember).expect(""),
                     Decision::Continue
                 );
                 refs_a.lock().remember(batch_a, limit);
             });
-
             let refs_b = Arc::clone(&refs);
             let t_b = std::thread::spawn(move || {
                 assert_eq!(
-                    actor_b.arrive(Point::ProofReady).expect("b proof ready"),
+                    actor_b.arrive(Point::ProofReady).expect(""),
                     Decision::Continue
                 );
                 assert_eq!(
-                    actor_b
-                        .arrive(Point::BeforeRemember)
-                        .expect("b before remember"),
+                    actor_b.arrive(Point::BeforeRemember).expect(""),
                     Decision::Continue
                 );
                 refs_b.lock().remember(batch_b, limit);
                 assert_eq!(
-                    actor_b
-                        .arrive(Point::BeforeVisibility)
-                        .expect("b remembered"),
+                    actor_b.arrive(Point::BeforeVisibility).expect(""),
                     Decision::Continue
                 );
             });
             ctrl.expect_and_decide(Step::new(0, Point::ProofReady, 0), Decision::Continue)
-                .expect("a ProofReady");
+                .expect("");
             ctrl.wait_for_parked(Step::new(0, Point::BeforeRemember, 0))
-                .expect("a parked BeforeRemember");
+                .expect("");
             ctrl.expect_and_decide(Step::new(1, Point::ProofReady, 0), Decision::Continue)
-                .expect("b ProofReady");
+                .expect("");
             ctrl.expect_and_decide(Step::new(1, Point::BeforeRemember, 0), Decision::Continue)
-                .expect("b BeforeRemember");
+                .expect("");
             ctrl.wait_for_parked(Step::new(1, Point::BeforeVisibility, 0))
-                .expect("b completed remember");
+                .expect("");
             ctrl.expect_and_decide(Step::new(0, Point::BeforeRemember, 0), Decision::Continue)
-                .expect("a stale BeforeRemember");
+                .expect("");
             ctrl.expect_and_decide(Step::new(1, Point::BeforeVisibility, 0), Decision::Continue)
-                .expect("release b");
-
-            t_a.join().expect("join actor A");
-            t_b.join().expect("join actor B");
+                .expect("");
+            t_a.join().expect("");
+            t_b.join().expect("");
             ctrl.trace("b33a_reversed_delivery_ok")
         }
-
         fn row_field<'a>(
             row: &'a RowData,
             schema: Option<&[String]>,
@@ -1272,14 +1210,13 @@ mod tests {
                 row.columns.get(pos)
             })
         }
-
         fn visible_rows_for_snapshot(
             rt: &RedDBRuntime,
             collection: &str,
             snapshot: &reddb_engine::transaction::Snapshot,
         ) -> Vec<(EntityId, u64, u64, i64, i64, String, Vec<u8>)> {
             let store = rt.db().store();
-            let manager = store.get_collection(collection).expect("collection exists");
+            let manager = store.get_collection(collection).expect("");
             let schema = manager.column_schema();
             let schema_slice = schema.as_deref().map(Vec::as_slice);
             let mut entities = Vec::new();
@@ -1290,21 +1227,21 @@ mod tests {
                     }
                     true
                 })
-                .expect("scan collection across resident + backing");
+                .expect("");
             let mut out = Vec::with_capacity(entities.len());
             for entity in entities {
-                let row = entity.data.as_row().expect("table row");
+                let row = entity.data.as_row().expect("");
                 let id = match row_field(row, schema_slice, "id", 0) {
                     Some(Value::Integer(v) | Value::BigInt(v)) => *v,
-                    other => panic!("unexpected id value: {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 let val = match row_field(row, schema_slice, "val", 1) {
                     Some(Value::Integer(v) | Value::BigInt(v)) => *v,
-                    other => panic!("unexpected val value: {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 let tag = match row_field(row, schema_slice, "tag", 2) {
                     Some(Value::Text(s)) => s.to_string(),
-                    other => panic!("unexpected tag value: {other:?}"),
+                    other => panic!("{other:?}"),
                 };
                 let metadata = manager.get_metadata(entity.id);
                 let bytes = UnifiedStore::serialize_entity_record(
@@ -1317,7 +1254,6 @@ mod tests {
             out.sort_by_key(|entry| (entry.3, entry.0));
             out
         }
-
         #[test]
         fn m18_b33a_sparse_checkpoint_reversed_refs_generation_cut_lanes_and_snapshot_reopen() {
             std::thread::Builder::new()
@@ -1327,32 +1263,27 @@ mod tests {
                     const LIMIT: usize = 1024 * 1024;
                     let row_id = EntityId::new(7);
                     {
-                        let dir = tempfile::tempdir().expect("tempdir");
+                        let dir = tempfile::tempdir().expect("");
                         let coordinator = StoreCommitCoordinator::open(
                             dir.path().join("same_gen.wal"),
                             DurabilityMode::WalDurableGrouped,
                             zero_window_group_commit(),
                         )
-                        .expect("open coordinator");
+                        .expect("");
                         let (action_a, bytes_a) = table_row_action("rows", 7, 10, 24);
                         let (action_b, bytes_b) = table_row_action("rows", 7, 20, 40);
                         let batch_a = coordinator
                             .append_checkpoint_actions(&[action_a])
-                            .expect("append A");
+                            .expect("");
                         let batch_b = coordinator
                             .append_checkpoint_actions(&[action_b])
-                            .expect("append B");
+                            .expect("");
                         let ref_a = batch_a.rows[0].reference;
                         let ref_b = batch_b.rows[0].reference;
                         assert_eq!(ref_a.generation, ref_b.generation);
                         assert_eq!(ref_a.lane, ref_b.lane);
                         assert!(
-                            ref_b.offset > ref_a.offset,
-                            "expected B offset ({}) > A offset ({})",
-                            ref_b.offset,
-                            ref_a.offset
-                        );
-
+                            ref_b.offset > ref_a.offset);
                         let refs = Arc::new(Mutex::new(WalRowReferences::default()));
                         let trace = deliver_two_batches_reversed(
                             "b33a_same_gen_reversed",
@@ -1370,33 +1301,33 @@ mod tests {
                             Some(&bytes_a),
                             "same-gen reversed B then A",
                         )
-                        .expect("oracle: same-gen reversed B then A");
+                        .expect("");
                         let replay = ReplaySchedule::from_trace(&trace);
                         for (step, decision) in &trace.decisions {
                             assert_eq!(replay.arrive(*step), *decision);
                         }
                         replay
                             .verify_complete()
-                            .expect("B-33a trace replay must succeed");
+                            .expect("");
                     }
                     {
-                        let dir = tempfile::tempdir().expect("tempdir");
+                        let dir = tempfile::tempdir().expect("");
                         let coordinator = StoreCommitCoordinator::open(
                             dir.path().join("gen_cut.wal"),
                             DurabilityMode::Strict,
                             zero_window_group_commit(),
                         )
-                        .expect("open coordinator");
+                        .expect("");
                         for pad_id in 100..112u64 {
                             let (pad_act, _) = table_row_action("pad", pad_id, pad_id as i64, 256);
                             coordinator
                                 .append_checkpoint_actions(&[pad_act])
-                                .expect("append padding");
+                                .expect("");
                         }
                         let (action_a, bytes_a) = table_row_action("rows", 7, 100, 32);
                         let batch_a_rev = coordinator
                             .append_checkpoint_actions(std::slice::from_ref(&action_a))
-                            .expect("append A high offset");
+                            .expect("");
                         let ref_a = batch_a_rev.rows[0].reference;
                         let batch_a_ord = CheckpointWalBatch {
                             rows: vec![CheckpointWalRow {
@@ -1407,12 +1338,11 @@ mod tests {
                             bytes: batch_a_rev.bytes,
                             unlisted: Unlisted::Nothing,
                         };
-                        coordinator.truncate().expect("generation cut truncate");
-
+                        coordinator.truncate().expect("");
                         let (action_b, bytes_b) = table_row_action("rows", 7, 200, 48);
                         let batch_b_rev = coordinator
                             .append_checkpoint_actions(&[action_b])
-                            .expect("append B low offset");
+                            .expect("");
                         let ref_b = batch_b_rev.rows[0].reference;
                         let batch_b_ord = CheckpointWalBatch {
                             rows: vec![CheckpointWalRow {
@@ -1424,19 +1354,11 @@ mod tests {
                             unlisted: Unlisted::Nothing,
                         };
                         assert!(
-                            ref_b.generation > ref_a.generation && ref_b.offset < ref_a.offset,
-                            "expected generation cut with old high offset ({}, {}) -> new low offset ({}, {})",
-                            ref_a.generation,
-                            ref_a.offset,
-                            ref_b.generation,
-                            ref_b.offset
-                        );
+                            ref_b.generation > ref_a.generation && ref_b.offset < ref_a.offset);
                         assert!(
                             !coordinator
                                 .checkpoint_row_matches(ref_a, &bytes_a)
-                                .expect("check invalidated A"),
-                            "generation cut must invalidate old-generation proof A"
-                        );
+                                .expect(""));
                         let refs_rev = Arc::new(Mutex::new(WalRowReferences::default()));
                         let _trace = deliver_two_batches_reversed(
                             "b33a_gen_cut_reversed",
@@ -1454,7 +1376,7 @@ mod tests {
                             Some(&bytes_a),
                             "gen-cut reversed B(G1,low) then A(G0,high)",
                         )
-                        .expect("oracle: gen-cut reversed");
+                        .expect("");
                         let mut refs_ord = WalRowReferences::default();
                         refs_ord.remember(batch_a_ord, LIMIT);
                         refs_ord.remember(batch_b_ord, LIMIT);
@@ -1466,10 +1388,10 @@ mod tests {
                             Some(&bytes_a),
                             "gen-cut ordered A(G0,high) then B(G1,low)",
                         )
-                        .expect("oracle: gen-cut ordered");
+                        .expect("");
                     }
                     {
-                        let dir = tempfile::tempdir().expect("tempdir");
+                        let dir = tempfile::tempdir().expect("");
                         let coordinator = StoreCommitCoordinator::open_with_options(
                             dir.path().join("two_lanes.wal"),
                             DurabilityMode::WalDurableGrouped,
@@ -1477,53 +1399,48 @@ mod tests {
                             2,
                             None,
                         )
-                        .expect("open 2-lane coordinator");
+                        .expect("");
                         let mut lane1_id = None;
                         for candidate in 1..=64u64 {
                             let (probe_act, _) = table_row_action("rows", candidate, 1, 16);
                             let batch = coordinator
                                 .append_checkpoint_actions(&[probe_act])
-                                .expect("probe lane");
+                                .expect("");
                             if batch.rows[0].reference.lane == 1 {
                                 lane1_id = Some(candidate);
                                 break;
                             }
                         }
-                        let target_raw = lane1_id.expect("2-lane striping must hit lane 1");
+                        let target_raw = lane1_id.expect("");
                         let target_id = EntityId::new(target_raw);
                         for pad in 0..10u64 {
                             let (p1, _) = table_row_action("pad_a", 500 + pad, pad as i64, 300);
                             let (p2, _) = table_row_action("pad_b", 600 + pad, pad as i64, 300);
                             coordinator
                                 .append_checkpoint_actions(&[p1, p2])
-                                .expect("pad lane 0");
+                                .expect("");
                         }
                         let (pad_other, _) = table_row_action("other", 999, 1, 64);
                         let (action_a, bytes_a) = table_row_action("rows", target_raw, 111, 24);
                         let batch_a_full = coordinator
                             .append_checkpoint_actions(&[pad_other, action_a])
-                            .expect("append A on lane 0");
+                            .expect("");
                         let ref_a = batch_a_full
                             .rows
                             .iter()
                             .find(|r| r.collection.as_ref() == "rows" && r.id == target_id)
-                            .expect("rows ref A")
+                            .expect("")
                             .reference;
                         let (action_b, bytes_b) = table_row_action("rows", target_raw, 222, 36);
                         let batch_b = coordinator
                             .append_checkpoint_actions(&[action_b])
-                            .expect("append B on lane 1");
+                            .expect("");
                         let ref_b = batch_b.rows[0].reference;
                         assert_eq!(ref_a.generation, ref_b.generation);
                         assert_eq!(ref_a.lane, 0);
                         assert_eq!(ref_b.lane, 1);
                         assert!(
-                            ref_b.offset < ref_a.offset,
-                            "expected lane 1 offset ({}) < lane 0 offset ({})",
-                            ref_b.offset,
-                            ref_a.offset
-                        );
-
+                            ref_b.offset < ref_a.offset);
                         let mut refs = WalRowReferences::default();
                         refs.remember(batch_a_full, LIMIT);
                         refs.remember(batch_b, LIMIT);
@@ -1535,19 +1452,18 @@ mod tests {
                             Some(&bytes_a),
                             "cross-lane lane0(high) -> lane1(low) same generation",
                         )
-                        .expect("oracle: cross-lane must never compare offsets globally");
+                        .expect("");
                     }
                     {
-                        let dir = tempfile::tempdir().expect("tempdir");
+                        let dir = tempfile::tempdir().expect("");
                         let path = dir.path().join("b33a_snapshot_sparse.rdb");
                         let mut options = RedDBOptions::persistent(&path)
                             .with_memory_budget(64 * 1024 * 1024)
                             .with_bounded_disk_residency(true)
                             .with_durability_mode(DurabilityMode::WalDurableGrouped);
                         options.group_commit.window_us_override = Some(0);
-
                         let mut rt =
-                            RedDBRuntime::with_options(options.clone()).expect("open runtime");
+                            RedDBRuntime::with_options(options.clone()).expect("");
                         rt.stop_background_tasks_for_test();
                         rt.exec(
                             "CREATE TABLE b33a_items (id INTEGER PRIMARY KEY, val BIGINT, tag TEXT)",
@@ -1558,7 +1474,7 @@ mod tests {
                                 100 + id
                             ));
                         }
-                        rt.checkpoint().expect("baseline checkpoint");
+                        rt.checkpoint().expect("");
                         let _ = take_republished_collections();
                         let (old_snap, old_guard) =
                             rt.snapshot_manager().fresh_retained_snapshot();
@@ -1567,7 +1483,7 @@ mod tests {
                         let old_row3_before = old_rows_before
                             .iter()
                             .find(|r| r.3 == 3)
-                            .expect("old snapshot sees id=3")
+                            .expect("")
                             .clone();
                         assert_eq!(old_row3_before.4, 103);
                         assert_eq!(old_row3_before.5, "v1");
@@ -1582,20 +1498,20 @@ mod tests {
                             rt.try_reclaim_history_burst_for_test();
                         }
                         let _ = take_republished_collections();
-                        rt.checkpoint().expect("sparse checkpoint while snapshot held");
+                        rt.checkpoint().expect("");
                         B33aSparseCheckpointOracle::check_no_unintended_republish(
                             &take_republished_collections(),
                             "b33a_items",
                             "checkpoint with held old snapshot",
                         )
-                        .expect("oracle: no unintended republish while snapshot held");
+                        .expect("");
                         let old_rows_after_ckpt =
                             visible_rows_for_snapshot(&rt, "b33a_items", &old_snap);
                         assert_eq!(old_rows_after_ckpt.len(), 8);
                         let old_row3_after_ckpt = old_rows_after_ckpt
                             .iter()
                             .find(|r| r.3 == 3)
-                            .expect("old snapshot still sees id=3 after checkpoint");
+                            .expect("");
                         assert_eq!(
                             (
                                 old_row3_after_ckpt.0,
@@ -1608,20 +1524,16 @@ mod tests {
                                 old_row3_before.1,
                                 old_row3_before.4,
                                 old_row3_before.5.as_str(),
-                            ),
-                            "old snapshot version changed across update + checkpoint"
-                        );
+                            ));
                         assert!(
-                            old_row3_after_ckpt.2 != 0,
-                            "superseded v1 row must carry committed xmax while still visible to old_snap"
-                        );
+                            old_row3_after_ckpt.2 != 0);
                         let (live_snap, live_guard) =
                             rt.snapshot_manager().fresh_retained_snapshot();
                         let live_rows = visible_rows_for_snapshot(&rt, "b33a_items", &live_snap);
                         let live_row3 = live_rows
                             .iter()
                             .find(|r| r.3 == 3)
-                            .expect("live snapshot sees id=3");
+                            .expect("");
                         assert_eq!(live_row3.4, 303);
                         assert_eq!(live_row3.5, "v3");
                         assert_ne!(live_row3.0, old_row3_before.0);
@@ -1635,12 +1547,9 @@ mod tests {
                             rt.db()
                                 .store()
                                 .get_collection("b33a_items")
-                                .expect("collection")
+                                .expect("")
                                 .count(),
-                            8,
-                            "dead versions must prune back to 8 live rows once old snapshot drops"
-                        );
-
+                            8);
                         rt.exec(
                             "INSERT INTO b33a_items (id, val, tag) VALUES (3, 403, 'v4') \
                              ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val, tag = EXCLUDED.tag",
@@ -1649,14 +1558,13 @@ mod tests {
                             rt.try_reclaim_history_burst_for_test();
                         }
                         let _ = take_republished_collections();
-                        rt.checkpoint().expect("post-prune sparse checkpoint");
+                        rt.checkpoint().expect("");
                         B33aSparseCheckpointOracle::check_no_unintended_republish(
                             &take_republished_collections(),
                             "b33a_items",
                             "post-prune sparse checkpoint",
                         )
-                        .expect("oracle: zero post-prune mismatch or full republish");
-
+                        .expect("");
                         let (pre_reopen_snap, pre_reopen_guard) =
                             rt.snapshot_manager().fresh_retained_snapshot();
                         let expected_after_reopen =
@@ -1664,7 +1572,7 @@ mod tests {
                         drop(pre_reopen_guard);
                         drop(rt);
                         let mut reopened =
-                            RedDBRuntime::with_options(options).expect("reopen runtime");
+                            RedDBRuntime::with_options(options).expect("");
                         reopened.stop_background_tasks_for_test();
                         let (reopen_snap, reopen_guard) =
                             reopened.snapshot_manager().fresh_retained_snapshot();
@@ -1675,53 +1583,44 @@ mod tests {
                         for (got, want) in reopened_rows.iter().zip(expected_after_reopen.iter()) {
                             assert_eq!(
                                 (got.0, got.1, got.2, got.3, got.4, got.5.as_str()),
-                                (want.0, want.1, want.2, want.3, want.4, want.5.as_str()),
-                                "row version mismatch after reopen"
-                            );
-                            assert_eq!(got.6, want.6, "canonical row bytes mismatch after reopen");
+                                (want.0, want.1, want.2, want.3, want.4, want.5.as_str()));
+                            assert_eq!(got.6, want.6);
                         }
                         let row3_sql = reopened
-                            .exec("SELECT id, val, tag FROM b33a_items WHERE id = 3")
-                            .result
-                            .records;
+                            .rows("SELECT id, val, tag FROM b33a_items WHERE id = 3");
                         assert_eq!(row3_sql.len(), 1);
                         assert!(
                             matches!(
                                 row3_sql[0].get("val"),
                                 Some(Value::Integer(403) | Value::BigInt(403))
-                            ),
-                            "unexpected val after reopen: {:?}",
-                            row3_sql[0].get("val")
-                        );
+                            ));
                         assert_eq!(row3_sql[0].get("tag"), Some(&Value::Text("v4".into())));
                     }
                 })
-                .expect("spawn m18 b33a thread")
+                .expect("")
                 .join()
-                .expect("m18 b33a thread panicked");
+                .expect("");
         }
-
         #[test]
         fn m18_b33a_negative_control_reversed_ordering_and_cross_lane_clock_trip_oracle() {
             let row_id = EntityId::new(7);
             {
-                let dir = tempfile::tempdir().expect("tempdir");
+                let dir = tempfile::tempdir().expect("");
                 let coordinator = StoreCommitCoordinator::open(
                     dir.path().join("neg_same_gen.wal"),
                     DurabilityMode::Strict,
                     zero_window_group_commit(),
                 )
-                .expect("open coordinator");
+                .expect("");
                 let (action_a, bytes_a) = table_row_action("rows", 7, 10, 24);
                 let (action_b, bytes_b) = table_row_action("rows", 7, 20, 40);
                 let batch_a = coordinator
                     .append_checkpoint_actions(&[action_a])
-                    .expect("append A");
+                    .expect("");
                 let batch_b = coordinator
                     .append_checkpoint_actions(&[action_b])
-                    .expect("append B");
+                    .expect("");
                 let ref_b = batch_b.rows[0].reference;
-
                 let mut buggy = BuggyWalRowReferences::new(BuggyRememberMode::ReversedOrdering);
                 buggy.remember(batch_b);
                 buggy.remember(batch_a);
@@ -1734,34 +1633,30 @@ mod tests {
                     "neg: reversed ordering same-gen",
                 )
                 .expect_err("negative control: reversed ordering MUST trip B-33a oracle");
-                assert!(
-                    err.contains("stale replacement"),
-                    "unexpected oracle error: {err}"
-                );
+                assert!(err.contains("stale replacement"));
             }
             {
-                let dir = tempfile::tempdir().expect("tempdir");
+                let dir = tempfile::tempdir().expect("");
                 let coordinator = StoreCommitCoordinator::open(
                     dir.path().join("neg_gen_cut.wal"),
                     DurabilityMode::Strict,
                     zero_window_group_commit(),
                 )
-                .expect("open coordinator");
+                .expect("");
                 for pad in 0..8u64 {
                     let (p, _) = table_row_action("pad", 200 + pad, pad as i64, 256);
-                    coordinator.append_checkpoint_actions(&[p]).expect("pad");
+                    coordinator.append_checkpoint_actions(&[p]).expect("");
                 }
                 let (action_a, bytes_a) = table_row_action("rows", 7, 10, 24);
                 let batch_a = coordinator
                     .append_checkpoint_actions(&[action_a])
-                    .expect("append A");
-                coordinator.truncate().expect("generation cut");
+                    .expect("");
+                coordinator.truncate().expect("");
                 let (action_b, bytes_b) = table_row_action("rows", 7, 20, 40);
                 let batch_b = coordinator
                     .append_checkpoint_actions(&[action_b])
-                    .expect("append B");
+                    .expect("");
                 let ref_b = batch_b.rows[0].reference;
-
                 let mut buggy = BuggyWalRowReferences::new(BuggyRememberMode::ReversedOrdering);
                 buggy.remember(batch_b);
                 buggy.remember(batch_a);
@@ -1774,13 +1669,10 @@ mod tests {
                     "neg: reversed ordering gen-cut",
                 )
                 .expect_err("negative control: stale generation replacement MUST trip oracle");
-                assert!(
-                    err.contains("stale generation"),
-                    "unexpected oracle error: {err}"
-                );
+                assert!(err.contains("stale generation"));
             }
             {
-                let dir = tempfile::tempdir().expect("tempdir");
+                let dir = tempfile::tempdir().expect("");
                 let coordinator = StoreCommitCoordinator::open_with_options(
                     dir.path().join("neg_cross_lane.wal"),
                     DurabilityMode::WalDurableGrouped,
@@ -1788,38 +1680,35 @@ mod tests {
                     2,
                     None,
                 )
-                .expect("open 2-lane coordinator");
+                .expect("");
                 let mut lane1_id = None;
                 for candidate in 1..=64u64 {
                     let (probe_act, _) = table_row_action("rows", candidate, 1, 16);
                     let batch = coordinator
                         .append_checkpoint_actions(&[probe_act])
-                        .expect("probe lane");
+                        .expect("");
                     if batch.rows[0].reference.lane == 1 {
                         lane1_id = Some(candidate);
                         break;
                     }
                 }
-                let target_raw = lane1_id.expect("lane 1 id");
+                let target_raw = lane1_id.expect("");
                 let target_id = EntityId::new(target_raw);
                 for pad in 0..8u64 {
                     let (p1, _) = table_row_action("pad_a", 700 + pad, pad as i64, 300);
                     let (p2, _) = table_row_action("pad_b", 800 + pad, pad as i64, 300);
-                    coordinator
-                        .append_checkpoint_actions(&[p1, p2])
-                        .expect("pad lane 0");
+                    coordinator.append_checkpoint_actions(&[p1, p2]).expect("");
                 }
                 let (pad_other, _) = table_row_action("other", 999, 1, 64);
                 let (action_a, bytes_a) = table_row_action("rows", target_raw, 111, 24);
                 let batch_a = coordinator
                     .append_checkpoint_actions(&[pad_other, action_a])
-                    .expect("lane 0 A");
+                    .expect("");
                 let (action_b, bytes_b) = table_row_action("rows", target_raw, 222, 36);
                 let batch_b = coordinator
                     .append_checkpoint_actions(&[action_b])
-                    .expect("lane 1 B");
+                    .expect("");
                 let ref_b = batch_b.rows[0].reference;
-
                 let mut buggy = BuggyWalRowReferences::new(BuggyRememberMode::GlobalCrossLaneClock);
                 buggy.remember(batch_a);
                 buggy.remember(batch_b);
@@ -1832,13 +1721,9 @@ mod tests {
                     "neg: cross-lane global offset comparison",
                 )
                 .expect_err("negative control: cross-lane global clock MUST trip B-33a oracle");
-                assert!(
-                    err.contains("stale replacement"),
-                    "unexpected oracle error: {err}"
-                );
+                assert!(err.contains("stale replacement"));
             }
         }
-
         #[test]
         fn prepared_and_scanned_actions_keep_the_same_checkpoint_proofs() {
             use reddb_engine::storage::entity::{
@@ -1912,22 +1797,20 @@ mod tests {
                     std::slice::from_ref(&entity),
                     format_version,
                 )
-                .expect("build");
+                .expect("");
                 let expected = if copied { vec![] } else { vec![entity.id] };
                 let ids: Vec<_> = prepared.row_refs.iter().map(|row| row.entity_id).collect();
-                assert_eq!(ids, expected, "prepared {name}");
+                assert_eq!(ids, expected);
                 let actions = [prepared.action_bytes().to_vec()];
-                let (_, batch) = CheckpointWalBatch::encode(1, &actions, 1).expect("scan");
+                let (_, batch) = CheckpointWalBatch::encode(1, &actions, 1).expect("");
                 let ids: Vec<_> = batch.rows.iter().map(|row| row.id).collect();
-                assert_eq!(ids, expected, "scanned {name}");
+                assert_eq!(ids, expected);
                 assert_eq!(
                     super::super::super::checkpoint_cold_append::classified_row(&entity),
-                    !copied && !matches!(&entity.kind, EntityKind::TimeSeriesPoint(_)),
-                    "{name}"
+                    !copied && !matches!(&entity.kind, EntityKind::TimeSeriesPoint(_))
                 );
             }
         }
-
         #[test]
         fn m15_precomputed_checkpoint_wal_batch_matches_scanned_encode_exactly() {
             let schema = Arc::new(vec![
@@ -1956,19 +1839,15 @@ mod tests {
             }
             let format_version = reddb_file::native_store::STORE_VERSION_CURRENT;
             let prepared =
-                PreparedBulkWalAction::build("accounts", &entities, format_version).expect("build");
-
+                PreparedBulkWalAction::build("accounts", &entities, format_version).expect("");
             let tx_id = 919u64;
             let generation = 3u64;
             let start_lsn = 4096u64;
             let lane = 0u8;
             let encoded_actions = vec![prepared.action_bytes().to_vec()];
             let (legacy_blob, mut legacy_batch) =
-                CheckpointWalBatch::encode(tx_id, &encoded_actions, generation)
-                    .expect("legacy encode");
-            legacy_batch
-                .relocate_on_lane(start_lsn, lane)
-                .expect("relocate legacy");
+                CheckpointWalBatch::encode(tx_id, &encoded_actions, generation).expect("");
+            legacy_batch.relocate_on_lane(start_lsn, lane).expect("");
             let mut fast_blob = Vec::new();
             let primary_offset = reddb_file::encode_preframed_tx_commit_batch_into(
                 tx_id,
@@ -1977,7 +1856,7 @@ mod tests {
                 crate::storage::wal::record::WAL_DEFAULT_TERM,
                 &mut fast_blob,
             )
-            .expect("preframed encode");
+            .expect("");
             let fast_batch = CheckpointWalBatch::from_precomputed(
                 &prepared.collection,
                 &prepared.row_refs,
@@ -1985,12 +1864,8 @@ mod tests {
                 generation,
                 lane,
             )
-            .expect("from_precomputed");
-
-            assert_eq!(
-                fast_blob, legacy_blob,
-                "preframed WAL frame must match legacy byte-for-byte"
-            );
+            .expect("");
+            assert_eq!(fast_blob, legacy_blob);
             assert_eq!(fast_batch.unlisted, legacy_batch.unlisted);
             assert_eq!(fast_batch.bytes, legacy_batch.bytes);
             assert_eq!(fast_batch.rows.len(), legacy_batch.rows.len());
@@ -2006,19 +1881,18 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn checkpoint_wal_reader_handles_sequential_window_rotation_oversized_and_crc_mismatch() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("wal_reader.rdb");
         let config = UnifiedStoreConfig {
             durability_mode: crate::api::DurabilityMode::WalDurableGrouped,
             wal_lanes: Some(2),
             ..UnifiedStoreConfig::default()
         };
-        let store = UnifiedStore::open_with_config(&path, config).expect("open store");
-        store.create_collection("rows").expect("create rows");
-        let commit = store.commit.as_ref().expect("commit coordinator");
+        let store = UnifiedStore::open_with_config(&path, config).expect("");
+        store.create_collection("rows").expect("");
+        let commit = store.commit.as_ref().expect("");
         let mut prng: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut next_ascii = |len: usize| -> String {
             let mut out = String::with_capacity(len);
@@ -2047,7 +1921,7 @@ mod tests {
                     collection: "rows".into(),
                     record: record.clone(),
                 }])
-                .expect("append row");
+                .expect("");
             expected_rows.push((batch.rows[0].reference, record));
         }
         assert!(
@@ -2056,8 +1930,7 @@ mod tests {
                 .map(|(r, _)| r.offset)
                 .max()
                 .unwrap_or(0)
-                > CHECKPOINT_WAL_WINDOW_BYTES as u64,
-            "expected multi-window WAL span > 64 KiB"
+                > CHECKPOINT_WAL_WINDOW_BYTES as u64
         );
         let big_payload = next_ascii(90_000);
         let mut big_entity = UnifiedEntity::table_row(EntityId::new(999), "rows", 999, vec![]);
@@ -2067,57 +1940,33 @@ mod tests {
         ));
         let big_record =
             UnifiedStore::serialize_entity_record(&big_entity, None, store.format_version());
-        assert!(
-            big_record.len() > CHECKPOINT_WAL_WINDOW_BYTES,
-            "expected oversized record > 64 KiB, got {} bytes",
-            big_record.len()
-        );
+        assert!(big_record.len() > CHECKPOINT_WAL_WINDOW_BYTES);
         let big_batch = commit
             .append_checkpoint_actions(&[StoreWalAction::UpsertEntityRecord {
                 collection: "rows".into(),
                 record: big_record.clone(),
             }])
-            .expect("append big row");
+            .expect("");
         let big_ref = big_batch.rows[0].reference;
-        commit.force_sync().expect("force sync");
+        commit.force_sync().expect("");
         for verify_after_read in [false, true] {
             let mut reader = CheckpointWalReader::new(&store, verify_after_read);
             for (reference, bytes) in &expected_rows {
-                assert!(
-                    reader
-                        .checkpoint_row_matches(*reference, bytes)
-                        .expect("sequential match"),
-                    "sequential match failed (verify_after_read={verify_after_read})"
-                );
+                assert!(reader.checkpoint_row_matches(*reference, bytes).expect(""));
             }
             for (reference, bytes) in expected_rows.iter().rev().take(64) {
-                assert!(
-                    reader
-                        .checkpoint_row_matches(*reference, bytes)
-                        .expect("reverse match"),
-                    "reverse match failed"
-                );
-                assert_eq!(
-                    reader
-                        .checkpoint_row_bytes(*reference)
-                        .expect("checkpoint_row_bytes"),
-                    *bytes
-                );
+                assert!(reader.checkpoint_row_matches(*reference, bytes).expect(""));
+                assert_eq!(reader.checkpoint_row_bytes(*reference).expect(""), *bytes);
             }
             assert!(reader
                 .checkpoint_row_matches(big_ref, &big_record)
-                .expect("oversized match"));
-            assert_eq!(
-                reader
-                    .checkpoint_row_bytes(big_ref)
-                    .expect("oversized bytes"),
-                big_record
-            );
+                .expect(""));
+            assert_eq!(reader.checkpoint_row_bytes(big_ref).expect(""), big_record);
             let mut wrong = expected_rows[0].1.clone();
             wrong[0] ^= 0xff;
             assert!(!reader
                 .checkpoint_row_matches(expected_rows[0].0, &wrong)
-                .expect("mismatch returns Ok(false)"));
+                .expect(""));
             let mut bad_crc = expected_rows[0].0;
             bad_crc.checksum ^= 0xdead_beef;
             let err = reader
@@ -2128,14 +1977,11 @@ mod tests {
         let mut reader = CheckpointWalReader::new(&store, true);
         assert!(reader
             .checkpoint_row_matches(expected_rows[0].0, &expected_rows[0].1)
-            .expect("pre-rotation match"));
-        commit.truncate().expect("rotate WAL generation");
-        assert!(
-            !reader
-                .checkpoint_row_matches(expected_rows[0].0, &expected_rows[0].1)
-                .expect("stale generation returns Ok(false)"),
-            "reader must reject stale WAL generation after rotation"
-        );
+            .expect(""));
+        commit.truncate().expect("");
+        assert!(!reader
+            .checkpoint_row_matches(expected_rows[0].0, &expected_rows[0].1)
+            .expect(""));
         let mut fresh_entity = UnifiedEntity::table_row(EntityId::new(1001), "rows", 1001, vec![]);
         fresh_entity.data = EntityData::Row(RowData::with_names(
             vec![Value::Integer(1001), Value::Text(Arc::from("after-rotate"))],
@@ -2148,15 +1994,12 @@ mod tests {
                 collection: "rows".into(),
                 record: fresh_record.clone(),
             }])
-            .expect("append post-rotation row");
-        commit.force_sync().expect("sync post-rotation row");
+            .expect("");
+        commit.force_sync().expect("");
         let fresh_ref = fresh_batch.rows[0].reference;
         assert!(fresh_ref.generation > expected_rows[0].0.generation);
-        assert!(
-            reader
-                .checkpoint_row_matches(fresh_ref, &fresh_record)
-                .expect("post-rotation match"),
-            "reader must re-open WAL cleanly after generation rotation"
-        );
+        assert!(reader
+            .checkpoint_row_matches(fresh_ref, &fresh_record)
+            .expect(""));
     }
 }

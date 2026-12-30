@@ -4,7 +4,6 @@ export const flightSampleMemoryBytes = 512 * 1024 * 1024
 const started = 'native-flight-models-started-v1'
 const completed = 'native-flight-models-v1'
 const targets = { flight_network: 'graph', airport_guides: 'document', country_names: 'kv' }
-
 export async function migrateFlightModels(db: Database, report?: (label: string, fraction?: number) => void) {
   const markers = new Set((await db.query('SELECT step FROM flight_sample_import')).rows.map(([step]) => step))
   if (markers.has(completed)) return
@@ -20,7 +19,6 @@ export async function migrateFlightModels(db: Database, report?: (label: string,
   await db.query('CREATE GRAPH IF NOT EXISTS flight_network')
   await db.query('CREATE DOCUMENT IF NOT EXISTS airport_guides')
   await db.query('CREATE KV IF NOT EXISTS country_names')
-
   const existing = async (sql: string) => new Set((await db.query(sql)).rows.map(([key]) => key))
   const routes = (await db.query('SELECT id, origin, destination, minutes, fare_cents FROM flight_routes ORDER BY id')).rows
   const airports = await existing('SELECT code FROM flight_airports')

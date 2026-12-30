@@ -1,7 +1,12 @@
 use super::*;
 use crate::application::entity::metadata_to_json;
 use crate::replication::cdc::{server_json_to_wire_json, ChangeRecord};
+use crate::replication::cdc::{ChangeEvent, ChangeOperation, KvWatchEvent};
 use crate::runtime::impl_core::current_connection_id;
+use crate::runtime::kv_watch::KvWatchStream;
+use crate::storage::Metadata;
+use reddb_rql::ast::PolicyAction;
+use reddb_wire::replication::ChangeRecordJsonValue;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 impl RedDBRuntime {
@@ -13,7 +18,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<Option<Vec<(String, String)>>> {
         Ok(None)
     }
-
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn published_old_key(
         &self,
@@ -51,12 +55,11 @@ impl RedDBRuntime {
         }
         Ok(Some(key))
     }
-
     pub(super) fn latest_metadata_for(
         &self,
         collection: &str,
         entity_id: u64,
-    ) -> Option<reddb_wire::replication::ChangeRecordJsonValue> {
+    ) -> Option<ChangeRecordJsonValue> {
         self.inner
             .db
             .snapshot()
@@ -64,7 +67,6 @@ impl RedDBRuntime {
             .get_metadata(collection, EntityId::new(entity_id))
             .map(|metadata| server_json_to_wire_json(metadata_to_json(&metadata)))
     }
-
     fn complete_logical_record(&self, record: &mut ChangeRecord) {
         if !record.is_without_row() {
             return;
@@ -84,7 +86,7 @@ impl RedDBRuntime {
                 record.metadata = self.latest_metadata_for(&record.collection, record.entity_id);
             }
             Ok(None) => {
-                record.operation = crate::replication::cdc::ChangeOperation::Delete;
+                record.operation = ChangeOperation::Delete;
                 record.metadata = None;
             }
             Err(error) => tracing::warn!(
@@ -97,7 +99,6 @@ impl RedDBRuntime {
             ),
         }
     }
-
     pub(crate) fn completed_logical_record_bytes(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         if !ChangeRecord::lacks_row(bytes) {
             return None;
@@ -106,14 +107,13 @@ impl RedDBRuntime {
         self.complete_logical_record(&mut record);
         (!record.is_without_row()).then(|| record.encode_compact())
     }
-
     pub(crate) fn note_deleted_tenants(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
         collection: &str,
         ids: &[EntityId],
     ) {
-        if operation != crate::replication::cdc::ChangeOperation::Delete
+        if operation != ChangeOperation::Delete
             || !super::rls_injection::rls_is_enabled(self, collection)
         {
             return;
@@ -142,11 +142,7 @@ impl RedDBRuntime {
         }
         self.inner.cdc.note_deleted_tenants(collection, rows);
     }
-
-    pub(crate) fn retain_readable_changes(
-        &self,
-        events: &mut Vec<crate::replication::cdc::ChangeEvent>,
-    ) -> RedDBResult<()> {
+    pub(crate) fn retain_readable_changes(&self, events: &mut Vec<ChangeEvent>) -> RedDBResult<()> {
         self.retain_listable(events, |event| Some(event.collection.as_str()));
         let mut limited: Vec<&str> = events
             .iter()
@@ -161,7 +157,7 @@ impl RedDBRuntime {
         let _policies = self.row_policy_scope();
         for collection in limited {
             super::rls_injection::admitted(
-                self.prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Select])
+                self.prepare_entity_policies(collection, &[PolicyAction::Select])
                     .map(|_| ()),
             );
         }
@@ -175,7 +171,7 @@ impl RedDBRuntime {
                 super::rls_injection::admitted(super::rls_injection::kv_watch_event_passes_rls(
                     self, kv,
                 ))
-            } else if event.operation == crate::replication::cdc::ChangeOperation::Delete {
+            } else if event.operation == ChangeOperation::Delete {
                 event.tenant.is_some()
                     && event.tenant.as_deref()
                         == super::execution_context::current_tenant().as_deref()
@@ -197,7 +193,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     fn changed_row_is_readable(
         &self,
         collection: &str,
@@ -226,14 +221,13 @@ impl RedDBRuntime {
                 super::rls_injection::entity_passes_rls_action(
                     self,
                     collection,
-                    reddb_rql::ast::PolicyAction::Select,
+                    PolicyAction::Select,
                     &entity,
                 ),
             )),
             None => Ok(false),
         }
     }
-
     pub(crate) fn cdc_emit_no_cache_invalidate(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -245,7 +239,7 @@ impl RedDBRuntime {
         let lsn = self.log_change(operation, collection, entity_kind, entity_id, None);
         if self.primary_replication().is_some() {
             let store = self.inner.db.snapshot().store();
-            let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
+            let entity = if operation == ChangeOperation::Delete {
                 None
             } else {
                 store.get(collection, EntityId::new(entity_id))
@@ -276,7 +270,6 @@ impl RedDBRuntime {
         }
         Ok(lsn)
     }
-
     pub(crate) fn cdc_emit_insert_batch_no_cache_invalidate(
         &self,
         collection: &str,
@@ -284,13 +277,12 @@ impl RedDBRuntime {
         entity_kind: &str,
     ) -> RedDBResult<Vec<u64>> {
         self.cdc_emit_batch_no_cache_invalidate(
-            crate::replication::cdc::ChangeOperation::Insert,
+            ChangeOperation::Insert,
             collection,
             ids,
             entity_kind,
         )
     }
-
     pub(crate) fn cdc_emit_batch_no_cache_invalidate(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -301,7 +293,6 @@ impl RedDBRuntime {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-
         self.note_deleted_tenants(operation, collection, ids);
         let lsns = self.log_changes(
             operation,
@@ -319,7 +310,7 @@ impl RedDBRuntime {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        let is_delete = operation == crate::replication::cdc::ChangeOperation::Delete;
+        let is_delete = operation == ChangeOperation::Delete;
         let mut records = Vec::with_capacity(ids.len());
         for (&id, &lsn) in ids.iter().zip(lsns.iter()) {
             let entity_id = id.raw();
@@ -352,7 +343,6 @@ impl RedDBRuntime {
         self.stage_or_publish_logical_records(records)?;
         Ok(lsns)
     }
-
     pub fn cdc_emit(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -362,7 +352,6 @@ impl RedDBRuntime {
     ) -> RedDBResult<u64> {
         self.cdc_emit_with_replaced_id(operation, collection, entity_id, entity_kind, None)
     }
-
     pub(crate) fn cdc_emit_with_replaced_id(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -380,7 +369,6 @@ impl RedDBRuntime {
             None,
         )
     }
-
     pub(super) fn cdc_emit_with_identity(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -395,7 +383,7 @@ impl RedDBRuntime {
         self.invalidate_result_cache_for_table(collection);
         if self.primary_replication().is_some() {
             let store = self.inner.db.snapshot().store();
-            let entity = if operation == crate::replication::cdc::ChangeOperation::Delete {
+            let entity = if operation == ChangeOperation::Delete {
                 None
             } else {
                 store.get(collection, EntityId::new(entity_id))
@@ -445,14 +433,12 @@ impl RedDBRuntime {
         }
         Ok(lsn)
     }
-
     pub(crate) fn cdc_kv_payload_budget_bytes(&self) -> usize {
         const MIN_BYTES: u64 = 256 * 1024;
         const MAX_BYTES: u64 = crate::replication::cdc::DEFAULT_MAX_KV_PAYLOAD_BYTES as u64;
         let scaled = (self.memory_budget().resolved_bytes / 64).clamp(MIN_BYTES, MAX_BYTES);
         usize::try_from(scaled).unwrap_or(crate::replication::cdc::DEFAULT_MAX_KV_PAYLOAD_BYTES)
     }
-
     pub(crate) fn cdc_emit_kv(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -479,7 +465,6 @@ impl RedDBRuntime {
         self.invalidate_result_cache_for_table(collection);
         lsn
     }
-
     pub(crate) fn record_kv_watch_event(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -491,7 +476,7 @@ impl RedDBRuntime {
     ) {
         if let Some(writer_xid) = self.current_xid().map(OpenXid::for_bookkeeping) {
             let conn_id = current_connection_id();
-            let event = crate::replication::cdc::KvWatchEvent {
+            let event = KvWatchEvent {
                 collection: collection.to_string(),
                 key: key.to_string(),
                 op: operation,
@@ -509,17 +494,15 @@ impl RedDBRuntime {
                 .push((writer_xid, event));
             return;
         }
-
         self.cdc_emit_kv(operation, collection, key, entity_id, before, after);
     }
-
     pub(crate) fn cdc_emit_prebuilt(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
         collection: &str,
         entity: &UnifiedEntity,
         entity_kind: &str,
-        metadata: Option<&crate::storage::Metadata>,
+        metadata: Option<&Metadata>,
         invalidate_cache: bool,
     ) -> RedDBResult<u64> {
         self.cdc_emit_prebuilt_with_columns(
@@ -533,14 +516,13 @@ impl RedDBRuntime {
             &[],
         )
     }
-
     pub(crate) fn cdc_emit_prebuilt_with_columns(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
         collection: &str,
         entity: &UnifiedEntity,
         entity_kind: &str,
-        metadata: Option<&crate::storage::Metadata>,
+        metadata: Option<&Metadata>,
         invalidate_cache: bool,
         changed_columns: Option<Vec<String>>,
         previous_fields: &[(String, reddb_types::Value)],
@@ -548,7 +530,6 @@ impl RedDBRuntime {
         if invalidate_cache {
             self.invalidate_result_cache();
         }
-
         let public_id = entity.logical_id().raw();
         let lsn = self.log_change(
             operation,
@@ -557,7 +538,6 @@ impl RedDBRuntime {
             public_id,
             changed_columns,
         );
-
         if self.primary_replication().is_some() {
             let record = self.prebuilt_record(
                 lsn,
@@ -570,7 +550,6 @@ impl RedDBRuntime {
             )?;
             self.stage_or_publish_logical_record(record)?;
         }
-
         Ok(lsn)
     }
     #[allow(clippy::too_many_arguments)]
@@ -581,7 +560,7 @@ impl RedDBRuntime {
         collection: &str,
         entity: &UnifiedEntity,
         entity_kind: &str,
-        metadata: Option<&crate::storage::Metadata>,
+        metadata: Option<&Metadata>,
         previous_fields: &[(String, reddb_types::Value)],
     ) -> RedDBResult<ChangeRecord> {
         let store = self.inner.db.snapshot().store();
@@ -605,7 +584,7 @@ impl RedDBRuntime {
                 .map(server_json_to_wire_json)
                 .or_else(|| self.latest_metadata_for(collection, entity.id.raw())),
             publication: None,
-            old_key: if operation == crate::replication::cdc::ChangeOperation::Update {
+            old_key: if operation == ChangeOperation::Update {
                 self.published_old_key(collection, previous_fields)?
             } else {
                 None
@@ -615,7 +594,6 @@ impl RedDBRuntime {
             ownership_epoch: None,
         })
     }
-
     pub(super) fn deletion_records(
         &self,
         collection: &str,
@@ -643,7 +621,6 @@ impl RedDBRuntime {
         }
         records
     }
-
     pub(crate) fn cdc_emit_prebuilt_batch<'a, I>(
         &self,
         operation: crate::replication::cdc::ChangeOperation,
@@ -652,24 +629,15 @@ impl RedDBRuntime {
         invalidate_cache: bool,
     ) -> RedDBResult<()>
     where
-        I: IntoIterator<
-            Item = (
-                &'a str,
-                &'a UnifiedEntity,
-                Option<&'a crate::storage::Metadata>,
-            ),
-        >,
+        I: IntoIterator<Item = (&'a str, &'a UnifiedEntity, Option<&'a Metadata>)>,
     {
-        let items: Vec<(&str, &UnifiedEntity, Option<&crate::storage::Metadata>)> =
-            items.into_iter().collect();
+        let items: Vec<(&str, &UnifiedEntity, Option<&Metadata>)> = items.into_iter().collect();
         if items.is_empty() {
             return Ok(());
         }
-
         if invalidate_cache {
             self.invalidate_result_cache();
         }
-
         if self.primary_replication().is_none() {
             for (collection, entity, metadata) in items {
                 self.cdc_emit_prebuilt(
@@ -717,23 +685,15 @@ impl RedDBRuntime {
         self.stage_or_publish_logical_records(records)?;
         Ok(())
     }
-
-    pub fn cdc_poll(
-        &self,
-        since_lsn: u64,
-        max_count: usize,
-    ) -> Vec<crate::replication::cdc::ChangeEvent> {
+    pub fn cdc_poll(&self, since_lsn: u64, max_count: usize) -> Vec<ChangeEvent> {
         self.inner.cdc.poll(since_lsn, max_count)
     }
-
     pub fn cdc_current_lsn(&self) -> u64 {
         self.inner.cdc.current_lsn()
     }
-
     pub fn cdc_buffer_capacity(&self) -> usize {
         self.inner.cdc.max_size()
     }
-
     pub fn replication_commit_lsn(&self) -> u64 {
         if self.primary_replication().is_some() {
             self.primary_logical_head_lsn()
@@ -741,34 +701,30 @@ impl RedDBRuntime {
             self.cdc_current_lsn()
         }
     }
-
     pub(crate) fn with_commit_lsn<T>(&self, write: impl FnOnce() -> T) -> (T, u64) {
         let receipt = super::transactional_replication::CommitReceiptScope::begin(self);
         let result = write();
         let own = receipt.lsn();
         (result, own.unwrap_or_else(|| self.replication_commit_lsn()))
     }
-
     pub fn kv_watch_events_since(
         &self,
         collection: &str,
         key: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> RedDBResult<Vec<crate::replication::cdc::KvWatchEvent>> {
+    ) -> RedDBResult<Vec<KvWatchEvent>> {
         self.kv_watch_batch_since(collection, key, since_lsn, max_count)
             .map(|(events, _)| events)
     }
-
     pub(crate) fn kv_watch_batch_since(
         &self,
         collection: &str,
         key: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> RedDBResult<(Vec<crate::replication::cdc::KvWatchEvent>, u64)> {
-        let _row_policies =
-            self.prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Select])?;
+    ) -> RedDBResult<(Vec<KvWatchEvent>, u64)> {
+        let _row_policies = self.prepare_entity_policies(collection, &[PolicyAction::Select])?;
         let events = self.inner.cdc.poll(since_lsn, max_count);
         let scanned_through = events.last().map(|event| event.lsn).unwrap_or(since_lsn);
         let visible = events
@@ -783,27 +739,24 @@ impl RedDBRuntime {
             .collect();
         Ok((visible, scanned_through))
     }
-
     pub fn kv_watch_events_since_prefix(
         &self,
         collection: &str,
         prefix: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> RedDBResult<Vec<crate::replication::cdc::KvWatchEvent>> {
+    ) -> RedDBResult<Vec<KvWatchEvent>> {
         self.kv_watch_batch_since_prefix(collection, prefix, since_lsn, max_count)
             .map(|(events, _)| events)
     }
-
     pub(crate) fn kv_watch_batch_since_prefix(
         &self,
         collection: &str,
         prefix: &str,
         since_lsn: u64,
         max_count: usize,
-    ) -> RedDBResult<(Vec<crate::replication::cdc::KvWatchEvent>, u64)> {
-        let _row_policies =
-            self.prepare_entity_policies(collection, &[reddb_rql::ast::PolicyAction::Select])?;
+    ) -> RedDBResult<(Vec<KvWatchEvent>, u64)> {
+        let _row_policies = self.prepare_entity_policies(collection, &[PolicyAction::Select])?;
         let events = self.inner.cdc.poll(since_lsn, max_count);
         let scanned_through = events.last().map(|event| event.lsn).unwrap_or(since_lsn);
         let visible = events
@@ -818,14 +771,13 @@ impl RedDBRuntime {
             .collect();
         Ok((visible, scanned_through))
     }
-
     pub(crate) fn kv_watch_subscribe<'a>(
         &'a self,
         collection: impl Into<String>,
         key: impl Into<String>,
         from_lsn: Option<u64>,
-    ) -> crate::runtime::kv_watch::KvWatchStream<'a> {
-        crate::runtime::kv_watch::KvWatchStream::subscribe(
+    ) -> KvWatchStream<'a> {
+        KvWatchStream::subscribe(
             &self.inner.cdc,
             &self.inner.kv_stats,
             collection,
@@ -834,14 +786,13 @@ impl RedDBRuntime {
             self.kv_watch_idle_timeout_ms(),
         )
     }
-
     pub(crate) fn kv_watch_subscribe_prefix<'a>(
         &'a self,
         collection: impl Into<String>,
         prefix: impl Into<String>,
         from_lsn: Option<u64>,
-    ) -> crate::runtime::kv_watch::KvWatchStream<'a> {
-        crate::runtime::kv_watch::KvWatchStream::subscribe_prefix(
+    ) -> KvWatchStream<'a> {
+        KvWatchStream::subscribe_prefix(
             &self.inner.cdc,
             &self.inner.kv_stats,
             collection,
@@ -850,7 +801,6 @@ impl RedDBRuntime {
             self.kv_watch_idle_timeout_ms(),
         )
     }
-
     pub(crate) fn kv_watch_idle_timeout_ms(&self) -> u64 {
         self.config_u64("kv.watch.idle_timeout_ms", 60_000)
     }
@@ -864,7 +814,6 @@ mod hidden_rows_tests {
     use crate::auth::Role;
     use crate::replication::cdc::ChangeOperation;
     use reddb_types::Value;
-
     fn as_tenant<R>(tenant: &str, run: impl FnOnce() -> R) -> R {
         as_user("writer", Role::Write, || {
             set_current_tenant(tenant.to_string());
@@ -873,7 +822,6 @@ mod hidden_rows_tests {
             result
         })
     }
-
     fn shared_table() -> RedDBRuntime {
         let (runtime, _auth) = setup_auth_runtime();
         for sql in [
@@ -888,26 +836,18 @@ mod hidden_rows_tests {
         }
         runtime
     }
-
     fn changes(runtime: &RedDBRuntime, operation: ChangeOperation) -> usize {
         let mut events = runtime.cdc_poll(0, 1_000);
-        runtime
-            .retain_readable_changes(&mut events)
-            .expect("changes");
+        runtime.retain_readable_changes(&mut events).expect("");
         events
             .iter()
             .filter(|event| event.collection == "notes" && event.operation == operation)
             .count()
     }
-
     fn cell(runtime: &RedDBRuntime, sql: &str, column: &str) -> Value {
         let answer = runtime.execute_query(sql).expect(sql);
-        answer.result.records[0]
-            .get(column)
-            .cloned()
-            .expect("column")
+        answer.result.records[0].get(column).cloned().expect("")
     }
-
     #[test]
     fn changes_name_only_rows_that_the_caller_can_read() {
         let runtime = shared_table();
@@ -921,7 +861,6 @@ mod hidden_rows_tests {
         assert_eq!(as_tenant("acme", || inserted(&runtime)), 2);
         assert_eq!(as_tenant("globex", || inserted(&runtime)), 3);
     }
-
     #[test]
     fn a_deletion_is_listed_for_the_tenant_of_the_row() {
         let runtime = shared_table();
@@ -932,7 +871,7 @@ mod hidden_rows_tests {
             ("globex", "DELETE FROM notes WHERE n = 3"),
         ] {
             let answer = as_tenant(tenant, || runtime.execute_query(sql)).expect(sql);
-            assert_eq!(answer.affected_rows, 1, "{tenant}: {sql}");
+            assert_eq!(answer.affected_rows, 1);
         }
         assert_eq!(deleted(&runtime), 3);
         assert_eq!(as_tenant("acme", || deleted(&runtime)), 1);
@@ -942,7 +881,6 @@ mod hidden_rows_tests {
         assert_eq!(as_tenant("acme", || deleted(&runtime)), 0);
         assert_eq!(deleted(&runtime), 3);
     }
-
     #[test]
     fn listings_and_plans_leave_out_counts_of_hidden_rows() {
         let runtime = shared_table();
@@ -962,14 +900,13 @@ mod hidden_rows_tests {
             assert_ne!(rows("open_notes"), Value::Null);
             assert_eq!(estimate("notes"), Value::Null);
             assert_ne!(estimate("open_notes"), Value::Null);
-
             let catalog = runtime.catalog_for_caller();
             let count = |name: &str| {
                 catalog
                     .collections
                     .iter()
                     .find(|item| item.name == name)
-                    .expect("listed")
+                    .expect("")
                     .entities
             };
             assert_eq!(count("notes"), crate::catalog::COUNT_LEFT_OUT);
@@ -981,7 +918,6 @@ mod hidden_rows_tests {
         });
         assert_eq!(rows("notes"), whole);
     }
-
     #[test]
     fn totals_of_all_tenants_are_left_out_for_a_tenant() {
         let runtime = shared_table();

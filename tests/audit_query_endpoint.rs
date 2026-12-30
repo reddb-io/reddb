@@ -12,12 +12,12 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn isolated_runtime(dir: &support::TempDataDir) -> RedDBRuntime {
     let opts = RedDBOptions::in_memory().with_data_path(dir.join("data.rdb"));
-    RedDBRuntime::with_options(opts).expect("runtime")
+    RedDBRuntime::with_options(opts).expect("")
 }
 
 fn spawn_http(rt: RedDBRuntime) -> String {
     let server = RedDBServer::new(rt);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         let _ = server.serve_on(listener);
@@ -27,7 +27,7 @@ fn spawn_http(rt: RedDBRuntime) -> String {
 }
 
 fn http_get(addr: &str, path: &str) -> (u16, String) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -48,7 +48,6 @@ fn http_get(addr: &str, path: &str) -> (u16, String) {
 
 fn seed_events(rt: &RedDBRuntime) {
     std::env::remove_var("RED_ADMIN_TOKEN");
-
     let logger = rt.audit_log();
     logger.record_event(
         AuditEvent::builder("auth/login.ok")
@@ -91,10 +90,9 @@ fn query_by_principal_returns_only_alice_events() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/admin/audit?principal=alice");
-    assert_eq!(status, 200, "body = {body}");
-    assert!(body.contains("\"count\":3"), "body = {body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"count\":3"));
     assert!(body.contains("\"principal\":\"alice\""));
     assert!(!body.contains("\"principal\":\"eve\""));
 }
@@ -105,10 +103,9 @@ fn query_by_action_prefix_filters_correctly() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/admin/audit?action=auth/");
-    assert_eq!(status, 200, "body = {body}");
-    assert!(body.contains("\"count\":3"), "body = {body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"count\":3"));
     assert!(body.contains("auth/login.ok"));
     assert!(body.contains("auth/login.deny"));
     assert!(!body.contains("admin/shutdown"));
@@ -120,10 +117,9 @@ fn query_by_outcome_denied_returns_eve_only() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/admin/audit?outcome=denied");
-    assert_eq!(status, 200, "body = {body}");
-    assert!(body.contains("\"count\":1"), "body = {body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"count\":1"));
     assert!(body.contains("\"principal\":\"eve\""));
 }
 
@@ -133,14 +129,13 @@ fn query_jsonl_format_returns_ndjson() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, body) = http_get(&addr, "/admin/audit?action=auth/&format=jsonl");
     assert_eq!(status, 200);
     let lines: Vec<&str> = body.lines().filter(|l| !l.is_empty()).collect();
-    assert_eq!(lines.len(), 3, "ndjson body = {body}");
+    assert_eq!(lines.len(), 3);
     for line in &lines {
         let _: reddb::json::Value =
-            reddb::json::from_str(line).unwrap_or_else(|e| panic!("bad jsonl: {e}: {line}"));
+            reddb::json::from_str(line).unwrap_or_else(|e| panic!("{e} {line}"));
     }
 }
 
@@ -150,7 +145,6 @@ fn invalid_outcome_returns_400() {
     let rt = isolated_runtime(&dir);
     seed_events(&rt);
     let addr = spawn_http(rt);
-
     let (status, _body) = http_get(&addr, "/admin/audit?outcome=banana");
     assert_eq!(status, 400);
 }

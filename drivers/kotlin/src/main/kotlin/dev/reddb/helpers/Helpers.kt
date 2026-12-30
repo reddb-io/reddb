@@ -1,5 +1,4 @@
 package dev.reddb.helpers
-
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import dev.reddb.Conn
@@ -21,36 +20,20 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
-
-/**
- * SDK Helper Spec v0.1 — rich helper surface on top of any transport
- * exposing a [Querier]. Mirrors `drivers/go/helpers.go` 1:1.
- *
- * See `docs/clients/sdk-helper-spec.md`.
- */
-
-/** Minimal contract helpers need. Tests pass fakes that record SQL. */
 public fun interface Querier {
-    /** Run a SQL statement; return the engine's JSON envelope bytes. */
     public suspend fun query(sql: String, vararg params: Any?): ByteArray
 }
-
-/** Typed helper errors mirroring Go/Java/.NET/PHP. */
 public sealed class HelperException(message: String) : RuntimeException(message) {
     public class InvalidArgument(message: String) : HelperException(message)
     public class NotFound(message: String) : HelperException(message)
     public class InvalidResponse(message: String) : HelperException(message)
     public class QueueHandlerTimeout(message: String) : HelperException(message)
 }
-
-// --- Envelopes --------------------------------------------------------------
-
 public data class InsertResult(
     val affected: Long,
     val rid: String,
     val item: Map<String, Any?>?,
 )
-
 public data class DeleteResult(val affected: Long)
 public data class ExistsResult(val exists: Boolean)
 public data class ListResult(
@@ -58,63 +41,48 @@ public data class ListResult(
     val nextCursor: String? = null,
 )
 public data class QueuePushResult(val affected: Long, val rid: String? = null)
-
-// --- Entry point ------------------------------------------------------------
-
 public class Helpers(private val q: Querier) {
     public fun documents(): DocumentClient = DocumentClient(q)
     public fun kv(collection: String = "kv_default"): KvClient = KvClient(q, collection)
     public fun secrets(collection: String): SecretsClient = SecretsClient(q, collection)
     public fun queue(): QueueClient = QueueClient(q)
     public fun queue(name: String): ScopedQueueClient = QueueClient(q).scope(name)
-
     public companion object {
-        /** Adapt a [Conn] into a [Helpers] instance. */
         public fun of(conn: Conn): Helpers = Helpers(Querier { sql, params ->
             if (params.isEmpty()) conn.query(sql) else conn.query(sql, *params)
         })
     }
 }
-
 public class SecretsClient internal constructor(
     private val q: Querier,
     public val collection: String,
 ) {
     init { validatePart(collection, "vault collection") }
-
     public suspend fun put(key: String, value: Any?) {
         q.query("VAULT PUT ${path(key)} = ${Sql.kvValueLiteral(value)}")
     }
-
     public suspend fun get(key: String): Map<String, Any?>? = read("GET", key)
     public suspend fun reveal(key: String): Map<String, Any?>? = read("REVEAL", key)
-
     private suspend fun read(verb: String, key: String): Map<String, Any?>? {
         val body = q.query("VAULT $verb ${path(key)}")
         return Sql.firstRow(body).first
     }
-
     private fun path(key: String): String {
         validatePart(key, "vault key")
         return "$collection.$key"
     }
-
     private fun validatePart(value: String, label: String) {
         if (!Regex("^[A-Za-z0-9_.]+$").matches(value)) {
             throw HelperException.InvalidArgument("invalid $label")
         }
     }
 }
-
-// --- Documents --------------------------------------------------------------
-
 public class DocumentClient internal constructor(private val q: Querier) {
     public data class ListOptions(
         val limit: Int = 0,
         val orderBy: String? = null,
         val filter: String? = null,
     )
-
     public suspend fun insert(collection: String, document: Map<String, Any?>?): InsertResult {
         if (document == null) {
             throw HelperException.InvalidArgument("documents.insert document must be an object")
@@ -131,14 +99,12 @@ public class DocumentClient internal constructor(private val q: Querier) {
         val affected = if (affectedRaw == 0L) 1L else affectedRaw
         return InsertResult(affected, Sql.ridString(row["rid"])!!, row)
     }
-
     public suspend fun get(collection: String, rid: String): Map<String, Any?> {
         val sql = "SELECT * FROM ${Sql.identifierPath(collection)} WHERE rid = \$1 LIMIT 1"
         val body = q.query(sql, rid)
         val (row, _) = Sql.firstRow(body)
         return row ?: throw HelperException.NotFound("document \"$rid\" was not found")
     }
-
     public suspend fun list(collection: String, opts: ListOptions = ListOptions()): ListResult {
         val limit = Sql.normalizeLimit(opts.limit)
         val order = opts.orderBy?.takeIf { it.isNotEmpty() } ?: "rid ASC"
@@ -147,7 +113,6 @@ public class DocumentClient internal constructor(private val q: Querier) {
         val body = q.query(sql)
         return ListResult(Sql.allRows(body))
     }
-
     public suspend fun patch(collection: String, rid: String, patch: Map<String, Any?>?): Map<String, Any?> {
         if (patch == null) {
             throw HelperException.InvalidArgument("documents.patch patch must be an object")
@@ -166,13 +131,11 @@ public class DocumentClient internal constructor(private val q: Querier) {
         val (row, _) = Sql.firstRow(body)
         return row ?: throw HelperException.NotFound("document \"$rid\" was not found")
     }
-
     public suspend fun delete(collection: String, rid: String): DeleteResult {
         val sql = "DELETE FROM ${Sql.identifierPath(collection)} WHERE rid = \$1"
         val body = q.query(sql, rid)
         return DeleteResult(Sql.affectedFromBody(body))
     }
-
     private suspend fun ensureCollection(collection: String) {
         try {
             q.query("CREATE DOCUMENT ${Sql.identifierPath(collection)}")
@@ -181,9 +144,6 @@ public class DocumentClient internal constructor(private val q: Querier) {
         }
     }
 }
-
-// --- KV ---------------------------------------------------------------------
-
 public class KvClient internal constructor(
     private val q: Querier,
     public val collection: String,
@@ -193,16 +153,13 @@ public class KvClient internal constructor(
         val tags: List<String>? = null,
         val expireMs: Long = 0L,
     )
-
     public data class ListOpts(
         val collection: String? = null,
         val limit: Int = 0,
         val prefix: String? = null,
     )
-
     public suspend fun set(key: String, value: Any?, opts: SetOptions = SetOptions()): Unit =
         put(key, value, opts)
-
     public suspend fun put(key: String, value: Any?, opts: SetOptions = SetOptions()) {
         val coll = opts.collection?.takeIf { it.isNotEmpty() } ?: collection
         val lit = Sql.kvValueLiteral(value)
@@ -213,7 +170,6 @@ public class KvClient internal constructor(
         val path = Sql.kvPath(coll, key)
         q.query("KV PUT $path = $lit$expire$tagClause")
     }
-
     public suspend fun get(key: String, collection: String? = null): Any? {
         val coll = collection?.takeIf { it.isNotEmpty() } ?: this.collection
         val path = Sql.kvPath(coll, key)
@@ -221,17 +177,14 @@ public class KvClient internal constructor(
         val (row, _) = Sql.firstRow(body)
         return row?.get("value")
     }
-
     public suspend fun exists(key: String, collection: String? = null): ExistsResult =
         ExistsResult(get(key, collection) != null)
-
     public suspend fun delete(key: String, collection: String? = null): DeleteResult {
         val coll = collection?.takeIf { it.isNotEmpty() } ?: this.collection
         val path = Sql.kvPath(coll, key)
         val body = q.query("KV DELETE $path")
         return DeleteResult(Sql.affectedFromBody(body))
     }
-
     public suspend fun list(opts: ListOpts = ListOpts()): ListResult {
         val coll = opts.collection?.takeIf { it.isNotEmpty() } ?: collection
         val limit = Sql.normalizeLimit(opts.limit)
@@ -244,17 +197,12 @@ public class KvClient internal constructor(
         return ListResult(rows)
     }
 }
-
-// --- Queue ------------------------------------------------------------------
-
 public class QueueClient internal constructor(private val q: Querier) {
     public fun scope(name: String): ScopedQueueClient {
         Sql.assertIdentifier(name, "queue name")
         return ScopedQueueClient(this, name)
     }
-
     public data class PushOptions(val priority: Int? = null)
-
     public suspend fun push(
         queue: String,
         value: Any?,
@@ -271,13 +219,10 @@ public class QueueClient internal constructor(private val q: Querier) {
         val rid = row?.get("rid")?.let { Sql.ridString(it) }
         return QueuePushResult(affected, rid)
     }
-
     public suspend fun pop(queue: String, count: Int? = null): List<Any?> =
         fetch("POP", queue, count)
-
     public suspend fun peek(queue: String, count: Int? = null): List<Any?> =
         fetch("PEEK", queue, count)
-
     private suspend fun fetch(verb: String, queue: String, count: Int?): List<Any?> {
         Sql.assertIdentifier(queue, "queue name")
         if (count != null && count < 0) {
@@ -287,7 +232,6 @@ public class QueueClient internal constructor(private val q: Querier) {
         val body = q.query("QUEUE $verb ${Sql.identifier(queue)}$suffix")
         return Sql.allRows(body).map { it["payload"] }
     }
-
     public suspend fun len(queue: String): Long {
         Sql.assertIdentifier(queue, "queue name")
         val body = q.query("QUEUE LEN ${Sql.identifier(queue)}")
@@ -298,23 +242,12 @@ public class QueueClient internal constructor(private val q: Querier) {
             else -> 0L
         }
     }
-
     public suspend fun purge(queue: String): DeleteResult {
         Sql.assertIdentifier(queue, "queue name")
         val body = q.query("QUEUE PURGE ${Sql.identifier(queue)}")
         return DeleteResult(Sql.affectedFromBody(body))
     }
-
     public data class ReadWaitOptions(val group: String? = null, val count: Int? = null)
-
-    /**
-     * Live `QUEUE READ … WAIT <ms>` helper (PRD #718 / #725). Blocks
-     * until a message is available for [consumer] on [queue], the
-     * [wait] budget elapses, or the server cancels. Timeout returns
-     * an empty list — same shape as an empty [pop]; never throws.
-     * [wait] is required; there is no infinite-wait default.
-     * Cancellation and cap rejection surface via the transport.
-     */
     public suspend fun readWait(
         queue: String,
         consumer: String,
@@ -323,7 +256,6 @@ public class QueueClient internal constructor(private val q: Querier) {
     ): List<Any?> {
         return readWaitEntries(queue, consumer, wait, opts).map { it.payload }
     }
-
     public suspend fun readWaitEntries(
         queue: String,
         consumer: String,
@@ -361,7 +293,6 @@ public class QueueClient internal constructor(private val q: Querier) {
             )
         }
     }
-
     internal suspend fun ack(queue: String, deliveryId: String) {
         if (deliveryId.isEmpty()) {
             throw HelperException.InvalidArgument("queue delivery_id must be non-empty")
@@ -370,7 +301,6 @@ public class QueueClient internal constructor(private val q: Querier) {
             "QUEUE ACK ${Sql.identifier(queue)} WITH delivery_id = ${Sql.kvTagLiteral(deliveryId)}"
         )
     }
-
     internal suspend fun nack(queue: String, deliveryId: String, delay: String? = null) {
         if (deliveryId.isEmpty()) {
             throw HelperException.InvalidArgument("queue delivery_id must be non-empty")
@@ -386,7 +316,6 @@ public class QueueClient internal constructor(private val q: Querier) {
                 "${Sql.kvTagLiteral(deliveryId)}$delayClause"
         )
     }
-
     internal suspend fun extend(queue: String, deliveryId: String) {
         if (deliveryId.isEmpty()) {
             throw HelperException.InvalidArgument("queue delivery_id must be non-empty")
@@ -396,14 +325,12 @@ public class QueueClient internal constructor(private val q: Querier) {
                 Sql.kvTagLiteral(deliveryId)
         )
     }
-
     private companion object {
         val QUEUE_DELAY = Regex(
             "^\\d+(?:\\.\\d+)?(?:ms|s|sec|secs|m|min|mins|h|hr|hrs|d|day|days)?$"
         )
     }
 }
-
 public data class QueueMessage(
     val messageId: String,
     val deliveryId: String,
@@ -412,7 +339,6 @@ public data class QueueMessage(
     val deliveryCount: Long,
     val raw: Map<String, Any?>,
 )
-
 public class ScopedQueueClient internal constructor(
     private val queue: QueueClient,
     public val name: String,
@@ -434,8 +360,6 @@ public class ScopedQueueClient internal constructor(
     public suspend fun extend(deliveryId: String): Unit = queue.extend(name, deliveryId)
     public fun consumer(options: QueueConsumer.Options): QueueConsumer = QueueConsumer(this, options)
 }
-
-/** At-least-once worker with bounded concurrency and renewable delivery leases. */
 public class QueueConsumer internal constructor(
     private val queue: ScopedQueueClient,
     private val options: Options,
@@ -455,7 +379,6 @@ public class QueueConsumer internal constructor(
         val handler: suspend (QueueMessage) -> Unit,
         val onError: (suspend (Throwable, QueueMessage?) -> Unit)? = null,
     )
-
     public data class Status(
         val state: String,
         val isRunning: Boolean,
@@ -463,14 +386,12 @@ public class QueueConsumer internal constructor(
         val inFlight: Int,
         val concurrency: Int,
     )
-
     @Volatile private var stopping: Boolean = false
     @Volatile private var paused: Boolean = false
     @Volatile private var state: String = "idle"
     @Volatile private var pauseGate: CompletableDeferred<Unit> = completedGate()
     private val inFlight: AtomicInteger = AtomicInteger()
     private var job: Job? = null
-
     init {
         Sql.assertIdentifier(options.consumer, "consumer name")
         options.group?.takeIf { it.isNotEmpty() }?.let { Sql.assertIdentifier(it, "group name") }
@@ -494,7 +415,6 @@ public class QueueConsumer internal constructor(
                 "queue consumer heartbeat and timeout must be non-negative")
         }
     }
-
     public fun start(scope: CoroutineScope): Job {
         if (job != null) {
             throw HelperException.InvalidArgument("queue consumer already started")
@@ -503,33 +423,28 @@ public class QueueConsumer internal constructor(
         job = scope.launch { run() }
         return job!!
     }
-
     public suspend fun stop() {
         requestStop()
         job?.join()
     }
-
     public fun requestStop() {
         stopping = true
         paused = false
         state = "stopping"
         pauseGate.complete(Unit)
     }
-
     public fun pause() {
         if (state != "running") return
         paused = true
         state = "paused"
         pauseGate = CompletableDeferred()
     }
-
     public fun resume() {
         if (!paused) return
         paused = false
         if (state == "paused") state = "running"
         pauseGate.complete(Unit)
     }
-
     public fun status(): Status = Status(
         state = state,
         isRunning = state == "running" || state == "paused",
@@ -537,12 +452,10 @@ public class QueueConsumer internal constructor(
         inFlight = inFlight.get(),
         concurrency = options.concurrency,
     )
-
     public suspend fun abort() {
         requestStop()
         job?.cancelAndJoin()
     }
-
     private suspend fun run(): Unit = try {
         coroutineScope {
             List(options.concurrency) { async { runLane() } }.awaitAll()
@@ -552,7 +465,6 @@ public class QueueConsumer internal constructor(
         state = "failed"
         throw error
     }
-
     private suspend fun runLane() {
         val readOptions = QueueClient.ReadWaitOptions(group = options.group, count = 1)
         var receiveFailures = 0
@@ -575,13 +487,11 @@ public class QueueConsumer internal constructor(
             process(messages.first())
         }
     }
-
     private sealed interface Outcome {
         data class Handler(val result: Result<Unit>) : Outcome
         data class Lease(val error: Throwable) : Outcome
         data object Timeout : Outcome
     }
-
     private suspend fun process(message: QueueMessage): Unit = coroutineScope {
         if (message.deliveryId.isEmpty()) {
             report(HelperException.InvalidResponse("queue delivery is missing delivery_id"), message)
@@ -657,12 +567,10 @@ public class QueueConsumer internal constructor(
             inFlight.decrementAndGet()
         }
     }
-
     private suspend fun report(error: Throwable, message: QueueMessage?) {
         val onError = options.onError ?: throw error
         onError(error, message)
     }
-
     private suspend fun receiveBackoff(failures: Int) {
         var milliseconds = options.receiveBackoffInitial.inWholeMilliseconds.toDouble() *
             Math.pow(options.receiveBackoffMultiplier, (failures - 1).toDouble())
@@ -670,18 +578,13 @@ public class QueueConsumer internal constructor(
         if (options.receiveBackoffJitter) milliseconds *= Random.nextDouble()
         if (milliseconds > 0) delay(milliseconds.toLong().milliseconds)
     }
-
     private companion object {
         fun completedGate(): CompletableDeferred<Unit> =
             CompletableDeferred<Unit>().also { it.complete(Unit) }
     }
 }
-
-// --- pure SQL helpers + envelope parsing (unit-testable) --------------------
-
 internal object Sql {
     private val mapper: ObjectMapper = jacksonObjectMapper()
-
     fun kvPath(collection: String, key: String): String {
         for (ch in collection) {
             if (!isIdentChar(ch)) {
@@ -691,11 +594,9 @@ internal object Sql {
         }
         return collection + "." + kvKeySegment(key)
     }
-
     fun kvKeySegment(value: String): String =
         if (value.isNotEmpty() && allIdentChars(value)) value
         else "'" + value.replace("'", "''") + "'"
-
     fun kvValueLiteral(value: Any?): String = when (value) {
         null -> "NULL"
         is Boolean -> if (value) "true" else "false"
@@ -704,9 +605,7 @@ internal object Sql {
         is Float, is Double -> value.toString()
         else -> "'" + mapper.writeValueAsString(value).replace("'", "''") + "'"
     }
-
     fun kvTagLiteral(tag: String): String = "'" + tag.replace("'", "''") + "'"
-
     fun queueValueLiteral(value: Any?): String = when (value) {
         null -> "NULL"
         is Boolean -> if (value) "true" else "false"
@@ -715,41 +614,28 @@ internal object Sql {
         is Float, is Double -> value.toString()
         else -> mapper.writeValueAsString(value)
     }
-
     fun valueLiteral(value: Any?): String = kvValueLiteral(value)
-
-    // ADR 0067 (#1709): a document body is written as an inline strict-JSON
-    // literal (no surrounding quotes) — the quoted-string coercion is removed.
     fun jsonInlineLiteral(value: Any?): String = mapper.writeValueAsString(value)
-
     fun identifier(value: String): String =
         if (value.isNotEmpty() && allIdentChars(value)) value
         else "\"" + value.replace("\"", "\"\"") + "\""
-
     fun identifierPath(value: String): String =
         if ('.' !in value) identifier(value)
         else value.split('.').joinToString(".") { identifier(it) }
-
     fun assertIdentifier(value: String, label: String) {
         if (value.isEmpty() || !allIdentChars(value)) {
             throw HelperException.InvalidArgument(
                 "invalid $label \"$value\": must match [A-Za-z0-9_]+")
         }
     }
-
     fun normalizeLimit(value: Int): Int {
         if (value == 0) return 100
         if (value < 0) throw HelperException.InvalidArgument("limit must be a positive integer")
         return value
     }
-
     fun isIdentChar(c: Char): Boolean =
         (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_'
-
     fun allIdentChars(s: String): Boolean = s.all { isIdentChar(it) }
-
-    // --- response parsing ---------------------------------------------------
-
     @Suppress("UNCHECKED_CAST")
     fun decodeBody(body: ByteArray): Map<String, Any?>? {
         if (body.isEmpty()) return null
@@ -759,10 +645,8 @@ internal object Sql {
             null
         }
     }
-
     fun affectedFromMap(obj: Map<String, Any?>): Long =
         (obj["affected"] as? Number)?.toLong() ?: 0L
-
     @Suppress("UNCHECKED_CAST")
     fun firstRow(body: ByteArray): Pair<Map<String, Any?>?, Long> {
         val obj = decodeBody(body) ?: return null to 0L
@@ -779,7 +663,6 @@ internal object Sql {
         val row = rows[0] as? Map<String, Any?>
         return row to affected
     }
-
     @Suppress("UNCHECKED_CAST")
     fun allRows(body: ByteArray): List<Map<String, Any?>> {
         val obj = decodeBody(body) ?: return emptyList()
@@ -791,7 +674,6 @@ internal object Sql {
         if (raw == null) return emptyList()
         return raw.mapNotNull { it as? Map<String, Any?> }
     }
-
     fun affectedFromBody(body: ByteArray): Long {
         val obj = decodeBody(body) ?: return 0L
         val direct = affectedFromMap(obj)
@@ -800,7 +682,6 @@ internal object Sql {
         val nested = obj["result"] as? Map<String, Any?>
         return if (nested != null) affectedFromMap(nested) else 0L
     }
-
     fun ridString(value: Any?): String? = when (value) {
         null -> null
         is String -> value

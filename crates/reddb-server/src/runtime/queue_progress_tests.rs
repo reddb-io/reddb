@@ -34,7 +34,7 @@ fn take(rt: &RedDBRuntime, queue: &str, group: &str) -> Vec<String> {
     let read = format!("QUEUE READ {queue} GROUP {group} CONSUMER c COUNT 100");
     let mut payloads = Vec::new();
     for delivery in run(rt, 2, &read) {
-        let (id, payload) = delivery.split_once('|').expect("delivery");
+        let (id, payload) = delivery.split_once('|').expect("");
         run(
             rt,
             2,
@@ -73,7 +73,7 @@ fn single_acks(rt: &RedDBRuntime, queue: &str) -> usize {
 }
 
 fn fanout(lease: &str) -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::mem();
     for queue in ["q", "other"] {
         run(
             &rt,
@@ -87,7 +87,7 @@ fn fanout(lease: &str) -> RedDBRuntime {
 
 #[test]
 fn a_group_gets_new_messages_when_the_finished_ones_are_gone() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let mut wrong = Vec::new();
     for (at, (create, remove, restart)) in [
         ("CREATE QUEUE q FANOUT", "", false),
@@ -104,7 +104,7 @@ fn a_group_gets_new_messages_when_the_finished_ones_are_gone() {
     .enumerate()
     {
         let path = directory.path().join(format!("{at}.rdb"));
-        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         let mut rt = open();
         run(&rt, 2, create);
         run(&rt, 2, "QUEUE GROUP CREATE q g");
@@ -112,7 +112,7 @@ fn a_group_gets_new_messages_when_the_finished_ones_are_gone() {
         assert_eq!(take(&rt, "q", "g"), ["1", "2", "3"]);
         if create.contains("TTL") {
             std::thread::sleep(Duration::from_millis(1500));
-            rt.checkpoint().expect("checkpoint");
+            rt.checkpoint().expect("");
         } else if remove == "again" {
             run(&rt, 2, "DROP QUEUE q");
             run(&rt, 2, create);
@@ -121,10 +121,7 @@ fn a_group_gets_new_messages_when_the_finished_ones_are_gone() {
             run(&rt, 2, remove);
         }
         if restart {
-            drop(std::mem::replace(
-                &mut rt,
-                RedDBRuntime::in_memory().expect("runtime"),
-            ));
+            drop(std::mem::replace(&mut rt, RedDBRuntime::mem()));
             rt = open();
         } else {
             rt.queue_hot_index().invalidate_messages("q");
@@ -137,7 +134,7 @@ fn a_group_gets_new_messages_when_the_finished_ones_are_gone() {
             ));
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -179,7 +176,7 @@ fn a_group_waits_for_the_messages_of_an_open_transaction() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -192,10 +189,10 @@ fn a_group_gets_what_a_transaction_pushed_before_a_savepoint() {
         push(&rt, 1, "q", &["undone"]);
         run(&rt, 1, "ROLLBACK TO SAVEPOINT s");
         push(&rt, 2, "q", &["1", "2"]);
-        assert_eq!(take(&rt, "q", "g"), ["1", "2"], "{lease}");
+        assert_eq!(take(&rt, "q", "g"), ["1", "2"]);
         run(&rt, 1, "COMMIT");
-        assert_eq!(take(&rt, "q", "g"), ["kept"], "{lease}");
-        assert_eq!(single_acks(&rt, "q"), 0, "{lease}");
+        assert_eq!(take(&rt, "q", "g"), ["kept"]);
+        assert_eq!(single_acks(&rt, "q"), 0);
     }
 }
 
@@ -206,10 +203,10 @@ fn a_group_gets_a_message_that_a_transaction_did_not_remove() {
         push(&rt, 2, "q", &["1", "2", "3"]);
         run(&rt, 1, "BEGIN");
         run(&rt, 1, "QUEUE POP q");
-        assert_eq!(take(&rt, "q", "g"), ["2", "3"], "{lease}");
+        assert_eq!(take(&rt, "q", "g"), ["2", "3"]);
         run(&rt, 1, "ROLLBACK");
-        assert_eq!(take(&rt, "q", "g"), ["1"], "{lease}");
-        assert_eq!(single_acks(&rt, "q"), 0, "{lease}");
+        assert_eq!(take(&rt, "q", "g"), ["1"]);
+        assert_eq!(single_acks(&rt, "q"), 0);
     }
 }
 
@@ -252,7 +249,7 @@ fn a_group_gets_the_events_and_moved_messages_of_a_transaction() {
             }
         }
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(wrong.is_empty());
 }
 
 #[test]
@@ -262,21 +259,20 @@ fn every_group_gets_a_message_that_was_pushed_to_the_front() {
         run(&rt, 2, "QUEUE GROUP CREATE q h");
         push(&rt, 2, "q", &["1"]);
         run(&rt, 2, "QUEUE LPUSH q 'front'");
-        assert_eq!(take(&rt, "q", "g"), ["front", "1"], "{lease}");
+        assert_eq!(take(&rt, "q", "g"), ["front", "1"]);
         run(&rt, 2, "QUEUE LPUSH q 'later'");
-        assert_eq!(take(&rt, "q", "g"), ["later"], "{lease}");
-        assert_eq!(take(&rt, "q", "h"), ["front", "1", "later"], "{lease}");
+        assert_eq!(take(&rt, "q", "g"), ["later"]);
+        assert_eq!(take(&rt, "q", "h"), ["front", "1", "later"]);
         run(&rt, 2, "QUEUE POP q COUNT 3");
         run(&rt, 2, "QUEUE LPUSH q 'alone'");
-        assert_eq!(take(&rt, "q", "g"), ["alone"], "{lease}");
-        assert_eq!(take(&rt, "q", "h"), ["alone"], "{lease}");
-
+        assert_eq!(take(&rt, "q", "g"), ["alone"]);
+        assert_eq!(take(&rt, "q", "h"), ["alone"]);
         run(&rt, 2, &format!("CREATE QUEUE w LEASE_DURABILITY {lease}"));
         run(&rt, 2, "QUEUE GROUP CREATE w g");
         push(&rt, 2, "w", &["1"]);
-        assert_eq!(take(&rt, "w", "g"), ["1"], "{lease}");
+        assert_eq!(take(&rt, "w", "g"), ["1"]);
         push(&rt, 2, "w", &["2"]);
         run(&rt, 2, "QUEUE LPUSH w 'front'");
-        assert_eq!(take(&rt, "w", "g"), ["front", "2"], "{lease}");
+        assert_eq!(take(&rt, "w", "g"), ["front", "2"]);
     }
 }

@@ -15,11 +15,9 @@ impl OperandCoercions {
             casts: vec![None; arity],
         }
     }
-
     pub fn is_identity(&self) -> bool {
         self.casts.iter().all(Option::is_none)
     }
-
     pub fn at(&self, idx: usize) -> Option<DataType> {
         self.casts.get(idx).copied().flatten()
     }
@@ -52,7 +50,6 @@ impl CoercionSpine for BuiltinSpine {
             .iter()
             .find(|e| e.src == from && e.target == to && e.context.allows(CastContext::Implicit))
     }
-
     fn resolve_binop(
         &self,
         op: BinOp,
@@ -110,17 +107,14 @@ impl CoercionSpine for BuiltinSpine {
                 }
             }
         }
-
         best.map(|(_, e, c)| (e, c))
     }
-
     fn resolve_function(
         &self,
         name: &str,
         args: &[DataType],
     ) -> Option<(&'static FunctionEntry, OperandCoercions)> {
         let mut best: Option<(usize, &'static FunctionEntry, OperandCoercions)> = None;
-
         for entry in FUNCTION_CATALOG
             .iter()
             .filter(|e| e.name.eq_ignore_ascii_case(name))
@@ -177,11 +171,9 @@ impl CoercionSpine for BuiltinSpine {
                 }
                 (ok, OperandCoercions { casts }, exact)
             };
-
             if !compatible {
                 continue;
             }
-
             match best {
                 None => best = Some((score, entry, coercions)),
                 Some((prev_score, prev_entry, _)) => {
@@ -195,7 +187,6 @@ impl CoercionSpine for BuiltinSpine {
                 }
             }
         }
-
         best.map(|(_, e, c)| (e, c))
     }
 }
@@ -241,7 +232,6 @@ pub fn resolve_function(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn json_constructors_and_paths_resolve_heterogeneous_arguments() {
         use DataType::{Boolean, Integer, Json, Text};
@@ -262,81 +252,64 @@ mod tests {
         assert!(resolve_function("json_build_object", &[Text]).is_none());
         assert!(resolve_function("json_extract_path_text", &[Json]).is_none());
     }
-
     #[test]
     fn binop_exact_match_emits_identity_coercions() {
-        let (entry, coercions) = resolve_binop(BinOp::Add, DataType::Integer, DataType::Integer)
-            .expect("int + int must resolve");
+        let (entry, coercions) =
+            resolve_binop(BinOp::Add, DataType::Integer, DataType::Integer).expect("");
         assert_eq!(entry.name, "+");
         assert_eq!(entry.lhs_type, DataType::Integer);
         assert_eq!(entry.rhs_type, DataType::Integer);
         assert_eq!(entry.return_type, DataType::Integer);
         assert!(coercions.is_identity());
     }
-
     #[test]
     fn binop_int_plus_float_resolves_exact() {
-        let (entry, coercions) = resolve_binop(BinOp::Add, DataType::Integer, DataType::Float)
-            .expect("int + float must resolve");
+        let (entry, coercions) =
+            resolve_binop(BinOp::Add, DataType::Integer, DataType::Float).expect("");
         assert_eq!(entry.lhs_type, DataType::Integer);
         assert_eq!(entry.rhs_type, DataType::Float);
         assert_eq!(entry.return_type, DataType::Float);
         assert!(coercions.is_identity());
     }
-
     #[test]
     fn binop_int_plus_bigint_widens_to_preferred_float() {
-        let (entry, coercions) = resolve_binop(BinOp::Add, DataType::Integer, DataType::BigInt)
-            .expect("int + bigint must resolve via widening");
+        let (entry, coercions) =
+            resolve_binop(BinOp::Add, DataType::Integer, DataType::BigInt).expect("");
         assert_eq!(entry.return_type, DataType::Float);
         assert_eq!(coercions.at(0), None);
         assert_eq!(coercions.at(1), Some(DataType::Float));
     }
-
     #[test]
     fn function_exact_match_emits_identity() {
-        let (entry, coercions) =
-            resolve_function("LENGTH", &[DataType::Text]).expect("LENGTH(text) must resolve");
+        let (entry, coercions) = resolve_function("LENGTH", &[DataType::Text]).expect("");
         assert_eq!(entry.name, "LENGTH");
         assert!(coercions.is_identity());
     }
-
     #[test]
     fn function_int_to_text_widening_rejected() {
-        assert!(
-            resolve_function("LENGTH", &[DataType::Integer]).is_none(),
-            "LENGTH(int) must not resolve via implicit Integer→Text widening"
-        );
-        let (entry, coercions) =
-            resolve_function("LENGTH", &[DataType::Text]).expect("LENGTH(text) must resolve");
+        assert!(resolve_function("LENGTH", &[DataType::Integer]).is_none());
+        let (entry, coercions) = resolve_function("LENGTH", &[DataType::Text]).expect("");
         assert_eq!(entry.arg_types, &[DataType::Text]);
         assert!(coercions.is_identity());
     }
-
     #[test]
     fn function_picks_exact_overload_over_cast_overload() {
-        let (entry, coercions) =
-            resolve_function("ABS", &[DataType::Integer]).expect("ABS(int) must resolve");
+        let (entry, coercions) = resolve_function("ABS", &[DataType::Integer]).expect("");
         assert_eq!(entry.return_type, DataType::Integer);
         assert!(coercions.is_identity());
     }
-
     #[test]
     fn cast_int_to_float_is_implicit() {
-        let entry = resolve_cast(DataType::Integer, DataType::Float)
-            .expect("int -> float must be implicit");
+        let entry = resolve_cast(DataType::Integer, DataType::Float).expect("");
         assert_eq!(entry.src, DataType::Integer);
         assert_eq!(entry.target, DataType::Float);
         assert!(!entry.lossy);
     }
-
     #[test]
     fn cast_float_to_int_currently_resolves_via_assignment_entry() {
-        let entry = resolve_cast(DataType::Float, DataType::Integer)
-            .expect("Float -> Integer resolves under current allows() rule");
+        let entry = resolve_cast(DataType::Float, DataType::Integer).expect("");
         assert!(entry.lossy);
     }
-
     #[test]
     fn numeric_promotion_ladder_all_implicit_edges() {
         let pairs = [
@@ -348,61 +321,34 @@ mod tests {
             (DataType::UnsignedInteger, DataType::Float),
         ];
         for (src, tgt) in pairs {
-            let entry = resolve_cast(src, tgt)
-                .unwrap_or_else(|| panic!("{:?} → {:?} must be implicit", src, tgt));
-            assert!(!entry.lossy, "{:?} → {:?} should be lossless", src, tgt);
+            let entry = resolve_cast(src, tgt).unwrap_or_else(|| panic!("{:?} {:?}", src, tgt));
+            assert!(!entry.lossy);
         }
     }
-
     #[test]
     fn integer_to_text_implicit_cast_rejected() {
-        assert!(
-            resolve_cast(DataType::Integer, DataType::Text).is_none(),
-            "Integer→Text must not be implicit; it is Explicit-only"
-        );
+        assert!(resolve_cast(DataType::Integer, DataType::Text).is_none());
     }
-
     #[test]
     fn text_to_integer_cast_rejected_by_spine() {
-        assert!(
-            resolve_cast(DataType::Text, DataType::Integer).is_none(),
-            "Text→Integer is Explicit-only; it must not resolve implicitly"
-        );
+        assert!(resolve_cast(DataType::Text, DataType::Integer).is_none());
     }
-
     #[test]
     fn operator_with_unknown_null_type_returns_none() {
-        assert!(
-            resolve_binop(BinOp::Add, DataType::Unknown, DataType::Integer).is_none(),
-            "Unknown+Integer must not resolve"
-        );
-        assert!(
-            resolve_binop(BinOp::Eq, DataType::Integer, DataType::Unknown).is_none(),
-            "Integer=Unknown must not resolve"
-        );
+        assert!(resolve_binop(BinOp::Add, DataType::Unknown, DataType::Integer).is_none());
+        assert!(resolve_binop(BinOp::Eq, DataType::Integer, DataType::Unknown).is_none());
     }
-
     #[test]
     fn text_arithmetic_not_resolvable() {
-        assert!(
-            resolve_binop(BinOp::Add, DataType::Text, DataType::Text).is_none(),
-            "Text+Text must not resolve"
-        );
-        assert!(
-            resolve_binop(BinOp::Add, DataType::Text, DataType::Integer).is_none(),
-            "Text+Integer must not resolve"
-        );
+        assert!(resolve_binop(BinOp::Add, DataType::Text, DataType::Text).is_none());
+        assert!(resolve_binop(BinOp::Add, DataType::Text, DataType::Integer).is_none());
     }
-
     #[test]
     fn function_overload_selects_exact_over_coercion() {
-        let (int_entry, int_coercions) =
-            resolve_function("ABS", &[DataType::Integer]).expect("ABS(int) must resolve");
+        let (int_entry, int_coercions) = resolve_function("ABS", &[DataType::Integer]).expect("");
         assert_eq!(int_entry.return_type, DataType::Integer);
         assert!(int_coercions.is_identity());
-
-        let (float_entry, float_coercions) =
-            resolve_function("ABS", &[DataType::Float]).expect("ABS(float) must resolve");
+        let (float_entry, float_coercions) = resolve_function("ABS", &[DataType::Float]).expect("");
         assert_eq!(float_entry.return_type, DataType::Float);
         assert!(float_coercions.is_identity());
         assert_ne!(int_entry.return_type, float_entry.return_type);

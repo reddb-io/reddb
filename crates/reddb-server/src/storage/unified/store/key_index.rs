@@ -80,7 +80,6 @@ impl UnifiedStore {
             .store(true, Ordering::Release);
         Ok(())
     }
-
     pub(super) fn checkpoint_key_indices(
         &self,
         pager: &Arc<Pager>,

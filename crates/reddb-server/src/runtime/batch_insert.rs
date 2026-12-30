@@ -24,7 +24,6 @@ impl<'a> BatchTransaction<'a> {
     pub(crate) fn begin(runtime: &'a RedDBRuntime) -> RedDBResult<Self> {
         use crate::runtime::execution_context::{current_connection_id, set_current_connection_id};
         use std::sync::atomic::{AtomicU64, Ordering};
-
         static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(u64::MAX);
         let previous_connection_id = current_connection_id();
         let connection_id = NEXT_CONNECTION_ID.fetch_sub(1, Ordering::Relaxed);
@@ -39,7 +38,6 @@ impl<'a> BatchTransaction<'a> {
             previous_connection_id,
         })
     }
-
     pub(crate) fn commit(self) -> RedDBResult<crate::runtime::RuntimeQueryResult> {
         self.runtime.execute_query("COMMIT")
     }
@@ -234,7 +232,7 @@ pub(crate) fn insert_receipt_by_digest(
     expires_at_ms: u64,
 ) -> RedDBResult<EntityId> {
     let body = std::str::from_utf8(body)
-        .map_err(|_| RedDBError::Internal("batch response is not UTF-8".to_string()))?;
+        .map_err(|_| RedDBError::Internal("batch response is not UTF-8".into()))?;
     let store = runtime.db().store();
     let fields = [
         ("key".to_string(), Value::text(key)),
@@ -302,7 +300,6 @@ impl BatchInsertError {
             _ => 400,
         }
     }
-
     pub fn code(&self) -> &'static str {
         match self {
             Self::BodyNotJsonArray => "BadRequest",
@@ -311,7 +308,6 @@ impl BatchInsertError {
             Self::RowSchemaRejected { .. } => "RowSchemaRejected",
         }
     }
-
     pub fn row_index(&self) -> Option<usize> {
         match self {
             Self::RowParseFailure { index, .. } | Self::RowSchemaRejected { index, .. } => {
@@ -320,7 +316,6 @@ impl BatchInsertError {
             _ => None,
         }
     }
-
     pub fn message(&self) -> String {
         match self {
             Self::BodyNotJsonArray => "request body must be a JSON array of rows".to_string(),
@@ -340,7 +335,6 @@ impl BatchInsertError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn default_config_matches_brief() {
         let cfg = BatchInsertConfig {
@@ -350,7 +344,6 @@ mod tests {
         assert_eq!(cfg.max_rows, 10_000);
         assert_eq!(cfg.idempotency_window, Duration::from_secs(300));
     }
-
     #[test]
     fn batch_too_large_maps_to_413() {
         let err = BatchInsertError::BatchTooLarge { limit: 10, got: 11 };
@@ -360,7 +353,6 @@ mod tests {
         assert!(err.message().contains("10"));
         assert!(err.message().contains("11"));
     }
-
     #[test]
     fn row_schema_rejected_carries_index() {
         let err = BatchInsertError::RowSchemaRejected {
@@ -373,7 +365,6 @@ mod tests {
         assert!(err.message().contains("row 3"));
         assert!(err.message().contains("TypeMismatch"));
     }
-
     #[test]
     fn row_parse_failure_carries_index() {
         let err = BatchInsertError::RowParseFailure {
@@ -384,7 +375,6 @@ mod tests {
         assert_eq!(err.row_index(), Some(7));
         assert!(err.message().contains("row 7"));
     }
-
     #[test]
     fn body_not_json_array_is_400() {
         let err = BatchInsertError::BodyNotJsonArray;

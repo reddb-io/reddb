@@ -122,11 +122,10 @@ fn current_backend() -> Option<BackendSlot> {
 }
 
 pub fn ensure_local_embedding_available() -> RedDBResult<()> {
-    if current_backend().is_none() && !cfg!(feature = "local-models") {
-        return Err(RedDBError::FeatureNotEnabled(
-            LOCAL_MODELS_DISABLED_MESSAGE.to_string(),
-        ));
-    }
+    crate::bail_if!(
+        current_backend().is_none() && !cfg!(feature = "local-models"),
+        RedDBError::FeatureNotEnabled(LOCAL_MODELS_DISABLED_MESSAGE.to_string(),)
+    );
     Ok(())
 }
 
@@ -140,28 +139,23 @@ pub fn embed_local(
 
 pub fn preflight_local_embedding(db: &RedDB, name: &str) -> RedDBResult<u32> {
     let name = name.trim();
-    if name.is_empty() {
-        return Err(RedDBError::Query(
+    crate::bail_if!(
+        name.is_empty(),
+        RedDBError::query(
             "local embedding 'model' field cannot be empty; pass the registered local model name"
-                .to_string(),
-        ));
-    }
+        )
+    );
     ensure_local_embedding_available()?;
-
     let descriptor = read_model_descriptor(db, name)?;
-    if descriptor.provider != PROVIDER_LOCAL {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
-            descriptor.provider
-        )));
-    }
-    if descriptor.task != TASK_EMBEDDING {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' has task '{}'; only '{TASK_EMBEDDING}' is supported by the local provider \
+    crate::bail_if!(descriptor.provider != PROVIDER_LOCAL, Query, "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
+            descriptor.provider);
+    crate::bail_if!(
+        descriptor.task != TASK_EMBEDDING,
+        Query,
+        "model '{name}' has task '{}'; only '{TASK_EMBEDDING}' is supported by the local provider \
              (prompt/generation are out of scope)",
-            descriptor.task
-        )));
-    }
+        descriptor.task
+    );
     if descriptor.status != STATUS_INSTALLED {
         let message = match descriptor.pull_policy {
             PULL_POLICY_NEVER => format!(
@@ -185,11 +179,7 @@ pub fn preflight_local_embedding(db: &RedDB, name: &str) -> RedDBResult<u32> {
         };
         return Err(RedDBError::NotFound(message));
     }
-    if descriptor.dimensions == 0 {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' registry entry has dimensions=0; re-register with the model's true output width"
-        )));
-    }
+    crate::bail_if!(descriptor.dimensions == 0, Query, "model '{name}' registry entry has dimensions=0; re-register with the model's true output width");
     Ok(descriptor.dimensions)
 }
 
@@ -198,19 +188,17 @@ pub fn embed_local_with_db(
     name: &str,
     inputs: Vec<String>,
 ) -> RedDBResult<LocalEmbeddingResponse> {
-    if inputs.is_empty() {
-        return Err(RedDBError::Query(
-            "at least one input is required for local embeddings".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        inputs.is_empty(),
+        RedDBError::query("at least one input is required for local embeddings")
+    );
     let name = name.trim();
-    if name.is_empty() {
-        return Err(RedDBError::Query(
+    crate::bail_if!(
+        name.is_empty(),
+        RedDBError::query(
             "local embedding 'model' field cannot be empty; pass the registered local model name"
-                .to_string(),
-        ));
-    }
-
+        )
+    );
     let backend = match current_backend() {
         Some(b) => b,
         None => {
@@ -225,22 +213,16 @@ pub fn embed_local_with_db(
             }
         }
     };
-
     let descriptor = read_model_descriptor(db, name)?;
-
-    if descriptor.provider != PROVIDER_LOCAL {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
-            descriptor.provider
-        )));
-    }
-    if descriptor.task != TASK_EMBEDDING {
-        return Err(RedDBError::Query(format!(
-            "model '{name}' has task '{}'; only '{TASK_EMBEDDING}' is supported by the local provider \
+    crate::bail_if!(descriptor.provider != PROVIDER_LOCAL, Query, "model '{name}' has provider '{}'; only '{PROVIDER_LOCAL}' is supported by local embedding routing",
+            descriptor.provider);
+    crate::bail_if!(
+        descriptor.task != TASK_EMBEDDING,
+        Query,
+        "model '{name}' has task '{}'; only '{TASK_EMBEDDING}' is supported by the local provider \
              (prompt/generation are out of scope)",
-            descriptor.task
-        )));
-    }
+        descriptor.task
+    );
     if descriptor.status != STATUS_INSTALLED {
         let message = match descriptor.pull_policy {
             PULL_POLICY_NEVER => format!(
@@ -264,7 +246,6 @@ pub fn embed_local_with_db(
         };
         return Err(RedDBError::NotFound(message));
     }
-
     let request = LocalEmbeddingRequest {
         name: descriptor.name.clone(),
         source: descriptor.source.clone(),
@@ -274,25 +255,23 @@ pub fn embed_local_with_db(
         inputs,
     };
     let embeddings = backend.embed(&request)?;
-
-    if embeddings.len() != request.inputs.len() {
-        return Err(RedDBError::Query(format!(
-            "local backend returned {} embeddings for {} inputs",
-            embeddings.len(),
-            request.inputs.len()
-        )));
-    }
+    crate::bail_if!(
+        embeddings.len() != request.inputs.len(),
+        Query,
+        "local backend returned {} embeddings for {} inputs",
+        embeddings.len(),
+        request.inputs.len()
+    );
     for (idx, row) in embeddings.iter().enumerate() {
-        if row.len() != descriptor.dimensions as usize {
-            return Err(RedDBError::Query(format!(
-                "local backend returned embedding[{idx}] of length {} but model '{name}' \
+        crate::bail_if!(
+            row.len() != descriptor.dimensions as usize,
+            Query,
+            "local backend returned embedding[{idx}] of length {} but model '{name}' \
                  was registered with dimensions={}",
-                row.len(),
-                descriptor.dimensions
-            )));
-        }
+            row.len(),
+            descriptor.dimensions
+        );
     }
-
     Ok(LocalEmbeddingResponse {
         provider: PROVIDER_LOCAL,
         name: descriptor.name,
@@ -322,33 +301,34 @@ fn read_model_descriptor(db: &RedDB, name: &str) -> RedDBResult<ModelDescriptor>
     let raw = match db.get_kv(RED_CONFIG_COLLECTION, &key) {
         Some((Value::Text(text), _)) => text.to_string(),
         Some(_) => {
-            return Err(RedDBError::Query(format!(
+            crate::bail!(
+                Query,
                 "local model registry entry for '{name}' is not a JSON text payload"
-            )));
+            );
         }
         None => {
-            return Err(RedDBError::NotFound(format!(
+            crate::bail!(
+                NotFound,
                 "local model '{name}' is not registered; POST /ai/models to register it first"
-            )));
+            );
         }
     };
     let parsed = parse_json(&raw).map_err(|err| {
-        RedDBError::Query(format!(
+        crate::err!(
+            Query,
             "local model registry entry for '{name}' is corrupted: {err}"
-        ))
+        )
     })?;
     let value = JsonValue::from(parsed);
     let object = value
         .as_object()
-        .ok_or_else(|| RedDBError::Query(format!("model entry for '{name}' is not an object")))?;
-
+        .ok_or_else(|| crate::err!(Query, "model entry for '{name}' is not an object"))?;
     let pick = |key: &str| -> Option<String> {
         object
             .get(key)
             .and_then(JsonValue::as_str)
             .map(str::to_string)
     };
-
     let provider = pick("provider").unwrap_or_else(|| PROVIDER_LOCAL.to_string());
     let source = pick("source").unwrap_or_default();
     let revision = pick("revision").unwrap_or_default();
@@ -358,15 +338,13 @@ fn read_model_descriptor(db: &RedDB, name: &str) -> RedDBResult<ModelDescriptor>
     let dimensions = object
         .get("dimensions")
         .and_then(JsonValue::as_u64)
-        .ok_or_else(|| {
-            RedDBError::Query(format!("model entry for '{name}' is missing 'dimensions'"))
-        })? as u32;
+        .ok_or_else(|| crate::err!(Query, "model entry for '{name}' is missing 'dimensions'"))?
+        as u32;
     let pull_policy = normalize_stored_pull_policy(
         pick("pull_policy")
             .as_deref()
             .unwrap_or(PULL_POLICY_IF_MISSING),
     );
-
     Ok(ModelDescriptor {
         name: pick("name").unwrap_or_else(|| name.to_string()),
         provider,
@@ -383,29 +361,24 @@ fn read_model_descriptor(db: &RedDB, name: &str) -> RedDBResult<ModelDescriptor>
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn deterministic_fake_is_pure_and_correct_length() {
         let backend = DeterministicFakeBackend;
         let req = LocalEmbeddingRequest {
-            name: "mini".to_string(),
-            source: "sentence-transformers/all-MiniLM-L6-v2".to_string(),
-            revision: "main".to_string(),
-            engine: "candle".to_string(),
+            name: "mini".into(),
+            source: "sentence-transformers/all-MiniLM-L6-v2".into(),
+            revision: "main".into(),
+            engine: "candle".into(),
             dimensions: 16,
             inputs: vec!["hello".to_string(), "world".to_string()],
         };
-        let a = backend.embed(&req).expect("embed");
-        let b = backend.embed(&req).expect("embed twice");
-        assert_eq!(a, b, "deterministic backend must be pure");
+        let a = backend.embed(&req).expect("");
+        let b = backend.embed(&req).expect("");
+        assert_eq!(a, b);
         assert_eq!(a.len(), 2);
         assert!(a.iter().all(|v| v.len() == 16));
-        assert_ne!(
-            a[0], a[1],
-            "different inputs must produce different vectors"
-        );
+        assert_ne!(a[0], a[1]);
     }
-
     #[test]
     fn deterministic_fake_changes_with_model_name() {
         let backend = DeterministicFakeBackend;

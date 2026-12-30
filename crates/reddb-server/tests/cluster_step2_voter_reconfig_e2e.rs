@@ -1,24 +1,3 @@
-//! Wave 2 — Step 2 PR 3 end-to-end crash/kill verification:
-//! 1. Learner catch-up gating (`LearnerNotCaughtUp`), single-step voter add/remove
-//!    (`+1` / `-1`), HTTP `/cluster/voters*` + `/v1/{ops,admin}/cluster/voters*`
-//!    contracts (200 & 409), and full cluster restart restoring persisted voter
-//!    membership from `FileControlPlaneLog`.
-//! 2. Raft Joint Consensus leader kill between Phase 1 (`C_old,new`) and Phase 2
-//!    (`C_new`): surviving leader auto-finalizes `C_old,new -> C_new`, and killing
-//!    the replaced voter proves `(n1, n2, n4)` retains control-plane quorum and
-//!    data writes.
-//! 3. Leader self-replacement via Joint Consensus (`(n1, n2, n3) -> (n2, n3, n4)`):
-//!    current leader `n1` commits `C_new`, steps down cleanly, and `(n2, n3, n4)`
-//!    elects a new leader that continues commits & quorum writes.
-//! 4. Concurrent reconfiguration rejection (`ConcurrentReconfigInFlight`) during
-//!    `JointPendingCommit` and `JointCommitted`, plus live `WitnessGrpcServer`
-//!    participating in quorum without ever winning leader election (and ADR 0089
-//!    regional survival assessment via `GET /cluster/voters`).
-//! 5. Full 3-zone RF=3 regional member replacement drill (`join -> replace voter ->
-//!    drain -> remove -> kill & restart all surviving nodes`) verifying stable
-//!    durable identity tags, RF=3 across `{z1, z2, z3}`, 100% key+value parity,
-//!    and continued quorum writes.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -348,7 +327,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
             addrs,
         );
     }
-
     let mut cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -365,19 +343,16 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(level) = params.spread_key {
         cluster_cfg = cluster_cfg.with_spread_key(level);
     }
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("build per-node tokio runtime");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("attach runtime");
-
     let auth_store = Arc::new(AuthStore::new(AuthConfig {
         enabled: false,
         require_auth: false,
@@ -392,12 +367,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -434,7 +407,6 @@ async fn boot_witness_node(
     .with_mode(SupervisorMode::ShardedCluster)
     .with_timings(40, 360, 80, 2_500, 2_200);
     sup_cfg.failure_domains = failure_domains;
-
     let supervisor = SupervisorNode::new_witness(&state_dir, sup_cfg).expect("boot witness");
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -452,7 +424,6 @@ async fn boot_witness_node(
     let grpc_task = node_handle.spawn(async move {
         let _ = witness_server.serve_on(listener).await;
     });
-
     LiveWitnessNode {
         state_dir,
         supervisor,
@@ -579,7 +550,6 @@ async fn boot_zoned_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
         let (listener, port) = bind_free_tcp();
@@ -591,7 +561,6 @@ async fn boot_zoned_cluster(
         domains.insert((*node_id).to_owned(), fd);
         listeners.push(((*node_id).to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -615,7 +584,6 @@ async fn boot_zoned_cluster(
         .await;
         nodes.push(node);
     }
-
     let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("peer count");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
@@ -641,7 +609,6 @@ async fn boot_and_join_non_voting_learner(
     let peer =
         ClusterPeerInfo::data(node_id, grpc_addr, "", "").with_failure_domains(fd.as_map().clone());
     domains.insert(node_id.to_owned(), fd);
-
     let initial_voters = voters_from_peers(seed_peers, domains);
     let learner_node = boot_single_node(NodeBootParams {
         cluster_id: cluster_id.to_owned(),
@@ -665,7 +632,6 @@ async fn boot_and_join_non_voting_learner(
         !learner_node.supervisor.is_voter(node_id),
         "newly booted learner {node_id} must start non-voting before promotion"
     );
-
     let leader = find_leader(existing_nodes);
     leader
         .coordinator
@@ -673,7 +639,6 @@ async fn boot_and_join_non_voting_learner(
         .await
         .expect("join learner member");
     existing_nodes.push(learner_node);
-
     let leader_ref = find_leader(existing_nodes);
     wait_for_learner_caught_up(leader_ref, node_id).await;
     let sync_deadline = Instant::now() + Duration::from_secs(8);
@@ -707,7 +672,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
         15_000,
     )
     .await;
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, "CREATE TABLE items (id INT PRIMARY KEY, label TEXT)")
@@ -722,8 +686,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
     })
     .await
     .expect("join seed writes");
-
-    // Join node-4 as a non-voting learner, then kill it so it falls behind on FileControlPlaneLog.
     let (_peer4, port4) = boot_and_join_non_voting_learner(
         dir.path(),
         "step2-voter-single-step",
@@ -738,7 +700,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
         15_000,
     )
     .await;
-
     let node4_idx = nodes
         .iter()
         .position(|n| n.node_id == "node-4")
@@ -746,8 +707,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
     let dead_node4 = nodes.remove(node4_idx);
     let node4_path = dead_node4.db_path.clone();
     dead_node4.kill_and_release().await;
-
-    // Wait until leader observes node-4 unreachable (clears peer_control_match_index).
     let lag_deadline = Instant::now() + Duration::from_secs(6);
     while Instant::now() < lag_deadline {
         if find_leader(&nodes)
@@ -759,8 +718,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-
-    // 1. Lagging learner promotion MUST fail closed with LearnerNotCaughtUp (both API & HTTP 409).
     let leader_coord = Arc::clone(&find_leader(&nodes).coordinator);
     let err_lag = leader_coord
         .add_voter("node-4")
@@ -771,7 +728,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
         "expected LearnerNotCaughtUp, got: {err_lag}"
     );
     drop(leader_coord);
-
     let (st_lag, body_lag) = http_request_once(
         find_leader(&nodes).runtime.clone(),
         "POST",
@@ -784,8 +740,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
         body_lag.contains("LearnerNotCaughtUp"),
         "HTTP 409 body must name LearnerNotCaughtUp: {body_lag}"
     );
-
-    // 2. Restart node-4 and wait for it to catch up on FileControlPlaneLog.
     let listener4 = bind_tcp_with_retry(port4).await;
     let restarted_node4 = boot_single_node(NodeBootParams {
         cluster_id: "step2-voter-single-step".to_owned(),
@@ -807,8 +761,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
     .await;
     nodes.push(restarted_node4);
     wait_for_learner_caught_up(find_leader(&nodes), "node-4").await;
-
-    // Strict odd-voter policy rejects 3 -> 4 even voter count with HTTP 409.
     let (st_even, body_even) = http_request_once(
         find_leader(&nodes).runtime.clone(),
         "POST",
@@ -824,8 +776,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
         body_even.contains("EvenVoterCount"),
         "expected EvenVoterCount: {body_even}"
     );
-
-    // 3. Single-step add (+1 -> 4 voters) then remove (-1 -> 3 voters) via HTTP routes.
     let (st_add, body_add) = http_request_once(
         find_leader(&nodes).runtime.clone(),
         "POST",
@@ -854,15 +804,12 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
         "",
     )
     .await;
-
     assert_eq!(st_add, 200, "add_voter failed: {body_add}");
     assert_eq!(st_rm, 200, "remove_voter failed: {body_rm}");
     assert_eq!(st_get, 200, "GET /cluster/voters failed: {body_get}");
     assert_eq!(st_v1_get, 200, "GET /v1/ops/cluster/voters failed");
-
     let expected_voters = id_set(&["node-1", "node-2", "node-4"]);
     wait_for_voter_set(&nodes, &expected_voters, VoterReconfigPhase::Stable).await;
-
     let status_json: serde_json::Value =
         serde_json::from_str(&body_get).expect("parse voter status json");
     assert_eq!(status_json["phase"].as_str(), Some("Stable"));
@@ -871,15 +818,12 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
         Some(true),
         "3-region data voters must survive any single-region loss: {status_json}"
     );
-
-    // 4. Full cluster restart of all nodes from disk -> persisted voter set restores cleanly!
     let mut saved = Vec::new();
     for node in nodes {
         let info = (node.node_id.clone(), node.grpc_port, node.db_path.clone());
         node.kill_and_release().await;
         saved.push(info);
     }
-
     let mut restarted = Vec::with_capacity(saved.len());
     for (node_id, port, db_path) in saved {
         let listener = bind_tcp_with_retry(port).await;
@@ -916,7 +860,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
             node.node_id
         );
     }
-
     let elect_deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < elect_deadline {
         if restarted
@@ -931,7 +874,6 @@ async fn step2_voter_learner_catchup_gate_and_single_step_reconfig_survives_rest
         restarted.iter().any(|n| n.supervisor.is_control_leader()),
         "restarted cluster must elect a control leader from persisted voters"
     );
-
     for node in restarted {
         node.kill_and_release().await;
     }
@@ -955,7 +897,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
         1_200,
     )
     .await;
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(&rt0, "CREATE TABLE orders (id INT PRIMARY KEY, label TEXT)")
@@ -970,7 +911,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
     })
     .await
     .expect("join seed writes");
-
     let (_peer4, _port4) = boot_and_join_non_voting_learner(
         dir.path(),
         "step2-voter-joint-kill",
@@ -985,8 +925,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
         1_200,
     )
     .await;
-
-    // Replace (node-1, node-2, node-3) -> (node-1, node-2, node-4).
     let leader_idx = nodes
         .iter()
         .position(|n| n.supervisor.is_control_leader())
@@ -1003,8 +941,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
         .map(str::to_owned)
         .collect();
     target_voters.insert("node-4".to_owned());
-
-    // 1. Commit Phase 1 (C_old,new) ONLY on the current leader, pausing before Phase 2.
     let phase1 = nodes[leader_idx]
         .coordinator
         .replace_voters_joint_phase1(target_voters.clone())
@@ -1015,18 +951,12 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
         matches!(phase1.active_config, VoterConfig::Joint { .. }),
         "Phase 1 must leave active_config in VoterConfig::Joint"
     );
-
     let joint_union = id_set(&["node-1", "node-2", "node-3", "node-4"]);
     wait_for_voter_set(&nodes, &joint_union, VoterReconfigPhase::JointCommitted).await;
-
-    // 2. Kill the leader immediately after Phase 1 commits and before Phase 2!
     let killed_leader = nodes.remove(leader_idx);
     let killed_port = killed_leader.grpc_port;
     let killed_path = killed_leader.db_path.clone();
     killed_leader.kill_and_release().await;
-
-    // 3. Surviving nodes MUST elect a leader under Joint Consensus and auto-finalize
-    //    `C_old,new -> C_new` without manual intervention!
     let finalize_deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < finalize_deadline {
         let finalized_on_survivors = nodes
@@ -1050,7 +980,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-
     for n in nodes.iter().filter(|n| target_voters.contains(&n.node_id)) {
         let snap = n
             .supervisor
@@ -1069,16 +998,12 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
             n.node_id
         );
     }
-
-    // 4. Kill the replaced old voter (`replaced_id`). Even while the killed Phase-1 leader
-    //    is still down, the remaining 2 of 3 C_new voters hold control-plane quorum!
     let old_idx = nodes
         .iter()
         .position(|n| n.node_id == replaced_id)
         .expect("replaced voter present");
     let dead_old = nodes.remove(old_idx);
     dead_old.kill_and_release().await;
-
     let cp_reply = find_leader(&nodes)
         .supervisor
         .propose_to_leader(
@@ -1091,9 +1016,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
         cp_reply.committed,
         "2-of-3 surviving C_new voters must keep quorum after killing {replaced_id}: {cp_reply:?}"
     );
-
-    // 5. Restart the killed Phase-1 leader (leaving `replaced_id` permanently killed)
-    //    and confirm the full C_new cluster serves quorum data writes cleanly!
     let listener_reborn = bind_tcp_with_retry(killed_port).await;
     let reborn_leader = boot_single_node(NodeBootParams {
         cluster_id: "step2-voter-joint-kill".to_owned(),
@@ -1116,9 +1038,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
     nodes.push(reborn_leader);
     wait_for_voter_set(&nodes, &target_voters, VoterReconfigPhase::Stable).await;
     wait_for_cluster_ready(&nodes, 2).await;
-
-    // Wait for automatic hot-mirror failover to evacuate ownership off killed `replaced_id`
-    // and for the restarted node's mirrors to finish reconciling.
     let coll_orders = CollectionId::new("orders").expect("orders coll");
     let fo_deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < fo_deadline {
@@ -1134,7 +1053,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     wait_for_data_ready(&nodes).await;
-
     let rt_write = find_leader(&nodes).runtime.clone();
     tokio::task::spawn_blocking(move || {
         for id in 10..=15i64 {
@@ -1146,7 +1064,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
     })
     .await
     .expect("join post-finalize writes");
-
     let rt_read = find_leader(&nodes).runtime.clone();
     let rows = tokio::task::spawn_blocking(move || read_all_rows(&rt_read, "orders"))
         .await
@@ -1156,7 +1073,6 @@ async fn step2_voter_joint_consensus_leader_kill_between_phase1_and_phase2_auto_
         15,
         "all 15 rows must be readable after recovery"
     );
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1180,7 +1096,6 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
         60_000,
     )
     .await;
-
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1198,7 +1113,6 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
     })
     .await
     .expect("join seed");
-
     let (_peer4, _port4) = boot_and_join_non_voting_learner(
         dir.path(),
         "step2-voter-self-replace",
@@ -1213,8 +1127,6 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
         60_000,
     )
     .await;
-
-    // Identify the current Supervisor leader (node-1) and replace it with node-4 via Joint.
     let old_leader_id = find_leader(&nodes).node_id.clone();
     let new_voters: BTreeSet<String> = ["node-1", "node-2", "node-3"]
         .into_iter()
@@ -1222,7 +1134,6 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
         .map(str::to_owned)
         .chain(std::iter::once("node-4".to_owned()))
         .collect();
-
     let report = find_leader(&nodes)
         .coordinator
         .replace_voters_joint(new_voters.clone())
@@ -1230,8 +1141,6 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
         .expect("leader self-replacement via Joint Consensus must succeed");
     assert_eq!(report.phase, VoterReconfigPhase::Stable);
     assert_eq!(report.active_config.active_voter_ids(), new_voters);
-
-    // 1. Old leader MUST step down cleanly and lose voter eligibility.
     let old_leader = nodes
         .iter()
         .find(|n| n.node_id == old_leader_id)
@@ -1244,8 +1153,6 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
         !old_leader.supervisor.is_voter(&old_leader_id),
         "replaced leader {old_leader_id} must no longer be a voter"
     );
-
-    // 2. Surviving C_new voters (node-2, node-3, node-4) MUST elect a new leader.
     let elect_deadline = Instant::now() + Duration::from_secs(15);
     let mut new_leader_id = None;
     while Instant::now() < elect_deadline {
@@ -1262,10 +1169,7 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
     let elected_id = new_leader_id.expect("C_new voters must elect a new Supervisor leader");
     assert_ne!(elected_id, old_leader_id);
     assert!(new_voters.contains(&elected_id));
-
     wait_for_voter_set(&nodes, &new_voters, VoterReconfigPhase::Stable).await;
-
-    // 3. New leader continues control-plane commits & quorum data writes cleanly.
     let rt_new = find_leader(&nodes).runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1288,7 +1192,6 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
     })
     .await
     .expect("join post-stepdown writes");
-
     let rt_read = find_leader(&nodes).runtime.clone();
     let (acc_rows, post_rows) = tokio::task::spawn_blocking(move || {
         (
@@ -1300,7 +1203,6 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
     .expect("join reads");
     assert_eq!(acc_rows.len(), 15);
     assert_eq!(post_rows.len(), 6);
-
     for node in nodes {
         node.kill_and_release().await;
     }
@@ -1309,10 +1211,6 @@ async fn step2_voter_leader_self_replacement_steps_down_cleanly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
     let dir = tempfile::tempdir().expect("tempdir");
-
-    // 1. Deterministic `JointPendingCommit` concurrent reconfig rejection proof:
-    //    when an uncommitted Joint config is in flight, a concurrent MembershipChange
-    //    proposal MUST be rejected fail-closed with `ConcurrentReconfigInFlight`.
     {
         let pending_rt = RedDBRuntime::with_options(RedDBOptions::persistent(
             dir.path().join("pending-leader.rdb"),
@@ -1331,7 +1229,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
         .with_mode(SupervisorMode::ShardedCluster);
         let pending_sup = SupervisorNode::new_data(pending_rt, pending_cfg);
         assert!(pending_sup.is_control_leader());
-
         let old_voters: BTreeMap<String, VoterMember> = [
             ("n1", VoterMember::data_voter("n1", "r1")),
             ("n2", VoterMember::data_voter("n2", "r2")),
@@ -1358,7 +1255,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
             peer_addrs: BTreeMap::new(),
         };
         let joint_payload = serde_json::to_vec(&joint_entry).expect("serialize joint");
-        // Seed uncommitted index 1 (commit_index = 0) into FileControlPlaneLog and hydrate.
         let hb = pending_sup.handle_heartbeat(SupervisorHeartbeatRequest {
             leader_id: "n1".into(),
             leader_addr: "http://127.0.0.1:59101".into(),
@@ -1378,7 +1274,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
             .expect("pending snapshot");
         assert_eq!(snap.phase, VoterReconfigPhase::JointPendingCommit);
         assert!(snap.committed_index < snap.config_index);
-
         let concurrent_rm = VoterReconfigLogEntry {
             config: VoterConfig::Single(
                 old_voters
@@ -1405,21 +1300,15 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
             reply.error
         );
     }
-
-    // 2. Live 2-data + 1-witness cluster: verify witness participates in quorum,
-    //    never wins election, concurrent reconfig returns HTTP 409 during JointCommitted,
-    //    and GET /cluster/voters reports ADR 0089 regional survival halt on data-region loss.
     let (l1, p1) = bind_free_tcp();
     let (l2, p2) = bind_free_tcp();
     let (lw, pw) = bind_free_tcp();
-
     let fd1 =
         FailureDomainMap::parse_member_spec("region=us-east,zone=z1,host=h1,disk=d1").expect("fd1");
     let fd2 =
         FailureDomainMap::parse_member_spec("region=eu-west,zone=z2,host=h2,disk=d2").expect("fd2");
     let fdw = FailureDomainMap::parse_member_spec("region=ap-south,zone=z3,host=hw,disk=dw")
         .expect("fdw");
-
     let initial_peers = vec![
         ClusterPeerInfo::data("node-1", format!("http://127.0.0.1:{p1}"), "", "")
             .with_failure_domains(fd1.as_map().clone()),
@@ -1432,7 +1321,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
     domains.insert("node-1".to_owned(), fd1);
     domains.insert("node-2".to_owned(), fd2);
     domains.insert("witness-1".to_owned(), fdw.clone());
-
     let witness = boot_witness_node(
         dir.path().join("witness-1"),
         "step2-witness-quorum",
@@ -1446,7 +1334,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
     assert!(!witness.supervisor.boots_data_plane());
     assert!(witness.supervisor.is_voter("witness-1"));
     assert!(!witness.supervisor.is_electable_voter("witness-1"));
-
     let mut data_nodes = Vec::new();
     for (node_id, port, listener) in [("node-1", p1, l1), ("node-2", p2, l2)] {
         let node = boot_single_node(NodeBootParams {
@@ -1470,8 +1357,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
         data_nodes.push(node);
     }
     wait_for_cluster_ready(&data_nodes, 2).await;
-
-    // Witness MUST NEVER stand for election and data voters MUST refuse votes to a witness.
     assert_eq!(
         witness.supervisor.run_election_round().await,
         ElectionOutcome::NotElectable
@@ -1488,9 +1373,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
             });
     assert!(!witness_vote_refused.granted);
     assert_eq!(witness_vote_refused.refusal_reason, "not_voter");
-
-    // Verify ADR 0089 regional survival via GET /cluster/voters: losing a data region in
-    // 2-data + 1-witness retains voting quorum YET halts strict writes (only 1 data region left).
     let (st_voters, body_voters) = http_request_once(
         find_leader(&data_nodes).runtime.clone(),
         "GET",
@@ -1516,8 +1398,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
             .as_u64(),
         Some(1)
     );
-
-    // Join node-3, enter JointCommitted via Phase 1, verify concurrent reconfig returns 409.
     let (_peer3, _port3) = boot_and_join_non_voting_learner(
         dir.path(),
         "step2-witness-quorum",
@@ -1532,7 +1412,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
         60_000,
     )
     .await;
-
     let target_with_n3 = id_set(&["node-1", "node-2", "node-3"]);
     let phase1 = find_leader(&data_nodes)
         .coordinator
@@ -1540,7 +1419,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
         .await
         .expect("enter JointCommitted");
     assert_eq!(phase1.phase, VoterReconfigPhase::JointCommitted);
-
     let (st_conflict, body_conflict) = http_request_once(
         find_leader(&data_nodes).runtime.clone(),
         "POST",
@@ -1556,9 +1434,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
         body_conflict.contains("ConcurrentReconfigInFlight"),
         "expected ConcurrentReconfigInFlight in 409 body: {body_conflict}"
     );
-
-    // Finalize Phase 2 to {node-1, node-2, node-3}, then replace node-3 back with witness-1
-    // so witness-1 participates in live failover quorum.
     find_leader(&data_nodes)
         .coordinator
         .finalize_joint_voters()
@@ -1587,23 +1462,17 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-
-    // Kill leader node-1 and node-3: ONLY node-2 (Data) + witness-1 (Witness) remain!
     let n3_idx = data_nodes
         .iter()
         .position(|n| n.node_id == "node-3")
         .expect("node-3 present");
     data_nodes.remove(n3_idx).kill_and_release().await;
-
     let leader_idx = data_nodes
         .iter()
         .position(|n| n.supervisor.is_control_leader())
         .expect("leader present");
     let killed_id = data_nodes[leader_idx].node_id.clone();
     data_nodes.remove(leader_idx).kill_and_release().await;
-
-    // Surviving single data node MUST win election using witness-1's vote (2/3 quorum),
-    // and witness-1 MUST NEVER become leader or create any `.rdb` data file!
     let survivor = &data_nodes[0];
     assert_ne!(survivor.node_id, killed_id);
     let elect_deadline = Instant::now() + Duration::from_secs(12);
@@ -1623,7 +1492,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
         !witness.supervisor.is_control_leader(),
         "witness-1 must NEVER become control leader"
     );
-
     let cp_reply = survivor
         .supervisor
         .propose_to_leader(
@@ -1636,7 +1504,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
         cp_reply.committed,
         "2-of-3 data+witness quorum must commit control-plane entries: {cp_reply:?}"
     );
-
     let witness_has_rdb = std::fs::read_dir(&witness.state_dir)
         .expect("read witness dir")
         .filter_map(Result::ok)
@@ -1645,7 +1512,6 @@ async fn step2_voter_concurrent_reconfig_and_witness_leader_refusal() {
         !witness_has_rdb,
         "witness node must never create a .rdb data file"
     );
-
     witness.kill_and_release().await;
     for node in data_nodes {
         node.kill_and_release().await;
@@ -1670,15 +1536,12 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
         15_000,
     )
     .await;
-
     let mut original_tags: BTreeMap<String, u16> = BTreeMap::new();
     for node in &nodes {
         let tag = node.coordinator.effective_entity_id_node_tag();
         assert!(tag >= 1, "entity_id_node_tag must be non-zero");
         original_tags.insert(node.node_id.clone(), tag);
     }
-
-    // 1. Create RF=3 zoned table `orders` and seed 18 deterministic rows.
     let mut expected_rows = BTreeMap::new();
     for id in 1..=18i64 {
         expected_rows.insert(id, format!("pre-{id}"));
@@ -1697,8 +1560,6 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
     })
     .await
     .expect("join seed writes");
-
-    // 2. Join replacement node-4 in zone z3.
     let (_peer4, _port4) = boot_and_join_non_voting_learner(
         dir.path(),
         "step2-full-drill-cluster",
@@ -1721,8 +1582,6 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
         .effective_entity_id_node_tag();
     assert!(node4_tag >= 1);
     original_tags.insert("node-4".to_owned(), node4_tag);
-
-    // 3. Replace voter node-3 -> node-4 via Raft Joint Consensus.
     let target_voters = id_set(&["node-1", "node-2", "node-4"]);
     let reconfig = find_leader(&nodes)
         .coordinator
@@ -1732,8 +1591,6 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
     assert_eq!(reconfig.phase, VoterReconfigPhase::Stable);
     assert_eq!(reconfig.active_config.active_voter_ids(), target_voters);
     wait_for_voter_set(&nodes, &target_voters, VoterReconfigPhase::Stable).await;
-
-    // 4. Drain node-3 and remove it cleanly with zero RF drop.
     let drain_report = find_leader(&nodes)
         .coordinator
         .drain_member("node-3")
@@ -1742,7 +1599,6 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
     assert!(drain_report.status.owned_ranges.is_empty());
     assert!(drain_report.status.replicated_ranges.is_empty());
     assert!(drain_report.status.removable);
-
     let survivor_coord = Arc::clone(
         &nodes
             .iter()
@@ -1755,15 +1611,12 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
         .await
         .expect("remove drained node-3");
     drop(survivor_coord);
-
     let node3_idx = nodes
         .iter()
         .position(|n| n.node_id == "node-3")
         .expect("node-3 present");
     nodes.remove(node3_idx).kill_and_release().await;
     wait_for_cluster_ready(&nodes, 2).await;
-
-    // Write mid-drill rows on {node-1, node-2, node-4} before killing & restarting all survivors.
     for id in 19..=24i64 {
         expected_rows.insert(id, format!("mid-{id}"));
     }
@@ -1779,15 +1632,12 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
     })
     .await
     .expect("join mid-drill writes");
-
-    // 5. Kill & restart ALL surviving nodes (node-1, node-2, node-4) from disk!
     let mut survivors_info = Vec::new();
     for node in nodes {
         let info = (node.node_id.clone(), node.grpc_port, node.db_path.clone());
         node.kill_and_release().await;
         survivors_info.push(info);
     }
-
     let mut restarted = Vec::with_capacity(survivors_info.len());
     for (node_id, port, db_path) in survivors_info {
         let listener = bind_tcp_with_retry(port).await;
@@ -1814,8 +1664,6 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
     wait_for_voter_set(&restarted, &target_voters, VoterReconfigPhase::Stable).await;
     wait_for_cluster_ready(&restarted, 2).await;
     wait_for_data_ready(&restarted).await;
-
-    // 6. Verify stable identity tags, persisted voter set, and RF=3 placement across {z1, z2, z3}.
     for node in &restarted {
         node.coordinator.sync_from_supervisor_log();
         assert_eq!(
@@ -1840,7 +1688,6 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
             node.node_id
         );
     }
-
     let expected_zones = id_set(&["z1", "z2", "z3"]);
     let coll_id = CollectionId::new("orders").expect("orders coll");
     let snap = find_leader(&restarted).coordinator.catalog_snapshot();
@@ -1877,8 +1724,6 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
             "every RF=3 range must span {{z1, z2, z3}}"
         );
     }
-
-    // 7. Verify continued quorum writes and 100% key+value parity across all 30 rows.
     for id in 25..=30i64 {
         expected_rows.insert(id, format!("post-{id}"));
     }
@@ -1893,7 +1738,6 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
     })
     .await
     .expect("join post-restart writes");
-
     let rt_read = find_leader(&restarted).runtime.clone();
     let observed = tokio::task::spawn_blocking(move || read_all_rows(&rt_read, "orders"))
         .await
@@ -1902,7 +1746,6 @@ async fn step2_full_regional_member_replacement_drill_survives_kill_restart() {
         observed, expected_rows,
         "100% key+value parity must hold across voter replacement, drain, removal, and kill/restart"
     );
-
     for node in restarted {
         node.kill_and_release().await;
     }

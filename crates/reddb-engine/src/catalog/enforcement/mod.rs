@@ -94,7 +94,6 @@ impl<'a> CollectionContractEnforcer<'a> {
     pub fn new(contract: &'a CollectionContract) -> Self {
         Self { contract }
     }
-
     pub fn normalize_insert_at(
         &self,
         fields: Vec<(String, Value)>,
@@ -108,7 +107,6 @@ impl<'a> CollectionContractEnforcer<'a> {
             now_ms,
         )
     }
-
     pub fn ensure_model(
         &self,
         requested_model: crate::catalog::CollectionModel,
@@ -134,7 +132,6 @@ impl<'a> CollectionContractEnforcer<'a> {
             collection_model_name(requested_model)
         )))
     }
-
     pub fn ensure_vector_dimension(&self, actual_dimension: usize) -> ContractResult<()> {
         let Some(expected_dimension) = self.contract.vector_dimension else {
             return Ok(());
@@ -147,7 +144,6 @@ impl<'a> CollectionContractEnforcer<'a> {
             self.contract.name
         )))
     }
-
     pub fn ensure_assigned_vector(&self, column: &str, value: &Value) -> ContractResult<()> {
         if !matches!(
             value,
@@ -163,7 +159,6 @@ impl<'a> CollectionContractEnforcer<'a> {
             None => Ok(()),
         }
     }
-
     pub fn normalize_update_at(
         &self,
         fields: Vec<(String, Value)>,
@@ -177,24 +172,20 @@ impl<'a> CollectionContractEnforcer<'a> {
             now_ms,
         )
     }
-
     pub fn default_ttl_metadata(
         &self,
         metadata: &[(String, MetadataValue)],
     ) -> Option<(String, MetadataValue)> {
         default_ttl_metadata(self.contract.default_ttl_ms, metadata)
     }
-
     pub fn default_ttl_plan(&self) -> DefaultTtlPlan {
         DefaultTtlPlan {
             ttl_ms: self.contract.default_ttl_ms,
         }
     }
-
     pub fn enforce_batch_uniqueness(&self, rows: &[Vec<(String, Value)>]) -> ContractResult<()> {
         enforce_row_batch_uniqueness_for_contract(self.contract, &self.contract.name, rows)
     }
-
     pub fn enforce_uniqueness(
         &self,
         fields: &[(String, Value)],
@@ -209,7 +200,6 @@ impl<'a> CollectionContractEnforcer<'a> {
             exclude_id,
         )
     }
-
     pub fn row_update_plan(&self) -> ContractResult<RowUpdateContractPlan> {
         build_row_update_contract_plan_for_contract(self.contract)
     }
@@ -222,7 +212,6 @@ fn default_ttl_metadata(
     if has_internal_ttl_metadata(metadata) {
         return None;
     }
-
     default_ttl_ms.map(|ttl| {
         (
             "_ttl_ms".to_string(),
@@ -354,14 +343,12 @@ impl<'a> InsertNormalizer<'a> {
             default_time_ms,
         }))
     }
-
     pub fn keep_vector_lengths(mut self) -> Self {
         for column in &mut self.resolved_columns {
             column.vector_dimension = None;
         }
         self
     }
-
     fn stored_columns(
         &self,
         names: &[String],
@@ -387,7 +374,6 @@ impl<'a> InsertNormalizer<'a> {
         }
         (found == names.len()).then_some(stored)
     }
-
     pub fn stored_column_names(&self, names: &[String]) -> Option<Vec<String>> {
         let stored = self.stored_columns(names)?;
         Some(
@@ -397,7 +383,6 @@ impl<'a> InsertNormalizer<'a> {
                 .collect(),
         )
     }
-
     pub fn complete_columnar_rows(
         &self,
         names: &[String],
@@ -432,7 +417,6 @@ impl<'a> InsertNormalizer<'a> {
         }
         Ok(Some(columns))
     }
-
     pub fn normalize_columnar_batch(
         &self,
         schema: &[String],
@@ -479,7 +463,6 @@ impl<'a> InsertNormalizer<'a> {
         }
         Ok(true)
     }
-
     pub fn normalize(
         &self,
         mut fields: Vec<(String, Value)>,
@@ -513,7 +496,6 @@ impl<'a> InsertNormalizer<'a> {
             )?;
             return Ok(fields);
         }
-
         if matches!(
             self.contract.schema_mode,
             crate::catalog::SchemaMode::Strict
@@ -531,7 +513,6 @@ impl<'a> InsertNormalizer<'a> {
                 )));
             }
         }
-
         let mut provided: std::collections::HashMap<String, Value> =
             std::collections::HashMap::with_capacity(fields.len());
         let mut extras: Vec<(String, Value)> = Vec::new();
@@ -542,7 +523,6 @@ impl<'a> InsertNormalizer<'a> {
                 extras.push((name, value));
             }
         }
-
         let mut normalized = Vec::with_capacity(self.resolved_columns.len() + extras.len());
         for column in &self.resolved_columns {
             if self.generated_names.contains(column.name.as_str()) {
@@ -627,12 +607,10 @@ pub fn normalize_row_fields_for_contract_with_default_time(
             }
         }
     }
-
     let mut provided = std::collections::BTreeMap::new();
     for (name, value) in &fields {
         provided.insert(name.clone(), value.clone());
     }
-
     let resolved_columns = resolved_contract_columns(contract)?;
     let declared_names: std::collections::BTreeSet<String> = resolved_columns
         .iter()
@@ -659,7 +637,6 @@ pub fn normalize_row_fields_for_contract_with_default_time(
         .filter(|column| column.generated.is_some())
         .map(|column| column.name.as_str())
         .collect();
-
     for column in &resolved_columns {
         if generated_names.contains(column.name.as_str()) {
             provided.remove(&column.name);
@@ -713,13 +690,11 @@ pub fn normalize_row_fields_for_contract_with_default_time(
             }
         }
     }
-
     for (name, value) in fields {
         if !declared_names.contains(&name) {
             normalized.push((name, value));
         }
     }
-
     expressions::apply_contract_expressions(contract, &resolved_columns, &mut normalized)?;
     Ok(normalized)
 }
@@ -755,7 +730,6 @@ pub fn find_row_uniqueness_conflict_for_contract(
     if !contract.declared_model.is_table() {
         return Ok(None);
     }
-
     let mut rules = resolved_uniqueness_rules(contract);
     if rules.is_empty() {
         return Ok(None);
@@ -770,13 +744,10 @@ pub fn find_row_uniqueness_conflict_for_contract(
             )));
         }
     }
-
     let input_fields: std::collections::BTreeMap<String, Value> = fields.iter().cloned().collect();
-
     for rule in &rules {
         let mut expected_signatures = Vec::new();
         let mut skip_rule = false;
-
         for column in &rule.columns {
             match input_fields.get(column) {
                 Some(Value::Null) | None if rule.primary_key => {
@@ -794,16 +765,13 @@ pub fn find_row_uniqueness_conflict_for_contract(
                 }
             }
         }
-
         if skip_rule {
             continue;
         }
-
         for existing in existing_rows {
             if exclude_id.is_some_and(|id| id == existing.id) {
                 continue;
             }
-
             let duplicate = expected_signatures.iter().all(|(column, expected)| {
                 existing
                     .fields
@@ -811,7 +779,6 @@ pub fn find_row_uniqueness_conflict_for_contract(
                     .map(|value| value_signature(value) == *expected)
                     .unwrap_or(false)
             });
-
             if duplicate {
                 return Ok(Some(UniquenessConflict {
                     rule: rule.clone(),
@@ -820,7 +787,6 @@ pub fn find_row_uniqueness_conflict_for_contract(
             }
         }
     }
-
     Ok(None)
 }
 
@@ -856,18 +822,15 @@ pub fn enforce_row_batch_uniqueness_for_contract(
     if !contract.declared_model.is_table() {
         return Ok(());
     }
-
     let rules = resolved_uniqueness_rules(contract);
     if rules.is_empty() {
         return Ok(());
     }
-
     for rule in &rules {
         let mut seen = std::collections::HashMap::<String, usize>::new();
         for (row_index, fields) in rows.iter().enumerate() {
             let mut signatures = Vec::with_capacity(rule.columns.len());
             let mut skip_rule = false;
-
             for column in &rule.columns {
                 match fields
                     .iter()
@@ -888,11 +851,9 @@ pub fn enforce_row_batch_uniqueness_for_contract(
                     Some(value) => signatures.push(format!("{column}={}", value_signature(value))),
                 }
             }
-
             if skip_rule {
                 continue;
             }
-
             let signature = signatures.join("|");
             if let Some(previous_index) = seen.insert(signature, row_index) {
                 return Err(ContractError::Query(format!(
@@ -905,7 +866,6 @@ pub fn enforce_row_batch_uniqueness_for_contract(
             }
         }
     }
-
     Ok(())
 }
 
@@ -939,7 +899,6 @@ pub fn build_row_update_contract_plan_for_contract(
     } else {
         HashMap::new()
     };
-
     let unique_columns = if contract.declared_model.is_table() {
         resolved_uniqueness_rules(contract)
             .into_iter()
@@ -949,7 +908,6 @@ pub fn build_row_update_contract_plan_for_contract(
     } else {
         HashMap::new()
     };
-
     Ok(RowUpdateContractPlan {
         has_expressions: has_contract_expressions(contract),
         timestamps_enabled: contract.timestamps_enabled,
@@ -968,14 +926,12 @@ pub fn normalize_row_update_assignment_with_plan(
     let Some(plan) = row_contract_plan else {
         return Ok(value);
     };
-
     if plan.timestamps_enabled && (column == "created_at" || column == "updated_at") {
         return Err(ContractError::Query(format!(
             "collection '{}' manages '{}' automatically — do not set it in UPDATE",
             collection, column
         )));
     }
-
     if let Some(rule) = plan.declared_rules.get(column) {
         let rule = ResolvedColumnRule {
             name: rule.name.clone(),
@@ -1005,7 +961,6 @@ pub fn normalize_row_update_value_for_rule(
     let Some(rule) = row_rule else {
         return Ok(value);
     };
-
     let rule = ResolvedColumnRule {
         name: rule.name.clone(),
         data_type: rule.data_type,
@@ -1020,7 +975,6 @@ pub fn normalize_row_update_value_for_rule(
 
 pub fn resolved_uniqueness_rules(contract: &CollectionContract) -> Vec<UniquenessRule> {
     let mut rules = Vec::new();
-
     if let Some(table_def) = &contract.table_def {
         if !table_def.primary_key.is_empty() {
             rules.push(UniquenessRule {
@@ -1029,7 +983,6 @@ pub fn resolved_uniqueness_rules(contract: &CollectionContract) -> Vec<Uniquenes
                 primary_key: true,
             });
         }
-
         for constraint in &table_def.constraints {
             if matches!(
                 constraint.constraint_type,
@@ -1070,7 +1023,6 @@ pub fn resolved_uniqueness_rules(contract: &CollectionContract) -> Vec<Uniquenes
             }
         }
     }
-
     let mut dedup = std::collections::BTreeSet::new();
     rules
         .into_iter()
@@ -1144,7 +1096,6 @@ fn normalize_contract_value(
         }
         return Ok(Value::Null);
     }
-
     let target = column.data_type;
     if value_matches_declared_type(&value, target) {
         return Ok(value);
@@ -1179,14 +1130,12 @@ fn normalize_contract_value(
         }
         _ => {}
     }
-
     let Some(raw) = value_to_coercion_input(&value, target) else {
         return Err(ContractError::Query(format!(
             "column '{}' in collection '{}' requires type '{}' but value cannot be coerced",
             column.name, collection, column.data_type_name
         )));
     };
-
     coerce_contract_literal(collection, &column.name, column, &raw)
 }
 

@@ -51,7 +51,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             1,
         )?;
     }
-
     let mut rows = count_and_verify(&database)?;
     if rows != MEASUREMENTS && !rows.is_multiple_of(INSERT_BATCH) {
         return Err(format!("recovery exposed a partial SQL batch at row {rows}").into());
@@ -76,7 +75,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             report_heap("ingest")?;
         }
     }
-
     let recovered = count_and_verify(&database)?;
     if recovered != MEASUREMENTS {
         return Err(format!("expected {MEASUREMENTS} rows, recovered {recovered}").into());
@@ -252,7 +250,6 @@ fn provision_database_file() -> io::Result<(FixedCapacityFile, FixedFileState)> 
         println!("REDB_MCU_PROVISION capacity_bytes={capacity}");
         zero_file(path, capacity)?;
     }
-
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let capacity = file.metadata()?.len();
     let state = inspect_state(&mut file)?;

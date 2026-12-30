@@ -1,47 +1,23 @@
 #!/usr/bin/env bash
-# PLAN.md B1 — cold-start P95 driver.
-#
-# Runs the cold_start_bench example across:
-#   - sizes:     100 MB / 1 GB / 5 GB  (override via COLD_START_SIZES)
-#   - scenarios: warm / cold_remote    (override via COLD_START_SCENARIOS)
-#
-# Aggregates JSON output into bench/cold-start-baseline.md.
-#
-# Targets per PLAN.md B1:
-#   <2s P95 with volume present (warm)
-#   <10s P95 from empty volume + remote (1 GB DB, cold_remote)
-#
-# Examples:
-#   ./scripts/cold-start-bench.sh
-#   COLD_START_SIZES="100 1024" ./scripts/cold-start-bench.sh
-#   COLD_START_SCENARIOS="warm" COLD_START_ITERS=50 ./scripts/cold-start-bench.sh
-
 set -euo pipefail
-
 cd "$(dirname "$0")/.."
-
 SIZES="${COLD_START_SIZES:-100 1024 5120}"
 SCENARIOS="${COLD_START_SCENARIOS:-warm cold_remote}"
 ITERS="${COLD_START_ITERS:-20}"
 WARMUP="${COLD_START_WARMUP:-2}"
-
 OUT_DIR=bench
 mkdir -p "$OUT_DIR"
 RAW_LOG="$OUT_DIR/cold-start-raw.jsonl"
 SUMMARY="$OUT_DIR/cold-start-baseline.md"
 : > "$RAW_LOG"
-
-# Honour CARGO_TARGET_DIR / [build] target-dir / ~/.cargo/config.toml.
 TARGET_DIR=$(cargo metadata --no-deps --format-version 1 \
   | python3 -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')
 BIN="$TARGET_DIR/release/examples/cold_start_bench"
-
 if [[ "${COLD_START_SKIP_BUILD:-}" != "1" ]]; then
   echo "[cold-start-bench] building example in release"
   cargo build --release --example cold_start_bench
 fi
 [[ -x "$BIN" ]] || { echo "missing $BIN — set COLD_START_SKIP_BUILD=0 to rebuild"; exit 1; }
-
 run_one() {
   local scenario=$1
   local size_mb=$2
@@ -50,7 +26,6 @@ run_one() {
     COLD_START_ITERS="$ITERS" COLD_START_WARMUP="$WARMUP" \
     "$BIN" | tee -a "$RAW_LOG"
 }
-
 {
   echo "# Cold-Start Baseline"
   echo
@@ -68,7 +43,6 @@ run_one() {
   echo "- \`cold_remote\`: open P95 < **10000 ms** (empty data dir, restore-from-remote, 1 GB DB)."
   echo
 } > "$SUMMARY"
-
 emit_table() {
   local scenario=$1
   local title=$2
@@ -77,7 +51,6 @@ emit_table() {
   echo "| size MB | open p50 ms | open p95 ms | open p99 ms | total p50 ms | total p95 ms | total p99 ms | restore p50 ms | restore p95 ms |"
   echo "|--------:|-----------:|-----------:|-----------:|------------:|------------:|------------:|--------------:|--------------:|"
 }
-
 for SCEN in $SCENARIOS; do
   case "$SCEN" in
     warm)        TITLE="data dir present, fresh process";;
@@ -96,12 +69,10 @@ PY
   done
   echo "" >> "$SUMMARY"
 done
-
 {
   echo "## Gate verdict"
   echo
   echo "Compare \`open p95\` columns above against the targets in PLAN.md B1."
   echo "Numbers under the threshold close B1; numbers over the threshold escalate to Phase 9.2 (incremental snapshot) or the cold-start-budget milestone."
 } >> "$SUMMARY"
-
 echo "[cold-start-bench] wrote $SUMMARY"

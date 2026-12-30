@@ -5,12 +5,10 @@ use reddb_types::Value;
 #[test]
 fn full_range_after_create_index_returns_all_rows() {
     let rt = RedDBRuntime::in_memory().unwrap();
-
     rt.exec(
         "CREATE TABLE users (id INT, name TEXT, email TEXT, age INT, \
          city TEXT, score FLOAT, active BOOL)",
     );
-
     const N: usize = 2500;
     for i in 0..N {
         rt.exec(&format!(
@@ -22,7 +20,6 @@ fn full_range_after_create_index_returns_all_rows() {
     rt.exec("CREATE INDEX idx_age ON users (age) USING BTREE");
     rt.exec("CREATE INDEX idx_city ON users (city) USING HASH");
     rt.exec("CREATE INDEX idx_id ON users (id) USING HASH");
-
     let r = rt.exec("SELECT * FROM users WHERE age BETWEEN 0 AND 200");
     let mut ids = r
         .result
@@ -30,16 +27,15 @@ fn full_range_after_create_index_returns_all_rows() {
         .iter()
         .map(|record| match record.get("id") {
             Some(Value::Integer(id)) => *id,
-            other => panic!("expected integer id, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect::<Vec<_>>();
     ids.sort_unstable();
-    let upper = i64::try_from(N).expect("fixture size fits i64");
+    let upper = i64::try_from(N).expect("");
     assert_eq!(ids, (0..upper).collect::<Vec<_>>());
-
     let explain = rt
         .explain_query("SELECT * FROM users WHERE age BETWEEN 0 AND 200")
-        .expect("range query should explain");
+        .expect("");
     let mut nodes = vec![&explain.logical_plan.root];
     let mut observed = Vec::new();
     while let Some(node) = nodes.pop() {
@@ -51,5 +47,5 @@ fn full_range_after_create_index_returns_all_rows() {
         }
         nodes.extend(&node.children);
     }
-    panic!("expected idx_age index_seek, got {observed:?}");
+    panic!("{observed:?}");
 }

@@ -56,7 +56,6 @@ impl RedDBRuntime {
             "create",
         ))
     }
-
     fn authorize_description(
         &self,
         name: &str,
@@ -75,7 +74,6 @@ impl RedDBRuntime {
             if_not_exists: false,
         }))
     }
-
     pub(crate) fn execute_create_ranking(
         &self,
         raw_query: &str,
@@ -95,7 +93,6 @@ impl RedDBRuntime {
             "create",
         ))
     }
-
     pub(crate) fn execute_show_rankings(&self, raw_query: &str) -> RedDBResult<RuntimeQueryResult> {
         let store = self.inner.db.snapshot().store();
         let mut entries = super::ranking_descriptor_catalog::list(store.as_ref());
@@ -128,7 +125,6 @@ impl RedDBRuntime {
         result.engine = "runtime-rank";
         Ok(result)
     }
-
     pub(crate) fn execute_rank_of(
         &self,
         raw_query: &str,
@@ -136,9 +132,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
-            .ok_or_else(|| {
-                RedDBError::Query(format!("ranking '{}' does not exist", req.ranking))
-            })?;
+            .ok_or_else(|| crate::err!(Query, "ranking '{}' does not exist", req.ranking))?;
         let rank = self.compute_exact_head_rank(&descriptor, req.entity_id)?;
         let columns = vec!["rank".to_string()];
         let rows = match rank {
@@ -151,7 +145,6 @@ impl RedDBRuntime {
         result.engine = "runtime-rank";
         Ok(result)
     }
-
     pub(crate) fn execute_rank_range(
         &self,
         raw_query: &str,
@@ -159,11 +152,8 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
-            .ok_or_else(|| {
-                RedDBError::Query(format!("ranking '{}' does not exist", req.ranking))
-            })?;
+            .ok_or_else(|| crate::err!(Query, "ranking '{}' does not exist", req.ranking))?;
         let (head_columns, entries) = self.compute_ranked_head_entries(&descriptor)?;
-
         let mut columns = Vec::with_capacity(head_columns.len() + 1);
         columns.push("rank".to_string());
         for column in &head_columns {
@@ -171,7 +161,6 @@ impl RedDBRuntime {
                 columns.push(column.clone());
             }
         }
-
         let rows = entries
             .into_iter()
             .filter(|entry| entry.rank >= req.lo && entry.rank <= req.hi)
@@ -195,7 +184,6 @@ impl RedDBRuntime {
         result.engine = "runtime-rank";
         Ok(result)
     }
-
     fn compute_exact_head_rank(
         &self,
         descriptor: &super::ranking_descriptor_catalog::RankingDescriptor,
@@ -207,7 +195,6 @@ impl RedDBRuntime {
             .find(|entry| record_rid_u64(&entry.record) == Some(target_id))
             .map(|entry| entry.rank))
     }
-
     fn compute_ranked_head_entries(
         &self,
         descriptor: &super::ranking_descriptor_catalog::RankingDescriptor,
@@ -220,7 +207,6 @@ impl RedDBRuntime {
             descriptor.top_k
         );
         let head_result = self.execute_query_inner(&head_sql)?;
-
         let mut entries = Vec::with_capacity(head_result.result.records.len());
         let mut row_position = 0u64;
         let mut current_rank = 0u64;
@@ -243,7 +229,6 @@ impl RedDBRuntime {
         }
         Ok((head_result.result.columns, entries))
     }
-
     pub(crate) fn execute_approx_rank_of(
         &self,
         raw_query: &str,
@@ -251,10 +236,7 @@ impl RedDBRuntime {
     ) -> RedDBResult<RuntimeQueryResult> {
         let store = self.inner.db.snapshot().store();
         let descriptor = super::ranking_descriptor_catalog::get(store.as_ref(), &req.ranking)
-            .ok_or_else(|| {
-                RedDBError::Query(format!("ranking '{}' does not exist", req.ranking))
-            })?;
-
+            .ok_or_else(|| crate::err!(Query, "ranking '{}' does not exist", req.ranking))?;
         let approx = self.compute_approx_rank(&descriptor, req.entity_id)?;
         let columns = vec![
             "rank".to_string(),
@@ -275,7 +257,6 @@ impl RedDBRuntime {
         result.engine = "runtime-rank";
         Ok(result)
     }
-
     fn compute_approx_rank(
         &self,
         descriptor: &super::ranking_descriptor_catalog::RankingDescriptor,
@@ -286,7 +267,6 @@ impl RedDBRuntime {
         let scan_sql = format!("SELECT * FROM {table}");
         let scan = self.execute_query_inner(&scan_sql)?;
         let records = &scan.result.records;
-
         let mut scores: Vec<f64> = Vec::with_capacity(records.len());
         let mut target_score: Option<f64> = None;
         for rec in records {
@@ -303,7 +283,6 @@ impl RedDBRuntime {
                 target_score = Some(score);
             }
         }
-
         let sketch = super::score_sketch::ScoreSketch::from_scores(&scores);
         super::ranking_descriptor_catalog::save_sketch(
             self.inner.db.snapshot().store().as_ref(),
@@ -311,13 +290,11 @@ impl RedDBRuntime {
             column,
             &sketch,
         );
-
         let Some(target_score) = target_score else {
             return Ok(None);
         };
         Ok(sketch.approx_rank(target_score, descriptor.descending))
     }
-
     pub(crate) fn execute_alter_metric(
         &self,
         raw_query: &str,
@@ -339,7 +316,6 @@ impl RedDBRuntime {
             "alter",
         ))
     }
-
     pub(crate) fn execute_create_slo(
         &self,
         raw_query: &str,
@@ -361,7 +337,6 @@ impl RedDBRuntime {
             "create",
         ))
     }
-
     pub(crate) fn execute_create_analytics_source(
         &self,
         raw_query: &str,

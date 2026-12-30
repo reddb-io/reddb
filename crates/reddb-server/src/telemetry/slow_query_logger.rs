@@ -37,7 +37,6 @@ impl QueryKind {
         Self::DDL,
         Self::Internal,
     ];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Select => "select",
@@ -50,7 +49,6 @@ impl QueryKind {
             Self::Internal => "internal",
         }
     }
-
     pub fn index(self) -> usize {
         match self {
             Self::Select => 0,
@@ -83,7 +81,6 @@ impl SlowQueryLogger {
         let path = reddb_file::layout::legacy_slow_query_log_path(&opts.log_dir);
         Self::open_at(path, opts.threshold_ms, opts.sample_pct)
     }
-
     pub fn for_destination(
         dest: &crate::storage::layout::LogDestination,
         fallback_log_dir: &std::path::Path,
@@ -106,7 +103,6 @@ impl SlowQueryLogger {
         };
         Self::open_at(path, threshold_ms, sample_pct)
     }
-
     fn open_at(path: PathBuf, threshold_ms: u64, sample_pct: u8) -> Arc<Self> {
         let file = (|| -> std::io::Result<std::fs::File> {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -130,7 +126,6 @@ impl SlowQueryLogger {
             }
         }
     }
-
     fn from_writer(
         sink: impl Write + Send + 'static,
         threshold_ms: u64,
@@ -141,7 +136,6 @@ impl SlowQueryLogger {
             .buffered_lines_limit(2_048)
             .lossy(true)
             .finish(sink);
-
         #[cfg(target_family = "wasm")]
         let writer: Box<dyn Write + Send> = Box::new(sink);
         Arc::new(Self {
@@ -154,11 +148,9 @@ impl SlowQueryLogger {
             store: std::sync::OnceLock::new(),
         })
     }
-
     pub fn attach_store(&self, store: std::sync::Arc<super::slow_query_store::SlowQueryStore>) {
         let _ = self.store.set(store);
     }
-
     pub fn record(
         &self,
         kind: QueryKind,
@@ -170,7 +162,6 @@ impl SlowQueryLogger {
             self.emit(kind, duration_ms, sql_redacted, scope);
         }
     }
-
     pub(crate) fn record_lazy(
         &self,
         kind: QueryKind,
@@ -182,7 +173,6 @@ impl SlowQueryLogger {
             self.emit(kind, duration_ms, sql_redacted, &scope);
         }
     }
-
     fn should_record(&self, duration_ms: u64) -> bool {
         if duration_ms < self.threshold_ms.load(Ordering::Relaxed) {
             return false;
@@ -190,7 +180,6 @@ impl SlowQueryLogger {
         let pct = u64::from(self.sample_pct.load(Ordering::Relaxed));
         pct == 100 || self.above_count.fetch_add(1, Ordering::Relaxed) % 100 < pct
     }
-
     fn emit(
         &self,
         kind: QueryKind,
@@ -216,7 +205,6 @@ impl SlowQueryLogger {
                 identity_hash: super::slow_query_store::hash_label(&identity),
             });
         }
-
         let mut map = std::collections::BTreeMap::new();
         map.insert(
             "ts_ms".to_string(),
@@ -233,7 +221,6 @@ impl SlowQueryLogger {
         map.insert("sql".to_string(), crate::json::Value::String(sql_redacted));
         map.insert("tenant".to_string(), crate::json::Value::String(tenant));
         map.insert("identity".to_string(), crate::json::Value::String(identity));
-
         let obj = crate::json::Value::Object(map);
         if let Ok(mut line) = crate::json::to_string(&obj) {
             line.push('\n');
@@ -246,36 +233,29 @@ impl SlowQueryLogger {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
     use super::*;
     use crate::runtime::EffectiveScope;
     use crate::storage::transaction::snapshot::Snapshot;
-
+    use std::collections::HashSet;
+    use std::sync::mpsc;
+    use std::time::Duration;
     struct TempSlowDir(PathBuf);
-
     impl std::ops::Deref for TempSlowDir {
         type Target = PathBuf;
-
         fn deref(&self) -> &PathBuf {
             &self.0
         }
     }
-
     impl AsRef<std::path::Path> for TempSlowDir {
         fn as_ref(&self) -> &std::path::Path {
             &self.0
         }
     }
-
     impl Drop for TempSlowDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-
     fn tmp_dir() -> TempSlowDir {
         let mut d = std::env::temp_dir();
         d.push(format!(
@@ -285,7 +265,6 @@ mod tests {
         ));
         TempSlowDir(d)
     }
-
     fn logger(dir: &TempSlowDir, threshold_ms: u64, sample_pct: u8) -> Arc<SlowQueryLogger> {
         SlowQueryLogger::new(SlowQueryOpts {
             log_dir: dir.0.clone(),
@@ -293,7 +272,6 @@ mod tests {
             sample_pct,
         })
     }
-
     fn empty_scope() -> EffectiveScope {
         EffectiveScope {
             captured_snapshot: None,
@@ -307,12 +285,11 @@ mod tests {
             visible_collections: None,
         }
     }
-
     #[test]
     fn unavailable_log_directory_does_not_panic_or_drop_store_events() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let blocked = directory.path().join("not-a-directory");
-        std::fs::write(&blocked, b"file").expect("unavailable directory fixture");
+        std::fs::write(&blocked, b"file").expect("");
         let logger = SlowQueryLogger::new(SlowQueryOpts {
             log_dir: blocked.join("slow"),
             threshold_ms: 0,
@@ -324,10 +301,9 @@ mod tests {
         assert_eq!(store.len(), 1);
         assert!(blocked.is_file());
     }
-
     #[test]
     fn stderr_destination_does_not_create_a_fallback_file() {
-        let directory = tempfile::tempdir().expect("temporary directory");
+        let directory = tempfile::tempdir().expect("");
         let fallback = directory.path().join("unused");
         let logger = SlowQueryLogger::for_destination(
             &crate::storage::layout::LogDestination::Stderr,
@@ -336,61 +312,47 @@ mod tests {
             100,
         );
         drop(logger);
-        assert!(
-            !fallback.exists(),
-            "stderr logging created filesystem artifacts"
-        );
+        assert!(!fallback.exists());
     }
-
     fn flush(log: Arc<SlowQueryLogger>) {
         drop(log);
     }
-
     fn read_log_lines(dir: &TempSlowDir) -> Vec<crate::json::Value> {
         let path = reddb_file::layout::legacy_slow_query_log_path(dir);
         let body = std::fs::read_to_string(&path).unwrap_or_default();
         body.lines()
             .filter(|l| !l.is_empty())
-            .map(|l| crate::json::from_str::<crate::json::Value>(l).expect("valid JSON"))
+            .map(|l| crate::json::from_str::<crate::json::Value>(l).expect(""))
             .collect()
     }
-
     #[test]
     fn lazy_slow_log_skips_details_for_filtered_queries() {
         let dir = tmp_dir();
         let log = logger(&dir, 10, 1);
         let store = super::super::slow_query_store::SlowQueryStore::new(4);
         log.attach_store(Arc::clone(&store));
-        log.record_lazy(QueryKind::Select, 9, || panic!("below threshold"));
+        log.record_lazy(QueryKind::Select, 9, || panic!());
         log.record_lazy(QueryKind::Select, 10, || ("SELECT ?".into(), empty_scope()));
-        log.record_lazy(QueryKind::Select, 11, || panic!("sampled out"));
+        log.record_lazy(QueryKind::Select, 11, || panic!());
         assert_eq!(store.len(), 1);
     }
-
     #[test]
     fn below_threshold_no_file_writes() {
         let dir = tmp_dir();
         let log = logger(&dir, 1000, 100);
         let scope = empty_scope();
-
         for _ in 0..10_000 {
             log.record(QueryKind::Select, 5, "SELECT 1".into(), &scope);
         }
-
         flush(log);
         let lines = read_log_lines(&dir);
-        assert!(
-            lines.is_empty(),
-            "expected zero writes, got {}",
-            lines.len()
-        );
+        assert!(lines.is_empty());
     }
-
     #[test]
     fn below_threshold_fast_path_does_not_wait_for_writer() {
         let dir = tmp_dir();
         let log = logger(&dir, 1000, 100);
-        let writer_guard = log.writer.lock().expect("writer lock");
+        let writer_guard = log.writer.lock().expect("");
         let worker_log = Arc::clone(&log);
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -400,40 +362,31 @@ mod tests {
             }
             let _ = done_tx.send(());
         });
-
         let completed_without_writer = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
         drop(writer_guard);
-        worker.join().expect("below-threshold worker");
-        assert!(
-            completed_without_writer,
-            "below-threshold calls waited for the slow-query writer"
-        );
+        worker.join().expect("");
+        assert!(completed_without_writer);
     }
-
     #[test]
     fn above_threshold_emits_json_line() {
         let dir = tmp_dir();
         let log = logger(&dir, 10, 100);
         let scope = empty_scope();
-
         log.record(QueryKind::Select, 100, "SELECT * FROM t".into(), &scope);
         flush(log);
-
         let lines = read_log_lines(&dir);
-        assert_eq!(lines.len(), 1, "expected 1 line");
+        assert_eq!(lines.len(), 1);
         let v = &lines[0];
         assert_eq!(v.get("kind").and_then(|x| x.as_str()), Some("select"));
         assert_eq!(v.get("duration_ms").and_then(|x| x.as_i64()), Some(100));
         let sql = v.get("sql").and_then(|x| x.as_str());
         assert_eq!(sql, Some("SELECT * FROM t"));
     }
-
     #[test]
     fn json_line_has_all_required_fields() {
         let dir = tmp_dir();
         let log = logger(&dir, 0, 100);
         let scope = empty_scope();
-
         log.record(
             QueryKind::Insert,
             42,
@@ -441,18 +394,16 @@ mod tests {
             &scope,
         );
         flush(log);
-
         let lines = read_log_lines(&dir);
         assert_eq!(lines.len(), 1);
         let v = &lines[0];
-        assert!(v.get("ts_ms").is_some(), "missing ts_ms");
-        assert!(v.get("kind").is_some(), "missing kind");
-        assert!(v.get("duration_ms").is_some(), "missing duration_ms");
-        assert!(v.get("sql").is_some(), "missing sql");
-        assert!(v.get("tenant").is_some(), "missing tenant");
-        assert!(v.get("identity").is_some(), "missing identity");
+        assert!(v.get("ts_ms").is_some());
+        assert!(v.get("kind").is_some());
+        assert!(v.get("duration_ms").is_some());
+        assert!(v.get("sql").is_some());
+        assert!(v.get("tenant").is_some());
+        assert!(v.get("identity").is_some());
     }
-
     #[test]
     fn all_query_kinds_serialise() {
         let kinds = [
@@ -469,27 +420,20 @@ mod tests {
             assert!(!k.as_str().is_empty());
         }
     }
-
     #[test]
     fn sampling_property_10pct() {
         let dir = tmp_dir();
         let log = logger(&dir, 0, 10);
         let scope = empty_scope();
-
         let calls = 10_000u64;
         for i in 0..calls {
             log.record(QueryKind::Select, 1, format!("SELECT {i}"), &scope);
         }
         flush(log);
-
         let lines = read_log_lines(&dir);
         let emitted = lines.len() as u64;
-        assert!(
-            emitted >= 800 && emitted <= 1200,
-            "sample_pct=10 over {calls} calls emitted {emitted} (expected 800..=1200)"
-        );
+        assert!(emitted >= 800 && emitted <= 1200, "{calls} {emitted}");
     }
-
     #[test]
     fn adversarial_sql_is_escape_safe() {
         let payloads: &[(&str, &str)] = &[
@@ -500,32 +444,25 @@ mod tests {
             ("low_ctrl", "SELECT \x01\x02\x07\x1f"),
             ("backslash", "SELECT 'C:\\path\\file'"),
         ];
-
         for (label, sql) in payloads {
             let dir = tmp_dir();
             let log = logger(&dir, 0, 100);
             let scope = empty_scope();
-
             log.record(QueryKind::Select, 1, sql.to_string(), &scope);
             flush(log);
-
             let path = reddb_file::layout::legacy_slow_query_log_path(&dir);
             let body = std::fs::read_to_string(&path).unwrap_or_default();
             let line = body
                 .lines()
                 .find(|l| !l.is_empty())
-                .unwrap_or_else(|| panic!("{label}: no line emitted"));
-            assert!(
-                !line.contains('\n'),
-                "{label}: embedded newline in JSONL row"
-            );
-            let v: crate::json::Value = crate::json::from_str(line)
-                .unwrap_or_else(|e| panic!("{label}: not valid JSON: {e}\n{line:?}"));
+                .unwrap_or_else(|| panic!("{label}"));
+            assert!(!line.contains('\n'));
+            let v: crate::json::Value =
+                crate::json::from_str(line).unwrap_or_else(|e| panic!("{label} {e} {line:?}"));
             let recovered = v.get("sql").and_then(|x| x.as_str()).unwrap_or("");
-            assert_eq!(recovered, *sql, "{label}: SQL round-trip mismatch");
+            assert_eq!(recovered, *sql);
         }
     }
-
     #[test]
     fn at_threshold_boundary_emits() {
         let dir = tmp_dir();
@@ -534,18 +471,16 @@ mod tests {
         log.record(QueryKind::Select, 50, "SELECT 1".into(), &scope);
         flush(log);
         let lines = read_log_lines(&dir);
-        assert_eq!(lines.len(), 1, "duration == threshold should emit");
+        assert_eq!(lines.len(), 1);
     }
-
     #[test]
     fn just_below_threshold_does_not_emit() {
         let dir = tmp_dir();
         let log = logger(&dir, 50, 100);
         let scope = empty_scope();
-
         log.record(QueryKind::Select, 49, "SELECT 1".into(), &scope);
         flush(log);
         let lines = read_log_lines(&dir);
-        assert!(lines.is_empty(), "duration < threshold must not emit");
+        assert!(lines.is_empty());
     }
 }

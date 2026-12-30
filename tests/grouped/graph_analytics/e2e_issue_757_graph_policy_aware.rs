@@ -11,8 +11,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 
 fn runtime_with_auth() -> (support::TempDataDir, RedDBRuntime, Arc<AuthStore>) {
     let dir = support::temp_data_dir("issue-757");
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb")))
-        .expect("runtime");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(dir.join("data.rdb"))).expect("");
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
     store.set_enforcement_mode(reddb::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
     store.create_user("admin", "p", Role::Admin).unwrap();
@@ -43,12 +42,9 @@ fn catalog_advertises_graph_actions() {
         "graph:algorithm:run",
         "graph:*",
     ] {
-        assert!(is_valid_action(action), "missing catalog entry: {action}");
-        let entry = lookup(action).expect("lookup entry");
-        assert!(
-            !entry.gates_description.is_empty(),
-            "{action} missing gates_description",
-        );
+        assert!(is_valid_action(action));
+        let entry = lookup(action).expect("");
+        assert!(!entry.gates_description.is_empty());
     }
 }
 
@@ -63,9 +59,7 @@ fn properties_allowed_with_graph_read_grant() {
             {"effect":"allow","actions":["graph:read"],"resources":["graph:*"]}
         ]"#,
     );
-
-    as_user("alice", Role::Read, || rt.execute_query("GRAPH PROPERTIES"))
-        .expect("graph:read grant clears GRAPH PROPERTIES");
+    as_user("alice", Role::Read, || rt.execute_query("GRAPH PROPERTIES")).expect("");
 }
 
 #[test]
@@ -79,13 +73,12 @@ fn properties_denied_returns_structured_reason() {
             {"effect":"allow","actions":["graph:traverse"],"resources":["graph:*"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Read, || {
         rt.execute_query("GRAPH PROPERTIES")
     }));
-    assert!(err.contains("action=`graph:read`"), "got {err}");
-    assert!(err.contains("resource=`graph:*`"), "got {err}");
-    assert!(err.contains("denied by IAM policy"), "got {err}");
+    assert!(err.contains("action=`graph:read`"));
+    assert!(err.contains("resource=`graph:*`"));
+    assert!(err.contains("denied by IAM policy"));
 }
 
 #[test]
@@ -99,11 +92,10 @@ fn neighborhood_allowed_with_graph_traverse_grant() {
             {"effect":"allow","actions":["graph:traverse"],"resources":["graph:*"]}
         ]"#,
     );
-
     as_user("alice", Role::Read, || {
         rt.execute_query("GRAPH NEIGHBORHOOD 'alice'")
     })
-    .expect("graph:traverse grant clears GRAPH NEIGHBORHOOD");
+    .expect("");
 }
 
 #[test]
@@ -117,12 +109,11 @@ fn match_pattern_query_uses_graph_traverse() {
             {"effect":"allow","actions":["graph:read"],"resources":["graph:*"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Read, || {
         rt.execute_query("MATCH (a) RETURN a")
     }));
-    assert!(err.contains("action=`graph:traverse`"), "got {err}");
-    assert!(err.contains("resource=`graph:*`"), "got {err}");
+    assert!(err.contains("action=`graph:traverse`"));
+    assert!(err.contains("resource=`graph:*`"));
 }
 
 #[test]
@@ -136,12 +127,11 @@ fn neighborhood_denied_without_traverse_grant() {
             {"effect":"allow","actions":["graph:read"],"resources":["graph:*"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Read, || {
         rt.execute_query("GRAPH NEIGHBORHOOD 'alice'")
     }));
-    assert!(err.contains("action=`graph:traverse`"), "got {err}");
-    assert!(err.contains("denied by IAM policy"), "got {err}");
+    assert!(err.contains("action=`graph:traverse`"));
+    assert!(err.contains("denied by IAM policy"));
 }
 
 #[test]
@@ -155,12 +145,11 @@ fn algorithm_run_requires_dedicated_grant() {
             {"effect":"allow","actions":["graph:read","graph:traverse"],"resources":["graph:*"]}
         ]"#,
     );
-
     let err = err_string(as_user("alice", Role::Read, || {
         rt.execute_query("GRAPH CENTRALITY")
     }));
-    assert!(err.contains("action=`graph:algorithm:run`"), "got {err}");
-    assert!(err.contains("resource=`graph:*`"), "got {err}");
+    assert!(err.contains("action=`graph:algorithm:run`"));
+    assert!(err.contains("resource=`graph:*`"));
     attach_alice_policy(
         &store,
         "graph-algo-run",
@@ -168,8 +157,7 @@ fn algorithm_run_requires_dedicated_grant() {
             {"effect":"allow","actions":["graph:algorithm:run"],"resources":["graph:*"]}
         ]"#,
     );
-    as_user("alice", Role::Read, || rt.execute_query("GRAPH CENTRALITY"))
-        .expect("graph:algorithm:run grant clears GRAPH CENTRALITY");
+    as_user("alice", Role::Read, || rt.execute_query("GRAPH CENTRALITY")).expect("");
 }
 
 #[test]
@@ -183,7 +171,6 @@ fn graph_wildcard_grants_every_operation() {
             {"effect":"allow","actions":["graph:*"],"resources":["graph:*"]}
         ]"#,
     );
-
     as_user("alice", Role::Read, || {
         rt.exec("GRAPH PROPERTIES");
         rt.exec("GRAPH NEIGHBORHOOD 'alice'");

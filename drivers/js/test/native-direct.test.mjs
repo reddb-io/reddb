@@ -3,7 +3,6 @@ import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-
 import { connect, RedDB, RedDBError } from '../src/index.js'
 import {
   classifySql,
@@ -11,10 +10,8 @@ import {
   resolveNativeAddon,
   toRedDBError,
 } from '../src/native-engine.js'
-
 const addon = resolveNativeAddon()
 const nativeOpts = { skip: addon ? false : 'no reddb.node (set REDDB_NATIVE_ADDON)' }
-
 test('classifySql identifies read-only, write, session-scoped, ASK, and multi-statement SQL', () => {
   assert.deepEqual(classifySql('  SELECT * FROM users WHERE id = $1 '), {
     keyword: 'SELECT',
@@ -32,36 +29,29 @@ test('classifySql identifies read-only, write, session-scoped, ASK, and multi-st
   assert.equal(classifySql('EXPLAIN ANALYZE INSERT INTO users VALUES (1)').isReadOnly, false)
   assert.equal(classifySql("SELECT 'a;b' AS s").isReadOnly, true)
   assert.equal(classifySql("SELECT 'a;b' AS s").isSessionScoped, false)
-
   const multi = classifySql('SELECT 1; BEGIN')
   assert.equal(multi.isSessionScoped, true)
   assert.equal(multi.isReadOnly, false)
-
   for (const stmt of ['BEGIN', 'START TRANSACTION', 'COMMIT', 'ROLLBACK', 'SAVEPOINT s1', 'SET x = 1']) {
     const info = classifySql(stmt)
     assert.equal(info.isSessionScoped, true, stmt)
     assert.equal(info.isReadOnly, false, stmt)
   }
-
   assert.equal(classifySql("  /* hi */ ASK 'how many rows?'").isAsk, true)
   assert.equal(classifySql('INSERT INTO t (id) VALUES ($1)').isReadOnly, false)
 })
-
 test('toRedDBError unwraps REDDB_ERR:<CODE>:<message> tags cleanly', () => {
   const unwrapped = toRedDBError(new Error('REDDB_ERR:INVALID_PARAMS:expected 1 param, got 2'))
   assert.ok(unwrapped instanceof RedDBError)
   assert.equal(unwrapped.code, 'INVALID_PARAMS')
   assert.equal(unwrapped.message, 'expected 1 param, got 2')
-
   const passthrough = new RedDBError('CUSTOM', 'keep me', { detail: 1 })
   assert.equal(toRedDBError(passthrough), passthrough)
-
   const fallback = toRedDBError(new Error('plain failure'))
   assert.ok(fallback instanceof RedDBError)
   assert.equal(fallback.code, 'QUERY_ERROR')
   assert.equal(fallback.message, 'plain failure')
 })
-
 function fakeDirectEngine() {
   let inFlight = 0
   let maxInFlight = 0
@@ -70,7 +60,6 @@ function fakeDirectEngine() {
   const events = []
   let nextStmtId = 1
   const preparedSql = new Map()
-
   return {
     events,
     get maxInFlight() {
@@ -137,11 +126,9 @@ function fakeDirectEngine() {
     },
   }
 }
-
 test('NativeRpcClient executes non-transactional Promise.all reads concurrently', async () => {
   const engine = fakeDirectEngine()
   const db = new RedDB(new NativeRpcClient(engine), { transport: 'embedded' })
-
   const results = await Promise.all(
     Array.from({ length: 8 }, (_, i) => db.query('SELECT * FROM items WHERE id = $1', i + 1)),
   )
@@ -151,66 +138,53 @@ test('NativeRpcClient executes non-transactional Promise.all reads concurrently'
     `expected concurrent read overlap >= 4, saw maxInFlight=${engine.maxInFlight}`,
   )
 })
-
 test('NativeRpcClient orders writes around reads while still fanning out reads after a write', async () => {
   const engine = fakeDirectEngine()
   const db = new RedDB(new NativeRpcClient(engine), { transport: 'embedded' })
-
   const r1 = db.query('SELECT 1')
   const w1 = db.query('INSERT INTO t VALUES (1)')
   const r2 = db.query('SELECT 2')
   const r3 = db.query('SELECT 3')
   await Promise.all([r1, w1, r2, r3])
-
   const r1End = engine.events.findIndex((e) => e.op === 'direct:end' && e.sql === 'SELECT 1')
   const w1Start = engine.events.findIndex((e) => e.op === 'direct:start' && e.sql === 'INSERT INTO t VALUES (1)')
   const w1End = engine.events.findIndex((e) => e.op === 'direct:end' && e.sql === 'INSERT INTO t VALUES (1)')
   const r2Start = engine.events.findIndex((e) => e.op === 'direct:start' && e.sql === 'SELECT 2')
   const r3Start = engine.events.findIndex((e) => e.op === 'direct:start' && e.sql === 'SELECT 3')
   const r2End = engine.events.findIndex((e) => e.op === 'direct:end' && e.sql === 'SELECT 2')
-
   assert.ok(r1End < w1Start, 'in-flight read finishes before queued write starts')
   assert.ok(w1End < r2Start && w1End < r3Start, 'subsequent reads wait for write completion')
   assert.ok(r3Start < r2End, 'subsequent reads fan out concurrently after write completes')
 })
-
 test('NativeRpcClient serializes SELECTs inside a transaction and restores concurrency after COMMIT', async () => {
   const engine = fakeDirectEngine()
   const db = new RedDB(new NativeRpcClient(engine), { transport: 'embedded' })
-
   await db.transaction(async (tx) => {
     const startMax = engine.maxInFlight
     await Promise.all([tx.query('SELECT 1'), tx.query('SELECT 2'), tx.query('SELECT 3')])
     assert.equal(engine.maxInFlight, Math.max(startMax, 1))
   })
-
   await Promise.all([db.query('SELECT 1'), db.query('SELECT 2'), db.query('SELECT 3'), db.query('SELECT 4')])
   assert.ok(engine.maxInFlight >= 4, `expected concurrency restored, saw ${engine.maxInFlight}`)
 })
-
 test('RedDB routes non-ASK queries to direct path and keeps ASK on JSON-RPC', async () => {
   const engine = fakeDirectEngine()
   const db = new RedDB(new NativeRpcClient(engine), { transport: 'embedded' })
-
   await db.query('SELECT 1')
   const ask = await db.query("ASK 'status'")
   assert.deepEqual(ask, { answer: 'from-rpc' })
   assert.ok(engine.events.some((e) => e.op === 'direct:start' && e.sql === 'SELECT 1'))
   assert.ok(engine.events.some((e) => e.op === 'rpc' && e.method === 'query'))
 })
-
 test('RedDB.querySync and prepare work on native clients and reject on stdio-only clients', () => {
   const engine = fakeDirectEngine()
   const db = new RedDB(new NativeRpcClient(engine), { transport: 'embedded' })
-
   const syncRes = db.querySync('SELECT $1', 42)
   assert.deepEqual(syncRes.rows[0].params, [42])
-
   const stmt = db.prepare('SELECT $1')
   assert.deepEqual(stmt.executeSync(7).rows[0].params, [7])
   assert.equal(stmt.close(), true)
   assert.throws(() => stmt.executeSync(7), (err) => err instanceof RedDBError && err.code === 'INVALID_ARGUMENT')
-
   const rpcOnlyDb = new RedDB({ call: async () => ({}), close: async () => {} })
   assert.throws(
     () => rpcOnlyDb.querySync('SELECT 1'),
@@ -221,18 +195,14 @@ test('RedDB.querySync and prepare work on native clients and reject on stdio-onl
     (err) => err instanceof RedDBError && err.code === 'UNSUPPORTED_TRANSPORT',
   )
 })
-
 test('NativeRpcClient close drains active reads and rejects subsequent direct & sync queries', async () => {
   const engine = fakeDirectEngine()
   const client = new NativeRpcClient(engine)
   const db = new RedDB(client, { transport: 'embedded' })
-
   const readPromise = db.query('SELECT 1')
   const closePromise = Promise.all([db.close(), db.close()])
-
   await assert.rejects(db.query('SELECT 2'), (err) => err instanceof RedDBError && err.code === 'CLIENT_CLOSED')
   assert.throws(() => db.querySync('SELECT 2'), (err) => err instanceof RedDBError && err.code === 'CLIENT_CLOSED')
-
   await readPromise
   await closePromise
   assert.equal(engine.closed, 1)
@@ -240,7 +210,6 @@ test('NativeRpcClient close drains active reads and rejects subsequent direct & 
   const closeRpc = engine.events.findIndex((e) => e.op === 'rpc' && e.method === 'close')
   assert.ok(readEnd < closeRpc, 'close RPC waited for in-flight direct read to drain')
 })
-
 function normalizeLegacyRpc(value) {
   if (Array.isArray(value)) return value.map(normalizeLegacyRpc)
   if (value && typeof value === 'object') {
@@ -271,13 +240,11 @@ function normalizeLegacyRpc(value) {
   }
   return value
 }
-
 async function legacyRpcQuery(db, sql, rpcParams) {
   const payload = rpcParams == null ? { sql } : { sql, params: rpcParams }
   const raw = await db.client.call('query', payload)
   return normalizeLegacyRpc(raw)
 }
-
 test('100% parity between queryDirect, queryDirectSync, prepared, and legacy JSON-RPC across all types', nativeOpts, async () => {
   const db = await connect('memory://')
   try {
@@ -302,7 +269,6 @@ test('100% parity between queryDirect, queryDirectSync, prepared, and legacy JSO
         body JSON
       )
     `)
-
     const seenAt = new Date('2024-01-02T03:04:05.006Z')
     const preEpoch = new Date('1969-12-31T23:59:59.000Z')
     const uuid = '00112233-4455-6677-8899-aabbccddeeff'
@@ -310,7 +276,6 @@ test('100% parity between queryDirect, queryDirectSync, prepared, and legacy JSO
     const negBigSigned = -9007199254740995n
     const blob = Buffer.from([0xde, 0xad, 0xbe, 0xef])
     const jsonBody = { z: [1, true, null, 'ok', { nested: 3.5 }], a: null }
-
     const insRes = await db.query(
       `INSERT INTO all_types (
         id, null_col, int_small, int_big, uint_big,
@@ -338,7 +303,6 @@ test('100% parity between queryDirect, queryDirectSync, prepared, and legacy JSO
       ],
     )
     assert.equal(insRes.affected, 1)
-
     const selectSql = 'SELECT * FROM all_types WHERE id = $1'
     const legacy = await legacyRpcQuery(db, selectSql, [1])
     const directAsync = await db.query(selectSql, 1)
@@ -347,7 +311,6 @@ test('100% parity between queryDirect, queryDirectSync, prepared, and legacy JSO
     const prepAsync = await stmt.execute(1)
     const prepSync = stmt.executeSync(1)
     stmt.close()
-
     for (const [label, actual] of [
       ['queryDirect', directAsync],
       ['queryDirectSync', directSync],
@@ -359,7 +322,6 @@ test('100% parity between queryDirect, queryDirectSync, prepared, and legacy JSO
       assert.deepEqual(actual.columns, legacy.columns, `${label}: columns`)
       assert.deepEqual(Object.keys(actual.rows[0]), Object.keys(legacy.rows[0]), `${label}: key order`)
       assert.deepEqual(actual.rows, legacy.rows, `${label}: full row deepEqual parity`)
-
       const row = actual.rows[0]
       assert.equal(row.null_col, null)
       assert.equal(row.int_small, 42)
@@ -382,13 +344,11 @@ test('100% parity between queryDirect, queryDirectSync, prepared, and legacy JSO
       assert.equal(row.ident, uuid)
       assert.deepEqual(row.body, { a: null, z: [1, true, null, 'ok', { nested: 3.5 }] })
     }
-
     const emptyLegacy = await legacyRpcQuery(db, selectSql, [999])
     const emptyDirect = await db.query(selectSql, 999)
     const emptySync = db.querySync(selectSql, 999)
     assert.deepEqual(emptyDirect, emptyLegacy)
     assert.deepEqual(emptySync, emptyLegacy)
-
     await db.query("INSERT INTO vecs VECTOR (dense, content) VALUES ($1, $2)", [
       [1.0, 0.0],
       'alpha',
@@ -402,7 +362,6 @@ test('100% parity between queryDirect, queryDirectSync, prepared, and legacy JSO
     ])
     assert.equal(vRes1.rows.length, 1)
     assert.equal(vRes1.rows[0].score, 1)
-
     const bigU64 = 9223372036854775808n
     const u64Legacy = await legacyRpcQuery(db, 'SELECT $1 AS u', [{ $uint: bigU64.toString() }])
     const u64Direct = await db.query('SELECT $1 AS u', bigU64)
@@ -414,7 +373,6 @@ test('100% parity between queryDirect, queryDirectSync, prepared, and legacy JSO
     await db.close()
   }
 })
-
 test('concurrent Promise.all direct reads execute cleanly against shared Arc<RedDBRuntime>', nativeOpts, async () => {
   const db = await connect('memory://')
   try {
@@ -424,11 +382,9 @@ test('concurrent Promise.all direct reads execute cleanly against shared Arc<Red
       insertStmt.executeSync(i, `user-${i}`, i * 10)
     }
     insertStmt.close()
-
     const sql = 'SELECT id, name, score FROM conc WHERE id = $1'
     const first = await db.query(sql, 1)
     assert.equal(first.rows[0].name, 'user-1')
-
     const results = await Promise.all(
       Array.from({ length: 200 }, (_, idx) => db.query(sql, idx + 1)),
     )
@@ -443,19 +399,16 @@ test('concurrent Promise.all direct reads execute cleanly against shared Arc<Red
     await db.close()
   }
 })
-
 test('transaction isolation across queryDirect, querySync, tx(), and insert()', nativeOpts, async () => {
   const db = await connect('memory://')
   try {
     await db.query('CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount INTEGER)')
-
     await db.transaction(async (tx) => {
       await tx.query('INSERT INTO ledger (id, amount) VALUES ($1, $2)', 1, 100)
       tx.querySync('INSERT INTO ledger (id, amount) VALUES ($1, $2)', 2, 200)
       const mid = await tx.query('SELECT id, amount FROM ledger ORDER BY id')
       assert.deepEqual(mid.rows.map((r) => [r.id, r.amount]), [[1, 100], [2, 200]])
     })
-
     await assert.rejects(
       db.transaction(async (tx) => {
         await tx.query('INSERT INTO ledger (id, amount) VALUES ($1, $2)', 3, 999)
@@ -463,7 +416,6 @@ test('transaction isolation across queryDirect, querySync, tx(), and insert()', 
       }),
       /abort-tx/,
     )
-
     const tx = db.tx()
     await tx.begin()
     await db.query('INSERT INTO ledger (id, amount) VALUES ($1, $2)', 4, 400)
@@ -471,7 +423,6 @@ test('transaction isolation across queryDirect, querySync, tx(), and insert()', 
     await db.query('INSERT INTO ledger (id, amount) VALUES ($1, $2)', 5, 500)
     await db.query('ROLLBACK TO sp1')
     await tx.commit()
-
     const [r1, r2, r3, r4, r5] = await Promise.all([
       db.query('SELECT amount FROM ledger WHERE id = $1', 1),
       db.query('SELECT amount FROM ledger WHERE id = $1', 2),
@@ -488,28 +439,23 @@ test('transaction isolation across queryDirect, querySync, tx(), and insert()', 
     await db.close()
   }
 })
-
 test('plan cache and explicit PreparedStatement invalidate cleanly on DDL epoch change', nativeOpts, async () => {
   const db = await connect('memory://')
   try {
     await db.query('CREATE TABLE evolv (id INTEGER PRIMARY KEY, name TEXT)')
     await db.query('INSERT INTO evolv (id, name) VALUES ($1, $2)', 1, 'v1')
-
     const sql = 'SELECT * FROM evolv WHERE id = $1'
     const narrowSql = 'SELECT id, name FROM evolv WHERE id = $1'
     const stmt = db.prepare(sql)
     const narrowStmt = db.prepare(narrowSql)
-
     const pick = (row, keys) => Object.fromEntries(keys.map((k) => [k, row[k]]))
     assert.deepEqual(pick(db.querySync(sql, 1).rows[0], ['id', 'name']), { id: 1, name: 'v1' })
     assert.deepEqual(pick(stmt.executeSync(1).rows[0], ['id', 'name']), { id: 1, name: 'v1' })
     assert.deepEqual(db.querySync(narrowSql, 1).rows, [{ id: 1, name: 'v1' }])
     assert.deepEqual(narrowStmt.executeSync(1).rows, [{ id: 1, name: 'v1' }])
-
     await db.query('DROP TABLE evolv')
     await db.query('CREATE TABLE evolv (id INTEGER PRIMARY KEY, name TEXT, extra INTEGER)')
     await db.query('INSERT INTO evolv (id, name, extra) VALUES ($1, $2, $3)', 1, 'v2', 77)
-
     const keys = ['id', 'name', 'extra']
     const expected = { id: 1, name: 'v2', extra: 77 }
     assert.deepEqual(pick(db.querySync(sql, 1).rows[0], keys), expected)
@@ -524,12 +470,10 @@ test('plan cache and explicit PreparedStatement invalidate cleanly on DDL epoch 
     await db.close()
   }
 })
-
 test('error codes match legacy JSON-RPC on direct async and sync paths', nativeOpts, async () => {
   const db = await connect('memory://')
   try {
     await db.query('CREATE TABLE errs (id INTEGER PRIMARY KEY)')
-
     await assert.rejects(
       db.query('SELECT * FROM errs WHERE id = $1', [1, 2]),
       (e) => e instanceof RedDBError && e.code === 'INVALID_PARAMS',
@@ -538,7 +482,6 @@ test('error codes match legacy JSON-RPC on direct async and sync paths', nativeO
       () => db.querySync('SELECT * FROM errs WHERE id = $1', [1, 2]),
       (e) => e instanceof RedDBError && e.code === 'INVALID_PARAMS',
     )
-
     await assert.rejects(
       db.query('NOT VALID SQL $$$'),
       (e) => e instanceof RedDBError && e.code === 'QUERY_ERROR',
@@ -547,7 +490,6 @@ test('error codes match legacy JSON-RPC on direct async and sync paths', nativeO
       () => db.querySync('NOT VALID SQL $$$'),
       (e) => e instanceof RedDBError && e.code === 'QUERY_ERROR',
     )
-
     for (const bad of [Symbol('s'), new Date(Number.NaN), ['not-a-number'], 1n << 80n, new Map()]) {
       assert.throws(
         () => db.query('SELECT $1', [bad]),
@@ -558,7 +500,6 @@ test('error codes match legacy JSON-RPC on direct async and sync paths', nativeO
         (e) => e instanceof RedDBError && e.code === 'UNSUPPORTED_PARAM',
       )
     }
-
     assert.throws(
       () => db.querySync('SELECT $1', { $number: '9007199254740993' }),
       (e) => e instanceof RedDBError && e.code === 'UNSUPPORTED_EXACT_NUMBER',
@@ -566,11 +507,9 @@ test('error codes match legacy JSON-RPC on direct async and sync paths', nativeO
   } finally {
     await db.close()
   }
-
   await assert.rejects(db.query('SELECT 1'), (e) => e instanceof RedDBError && e.code === 'CLIENT_CLOSED')
   assert.throws(() => db.querySync('SELECT 1'), (e) => e instanceof RedDBError && e.code === 'CLIENT_CLOSED')
 })
-
 test('clean close() releases file lock and persists direct writes', nativeOpts, async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'reddb-direct-close-'))
   const file = path.join(dir, 'direct.rdb')
@@ -581,12 +520,10 @@ test('clean close() releases file lock and persists direct writes', nativeOpts, 
     stmt.executeSync(10, 'saved-direct')
     stmt.close()
     await first.close()
-
     const second = await connect(`file://${file}`)
     const res = second.querySync('SELECT label FROM persist_t WHERE id = $1', 10)
     assert.equal(res.rows[0].label, 'saved-direct')
     await second.close()
-
     const third = await connect(`file://${file}`)
     await third.close()
     const files = await readdir(dir)

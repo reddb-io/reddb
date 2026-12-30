@@ -24,7 +24,6 @@ impl SegmentKeyLookup {
             _ => None,
         }
     }
-
     pub(super) fn insert(&mut self, entity: &UnifiedEntity) {
         self.mutated.remove(&entity.id);
         self.note_positional(entity);
@@ -41,18 +40,15 @@ impl SegmentKeyLookup {
         let fingerprint = self.fingerprints.hash_one(key);
         self.insert_fingerprint(fingerprint, entity.id);
     }
-
     pub(super) fn note_positional(&mut self, entity: &UnifiedEntity) {
         self.positional |= entity
             .data
             .as_row()
             .is_some_and(super::entity::RowData::is_positional);
     }
-
     pub(super) fn may_miss_positional_rows(&self) -> bool {
         self.positional
     }
-
     fn insert_fingerprint(&mut self, fingerprint: u64, id: EntityId) {
         let ids = self.entries.entry(fingerprint).or_default();
         if ids.last() == Some(&id) {
@@ -62,7 +58,6 @@ impl SegmentKeyLookup {
         ids.push(id);
         self.ids_bytes += (ids.capacity() - capacity) * std::mem::size_of::<EntityId>();
     }
-
     pub(super) fn remove(&mut self, entity: &UnifiedEntity) {
         self.mutated.remove(&entity.id);
         if let Some((queue, key, expires)) = Self::queue_dedup(entity) {
@@ -80,7 +75,6 @@ impl SegmentKeyLookup {
             self.remove_fingerprint(self.fingerprints.hash_one(key), entity.id);
         }
     }
-
     fn remove_fingerprint(&mut self, fingerprint: u64, id: EntityId) {
         let Some(ids) = self.entries.get_mut(&fingerprint) else {
             return;
@@ -91,7 +85,6 @@ impl SegmentKeyLookup {
             self.entries.remove(&fingerprint);
         }
     }
-
     pub fn queue_dedup(entity: &UnifiedEntity) -> Option<(&str, Option<&str>, u64)> {
         let row = entity.data.as_row()?;
         if text(row.get_field("kind")?)? != "queue_push_dedup" {
@@ -106,14 +99,12 @@ impl SegmentKeyLookup {
         };
         Some((queue, key, expires))
     }
-
     pub(super) fn queue_candidates(&self, queue: &str, key: &str) -> &[EntityId] {
         self.entries
             .get(&self.fingerprints.hash_one(("queue-dedup", queue, key)))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
-
     pub(super) fn queue_expired(
         &self,
         queue: &str,
@@ -124,23 +115,19 @@ impl SegmentKeyLookup {
             .range((fingerprint, 0, EntityId::new(0))..=(fingerprint, now, EntityId::new(u64::MAX)))
             .map(|(_, _, id)| *id)
     }
-
     pub(super) fn candidates(&self, key: &str) -> &[EntityId] {
         self.entries
             .get(&self.fingerprints.hash_one(key))
             .map(Vec::as_slice)
             .unwrap_or_default()
     }
-
     pub(super) fn mark_mutated(&mut self, entity: &UnifiedEntity) {
         self.remove(entity);
         self.mutated.insert(entity.id);
     }
-
     pub(super) fn mutated_candidates(&self) -> impl ExactSizeIterator<Item = &EntityId> {
         self.mutated.iter()
     }
-
     pub(super) fn memory_bytes(&self) -> u64 {
         if self.entries.capacity() == 0
             && self.mutated.capacity() == 0

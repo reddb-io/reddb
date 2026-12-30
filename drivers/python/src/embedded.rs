@@ -44,26 +44,22 @@ impl EmbeddedRuntime {
             runtime: Arc::new(rt),
         })
     }
-
     pub fn in_memory() -> Result<Self, String> {
         let rt = RedDBRuntime::memory_only().map_err(|e| e.to_string())?;
         Ok(Self {
             runtime: Arc::new(rt),
         })
     }
-
     pub fn temporary() -> Result<Self, String> {
         let rt = RedDBRuntime::in_memory().map_err(|e| e.to_string())?;
         Ok(Self {
             runtime: Arc::new(rt),
         })
     }
-
     pub fn query(&self, sql: &str) -> Result<QueryRows, String> {
         let qr = self.runtime.execute_query(sql).map_err(|e| e.to_string())?;
         Ok(map_query_result(&qr))
     }
-
     pub fn query_with_params(&self, sql: &str, params: &[ParamValue]) -> Result<QueryRows, String> {
         let qr = self
             .runtime
@@ -71,7 +67,6 @@ impl EmbeddedRuntime {
             .map_err(|e| e.to_string())?;
         Ok(map_query_result(&qr))
     }
-
     pub fn insert_object(
         &self,
         collection: &str,
@@ -94,7 +89,6 @@ impl EmbeddedRuntime {
             id: outputs.first().map(|output| output.id.raw().to_string()),
         })
     }
-
     pub fn delete(&self, collection: &str, id: &str) -> Result<u64, String> {
         let sql = format!("DELETE FROM {collection} WHERE rid = {id}");
         let qr = self
@@ -103,11 +97,9 @@ impl EmbeddedRuntime {
             .map_err(|e| e.to_string())?;
         Ok(qr.affected_rows)
     }
-
     pub fn checkpoint(&self) -> Result<(), String> {
         self.runtime.checkpoint().map_err(|e| e.to_string())
     }
-
     pub fn clone_runtime(&self) -> Arc<RedDBRuntime> {
         self.runtime.clone()
     }
@@ -135,10 +127,8 @@ fn map_query_result(qr: &reddb::runtime::RuntimeQueryResult) -> QueryRows {
             keys
         })
         .unwrap_or_default();
-
     let rows: Vec<Vec<(String, ScalarOut)>> =
         qr.result.records.iter().map(record_to_pairs).collect();
-
     QueryRows {
         statement: qr.statement_type.to_string(),
         affected: qr.affected_rows,

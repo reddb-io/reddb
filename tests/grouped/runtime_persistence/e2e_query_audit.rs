@@ -43,13 +43,11 @@ fn scoped_query_audit_records_metadata_without_raw_query_text() {
         .tenant("acme")
         .collection("docs")
         .action("select")]);
-    let rt = RedDBRuntime::with_options(options).expect("runtime should open");
-
+    let rt = RedDBRuntime::with_options(options).expect("");
     rt.exec("CREATE TABLE docs (id INT, tenant_id TEXT, body TEXT) TENANT BY (tenant_id)");
     as_user("acme", "alice", Role::Write, || {
         rt.exec("INSERT INTO docs (id, tenant_id, body) VALUES (1, 'acme', 'secret-text')");
     });
-
     let control_before = rows(&rt, CONTROL_EVENTS_COLLECTION).len();
     as_user("acme", "alice", Role::Read, || {
         rt.exec("SELECT id FROM docs WHERE body = 'secret-text'");
@@ -60,9 +58,8 @@ fn scoped_query_audit_records_metadata_without_raw_query_text() {
     as_user("acme", "bob", Role::Read, || {
         rt.exec("SELECT id FROM docs WHERE body = 'secret-text'");
     });
-
     let audit_rows = rows(&rt, QUERY_AUDIT_COLLECTION);
-    assert_eq!(audit_rows.len(), 1, "{audit_rows:?}");
+    assert_eq!(audit_rows.len(), 1);
     let row = &audit_rows[0];
     assert_eq!(row.get("actor"), Some(&Value::text("alice")));
     assert_eq!(row.get("tenant"), Some(&Value::text("acme")));
@@ -75,14 +72,7 @@ fn scoped_query_audit_records_metadata_without_raw_query_text() {
     ));
     assert!(matches!(row.get("request_id"), Some(Value::Text(_))));
     assert!(matches!(row.get("query_hash"), Some(Value::Text(_))));
-    assert!(
-        !format!("{audit_rows:?}").contains("secret-text"),
-        "query audit must not persist raw query text: {audit_rows:?}"
-    );
-
+    assert!(!format!("{audit_rows:?}").contains("secret-text"));
     let control_after = rows(&rt, CONTROL_EVENTS_COLLECTION).len();
-    assert_eq!(
-        control_before, control_after,
-        "query audit must not write data-plane events to the control ledger"
-    );
+    assert_eq!(control_before, control_after);
 }

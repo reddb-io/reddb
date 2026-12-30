@@ -1,3 +1,4 @@
+use crate::runtime_ext::RuntimeTestExt;
 use crate::runtime_ext::{exec, rt as runtime};
 use reddb::storage::query::unified::UnifiedRecord;
 use reddb::RedDBRuntime;
@@ -6,15 +7,15 @@ use reddb_types::Value;
 fn text_field(record: &UnifiedRecord, field: &str) -> String {
     match record.get(field) {
         Some(Value::Text(value)) => value.as_ref().to_string(),
-        other => panic!("expected {field} text field, got {other:?} in {record:?}"),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
 fn uint_field(record: &UnifiedRecord, field: &str) -> u64 {
     match record.get(field) {
         Some(Value::UnsignedInteger(value)) => *value,
-        Some(Value::Integer(value)) => u64::try_from(*value).expect("i64 should fit u64"),
-        other => panic!("expected {field} unsigned integer field, got {other:?} in {record:?}"),
+        Some(Value::Integer(value)) => u64::try_from(*value).expect(""),
+        other => panic!("{field} {other:?} {record:?}"),
     }
 }
 
@@ -31,9 +32,7 @@ fn selected_texts(rt: &RedDBRuntime, collection: &str, field: &str) -> Vec<Strin
 }
 
 fn err_string(rt: &RedDBRuntime, sql: &str) -> String {
-    rt.execute_query(sql)
-        .expect_err("query should fail")
-        .to_string()
+    rt.exec_err(sql).to_string()
 }
 
 #[test]
@@ -52,12 +51,10 @@ fn document_update_order_by_limit_uses_top_level_document_fields() {
         &rt,
         r#"INSERT INTO ordered_docs DOCUMENT VALUES ({"name":"beta","score":20,"touched":0})"#,
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_docs SET touched = 1 ORDER BY score ASC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(
         selected_texts(&rt, "ordered_docs", "name"),
@@ -81,12 +78,10 @@ fn kv_update_order_by_limit_uses_key_value_fields() {
         &rt,
         "INSERT INTO ordered_kv KV (key, value) VALUES ('b', 2)",
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_kv SET value += 100 ORDER BY value DESC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     let selected: Vec<String> = exec(
         &rt,
@@ -118,12 +113,10 @@ fn node_update_order_by_limit_uses_graph_properties_before_rid_tie_break() {
         "INSERT INTO ordered_graph_nodes NODE (label, node_type, score, touched) \
          VALUES ('cara', 'person', 20, 0)",
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_graph_nodes NODES SET touched = 1 ORDER BY score DESC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(
         selected_texts(&rt, "ordered_graph_nodes", "label"),
@@ -155,12 +148,10 @@ fn edge_update_order_by_limit_uses_graph_edge_properties() {
             ),
         );
     }
-
     let updated = exec(
         &rt,
         "UPDATE ordered_graph_edges EDGES SET touched = 1 ORDER BY score ASC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(
         selected_texts(&rt, "ordered_graph_edges", "label"),
@@ -181,25 +172,17 @@ fn ordered_non_row_updates_require_limit_and_top_level_fields() {
             &rt,
             &format!("UPDATE {collection} {marker}SET touched = 1 ORDER BY score"),
         );
-        assert!(
-            without_limit.contains("ORDER BY requires LIMIT"),
-            "{marker}: {without_limit}"
-        );
-
+        assert!(without_limit.contains("ORDER BY requires LIMIT"));
         let expression = err_string(
             &rt,
             &format!("UPDATE {collection} {marker}SET touched = 1 ORDER BY score + 1 LIMIT 1"),
         );
-        assert!(
-            expression.contains("top-level fields"),
-            "{marker}: {expression}"
-        );
-
+        assert!(expression.contains("top-level fields"));
         let nested = err_string(
             &rt,
             &format!("UPDATE {collection} {marker}SET touched = 1 ORDER BY body.score LIMIT 1"),
         );
-        assert!(nested.contains("top-level fields"), "{marker}: {nested}");
+        assert!(nested.contains("top-level fields"));
     }
 }
 
@@ -219,12 +202,10 @@ fn document_update_order_by_limit_breaks_ties_by_implicit_rid_asc() {
         &rt,
         r#"INSERT INTO ordered_doc_ties DOCUMENT VALUES ({"name":"third","score":7,"touched":0})"#,
     );
-
     let updated = exec(
         &rt,
         "UPDATE ordered_doc_ties SET touched = 1 ORDER BY score ASC LIMIT 2",
     );
-
     assert_eq!(updated.affected_rows, 2);
     assert_eq!(
         selected_texts(&rt, "ordered_doc_ties", "name"),

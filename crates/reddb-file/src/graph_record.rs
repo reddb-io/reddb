@@ -85,7 +85,6 @@ pub fn encode_graph_node_record_v2(record: &GraphNodeRecord) -> Vec<u8> {
     let label_bytes = record.label.as_bytes();
     let has_table_ref = record.table_ref.is_some();
     let has_vector_ref = record.vector_ref.is_some();
-
     let mut flags =
         record.flags & !(GRAPH_NODE_FLAG_HAS_TABLE_REF | GRAPH_NODE_FLAG_HAS_VECTOR_REF);
     if has_table_ref {
@@ -94,7 +93,6 @@ pub fn encode_graph_node_record_v2(record: &GraphNodeRecord) -> Vec<u8> {
     if has_vector_ref {
         flags |= GRAPH_NODE_FLAG_HAS_VECTOR_REF;
     }
-
     let table_ref_size = if has_table_ref {
         GRAPH_TABLE_REF_SIZE
     } else {
@@ -105,7 +103,6 @@ pub fn encode_graph_node_record_v2(record: &GraphNodeRecord) -> Vec<u8> {
         .as_ref()
         .map(|v| 2 + v.collection.len() + 8)
         .unwrap_or(0);
-
     let mut buf = Vec::with_capacity(
         GRAPH_NODE_HEADER_SIZE
             + id_bytes.len()
@@ -121,7 +118,6 @@ pub fn encode_graph_node_record_v2(record: &GraphNodeRecord) -> Vec<u8> {
     buf.extend_from_slice(&(record.in_edge_count as u16).to_le_bytes());
     buf.extend_from_slice(id_bytes);
     buf.extend_from_slice(label_bytes);
-
     if let Some(table_ref) = record.table_ref {
         buf.extend_from_slice(&encode_graph_table_ref(table_ref));
     }
@@ -205,7 +201,6 @@ fn decode_graph_node_payload(
     if data.len() < offset {
         return None;
     }
-
     let id = String::from_utf8_lossy(&data[header_size..header_size + id_len]).to_string();
     let label =
         String::from_utf8_lossy(&data[header_size + id_len..header_size + id_len + label_len])
@@ -329,7 +324,6 @@ pub fn graph_edge_record_v2_encoded_size(record: &GraphEdgeRecord) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn graph_table_ref_round_trips() {
         let table_ref = GraphTableRef {
@@ -339,7 +333,6 @@ mod tests {
         let bytes = encode_graph_table_ref(table_ref);
         assert_eq!(decode_graph_table_ref(&bytes), Some(table_ref));
     }
-
     #[test]
     fn graph_node_v2_round_trips_with_refs() {
         let record = GraphNodeRecord {
@@ -367,7 +360,6 @@ mod tests {
         assert_eq!(decoded.table_ref, record.table_ref);
         assert_eq!(decoded.vector_ref, record.vector_ref);
     }
-
     #[test]
     fn graph_edge_v2_round_trips() {
         let record = GraphEdgeRecord {
@@ -379,7 +371,6 @@ mod tests {
         let encoded = encode_graph_edge_record_v2(&record);
         assert_eq!(decode_graph_edge_record_v2(&encoded).unwrap(), record);
     }
-
     #[test]
     fn legacy_records_decode_shape() {
         let mut node = Vec::new();
@@ -392,7 +383,6 @@ mod tests {
         node.extend_from_slice(b"a");
         node.extend_from_slice(b"b");
         assert_eq!(decode_graph_node_record_v1(&node).unwrap().legacy_type, 0);
-
         let mut edge = Vec::new();
         edge.extend_from_slice(&1u16.to_le_bytes());
         edge.extend_from_slice(&1u16.to_le_bytes());

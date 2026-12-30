@@ -204,7 +204,6 @@ impl<F: VfsFile, W: WalBarrier> PageStore for Pager<F, W> {
     fn ownership_guard(&self) -> Option<parking_lot::ReentrantMutexGuard<'_, ()>> {
         Some(self.lock_ownership_mutations())
     }
-
     fn enable_deferred_reclamation(&self) -> Result<(), PagerError> {
         self.enable_deferred_reclamation()
     }

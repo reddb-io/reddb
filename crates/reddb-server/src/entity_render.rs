@@ -15,29 +15,18 @@ pub(crate) fn compact_entity_json_string(entity: &UnifiedEntity) -> String {
 }
 
 pub(crate) fn base_entity_object(entity: &UnifiedEntity) -> Map<String, JsonValue> {
-    let mut object = Map::new();
-    object.insert("id".to_string(), JsonValue::Number(entity.id.raw() as f64));
-    object.insert(
-        "kind".to_string(),
-        JsonValue::String(entity.kind.storage_type().to_string()),
-    );
-    object.insert(
-        "collection".to_string(),
-        JsonValue::String(entity.kind.collection().to_string()),
-    );
-    object.insert(
-        "red_entity_type".to_string(),
-        JsonValue::String(entity_type(entity).to_string()),
-    );
-    object.insert(
-        "red_capabilities".to_string(),
-        JsonValue::Array(
+    let object = crate::json_map!({
+        "id": entity.id.raw() as f64,
+        "kind": entity.kind.storage_type().to_string(),
+        "collection": entity.kind.collection().to_string(),
+        "red_entity_type": entity_type(entity).to_string(),
+        "red_capabilities": JsonValue::Array(
             entity_capabilities(entity)
                 .into_iter()
                 .map(JsonValue::String)
                 .collect(),
         ),
-    );
+    });
     object
 }
 

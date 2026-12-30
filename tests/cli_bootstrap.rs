@@ -17,15 +17,15 @@ fn run_bootstrap(args: &[&str], password: Option<&str>) -> (i32, String, String)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().expect("spawn red bootstrap");
+    let mut child = cmd.spawn().expect("");
     if let Some(pw) = password {
-        let stdin = child.stdin.as_mut().expect("stdin");
+        let stdin = child.stdin.as_mut().expect("");
         if let Err(error) = writeln!(stdin, "{pw}") {
-            assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
+            assert_eq!(error.kind(), ErrorKind::BrokenPipe);
         }
     }
     drop(child.stdin.take());
-    let out = child.wait_with_output().expect("wait red bootstrap");
+    let out = child.wait_with_output().expect("");
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -38,7 +38,6 @@ fn bootstrap_succeeds_and_prints_certificate() {
     let dir = support::temp_data_dir("cli-bootstrap-ok");
     let path = dir.join("x.rdb");
     let path_str = path.display().to_string();
-
     let (code, stdout, stderr) = run_bootstrap(
         &[
             "bootstrap",
@@ -52,19 +51,10 @@ fn bootstrap_succeeds_and_prints_certificate() {
         ],
         Some("hunter2"),
     );
-
-    assert_eq!(code, 0, "exit code != 0; stderr: {stderr}");
+    assert_eq!(code, 0);
     let cert = stdout.trim().to_string();
-    assert_eq!(
-        cert.len(),
-        64,
-        "expected 64-hex certificate, got {} bytes: {cert:?}",
-        cert.len()
-    );
-    assert!(
-        cert.chars().all(|c| c.is_ascii_hexdigit()),
-        "certificate not hex: {cert:?}"
-    );
+    assert_eq!(cert.len(), 64);
+    assert!(cert.chars().all(|c| c.is_ascii_hexdigit()));
 }
 
 #[test]
@@ -99,10 +89,9 @@ fn bootstrap_fails_when_already_bootstrapped() {
         ],
         Some("hunter2"),
     );
-    assert_ne!(code2, 0, "expected non-zero exit on re-bootstrap");
+    assert_ne!(code2, 0);
     assert!(
-        stderr2.to_lowercase().contains("bootstrap") || stderr2.to_lowercase().contains("already"),
-        "stderr should mention re-bootstrap; got: {stderr2}"
+        stderr2.to_lowercase().contains("bootstrap") || stderr2.to_lowercase().contains("already")
     );
 }
 
@@ -111,7 +100,6 @@ fn bootstrap_json_output_has_required_keys() {
     let dir = support::temp_data_dir("cli-bootstrap-json");
     let path = dir.join("x.rdb");
     let path_str = path.display().to_string();
-
     let (code, stdout, stderr) = run_bootstrap(
         &[
             "bootstrap",
@@ -125,14 +113,14 @@ fn bootstrap_json_output_has_required_keys() {
         ],
         Some("p4ssw0rd"),
     );
-    assert_eq!(code, 0, "exit != 0; stderr: {stderr}");
+    assert_eq!(code, 0);
     let line = stdout
         .lines()
         .find(|l| l.trim_start().starts_with('{'))
-        .unwrap_or_else(|| panic!("no JSON line in stdout: {stdout}"));
-    assert!(line.contains("\"username\":\"admin\""), "got: {line}");
-    assert!(line.contains("\"token\":\""), "got: {line}");
-    assert!(line.contains("\"certificate\":\""), "got: {line}");
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert!(line.contains("\"username\":\"admin\""));
+    assert!(line.contains("\"token\":\""));
+    assert!(line.contains("\"certificate\":\""));
 }
 
 #[test]
@@ -140,7 +128,6 @@ fn bootstrap_requires_vault_flag() {
     let dir = support::temp_data_dir("cli-bootstrap-novault");
     let path = dir.join("x.rdb");
     let path_str = path.display().to_string();
-
     let (code, _, stderr) = run_bootstrap(
         &[
             "bootstrap",
@@ -153,10 +140,7 @@ fn bootstrap_requires_vault_flag() {
         Some("hunter2"),
     );
     assert_ne!(code, 0);
-    assert!(
-        stderr.contains("--vault") || stderr.contains("vault"),
-        "stderr should mention vault: {stderr}"
-    );
+    assert!(stderr.contains("--vault") || stderr.contains("vault"));
 }
 
 #[test]
@@ -166,7 +150,6 @@ fn password_file_env_expanded_into_password_var() {
     let path_str = path.display().to_string();
     let pwfile = dir.join("pw");
     std::fs::write(&pwfile, "from-file-pw\n").unwrap();
-
     let mut cmd = Command::new(red_binary());
     cmd.args([
         "bootstrap",
@@ -186,17 +169,12 @@ fn password_file_env_expanded_into_password_var() {
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
-    let out = cmd.output().expect("run red bootstrap");
+    let out = cmd.output().expect("");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
-
-    assert_eq!(
-        out.status.code().unwrap_or(-1),
-        0,
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
+    assert_eq!(out.status.code().unwrap_or(-1), 0, "{stdout} {stderr}");
     let cert = stdout.trim();
-    assert_eq!(cert.len(), 64, "expected 64-hex cert, got {cert:?}");
+    assert_eq!(cert.len(), 64);
 }
 
 #[test]
@@ -204,7 +182,6 @@ fn password_file_and_password_var_conflict_fails_boot() {
     let dir = support::temp_data_dir("cli-bootstrap-conflict");
     let pwfile = dir.join("pw");
     std::fs::write(&pwfile, "from-file").unwrap();
-
     let mut cmd = Command::new(red_binary());
     cmd.args(["bootstrap", "--vault"])
         .env("REDDB_PASSWORD", "from-env")
@@ -216,11 +193,8 @@ fn password_file_and_password_var_conflict_fails_boot() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let out = cmd.output().expect("run red bootstrap");
+    let out = cmd.output().expect("");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_ne!(out.status.code().unwrap_or(-1), 0, "stderr: {stderr}");
-    assert!(
-        stderr.contains("REDDB_PASSWORD") || stderr.contains("_FILE"),
-        "expected conflict message; got: {stderr}"
-    );
+    assert_ne!(out.status.code().unwrap_or(-1), 0);
+    assert!(stderr.contains("REDDB_PASSWORD") || stderr.contains("_FILE"));
 }

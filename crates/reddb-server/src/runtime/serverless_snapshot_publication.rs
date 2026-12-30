@@ -93,11 +93,9 @@ impl SnapshotPublicationStore {
             local_files: OnceLock::new(),
         }
     }
-
     pub(crate) fn remember_claims_beside(&self, data_path: PathBuf) {
         let _ = self.local_files.set(data_path);
     }
-
     fn start_claim(
         &self,
         next: &mut reddb_file::ServerlessSnapshotHead,
@@ -119,7 +117,6 @@ impl SnapshotPublicationStore {
         reddb_file::serverless_local_crash_point("claim_noted");
         Ok(())
     }
-
     fn finish_claim(
         &self,
         head: &reddb_file::ServerlessSnapshotHead,
@@ -132,7 +129,6 @@ impl SnapshotPublicationStore {
             local.stream = None;
         })
     }
-
     pub(crate) fn note_clean_stop(
         &self,
         stream: Option<reddb_file::ServerlessStreamPosition>,
@@ -155,7 +151,6 @@ impl SnapshotPublicationStore {
             local.stream = stream;
         })
     }
-
     fn update_local_state(
         &self,
         change: impl FnOnce(&mut reddb_file::ServerlessLocalState),
@@ -177,7 +172,6 @@ impl SnapshotPublicationStore {
         change(&mut local);
         local.store(path).map_err(failed)
     }
-
     pub fn observe_for_boot(&self) -> Result<Option<String>, SnapshotPublicationError> {
         let mut state = self
             .state
@@ -197,13 +191,11 @@ impl SnapshotPublicationStore {
                 ));
             }
         }
-
         let observed = self.read_versioned_head()?;
         let snapshot_key = observed.as_ref().map(|head| head.head.snapshot_key.clone());
         *state = PublicationState::Observed(observed);
         Ok(snapshot_key)
     }
-
     pub fn claim(
         &self,
         lease: &WriterLease,
@@ -231,7 +223,6 @@ impl SnapshotPublicationStore {
                 ));
             }
         };
-
         let (mut next, condition) = match observed {
             Some(current) => {
                 if current.head.database_key != self.database_key {
@@ -277,7 +268,6 @@ impl SnapshotPublicationStore {
                 )
             }
         };
-
         self.start_claim(&mut next)?;
         match self.publish_head(&next, condition) {
             Ok(version) => {
@@ -295,7 +285,6 @@ impl SnapshotPublicationStore {
             Err(err) => Err(err),
         }
     }
-
     pub fn publish(
         &self,
         lease: &WriterLease,
@@ -327,7 +316,6 @@ impl SnapshotPublicationStore {
                 lease.holder_id, lease.generation, current.head.lease_generation
             )));
         }
-
         let publication_sequence = current
             .head
             .publication_sequence
@@ -342,7 +330,6 @@ impl SnapshotPublicationStore {
         );
         self.backend
             .upload_conditional(local_snapshot, &snapshot_key, ConditionalPut::IfAbsent)?;
-
         let mut next = current.head;
         next.publication_sequence = publication_sequence;
         next.snapshot_key = snapshot_key;
@@ -361,7 +348,6 @@ impl SnapshotPublicationStore {
             Err(err) => Err(err),
         }
     }
-
     pub fn observed_head(&self) -> Option<reddb_file::ServerlessSnapshotHead> {
         let state = self
             .state
@@ -374,7 +360,6 @@ impl SnapshotPublicationStore {
             _ => None,
         }
     }
-
     pub fn next_claim_epoch(&self) -> Result<u64, SnapshotPublicationError> {
         let state = self
             .state
@@ -395,7 +380,6 @@ impl SnapshotPublicationStore {
             )),
         }
     }
-
     pub fn next_publication_sequence(&self) -> Result<u64, SnapshotPublicationError> {
         let state = self
             .state
@@ -415,7 +399,6 @@ impl SnapshotPublicationStore {
             )),
         }
     }
-
     pub fn claim_generation_stream(
         &self,
         lease: &WriterLease,
@@ -515,7 +498,6 @@ impl SnapshotPublicationStore {
             Err(err) => Err(err),
         }
     }
-
     pub fn publish_generation(
         &self,
         lease: &WriterLease,
@@ -579,11 +561,9 @@ impl SnapshotPublicationStore {
             Err(err) => Err(err),
         }
     }
-
     pub fn database_key(&self) -> &str {
         &self.database_key
     }
-
     fn read_versioned_head(&self) -> Result<Option<VersionedHead>, SnapshotPublicationError> {
         let before = match self.backend.object_version(&self.head_key)? {
             Some(version) => version,
@@ -610,7 +590,6 @@ impl SnapshotPublicationStore {
             version: before,
         }))
     }
-
     fn publish_head(
         &self,
         head: &reddb_file::ServerlessSnapshotHead,
@@ -631,7 +610,6 @@ impl SnapshotPublicationStore {
 mod tests {
     use super::*;
     use crate::storage::backend::LocalBackend;
-
     fn lease(holder: &str, generation: u64) -> WriterLease {
         WriterLease {
             database_key: "main".to_string(),
@@ -642,72 +620,53 @@ mod tests {
             expires_at_ms: u64::MAX,
         }
     }
-
     fn read_current_snapshot(database_key: &str) -> Vec<u8> {
         let head_path = reddb_file::serverless_snapshot_head_key(database_key);
-        let head_bytes = std::fs::read(head_path).expect("read publication head");
-        let head = reddb_file::decode_serverless_snapshot_head_json(&head_bytes)
-            .expect("decode publication head");
-        std::fs::read(head.snapshot_key).expect("read current immutable snapshot")
+        let head_bytes = std::fs::read(head_path).expect("");
+        let head = reddb_file::decode_serverless_snapshot_head_json(&head_bytes).expect("");
+        std::fs::read(head.snapshot_key).expect("")
     }
-
     #[test]
     fn successor_claim_fences_delayed_old_writer_publication() {
-        let root = tempfile::tempdir().expect("publication directory");
+        let root = tempfile::tempdir().expect("");
         let database_key = root.path().join("remote").join("main.rdb");
         let database_key = database_key.to_string_lossy().to_string();
         let old_local = root.path().join("old.rdb");
         let new_local = root.path().join("new.rdb");
-        std::fs::write(&old_local, b"old-snapshot").expect("write old local snapshot");
-        std::fs::write(&new_local, b"new-snapshot").expect("write new local snapshot");
-
+        std::fs::write(&old_local, b"old-snapshot").expect("");
+        std::fs::write(&new_local, b"new-snapshot").expect("");
         let old = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
-        assert_eq!(old.observe_for_boot().expect("observe empty head"), None);
-        old.claim(&lease("old", 1), &old_local)
-            .expect("old writer claims initial head");
-
+        assert_eq!(old.observe_for_boot().expect(""), None);
+        old.claim(&lease("old", 1), &old_local).expect("");
         let successor = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
-        assert!(successor
-            .observe_for_boot()
-            .expect("observe old head")
-            .is_some());
-        successor
-            .claim(&lease("new", 2), &old_local)
-            .expect("successor claims head under new generation");
-
+        assert!(successor.observe_for_boot().expect("").is_some());
+        successor.claim(&lease("new", 2), &old_local).expect("");
         assert!(matches!(
             old.publish(&lease("old", 1), &old_local),
             Err(SnapshotPublicationError::Fenced(_))
         ));
-        successor
-            .publish(&lease("new", 2), &new_local)
-            .expect("successor publishes current snapshot");
+        successor.publish(&lease("new", 2), &new_local).expect("");
         assert_eq!(read_current_snapshot(&database_key), b"new-snapshot");
     }
-
     #[test]
     fn reused_lease_identity_cannot_restore_an_old_heads_cas_version() {
-        let root = tempfile::tempdir().expect("publication directory");
+        let root = tempfile::tempdir().expect("");
         let database_key = root.path().join("main.rdb").to_string_lossy().to_string();
         let local = root.path().join("local.rdb");
-        std::fs::write(&local, b"committed").expect("local snapshot");
+        std::fs::write(&local, b"committed").expect("");
         let old = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
-        old.observe_for_boot().expect("observe first boot");
-        old.claim(&lease("same-holder", 1), &local)
-            .expect("first claim");
+        old.observe_for_boot().expect("");
+        old.claim(&lease("same-holder", 1), &local).expect("");
         let successor = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
-        successor.observe_for_boot().expect("observe next boot");
-        successor
-            .claim(&lease("same-holder", 1), &local)
-            .expect("reused identity claims");
-        std::fs::write(&local, b"stale").expect("old writer resumes");
+        successor.observe_for_boot().expect("");
+        successor.claim(&lease("same-holder", 1), &local).expect("");
+        std::fs::write(&local, b"stale").expect("");
         assert!(matches!(
             old.publish(&lease("same-holder", 1), &local),
             Err(SnapshotPublicationError::Fenced(_))
         ));
         assert_eq!(read_current_snapshot(&database_key), b"committed");
     }
-
     fn pointer(tag: &str, wal_lsn: u64) -> GenerationPointer {
         GenerationPointer {
             manifest_key: format!("gen/{tag}/MANIFEST.json"),
@@ -715,30 +674,28 @@ mod tests {
             wal_lsn,
         }
     }
-
     #[test]
     fn generation_claims_record_stream_ownership_and_fence_stale_writers() {
-        let root = tempfile::tempdir().expect("publication directory");
+        let root = tempfile::tempdir().expect("");
         let database_key = root.path().join("main.rdb").to_string_lossy().to_string();
         let first = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
-        first.observe_for_boot().expect("observe empty head");
+        first.observe_for_boot().expect("");
         assert_eq!(first.next_claim_epoch().unwrap(), 1);
         let epoch_a = first
             .claim_generation_stream(&lease("a", 1), 1, Some(&pointer("a1", 0)))
-            .expect("first boot claims with its initial generation");
+            .expect("");
         assert_eq!(epoch_a, 1);
         first
             .publish_generation(&lease("a", 1), &pointer("a2", 40))
-            .expect("writer publishes a later generation");
-
+            .expect("");
         let successor = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
-        successor.observe_for_boot().expect("observe a's head");
+        successor.observe_for_boot().expect("");
         let epoch_b = successor
             .claim_generation_stream(&lease("b", 2), 58, None)
-            .expect("successor claims the stream after restoring through 57");
+            .expect("");
         assert!(epoch_b > epoch_a);
-        let head = successor.observed_head().expect("claimed head");
-        let generation = head.generation.expect("generation head");
+        let head = successor.observed_head().expect("");
+        let generation = head.generation.expect("");
         assert_eq!(generation.wal_lsn, 40);
         assert_eq!(generation.owner_of(57), Some(epoch_a));
         assert_eq!(generation.owner_of(58), Some(epoch_b));
@@ -748,7 +705,7 @@ mod tests {
         ));
         successor
             .publish_generation(&lease("b", 2), &pointer("b1", 70))
-            .expect("successor publishes");
+            .expect("");
         let generation = successor.observed_head().unwrap().generation.unwrap();
         assert_eq!(generation.wal_epochs.len(), 1);
         assert_eq!(generation.wal_epochs[0].epoch, epoch_b);
@@ -757,29 +714,21 @@ mod tests {
             Err(SnapshotPublicationError::InvalidState(_))
         ));
     }
-
     #[test]
     fn boot_claim_fails_when_head_advanced_during_hydration() {
-        let root = tempfile::tempdir().expect("publication directory");
+        let root = tempfile::tempdir().expect("");
         let database_key = root.path().join("remote").join("main.rdb");
         let database_key = database_key.to_string_lossy().to_string();
         let first = root.path().join("first.rdb");
         let second = root.path().join("second.rdb");
-        std::fs::write(&first, b"first").expect("write first snapshot");
-        std::fs::write(&second, b"second").expect("write second snapshot");
-
+        std::fs::write(&first, b"first").expect("");
+        std::fs::write(&second, b"second").expect("");
         let writer = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key.clone());
-        writer.observe_for_boot().expect("observe empty head");
-        writer
-            .claim(&lease("writer", 1), &first)
-            .expect("claim first head");
-
+        writer.observe_for_boot().expect("");
+        writer.claim(&lease("writer", 1), &first).expect("");
         let booting = SnapshotPublicationStore::new(Arc::new(LocalBackend), database_key);
-        booting.observe_for_boot().expect("observe first head");
-        writer
-            .publish(&lease("writer", 1), &second)
-            .expect("advance head while successor hydrates");
-
+        booting.observe_for_boot().expect("");
+        writer.publish(&lease("writer", 1), &second).expect("");
         assert!(matches!(
             booting.claim(&lease("successor", 2), &first),
             Err(SnapshotPublicationError::Fenced(_))

@@ -10,50 +10,41 @@ impl RedDBRuntime {
     ) -> RedDBResult<()> {
         #[cfg(not(target_family = "wasm"))]
         if self.has_cluster_coordinator() {
-            return Err(RedDBError::InvalidOperation(
-                "this call can't be used in a cluster: it creates the collection on one server only. Use CREATE TABLE, with query() of the client or with POST /query".to_string(),
-            ));
+            return Err(RedDBError::invalid_op("this call can't be used in a cluster: it creates the collection on one server only. Use CREATE TABLE, with query() of the client or with POST /query"));
         }
         self.authorize_statement(&QueryExpr::CreateCollection(CreateCollectionQuery {
             name: name.to_string(),
             ..Default::default()
         }))?;
         self.check_write(crate::runtime::write_gate::WriteKind::Ddl)?;
-        if crate::runtime::is_system_schema_name(name) {
-            return Err(RedDBError::Query("system schema is read-only".to_string()));
-        }
+        crate::bail_if!(
+            crate::runtime::is_system_schema_name(name),
+            RedDBError::query("system schema is read-only")
+        );
         self.refuse_name_of_a_view(name)?;
         self.db()
             .store()
             .create_collection(name)
-            .map_err(|error| RedDBError::InvalidOperation(format!("{error:?}")))?;
+            .map_err(|error| crate::err!(InvalidOperation, "{error:?}"))?;
         if let Some(default_ttl_ms) = default_ttl_ms {
             self.db()
                 .set_collection_default_ttl_ms(name, default_ttl_ms);
         }
-        self.db()
-            .persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        self.db().persist_metadata().map_err(RedDBError::internal)?;
         self.publish_definition(name)
     }
-
     pub(crate) fn drop_named_collection(&self, name: &str) -> RedDBResult<()> {
         let quoted = name.replace('\\', "\\\\").replace('"', "\"\"");
         let statement = format!("DROP COLLECTION \"{quoted}\"");
-        let parsed = reddb_rql::parser::parse(&statement)
-            .map_err(|error| RedDBError::Query(error.to_string()))?;
-        if !matches!(&parsed.query, QueryExpr::DropCollection(drop) if drop.name == name) {
-            return Err(RedDBError::Query(
-                "collection name cannot be used in DROP COLLECTION".to_string(),
-            ));
-        }
+        let parsed = reddb_rql::parser::parse(&statement).map_err(RedDBError::query)?;
+        crate::bail_if!(
+            !matches!(&parsed.query, QueryExpr::DropCollection(drop) if drop.name == name),
+            RedDBError::query("collection name cannot be used in DROP COLLECTION")
+        );
         self.execute_client_query(&statement)?;
         self.db().clear_collection_default_ttl_ms(name);
-        self.db()
-            .persist_metadata()
-            .map_err(|error| RedDBError::Internal(error.to_string()))
+        self.db().persist_metadata().map_err(RedDBError::internal)
     }
-
     pub(crate) fn authorize_index_maintenance(&self, collection: Option<&str>) -> RedDBResult<()> {
         let collections = match collection {
             Some(collection) => vec![collection.to_string()],
@@ -71,7 +62,6 @@ impl RedDBRuntime {
         }
         Ok(())
     }
-
     pub(crate) fn authorize_named_index_maintenance(&self, index: &str) -> RedDBResult<()> {
         for state in self.declared_indexes() {
             if state.name == index {
@@ -88,7 +78,6 @@ impl RedDBServer {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let Some(name) = payload.get("name").and_then(JsonValue::as_str) else {
             return json_error(400, "field 'name' must be a string");
         };
@@ -103,7 +92,6 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_serverless_attach(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
@@ -119,7 +107,6 @@ impl RedDBServer {
         {
             return json_error(503, err.to_string());
         }
-
         let readiness = self.native_use_cases().readiness();
         let (query_ready, write_ready, repair_ready) = (
             readiness.query_serverless,
@@ -154,13 +141,11 @@ impl RedDBServer {
             json_response(503, payload)
         }
     }
-
     pub(crate) fn handle_serverless_warmup(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let force = json_bool_field(&payload, "force").unwrap_or(false);
         let dry_run = json_bool_field(&payload, "dry_run").unwrap_or(false);
         let scopes = match parse_serverless_warmup_scopes(&payload) {
@@ -183,27 +168,22 @@ impl RedDBServer {
                 repair_ready,
             );
         if !missing.is_empty() {
-            let mut object = Map::new();
-            object.insert("ready".to_string(), JsonValue::Bool(false));
-            object.insert("query_ready".to_string(), JsonValue::Bool(query_ready));
-            object.insert("write_ready".to_string(), JsonValue::Bool(write_ready));
-            object.insert("repair_ready".to_string(), JsonValue::Bool(repair_ready));
-            object.insert(
-                "required".to_string(),
-                JsonValue::Array(if dry_run {
-                    vec![JsonValue::String("query".to_string())]
+            let mut object = crate::json_map!({
+                "ready": false,
+                "query_ready": query_ready,
+                "write_ready": write_ready,
+                "repair_ready": repair_ready,
+                "required": JsonValue::Array(if dry_run {
+                    vec![JsonValue::String("query".into())]
                 } else {
                     vec![
-                        JsonValue::String("query".to_string()),
-                        JsonValue::String("write".to_string()),
-                        JsonValue::String("repair".to_string()),
+                        JsonValue::String("query".into()),
+                        JsonValue::String("write".into()),
+                        JsonValue::String("repair".into()),
                     ]
                 }),
-            );
-            object.insert(
-                "missing".to_string(),
-                JsonValue::Array(missing.iter().cloned().map(JsonValue::String).collect()),
-            );
+                "missing": JsonValue::Array(missing.iter().cloned().map(JsonValue::String).collect()),
+            });
             let error_msg = format!("warmup precondition not met: {}", missing.join(", "));
             object.insert(
                 "error".to_string(),
@@ -227,7 +207,6 @@ impl RedDBServer {
         {
             return json_error(503, err.to_string());
         }
-
         let plan = self.admin_use_cases().build_serverless_warmup_plan(
             &self.runtime.index_statuses(),
             &self.runtime.graph_projection_statuses(),
@@ -246,7 +225,6 @@ impl RedDBServer {
         let mut failed_jobs: Vec<JsonValue> = Vec::new();
         let mut native_artifacts = None;
         let mut failed_reasons = Vec::new();
-
         if !dry_run {
             for name in &plan.indexes {
                 match self.admin_use_cases().warmup_index(name) {
@@ -254,52 +232,46 @@ impl RedDBServer {
                         ready_indexes.push(crate::presentation::admin_json::index_json(&index))
                     }
                     Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert("kind".to_string(), JsonValue::String("index".to_string()));
-                        failure.insert("name".to_string(), JsonValue::String(name.clone()));
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
+                        let failure = crate::json_map!({
+                            "kind": "index",
+                            "name": name.clone(),
+                            "error": err.to_string(),
+                        });
                         failed_indexes.push(JsonValue::Object(failure.clone()));
                         failed_reasons.push(failure);
                     }
                 }
             }
-
             for name in &plan.graph_projections {
                 if let Err(err) = self
                     .admin_use_cases()
                     .mark_graph_projection_materializing(name)
                 {
-                    let mut failure = Map::new();
-                    failure.insert(
-                        "kind".to_string(),
-                        JsonValue::String("graph_projection".to_string()),
-                    );
-                    failure.insert("name".to_string(), JsonValue::String(name.clone()));
-                    failure.insert("error".to_string(), JsonValue::String(err.to_string()));
+                    let failure = crate::json_map!({
+                        "kind": "graph_projection",
+                        "name": name.clone(),
+                        "error": err.to_string(),
+                    });
                     failed_graph.push(JsonValue::Object(failure.clone()));
                     failed_reasons.push(failure);
                     continue;
                 }
-
                 match self.admin_use_cases().materialize_graph_projection(name) {
                     Ok(projection) => ready_graph.push(
                         crate::presentation::admin_json::graph_projection_json(&projection),
                     ),
                     Err(err) => {
                         let _ = self.admin_use_cases().fail_graph_projection(name);
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("graph_projection".to_string()),
-                        );
-                        failure.insert("name".to_string(), JsonValue::String(name.clone()));
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
+                        let failure = crate::json_map!({
+                            "kind": "graph_projection",
+                            "name": name.clone(),
+                            "error": err.to_string(),
+                        });
                         failed_graph.push(JsonValue::Object(failure.clone()));
                         failed_reasons.push(failure);
                     }
                 }
             }
-
             for job in &plan.analytics_jobs {
                 let metadata = crate::application::graph_payload::analytics_metadata(vec![(
                     "source",
@@ -314,74 +286,54 @@ impl RedDBServer {
                         crate::presentation::admin_json::analytics_job_json(&queued_job),
                     ),
                     Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("analytics_job".to_string()),
-                        );
-                        failure.insert("id".to_string(), {
+                        let failure = crate::json_map!({
+                            "kind": "analytics_job",
+                            "id": {
                             let mut id = job.kind.clone();
                             if let Some(projection) = &job.projection {
                                 id.push(':');
                                 id.push_str(projection);
                             }
                             JsonValue::String(id)
+                        },
+                            "error": err.to_string(),
                         });
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
                         failed_jobs.push(JsonValue::Object(failure.clone()));
                         failed_reasons.push(failure);
                     }
                 }
             }
-
             if plan.includes_native_artifacts {
                 match self.native_use_cases().warmup_vector_artifacts() {
                     Ok(batch) => {
-                        native_artifacts = Some(JsonValue::Object({
-                            let mut object = Map::new();
-                            object.insert(
-                                "status".to_string(),
-                                JsonValue::String("executed".to_string()),
-                            );
-                            object.insert(
-                            "batch".to_string(),
-                            crate::presentation::native_state_json::native_vector_artifact_batch_json(
-                                &batch,
-                            ),
-                        );
-                            object
+                        native_artifacts = Some(crate::json!({
+                            "status": "executed",
+                            "batch": crate::presentation::native_state_json::native_vector_artifact_batch_json(
+                            &batch,
+                        ),
                         }));
                     }
                     Err(err) => {
-                        let mut failure = Map::new();
-                        failure.insert(
-                            "kind".to_string(),
-                            JsonValue::String("native_artifacts".to_string()),
-                        );
-                        failure.insert("error".to_string(), JsonValue::String(err.to_string()));
+                        let failure = crate::json_map!({
+                            "kind": "native_artifacts",
+                            "error": err.to_string(),
+                        });
                         failed_reasons.push(failure);
                     }
                 }
             }
         }
-
         if native_artifacts.is_none() && plan.includes_native_artifacts {
             let status = if dry_run { "not_executed" } else { "failed" };
-            native_artifacts = Some(JsonValue::Object({
-                let mut object = Map::new();
-                object.insert("status".to_string(), JsonValue::String(status.to_string()));
-                object.insert(
-                    "error".to_string(),
-                    JsonValue::String(if dry_run {
-                        "dry_run".to_string()
-                    } else {
-                        "warmup failed".to_string()
-                    }),
-                );
-                object
+            native_artifacts = Some(crate::json!({
+                "status": status.to_string(),
+                "error": if dry_run {
+                    "dry_run".to_string()
+                } else {
+                    "warmup failed".to_string()
+                },
             }));
         }
-
         let mut object = Map::new();
         object.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
         object.insert("force".to_string(), JsonValue::Bool(force));
@@ -391,34 +343,14 @@ impl RedDBServer {
         );
         object.insert(
             "results".to_string(),
-            JsonValue::Object({
-                let mut object = Map::new();
-                object.insert("indexes_ready".to_string(), JsonValue::Array(ready_indexes));
-                object.insert(
-                    "indexes_failed".to_string(),
-                    JsonValue::Array(failed_indexes),
-                );
-                object.insert(
-                    "graph_projections_ready".to_string(),
-                    JsonValue::Array(ready_graph),
-                );
-                object.insert(
-                    "graph_projections_failed".to_string(),
-                    JsonValue::Array(failed_graph),
-                );
-                object.insert(
-                    "analytics_jobs_queued".to_string(),
-                    JsonValue::Array(ready_jobs),
-                );
-                object.insert(
-                    "analytics_jobs_failed".to_string(),
-                    JsonValue::Array(failed_jobs),
-                );
-                object.insert(
-                    "native_artifacts".to_string(),
-                    native_artifacts.unwrap_or(JsonValue::Null),
-                );
-                object
+            crate::json!({
+                "indexes_ready": JsonValue::Array(ready_indexes),
+                "indexes_failed": JsonValue::Array(failed_indexes),
+                "graph_projections_ready": JsonValue::Array(ready_graph),
+                "graph_projections_failed": JsonValue::Array(failed_graph),
+                "analytics_jobs_queued": JsonValue::Array(ready_jobs),
+                "analytics_jobs_failed": JsonValue::Array(failed_jobs),
+                "native_artifacts": native_artifacts.unwrap_or(JsonValue::Null),
             }),
         );
         object.insert(
@@ -442,13 +374,11 @@ impl RedDBServer {
             json_response(200, JsonValue::Object(object))
         }
     }
-
     pub(crate) fn handle_serverless_reclaim(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let dry_run = json_bool_field(&payload, "dry_run").unwrap_or(false);
         let operations = match parse_serverless_reclaim_operations(&payload) {
             Ok(operations) => operations,
@@ -463,36 +393,26 @@ impl RedDBServer {
             readiness.repair_serverless,
         );
         if !dry_run && !operations.is_empty() && !repair_ready {
-            let mut object = Map::new();
-            object.insert("ready".to_string(), JsonValue::Bool(false));
-            object.insert("query_ready".to_string(), JsonValue::Bool(query_ready));
-            object.insert("write_ready".to_string(), JsonValue::Bool(write_ready));
-            object.insert("repair_ready".to_string(), JsonValue::Bool(repair_ready));
-            object.insert(
-                "required".to_string(),
-                JsonValue::Array(vec![JsonValue::String("repair".to_string())]),
+            return json_response(
+                503,
+                crate::json!({
+                    "ready": false,
+                    "query_ready": query_ready,
+                    "write_ready": write_ready,
+                    "repair_ready": repair_ready,
+                    "required": JsonValue::Array(vec![JsonValue::String("repair".into())]),
+                    "missing": JsonValue::Array(vec![JsonValue::String("repair".into())]),
+                    "error": "reclaim precondition not met: repair",
+                    "readiness": serverless_readiness_summary_to_json(
+                        query_ready,
+                        write_ready,
+                        repair_ready,
+                        &health,
+                        &authority,
+                    ),
+                }),
             );
-            object.insert(
-                "missing".to_string(),
-                JsonValue::Array(vec![JsonValue::String("repair".to_string())]),
-            );
-            object.insert(
-                "error".to_string(),
-                JsonValue::String("reclaim precondition not met: repair".to_string()),
-            );
-            object.insert(
-                "readiness".to_string(),
-                serverless_readiness_summary_to_json(
-                    query_ready,
-                    write_ready,
-                    repair_ready,
-                    &health,
-                    &authority,
-                ),
-            );
-            return json_response(503, JsonValue::Object(object));
         }
-
         let mut operations_executed = Vec::new();
         let mut failures = Vec::new();
         if !dry_run {
@@ -565,7 +485,6 @@ impl RedDBServer {
                 }
             }
         }
-
         let mut object = Map::new();
         object.insert("dry_run".to_string(), JsonValue::Bool(dry_run));
         object.insert(
@@ -584,7 +503,7 @@ impl RedDBServer {
                 if dry_run {
                     object.insert(
                         "status".to_string(),
-                        JsonValue::String("not_executed".to_string()),
+                        JsonValue::String("not_executed".into()),
                     );
                 } else {
                     object.insert(
@@ -612,7 +531,6 @@ impl RedDBServer {
         object.insert("ok".to_string(), JsonValue::Bool(failures.is_empty()));
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_rebuild_indexes(
         &self,
         body: Vec<u8>,
@@ -629,11 +547,9 @@ impl RedDBServer {
         } else {
             None
         };
-
         let collection = path_collection
             .map(|value| value.to_string())
             .or(body_collection);
-
         if let Err(err) = self
             .runtime
             .authorize_index_maintenance(collection.as_deref())
@@ -652,13 +568,11 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_create_collection(&self, body: Vec<u8>) -> HttpResponse {
         let payload = match parse_json_body(&body) {
             Ok(payload) => payload,
             Err(response) => return response,
         };
-
         let Some(name) = payload.get("name").and_then(JsonValue::as_str) else {
             return json_error(400, "field 'name' must be a string");
         };
@@ -669,15 +583,9 @@ impl RedDBServer {
             Ok(default_ttl_ms) => default_ttl_ms,
             Err(err) => return json_error(400, err.to_string()),
         };
-
         match self.runtime.create_untyped_collection(name, default_ttl_ms) {
             Ok(()) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "collection".to_string(),
-                    JsonValue::String(name.to_string()),
-                );
+                let mut object = crate::json_map!({ "ok": true, "collection": name.to_string() });
                 if let Some(default_ttl_ms) = default_ttl_ms {
                     object.insert(
                         "default_ttl_ms".to_string(),
@@ -696,26 +604,21 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_drop_collection(&self, name: &str) -> HttpResponse {
         if name.trim().is_empty() {
             return json_error(400, "collection name cannot be empty");
         }
-
         match self.runtime.drop_named_collection(name) {
-            Ok(()) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert("dropped".to_string(), JsonValue::String(name.to_string()));
-                json_response(200, JsonValue::Object(object))
-            }
+            Ok(()) => json_response(
+                200,
+                crate::json!({ "ok": true, "dropped": name.to_string() }),
+            ),
             Err(err) => {
                 let (status, message) = map_runtime_error(&err);
                 json_error(status, message)
             }
         }
     }
-
     pub(crate) fn handle_collection_ui_metadata(
         &self,
         name: &str,
@@ -726,21 +629,15 @@ impl RedDBServer {
         }
         let mut snapshot = self.runtime.catalog();
         self.runtime.leave_out_row_counts(&mut snapshot);
-        let descriptor = match snapshot.collections.iter().find(|c| c.name == name) {
-            Some(d) => d,
-            None => {
-                let mut object = crate::json::Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(false));
-                object.insert(
-                    "error".to_string(),
-                    JsonValue::String("not_found_or_not_visible".to_string()),
-                );
-                object.insert(
-                    "collection".to_string(),
-                    JsonValue::String(name.to_string()),
-                );
-                return json_response(404, JsonValue::Object(object));
-            }
+        let Some(descriptor) = snapshot.collections.iter().find(|c| c.name == name) else {
+            return json_response(
+                404,
+                crate::json!({
+                    "ok": false,
+                    "error": "not_found_or_not_visible",
+                    "collection": name.to_string(),
+                }),
+            );
         };
         let contract = self.runtime.db().collection_contract(name);
         let default_ttl_ms = self.runtime.db().collection_default_ttl_ms(name);
@@ -752,12 +649,8 @@ impl RedDBServer {
             role,
             auth_enabled,
         );
-        let mut wrapper = crate::json::Map::new();
-        wrapper.insert("ok".to_string(), JsonValue::Bool(true));
-        wrapper.insert("collection".to_string(), body);
-        json_response(200, JsonValue::Object(wrapper))
+        json_response(200, crate::json!({ "ok": true, "collection": body }))
     }
-
     fn resolve_ui_principal(
         &self,
         headers: &std::collections::BTreeMap<String, String>,
@@ -781,7 +674,6 @@ impl RedDBServer {
             None => (None, true),
         }
     }
-
     pub(crate) fn handle_describe_collection(&self, name: &str) -> HttpResponse {
         let store = self.runtime.db().store();
         match store.get_collection(name) {
@@ -792,16 +684,11 @@ impl RedDBServer {
                     } else {
                         manager.count()
                     };
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "collection".to_string(),
-                    JsonValue::String(name.to_string()),
-                );
-                object.insert(
-                    "entity_count".to_string(),
-                    crate::presentation::catalog_json::count_json(count),
-                );
+                let mut object = crate::json_map!({
+                    "ok": true,
+                    "collection": name.to_string(),
+                    "entity_count": crate::presentation::catalog_json::count_json(count),
+                });
                 if let Some(default_ttl_ms) = self.runtime.db().collection_default_ttl_ms(name) {
                     object.insert(
                         "default_ttl_ms".to_string(),
@@ -838,18 +725,15 @@ mod b146_tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
-
     const CANARY: &str = "B146_PRIVATE_CANARY";
-
     fn on_large_stack(body: fn()) {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(body)
-            .expect("spawn fixture")
+            .expect("")
             .join()
-            .expect("fixture");
+            .expect("");
     }
-
     fn call(
         server: &RedDBServer,
         token: &str,
@@ -857,35 +741,34 @@ mod b146_tests {
         path: &str,
         body: &str,
     ) -> (u16, String) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local HTTP");
-        let address = listener.local_addr().expect("local address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let server = server.clone();
         let serving = std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
-            .spawn(move || server.serve_one_on(listener).expect("serve"))
-            .expect("server thread");
-        let mut stream = TcpStream::connect(address).expect("connect");
+            .spawn(move || server.serve_one_on(listener).expect(""))
+            .expect("");
+        let mut stream = TcpStream::connect(address).expect("");
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-            .expect("read timeout");
+            .expect("");
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\
              Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        stream.write_all(request.as_bytes()).expect("request");
+        stream.write_all(request.as_bytes()).expect("");
         let mut response = String::new();
-        stream.read_to_string(&mut response).expect("response");
-        serving.join().expect("server thread");
-        let (head, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        stream.read_to_string(&mut response).expect("");
+        serving.join().expect("");
+        let (head, body) = response.split_once("\r\n\r\n").expect("");
         let status = head
             .split_whitespace()
             .nth(1)
             .and_then(|code| code.parse().ok())
-            .expect("HTTP status");
+            .expect("");
         (status, body.to_string())
     }
-
     struct Fixture {
         server: RedDBServer,
         refused: Vec<(&'static str, String)>,
@@ -893,15 +776,13 @@ mod b146_tests {
         admin: String,
         _dir: tempfile::TempDir,
     }
-
     fn sql(runtime: &RedDBRuntime, statement: &str) {
         runtime.exec(statement);
     }
-
     fn fixture() -> Fixture {
-        let dir = tempfile::tempdir().expect("temporary directory");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("b146.rdb"));
-        let runtime = RedDBRuntime::with_options(options).expect("runtime");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         sql(&runtime, "CREATE TABLE b146_t (id INTEGER, note TEXT)");
         sql(
             &runtime,
@@ -917,12 +798,7 @@ mod b146_tests {
             &runtime,
             "CREATE TREE org IN b146_tree ROOT LABEL company MAX_CHILDREN 4",
         );
-
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         for (name, role) in [
             ("denied", Role::Write),
             ("nopolicy", Role::Write),
@@ -930,10 +806,10 @@ mod b146_tests {
             ("writer", Role::Write),
             ("root", Role::Admin),
         ] {
-            auth.create_user(name, "pw", role).expect("user");
+            auth.create_user(name, "pw", role).expect("");
         }
         auth.create_user_in_tenant(Some("acme"), "tenant_writer", "pw", Role::Write)
-            .expect("tenant user");
+            .expect("");
         for (id, statement) in [
             (
                 "b146_allow",
@@ -945,8 +821,8 @@ mod b146_tests {
             ),
         ] {
             let policy = format!(r#"{{"id":"{id}","version":1,"statements":[{statement}]}}"#);
-            auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-                .expect("install policy");
+            auth.put_policy(Policy::from_json_str(&policy).expect(""))
+                .expect("");
         }
         for (user, policy) in [
             ("denied", "b146_allow"),
@@ -955,11 +831,11 @@ mod b146_tests {
             ("root", "b146_allow"),
         ] {
             auth.attach_policy(PrincipalRef::User(UserId::platform(user)), policy)
-                .expect("attach policy");
+                .expect("");
         }
         auth.set_enforcement_mode(crate::auth::enforcement_mode::PolicyEnforcementMode::PolicyOnly);
         let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
-        let login = |name: &str| auth.authenticate(name, "pw").expect("login").token;
+        let login = |name: &str| auth.authenticate(name, "pw").expect("").token;
         Fixture {
             refused: vec![
                 ("explicit deny", login("denied")),
@@ -968,7 +844,7 @@ mod b146_tests {
                 (
                     "other tenant",
                     auth.authenticate_in_tenant(Some("acme"), "tenant_writer", "pw")
-                        .expect("tenant login")
+                        .expect("")
                         .token,
                 ),
             ],
@@ -978,11 +854,9 @@ mod b146_tests {
             _dir: dir,
         }
     }
-
     fn refused(status: u16) -> bool {
         matches!(status, 401 | 403)
     }
-
     #[test]
     fn b146_collection_routes_enforce_the_callers_privileges() {
         on_large_stack(|| {
@@ -1041,19 +915,13 @@ mod b146_tests {
                     let by_role = path == "/query"
                         && status == 400
                         && text.contains("permission denied: principal=");
-                    assert!(
-                        refused(status) || by_role,
-                        "{who}: {method} {path} {body}: {status} {text}"
-                    );
-                    assert!(
-                        !text.contains(CANARY),
-                        "{who}: {method} {path} leaked: {text}"
-                    );
+                    assert!(refused(status) || by_role);
+                    assert!(!text.contains(CANARY));
                 }
             }
-            assert_eq!(rows("b146_t"), table_rows, "no refused call may write");
-            assert_eq!(rows("b146_v"), vector_rows, "no refused call may drop");
-            assert!(rows("b146_new").is_none(), "no refused call may create");
+            assert_eq!(rows("b146_t"), table_rows);
+            assert_eq!(rows("b146_v"), vector_rows);
+            assert!(rows("b146_new").is_none());
             for token in [&f.writer, &f.admin] {
                 for (method, path, body, canary) in [
                     (
@@ -1083,16 +951,15 @@ mod b146_tests {
                     ("DELETE", "/collections/b146_made", "", false),
                 ] {
                     let (status, text) = call(&f.server, token, method, path, body);
-                    assert_eq!(status, 200, "{method} {path}: {text}");
-                    assert_eq!(text.contains(CANARY), canary, "{method} {path}: {text}");
+                    assert_eq!(status, 200);
+                    assert_eq!(text.contains(CANARY), canary);
                 }
             }
             let (status, text) = call(&f.server, &f.writer, "DELETE", "/collections/b146_t", "");
-            assert_eq!(status, 200, "{text}");
+            assert_eq!(status, 200);
             assert!(rows("b146_t").is_none());
         });
     }
-
     #[test]
     fn b146_log_routes_protect_system_and_row_restricted_collections() {
         on_large_stack(|| {
@@ -1100,45 +967,44 @@ mod b146_tests {
             let store = f.server.runtime.db().store();
             store
                 .try_set_config_tree("b146.setting", &crate::json!(CANARY))
-                .expect("config");
+                .expect("");
             for name in ["red.config", "red_config"] {
                 let path = format!("/logs/{name}/query");
                 for (who, token) in f.refused.iter().chain([&("writer", f.writer.clone())]) {
                     let (status, text) = call(&f.server, token, "GET", &path, "");
-                    assert!(refused(status), "{who} {name}: {status} {text}");
+                    assert!(refused(status));
                     assert!(!text.contains(CANARY));
                 }
                 for token in [&f.writer, &f.admin] {
                     let path = format!("/logs/{name}/append");
                     let (status, text) = call(&f.server, token, "POST", &path, r#"{"key":"x"}"#);
-                    assert_eq!(status, 403, "{name}: {text}");
+                    assert_eq!(status, 403);
                 }
             }
             let (status, text) = call(&f.server, &f.writer, "GET", "/logs/b146_absent/query", "");
-            assert_eq!(status, 200, "{text}");
+            assert_eq!(status, 200);
             assert!(store.get_collection("b146_absent").is_none());
             sql(
                 &f.server.runtime,
                 "ALTER TABLE b146_t ENABLE ROW LEVEL SECURITY",
             );
             let (status, text) = call(&f.server, &f.writer, "GET", "/logs/b146_t/query", "");
-            assert_eq!(status, 403, "{text}");
+            assert_eq!(status, 403);
             sql(
                 &f.server.runtime,
                 "ALTER TABLE b146_v ENABLE ROW LEVEL SECURITY",
             );
             let body = r#"{"collection":"b146_v","k":1}"#;
             let (_, text) = call(&f.server, &f.writer, "POST", "/vectors/cluster", body);
-            assert!(!text.contains(CANARY), "{text}");
+            assert!(!text.contains(CANARY));
         });
     }
-
     #[test]
     fn b146_drop_by_name_targets_only_that_collection() {
         on_large_stack(|| {
-            let runtime = RedDBRuntime::in_memory().expect("runtime");
+            let runtime = RedDBRuntime::mem();
             let store = runtime.db().store();
-            store.create_collection("keep").expect("collection");
+            store.create_collection("keep").expect("");
             for name in [
                 "Mixed-Case",
                 "with space",
@@ -1148,7 +1014,7 @@ mod b146_tests {
             ] {
                 store.create_collection(name).expect(name);
                 runtime.drop_named_collection(name).expect(name);
-                assert!(store.get_collection(name).is_none(), "{name}");
+                assert!(store.get_collection(name).is_none());
             }
             for name in [
                 "keep\"; DROP COLLECTION \"keep",
@@ -1156,7 +1022,7 @@ mod b146_tests {
                 "keep\" --",
                 "red.config",
             ] {
-                assert!(runtime.drop_named_collection(name).is_err(), "{name}");
+                assert!(runtime.drop_named_collection(name).is_err());
             }
             assert!(store.get_collection("keep").is_some());
         });

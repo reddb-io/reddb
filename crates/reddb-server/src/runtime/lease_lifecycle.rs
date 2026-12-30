@@ -62,16 +62,13 @@ impl LeaseLifecycle {
             claim_hook: None,
         }
     }
-
     pub fn with_claim_hook(mut self, hook: ClaimHook) -> Self {
         self.claim_hook = Some(hook);
         self
     }
-
     pub fn is_held(&self) -> bool {
         self.write_gate.lease_state() == LeaseGateState::Held
     }
-
     pub fn with_snapshot_publication(
         mut self,
         publication: Arc<crate::runtime::serverless_snapshot_publication::SnapshotPublicationStore>,
@@ -81,27 +78,21 @@ impl LeaseLifecycle {
         self.initial_snapshot_path = Some(initial_snapshot_path.into());
         self
     }
-
     pub fn holder_id(&self) -> &str {
         &self.holder_id
     }
-
     pub fn database_key(&self) -> &str {
         &self.database_key
     }
-
     pub fn ttl_ms(&self) -> u64 {
         self.ttl_ms
     }
-
     pub(crate) fn refresh_delay(&self) -> Duration {
         self.write_gate.lease_remaining() / 3
     }
-
     pub fn current_lease(&self) -> Option<WriterLease> {
         self.current.lock().expect("poisoned lease mutex").clone()
     }
-
     pub fn try_acquire(&self) -> RedDBResult<()> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         self.write_gate.set_lease_state(LeaseGateState::NotHeld);
@@ -130,16 +121,16 @@ impl LeaseLifecycle {
                             .field(AuditFieldEscaper::field("error", err.clone()))
                             .build(),
                     );
-                    return Err(RedDBError::ReadOnly(format!(
+                    crate::bail!(
+                        ReadOnly,
                         "writer lease acquired but generation head claim failed: {err}"
-                    )));
+                    );
                 }
                 if let Some(publication) = &self.snapshot_publication {
                     let local_snapshot =
                         self.initial_snapshot_path.as_deref().ok_or_else(|| {
-                            RedDBError::Internal(
-                                "snapshot publication configured without a local snapshot path"
-                                    .to_string(),
+                            RedDBError::internal(
+                                "snapshot publication configured without a local snapshot path",
                             )
                         })?;
                     if let Err(err) = publication.claim(&lease, local_snapshot) {
@@ -153,16 +144,15 @@ impl LeaseLifecycle {
                                 .field(AuditFieldEscaper::field("error", err.to_string()))
                                 .build(),
                         );
-                        return Err(RedDBError::ReadOnly(format!(
+                        crate::bail!(
+                            ReadOnly,
                             "writer lease acquired but snapshot head claim failed: {err}"
-                        )));
+                        );
                     }
                 }
                 if Instant::now() >= deadline {
                     self.on_refresh_lost("acquire response arrived after the local lease deadline");
-                    return Err(RedDBError::ReadOnly(
-                        "writer lease expired during acquire".into(),
-                    ));
+                    return Err(RedDBError::read_only("writer lease expired during acquire"));
                 }
                 *self.current.lock().expect("poisoned lease mutex") = Some(lease.clone());
                 self.write_gate.grant_lease_until(deadline);
@@ -192,11 +182,10 @@ impl LeaseLifecycle {
                         .field(AuditFieldEscaper::field("error", err.to_string()))
                         .build(),
                 );
-                Err(RedDBError::Internal(format!("acquire writer lease: {err}")))
+                Err(crate::err!(Internal, "acquire writer lease: {err}"))
             }
         }
     }
-
     pub fn publish_snapshot(
         &self,
         prepare_snapshot: impl FnOnce() -> RedDBResult<reddb_file::ServerlessWriterLeaseTempFile>,
@@ -209,19 +198,19 @@ impl LeaseLifecycle {
         if let Err(err) = publication.publish(&lease, local_snapshot.path()) {
             let _transition = self.transition.lock().expect("poisoned lease transition");
             self.on_refresh_lost(&err);
-            return Err(RedDBError::ReadOnly(format!(
+            crate::bail!(
+                ReadOnly,
                 "writer snapshot publication lost its fence: {err}"
-            )));
+            );
         }
         Ok(true)
     }
-
     pub fn held_lease_for_publication(&self) -> RedDBResult<WriterLease> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         if self.write_gate.lease_state() != LeaseGateState::Held {
             self.on_refresh_lost("local writer lease expired before snapshot publication");
-            return Err(RedDBError::ReadOnly(
-                "writer lease expired before snapshot publication".to_string(),
+            return Err(RedDBError::read_only(
+                "writer lease expired before snapshot publication",
             ));
         }
         self.current
@@ -229,17 +218,13 @@ impl LeaseLifecycle {
             .expect("poisoned lease mutex")
             .clone()
             .ok_or_else(|| {
-                RedDBError::ReadOnly(
-                    "snapshot publication requires an acquired writer lease".to_string(),
-                )
+                RedDBError::read_only("snapshot publication requires an acquired writer lease")
             })
     }
-
     pub fn mark_publication_fenced(&self, reason: &str) {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         self.on_refresh_lost(reason);
     }
-
     pub fn refresh(&self) -> RedDBResult<()> {
         let mut pause = FIRST_REFRESH_PAUSE;
         while !self.try_refresh(pause)? {
@@ -248,32 +233,24 @@ impl LeaseLifecycle {
         }
         Ok(())
     }
-
     fn try_refresh(&self, pause: Duration) -> RedDBResult<bool> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         let deadline = self.request_deadline()?;
-        let snapshot = match self.current.lock().expect("poisoned lease mutex").clone() {
-            Some(lease) => lease,
-            None => {
-                return Err(RedDBError::Internal(
-                    "refresh called without an acquired lease".to_string(),
-                ));
-            }
+        let Some(snapshot) = self.current.lock().expect("poisoned lease mutex").clone() else {
+            return Err(RedDBError::internal(
+                "refresh called without an acquired lease",
+            ));
         };
         if self.write_gate.lease_state() != LeaseGateState::Held {
             self.on_refresh_lost("local writer lease deadline expired");
-            return Err(RedDBError::ReadOnly(
-                "writer lease expired before refresh".into(),
-            ));
+            return Err(RedDBError::read_only("writer lease expired before refresh"));
         }
         let term = (self.current_term)();
         match self.store.refresh_for_term(&snapshot, self.ttl_ms, term) {
             Ok(updated) => {
                 if Instant::now() >= deadline {
                     self.on_refresh_lost("refresh response arrived after the local lease deadline");
-                    return Err(RedDBError::ReadOnly(
-                        "writer lease expired during refresh".into(),
-                    ));
+                    return Err(RedDBError::read_only("writer lease expired during refresh"));
                 }
                 *self.current.lock().expect("poisoned lease mutex") = Some(updated);
                 self.write_gate.grant_lease_until(deadline);
@@ -292,11 +269,10 @@ impl LeaseLifecycle {
             }
             Err(err) => {
                 self.on_refresh_lost(err);
-                Err(RedDBError::Internal("writer lease lost".to_string()))
+                Err(RedDBError::internal("writer lease lost"))
             }
         }
     }
-
     pub(crate) fn note_clean_stop(&self) {
         let Some(publication) = &self.snapshot_publication else {
             return;
@@ -309,7 +285,6 @@ impl LeaseLifecycle {
             );
         }
     }
-
     pub fn release(&self) -> RedDBResult<()> {
         let _transition = self.transition.lock().expect("poisoned lease transition");
         self.write_gate.set_lease_state(LeaseGateState::NotHeld);
@@ -353,20 +328,16 @@ impl LeaseLifecycle {
             }
         }
     }
-
     fn request_deadline(&self) -> RedDBResult<Instant> {
         let ttl = self
             .ttl_ms
             .checked_sub(1)
             .filter(|ttl| *ttl > 0)
-            .ok_or_else(|| {
-                RedDBError::InvalidOperation("writer lease TTL must exceed 1 ms".into())
-            })?;
+            .ok_or_else(|| RedDBError::invalid_op("writer lease TTL must exceed 1 ms"))?;
         Instant::now()
             .checked_add(Duration::from_millis(ttl))
-            .ok_or_else(|| RedDBError::InvalidOperation("writer lease TTL is too large".into()))
+            .ok_or_else(|| RedDBError::invalid_op("writer lease TTL is too large"))
     }
-
     fn on_refresh_lost(&self, err: impl std::fmt::Display) {
         tracing::error!(
             target: "reddb::serverless::lease",
@@ -446,7 +417,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-
     fn temp_prefix(tag: &str) -> PathBuf {
         let mut p = PathBuf::from(std::env::temp_dir());
         p.push(format!(
@@ -457,7 +427,6 @@ mod tests {
         std::fs::create_dir_all(&p).unwrap();
         p
     }
-
     fn build_lifecycle(
         tag: &str,
     ) -> (
@@ -471,7 +440,6 @@ mod tests {
             build_lifecycle_with_term(tag, 1);
         (lifecycle, write_gate, audit_log, drain_counter, prefix)
     }
-
     fn build_lifecycle_with_term(
         tag: &str,
         initial_term: u64,
@@ -519,7 +487,6 @@ mod tests {
             prefix,
         )
     }
-
     enum Write {
         Lost,
         AnswerLost,
@@ -533,11 +500,9 @@ mod tests {
         writes: Mutex<VecDeque<Write>>,
         late: Mutex<Option<(Vec<u8>, ConditionalPut)>>,
     }
-
     fn no_answer<T>() -> Result<T, BackendError> {
         Err(BackendError::Transport("no answer".into()))
     }
-
     impl RemoteBackend for BadLine {
         fn name(&self) -> &str {
             "bad-line"
@@ -558,7 +523,6 @@ mod tests {
             LocalBackend.list(prefix)
         }
     }
-
     impl AtomicRemoteBackend for BadLine {
         fn object_version(&self, key: &str) -> Result<Option<BackendObjectVersion>, BackendError> {
             self.reads.fetch_add(1, Ordering::SeqCst);
@@ -585,7 +549,7 @@ mod tests {
                 std::fs::write(&earlier, bytes).unwrap();
                 LocalBackend
                     .upload_conditional(&earlier, key, condition)
-                    .expect("the late write is still valid");
+                    .expect("");
                 std::fs::remove_file(earlier).unwrap();
             }
             let write = self.writes.lock().unwrap().pop_front();
@@ -621,7 +585,6 @@ mod tests {
             LocalBackend.delete_conditional(key, condition)
         }
     }
-
     struct OnBadLine {
         lifecycle: Arc<LeaseLifecycle>,
         line: Arc<BadLine>,
@@ -629,17 +592,16 @@ mod tests {
         drained: Arc<AtomicUsize>,
         prefix: PathBuf,
     }
-
     fn on_bad_line(tag: &str, ttl_ms: u64) -> OnBadLine {
         let (mut lifecycle, gate, _audit, drained, prefix) = build_lifecycle(tag);
         let line = Arc::new(BadLine::default());
-        let owned = Arc::get_mut(&mut lifecycle).expect("test owns the lifecycle");
+        let owned = Arc::get_mut(&mut lifecycle).expect("");
         owned.store = Arc::new(
             LeaseStore::new(Arc::clone(&line) as Arc<dyn AtomicRemoteBackend>)
                 .with_prefix(prefix.to_string_lossy().to_string()),
         );
         owned.ttl_ms = ttl_ms;
-        lifecycle.try_acquire().expect("acquire");
+        lifecycle.try_acquire().expect("");
         line.reads.store(0, Ordering::SeqCst);
         OnBadLine {
             lifecycle,
@@ -649,45 +611,39 @@ mod tests {
             prefix,
         }
     }
-
     impl OnBadLine {
         fn assert_kept(&self) {
             assert_eq!(self.gate.lease_state(), LeaseGateState::Held);
             assert_eq!(self.drained.load(Ordering::SeqCst), 0);
-            let published = self.lifecycle.store.current("main").expect("read");
+            let published = self.lifecycle.store.current("main").expect("");
             assert_eq!(published, self.lifecycle.current_lease());
-            assert_eq!(published.expect("a lease").holder_id, "writer-1");
+            assert_eq!(published.expect("").holder_id, "writer-1");
         }
-
         fn assert_lost(&self) {
             assert_eq!(self.gate.lease_state(), LeaseGateState::NotHeld);
             assert_eq!(self.drained.load(Ordering::SeqCst), 1);
             assert!(self.lifecycle.current_lease().is_none());
         }
     }
-
     impl Drop for OnBadLine {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.prefix);
         }
     }
-
     #[test]
     fn a_failed_request_does_not_cost_the_lease() {
         let server = on_bad_line("one-failure", 60_000);
-        let before = server.lifecycle.current_lease().expect("lease");
+        let before = server.lifecycle.current_lease().expect("");
         server.line.failing_reads.store(1, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(5));
-        server.lifecycle.refresh().expect("the second try works");
+        server.lifecycle.refresh().expect("");
         server.assert_kept();
-        let after = server.lifecycle.current_lease().expect("lease");
+        let after = server.lifecycle.current_lease().expect("");
         assert!(after.expires_at_ms > before.expires_at_ms);
-
         server.line.writes.lock().unwrap().push_back(Write::Lost);
-        server.lifecycle.refresh().expect("the second write works");
+        server.lifecycle.refresh().expect("");
         server.assert_kept();
     }
-
     #[test]
     fn a_store_that_stays_away_costs_the_lease_at_its_deadline() {
         let server = on_bad_line("no-store", 1_500);
@@ -700,26 +656,21 @@ mod tests {
         server.lifecycle.refresh().expect_err("no store");
         let took = started.elapsed();
         server.assert_lost();
-        assert!(
-            server.line.reads.load(Ordering::SeqCst) >= 3,
-            "several tries"
-        );
-        assert!(took >= left / 3, "gave up after {took:?} of {left:?}");
+        assert!(server.line.reads.load(Ordering::SeqCst) >= 3);
+        assert!(took >= left / 3);
     }
-
     #[test]
     fn a_refresh_that_arrived_without_an_answer_is_its_own() {
         let server = on_bad_line("answer-lost", 60_000);
         for write in [Write::AnswerLost, Write::Late] {
             server.line.writes.lock().unwrap().push_back(write);
-            server.lifecycle.refresh().expect("it knows its own write");
+            server.lifecycle.refresh().expect("");
             assert!(server.line.writes.lock().unwrap().is_empty());
             assert!(server.line.late.lock().unwrap().is_none());
             server.assert_kept();
         }
         assert_eq!(server.lifecycle.current_lease().unwrap().generation, 1);
     }
-
     #[test]
     fn another_holder_ends_the_tries_at_once() {
         let server = on_bad_line("second-holder", 60_000);
@@ -735,11 +686,10 @@ mod tests {
         let published = server.lifecycle.store.current("main").unwrap().unwrap();
         assert_eq!(published.holder_id, "writer-2");
     }
-
     fn http_store(silent: Arc<AtomicUsize>) -> String {
         use std::io::{BufRead, BufReader, Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listen");
-        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let url = format!("http://{}", listener.local_addr().expect(""));
         std::thread::spawn(move || {
             let mut unanswered = Vec::new();
             let mut objects = std::collections::HashMap::<String, (String, Vec<u8>)>::new();
@@ -779,7 +729,7 @@ mod tests {
                 };
                 let length = header("content-length").and_then(|value| value.parse().ok());
                 let mut body = vec![0; length.unwrap_or(0)];
-                reader.read_exact(&mut body).expect("request body");
+                reader.read_exact(&mut body).expect("");
                 let stored = objects.get(&key).map(|(tag, _)| tag.clone());
                 let (status, tag, answer) = match (method.as_str(), stored) {
                     ("PUT", stored) => {
@@ -811,14 +761,13 @@ mod tests {
         });
         url
     }
-
     #[test]
     fn a_store_that_is_silent_for_a_while_does_not_cost_the_lease() {
         use crate::storage::backend::{AtomicHttpBackend, HttpBackendConfig};
         let silent = Arc::new(AtomicUsize::new(0));
         let config =
             HttpBackendConfig::new(http_store(Arc::clone(&silent))).with_conditional_writes(true);
-        let backend = AtomicHttpBackend::try_new(config).expect("conditional writes");
+        let backend = AtomicHttpBackend::try_new(config).expect("");
         let (parts, gate, audit, drained, prefix) = build_lifecycle("silent-store");
         let ttl_ms = 12_000;
         let lifecycle = LeaseLifecycle::new(
@@ -831,22 +780,20 @@ mod tests {
             "main".to_string(),
             ttl_ms,
         );
-        lifecycle.try_acquire().expect("acquire");
-        let before = lifecycle.current_lease().expect("lease");
-
+        lifecycle.try_acquire().expect("");
+        let before = lifecycle.current_lease().expect("");
         silent.store(1, Ordering::SeqCst);
         let started = Instant::now();
-        lifecycle.refresh().expect("the store answers again");
+        lifecycle.refresh().expect("");
         assert_eq!(silent.load(Ordering::SeqCst), 0);
         assert!(started.elapsed() >= Duration::from_millis(1_500));
         assert_eq!(gate.lease_state(), LeaseGateState::Held);
         assert_eq!(drained.load(Ordering::SeqCst), 0);
-        let after = lifecycle.current_lease().expect("lease");
+        let after = lifecycle.current_lease().expect("");
         assert!(after.expires_at_ms > before.expires_at_ms);
-        assert_eq!(lifecycle.store.current("main").expect("read"), Some(after));
+        assert_eq!(lifecycle.store.current("main").expect(""), Some(after));
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn a_stop_does_not_wait_for_the_tries() {
         let server = on_bad_line("stop", 60_000);
@@ -860,13 +807,12 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         let started = Instant::now();
-        server.lifecycle.release().expect("release");
-        assert!(refresh.join().expect("no panic").is_err());
+        server.lifecycle.release().expect("");
+        assert!(refresh.join().expect("").is_err());
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(server.gate.lease_state(), LeaseGateState::NotHeld);
-        assert_eq!(server.drained.load(Ordering::SeqCst), 0, "it was no loss");
+        assert_eq!(server.drained.load(Ordering::SeqCst), 0);
     }
-
     #[test]
     fn long_snapshot_upload_never_costs_the_lease() {
         let (mut lifecycle, gate, _audit, drain, prefix) = build_lifecycle("long-upload");
@@ -877,42 +823,37 @@ mod tests {
                 remote.to_string_lossy().to_string(),
             ),
         );
-        publication.observe_for_boot().expect("observe empty head");
+        publication.observe_for_boot().expect("");
         let initial = prefix.join("initial.rdb");
         std::fs::write(&initial, b"initial").unwrap();
         {
-            let owned = Arc::get_mut(&mut lifecycle).expect("test owns the lifecycle");
+            let owned = Arc::get_mut(&mut lifecycle).expect("");
             owned.snapshot_publication = Some(publication);
             owned.initial_snapshot_path = Some(initial);
         }
-        lifecycle
-            .try_acquire()
-            .expect("acquire with initial snapshot");
+        lifecycle.try_acquire().expect("");
         let published = lifecycle
             .publish_snapshot(|| {
                 let (done, renewed) = std::sync::mpsc::channel();
                 let owner = Arc::clone(&lifecycle);
                 let refresher = std::thread::spawn(move || {
                     for _ in 0..3 {
-                        owner.refresh().expect("renewal keeps succeeding");
+                        owner.refresh().expect("");
                     }
-                    done.send(()).expect("capture is waiting for renewal");
+                    done.send(()).expect("");
                 });
-                renewed
-                    .recv_timeout(Duration::from_secs(15))
-                    .expect("renew while capture is blocked");
-                refresher.join().expect("refresher finished");
+                renewed.recv_timeout(Duration::from_secs(15)).expect("");
+                refresher.join().expect("");
                 let payload = reddb_file::ServerlessWriterLeaseTempFile::new("slow-upload");
-                payload.write_bytes(b"slow").expect("write snapshot");
+                payload.write_bytes(b"slow").expect("");
                 Ok(payload)
             })
-            .expect("slow publication succeeds");
+            .expect("");
         assert!(published);
         assert_eq!(gate.lease_state(), LeaseGateState::Held);
         assert_eq!(drain.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn acquire_flips_gate_to_held_and_records_audit() {
         let (lifecycle, gate, audit, drain, prefix) = build_lifecycle("acquire");
@@ -926,19 +867,12 @@ mod tests {
         assert!(body.contains("\"outcome\":\"success\""));
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn successor_acquire_cannot_leave_expired_predecessor_writable() {
         let (mut lifecycle, gate, _audit, drain, prefix) = build_lifecycle("expiry");
-        Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference")
-            .ttl_ms = 1_000;
-        lifecycle
-            .try_acquire()
-            .expect("first writer acquires lease");
-        let first = lifecycle
-            .current_lease()
-            .expect("acquire publishes the current lease");
+        Arc::get_mut(&mut lifecycle).expect("").ttl_ms = 1_000;
+        lifecycle.try_acquire().expect("");
+        let first = lifecycle.current_lease().expect("");
         let remaining = first
             .expires_at_ms
             .saturating_sub(crate::utils::now_unix_millis());
@@ -946,7 +880,7 @@ mod tests {
         let successor = lifecycle
             .store
             .try_acquire_for_term("main", "writer-2", 60_000, 1)
-            .expect("successor acquires expired lease");
+            .expect("");
         assert!(successor.generation > first.generation);
         assert!(gate
             .check(crate::runtime::write_gate::WriteKind::Dml)
@@ -954,76 +888,59 @@ mod tests {
         assert!(lifecycle.refresh().is_err());
         assert_eq!(drain.load(Ordering::SeqCst), 1);
         assert!(lifecycle.current_lease().is_none());
-        lifecycle
-            .store
-            .release(&successor)
-            .expect("successor lease releases cleanly");
+        lifecycle.store.release(&successor).expect("");
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn refresh_cannot_reopen_a_released_gate() {
         let (lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("release-race");
-        lifecycle.try_acquire().expect("writer acquires lease");
+        lifecycle.try_acquire().expect("");
         let worker = lifecycle.clone();
         let refresh = std::thread::spawn(move || worker.refresh());
-        lifecycle.release().expect("lease release succeeds");
-        let _ = refresh.join().expect("refresh worker does not panic");
+        lifecycle.release().expect("");
+        let _ = refresh.join().expect("");
         assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
         assert!(lifecycle.current_lease().is_none());
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn renewal_installs_a_new_local_deadline() {
         let (lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("renewal");
-        lifecycle.try_acquire().expect("writer acquires lease");
+        lifecycle.try_acquire().expect("");
         gate.grant_lease_until(Instant::now() + Duration::from_millis(100));
-        lifecycle.refresh().expect("lease refresh succeeds");
+        lifecycle.refresh().expect("");
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(gate.lease_state(), LeaseGateState::Held);
-        lifecycle.release().expect("lease release succeeds");
+        lifecycle.release().expect("");
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn minimum_configured_ttl_schedules_refresh_before_expiry() {
         let (mut lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("short-ttl");
-        Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference")
-            .ttl_ms = 1_000;
-        lifecycle.try_acquire().expect("writer acquires lease");
+        Arc::get_mut(&mut lifecycle).expect("").ttl_ms = 1_000;
+        lifecycle.try_acquire().expect("");
         let delay = lifecycle.refresh_delay();
         assert!(delay < Duration::from_millis(334));
         assert!(delay < gate.lease_remaining());
         gate.grant_lease_until(Instant::now() + Duration::from_millis(90));
         assert!(lifecycle.refresh_delay() <= Duration::from_millis(30));
-        lifecycle.release().expect("lease release succeeds");
+        lifecycle.release().expect("");
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn local_deadline_accounts_for_backend_timestamp_quantization() {
         let (mut lifecycle, _gate, _audit, _drain, prefix) = build_lifecycle("quantization");
-        Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference")
-            .ttl_ms = 1;
+        Arc::get_mut(&mut lifecycle).expect("").ttl_ms = 1;
         assert!(lifecycle.request_deadline().is_err());
-        Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference")
-            .ttl_ms = 1_000;
-        let deadline = lifecycle
-            .request_deadline()
-            .expect("one-second TTL has a conservative deadline");
+        Arc::get_mut(&mut lifecycle).expect("").ttl_ms = 1_000;
+        let deadline = lifecycle.request_deadline().expect("");
         assert!(deadline.saturating_duration_since(Instant::now()) <= Duration::from_millis(999));
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn delayed_acquire_response_never_opens_admission() {
         let (mut lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("delayed-acquire");
-        let lifecycle_mut = Arc::get_mut(&mut lifecycle)
-            .expect("invariant: test owns the only lifecycle reference");
+        let lifecycle_mut = Arc::get_mut(&mut lifecycle).expect("");
         lifecycle_mut.ttl_ms = 2;
         lifecycle_mut.current_term = Arc::new(|| {
             std::thread::sleep(Duration::from_millis(5));
@@ -1034,7 +951,6 @@ mod tests {
         assert!(lifecycle.current_lease().is_none());
         let _ = std::fs::remove_dir_all(prefix);
     }
-
     #[test]
     fn acquire_stamps_current_replication_term() {
         let (lifecycle, _gate, _audit, _drain, _term, prefix) =
@@ -1043,7 +959,6 @@ mod tests {
         assert_eq!(lifecycle.current_lease().unwrap().term, 7);
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn release_flips_gate_to_not_held_and_clears_inner_state() {
         let (lifecycle, gate, audit, _drain, prefix) = build_lifecycle("release");
@@ -1056,7 +971,6 @@ mod tests {
         assert!(body.contains("lease/release"));
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn release_is_idempotent_when_no_lease_held() {
         let (lifecycle, gate, _audit, _drain, prefix) = build_lifecycle("release-idem");
@@ -1064,39 +978,34 @@ mod tests {
         assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn refresh_without_acquire_keeps_gate_closed() {
         let (lifecycle, gate, _audit, drain, prefix) = build_lifecycle("refresh-noop");
         let err = lifecycle.refresh().unwrap_err();
         match err {
             RedDBError::Internal(msg) => assert!(msg.contains("without an acquired lease")),
-            other => panic!("expected Internal, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
         assert_eq!(drain.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn refresh_fences_when_current_term_advances() {
         let (lifecycle, gate, _audit, drain, current_term, prefix) =
             build_lifecycle_with_term("refresh-stale-term", 4);
         lifecycle.try_acquire().unwrap();
         current_term.store(5, Ordering::SeqCst);
-
         let err = lifecycle.refresh().unwrap_err();
-
         match err {
             RedDBError::Internal(msg) => assert_eq!(msg, "writer lease lost"),
-            other => panic!("expected Internal, got {other:?}"),
+            other => panic!("{other:?}"),
         }
         assert_eq!(gate.lease_state(), LeaseGateState::NotHeld);
         assert_eq!(drain.load(Ordering::SeqCst), 1);
         assert!(lifecycle.current_lease().is_none());
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn admin_promote_lease_audits_success() {
         let prefix = temp_prefix("admin-ok");
@@ -1112,7 +1021,6 @@ mod tests {
         assert!(body.contains("\"outcome\":\"success\""));
         let _ = std::fs::remove_dir_all(&prefix);
     }
-
     #[test]
     fn admin_promote_lease_does_not_flip_a_separate_gate() {
         let prefix = temp_prefix("admin-no-gate");

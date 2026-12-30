@@ -8,21 +8,16 @@ use reddb_types::Value;
 #[test]
 fn regression_sql_snapshots_match() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/regress");
-    let cases = discover_cases(&root.join("sql"), &root.join("expected")).expect("discover cases");
-    assert!(
-        !cases.is_empty(),
-        "expected at least one regression fixture"
-    );
-
+    let cases = discover_cases(&root.join("sql"), &root.join("expected")).expect("");
+    assert!(!cases.is_empty());
     let mut failures = Vec::new();
     for case in &cases {
         let runtime = super::support::persistent_test_runtime("surface-regress");
-        let failure = run_case(case, |sql| execute_statement(&runtime, sql)).expect("run case");
+        let failure = run_case(case, |sql| execute_statement(&runtime, sql)).expect("");
         if let Some(failure) = failure {
             failures.push(format!("case `{}` diff:\n{}", failure.name, failure.diff));
         }
     }
-
     if !failures.is_empty() {
         panic!("{}\n", failures.join("\n"));
     }
@@ -47,7 +42,6 @@ fn format_runtime_result(result: &RuntimeQueryResult) -> String {
             other => format!("{}\n", other.to_ascii_uppercase()),
         };
     }
-
     let columns = if !result.result.columns.is_empty() {
         result.result.columns.clone()
     } else {

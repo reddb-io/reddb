@@ -1,5 +1,6 @@
 #![cfg(feature = "turbo-crash-inject")]
 
+use std::sync::atomic::Ordering;
 #[path = "support/runtime_ext.rs"]
 mod runtime_ext;
 use runtime_ext::RuntimeTestExt;
@@ -35,7 +36,7 @@ fn db_path(tag: &str) -> TempDb {
     let dir = tempfile::Builder::new()
         .prefix(&format!("reddb-test-turbo-crash-inject-{tag}-"))
         .tempdir()
-        .expect("temp dir");
+        .expect("");
     let path = dir.path().join("reddb.rdb");
     TempDb { _dir: dir, path }
 }
@@ -52,15 +53,10 @@ impl TurboCrashInjector for PanicOnce {
         }
         if self
             .fired
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            )
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            panic!("turbo-crash-inject: simulated crash at {:?}", point);
+            panic!("{:?}", point);
         }
     }
 }
@@ -136,35 +132,25 @@ fn install_panic_injector(point: InjectionPoint) -> Arc<PanicOnce> {
 fn crash_before_index_commit_recovers_via_wal_replay() {
     let _serial = injector_test_lock().lock();
     let path = db_path("before-index-commit");
-
     {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("boot persistent");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine");
         insert_vector(&rt, "cx", "survivor", &synth_vector(0));
-
         let _injector = install_panic_injector(InjectionPoint::BeforeIndexCommit);
         let _ = try_insert_vector(&rt, "cx", "recovered", &synth_vector(1));
         install(None);
     }
-
-    let rt =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen persistent");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let hits = search_contents(&rt, "cx", &synth_vector(1), 5);
-    assert!(
-        hits.iter().any(|c| c == "recovered"),
-        "INSERT WAL-fsync'd before crash must be recovered: {hits:?}"
-    );
+    assert!(hits.iter().any(|c| c == "recovered"));
 }
 
 #[test]
 fn crash_mid_checkpoint_does_not_lose_acked_inserts() {
     let _serial = injector_test_lock().lock();
     let path = db_path("mid-checkpoint");
-
     {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("boot persistent");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine");
         for i in 0..5 {
             insert_vector(&rt, "cx", &format!("v{i}"), &synth_vector(i));
@@ -176,16 +162,11 @@ fn crash_mid_checkpoint_does_not_lose_acked_inserts() {
         });
         install(None);
     }
-
-    let rt =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen persistent");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let hits = search_contents(&rt, "cx", &synth_vector(0), 8);
     for i in 0..5 {
         let want = format!("v{i}");
-        assert!(
-            hits.iter().any(|c| c == &want),
-            "INSERT acked before checkpoint must survive ({want}): {hits:?}"
-        );
+        assert!(hits.iter().any(|c| c == &want));
     }
 }
 
@@ -194,10 +175,8 @@ fn crash_in_partial_tail_recovers_to_clean_boundary() {
     let _serial = injector_test_lock().lock();
     let path = db_path("partial-tail");
     let n = 33;
-
     {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("boot persistent");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rt.exec("CREATE COLLECTION cx KIND vector.turbo DIM 8 METRIC cosine");
         for i in 0..n {
             insert_vector(&rt, "cx", &format!("v{i}"), &synth_vector(i));
@@ -206,16 +185,11 @@ fn crash_in_partial_tail_recovers_to_clean_boundary() {
         let _ = try_insert_vector(&rt, "cx", "tail-killed", &synth_vector(n));
         install(None);
     }
-
-    let rt =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen persistent");
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let hits = search_contents(&rt, "cx", &synth_vector(0), 64);
     for i in 0..n {
         let want = format!("v{i}");
-        assert!(
-            hits.iter().any(|c| c == &want),
-            "pre-tail INSERT must survive ({want})"
-        );
+        assert!(hits.iter().any(|c| c == &want));
     }
     let killed_present = hits.iter().any(|c| c == "tail-killed");
     if killed_present {}

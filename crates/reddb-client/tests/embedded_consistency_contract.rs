@@ -9,16 +9,13 @@ use reddb_client::{
 
 #[tokio::test]
 async fn embedded_single_node_satisfies_strong_and_bounded_reads() {
-    let db = Reddb::connect("memory://")
-        .await
-        .expect("embedded database");
+    let db = Reddb::connect("memory://").await.expect("");
     db.query("CREATE TABLE readings (id INTEGER)")
         .await
-        .expect("create table");
+        .expect("");
     db.query("INSERT INTO readings (id) VALUES (1)")
         .await
-        .expect("insert row");
-
+        .expect("");
     for options in [
         QueryOptions::strong(),
         QueryOptions::bounded_staleness(Duration::ZERO),
@@ -27,16 +24,14 @@ async fn embedded_single_node_satisfies_strong_and_bounded_reads() {
         let result = db
             .query_with_options("SELECT id FROM readings", options)
             .await
-            .expect("single node satisfies the requested consistency");
+            .expect("");
         assert_eq!(result.rows.len(), 1);
     }
 }
 
 #[tokio::test]
 async fn embedded_rejects_external_causal_bookmark() {
-    let db = Reddb::connect("memory://")
-        .await
-        .expect("embedded database");
+    let db = Reddb::connect("memory://").await.expect("");
     let error = db
         .query_with_options(
             "SELECT 1",
@@ -53,15 +48,13 @@ async fn embedded_rejects_external_causal_bookmark() {
 #[tokio::test]
 async fn ram_and_temporary_uris_are_isolated_and_support_transactions() {
     for uri in ["memory://", "tmp://"] {
-        let first = Reddb::connect(uri).await.expect("open first database");
-        let second = Reddb::connect(uri)
-            .await
-            .expect("open independent database");
+        let first = Reddb::connect(uri).await.expect("");
+        let second = Reddb::connect(uri).await.expect("");
         for database in [&first, &second] {
             database
                 .query("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
                 .await
-                .expect("create table");
+                .expect("");
         }
         for sql in [
             "BEGIN",
@@ -73,28 +66,24 @@ async fn ram_and_temporary_uris_are_isolated_and_support_transactions() {
         ] {
             first.query(sql).await.expect(sql);
         }
-        let rows = first
-            .query("SELECT name FROM items")
-            .await
-            .expect("read rows")
-            .rows;
-        assert_eq!(rows.len(), 1, "{uri}");
+        let rows = first.query("SELECT name FROM items").await.expect("").rows;
+        assert_eq!(rows.len(), 1);
         assert!(rows[0].iter().any(|(column, value)| column == "name"
             && matches!(value, ValueOut::String(name) if name == "committed")));
         assert!(second
             .query("SELECT id FROM items")
             .await
-            .expect("read independent rows")
+            .expect("")
             .rows
             .is_empty());
-        first.close().await.expect("close first database");
-        second.close().await.expect("close independent database");
+        first.close().await.expect("");
+        second.close().await.expect("");
     }
 }
 
 #[tokio::test]
 async fn embedded_single_file_reopens_with_committed_data() {
-    let directory = tempfile::tempdir().expect("temporary directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("driver-contract.rdb");
     let normalized = path.to_string_lossy().replace('\\', "/");
     let uri = if normalized.starts_with('/') {
@@ -102,39 +91,30 @@ async fn embedded_single_file_reopens_with_committed_data() {
     } else {
         format!("file:///{normalized}")
     };
-
-    let first = Reddb::connect(&uri)
-        .await
-        .expect("open single-file database");
+    let first = Reddb::connect(&uri).await.expect("");
     first
         .query("CREATE TABLE durable_items (id INTEGER, name TEXT)")
         .await
-        .expect("create table");
+        .expect("");
     first
         .query("INSERT INTO durable_items (id, name) VALUES (1, 'persisted')")
         .await
-        .expect("insert row");
-    first.close().await.expect("checkpoint database");
+        .expect("");
+    first.close().await.expect("");
     drop(first);
-
-    let second = Reddb::connect(&uri).await.expect("reopen same database");
+    let second = Reddb::connect(&uri).await.expect("");
     let result = second
         .query("SELECT name FROM durable_items WHERE id = 1")
         .await
-        .expect("read committed row after reopen");
+        .expect("");
     assert_eq!(result.rows.len(), 1);
     assert!(result.rows[0].iter().any(|(column, value)| column == "name"
         && matches!(value, ValueOut::String(name) if name == "persisted")));
-    second.close().await.expect("checkpoint reopened database");
+    second.close().await.expect("");
     drop(second);
-
     let artifacts = std::fs::read_dir(directory.path())
-        .expect("list database directory")
-        .map(|entry| entry.expect("directory entry").path())
+        .expect("")
+        .map(|entry| entry.expect("").path())
         .collect::<Vec<_>>();
-    assert_eq!(
-        artifacts,
-        [path],
-        "embedded persistence must leave exactly one canonical database file"
-    );
+    assert_eq!(artifacts, [path]);
 }

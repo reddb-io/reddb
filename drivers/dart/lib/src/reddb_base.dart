@@ -1,5 +1,4 @@
 import 'dart:typed_data';
-
 import 'conn.dart';
 import 'embedded/embedded_conn_stub.dart'
     if (dart.library.ffi) 'embedded/embedded_conn_native.dart';
@@ -10,7 +9,6 @@ import 'options.dart';
 import 'redwire/conn.dart';
 import 'url.dart';
 import 'routing.dart';
-
 Future<Reddb> connect(
   String uri, {
   ConnectOptions options = const ConnectOptions(),
@@ -33,7 +31,6 @@ Future<Reddb> connect(
   try { await router.refresh(); return Reddb._(router); }
   catch (_) { await router.close(); rethrow; }
 }
-
 Future<Reddb> _connectDirect(
   String uri, {
   ConnectOptions options = const ConnectOptions(),
@@ -45,7 +42,6 @@ Future<Reddb> _connectDirect(
   if (parsed.host == null) {
     throw InvalidUri("URI '$uri' is missing a host");
   }
-
   if (parsed.isHttp) {
     final scheme = parsed.kind;
     final port = parsed.port ?? defaultPortFor(parsed.kind);
@@ -66,7 +62,6 @@ Future<Reddb> _connectDirect(
     }
     return Reddb._(http);
   }
-
   final port = parsed.port ?? defaultPortFor(parsed.kind);
   final token = options.token ?? parsed.token;
   final conn = await RedwireConn.connect(
@@ -80,40 +75,29 @@ Future<Reddb> _connectDirect(
   );
   return Reddb._(conn);
 }
-
 class Reddb implements Querier {
   Reddb._(this._conn);
-
   final Conn _conn;
-
   Future<Uint8List> queryWithOptions(String sql, ReadOptions options, {List<Object?>? params}) {
     final client = _conn;
     if (client is RoutedConn) return client.queryWithOptions(sql, options, params: params);
     throw RedDBError('CONSISTENCY_UNSUPPORTED', 'connection does not support read consistency');
   }
-
   late final Helpers helpers = Helpers(this);
-
   @override
   Future<Uint8List> query(String sql, {List<Object?>? params}) =>
       _conn.query(sql, params: params);
-
   Future<Uint8List> insert(String collection, Map<String, dynamic> payload) =>
       _conn.insert(collection, payload);
-
   Future<Uint8List> bulkInsert(
     String collection,
     List<Map<String, dynamic>> rows,
   ) =>
       _conn.bulkInsert(collection, rows);
-
   Future<Uint8List> get(String collection, String id) =>
       _conn.get(collection, id);
-
   Future<Uint8List> delete(String collection, String id) =>
       _conn.delete(collection, id);
-
   Future<void> ping() => _conn.ping();
-
   Future<void> close() => _conn.close();
 }

@@ -33,11 +33,9 @@ impl RequestCancellation {
     pub(crate) fn new() -> Self {
         Self::default()
     }
-
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
-
     pub(crate) fn install(&self) -> RequestCancellationScope {
         let previous =
             REQUEST_CANCEL.with(|slot| slot.borrow_mut().replace(Arc::clone(&self.cancelled)));
@@ -141,7 +139,7 @@ impl<'a> Scope<'a> {
                     (current < maximum).then(|| current + 1)
                 })
                 .map_err(|current| {
-                    RedDBError::QuotaExceeded(format!("rate:query_concurrency:{current}:{maximum}"))
+                    crate::err!(QuotaExceeded, "rate:query_concurrency:{current}:{maximum}")
                 })?;
             scope.slot = Some(slots);
         }
@@ -192,30 +190,27 @@ impl QueryCancellationHandle {
             deadline,
         }
     }
-
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
         self.cancelled.is_some() || self.deadline.is_some()
     }
-
     #[inline]
     pub(crate) fn check(&self) -> RedDBResult<()> {
         if let Some(flag) = &self.cancelled {
-            if flag.load(Ordering::Acquire) {
-                return Err(RedDBError::QuotaExceeded(
-                    "duration:query_cancelled:request_deadline".to_string(),
-                ));
-            }
+            crate::bail_if!(
+                flag.load(Ordering::Acquire),
+                RedDBError::quota("duration:query_cancelled:request_deadline")
+            );
         }
         if let Some((started, max)) = self.deadline {
             let elapsed = started.elapsed();
-            if elapsed >= max {
-                return Err(RedDBError::QuotaExceeded(format!(
-                    "duration:query_ms:{}:{}",
-                    elapsed.as_millis(),
-                    max.as_millis()
-                )));
-            }
+            crate::bail_if!(
+                elapsed >= max,
+                QuotaExceeded,
+                "duration:query_ms:{}:{}",
+                elapsed.as_millis(),
+                max.as_millis()
+            );
         }
         Ok(())
     }
@@ -242,14 +237,12 @@ pub(crate) fn charge_output(bytes: usize) -> RedDBResult<()> {
             .output_bytes
             .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
         slot.set(Some(budget));
-        if budget
-            .output_max
-            .is_some_and(|maximum| budget.output_bytes > maximum)
-        {
-            return Err(result_limit_error(
-                budget.output_max.expect("configured output limit"),
-            ));
-        }
+        crate::bail_if!(
+            budget
+                .output_max
+                .is_some_and(|maximum| budget.output_bytes > maximum),
+            result_limit_error(budget.output_max.expect("configured output limit"),)
+        );
         Ok(())
     })
 }
@@ -257,11 +250,10 @@ pub(crate) fn charge(work: u64) -> RedDBResult<()> {
     if durable_publication_active() {
         return Ok(());
     }
-    if request_cancelled() {
-        return Err(RedDBError::QuotaExceeded(
-            "duration:query_cancelled:request_deadline".to_string(),
-        ));
-    }
+    crate::bail_if!(
+        request_cancelled(),
+        RedDBError::quota("duration:query_cancelled:request_deadline")
+    );
     CURRENT.with(|slot| {
         let Some(mut budget) = slot.get() else {
             return Ok(());
@@ -277,11 +269,12 @@ pub(crate) fn charge(work: u64) -> RedDBResult<()> {
         }
         slot.set(Some(budget));
         if budget.failed {
-            Err(RedDBError::QuotaExceeded(format!(
+            Err(crate::err!(
+                QuotaExceeded,
                 "duration:query_ms:{}:{}",
                 budget.started.elapsed().as_millis(),
                 budget.duration_max.map_or(0, |value| value.as_millis())
-            )))
+            ))
         } else {
             Ok(())
         }
@@ -289,10 +282,11 @@ pub(crate) fn charge(work: u64) -> RedDBResult<()> {
 }
 
 fn result_limit_error(maximum: u64) -> RedDBError {
-    RedDBError::QuotaExceeded(format!(
+    crate::err!(
+        QuotaExceeded,
         "payload:result_bytes:{}:{maximum}",
         maximum.saturating_add(1)
-    ))
+    )
 }
 
 pub(super) fn check_result(
@@ -310,15 +304,15 @@ pub(super) fn check_result(
     for column in &result.result.columns {
         used = used.saturating_add(column.len());
     }
-    if used > limit
-        || result
-            .result
-            .pre_serialized_json
-            .as_ref()
-            .is_some_and(|value| value.len() > limit)
-    {
-        return Err(result_limit_error(maximum));
-    }
+    crate::bail_if!(
+        used > limit
+            || result
+                .result
+                .pre_serialized_json
+                .as_ref()
+                .is_some_and(|value| value.len() > limit),
+        result_limit_error(maximum)
+    );
     let mut used = empty_payload(result)
         .to_string_compact_limited(limit)
         .ok_or_else(|| result_limit_error(maximum))?
@@ -347,7 +341,6 @@ fn empty_payload(result: &RuntimeQueryResult) -> crate::json::Value {
 mod tests {
     use super::*;
     use crate::runtime::index_store::MutationTestPhase;
-
     #[test]
     fn text_parameterized_and_prepared_reads_share_admission_and_release_it() {
         let runtime = super::super::RedDBRuntime::with_pool_and_limits(
@@ -358,7 +351,7 @@ mod tests {
                 ..Default::default()
             },
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE budget_reads (id INTEGER)");
         runtime.exec("INSERT INTO budget_reads (id) VALUES (1)");
         runtime.inner.query_budget_slots.store(1, Ordering::Relaxed);
@@ -374,7 +367,7 @@ mod tests {
             ),
             Err(RedDBError::QuotaExceeded(_))
         ));
-        let expr = reddb_rql::modes::parse_multi(sql).expect("read AST");
+        let expr = reddb_rql::modes::parse_multi(sql).expect("");
         assert!(matches!(
             runtime.execute_prepared_query(sql, expr),
             Err(RedDBError::QuotaExceeded(_))
@@ -387,7 +380,6 @@ mod tests {
         assert_eq!(runtime.inner.query_budget_slots.load(Ordering::Relaxed), 0);
         assert!(!active());
     }
-
     #[test]
     fn canonical_result_limit_honors_exact_boundary_and_zero_disables_it() {
         let result = RuntimeQueryResult::ok_message(
@@ -416,7 +408,6 @@ mod tests {
         assert!(check_result(&limits(64), &result).is_err());
         assert!(check_result(&limits(0), &result).is_ok());
     }
-
     #[test]
     fn output_limit_does_not_change_committed_mutation_acknowledgements() {
         let result = RuntimeQueryResult::ok_message(
@@ -430,7 +421,6 @@ mod tests {
         };
         assert!(check_result(&limits, &result).is_ok());
     }
-
     #[test]
     fn deadline_failure_is_sticky_and_does_not_leak_after_scope_drop() {
         let limits = ResourceLimits {
@@ -438,24 +428,20 @@ mod tests {
             ..Default::default()
         };
         let slots = AtomicU64::new(0);
-        let scope = Scope::enter(&limits, &slots).expect("read budget");
+        let scope = Scope::enter(&limits, &slots).expect("");
         CURRENT.with(|slot| {
-            let mut budget = slot.get().expect("installed budget");
+            let mut budget = slot.get().expect("");
             budget.started = Instant::now() - Duration::from_secs(1);
             budget.work = 255;
             slot.set(Some(budget));
         });
         assert!(charge(1).is_err());
         assert!(charge(0).is_err());
-        assert!(std::thread::spawn(|| charge(0))
-            .join()
-            .expect("other thread")
-            .is_ok());
+        assert!(std::thread::spawn(|| charge(0)).join().expect("").is_ok());
         drop(scope);
         assert!(charge(0).is_ok());
         assert!(!active());
     }
-
     #[test]
     fn read_admission_is_shared_across_threads_and_nested_reads_reuse_the_slot() {
         let limits = ResourceLimits {
@@ -463,8 +449,8 @@ mod tests {
             ..Default::default()
         };
         let slots = AtomicU64::new(0);
-        let outer = Scope::enter(&limits, &slots).expect("first read");
-        let nested = Scope::enter(&limits, &slots).expect("nested read");
+        let outer = Scope::enter(&limits, &slots).expect("");
+        let nested = Scope::enter(&limits, &slots).expect("");
         assert_eq!(slots.load(Ordering::Relaxed), 1);
         std::thread::scope(|threads| {
             threads.spawn(|| assert!(Scope::enter(&limits, &slots).is_err()));
@@ -475,7 +461,6 @@ mod tests {
         assert_eq!(slots.load(Ordering::Relaxed), 0);
         assert!(Scope::enter(&limits, &slots).is_ok());
     }
-
     #[test]
     fn streamed_payload_is_cumulative_and_failed_budget_never_accepts_an_end_frame() {
         let limits = ResourceLimits {
@@ -483,7 +468,7 @@ mod tests {
             ..Default::default()
         };
         let slots = AtomicU64::new(0);
-        let scope = Scope::enter(&limits, &slots).expect("stream budget");
+        let scope = Scope::enter(&limits, &slots).expect("");
         assert!(charge_output(32).is_ok());
         assert!(charge_output(32).is_ok());
         assert!(charge_output(1).is_err());
@@ -491,7 +476,6 @@ mod tests {
         drop(scope);
         assert!(charge_output(1000).is_ok());
     }
-
     #[test]
     fn zero_settings_do_not_install_a_budget() {
         let limits = ResourceLimits {
@@ -501,12 +485,11 @@ mod tests {
             ..Default::default()
         };
         let slots = AtomicU64::new(0);
-        let _scope = Scope::enter(&limits, &slots).expect("unbounded settings");
+        let _scope = Scope::enter(&limits, &slots).expect("");
         assert!(!active());
         assert!(charge_output(usize::MAX).is_ok());
         assert_eq!(slots.load(Ordering::Relaxed), 0);
     }
-
     #[test]
     fn request_deadline_cancels_worker_and_releases_query_admission() {
         let limits = ResourceLimits {
@@ -521,7 +504,7 @@ mod tests {
             let worker_slots = &slots;
             let worker = threads.spawn(move || {
                 let _request = worker_cancellation.install();
-                let _query = Scope::enter(worker_limits, worker_slots).expect("query admitted");
+                let _query = Scope::enter(worker_limits, worker_slots).expect("");
                 while charge(1).is_ok() {
                     std::thread::yield_now();
                 }
@@ -530,12 +513,11 @@ mod tests {
                 std::thread::yield_now();
             }
             cancellation.cancel();
-            worker.join().expect("cancelled worker exits");
+            worker.join().expect("");
         });
         assert_eq!(slots.load(Ordering::Acquire), 0);
         assert!(Scope::enter(&limits, &slots).is_ok());
     }
-
     #[test]
     fn request_cancellation_scope_restores_nested_context() {
         let outer = RequestCancellation::new();
@@ -549,19 +531,16 @@ mod tests {
         }
         assert!(charge(0).is_err());
     }
-
     fn assert_request_deadline_cancels_mutation_before_publication(
         query: &'static str,
         pause_phase: MutationTestPhase,
     ) {
         use std::sync::mpsc;
-
-        let runtime = super::super::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = super::super::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
         runtime.exec(
             "INSERT INTO cancellation_rows (id, state) VALUES (1, 'original'), (2, 'original')",
         );
-
         let (candidate_send, candidate_receive) = mpsc::channel();
         let (resume_send, resume_receive) = mpsc::channel();
         let resume_receive = std::sync::Mutex::new(resume_receive);
@@ -573,15 +552,10 @@ mod tests {
                     && phase == pause_phase
                     && hook_first_candidate.swap(false, Ordering::AcqRel)
                 {
-                    candidate_send.send(()).expect("candidate reached");
-                    resume_receive
-                        .lock()
-                        .expect("resume receiver")
-                        .recv()
-                        .expect("resume scan");
+                    candidate_send.send(()).expect("");
+                    resume_receive.lock().expect("").recv().expect("");
                 }
             }));
-
         let cancellation = RequestCancellation::new();
         std::thread::scope(|threads| {
             let worker_cancellation = cancellation.clone();
@@ -592,20 +566,16 @@ mod tests {
             });
             if let Err(error) = candidate_receive.recv_timeout(Duration::from_secs(2)) {
                 let _ = resume_send.send(());
-                panic!("mutation did not reach cancellation checkpoint: {error}");
+                panic!("{error}");
             }
             cancellation.cancel();
-            resume_send.send(()).expect("resume cancelled scan");
+            resume_send.send(()).expect("");
             let error = worker
                 .join()
-                .expect("mutation worker")
+                .expect("")
                 .expect_err("cancelled mutation must not succeed");
-            assert!(
-                error.to_string().contains("query_cancelled"),
-                "unexpected cancellation error: {error}"
-            );
+            assert!(error.to_string().contains("query_cancelled"));
         });
-
         let result = runtime.exec("SELECT state FROM cancellation_rows ORDER BY id");
         assert_eq!(result.result.records.len(), 2);
         assert!(result
@@ -614,7 +584,6 @@ mod tests {
             .iter()
             .all(|record| { record.get("state") == Some(&reddb_types::Value::text("original")) }));
     }
-
     #[test]
     fn request_deadline_cancels_update_during_target_scan_before_publication() {
         assert_request_deadline_cancels_mutation_before_publication(
@@ -622,7 +591,6 @@ mod tests {
             MutationTestPhase::DmlTargetScanCandidate,
         );
     }
-
     #[test]
     fn request_deadline_cancels_update_during_post_image_preparation_before_publication() {
         assert_request_deadline_cancels_mutation_before_publication(
@@ -630,7 +598,6 @@ mod tests {
             MutationTestPhase::DmlPostImageCandidate,
         );
     }
-
     #[test]
     fn request_deadline_cancels_delete_during_target_scan_before_publication() {
         assert_request_deadline_cancels_mutation_before_publication(
@@ -638,13 +605,12 @@ mod tests {
             MutationTestPhase::DmlTargetScanCandidate,
         );
     }
-
     #[test]
     fn request_deadline_after_durable_delete_publication_finishes_statement() {
         let runtime = super::super::RedDBRuntime::with_options(
             crate::RedDBOptions::in_memory().with_memory_budget(128 * 1024 * 1024),
         )
-        .expect("runtime");
+        .expect("");
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER)");
         let count = super::super::impl_dml::UPDATE_APPLY_CHUNK_SIZE + 16;
         for batch in (0..count).collect::<Vec<_>>().chunks(512) {
@@ -657,7 +623,6 @@ mod tests {
                 "INSERT INTO cancellation_rows (id) VALUES {values}"
             ));
         }
-
         let cancellation = RequestCancellation::new();
         let hook_cancellation = cancellation.clone();
         let first_publication = Arc::new(AtomicBool::new(true));
@@ -671,36 +636,20 @@ mod tests {
                     hook_cancellation.cancel();
                 }
             }));
-
         let result = {
             let _request = cancellation.install();
             let result = runtime.exec("DELETE FROM cancellation_rows");
-            assert!(
-                charge(0).is_err(),
-                "cancellation must resume after durable publication"
-            );
+            assert!(charge(0).is_err());
             result
         };
-        assert_eq!(
-            result.affected_rows,
-            u64::try_from(count).expect("small fixture")
-        );
-        assert!(
-            runtime
-                .exec("SELECT id FROM cancellation_rows")
-                .result
-                .records
-                .is_empty(),
-            "deadline after publication must not leave a deleted prefix"
-        );
+        assert_eq!(result.affected_rows, u64::try_from(count).expect(""));
+        assert!(runtime.rows("SELECT id FROM cancellation_rows").is_empty());
     }
-
     #[test]
     fn request_deadline_after_durable_update_publication_finishes_maintenance() {
-        let runtime = super::super::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = super::super::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE cancellation_rows (id INTEGER, state TEXT)");
         runtime.exec("INSERT INTO cancellation_rows (id, state) VALUES (1, 'original')");
-
         let cancellation = RequestCancellation::new();
         let hook_cancellation = cancellation.clone();
         *runtime.index_store_ref().mutation_hook.lock() =
@@ -712,21 +661,14 @@ mod tests {
                     hook_cancellation.cancel();
                 }
                 if phase == MutationTestPhase::BeforeEvents {
-                    assert!(
-                        charge(0).is_ok(),
-                        "index and event maintenance must remain inside durable publication"
-                    );
+                    assert!(charge(0).is_ok());
                 }
             }));
-
         {
             let _request = cancellation.install();
             let result = runtime.exec("UPDATE cancellation_rows SET state = 'changed'");
             assert_eq!(result.affected_rows, 1);
-            assert!(
-                charge(0).is_err(),
-                "cancellation must resume after durable publication"
-            );
+            assert!(charge(0).is_err());
         }
         let result = runtime.exec("SELECT state FROM cancellation_rows");
         assert_eq!(result.result.records.len(), 1);
@@ -735,11 +677,10 @@ mod tests {
             Some(&reddb_types::Value::text("changed"))
         );
     }
-
     #[test]
     fn direct_join_aggregate_and_parallel_group_by_honor_request_cancellation() {
-        let runtime = super::super::RedDBRuntime::with_options(crate::RedDBOptions::in_memory())
-            .expect("runtime");
+        let runtime =
+            super::super::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         runtime.exec("CREATE TABLE j_orgs (id BIGINT PRIMARY KEY, plan TEXT NOT NULL)");
         runtime
             .exec(
@@ -751,7 +692,6 @@ mod tests {
                  (1, 1, 20.0), (2, 1, 80.0), (3, 1, 100.0), \
                  (4, 2, 60.0), (5, 2, 90.0), (6, NULL, 99.0)",
         );
-
         let join_sql = "SELECT o.plan, COUNT(*) AS cnt, AVG(i.score) AS avg_score, \
                         SUM(i.org_id) AS org_sum, MIN(i.score) AS min_s, MAX(i.score) AS max_s \
                         FROM j_items i INNER JOIN j_orgs o ON i.org_id = o.id \
@@ -802,7 +742,6 @@ mod tests {
                      ON i.org_id = o.id WHERE i.score > 9999.0 GROUP BY o.plan",
             );
             assert!(empty_grouped.result.records.is_empty());
-
             let empty_scalar = runtime.exec(
                 "SELECT COUNT(*) AS cnt, AVG(i.score) AS avg_score FROM j_items i \
                      INNER JOIN j_orgs o ON i.org_id = o.id WHERE i.score > 9999.0",
@@ -825,14 +764,12 @@ mod tests {
                                       WHERE i.score > 49.0 GROUP BY o.plan ORDER BY o.plan";
             let join_err = runtime.exec_err(cancelled_join_sql);
             assert!(
-                matches!(join_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
-                "unexpected join error: {join_err}"
+                matches!(join_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled"))
             );
             let gb_err = runtime
                 .exec_err("SELECT org_id, COUNT(*), AVG(score) FROM j_items GROUP BY org_id");
             assert!(
-                matches!(gb_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled")),
-                "unexpected group by error: {gb_err}"
+                matches!(gb_err, RedDBError::QuotaExceeded(ref msg) if msg.contains("query_cancelled"))
             );
         }
     }

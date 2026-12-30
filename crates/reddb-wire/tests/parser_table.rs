@@ -230,7 +230,7 @@ fn ok_cases() -> Vec<OkCase> {
 #[test]
 fn file_uri_with_windows_drive_letter_is_a_native_absolute_path() {
     assert_eq!(
-        parse("file:///C:/data/reddb/app.rdb").expect("Windows file URI"),
+        parse("file:///C:/data/reddb/app.rdb").expect(""),
         ConnectionTarget::File {
             path: PathBuf::from("C:/data/reddb/app.rdb"),
         }
@@ -285,13 +285,9 @@ fn err_cases() -> Vec<ErrCase> {
 #[test]
 fn ok_cases_match_expected_target() {
     for c in ok_cases() {
-        let got = parse(c.input)
-            .unwrap_or_else(|e| panic!("{}: {input} => err {e}", c.name, input = c.input));
-        assert_eq!(
-            got, c.expect,
-            "{}: {} => unexpected target",
-            c.name, c.input
-        );
+        let got =
+            parse(c.input).unwrap_or_else(|e| panic!("{} {input} {e}", c.name, input = c.input));
+        assert_eq!(got, c.expect);
     }
 }
 
@@ -299,11 +295,7 @@ fn ok_cases_match_expected_target() {
 fn err_cases_match_expected_kind() {
     for c in err_cases() {
         let err = parse(c.input).expect_err(&format!("{}: expected error for {}", c.name, c.input));
-        assert_eq!(
-            err.kind, c.kind,
-            "{}: {} => unexpected error kind ({})",
-            c.name, c.input, err.message
-        );
+        assert_eq!(err.kind, c.kind);
     }
 }
 
@@ -316,10 +308,7 @@ fn embedded_red_uri_aliases_are_centralized() {
         "red://:memory",
         "red://:memory:",
     ] {
-        assert!(
-            is_embedded_connection_uri(input),
-            "{input} should be an embedded alias"
-        );
+        assert!(is_embedded_connection_uri(input));
     }
     assert!(is_embedded_connection_uri(" red:///tmp/demo.rdb "));
     assert!(!is_embedded_connection_uri("red://primary:5050"));
@@ -330,10 +319,8 @@ fn embedded_red_uri_aliases_are_centralized() {
 fn connection_auth_is_derived_from_url_userinfo() {
     let anonymous = parse_with_auth("reds://host:5050").unwrap();
     assert_eq!(anonymous.auth, ConnectionAuth::Anonymous);
-
     let apikey = parse_with_auth("reds://api-key-1@host:5050").unwrap();
     assert_eq!(apikey.auth, ConnectionAuth::ApiKey("api-key-1".to_string()));
-
     let basic = parse_with_auth("reds://alice:secret@host:5050").unwrap();
     assert_eq!(
         basic.auth,
@@ -348,34 +335,21 @@ fn connection_auth_is_derived_from_url_userinfo() {
 fn connection_auth_debug_and_redacted_uri_do_not_leak_secret_substrings() {
     let parsed = parse_with_auth("reds://alice:secret-token@host:5050").unwrap();
     let debug = format!("{:?}", parsed.auth);
-    assert!(!debug.contains("alice"), "{debug}");
-    assert!(!debug.contains("secret-token"), "{debug}");
-    assert!(debug.contains("<redacted>"), "{debug}");
-
-    assert!(
-        !parsed.redacted_uri.contains("alice"),
-        "{}",
-        parsed.redacted_uri
-    );
-    assert!(
-        !parsed.redacted_uri.contains("secret-token"),
-        "{}",
-        parsed.redacted_uri
-    );
-    assert!(
-        parsed.redacted_uri.contains("<redacted>"),
-        "{}",
-        parsed.redacted_uri
-    );
+    assert!(!debug.contains("alice"));
+    assert!(!debug.contains("secret-token"));
+    assert!(debug.contains("<redacted>"));
+    assert!(!parsed.redacted_uri.contains("alice"));
+    assert!(!parsed.redacted_uri.contains("secret-token"));
+    assert!(parsed.redacted_uri.contains("<redacted>"));
 }
 
 #[test]
 fn connection_auth_parse_errors_redact_userinfo() {
     let err = parse_with_auth("reds://alice:secret-token@[bad").unwrap_err();
     let rendered = err.to_string();
-    assert!(!rendered.contains("alice"), "{rendered}");
-    assert!(!rendered.contains("secret-token"), "{rendered}");
-    assert!(rendered.contains("<redacted>"), "{rendered}");
+    assert!(!rendered.contains("alice"));
+    assert!(!rendered.contains("secret-token"));
+    assert!(rendered.contains("<redacted>"));
 }
 
 #[test]
@@ -398,11 +372,7 @@ fn connection_uri_redacts_sensitive_query_values() {
         "seventh-secret",
         "eighth-secret",
     ] {
-        assert!(
-            !parsed.redacted_uri.contains(secret),
-            "{}",
-            parsed.redacted_uri
-        );
+        assert!(!parsed.redacted_uri.contains(secret));
     }
 }
 
@@ -410,8 +380,8 @@ fn connection_uri_redacts_sensitive_query_values() {
 fn connection_uri_parse_errors_redact_query_secrets() {
     let err = parse_with_auth("https://[bad?token=top-secret").unwrap_err();
     let rendered = err.to_string();
-    assert!(!rendered.contains("top-secret"), "{rendered}");
-    assert!(rendered.contains("<redacted>"), "{rendered}");
+    assert!(!rendered.contains("top-secret"));
+    assert!(rendered.contains("<redacted>"));
 }
 
 #[test]
@@ -425,13 +395,7 @@ fn red_cluster_uri_is_rejected_with_an_actionable_message() {
     ] {
         let err = parse(uri).unwrap_err();
         let rendered = err.to_string();
-        assert!(
-            rendered.contains("comma-separated cluster hosts"),
-            "{uri} did not name the constraint: {rendered}"
-        );
-        assert!(
-            rendered.contains("grpc://"),
-            "{uri} did not point at the transport that supports clusters: {rendered}"
-        );
+        assert!(rendered.contains("comma-separated cluster hosts"));
+        assert!(rendered.contains("grpc://"));
     }
 }

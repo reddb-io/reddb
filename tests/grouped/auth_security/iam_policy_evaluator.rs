@@ -1,8 +1,7 @@
 use reddb::auth::policies::{evaluate, Decision, EvalContext, Policy, ResourceRef};
 
 fn parse(json: &str) -> Policy {
-    Policy::from_json_str(json)
-        .unwrap_or_else(|e| panic!("policy parse failed: {e} — body=\n{json}"))
+    Policy::from_json_str(json).unwrap_or_else(|e| panic!("{e} {json}"))
 }
 
 fn ctx_user() -> EvalContext {
@@ -40,7 +39,7 @@ fn allow_then_unrelated_deny_keeps_allow() {
     let r = ResourceRef::new("table", "public.orders");
     let d = evaluate(&[&p1, &p2], "select", &r, &ctx_user());
     matches!(d, Decision::Allow { .. });
-    assert!(matches!(d, Decision::Allow { .. }), "got {d:?}");
+    assert!(matches!(d, Decision::Allow { .. }));
 }
 
 #[test]
@@ -71,8 +70,7 @@ fn deny_short_circuits_allow() {
     let r = ResourceRef::new("table", "public.orders");
     let d = evaluate(&[&p1, &p2], "select", &r, &ctx_user());
     assert!(
-        matches!(&d, Decision::Deny { matched_policy_id, .. } if matched_policy_id == "p-deny"),
-        "got {d:?}"
+        matches!(&d, Decision::Deny { matched_policy_id, .. } if matched_policy_id == "p-deny")
     );
 }
 
@@ -80,7 +78,7 @@ fn deny_short_circuits_allow() {
 fn empty_policy_set_is_default_deny() {
     let r = ResourceRef::new("table", "public.x");
     let d = evaluate(&[], "select", &r, &ctx_user());
-    assert!(matches!(d, Decision::DefaultDeny), "got {d:?}");
+    assert!(matches!(d, Decision::DefaultDeny));
 }
 
 #[test]
@@ -101,8 +99,7 @@ fn admin_does_not_bypass_explicit_deny() {
     let r = ResourceRef::new("table", "public.x");
     let d = evaluate(&[&p], "select", &r, &ctx);
     assert!(
-        matches!(&d, Decision::Deny { matched_policy_id, .. } if matched_policy_id == "p-deny-all"),
-        "explicit deny must win over admin authority, got {d:?}"
+        matches!(&d, Decision::Deny { matched_policy_id, .. } if matched_policy_id == "p-deny-all")
     );
 }
 
@@ -123,7 +120,7 @@ fn admin_without_matching_allow_falls_through_to_default_deny() {
     ctx.principal_is_admin_role = true;
     let r = ResourceRef::new("table", "public.unrelated");
     let d = evaluate(&[&p], "delete", &r, &ctx);
-    assert_eq!(d, Decision::DefaultDeny, "got {d:?}");
+    assert_eq!(d, Decision::DefaultDeny);
 }
 
 #[test]
@@ -142,11 +139,11 @@ fn condition_mfa_blocks_when_absent() {
     );
     let r = ResourceRef::new("table", "public.orders");
     let d = evaluate(&[&p], "select", &r, &ctx_user());
-    assert!(matches!(d, Decision::DefaultDeny), "got {d:?}");
+    assert!(matches!(d, Decision::DefaultDeny));
     let mut ctx = ctx_user();
     ctx.mfa_present = true;
     let d2 = evaluate(&[&p], "select", &r, &ctx);
-    assert!(matches!(d2, Decision::Allow { .. }), "got {d2:?}");
+    assert!(matches!(d2, Decision::Allow { .. }));
 }
 
 fn ctx_matrix(tenant: Option<&str>) -> EvalContext {
@@ -206,14 +203,10 @@ fn platform_scoped_condition_gates_on_principal_attribute() {
     let r = ResourceRef::new("table", "public.orders");
     let pols = [&allow, &deny_platform];
     let d = evaluate(&pols, "select", &r, &ctx_matrix(Some("acme")));
-    assert!(
-        matches!(d, Decision::Allow { .. }),
-        "tenant user: got {d:?}"
-    );
+    assert!(matches!(d, Decision::Allow { .. }));
     let d = evaluate(&pols, "select", &r, &ctx_matrix(None));
     assert!(
-        matches!(&d, Decision::Deny { matched_policy_id, .. } if matched_policy_id == "p-deny-platform"),
-        "platform user: got {d:?}"
+        matches!(&d, Decision::Deny { matched_policy_id, .. } if matched_policy_id == "p-deny-platform")
     );
 }
 

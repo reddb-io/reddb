@@ -5,19 +5,19 @@ fn read(rt: &RedDBRuntime, queue: &str) -> Option<String> {
     rt.execute_query(&format!(
         "QUEUE READ {queue} GROUP workers CONSUMER c COUNT 1"
     ))
-    .expect("read")
+    .expect("")
     .result
     .records
     .first()
     .map(|row| match row.get("delivery_id") {
         Some(Value::Text(id)) => id.to_string(),
-        other => panic!("delivery_id: {other:?}"),
+        other => panic!("{other:?}"),
     })
 }
 
 #[test]
 fn extending_a_stored_delivery_keeps_the_deliveries_of_other_queues() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     let mut deliveries = Vec::new();
     for (queue, options) in [
         ("stored", ""),
@@ -32,15 +32,13 @@ fn extending_a_stored_delivery_keeps_the_deliveries_of_other_queues() {
             rt.execute_query(&sql)
                 .unwrap_or_else(|error| panic!("{sql}: {error}"));
         }
-        deliveries.push((queue, read(&rt, queue).expect("the only message")));
+        deliveries.push((queue, read(&rt, queue).expect("")));
     }
-
     let stored = &deliveries[0].1;
     rt.execute_query(&format!(
         "QUEUE EXTEND stored WITH delivery_id = '{stored}'"
     ))
-    .expect("extend");
-
+    .expect("");
     let mut lost = Vec::new();
     for (queue, delivery) in &deliveries {
         if let Err(error) = rt.execute_query(&format!(
@@ -52,5 +50,5 @@ fn extending_a_stored_delivery_keeps_the_deliveries_of_other_queues() {
             lost.push(format!("{queue}: the message was delivered again"));
         }
     }
-    assert!(lost.is_empty(), "{}", lost.join("\n"));
+    assert!(lost.is_empty());
 }

@@ -5,9 +5,7 @@ using System.Text;
 using Reddb;
 using Reddb.Redwire;
 using Xunit;
-
 namespace Reddb.Tests;
-
 public class FrameTests
 {
     [Fact]
@@ -22,7 +20,6 @@ public class FrameTests
         Assert.Equal(f.CorrelationId, back.CorrelationId);
         Assert.Empty(back.Payload);
     }
-
     [Fact]
     public void RoundTrip_WithPayloadAndStream()
     {
@@ -34,7 +31,6 @@ public class FrameTests
         Assert.Equal(42UL, back.CorrelationId);
         Assert.Equal(body, back.Payload);
     }
-
     [Fact]
     public void Encode_WritesLittleEndianHeader()
     {
@@ -47,14 +43,12 @@ public class FrameTests
         Assert.Equal((ushort)0, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(6, 2)));
         Assert.Equal(0x0102030405060708UL, BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(8, 8)));
     }
-
     [Fact]
     public void Decode_RejectsTruncatedHeader()
     {
         Assert.Throws<RedDBException.ProtocolError>(() => Codec.Decode(new byte[5]));
         Assert.Throws<RedDBException.ProtocolError>(() => Codec.Decode(Array.Empty<byte>()));
     }
-
     [Fact]
     public void Decode_RejectsLengthBelowHeader()
     {
@@ -62,7 +56,6 @@ public class FrameTests
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, 15);
         Assert.Throws<RedDBException.FrameTooLarge>(() => Codec.Decode(bytes));
     }
-
     [Fact]
     public void Decode_RejectsLengthAboveMax()
     {
@@ -70,7 +63,6 @@ public class FrameTests
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, (uint)(Frame.MaxFrameSize + 1));
         Assert.Throws<RedDBException.FrameTooLarge>(() => Codec.Decode(bytes));
     }
-
     [Fact]
     public void Decode_RejectsUnknownFlagBits()
     {
@@ -80,17 +72,14 @@ public class FrameTests
         bytes[5] = 0b1000_0000;
         Assert.Throws<RedDBException.UnknownFlags>(() => Codec.Decode(bytes));
     }
-
     [Fact]
     public void Decode_RejectsTruncatedPayload()
     {
-        // length says 32, only supply 20 bytes.
         var bytes = new byte[20];
         BinaryPrimitives.WriteUInt32LittleEndian(bytes, 32);
         bytes[4] = Frame.Kind.Query;
         Assert.Throws<RedDBException.ProtocolError>(() => Codec.Decode(bytes));
     }
-
     [Fact]
     public void Encode_RefusesPayloadAboveMax()
     {
@@ -98,7 +87,6 @@ public class FrameTests
         var f = new Frame(Frame.Kind.Query, 1UL, huge);
         Assert.Throws<RedDBException.FrameTooLarge>(() => Codec.Encode(f));
     }
-
     [Fact]
     public void EncodedLength_ReadsLengthPrefix()
     {
@@ -106,11 +94,9 @@ public class FrameTests
         var bytes = Codec.Encode(f);
         Assert.Equal(bytes.Length, Frame.EncodedLength(bytes));
     }
-
     [Fact]
     public void Compressed_RoundTripRecoversPlaintext()
     {
-        // Highly compressible payload — `abc` × 100.
         var plain = Enumerable.Range(0, 300).Select(i => (byte)"abc"[i % 3]).ToArray();
         var f = new Frame(Frame.Kind.Result, Frame.Flags.Compressed, 0, 7UL, plain);
         var bytes = Codec.Encode(f);
@@ -121,7 +107,6 @@ public class FrameTests
         Assert.True(back.Compressed);
         Assert.Equal(plain, back.Payload);
     }
-
     [Fact]
     public void UncompressedFrame_DecodesUnchanged()
     {
@@ -131,7 +116,6 @@ public class FrameTests
         Assert.Equal(plain, back.Payload);
         Assert.False(back.Compressed);
     }
-
     [Fact]
     public void BackToBackFrames_DecodeIndependently()
     {
@@ -142,7 +126,6 @@ public class FrameTests
         var both = new byte[a.Length + b.Length];
         Buffer.BlockCopy(a, 0, both, 0, a.Length);
         Buffer.BlockCopy(b, 0, both, a.Length, b.Length);
-        // Slice on declared length.
         int firstLen = Frame.EncodedLength(both);
         var back1 = Codec.Decode(both.AsSpan(0, firstLen));
         var back2 = Codec.Decode(both.AsSpan(firstLen));

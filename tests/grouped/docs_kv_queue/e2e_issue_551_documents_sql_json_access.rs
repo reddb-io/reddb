@@ -7,7 +7,7 @@ use reddb_types::Value;
 fn text_field<'a>(row: &'a UnifiedRecord, field: &str) -> &'a str {
     match row.get(field) {
         Some(Value::Text(value)) => value.as_ref(),
-        other => panic!("expected text {field}, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -27,17 +27,11 @@ fn seed_documents(rt: &RedDBRuntime, collection: &str) {
 fn sql_select_body_field_with_where_returns_matching_rows() {
     let rt = runtime();
     seed_documents(&rt, "issue551_body_field");
-
     let page = rt.exec(
         "SELECT body.level FROM issue551_body_field \
              WHERE body.level = 'info'",
     );
-    assert_eq!(
-        page.result.records.len(),
-        2,
-        "WHERE body.level = 'info' should match two rows; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 2);
     for record in &page.result.records {
         assert_eq!(text_field(record, "body.level"), "info");
     }
@@ -65,7 +59,7 @@ fn indexed_document_fields_filter_project_and_sort_with_or_without_body() {
         );
         let page = rt.exec(&sql);
         let rows = &page.result.records;
-        assert_eq!(rows.len(), 2, "{sql}: {rows:?}");
+        assert_eq!(rows.len(), 2);
         for (row, name, sku, city) in [
             (&rows[0], "Ana", "B", "Natal"),
             (&rows[1], "Zoe", "A", "Recife"),
@@ -105,10 +99,10 @@ fn document_any_projects_json_arrays_like_explicit_body_paths() {
             r#"INSERT INTO orders DOCUMENT VALUES ({{"n":{n},"tags":{tags}}})"#
         ));
     }
-    let rows = rt.exec(
+    let rows = rt.rows(
         "SELECT n, 'premium' = ANY(tags) AS direct_hit, 'premium' = ANY(body.tags) AS body_hit \
          FROM orders ORDER BY n",
-    ).result.records;
+    );
     assert_eq!(rows.len(), 4);
     for (row, expected) in rows.iter().zip([
         Value::Boolean(true),
@@ -132,12 +126,9 @@ fn document_sort_position_preserves_the_source_when_an_alias_shadows_it() {
         rt.exec(&format!("INSERT INTO orders DOCUMENT VALUES ({doc})"));
     }
     for (order, value) in [("1", 1), ("x", 2)] {
-        let rows = rt
-            .exec(&format!(
-                "SELECT x AS output_key, y AS x, info.n FROM orders ORDER BY {order} LIMIT 1"
-            ))
-            .result
-            .records;
+        let rows = rt.rows(&format!(
+            "SELECT x AS output_key, y AS x, info.n FROM orders ORDER BY {order} LIMIT 1"
+        ));
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(value)));
     }
@@ -159,9 +150,9 @@ fn document_ordering_does_not_read_unrelated_literal_or_flat_fields() {
         "SELECT x AS output_key, customer.name AS buyer, body.kind AS item_kind FROM orders ORDER BY buyer, x LIMIT 1",
         "SELECT x AS output_key, customer.name AS buyer, name AS plain FROM orders ORDER BY buyer, x LIMIT 1",
     ] {
-        let rows = rt.exec(sql).result.records;
+        let rows = rt.rows(sql);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(1)), "{sql}");
+        assert_eq!(rows[0].get("output_key"), Some(&Value::Integer(1)));
     }
 }
 
@@ -172,14 +163,11 @@ fn indexed_document_fields_support_nested_arrays_nulls_and_missing_values() {
     rt.exec(
         r#"INSERT INTO doc_lots DOCUMENT VALUES ({"items":[{"sku":null},{"lots":[{"code":"A\"1"}]}]})"#,
     );
-    let rows = rt
-        .exec(
-            "SELECT items[1].lots[0].code AS batch, body.items[0].sku AS empty_sku, \
+    let rows = rt.rows(
+        "SELECT items[1].lots[0].code AS batch, body.items[0].sku AS empty_sku, \
              items[5].sku AS missing_sku FROM doc_lots \
              WHERE items[0].sku IS NULL AND body.items[5].sku IS NULL",
-        )
-        .result
-        .records;
+    );
     assert_eq!(rows.len(), 1);
     assert_eq!(text_field(&rows[0], "batch"), "A\"1");
     assert_eq!(rows[0].get("empty_sku"), Some(&Value::Null));
@@ -188,14 +176,11 @@ fn indexed_document_fields_support_nested_arrays_nulls_and_missing_values() {
 
 #[test]
 fn typed_sql_array_subscripts_remain_one_based() {
-    let rows = runtime()
-        .exec(
-            "SELECT (ARRAY[7,8]::integer[])[0] AS zero_idx, \
+    let rows = runtime().rows(
+        "SELECT (ARRAY[7,8]::integer[])[0] AS zero_idx, \
              (ARRAY[7,8]::integer[])[1] AS first_item, \
              (ARRAY[7,8]::integer[])[2] AS second_item",
-        )
-        .result
-        .records;
+    );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].get("zero_idx"), Some(&Value::Null));
     assert_eq!(rows[0].get("first_item"), Some(&Value::Integer(7)));
@@ -206,28 +191,19 @@ fn typed_sql_array_subscripts_remain_one_based() {
 fn sql_json_extract_in_select_projects_leaf_value() {
     let rt = runtime();
     seed_documents(&rt, "issue551_json_extract_select");
-
     let page = rt.exec(
         "SELECT json_extract(body, '$.level') FROM issue551_json_extract_select \
              WHERE level = 'warn'",
     );
-    assert_eq!(
-        page.result.records.len(),
-        1,
-        "WHERE level = 'warn' should match one row; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 1);
     let record = &page.result.records[0];
     let label = "JSON_EXTRACT(body, '$.level')";
     match record.get(label) {
         Some(Value::Text(value)) => {
             let raw = value.as_ref();
-            assert!(
-                raw == "\"warn\"" || raw == "warn",
-                "expected warn (raw or quoted), got {raw:?}"
-            );
+            assert!(raw == "\"warn\"" || raw == "warn");
         }
-        other => panic!("expected text json_extract result, got {other:?} in {record:?}"),
+        other => panic!("{other:?} {record:?}"),
     }
 }
 
@@ -235,51 +211,33 @@ fn sql_json_extract_in_select_projects_leaf_value() {
 fn sql_json_extract_in_where_filters_rows() {
     let rt = runtime();
     seed_documents(&rt, "issue551_json_extract_where");
-
     let page = rt.exec(
         "SELECT seq FROM issue551_json_extract_where \
              WHERE json_extract(body, '$.level') = '\"info\"'",
     );
-    assert_eq!(
-        page.result.records.len(),
-        2,
-        "json_extract WHERE should match the two info rows; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 2);
 }
 
 #[test]
 fn sql_contains_operator_filters_document_arrays() {
     let rt = runtime();
     seed_documents(&rt, "issue551_contains_op");
-
     let page = rt.exec(
         "SELECT seq FROM issue551_contains_op \
              WHERE body.tags CONTAINS 'checkout'",
     );
-    assert_eq!(
-        page.result.records.len(),
-        2,
-        "infix CONTAINS should match the two rows whose tags include checkout; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 2);
 }
 
 #[test]
 fn sql_combined_select_body_field_with_contains_where() {
     let rt = runtime();
     seed_documents(&rt, "issue551_combined");
-
     let page = rt.exec(
         "SELECT body.level, seq FROM issue551_combined \
              WHERE body.tags CONTAINS 'checkout' ORDER BY seq",
     );
-    assert_eq!(
-        page.result.records.len(),
-        2,
-        "combined query should match the two checkout rows; got {:?}",
-        page.result.records
-    );
+    assert_eq!(page.result.records.len(), 2);
     let seqs: Vec<i64> = page
         .result
         .records
@@ -288,7 +246,7 @@ fn sql_combined_select_body_field_with_contains_where() {
             Some(Value::Integer(n)) => *n,
             Some(Value::Float(n)) => *n as i64,
             Some(Value::UnsignedInteger(n)) => *n as i64,
-            other => panic!("expected numeric seq, got {other:?}"),
+            other => panic!("{other:?}"),
         })
         .collect();
     assert_eq!(seqs, vec![1, 3]);

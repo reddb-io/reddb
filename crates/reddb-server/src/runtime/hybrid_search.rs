@@ -63,31 +63,27 @@ impl RedDBRuntime {
         let query = query
             .map(|text| text.trim().to_lowercase())
             .filter(|text| !text.is_empty());
-        if vector.is_none() && query.is_none() {
-            return Err(RedDBError::Query(
-                "field 'query' or 'vector' is required for hybrid search".into(),
-            ));
-        }
-        if vector.as_ref().is_some_and(|values| {
-            values.is_empty() || values.iter().any(|value| !value.is_finite())
-        }) {
-            return Err(RedDBError::Query(
-                "hybrid search vector must contain finite values".into(),
-            ));
-        }
+        crate::bail_if!(
+            vector.is_none() && query.is_none(),
+            RedDBError::query("field 'query' or 'vector' is required for hybrid search")
+        );
+        crate::bail_if!(
+            vector.as_ref().is_some_and(|values| {
+                values.is_empty() || values.iter().any(|value| !value.is_finite())
+            }),
+            RedDBError::query("hybrid search vector must contain finite values")
+        );
         let weights = weights.unwrap_or(RuntimeQueryWeights {
             vector: 0.5,
             graph: 0.3,
             filter: 0.2,
         });
-        if [weights.vector, weights.graph, weights.filter]
-            .iter()
-            .any(|weight| !weight.is_finite() || *weight < 0.0)
-        {
-            return Err(RedDBError::Query(
-                "hybrid search weights must be finite and nonnegative".into(),
-            ));
-        }
+        crate::bail_if!(
+            [weights.vector, weights.graph, weights.filter]
+                .iter()
+                .any(|weight| !weight.is_finite() || *weight < 0.0),
+            RedDBError::query("hybrid search weights must be finite and nonnegative")
+        );
         let filters = filters
             .into_iter()
             .map(runtime_filter_to_dsl)
@@ -126,9 +122,7 @@ impl RedDBRuntime {
             if let Err(error) =
                 self.check_collection_privilege(reddb_rql::ast::PolicyAction::Select, &collection)
             {
-                if explicit_scope {
-                    return Err(error);
-                }
+                crate::bail_if!(explicit_scope, error);
                 continue;
             }
             let Some(manager) = store.get_collection(&collection) else {
@@ -150,9 +144,7 @@ impl RedDBRuntime {
                         let reservation = self
                             .try_reserve_query_buffer_from_sample(bytes)
                             .ok_or_else(|| {
-                                RedDBError::Query(
-                                    "hybrid search exceeds the query memory budget".into(),
-                                )
+                                RedDBError::query("hybrid search exceeds the query memory budget")
                             })?;
                         reservations.push(reservation);
                         rows.push(entity.clone());
@@ -385,14 +377,13 @@ fn expand_relations<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn hybrid_top_k_keeps_the_full_ranking_prefix_and_applies_filters_first() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
             directory.path().join("top-k.rdb"),
         ))
-        .expect("runtime");
+        .expect("");
         for sql in [
             "CREATE TABLE notes (id INTEGER, value TEXT)",
             "INSERT INTO notes (id, value) VALUES (1, 'needle thread')",
@@ -416,7 +407,7 @@ mod tests {
                     None,
                     Some(limit),
                 )
-                .expect("hybrid search")
+                .expect("")
         };
         for _ in 0..2 {
             let all = search(Some(vec![1.0, 0.0]), 100, None, None);
@@ -448,10 +439,9 @@ mod tests {
                     EntityKind::Vector { .. }
                 ));
             }
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
     }
-
     fn found(
         runtime: &RedDBRuntime,
         collection: &str,
@@ -479,19 +469,18 @@ mod tests {
                 None,
                 None,
             )
-            .expect("hybrid search")
+            .expect("")
             .matches
             .len()
     }
-
     #[test]
     fn hybrid_search_filters_rows_and_documents() {
         use RuntimeFilterValue::{Bool, Float, Int, List, Range, String as Text};
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(
             directory.path().join("hybrid.rdb"),
         ))
-        .expect("runtime");
+        .expect("");
         for query in [
             "CREATE TABLE cells (id INTEGER, team TEXT, note TEXT, score FLOAT, open BOOLEAN)",
             "INSERT INTO cells (id, team, note, score, open) VALUES (1, 'red', 'zebra', 1.5, true), (2, 'blue', 'zebra', 2.5, false), (3, 'red', 'horse', 3.5, true)",
@@ -512,31 +501,27 @@ mod tests {
             for collection in ["cells", "papers", "texts"] {
                 let count = |field, op, value| found(&runtime, collection, &[(field, op, value)]);
                 let place = format!("{collection} {stage}");
-                assert_eq!(found(&runtime, collection, &[]), 2, "{place}");
-                assert_eq!(count("team", "eq", text("red")), 1, "{place}");
-                assert_eq!(count("team", "eq", text("green")), 0, "{place}");
-                assert_eq!(count("team", "ne", text("red")), 1, "{place}");
-                assert_eq!(count("team", "starts_with", text("bl")), 1, "{place}");
-                assert_eq!(count("id", "eq", Int(1)), 1, "{place}");
-                assert_eq!(count("id", "gte", Int(1)), 2, "{place}");
-                assert_eq!(count("id", "lt", Float(1.5)), 1, "{place}");
-                assert_eq!(count("score", "gt", Int(2)), 1, "{place}");
-                assert_eq!(count("open", "eq", Bool(true)), 1, "{place}");
-                assert_eq!(count("missing", "ne", Int(1)), 0, "{place}");
+                assert_eq!(found(&runtime, collection, &[]), 2);
+                assert_eq!(count("team", "eq", text("red")), 1);
+                assert_eq!(count("team", "eq", text("green")), 0);
+                assert_eq!(count("team", "ne", text("red")), 1);
+                assert_eq!(count("team", "starts_with", text("bl")), 1);
+                assert_eq!(count("id", "eq", Int(1)), 1);
+                assert_eq!(count("id", "gte", Int(1)), 2);
+                assert_eq!(count("id", "lt", Float(1.5)), 1);
+                assert_eq!(count("score", "gt", Int(2)), 1);
+                assert_eq!(count("open", "eq", Bool(true)), 1);
+                assert_eq!(count("missing", "ne", Int(1)), 0);
                 let both = List(vec![text("red"), text("blue")]);
-                assert_eq!(count("team", "in", both), 2, "{place}");
+                assert_eq!(count("team", "in", both), 2);
                 let range = Range(Box::new(Int(2)), Box::new(Int(9)));
-                assert_eq!(count("id", "between", range), 1, "{place}");
+                assert_eq!(count("id", "between", range), 1);
             }
             for collection in ["papers", "texts"] {
                 let city = [("at.city", "eq", text("Rio"))];
-                assert_eq!(
-                    found(&runtime, collection, &city),
-                    1,
-                    "{collection} {stage}"
-                );
+                assert_eq!(found(&runtime, collection, &city), 1);
             }
-            runtime.checkpoint().expect("checkpoint");
+            runtime.checkpoint().expect("");
         }
     }
 }

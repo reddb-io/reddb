@@ -21,7 +21,6 @@ impl WalStreamOpen {
     pub fn encode_json(&self) -> Vec<u8> {
         self.encode_json_with_endpoints(None)
     }
-
     pub fn encode_json_with_endpoints(
         &self,
         endpoints: Option<&crate::routing::RoutingEndpoints>,
@@ -58,11 +57,9 @@ impl WalStreamOpen {
         }
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         Self::decode_json_with_endpoints(bytes).map(|(open, _)| open)
     }
-
     pub fn decode_json_with_endpoints(
         bytes: &[u8],
     ) -> Result<(Self, Option<crate::routing::RoutingEndpoints>)> {
@@ -99,7 +96,6 @@ impl WalStreamRecord {
         );
         JsonValue::Object(obj)
     }
-
     fn from_json(value: &JsonValue) -> Result<Self> {
         let obj = value
             .as_object()
@@ -128,7 +124,6 @@ impl WalStreamChunk {
     pub fn encode_json(&self) -> Vec<u8> {
         self.encode_json_with_endpoints(None)
     }
-
     pub fn encode_json_with_endpoints(
         &self,
         endpoints: Option<&crate::routing::RoutingEndpoints>,
@@ -181,11 +176,9 @@ impl WalStreamChunk {
         }
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         Self::decode_json_with_endpoints(bytes).map(|(chunk, _)| chunk)
     }
-
     pub fn decode_json_with_endpoints(
         bytes: &[u8],
     ) -> Result<(Self, Option<crate::routing::RoutingEndpoints>)> {
@@ -249,7 +242,6 @@ impl WalStreamAck {
         );
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         let applied_lsn = get_u64(&obj, "applied_lsn")?;
@@ -284,7 +276,6 @@ impl WalStreamAckReply {
             divergence_total: ack.divergence_total,
         }
     }
-
     pub fn encode_json(&self) -> Vec<u8> {
         let mut obj = serde_json::Map::new();
         obj.insert("ok".to_string(), JsonValue::Bool(self.ok));
@@ -310,7 +301,6 @@ impl WalStreamAckReply {
         );
         serde_json::to_vec(&JsonValue::Object(obj)).unwrap_or_default()
     }
-
     pub fn decode_json(bytes: &[u8]) -> Result<Self> {
         let obj = object_from_slice(bytes)?;
         Ok(Self {
@@ -328,7 +318,6 @@ impl WalStreamAckReply {
 mod tests {
     use super::*;
     use crate::replication::CatchupMode;
-
     #[test]
     fn wal_stream_open_round_trips() {
         let open = WalStreamOpen {
@@ -349,22 +338,18 @@ mod tests {
             "https://replica:8443".to_string(),
         )]);
         let advertised = open.encode_json_with_endpoints(Some(&endpoints));
+        assert_eq!(WalStreamOpen::decode_json(&advertised).expect(""), open);
         assert_eq!(
-            WalStreamOpen::decode_json(&advertised).expect("legacy fields"),
-            open
-        );
-        assert_eq!(
-            WalStreamOpen::decode_json_with_endpoints(&advertised).expect("endpoint metadata"),
+            WalStreamOpen::decode_json_with_endpoints(&advertised).expect(""),
             (open.clone(), Some(endpoints))
         );
         assert_eq!(
             WalStreamOpen::decode_json_with_endpoints(&open.encode_json())
-                .expect("old peer")
+                .expect("")
                 .1,
             None
         );
     }
-
     #[test]
     fn wal_stream_open_defaults_missing_term_to_legacy_term() {
         let open = WalStreamOpen::decode_json(
@@ -374,7 +359,6 @@ mod tests {
         assert_eq!(open.term, DEFAULT_REPLICATION_TERM);
         assert_eq!(open.installed_snapshot_token, None);
     }
-
     #[test]
     fn wal_stream_chunk_round_trips_records_and_rebootstrap_hint() {
         let chunk = WalStreamChunk {
@@ -404,29 +388,24 @@ mod tests {
             "grpc://primary:55055".to_string(),
         )]);
         let advertised = chunk.encode_json_with_endpoints(Some(&endpoints));
+        assert_eq!(WalStreamChunk::decode_json(&advertised).expect(""), chunk);
         assert_eq!(
-            WalStreamChunk::decode_json(&advertised).expect("legacy fields"),
-            chunk
-        );
-        assert_eq!(
-            WalStreamChunk::decode_json_with_endpoints(&advertised).expect("endpoint metadata"),
+            WalStreamChunk::decode_json_with_endpoints(&advertised).expect(""),
             (chunk.clone(), Some(endpoints))
         );
         assert_eq!(
             WalStreamChunk::decode_json_with_endpoints(&chunk.encode_json())
-                .expect("old peer")
+                .expect("")
                 .1,
             None
         );
     }
-
     #[test]
     fn wal_ack_defaults_durable_to_applied() {
         let ack = WalStreamAck::decode_json(br#"{"replica_id":"r","applied_lsn":7}"#).unwrap();
         assert_eq!(ack.durable_lsn, 7);
         assert_eq!(ack.apply_errors_total, 0);
     }
-
     #[test]
     fn wal_ack_reply_round_trips() {
         let ack = WalStreamAck {
@@ -437,7 +416,6 @@ mod tests {
             divergence_total: 1,
         };
         let reply = WalStreamAckReply::from_ack(&ack);
-
         assert_eq!(
             WalStreamAckReply::decode_json(&reply.encode_json()).unwrap(),
             reply

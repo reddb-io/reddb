@@ -117,7 +117,6 @@ impl WriteGovernor {
         let ceiling = compute_dirty_ceiling(memory_budget_bytes);
         Self::with_limits(ceiling, kick_window_bytes)
     }
-
     pub fn with_limits(ceiling_bytes: u64, kick_window_bytes: u64) -> Self {
         let clamped_kick = normalize_kick_window(ceiling_bytes, kick_window_bytes);
         Self {
@@ -140,7 +139,6 @@ impl WriteGovernor {
     pub fn is_enabled(&self) -> bool {
         !self.disabled.load(Ordering::Relaxed) && self.ceiling_bytes.load() > 0
     }
-
     pub fn reconfigure(&self, ceiling_bytes: u64, kick_window_bytes: u64) {
         let clamped_kick = normalize_kick_window(ceiling_bytes, kick_window_bytes);
         self.ceiling_bytes.store(ceiling_bytes);
@@ -160,7 +158,6 @@ impl WriteGovernor {
             self.dirty_bytes_outstanding.saturating_sub(synced_bytes);
         }
     }
-
     pub fn record_file_write(
         &self,
         file: &std::fs::File,
@@ -174,13 +171,11 @@ impl WriteGovernor {
         if ceiling == 0 {
             return WriteGovernorAction::None;
         }
-
         self.bytes_recorded_total.fetch_add(len);
         let dirty_after = self
             .dirty_bytes_outstanding
             .fetch_add(len)
             .saturating_add(len);
-
         if dirty_after >= ceiling {
             self.backpressure_stalls_total.fetch_add(1);
             let _ = file.sync_data();
@@ -190,7 +185,6 @@ impl WriteGovernor {
                 dirty_before: dirty_after,
             };
         }
-
         let kick_window = self.kick_window_bytes.load();
         if kick_window == 0 {
             return WriteGovernorAction::None;
@@ -211,10 +205,8 @@ impl WriteGovernor {
                 len: kick_len,
             };
         }
-
         WriteGovernorAction::None
     }
-
     pub fn snapshot(&self) -> WriteGovernorSnapshot {
         WriteGovernorSnapshot {
             enabled: self.is_enabled(),
@@ -273,13 +265,11 @@ fn issue_async_writeback(_file: &std::fs::File, _offset: u64, _len: u64) {}
 mod tests {
     use super::*;
     use std::io::Write;
-
     #[test]
     fn padded_atomic_is_128_byte_aligned() {
         assert_eq!(std::mem::align_of::<PaddedAtomicU64>(), 128);
         assert!(std::mem::size_of::<PaddedAtomicU64>() >= 128);
     }
-
     #[test]
     fn dirty_ceiling_obeys_min_64_mib_or_budget_div_16() {
         const MIB: u64 = 1024 * 1024;
@@ -289,12 +279,10 @@ mod tests {
         assert_eq!(compute_dirty_ceiling(1024 * MIB), 64 * MIB);
         assert_eq!(compute_dirty_ceiling(8 * 1024 * MIB), 64 * MIB);
     }
-
     #[test]
     fn kicks_async_writeback_and_applies_backpressure_at_ceiling() {
-        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        tmp.write_all(&vec![0xAB; 64 * 1024]).expect("write");
-
+        let mut tmp = tempfile::NamedTempFile::new().expect("");
+        tmp.write_all(&vec![0xAB; 64 * 1024]).expect("");
         let gov = WriteGovernor::with_limits(32 * 1024, 8 * 1024);
         assert_eq!(gov.ceiling_bytes(), 32 * 1024);
         assert_eq!(gov.kick_window_bytes(), 8 * 1024);
@@ -327,7 +315,6 @@ mod tests {
         assert_eq!(snap2.backpressure_stalls_total, 1);
         assert_eq!(snap2.dirty_bytes_outstanding, 0);
     }
-
     #[test]
     fn reconfigure_clamps_kick_window_and_allows_disable() {
         const MIB: u64 = 1024 * 1024;
@@ -344,7 +331,6 @@ mod tests {
         assert_eq!(gov.ceiling_bytes(), 0);
         assert_eq!(gov.kick_window_bytes(), 0);
     }
-
     #[test]
     fn write_governor_disabled_rollback_bypasses_accounting_and_stalls() {
         assert!(parse_disabled_flag("1"));
@@ -354,14 +340,11 @@ mod tests {
         assert!(!parse_disabled_flag("0"));
         assert!(!parse_disabled_flag("false"));
         assert!(!parse_disabled_flag(""));
-
-        let mut tmp = tempfile::NamedTempFile::new().expect("tempfile");
-        tmp.write_all(&vec![0xCD; 16 * 1024]).expect("write");
-
+        let mut tmp = tempfile::NamedTempFile::new().expect("");
+        tmp.write_all(&vec![0xCD; 16 * 1024]).expect("");
         let gov = WriteGovernor::with_limits(8 * 1024, 4 * 1024);
         assert!(gov.is_enabled());
         assert!(gov.snapshot().enabled);
-
         gov.set_disabled(true);
         assert!(!gov.is_enabled());
         assert!(!gov.snapshot().enabled);
@@ -373,7 +356,6 @@ mod tests {
         assert_eq!(disabled_snap.bytes_recorded_total, 0);
         assert_eq!(disabled_snap.writeback_kicks_total, 0);
         assert_eq!(disabled_snap.backpressure_stalls_total, 0);
-
         gov.set_disabled(false);
         assert!(gov.is_enabled());
         assert!(matches!(

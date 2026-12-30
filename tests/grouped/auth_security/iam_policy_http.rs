@@ -15,7 +15,7 @@ use reddb::{RedDBOptions, RedDBRuntime};
 fn isolated_runtime(tag: &str) -> (support::TempDataDir, RedDBRuntime) {
     let dir = support::temp_data_dir(&format!("iam-http-{tag}"));
     let opts = RedDBOptions::in_memory().with_data_path(dir.join("data.rdb"));
-    let rt = RedDBRuntime::with_options(opts).expect("runtime");
+    let rt = RedDBRuntime::with_options(opts).expect("");
     (dir, rt)
 }
 
@@ -30,7 +30,7 @@ fn spawn_server() -> (support::TempDataDir, String) {
         .create_user("alice", "p", reddb::auth::Role::Read)
         .unwrap();
     let server = RedDBServer::new(rt).with_auth(store);
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
     let addr = listener.local_addr().unwrap();
     thread::spawn(move || {
         let _ = server.serve_on(listener);
@@ -40,7 +40,7 @@ fn spawn_server() -> (support::TempDataDir, String) {
 }
 
 fn http_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
-    let mut tcp = TcpStream::connect(addr).expect("connect");
+    let mut tcp = TcpStream::connect(addr).expect("");
     tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n",);
@@ -72,27 +72,15 @@ fn http_request(addr: &str, method: &str, path: &str, body: Option<&str>) -> (u1
 fn list_policy_actions_returns_catalog() {
     let (_dir, addr) = spawn_server();
     let (status, body) = http_request(&addr, "GET", "/admin/policies/actions", None);
-    assert_eq!(status, 200, "body={body}");
-    assert!(body.contains("\"name\":\"policy:put\""), "body={body}");
-    assert!(body.contains("\"category\":\"policy\""), "body={body}");
-    assert!(
-        body.contains("\"lifecycle_state\":\"active\""),
-        "body={body}"
-    );
-    assert!(body.contains("\"gates_description\""), "body={body}");
-    assert!(
-        body.contains("\"name\":\"vault:unseal_history\""),
-        "body={body}"
-    );
-    assert!(
-        body.contains("\"lifecycle_state\":\"deprecated\""),
-        "body={body}"
-    );
-    assert!(
-        body.contains("\"replacement\":\"vault:reveal_history\""),
-        "body={body}"
-    );
-    assert!(body.contains("\"since_version\":\"0.5.0\""), "body={body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"name\":\"policy:put\""));
+    assert!(body.contains("\"category\":\"policy\""));
+    assert!(body.contains("\"lifecycle_state\":\"active\""));
+    assert!(body.contains("\"gates_description\""));
+    assert!(body.contains("\"name\":\"vault:unseal_history\""));
+    assert!(body.contains("\"lifecycle_state\":\"deprecated\""));
+    assert!(body.contains("\"replacement\":\"vault:reveal_history\""));
+    assert!(body.contains("\"since_version\":\"0.5.0\""));
 }
 
 #[test]
@@ -102,36 +90,24 @@ fn lint_policy_returns_diagnostics() {
         {"effect":"allow","actions":["select"],"resources":["table:public.orders"]}
     ]}"#;
     let (status, body) = http_request(&addr, "POST", "/admin/policies/lint", Some(clean));
-    assert_eq!(status, 200, "body={body}");
-    assert!(body.contains("\"count\":0"), "body={body}");
-    assert!(body.contains("\"diagnostics\":[]"), "body={body}");
+    assert_eq!(status, 200);
+    assert!(body.contains("\"count\":0"));
+    assert!(body.contains("\"diagnostics\":[]"));
     let dirty = r#"{"id":"p2","version":1,"statements":[
         {"effect":"allow","actions":["definitely-not-an-action","vault:unseal_history"],"resources":["*","table:foo"]},
         {"effect":"allow","actions":["select"],"resources":["table:bar"]},
         {"effect":"deny","actions":["select"],"resources":["table:bar"]}
     ]}"#;
     let (status, body) = http_request(&addr, "POST", "/admin/policies/lint", Some(dirty));
-    assert_eq!(status, 200, "body={body}");
-    assert!(body.contains("\"code\":\"unknown_action\""), "body={body}");
-    assert!(
-        body.contains("\"code\":\"deprecated_action\""),
-        "body={body}"
-    );
-    assert!(
-        body.contains("\"suggested_fix\":\"vault:reveal_history\""),
-        "body={body}"
-    );
-    assert!(
-        body.contains("\"code\":\"suspect_resource\""),
-        "body={body}"
-    );
-    assert!(
-        body.contains("\"code\":\"no_effect_statements\""),
-        "body={body}"
-    );
+    assert_eq!(status, 200);
+    assert!(body.contains("\"code\":\"unknown_action\""));
+    assert!(body.contains("\"code\":\"deprecated_action\""));
+    assert!(body.contains("\"suggested_fix\":\"vault:reveal_history\""));
+    assert!(body.contains("\"code\":\"suspect_resource\""));
+    assert!(body.contains("\"code\":\"no_effect_statements\""));
     let err_idx = body.find("\"severity\":\"error\"").unwrap();
     let warn_idx = body.find("\"severity\":\"warning\"").unwrap();
-    assert!(err_idx < warn_idx, "body={body}");
+    assert!(err_idx < warn_idx);
 }
 
 #[test]
@@ -156,10 +132,10 @@ fn put_get_delete_policy_roundtrip() {
     assert_eq!(status, 200);
     let (status, body_text) = http_request(&addr, "GET", "/admin/policies/p1", None);
     assert_eq!(status, 200);
-    assert!(body_text.contains("\"id\":\"p1\""), "body={body_text}");
+    assert!(body_text.contains("\"id\":\"p1\""));
     let (status, list_text) = http_request(&addr, "GET", "/admin/policies", None);
     assert_eq!(status, 200);
-    assert!(list_text.contains("\"id\":\"p1\""), "list={list_text}");
+    assert!(list_text.contains("\"id\":\"p1\""));
     let (status, _) = http_request(&addr, "DELETE", "/admin/policies/p1", None);
     assert_eq!(status, 204);
     let (status, _) = http_request(&addr, "GET", "/admin/policies/p1", None);
@@ -170,13 +146,10 @@ fn put_get_delete_policy_roundtrip() {
 fn attach_then_detach_user() {
     let (_dir, addr) = spawn_server();
     let body = r#"{"id":"p1","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"]}]}"#;
-
     let (s1, _) = http_request(&addr, "PUT", "/admin/policies/p1", Some(body));
     assert_eq!(s1, 200);
-
     let (s2, _) = http_request(&addr, "PUT", "/admin/users/alice/policies/p1", None);
     assert_eq!(s2, 200);
-
     let (s3, eff) = http_request(
         &addr,
         "GET",
@@ -184,8 +157,7 @@ fn attach_then_detach_user() {
         None,
     );
     assert_eq!(s3, 200);
-    assert!(eff.contains("\"id\":\"p1\""), "eff={eff}");
-
+    assert!(eff.contains("\"id\":\"p1\""));
     let (s4, _) = http_request(&addr, "DELETE", "/admin/users/alice/policies/p1", None);
     assert_eq!(s4, 204);
 }
@@ -194,16 +166,12 @@ fn attach_then_detach_user() {
 fn group_membership_makes_group_policy_effective() {
     let (_dir, addr) = spawn_server();
     let body = r#"{"id":"p1","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"]}]}"#;
-
     let (s1, _) = http_request(&addr, "PUT", "/admin/policies/p1", Some(body));
     assert_eq!(s1, 200);
-
     let (s2, _) = http_request(&addr, "PUT", "/admin/groups/analysts/policies/p1", None);
     assert_eq!(s2, 200);
-
     let (s3, _) = http_request(&addr, "PUT", "/admin/users/alice/groups/analysts", None);
     assert_eq!(s3, 200);
-
     let (s4, eff) = http_request(
         &addr,
         "GET",
@@ -211,11 +179,9 @@ fn group_membership_makes_group_policy_effective() {
         None,
     );
     assert_eq!(s4, 200);
-    assert!(eff.contains("\"id\":\"p1\""), "eff={eff}");
-
+    assert!(eff.contains("\"id\":\"p1\""));
     let (s5, _) = http_request(&addr, "DELETE", "/admin/users/alice/groups/analysts", None);
     assert_eq!(s5, 204);
-
     let (s6, eff) = http_request(
         &addr,
         "GET",
@@ -223,30 +189,22 @@ fn group_membership_makes_group_policy_effective() {
         None,
     );
     assert_eq!(s6, 200);
-    assert!(!eff.contains("\"id\":\"p1\""), "eff={eff}");
+    assert!(!eff.contains("\"id\":\"p1\""));
 }
 
 #[test]
 fn simulate_returns_decision_envelope() {
     let (_dir, addr) = spawn_server();
     let body = r#"{"id":"p1","version":1,"statements":[{"effect":"allow","actions":["select"],"resources":["table:public.orders"],"condition":{"source_ip":["10.0.0.5"]}}]}"#;
-
     let _ = http_request(&addr, "PUT", "/admin/policies/p1", Some(body));
     let _ = http_request(&addr, "PUT", "/admin/users/alice/policies/p1", None);
-
     let sim_body = r#"{"principal":"alice","action":"select","resource":{"kind":"table","name":"public.orders"},"ctx":{"source_ip":"10.0.0.5"}}"#;
     let (status, body_text) =
         http_request(&addr, "POST", "/admin/policies/simulate", Some(sim_body));
-    assert_eq!(status, 200, "body={body_text}");
-    assert!(
-        body_text.contains("\"decision\":\"allow\""),
-        "body={body_text}"
-    );
-    assert!(
-        body_text.contains("\"matched_policy_id\":\"p1\""),
-        "body={body_text}"
-    );
-    assert!(body_text.contains("\"trail\""), "body={body_text}");
+    assert_eq!(status, 200);
+    assert!(body_text.contains("\"decision\":\"allow\""));
+    assert!(body_text.contains("\"matched_policy_id\":\"p1\""));
+    assert!(body_text.contains("\"trail\""));
 }
 
 #[test]
@@ -256,11 +214,8 @@ fn simulate_default_deny_when_no_attachments() {
         r#"{"principal":"bob","action":"select","resource":{"kind":"table","name":"public.x"}}"#;
     let (status, body_text) =
         http_request(&addr, "POST", "/admin/policies/simulate", Some(sim_body));
-    assert_eq!(status, 200, "body={body_text}");
-    assert!(
-        body_text.contains("\"decision\":\"default_deny\""),
-        "body={body_text}"
-    );
+    assert_eq!(status, 200);
+    assert!(body_text.contains("\"decision\":\"default_deny\""));
 }
 
 #[test]
@@ -273,24 +228,14 @@ fn migrate_policy_mode_dry_run_returns_delta() {
         Some(r#"{"query":"CREATE TABLE orders (id INT)"}"#),
     );
     assert_eq!(status, 200);
-
     let body = r#"{"target":"policy_only","dry_run":true}"#;
     let (status, body_text) =
         http_request(&addr, "POST", "/admin/policies/migrate-mode", Some(body));
-    assert_eq!(status, 200, "body={body_text}");
-    assert!(body_text.contains("\"dry_run\":true"), "body={body_text}");
-    assert!(
-        body_text.contains("\"outcome\":\"dry_run\""),
-        "body={body_text}"
-    );
-    assert!(
-        body_text.contains("\"principal\":\"alice\""),
-        "body={body_text}"
-    );
-    assert!(
-        body_text.contains("\"action\":\"select\""),
-        "body={body_text}"
-    );
+    assert_eq!(status, 200);
+    assert!(body_text.contains("\"dry_run\":true"));
+    assert!(body_text.contains("\"outcome\":\"dry_run\""));
+    assert!(body_text.contains("\"principal\":\"alice\""));
+    assert!(body_text.contains("\"action\":\"select\""));
 }
 
 #[test]
@@ -303,15 +248,11 @@ fn migrate_policy_mode_refuses_with_delta() {
         Some(r#"{"query":"CREATE TABLE orders (id INT)"}"#),
     );
     assert_eq!(status, 200);
-
     let body = r#"{"target":"policy_only","dry_run":false}"#;
     let (status, body_text) =
         http_request(&addr, "POST", "/admin/policies/migrate-mode", Some(body));
-    assert_eq!(status, 409, "body={body_text}");
-    assert!(
-        body_text.contains("\"outcome\":\"refused\""),
-        "body={body_text}"
-    );
+    assert_eq!(status, 409);
+    assert!(body_text.contains("\"outcome\":\"refused\""));
 }
 
 #[test]
@@ -320,7 +261,7 @@ fn migrate_policy_mode_rejects_non_policy_only_target() {
     let body = r#"{"target":"legacy_rbac","dry_run":true}"#;
     let (status, body_text) =
         http_request(&addr, "POST", "/admin/policies/migrate-mode", Some(body));
-    assert_eq!(status, 400, "body={body_text}");
+    assert_eq!(status, 400);
 }
 
 #[test]

@@ -3,16 +3,9 @@ use crate::{WAL_FILE_VERSION, WAL_FILE_VERSION_V2};
 use std::io::{self, Read};
 
 pub const MAIN_WAL_DEFAULT_COMPRESS_THRESHOLD: usize = 256;
-/// Minimum logical sector granularity for `O_DIRECT | O_DSYNC` fresh-sector V4 WAL waves.
 pub const WAL_DIRECT_MIN_SECTOR_BYTES: usize = 512;
-/// Page/4Kn sector granularity and buffer alignment for `O_DIRECT | O_DSYNC` V4 WAL waves.
 pub const WAL_DIRECT_SECTOR_BYTES: usize = 4096;
-/// Encoded byte overhead of a [`MainWalRecordType::Padding`] frame:
-/// 1 (tag) + 8 (term) + 8 (ownership_epoch) + 4 (pad_len) + 4 (crc32).
 pub const WAL_PADDING_FRAME_OVERHEAD_BYTES: usize = 25;
-/// Non-zero fill pattern inside [`MainWalRecordType::Padding`] frames so
-/// `wal_waves::zero_blocks_in` continues to distinguish written padding from
-/// unwritten pre-zeroed disk blocks on a power cut.
 pub const WAL_PADDING_FILL_BYTE: u8 = 0xAA;
 const RESERVED_PAYLOAD_BYTES: usize = if cfg!(test) {
     1024 * 1024
@@ -35,7 +28,6 @@ pub enum MainWalRecordType {
     VectorInsert = 9,
     ProbabilisticDelta = 10,
     PageOwnership = 11,
-    /// Non-zero CRC-protected sector alignment padding inside V4 WAL waves.
     Padding = 12,
 }
 
@@ -271,22 +263,18 @@ impl PreframedCommitAction {
             crc_with_len,
         })
     }
-
     #[inline]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
-
     #[inline]
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
-
     #[inline]
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
@@ -455,7 +443,6 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
                     }
                 }
             }
-
             write_type_and_authority(out, MainWalRecordType::PageWrite, authority);
             out.extend_from_slice(&tx_id.to_le_bytes());
             out.extend_from_slice(&page_id.to_le_bytes());
@@ -525,15 +512,10 @@ pub fn encode_main_wal_record_frame_with_authority_into<'a>(
             out.resize(out.len() + len as usize, WAL_PADDING_FILL_BYTE);
         }
     }
-
     append_crc(out, start);
     Ok(())
 }
 
-/// Compute the exact number of bytes to append after `end_offset` so the
-/// resulting WAL offset lands on a `sector_bytes` boundary using either zero
-/// bytes (already aligned) or a valid [`MainWalRecordType::Padding`] frame
-/// (`>= WAL_PADDING_FRAME_OVERHEAD_BYTES`).
 #[inline]
 pub fn wal_padding_total_for_alignment(end_offset: u64, sector_bytes: usize) -> usize {
     if sector_bytes <= WAL_PADDING_FRAME_OVERHEAD_BYTES {
@@ -552,17 +534,11 @@ pub fn wal_padding_total_for_alignment(end_offset: u64, sector_bytes: usize) -> 
     }
 }
 
-/// Compute the exact number of bytes to append after `end_offset` so the
-/// resulting WAL offset lands on a [`WAL_DIRECT_SECTOR_BYTES`] (4 KiB)
-/// boundary using either zero bytes (already aligned) or a valid
-/// [`MainWalRecordType::Padding`] frame (`>= WAL_PADDING_FRAME_OVERHEAD_BYTES`).
 #[inline]
 pub fn wal_padding_total_for_sector_alignment(end_offset: u64) -> usize {
     wal_padding_total_for_alignment(end_offset, WAL_DIRECT_SECTOR_BYTES)
 }
 
-/// Append a CRC-protected non-zero [`MainWalRecordType::Padding`] frame whose
-/// encoded size equals `total_pad_bytes` (or no-op when `total_pad_bytes == 0`).
 pub fn append_wal_sector_padding_into(
     total_pad_bytes: usize,
     term: u64,
@@ -618,10 +594,8 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
     if format_version == crate::wal_header::WAL_FILE_VERSION_V4 && type_buf[0] == 0 {
         return Ok(None);
     }
-
     let record_type = MainWalRecordType::from_u8(type_buf[0])
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid record type"))?;
-
     let authority = match format_version {
         WAL_FILE_VERSION | crate::wal_header::WAL_FILE_VERSION_V4 => {
             let term = read_u64_tracked(reader, &mut checksum)?;
@@ -643,17 +617,16 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             ));
         }
     };
-
     let frame = match record_type {
         MainWalRecordType::PageOwnership => {
-            if format_version != WAL_FILE_VERSION
-                && format_version != crate::wal_header::WAL_FILE_VERSION_V4
-            {
-                return Err(io::Error::new(
+            crate::bail_if!(
+                format_version != WAL_FILE_VERSION
+                    && format_version != crate::wal_header::WAL_FILE_VERSION_V4,
+                io::Error::new(
                     io::ErrorKind::InvalidData,
                     "page ownership record in old WAL",
-                ));
-            }
+                )
+            );
             let payload = read_array_tracked::<_, { crate::page_ownership_journal::RECORD_SIZE }>(
                 reader,
                 &mut checksum,
@@ -686,12 +659,13 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             let page_id = read_u32_tracked(reader, &mut checksum)?;
             let compression = read_compression_tracked(reader, &mut checksum)?;
             let original_len = read_u32_tracked(reader, &mut checksum)? as usize;
-            if original_len > RESERVED_PAYLOAD_BYTES {
-                return Err(io::Error::new(
+            crate::bail_if!(
+                original_len > RESERVED_PAYLOAD_BYTES,
+                io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("implausible main WAL original page length: {original_len}"),
-                ));
-            }
+                )
+            );
             let compressed = read_bytes_tracked(reader, &mut checksum)?;
             let data = match compression {
                 MainWalCompression::Zstd => {
@@ -799,15 +773,11 @@ pub fn decode_main_wal_record_frame_with_authority<R: Read>(
             MainWalRecordFrame::Padding { len }
         }
     };
-
     let stored_crc = read_u32_untracked(reader)?;
-    if checksum.finalize() != stored_crc {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "WAL record checksum mismatch",
-        ));
-    }
-
+    crate::bail_if!(
+        checksum.finalize() != stored_crc,
+        io::Error::new(io::ErrorKind::InvalidData, "WAL record checksum mismatch",)
+    );
     Ok(Some((authority, frame)))
 }
 
@@ -1003,7 +973,6 @@ fn read_u32_untracked<R: Read>(reader: &mut R) -> io::Result<u32> {
 mod tests {
     use super::*;
     use std::io::Cursor;
-
     #[test]
     fn main_wal_record_types_are_stable() {
         assert_eq!(
@@ -1028,7 +997,6 @@ mod tests {
         );
         assert_eq!(MainWalRecordType::from_u8(13), None);
     }
-
     #[test]
     fn main_wal_records_round_trip_current_format() {
         let frames = vec![
@@ -1069,7 +1037,6 @@ mod tests {
                 operands: vec![b"alice".to_vec()],
             },
         ];
-
         for frame in frames {
             let encoded = encode_main_wal_record_frame(&frame, 42).unwrap();
             let mut cursor = Cursor::new(encoded);
@@ -1080,7 +1047,6 @@ mod tests {
             assert_eq!(decoded, frame);
         }
     }
-
     #[test]
     fn incomplete_page_ownership_wal_record_reads_as_a_wal_tail() {
         let frame = MainWalRecordFrame::PageOwnership {
@@ -1090,15 +1056,14 @@ mod tests {
             },
         };
         let mut bytes = Vec::new();
-        encode_main_wal_record_frame_into(&frame, 1, &mut bytes).expect("encode");
+        encode_main_wal_record_frame_into(&frame, 1, &mut bytes).expect("");
         for end in 1..bytes.len() {
             let error =
                 decode_main_wal_record_frame(&mut Cursor::new(&bytes[..end]), WAL_FILE_VERSION, 0)
                     .expect_err("a partial ownership record is not a record");
-            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "prefix {end}");
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
         }
     }
-
     #[test]
     fn main_wal_record_round_trip_current_format_authority_epoch() {
         let frame = MainWalRecordFrame::Begin { tx_id: 42 };
@@ -1107,7 +1072,6 @@ mod tests {
             ownership_epoch: Some(11),
         };
         let encoded = encode_main_wal_record_frame_with_authority(&frame, authority).unwrap();
-
         let mut cursor = Cursor::new(encoded);
         let (decoded_authority, decoded) = decode_main_wal_record_frame_with_authority(
             &mut cursor,
@@ -1119,11 +1083,9 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-
         assert_eq!(decoded_authority, authority);
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn main_wal_record_accepts_legacy_v2_without_term() {
         let mut encoded = Vec::new();
@@ -1131,7 +1093,6 @@ mod tests {
         encoded.extend_from_slice(&42u64.to_le_bytes());
         let checksum = crc32(&encoded);
         encoded.extend_from_slice(&checksum.to_le_bytes());
-
         let mut cursor = Cursor::new(encoded);
         let (term, frame) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION_V2, 99)
             .unwrap()
@@ -1139,14 +1100,12 @@ mod tests {
         assert_eq!(term, 99);
         assert_eq!(frame, MainWalRecordFrame::Begin { tx_id: 42 });
     }
-
     #[test]
     fn main_wal_record_detects_checksum_mismatch() {
         let frame = MainWalRecordFrame::Begin { tx_id: 42 };
         let mut encoded = encode_main_wal_record_frame(&frame, 1).unwrap();
         let last = encoded.len() - 1;
         encoded[last] ^= 0xFF;
-
         let mut cursor = Cursor::new(encoded);
         assert_eq!(
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
@@ -1155,7 +1114,6 @@ mod tests {
             "WAL record checksum mismatch"
         );
     }
-
     #[test]
     fn main_wal_vector_checksums_the_final_partial_chunk() {
         let frame = MainWalRecordFrame::VectorInsert {
@@ -1163,11 +1121,10 @@ mod tests {
             entity_id: 42,
             vector: (0..1025).map(|index| index as f32).collect(),
         };
-        let mut encoded = encode_main_wal_record_frame(&frame, 1).expect("encode vector");
+        let mut encoded = encode_main_wal_record_frame(&frame, 1).expect("");
         let decoded = decode_main_wal_record_frame(&mut Cursor::new(&encoded), WAL_FILE_VERSION, 0)
-            .expect("decode vector");
+            .expect("");
         assert_eq!(decoded, Some((1, frame)));
-
         let last_value = encoded.len() - size_of::<u32>() - size_of::<f32>();
         let error = decode_main_wal_record_frame(
             &mut Cursor::new(&encoded[..last_value + 1]),
@@ -1176,13 +1133,11 @@ mod tests {
         )
         .expect_err("reject partial vector value");
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-
         encoded[last_value] ^= 1;
         let error = decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 0)
             .expect_err("reject a modified last value");
         assert_eq!(error.to_string(), "WAL record checksum mismatch");
     }
-
     #[test]
     fn main_wal_record_rejects_implausible_payload_before_allocating() {
         let mut encoded = Vec::new();
@@ -1197,7 +1152,6 @@ mod tests {
         encoded.extend_from_slice(&7u64.to_le_bytes());
         encoded.extend_from_slice(&3u32.to_le_bytes());
         encoded.extend_from_slice(&u32::MAX.to_le_bytes());
-
         let mut cursor = Cursor::new(encoded);
         assert_eq!(
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
@@ -1206,24 +1160,21 @@ mod tests {
             "the log is damaged: 0 of the 4294967295 bytes of a field follow"
         );
     }
-
     fn commit(actions: &[Vec<u8>]) -> Vec<u8> {
         let mut encoded = Vec::new();
         let frame = MainWalRecordFrameRef::TxCommitBatch { tx_id: 7, actions };
         encode_main_wal_record_frame_into(frame, 1, &mut encoded).unwrap();
         encoded
     }
-
     fn read_commit(encoded: &[u8]) -> io::Result<Vec<Vec<u8>>> {
         let read = decode_main_wal_record_frame(&mut Cursor::new(encoded), WAL_FILE_VERSION, 1)?;
         match read {
             Some((_, MainWalRecordFrame::TxCommitBatch { actions, .. })) => Ok(actions),
-            _ => panic!("not a commit"),
+            _ => panic!(),
         }
     }
     const COUNT_AT: usize = 1 + 8 + 8 + 8;
     const LENGTH_AT: usize = COUNT_AT + 4;
-
     fn store_actions() -> Vec<Vec<u8>> {
         use crate::StoreWalActionFrame as Action;
         let collection = String::from("t\u{e4}ble");
@@ -1269,12 +1220,10 @@ mod tests {
         let encode = |action| crate::encode_store_wal_action_frame(action).unwrap();
         actions.iter().map(encode).collect()
     }
-
     fn assert_kind(log: &[u8], kind: io::ErrorKind, what: &str) {
         let error = read_commit(log).unwrap_err();
-        assert_eq!(error.kind(), kind, "{what}: {error}");
+        assert_eq!(error.kind(), kind);
     }
-
     #[test]
     fn main_wal_record_reads_a_commit_of_any_size() {
         for actions in [
@@ -1284,7 +1233,6 @@ mod tests {
             assert!(read_commit(&commit(&actions)).unwrap() == actions);
         }
     }
-
     #[test]
     fn a_commit_that_a_crash_cut_off_ends_the_log() {
         let encoded = commit(&store_actions());
@@ -1310,7 +1258,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn a_damaged_length_or_count_never_ends_the_log() {
         for action in store_actions() {
@@ -1333,7 +1280,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn main_wal_record_reserves_no_memory_for_a_count_without_actions() {
         let mut encoded = Vec::new();
@@ -1347,7 +1293,6 @@ mod tests {
         );
         encoded.extend_from_slice(&7u64.to_le_bytes());
         encoded.extend_from_slice(&u32::MAX.to_le_bytes());
-
         let mut cursor = Cursor::new(encoded);
         assert_eq!(
             decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 1)
@@ -1356,7 +1301,6 @@ mod tests {
             io::ErrorKind::UnexpectedEof
         );
     }
-
     #[test]
     fn main_wal_record_compresses_and_decompresses_page_writes() {
         let frame = MainWalRecordFrame::PageWrite {
@@ -1366,14 +1310,12 @@ mod tests {
         };
         let encoded = encode_main_wal_record_frame(&frame, 1).unwrap();
         assert_eq!(encoded[0], MainWalRecordType::PageWriteCompressed as u8);
-
         let mut cursor = Cursor::new(encoded);
         let (_, decoded) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
             .unwrap()
             .unwrap();
         assert_eq!(decoded, frame);
     }
-
     #[test]
     fn m15_preframed_tx_commit_batch_is_byte_for_byte_identical() {
         let primary_payloads: Vec<Vec<u8>> = vec![
@@ -1406,22 +1348,16 @@ mod tests {
                     &mut standard,
                 )
                 .unwrap();
-
                 let mut fast = prefix.to_vec();
                 let primary_offset = encode_preframed_tx_commit_batch_into(
                     tx_id, &preframed, extras, term, &mut fast,
                 )
                 .unwrap();
-
-                assert_eq!(
-                    fast, standard,
-                    "byte mismatch for case={case_idx} extras={extra_idx}"
-                );
+                assert_eq!(fast, standard);
                 let frame_slice = &fast[prefix.len()..];
                 assert_eq!(
                     &frame_slice[primary_offset..primary_offset + primary_bytes.len()],
-                    primary_bytes.as_slice(),
-                    "primary_offset does not locate primary action bytes"
+                    primary_bytes.as_slice()
                 );
                 let mut cursor = Cursor::new(frame_slice);
                 let (decoded_term, decoded) =
@@ -1439,17 +1375,12 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn wal_padding_sector_alignment_round_trips_and_covers_edge_gaps() {
         let sector = WAL_DIRECT_SECTOR_BYTES as u64;
-        // Already sector-aligned -> zero padding required.
         assert_eq!(wal_padding_total_for_sector_alignment(0), 0);
         assert_eq!(wal_padding_total_for_sector_alignment(sector), 0);
         assert_eq!(wal_padding_total_for_sector_alignment(sector * 5), 0);
-
-        // Edge gaps: header offset (8), exact minimum padding frame (4096 - 25 = 4071),
-        // and sub-header gap (4096 - 16 = 4080, which must spill cleanly into the next sector).
         for end_offset in [
             8u64,
             100,
@@ -1470,12 +1401,9 @@ mod tests {
                 0,
                 "end_offset={end_offset} + pad_total={pad_total} must land on 4 KiB boundary"
             );
-
             let mut buf = Vec::new();
             append_wal_sector_padding_into(pad_total, 7, &mut buf).unwrap();
             assert_eq!(buf.len(), pad_total);
-            // Every payload byte must be non-zero (`0xAA`) so zero-block torn-write
-            // detection never mistakes valid padding for an unwritten sector.
             let payload_len = pad_total - WAL_PADDING_FRAME_OVERHEAD_BYTES;
             let payload_start = 1 + 8 + 8 + 4;
             assert!(
@@ -1484,7 +1412,6 @@ mod tests {
                     .all(|&b| b == WAL_PADDING_FILL_BYTE),
                 "padding payload must be filled with WAL_PADDING_FILL_BYTE"
             );
-
             let mut cursor = Cursor::new(&buf);
             let (term, decoded) = decode_main_wal_record_frame(&mut cursor, WAL_FILE_VERSION, 0)
                 .unwrap()
@@ -1497,8 +1424,6 @@ mod tests {
                 }
             );
             assert_eq!(cursor.position() as usize, pad_total);
-
-            // Corrupting a single padding payload byte must fail CRC verification.
             if payload_len > 0 {
                 let mut corrupted = buf.clone();
                 corrupted[payload_start + payload_len / 2] ^= 0x01;
@@ -1508,9 +1433,6 @@ mod tests {
                 assert_eq!(err.kind(), io::ErrorKind::InvalidData);
             }
         }
-
-        // WalFrames must transparently skip Padding inside V4 marked waves while
-        // preserving exact real-record replay and wave-mark integrity.
         let mut wal = crate::encode_marked_wal_file_header().to_vec();
         let wave0_start = wal.len() as u64;
         wal.resize(wal.len() + crate::WAL_WAVE_MARK_BYTES, 0);
@@ -1522,7 +1444,6 @@ mod tests {
         append_wal_sector_padding_into(pad0, 1, &mut wal).unwrap();
         crate::complete_wal_wave_mark(&mut wal[wave0_start as usize..], wave0_start).unwrap();
         assert_eq!(wal.len() % WAL_DIRECT_SECTOR_BYTES, 0);
-
         let wave1_start = wal.len() as u64;
         wal.resize(wal.len() + crate::WAL_WAVE_MARK_BYTES, 0);
         let rec3 = MainWalRecordFrame::Begin { tx_id: 12 };
@@ -1532,9 +1453,7 @@ mod tests {
         crate::complete_wal_wave_mark(&mut wal[wave1_start as usize..], wave1_start).unwrap();
         assert_eq!(wal.len() % WAL_DIRECT_SECTOR_BYTES, 0);
         let logical_end = wal.len() as u64;
-        // Trailing pre-allocated zero tail as in a V4 WAL file.
         wal.resize(wal.len() + 16_384, 0);
-
         let header_bytes: [u8; crate::WAL_FILE_HEADER_BYTES] = wal[..crate::WAL_FILE_HEADER_BYTES]
             .try_into()
             .expect("header slice length");
@@ -1551,10 +1470,6 @@ mod tests {
         assert_eq!(decoded, vec![rec1.clone(), rec2.clone(), rec3]);
         assert_eq!(frames.position(), logical_end);
         assert_eq!(frames.records_end(), logical_end);
-
-        // A torn wave appended at `records_end()` after a sector-padded wave must
-        // report `UnexpectedEof` (recoverable torn tail) and preserve the padded
-        // wave's end as `records_end()` so truncation cuts before Wave 2's mark.
         let mut torn = crate::encode_marked_wal_file_header().to_vec();
         let w0 = torn.len() as u64;
         torn.resize(torn.len() + crate::WAL_WAVE_MARK_BYTES, 0);
@@ -1569,7 +1484,6 @@ mod tests {
         crate::complete_wal_wave_mark(&mut partial_wave, w1).unwrap();
         torn.extend_from_slice(&partial_wave[..crate::WAL_WAVE_MARK_BYTES + 8]);
         torn.resize(torn.len() + 4096, 0);
-
         let mut cursor = Cursor::new(torn);
         cursor.set_position(crate::WAL_FILE_HEADER_BYTES as u64);
         let mut torn_frames = crate::WalFrames::new(cursor, header, 0);

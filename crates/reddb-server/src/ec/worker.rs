@@ -18,7 +18,6 @@ impl EcWorker {
             handle: parking_lot::Mutex::new(None),
         }
     }
-
     pub fn start(&self, registry: Arc<EcRegistry>, store: Arc<UnifiedStore>) {
         self.start_when(
             registry,
@@ -26,7 +25,6 @@ impl EcWorker {
             move |config| consolidation::consolidate(&store, config, None),
         );
     }
-
     pub(crate) fn start_when(
         &self,
         registry: Arc<EcRegistry>,
@@ -38,9 +36,7 @@ impl EcWorker {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
-
         let running = Arc::clone(&self.running);
-
         let spawned = std::thread::Builder::new()
             .name("reddb-ec-worker".into())
             .spawn(move || {
@@ -50,19 +46,15 @@ impl EcWorker {
                         std::thread::park_timeout(Duration::from_secs(10));
                         continue;
                     }
-
                     let min_interval = configs
                         .iter()
                         .map(|c| c.consolidation_interval_secs)
                         .min()
                         .unwrap_or(60);
-
                     std::thread::park_timeout(Duration::from_secs(min_interval));
-
                     if !running.load(Ordering::SeqCst) {
                         break;
                     }
-
                     for config in registry.async_configs() {
                         if !running.load(Ordering::SeqCst) || !can_write() {
                             break;
@@ -84,7 +76,6 @@ impl EcWorker {
             self.running.store(false, Ordering::SeqCst);
         }
     }
-
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(handle) = self.handle.lock().take() {
@@ -94,19 +85,12 @@ impl EcWorker {
             }
         }
     }
-
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
-
     #[cfg(test)]
     pub(crate) fn wake_for_test(&self) {
-        self.handle
-            .lock()
-            .as_ref()
-            .expect("worker")
-            .thread()
-            .unpark();
+        self.handle.lock().as_ref().expect("").thread().unpark();
     }
 }
 

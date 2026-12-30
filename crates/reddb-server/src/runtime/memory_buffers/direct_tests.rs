@@ -90,9 +90,8 @@ fn all_direct_shapes_refuse_under_pressure_then_retry_without_changing_results()
         let held = runtime
             .serialize_query_buffer(available as usize - 16 * 1024, 0, |_| {})
             .unwrap();
-        let response =
-            try_handle_query_binary_direct(&runtime, sql).expect("denial cannot fall back");
-        assert_eq!(response[4], reddb_wire::legacy::MSG_ERROR, "{sql}");
+        let response = try_handle_query_binary_direct(&runtime, sql).expect("");
+        assert_eq!(response[4], reddb_wire::legacy::MSG_ERROR);
         assert!(String::from_utf8_lossy(&response[5..]).contains("memory"));
         drop(response);
         drop(held);
@@ -100,11 +99,10 @@ fn all_direct_shapes_refuse_under_pressure_then_retry_without_changing_results()
             runtime
                 .memory_accounting()
                 .used_bytes(MemoryPool::QueryBuffers),
-            0,
-            "{sql}"
+            0
         );
         let response = try_handle_query_binary_direct(&runtime, sql).expect(sql);
-        assert_eq!(decoded(&response), expected, "{sql}");
+        assert_eq!(decoded(&response), expected);
         assert!(
             runtime
                 .memory_accounting()
@@ -126,7 +124,7 @@ fn direct_shapes_discard_accepted_prefix_when_result_limit_is_exceeded() {
     let runtime = fixture(Some(80 * 1024));
     for sql in QUERIES.iter().filter(|sql| !sql.contains("id = 2")) {
         let response = try_handle_query_binary_direct(&runtime, sql).expect(sql);
-        assert_eq!(response[4], reddb_wire::legacy::MSG_ERROR, "{sql}");
+        assert_eq!(response[4], reddb_wire::legacy::MSG_ERROR);
         assert!(String::from_utf8_lossy(&response[5..]).contains("size limit"));
         assert_eq!(
             runtime
@@ -169,7 +167,7 @@ fn ordered_results_retain_candidate_order_and_response_clone_ownership() {
         [&Value::Integer(3), &Value::Integer(2), &Value::Integer(1)]
     );
     let BinaryQueryResponse::Admitted(bytes) = response else {
-        panic!("direct scan must admit response")
+        panic!()
     };
     let clone = bytes.clone();
     let charge = runtime

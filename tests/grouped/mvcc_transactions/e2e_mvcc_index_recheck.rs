@@ -38,20 +38,17 @@ fn historical_snapshot_indexed_lookup_keeps_pre_update_index_value() {
         &rt,
         "CREATE INDEX idx_mvcc_update_status ON mvcc_idx_update (status) USING HASH",
     );
-
     set_current_connection_id(44202);
     exec(&rt, "BEGIN");
     assert_eq!(
         ids(&rt, "SELECT id FROM mvcc_idx_update WHERE status = 'old'"),
         vec![1]
     );
-
     set_current_connection_id(44203);
     exec(
         &rt,
         "UPDATE mvcc_idx_update SET status = 'new' WHERE id = 1",
     );
-
     set_current_connection_id(44202);
     let indexed_old = ids(&rt, "SELECT id FROM mvcc_idx_update WHERE status = 'old'");
     let scan_old = ids(
@@ -65,7 +62,6 @@ fn historical_snapshot_indexed_lookup_keeps_pre_update_index_value() {
         Vec::<i64>::new()
     );
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(44204);
     assert_eq!(
         ids(&rt, "SELECT id FROM mvcc_idx_update WHERE status = 'old'"),
@@ -94,17 +90,14 @@ fn historical_snapshot_indexed_lookup_keeps_pre_delete_row() {
         &rt,
         "CREATE INDEX idx_mvcc_delete_status ON mvcc_idx_delete (status) USING HASH",
     );
-
     set_current_connection_id(44212);
     exec(&rt, "BEGIN");
     assert_eq!(
         ids(&rt, "SELECT id FROM mvcc_idx_delete WHERE status = 'gone'"),
         vec![1]
     );
-
     set_current_connection_id(44213);
     exec(&rt, "DELETE FROM mvcc_idx_delete WHERE id = 1");
-
     set_current_connection_id(44212);
     let indexed_old = ids(&rt, "SELECT id FROM mvcc_idx_delete WHERE status = 'gone'");
     let scan_old = ids(
@@ -114,7 +107,6 @@ fn historical_snapshot_indexed_lookup_keeps_pre_delete_row() {
     assert_eq!(indexed_old, scan_old);
     assert_eq!(indexed_old, vec![1]);
     exec(&rt, "ROLLBACK");
-
     set_current_connection_id(44214);
     assert_eq!(
         ids(&rt, "SELECT id FROM mvcc_idx_delete WHERE status = 'gone'"),

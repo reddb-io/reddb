@@ -19,7 +19,6 @@ impl TursoConfig {
             table_name: "reddb_snapshots".into(),
         }
     }
-
     pub fn with_table(mut self, table: impl Into<String>) -> Self {
         self.table_name = table.into();
         self
@@ -34,42 +33,33 @@ impl TursoBackend {
     pub fn new(config: TursoConfig) -> Self {
         Self { config }
     }
-
     fn pipeline_url(&self) -> String {
         let base = self.config.url.trim_end_matches('/');
         format!("{base}/v2/pipeline")
     }
-
     fn exec_pipeline(&self, json_body: &str) -> Result<String, BackendError> {
         let url = self.pipeline_url();
-
         let auth = format!("Bearer {}", self.config.auth_token);
         let headers = [
             ("Authorization", auth.as_str()),
             ("Content-Type", "application/json"),
         ];
         let output = curl::run(&["-sf", "-X", "POST"], &url, &headers, Some(json_body))?;
-
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stderr = stderr.replace(&url, "the address");
             let code = output.status.code().unwrap_or(-1);
-
-            if code == 22 {
-                return Err(BackendError::Auth(format!(
-                    "turso HTTP error (exit {code}): {stderr}"
-                )));
-            }
-
+            crate::bail_if!(
+                code == 22,
+                BackendError::Auth(format!("turso HTTP error (exit {code}): {stderr}"))
+            );
             return Err(BackendError::Transport(format!(
                 "turso pipeline failed (exit {code}): {stderr}"
             )));
         }
-
         String::from_utf8(output.stdout)
             .map_err(|e| BackendError::Internal(format!("turso response is not valid UTF-8: {e}")))
     }
-
     fn ensure_table(&self) -> Result<(), BackendError> {
         let sql = format!(
             "CREATE TABLE IF NOT EXISTS {} (key TEXT PRIMARY KEY, data BLOB, size INTEGER, updated_at INTEGER)",
@@ -79,30 +69,23 @@ impl TursoBackend {
         self.exec_pipeline(&body)?;
         Ok(())
     }
-
     fn build_stmt(sql: &str, args: &[&str]) -> String {
         let args_json: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
         let args_str = args_json.join(",");
-
         format!(
             r#"{{"requests":[{{"type":"execute","stmt":{{"sql":"{}","args":[{}]}}}}]}}"#,
             sql, args_str
         )
     }
-
     fn extract_first_blob(response: &str) -> Result<Option<String>, BackendError> {
-        let rows_start = match response.find("\"rows\"") {
-            Some(pos) => pos,
-            None => {
-                return Err(BackendError::Internal(
-                    "turso response missing \"rows\" field".into(),
-                ))
-            }
+        let Some(rows_start) = response.find("\"rows\"") else {
+            return Err(BackendError::Internal(
+                "turso response missing \"rows\" field".into(),
+            ));
         };
         let after_rows = &response[rows_start..];
-        let arr_start = match after_rows.find("[[") {
-            Some(pos) => pos,
-            None => return Ok(None),
+        let Some(arr_start) = after_rows.find("[[") else {
+            return Ok(None);
         };
         if let Some(bracket_pos) = after_rows.find('[') {
             let after_bracket = after_rows[bracket_pos + 1..].trim_start();
@@ -131,10 +114,8 @@ impl TursoBackend {
                 }
             }
         }
-
         Ok(None)
     }
-
     fn extract_first_integer(response: &str) -> Result<Option<i64>, BackendError> {
         match Self::extract_first_blob(response)? {
             Some(val) => val
@@ -144,7 +125,6 @@ impl TursoBackend {
             None => Ok(None),
         }
     }
-
     fn extract_text_values(response: &str) -> Vec<String> {
         let mut values = Vec::new();
         let mut rest = response;
@@ -168,18 +148,14 @@ impl RemoteBackend for TursoBackend {
     fn name(&self) -> &str {
         "turso"
     }
-
     fn download(&self, remote_key: &str, local_path: &Path) -> Result<bool, BackendError> {
         self.ensure_table()?;
-
         let sql = format!("SELECT data FROM {} WHERE key = ?", self.config.table_name);
         let body = Self::build_stmt(
             &sql,
             &[&format!(r#"{{"type":"text","value":"{}"}}"#, remote_key)],
         );
-
         let response = self.exec_pipeline(&body)?;
-
         match Self::extract_first_blob(&response)? {
             Some(b64_data) => {
                 let bytes = base64_decode(&b64_data)?;
@@ -190,21 +166,16 @@ impl RemoteBackend for TursoBackend {
             None => Ok(false),
         }
     }
-
     fn upload(&self, local_path: &Path, remote_key: &str) -> Result<(), BackendError> {
         self.ensure_table()?;
-
         let data = fs::read(local_path)
             .map_err(|e| BackendError::Transport(format!("read local file: {e}")))?;
-
         let b64_data = base64_encode(&data);
         let size = data.len();
-
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| BackendError::Internal(format!("clock error: {e}")))?
             .as_secs();
-
         let sql = format!(
             "INSERT OR REPLACE INTO {} (key, data, size, updated_at) VALUES (?, ?, ?, ?)",
             self.config.table_name
@@ -218,44 +189,34 @@ impl RemoteBackend for TursoBackend {
                 &format!(r#"{{"type":"integer","value":"{}"}}"#, now),
             ],
         );
-
         self.exec_pipeline(&body)?;
         Ok(())
     }
-
     fn exists(&self, remote_key: &str) -> Result<bool, BackendError> {
         self.ensure_table()?;
-
         let sql = format!("SELECT 1 FROM {} WHERE key = ?", self.config.table_name);
         let body = Self::build_stmt(
             &sql,
             &[&format!(r#"{{"type":"text","value":"{}"}}"#, remote_key)],
         );
-
         let response = self.exec_pipeline(&body)?;
-
         match Self::extract_first_integer(&response)? {
             Some(_) => Ok(true),
             None => Ok(false),
         }
     }
-
     fn delete(&self, remote_key: &str) -> Result<(), BackendError> {
         self.ensure_table()?;
-
         let sql = format!("DELETE FROM {} WHERE key = ?", self.config.table_name);
         let body = Self::build_stmt(
             &sql,
             &[&format!(r#"{{"type":"text","value":"{}"}}"#, remote_key)],
         );
-
         self.exec_pipeline(&body)?;
         Ok(())
     }
-
     fn list(&self, prefix: &str) -> Result<Vec<String>, BackendError> {
         self.ensure_table()?;
-
         let sql = format!(
             "SELECT key FROM {} WHERE key LIKE ? ORDER BY key",
             self.config.table_name
@@ -264,7 +225,6 @@ impl RemoteBackend for TursoBackend {
             &sql,
             &[&format!(r#"{{"type":"text","value":"{}%"}}"#, prefix)],
         );
-
         let response = self.exec_pipeline(&body)?;
         Ok(Self::extract_text_values(&response))
     }
@@ -273,38 +233,33 @@ impl RemoteBackend for TursoBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[cfg(unix)]
     #[test]
     fn no_argument_of_curl_holds_a_secret() {
         let backend = TursoBackend::new(TursoConfig::new("https://db.example", "made-up"));
         let body = format!("{{\"sql\":\"{}\"}}", "private ".repeat(100_000));
         let (answer, seen) = curl::tests::with_stand_in("{}", || backend.exec_pipeline(&body));
-        assert_eq!(answer.expect("answer"), "{}");
+        assert_eq!(answer.expect(""), "{}");
         assert!(seen.body == body);
         assert!(seen
             .input
             .contains("header = \"Authorization: Bearer made-up\"\n"));
         for secret in ["made-up", "private"] {
-            assert!(!seen.args.contains(secret), "{}", seen.args);
+            assert!(!seen.args.contains(secret));
         }
     }
-
     #[test]
     fn test_base64_encode_empty() {
         assert_eq!(base64_encode(b""), "");
     }
-
     #[test]
     fn test_base64_encode_hello() {
         assert_eq!(base64_encode(b"Hello"), "SGVsbG8=");
     }
-
     #[test]
     fn test_base64_encode_hello_world() {
         assert_eq!(base64_encode(b"Hello, World!"), "SGVsbG8sIFdvcmxkIQ==");
     }
-
     #[test]
     fn test_base64_roundtrip() {
         let data = b"RedDB snapshot data with binary \x00\xff\x80 content";
@@ -312,22 +267,19 @@ mod tests {
         let decoded = base64_decode(&encoded).unwrap();
         assert_eq!(decoded, data);
     }
-
     #[test]
     fn test_base64_roundtrip_all_lengths() {
         for len in 0..=5 {
             let data: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
             let encoded = base64_encode(&data);
             let decoded = base64_decode(&encoded).unwrap();
-            assert_eq!(decoded, data, "roundtrip failed for len={len}");
+            assert_eq!(decoded, data);
         }
     }
-
     #[test]
     fn test_base64_decode_invalid_char() {
         assert!(base64_decode("SGVs!!8=").is_err());
     }
-
     #[test]
     fn test_turso_config_new() {
         let config = TursoConfig::new("https://mydb.turso.io", "tok123");
@@ -335,14 +287,12 @@ mod tests {
         assert_eq!(config.auth_token, "tok123");
         assert_eq!(config.table_name, "reddb_snapshots");
     }
-
     #[test]
     fn test_turso_config_with_table() {
         let config =
             TursoConfig::new("https://mydb.turso.io", "tok123").with_table("custom_snapshots");
         assert_eq!(config.table_name, "custom_snapshots");
     }
-
     #[test]
     fn test_pipeline_url() {
         let backend = TursoBackend::new(TursoConfig::new("https://mydb-myorg.turso.io", "tok"));
@@ -351,7 +301,6 @@ mod tests {
             "https://mydb-myorg.turso.io/v2/pipeline"
         );
     }
-
     #[test]
     fn test_pipeline_url_trailing_slash() {
         let backend = TursoBackend::new(TursoConfig::new("https://mydb-myorg.turso.io/", "tok"));
@@ -360,42 +309,36 @@ mod tests {
             "https://mydb-myorg.turso.io/v2/pipeline"
         );
     }
-
     #[test]
     fn test_extract_first_blob_with_data() {
         let response = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"data"}],"rows":[[{"type":"blob","base64":"SGVsbG8="}]],"affected_row_count":0}}}]}"#;
         let result = TursoBackend::extract_first_blob(response).unwrap();
         assert_eq!(result, Some("SGVsbG8=".into()));
     }
-
     #[test]
     fn test_extract_first_blob_empty_rows() {
         let response = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"data"}],"rows":[],"affected_row_count":0}}}]}"#;
         let result = TursoBackend::extract_first_blob(response).unwrap();
         assert_eq!(result, None);
     }
-
     #[test]
     fn test_extract_first_integer() {
         let response = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"1"}],"rows":[[{"type":"integer","value":"1"}]],"affected_row_count":0}}}]}"#;
         let result = TursoBackend::extract_first_integer(response).unwrap();
         assert_eq!(result, Some(1));
     }
-
     #[test]
     fn test_extract_first_integer_empty() {
         let response = r#"{"results":[{"type":"ok","response":{"type":"execute","result":{"cols":[{"name":"1"}],"rows":[],"affected_row_count":0}}}]}"#;
         let result = TursoBackend::extract_first_integer(response).unwrap();
         assert_eq!(result, None);
     }
-
     #[test]
     fn test_build_stmt_no_args() {
         let stmt = TursoBackend::build_stmt("SELECT 1", &[]);
         assert!(stmt.contains("\"sql\":\"SELECT 1\""));
         assert!(stmt.contains("\"args\":[]"));
     }
-
     #[test]
     fn test_build_stmt_with_args() {
         let stmt = TursoBackend::build_stmt(
@@ -405,7 +348,6 @@ mod tests {
         assert!(stmt.contains("\"sql\":\"SELECT data FROM t WHERE key = ?\""));
         assert!(stmt.contains(r#"{"type":"text","value":"mykey"}"#));
     }
-
     #[test]
     fn test_backend_name() {
         let backend = TursoBackend::new(TursoConfig::new("https://x.turso.io", "t"));

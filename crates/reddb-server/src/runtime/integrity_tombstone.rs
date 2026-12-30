@@ -1,3 +1,4 @@
+use crate::storage::query::unified::UnifiedRecord;
 use crate::storage::unified::UnifiedStore;
 use crate::{RedDBError, RedDBResult};
 use reddb_types::Value;
@@ -18,7 +19,6 @@ impl VerifyMode {
             _ => VerifyMode::None,
         }
     }
-
     pub fn is_enabled(self) -> bool {
         matches!(self, VerifyMode::Sha256)
     }
@@ -39,7 +39,6 @@ impl TombstoneRange {
             hi,
         }
     }
-
     pub fn covers_rid(&self, rid: u64) -> bool {
         self.lo <= rid && rid <= self.hi
     }
@@ -66,7 +65,7 @@ pub fn serialize_ranges(ranges: &[TombstoneRange]) -> String {
 }
 
 pub fn parse_ranges(json: &str) -> RedDBResult<Vec<TombstoneRange>> {
-    let invalid = || RedDBError::Query("invalid persisted stream integrity tombstones".into());
+    let invalid = || RedDBError::query("invalid persisted stream integrity tombstones");
     let value: crate::json::Value =
         crate::json::from_slice(json.as_bytes()).map_err(|_| invalid())?;
     let arr = value.as_array().ok_or_else(invalid)?;
@@ -84,9 +83,7 @@ pub fn parse_ranges(json: &str) -> RedDBResult<Vec<TombstoneRange>> {
             .get("hi")
             .and_then(parse_range_bound)
             .ok_or_else(invalid)?;
-        if lo > hi {
-            return Err(invalid());
-        }
+        crate::bail_if!(lo > hi, invalid());
         out.push(TombstoneRange::new(table, lo, hi));
     }
     Ok(out)
@@ -104,8 +101,8 @@ pub fn load_ranges(store: &UnifiedStore) -> RedDBResult<Vec<TombstoneRange>> {
     match store.try_get_config(TOMBSTONE_KEY)? {
         None => Ok(Vec::new()),
         Some(Value::Text(json)) => parse_ranges(&json),
-        Some(_) => Err(RedDBError::Query(
-            "invalid persisted stream integrity tombstones".into(),
+        Some(_) => Err(RedDBError::query(
+            "invalid persisted stream integrity tombstones",
         )),
     }
 }
@@ -116,7 +113,7 @@ pub fn persist_ranges(store: &UnifiedStore, ranges: &[TombstoneRange]) -> RedDBR
     Ok(())
 }
 
-pub fn record_rid(record: &crate::storage::query::unified::UnifiedRecord) -> Option<u64> {
+pub fn record_rid(record: &UnifiedRecord) -> Option<u64> {
     match record.get("rid")? {
         Value::Integer(v) if *v >= 0 => Some(*v as u64),
         Value::UnsignedInteger(v) => Some(*v),
@@ -124,10 +121,7 @@ pub fn record_rid(record: &crate::storage::query::unified::UnifiedRecord) -> Opt
     }
 }
 
-pub fn record_tombstoned(
-    ranges: &[TombstoneRange],
-    record: &crate::storage::query::unified::UnifiedRecord,
-) -> bool {
+pub fn record_tombstoned(ranges: &[TombstoneRange], record: &UnifiedRecord) -> bool {
     let Some(rid) = record_rid(record) else {
         return false;
     };
@@ -137,7 +131,6 @@ pub fn record_tombstoned(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn serialize_parse_round_trip() {
         let ranges = vec![
@@ -145,24 +138,21 @@ mod tests {
             TombstoneRange::new("events", 5, 5),
         ];
         let json = serialize_ranges(&ranges);
-        let parsed = parse_ranges(&json).expect("valid ranges");
+        let parsed = parse_ranges(&json).expect("");
         assert_eq!(parsed, ranges);
     }
-
     #[test]
     fn parse_rejects_malformed_entries_without_losing_other_ranges() {
         let json = r#"[{"table":"a","lo":1,"hi":3},{"table":"b","lo":4}]"#;
         assert!(parse_ranges(json).is_err());
         assert!(parse_ranges(r#"[{"table":"a","lo":3,"hi":1}]"#).is_err());
     }
-
     #[test]
     fn parse_garbage_is_an_error() {
         assert!(parse_ranges("not json").is_err());
         assert!(parse_ranges("{}").is_err());
-        assert!(parse_ranges("[]").expect("empty list").is_empty());
+        assert!(parse_ranges("[]").expect("").is_empty());
     }
-
     #[test]
     fn covers_rid_is_inclusive() {
         let r = TombstoneRange::new("t", 4, 6);
@@ -172,7 +162,6 @@ mod tests {
         assert!(!r.covers_rid(3));
         assert!(!r.covers_rid(7));
     }
-
     #[test]
     fn verify_mode_parse_is_lenient() {
         assert_eq!(VerifyMode::parse("sha256"), VerifyMode::Sha256);
@@ -183,12 +172,11 @@ mod tests {
         assert!(VerifyMode::Sha256.is_enabled());
         assert!(!VerifyMode::None.is_enabled());
     }
-
     #[test]
     fn table_name_with_quote_is_escaped() {
         let ranges = vec![TombstoneRange::new("a\"b", 1, 2)];
         let json = serialize_ranges(&ranges);
-        let parsed = parse_ranges(&json).expect("valid ranges");
+        let parsed = parse_ranges(&json).expect("");
         assert_eq!(parsed, ranges);
     }
     #[test]
@@ -196,7 +184,7 @@ mod tests {
         for rid in [(1_u64 << 53) + 1, (i64::MAX as u64) + 1, u64::MAX] {
             let expected = vec![TombstoneRange::new("events", rid, rid)];
             assert_eq!(
-                parse_ranges(&serialize_ranges(&expected)).expect("exact integer bounds"),
+                parse_ranges(&serialize_ranges(&expected)).expect(""),
                 expected
             );
         }
@@ -206,10 +194,7 @@ mod tests {
             r#"[{"table":"events","lo":-1,"hi":2}]"#,
             r#"[{"table":"events","lo":1,"hi":18446744073709551616}]"#,
         ] {
-            assert!(
-                parse_ranges(invalid).is_err(),
-                "invalid RID bounds: {invalid}"
-            );
+            assert!(parse_ranges(invalid).is_err());
         }
     }
 }

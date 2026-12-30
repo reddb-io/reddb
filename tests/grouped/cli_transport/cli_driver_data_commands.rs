@@ -24,12 +24,8 @@ fn run_red_query(path: &Path, format: &str) -> Vec<u8> {
             format,
         ])
         .output()
-        .expect("spawn red query");
-    assert!(
-        output.status.success(),
-        "red query failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .expect("");
+    assert!(output.status.success());
     output.stdout
 }
 
@@ -39,29 +35,26 @@ fn query_output_matches_driver_row_format_goldens() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("build tokio runtime");
+        .expect("");
     let expected = runtime.block_on(async {
-        let db = Reddb::connect(&file_uri(&path))
-            .await
-            .expect("connect driver");
+        let db = Reddb::connect(&file_uri(&path)).await.expect("");
         db.query("CREATE TABLE people (id INTEGER, name TEXT)")
             .await
-            .expect("create table");
+            .expect("");
         db.query("INSERT INTO people (id, name) VALUES (1, 'Ada'), (2, 'Linus')")
             .await
-            .expect("insert rows");
+            .expect("");
         let result = db
             .query("SELECT id, name FROM people ORDER BY id")
             .await
-            .expect("query rows");
-        db.close().await.expect("close driver");
+            .expect("");
+        db.close().await.expect("");
         [
             ("table", format_query_result(&result, RowFormat::Table)),
             ("json", format_query_result(&result, RowFormat::Json)),
             ("toon", format_query_result(&result, RowFormat::Toon)),
         ]
     });
-
     assert_eq!(expected[0].1, b"id  name\n--  -----\n1   Ada\n2   Linus\n");
     assert_eq!(
         expected[1].1,
@@ -69,13 +62,8 @@ fn query_output_matches_driver_row_format_goldens() {
 "#
     );
     assert_eq!(expected[2].1, b"[2]{id,name}:\n  1,Ada\n  2,Linus\n");
-
     for (format, driver_output) in expected {
-        assert_eq!(
-            run_red_query(&path, format),
-            driver_output,
-            "format {format}"
-        );
+        assert_eq!(run_red_query(&path, format), driver_output);
     }
 }
 
@@ -88,7 +76,7 @@ fn delete_removes_the_item_or_fails() {
             .args([command, "--path", &file])
             .args(args)
             .output()
-            .expect("spawn red");
+            .expect("");
         let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
         let errors = text(&output.stderr);
         (output.status.success(), text(&output.stdout), errors)
@@ -98,26 +86,26 @@ fn delete_removes_the_item_or_fails() {
         "INSERT INTO people (id, name) VALUES (1, 'Ada'), (2, 'Linus')",
     ] {
         let (ok, _, errors) = red("query", &[sql]);
-        assert!(ok, "{sql}: {errors}");
+        assert!(ok);
     }
     let count = || {
         let (ok, text, errors) = red(
             "query",
             &["SELECT rid, name FROM people", "--format", "json"],
         );
-        assert!(ok, "{errors}");
-        let rows: Vec<serde_json::Value> = serde_json::from_str(&text).expect("rows");
+        assert!(ok);
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&text).expect("");
         rows
     };
     let rows = count();
-    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows.len(), 2);
     let rid = rows[0]["rid"].to_string();
     let (ok, text, errors) = red("delete", &["people", &rid]);
-    assert!(ok && text.contains("1 row affected"), "{text}{errors}");
+    assert!(ok && text.contains("1 row affected"));
     assert_eq!(count(), rows[1..]);
     for id in [rid.as_str(), "0 OR rid > 0"] {
         let (ok, text, _) = red("delete", &["people", id]);
-        assert!(!ok, "{id}: {text}");
+        assert!(!ok);
     }
     assert_eq!(count(), rows[1..]);
 }
@@ -129,19 +117,16 @@ fn data_commands_without_a_database_fail() {
         ["get", "users", "1"],
         ["delete", "users", "1"],
     ] {
-        let output = Command::new(red_binary())
-            .args(args)
-            .output()
-            .expect("spawn red");
+        let output = Command::new(red_binary()).args(args).output().expect("");
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(output.status.code(), Some(1), "red {args:?}: {stderr}");
+        assert_eq!(output.status.code(), Some(1));
         assert!(output.stdout.is_empty());
-        assert!(stderr.contains("--path <file> or --bind"), "{stderr}");
+        assert!(stderr.contains("--path <file> or --bind"));
     }
     let output = Command::new(red_binary())
         .args(["query", "SELECT 1 AS one", "--format", "json"])
         .output()
-        .expect("spawn red query");
+        .expect("");
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
@@ -152,12 +137,12 @@ fn data_commands_without_a_database_fail() {
 
 #[test]
 fn explicit_bind_routes_query_through_the_driver_http_adapter() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
-    let address = listener.local_addr().expect("mock HTTP address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let address = listener.local_addr().expect("");
     let server = thread::spawn(move || loop {
-        let (mut stream, _) = listener.accept().expect("accept HTTP request");
+        let (mut stream, _) = listener.accept().expect("");
         let mut request = [0u8; 4096];
-        let count = stream.read(&mut request).expect("read HTTP request");
+        let count = stream.read(&mut request).expect("");
         let request = String::from_utf8_lossy(&request[..count]);
         let (status, body, query_complete) = if request.starts_with("GET /health ") {
             ("200 OK", r#"{"ok":true,"status":"ok"}"#, false)
@@ -172,21 +157,18 @@ fn explicit_bind_routes_query_through_the_driver_http_adapter() {
                 true,
             )
         } else {
-            panic!("unexpected request: {request}");
+            panic!("{request}");
         };
         let response = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
-        stream
-            .write_all(response.as_bytes())
-            .expect("write HTTP response");
+        stream.write_all(response.as_bytes()).expect("");
         if query_complete {
             break;
         }
     });
-
     let output = Command::new(red_binary())
         .args([
             "query",
@@ -197,18 +179,14 @@ fn explicit_bind_routes_query_through_the_driver_http_adapter() {
             "json",
         ])
         .output()
-        .expect("spawn red query");
-    assert!(
-        output.status.success(),
-        "red query failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+        .expect("");
+    assert!(output.status.success());
     assert_eq!(
         output.stdout,
         br#"[{"source":"driver-http"}]
 "#
     );
-    server.join().expect("mock HTTP server");
+    server.join().expect("");
 }
 
 #[test]
@@ -216,11 +194,10 @@ fn migrated_data_command_slice_has_no_raw_http_client() {
     let source = include_str!("../../../src/bin/red.rs");
     let (_, migrated_and_after) = source
         .split_once("// DATA COMMANDS BEGIN (issue #2124)")
-        .expect("data-command source boundary");
+        .expect("");
     let (migrated, _) = migrated_and_after
         .split_once("// DATA COMMANDS END (issue #2124)")
-        .expect("data-command source boundary");
-
+        .expect("");
     assert!(migrated.contains("reddb_client::Reddb"));
     assert!(!migrated.contains("TcpStream"));
     assert!(!migrated.contains("post_json_to_http"));
@@ -230,7 +207,6 @@ fn migrated_data_command_slice_has_no_raw_http_client() {
 #[test]
 fn cli_binary_has_no_parallel_http_value_or_flag_schema_implementation() {
     let source = include_str!("../../../src/bin/red.rs");
-
     for retired in [
         "post_json_to_http",
         "get_from_http",
@@ -243,44 +219,34 @@ fn cli_binary_has_no_parallel_http_value_or_flag_schema_implementation() {
         "POST {path} HTTP/1.1",
         "GET {path} HTTP/1.1",
     ] {
-        assert!(
-            !source.contains(retired),
-            "red binary still contains retired parallel-client symbol {retired}"
-        );
+        assert!(!source.contains(retired));
     }
-
     let cli_commands = include_str!("../../../crates/reddb-server/src/cli/commands.rs");
     assert!(cli_commands.contains("pub fn flags_for_command"));
 }
 
 #[test]
 fn admin_query_output_matches_driver_row_format_golden() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
-    let address = listener.local_addr().expect("mock HTTP address");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let address = listener.local_addr().expect("");
     let server = thread::spawn(move || {
         for (expected_request, body) in [(
             "POST /query ",
             r#"{"ok":true,"result":{"statement":"select","affected":0,"columns":["kind","value"],"rows":[{"kind":"null","value":null},{"kind":"bool","value":true},{"kind":"integer","value":42},{"kind":"float","value":1.5},{"kind":"text","value":"line\nquote\""}]}}"#,
         )] {
-            let (mut stream, _) = listener.accept().expect("accept HTTP request");
+            let (mut stream, _) = listener.accept().expect("");
             let mut request = [0u8; 4096];
-            let count = stream.read(&mut request).expect("read HTTP request");
+            let count = stream.read(&mut request).expect("");
             let request = String::from_utf8_lossy(&request[..count]);
-            assert!(
-                request.starts_with(expected_request),
-                "unexpected request: {request}"
-            );
+            assert!(request.starts_with(expected_request));
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
-            stream
-                .write_all(response.as_bytes())
-                .expect("write HTTP response");
+            stream.write_all(response.as_bytes()).expect("");
         }
     });
-
     let output = Command::new(red_binary())
         .args([
             "admin",
@@ -291,13 +257,8 @@ fn admin_query_output_matches_driver_row_format_golden() {
             "--json",
         ])
         .output()
-        .expect("spawn red admin query");
-    assert!(
-        output.status.success(),
-        "red admin query failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
+        .expect("");
+    assert!(output.status.success());
     let driver_result = QueryResult {
         statement: "select".to_string(),
         affected: 0,
@@ -348,31 +309,26 @@ fn admin_query_output_matches_driver_row_format_golden() {
         output.stdout,
         format_query_result(&driver_result, RowFormat::Json)
     );
-    server.join().expect("mock HTTP server");
+    server.join().expect("");
 }
 
 fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<Vec<String>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP server");
-    let address = listener
-        .local_addr()
-        .expect("mock HTTP address")
-        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("");
+    let address = listener.local_addr().expect("").to_string();
     let handle = thread::spawn(move || {
         let mut requests = Vec::new();
         for body in bodies {
-            let (mut stream, _) = listener.accept().expect("accept HTTP request");
+            let (mut stream, _) = listener.accept().expect("");
             let mut request = [0u8; 8192];
-            let count = stream.read(&mut request).expect("read HTTP request");
-            assert!(count > 0, "empty HTTP request");
+            let count = stream.read(&mut request).expect("");
+            assert!(count > 0);
             requests.push(String::from_utf8_lossy(&request[..count]).into_owned());
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
-            stream
-                .write_all(response.as_bytes())
-                .expect("write HTTP response");
+            stream.write_all(response.as_bytes()).expect("");
         }
         requests
     });
@@ -380,21 +336,14 @@ fn mock_http_server(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<Ve
 }
 
 fn run_red_admin(args: &[&str]) -> std::process::Output {
-    Command::new(red_binary())
-        .args(args)
-        .output()
-        .expect("spawn red admin")
+    Command::new(red_binary()).args(args).output().expect("")
 }
 
 #[test]
 fn admin_indices_without_subcommand_emits_json_envelope_without_a_server() {
     for group in ["indices", "policies"] {
         let output = run_red_admin(&["admin", group, "--bind", "127.0.0.1:1", "--json"]);
-        assert!(
-            output.status.success(),
-            "red admin {group} --json failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success());
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
             format!("{{\"ok\":true,\"command\":\"admin.{group}\",\"data\":{{\"subcommands\":[\"list\"]}}}}\n")
@@ -407,14 +356,8 @@ fn admin_collections_drop_usage_error_does_not_require_a_server() {
     let output = run_red_admin(&["admin", "collections", "drop", "--bind", "127.0.0.1:1"]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("error: collection name is required"),
-        "unexpected stderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("[--if-exists] [--yes] [--json]"),
-        "usage lost its flag hints: {stderr}"
-    );
+    assert!(stderr.contains("error: collection name is required"));
+    assert!(stderr.contains("[--if-exists] [--yes] [--json]"));
 }
 
 #[test]
@@ -439,8 +382,7 @@ fn auth_commands_reach_the_server_or_fail() {
     let output = create(&address);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains(r#""username":"ana""#));
-    server.join().expect("mock HTTP server");
-
+    server.join().expect("");
     assert_eq!(create("127.0.0.1:1").status.code(), Some(1));
     for args in [
         &["auth", "create-user", "ana"][..],
@@ -449,8 +391,8 @@ fn auth_commands_reach_the_server_or_fail() {
         &["admin", "cache", "swep"],
     ] {
         let output = run_red_admin(args);
-        assert_eq!(output.status.code(), Some(1), "red {args:?}");
-        assert!(output.stdout.is_empty(), "red {args:?}");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
     }
     assert!(run_red_admin(&["auth"]).status.success());
 }
@@ -462,13 +404,9 @@ fn status_asks_the_server_that_bind_names() {
     ]);
     let output = run_red_admin(&["status", "--bind", &address, "--json"]);
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{text}");
-    assert!(
-        text.contains(&address) && text.contains(r#""collections":7,"entities":42"#),
-        "{text}"
-    );
-    server.join().expect("mock HTTP server");
-
+    assert!(output.status.success());
+    assert!(text.contains(&address) && text.contains(r#""collections":7,"entities":42"#));
+    server.join().expect("");
     let output = run_red_admin(&["status", "--bind", "127.0.0.1:1"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
@@ -480,11 +418,7 @@ fn admin_cache_stats_renders_the_aligned_metric_value_table() {
         r#"{"ok":true,"hits":10,"misses":2,"entries":5,"bytes_in_use":1024}"#,
     ]);
     let output = run_red_admin(&["admin", "cache", "stats", "--bind", &address]);
-    assert!(
-        output.status.success(),
-        "red admin cache stats failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         concat!(
@@ -496,13 +430,13 @@ fn admin_cache_stats_renders_the_aligned_metric_value_table() {
             "L1 bytes in use                1024\n",
         )
     );
-    server.join().expect("mock HTTP server");
+    server.join().expect("");
 }
 
 #[test]
 fn admin_cache_accepts_its_documented_flags() {
     let value = support::temp_db_file("cli-cache-value");
-    std::fs::write(&value, "new").expect("write value file");
+    std::fs::write(&value, "new").expect("");
     let file = value.display().to_string();
     let (address, server) = mock_http_server(vec![r#"{"ok":true}"#, r#"{"ok":true}"#]);
     let sweep = ["admin", "cache", "sweep", "--limit-entries", "10"];
@@ -523,16 +457,11 @@ fn admin_cache_accepts_its_documented_flags() {
     ];
     for args in [&sweep[..], &set[..]] {
         let output = run_red_admin(&[args, &["--bind", &address]].concat());
-        assert!(
-            output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success());
     }
-    let requests = server.join().expect("mock HTTP server");
+    let requests = server.join().expect("");
     assert!(requests[0].starts_with("POST /admin/blob_cache/sweep"));
     assert!(requests[1].starts_with("POST /admin/cache/compare-and-set"));
-
     let output = run_red_admin(&["admin", "cache", "sweep", "--limit-millis", "soon"]);
     assert_eq!(output.status.code(), Some(1));
 }
@@ -560,7 +489,7 @@ fn admin_cache_subcommands_keep_their_text_mode_confirmations() {
         String::from_utf8_lossy(&swept.stdout),
         "sweep complete\n{\"ok\":true,\"swept\":7}\n"
     );
-    server.join().expect("mock HTTP server");
+    server.join().expect("");
 }
 
 #[test]
@@ -578,7 +507,6 @@ fn admin_collections_show_csv_carries_a_leading_section_column() {
         Box::leak(section_body("rows", "42").into_boxed_str()),
     ];
     let (address, server) = mock_http_server(bodies);
-
     let output = run_red_admin(&[
         "admin",
         "collections",
@@ -588,11 +516,7 @@ fn admin_collections_show_csv_carries_a_leading_section_column() {
         &address,
         "--csv",
     ]);
-    assert!(
-        output.status.success(),
-        "red admin collections show --csv failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
         concat!(
@@ -603,5 +527,5 @@ fn admin_collections_show_csv_carries_a_leading_section_column() {
             "section,rows\nstats,42\n",
         )
     );
-    server.join().expect("mock HTTP server");
+    server.join().expect("");
 }

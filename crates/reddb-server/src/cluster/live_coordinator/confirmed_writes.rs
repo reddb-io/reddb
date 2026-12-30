@@ -36,11 +36,9 @@ impl Link {
         });
         Self { url, open }
     }
-
     fn hold(&self) {
         self.open.send_replace(false);
     }
-
     fn release(&self) {
         self.open.send_replace(true);
     }
@@ -76,11 +74,9 @@ impl Cluster {
     async fn start() -> Self {
         Self::start_with(None).await
     }
-
     async fn start_quiet() -> Self {
         Self::start_with(Some(3_600_000)).await
     }
-
     async fn start_with(silence_ms: Option<u64>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let listeners: Vec<_> = (0..3)
@@ -93,7 +89,6 @@ impl Cluster {
         let urls: Vec<_> = addrs.iter().map(|a| format!("http://{a}")).collect();
         let heartbeats = Link::to(addrs[2].clone()).await;
         let writes = Link::to(addrs[0].clone()).await;
-
         let mut cluster = Self {
             runtimes: Vec::new(),
             coords: Vec::new(),
@@ -173,7 +168,6 @@ impl Cluster {
             cluster.coords.push(coord);
             cluster.sups.push(sup);
         }
-
         let event = ClusterCatalogEvent::EstablishCollection {
             collection: TABLE.into(),
             shard_column: "id".into(),
@@ -195,10 +189,8 @@ impl Cluster {
         for (coord, rt) in cluster.coords.iter().zip(&cluster.runtimes) {
             coord.apply_catalog_event(event.clone());
             let _local = LocalExecGuard::enter();
-            rt.execute_query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"))
-                .unwrap();
+            rt.exec(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY)"));
         }
-
         let _ = cluster.sups[0].run_election_round().await;
         assert!(cluster.sups[0].is_control_leader());
         for _ in 0..3 {
@@ -207,21 +199,16 @@ impl Cluster {
         assert!(cluster.sups[2].has_valid_cluster_lease());
         cluster
     }
-
     async fn insert(&self, id: i64) -> RedDBResult<()> {
         let coord = Arc::clone(&self.coords[2]);
         tokio::task::spawn_blocking(move || insert(&coord, id))
             .await
             .unwrap()
     }
-
     fn ids(&self, node: usize) -> BTreeSet<i64> {
         let _local = LocalExecGuard::enter();
         self.runtimes[node]
-            .execute_query(&format!("SELECT id FROM {TABLE}"))
-            .unwrap()
-            .result
-            .records
+            .rows(&format!("SELECT id FROM {TABLE}"))
             .iter()
             .map(|record| match record.get("id") {
                 Some(Value::Integer(id)) => *id,
@@ -229,11 +216,9 @@ impl Cluster {
             })
             .collect()
     }
-
     fn owner(&self) -> (String, u64) {
         self.owner_known_to(0)
     }
-
     fn owner_known_to(&self, node: usize) -> (String, u64) {
         let catalog = self.coords[node].catalog.read();
         let range = catalog
@@ -241,11 +226,9 @@ impl Cluster {
             .unwrap();
         (node_id_from_identity(range.owner()), range.epoch().value())
     }
-
     async fn settle(&self) -> bool {
         self.settle_nodes(&[0, 1, 2]).await
     }
-
     async fn settle_nodes(&self, nodes: &[usize]) -> bool {
         let deadline = Instant::now() + Duration::from_secs(90);
         let mut quiet = 0;
@@ -263,20 +246,17 @@ impl Cluster {
         }
         false
     }
-
     fn missing(&self, confirmed: &BTreeSet<i64>) -> [Vec<i64>; 3] {
         std::array::from_fn(|node| {
             let held = self.ids(node);
             confirmed.difference(&held).copied().collect()
         })
     }
-
     fn start_loops(&self) {
         for sup in &self.sups {
             sup.start_background_loop(&tokio::runtime::Handle::current());
         }
     }
-
     async fn stop(self) {
         self.heartbeats.release();
         self.writes.release();
@@ -297,7 +277,7 @@ fn insert(coord: &Arc<LiveClusterCoordinator>, id: i64) -> RedDBResult<()> {
     let sql = format!("INSERT INTO {TABLE} (id) VALUES ({id})");
     coord
         .intercept_query(&sql, &[], Some(CommitPolicy::Quorum), 0, false)
-        .map(|result| assert!(result.is_some(), "the cluster did not take the INSERT"))
+        .map(|result| assert!(result.is_some()))
 }
 
 #[derive(Clone, Copy)]
@@ -340,11 +320,10 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
             cluster.insert(id).await.unwrap();
             confirmed.insert(id);
         }
-        assert!(cluster.settle().await, "the first rows did not arrive");
+        assert!(cluster.settle().await);
         for _ in 0..2 {
             cluster.sups[0].broadcast_heartbeat_once().await;
         }
-
         cluster.heartbeats.hold();
         cluster.writes.hold();
         tokio::time::sleep(Duration::from_millis(Times::from_env().failover_ms + 1_000)).await;
@@ -360,7 +339,6 @@ async fn owner_replaced_after_a_write(heard_again: bool) -> usize {
         let changed = cluster.coords[0].failover_unreachable_member("n3").await;
         let (owner, epoch) = cluster.owner();
         let at_once = cluster.missing(&confirmed);
-
         cluster.heartbeats.release();
         cluster.writes.release();
         cluster.start_loops();
@@ -404,10 +382,9 @@ async fn heartbeats_that_were_held_back_give_no_lease() {
     while cluster.owner_known_to(2) == before && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(cluster.owner_known_to(2), cluster.owner(), "none arrived");
+    assert_eq!(cluster.owner_known_to(2), cluster.owner());
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!cluster.sups[2].has_valid_cluster_lease());
-
     for _ in 0..2 {
         cluster.sups[0].broadcast_heartbeat_once().await;
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -442,7 +419,6 @@ impl Load {
         let clients = (0..8).map(client).collect();
         Self { stop, clients }
     }
-
     async fn stop(self) -> (BTreeSet<i64>, Vec<String>) {
         self.stop.store(true, Ordering::Release);
         let mut confirmed = BTreeSet::new();

@@ -20,7 +20,6 @@ pub(super) fn split_insert_metadata(
     let mut fields = Vec::with_capacity(columns.len());
     let mut metadata = Vec::new();
     assert_eq!(columns.len(), secret_columns.len());
-
     for ((column, value), secret_column) in columns.iter().zip(values.iter()).zip(secret_columns) {
         if let Some(metadata_key) =
             resolve_sql_ttl_metadata_key(column).filter(|_| !runtime.declares_column(table, column))
@@ -36,7 +35,6 @@ pub(super) fn split_insert_metadata(
             runtime.resolve_secret_column_value(value.clone(), *secret_column)?,
         ));
     }
-
     Ok((fields, metadata))
 }
 
@@ -126,14 +124,12 @@ pub(super) fn apply_collection_default_ttl_metadata(
     if has_internal_ttl_metadata(metadata) {
         return;
     }
-
     let Some(default_ttl_ms) = runtime.db().collection_default_ttl_ms(collection) else {
         return;
     };
     if runtime.importing_own_expiry(collection) {
         return;
     }
-
     let expires_at_ms = current_unix_ms().saturating_add(default_ttl_ms);
     metadata.push((
         "_ttl_ms".to_string(),
@@ -181,12 +177,10 @@ pub(super) fn ensure_non_tree_structural_edge_label(label: &str) -> RedDBResult<
 pub(crate) fn pairwise_columns_values(pairs: &[(String, Value)]) -> (Vec<String>, Vec<Value>) {
     let mut columns = Vec::with_capacity(pairs.len());
     let mut values = Vec::with_capacity(pairs.len());
-
     for (column, value) in pairs {
         columns.push(column.clone());
         values.push(value.clone());
     }
-
     (columns, values)
 }
 
@@ -387,7 +381,6 @@ pub(super) fn resolve_edge_endpoint_any(
             return resolve_edge_endpoint(runtime, collection, columns, values, name);
         }
     }
-
     Err(RedDBError::Query(format!(
         "required column '{}' not found in INSERT",
         names.first().copied().unwrap_or("from_rid")
@@ -485,7 +478,6 @@ pub(super) fn validate_timeseries_insert_columns(columns: &[String]) -> RedDBRes
             invalid.push(column.clone());
         }
     }
-
     if invalid.is_empty() {
         Ok(())
     } else {
@@ -501,23 +493,19 @@ pub(super) fn find_timeseries_timestamp_ns(
     values: &[Value],
 ) -> RedDBResult<Option<u64>> {
     let mut found = None;
-
     for alias in ["timestamp_ns", "timestamp", "time"] {
         for (index, column) in columns.iter().enumerate() {
             if !column.eq_ignore_ascii_case(alias) {
                 continue;
             }
-
             if found.is_some() {
                 return Err(RedDBError::Query(
                     "timeseries INSERT accepts only one timestamp column".to_string(),
                 ));
             }
-
             found = Some(coerce_value_to_non_negative_u64(&values[index], alias)?);
         }
     }
-
     Ok(found)
 }
 
@@ -577,7 +565,6 @@ pub(super) fn parse_timeseries_tags_json(
 ) -> RedDBResult<std::collections::HashMap<String, String>> {
     let json = reddb_types::serde_json::from_timeseries_tags_slice(bytes)
         .map_err(|err| RedDBError::Query(format!("timeseries tags must be valid JSON: {err}")))?;
-
     let object = match json {
         crate::json::Value::Object(object) => object,
         other => {
@@ -586,7 +573,6 @@ pub(super) fn parse_timeseries_tags_json(
             )))
         }
     };
-
     let mut tags = std::collections::HashMap::with_capacity(object.len());
     for (key, value) in object {
         tags.insert(key, json_tag_value_to_string(&value));
@@ -651,36 +637,24 @@ pub(super) fn metadata_value_to_json(value: &MetadataValue) -> crate::json::Valu
             JV::Object(entries)
         }
         MetadataValue::Geo { lat, lon } => {
-            let mut object = Map::new();
-            object.insert("lat".to_string(), JV::Number(*lat));
-            object.insert("lon".to_string(), JV::Number(*lon));
+            let object = crate::json_map!({ "lat": JV::Number(*lat), "lon": JV::Number(*lon) });
             JV::Object(object)
         }
         MetadataValue::Reference(target) => {
-            let mut object = Map::new();
-            object.insert(
-                "collection".to_string(),
-                JV::String(target.collection().to_string()),
-            );
-            object.insert(
-                "entity_id".to_string(),
-                JV::Number(target.entity_id().raw() as f64),
-            );
+            let object = crate::json_map!({
+                "collection": JV::String(target.collection().to_string()),
+                "entity_id": JV::Number(target.entity_id().raw() as f64),
+            });
             JV::Object(object)
         }
         MetadataValue::References(values) => {
             let refs = values
                 .iter()
                 .map(|target| {
-                    let mut object = Map::new();
-                    object.insert(
-                        "collection".to_string(),
-                        JV::String(target.collection().to_string()),
-                    );
-                    object.insert(
-                        "entity_id".to_string(),
-                        JV::Number(target.entity_id().raw() as f64),
-                    );
+                    let object = crate::json_map!({
+                        "collection": JV::String(target.collection().to_string()),
+                        "entity_id": JV::Number(target.entity_id().raw() as f64),
+                    });
                     JV::Object(object)
                 })
                 .collect();
@@ -955,7 +929,6 @@ pub(crate) fn merge_dotted_tenant(
             .entry(seg.to_string())
             .or_insert_with(|| crate::json::Value::Object(Default::default()));
     }
-
     let bytes = crate::json::to_vec(&root).map_err(|err| {
         RedDBError::Query(format!(
             "tenant auto-fill: failed to re-serialize JSON ({err})"

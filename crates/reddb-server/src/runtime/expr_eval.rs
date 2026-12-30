@@ -3,6 +3,16 @@ use super::function_access::{
     check_function_access, is_checked, readable_names, sweepable_hypertables,
 };
 use super::join_filter::resolve_runtime_field;
+use crate::runtime::ai::transport::{AiTransport, AiTransportConfig};
+use crate::runtime::query_budget::QueryCancellationHandle;
+use crate::storage::ml::classifier::{LogisticRegression, MultinomialNaiveBayes};
+use crate::storage::timeseries::continuous_aggregate::RefreshPoint;
+use crate::storage::unified::entity::{EntityData, RowData, UnifiedEntity};
+use reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost;
+use reddb_engine::query::runtime::expression::RuntimeExpressionHost;
+use reddb_engine::query::runtime::field_resolution::DocumentSource;
+use reddb_engine::query::runtime::value_functions::ValueFunctionHost;
+use reddb_rql::ast::Projection;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
@@ -105,14 +115,14 @@ pub(super) fn evaluate_runtime_expr_with_db(
 pub(super) fn try_evaluate_projection_function(
     db: Option<&RedDB>,
     name: &str,
-    arguments: &[reddb_rql::ast::Projection],
+    arguments: &[Projection],
     source: &UnifiedRecord,
     tables: TableNames<'_>,
 ) -> crate::RedDBResult<Option<Value>> {
     if is_embed(name) {
         return super::join_filter::try_evaluate_embed(arguments, source);
     }
-    let projection = reddb_rql::ast::Projection::Function(
+    let projection = Projection::Function(
         name.split(':').next().unwrap_or(name).to_string(),
         arguments.to_vec(),
     );
@@ -294,19 +304,13 @@ pub(super) fn has_odd_value(
     odd && reddb_engine::query::runtime::expression::constants_can_fit(expr)
 }
 
-impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
-    for NativeExpressionHost<'_>
-{
-    fn document_source(
-        &self,
-    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
-        Some(
-            reddb_engine::query::runtime::field_resolution::DocumentSource {
-                record: self.record,
-                table_name: self.table_name,
-                table_alias: self.table_alias,
-            },
-        )
+impl FallibleRuntimeExpressionHost for NativeExpressionHost<'_> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
+        Some(DocumentSource {
+            record: self.record,
+            table_name: self.table_name,
+            table_alias: self.table_alias,
+        })
     }
     type Error = crate::RedDBError;
     fn unevaluated(
@@ -316,9 +320,7 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
     ) -> crate::RedDBResult<Option<Value>> {
         if self.in_condition {
             self.wrong_type.set(by_value);
-            return Err(crate::RedDBError::Query(format!(
-                "a condition cannot be evaluated: {what}"
-            )));
+            crate::bail!(Query, "a condition cannot be evaluated: {what}");
         }
         Ok(None)
     }
@@ -368,16 +370,15 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                     crate::RedDBError::Query(message.into())
                 });
         }
-        if matches!(name, "TIME_BUCKET_GAPFILL" | "LOCF" | "INTERPOLATE") {
-            return Err(crate::RedDBError::Query(format!(
-                "{name} requires a grouped time_bucket_gapfill projection"
-            )));
-        }
-        if name == "CRON_OCCURRENCES" {
-            return Err(crate::RedDBError::Query(
-                "cron_occurrences requires a top-level SELECT projection".into(),
-            ));
-        }
+        crate::bail_if!(
+            matches!(name, "TIME_BUCKET_GAPFILL" | "LOCF" | "INTERPOLATE"),
+            Query,
+            "{name} requires a grouped time_bucket_gapfill projection"
+        );
+        crate::bail_if!(
+            name == "CRON_OCCURRENCES",
+            crate::RedDBError::query("cron_occurrences requires a top-level SELECT projection")
+        );
         if matches!(name, "CRON" | "CRON_NEXT" | "CRON_OVERLAPS") {
             return reddb_engine::query::runtime::value_functions::evaluate_cron_function(
                 name, args,
@@ -409,11 +410,11 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
                 }
                 Err(_) => Err(EvalError::InvalidRegularExpression),
             }
-            .map_err(|error| crate::RedDBError::Query(error.to_string()));
+            .map_err(crate::RedDBError::query);
         }
         if name == "EMBED" {
             let text = args.first().ok_or_else(|| {
-                crate::RedDBError::Query("EMBED needs a text as its first argument".into())
+                crate::RedDBError::query("EMBED needs a text as its first argument")
             })?;
             return embed_text(text, args.get(1)).map(Some);
         }
@@ -435,15 +436,13 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
             return function.evaluate(args).map(Some).ok_or_else(|| {
                 self.wrong_type.set(true);
                 let argument_types: Vec<_> = args.iter().map(Value::data_type).collect();
-                crate::RedDBError::Query(format!(
+                crate::err!(
+                    Query,
                     "{name} cannot compare arguments of types {argument_types:?}",
-                ))
+                )
             });
         }
-        let result =
-            reddb_engine::query::runtime::expression::RuntimeExpressionHost::evaluate_function(
-                self, name, args,
-            );
+        let result = RuntimeExpressionHost::evaluate_function(self, name, args);
         if result.is_none() {
             let message = match name {
                 "JSON_BUILD_OBJECT" => {
@@ -464,9 +463,7 @@ impl reddb_engine::query::runtime::expression::FallibleRuntimeExpressionHost
         Ok(result)
     }
     fn numeric_overflow(&self, operation: &str) -> crate::RedDBResult<Option<Value>> {
-        Err(crate::RedDBError::Query(format!(
-            "numeric overflow in {operation}"
-        )))
+        Err(crate::err!(Query, "numeric overflow in {operation}"))
     }
 }
 
@@ -541,19 +538,14 @@ struct NativeExpressionHost<'a> {
     in_condition: bool,
     wrong_type: Cell<bool>,
 }
-impl reddb_engine::query::runtime::expression::RuntimeExpressionHost for NativeExpressionHost<'_> {
-    fn document_source(
-        &self,
-    ) -> Option<reddb_engine::query::runtime::field_resolution::DocumentSource<'_>> {
-        Some(
-            reddb_engine::query::runtime::field_resolution::DocumentSource {
-                record: self.record,
-                table_name: self.table_name,
-                table_alias: self.table_alias,
-            },
-        )
+impl RuntimeExpressionHost for NativeExpressionHost<'_> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
+        Some(DocumentSource {
+            record: self.record,
+            table_name: self.table_name,
+            table_alias: self.table_alias,
+        })
     }
-
     fn secret_query_input(&self, value: Value) -> Option<Value> {
         super::execution_context::secret_query_input(value)
     }
@@ -881,27 +873,20 @@ fn dispatch_ml_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                 _ => return Some(Value::Null),
             };
             let features = feature_vector_from_value(args.get(1)?)?;
-
             let version = db.ml_runtime().registry().get_active(&model_name).ok()??;
             let kind = model_kind_from_json(&version.hyperparams_json);
             let weights_json = std::str::from_utf8(&version.weights_blob).ok()?;
-
             use crate::storage::ml::classifier::IncrementalClassifier;
             let (class, probs) = match kind.as_str() {
                 "nb" | "naive_bayes" => {
-                    let m = crate::storage::ml::classifier::MultinomialNaiveBayes::from_json(
-                        weights_json,
-                    )?;
+                    let m = MultinomialNaiveBayes::from_json(weights_json)?;
                     (m.predict(&features), m.predict_proba(&features))
                 }
                 _ => {
-                    let m = crate::storage::ml::classifier::LogisticRegression::from_json(
-                        weights_json,
-                    )?;
+                    let m = LogisticRegression::from_json(weights_json)?;
                     (m.predict(&features), m.predict_proba(&features))
                 }
             };
-
             if name == "ML_PREDICT_PROBA" {
                 Some(Value::Array(
                     probs.into_iter().map(|p| Value::Float(p as f64)).collect(),
@@ -958,21 +943,21 @@ pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDB
         None | Some(Value::Null) => "",
         Some(Value::Text(name)) => name.as_ref(),
         Some(_) => {
-            return Err(crate::RedDBError::Query(
-                "EMBED: the provider must be a text".into(),
+            return Err(crate::RedDBError::query(
+                "EMBED: the provider must be a text",
             ))
         }
     };
     let runtime = super::execution_context::statement_runtime()
-        .ok_or_else(|| crate::RedDBError::Query("EMBED requires an active statement".into()))?;
+        .ok_or_else(|| crate::RedDBError::query("EMBED requires an active statement"))?;
     let provider = crate::ai::resolve_embeddings_provider_from_runtime(&runtime, provider)?;
     super::ai::provider_gate::enforce(&runtime, &provider)?;
-    if !provider.is_openai_compatible() {
-        return Err(crate::RedDBError::Query(format!(
-            "EMBED doesn't support the provider '{}'; use WITH AUTO EMBED",
-            provider.token()
-        )));
-    }
+    crate::bail_if!(
+        !provider.is_openai_compatible(),
+        Query,
+        "EMBED doesn't support the provider '{}'; use WITH AUTO EMBED",
+        provider.token()
+    );
     let crate::ai::AiConnection { api_key, api_base } =
         crate::ai::resolve_connection_from_runtime(&provider, None, &runtime)?;
     let request = crate::ai::OpenAiEmbeddingRequest {
@@ -982,9 +967,7 @@ pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDB
         dimensions: None,
         api_base,
     };
-    let transport = crate::runtime::ai::transport::AiTransport::new(
-        crate::runtime::ai::transport::AiTransportConfig::default(),
-    );
+    let transport = AiTransport::new(AiTransportConfig::default());
     let response = crate::runtime::ai::block_on_ai(async move {
         crate::ai::openai_embeddings_async(&transport, request).await
     })
@@ -994,7 +977,7 @@ pub(super) fn embed_text(text: &Value, provider: Option<&Value>) -> crate::RedDB
         .into_iter()
         .next()
         .map(Value::Vector)
-        .ok_or_else(|| crate::RedDBError::Query("EMBED: the provider sent no embedding".into()))
+        .ok_or_else(|| crate::RedDBError::query("EMBED: the provider sent no embedding"))
 }
 
 pub(super) fn dispatch_model_function_public(
@@ -1007,7 +990,6 @@ pub(super) fn dispatch_model_function_public(
 
 fn dispatch_model_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     use crate::storage::ml::ModelVersion;
-
     match name {
         "MODEL_REGISTER" => {
             let model_name = match args.first()? {
@@ -1039,7 +1021,6 @@ fn dispatch_model_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Val
                 Some(Value::Text(s)) => s.to_string(),
                 _ => "{}".to_string(),
             };
-
             let version = ModelVersion {
                 model: model_name.clone(),
                 version: 0,
@@ -1118,7 +1099,6 @@ fn dispatch_hypertable_retention(db: &RedDB, name: &str, args: &[Value]) -> Opti
             .sum();
         return Some(Value::Integer(dropped as i64));
     }
-
     let ht_name = match args.first()? {
         Value::Text(s) => s.to_string(),
         _ => return Some(Value::Null),
@@ -1214,7 +1194,6 @@ fn dispatch_hypertable_prune(db: &RedDB, args: &[Value]) -> Option<Value> {
     use crate::storage::query::planner::partition_pruning::{
         prune_range, PruneKind, PruneOp, PrunePartitioning, PrunePredicate, PruneValue, RangeChild,
     };
-
     let ht_name = match args.first()? {
         Value::Text(s) => s.to_string(),
         _ => return Some(Value::Null),
@@ -1229,7 +1208,6 @@ fn dispatch_hypertable_prune(db: &RedDB, args: &[Value]) -> Option<Value> {
         Value::UnsignedInteger(n) => *n,
         _ => return Some(Value::Null),
     };
-
     let registry = db.hypertables();
     let spec = registry.get(&ht_name)?;
     let chunks = registry.show_chunks(&ht_name);
@@ -1241,7 +1219,6 @@ fn dispatch_hypertable_prune(db: &RedDB, args: &[Value]) -> Option<Value> {
             high_exclusive: Some(PruneValue::Int(c.end_ns_exclusive as i64)),
         })
         .collect();
-
     let partitioning = PrunePartitioning {
         kind: PruneKind::Range,
         column: spec.time_column.clone(),
@@ -1287,11 +1264,7 @@ pub(super) fn dispatch_ca_function_public(db: &RedDB, name: &str, args: &[Value]
     dispatch_ca_function(db, name, args)
 }
 
-fn ca_row_field<'a>(
-    row: &'a crate::storage::unified::entity::RowData,
-    schema: Option<&[String]>,
-    name: &str,
-) -> Option<&'a Value> {
+fn ca_row_field<'a>(row: &'a RowData, schema: Option<&[String]>, name: &str) -> Option<&'a Value> {
     if let Some(val) = row.get_field(name) {
         return Some(val);
     }
@@ -1316,13 +1289,10 @@ fn ca_value_as_f64(val: &Value) -> Option<f64> {
     }
 }
 
-fn ca_entity_timestamp_ns(
-    entity: &crate::storage::unified::entity::UnifiedEntity,
-    schema: Option<&[String]>,
-) -> Option<u64> {
+fn ca_entity_timestamp_ns(entity: &UnifiedEntity, schema: Option<&[String]>) -> Option<u64> {
     match &entity.data {
-        crate::storage::unified::entity::EntityData::TimeSeries(ts) => Some(ts.timestamp_ns),
-        crate::storage::unified::entity::EntityData::Row(row) => ca_row_field(row, schema, "ts")
+        EntityData::TimeSeries(ts) => Some(ts.timestamp_ns),
+        EntityData::Row(row) => ca_row_field(row, schema, "ts")
             .or_else(|| ca_row_field(row, schema, "timestamp"))
             .and_then(ca_value_as_u64_ts),
         _ => None,
@@ -1330,12 +1300,12 @@ fn ca_entity_timestamp_ns(
 }
 
 fn ca_entity_numeric_field(
-    entity: &crate::storage::unified::entity::UnifiedEntity,
+    entity: &UnifiedEntity,
     schema: Option<&[String]>,
     source_column: &str,
 ) -> Option<f64> {
     match &entity.data {
-        crate::storage::unified::entity::EntityData::TimeSeries(ts) => {
+        EntityData::TimeSeries(ts) => {
             if source_column == "*" {
                 Some(1.0)
             } else if source_column.eq_ignore_ascii_case("value") {
@@ -1356,7 +1326,7 @@ fn ca_entity_numeric_field(
                     .and_then(ca_value_as_f64)
             }
         }
-        crate::storage::unified::entity::EntityData::Row(row) => {
+        EntityData::Row(row) => {
             if source_column == "*" {
                 Some(1.0)
             } else {
@@ -1412,7 +1382,6 @@ pub(super) fn aggregate_from_args(
             _ => None,
         })
         .unwrap_or_else(|| "365d".to_string());
-
     ContinuousAggregateSpec::from_durations(
         ca_name,
         source,
@@ -1430,7 +1399,6 @@ pub(super) fn aggregate_from_args(
 
 fn can_publish_ca_lookback(db: &RedDB, source: &str) -> bool {
     use super::execution_context as context;
-
     let (Some(runtime), Some(view)) = (
         db.runtime.get().and_then(|owner| owner.upgrade()),
         context::capture_current_snapshot(),
@@ -1456,9 +1424,7 @@ fn can_publish_ca_lookback(db: &RedDB, source: &str) -> bool {
 
 fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value> {
     use crate::storage::timeseries::continuous_aggregate::ContinuousAggregateSpec;
-
     let engine = db.continuous_aggregates();
-
     match name {
         "CA_REGISTER" => {
             let Some(spec) = aggregate_from_args(args)? else {
@@ -1528,17 +1494,14 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
             };
             let store = db.store();
             let read_limit = 16 * 1024 * 1024usize;
-            let cancel = crate::runtime::query_budget::QueryCancellationHandle::capture();
+            let cancel = QueryCancellationHandle::capture();
             if cancel.check().is_err() {
                 return Some(Value::Null);
             }
             let scan_source = |spec: &ContinuousAggregateSpec,
                                start: u64,
                                end: u64|
-             -> Result<
-                Vec<crate::storage::timeseries::continuous_aggregate::RefreshPoint>,
-                (),
-            > {
+             -> Result<Vec<RefreshPoint>, ()> {
                 let mut out = Vec::new();
                 let Some(mgr) = store.get_collection(&spec.source) else {
                     return Ok(out);
@@ -1572,20 +1535,12 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                             values.insert(col.alias.clone(), f);
                         }
                     }
-                    out.push(
-                        crate::storage::timeseries::continuous_aggregate::RefreshPoint {
-                            ts_ns: ts,
-                            values,
-                        },
-                    );
+                    out.push(RefreshPoint { ts_ns: ts, values });
                     true
                 });
-                if cancelled || scan_res.is_err() {
-                    return Err(());
-                }
+                crate::bail_if!(cancelled || scan_res.is_err(), ());
                 Ok(out)
             };
-
             if args.len() >= 3 && lookback_ns == 0 {
                 let Some(start_ns) = args.get(1).and_then(parse_ts_arg) else {
                     return Some(Value::Null);
@@ -1636,9 +1591,7 @@ fn dispatch_ca_function(db: &RedDB, name: &str, args: &[Value]) -> Option<Value>
                         min_ts = Some(min_ts.map_or(ts, |prev| prev.min(ts)));
                         true
                     });
-                        if cancelled || scan_res.is_err() {
-                            return Err(());
-                        }
+                        crate::bail_if!(cancelled || scan_res.is_err(), ());
                         Ok(min_ts)
                     };
                 match engine.try_refresh_with_lookback(
@@ -1737,7 +1690,6 @@ fn dispatch_ts_adaptive_function(db: &RedDB, name: &str, args: &[Value]) -> Opti
         evaluate_hll_merge_probe, evaluate_window, reset_for_db, stats_snapshot_for_db,
         AdaptiveWindowKind, AdaptiveWindowQuery, SeriesFilterValue, DEFAULT_DENSE_HLL_PRECISION,
     };
-
     match name {
         "TS_ADAPTIVE_STATS" => {
             let snap = stats_snapshot_for_db(db);
@@ -1861,7 +1813,6 @@ fn vcs_lca_from_store(db: &RedDB, a: &str, b: &str) -> Option<String> {
     let commits = vcs_commit_index(db);
     let mut a_ancestors = HashSet::new();
     collect_vcs_ancestors(a, &commits, &mut a_ancestors);
-
     let mut visited = HashSet::new();
     let mut stack = vec![b.to_string()];
     let mut best: Option<(u64, String)> = None;
@@ -1939,14 +1890,14 @@ fn collect_vcs_ancestors(
     }
 }
 
-fn row_text_field(row: &crate::storage::unified::entity::RowData, field: &str) -> Option<String> {
+fn row_text_field(row: &RowData, field: &str) -> Option<String> {
     match row.get_field(field)? {
         Value::Text(value) => Some(value.to_string()),
         _ => None,
     }
 }
 
-fn row_u64_field(row: &crate::storage::unified::entity::RowData, field: &str) -> Option<u64> {
+fn row_u64_field(row: &RowData, field: &str) -> Option<u64> {
     match row.get_field(field)? {
         Value::UnsignedInteger(value) => Some(*value),
         Value::Integer(value) if *value >= 0 => Some(*value as u64),
@@ -1954,10 +1905,7 @@ fn row_u64_field(row: &crate::storage::unified::entity::RowData, field: &str) ->
     }
 }
 
-fn row_string_list_field(
-    row: &crate::storage::unified::entity::RowData,
-    field: &str,
-) -> Vec<String> {
+fn row_string_list_field(row: &RowData, field: &str) -> Vec<String> {
     match row.get_field(field) {
         Some(Value::Array(items)) => items
             .iter()
@@ -1979,7 +1927,7 @@ fn dispatch_builtin_function(name: &str, args: &[Value]) -> Option<Value> {
 }
 
 struct NativeValueFunctionHost;
-impl reddb_engine::query::runtime::value_functions::ValueFunctionHost for NativeValueFunctionHost {
+impl ValueFunctionHost for NativeValueFunctionHost {
     fn current_unix_ms(&self) -> i64 {
         super::sql_transaction_timestamp_ms()
     }
@@ -2111,7 +2059,6 @@ use reddb_engine::query::runtime::{
 mod tests {
     use super::dispatch_builtin_function;
     use reddb_types::Value;
-
     #[test]
     fn shared_value_functions_bound_json_growth_and_signed_abs() {
         assert_eq!(
@@ -2133,7 +2080,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn shared_runtime_expression_host_preserves_defaults_and_depth() {
         use reddb_rql::ast::{BinOp, Expr, FieldRef, Span};
@@ -2155,8 +2101,7 @@ mod tests {
         let expression = call("config", vec![missing(), quantity.clone()]);
         assert_eq!(
             super::evaluate_runtime_expr(&expression, &record, Some("orders"), Some("o")),
-            Some(Value::text("o.quantity")),
-            "a bare special default remains path text"
+            Some(Value::text("o.quantity"))
         );
         let expression = call(
             "kv",
@@ -2181,11 +2126,9 @@ mod tests {
         }
         assert_eq!(
             super::evaluate_runtime_expr(&expression, &record, Some("orders"), Some("o")),
-            Some(Value::Null),
-            "special defaults must not reset the visited depth"
+            Some(Value::Null)
         );
     }
-
     #[test]
     fn test_shared_time_bucket_conversion_and_overflow() {
         for (args, expected) in [
@@ -2210,7 +2153,6 @@ mod tests {
             assert_eq!(dispatch_builtin_function("TIME_BUCKET", &args), expected);
         }
     }
-
     #[test]
     fn test_shared_text_bounds_and_regex() {
         assert_eq!(
@@ -2247,7 +2189,6 @@ mod tests {
             Some(Value::Null)
         );
     }
-
     #[test]
     fn test_money_constructor_two_args() {
         let value = dispatch_builtin_function(
@@ -2260,7 +2201,6 @@ mod tests {
         .unwrap();
         assert_eq!(value, Value::money("BTC", 125, 3));
     }
-
     #[test]
     fn test_money_extractors() {
         let money = Value::money("USDT", 12345, 2);
@@ -2277,11 +2217,9 @@ mod tests {
             Value::Integer(2)
         );
     }
-
     fn json_text(s: &str) -> Value {
         Value::text(s.to_string())
     }
-
     #[test]
     fn json_extract_scalar_and_nested() {
         let doc = json_text(r#"{"a":1,"b":{"c":"hello","d":[10,20,30]}}"#);
@@ -2308,7 +2246,6 @@ mod tests {
             Value::Null
         );
     }
-
     #[test]
     fn json_array_length_and_typeof() {
         let arr = json_text(r#"[1,2,3,4]"#);
@@ -2329,7 +2266,6 @@ mod tests {
             Value::text("null".to_string())
         );
     }
-
     #[test]
     fn json_valid_accepts_and_rejects() {
         assert_eq!(
@@ -2341,7 +2277,6 @@ mod tests {
             Value::Boolean(false)
         );
     }
-
     #[test]
     fn json_array_and_object_builders() {
         let arr = dispatch_builtin_function(
@@ -2357,7 +2292,7 @@ mod tests {
             let text = String::from_utf8(bytes).unwrap();
             assert_eq!(text, r#"[1,"x",true]"#);
         } else {
-            panic!("expected Json value");
+            panic!();
         }
         let obj = dispatch_builtin_function(
             "JSON_OBJECT",
@@ -2373,10 +2308,9 @@ mod tests {
             let text = String::from_utf8(bytes).unwrap();
             assert_eq!(text, r#"{"k1":1,"k2":"v"}"#);
         } else {
-            panic!("expected Json value");
+            panic!();
         }
     }
-
     #[test]
     fn json_set_updates_existing_and_creates_new() {
         let doc = json_text(r#"{"a":1,"b":{"c":"x"}}"#);
@@ -2398,7 +2332,7 @@ mod tests {
             .unwrap();
             assert_eq!(extracted, Value::text("new".to_string()));
         } else {
-            panic!("expected Json");
+            panic!();
         }
         let out = dispatch_builtin_function(
             "JSON_SET",
@@ -2414,24 +2348,20 @@ mod tests {
             .unwrap();
             assert_eq!(extracted, Value::text("42".to_string()));
         } else {
-            panic!("expected Json");
+            panic!();
         }
     }
-
     fn single_scalar(rt: &crate::RedDBRuntime, sql: &str) -> Value {
         let res = rt.execute_query(sql).expect(sql).result;
-        assert_eq!(res.records.len(), 1, "expected 1 row for `{sql}`");
+        assert_eq!(res.records.len(), 1);
         let col = &res.columns[0];
         res.records[0].get(col).cloned().unwrap_or(Value::Null)
     }
-
     #[test]
     fn ca_lookback_refuses_a_stale_statement_or_tenant_scope() {
         use crate::runtime::execution_context::SessionTenantGuard;
         use crate::runtime::statement_frame::{StatementExecutionFrame, StatementIdentity};
-
-        let rt =
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime");
+        let rt = crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("");
         for sql in [
             "CREATE TABLE readings (ts BIGINT, val FLOAT)",
             "INSERT INTO readings (ts, val) VALUES (1000000000, 1.0)",
@@ -2447,14 +2377,14 @@ mod tests {
         );
         let refresh = "SELECT CA_REFRESH('total', 60000000000, '1m')";
         let stale =
-            StatementExecutionFrame::build(&rt, StatementIdentity::Text(refresh)).expect("frame");
+            StatementExecutionFrame::build(&rt, StatementIdentity::Text(refresh)).expect("");
         rt.exec("INSERT INTO readings (ts, val) VALUES (2000000000, 2.0)");
         assert_eq!(single_scalar(&rt, refresh), Value::Integer(2));
         let state = single_scalar(&rt, "SELECT CA_STATE('total')");
         {
             let _guards = stale.install(&rt);
-            let expr = reddb_rql::parser::parse(refresh).expect("refresh").query;
-            let result = rt.execute_query_expr(expr).expect("nested refresh").result;
+            let expr = reddb_rql::parser::parse(refresh).expect("").query;
+            let result = rt.execute_query_expr(expr).expect("").result;
             assert_eq!(result.records.len(), 1);
             assert_eq!(
                 result.records[0]
@@ -2474,13 +2404,11 @@ mod tests {
             Value::Float(3.0)
         );
     }
-
     #[test]
     fn b77_sql_ca_concurrent_refresh_and_query_parity() {
         use std::sync::{Arc, Barrier};
-
         let rt = Arc::new(
-            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect("runtime"),
+            crate::RedDBRuntime::with_options(crate::RedDBOptions::in_memory()).expect(""),
         );
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
         rt.exec(
@@ -2494,7 +2422,6 @@ mod tests {
             ),
             Value::Boolean(true)
         );
-
         let barrier = Arc::new(Barrier::new(4));
         let absorbed_total: i64 = std::thread::scope(|s| {
             let handles: Vec<_> = (0..4)
@@ -2505,18 +2432,14 @@ mod tests {
                         b.wait();
                         match single_scalar(&r, "SELECT CA_REFRESH('ca_sum', 120000000000)") {
                             Value::Integer(n) => n,
-                            other => panic!("expected Integer absorbed, got {other:?}"),
+                            other => panic!("{other:?}"),
                         }
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).sum()
         });
-
-        assert_eq!(
-            absorbed_total, 1,
-            "concurrent SQL CA_REFRESH must absorb the point exactly once"
-        );
+        assert_eq!(absorbed_total, 1);
         assert_eq!(
             single_scalar(&rt, "SELECT CA_QUERY('ca_sum', 0, 'v')"),
             Value::Float(10.0)
@@ -2549,7 +2472,6 @@ mod tests {
         );
         assert_eq!(single_scalar(&rt, "SELECT CA_STATE('ca_sum')"), Value::Null);
     }
-
     #[test]
     fn b77_unix_2026_timestamp_cold_start_does_not_waste_57_empty_refreshes() {
         const MINUTE_NS: u64 = 60_000_000_000;
@@ -2596,20 +2518,20 @@ mod tests {
             |_| Some(TS_2026_12_19_2359 + 5_000_000_000),
             &source,
         );
-        assert_eq!(absorbed, 1, "cold start must absorb on refresh #1");
+        assert_eq!(absorbed, 1);
         assert_eq!(
             engine.query_bucket("evt_ca", TS_2026_12_19_2359, "v"),
             Some(10.0)
         );
         assert_eq!(engine.summary("evt_ca"), Some((TS_2026_12_20_0000, 1)));
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b77_unix2026.rdb"))
             .with_memory_budget(128 * 1024 * 1024)
             .with_storage_profile(
                 crate::storage::profile::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("profile");
-        let seed = crate::RedDBRuntime::with_options(options.clone()).expect("seed");
+            .expect("");
+        let seed = crate::RedDBRuntime::with_options(options.clone()).expect("");
         seed.exec(
             "CREATE TABLE ts_2026 (id INTEGER PRIMARY KEY, ts BIGINT NOT NULL, val DOUBLE PRECISION NOT NULL)",
         );
@@ -2618,12 +2540,12 @@ mod tests {
             TS_2026_12_19_2359 + 5_000_000_000,
             TS_2026_12_20_0000 + 5_000_000_000
         ));
-        seed.checkpoint().expect("checkpoint");
+        seed.checkpoint().expect("");
         drop(seed);
         let reopened = crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             crate::RedDBRuntime::with_options(options.clone())
         })
-        .expect("reopen");
+        .expect("");
         assert_eq!(
             single_scalar(
                 &reopened,
@@ -2678,18 +2600,16 @@ mod tests {
             Value::Float(25.0)
         );
     }
-
     #[test]
     fn b77b_native_timeseries_ca_refresh_bootstrap_window_and_reopen_parity() {
         const MINUTE_NS: u64 = 60_000_000_000;
         const B0: u64 = 1_797_724_740_000_000_000;
         const B1: u64 = B0 + MINUTE_NS;
         const B2: u64 = B1 + MINUTE_NS;
-
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir().expect("");
         let options = crate::RedDBOptions::persistent(dir.path().join("b77b_native_ts.rdb"))
             .with_bounded_disk_residency(true);
-        let rt = crate::RedDBRuntime::with_options(options.clone()).expect("open paged runtime");
+        let rt = crate::RedDBRuntime::with_options(options.clone()).expect("");
         rt.exec("CREATE TIMESERIES ticks");
         for (idx, (ts, val, units)) in [
             (B0 + 1_000_000_000, 10.0, 2i64),
@@ -2725,9 +2645,7 @@ mod tests {
                         "SELECT CA_REGISTER('{name}', 'ticks', '1m', '{alias}', '{agg}', '{field}', '0s', '365d')"
                     )
                 ),
-                Value::Boolean(true),
-                "register {name}"
-            );
+                Value::Boolean(true));
         }
         for name in [
             "ca_val_cnt",
@@ -2743,11 +2661,9 @@ mod tests {
         ] {
             assert_eq!(
                 single_scalar(&rt, &format!("SELECT CA_REFRESH('{name}', {B2})")),
-                Value::Integer(6),
-                "bootstrap 2-arg CA_REFRESH for {name} must absorb all 6 native TS points"
+                Value::Integer(6)
             );
         }
-
         let assert_b0_and_b1 = |runtime: &crate::RedDBRuntime, label: &str| {
             for (name, alias, expected_b0, expected_b1) in [
                 ("ca_val_cnt", "c", 4.0, 2.0),
@@ -2766,16 +2682,14 @@ mod tests {
                         runtime,
                         &format!("SELECT CA_QUERY('{name}', {B0}, '{alias}')")
                     ),
-                    Value::Float(expected_b0),
-                    "{label}: B0 mismatch for {name}"
+                    Value::Float(expected_b0)
                 );
                 assert_eq!(
                     single_scalar(
                         runtime,
                         &format!("SELECT CA_QUERY('{name}', {B1}, '{alias}')")
                     ),
-                    Value::Float(expected_b1),
-                    "{label}: B1 mismatch for {name}"
+                    Value::Float(expected_b1)
                 );
             }
         };
@@ -2786,8 +2700,7 @@ mod tests {
         ));
         assert_eq!(
             single_scalar(&rt, &format!("SELECT CA_REFRESH('ca_val_sum', {B0}, {B1})")),
-            Value::Integer(5),
-            "explicit 3-arg window CA_REFRESH must absorb 5 points in B0"
+            Value::Integer(5)
         );
         assert_eq!(
             single_scalar(&rt, &format!("SELECT CA_QUERY('ca_val_sum', {B0}, 's')")),
@@ -2804,10 +2717,9 @@ mod tests {
             single_scalar(&rt, &format!("SELECT CA_QUERY('ca_units_sum', {B0}, 'us')")),
             Value::Float(30.0)
         );
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         drop(rt);
-
-        let reopened = crate::RedDBRuntime::with_options(options).expect("cold reopen");
+        let reopened = crate::RedDBRuntime::with_options(options).expect("");
         assert_eq!(
             single_scalar(
                 &reopened,
@@ -2865,14 +2777,12 @@ mod tests {
             Value::Float(24.0)
         );
     }
-
     #[test]
     fn b77b_table_with_timestamp_column_and_ts_precedence_ca_refresh() {
         const MINUTE_NS: u64 = 60_000_000_000;
         const B0: u64 = 1_797_724_740_000_000_000;
         const B1: u64 = B0 + MINUTE_NS;
-
-        let rt = crate::RedDBRuntime::in_memory().expect("in-memory runtime");
+        let rt = crate::RedDBRuntime::mem();
         rt.exec(
             "CREATE TABLE sensor_events (id INTEGER PRIMARY KEY, timestamp BIGINT NOT NULL, reading DOUBLE PRECISION NOT NULL)",
         );
@@ -2881,7 +2791,6 @@ mod tests {
             B0 + 5_000_000_000,
             B0 + 20_000_000_000
         ));
-
         assert_eq!(
             single_scalar(
                 &rt,
@@ -2891,8 +2800,7 @@ mod tests {
         );
         assert_eq!(
             single_scalar(&rt, &format!("SELECT CA_REFRESH('ca_sensor_sum', {B1})")),
-            Value::Integer(2),
-            "table with `timestamp` column must absorb all rows"
+            Value::Integer(2)
         );
         assert_eq!(
             single_scalar(
@@ -2926,17 +2834,14 @@ mod kv_function_tests {
     use crate::{RedDBOptions, RedDBRuntime};
     use reddb_types::Value;
     use std::sync::Arc;
-
     fn select(rt: &RedDBRuntime, sql: &str) -> Value {
         let result = rt.exec(sql);
         assert_eq!(result.result.records.len(), 1, "{sql}");
         result.result.records[0].get("v").expect("v").clone()
     }
-
     const NEW: &str = "SELECT KV('items', 'fresh') AS v";
     const OLD: &str = "SELECT KV('items', 'prior') AS v";
     const DEFAULT: &str = "SELECT KV('items', 'fresh', 'missing') AS v";
-
     #[test]
     fn kv_function_denied_collection_returns_null_after_an_authorized_read() {
         use crate::auth::enforcement_mode::PolicyEnforcementMode;
@@ -2944,16 +2849,11 @@ mod kv_function_tests {
         use crate::auth::store::PrincipalRef;
         use crate::auth::{AuthConfig, AuthStore, Role, UserId};
         use crate::runtime::execution_context::{with_snapshot_bundle, SnapshotBundle};
-
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE KV items");
         rt.exec("KV PUT items.fresh = 'visible'");
         assert_eq!(select(&rt, NEW), Value::text("visible"));
-        let auth = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
         auth.create_user("reader", "pw", Role::Write).unwrap();
         let policy = r#"{"id":"scoped","version":1,"statements":[
             {"effect":"allow","actions":["*"],"resources":["*"]},
@@ -2972,10 +2872,9 @@ mod kv_function_tests {
         };
         with_snapshot_bundle(&bundle, || assert_eq!(select(&rt, NEW), Value::Null));
     }
-
     #[test]
     fn kv_function_own_writes_are_private_and_rollback_restores_the_previous_value() {
-        let rt = RedDBRuntime::in_memory().unwrap();
+        let rt = RedDBRuntime::mem();
         rt.exec("CREATE KV items");
         rt.exec("KV PUT items.prior = 'committed'");
         set_current_connection_id(901);
@@ -3003,14 +2902,12 @@ mod kv_function_tests {
         assert_eq!(select(&rt, DEFAULT), Value::text("missing"));
         assert_eq!(select(&rt, OLD), Value::text("committed"));
     }
-
     #[test]
     fn kv_function_expired_rows_are_hidden_resident_reopened_and_under_an_overlay() {
         use crate::application::ports::RuntimeEntityPort;
         use crate::storage::engine::BTree;
         use crate::storage::unified::{Metadata, MetadataValue};
         use reddb_engine::storage::collection_read::PagedCollection;
-
         let dir = tempfile::tempdir().unwrap();
         let options = RedDBOptions::persistent(dir.path().join("keys.rdb"))
             .with_memory_budget(128 * 1024 * 1024);

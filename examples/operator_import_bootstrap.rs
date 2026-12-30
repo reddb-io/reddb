@@ -310,11 +310,9 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn fixture_json(text: &str) -> Json {
-        reddb::json::from_str(text).expect("valid fixture JSON")
+        reddb::json::from_str(text).expect("")
     }
-
     fn input() -> Json {
         fixture_json(
             r#"{"format":"reddb.operator-bootstrap.v1","user_collections":[],"policies":[],
@@ -322,19 +320,16 @@ mod tests {
             "indexes":[],"config":[{"key":"fixture.integer","value":1699999999999999999}],"control_events":[]}"#,
         )
     }
-
     #[test]
     fn preserves_large_integer_values_without_float_conversion() {
         let input = input();
-        validate(&input).expect("valid fixture");
-        let fields =
-            decode_fields(&rows(&input, "config").expect("config")[0]).expect("typed fields");
+        validate(&input).expect("");
+        let fields = decode_fields(&rows(&input, "config").expect("")[0]).expect("");
         assert_eq!(
             fields.get("value"),
             Some(&reddb_types::Value::Integer(1699999999999999999))
         );
     }
-
     #[test]
     fn imports_complete_vault_typed_config_audit_and_empty_registry_index_then_reopens(
     ) -> Result<()> {
@@ -368,10 +363,7 @@ mod tests {
         let target = directory.path().join("new");
         import(&input, &target, &certificate)?;
         let before = fs::read(target.join("data.rdb"))?;
-        assert!(
-            import(&input, &target, &certificate).is_err(),
-            "existing destination must be refused"
-        );
+        assert!(import(&input, &target, &certificate).is_err());
         assert_eq!(fs::read(target.join("data.rdb"))?, before);
         let reopened = paged_runtime(&target.join("data.rdb"))?;
         let pager = Arc::clone(reopened.db().store().pager().ok_or("target pager")?);
@@ -379,10 +371,7 @@ mod tests {
             .load(&pager)?
             .ok_or("restored Vault")?;
         assert_eq!(canonical_vault(&state)?, canonical_vault(&restored)?);
-        assert!(
-            reopened.db().store().get_collection("red_config").is_none(),
-            "an import must not recreate the retired config collection"
-        );
+        assert!(reopened.db().store().get_collection("red_config").is_none());
         assert_eq!(
             reopened.db().store().get_config("fixture.integer"),
             Some(reddb_types::Value::Integer(1699999999999999999))
@@ -422,7 +411,6 @@ mod tests {
         restored_auth.authenticate("fixture_admin", "fixture-password-is-private")?;
         Ok(())
     }
-
     #[test]
     fn refuses_hidden_nonempty_native_state_before_creating_destination() {
         let mut input = input();

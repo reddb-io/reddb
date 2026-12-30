@@ -7,7 +7,6 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[2]
 SERVER = "reddb-kv-final-red-grouped-matched-20261020"
@@ -15,12 +14,8 @@ CLIENT = "reddb-kv-final-client-20261020"
 manifest = json.loads((ROOT / "manifest.json").read_text())
 assert manifest["status"] == "valid-diagnostic"
 assert not any("grouped-matched" in case["file"] for case in manifest["cases"])
-
-
 def docker(*args):
     return subprocess.check_output(["docker", *args], text=True).strip()
-
-
 def ready():
     probe = ("import sys;sys.path.insert(0,'/bench');"
              f"from compare import RedClient;c=RedClient('{SERVER}',5000,'probe');"
@@ -32,8 +27,6 @@ def ready():
             return
         time.sleep(1)
     raise RuntimeError("matched grouped server did not become ready")
-
-
 docker("create", "--name", SERVER, "--network", "reddb-kv-20261020", "--cpus", "4",
        "--cpuset-cpus", "0-3", "--memory", "2g",
        "--mount", "type=volume,src=reddb-kv-build-20261020,dst=/build,readonly",

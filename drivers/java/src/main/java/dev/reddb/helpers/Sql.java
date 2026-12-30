@@ -1,20 +1,13 @@
 package dev.reddb.helpers;
-
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
-
-/** Pure SQL builders + envelope parsing — unit-testable, no I/O. */
 final class Sql {
     private Sql() {}
-
     static final ObjectMapper JSON = new ObjectMapper();
-
-    /** Builds a fully qualified {@code collection.key} reference. */
     static String kvPath(String collection, String key) {
         for (int i = 0; i < collection.length(); i++) {
             char ch = collection.charAt(i);
@@ -26,12 +19,10 @@ final class Sql {
         }
         return collection + "." + kvKeySegment(key);
     }
-
     static String kvKeySegment(String value) {
         if (!value.isEmpty() && allIdentChars(value)) return value;
         return "'" + value.replace("\\", "\\\\").replace("'", "''") + "'";
     }
-
     static String kvValueLiteral(Object value) {
         if (value == null) return "NULL";
         if (value instanceof Boolean b) return b ? "true" : "false";
@@ -44,11 +35,9 @@ final class Sql {
             throw new HelperException.InvalidArgument(e.getMessage());
         }
     }
-
     static String kvTagLiteral(String tag) {
         return "'" + tag.replace("\\", "\\\\").replace("'", "''") + "'";
     }
-
     static String queueValueLiteral(Object value) {
         if (value == null) return "NULL";
         if (value instanceof Boolean b) return b ? "true" : "false";
@@ -60,9 +49,7 @@ final class Sql {
             throw new HelperException.InvalidArgument(e.getMessage());
         }
     }
-
     static String valueLiteral(Object value) { return kvValueLiteral(value); }
-
     static String jsonLiteral(Object value) {
         try {
             String s = JSON.writeValueAsString(value);
@@ -71,8 +58,6 @@ final class Sql {
             throw new HelperException.InvalidArgument(e.getMessage());
         }
     }
-
-    /** Raw inline JSON literal (no surrounding quotes, no SQL escaping) for RQL's inline JSON body form. */
     static String jsonInlineLiteral(Object value) {
         try {
             return JSON.writeValueAsString(value);
@@ -80,26 +65,22 @@ final class Sql {
             throw new HelperException.InvalidArgument(e.getMessage());
         }
     }
-
     static String sqlIdentifier(String value) {
         if (!value.isEmpty() && allIdentChars(value)) return value;
         return "\"" + value.replace("\"", "\"\"") + "\"";
     }
-
     static String sqlIdentifierPath(String value) {
         if (!value.contains(".")) return sqlIdentifier(value);
         return Arrays.stream(value.split("\\."))
             .map(Sql::sqlIdentifier)
             .collect(Collectors.joining("."));
     }
-
     static void assertIdentifier(String value, String label) {
         if (value == null || value.isEmpty() || !allIdentChars(value)) {
             throw new HelperException.InvalidArgument(
                 "invalid " + label + " \"" + value + "\": must match [A-Za-z0-9_]+");
         }
     }
-
     static int normalizeLimit(int value) {
         if (value == 0) return 100;
         if (value < 0) {
@@ -107,21 +88,16 @@ final class Sql {
         }
         return value;
     }
-
     static boolean isIdentChar(char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
             || (c >= '0' && c <= '9') || c == '_';
     }
-
     static boolean allIdentChars(String s) {
         for (int i = 0; i < s.length(); i++) {
             if (!isIdentChar(s.charAt(i))) return false;
         }
         return true;
     }
-
-    // --- response parsing ---------------------------------------------
-
     @SuppressWarnings("unchecked")
     static Map<String, Object> decodeBody(byte[] body) {
         if (body == null || body.length == 0) return null;
@@ -133,14 +109,11 @@ final class Sql {
             return null;
         }
     }
-
     static long affectedFromMap(Map<String, Object> obj) {
         Object v = obj.get("affected");
         if (v instanceof Number n) return n.longValue();
         return 0L;
     }
-
-    /** Returns {row, affected}. */
     @SuppressWarnings("unchecked")
     static Object[] firstRow(byte[] body) {
         Map<String, Object> obj = decodeBody(body);
@@ -162,7 +135,6 @@ final class Sql {
         if (first instanceof Map<?, ?> fm) return new Object[]{(Map<String, Object>) fm, affected};
         return new Object[]{null, affected};
     }
-
     @SuppressWarnings("unchecked")
     static List<Map<String, Object>> allRows(byte[] body) {
         Map<String, Object> obj = decodeBody(body);
@@ -178,7 +150,6 @@ final class Sql {
             .map(r -> (Map<String, Object>) r)
             .collect(Collectors.toList());
     }
-
     @SuppressWarnings("unchecked")
     static long affectedFromBody(byte[] body) {
         Map<String, Object> obj = decodeBody(body);
@@ -189,7 +160,6 @@ final class Sql {
         if (nested instanceof Map<?, ?> nm) return affectedFromMap((Map<String, Object>) nm);
         return 0L;
     }
-
     static String ridString(Object value) {
         if (value == null) return null;
         if (value instanceof String s) return s;

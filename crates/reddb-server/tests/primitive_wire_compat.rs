@@ -81,10 +81,7 @@ fn pg_uuid_rejects_a_bad_digit_in_every_position() {
     for i in 0..text.len() {
         let digit = text[i];
         text[i] = b'G';
-        assert!(
-            pg_param_to_param_value(oid, 0, Some(&text)).is_err(),
-            "digit {i}"
-        );
+        assert!(pg_param_to_param_value(oid, 0, Some(&text)).is_err());
         text[i] = digit;
     }
 }
@@ -141,7 +138,6 @@ fn copy_released_database(path: &std::path::Path) {
 #[test]
 fn released_database_keeps_legacy_and_new_rows_after_checkpoint() {
     use reddb_server::{RedDBOptions, RedDBRuntime};
-
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("events.rdb");
     copy_released_database(&path);
@@ -156,13 +152,12 @@ fn released_database_keeps_legacy_and_new_rows_after_checkpoint() {
             .iter()
             .map(|record| {
                 let Value::Integer(id) = record.get("id").unwrap() else {
-                    panic!("id changed type")
+                    panic!()
                 };
                 (*id, record.get("uid").unwrap().to_bytes())
             })
             .collect::<Vec<_>>()
     };
-
     let db = open();
     let prior = read(&db);
     assert_eq!(prior.len(), 1);
@@ -182,7 +177,6 @@ fn released_database_recovers_commits_but_not_open_transactions() {
     use reddb_server::api::DurabilityMode;
     use reddb_server::{RedDBOptions, RedDBRuntime};
     use std::process::Command;
-
     const CHILD: &str = "REDDB_PRIMITIVE_RECOVERY_CHILD";
     const COMMITTED: &str =
         "INSERT INTO events (id,uid) VALUES (8,'00112233-4455-6677-8899-aabbccddeeff')";
@@ -190,12 +184,11 @@ fn released_database_recovers_commits_but_not_open_transactions() {
         "INSERT INTO events (id,uid) VALUES (9,'00112233-4455-6677-8899-aabbccddeeff')";
     const LOOKUP: &str =
         "SELECT id,uid FROM events WHERE uid='00112233-4455-6677-8899-aabbccddeeff' ORDER BY id";
-
     if let Ok(mode) = std::env::var(CHILD) {
         let durability = match mode.as_str() {
             "strict" => DurabilityMode::Strict,
             "grouped" => DurabilityMode::WalDurableGrouped,
-            _ => panic!("unexpected child mode"),
+            _ => panic!(),
         };
         let path = std::env::current_dir().unwrap().join("events.rdb");
         let options = RedDBOptions::persistent(path).with_durability_mode(durability);
@@ -212,7 +205,6 @@ fn released_database_recovers_commits_but_not_open_transactions() {
         assert_eq!(db.exec(LOOKUP).result.records.len(), 3);
         std::process::exit(77);
     }
-
     for mode in ["strict", "grouped"] {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("events.rdb");
@@ -227,16 +219,11 @@ fn released_database_recovers_commits_but_not_open_transactions() {
             .env(CHILD, mode)
             .output()
             .unwrap();
-        assert_eq!(
-            child.status.code(),
-            Some(77),
-            "{mode}: {}",
-            String::from_utf8_lossy(&child.stderr)
-        );
+        assert_eq!(child.status.code(), Some(77));
         for _ in 0..2 {
             let db = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
             let rows = db.exec(LOOKUP).result.records;
-            assert_eq!(rows.len(), 2, "{mode}");
+            assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].get("id"), Some(&Value::Integer(7)));
             assert_eq!(rows[1].get("id"), Some(&Value::Integer(8)));
             assert_eq!(
@@ -250,7 +237,7 @@ fn released_database_recovers_commits_but_not_open_transactions() {
                 ))
             );
             let all = db.exec("SELECT id FROM events ORDER BY id");
-            assert_eq!(all.result.records.len(), 2, "uncommitted row leaked");
+            assert_eq!(all.result.records.len(), 2);
             let written = db.exec("SELECT id,label,opt FROM boundaries");
             assert_eq!(written.result.records.len(), 1);
             let row = &written.result.records[0];
@@ -265,7 +252,6 @@ fn released_database_recovers_commits_but_not_open_transactions() {
 #[test]
 fn wide_integer_and_multilingual_columns_survive_reopen() {
     use reddb_server::{RedDBOptions, RedDBRuntime};
-
     let directory = tempfile::tempdir().unwrap();
     let options = RedDBOptions::persistent(directory.path().join("values.rdb"));
     let db = RedDBRuntime::with_options(options.clone()).unwrap();
@@ -304,7 +290,7 @@ fn bytes_parameters_use_canonical_base64_and_keep_legacy_document_fallback() {
         "=AAA", "AA=A", "AB==", "AAB=", "AA==AA==", "AA", "-_8=", "!AAA",
     ] {
         let obj = serde_json::json!({"$bytes": malformed});
-        assert!(ParamValue::decode_json(&obj).is_err(), "{malformed}");
+        assert!(ParamValue::decode_json(&obj).is_err());
         assert_eq!(
             ParamValue::decode_json_lossy(&obj),
             ParamValue::Json(obj.to_string().into_bytes())
@@ -327,7 +313,7 @@ fn json_bind_cannot_clamp_out_of_range_integers_or_lose_vector_coordinates() {
     );
     for input in ["[1e39]", "[1e-50]", "[1e999]", "[1e-999]"] {
         let arr = serde_json::from_str(input).unwrap();
-        assert!(ParamValue::decode_json(&arr).is_err(), "{input}");
+        assert!(ParamValue::decode_json(&arr).is_err());
     }
     let ok = serde_json::from_str("[1.0000000000000001,0,1e-40]").unwrap();
     assert_eq!(

@@ -19,12 +19,10 @@ impl UnifiedStore {
     pub(crate) fn canonical_collection(name: &str) -> &str {
         reddb_engine::storage::system_collection_names::canonical_or_self(name)
     }
-
     pub(crate) fn set_replicated_entity_limit(&self, bytes: usize) {
         self.replicated_entity_limit
             .store(bytes, std::sync::atomic::Ordering::Release);
     }
-
     pub(crate) fn ensure_entity_replicable(
         &self,
         entity: &UnifiedEntity,
@@ -49,7 +47,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn ensure_entity_format_supported(
         &self,
         entity: &UnifiedEntity,
@@ -72,7 +69,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn insert_vault_version(
         &self,
         collection: &str,
@@ -95,7 +91,6 @@ impl UnifiedStore {
             .expect("inserted vault version remains in memory");
         self.persist_entities_to_pager_wal_only(collection, &[entity])
     }
-
     pub(crate) fn persist_entities_to_pager(
         &self,
         collection: &str,
@@ -103,7 +98,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.persist_entities_impl(collection, entities, false)
     }
-
     pub(crate) fn persist_entity_refs_to_pager(
         &self,
         collection: &str,
@@ -111,7 +105,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.persist_entity_refs_impl(collection, entities, false)
     }
-
     pub(crate) fn persist_entity_refs_to_pager_wal_only(
         &self,
         collection: &str,
@@ -119,7 +112,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.persist_entity_refs_impl(collection, entities, true)
     }
-
     fn persist_entity_refs_impl(
         &self,
         collection: &str,
@@ -157,7 +149,6 @@ impl UnifiedStore {
             })
             .collect();
         serialized.sort_by(|a, b| a.0.cmp(&b.0));
-
         if !skip_btree
             && !Self::deferred_store_wal_capture_active()
             && !self.immutable_paged_base()?
@@ -195,7 +186,6 @@ impl UnifiedStore {
         )?;
         Ok(())
     }
-
     pub(crate) fn persist_entities_to_pager_wal_only(
         &self,
         collection: &str,
@@ -203,7 +193,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.persist_entities_impl(collection, entities, true)
     }
-
     fn persist_entities_impl(
         &self,
         collection: &str,
@@ -215,12 +204,10 @@ impl UnifiedStore {
         if entities.is_empty() {
             return Ok(());
         }
-
         if self.is_read_only() || (self.pager.is_none() && self.config.embedded_wal_path.is_none())
         {
             return Ok(());
         }
-
         for entity in entities {
             self.ensure_entity_format_supported(entity)?;
         }
@@ -228,17 +215,14 @@ impl UnifiedStore {
             required | reddb_engine::storage::entity_codec::required_file_capabilities(entity)
         });
         self.fence_required_capabilities(required_capabilities)?;
-
         let fv = self.format_version();
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
-
         let needs_btree = !skip_btree
             && !Self::deferred_store_wal_capture_active()
             && self.pager.is_some()
             && !self.immutable_paged_base()?;
-
         if !needs_btree {
             let serialize_one = |entity: &UnifiedEntity| {
                 let metadata = manager.get_metadata(entity.id);
@@ -259,7 +243,6 @@ impl UnifiedStore {
             )?;
             return Ok(());
         }
-
         let mut serialized: Vec<(Vec<u8>, Vec<u8>)> = entities
             .iter()
             .map(|entity| {
@@ -271,7 +254,6 @@ impl UnifiedStore {
             })
             .collect();
         serialized.sort_by(|a, b| a.0.cmp(&b.0));
-
         if let Some(pager) = &self.pager {
             let mut btree_indices = self.btree_indices.write();
             let btree = btree_indices
@@ -295,10 +277,8 @@ impl UnifiedStore {
             }],
             skip_btree,
         )?;
-
         Ok(())
     }
-
     pub(crate) fn persist_bulk_stamp_xmax(
         &self,
         collection: &str,
@@ -325,7 +305,6 @@ impl UnifiedStore {
             false,
         )
     }
-
     pub(crate) fn update_graph_label_index(
         &self,
         collection: &str,
@@ -335,12 +314,10 @@ impl UnifiedStore {
         self.resident
             .update_graph_label_index(collection, label, entity_id)
     }
-
     pub(crate) fn remove_from_graph_label_index(&self, collection: &str, entity_id: EntityId) {
         self.resident
             .remove_from_graph_label_index(collection, entity_id)
     }
-
     pub(crate) fn remove_from_graph_label_index_batch(
         &self,
         collection: &str,
@@ -349,11 +326,9 @@ impl UnifiedStore {
         self.resident
             .remove_from_graph_label_index_batch(collection, entity_ids)
     }
-
     pub(crate) fn graph_labels_complete(&self, collection: &str) -> bool {
         self.resident.graph_labels_complete(collection)
     }
-
     pub(crate) fn complete_graph_labels(
         &self,
         collection: &str,
@@ -361,56 +336,44 @@ impl UnifiedStore {
     ) {
         self.resident.complete_graph_labels(collection, stored)
     }
-
     pub fn lookup_graph_nodes_by_label(&self, label: &str) -> Vec<EntityId> {
         self.resident.lookup_graph_nodes_by_label(label)
     }
-
     pub fn lookup_graph_nodes_by_label_in(&self, collection: &str, label: &str) -> Vec<EntityId> {
         self.resident
             .lookup_graph_nodes_by_label_in(collection, label)
     }
-
     pub fn create_collection(&self, name: impl Into<String>) -> Result<(), StoreError> {
         let name = reddb_engine::storage::system_collection_names::canonical_owned(name.into());
         let _publication = self.vault_publication_lock.lock();
         let mut collections = self.resident.collections.write();
-
         if collections.contains_key(&name) {
             return Err(StoreError::CollectionExists(name));
         }
-
         let manager = SegmentManager::with_config(&name, self.config.manager_config.clone());
         collections.insert(name.clone(), Arc::new(manager));
         drop(collections);
-
         self.mark_paged_registry_dirty();
         self.finish_paged_write([StoreWalAction::CreateCollection { name }])?;
-
         Ok(())
     }
-
     pub fn get_or_create_collection(&self, name: impl Into<String>) -> Arc<SegmentManager> {
         self.resident.get_or_create_collection(
             reddb_engine::storage::system_collection_names::canonical_owned(name.into()),
             &self.config.manager_config,
         )
     }
-
     pub fn get_collection(&self, name: &str) -> Option<Arc<SegmentManager>> {
         self.resident
             .get_collection(Self::canonical_collection(name))
     }
-
     pub fn context_index(&self) -> &ContextIndex {
         self.resident.context_index()
     }
-
     pub fn take_replayed_turbo_inserts(&self, collection: &str) -> Option<Vec<(u64, Vec<f32>)>> {
         let mut map = self.replayed_turbo_inserts.lock();
         map.remove(Self::canonical_collection(collection))
     }
-
     pub(super) fn forget_sketch_changes_before(
         &self,
         action: &StoreWalAction,
@@ -440,16 +403,13 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn take_replayed_probabilistic_deltas(&self) -> Vec<(u8, u8, String, Vec<Vec<u8>>)> {
         let mut deltas = self.replayed_probabilistic_deltas.lock();
         std::mem::take(&mut *deltas)
     }
-
     pub fn set_config_tree(&self, prefix: &str, json: &crate::serde_json::Value) -> usize {
         self.try_set_config_tree(prefix, json).unwrap_or_default()
     }
-
     pub fn try_set_config_tree(
         &self,
         prefix: &str,
@@ -458,7 +418,6 @@ impl UnifiedStore {
         super::config_keys::validate_config_key(prefix)?;
         self.try_set_key_value_tree("red.config", prefix, json, None)
     }
-
     pub fn try_set_storage_metadata(
         &self,
         key: &str,
@@ -466,7 +425,6 @@ impl UnifiedStore {
     ) -> Result<usize, StoreError> {
         self.try_set_key_value_tree("red.storage.metadata", key, value, None)
     }
-
     pub(crate) fn try_set_storage_metadata_value(
         &self,
         key: &str,
@@ -479,7 +437,6 @@ impl UnifiedStore {
             None,
         )
     }
-
     pub(crate) fn stage_storage_metadata_value(
         &self,
         key: &str,
@@ -494,7 +451,6 @@ impl UnifiedStore {
         )?;
         Ok(())
     }
-
     pub(crate) fn publish_sql_identity_current(
         &self,
         key: &str,
@@ -506,7 +462,6 @@ impl UnifiedStore {
             RowPublication::default(),
         )
     }
-
     pub(crate) fn publish_sql_identity_checked(
         &self,
         key: &str,
@@ -518,7 +473,6 @@ impl UnifiedStore {
             RowPublication::default(),
         )
     }
-
     pub(crate) fn publish_storage_metadata_and_rows(
         &self,
         key: &str,
@@ -529,7 +483,6 @@ impl UnifiedStore {
         self.try_set_key_value_tree("red.storage.metadata", key, metadata, Some(&mut rows))?;
         self.publish_control_rows(rows, DeferredStoreWalActions::default())
     }
-
     pub(crate) fn try_set_fork_metadata(
         &self,
         key: &str,
@@ -537,14 +490,12 @@ impl UnifiedStore {
     ) -> Result<usize, StoreError> {
         self.try_set_key_value_tree("red.storage.forks", key, value, None)
     }
-
     pub(crate) fn try_get_fork_metadata(
         &self,
         key: &str,
     ) -> Result<Option<reddb_types::Value>, StoreError> {
         self.try_get_key_value("red.storage.forks", key)
     }
-
     pub(crate) fn stage_range_cursor(
         &self,
         collection: &str,
@@ -553,7 +504,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.stage_range_cursor_inner(collection, range_id, cursor.map(|cursor| (cursor, None)))
     }
-
     pub(crate) fn stage_range_cursor_with_committed_lsn(
         &self,
         collection: &str,
@@ -566,7 +516,6 @@ impl UnifiedStore {
             cursor.map(|(cursor, committed_lsn)| (cursor, Some(committed_lsn))),
         )
     }
-
     pub(crate) fn stage_range_committed_lsn(
         &self,
         collection: &str,
@@ -594,7 +543,6 @@ impl UnifiedStore {
         );
         Ok(next_committed_lsn)
     }
-
     fn stage_range_cursor_inner(
         &self,
         collection: &str,
@@ -716,7 +664,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     fn decode_range_cursor_value(value: Option<reddb_types::Value>) -> Option<(RangeCursor, u64)> {
         match value {
             Some(reddb_types::Value::Blob(bytes)) => RangeCursor::decode_binary_v2(&bytes),
@@ -726,7 +673,6 @@ impl UnifiedStore {
             _ => None,
         }
     }
-
     fn read_range_cursor_raw(&self, key: &str) -> Result<Option<reddb_types::Value>, StoreError> {
         let cached_id = self.range_cursor_ids.read().get(key).copied();
         if let Some(id) = cached_id {
@@ -763,7 +709,6 @@ impl UnifiedStore {
             self.try_get_key_value(super::range_cursor::RANGE_CURSOR_COLLECTION, key)
         }
     }
-
     pub(crate) fn range_cursor_with_committed_lsn(
         &self,
         collection: &str,
@@ -773,7 +718,6 @@ impl UnifiedStore {
         let value = self.read_range_cursor_raw(&key)?;
         Ok(Self::decode_range_cursor_value(value))
     }
-
     pub(crate) fn range_cursor(
         &self,
         collection: &str,
@@ -783,7 +727,6 @@ impl UnifiedStore {
             .range_cursor_with_committed_lsn(collection, range_id)?
             .map(|(cursor, _)| cursor))
     }
-
     pub(crate) fn range_committed_lsn(
         &self,
         collection: &str,
@@ -793,7 +736,6 @@ impl UnifiedStore {
             .range_cursor_with_committed_lsn(collection, range_id)?
             .map_or(0, |(_, committed_lsn)| committed_lsn))
     }
-
     pub(crate) fn publish_replica_control(
         &self,
         manifest: Option<(&str, &crate::serde_json::Value)>,
@@ -805,7 +747,6 @@ impl UnifiedStore {
             DeferredStoreWalActions::default(),
         )
     }
-
     pub(crate) fn publish_replica_control_with_wal(
         &self,
         metadata: &[(&str, &crate::serde_json::Value)],
@@ -822,7 +763,6 @@ impl UnifiedStore {
         self.config_reads.write().values.clear();
         result
     }
-
     pub(crate) fn publish_replica_control_values_with_wal(
         &self,
         metadata: &[(&str, reddb_types::Value)],
@@ -844,7 +784,6 @@ impl UnifiedStore {
         self.config_reads.write().values.clear();
         result
     }
-
     fn try_set_key_value_tree(
         &self,
         collection: &str,
@@ -856,7 +795,6 @@ impl UnifiedStore {
         flatten_config_json(prefix, json, &mut pairs);
         self.try_set_key_value_pairs(collection, prefix, pairs, publication)
     }
-
     pub(super) fn try_set_key_value_pairs(
         &self,
         collection: &str,
@@ -984,16 +922,13 @@ impl UnifiedStore {
         }
         Ok(saved)
     }
-
     pub fn get_config(&self, key: &str) -> Option<reddb_types::Value> {
         self.try_get_config(key).ok().flatten()
     }
-
     #[cfg(test)]
     pub(crate) fn observe_replication_read_wait(&self, tx: std::sync::mpsc::Sender<()>) {
         assert!(PROGRESS_READ_WAIT.replace(Some(tx)).is_none());
     }
-
     pub fn try_get_config(&self, key: &str) -> Result<Option<reddb_types::Value>, StoreError> {
         super::config_keys::validate_config_key(key)?;
         let _progress = matches!(
@@ -1046,7 +981,6 @@ impl UnifiedStore {
         cached.values.insert(key.to_string(), value.clone());
         Ok(value)
     }
-
     pub(crate) fn try_get_config_entity(
         &self,
         key: &str,
@@ -1054,14 +988,12 @@ impl UnifiedStore {
         super::config_keys::validate_config_key(key)?;
         self.try_get_key_value_entity("red.config", key)
     }
-
     pub fn try_get_storage_metadata(
         &self,
         key: &str,
     ) -> Result<Option<reddb_types::Value>, StoreError> {
         self.try_get_key_value("red.storage.metadata", key)
     }
-
     pub(super) fn check_collection_models(&self) -> std::io::Result<()> {
         let document = self
             .try_get_storage_metadata(super::PHYSICAL_METADATA_KEY)
@@ -1073,7 +1005,6 @@ impl UnifiedStore {
             _ => Ok(()),
         }
     }
-
     fn try_get_key_value(
         &self,
         collection: &str,
@@ -1083,7 +1014,6 @@ impl UnifiedStore {
             .try_get_key_value_entity(collection, key)?
             .and_then(Self::key_value_of))
     }
-
     fn key_value_of(entity: UnifiedEntity) -> Option<reddb_types::Value> {
         entity
             .data
@@ -1091,7 +1021,6 @@ impl UnifiedStore {
             .and_then(|row| row.get_field("value"))
             .cloned()
     }
-
     fn try_get_key_value_entity(
         &self,
         collection: &str,
@@ -1105,7 +1034,6 @@ impl UnifiedStore {
             .then(|| self.vault_publication_lock.lock());
         Self::newest_with_key(&manager, key)
     }
-
     fn newest_with_key(
         manager: &SegmentManager,
         key: &str,
@@ -1125,11 +1053,9 @@ impl UnifiedStore {
         })?;
         Ok(latest)
     }
-
     pub fn set_aux_metadata(&self, bytes: Vec<u8>) {
         self.resident.set_aux_metadata(bytes)
     }
-
     pub(crate) fn persist_aux_metadata(&self, bytes: Vec<u8>) -> Result<(), StoreError> {
         let bytes = reddb_engine::catalog::codec::canonicalize_collection_contract_blob(&bytes)
             .map_err(|err| StoreError::Serialization(err.to_string()))?;
@@ -1141,7 +1067,6 @@ impl UnifiedStore {
             Self::outside_deferred_capture(|| self.finish_paged_write([action]))
         })
     }
-
     fn with_aux_metadata(
         &self,
         bytes: Vec<u8>,
@@ -1155,7 +1080,6 @@ impl UnifiedStore {
         }
         written
     }
-
     pub(crate) fn publish_aux_metadata_and_rows(
         &self,
         bytes: Vec<u8>,
@@ -1170,21 +1094,17 @@ impl UnifiedStore {
         });
         self.with_aux_metadata(bytes, || self.publish_control_rows(rows, actions))
     }
-
     pub fn aux_metadata(&self) -> Vec<u8> {
         self.resident.aux_metadata()
     }
-
     pub fn list_collections(&self) -> Vec<String> {
         self.resident.list_collections()
     }
-
     pub fn drop_collection(&self, name: &str) -> Result<(), StoreError> {
         let name = Self::canonical_collection(name);
         let _vault_guard = self.vault_publication_lock.lock();
         let manager = {
             let mut collections = self.resident.collections.write();
-
             collections
                 .remove(name)
                 .ok_or_else(|| StoreError::CollectionNotFound(name.to_string()))?
@@ -1196,12 +1116,10 @@ impl UnifiedStore {
         });
         entity_ids.sort_unstable_by_key(|id| id.raw());
         let dropped = |id: u64| entity_ids.binary_search_by_key(&id, |id| id.raw()).is_ok();
-
         for entity_id in &entity_ids {
             self.resident.context_index.remove_entity(*entity_id);
             let _ = self.unindex_cross_refs(*entity_id);
         }
-
         if let Some(tree) = self.btree_indices.write().remove(name) {
             self.retire_btree(tree);
         }
@@ -1211,18 +1129,15 @@ impl UnifiedStore {
             }
         }
         self.secondary_index_specs.write().remove(name);
-
         self.resident
             .entity_cache
             .retain(|entity_id, (collection, _)| collection != name && !dropped(entity_id));
-
         self.resident.cross_refs.write().retain(|source_id, refs| {
             refs.retain(|(target_id, _, target_collection)| {
                 target_collection != name && !dropped(target_id.raw())
             });
             !dropped(source_id.raw())
         });
-
         self.resident
             .reverse_refs
             .write()
@@ -1232,15 +1147,12 @@ impl UnifiedStore {
                 });
                 !dropped(target_id.raw())
             });
-
         self.mark_paged_registry_dirty();
         self.finish_paged_write([StoreWalAction::DropCollection {
             name: name.to_string(),
         }])?;
-
         Ok(())
     }
-
     pub fn insert(&self, collection: &str, entity: UnifiedEntity) -> Result<EntityId, StoreError> {
         let collection = Self::canonical_collection(collection);
         super::config_keys::validate_config_entity(collection, &entity)?;
@@ -1249,7 +1161,6 @@ impl UnifiedStore {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
-
         let mut entity = entity;
         entity.canonicalize_system_collection_names();
         if entity.id.raw() == 0 {
@@ -1271,7 +1182,6 @@ impl UnifiedStore {
         } else {
             None
         };
-
         let id = manager.insert(entity)?;
         self.register_entity_id(id);
         if let Some(ref label) = graph_node_label {
@@ -1290,7 +1200,6 @@ impl UnifiedStore {
                     .entry(collection.to_string())
                     .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
                 let root_before = btree.root_page_id();
-
                 let key = id.raw().to_be_bytes();
                 let metadata = manager.get_metadata(id);
                 let value = Self::serialize_entity_record(
@@ -1327,10 +1236,8 @@ impl UnifiedStore {
         } else {
             self.note_in_memory_result_mutation(collection)?;
         }
-
         Ok(id)
     }
-
     pub fn bulk_insert(
         &self,
         collection: &str,
@@ -1417,7 +1324,6 @@ impl UnifiedStore {
         self.announced_rows_arrived(collection, ids.len());
         let t_manager = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
         self.register_entity_ids(&ids);
-
         #[cfg(not(test))]
         let skip_btree_requested = {
             static SKIP_PERSIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1532,12 +1438,10 @@ impl UnifiedStore {
                     .or_insert_with(|| Arc::new(BTree::new(Arc::clone(pager))));
                 let root_before = btree.root_page_id();
                 t_btree_lock = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-
                 let t0 = trace.then(std::time::Instant::now);
                 let _ = btree.bulk_insert_sorted(batch);
                 t_btree_insert = t0.map_or(std::time::Duration::ZERO, |t| t.elapsed());
                 let registry_dirty = root_before != btree.root_page_id();
-
                 let t0 = trace.then(std::time::Instant::now);
                 if registry_dirty {
                     self.mark_paged_registry_dirty();
@@ -1589,7 +1493,6 @@ impl UnifiedStore {
             }
             return Err(error);
         }
-
         if let Some(t_start) = t_start {
             tracing::debug!(
                 n,
@@ -1604,10 +1507,8 @@ impl UnifiedStore {
                 "bulk_insert timing"
             );
         }
-
         Ok(ids)
     }
-
     pub(crate) fn bulk_insert_preserialized_staged(
         &self,
         collection: &str,
@@ -1626,7 +1527,6 @@ impl UnifiedStore {
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
-
         if needs_btree {
             if let (Some(pager), Some(records)) = (&self.pager, pre_serialized.as_ref()) {
                 let batch: Vec<(Vec<u8>, Vec<u8>)> = ids
@@ -1645,7 +1545,6 @@ impl UnifiedStore {
                 }
             }
         }
-
         let row_action = pre_serialized.map(|records| StoreWalAction::BulkUpsertEntityRecords {
             collection: collection.to_string(),
             records,
@@ -1681,7 +1580,6 @@ impl UnifiedStore {
         let immutable_base = self.immutable_paged_base()?;
         let needs_btree =
             !Self::deferred_store_wal_capture_active() && !immutable_base && self.pager.is_some();
-
         if needs_btree {
             if let (Some(pager), Some(prep)) = (&self.pager, prepared.as_ref()) {
                 let bytes = prep.action_bytes();
@@ -1704,7 +1602,6 @@ impl UnifiedStore {
                 }
             }
         }
-
         let Some(prep) = prepared else {
             return Ok((ids, None));
         };
@@ -1745,7 +1642,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn complete_preframed_batch_commit(
         &self,
         collection: &str,
@@ -1771,7 +1667,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn remove_refused_rows(&self, collection: &str, ids: &[EntityId]) {
         let _publication = self.vault_publication_lock.lock();
         for id in ids {
@@ -1784,7 +1679,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub fn insert_auto(
         &self,
         collection: &str,
@@ -1792,7 +1686,6 @@ impl UnifiedStore {
     ) -> Result<EntityId, StoreError> {
         self.insert_auto_with_metadata(collection, entity, None)
     }
-
     pub fn insert_auto_with_metadata(
         &self,
         collection: &str,
@@ -1907,7 +1800,6 @@ impl UnifiedStore {
             .map(|_| self.btree_indices.read_recursive());
         let before = paged_btree.as_ref().map(|_| manager.checkpoint_revisions());
         let unversioned = entity.xmin == 0 && entity.xmax == 0;
-
         let format_version = self.format_version();
         let (id, serialized_record) = if persist_record {
             let (id, rec) = manager.insert_and_map(entity, |stored| {
@@ -1927,7 +1819,6 @@ impl UnifiedStore {
         let mut registry_dirty = false;
         if let (Some(btree), Some(record)) = (paged_btree.as_ref(), serialized_record.as_ref()) {
             let root_before = btree.root_page_id();
-
             let key = id.raw().to_be_bytes();
             btree.insert(&key, record).map_err(|e| {
                 StoreError::Io(std::io::Error::other(format!(
@@ -1993,7 +1884,6 @@ impl UnifiedStore {
         }
         Ok((id, None))
     }
-
     pub(crate) fn insert_auto_staged(
         &self,
         collection: &str,
@@ -2060,7 +1950,6 @@ impl UnifiedStore {
             (id, None, Some(ent_bytes))
         };
         super::commit::note_deferred_insert(collection, &[id]);
-
         if let Some(ref label) = graph_node_label {
             self.update_graph_label_index(collection, label, id);
         }
@@ -2076,7 +1965,6 @@ impl UnifiedStore {
             registry_dirty = root_before != btree.root_page_id();
         }
         drop(persist_fence);
-
         if registry_dirty {
             self.mark_paged_registry_dirty();
         }
@@ -2091,11 +1979,9 @@ impl UnifiedStore {
         };
         Ok((id, wal_action, entity_bytes))
     }
-
     pub fn get(&self, collection: &str, id: EntityId) -> Option<UnifiedEntity> {
         self.try_get(collection, id, usize::MAX).ok().flatten()
     }
-
     pub fn try_get(
         &self,
         collection: &str,
@@ -2107,7 +1993,6 @@ impl UnifiedStore {
         };
         manager.try_get(id, limit_bytes)
     }
-
     pub fn try_get_with_metadata(
         &self,
         collection: &str,
@@ -2128,7 +2013,6 @@ impl UnifiedStore {
             .try_get_cold_with_metadata(id, limit_bytes)?
             .map(|(entity, metadata, _rev)| (entity, metadata)))
     }
-
     pub fn get_table_row_by_logical_id(
         &self,
         collection: &str,
@@ -2142,7 +2026,6 @@ impl UnifiedStore {
                 return Some(entity);
             }
         }
-
         let manager = self.get_collection(collection)?;
         if let Some(entity) = manager.hinted_live_row_version(logical_id) {
             return Some(entity);
@@ -2158,7 +2041,6 @@ impl UnifiedStore {
         Self::remember_scanned_live_row_version(&manager, logical_id, selected.as_ref());
         selected
     }
-
     fn remember_scanned_live_row_version(
         manager: &SegmentManager,
         logical_id: EntityId,
@@ -2170,7 +2052,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub fn table_row_versions_by_logical_id(
         &self,
         collection: &str,
@@ -2179,7 +2060,6 @@ impl UnifiedStore {
         self.resident
             .table_row_versions_by_logical_id(collection, logical_id)
     }
-
     pub(crate) fn try_for_each_table_row_version(
         &self,
         collection: &str,
@@ -2188,7 +2068,6 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.try_for_each_version_of_rows(collection, |row| row == logical_id, visit)
     }
-
     pub(crate) fn try_for_each_version_of_rows(
         &self,
         collection: &str,
@@ -2222,12 +2101,10 @@ impl UnifiedStore {
         manager.remember_walked_live_row_versions(walked);
         result
     }
-
     fn vcs_never_used(&self) -> bool {
         self.get_collection(crate::application::vcs_collections::SETTINGS)
             .is_none_or(|settings| settings.identity_counters().0 <= 1)
     }
-
     pub(crate) fn try_superseded_open_versions(
         &self,
         collection: &str,
@@ -2266,7 +2143,6 @@ impl UnifiedStore {
             true
         })?;
         manager.remember_walked_live_row_versions(walked);
-
         let mut candidates = HashMap::<EntityId, std::collections::BTreeSet<EntityId>>::new();
         if !doubled.is_empty() {
             manager.try_for_each_entity(usize::MAX, |entity| {
@@ -2298,7 +2174,6 @@ impl UnifiedStore {
         }
         Ok(superseded)
     }
-
     pub(crate) fn try_live_table_row_head(
         &self,
         collection: &str,
@@ -2321,7 +2196,6 @@ impl UnifiedStore {
         }
         manager.try_hinted_live_row_version(logical_id, usize::MAX)
     }
-
     pub(crate) fn try_live_table_row_at(
         &self,
         collection: &str,
@@ -2340,7 +2214,6 @@ impl UnifiedStore {
                     && entity.branch_version().is_none()
             }))
     }
-
     pub(crate) fn try_get_table_row_by_logical_id(
         &self,
         collection: &str,
@@ -2369,7 +2242,6 @@ impl UnifiedStore {
         Self::remember_scanned_live_row_version(&manager, logical_id, selected.as_ref());
         Ok(selected)
     }
-
     pub fn vacuum_mvcc_history(
         &self,
         collection: &str,
@@ -2377,7 +2249,6 @@ impl UnifiedStore {
     ) -> Result<MvccVacuumStats, StoreError> {
         self.vacuum_mvcc_history_inner(collection, cutoff_xid, false)
     }
-
     pub(crate) fn vacuum_mvcc_history_for_full_compaction(
         &self,
         collection: &str,
@@ -2385,7 +2256,6 @@ impl UnifiedStore {
     ) -> Result<MvccVacuumStats, StoreError> {
         self.vacuum_mvcc_history_inner(collection, cutoff_xid, self.pager.is_some())
     }
-
     fn vacuum_mvcc_history_inner(
         &self,
         collection: &str,
@@ -2423,7 +2293,6 @@ impl UnifiedStore {
             }
             true
         });
-
         let mut stats = MvccVacuumStats::default();
         let mut reclaim_ids = Vec::with_capacity(logical.len());
         manager.for_each_entity(|entity| {
@@ -2453,7 +2322,6 @@ impl UnifiedStore {
             }
             true
         });
-
         drop((logical, has_live, max_xmin));
         if trims {
             crate::runtime::release_unused_pages_now(0, 0);
@@ -2476,7 +2344,6 @@ impl UnifiedStore {
         }
         Ok(stats)
     }
-
     pub(crate) fn install_versioned_table_row_update(
         &self,
         collection: &str,
@@ -2494,7 +2361,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub(crate) fn install_versioned_table_row_update_enqueued(
         &self,
         collection: &str,
@@ -2511,7 +2377,6 @@ impl UnifiedStore {
             None,
         )
     }
-
     pub(crate) fn install_versioned_table_row_update_enqueued_with_cold_hint(
         &self,
         collection: &str,
@@ -2527,7 +2392,6 @@ impl UnifiedStore {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
-
         let old_id = old_version.id;
         let new_id = new_version.id;
         let (cold_meta_for_old, cold_backing_rev) = match cold_old_hint {
@@ -2538,7 +2402,6 @@ impl UnifiedStore {
             .cloned()
             .or_else(|| cold_meta_for_old.clone())
             .or_else(|| manager.get_metadata(old_id));
-
         self.resident.entity_cache.remove(old_id.raw());
         self.resident.entity_cache.remove(new_id.raw());
         if let Some(rev) = cold_backing_rev {
@@ -2561,7 +2424,6 @@ impl UnifiedStore {
             )));
         }
         self.resident.context_index.remove_entity(old_id);
-
         self.register_entity_id(new_version.id);
         if let EntityKind::TableRow { ref mut row_id, .. } = new_version.kind {
             if *row_id == 0 {
@@ -2594,7 +2456,6 @@ impl UnifiedStore {
         if self.config.auto_index_refs {
             self.index_cross_refs(&new_version, collection)?;
         }
-
         let old_metadata = manager.get_metadata(old_id);
         let new_metadata = if has_new_metadata {
             manager.get_metadata(new_id)
@@ -2622,17 +2483,14 @@ impl UnifiedStore {
             return Ok(Some((pending, actions)));
         }
         self.finish_paged_write_for_projection(actions, true)?;
-
         Ok(None)
     }
-
     pub fn get_batch(&self, collection: &str, ids: &[EntityId]) -> Vec<Option<UnifiedEntity>> {
         match self.get_collection(collection) {
             Some(manager) => manager.get_many(ids),
             None => vec![None; ids.len()],
         }
     }
-
     pub fn try_get_batch(
         &self,
         collection: &str,
@@ -2644,19 +2502,15 @@ impl UnifiedStore {
             None => Ok(vec![None; ids.len()]),
         }
     }
-
     pub fn get_any(&self, id: EntityId) -> Option<(String, UnifiedEntity)> {
         self.resident.get_any(id)
     }
-
     pub fn entity_cache_hit_rate(&self) -> Option<f64> {
         self.resident.entity_cache_hit_rate()
     }
-
     pub fn entity_cache_stats(&self) -> super::super::entity_cache::EntityCacheStats {
         self.resident.entity_cache_stats()
     }
-
     pub fn delete(&self, collection: &str, id: EntityId) -> Result<bool, StoreError> {
         let collection = Self::canonical_collection(collection);
         let publication = self.lock_publication_for_collection(collection);
@@ -2664,7 +2518,6 @@ impl UnifiedStore {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
-
         let deleted = manager.delete(id)?;
         if !deleted {
             return Ok(false);
@@ -2681,7 +2534,6 @@ impl UnifiedStore {
         }
         self.unindex_cross_refs(id)?;
         self.remove_from_graph_label_index(collection, id);
-
         if registry_dirty {
             self.mark_paged_registry_dirty();
         }
@@ -2695,10 +2547,8 @@ impl UnifiedStore {
         } else {
             self.finish_paged_write(actions)?;
         }
-
         Ok(true)
     }
-
     pub fn delete_batch(
         &self,
         collection: &str,
@@ -2706,7 +2556,6 @@ impl UnifiedStore {
     ) -> Result<Vec<EntityId>, StoreError> {
         self.delete_batch_waiting(collection, ids, None)
     }
-
     pub(crate) fn delete_all_rows(
         &self,
         collection: &str,
@@ -2728,14 +2577,12 @@ impl UnifiedStore {
         }
         Ok(deleted)
     }
-
     pub(crate) fn log_row_removal(&self, collection: &str, id: EntityId) -> Result<(), StoreError> {
         self.finish_paged_write([StoreWalAction::DeleteEntityRecord {
             collection: collection.to_string(),
             entity_id: id.raw(),
         }])
     }
-
     pub(crate) fn forget_rows(&self, collection: &str, ids: &[EntityId]) -> Result<(), StoreError> {
         let _publication = self.vault_publication_lock.lock();
         let capture =
@@ -2747,7 +2594,6 @@ impl UnifiedStore {
         self.confirm_removals_logged_elsewhere(collection, &removed?);
         Ok(())
     }
-
     pub(crate) fn confirm_removals_logged_elsewhere(&self, collection: &str, removed: &[EntityId]) {
         if self.config.resident_memory_bytes_max.is_some()
             && self.commit.is_some()
@@ -2758,7 +2604,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn delete_batch_between_walks(
         &self,
         collection: &str,
@@ -2770,7 +2615,6 @@ impl UnifiedStore {
             Some(super::mvcc_reclaim::MAINTENANCE_WALK_WAIT),
         )
     }
-
     fn delete_batch_waiting(
         &self,
         collection: &str,
@@ -2779,7 +2623,6 @@ impl UnifiedStore {
     ) -> Result<Vec<EntityId>, StoreError> {
         self.delete_batch_inner(collection, ids, between_walks, false)
     }
-
     fn delete_batch_deferring_paged_btree(
         &self,
         collection: &str,
@@ -2787,7 +2630,6 @@ impl UnifiedStore {
     ) -> Result<Vec<EntityId>, StoreError> {
         self.delete_batch_inner(collection, ids, None, true)
     }
-
     fn delete_batch_inner(
         &self,
         collection: &str,
@@ -2803,11 +2645,9 @@ impl UnifiedStore {
         self.resident
             .entity_cache
             .remove_many(ids.iter().map(|id| id.raw()));
-
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
-
         let before = self.pager.as_ref().map(|_| manager.checkpoint_revisions());
         let deleted_ids = match between_walks {
             Some(wait) => manager.delete_batch_between_walks(ids, wait)?,
@@ -2834,7 +2674,6 @@ impl UnifiedStore {
                 registry_dirty = root_before != btree.root_page_id();
             }
         }
-
         self.unindex_cross_refs_batch(&deleted_ids)?;
         self.remove_from_graph_label_index_batch(collection, &deleted_ids);
         if registry_dirty {
@@ -2860,7 +2699,6 @@ impl UnifiedStore {
         {
             manager.confirm_logged_removals(&deleted_ids);
         }
-
         if updated_tree {
             if Self::note_deferred_paged_registry_flush() {
             } else if !Self::deferred_store_wal_capture_active() {
@@ -2876,7 +2714,6 @@ impl UnifiedStore {
         }
         Ok(deleted_ids)
     }
-
     pub(crate) fn with_deferred_paged_registry_flush<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
         struct Reset {
             prev_depth: u32,
@@ -2903,7 +2740,6 @@ impl UnifiedStore {
         let needed = DEFER_PAGED_REGISTRY_FLUSH.with(|s| s.get().1);
         (out, needed)
     }
-
     fn note_deferred_paged_registry_flush() -> bool {
         DEFER_PAGED_REGISTRY_FLUSH.with(|s| {
             let (depth, _) = s.get();
@@ -2915,7 +2751,6 @@ impl UnifiedStore {
             }
         })
     }
-
     pub fn set_metadata(
         &self,
         collection: &str,
@@ -2925,20 +2760,17 @@ impl UnifiedStore {
         let manager = self
             .get_collection(collection)
             .ok_or_else(|| StoreError::CollectionNotFound(collection.to_string()))?;
-
         manager.set_metadata(id, metadata)?;
         if let Some(entity) = manager.get(id) {
             self.persist_entities_to_pager(collection, std::slice::from_ref(&entity))?;
         }
         Ok(())
     }
-
     pub fn get_metadata(&self, collection: &str, id: EntityId) -> Option<Metadata> {
         self.try_get_metadata(collection, id, usize::MAX)
             .ok()
             .flatten()
     }
-
     pub fn try_get_metadata(
         &self,
         collection: &str,
@@ -2950,7 +2782,6 @@ impl UnifiedStore {
         };
         manager.try_get_metadata(id, limit_bytes)
     }
-
     pub fn add_cross_ref(
         &self,
         source_collection: &str,
@@ -2984,15 +2815,12 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub fn get_refs_from(&self, id: EntityId) -> Vec<(EntityId, RefType, String)> {
         self.resident.get_refs_from(id)
     }
-
     pub fn get_refs_to(&self, id: EntityId) -> Vec<(EntityId, RefType, String)> {
         self.resident.get_refs_to(id)
     }
-
     pub fn expand_refs(
         &self,
         id: EntityId,
@@ -3002,12 +2830,9 @@ impl UnifiedStore {
         let mut results = Vec::new();
         let mut visited = std::collections::HashSet::new();
         visited.insert(id);
-
         self.expand_refs_recursive(id, depth, ref_types, &mut visited, &mut results, 1);
-
         results
     }
-
     fn expand_refs_recursive(
         &self,
         id: EntityId,
@@ -3020,20 +2845,16 @@ impl UnifiedStore {
         if current_depth > max_depth {
             return;
         }
-
         for (target_id, ref_type, target_collection) in self.get_refs_from(id) {
             if visited.contains(&target_id) {
                 continue;
             }
-
             if let Some(types) = ref_types {
                 if !types.contains(&ref_type) {
                     continue;
                 }
             }
-
             visited.insert(target_id);
-
             if let Some(entity) = self.get(&target_collection, target_id) {
                 results.push((entity, current_depth, ref_type));
                 self.expand_refs_recursive(
@@ -3047,7 +2868,6 @@ impl UnifiedStore {
             }
         }
     }
-
     pub(crate) fn index_cross_refs(
         &self,
         entity: &UnifiedEntity,
@@ -3055,19 +2875,15 @@ impl UnifiedStore {
     ) -> Result<(), StoreError> {
         self.resident.index_cross_refs(entity, collection)
     }
-
     pub(crate) fn unindex_cross_refs(&self, id: EntityId) -> Result<(), StoreError> {
         self.resident.unindex_cross_refs(id)
     }
-
     pub(crate) fn unindex_cross_refs_batch(&self, ids: &[EntityId]) -> Result<(), StoreError> {
         self.resident.unindex_cross_refs_batch(ids)
     }
-
     pub fn unindex_cross_refs_fast_path_hits(&self) -> u64 {
         self.resident.unindex_cross_refs_fast_path_hits()
     }
-
     pub(crate) fn for_each_stored_row(
         &self,
         manager: &SegmentManager,
@@ -3087,14 +2903,12 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub fn query_all<F>(&self, filter: F) -> Vec<(String, UnifiedEntity)>
     where
         F: Fn(&UnifiedEntity) -> bool + Clone + Send + Sync,
     {
         self.resident.query_all(filter)
     }
-
     pub fn scan<F>(
         &self,
         snapshot: Option<&crate::runtime::impl_core::SnapshotContext>,
@@ -3105,14 +2919,12 @@ impl UnifiedStore {
     {
         self.resident.scan(snapshot, filter)
     }
-
     pub fn filter_metadata_all(
         &self,
         filters: &[(String, MetadataFilter)],
     ) -> Vec<(String, EntityId)> {
         self.resident.filter_metadata_all(filters)
     }
-
     pub fn stats(&self) -> StoreStats {
         let pairs: Vec<(String, Arc<SegmentManager>)> = {
             let collections = self.resident.collections.read();
@@ -3121,12 +2933,10 @@ impl UnifiedStore {
                 .map(|(name, mgr)| (name.clone(), Arc::clone(mgr)))
                 .collect()
         };
-
         let mut stats = StoreStats {
             collection_count: pairs.len(),
             ..Default::default()
         };
-
         for (name, manager) in &pairs {
             let manager_stats = manager.stats();
             stats.total_entities += manager_stats.total_entities;
@@ -3134,7 +2944,6 @@ impl UnifiedStore {
             stats.total_memory_bytes += manager.checkpoint_tracking_bytes();
             stats.collections.insert(name.clone(), manager_stats);
         }
-
         stats.total_memory_bytes += self.checkpoint_durable_rows.read().memory_bytes();
         stats.total_memory_bytes += self
             .checkpoint_versions
@@ -3145,7 +2954,6 @@ impl UnifiedStore {
             .sum::<usize>();
         stats
     }
-
     pub fn run_maintenance(&self) -> Result<(), StoreError> {
         let collections = self.resident.collections.read();
         for manager in collections.values() {
@@ -3153,7 +2961,6 @@ impl UnifiedStore {
         }
         Ok(())
     }
-
     pub fn reclaimable_segment_bytes(&self) -> u64 {
         let collections = self.resident.collections.read();
         collections
@@ -3161,7 +2968,6 @@ impl UnifiedStore {
             .map(|manager| manager.reclaimable_bytes())
             .fold(0, u64::saturating_add)
     }
-
     pub fn pressure_consolidation_tick(&self) -> bool {
         let managers: Vec<_> = self.resident.collections.read().values().cloned().collect();
         let mut advanced = false;

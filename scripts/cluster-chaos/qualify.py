@@ -1,23 +1,18 @@
 #!/usr/bin/env python3
 """Unified ADR 0089 qualification runner for RedDB cluster chaos scenarios."""
-
 import argparse
 import json
 from pathlib import Path
 import sys
-
 _CHAOS_DIR = str(Path(__file__).resolve().parent)
 if _CHAOS_DIR not in sys.path:
     sys.path.insert(0, _CHAOS_DIR)
-
 from harness.runner import (
     DEFAULT_LOCK_FILE,
     discover_scenarios,
     run_scenarios,
     select_scenarios,
 )
-
-
 def build_parser():
     parser = argparse.ArgumentParser(
         description="Run or list ADR 0089 RedDB cluster qualification scenarios."
@@ -99,12 +94,9 @@ def build_parser():
         help="Override scenarios directory for auto-discovery.",
     )
     return parser
-
-
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-
     all_scenarios = discover_scenarios(args.scenarios_dir)
     selected = select_scenarios(
         all_scenarios,
@@ -112,7 +104,6 @@ def main(argv=None):
         names=args.scenarios,
         ci_only=args.ci,
     )
-
     if args.list:
         if args.json:
             print(json.dumps([s.to_metadata() for s in selected], indent=2))
@@ -121,14 +112,12 @@ def main(argv=None):
                 ci_tag = "yes" if s.ci else "no"
                 print(f"{s.name}  [suite={s.suite}, ci={ci_tag}]  {s.description}")
         return 0
-
     binary = args.binary_opt or args.binary
     output = args.output_opt or args.output
     if binary is None or output is None:
         parser.error("running scenarios requires binary and output (or pass --list)")
     if not selected:
         parser.error("no scenarios matched the requested filters")
-
     summary = run_scenarios(
         selected,
         binary,
@@ -142,7 +131,5 @@ def main(argv=None):
     if args.json:
         print(json.dumps(summary, indent=2))
     return 0
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

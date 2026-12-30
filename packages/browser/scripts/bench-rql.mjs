@@ -6,7 +6,6 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { wasiSdk } from './wasi-sdk.mjs'
-
 const root = fileURLToPath(new URL('../../../', import.meta.url))
 const { values: { target, check, out } } = parseArgs({ options: {
   target: { type: 'string', default: 'all' },
@@ -15,13 +14,11 @@ const { values: { target, check, out } } = parseArgs({ options: {
 } })
 assert(['native', 'wasm', 'all'].includes(target), 'Expected --target native, wasm or all')
 const args = check ? [] : ['--bench']
-
 function exec(command, args, env = process.env) {
   return execFileSync(command, args, {
     cwd: root, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'],
   }).trim()
 }
-
 async function compile(wasm) {
   const env = { ...process.env }
   const build = ['build', '--locked', '--release', '-p', 'reddb-io-rql',
@@ -47,7 +44,6 @@ async function compile(wasm) {
   assert(bins.parsing && bins.allocations, 'Missing RQL benchmark binaries')
   return bins
 }
-
 function combine(timing, memory) {
   const pairs = new Set(timing.map(row => row.case + '/' + row.stage))
   assert.equal(pairs.size, 60, 'Expected the 50 SQL measurements plus ten borrowed lexer cases')
@@ -63,11 +59,9 @@ function combine(timing, memory) {
     return { ...row, allocs, reallocs, requested_bytes }
   })
 }
-
 function native(bin) {
   return exec(bin, args).split('\n').map(line => JSON.parse(line))
 }
-
 async function inBrowser(page, bin) {
   return page.evaluate(async ({ bytes, args }) => {
     const { WASI, File, OpenFile, ConsoleStdout } = globalThis.WasiShim
@@ -89,7 +83,6 @@ async function inBrowser(page, bin) {
     return output.map(line => JSON.parse(line))
   }, { bytes: readFileSync(bin).toString('base64'), args })
 }
-
 const results = []
 const nativeBins = target !== 'wasm' && await compile(false)
 const wasmBins = target !== 'native' && await compile(true)

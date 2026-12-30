@@ -85,11 +85,9 @@ impl SchemaExpression {
     pub fn parse(source: String) -> Result<Self, String> {
         Self::parse_with_storage(source, false)
     }
-
     pub fn parse_virtual(source: String) -> Result<Self, String> {
         Self::parse_with_storage(source, true)
     }
-
     pub fn parse_persisted(raw: String) -> Result<Self, String> {
         if let Some(rest) = raw.strip_prefix(VIRTUAL_PERSISTED_PREFIX) {
             Self::parse_virtual(rest.to_string())
@@ -97,7 +95,6 @@ impl SchemaExpression {
             Self::parse(raw)
         }
     }
-
     fn parse_with_storage(source: String, is_virtual: bool) -> Result<Self, String> {
         let limits = ParserLimits {
             max_tokens: 1024,
@@ -145,7 +142,6 @@ impl SchemaExpression {
             is_virtual,
         })
     }
-
     pub fn source(&self) -> &str {
         &self.source
     }
@@ -170,23 +166,18 @@ impl SchemaExpression {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn preserves_source_and_dependencies_and_rejects_external_effects() {
-        let expression =
-            SchemaExpression::parse("price * quantity + tax".into()).expect("valid scalar");
+        let expression = SchemaExpression::parse("price * quantity + tax".into()).expect("");
         assert_eq!(expression.dependencies(), ["price", "quantity", "tax"]);
         assert!(!expression.is_virtual());
-
-        let pure_fn = SchemaExpression::parse_virtual("LOWER(SPLIT_PART(email, '@', 2))".into())
-            .expect("pure scalar functions allowed");
+        let pure_fn =
+            SchemaExpression::parse_virtual("LOWER(SPLIT_PART(email, '@', 2))".into()).expect("");
         assert_eq!(pure_fn.dependencies(), ["email"]);
         assert!(pure_fn.is_virtual());
-        let rt = SchemaExpression::parse_persisted(pure_fn.to_persisted())
-            .expect("persisted virtual roundtrip");
+        let rt = SchemaExpression::parse_persisted(pure_fn.to_persisted()).expect("");
         assert!(rt.is_virtual());
         assert_eq!(rt.source(), "LOWER(SPLIT_PART(email, '@', 2))");
-
         for source in [
             "random()",
             "uuidv7()",
@@ -196,16 +187,14 @@ mod tests {
             "price; DELETE FROM orders",
             "(SELECT price FROM orders)",
         ] {
-            assert!(SchemaExpression::parse(source.into()).is_err(), "{source}");
+            assert!(SchemaExpression::parse(source.into()).is_err());
         }
     }
-
     #[test]
     fn bounds_left_deep_expression_trees() {
         let source = vec!["1"; 66].join(" + ");
         assert!(SchemaExpression::parse(source).is_err());
     }
-
     #[test]
     fn parses_stored_virtual_and_check_and_preserves_quoted_source() {
         for sql in [
@@ -219,7 +208,7 @@ mod tests {
         for sql in
             ["CREATE TABLE orders (quantity INTEGER CHECK (quantity > 0) CHECK (quantity < 9))"]
         {
-            assert!(crate::parser::parse(sql).is_err(), "{sql}");
+            assert!(crate::parser::parse(sql).is_err());
         }
     }
 }

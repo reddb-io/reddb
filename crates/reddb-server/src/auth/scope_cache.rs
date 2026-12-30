@@ -77,11 +77,9 @@ impl AuthCache {
             invalidations: AtomicU64::new(0),
         }
     }
-
     pub fn version(&self) -> u64 {
         self.invalidations.load(Ordering::Acquire)
     }
-
     pub fn get(&self, key: &ScopeKey, of: u64) -> Option<HashSet<String>> {
         let guard = self.entries.read().ok()?;
         let entry = guard.get(key).filter(|entry| entry.of == of)?;
@@ -106,7 +104,6 @@ impl AuthCache {
         );
         Some(entry.collections.clone())
     }
-
     pub fn insert(&self, key: ScopeKey, of: u64, version: u64, collections: HashSet<String>) {
         self.misses.fetch_add(1, Ordering::Relaxed);
         tracing::trace!(
@@ -131,7 +128,6 @@ impl AuthCache {
             );
         }
     }
-
     pub fn invalidate_all(&self) {
         if let Ok(mut guard) = self.entries.write() {
             self.invalidations.fetch_add(1, Ordering::Release);
@@ -139,7 +135,6 @@ impl AuthCache {
         }
         tracing::debug!(target: "auth_cache", "scope_cache invalidate_all");
     }
-
     pub fn invalidate_tenant(&self, tenant: Option<&str>) {
         if let Ok(mut guard) = self.entries.write() {
             self.invalidations.fetch_add(1, Ordering::Release);
@@ -147,7 +142,6 @@ impl AuthCache {
         }
         tracing::debug!(target: "auth_cache", tenant = ?tenant, "scope_cache invalidate_tenant");
     }
-
     pub fn stats(&self) -> AuthCacheStats {
         AuthCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -161,40 +155,32 @@ impl AuthCache {
 mod tests {
     use super::*;
     use std::thread::sleep;
-
     fn key(tenant: &str, principal: &str, role: Role) -> ScopeKey {
         ScopeKey::new(Some(tenant), principal, role)
     }
-
     fn set(items: &[&str]) -> HashSet<String> {
         items.iter().map(|s| s.to_string()).collect()
     }
-
     #[test]
     fn miss_then_hit() {
         let cache = AuthCache::new(DEFAULT_TTL);
         let k = key("acme", "alice", Role::Read);
-        assert!(cache.get(&k, 2).is_none(), "first lookup is a miss");
+        assert!(cache.get(&k, 2).is_none());
         cache.insert(k.clone(), 2, cache.version(), set(&["orders", "customers"]));
-        let hit = cache.get(&k, 2).expect("post-insert hit");
+        let hit = cache.get(&k, 2).expect("");
         assert_eq!(hit, set(&["orders", "customers"]));
         let stats = cache.stats();
         assert_eq!(stats.hits, 1);
         assert!(stats.misses >= 1);
     }
-
     #[test]
     fn ttl_evicts() {
         let cache = AuthCache::new(Duration::from_millis(20));
         let k = key("acme", "alice", Role::Read);
         cache.insert(k.clone(), 2, cache.version(), set(&["x"]));
         sleep(Duration::from_millis(40));
-        assert!(
-            cache.get(&k, 2).is_none(),
-            "TTL'd entry must be treated as a miss"
-        );
+        assert!(cache.get(&k, 2).is_none());
     }
-
     #[test]
     fn invalidate_tenant_drops_only_matching() {
         let cache = AuthCache::new(DEFAULT_TTL);
@@ -215,7 +201,6 @@ mod tests {
         assert!(cache.get(&key("globex", "alice", Role::Read), 2).is_some());
         assert_eq!(cache.stats().invalidations, 1);
     }
-
     #[test]
     fn same_tenant_and_role_do_not_share_between_principals() {
         let cache = AuthCache::new(DEFAULT_TTL);
@@ -225,12 +210,8 @@ mod tests {
             cache.version(),
             set(&["orders"]),
         );
-        assert!(
-            cache.get(&key("acme", "bob", Role::Read), 2).is_none(),
-            "direct grants are principal-specific"
-        );
+        assert!(cache.get(&key("acme", "bob", Role::Read), 2).is_none());
     }
-
     #[test]
     fn invalidate_all_drops_every_entry() {
         let cache = AuthCache::new(DEFAULT_TTL);
@@ -250,7 +231,6 @@ mod tests {
         assert!(cache.get(&key("acme", "alice", Role::Read), 2).is_none());
         assert!(cache.get(&key("globex", "alice", Role::Write), 2).is_none());
     }
-
     #[test]
     fn a_new_collection_makes_the_entry_old() {
         let cache = AuthCache::new(DEFAULT_TTL);
@@ -268,7 +248,6 @@ mod tests {
         let hit = cache.get(&k, of(&["notes", "orders"]));
         assert_eq!(hit, Some(set(&["orders"])));
     }
-
     #[test]
     fn hit_rate_handles_zero_lookups() {
         let cache = AuthCache::new(DEFAULT_TTL);

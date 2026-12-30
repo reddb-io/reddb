@@ -1,5 +1,6 @@
 use super::*;
 use crate::auth::account_changes::AccountChange;
+use crate::auth::login_rate_limit::LoginRateLimited;
 use crate::auth::policies::{Decision, EvalContext, ResourceRef};
 use crate::auth::store::SimCtx;
 use crate::auth::unsaved_accounts::unsaved_change_warning;
@@ -134,18 +135,20 @@ pub(crate) fn create_api_key_for(
         AccountCaller::Request(Some(c)) if c.is_platform_admin() => tenant,
         AccountCaller::Request(Some(c)) if c.role.can_admin() => c.id.tenant.clone(),
         AccountCaller::Request(Some(c)) => {
-            if UserId::from_parts(c.id.tenant.as_deref(), username) != c.id {
-                return Err((
+            crate::bail_if!(
+                UserId::from_parts(c.id.tenant.as_deref(), username) != c.id,
+                (
                     403,
                     "admin role required to create API keys for other users".to_string(),
-                ));
-            }
-            if role > c.role {
-                return Err((
+                )
+            );
+            crate::bail_if!(
+                role > c.role,
+                (
                     403,
                     "API key role cannot exceed the caller's role".to_string(),
-                ));
-            }
+                )
+            );
             c.id.tenant.clone()
         }
         AccountCaller::Request(None) if auth_store.is_enabled() => {
@@ -253,52 +256,37 @@ impl RedDBServer {
         }
         response
     }
-
     pub(crate) fn handle_auth_bootstrap(
         &self,
         headers: &std::collections::BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
         if let Err(reason) = admit_network_bootstrap(login_peer(headers), |name| {
             headers.get(name).map(String::as_str)
         }) {
             return json_error(403, reason);
         }
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let password = match json_string_field(&payload, "password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'password' field"),
+        let Some(password) = json_string_field(&payload, "password") else {
+            return json_error(400, "missing 'password' field");
         };
-
         match auth_store.bootstrap(&username, &password) {
             Ok(result) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "username".to_string(),
-                    JsonValue::String(result.user.username.clone()),
-                );
-                object.insert(
-                    "role".to_string(),
-                    JsonValue::String(result.user.role.to_string()),
-                );
-                object.insert(
-                    "api_key".to_string(),
-                    JsonValue::String(result.api_key.key.clone()),
-                );
+                let mut object = crate::json_map!({
+                    "ok": true,
+                    "username": result.user.username.clone(),
+                    "role": result.user.role.to_string(),
+                    "api_key": result.api_key.key.clone(),
+                });
                 if let Some(ref cert) = result.certificate {
                     object.insert("certificate".to_string(), JsonValue::String(cert.clone()));
                 }
@@ -307,48 +295,39 @@ impl RedDBServer {
             Err(err) => json_error(403, err.to_string()),
         }
     }
-
     pub(crate) fn handle_admin_create_user(&self, body: Vec<u8>) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let password = match json_string_field(&payload, "password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'password' field"),
+        let Some(password) = json_string_field(&payload, "password") else {
+            return json_error(400, "missing 'password' field");
         };
         let role_str = json_string_field(&payload, "role").unwrap_or_else(|| "read".to_string());
-        let role = match crate::auth::Role::from_str(&role_str) {
-            Some(r) => r,
-            None => {
-                return json_error(
-                    400,
-                    format!("invalid role '{}': must be read, write, or admin", role_str),
-                )
-            }
+        let Some(role) = crate::auth::Role::from_str(&role_str) else {
+            return json_error(
+                400,
+                format!("invalid role '{}': must be read, write, or admin", role_str),
+            );
         };
         let tenant_id = match account_tenant(&payload) {
             Ok(tenant) => tenant,
             Err((status, message)) => return json_error(status, message),
         };
-
         match auth_store.create_admin_user(&username, &password, role, tenant_id.as_deref()) {
             Ok(user) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert("username".to_string(), JsonValue::String(user.username));
-                object.insert("role".to_string(), JsonValue::String(user.role.to_string()));
-                object.insert("enabled".to_string(), JsonValue::Bool(user.enabled));
+                let mut object = crate::json_map!({
+                    "ok": true,
+                    "username": user.username,
+                    "role": user.role.to_string(),
+                    "enabled": user.enabled,
+                });
                 if let Some(tenant_id) = user.tenant_id {
                     object.insert("tenant_id".to_string(), JsonValue::String(tenant_id));
                 }
@@ -357,35 +336,28 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_auth_login(
         &self,
         body: Vec<u8>,
         source: Option<std::net::IpAddr>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let password = match json_string_field(&payload, "password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'password' field"),
+        let Some(password) = json_string_field(&payload, "password") else {
+            return json_error(400, "missing 'password' field");
         };
         let tenant_id = match account_tenant(&payload) {
             Ok(tenant) => tenant,
             Err((status, message)) => return json_error(status, message),
         };
-
         let caller_id = UserId::from_parts(tenant_id.as_deref(), &username);
         let tenant = tenant_id.as_deref();
         match auth_store.guarded_password_login(tenant, &username, source, || {
@@ -398,16 +370,11 @@ impl RedDBServer {
                     principal = %caller_id,
                     "login ok"
                 );
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "token".to_string(),
-                    JsonValue::String(session.token.clone()),
-                );
-                object.insert(
-                    "username".to_string(),
-                    JsonValue::String(session.username.clone()),
-                );
+                let mut object = crate::json_map!({
+                    "ok": true,
+                    "token": session.token.clone(),
+                    "username": session.username.clone(),
+                });
                 if let Some(t) = &session.tenant_id {
                     object.insert("tenant_id".to_string(), JsonValue::String(t.clone()));
                 }
@@ -434,7 +401,6 @@ impl RedDBServer {
             }
         }
     }
-
     pub(crate) fn handle_admin_login_guard(&self) -> HttpResponse {
         let Some(auth_store) = &self.auth_store else {
             return json_error(501, "authentication is not configured");
@@ -445,66 +411,48 @@ impl RedDBServer {
         let sources = sources
             .into_iter()
             .map(|view| {
-                let mut object = Map::new();
-                object.insert("source".into(), JsonValue::String(view.source.to_string()));
-                object.insert("banned_for_secs".into(), secs(view.banned_for_secs));
-                object.insert(
-                    "recent_failures".into(),
-                    JsonValue::Number(view.recent_failures as f64),
-                );
-                object.insert(
-                    "recent_bans".into(),
-                    JsonValue::Number(view.recent_bans as f64),
-                );
-                JsonValue::Object(object)
+                crate::json!({
+                    "source": view.source.to_string(),
+                    "banned_for_secs": secs(view.banned_for_secs),
+                    "recent_failures": view.recent_failures as f64,
+                    "recent_bans": view.recent_bans as f64,
+                })
             })
             .collect();
         let accounts = accounts
             .into_iter()
             .map(|view| {
-                let mut object = Map::new();
-                object.insert("key".into(), JsonValue::String(view.key));
-                object.insert(
-                    "source".into(),
-                    view.source
+                crate::json!({
+                    "key": view.key,
+                    "source": view.source
                         .map_or(JsonValue::Null, |ip| JsonValue::String(ip.to_string())),
-                );
-                object.insert(
-                    "consecutive_failures".into(),
-                    JsonValue::Number(f64::from(view.consecutive_failures)),
-                );
-                object.insert("delayed_for_secs".into(), secs(view.delayed_for_secs));
-                object.insert("locked_for_secs".into(), secs(view.locked_for_secs));
-                JsonValue::Object(object)
+                    "consecutive_failures": f64::from(view.consecutive_failures),
+                    "delayed_for_secs": secs(view.delayed_for_secs),
+                    "locked_for_secs": secs(view.locked_for_secs),
+                })
             })
             .collect();
         let config = guard.config();
-        let mut object = Map::new();
-        object.insert("ok".into(), JsonValue::Bool(true));
-        object.insert(
-            "source_bans_enabled".into(),
-            JsonValue::Bool(config.source.is_enabled()),
-        );
-        object.insert("sources".into(), JsonValue::Array(sources));
-        object.insert("accounts".into(), JsonValue::Array(accounts));
+        let mut object = crate::json_map!({
+            "ok": true,
+            "source_bans_enabled": config.source.is_enabled(),
+            "sources": JsonValue::Array(sources),
+            "accounts": JsonValue::Array(accounts),
+        });
         let settings = auth_store
             .login_settings()
             .iter()
             .map(|setting| {
-                let mut entry = Map::new();
-                entry.insert("key".into(), JsonValue::String(setting.key.to_string()));
-                entry.insert("value".into(), JsonValue::String(setting.value.clone()));
-                entry.insert(
-                    "source".into(),
-                    JsonValue::String(setting.source.as_str().to_string()),
-                );
-                JsonValue::Object(entry)
+                crate::json!({
+                    "key": setting.key.to_string(),
+                    "value": setting.value.clone(),
+                    "source": setting.source.as_str().to_string(),
+                })
             })
             .collect();
         object.insert("settings".into(), JsonValue::Array(settings));
         json_response(200, JsonValue::Object(object))
     }
-
     pub(crate) fn handle_admin_login_guard_release(
         &self,
         headers: &BTreeMap<String, String>,
@@ -546,45 +494,36 @@ impl RedDBServer {
             .and_then(|token| auth_store.validate_token_full(token))
             .map(|(id, _)| id);
         auth_store.report_login_guard_release(actor.as_ref(), &target, released);
-        let mut object = Map::new();
-        object.insert("ok".into(), JsonValue::Bool(true));
-        object.insert("released".into(), JsonValue::Number(released as f64));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({ "ok": true, "released": released as f64 }),
+        )
     }
-
     pub(crate) fn handle_auth_create_user(
         &self,
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
         tenant_path_override: Option<&str>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let password = match json_string_field(&payload, "password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'password' field"),
+        let Some(password) = json_string_field(&payload, "password") else {
+            return json_error(400, "missing 'password' field");
         };
         let role_str = json_string_field(&payload, "role").unwrap_or_else(|| "read".to_string());
-        let role = match crate::auth::Role::from_str(&role_str) {
-            Some(r) => r,
-            None => {
-                return json_error(
-                    400,
-                    format!("invalid role '{}': must be read, write, or admin", role_str),
-                )
-            }
+        let Some(role) = crate::auth::Role::from_str(&role_str) else {
+            return json_error(
+                400,
+                format!("invalid role '{}': must be read, write, or admin", role_str),
+            );
         };
         let named = match account_tenant(&payload) {
             Ok(tenant) => tenant,
@@ -594,12 +533,8 @@ impl RedDBServer {
         let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
         match create_user_for(auth_store, &caller, tenant, &username, &password, role) {
             Ok(user) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert(
-                    "username".to_string(),
-                    JsonValue::String(user.username.clone()),
-                );
+                let mut object =
+                    crate::json_map!({ "ok": true, "username": user.username.clone() });
                 if let Some(t) = &user.tenant_id {
                     object.insert("tenant_id".to_string(), JsonValue::String(t.clone()));
                 }
@@ -610,15 +545,13 @@ impl RedDBServer {
             Err((status, message)) => json_error(status, message),
         }
     }
-
     pub(crate) fn handle_auth_list_users(
         &self,
         headers: &BTreeMap<String, String>,
         query: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
         let tenant = match query.get("tenant").map(|s| s.as_str()) {
             None => None,
@@ -655,34 +588,26 @@ impl RedDBServer {
                     .api_keys
                     .iter()
                     .map(|k| {
-                        let mut key_obj = Map::new();
-                        key_obj.insert("key_id".to_string(), JsonValue::String(k.key.clone()));
-                        key_obj.insert(
-                            "expires_at".to_string(),
-                            k.expires_at
+                        crate::json!({
+                            "key_id": k.key.clone(),
+                            "expires_at": k.expires_at
                                 .map(|deadline| JsonValue::Number(deadline as f64))
                                 .unwrap_or(JsonValue::Null),
-                        );
-                        key_obj.insert("name".to_string(), JsonValue::String(k.name.clone()));
-                        key_obj.insert("role".to_string(), JsonValue::String(k.role.to_string()));
-                        key_obj.insert(
-                            "created_at".to_string(),
-                            JsonValue::Number(k.created_at as f64),
-                        );
-                        JsonValue::Object(key_obj)
+                            "name": k.name.clone(),
+                            "role": k.role.to_string(),
+                            "created_at": k.created_at as f64,
+                        })
                     })
                     .collect();
                 obj.insert("api_keys".to_string(), JsonValue::Array(keys));
                 JsonValue::Object(obj)
             })
             .collect();
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("users".to_string(), JsonValue::Array(user_values));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({ "ok": true, "users": JsonValue::Array(user_values) }),
+        )
     }
-
     pub(crate) fn handle_auth_delete_user(
         &self,
         headers: &BTreeMap<String, String>,
@@ -690,11 +615,9 @@ impl RedDBServer {
         tenant_path_override: Option<&str>,
         username: &str,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
-
         let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
         let tenant = tenant_path_override
             .map(|s| s.to_string())
@@ -707,43 +630,33 @@ impl RedDBServer {
             Err((status, message)) => json_error(status, message),
         }
     }
-
     pub(crate) fn handle_auth_create_api_key(
         &self,
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
         let name = json_string_field(&payload, "name").unwrap_or_else(|| "unnamed".to_string());
         let role_str = json_string_field(&payload, "role").unwrap_or_else(|| "read".to_string());
-        let role = match crate::auth::Role::from_str(&role_str) {
-            Some(r) => r,
-            None => {
-                return json_error(
-                    400,
-                    format!("invalid role '{}': must be read, write, or admin", role_str),
-                )
-            }
+        let Some(role) = crate::auth::Role::from_str(&role_str) else {
+            return json_error(
+                400,
+                format!("invalid role '{}': must be read, write, or admin", role_str),
+            );
         };
-
         let expires_at = match api_key_deadline(&payload) {
             Ok(deadline) => deadline,
             Err((status, message)) => return json_error(status, message),
         };
-
         let caller = AccountCaller::Request(resolve_auth_caller(self, headers));
         let tenant = match account_tenant(&payload) {
             Ok(tenant) => tenant,
@@ -752,42 +665,31 @@ impl RedDBServer {
         match create_api_key_for(
             auth_store, &caller, tenant, &username, &name, role, expires_at,
         ) {
-            Ok(api_key) => {
-                let mut object = Map::new();
-                object.insert("ok".to_string(), JsonValue::Bool(true));
-                object.insert("key".to_string(), JsonValue::String(api_key.key.clone()));
-                object.insert(
-                    "key_id".to_string(),
-                    JsonValue::String(crate::auth::store::api_key_credential_id(&api_key.key)),
-                );
-                object.insert(
-                    "expires_at".to_string(),
-                    api_key
+            Ok(api_key) => json_response(
+                201,
+                crate::json!({
+                    "ok": true,
+                    "key": api_key.key.clone(),
+                    "key_id": crate::auth::store::api_key_credential_id(&api_key.key),
+                    "expires_at": api_key
                         .expires_at
                         .map(|deadline| JsonValue::Number(deadline as f64))
                         .unwrap_or(JsonValue::Null),
-                );
-                object.insert("name".to_string(), JsonValue::String(api_key.name.clone()));
-                object.insert(
-                    "role".to_string(),
-                    JsonValue::String(api_key.role.to_string()),
-                );
-                json_response(201, JsonValue::Object(object))
-            }
+                    "name": api_key.name.clone(),
+                    "role": api_key.role.to_string(),
+                }),
+            ),
             Err((status, message)) => json_error(status, message),
         }
     }
-
     pub(crate) fn handle_auth_revoke_api_key(
         &self,
         headers: &BTreeMap<String, String>,
         key: &str,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
-
         if auth_store.is_enabled() {
             let Some(caller) = resolve_auth_caller(self, headers) else {
                 return json_error(401, "authentication required");
@@ -797,39 +699,31 @@ impl RedDBServer {
                 Err((status, message)) => json_error(status, message),
             };
         }
-
         match auth_store.revoke_api_key(key) {
             Ok(()) => json_ok("API key revoked"),
             Err(err) => json_error(removal_error_status(&err), err.to_string()),
         }
     }
-
     pub(crate) fn handle_auth_change_password(
         &self,
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(value) => value,
             Err(resp) => return resp,
         };
-
-        let username = match json_string_field(&payload, "username") {
-            Some(u) => u,
-            None => return json_error(400, "missing 'username' field"),
+        let Some(username) = json_string_field(&payload, "username") else {
+            return json_error(400, "missing 'username' field");
         };
-        let old_password = match json_string_field(&payload, "old_password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'old_password' field"),
+        let Some(old_password) = json_string_field(&payload, "old_password") else {
+            return json_error(400, "missing 'old_password' field");
         };
-        let new_password = match json_string_field(&payload, "new_password") {
-            Some(p) => p,
-            None => return json_error(400, "missing 'new_password' field"),
+        let Some(new_password) = json_string_field(&payload, "new_password") else {
+            return json_error(400, "missing 'new_password' field");
         };
         let named = match account_tenant(&payload) {
             Ok(tenant) => tenant,
@@ -854,7 +748,6 @@ impl RedDBServer {
                 return json_error(403, message);
             }
         }
-
         match auth_store.change_password_in_tenant(
             tenant.as_deref(),
             &username,
@@ -865,21 +758,18 @@ impl RedDBServer {
             Err(err) => json_error(400, err.to_string()),
         }
     }
-
     pub(crate) fn handle_auth_whoami(&self, headers: &BTreeMap<String, String>) -> HttpResponse {
         let token = headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Bearer "));
-
         match token {
             Some(tok) => {
                 if super::routing::looks_like_jwt(tok) {
                     if let Some(validator) = self.runtime.oauth_validator() {
                         match crate::wire::redwire::auth::validate_oauth_jwt_full(&validator, tok) {
                             Ok((tenant, username, role)) => {
-                                let mut object = Map::new();
-                                object.insert("ok".to_string(), JsonValue::Bool(true));
-                                object.insert("username".to_string(), JsonValue::String(username));
+                                let mut object =
+                                    crate::json_map!({ "ok": true, "username": username });
                                 if let Some(t) = tenant {
                                     object.insert("tenant_id".to_string(), JsonValue::String(t));
                                 }
@@ -905,12 +795,8 @@ impl RedDBServer {
                 };
                 match auth_store.validate_token_full(tok) {
                     Some((id, role)) => {
-                        let mut object = Map::new();
-                        object.insert("ok".to_string(), JsonValue::Bool(true));
-                        object.insert(
-                            "username".to_string(),
-                            JsonValue::String(id.username.clone()),
-                        );
+                        let mut object =
+                            crate::json_map!({ "ok": true, "username": id.username.clone() });
                         if let Some(t) = id.tenant.clone() {
                             object.insert("tenant_id".to_string(), JsonValue::String(t));
                         }
@@ -930,33 +816,26 @@ impl RedDBServer {
                 {
                     json_error(401, "no authorization token provided")
                 } else {
-                    let mut object = Map::new();
-                    object.insert("ok".to_string(), JsonValue::Bool(true));
-                    object.insert(
-                        "username".to_string(),
-                        JsonValue::String("anonymous".to_string()),
-                    );
-                    object.insert("role".to_string(), JsonValue::String("admin".to_string()));
-                    object.insert("authenticated".to_string(), JsonValue::Bool(false));
-                    object.insert(
-                        "note".to_string(),
-                        JsonValue::String(
-                            "auth is disabled; all requests have admin access".to_string(),
-                        ),
-                    );
-                    json_response(200, JsonValue::Object(object))
+                    json_response(
+                        200,
+                        crate::json!({
+                            "ok": true,
+                            "username": "anonymous",
+                            "role": "admin",
+                            "authenticated": false,
+                            "note": "auth is disabled; all requests have admin access",
+                        }),
+                    )
                 }
             }
         }
     }
-
     pub(crate) fn handle_auth_list_tenants(
         &self,
         headers: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
         let caller = resolve_auth_caller(self, headers);
         if caller.is_none() && auth_store.is_enabled() {
@@ -980,7 +859,6 @@ impl RedDBServer {
                 None => platform_seen = true,
             }
         }
-
         let visible: Vec<Option<String>> = match &caller {
             Some(c) if c.is_platform_admin() => {
                 let mut out: Vec<Option<String>> = Vec::new();
@@ -1003,7 +881,6 @@ impl RedDBServer {
                 out
             }
         };
-
         let tenant_values: Vec<JsonValue> = visible
             .into_iter()
             .map(|id| {
@@ -1011,41 +888,33 @@ impl RedDBServer {
                 match id {
                     Some(t) => {
                         obj.insert("id".to_string(), JsonValue::String(t));
-                        obj.insert("scope".to_string(), JsonValue::String("tenant".to_string()));
+                        obj.insert("scope".to_string(), JsonValue::String("tenant".into()));
                     }
                     None => {
                         obj.insert("id".to_string(), JsonValue::Null);
-                        obj.insert(
-                            "scope".to_string(),
-                            JsonValue::String("platform".to_string()),
-                        );
+                        obj.insert("scope".to_string(), JsonValue::String("platform".into()));
                     }
                 }
                 JsonValue::Object(obj)
             })
             .collect();
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("tenants".to_string(), JsonValue::Array(tenant_values));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({ "ok": true, "tenants": JsonValue::Array(tenant_values) }),
+        )
     }
-
     pub(crate) fn handle_auth_list_policies(
         &self,
         headers: &BTreeMap<String, String>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
         let caller = resolve_auth_caller(self, headers);
         if caller.is_none() && auth_store.is_enabled() {
             return json_error(401, "authentication required");
         }
-
         let all_policies = auth_store.list_policies();
-
         let visible: Vec<_> = match &caller {
             Some(c) if c.is_platform_admin() => all_policies,
             Some(c) if c.role.can_admin() => {
@@ -1066,24 +935,18 @@ impl RedDBServer {
             }
             None => all_policies,
         };
-
         let policy_values: Vec<JsonValue> = visible
             .iter()
             .map(|p| {
-                let mut obj = Map::new();
-                obj.insert("id".to_string(), JsonValue::String(p.id.clone()));
-                obj.insert("version".to_string(), JsonValue::Number(p.version as f64));
+                let mut obj = crate::json_map!({ "id": p.id.clone(), "version": p.version as f64 });
                 match &p.tenant {
                     Some(t) => {
                         obj.insert("tenant".to_string(), JsonValue::String(t.clone()));
-                        obj.insert("scope".to_string(), JsonValue::String("tenant".to_string()));
+                        obj.insert("scope".to_string(), JsonValue::String("tenant".into()));
                     }
                     None => {
                         obj.insert("tenant".to_string(), JsonValue::Null);
-                        obj.insert(
-                            "scope".to_string(),
-                            JsonValue::String("platform".to_string()),
-                        );
+                        obj.insert("scope".to_string(), JsonValue::String("platform".into()));
                     }
                 }
                 obj.insert(
@@ -1101,23 +964,19 @@ impl RedDBServer {
                 JsonValue::Object(obj)
             })
             .collect();
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("policies".to_string(), JsonValue::Array(policy_values));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({ "ok": true, "policies": JsonValue::Array(policy_values) }),
+        )
     }
-
     pub(crate) fn handle_auth_can(
         &self,
         headers: &BTreeMap<String, String>,
         body: Vec<u8>,
     ) -> HttpResponse {
-        let auth_store = match &self.auth_store {
-            Some(store) => store,
-            None => return json_error(501, "authentication is not configured"),
+        let Some(auth_store) = &self.auth_store else {
+            return json_error(501, "authentication is not configured");
         };
-
         let payload = match parse_json_body(&body) {
             Ok(v) => v,
             Err(resp) => return resp,
@@ -1139,7 +998,6 @@ impl RedDBServer {
                 }
             }
         };
-
         if checks.is_empty() {
             return json_error(400, "'checks' must not be empty");
         }
@@ -1154,12 +1012,10 @@ impl RedDBServer {
             Some(c) => (c.id.clone(), c.role),
             None => (UserId::from_parts(None, "anonymous"), Role::Admin),
         };
-
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-
         let mut results: Vec<JsonValue> = Vec::with_capacity(checks.len());
         for (idx, raw) in checks.iter().enumerate() {
             let obj = match raw {
@@ -1169,7 +1025,6 @@ impl RedDBServer {
                     continue;
                 }
             };
-
             let action = match obj.get("action").and_then(JsonValue::as_str) {
                 Some(s) if !s.is_empty() => s.to_string(),
                 _ => {
@@ -1177,7 +1032,6 @@ impl RedDBServer {
                     continue;
                 }
             };
-
             let (kind, name, res_tenant) = match obj.get("resource") {
                 Some(JsonValue::Object(res)) => {
                     let kind = res
@@ -1208,18 +1062,15 @@ impl RedDBServer {
                     continue;
                 }
             };
-
             let mut resource = ResourceRef::new(kind.clone(), name.clone());
             if let Some(t) = res_tenant.clone() {
                 resource = resource.with_tenant(t);
             }
-
             let current_tenant = obj
                 .get("current_tenant")
                 .and_then(JsonValue::as_str)
                 .map(|s| s.to_string())
                 .or_else(|| principal.tenant.clone());
-
             let principal_is_admin_role = role == Role::Admin;
             let ctx = EvalContext {
                 principal_tenant: principal.tenant.clone(),
@@ -1229,10 +1080,8 @@ impl RedDBServer {
                 principal_is_platform_scoped: principal.tenant.is_none(),
                 ..Default::default()
             };
-
             let allowed =
                 auth_store.check_policy_authz_with_role(&principal, &action, &resource, &ctx, role);
-
             let sim = auth_store.simulate(
                 &principal,
                 &action,
@@ -1255,12 +1104,9 @@ impl RedDBServer {
                 }
                 (Decision::Deny { .. }, true) => sim.reason,
             };
-
             let mut entry = Map::new();
             entry.insert("action".to_string(), JsonValue::String(action));
-            let mut res_obj = Map::new();
-            res_obj.insert("kind".to_string(), JsonValue::String(kind));
-            res_obj.insert("name".to_string(), JsonValue::String(name));
+            let mut res_obj = crate::json_map!({ "kind": kind, "name": name });
             if let Some(t) = res_tenant {
                 res_obj.insert("tenant".to_string(), JsonValue::String(t));
             }
@@ -1272,23 +1118,19 @@ impl RedDBServer {
             );
             results.push(JsonValue::Object(entry));
         }
-
-        let mut object = Map::new();
-        object.insert("ok".to_string(), JsonValue::Bool(true));
-        object.insert("results".to_string(), JsonValue::Array(results));
-        json_response(200, JsonValue::Object(object))
+        json_response(
+            200,
+            crate::json!({ "ok": true, "results": JsonValue::Array(results) }),
+        )
     }
 }
 
 fn check_error_json(index: usize, message: &str) -> JsonValue {
-    let mut obj = Map::new();
-    obj.insert("index".to_string(), JsonValue::Number(index as f64));
-    obj.insert("allowed".to_string(), JsonValue::Bool(false));
-    obj.insert(
-        "error".to_string(),
-        crate::json_field::SerializedJsonField::tainted(message),
-    );
-    JsonValue::Object(obj)
+    crate::json!({
+        "index": index as f64,
+        "allowed": false,
+        "error": crate::json_field::SerializedJsonField::tainted(message),
+    })
 }
 
 fn unix_now_ms() -> u128 {
@@ -1307,7 +1149,6 @@ pub(crate) fn admit_network_bootstrap<'a>(
     const TOKEN: &str = "REDDB_BOOTSTRAP_TOKEN";
     let configured = std::env::var_os(TOKEN).is_some()
         || std::env::var_os("REDDB_BOOTSTRAP_TOKEN_FILE").is_some();
-
     if configured {
         let admitted = crate::utils::env_with_file_fallback(TOKEN)
             .filter(|expected| !expected.trim().is_empty())
@@ -1321,7 +1162,6 @@ pub(crate) fn admit_network_bootstrap<'a>(
             Err("bootstrap requires the token configured in REDDB_BOOTSTRAP_TOKEN")
         };
     }
-
     let direct_loopback = peer.is_some_and(|ip| ip.to_canonical().is_loopback())
         && FORWARDING_HEADERS.iter().all(|name| header(name).is_none());
     if direct_loopback {
@@ -1350,28 +1190,17 @@ pub(crate) fn login_peer(
     headers.get(LOGIN_PEER_HEADER)?.parse().ok()
 }
 
-pub(crate) fn login_rate_limited_response(
-    limited: &crate::auth::login_rate_limit::LoginRateLimited,
-) -> HttpResponse {
-    let mut object = Map::new();
-    object.insert("ok".to_string(), JsonValue::Bool(false));
-    object.insert(
-        "error".to_string(),
-        JsonValue::String(crate::auth::AuthError::RateLimited(*limited).to_string()),
+pub(crate) fn login_rate_limited_response(limited: &LoginRateLimited) -> HttpResponse {
+    let mut response = json_response(
+        429,
+        crate::json!({
+            "ok": false,
+            "error": crate::auth::AuthError::RateLimited(*limited).to_string(),
+            "error_code": crate::auth::login_rate_limit::LOGIN_RATE_LIMITED_CODE.to_string(),
+            "scope": limited.scope.as_str().to_string(),
+            "retry_after_secs": limited.retry_after_secs as f64,
+        }),
     );
-    object.insert(
-        "error_code".to_string(),
-        JsonValue::String(crate::auth::login_rate_limit::LOGIN_RATE_LIMITED_CODE.to_string()),
-    );
-    object.insert(
-        "scope".to_string(),
-        JsonValue::String(limited.scope.as_str().to_string()),
-    );
-    object.insert(
-        "retry_after_secs".to_string(),
-        JsonValue::Number(limited.retry_after_secs as f64),
-    );
-    let mut response = json_response(429, JsonValue::Object(object));
     if let Ok(retry_after) = crate::server::header_escape_guard::HeaderEscapeGuard::header_value(
         &limited.retry_after_secs.to_string(),
     ) {

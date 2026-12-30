@@ -40,12 +40,8 @@ executed by the docs CI lane, so its examples stay runnable.\n\n",
 }
 
 fn extract_section<'a>(contents: &'a str, begin: &str, end: &str) -> &'a str {
-    let start = contents
-        .find(begin)
-        .unwrap_or_else(|| panic!("docs/legacy/llms.txt is missing the {begin:?} marker"));
-    let stop = contents
-        .find(end)
-        .unwrap_or_else(|| panic!("docs/legacy/llms.txt is missing the {end:?} marker"));
+    let start = contents.find(begin).unwrap_or_else(|| panic!("{begin:?}"));
+    let stop = contents.find(end).unwrap_or_else(|| panic!("{end:?}"));
     contents[start..stop + end.len()].trim()
 }
 
@@ -53,32 +49,19 @@ fn extract_section<'a>(contents: &'a str, begin: &str, end: &str) -> &'a str {
 fn llms_txt_is_in_sync() {
     let path = llms_txt_path();
     let generated = generate_llms_txt();
-
     if std::env::var_os("REGENERATE_LLMS").is_some() {
-        fs::write(&path, &generated).expect("write docs/legacy/llms.txt");
+        fs::write(&path, &generated).expect("");
         return;
     }
-
-    let on_disk = fs::read_to_string(&path).unwrap_or_else(|err| {
-        panic!(
-            "could not read {}: {err}. Run `REGENERATE_LLMS=1 cargo test --test \
-llms_txt_generated llms_txt_is_in_sync` to generate it.",
-            path.display()
-        )
-    });
-
-    assert_eq!(
-        on_disk, generated,
-        "docs/legacy/llms.txt is out of sync with the generator. Run \
-`REGENERATE_LLMS=1 cargo test --test llms_txt_generated llms_txt_is_in_sync` to \
-regenerate it."
-    );
+    let on_disk =
+        fs::read_to_string(&path).unwrap_or_else(|err| panic!("{} {err}", path.display()));
+    assert_eq!(on_disk, generated);
 }
 
 #[test]
 fn rql_section_matches_mcp_resource() {
     let path = llms_txt_path();
-    let on_disk = fs::read_to_string(&path).expect("read docs/legacy/llms.txt");
+    let on_disk = fs::read_to_string(&path).expect("");
     let section = extract_section(
         &on_disk,
         reddb_rql::knowledge::LLMS_BEGIN_MARKER,
@@ -91,7 +74,7 @@ fn rql_section_matches_mcp_resource() {
 #[test]
 fn types_section_matches_mcp_resource() {
     let path = llms_txt_path();
-    let on_disk = fs::read_to_string(&path).expect("read docs/legacy/llms.txt");
+    let on_disk = fs::read_to_string(&path).expect("");
     let section = extract_section(
         &on_disk,
         reddb_types::knowledge::LLMS_BEGIN_MARKER,
@@ -104,7 +87,7 @@ fn types_section_matches_mcp_resource() {
 #[test]
 fn connection_section_matches_mcp_resource() {
     let path = llms_txt_path();
-    let on_disk = fs::read_to_string(&path).expect("read docs/legacy/llms.txt");
+    let on_disk = fs::read_to_string(&path).expect("");
     let section = extract_section(
         &on_disk,
         reddb_wire::knowledge::LLMS_BEGIN_MARKER,

@@ -83,7 +83,6 @@ impl RedDBRuntime {
             source,
         )
     }
-
     pub fn ec_sub(
         &self,
         collection: &str,
@@ -101,7 +100,6 @@ impl RedDBRuntime {
             source,
         )
     }
-
     pub fn ec_set(
         &self,
         collection: &str,
@@ -119,7 +117,6 @@ impl RedDBRuntime {
             source,
         )
     }
-
     pub(crate) fn ec_mutate(
         &self,
         collection: &str,
@@ -173,16 +170,15 @@ impl RedDBRuntime {
         if config.mode == EcMode::Sync {
             let result = self.consolidate_counter(&config, Some(target_id))?;
             if let Some(error) = result.error {
-                return Err(RedDBError::Internal(format!(
+                crate::bail!(
+                    Internal,
                     "the amount is saved as transaction {} but not applied yet: {error}",
                     id.raw()
-                )));
+                );
             }
         }
-
         Ok(id.raw())
     }
-
     fn check_counter_capacity(
         &self,
         store: &UnifiedStore,
@@ -205,7 +201,7 @@ impl RedDBRuntime {
         let [marker, balance]: [ChangeRecord; 2] = self
             .counter_records(&preview)?
             .try_into()
-            .map_err(|_| RedDBError::Internal("invalid counter preview".into()))?;
+            .map_err(|_| RedDBError::internal("invalid counter preview"))?;
         let revision = LogRevision::read(store, manager);
         let mut cacheable = marker.publication.is_none();
         let cached = self
@@ -248,17 +244,11 @@ impl RedDBRuntime {
             group
         };
         group.add(update_bytes(marker));
-        if group.count >= MAX_PENDING_RECORDS
+        crate::bail_if!(group.count >= MAX_PENDING_RECORDS
             || group.bytes.saturating_add(update_bytes(balance))
-                > super::queue_records::transaction_byte_limit()
-        {
-            return Err(RedDBError::InvalidOperation(
-                "counter amount not saved: the pending group would exceed the replication transaction limit".into(),
-            ));
-        }
+                > super::queue_records::transaction_byte_limit(), RedDBError::invalid_op("counter amount not saved: the pending group would exceed the replication transaction limit"));
         Ok(group)
     }
-
     pub fn ec_consolidate(
         &self,
         collection: &str,
@@ -270,13 +260,11 @@ impl RedDBRuntime {
         let config = self.ec_config_or_default(collection, field);
         self.consolidate_counter(&config, target_id)
     }
-
     pub(crate) fn ec_consolidate_all(&self) -> RedDBResult<u64> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.read();
         self.check_write(WriteKind::Dml)?;
         self.drain_counters()
     }
-
     fn drain_counters(&self) -> RedDBResult<u64> {
         consolidation::consolidate_all_with(self.inner.ec_registry.all_configs(), |config| {
             self.consolidate_counter(config, None)
@@ -284,7 +272,6 @@ impl RedDBRuntime {
         })
         .map_err(RedDBError::Internal)
     }
-
     fn consolidate_counter(
         &self,
         config: &EcFieldConfig,
@@ -324,16 +311,13 @@ impl RedDBRuntime {
         self.send_logged_records(last_lsn)?;
         Ok(result)
     }
-
     fn check_counter_publication(&self) -> RedDBResult<()> {
-        if self.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active() {
-            return Err(RedDBError::InvalidOperation(
-                "counter writes require an independent publication".into(),
-            ));
-        }
+        crate::bail_if!(
+            self.current_xid().is_some() || UnifiedStore::deferred_store_wal_capture_active(),
+            RedDBError::invalid_op("counter writes require an independent publication")
+        );
         Ok(())
     }
-
     fn counter_records(&self, rows: &RowPublication) -> RedDBResult<Vec<ChangeRecord>> {
         let mut records = Vec::with_capacity(rows.inserts.len() + rows.replacements.len());
         for (operation, items) in [
@@ -356,15 +340,13 @@ impl RedDBRuntime {
         }
         Ok(records)
     }
-
     fn publish_counter_rows(&self, store: &UnifiedStore, rows: RowPublication) -> RedDBResult<u64> {
         let count = rows.inserts.len() + rows.replacements.len();
         let statement = self.statement_records(count);
-        if statement.is_none() && self.primary_replication().is_some() {
-            return Err(RedDBError::InvalidOperation(
-                "cannot publish counter rows without replication records".into(),
-            ));
-        }
+        crate::bail_if!(
+            statement.is_none() && self.primary_replication().is_some(),
+            RedDBError::invalid_op("cannot publish counter rows without replication records")
+        );
         let mut changes = Vec::with_capacity(count);
         for (operation, items) in [
             (ChangeOperation::Insert, &rows.inserts),
@@ -377,11 +359,7 @@ impl RedDBRuntime {
         let mut last_lsn = 0;
         if statement.is_some() {
             let records = super::queue_records::join(self.counter_records(&rows)?);
-            if records.len() != 1 {
-                return Err(RedDBError::InvalidOperation(
-                    "counter consolidation exceeds the replication transaction limit. Amounts remain pending".into(),
-                ));
-            }
+            crate::bail_if!(records.len() != 1, RedDBError::invalid_op("counter consolidation exceeds the replication transaction limit. Amounts remain pending"));
             store.publish_rows_with_outbox(rows, |actions| {
                 last_lsn = UnifiedStore::without_deferred_fsyncs(|| {
                     let logged = self.log_rows_and_records(actions, records, 0)?;
@@ -403,7 +381,6 @@ impl RedDBRuntime {
         }
         Ok(last_lsn)
     }
-
     pub fn ec_status(
         &self,
         collection: &str,
@@ -418,13 +395,11 @@ impl RedDBRuntime {
             target_id,
         )
     }
-
     pub fn ec_register_field(&self, config: EcFieldConfig) {
         let cutover = self.inner.replication_state.swap_cutover_lock.write();
         self.inner.ec_registry.register(config);
         self.start_ec_worker_if_needed(&cutover);
     }
-
     pub(super) fn start_ec_worker_if_needed(
         &self,
         _cutover: &parking_lot::RwLockWriteGuard<'_, ()>,
@@ -440,7 +415,6 @@ impl RedDBRuntime {
             self.start_counter_worker(move || gate.check(WriteKind::Dml).is_ok());
         }
     }
-
     fn start_counter_worker(&self, can_write: impl Fn() -> bool + Send + 'static) {
         let runtime = super::WeakRuntime(std::sync::Arc::downgrade(&self.inner));
         self.inner
@@ -452,7 +426,6 @@ impl RedDBRuntime {
                     .map_err(|e| e.to_string())
             });
     }
-
     pub fn ec_global_status(&self) -> Vec<crate::ec::consolidation::EcStatus> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.read();
         let configs = self.inner.ec_registry.all_configs();
@@ -483,7 +456,6 @@ impl RedDBRuntime {
         }
         statuses
     }
-
     pub fn ec_shutdown(&self) -> RedDBResult<u64> {
         let _cutover = self.inner.replication_state.swap_cutover_lock.write();
         self.inner.ec_worker.stop();
@@ -491,10 +463,8 @@ impl RedDBRuntime {
             return Ok(0);
         }
         self.check_write(WriteKind::Maintenance)?;
-
         self.drain_counters()
     }
-
     fn ec_config_or_default(&self, collection: &str, field: &str) -> EcFieldConfig {
         self.inner
             .ec_registry
@@ -509,7 +479,6 @@ mod tests {
     use crate::ec::config::EcReducer;
     use crate::RedDBOptions;
     use reddb_types::Value;
-
     #[test]
     fn empty_replacement_removes_only_stored_fields_and_respects_direct_overrides() {
         let registry = crate::ec::config::EcRegistry::new();
@@ -524,46 +493,39 @@ mod tests {
         assert_eq!(registry.all_configs().len(), 2);
         assert_eq!(registry.async_configs().len(), 1);
         let empty = crate::storage::unified::store::UnifiedStore::new();
-        registry
-            .try_load_from_config_store(&empty)
-            .expect("empty store");
+        registry.try_load_from_config_store(&empty).expect("");
         assert!(!registry.is_ec_field("wallets", "retired"));
         assert!(registry.async_configs().is_empty());
-        let balance = registry.get("wallets", "balance").expect("direct field");
+        let balance = registry.get("wallets", "balance").expect("");
         assert_eq!(balance.mode, EcMode::Sync);
         assert_eq!(balance.reducer, EcReducer::Last);
     }
-
     #[test]
     fn a_direct_async_field_does_not_enable_disabled_background_work() {
         let rt = RedDBRuntime::with_options(RedDBOptions::in_memory().with_background_work(false))
-            .expect("runtime");
+            .expect("");
         rt.ec_register_field(EcFieldConfig::new("wallets", "balance"));
         assert_eq!(rt.inner.ec_registry.async_configs().len(), 1);
         assert!(!rt.inner.ec_worker.is_running());
     }
-
     #[test]
     fn demotion_drains_an_admitted_counter_before_publishing_the_replica_role() {
         use crate::replication::{ReplicationConfig, ReplicationRole};
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
-
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replication(ReplicationConfig::primary())
                 .with_replica_loop_enabled(false),
         )
-        .expect("primary");
+        .expect("");
         let id = rt
             .db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet")
+            .expect("")
             .raw();
-        rt.ec_add("wallets", "balance", id, 7.0, None)
-            .expect("pending amount");
-
+        rt.ec_add("wallets", "balance", id, 7.0, None).expect("");
         let worker = &rt.inner.ec_worker;
         let registry = rt.inner.ec_registry.clone();
         registry.register(EcFieldConfig::new("wallets", "balance"));
@@ -572,30 +534,26 @@ mod tests {
         let (admit, admitted) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
         rt.start_counter_worker(move || {
-            gate.check(WriteKind::Dml).expect("admit worker");
-            admit.send(()).expect("signal admission");
-            paused.recv_timeout(timeout).expect("resume consolidation");
+            gate.check(WriteKind::Dml).expect("");
+            admit.send(()).expect("");
+            paused.recv_timeout(timeout).expect("");
             true
         });
         worker.wake_for_test();
-        admitted.recv_timeout(timeout).expect("worker admitted");
-
+        admitted.recv_timeout(timeout).expect("");
         std::thread::scope(|scope| {
             let demotion = scope.spawn(|| rt.demote_to_replica_in_process("127.0.0.1:1".into(), 2));
             let deadline = Instant::now() + timeout;
             while worker.is_running() {
-                assert!(
-                    Instant::now() < deadline,
-                    "demotion did not stop the worker"
-                );
+                assert!(Instant::now() < deadline);
                 std::thread::yield_now();
             }
             let role = rt.replication_role();
             let replica = rt.is_replica();
             let read_only = rt.write_gate().is_read_only();
             let admission = rt.write_gate().check(WriteKind::Dml);
-            resume.send(()).expect("release admitted worker");
-            demotion.join().expect("demotion thread").expect("demote");
+            resume.send(()).expect("");
+            demotion.join().expect("").expect("");
             assert_eq!(role, ReplicationRole::Primary);
             assert!(!replica);
             assert!(read_only);
@@ -609,7 +567,6 @@ mod tests {
             (17.0, 0)
         );
     }
-
     #[test]
     fn a_demoted_counter_waits_for_promotion_and_uses_the_replayed_reducer() {
         use crate::replication::cdc::ChangeRecord;
@@ -617,14 +574,13 @@ mod tests {
         use crate::replication::ReplicationConfig;
         use crate::storage::EntityId;
         use std::time::{Duration, Instant};
-
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("roles.rdb"))
             .with_bounded_disk_residency(false)
             .with_replica_loop_enabled(false)
             .with_auto_checkpoint(0);
         {
-            let seed = RedDBRuntime::with_options(options.clone()).expect("seed");
+            let seed = RedDBRuntime::with_options(options.clone()).expect("");
             for sql in [
                 r#"SET CONFIG ec.wallets.fields = '["balance"]'"#,
                 "SET CONFIG ec.wallets.balance.interval_secs = 3600",
@@ -632,36 +588,32 @@ mod tests {
             ] {
                 seed.execute_query(sql).expect(sql);
             }
-            seed.checkpoint().expect("save");
+            seed.checkpoint().expect("");
         }
         let rt = RedDBRuntime::with_options(options.with_replication(ReplicationConfig::primary()))
-            .expect("primary");
+            .expect("");
         let worker = &rt.inner.ec_worker;
         assert!(worker.is_running());
         let id = rt
             .db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet")
+            .expect("")
             .raw();
-        let tx = rt.ec_add("wallets", "balance", id, 7.0, None).expect("add");
+        let tx = rt.ec_add("wallets", "balance", id, 7.0, None).expect("");
         let log = EcFieldConfig::new("wallets", "balance").tx_collection_name();
         let applied = || {
-            let entity = rt
-                .db()
-                .store()
-                .get(&log, EntityId::new(tx))
-                .expect("amount");
+            let entity = rt.db().store().get(&log, EntityId::new(tx)).expect("");
             entity
                 .data
                 .as_row()
-                .expect("row")
+                .expect("")
                 .get_field("applied")
                 .cloned()
         };
         assert_eq!(rt.ec_status("wallets", "balance", id).reducer, "max");
         rt.demote_to_replica_in_process("127.0.0.1:1".into(), 2)
-            .expect("demote");
+            .expect("");
         assert!(!worker.is_running());
         rt.ec_register_field(EcFieldConfig::new("wallets", "manual"));
         assert!(!worker.is_running());
@@ -691,22 +643,22 @@ mod tests {
             1
         );
         drop(db);
-        assert_eq!(rt.ec_shutdown().expect("stop on replica"), 0);
+        assert_eq!(rt.ec_shutdown().expect(""), 0);
         let mut upstream = ReplicationConfig::primary();
         upstream.term = 2;
         let primary = RedDBRuntime::with_options(
             RedDBOptions::persistent(dir.path().join("primary.rdb")).with_replication(upstream),
         )
-        .expect("new primary");
+        .expect("");
         let after = primary.primary_logical_head_lsn();
         primary.exec("SET CONFIG ec.wallets.balance.reducer = 'sum'");
         let applier = LogicalChangeApplier::new(after);
-        let replication = primary.primary_replication().expect("primary log");
+        let replication = primary.primary_replication().expect("");
         for (_, bytes) in replication.wal_buffer.read_since(after, usize::MAX) {
-            let change = ChangeRecord::decode(&bytes).expect("record");
+            let change = ChangeRecord::decode(&bytes).expect("");
             applier
                 .apply(&rt.db(), &change, ApplyMode::Replica)
-                .expect("replay");
+                .expect("");
         }
         assert!(applier.last_applied_lsn() > after);
         let before = rt.ec_status("wallets", "balance", id);
@@ -718,9 +670,8 @@ mod tests {
             (10.0, 1)
         );
         assert_eq!(applied(), Some(Value::Boolean(false)));
-
         rt.promote_to_primary_in_process("replica-a", 3, applier.last_applied_lsn())
-            .expect("promote");
+            .expect("");
         assert_eq!(rt.ec_status("wallets", "balance", id).reducer, "sum");
         assert!(worker.is_running());
         worker.wake_for_test();
@@ -730,46 +681,41 @@ mod tests {
             if (status.consolidated, status.pending_transactions) == (17.0, 0) {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "worker did not apply {tx}: {status:?}"
-            );
+            assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(applied(), Some(Value::Boolean(true)));
-        assert_eq!(rt.ec_shutdown().expect("stop on primary"), 0);
+        assert_eq!(rt.ec_shutdown().expect(""), 0);
         assert_eq!(rt.ec_status("wallets", "balance", id).consolidated, 17.0);
     }
-
     #[test]
     fn embedded_counter_calls_use_the_owner_registry_and_replication_log() {
         use crate::replication::cdc::ChangeRecord;
         use crate::replication::ReplicationConfig;
-
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replication(ReplicationConfig::primary())
                 .with_replica_loop_enabled(false)
                 .with_background_work(false),
         )
-        .expect("primary");
+        .expect("");
         let db = rt.db();
         let id = db
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet");
+            .expect("");
         let mut config = EcFieldConfig::new("wallets", "balance");
         config.reducer = EcReducer::Max;
         db.ec_register(config);
         assert_eq!(rt.ec_status("wallets", "balance", id.raw()).reducer, "max");
-        let primary = rt.primary_replication().expect("log");
-        primary.sync_durable_projections().expect("sync wallet");
+        let primary = rt.primary_replication().expect("");
+        primary.sync_durable_projections().expect("");
         let before = rt.primary_logical_head_lsn();
-        let tx = db.ec_add("wallets", "balance", id, 7.0).expect("amount");
-        assert_eq!(db.ec_consolidate_all().expect("apply"), 1);
+        let tx = db.ec_add("wallets", "balance", id, 7.0).expect("");
+        assert_eq!(db.ec_consolidate_all().expect(""), 1);
         assert_eq!(
             db.ec_consolidate("wallets", "balance", Some(id.raw()))
-                .expect("repeat")
+                .expect("")
                 .transactions_applied,
             0
         );
@@ -778,17 +724,17 @@ mod tests {
             (status.consolidated, status.pending_transactions),
             (10.0, 0)
         );
-        primary.sync_durable_projections().expect("sync");
+        primary.sync_durable_projections().expect("");
         let records = primary.wal_buffer.read_since(before, usize::MAX);
         assert_eq!(records.len(), 2);
-        let add = ChangeRecord::decode(&records[0].1).expect("insert");
+        let add = ChangeRecord::decode(&records[0].1).expect("");
         assert_eq!(
             (add.operation, add.entity_id),
             (ChangeOperation::Insert, tx.raw())
         );
-        let update = ChangeRecord::decode(&records[1].1).expect("consolidation");
+        let update = ChangeRecord::decode(&records[1].1).expect("");
         assert_eq!(update.operation, ChangeOperation::Transaction);
-        assert_eq!(update.refresh_records.expect("members").len(), 2);
+        assert_eq!(update.refresh_records.expect("").len(), 2);
         drop(primary);
         drop(rt);
         assert!(db.ec_add("wallets", "balance", id, 1.0).is_err());
@@ -796,26 +742,23 @@ mod tests {
             .ec_consolidate("wallets", "balance", Some(id.raw()))
             .is_err());
     }
-
     fn replication_options(path: &std::path::Path) -> RedDBOptions {
         RedDBOptions::persistent(path)
             .with_storage_profile(
                 crate::storage::StorageDeployPreset::PrimaryReplicaDev.selection(),
             )
-            .expect("paged replication profile")
+            .expect("")
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped)
             .with_memory_budget(64 * 1024 * 1024)
             .with_auto_checkpoint(0)
             .with_replica_loop_enabled(false)
     }
-
     fn open_cold(options: RedDBOptions) -> RedDBRuntime {
         crate::storage::RedDB::with_disk_residency_for_qualification(|| {
             RedDBRuntime::with_options(options)
         })
-        .expect("cold database")
+        .expect("")
     }
-
     fn counter_source(bytes: usize) -> String {
         let mut state = 0x12345678u32;
         (0..bytes)
@@ -827,18 +770,16 @@ mod tests {
             })
             .collect()
     }
-
     #[test]
     fn oversized_standalone_counter_reports_pending_amounts_on_primary_shutdown() {
         use crate::replication::ReplicationConfig;
-
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(dir.path().join("standalone.rdb"))
             .with_bounded_disk_residency(false)
             .with_background_work(false)
             .with_auto_checkpoint(0)
             .with_replica_loop_enabled(false);
-        let seed = RedDBRuntime::with_options(options.clone()).expect("standalone");
+        let seed = RedDBRuntime::with_options(options.clone()).expect("");
         assert!(seed.primary_replication().is_none());
         for sql in [
             r#"SET CONFIG ec.wallets.fields = '["balance"]'"#,
@@ -850,31 +791,27 @@ mod tests {
             .db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet")
+            .expect("")
             .raw();
         let source = counter_source(960 * 1024);
         let amounts = [2.0, 5.0, 11.0].map(|value| {
             seed.ec_add("wallets", "balance", id, value, Some(&source))
-                .expect("amount")
+                .expect("")
         });
-        seed.checkpoint().expect("pending snapshot");
+        seed.checkpoint().expect("");
         drop(seed);
-
         let options = options.with_replication(ReplicationConfig::primary());
         let log = EcFieldConfig::new("wallets", "balance").tx_collection_name();
         for _ in 0..2 {
-            let rt = RedDBRuntime::with_options(options.clone()).expect("primary");
+            let rt = RedDBRuntime::with_options(options.clone()).expect("");
             assert_eq!(rt.ec_status("wallets", "balance", id).reducer, "average");
             for _ in 0..2 {
                 let error = rt
                     .ec_shutdown()
                     .expect_err("oversized group must be reported")
                     .to_string();
-                assert!(
-                    error.contains(&format!("wallets.balance for row {id} (3 pending)")),
-                    "{error}"
-                );
-                assert!(error.contains("replication transaction limit"), "{error}");
+                assert!(error.contains(&format!("wallets.balance for row {id} (3 pending)")));
+                assert!(error.contains("replication transaction limit"));
                 let status = rt.ec_status("wallets", "balance", id);
                 assert_eq!(
                     (status.consolidated, status.pending_transactions),
@@ -882,7 +819,7 @@ mod tests {
                 );
                 let pending =
                     transactions::query_pending_transactions(&rt.db().store(), &log, Some(id))
-                        .expect("markers");
+                        .expect("");
                 assert_eq!(
                     pending.iter().map(|(eid, _)| eid.raw()).collect::<Vec<_>>(),
                     amounts
@@ -891,21 +828,19 @@ mod tests {
                     .iter()
                     .all(|(_, tx)| tx.source.as_deref() == Some(source.as_str())));
             }
-            rt.checkpoint().expect("preserve pending amounts");
+            rt.checkpoint().expect("");
         }
     }
-
     #[test]
     fn failed_counter_publications_recover_capacity_and_retry_after_restart() {
         use crate::replication::ReplicationConfig;
         use std::sync::atomic::Ordering;
-
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let options = replication_options(&dir.path().join("failed.rdb"))
             .with_replication(ReplicationConfig::primary())
             .with_background_work(false);
         let open = || {
-            let rt = RedDBRuntime::with_options(options.clone()).expect("primary");
+            let rt = RedDBRuntime::with_options(options.clone()).expect("");
             rt.ec_register_field(EcFieldConfig::new("wallets", "balance"));
             rt
         };
@@ -914,56 +849,47 @@ mod tests {
             .db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet")
+            .expect("")
             .raw();
         let source = counter_source(960 * 1024);
         let add = |value| rt.ec_add("wallets", "balance", id, value, Some(&source));
-        add(3.0).expect("first");
+        add(3.0).expect("");
         let store = rt.db().store();
         store
             .test_fail_deferred_wal_append
             .store(true, Ordering::Release);
         let error = add(4.0).expect_err("failed admission").to_string();
-        assert!(
-            error.contains("injected row publication failure"),
-            "{error}"
-        );
-        add(4.0).expect("retry");
+        assert!(error.contains("injected row publication failure"));
+        add(4.0).expect("");
         assert!(matches!(add(9.0), Err(RedDBError::InvalidOperation(_))));
         store
             .test_fail_deferred_wal_append
             .store(true, Ordering::Release);
         let error = rt.ec_shutdown().expect_err("failed drain").to_string();
-        assert!(
-            error.contains("injected row publication failure"),
-            "{error}"
-        );
+        assert!(error.contains("injected row publication failure"));
         let status = rt.ec_status("wallets", "balance", id);
         assert_eq!(
             (status.consolidated, status.pending_transactions),
             (10.0, 2)
         );
         drop(store);
-        rt.checkpoint().expect("save rollback");
+        rt.checkpoint().expect("");
         drop(rt);
-
         for count in [2, 0] {
             let rt = open();
-            assert_eq!(rt.ec_shutdown().expect("retry drain"), count);
+            assert_eq!(rt.ec_shutdown().expect(""), count);
             let status = rt.ec_status("wallets", "balance", id);
             assert_eq!(
                 (status.consolidated, status.pending_transactions),
                 (17.0, 0)
             );
-            rt.checkpoint().expect("save applied amounts");
+            rt.checkpoint().expect("");
         }
     }
-
     #[test]
     fn counter_admission_sizes_only_new_rows_after_one_history_scan() {
         use crate::ec::transactions::PENDING_ROWS_VISITED;
         use crate::replication::ReplicationConfig;
-
         let rt = RedDBRuntime::with_options(
             RedDBOptions::in_memory()
                 .with_replication(ReplicationConfig::primary())
@@ -971,24 +897,24 @@ mod tests {
                 .with_background_work(false)
                 .with_auto_checkpoint(0),
         )
-        .expect("primary");
+        .expect("");
         let wallets = [10.0, 20.0].map(|balance| {
             rt.db()
                 .row("wallets", vec![("balance", Value::Float(balance))])
                 .save()
-                .expect("wallet")
+                .expect("")
                 .raw()
         });
         let add = |i: usize| {
             rt.ec_add("wallets", "balance", wallets[i % 2], 1.0, None)
-                .expect("amount")
+                .expect("")
         };
         for i in 0..100 {
             add(i);
         }
         assert_eq!(
             rt.ec_consolidate("wallets", "balance", None)
-                .expect("history")
+                .expect("")
                 .transactions_applied,
             100
         );
@@ -1002,7 +928,7 @@ mod tests {
             EcOperation::Add,
             None,
         )
-        .expect("amount outside the runtime");
+        .expect("");
         PENDING_ROWS_VISITED.with(|rows| rows.set(0));
         SIZED_UPDATES.with(|records| records.set(0));
         for i in 0..100 {
@@ -1012,7 +938,7 @@ mod tests {
         SIZED_UPDATES.with(|records| assert_eq!(records.get(), 201));
         assert_eq!(
             rt.ec_consolidate("wallets", "balance", None)
-                .expect("apply")
+                .expect("")
                 .transactions_applied,
             101
         );
@@ -1024,65 +950,54 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn replicated_counter_bounds_admission_and_drains_acknowledged_amounts_after_restart() {
         use crate::replication::ReplicationConfig;
         use crate::storage::EntityId;
-
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let options = replication_options(&dir.path().join("bounded.rdb"))
             .with_replication(ReplicationConfig::primary())
             .with_background_work(false);
-        let open = || RedDBRuntime::with_options(options.clone()).expect("primary");
+        let open = || RedDBRuntime::with_options(options.clone()).expect("");
         let rt = open();
         let id = rt
             .db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet")
+            .expect("")
             .raw();
         let source = counter_source(960 * 1024);
         let mut accepted = Vec::new();
         for value in 1..=6 {
             let add = || rt.ec_add("wallets", "balance", id, value as f64, Some(&source));
             if value == 3 || value == 5 {
-                let primary = rt.primary_replication().expect("log");
-                primary
-                    .sync_durable_projections()
-                    .expect("sync accepted amounts");
+                let primary = rt.primary_replication().expect("");
+                primary.sync_durable_projections().expect("");
                 let before = rt.primary_logical_head_lsn();
                 assert!(
                     matches!(add(), Err(RedDBError::InvalidOperation(error)) if error.contains("not saved"))
                 );
-                primary
-                    .sync_durable_projections()
-                    .expect("sync after refusal");
+                primary.sync_durable_projections().expect("");
                 assert_eq!(rt.primary_logical_head_lsn(), before);
                 assert_eq!(
                     rt.ec_status("wallets", "balance", id).pending_transactions,
                     2
                 );
-                let result = rt
-                    .ec_consolidate("wallets", "balance", Some(id))
-                    .expect("make room");
+                let result = rt.ec_consolidate("wallets", "balance", Some(id)).expect("");
                 assert_eq!((result.transactions_applied, result.errors), (2, 0));
             }
-            accepted.push(add().expect("accepted"));
+            accepted.push(add().expect(""));
         }
         assert!(source.len() * accepted.len() > 4 * 1024 * 1024);
-        rt.checkpoint().expect("save pending amounts");
+        rt.checkpoint().expect("");
         drop(rt);
-
         let log = EcFieldConfig::new("wallets", "balance").tx_collection_name();
         for first in [true, false] {
             let rt = open();
             let before = rt.ec_status("wallets", "balance", id);
             let expected = if first { (20.0, 2) } else { (31.0, 0) };
             assert_eq!((before.consolidated, before.pending_transactions), expected);
-            let result = rt
-                .ec_consolidate("wallets", "balance", None)
-                .expect("apply");
+            let result = rt.ec_consolidate("wallets", "balance", None).expect("");
             assert_eq!(
                 (result.transactions_applied, result.errors),
                 (if first { 2 } else { 0 }, 0)
@@ -1094,18 +1009,17 @@ mod tests {
                     .db()
                     .store()
                     .try_get(&log, EntityId::new(tx), usize::MAX)
-                    .expect("read marker")
-                    .expect("amount");
-                let row = marker.data.as_row().expect("row");
+                    .expect("")
+                    .expect("");
+                let row = marker.data.as_row().expect("");
                 assert_eq!(row.get_field("applied"), Some(&Value::Boolean(true)));
                 assert!(
                     matches!(row.get_field("source"), Some(Value::Text(text)) if text.as_ref() == source.as_str())
                 );
             }
-            rt.checkpoint().expect("save applied amounts");
+            rt.checkpoint().expect("");
         }
     }
-
     #[test]
     fn replication_limit_does_not_split_ordered_reductions() {
         use crate::replication::ReplicationConfig;
@@ -1115,7 +1029,7 @@ mod tests {
                 .with_replica_loop_enabled(false)
                 .with_background_work(false),
         )
-        .expect("primary");
+        .expect("");
         let source = counter_source(960 * 1024);
         for (reducer, first, second, expected) in [
             (EcReducer::Average, 2.0, 10.0, 6.0),
@@ -1126,14 +1040,14 @@ mod tests {
                 .db()
                 .row("wallets", vec![("balance", Value::Float(10.0))])
                 .save()
-                .expect("wallet")
+                .expect("")
                 .raw();
             let mut config = EcFieldConfig::new("wallets", "balance");
             config.reducer = reducer;
             rt.ec_register_field(config);
             for amount in [first, second] {
                 rt.ec_add("wallets", "balance", id, amount, Some(&source))
-                    .expect("admit");
+                    .expect("");
             }
             assert!(matches!(
                 rt.ec_set("wallets", "balance", id, 99.0, Some(&source)),
@@ -1144,9 +1058,7 @@ mod tests {
                 (before.consolidated, before.pending_transactions),
                 (10.0, 2)
             );
-            let result = rt
-                .ec_consolidate("wallets", "balance", Some(id))
-                .expect("apply");
+            let result = rt.ec_consolidate("wallets", "balance", Some(id)).expect("");
             assert_eq!((result.transactions_applied, result.errors), (2, 0));
             assert_eq!(
                 rt.ec_status("wallets", "balance", id).consolidated,
@@ -1157,7 +1069,7 @@ mod tests {
             .db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet")
+            .expect("")
             .raw();
         assert!(matches!(
             rt.ec_add(
@@ -1174,7 +1086,6 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn cold_replica_promotes_and_publishes_one_counter_transaction() {
         use crate::replication::cdc::ChangeRecord;
@@ -1182,14 +1093,13 @@ mod tests {
         use crate::replication::ReplicationConfig;
         use crate::storage::EntityId;
         use std::time::{Duration, Instant};
-
-        let dir = tempfile::tempdir().expect("directory");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("replica.rdb");
         let original = RedDBRuntime::with_options(
             replication_options(&dir.path().join("primary.rdb"))
                 .with_replication(ReplicationConfig::primary()),
         )
-        .expect("original primary");
+        .expect("");
         for sql in [
             r#"SET CONFIG ec.wallets.fields = '["balance"]'"#,
             "SET CONFIG ec.wallets.balance.interval_secs = 3600",
@@ -1200,29 +1110,29 @@ mod tests {
             .db()
             .row("wallets", vec![("balance", Value::Float(10.0))])
             .save()
-            .expect("wallet");
+            .expect("");
         let backup = original
             .create_primary_replica_basebackup(64 * 1024)
-            .expect("base backup")
-            .expect("persistent primary");
-        let plan = original.primary_replica_file_plan().expect("replica files");
+            .expect("")
+            .expect("");
+        let plan = original.primary_replica_file_plan().expect("");
         original
             .materialize_primary_replica_basebackup_snapshot(&backup, plan.basebackup_dir(), &path)
-            .expect("replica snapshot");
+            .expect("");
         let replica_options =
             replication_options(&path).with_replication(ReplicationConfig::replica("127.0.0.1:1"));
-        let replica = RedDBRuntime::with_options(replica_options.clone()).expect("replica");
+        let replica = RedDBRuntime::with_options(replica_options.clone()).expect("");
         let one_change = |rt: &RedDBRuntime, after| {
-            let primary = rt.primary_replication().expect("primary log");
-            primary.sync_durable_projections().expect("sync log");
+            let primary = rt.primary_replication().expect("");
+            primary.sync_durable_projections().expect("");
             let records = primary.wal_buffer.read_since(after, usize::MAX);
             assert_eq!(records.len(), 1);
-            ChangeRecord::decode(&records[0].1).expect("change record")
+            ChangeRecord::decode(&records[0].1).expect("")
         };
         let base = original.primary_logical_head_lsn();
         let tx = original
             .ec_add("wallets", "balance", id.raw(), 7.0, None)
-            .expect("add");
+            .expect("");
         let log = EcFieldConfig::new("wallets", "balance").tx_collection_name();
         let add = one_change(&original, base);
         assert_eq!(add.operation, ChangeOperation::Insert);
@@ -1230,20 +1140,15 @@ mod tests {
         let replay = LogicalChangeApplier::new(base);
         replay
             .apply(&replica.db(), &add, ApplyMode::Replica)
-            .expect("replay amount");
-        replica.checkpoint().expect("checkpoint pending amount");
+            .expect("");
+        replica.checkpoint().expect("");
         drop(replica);
         original
             .demote_to_replica_in_process("127.0.0.1:1".into(), 2)
-            .expect("demote");
-
+            .expect("");
         let replica = open_cold(replica_options);
         assert!(!replica.inner.ec_worker.is_running());
-        let wallets = replica
-            .db()
-            .store()
-            .get_collection("wallets")
-            .expect("wallets");
+        let wallets = replica.db().store().get_collection("wallets").expect("");
         assert!(wallets.has_backing() && wallets.get(id).is_none());
         let check = |rt: &RedDBRuntime, expected, applied| {
             let status = rt.ec_status("wallets", "balance", id.raw());
@@ -1252,17 +1157,17 @@ mod tests {
                 .db()
                 .store()
                 .try_get(&log, EntityId::new(tx), usize::MAX)
-                .expect("read marker")
-                .expect("marker");
+                .expect("")
+                .expect("");
             assert_eq!(
-                marker.data.as_row().expect("row").get_field("applied"),
+                marker.data.as_row().expect("").get_field("applied"),
                 Some(&Value::Boolean(applied))
             );
         };
         check(&replica, (10.0, 1), false);
         replica
             .promote_to_primary_in_process("replica-a", 2, replay.last_applied_lsn())
-            .expect("promote");
+            .expect("");
         assert!(wallets.has_backing() && wallets.get(id).is_none());
         drop(wallets);
         let before = replica.primary_logical_head_lsn();
@@ -1273,18 +1178,18 @@ mod tests {
             .pending_transactions
             != 0
         {
-            assert!(Instant::now() < deadline, "amount was not applied");
+            assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
         replica.inner.ec_worker.stop();
         check(&replica, (17.0, 0), true);
         let update = one_change(&replica, before);
         assert_eq!(update.operation, ChangeOperation::Transaction);
-        let members = update.refresh_records.as_ref().expect("transaction");
+        let members = update.refresh_records.as_ref().expect("");
         assert_eq!(members.len(), 2);
         for (collection, entity_id) in [(log.as_str(), tx), ("wallets", id.raw())] {
             assert!(members.iter().any(|bytes| {
-                let member = ChangeRecord::decode(bytes).expect("counter transaction member");
+                let member = ChangeRecord::decode(bytes).expect("");
                 member.operation == ChangeOperation::Update
                     && member.collection == collection
                     && member.entity_id == entity_id
@@ -1294,7 +1199,7 @@ mod tests {
         for expected in [ApplyOutcome::Applied, ApplyOutcome::Idempotent] {
             let outcome = replay
                 .apply(&original.db(), &update, ApplyMode::Replica)
-                .expect("replay consolidation");
+                .expect("");
             assert_eq!(outcome, expected);
             check(&original, (17.0, 0), true);
         }
@@ -1305,11 +1210,10 @@ mod tests {
                     .with_replication(ReplicationConfig::primary().with_term(2)),
             );
             check(&owner, (17.0, 0), true);
-            assert_eq!(owner.ec_shutdown().expect("drain"), 0);
+            assert_eq!(owner.ec_shutdown().expect(""), 0);
             check(&owner, (17.0, 0), true);
         }
     }
-
     #[cfg(debug_assertions)]
     #[test]
     fn cold_counter_recovers_both_sides_of_the_outbox_commit() {
@@ -1329,36 +1233,36 @@ mod tests {
         if let Some(path) = std::env::var_os(CHILD) {
             use std::io::Write;
             let rt = open(Path::new(&path));
-            let wallets = rt.db().store().get_collection("wallets").expect("wallets");
+            let wallets = rt.db().store().get_collection("wallets").expect("");
             assert!(wallets.has_backing() && wallets.query_all(|_| true).is_empty());
-            let point = std::env::var(POINT).expect("counter crash point");
+            let point = std::env::var(POINT).expect("");
             println!("starting counter consolidation: {point}");
-            std::io::stdout().flush().expect("signal parent");
+            std::io::stdout().flush().expect("");
             TEST_REPLICATION_CRASH_AT.set(Some(point));
             let result = rt.ec_consolidate("wallets", "balance", None);
             TEST_REPLICATION_CRASH_AT.set(None);
-            panic!("missed crash point: {result:?}");
+            panic!("{result:?}");
         }
         for (point, committed) in [("before_wal", false), ("after_wal", true)] {
-            let dir = tempfile::tempdir().expect("directory");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join("crash.rdb");
             let rt = open(&path);
             let id = rt
                 .db()
                 .row("wallets", vec![("balance", Value::Float(10.0))])
                 .save()
-                .expect("wallet")
+                .expect("")
                 .raw();
-            let tx = rt.ec_add("wallets", "balance", id, 7.0, None).expect("add");
+            let tx = rt.ec_add("wallets", "balance", id, 7.0, None).expect("");
             let markers = EcFieldConfig::new("wallets", "balance").tx_collection_name();
-            rt.checkpoint().expect("checkpoint pending");
+            rt.checkpoint().expect("");
             rt.primary_replication()
-                .expect("primary")
+                .expect("")
                 .sync_durable_projections()
-                .expect("sync pending amount");
+                .expect("");
             let base = rt.primary_logical_head_lsn();
             drop(rt);
-            let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            let child = std::process::Command::new(std::env::current_exe().expect(""))
                 .args([
                     "--exact",
                     "runtime::impl_ec::tests::cold_counter_recovers_both_sides_of_the_outbox_commit",
@@ -1367,13 +1271,10 @@ mod tests {
                 .env(CHILD, &path)
                 .env(POINT, point)
                 .env_remove("REDDB_TRANSACTION_REPLICATION_CRASH_AT")
-                .output().expect("child");
-            assert_eq!(child.status.code(), Some(173), "{point}: {child:?}");
-            assert!(
-                String::from_utf8_lossy(&child.stdout)
-                    .contains(&format!("starting counter consolidation: {point}")),
-                "{point}: {child:?}"
-            );
+                .output().expect("");
+            assert_eq!(child.status.code(), Some(173));
+            assert!(String::from_utf8_lossy(&child.stdout)
+                .contains(&format!("starting counter consolidation: {point}")));
             let mut consolidation_lsn = None;
             for first in [true, false] {
                 let rt = open(&path);
@@ -1382,21 +1283,18 @@ mod tests {
                     .db()
                     .store()
                     .try_get(&markers, crate::storage::EntityId::new(tx), usize::MAX)
-                    .expect("read marker")
-                    .expect("marker survived crash");
+                    .expect("")
+                    .expect("");
                 assert_eq!(
-                    marker.data.as_row().expect("row").get_field("applied"),
+                    marker.data.as_row().expect("").get_field("applied"),
                     Some(&Value::Boolean(!pending))
                 );
                 let status = rt.ec_status("wallets", "balance", id);
                 assert_eq!(
                     (status.consolidated, status.pending_transactions),
-                    if pending { (10.0, 1) } else { (17.0, 0) },
-                    "{point}"
+                    if pending { (10.0, 1) } else { (17.0, 0) }
                 );
-                let retry = rt
-                    .ec_consolidate("wallets", "balance", Some(id))
-                    .expect("retry");
+                let retry = rt.ec_consolidate("wallets", "balance", Some(id)).expect("");
                 assert_eq!(
                     (retry.transactions_applied, retry.errors),
                     (u64::from(pending), 0)
@@ -1406,69 +1304,57 @@ mod tests {
                     (status.consolidated, status.pending_transactions),
                     (17.0, 0)
                 );
-                let primary = rt.primary_replication().expect("primary");
-                primary.sync_durable_projections().expect("sync");
+                let primary = rt.primary_replication().expect("");
+                primary.sync_durable_projections().expect("");
                 let log = primary
                     .logical_wal_spool
                     .as_ref()
-                    .expect("spool")
+                    .expect("")
                     .read_since(base, usize::MAX)
-                    .expect("records");
+                    .expect("");
                 let mut found = None;
                 for (lsn, bytes) in log {
-                    let record = ChangeRecord::decode(&bytes).expect("record");
-                    assert_eq!(
-                        record.operation,
-                        ChangeOperation::Transaction,
-                        "{point} at {lsn}"
-                    );
+                    let record = ChangeRecord::decode(&bytes).expect("");
+                    assert_eq!(record.operation, ChangeOperation::Transaction);
                     let members = record
                         .refresh_records
-                        .expect("members")
+                        .expect("")
                         .iter()
-                        .map(|member| ChangeRecord::decode(member).expect("transaction member"))
+                        .map(|member| ChangeRecord::decode(member).expect(""))
                         .collect::<Vec<_>>();
                     if let [rule] = members.as_slice() {
                         assert_eq!(
                             (rule.operation, rule.collection.as_str()),
-                            (ChangeOperation::AccessRules, "red.vault"),
-                            "{point} at {lsn}"
+                            (ChangeOperation::AccessRules, "red.vault")
                         );
                         continue;
                     }
-                    assert_eq!(members.len(), 2, "{point} at {lsn}");
+                    assert_eq!(members.len(), 2);
                     for (collection, entity_id) in [(markers.as_str(), tx), ("wallets", id)] {
-                        assert!(
-                            members.iter().any(|member| {
-                                member.operation == ChangeOperation::Update
-                                    && member.collection == collection
-                                    && member.entity_id == entity_id
-                            }),
-                            "{point} at {lsn}: missing update for {collection} {entity_id}"
-                        );
+                        assert!(members.iter().any(|member| {
+                            member.operation == ChangeOperation::Update
+                                && member.collection == collection
+                                && member.entity_id == entity_id
+                        }));
                     }
-                    assert!(
-                        found.replace(lsn).is_none(),
-                        "{point}: duplicate consolidation"
-                    );
+                    assert!(found.replace(lsn).is_none());
                 }
-                let lsn = found.expect("missing counter consolidation");
-                assert_eq!(*consolidation_lsn.get_or_insert(lsn), lsn, "{point}");
+                let lsn = found.expect("");
+                assert_eq!(*consolidation_lsn.get_or_insert(lsn), lsn);
             }
         }
     }
-
     #[test]
     fn equal_timestamp_amounts_keep_admission_order_after_snapshot() {
         use crate::storage::unified::entity::EntityData;
         let rt =
             RedDBRuntime::with_options(RedDBOptions::memory_only().with_background_work(false))
-                .expect("runtime");
+                .expect("");
         let id = rt
             .db()
             .row("wallets", vec![("balance", Value::Float(100.0))])
             .save()
-            .expect("wallet");
+            .expect("");
         let config = EcFieldConfig::new("wallets", "balance");
         let log = config.tx_collection_name();
         let store = rt.db().store();
@@ -1476,58 +1362,55 @@ mod tests {
             let mut entity =
                 transaction_row(&store, &log, id.raw(), "balance", value, operation, None);
             let EntityData::Row(row) = &mut entity.data else {
-                panic!("counter row")
+                panic!()
             };
             row.named
                 .as_mut()
-                .expect("fields")
+                .expect("")
                 .insert("timestamp".into(), Value::UnsignedInteger(42));
             entity
         };
         let set = amount(EcOperation::Set, 10.0);
         let add = amount(EcOperation::Add, 7.0);
-        store.insert_auto(&log, add).expect("later amount");
-        store.insert_auto(&log, set).expect("earlier set");
-        let bytes = store.to_binary_dump_bytes().expect("snapshot");
-        let restored = UnifiedStore::load_from_bytes(&bytes).expect("restore");
-        let result = consolidation::consolidate(&restored, &config, Some(id.raw())).expect("apply");
+        store.insert_auto(&log, add).expect("");
+        store.insert_auto(&log, set).expect("");
+        let bytes = store.to_binary_dump_bytes().expect("");
+        let restored = UnifiedStore::load_from_bytes(&bytes).expect("");
+        let result = consolidation::consolidate(&restored, &config, Some(id.raw())).expect("");
         assert_eq!((result.transactions_applied, result.errors), (2, 0));
         assert_eq!(
             consolidation::get_ec_status(&restored, &config, id.raw()).consolidated,
             17.0
         );
     }
-
     #[test]
     fn compact_snapshot_adds_an_initially_missing_counter_field_once() {
         let rt =
             RedDBRuntime::with_options(RedDBOptions::memory_only().with_background_work(false))
-                .expect("runtime");
+                .expect("");
         let id = rt
             .db()
             .row("wallets", vec![("name", Value::text("Alice"))])
             .save()
-            .expect("wallet");
+            .expect("");
         let tx = rt
             .ec_add("wallets", "balance", id.raw(), 7.0, None)
-            .expect("amount");
+            .expect("");
         let config = EcFieldConfig::new("wallets", "balance");
-        let bytes = rt.db().store().to_binary_dump_bytes().expect("snapshot");
-        let restored = UnifiedStore::load_from_bytes(&bytes).expect("restore");
-        let wallet = restored.get("wallets", id).expect("wallet");
-        let row = wallet.data.as_row().expect("row");
+        let bytes = rt.db().store().to_binary_dump_bytes().expect("");
+        let restored = UnifiedStore::load_from_bytes(&bytes).expect("");
+        let wallet = restored.get("wallets", id).expect("");
+        let row = wallet.data.as_row().expect("");
         assert!(row.named.is_none() && row.schema.is_some());
         assert_eq!(row.get_field("balance"), None);
-        let result = consolidation::consolidate(&restored, &config, Some(id.raw())).expect("apply");
+        let result = consolidation::consolidate(&restored, &config, Some(id.raw())).expect("");
         assert_eq!((result.transactions_applied, result.errors), (1, 0));
-        let bytes = restored
-            .to_binary_dump_bytes()
-            .expect("snapshot applied amount");
-        let restored = UnifiedStore::load_from_bytes(&bytes).expect("reopen");
-        let result = consolidation::consolidate(&restored, &config, None).expect("repeat");
+        let bytes = restored.to_binary_dump_bytes().expect("");
+        let restored = UnifiedStore::load_from_bytes(&bytes).expect("");
+        let result = consolidation::consolidate(&restored, &config, None).expect("");
         assert_eq!((result.transactions_applied, result.errors), (0, 0));
-        let wallet = restored.get("wallets", id).expect("wallet");
-        let row = wallet.data.as_row().expect("row");
+        let wallet = restored.get("wallets", id).expect("");
+        let row = wallet.data.as_row().expect("");
         assert_eq!(row.get_field("name"), Some(&Value::text("Alice")));
         assert_eq!(row.get_field("balance"), Some(&Value::Float(7.0)));
         let marker = restored
@@ -1535,9 +1418,9 @@ mod tests {
                 &config.tx_collection_name(),
                 crate::storage::EntityId::new(tx),
             )
-            .expect("marker");
+            .expect("");
         assert_eq!(
-            marker.data.as_row().expect("row").get_field("applied"),
+            marker.data.as_row().expect("").get_field("applied"),
             Some(&Value::Boolean(true))
         );
         assert_eq!(
@@ -1545,15 +1428,14 @@ mod tests {
             0
         );
     }
-
     #[test]
     fn counters_restart_with_their_settings_and_apply_each_amount_once() {
         for saved in [true, false] {
-            let dir = tempfile::tempdir().expect("directory");
+            let dir = tempfile::tempdir().expect("");
             let options = RedDBOptions::persistent(dir.path().join("counters.rdb"))
                 .with_bounded_disk_residency(true)
                 .with_auto_checkpoint(0);
-            let open = || RedDBRuntime::with_options(options.clone()).expect("open");
+            let open = || RedDBRuntime::with_options(options.clone()).expect("");
             let rt = open();
             for sql in [
                 r#"SET CONFIG ec.wallets.fields = '["balance", "peak"]'"#,
@@ -1569,20 +1451,20 @@ mod tests {
                     "ec.wallets.balance.interval_secs",
                     &crate::serde_json::Value::Integer(120),
                 )
-                .expect("signed interval");
+                .expect("");
             if saved {
-                rt.checkpoint().expect("save settings");
+                rt.checkpoint().expect("");
                 assert!(rt
                     .db()
                     .store()
                     .get_collection("red.config")
-                    .expect("settings")
+                    .expect("")
                     .has_backing());
             }
             drop(rt);
             if saved {
-                let read_only = RedDBRuntime::with_options(options.clone().with_read_only(true))
-                    .expect("read-only runtime");
+                let read_only =
+                    RedDBRuntime::with_options(options.clone().with_read_only(true)).expect("");
                 assert!(read_only.inner.ec_registry.is_ec_field("wallets", "peak"));
                 assert!(!read_only.inner.ec_worker.is_running());
                 read_only.ec_register_field(EcFieldConfig::new("wallets", "manual"));
@@ -1590,12 +1472,10 @@ mod tests {
             }
             let rt = open();
             let registry = &rt.inner.ec_registry;
-            let balance = registry
-                .get("wallets", "balance")
-                .expect("missing counter field after restart");
+            let balance = registry.get("wallets", "balance").expect("");
             assert_eq!(balance.mode, EcMode::Sync);
             assert_eq!(balance.consolidation_interval_secs, 120);
-            let peak = registry.get("wallets", "peak").expect("peak");
+            let peak = registry.get("wallets", "peak").expect("");
             assert_eq!(peak.mode, EcMode::Async);
             assert_eq!(peak.reducer, EcReducer::Max);
             assert_eq!(peak.consolidation_interval_secs, 3600);
@@ -1607,16 +1487,16 @@ mod tests {
                     vec![("balance", Value::Float(10.0)), ("peak", Value::Float(1.0))],
                 )
                 .save()
-                .expect("wallet")
+                .expect("")
                 .raw();
-            rt.ec_add("wallets", "balance", id, 5.0, None).expect("add");
+            rt.ec_add("wallets", "balance", id, 5.0, None).expect("");
             let balance = rt.ec_status("wallets", "balance", id);
             assert_eq!(
                 (balance.consolidated, balance.pending_transactions),
                 (15.0, 0)
             );
-            rt.ec_add("wallets", "peak", id, 7.0, None).expect("defer");
-            rt.checkpoint().expect("save amounts");
+            rt.ec_add("wallets", "peak", id, 7.0, None).expect("");
+            rt.checkpoint().expect("");
             rt.inner.ec_worker.stop();
             drop(rt);
             for first in [true, false] {
@@ -1627,18 +1507,14 @@ mod tests {
                     (balance.consolidated, balance.pending_transactions),
                     (15.0, 0)
                 );
-                let result = rt
-                    .ec_consolidate("wallets", "balance", Some(id))
-                    .expect("repeat");
+                let result = rt.ec_consolidate("wallets", "balance", Some(id)).expect("");
                 assert_eq!((result.transactions_applied, result.errors), (0, 0));
                 let peak = rt.ec_status("wallets", "peak", id);
                 assert_eq!(peak.reducer, "max");
                 if first {
                     assert_eq!((peak.pending_value, peak.pending_transactions), (7.0, 1));
                 }
-                let result = rt
-                    .ec_consolidate("wallets", "peak", Some(id))
-                    .expect("apply peak");
+                let result = rt.ec_consolidate("wallets", "peak", Some(id)).expect("");
                 assert_eq!(
                     (result.transactions_applied, result.errors),
                     (u64::from(first), 0)

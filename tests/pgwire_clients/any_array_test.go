@@ -1,5 +1,4 @@
 package main
-
 import (
 	"context"
 	"fmt"
@@ -7,11 +6,9 @@ import (
 	"reflect"
 	"testing"
 	"time"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
-
 func TestAnyArrayParameters(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -39,7 +36,6 @@ func TestAnyArrayParameters(t *testing.T) {
 		}
 	}
 	defer conn.Exec(ctx, "DROP TABLE pgwire_any_items")
-
 	read := func(sql string, argument any) []string {
 		t.Helper()
 		rows, err := conn.Query(ctx, sql, argument)
@@ -52,7 +48,6 @@ func TestAnyArrayParameters(t *testing.T) {
 		}
 		return values
 	}
-
 	textQuery := "SELECT label FROM pgwire_any_items WHERE label = ANY($1) ORDER BY label"
 	for _, entry := range []struct {
 		sql string
@@ -70,7 +65,6 @@ func TestAnyArrayParameters(t *testing.T) {
 			t.Fatalf("%s parameter types: %v", entry.sql, description.ParamOIDs)
 		}
 	}
-
 	matches := read(textQuery, []string{"bob", "a,b", "bob", "missing"})
 	if !reflect.DeepEqual(matches, []string{"a,b", "bob"}) {
 		t.Fatalf("text array rows: %v", matches)

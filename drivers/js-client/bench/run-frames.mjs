@@ -5,7 +5,6 @@ import { resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { cpus, platform, arch } from 'node:os'
 import { measureFrames } from './frames.js'
-
 const root = resolve(fileURLToPath(new URL('../../../', import.meta.url)))
 const baselineRoot = resolve(process.env.REDDB_BENCH_BASELINE || root)
 const options = {

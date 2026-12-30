@@ -6,13 +6,11 @@ fn update_on_unindexed_table_works() {
     let rt = open_runtime();
     exec(&rt, "CREATE TABLE t (id INT, v INT)");
     exec(&rt, "INSERT INTO t (id, v) VALUES (1, 10), (2, 20)");
-
     exec(&rt, "UPDATE t SET v = 99 WHERE id = 1");
-
     let r = rt.exec("SELECT v FROM t");
     let dbg = format!("{:?}", r.result.records);
-    assert!(dbg.contains("Integer(99)"), "updated value missing: {dbg}");
-    assert!(dbg.contains("Integer(20)"), "untouched row missing: {dbg}");
+    assert!(dbg.contains("Integer(99)"));
+    assert!(dbg.contains("Integer(20)"));
 }
 
 #[test]
@@ -28,8 +26,8 @@ fn update_non_indexed_column_preserves_index_on_indexed_column() {
     exec(&rt, "UPDATE users SET score = 999 WHERE id = 1");
     let r = rt.exec("SELECT id, score FROM users WHERE email = 'a@x'");
     let dbg = format!("{:?}", r.result.records);
-    assert!(dbg.contains("Integer(999)"), "HOT update lost: {dbg}");
-    assert!(dbg.contains("Integer(1)"), "row id mismatch: {dbg}");
+    assert!(dbg.contains("Integer(999)"));
+    assert!(dbg.contains("Integer(1)"));
 }
 
 #[test]
@@ -43,13 +41,8 @@ fn update_indexed_column_still_consistent() {
     );
     exec(&rt, "UPDATE users SET email = 'NEW@x' WHERE id = 1");
     let r = rt.exec("SELECT id FROM users WHERE email = 'a@x'");
-    assert_eq!(
-        r.result.records.len(),
-        0,
-        "old email still indexed: {:?}",
-        r.result.records
-    );
+    assert_eq!(r.result.records.len(), 0);
     let r = rt.exec("SELECT id FROM users WHERE email = 'NEW@x'");
     let dbg = format!("{:?}", r.result.records);
-    assert!(dbg.contains("Integer(1)"), "new email not indexed: {dbg}");
+    assert!(dbg.contains("Integer(1)"));
 }

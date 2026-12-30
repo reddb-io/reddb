@@ -9,25 +9,24 @@ fn open(p: &Path) -> RedDBRuntime {
         return RedDBRuntime::with_options(
             RedDBOptions::persistent(p).with_bounded_disk_residency(false),
         )
-        .expect("embedded open");
+        .expect("");
     }
     RedDBRuntime::with_options(
         RedDBOptions::persistent(p)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-            .expect("profile"),
+            .expect(""),
     )
-    .expect("open")
+    .expect("")
 }
 #[test]
 #[ignore = "explicit disk and latency comparison with the same machine and build profile"]
 fn compact_native_storage_benchmark() {
-    let ty = env::var("BENCH_TYPE").expect("BENCH_TYPE");
-    let high = env::var("BENCH_HIGH").expect("BENCH_HIGH") == "1";
+    let ty = env::var("BENCH_TYPE").expect("");
+    let high = env::var("BENCH_HIGH").expect("") == "1";
     let n = 4096usize;
-    let collections =
-        env::var("BENCH_COLLECTIONS").map_or(32, |s| s.parse::<usize>().expect("collection count"));
+    let collections = env::var("BENCH_COLLECTIONS").map_or(32, |s| s.parse::<usize>().expect(""));
     assert!(collections > 0 && collections <= n);
-    let dir = tempfile::tempdir().expect("temporary database");
+    let dir = tempfile::tempdir().expect("");
     let p = dir.path().join("data.rdb");
     let db = open(&p);
     let query = |db: &RedDBRuntime, s: &str| db.exec(s);
@@ -56,7 +55,7 @@ fn compact_native_storage_benchmark() {
                     })
                     .collect(),
             ),
-            _ => panic!("unknown type"),
+            _ => panic!(),
         };
         if !as_text {
             return typed;
@@ -87,15 +86,15 @@ fn compact_native_storage_benchmark() {
             .join(",");
         db.exec_params(&format!("INSERT INTO items (v) VALUES {args}"), &vals);
     }
-    db.checkpoint().expect("flush");
+    db.checkpoint().expect("");
     drop(db);
     let write = start.elapsed().as_micros();
-    let bytes = fs::metadata(&p).expect("data file").len();
+    let bytes = fs::metadata(&p).expect("").len();
     let wal_bytes = fs::metadata(reddb_file::unified_wal_path(&p)).map_or(0, |m| m.len());
-    let image = fs::read(&p).expect("page image");
+    let image = fs::read(&p).expect("");
     let snapshot = if env::var_os("BENCH_EMBEDDED").is_some() {
-        let artifact = reddb_file::EmbeddedRdbArtifact::open(&p).expect("embedded artifact");
-        reddb_file::EmbeddedRdbArtifact::read_snapshot(&artifact).expect("read checkpoint")
+        let artifact = reddb_file::EmbeddedRdbArtifact::open(&p).expect("");
+        reddb_file::EmbeddedRdbArtifact::read_snapshot(&artifact).expect("")
     } else {
         None
     };
@@ -108,7 +107,7 @@ fn compact_native_storage_benchmark() {
         .chunks_exact(PAGED_PAGE_SIZE)
         .enumerate()
         .filter(|(id, bytes)| {
-            let page: &[u8; PAGED_PAGE_SIZE] = (*bytes).try_into().expect("one page");
+            let page: &[u8; PAGED_PAGE_SIZE] = (*bytes).try_into().expect("");
             reddb_file::file_format::paged_page_id(page) as usize == *id
                 && paged_page_type(page) == reddb_engine::storage::page::PageType::BTreeLeaf as u8
                 && paged_page_right_child(page) != 0
@@ -127,7 +126,7 @@ fn compact_native_storage_benchmark() {
     expected.sort_unstable();
     let mut read = rows
         .iter()
-        .map(|r| format!("{:?}", r.get("v").expect("v")))
+        .map(|r| format!("{:?}", r.get("v").expect("")))
         .collect::<Vec<_>>();
     read.sort_unstable();
     assert_eq!(expected, read);
@@ -171,17 +170,13 @@ fn compact_native_storage_benchmark() {
     }
     let start = Instant::now();
     query(&db, "DELETE FROM items");
-    db.checkpoint().expect("checkpoint deletes");
+    db.checkpoint().expect("");
     let delete_checkpoint = start.elapsed().as_micros();
     drop(db);
     let db = open(&p);
     assert!(query(&db, "SELECT v FROM items").result.records.is_empty());
     let output = serde_json::json!({"rows":n,"collections":collections,"type":ty,"column_type":column_type,"high":high,"bytes":bytes,"wal_bytes":wal_bytes,"dictionary_pages":dictionary_pages,"snapshot_bytes":snapshot_bytes,"snapshot_version":snapshot_version,"write_us":write,"open_us":reopen,"first_scan_us":cold_scan,"scans_us":scans,"filters_us":filters,"joins_us":joins,"delete_checkpoint_us":delete_checkpoint});
-    fs::write(
-        env::var("BENCH_OUT").expect("BENCH_OUT"),
-        output.to_string(),
-    )
-    .expect("benchmark output");
+    fs::write(env::var("BENCH_OUT").expect(""), output.to_string()).expect("");
 }
 
 #[test]
@@ -233,7 +228,7 @@ fn commit_and_rollback_reference_names_after_recovery() {
         let db = open(Path::new(&path));
         let sql = |s: &str| db.exec(s);
         sql("CREATE TABLE links (r ROWREF,v VECTORREF,d DOCREF,a ARRAY)");
-        db.checkpoint().expect("base schema");
+        db.checkpoint().expect("");
         set_current_connection_id(7301);
         sql("BEGIN");
         sql("INSERT INTO links (r,v,d,a) VALUES ('kept#1','kept#18446744073709551615','other#3',[1,2,3])");
@@ -246,9 +241,9 @@ fn commit_and_rollback_reference_names_after_recovery() {
         clear_current_connection_id();
         std::process::exit(23);
     }
-    let dir = tempfile::tempdir().expect("isolated crash fixture");
+    let dir = tempfile::tempdir().expect("");
     let path = dir.path().join("crash.rdb");
-    let status = std::process::Command::new(env::current_exe().expect("test binary"))
+    let status = std::process::Command::new(env::current_exe().expect(""))
         .args([
             "--exact",
             "commit_and_rollback_reference_names_after_recovery",
@@ -256,16 +251,15 @@ fn commit_and_rollback_reference_names_after_recovery() {
         ])
         .env(CHILD, &path)
         .status()
-        .expect("crash child");
+        .expect("");
     assert_eq!(status.code(), Some(23));
     for _ in 0..2 {
-        let image = fs::read(&path).expect("header image");
+        let image = fs::read(&path).expect("");
         for slot in image
             .chunks_exact(reddb_file::PAGED_SUPERBLOCK_SLOT_SIZE)
             .take(2)
         {
-            let header =
-                reddb_file::decode_published_database_header(slot).expect("published header");
+            let header = reddb_file::decode_published_database_header(slot).expect("");
             assert_ne!(
                 header.required_capabilities & reddb_file::FILE_CAPABILITY_COMPACT_VALUES,
                 0
@@ -288,6 +282,6 @@ fn commit_and_rollback_reference_names_after_recovery() {
                 Value::Integer(3)
             ]))
         );
-        db.checkpoint().expect("checkpoint recovered pages");
+        db.checkpoint().expect("");
     }
 }

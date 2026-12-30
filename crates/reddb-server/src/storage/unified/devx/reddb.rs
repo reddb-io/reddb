@@ -1,8 +1,16 @@
+use crate::replication::quorum::QuorumCoordinator;
+use crate::runtime::vector_turbo_kind::TurboCollectionState;
+use crate::storage::backend::{AtomicRemoteBackend, RemoteBackend};
+use crate::storage::doc_bitmap_cache::DocBitmapCache;
+use crate::storage::engine::vector_sq8::VectorSq8Cache;
+use crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine;
+use crate::storage::timeseries::HypertableRegistry;
 use std::collections::HashMap;
 use std::fs;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
@@ -59,32 +67,20 @@ pub struct RedDB {
     collection_contract_cache: contract_cache::CollectionContractCache,
     index_view_cache: index_view::IndexViewCache,
     pub(crate) catalog_copy: crate::physical::CatalogCopy,
-    pub(crate) remote_backend: Option<Arc<dyn crate::storage::backend::RemoteBackend>>,
-    pub(crate) remote_backend_atomic: Option<Arc<dyn crate::storage::backend::AtomicRemoteBackend>>,
+    pub(crate) remote_backend: Option<Arc<dyn RemoteBackend>>,
+    pub(crate) remote_backend_atomic: Option<Arc<dyn AtomicRemoteBackend>>,
     pub(crate) remote_key: Option<String>,
     pub(crate) replication: Option<Arc<PrimaryReplication>>,
-    pub(crate) quorum: Option<Arc<crate::replication::quorum::QuorumCoordinator>>,
+    pub(crate) quorum: Option<Arc<QuorumCoordinator>>,
     pub(crate) ec_registry: Arc<crate::ec::config::EcRegistry>,
     pub(crate) ml_runtime: std::sync::OnceLock<crate::storage::ml::MlRuntime>,
     pub(crate) semantic_cache: std::sync::OnceLock<Arc<crate::storage::ml::SemanticCache>>,
-    pub(crate) hypertables:
-        std::sync::OnceLock<Arc<crate::storage::timeseries::HypertableRegistry>>,
-    pub(crate) doc_bitmap_cache:
-        std::sync::OnceLock<Arc<crate::storage::doc_bitmap_cache::DocBitmapCache>>,
-    pub(crate) vector_sq8_cache:
-        std::sync::OnceLock<Arc<crate::storage::engine::vector_sq8::VectorSq8Cache>>,
-    pub(crate) continuous_aggregates: std::sync::OnceLock<
-        Arc<crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine>,
-    >,
+    pub(crate) hypertables: std::sync::OnceLock<Arc<HypertableRegistry>>,
+    pub(crate) doc_bitmap_cache: std::sync::OnceLock<Arc<DocBitmapCache>>,
+    pub(crate) vector_sq8_cache: std::sync::OnceLock<Arc<VectorSq8Cache>>,
+    pub(crate) continuous_aggregates: std::sync::OnceLock<Arc<ContinuousAggregateEngine>>,
     pub(crate) turbo_collections: std::sync::OnceLock<
-        Arc<
-            parking_lot::Mutex<
-                std::collections::HashMap<
-                    String,
-                    Arc<crate::runtime::vector_turbo_kind::TurboCollectionState>,
-                >,
-            >,
-        >,
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, Arc<TurboCollectionState>>>>,
     >,
     pub(crate) turbo_rebuild_workers: parking_lot::Mutex<Vec<std::thread::JoinHandle<()>>>,
     _embedded_writer_lock: Option<reddb_file::EmbeddedRdbWriterLock>,
@@ -188,7 +184,7 @@ fn ephemeral_data_artifacts(data_path: &Path) -> Vec<PathBuf> {
 impl RedDB {
     pub fn mark_embedded_snapshot_clean_for_close(&self) {
         self.skip_embedded_drop_snapshot
-            .store(true, std::sync::atomic::Ordering::Release);
+            .store(true, Ordering::Release);
     }
 }
 
@@ -199,9 +195,7 @@ impl Drop for RedDB {
                 == crate::storage::StoragePackaging::SingleFile
             && !self.paged_mode
             && !self.options.read_only
-            && !self
-                .skip_embedded_drop_snapshot
-                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.skip_embedded_drop_snapshot.load(Ordering::Acquire)
         {
             if let Some(path) = &self.path {
                 let _vault_guard = self.store.vault_publication_lock.lock();
@@ -396,9 +390,7 @@ fn fnv1a_hash_bytes(hash: &mut u64, bytes: &[u8]) {
 
 fn fnv1a_hash_value<T: Debug>(hash: &mut u64, value: &T) {
     use std::fmt::Write;
-
     struct HashWriter<'a>(&'a mut u64);
-
     impl std::fmt::Write for HashWriter<'_> {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
             fnv1a_hash_bytes(self.0, text.as_bytes());

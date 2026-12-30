@@ -1,25 +1,3 @@
-//! ADR 0089 Step 7 live multi-node migration and placement-advice E2E suite:
-//! 1. `step7_live_transfer_range_preserves_concurrent_writes_and_supports_transfer_back`:
-//!    3-node multi-region RF=3 persistent cluster (`us-east`, `eu-west`, `ap-south`)
-//!    with a continuous concurrent writer journaled externally while range ownership
-//!    transfers `owner_a -> owner_b` and then back `owner_b -> owner_a`, asserting
-//!    100% acknowledged-write durability, zero duplicates, and identical row sets
-//!    across all 3 nodes both live and after persistent disk reopen.
-//! 2. `step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_serving`:
-//!    3-node multi-region RF=3 persistent cluster where the migration target is
-//!    killed (`kill_and_release`) before cutover; asserts `rebalance_range_online`
-//!    fails closed cleanly (`Err`), leaves the source owner serving immediate writes
-//!    at the original ownership epoch without stalling, and succeeds cleanly with
-//!    100% row parity after restarting the killed node on persistent disk.
-//! 3. `step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry_run_only`:
-//!    3-node multi-region cluster exercising real cross-region heartbeats and SQL
-//!    reads/writes so passive RTT (`SupervisorNode::peer_rtt_snapshot`) and demand
-//!    telemetry populate organically without active probe RPCs; queries HTTP
-//!    `GET /v1/ops/cluster/placement/advice` (unfiltered, `?collection=orders`,
-//!    alias `/cluster/placement/advice`) via `serve_one_on` and asserts HTTP `200`,
-//!    `auto_apply == false`, non-empty passive RTT observations, schema compliance
-//!    with `placement_advice_live.rs`, and 100% unchanged ownership & epochs.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -364,7 +342,6 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         params.lease_safety_margin_ms,
     );
     let supervisor = SupervisorNode::new_data(runtime.clone(), sup_cfg);
-
     let mut cluster_cfg = ClusterConfig::new(
         params.cluster_id,
         params.node_id.clone(),
@@ -381,19 +358,16 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
     if let Some(level) = params.spread_key {
         cluster_cfg = cluster_cfg.with_spread_key(level);
     }
-
     let node_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("build per-node tokio runtime");
     let node_handle = node_rt.handle().clone();
-
     let coordinator = LiveClusterCoordinator::new(cluster_cfg, Arc::clone(&supervisor));
     coordinator
         .attach_runtime(runtime.clone(), node_handle.clone())
         .expect("attach runtime");
-
     let auth_store = Arc::new(AuthStore::new(AuthConfig {
         enabled: false,
         require_auth: false,
@@ -408,12 +382,10 @@ async fn boot_single_node(params: NodeBootParams) -> LiveClusterNode {
         auth_store,
     )
     .with_supervisor(Arc::clone(&supervisor));
-
     let listener = params.listener;
     let grpc_task = node_handle.spawn(async move {
         let _ = grpc_server.serve_on(listener).await;
     });
-
     LiveClusterNode {
         node_id: params.node_id,
         grpc_port: params.grpc_port,
@@ -442,7 +414,6 @@ async fn boot_regional_cluster(
     let mut domains = BTreeMap::new();
     let mut listeners = Vec::with_capacity(node_specs.len());
     let mut peers = Vec::with_capacity(node_specs.len());
-
     for (node_id, fd_spec) in node_specs {
         let fd = FailureDomainMap::parse_member_spec(fd_spec).expect("valid member spec");
         let (listener, port) = bind_free_tcp();
@@ -454,7 +425,6 @@ async fn boot_regional_cluster(
         domains.insert((*node_id).to_owned(), fd);
         listeners.push(((*node_id).to_owned(), listener, port));
     }
-
     let mut nodes = Vec::with_capacity(listeners.len());
     for (node_id, listener, grpc_port) in listeners {
         let db_path = dir.join(&node_id).join("data.rdb");
@@ -477,7 +447,6 @@ async fn boot_regional_cluster(
         .await;
         nodes.push(node);
     }
-
     let expected_remote = u32::try_from(node_specs.len().saturating_sub(1)).expect("peer count");
     wait_for_cluster_ready(&nodes, expected_remote).await;
     (nodes, peers, domains)
@@ -812,7 +781,6 @@ fn assert_advice_payload_contract(
         generated_at_ms > 0,
         "{context}: generated_at_ms must be > 0"
     );
-
     match expected_filter {
         Some(filter) => assert_eq!(
             payload
@@ -827,7 +795,6 @@ fn assert_advice_payload_contract(
             "{context}: unfiltered collection_filter must be null: {payload}"
         ),
     }
-
     assert_eq!(
         payload
             .get("evaluated_range_count")
@@ -842,7 +809,6 @@ fn assert_advice_payload_contract(
         Some(u64::try_from(expected_eligible_members).expect("member count fits u64")),
         "{context}: eligible_member_count mismatch: {payload}"
     );
-
     let recommendations = payload
         .get("recommendations")
         .and_then(serde_json::Value::as_array)
@@ -856,7 +822,6 @@ fn assert_advice_payload_contract(
         expected_evaluated_ranges,
         "{context}: recommendations + skipped must partition evaluated ranges: {payload}"
     );
-
     for rec in recommendations {
         let coll = rec
             .get("collection")
@@ -887,7 +852,6 @@ fn assert_advice_payload_contract(
             "{context}: emitted recommendation must not be blocked_by_constraint: {rec}"
         );
     }
-
     for item in skipped {
         let coll = item
             .get("collection")
@@ -918,7 +882,6 @@ fn assert_advice_payload_contract(
             "{context}: skipped item missing detail: {item}"
         );
     }
-
     for counter in [
         "suppressed_by_hysteresis_count",
         "suppressed_by_cooldown_count",
@@ -932,17 +895,14 @@ fn assert_advice_payload_contract(
             "{context}: missing numeric demand-hysteresis counter `{counter}`: {payload}"
         );
     }
-
     let rtt_matrix = payload
         .get("rtt_matrix")
         .expect("payload must include rtt_matrix");
     assert_rtt_snapshot_non_empty(rtt_matrix, &format!("{context}.rtt_matrix"));
-
     let rtt_summary = payload
         .get("rtt_matrix_summary")
         .expect("payload must include rtt_matrix_summary");
     assert_rtt_snapshot_non_empty(rtt_summary, &format!("{context}.rtt_matrix_summary"));
-
     let guardrails = payload
         .get("guardrails")
         .and_then(serde_json::Value::as_object)
@@ -995,11 +955,8 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
         10_000,
     )
     .await;
-
     let client_journal = Arc::new(Mutex::new(BTreeSet::<i64>::new()));
     let expected_rows = Arc::new(Mutex::new(BTreeMap::<i64, OrderRow>::new()));
-
-    // Seed table `orders` on the RF=3 multi-region cluster.
     let rt_seed = nodes[0].runtime.clone();
     let seed_journal = Arc::clone(&client_journal);
     let seed_expected = Arc::clone(&expected_rows);
@@ -1027,10 +984,8 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
     })
     .await
     .expect("join seed writes");
-
     sync_all_nodes(&nodes);
     wait_for_range_lsn_convergence(&nodes, "orders", 1, 10).await;
-
     let leader_coord = Arc::clone(&find_leader(&nodes).coordinator);
     let (owner_a, epoch_0) = range_owner_and_epoch(&leader_coord, "orders", 1);
     let owner_b = nodes
@@ -1039,8 +994,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
         .expect("distinct target owner node")
         .node_id
         .clone();
-
-    // Start continuous concurrent writer streaming across all 3 regional nodes.
     let stop_writer = Arc::new(AtomicBool::new(false));
     let committed_live = Arc::new(AtomicU64::new(0));
     let writer_stop = Arc::clone(&stop_writer);
@@ -1048,7 +1001,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
     let writer_journal = Arc::clone(&client_journal);
     let writer_expected = Arc::clone(&expected_rows);
     let writer_runtimes: Vec<RedDBRuntime> = nodes.iter().map(|n| n.runtime.clone()).collect();
-
     let writer_task = tokio::task::spawn_blocking(move || {
         let mut next_id = 1_000i64;
         while !writer_stop.load(Ordering::Acquire) {
@@ -1062,7 +1014,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
                 "INSERT INTO orders (id, region, amount, label) \
                  VALUES ({id}, '{region}', {amount}, '{label}')"
             );
-
             let mut acknowledged = false;
             for attempt in 0..80usize {
                 let rt = &writer_runtimes[(idx + attempt) % writer_runtimes.len()];
@@ -1107,8 +1058,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
             std::thread::sleep(Duration::from_millis(10));
         }
     });
-
-    // Wait for active writes to stream before triggering migration #1 (`owner_a -> owner_b`).
     let pre_deadline = Instant::now() + Duration::from_secs(10);
     while committed_live.load(Ordering::Acquire) < 5 {
         assert!(
@@ -1117,7 +1066,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-
     let moved_ab = transfer_range_with_retry(&leader_coord, "orders", 1, &owner_b).await;
     assert_eq!(
         moved_ab.owner_id, owner_b,
@@ -1130,8 +1078,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
     );
     let epoch_1 =
         wait_for_range_owner_convergence(&nodes, "orders", 1, &owner_b, epoch_0 + 1).await;
-
-    // Keep streaming concurrent writes under `owner_b` before migrating BACK `owner_b -> owner_a`.
     let count_after_ab = committed_live.load(Ordering::Acquire);
     let mid_deadline = Instant::now() + Duration::from_secs(12);
     while committed_live.load(Ordering::Acquire) < count_after_ab + 8 {
@@ -1141,7 +1087,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-
     let moved_ba = transfer_range_with_retry(&leader_coord, "orders", 1, &owner_a).await;
     assert_eq!(
         moved_ba.owner_id, owner_a,
@@ -1155,8 +1100,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
     let epoch_2 =
         wait_for_range_owner_convergence(&nodes, "orders", 1, &owner_a, epoch_1 + 1).await;
     assert!(epoch_2 > epoch_1 && epoch_1 > epoch_0);
-
-    // Continue writing briefly after transferring back, then stop and join writer cleanly.
     let count_after_ba = committed_live.load(Ordering::Acquire);
     let post_deadline = Instant::now() + Duration::from_secs(12);
     while committed_live.load(Ordering::Acquire) < count_after_ba + 8 {
@@ -1166,10 +1109,8 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-
     stop_writer.store(true, Ordering::Release);
     writer_task.await.expect("join concurrent writer task");
-
     let final_journal = client_journal.lock().expect("lock final journal").clone();
     let final_expected = expected_rows.lock().expect("lock final expected").clone();
     assert!(
@@ -1177,8 +1118,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
         "expected >= 31 acknowledged rows across seed + both transfers, got {}",
         final_journal.len()
     );
-
-    // Wait for all 3 replicas to apply through the current owner's committed LSN.
     let owner_node = nodes
         .iter()
         .find(|n| n.node_id == owner_a)
@@ -1191,8 +1130,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
     );
     wait_for_range_lsn_convergence(&nodes, "orders", 1, settled_lsn).await;
     wait_for_data_ready(&nodes).await;
-
-    // Verify 100% live query parity across all 3 nodes.
     let mut live_sets = Vec::with_capacity(nodes.len());
     for node in &nodes {
         let rt = node.runtime.clone();
@@ -1215,8 +1152,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
             live_sets[0].0
         );
     }
-
-    // Release all runtimes/coordinators cleanly before reopening all 3 persistent disks on Windows.
     let node_disks: Vec<(String, PathBuf)> = nodes
         .iter()
         .map(|n| (n.node_id.clone(), n.db_path.clone()))
@@ -1225,7 +1160,6 @@ async fn step7_live_transfer_range_preserves_concurrent_writes_and_supports_tran
     for node in nodes {
         node.kill_and_release().await;
     }
-
     reopen_and_verify_all_persistent_disks(&node_disks, &final_journal, &final_expected).await;
 }
 
@@ -1242,7 +1176,6 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
         5_000,
     )
     .await;
-
     let mut journal_ids = BTreeSet::<i64>::new();
     let mut expected_rows = BTreeMap::<i64, OrderRow>::new();
     let mut seed_sqls = Vec::with_capacity(12);
@@ -1257,7 +1190,6 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
              VALUES ({id}, '{region}', {amount}, '{label}')"
         ));
     }
-
     let rt_seed = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1271,14 +1203,10 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
     })
     .await
     .expect("join seed writes");
-
     sync_all_nodes(&nodes);
     wait_for_range_lsn_convergence(&nodes, "orders", 1, 12).await;
-
     let (source_owner, original_epoch) =
         range_owner_and_epoch(&find_leader(&nodes).coordinator, "orders", 1);
-
-    // Choose a non-owner target node (prefer non-leader so control plane stays steady) and kill it.
     let target_idx = nodes
         .iter()
         .position(|n| n.node_id != source_owner && !n.supervisor.is_control_leader())
@@ -1289,11 +1217,7 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
     let target_port = killed_target.grpc_port;
     let target_path = killed_target.db_path.clone();
     killed_target.kill_and_release().await;
-
     wait_for_cluster_ready(&nodes, 1).await;
-
-    // Commit 2 quorum writes while `target_id` is down so source LSN strictly advances past
-    // `target_id`'s last watermark, forcing `rebalance_range_online` to dial `target_id`.
     let source_rt_pre = nodes
         .iter()
         .find(|n| n.node_id == source_owner)
@@ -1319,15 +1243,12 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
     })
     .await
     .expect("join pre-abort writes");
-
     let leader_coord = Arc::clone(&find_leader(&nodes).coordinator);
     assert_eq!(
         range_owner_and_epoch(&leader_coord, "orders", 1),
         (source_owner.clone(), original_epoch),
         "ownership must remain on {source_owner} at epoch {original_epoch} before aborted transfer"
     );
-
-    // Invoke transfer toward the killed target: must fail closed cleanly before cutover.
     let abort_err = leader_coord
         .rebalance_range_online("orders", 1, &target_id)
         .await
@@ -1336,8 +1257,6 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
         !abort_err.to_string().is_empty(),
         "aborted transfer error must include diagnostic message"
     );
-
-    // Verify ownership and epoch are untouched on all surviving nodes.
     sync_all_nodes(&nodes);
     for node in &nodes {
         assert_eq!(
@@ -1347,8 +1266,6 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
             node.node_id
         );
     }
-
-    // Source owner must immediately accept new writes at the original epoch without stalling.
     let source_rt_post = nodes
         .iter()
         .find(|n| n.node_id == source_owner)
@@ -1380,15 +1297,12 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
     .await
     .expect("source owner writes must not stall or deadlock after transfer abort")
     .expect("join post-abort source writes");
-
     assert_eq!(
         range_owner_and_epoch(&leader_coord, "orders", 1),
         (source_owner.clone(), original_epoch),
         "post-abort writes must commit at the original ownership epoch {original_epoch}"
     );
     drop(leader_coord);
-
-    // Restart the killed target node on its exact persistent disk path and gRPC port.
     let listener = bind_tcp_with_retry(target_port).await;
     let restarted = boot_single_node(NodeBootParams {
         cluster_id: "step7-abort-target-kill-cluster".to_owned(),
@@ -1408,12 +1322,9 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
     })
     .await;
     nodes.push(restarted);
-
     wait_for_cluster_ready(&nodes, 2).await;
     wait_for_data_ready(&nodes).await;
     sync_all_nodes(&nodes);
-
-    // Subsequent transfer toward the restarted target must succeed cleanly with epoch bump.
     let recovery_leader = Arc::clone(&find_leader(&nodes).coordinator);
     let moved = transfer_range_with_retry(&recovery_leader, "orders", 1, &target_id).await;
     assert_eq!(
@@ -1427,8 +1338,6 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
     );
     let _ =
         wait_for_range_owner_convergence(&nodes, "orders", 1, &target_id, original_epoch + 1).await;
-
-    // Commit post-migration writes served by the restarted target as new owner.
     let target_rt = nodes
         .iter()
         .find(|n| n.node_id == target_id)
@@ -1454,7 +1363,6 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
     })
     .await
     .expect("join post-recovery writes");
-
     let new_owner_lsn = nodes
         .iter()
         .find(|n| n.node_id == target_id)
@@ -1463,7 +1371,6 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
         .local_range_applied_lsn("orders", 1);
     wait_for_range_lsn_convergence(&nodes, "orders", 1, new_owner_lsn).await;
     wait_for_data_ready(&nodes).await;
-
     for node in &nodes {
         let rt = node.runtime.clone();
         let node_id = node.node_id.clone();
@@ -1477,7 +1384,6 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
             &format!("post-recovery live node {node_id}"),
         );
     }
-
     let node_disks: Vec<(String, PathBuf)> = nodes
         .iter()
         .map(|n| (n.node_id.clone(), n.db_path.clone()))
@@ -1486,7 +1392,6 @@ async fn step7_transfer_range_abort_before_cutover_on_target_kill_leaves_source_
     for node in nodes {
         node.kill_and_release().await;
     }
-
     reopen_and_verify_all_persistent_disks(&node_disks, &journal_ids, &expected_rows).await;
 }
 
@@ -1503,8 +1408,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         10_000,
     )
     .await;
-
-    // Create two collections (`orders` and `sessions`) so collection filtering is exercised live.
     let rt0 = nodes[0].runtime.clone();
     tokio::task::spawn_blocking(move || {
         exec_sql(
@@ -1521,9 +1424,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
     .await
     .expect("join DDL creation");
     sync_all_nodes(&nodes);
-
-    // Execute real cross-region writes and reads across all 3 regional nodes so passive RTT
-    // and demand telemetry populate organically without active probe RPCs.
     let runtimes: Vec<RedDBRuntime> = nodes.iter().map(|n| n.runtime.clone()).collect();
     tokio::task::spawn_blocking(move || {
         for id in 1..=18i64 {
@@ -1572,8 +1472,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
     })
     .await
     .expect("join cross-region traffic");
-
-    // Trigger real supervisor heartbeats and wait for passive RTT samples to all remote regions.
     let leader = find_leader(&nodes);
     let rtt_deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -1595,7 +1493,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
-
     let now_ms = now_epoch_ms();
     leader.coordinator.sync_passive_rtt_from_supervisor(now_ms);
     let direct_rtt_json = leader
@@ -1603,7 +1500,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         .placement_telemetry()
         .rtt_snapshot_json(now_ms);
     assert_rtt_snapshot_non_empty(&direct_rtt_json, "coordinator.placement_telemetry");
-
     sync_all_nodes(&nodes);
     let orders_coll = CollectionId::new("orders").expect("orders coll");
     let sessions_coll = CollectionId::new("sessions").expect("sessions coll");
@@ -1617,8 +1513,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         total_catalog_ranges >= orders_range_count + sessions_range_count,
         "catalog must include both orders and sessions ranges"
     );
-
-    // Snapshot ownership across all 3 nodes BEFORE querying placement advice via HTTP.
     let ownership_before: Vec<(String, OwnershipSnapshot)> = nodes
         .iter()
         .map(|n| {
@@ -1628,9 +1522,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
             )
         })
         .collect();
-
-    // Query canonical v1 endpoint (unfiltered + filtered), alias, and nonexistent collection
-    // using `serve_one_on` per request.
     let leader_rt = leader.runtime.clone();
     let unfiltered = http_get_json(leader_rt.clone(), "/v1/ops/cluster/placement/advice").await;
     assert_advice_payload_contract(
@@ -1640,7 +1531,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         3,
         "GET /v1/ops/cluster/placement/advice",
     );
-
     let orders_filtered = http_get_json(
         leader_rt.clone(),
         "/v1/ops/cluster/placement/advice?collection=orders",
@@ -1653,7 +1543,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         3,
         "GET /v1/ops/cluster/placement/advice?collection=orders",
     );
-
     let alias_filtered = http_get_json(
         leader_rt.clone(),
         "/cluster/placement/advice?collection=orders",
@@ -1666,7 +1555,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         3,
         "GET /cluster/placement/advice?collection=orders",
     );
-
     let missing_filtered = http_get_json(
         leader_rt.clone(),
         "/v1/ops/cluster/placement/advice?collection=nonexistent",
@@ -1679,8 +1567,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         3,
         "GET /v1/ops/cluster/placement/advice?collection=nonexistent",
     );
-
-    // Cross-check direct coordinator API matches the HTTP dry-run contract.
     let direct_advice = leader
         .coordinator
         .build_placement_advice_json(Some("orders"), now_epoch_ms());
@@ -1691,8 +1577,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         3,
         "coordinator.build_placement_advice_json(orders)",
     );
-
-    // Verify querying placement advice NEVER mutates ownership, replicas, or epochs.
     sync_all_nodes(&nodes);
     let ownership_after: Vec<(String, OwnershipSnapshot)> = nodes
         .iter()
@@ -1707,7 +1591,6 @@ async fn step7_placement_advice_http_endpoint_reports_passive_rtt_demand_and_dry
         ownership_after, ownership_before,
         "dry-run placement advice queries must leave range ownership and epochs 100% unchanged"
     );
-
     drop(leader_rt);
     for node in nodes {
         node.kill_and_release().await;

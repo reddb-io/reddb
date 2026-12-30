@@ -28,11 +28,11 @@ fn post(server: &RedDBServer, path: &str, token: Option<&str>, body: Value) -> (
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
-        let mut response = request.send(body.to_string()).expect("HTTP request");
+        let mut response = request.send(body.to_string()).expect("");
         let status = response.status().as_u16();
         let body = response.body_mut().read_to_string().unwrap();
-        edge.join().unwrap().expect("serve HTTP request");
-        (status, serde_json::from_str(&body).expect("JSON response"))
+        edge.join().unwrap().expect("");
+        (status, serde_json::from_str(&body).expect(""))
     })
 }
 
@@ -45,7 +45,7 @@ fn login(server: &RedDBServer, tenant: &str, name: &str) -> String {
             "tenant_id": tenant, "username": name, "password": "fixture-password"
         }),
     );
-    assert_eq!(status, 200, "login for {tenant}.{name}");
+    assert_eq!(status, 200);
     assert_eq!(result["tenant_id"], tenant);
     result["token"].as_str().unwrap().to_owned()
 }
@@ -112,7 +112,7 @@ fn assert_read_only_redwire(rt: RedDBRuntime, token: String) {
             assert_eq!(sources.as_array().unwrap().len(), 1);
             let payload: Value =
                 serde_json::from_str(sources[0]["payload"].as_str().unwrap()).unwrap();
-            assert_eq!(payload["payload"]["marker"], "A_CURRENT", "{payload}");
+            assert_eq!(payload["payload"]["marker"], "A_CURRENT");
             for (_, value) in &ask.rows[0] {
                 let value = value.to_string();
                 assert!(["A_PREVIOUS", "B_CURRENT", "C_CURRENT", "audit_archive"]
@@ -132,7 +132,7 @@ fn observed_rows(request: &str, tool_id: &str) -> Vec<Value> {
         .unwrap()
         .iter()
         .find(|message| message["role"] == "tool" && message["tool_call_id"] == tool_id)
-        .expect("tool result in planner request");
+        .expect("");
     let result: Value = serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
     let observation: Value = serde_json::from_str(result["output"].as_str().unwrap()).unwrap();
     observation["rows"].as_array().unwrap().clone()
@@ -147,18 +147,14 @@ fn assert_turn(
     archive_visible: bool,
 ) -> String {
     let (status, select) = post(server, "/query", Some(token), json!({"query": SQL}));
-    assert_eq!(status, 200, "{select}");
+    assert_eq!(status, 200);
     let actual: Vec<_> = select["result"]["records"]
         .as_array()
         .unwrap()
         .iter()
         .map(|row| row["values"]["marker"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        actual, expected,
-        "ordinary SELECT under the caller's credential"
-    );
-
+    assert_eq!(actual, expected);
     let start = stub.chat_bodies().len();
     let question = if thread == "new" { FIRST } else { FOLLOW_UP };
     let (status, ask) = post(
@@ -167,8 +163,8 @@ fn assert_turn(
         Some(token),
         json!({"question": question, "thread": thread}),
     );
-    assert_eq!(status, 200, "{ask}");
-    assert_eq!(ask["final_query"], SQL, "{ask}");
+    assert_eq!(status, 200);
+    assert_eq!(ask["final_query"], SQL);
     let sources = ask["sources_flat"].as_array().unwrap();
     let cited: Vec<String> = sources
         .iter()
@@ -177,10 +173,7 @@ fn assert_turn(
             row["marker"].as_str().unwrap().to_owned()
         })
         .collect();
-    assert_eq!(
-        cited, actual,
-        "ASK must ground its answer in the same rows as SELECT"
-    );
+    assert_eq!(cited, actual);
     assert_eq!(ask["citations"][0]["urn"], sources[0]["urn"]);
     let steps: Vec<_> = ask["reasoning"]["steps"]
         .as_array()
@@ -198,10 +191,9 @@ fn assert_turn(
             "reddb_final_query"
         ]
     );
-
     let calls = stub.chat_bodies();
     let calls = &calls[start..];
-    assert_eq!(calls.len(), 6, "five tools and synthesis");
+    assert_eq!(calls.len(), 6);
     let initial: Value = serde_json::from_str(&calls[0]).unwrap();
     let mut advertised: Vec<_> = initial["tools"]
         .as_array()
@@ -212,20 +204,13 @@ fn assert_turn(
     let mut exercised = steps;
     advertised.sort_unstable();
     exercised.sort_unstable();
-    assert_eq!(
-        advertised, exercised,
-        "every tool advertised by ASK needs policy coverage"
-    );
+    assert_eq!(advertised, exercised);
     if thread != "new" {
         assert!(calls[0].contains(FIRST) && calls[0].contains(FOLLOW_UP));
     }
     let catalog = observed_rows(&calls[1], "reddb_catalog");
     let reports = catalog.iter().find(|row| row["name"] == "reports").unwrap();
-    assert_eq!(
-        reports["entities"],
-        expected.len(),
-        "catalog count must respect RLS"
-    );
+    assert_eq!(reports["entities"], expected.len());
     assert_eq!(
         catalog.iter().any(|r| r["name"] == "audit_archive"),
         archive_visible
@@ -252,31 +237,16 @@ fn assert_turn(
     assert_eq!(markers, expected);
     for marker in MARKERS {
         if expected.contains(&marker) {
-            assert!(
-                calls[5].contains(marker),
-                "missing authorized synthesis row {marker}"
-            );
+            assert!(calls[5].contains(marker));
         } else {
-            assert!(
-                !ask.to_string().contains(marker),
-                "unauthorized HTTP evidence: {marker}"
-            );
-            assert!(
-                calls.iter().all(|body| !body.contains(marker)),
-                "unauthorized model input: {marker}"
-            );
+            assert!(!ask.to_string().contains(marker));
+            assert!(calls.iter().all(|body| !body.contains(marker)));
         }
     }
     if !archive_visible {
         for hidden in ["audit_archive", "review_note", "REVIEW_FIXTURE_ONLY"] {
-            assert!(
-                calls.iter().all(|body| !body.contains(hidden)),
-                "unauthorized model input: {hidden}"
-            );
-            assert!(
-                !ask.to_string().contains(hidden),
-                "unauthorized HTTP evidence: {hidden}"
-            );
+            assert!(calls.iter().all(|body| !body.contains(hidden)));
+            assert!(!ask.to_string().contains(hidden));
         }
     }
     ask["continuation"].as_str().unwrap().to_owned()
@@ -358,16 +328,15 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
     let other = login(&server, "other", "alice");
     let review_query = json!({"query": "SELECT review_note FROM reports"});
     let (status, denied) = post(&server, "/query", Some(&alice), review_query.clone());
-    assert!((400..500).contains(&status), "{denied}");
+    assert!((400..500).contains(&status));
     assert!(!denied.to_string().contains("REVIEW_FIXTURE_ONLY"));
     let (status, allowed) = post(&server, "/query", Some(&bob), review_query);
-    assert_eq!(status, 200, "{allowed}");
+    assert_eq!(status, 200);
     assert_eq!(
         allowed["result"]["records"][0]["values"]["review_note"],
         "REVIEW_FIXTURE_ONLY"
     );
     let continuation = assert_turn(&server, &stub, &alice, "new", &MARKERS[..2], false);
-
     let before = stub.request_count();
     for foreign in [&bob, &other] {
         let (status, body) = post(
@@ -376,20 +345,15 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
             Some(foreign),
             json!({"question": FOLLOW_UP, "thread": continuation}),
         );
-        assert!((400..500).contains(&status), "{status} {body}");
+        assert!((400..500).contains(&status));
         assert!(body.to_string().contains("conversation unavailable"));
         assert!(MARKERS
             .iter()
             .all(|marker| !body.to_string().contains(marker)));
     }
-    assert_eq!(
-        stub.request_count(),
-        before,
-        "foreign threads must stop before the provider"
-    );
+    assert_eq!(stub.request_count(), before);
     assert_turn(&server, &stub, &bob, "new", &MARKERS[2..3], true);
     assert_turn(&server, &stub, &other, "new", &MARKERS[3..4], true);
-
     exec(&rt, "DROP POLICY previous_report ON reports");
     assert_turn(&server, &stub, &alice, &continuation, &MARKERS[..1], false);
     let start = stub.chat_bodies().len();
@@ -408,9 +372,9 @@ fn ask_tools_follow_the_authenticated_tenant_and_policies_on_every_turn() {
         Some(&alice),
         json!({"query": "ASK 'Which reports can I see?' STRICT OFF"}),
     );
-    assert_eq!(status, 200, "{empty}");
+    assert_eq!(status, 200);
     let row = &empty["result"]["records"][0];
-    assert_eq!(row["final_query"], SQL, "{row}");
+    assert_eq!(row["final_query"], SQL);
     assert_eq!(row["sources_flat"], json!([]));
     assert_eq!(row["citations"], json!([]));
     let calls = stub.chat_bodies();

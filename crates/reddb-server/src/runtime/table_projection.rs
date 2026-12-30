@@ -1,5 +1,6 @@
 use super::*;
 use crate::physical::CollectionContract;
+use crate::replication::ReplicationRole;
 use crate::storage::engine::{page::CONTENT_SIZE, PageLocation};
 use crate::storage::query::batch::{column_batch_from_block, ColumnVector, BATCH_SIZE};
 use crate::storage::unified::column_block::{write_column_block, ColumnInput};
@@ -120,13 +121,11 @@ pub(super) fn eligible(rt: &RedDBRuntime, c: &CollectionContract, rows: usize) -
         && options.supports_sql_projection()
         && matches!(
             (rt.replication_role(), &options.replication.role),
-            (
-                crate::replication::ReplicationRole::Standalone,
-                crate::replication::ReplicationRole::Standalone
-            ) | (
-                crate::replication::ReplicationRole::Replica { .. },
-                crate::replication::ReplicationRole::Replica { .. }
-            )
+            (ReplicationRole::Standalone, ReplicationRole::Standalone)
+                | (
+                    ReplicationRole::Replica { .. },
+                    ReplicationRole::Replica { .. }
+                )
         )
         && c.declared_model == crate::catalog::CollectionModel::TABLE
         && !c.declared_columns.is_empty()
@@ -162,14 +161,12 @@ impl Manifest {
         let manifest = Self::stored(db, &c.name)?;
         (manifest.source == identity && manifest.rows == manager.count()).then_some(manifest)
     }
-
     fn stored(db: &RedDB, name: &str) -> Option<Self> {
         let Value::Text(record) = db.store().try_get_storage_metadata(&key(name)).ok()?? else {
             return None;
         };
         Self::decode(&record)
     }
-
     fn decode(record: &str) -> Option<Self> {
         if record.len() > MAX_MANIFEST_BYTES {
             return None;
@@ -193,19 +190,16 @@ impl ProjectionFrame {
         (self.page != 0 && self.len as usize <= MAX_FRAME_BYTES)
             .then(|| PageLocation::new(self.page, 0, self.len))
     }
-
     pub fn pages(&self) -> usize {
         (self.len as usize).div_ceil(CONTENT_SIZE)
     }
     pub fn bytes(&self) -> usize {
         self.len as usize
     }
-
     pub fn read(&self, db: &RedDB, col: &Column, rows: usize) -> Option<(Vec<i64>, Vec<i64>)> {
         let bytes = db.read_column_block_page(self.location()?).ok()??;
         self.decode(&bytes, col, rows)
     }
-
     fn decode(&self, bytes: &[u8], col: &Column, rows: usize) -> Option<(Vec<i64>, Vec<i64>)> {
         if blake3::hash(bytes).to_hex().as_str() != self.hash {
             return None;
@@ -252,11 +246,9 @@ impl Unwritten {
         self.frames.push((column, frame));
         self.blocks.push(block);
     }
-
     fn is_full(&self) -> bool {
         self.blocks.len() >= WRITE_GROUP || self.bytes >= WRITE_GROUP_BYTES
     }
-
     fn write(
         &mut self,
         pages: &mut BlockPages<'_>,
@@ -305,7 +297,6 @@ impl Buffer {
         self.valid.extend_from_slice(&valid.to_le_bytes());
         Some(())
     }
-
     fn emit(&mut self, col: &mut Column) -> Option<Vec<u8>> {
         let (min, max) = self.range.take().unwrap_or_default();
         let bytes = write_column_block(
@@ -667,7 +658,6 @@ impl Manifest {
         }
         Some(unwritten)
     }
-
     fn borrow_frames(&mut self, old: &Manifest, group: usize) {
         for (column, prior) in self.columns.iter_mut().zip(&old.columns) {
             let mut frame = prior.frames[group].clone();
@@ -675,7 +665,6 @@ impl Manifest {
             column.frames.push(frame);
         }
     }
-
     fn include_writer(&mut self, xid: u64) {
         if xid != 0 {
             let (lo, hi) = self.writers.get_or_insert((xid, xid));
@@ -683,7 +672,6 @@ impl Manifest {
             *hi = (*hi).max(xid);
         }
     }
-
     fn decode_pending(
         &mut self,
         manager: &SegmentManager,

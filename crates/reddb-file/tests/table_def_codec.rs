@@ -14,7 +14,6 @@ fn fixture_corpus() -> Vec<(TableDef, &'static str)> {
         indexes: vec![],
         constraints: vec![],
     };
-
     let complex = TableDef {
         name: "embeddings".into(),
         version: 1,
@@ -70,7 +69,6 @@ fn fixture_corpus() -> Vec<(TableDef, &'static str)> {
             },
         ],
     };
-
     vec![
         (
             empty,

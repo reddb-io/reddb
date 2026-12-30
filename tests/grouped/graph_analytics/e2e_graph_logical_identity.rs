@@ -19,7 +19,7 @@ fn fixture(runtime: &RedDBRuntime) -> u64 {
     ] { execute(runtime, query); }
     VcsUseCases::new(runtime)
         .set_versioned("links", true)
-        .expect("versioning");
+        .expect("");
     physical_bob(runtime)
 }
 
@@ -28,7 +28,7 @@ fn physical_bob(runtime: &RedDBRuntime) -> u64 {
         .db()
         .store()
         .get_collection("links")
-        .expect("links")
+        .expect("")
         .query_all(|entity| {
             matches!(&entity.kind, EntityKind::GraphNode(node) if node.label == "bob")
                 && entity.xmax == 0
@@ -42,12 +42,7 @@ fn assert_path(runtime: &RedDBRuntime, edge: &str, score: Option<i64>, rid: u64)
         "MATCH (a)-[e:{edge}]->(b) RETURN b.score AS score, b.id AS rid, e.visible AS visible"
     );
     let result = runtime.exec(&query);
-    assert_eq!(
-        result.result.records.len(),
-        usize::from(score.is_some()),
-        "{query}: {:?}",
-        result.result.records
-    );
+    assert_eq!(result.result.records.len(), usize::from(score.is_some()));
     if let Some(score) = score {
         let row = &result.result.records[0];
         assert_eq!(row.get("score"), Some(&Value::Integer(score)));
@@ -59,16 +54,16 @@ fn assert_path(runtime: &RedDBRuntime, edge: &str, score: Option<i64>, rid: u64)
 #[test]
 fn versioned_paths_survive_savepoint_commit_delete_and_rollback() {
     for sealed in [false, true] {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::in_memory().expect("");
         let rid = fixture(&runtime);
         if sealed {
             runtime
                 .db()
                 .store()
                 .get_collection("links")
-                .expect("links")
+                .expect("")
                 .force_seal()
-                .expect("seal");
+                .expect("");
         }
         execute(&runtime, "BEGIN");
         execute(
@@ -107,11 +102,11 @@ fn versioned_paths_survive_savepoint_commit_delete_and_rollback() {
 
 #[test]
 fn versioned_paths_resolve_intermediate_endpoints_after_reopen() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("graph.rdb");
     let rid;
     {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         rid = fixture(&runtime);
         execute(
             &runtime,
@@ -129,7 +124,7 @@ fn versioned_paths_resolve_intermediate_endpoints_after_reopen() {
             assert_path(&runtime, edge, Some(3), rid);
         }
     }
-    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("reopen");
+    let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     execute(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
     for edge in ["step", "legacy", "later"] {
         assert_path(&runtime, edge, Some(3), rid);
@@ -143,7 +138,7 @@ fn versioned_paths_resolve_intermediate_endpoints_after_reopen() {
     let error = runtime.exec_err(
         "INSERT INTO links EDGE (label, from_rid, to_rid) VALUES ('ambiguous', 'alice', 'bob')",
     );
-    assert!(error.to_string().contains("ambiguous label"), "{error}");
+    assert!(error.to_string().contains("ambiguous label"));
 }
 
 #[test]
@@ -155,7 +150,7 @@ fn versioned_paths_keep_reader_snapshot_during_concurrent_commit() {
         }
     }
     let _scope = ConnectionScope;
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     set_current_connection_id(73001);
     let rid = fixture(&runtime);
     execute(&runtime, "BEGIN");
@@ -179,7 +174,7 @@ fn versioned_paths_keep_reader_snapshot_during_concurrent_commit() {
 
 #[test]
 fn versioned_endpoint_aliases_do_not_bypass_node_or_edge_rls() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let rid = fixture(&runtime);
     execute(
         &runtime,
@@ -217,13 +212,12 @@ fn assert_stored_node(runtime: &RedDBRuntime, rid: u64, score: Option<i64>) {
     let rows = runtime.exec("SELECT node_key FROM bookmarks");
     assert_eq!(rows.result.records.len(), 1);
     let Some(Value::NodeRef(stored)) = rows.result.records[0].get("node_key") else {
-        panic!("expected one typed NODEREF");
+        panic!();
     };
     assert_eq!(stored, &rid.to_string());
-
     let target = runtime.execute_query(&format!("GRAPH PROPERTIES '{stored}'"));
     if let Some(score) = score {
-        let result = target.expect("visible target");
+        let result = target.expect("");
         assert_eq!(result.result.records.len(), 1);
         let node = &result.result.records[0];
         assert_eq!(node.get("node_id"), Some(&Value::text(stored.as_str())));
@@ -237,10 +231,10 @@ fn assert_stored_node(runtime: &RedDBRuntime, rid: u64, score: Option<i64>) {
 
 #[test]
 fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("links.rdb");
     let open = || {
-        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("open");
+        let runtime = RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
         execute(&runtime, "SET CONFIG runtime.result_cache.enabled = false");
         runtime
     };
@@ -255,7 +249,6 @@ fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
         &format!("INSERT INTO bookmarks (node_key) VALUES (CAST('{rid}' AS NODEREF))"),
     );
     assert_stored_node(&runtime, rid, Some(1));
-
     execute(&runtime, "BEGIN");
     execute(&runtime, "UPDATE links NODES SET score=2 WHERE label='bob'");
     assert_ne!(physical_bob(&runtime), rid);
@@ -268,7 +261,6 @@ fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
     execute(&runtime, "COMMIT");
     assert_stored_node(&runtime, rid, Some(2));
     drop(runtime);
-
     let runtime = open();
     assert_stored_node(&runtime, rid, Some(2));
     let delete = "DELETE FROM links WHERE label='bob'";
@@ -282,7 +274,6 @@ fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
     execute(&runtime, "COMMIT");
     assert_stored_node(&runtime, rid, None);
     drop(runtime);
-
     let runtime = open();
     assert_stored_node(&runtime, rid, None);
     execute(
@@ -292,7 +283,7 @@ fn stored_noderef_tracks_logical_id_across_rollback_delete_and_reopen() {
     let replacement = runtime.exec("GRAPH PROPERTIES 'bob'");
     assert_eq!(replacement.result.records.len(), 1);
     let node = &replacement.result.records[0];
-    let id = node.get("node_id").and_then(Value::as_text).expect("id");
+    let id = node.get("node_id").and_then(Value::as_text).expect("");
     assert_ne!(id, rid.to_string());
     assert_eq!(node.get("score"), Some(&Value::Integer(9)));
     assert_stored_node(&runtime, rid, None);

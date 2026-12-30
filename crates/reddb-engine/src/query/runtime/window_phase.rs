@@ -51,9 +51,10 @@ pub fn apply_with_host<H: WindowHost>(
         else {
             continue;
         };
-        if !window_projection_depth_allowed(projection) {
-            return Err(host.query_error("window projection exceeds nesting limit".into()));
-        }
+        crate::bail_if!(
+            !window_projection_depth_allowed(projection),
+            host.query_error("window projection exceeds nesting limit".into())
+        );
         let label = projection_name(projection);
         let sensitive = records
             .iter()
@@ -156,7 +157,6 @@ fn compute_window_column<H: WindowHost>(
                 .collect::<Result<Vec<_>, H::Error>>()
         })
         .collect::<Result<Vec<_>, H::Error>>()?;
-
     let order_keys: Vec<Vec<CanonicalKey>> = records
         .iter()
         .map(|rec| {
@@ -183,13 +183,11 @@ fn compute_window_column<H: WindowHost>(
         }
         groups.entry(key).or_default().push(i);
     }
-
     let order_dirs: Vec<(bool, bool)> = window
         .order_by
         .iter()
         .map(|o| (o.ascending, o.nulls_first))
         .collect();
-
     for indices in groups.values_mut() {
         indices.sort_by(|&a, &b| {
             for (dim, (asc, nulls_first)) in order_dirs.iter().enumerate() {
@@ -203,7 +201,6 @@ fn compute_window_column<H: WindowHost>(
             Ordering::Equal
         });
     }
-
     let mut results: Vec<Value> = vec![Value::Null; row_count];
     let agg_src_values: Vec<Value> =
         if matches!(upper.as_str(), "SUM" | "AVG" | "MIN" | "MAX" | "COUNT") {
@@ -228,7 +225,6 @@ fn compute_window_column<H: WindowHost>(
             Vec::new()
         };
     let agg_counts_all_rows = matches!(args.first(), None | Some(Projection::All));
-
     let (lag_lead_offset, lag_lead_default, lag_lead_src_values) =
         if matches!(upper.as_str(), "LAG" | "LEAD") {
             let src_proj = args.first().ok_or_else(|| {
@@ -241,7 +237,6 @@ fn compute_window_column<H: WindowHost>(
                     "{upper} source argument is not a supported expression"
                 ))
             })?;
-
             let offset = if let Some(arg) = args.get(1) {
                 match eval_projection_constant(host, 0, arg, &records[0])? {
                     Some(Value::Integer(v) | Value::BigInt(v)) if v < 0 => {
@@ -260,12 +255,10 @@ fn compute_window_column<H: WindowHost>(
             } else {
                 1
             };
-
             let default = match args.get(2) {
                 Some(arg) => eval_projection_constant(host, 0, arg, &records[0])?,
                 None => None,
             };
-
             let src_values: Vec<Value> = records
                 .iter()
                 .map(|rec| {
@@ -273,12 +266,10 @@ fn compute_window_column<H: WindowHost>(
                         .map(|value| value.unwrap_or(Value::Null))
                 })
                 .collect::<Result<Vec<_>, H::Error>>()?;
-
             (offset, default, src_values)
         } else {
             (0, None, Vec::new())
         };
-
     for key in &group_order {
         let partition_indices = groups.get(key).expect("partition exists");
         match upper.as_str() {
@@ -375,7 +366,6 @@ fn compute_window_column<H: WindowHost>(
             }
         }
     }
-
     for (idx, value) in results.into_iter().enumerate() {
         records[idx].set(out_col, value);
     }
@@ -391,19 +381,14 @@ fn frame_bounds<H: WindowHost>(
     has_order: bool,
 ) -> Result<(usize, usize), H::Error> {
     let last = partition_indices.len() - 1;
-    let frame = match frame {
-        None => {
-            return if has_order {
-                Ok((0, range_current_row_end(pos, partition_indices, order_keys)))
-            } else {
-                Ok((0, last))
-            };
-        }
-        Some(f) => f,
+    let Some(frame) = frame else {
+        return if has_order {
+            Ok((0, range_current_row_end(pos, partition_indices, order_keys)))
+        } else {
+            Ok((0, last))
+        };
     };
-
     let end_bound = frame.end.clone().unwrap_or(WindowFrameBound::CurrentRow);
-
     match (frame.unit, &frame.start, &end_bound) {
         (
             WindowFrameUnit::Range,

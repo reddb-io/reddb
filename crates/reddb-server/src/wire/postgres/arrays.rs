@@ -156,7 +156,6 @@ pub(super) fn decode_array(
         _ => Err(format!("unsupported PG parameter format code {format}")),
     }
 }
-
 fn read_i32(bytes: &mut &[u8]) -> Result<i32, String> {
     let (word, rest) = bytes
         .split_first_chunk::<4>()
@@ -164,7 +163,6 @@ fn read_i32(bytes: &mut &[u8]) -> Result<i32, String> {
     *bytes = rest;
     Ok(i32::from_be_bytes(*word))
 }
-
 fn decode_binary_array(element_oid: u32, mut bytes: &[u8]) -> Result<Vec<Value>, String> {
     let dimensions = read_i32(&mut bytes)?;
     let flags = read_i32(&mut bytes)?;
@@ -203,7 +201,6 @@ fn decode_binary_array(element_oid: u32, mut bytes: &[u8]) -> Result<Vec<Value>,
     }
     Ok(values)
 }
-
 fn decode_text_array(element_oid: u32, text: &str) -> Result<Vec<Value>, String> {
     let text = text.trim();
     let (text, declared_len) = if let Some(bounds) = text.strip_prefix('[') {
@@ -291,11 +288,9 @@ fn decode_text_array(element_oid: u32, text: &str) -> Result<Vec<Value>, String>
     }
     Ok(values)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn text_array_distinguishes_null_and_preserves_quoted_characters() {
         let decoded =
@@ -320,7 +315,7 @@ mod tests {
             "[0:2]={one}",
             r#"{"a}"#,
         ] {
-            assert!(decode_text_array(25, invalid).is_err(), "{invalid}");
+            assert!(decode_text_array(25, invalid).is_err());
         }
     }
 

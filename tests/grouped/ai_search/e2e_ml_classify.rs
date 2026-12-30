@@ -33,7 +33,6 @@ fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
         });
     }
     model.fit(&examples);
-
     let db = rt.db();
     let hyperparams = r#"{"kind":"logreg"}"#.to_string();
     let version = ModelVersion {
@@ -52,7 +51,7 @@ fn train_and_register(rt: &RedDBRuntime, model_name: &str) {
     db.ml_runtime()
         .registry()
         .register_version(model_name.to_string(), version, true)
-        .expect("register model version");
+        .expect("");
 }
 
 #[test]
@@ -61,17 +60,11 @@ fn ml_classify_returns_predicted_class_from_sql() {
     train_and_register(&rt, "xor_toy");
     let q = rt.runtime();
     let r = q.exec("SELECT ML_CLASSIFY('xor_toy', [3.0, 0.1]) AS cls");
-    let cls = r.result.records[0].get("cls").expect("cls present");
-    assert!(
-        matches!(cls, Value::Integer(0)),
-        "expected class 0, got {cls:?}"
-    );
+    let cls = r.result.records[0].get("cls").expect("");
+    assert!(matches!(cls, Value::Integer(0)));
     let r = q.exec("SELECT ML_CLASSIFY('xor_toy', [0.1, 3.0]) AS cls");
-    let cls = r.result.records[0].get("cls").expect("cls present");
-    assert!(
-        matches!(cls, Value::Integer(1)),
-        "expected class 1, got {cls:?}"
-    );
+    let cls = r.result.records[0].get("cls").expect("");
+    assert!(matches!(cls, Value::Integer(1)));
 }
 
 #[test]
@@ -80,25 +73,22 @@ fn ml_predict_proba_returns_normalised_probabilities() {
     train_and_register(&rt, "xor_toy2");
     let q = rt.runtime();
     let r = q.exec("SELECT ML_PREDICT_PROBA('xor_toy2', [3.0, 0.1]) AS probs");
-    let probs = r.result.records[0].get("probs").expect("probs present");
+    let probs = r.result.records[0].get("probs").expect("");
     let arr = match probs {
         Value::Array(v) => v,
-        other => panic!("expected Array, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert_eq!(arr.len(), 2, "two classes expected");
+    assert_eq!(arr.len(), 2);
     let sum: f64 = arr
         .iter()
         .map(|v| if let Value::Float(f) = v { *f } else { 0.0 })
         .sum();
-    assert!(
-        (sum - 1.0).abs() < 0.01,
-        "probs should sum to ~1.0, got {sum}"
-    );
+    assert!((sum - 1.0).abs() < 0.01);
     let p0 = match &arr[0] {
         Value::Float(f) => *f,
-        other => panic!("expected Float, got {other:?}"),
+        other => panic!("{other:?}"),
     };
-    assert!(p0 > 0.6, "class 0 should have high probability, got {p0}");
+    assert!(p0 > 0.6);
 }
 
 #[test]
@@ -106,8 +96,8 @@ fn ml_classify_unknown_model_returns_null() {
     let rt = rt();
     let q = rt.runtime();
     let r = q.exec("SELECT ML_CLASSIFY('does_not_exist', [1.0, 2.0]) AS cls");
-    let cls = r.result.records[0].get("cls").expect("cls present");
-    assert!(matches!(cls, Value::Null), "expected Null, got {cls:?}");
+    let cls = r.result.records[0].get("cls").expect("");
+    assert!(matches!(cls, Value::Null));
 }
 
 #[test]
@@ -120,13 +110,10 @@ fn semantic_cache_roundtrip_via_sql() {
                 [0.1, 0.2, 0.3, 0.4]) AS ok"
             .into(),
     })
-    .expect("cache put ok");
+    .expect("");
     let r = q.exec("SELECT SEMANTIC_CACHE_GET('qa', [0.1, 0.2, 0.3, 0.4]) AS cached");
-    let cached = r.result.records[0].get("cached").expect("cached present");
-    assert!(
-        matches!(cached, Value::Text(s) if s.as_ref() == "AI-first multi-model db"),
-        "expected cached hit, got {cached:?}"
-    );
+    let cached = r.result.records[0].get("cached").expect("");
+    assert!(matches!(cached, Value::Text(s) if s.as_ref() == "AI-first multi-model db"));
 }
 
 #[test]
@@ -140,7 +127,7 @@ fn check_missing_provider() {
         .runtime()
         .exec_err("SELECT EMBED('hello world', 'openai') AS emb");
     let text = error.to_string();
-    assert!(text.contains("missing openai API key"), "{text}");
+    assert!(text.contains("missing openai API key"));
 }
 
 #[test]
@@ -166,26 +153,17 @@ fn model_register_then_classify_roundtrip() {
     }
     model.fit(&examples);
     let weights_json = model.to_json();
-
     let q = rt.runtime();
     let sql = format!(
         "SELECT MODEL_REGISTER('sql_reg_model', 'logreg', '{}') AS v",
         weights_json.replace('\'', "''")
     );
-    let r = q
-        .execute(ExecuteQueryInput { query: sql })
-        .expect("register ok");
-    let v = r.result.records[0].get("v").expect("v");
-    assert!(
-        matches!(v, Value::Integer(n) if *n >= 1),
-        "expected version id >= 1, got {v:?}"
-    );
+    let r = q.execute(ExecuteQueryInput { query: sql }).expect("");
+    let v = r.result.records[0].get("v").expect("");
+    assert!(matches!(v, Value::Integer(n) if *n >= 1));
     let r = q.exec("SELECT ML_CLASSIFY('sql_reg_model', [0.1, 3.0]) AS cls");
-    let cls = r.result.records[0].get("cls").expect("cls");
-    assert!(
-        matches!(cls, Value::Integer(1)),
-        "expected class 1, got {cls:?}"
-    );
+    let cls = r.result.records[0].get("cls").expect("");
+    assert!(matches!(cls, Value::Integer(1)));
 }
 
 #[test]
@@ -195,8 +173,8 @@ fn model_drop_archives_versions() {
     let q = rt.runtime();
     q.exec("SELECT MODEL_DROP('drop_me') AS ok");
     let r = q.exec("SELECT ML_CLASSIFY('drop_me', [1.0, 2.0]) AS cls");
-    let cls = r.result.records[0].get("cls").expect("cls");
-    assert!(matches!(cls, Value::Null), "expected Null, got {cls:?}");
+    let cls = r.result.records[0].get("cls").expect("");
+    assert!(matches!(cls, Value::Null));
 }
 
 #[test]
@@ -204,9 +182,6 @@ fn semantic_cache_miss_returns_null() {
     let rt = rt();
     let q = rt.runtime();
     let r = q.exec("SELECT SEMANTIC_CACHE_GET('qa', [0.99, 0.0, 0.0, 0.0]) AS cached");
-    let cached = r.result.records[0].get("cached").expect("cached present");
-    assert!(
-        matches!(cached, Value::Null),
-        "expected Null, got {cached:?}"
-    );
+    let cached = r.result.records[0].get("cached").expect("");
+    assert!(matches!(cached, Value::Null));
 }

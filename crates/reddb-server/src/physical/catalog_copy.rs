@@ -46,7 +46,6 @@ impl Decoded {
             contracts,
         }
     }
-
     fn contracts(&self) -> impl Iterator<Item = (&CollectionContract, &str)> {
         self.metadata
             .collection_contracts
@@ -54,7 +53,6 @@ impl Decoded {
             .zip(self.contracts.iter().map(String::as_str))
             .filter(|(_, text)| !text.is_empty())
     }
-
     fn bytes(&self) -> usize {
         3 * self.text.len()
             + self
@@ -69,12 +67,10 @@ impl CatalogCopy {
     fn last(&self) -> Option<Arc<Decoded>> {
         self.last.lock().clone()
     }
-
     fn keep(&self, decoded: Decoded) {
         self.bytes.store(decoded.bytes() as u64, Ordering::Release);
         *self.last.lock() = Some(Arc::new(decoded));
     }
-
     pub(crate) fn encode(&self, metadata: &PhysicalMetadataFile) -> io::Result<EncodedCatalog> {
         let last = self.last();
         let known: HashMap<&str, (&CollectionContract, &str)> = last
@@ -107,7 +103,6 @@ impl CatalogCopy {
             changed,
         })
     }
-
     pub(crate) fn written(&self, metadata: &PhysicalMetadataFile, catalog: EncodedCatalog) {
         let Ok(mut metadata) = metadata.as_read_back() else {
             return;
@@ -128,7 +123,6 @@ impl CatalogCopy {
         }
         self.keep(Decoded::new(catalog.text, metadata, catalog.contracts));
     }
-
     pub(crate) fn decode(
         &self,
         text: &str,
@@ -158,7 +152,6 @@ impl CatalogCopy {
         self.keep(Decoded::new(text.to_string(), metadata.clone(), contracts));
         Ok(metadata)
     }
-
     pub(crate) fn bytes_in_use(&self) -> u64 {
         self.bytes.load(Ordering::Acquire)
     }
@@ -174,49 +167,44 @@ mod tests {
     use crate::storage::unified::RedDB;
     use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
     use std::path::Path;
-
     fn open(path: &Path) -> RedDBRuntime {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_memory_budget(256 * 1024 * 1024)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaDev.selection())
-                .expect("paged profile"),
+                .expect(""),
         )
-        .expect("runtime")
+        .expect("")
     }
-
     fn stored(db: &RedDB) -> String {
         let key = crate::storage::unified::store::PHYSICAL_METADATA_KEY;
-        match db.store().try_get_storage_metadata(key).expect("read") {
+        match db.store().try_get_storage_metadata(key).expect("") {
             Some(reddb_types::Value::Text(text)) => text.to_string(),
-            other => panic!("no catalog: {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     fn agrees(db: &RedDB) {
         let (again, fresh) = says_the_same(db);
-        assert_eq!(again, fresh.to_document_json(false).expect("encode"));
+        assert_eq!(again, fresh.to_document_json(false).expect(""));
     }
-
     fn says_the_same(db: &RedDB) -> (String, PhysicalMetadataFile) {
         let store = db.store();
         let _publication = store.vault_publication_lock.lock();
         let text = stored(db);
-        let copy = db.catalog_copy.decode(&text, "copy").expect("copy");
-        let fresh = PhysicalMetadataFile::from_document_json(&text, "store").expect("store");
-        let again = db.catalog_copy.encode(&copy).expect("encode").text;
-        let read_again = PhysicalMetadataFile::from_document_json(&again, "again").expect("again");
+        let copy = db.catalog_copy.decode(&text, "copy").expect("");
+        let fresh = PhysicalMetadataFile::from_document_json(&text, "store").expect("");
+        let again = db.catalog_copy.encode(&copy).expect("").text;
+        let read_again = PhysicalMetadataFile::from_document_json(&again, "again").expect("");
         for other in [&copy, &read_again] {
             let (kept, read) = (&other.collection_contracts, &fresh.collection_contracts);
             assert_eq!(kept.len(), read.len());
             for (kept, read) in kept.iter().zip(read) {
-                assert!(kept == read, "{kept:?}\n{read:?}");
+                assert!(kept == read);
             }
             assert_same(other, &fresh);
         }
         (again, fresh)
     }
-
     pub(super) fn assert_same(kept: &PhysicalMetadataFile, read: &PhysicalMetadataFile) {
         let (kept, read) = (format!("{kept:#?}"), format!("{read:#?}"));
         let sorted = |text: &str| -> Vec<String> {
@@ -226,21 +214,15 @@ mod tests {
         };
         let (kept, read) = (sorted(&kept), sorted(&read));
         let differ: Vec<_> = kept.iter().zip(&read).filter(|(a, b)| a != b).collect();
-        assert!(
-            kept == read,
-            "kept and read differ: {:#?}",
-            &differ[..differ.len().min(8)]
-        );
+        assert!(kept == read, "{:#?}", &differ[..differ.len().min(8)]);
     }
-
     fn work(db: &RedDB) -> u64 {
         db.catalog_copy.contracts_encoded.load(Ordering::Relaxed)
             + db.catalog_copy.contracts_decoded.load(Ordering::Relaxed)
     }
-
     #[test]
     fn the_copy_says_the_same_as_the_store() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let path = folder.path().join("kinds.rdb");
         let statements = [
             "CREATE TABLE notes (id INT PRIMARY KEY, state TEXT DEFAULT 'new', at TIMESTAMP NOT NULL)",
@@ -265,7 +247,7 @@ mod tests {
             for statement in statements {
                 runtime.exec(statement);
                 agrees(&runtime.db());
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
                 agrees(&runtime.db());
             }
             assert!(runtime.db().catalog_copy.bytes_in_use() > stored(&runtime.db()).len() as u64);
@@ -275,34 +257,32 @@ mod tests {
         let names: Vec<String> = runtime
             .db()
             .physical_metadata()
-            .expect("metadata")
+            .expect("")
             .collection_contracts
             .into_iter()
             .map(|contract| contract.name)
             .collect();
         for name in ["notes", "lines", "ticks", "readings", "jobs", "events"] {
-            assert!(names.iter().any(|known| known == name), "{name}: {names:?}");
+            assert!(names.iter().any(|known| known == name));
         }
         assert!(!names.iter().any(|name| name == "points"));
     }
-
     #[test]
     fn a_definition_with_a_part_left_out_is_kept_as_it_is_read() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let runtime = open(&folder.path().join("part.rdb"));
         let db = runtime.db();
         runtime.exec("CREATE TABLE people (id INT, email TEXT)");
-        let mut contract = db.collection_contract("people").expect("contract");
+        let mut contract = db.collection_contract("people").expect("");
         contract.declared_columns[1].sql_type = None;
-        db.save_collection_contract(contract).expect("saved");
-        let kept = db.collection_contract("people").expect("contract");
+        db.save_collection_contract(contract).expect("");
+        let kept = db.collection_contract("people").expect("");
         assert!(kept.declared_columns[1].sql_type.is_some());
         says_the_same(&db);
     }
-
     #[test]
     fn one_more_table_does_not_work_through_all_of_them() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let runtime = open(&folder.path().join("many.rdb"));
         let db = runtime.db();
         let mut costs = Vec::new();
@@ -313,30 +293,28 @@ mod tests {
             ));
             costs.push(work(&db) - before);
         }
-        assert!(costs[10..].iter().all(|cost| *cost <= 6), "{costs:?}");
+        assert!(costs[10..].iter().all(|cost| *cost <= 6));
         agrees(&db);
     }
-
     #[test]
     fn a_definition_that_was_taken_back_or_not_stored_is_not_in_the_copy() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let runtime = open(&folder.path().join("back.rdb"));
         let db = runtime.db();
         runtime.exec("CREATE TABLE kept (id INT)");
         let names = || -> Vec<String> {
-            let metadata = db.physical_metadata().expect("metadata");
+            let metadata = db.physical_metadata().expect("");
             let names = metadata.collection_contracts.into_iter();
             names.map(|contract| contract.name).collect()
         };
         let before = names();
-        let mut metadata = db.physical_metadata().expect("metadata");
+        let mut metadata = db.physical_metadata().expect("");
         metadata.collection_contracts.clear();
-        let refused = db.catalog_copy.encode(&metadata).expect("encode");
+        let refused = db.catalog_copy.encode(&metadata).expect("");
         assert_eq!(names(), before);
         db.catalog_copy.written(&metadata, refused);
         assert_eq!(names(), before);
         agrees(&db);
-
         runtime.exec("BEGIN");
         runtime.exec("CREATE TABLE gone (id INT)");
         agrees(&db);
@@ -344,16 +322,15 @@ mod tests {
         runtime.exec("ROLLBACK");
         agrees(&db);
     }
-
     #[test]
     fn a_write_that_fails_leaves_the_copy_with_the_store() {
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let path = folder.path().join("fails.rdb");
         {
             let runtime = open(&path);
             runtime.exec("CREATE TABLE before_it (id INT)");
-            runtime.checkpoint().expect("checkpoint");
-            let faults = runtime.db().store().pager().expect("pager").faults.clone();
+            runtime.checkpoint().expect("");
+            let faults = runtime.db().store().pager().expect("").faults.clone();
             faults.fail_next_write(None, 0);
             let mut failed = false;
             for table in 0..5 {
@@ -363,26 +340,23 @@ mod tests {
                 failed |= runtime.checkpoint().is_err();
                 agrees(&runtime.db());
             }
-            assert!(failed, "this test needs a write that fails");
+            assert!(failed);
         }
         let runtime = open(&path);
         agrees(&runtime.db());
         runtime.exec("SELECT id FROM before_it");
     }
-
     struct Done<'a>(&'a std::sync::atomic::AtomicUsize);
-
     impl Drop for Done<'_> {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Release);
         }
     }
-
     #[test]
     fn sixteen_connections_create_tables_beside_readers_and_checkpoints() {
         const WRITERS: usize = 16;
         const TABLES: usize = 5;
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let path = folder.path().join("beside.rdb");
         let name = |writer: usize, table: usize| format!("w{writer}_t{table}");
         let run = |runtime: &RedDBRuntime, sql: &str| loop {
@@ -419,7 +393,7 @@ mod tests {
                 });
                 scope.spawn(|| {
                     while done.load(Ordering::Acquire) < WRITERS {
-                        runtime.checkpoint().expect("checkpoint");
+                        runtime.checkpoint().expect("");
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                 });
@@ -432,7 +406,7 @@ mod tests {
             for table in 0..TABLES {
                 let name = name(writer, table);
                 let contract = runtime.db().collection_contract(&name).expect(&name);
-                assert_eq!(contract.declared_columns.len(), 3, "{name}");
+                assert_eq!(contract.declared_columns.len(), 3);
             }
         }
     }

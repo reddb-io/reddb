@@ -32,7 +32,6 @@ pub(super) fn build_manifest_events(
     sequence: u64,
 ) -> Vec<ManifestEvent> {
     let mut events = Vec::new();
-
     if let Some(previous_roots) = previous_roots {
         for (collection, previous_root) in previous_roots {
             if !current_roots.contains_key(collection) {
@@ -47,14 +46,12 @@ pub(super) fn build_manifest_events(
             }
         }
     }
-
     for (collection, root) in current_roots {
         let kind = match previous_roots.and_then(|roots| roots.get(collection)) {
             None => ManifestEventKind::Insert,
             Some(previous_root) if previous_root != root => ManifestEventKind::Update,
             Some(_) => continue,
         };
-
         events.push(ManifestEvent {
             collection: collection.clone(),
             object_key: collection.clone(),
@@ -64,8 +61,6 @@ pub(super) fn build_manifest_events(
             snapshot_max: None,
         });
     }
-
     events.push(reddb_file::physical_superblock_checkpoint_event(sequence));
-
     events
 }

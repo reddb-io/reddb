@@ -3,7 +3,6 @@ use crate::common::*;
 #[test]
 fn reddb_file_owns_native_artifact_codecs() {
     let root = repo_root();
-
     let hnsw = read(root.join("crates/reddb-file/src/vector_hnsw_index.rs"));
     for required in [
         "pub const HNSW_INDEX_MAGIC",
@@ -14,12 +13,8 @@ fn reddb_file_owns_native_artifact_codecs() {
         "pub fn decode_hnsw_index_frame",
         "b\"HNSW\"",
     ] {
-        assert!(
-            hnsw.contains(required),
-            "reddb-file should own the HNSW index codec: {required}"
-        );
+        assert!(hnsw.contains(required));
     }
-
     let ivf = read(root.join("crates/reddb-file/src/vector_ivf_index.rs"));
     for required in [
         "pub const IVF_INDEX_MAGIC",
@@ -29,12 +24,8 @@ fn reddb_file_owns_native_artifact_codecs() {
         "pub fn decode_ivf_index_frame",
         "b\"IVF1\"",
     ] {
-        assert!(
-            ivf.contains(required),
-            "reddb-file should own the IVF index codec: {required}"
-        );
+        assert!(ivf.contains(required));
     }
-
     let native = read(root.join("crates/reddb-file/src/native_index_artifact.rs"));
     for required in [
         "pub const NATIVE_GRAPH_ADJACENCY_MAGIC",
@@ -51,12 +42,8 @@ fn reddb_file_owns_native_artifact_codecs() {
         "b\"RDDP\"",
         "pub entity_id: u64",
     ] {
-        assert!(
-            native.contains(required),
-            "reddb-file should own the native artifact codecs: {required}"
-        );
+        assert!(native.contains(required));
     }
-
     let table = read(root.join("crates/reddb-file/src/table_def.rs"));
     for required in [
         "pub const TABLE_DEF_MAGIC",
@@ -64,36 +51,27 @@ fn reddb_file_owns_native_artifact_codecs() {
         "pub fn decode_table_def",
         "b\"RTBL\"",
     ] {
-        assert!(
-            table.contains(required),
-            "reddb-file should own the RTBL table-def codec: {required}"
-        );
+        assert!(table.contains(required));
     }
     for logical_name in ["TableDef", "ColumnDef", "IndexDef", "Constraint"] {
         let forbidden = format!("pub struct {logical_name}{}", "Frame");
-        assert!(
-            !table.contains(&forbidden),
-            "reddb-file must codec the keystone {logical_name} directly"
-        );
+        assert!(!table.contains(&forbidden));
     }
 }
 
 #[test]
 fn server_does_not_redeclare_native_artifact_payload_formats() {
     let root = repo_root();
-
     let hnsw = read(root.join("crates/reddb-server/src/storage/engine/hnsw.rs"));
     let ivf = read(root.join("crates/reddb-server/src/storage/engine/ivf.rs"));
     let impl_access =
         read(root.join("crates/reddb-server/src/storage/unified/devx/reddb/impl_access.rs"));
     let table = read(root.join("crates/reddb-types/src/table.rs"));
     let catalog = read(root.join("crates/reddb-engine/src/catalog/codec.rs"));
-
     let hnsw_src = non_test_source(&hnsw);
     let ivf_src = non_test_source(&ivf);
     let impl_access_src = non_test_source(&impl_access);
     let table_src = non_test_source(&table);
-
     for (label, src, forbidden) in [
         ("hnsw.rs", hnsw_src, "extend_from_slice(b\"HNSW\")"),
         ("hnsw.rs", hnsw_src, "&bytes[0..4] != b\"HNSW\""),
@@ -124,20 +102,15 @@ fn server_does_not_redeclare_native_artifact_payload_formats() {
         ),
         ("reddb-types table.rs", table_src, "!= b\"RTBL\""),
     ] {
-        assert!(
-            !src.contains(forbidden),
-            "{label} must consume the reddb-file codec, not redeclare {forbidden:?}"
-        );
+        assert!(!src.contains(forbidden));
     }
     assert!(
         hnsw_src.contains("reddb_file::encode_hnsw_index_frame")
-            && hnsw_src.contains("reddb_file::decode_hnsw_index_frame"),
-        "hnsw.rs must call the reddb-file HNSW codec"
+            && hnsw_src.contains("reddb_file::decode_hnsw_index_frame")
     );
     assert!(
         ivf_src.contains("reddb_file::encode_ivf_index_frame")
-            && ivf_src.contains("reddb_file::decode_ivf_index_frame"),
-        "ivf.rs must call the reddb-file IVF codec"
+            && ivf_src.contains("reddb_file::decode_ivf_index_frame")
     );
     assert!(
         impl_access_src.contains("reddb_file::encode_native_graph_adjacency_frame")
@@ -145,18 +118,13 @@ fn server_does_not_redeclare_native_artifact_payload_formats() {
             && impl_access_src.contains("reddb_file::encode_native_fulltext_frame")
             && impl_access_src.contains("reddb_file::decode_native_fulltext_frame")
             && impl_access_src.contains("reddb_file::encode_native_doc_pathvalue_frame")
-            && impl_access_src.contains("reddb_file::decode_native_doc_pathvalue_frame"),
-        "impl_access.rs must call the reddb-file native artifact codecs"
+            && impl_access_src.contains("reddb_file::decode_native_doc_pathvalue_frame")
     );
-    assert!(
-        !root
-            .join("crates/reddb-server/src/storage/schema/table.rs")
-            .exists(),
-        "the retired storage/schema/table.rs shim must not come back"
-    );
+    assert!(!root
+        .join("crates/reddb-server/src/storage/schema/table.rs")
+        .exists());
     assert!(
         catalog.contains("reddb_file::encode_table_def")
-            && catalog.contains("reddb_file::decode_table_def"),
-        "shared catalog persistence must call the reddb-file RTBL codec"
+            && catalog.contains("reddb_file::decode_table_def")
     );
 }

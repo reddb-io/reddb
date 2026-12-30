@@ -4,7 +4,7 @@ use reddb_types::{value_to_canonical_key, CanonicalKey, CanonicalKeyFamily, Valu
 
 fn encoded(key: &CanonicalKey) -> Vec<u8> {
     let mut buffer = [0; 1016];
-    let length = encode_ordered_key(key, &mut buffer).expect("bounded key");
+    let length = encode_ordered_key(key, &mut buffer).expect("");
     buffer[..length].to_vec()
 }
 
@@ -77,17 +77,14 @@ fn ordered_secondary_encoding_matches_canonical_order_and_is_prefix_free() {
     }
     let keys: Vec<_> = values
         .iter()
-        .map(|value| value_to_canonical_key(value).expect("canonical"))
+        .map(|value| value_to_canonical_key(value).expect(""))
         .collect();
     let bytes: Vec<_> = keys.iter().map(encoded).collect();
     for (left, a) in keys.iter().zip(&bytes) {
         for (right, b) in keys.iter().zip(&bytes) {
-            assert_eq!(left.cmp(right), a.cmp(b), "{left:?} / {right:?}");
+            assert_eq!(left.cmp(right), a.cmp(b));
             if left != right {
-                assert!(
-                    !a.starts_with(b),
-                    "keys must not interleave with appended physical IDs"
-                );
+                assert!(!a.starts_with(b));
             }
         }
     }
@@ -133,7 +130,7 @@ fn ordered_secondary_encoding_checks_capacity_and_family_before_writing() {
     }
     let mut output = vec![0; expected.len()];
     assert_eq!(
-        encode_ordered_key(&key, &mut output).expect("exact capacity"),
+        encode_ordered_key(&key, &mut output).expect(""),
         expected.len()
     );
     assert_eq!(output, expected);

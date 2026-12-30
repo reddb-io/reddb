@@ -1,5 +1,4 @@
 import 'dart:io' show SecurityContext;
-
 class ConnectOptions {
   const ConnectOptions({
     this.clientName = 'reddb-dart/0.1.0',
@@ -9,17 +8,12 @@ class ConnectOptions {
     this.password,
     this.tls,
   });
-
   final String clientName;
   final Duration timeout;
-
   final String? token;
-
   final String? username;
   final String? password;
-
   final TlsOptions? tls;
-
   ConnectOptions copyWith({
     String? clientName,
     Duration? timeout,
@@ -38,7 +32,6 @@ class ConnectOptions {
     );
   }
 }
-
 class TlsOptions {
   const TlsOptions({
     this.context,
@@ -46,12 +39,8 @@ class TlsOptions {
     this.allowInsecure = false,
     this.alpnProtocols = const ['redwire/1'],
   });
-
   final SecurityContext? context;
-
   final String? servername;
-
   final bool allowInsecure;
-
   final List<String> alpnProtocols;
 }

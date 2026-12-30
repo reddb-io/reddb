@@ -1,27 +1,20 @@
 using System.Text.Json;
 using Microsoft.JSInterop;
-
 namespace Reddb.Browser;
-
 public sealed class BrowserRuntimeException(string code, string message) : Exception(message)
 {
     public string Code { get; } = code;
 }
-
-/// <summary>Shared Rust/WASM scalar execution through a locally bundled JS module.</summary>
-/// <remarks>Exact integers and decimals retain RedDB's tagged JSON representation.</remarks>
 public sealed class BrowserRuntime : IAsyncDisposable
 {
     private readonly IJSObjectReference module;
     private readonly IJSObjectReference bridge;
     private bool disposed;
-
     private BrowserRuntime(IJSObjectReference module, IJSObjectReference bridge)
     {
         this.module = module;
         this.bridge = bridge;
     }
-
     public static async ValueTask<BrowserRuntime> OpenAsync(IJSRuntime js, string modulePath)
     {
         var module = await js.InvokeAsync<IJSObjectReference>("import", modulePath);
@@ -43,7 +36,6 @@ public sealed class BrowserRuntime : IAsyncDisposable
             throw;
         }
     }
-
     private async ValueTask<JsonElement> InvokeAsync(string method, object? arguments = null)
     {
         if (disposed) throw new BrowserRuntimeException("CLOSED", "This runtime handle is closed");
@@ -56,17 +48,13 @@ public sealed class BrowserRuntime : IAsyncDisposable
         }
         return response.GetProperty("result");
     }
-
     public ValueTask<JsonElement> InfoAsync() => InvokeAsync("info");
-
     public async ValueTask ValidateQueryAsync(string sql)
     {
         await InvokeAsync("validateQuery", new { sql });
     }
-
     public ValueTask<JsonElement> ExecuteScalarAsync(string sql) =>
         InvokeAsync("executeScalar", new { sql });
-
     public async ValueTask DisposeAsync()
     {
         if (disposed) return;

@@ -47,7 +47,7 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
         1,
         &format!("{snapshot_prefix}/"),
     )
-    .expect("archive_snapshot");
+    .expect("");
     publish_snapshot_manifest(
         &LocalBackend,
         &SnapshotManifest {
@@ -69,24 +69,13 @@ fn snapshot_and_restored_db_have_same_collection_inventory() {
         snapshot_prefix,
         wal_prefix.to_string_lossy().to_string(),
     );
-    recovery
-        .restore_to(0, &restore_path)
-        .expect("restore_to succeeds with no WAL");
-    assert!(restore_path.exists(), "restored DB exists");
+    recovery.restore_to(0, &restore_path).expect("");
+    assert!(restore_path.exists());
     let restored = RedDB::open(&restore_path).unwrap();
     let restored_inventory = collection_inventory(&restored);
     drop(restored);
-
-    assert_eq!(
-        restored_inventory, snapshot_inventory,
-        "restored DB collection inventory must match the snapshot's"
-    );
-    let snap_sha =
-        SnapshotManifest::compute_snapshot_sha256(&primary_path).expect("snapshot file hashable");
-    let snap_sha_again = SnapshotManifest::compute_snapshot_sha256(&primary_path)
-        .expect("snapshot file hashable again");
-    assert_eq!(
-        snap_sha, snap_sha_again,
-        "snapshot SHA-256 must be deterministic across reads"
-    );
+    assert_eq!(restored_inventory, snapshot_inventory);
+    let snap_sha = SnapshotManifest::compute_snapshot_sha256(&primary_path).expect("");
+    let snap_sha_again = SnapshotManifest::compute_snapshot_sha256(&primary_path).expect("");
+    assert_eq!(snap_sha, snap_sha_again);
 }

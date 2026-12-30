@@ -21,99 +21,91 @@ static POLICY_GUARD: Mutex<()> = Mutex::new(());
 fn operational_options(path: &Path) -> RedDBOptions {
     RedDBOptions::persistent(path)
         .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-        .expect("primary-replica operational profile")
+        .expect("")
 }
 
 fn populate(prefix: &str) -> support::TempDbFile {
     let db = support::temp_db_file(prefix);
     let path = db.path();
-
-    let rt =
-        RedDBRuntime::with_options(operational_options(path)).expect("persistent runtime opens");
+    let rt = RedDBRuntime::with_options(operational_options(path)).expect("");
     rt.exec("CREATE TABLE crash_rows (n INTEGER, label TEXT)");
     for i in 0..ROWS {
         rt.exec(&format!(
             "INSERT INTO crash_rows (n, label) VALUES ({i}, 'row-{i}')"
         ));
     }
-    rt.checkpoint().expect("flush");
+    rt.checkpoint().expect("");
     drop(rt);
     db
 }
 
 fn publish_recovery_frame(file: &mut std::fs::File, bytes: &[u8], frame: &[u8]) {
     use reddb_file::{file_format as f, PAGED_SUPERBLOCK_SLOT_SIZE};
-    let selected = reddb_file::select_paged_superblock(bytes).expect("valid fixture superblock");
+    let selected = reddb_file::select_paged_superblock(bytes).expect("");
     let start = selected.copy_index * PAGED_SUPERBLOCK_SLOT_SIZE;
     let mut image = [0; PAGED_SUPERBLOCK_SLOT_SIZE];
     image.copy_from_slice(&bytes[start..start + PAGED_SUPERBLOCK_SLOT_SIZE]);
     let authority = f::DwbPublication {
         phase: f::DwbPhase::Ready,
-        frame_bytes: u32::try_from(frame.len()).expect("bounded fixture frame"),
+        frame_bytes: u32::try_from(frame.len()).expect(""),
         digest: f::dwb_frame_digest(frame),
     };
-    f::set_database_header_dwb_publication(&mut image, Some(authority))
-        .expect("known-current authority");
+    f::set_database_header_dwb_publication(&mut image, Some(authority)).expect("");
     for step in 1..=reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT {
         let copy = (selected.copy_index + step) % reddb_file::PAGED_SUPERBLOCK_SLOT_COUNT;
         reddb_file::seal_paged_superblock_slot(&mut image, copy, selected.generation + step as u64)
-            .expect("fixture header seal");
+            .expect("");
         file.seek(SeekFrom::Start(reddb_file::paged_superblock_slot_offset(
             copy,
         )))
-        .expect("header offset");
-        file.write_all(&image).expect("persist fixture authority");
-        file.sync_all().expect("durable fixture authority");
+        .expect("");
+        file.write_all(&image).expect("");
+        file.sync_all().expect("");
     }
 }
 
 fn corrupt_live_page(path: &Path, stage_recovery_image: bool) -> u32 {
-    let bytes = std::fs::read(path).expect("read populated file");
+    let bytes = std::fs::read(path).expect("");
     let needle = b"row-24";
     let offset = bytes
         .windows(needle.len())
         .position(|part| part == needle)
-        .expect("live row payload is present");
-    let page_id = u32::try_from(offset / PAGE_SIZE).expect("fixture page ID fits");
+        .expect("");
+    let page_id = u32::try_from(offset / PAGE_SIZE).expect("");
     let page_offset = u64::from(page_id) * PAGE_SIZE as u64;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(path)
-        .expect("open fixture");
-    file.seek(SeekFrom::Start(page_offset))
-        .expect("seek live page");
+        .expect("");
+    file.seek(SeekFrom::Start(page_offset)).expect("");
     let mut image = [0; PAGE_SIZE];
-    file.read_exact(&mut image).expect("read live page");
+    file.read_exact(&mut image).expect("");
     let page = Page::from_bytes(image);
-    page.verify_checksum().expect("original page checksum");
+    page.verify_checksum().expect("");
     assert_eq!(page.page_id(), page_id);
     if stage_recovery_image {
         let frame = reddb_file::encode_paged_dwb_frame([(page_id, page.as_bytes())]);
-        file.seek(SeekFrom::Start(dwb_zone_offset()))
-            .expect("seek DWB");
-        file.write_all(&frame).expect("stage recovery image");
-        file.sync_all().expect("DWB durable before torn home write");
+        file.seek(SeekFrom::Start(dwb_zone_offset())).expect("");
+        file.write_all(&frame).expect("");
+        file.sync_all().expect("");
         publish_recovery_frame(&mut file, &bytes, &frame);
     }
-    file.seek(SeekFrom::Start(page_offset + 128))
-        .expect("seek payload");
-    file.write_all(&vec![0xA5; PAGE_SIZE / 2])
-        .expect("tear home page");
-    file.sync_all().expect("sync torn page");
+    file.seek(SeekFrom::Start(page_offset + 128)).expect("");
+    file.write_all(&vec![0xA5; PAGE_SIZE / 2]).expect("");
+    file.sync_all().expect("");
     page_id
 }
 
 fn reopen_and_verify(path: &Path) {
     for _ in 0..2 {
-        let rt = RedDBRuntime::with_options(operational_options(path))
-            .expect("runtime reopens after torn write");
+        let rt = RedDBRuntime::with_options(operational_options(path)).expect("");
         let result = rt.exec("SELECT n, label FROM crash_rows ORDER BY n");
         assert_eq!(result.result.records.len(), ROWS);
         for (index, record) in result.result.records.iter().enumerate() {
             assert_eq!(
                 record.get("n"),
-                Some(&Value::Integer(i64::try_from(index).expect("row ID")))
+                Some(&Value::Integer(i64::try_from(index).expect("")))
             );
             assert_eq!(
                 record.get("label"),
@@ -137,8 +129,8 @@ fn corruption_without_recovery_image_fails_closed(fold: bool) {
             assert_eq!(error.id, page_id.to_string());
             assert_eq!(error.collection.as_deref(), Some("crash_rows"));
         }
-        Err(error) => panic!("expected page integrity error, got {error:?}"),
-        Ok(_) => panic!("corruption without a durable image must fail closed"),
+        Err(error) => panic!("{error:?}"),
+        Ok(_) => panic!(),
     }
     set_fold_dwb_into_wal_enabled(false);
 }
@@ -158,7 +150,6 @@ fn crash_during_page_write_recovers_with_fold_off() {
     let _g = POLICY_GUARD.lock().unwrap_or_else(|err| err.into_inner());
     set_fold_dwb_into_wal_enabled(false);
     std::env::remove_var("REDDB_FOLD_DWB_INTO_WAL");
-
     let db = populate("crash_fold_off");
     let path = db.path();
     corrupt_live_page(path, true);
@@ -170,7 +161,6 @@ fn crash_during_page_write_recovers_with_fold_on() {
     let _g = POLICY_GUARD.lock().unwrap_or_else(|err| err.into_inner());
     set_fold_dwb_into_wal_enabled(true);
     std::env::remove_var("REDDB_FOLD_DWB_INTO_WAL");
-
     let db = populate("crash_fold_on");
     let path = db.path();
     corrupt_live_page(path, true);

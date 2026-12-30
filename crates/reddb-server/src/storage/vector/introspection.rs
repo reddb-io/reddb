@@ -34,7 +34,6 @@ impl VectorSource {
             VectorSource::Column(s) | VectorSource::Payload(s) => s.as_str(),
         }
     }
-
     pub fn kind_str(&self) -> &'static str {
         match self {
             VectorSource::Column(_) => "column",
@@ -125,7 +124,6 @@ impl VectorIntrospectionRegistry {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn publish(&self, vector: VectorMetadata, artifact: ArtifactMetadata) {
         debug_assert_eq!(
             vector.collection, artifact.collection,
@@ -135,7 +133,6 @@ impl VectorIntrospectionRegistry {
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         map.insert(key, Entry { vector, artifact });
     }
-
     pub fn update_artifact(&self, artifact: ArtifactMetadata) -> bool {
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         match map.get_mut(&artifact.collection) {
@@ -156,12 +153,10 @@ impl VectorIntrospectionRegistry {
             None => false,
         }
     }
-
     pub fn forget(&self, collection: &str) -> bool {
         let mut map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         map.remove(collection).is_some()
     }
-
     pub fn snapshot(&self) -> Vec<VectorIntrospection> {
         let map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let mut rows: Vec<VectorIntrospection> = map
@@ -174,7 +169,6 @@ impl VectorIntrospectionRegistry {
         rows.sort_by(|a, b| a.vector.collection.cmp(&b.vector.collection));
         rows
     }
-
     pub fn get(&self, collection: &str) -> Option<VectorIntrospection> {
         let map = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         map.get(collection).map(|e| VectorIntrospection {
@@ -182,11 +176,9 @@ impl VectorIntrospectionRegistry {
             artifact: e.artifact.clone(),
         })
     }
-
     pub fn len(&self) -> usize {
         self.entries.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -195,7 +187,6 @@ impl VectorIntrospectionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn ready_vector(collection: &str, dim: u32) -> VectorMetadata {
         VectorMetadata {
             collection: collection.into(),
@@ -207,7 +198,6 @@ mod tests {
             search_capable: true,
         }
     }
-
     fn ready_artifact(collection: &str) -> ArtifactMetadata {
         ArtifactMetadata {
             collection: collection.into(),
@@ -224,14 +214,12 @@ mod tests {
             last_error: None,
         }
     }
-
     #[test]
     fn ready_collection_round_trips_through_registry() {
         let reg = VectorIntrospectionRegistry::new();
         reg.publish(ready_vector("docs", 384), ready_artifact("docs"));
-
         assert_eq!(reg.len(), 1);
-        let row = reg.get("docs").expect("collection was published");
+        let row = reg.get("docs").expect("");
         assert_eq!(row.vector.collection, "docs");
         assert_eq!(row.vector.dimensions, 384);
         assert_eq!(row.vector.metric, DistanceMetric::Cosine);
@@ -239,26 +227,22 @@ mod tests {
         assert_eq!(row.vector.row_count, 1_024);
         assert!(row.vector.search_capable);
         assert!(matches!(row.vector.source, VectorSource::Column(ref c) if c == "embedding"));
-
         assert_eq!(row.artifact.state, ArtifactState::Ready);
         assert!(row.artifact.encoded_artifact_present);
         assert!(!row.artifact.scalar_fallback_active);
         assert!(row.artifact.last_error.is_none());
-        let params = row.artifact.params.expect("turbo params present");
+        let params = row.artifact.params.expect("");
         assert_eq!(params.family, "turboquant");
         assert_eq!(params.subspaces, Some(8));
         assert_eq!(params.bits_per_code, Some(8));
         assert_eq!(params.codebook_size, Some(256));
-
         let snap = reg.snapshot();
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].vector.collection, "docs");
     }
-
     #[test]
     fn unavailable_then_fallback_states_are_distinguishable() {
         let reg = VectorIntrospectionRegistry::new();
-
         let mut vector = ready_vector("embeddings", 128);
         vector.row_count = 0;
         vector.search_capable = false;
@@ -272,13 +256,11 @@ mod tests {
             last_error: None,
         };
         reg.publish(vector, unavailable);
-
         let row = reg.get("embeddings").unwrap();
         assert_eq!(row.artifact.state, ArtifactState::Unavailable);
         assert!(!row.artifact.encoded_artifact_present);
         assert!(row.artifact.params.is_none());
         assert!(!row.vector.search_capable);
-
         let fallback = ArtifactMetadata {
             collection: "embeddings".into(),
             state: ArtifactState::Fallback,
@@ -294,7 +276,6 @@ mod tests {
             last_error: Some("dimension drift; serving scalar until rebuild".into()),
         };
         assert!(reg.update_artifact(fallback));
-
         let row = reg.get("embeddings").unwrap();
         assert_eq!(row.artifact.state, ArtifactState::Fallback);
         assert!(row.artifact.scalar_fallback_active);
@@ -304,17 +285,12 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("scalar"));
-        assert!(
-            row.vector.search_capable,
-            "scalar fallback keeps SEARCH alive even when the artifact is in Fallback"
-        );
+        assert!(row.vector.search_capable);
     }
-
     #[test]
     fn artifact_states_distinct_and_search_capability_tracks_them() {
         let reg = VectorIntrospectionRegistry::new();
         reg.publish(ready_vector("k", 64), ready_artifact("k"));
-
         let building = ArtifactMetadata {
             collection: "k".into(),
             state: ArtifactState::Building,
@@ -328,11 +304,7 @@ mod tests {
         let row = reg.get("k").unwrap();
         assert_eq!(row.artifact.state, ArtifactState::Building);
         assert_eq!(row.artifact.rebuild_progress_pct, Some(42));
-        assert!(
-            !row.vector.search_capable,
-            "Building without fallback is not search-capable"
-        );
-
+        assert!(!row.vector.search_capable);
         let failed = ArtifactMetadata {
             collection: "k".into(),
             state: ArtifactState::Failed,
@@ -356,7 +328,6 @@ mod tests {
         assert!(row.vector.search_capable);
         assert!(row.artifact.last_error.is_none());
     }
-
     #[test]
     fn update_artifact_no_ops_for_unpublished_collection() {
         let reg = VectorIntrospectionRegistry::new();
@@ -372,14 +343,13 @@ mod tests {
         assert!(!reg.update_artifact(orphan));
         assert!(reg.is_empty());
     }
-
     #[test]
     fn forget_drops_collection() {
         let reg = VectorIntrospectionRegistry::new();
         reg.publish(ready_vector("a", 8), ready_artifact("a"));
         reg.publish(ready_vector("b", 8), ready_artifact("b"));
         assert!(reg.forget("a"));
-        assert!(!reg.forget("a"), "second forget no-ops");
+        assert!(!reg.forget("a"));
         let names: Vec<_> = reg
             .snapshot()
             .into_iter()
@@ -387,14 +357,12 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["b".to_string()]);
     }
-
     #[test]
     fn snapshot_is_deterministically_ordered() {
         let reg = VectorIntrospectionRegistry::new();
         reg.publish(ready_vector("zeta", 8), ready_artifact("zeta"));
         reg.publish(ready_vector("alpha", 8), ready_artifact("alpha"));
         reg.publish(ready_vector("mu", 8), ready_artifact("mu"));
-
         let names: Vec<_> = reg
             .snapshot()
             .into_iter()
@@ -405,7 +373,6 @@ mod tests {
             vec!["alpha".to_string(), "mu".to_string(), "zeta".to_string()]
         );
     }
-
     #[test]
     fn artifact_state_strings_are_stable() {
         assert_eq!(ArtifactState::Unavailable.as_str(), "unavailable");

@@ -1,21 +1,16 @@
 #!/usr/bin/env node
 'use strict'
-
 const { execSync } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
-
 const root = path.resolve(__dirname, '..')
-
 const pkgPath = path.join(root, 'package.json')
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
 const version = pkg.version
-
 if (!version || !/^\d+\.\d+\.\d+/.test(version)) {
   console.error(`Invalid version in package.json: ${version}`)
   process.exit(1)
 }
-
 const targets = [
   {
     label: 'package.json (@reddb-io/cli)',
@@ -144,11 +139,9 @@ const targets = [
     type: 'pyproject-toml',
   },
 ]
-
 const SKIPPED = Symbol('skipped')
 const changes = []
 let failed = 0
-
 for (const t of targets) {
   try {
     const before = apply(t)
@@ -162,17 +155,14 @@ for (const t of targets) {
     console.error(`  FAIL ${t.label}: ${err.message}`)
   }
 }
-
 console.log(`synced version: → ${version}`)
 for (const c of changes) {
   const arrow = c.skipped ? '·' : c.before === version ? '=' : '→'
   console.log(`  ${c.label.padEnd(32)} ${c.before} ${arrow} ${c.after}`)
 }
-
 if (failed > 0) {
   process.exit(1)
 }
-
 syncCargoLock(path.join(root, 'Cargo.lock'), [
   'reddb-io',
   'reddb-io-types',
@@ -222,7 +212,6 @@ syncCargoLock(path.join(root, 'drivers', 'python', 'Cargo.lock'), [
   'reddb-io-client-connector',
   'reddb-io-python',
 ])
-
 const pnpmLockPath = path.join(root, 'pnpm-lock.yaml')
 const pnpmLock = fs.readFileSync(pnpmLockPath, 'utf8')
 const updatedPnpmLock = pnpmLock.replace(
@@ -230,7 +219,6 @@ const updatedPnpmLock = pnpmLock.replace(
   `$1${version}`,
 )
 if (updatedPnpmLock !== pnpmLock) fs.writeFileSync(pnpmLockPath, updatedPnpmLock)
-
 const stageList = [
   'package.json',
   'Cargo.toml',
@@ -265,7 +253,6 @@ const stageList = [
 ]
   .map((f) => path.join(root, f))
   .filter((f) => fs.existsSync(f))
-
 if (stageList.length > 0) {
   try {
     execSync(`git add ${stageList.map((f) => `"${f}"`).join(' ')}`, {
@@ -276,9 +263,7 @@ if (stageList.length > 0) {
     console.warn(`  WARN git add: ${err.message.split('\n')[0]}`)
   }
 }
-
 console.log(`  staged ${stageList.length} files for the version commit`)
-
 function apply(target) {
   if (!fs.existsSync(target.file)) {
     if (target.optional) {
@@ -289,7 +274,6 @@ function apply(target) {
   const original = fs.readFileSync(target.file, 'utf8')
   let before = null
   let updated = null
-
   if (target.type === 'cargo-toml') {
     const match = original.match(/^version = "(.+?)"/m)
     if (!match) throw new Error(`no top-level version line`)
@@ -320,18 +304,15 @@ function apply(target) {
   } else {
     throw new Error(`unknown target type: ${target.type}`)
   }
-
   if (updated !== original) {
     fs.writeFileSync(target.file, updated)
   }
   return before
 }
-
 function syncCargoLock(file, packageNames) {
   if (!fs.existsSync(file)) return
   let content = fs.readFileSync(file, 'utf8')
   let updated = content
-
   for (const name of packageNames) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const pattern = new RegExp(`(\\[\\[package\\]\\]\\r?\\nname = "${escaped}"\\r?\\nversion = ")([^"]+)(")`, 'm')
@@ -341,7 +322,6 @@ function syncCargoLock(file, packageNames) {
     }
     updated = updated.replace(pattern, `$1${version}$3`)
   }
-
   if (updated !== content) {
     fs.writeFileSync(file, updated)
   }

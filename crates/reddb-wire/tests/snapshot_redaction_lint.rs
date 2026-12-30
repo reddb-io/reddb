@@ -20,11 +20,7 @@ fn collect_snap_files(dir: &Path) -> Vec<PathBuf> {
     }
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
-        Err(err) => panic!(
-            "snapshot_redaction_lint: failed to read {}: {}",
-            dir.display(),
-            err
-        ),
+        Err(err) => panic!("{} {}", dir.display(), err),
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -55,40 +51,18 @@ fn format_violation(path: &Path, content: &str, hit: &UnmaskedHit) -> String {
 fn no_snapshot_contains_unmasked_secret() {
     let dir = snapshots_dir();
     let files = collect_snap_files(&dir);
-    assert!(
-        !files.is_empty(),
-        "snapshot_redaction_lint: no `*.snap` files found under {} — did the snapshots tree move?",
-        dir.display()
-    );
-
+    assert!(!files.is_empty());
     let mut violations: Vec<String> = Vec::new();
     for path in &files {
         let content = match fs::read_to_string(path) {
             Ok(c) => c,
-            Err(err) => panic!(
-                "snapshot_redaction_lint: failed to read {}: {}",
-                path.display(),
-                err
-            ),
+            Err(err) => panic!("{} {}", path.display(), err),
         };
         for hit in find_unmasked_secrets(&content) {
             violations.push(format_violation(path, &content, &hit));
         }
     }
-
     if !violations.is_empty() {
-        panic!(
-            "snapshot_redaction_lint: {} unmasked secret-shaped substring(s) found in committed \
-             `*.snap` files. Each hit is a candidate for issue #97 (snapshot backfill). Either:\n\
-             \n\
-             1. Add `let _guard = secret_redactor::install_redactions();` to the test that emits \
-                the snapshot, then `cargo insta accept` to refresh.\n\
-             2. If the match is a known false-positive, narrow the regex in `secret_redactor.rs` \
-                rather than allowlisting the file.\n\
-             \n\
-             Violations:\n{}",
-            violations.len(),
-            violations.join("\n"),
-        );
+        panic!("{} {}", violations.len(), violations.join("\n"),);
     }
 }

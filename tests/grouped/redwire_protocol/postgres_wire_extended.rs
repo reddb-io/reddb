@@ -11,11 +11,9 @@ use tokio::net::{TcpListener, TcpStream};
 #[tokio::test]
 async fn postgres_extended_query_binds_and_returns_rows() {
     let (addr, _server) = start_server().await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
-
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -31,7 +29,6 @@ async fn postgres_extended_query_binds_and_returns_rows() {
     write_frontend_frame(&mut stream, b'D', describe_body(b'P', "")).await;
     write_frontend_frame(&mut stream, b'E', execute_body("", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
-
     let frames = read_until_ready(&mut stream).await;
     assert_eq!(
         frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
@@ -41,17 +38,15 @@ async fn postgres_extended_query_binds_and_returns_rows() {
     assert_eq!(cells.len(), 1);
     assert_eq!(cells[0].as_deref(), Some(b"42".as_slice()));
     assert_eq!(decode_command_complete(&frames[4].1), "SELECT 1");
-
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
 }
 
 #[tokio::test]
 async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
     let (addr, _server) = start_server().await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -59,7 +54,6 @@ async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
     )
     .await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -70,7 +64,6 @@ async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
     )
     .await;
     let created = read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -100,8 +93,7 @@ async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
     let described = read_until_ready(&mut stream).await;
     assert_eq!(
         described.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
-        b"1tT2TZ",
-        "{described:?}"
+        b"1tT2TZ"
     );
     for frame in [&described[2], &described[4]] {
         assert_eq!(
@@ -116,12 +108,9 @@ async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
     )
     .await;
     let after_describe = read_until_ready(&mut stream).await;
-    assert!(
-        after_describe
-            .iter()
-            .all(|(tag, _)| *tag != b'D' && *tag != b'E'),
-        "{after_describe:?}"
-    );
+    assert!(after_describe
+        .iter()
+        .all(|(tag, _)| *tag != b'D' && *tag != b'E'));
     write_frontend_frame(
         &mut stream,
         b'B',
@@ -131,21 +120,14 @@ async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
     write_frontend_frame(&mut stream, b'E', execute_body("", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
     let existing = read_until_ready(&mut stream).await;
-
     for (mode, frames) in [("simple", created), ("prepared", existing)] {
-        assert!(
-            frames.iter().all(|(tag, _)| *tag != b'E'),
-            "{mode}: {frames:?}"
-        );
+        assert!(frames.iter().all(|(tag, _)| *tag != b'E'));
         let (_, row) = frames
             .iter()
             .find(|(tag, _)| *tag == b'D')
-            .unwrap_or_else(|| panic!("{mode}: missing DataRow in {frames:?}"));
+            .unwrap_or_else(|| panic!("{mode} {frames:?}"));
         assert_eq!(decode_data_row(row), vec![Some(b"1".to_vec())]);
-        let (_, tag) = frames
-            .iter()
-            .find(|(tag, _)| *tag == b'C')
-            .expect("CommandComplete");
+        let (_, tag) = frames.iter().find(|(tag, _)| *tag == b'C').expect("");
         assert_eq!(decode_command_complete(tag), "INSERT 0 1");
     }
 }
@@ -153,11 +135,9 @@ async fn postgres_insert_on_conflict_do_select_returns_row_and_insert_tag() {
 #[tokio::test]
 async fn postgres_extended_describe_statement_emits_parameter_description() {
     let (addr, _server) = start_server().await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
-
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -170,7 +150,6 @@ async fn postgres_extended_describe_statement_emits_parameter_description() {
     .await;
     write_frontend_frame(&mut stream, b'D', describe_body(b'S', "sel")).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
-
     let frames = read_until_ready(&mut stream).await;
     assert_eq!(
         frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
@@ -180,18 +159,15 @@ async fn postgres_extended_describe_statement_emits_parameter_description() {
         decode_parameter_description(&frames[1].1),
         vec![PgOid::Int4.as_u32(), PgOid::Text.as_u32()]
     );
-
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
 }
 
 #[tokio::test]
 async fn postgres_extended_execute_with_max_rows_suspends_portal() {
     let (addr, _server) = start_server().await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
-
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -206,7 +182,6 @@ async fn postgres_extended_execute_with_max_rows_suspends_portal() {
     )
     .await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -227,7 +202,6 @@ async fn postgres_extended_execute_with_max_rows_suspends_portal() {
     write_frontend_frame(&mut stream, b'E', execute_body("cursor", 2)).await;
     write_frontend_frame(&mut stream, b'E', execute_body("cursor", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
-
     let frames = read_until_ready(&mut stream).await;
     assert_eq!(
         frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
@@ -246,18 +220,15 @@ async fn postgres_extended_execute_with_max_rows_suspends_portal() {
         Some(b"3".as_slice())
     );
     assert_eq!(decode_command_complete(&frames[7].1), "SELECT 1");
-
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
 }
 
 #[tokio::test]
 async fn postgres_extended_execute_omits_row_description_without_describe() {
     let (addr, _server) = start_server().await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
-
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -272,7 +243,6 @@ async fn postgres_extended_execute_omits_row_description_without_describe() {
     .await;
     write_frontend_frame(&mut stream, b'E', execute_body("", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
-
     let frames = read_until_ready(&mut stream).await;
     assert_eq!(
         frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
@@ -281,18 +251,15 @@ async fn postgres_extended_execute_omits_row_description_without_describe() {
     let cells = decode_data_row(&frames[2].1);
     assert_eq!(decode_command_complete(&frames[3].1), "SELECT 1");
     assert_eq!(cells[0].as_deref(), Some(b"42".as_slice()));
-
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
 }
 
 #[tokio::test]
 async fn postgres_extended_repeated_execute_reuses_prepared_shape() {
     let (addr, _server) = start_server().await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
-
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -307,7 +274,6 @@ async fn postgres_extended_repeated_execute_reuses_prepared_shape() {
     )
     .await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -348,7 +314,6 @@ async fn postgres_extended_repeated_execute_reuses_prepared_shape() {
     write_frontend_frame(&mut stream, b'D', describe_body(b'P', "next_portal")).await;
     write_frontend_frame(&mut stream, b'E', execute_body("next_portal", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
-
     let frames = read_until_ready(&mut stream).await;
     assert_eq!(
         frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
@@ -365,18 +330,15 @@ async fn postgres_extended_repeated_execute_reuses_prepared_shape() {
         decode_data_row(&frames[8].1)[0].as_deref(),
         Some(b"42".as_slice())
     );
-
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
 }
 
 #[tokio::test]
 async fn postgres_extended_execute_runs_after_a_definition_changed() {
     let (addr, _server) = start_server().await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
-
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -425,8 +387,7 @@ async fn postgres_extended_execute_runs_after_a_definition_changed() {
             .collect::<Vec<_>>(),
         b"12Z"
     );
-
-    let mut ddl = TcpStream::connect(addr).await.expect("connect DDL session");
+    let mut ddl = TcpStream::connect(addr).await.expect("");
     write_startup(&mut ddl).await;
     read_until_ready(&mut ddl).await;
     write_frontend_frame(
@@ -441,7 +402,6 @@ async fn postgres_extended_execute_runs_after_a_definition_changed() {
         b"CZ"
     );
     write_frontend_frame(&mut ddl, b'X', Vec::new()).await;
-
     write_frontend_frame(&mut stream, b'E', execute_body("epoch_portal", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
     let frames = read_until_ready(&mut stream).await;
@@ -449,18 +409,15 @@ async fn postgres_extended_execute_runs_after_a_definition_changed() {
         frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>(),
         b"TDCZ"
     );
-
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
 }
 
 #[tokio::test]
 async fn postgres_extended_query_supports_binary_text_params_insert_and_close() {
     let (addr, _server) = start_server().await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
-
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -469,7 +426,6 @@ async fn postgres_extended_query_supports_binary_text_params_insert_and_close() 
     .await;
     let create_frames = read_until_ready(&mut stream).await;
     assert_eq!(create_frames.last().map(|(tag, _)| *tag), Some(b'Z'));
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -496,7 +452,6 @@ async fn postgres_extended_query_supports_binary_text_params_insert_and_close() 
     write_frontend_frame(&mut stream, b'C', close_body(b'P', "ins_portal")).await;
     write_frontend_frame(&mut stream, b'C', close_body(b'S', "ins")).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
-
     let insert_frames = read_until_ready(&mut stream).await;
     assert_eq!(
         insert_frames
@@ -506,7 +461,6 @@ async fn postgres_extended_query_supports_binary_text_params_insert_and_close() 
         b"12C33Z"
     );
     assert_eq!(decode_command_complete(&insert_frames[2].1), "INSERT 0 1");
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -534,7 +488,6 @@ async fn postgres_extended_query_supports_binary_text_params_insert_and_close() 
     write_frontend_frame(&mut stream, b'C', close_body(b'P', "sel_portal")).await;
     write_frontend_frame(&mut stream, b'C', close_body(b'S', "sel")).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
-
     let select_frames = read_until_ready(&mut stream).await;
     assert_eq!(
         select_frames
@@ -548,7 +501,6 @@ async fn postgres_extended_query_supports_binary_text_params_insert_and_close() 
     assert_eq!(cells[0].as_deref(), Some(b"7".as_slice()));
     assert_eq!(cells[1].as_deref(), Some(b"alice".as_slice()));
     assert_eq!(decode_command_complete(&select_frames[4].1), "SELECT 1");
-
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
 }
 
@@ -556,11 +508,9 @@ async fn postgres_extended_query_supports_binary_text_params_insert_and_close() 
 async fn postgres_extended_ask_binds_question_and_returns_canonical_row() {
     let _ai_addr = start_mock_ai_server();
     let (addr, _server) = start_server().await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
-
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
-
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -586,11 +536,10 @@ async fn postgres_extended_ask_binds_question_and_returns_canonical_row() {
     write_frontend_frame(&mut stream, b'D', describe_body(b'P', "ask_portal")).await;
     write_frontend_frame(&mut stream, b'E', execute_body("ask_portal", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
-
     let frames = read_until_ready(&mut stream).await;
     if frames.iter().map(|(tag, _)| *tag).collect::<Vec<_>>() != b"12TDCZ" {
         panic!(
-            "unexpected ASK frames: {:?}",
+            "{:?}",
             frames
                 .iter()
                 .map(|(tag, body)| (*tag as char, decode_error_message(body)))
@@ -625,13 +574,11 @@ async fn postgres_extended_ask_binds_question_and_returns_canonical_row() {
     assert_eq!(columns[2].1, PgOid::Jsonb.as_u32());
     assert_eq!(columns[10].1, PgOid::Jsonb.as_u32());
     assert_eq!(columns[11].1, PgOid::Jsonb.as_u32());
-
     let cells = decode_data_row(&frames[3].1);
     assert_eq!(cells.len(), 12);
     assert_eq!(cells[0].as_deref(), Some(b"mock response".as_slice()));
     assert_eq!(cells[8].as_deref(), Some(b"openai".as_slice()));
     assert_eq!(decode_command_complete(&frames[4].1), "SELECT 1");
-
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
 }
 
@@ -646,7 +593,6 @@ async fn start_server_with_runtime(
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-
     let cfg = PgWireConfig {
         bind_addr: addr.to_string(),
         ..PgWireConfig::default()
@@ -654,7 +600,7 @@ async fn start_server_with_runtime(
     let handle = tokio::spawn(async move {
         start_pg_wire_listener_on(listener, cfg, runtime)
             .await
-            .expect("PG wire server");
+            .expect("");
     });
     (addr, handle)
 }
@@ -913,7 +859,6 @@ async fn postgres_retention_preserves_legacy_schema_and_uses_explicit_column() {
     }
     runtime.checkpoint().unwrap();
     drop(runtime);
-
     let (address, server) = start_server_with_runtime(Arc::new(open())).await;
     let mut stream = TcpStream::connect(address).await.unwrap();
     write_startup(&mut stream).await;
@@ -927,10 +872,7 @@ async fn postgres_retention_preserves_legacy_schema_and_uses_explicit_column() {
     for (index, sql) in queries.into_iter().enumerate() {
         write_frontend_frame(&mut stream, b'Q', query_body(sql)).await;
         let frames = read_until_ready(&mut stream).await;
-        assert!(
-            !frames.iter().any(|(tag, _)| *tag == b'E'),
-            "{sql}: {frames:?}"
-        );
+        assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
         let rows: Vec<_> = frames
             .iter()
             .filter(|(tag, _)| *tag == b'D')
@@ -960,13 +902,10 @@ async fn postgres_retention_preserves_legacy_schema_and_uses_explicit_column() {
                 .iter()
                 .position(|(name, _)| name == "data_type")
                 .unwrap();
-            assert!(
-                rows.iter().any(|row| {
-                    row[name].as_deref() == Some(b"created_at".as_slice())
-                        && row[sql_type].as_deref() == Some(b"bigint".as_slice())
-                }),
-                "{rows:?}"
-            );
+            assert!(rows.iter().any(|row| {
+                row[name].as_deref() == Some(b"created_at".as_slice())
+                    && row[sql_type].as_deref() == Some(b"bigint".as_slice())
+            }));
         }
     }
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
@@ -978,7 +917,7 @@ async fn postgres_retention_preserves_legacy_schema_and_uses_explicit_column() {
 async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     let runtime = Arc::new(RedDBRuntime::in_memory().unwrap());
     let (addr, server) = start_server_with_runtime(Arc::clone(&runtime)).await;
-    let mut stream = TcpStream::connect(addr).await.expect("connect pg wire");
+    let mut stream = TcpStream::connect(addr).await.expect("");
     write_startup(&mut stream).await;
     read_until_ready(&mut stream).await;
     for sql in [
@@ -994,10 +933,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     ] {
         write_frontend_frame(&mut stream, b'Q', query_body(sql)).await;
         let frames = read_until_ready(&mut stream).await;
-        assert!(
-            !frames.iter().any(|(tag, _)| *tag == b'E'),
-            "{sql} failed: {frames:?}"
-        );
+        assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
     }
     write_frontend_frame(
         &mut stream,
@@ -1010,10 +946,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     )
     .await;
     let frames = read_until_ready(&mut stream).await;
-    assert!(
-        !frames.iter().any(|(tag, _)| *tag == b'E'),
-        "insert failed: {frames:?}"
-    );
+    assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
     let rows: Vec<_> = frames
         .iter()
         .filter(|(tag, _)| *tag == b'D')
@@ -1064,10 +997,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     write_frontend_frame(&mut stream, b'E', execute_body("", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
     let frames = read_until_ready(&mut stream).await;
-    assert!(
-        !frames.iter().any(|(tag, _)| *tag == b'E'),
-        "binary jsonb/timestamp insert failed: {frames:?}"
-    );
+    assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
     let rows: Vec<_> = frames
         .iter()
         .filter(|(tag, _)| *tag == b'D')
@@ -1091,12 +1021,9 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     )
     .await;
     let frames = read_until_ready(&mut stream).await;
-    assert!(
-        frames
-            .iter()
-            .any(|(tag, body)| *tag == b'E' && String::from_utf8_lossy(body).contains("C23502")),
-        "SET NOT NULL should fail while two rows have no subtitle: {frames:?}"
-    );
+    assert!(frames
+        .iter()
+        .any(|(tag, body)| *tag == b'E' && String::from_utf8_lossy(body).contains("C23502")));
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1104,10 +1031,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     )
     .await;
     let frames = read_until_ready(&mut stream).await;
-    assert!(
-        !frames.iter().any(|(tag, _)| *tag == b'E'),
-        "filling the subtitles failed: {frames:?}"
-    );
+    assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1115,10 +1039,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     )
     .await;
     let frames = read_until_ready(&mut stream).await;
-    assert!(
-        !frames.iter().any(|(tag, _)| *tag == b'E'),
-        "SET NOT NULL failed: {frames:?}"
-    );
+    assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1126,10 +1047,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     )
     .await;
     let frames = read_until_ready(&mut stream).await;
-    assert!(
-        frames.iter().any(|(tag, _)| *tag == b'E'),
-        "NULL insert should fail after SET NOT NULL"
-    );
+    assert!(frames.iter().any(|(tag, _)| *tag == b'E'));
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1137,10 +1055,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     )
     .await;
     let frames = read_until_ready(&mut stream).await;
-    assert!(
-        !frames.iter().any(|(tag, _)| *tag == b'E'),
-        "DROP NOT NULL failed: {frames:?}"
-    );
+    assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
     write_frontend_frame(
         &mut stream,
         b'Q',
@@ -1148,10 +1063,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     )
     .await;
     let frames = read_until_ready(&mut stream).await;
-    assert!(
-        !frames.iter().any(|(tag, _)| *tag == b'E'),
-        "NULL insert should succeed after DROP NOT NULL: {frames:?}"
-    );
+    assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
     write_frontend_frame(
         &mut stream,
         b'P',
@@ -1187,10 +1099,7 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     write_frontend_frame(&mut stream, b'E', execute_body("", 0)).await;
     write_frontend_frame(&mut stream, b'S', Vec::new()).await;
     let frames = read_until_ready(&mut stream).await;
-    assert!(
-        !frames.iter().any(|(tag, _)| *tag == b'E'),
-        "pagination failed: {frames:?}"
-    );
+    assert!(!frames.iter().any(|(tag, _)| *tag == b'E'));
     let rows: Vec<_> = frames
         .iter()
         .filter(|(tag, _)| *tag == b'D')
@@ -1199,7 +1108,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0][0].as_deref(), Some(b"2".as_slice()));
     assert_eq!(rows[1][0].as_deref(), Some(b"4".as_slice()));
-
     write_frontend_frame(&mut stream, b'X', Vec::new()).await;
     server.abort();
     let _ = server.await;
@@ -1209,7 +1117,6 @@ async fn postgres_laravel_ddl_binary_jsonb_timestamps_and_alter_not_null() {
 fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes() {
     use reddb::application::{CreateNodeInput, CreateRowInput, EntityUseCases};
     use reddb_types::Value;
-
     let runtime = RedDBRuntime::in_memory().unwrap();
     let uc = EntityUseCases::new(&runtime);
     let mixed = "mixed_compat_col";
@@ -1247,7 +1154,6 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
         ..Default::default()
     })
     .unwrap();
-
     let by_rcollection = runtime.exec(&format!(
         "SELECT rcollection, collection, rkind, title FROM ANY WHERE rcollection = '{mixed}'"
     ));
@@ -1255,12 +1161,7 @@ fn mixed_collection_from_any_matches_collection_and_rcollection_for_graph_nodes(
     let by_collection = runtime.exec(&format!(
         "SELECT rcollection, collection, rkind, title FROM ANY WHERE collection = '{mixed}'"
     ));
-    assert_eq!(
-        by_collection.result.records.len(),
-        3,
-        "expected table + document + graph node without custom collection property, got {:?}",
-        by_collection.result.records
-    );
+    assert_eq!(by_collection.result.records.len(), 3);
     assert!(by_collection
         .result
         .records

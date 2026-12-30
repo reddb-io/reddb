@@ -24,12 +24,12 @@ fn spawn_server(port: u16, data_path: &PathBuf) -> Child {
             "--grpc-bind",
             &format!("127.0.0.1:{port}"),
             "--path",
-            data_path.to_str().expect("utf-8 path"),
+            data_path.to_str().expect(""),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn red server")
+        .expect("")
 }
 
 fn wait_until_ready(port: u16) -> Result<(), String> {
@@ -38,7 +38,7 @@ fn wait_until_ready(port: u16) -> Result<(), String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio rt");
+        .expect("");
     while Instant::now() < deadline {
         let probe = rt.block_on(async {
             let mut c = RedDBClient::connect(&endpoint, None).await?;
@@ -58,67 +58,51 @@ fn sigkill_mid_batched_migration_resumes_without_double_apply() {
     let temp = support::temp_data_dir("chaos-sigkill-migration");
     let data_path = temp.join("data.rdb");
     let port = free_port();
-
     let mut child = spawn_server(port, &data_path);
-    wait_until_ready(port).expect("server ready");
+    wait_until_ready(port).expect("");
     let endpoint = format!("127.0.0.1:{port}");
     let tokio_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .expect("tokio");
+        .expect("");
     tokio_rt.block_on(async {
-        let mut c = RedDBClient::connect(&endpoint, None)
-            .await
-            .expect("connect");
+        let mut c = RedDBClient::connect(&endpoint, None).await.expect("");
         c.query("CREATE TABLE work_items (id BIGINT, status TEXT)")
             .await
-            .expect("create");
+            .expect("");
         for i in 0..200u64 {
             c.query(&format!(
                 "INSERT INTO work_items (id, status) VALUES ({i}, 'pending')"
             ))
             .await
-            .expect("insert");
+            .expect("");
         }
-        c.query("VACUUM FULL").await.expect("vacuum full");
-
+        c.query("VACUUM FULL").await.expect("");
         c.query(
             "CREATE MIGRATION mark_done BATCH 5 ROWS AS \
              UPDATE work_items SET status = 'done' WHERE status = 'pending'",
         )
         .await
-        .expect("create migration");
+        .expect("");
     });
     let endpoint_kill = endpoint.clone();
     let _apply_handle = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("tokio");
+            .expect("");
         let _ = rt.block_on(async {
             let mut c = RedDBClient::connect(&endpoint_kill, None).await?;
             c.query("APPLY MIGRATION mark_done").await
         });
     });
     std::thread::sleep(Duration::from_millis(80));
-    child.kill().expect("kill child");
+    child.kill().expect("");
     let _ = child.wait();
-    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path))
-        .expect("reopen persistent");
-
+    let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&data_path)).expect("");
     rt.exec("APPLY MIGRATION mark_done");
     let done = rt.exec("SELECT * FROM work_items WHERE status = 'done'");
-    assert_eq!(
-        done.result.records.len(),
-        200,
-        "every row should be 'done' after resume — got {}",
-        done.result.records.len()
-    );
-
+    assert_eq!(done.result.records.len(), 200);
     let pending = rt.exec("SELECT * FROM work_items WHERE status = 'pending'");
-    assert_eq!(
-        pending.result.records.len(),
-        0,
-        "no row should remain 'pending'"
-    );
+    assert_eq!(pending.result.records.len(), 0);
 }

@@ -1,5 +1,4 @@
 import init, { runBtreeFixture } from './wasm/pager.js'
-
 self.onmessage = async ({ data: { phase, fixture } }) => {
   let access
   try {

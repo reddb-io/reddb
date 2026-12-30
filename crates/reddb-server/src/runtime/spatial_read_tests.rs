@@ -36,7 +36,7 @@ fn ok(runtime: &RedDBRuntime, user: &str, sql: &str) -> RuntimeQueryResult {
 fn ids(result: &RuntimeQueryResult) -> Vec<String> {
     let records = result.result.records.iter();
     let mut ids: Vec<_> = records
-        .map(|record| record.get("entity_id").expect("entity_id").to_string())
+        .map(|record| record.get("entity_id").expect("").to_string())
         .collect();
     ids.sort();
     ids
@@ -79,12 +79,12 @@ fn fill(runtime: &RedDBRuntime) -> [&'static str; 4] {
 }
 
 fn attach(auth: &Arc<AuthStore>, user: &str, statements: &str) {
-    auth.create_user(user, "p", Role::Write).expect("user");
+    auth.create_user(user, "p", Role::Write).expect("");
     let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
-    auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-        .expect("store policy");
+    auth.put_policy(Policy::from_json_str(&policy).expect(""))
+        .expect("");
     auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-        .expect("attach policy");
+        .expect("");
 }
 
 #[test]
@@ -99,10 +99,10 @@ fn a_row_policy_hides_rows_from_each_form() {
     );
     for table in tables {
         let own = ids(&ok(&runtime, "writer", &search(OWN, table, "")));
-        assert_eq!(own.len(), 2, "{table}");
+        assert_eq!(own.len(), 2);
         for template in SEARCHES {
             let sql = search(template, table, "loc");
-            assert_eq!(ids(&ok(&runtime, "writer", &sql)).len(), 3, "{sql}");
+            assert_eq!(ids(&ok(&runtime, "writer", &sql)).len(), 3);
         }
         for policy in [
             "owner = CURRENT_USER()",
@@ -117,13 +117,13 @@ fn a_row_policy_hides_rows_from_each_form() {
             for template in SEARCHES {
                 let sql = search(template, table, "loc");
                 let found = ids(&ok(&runtime, "writer", &sql));
-                assert_eq!(found, own, "{policy}: {sql}");
+                assert_eq!(found, own);
             }
             let nearest =
                 format!("SEARCH SPATIAL NEAREST -23.43 -46.47 K 1 COLLECTION {table} COLUMN loc");
             let found = ids(&ok(&runtime, "writer", &nearest));
-            assert_eq!(found.len(), 1, "{policy}: {nearest}");
-            assert!(own.contains(&found[0]), "{policy}: {nearest}");
+            assert_eq!(found.len(), 1);
+            assert!(own.contains(&found[0]));
             for sql in [
                 format!("DROP POLICY own ON {table}"),
                 format!("ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"),
@@ -148,8 +148,8 @@ fn each_form_shows_only_the_rows_of_the_tenant() {
             set_current_tenant("nobody".to_string());
             let none = run(&runtime, "writer", &sql);
             clear_current_tenant();
-            assert_eq!(ids(&found.expect(&sql)), own, "{sql}");
-            assert!(ids(&none.expect(&sql)).is_empty(), "{sql}");
+            assert_eq!(ids(&found.expect(&sql)), own);
+            assert!(ids(&none.expect(&sql)).is_empty());
         }
     }
 }
@@ -175,19 +175,16 @@ fn each_form_needs_the_right_to_the_table_and_the_column() {
         for template in SEARCHES {
             let sql = search(template, table, "loc");
             for user in ["free", "no_base"] {
-                assert_eq!(ids(&ok(&runtime, user, &sql)).len(), 3, "{user} {sql}");
+                assert_eq!(ids(&ok(&runtime, user, &sql)).len(), 3);
             }
             for user in ["elsewhere", "no_loc"] {
                 let error = run(&runtime, user, &sql).expect_err(&sql);
-                assert!(error.contains("denie"), "{user} {sql}: {error}");
+                assert!(error.contains("denie"));
             }
             for column in ["zz", "zz.loc", "body.loc"] {
                 let sql = search(template, table, column);
                 let found = run(&runtime, "no_loc", &sql).map(|result| ids(&result));
-                assert!(
-                    found.as_ref().map_or(true, Vec::is_empty),
-                    "{sql}: {found:?}"
-                );
+                assert!(found.as_ref().map_or(true, Vec::is_empty));
             }
         }
     }
@@ -196,8 +193,7 @@ fn each_form_needs_the_right_to_the_table_and_the_column() {
 #[test]
 fn a_masked_position_is_refused() {
     let (runtime, auth) = setup_auth_runtime();
-    auth.create_user("trusted", "p", Role::Write)
-        .expect("trusted");
+    auth.create_user("trusted", "p", Role::Write).expect("");
     for sql in [
         "CREATE TABLE homes (n INT PRIMARY KEY, loc GEOPOINT MASKED WITH NULL, base GEOPOINT)",
         "INSERT INTO homes (n, loc, base) VALUES (1, '-23.41,-46.47', '10.5,20.5')",
@@ -208,10 +204,10 @@ fn a_masked_position_is_refused() {
     for template in SEARCHES {
         let sql = search(template, "homes", "loc");
         let error = run(&runtime, "writer", &sql).expect_err(&sql);
-        assert!(error.contains("masked for you"), "{sql}: {error}");
-        assert_eq!(ids(&ok(&runtime, "trusted", &sql)).len(), 1, "{sql}");
+        assert!(error.contains("masked for you"));
+        assert_eq!(ids(&ok(&runtime, "trusted", &sql)).len(), 1);
         let sql = search(template, "homes", "zz");
-        assert!(ids(&ok(&runtime, "writer", &sql)).is_empty(), "{sql}");
+        assert!(ids(&ok(&runtime, "writer", &sql)).is_empty());
     }
     let base = "SEARCH SPATIAL RADIUS 10.5 20.5 1 COLLECTION homes COLUMN base";
     assert_eq!(ids(&ok(&runtime, "writer", base)).len(), 1);
@@ -229,7 +225,7 @@ fn the_notice_counts_only_visible_rows() {
     let with_notice = [SEARCHES[0], SEARCHES[1], SEARCHES[3]];
     let notice = |template| ok(&runtime, "writer", &search(template, "bare", "loc")).notice;
     for template in with_notice {
-        assert!(notice(template).is_some(), "{template}");
+        assert!(notice(template).is_some());
     }
     for sql in [
         "CREATE POLICY own ON bare USING (owner = CURRENT_USER())",
@@ -238,7 +234,7 @@ fn the_notice_counts_only_visible_rows() {
         ok(&runtime, "admin", sql);
     }
     for template in with_notice {
-        assert_eq!(notice(template), None, "{template}");
+        assert_eq!(notice(template), None);
     }
 }
 
@@ -249,7 +245,7 @@ fn the_named_position_is_the_one_that_is_searched() {
         for (column, expected) in [("loc", 0), ("base", 3)] {
             let sql =
                 format!("SEARCH SPATIAL RADIUS 10.5 20.5 1 COLLECTION {table} COLUMN {column}");
-            assert_eq!(ids(&ok(&runtime, "writer", &sql)).len(), expected, "{sql}");
+            assert_eq!(ids(&ok(&runtime, "writer", &sql)).len(), expected);
         }
     }
 }

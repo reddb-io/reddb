@@ -1,3 +1,5 @@
+use crate::storage::primitives::split_block_bloom::SplitBlockBloom;
+use crate::storage::unified::entity::RowData;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -82,7 +84,6 @@ fn classify_field_inner(
             };
         }
     }
-
     EntityFieldKind::RowField(column.to_string())
 }
 
@@ -104,7 +105,6 @@ impl EntityColumnResolver {
             .collect();
         Self { kinds }
     }
-
     pub fn get_value<'a>(
         &'a self,
         idx: usize,
@@ -306,17 +306,14 @@ fn equals_unhashed(candidate: &Value, set: &HashSet<Value>, hashed: Option<DataT
             .any(|value| crate::runtime::join_filter::runtime_values_equal(candidate, value))
 }
 
-fn row_has_document_body(row: &crate::storage::unified::entity::RowData) -> bool {
+fn row_has_document_body(row: &RowData) -> bool {
     matches!(
         row.get_field("body"),
         Some(Value::Json(_)) | Some(Value::Blob(_))
     )
 }
 
-fn document_body_field(
-    row: &crate::storage::unified::entity::RowData,
-    name: &str,
-) -> Option<Value> {
+fn document_body_field(row: &RowData, name: &str) -> Option<Value> {
     match row.get_field("body") {
         Some(Value::Json(bytes)) => crate::document_body::read_body_field(bytes, name),
         _ => None,
@@ -348,7 +345,7 @@ pub enum CompiledEntityOp {
         kind: EntityFieldKind,
         set: Arc<HashSet<Value>>,
         hashed: Option<DataType>,
-        bloom: Arc<crate::storage::primitives::split_block_bloom::SplitBlockBloom>,
+        bloom: Arc<SplitBlockBloom>,
     },
     Like {
         kind: EntityFieldKind,
@@ -407,7 +404,6 @@ impl GeoTest {
     ) -> Option<(&'a FieldRef, Self)> {
         use crate::storage::doc_bitmap_cache::{flip_compare_op, literal_expr_f64};
         use reddb_rql::ast::geo_predicate::geo_within_truth_test;
-
         let ordered = |call: &'a Expr, op: CompareOp, other: &'a Expr| {
             let Expr::FunctionCall { name, args, .. } = call else {
                 return None;
@@ -441,7 +437,6 @@ impl GeoTest {
         };
         ordered(lhs, op, rhs).or_else(|| ordered(rhs, flip_compare_op(op), lhs))
     }
-
     fn matches(&self, (lat, lon): (f64, f64)) -> RedDBResult<bool> {
         match self {
             Self::Distance {
@@ -557,7 +552,6 @@ impl CompiledEntityFilter {
             Some(ordering.is_eq() && !self.missing_required_field(entity))
         })
     }
-
     fn missing_required_field(&self, entity: &UnifiedEntity) -> bool {
         let kind_field_query = matches!(
             entity.kind,
@@ -568,7 +562,6 @@ impl CompiledEntityFilter {
             && entity.field_bloom != 0
             && (entity.field_bloom & self.required_bloom) != self.required_bloom
     }
-
     pub fn compile(filter: &Filter, table_name: &str, table_alias: &str) -> Self {
         let mut ops = Vec::new();
         compile_into(filter, table_name, table_alias, None, &mut ops);
@@ -582,7 +575,6 @@ impl CompiledEntityFilter {
             required_bloom,
         }
     }
-
     pub fn compile_with_schema(
         filter: &Filter,
         table_name: &str,
@@ -601,21 +593,16 @@ impl CompiledEntityFilter {
             required_bloom,
         }
     }
-
     pub fn op_count(&self) -> usize {
         self.ops.len()
     }
-
     pub fn has_fallback(&self) -> bool {
         self.has_fallback
     }
-
     #[cfg(test)]
     pub fn evaluate(&self, entity: &UnifiedEntity) -> CompiledEntityFilterDecision {
-        self.try_evaluate(entity)
-            .expect("fixture compiled filter has no operating failure")
+        self.try_evaluate(entity).expect("")
     }
-
     pub fn try_evaluate(
         &self,
         entity: &UnifiedEntity,
@@ -626,7 +613,6 @@ impl CompiledEntityFilter {
         const STACK_CAP: usize = 32;
         let mut stack: [Option<bool>; STACK_CAP] = [None; STACK_CAP];
         let mut sp = 0usize;
-
         macro_rules! push_opt {
             ($v:expr) => {
                 if sp < STACK_CAP {
@@ -664,7 +650,6 @@ impl CompiledEntityFilter {
                 _ => None,
             }
         }
-
         for op in &self.ops {
             match op {
                 CompiledEntityOp::Compare { kind, op, value } => {
@@ -920,7 +905,6 @@ fn compile_into(
             None => classify_field(field, table_name, table_alias),
         }
     };
-
     match filter {
         Filter::Compare { field, op, value } => {
             let kind = classify(field);
@@ -982,10 +966,7 @@ fn compile_into(
                 });
             } else {
                 let set: HashSet<Value> = values.iter().cloned().collect();
-                let mut bloom =
-                    crate::storage::primitives::split_block_bloom::SplitBlockBloom::with_capacity(
-                        values.len(),
-                    );
+                let mut bloom = SplitBlockBloom::with_capacity(values.len());
                 for v in values {
                     bloom.insert(crate::storage::primitives::split_block_bloom::hash_value_u32(v));
                 }
@@ -1079,7 +1060,6 @@ mod tests {
     use super::*;
     use reddb_rql::ast::{CompareOp, FieldRef, Filter};
     use reddb_types::Value;
-
     #[test]
     fn classify_system_entity_id() {
         let f = FieldRef::TableColumn {
@@ -1091,7 +1071,6 @@ mod tests {
             EntityFieldKind::SystemEntityId
         ));
     }
-
     #[test]
     fn classify_user_column_as_row_field() {
         let f = FieldRef::TableColumn {
@@ -1100,10 +1079,9 @@ mod tests {
         };
         match classify_field(&f, "users", "u") {
             EntityFieldKind::RowField(name) => assert_eq!(name, "name"),
-            other => panic!("expected RowField(name), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn classify_column_named_like_a_position() {
         let f = FieldRef::TableColumn {
@@ -1112,10 +1090,9 @@ mod tests {
         };
         match classify_field(&f, "users", "u") {
             EntityFieldKind::RowField(name) => assert_eq!(name, "c3"),
-            other => panic!("expected RowField(c3), got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn classify_document_path() {
         let f = FieldRef::TableColumn {
@@ -1126,10 +1103,9 @@ mod tests {
             EntityFieldKind::DocumentPath(path) => {
                 assert_eq!(path, "data.nested.value");
             }
-            other => panic!("expected DocumentPath, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn compile_simple_eq() {
         let filter = Filter::Compare {
@@ -1143,7 +1119,6 @@ mod tests {
         let compiled = CompiledEntityFilter::compile(&filter, "users", "u");
         assert_eq!(compiled.op_count(), 1);
     }
-
     #[test]
     fn compile_and_two_predicates() {
         let lhs = Filter::Compare {
@@ -1166,7 +1141,6 @@ mod tests {
         let c = CompiledEntityFilter::compile(&f, "users", "u");
         assert_eq!(c.op_count(), 3);
     }
-
     #[test]
     fn compile_falls_back_on_document_path() {
         let f = Filter::Compare {
@@ -1181,10 +1155,9 @@ mod tests {
         assert_eq!(c.op_count(), 1);
         match &c.ops[0] {
             CompiledEntityOp::Fallback(_) => {}
-            other => panic!("expected Fallback, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn compile_with_schema_emits_row_field_fast() {
         let schema = vec!["id".to_string(), "name".to_string(), "age".to_string()];
@@ -1206,10 +1179,9 @@ mod tests {
                 assert_eq!(name, "name");
                 assert_eq!(*idx, 1);
             }
-            other => panic!("expected RowFieldFast, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn compile_with_schema_unknown_column_falls_back_to_row_field() {
         let schema = vec!["id".to_string(), "name".to_string()];
@@ -1227,10 +1199,9 @@ mod tests {
                 kind: EntityFieldKind::RowField(name),
                 ..
             } => assert_eq!(name, "email"),
-            other => panic!("expected RowField fallback, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn compile_with_schema_system_fields_unchanged() {
         let schema = vec!["id".to_string(), "name".to_string()];
@@ -1248,10 +1219,9 @@ mod tests {
                 kind: EntityFieldKind::SystemEntityId,
                 ..
             } => {}
-            other => panic!("expected SystemEntityId, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn vector_filters_agree_with_and_without_schema() {
         let mut entity =
@@ -1284,7 +1254,6 @@ mod tests {
             },
         );
     }
-
     #[test]
     fn compiled_filter_matches_timeseries_native_fields() {
         let filter = Filter::Compare {
@@ -1311,13 +1280,11 @@ mod tests {
                 ..Default::default()
             })),
         );
-
         assert_eq!(
             compiled.evaluate(&entity),
             CompiledEntityFilterDecision::Match
         );
     }
-
     fn make_row_entity(id: u64, columns: Vec<(String, Value)>) -> UnifiedEntity {
         let kind = crate::storage::EntityKind::TableRow {
             table: std::sync::Arc::from("users"),
@@ -1332,7 +1299,6 @@ mod tests {
             crate::storage::EntityData::Row(row),
         )
     }
-
     #[test]
     fn physical_integer_equality_only_proves_exact_results() {
         let filter = Filter::Compare {
@@ -1399,7 +1365,6 @@ mod tests {
             CompiledEntityFilterDecision::Reject
         ));
     }
-
     #[test]
     fn evaluate_batch_matches_per_row_results() {
         let filter = Filter::Compare {
@@ -1418,7 +1383,6 @@ mod tests {
             make_row_entity(4, vec![("age".to_string(), Value::Integer(30))]),
         ];
         let refs: Vec<&UnifiedEntity> = entities.iter().collect();
-
         let mut mask = Vec::new();
         compiled.evaluate_batch(&refs, &mut mask);
         assert_eq!(
@@ -1431,7 +1395,6 @@ mod tests {
             ]
         );
     }
-
     #[test]
     fn fallback_evaluation_requires_an_explicit_runtime_decision() {
         let filter = Filter::Compare {
@@ -1444,13 +1407,11 @@ mod tests {
         };
         let compiled = CompiledEntityFilter::compile(&filter, "users", "u");
         let entity = make_row_entity(1, vec![]);
-
         assert_eq!(
             compiled.evaluate(&entity),
             CompiledEntityFilterDecision::NeedsFallback
         );
     }
-
     #[test]
     fn missing_field_bloom_does_not_override_null_or_boolean_semantics() {
         let marker = FieldRef::TableColumn {
@@ -1462,14 +1423,12 @@ mod tests {
             column: "id".to_string(),
         };
         let entity = make_row_entity(1, vec![("id".to_string(), Value::Integer(1))]);
-
         let is_null =
             CompiledEntityFilter::compile(&Filter::IsNull(marker.clone()), "users", "users");
         assert_eq!(
             is_null.evaluate(&entity),
             CompiledEntityFilterDecision::Match
         );
-
         let alternative = CompiledEntityFilter::compile(
             &Filter::Or(
                 Box::new(Filter::Compare {
@@ -1490,7 +1449,6 @@ mod tests {
             alternative.evaluate(&entity),
             CompiledEntityFilterDecision::Match
         );
-
         let negated = CompiledEntityFilter::compile(
             &Filter::Not(Box::new(Filter::Compare {
                 field: marker,
@@ -1505,7 +1463,6 @@ mod tests {
             CompiledEntityFilterDecision::Match
         );
     }
-
     #[test]
     fn evaluate_batch_on_empty_slice_is_noop() {
         let filter = Filter::Compare {
@@ -1522,11 +1479,9 @@ mod tests {
         compiled.evaluate_batch(&entities, &mut mask);
         assert!(mask.is_empty());
     }
-
     #[test]
     fn b88b_compiled_and_generic_evaluator_parity_on_timeseries_fields() {
         use std::collections::HashMap;
-
         let make_ts = |rid: u64, fields: Vec<(&str, Value)>| {
             let mut field_map = HashMap::new();
             for (k, v) in fields {
@@ -1548,7 +1503,6 @@ mod tests {
                 })),
             )
         };
-
         let row_a = make_ts(
             1031,
             vec![
@@ -1569,7 +1523,6 @@ mod tests {
             1033,
             vec![("region", Value::text("c")), ("units", Value::Integer(42))],
         );
-
         let eq = |col: &str, val: Value| Filter::Compare {
             field: FieldRef::TableColumn {
                 table: String::new(),
@@ -1578,7 +1531,6 @@ mod tests {
             op: CompareOp::Eq,
             value: val,
         };
-
         let schema = vec![
             "id".to_string(),
             "region".to_string(),
@@ -1594,7 +1546,6 @@ mod tests {
             (eq("units", Value::Integer(41)), [false, true, false]),
             (eq("metric", Value::text("cpu")), [true, true, true]),
         ];
-
         for (filter, expected) in cases {
             let compiled = CompiledEntityFilter::compile(&filter, "ticks", "ticks");
             let compiled_fast =
@@ -1609,36 +1560,24 @@ mod tests {
                 } else {
                     CompiledEntityFilterDecision::Reject
                 };
-                assert_eq!(
-                    compiled.evaluate(entity),
-                    want_dec,
-                    "compiled filter {filter:?}"
-                );
-                assert_eq!(
-                    compiled_fast.evaluate(entity),
-                    want_dec,
-                    "compiled_fast filter {filter:?}"
-                );
+                assert_eq!(compiled.evaluate(entity), want_dec);
+                assert_eq!(compiled_fast.evaluate(entity), want_dec);
                 assert_eq!(
                     evaluate_entity_filter(entity, &filter, "ticks", "ticks"),
-                    want,
-                    "generic filter {filter:?}"
+                    want
                 );
             }
         }
     }
-
     #[test]
     fn b88b_timeseries_where_and_delete_target_business_id_never_physical_rid() {
         use crate::{RedDBOptions, RedDBRuntime};
-
         for indexed in [false, true] {
-            let dir = tempfile::tempdir().expect("tempdir");
+            let dir = tempfile::tempdir().expect("");
             let path = dir.path().join(format!("b88b_idx_{indexed}.rdb"));
             let opts = RedDBOptions::persistent(&path).with_bounded_disk_residency(true);
-
             let (r1, r5): (u64, u64) = {
-                let runtime = RedDBRuntime::with_options(opts.clone()).expect("open");
+                let runtime = RedDBRuntime::with_options(opts.clone()).expect("");
                 runtime.exec("CREATE TIMESERIES ticks");
                 if indexed {
                     runtime.exec("CREATE INDEX idx_ticks_id ON ticks (id)");
@@ -1652,10 +1591,7 @@ mod tests {
                 let r1_res = runtime.exec("SELECT rid FROM ticks");
                 let Some(Value::UnsignedInteger(r1)) = r1_res.result.records[0].get("rid").cloned()
                 else {
-                    panic!(
-                        "expected UnsignedInteger rid, got {:?}",
-                        r1_res.result.records[0].get("rid")
-                    );
+                    panic!("{:?}", r1_res.result.records[0].get("rid"));
                 };
                 runtime.exec(&format!(
                     "INSERT INTO ticks (metric, value, timestamp, id, region, units) \
@@ -1678,45 +1614,29 @@ mod tests {
                          VALUES ('cpu', 6.0, 1700000000000000005, 'tick-{r1}', 'f', 45)"
                 ));
                 let r5_res = runtime.exec("SELECT rid FROM ticks WHERE region = 'e'");
-                assert_eq!(
-                    r5_res.result.records.len(),
-                    1,
-                    "indexed={indexed}: region='e' must match"
-                );
+                assert_eq!(r5_res.result.records.len(), 1);
                 let Some(Value::UnsignedInteger(r5)) = r5_res.result.records[0].get("rid").cloned()
                 else {
-                    panic!("expected UnsignedInteger r5");
+                    panic!();
                 };
-
                 let assert_selects = |rt: &RedDBRuntime, phase: &str| {
                     let by_r1 = rt
                         .exec(&format!(
                             "SELECT rid, id, region, units FROM ticks WHERE id = {r1} ORDER BY region ASC"
                         ));
                     let recs = &by_r1.result.records;
-                    assert!(
-                        recs.len() == 2 || recs.len() == 3,
-                        "indexed={indexed} {phase}: WHERE id={r1} got {recs:?}"
-                    );
+                    assert!(recs.len() == 2 || recs.len() == 3);
                     assert_eq!(recs[0].get("region"), Some(&Value::text("b")));
                     assert_eq!(recs[1].get("region"), Some(&Value::text("c")));
                     for rec in recs {
-                        assert_ne!(
-                            rec.get("rid"),
-                            Some(&Value::UnsignedInteger(r1)),
-                            "indexed={indexed} {phase}: WHERE id={r1} MUST NOT match Row 1 by physical rid!"
-                        );
+                        assert_ne!(rec.get("rid"), Some(&Value::UnsignedInteger(r1)));
                         assert_ne!(rec.get("region"), Some(&Value::text("a")));
                         assert_ne!(rec.get("region"), Some(&Value::text("e")));
                         assert_ne!(rec.get("region"), Some(&Value::text("f")));
                     }
                     let by_900001 =
                         rt.exec("SELECT rid, id, region, units FROM ticks WHERE id = 900001");
-                    assert_eq!(
-                        by_900001.result.records.len(),
-                        1,
-                        "indexed={indexed} {phase}"
-                    );
+                    assert_eq!(by_900001.result.records.len(), 1);
                     assert_eq!(
                         by_900001.result.records[0].get("rid"),
                         Some(&Value::UnsignedInteger(r1))
@@ -1728,7 +1648,7 @@ mod tests {
                     let by_str = rt.exec(&format!(
                         "SELECT rid, id, region, units FROM ticks WHERE id = 'tick-{r1}'"
                     ));
-                    assert_eq!(by_str.result.records.len(), 1, "indexed={indexed} {phase}");
+                    assert_eq!(by_str.result.records.len(), 1);
                     assert_eq!(
                         by_str.result.records[0].get("region"),
                         Some(&Value::text("f"))
@@ -1736,36 +1656,22 @@ mod tests {
                     let by_num_str = rt.exec(&format!(
                         "SELECT rid, id, region FROM ticks WHERE id = '{r1}'"
                     ));
-                    assert!(
-                        by_num_str
-                            .result
-                            .records
-                            .iter()
-                            .any(|rec| rec.get("region") == Some(&Value::text("d"))),
-                        "indexed={indexed} {phase}: expected region='d' for WHERE id='{r1}'"
-                    );
-                    assert!(
-                        by_num_str
-                            .result
-                            .records
-                            .iter()
-                            .all(|rec| rec.get("rid") != Some(&Value::UnsignedInteger(r1))),
-                        "indexed={indexed} {phase}: WHERE id='{r1}' must never match physical rid={r1}"
-                    );
+                    assert!(by_num_str
+                        .result
+                        .records
+                        .iter()
+                        .any(|rec| rec.get("region") == Some(&Value::text("d"))));
+                    assert!(by_num_str
+                        .result
+                        .records
+                        .iter()
+                        .all(|rec| rec.get("rid") != Some(&Value::UnsignedInteger(r1))));
                     let by_r5 = rt.exec(&format!(
                         "SELECT rid, id, region FROM ticks WHERE id = {r5}"
                     ));
-                    assert!(
-                        by_r5.result.records.is_empty(),
-                        "indexed={indexed} {phase}: absent id must not alias rid={r5}: {:?}",
-                        by_r5.result.records
-                    );
+                    assert!(by_r5.result.records.is_empty());
                     let by_region = rt.exec("SELECT id, units FROM ticks WHERE region = 'b'");
-                    assert_eq!(
-                        by_region.result.records.len(),
-                        1,
-                        "indexed={indexed} {phase}"
-                    );
+                    assert_eq!(by_region.result.records.len(), 1);
                     assert_eq!(
                         by_region.result.records[0].get("id"),
                         Some(&Value::Integer(r1 as i64))
@@ -1775,11 +1681,7 @@ mod tests {
                         Some(&Value::Integer(41))
                     );
                     let by_units = rt.exec("SELECT id, region FROM ticks WHERE units = 41");
-                    assert_eq!(
-                        by_units.result.records.len(),
-                        1,
-                        "indexed={indexed} {phase}"
-                    );
+                    assert_eq!(by_units.result.records.len(), 1);
                     assert_eq!(
                         by_units.result.records[0].get("id"),
                         Some(&Value::Integer(r1 as i64))
@@ -1791,11 +1693,7 @@ mod tests {
                     let by_rid = rt.exec(&format!(
                         "SELECT rid, id, region, units FROM ticks WHERE rid = {r1}"
                     ));
-                    assert_eq!(
-                        by_rid.result.records.len(),
-                        1,
-                        "indexed={indexed} {phase}: WHERE rid = {r1} must resolve TimeSeries"
-                    );
+                    assert_eq!(by_rid.result.records.len(), 1);
                     assert_eq!(
                         by_rid.result.records[0].get("rid"),
                         Some(&Value::UnsignedInteger(r1))
@@ -1813,22 +1711,19 @@ mod tests {
                         Some(&Value::Integer(40))
                     );
                 };
-
                 assert_selects(&runtime, "pre-checkpoint");
-                runtime.checkpoint().expect("checkpoint");
+                runtime.checkpoint().expect("");
                 assert_selects(&runtime, "post-checkpoint");
                 (r1, r5)
             };
             {
-                let reopened = RedDBRuntime::with_options(opts.clone()).expect("reopen 1");
+                let reopened = RedDBRuntime::with_options(opts.clone()).expect("");
                 let post_reopen_id = reopened.exec(&format!(
                     "SELECT rid, id, region FROM ticks WHERE id = {r1} ORDER BY region ASC"
                 ));
                 assert!(
                     post_reopen_id.result.records.len() == 2
-                        || post_reopen_id.result.records.len() == 3,
-                    "indexed={indexed} post-reopen WHERE id={r1} got {:?}",
-                    post_reopen_id.result.records
+                        || post_reopen_id.result.records.len() == 3
                 );
                 assert!(post_reopen_id
                     .result
@@ -1853,22 +1748,13 @@ mod tests {
                     by_rid.result.records[0].get("region"),
                     Some(&Value::text("a"))
                 );
-
                 reopened.exec("ALTER TABLE ticks SET APPEND_ONLY = false");
                 let deleted = reopened.exec(&format!(
                     "DELETE FROM ticks WHERE id = {r1} RETURNING rid, id, region"
                 ));
-                assert!(
-                    deleted.result.records.len() == 2 || deleted.result.records.len() == 3,
-                    "indexed={indexed}: DELETE WHERE id={r1} deleted {:?}",
-                    deleted.result.records
-                );
+                assert!(deleted.result.records.len() == 2 || deleted.result.records.len() == 3);
                 for rec in &deleted.result.records {
-                    assert_ne!(
-                        rec.get("rid"),
-                        Some(&Value::UnsignedInteger(r1)),
-                        "indexed={indexed}: DELETE WHERE id={r1} MUST NEVER delete Row 1 by physical rid!"
-                    );
+                    assert_ne!(rec.get("rid"), Some(&Value::UnsignedInteger(r1)));
                     assert_ne!(rec.get("region"), Some(&Value::text("a")));
                 }
                 assert!(deleted
@@ -1881,44 +1767,31 @@ mod tests {
                     .records
                     .iter()
                     .any(|rec| rec.get("region") == Some(&Value::text("c"))));
-
                 let remaining =
                     reopened.exec("SELECT rid, id, region FROM ticks ORDER BY region ASC");
-                assert!(
-                    remaining
-                        .result
-                        .records
-                        .iter()
-                        .any(|rec| rec.get("rid") == Some(&Value::UnsignedInteger(r1))
-                            && rec.get("id") == Some(&Value::Integer(900_001))
-                            && rec.get("region") == Some(&Value::text("a"))),
-                    "indexed={indexed}: Row 1 (rid={r1}, id=900001, 'a') MUST remain alive!"
-                );
-                assert!(
-                    remaining
-                        .result
-                        .records
-                        .iter()
-                        .any(|rec| rec.get("rid") == Some(&Value::UnsignedInteger(r5))
-                            && rec.get("region") == Some(&Value::text("e"))),
-                    "indexed={indexed}: Row 5 ('e') MUST remain alive!"
-                );
-                assert!(
-                    remaining.result.records.iter().any(|rec| rec.get("id")
-                        == Some(&Value::text(format!("tick-{r1}")))
-                        && rec.get("region") == Some(&Value::text("f"))),
-                    "indexed={indexed}: Row 6 ('tick-{r1}', 'f') MUST remain alive!"
-                );
-                assert!(
-                    remaining.result.records.iter().all(|rec| {
-                        rec.get("region") != Some(&Value::text("b"))
-                            && rec.get("region") != Some(&Value::text("c"))
-                    }),
-                    "indexed={indexed}: business-id rows 'b' and 'c' must be deleted!"
-                );
-                reopened.checkpoint().expect("checkpoint after delete");
+                assert!(remaining
+                    .result
+                    .records
+                    .iter()
+                    .any(|rec| rec.get("rid") == Some(&Value::UnsignedInteger(r1))
+                        && rec.get("id") == Some(&Value::Integer(900_001))
+                        && rec.get("region") == Some(&Value::text("a"))));
+                assert!(remaining
+                    .result
+                    .records
+                    .iter()
+                    .any(|rec| rec.get("rid") == Some(&Value::UnsignedInteger(r5))
+                        && rec.get("region") == Some(&Value::text("e"))));
+                assert!(remaining.result.records.iter().any(|rec| rec.get("id")
+                    == Some(&Value::text(format!("tick-{r1}")))
+                    && rec.get("region") == Some(&Value::text("f"))));
+                assert!(remaining.result.records.iter().all(|rec| {
+                    rec.get("region") != Some(&Value::text("b"))
+                        && rec.get("region") != Some(&Value::text("c"))
+                }));
+                reopened.checkpoint().expect("");
             }
-            let reopened2 = RedDBRuntime::with_options(opts).expect("reopen 2");
+            let reopened2 = RedDBRuntime::with_options(opts).expect("");
             let remaining2 =
                 reopened2.exec("SELECT rid, id, region FROM ticks ORDER BY region ASC");
             assert_eq!(

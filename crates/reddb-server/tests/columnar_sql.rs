@@ -5,7 +5,7 @@ use reddb_types::Value;
 use runtime_ext::RuntimeTestExt;
 
 fn seed(rows: u64) -> RedDBRuntime {
-    let rt = RedDBRuntime::in_memory().expect("open");
+    let rt = RedDBRuntime::in_memory().expect("");
     insert_and_seal(&rt, rows);
     rt
 }
@@ -20,7 +20,7 @@ fn insert_and_seal(rt: &RedDBRuntime, rows: u64) {
             .join(",");
         rt.exec(&format!("INSERT INTO cpu (ts, value) VALUES {values}"));
     }
-    assert_eq!(rt.seal_hypertable_chunks("cpu").expect("seal"), 1);
+    assert_eq!(rt.seal_hypertable_chunks("cpu").expect(""), 1);
 }
 
 fn timestamp(i: u64) -> u64 {
@@ -44,7 +44,7 @@ fn persistent_sql_range_latency() {
     let single_file = std::env::var_os("REDDB_BENCH_SINGLE_FILE").is_some();
     const CHILD_DB: &str = "REDDB_BENCH_CHILD_DB";
     let Some(path) = std::env::var_os(CHILD_DB) else {
-        let dir = tempfile::tempdir().expect("benchmark directory");
+        let dir = tempfile::tempdir().expect("");
         let path = dir.path().join("cpu.rdb");
         for phase in ["checkpoint", "restart"] {
             assert_eq!(path.exists(), phase == "restart");
@@ -58,8 +58,8 @@ fn persistent_sql_range_latency() {
                 .env(CHILD_DB, &path)
                 .env("REDDB_BENCH_PHASE", phase)
                 .status()
-                .expect("run benchmark child");
-            assert!(status.success(), "{phase} failed");
+                .expect("");
+            assert!(status.success());
         }
         return;
     };
@@ -67,15 +67,15 @@ fn persistent_sql_range_latency() {
     let phase = std::env::var("REDDB_BENCH_PHASE").unwrap();
     let start = std::time::Instant::now();
     let options = if single_file {
-        RedDBOptions::embedded_single_file(&path).expect("single file")
+        RedDBOptions::embedded_single_file(&path).expect("")
     } else {
         RedDBOptions::persistent(&path)
     };
-    let rt = RedDBRuntime::with_options(options).expect("open");
+    let rt = RedDBRuntime::with_options(options).expect("");
     let open_ns = start.elapsed().as_nanos();
     if phase == "checkpoint" {
         insert_and_seal(&rt, 50_000);
-        rt.checkpoint().expect("persist benchmark");
+        rt.checkpoint().expect("");
     } else {
         assert_eq!(phase, "restart");
         rt.exec("SET CONFIG runtime.result_cache.enabled = false");
@@ -101,7 +101,7 @@ fn persistent_sql_range_latency() {
     );
     let scan = rt
         .columnar_chunk_range_scan("cpu", 0, 0, u64::MAX)
-        .expect("read persisted RDCC");
+        .expect("");
     let points = &scan.points;
     let wide = points
         .iter()
@@ -140,9 +140,9 @@ fn measure_ranges(rt: &RedDBRuntime, diagnostics: bool) {
                 let start = std::time::Instant::now();
                 let result = rt.exec(std::hint::black_box(&sql)).result;
                 let elapsed = start.elapsed().as_nanos();
-                assert_eq!(result.records.len(), 1, "{sql}: {result:?}");
+                assert_eq!(result.records.len(), 1);
                 for (key, value) in &expected {
-                    assert_eq!(result.records[0].get(key), Some(value), "{sql}: {result:?}");
+                    assert_eq!(result.records[0].get(key), Some(value));
                 }
                 if diagnostics && iteration == 0 {
                     println!("first_ns,{window},{name},{elapsed}");
@@ -183,7 +183,6 @@ fn single_file_restores_the_sealed_block_and_rejects_stale_coverage() {
 #[test]
 fn verified_paged_reopen_skips_primary_row_validation() {
     use reddb_engine::storage::scan_metrics::capture;
-
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("verified.rdb");
     let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).unwrap();
@@ -310,12 +309,8 @@ fn check_count(rt: &RedDBRuntime, predicate: &str, expected: i64, columnar: bool
     let count = || {
         let (result, metrics) =
             reddb_engine::storage::scan_metrics::capture(|| rt.exec(&sql).result);
-        assert_eq!(
-            result.records[0].get("n"),
-            Some(&Value::Integer(expected)),
-            "{sql}"
-        );
-        metrics.count_scan.expect("observed count")
+        assert_eq!(result.records[0].get("n"), Some(&Value::Integer(expected)));
+        metrics.count_scan.expect("")
     };
     let mut scan = count();
     for _ in 0..100 {
@@ -326,25 +321,15 @@ fn check_count(rt: &RedDBRuntime, predicate: &str, expected: i64, columnar: bool
         scan = count();
     }
     assert_eq!(scan.matched, expected as u64);
-    assert_eq!(
-        scan.resident + scan.decoded == 0,
-        columnar,
-        "{sql} visited {} resident and {} decoded rows",
-        scan.resident,
-        scan.decoded
-    );
+    assert_eq!(scan.resident + scan.decoded == 0, columnar);
 }
 
 fn check_pair(rt: &RedDBRuntime, predicate: &str, count: i64, sum: Value) {
     let sql = format!("SELECT COUNT(*) AS n, SUM(value) AS total FROM cpu WHERE {predicate}");
     let result = rt.exec(&sql).result;
     assert_eq!(result.records.len(), 1);
-    assert_eq!(
-        result.records[0].get("n"),
-        Some(&Value::Integer(count)),
-        "{sql}"
-    );
-    assert_eq!(result.records[0].get("total"), Some(&sum), "{sql}");
+    assert_eq!(result.records[0].get("n"), Some(&Value::Integer(count)));
+    assert_eq!(result.records[0].get("total"), Some(&sum));
 }
 
 #[test]
@@ -359,7 +344,6 @@ fn sealed_sql_ranges_require_exact_predicates_and_current_rows() {
     check_count(&rt, "ts >= 2 AND ts != 4", 7, false);
     check_count(&rt, "ts >= 2 AND value < 68", 2, false);
     check_pair(&rt, "ts >= 2 AND value < 68", 2, Value::Integer(85));
-
     rt.exec("INSERT INTO cpu (ts, value) VALUES (3, 99)");
     check_count(&rt, "ts BETWEEN 2 AND 6", 6, false);
     check_pair(&rt, "ts BETWEEN 2 AND 6", 6, Value::Integer(439));
@@ -369,13 +353,13 @@ fn sealed_sql_ranges_require_exact_predicates_and_current_rows() {
 
 #[test]
 fn two_sealed_blocks_preserve_duplicate_endpoints_and_aliases() {
-    let rt = RedDBRuntime::in_memory().expect("open");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
     rt.exec(
         "INSERT INTO cpu (ts, value) VALUES (3,2),(1,3),(3,4),(2,5), \
         (3600000000000,6),(3600000000001,7),(3600000000000,8),(3600000000002,9)",
     );
-    assert_eq!(rt.seal_hypertable_chunks("cpu").expect("seal"), 2);
+    assert_eq!(rt.seal_hypertable_chunks("cpu").expect(""), 2);
     check_count(&rt, "ts BETWEEN 3 AND 3600000000000", 4, true);
     check_pair(&rt, "ts BETWEEN 3 AND 3600000000000", 4, Value::Integer(20));
     let result = rt
@@ -386,23 +370,23 @@ fn two_sealed_blocks_preserve_duplicate_endpoints_and_aliases() {
 
 #[test]
 fn nulls_are_not_columnar_zeroes() {
-    let rt = RedDBRuntime::in_memory().expect("open");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
     rt.exec("INSERT INTO cpu (ts, value) VALUES (1,NULL),(2,NULL),(4,2),(3,3)");
-    assert_eq!(rt.seal_hypertable_chunks("cpu").expect("seal"), 1);
+    assert_eq!(rt.seal_hypertable_chunks("cpu").expect(""), 1);
     check_pair(&rt, "ts <= 2", 2, Value::Null);
     check_pair(&rt, "ts >= 1", 4, Value::Integer(5));
 }
 
 #[test]
 fn inexact_sum_preserves_the_original_scan_order() {
-    let rt = RedDBRuntime::in_memory().expect("open");
+    let rt = RedDBRuntime::in_memory().expect("");
     rt.exec("SET CONFIG runtime.result_cache.enabled = false");
     rt.exec("CREATE HYPERTABLE cpu TIME_COLUMN ts CHUNK_INTERVAL '1h'");
     rt.exec("INSERT INTO cpu (ts, value) VALUES (1,10000000000000000),(3,-10000000000000000),(2,1),(4,0)");
     let sql = "SELECT SUM(value) AS total FROM cpu WHERE ts BETWEEN 1 AND 4";
     let before = rt.exec(sql).result;
-    assert_eq!(rt.seal_hypertable_chunks("cpu").expect("seal"), 1);
+    assert_eq!(rt.seal_hypertable_chunks("cpu").expect(""), 1);
     let after = rt.exec(sql).result;
     assert_eq!(
         before.records[0].get("total"),
@@ -453,11 +437,7 @@ fn sealed_sums_keep_the_type_of_the_rows() {
             ] {
                 let sql = format!("SELECT SUM(value) AS total FROM {table}{filter}");
                 let result = rt.exec(&sql).result;
-                assert_eq!(
-                    result.records[0].get("total"),
-                    Some(expected),
-                    "{when}: {sql}"
-                );
+                assert_eq!(result.records[0].get("total"), Some(expected));
             }
         }
     };

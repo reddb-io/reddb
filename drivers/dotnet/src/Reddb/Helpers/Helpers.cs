@@ -5,24 +5,15 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-
 namespace Reddb.Helpers;
-
-/// <summary>
-/// Minimal contract helpers need. Tests pass fakes that record SQL.
-/// IConn instances are adapted via <see cref="Helpers.For(IConn)"/>.
-/// </summary>
 public interface IQuerier
 {
     ValueTask<ReadOnlyMemory<byte>> QueryAsync(
         string sql, object?[] args, CancellationToken cancellationToken = default);
 }
-
-/// <summary>Typed helper errors mirroring Go/Java/Python.</summary>
 public class HelperException : Exception
 {
     public HelperException(string message) : base(message) { }
-
     public sealed class InvalidArgument : HelperException
     {
         public InvalidArgument(string message) : base(message) { }
@@ -40,20 +31,11 @@ public class HelperException : Exception
         public QueueHandlerTimeout(string message) : base(message) { }
     }
 }
-
 public sealed record InsertResult(long Affected, string Rid, IReadOnlyDictionary<string, object?>? Item);
-
-/// <summary>
-/// Spec envelope for delete helpers (SDK Helper Spec v1.0 §4.5 / §5.4).
-/// <see cref="Deleted"/> reports whether anything was actually removed
-/// (<see cref="Affected"/> &gt; 0). A delete of a missing item returns
-/// <c>{ Affected = 0, Deleted = false }</c> rather than NOT_FOUND.
-/// </summary>
 public sealed record DeleteResult(long Affected, bool Deleted)
 {
     public DeleteResult(long Affected) : this(Affected, Affected > 0) { }
 }
-
 public sealed record ExistsResult(bool Exists);
 public sealed record ListResult(IReadOnlyList<IReadOnlyDictionary<string, object?>> Items, string? NextCursor = null);
 public sealed record QueuePushResult(long Affected, string? Rid);
@@ -64,46 +46,19 @@ public sealed record QueueMessage(
     string? Consumer,
     long DeliveryCount,
     IReadOnlyDictionary<string, object?> Raw);
-
-/// <summary>
-/// Groups the rich namespaces (<see cref="Documents"/>, <see cref="Kv"/>,
-/// <see cref="Queue()"/>, <see cref="Tx"/>) bound to a single transport.
-/// Stateless — safe to construct per call. Mirrors
-/// <c>drivers/go/helpers.go</c>.
-/// </summary>
 public sealed class Helpers
 {
-    /// <summary>
-    /// SDK Helper Spec revision this driver satisfies. Cross-driver CI
-    /// dashboards assert against this constant per spec §14.
-    /// </summary>
     public const string HelperSpecVersion = "1.0";
-
     private readonly IQuerier _q;
-
     public Helpers(IQuerier q) { _q = q; }
-
-    /// <summary>Wrap an <see cref="IConn"/> with the helper surface.</summary>
     public static Helpers For(IConn conn) => new(new ConnQuerier(conn));
-
     public DocumentClient Documents() => new(_q);
     public KvClient Kv(string collection = "kv_default") => new(_q, collection);
     public SecretsClient Secrets(string collection) => new(_q, collection);
     public QueueClient Queue() => new(_q);
     public ScopedQueueClient Queue(string name) => Queue().Scope(name);
-
-    /// <summary>
-    /// Alias for <see cref="Queue()"/> matching the spec namespace name
-    /// (<c>queues.*</c>). Both forms return the same client.
-    /// </summary>
     public QueueClient Queues() => Queue();
-
-    /// <summary>
-    /// Transaction namespace client implementing <c>tx.begin</c>,
-    /// <c>tx.commit</c>, <c>tx.rollback</c> (SDK Helper Spec §7).
-    /// </summary>
     public TxClient Tx() => new(_q);
-
     private sealed class ConnQuerier : IQuerier
     {
         private readonly IConn _c;
@@ -115,7 +70,6 @@ public sealed class Helpers
                 : _c.QueryAsync(sql, args);
     }
 }
-
 public sealed class SecretsClient
 {
     private readonly IQuerier _q;
@@ -125,9 +79,7 @@ public sealed class SecretsClient
         _q = q;
         Collection = collection;
     }
-
     public string Collection { get; }
-
     public async ValueTask PutAsync(
         string key, object? value, CancellationToken ct = default)
     {
@@ -135,13 +87,10 @@ public sealed class SecretsClient
         await _q.QueryAsync($"VAULT PUT {path} = {Sql.KvValueLiteral(value)}",
             Array.Empty<object?>(), ct).ConfigureAwait(false);
     }
-
     public ValueTask<IReadOnlyDictionary<string, object?>?> GetAsync(
         string key, CancellationToken ct = default) => ReadAsync("GET", key, ct);
-
     public ValueTask<IReadOnlyDictionary<string, object?>?> RevealAsync(
         string key, CancellationToken ct = default) => ReadAsync("REVEAL", key, ct);
-
     private async ValueTask<IReadOnlyDictionary<string, object?>?> ReadAsync(
         string verb, string key, CancellationToken ct)
     {
@@ -150,13 +99,11 @@ public sealed class SecretsClient
         var (row, _) = Sql.FirstRow(body.Span);
         return row;
     }
-
     private string Path(string key)
     {
         ValidatePart(key, "vault key");
         return $"{Collection}.{key}";
     }
-
     private static void ValidatePart(string value, string label)
     {
         if (string.IsNullOrEmpty(value)
@@ -164,19 +111,16 @@ public sealed class SecretsClient
             throw new HelperException.InvalidArgument($"invalid {label}");
     }
 }
-
 public sealed class DocumentClient
 {
     private readonly IQuerier _q;
     internal DocumentClient(IQuerier q) { _q = q; }
-
     public sealed class ListOptions
     {
         public int Limit { get; set; }
         public string? OrderBy { get; set; }
         public string? Filter { get; set; }
     }
-
     public async ValueTask<InsertResult> InsertAsync(
         string collection, IDictionary<string, object?> document,
         CancellationToken ct = default)
@@ -192,7 +136,6 @@ public sealed class DocumentClient
         if (affected == 0L) affected = 1L;
         return new InsertResult(affected, Sql.RidString(rid)!, row);
     }
-
     public async ValueTask<IReadOnlyDictionary<string, object?>> GetAsync(
         string collection, string rid, CancellationToken ct = default)
     {
@@ -202,7 +145,6 @@ public sealed class DocumentClient
         if (row is null) throw new HelperException.NotFound($"document \"{rid}\" was not found");
         return row;
     }
-
     public async ValueTask<ListResult> ListAsync(
         string collection, ListOptions? opts = null, CancellationToken ct = default)
     {
@@ -214,7 +156,6 @@ public sealed class DocumentClient
         var body = await _q.QueryAsync(sql, Array.Empty<object?>(), ct).ConfigureAwait(false);
         return new ListResult(Sql.AllRows(body.Span));
     }
-
     public async ValueTask<IReadOnlyDictionary<string, object?>> PatchAsync(
         string collection, string rid, IDictionary<string, object?> patch,
         CancellationToken ct = default)
@@ -237,7 +178,6 @@ public sealed class DocumentClient
         if (row is null) throw new HelperException.NotFound($"document \"{rid}\" was not found");
         return row;
     }
-
     public async ValueTask<DeleteResult> DeleteAsync(
         string collection, string rid, CancellationToken ct = default)
     {
@@ -245,7 +185,6 @@ public sealed class DocumentClient
         var body = await _q.QueryAsync(sql, new object?[] { rid }, ct).ConfigureAwait(false);
         return new DeleteResult(Sql.AffectedFromBody(body.Span));
     }
-
     private async ValueTask EnsureCollectionAsync(string collection, CancellationToken ct)
     {
         try
@@ -255,35 +194,28 @@ public sealed class DocumentClient
         }
         catch (Exception e) when (e.Message?.Contains("already exists") == true)
         {
-            // already exists is fine
         }
     }
 }
-
 public sealed class KvClient
 {
     private readonly IQuerier _q;
     public string Collection { get; }
-
     internal KvClient(IQuerier q, string collection) { _q = q; Collection = collection; }
-
     public sealed class SetOptions
     {
         public string? Collection { get; set; }
         public IReadOnlyList<string>? Tags { get; set; }
         public long ExpireMs { get; set; }
     }
-
     public sealed class ListOpts
     {
         public string? Collection { get; set; }
         public int Limit { get; set; }
         public string? Prefix { get; set; }
     }
-
     public ValueTask SetAsync(string key, object? value, SetOptions? opts = null, CancellationToken ct = default)
         => PutAsync(key, value, opts, ct);
-
     public async ValueTask PutAsync(string key, object? value, SetOptions? opts = null, CancellationToken ct = default)
     {
         opts ??= new SetOptions();
@@ -297,7 +229,6 @@ public sealed class KvClient
         await _q.QueryAsync($"KV PUT {path} = {lit}{expire}{tagClause}", Array.Empty<object?>(), ct)
             .ConfigureAwait(false);
     }
-
     public async ValueTask<object?> GetAsync(string key, string? collection = null, CancellationToken ct = default)
     {
         string coll = string.IsNullOrEmpty(collection) ? Collection : collection!;
@@ -308,10 +239,8 @@ public sealed class KvClient
         row.TryGetValue("value", out var v);
         return v;
     }
-
     public async ValueTask<ExistsResult> ExistsAsync(string key, string? collection = null, CancellationToken ct = default)
         => new(await GetAsync(key, collection, ct).ConfigureAwait(false) is not null);
-
     public async ValueTask<DeleteResult> DeleteAsync(string key, string? collection = null, CancellationToken ct = default)
     {
         string coll = string.IsNullOrEmpty(collection) ? Collection : collection!;
@@ -319,7 +248,6 @@ public sealed class KvClient
         var body = await _q.QueryAsync($"KV DELETE {path}", Array.Empty<object?>(), ct).ConfigureAwait(false);
         return new DeleteResult(Sql.AffectedFromBody(body.Span));
     }
-
     public async ValueTask<ListResult> ListAsync(ListOpts? opts = null, CancellationToken ct = default)
     {
         opts ??= new ListOpts();
@@ -335,33 +263,25 @@ public sealed class KvClient
         return new ListResult(rows);
     }
 }
-
 public sealed class QueueClient
 {
     private readonly IQuerier _q;
     internal QueueClient(IQuerier q) { _q = q; }
-
     public ScopedQueueClient Scope(string name)
     {
         Sql.AssertIdentifier(name, "queue name");
         return new ScopedQueueClient(this, name);
     }
-
     public sealed class PushOptions
     {
         public int? Priority { get; set; }
     }
-
-    /// <summary>
-    /// Create a queue if it doesn't already exist (spec §6.1, idempotent).
-    /// </summary>
     public async ValueTask CreateAsync(string name, CancellationToken ct = default)
     {
         Sql.AssertIdentifier(name, "queue name");
         await _q.QueryAsync($"CREATE QUEUE IF NOT EXISTS {Sql.Identifier(name)}",
             Array.Empty<object?>(), ct).ConfigureAwait(false);
     }
-
     public async ValueTask<QueuePushResult> PushAsync(
         string queue, object? value, PushOptions? opts = null, CancellationToken ct = default)
     {
@@ -377,13 +297,10 @@ public sealed class QueueClient
         string? rid = row is null ? null : (row.TryGetValue("rid", out var r) ? Sql.RidString(r) : null);
         return new QueuePushResult(affected, rid);
     }
-
     public ValueTask<IReadOnlyList<object?>> PopAsync(string queue, int? count = null, CancellationToken ct = default)
         => FetchAsync("POP", queue, count, ct);
-
     public ValueTask<IReadOnlyList<object?>> PeekAsync(string queue, int? count = null, CancellationToken ct = default)
         => FetchAsync("PEEK", queue, count, ct);
-
     private async ValueTask<IReadOnlyList<object?>> FetchAsync(string verb, string queue, int? count, CancellationToken ct)
     {
         Sql.AssertIdentifier(queue, "queue name");
@@ -405,7 +322,6 @@ public sealed class QueueClient
         }
         return out_;
     }
-
     public async ValueTask<long> LenAsync(string queue, CancellationToken ct = default)
     {
         Sql.AssertIdentifier(queue, "queue name");
@@ -425,7 +341,6 @@ public sealed class QueueClient
             _ => 0L,
         };
     }
-
     public async ValueTask<DeleteResult> PurgeAsync(string queue, CancellationToken ct = default)
     {
         Sql.AssertIdentifier(queue, "queue name");
@@ -433,27 +348,11 @@ public sealed class QueueClient
             Array.Empty<object?>(), ct).ConfigureAwait(false);
         return new DeleteResult(Sql.AffectedFromBody(body.Span));
     }
-
-    /// <summary>
-    /// Options for <see cref="ReadWaitAsync"/>.
-    /// </summary>
     public sealed class ReadWaitOptions
     {
-        /// <summary>Optional consumer group name.</summary>
         public string? Group { get; set; }
-        /// <summary>Optional max messages to deliver. Server default = 1.</summary>
         public int? Count { get; set; }
     }
-
-    /// <summary>
-    /// Live <c>QUEUE READ … WAIT &lt;ms&gt;</c> helper (PRD #718 / #725).
-    /// Blocks until a message is available for <paramref name="consumer"/>
-    /// on <paramref name="queue"/>, the wait budget elapses, or the
-    /// server cancels. Timeout returns an empty list — same shape as
-    /// an empty <see cref="PopAsync"/>; never throws. <paramref name="wait"/>
-    /// must be specified — there is no infinite-wait default.
-    /// Cancellation and cap rejection surface as transport exceptions.
-    /// </summary>
     public async ValueTask<IReadOnlyList<object?>> ReadWaitAsync(
         string queue,
         string consumer,
@@ -495,7 +394,6 @@ public sealed class QueueClient
         }
         return out_;
     }
-
     internal async ValueTask<IReadOnlyList<QueueMessage>> ReadWaitEntriesAsync(
         string queue,
         string consumer,
@@ -545,7 +443,6 @@ public sealed class QueueClient
         }
         return messages;
     }
-
     internal async ValueTask AckAsync(
         string queue, string deliveryId, CancellationToken ct = default)
     {
@@ -555,7 +452,6 @@ public sealed class QueueClient
             $"QUEUE ACK {Sql.Identifier(queue)} WITH delivery_id = {Sql.KvTagLiteral(deliveryId)}",
             Array.Empty<object?>(), ct).ConfigureAwait(false);
     }
-
     internal async ValueTask NackAsync(
         string queue, string deliveryId, string? delay = null, CancellationToken ct = default)
     {
@@ -573,7 +469,6 @@ public sealed class QueueClient
             $"QUEUE NACK {Sql.Identifier(queue)} WITH delivery_id = {Sql.KvTagLiteral(deliveryId)}{delayClause}",
             Array.Empty<object?>(), ct).ConfigureAwait(false);
     }
-
     internal async ValueTask ExtendAsync(
         string queue, string deliveryId, CancellationToken ct = default)
     {
@@ -583,7 +478,6 @@ public sealed class QueueClient
             $"QUEUE EXTEND {Sql.Identifier(queue)} WITH delivery_id = {Sql.KvTagLiteral(deliveryId)}",
             Array.Empty<object?>(), ct).ConfigureAwait(false);
     }
-
     private static long ToInt64(object? value) => value switch
     {
         long v => v,
@@ -593,7 +487,6 @@ public sealed class QueueClient
         _ => 0,
     };
 }
-
 public sealed class ScopedQueueClient
 {
     private readonly QueueClient _queue;
@@ -602,47 +495,35 @@ public sealed class ScopedQueueClient
         _queue = queue;
         Name = name;
     }
-
     public string Name { get; }
-
     public ValueTask<QueuePushResult> PushAsync(
         object? value, QueueClient.PushOptions? opts = null, CancellationToken ct = default)
         => _queue.PushAsync(Name, value, opts, ct);
-
     public ValueTask<IReadOnlyList<object?>> PopAsync(
         int? count = null, CancellationToken ct = default)
         => _queue.PopAsync(Name, count, ct);
-
     public ValueTask<IReadOnlyList<object?>> PeekAsync(
         int? count = null, CancellationToken ct = default)
         => _queue.PeekAsync(Name, count, ct);
-
     public ValueTask<long> LenAsync(CancellationToken ct = default)
         => _queue.LenAsync(Name, ct);
-
     public ValueTask<DeleteResult> PurgeAsync(CancellationToken ct = default)
         => _queue.PurgeAsync(Name, ct);
-
     public ValueTask<IReadOnlyList<QueueMessage>> ReadWaitAsync(
         string consumer,
         TimeSpan wait,
         QueueClient.ReadWaitOptions? opts = null,
         CancellationToken ct = default)
         => _queue.ReadWaitEntriesAsync(Name, consumer, wait, opts, ct);
-
     public ValueTask AckAsync(string deliveryId, CancellationToken ct = default)
         => _queue.AckAsync(Name, deliveryId, ct);
-
     public ValueTask NackAsync(
         string deliveryId, string? delay = null, CancellationToken ct = default)
         => _queue.NackAsync(Name, deliveryId, delay, ct);
-
     public ValueTask ExtendAsync(string deliveryId, CancellationToken ct = default)
         => _queue.ExtendAsync(Name, deliveryId, ct);
-
     public QueueConsumer Consumer(QueueConsumerOptions options) => new(this, options);
 }
-
 public sealed class QueueConsumerOptions
 {
     public required string Consumer { get; init; }
@@ -656,7 +537,6 @@ public sealed class QueueConsumerOptions
     public required Func<QueueMessage, CancellationToken, ValueTask> Handler { get; init; }
     public Func<Exception, QueueMessage?, CancellationToken, ValueTask>? OnError { get; init; }
 }
-
 public sealed class QueueReceiveBackoffOptions
 {
     public TimeSpan Initial { get; init; } = TimeSpan.FromMilliseconds(250);
@@ -664,10 +544,8 @@ public sealed class QueueReceiveBackoffOptions
     public double Multiplier { get; init; } = 2;
     public bool Jitter { get; init; } = true;
 }
-
 public sealed record QueueConsumerStatus(
     string State, bool IsRunning, bool IsPaused, int InFlight, int Concurrency);
-
 public sealed class QueueConsumer : IAsyncDisposable
 {
     private readonly ScopedQueueClient _queue;
@@ -679,7 +557,6 @@ public sealed class QueueConsumer : IAsyncDisposable
     private volatile string _state = "idle";
     private int _inFlight;
     private Task? _run;
-
     internal QueueConsumer(ScopedQueueClient queue, QueueConsumerOptions options)
     {
         Sql.AssertIdentifier(options.Consumer, "consumer name");
@@ -700,7 +577,6 @@ public sealed class QueueConsumer : IAsyncDisposable
         _queue = queue;
         _options = options;
     }
-
     public Task StartAsync(CancellationToken ct = default)
     {
         if (_run is not null)
@@ -709,20 +585,17 @@ public sealed class QueueConsumer : IAsyncDisposable
         _run = RunAsync(ct);
         return Task.CompletedTask;
     }
-
     public async Task StopAsync()
     {
         RequestStop();
         if (_run is not null) await _run.ConfigureAwait(false);
     }
-
     public void RequestStop()
     {
         _stopping = true;
         _state = "stopping";
         Resume();
     }
-
     public void Pause()
     {
         if (_state != "running") return;
@@ -730,7 +603,6 @@ public sealed class QueueConsumer : IAsyncDisposable
         _paused = true;
         _state = "paused";
     }
-
     public void Resume()
     {
         if (!_paused) return;
@@ -738,7 +610,6 @@ public sealed class QueueConsumer : IAsyncDisposable
         if (_state == "paused") _state = "running";
         _pauseGate.Release();
     }
-
     public void Abort()
     {
         _stopping = true;
@@ -746,16 +617,13 @@ public sealed class QueueConsumer : IAsyncDisposable
         Resume();
         _abort.Cancel();
     }
-
     public Task Completion => _run ?? Task.CompletedTask;
-
     public QueueConsumerStatus Status => new(
         _state,
         _state is "running" or "paused",
         _paused,
         Volatile.Read(ref _inFlight),
         _options.Concurrency);
-
     private async Task RunAsync(CancellationToken external)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(external, _abort.Token);
@@ -783,7 +651,6 @@ public sealed class QueueConsumer : IAsyncDisposable
             throw;
         }
     }
-
     private async Task RunLaneAsync(CancellationToken ct)
     {
         var readOptions = new QueueClient.ReadWaitOptions { Group = _options.Group, Count = 1 };
@@ -816,7 +683,6 @@ public sealed class QueueConsumer : IAsyncDisposable
             await ProcessMessageAsync(messages[0], ct).ConfigureAwait(false);
         }
     }
-
     private async Task ProcessMessageAsync(QueueMessage message, CancellationToken workerToken)
     {
         if (string.IsNullOrEmpty(message.DeliveryId))
@@ -877,7 +743,6 @@ public sealed class QueueConsumer : IAsyncDisposable
                 await _options.OnError(error, message, workerToken).ConfigureAwait(false);
                 return;
             }
-
             heartbeatDone.Cancel();
             try { await heartbeat.ConfigureAwait(false); }
             catch (OperationCanceledException) when (heartbeatDone.IsCancellationRequested) { }
@@ -915,7 +780,6 @@ public sealed class QueueConsumer : IAsyncDisposable
             Interlocked.Decrement(ref _inFlight);
         }
     }
-
     private async Task HeartbeatAsync(
         string deliveryId,
         TimeSpan interval,
@@ -928,7 +792,6 @@ public sealed class QueueConsumer : IAsyncDisposable
             await _queue.ExtendAsync(deliveryId, workerToken).ConfigureAwait(false);
         }
     }
-
     private async Task ReceiveBackoffAsync(int failures, CancellationToken ct)
     {
         var options = _options.ReceiveBackoff;
@@ -939,7 +802,6 @@ public sealed class QueueConsumer : IAsyncDisposable
         if (milliseconds > 0)
             await Task.Delay(TimeSpan.FromMilliseconds(milliseconds), ct).ConfigureAwait(false);
     }
-
     public async ValueTask DisposeAsync()
     {
         Abort();
@@ -951,36 +813,17 @@ public sealed class QueueConsumer : IAsyncDisposable
         _abort.Dispose();
     }
 }
-
-/// <summary>
-/// Transaction namespace (SDK Helper Spec §7). Imperative
-/// <see cref="BeginAsync"/> / <see cref="CommitAsync"/> /
-/// <see cref="RollbackAsync"/> plus an optional callback form
-/// <see cref="RunAsync"/>. Nested <see cref="RunAsync"/> rejects with
-/// INVALID_ARGUMENT — callers needing savepoints should issue them
-/// directly via <c>conn.QueryAsync</c>.
-/// </summary>
 public sealed class TxClient
 {
     private readonly IQuerier _q;
     private bool _inRun;
-
     internal TxClient(IQuerier q) { _q = q; }
-
     public async ValueTask BeginAsync(CancellationToken ct = default)
         => await _q.QueryAsync("BEGIN", Array.Empty<object?>(), ct).ConfigureAwait(false);
-
     public async ValueTask CommitAsync(CancellationToken ct = default)
         => await _q.QueryAsync("COMMIT", Array.Empty<object?>(), ct).ConfigureAwait(false);
-
     public async ValueTask RollbackAsync(CancellationToken ct = default)
         => await _q.QueryAsync("ROLLBACK", Array.Empty<object?>(), ct).ConfigureAwait(false);
-
-    /// <summary>
-    /// Callback form: opens a transaction, runs <paramref name="body"/>,
-    /// commits on success, rolls back and re-throws on failure. Nested
-    /// invocation rejects with INVALID_ARGUMENT (spec §7.2).
-    /// </summary>
     public async ValueTask RunAsync(Func<TxClient, ValueTask> body, CancellationToken ct = default)
     {
         if (body is null)
@@ -1010,14 +853,12 @@ public sealed class TxClient
         }
     }
 }
-
 internal static class Sql
 {
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
-
     public static string KvPath(string collection, string key)
     {
         foreach (char ch in collection)
@@ -1028,12 +869,10 @@ internal static class Sql
         }
         return collection + "." + KvKeySegment(key);
     }
-
     public static string KvKeySegment(string value)
         => !string.IsNullOrEmpty(value) && AllIdentChars(value)
             ? value
             : "'" + value.Replace("\\", "\\\\").Replace("'", "''") + "'";
-
     public static string KvValueLiteral(object? value)
     {
         return value switch
@@ -1048,9 +887,7 @@ internal static class Sql
             _ => "'" + JsonSerializer.Serialize(value, JsonOpts).Replace("\\", "\\\\").Replace("'", "''") + "'",
         };
     }
-
     public static string KvTagLiteral(string tag) => "'" + tag.Replace("\\", "\\\\").Replace("'", "''") + "'";
-
     public static string QueueValueLiteral(object? value)
     {
         return value switch
@@ -1065,52 +902,36 @@ internal static class Sql
             _ => JsonSerializer.Serialize(value, JsonOpts),
         };
     }
-
     public static string ValueLiteral(object? value) => KvValueLiteral(value);
-
-    /// <summary>
-    /// Returns the raw JSON encoding of <paramref name="value"/> with no
-    /// surrounding quotes and no SQL escaping, for use where the RQL lexer
-    /// parses an inline JSON literal directly (e.g. <c>DOCUMENT VALUES (...)</c>).
-    /// </summary>
     public static string JsonInlineLiteral(object? value)
         => JsonSerializer.Serialize(value, JsonOpts);
-
     public static string Identifier(string value)
         => !string.IsNullOrEmpty(value) && AllIdentChars(value)
             ? value
             : "\"" + value.Replace("\"", "\"\"") + "\"";
-
     public static string IdentifierPath(string value)
         => !value.Contains('.') ? Identifier(value)
             : string.Join('.', value.Split('.').Select(Identifier));
-
     public static void AssertIdentifier(string value, string label)
     {
         if (string.IsNullOrEmpty(value) || !AllIdentChars(value))
             throw new HelperException.InvalidArgument(
                 $"invalid {label} \"{value}\": must match [A-Za-z0-9_]+");
     }
-
     public static int NormalizeLimit(int value)
     {
         if (value == 0) return 100;
         if (value < 0) throw new HelperException.InvalidArgument("limit must be a positive integer");
         return value;
     }
-
     public static bool IsIdentChar(char c)
         => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
             || (c >= '0' && c <= '9') || c == '_';
-
     public static bool AllIdentChars(string s)
     {
         foreach (char c in s) if (!IsIdentChar(c)) return false;
         return true;
     }
-
-    // --- response parsing ----------------------------------------------
-
     public static Dictionary<string, object?>? DecodeBody(ReadOnlySpan<byte> body)
     {
         if (body.IsEmpty) return null;
@@ -1125,7 +946,6 @@ internal static class Sql
             return null;
         }
     }
-
     private static Dictionary<string, object?> JsonElementToDict(JsonElement el)
     {
         var dict = new Dictionary<string, object?>();
@@ -1133,7 +953,6 @@ internal static class Sql
             dict[prop.Name] = JsonElementToObject(prop.Value);
         return dict;
     }
-
     private static object? JsonElementToObject(JsonElement el) => el.ValueKind switch
     {
         JsonValueKind.Null => null,
@@ -1145,7 +964,6 @@ internal static class Sql
         JsonValueKind.Object => JsonElementToDict(el),
         _ => null,
     };
-
     public static long AffectedFromMap(IReadOnlyDictionary<string, object?> obj)
     {
         if (!obj.TryGetValue("affected", out var v) || v is null) return 0L;
@@ -1159,7 +977,6 @@ internal static class Sql
             _ => 0L,
         };
     }
-
     public static (IReadOnlyDictionary<string, object?>? row, long affected) FirstRow(ReadOnlySpan<byte> body)
     {
         var obj = DecodeBody(body);
@@ -1178,7 +995,6 @@ internal static class Sql
         if (rows[0] is Dictionary<string, object?> first) return (first, affected);
         return (null, affected);
     }
-
     public static IReadOnlyList<IReadOnlyDictionary<string, object?>> AllRows(ReadOnlySpan<byte> body)
     {
         var obj = DecodeBody(body);
@@ -1195,7 +1011,6 @@ internal static class Sql
             if (item is Dictionary<string, object?> m) rows.Add(m);
         return rows;
     }
-
     public static long AffectedFromBody(ReadOnlySpan<byte> body)
     {
         var obj = DecodeBody(body);
@@ -1206,7 +1021,6 @@ internal static class Sql
             return AffectedFromMap(nm);
         return 0L;
     }
-
     public static string? RidString(object? value) => value switch
     {
         null => null,

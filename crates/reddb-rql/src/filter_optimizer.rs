@@ -22,7 +22,6 @@ pub fn optimize(filter: Filter) -> Filter {
 fn try_or_to_in(or: Filter) -> Filter {
     let mut values: Vec<Value> = Vec::new();
     let mut field: Option<FieldRef> = None;
-
     if collect_eq_leaves(&or, &mut field, &mut values) {
         if let Some(f) = field {
             values.dedup();
@@ -85,14 +84,12 @@ mod tests {
     use super::*;
     use crate::ast::{FieldRef, Filter};
     use reddb_types::types::Value;
-
     fn field(name: &str) -> FieldRef {
         FieldRef::TableColumn {
             table: String::new(),
             column: name.to_string(),
         }
     }
-
     fn eq(col: &str, val: Value) -> Filter {
         Filter::Compare {
             field: field(col),
@@ -100,11 +97,9 @@ mod tests {
             value: val,
         }
     }
-
     fn or(a: Filter, b: Filter) -> Filter {
         Filter::Or(Box::new(a), Box::new(b))
     }
-
     #[test]
     fn test_or_two_eq_same_field_becomes_in() {
         let f = or(
@@ -120,10 +115,9 @@ mod tests {
                 assert_eq!(column, "city");
                 assert_eq!(values.len(), 2);
             }
-            other => panic!("expected In, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_or_different_fields_stays_or() {
         let f = or(
@@ -133,7 +127,6 @@ mod tests {
         let opt = optimize(f);
         assert!(matches!(opt, Filter::Or(_, _)));
     }
-
     #[test]
     fn test_three_level_or_becomes_in() {
         let f = or(
@@ -146,10 +139,9 @@ mod tests {
         let opt = optimize(f);
         match opt {
             Filter::In { values, .. } => assert_eq!(values.len(), 3),
-            other => panic!("expected In, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[test]
     fn test_and_left_unchanged() {
         let f = Filter::And(

@@ -122,7 +122,6 @@ impl RedDBServer {
         ));
         response
     }
-
     pub(super) fn cache_operation(
         &self,
         request: &RouteRequest<'_>,
@@ -135,9 +134,10 @@ impl RedDBServer {
         let cache = self.runtime.result_blob_cache();
         let result = match operation {
             "put" => {
-                if request.body.len() > VALUE_BYTES_MAX * 2 {
-                    return Err(json_error(413, "cache request is too large"));
-                }
+                crate::bail_if!(
+                    request.body.len() > VALUE_BYTES_MAX * 2,
+                    json_error(413, "cache request is too large")
+                );
                 let input: CachePutInput = cache_json(request.body)?;
                 let value = cache::decode_blob(&input.value)
                     .map_err(|(code, msg)| json_error(code, msg))?;
@@ -169,9 +169,10 @@ impl RedDBServer {
                 });
             }
             "mget" => {
-                if request.body.len() > BATCH_KEYS_BODY_BYTES_MAX {
-                    return Err(json_error(413, "cache batch request is too large"));
-                }
+                crate::bail_if!(
+                    request.body.len() > BATCH_KEYS_BODY_BYTES_MAX,
+                    json_error(413, "cache batch request is too large")
+                );
                 let input: CacheMgetInput = cache_json(request.body)?;
                 validate_batch_count(input.keys.len())?;
                 let mut key_bytes = 0usize;
@@ -205,9 +206,10 @@ impl RedDBServer {
                 });
             }
             "mput" => {
-                if request.body.len() > BATCH_VALUE_BYTES_MAX * 2 {
-                    return Err(json_error(413, "cache batch request is too large"));
-                }
+                crate::bail_if!(
+                    request.body.len() > BATCH_VALUE_BYTES_MAX * 2,
+                    json_error(413, "cache batch request is too large")
+                );
                 let input: CacheMputInput = cache_json(request.body)?;
                 validate_batch_count(input.entries.len())?;
                 let mut decoded = Vec::with_capacity(input.entries.len());
@@ -218,9 +220,10 @@ impl RedDBServer {
                     let value = cache::decode_blob(&entry.value)
                         .map_err(|(code, msg)| json_error(code, msg))?;
                     total_bytes = total_bytes.saturating_add(value.len());
-                    if total_bytes > BATCH_VALUE_BYTES_MAX {
-                        return Err(json_error(413, "cache batch values are too large"));
-                    }
+                    crate::bail_if!(
+                        total_bytes > BATCH_VALUE_BYTES_MAX,
+                        json_error(413, "cache batch values are too large")
+                    );
                     decoded.push((
                         entry.key,
                         value,
@@ -255,12 +258,13 @@ impl RedDBServer {
                 let choices = usize::from(input.ttl_ms.is_some())
                     + usize::from(input.expires_at_unix_ms.is_some())
                     + usize::from(input.persist == Some(true));
-                if choices != 1 || input.persist == Some(false) {
-                    return Err(json_error(
+                crate::bail_if!(
+                    choices != 1 || input.persist == Some(false),
+                    json_error(
                         400,
                         "set exactly one of ttl_ms, expires_at_unix_ms or persist=true",
-                    ));
-                }
+                    )
+                );
                 let updated = if let Some(ttl_ms) = input.ttl_ms {
                     cache.expire(&namespace, &key, ttl_ms)
                 } else if let Some(expires_at) = input.expires_at_unix_ms {
@@ -299,7 +303,6 @@ impl RedDBServer {
         };
         Ok(json_response(200, result))
     }
-
     fn cache_namespace(
         &self,
         headers: &BTreeMap<String, String>,
@@ -316,18 +319,15 @@ impl RedDBServer {
                 role,
             })
         });
-        if (self
-            .auth_store
-            .as_ref()
-            .is_some_and(|store| store.is_enabled())
-            || self.runtime.oauth_validator().is_some())
-            && caller.is_none()
-        {
-            return Err(json_error(
-                401,
-                "cache access requires an authenticated user",
-            ));
-        }
+        crate::bail_if!(
+            (self
+                .auth_store
+                .as_ref()
+                .is_some_and(|store| store.is_enabled())
+                || self.runtime.oauth_validator().is_some())
+                && caller.is_none(),
+            json_error(401, "cache access requires an authenticated user",)
+        );
         let tenant = caller
             .as_ref()
             .and_then(|caller| caller.id.tenant.as_deref());
@@ -337,12 +337,10 @@ impl RedDBServer {
             } else {
                 caller.role.can_write()
             };
-            if !allowed {
-                return Err(json_error(
-                    403,
-                    "cache operation is not allowed for this role",
-                ));
-            }
+            crate::bail_if!(
+                !allowed,
+                json_error(403, "cache operation is not allowed for this role",)
+            );
             if let Some(store) = self
                 .auth_store
                 .as_ref()
@@ -363,15 +361,16 @@ impl RedDBServer {
                     principal_is_platform_scoped: tenant.is_none(),
                     ..Default::default()
                 };
-                if !store.check_policy_authz_with_role(
-                    &caller.id,
-                    action,
-                    &resource,
-                    &context,
-                    caller.role,
-                ) {
-                    return Err(json_error(403, "cache operation denied by IAM policy"));
-                }
+                crate::bail_if!(
+                    !store.check_policy_authz_with_role(
+                        &caller.id,
+                        action,
+                        &resource,
+                        &context,
+                        caller.role,
+                    ),
+                    json_error(403, "cache operation denied by IAM policy")
+                );
             }
         }
         Ok(match tenant {
@@ -390,12 +389,10 @@ fn cache_segment(value: Option<&str>, limit: usize) -> Result<String, HttpRespon
 }
 
 fn validate_batch_count(count: usize) -> Result<(), HttpResponse> {
-    if count == 0 || count > BATCH_ITEMS_MAX {
-        return Err(json_error(
-            400,
-            "cache batch must contain between 1 and 256 items",
-        ));
-    }
+    crate::bail_if!(
+        count == 0 || count > BATCH_ITEMS_MAX,
+        json_error(400, "cache batch must contain between 1 and 256 items",)
+    );
     Ok(())
 }
 
@@ -439,11 +436,9 @@ mod tests {
     use crate::auth::policies::Policy;
     use crate::auth::store::PrincipalRef;
     use crate::auth::{AuthConfig, AuthStore, Role, UserId};
-
     fn server() -> RedDBServer {
-        RedDBServer::new(RedDBRuntime::in_memory().expect("test runtime"))
+        RedDBServer::new(RedDBRuntime::mem())
     }
-
     fn request(
         server: &RedDBServer,
         method: &str,
@@ -470,17 +465,10 @@ mod tests {
             body: body.as_bytes().to_vec(),
         })
     }
-
     fn value(response: HttpResponse) -> ::serde_json::Value {
-        assert_eq!(
-            response.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&response.body)
-        );
-        ::serde_json::from_slice(&response.body).expect("JSON cache response")
+        assert_eq!(response.status, 200);
+        ::serde_json::from_slice(&response.body).expect("")
     }
-
     fn put(server: &RedDBServer, namespace: &str, key: &str, bytes: &[u8], token: Option<&str>) {
         let body = ::serde_json::json!({ "value": Base64::Standard.encode(bytes), "ttl_ms": 600_000, "tags": ["daily"] }).to_string();
         value(request(
@@ -491,7 +479,6 @@ mod tests {
             token,
         ));
     }
-
     #[test]
     fn native_cache_http_binary_roundtrip_ttl_and_reserved_key_names() {
         let server = server();
@@ -561,7 +548,6 @@ mod tests {
             "maybe"
         );
     }
-
     #[test]
     fn native_cache_http_batches_values_and_reports_ttl_metadata() {
         let server = server();
@@ -582,7 +568,6 @@ mod tests {
             ))["stored"],
             2
         );
-
         let response = value(request(
             &server,
             "POST",
@@ -590,7 +575,7 @@ mod tests {
             r#"{"keys":["a","missing","b"]}"#,
             None,
         ));
-        let entries = response["entries"].as_array().expect("batch entries");
+        let entries = response["entries"].as_array().expect("");
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0]["key"], "a");
         assert_eq!(entries[0]["value"], Base64::Standard.encode(b"one"));
@@ -602,12 +587,10 @@ mod tests {
         assert!(entries[1]["value"].is_null());
         assert_eq!(entries[2]["value"], Base64::Standard.encode([0, 255]));
     }
-
     #[test]
     fn native_cache_http_updates_and_removes_ttl_without_rewriting_value() {
         let server = server();
         put(&server, "sessions", "token", b"secret", None);
-
         assert_eq!(
             value(request(
                 &server,
@@ -627,7 +610,6 @@ mod tests {
         ));
         assert_eq!(expiring["value"], Base64::Standard.encode(b"secret"));
         assert!(expiring["ttl_ms"].as_i64().is_some_and(|ttl| ttl <= 25));
-
         assert_eq!(
             value(request(
                 &server,
@@ -667,7 +649,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn native_cache_http_rejects_empty_and_oversized_batches() {
         let server = server();
@@ -713,7 +694,6 @@ mod tests {
             413
         );
     }
-
     #[test]
     fn native_cache_http_invalidations_never_address_internal_or_other_namespaces() {
         let server = server();
@@ -725,7 +705,7 @@ mod tests {
                 "secret",
                 BlobCachePut::new(b"internal".to_vec()),
             )
-            .expect("internal cache value");
+            .expect("");
         assert!(value(request(
             &server,
             "GET",
@@ -794,12 +774,11 @@ mod tests {
                 .runtime
                 .result_blob_cache()
                 .get("runtime.result_cache", "secret")
-                .expect("internal value survived")
+                .expect("")
                 .value(),
             b"internal"
         );
     }
-
     #[test]
     fn native_cache_http_validates_input_before_touching_cache() {
         let server = server();
@@ -813,8 +792,7 @@ mod tests {
         ] {
             assert_eq!(
                 request(&server, "PUT", "/cache/ns/reports/key", body, None).status,
-                400,
-                "{body}"
+                400
             );
         }
         for path in [
@@ -855,14 +833,9 @@ mod tests {
             value(request(&server, "GET", "/cache/ns/reports/key", "", None))["value"].is_null()
         );
     }
-
     #[test]
     fn native_cache_http_scopes_tenants_and_honors_roles_and_iam_denies() {
-        let store = Arc::new(AuthStore::new(AuthConfig {
-            enabled: true,
-            require_auth: true,
-            ..AuthConfig::default()
-        }));
+        let store = Arc::new(AuthStore::new(AuthConfig::strict()));
         let mut keys = Vec::new();
         for (tenant, role) in [
             (Some("acme"), Role::Write),
@@ -877,11 +850,11 @@ mod tests {
             };
             store
                 .create_user_in_tenant(tenant, username, "password", role)
-                .expect("test user");
+                .expect("");
             keys.push(
                 store
                     .create_api_key_in_tenant(tenant, username, "test", role)
-                    .expect("test key")
+                    .expect("")
                     .key,
             );
         }
@@ -955,14 +928,14 @@ mod tests {
             ))["value"],
             Base64::Standard.encode(b"globex")
         );
-        let policy = Policy::from_json_str(r#"{"id":"cache-deny","version":1,"statements":[{"effect":"deny","actions":["cache:read","cache:write","cache:invalidate"],"resources":["cache:reports"]}]}"#).expect("cache policy");
-        store.put_policy(policy).expect("put policy");
+        let policy = Policy::from_json_str(r#"{"id":"cache-deny","version":1,"statements":[{"effect":"deny","actions":["cache:read","cache:write","cache:invalidate"],"resources":["cache:reports"]}]}"#).expect("");
+        store.put_policy(policy).expect("");
         store
             .attach_policy(
                 PrincipalRef::User(UserId::from_parts(Some("globex"), "writer")),
                 "cache-deny",
             )
-            .expect("attach policy");
+            .expect("");
         for (method, path, body) in [
             ("GET", "/cache/ns/reports/key", ""),
             ("PUT", "/cache/ns/reports/key", r#"{"value":"YQ=="}"#),
@@ -981,7 +954,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn b101_http_mget_direct_json_parity_order_dups_escapes_expiry_binary_and_headers() {
         let server = server();
@@ -1037,7 +1009,7 @@ mod tests {
             .iter()
             .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
         let miss_json = value(miss_resp);
-        let miss_entries = miss_json["entries"].as_array().expect("miss entries");
+        let miss_entries = miss_json["entries"].as_array().expect("");
         assert_eq!(miss_entries.len(), 3);
         for (idx, expected_key) in ["absent_1", "absent_2", "absent_1"].iter().enumerate() {
             assert_eq!(miss_entries[idx]["key"], *expected_key);
@@ -1066,9 +1038,9 @@ mod tests {
             .extra_headers
             .iter()
             .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
-        let raw_body = String::from_utf8(resp.body.to_vec()).expect("utf8 json");
+        let raw_body = String::from_utf8(resp.body.to_vec()).expect("");
         let parsed = value(resp);
-        let entries = parsed["entries"].as_array().expect("mixed entries");
+        let entries = parsed["entries"].as_array().expect("");
         assert_eq!(entries.len(), query_keys.len());
         for idx in [0, 6] {
             assert_eq!(entries[idx]["key"], escaped_key);
@@ -1111,7 +1083,7 @@ mod tests {
         assert_eq!(entries[5]["size_bytes"], 0);
         assert_eq!(entries[5]["stale"], false);
         let canonical = crate::serde_json::from_str::<JsonValue>(&raw_body)
-            .expect("valid crate json")
+            .expect("")
             .to_string_compact();
         assert_eq!(raw_body, canonical);
         for bad_body in [
@@ -1121,8 +1093,7 @@ mod tests {
         ] {
             assert_eq!(
                 request(&server, "POST", "/cache/ns/b101/mget", bad_body, None).status,
-                400,
-                "expected 400 for {bad_body}"
+                400
             );
         }
         let single_miss = request(&server, "GET", "/cache/ns/b101/not-here", "", None);
@@ -1133,7 +1104,7 @@ mod tests {
             .iter()
             .any(|(name, v)| *name == "Cache-Control" && v == "no-store"));
         assert_eq!(
-            String::from_utf8(single_miss.body.to_vec()).expect("utf8"),
+            String::from_utf8(single_miss.body.to_vec()).expect(""),
             crate::presentation::cache::cache_miss_json("not-here").to_string_compact()
         );
     }

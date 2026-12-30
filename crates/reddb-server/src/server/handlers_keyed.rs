@@ -20,7 +20,6 @@ impl RedDBServer {
         }
         None
     }
-
     fn handle_v1_kv(
         &self,
         method: &str,
@@ -85,7 +84,6 @@ impl RedDBServer {
             _ => json_error(404, "route not found under /v1/kv"),
         }
     }
-
     fn handle_v1_kv_put(&self, collection: &str, key: &str, body: &[u8]) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(body) {
             Ok(payload) => payload,
@@ -122,7 +120,6 @@ impl RedDBServer {
         append_tags_clause(&mut sql, &tags);
         self.execute_keyed_sql(sql)
     }
-
     fn handle_v1_config(
         &self,
         method: &str,
@@ -190,7 +187,6 @@ impl RedDBServer {
             _ => json_error(404, "route not found under /v1/config"),
         }
     }
-
     fn handle_v1_config_put(&self, collection: &str, key: &str, body: &[u8]) -> HttpResponse {
         let payload = match parse_json_body_allow_empty(body) {
             Ok(payload) => payload,
@@ -218,7 +214,6 @@ impl RedDBServer {
         append_tags_clause(&mut sql, &tags);
         self.execute_keyed_sql(sql)
     }
-
     fn handle_v1_vault(
         &self,
         method: &str,
@@ -268,7 +263,6 @@ impl RedDBServer {
             _ => json_error(404, "route not found under /v1/vault"),
         }
     }
-
     fn handle_v1_vault_put(
         &self,
         collection: &str,
@@ -306,7 +300,6 @@ impl RedDBServer {
         append_tags_clause(&mut sql, &tags);
         self.execute_keyed_sql(sql)
     }
-
     fn execute_keyed_sql(&self, sql: String) -> HttpResponse {
         match self.runtime.execute_client_query(&sql) {
             Ok(result) => json_response(
@@ -328,39 +321,38 @@ fn path_parts(rest: &str) -> Vec<&str> {
 fn keyed_path(collection: &str, key: &str) -> Result<String, HttpResponse> {
     let collection = decode_keyed_segment(collection, "collection")?;
     let key = decode_keyed_segment(key, "key")?;
-    if !valid_keyed_ident(&collection) {
-        return Err(json_error(
-            400,
-            "collection contains unsupported characters",
-        ));
-    }
-    if key.is_empty() {
-        return Err(json_error(400, "key contains unsupported characters"));
-    }
+    crate::bail_if!(
+        !valid_keyed_ident(&collection),
+        json_error(400, "collection contains unsupported characters",)
+    );
+    crate::bail_if!(
+        key.is_empty(),
+        json_error(400, "key contains unsupported characters")
+    );
     Ok(format!("{collection}.{}", keyed_key_sql_segment(&key)))
 }
 
 fn decoded_http_kv_target(collection: &str, key: &str) -> Result<(String, String), HttpResponse> {
     let collection = decode_keyed_segment(collection, "collection")?;
     let key = decode_keyed_segment(key, "key")?;
-    if collection.is_empty() || key.is_empty() {
-        return Err(json_error(400, "collection and key are required"));
-    }
+    crate::bail_if!(
+        collection.is_empty() || key.is_empty(),
+        json_error(400, "collection and key are required")
+    );
     Ok((collection, key))
 }
 
 fn keyed_target(collection: &str, key: &str) -> Result<(String, String), HttpResponse> {
     let collection = decode_keyed_segment(collection, "collection")?;
     let key = decode_keyed_segment(key, "key")?;
-    if !valid_keyed_ident(&collection) {
-        return Err(json_error(
-            400,
-            "collection contains unsupported characters",
-        ));
-    }
-    if !valid_keyed_ident(&key) {
-        return Err(json_error(400, "key contains unsupported characters"));
-    }
+    crate::bail_if!(
+        !valid_keyed_ident(&collection),
+        json_error(400, "collection contains unsupported characters",)
+    );
+    crate::bail_if!(
+        !valid_keyed_ident(&key),
+        json_error(400, "key contains unsupported characters")
+    );
     Ok((collection, key))
 }
 
@@ -504,82 +496,73 @@ mod b130_tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
-
     fn get(server: &RedDBServer, token: Option<&str>, path: &str) -> (u16, String) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local HTTP");
-        let address = listener.local_addr().expect("local address");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let server = server.clone();
-        let serving = std::thread::spawn(move || server.serve_one_on(listener).expect("serve"));
-        let mut stream = TcpStream::connect(address).expect("connect");
+        let serving = std::thread::spawn(move || server.serve_one_on(listener).expect(""));
+        let mut stream = TcpStream::connect(address).expect("");
         stream
             .set_read_timeout(Some(std::time::Duration::from_secs(20)))
-            .expect("read timeout");
+            .expect("");
         let authorization = token
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Connection: close\r\n\r\n"
         );
-        stream.write_all(request.as_bytes()).expect("request");
+        stream.write_all(request.as_bytes()).expect("");
         let mut response = String::new();
-        stream.read_to_string(&mut response).expect("response");
-        serving.join().expect("server thread");
-        let (headers, body) = response.split_once("\r\n\r\n").expect("HTTP response");
+        stream.read_to_string(&mut response).expect("");
+        serving.join().expect("");
+        let (headers, body) = response.split_once("\r\n\r\n").expect("");
         let status = headers
             .lines()
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .and_then(|code| code.parse::<u16>().ok())
-            .expect("HTTP status");
+            .expect("");
         (status, body.to_string())
     }
-
     #[test]
     fn b130_v1_kv_watch_enforces_collection_select_policy() {
         std::thread::Builder::new()
             .stack_size(32 * 1024 * 1024)
             .spawn(|| {
-                let runtime = RedDBRuntime::in_memory()
-                    .expect("in-memory runtime");
+                let runtime = RedDBRuntime::mem();
                 runtime.exec("CREATE KV b130_secrets");
                 runtime
                     .exec("KV PUT b130_secrets.token = 'B130_PRIVATE_CANARY'");
-                let auth = Arc::new(AuthStore::new(AuthConfig {
-                    enabled: true,
-                    require_auth: true,
-                    ..AuthConfig::default()
-                }));
+                let auth = Arc::new(AuthStore::new(AuthConfig::strict()));
                 auth.create_user("blocked", "pw", Role::Read)
-                    .expect("blocked reader");
+                    .expect("");
                 auth.create_user("allowed", "pw", Role::Read)
-                    .expect("allowed reader");
+                    .expect("");
                 auth.put_policy(
                     Policy::from_json_str(
                         r#"{"id":"b130_deny","version":1,"statements":[{"effect":"deny","actions":["select"],"resources":["collection:b130_secrets"]}]}"#,
                     )
-                    .expect("deny policy"),
+                    .expect(""),
                 )
-                .expect("install policy");
+                .expect("");
                 auth.attach_policy(
                     PrincipalRef::User(UserId::platform("blocked")),
                     "b130_deny",
                 )
-                .expect("attach policy");
+                .expect("");
                 let server = RedDBServer::new(runtime).with_auth(Arc::clone(&auth));
-                let blocked = auth.authenticate("blocked", "pw").expect("login").token;
-                let allowed = auth.authenticate("allowed", "pw").expect("login").token;
+                let blocked = auth.authenticate("blocked", "pw").expect("").token;
+                let allowed = auth.authenticate("allowed", "pw").expect("").token;
                 let direct = "/collections/b130_secrets/kv/token/watch?since_lsn=0";
                 let alias = "/v1/kv/b130_secrets/token/watch?since_lsn=0";
                 assert_eq!(get(&server, Some(&blocked), direct).0, 403);
                 let denied = get(&server, Some(&blocked), alias);
-                assert_eq!(denied.0, 403, "{denied:?}");
+                assert_eq!(denied.0, 403);
                 assert!(!denied.1.contains("B130_PRIVATE_CANARY"));
                 let permitted = get(&server, Some(&allowed), alias);
-                assert_eq!(permitted.0, 200, "{permitted:?}");
+                assert_eq!(permitted.0, 200);
                 assert!(permitted.1.contains("B130_PRIVATE_CANARY"));
-
-                let open = RedDBRuntime::in_memory()
-                    .expect("no-auth runtime");
+                let open = RedDBRuntime::mem();
                 open.exec("CREATE KV b130_open");
                 open.exec("KV PUT b130_open.token = 'B130_OPEN_CANARY'");
                 let open_server = RedDBServer::new(open);
@@ -588,11 +571,11 @@ mod b130_tests {
                     None,
                     "/v1/kv/b130_open/token/watch?since_lsn=0",
                 );
-                assert_eq!(open_response.0, 200, "{open_response:?}");
+                assert_eq!(open_response.0, 200);
                 assert!(open_response.1.contains("B130_OPEN_CANARY"));
             })
-            .expect("spawn fixture")
+            .expect("")
             .join()
-            .expect("fixture");
+            .expect("");
     }
 }

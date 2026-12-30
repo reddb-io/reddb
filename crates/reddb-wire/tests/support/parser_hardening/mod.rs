@@ -11,9 +11,7 @@ pub mod secret_redactor;
 
 pub trait HardenedParser {
     type Error: std::fmt::Debug + std::fmt::Display;
-
     fn parse(input: &str) -> Result<(), Self::Error>;
-
     fn parse_with_limits(input: &str, limits: ConnStringLimits) -> Result<(), Self::Error>;
 }
 
@@ -32,7 +30,7 @@ pub fn assert_no_panic_on<P: HardenedParser>(input: &str) {
             .or_else(|| panic.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "<non-string panic payload>".to_string());
         panic!(
-            "parser panicked on input ({} bytes): {}\n\nfirst 256 bytes: {:?}",
+            "{} {} {:?}",
             input.len(),
             msg,
             &input.chars().take(256).collect::<String>(),

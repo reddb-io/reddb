@@ -1,15 +1,12 @@
 package grpcx
-
 import (
 	"encoding/json"
 	"fmt"
 	"math"
 	"time"
-
 	pb "github.com/reddb-io/reddb-go/grpcx/proto"
 	"github.com/reddb-io/reddb-go/redwire"
 )
-
 func EncodeParams(params []any) ([]*pb.QueryValue, error) {
 	if len(params) == 0 {
 		return nil, nil
@@ -24,7 +21,6 @@ func EncodeParams(params []any) ([]*pb.QueryValue, error) {
 	}
 	return out, nil
 }
-
 func encodeParam(v any) (*pb.QueryValue, error) {
 	switch x := v.(type) {
 	case nil:
@@ -94,7 +90,6 @@ func encodeParam(v any) (*pb.QueryValue, error) {
 		}
 		return &pb.QueryValue{Kind: &pb.QueryValue_JsonValue{JsonValue: string(body)}}, nil
 	}
-
 	if isNilPointer(v) {
 		return &pb.QueryValue{Kind: &pb.QueryValue_NullValue{NullValue: &pb.QueryNull{}}}, nil
 	}
@@ -103,7 +98,6 @@ func encodeParam(v any) (*pb.QueryValue, error) {
 	}
 	return nil, fmt.Errorf("unsupported param type %T", v)
 }
-
 func canonicalJSON(raw json.RawMessage) ([]byte, error) {
 	var v any
 	if err := json.Unmarshal(raw, &v); err != nil {
@@ -111,7 +105,6 @@ func canonicalJSON(raw json.RawMessage) ([]byte, error) {
 	}
 	return json.Marshal(v)
 }
-
 func derefPointer(v any) any {
 	switch p := v.(type) {
 	case *bool:
@@ -157,7 +150,6 @@ func derefPointer(v any) any {
 	}
 	return nil
 }
-
 func isNilPointer(v any) bool {
 	switch p := v.(type) {
 	case *bool:

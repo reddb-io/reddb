@@ -25,15 +25,12 @@ impl ServerlessGenerationPointer {
             manifest_content_hash: ServerlessContentHash::from_bytes(&manifest_bytes),
         }
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_current_pointer_bytes(path, &self.encode())
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(SERVERLESS_GENERATION_POINTER_MAGIC);
@@ -48,7 +45,6 @@ impl ServerlessGenerationPointer {
         put_u32(&mut out, checksum);
         out
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes)?;
         let mut cursor = 0usize;

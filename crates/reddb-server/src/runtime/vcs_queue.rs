@@ -140,9 +140,7 @@ pub(super) fn with_operation<T>(
     };
     staged.announce();
     if let Err(error) = sent {
-        if access != Access::Deliver {
-            return Err(error);
-        }
+        crate::bail_if!(access != Access::Deliver, error);
         tracing::warn!(error = %error, "taken queue messages are not in the replication log yet");
     }
     Ok(value)
@@ -273,18 +271,16 @@ pub(super) fn retire(store: &UnifiedStore, collection: &str, id: EntityId) -> Re
     let xid = runtime
         .write_xid(collection)
         .or_else(|| runtime.graph_insert_xid())
-        .ok_or_else(|| {
-            RedDBError::InvalidOperation("queue mutation requires a WAL writer".into())
-        })?;
+        .ok_or_else(|| RedDBError::invalid_op("queue mutation requires a WAL writer"))?;
     let Some(mut entity) = store.try_get(collection, id, usize::MAX)? else {
         return Ok(true);
     };
     let snapshot = capture_current_snapshot();
-    if !super::execution_context::entity_visible_with_context(snapshot.as_ref(), &entity) {
-        return Err(RedDBError::NotFound(format!(
-            "queue version {id} is not visible"
-        )));
-    }
+    crate::bail_if!(
+        !super::execution_context::entity_visible_with_context(snapshot.as_ref(), &entity),
+        NotFound,
+        "queue version {id} is not visible"
+    );
     let epoch = if collection == META {
         None
     } else {
@@ -299,9 +295,9 @@ pub(super) fn retire(store: &UnifiedStore, collection: &str, id: EntityId) -> Re
     let row = entity.logical_id();
     store
         .get_collection(collection)
-        .ok_or_else(|| RedDBError::NotFound(format!("queue '{collection}' not found")))?
+        .ok_or_else(|| crate::err!(NotFound, "queue '{collection}' not found"))?
         .update(entity.clone())
-        .map_err(|error| RedDBError::Internal(error.to_string()))?;
+        .map_err(RedDBError::internal)?;
     store.persist_entities_to_pager_wal_only(collection, &[entity])?;
     if runtime.current_xid().is_some() {
         runtime.record_pending_tombstone(

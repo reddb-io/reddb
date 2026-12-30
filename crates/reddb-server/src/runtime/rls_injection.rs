@@ -2,8 +2,14 @@ use super::execution_context::{current_auth_identity, current_tenant, row_polici
 use super::impl_core_outer_scope::{written_table, OuterScope};
 use super::where_subquery::{any_expr, contains_subquery};
 use super::*;
+use crate::catalog::CollectionModel;
+use crate::storage::fdw::ForeignTableRegistry;
+use crate::storage::Metadata;
 use reddb_rql::ast::{CreatePolicyQuery, Expr, Filter, PolicyAction, PolicyTargetKind};
+use reddb_rql::ast::{JoinQuery, TableQuery, TableSource};
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 
 struct ResolvedPolicy {
     policy: Arc<CreatePolicyQuery>,
@@ -201,12 +207,7 @@ pub(crate) fn rls_policy_filter_for_kind(
 }
 
 pub(crate) fn rls_is_enabled(runtime: &RedDBRuntime, table: &str) -> bool {
-    if runtime
-        .inner
-        .rls_enabled_count
-        .load(std::sync::atomic::Ordering::Acquire)
-        == 0
-    {
+    if runtime.inner.rls_enabled_count.load(Ordering::Acquire) == 0 {
         return false;
     }
     runtime.inner.rls_enabled_tables.read().contains(table)
@@ -243,7 +244,7 @@ pub(crate) fn vector_passes_rls(
     collection: &str,
     action: reddb_rql::ast::PolicyAction,
     vector: &crate::storage::unified::entity::UnifiedEntity,
-    metadata: &crate::storage::Metadata,
+    metadata: &Metadata,
 ) -> RedDBResult<bool> {
     if !row_policies_limit_caller() || !rls_is_enabled(runtime, collection) {
         return Ok(true);
@@ -268,7 +269,7 @@ pub(crate) fn changed_entity_passes_rls(
     collection: &str,
     entity: &crate::storage::unified::entity::UnifiedEntity,
     previous: crate::storage::EntityId,
-    metadata: Option<&crate::storage::Metadata>,
+    metadata: Option<&Metadata>,
 ) -> RedDBResult<bool> {
     let action = reddb_rql::ast::PolicyAction::Update;
     if !matches!(entity.data, crate::storage::EntityData::Vector(_)) {
@@ -299,7 +300,6 @@ pub(super) fn entity_policy_target_kind(
 ) -> reddb_rql::ast::PolicyTargetKind {
     use crate::storage::unified::entity::EntityKind;
     use reddb_rql::ast::PolicyTargetKind;
-
     match &entity.kind {
         EntityKind::GraphNode(_) => PolicyTargetKind::Nodes,
         EntityKind::GraphEdge(_) => PolicyTargetKind::Edges,
@@ -310,9 +310,7 @@ pub(super) fn entity_policy_target_kind(
             if runtime
                 .db()
                 .collection_contract_arc(collection)
-                .is_some_and(|contract| {
-                    contract.declared_model == crate::catalog::CollectionModel::Document
-                }) =>
+                .is_some_and(|contract| contract.declared_model == CollectionModel::Document) =>
         {
             PolicyTargetKind::Documents
         }
@@ -329,11 +327,9 @@ pub(crate) fn kv_watch_event_passes_rls(
     use reddb_rql::ast::PolicyAction;
     use reddb_types::Value;
     use std::sync::Arc;
-
     if !row_policies_limit_caller() || !rls_is_enabled(runtime, &event.collection) {
         return Ok(true);
     }
-
     let table: Arc<str> = Arc::from(event.collection.as_str());
     let visible = |value: &crate::json::Value| {
         let Ok(value) = crate::application::entity::json_to_storage_value(value) else {
@@ -352,7 +348,6 @@ pub(crate) fn kv_watch_event_passes_rls(
         );
         entity_passes_rls_action(runtime, &event.collection, PolicyAction::Select, &entity)
     };
-
     if event.before.is_none() && event.after.is_none() {
         return Ok(false);
     }
@@ -368,7 +363,7 @@ pub(crate) fn node_passes_rls(
     runtime: &RedDBRuntime,
     collection: &str,
     role: Option<&str>,
-    cache: &mut std::collections::HashMap<String, Option<reddb_rql::ast::Filter>>,
+    cache: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
 ) -> RedDBResult<bool> {
     graph_entity_passes_rls(
@@ -385,7 +380,7 @@ pub(crate) fn edge_passes_rls(
     runtime: &RedDBRuntime,
     collection: &str,
     role: Option<&str>,
-    cache: &mut std::collections::HashMap<String, Option<reddb_rql::ast::Filter>>,
+    cache: &mut HashMap<String, Option<reddb_rql::ast::Filter>>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
 ) -> RedDBResult<bool> {
     graph_entity_passes_rls(
@@ -402,7 +397,7 @@ fn graph_entity_passes_rls(
     runtime: &RedDBRuntime,
     collection: &str,
     role: Option<&str>,
-    cache: &mut std::collections::HashMap<String, Option<Filter>>,
+    cache: &mut HashMap<String, Option<Filter>>,
     entity: &crate::storage::unified::entity::UnifiedEntity,
     kind: PolicyTargetKind,
 ) -> RedDBResult<bool> {
@@ -430,18 +425,17 @@ pub(crate) fn inject_rls_filters(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
     mut table: reddb_rql::ast::TableQuery,
-) -> RedDBResult<Option<reddb_rql::ast::TableQuery>> {
+) -> RedDBResult<Option<TableQuery>> {
     let role = frame.identity().map(|(_, role)| role);
     let role_str = role.map(|r| r.as_str().to_string());
     let Some(combined) = select_policy(runtime, &table.table, role_str.as_deref())? else {
         return Ok(None);
     };
-
     fold_policy(&mut table, combined);
     Ok(Some(table))
 }
 
-fn fold_policy(table: &mut reddb_rql::ast::TableQuery, combined: Filter) {
+fn fold_policy(table: &mut TableQuery, combined: Filter) {
     use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
     let had_where_expr = table.where_expr.is_some();
     let existing = table
@@ -459,30 +453,26 @@ pub(crate) fn inject_rls_into_join(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
     mut join: reddb_rql::ast::JoinQuery,
-) -> RedDBResult<Option<reddb_rql::ast::JoinQuery>> {
+) -> RedDBResult<Option<JoinQuery>> {
     let mut policy_filters: Vec<Filter> = Vec::new();
     if !collect_join_policies(runtime, frame, &mut join, &mut policy_filters)? {
         return Ok(None);
     }
-
     if policy_filters.is_empty() {
         return Ok(Some(join));
     }
-
     let combined = policy_filters
         .into_iter()
         .reduce(|acc, f| Filter::And(Box::new(acc), Box::new(f)))
         .expect("policy_filters non-empty");
-
     join.filter = Some(with_row_policy(join.filter.take(), combined));
-
     Ok(Some(join))
 }
 
 fn collect_join_policies(
     runtime: &RedDBRuntime,
     frame: &dyn super::statement_frame::ReadFrame,
-    join: &mut reddb_rql::ast::JoinQuery,
+    join: &mut JoinQuery,
     out: &mut Vec<reddb_rql::ast::Filter>,
 ) -> RedDBResult<bool> {
     use reddb_rql::ast::JoinType;
@@ -510,9 +500,9 @@ fn collect_join_side_policy(
             if matches!(
                 t.source,
                 Some(
-                    reddb_rql::ast::TableSource::Values { .. }
-                        | reddb_rql::ast::TableSource::Unnest { .. }
-                        | reddb_rql::ast::TableSource::Recursive { .. }
+                    TableSource::Values { .. }
+                        | TableSource::Unnest { .. }
+                        | TableSource::Recursive { .. }
                 )
             ) || !runtime.inner.rls_enabled_tables.read().contains(&t.table)
             {
@@ -537,11 +527,10 @@ fn collect_join_side_policy(
 
 pub(crate) fn apply_foreign_table_filters(
     records: Vec<crate::storage::query::unified::UnifiedRecord>,
-    query: &reddb_rql::ast::TableQuery,
+    query: &TableQuery,
 ) -> crate::storage::query::unified::UnifiedResult {
     use crate::storage::query::unified::{UnifiedRecord, UnifiedResult};
     use reddb_rql::sql_lowering::{effective_table_filter, effective_table_projections};
-
     let filter = effective_table_filter(query);
     let projections = effective_table_projections(query);
     let mut filtered: Vec<_> = records
@@ -583,7 +572,6 @@ pub(crate) fn apply_foreign_table_filters(
             .map(super::join_filter::projection_name)
             .collect()
     };
-
     let mut result = UnifiedResult::empty();
     result.columns = columns;
     result.records = filtered;
@@ -599,37 +587,30 @@ impl RedDBRuntime {
         let kind = if self
             .db()
             .collection_contract_arc(table)
-            .is_some_and(|contract| {
-                contract.declared_model == crate::catalog::CollectionModel::Document
-            }) {
+            .is_some_and(|contract| contract.declared_model == CollectionModel::Document)
+        {
             PolicyTargetKind::Documents
         } else {
             PolicyTargetKind::Table
         };
         self.resolved_rls_policies(table, role, PolicyAction::Select, kind, true)
     }
-
     pub(crate) fn has_subquery_policies(&self) -> bool {
-        self.inner
-            .rls_subquery_policies
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.inner.rls_subquery_policies.load(Ordering::Acquire)
     }
-
     pub(super) fn note_subquery_policy(&self, policy: &CreatePolicyQuery) {
         if filter_has_subquery(&policy.using)
             || any_expr(&policy.using, &super::statement_values::needs_preparation)
         {
             self.inner
                 .rls_subquery_policies
-                .store(true, std::sync::atomic::Ordering::Release);
+                .store(true, Ordering::Release);
         }
     }
-
     pub(crate) fn row_policy_scope(&self) -> Option<RowPolicyScope> {
         (self.has_subquery_policies() && RESOLVED.with(|scopes| scopes.borrow().is_empty()))
             .then(RowPolicyScope::enter)
     }
-
     pub(crate) fn prepare_row_policies(
         &self,
         table: &str,
@@ -662,7 +643,6 @@ impl RedDBRuntime {
         }
         Ok(scope)
     }
-
     pub(crate) fn prepare_entity_policies(
         &self,
         table: &str,
@@ -673,7 +653,6 @@ impl RedDBRuntime {
         }
         self.prepare_row_policies(table, actions)
     }
-
     pub(crate) fn prepare_read_policies(
         &self,
         named: Option<&[String]>,
@@ -703,7 +682,6 @@ impl RedDBRuntime {
         }
         Ok(scope)
     }
-
     fn resolved_rls_policy(
         &self,
         policy: &Arc<CreatePolicyQuery>,
@@ -755,10 +733,8 @@ impl RedDBRuntime {
         }
         Ok(using)
     }
-
     fn run_policy_subqueries(&self, policy: &Arc<CreatePolicyQuery>) -> RedDBResult<Filter> {
         use reddb_rql::sql_lowering::{expr_to_filter, filter_to_expr};
-
         let Some(_resolving) = ResolvingPolicy::enter(policy) else {
             return Err(RedDBError::Query(format!(
                 "infinite recursion detected in row policy '{}' on '{}'",
@@ -793,23 +769,15 @@ impl RedDBRuntime {
                 error => error,
             })
     }
-
-    pub fn foreign_tables(&self) -> Arc<crate::storage::fdw::ForeignTableRegistry> {
+    pub fn foreign_tables(&self) -> Arc<ForeignTableRegistry> {
         Arc::clone(&self.inner.foreign_tables)
     }
-
     pub fn is_rls_enabled(&self, table: &str) -> bool {
-        if self
-            .inner
-            .rls_enabled_count
-            .load(std::sync::atomic::Ordering::Acquire)
-            == 0
-        {
+        if self.inner.rls_enabled_count.load(Ordering::Acquire) == 0 {
             return false;
         }
         self.inner.rls_enabled_tables.read().contains(table)
     }
-
     pub(super) fn only_the_tenant_limits_reads(&self, table: &str) -> bool {
         !self.inner.rls_requires_policy.read().contains(table)
             && self
@@ -825,7 +793,6 @@ impl RedDBRuntime {
                             .is_some_and(|action| action != PolicyAction::Select)
                 })
     }
-
     pub fn matching_rls_policies(
         &self,
         table: &str,
@@ -839,7 +806,6 @@ impl RedDBRuntime {
             reddb_rql::ast::PolicyTargetKind::Table,
         )
     }
-
     pub fn matching_rls_policies_for_kind(
         &self,
         table: &str,
@@ -852,7 +818,6 @@ impl RedDBRuntime {
         })
         .unwrap_or_default()
     }
-
     fn resolved_rls_policies(
         &self,
         table: &str,
@@ -881,7 +846,6 @@ impl RedDBRuntime {
             .into_iter()
             .collect())
     }
-
     fn applicable_rls_policies(
         &self,
         table: &str,
@@ -933,7 +897,6 @@ impl RedDBRuntime {
 mod tests {
     use super::super::masking::tests::{as_user, setup_auth_runtime};
     use crate::auth::Role;
-
     #[test]
     fn conditions_run_in_a_fixed_order() {
         const CHECK: &str = "{t}note LIKE '{g}%' AND CAST({t}note AS INT) = 1";
@@ -1009,15 +972,13 @@ mod tests {
                 }
             }
         }
-        assert!(wrong.is_empty(), "{}", wrong.join(" || "));
+        assert!(wrong.is_empty());
     }
-
     #[test]
     fn plain_conditions_stay_before_the_row_policy() {
         use super::with_row_policy;
         use reddb_rql::ast::{CompareOp, Expr, FieldRef, Filter};
         use reddb_types::Value;
-
         let plain = |column: &str| Filter::IsNotNull(FieldRef::column("", column));
         let failing = |column: &str| Filter::CompareExpr {
             lhs: Expr::col(FieldRef::column("", column)),

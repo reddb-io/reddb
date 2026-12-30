@@ -106,7 +106,7 @@ fn migration_dos_depth_limit_message_is_pinned() {
     };
     let mut p =
         parser::Parser::with_limits("CREATE MIGRATION m1 AS SELECT (((((1))))) FROM t", limits)
-            .expect("ctor ok");
+            .expect("");
     let formatted = match p.parse() {
         Ok(_) => "UNEXPECTED OK".to_string(),
         Err(e) => format!("kind:  {:?}\nerror: {}\n", e.kind, e),

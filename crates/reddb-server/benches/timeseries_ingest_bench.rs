@@ -71,11 +71,9 @@ fn ingest_row_table(values: &str) -> u64 {
 fn bench_timeseries_ingest(c: &mut Criterion) {
     let ts_values = timeseries_values(ROWS);
     let table_values = row_values(ROWS);
-
     let mut group = c.benchmark_group("timeseries-ingest");
     group.sample_size(20);
     group.throughput(Throughput::Elements(ROWS as u64));
-
     group.bench_function("plain-timeseries-chunked-native-points", |b| {
         b.iter_batched(
             || ts_values.clone(),
@@ -83,7 +81,6 @@ fn bench_timeseries_ingest(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
-
     group.bench_function("row-table-reference", |b| {
         b.iter_batched(
             || table_values.clone(),
@@ -91,7 +88,6 @@ fn bench_timeseries_ingest(c: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
-
     group.finish();
 }
 

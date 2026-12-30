@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"fmt"
 	"net/url"
@@ -8,9 +7,7 @@ import (
 	"strconv"
 	"strings"
 )
-
 type Kind string
-
 const (
 	KindEmbedded Kind = "embedded"
 	KindRedWire  Kind = "redwire"
@@ -20,7 +17,6 @@ const (
 	KindGRPC     Kind = "grpc"
 	KindGRPCS    Kind = "grpcs"
 )
-
 type ParsedURI struct {
 	Kind     Kind
 	Host     string
@@ -34,12 +30,10 @@ type ParsedURI struct {
 	Params   url.Values
 	Original string
 }
-
 func ParseURI(uri string) (*ParsedURI, error) {
 	if uri == "" {
 		return nil, NewError(CodeUnparseableURI, "uri is empty")
 	}
-
 	switch {
 	case uri == "memory:" || uri == "memory://":
 		return &ParsedURI{Kind: KindEmbedded, Original: uri}, nil
@@ -60,14 +54,11 @@ func ParseURI(uri string) (*ParsedURI, error) {
 	case strings.HasPrefix(uri, "https://"):
 		return parseRemoteURI(uri, KindHTTPS, defaultPortFor(KindHTTPS))
 	}
-
 	return nil, NewError(CodeUnsupportedScheme, fmt.Sprintf("unsupported uri: %q", uri))
 }
-
 func isRedScheme(uri string) bool {
 	return strings.HasPrefix(uri, "red://") || uri == "red:" || uri == "red:/"
 }
-
 func parseRedURI(uri string) (*ParsedURI, error) {
 	switch uri {
 	case "red:", "red:/", "red://", "red://memory", "red://memory/",
@@ -81,13 +72,11 @@ func parseRedURI(uri string) (*ParsedURI, error) {
 			Original: uri,
 		}, nil
 	}
-
 	rest := strings.TrimPrefix(uri, "red://")
 	parsed, err := url.Parse("red://" + rest)
 	if err != nil {
 		return nil, WrapError(CodeUnparseableURI, "failed to parse uri", err)
 	}
-
 	params := parsed.Query()
 	proto := strings.ToLower(params.Get("proto"))
 	kind, err := resolveKind(proto)
@@ -97,7 +86,6 @@ func parseRedURI(uri string) (*ParsedURI, error) {
 	if kind, err = withTLSParam(kind, params); err != nil {
 		return nil, err
 	}
-
 	port := 0
 	if parsed.Port() != "" {
 		n, perr := strconv.Atoi(parsed.Port())
@@ -108,12 +96,10 @@ func parseRedURI(uri string) (*ParsedURI, error) {
 	} else {
 		port = defaultPortFor(kind)
 	}
-
 	path := ""
 	if parsed.Path != "" && parsed.Path != "/" {
 		path = parsed.Path
 	}
-
 	out := &ParsedURI{
 		Kind:     kind,
 		Host:     parsed.Hostname(),
@@ -137,7 +123,6 @@ func parseRedURI(uri string) (*ParsedURI, error) {
 	}
 	return out, nil
 }
-
 func parseFileURI(uri string) (*ParsedURI, error) {
 	parsed, err := url.Parse(uri)
 	if err != nil {
@@ -155,7 +140,6 @@ func parseFileURI(uri string) (*ParsedURI, error) {
 	}
 	return &ParsedURI{Kind: KindEmbedded, Path: path, Original: uri}, nil
 }
-
 func parseRemoteURI(uri string, kind Kind, defaultPort int) (*ParsedURI, error) {
 	parsed, err := url.Parse(uri)
 	if err != nil {
@@ -186,7 +170,6 @@ func parseRemoteURI(uri string, kind Kind, defaultPort int) (*ParsedURI, error) 
 	if parsed.Path != "" && parsed.Path != "/" {
 		path = parsed.Path
 	}
-
 	out := &ParsedURI{
 		Kind:     kind,
 		Host:     host,
@@ -206,7 +189,6 @@ func parseRemoteURI(uri string, kind Kind, defaultPort int) (*ParsedURI, error) 
 	}
 	return out, nil
 }
-
 func withTLSParam(kind Kind, params url.Values) (Kind, error) {
 	proto, err := resolveKind(strings.ToLower(params.Get("proto")))
 	if err != nil {
@@ -250,11 +232,9 @@ func withTLSParam(kind Kind, params url.Values) (Kind, error) {
 	}
 	return kind, nil
 }
-
 func isPlain(kind Kind) bool {
 	return kind == KindRedWire || kind == KindHTTP || kind == KindGRPC
 }
-
 func resolveKind(proto string) (Kind, error) {
 	switch proto {
 	case "", "red", "redwire":
@@ -274,7 +254,6 @@ func resolveKind(proto string) (Kind, error) {
 			fmt.Sprintf("unknown proto=%q. Supported: red | reds | http | https | grpc | grpcs", proto))
 	}
 }
-
 func defaultPortFor(k Kind) int {
 	switch k {
 	case KindRedWire, KindRedWires:
@@ -290,7 +269,6 @@ func defaultPortFor(k Kind) int {
 	}
 	return 0
 }
-
 func firstNonEmpty(values ...string) string {
 	for _, v := range values {
 		if v != "" {
@@ -299,7 +277,6 @@ func firstNonEmpty(values ...string) string {
 	}
 	return ""
 }
-
 func (p *ParsedURI) HTTPBaseURL() string {
 	switch p.Kind {
 	case KindHTTP:
@@ -309,7 +286,6 @@ func (p *ParsedURI) HTTPBaseURL() string {
 	}
 	return ""
 }
-
 func (p *ParsedURI) DeriveLoginURL() (string, error) {
 	if p.LoginURL != "" {
 		return p.LoginURL, nil

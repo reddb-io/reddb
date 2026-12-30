@@ -184,11 +184,9 @@ pub(crate) fn check_patch_of_a_key(payload: &JsonValue) -> RedDBResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn json(text: &str) -> JsonValue {
         crate::json::from_str(text).expect(text)
     }
-
     #[test]
     fn a_name_for_the_lifetime_is_an_order_or_a_field() {
         let document = json(r#"{"id": 1, "ttl": 3, "_ttl": 3, "expires_at": 9}"#);
@@ -216,11 +214,10 @@ mod tests {
             ),
         ] {
             let read = json(payload);
-            assert_eq!(lifetime_orders(&read, &document), orders, "{payload}");
-            assert_eq!(*document_fields(&read, orders), json(fields), "{payload}");
+            assert_eq!(lifetime_orders(&read, &document), orders);
+            assert_eq!(*document_fields(&read, orders), json(fields));
         }
     }
-
     #[test]
     fn every_unknown_name_is_in_the_message() {
         for known in [
@@ -237,10 +234,10 @@ mod tests {
                 .to_string()
         };
         let message = refused(r#"{"a": 1, "b": 2, "ttl": 3, "fields": {"c": 1}}"#);
-        assert!(message.contains("names 'a', 'b': write"), "{message}");
-        assert!(!message.contains("whole answer"), "{message}");
+        assert!(message.contains("names 'a', 'b': write"));
+        assert!(!message.contains("whole answer"));
         let message = refused(r#"{"a": 1, "rid": 7}"#);
-        assert!(message.contains("whole answer"), "{message}");
+        assert!(message.contains("whole answer"));
         assert!(refused(r#"{"fields": "x"}"#).contains("'fields' must be"));
         assert!(refused("[1]").contains("JSON object"));
     }

@@ -21,7 +21,6 @@ fn embedded_databases_with_the_same_file_name_have_separate_audit_logs() {
     let a = open(first.path());
     let b = open(second.path());
     assert_ne!(a.audit_log().path(), b.audit_log().path());
-
     for (rt, action) in [(&a, "test/first"), (&b, "test/second")] {
         rt.audit_log()
             .record(action, "operator", "db", "ok", reddb::json::Value::Null);
@@ -45,41 +44,23 @@ fn performance_tier_creates_slow_log_file_under_support_dir() {
     let data = support::temp_db_file("audit-slow-perf");
     let options = RedDBOptions::persistent(data.path()).with_layout(StorageLayout::Performance);
     let (_, paths) = options.resolve_tiered_layout().unwrap();
-    let rt = RedDBRuntime::with_options(options).expect("runtime opens");
-
+    let rt = RedDBRuntime::with_options(options).expect("");
     let audit_path = paths
         .audit_log_destination
         .file_path()
-        .expect("Performance audit -> File(_)")
+        .expect("")
         .to_path_buf();
     assert_eq!(rt.audit_log().path(), audit_path);
     let slow_path = paths
         .slow_log_destination
         .file_path()
-        .expect("Performance slow -> File(_)")
+        .expect("")
         .to_path_buf();
-    assert!(
-        slow_path.exists(),
-        "slow log file missing at {}",
-        slow_path.display()
-    );
-    assert!(
-        slow_path.ends_with("logs/slow.log"),
-        "slow log not under logs/: {}",
-        slow_path.display()
-    );
-
+    assert!(slow_path.exists());
+    assert!(slow_path.ends_with("logs/slow.log"));
     assert!(rt.audit_log().wait_idle(Duration::from_secs(2)));
-    assert!(
-        audit_path.exists(),
-        "audit log file missing at {}",
-        audit_path.display()
-    );
-    assert!(
-        audit_path.ends_with("logs/audit.log"),
-        "audit log not under logs/: {}",
-        audit_path.display()
-    );
+    assert!(audit_path.exists());
+    assert!(audit_path.ends_with("logs/audit.log"));
     assert_eq!(audit_path.parent(), slow_path.parent());
 }
 
@@ -97,5 +78,5 @@ fn syslog_override_falls_back_without_panicking() {
     let options = RedDBOptions::persistent(data.path())
         .with_layout(StorageLayout::Performance)
         .with_layout_overrides(overrides);
-    let _rt = RedDBRuntime::with_options(options).expect("runtime opens with syslog override");
+    let _rt = RedDBRuntime::with_options(options).expect("");
 }

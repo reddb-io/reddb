@@ -53,11 +53,9 @@ impl TurboQuantIndex {
             dims: Vec::new(),
         }
     }
-
     pub fn insert(&mut self, entity_id: EntityId, vector: Vec<f32>) {
         self.insert_slice(entity_id, &vector);
     }
-
     pub fn insert_slice(&mut self, entity_id: EntityId, vector: &[f32]) {
         let fingerprint = fingerprint_vector(vector);
         let dim = u32::try_from(vector.len()).unwrap_or(u32::MAX);
@@ -76,7 +74,6 @@ impl TurboQuantIndex {
         self.fingerprints.push(fingerprint);
         self.dims.push(dim);
     }
-
     pub fn search(
         &self,
         query: &[f32],
@@ -88,7 +85,6 @@ impl TurboQuantIndex {
             Err(never) => match never {},
         }
     }
-
     pub(crate) fn search_checked<E>(
         &self,
         query: &[f32],
@@ -99,7 +95,6 @@ impl TurboQuantIndex {
         if query.len() != self.codec.dim() {
             return Ok(Vec::new());
         }
-
         let scores = self
             .codec
             .score_many_checked(query, &self.storage, metric, &mut check)?;
@@ -139,23 +134,18 @@ impl TurboQuantIndex {
         check(0)?;
         Ok(results)
     }
-
     pub fn len(&self) -> usize {
         self.ids.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.ids.is_empty()
     }
-
     pub fn dim(&self) -> usize {
         self.codec.dim()
     }
-
     pub fn persisted_ids(&self) -> &[EntityId] {
         &self.ids
     }
-
     pub fn estimated_memory_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             + self.storage.heap_bytes()
@@ -171,7 +161,6 @@ impl TurboQuantIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn scalar_index_returns_exact_top_k_for_unit_vectors() {
         let mut index = TurboQuantIndex::new(2, 1);
@@ -182,7 +171,6 @@ mod tests {
         assert_eq!(results[0].entity_id, EntityId::new(1));
         assert_eq!(results[1].entity_id, EntityId::new(3));
     }
-
     #[test]
     fn replacing_a_vector_updates_its_search_code() {
         let mut index = TurboQuantIndex::new(2, 1);
@@ -195,7 +183,6 @@ mod tests {
         assert_eq!(results[0].entity_id, EntityId::new(1));
         assert!(results[0].score > results[1].score);
     }
-
     #[test]
     fn quantized_index_does_not_retain_raw_fp32_vectors_in_ram() {
         const N: usize = 1024;
@@ -209,9 +196,6 @@ mod tests {
         }
         let raw_fp32_bytes = N * DIM * std::mem::size_of::<f32>();
         let index_bytes = index.estimated_memory_bytes();
-        assert!(
-            index_bytes * 3 < raw_fp32_bytes,
-            "expected quantized index ({index_bytes} B) to stay below 1/3 of raw FP32 ({raw_fp32_bytes} B)"
-        );
+        assert!(index_bytes * 3 < raw_fp32_bytes);
     }
 }

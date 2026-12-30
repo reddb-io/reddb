@@ -13,13 +13,13 @@ const CHILD: &str = "REDDB_DURABILITY_CHANGE_CHILD";
 const ROWS: u64 = 25;
 
 fn open(path: &Path, mode: &str) -> RedDBRuntime {
-    let (mode, _) = DurabilityMode::parse_spec(mode).expect("mode");
+    let (mode, _) = DurabilityMode::parse_spec(mode).expect("");
     RedDBRuntime::with_options(
         RedDBOptions::persistent(path)
             .with_auto_checkpoint(0)
             .with_durability_mode(mode),
     )
-    .expect("runtime")
+    .expect("")
 }
 
 fn exec(runtime: &RedDBRuntime, sql: &str) {
@@ -35,7 +35,7 @@ fn confirmed_path(path: &Path, client: u64) -> PathBuf {
 fn child(path: &Path, clients: u64, modes: &[&str]) -> ! {
     let runtime = open(path, modes[0]);
     exec(&runtime, "CREATE TABLE changes (id INTEGER, note TEXT)");
-    runtime.checkpoint().expect("first checkpoint");
+    runtime.checkpoint().expect("");
     let step = AtomicU64::new(0);
     let written: Vec<AtomicU64> = (0..clients).map(|_| AtomicU64::new(0)).collect();
     std::thread::scope(|scope| {
@@ -43,8 +43,7 @@ fn child(path: &Path, clients: u64, modes: &[&str]) -> ! {
             let (runtime, step, written) = (&runtime, &step, &written[client as usize]);
             scope.spawn(move || {
                 set_current_connection_id(7000 + client);
-                let mut confirmed =
-                    std::fs::File::create(confirmed_path(path, client)).expect("confirmed rows");
+                let mut confirmed = std::fs::File::create(confirmed_path(path, client)).expect("");
                 let mut row = 0;
                 while row < ROWS * (step.load(Ordering::Acquire) + 1)
                     || step.load(Ordering::Acquire) + 1 < modes.len() as u64
@@ -54,7 +53,7 @@ fn child(path: &Path, clients: u64, modes: &[&str]) -> ! {
                         runtime,
                         &format!("INSERT INTO changes (id, note) VALUES ({id}, 'row {id}')"),
                     );
-                    writeln!(confirmed, "{id}").expect("note a confirmed row");
+                    writeln!(confirmed, "{id}").expect("");
                     row += 1;
                     written.store(row, Ordering::Release);
                 }
@@ -73,7 +72,7 @@ fn child(path: &Path, clients: u64, modes: &[&str]) -> ! {
             step.store(number as u64, Ordering::Release);
         }
     });
-    std::fs::write(path.with_extension("ready"), b"written").expect("publish readiness");
+    std::fs::write(path.with_extension("ready"), b"written").expect("");
     loop {
         std::thread::park();
     }
@@ -81,33 +80,30 @@ fn child(path: &Path, clients: u64, modes: &[&str]) -> ! {
 
 fn run_and_kill(test: &str, path: &Path) {
     let ready = path.with_extension("ready");
-    let mut process = Command::new(std::env::current_exe().expect("test executable"))
+    let mut process = Command::new(std::env::current_exe().expect(""))
         .args(["--exact", test, "--nocapture"])
         .env(CHILD, path)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .expect("writer");
+        .expect("");
     let deadline = Instant::now() + Duration::from_secs(120);
     while !ready.exists() {
-        assert!(
-            process.try_wait().expect("writer status").is_none(),
-            "the writer stopped too early"
-        );
+        assert!(process.try_wait().expect("").is_none());
         if Instant::now() >= deadline {
-            process.kill().expect("stop stuck writer");
-            panic!("the writer did not finish within 120 seconds");
+            process.kill().expect("");
+            panic!();
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    process.kill().expect("kill writer");
-    assert!(!process.wait().expect("reap writer").success());
+    process.kill().expect("");
+    assert!(!process.wait().expect("").success());
 }
 
 fn stored(runtime: &RedDBRuntime) -> Vec<u64> {
     let mut ids: Vec<u64> = runtime
         .execute_query("SELECT id FROM changes")
-        .expect("read rows")
+        .expect("")
         .result
         .records
         .iter()
@@ -124,25 +120,23 @@ fn keeps_confirmed_rows(test: &str, clients: u64, modes: &[&str]) {
     if let Some(path) = std::env::var_os(CHILD) {
         child(Path::new(&path), clients, modes);
     }
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("changes.rdb");
     run_and_kill(test, &path);
-
     let mut confirmed: Vec<u64> = (0..clients)
         .flat_map(|client| {
             std::fs::read_to_string(confirmed_path(&path, client))
-                .expect("confirmed rows")
+                .expect("")
                 .lines()
-                .map(|line| line.parse().expect("id"))
+                .map(|line| line.parse().expect(""))
                 .collect::<Vec<u64>>()
         })
         .collect();
     confirmed.sort_unstable();
     assert!(confirmed.len() as u64 >= clients * ROWS * modes.len() as u64);
-
     let last = modes[modes.len() - 1];
     let runtime = open(&path, last);
-    assert_eq!(stored(&runtime), confirmed, "after the kill");
+    assert_eq!(stored(&runtime), confirmed);
     let mut expected = confirmed;
     for (number, mode) in modes.iter().enumerate() {
         exec(&runtime, &format!("SET CONFIG durability.mode = '{mode}'"));
@@ -154,12 +148,12 @@ fn keeps_confirmed_rows(test: &str, clients: u64, modes: &[&str]) {
         expected.push(id);
         runtime
             .checkpoint()
-            .unwrap_or_else(|error| panic!("checkpoint in {mode}: {error}"));
+            .unwrap_or_else(|error| panic!("{mode} {error}"));
     }
-    let report = runtime.graceful_shutdown(false).expect("shutdown");
-    assert!(report.final_checkpoint, "{report:?}");
+    let report = runtime.graceful_shutdown(false).expect("");
+    assert!(report.final_checkpoint);
     drop(runtime);
-    assert_eq!(stored(&open(&path, last)), expected, "after a normal stop");
+    assert_eq!(stored(&open(&path, last)), expected);
 }
 
 #[test]
@@ -215,7 +209,7 @@ fn a_normal_stop_after_a_change_keeps_every_row() {
         ["grouped", "strict"],
         ["async", "strict"],
     ] {
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("changes.rdb");
         let runtime = open(&path, modes[0]);
         exec(&runtime, "CREATE TABLE changes (id INTEGER, note TEXT)");
@@ -234,12 +228,8 @@ fn a_normal_stop_after_a_change_keeps_every_row() {
         let stopped = runtime.graceful_shutdown(false);
         drop(runtime);
         let kept = stored(&open(&path, modes[1]));
-        assert_eq!(
-            kept,
-            (0..2 * ROWS).collect::<Vec<_>>(),
-            "{modes:?}: {stopped:?}"
-        );
-        let report = stopped.expect("shutdown");
-        assert!(report.final_checkpoint, "{modes:?}: {report:?}");
+        assert_eq!(kept, (0..2 * ROWS).collect::<Vec<_>>());
+        let report = stopped.expect("");
+        assert!(report.final_checkpoint);
     }
 }

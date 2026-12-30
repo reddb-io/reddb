@@ -438,7 +438,6 @@ impl<H: ScalarFunctionHost> super::value_functions::ValueFunctionHost
     fn current_unix_ms(&self) -> i64 {
         self.0.current_unix_ms()
     }
-
     fn fallback_function(&self, _name: &str, _arguments: &[Value]) -> Option<Value> {
         None
     }

@@ -21,7 +21,7 @@ async fn connect_client(port: u16) -> RedDbClient<tonic::transport::Channel> {
         .unwrap()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5));
-    let channel = endpoint.connect().await.expect("client connect");
+    let channel = endpoint.connect().await.expect("");
     RedDbClient::new(channel)
 }
 
@@ -35,11 +35,11 @@ fn install_policy(store: &AuthStore, username: &str, id: &str, actions: &[&str],
         r#"{{"id":"{id}","version":1,"statements":[{{"effect":"allow","actions":[{actions_json}],"resources":["{resource}"]}}]}}"#
     );
     store
-        .put_policy(Policy::from_json_str(&policy_json).expect("policy parses"))
-        .expect("put policy");
+        .put_policy(Policy::from_json_str(&policy_json).expect(""))
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::platform(username)), id)
-        .expect("attach policy");
+        .expect("");
 }
 
 fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
@@ -94,8 +94,7 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("runtime");
-
+    .expect("");
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -113,7 +112,6 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
     let replica_b_key = store
         .create_api_key("replica_b", "replication-b", Role::Read)
         .unwrap();
-
     install_policy(
         &store,
         "reader",
@@ -146,13 +144,12 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
             Policy::from_json_str(
                 r#"{"id":"p_wide","version":1,"statements":[{"effect":"allow","actions":["*"],"resources":["*"]}]}"#,
             )
-            .expect("policy JSON"),
+            .expect(""),
         )
-        .expect("put policy");
+        .expect("");
     store
         .attach_policy(PrincipalRef::User(UserId::scoped("acme", "wide")), "p_wide")
-        .expect("attach policy");
-
+        .expect("");
     let (listener, port) = bind_port();
     let bind = format!("127.0.0.1:{port}");
     let server = RedDBGrpcServer::with_options(
@@ -164,29 +161,25 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         store,
     );
     let h = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
     let mut client = connect_client(port).await;
-
     let read_only_pull = client
         .pull_wal_records(pull_request("reader", &reader_key.key))
         .await
         .expect_err("read-only token must not stream WAL records");
     assert_eq!(read_only_pull.code(), Code::PermissionDenied);
-
     let read_only_snapshot = client
         .replication_snapshot(bearer_request(Empty {}, &reader_key.key))
         .await
         .expect_err("read-only token must not fetch replication snapshot");
     assert_eq!(read_only_snapshot.code(), Code::PermissionDenied);
-
     let read_only_ack = client
         .ack_replica_lsn(ack_request("reader", 10, &reader_key.key))
         .await
         .expect_err("read-only token must not ack replica LSN");
     assert_eq!(read_only_ack.code(), Code::PermissionDenied);
-
     let wide = [
         client
             .pull_wal_records(pull_request("acme/wide", &wide_key.key))
@@ -202,24 +195,21 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
             .err(),
     ];
     for refused in wide {
-        let refused = refused.expect("a user with a tenant must not get replication");
+        let refused = refused.expect("");
         assert_eq!(refused.code(), Code::PermissionDenied);
     }
-
     client
         .pull_wal_records(pull_request("replica_a", &replica_a_key.key))
         .await
-        .expect("replication-capable token can stream WAL records");
+        .expect("");
     client
         .replication_snapshot(bearer_request(Empty {}, &replica_a_key.key))
         .await
-        .expect("replication-capable token can fetch snapshot");
-
+        .expect("");
     client
         .pull_wal_records(pull_request("replica_b", &replica_b_key.key))
         .await
-        .expect("second replica self-registers before forged ack attempt");
-
+        .expect("");
     let forged = client
         .ack_replica_lsn(ack_request("replica_b", 100, &replica_a_key.key))
         .await
@@ -229,26 +219,21 @@ async fn replication_stream_and_ack_require_capabilities_and_bind_ack_identity()
         .primary_replica_snapshots()
         .into_iter()
         .find(|replica| replica.id == "replica_b")
-        .expect("replica_b registered");
-    assert_eq!(
-        replica_b.last_acked_lsn, 0,
-        "forged ack must not advance replica_b commit watermark"
-    );
-
+        .expect("");
+    assert_eq!(replica_b.last_acked_lsn, 0);
     let ack = client
         .ack_replica_lsn(ack_request("replica_a", 10, &replica_a_key.key))
         .await
-        .expect("replica_a can ack as itself")
+        .expect("")
         .into_inner();
-    let body: serde_json::Value = serde_json::from_str(&ack.payload).expect("ack reply is JSON");
+    let body: serde_json::Value = serde_json::from_str(&ack.payload).expect("");
     assert_eq!(body["replica_id"], "replica_a");
     let replica_a = runtime
         .primary_replica_snapshots()
         .into_iter()
         .find(|replica| replica.id == "replica_a")
-        .expect("replica_a registered");
+        .expect("");
     assert_eq!(replica_a.last_acked_lsn, 10);
-
     h.abort();
 }
 
@@ -257,7 +242,7 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::in_memory().with_replication(ReplicationConfig::primary()),
     )
-    .expect("runtime");
+    .expect("");
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: false,
         require_auth: false,
@@ -273,62 +258,54 @@ async fn explicit_no_auth_mode_supports_the_replica_protocol() {
         store,
     );
     let handle = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
     let mut client = connect_client(port).await;
-
     let pull = client
         .pull_wal_records(anonymous_pull_request("replica_no_auth"))
         .await
-        .expect("anonymous replica can pull when the primary is explicitly no-auth")
+        .expect("")
         .into_inner();
-    let pull_body: serde_json::Value =
-        serde_json::from_str(&pull.payload).expect("pull response is JSON");
-    let current_lsn = pull_body["current_lsn"].as_u64().expect("current_lsn");
-
+    let pull_body: serde_json::Value = serde_json::from_str(&pull.payload).expect("");
+    let current_lsn = pull_body["current_lsn"].as_u64().expect("");
     let ack = client
         .ack_replica_lsn(anonymous_ack_request("replica_no_auth", current_lsn))
         .await
-        .expect("anonymous replica can ack when the primary is explicitly no-auth")
+        .expect("")
         .into_inner();
-    let ack_body: serde_json::Value =
-        serde_json::from_str(&ack.payload).expect("ack response is JSON");
+    let ack_body: serde_json::Value = serde_json::from_str(&ack.payload).expect("");
     assert_eq!(ack_body["replica_id"], "replica_no_auth");
-
     let missing_id = client
         .replication_snapshot(tonic::Request::new(Empty {}))
         .await
         .expect_err("anonymous snapshots must identify their stable replica slot");
     assert_eq!(missing_id.code(), Code::InvalidArgument);
-
     let mut snapshot_request = tonic::Request::new(Empty {});
-    snapshot_request.metadata_mut().insert(
-        "x-reddb-replica-id",
-        "replica_no_auth".parse().expect("metadata value"),
-    );
+    snapshot_request
+        .metadata_mut()
+        .insert("x-reddb-replica-id", "replica_no_auth".parse().expect(""));
     client
         .replication_snapshot(snapshot_request)
         .await
-        .expect("anonymous replica can bootstrap when it supplies its stable id");
-
+        .expect("");
     let replica = runtime
         .primary_replica_snapshots()
         .into_iter()
         .find(|replica| replica.id == "replica_no_auth")
-        .expect("one stable replica slot");
+        .expect("");
     assert_eq!(replica.last_acked_lsn, current_lsn);
     handle.abort();
 }
 
 #[tokio::test]
 async fn pieces_of_the_first_copy_need_the_replication_right() {
-    let directory = tempfile::tempdir().expect("test directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("primary.rdb"))
             .with_replication(ReplicationConfig::primary()),
     )
-    .expect("runtime");
+    .expect("");
     for require_auth in [true, false] {
         let store = Arc::new(AuthStore::new(AuthConfig {
             enabled: true,
@@ -384,16 +361,14 @@ async fn pieces_of_the_first_copy_need_the_replication_right() {
             }
             request
         };
-
         let first = client
             .replication_snapshot(piece(Some(&keys[1]), None))
             .await
-            .expect("a replica gets the first piece")
+            .expect("")
             .into_inner();
-        let first: serde_json::Value = serde_json::from_str(&first.payload).expect("JSON");
+        let first: serde_json::Value = serde_json::from_str(&first.payload).expect("");
         assert_eq!(first["snapshot_complete"].as_bool(), Some(false));
-        let token = first["snapshot_token"].as_str().expect("token");
-
+        let token = first["snapshot_token"].as_str().expect("");
         for token in [None, Some(token)] {
             for (key, code) in [
                 (None, Code::Unauthenticated),
@@ -404,7 +379,7 @@ async fn pieces_of_the_first_copy_need_the_replication_right() {
                     .replication_snapshot(piece(key, token))
                     .await
                     .expect_err("only replicas may fetch pieces");
-                assert_eq!(refused.code(), code, "login required: {require_auth}");
+                assert_eq!(refused.code(), code);
             }
         }
         let other = client
@@ -415,19 +390,19 @@ async fn pieces_of_the_first_copy_need_the_replication_right() {
         client
             .replication_snapshot(piece(Some(&keys[1]), Some(token)))
             .await
-            .expect("the replica gets the next piece");
+            .expect("");
         handle.abort();
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
-    let directory = tempfile::tempdir().expect("test directory");
+    let directory = tempfile::tempdir().expect("");
     let primary = RedDBRuntime::with_options(
         RedDBOptions::persistent(directory.path().join("primary.rdb"))
             .with_replication(ReplicationConfig::primary()),
     )
-    .expect("primary runtime");
+    .expect("");
     primary.exec("CREATE TABLE replication_probe (id TEXT, value INTEGER)");
     primary.exec("INSERT INTO replication_probe (id, value) VALUES ('before', 1)");
     primary.exec("CREATE TABLE snapshot_payload (id TEXT, body TEXT)");
@@ -437,7 +412,6 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
             "x".repeat(450_000)
         ));
     }
-
     let store = Arc::new(AuthStore::new(AuthConfig {
         enabled: true,
         require_auth: true,
@@ -445,10 +419,10 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
     }));
     store
         .create_user("follower", "test-password", Role::Read)
-        .expect("replica principal");
+        .expect("");
     let key = store
         .create_api_key("follower", "replication", Role::Read)
-        .expect("replica key");
+        .expect("");
     install_policy(
         &store,
         "follower",
@@ -466,10 +440,9 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         store,
     );
     let server_task = tokio::spawn(async move {
-        server.serve_on(listener).await.expect("gRPC server");
+        server.serve_on(listener).await.expect("");
     });
     wait_for_port(port, 5000).await;
-
     struct EnvironmentGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
     impl Drop for EnvironmentGuard {
         fn drop(&mut self) {
@@ -516,59 +489,37 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         .map(|error| error.to_string())
     })
     .await
-    .expect("rejected bootstrap task")
-    .expect("bad credentials must fail startup");
+    .expect("")
+    .expect("");
     assert!(rejected.contains("authenticated replica snapshot bootstrap failed"));
     assert!(!rejected.contains("rejected-test-key"));
     assert!(!rejected_path.exists());
     unsafe {
         std::env::set_var("REDDB_REPLICATION_API_KEY", &key.key);
     }
-
     let replica_path = directory.path().join("replica.rdb");
     let replica = tokio::task::spawn_blocking(move || {
         RedDBRuntime::with_options(RedDBOptions::persistent(replica_path).with_replication(
             ReplicationConfig::replica(format!("http://127.0.0.1:{port}")),
         ))
-        .expect("authenticated snapshot bootstrap")
+        .expect("")
     })
     .await
-    .expect("bootstrap task");
-    assert_eq!(
-        replica
-            .exec("SELECT id FROM replication_probe")
-            .result
-            .records
-            .len(),
-        1
-    );
-    assert_eq!(
-        replica
-            .exec("SELECT id FROM snapshot_payload")
-            .result
-            .records
-            .len(),
-        5
-    );
+    .expect("");
+    assert_eq!(replica.rows("SELECT id FROM replication_probe").len(), 1);
+    assert_eq!(replica.rows("SELECT id FROM snapshot_payload").len(), 5);
     assert!(replica
         .execute_query("INSERT INTO replication_probe (id, value) VALUES ('forbidden', 9)")
         .is_err());
-
     primary.exec("INSERT INTO replication_probe (id, value) VALUES ('after', 2)");
     primary.exec("UPDATE replication_probe SET value = 3 WHERE id = 'after'");
     primary.exec("DELETE FROM replication_probe WHERE id = 'before'");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     loop {
         let found = replica
-            .exec("SELECT id FROM replication_probe WHERE id = 'after' AND value = 3")
-            .result
-            .records
+            .rows("SELECT id FROM replication_probe WHERE id = 'after' AND value = 3")
             .len();
-        let total = replica
-            .exec("SELECT id FROM replication_probe")
-            .result
-            .records
-            .len();
+        let total = replica.rows("SELECT id FROM replication_probe").len();
         let acknowledged = primary
             .primary_replica_snapshots()
             .into_iter()
@@ -576,10 +527,7 @@ async fn configured_replica_bootstraps_and_follows_authenticated_primary() {
         if found == 1 && total == 1 && acknowledged {
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "native replica must apply mutations and acknowledge as its credential identity"
-        );
+        assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     server_task.abort();

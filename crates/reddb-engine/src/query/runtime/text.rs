@@ -52,25 +52,21 @@ pub fn substring_text(text: &str, start: i64, count: Option<i64>) -> Option<Stri
     if count.is_some_and(|count| count < 0) {
         return None;
     }
-
     let chars: Vec<char> = text.chars().collect();
     let start_idx = if start <= 1 {
         0
     } else {
         usize::try_from(start - 1).unwrap_or(usize::MAX)
     };
-
     if start_idx >= chars.len() {
         return Some(String::new());
     }
-
     let end_idx = match count {
         Some(count) => start_idx
             .saturating_add(usize::try_from(count).unwrap_or(usize::MAX))
             .min(chars.len()),
         None => chars.len(),
     };
-
     Some(chars[start_idx..end_idx].iter().collect())
 }
 
@@ -101,7 +97,6 @@ pub fn postgres_text_function(
     arguments: &[Value],
 ) -> Result<Option<Value>, &'static str> {
     use Value::{BigInt, Integer, Null, Text};
-
     let value = match (name, arguments) {
         ("ASCII", [Text(text)]) => {
             Integer(text.chars().next().map_or(0, |ch| i64::from(u32::from(ch))))
@@ -149,9 +144,7 @@ fn split_part_text<'a>(
     delimiter: &str,
     position: i64,
 ) -> Result<&'a str, &'static str> {
-    if position == 0 {
-        return Err("field position must not be zero");
-    }
+    crate::bail_if!(position == 0, "field position must not be zero");
     if delimiter.is_empty() {
         return Ok(if matches!(position, -1 | 1) { text } else { "" });
     }

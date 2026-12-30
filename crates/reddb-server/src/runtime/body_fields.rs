@@ -79,7 +79,6 @@ impl RedDBRuntime {
             rename(name);
         }
     }
-
     pub(super) fn refuse_lifetime_fields(&self, expr: &QueryExpr) -> RedDBResult<()> {
         let (table, assignments) = match expr {
             QueryExpr::Update(q) => (&q.table, &q.assignment_exprs),
@@ -100,7 +99,6 @@ impl RedDBRuntime {
             _ => Ok(()),
         }
     }
-
     fn has_documents(&self, table: &str) -> bool {
         self.db()
             .collection_contract_arc(table)
@@ -135,7 +133,6 @@ fn resolved(field: &FieldRef, target: &str, taken: bool) -> Option<FieldRef> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn only_the_first_body_is_the_document() {
         for (name, field) in [
@@ -148,10 +145,9 @@ mod tests {
             ("note", None),
             ("bodyguard.note", None),
         ] {
-            assert_eq!(field_of_document(name), field, "{name}");
+            assert_eq!(field_of_document(name), field);
         }
     }
-
     #[test]
     fn a_read_field_keeps_its_table() {
         for (table, column, taken, expected) in [
@@ -167,8 +163,7 @@ mod tests {
         ] {
             assert_eq!(
                 resolved(&FieldRef::column(table, column), "docs", taken),
-                expected.map(|(table, column)| FieldRef::column(table, column)),
-                "{table}.{column}"
+                expected.map(|(table, column)| FieldRef::column(table, column))
             );
         }
     }

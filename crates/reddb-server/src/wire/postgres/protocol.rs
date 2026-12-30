@@ -202,19 +202,18 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf);
-    if !(8..=65536).contains(&len) {
-        return Err(PgWireError::Protocol(format!(
-            "startup length {len} out of range"
-        )));
-    }
+    crate::bail_if!(
+        !(8..=65536).contains(&len),
+        PgWireError::Protocol(format!("startup length {len} out of range"))
+    );
     let body_len = (len as usize) - 4;
     let mut body = vec![0u8; body_len];
     stream.read_exact(&mut body).await?;
-    if body_len < 4 {
-        return Err(PgWireError::Protocol("startup payload too short".into()));
-    }
+    crate::bail_if!(
+        body_len < 4,
+        PgWireError::Protocol("startup payload too short".into())
+    );
     let version = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-
     match version {
         PG_SSL_REQUEST => Ok(FrontendMessage::SslRequest),
         PG_GSSENC_REQUEST => Ok(FrontendMessage::GssEncRequest),
@@ -226,17 +225,17 @@ pub async fn read_startup<R: AsyncRead + Unpin>(
                     break;
                 }
                 let key = read_cstring(&body, &mut pos)?;
-                if pos >= body_len {
-                    return Err(PgWireError::Protocol(
-                        "startup parameter missing value".into(),
-                    ));
-                }
+                crate::bail_if!(
+                    pos >= body_len,
+                    PgWireError::Protocol("startup parameter missing value".into(),)
+                );
                 let value = read_cstring(&body, &mut pos)?;
                 params.push((key, value));
             }
-            if pos + 1 != body_len {
-                return Err(PgWireError::Protocol("invalid startup terminator".into()));
-            }
+            crate::bail_if!(
+                pos + 1 != body_len,
+                PgWireError::Protocol("invalid startup terminator".into())
+            );
             Ok(FrontendMessage::Startup(StartupParams { version, params }))
         }
         PG_CANCEL_REQUEST if (12..=264).contains(&body_len) => Ok(FrontendMessage::CancelRequest {
@@ -268,11 +267,10 @@ pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf);
     let max_frame_len = if tag == b'd' { 16_777_216 } else { 1_048_576 };
-    if !(4..=max_frame_len).contains(&len) {
-        return Err(PgWireError::Protocol(format!(
-            "frame length {len} out of bounds"
-        )));
-    }
+    crate::bail_if!(
+        !(4..=max_frame_len).contains(&len),
+        PgWireError::Protocol(format!("frame length {len} out of bounds"))
+    );
     let payload_len = (len as usize) - 4;
     if tag == b'd' {
         let mut payload = vec![0u8; payload_len];
@@ -295,7 +293,6 @@ pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
         stream.read_exact(&mut heap_buf).await?;
         &heap_buf
     };
-
     Ok(match tag {
         b'Q' => {
             let mut pos = 0;
@@ -308,11 +305,10 @@ pub(super) async fn read_frame_after_tag<R: AsyncRead + Unpin>(
         b'E' => FrontendMessage::Execute(parse_execute_message(payload)?),
         b'C' => FrontendMessage::Close(parse_close_message(payload)?),
         b'c' => {
-            if !payload.is_empty() {
-                return Err(PgWireError::Protocol(
-                    "CopyDone message must have an empty payload".into(),
-                ));
-            }
+            crate::bail_if!(
+                !payload.is_empty(),
+                PgWireError::Protocol("CopyDone message must have an empty payload".into(),)
+            );
             FrontendMessage::CopyDone
         }
         b'f' => {
@@ -356,11 +352,10 @@ pub(super) async fn read_copy_frame_into<R: AsyncRead + Unpin>(
     let tag = hdr[0];
     let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
     let max_frame_len = if tag == b'd' { 16_777_216 } else { 1_048_576 };
-    if !(4..=max_frame_len).contains(&len) {
-        return Err(PgWireError::Protocol(format!(
-            "frame length {len} out of bounds"
-        )));
-    }
+    crate::bail_if!(
+        !(4..=max_frame_len).contains(&len),
+        PgWireError::Protocol(format!("frame length {len} out of bounds"))
+    );
     let payload_len = (len as usize) - 4;
     if tag == b'd' {
         let start = dst.len();
@@ -381,11 +376,10 @@ pub(super) async fn read_copy_frame_into<R: AsyncRead + Unpin>(
     };
     Ok(match tag {
         b'c' => {
-            if !payload.is_empty() {
-                return Err(PgWireError::Protocol(
-                    "CopyDone message must have an empty payload".into(),
-                ));
-            }
+            crate::bail_if!(
+                !payload.is_empty(),
+                PgWireError::Protocol("CopyDone message must have an empty payload".into(),)
+            );
             CopyFrameKind::CopyDone
         }
         b'f' => {
@@ -649,9 +643,10 @@ fn read_cstring(buf: &[u8], pos: &mut usize) -> Result<String, PgWireError> {
     while *pos < buf.len() && buf[*pos] != 0 {
         *pos += 1;
     }
-    if *pos >= buf.len() {
-        return Err(PgWireError::Protocol("cstring missing terminator".into()));
-    }
+    crate::bail_if!(
+        *pos >= buf.len(),
+        PgWireError::Protocol("cstring missing terminator".into())
+    );
     let s = std::str::from_utf8(&buf[start..*pos])
         .map_err(|e| PgWireError::Protocol(format!("invalid utf8: {e}")))?
         .to_string();
@@ -664,11 +659,10 @@ fn parse_parse_message(payload: &[u8]) -> Result<ParseMessage, PgWireError> {
     let statement = read_cstring(payload, &mut pos)?;
     let query = read_cstring(payload, &mut pos)?;
     let nparams = read_i16(payload, &mut pos, "Parse parameter count")?;
-    if nparams < 0 {
-        return Err(PgWireError::Protocol(
-            "negative Parse parameter count".into(),
-        ));
-    }
+    crate::bail_if!(
+        nparams < 0,
+        PgWireError::Protocol("negative Parse parameter count".into(),)
+    );
     let mut param_type_oids = Vec::with_capacity(nparams as usize);
     for _ in 0..nparams {
         param_type_oids.push(read_u32(payload, &mut pos, "Parse parameter type OID")?);
@@ -685,22 +679,20 @@ fn parse_bind_message(payload: &[u8]) -> Result<BindMessage, PgWireError> {
     let mut pos = 0;
     let portal = read_cstring(payload, &mut pos)?;
     let statement = read_cstring(payload, &mut pos)?;
-
     let nformats = read_i16(payload, &mut pos, "Bind format count")?;
-    if nformats < 0 {
-        return Err(PgWireError::Protocol("negative Bind format count".into()));
-    }
+    crate::bail_if!(
+        nformats < 0,
+        PgWireError::Protocol("negative Bind format count".into())
+    );
     let mut param_format_codes = Vec::with_capacity(nformats as usize);
     for _ in 0..nformats {
         param_format_codes.push(read_i16(payload, &mut pos, "Bind format code")?);
     }
-
     let nparams = read_i16(payload, &mut pos, "Bind parameter count")?;
-    if nparams < 0 {
-        return Err(PgWireError::Protocol(
-            "negative Bind parameter count".into(),
-        ));
-    }
+    crate::bail_if!(
+        nparams < 0,
+        PgWireError::Protocol("negative Bind parameter count".into(),)
+    );
     let mut params = Vec::with_capacity(nparams as usize);
     for _ in 0..nparams {
         let len = read_i32(payload, &mut pos, "Bind parameter length")?;
@@ -716,19 +708,16 @@ fn parse_bind_message(payload: &[u8]) -> Result<BindMessage, PgWireError> {
             ));
         }
     }
-
     let nresult_formats = read_i16(payload, &mut pos, "Bind result format count")?;
-    if nresult_formats < 0 {
-        return Err(PgWireError::Protocol(
-            "negative Bind result format count".into(),
-        ));
-    }
+    crate::bail_if!(
+        nresult_formats < 0,
+        PgWireError::Protocol("negative Bind result format count".into(),)
+    );
     let mut result_format_codes = Vec::with_capacity(nresult_formats as usize);
     for _ in 0..nresult_formats {
         result_format_codes.push(read_i16(payload, &mut pos, "Bind result format code")?);
     }
     ensure_consumed(payload, pos, "Bind")?;
-
     Ok(BindMessage {
         portal,
         statement,
@@ -803,9 +792,10 @@ fn read_bytes<'a>(
     let end = pos
         .checked_add(len)
         .ok_or_else(|| PgWireError::Protocol(format!("{field} length overflow")))?;
-    if end > payload.len() {
-        return Err(PgWireError::Protocol(format!("{field} truncated")));
-    }
+    crate::bail_if!(
+        end > payload.len(),
+        PgWireError::Protocol(format!("{field} truncated"))
+    );
     let bytes = &payload[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -825,7 +815,6 @@ fn ensure_consumed(payload: &[u8], pos: usize, frame: &'static str) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[tokio::test]
     async fn parse_startup_v3() {
         let mut payload: Vec<u8> = Vec::new();
@@ -836,17 +825,15 @@ mod tests {
         let mut frame = Vec::new();
         frame.extend_from_slice(&len.to_be_bytes());
         frame.extend_from_slice(&payload);
-
         let mut cursor = std::io::Cursor::new(frame);
         let msg = read_startup(&mut cursor).await.unwrap();
         match msg {
             FrontendMessage::Startup(params) => {
                 assert_eq!(params.get("user"), Some("alice"));
             }
-            other => panic!("expected Startup, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[tokio::test]
     async fn parse_ssl_request() {
         let mut frame: Vec<u8> = Vec::new();
@@ -858,7 +845,6 @@ mod tests {
             FrontendMessage::SslRequest
         ));
     }
-
     #[tokio::test]
     async fn parse_query_frame() {
         let query = "SELECT 1\0";
@@ -870,10 +856,9 @@ mod tests {
         let mut cursor = std::io::Cursor::new(frame);
         match read_frame(&mut cursor).await.unwrap() {
             FrontendMessage::Query(s) => assert_eq!(s, "SELECT 1"),
-            other => panic!("expected Query, got {:?}", other),
+            other => panic!("{:?}", other),
         }
     }
-
     #[tokio::test]
     async fn parse_extended_query_frames() {
         let mut parse_payload = Vec::new();
@@ -889,9 +874,8 @@ mod tests {
                 assert_eq!(msg.query, "SELECT $1");
                 assert_eq!(msg.param_type_oids, vec![23]);
             }
-            other => panic!("expected Parse, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-
         let mut bind_payload = Vec::new();
         push_test_cstring(&mut bind_payload, "");
         push_test_cstring(&mut bind_payload, "");
@@ -911,9 +895,8 @@ mod tests {
                 assert_eq!(msg.params, vec![Some(b"42".to_vec())]);
                 assert!(msg.result_format_codes.is_empty());
             }
-            other => panic!("expected Bind, got {other:?}"),
+            other => panic!("{other:?}"),
         }
-
         let mut describe_payload = vec![b'P'];
         push_test_cstring(&mut describe_payload, "");
         let mut cursor = std::io::Cursor::new(tagged_frame(b'D', describe_payload));
@@ -925,7 +908,6 @@ mod tests {
             })
         ));
     }
-
     #[tokio::test]
     async fn emit_ready_for_query() {
         let mut out: Vec<u8> = Vec::new();
@@ -937,14 +919,13 @@ mod tests {
         .unwrap();
         assert_eq!(out, vec![b'Z', 0, 0, 0, 5, b'I']);
     }
-
     #[tokio::test]
     async fn emit_row_description_and_data_row() {
         let mut out: Vec<u8> = Vec::new();
         write_frame(
             &mut out,
             &BackendMessage::RowDescription(vec![ColumnDescriptor {
-                name: "id".to_string(),
+                name: "id".into(),
                 type_oid: 23,
                 type_size: 4,
                 type_mod: -1,
@@ -954,7 +935,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out[0], b'T');
-
         let mut data: Vec<u8> = Vec::new();
         write_frame(
             &mut data,
@@ -964,7 +944,6 @@ mod tests {
         .unwrap();
         assert_eq!(data[0], b'D');
     }
-
     #[tokio::test]
     async fn emit_extended_completion_frames() {
         let mut out = Vec::new();
@@ -988,46 +967,34 @@ mod tests {
             .unwrap();
         assert_eq!(collect_tags(&out), vec![b'1', b'2', b't', b'n', b'3']);
     }
-
     fn count_nul(buf: &[u8]) -> usize {
         buf.iter().filter(|&&b| b == 0).count()
     }
-
     #[tokio::test]
     async fn pg3_nul_error_response_message_field_sanitized() {
         let mut out: Vec<u8> = Vec::new();
         write_frame(
             &mut out,
             &BackendMessage::ErrorResponse {
-                severity: "ERROR".to_string(),
-                code: "42000".to_string(),
-                message: "smuggled\0M\x00injection".to_string(),
+                severity: "ERROR".into(),
+                code: "42000".into(),
+                message: "smuggled\0M\x00injection".into(),
             },
         )
         .await
         .unwrap();
         assert_eq!(out[0], b'E');
         let body = &out[5..];
-        assert_eq!(
-            count_nul(body),
-            5,
-            "expected 5 NULs (4 field + 1 list-end), got {} :: body={:?}",
-            count_nul(body),
-            body
-        );
-        assert!(
-            body.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]),
-            "expected U+FFFD substitution in body"
-        );
+        assert_eq!(count_nul(body), 5, "{} {:?}", count_nul(body), body);
+        assert!(body.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]));
     }
-
     #[tokio::test]
     async fn pg3_nul_notice_response_sanitized() {
         let mut out: Vec<u8> = Vec::new();
         write_frame(
             &mut out,
             &BackendMessage::NoticeResponse {
-                message: "evil\0field".to_string(),
+                message: "evil\0field".into(),
             },
         )
         .await
@@ -1037,7 +1004,6 @@ mod tests {
         assert_eq!(count_nul(body), 3);
         assert!(body.windows(3).any(|w| w == [0xEF, 0xBF, 0xBD]));
     }
-
     #[tokio::test]
     async fn pg3_nul_command_complete_sanitized() {
         let mut out: Vec<u8> = Vec::new();
@@ -1051,14 +1017,13 @@ mod tests {
         let body = &out[5..];
         assert_eq!(count_nul(body), 1);
     }
-
     #[tokio::test]
     async fn pg3_nul_row_description_column_name_sanitized() {
         let mut out: Vec<u8> = Vec::new();
         write_frame(
             &mut out,
             &BackendMessage::RowDescription(vec![ColumnDescriptor {
-                name: "evil\0col".to_string(),
+                name: "evil\0col".into(),
                 type_oid: 23,
                 type_size: 4,
                 type_mod: -1,
@@ -1071,14 +1036,10 @@ mod tests {
         let body = &out[5..];
         let name_region = &body[2..];
         let first_nul = name_region.iter().position(|&b| b == 0).unwrap();
-        assert!(
-            name_region[..first_nul]
-                .windows(3)
-                .any(|w| w == [0xEF, 0xBF, 0xBD]),
-            "U+FFFD missing from sanitized column name"
-        );
+        assert!(name_region[..first_nul]
+            .windows(3)
+            .any(|w| w == [0xEF, 0xBF, 0xBD]));
     }
-
     #[test]
     fn sanitize_cstring_fastpath_no_nul() {
         let s = "no nuls here";
@@ -1086,7 +1047,6 @@ mod tests {
         assert!(matches!(out, std::borrow::Cow::Borrowed(_)));
         assert_eq!(out, s.as_bytes());
     }
-
     #[test]
     fn sanitize_cstring_substitutes_nul_with_replacement_codepoint() {
         let s = b"a\0b\0c";
@@ -1096,19 +1056,16 @@ mod tests {
         assert_eq!(&out[1..4], &[0xEF, 0xBF, 0xBD]);
         assert_eq!(&out[5..8], &[0xEF, 0xBF, 0xBD]);
     }
-
     fn tagged_frame(tag: u8, payload: Vec<u8>) -> Vec<u8> {
         let mut frame = vec![tag];
         frame.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
         frame.extend_from_slice(&payload);
         frame
     }
-
     fn push_test_cstring(out: &mut Vec<u8>, value: &str) {
         out.extend_from_slice(value.as_bytes());
         out.push(0);
     }
-
     fn collect_tags(bytes: &[u8]) -> Vec<u8> {
         let mut tags = Vec::new();
         let mut pos = 0;

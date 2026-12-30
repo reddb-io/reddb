@@ -145,38 +145,35 @@ pub(super) fn retry_key<'a>(
     if query.on_conflict.is_none() {
         return Ok(None);
     }
-    if !conflict_on_shard(query, shard)
-        || !matches!(query.entity_type, InsertEntityType::Row)
-        || query.returning.is_some()
-        || query.source.is_some()
-        || query.ttl_ms.is_some()
-        || query.expires_at_ms.is_some()
-        || !query.with_metadata.is_empty()
-        || query.auto_embed.is_some()
-        || query.suppress_events
-        || !query
-            .value_exprs
-            .iter()
-            .flatten()
-            .all(|e| matches!(e, Expr::Literal { .. }))
-    {
-        return Err(RedDBError::InvalidOperation(
-            "multi-range ON CONFLICT requires literal rows and DO NOTHING on the shard key".into(),
-        ));
-    }
+    crate::bail_if!(
+        !conflict_on_shard(query, shard)
+            || !matches!(query.entity_type, InsertEntityType::Row)
+            || query.returning.is_some()
+            || query.source.is_some()
+            || query.ttl_ms.is_some()
+            || query.expires_at_ms.is_some()
+            || !query.with_metadata.is_empty()
+            || query.auto_embed.is_some()
+            || query.suppress_events
+            || !query
+                .value_exprs
+                .iter()
+                .flatten()
+                .all(|e| matches!(e, Expr::Literal { .. })),
+        RedDBError::invalid_op(
+            "multi-range ON CONFLICT requires literal rows and DO NOTHING on the shard key"
+        )
+    );
     let idx = query
         .columns
         .iter()
         .position(|c| c.eq_ignore_ascii_case(shard))
-        .ok_or_else(|| RedDBError::InvalidOperation("missing explicit shard key column".into()))?;
-    if rows
-        .iter()
-        .any(|row| matches!(row.get(idx), None | Some(Value::Null)))
-    {
-        return Err(RedDBError::InvalidOperation(
-            "multi-range ON CONFLICT requires a non-null shard key".into(),
-        ));
-    }
+        .ok_or_else(|| RedDBError::invalid_op("missing explicit shard key column"))?;
+    crate::bail_if!(
+        rows.iter()
+            .any(|row| matches!(row.get(idx), None | Some(Value::Null))),
+        RedDBError::invalid_op("multi-range ON CONFLICT requires a non-null shard key")
+    );
     Ok(Some(&query.columns[idx]))
 }
 
@@ -204,7 +201,6 @@ impl LiveClusterCoordinator {
         }
         BlockedBatch { coord: self, keys }
     }
-
     pub(super) fn batch_waiting(&self, range: &RangeOwnership) -> bool {
         let waiting = self.blocked_batches.lock();
         !waiting.is_empty()
@@ -213,7 +209,6 @@ impl LiveClusterCoordinator {
                 range.range_id().value(),
             ))
     }
-
     pub(super) fn blocks_batch(&self, range: &RangeOwnership) -> bool {
         self.batch_waiting(range)
             || self.supervisor.peer_pending_write(
@@ -223,7 +218,6 @@ impl LiveClusterCoordinator {
                 Duration::from_millis(self.config.failover_unreachable_ms),
             )
     }
-
     fn batch_probes(
         &self,
         catalog: &ShardOwnershipCatalog,
@@ -245,7 +239,6 @@ impl LiveClusterCoordinator {
         }
         Some(peers)
     }
-
     pub(super) fn group_insert(
         &self,
         collection: &CollectionId,
@@ -258,10 +251,11 @@ impl LiveClusterCoordinator {
             let range = catalog
                 .route_shard_key(collection, &keys[idx])
                 .ok_or_else(|| {
-                    RedDBError::InvalidOperation(format!(
+                    crate::err!(
+                        InvalidOperation,
                         "no range covers shard key for collection {}",
                         collection.as_str()
-                    ))
+                    )
                 })?;
             groups
                 .entry((range.owner().clone(), range.range_id(), range.epoch()))
@@ -270,7 +264,6 @@ impl LiveClusterCoordinator {
         }
         Ok(groups)
     }
-
     pub(super) fn degraded_write_peers(
         &self,
         coll: &CollectionId,
@@ -287,7 +280,6 @@ impl LiveClusterCoordinator {
         }
         required_probes(range, policy).unwrap_or_default().to_vec()
     }
-
     pub(super) fn peers_reachable(
         &self,
         peers: impl IntoIterator<Item = NodeIdentity>,
@@ -295,7 +287,6 @@ impl LiveClusterCoordinator {
     ) -> RedDBResult<bool> {
         self.probe_inventory(peers, deadline, || false)
     }
-
     fn probe_inventory(
         &self,
         peers: impl IntoIterator<Item = NodeIdentity>,
@@ -334,7 +325,6 @@ impl LiveClusterCoordinator {
             .unwrap_or(false)
         })
     }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_groups(
         self: &Arc<Self>,
@@ -459,8 +449,7 @@ impl LiveClusterCoordinator {
                 }
                 let mut failure = None;
                 while let Some(joined) = set.join_next().await {
-                    let (indices, result) =
-                        joined.map_err(|e| RedDBError::Internal(e.to_string()))?;
+                    let (indices, result) = joined.map_err(RedDBError::internal)?;
                     match result {
                         Ok(n) => total = total.saturating_add(n),
                         Err(err) if conflict.is_some() && deadline.is_some() && retryable(&err) => {
@@ -484,7 +473,6 @@ impl LiveClusterCoordinator {
             groups = self.group_insert(coll, keys, retry)?;
         }
     }
-
     async fn forward_insert_group(
         &self,
         owner: &NodeIdentity,
@@ -508,9 +496,10 @@ impl LiveClusterCoordinator {
             .await
             .map_err(|_| RedDBError::Query(FORWARD_UNCERTAIN.into()))?;
         if !reply.ok {
-            if !reply.moved_json.is_empty() {
-                return Err(RedDBError::Query(FORWARD_UNCERTAIN.into()));
-            }
+            crate::bail_if!(
+                !reply.moved_json.is_empty(),
+                RedDBError::Query(FORWARD_UNCERTAIN.into())
+            );
             return Err(RedDBError::Query(reply.error));
         }
         if let Some(overdue) = deadline.and_then(|end| Instant::now().checked_duration_since(end)) {
@@ -546,10 +535,9 @@ fn retryable(err: &RedDBError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn split_insert_keeps_the_model_and_selected_values() {
-        let runtime = RedDBRuntime::in_memory().unwrap();
+        let runtime = RedDBRuntime::mem();
         for sql in [
             "INSERT INTO items (id) VALUES (1),(2)",
             r#"INSERT INTO "my graph" NODE (label,node_type) VALUES ('one','pet'),('O''Neil\\n','pet')"#,
@@ -567,7 +555,7 @@ mod tests {
                 |_| None,
             );
             let Some(QueryExpr::Insert(original)) = parsed else {
-                panic!("expected an insert for {sql}");
+                panic!("{sql}");
             };
             let ClusterStatement::MultiRowInsert {
                 collection,
@@ -577,11 +565,11 @@ mod tests {
                 ..
             } = statement
             else {
-                panic!("expected a batch for {sql}");
+                panic!("{sql}");
             };
             let part = build_sub_insert_sql(&collection, entity_type, &columns, &rows, &[1]);
             let QueryExpr::Insert(insert) = parse_multi(&part).unwrap() else {
-                panic!("expected an insert for {part}");
+                panic!("{part}");
             };
             assert_eq!(insert.table, original.table);
             assert_eq!(insert.entity_type, original.entity_type);
@@ -589,7 +577,6 @@ mod tests {
             assert_eq!(insert.values, [original.values[1].clone()]);
         }
     }
-
     #[test]
     fn unmanaged_batch_keeps_the_original_reply_for_one_mirror_wait() {
         let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
@@ -600,7 +587,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn attachment_ack_survives_overlapping_mirror_checkpoints() {
         let rpc = Duration::from_millis(CLUSTER_RPC_TIMEOUT_MS);
@@ -617,7 +603,6 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn keyed_batch_reserves_a_mirror_wait_without_reopening_admission() {
         let end = Instant::now();
@@ -633,11 +618,9 @@ mod tests {
         assert!(insert_reply_budget(Some(end), true, end, 250_000).is_none());
         assert!(insert_reply_budget(Some(end), true, end + rpc, 250_000).is_none());
     }
-
     #[tokio::test]
     async fn blocked_batches_prioritize_their_ranges_only_while_waiting() {
-        let (peer, lower, upper) =
-            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, upper) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
         let groups = BatchGroups::from([(
             (upper.owner().clone(), upper.range_id(), upper.epoch()),
             vec![0],
@@ -670,11 +653,9 @@ mod tests {
         assert!(advertised().is_empty());
         assert!(peer.blocked_batches.lock().is_empty());
     }
-
     #[tokio::test]
     async fn batch_checks_the_last_required_mirror_before_dispatch_and_notices_repair() {
-        let (peer, lower, upper) =
-            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, upper) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
         let other = node_identity_for_id("node-2");
         let last = node_identity_for_id("node-3");
         let healthy = lower.transfer_to(peer.local_identity.clone(), [other.clone(), last.clone()]);
@@ -695,7 +676,6 @@ mod tests {
         assert_eq!(plan(CommitPolicy::Local), Some(BTreeSet::new()));
         assert_eq!(plan(CommitPolicy::AckN(2)), None);
         assert_eq!(plan(CommitPolicy::RemoteWal), required);
-
         let restored = degraded.update_replicas([last, other]);
         apply(&restored);
         assert_eq!(restored.epoch(), degraded.epoch());
@@ -705,17 +685,14 @@ mod tests {
         });
         assert!(!tokio::time::timeout(Duration::from_secs(1), probe)
             .await
-            .expect("stop probing the old mirror when repair restores a quorum alternative"));
-
+            .expect(""));
         apply(&restored.update_replicas([]));
         assert_eq!(plan(CommitPolicy::Quorum), None);
         assert_eq!(plan(CommitPolicy::Local), Some(BTreeSet::new()));
     }
-
     #[tokio::test]
     async fn committed_catalog_wakes_blocked_batches_even_before_their_first_poll() {
-        let (peer, lower, _) =
-            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, _) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
         let promoted = lower.transfer_to(peer.local_identity.clone(), [lower.owner().clone()]);
         let entry = reddb_file::DurableControlPlaneEntry {
             index: 1,
@@ -733,22 +710,20 @@ mod tests {
             tokio::select! {
                 biased;
                 _ = waiter => {}
-                _ = std::future::ready(()) => panic!("missed catalog publication"),
+                _ = std::future::ready(()) => panic!(),
             }
         }
         let replay = peer.catalog_applied.notified();
         peer.apply_committed_entries(1, &[entry]);
         tokio::select! {
             biased;
-            _ = replay => panic!("unchanged heartbeat woke the batch"),
+            _ = replay => panic!(),
             _ = std::future::ready(()) => {}
         }
     }
-
     #[tokio::test]
     async fn obsolete_owner_probe_cannot_admit_a_batch_or_consume_the_write_budget() {
-        let (peer, lower, _) =
-            super::super::tests::two_mirrored_ranges(RedDBRuntime::in_memory().unwrap());
+        let (peer, lower, _) = super::super::tests::two_mirrored_ranges(RedDBRuntime::mem());
         let coll = CollectionId::new("kv").unwrap();
         let groups = BatchGroups::from([(
             (lower.owner().clone(), lower.range_id(), lower.epoch()),
@@ -767,6 +742,6 @@ mod tests {
         let probe = await_inventory(std::future::pending(), stale);
         assert!(!tokio::time::timeout(Duration::from_secs(1), probe)
             .await
-            .expect("regroup before a dead owner's inventory RPC completes"));
+            .expect(""));
     }
 }

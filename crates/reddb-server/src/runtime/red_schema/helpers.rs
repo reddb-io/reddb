@@ -130,11 +130,7 @@ fn creator_in(record: &str, created_at: u128) -> Option<String> {
 fn a_record_counts_only_with_the_time_of_the_collection() {
     assert_eq!(creator_in("7 acme", 7).as_deref(), Some("acme"));
     for (record, created_at) in [("7 acme", 8), ("0 acme", 0), ("0 acme", 7), ("acme", 0)] {
-        assert_eq!(
-            creator_in(record, created_at),
-            None,
-            "{record} {created_at}"
-        );
+        assert_eq!(creator_in(record, created_at), None);
     }
 }
 
@@ -154,7 +150,7 @@ fn an_owner_of_another_time_does_not_count() {
         (0, 0, false),
         (1_000, 0, false),
     ] {
-        assert_eq!(recorded_with(entry, created), counts, "{entry} {created}");
+        assert_eq!(recorded_with(entry, created), counts);
     }
 }
 
@@ -212,11 +208,9 @@ pub(super) fn stored_entities(
 
 fn discover_queue_dlqs(store: &UnifiedStore) -> RedDBResult<HashSet<String>> {
     const QUEUE_META_COLLECTION: &str = "red.queue.meta";
-
     let Some(manager) = store.get_collection(QUEUE_META_COLLECTION) else {
         return Ok(HashSet::new());
     };
-
     let mut dlqs = HashSet::new();
     manager.try_for_each_entity(usize::MAX, |entity| {
         if let Some(row) = entity.data.as_row() {
@@ -239,7 +233,6 @@ impl InternalCollectionRegistry {
             dlqs: discover_queue_dlqs(store)?,
         })
     }
-
     pub(super) fn is_internal(&self, collection: &str) -> bool {
         collection.starts_with("red_")
             || collection.starts_with("red.")
@@ -269,14 +262,12 @@ pub(super) fn replace_case_insensitive_outside_quotes(
     let mut out = String::new();
     let mut rest = haystack;
     let mut changed = false;
-
     while let Some(idx) = find_identifier_case_insensitive_outside_quotes(rest, needle) {
         out.push_str(&rest[..idx]);
         out.push_str(replacement);
         rest = &rest[idx + needle.len()..];
         changed = true;
     }
-
     if changed {
         out.push_str(rest);
         Some(out)
@@ -313,7 +304,6 @@ pub(super) fn find_case_insensitive_outside_quotes(haystack: &str, needle: &str)
     let mut i = 0;
     let mut in_single = false;
     let mut in_double = false;
-
     while i < bytes.len() {
         match bytes[i] {
             b'\'' if !in_double => {
@@ -332,7 +322,6 @@ pub(super) fn find_case_insensitive_outside_quotes(haystack: &str, needle: &str)
             }
             _ => {}
         }
-
         if !in_single
             && !in_double
             && i + needle_bytes.len() <= bytes.len()

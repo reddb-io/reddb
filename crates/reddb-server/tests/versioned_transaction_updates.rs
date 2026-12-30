@@ -15,7 +15,7 @@ fn open(path: &Path, primary: bool) -> RedDBRuntime {
     if primary {
         options = options.with_replication(ReplicationConfig::primary());
     }
-    RedDBRuntime::with_options(options).expect("runtime")
+    RedDBRuntime::with_options(options).expect("")
 }
 
 fn exec(rt: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQueryResult {
@@ -74,7 +74,7 @@ fn change(rt: &RedDBRuntime, end: &str) {
 
 fn only(rt: &RedDBRuntime, sql: &str, field: &str) -> Value {
     let result = exec(rt, sql);
-    assert_eq!(result.result.records.len(), 1, "{sql}: {result:?}");
+    assert_eq!(result.result.records.len(), 1);
     result.result.records[0]
         .get(field)
         .unwrap_or_else(|| panic!("{sql}: no {field}"))
@@ -92,20 +92,15 @@ fn verify(rt: &RedDBRuntime, end: &str, when: &str) {
     };
     let score = Value::Integer(if new { 2 } else { 1 });
     let weight = Value::Float(if new { 2.0 } else { 1.0 });
-    assert_eq!(graph("score", "changed"), score, "{when}: node of {end}");
-    assert_eq!(graph("score", "other"), Value::Integer(1), "{when}: {end}");
-    assert_eq!(graph("weight", "knows"), weight, "{when}: edge of {end}");
+    assert_eq!(graph("score", "changed"), score);
+    assert_eq!(graph("score", "other"), Value::Integer(1));
+    assert_eq!(graph("weight", "knows"), weight);
     let config = |key: &str, field: &str| only(rt, &format!("GET CONFIG c_{end} {key}"), field);
     assert_eq!(
         config("theme", "value"),
-        Value::text(if new { "new" } else { "old" }),
-        "{when}: CONFIG of {end}"
+        Value::text(if new { "new" } else { "old" })
     );
-    assert_eq!(
-        config("locale", "tombstone"),
-        Value::Boolean(new),
-        "{when}: deleted CONFIG of {end}"
-    );
+    assert_eq!(config("locale", "tombstone"), Value::Boolean(new));
 }
 
 fn child(path: &Path, primary: bool) -> ! {
@@ -114,7 +109,7 @@ fn child(path: &Path, primary: bool) -> ! {
         set_current_connection_id(8100 + number as u64);
         change(&rt, end);
     }
-    std::fs::write(path.with_extension("ready"), b"committed").expect("publish readiness");
+    std::fs::write(path.with_extension("ready"), b"committed").expect("");
     loop {
         std::thread::park();
     }
@@ -122,46 +117,41 @@ fn child(path: &Path, primary: bool) -> ! {
 
 fn run_and_kill(test: &str, path: &Path) {
     let ready = path.with_extension("ready");
-    let mut process = Command::new(std::env::current_exe().expect("test executable"))
+    let mut process = Command::new(std::env::current_exe().expect(""))
         .args(["--exact", test, "--nocapture"])
         .env(CHILD_PATH, path)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .expect("writer");
+        .expect("");
     let deadline = Instant::now() + Duration::from_secs(60);
     while !ready.exists() {
-        assert!(
-            process.try_wait().expect("writer status").is_none(),
-            "the writer stopped before its COMMIT"
-        );
+        assert!(process.try_wait().expect("").is_none());
         if Instant::now() >= deadline {
-            process.kill().expect("stop stuck writer");
-            panic!("the writer did not finish within 60 seconds");
+            process.kill().expect("");
+            panic!();
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    process.kill().expect("kill writer");
-    assert!(!process.wait().expect("reap writer").success());
+    process.kill().expect("");
+    assert!(!process.wait().expect("").success());
 }
 
 fn survives_a_kill(test: &str, primary: bool) {
     if let Some(path) = std::env::var_os(CHILD_PATH) {
         child(Path::new(&path), primary);
     }
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("versions.rdb");
     {
         let rt = open(&path, primary);
         for end in ENDS {
             seed(&rt, end);
-            rt.vcs_set_versioned(&format!("g_{end}"), true)
-                .expect("versioned graph");
-            rt.vcs_set_versioned(&format!("c_{end}"), true)
-                .expect("versioned CONFIG");
+            rt.vcs_set_versioned(&format!("g_{end}"), true).expect("");
+            rt.vcs_set_versioned(&format!("c_{end}"), true).expect("");
         }
-        rt.checkpoint().expect("baseline checkpoint");
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.checkpoint().expect("");
+        rt.graceful_shutdown(false).expect("");
     }
     run_and_kill(test, &path);
     for when in ["after the kill", "after a checkpoint and a second start"] {
@@ -170,9 +160,9 @@ fn survives_a_kill(test: &str, primary: bool) {
         for end in ENDS {
             verify(&rt, end, when);
         }
-        rt.checkpoint().expect("checkpoint");
+        rt.checkpoint().expect("");
         clear_current_connection_id();
-        rt.graceful_shutdown(false).expect("shutdown");
+        rt.graceful_shutdown(false).expect("");
     }
 }
 
@@ -194,7 +184,7 @@ fn versioned_changes_follow_their_transaction_through_a_kill_of_a_primary() {
 
 #[test]
 fn changes_without_old_versions_stay_refused_in_a_transaction() {
-    let rt = RedDBRuntime::in_memory().expect("runtime");
+    let rt = RedDBRuntime::in_memory().expect("");
     seed(&rt, "plain");
     set_current_connection_id(8200);
     for sql in statements("plain") {
@@ -203,7 +193,7 @@ fn changes_without_old_versions_stay_refused_in_a_transaction() {
         exec(&rt, "ROLLBACK");
         match answer {
             Err(RedDBError::InvalidOperation(text)) => {
-                assert!(text.contains("VERSIONED"), "{sql}: {text}")
+                assert!(text.contains("VERSIONED"))
             }
             other => panic!("{sql}: {other:?}"),
         }

@@ -19,19 +19,19 @@ fn statement(effect: &str, resources: &[&str]) -> String {
 }
 
 fn attach(auth: &AuthStore, user: &str, statements: &[String]) {
-    auth.create_user(user, "p", Role::Write).expect("user");
+    auth.create_user(user, "p", Role::Write).expect("");
     let policy = format!(
         r#"{{"id":"{user}","version":1,"statements":[{}]}}"#,
         statements.join(",")
     );
-    auth.put_policy(Policy::from_json_str(&policy).expect("policy"))
-        .expect("store policy");
+    auth.put_policy(Policy::from_json_str(&policy).expect(""))
+        .expect("");
     auth.attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-        .expect("attach policy");
+        .expect("");
 }
 
 fn runtime(binary: bool) -> (RedDBRuntime, Arc<AuthStore>) {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::mem();
     for sql in [
         &format!("SET CONFIG storage.binary_document_body = {binary}"),
         "CREATE DOCUMENT docs",
@@ -69,13 +69,11 @@ fn as_writer<R>(user: &str, f: impl FnOnce() -> R) -> R {
 }
 
 fn row_id(runtime: &RedDBRuntime, collection: &str) -> EntityId {
-    let page = runtime
-        .scan_collection(collection, None, 10)
-        .expect("server scan");
+    let page = runtime.scan_collection(collection, None, 10).expect("");
     let mut items = page.items.iter();
     items
         .find(|item| entity_json(item).to_string_compact().contains(RAW))
-        .expect("row")
+        .expect("")
         .logical_id()
 }
 
@@ -97,18 +95,18 @@ fn context_search_leaves_out_rows_with_a_denied_column() {
         for user in DENIED {
             for query in ["words", RAW] {
                 let text = as_writer(user, || search(query, true));
-                assert!(!text.contains("alice"), "{binary} {user} {query}: {text}");
+                assert!(!text.contains("alice"));
             }
         }
         let text = as_writer("anywhere", || search("first", true));
-        assert!(text.contains("first"), "{binary}: {text}");
+        assert!(text.contains("first"));
         let text = as_writer("free", || search("words", true));
         let rows: Vec<_> = text.lines().collect();
-        assert_eq!(rows.len(), 2, "{binary}: {text}");
-        assert!(rows.iter().all(|row| row.contains(RAW)), "{binary}: {text}");
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.contains(RAW)));
         for user in DENIED {
             let text = as_writer(user, || search("words", false));
-            assert!(!text.contains("alice"), "{binary} {user}: {text}");
+            assert!(!text.contains("alice"));
         }
     }
 }
@@ -135,15 +133,14 @@ fn a_whole_row_with_a_denied_column_is_refused() {
                 Ok::<_, RedDBError>(shown(&entity))
             };
             for read in [&scan as &dyn Fn() -> RedDBResult<String>, &get] {
-                let text = as_writer("free", read).expect("no denial");
-                assert!(text.contains(RAW), "{binary} {collection}: {text}");
+                let text = as_writer("free", read).expect("");
+                assert!(text.contains(RAW));
                 for user in DENIED {
                     let error = as_writer(user, read).expect_err(user).to_string();
                     assert!(
                         error.contains(&format!("a column of `{collection}`"))
                             && error.contains("by name")
-                            && !error.contains("email"),
-                        "{binary} {user} {collection}: {error}"
+                            && !error.contains("email")
                     );
                 }
             }
@@ -156,20 +153,20 @@ fn a_whole_row_with_a_denied_column_is_refused() {
                 )
             };
             let (status, text) = as_writer("free", logs);
-            assert_eq!(status, 200, "{text}");
+            assert_eq!(status, 200);
             let control = text.contains(RAW);
-            assert!(control || collection == "docs", "{text}");
+            assert!(control || collection == "docs");
             for user in DENIED {
                 let (status, text) = as_writer(user, logs);
-                assert!(!text.contains(RAW), "{user} {collection}: {text}");
-                assert!(!control || status == 403, "{user} {collection}: {text}");
+                assert!(!text.contains(RAW));
+                assert!(!control || status == 403);
             }
         }
         for user in DENIED.into_iter().chain(["free"]) {
             for collection in ["notes", "side"] {
                 let page = as_writer(user, || runtime.scan_collection(collection, None, 10));
-                let text = shown(&page.expect("no such column").items);
-                assert!(text.contains("plain"), "{user} {collection}: {text}");
+                let text = shown(&page.expect("").items);
+                assert!(text.contains("plain"));
             }
         }
     }
@@ -208,10 +205,10 @@ fn search_leaves_out_what_a_policy_denies() {
     ];
     for (name, search) in searches {
         let text = as_writer("free", search).expect(name);
-        assert!(text.contains(RAW), "{name}: {text}");
+        assert!(text.contains(RAW));
         for user in DENIED {
             let text = as_writer(user, search).unwrap_or_default();
-            assert!(!text.contains(RAW), "{name} {user}: {text}");
+            assert!(!text.contains(RAW));
         }
     }
 }
@@ -230,14 +227,14 @@ fn the_reply_to_a_write_does_not_show_a_denied_column() {
                     operations: Vec::new(),
                 })
             })
-            .expect("a write needs no right to read");
+            .expect("");
             assert_eq!(reply.id, id);
             let text = shown(&reply.entity);
-            assert_eq!(text.contains(RAW), user == "free", "{user}: {text}");
+            assert_eq!(text.contains(RAW), user == "free");
             let page = runtime.scan_collection(collection, None, 10);
-            let stored = shown(&page.expect("server scan").items);
-            assert!(stored.contains(&format!("\"{user}\"")), "{user}: {stored}");
-            assert!(stored.contains(RAW), "{user}: {stored}");
+            let stored = shown(&page.expect("").items);
+            assert!(stored.contains(&format!("\"{user}\"")));
+            assert!(stored.contains(RAW));
         }
     }
 }
@@ -256,7 +253,7 @@ fn a_patch_with_ttl_has_one_answer_for_every_document() {
         }
         let stored = || {
             let page = runtime.scan_collection("docs", None, 10);
-            page.expect("server scan").items
+            page.expect("").items
         };
         let id = |mark: &str| {
             let mark = format!("\"{mark}\"");
@@ -264,7 +261,7 @@ fn a_patch_with_ttl_has_one_answer_for_every_document() {
             let mut items = items.iter();
             items
                 .find(|item| entity_json(item).to_string_compact().contains(&mark))
-                .expect("document")
+                .expect("")
                 .logical_id()
         };
         let ids = [id("with"), id("without")];
@@ -273,31 +270,29 @@ fn a_patch_with_ttl_has_one_answer_for_every_document() {
                 runtime.patch_entity(crate::application::PatchEntityInput {
                     collection: "docs".to_string(),
                     id,
-                    payload: crate::json::from_str(payload).expect("json"),
+                    payload: crate::json::from_str(payload).expect(""),
                     operations: Vec::new(),
                 })
             })
             .map(|_| ())
             .map_err(|error| error.to_string())
         };
-
         let before = shown(&stored());
         for payload in [r#"{"a":1,"ttl":"gold"}"#, r#"{"a":1,"ttl":"30m"}"#] {
             let answers = ids.map(|id| patch("no_ttl", id, payload));
-            assert!(answers[0].is_err(), "{binary} {payload}: {answers:?}");
-            assert_eq!(answers[0], answers[1], "{binary} {payload}");
+            assert!(answers[0].is_err());
+            assert_eq!(answers[0], answers[1]);
         }
-        assert_eq!(shown(&stored()), before, "{binary}");
-
+        assert_eq!(shown(&stored()), before);
         for id in ids {
             for payload in [r#"{"ttl":"30m"}"#, r#"{"body":{"a":1},"ttl":"30m"}"#] {
                 let answer = patch("no_ttl", id, payload);
-                assert_eq!(answer, Ok(()), "{binary} {payload}");
+                assert_eq!(answer, Ok(()));
             }
         }
         assert_eq!(patch("free", ids[0], r#"{"a":2,"ttl":"gold"}"#), Ok(()));
         assert!(patch("free", ids[1], r#"{"a":2,"ttl":"gold"}"#).is_err());
-        assert!(shown(&stored()).contains("gold"), "{binary}");
+        assert!(shown(&stored()).contains("gold"));
     }
 }
 
@@ -320,7 +315,6 @@ fn a_statement_reads_the_field_it_names() {
     ];
     let policy = [statement("allow", &["*"]), statement("deny", &denied)];
     attach(&auth, "clerk", &policy);
-
     let refused = |user: &str, collection: &str, names: &[&str]| {
         as_writer(user, || runtime.check_columns_read(collection, names))
             .err()
@@ -339,15 +333,15 @@ fn a_statement_reads_the_field_it_names() {
             "*",
         ] {
             let error = refused(user, "docs", &["n", name]);
-            let error = error.unwrap_or_else(|| panic!("{user} may read {name}"));
+            let error = error.unwrap_or_else(|| panic!("{user} {name}"));
             let expected = match name.to_lowercase().contains("email") {
                 true => "column `email` of `docs`",
                 false => "a column of `docs`",
             };
-            assert!(error.to_lowercase().contains(expected), "{name}: {error}");
+            assert!(error.to_lowercase().contains(expected));
         }
-        assert!(refused(user, "people", &["*"]).is_some(), "{user}");
-        assert!(refused(user, "people", &["Email"]).is_some(), "{user}");
+        assert!(refused(user, "people", &["*"]).is_some());
+        assert!(refused(user, "people", &["Email"]).is_some());
         for (collection, name) in [
             ("docs", "n"),
             ("docs", "body.note"),
@@ -358,7 +352,7 @@ fn a_statement_reads_the_field_it_names() {
             ("side", "*"),
         ] {
             let error = refused(user, collection, &[name]);
-            assert_eq!(error, None, "{user} {collection}.{name}");
+            assert_eq!(error, None);
         }
     }
     for (collection, name, expected) in [
@@ -392,19 +386,13 @@ fn a_statement_reads_the_field_it_names() {
         ("people", "*", false),
     ] {
         let error = refused("clerk", collection, &[name]);
-        assert_eq!(error.is_some(), expected, "{collection}.{name}: {error:?}");
+        assert_eq!(error.is_some(), expected);
     }
-    let error = refused("clerk", "docs", &["body.payment"]).expect("holds the card");
-    assert!(
-        error.contains("column `body.payment` of `docs`") && !error.contains("card"),
-        "{error}"
-    );
+    let error = refused("clerk", "docs", &["body.payment"]).expect("");
+    assert!(error.contains("column `body.payment` of `docs`") && !error.contains("card"));
     for user in DENIED {
         let error = refused(user, "people", &["*", "note", "email"]).expect(user);
-        assert!(
-            error.contains("a column of `people`") && !error.contains("email"),
-            "{user}: {error}"
-        );
+        assert!(error.contains("a column of `people`") && !error.contains("email"));
     }
     assert!(runtime.check_columns_read("docs", ["*"]).is_ok());
     assert!(refused("free", "docs", &["*", "email"]).is_none());
@@ -421,7 +409,7 @@ fn a_text_with_json_in_it_shows_its_fields() {
     ] {
         for column in ["home", "note", "*"] {
             let read = read(&runtime, "clerk", &format!("SELECT {column} FROM notes"));
-            read.expect("no row has the field yet");
+            read.expect("");
         }
         runtime.execute_query(sql).expect(sql);
     }
@@ -432,7 +420,7 @@ fn a_text_with_json_in_it_shows_its_fields() {
         ("note", true),
     ] {
         let read = read(&runtime, "clerk", &format!("SELECT {column} FROM notes"));
-        assert_eq!(read.is_ok(), open, "{column}: {read:?}");
+        assert_eq!(read.is_ok(), open);
     }
 }
 
@@ -474,7 +462,7 @@ fn a_generated_column_is_denied_with_its_source() {
                 format!("UPDATE made SET note = {column}"),
             ] {
                 let error = run(user, &sql).expect_err(&sql);
-                assert!(error.contains("permission denied"), "{user} {sql}: {error}");
+                assert!(error.contains("permission denied"));
             }
         }
         for sql in [
@@ -486,7 +474,7 @@ fn a_generated_column_is_denied_with_its_source() {
             run(user, sql).expect(sql);
         }
     }
-    let row = run("partly", "SELECT low, twice FROM made").expect("allowed by name");
+    let row = run("partly", "SELECT low, twice FROM made").expect("");
     assert_eq!(row.result.records[0].get("low"), Some(&Value::text(RAW)));
     for column in ["virt", "email"] {
         run("partly", &format!("SELECT {column} FROM made")).expect_err(column);
@@ -519,7 +507,7 @@ fn a_denial_counts_only_while_it_applies() {
         attach(&auth, user, &[statement("allow", &["*"]), deny]);
         let page = as_writer(user, || runtime.scan_collection("docs", None, 10));
         let text = shown(&page.unwrap_or_else(|error| panic!("{user}: {error}")).items);
-        assert!(text.contains(RAW), "{user}: {text}");
+        assert!(text.contains(RAW));
     }
 }
 
@@ -546,10 +534,10 @@ fn ask_does_not_confirm_a_value_the_caller_may_not_read() {
         filter_values(&runtime, &scope, &candidates, &tokens, 10).len()
     };
     for collection in COLLECTIONS {
-        assert_eq!(as_writer("free", || matches(collection)), 1, "{collection}");
+        assert_eq!(as_writer("free", || matches(collection)), 1);
         for user in DENIED {
             let found = as_writer(user, || matches(collection));
-            assert_eq!(found, 0, "{user} {collection}");
+            assert_eq!(found, 0);
         }
     }
     assert_eq!(as_writer("free", || matches("masked")), 0);
@@ -582,23 +570,23 @@ fn a_plan_needs_the_rights_of_its_statement() {
         "UPDATE people SET note = 'x'",
         "DELETE FROM people",
     ] {
-        assert_eq!(plans(sql), [true; 3], "embedded use: {sql}");
-        assert_eq!(as_writer("free", || plans(sql)), [true; 3], "{sql}");
-        assert_eq!(as_writer("side_only", || plans(sql)), [false; 3], "{sql}");
+        assert_eq!(plans(sql), [true; 3]);
+        assert_eq!(as_writer("free", || plans(sql)), [true; 3]);
+        assert_eq!(as_writer("side_only", || plans(sql)), [false; 3]);
         let refused = as_writer("side_only", || runtime.explain_query(sql).err());
         let refused = refused.expect(sql).to_string();
-        assert!(refused.contains("permission denied"), "{sql}: {refused}");
+        assert!(refused.contains("permission denied"));
         for detail in ["email", "note", "alice", "words", "rows"] {
             let told = refused.contains(detail) && !sql.contains(detail);
-            assert!(!told, "{sql}: {refused}");
+            assert!(!told);
         }
     }
     let own = "SELECT n FROM side WHERE n = 1";
     assert_eq!(as_writer("side_only", || plans(own)), [true; 3]);
     for user in DENIED {
-        assert_eq!(as_writer(user, || plans(guess)), [false; 3], "{user}");
+        assert_eq!(as_writer(user, || plans(guess)), [false; 3]);
         let other = "SELECT n FROM people WHERE note = 'words'";
-        assert_eq!(as_writer(user, || plans(other)), [true; 3], "{user}");
+        assert_eq!(as_writer(user, || plans(other)), [true; 3]);
     }
 }
 
@@ -609,10 +597,10 @@ fn the_search_for_a_denied_field_stops_with_its_statement() {
     let request = crate::runtime::query_budget::RequestCancellation::new();
     let _request = request.install();
     let error = as_writer("anywhere", read).expect_err("denied");
-    assert!(error.to_string().contains("a column of `docs`"), "{error}");
+    assert!(error.to_string().contains("a column of `docs`"));
     request.cancel();
     let error = as_writer("anywhere", read).expect_err("stopped");
-    assert!(error.to_string().contains("query_cancelled"), "{error}");
+    assert!(error.to_string().contains("query_cancelled"));
 }
 
 const OWN: &str = "own@example.com";
@@ -681,9 +669,7 @@ fn a_foreign_name_does_not_show_a_denied_column() {
     ] {
         let error = read(&runtime, "named", sql).expect_err(sql);
         assert!(
-            error.contains("denies you") || error.contains("unknown column"),
-            "{sql}: {error}"
-        );
+            error.contains("denies you") || error.contains("unknown column"));
     }
     let stored = runtime.exec("SELECT note FROM people");
     assert!(!crate::runtime::masking::tests::seen(&stored).contains("alice"));
@@ -700,7 +686,7 @@ fn a_foreign_name_does_not_show_a_denied_column() {
             words.sort();
             words
         };
-        assert_eq!(answer("named"), answer("free"), "{sql}");
+        assert_eq!(answer("named"), answer("free"));
     }
 }
 
@@ -764,19 +750,19 @@ fn a_join_reads_the_column_of_the_relation_it_names() {
             let shown = match read(&runtime, "named", &sql) {
                 Ok(shown) => shown,
                 Err(error) => {
-                    assert!(!error.contains("denies you"), "{sql}: {error}");
-                    assert!(read(&runtime, "free", &sql).is_err(), "{sql}: {error}");
+                    assert!(!error.contains("denies you"));
+                    assert!(read(&runtime, "free", &sql).is_err());
                     continue;
                 }
             };
-            assert!(!shown.contains("alice"), "{sql}: {shown}");
+            assert!(!shown.contains("alice"));
             if !sql.contains("WHERE") {
-                assert_eq!(shown.contains(OWN), shows, "{sql}: {shown}");
+                assert_eq!(shown.contains(OWN), shows);
             }
         }
         let sql = format!("SELECT p.n FROM {from} WHERE o.email LIKE 'alice%'");
         if let Ok(result) = as_writer("named", || runtime.execute_query(&sql)) {
-            assert!(result.result.records.is_empty(), "{sql}");
+            assert!(result.result.records.is_empty());
         }
     }
     for (with, from) in [
@@ -802,19 +788,16 @@ fn a_join_reads_the_column_of_the_relation_it_names() {
         ] {
             let shown = as_writer("named", || runtime.execute_query(&sql))
                 .map(|answer| {
-                    assert!(
-                        !sql.contains("WHERE") || answer.result.records.is_empty(),
-                        "{sql}"
-                    );
+                    assert!(!sql.contains("WHERE") || answer.result.records.is_empty());
                     crate::runtime::masking::tests::seen(&answer)
                 })
                 .unwrap_or_else(|error| error.to_string());
-            assert!(!shown.to_lowercase().contains("alice@"), "{sql}: {shown}");
+            assert!(!shown.to_lowercase().contains("alice@"));
         }
     }
     let sql = "SELECT o.email FROM has_view o JOIN people p ON o.n = p.n";
     let shown = read(&runtime, "named", sql).expect(sql);
-    assert!(shown.contains(OWN), "{sql}: {shown}");
+    assert!(shown.contains(OWN));
     let copy = "INSERT INTO copies (n, email) SELECT p.n, o.email FROM people p LEFT JOIN has o ON o.n = p.n";
     let _ = read(&runtime, "named", copy);
     let copies = runtime.exec("SELECT n, email FROM copies");
@@ -869,7 +852,7 @@ fn a_name_that_looks_like_a_constant_is_checked() {
         let from = "homes h JOIN lacks l ON h.n = l.n";
         let sql = format!("SELECT GEO_MIDPOINT('{point}', h.base) AS x FROM {from}");
         let shown = read(&runtime, "free", &sql).expect(&sql);
-        assert!(!shown.contains("5.8"), "{sql}: {shown}");
+        assert!(!shown.contains("5.8"));
     }
     for mark in ["LIT:", "TYPE:"] {
         for name in [
@@ -891,12 +874,12 @@ fn a_name_that_looks_like_a_constant_is_checked() {
                 for from in joins {
                     let sql = format!("SELECT {item} FROM {from}");
                     if let Ok(shown) = read(&runtime, "named", &sql) {
-                        assert!(!shown.to_lowercase().contains("alice"), "{sql}: {shown}");
+                        assert!(!shown.to_lowercase().contains("alice"));
                     }
                 }
                 let sql = format!("SELECT x FROM (SELECT {item} FROM people p) s");
                 if let Ok(shown) = read(&runtime, "named", &sql) {
-                    assert!(!shown.to_lowercase().contains("alice"), "{sql}: {shown}");
+                    assert!(!shown.to_lowercase().contains("alice"));
                 }
             }
         }
@@ -904,15 +887,12 @@ fn a_name_that_looks_like_a_constant_is_checked() {
     for from in joins {
         let sql = format!("SELECT UPPER(\"LIT:zz\".email) AS x FROM {from}");
         let error = read(&runtime, "named", &sql).expect_err(&sql);
-        assert!(error.contains("denies you"), "{sql}: {error}");
+        assert!(error.contains("denies you"));
         let sql = format!(
             "SELECT 'x.email' AS a, CONCAT('b.email', p.note) AS b, CAST(p.n AS TEXT) AS c FROM {from} WHERE p.n = 1"
         );
         let shown = read(&runtime, "named", &sql).expect(&sql);
-        assert!(
-            shown.contains("x.email") && shown.contains("b.email"),
-            "{shown}"
-        );
+        assert!(shown.contains("x.email") && shown.contains("b.email"));
         for constant in ["x.email", "p.email", "zz[email]"] {
             for sql in [
                 format!("SELECT '{constant}' FROM {from}"),
@@ -921,10 +901,7 @@ fn a_name_that_looks_like_a_constant_is_checked() {
             ] {
                 for user in ["named", "free"] {
                     let shown = read(&runtime, user, &sql).expect(&sql);
-                    assert!(
-                        shown.contains(constant) && !shown.contains("alice"),
-                        "{sql}: {shown}"
-                    );
+                    assert!(shown.contains(constant) && !shown.contains("alice"));
                 }
             }
         }
@@ -956,7 +933,7 @@ fn a_join_with_a_shared_name_is_refused_for_a_denied_column() {
         "UPDATE copies SET n = 1 WHERE email NOT IN (SELECT has.email FROM has o JOIN people o ON o.n = o.n)",
     ] {
         let error = read(&runtime, "named", sql).expect_err(sql);
-        assert!(error.contains("its own alias"), "{sql}: {error}");
+        assert!(error.contains("its own alias"));
     }
     for (user, sql) in [
         (
@@ -1025,26 +1002,23 @@ fn rows_that_share_their_names_hide_the_same_values() {
     ] {
         let sql = format!("SELECT {select} FROM {table} WHERE id >= 0");
         let limited = rows("limited", &sql);
-        assert_eq!(limited.len(), 20, "{sql}");
+        assert_eq!(limited.len(), 20);
         for row in limited {
             for word in ["acme", "hush", "tenant"] {
-                assert!(!row.contains(word), "{sql}: {word} in {row}");
+                assert!(!row.contains(word));
             }
         }
         for row in rows("free", &sql) {
-            assert!(row.contains("rtenant="), "{sql}: {row}");
-            assert!(table == "files" || row.contains("acme"), "{sql}: {row}");
-            assert!(!row.contains("hush"), "{sql}: {row}");
+            assert!(row.contains("rtenant="));
+            assert!(table == "files" || row.contains("acme"));
+            assert!(!row.contains("hush"));
         }
     }
     for sql in [
         "SELECT id, secret FROM staff",
         "SELECT id, tenant_id FROM files",
     ] {
-        assert!(
-            as_writer("limited", || runtime.execute_query(sql)).is_err(),
-            "{sql}"
-        );
+        assert!(as_writer("limited", || runtime.execute_query(sql)).is_err());
     }
     for sql in [
         "SELECT id, email FROM staff WHERE b >= 0",
@@ -1052,10 +1026,7 @@ fn rows_that_share_their_names_hide_the_same_values() {
     ] {
         for user in ["free", "limited"] {
             for row in rows(user, sql) {
-                assert!(
-                    row.contains("a***@example.com") && !row.contains(RAW),
-                    "{user}: {row}"
-                );
+                assert!(row.contains("a***@example.com") && !row.contains(RAW));
             }
         }
     }

@@ -62,17 +62,15 @@ mod tests {
     use crate::{GrpcServerOptions, RedDBGrpcServer};
     use std::path::Path;
     use std::sync::Arc;
-
     fn open(path: &Path, replication: ReplicationConfig) -> crate::api::RedDBResult<RedDBRuntime> {
         RedDBRuntime::with_options(
             RedDBOptions::persistent(path)
                 .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-                .expect("profile")
+                .expect("")
                 .with_replication(replication)
                 .with_replica_loop_enabled(false),
         )
     }
-
     #[test]
     fn a_wave_ends_before_it_has_too_many_rows() {
         let change = |rows: usize| {
@@ -92,31 +90,26 @@ mod tests {
         assert_eq!(of(&[5_000, 5_000]), [(0, 1), (1, 2)]);
         assert_eq!(of(&[1, 5_000, 1]), [(0, 1), (1, 2), (2, 3)]);
     }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replica_saves_before_a_table_has_to_be_copied() {
         const ROWS: i64 = 40_000;
         const GONE: i64 = 30_000;
         const TABLES: [&str; 2] = ["one", "many"];
-        let folder = tempfile::tempdir().expect("folder");
+        let folder = tempfile::tempdir().expect("");
         let primary = open(
             &folder.path().join("primary.rdb"),
             ReplicationConfig::primary(),
         )
-        .expect("primary");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let address = listener.local_addr().expect("address");
+        .expect("");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("");
+        let address = listener.local_addr().expect("");
         let server = RedDBGrpcServer::with_options(
             primary.clone(),
             GrpcServerOptions {
                 bind_addr: address.to_string(),
                 tls: None,
             },
-            Arc::new(AuthStore::new(AuthConfig {
-                enabled: false,
-                require_auth: false,
-                ..AuthConfig::default()
-            })),
+            Arc::new(AuthStore::new(AuthConfig::default())),
         );
         let task = tokio::spawn(async move {
             let _ = server.serve_on(listener).await;
@@ -125,9 +118,8 @@ mod tests {
         let mut config = ReplicationConfig::replica(endpoint.clone());
         config.poll_interval_ms = 20;
         let path = folder.path().join("replica.rdb");
-        let replica = open(&path, config.clone()).expect("replica");
+        let replica = open(&path, config.clone()).expect("");
         replica.start_replica_loop(endpoint);
-
         let (writer, reader) = (primary.clone(), replica.clone());
         tokio::task::spawn_blocking(move || {
             let run = |sql: &str| {
@@ -137,8 +129,8 @@ mod tests {
             let arrived = || {
                 reader
                     .wait_for_lsn(writer.primary_logical_head_lsn(), Duration::from_secs(120))
-                    .expect("wait")
-                    .expect("all changes arrive");
+                    .expect("")
+                    .expect("");
             };
             for table in TABLES {
                 run(&format!("CREATE TABLE {table} (id INTEGER)"));
@@ -149,12 +141,11 @@ mod tests {
                 }
             }
             arrived();
-            reader.checkpoint().expect("saved");
+            reader.checkpoint().expect("");
             let store = reader.db().store();
             for table in TABLES {
-                assert_eq!(store.why_next_save_copies(table), None, "{table}");
+                assert_eq!(store.why_next_save_copies(table), None);
             }
-
             for from in (0..GONE).step_by(500) {
                 let gone = format!("WHERE id >= {from} AND id < {}", from + 500);
                 run(&format!("DELETE FROM one {gone}"));
@@ -164,16 +155,15 @@ mod tests {
             }
             arrived();
             for table in TABLES {
-                assert_eq!(store.why_next_save_copies(table), None, "{table}");
+                assert_eq!(store.why_next_save_copies(table), None);
                 let read = reader.execute_query(&format!("SELECT id FROM {table}"));
-                let left = read.expect("read").result.records.len() as i64;
-                assert_eq!(left, ROWS - GONE, "{table}");
+                let left = read.expect("").result.records.len() as i64;
+                assert_eq!(left, ROWS - GONE);
             }
-            reader.checkpoint().expect("saved");
+            reader.checkpoint().expect("");
         })
         .await
-        .expect("statements");
-
+        .expect("");
         replica.stop_replica_loop();
         task.abort();
         drop(replica);
@@ -181,16 +171,16 @@ mod tests {
         let replica = loop {
             match open(&path, config.clone()) {
                 Ok(replica) => break replica,
-                Err(error) => assert!(Instant::now() < until, "open again: {error}"),
+                Err(error) => assert!(Instant::now() < until),
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         for table in TABLES {
             let read = replica.execute_query(&format!("SELECT id FROM {table} ORDER BY id"));
-            let records = read.expect("read").result.records;
-            assert_eq!(records.len() as i64, ROWS - GONE, "{table}");
+            let records = read.expect("").result.records;
+            assert_eq!(records.len() as i64, ROWS - GONE);
             let first = records[0].get("id");
-            assert_eq!(first, Some(&reddb_types::Value::Integer(GONE)), "{table}");
+            assert_eq!(first, Some(&reddb_types::Value::Integer(GONE)));
         }
     }
 }

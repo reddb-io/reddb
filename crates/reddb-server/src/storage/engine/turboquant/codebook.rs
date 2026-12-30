@@ -21,7 +21,6 @@ impl Codebook {
         {
             return found.clone();
         }
-
         let levels = 1usize << bit_width;
         let step = 2.0 / levels as f64;
         let centroids = (0..levels)
@@ -44,27 +43,21 @@ impl Codebook {
             .insert((dim, bit_width), codebook.clone());
         codebook
     }
-
     pub fn dim(&self) -> usize {
         self.dim
     }
-
     pub fn bit_width(&self) -> u8 {
         self.bit_width
     }
-
     pub fn boundaries(&self) -> &[f64] {
         &self.boundaries
     }
-
     pub fn centroids(&self) -> &[f64] {
         &self.centroids
     }
-
     pub fn iterations(&self) -> usize {
         self.iterations
     }
-
     pub fn quantize(&self, value: f32) -> u8 {
         let value = value.clamp(-1.0, 1.0) as f64;
         self.boundaries
@@ -75,7 +68,6 @@ impl Codebook {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn codebook_for_supported_dims_is_monotonic_and_converges() {
         for dim in [384, 768, 1536, 3072] {

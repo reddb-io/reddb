@@ -40,7 +40,6 @@ mod linux_impl {
     const TAG_FSYNC: u64 = 2;
     const TAG_NOP: u64 = 3;
     const MAX_SQE_WRITE_LEN: usize = 1024 * 1024 * 1024;
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     pub(super) struct IoSqringOffsets {
@@ -54,7 +53,6 @@ mod linux_impl {
         resv1: u32,
         user_addr: u64,
     }
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     pub(super) struct IoCqringOffsets {
@@ -68,7 +66,6 @@ mod linux_impl {
         resv1: u32,
         user_addr: u64,
     }
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     pub(super) struct IoUringParams {
@@ -83,7 +80,6 @@ mod linux_impl {
         sq_off: IoSqringOffsets,
         cq_off: IoCqringOffsets,
     }
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     pub(super) struct IoUringSqe {
@@ -101,7 +97,6 @@ mod linux_impl {
         splice_fd_in: i32,
         pad2: [u64; 2],
     }
-
     #[repr(C)]
     #[derive(Default, Clone, Copy)]
     pub(super) struct IoUringCqe {
@@ -109,7 +104,6 @@ mod linux_impl {
         res: i32,
         flags: u32,
     }
-
     pub struct IoUringWalHandle {
         ring_fd: RawFd,
         sq_ring_ptr: *mut u8,
@@ -129,7 +123,6 @@ mod linux_impl {
         cq_cqes_off: usize,
     }
     unsafe impl Send for IoUringWalHandle {}
-
     impl Drop for IoUringWalHandle {
         fn drop(&mut self) {
             unsafe {
@@ -148,7 +141,6 @@ mod linux_impl {
             }
         }
     }
-
     impl IoUringWalHandle {
         fn env_disabled() -> bool {
             matches!(
@@ -159,7 +151,6 @@ mod linux_impl {
                 Some("0") | Some("false") | Some("FALSE") | Some("off") | Some("OFF")
             )
         }
-
         pub fn try_probe() -> Option<Self> {
             if Self::env_disabled() {
                 return None;
@@ -182,7 +173,6 @@ mod linux_impl {
                 }
                 return None;
             }
-
             let sq_ring_size = (params.sq_off.array as usize)
                 .checked_add((params.sq_entries as usize).checked_mul(size_of::<u32>())?)?;
             let cq_ring_size = (params.cq_off.cqes as usize)
@@ -193,7 +183,6 @@ mod linux_impl {
             } else {
                 sq_ring_size
             };
-
             let sq_ring_raw = unsafe {
                 libc::mmap(
                     ptr::null_mut(),
@@ -211,7 +200,6 @@ mod linux_impl {
                 return None;
             }
             let sq_ring_ptr = sq_ring_raw.cast::<u8>();
-
             let cq_ring_ptr = if single_mmap {
                 sq_ring_ptr
             } else {
@@ -234,7 +222,6 @@ mod linux_impl {
                 }
                 raw.cast::<u8>()
             };
-
             let sqes_size = (params.sq_entries as usize).checked_mul(size_of::<IoUringSqe>())?;
             let sqes_raw = unsafe {
                 libc::mmap(
@@ -270,7 +257,6 @@ mod linux_impl {
                         .cast::<u32>(),
                 )
             };
-
             let mut handle = Self {
                 ring_fd,
                 sq_ring_ptr,
@@ -294,27 +280,22 @@ mod linux_impl {
             }
             Some(handle)
         }
-
         #[inline]
         fn sq_head(&self) -> &AtomicU32 {
             unsafe { AtomicU32::from_ptr(self.sq_ring_ptr.add(self.sq_head_off).cast()) }
         }
-
         #[inline]
         fn sq_tail(&self) -> &AtomicU32 {
             unsafe { AtomicU32::from_ptr(self.sq_ring_ptr.add(self.sq_tail_off).cast()) }
         }
-
         #[inline]
         fn cq_head(&self) -> &AtomicU32 {
             unsafe { AtomicU32::from_ptr(self.cq_ring_ptr.add(self.cq_head_off).cast()) }
         }
-
         #[inline]
         fn cq_tail(&self) -> &AtomicU32 {
             unsafe { AtomicU32::from_ptr(self.cq_ring_ptr.add(self.cq_tail_off).cast()) }
         }
-
         fn push_sqes(&mut self, sqes: &[IoUringSqe]) -> u32 {
             let mut tail = self.sq_tail().load(Ordering::Relaxed);
             let sq_array = unsafe { self.sq_ring_ptr.add(self.sq_array_off).cast::<u32>() };
@@ -329,7 +310,6 @@ mod linux_impl {
             self.sq_tail().store(tail, Ordering::Release);
             sqes.len() as u32
         }
-
         fn pop_cqe(&mut self) -> Option<IoUringCqe> {
             let head = self.cq_head().load(Ordering::Relaxed);
             let tail = self.cq_tail().load(Ordering::Acquire);
@@ -343,7 +323,6 @@ mod linux_impl {
                 .store(head.wrapping_add(1), Ordering::Release);
             Some(cqe)
         }
-
         fn submit_and_collect(
             &mut self,
             sqes: &[IoUringSqe],
@@ -393,7 +372,6 @@ mod linux_impl {
             }
             Ok(())
         }
-
         fn probe_nop(&mut self) -> io::Result<()> {
             let nop = IoUringSqe {
                 opcode: IORING_OP_NOP,
@@ -407,7 +385,6 @@ mod linux_impl {
             }
             Ok(())
         }
-
         pub fn write_and_sync(
             &mut self,
             fd: RawFd,
@@ -417,12 +394,10 @@ mod linux_impl {
         ) -> Result<(), IoUringWriteError> {
             let mut remaining = data;
             let mut any_bytes_written = false;
-
             while !remaining.is_empty() {
                 let chunk_len = remaining.len().min(MAX_SQE_WRITE_LEN);
                 let is_last_chunk = chunk_len == remaining.len();
                 let link_fsync = is_last_chunk && !matches!(sync_mode, IoUringSyncMode::None);
-
                 let write_sqe = IoUringSqe {
                     opcode: IORING_OP_WRITE,
                     flags: if link_fsync { IOSQE_IO_LINK } else { 0 },
@@ -433,7 +408,6 @@ mod linux_impl {
                     user_data: TAG_WRITE,
                     ..Default::default()
                 };
-
                 if link_fsync {
                     let fsync_sqe = IoUringSqe {
                         opcode: IORING_OP_FSYNC,
@@ -513,10 +487,8 @@ mod linux_impl {
                     remaining = &remaining[written..];
                 }
             }
-
             Ok(())
         }
-
         fn submit_standalone_fsync(
             &mut self,
             fd: RawFd,
@@ -548,7 +520,6 @@ mod linux_impl {
             }
         }
     }
-
     fn classify_err(err: io::Error, any_bytes_written: bool) -> IoUringWriteError {
         if !any_bytes_written
             && matches!(
@@ -564,7 +535,6 @@ mod linux_impl {
             IoUringWriteError::Io(err)
         }
     }
-
     #[cfg(test)]
     pub(super) fn abi_struct_sizes() -> (usize, usize, usize, usize, usize) {
         (
@@ -584,14 +554,11 @@ mod linux_impl {
 mod stub_impl {
     use super::{IoUringSyncMode, IoUringWriteError};
     use std::io;
-
     pub struct IoUringWalHandle;
-
     impl IoUringWalHandle {
         pub fn try_probe() -> Option<Self> {
             None
         }
-
         pub fn write_and_sync(
             &mut self,
             _fd: i32,
@@ -621,7 +588,6 @@ pub use stub_impl::IoUringWalHandle;
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn probe_never_panics_and_respects_platform() {
         let probed = IoUringWalHandle::try_probe();
@@ -650,19 +616,19 @@ mod tests {
                     .read(true)
                     .write(true)
                     .open(&path)
-                    .expect("open temp file");
+                    .expect("");
                 let payload = b"reddb-io-uring-linked-wal-frame-0123456789";
                 ring.write_and_sync(file.as_raw_fd(), 0, payload, IoUringSyncMode::FullSync)
-                    .expect("linked full sync");
+                    .expect("");
                 ring.write_and_sync(
                     file.as_raw_fd(),
                     payload.len() as u64,
                     b"-tail",
                     IoUringSyncMode::DataSync,
                 )
-                .expect("linked data sync");
+                .expect("");
                 let mut read_back = Vec::new();
-                file.read_to_end(&mut read_back).expect("read back");
+                file.read_to_end(&mut read_back).expect("");
                 let _ = std::fs::remove_file(&path);
                 assert_eq!(&read_back[..payload.len()], payload);
                 assert_eq!(&read_back[payload.len()..], b"-tail");

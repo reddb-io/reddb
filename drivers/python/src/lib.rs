@@ -55,7 +55,6 @@ impl Connection {
             Ok(r.result_json)
         })
     }
-
     fn execute(&self, sql: &str) -> PyResult<(String, u64)> {
         let client = self.client.clone();
         let sql = sql.to_string();
@@ -72,7 +71,6 @@ impl Connection {
             Ok((r.result_json, r.record_count))
         })
     }
-
     fn bulk_insert(&self, collection: &str, payloads: Vec<String>) -> PyResult<u64> {
         let client = self.client.clone();
         let collection = collection.to_string();
@@ -88,7 +86,6 @@ impl Connection {
             Ok(reply.into_inner().count)
         })
     }
-
     fn create_row(&self, collection: &str, payload_json: &str) -> PyResult<u64> {
         let client = self.client.clone();
         let collection = collection.to_string();
@@ -105,7 +102,6 @@ impl Connection {
             Ok(reply.into_inner().id)
         })
     }
-
     fn batch_query(&self, queries: Vec<String>) -> PyResult<Vec<String>> {
         let client = self.client.clone();
         get_runtime().block_on(async {
@@ -122,7 +118,6 @@ impl Connection {
                 .collect())
         })
     }
-
     fn close(&self) -> PyResult<()> {
         Ok(())
     }
@@ -230,14 +225,12 @@ impl WireConnection {
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let (resp_type, payload) = Self::send_and_recv(&mut stream, WIRE_MSG_QUERY, sql.as_bytes())
             .map_err(|e| PyRuntimeError::new_err(e))?;
-
         if resp_type == WIRE_MSG_ERROR {
             let msg = String::from_utf8_lossy(&payload);
             return Err(PyRuntimeError::new_err(msg.to_string()));
         }
         Ok(String::from_utf8_lossy(&payload).to_string())
     }
-
     fn query_raw(&self, sql: &str) -> PyResult<usize> {
         let mut stream = self
             .stream
@@ -252,7 +245,6 @@ impl WireConnection {
         }
         Ok(payload.len())
     }
-
     fn query_binary_raw(&self, sql: &str) -> PyResult<usize> {
         let mut stream = self
             .stream
@@ -267,7 +259,6 @@ impl WireConnection {
         }
         Ok(payload.len())
     }
-
     fn bulk_insert(&self, collection: &str, payloads: Vec<String>) -> PyResult<u64> {
         let mut buf = Vec::with_capacity(collection.len() + 6 + payloads.len() * 256);
         buf.extend_from_slice(&(collection.len() as u16).to_le_bytes());
@@ -277,14 +268,12 @@ impl WireConnection {
             buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
             buf.extend_from_slice(p.as_bytes());
         }
-
         let mut stream = self
             .stream
             .lock()
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let (resp_type, payload) = Self::send_and_recv(&mut stream, WIRE_MSG_BULK_INSERT, &buf)
             .map_err(|e| PyRuntimeError::new_err(e))?;
-
         if resp_type == WIRE_MSG_ERROR {
             return Err(PyRuntimeError::new_err(
                 String::from_utf8_lossy(&payload).to_string(),
@@ -296,7 +285,6 @@ impl WireConnection {
             Ok(0)
         }
     }
-
     fn bulk_insert_binary(
         &self,
         collection: &str,
@@ -316,7 +304,6 @@ impl WireConnection {
                 buf.extend_from_slice(col.as_bytes());
             }
             buf.extend_from_slice(&(nrows as u32).to_le_bytes());
-
             for row in &rows {
                 for val in row {
                     let val = val.bind(py);
@@ -340,14 +327,12 @@ impl WireConnection {
                     }
                 }
             }
-
             let mut stream = self
                 .stream
                 .lock()
                 .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
             let (resp_type, payload) = Self::send_and_recv(&mut stream, 0x06, &buf)
                 .map_err(|e| PyRuntimeError::new_err(e))?;
-
             if resp_type == 0x03 {
                 return Err(PyRuntimeError::new_err(
                     String::from_utf8_lossy(&payload).to_string(),
@@ -360,7 +345,6 @@ impl WireConnection {
             }
         })
     }
-
     fn close(&self) -> PyResult<()> {
         Ok(())
     }
@@ -368,11 +352,9 @@ impl WireConnection {
 
 fn decode_wire_result_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> {
     use pyo3::types::{PyDict, PyList};
-
     if data.len() < 2 {
         return Ok(PyList::empty(py).into());
     }
-
     let mut pos = 0;
     let ncols = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
     pos += 2;
@@ -434,7 +416,6 @@ fn decode_wire_result_to_py(py: Python<'_>, data: &[u8]) -> PyResult<Py<PyAny>> 
         }
         rows.append(dict)?;
     }
-
     Ok(rows.into())
 }
 
@@ -459,7 +440,6 @@ fn wire_connect_tls(
 ) -> PyResult<WireConnection> {
     use rustls::ClientConfig;
     use std::io::BufReader;
-
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(ca_path) = ca_cert {
@@ -474,7 +454,6 @@ fn wire_connect_tls(
                 .map_err(|e| PyRuntimeError::new_err(format!("add CA cert: {e}")))?;
         }
     }
-
     let config = if accept_invalid_certs {
         ClientConfig::builder()
             .dangerous()
@@ -485,23 +464,19 @@ fn wire_connect_tls(
             .with_root_certificates(root_store)
             .with_no_client_auth()
     };
-
     let connector = std::sync::Arc::new(config);
     let (host, _port) = addr
         .rsplit_once(':')
         .ok_or_else(|| PyRuntimeError::new_err("addr must be host:port"))?;
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|e| PyRuntimeError::new_err(format!("invalid server name: {e}")))?;
-
     let tcp =
         TcpStream::connect(addr).map_err(|e| PyRuntimeError::new_err(format!("connect: {e}")))?;
     tcp.set_nodelay(true)
         .map_err(|e| PyRuntimeError::new_err(format!("nodelay: {e}")))?;
-
     let conn = rustls::ClientConnection::new(connector, server_name)
         .map_err(|e| PyRuntimeError::new_err(format!("TLS init: {e}")))?;
     let tls_stream = rustls::StreamOwned::new(conn, tcp);
-
     Ok(WireConnection {
         stream: std::sync::Mutex::new(TlsOrPlain::Tls(tls_stream)),
     })
@@ -521,7 +496,6 @@ impl rustls::client::danger::ServerCertVerifier for DangerousVerifier {
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
-
     fn verify_tls12_signature(
         &self,
         _message: &[u8],
@@ -530,7 +504,6 @@ impl rustls::client::danger::ServerCertVerifier for DangerousVerifier {
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
-
     fn verify_tls13_signature(
         &self,
         _message: &[u8],
@@ -539,7 +512,6 @@ impl rustls::client::danger::ServerCertVerifier for DangerousVerifier {
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
-
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         rustls::crypto::ring::default_provider()
             .signature_verification_algorithms

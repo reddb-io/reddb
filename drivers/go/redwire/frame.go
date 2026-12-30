@@ -1,24 +1,17 @@
 package redwire
-
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
 )
-
 const FrameHeaderSize = 16
-
 const MaxFrameSize uint32 = 16 * 1024 * 1024
-
 const KnownFlags uint8 = 0b11
-
 const (
 	FlagCompressed uint8 = 1 << 0
 	FlagMoreFrames uint8 = 1 << 1
 )
-
 type MessageKind uint8
-
 const (
 	KindQuery                  MessageKind = 0x01
 	KindResult                 MessageKind = 0x02
@@ -45,13 +38,11 @@ const (
 	KindTopology               MessageKind = 0x32
 	KindTypedInsert            MessageKind = 0x33
 )
-
 const (
 	FeatureParams uint32 = 0x0000_0001
 	FeatureTypedMutations uint32 = 0x0000_0004
 	FeatureReadOnly uint32 = 0x0000_0020
 )
-
 type FrameHeader struct {
 	Length        uint32
 	Kind          MessageKind
@@ -59,7 +50,6 @@ type FrameHeader struct {
 	StreamID      uint16
 	CorrelationID uint64
 }
-
 type Frame struct {
 	Kind          MessageKind
 	Flags         uint8
@@ -67,7 +57,6 @@ type Frame struct {
 	CorrelationID uint64
 	Payload       []byte
 }
-
 func EncodeFrame(f *Frame) ([]byte, error) {
 	if f == nil {
 		return nil, errors.New("redwire: encode nil frame")
@@ -75,7 +64,6 @@ func EncodeFrame(f *Frame) ([]byte, error) {
 	if f.Flags&^KnownFlags != 0 {
 		return nil, fmt.Errorf("redwire: encode: unknown flag bits 0x%02x", f.Flags)
 	}
-
 	onWire := f.Payload
 	flags := f.Flags
 	if flags&FlagCompressed != 0 {
@@ -86,13 +74,11 @@ func EncodeFrame(f *Frame) ([]byte, error) {
 			onWire = c
 		}
 	}
-
 	length := uint32(FrameHeaderSize + len(onWire))
 	if length > MaxFrameSize {
 		return nil, fmt.Errorf("redwire: encode: frame %d > MaxFrameSize %d",
 			length, MaxFrameSize)
 	}
-
 	buf := make([]byte, length)
 	binary.LittleEndian.PutUint32(buf[0:4], length)
 	buf[4] = byte(f.Kind)
@@ -102,7 +88,6 @@ func EncodeFrame(f *Frame) ([]byte, error) {
 	copy(buf[FrameHeaderSize:], onWire)
 	return buf, nil
 }
-
 func DecodeFrame(buf []byte) (*Frame, int, error) {
 	if len(buf) < FrameHeaderSize {
 		return nil, 0, fmt.Errorf("redwire: decode: header truncated (%d < %d)",
@@ -132,7 +117,6 @@ func DecodeFrame(buf []byte) (*Frame, int, error) {
 	}
 	streamID := binary.LittleEndian.Uint16(buf[6:8])
 	corr := binary.LittleEndian.Uint64(buf[8:16])
-
 	onWire := buf[FrameHeaderSize:length]
 	payload := onWire
 	if flags&FlagCompressed != 0 {
@@ -152,7 +136,6 @@ func DecodeFrame(buf []byte) (*Frame, int, error) {
 		Payload:       payload,
 	}, int(length), nil
 }
-
 func NewFrame(kind MessageKind, corr uint64, payload []byte) *Frame {
 	return &Frame{
 		Kind:          kind,
@@ -160,7 +143,6 @@ func NewFrame(kind MessageKind, corr uint64, payload []byte) *Frame {
 		Payload:       payload,
 	}
 }
-
 func isKnownKind(k MessageKind) bool {
 	switch k {
 	case KindQuery, KindResult, KindError,

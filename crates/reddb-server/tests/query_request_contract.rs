@@ -10,7 +10,7 @@ use std::time::Duration;
 
 #[test]
 fn request_decodes_every_adr_0015_parameter_variant() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let prepared = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &prepared);
     let uuid = [
@@ -45,11 +45,10 @@ fn request_decodes_every_adr_0015_parameter_variant() {
         ),
         (ParamValue::Uuid(uuid), Value::Uuid(uuid)),
     ];
-
     for (param, expected) in cases {
         let result = executor
             .execute(QueryRequest::sql("SELECT $1 AS value", vec![param]))
-            .expect("parameterized request");
+            .expect("");
         assert_eq!(result.result.records[0].get("value"), Some(&expected));
     }
 }
@@ -96,16 +95,11 @@ fn json_param_decode_preserves_typed_envelopes() {
             ParamValue::Json(br#"{"nested":[true,null]}"#.to_vec()),
         ),
     ];
-
     for (encoded, expected) in cases {
-        let value = json::from_str(encoded).expect("JSON fixture");
-        assert_eq!(
-            ParamValue::decode_json(&value).expect("decode param"),
-            expected
-        );
+        let value = json::from_str(encoded).expect("");
+        assert_eq!(ParamValue::decode_json(&value).expect(""), expected);
     }
-
-    let superseded = json::from_str(r#"{"$number":"1"}"#).expect("JSON fixture");
+    let superseded = json::from_str(r#"{"$number":"1"}"#).expect("");
     assert!(ParamValue::decode_json(&superseded)
         .expect_err("superseded envelope must be rejected")
         .contains("superseded"));
@@ -113,14 +107,14 @@ fn json_param_decode_preserves_typed_envelopes() {
 
 #[test]
 fn a_json_float_stays_a_float_and_still_fits_a_whole_number_column() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str, params: &str| {
-        let params = json::from_str::<json::Value>(params).expect("JSON fixture");
+        let params = json::from_str::<json::Value>(params).expect("");
         let params: Vec<Value> = params
             .as_array()
-            .expect("array")
+            .expect("")
             .iter()
-            .map(|param| Value::from(ParamValue::decode_json(param).expect("decode param")))
+            .map(|param| Value::from(ParamValue::decode_json(param).expect("")))
             .collect();
         runtime
             .exec_params(sql, &params)
@@ -152,26 +146,24 @@ fn a_json_float_stays_a_float_and_still_fits_a_whole_number_column() {
 
 #[test]
 fn prepared_id_is_scoped_to_its_connection_registry() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let first_connection = PreparedRegistry::new();
     let second_connection = PreparedRegistry::new();
     let prepared = first_connection
         .prepare(&runtime, "SELECT $1 AS value")
-        .expect("prepare query");
+        .expect("");
     assert_eq!(prepared.parameter_count, 1);
-
     let result = QueryRequestExecutor::new(&runtime, &first_connection)
         .execute(QueryRequest::prepared(
             prepared.id,
             vec![ParamValue::Int64(42)],
         ))
-        .expect("execute on owning connection");
+        .expect("");
     assert_eq!(result.query, "SELECT $1 AS value");
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::Integer(42))
     );
-
     let error = QueryRequestExecutor::new(&runtime, &second_connection)
         .execute(QueryRequest::prepared(
             prepared.id,
@@ -183,20 +175,16 @@ fn prepared_id_is_scoped_to_its_connection_registry() {
 
 #[test]
 fn prepared_execution_survives_a_definition_change() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let registry = PreparedRegistry::new();
-    let prepared = registry
-        .prepare(&runtime, "SELECT $1 AS value")
-        .expect("prepare query");
-
+    let prepared = registry.prepare(&runtime, "SELECT $1 AS value").expect("");
     runtime.exec("CREATE TABLE request_epoch_guard (id INTEGER)");
-
     let result = QueryRequestExecutor::new(&runtime, &registry)
         .execute(QueryRequest::prepared(
             prepared.id,
             vec![ParamValue::Int64(42)],
         ))
-        .expect("the statement is planned again");
+        .expect("");
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::Integer(42))
@@ -205,21 +193,16 @@ fn prepared_execution_survives_a_definition_change() {
 
 #[test]
 fn prepared_registry_kill_switch_rejects_prepare_and_execute() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let registry = PreparedRegistry::new();
-    let prepared = registry
-        .prepare(&runtime, "SELECT $1 AS value")
-        .expect("prepare before kill switch");
-
+    let prepared = registry.prepare(&runtime, "SELECT $1 AS value").expect("");
     registry.disable();
-
     let prepare_error = registry
         .prepare(&runtime, "SELECT 1")
         .expect_err("kill switch must reject prepare");
     assert!(prepare_error
         .to_string()
         .contains("prepared statements disabled"));
-
     let execute_error = QueryRequestExecutor::new(&runtime, &registry)
         .execute(QueryRequest::prepared(
             prepared.id,
@@ -233,24 +216,18 @@ fn prepared_registry_kill_switch_rejects_prepare_and_execute() {
 
 #[test]
 fn prepared_registry_evicts_the_oldest_entry_at_capacity() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
-    let registry = PreparedRegistry::with_capacity(1).expect("bounded registry");
-    let oldest = registry
-        .prepare(&runtime, "SELECT 1 AS value")
-        .expect("prepare oldest");
-    let newest = registry
-        .prepare(&runtime, "SELECT 2 AS value")
-        .expect("prepare newest");
+    let runtime = RedDBRuntime::in_memory().expect("");
+    let registry = PreparedRegistry::with_capacity(1).expect("");
+    let oldest = registry.prepare(&runtime, "SELECT 1 AS value").expect("");
+    let newest = registry.prepare(&runtime, "SELECT 2 AS value").expect("");
     let executor = QueryRequestExecutor::new(&runtime, &registry);
-
     let error = executor
         .execute(QueryRequest::prepared(oldest.id, Vec::new()))
         .expect_err("oldest entry must be evicted");
     assert!(error.to_string().contains("not found or expired"));
-
     let result = executor
         .execute(QueryRequest::prepared(newest.id, Vec::new()))
-        .expect("newest entry remains available");
+        .expect("");
     assert_eq!(
         result.result.records[0].get("value"),
         Some(&Value::Integer(2))
@@ -263,9 +240,8 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
     let measure = std::env::var_os("REDDB_TEST_WALL_BUDGETS").is_some();
     if std::env::var_os(CHILD).is_none() {
         let thread = std::thread::current();
-        let name = thread.name().expect("named test thread");
-        let mut child =
-            std::process::Command::new(std::env::current_exe().expect("test executable"));
+        let name = thread.name().expect("");
+        let mut child = std::process::Command::new(std::env::current_exe().expect(""));
         child
             .args(["--exact", name])
             .env(CHILD, "1")
@@ -274,13 +250,9 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
         if !measure {
             child.env("RED_REPLICATION_ACK_TIMEOUT_MS", "300000");
         }
-        let output = child.output().expect("run isolated commit policy test");
+        let output = child.output().expect("");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{name}: {stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        assert!(output.status.success() && stdout.contains("1 passed"));
         return;
     }
     assert_eq!(
@@ -291,12 +263,11 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
         reddb_server::RedDBOptions::in_memory()
             .with_replication(reddb_server::replication::ReplicationConfig::primary()),
     )
-    .expect("runtime");
+    .expect("");
     runtime.exec("CREATE TABLE request_commit_policy (id INTEGER)");
     let registry = PreparedRegistry::new();
     let executor = QueryRequestExecutor::new(&runtime, &registry);
-
-    let primary = runtime.primary_replication().expect("primary");
+    let primary = runtime.primary_replication().expect("");
     let before = primary.current_logical_lsn();
     let (reached, timed_out, _, _) = runtime.commit_waiter_metrics_snapshot();
     std::thread::scope(|scope| {
@@ -311,19 +282,13 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
         } else {
             Duration::from_secs(300)
         };
-        assert!(
-            primary.wait_for_logical_lsn_after(before, publication_limit),
-            "write did not publish"
-        );
+        assert!(primary.wait_for_logical_lsn_after(before, publication_limit));
         let lsn = primary.current_logical_lsn();
         assert!(lsn > before);
         runtime
             .ack_primary_replica_lsn_and_prune("replica-a", lsn, lsn, 0, 0)
-            .expect("durable ACK");
-        write
-            .join()
-            .expect("writer")
-            .expect("omitted policy waits for the server default");
+            .expect("");
+        write.join().expect("").expect("");
         assert_eq!(
             runtime.commit_waiter_snapshot(),
             [("replica-a".to_string(), lsn)]
@@ -331,7 +296,6 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
     });
     let (after, timeouts, _, _) = runtime.commit_waiter_metrics_snapshot();
     assert_eq!((after, timeouts), (reached + 1, timed_out));
-
     let error = executor
         .execute(
             QueryRequest::sql(
@@ -342,7 +306,6 @@ fn request_commit_policy_uses_global_default_and_honors_override() {
         )
         .expect_err("a weaker per-request override must be rejected");
     assert!(error.to_string().contains("weaker than resolved floor"));
-
     let rows = runtime.exec("SELECT id FROM request_commit_policy WHERE id = 2");
     assert!(rows.result.records.is_empty());
 }

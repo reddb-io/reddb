@@ -46,17 +46,16 @@ impl BrowserTokenConfig {
     pub fn new(secret: impl Into<Vec<u8>>) -> Self {
         Self {
             secret: secret.into(),
-            issuer: "reddb-browser".to_string(),
-            audience: "reddb-redwire".to_string(),
+            issuer: "reddb-browser".into(),
+            audience: "reddb-redwire".into(),
             access_ttl_secs: 15 * 60,
             refresh_ttl_secs: 30 * 24 * 60 * 60,
             cookie_secure: true,
             same_site: SameSite::Strict,
-            cookie_name: "reddb_refresh".to_string(),
-            cookie_path: "/auth/browser".to_string(),
+            cookie_name: "reddb_refresh".into(),
+            cookie_path: "/auth/browser".into(),
         }
     }
-
     fn sanitised(mut self) -> Self {
         if self.same_site == SameSite::None {
             self.cookie_secure = true;
@@ -185,12 +184,13 @@ impl std::fmt::Debug for BrowserTokenAuthority {
 
 impl BrowserTokenAuthority {
     pub fn new(config: BrowserTokenConfig) -> Result<Self, String> {
-        if config.secret.len() < MIN_SECRET_BYTES {
-            return Err(format!(
+        crate::bail_if!(
+            config.secret.len() < MIN_SECRET_BYTES,
+            format!(
                 "browser-token secret must be at least {MIN_SECRET_BYTES} bytes, got {}",
                 config.secret.len()
-            ));
-        }
+            )
+        );
         let config = config.sanitised();
         let encoding = EncodingKey::from_secret(&config.secret);
         let decoding = DecodingKey::from_secret(&config.secret);
@@ -201,28 +201,22 @@ impl BrowserTokenAuthority {
             registry: RwLock::new(Arc::new(CredentialRegistry::memory())),
         })
     }
-
     pub fn access_ttl_secs(&self) -> i64 {
         self.config.access_ttl_secs
     }
-
     pub fn cookie_name(&self) -> &str {
         &self.config.cookie_name
     }
-
     pub fn issue(&self, identity: &BrowserIdentity, now: i64) -> Result<IssuedTokens, String> {
         self.replace(identity, now, None, None)
             .map_err(|e| e.to_string())
     }
-
     pub fn live_refresh_count(&self) -> usize {
         self.registry.read().refresh_count().unwrap_or_default()
     }
-
     pub(crate) fn set_registry(&self, registry: Arc<CredentialRegistry>) {
         *self.registry.write() = registry;
     }
-
     pub(crate) fn exchange_session(
         &self,
         identity: &BrowserIdentity,
@@ -230,17 +224,16 @@ impl BrowserTokenAuthority {
         session: &str,
     ) -> Result<IssuedTokens, BrowserTokenError> {
         let (owner, key) = session_keys(session).ok_or(BrowserTokenError::Revoked)?;
-        if owner
-            != owner_key(&UserId::from_parts(
-                identity.tenant.as_deref(),
-                &identity.username,
-            ))
-        {
-            return Err(BrowserTokenError::Revoked);
-        }
+        crate::bail_if!(
+            owner
+                != owner_key(&UserId::from_parts(
+                    identity.tenant.as_deref(),
+                    &identity.username,
+                )),
+            BrowserTokenError::Revoked
+        );
         self.replace(identity, now, Some(&key), None)
     }
-
     pub(crate) fn rotate(
         &self,
         identity: &BrowserIdentity,
@@ -251,17 +244,16 @@ impl BrowserTokenAuthority {
         let (owner, key, _) = self
             .refresh_token_id(token)
             .ok_or(BrowserTokenError::Revoked)?;
-        if owner
-            != owner_key(&UserId::from_parts(
-                identity.tenant.as_deref(),
-                &identity.username,
-            ))
-        {
-            return Err(BrowserTokenError::Revoked);
-        }
+        crate::bail_if!(
+            owner
+                != owner_key(&UserId::from_parts(
+                    identity.tenant.as_deref(),
+                    &identity.username,
+                )),
+            BrowserTokenError::Revoked
+        );
         self.replace(identity, now, Some(&key), account)
     }
-
     fn replace(
         &self,
         identity: &BrowserIdentity,
@@ -317,16 +309,13 @@ impl BrowserTokenAuthority {
                 true
             })
             .map_err(|_| BrowserTokenError::Unavailable)?;
-        if !changed {
-            return Err(BrowserTokenError::Revoked);
-        }
+        crate::bail_if!(!changed, BrowserTokenError::Revoked);
         Ok(IssuedTokens {
             access_token,
             access_expires_in: self.config.access_ttl_secs,
             refresh_token,
         })
     }
-
     pub fn issue_access(&self, refresh: &str, now: i64) -> Result<String, String> {
         let credential = self
             .validate(refresh, TokenType::Refresh, now)
@@ -342,7 +331,6 @@ impl BrowserTokenAuthority {
             family.to_owned(),
         )
     }
-
     fn encode(
         &self,
         identity: &BrowserIdentity,
@@ -370,7 +358,6 @@ impl BrowserTokenAuthority {
         encode(&Header::new(Algorithm::HS256), &claims, &self.encoding)
             .map_err(|e| format!("encode browser token: {e}"))
     }
-
     pub fn revoke_refresh_token(&self, token: &str) -> Result<(), BrowserTokenError> {
         if let Some((owner, key, expires)) = self.refresh_token_id(token) {
             let family = key
@@ -392,7 +379,6 @@ impl BrowserTokenAuthority {
         }
         Ok(())
     }
-
     pub fn revoke_all_for(
         &self,
         username: &str,
@@ -409,7 +395,6 @@ impl BrowserTokenAuthority {
             .map_err(|_| BrowserTokenError::Unavailable)?;
         Ok(())
     }
-
     fn refresh_token_id(&self, token: &str) -> Option<(String, String, i64)> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.set_issuer(&[self.config.issuer.as_str()]);
@@ -428,7 +413,6 @@ impl BrowserTokenAuthority {
                 Some((owner, format!("r:{}", claims.jti?), claims.exp))
             })
     }
-
     pub fn validate_access(
         &self,
         token: &str,
@@ -437,7 +421,6 @@ impl BrowserTokenAuthority {
         self.validate(token, TokenType::Access, now)
             .map(|credential| credential.identity)
     }
-
     pub fn validate_refresh(
         &self,
         token: &str,
@@ -446,7 +429,6 @@ impl BrowserTokenAuthority {
         self.validate(token, TokenType::Refresh, now)
             .map(|credential| credential.identity)
     }
-
     pub(crate) fn validate(
         &self,
         token: &str,
@@ -459,24 +441,19 @@ impl BrowserTokenAuthority {
         validation.validate_exp = false;
         validation.validate_nbf = false;
         validation.required_spec_claims = HashSet::new();
-
         let data = decode::<Claims>(token, &self.decoding, &validation)
             .map_err(|e| BrowserTokenError::Decode(e.to_string()))?;
         let claims = data.claims;
-
-        if claims.typ != expected.as_str() {
-            return Err(BrowserTokenError::WrongType {
+        crate::bail_if!(
+            claims.typ != expected.as_str(),
+            BrowserTokenError::WrongType {
                 expected,
                 got: claims.typ,
-            });
-        }
-        if now >= claims.exp {
-            return Err(BrowserTokenError::Expired);
-        }
-        if let Some(nbf) = claims.nbf {
-            if now < nbf {
-                return Err(BrowserTokenError::NotYetValid);
             }
+        );
+        crate::bail_if!(now >= claims.exp, BrowserTokenError::Expired);
+        if let Some(nbf) = claims.nbf {
+            crate::bail_if!(now < nbf, BrowserTokenError::NotYetValid);
         }
         let role = Role::from_str(&claims.role).ok_or(BrowserTokenError::BadRole(claims.role))?;
         let owner = owner_key(&UserId::from_parts(claims.tenant.as_deref(), &claims.sub));
@@ -499,7 +476,6 @@ impl BrowserTokenAuthority {
         self.require_live(&credential, epoch_ms(now))?;
         Ok(credential)
     }
-
     pub(crate) fn require_live(
         &self,
         credential: &VerifiedBrowserCredential,
@@ -517,24 +493,21 @@ impl BrowserTokenAuthority {
         .map_err(|_| BrowserTokenError::Unavailable)?
         .ok_or(BrowserTokenError::Revoked)?;
         let identity = &credential.identity;
-        if grant.expires_ms <= now_ms
-            || grant.username != identity.username
-            || grant.tenant != identity.tenant
-            || grant.role != identity.role.as_str()
-        {
-            return Err(BrowserTokenError::Revoked);
-        }
+        crate::bail_if!(
+            grant.expires_ms <= now_ms
+                || grant.username != identity.username
+                || grant.tenant != identity.tenant
+                || grant.role != identity.role.as_str(),
+            BrowserTokenError::Revoked
+        );
         Ok(())
     }
-
     pub fn refresh_cookie(&self, refresh_token: &str) -> String {
         self.build_cookie(refresh_token, self.config.refresh_ttl_secs)
     }
-
     pub fn clear_cookie(&self) -> String {
         self.build_cookie("", 0)
     }
-
     fn build_cookie(&self, value: &str, max_age: i64) -> String {
         let mut cookie = format!(
             "{}={}; HttpOnly; Path={}; Max-Age={}; SameSite={}",
@@ -566,28 +539,23 @@ pub fn cookie_value<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const NOW: i64 = 1_750_000_000;
-
     fn authority() -> BrowserTokenAuthority {
         let secret = b"0123456789abcdef0123456789abcdef".to_vec();
         BrowserTokenAuthority::new(BrowserTokenConfig::new(secret)).unwrap()
     }
-
     fn identity() -> BrowserIdentity {
         BrowserIdentity {
-            username: "alice".to_string(),
-            tenant: Some("acme".to_string()),
+            username: "alice".into(),
+            tenant: Some("acme".into()),
             role: Role::Write,
         }
     }
-
     #[test]
     fn rejects_short_secret() {
         let err = BrowserTokenAuthority::new(BrowserTokenConfig::new(b"too-short".to_vec()));
         assert!(err.is_err());
     }
-
     #[test]
     fn issue_then_validate_access_roundtrip() {
         let auth = authority();
@@ -598,12 +566,11 @@ mod tests {
         assert_eq!(id, identity());
         assert_eq!(tokens.access_expires_in, 15 * 60);
     }
-
     #[test]
     fn platform_scoped_identity_has_no_tenant() {
         let auth = authority();
         let id = BrowserIdentity {
-            username: "root".to_string(),
+            username: "root".into(),
             tenant: None,
             role: Role::Admin,
         };
@@ -612,7 +579,6 @@ mod tests {
         assert_eq!(got.tenant, None);
         assert_eq!(got.role, Role::Admin);
     }
-
     #[test]
     fn expired_access_token_rejected() {
         let auth = authority();
@@ -622,7 +588,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, BrowserTokenError::Expired);
     }
-
     #[test]
     fn not_yet_valid_token_rejected() {
         let auth = authority();
@@ -632,7 +597,6 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, BrowserTokenError::NotYetValid);
     }
-
     #[test]
     fn refresh_token_cannot_authenticate_a_session() {
         let auth = authority();
@@ -642,7 +606,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BrowserTokenError::WrongType { .. }));
     }
-
     #[test]
     fn access_token_cannot_be_used_at_refresh_endpoint() {
         let auth = authority();
@@ -652,7 +615,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BrowserTokenError::WrongType { .. }));
     }
-
     #[test]
     fn refresh_validates_and_mints_new_access() {
         let auth = authority();
@@ -662,7 +624,6 @@ mod tests {
         let got = auth.validate_access(&new_access, NOW + 20 * 60).unwrap();
         assert_eq!(got, identity());
     }
-
     #[test]
     fn token_signed_by_a_different_secret_is_rejected() {
         let auth = authority();
@@ -676,7 +637,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BrowserTokenError::Decode(_)));
     }
-
     #[test]
     fn wrong_audience_rejected() {
         let auth = authority();
@@ -689,7 +649,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, BrowserTokenError::Decode(_)));
     }
-
     #[test]
     fn refresh_cookie_carries_security_attributes() {
         let auth = authority();
@@ -701,7 +660,6 @@ mod tests {
         assert!(cookie.contains("Path=/auth/browser"));
         assert!(cookie.contains("Max-Age=2592000"));
     }
-
     #[test]
     fn clear_cookie_expires_immediately() {
         let auth = authority();
@@ -710,7 +668,6 @@ mod tests {
         assert!(cookie.contains("Max-Age=0"));
         assert!(cookie.contains("HttpOnly"));
     }
-
     #[test]
     fn samesite_none_forces_secure() {
         let mut cfg = BrowserTokenConfig::new(b"0123456789abcdef0123456789abcdef".to_vec());
@@ -721,14 +678,12 @@ mod tests {
         assert!(cookie.contains("SameSite=None"));
         assert!(cookie.contains("Secure"));
     }
-
     #[test]
     fn cookie_value_extracts_named_cookie() {
         let header = "other=1; reddb_refresh=abc.def.ghi; theme=dark";
         assert_eq!(cookie_value(header, "reddb_refresh"), Some("abc.def.ghi"));
         assert_eq!(cookie_value(header, "missing"), None);
     }
-
     #[test]
     fn cookie_value_handles_single_cookie() {
         assert_eq!(

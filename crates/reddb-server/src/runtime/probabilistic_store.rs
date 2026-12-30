@@ -24,7 +24,6 @@ impl ProbabilisticStore {
             left_out: Mutex::new(None),
         }
     }
-
     pub(crate) fn clear(&self) {
         self.hlls.write().clear();
         self.sketches.write().clear();

@@ -396,7 +396,6 @@ pub(crate) fn may_be_called(name: &str) -> bool {
 mod tests {
     use crate::parser::{parse, parse_stored};
     use crate::ParseErrorKind;
-
     #[test]
     fn a_call_that_answers_anew_is_found_behind_any_space() {
         let mut found = 0;
@@ -416,10 +415,10 @@ mod tests {
                 format!("\"{lower}\"("),
             ] {
                 let sql = format!("SELECT length({call}'a')) FROM t WHERE id = 1");
-                assert_eq!(super::may_answer_anew(&sql), anew, "{sql:?}");
+                assert_eq!(super::may_answer_anew(&sql), anew);
             }
         }
-        assert!(found > 30, "{found}");
+        assert!(found > 30);
         for name in [
             "UUIDV7",
             "gen_random_uuid",
@@ -427,7 +426,7 @@ mod tests {
             "KV",
             "PG_TRY_ADVISORY_LOCK",
         ] {
-            assert!(super::answers_anew(name), "{name}");
+            assert!(super::answers_anew(name));
         }
         for (sql, anew) in [
             ("SELECT CURRENT_DATE", true),
@@ -442,19 +441,17 @@ mod tests {
             ("SELECT kv FROM t", false),
             ("SELECT CURRENT_USER, current_tenant()", false),
         ] {
-            assert_eq!(super::may_answer_anew(sql), anew, "{sql}");
+            assert_eq!(super::may_answer_anew(sql), anew);
         }
     }
-
     #[test]
     fn every_schema_function_and_every_catalog_entry_can_be_called() {
         for entry in reddb_types::function_catalog::FUNCTION_CATALOG {
-            assert!(super::is_function(entry.name), "{}", entry.name);
+            assert!(super::is_function(entry.name));
             assert!(super::is_function(&entry.name.to_ascii_lowercase()));
         }
         assert!(!super::is_function("FREQ") && super::may_be_called("freq"));
     }
-
     #[test]
     fn an_unknown_function_is_refused_in_every_place() {
         for sql in [
@@ -490,13 +487,12 @@ mod tests {
             "SELECT NOPE(n) FROM t",
         ] {
             let error = parse(sql).expect_err(sql);
-            assert!(error.message.contains("does not exist"), "{sql}: {error}");
+            assert!(error.message.contains("does not exist"));
         }
         let error = parse("DELETE FROM t WHERE NOT (Nope(n) = 1)").unwrap_err();
         assert_eq!(error.kind, ParseErrorKind::FunctionCall);
         assert_eq!(error.to_string(), "function nope does not exist");
     }
-
     #[test]
     fn a_wrong_number_of_arguments_is_refused() {
         for (call, takes) in [
@@ -519,11 +515,10 @@ mod tests {
                 format!("UPDATE t SET n = {call}"),
             ] {
                 let error = parse(&sql).expect_err(&sql);
-                assert_eq!(error.to_string(), takes, "{sql}");
+                assert_eq!(error.to_string(), takes);
             }
         }
     }
-
     #[test]
     fn a_right_number_of_arguments_is_accepted() {
         for call in [
@@ -558,7 +553,6 @@ mod tests {
             assert!(parse(&sql).is_ok(), "{sql}: {:?}", parse(&sql).err());
         }
     }
-
     #[test]
     fn known_names_are_accepted_in_any_case() {
         for sql in [
@@ -577,7 +571,6 @@ mod tests {
             assert!(parse(sql).is_ok(), "{sql}: {:?}", parse(sql).err());
         }
     }
-
     #[test]
     fn stored_text_is_read_and_names_the_unknown_function() {
         let sql = "CREATE POLICY p ON t USING (nope(n) = LOWER(a) OR other(n) = 1)";
@@ -596,7 +589,6 @@ mod tests {
         assert_eq!(unknown, None);
         assert!(parse_stored("CREATE POLICY p ON").is_err());
     }
-
     #[test]
     fn sqlite_json_helpers_accept_expected_arities_and_reject_invalid() {
         for sql in [
@@ -620,10 +612,9 @@ mod tests {
             "SELECT JSON_VALID(raw, 1) FROM t",
             "SELECT JSON_REMOVE() FROM t",
         ] {
-            assert!(parse(sql).is_err(), "{sql} should be rejected");
+            assert!(parse(sql).is_err());
         }
     }
-
     #[test]
     fn histogram_functions_are_recognized_with_arity_checks() {
         for sql in [
@@ -665,7 +656,7 @@ mod tests {
             ),
         ] {
             let error = parse(sql).expect_err(sql);
-            assert_eq!(error.to_string(), expected, "{sql}");
+            assert_eq!(error.to_string(), expected);
         }
     }
 }

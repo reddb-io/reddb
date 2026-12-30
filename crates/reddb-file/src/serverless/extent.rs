@@ -42,13 +42,11 @@ impl ServerlessExtentRef {
             hot,
         })
     }
-
     pub fn contains_key(&self, collection: &str, key: &[u8]) -> bool {
         self.collection == collection
             && key >= self.range_start.as_slice()
             && (self.range_end.is_empty() || key < self.range_end.as_slice())
     }
-
     pub fn overlaps_range(&self, collection: &str, range_start: &[u8], range_end: &[u8]) -> bool {
         if self.collection != collection {
             return false;
@@ -74,7 +72,6 @@ impl ServerlessExtentIndex {
             extents: Vec::new(),
         }
     }
-
     pub fn push(&mut self, extent: ServerlessExtentRef) {
         self.extents.push(extent);
         self.extents.sort_by(|left, right| {
@@ -92,14 +89,12 @@ impl ServerlessExtentIndex {
                 ))
         });
     }
-
     pub fn extents_for_key(&self, collection: &str, key: &[u8]) -> Vec<&ServerlessExtentRef> {
         self.extents
             .iter()
             .filter(|extent| extent.contains_key(collection, key))
             .collect()
     }
-
     pub fn extents_for_range(
         &self,
         collection: &str,
@@ -117,7 +112,6 @@ impl ServerlessExtentIndex {
             .filter(|extent| extent.overlaps_range(collection, range_start, range_end))
             .collect())
     }
-
     pub fn hot_prefetch_paths(&self) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = self
             .extents
@@ -129,7 +123,6 @@ impl ServerlessExtentIndex {
         paths.dedup();
         paths
     }
-
     pub fn hydration_plan_for_key(&self, collection: &str, key: &[u8]) -> ServerlessHydrationPlan {
         ServerlessHydrationPlan {
             generation: self.generation,
@@ -140,7 +133,6 @@ impl ServerlessExtentIndex {
                 .collect(),
         }
     }
-
     pub fn hydration_plan_for_range(
         &self,
         collection: &str,
@@ -156,7 +148,6 @@ impl ServerlessExtentIndex {
                 .collect(),
         })
     }
-
     pub fn hot_hydration_plan(&self) -> ServerlessHydrationPlan {
         ServerlessHydrationPlan {
             generation: self.generation,
@@ -168,15 +159,12 @@ impl ServerlessExtentIndex {
                 .collect(),
         }
     }
-
     pub fn write_to_path(&self, path: impl AsRef<Path>) -> RdbFileResult<()> {
         write_bytes(path, &self.encode())
     }
-
     pub fn read_from_path(path: impl AsRef<Path>) -> RdbFileResult<Self> {
         Self::decode(&fs::read(path)?)
     }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(SERVERLESS_EXTENT_INDEX_MAGIC);
@@ -198,7 +186,6 @@ impl ServerlessExtentIndex {
         put_u32(&mut out, checksum);
         out
     }
-
     pub fn decode(bytes: &[u8]) -> RdbFileResult<Self> {
         verify_checksum(bytes)?;
         let mut cursor = 0usize;

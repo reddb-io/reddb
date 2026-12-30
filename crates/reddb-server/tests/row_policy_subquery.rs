@@ -8,7 +8,7 @@ use reddb_types::Value;
 const BLOCKED: &str = "id NOT IN (SELECT b_id FROM block)";
 
 fn runtime(setup: &[&str]) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     root(
         &runtime,
         &[
@@ -53,13 +53,13 @@ fn as_clerk(runtime: &RedDBRuntime, sql: &str) -> RedDBResult<RuntimeQueryResult
 
 fn integers(result: RedDBResult<RuntimeQueryResult>, column: &str) -> Vec<i64> {
     let mut values: Vec<_> = result
-        .expect("query")
+        .expect("")
         .result
         .records
         .iter()
         .map(|row| match row.get(column) {
             Some(Value::Integer(value) | Value::BigInt(value)) => *value,
-            other => panic!("expected an integer {column}, found {other:?}"),
+            other => panic!("{column} {other:?}"),
         })
         .collect();
     values.sort_unstable();
@@ -98,31 +98,18 @@ fn select_update_and_delete_follow_a_policy_with_a_subquery() {
         let hidden: Vec<i64> = (1..=4).filter(|id| !visible.contains(id)).collect();
         assert_eq!(
             integers(as_clerk(&runtime, "SELECT id FROM items"), "id"),
-            visible,
-            "SELECT: {using}"
+            visible
         );
         as_clerk(&runtime, "UPDATE items SET val = 1").expect(using);
-        assert_eq!(
-            stored(&runtime, "items", "val = 1", "id"),
-            visible,
-            "UPDATE: {using}"
-        );
+        assert_eq!(stored(&runtime, "items", "val = 1", "id"), visible);
         as_clerk(
             &runtime,
             "UPDATE items SET val = 2 WHERE id IN (SELECT id FROM items) OR id > 0",
         )
         .expect(using);
-        assert_eq!(
-            stored(&runtime, "items", "val = 2", "id"),
-            visible,
-            "UPDATE with a subquery: {using}"
-        );
+        assert_eq!(stored(&runtime, "items", "val = 2", "id"), visible);
         as_clerk(&runtime, "DELETE FROM items").expect(using);
-        assert_eq!(
-            stored(&runtime, "items", "id > 0", "id"),
-            hidden,
-            "DELETE: {using}"
-        );
+        assert_eq!(stored(&runtime, "items", "id > 0", "id"), hidden);
     }
 }
 
@@ -137,11 +124,7 @@ fn point_statements_and_returning_follow_the_policy() {
         ("DELETE FROM items WHERE id = 1", 0),
         ("DELETE FROM items WHERE id = 3 AND val = 0", 0),
     ] {
-        assert_eq!(
-            as_clerk(&runtime, sql).expect(sql).affected_rows,
-            affected,
-            "{sql}"
-        );
+        assert_eq!(as_clerk(&runtime, sql).expect(sql).affected_rows, affected);
     }
     assert_eq!(
         integers(
@@ -178,9 +161,9 @@ fn insert_checks_a_policy_with_a_subquery() {
         "INSERT INTO fresh (id, val) VALUES (5,0),(3,0)",
         "INSERT INTO fresh (id, val) SELECT b_id, 0 FROM block",
     ] {
-        assert!(as_clerk(&runtime, sql).is_err(), "{sql}");
+        assert!(as_clerk(&runtime, sql).is_err());
     }
-    as_clerk(&runtime, "INSERT INTO fresh (id, val) VALUES (2,0),(4,0)").expect("allowed rows");
+    as_clerk(&runtime, "INSERT INTO fresh (id, val) VALUES (2,0),(4,0)").expect("");
     assert_eq!(stored(&runtime, "fresh", "id > 0", "id"), [2, 4]);
 }
 
@@ -203,7 +186,7 @@ fn upsert_does_not_change_a_protected_row() {
     };
     let refused = upsert(1);
     assert!(refused.map_or(true, |result| result.affected_rows == 0));
-    upsert(2).expect("allowed upsert");
+    upsert(2).expect("");
     assert_eq!(stored(&runtime, "items", "val = 7", "id"), [2]);
 }
 
@@ -221,13 +204,13 @@ fn joined_mutations_follow_the_policy() {
         &runtime,
         "UPDATE items AS i SET val = s.v FROM src AS s WHERE i.id = s.s_id",
     )
-    .expect("joined update");
+    .expect("");
     assert_eq!(stored(&runtime, "items", "val = 8", "id"), [2]);
     as_clerk(
         &runtime,
         "DELETE FROM items AS i USING src AS s WHERE i.id = s.s_id",
     )
-    .expect("joined delete");
+    .expect("");
     assert_eq!(stored(&runtime, "items", "id > 0", "id"), [1, 3, 4]);
     as_clerk(
         &runtime,
@@ -253,7 +236,7 @@ fn documents_follow_the_policy() {
         [2]
     );
     acting("clerk", || {
-        let page = runtime.scan_collection("notes", None, 10).expect("scan");
+        let page = runtime.scan_collection("notes", None, 10).expect("");
         assert_eq!((page.total, page.items.len()), (1, 1));
     });
     assert!(as_clerk(
@@ -261,9 +244,9 @@ fn documents_follow_the_policy() {
         "INSERT INTO notes DOCUMENT VALUES ({n:3,state:'new'})"
     )
     .is_err());
-    as_clerk(&runtime, "UPDATE notes SET state = 'new'").expect("update documents");
+    as_clerk(&runtime, "UPDATE notes SET state = 'new'").expect("");
     assert_eq!(stored(&runtime, "notes", "state = 'new'", "n"), [2]);
-    as_clerk(&runtime, "DELETE FROM notes").expect("delete documents");
+    as_clerk(&runtime, "DELETE FROM notes").expect("");
     assert_eq!(stored(&runtime, "notes", "n > 0", "n"), [1, 3]);
 }
 
@@ -279,26 +262,23 @@ fn key_value_reads_watches_and_deletes_follow_the_policy() {
     ]);
     let entities = EntityUseCases::new(&runtime);
     acting("clerk", || {
-        assert!(entities.get_kv("cache", "secret").expect("get").is_none());
-        assert!(entities.get_kv("cache", "open").expect("get").is_some());
+        assert!(entities.get_kv("cache", "secret").expect("").is_none());
+        assert!(entities.get_kv("cache", "open").expect("").is_some());
         let events = runtime
             .kv_watch_events_since_prefix("cache", "", 0, 100)
-            .expect("watch");
+            .expect("");
         assert!(!events.is_empty());
         assert!(events.iter().all(|event| event.key == "open"));
-        assert!(!entities.delete_kv("cache", "secret").expect("delete"));
+        assert!(!entities.delete_kv("cache", "secret").expect(""));
         assert!(runtime
             .execute_query("KV PUT cache.secret = 'changed'")
             .is_err());
         let removed = runtime
             .execute_query("INVALIDATE TAGS [shared] FROM cache")
-            .expect("invalidate");
+            .expect("");
         assert_eq!(removed.affected_rows, 1);
     });
-    let (value, _) = entities
-        .get_kv("cache", "secret")
-        .expect("get")
-        .expect("the protected key is still there");
+    let (value, _) = entities.get_kv("cache", "secret").expect("").expect("");
     assert_eq!(value, Value::text("a"));
 }
 
@@ -325,25 +305,24 @@ fn queues_vectors_graphs_and_search_follow_the_policy() {
         "CREATE POLICY p ON people USING (id NOT IN (SELECT b_id FROM block))",
         "ALTER TABLE people ENABLE ROW LEVEL SECURITY",
     ]);
-    let length = as_clerk(&runtime, "QUEUE LEN jobs").expect("queue length");
+    let length = as_clerk(&runtime, "QUEUE LEN jobs").expect("");
     assert_eq!(
         length.result.records[0].get("len"),
         Some(&Value::UnsignedInteger(1))
     );
-    let nearest = as_clerk(&runtime, "VECTOR SEARCH spots SIMILAR TO [1.0,0.0] LIMIT 5")
-        .expect("vector search");
+    let nearest = as_clerk(&runtime, "VECTOR SEARCH spots SIMILAR TO [1.0,0.0] LIMIT 5").expect("");
     assert_eq!(nearest.result.records.len(), 1);
     acting("clerk", || {
-        let nodes = runtime.scan_collection("links", None, 10).expect("nodes");
+        let nodes = runtime.scan_collection("links", None, 10).expect("");
         assert_eq!((nodes.total, nodes.items.len()), (1, 1));
         for collections in [None, Some(vec!["people".to_string()])] {
             let found = runtime
                 .search_text("needle".into(), collections, None, None, None, None, false)
-                .expect("text search");
+                .expect("");
             assert_eq!(found.matches.len(), 1);
         }
     });
-    let everything = as_clerk(&runtime, "SELECT * FROM ANY").expect("universal read");
+    let everything = as_clerk(&runtime, "SELECT * FROM ANY").expect("");
     let people = everything
         .result
         .records
@@ -367,7 +346,7 @@ fn a_change_in_the_inner_table_applies_to_the_next_statement() {
     assert_eq!(visible(), [2, 4]);
     root(&runtime, &["INSERT INTO block (b_id) VALUES (2)"]);
     assert_eq!(visible(), [4]);
-    as_clerk(&runtime, "UPDATE items SET val = 1").expect("update");
+    as_clerk(&runtime, "UPDATE items SET val = 1").expect("");
     assert_eq!(stored(&runtime, "items", "val = 1", "id"), [4]);
     root(&runtime, &["DELETE FROM block WHERE b_id = 1"]);
     assert_eq!(visible(), [1, 4]);
@@ -383,9 +362,9 @@ fn each_user_gets_the_result_of_their_own_subquery() {
     ]);
     for (user, ids) in [("ana", vec![1, 2]), ("bob", vec![3]), ("ana", vec![1, 2])] {
         let rows = acting(user, || runtime.execute_query("SELECT id FROM items"));
-        assert_eq!(integers(rows, "id"), ids, "{user}");
+        assert_eq!(integers(rows, "id"), ids);
     }
-    acting("bob", || runtime.execute_query("DELETE FROM items")).expect("delete");
+    acting("bob", || runtime.execute_query("DELETE FROM items")).expect("");
     assert_eq!(stored(&runtime, "items", "id > 0", "id"), [1, 2, 4]);
 }
 
@@ -403,17 +382,12 @@ fn an_empty_block_list_blocks_nothing() {
         root(&runtime, &["DELETE FROM block"]);
         assert_eq!(
             integers(as_clerk(&runtime, "SELECT id FROM items"), "id"),
-            visible,
-            "SELECT: {using}"
+            visible
         );
         as_clerk(&runtime, "UPDATE items SET val = 1").expect(using);
-        assert_eq!(
-            stored(&runtime, "items", "val = 1", "id"),
-            visible,
-            "UPDATE: {using}"
-        );
+        assert_eq!(stored(&runtime, "items", "val = 1", "id"), visible);
         let added = as_clerk(&runtime, "INSERT INTO items (id, val) VALUES (0,0)");
-        assert_eq!(added.is_ok(), !visible.is_empty(), "INSERT: {using}");
+        assert_eq!(added.is_ok(), !visible.is_empty());
     }
 }
 
@@ -440,7 +414,7 @@ fn a_list_without_values_protects_every_row() {
             "DELETE FROM items",
             "INSERT INTO items (id, val) VALUES (8,0)",
         ] {
-            assert!(as_clerk(runtime, sql).is_err(), "{sql}");
+            assert!(as_clerk(runtime, sql).is_err());
         }
         assert_eq!(stored(runtime, "items", "val = 0", "id"), [1, 2, 3, 4]);
     }
@@ -463,7 +437,7 @@ fn a_policy_that_needs_itself_is_an_error() {
             "INSERT INTO items (id, val) VALUES (8,0)",
         ] {
             let error = as_clerk(runtime, sql).expect_err(sql).to_string();
-            assert!(error.contains("infinite recursion"), "{sql}: {error}");
+            assert!(error.contains("infinite recursion"));
         }
         assert_eq!(stored(runtime, "items", "val = 0", "id"), [1, 2, 3, 4]);
     }
@@ -477,7 +451,7 @@ fn a_policy_with_exists_is_refused_when_it_is_created() {
         "NOT EXISTS (SELECT b_id FROM block WHERE block.b_id = items.id)",
     ] {
         let sql = format!("CREATE POLICY p ON items USING ({using})");
-        assert!(runtime.execute_query(&sql).is_err(), "{sql}");
+        assert!(runtime.execute_query(&sql).is_err());
     }
 }
 
@@ -499,10 +473,10 @@ fn a_transaction_sees_its_own_change_to_the_inner_table() {
 
 #[test]
 fn a_stored_policy_with_a_subquery_still_applies_after_a_restart() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let open = || {
         RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("db.rdb")))
-            .expect("runtime")
+            .expect("")
     };
     {
         let runtime = open();
@@ -517,14 +491,14 @@ fn a_stored_policy_with_a_subquery_still_applies_after_a_restart() {
                 "ALTER TABLE items ENABLE ROW LEVEL SECURITY",
             ],
         );
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
     }
     let runtime = open();
     assert_eq!(
         integers(as_clerk(&runtime, "SELECT id FROM items"), "id"),
         [2, 4]
     );
-    as_clerk(&runtime, "DELETE FROM items").expect("delete");
+    as_clerk(&runtime, "DELETE FROM items").expect("");
     assert_eq!(stored(&runtime, "items", "id > 0", "id"), [1, 3]);
 }
 
@@ -535,7 +509,6 @@ fn the_subquery_runs_with_the_permissions_of_the_user() {
         AuthStore, UserId,
     };
     use std::sync::Arc;
-
     let runtime = protected(BLOCKED);
     root(
         &runtime,
@@ -556,20 +529,19 @@ fn the_subquery_runs_with_the_permissions_of_the_user() {
             r#""table:items","table:people","table:plain","table:block""#,
         ),
     ] {
-        store.create_user(user, "p", Role::Write).expect("user");
+        store.create_user(user, "p", Role::Write).expect("");
         let policy = format!(
             r#"{{"id":"{user}","version":1,"statements":[{{"effect":"allow","actions":["select","insert","update","delete"],"resources":["database:*",{tables}]}}]}}"#
         );
         store
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach policy");
+            .expect("");
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
-
     let search = |collections: Option<Vec<String>>| {
         runtime.search_text("needle".into(), collections, None, None, None, None, false)
     };
@@ -583,17 +555,16 @@ fn the_subquery_runs_with_the_permissions_of_the_user() {
         let error = acting("outsider", || runtime.execute_query(sql))
             .expect_err(sql)
             .to_string();
-        assert!(error.contains("block"), "{sql}: {error}");
+        assert!(error.contains("block"));
     }
     acting("outsider", || {
         assert!(search(Some(vec!["people".to_string()])).is_err());
-        let found = search(None).expect("search every collection");
+        let found = search(None).expect("");
         assert_eq!(found.matches.len(), 1);
         assert_eq!(found.matches[0].entity.kind.collection(), "plain");
     });
     assert_eq!(stored(&runtime, "items", "val = 0", "id"), [1, 2, 3, 4]);
-
-    as_clerk(&runtime, "UPDATE items SET val = 1").expect("clerk may read the block list");
+    as_clerk(&runtime, "UPDATE items SET val = 1").expect("");
     assert_eq!(stored(&runtime, "items", "val = 1", "id"), [2, 4]);
 }
 
@@ -620,23 +591,11 @@ fn a_policy_on_an_added_graph_column_shows_only_its_nodes() {
             "SELECT num FROM net WHERE num > 0",
             "SELECT num FROM (SELECT * FROM net) q",
         ] {
-            assert_eq!(
-                integers(as_clerk(&runtime, sql), "num"),
-                visible,
-                "{sql}: {using}"
-            );
+            assert_eq!(integers(as_clerk(&runtime, sql), "num"), visible);
         }
         as_clerk(&runtime, "UPDATE net NODES SET val = 1").expect(using);
-        assert_eq!(
-            stored(&runtime, "net", "val = 1", "num"),
-            visible,
-            "UPDATE: {using}"
-        );
+        assert_eq!(stored(&runtime, "net", "val = 1", "num"), visible);
         as_clerk(&runtime, "DELETE FROM net").expect(using);
-        assert_eq!(
-            stored(&runtime, "net", "num > 0", "num"),
-            hidden,
-            "DELETE: {using}"
-        );
+        assert_eq!(stored(&runtime, "net", "num > 0", "num"), hidden);
     }
 }

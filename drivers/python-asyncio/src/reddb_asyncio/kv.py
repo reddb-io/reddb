@@ -3,14 +3,10 @@
 Implements the SDK Helper Spec ``kv.*`` surface — exact keys, namespaced
 keys (``corpus:version``), object and scalar round-tripping.
 """
-
 from __future__ import annotations
-
 from typing import Any
-
 from .errors import RedDBError
 from .sqlutil import sql_identifier
-
 __all__ = [
     "KvClient",
     "kv_path",
@@ -19,22 +15,17 @@ __all__ = [
     "kv_value_literal",
     "kv_tag_literal",
 ]
-
 class KvClient:
     """KV namespace bound to a single underlying transport."""
-
     def __init__(self, transport: Any, collection: str = "kv_default") -> None:
         self._t = transport
         self.collection = collection
-
     def __call__(self, collection: str) -> "KvClient":
         if not collection:
             raise RedDBError("kv(collection) requires a non-empty collection", code="INVALID_ARGUMENT")
         return KvClient(self._t, collection)
-
     async def set(self, key: str, value: Any, **opts: Any) -> dict[str, Any]:
         return await self.put(key, value, **opts)
-
     async def put(self, key: str, value: Any, **opts: Any) -> dict[str, Any]:
         collection = opts.pop("collection", self.collection)
         tags = opts.pop("tags", None) or []
@@ -50,7 +41,6 @@ class KvClient:
             f"{expire}{tag_clause}"
         )
         return await self._t.query(sql)
-
     async def get(self, key: str, **opts: Any) -> Any:
         collection = opts.pop("collection", self.collection)
         result = await self._t.query(f"KV GET {kv_path(collection, key)}")
@@ -58,14 +48,11 @@ class KvClient:
         if not rows:
             return None
         return rows[0].get("value")
-
     async def get_many(self, keys: list[str], **opts: Any) -> list[Any]:
         return [await self.get(key, **opts) for key in keys]
-
     async def exists(self, key: str, **opts: Any) -> dict[str, bool]:
         value = await self.get(key, **opts)
         return {"exists": value is not None}
-
     async def delete(self, key: str, **opts: Any) -> dict[str, int]:
         collection = opts.pop("collection", self.collection)
         result = await self._t.query(f"KV DELETE {kv_path(collection, key)}")
@@ -77,7 +64,6 @@ class KvClient:
                 or 0
             )
         return {"affected": affected}
-
     async def list(self, **opts: Any) -> dict[str, list[dict[str, Any]]]:
         collection = opts.pop("collection", self.collection)
         limit = opts.pop("limit", 100)
@@ -97,7 +83,6 @@ class KvClient:
             prefix_str = str(prefix)
             rows = [r for r in rows if str(r.get("key", "")).startswith(prefix_str)]
         return {"items": rows}
-
     async def invalidate_tags(self, tags: list[str], **opts: Any) -> int:
         collection = opts.pop("collection", self.collection)
         sql = (
@@ -110,7 +95,6 @@ class KvClient:
         if rows:
             return int(rows[0].get("invalidated", 0))
         return int(result.get("affected", 0)) if isinstance(result, dict) else 0
-
     def watch(self, key: str, **opts: Any):
         collection = opts.pop("collection", self.collection)
         if not hasattr(self._t, "kv_watch"):
@@ -119,7 +103,6 @@ class KvClient:
                 code="UNSUPPORTED_TRANSPORT",
             )
         return self._t.kv_watch(key, collection=collection, **opts)
-
     def watch_prefix(self, prefix: str, **opts: Any):
         collection = opts.pop("collection", self.collection)
         if not hasattr(self._t, "kv_watch_prefix"):
@@ -128,10 +111,8 @@ class KvClient:
                 code="UNSUPPORTED_TRANSPORT",
             )
         return self._t.kv_watch_prefix(prefix, collection=collection, **opts)
-
 def kv_path(collection: str, key: str) -> str:
     return f"{kv_identifier(collection)}.{kv_key_segment(key)}"
-
 def kv_identifier(value: Any) -> str:
     ident = str(value)
     bad = [ch for ch in ident if not (ch.isalnum() or ch == "_")]
@@ -141,13 +122,11 @@ def kv_identifier(value: Any) -> str:
             code="INVALID_KV_KEY",
         )
     return ident
-
 def kv_key_segment(value: Any) -> str:
     key = str(value)
     if key and all(ch.isalnum() or ch == "_" for ch in key):
         return key
     return "'" + key.replace("\\", "\\\\").replace("'", "''") + "'"
-
 def kv_value_literal(value: Any) -> str:
     if value is None:
         return "NULL"
@@ -157,13 +136,10 @@ def kv_value_literal(value: Any) -> str:
         return str(value)
     if isinstance(value, (dict, list, tuple)):
         import json as _json
-
         return "'" + _json.dumps(value, separators=(",", ":")).replace("\\", "\\\\").replace("'", "''") + "'"
     return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
-
 def kv_tag_literal(value: Any) -> str:
     return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
-
 def _rows(result: Any) -> list[dict[str, Any]]:
     if not isinstance(result, dict):
         return []

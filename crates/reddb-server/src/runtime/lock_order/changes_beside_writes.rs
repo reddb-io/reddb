@@ -165,10 +165,10 @@ fn view(runtime: &RedDBRuntime, n: u64) {
 fn run(cases: &[Case]) {
     for case in cases {
         let name = case.name;
-        let directory = tempfile::tempdir().expect("directory");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("d.rdb"))
             .with_durability_mode(crate::api::DurabilityMode::WalDurableGrouped);
-        let runtime = RedDBRuntime::with_options(options).expect("open");
+        let runtime = RedDBRuntime::with_options(options).expect("");
         let execute = move |runtime: &RedDBRuntime, statements: &str| {
             for statement in statements.split(';').filter(|text| !text.is_empty()) {
                 let done = runtime.execute_query(statement);
@@ -206,7 +206,7 @@ fn run(cases: &[Case]) {
                     &runtime,
                     &format!("INSERT INTO other (id) VALUES ({round})"),
                 );
-                finished.send(()).expect("round");
+                finished.send(()).expect("");
             }
         });
         for round in 0..ROUNDS {
@@ -223,7 +223,7 @@ fn run(cases: &[Case]) {
         for writer in writers {
             writer.join().expect(name);
         }
-        assert!(writes.load(Relaxed) > 0, "{name}");
+        assert!(writes.load(Relaxed) > 0);
     }
 }
 
@@ -345,17 +345,15 @@ fn keys_nodes_and_vectors() {
 
 #[test]
 fn a_transaction_creates_a_collection_beside_another_write() {
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let options = RedDBOptions::persistent(directory.path().join("d.rdb"));
-    let runtime = RedDBRuntime::with_options(options).expect("open");
+    let runtime = RedDBRuntime::with_options(options).expect("");
     let (start, started) = mpsc::channel();
     let other = {
         let runtime = runtime.clone();
         std::thread::spawn(move || {
-            started.recv().expect("start");
-            runtime
-                .execute_query("KV PUT first.k = 1")
-                .expect("first write");
+            started.recv().expect("");
+            runtime.exec("KV PUT first.k = 1");
         })
     };
     let (finished, done) = mpsc::channel();
@@ -364,7 +362,7 @@ fn a_transaction_creates_a_collection_beside_another_write() {
         let _held = locks.lock();
         let store = runtime.db().store();
         let _store = store.vault_publication_lock.lock();
-        start.send(()).expect("start");
+        start.send(()).expect("");
         std::thread::sleep(Duration::from_millis(300));
         KvAtomicOps::new(&runtime)
             .set_holding_key(
@@ -377,14 +375,14 @@ fn a_transaction_creates_a_collection_beside_another_write() {
                 false,
                 Vec::new(),
             )
-            .expect("write of the transaction");
-        finished.send(()).expect("end");
+            .expect("");
+        finished.send(()).expect("");
     });
     if done.recv_timeout(Duration::from_secs(60)) == Err(mpsc::RecvTimeoutError::Timeout) {
         panic!("the server stopped");
     }
-    transaction.join().expect("transaction");
-    other.join().expect("other write");
+    transaction.join().expect("");
+    other.join().expect("");
 }
 
 #[test]
@@ -473,10 +471,10 @@ fn views_defined_twice_at_once() {
         "SELECT id FROM base WHERE EXISTS (SELECT 1 FROM e WHERE e.id = base.id)",
         "SELECT id FROM d",
     ];
-    let directory = tempfile::tempdir().expect("directory");
+    let directory = tempfile::tempdir().expect("");
     let runtime =
         RedDBRuntime::with_options(RedDBOptions::persistent(directory.path().join("views.rdb")))
-            .expect("open");
+            .expect("");
     sql(
         &runtime,
         "CREATE TABLE base (id INT, v TEXT);INSERT INTO base (id, v) VALUES (1, 'x'), (2, 'y')",
@@ -499,7 +497,7 @@ fn views_defined_twice_at_once() {
                     done += u64::from(runtime.execute_query(statement).is_ok());
                     longest = longest.max(asked.elapsed());
                 }
-                finished.send(()).expect("the end of a client");
+                finished.send(()).expect("");
                 (done, longest)
             })
         })
@@ -507,16 +505,12 @@ fn views_defined_twice_at_once() {
     drop(finished);
     for _ in &threads {
         let answer = clients.recv_timeout(Duration::from_secs(60));
-        assert_ne!(
-            answer,
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "the server stopped"
-        );
+        assert_ne!(answer, Err(mpsc::RecvTimeoutError::Timeout));
     }
     for (client, thread) in threads.into_iter().enumerate() {
-        let (done, longest) = thread.join().expect("client");
+        let (done, longest) = thread.join().expect("");
         println!("client {client}: {done} statements, longest {longest:?}");
-        assert!(done > 0, "client {client}");
+        assert!(done > 0);
     }
 }
 
@@ -524,16 +518,15 @@ fn views_defined_twice_at_once() {
 fn a_waiting_definition_costs_short_reads_a_tenth() {
     use crate::runtime::lock_manager::LockMode;
     use crate::runtime::locking::{LockerGuard, Resource};
-
-    let runtime = RedDBRuntime::in_memory().expect("open");
+    let runtime = RedDBRuntime::mem();
     for name in ["p", "q"] {
         let create = format!("CREATE TABLE {name} (id INT PRIMARY KEY, v INT)");
-        runtime.execute_query(&create).expect("table");
+        runtime.exec(&create);
     }
     let mut long_read = LockerGuard::new(runtime.inner.lock_manager.clone());
     long_read
         .acquire(Resource::Collection("p".into()), LockMode::IntentShared)
-        .expect("the long read");
+        .expect("");
     std::thread::scope(|scope| {
         let runtime = &runtime;
         let define = scope.spawn(|| runtime.execute_query("ALTER TABLE p ADD COLUMN w INT"));
@@ -550,26 +543,23 @@ fn a_waiting_definition_costs_short_reads_a_tenth() {
                     let mut done = 0u64;
                     while std::time::Instant::now() < end {
                         let read = format!("SELECT v FROM {name} WHERE {column} = {done}");
-                        runtime.execute_query(&read).expect("read");
+                        runtime.exec(&read);
                         done += 1;
                     }
                     done
                 })
             });
-            let reads = reads.map(|thread| thread.join().expect("reads"));
+            let reads = reads.map(|thread| thread.join().expect(""));
             let waited = runtime.inner.lock_manager.stats().waited - waited;
             counted.push((column, reads, waited, start.elapsed().as_secs()));
         }
-        assert!(!define.is_finished(), "the definition did not wait");
+        assert!(!define.is_finished());
         drop(long_read);
-        define.join().expect("definition").expect("definition");
+        define.join().expect("").expect("");
         for (column, [same, other], waited, seconds) in counted {
             println!("by {column}: {same} reads of the same table, {other} of another one in 2 s, {waited} held back");
-            assert!(
-                waited <= seconds + 1,
-                "{column}: {waited} reads in {seconds} s"
-            );
-            assert!(same * 4 > other, "{column}: {same} of {other} reads");
+            assert!(waited <= seconds + 1);
+            assert!(same * 4 > other);
         }
     });
 }

@@ -4,11 +4,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-
 const root = path.resolve(import.meta.dirname, "..");
 const pin = fs.readFileSync(path.join(root, "rust-toolchain.toml"), "utf8")
   .match(/^channel\s*=\s*"([^"]+)"/m)[1];
-
 function fixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "reddb-build-contract-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -50,7 +48,6 @@ process.exit(Number(process.env.FAKE_EXIT || 0));
     "REDDB_FAST_TESTS", "REDDB_FAST_EXTRA_TESTS", "REDDB_FAST_VERBOSE"]) delete env[key];
   return { dir, env, log };
 }
-
 function run(f, script, args = [], extraEnv = {}) {
   const result = spawnSync("bash", [path.join(f.dir, "scripts", script), ...args], {
     cwd: f.dir, env: { ...f.env, ...extraEnv }, encoding: "utf8", timeout: 60_000,
@@ -58,7 +55,6 @@ function run(f, script, args = [], extraEnv = {}) {
   assert.equal(result.status, 0, result.stderr);
   return fs.readFileSync(f.log, "utf8").trim().split("\n").map(JSON.parse);
 }
-
 test("wrapper respects profile incremental settings and defaults to the project pin and two jobs", (t) => {
   const f = fixture(t);
   const [call] = run(f, "cargo-fast.sh", ["build", "--profile", "release-static"], {
@@ -70,7 +66,6 @@ test("wrapper respects profile incremental settings and defaults to the project 
   assert.equal(call.nextestThreads, "2");
   assert.equal(call.incremental, undefined);
 });
-
 test("explicit compiler, job and incremental choices remain available", (t) => {
   const f = fixture(t);
   const [call] = run(f, "cargo-fast.sh", ["+nightly", "check", "--jobs", "1"], {
@@ -87,7 +82,6 @@ test("explicit compiler, job and incremental choices remain available", (t) => {
   assert.equal(call.nextestThreads, "4");
   assert.deepEqual(call.args, ["+nightly", "check", "--jobs", "1"]);
 });
-
 test("fast lane reuses its target, includes engine unit tests and builds the smoke client", (t) => {
   const f = fixture(t);
   const calls = run(f, "test-fast.sh");
@@ -115,7 +109,6 @@ test("fast lane reuses its target, includes engine unit tests and builds the smo
     "e2e_concurrent_writes::twenty_threads_five_collections_do_not_deadlock",
   ]);
 });
-
 test("explicit fast target and legacy target-only selection are preserved", (t) => {
   const f = fixture(t);
   const target = path.join(f.dir, "custom-target");
@@ -126,7 +119,6 @@ test("explicit fast target and legacy target-only selection are preserved", (t) 
   assert(calls.every((call) => call.target === target));
   assert.deepEqual(calls[2].args, ["test", "--quiet", "--locked", "--test", "grouped_sql_core"]);
 });
-
 test("an isolated fast target remains opt-in", (t) => {
   const f = fixture(t);
   const calls = run(f, "test-fast.sh", [], {
@@ -135,7 +127,6 @@ test("an isolated fast target remains opt-in", (t) => {
   const target = path.join(f.env.CARGO_TARGET_DIR, "test-fast");
   assert(calls.every((call) => path.normalize(call.target) === target));
 });
-
 test("independent target directories share one host build lease", async (t) => {
   if (spawnSync("flock", ["--version"]).status !== 0) return t.skip("flock unavailable");
   const f = fixture(t);
@@ -154,7 +145,6 @@ test("independent target directories share one host build lease", async (t) => {
   assert.equal(calls.length, 2);
   assert(calls[1].start >= calls[0].end, "Cargo processes overlapped across targets");
 });
-
 test("Cargo failures propagate through the lease", (t) => {
   const f = fixture(t);
   const result = spawnSync("bash", [path.join(f.dir, "scripts/cargo-fast.sh"), "check"], {
@@ -162,7 +152,6 @@ test("Cargo failures propagate through the lease", (t) => {
   });
   assert.equal(result.status, 42);
 });
-
 test("cargo run arguments do not accidentally acquire the build lease", async (t) => {
   if (spawnSync("flock", ["--version"]).status !== 0) return t.skip("flock unavailable");
   const f = fixture(t);
@@ -178,7 +167,6 @@ test("cargo run arguments do not accidentally acquire the build lease", async (t
   });
   assert.equal(result.status, 0, "long-lived run would wait for/hold the build lease");
 });
-
 test("curated modules exist and test files have one harness owner", () => {
   const manifest = fs.readFileSync(path.join(root, "Cargo.toml"), "utf8");
   const targets = new Map([...manifest.matchAll(/\[\[test\]\]\s*name\s*=\s*"([^"]+)"\s*path\s*=\s*"([^"]+)"/g)]

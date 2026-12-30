@@ -17,11 +17,9 @@ impl Var {
             name: Arc::from(name),
         }
     }
-
     pub fn name(&self) -> &str {
         &self.name
     }
-
     pub fn is_anonymous(&self) -> bool {
         self.name.starts_with('_')
     }
@@ -59,14 +57,12 @@ impl Value {
             _ => None,
         }
     }
-
     pub fn as_integer(&self) -> Option<i64> {
         match self {
             Value::Integer(i) => Some(*i),
             _ => None,
         }
     }
-
     pub fn as_float(&self) -> Option<f64> {
         match self {
             Value::Float(f) => Some(*f),
@@ -74,11 +70,9 @@ impl Value {
             _ => None,
         }
     }
-
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
-
     pub fn to_json(&self) -> JsonValue {
         match self {
             Value::Node(id) => json!({ "type": "node", "id": id }),
@@ -179,7 +173,6 @@ impl Binding {
             parent: None,
         }
     }
-
     pub fn one(var: Var, value: Value) -> Self {
         let mut bindings = HashMap::new();
         bindings.insert(var, value);
@@ -188,7 +181,6 @@ impl Binding {
             parent: None,
         }
     }
-
     pub fn two(var1: Var, val1: Value, var2: Var, val2: Value) -> Self {
         let mut bindings = HashMap::new();
         bindings.insert(var1, val1);
@@ -198,20 +190,17 @@ impl Binding {
             parent: None,
         }
     }
-
     pub fn with_parent(self, parent: Arc<Binding>) -> Self {
         Self {
             bindings: self.bindings,
             parent: Some(parent),
         }
     }
-
     pub fn get(&self, var: &Var) -> Option<&Value> {
         self.bindings
             .get(var)
             .or_else(|| self.parent.as_ref().and_then(|p| p.get(var)))
     }
-
     pub fn contains(&self, var: &Var) -> bool {
         self.bindings.contains_key(var)
             || self
@@ -220,11 +209,9 @@ impl Binding {
                 .map(|p| p.contains(var))
                 .unwrap_or(false)
     }
-
     pub fn vars(&self) -> impl Iterator<Item = &Var> {
         self.bindings.keys()
     }
-
     pub fn all_vars(&self) -> Vec<&Var> {
         let mut vars: Vec<&Var> = self.bindings.keys().collect();
         if let Some(ref parent) = self.parent {
@@ -236,18 +223,14 @@ impl Binding {
         }
         vars
     }
-
     pub fn size(&self) -> usize {
         self.bindings.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty() && self.parent.as_ref().map(|p| p.is_empty()).unwrap_or(true)
     }
-
     pub fn merge(&self, other: &Binding) -> Option<Binding> {
         let mut merged = self.bindings.clone();
-
         for (var, value) in &other.bindings {
             if let Some(existing) = self.get(var) {
                 if existing != value {
@@ -257,13 +240,11 @@ impl Binding {
                 merged.insert(var.clone(), value.clone());
             }
         }
-
         Some(Binding {
             bindings: merged,
             parent: self.parent.clone(),
         })
     }
-
     pub fn project(&self, vars: &[Var]) -> Binding {
         let mut projected = HashMap::new();
         for var in vars {
@@ -276,7 +257,6 @@ impl Binding {
             parent: None,
         }
     }
-
     pub fn extend(&self, var: Var, value: Value) -> Binding {
         let mut bindings = self.bindings.clone();
         bindings.insert(var, value);
@@ -285,7 +265,6 @@ impl Binding {
             parent: self.parent.clone(),
         }
     }
-
     pub fn to_map(&self) -> HashMap<String, Value> {
         let mut map = HashMap::new();
         if let Some(ref parent) = self.parent {
@@ -298,7 +277,6 @@ impl Binding {
         }
         map
     }
-
     pub fn to_json(&self) -> JsonValue {
         let map: JsonMap<String, JsonValue> = self
             .to_map()
@@ -348,33 +326,27 @@ impl BindingBuilder {
             parent: None,
         }
     }
-
     pub fn from(binding: &Binding) -> Self {
         Self {
             bindings: binding.bindings.clone(),
             parent: binding.parent.clone(),
         }
     }
-
     pub fn parent(mut self, parent: Arc<Binding>) -> Self {
         self.parent = Some(parent);
         self
     }
-
     pub fn add(mut self, var: Var, value: Value) -> Self {
         self.bindings.insert(var, value);
         self
     }
-
     pub fn add_named(self, name: &str, value: Value) -> Self {
         self.add(Var::from(name), value)
     }
-
     pub fn remove(mut self, var: &Var) -> Self {
         self.bindings.remove(var);
         self
     }
-
     pub fn build(self) -> Binding {
         Binding {
             bindings: self.bindings,
@@ -392,31 +364,26 @@ impl Default for BindingBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn test_var() {
         let v = Var::new("x");
         assert_eq!(v.name(), "x");
         assert!(!v.is_anonymous());
-
         let anon = Var::new("_g1");
         assert!(anon.is_anonymous());
     }
-
     #[test]
     fn test_var_from_string() {
         let v1 = Var::from("x");
         let v2 = Var::from("?x");
         assert_eq!(v1, v2);
     }
-
     #[test]
     fn test_binding_empty() {
         let b = Binding::empty();
         assert!(b.is_empty());
         assert_eq!(b.size(), 0);
     }
-
     #[test]
     fn test_binding_one() {
         let b = Binding::one(Var::new("x"), Value::Integer(42));
@@ -425,7 +392,6 @@ mod tests {
         assert!(b.contains(&Var::new("x")));
         assert_eq!(b.get(&Var::new("x")), Some(&Value::Integer(42)));
     }
-
     #[test]
     fn test_binding_parent() {
         let parent = Arc::new(Binding::one(Var::new("x"), Value::Integer(1)));
@@ -434,35 +400,28 @@ mod tests {
         assert!(child.contains(&Var::new("y")));
         assert_eq!(child.size(), 1);
     }
-
     #[test]
     fn test_binding_merge() {
         let b1 = Binding::one(Var::new("x"), Value::Integer(1));
         let b2 = Binding::one(Var::new("y"), Value::Integer(2));
-
         let merged = b1.merge(&b2).unwrap();
         assert!(merged.contains(&Var::new("x")));
         assert!(merged.contains(&Var::new("y")));
     }
-
     #[test]
     fn test_binding_merge_conflict() {
         let b1 = Binding::one(Var::new("x"), Value::Integer(1));
         let b2 = Binding::one(Var::new("x"), Value::Integer(2));
-
         let merged = b1.merge(&b2);
         assert!(merged.is_none());
     }
-
     #[test]
     fn test_binding_merge_same_value() {
         let b1 = Binding::one(Var::new("x"), Value::Integer(1));
         let b2 = Binding::one(Var::new("x"), Value::Integer(1));
-
         let merged = b1.merge(&b2).unwrap();
         assert_eq!(merged.get(&Var::new("x")), Some(&Value::Integer(1)));
     }
-
     #[test]
     fn test_binding_project() {
         let b = Binding::two(
@@ -471,39 +430,30 @@ mod tests {
             Var::new("y"),
             Value::Integer(2),
         );
-
         let projected = b.project(&[Var::new("x")]);
         assert!(projected.contains(&Var::new("x")));
         assert!(!projected.contains(&Var::new("y")));
     }
-
     #[test]
     fn test_binding_extend() {
         let b = Binding::one(Var::new("x"), Value::Integer(1));
         let extended = b.extend(Var::new("y"), Value::Integer(2));
-
         assert!(extended.contains(&Var::new("x")));
         assert!(extended.contains(&Var::new("y")));
     }
-
     #[test]
     fn test_binding_builder() {
         let b = BindingBuilder::new()
             .add_named("x", Value::Integer(1))
-            .add_named("y", Value::String("hello".to_string()))
+            .add_named("y", Value::String("hello".into()))
             .build();
-
         assert_eq!(b.size(), 2);
         assert_eq!(b.get(&Var::new("x")), Some(&Value::Integer(1)));
     }
-
     #[test]
     fn test_value_display() {
         assert_eq!(format!("{}", Value::Integer(42)), "42");
-        assert_eq!(
-            format!("{}", Value::String("hello".to_string())),
-            "\"hello\""
-        );
+        assert_eq!(format!("{}", Value::String("hello".into())), "\"hello\"");
         assert_eq!(format!("{}", Value::Null), "NULL");
     }
 }

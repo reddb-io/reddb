@@ -110,7 +110,6 @@ pub fn verify_chain(blocks: &[Block]) -> VerifyReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn make_block(height: u64, prev: [u8; 32], payload: &[u8]) -> Block {
         let ts = 1_700_000_000_000 + height;
         let hash = compute_block_hash(&prev, height, ts, payload, None);
@@ -123,7 +122,6 @@ mod tests {
             hash,
         }
     }
-
     fn build_chain(n: u64) -> Vec<Block> {
         let mut out = Vec::new();
         let mut prev = GENESIS_PREV_HASH;
@@ -135,12 +133,10 @@ mod tests {
         }
         out
     }
-
     #[test]
     fn genesis_prev_hash_is_zero() {
         assert_eq!(GENESIS_PREV_HASH, [0u8; 32]);
     }
-
     #[test]
     fn five_block_chain_verifies_ok() {
         let chain = build_chain(5);
@@ -149,7 +145,6 @@ mod tests {
         assert_eq!(chain[0].prev_hash, GENESIS_PREV_HASH);
         assert_eq!(chain[4].block_height, 4);
     }
-
     #[test]
     fn corrupting_block_two_payload_is_reported() {
         let mut chain = build_chain(5);
@@ -158,10 +153,9 @@ mod tests {
             VerifyReport::Inconsistent { block_height, .. } => {
                 assert_eq!(block_height, 2);
             }
-            VerifyReport::Ok => panic!("tampered chain reported Ok"),
+            VerifyReport::Ok => panic!(),
         }
     }
-
     #[test]
     fn corrupting_prev_hash_breaks_chain() {
         let mut chain = build_chain(3);
@@ -181,10 +175,9 @@ mod tests {
                 assert_eq!(block_height, 1);
                 assert!(reason.contains("prev_hash"));
             }
-            VerifyReport::Ok => panic!("broken linkage reported Ok"),
+            VerifyReport::Ok => panic!(),
         }
     }
-
     #[test]
     fn signed_field_inclusion_changes_hash() {
         let prev = GENESIS_PREV_HASH;
@@ -202,7 +195,6 @@ mod tests {
         );
         assert_ne!(unsigned, signed);
     }
-
     #[test]
     fn empty_payload_signed_vs_unsigned_disambiguates() {
         let prev = GENESIS_PREV_HASH;
@@ -225,7 +217,6 @@ mod tests {
         let unsigned = compute_block_hash(&prev, 7, 42, &spoof_payload, None);
         assert_ne!(signed, unsigned);
     }
-
     #[test]
     fn conflict_retry_display() {
         let err = BlockchainError::ConflictRetry {

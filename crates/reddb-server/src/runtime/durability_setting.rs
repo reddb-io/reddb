@@ -17,9 +17,7 @@ pub(super) fn parse(value: &Value) -> RedDBResult<Mode> {
         other => other.to_string(),
     };
     DurabilityMode::parse_spec(&raw).ok_or_else(|| {
-        RedDBError::Query(format!(
-            "invalid durability.mode '{raw}': expected strict, sync, async, everysec, or async_window(<ms>)"
-        ))
+        crate::err!(Query, "invalid durability.mode '{raw}': expected strict, sync, async, everysec, or async_window(<ms>)")
     })
 }
 
@@ -48,7 +46,6 @@ impl RedDBRuntime {
             .set_live_durability(mode, window_ms)
             .map_err(RedDBError::from)
     }
-
     pub(super) fn use_saved_durability(&self) -> RedDBResult<()> {
         let db = self.inner.db.snapshot();
         let options = db.options();

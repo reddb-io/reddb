@@ -7,10 +7,7 @@ fn assert_kind_results(manager: &SegmentManager, expected_live: &[EntityId]) {
         .map(|item| item.id)
         .collect();
     live.sort_unstable();
-    assert_eq!(
-        live, expected_live,
-        "the full scan must retain every surviving item"
-    );
+    assert_eq!(live, expected_live);
     for kind in ["table", "vector", "graph_node", "graph_edge", "unknown"] {
         let mut expected: Vec<_> = manager
             .query_all(|item| item.kind.storage_type() == kind)
@@ -18,14 +15,11 @@ fn assert_kind_results(manager: &SegmentManager, expected_live: &[EntityId]) {
             .map(|item| item.id)
             .collect();
         let result = manager.get_by_kind(kind);
-        assert!(
-            result.iter().all(|item| item.kind.storage_type() == kind),
-            "kind lookup returned another type for {kind}"
-        );
+        assert!(result.iter().all(|item| item.kind.storage_type() == kind));
         let mut actual: Vec<_> = result.into_iter().map(|item| item.id).collect();
         expected.sort_unstable();
         actual.sort_unstable();
-        assert_eq!(actual, expected, "missing or duplicated items for {kind}");
+        assert_eq!(actual, expected);
     }
 }
 
@@ -40,15 +34,12 @@ fn mixed_bulk_lifecycle(hashmap_first: bool, gap: bool) {
             },
         );
         let mut expected_live = Vec::new();
-        assert!(manager
-            .bulk_insert(Vec::new())
-            .expect("empty bulk")
-            .is_empty());
+        assert!(manager.bulk_insert(Vec::new()).expect("").is_empty());
         if hashmap_first {
             let id = manager.next_entity_id();
             manager
                 .insert(UnifiedEntity::vector(id, "mixed", vec![1.0]))
-                .expect("seed hashmap storage");
+                .expect("");
             expected_live.push(id);
         }
         for batch in 0..2 {
@@ -77,20 +68,20 @@ fn mixed_bulk_lifecycle(hashmap_first: bool, gap: bool) {
                 }
                 item.id = manager.next_entity_id();
             }
-            let ids = manager.bulk_insert(items).expect("mixed bulk");
+            let ids = manager.bulk_insert(items).expect("");
             expected_live.extend(&ids);
             for id in &ids {
-                assert_eq!(manager.get(*id).expect("point lookup").id, *id);
+                assert_eq!(manager.get(*id).expect("").id, *id);
             }
             assert_kind_results(&manager, &expected_live);
-            manager.force_seal().expect("seal mixed segment");
+            manager.force_seal().expect("");
             assert_kind_results(&manager, &expected_live);
-            assert!(manager.delete(ids[batch]).expect("delete sealed item"));
+            assert!(manager.delete(ids[batch]).expect(""));
             expected_live.retain(|id| *id != ids[batch]);
             assert_kind_results(&manager, &expected_live);
         }
         for _ in 0..32 {
-            manager.run_maintenance().expect("consolidation tick");
+            manager.run_maintenance().expect("");
             assert_kind_results(&manager, &expected_live);
             if manager.stats().consolidation.runs_completed > 0 {
                 break;

@@ -16,7 +16,6 @@ pub(super) fn tables_snapshot(
     let store = runtime.db().store();
     let db = runtime.db();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
-
     Ok(snapshot
         .collections
         .into_iter()
@@ -79,7 +78,6 @@ pub(super) fn documents_snapshot(
     );
     let store = runtime.db().store();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
-
     snapshot
         .collections
         .into_iter()
@@ -132,7 +130,6 @@ pub(super) fn kv_snapshot(
     let store = runtime.db().store();
     let db = runtime.db();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
-
     Ok(snapshot
         .collections
         .into_iter()
@@ -211,7 +208,6 @@ pub(super) fn vectors_snapshot(
     );
     let store = runtime.db().store();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
-
     Ok(snapshot
         .collections
         .into_iter()
@@ -280,7 +276,6 @@ pub(super) fn timeseries_snapshot(
     let db = runtime.db();
     let registry = db.hypertables();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
-
     snapshot
         .collections
         .into_iter()
@@ -448,10 +443,8 @@ pub(super) fn hypertable_chunks_snapshot(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-
     let mut hypertables = registry.names();
     hypertables.sort();
-
     let mut rows: Vec<UnifiedRecord> = Vec::new();
     for name in hypertables {
         if !collection_is_visible(&name, visible_collections)
@@ -526,7 +519,6 @@ pub(super) fn timeseries_writes_snapshot(
     query: &TableQuery,
 ) -> Vec<UnifiedRecord> {
     const BUCKET_SIZES_MS: [u64; 3] = [60_000, 300_000, 600_000];
-
     let schema = Arc::new(
         TIMESERIES_WRITES_COLUMNS
             .iter()
@@ -535,13 +527,11 @@ pub(super) fn timeseries_writes_snapshot(
     );
     let collection_filter = extract_text_eq(query, "collection");
     let bucket_filter = extract_uint_eq(query, "bucket_size_ms");
-
     let db = runtime.db();
     let store = db.store();
     let registry = db.hypertables();
     let mut hypertables = registry.names();
     hypertables.sort();
-
     let mut rows: Vec<UnifiedRecord> = Vec::new();
     for name in hypertables {
         if let Some(want) = collection_filter.as_deref() {
@@ -605,7 +595,6 @@ pub(super) fn timeseries_writes_snapshot(
                 a
             },
         );
-
         for ((bucket_size_ms, bucket_start_ms), events_count) in buckets {
             rows.push(UnifiedRecord::with_schema(
                 Arc::clone(&schema),
@@ -666,7 +655,6 @@ pub(super) fn graphs_snapshot(
     );
     let store = runtime.db().store();
     let internal_registry = InternalCollectionRegistry::from_store(store.as_ref())?;
-
     snapshot
         .collections
         .into_iter()

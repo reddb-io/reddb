@@ -2,19 +2,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
-
 const repoRoot = path.resolve(import.meta.dirname, "..");
-
 function read(relativePath) {
   return fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
 }
-
 test("performance wins documentation is tied to reproducible benchmark evidence", () => {
   const wins = read("docs/legacy/perf/wins.md");
   const whenNot = read("docs/legacy/perf/when-not-reddb.md");
   const readme = read("README.md");
   const jsGuide = read("docs/legacy/guides/javascript-typescript-driver.md");
-
   assert.match(wins, /BenchConfigSchema/);
   assert.match(wins, /OFFICIAL_PROFILE =\s+standard/);
   assert.match(wins, /rdb-benchmark\/benchmarks\/history\.jsonl/);
@@ -23,7 +19,6 @@ test("performance wins documentation is tied to reproducible benchmark evidence"
   assert.match(wins, /sess-\d{14}-\d+/);
   assert.match(wins, /typed_insert/);
   assert.match(wins, /disk_usage/);
-
   assert.match(whenNot, /make duel-official/);
   assert.match(whenNot, /#157/);
   assert.match(whenNot, /#159/);
@@ -31,13 +26,11 @@ test("performance wins documentation is tied to reproducible benchmark evidence"
   assert.match(readme, /docs\/legacy\/perf\/wins\.md/);
   assert.match(jsGuide, /docs\/perf\/wins\.md/);
 });
-
 test("red schema reference is aligned with public introspection coverage", () => {
   const reference = read("docs/legacy/reference/red-schema.md");
   const docsIndex = read("docs/legacy/README.md");
   const e2e = read("tests/e2e_red_schema.rs");
   const conformance = read("crates/reddb-server/tests/conformance/show_collections.toml");
-
   for (const relation of [
     "red.collections",
     "red.columns",
@@ -48,7 +41,6 @@ test("red schema reference is aligned with public introspection coverage", () =>
   ]) {
     assert.match(reference, new RegExp(`## \`${relation}\``));
   }
-
   for (const command of [
     "SHOW COLLECTIONS",
     "SHOW SCHEMA <collection>",
@@ -59,7 +51,6 @@ test("red schema reference is aligned with public introspection coverage", () =>
   ]) {
     assert.match(reference, new RegExp(command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   }
-
   assert.match(reference, /All documented columns are stable since RedDB 0\.1/);
   assert.match(reference, /ADR 0010/);
   assert.match(reference, /ADR 0011/);

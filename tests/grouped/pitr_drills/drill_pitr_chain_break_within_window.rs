@@ -70,24 +70,20 @@ fn pitr_within_window_fails_closed_on_chain_break_in_a_covered_segment() {
             .collect();
         let m = archive_change_records(&LocalBackend, &wal_prefix, &records, prev.clone())
             .unwrap()
-            .expect("archived");
+            .expect("");
         prev = m.sha256.clone();
         metas.push(m);
     }
     let mut bad = load_wal_segment_manifest(&LocalBackend, &metas[2].key)
         .unwrap()
-        .expect("seg 3 sidecar");
+        .expect("");
     bad.prev_hash = Some("00".repeat(32));
     publish_wal_segment_manifest(&LocalBackend, &bad).unwrap();
-
     let recovery = PointInTimeRecovery::new(Arc::new(LocalBackend), snapshot_prefix, wal_prefix);
     let err = recovery
         .restore_to(1100, &restore_path)
         .expect_err("chain corruption inside the target window must fail closed");
     let msg = err.to_string().to_lowercase();
-    assert!(
-        msg.contains("chain"),
-        "error must point at the chain break; got: {msg}"
-    );
+    assert!(msg.contains("chain"));
     if restore_path.exists() {}
 }

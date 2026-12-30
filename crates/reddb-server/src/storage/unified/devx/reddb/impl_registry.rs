@@ -1,4 +1,9 @@
 use super::*;
+use crate::physical::CollectionContract;
+use crate::physical::{PhysicalHypertable, PhysicalHypertableChunk, PhysicalTreeDefinition};
+use crate::storage::timeseries::HypertableSpec;
+use crate::storage::{DeployProfile, StoragePackaging};
+use std::collections::HashMap;
 
 impl RedDB {
     pub(crate) fn read_column_block_page(
@@ -34,28 +39,25 @@ impl RedDB {
         }
         Ok(Some(out))
     }
-
-    pub fn tree_definitions(&self) -> Vec<crate::physical::PhysicalTreeDefinition> {
+    pub fn tree_definitions(&self) -> Vec<PhysicalTreeDefinition> {
         self.physical_metadata()
             .map(|metadata| metadata.tree_definitions)
             .unwrap_or_default()
     }
-
     pub fn tree_definitions_named(
         &self,
         collection: &str,
         name: &str,
-    ) -> Vec<crate::physical::PhysicalTreeDefinition> {
+    ) -> Vec<PhysicalTreeDefinition> {
         let mut definitions = self.tree_definitions();
         definitions
             .retain(|definition| definition.collection == collection && definition.name == name);
         definitions
     }
-
     pub fn save_tree_definition(
         &self,
         definition: crate::physical::PhysicalTreeDefinition,
-    ) -> Result<crate::physical::PhysicalTreeDefinition, Box<dyn std::error::Error>> {
+    ) -> Result<PhysicalTreeDefinition, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             if let Some(existing) = metadata.tree_definitions.iter_mut().find(|existing| {
                 existing.collection == definition.collection
@@ -74,11 +76,10 @@ impl RedDB {
             definition.clone()
         })
     }
-
     pub fn remove_tree_definition(
         &self,
-        removed: &crate::physical::PhysicalTreeDefinition,
-    ) -> Result<Option<crate::physical::PhysicalTreeDefinition>, Box<dyn std::error::Error>> {
+        removed: &PhysicalTreeDefinition,
+    ) -> Result<Option<PhysicalTreeDefinition>, Box<dyn std::error::Error>> {
         self.update_physical_metadata(|metadata| {
             metadata
                 .tree_definitions
@@ -91,56 +92,44 @@ impl RedDB {
                 .map(|index| metadata.tree_definitions.remove(index))
         })
     }
-
     pub fn collection_default_ttl_ms(&self, collection: &str) -> Option<u64> {
         self.collection_ttl_defaults_ms
             .read()
             .ok()
             .and_then(|defaults| defaults.get(collection).copied())
     }
-
     pub fn set_collection_default_ttl_ms(&self, collection: impl Into<String>, ttl_ms: u64) {
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             defaults.insert(collection.into(), ttl_ms);
         }
     }
-
     pub fn clear_collection_default_ttl_ms(&self, collection: &str) {
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             defaults.remove(collection);
         }
     }
-
-    pub fn collection_contracts(&self) -> Vec<crate::physical::CollectionContract> {
+    pub fn collection_contracts(&self) -> Vec<CollectionContract> {
         self.contract_cache_map()
             .values()
             .map(|arc| (**arc).clone())
             .collect()
     }
-
-    pub fn collection_contract(
-        &self,
-        collection: &str,
-    ) -> Option<crate::physical::CollectionContract> {
+    pub fn collection_contract(&self, collection: &str) -> Option<CollectionContract> {
         self.contract_cache_map()
             .get(collection)
             .map(|arc| (**arc).clone())
     }
-
     pub fn collection_contract_arc(
         &self,
         collection: &str,
-    ) -> Option<std::sync::Arc<crate::physical::CollectionContract>> {
+    ) -> Option<std::sync::Arc<CollectionContract>> {
         self.contract_cache_map()
             .get(collection)
             .map(std::sync::Arc::clone)
     }
-
     pub(crate) fn contract_cache_map(
         &self,
-    ) -> std::sync::Arc<
-        std::collections::HashMap<String, std::sync::Arc<crate::physical::CollectionContract>>,
-    > {
+    ) -> std::sync::Arc<HashMap<String, std::sync::Arc<CollectionContract>>> {
         let bypass = self
             .store
             .vault_publication_lock
@@ -148,13 +137,11 @@ impl RedDB {
         self.collection_contract_cache
             .get_or_load_or_bypass(bypass, || self.load_collection_contracts())
     }
-
-    fn load_collection_contracts(&self) -> Vec<crate::physical::CollectionContract> {
+    fn load_collection_contracts(&self) -> Vec<CollectionContract> {
         self.physical_metadata()
             .map(|metadata| metadata.collection_contracts)
             .unwrap_or_default()
     }
-
     pub(crate) fn has_foreign_keys(&self, table: Option<&str>) -> bool {
         let bypass = self
             .store
@@ -163,7 +150,6 @@ impl RedDB {
         self.collection_contract_cache
             .has_foreign_keys_or_bypass(table, bypass, || self.load_collection_contracts())
     }
-
     pub(crate) fn has_graph_rules(&self) -> bool {
         let bypass = self
             .store
@@ -172,18 +158,15 @@ impl RedDB {
         self.collection_contract_cache
             .has_graph_rules_or_bypass(bypass, || self.load_collection_contracts())
     }
-
     pub(crate) fn invalidate_collection_contract_cache(&self) {
         self.collection_contract_cache.invalidate();
     }
-
     pub(crate) fn sync_single_file_contract_blob(&self) -> Result<(), Box<dyn std::error::Error>> {
         let contracts = self.collection_contracts();
         let bytes = crate::physical::serialize_collection_contracts(&contracts);
         self.store().persist_aux_metadata(bytes)?;
         Ok(())
     }
-
     pub(super) fn embedded_snapshot_bytes(&self) -> Result<Vec<u8>, crate::storage::StoreError> {
         use crate::json::Value as Json;
         use reddb_types::encoding::base64::Base64;
@@ -231,7 +214,6 @@ impl RedDB {
         let catalog = Json::Array(entries).to_string_compact();
         self.store.snapshot_with_catalog(Some(catalog.as_bytes()))
     }
-
     pub(crate) fn seed_contract_cache_from_store_aux(&self) -> std::io::Result<()> {
         let bytes = self.store().aux_metadata();
         if bytes.is_empty() {
@@ -267,7 +249,6 @@ impl RedDB {
         self.collection_contract_cache.replace(map);
         Ok(())
     }
-
     fn update_collection_contract_metadata<T, F>(
         &self,
         mutator: F,
@@ -276,10 +257,8 @@ impl RedDB {
         F: FnOnce(&mut PhysicalMetadataFile) -> T,
     {
         if !self.paged_mode
-            || self.options.storage_profile.deploy_profile
-                != crate::storage::DeployProfile::Embedded
-            || self.options.storage_profile.packaging
-                != crate::storage::StoragePackaging::SingleFile
+            || self.options.storage_profile.deploy_profile != DeployProfile::Embedded
+            || self.options.storage_profile.packaging != StoragePackaging::SingleFile
         {
             return self.update_physical_metadata(mutator);
         }
@@ -295,7 +274,6 @@ impl RedDB {
         self.persist_physical_metadata_record(&metadata)?;
         Ok(result)
     }
-
     pub(crate) fn cache_read_only_bootstrap_contract(
         &self,
         contract: crate::physical::CollectionContract,
@@ -304,7 +282,6 @@ impl RedDB {
         self.contract_cache_map();
         self.collection_contract_cache.insert(contract);
     }
-
     pub(crate) fn change_pg_publication(
         &self,
         name: &str,
@@ -358,7 +335,6 @@ impl RedDB {
         self.invalidate_collection_contract_cache();
         Ok(())
     }
-
     pub(crate) fn fence_contract_capabilities(
         &self,
         required: u64,
@@ -372,9 +348,8 @@ impl RedDB {
         if !self.store.set_foreign_key_snapshot_floor(true) {
             if let Some(path) = &self.path {
                 let result = if self.options.storage_profile.deploy_profile
-                    == crate::storage::DeployProfile::Embedded
-                    && self.options.storage_profile.packaging
-                        == crate::storage::StoragePackaging::SingleFile
+                    == DeployProfile::Embedded
+                    && self.options.storage_profile.packaging == StoragePackaging::SingleFile
                 {
                     self.write_embedded_snapshot(path, "foreign_key_reader_floor")
                         .map_err(Box::<dyn std::error::Error>::from)
@@ -389,18 +364,14 @@ impl RedDB {
         }
         Ok(())
     }
-
     pub(crate) fn contract_save_publishes_immediately(&self) -> bool {
         self.paged_mode
-            && (self.options.storage_profile.deploy_profile
-                != crate::storage::DeployProfile::Embedded
-                || self.options.storage_profile.packaging
-                    != crate::storage::StoragePackaging::SingleFile)
+            && (self.options.storage_profile.deploy_profile != DeployProfile::Embedded
+                || self.options.storage_profile.packaging != StoragePackaging::SingleFile)
     }
-
     pub(crate) fn save_collection_contracts_batch(
         &self,
-        contracts: Vec<crate::physical::CollectionContract>,
+        contracts: Vec<CollectionContract>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         if contracts.is_empty() {
             return Ok(());
@@ -414,7 +385,6 @@ impl RedDB {
         }
         self.fence_contract_capabilities(required_capabilities)?;
         let _publication = self.store.vault_publication_lock.lock();
-
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             for contract in &contracts {
                 if let Some(ttl_ms) = contract.default_ttl_ms {
@@ -437,9 +407,8 @@ impl RedDB {
                 manager.set_column_schema_if_empty(columns);
             }
         }
-        if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
+        if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+            && self.options.storage_profile.packaging == StoragePackaging::SingleFile
             && !self.paged_mode
         {
             let mut all = self.collection_contracts();
@@ -454,7 +423,6 @@ impl RedDB {
             }
             return Ok(());
         }
-
         self.invalidate_collection_contract_cache();
         self.update_collection_contract_metadata(|metadata| {
             for contract in &contracts {
@@ -482,11 +450,10 @@ impl RedDB {
         self.invalidate_collection_contract_cache();
         Ok(())
     }
-
     pub fn save_collection_contract(
         &self,
         contract: crate::physical::CollectionContract,
-    ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
+    ) -> Result<CollectionContract, Box<dyn std::error::Error>> {
         let name = &contract.name;
         let saved = {
             let _publication = self.store.vault_publication_lock.lock();
@@ -507,18 +474,16 @@ impl RedDB {
         crate::runtime::access_rules::contract_saved(self, &saved.name);
         Ok(saved)
     }
-
     pub(crate) fn save_received_contract(
         &self,
         contract: crate::physical::CollectionContract,
-    ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
+    ) -> Result<CollectionContract, Box<dyn std::error::Error>> {
         let required_capabilities =
             reddb_engine::storage::entity_codec::required_file_capabilities_for_contract(&contract);
         self.fence_contract_capabilities(required_capabilities)?;
         let _publication = self.store.vault_publication_lock.lock();
         self.save_collection_contract_locked(contract)
     }
-
     pub(crate) fn save_sql_alter_with_row_backfill(
         &self,
         contract: crate::physical::CollectionContract,
@@ -529,10 +494,8 @@ impl RedDB {
         self.fence_contract_capabilities(required_capabilities)?;
         let _publication = self.store.vault_publication_lock.lock();
         if !self.paged_mode
-            && self.options.storage_profile.deploy_profile
-                == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
+            && self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+            && self.options.storage_profile.packaging == StoragePackaging::SingleFile
         {
             let mut contracts = self.collection_contracts();
             contracts.retain(|existing| existing.name != contract.name);
@@ -561,14 +524,13 @@ impl RedDB {
         self.invalidate_collection_contract_cache();
         Ok(())
     }
-
     pub fn save_generated_descriptions_if_version(
         &self,
         collection: &str,
         expected_version: u32,
         expected_created_at_unix_ms: u128,
         description: Option<String>,
-        columns: &std::collections::HashMap<String, String>,
+        columns: &HashMap<String, String>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let _publication = self.store.vault_publication_lock.lock();
         let Some(mut contract) = self.collection_contract(collection) else {
@@ -610,11 +572,10 @@ impl RedDB {
         }
         Ok(changed)
     }
-
     fn save_collection_contract_locked(
         &self,
         contract: crate::physical::CollectionContract,
-    ) -> Result<crate::physical::CollectionContract, Box<dyn std::error::Error>> {
+    ) -> Result<CollectionContract, Box<dyn std::error::Error>> {
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             if let Some(ttl_ms) = contract.default_ttl_ms {
                 defaults.insert(contract.name.clone(), ttl_ms);
@@ -622,7 +583,6 @@ impl RedDB {
                 defaults.remove(&contract.name);
             }
         }
-
         self.store()
             .context_index()
             .set_collection_enabled(&contract.name, contract.context_index_enabled);
@@ -634,9 +594,8 @@ impl RedDB {
                 .collect();
             manager.set_column_schema_if_empty(columns);
         }
-        if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
+        if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+            && self.options.storage_profile.packaging == StoragePackaging::SingleFile
             && !self.paged_mode
         {
             let mut contracts = self.collection_contracts();
@@ -647,9 +606,7 @@ impl RedDB {
             self.collection_contract_cache.insert(contract.clone());
             return Ok(contract);
         }
-
         self.invalidate_collection_contract_cache();
-
         let saved = self.update_collection_contract_metadata(|metadata| {
             if let Some(existing) = metadata
                 .collection_contracts
@@ -663,7 +620,6 @@ impl RedDB {
             metadata
                 .collection_contracts
                 .sort_by(|left, right| left.name.cmp(&right.name));
-
             if let Some(ttl_ms) = contract.default_ttl_ms {
                 metadata
                     .collection_ttl_defaults_ms
@@ -671,17 +627,15 @@ impl RedDB {
             } else {
                 metadata.collection_ttl_defaults_ms.remove(&contract.name);
             }
-
             contract.clone()
         })?;
         self.invalidate_collection_contract_cache();
         Ok(saved)
     }
-
     pub fn remove_collection_contract(
         &self,
         collection: &str,
-    ) -> Result<Option<crate::physical::CollectionContract>, Box<dyn std::error::Error>> {
+    ) -> Result<Option<CollectionContract>, Box<dyn std::error::Error>> {
         if self.options.read_only {
             return Err("physical metadata operations are not allowed in read-only mode".into());
         }
@@ -690,23 +644,18 @@ impl RedDB {
         if let Ok(mut defaults) = self.collection_ttl_defaults_ms.write() {
             defaults.remove(collection);
         }
-
         self.store()
             .context_index()
             .set_collection_enabled(collection, false);
-
-        if self.options.storage_profile.deploy_profile == crate::storage::DeployProfile::Embedded
-            && self.options.storage_profile.packaging
-                == crate::storage::StoragePackaging::SingleFile
+        if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+            && self.options.storage_profile.packaging == StoragePackaging::SingleFile
             && !self.paged_mode
         {
             let removed = self.collection_contract_cache.remove(collection);
             self.sync_single_file_contract_blob()?;
             return Ok(removed);
         }
-
         self.invalidate_collection_contract_cache();
-
         if self.paged_mode {
             let Some(_) = self.path() else {
                 return Err("database path is not available".into());
@@ -739,7 +688,6 @@ impl RedDB {
             self.remove_table_projection(collection);
             return Ok(removed);
         }
-
         let removed = self.update_collection_contract_metadata(|metadata| {
             let removed = metadata
                 .collection_contracts
@@ -755,7 +703,6 @@ impl RedDB {
         self.invalidate_collection_contract_cache();
         Ok(removed)
     }
-
     pub(crate) fn collection_ttl_defaults_snapshot(&self) -> BTreeMap<String, u64> {
         self.collection_ttl_defaults_ms
             .read()
@@ -767,7 +714,6 @@ impl RedDB {
             })
             .unwrap_or_default()
     }
-
     pub(super) fn load_collection_ttl_defaults_from_metadata(
         &self,
         metadata: Option<&PhysicalMetadataFile>,
@@ -775,12 +721,10 @@ impl RedDB {
         let defaults = metadata
             .map(|m| m.collection_ttl_defaults_ms.clone())
             .unwrap_or_default();
-
         if let Ok(mut current) = self.collection_ttl_defaults_ms.write() {
             current.clear();
             current.extend(defaults);
         }
-
         if let Some(metadata) = metadata {
             let store = self.store();
             let index = store.context_index();
@@ -789,20 +733,18 @@ impl RedDB {
             }
         }
     }
-
-    pub(crate) fn hypertable_registry_snapshot(&self) -> Vec<crate::physical::PhysicalHypertable> {
+    pub(crate) fn hypertable_registry_snapshot(&self) -> Vec<PhysicalHypertable> {
         let registry = self.hypertables();
         if registry.is_empty() {
             return Vec::new();
         }
         use std::collections::BTreeMap;
-        let mut chunks_by_table: BTreeMap<String, Vec<crate::physical::PhysicalHypertableChunk>> =
-            BTreeMap::new();
+        let mut chunks_by_table: BTreeMap<String, Vec<PhysicalHypertableChunk>> = BTreeMap::new();
         for chunk in registry.snapshot_chunks() {
             chunks_by_table
                 .entry(chunk.id.hypertable.clone())
                 .or_default()
-                .push(crate::physical::PhysicalHypertableChunk {
+                .push(PhysicalHypertableChunk {
                     start_ns: chunk.id.start_ns,
                     end_ns_exclusive: chunk.end_ns_exclusive,
                     row_count: chunk.row_count,
@@ -817,7 +759,7 @@ impl RedDB {
         registry
             .list()
             .into_iter()
-            .map(|spec| crate::physical::PhysicalHypertable {
+            .map(|spec| PhysicalHypertable {
                 chunks: chunks_by_table.remove(&spec.name).unwrap_or_default(),
                 projection_seal: registry.projection_seal(&spec.name),
                 name: spec.name,
@@ -828,7 +770,6 @@ impl RedDB {
             })
             .collect()
     }
-
     pub(super) fn load_hypertables_from_metadata(&self, metadata: &PhysicalMetadataFile) {
         if metadata.hypertables.is_empty() {
             return;
@@ -837,15 +778,14 @@ impl RedDB {
             self.restore_hypertable(hypertable, None);
         }
     }
-
     fn restore_hypertable(
         &self,
-        hypertable: &crate::physical::PhysicalHypertable,
+        hypertable: &PhysicalHypertable,
         inline: Option<&crate::json::Value>,
     ) {
         use reddb_types::encoding::base64::Base64;
         let registry = self.hypertables();
-        let mut spec = crate::storage::timeseries::HypertableSpec::new(
+        let mut spec = HypertableSpec::new(
             hypertable.name.clone(),
             hypertable.time_column.clone(),
             hypertable.chunk_interval_ns,
@@ -891,7 +831,6 @@ impl RedDB {
             }
         }
     }
-
     pub fn run_maintenance(&self) -> Result<(), Box<dyn std::error::Error>> {
         self.store.run_maintenance()?;
         self.persist_metadata()?;
@@ -902,17 +841,14 @@ impl RedDB {
         }
         Ok(())
     }
-
     pub fn metadata_path(&self) -> Option<PathBuf> {
         self.path
             .as_ref()
             .map(|path| PhysicalMetadataFile::metadata_path_for(path))
     }
-
     pub fn physical_metadata(&self) -> Option<PhysicalMetadataFile> {
         self.load_or_bootstrap_physical_metadata(false).ok()
     }
-
     pub fn physical_indexes(&self) -> Vec<PhysicalIndexState> {
         let indexes = self
             .physical_metadata()
@@ -920,7 +856,6 @@ impl RedDB {
             .unwrap_or_default();
         self.physical_indexes_from_declarations(indexes)
     }
-
     pub(crate) fn physical_indexes_from_declarations(
         &self,
         indexes: Vec<PhysicalIndexState>,
@@ -934,7 +869,6 @@ impl RedDB {
             .unwrap_or_else(|| self.physical_index_state());
         self.reconcile_index_states_with_native_artifacts(indexes)
     }
-
     pub fn exports(&self) -> Vec<ExportDescriptor> {
         self.physical_metadata()
             .map(|metadata| metadata.exports)
@@ -944,7 +878,6 @@ impl RedDB {
             })
             .unwrap_or_default()
     }
-
     pub fn snapshots(&self) -> Vec<crate::physical::SnapshotDescriptor> {
         if let Some(metadata) = self.physical_metadata() {
             if !metadata.snapshots.is_empty() {
@@ -955,7 +888,6 @@ impl RedDB {
             .map(|state| self.snapshots_from_native_state(&state))
             .unwrap_or_default()
     }
-
     pub fn graph_projections(&self) -> Vec<PhysicalGraphProjection> {
         self.physical_metadata()
             .map(|metadata| metadata.graph_projections)
@@ -965,13 +897,11 @@ impl RedDB {
             })
             .unwrap_or_default()
     }
-
     pub fn declared_graph_projections(&self) -> Vec<PhysicalGraphProjection> {
         self.physical_metadata()
             .map(|metadata| metadata.graph_projections)
             .unwrap_or_default()
     }
-
     pub fn operational_graph_projections(&self) -> Vec<PhysicalGraphProjection> {
         self.graph_projections()
             .into_iter()
@@ -981,7 +911,6 @@ impl RedDB {
             })
             .collect()
     }
-
     pub fn analytics_jobs(&self) -> Vec<PhysicalAnalyticsJob> {
         self.physical_metadata()
             .map(|metadata| metadata.analytics_jobs)
@@ -991,13 +920,11 @@ impl RedDB {
             })
             .unwrap_or_default()
     }
-
     pub fn declared_analytics_jobs(&self) -> Vec<PhysicalAnalyticsJob> {
         self.physical_metadata()
             .map(|metadata| metadata.analytics_jobs)
             .unwrap_or_default()
     }
-
     pub fn operational_analytics_jobs(&self) -> Vec<PhysicalAnalyticsJob> {
         self.analytics_jobs()
             .into_iter()
@@ -1010,19 +937,15 @@ impl RedDB {
             })
             .collect()
     }
-
     pub fn declared_indexes(&self) -> Vec<PhysicalIndexState> {
         self.index_view().declared.clone()
     }
-
     pub fn operational_indexes(&self) -> Vec<PhysicalIndexState> {
         self.index_view().operational.clone()
     }
-
     pub fn index_statuses(&self) -> Vec<CatalogIndexStatus> {
         self.index_view().statuses.clone()
     }
-
     pub fn index_status(&self, name: &str) -> Option<CatalogIndexStatus> {
         self.index_view()
             .statuses
@@ -1030,7 +953,6 @@ impl RedDB {
             .find(|status| status.name == name)
             .cloned()
     }
-
     pub fn save_graph_projection(
         &self,
         name: impl Into<String>,
@@ -1074,16 +996,13 @@ impl RedDB {
                 metadata.graph_projections.push(projection.clone());
                 projection
             };
-
             Self::mark_projection_dependent_jobs_stale(metadata, &name, now);
-
             metadata
                 .graph_projections
                 .sort_by(|left, right| left.name.cmp(&right.name));
             projection
         })
     }
-
     pub fn materialize_graph_projection(
         &self,
         name: &str,
@@ -1109,7 +1028,6 @@ impl RedDB {
             None
         })
     }
-
     pub fn mark_graph_projection_materializing(
         &self,
         name: &str,
@@ -1134,7 +1052,6 @@ impl RedDB {
             None
         })
     }
-
     pub fn fail_graph_projection(
         &self,
         name: &str,
@@ -1159,7 +1076,6 @@ impl RedDB {
             None
         })
     }
-
     pub fn mark_graph_projection_stale(
         &self,
         name: &str,
@@ -1183,7 +1099,6 @@ impl RedDB {
             None
         })
     }
-
     fn mark_projection_dependent_jobs_stale(
         metadata: &mut PhysicalMetadataFile,
         projection_name: &str,
@@ -1196,7 +1111,6 @@ impl RedDB {
             }
         }
     }
-
     fn rearm_projection_dependent_jobs_declared(
         metadata: &mut PhysicalMetadataFile,
         projection_name: &str,
@@ -1210,7 +1124,6 @@ impl RedDB {
             }
         }
     }
-
     pub fn save_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1227,13 +1140,11 @@ impl RedDB {
                 .into());
             }
         }
-
         self.update_physical_metadata(|metadata| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
-
             let job = if let Some(existing) = metadata
                 .analytics_jobs
                 .iter_mut()
@@ -1261,14 +1172,12 @@ impl RedDB {
                 metadata.analytics_jobs.push(job.clone());
                 job
             };
-
             metadata
                 .analytics_jobs
                 .sort_by(|left, right| left.id.cmp(&right.id));
             job
         })
     }
-
     fn transition_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1296,13 +1205,11 @@ impl RedDB {
                 }
             }
         }
-
         self.update_physical_metadata(|metadata| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
-
             let existing = metadata
                 .analytics_jobs
                 .iter_mut()
@@ -1316,7 +1223,6 @@ impl RedDB {
             }
             existing.metadata = metadata_entries.clone();
             let job = existing.clone();
-
             metadata
                 .analytics_jobs
                 .sort_by(|left, right| left.id.cmp(&right.id));
@@ -1328,7 +1234,6 @@ impl RedDB {
             })
         })
     }
-
     pub fn record_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1337,7 +1242,6 @@ impl RedDB {
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
         self.transition_analytics_job(kind, projection, metadata_entries, "completed", true, true)
     }
-
     pub fn queue_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1346,7 +1250,6 @@ impl RedDB {
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
         self.transition_analytics_job(kind, projection, metadata_entries, "queued", true, false)
     }
-
     pub fn start_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1355,7 +1258,6 @@ impl RedDB {
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
         self.transition_analytics_job(kind, projection, metadata_entries, "running", true, false)
     }
-
     pub fn fail_analytics_job(
         &self,
         kind: impl Into<String>,
@@ -1364,7 +1266,6 @@ impl RedDB {
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
         self.transition_analytics_job(kind, projection, metadata_entries, "failed", false, false)
     }
-
     pub fn mark_analytics_job_stale(
         &self,
         kind: impl Into<String>,
@@ -1373,7 +1274,6 @@ impl RedDB {
     ) -> Result<PhysicalAnalyticsJob, Box<dyn std::error::Error>> {
         self.transition_analytics_job(kind, projection, metadata_entries, "stale", false, false)
     }
-
     pub fn create_named_export(
         &self,
         name: impl Into<String>,
@@ -1385,17 +1285,13 @@ impl RedDB {
         let Some(path) = self.path() else {
             return Err("database path is not available".into());
         };
-
         self.flush()?;
-
         let _publication = self.store.vault_publication_lock.lock();
         let mut metadata = match self.load_or_bootstrap_physical_metadata(true) {
             Ok(metadata) => metadata,
             Err(_)
-                if self.options.storage_profile.deploy_profile
-                    == crate::storage::DeployProfile::Embedded
-                    && self.options.storage_profile.packaging
-                        == crate::storage::StoragePackaging::SingleFile =>
+                if self.options.storage_profile.deploy_profile == DeployProfile::Embedded
+                    && self.options.storage_profile.packaging == StoragePackaging::SingleFile =>
             {
                 crate::physical::PhysicalMetadataFile::from_state(
                     self.options.clone(),
@@ -1408,7 +1304,6 @@ impl RedDB {
             Err(err) => return Err(err),
         };
         let export_data_path = reddb_file::copy_physical_export_data_file(path, &name)?;
-
         let descriptor = ExportDescriptor {
             name: name.clone(),
             created_at_unix_ms: SystemTime::now()
@@ -1425,17 +1320,14 @@ impl RedDB {
             collection_count: metadata.catalog.total_collections,
             total_entities: metadata.catalog.total_entities,
         };
-
         metadata
             .exports
             .retain(|export| export.name != descriptor.name);
         metadata.exports.push(descriptor.clone());
         self.prune_export_registry(&mut metadata.exports);
         self.persist_native_physical_header(&metadata)?;
-
         Ok(descriptor)
     }
-
     pub fn set_index_enabled(
         &self,
         name: &str,
@@ -1469,7 +1361,6 @@ impl RedDB {
             None
         })
     }
-
     pub fn mark_index_building(
         &self,
         name: &str,
@@ -1496,7 +1387,6 @@ impl RedDB {
             None
         })
     }
-
     pub fn fail_index(
         &self,
         name: &str,
@@ -1520,7 +1410,6 @@ impl RedDB {
             None
         })
     }
-
     pub fn mark_index_stale(
         &self,
         name: &str,
@@ -1548,14 +1437,12 @@ impl RedDB {
             None
         })
     }
-
     pub fn mark_index_ready(
         &self,
         name: &str,
     ) -> Result<Option<PhysicalIndexState>, Box<dyn std::error::Error>> {
         self.warmup_index(name)
     }
-
     pub fn warmup_index(
         &self,
         name: &str,
@@ -1585,7 +1472,6 @@ impl RedDB {
             })
             .transpose()
             .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
-
         self.update_physical_metadata(|metadata| {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1604,7 +1490,6 @@ impl RedDB {
             None
         })
     }
-
     pub fn rebuild_index_registry(
         &self,
         collection: Option<&str>,
@@ -1615,7 +1500,6 @@ impl RedDB {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
-
             let mut affected = Vec::new();
             let declared = metadata.indexes.clone();
             for declared_index in declared {
@@ -1625,7 +1509,6 @@ impl RedDB {
                 if !matches_collection {
                     continue;
                 }
-
                 let mut rebuilt = fresh
                     .iter()
                     .find(|index| index.name == declared_index.name)
@@ -1648,7 +1531,6 @@ impl RedDB {
                 rebuilt.build_state =
                     Self::finalize_rebuilt_index_build_state(&declared_index, &rebuilt);
                 rebuilt.last_refresh_ms = Some(now);
-
                 if let Some(existing) = metadata
                     .indexes
                     .iter_mut()
@@ -1658,14 +1540,11 @@ impl RedDB {
                 } else {
                     metadata.indexes.push(rebuilt.clone());
                 }
-
                 affected.push(rebuilt);
             }
-
             affected
         })
     }
-
     fn finalize_rebuilt_index_build_state(
         declared: &PhysicalIndexState,
         rebuilt: &PhysicalIndexState,
@@ -1673,11 +1552,9 @@ impl RedDB {
         if !rebuilt.enabled {
             return "disabled".to_string();
         }
-
         if declared.build_state == "failed" || rebuilt.build_state == "failed" {
             return "failed".to_string();
         }
-
         let native_artifact_family = Self::native_artifact_kind_for_index(rebuilt.kind).is_some();
         if native_artifact_family {
             if rebuilt.artifact_root_page.is_some() && rebuilt.artifact_checksum.is_some() {
@@ -1691,18 +1568,15 @@ impl RedDB {
             }
             return "declared-unbuilt".to_string();
         }
-
         if rebuilt.entries > 0 {
             return "ready".to_string();
         }
-
         if matches!(
             declared.build_state.as_str(),
             "stale" | "artifact-published" | "registry-loaded"
         ) {
             return "stale".to_string();
         }
-
         "declared-unbuilt".to_string()
     }
 }

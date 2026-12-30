@@ -21,7 +21,7 @@ fn insert_chunks(rt: &RedDBRuntime) {
             values.join(", ")
         );
         rt.execute_query(&sql)
-            .unwrap_or_else(|e| panic!("insert chunk [{inserted}..{end}) failed: {e}"));
+            .unwrap_or_else(|e| panic!("{inserted} {end} {e}"));
         inserted = end;
     }
 }
@@ -31,31 +31,20 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("chapter_words.rdb");
     {
-        let rt =
-            RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime boots");
+        let rt = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
         rt.exec("CREATE TABLE chapter_words (chapter TEXT, word TEXT, freq INTEGER)");
-
         insert_chunks(&rt);
         let same = rt.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
         assert_eq!(
             same.result.columns,
-            vec!["chapter".to_string(), "freq".to_string()],
-            "same-connection projection must carry declared names"
+            vec!["chapter".to_string(), "freq".to_string()]
         );
-        assert_eq!(
-            same.result.records.len(),
-            1,
-            "same-connection filtered query must find the one word='ring' row"
-        );
+        assert_eq!(same.result.records.len(), 1);
         drop(rt);
     }
-    let rt2 =
-        RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("runtime reopens");
-
+    let rt2 = RedDBRuntime::with_options(RedDBOptions::persistent(&db_path)).expect("");
     let reopened = rt2.exec("SELECT chapter, freq FROM chapter_words WHERE word = 'ring'");
-
     let star = rt2.exec("SELECT * FROM chapter_words");
-
     eprintln!("REOPEN projection columns = {:?}", reopened.result.columns);
     eprintln!(
         "REOPEN projection rows     = {}",
@@ -64,21 +53,12 @@ fn issue4_typed_column_names_survive_persistent_reopen() {
     eprintln!("REOPEN select-* columns    = {:?}", star.result.columns);
     assert_eq!(
         reopened.result.columns,
-        vec!["chapter".to_string(), "freq".to_string()],
-        "reopened projection lost declared column names (got {:?})",
-        reopened.result.columns
+        vec!["chapter".to_string(), "freq".to_string()]
     );
-    assert_eq!(
-        reopened.result.records.len(),
-        1,
-        "reopened filtered query lost rows (word='ring' should match exactly one)"
-    );
-
+    assert_eq!(reopened.result.records.len(), 1);
     assert!(
         star.result.columns.contains(&"chapter".to_string())
             && star.result.columns.contains(&"word".to_string())
-            && star.result.columns.contains(&"freq".to_string()),
-        "reopened SELECT * lost declared column names (got {:?})",
-        star.result.columns
+            && star.result.columns.contains(&"freq".to_string())
     );
 }

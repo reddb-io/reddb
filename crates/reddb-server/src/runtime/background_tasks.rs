@@ -33,11 +33,9 @@ impl RuntimeBackgroundTasks {
         tasks.stopped.store(!enabled, Ordering::Release);
         tasks
     }
-
     pub(super) fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Acquire)
     }
-
     fn ensure_publication_queue(
         &self,
         inner: &Arc<RuntimeInner>,
@@ -94,7 +92,6 @@ impl RuntimeBackgroundTasks {
         *slot = Some(Arc::clone(&queue));
         Some(queue)
     }
-
     pub(super) fn enqueue_first_publication(
         &self,
         inner: &Arc<RuntimeInner>,
@@ -104,14 +101,11 @@ impl RuntimeBackgroundTasks {
             return Err(handoff);
         };
         let mut pending = queue.pending.lock();
-        if self.stopped.load(Ordering::Acquire) {
-            return Err(handoff);
-        }
+        crate::bail_if!(self.stopped.load(Ordering::Acquire), handoff);
         pending.push(PublicationJob::FirstPublication(handoff));
         queue.notify.notify_one();
         Ok(())
     }
-
     pub(super) fn enqueue_volume_delta(
         &self,
         inner: &Arc<RuntimeInner>,
@@ -121,9 +115,7 @@ impl RuntimeBackgroundTasks {
             return Err(handoff);
         };
         let mut pending = queue.pending.lock();
-        if self.stopped.load(Ordering::Acquire) {
-            return Err(handoff);
-        }
+        crate::bail_if!(self.stopped.load(Ordering::Acquire), handoff);
         pending.push(PublicationJob::VolumeDelta(handoff));
         queue.notify.notify_one();
         Ok(())
@@ -135,7 +127,6 @@ impl RuntimeBackgroundTasks {
         }
         self.shutdown_hooks.lock().push(Box::new(hook));
     }
-
     pub(super) fn spawn(
         &self,
         builder: Builder,
@@ -143,7 +134,6 @@ impl RuntimeBackgroundTasks {
     ) {
         self.spawn_cancellable(builder, move |stopped, _notify| work(stopped));
     }
-
     pub(super) fn spawn_cancellable(
         &self,
         builder: Builder,
@@ -159,7 +149,6 @@ impl RuntimeBackgroundTasks {
             workers.push(worker);
         }
     }
-
     pub(super) fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
         self.shutdown_notify.notify_waiters();
@@ -243,101 +232,75 @@ mod tests {
     use crate::{RedDBOptions, RedDBRuntime, StorageDeployPreset};
     use std::sync::mpsc;
     use std::time::Duration;
-
     #[test]
     fn last_foreground_handle_drains_a_worker_that_owns_the_storage_lock() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("close.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-            .expect("paged profile");
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         runtime.exec("CREATE TABLE close_rows (id INT)");
         runtime.exec("INSERT INTO close_rows (id) VALUES (7)");
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         let weak = Arc::downgrade(&runtime.inner);
         let (started, ready) = mpsc::channel();
-        runtime
-            .background_tasks
-            .as_ref()
-            .expect("foreground owner")
-            .spawn(
-                Builder::new().name("reddb-close-regression".into()),
-                move |stopped| {
-                    let inner = weak.upgrade().expect("live runtime");
-                    started.send(()).expect("worker started");
-                    while !stopped.load(Ordering::Acquire) {
-                        std::thread::park_timeout(Duration::from_secs(30));
-                    }
-                    drop(inner);
-                },
-            );
-        ready
-            .recv_timeout(Duration::from_secs(5))
-            .expect("worker owns inner");
-
+        runtime.background_tasks.as_ref().expect("").spawn(
+            Builder::new().name("reddb-close-regression".into()),
+            move |stopped| {
+                let inner = weak.upgrade().expect("");
+                started.send(()).expect("");
+                while !stopped.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_secs(30));
+                }
+                drop(inner);
+            },
+        );
+        ready.recv_timeout(Duration::from_secs(5)).expect("");
         let clone = runtime.clone();
         let stopped = Arc::clone(&runtime.background_tasks.as_ref().unwrap().stopped);
         drop(runtime);
-        assert!(
-            !stopped.load(Ordering::Acquire),
-            "a live foreground clone must retain workers"
-        );
+        assert!(!stopped.load(Ordering::Acquire));
         drop(clone);
         assert!(stopped.load(Ordering::Acquire));
-
-        let reopened =
-            RedDBRuntime::with_options(options).expect("lock released before drop returns");
+        let reopened = RedDBRuntime::with_options(options).expect("");
         let result = reopened.exec("SELECT * FROM close_rows");
         assert_eq!(result.result.len(), 1);
     }
-
     #[test]
     fn graceful_shutdown_drains_workers_before_the_final_checkpoint() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let path = directory.path().join("graceful-close.rdb");
         let options = RedDBOptions::persistent(&path)
             .with_storage_profile(StorageDeployPreset::PrimaryReplicaProductionHa.selection())
-            .expect("paged profile");
-        let runtime = RedDBRuntime::with_options(options.clone()).expect("runtime");
+            .expect("");
+        let runtime = RedDBRuntime::with_options(options.clone()).expect("");
         runtime.exec("CREATE TABLE close_rows (id INT)");
         let exited = Arc::new(AtomicBool::new(false));
         let worker_exited = Arc::clone(&exited);
-        runtime
+        runtime.background_tasks.as_ref().expect("").spawn(
+            Builder::new().name("reddb-graceful-close-regression".into()),
+            move |stopped| {
+                while !stopped.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_secs(30));
+                }
+                worker_exited.store(true, Ordering::Release);
+            },
+        );
+        runtime.graceful_shutdown(false).expect("");
+        assert!(runtime
             .background_tasks
             .as_ref()
-            .expect("foreground owner")
-            .spawn(
-                Builder::new().name("reddb-graceful-close-regression".into()),
-                move |stopped| {
-                    while !stopped.load(Ordering::Acquire) {
-                        std::thread::park_timeout(Duration::from_secs(30));
-                    }
-                    worker_exited.store(true, Ordering::Release);
-                },
-            );
-
-        runtime.graceful_shutdown(false).expect("graceful shutdown");
-        assert!(
-            runtime
-                .background_tasks
-                .as_ref()
-                .expect("foreground owner")
-                .stopped
-                .load(Ordering::Acquire),
-            "graceful shutdown must stop periodic workers before returning",
-        );
-        assert!(
-            exited.load(Ordering::Acquire),
-            "graceful shutdown must join periodic workers before returning",
-        );
+            .expect("")
+            .stopped
+            .load(Ordering::Acquire));
+        assert!(exited.load(Ordering::Acquire));
         drop(runtime);
-        RedDBRuntime::with_options(options).expect("reopen after final checkpoint");
+        RedDBRuntime::with_options(options).expect("");
     }
-
     #[test]
     fn blob_cache_worker_reclaims_unread_expired_entries() {
-        let runtime = RedDBRuntime::in_memory().expect("runtime");
+        let runtime = RedDBRuntime::mem();
         runtime
             .result_blob_cache()
             .put(
@@ -349,23 +312,17 @@ mod tests {
                         .l1_admission(L1Admission::Never),
                 ),
             )
-            .expect("cache put");
+            .expect("");
         assert_eq!(runtime.result_blob_cache().stats().entries(), 0);
         assert!(runtime.result_blob_cache().stats().l2_bytes_in_use() > 0);
-
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while runtime.result_blob_cache().stats().l2_bytes_in_use() != 0
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(Duration::from_millis(10));
         }
-
         let stats = runtime.result_blob_cache().stats();
-        assert_eq!(
-            stats.entries(),
-            0,
-            "background sweep must leave no L1 entry"
-        );
+        assert_eq!(stats.entries(), 0);
         assert_eq!(stats.bytes_in_use(), 0);
         assert_eq!(stats.l2_bytes_in_use(), 0);
         assert_eq!(stats.expirations(), 1);

@@ -26,7 +26,6 @@ impl<V: Vfs> OperationalManifest<V> {
             collection, segment_id, codec, bytes, None, None,
         )
     }
-
     pub fn publish_append_only_segment_with_retention_bounds(
         &self,
         collection: &str,
@@ -45,7 +44,6 @@ impl<V: Vfs> OperationalManifest<V> {
             None,
         )
     }
-
     pub fn publish_append_only_segment_with_retention_column(
         &self,
         collection: &str,
@@ -72,7 +70,6 @@ impl<V: Vfs> OperationalManifest<V> {
                 format!("append-only segment already published: {collection}/{segment_id}"),
             ));
         }
-
         let path = self.append_only_segment_file_name(collection, segment_id);
         let segment_path = self.append_only_segments_dir().join(&path);
         if self.vfs.exists(&segment_path) {
@@ -87,7 +84,6 @@ impl<V: Vfs> OperationalManifest<V> {
             file.sync_all()?;
         }
         self.vfs.sync_dir(&self.append_only_segments_dir())?;
-
         let entry = AppendOnlySegmentManifestEntry {
             collection: collection.to_string(),
             segment_id,
@@ -119,7 +115,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.publish(&manifest)?;
         Ok(entry)
     }
-
     pub fn begin_retire_append_only_segment(
         &self,
         collection: &str,
@@ -145,7 +140,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.publish(&manifest)?;
         Ok(true)
     }
-
     pub fn finish_retire_append_only_segment(
         &self,
         collection: &str,
@@ -184,7 +178,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.publish(&manifest)?;
         Ok(true)
     }
-
     pub(super) fn remove_append_only_segment_file(
         &self,
         entry: &AppendOnlySegmentManifestEntry,
@@ -198,7 +191,6 @@ impl<V: Vfs> OperationalManifest<V> {
             Err(err) => Err(err),
         }
     }
-
     pub fn retire_append_only_retention_batch(
         &self,
         cutoffs: &BTreeMap<String, (i64, String)>,
@@ -212,7 +204,6 @@ impl<V: Vfs> OperationalManifest<V> {
         };
         self.retire_append_only_retention_loaded(&mut manifest, cutoffs, limit)
     }
-
     pub(super) fn retire_append_only_retention_loaded(
         &self,
         manifest: &mut Manifest,
@@ -285,18 +276,15 @@ impl<V: Vfs> OperationalManifest<V> {
         self.publish(manifest)?;
         Ok(selected)
     }
-
     pub fn append_only_segments_for_test(&self) -> io::Result<Vec<AppendOnlySegmentManifestEntry>> {
         self.append_only_segments()
     }
-
     pub fn append_only_segments(&self) -> io::Result<Vec<AppendOnlySegmentManifestEntry>> {
         Ok(self
             .load_current()?
             .map(|manifest| active_append_only_segments(&manifest))
             .unwrap_or_default())
     }
-
     pub fn next_unverified_append_only_segment(
         &self,
         columns: &BTreeMap<String, (i64, String)>,
@@ -308,7 +296,6 @@ impl<V: Vfs> OperationalManifest<V> {
         };
         Ok(next_unverified_from_manifest(&manifest, columns, after))
     }
-
     pub fn read_append_only_segment_bounded(
         &self,
         entry: &AppendOnlySegmentManifestEntry,
@@ -336,7 +323,6 @@ impl<V: Vfs> OperationalManifest<V> {
         }
         Ok(Some(decoded))
     }
-
     pub fn open_append_only_segment_stream(
         &self,
         entry: &AppendOnlySegmentManifestEntry,
@@ -351,7 +337,6 @@ impl<V: Vfs> OperationalManifest<V> {
             max_row_bytes,
         )
     }
-
     pub fn publish_revalidated_append_only_bounds(
         &self,
         expected: &AppendOnlySegmentManifestEntry,
@@ -367,7 +352,6 @@ impl<V: Vfs> OperationalManifest<V> {
         };
         self.publish_revalidated_append_only_bounds_loaded(&mut manifest, expected, column, bounds)
     }
-
     pub(super) fn publish_revalidated_append_only_bounds_loaded(
         &self,
         manifest: &mut Manifest,
@@ -395,7 +379,6 @@ impl<V: Vfs> OperationalManifest<V> {
         self.publish(manifest)?;
         Ok(true)
     }
-
     pub fn append_only_retention_candidates(
         &self,
         cutoffs: &BTreeMap<String, (i64, String)>,
@@ -423,7 +406,6 @@ impl<V: Vfs> OperationalManifest<V> {
             .map(|segment| (segment.collection.clone(), segment.segment_id))
             .collect())
     }
-
     pub fn append_only_segments_with_pending_for_test(
         &self,
     ) -> io::Result<Vec<AppendOnlySegmentManifestEntry>> {
@@ -432,18 +414,15 @@ impl<V: Vfs> OperationalManifest<V> {
             .map(|manifest| manifest.append_only_segments)
             .unwrap_or_default())
     }
-
     pub fn append_only_published_rows(&self, collection: &str) -> io::Result<u64> {
         Ok(self
             .load_current()?
             .map(|manifest| append_only_published_rows(&manifest, collection))
             .unwrap_or_default())
     }
-
     pub fn append_only_published_rows_for_test(&self, collection: &str) -> io::Result<u64> {
         self.append_only_published_rows(collection)
     }
-
     pub fn next_append_only_segment_id(&self, collection: &str) -> io::Result<u64> {
         Ok(self
             .load_current()?

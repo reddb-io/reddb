@@ -1,4 +1,6 @@
 use super::*;
+use crate::physical::CollectionContract;
+use reddb_rql::ast::Expr;
 use std::borrow::Cow;
 
 pub(in crate::runtime) fn with_absent_fields<'a>(
@@ -19,9 +21,7 @@ pub(in crate::runtime) fn with_absent_shown_fields<'a>(
     visit: impl FnOnce(&mut dyn FnMut(&FieldRef)),
 ) -> Cow<'a, UnifiedRecord> {
     use crate::catalog::CollectionModel;
-    let holds = |contract: &crate::physical::CollectionContract, object: &str| match contract
-        .declared_model
-    {
+    let holds = |contract: &CollectionContract, object: &str| match contract.declared_model {
         CollectionModel::Document => true,
         CollectionModel::TABLE => {
             let mut declared = contract.declared_columns.iter();
@@ -37,7 +37,7 @@ fn add_absent_fields<'a>(
     record: &'a UnifiedRecord,
     table: Option<&str>,
     alias: Option<&str>,
-    holds: &dyn Fn(&crate::physical::CollectionContract, &str) -> bool,
+    holds: &dyn Fn(&CollectionContract, &str) -> bool,
     shown: bool,
     visit: impl FnOnce(&mut dyn FnMut(&FieldRef)),
 ) -> Cow<'a, UnifiedRecord> {
@@ -144,12 +144,9 @@ pub(in crate::runtime) fn visit_projection_fields(
     }
 }
 
-pub(in crate::runtime) fn visit_expr_fields(
-    expr: &reddb_rql::ast::Expr,
-    visit: &mut dyn FnMut(&FieldRef),
-) {
+pub(in crate::runtime) fn visit_expr_fields(expr: &Expr, visit: &mut dyn FnMut(&FieldRef)) {
     reddb_engine::query::parameters::visit_expr(expr, &mut |part| {
-        if let reddb_rql::ast::Expr::Column { field, .. } = part {
+        if let Expr::Column { field, .. } = part {
             visit(field);
         }
     });

@@ -10,20 +10,17 @@ use support::PersistentDbPath;
 
 fn run_louvain(rt: &RedDBRuntime, sql: &str) -> BTreeMap<String, i64> {
     let result = rt.exec(sql);
-    assert_eq!(
-        result.engine, "runtime-graph-tvf",
-        "louvain(...) must route through the graph-collection TVF executor"
-    );
+    assert_eq!(result.engine, "runtime-graph-tvf");
     let unified = result.result;
     let mut map = BTreeMap::new();
     for rec in &unified.records {
-        let node = match rec.get("node_id").expect("node_id present") {
+        let node = match rec.get("node_id").expect("") {
             Value::Text(s) => s.to_string(),
-            other => panic!("node_id should be Text, got {other:?}"),
+            other => panic!("{other:?}"),
         };
-        let community = match rec.get("community_id").expect("community_id present") {
+        let community = match rec.get("community_id").expect("") {
             Value::Integer(n) => *n,
-            other => panic!("community_id should be Integer, got {other:?}"),
+            other => panic!("{other:?}"),
         };
         map.insert(node, community);
     }
@@ -48,29 +45,22 @@ fn louvain_cache_hits_then_misses_after_mutation() {
     let sql = "SELECT * FROM louvain(g)";
     let (h0, m0, _) = rt.result_cache_metrics();
     let first = run_louvain(&rt, sql);
-    assert_eq!(first.len(), 8, "all eight nodes assigned");
+    assert_eq!(first.len(), 8);
     let (h1, m1, _) = rt.result_cache_metrics();
-    assert_eq!(h1, h0, "cold compute is not a hit");
-    assert_eq!(m1, m0 + 1, "cold compute records exactly one miss");
+    assert_eq!(h1, h0);
+    assert_eq!(m1, m0 + 1);
     let repeat = run_louvain(&rt, sql);
     let (h2, m2, _) = rt.result_cache_metrics();
-    assert_eq!(h2, h1 + 1, "identical repeated call is a cache hit");
-    assert_eq!(m2, m1, "the hit records no additional miss");
-    assert_eq!(
-        first, repeat,
-        "cached result is identical to the cold result"
-    );
+    assert_eq!(h2, h1 + 1);
+    assert_eq!(m2, m1);
+    assert_eq!(first, repeat);
     let n9 = make_node(&rt, "g", "9");
     make_edge(&rt, "g", &ids[7], &n9);
     let (h_after_mut, _, _) = rt.result_cache_metrics();
-
     let after = run_louvain(&rt, sql);
     let (h3, _, _) = rt.result_cache_metrics();
-    assert_eq!(
-        h3, h_after_mut,
-        "post-mutation call is a miss (hit counter does not advance)"
-    );
-    assert_eq!(after.len(), 9, "recomputed result includes the new node");
+    assert_eq!(h3, h_after_mut);
+    assert_eq!(after.len(), 9);
 }
 
 #[test]
@@ -81,21 +71,13 @@ fn result_cache_kill_switch_disables_cache_cleanly() {
     rt.db()
         .store()
         .set_config_tree("runtime.result_cache.enabled", &reddb::json!(false));
-
     let sql = "SELECT * FROM louvain(g)";
     let (h0, m0, e0) = rt.result_cache_metrics();
     let first = run_louvain(&rt, sql);
     let second = run_louvain(&rt, sql);
     let (h1, m1, e1) = rt.result_cache_metrics();
-    assert_eq!(
-        (h1, m1, e1),
-        (h0, m0, e0),
-        "disabled cache is fully bypassed"
-    );
-    assert_eq!(
-        first, second,
-        "results remain deterministic without caching"
-    );
+    assert_eq!((h1, m1, e1), (h0, m0, e0));
+    assert_eq!(first, second);
     assert_eq!(first.len(), 8);
 }
 
@@ -107,14 +89,13 @@ fn result_cache_ttl_zero_forces_recompute() {
     rt.db()
         .store()
         .set_config_tree("runtime.result_cache.ttl_seconds", &reddb::json!(0));
-
     let sql = "SELECT * FROM louvain(g)";
     let (h0, m0, _) = rt.result_cache_metrics();
     let first = run_louvain(&rt, sql);
     let second = run_louvain(&rt, sql);
     let (h1, m1, _) = rt.result_cache_metrics();
-    assert_eq!(h1, h0, "zero TTL never yields a hit");
-    assert_eq!(m1, m0 + 2, "both runs are misses under a zero TTL");
+    assert_eq!(h1, h0);
+    assert_eq!(m1, m0 + 2);
     assert_eq!(first, second);
     let communities: BTreeSet<i64> = first.values().copied().collect();
     assert_eq!(communities.len(), 2);
@@ -128,16 +109,11 @@ fn result_cache_capacity_evicts_and_counts() {
     rt.db()
         .store()
         .set_config_tree("runtime.result_cache.capacity_entries", &reddb::json!(1));
-
     let (_, _, e0) = rt.result_cache_metrics();
     let _ = rt.exec("SELECT * FROM louvain(g)");
     let _ = rt.exec("SELECT * FROM components(g)");
     let (_, _, e1) = rt.result_cache_metrics();
-
-    assert!(
-        e1 >= e0 + 1,
-        "caching a second entry beyond capacity 1 evicts the first ({e0} -> {e1})"
-    );
+    assert!(e1 >= e0 + 1);
 }
 
 fn clique(rt: &RedDBRuntime, collection: &str, nodes: &[String]) {

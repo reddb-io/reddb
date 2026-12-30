@@ -14,7 +14,7 @@ fn commit_of(tx_id: u64, action: Vec<u8>) -> Vec<u8> {
     let mut bytes = Vec::new();
     let actions = &[action];
     let frame = MainWalRecordFrameRef::TxCommitBatch { tx_id, actions };
-    encode_main_wal_record_frame_into(frame, 1, &mut bytes).expect("encode");
+    encode_main_wal_record_frame_into(frame, 1, &mut bytes).expect("");
     bytes
 }
 
@@ -24,16 +24,14 @@ impl Log {
     fn new() -> Self {
         Self(encode_marked_wal_file_header().to_vec())
     }
-
     fn wave(&mut self, records: &[Vec<u8>]) -> std::ops::Range<usize> {
         let start = self.0.len();
         let mut wave = vec![0; WAL_WAVE_MARK_BYTES];
         wave.extend(records.concat());
-        complete_wal_wave_mark(&mut wave, start as u64).expect("mark");
+        complete_wal_wave_mark(&mut wave, start as u64).expect("");
         self.0.extend(wave);
         start..self.0.len()
     }
-
     fn wave_up_to(&mut self, tx_id: u64, offset: usize) {
         let begin = self.0.len() + WAL_WAVE_MARK_BYTES + commit(tx_id, 1).len() - 1;
         let size = 1 + (offset + 2 * BLOCK_SIZE - 1 - begin % BLOCK_SIZE) % BLOCK_SIZE;
@@ -54,7 +52,7 @@ fn read_from(log: &[u8], restart: usize) -> (Vec<u64>, Option<io::ErrorKind>) {
 
 fn read_file(image: &[u8], restart: usize) -> (Vec<u64>, Option<io::ErrorKind>) {
     let frames = || {
-        let header = decode_wal_file_header(&image[..8].try_into().unwrap()).expect("header");
+        let header = decode_wal_file_header(&image[..8].try_into().unwrap()).expect("");
         let mut file = Cursor::new(image);
         file.set_position(8);
         WalFrames::new(file, header, 1)
@@ -65,11 +63,11 @@ fn read_file(image: &[u8], restart: usize) -> (Vec<u64>, Option<io::ErrorKind>) 
         if restart > 0 && found.len() == restart {
             let position = records.position();
             records = frames();
-            records.resume_at(position).expect("resume");
+            records.resume_at(position).expect("");
         }
         match records.next() {
             Some(Ok((_, MainWalRecordFrame::TxCommitBatch { tx_id, .. }))) => found.push(tx_id),
-            Some(Ok(other)) => panic!("unexpected {other:?}"),
+            Some(Ok(other)) => panic!("{other:?}"),
             Some(Err(error)) => return (found, Some(error.kind())),
             None => return (found, None),
         }
@@ -107,10 +105,10 @@ fn the_last_wave_is_dropped_whichever_of_its_blocks_are_missing() {
             for restart in [0, 1] {
                 let (found, end) = read_from(&image, restart);
                 let context = format!("offset {offset}, lost {lost:b}, {found:?}, {end:?}");
-                assert!([1, 2, 3, 4].starts_with(&found), "{context}");
-                assert!(!found.is_empty(), "{context}");
-                assert_ne!(end, Some(InvalidData), "{context}");
-                assert!(found.len() == 4 || image != log.0, "{context}");
+                assert!([1, 2, 3, 4].starts_with(&found));
+                assert!(!found.is_empty());
+                assert_ne!(end, Some(InvalidData));
+                assert!(found.len() == 4 || image != log.0);
             }
         }
     }
@@ -126,12 +124,12 @@ fn the_last_wave_is_dropped_wherever_its_write_stopped() {
             for restart in [0, 1] {
                 let (found, end) = read_from(&log.0[..stop], restart);
                 let context = format!("offset {offset}, stop {stop}, {found:?}, {end:?}");
-                assert!([1, 2, 3].starts_with(&found), "{context}");
-                assert!(!found.is_empty(), "{context}");
+                assert!([1, 2, 3].starts_with(&found));
+                assert!(!found.is_empty());
                 if stop + 4 <= wave.end {
-                    assert_ne!(end, Some(InvalidData), "{context}");
+                    assert_ne!(end, Some(InvalidData));
                 } else {
-                    assert!(end.is_some(), "{context}");
+                    assert!(end.is_some());
                 }
             }
         }
@@ -139,9 +137,9 @@ fn the_last_wave_is_dropped_wherever_its_write_stopped() {
         let mark = log.wave(&[]);
         for stop in mark {
             let (found, ends) = read(&log.0[..stop]);
-            assert_eq!(found, [1, 2, 3, 4], "{offset}, {stop}");
-            assert_eq!(ends.is_none(), stop == end, "{offset}, {stop}");
-            assert_ne!(ends, Some(InvalidData), "{offset}, {stop}");
+            assert_eq!(found, [1, 2, 3, 4]);
+            assert_eq!(ends.is_none(), stop == end);
+            assert_ne!(ends, Some(InvalidData));
         }
     }
 }
@@ -157,9 +155,9 @@ fn the_last_wave_is_dropped_wherever_the_file_ends() {
             for stop in wave.clone() {
                 let (found, end) = read_file(&log.0[..stop], restart);
                 let context = format!("offset {offset}, stop {stop}, {found:?}, {end:?}");
-                assert!([1, 2, 3].starts_with(&found), "{context}");
-                assert!(!found.is_empty(), "{context}");
-                assert_ne!(end, Some(InvalidData), "{context}");
+                assert!([1, 2, 3].starts_with(&found));
+                assert!(!found.is_empty());
+                assert_ne!(end, Some(InvalidData));
             }
         }
     }
@@ -177,8 +175,8 @@ fn a_damaged_wave_is_not_dropped_because_the_next_one_was_cut_off() {
             image[at] ^= 0x80;
             for stop in last.start..=last.end {
                 let (found, end) = read_file(&image[..stop], 0);
-                assert_eq!(found, [1], "offset {offset}, byte {at}, stop {stop}");
-                assert_eq!(end, Some(InvalidData), "{offset}, byte {at}, stop {stop}");
+                assert_eq!(found, [1]);
+                assert_eq!(end, Some(InvalidData));
             }
         }
     }
@@ -190,8 +188,8 @@ fn the_first_wave_after_a_checkpoint_is_dropped_too() {
     let wave = log.wave(&three_commits());
     for lost in 1..1 << blocks(&wave) {
         let (found, end) = read(&without_blocks(&log.0, &wave, lost));
-        assert!([2, 3, 4].starts_with(&found), "{lost:b}: {found:?}");
-        assert_ne!(end, Some(InvalidData), "{lost:b}");
+        assert!([2, 3, 4].starts_with(&found));
+        assert_ne!(end, Some(InvalidData));
     }
 }
 
@@ -210,8 +208,8 @@ fn a_damaged_byte_in_the_last_wave_is_never_an_unfinished_write() {
                 }
                 for restart in [0, 1] {
                     let (found, end) = read_from(&image, restart);
-                    assert!([1, 2, 3, 4].starts_with(&found), "{at}: {found:?}");
-                    assert_eq!(end, Some(InvalidData), "offset {offset}, byte {at}");
+                    assert!([1, 2, 3, 4].starts_with(&found));
+                    assert_eq!(end, Some(InvalidData));
                 }
             }
         }
@@ -237,17 +235,13 @@ fn a_wave_with_another_one_behind_it_is_never_dropped() {
                 let mark_lost = image[mark.clone()] != log.0[mark];
                 if image != log.0 && (marked || !mark_lost) {
                     let end = read(&image).1;
-                    assert_eq!(end, Some(InvalidData), "{offset}, {marked}, {lost:b}");
+                    assert_eq!(end, Some(InvalidData));
                 }
             }
             for at in wave {
                 let mut image = log.0.clone();
                 image[at] ^= 1;
-                assert_eq!(
-                    read(&image).1,
-                    Some(InvalidData),
-                    "{offset}, {marked}, {at}"
-                );
+                assert_eq!(read(&image).1, Some(InvalidData));
             }
         }
     }
@@ -274,15 +268,15 @@ fn a_wave_that_was_cut_does_not_judge_the_next_one() {
         let mark = log.wave(&[]);
         for lost in 1..1 << blocks(&mark) {
             let (found, end) = read(&without_blocks(&log.0, &mark, lost));
-            assert_eq!(found, [1, 2], "{offset}, {lost:b}");
-            assert_ne!(end, Some(InvalidData), "{offset}, {lost:b}");
+            assert_eq!(found, [1, 2]);
+            assert_ne!(end, Some(InvalidData));
         }
         let next = log.wave(&[commit(5, 700), commit(6, 700)]);
         assert_eq!(read(&log.0), (vec![1, 2, 5, 6], None));
         for lost in 1..1 << blocks(&next) {
             let (found, end) = read(&without_blocks(&log.0, &next, lost));
             assert!([1, 2, 5, 6].starts_with(&found) && found.len() >= 2);
-            assert_ne!(end, Some(InvalidData), "{offset}, {lost:b}");
+            assert_ne!(end, Some(InvalidData));
         }
     }
 }
@@ -302,7 +296,7 @@ fn a_damaged_mark_behind_a_cut_does_not_drop_later_waves() {
             let mut image = log.0.clone();
             image[at] ^= damage;
             if image != log.0 {
-                assert_eq!(read(&image), (vec![2], Some(InvalidData)), "byte {at}");
+                assert_eq!(read(&image), (vec![2], Some(InvalidData)));
             }
         }
     }

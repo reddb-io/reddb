@@ -10,14 +10,12 @@ import { tmpdir } from 'node:os'
 import { resolve, dirname, extname, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium, firefox } from 'playwright'
-
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 const prefix = '/packages/browser/src/'
 const password = 'native browser interop master'
 const browsers = { chromium, firefox }
 const selected = (process.env.REDDB_BROWSER_BROWSERS || 'chromium,firefox').split(',').filter(name => browsers[name])
 let binary, temporary, server, origin
-
 before(async () => {
   if (process.env.REDDB_LOCAL_SERVICE_BINARY) binary = process.env.REDDB_LOCAL_SERVICE_BINARY
   else {
@@ -37,12 +35,10 @@ before(async () => {
   server.listen(0, '127.0.0.1'); await once(server, 'listening')
   origin = `http://127.0.0.1:${server.address().port}`
 })
-
 after(async () => {
   if (server?.listening) await new Promise(resolve => server.close(resolve))
   if (temporary) await rm(temporary, { recursive: true, force: true })
 })
-
 async function start(path, credential = password) {
   const child = spawn(binary, [...(process.env.REDDB_LOCAL_SERVICE_IS_RED ? ['workspace-store'] : []), '--path', path], { stdio: ['pipe', 'pipe', 'pipe'] })
   const lines = createInterface({ input: child.stdout })
@@ -78,7 +74,6 @@ async function start(path, credential = password) {
     },
   }
 }
-
 test('native service enforces private ownership, rejects Origin, and recovers atomic credentials', { timeout: 120_000 }, async () => {
   const path = resolve(temporary, 'native.rdb')
   let service = await start(path)
@@ -104,7 +99,6 @@ test('native service enforces private ownership, rejects Origin, and recovers at
   await assert.rejects(start(corrupt), /exited before readiness/)
   assert.deepEqual(await readFile(corrupt), bytes)
 })
-
 for (const name of selected) test(`${name}: native to WASM to native Vault and mixed transaction compatibility`, { timeout: 120_000 }, async () => {
   const path = resolve(temporary, `${name}.rdb`)
   let service = await start(path)

@@ -5,7 +5,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.Statement;
-
 public final class JdbcClient {
     public static void main(String[] args) throws Exception {
         String port = System.getenv("PGPORT");

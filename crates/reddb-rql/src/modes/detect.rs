@@ -68,7 +68,6 @@ pub fn detect_mode(input: &str) -> QueryMode {
     if head == "match" && !rest.is_empty() {
         return QueryMode::Cypher;
     }
-
     if (!rest.is_empty()
         && matches!(
             head,
@@ -189,7 +188,6 @@ pub fn detect_mode(input: &str) -> QueryMode {
     if is_natural_language(trimmed, head, rest) {
         return QueryMode::Natural;
     }
-
     QueryMode::Unknown
 }
 
@@ -263,7 +261,6 @@ fn unquoted_chunks(mut query: &str) -> impl Iterator<Item = &str> {
         Some(plain)
     })
 }
-
 fn is_sparql_variable_start(input: &str) -> bool {
     input
         .chars()
@@ -271,7 +268,6 @@ fn is_sparql_variable_start(input: &str) -> bool {
         .and_then(|ch| ch.to_lowercase().next())
         .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
 }
-
 fn is_natural_language(input: &str, head: &str, rest: &str) -> bool {
     let question_starters = [
         "find", "show", "list", "what", "which", "where", "how", "who", "get", "give", "tell",
@@ -313,11 +309,9 @@ fn is_natural_language(input: &str, head: &str, rest: &str) -> bool {
         .nth(1)
         .is_some()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn mixed_case_detection_preserves_word_boundaries_and_precedence() {
         for (input, expected) in [
@@ -337,10 +331,9 @@ mod tests {
             ("selectÁ x", QueryMode::Unknown),
             ("approximate_long_identifier rank of x", QueryMode::Unknown),
         ] {
-            assert_eq!(detect_mode(input), expected, "{input}");
+            assert_eq!(detect_mode(input), expected);
         }
     }
-
     #[test]
     fn test_sql_detection() {
         assert_eq!(
@@ -436,7 +429,6 @@ mod tests {
         assert_eq!(detect_mode("SHOW STATS users"), QueryMode::Sql);
         assert_eq!(detect_mode("EXPLAIN MIGRATION *"), QueryMode::Sql);
     }
-
     #[test]
     fn test_gremlin_detection() {
         assert_eq!(detect_mode("g.V()"), QueryMode::Gremlin);
@@ -458,7 +450,6 @@ mod tests {
             QueryMode::Gremlin
         );
     }
-
     #[test]
     fn test_cypher_detection() {
         assert_eq!(
@@ -478,7 +469,6 @@ mod tests {
             QueryMode::Cypher
         );
     }
-
     #[test]
     fn test_sparql_detection() {
         assert_eq!(
@@ -498,7 +488,6 @@ mod tests {
             QueryMode::Sparql
         );
     }
-
     #[test]
     fn test_path_detection() {
         assert_eq!(
@@ -514,7 +503,6 @@ mod tests {
             QueryMode::Path
         );
     }
-
     #[test]
     fn test_natural_detection() {
         assert_eq!(

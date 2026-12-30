@@ -2,10 +2,8 @@ export type AuthOptions =
   | { token: string }
   | { apiKey: string }
   | { username: string; password: string; loginUrl?: string }
-
 export type ConnectionMode = 'read-write' | 'read-only'
 export type RoutingMode = 'auto' | 'direct' | 'single-endpoint'
-
 export interface ConnectOptions {
   WebSocketImpl?: typeof globalThis.WebSocket
   auth?: AuthOptions
@@ -15,7 +13,6 @@ export interface ConnectOptions {
   allowPrimaryFallback?: boolean
   clusterHttpSeed?: string
 }
-
 export interface QueryResult {
   statement: string
   affected: number
@@ -25,7 +22,6 @@ export interface QueryResult {
   bookmark?: string
   stats?: Record<string, unknown>
 }
-
 export type QueryParam =
   | null
   | boolean
@@ -38,7 +34,6 @@ export type QueryParam =
   | Float64Array
   | number[]
   | Record<string, unknown>
-
 export interface InsertResult { affected: number; rid: string | number; id: string | number }
 export interface BulkInsertResult {
   affected: number
@@ -55,21 +50,17 @@ export interface CollectionMeta {
 }
 export interface HealthResult { ok: boolean; version: string }
 export interface VersionResult { version: string; protocol: string }
-
 export type Role = 'read' | 'write' | 'admin'
-
 export interface LoginResult {
   token: string
   username: string
   role: Role
   expires_at: number
 }
-
 export interface WhoamiResult { username: string; role: Role }
 export interface CreateApiKeyResult { key: string; role: Role; created_at: number }
 export interface ChangePasswordResult { ok: true }
 export interface RevokeApiKeyResult { ok: true }
-
 export class RedDBError extends Error {
   readonly name: 'RedDBError' | 'EmbeddedNotSupported'
   readonly code: string
@@ -78,7 +69,6 @@ export class RedDBError extends Error {
   readonly retryAfterMs?: number
   constructor(code: string, message: string, data?: unknown)
 }
-
 export interface CachePutOptions {
   ttl_ms?: number
   tags?: string[]
@@ -91,9 +81,7 @@ export interface CachePutOptions {
     version?: number
   }
 }
-
 export type CacheExistsStatus = 'present' | 'absent' | 'maybe'
-
 export interface CacheEntryResult {
   key: string
   value: Uint8Array | null
@@ -103,17 +91,14 @@ export interface CacheEntryResult {
   version: number | null
   stale: boolean
 }
-
 export interface CacheHitResult extends CacheEntryResult {
   value: Uint8Array
   size_bytes: number
 }
-
 export interface CachePutEntry extends CachePutOptions {
   key: string
   value: Uint8Array | string
 }
-
 export class CacheClient {
   scope(namespace: string): ScopedCacheClient
   get(namespace: string, key: string): Promise<Uint8Array | null>
@@ -135,7 +120,6 @@ export class CacheClient {
   invalidateTags(namespace: string, tags: string[]): Promise<number>
   flushNamespace(namespace: string): Promise<void>
 }
-
 export class ScopedCacheClient {
   readonly namespace: string
   get(key: string): Promise<Uint8Array | null>
@@ -152,7 +136,6 @@ export class ScopedCacheClient {
   invalidateTags(tags: string[]): Promise<number>
   flush(): Promise<void>
 }
-
 export interface KvWatchEvent {
   key: string
   op: 'insert' | 'update' | 'delete'
@@ -162,14 +145,12 @@ export interface KvWatchEvent {
   committed_at: number
   dropped_event_count: number
 }
-
 export interface KvWatchOptions {
   collection?: string
   sinceLsn?: number | bigint
   limit?: number
   onCursor?: (nextLsn: bigint) => void | Promise<void>
 }
-
 export class KvClient {
   put(
     key: string,
@@ -188,13 +169,11 @@ export class KvClient {
   watch(key: string, options?: KvWatchOptions): AsyncIterable<KvWatchEvent>
   watchPrefix(prefix: string, options?: KvWatchOptions): AsyncIterable<KvWatchEvent>
 }
-
 export interface DocumentInsertResult<T extends Record<string, unknown> = Record<string, unknown>> {
   affected: number
   rid: string | number
   item: T & { rid: string | number }
 }
-
 export class DocumentClient {
   insert<T extends Record<string, unknown> = Record<string, unknown>>(
     collection: string,
@@ -215,7 +194,6 @@ export class DocumentClient {
   ): Promise<T & { rid: string | number }>
   delete(collection: string, rid: string | number): Promise<DeleteResult>
 }
-
 export class QueueClient {
   scope(queue: string): ScopedQueueClient
   push(
@@ -238,7 +216,6 @@ export class QueueClient {
     options: { waitMs: number; group?: string; count?: number },
   ): Promise<Array<QueueWaitEntry<T>>>
 }
-
 export class ScopedQueueClient {
   readonly name: string
   push(
@@ -262,20 +239,17 @@ export class ScopedQueueClient {
   extend(deliveryId: string | number): Promise<QueryResult>
   consumer<T = unknown>(options: QueueConsumerOptions<T>): QueueConsumer<T>
 }
-
 export interface QueueReceiveBackoffOptions {
   initialMs?: number
   maxMs?: number
   multiplier?: number
   jitter?: boolean
 }
-
 export interface QueueConsumerContext {
   readonly signal: AbortSignal
   readonly deliveryId: string
   extendLease(): Promise<QueryResult>
 }
-
 export interface QueueConsumerOptions<T = unknown> {
   consumer: string
   group?: string
@@ -288,9 +262,7 @@ export interface QueueConsumerOptions<T = unknown> {
   handleMessage(message: QueueWaitEntry<T>, context: QueueConsumerContext): void | Promise<void>
   onError?(error: unknown, message: QueueWaitEntry<T> | null): void | Promise<void>
 }
-
 export type QueueConsumerState = 'idle' | 'running' | 'paused' | 'stopping' | 'stopped' | 'failed'
-
 export interface QueueConsumerStatus {
   readonly state: QueueConsumerState
   readonly isRunning: boolean
@@ -298,7 +270,6 @@ export interface QueueConsumerStatus {
   readonly inFlight: number
   readonly concurrency: number
 }
-
 export class QueueConsumer<T = unknown> {
   constructor(queue: ScopedQueueClient, options: QueueConsumerOptions<T>)
   readonly status: QueueConsumerStatus
@@ -309,7 +280,6 @@ export class QueueConsumer<T = unknown> {
   resume(): this
   finished(): Promise<void>
 }
-
 export interface QueueWaitEntry<T = unknown> {
   message_id: string | number
   delivery_id: string | number
@@ -318,7 +288,6 @@ export interface QueueWaitEntry<T = unknown> {
   delivery_count: number
   [key: string]: unknown
 }
-
 export class TypedQueryBuilder<T extends Record<string, unknown> = Record<string, unknown>> {
   select(): TypedQueryBuilder<T>
   select(column: '*'): TypedQueryBuilder<T>
@@ -328,16 +297,13 @@ export class TypedQueryBuilder<T extends Record<string, unknown> = Record<string
   where(condition: string, ...params: QueryParam[]): TypedQueryBuilder<T>
   run(): Promise<T[]>
 }
-
 export type Row = Record<string, unknown>
-
 export interface StreamDescriptor {
   result_kind?: string
   columns?: Array<{ name: string; type?: string; nullable?: boolean }>
   schema_fingerprint?: string
   [key: string]: unknown
 }
-
 export interface StreamCursor {
   token: string
   snapshot_lsn?: number
@@ -345,7 +311,6 @@ export interface StreamCursor {
   expires_at_ms?: number
   resumable?: boolean
 }
-
 export interface StreamEndEnvelope {
   row_count?: number
   committed_rid?: number
@@ -354,17 +319,14 @@ export interface StreamEndEnvelope {
   snapshot_lsn?: number
   [key: string]: unknown
 }
-
 export interface StreamOptions {
   signal?: AbortSignal
   cursor?: string
 }
-
 export interface InputStreamOptions {
   signal?: AbortSignal
   columns?: string[]
 }
-
 export class RowReadable implements AsyncIterable<Row> {
   readonly descriptor: StreamDescriptor | null
   readonly cursor: StreamCursor | null
@@ -375,7 +337,6 @@ export class RowReadable implements AsyncIterable<Row> {
   cancel(reason?: string): Promise<void>
   [Symbol.asyncIterator](): AsyncIterableIterator<Row>
 }
-
 export class RowWritable {
   readonly endInfo: StreamEndEnvelope | null
   write(row: Row): Promise<void>
@@ -383,7 +344,6 @@ export class RowWritable {
   completion(): Promise<StreamEndEnvelope>
   cancel(reason?: string): Promise<void>
 }
-
 export class Collection {
   readonly name: string
   query(sql: string): Promise<QueryResult>
@@ -392,7 +352,6 @@ export class Collection {
   stream(sql: string, opts?: StreamOptions): RowReadable
   inputStream(opts?: InputStreamOptions): RowWritable
 }
-
 export class ConfigClient {
   put(
     key: string,
@@ -406,7 +365,6 @@ export class ConfigClient {
   get(key: string, options?: { collection?: string }): Promise<QueryResult>
   resolve(key: string, options?: { collection?: string }): Promise<QueryResult>
 }
-
 export class VaultClient {
   put(
     key: string,
@@ -417,18 +375,14 @@ export class VaultClient {
   reveal(key: string, options?: { collection?: string }): Promise<QueryResult>
   unseal(key: string, options?: { collection?: string }): Promise<QueryResult>
 }
-
 export class EmbeddedNotSupported extends RedDBError {
   readonly name: 'EmbeddedNotSupported'
   readonly code: 'EmbeddedNotSupported'
   readonly uri: string
   constructor(uri: string)
 }
-
 export const EMBEDDED_REJECTION_MESSAGE: string
-
 export function isEmbeddedUri(uri: string): boolean
-
 export interface RedDBTransaction {
   query(sql: string): Promise<QueryResult>
   query(sql: string, params: QueryParam[]): Promise<QueryResult>
@@ -445,10 +399,8 @@ export interface RedDBTransaction {
     callback: (tx: RedDBTransaction) => T | Promise<T>,
   ): Promise<T>
 }
-
 export type ReadOptions = { consistency: 'strong' | 'local' }
   | { consistency: 'bounded_staleness'; maxLagMs: number }
-
 export class RedDB {
   readonly connectionMode: ConnectionMode
   readonly effectiveRoutingMode: 'direct' | 'single-endpoint'
@@ -464,7 +416,6 @@ export class RedDB {
   readonly config: (collection?: string) => ConfigClient
   readonly vault: (collection?: string) => VaultClient
   readonly secrets: (collection: string) => VaultClient
-
   query(sql: string): Promise<QueryResult>
   query(sql: string, params: QueryParam[]): Promise<QueryResult>
   query(sql: string, ...params: QueryParam[]): Promise<QueryResult>
@@ -491,24 +442,19 @@ export class RedDB {
   delete(collection: string, id: string | number): Promise<DeleteResult>
   health(): Promise<HealthResult>
   version(): Promise<VersionResult>
-
   login(username: string, password: string): Promise<LoginResult>
   whoami(): Promise<WhoamiResult>
   changePassword(currentPassword: string, newPassword: string): Promise<ChangePasswordResult>
   createApiKey(opts?: { username?: string; role?: Role }): Promise<CreateApiKeyResult>
   revokeApiKey(key: string): Promise<RevokeApiKeyResult>
-
   close(): Promise<void>
 }
-
 export function connect(uri: string, options?: ConnectOptions): Promise<RedDB>
-
 export function login(
   loginUrl: string,
   credentials: { username: string; password: string },
   options?: { fetch?: typeof fetch; signal?: AbortSignal; now?: () => number },
 ): Promise<LoginResult>
-
 export interface ParsedUri {
   kind: 'embedded' | 'http' | 'https' | 'red' | 'reds' | 'redws' | 'redwss' | 'grpc' | 'grpcs' | 'pg'
   host?: string
@@ -523,10 +469,8 @@ export interface ParsedUri {
   params?: URLSearchParams
   originalUri: string
 }
-
 export function parseUri(uri: string, tls?: boolean): ParsedUri
 export function deriveLoginUrl(parsed: ParsedUri): string
-
 export const HASH_SLOT_COUNT: 16384
 export const HASH_SLOT_GOLDEN_VECTORS: ReadonlyArray<readonly [Uint8Array, number]>
 export function blake3(input: Uint8Array | string): Uint8Array

@@ -1,4 +1,12 @@
 use super::*;
+use crate::runtime::vector_turbo_kind::TurboCollectionState;
+use crate::storage::doc_bitmap_cache::DocBitmapCache;
+use crate::storage::engine::vector_sq8::VectorSq8Cache;
+use crate::storage::engine::DistanceResult;
+use crate::storage::ml::{MlRuntime, SemanticCache, SemanticCacheConfig};
+use crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine;
+use crate::storage::timeseries::HypertableRegistry;
+use std::collections::HashMap;
 
 pub(crate) struct NativeArtifactBuild {
     pub records: Vec<(NativeVectorArtifactSummary, Vec<u8>)>,
@@ -13,7 +21,6 @@ impl RedDB {
         artifact_count: usize,
     ) -> NativeRegistrySummary {
         const SAMPLE_LIMIT: usize = 32;
-
         let collection_names: Vec<_> = metadata
             .catalog
             .stats_by_collection
@@ -72,7 +79,6 @@ impl RedDB {
             .cloned()
             .collect::<Vec<_>>();
         let vector_artifact_count = artifact_count as u32;
-
         NativeRegistrySummary {
             collection_count: metadata.catalog.total_collections as u32,
             index_count: metadata.indexes.len() as u32,
@@ -110,7 +116,6 @@ impl RedDB {
             vector_artifacts,
         }
     }
-
     pub(crate) fn native_vector_artifact_records(
         &self,
     ) -> Result<NativeArtifactBuild, Box<dyn std::error::Error>> {
@@ -268,7 +273,6 @@ impl RedDB {
                     checksum: crate::storage::engine::crc32(&bytes) as u64,
                 };
                 artifacts.push((summary, bytes));
-
                 let n_lists = ((stats.node_count as f64).sqrt().ceil() as usize).max(1);
                 let mut ivf = IvfIndex::new(IvfConfig::new(dimension, n_lists));
                 let training = manager
@@ -306,7 +310,6 @@ impl RedDB {
                 };
                 artifacts.push((ivf_summary, ivf_bytes));
             }
-
             if !graph_edges.is_empty() {
                 let bytes = Self::serialize_native_graph_adjacency_artifact(&graph_edges);
                 let (edge_count, node_count, label_count) =
@@ -322,7 +325,6 @@ impl RedDB {
                 };
                 artifacts.push((summary, bytes));
             }
-
             if !fulltext_documents.is_empty() {
                 let bytes =
                     Self::serialize_native_fulltext_artifact(&collection, &fulltext_documents);
@@ -339,7 +341,6 @@ impl RedDB {
                 };
                 artifacts.push((summary, bytes));
             }
-
             if !document_records.is_empty() {
                 let bytes = Self::serialize_native_document_pathvalue_artifact(
                     &collection,
@@ -388,7 +389,6 @@ impl RedDB {
             deferred_collections,
         })
     }
-
     fn serialize_native_graph_adjacency_artifact(
         edges: &[(EntityId, String, String, String, f32)],
     ) -> Vec<u8> {
@@ -408,7 +408,6 @@ impl RedDB {
             edges,
         })
     }
-
     pub(crate) fn inspect_native_graph_adjacency_artifact(
         bytes: &[u8],
     ) -> Result<(u64, u64, u32), String> {
@@ -424,7 +423,6 @@ impl RedDB {
         }
         Ok((edge_count, nodes.len() as u64, labels.len() as u32))
     }
-
     fn serialize_native_fulltext_artifact(
         collection: &str,
         documents: &[(EntityId, String)],
@@ -442,7 +440,6 @@ impl RedDB {
                     .push((entity_id.raw(), count));
             }
         }
-
         let terms = postings
             .into_iter()
             .map(|(term, postings)| reddb_file::NativeFulltextTerm {
@@ -464,7 +461,6 @@ impl RedDB {
             terms,
         })
     }
-
     pub(crate) fn inspect_native_fulltext_artifact(
         bytes: &[u8],
     ) -> Result<(u64, u64, u64), String> {
@@ -480,7 +476,6 @@ impl RedDB {
             posting_count,
         ))
     }
-
     fn serialize_native_document_pathvalue_artifact(
         collection: &str,
         documents: &[(EntityId, Vec<(String, String)>)],
@@ -503,7 +498,6 @@ impl RedDB {
             docs,
         })
     }
-
     pub(crate) fn inspect_native_document_pathvalue_artifact(
         bytes: &[u8],
     ) -> Result<(u64, u64, u64, u64), String> {
@@ -527,7 +521,6 @@ impl RedDB {
             values.len() as u64,
         ))
     }
-
     fn native_document_pathvalue_for_entity(
         entity_id: EntityId,
         data: &EntityData,
@@ -592,7 +585,6 @@ impl RedDB {
             Ok(Some((entity_id, entries)))
         }
     }
-
     fn collect_native_document_entries_from_value(
         path: &str,
         value: &Value,
@@ -612,7 +604,6 @@ impl RedDB {
         }
         Ok(())
     }
-
     fn collect_native_document_entries_from_json(
         path: &str,
         value: &JsonValue,
@@ -666,7 +657,6 @@ impl RedDB {
         }
         Ok(())
     }
-
     fn native_json_scalar_text(value: &JsonValue) -> Option<String> {
         match value {
             JsonValue::Null => None,
@@ -678,7 +668,6 @@ impl RedDB {
             JsonValue::Array(_) | JsonValue::Object(_) => None,
         }
     }
-
     fn native_fulltext_text_for_entity(data: &EntityData) -> String {
         match data {
             EntityData::Row(row) => {
@@ -714,7 +703,6 @@ impl RedDB {
             EntityData::QueueMessage(_) => String::new(),
         }
     }
-
     fn native_value_text(value: &Value) -> Option<String> {
         match value {
             Value::Text(value) => Some(value.to_string()),
@@ -811,7 +799,6 @@ impl RedDB {
             Value::Secret(_) | Value::Password(_) => None,
         }
     }
-
     fn native_fulltext_tokenize(text: &str) -> Vec<String> {
         text.to_lowercase()
             .split(|c: char| !c.is_alphanumeric())
@@ -819,12 +806,10 @@ impl RedDB {
             .map(|s| s.to_string())
             .collect()
     }
-
     pub(crate) fn native_recovery_summary_from_metadata(
         metadata: &PhysicalMetadataFile,
     ) -> NativeRecoverySummary {
         const SAMPLE_LIMIT: usize = 16;
-
         let snapshots: Vec<_> = metadata
             .snapshots
             .iter()
@@ -852,7 +837,6 @@ impl RedDB {
                 total_entities: export.total_entities as u64,
             })
             .collect();
-
         NativeRecoverySummary {
             snapshot_count: metadata.snapshots.len() as u32,
             export_count: metadata.exports.len() as u32,
@@ -864,12 +848,10 @@ impl RedDB {
             exports,
         }
     }
-
     pub(crate) fn native_catalog_summary_from_metadata(
         metadata: &PhysicalMetadataFile,
     ) -> NativeCatalogSummary {
         const SAMPLE_LIMIT: usize = 32;
-
         let collections: Vec<_> = metadata
             .catalog
             .stats_by_collection
@@ -882,7 +864,6 @@ impl RedDB {
                 segments: stats.segments as u32,
             })
             .collect();
-
         NativeCatalogSummary {
             collection_count: metadata.catalog.total_collections as u32,
             total_entities: metadata.catalog.total_entities as u64,
@@ -895,7 +876,6 @@ impl RedDB {
             collections,
         }
     }
-
     pub(crate) fn native_metadata_state_summary_from_metadata(
         metadata: &PhysicalMetadataFile,
     ) -> NativeMetadataStateSummary {
@@ -906,14 +886,12 @@ impl RedDB {
             last_healed_at_unix_ms: metadata.last_healed_at_unix_ms,
         }
     }
-
     pub(crate) fn inspect_native_header_against_metadata(
         native: PhysicalFileHeader,
         metadata: &PhysicalMetadataFile,
     ) -> NativeHeaderInspection {
         let expected = Self::native_header_from_metadata(metadata);
         let mut mismatches = Vec::new();
-
         if native.format_version != expected.format_version {
             mismatches.push(NativeHeaderMismatch {
                 field: "format_version",
@@ -1012,7 +990,6 @@ impl RedDB {
                 expected: expected.manifest_event_count.to_string(),
             });
         }
-
         NativeHeaderInspection {
             native,
             expected,
@@ -1020,31 +997,26 @@ impl RedDB {
             mismatches,
         }
     }
-
     pub(crate) fn repair_policy_for_inspection(
         inspection: &NativeHeaderInspection,
     ) -> NativeHeaderRepairPolicy {
         if inspection.consistent {
             return NativeHeaderRepairPolicy::InSync;
         }
-
         if inspection.expected.sequence >= inspection.native.sequence {
             NativeHeaderRepairPolicy::RepairNativeFromMetadata
         } else {
             NativeHeaderRepairPolicy::NativeAheadOfMetadata
         }
     }
-
     pub(crate) fn prune_export_registry(&self, exports: &mut Vec<ExportDescriptor>) {
         let retention = self.options.export_retention.max(1);
         if exports.len() <= retention {
             return;
         }
-
         exports.sort_by_key(|export| export.created_at_unix_ms);
         let removed: Vec<ExportDescriptor> =
             exports.drain(0..(exports.len() - retention)).collect();
-
         for export in removed {
             let _ = fs::remove_file(&export.data_path);
             let _ = fs::remove_file(&export.metadata_path);
@@ -1054,7 +1026,6 @@ impl RedDB {
             let _ = fs::remove_file(binary_path);
         }
     }
-
     pub(crate) fn runtime_index_catalog(&self) -> IndexCatalog {
         let mut catalog = IndexCatalog::register_default_vector_graph(
             self.options.has_capability(Capability::Table),
@@ -1076,7 +1047,6 @@ impl RedDB {
         ));
         catalog
     }
-
     pub(crate) fn physical_index_state(&self) -> Vec<PhysicalIndexState> {
         let catalog = self.runtime_index_catalog();
         let snapshot = crate::catalog::snapshot_store_with_declarations(
@@ -1090,7 +1060,6 @@ impl RedDB {
         for metric in &snapshot.indices {
             metrics_by_name.insert(metric.name.clone(), metric.clone());
         }
-
         let mut states = Vec::new();
         for collection in snapshot.collections {
             if self
@@ -1122,18 +1091,14 @@ impl RedDB {
                 });
             }
         }
-
         states
     }
-
     pub(crate) fn physical_collection_roots(&self) -> BTreeMap<String, u64> {
         let mut roots = BTreeMap::new();
-
         for name in self.store.list_collections() {
             let Some(manager) = self.store.get_collection(&name) else {
                 continue;
             };
-
             let stats = manager.stats();
             let mut root = fnv1a_seed();
             fnv1a_hash_value(&mut root, &name);
@@ -1144,30 +1109,23 @@ impl RedDB {
             fnv1a_hash_value(&mut root, &stats.total_memory_bytes);
             fnv1a_hash_value(&mut root, &stats.seal_ops);
             fnv1a_hash_value(&mut root, &stats.consolidation.runs_completed);
-
             fnv1a_hash_value(&mut root, &manager.content_revision());
             roots.insert(name, root);
         }
-
         roots
     }
-
     pub fn table_ref(&self, table: impl Into<String>, row_id: u64) -> TableRef {
         TableRef::new(table, row_id)
     }
-
     pub fn node_ref(&self, collection: impl Into<String>, node_id: EntityId) -> NodeRef {
         NodeRef::new(collection, node_id)
     }
-
     pub fn vector_ref(&self, collection: impl Into<String>, vector_id: EntityId) -> VectorRef {
         VectorRef::new(collection, vector_id)
     }
-
     pub fn query(&self) -> QueryBuilder {
         QueryBuilder::new(self.store.clone())
     }
-
     pub fn similar(&self, collection: &str, vector: &[f32], k: usize) -> Vec<SimilarResult> {
         if self.store.get_collection(collection).is_none() {
             return Vec::new();
@@ -1182,7 +1140,6 @@ impl RedDB {
         }
         self.similar_brute_force(collection, vector, k)
     }
-
     fn similar_brute_force(
         &self,
         collection: &str,
@@ -1193,7 +1150,6 @@ impl RedDB {
             Some(m) => m,
             None => return Vec::new(),
         };
-
         let entities = manager.query_all(|_| true);
         let mut results: Vec<SimilarResult> = entities
             .iter()
@@ -1219,7 +1175,6 @@ impl RedDB {
                 }
             })
             .collect();
-
         results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
@@ -1228,7 +1183,6 @@ impl RedDB {
         results.truncate(k);
         results
     }
-
     fn get_or_build_hnsw_index(
         &self,
         collection: &str,
@@ -1248,7 +1202,6 @@ impl RedDB {
             }
         }
         let entities = manager.query_all(|_| true);
-
         let vectors: Vec<(u64, Vec<f32>)> = entities
             .iter()
             .filter_map(|e| match &e.data {
@@ -1267,11 +1220,9 @@ impl RedDB {
             .with_ef_construction(100)
             .with_ef_search(50);
         let mut hnsw = HnswIndex::new(query_dim, config);
-
         for (id, vec) in &vectors {
             hnsw.insert_with_id(*id, vec.clone());
         }
-
         let index = Arc::new(RwLock::new(hnsw));
         let mut indexes = self
             .vector_indexes
@@ -1291,11 +1242,10 @@ impl RedDB {
         );
         Some(index)
     }
-
     fn hnsw_results_to_similar(
         &self,
         collection: &str,
-        results: &[crate::storage::engine::DistanceResult],
+        results: &[DistanceResult],
     ) -> Vec<SimilarResult> {
         results
             .iter()
@@ -1316,7 +1266,6 @@ impl RedDB {
             })
             .collect()
     }
-
     pub(crate) fn invalidate_vector_index(&self, collection: &str) {
         let mut indexes = self
             .vector_indexes
@@ -1324,24 +1273,19 @@ impl RedDB {
             .unwrap_or_else(|e| e.into_inner());
         indexes.remove(collection);
     }
-
     pub fn get(&self, id: EntityId) -> Option<UnifiedEntity> {
         self.store.get_any(id).map(|(_, e)| e)
     }
-
     pub fn get_with_collection(&self, id: EntityId) -> Option<(String, UnifiedEntity)> {
         self.store.get_any(id)
     }
-
     pub fn batch_get(&self, ids: &[EntityId]) -> Vec<Option<UnifiedEntity>> {
         ids.iter().map(|id| self.get(*id)).collect()
     }
-
     pub fn batch(&self) -> BatchBuilder {
         BatchBuilder::new(self.store.clone(), self.preprocessors.clone())
             .with_runtime(self.runtime.get().cloned())
     }
-
     pub fn add_preprocessor(&mut self, preprocessor: Box<dyn Preprocessor>) {
         let mut preprocessors = self
             .preprocessors
@@ -1349,7 +1293,6 @@ impl RedDB {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         preprocessors.push(Arc::from(preprocessor));
     }
-
     pub fn linked_from(&self, id: EntityId) -> Vec<LinkedEntity> {
         self.store
             .get_refs_from(id)
@@ -1365,7 +1308,6 @@ impl RedDB {
             })
             .collect()
     }
-
     pub fn linked_to(&self, id: EntityId) -> Vec<LinkedEntity> {
         self.store
             .get_refs_to(id)
@@ -1381,25 +1323,15 @@ impl RedDB {
             })
             .collect()
     }
-
     pub fn store(&self) -> Arc<UnifiedStore> {
         self.store.clone()
     }
-
     pub(crate) fn turbo_collections(
         &self,
-    ) -> &Arc<
-        parking_lot::Mutex<
-            std::collections::HashMap<
-                String,
-                Arc<crate::runtime::vector_turbo_kind::TurboCollectionState>,
-            >,
-        >,
-    > {
+    ) -> &Arc<parking_lot::Mutex<HashMap<String, Arc<TurboCollectionState>>>> {
         self.turbo_collections
-            .get_or_init(|| Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())))
+            .get_or_init(|| Arc::new(parking_lot::Mutex::new(HashMap::new())))
     }
-
     pub(crate) fn refresh_turbo_vector(&self, collection: &str, entity: &UnifiedEntity) {
         let EntityData::Vector(vector) = &entity.data else {
             return;
@@ -1412,11 +1344,7 @@ impl RedDB {
             state.refresh(entity.id, &vector.dense);
         }
     }
-
-    pub(crate) fn turbo_state(
-        &self,
-        collection: &str,
-    ) -> Option<Arc<crate::runtime::vector_turbo_kind::TurboCollectionState>> {
+    pub(crate) fn turbo_state(&self, collection: &str) -> Option<Arc<TurboCollectionState>> {
         if !crate::runtime::vector_turbo_kind::is_turbo_for_db(self, collection) {
             return None;
         }
@@ -1432,8 +1360,7 @@ impl RedDB {
         let metric = contract
             .vector_metric
             .unwrap_or(crate::storage::engine::distance::DistanceMetric::Cosine);
-        let state =
-            Arc::new(crate::runtime::vector_turbo_kind::TurboCollectionState::new(dim, metric));
+        let state = Arc::new(TurboCollectionState::new(dim, metric));
         let mut guard = map.lock();
         let inserted_now = !guard.contains_key(collection);
         let entry = guard
@@ -1460,31 +1387,21 @@ impl RedDB {
         }
         Some(handle)
     }
-
-    pub fn ml_runtime(&self) -> &crate::storage::ml::MlRuntime {
-        self.ml_runtime.get_or_init(|| {
-            crate::storage::ml::MlRuntime::in_memory(std::sync::Arc::new(|_handle| {
-                Ok(String::new())
-            }))
-        })
+    pub fn ml_runtime(&self) -> &MlRuntime {
+        self.ml_runtime
+            .get_or_init(|| MlRuntime::in_memory(std::sync::Arc::new(|_handle| Ok(String::new()))))
     }
-
-    pub fn semantic_cache(&self) -> &Arc<crate::storage::ml::SemanticCache> {
-        self.semantic_cache.get_or_init(|| {
-            Arc::new(crate::storage::ml::SemanticCache::new(
-                crate::storage::ml::SemanticCacheConfig::default(),
-            ))
-        })
+    pub fn semantic_cache(&self) -> &Arc<SemanticCache> {
+        self.semantic_cache
+            .get_or_init(|| Arc::new(SemanticCache::new(SemanticCacheConfig::default())))
     }
-
-    pub fn hypertables(&self) -> &Arc<crate::storage::timeseries::HypertableRegistry> {
+    pub fn hypertables(&self) -> &Arc<HypertableRegistry> {
         self.hypertables
-            .get_or_init(|| Arc::new(crate::storage::timeseries::HypertableRegistry::new()))
+            .get_or_init(|| Arc::new(HypertableRegistry::new()))
     }
-
-    pub fn doc_bitmap_cache(&self) -> &Arc<crate::storage::doc_bitmap_cache::DocBitmapCache> {
+    pub fn doc_bitmap_cache(&self) -> &Arc<DocBitmapCache> {
         self.doc_bitmap_cache
-            .get_or_init(|| Arc::new(crate::storage::doc_bitmap_cache::DocBitmapCache::new()))
+            .get_or_init(|| Arc::new(DocBitmapCache::new()))
     }
     #[inline]
     pub fn doc_bitmap_cache_bytes_in_use(&self) -> u64 {
@@ -1498,16 +1415,14 @@ impl RedDB {
             .get()
             .map_or(0, |cache| cache.entries_count())
     }
-
     pub fn shed_doc_bitmap_cache_under_pressure(&self, quarters: u64) -> usize {
         self.doc_bitmap_cache
             .get()
             .map_or(0, |cache| cache.shed_under_pressure(quarters))
     }
-
-    pub fn vector_sq8_cache(&self) -> &Arc<crate::storage::engine::vector_sq8::VectorSq8Cache> {
+    pub fn vector_sq8_cache(&self) -> &Arc<VectorSq8Cache> {
         self.vector_sq8_cache
-            .get_or_init(|| Arc::new(crate::storage::engine::vector_sq8::VectorSq8Cache::new()))
+            .get_or_init(|| Arc::new(VectorSq8Cache::new()))
     }
     #[inline]
     pub fn vector_sq8_cache_bytes_in_use(&self) -> u64 {
@@ -1527,23 +1442,15 @@ impl RedDB {
             .get()
             .map_or(0, |cache| cache.vectors_count())
     }
-
     pub fn shed_vector_sq8_cache_under_pressure(&self, quarters: u64) -> usize {
         self.vector_sq8_cache
             .get()
             .map_or(0, |cache| cache.shed_under_pressure(quarters))
     }
-
-    pub fn continuous_aggregates(
-        &self,
-    ) -> &Arc<crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine> {
-        self.continuous_aggregates.get_or_init(|| {
-            Arc::new(
-                crate::storage::timeseries::continuous_aggregate::ContinuousAggregateEngine::new(),
-            )
-        })
+    pub fn continuous_aggregates(&self) -> &Arc<ContinuousAggregateEngine> {
+        self.continuous_aggregates
+            .get_or_init(|| Arc::new(ContinuousAggregateEngine::new()))
     }
-
     pub(crate) fn is_binary_dump(path: &Path) -> Result<bool, std::io::Error> {
         let mut file = File::open(path)?;
         let mut magic = [0u8; 4];
@@ -1555,12 +1462,11 @@ impl RedDB {
 #[cfg(test)]
 mod artifact_memory_tests {
     use super::*;
-
     #[test]
     fn a_collection_root_changes_with_every_change_and_only_then() {
-        let directory = tempfile::tempdir().expect("temporary database");
+        let directory = tempfile::tempdir().expect("");
         let options = RedDBOptions::persistent(directory.path().join("data.rdb"));
-        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("runtime");
+        let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("");
         let run = |sql: &str| {
             runtime.exec(sql);
         };
@@ -1578,27 +1484,26 @@ mod artifact_memory_tests {
         ] {
             run(sql);
             let after = runtime.db().physical_collection_roots();
-            assert_ne!(after["changed"], before["changed"], "{sql}");
-            assert_eq!(after["other"], before["other"], "{sql}");
+            assert_ne!(after["changed"], before["changed"]);
+            assert_eq!(after["other"], before["other"]);
             before = after;
         }
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         before = runtime.db().physical_collection_roots();
         run("DELETE FROM changed WHERE id = 1");
         let after = runtime.db().physical_collection_roots();
-        assert_ne!(after["changed"], before["changed"], "a row on disk");
-        runtime.graceful_shutdown(false).expect("close");
+        assert_ne!(after["changed"], before["changed"]);
+        runtime.graceful_shutdown(false).expect("");
         drop(runtime);
         let mut first_changes = Vec::new();
         for n in [1, 2] {
-            let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("reopen");
+            let runtime = crate::RedDBRuntime::with_options(options.clone()).expect("");
             runtime.exec(&format!("UPDATE changed SET n = {n} WHERE id = 2"));
             first_changes.push(runtime.db().physical_collection_roots()["changed"]);
-            runtime.graceful_shutdown(false).expect("close");
+            runtime.graceful_shutdown(false).expect("");
         }
         assert_ne!(first_changes[0], first_changes[1]);
     }
-
     #[test]
     fn document_artifact_paths_survive_shared_recovery_shapes() {
         let mut entity = UnifiedEntity::table_row(EntityId::new(1), "documents", 1, vec![]);
@@ -1606,32 +1511,28 @@ mod artifact_memory_tests {
             vec![Value::Json(br#"{"thing":"kept"}"#.to_vec())],
             vec!["body".into()],
         ));
-        let before = RedDB::native_document_pathvalue_for_entity(entity.id, &entity.data, 4096)
-            .expect("named document");
+        let before =
+            RedDB::native_document_pathvalue_for_entity(entity.id, &entity.data, 4096).expect("");
         let EntityData::Row(row) = &mut entity.data else {
             unreachable!("fixture is a row");
         };
         *row = crate::storage::unified::entity::RowData {
-            columns: vec![row.get_field("body").expect("body field").clone()],
+            columns: vec![row.get_field("body").expect("").clone()],
             named: None,
             schema: Some(Arc::new(vec!["body".into()])),
         };
-        let after = RedDB::native_document_pathvalue_for_entity(entity.id, &entity.data, 4096)
-            .expect("shared document");
-        assert_eq!(
-            before, after,
-            "compaction must preserve named document paths"
-        );
+        let after =
+            RedDB::native_document_pathvalue_for_entity(entity.id, &entity.data, 4096).expect("");
+        assert_eq!(before, after);
     }
-
     #[test]
     fn disabled_fulltext_does_not_copy_rows_or_publish_search_artifacts() {
-        let runtime = crate::RedDBRuntime::in_memory().expect("runtime");
+        let runtime = crate::RedDBRuntime::mem();
         runtime.exec("CREATE TABLE source (payload BLOB)");
         let db = runtime.db();
-        let manager = db.store().get_collection("source").expect("manager");
+        let manager = db.store().get_collection("source").expect("");
         let (_, baseline) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
-            db.native_vector_artifact_records().expect("empty build")
+            db.native_vector_artifact_records().expect("")
         });
         for id in 1..=32 {
             manager
@@ -1641,26 +1542,18 @@ mod artifact_memory_tests {
                     id,
                     vec![Value::Blob(vec![255; 64 * 1024])],
                 ))
-                .expect("source row");
+                .expect("");
         }
         let (build, measured) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
-            db.native_vector_artifact_records().expect("disabled build")
+            db.native_vector_artifact_records().expect("")
         });
         assert!(build.records.is_empty());
-        assert!(
-            build.deferred_collections.is_empty(),
-            "disabled capabilities do not consume artifact allowance"
-        );
-        assert!(
-            measured.allocated_bytes <= baseline.allocated_bytes + 4096,
-            "disabled fulltext copied source payloads: {baseline:?} -> {measured:?}"
-        );
+        assert!(build.deferred_collections.is_empty());
+        assert!(measured.allocated_bytes <= baseline.allocated_bytes + 4096);
     }
-
     #[test]
     fn document_artifact_traversal_is_ordered_and_bounded() {
-        let json = crate::json::from_slice::<JsonValue>(br#"{"a":{"b":1},"z":[2,3]}"#)
-            .expect("JSON fixture");
+        let json = crate::json::from_slice::<JsonValue>(br#"{"a":{"b":1},"z":[2,3]}"#).expect("");
         let mut entries = Vec::new();
         let mut bytes = 0;
         RedDB::collect_native_document_entries_from_json(
@@ -1670,7 +1563,7 @@ mod artifact_memory_tests {
             &mut bytes,
             4096,
         )
-        .expect("small document fits");
+        .expect("");
         assert_eq!(
             entries,
             vec![

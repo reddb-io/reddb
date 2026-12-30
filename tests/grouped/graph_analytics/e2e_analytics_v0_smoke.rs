@@ -9,14 +9,14 @@ use support::{checkpoint_and_reopen, PersistentDbPath};
 fn float(row: &reddb::storage::query::UnifiedRecord, field: &str) -> f64 {
     match row.get(field) {
         Some(Value::Float(value)) => *value,
-        other => panic!("expected {field} float, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
 fn integer(row: &reddb::storage::query::UnifiedRecord, field: &str) -> i64 {
     match row.get(field) {
         Some(Value::Integer(value)) => *value,
-        other => panic!("expected {field} integer, got {other:?} in {row:?}"),
+        other => panic!("{field} {other:?} {row:?}"),
     }
 }
 
@@ -120,8 +120,7 @@ fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
                 "gauge".to_string(),
                 "kpi".to_string(),
             ),
-        ],
-        "operational, KPI and SLI descriptors must all be catalog-visible"
+        ]
     );
     let kpi = exec(
         rt,
@@ -149,7 +148,6 @@ fn assert_catalog_visible(rt: &reddb::RedDBRuntime) {
 fn analytics_v0_raw_collection_to_metric_to_slo_smoke() {
     let path = PersistentDbPath::new("analytics_v0_smoke");
     let rt = path.open_runtime();
-
     seed_catalog(&rt);
     let raw = exec(&rt, "SELECT event_name FROM events");
     assert_eq!(raw.result.records.len(), 1);
@@ -161,20 +159,14 @@ fn analytics_v0_raw_collection_to_metric_to_slo_smoke() {
 
 #[test]
 fn analytics_v0_descriptors_query_without_metric_output_execution() {
-    let rt = reddb::RedDBRuntime::in_memory().expect("runtime");
+    let rt = reddb::RedDBRuntime::in_memory().expect("");
     seed_catalog(&rt);
     assert_catalog_visible(&rt);
     let err = rt
         .exec_err("READ METRIC product.daily_active_users")
         .to_string();
-    assert!(
-        err.contains("not yet implemented"),
-        "expected v0 'not yet implemented' boundary, got {err}"
-    );
-    assert!(
-        err.contains("Analytics v0"),
-        "expected the v0 boundary to be named, got {err}"
-    );
+    assert!(err.contains("not yet implemented"));
+    assert!(err.contains("Analytics v0"));
     let still_there = exec(
         &rt,
         "SELECT path FROM red.analytics.metrics WHERE path = 'product.daily_active_users'",

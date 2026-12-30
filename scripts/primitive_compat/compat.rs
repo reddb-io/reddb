@@ -20,7 +20,6 @@ fn samples_from(seed: u64) -> impl Iterator<Item = u64> {
 #[test]
 fn binary_outputs_and_reused_buffers_match_originals() {
     use std::fmt::Write;
-
     let bytes: Vec<u8> = samples().take(131_072).flat_map(u64::to_le_bytes).collect();
     let mut appended = String::new();
     for n in (0..=1024).chain([4095, 4096, 4097, 65535, 65536, 65537, bytes.len()]) {
@@ -33,16 +32,13 @@ fn binary_outputs_and_reused_buffers_match_originals() {
         assert_eq!(&wire[3..], expected.as_bytes());
         for (codec, original) in CODECS {
             let expected = original.encode(input);
-            assert!(codec.encode(input) == expected, "encoding {n} bytes");
-            assert!(
-                codec.decode(&expected).as_deref() == Some(input),
-                "decoding {n} bytes"
-            );
+            assert!(codec.encode(input) == expected);
+            assert!(codec.decode(&expected).as_deref() == Some(input));
             appended.clear();
             write!(&mut appended, "clé-{n}:").unwrap();
             let start = appended.len();
             codec.append(input, &mut appended);
-            assert!(appended[start..] == expected, "appending {n} bytes");
+            assert!(appended[start..] == expected);
         }
     }
 }
@@ -74,11 +70,7 @@ fn every_three_byte_group_matches_base64_in_both_alphabets() {
 fn base64_substitutions_insertions_and_truncations_match_originals() {
     for (codec, original) in CODECS {
         let check = |encoded: &[u8]| {
-            assert_eq!(
-                codec.decode(encoded),
-                original.decode(encoded).ok(),
-                "{encoded:?}"
-            );
+            assert_eq!(codec.decode(encoded), original.decode(encoded).ok());
         };
         for n in 0..=24 {
             let data: Vec<_> = samples().take(n).map(|v| (v >> 32) as u8).collect();
@@ -133,14 +125,12 @@ fn decimal_outputs_match_itoa_across_widths_and_signs() {
         let n = bits >> (index % 64);
         assert_eq!(
             numeric::format_u64(&mut buf, n),
-            oracle.format(n).as_bytes(),
-            "{n}"
+            oracle.format(n).as_bytes()
         );
         let signed = (bits as i64) >> (index % 64);
         assert_eq!(
             numeric::format_i64(&mut buf, signed),
-            oracle.format(signed).as_bytes(),
-            "{signed}"
+            oracle.format(signed).as_bytes()
         );
     }
 }
@@ -155,7 +145,6 @@ fn json_integer_bytes_and_round_trips_match_itoa() {
         let unsigned = serde_json::to_string(&bits).unwrap();
         assert_eq!(unsigned, oracle.format(bits));
         assert_eq!(serde_json::from_str::<u64>(&unsigned).unwrap(), bits);
-
         let signed = bits as i64;
         let encoded = serde_json::to_string(&signed).unwrap();
         assert_eq!(encoded, oracle.format(signed));
@@ -197,11 +186,7 @@ fn edit_distance_matches_strsim_across_utf8_boundaries() {
         let prefix = word();
         let a = prefix.clone() + &word();
         let b = prefix + &word();
-        assert_eq!(
-            text::levenshtein(&a, &b),
-            strsim::levenshtein(&a, &b),
-            "{a:?}, {b:?}"
-        );
+        assert_eq!(text::levenshtein(&a, &b), strsim::levenshtein(&a, &b));
     }
 }
 
@@ -224,7 +209,6 @@ fn differential_mutations() {
             numeric::format_i64(&mut buf, bits as i64),
             oracle.format(bits as i64).as_bytes()
         );
-
         let len = (bits >> 56) as usize;
         let bytes: Vec<_> = stream.by_ref().take(len).map(|n| (n >> 56) as u8).collect();
         let mut mutate = |mut encoded: Vec<u8>| {
@@ -251,7 +235,6 @@ fn differential_mutations() {
             hex::decode(&damaged).ok(),
             "{damaged:?}"
         );
-
         let (a, b) = bytes.split_at(len / 2);
         let a = String::from_utf8_lossy(a);
         let b = String::from_utf8_lossy(b);

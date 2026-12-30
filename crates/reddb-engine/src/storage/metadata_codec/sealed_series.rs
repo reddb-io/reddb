@@ -102,12 +102,12 @@ pub(super) fn record_selector(frame: &NativeEntityRecordFrame<'_>) -> u8 {
 fn block_parts<'a>(
     frame: &NativeEntityRecordFrame<'a>,
 ) -> Result<(Option<TimeHeader<'a>>, &'a [u8]), StoreError> {
-    if !frame.metadata.is_empty()
-        || frame.reference_names.len() > SEALED_SERIES_VOCABULARY_MAX
-        || usize::from(record_selector(frame)) >= MAX_SAMPLES
-    {
-        return Err(invalid());
-    }
+    crate::bail_if!(
+        !frame.metadata.is_empty()
+            || frame.reference_names.len() > SEALED_SERIES_VOCABULARY_MAX
+            || usize::from(record_selector(frame)) >= MAX_SAMPLES,
+        invalid()
+    );
     let payload = &frame.reference_names[SEALED_SERIES_MAGIC.len()..];
     if frame.entity[0] & TIMED_SELECTOR == 0 {
         return Ok((None, payload));
@@ -125,9 +125,7 @@ fn block_parts<'a>(
     };
     let min_ns = u64::from_le_bytes(header[1..9].try_into().expect("minimum timestamp"));
     let max_ns = u64::from_le_bytes(header[9..17].try_into().expect("maximum timestamp"));
-    if min_ns > max_ns {
-        return Err(invalid());
-    }
+    crate::bail_if!(min_ns > max_ns, invalid());
     Ok((
         Some(TimeHeader {
             column,
@@ -169,9 +167,7 @@ pub(super) fn decompress(
 fn admit_stream(compressed: &[u8], budget: &mut DecodeBudget) -> Result<(), StoreError> {
     let size =
         vector_value_codec::decoded_length(ValueFlag::Lz4, compressed).map_err(|_| invalid())?;
-    if size > MAX_DECODED_BYTES {
-        return Err(invalid());
-    }
+    crate::bail_if!(size > MAX_DECODED_BYTES, invalid());
     budget.charge(size).map_err(decode_error)
 }
 
@@ -424,14 +420,12 @@ pub fn pack_checkpoint_records(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn checkpoint_packs_literal_and_interned_table_names_without_losing_fields() {
         use crate::storage::entity::{EntityId, RowData};
         use crate::storage::metadata_codec::{
             deserialize_entity_record, serialize_entity_record, serialize_paged_entity_record,
         };
-
         let policy = AppendOnlyBlockPolicy {
             tenant_column: Some("customer".into()),
             time_partition: Some(("ts".into(), NonZeroU64::new(100).unwrap())),
@@ -461,7 +455,7 @@ mod tests {
         );
         let packed = records.clone();
         pack_checkpoint_records(&mut records, 14, None).unwrap();
-        assert_eq!(records, packed, "early recovery must preserve both formats");
+        assert_eq!(records, packed);
         for (key, bytes) in records {
             let (entity, _) = deserialize_entity_record(&bytes, 14).unwrap();
             assert_eq!(entity.id.raw().to_be_bytes().as_slice(), key.as_slice());
@@ -474,11 +468,9 @@ mod tests {
             assert_eq!(row.get_field("payload"), Some(&text));
         }
     }
-
     #[test]
     fn scrape_group_respects_source_and_day_boundaries() {
         use crate::storage::entity::{EntityId, EntityKind, TimeSeriesData, TimeSeriesPointKind};
-
         let mut point = TimeSeriesData {
             metric: "requests_total".into(),
             series_id: None,
@@ -507,7 +499,7 @@ mod tests {
         for key in SCRAPE_SCOPE {
             let mut other = point.clone();
             other.tags.insert(key.into(), "another-source".into());
-            assert!(original != group(&other), "crossed {key}");
+            assert!(original != group(&other));
             other.tags.remove(key);
             assert!(matches!(group(&other), BlockGroup::Series(_)));
         }
@@ -516,7 +508,6 @@ mod tests {
         point.series_id = Some(1);
         assert!(matches!(group(&point), BlockGroup::Series(_)));
     }
-
     #[test]
     fn scan_cache_charges_hits_and_replaces_the_previous_stream() {
         let compress = |byte| {

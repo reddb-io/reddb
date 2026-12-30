@@ -15,12 +15,10 @@ impl SeededFastBuildHasher {
         let seed = RandomState::new().hash_one(0x9e37_79b9_7f4a_7c15u64);
         Self { seed }
     }
-
     #[inline]
     pub(crate) fn hash_val<T: Hash + ?Sized>(&self, value: &T) -> u64 {
         self.hash_one(value)
     }
-
     #[inline]
     pub(crate) fn hash_i64(&self, value: i64) -> u64 {
         mix64((value as u64).wrapping_add(self.seed))
@@ -35,7 +33,6 @@ impl Default for SeededFastBuildHasher {
 
 impl BuildHasher for SeededFastBuildHasher {
     type Hasher = FastHasher;
-
     #[inline]
     fn build_hasher(&self) -> Self::Hasher {
         FastHasher { state: self.seed }
@@ -58,7 +55,6 @@ impl Hasher for FastHasher {
     fn finish(&self) -> u64 {
         mix64(self.state)
     }
-
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
         while bytes.len() >= 8 {
@@ -82,32 +78,26 @@ impl Hasher for FastHasher {
             self.mix_word(u64::from(b));
         }
     }
-
     #[inline]
     fn write_u8(&mut self, i: u8) {
         self.mix_word(u64::from(i));
     }
-
     #[inline]
     fn write_u16(&mut self, i: u16) {
         self.mix_word(u64::from(i));
     }
-
     #[inline]
     fn write_u32(&mut self, i: u32) {
         self.mix_word(u64::from(i));
     }
-
     #[inline]
     fn write_u64(&mut self, i: u64) {
         self.mix_word(i);
     }
-
     #[inline]
     fn write_i64(&mut self, i: i64) {
         self.mix_word(i as u64);
     }
-
     #[inline]
     fn write_usize(&mut self, i: usize) {
         self.mix_word(i as u64);

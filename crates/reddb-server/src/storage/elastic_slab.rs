@@ -140,7 +140,6 @@ impl ElasticBytesGuard {
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
-
     pub fn shrink_to(&mut self, new_bytes: u64) {
         assert!(
             new_bytes <= self.bytes,
@@ -185,7 +184,6 @@ impl ElasticTileInner {
             }
         }
     }
-
     fn dispose_exclusively(mut self) -> u64 {
         let advised = reddb_file::pagegive::advise_discardable_slice_pmd_safe(&mut self.bytes)
             .map(|report| report.bytes_advised as u64)
@@ -227,7 +225,6 @@ impl ElasticTile {
     pub fn is_exclusively_owned(&self) -> bool {
         Arc::strong_count(&self.inner) == 1
     }
-
     pub fn try_into_mut(self) -> Result<ElasticTileMut, Self> {
         match Arc::try_unwrap(self.inner) {
             Ok(inner) => Ok(ElasticTileMut { inner }),
@@ -364,7 +361,6 @@ impl ElasticSlabPool {
     pub fn charged_bytes(&self) -> u64 {
         self.charged_bytes_fast.load(Ordering::Relaxed)
     }
-
     pub fn stats(&self) -> ElasticSlabPoolStats {
         let state = self.state.lock();
         let pinned_tiles = state
@@ -392,7 +388,6 @@ impl ElasticSlabPool {
             file_refault_sheds: state.file_refault_sheds,
         }
     }
-
     pub fn try_reserve_aux_bytes(self: &Arc<Self>, bytes: u64) -> Option<ElasticBytesGuard> {
         if bytes == 0 {
             return Some(ElasticBytesGuard {
@@ -431,7 +426,6 @@ impl ElasticSlabPool {
             bytes,
         })
     }
-
     fn release_aux_bytes(&self, bytes: u64) {
         if bytes == 0 {
             return;
@@ -448,7 +442,6 @@ impl ElasticSlabPool {
             accounting.release_elastic_accel(bytes);
         }
     }
-
     pub fn try_acquire_tile(&self, boundary: ElasticBoundaryTag) -> Option<ElasticTileMut> {
         if !self.accepting_admissions.load(Ordering::Relaxed) {
             self.state.lock().admissions_denied += 1;
@@ -508,7 +501,6 @@ impl ElasticSlabPool {
         if !drained_free.is_empty() || !drained_retired.is_empty() {
             self.dispose_slabs_unlocked(drained_free, drained_retired);
         }
-
         if let Some(mut bytes) = reused {
             if wipe_needed {
                 bytes.fill(0);
@@ -527,7 +519,6 @@ impl ElasticSlabPool {
             self.state.lock().admissions_denied += 1;
             return None;
         }
-
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(ELASTIC_TILE_BYTES).is_err() {
             accounting.release_elastic_accel(ELASTIC_TILE_CHARGE_BYTES);
@@ -535,14 +526,12 @@ impl ElasticSlabPool {
             return None;
         }
         bytes.resize(ELASTIC_TILE_BYTES, 0);
-
         let mut state = self.state.lock();
         state.live_tiles += 1;
         state.fresh_allocations += 1;
         self.charged_bytes_fast
             .store(state.total_charged_bytes(), Ordering::Relaxed);
         drop(state);
-
         Some(ElasticTileMut {
             inner: ElasticTileInner {
                 bytes,
@@ -552,7 +541,6 @@ impl ElasticSlabPool {
             },
         })
     }
-
     pub fn try_acquire_tiles(
         &self,
         count: usize,
@@ -575,15 +563,12 @@ impl ElasticSlabPool {
         }
         Some(tiles)
     }
-
     pub fn retire_mut(&self, tile: ElasticTileMut) {
         self.retire_tile(tile.freeze());
     }
-
     pub fn retire_tile(&self, tile: ElasticTile) {
         self.retire_tiles(std::iter::once(tile));
     }
-
     pub fn retire_tiles(&self, tiles: impl IntoIterator<Item = ElasticTile>) {
         let mut to_dispose: Vec<ElasticTileInner> = Vec::new();
         {
@@ -627,7 +612,6 @@ impl ElasticSlabPool {
             self.state.lock().pagegive_bytes_returned += advised_total;
         }
     }
-
     pub fn collect_bounded(&self, max_probes: usize) -> u64 {
         let (freed_free, retired_to_dispose) = {
             let mut state = self.state.lock();
@@ -635,7 +619,6 @@ impl ElasticSlabPool {
         };
         self.dispose_slabs_unlocked(freed_free, retired_to_dispose)
     }
-
     fn dispose_slabs_unlocked(
         &self,
         freed_free: Vec<Vec<u8>>,
@@ -671,7 +654,6 @@ impl ElasticSlabPool {
         }
         ((free_count + retired_count) as u64).saturating_mul(ELASTIC_TILE_CHARGE_BYTES)
     }
-
     fn collect_locked(
         state: &mut PoolState,
         mut probes: usize,
@@ -680,7 +662,6 @@ impl ElasticSlabPool {
         let mut freed_free = Vec::new();
         let mut retired_to_dispose = Vec::new();
         let cap = state.active_cap_bytes();
-
         while probes > 0 {
             if (state.frozen || state.total_charged_bytes() > cap) && !state.free.is_empty() {
                 if let Some(slab) = state.free.pop() {
@@ -694,7 +675,6 @@ impl ElasticSlabPool {
                     continue;
                 }
             }
-
             let pending = state.retired.len();
             if pending == 0 {
                 break;
@@ -730,11 +710,9 @@ impl ElasticSlabPool {
             }
             break;
         }
-
         charged_bytes_fast.store(state.total_charged_bytes(), Ordering::Relaxed);
         (freed_free, retired_to_dispose)
     }
-
     pub fn apply_pressure(
         &self,
         quarters: u64,
@@ -744,7 +722,6 @@ impl ElasticSlabPool {
     ) -> u64 {
         let mut freed_free = Vec::new();
         let mut retired_to_dispose = Vec::new();
-
         {
             let mut state = self.state.lock();
             if state.max_cap_bytes == 0 {
@@ -752,7 +729,6 @@ impl ElasticSlabPool {
                 self.accepting_admissions.store(false, Ordering::Relaxed);
                 return 0;
             }
-
             let external_cap = external_usage.map_or(state.max_cap_bytes, |(used, limit)| {
                 if limit == 0 {
                     return 0;
@@ -761,7 +737,6 @@ impl ElasticSlabPool {
                 let headroom = limit.saturating_sub(used.saturating_add(reserve));
                 (headroom / 2).min(state.max_cap_bytes)
             });
-
             if governor_trim || borrowing_paused || quarters < 4 {
                 state.frozen = true;
                 state.clean_samples = 0;
@@ -775,7 +750,6 @@ impl ElasticSlabPool {
                 let tile = ELASTIC_TILE_CHARGE_BYTES;
                 state.effective_cap_bytes = ((target.min(external_cap)) / tile) * tile;
                 self.accepting_admissions.store(false, Ordering::Relaxed);
-
                 while (state.frozen || state.total_charged_bytes() > state.effective_cap_bytes)
                     && !state.free.is_empty()
                 {
@@ -831,14 +805,11 @@ impl ElasticSlabPool {
                 }
             }
         }
-
         self.dispose_slabs_unlocked(freed_free, retired_to_dispose)
     }
-
     pub fn drain_all_unpinned(&self) -> u64 {
         self.apply_pressure(1, None, true, true)
     }
-
     pub fn shed_free_slabs_on_file_refault(&self) -> u64 {
         let mut freed_free = Vec::new();
         let mut retired_to_dispose = Vec::new();
@@ -906,10 +877,8 @@ mod tests {
     use super::*;
     use crate::storage::memory_budget::{MemoryBudget, MemoryBudgetSource};
     use crate::storage::profile::DeployProfile;
-
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
-
     fn make_accounting(bytes: u64, profile: DeployProfile) -> Arc<MemoryAccounting> {
         Arc::new(MemoryAccounting::new(
             MemoryBudget {
@@ -919,7 +888,6 @@ mod tests {
             profile,
         ))
     }
-
     #[test]
     fn edge_and_serverless_profiles_strictly_bypass_elastic_slab_pool() {
         for (bytes, profile) in [
@@ -932,10 +900,7 @@ mod tests {
             let acc = make_accounting(bytes, profile);
             let pool = acc.elastic_slab_pool();
             let stats = pool.stats();
-            assert!(
-                !stats.enabled,
-                "{profile:?} @ {bytes} must disable elastic pool"
-            );
+            assert!(!stats.enabled);
             assert_eq!(stats.max_cap_bytes, 0);
             assert!(pool
                 .try_acquire_tile(ElasticBoundaryTag::new(ElasticModelKind::Sql, 1))
@@ -944,7 +909,6 @@ mod tests {
             assert_eq!(acc.elastic_accel_bytes(), 0);
         }
     }
-
     #[test]
     fn ram_scaling_curve_admits_reuses_and_drains_cleanly_across_pinned_readers() {
         let sql_tenant_a = ElasticBoundaryTag::new(ElasticModelKind::Sql, 0xAA);
@@ -954,19 +918,17 @@ mod tests {
             .map(|b| compute_elastic_max_cap_bytes(b, true))
             .collect();
         for pair in caps.windows(2) {
-            assert!(pair[1] > pair[0], "caps must grow monotonically: {caps:?}");
+            assert!(pair[1] > pair[0]);
         }
-
         let acc = make_accounting(4 * GIB, DeployProfile::Cluster);
         let pool = acc.elastic_slab_pool();
         let initial_cap_tiles =
             (pool.stats().current_cap_bytes / ELASTIC_TILE_CHARGE_BYTES) as usize;
         assert!(initial_cap_tiles >= 256);
-
         let batch = 64usize;
         let mut active = Vec::with_capacity(batch);
         for _ in 0..batch {
-            let mut tile = pool.try_acquire_tile(sql_tenant_a).expect("initial tile");
+            let mut tile = pool.try_acquire_tile(sql_tenant_a).expect("");
             tile.as_mut_slice().fill(0x5A);
             active.push(tile.freeze());
         }
@@ -983,11 +945,8 @@ mod tests {
                 sql_tenant_a
             };
             for _ in 0..batch {
-                let mut tile = pool.try_acquire_tile(boundary).expect("reused tile");
-                assert!(
-                    tile.as_slice().iter().all(|&b| b == 0),
-                    "cross-boundary slab must be zero-wiped before reuse"
-                );
+                let mut tile = pool.try_acquire_tile(boundary).expect("");
+                assert!(tile.as_slice().iter().all(|&b| b == 0));
                 tile.as_mut_slice().fill((cycle as u8).wrapping_add(1));
                 active.push(tile.freeze());
             }
@@ -1018,55 +977,47 @@ mod tests {
         assert_eq!(pool.stats().live_tiles, 0);
         assert_eq!(acc.elastic_accel_bytes(), 0);
     }
-
     #[test]
     fn clean_pressure_samples_with_reuse_grow_soft_cap_up_to_external_headroom() {
         let acc = make_accounting(4 * GIB, DeployProfile::Cluster);
         let pool = acc.elastic_slab_pool();
         let start_cap = pool.stats().current_cap_bytes;
         assert!(start_cap < pool.stats().max_cap_bytes);
-
         let tag = ElasticBoundaryTag::new(ElasticModelKind::Sql, 7);
-        let t1 = pool.try_acquire_tile(tag).expect("tile 1").freeze();
+        let t1 = pool.try_acquire_tile(tag).expect("").freeze();
         pool.retire_tile(t1);
-        let t2 = pool.try_acquire_tile(tag).expect("reused tile").freeze();
+        let t2 = pool.try_acquire_tile(tag).expect("").freeze();
         assert!(pool.stats().tile_reuses >= 1);
         pool.apply_pressure(4, Some((512 * MIB, 4 * GIB)), false, false);
         assert_eq!(pool.stats().current_cap_bytes, start_cap);
         pool.apply_pressure(4, Some((512 * MIB, 4 * GIB)), false, false);
         assert!(pool.stats().current_cap_bytes > start_cap);
-
         pool.retire_tile(t2);
         pool.drain_all_unpinned();
         assert_eq!(acc.elastic_accel_bytes(), 0);
     }
-
     #[test]
     fn aux_guard_charges_before_use_shrinks_and_releases_exact_once() {
         let acc = make_accounting(2 * GIB, DeployProfile::Embedded);
         let pool = acc.elastic_slab_pool();
-        let mut guard = pool.try_reserve_aux_bytes(128 * 1024).expect("aux reserve");
+        let mut guard = pool.try_reserve_aux_bytes(128 * 1024).expect("");
         assert_eq!(acc.elastic_accel_bytes(), 128 * 1024);
         assert_eq!(pool.stats().aux_charged_bytes, 128 * 1024);
-
         guard.shrink_to(32 * 1024);
         assert_eq!(acc.elastic_accel_bytes(), 32 * 1024);
         assert_eq!(pool.stats().aux_charged_bytes, 32 * 1024);
-
         drop(guard);
         assert_eq!(acc.elastic_accel_bytes(), 0);
         assert_eq!(pool.stats().aux_charged_bytes, 0);
     }
-
     #[test]
     fn file_refault_sheds_free_slabs_first_without_evicting_active_tiles() {
         let acc = make_accounting(4 * GIB, DeployProfile::Cluster);
         let pool = acc.elastic_slab_pool();
         let tag = ElasticBoundaryTag::new(ElasticModelKind::Sql, 99);
-
         let mut active = Vec::new();
         for i in 0..8u8 {
-            let mut tile = pool.try_acquire_tile(tag).expect("tile");
+            let mut tile = pool.try_acquire_tile(tag).expect("");
             tile.as_mut_slice().fill(i + 1);
             active.push(tile.freeze());
         }
@@ -1074,36 +1025,29 @@ mod tests {
         pool.retire_tiles(idle);
         assert_eq!(pool.stats().free_tiles, 4);
         assert_eq!(pool.stats().live_tiles, 8);
-
         let reclaimed = pool.shed_free_slabs_on_file_refault();
         assert_eq!(reclaimed, 4 * ELASTIC_TILE_CHARGE_BYTES);
         let after = pool.stats();
         assert_eq!(after.free_tiles, 0);
         assert_eq!(after.live_tiles, 4);
         assert_eq!(after.file_refault_sheds, 1);
-        assert!(
-            !after.frozen,
-            "file refault give-back keeps live pool unfrozen"
-        );
+        assert!(!after.frozen);
         assert_eq!(acc.elastic_accel_bytes(), 4 * ELASTIC_TILE_CHARGE_BYTES);
         for (i, tile) in active.iter().enumerate() {
             assert_eq!(tile.as_slice()[0], (i as u8) + 1);
         }
-
         pool.retire_tiles(active);
         pool.drain_all_unpinned();
         assert_eq!(acc.elastic_accel_bytes(), 0);
     }
-
     #[test]
     fn foreground_retire_caps_inline_disposal_and_defers_bulk_drop_off_request_path() {
         let acc = make_accounting(4 * GIB, DeployProfile::Cluster);
         let pool = acc.elastic_slab_pool();
         let tag = ElasticBoundaryTag::new(ElasticModelKind::Sql, 123);
-
         let mut active = Vec::with_capacity(24);
         for _ in 0..24 {
-            active.push(pool.try_acquire_tile(tag).expect("tile").freeze());
+            active.push(pool.try_acquire_tile(tag).expect("").freeze());
         }
         assert_eq!(pool.stats().live_tiles, 24);
         pool.apply_pressure(1, Some((95, 100)), true, false);

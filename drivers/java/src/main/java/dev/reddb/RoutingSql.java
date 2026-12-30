@@ -1,10 +1,8 @@
 package dev.reddb;
-
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-
 final class RoutingSql {
     record Policy(String state, boolean read) {}
     static Policy policy(String sql) {

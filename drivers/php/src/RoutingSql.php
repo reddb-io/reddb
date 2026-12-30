@@ -1,7 +1,6 @@
 <?php
 declare(strict_types=1);
 namespace Reddb;
-
 final class RoutingSql
 {
     public static function policy(string $sql): array
@@ -24,7 +23,6 @@ final class RoutingSql
         }
         return ['primary', $read];
     }
-
     private static function tokens(string $sql): ?array
     {
         $length = strlen($sql);

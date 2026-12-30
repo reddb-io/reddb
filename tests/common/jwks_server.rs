@@ -26,21 +26,19 @@ impl Drop for JwksServer {
 }
 
 pub async fn spawn(jwks_body: serde_json::Value) -> JwksServer {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind jwks");
-    let addr = listener.local_addr().expect("local_addr");
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("");
+    let addr = listener.local_addr().expect("");
     let issuer = format!("http://{addr}");
     let jwks_url = format!("{issuer}/jwks.json");
     let discovery_url = format!("{issuer}/.well-known/openid-configuration");
-
-    let body = Arc::new(serde_json::to_vec(&jwks_body).expect("serialize jwks"));
+    let body = Arc::new(serde_json::to_vec(&jwks_body).expect(""));
     let discovery = Arc::new(
         serde_json::to_vec(&serde_json::json!({
             "issuer": issuer,
             "jwks_uri": jwks_url,
         }))
-        .expect("serialize discovery"),
+        .expect(""),
     );
-
     let handle = tokio::spawn(async move {
         loop {
             match listener.accept().await {
@@ -57,7 +55,6 @@ pub async fn spawn(jwks_body: serde_json::Value) -> JwksServer {
             }
         }
     });
-
     JwksServer {
         addr,
         issuer,
@@ -90,7 +87,6 @@ async fn serve_one(
     let request = std::str::from_utf8(&buf[..total]).unwrap_or("");
     let first_line = request.lines().next().unwrap_or("");
     let path = first_line.split_whitespace().nth(1).unwrap_or("/");
-
     let (status, body): (&str, &[u8]) = if path == "/jwks.json" {
         ("200 OK", jwks_body.as_ref())
     } else if path == "/.well-known/openid-configuration" {
@@ -98,7 +94,6 @@ async fn serve_one(
     } else {
         ("404 Not Found", b"not found")
     };
-
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()

@@ -3,7 +3,7 @@ use reddb_server::RedDBRuntime;
 use reddb_types::Value;
 
 fn runtime() -> RedDBRuntime {
-    RedDBRuntime::in_memory().expect("runtime")
+    RedDBRuntime::in_memory().expect("")
 }
 
 fn run(db: &RedDBRuntime, sql: &str) -> reddb_server::runtime::RuntimeQueryResult {
@@ -18,7 +18,7 @@ fn events(db: &RedDBRuntime, queue: &str) -> Vec<Json> {
         .records
         .iter()
         .map(|message| match message.get("payload") {
-            Some(Value::Json(bytes)) => serde_json::from_slice(bytes).expect("event"),
+            Some(Value::Json(bytes)) => serde_json::from_slice(bytes).expect(""),
             other => panic!("{other:?}"),
         })
         .collect();
@@ -31,7 +31,7 @@ fn numbers(events: &[Json], side: &str) -> Vec<i64> {
         .iter()
         .map(|event| {
             let row = event.get(side).expect(side);
-            row.get("no").and_then(Json::as_i64).expect("no")
+            row.get("no").and_then(Json::as_i64).expect("")
         })
         .collect();
     numbers.sort_unstable();
@@ -93,27 +93,13 @@ fn an_event_filter_finds_the_rows_that_where_finds() {
             })
             .collect();
         expected.sort_unstable();
-        assert!(!expected.is_empty() && expected.len() < 5, "{condition}");
-        assert_eq!(
-            numbers(&events(&db, "q"), "after"),
-            expected,
-            "{condition}: insert"
-        );
-
+        assert!(!expected.is_empty() && expected.len() < 5);
+        assert_eq!(numbers(&events(&db, "q"), "after"), expected);
         let sent = run(&db, "EVENTS BACKFILL t TO q").affected_rows as usize;
-        assert_eq!(sent, expected.len(), "{condition}: backfill");
-        assert_eq!(
-            numbers(&events(&db, "q"), "after"),
-            expected,
-            "{condition}: backfill"
-        );
-
+        assert_eq!(sent, expected.len());
+        assert_eq!(numbers(&events(&db, "q"), "after"), expected);
         run(&db, "DELETE FROM t WHERE no > 0");
-        assert_eq!(
-            numbers(&events(&db, "q"), "before"),
-            expected,
-            "{condition}: delete"
-        );
+        assert_eq!(numbers(&events(&db, "q"), "before"), expected);
     }
 }
 
@@ -127,7 +113,7 @@ fn the_clauses_of_a_subscription_may_come_in_any_order() {
     run(&db, "INSERT INTO t (no, note) VALUES (1, 'a'), (2, 'c')");
     let events = events(&db, "q");
     assert_eq!(numbers(&events, "after"), [1]);
-    let after = events[0].get("after").expect("after");
+    let after = events[0].get("after").expect("");
     assert_eq!(after.get("note").and_then(Json::as_str), Some("[REDACTED]"));
 }
 
@@ -142,7 +128,7 @@ fn a_filter_that_cannot_be_tested_is_refused() {
             format!("ALTER TABLE t ENABLE EVENTS TO q WHERE {condition}"),
             format!("ALTER TABLE t ADD SUBSCRIPTION s TO q WHERE {condition}"),
         ] {
-            assert!(db.execute_query(&sql).is_err(), "{sql}");
+            assert!(db.execute_query(&sql).is_err());
         }
     }
     run(&db, "INSERT INTO t (no) VALUES (1)");
@@ -174,19 +160,18 @@ fn an_inserted_document_sends_an_event() {
             r#"INSERT INTO people DOCUMENT VALUES ({"no": 3, "city": "Rome"}) SUPPRESS EVENTS"#,
         );
         let sent = events(&db, "q");
-        assert_eq!(numbers(&sent, "after"), [1], "binary: {binary}");
+        assert_eq!(numbers(&sent, "after"), [1]);
         assert_eq!(sent[0].get("op").and_then(Json::as_str), Some("insert"));
         assert_eq!(sent[0].get("kind").and_then(Json::as_str), Some("document"));
         assert!(!serde_json::to_string(&sent[0])
-            .expect("text")
+            .expect("")
             .contains("a@example.com"));
-
         run(&db, "BEGIN");
         run(
             &db,
             r#"INSERT INTO people DOCUMENT VALUES ({"no": 4, "city": "Rome"})"#,
         );
         run(&db, "ROLLBACK");
-        assert!(events(&db, "q").is_empty(), "binary: {binary}: rolled back");
+        assert!(events(&db, "q").is_empty());
     }
 }

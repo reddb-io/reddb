@@ -1,24 +1,12 @@
 <?php
-
 declare(strict_types=1);
-
 namespace Reddb\Tests;
-
 use PHPUnit\Framework\TestCase;
 use Reddb\RedDBException\AuthRefused;
 use Reddb\RedDBException\ParamsUnsupported;
 use Reddb\RedDBException\ProtocolError;
 use Reddb\Redwire\Frame;
 use Reddb\Redwire\RedwireConn;
-
-/**
- * Drive the handshake state machine over a pair of socketpair-bound
- * streams. The "server" runs in a forked child process so the
- * driver can do blocking reads/writes against a synthetic peer
- * without spawning the engine. PCNTL is part of the static-php-cli
- * build the project ships with; tests skip themselves on hosts
- * where it's missing.
- */
 final class RedwireConnTest extends TestCase
 {
     protected function setUp(): void
@@ -30,7 +18,6 @@ final class RedwireConnTest extends TestCase
             $this->markTestSkipped('stream_socket_pair() not available');
         }
     }
-
     public function test_handshake_anonymous_succeeds(): void
     {
         $session = $this->withFakeServer(static function ($serverSock): void {
@@ -40,18 +27,15 @@ final class RedwireConnTest extends TestCase
             $helloJson = json_decode($hello->payload, true);
             self::assertIsArray($helloJson);
             self::assertContains('anonymous', $helloJson['auth_methods']);
-
             self::writeFrameToSock(
                 $serverSock,
                 Frame::make(Frame::KIND_HELLO_ACK, $hello->correlationId, json_encode([
                     'auth' => 'anonymous', 'version' => 1, 'features' => 0,
                 ])),
             );
-
             $resp = self::readFrameFromSock($serverSock);
             self::assertSame(Frame::KIND_AUTH_RESPONSE, $resp->kind);
             self::assertSame('', $resp->payload);
-
             self::writeFrameToSock(
                 $serverSock,
                 Frame::make(Frame::KIND_AUTH_OK, $resp->correlationId, json_encode([
@@ -63,7 +47,6 @@ final class RedwireConnTest extends TestCase
         });
         $this->assertSame('rwsess-test-anon', $session['session_id']);
     }
-
     public function test_handshake_bearer_succeeds(): void
     {
         $session = $this->withFakeServer(static function ($serverSock): void {
@@ -71,16 +54,13 @@ final class RedwireConnTest extends TestCase
             $hello = self::readFrameFromSock($serverSock);
             $helloJson = json_decode($hello->payload, true);
             self::assertContains('bearer', $helloJson['auth_methods']);
-
             self::writeFrameToSock(
                 $serverSock,
                 Frame::make(Frame::KIND_HELLO_ACK, $hello->correlationId, json_encode(['auth' => 'bearer'])),
             );
-
             $resp = self::readFrameFromSock($serverSock);
             $body = json_decode($resp->payload, true);
             self::assertSame('the-token', $body['token']);
-
             self::writeFrameToSock(
                 $serverSock,
                 Frame::make(Frame::KIND_AUTH_OK, $resp->correlationId, json_encode([
@@ -92,7 +72,6 @@ final class RedwireConnTest extends TestCase
         });
         $this->assertSame('rwsess-test-bearer', $session['session_id']);
     }
-
     public function test_auth_fail_at_hello_ack_throws_auth_refused(): void
     {
         $this->expectException(AuthRefused::class);
@@ -110,7 +89,6 @@ final class RedwireConnTest extends TestCase
             RedwireConn::performHandshake($clientSock, null, null, null, 'test-driver');
         });
     }
-
     public function test_auth_fail_at_auth_ok_throws_auth_refused(): void
     {
         $this->expectException(AuthRefused::class);
@@ -133,7 +111,6 @@ final class RedwireConnTest extends TestCase
             RedwireConn::performHandshake($clientSock, null, null, 'bad-token', 'test-driver');
         });
     }
-
     public function test_server_picks_unsupported_auth_method_throws_protocol_error(): void
     {
         $this->expectException(ProtocolError::class);
@@ -149,7 +126,6 @@ final class RedwireConnTest extends TestCase
             RedwireConn::performHandshake($clientSock, null, null, null, 'test-driver');
         });
     }
-
     public function test_malformed_hello_ack_json_raises_protocol_error(): void
     {
         $this->expectException(ProtocolError::class);
@@ -164,10 +140,8 @@ final class RedwireConnTest extends TestCase
             RedwireConn::performHandshake($clientSock, null, null, null, 'test-driver');
         });
     }
-
     public function test_query_round_trip_after_handshake(): void
     {
-        // Fork once: child plays the server through both handshake + query.
         $sessionResult = $this->withFakeServer(static function ($serverSock): void {
             self::expectMagic($serverSock);
             $hello = self::readFrameFromSock($serverSock);
@@ -180,8 +154,6 @@ final class RedwireConnTest extends TestCase
                 $serverSock,
                 Frame::make(Frame::KIND_AUTH_OK, $resp->correlationId, json_encode(['session_id' => 'rwsess-q'])),
             );
-
-            // Query.
             $q = self::readFrameFromSock($serverSock);
             self::assertSame(Frame::KIND_QUERY, $q->kind);
             self::assertSame('SELECT 1', $q->payload);
@@ -191,12 +163,9 @@ final class RedwireConnTest extends TestCase
                     'ok' => true, 'affected' => 1,
                 ])),
             );
-
-            // Drain the Bye frame so the child can exit cleanly.
             try {
                 self::readFrameFromSock($serverSock);
             } catch (\Throwable) {
-                // pipe close
             }
         }, function ($clientSock) {
             $session = RedwireConn::performHandshake($clientSock, null, null, null, 'test-driver');
@@ -209,7 +178,6 @@ final class RedwireConnTest extends TestCase
         });
         $this->assertSame('rwsess-q', $sessionResult['session_id']);
     }
-
     public function test_query_with_params_uses_query_with_params_frame(): void
     {
         $sessionResult = $this->withFakeServer(static function ($serverSock): void {
@@ -230,7 +198,6 @@ final class RedwireConnTest extends TestCase
                     'features' => Frame::FEATURE_PARAMS,
                 ])),
             );
-
             $q = self::readFrameFromSock($serverSock);
             self::assertSame(Frame::KIND_QUERY_WITH_PARAMS, $q->kind);
             self::assertSame('SELECT * FROM users WHERE id = $1 AND name = $2', substr($q->payload, 4, 47));
@@ -241,11 +208,9 @@ final class RedwireConnTest extends TestCase
                     'ok' => true, 'affected' => 1,
                 ])),
             );
-
             try {
                 self::readFrameFromSock($serverSock);
             } catch (\Throwable) {
-                // pipe close
             }
         }, function ($clientSock) {
             $session = RedwireConn::performHandshake($clientSock, null, null, null, 'test-driver');
@@ -261,7 +226,6 @@ final class RedwireConnTest extends TestCase
         });
         $this->assertSame('rwsess-params', $sessionResult['session_id']);
     }
-
     public function test_query_with_params_requires_feature_params(): void
     {
         $this->expectException(ParamsUnsupported::class);
@@ -290,11 +254,8 @@ final class RedwireConnTest extends TestCase
             $conn->query('SELECT $1', [1]);
         });
     }
-
     public function test_client_sends_magic_byte_first(): void
     {
-        // The expectMagic helper already asserts the byte sequence; piggyback
-        // by aborting right after with AuthFail so the handshake throws.
         $this->expectException(AuthRefused::class);
         $this->withFakeServer(static function ($serverSock): void {
             self::expectMagic($serverSock);
@@ -307,22 +268,6 @@ final class RedwireConnTest extends TestCase
             RedwireConn::performHandshake($clientSock, null, null, null, 'test-driver');
         });
     }
-
-    // -----------------------------------------------------------------
-    // Helpers
-    // -----------------------------------------------------------------
-
-    /**
-     * Run the supplied $serverFn in a forked child against one end of a
-     * stream_socket_pair, and call $clientFn with the other end here in
-     * the parent. Reaps the child and propagates any non-zero exit
-     * status as an assertion failure.
-     *
-     * @template T
-     * @param callable(resource): void $serverFn
-     * @param callable(resource): T $clientFn
-     * @return T
-     */
     private function withFakeServer(callable $serverFn, callable $clientFn)
     {
         $pair = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
@@ -332,7 +277,6 @@ final class RedwireConnTest extends TestCase
         [$a, $b] = $pair;
         stream_set_timeout($a, 5);
         stream_set_timeout($b, 5);
-
         $pid = pcntl_fork();
         if ($pid === -1) {
             fclose($a);
@@ -340,7 +284,6 @@ final class RedwireConnTest extends TestCase
             $this->fail('pcntl_fork() failed');
         }
         if ($pid === 0) {
-            // Child: be the server.
             fclose($a);
             try {
                 $serverFn($b);
@@ -353,33 +296,21 @@ final class RedwireConnTest extends TestCase
                     fclose($b);
                 }
             }
-            // exit() runs PHPUnit shutdown hooks which we don't want — kill
-            // the process directly so the parent's pcntl_waitpid() unblocks
-            // without scribbling another junit summary onto stdout.
             posix_kill(posix_getpid(), SIGKILL);
             exit($exit);
         }
-
-        // Parent: drive the client.
         fclose($b);
         try {
             $result = $clientFn($a);
         } finally {
-            // The client may have closed $a already (RedwireConn::close()
-            // owns the resource); guard with is_resource to avoid the
-            // PHP 8 TypeError on double-close.
             if (is_resource($a)) {
                 fclose($a);
             }
-            // Reap the child. The SIGKILL above guarantees a fast exit
-            // even when the test threw — the child won't write further.
             $status = 0;
             pcntl_waitpid($pid, $status);
         }
         return $result;
     }
-
-    /** @param resource $sock */
     private static function expectMagic($sock): void
     {
         $buf = '';
@@ -392,8 +323,6 @@ final class RedwireConnTest extends TestCase
         }
         self::assertSame(chr(Frame::MAGIC) . chr(Frame::SUPPORTED_VERSION), $buf, 'magic preamble mismatch');
     }
-
-    /** @param resource $sock */
     private static function readFrameFromSock($sock): Frame
     {
         $header = self::readN($sock, Frame::HEADER_SIZE);
@@ -401,8 +330,6 @@ final class RedwireConnTest extends TestCase
         $rest = $length === Frame::HEADER_SIZE ? '' : self::readN($sock, $length - Frame::HEADER_SIZE);
         return Frame::decode($header . $rest);
     }
-
-    /** @param resource $sock */
     private static function writeFrameToSock($sock, Frame $frame): void
     {
         $bytes = Frame::encode($frame);
@@ -417,8 +344,6 @@ final class RedwireConnTest extends TestCase
             $remaining -= $n;
         }
     }
-
-    /** @param resource $sock */
     private static function readN($sock, int $n): string
     {
         $buf = '';

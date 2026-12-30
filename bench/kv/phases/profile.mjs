@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { gzipSync } from 'node:zlib'
-
 export function profile(engine, output) {
   const syncOnly = engine === 'redis' || process.env.KV_BENCH_SYNC_ONLY === '1'
   const scope = new AsyncLocalStorage()
@@ -16,7 +15,6 @@ export function profile(engine, output) {
     const buffer = readFileSync(process.env.KV_BENCH_SYNC_COUNTER)
     return [0, 8, 16].map(offset => Number(buffer.readBigUInt64LE(offset)))
   }
-
   if (!syncOnly) {
     globalThis.fetch = async (...args) => {
       const index = scope.getStore()
@@ -34,7 +32,6 @@ export function profile(engine, output) {
       return response
     }
   }
-
   function writeTrace(path, latencyMs, complete) {
     const lines = ['client_ms,queue_ns,route_ns,kv_ns,key_wait_ns,publication_wait_ns,wal_ns,frame_sync_ns,superblock_sync_ns,frame_count,superblock_count']
     for (let i = 0; i < latencyMs.length; i++) {
@@ -45,7 +42,6 @@ export function profile(engine, output) {
     }
     writeFileSync(path, gzipSync(lines.join('\n') + '\n'))
   }
-
   return {
     start(latencyMs) {
       clientLatencies = latencyMs

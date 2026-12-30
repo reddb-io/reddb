@@ -176,9 +176,7 @@ fn read_bytes<'a>(
     err: CursorPayloadError,
 ) -> Result<&'a [u8], CursorPayloadError> {
     let end = pos.checked_add(len).ok_or(err.clone())?;
-    if end > payload.len() {
-        return Err(err);
-    }
+    crate::bail_if!(end > payload.len(), err);
     let bytes = &payload[*pos..end];
     *pos = end;
     Ok(bytes)
@@ -198,7 +196,6 @@ fn read_array<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn declare_cursor_payload_round_trips() {
         let bytes = encode_declare_cursor_payload(7, "SELECT id FROM users").unwrap();
@@ -206,11 +203,10 @@ mod tests {
             decode_declare_cursor_payload(&bytes).unwrap(),
             DeclareCursorPayload {
                 cursor_id: 7,
-                sql: "SELECT id FROM users".to_string(),
+                sql: "SELECT id FROM users".into(),
             }
         );
     }
-
     #[test]
     fn fetch_and_close_payloads_round_trip() {
         assert_eq!(
@@ -225,13 +221,11 @@ mod tests {
             CloseCursorPayload { cursor_id: 9 }
         );
     }
-
     #[test]
     fn cursor_ok_and_batch_payloads_encode_expected_headers() {
         let ok = encode_cursor_ok_payload(5, &["id", "name"], 20).unwrap();
         assert_eq!(u32::from_le_bytes([ok[0], ok[1], ok[2], ok[3]]), 5);
         assert_eq!(u16::from_le_bytes([ok[4], ok[5]]), 2);
-
         let batch = encode_cursor_batch_payload(
             5,
             &[vec![WireValue::I64(1), WireValue::Text("ada".to_string())]],
@@ -248,7 +242,6 @@ mod tests {
         );
         assert_eq!(batch[8], 1);
     }
-
     #[test]
     fn cursor_errors_preserve_legacy_messages() {
         assert_eq!(

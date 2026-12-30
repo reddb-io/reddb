@@ -166,15 +166,12 @@ fn whole_decimal(value: &Value, floor: bool) -> Result<Value, &'static str> {
 mod tests {
     use super::*;
     use Value::{BigInt, Decimal, Float, Integer, Null, UnsignedInteger};
-
     fn round(value: Value, places: Value) -> Result<Value, &'static str> {
-        evaluate("ROUND", &[value, places]).expect("ROUND with two arguments")
+        evaluate("ROUND", &[value, places]).expect("")
     }
-
     fn exact(text: &str) -> Value {
         Value::DecimalText(text.into())
     }
-
     #[test]
     fn rounds_each_number_type_at_the_given_place() {
         for (value, places, expected) in [
@@ -216,22 +213,16 @@ mod tests {
             (exact("0.05"), 3, exact("0.05")),
             (exact("1250.5"), -2, exact("1300")),
         ] {
-            assert_eq!(
-                round(value.clone(), Integer(places)),
-                Ok(expected),
-                "ROUND({value:?}, {places})"
-            );
+            assert_eq!(round(value.clone(), Integer(places)), Ok(expected));
         }
     }
-
     #[test]
     fn a_float_never_becomes_negative_zero() {
         let Ok(Float(zero)) = round(Float(-0.004), Integer(2)) else {
-            panic!("expected a FLOAT");
+            panic!();
         };
         assert!(zero == 0.0 && zero.is_sign_positive());
     }
-
     #[test]
     fn null_stays_null_and_the_places_must_be_a_whole_number() {
         assert_eq!(round(Null, Integer(2)), Ok(Null));
@@ -251,7 +242,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn refuses_what_it_cannot_round() {
         for (value, places) in [
@@ -261,7 +251,7 @@ mod tests {
             (Float(f64::MAX), -308),
         ] {
             let result = round(value.clone(), Integer(places));
-            assert_eq!(result, Err(OUT_OF_RANGE), "ROUND({value:?}, {places})");
+            assert_eq!(result, Err(OUT_OF_RANGE));
         }
         assert!(round(Value::text("2.345"), Integer(2)).is_err());
         assert!(round(Float(f64::INFINITY), Integer(2)).is_err());
@@ -270,7 +260,6 @@ mod tests {
         );
         assert!(evaluate("FLOOR", &[Float(2.345), Integer(2)]).is_some_and(|r| r.is_err()));
     }
-
     #[test]
     fn one_argument_changes_only_decimals() {
         for (name, value, expected) in [
@@ -286,7 +275,7 @@ mod tests {
             ("CEIL", exact("-1.5"), exact("-1")),
         ] {
             let result = evaluate(name, std::slice::from_ref(&value));
-            assert_eq!(result, Some(Ok(expected)), "{name}({value:?})");
+            assert_eq!(result, Some(Ok(expected)));
         }
         for value in [Float(2.5), Integer(3), Null, Value::text("2.5")] {
             assert_eq!(evaluate("ROUND", &[value]), None);

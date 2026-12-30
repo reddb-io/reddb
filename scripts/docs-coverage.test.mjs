@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { functionGroups } from '../packages/docs-site/functions.mjs'
 import { typeNames } from '../packages/docs-site/type-names.mjs'
-
 const read = path => readFile(new URL('../' + path, import.meta.url), 'utf8')
 const strings = source => [...source.matchAll(/"([A-Z][A-Z0-9_ ]*)"/g)].map(([, name]) => name)
 function body(source, signature) {
@@ -11,7 +10,6 @@ function body(source, signature) {
   assert.ok(start >= 0, 'Not found: ' + signature)
   return source.slice(start, source.indexOf('\n}', start))
 }
-
 test('the docs name every column type that CREATE TABLE accepts', async () => {
   const source = await read('crates/reddb-types/src/types.rs')
   const start = source.indexOf('pub fn from_sql_type_name(')
@@ -25,7 +23,6 @@ test('the docs name every column type that CREATE TABLE accepts', async () => {
     'Add a section under docs/legacy/types/, or another name in packages/docs-site/type-names.mjs')
   assert.deepEqual(Object.values(typeNames).flat().filter(name => !accepted.includes(name)), [], 'The parser no longer accepts these names')
 })
-
 test('the docs list every SQL function', async () => {
   const catalog = await read('crates/reddb-types/src/function_catalog.rs')
   const parser = await read('crates/reddb-rql/src/parser/table.rs')

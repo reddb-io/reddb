@@ -1,26 +1,19 @@
 export const HASH_SLOT_COUNT = 16384
-
 const IV = new Uint32Array([
   0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
   0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ])
-
 const MSG_PERMUTATION = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8]
-
 const CHUNK_START = 1 << 0
 const CHUNK_END = 1 << 1
 const PARENT = 1 << 2
 const ROOT = 1 << 3
-
 const BLOCK_LEN = 64
 const CHUNK_LEN = 1024
-
 const encoder = new TextEncoder()
-
 function rotr32(x, n) {
   return ((x >>> n) | (x << (32 - n))) >>> 0
 }
-
 function g(state, a, b, c, d, mx, my) {
   state[a] = (state[a] + state[b] + mx) >>> 0
   state[d] = rotr32(state[d] ^ state[a], 16)
@@ -31,7 +24,6 @@ function g(state, a, b, c, d, mx, my) {
   state[c] = (state[c] + state[d]) >>> 0
   state[b] = rotr32(state[b] ^ state[c], 7)
 }
-
 function round(state, m) {
   g(state, 0, 4, 8, 12, m[0], m[1])
   g(state, 1, 5, 9, 13, m[2], m[3])
@@ -42,7 +34,6 @@ function round(state, m) {
   g(state, 2, 7, 8, 13, m[12], m[13])
   g(state, 3, 4, 9, 14, m[14], m[15])
 }
-
 function permute(m) {
   const permuted = new Uint32Array(16)
   for (let i = 0; i < 16; i++) {
@@ -50,7 +41,6 @@ function permute(m) {
   }
   return permuted
 }
-
 function compress(cv, blockWords, counterLow, counterHigh, blockLen, flags) {
   const state = new Uint32Array([
     cv[0], cv[1], cv[2], cv[3],
@@ -69,7 +59,6 @@ function compress(cv, blockWords, counterLow, counterHigh, blockLen, flags) {
   }
   return state
 }
-
 function bytesToWords(bytes, offset, len) {
   const block = new Uint8Array(BLOCK_LEN)
   if (len > 0) block.set(bytes.subarray(offset, offset + len), 0)
@@ -80,7 +69,6 @@ function bytesToWords(bytes, offset, len) {
   }
   return words
 }
-
 function wordsToBytes32(words) {
   const out = new Uint8Array(32)
   const view = new DataView(out.buffer)
@@ -89,7 +77,6 @@ function wordsToBytes32(words) {
   }
   return out
 }
-
 function parentOutput(leftCv, rightCv) {
   const blockWords = new Uint32Array(16)
   blockWords.set(leftCv, 0)
@@ -103,7 +90,6 @@ function parentOutput(leftCv, rightCv) {
     flags: PARENT,
   }
 }
-
 function chainingValue(output) {
   return compress(
     output.inputCv,
@@ -114,7 +100,6 @@ function chainingValue(output) {
     output.flags,
   ).subarray(0, 8)
 }
-
 function rootBytes32(output) {
   const words = compress(
     output.inputCv,
@@ -126,14 +111,12 @@ function rootBytes32(output) {
   )
   return wordsToBytes32(words)
 }
-
 function chunkOutput(input, chunkOffset, chunkLen, chunkCounter) {
   const counterLow = Number(chunkCounter & 0xffffffffn)
   const counterHigh = Number((chunkCounter >> 32n) & 0xffffffffn)
   let cv = IV.slice()
   let blocksCompressed = 0
   let pos = 0
-
   if (chunkLen === 0) {
     return {
       inputCv: cv,
@@ -144,7 +127,6 @@ function chunkOutput(input, chunkOffset, chunkLen, chunkCounter) {
       flags: CHUNK_START | CHUNK_END,
     }
   }
-
   while (chunkLen - pos > BLOCK_LEN) {
     const blockWords = bytesToWords(input, chunkOffset + pos, BLOCK_LEN)
     const startFlag = blocksCompressed === 0 ? CHUNK_START : 0
@@ -152,7 +134,6 @@ function chunkOutput(input, chunkOffset, chunkLen, chunkCounter) {
     blocksCompressed++
     pos += BLOCK_LEN
   }
-
   const remaining = chunkLen - pos
   const blockWords = bytesToWords(input, chunkOffset + pos, remaining)
   const startFlag = blocksCompressed === 0 ? CHUNK_START : 0
@@ -165,20 +146,16 @@ function chunkOutput(input, chunkOffset, chunkLen, chunkCounter) {
     flags: startFlag | CHUNK_END,
   }
 }
-
 export function blake3(input) {
   const bytes = typeof input === 'string'
     ? encoder.encode(input)
     : (input instanceof Uint8Array ? input : new Uint8Array(input))
-
   if (bytes.length <= CHUNK_LEN) {
     return rootBytes32(chunkOutput(bytes, 0, bytes.length, 0n))
   }
-
   const cvStack = []
   let chunkCounter = 0n
   let offset = 0
-
   while (bytes.length - offset > CHUNK_LEN) {
     let cv = chainingValue(chunkOutput(bytes, offset, CHUNK_LEN, chunkCounter))
     chunkCounter++
@@ -191,7 +168,6 @@ export function blake3(input) {
     }
     cvStack.push(cv)
   }
-
   let output = chunkOutput(bytes, offset, bytes.length - offset, chunkCounter)
   while (cvStack.length > 0) {
     const left = cvStack.pop()
@@ -199,17 +175,14 @@ export function blake3(input) {
   }
   return rootBytes32(output)
 }
-
 export function hashShardKeyToSlot(shardKey) {
   const digest = blake3(shardKey)
   return ((digest[6] << 8) | digest[7]) & (HASH_SLOT_COUNT - 1)
 }
-
 export function hashShardKeyToRangeKey(shardKey) {
   const slot = hashShardKeyToSlot(shardKey)
   return Uint8Array.from([(slot >>> 8) & 0xff, slot & 0xff])
 }
-
 export const HASH_SLOT_GOLDEN_VECTORS = Object.freeze([
   [new Uint8Array([]), 8614],
   [encoder.encode('a'), 9299],

@@ -1,13 +1,6 @@
 package dev.reddb
-
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-
-/**
- * Immutable bag of optional connection knobs. Pass to
- * [connect]. The defaults mirror the other RedDB drivers:
- * 30s timeout, no auth overrides.
- */
 public data class Options(
     val username: String? = null,
     val password: String? = null,

@@ -25,21 +25,21 @@ impl Publication {
             .relations
             .get(&self.relation)
             .ok_or_else(config_error)?;
-        if !rel.one
-            || rel.via.is_some()
-            || rel.target == name
-            || !ident(&self.open_field)
-            || !spec.generate_key
-            || spec.nested_only
-            || spec.cache_namespace.is_some()
-            || spec.queue_group.is_some()
-            || spec.time.is_some()
-            || !spec.insert.contains(&rel.local)
-            || !spec.insert.contains(&self.deduplicate_by)
-            || self.deduplicate_by == rel.local
-        {
-            return Err(config_error());
-        }
+        crate::bail_if!(
+            !rel.one
+                || rel.via.is_some()
+                || rel.target == name
+                || !ident(&self.open_field)
+                || !spec.generate_key
+                || spec.nested_only
+                || spec.cache_namespace.is_some()
+                || spec.queue_group.is_some()
+                || spec.time.is_some()
+                || !spec.insert.contains(&rel.local)
+                || !spec.insert.contains(&self.deduplicate_by)
+                || self.deduplicate_by == rel.local,
+            config_error()
+        );
         Ok(())
     }
 }
@@ -59,45 +59,45 @@ impl RedDBServer {
             .auth_store()
             .filter(|s| s.is_enabled() && s.config().require_auth)
             .ok_or_else(unauthorized)?;
-        if !matches!(config(rt, "rest.enabled")?, Some(Value::Boolean(true))) {
-            return Err(unauthorized());
-        }
+        crate::bail_if!(
+            !matches!(config(rt, "rest.enabled")?, Some(Value::Boolean(true))),
+            unauthorized()
+        );
         let catalog = self.rest_publications.snapshot(rt)?;
         let spec = catalog.get(name).ok_or_else(unauthorized)?;
         let visitor = spec.visitor_insert.as_ref().ok_or_else(unauthorized)?;
         self.charge_visitor_request(name, request.headers)?;
         let forbidden = || json_error(403, "forbidden");
-        if !store.iam_authorization_enabled() || store.group_policies(VISITOR_GROUP).is_empty() {
-            return Err(forbidden());
-        }
-        if !args(request.query)?.is_empty() {
-            return Err(bad());
-        }
-        if request.body.len() > MAX_BODY_BYTES {
-            return Err(json_error(413, "Body too large"));
-        }
+        crate::bail_if!(
+            !store.iam_authorization_enabled() || store.group_policies(VISITOR_GROUP).is_empty(),
+            forbidden()
+        );
+        crate::bail_if!(!args(request.query)?.is_empty(), bad());
+        crate::bail_if!(
+            request.body.len() > MAX_BODY_BYTES,
+            json_error(413, "Body too large")
+        );
         let JsonValue::Object(input) = crate::json::from_slice(request.body).map_err(|_| bad())?
         else {
             return Err(bad());
         };
-        if input.len() != spec.insert.len() || !spec.insert.iter().all(|c| input.contains_key(c)) {
-            return Err(invalid());
-        }
+        crate::bail_if!(
+            input.len() != spec.insert.len() || !spec.insert.iter().all(|c| input.contains_key(c)),
+            invalid()
+        );
         let rel = &spec.relations[&visitor.relation];
         let form_id = input[&rel.local]
             .as_str()
             .filter(|s| valid_segment(s))
             .ok_or_else(invalid)?;
-        if input[&visitor.deduplicate_by]
-            .as_str()
-            .is_none_or(str::is_empty)
-        {
-            return Err(invalid());
-        }
+        crate::bail_if!(
+            input[&visitor.deduplicate_by]
+                .as_str()
+                .is_none_or(str::is_empty),
+            invalid()
+        );
         let parent = catalog.get(&rel.target).ok_or_else(config_error)?;
-        if parent.key.as_deref() != Some(&rel.foreign) {
-            return Err(config_error());
-        }
+        crate::bail_if!(parent.key.as_deref() != Some(&rel.foreign), config_error());
         let connection = rt.acquire_wire_connection().map_err(|_| config_error())?;
         let _visitor = VisitorInsert::enter(name, connection.id());
         let mut locks = LockerGuard::new(rt.lock_manager());
@@ -128,9 +128,10 @@ impl RedDBServer {
             &principal,
             Some(&tenant),
         );
-        if !store.check_policy_authz(&principal, "insert", &resource, &ctx) {
-            return Err(forbidden());
-        }
+        crate::bail_if!(
+            !store.check_policy_authz(&principal, "insert", &resource, &ctx),
+            forbidden()
+        );
         write::insert_row(rt, name, spec, input, Some(&dedup)).map_err(|error| match error.status {
             403 => forbidden(),
             400 | 409 | 422 => invalid(),
@@ -169,26 +170,24 @@ pub(super) fn visitor_conflict_columns(
         contains(key) || dedup.iter().all(|field| contains(field))
     };
     let rules = table_rules(name)?;
-    if spec
-        .insert
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(&child_org) || c.eq_ignore_ascii_case(key))
-        || !table_rules(&rel.target)?
+    crate::bail_if!(
+        spec.insert
             .iter()
-            .any(|r| uniqueness_columns_match(&r.columns, parent_key))
-        || !rules
-            .iter()
-            .any(|r| uniqueness_columns_match(&r.columns, &dedup))
-        || rules.iter().any(|r| !safe_unique(&r.columns))
-        || rt
-            .index_store_ref()
-            .unique_indexes(name)
-            .iter()
-            .any(|i| !safe_unique(&i.columns))
-    {
-        return Err(config_error());
-    }
-
+            .any(|c| c.eq_ignore_ascii_case(&child_org) || c.eq_ignore_ascii_case(key))
+            || !table_rules(&rel.target)?
+                .iter()
+                .any(|r| uniqueness_columns_match(&r.columns, parent_key))
+            || !rules
+                .iter()
+                .any(|r| uniqueness_columns_match(&r.columns, &dedup))
+            || rules.iter().any(|r| !safe_unique(&r.columns))
+            || rt
+                .index_store_ref()
+                .unique_indexes(name)
+                .iter()
+                .any(|i| !safe_unique(&i.columns)),
+        config_error()
+    );
     Ok(dedup)
 }
 
@@ -225,24 +224,22 @@ fn visitor_form_tenant(
         .map_err(|_| config_error())?
         .ok_or_else(missing)?;
     manager.restore_owned_row_schemas(std::iter::once(&mut entity));
-    if !entity_visible_with_context(Some(&snapshot), &entity)
-        || db
-            .try_entity_expired_at(&rel.target, &entity, crate::auth::now_ms() as u64)
-            .map_err(|_| config_error())?
-    {
-        return Err(missing());
-    }
+    crate::bail_if!(
+        !entity_visible_with_context(Some(&snapshot), &entity)
+            || db
+                .try_entity_expired_at(&rel.target, &entity, crate::auth::now_ms() as u64)
+                .map_err(|_| config_error())?,
+        missing()
+    );
     let row = entity.data.as_row().ok_or_else(missing)?;
-    if row.get_field(&rel.foreign) != Some(&form_value)
-        || row.get_field(open_field) != Some(&Value::Boolean(true))
-    {
-        return Err(missing());
-    }
+    crate::bail_if!(
+        row.get_field(&rel.foreign) != Some(&form_value)
+            || row.get_field(open_field) != Some(&Value::Boolean(true)),
+        missing()
+    );
     let Some(Value::Text(tenant)) = row.get_field(&parent_org) else {
         return Err(missing());
     };
-    if tenant.is_empty() {
-        return Err(missing());
-    }
+    crate::bail_if!(tenant.is_empty(), missing());
     Ok(tenant.to_string())
 }

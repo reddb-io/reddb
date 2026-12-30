@@ -40,13 +40,13 @@ fn run(runtime: &RedDBRuntime, sql: &str) -> Vec<Value> {
 
 fn refused(runtime: &RedDBRuntime, sql: &str) -> String {
     match runtime.execute_query(sql) {
-        Ok(result) => panic!("{sql} was accepted: {:?}", result.result.records),
+        Ok(result) => panic!("{sql} {:?}", result.result.records),
         Err(error) => error.to_string(),
     }
 }
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE t (id INT, big BIGINT, small BIGINT, huge FLOAT, part FLOAT, v BIGINT)",
         "CREATE TABLE other (id INT)",
@@ -77,14 +77,14 @@ fn a_result_that_does_not_fit_is_refused_everywhere() {
             format!("SELECT t.id FROM t JOIN other ON t.id = other.id ORDER BY {expr}"),
         ] {
             let error = refused(&runtime, &sql);
-            assert!(error.contains("numeric overflow"), "{sql}: {error}");
+            assert!(error.contains("numeric overflow"));
         }
         let stored = run(&runtime, "SELECT v FROM t");
-        assert_eq!(stored, [Value::BigInt(5)], "{expr}");
-        assert_eq!(run(&runtime, "SELECT v FROM results"), [], "{expr}");
+        assert_eq!(stored, [Value::BigInt(5)]);
+        assert_eq!(run(&runtime, "SELECT v FROM results"), []);
     }
     let error = refused(&runtime, "UPDATE t SET big += 1");
-    assert!(error.contains("numeric overflow"), "{error}");
+    assert!(error.contains("numeric overflow"));
 }
 
 #[test]
@@ -96,15 +96,15 @@ fn a_result_that_fits_is_the_same_everywhere() {
         };
         let expected = [expected.to_string()];
         let shown = run(&runtime, &format!("SELECT {expr} AS v FROM t"));
-        assert_eq!(number(shown), expected, "SELECT {expr}");
+        assert_eq!(number(shown), expected);
         let found = run(
             &runtime,
             &format!("SELECT t.id AS v FROM t WHERE {expr} = {}", expected[0]),
         );
-        assert_eq!(number(found), ["1"], "WHERE {expr}");
+        assert_eq!(number(found), ["1"]);
         run(&runtime, &format!("UPDATE t SET v = {expr}"));
         let stored = run(&runtime, "SELECT v FROM t");
-        assert_eq!(number(stored), expected, "UPDATE {expr}");
+        assert_eq!(number(stored), expected);
     }
 }
 
@@ -159,10 +159,8 @@ fn counters_unsigned_and_identity_columns_stop_at_their_end() {
     let above = run(&runtime, "SELECT n AS v FROM u");
     assert_eq!(above, [Value::UnsignedInteger((1 << 63) + 1)]);
     refused(&runtime, "UPDATE u SET n = n * 2");
-
     run(&runtime, "KV PUT counters.n = 1e300");
     refused(&runtime, "KV INCR counters.n BY -1");
-
     run(
         &runtime,
         "CREATE TABLE s (id SMALLINT GENERATED ALWAYS AS IDENTITY, n INT)",
@@ -172,7 +170,7 @@ fn counters_unsigned_and_identity_columns_stop_at_their_end() {
         run(&runtime, &rows(count));
     }
     let error = refused(&runtime, &rows(1));
-    assert!(error.contains("is exhausted"), "{error}");
+    assert!(error.contains("is exhausted"));
     let last = run(&runtime, "SELECT MAX(id) AS v FROM s");
     assert_eq!(last[0].to_string(), "32767");
 }
@@ -180,7 +178,7 @@ fn counters_unsigned_and_identity_columns_stop_at_their_end() {
 const MANY: usize = 5_000;
 
 fn many() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE many (id INT PRIMARY KEY, a BIGINT, v BIGINT)",
         "CREATE INDEX many_a ON many (a) USING BTREE",
@@ -247,8 +245,8 @@ fn an_overflow_in_the_last_of_many_rows_changes_nothing() {
     assert_eq!(before.len(), 2 * MANY);
     for sql in LAST_ROW_FAILS {
         let error = refused(&runtime, sql);
-        assert!(error.contains("numeric overflow"), "{sql}: {error}");
-        assert!(everything(&runtime) == before, "{sql} changed rows");
+        assert!(error.contains("numeric overflow"));
+        assert!(everything(&runtime) == before);
     }
     run(&runtime, "UPDATE many SET v = a + 1 WHERE id < 4999");
     let changed = run(&runtime, "SELECT COUNT(*) AS v FROM many WHERE v > 0");
@@ -275,6 +273,6 @@ fn a_transaction_goes_on_after_an_overflow_as_after_every_error() {
     let runtime = many();
     let expected = after(&runtime, "UPDATE many SET v = a / 0");
     for sql in LAST_ROW_FAILS {
-        assert!(after(&runtime, sql) == expected, "{sql}");
+        assert!(after(&runtime, sql) == expected);
     }
 }

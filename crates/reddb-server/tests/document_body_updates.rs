@@ -37,7 +37,7 @@ fn whole_numbers(value: Json) -> Json {
 
 fn value(runtime: &RedDBRuntime, sql: &str, name: &str) -> Value {
     let answer = runtime.exec(sql);
-    assert_eq!(answer.result.records.len(), 1, "{sql}");
+    assert_eq!(answer.result.records.len(), 1);
     answer.result.records[0]
         .get(name)
         .cloned()
@@ -55,10 +55,9 @@ fn text(runtime: &RedDBRuntime, field: &str) -> String {
 fn body(runtime: &RedDBRuntime) -> Json {
     match value(runtime, "SELECT * FROM docs WHERE id = 1", "body") {
         Value::Json(bytes) => whole_numbers(
-            decode_container_to_json(&bytes)
-                .unwrap_or_else(|| from_slice(&bytes).expect("the body is JSON")),
+            decode_container_to_json(&bytes).unwrap_or_else(|| from_slice(&bytes).expect("")),
         ),
-        other => panic!("body is {other:?}"),
+        other => panic!("{other:?}"),
     }
 }
 
@@ -76,7 +75,7 @@ fn fill(runtime: &RedDBRuntime, binary: bool, document: &str) {
 }
 
 fn runtime(binary: bool, document: &str) -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     fill(&runtime, binary, document);
     runtime
 }
@@ -126,8 +125,8 @@ fn a_field_of_the_document_changes_and_the_rest_stays() {
         for (set, expected) in CHANGES {
             let runtime = runtime(binary, START);
             let sql = format!("UPDATE docs SET {set} WHERE id = 1");
-            assert_eq!(run(&runtime, &sql), 1, "{sql}");
-            assert_eq!(body(&runtime), json(expected), "{sql}, binary: {binary}");
+            assert_eq!(run(&runtime, &sql), 1);
+            assert_eq!(body(&runtime), json(expected));
         }
     }
 }
@@ -146,7 +145,6 @@ fn an_upsert_and_an_update_from_a_table_too() {
             r#"{"id": 1, "note": "sent", "extra": "keep", "n": 10, "pay": {"net": 6, "gross": 7}}"#,
         );
         assert_eq!(body(&runtime), expected);
-
         run(&runtime, "CREATE TABLE s (id INT, n INT, v TEXT)");
         run(&runtime, "INSERT INTO s (id, n, v) VALUES (1, 100, 'from')");
         run(
@@ -175,15 +173,12 @@ fn a_field_with_the_name_of_a_lifetime_is_refused() {
                 ),
             ] {
                 let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
-                assert!(
-                    error.contains(&format!("SET body.{name} is not")),
-                    "{sql}: {error}"
-                );
+                assert!(error.contains(&format!("SET body.{name} is not")));
             }
         }
-        assert_eq!(body(&runtime), before, "binary: {binary}");
+        assert_eq!(body(&runtime), before);
         assert_eq!(run(&runtime, "UPDATE docs SET _ttl = 1000 WHERE id = 1"), 1);
-        assert_eq!(body(&runtime), before, "binary: {binary}");
+        assert_eq!(body(&runtime), before);
     }
 }
 
@@ -201,18 +196,18 @@ fn parameters_and_returning_see_the_new_value() {
 
 #[test]
 fn an_index_finds_the_new_value_also_after_a_restart() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let path = folder.path().join("data.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let check = |runtime: &RedDBRuntime, when: &str| {
         for (note, found) in [("a", 0), ("b", 1), ("other", 1)] {
             for field in ["note", "body.note"] {
                 let sql = format!("SELECT id FROM docs WHERE {field} = '{note}'");
                 let answer = runtime.execute_query(&sql).expect(&sql);
-                assert_eq!(answer.result.records.len(), found, "{when}: {sql}");
+                assert_eq!(answer.result.records.len(), found);
             }
         }
-        assert_eq!(body(runtime), json(CHANGES[0].1), "{when}");
+        assert_eq!(body(runtime), json(CHANGES[0].1));
     };
     {
         let runtime = open();
@@ -222,7 +217,7 @@ fn an_index_finds_the_new_value_also_after_a_restart() {
     }
     let runtime = open();
     check(&runtime, "after the restart");
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     drop(runtime);
     check(&open(), "after a checkpoint and a restart");
 }
@@ -239,7 +234,6 @@ fn a_document_can_have_a_field_body_of_its_own() {
         assert_eq!(text(&runtime, "note"), "b");
         assert_eq!(text(&runtime, "n"), "2");
         assert_eq!(body(&runtime), json(r#"{"note": "own", "n": 50}"#));
-
         run(
             &runtime,
             "UPDATE docs SET body.body.note = 'new' WHERE id = 1",
@@ -257,7 +251,7 @@ fn a_document_can_have_a_field_body_of_its_own() {
 
 #[test]
 fn a_json_column_called_body_loses_nothing() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(&runtime, "CREATE TABLE docs (id INT, note TEXT, body JSON)");
     run(
         &runtime,
@@ -266,7 +260,7 @@ fn a_json_column_called_body_loses_nothing() {
     let error = runtime
         .exec_err("UPDATE docs SET body.note = 'b' WHERE id = 1")
         .to_string();
-    assert!(error.contains("body.note"), "{error}");
+    assert!(error.contains("body.note"));
     assert_eq!(text(&runtime, "note"), "a");
     assert_eq!(body(&runtime), json(r#"{"note": "own", "extra": 1}"#));
 }
@@ -279,7 +273,7 @@ fn patch(
     let id = match value(runtime, "SELECT rid FROM docs WHERE id = 1", "rid") {
         Value::UnsignedInteger(id) => id,
         Value::Integer(id) => id as u64,
-        other => panic!("rid is {other:?}"),
+        other => panic!("{other:?}"),
     };
     runtime
         .patch_entity(PatchEntityInput {
@@ -296,7 +290,7 @@ fn patch(
 fn a_patch_of_fields_body_changes_the_document() {
     for binary in [true, false] {
         let documents = runtime(binary, START);
-        patch(&documents, r#"{"fields": {"body": {"note": "b"}}}"#, vec![]).expect("patch");
+        patch(&documents, r#"{"fields": {"body": {"note": "b"}}}"#, vec![]).expect("");
         assert_eq!(text(&documents, "note"), "b");
         assert_eq!(text(&documents, "extra"), "keep");
         assert_eq!(text(&documents, "pay.gross"), "7");
@@ -304,11 +298,9 @@ fn a_patch_of_fields_body_changes_the_document() {
         assert!(matches!(body(&documents), Json::Object(body) if body.contains_key("extra")));
         let found = "SELECT id FROM docs WHERE note = 'b'";
         assert_eq!(value(&documents, found, "id").to_string(), "1");
-
         let error = patch(&documents, r#"{"fields": {"body": "text"}}"#, vec![]);
         assert!(error.expect_err("no document").contains("object"));
         assert_eq!(text(&documents, "note"), "b");
-
         let documents = runtime(binary, START);
         let set = |path: &[&str], value: Json| PatchEntityOperation {
             op: PatchEntityOperationType::Set,
@@ -319,7 +311,7 @@ fn a_patch_of_fields_body_changes_the_document() {
             set(&["fields", "body", "note"], json(r#""b""#)),
             set(&["fields", "extra"], json(r#""new""#)),
         ];
-        patch(&documents, "{}", operations).expect("patch");
+        patch(&documents, "{}", operations).expect("");
         let expected = json(
             r#"{"id": 1, "note": "b", "extra": "new", "n": 1, "pay": {"net": 5, "gross": 7}}"#,
         );
@@ -331,24 +323,24 @@ fn a_patch_of_fields_body_changes_the_document() {
 fn a_patch_of_fields_stores_no_field_called_fields() {
     for binary in [true, false] {
         let documents = runtime(binary, START);
-        patch(&documents, r#"{"fields": {"note": "b"}}"#, vec![]).expect("patch");
-        patch(&documents, r#"{"fields": {}}"#, vec![]).expect("patch");
+        patch(&documents, r#"{"fields": {"note": "b"}}"#, vec![]).expect("");
+        patch(&documents, r#"{"fields": {}}"#, vec![]).expect("");
         patch(
             &documents,
             r#"{"fields": {"n": 2}, "extra": "new"}"#,
             vec![],
         )
-        .expect("patch");
+        .expect("");
         let expected = json(
             r#"{"id": 1, "note": "b", "extra": "new", "n": 2, "pay": {"net": 5, "gross": 7}}"#,
         );
         assert_eq!(body(&documents), expected);
-        patch(&documents, r#"{"body": {"fields": {"a": 1}}}"#, vec![]).expect("patch");
+        patch(&documents, r#"{"body": {"fields": {"a": 1}}}"#, vec![]).expect("");
         assert_eq!(text(&documents, "fields.a"), "1");
-        patch(&documents, r#"{"fields": {"note": "c"}}"#, vec![]).expect("patch");
+        patch(&documents, r#"{"fields": {"note": "c"}}"#, vec![]).expect("");
         assert_eq!(text(&documents, "fields.a"), "1");
         assert_eq!(text(&documents, "fields.note"), Value::Null.to_string());
-        patch(&documents, r#"{"fields": null}"#, vec![]).expect("patch");
+        patch(&documents, r#"{"fields": null}"#, vec![]).expect("");
         let gone = body(&documents);
         assert!(matches!(gone, Json::Object(body) if !body.contains_key("fields")));
     }
@@ -410,10 +402,10 @@ fn numbers_stay_numbers_when_another_field_changes() {
             run(rt, "UPDATE docs SET note = s.v FROM s WHERE docs.id = s.id");
         }),
         ("PATCH", |rt| {
-            patch(rt, r#"{"note": "b"}"#, vec![]).expect("patch");
+            patch(rt, r#"{"note": "b"}"#, vec![]).expect("");
         }),
         ("PATCH of fields", |rt| {
-            patch(rt, r#"{"fields": {"note": "b"}}"#, vec![]).expect("patch");
+            patch(rt, r#"{"fields": {"note": "b"}}"#, vec![]).expect("");
         }),
         ("PATCH with operations", |rt| {
             let operation = PatchEntityOperation {
@@ -421,7 +413,7 @@ fn numbers_stay_numbers_when_another_field_changes() {
                 path: vec!["fields".into(), "note".into()],
                 value: Some(json(r#""b""#)),
             };
-            patch(rt, "{}", vec![operation]).expect("patch");
+            patch(rt, "{}", vec![operation]).expect("");
         }),
     ];
     for binary in [true, false] {
@@ -444,13 +436,9 @@ fn numbers_stay_numbers_when_another_field_changes() {
                 if name == "UPDATE FROM" {
                     run(&runtime, "DROP TABLE s");
                 }
-                assert_eq!(text(&runtime, "note"), "b", "{name}, binary: {binary}");
-                assert_eq!(numbers(&runtime), before, "{name}, binary: {binary}");
-                assert_eq!(
-                    conditions.map(|condition| found(&runtime, condition)),
-                    hits,
-                    "{name}, binary: {binary}"
-                );
+                assert_eq!(text(&runtime, "note"), "b");
+                assert_eq!(numbers(&runtime), before);
+                assert_eq!(conditions.map(|condition| found(&runtime, condition)), hits);
             }
         }
     }
@@ -458,14 +446,14 @@ fn numbers_stay_numbers_when_another_field_changes() {
 
 #[test]
 fn numbers_stay_numbers_after_a_checkpoint_and_a_restart() {
-    let folder = tempfile::tempdir().expect("folder");
+    let folder = tempfile::tempdir().expect("");
     let path = folder.path().join("data.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let before = {
         let runtime = open();
         fill(&runtime, true, NUMBERS);
         let before = numbers(&runtime);
-        runtime.checkpoint().expect("checkpoint");
+        runtime.checkpoint().expect("");
         before
     };
     {
@@ -522,7 +510,7 @@ fn a_statement_stores_the_number_that_it_gives() {
 
 #[test]
 fn a_patch_with_operations_leaves_the_other_columns() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     run(
         &runtime,
         "CREATE TABLE t (id INT, note TEXT, price DECIMAL, bytes BLOB, at TIMESTAMP, big BIGINT)",
@@ -545,7 +533,7 @@ fn a_patch_with_operations_leaves_the_other_columns() {
     let id = match value(&runtime, "SELECT rid FROM t WHERE id = 1", "rid") {
         Value::UnsignedInteger(id) => id,
         Value::Integer(id) => id as u64,
-        other => panic!("rid is {other:?}"),
+        other => panic!("{other:?}"),
     };
     runtime
         .patch_entity(PatchEntityInput {
@@ -558,7 +546,7 @@ fn a_patch_with_operations_leaves_the_other_columns() {
                 value: Some(json(r#""b""#)),
             }],
         })
-        .expect("patch");
+        .expect("");
     assert_eq!(
         value(&runtime, "SELECT note FROM t WHERE id = 1", "note"),
         Value::text("b")

@@ -18,7 +18,7 @@ fn open(path: &Path) -> RedDBRuntime {
             .with_memory_budget(64 * 1024 * 1024)
             .with_bounded_disk_residency(true),
     )
-    .expect("open runtime")
+    .expect("")
 }
 
 fn seed(path: &Path, method: &str) {
@@ -35,9 +35,7 @@ fn seed(path: &Path, method: &str) {
     ] {
         runtime.execute_query(&sql).expect(&sql);
     }
-    runtime
-        .graceful_shutdown(false)
-        .expect("checkpoint and close");
+    runtime.graceful_shutdown(false).expect("");
 }
 
 fn index_root(path: &Path) -> u32 {
@@ -58,11 +56,11 @@ fn catalog_state(path: &Path) -> reddb_file::native_resume::CollectionResume {
             ..PagerConfig::default()
         },
     )
-    .expect("read catalog");
-    let catalog = pager.read_manifest_page().expect("catalog page");
+    .expect("");
+    let catalog = pager.read_manifest_page().expect("");
     let resume = reddb_file::native_resume::decode_catalog_resume(catalog.content())
-        .expect("decode catalog")
-        .expect("resume catalog");
+        .expect("")
+        .expect("");
     resume.collections["records"].clone()
 }
 
@@ -72,15 +70,14 @@ fn damage_page(path: &Path, root: u32) {
         .read(true)
         .write(true)
         .open(path)
-        .expect("fault target");
+        .expect("");
     file.seek(SeekFrom::Start(u64::from(root) * PAGE_SIZE as u64 + 100))
-        .expect("page offset");
+        .expect("");
     let mut byte = [0];
-    file.read_exact(&mut byte).expect("original byte");
-    file.seek(SeekFrom::Current(-1)).expect("rewind");
-    file.write_all(&[byte[0] ^ 1])
-        .expect("inject checksum failure");
-    file.sync_all().expect("durable fault");
+    file.read_exact(&mut byte).expect("");
+    file.seek(SeekFrom::Current(-1)).expect("");
+    file.write_all(&[byte[0] ^ 1]).expect("");
+    file.sync_all().expect("");
 }
 
 fn verify_rows(path: &Path, method: &str) {
@@ -101,17 +98,11 @@ fn verify_rows(path: &Path, method: &str) {
             indexed.result.records[0].get("payload"),
             Some(&Value::text("current"))
         );
-        runtime.checkpoint().expect("publish optional indexes");
-        let findings = runtime
-            .verify_persisted_indexes("records")
-            .expect("restored index must be complete, not just a scan fallback");
-        assert!(findings.is_empty(), "{findings:?}");
+        runtime.checkpoint().expect("");
+        let findings = runtime.verify_persisted_indexes("records").expect("");
+        assert!(findings.is_empty());
         let scan = runtime.exec("SELECT id,org_id,payload FROM records ORDER BY id");
-        assert_eq!(
-            scan.result.records.len(),
-            2,
-            "deleted row must stay deleted"
-        );
+        assert_eq!(scan.result.records.len(), 2);
         for (row, (id, org, payload)) in scan
             .result
             .records
@@ -122,72 +113,56 @@ fn verify_rows(path: &Path, method: &str) {
             assert_eq!(row.get("org_id"), Some(&Value::text(org)));
             assert_eq!(row.get("payload"), Some(&Value::text(payload)));
         }
-        runtime
-            .graceful_shutdown(false)
-            .expect("publish repaired roots");
+        runtime.graceful_shutdown(false).expect("");
     }
 }
 
 #[test]
 fn checksum_damaged_index_pages_are_detected_and_rebuilt_without_row_loss() {
     for method in ["HASH", "BTREE"] {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let source = directory.path().join("source.rdb");
         seed(&source, method);
-        assert!(scrub_paged(&source)
-            .expect("healthy scrub")
-            .trees
-            .findings
-            .is_empty());
+        assert!(scrub_paged(&source).expect("").trees.findings.is_empty());
         let root = index_root(&source);
         damage_page(&source, root);
-        let damaged = std::fs::read(&source).expect("source evidence");
-        let scrub = scrub_paged(&source).expect("detect damage");
+        let damaged = std::fs::read(&source).expect("");
+        let scrub = scrub_paged(&source).expect("");
         assert!(!scrub.assets_verified);
         assert_eq!(scrub.trees.findings.len(), 1);
         assert_eq!(scrub.trees.findings[0].tree, "secondary index by_org");
         let destination = directory.path().join("recovered");
-        let report = salvage_paged_indexes(&source, &destination).expect("rebuild derived index");
+        let report = salvage_paged_indexes(&source, &destination).expect("");
         assert_eq!(report.indexes.len(), 1);
         assert_eq!(report.indexes[0].index, "by_org");
-        assert_eq!(std::fs::read(&source).expect("preserved source"), damaged);
+        assert_eq!(std::fs::read(&source).expect(""), damaged);
         let recovered = destination.join("source.rdb");
         verify_rows(&recovered, method);
-        assert!(scrub_paged(&recovered)
-            .expect("repaired scrub")
-            .trees
-            .findings
-            .is_empty());
+        assert!(scrub_paged(&recovered).expect("").trees.findings.is_empty());
     }
 }
 
 #[test]
 fn index_recovery_refuses_corrupt_authoritative_data() {
-    let directory = tempfile::tempdir().expect("fixture");
+    let directory = tempfile::tempdir().expect("");
     let source = directory.path().join("source.rdb");
     seed(&source, "BTREE");
     let (data_root, index_root) = roots(&source);
     damage_page(&source, data_root);
     damage_page(&source, index_root);
-    let damaged = std::fs::read(&source).expect("preserve evidence");
-    let findings = scrub_paged(&source)
-        .expect("detect data corruption")
-        .trees
-        .findings;
+    let damaged = std::fs::read(&source).expect("");
+    let findings = scrub_paged(&source).expect("").trees.findings;
     assert!(findings
         .iter()
         .any(|finding| finding.tree == "collection" && finding.collection == "records"));
     let destination = directory.path().join("recovered");
     let error = salvage_paged_indexes(&source, &destination)
         .expect_err("data loss cannot be repaired by rebuilding an index");
-    assert!(
-        error
-            .to_string()
-            .contains("cannot safely recover collection"),
-        "{error}"
-    );
+    assert!(error
+        .to_string()
+        .contains("cannot safely recover collection"));
     assert!(!destination.exists());
-    assert_eq!(std::fs::read(&source).expect("source retained"), damaged);
+    assert_eq!(std::fs::read(&source).expect(""), damaged);
 }
 
 #[test]
@@ -195,18 +170,16 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
     use reddb_server::storage::engine::BTree;
     use std::sync::Arc;
     for method in ["HASH", "BTREE"] {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let source = directory.path().join("source.rdb");
         seed(&source, method);
         {
             let runtime = open(&source);
             assert!(runtime
                 .verify_persisted_indexes("records")
-                .expect("healthy logical check")
+                .expect("")
                 .is_empty());
-            runtime
-                .graceful_shutdown(false)
-                .expect("close healthy runtime");
+            runtime.graceful_shutdown(false).expect("");
         }
         let root = index_root(&source);
         {
@@ -219,53 +192,38 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
                         ..PagerConfig::default()
                     },
                 )
-                .expect("fault pager"),
+                .expect(""),
             );
-            let catalog = pager.read_manifest_page().expect("fixture catalog");
+            let catalog = pager.read_manifest_page().expect("");
             let proof = reddb_file::native_store::decode_native_paged_catalog_tree_proofs(
                 catalog.content(),
             )
-            .expect("fixture proofs")
-            .expect("verified generation")[&root];
-            let tree = BTree::with_verified_root(Arc::clone(&pager), root, proof)
-                .expect("verified posting tree");
-            let mut cursor = tree.cursor_first().expect("posting cursor");
-            let (key, _) = cursor
-                .next_with_budget(64 * 1024)
-                .expect("read posting")
-                .expect("nonempty index");
+            .expect("")
+            .expect("")[&root];
+            let tree = BTree::with_verified_root(Arc::clone(&pager), root, proof).expect("");
+            let mut cursor = tree.cursor_first().expect("");
+            let (key, _) = cursor.next_with_budget(64 * 1024).expect("").expect("");
             drop(cursor);
-            assert!(tree.delete(&key).expect("remove one posting"));
-            assert_eq!(tree.root_page_id(), root, "keep the catalog root valid");
+            assert!(tree.delete(&key).expect(""));
+            assert_eq!(tree.root_page_id(), root);
             publish_fixture_tree_proof(&pager, catalog, &tree);
         }
-        assert!(scrub_paged(&source)
-            .expect("physical scrub")
-            .trees
-            .findings
-            .is_empty());
+        assert!(scrub_paged(&source).expect("").trees.findings.is_empty());
         let runtime = open(&source);
-        let findings = runtime
-            .verify_persisted_indexes("records")
-            .expect("logical scrub");
-        assert_eq!(findings.len(), 1, "{method}: {findings:?}");
+        let findings = runtime.verify_persisted_indexes("records").expect("");
+        assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].index, "by_org");
-        assert!(
-            findings[0].reason.contains("missing or invalid posting"),
-            "{findings:?}"
-        );
+        assert!(findings[0].reason.contains("missing or invalid posting"));
         runtime.exec("DROP INDEX by_org ON records");
         runtime.exec(&format!(
             "CREATE INDEX by_org ON records (org_id) USING {method}"
         ));
-        runtime.checkpoint().expect("publish rebuilt index");
+        runtime.checkpoint().expect("");
         assert!(runtime
             .verify_persisted_indexes("records")
-            .expect("verify repair")
+            .expect("")
             .is_empty());
-        runtime
-            .graceful_shutdown(false)
-            .expect("close repaired database");
+        runtime.graceful_shutdown(false).expect("");
         drop(runtime);
         verify_rows(&source, method);
     }
@@ -274,7 +232,7 @@ fn missing_posting_with_valid_checksum_is_detected_and_rebuilt() {
 #[test]
 fn missing_persisted_index_tree_is_rebuilt_on_cold_open() {
     for method in ["HASH", "BTREE"] {
-        let directory = tempfile::tempdir().expect("fixture");
+        let directory = tempfile::tempdir().expect("");
         let source = directory.path().join("source.rdb");
         seed(&source, method);
         {
@@ -283,23 +241,17 @@ fn missing_persisted_index_tree_is_rebuilt_on_cold_open() {
                 .db()
                 .store()
                 .unregister_secondary_index("records", "by_org");
-            runtime
-                .graceful_shutdown(false)
-                .expect("publish missing derived tree");
+            runtime.graceful_shutdown(false).expect("");
         }
         assert!(!catalog_state(&source)
             .secondary_indices
             .contains_key("by_org"));
         verify_rows(&source, method);
-        assert_ne!(
-            index_root(&source),
-            0,
-            "cold boot must rebuild the missing tree"
-        );
+        assert_ne!(index_root(&source), 0);
         let runtime = open(&source);
         assert!(runtime
             .verify_persisted_indexes("records")
-            .expect("complete restored tree")
+            .expect("")
             .is_empty());
     }
 }

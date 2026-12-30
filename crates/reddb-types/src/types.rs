@@ -14,24 +14,19 @@ impl SqlTypeName {
             modifiers: Vec::new(),
         }
     }
-
     pub fn simple(name: impl Into<String>) -> Self {
         Self::new(name)
     }
-
     pub fn with_modifiers(mut self, modifiers: Vec<TypeModifier>) -> Self {
         self.modifiers = modifiers;
         self
     }
-
     pub fn base_name(&self) -> String {
         self.name.to_ascii_uppercase()
     }
-
     pub fn parse_declared(input: &str) -> Self {
         parse_sql_type_name(input).unwrap_or_else(|| Self::simple(input.trim()))
     }
-
     pub fn enum_variants(&self) -> Option<Vec<String>> {
         if self.base_name() != "ENUM" {
             return None;
@@ -46,7 +41,6 @@ impl SqlTypeName {
         }
         Some(variants)
     }
-
     pub fn array_element_type(&self) -> Option<String> {
         if self.base_name() != "ARRAY" {
             return None;
@@ -57,7 +51,6 @@ impl SqlTypeName {
             _ => None,
         })
     }
-
     pub fn decimal_precision(&self) -> Option<u8> {
         match self.base_name().as_str() {
             "DECIMAL" | "NUMERIC" => self.modifiers.iter().find_map(|modifier| match modifier {
@@ -110,7 +103,6 @@ fn parse_sql_type_name(input: &str) -> Option<SqlTypeName> {
     if input.is_empty() {
         return None;
     }
-
     let open = input.find('(');
     let close = input.rfind(')');
     match (open, close) {
@@ -157,7 +149,6 @@ fn split_type_modifiers(input: &str) -> Vec<String> {
     let mut current = String::new();
     let mut depth = 0usize;
     let mut in_string = false;
-
     for ch in input.chars() {
         match ch {
             '\'' => {
@@ -179,11 +170,9 @@ fn split_type_modifiers(input: &str) -> Vec<String> {
             _ => current.push(ch),
         }
     }
-
     if !current.trim().is_empty() {
         parts.push(current.trim().to_string());
     }
-
     parts
 }
 
@@ -328,7 +317,6 @@ impl DataType {
             DataType::BlobZstd => TypeCategory::String,
         }
     }
-
     pub fn is_preferred(&self) -> bool {
         matches!(
             self,
@@ -346,7 +334,6 @@ impl DataType {
     pub fn to_byte(&self) -> u8 {
         *self as u8
     }
-
     pub fn from_byte(b: u8) -> Option<Self> {
         match b {
             1 => Some(DataType::Integer),
@@ -409,11 +396,9 @@ impl DataType {
             _ => None,
         }
     }
-
     pub fn from_sql_name(name: &str) -> Option<Self> {
         Self::from_sql_type_name(&SqlTypeName::parse_declared(name))
     }
-
     pub fn from_sql_type_name(sql_type: &SqlTypeName) -> Option<Self> {
         let n = sql_type.base_name();
         Some(match n.as_str() {
@@ -482,7 +467,6 @@ impl DataType {
             _ => return None,
         })
     }
-
     pub fn fixed_size(&self) -> Option<usize> {
         match self {
             DataType::Integer => Some(8),
@@ -545,7 +529,6 @@ impl DataType {
             DataType::BlobZstd => None,
         }
     }
-
     pub fn is_indexable(&self) -> bool {
         matches!(
             self,
@@ -589,7 +572,6 @@ impl DataType {
                 | DataType::PageRef
         )
     }
-
     pub fn is_orderable(&self) -> bool {
         matches!(
             self,
@@ -913,7 +895,6 @@ impl Value {
     pub fn key_ref(collection: impl Into<String>, key: impl Into<String>) -> Self {
         Value::KeyRef(Box::new((collection.into(), key.into())))
     }
-
     pub fn data_type(&self) -> DataType {
         match self {
             Value::Null => DataType::Nullable,
@@ -973,35 +954,29 @@ impl Value {
             Value::Password(..) => DataType::Password,
         }
     }
-
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
-
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         super::value_codec::encode(self, &mut buf);
         buf
     }
-
     pub fn from_bytes(data: &[u8]) -> Result<(Self, usize), ValueError> {
         super::value_codec::decode(data)
     }
-
     pub fn from_bytes_with_limit(
         data: &[u8],
         limit_bytes: usize,
     ) -> Result<(Self, usize), ValueError> {
         super::value_codec::decode_with_limit(data, limit_bytes)
     }
-
     pub fn from_bytes_with_budget(
         data: &[u8],
         remaining_bytes: &mut usize,
     ) -> Result<(Self, usize), ValueError> {
         super::value_codec::decode_with_budget(data, remaining_bytes)
     }
-
     pub fn as_integer(&self) -> Option<i64> {
         match self {
             Value::Integer(v) | Value::BigInt(v) => Some(*v),
@@ -1017,7 +992,6 @@ impl Value {
             _ => None,
         }
     }
-
     pub fn as_float(&self) -> Option<f64> {
         match self {
             Value::Float(v) => Some(*v),
@@ -1026,35 +1000,30 @@ impl Value {
             _ => None,
         }
     }
-
     pub fn as_text(&self) -> Option<&str> {
         match self {
             Value::Text(s) => Some(s),
             _ => None,
         }
     }
-
     pub fn as_boolean(&self) -> Option<bool> {
         match self {
             Value::Boolean(v) => Some(*v),
             _ => None,
         }
     }
-
     pub fn as_ip_addr(&self) -> Option<IpAddr> {
         match self {
             Value::IpAddr(addr) => Some(*addr),
             _ => None,
         }
     }
-
     pub fn as_vector(&self) -> Option<&[f32]> {
         match self {
             Value::Vector(v) => Some(v),
             _ => None,
         }
     }
-
     pub fn display_string(&self) -> String {
         match self {
             Value::Color([r, g, b]) => format!("#{:02X}{:02X}{:02X}", r, g, b),
@@ -1170,7 +1139,6 @@ impl Value {
             other => format!("{}", other),
         }
     }
-
     pub fn plain_text(&self) -> String {
         match self {
             Value::Text(text) => text.to_string(),
@@ -1205,7 +1173,6 @@ pub(crate) fn format_scaled_i64(value: i64, scale: u8) -> String {
             abs.to_string()
         };
     }
-
     let divisor = 10_i128.pow(scale as u32);
     let whole = abs / divisor;
     let frac = abs % divisor;
@@ -1448,26 +1415,17 @@ pub(super) fn read_varint(data: &[u8]) -> Result<(u64, usize), ValueError> {
     let mut result: u64 = 0;
     let mut shift = 0;
     let mut offset = 0;
-
     loop {
-        if offset >= data.len() {
-            return Err(ValueError::TruncatedData);
-        }
+        crate::bail_if!(offset >= data.len(), ValueError::TruncatedData);
         let byte = data[offset];
         offset += 1;
-
-        if shift >= 64 {
-            return Err(ValueError::VarintOverflow);
-        }
-
+        crate::bail_if!(shift >= 64, ValueError::VarintOverflow);
         result |= ((byte & 0x7F) as u64) << shift;
         shift += 7;
-
         if byte & 0x80 == 0 {
             break;
         }
     }
-
     Ok((result, offset))
 }
 
@@ -1503,31 +1461,24 @@ impl Row {
     pub fn new(values: Vec<Value>) -> Self {
         Self { values }
     }
-
     pub fn get(&self, index: usize) -> Option<&Value> {
         self.values.get(index)
     }
-
     pub fn len(&self) -> usize {
         self.values.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
     }
-
     pub fn iter(&self) -> impl Iterator<Item = &Value> {
         self.values.iter()
     }
-
     pub fn values(&self) -> &[Value] {
         &self.values
     }
-
     pub fn into_values(self) -> Vec<Value> {
         self.values
     }
-
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         write_varint(&mut buf, self.values.len() as u64);
@@ -1535,24 +1486,17 @@ impl Row {
             let value_bytes = value.to_bytes();
             buf.extend_from_slice(&value_bytes);
         }
-
         buf
     }
-
     pub fn from_bytes(data: &[u8]) -> Result<(Self, usize), ValueError> {
-        if data.is_empty() {
-            return Err(ValueError::EmptyData);
-        }
-
+        crate::bail_if!(data.is_empty(), ValueError::EmptyData);
         let (column_count, mut offset) = read_varint(data)?;
         let mut values = Vec::with_capacity(column_count as usize);
-
         for _ in 0..column_count {
             let (value, size) = Value::from_bytes(&data[offset..])?;
             offset += size;
             values.push(value);
         }
-
         Ok((Row { values }, offset))
     }
 }
@@ -1566,7 +1510,6 @@ impl From<Vec<Value>> for Row {
 impl IntoIterator for Row {
     type Item = Value;
     type IntoIter = std::vec::IntoIter<Value>;
-
     fn into_iter(self) -> Self::IntoIter {
         self.values.into_iter()
     }
@@ -1579,7 +1522,6 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
     #[test]
     fn test_datatype_roundtrip() {
         let types = [
@@ -1623,14 +1565,12 @@ mod tests {
             DataType::ColorAlpha,
             DataType::BigInt,
         ];
-
         for dt in types {
             let byte = dt.to_byte();
             let recovered = DataType::from_byte(byte).unwrap();
             assert_eq!(dt, recovered);
         }
     }
-
     #[test]
     fn test_from_sql_name_uses_shared_alias_mapping() {
         assert_eq!(DataType::from_sql_name("INT8"), Some(DataType::BigInt));
@@ -1641,7 +1581,6 @@ mod tests {
         );
         assert_eq!(DataType::from_sql_name("ROWREF"), Some(DataType::RowRef));
     }
-
     #[test]
     fn test_value_integer() {
         let value = Value::Integer(-12345);
@@ -1650,7 +1589,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_text() {
         let value = Value::text("Hello, RedDB!".to_string());
@@ -1659,7 +1597,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn short_text_collisions_share_storage_until_eviction() {
         use std::sync::Arc;
@@ -1670,7 +1607,7 @@ mod tests {
             .collect::<Vec<_>>();
         for (key, original) in keys.iter().zip(&shared) {
             let Value::Text(hit) = Value::text(*key) else {
-                panic!("expected text");
+                panic!();
             };
             assert_eq!(hit.as_ref(), *key);
             assert!(Arc::ptr_eq(&hit, original));
@@ -1680,7 +1617,6 @@ mod tests {
         assert!(!Arc::ptr_eq(&intern_short_text(keys[0]), &shared[0]));
         assert_eq!(shared[0].as_ref(), keys[0]);
     }
-
     #[test]
     fn plain_text_does_not_sql_quote_text() {
         assert_eq!(Value::text("alice").plain_text(), "alice");
@@ -1689,11 +1625,9 @@ mod tests {
             "[alice, 7]"
         );
     }
-
     fn short_text() -> impl Strategy<Value = String> {
         "[a-zA-Z0-9_ ./:-]{0,16}".prop_map(|text| text)
     }
-
     fn arb_value() -> impl Strategy<Value = Value> {
         let leaf = prop_oneof![
             Just(Value::Null),
@@ -1754,12 +1688,10 @@ mod tests {
             proptest::collection::vec(any::<u8>(), 0..8).prop_map(Value::Secret),
             short_text().prop_map(Value::Password),
         ];
-
         leaf.prop_recursive(2, 16, 4, |inner| {
             proptest::collection::vec(inner, 0..4).prop_map(Value::Array)
         })
     }
-
     proptest! {
         #[test]
         fn plain_text_is_deterministic_for_every_value_variant(value in arb_value()) {
@@ -1767,7 +1699,6 @@ mod tests {
             prop_assert_eq!(first, value.plain_text());
         }
     }
-
     #[test]
     fn test_value_ipaddr_v4() {
         let value = Value::IpAddr(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
@@ -1776,7 +1707,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_ipaddr_v6() {
         let value = Value::IpAddr(IpAddr::V6(Ipv6Addr::LOCALHOST));
@@ -1785,7 +1715,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_vector() {
         let value = Value::Vector(vec![1.0, 2.0, 3.0, 4.5]);
@@ -1794,7 +1723,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_mac_addr() {
         let value = Value::MacAddr([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
@@ -1803,7 +1731,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_uuid() {
         let uuid = [
@@ -1816,7 +1743,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_null() {
         let value = Value::Null;
@@ -1825,7 +1751,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_blob() {
         let value = Value::Blob(vec![0x00, 0x01, 0x02, 0x03, 0xFF]);
@@ -1834,7 +1759,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_row_roundtrip() {
         let row = Row::new(vec![
@@ -1844,26 +1768,21 @@ mod tests {
             Value::Boolean(true),
             Value::Null,
         ]);
-
         let bytes = row.to_bytes();
         let (recovered, size) = Row::from_bytes(&bytes).unwrap();
-
         assert_eq!(row, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_varint_encoding() {
         let test_cases = [0u64, 1, 127, 128, 255, 256, 16383, 16384, u64::MAX];
-
         for &value in &test_cases {
             let mut buf = Vec::new();
             write_varint(&mut buf, value);
             let (recovered, _) = read_varint(&buf).unwrap();
-            assert_eq!(value, recovered, "Failed for value {}", value);
+            assert_eq!(value, recovered);
         }
     }
-
     #[test]
     fn test_value_display() {
         assert_eq!(format!("{}", Value::Null), "NULL");
@@ -1871,7 +1790,6 @@ mod tests {
         assert_eq!(format!("{}", Value::Boolean(true)), "true");
         assert_eq!(format!("{}", Value::text("hello".to_string())), "'hello'");
     }
-
     #[test]
     fn test_datatype_properties() {
         assert_eq!(DataType::Integer.fixed_size(), Some(8));
@@ -1882,7 +1800,6 @@ mod tests {
         assert!(DataType::Integer.is_orderable());
         assert!(!DataType::Boolean.is_orderable());
     }
-
     #[test]
     fn test_value_color_roundtrip() {
         let value = Value::Color([0xFF, 0x57, 0x33]);
@@ -1892,7 +1809,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "#FF5733");
     }
-
     #[test]
     fn test_value_email_roundtrip() {
         let value = Value::Email("user@example.com".to_string());
@@ -1901,7 +1817,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_url_roundtrip() {
         let value = Value::Url("https://example.com/path?q=1".to_string());
@@ -1910,7 +1825,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_phone_roundtrip() {
         let value = Value::Phone(5511999887766);
@@ -1920,7 +1834,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "+5511999887766");
     }
-
     #[test]
     fn test_value_semver_roundtrip() {
         let value = Value::Semver(1_000_000 + 23 * 1_000 + 456);
@@ -1930,7 +1843,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "1.23.456");
     }
-
     #[test]
     fn test_value_cidr_roundtrip() {
         let ip: u32 = 10 << 24;
@@ -1941,7 +1853,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "10.0.0.0/8");
     }
-
     #[test]
     fn test_value_date_roundtrip() {
         let value = Value::Date(19738);
@@ -1950,7 +1861,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_time_roundtrip() {
         let value = Value::Time(52_200_000);
@@ -1960,7 +1870,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "14:30:00");
     }
-
     #[test]
     fn test_value_decimal_roundtrip() {
         let value = Value::Decimal(1_234_567);
@@ -1970,7 +1879,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "123.4567");
     }
-
     #[test]
     fn test_value_enum_roundtrip() {
         let value = Value::EnumValue(3);
@@ -1980,7 +1888,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "enum(3)");
     }
-
     #[test]
     fn test_value_array_roundtrip() {
         let value = Value::Array(vec![
@@ -1993,7 +1900,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_array_nested_roundtrip() {
         let value = Value::Array(vec![
@@ -2005,13 +1911,11 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_date_display_epoch() {
         let value = Value::Date(0);
         assert_eq!(value.display_string(), "1970-01-01");
     }
-
     #[test]
     fn test_new_datatype_properties() {
         assert_eq!(DataType::Color.fixed_size(), Some(3));
@@ -2037,7 +1941,6 @@ mod tests {
         assert!(!DataType::Color.is_orderable());
         assert!(!DataType::Email.is_orderable());
     }
-
     #[test]
     fn test_row_with_new_types() {
         let row = Row::new(vec![
@@ -2048,13 +1951,11 @@ mod tests {
             Value::Date(19738),
             Value::EnumValue(1),
         ]);
-
         let bytes = row.to_bytes();
         let (recovered, size) = Row::from_bytes(&bytes).unwrap();
         assert_eq!(row, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_timestamp_ms_roundtrip() {
         let value = Value::TimestampMs(1710510600123);
@@ -2063,7 +1964,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_ipv4_roundtrip() {
         let ip = (192u32 << 24) | (168 << 16) | (1 << 8) | 1;
@@ -2074,7 +1974,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "192.168.1.1");
     }
-
     #[test]
     fn test_value_ipv6_roundtrip() {
         let mut octets = [0u8; 16];
@@ -2086,7 +1985,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "::1");
     }
-
     #[test]
     fn test_value_subnet_roundtrip() {
         let ip = 10u32 << 24;
@@ -2098,7 +1996,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "10.0.0.0/16");
     }
-
     #[test]
     fn test_value_port_roundtrip() {
         let value = Value::Port(8080);
@@ -2108,7 +2005,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "8080");
     }
-
     #[test]
     fn test_value_latitude_roundtrip() {
         let value = Value::Latitude(-23550520);
@@ -2118,7 +2014,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "-23.550520");
     }
-
     #[test]
     fn test_value_longitude_roundtrip() {
         let value = Value::Longitude(-46633308);
@@ -2128,7 +2023,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "-46.633308");
     }
-
     #[test]
     fn test_value_geopoint_roundtrip() {
         let value = Value::GeoPoint(-23550520, -46633308);
@@ -2137,7 +2031,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_value_country2_roundtrip() {
         let value = Value::Country2([b'B', b'R']);
@@ -2147,7 +2040,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "BR");
     }
-
     #[test]
     fn test_value_country3_roundtrip() {
         let value = Value::Country3([b'B', b'R', b'A']);
@@ -2157,7 +2049,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "BRA");
     }
-
     #[test]
     fn test_value_lang2_roundtrip() {
         let value = Value::Lang2([b'p', b't']);
@@ -2167,7 +2058,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "pt");
     }
-
     #[test]
     fn test_value_lang5_roundtrip() {
         let value = Value::Lang5([b'p', b't', b'-', b'B', b'R']);
@@ -2177,7 +2067,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "pt-BR");
     }
-
     #[test]
     fn test_value_currency_roundtrip() {
         let value = Value::Currency([b'U', b'S', b'D']);
@@ -2187,7 +2076,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "USD");
     }
-
     #[test]
     fn test_value_color_alpha_roundtrip() {
         let value = Value::ColorAlpha([0xFF, 0x57, 0x33, 0x80]);
@@ -2197,7 +2085,6 @@ mod tests {
         assert_eq!(size, bytes.len());
         assert_eq!(value.display_string(), "#FF573380");
     }
-
     #[test]
     fn test_value_bigint_roundtrip() {
         let value = Value::BigInt(i64::MAX);
@@ -2206,7 +2093,6 @@ mod tests {
         assert_eq!(value, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn test_new_datatype_roundtrip() {
         let types = [
@@ -2226,14 +2112,12 @@ mod tests {
             DataType::ColorAlpha,
             DataType::BigInt,
         ];
-
         for dt in types {
             let byte = dt.to_byte();
             let recovered = DataType::from_byte(byte).unwrap();
             assert_eq!(dt, recovered);
         }
     }
-
     #[test]
     fn test_rich_type_datatype_properties() {
         assert_eq!(DataType::TimestampMs.fixed_size(), Some(8));
@@ -2268,7 +2152,6 @@ mod tests {
         assert!(!DataType::Country2.is_orderable());
         assert!(!DataType::Ipv4.is_orderable());
     }
-
     #[test]
     fn test_row_with_all_new_types() {
         let row = Row::new(vec![
@@ -2288,30 +2171,25 @@ mod tests {
             Value::ColorAlpha([0xFF, 0x57, 0x33, 0x80]),
             Value::BigInt(i64::MAX),
         ]);
-
         let bytes = row.to_bytes();
         let (recovered, size) = Row::from_bytes(&bytes).unwrap();
         assert_eq!(row, recovered);
         assert_eq!(size, bytes.len());
     }
-
     #[test]
     fn sql_type_name_parses_modifiers_and_helpers() {
         let decimal = SqlTypeName::parse_declared("decimal(10, 2)");
         assert_eq!(decimal.base_name(), "DECIMAL");
         assert_eq!(decimal.decimal_precision(), Some(10));
         assert_eq!(decimal.to_string(), "DECIMAL(10,2)");
-
         let enum_type = SqlTypeName::parse_declared("enum('red','blue')");
         assert_eq!(
             enum_type.enum_variants(),
             Some(vec!["red".to_string(), "blue".to_string()])
         );
-
         let bad_enum = SqlTypeName::new("enum").with_modifiers(vec![TypeModifier::Number(1)]);
         assert_eq!(bad_enum.enum_variants(), None);
         assert_eq!(SqlTypeName::new("text").enum_variants(), None);
-
         let array = SqlTypeName::parse_declared("array(varchar(12))");
         assert_eq!(array.array_element_type(), Some("VARCHAR(12)".to_string()));
         let array_ident =
@@ -2319,14 +2197,12 @@ mod tests {
         assert_eq!(array_ident.array_element_type(), Some("INT".to_string()));
         assert_eq!(SqlTypeName::new("text").array_element_type(), None);
         assert_eq!(SqlTypeName::new("text").decimal_precision(), None);
-
         assert_eq!(
             SqlTypeName::parse_declared("enum('a,b', array(int))").to_string(),
             "ENUM('a,b',ARRAY(INT))"
         );
         assert_eq!(SqlTypeName::parse_declared("").to_string(), "");
     }
-
     #[test]
     fn datatype_category_preference_display_and_storage_traits_cover_all_variants() {
         let cases = [
@@ -2779,15 +2655,13 @@ mod tests {
                 true,
             ),
         ];
-
         for (data_type, category, display, fixed, indexable, orderable) in cases {
-            assert_eq!(data_type.category(), category, "{data_type:?}");
+            assert_eq!(data_type.category(), category);
             assert_eq!(data_type.to_string(), display);
-            assert_eq!(data_type.fixed_size(), fixed, "{data_type:?}");
-            assert_eq!(data_type.is_indexable(), indexable, "{data_type:?}");
-            assert_eq!(data_type.is_orderable(), orderable, "{data_type:?}");
+            assert_eq!(data_type.fixed_size(), fixed);
+            assert_eq!(data_type.is_indexable(), indexable);
+            assert_eq!(data_type.is_orderable(), orderable);
         }
-
         for preferred in [
             DataType::Float,
             DataType::Text,
@@ -2796,11 +2670,10 @@ mod tests {
             DataType::Boolean,
             DataType::Uuid,
         ] {
-            assert!(preferred.is_preferred(), "{preferred:?}");
+            assert!(preferred.is_preferred());
         }
         assert!(!DataType::Integer.is_preferred());
     }
-
     #[test]
     fn sql_aliases_cover_domain_reference_and_unknown_paths() {
         let aliases = [
@@ -2828,9 +2701,8 @@ mod tests {
             ("PASSWORD", DataType::Password),
             ("VECTOR", DataType::Vector),
         ];
-
         for (alias, expected) in aliases {
-            assert_eq!(DataType::from_sql_name(alias), Some(expected), "{alias}");
+            assert_eq!(DataType::from_sql_name(alias), Some(expected));
         }
         assert_eq!(DataType::from_sql_name("definitely_not_a_type"), None);
         assert_eq!(DataType::from_byte(0), None);
@@ -2838,7 +2710,6 @@ mod tests {
         assert_eq!(DataType::from_byte(57), Some(DataType::Cron));
         assert_eq!(DataType::from_byte(58), None);
     }
-
     #[test]
     fn value_accessors_hash_and_display_cover_remaining_variants() {
         let values = vec![
@@ -2897,7 +2768,6 @@ mod tests {
             Value::Secret(vec![9, 8, 7]),
             Value::Password("$argon2id$v=19$hash".to_string()),
         ];
-
         for value in &values {
             let mut hasher = DefaultHasher::new();
             value.hash(&mut hasher);
@@ -2906,7 +2776,6 @@ mod tests {
             assert!(!value.display_string().is_empty());
             assert!(!value.plain_text().is_empty());
         }
-
         assert!(Value::Null.is_null());
         assert_eq!(Value::Integer(-1).as_integer(), Some(-1));
         assert_eq!(
@@ -2936,14 +2805,12 @@ mod tests {
         assert_eq!(Value::Null.as_ip_addr(), None);
         assert_eq!(Value::Null.as_vector(), None);
     }
-
     #[test]
     fn row_accessors_iteration_and_error_paths() {
         let empty = Row::new(Vec::new());
         assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
         assert_eq!(empty.get(0), None);
-
         let row = Row::from(vec![Value::Integer(1), Value::text("two")]);
         assert_eq!(row.len(), 2);
         assert_eq!(row.get(1), Some(&Value::text("two")));
@@ -2951,14 +2818,12 @@ mod tests {
         assert_eq!(row.iter().count(), 2);
         assert_eq!(row.clone().into_values().len(), 2);
         assert_eq!(row.into_iter().count(), 2);
-
         assert_eq!(Row::from_bytes(&[]).unwrap_err(), ValueError::EmptyData);
         assert_eq!(
             Row::from_bytes(&[0x80]).unwrap_err(),
             ValueError::TruncatedData
         );
     }
-
     #[test]
     fn value_error_display_covers_every_variant() {
         let errors = [
@@ -2976,7 +2841,6 @@ mod tests {
                 "type mismatch: expected TEXT, found INTEGER",
             ),
         ];
-
         for (error, message) in errors {
             assert_eq!(error.to_string(), message);
         }

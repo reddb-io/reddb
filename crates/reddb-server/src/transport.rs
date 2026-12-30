@@ -91,11 +91,9 @@ impl TransportSet {
     pub fn new(descriptors: Vec<TransportDescriptor>) -> Self {
         Self { descriptors }
     }
-
     pub fn descriptors(&self) -> &[TransportDescriptor] {
         &self.descriptors
     }
-
     pub fn is_empty(&self) -> bool {
         self.descriptors.is_empty()
     }
@@ -130,7 +128,6 @@ impl TransportReadiness {
             explicit,
         });
     }
-
     pub(crate) fn failed(
         &mut self,
         transport: &str,

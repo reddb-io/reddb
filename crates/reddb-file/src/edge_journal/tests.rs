@@ -28,43 +28,34 @@ impl FaultyMemoryFile {
             cursor: 0,
         }
     }
-
     fn reopen_handle(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
             cursor: 0,
         }
     }
-
     fn power_cut(&self) {
-        let mut state = self.state.lock().expect("invariant: mock lock");
+        let mut state = self.state.lock().expect("");
         state.live = state.durable.clone();
         state.fail_after_sync_count = None;
     }
-
     fn corrupt_durable_range(&self, offset: usize, bytes: &[u8]) {
-        let mut state = self.state.lock().expect("invariant: mock lock");
+        let mut state = self.state.lock().expect("");
         let end = offset + bytes.len();
-        assert!(
-            end <= state.durable.len(),
-            "corrupt range within durable file"
-        );
+        assert!(end <= state.durable.len());
         state.durable[offset..end].copy_from_slice(bytes);
         if end <= state.live.len() {
             state.live[offset..end].copy_from_slice(bytes);
         }
     }
-
     fn durable_slice(&self, offset: usize, len: usize) -> Vec<u8> {
-        let state = self.state.lock().expect("invariant: mock lock");
+        let state = self.state.lock().expect("");
         state.durable[offset..offset + len].to_vec()
     }
-
     fn fail_after_next_syncs(&self, additional_syncs: u64) {
-        let mut state = self.state.lock().expect("invariant: mock lock");
+        let mut state = self.state.lock().expect("");
         state.fail_after_sync_count = Some(state.sync_count + additional_syncs);
     }
-
     fn fail_if_triggered(state: &FaultyMemoryState) -> io::Result<()> {
         if state
             .fail_after_sync_count
@@ -86,15 +77,13 @@ impl VfsFile for FaultyMemoryFile {
             cursor: self.cursor,
         })
     }
-
     fn file_len(&self) -> io::Result<u64> {
-        let state = self.state.lock().expect("invariant: mock lock");
+        let state = self.state.lock().expect("");
         u64::try_from(state.live.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "len overflow"))
     }
-
     fn set_len(&self, len: u64) -> io::Result<()> {
-        let mut state = self.state.lock().expect("invariant: mock lock");
+        let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
         let len_usize =
             usize::try_from(len).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -107,9 +96,8 @@ impl VfsFile for FaultyMemoryFile {
         state.live.resize(len_usize, 0);
         Ok(())
     }
-
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
-        let state = self.state.lock().expect("invariant: mock lock");
+        let state = self.state.lock().expect("");
         let end = offset
             .checked_add(len)
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -123,9 +111,8 @@ impl VfsFile for FaultyMemoryFile {
         }
         Ok(())
     }
-
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        let mut state = self.state.lock().expect("invariant: mock lock");
+        let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
         let start = usize::try_from(self.cursor)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -146,9 +133,8 @@ impl VfsFile for FaultyMemoryFile {
             u64::try_from(end).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(())
     }
-
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let state = self.state.lock().expect("invariant: mock lock");
+        let state = self.state.lock().expect("");
         let start = usize::try_from(self.cursor)
             .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         if start >= state.live.len() {
@@ -161,7 +147,6 @@ impl VfsFile for FaultyMemoryFile {
             u64::try_from(count).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(count)
     }
-
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let len = self.file_len()?;
         let next = match pos {
@@ -173,9 +158,8 @@ impl VfsFile for FaultyMemoryFile {
         self.cursor = next;
         Ok(next)
     }
-
     fn sync_all(&self) -> io::Result<()> {
-        let mut state = self.state.lock().expect("invariant: mock lock");
+        let mut state = self.state.lock().expect("");
         Self::fail_if_triggered(&state)?;
         state.durable = state.live.clone();
         state.sync_count += 1;
@@ -195,54 +179,45 @@ fn small_config() -> EdgeJournalConfig {
 fn append_bounded_read_restart_and_generation_reset_rejects_stale_receipts() {
     let config = small_config();
     let disk = FaultyMemoryFile::new(24 * 1024);
-
-    let mut journal =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("create journal");
+    let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(journal.stats().generation, 1);
     assert_eq!(journal.stats().next_seq, 1);
     assert_eq!(journal.stats().total_segments, 4);
-
     for i in 1..=6u64 {
         let payload = format!("sample-{i:04}").into_bytes();
         let seq = journal
-            .append_durable(1_000_000 + i64::try_from(i).expect("small i"), &payload)
-            .expect("append_durable succeeds");
+            .append_durable(1_000_000 + i64::try_from(i).expect(""), &payload)
+            .expect("");
         assert_eq!(seq, i);
     }
-    let batch_1 = journal.read_batch(0, 2, 1024).expect("batch 1");
+    let batch_1 = journal.read_batch(0, 2, 1024).expect("");
     assert_eq!(batch_1.len(), 2);
     assert_eq!(batch_1[0].sequence, 1);
     assert_eq!(batch_1[1].sequence, 2);
-
-    let batch_2 = journal.read_batch(2, 10, 24).expect("batch 2");
+    let batch_2 = journal.read_batch(2, 10, 24).expect("");
     assert_eq!(batch_2.len(), 2);
     assert_eq!(batch_2[0].sequence, 3);
     assert_eq!(batch_2[1].sequence, 4);
-
     drop(journal);
-    let mut reopened =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 99).expect("reopen journal");
+    let mut reopened = EdgeJournal::create_or_open(disk.reopen_handle(), config, 99).expect("");
     assert_eq!(reopened.stats().generation, 1);
     assert_eq!(reopened.stats().next_seq, 7);
     let seq7 = reopened
         .append_durable(2_000_000, b"sample-0007")
-        .expect("seq 7");
+        .expect("");
     assert_eq!(seq7, 7);
-
-    let all = reopened.read_batch(0, 16, 4096).expect("read all");
+    let all = reopened.read_batch(0, 16, 4096).expect("");
     assert_eq!(all.len(), 7);
     assert_eq!(all[6].payload, b"sample-0007");
-    let gen2 = reopened.reset_new_generation().expect("reset generation");
+    let gen2 = reopened.reset_new_generation().expect("");
     assert_eq!(gen2, 2);
     assert_eq!(reopened.stats().next_seq, 1);
     assert_eq!(reopened.stats().durable_receipt_seq, 0);
     assert_eq!(reopened.stats().active_segments, 0);
-
     let new_seq1 = reopened
         .append_durable(3_000_000, b"gen2-sample-1")
-        .expect("gen2 sample 1");
+        .expect("");
     assert_eq!(new_seq1, 1);
-
     let err = reopened
         .apply_custody_receipt(1, 1, true)
         .expect_err("stale generation 1 receipt must be rejected");
@@ -265,19 +240,18 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
         segment_size_bytes: 4096,
     };
     let disk = FaultyMemoryFile::new(64 * 1024);
-    let mut journal =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("create journal");
+    let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     let layout = journal.layout();
     assert_eq!(layout.data_start_offset, 16 * 1024);
     assert_eq!(layout.segment_count, 12);
     let payload = vec![0x5a; 1900];
     for expected_seq in 1..=24u64 {
         let seq = journal
-            .append(i64::try_from(expected_seq).expect("small seq"), &payload)
-            .expect("append within capacity");
+            .append(i64::try_from(expected_seq).expect(""), &payload)
+            .expect("");
         assert_eq!(seq, expected_seq);
     }
-    journal.flush().expect("flush full buffer");
+    journal.flush().expect("");
     assert_eq!(journal.stats().active_segments, 12);
     assert_eq!(
         journal.stats().used_segment_bytes,
@@ -301,10 +275,7 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
     assert_eq!(journal.stats().dropped_samples_total, 3);
     assert_eq!(journal.stats().next_seq, 25);
     let headroom = disk.durable_slice(8192, 8192);
-    assert!(
-        headroom.iter().all(|&b| b == 0),
-        "reserved headroom must never be touched by segment writes"
-    );
+    assert!(headroom.iter().all(|&b| b == 0));
     let relay_err = journal
         .apply_custody_receipt(1, 24, false)
         .expect_err("non-authorizing receipt rejected");
@@ -314,13 +285,11 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
     ));
     assert_eq!(journal.stats().active_segments, 12);
     assert_eq!(journal.stats().durable_receipt_seq, 0);
-    let retained = journal.read_batch(0, 64, 1024 * 1024).expect("read all 24");
+    let retained = journal.read_batch(0, 64, 1024 * 1024).expect("");
     assert_eq!(retained.len(), 24);
     assert_eq!(retained[0].sequence, 1);
     assert_eq!(retained[23].sequence, 24);
-    let outcome = journal
-        .apply_custody_receipt(1, 4, true)
-        .expect("valid receipt reclaims covered segments");
+    let outcome = journal.apply_custody_receipt(1, 4, true).expect("");
     assert!(outcome.receipt_advanced);
     assert_eq!(outcome.durable_receipt_seq, 4);
     assert_eq!(outcome.reclaimed_segments, 2);
@@ -328,18 +297,14 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
     assert_eq!(journal.stats().active_segments, 10);
     let seq25 = journal
         .append_durable(25, b"resumed-after-reclaim")
-        .expect("append resumes after reclaim");
+        .expect("");
     assert_eq!(seq25, 25);
     drop(journal);
-
-    let reopened =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("reopen after reclaim");
+    let reopened = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(reopened.stats().dropped_samples_total, 3);
     assert_eq!(reopened.stats().durable_receipt_seq, 4);
     assert_eq!(reopened.stats().next_seq, 26);
-    let unacked = reopened
-        .read_batch(4, 64, 1024 * 1024)
-        .expect("read unacked after reopen");
+    let unacked = reopened.read_batch(4, 64, 1024 * 1024).expect("");
     assert_eq!(unacked.len(), 21);
     assert_eq!(unacked[0].sequence, 5);
     assert_eq!(unacked[20].sequence, 25);
@@ -350,63 +315,49 @@ fn buffer_full_preserves_unacked_data_reserved_headroom_and_resumes_after_receip
 fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_floor() {
     let config = small_config();
     let disk = FaultyMemoryFile::new(24 * 1024);
-
-    let mut journal =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("create journal");
+    let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     let payload = vec![0x33; 1500];
     for seq in 1..=4u64 {
         assert_eq!(
             journal
-                .append_durable(100 + i64::try_from(seq).expect("small seq"), &payload)
-                .expect("durable append"),
+                .append_durable(100 + i64::try_from(seq).expect(""), &payload)
+                .expect(""),
             seq
         );
     }
-    let reclaim = journal
-        .apply_custody_receipt(1, 2, true)
-        .expect("receipt seq 2");
+    let reclaim = journal.apply_custody_receipt(1, 2, true).expect("");
     assert_eq!(reclaim.reclaimed_segments, 1);
     assert_eq!(
         journal
             .append_durable(105, b"synced-tail-sample-5")
-            .expect("durable seq 5"),
+            .expect(""),
         5
     );
     let pre_crash_stats = journal.stats();
     let inactive_sb_slot = journal.active_superblock_slot ^ 1;
     let tail_seg_idx = journal.tail_segment_index;
-    let tail_valid_bytes = usize::try_from(
-        journal
-            .segments
-            .back()
-            .expect("invariant: tail exists")
-            .valid_bytes,
-    )
-    .expect("fits usize");
-    let tail_seg_offset =
-        usize::try_from(journal.layout().segment_offset(tail_seg_idx)).expect("fits usize");
+    let tail_valid_bytes =
+        usize::try_from(journal.segments.back().expect("").valid_bytes).expect("");
+    let tail_seg_offset = usize::try_from(journal.layout().segment_offset(tail_seg_idx)).expect("");
     assert_eq!(
         journal
             .append(106, b"unsynced-lost-on-power-cut")
-            .expect("unsynced append"),
+            .expect(""),
         6
     );
     drop(journal);
     disk.power_cut();
     let torn_sb_offset =
-        usize::try_from(u64::from(inactive_sb_slot) * EDGE_JOURNAL_SUPERBLOCK_BYTES)
-            .expect("fits usize");
+        usize::try_from(u64::from(inactive_sb_slot) * EDGE_JOURNAL_SUPERBLOCK_BYTES).expect("");
     let mut torn_sb = [0xeeu8; 128];
     torn_sb[0..8].copy_from_slice(&SUPERBLOCK_MAGIC);
     disk.corrupt_durable_range(torn_sb_offset, &torn_sb);
-
     let mut torn_tail_record = Vec::new();
     torn_tail_record.extend_from_slice(&RECORD_MAGIC);
     torn_tail_record.extend_from_slice(&64u32.to_le_bytes());
     torn_tail_record.extend_from_slice(&[0xffu8; 20]);
     disk.corrupt_durable_range(tail_seg_offset + tail_valid_bytes, &torn_tail_record);
-    let mut recovered = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1)
-        .expect("recover cleanly from torn superblock and torn tail record");
+    let mut recovered = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(recovered.stats().generation, pre_crash_stats.generation);
     assert_eq!(
         recovered.stats().durable_receipt_seq,
@@ -414,10 +365,7 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
     );
     assert_eq!(recovered.stats().next_seq, pre_crash_stats.next_seq);
     assert_eq!(recovered.stats().unacked_sample_count, 3);
-
-    let unacked = recovered
-        .read_batch(2, 16, 16 * 1024)
-        .expect("read unacked");
+    let unacked = recovered.read_batch(2, 16, 16 * 1024).expect("");
     assert_eq!(unacked.len(), 3);
     assert_eq!(unacked[0].sequence, 3);
     assert_eq!(unacked[1].sequence, 4);
@@ -425,15 +373,11 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
     assert_eq!(unacked[2].payload, b"synced-tail-sample-5");
     let seq6 = recovered
         .append_durable(206, b"clean-post-recovery-6")
-        .expect("append after recovery");
+        .expect("");
     assert_eq!(seq6, 6);
     drop(recovered);
-
-    let reopened_again = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1)
-        .expect("reopen after post-recovery append");
-    let after = reopened_again
-        .read_batch(2, 16, 16 * 1024)
-        .expect("read after second reopen");
+    let reopened_again = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
+    let after = reopened_again.read_batch(2, 16, 16 * 1024).expect("");
     assert_eq!(after.len(), 4);
     assert_eq!(after[3].sequence, 6);
     assert_eq!(after[3].payload, b"clean-post-recovery-6");
@@ -443,15 +387,13 @@ fn edge_journal_power_cut_and_torn_write_preserves_unacked_samples_and_receipt_f
 fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent() {
     let config = small_config();
     let disk = FaultyMemoryFile::new(24 * 1024);
-
-    let mut journal =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("create journal");
+    let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     let payload = vec![0x77; 1500];
     for seq in 1..=4u64 {
         assert_eq!(
             journal
-                .append_durable(500 + i64::try_from(seq).expect("small seq"), &payload)
-                .expect("durable append"),
+                .append_durable(500 + i64::try_from(seq).expect(""), &payload)
+                .expect(""),
             seq
         );
     }
@@ -463,35 +405,25 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
     assert!(matches!(crash_err, EdgeJournalError::Io(_)));
     drop(journal);
     disk.power_cut();
-    let mut recovered = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1)
-        .expect("reopen after crash between receipt persist and reclaim");
+    let mut recovered = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     assert_eq!(recovered.stats().durable_receipt_seq, 2);
     assert_eq!(recovered.stats().active_segments, 2);
     assert_eq!(recovered.stats().unacked_sample_count, 2);
-    let unacked = recovered
-        .read_batch(2, 16, 16 * 1024)
-        .expect("read unacked");
+    let unacked = recovered.read_batch(2, 16, 16 * 1024).expect("");
     assert_eq!(unacked.len(), 2);
     assert_eq!(unacked[0].sequence, 3);
     assert_eq!(unacked[1].sequence, 4);
-    let replay_outcome = recovered
-        .apply_custody_receipt(1, 2, true)
-        .expect("replay finishes reclamation");
+    let replay_outcome = recovered.apply_custody_receipt(1, 2, true).expect("");
     assert!(!replay_outcome.receipt_advanced);
     assert_eq!(replay_outcome.durable_receipt_seq, 2);
     assert_eq!(replay_outcome.reclaimed_segments, 1);
     assert_eq!(replay_outcome.reclaimed_bytes, 4096);
     assert_eq!(recovered.stats().active_segments, 1);
-    let noop_outcome = recovered
-        .apply_custody_receipt(1, 2, true)
-        .expect("second replay is idempotent no-op");
+    let noop_outcome = recovered.apply_custody_receipt(1, 2, true).expect("");
     assert!(!noop_outcome.receipt_advanced);
     assert_eq!(noop_outcome.reclaimed_segments, 0);
     assert_eq!(noop_outcome.reclaimed_bytes, 0);
-
-    let unacked_after = recovered
-        .read_batch(2, 16, 16 * 1024)
-        .expect("unacked samples survive reclamation");
+    let unacked_after = recovered.read_batch(2, 16, 16 * 1024).expect("");
     assert_eq!(unacked_after.len(), 2);
     assert_eq!(unacked_after[0].sequence, 3);
     assert_eq!(unacked_after[1].sequence, 4);
@@ -500,7 +432,7 @@ fn edge_journal_crash_between_receipt_persist_and_segment_reclaim_is_idempotent(
 #[test]
 fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_headroom() {
     let one_gb_config = EdgeJournalConfig::new(1_000_000_000);
-    let one_gb_layout = one_gb_config.layout().expect("1 GB layout valid");
+    let one_gb_layout = one_gb_config.layout().expect("");
     assert_eq!(
         one_gb_layout.usable_budget_bytes + one_gb_layout.reserved_budget_bytes,
         1_000_000_000
@@ -520,29 +452,23 @@ fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_he
         segment_size_bytes: 4096,
     };
     let disk = FaultyMemoryFile::new(48 * 1024);
-    let mut journal =
-        EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("create journal");
+    let mut journal = EdgeJournal::create_or_open(disk.reopen_handle(), config, 1).expect("");
     let layout = journal.layout();
     assert!(layout.reserved_budget_bytes >= (48 * 1024 * 20) / 100);
     assert_eq!(layout.data_start_offset, 12 * 1024);
-
     let payload = vec![0x11; 1200];
     let mut hit_buffer_full = false;
     let mut confirmed_seq = 0u64;
-
     for tick in 0..40u64 {
         for sub in 0..3u64 {
-            match journal.append(
-                i64::try_from(tick * 10 + sub).expect("small tick"),
-                &payload,
-            ) {
+            match journal.append(i64::try_from(tick * 10 + sub).expect(""), &payload) {
                 Ok(_) => {}
                 Err(EdgeJournalError::BufferFull { .. }) => {
                     hit_buffer_full = true;
                     break;
                 }
                 Err(other) => {
-                    panic!("unexpected error during drain-slower-than-ingest: {other}")
+                    panic!("{other}")
                 }
             }
         }
@@ -552,26 +478,22 @@ fn edge_journal_adr0089_sizing_and_drain_slower_than_ingest_respects_reserved_he
         confirmed_seq += 1;
         journal
             .apply_custody_receipt(1, confirmed_seq, true)
-            .expect("slow drain receipt succeeds");
+            .expect("");
     }
-
-    assert!(
-        hit_buffer_full,
-        "drain slower than ingest must hit bounded BufferFull"
-    );
+    assert!(hit_buffer_full);
     assert!(journal.stats().dropped_samples_total >= 1);
     let headroom_bytes = layout.data_start_offset - EDGE_JOURNAL_CONTROL_REGION_BYTES;
-    let headroom_len = usize::try_from(headroom_bytes).expect("fits usize");
+    let headroom_len = usize::try_from(headroom_bytes).expect("");
     assert_eq!(headroom_len, 4096);
     let headroom = disk.durable_slice(
-        usize::try_from(EDGE_JOURNAL_CONTROL_REGION_BYTES).expect("fits usize"),
+        usize::try_from(EDGE_JOURNAL_CONTROL_REGION_BYTES).expect(""),
         headroom_len,
     );
     assert!(headroom.iter().all(|&b| b == 0));
     let latest_seq = journal.stats().next_seq - 1;
     let catchup = journal
         .apply_custody_receipt(1, latest_seq, true)
-        .expect("receipt succeeds even when data ring is full");
+        .expect("");
     assert!(catchup.reclaimed_segments >= 1);
     assert_eq!(journal.stats().active_segments, 0);
 }

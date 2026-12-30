@@ -1,5 +1,4 @@
 import init, { runResidentStoreFixture } from './wasm/pager.js'
-
 self.onmessage = async ({ data: { phase } }) => {
   let access
   let interrupted = false

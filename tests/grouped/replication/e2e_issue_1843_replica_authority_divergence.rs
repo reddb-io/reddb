@@ -14,13 +14,12 @@ fn deposed_owner_stream_against_promoted_group_is_rejected() {
         RedDBOptions::in_memory()
             .with_replication(ReplicationConfig::replica("http://primary:55055").with_term(8)),
     )
-    .expect("replica runtime boots at promoted term");
+    .expect("");
     let authority = runtime
         .write_gate_arc()
         .primary_replica_range_authority()
-        .expect("replica has apply authority");
+        .expect("");
     let applier = LogicalChangeApplier::with_metrics(0, Arc::new(ReplicaApplyMetrics::default()));
-
     let record = ChangeRecord {
         term: 7,
         lsn: 1,
@@ -33,7 +32,6 @@ fn deposed_owner_stream_against_promoted_group_is_rejected() {
         ownership_epoch: Some(authority.min_ownership_epoch),
         ..Default::default()
     };
-
     let err = applier
         .apply_fenced(
             runtime.db().as_ref(),
@@ -42,30 +40,18 @@ fn deposed_owner_stream_against_promoted_group_is_rejected() {
             Some(&authority),
         )
         .expect_err("deposed owner stream must be rejected");
-
-    assert!(
-        matches!(
-            err,
-            LogicalApplyError::RangeFenced {
-                range_id,
-                lsn: 1,
-                reason: RangeAdmitError::StaleTerm {
-                    record_term: 7,
-                    accepted_term: 8,
-                },
-            } if range_id == authority.range_id
-        ),
-        "got {err:?}"
-    );
+    assert!(matches!(
+        err,
+        LogicalApplyError::RangeFenced {
+            range_id,
+            lsn: 1,
+            reason: RangeAdmitError::StaleTerm {
+                record_term: 7,
+                accepted_term: 8,
+            },
+        } if range_id == authority.range_id
+    ));
     assert_eq!(err.kind(), ApplyErrorKind::Fenced);
-    assert_eq!(
-        applier.last_applied_lsn(),
-        0,
-        "apply must halt before LSN advance"
-    );
-    assert_eq!(
-        applier.metrics().fenced_total.load(Ordering::Relaxed),
-        1,
-        "the refusal must leave a metrics trail"
-    );
+    assert_eq!(applier.last_applied_lsn(), 0);
+    assert_eq!(applier.metrics().fenced_total.load(Ordering::Relaxed), 1);
 }

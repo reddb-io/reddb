@@ -1,5 +1,4 @@
 package reddb
-
 import (
 	"context"
 	"net/url"
@@ -8,7 +7,6 @@ import (
 	"strings"
 	"testing"
 )
-
 func TestEmbeddedNativeABI(t *testing.T) {
 	if os.Getenv("REDDB_EMBEDDED_SMOKE") != "1" {
 		t.Skip("set REDDB_EMBEDDED_SMOKE=1 with REDDB_FFI_LIBRARY to run")
@@ -36,7 +34,6 @@ func TestEmbeddedNativeABI(t *testing.T) {
 	if err := memory.Close(); err != nil {
 		t.Fatalf("close memory: %v", err)
 	}
-
 	directory := t.TempDir()
 	database := filepath.Join(directory, "driver-contract.rdb")
 	uri := (&url.URL{Scheme: "file", Path: filepath.ToSlash(database)}).String()
@@ -57,7 +54,6 @@ func TestEmbeddedNativeABI(t *testing.T) {
 	if err := first.Close(); err != nil {
 		t.Fatalf("close first: %v", err)
 	}
-
 	second, err := Connect(ctx, uri)
 	if err != nil {
 		t.Fatalf("reopen file: %v", err)
@@ -69,7 +65,6 @@ func TestEmbeddedNativeABI(t *testing.T) {
 	if err := second.Close(); err != nil {
 		t.Fatalf("close second: %v", err)
 	}
-
 	entries, err := os.ReadDir(directory)
 	if err != nil {
 		t.Fatalf("list artifacts: %v", err)

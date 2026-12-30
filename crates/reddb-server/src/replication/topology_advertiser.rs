@@ -53,7 +53,6 @@ impl TopologyAdvertiser {
                 replicas: Vec::new(),
             };
         }
-
         let infos = replicas
             .iter()
             .map(|r| replica_to_info(r, primary_current_lsn, lag))
@@ -116,11 +115,9 @@ mod tests {
     use super::*;
     use crate::auth::middleware::AuthSource;
     use crate::auth::Role;
-
     fn anonymous() -> AuthResult {
         AuthResult::Anonymous
     }
-
     fn tenant() -> AuthResult {
         AuthResult::Authenticated {
             principal: crate::auth::UserId::scoped("tenant", "alice"),
@@ -128,7 +125,6 @@ mod tests {
             source: AuthSource::Password,
         }
     }
-
     fn operator() -> AuthResult {
         AuthResult::Authenticated {
             principal: crate::auth::UserId::platform("operator-bob"),
@@ -136,7 +132,6 @@ mod tests {
             source: AuthSource::Password,
         }
     }
-
     fn admin() -> AuthResult {
         AuthResult::Authenticated {
             principal: crate::auth::UserId::platform("admin-root"),
@@ -144,14 +139,12 @@ mod tests {
             source: AuthSource::Password,
         }
     }
-
     fn primary_ep() -> Endpoint {
         Endpoint {
             addr: "primary.example.com:5050".into(),
             region: "us-east-1".into(),
         }
     }
-
     fn replica(id: &str, region: Option<&str>, last_seen_offset_ms: i128) -> ReplicaState {
         let now = lag_now_ms();
         let last_seen = (now as i128 + last_seen_offset_ms).max(0) as u128;
@@ -166,11 +159,9 @@ mod tests {
             ..Default::default()
         }
     }
-
     fn lag_now_ms() -> u128 {
         1_700_000_000_000
     }
-
     fn lag_default() -> LagConfig {
         LagConfig {
             replica_timeout_ms: DEFAULT_REPLICA_TIMEOUT_MS,
@@ -178,14 +169,12 @@ mod tests {
             now_unix_ms: lag_now_ms(),
         }
     }
-
     #[test]
     fn topology_advertiser_gate_allows_authenticated() {
         assert!(TopologyAuthGate::allows(&tenant()));
         assert!(TopologyAuthGate::allows(&operator()));
         assert!(TopologyAuthGate::allows(&admin()));
     }
-
     #[test]
     fn topology_advertiser_gate_blocks_anonymous_and_denied() {
         assert!(!TopologyAuthGate::allows(&anonymous()));
@@ -193,15 +182,12 @@ mod tests {
             "nope".into()
         )));
     }
-
     fn shape_empty() -> Vec<ReplicaState> {
         Vec::new()
     }
-
     fn shape_one() -> Vec<ReplicaState> {
         vec![replica("replica-a:5050", Some("us-east-1"), -100)]
     }
-
     fn shape_multi_region() -> Vec<ReplicaState> {
         vec![
             replica("replica-a:5050", Some("us-east-1"), -100),
@@ -209,7 +195,6 @@ mod tests {
             replica("replica-c:5050", Some("eu-central-1"), -300),
         ]
     }
-
     #[test]
     fn topology_advertiser_anonymous_gets_primary_only() {
         for shape in [shape_empty(), shape_one(), shape_multi_region()] {
@@ -223,14 +208,9 @@ mod tests {
             );
             assert_eq!(topo.epoch, 42);
             assert_eq!(topo.primary, primary_ep());
-            assert!(
-                topo.replicas.is_empty(),
-                "anonymous must never see replicas, got {:?}",
-                topo.replicas
-            );
+            assert!(topo.replicas.is_empty());
         }
     }
-
     #[test]
     fn topology_advertiser_authenticated_gets_full_list() {
         for ctx in [tenant(), operator(), admin()] {
@@ -250,7 +230,6 @@ mod tests {
             assert!(regions.contains(&"eu-central-1"));
         }
     }
-
     #[test]
     fn topology_advertiser_authenticated_empty_registry_returns_no_replicas() {
         let topo = TopologyAdvertiser::advertise(
@@ -264,7 +243,6 @@ mod tests {
         assert!(topo.replicas.is_empty());
         assert_eq!(topo.primary, primary_ep());
     }
-
     #[test]
     fn topology_advertiser_denied_collapses_to_primary_only() {
         let topo = TopologyAdvertiser::advertise(
@@ -277,7 +255,6 @@ mod tests {
         );
         assert!(topo.replicas.is_empty());
     }
-
     #[test]
     fn topology_advertiser_recent_ack_is_healthy() {
         let mut shape = shape_one();
@@ -286,7 +263,6 @@ mod tests {
             TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 100, &lag_default());
         assert!(topo.replicas[0].healthy);
     }
-
     #[test]
     fn topology_advertiser_stale_ack_is_unhealthy() {
         let mut shape = shape_one();
@@ -295,7 +271,6 @@ mod tests {
             TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 100, &lag_default());
         assert!(!topo.replicas[0].healthy);
     }
-
     #[test]
     fn topology_advertiser_lag_unknown_reports_u32_max() {
         let mut shape = shape_one();
@@ -304,7 +279,6 @@ mod tests {
             TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag_default());
         assert_eq!(topo.replicas[0].lag_ms, u32::MAX);
     }
-
     #[test]
     fn topology_advertiser_lag_zero_when_replica_caught_up() {
         let mut shape = shape_one();
@@ -313,7 +287,6 @@ mod tests {
             TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag_default());
         assert_eq!(topo.replicas[0].lag_ms, 0);
     }
-
     #[test]
     fn topology_advertiser_lag_uses_progress_estimate_when_provided() {
         let mut shape = shape_one();
@@ -325,7 +298,6 @@ mod tests {
         let topo = TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag);
         assert_eq!(topo.replicas[0].lag_ms, 10);
     }
-
     #[test]
     fn topology_advertiser_lag_zero_rate_falls_back_to_u32_max() {
         let mut shape = shape_one();
@@ -337,7 +309,6 @@ mod tests {
         let topo = TopologyAdvertiser::advertise(&shape, &admin(), 1, primary_ep(), 500, &lag);
         assert_eq!(topo.replicas[0].lag_ms, u32::MAX);
     }
-
     #[test]
     fn topology_advertiser_propagates_epoch_verbatim() {
         for epoch in [0, 1, 42, u64::MAX] {
@@ -352,7 +323,6 @@ mod tests {
             assert_eq!(topo.epoch, epoch);
         }
     }
-
     #[test]
     fn topology_advertiser_output_round_trips_through_canonical_encoder() {
         use reddb_wire::topology::{decode_topology, encode_topology};
@@ -365,10 +335,9 @@ mod tests {
             &lag_default(),
         );
         let bytes = encode_topology(&topo);
-        let decoded = decode_topology(&bytes).expect("decode").expect("v1");
+        let decoded = decode_topology(&bytes).expect("").expect("");
         assert_eq!(decoded, topo);
     }
-
     #[test]
     fn topology_advertiser_output_round_trips_through_hello_ack_wrapper() {
         use reddb_wire::topology::{decode_topology_from_hello_ack, encode_topology_for_hello_ack};
@@ -381,9 +350,7 @@ mod tests {
             &lag_default(),
         );
         let field = encode_topology_for_hello_ack(&topo);
-        let decoded = decode_topology_from_hello_ack(&field)
-            .expect("decode")
-            .expect("v1");
+        let decoded = decode_topology_from_hello_ack(&field).expect("").expect("");
         assert_eq!(decoded, topo);
     }
 }

@@ -19,7 +19,6 @@ pub fn try_decode_value(data: &[u8], pos: &mut usize) -> Result<Value, &'static 
 #[cfg(test)]
 mod allocation_tests {
     use super::*;
-
     #[test]
     fn borrowed_text_and_blob_encoding_never_allocate_temporary_value_copies() {
         for value in [
@@ -31,10 +30,7 @@ mod allocation_tests {
             let (_, allocations) = crate::storage::no_malloc_hot_paths::measure_allocations(|| {
                 encode_value(&mut buffer, &value);
             });
-            assert_eq!(
-                allocations.allocated_bytes, 0,
-                "borrowed value encoder: {allocations:?}"
-            );
+            assert_eq!(allocations.allocated_bytes, 0);
             assert_eq!(buffer.len(), buffer.capacity());
         }
     }

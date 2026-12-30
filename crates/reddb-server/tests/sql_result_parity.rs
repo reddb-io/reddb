@@ -5,7 +5,7 @@ use reddb_types::Value;
 use runtime_ext::RuntimeTestExt;
 
 fn runtime_with_rows() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE compat_l (row_no INT, join_code INT)",
         "INSERT INTO compat_l (row_no, join_code) VALUES (2,8),(1,7),(3,NULL),(4,7)",
@@ -67,9 +67,9 @@ fn correlated_scalar_respects_row_policies_on_both_tables_and_refreshes_inner_wr
 
 #[test]
 fn sql_identity_and_added_defaults_survive_reopen() {
-    let directory = tempfile::tempdir().expect("database directory");
+    let directory = tempfile::tempdir().expect("");
     let path = directory.path().join("schema_defaults.rdb");
-    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("runtime");
+    let open = || RedDBRuntime::with_options(RedDBOptions::persistent(&path)).expect("");
     let matching_ids = |runtime: &RedDBRuntime| {
         let mut ids: Vec<_> = runtime
             .exec("SELECT id FROM schema_defaults WHERE score = 7")
@@ -78,7 +78,7 @@ fn sql_identity_and_added_defaults_survive_reopen() {
             .iter()
             .map(|row| match row.get("id") {
                 Some(Value::Integer(id)) => *id,
-                other => panic!("expected integer id, found {other:?}"),
+                other => panic!("{other:?}"),
             })
             .collect();
         ids.sort_unstable();
@@ -99,9 +99,8 @@ fn sql_identity_and_added_defaults_survive_reopen() {
     assert_eq!(matching_ids(&runtime), vec![1]);
     runtime.exec("CREATE INDEX schema_defaults_score_idx ON schema_defaults (score)");
     assert_eq!(matching_ids(&runtime), vec![1]);
-    runtime.checkpoint().expect("checkpoint");
+    runtime.checkpoint().expect("");
     drop(runtime);
-
     let runtime = open();
     let inserted =
         runtime.exec("INSERT INTO schema_defaults (label) VALUES ('later') RETURNING id");
@@ -128,7 +127,7 @@ fn sql_identity_and_added_defaults_survive_reopen() {
 
 #[test]
 fn signed_integer_assignment_and_cast_accept_padded_text() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE signed_values (n INT4, wide INT8)",
         "INSERT INTO signed_values (n, wide) VALUES ('   -123456 ', ' +4567890123456789 ')",
@@ -140,7 +139,7 @@ fn signed_integer_assignment_and_cast_accept_padded_text() {
         .is_err());
     let result = runtime.exec("SELECT n, wide, CAST('  +42 ' AS INT) AS parsed FROM signed_values");
     let [record] = result.result.records.as_slice() else {
-        panic!("expected only the valid statement to insert a row");
+        panic!();
     };
     assert_eq!(record.get("n"), Some(&Value::Integer(-123456)));
     assert_eq!(record.get("wide"), Some(&Value::BigInt(4567890123456789)));
@@ -173,13 +172,13 @@ fn is_distinct_from_returns_a_boolean_for_nulls_and_values() {
                     FALSE IS DISTINCT FROM 2 = 2 AS right_comparison",
     );
     let [record] = result.result.records.as_slice() else {
-        panic!("expected one scalar row");
+        panic!();
     };
     for name in ["right_null", "left_null", "unequal", "right_comparison"] {
-        assert_eq!(record.get(name), Some(&Value::Boolean(true)), "{name}");
+        assert_eq!(record.get(name), Some(&Value::Boolean(true)));
     }
     for name in ["both_null", "equal", "left_comparison"] {
-        assert_eq!(record.get(name), Some(&Value::Boolean(false)), "{name}");
+        assert_eq!(record.get(name), Some(&Value::Boolean(false)));
     }
 }
 
@@ -200,7 +199,6 @@ fn is_distinct_from_filters_nulls_in_prepared_and_grouped_queries() {
         row_numbers,
         [1, 2, 4].map(|row_no| Some(Value::Integer(row_no)))
     );
-
     let aggregated = runtime.exec(
         "SELECT join_code AS code,
                     COUNT(*) FILTER (WHERE join_code IS DISTINCT FROM NULL) AS present
@@ -209,7 +207,7 @@ fn is_distinct_from_filters_nulls_in_prepared_and_grouped_queries() {
              ORDER BY code",
     );
     let [with_code, no_code] = aggregated.result.records.as_slice() else {
-        panic!("expected two groups with one row each");
+        panic!();
     };
     assert_eq!(with_code.get("code"), Some(&Value::Integer(8)));
     assert_eq!(with_code.get("present"), Some(&Value::Integer(1)));
@@ -231,13 +229,13 @@ fn is_not_distinct_from_returns_a_boolean_for_nulls_and_values() {
                     FALSE IS NOT DISTINCT FROM 2 = 3 AS right_comparison",
         );
     let [record] = result.result.records.as_slice() else {
-        panic!("expected one scalar row");
+        panic!();
     };
     for name in ["both_null", "equal", "left_comparison", "right_comparison"] {
-        assert_eq!(record.get(name), Some(&Value::Boolean(true)), "{name}");
+        assert_eq!(record.get(name), Some(&Value::Boolean(true)));
     }
     for name in ["right_null", "left_null", "unequal"] {
-        assert_eq!(record.get(name), Some(&Value::Boolean(false)), "{name}");
+        assert_eq!(record.get(name), Some(&Value::Boolean(false)));
     }
 }
 
@@ -258,9 +256,9 @@ fn is_not_distinct_from_filters_before_limit_and_binds_parameters() {
              WHERE row_no = 3 IS NOT DISTINCT FROM TRUE",
         ),
     ] {
-        let result = result.expect("null-safe WHERE comparison");
+        let result = result.expect("");
         let [row] = result.result.records.as_slice() else {
-            panic!("expected only the NULL join key");
+            panic!();
         };
         assert_eq!(row.get("row_no"), Some(&Value::Integer(3)));
     }
@@ -278,13 +276,12 @@ fn is_not_distinct_from_works_with_filtered_and_correlated_aggregates() {
              ORDER BY code",
     );
     let [with_code, no_code] = result.result.records.as_slice() else {
-        panic!("expected the non-null and NULL matches");
+        panic!();
     };
     assert_eq!(with_code.get("code"), Some(&Value::Integer(7)));
     assert_eq!(with_code.get("missing"), Some(&Value::Integer(0)));
     assert_eq!(no_code.get("code"), Some(&Value::Null));
     assert_eq!(no_code.get("missing"), Some(&Value::Integer(1)));
-
     let result = runtime.exec(
         "SELECT COUNT(*) AS total FROM compat_l l CROSS JOIN compat_r r
              WHERE l.join_code IS NOT DISTINCT FROM r.join_code",
@@ -304,7 +301,6 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
     ] {
         runtime.execute_query(sql).expect(sql);
     }
-
     let sql = "SELECT l.join_code AS code, SUM(DISTINCT row_no) FILTER (WHERE row_no > 10) AS total
                FROM compat_l l GROUP BY code
                HAVING EXISTS (SELECT 1 / 0 FROM exists_targets r
@@ -312,13 +308,12 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
                ORDER BY code";
     let result = runtime.exec(sql);
     let [first, second] = result.result.records.as_slice() else {
-        panic!("expected only the two matching groups");
+        panic!();
     };
     assert_eq!(first.get("code"), Some(&Value::Integer(7)));
     assert_eq!(second.get("code"), Some(&Value::Integer(8)));
     assert_eq!(first.get("total"), Some(&Value::Null));
     assert_eq!(second.get("total"), Some(&Value::Null));
-
     let result = runtime.exec_params(
         "SELECT join_code AS code FROM compat_l l GROUP BY join_code
              HAVING EXISTS (SELECT 1 FROM exists_targets r
@@ -330,7 +325,6 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
         result.result.records[0].get("code"),
         Some(&Value::Integer(8))
     );
-
     let result = runtime.exec(
         "SELECT COUNT(*) AS total FROM compat_l
              HAVING EXISTS (SELECT 1 FROM exists_targets r
@@ -340,7 +334,6 @@ fn having_exists_binds_outer_aggregates_and_group_keys() {
         result.result.records[0].get("total"),
         Some(&Value::Integer(4))
     );
-
     let result = runtime
         .exec(
             "SELECT l.join_code AS code FROM compat_l l GROUP BY l.join_code
@@ -375,7 +368,7 @@ fn having_exists_rejects_inner_aggregates_and_ungrouped_columns() {
              HAVING EXISTS (SELECT 1 FROM compat_r r WHERE {predicate})"
         );
         let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
-        assert!(error.contains(message), "{error}");
+        assert!(error.contains(message));
     }
 }
 
@@ -399,7 +392,7 @@ fn having_exists_checks_inner_row_policies_and_cache_dependencies() {
 
 #[test]
 fn text_cast_regex_filters_distinct_aggregate_inputs() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE regex_values (bucket INT, n INT, pattern TEXT)",
         "INSERT INTO regex_values (bucket, n, pattern) VALUES (1,123,'^123$'),(1,123,'never'),(1,9123,'123'),(1,8,'8'),(2,NULL,'.'),(2,42,'^9'),(3,-123,'^-')",
@@ -409,7 +402,7 @@ fn text_cast_regex_filters_distinct_aggregate_inputs() {
     let result = runtime
         .exec("SELECT bucket, SUM(DISTINCT n) FILTER (WHERE n::text ~ '123') AS total, COUNT(*) FILTER (WHERE n::text ~ pattern) AS matched FROM regex_values GROUP BY bucket ORDER BY bucket");
     let [first, second, third] = result.result.records.as_slice() else {
-        panic!("expected three groups");
+        panic!();
     };
     assert_eq!(first.get("total"), Some(&Value::Integer(9246)));
     assert_eq!(first.get("matched"), Some(&Value::Integer(3)));
@@ -417,25 +410,19 @@ fn text_cast_regex_filters_distinct_aggregate_inputs() {
     assert_eq!(second.get("matched"), Some(&Value::Integer(0)));
     assert_eq!(third.get("total"), Some(&Value::Integer(-123)));
     assert_eq!(third.get("matched"), Some(&Value::Integer(1)));
-
     let result = runtime
         .exec("SELECT COUNT(*) AS matched FROM regex_values WHERE n::text ~ '^12' AND bucket = 1");
     assert_eq!(
         result.result.records[0].get("matched"),
         Some(&Value::Integer(2))
     );
-
     let result = runtime.exec("SELECT 'Alpha' ~ '(?i)^a' AS matched");
     assert_eq!(
         result.result.records[0].get("matched"),
         Some(&Value::Boolean(true))
     );
-
     let error = runtime.exec_err("SELECT COUNT(*) FILTER (WHERE n::text ~ '[') FROM regex_values");
-    assert!(
-        error.to_string().contains("invalid regular expression"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("invalid regular expression"));
 }
 
 #[test]
@@ -451,7 +438,7 @@ fn text_cast_regex_in_a_join_filter_uses_qualified_columns() {
 
 #[test]
 fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE distinct_values (bucket INT, n BIGINT, divisor INT, keep BOOLEAN)",
         "INSERT INTO distinct_values (bucket, n, divisor, keep) VALUES (1,9007199254740993,2,TRUE),(1,9007199254740993,2,TRUE),(1,9007199254740994,1,TRUE),(1,NULL,NULL,TRUE),(1,100,0,FALSE),(2,1,0,NULL)",
@@ -461,7 +448,7 @@ fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
     let result = runtime
         .exec("SELECT bucket, SUM(DISTINCT n) FILTER (WHERE keep) AS exact, SUM(DISTINCT n) FILTER (WHERE NOT keep) AS rejected, SUM(DISTINCT 6 / divisor + 1) FILTER (WHERE keep) AS quotients FROM distinct_values GROUP BY bucket ORDER BY bucket");
     let [first, second] = result.result.records.as_slice() else {
-        panic!("expected two groups");
+        panic!();
     };
     assert_eq!(
         first.get("exact"),
@@ -471,7 +458,6 @@ fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
     assert_eq!(first.get("quotients"), Some(&Value::Integer(11)));
     assert_eq!(second.get("exact"), Some(&Value::Null));
     assert_eq!(second.get("quotients"), Some(&Value::Null));
-
     let result = runtime
         .exec("SELECT bucket, SUM(DISTINCT divisor) FILTER (WHERE keep) AS total FROM distinct_values GROUP BY bucket HAVING SUM(DISTINCT divisor) FILTER (WHERE keep) > 0 ORDER BY SUM(DISTINCT n) FILTER (WHERE keep)");
     assert_eq!(result.result.records.len(), 1);
@@ -483,7 +469,7 @@ fn sum_distinct_filters_before_deduplication_and_sums_exactly() {
 
 #[test]
 fn array_agg_applies_order_and_distinct_per_projection() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE agg_entries (id INT PRIMARY KEY, entry TEXT, sort_rank INT)",
         "INSERT INTO agg_entries (id, entry, sort_rank) VALUES (1,'z',NULL),(2,'a',2),(3,'z',2),(4,NULL,1),(5,NULL,3)",
@@ -518,7 +504,6 @@ fn array_agg_applies_order_and_distinct_per_projection() {
     );
     assert_eq!(row.get("entry_count"), Some(&Value::Integer(3)));
     assert_eq!(row.get("missing"), Some(&Value::Null));
-
     let empty = runtime.exec(
         "SELECT cardinality(array_agg(DISTINCT entry)) AS entries FROM agg_entries WHERE id < 0",
     );
@@ -538,7 +523,7 @@ fn sum_distinct_over_a_join_counts_repeated_values_once() {
 
 #[test]
 fn aggregate_filters_skip_rows_before_argument_evaluation() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE filtered_rows (bucket INT, divisor INT, keep BOOLEAN)",
         "INSERT INTO filtered_rows (bucket, divisor, keep) VALUES (1,2,TRUE),(1,0,FALSE),(1,NULL,TRUE),(2,0,NULL)",
@@ -548,7 +533,7 @@ fn aggregate_filters_skip_rows_before_argument_evaluation() {
     let result = runtime
         .exec("SELECT bucket, COUNT(*) AS total, COUNT(*) FILTER (WHERE keep) AS kept, COUNT(divisor) FILTER (WHERE keep) AS non_null, SUM(6 / divisor) FILTER (WHERE keep) AS quotient, SUM(divisor) FILTER (WHERE NOT keep) AS rejected_sum, ARRAY_AGG(divisor) FILTER (WHERE keep AND divisor IS NULL) AS null_items FROM filtered_rows GROUP BY bucket ORDER BY bucket");
     let [first, second] = result.result.records.as_slice() else {
-        panic!("expected both groups");
+        panic!();
     };
     assert_eq!(first.get("total"), Some(&Value::Integer(3)));
     assert_eq!(first.get("kept"), Some(&Value::Integer(2)));
@@ -563,7 +548,6 @@ fn aggregate_filters_skip_rows_before_argument_evaluation() {
     assert_eq!(second.get("kept"), Some(&Value::Integer(0)));
     assert_eq!(second.get("quotient"), Some(&Value::Null));
     assert_eq!(second.get("null_items"), Some(&Value::Null));
-
     let result = runtime
         .exec("SELECT bucket, COUNT(*) AS total FROM filtered_rows GROUP BY bucket HAVING COUNT(*) FILTER (WHERE keep) > 0 ORDER BY SUM(divisor) FILTER (WHERE keep)");
     assert_eq!(result.result.records.len(), 1);
@@ -571,7 +555,6 @@ fn aggregate_filters_skip_rows_before_argument_evaluation() {
         result.result.records[0].get("bucket"),
         Some(&Value::Integer(1))
     );
-
     let result = runtime
         .exec("SELECT COUNT(DISTINCT divisor) FILTER (WHERE keep) AS total FROM filtered_rows WHERE FALSE");
     assert_eq!(
@@ -594,11 +577,10 @@ fn join_aggregate_filters_use_both_sides_and_preserve_null_extended_rows() {
         record.get("average"),
         Some(&Value::DecimalText("15.0000000000000000".into()))
     );
-
     let result = runtime
         .exec("SELECT l.row_no AS id, COUNT(*) AS total FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no HAVING SUM(r.r_no) FILTER (WHERE r.r_no > 15) > 0 ORDER BY id");
     let [first, second] = result.result.records.as_slice() else {
-        panic!("expected two groups");
+        panic!();
     };
     assert_eq!(first.get("id"), Some(&Value::Integer(1)));
     assert_eq!(second.get("id"), Some(&Value::Integer(4)));
@@ -618,11 +600,7 @@ fn count_star_aggregates_filtered_join_rows_before_pagination() {
             .exec(&format!(
                 "SELECT COUNT(*) AS total FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code{suffix}"
             ));
-        assert_eq!(
-            result.result.records.len(),
-            usize::from(expected.is_some()),
-            "{suffix}"
-        );
+        assert_eq!(result.result.records.len(), usize::from(expected.is_some()));
         if let Some(expected) = expected {
             assert_eq!(
                 result.result.records[0].get("total"),
@@ -708,7 +686,7 @@ fn aggregate_join_arguments_evaluate_arithmetic_before_accumulating() {
 
 #[test]
 fn integer_division_preserves_precision_in_aggregates_and_updates() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE quotients (n BIGINT, d INTEGER)",
         "INSERT INTO quotients (n, d) VALUES (9007199254740995,2),(5,2),(NULL,2)",
@@ -731,7 +709,7 @@ fn integer_division_preserves_precision_in_aggregates_and_updates() {
 
 #[test]
 fn aggregates_accept_arithmetic_and_casts() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE readings (id INTEGER, kind TEXT, n INTEGER, wide BIGINT, label TEXT)",
         "INSERT INTO readings (id, kind, n, wide, label) VALUES (1,'a',10,9007199254740993,'5'), (2,'a',NULL,NULL,'x'), (3,'b',30,2,'7')",
@@ -769,8 +747,7 @@ fn aggregates_accept_arithmetic_and_casts() {
     ] {
         assert_eq!(
             values(&format!("SELECT {expression} AS x FROM readings")),
-            [expected],
-            "{expression}"
+            [expected]
         );
     }
     assert_eq!(
@@ -797,7 +774,7 @@ fn aggregates_accept_arithmetic_and_casts() {
 
 #[test]
 fn groups_accept_expressions_in_having_and_order_by() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE orders (id INTEGER, n INTEGER, note TEXT, price FLOAT, qty INTEGER)",
         "INSERT INTO orders (id, n, note, price, qty) VALUES (1,1,'b',1.5,2), (2,2,'A',2.0,3), (3,3,'a',4.0,1), (4,5,'C',0.5,4), (5,NULL,NULL,NULL,NULL)",
@@ -836,7 +813,7 @@ fn groups_accept_expressions_in_having_and_order_by() {
         ("SELECT n % 2 AS x, COUNT(*) AS c FROM events GROUP BY n % 2 ORDER BY n % 2", vec!["0:1", "1:2", "NULL:1"]),
         ("SELECT UPPER(note) AS x, COUNT(*) AS c FROM events WHERE n > 0 GROUP BY UPPER(note) ORDER BY UPPER(note) DESC", vec!["B:1", "A:2"]),
     ] {
-        assert_eq!(groups(sql), expected, "{sql}");
+        assert_eq!(groups(sql), expected);
     }
 }
 
@@ -900,7 +877,6 @@ fn having_on_join_filters_with_hidden_aggregates_before_pagination() {
         Some(&Value::Integer(20))
     );
     assert_eq!(result.result.records[0].column_names().len(), 1);
-
     let result = runtime
         .exec("SELECT r.r_no AS bucket FROM compat_l l LEFT JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(r.r_no) >= 20 ORDER BY bucket NULLS FIRST LIMIT 1 OFFSET 1");
     assert_eq!(result.result.records.len(), 1);
@@ -960,7 +936,6 @@ fn having_on_join_checks_group_columns_nulls_and_wide_integer_sums() {
     let result = runtime
         .exec("SELECT r.r_no AS bucket FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING SUM(9223372036854775807) > 9223372036854775807");
     assert_eq!(result.result.records.len(), 2);
-
     let error = runtime
         .exec_err("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no HAVING l.row_no > 1");
     assert!(error.to_string().contains("must appear in GROUP BY"));
@@ -1017,27 +992,23 @@ fn group_by_join_authorizes_unprojected_group_columns() {
     };
     use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
     use std::sync::Arc;
-
     let runtime = runtime_with_rows();
     let store = Arc::new(AuthStore::new(AuthConfig::default()));
-    store
-        .create_user("reader", "p", Role::Write)
-        .expect("reader");
+    store.create_user("reader", "p", Role::Write).expect("");
     let policy = Policy::from_json_str(r#"{
         "id":"join-group-columns","version":1,"statements":[
             {"effect":"allow","actions":["select"],"resources":["database:*","table:compat_l","table:compat_r"]},
             {"effect":"deny","actions":["select"],"resources":["column:compat_r.r_no"]}
         ]
-    }"#).expect("policy");
-    store.put_policy(policy).expect("store policy");
+    }"#).expect("");
+    store.put_policy(policy).expect("");
     store
         .attach_policy(
             PrincipalRef::User(UserId::platform("reader")),
             "join-group-columns",
         )
-        .expect("attach policy");
+        .expect("");
     runtime.set_auth_store(store);
-
     set_current_auth_identity("reader".to_string(), Role::Write);
     let allowed = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY l.row_no");
     let denied = runtime.execute_query("SELECT COUNT(*) FROM compat_l l JOIN compat_r r ON l.join_code = r.join_code GROUP BY r.r_no");
@@ -1057,10 +1028,9 @@ fn group_by_join_authorizes_unprojected_group_columns() {
          HAVING EXISTS (SELECT 1 FROM compat_l l WHERE SUM(r.r_no) = l.join_code)",
     );
     clear_current_auth_identity();
-
-    assert_eq!(allowed.expect("allowed grouping").result.records.len(), 2);
+    assert_eq!(allowed.expect("").result.records.len(), 2);
     let error = denied.expect_err("protected grouping column").to_string();
-    assert!(error.contains("column `r_no` of `compat_r`"), "{error}");
+    assert!(error.contains("column `r_no` of `compat_r`"));
     for denied in [
         denied_filter,
         denied_table_filter,
@@ -1072,12 +1042,12 @@ fn group_by_join_authorizes_unprojected_group_columns() {
         let error = denied
             .expect_err("protected aggregate filter column")
             .to_string();
-        assert!(error.contains("column `r_no` of `compat_r`"), "{error}");
+        assert!(error.contains("column `r_no` of `compat_r`"));
     }
     let error = denied_having
         .expect_err("protected aggregate argument in HAVING")
         .to_string();
-    assert!(error.contains("column `r_no` of `compat_r`"), "{error}");
+    assert!(error.contains("column `r_no` of `compat_r`"));
 }
 
 #[test]
@@ -1164,7 +1134,7 @@ fn correlated_delete_checks_inner_read_and_outer_delete_policies() {
 }
 
 fn runtime_for_where_subqueries() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE acct (row_no INT, id INT, plan TEXT, hits INT)",
         "INSERT INTO acct (row_no, id, plan, hits) VALUES
@@ -1190,7 +1160,7 @@ fn integers(runtime: &RedDBRuntime, sql: &str, column: &str) -> Vec<i64> {
         .iter()
         .map(|row| match row.get(column) {
             Some(Value::Integer(value) | Value::BigInt(value)) => *value,
-            other => panic!("{sql}: expected an integer {column}, found {other:?}"),
+            other => panic!("{sql} {column} {other:?}"),
         })
         .collect();
     values.sort_unstable();
@@ -1245,20 +1215,18 @@ fn select_update_and_delete_pick_the_same_rows_for_a_where_subquery() {
             &format!("SELECT row_no FROM acct WHERE {predicate}"),
             "row_no",
         );
-        assert_eq!(selected, expected, "SELECT WHERE {predicate}");
-
+        assert_eq!(selected, expected);
         let sql = format!("UPDATE acct SET hits = 1 WHERE {predicate}");
         let updated = runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(updated.affected_rows, expected.len() as u64, "{sql}");
+        assert_eq!(updated.affected_rows, expected.len() as u64);
         let changed = integers(&runtime, "SELECT row_no FROM acct WHERE hits = 1", "row_no");
-        assert_eq!(changed, expected, "{sql}");
-
+        assert_eq!(changed, expected);
         let sql = format!("DELETE FROM acct WHERE {predicate}");
         let deleted = runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(deleted.affected_rows, expected.len() as u64, "{sql}");
+        assert_eq!(deleted.affected_rows, expected.len() as u64);
         let left = integers(&runtime, "SELECT row_no FROM acct", "row_no");
         let kept: Vec<_> = (1..=5).filter(|row| !expected.contains(row)).collect();
-        assert_eq!(left, kept, "{sql}");
+        assert_eq!(left, kept);
     }
 }
 
@@ -1272,17 +1240,14 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
             "row_no",
         )
     };
-
     let returned = runtime
         .exec("UPDATE acct SET hits = 1 WHERE id IN (SELECT a_id FROM paid) RETURNING row_no");
     assert_eq!(returned.result.records.len(), 2);
     assert_eq!(changed(&runtime, 1), [1, 3]);
-
     runtime.exec(
         "UPDATE acct SET hits = 2 WHERE id NOT IN (SELECT a_id FROM paid) ORDER BY row_no LIMIT 1",
     );
     assert_eq!(changed(&runtime, 2), [2]);
-
     runtime.exec_params(
         "UPDATE acct SET hits = $1 WHERE id IN (SELECT a_id FROM paid WHERE a_id > $2)",
         &[Value::Integer(3), Value::Integer(2)],
@@ -1293,7 +1258,6 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
         integers(&runtime, "SELECT id FROM acct WHERE id IS NOT NULL", "id"),
         [1, 2, 3, 5]
     );
-
     for sql in [
         "BEGIN",
         "UPDATE acct SET hits = 4 WHERE id NOT IN (SELECT a_id FROM paid)",
@@ -1302,7 +1266,6 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
         runtime.execute_query(sql).expect(sql);
     }
     assert_eq!(changed(&runtime, 4), [2, 4]);
-
     for sql in [
         "CREATE DOCUMENT notes",
         r#"INSERT INTO notes DOCUMENT VALUES ({"n": 1, "state": "old"})"#,
@@ -1319,7 +1282,7 @@ fn update_runs_a_where_subquery_in_every_form_of_the_statement() {
 
 #[test]
 fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| runtime.execute_query(sql).expect(sql);
     for sql in [
         "CREATE TABLE src (id INT, n INT, code TEXT)",
@@ -1339,7 +1302,6 @@ fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
         run("UPDATE goal SET hits = 0");
         rows
     };
-
     for (predicate, expected) in [
         ("@code IN (SELECT '007' FROM src)", &[1i64][..]),
         ("@code NOT IN (SELECT '007' FROM src)", &[2, 3]),
@@ -1410,15 +1372,14 @@ fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
             "UPDATE goal SET hits = 1 WHERE {}",
             predicate.replace('@', "")
         ));
-        assert_eq!(changed(), expected, "UPDATE {predicate}");
-
+        assert_eq!(changed(), expected);
         for row in 1..=3 {
             run(&format!(
                 "INSERT INTO goal (row_no, hits) VALUES ({row}, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE {}",
                 predicate.replace('@', "goal.")
             ));
         }
-        assert_eq!(changed(), expected, "ON CONFLICT {predicate}");
+        assert_eq!(changed(), expected);
     }
     for (sql, value, expected) in [
         (
@@ -1440,13 +1401,13 @@ fn update_chooses_rows_with_the_exact_constants_of_a_subquery() {
         runtime
             .execute_query_with_params(&sql, std::slice::from_ref(&value))
             .expect(&sql);
-        assert_eq!(changed(), expected, "{sql} {value:?}");
+        assert_eq!(changed(), expected);
     }
 }
 
 #[test]
 fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| runtime.execute_query(sql).expect(sql).result;
     for sql in [
         "CREATE TABLE t (id INT, n INT, seven TEXT, blank TEXT, two FLOAT)",
@@ -1523,8 +1484,7 @@ fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
             };
             assert_eq!(
                 values(&template.replace('#', text)),
-                values(&template.replace('#', &column)),
-                "{template} with {text}"
+                values(&template.replace('#', &column))
             );
         }
     }
@@ -1538,7 +1498,7 @@ fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
             "COALESCE(seven, 007)",
         ),
     ] {
-        assert_eq!(run(sql).columns, [name], "{sql}");
+        assert_eq!(run(sql).columns, [name]);
     }
     run("INSERT INTO copied (id, code) SELECT a.id, '007' FROM t a JOIN t b ON a.id = b.id");
     run("INSERT INTO copied (id, code) SELECT id, '007' FROM t");
@@ -1551,7 +1511,7 @@ fn a_constant_keeps_its_type_wherever_a_select_list_uses_it() {
 
 #[test]
 fn update_refuses_a_where_subquery_that_sorts_by_a_window_function() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| runtime.execute_query(sql).expect(sql);
     for sql in [
         "CREATE TABLE g (id INT, n INT)",
@@ -1584,8 +1544,8 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_window_function() {
     ] {
         for sql in statements(select) {
             let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
-            assert!(error.contains("window function in the ORDER BY"), "{sql}: {error}");
-            assert_eq!(changed(), [0i64; 0], "{sql}");
+            assert!(error.contains("window function in the ORDER BY"));
+            assert_eq!(changed(), [0i64; 0]);
         }
     }
     let ranked = "(SELECT id, ROW_NUMBER() OVER (ORDER BY n DESC) AS r FROM g) s";
@@ -1596,7 +1556,7 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_window_function() {
     ] {
         for sql in statements(&select) {
             run(&sql);
-            assert_eq!(changed(), [3], "{sql}");
+            assert_eq!(changed(), [3]);
             run("UPDATE goal SET hits = 0");
         }
     }
@@ -1604,7 +1564,7 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_window_function() {
 
 #[test]
 fn update_refuses_a_where_subquery_that_sorts_by_a_field_without_its_table() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| runtime.execute_query(sql).expect(sql);
     run("CREATE DOCUMENT docs");
     run("CREATE TABLE plain (id INT, m INT, deep JSON, n INT)");
@@ -1650,8 +1610,8 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_field_without_its_table() {
             let advice = format!("its table first: ORDER BY {}", advice.replace("docs", source));
             for sql in statements(&select.replace("docs", source)) {
                 let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
-                assert!(error.ends_with(&advice), "{sql}: {error}");
-                assert_eq!(changed(), [0i64; 0], "{sql}");
+                assert!(error.ends_with(&advice));
+                assert_eq!(changed(), [0i64; 0]);
             }
         }
         for select in [
@@ -1679,21 +1639,18 @@ fn update_refuses_a_where_subquery_that_sorts_by_a_field_without_its_table() {
                     .replace("DOCS", &source.to_uppercase()),
             ) {
                 run(&sql);
-                assert_eq!(changed(), [2], "{sql}");
+                assert_eq!(changed(), [2]);
                 run("UPDATE goal SET hits = 0");
             }
         }
         let limited = format!("UPDATE goal SET hits = 1 WHERE row_no IN (SELECT id FROM {source} ORDER BY deep.n LIMIT $1)");
         let error = runtime.execute_query_with_params(&limited, &[Value::Integer(1)]);
         let error = error.expect_err(&limited).to_string();
-        assert!(
-            error.contains(&format!("ORDER BY {source}.deep.n")),
-            "{error}"
-        );
+        assert!(error.contains(&format!("ORDER BY {source}.deep.n")));
         assert_eq!(changed(), [0i64; 0]);
         let outer = format!("UPDATE goal SET hits = 1 WHERE row_no IN (SELECT id FROM {source} ORDER BY goal.row_no LIMIT 1)");
         let error = runtime.execute_query(&outer).expect_err(&outer).to_string();
-        assert!(error.contains("correlated"), "{error}");
+        assert!(error.contains("correlated"));
         run(&format!("SELECT id FROM {source} ORDER BY deep.n LIMIT 1"));
         run(&format!(
             "CREATE VIEW v_{source} AS SELECT id, m FROM {source} ORDER BY deep.n LIMIT 1"
@@ -1713,7 +1670,7 @@ fn sorting_by_a_case_variant_of_the_source_keeps_the_key() {
     for (from, key) in [("docs", "DOCS.deep.n"), ("docs d", "D.deep.n")] {
         for (direction, expected) in [("ASC", 2), ("DESC", 1)] {
             let sql = format!("SELECT id FROM {from} ORDER BY {key} {direction} LIMIT 1");
-            assert_eq!(integers(&runtime, &sql, "id"), [expected], "{sql}");
+            assert_eq!(integers(&runtime, &sql, "id"), [expected]);
         }
     }
 }
@@ -1741,7 +1698,7 @@ fn joined_paths_keep_nulls_before_and_after_adding_a_projection() {
             ("i.ref = 3 AND COALESCE(d.deep.n, 7) <> i.ref + 0", vec![3]),
         ] {
             let sql = format!("SELECT {fields} FROM links i LEFT JOIN old_rows d ON i.ref = d.id WHERE {condition}");
-            assert_eq!(integers(&runtime, &sql, "id"), expected, "{sql}");
+            assert_eq!(integers(&runtime, &sql, "id"), expected);
         }
     }
     let sql = "SELECT d.deep.n + 1 AS n FROM links i LEFT JOIN old_rows d ON i.ref = d.id WHERE i.ref = 1";
@@ -1764,7 +1721,7 @@ fn joined_expressions_read_nested_fields_from_the_qualified_side() {
     for select in ["i.ref AS id", "i.ref AS id, d.deep.n + 1 AS a"] {
         for sort in ["d.deep.n", "d.deep.n + 0"] {
             let sql = format!("SELECT {select} FROM items i JOIN docs d ON i.ref = d.id ORDER BY {sort} DESC NULLS LAST LIMIT 1");
-            assert_eq!(integers(&runtime, &sql, "id"), [1], "{sql}");
+            assert_eq!(integers(&runtime, &sql, "id"), [1]);
         }
     }
     for from in [
@@ -1781,19 +1738,15 @@ fn joined_expressions_read_nested_fields_from_the_qualified_side() {
             } else {
                 Value::Null
             };
-            assert_eq!(row.get("a"), Some(&expected), "{sql}");
-            assert_eq!(
-                row.get("b"),
-                Some(&Value::Integer(31 + 10 * index as i64)),
-                "{sql}"
-            );
+            assert_eq!(row.get("a"), Some(&expected));
+            assert_eq!(row.get("b"), Some(&Value::Integer(31 + 10 * index as i64)));
         }
     }
 }
 
 #[test]
 fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| runtime.execute_query(sql).expect(sql);
     run("CREATE DOCUMENT docs");
     run("CREATE TABLE plain (id INT, m INT, deep JSON, n INT)");
@@ -1900,8 +1853,8 @@ fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() 
             for sql in statements(&select.replace("docs", source)) {
                 let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
                 let advice = format!("in the same case as in FROM: {advice}");
-                assert!(error.ends_with(&advice), "{sql}: {error}");
-                assert_eq!(changed(), [0i64; 0], "{sql}");
+                assert!(error.ends_with(&advice));
+                assert_eq!(changed(), [0i64; 0]);
             }
         }
         for select in [
@@ -1926,13 +1879,13 @@ fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() 
         ] {
             for sql in statements(&select.replace("docs", source)) {
                 run(&sql);
-                assert_eq!(changed(), [2], "{sql}");
+                assert_eq!(changed(), [2]);
                 run("UPDATE goal SET hits = 0");
             }
         }
         let exists = format!("UPDATE goal SET hits = 1 WHERE EXISTS (SELECT 1 FROM {source} d JOIN s ON s.ref = d.id WHERE d.id = goal.row_no AND d.deep.n = 10)");
         if let Err(error) = runtime.execute_query(&exists) {
-            assert!(!error.to_string().contains("as in FROM"), "{error}");
+            assert!(!error.to_string().contains("as in FROM"));
         }
         run("UPDATE goal SET hits = 0");
         let unnamed = format!("{} WHERE deep.n = 10", joined.replace("docs", source));
@@ -1943,7 +1896,7 @@ fn update_refuses_a_join_in_a_subquery_that_misses_the_exact_table_of_a_field() 
 
 #[test]
 fn update_refuses_as_of_in_a_subquery() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| runtime.execute_query(sql).expect(sql);
     for sql in [
         "CREATE TABLE past (id INT)",
@@ -1968,8 +1921,8 @@ fn update_refuses_as_of_in_a_subquery() {
     };
     let refused = |sql: &str, reason: &str| {
         let error = runtime.execute_query(sql).expect_err(sql).to_string();
-        assert!(error.contains(reason), "{sql}: {error}");
-        assert_eq!(changed(), [0i64; 0], "{sql}");
+        assert!(error.contains(reason));
+        assert_eq!(changed(), [0i64; 0]);
     };
     let statements = |predicate: &str| {
         [
@@ -2026,7 +1979,7 @@ fn update_refuses_as_of_in_a_subquery() {
     ] {
         for sql in statements(predicate) {
             run(&sql);
-            assert_eq!(changed(), [2], "{sql}");
+            assert_eq!(changed(), [2]);
             run("UPDATE goal SET hits = 0");
         }
     }
@@ -2034,7 +1987,7 @@ fn update_refuses_as_of_in_a_subquery() {
 
 #[test]
 fn a_write_reads_a_view_in_a_where_subquery() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     let run = |sql: &str| runtime.execute_query(sql).expect(sql);
     for sql in [
         "CREATE TABLE g (id INT, n INT)",
@@ -2072,12 +2025,12 @@ fn a_write_reads_a_view_in_a_where_subquery() {
     ] {
         let sql = format!("UPDATE goal SET hits = 1 WHERE row_no IN ({select})");
         run(&sql);
-        assert_eq!(changed(), chosen, "{sql}");
+        assert_eq!(changed(), chosen);
         run("UPDATE goal SET hits = 0");
         let sql = format!("INSERT INTO goal (row_no, hits) VALUES (3, 9) ON CONFLICT (row_no) DO UPDATE SET hits = 1 WHERE goal.row_no IN ({select})");
         run(&sql);
         let updated: &[i64] = if chosen.contains(&3) { &[3] } else { &[] };
-        assert_eq!(changed(), updated, "{sql}");
+        assert_eq!(changed(), updated);
         run("UPDATE goal SET hits = 0");
     }
     run("DELETE FROM goal WHERE row_no IN (SELECT id FROM big)");
@@ -2097,11 +2050,10 @@ fn not_in_an_empty_subquery_fails_before_any_row_changes() {
     ] {
         let sql = format!("{statement} WHERE id NOT IN (SELECT a_id FROM paid WHERE a_id > 50)");
         let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
-        assert!(error.contains("IN list is empty"), "{sql}: {error}");
+        assert!(error.contains("IN list is empty"));
         assert_eq!(
             integers(&runtime, "SELECT row_no FROM acct WHERE hits = 0", "row_no"),
-            [1, 2, 3, 4, 5],
-            "{sql}"
+            [1, 2, 3, 4, 5]
         );
     }
 }
@@ -2125,7 +2077,7 @@ fn a_subquery_with_an_alias_for_the_table_of_the_outer_row() {
             &[1, 2, 3],
         ),
     ] {
-        assert_eq!(integers(&runtime, &sql, "row_no"), expected, "{sql}");
+        assert_eq!(integers(&runtime, &sql, "row_no"), expected);
     }
     runtime.exec("CREATE UNIQUE INDEX compat_l_row ON compat_l (row_no)");
     for condition in [
@@ -2141,7 +2093,7 @@ fn a_subquery_with_an_alias_for_the_table_of_the_outer_row() {
         ] {
             let sql = format!("{statement} WHERE {condition}");
             let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
-            assert!(error.contains("NOT_YET_SUPPORTED"), "{sql}: {error}");
+            assert!(error.contains("NOT_YET_SUPPORTED"));
         }
     }
     let rows = "SELECT row_no FROM compat_l
@@ -2174,9 +2126,7 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
             let sql = format!("{statement} WHERE id IN ({subquery})");
             let error = runtime.execute_query(&sql).expect_err(&sql).to_string();
             assert!(
-                error.contains("correlated subqueries are not supported"),
-                "{sql}: {error}"
-            );
+                error.contains("correlated subqueries are not supported"));
         }
     }
     assert_eq!(
@@ -2196,7 +2146,7 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
     ];
     for (subquery, expected) in ALLOWED {
         let sql = format!("SELECT row_no FROM acct WHERE id IN ({subquery})");
-        assert_eq!(integers(&runtime, &sql, "row_no"), *expected, "{sql}");
+        assert_eq!(integers(&runtime, &sql, "row_no"), *expected);
     }
     for sql in [
         "CREATE DOCUMENT notes",
@@ -2212,13 +2162,13 @@ fn where_subqueries_refuse_columns_of_the_outer_row() {
     for inner in ["notes", "loose"] {
         let sql =
             format!("SELECT row_no FROM acct WHERE id IN (SELECT n FROM {inner} WHERE plan = 'x')");
-        assert_eq!(integers(&runtime, &sql, "row_no"), [3], "{sql}");
+        assert_eq!(integers(&runtime, &sql, "row_no"), [3]);
     }
 }
 
 #[test]
 fn upsert_condition_runs_its_subquery() {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE stock (id INT PRIMARY KEY, amount INT)",
         "INSERT INTO stock (id, amount) VALUES (1,10),(2,10),(3,10)",
@@ -2274,9 +2224,8 @@ fn upsert_condition_runs_its_subquery() {
              ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount WHERE {condition}"
         );
         runtime.execute_query(&sql).expect(&sql);
-        assert_eq!(amounts(), expect(&expected), "{sql}");
+        assert_eq!(amounts(), expect(&expected));
     }
-
     for condition in [
         "stock.id IN (SELECT s_id FROM frozen WHERE frozen.s_id = stock.id)",
         "stock.id IN (SELECT s_id FROM frozen WHERE frozen.s_id = EXCLUDED.id)",
@@ -2287,7 +2236,7 @@ fn upsert_condition_runs_its_subquery() {
              ON CONFLICT (id) DO UPDATE SET amount = EXCLUDED.amount WHERE {condition}"
         );
         runtime.execute_query(&sql).expect_err(&sql);
-        assert_eq!(amounts(), expect(&[13, 12, 15]), "{sql}");
+        assert_eq!(amounts(), expect(&[13, 12, 15]));
     }
 }
 
@@ -2299,8 +2248,7 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
     };
     use reddb_server::runtime::mvcc::{clear_current_auth_identity, set_current_auth_identity};
     use std::sync::Arc;
-
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in [
         "CREATE TABLE stock (id INT PRIMARY KEY, amount INT)",
         "INSERT INTO stock (id, amount) VALUES (1,10),(2,10)",
@@ -2321,18 +2269,17 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
                {"effect":"allow","actions":["select"],"resources":["table:frozen"]}"#,
         ),
     ] {
-        store.create_user(user, "p", Role::Write).expect("user");
+        store.create_user(user, "p", Role::Write).expect("");
         let policy = format!(r#"{{"id":"{user}","version":1,"statements":[{statements}]}}"#);
         store
-            .put_policy(Policy::from_json_str(&policy).expect("policy"))
-            .expect("store policy");
+            .put_policy(Policy::from_json_str(&policy).expect(""))
+            .expect("");
         store
             .attach_policy(PrincipalRef::User(UserId::platform(user)), user)
-            .expect("attach policy");
+            .expect("");
     }
     store.set_enforcement_mode(PolicyEnforcementMode::PolicyOnly);
     runtime.set_auth_store(store);
-
     let run = |user: &str, sql: &str| {
         set_current_auth_identity(user.to_string(), Role::Write);
         let result = runtime.execute_query(sql);
@@ -2351,13 +2298,12 @@ fn where_subqueries_need_read_permission_on_the_inner_table() {
     ];
     for sql in std::iter::once(read).chain(statements.iter().map(String::as_str)) {
         let error = run("stock_only", sql).expect_err(sql).to_string();
-        assert!(error.contains("frozen"), "{sql}: {error}");
+        assert!(error.contains("frozen"));
     }
     assert_eq!(
         integers(&runtime, "SELECT id FROM stock WHERE amount = 10", "id"),
         [1, 2]
     );
-
     for sql in std::iter::once(read).chain(statements.iter().map(String::as_str)) {
         run("both_tables", sql).expect(sql);
     }

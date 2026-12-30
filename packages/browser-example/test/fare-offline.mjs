@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { chromium, firefox } from 'playwright'
 import { controlWorkerClock } from '../../browser/test/worker-clock.mjs'
-
 export async function verifyOfflineFares(root, disconnect) {
   const browser = process.env.REDDB_DOCS_TEST_BROWSER === 'firefox' ? firefox : chromium
   const lab = new URL('types/flight-fares/', root).href
@@ -24,7 +23,6 @@ export async function verifyOfflineFares(root, disconnect) {
     await first.waitForFunction(() => navigator.serviceWorker.controller?.scriptURL.endsWith('/fare-api-worker.js'), undefined, { timeout: 120000 })
     await context.close()
     context = undefined
-
     await disconnect(async () => {
       context = await browser.launchPersistentContext(profile, { headless: true, offline: true })
       const page = await context.newPage()

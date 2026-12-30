@@ -18,7 +18,6 @@ from harness.runner import (
     run_scenarios,
     select_scenarios,
 )
-
 __all__ = [
     "Cluster",
     "DEFAULT_LOCK_FILE",

@@ -47,7 +47,6 @@ pub(crate) fn runtime_query_json_with_metadata(
         entity_types,
         capabilities,
     );
-
     let mut object = Map::new();
     object.insert("ok".to_string(), JsonValue::Bool(true));
     object.insert("query".to_string(), JsonValue::String(result.query.clone()));
@@ -193,7 +192,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
     out: &mut W,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_quoted_string, write_u64};
-
     let records = crate::presentation::query_view::filter_query_records(
         &result.result.records,
         entity_types,
@@ -208,7 +206,6 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
         *need = true;
         Ok(())
     };
-
     if result.affected_rows > 0 {
         write_comma(out, &mut need_comma)?;
         out.write_str("\"affected_rows\":")?;
@@ -222,34 +219,28 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
     write_comma(out, &mut need_comma)?;
     out.write_str("\"capability\":")?;
     write_quoted_string(out, query_mode_capability_from_runtime_result(result))?;
-
     out.write_str(",\"descriptor\":")?;
     write_descriptor_json(&result.result, &records, schema, out)?;
-
     out.write_str(",\"engine\":")?;
     write_quoted_string(out, result.engine)?;
-
     if let Some(freshness) = metadata.and_then(|meta| meta.freshness.as_ref()) {
         out.write_str(",\"freshness\":")?;
         serde_json_to_json_value(freshness.to_json_value()).write_compact_to(out)?;
     }
     out.write_str(",\"mode\":")?;
     write_quoted_string(out, query_mode_name(result.mode))?;
-
     if let Some(notice) = result.notice.as_deref() {
         out.write_str(",\"notice\":")?;
         write_quoted_string(out, notice)?;
     }
     out.write_str(",\"ok\":true,\"query\":")?;
     write_quoted_string(out, &result.query)?;
-
     if let Some(range_trace) = metadata.and_then(|meta| meta.range_trace.as_ref()) {
         out.write_str(",\"range_trace\":")?;
         serde_json_to_json_value(range_trace.to_json_value()).write_compact_to(out)?;
     }
     out.write_str(",\"record_count\":")?;
     write_u64(out, records.len() as u64)?;
-
     out.write_str(",\"result\":")?;
     match rendered_ask(result, &records) {
         Some(ask) => unified_result_json_with_rendered_records(&result.result, vec![ask])
@@ -258,15 +249,12 @@ fn write_query_json<W: std::fmt::Write + ?Sized>(
     }
     out.write_str(",\"selection\":")?;
     write_search_selection_json(entity_types, capabilities, out)?;
-
     out.write_str(",\"statement\":")?;
     write_quoted_string(out, result.statement)?;
-
     if result.statement_type != "select" {
         out.write_str(",\"statement_type\":")?;
         write_quoted_string(out, result.statement_type)?;
     }
-
     out.write_str("}")
 }
 
@@ -306,13 +294,11 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
     out: &mut W,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::{write_quoted_string, write_u64};
-
     let mut rows = 0usize;
     let mut nodes = 0usize;
     let mut edges = 0usize;
     let mut paths = 0usize;
     let mut vector_matches = 0usize;
-
     for record in records {
         if schema.is_some() || record.iter_fields().next().is_some() {
             rows += 1;
@@ -322,11 +308,9 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
         paths += record.paths.len();
         vector_matches += record.vector_results.len();
     }
-
     let has_table = rows > 0 || !result.columns.is_empty();
     let has_graph = nodes > 0 || edges > 0 || paths > 0;
     let has_vector = vector_matches > 0;
-
     let result_kind = match (has_table, has_graph, has_vector) {
         (false, false, false) => "empty",
         (true, false, false) => "table",
@@ -364,14 +348,12 @@ fn write_descriptor_json<W: std::fmt::Write + ?Sized>(
     write_u64(out, rows as u64)?;
     out.write_str(",\"vector_matches\":")?;
     write_u64(out, vector_matches as u64)?;
-
     out.write_str("},\"has_graph\":")?;
     out.write_str(if has_graph { "true" } else { "false" })?;
     out.write_str(",\"has_metrics\":false,\"has_queue\":false,\"has_table\":")?;
     out.write_str(if has_table { "true" } else { "false" })?;
     out.write_str(",\"has_timeseries\":false,\"has_vector\":")?;
     out.write_str(if has_vector { "true" } else { "false" })?;
-
     out.write_str(",\"models_present\":[")?;
     let mut need_comma = false;
     for (present, label) in [
@@ -434,7 +416,6 @@ fn write_unified_result_json<W: std::fmt::Write + ?Sized>(
     sorted_columns.dedup();
     let layout =
         schema.map(|names| crate::query_payload_render::RecordLayout::new(names, &sorted_columns));
-
     out.write_str("],\"records\":[")?;
     for (idx, record) in records.iter().enumerate() {
         if idx > 0 {
@@ -458,7 +439,6 @@ fn write_query_stats_json<W: std::fmt::Write + ?Sized>(
     out: &mut W,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::write_u64;
-
     if stats.vector.is_some() {
         return query_stats_json(stats).write_compact_to(out);
     }
@@ -485,7 +465,6 @@ fn write_search_selection_json<W: std::fmt::Write + ?Sized>(
     out: &mut W,
 ) -> std::fmt::Result {
     use reddb_types::serde_json::write_quoted_string;
-
     let entity_types = entity_types.as_ref().filter(|value| !value.is_empty());
     let capabilities = capabilities.as_ref().filter(|value| !value.is_empty());
     let has_filter = entity_types.is_some() || capabilities.is_some();
@@ -534,7 +513,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
     let mut edges = 0usize;
     let mut paths = 0usize;
     let mut vector_matches = 0usize;
-
     for record in records {
         if record.iter_fields().next().is_some() {
             rows += 1;
@@ -544,14 +522,12 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
         paths += record.paths.len();
         vector_matches += record.vector_results.len();
     }
-
     let has_table = rows > 0 || !result.columns.is_empty();
     let has_graph = nodes > 0 || edges > 0 || paths > 0;
     let has_vector = vector_matches > 0;
     let has_queue = false;
     let has_timeseries = false;
     let has_metrics = false;
-
     let mut models_present: Vec<&'static str> = Vec::new();
     if has_table {
         models_present.push("table");
@@ -562,7 +538,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
     if has_vector {
         models_present.push("vector");
     }
-
     let result_kind = match (has_table, has_graph, has_vector) {
         (false, false, false) => "empty",
         (true, false, false) => "table",
@@ -589,7 +564,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
             hints
         }
     };
-
     let mut counts = Map::new();
     counts.insert("rows".to_string(), JsonValue::Number(rows as f64));
     counts.insert("nodes".to_string(), JsonValue::Number(nodes as f64));
@@ -599,7 +573,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
         "vector_matches".to_string(),
         JsonValue::Number(vector_matches as f64),
     );
-
     let mut object = Map::new();
     object.insert(
         "result_kind".to_string(),
@@ -637,7 +610,6 @@ pub(crate) fn descriptor_json(result: &UnifiedResult, records: &[UnifiedRecord])
         "columns".to_string(),
         JsonValue::Array(descriptor_columns_json(&result.columns, records)),
     );
-
     JsonValue::Object(object)
 }
 
@@ -850,7 +822,6 @@ pub(crate) fn query_stats_json(stats: &QueryStats) -> JsonValue {
                 .as_ref()
                 .map_or(JsonValue::Null, |reason| JsonValue::String(reason.clone())),
         );
-
         metrics.insert("cache_hit".to_string(), JsonValue::Bool(vector.cache_hit));
         metrics.insert(
             "access_path".to_string(),
@@ -901,7 +872,6 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
         "cross_ref_count".to_string(),
         crate::presentation::catalog_json::count_json(stats.store.cross_ref_count),
     );
-
     let mut object = Map::new();
     object.insert(
         "active_connections".to_string(),
@@ -921,7 +891,6 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
         JsonValue::Number(stats.started_at_unix_ms as f64),
     );
     object.insert("store".to_string(), JsonValue::Object(store));
-
     let blob = stats.result_blob_cache;
     let mut result_blob_cache = Map::new();
     result_blob_cache.insert("hits".to_string(), JsonValue::Number(blob.hits() as f64));
@@ -961,7 +930,6 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
         "result_blob_cache".to_string(),
         JsonValue::Object(result_blob_cache),
     );
-
     let kv = stats.kv;
     let mut kv_object = Map::new();
     kv_object.insert("puts".to_string(), JsonValue::Number(kv.puts as f64));
@@ -989,7 +957,6 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
         JsonValue::Number(kv.watch_drops as f64),
     );
     object.insert("kv".to_string(), JsonValue::Object(kv_object));
-
     let mut system = Map::new();
     system.insert(
         "pid".to_string(),
@@ -1017,7 +984,6 @@ pub(crate) fn runtime_stats_json(stats: &RuntimeStats) -> JsonValue {
         JsonValue::String(stats.system.hostname.clone()),
     );
     object.insert("system".to_string(), JsonValue::Object(system));
-
     JsonValue::Object(object)
 }
 
@@ -1088,7 +1054,6 @@ fn is_any_table_query(query: &str) -> bool {
     let Ok(expr) = reddb_rql::modes::parse_multi(query) else {
         return false;
     };
-
     match expr {
         QueryExpr::Table(table) => is_universal_table_source(&table.table),
         QueryExpr::Join(_) => true,
@@ -1111,19 +1076,15 @@ mod descriptor_tests {
     use reddb_types::types::Value as StorageValue;
     use std::collections::HashMap;
     use std::sync::Arc;
-
     fn arc_schema(cols: &[&str]) -> Arc<Vec<Arc<str>>> {
         Arc::new(cols.iter().map(|c| Arc::from(*c)).collect())
     }
-
     fn descriptor(result: &UnifiedResult) -> JsonValue {
         descriptor_json(result, &result.records)
     }
-
     fn as_kind(d: &JsonValue) -> &str {
         d.get("result_kind").and_then(JsonValue::as_str).unwrap()
     }
-
     fn as_models(d: &JsonValue) -> Vec<String> {
         d.get("models_present")
             .and_then(JsonValue::as_array)
@@ -1132,18 +1093,15 @@ mod descriptor_tests {
             .map(|v| v.as_str().unwrap().to_string())
             .collect()
     }
-
     fn as_count(d: &JsonValue, key: &str) -> f64 {
         d.get("counts_by_kind")
             .and_then(|c| c.get(key))
             .and_then(JsonValue::as_f64)
             .unwrap()
     }
-
     fn as_bool(d: &JsonValue, key: &str) -> bool {
         d.get(key).and_then(JsonValue::as_bool).unwrap()
     }
-
     #[test]
     fn descriptor_table_only_classifies_table_with_typed_columns() {
         let schema = arc_schema(&["id", "name", "active"]);
@@ -1158,7 +1116,6 @@ mod descriptor_tests {
         let mut result =
             UnifiedResult::with_columns(vec!["id".into(), "name".into(), "active".into()]);
         result.push(rec);
-
         let d = descriptor(&result);
         assert_eq!(as_kind(&d), "table");
         assert_eq!(as_models(&d), vec!["table"]);
@@ -1171,7 +1128,6 @@ mod descriptor_tests {
         assert!(!as_bool(&d, "has_queue"));
         assert!(!as_bool(&d, "has_timeseries"));
         assert!(!as_bool(&d, "has_metrics"));
-
         let cols = d.get("columns").and_then(JsonValue::as_array).unwrap();
         let types: Vec<(&str, &str, bool)> = cols
             .iter()
@@ -1192,7 +1148,6 @@ mod descriptor_tests {
             ]
         );
     }
-
     #[test]
     fn descriptor_document_json_record_is_a_table_with_object_column() {
         let schema = arc_schema(&["id", "payload"]);
@@ -1205,7 +1160,6 @@ mod descriptor_tests {
         );
         let mut result = UnifiedResult::with_columns(vec!["id".into(), "payload".into()]);
         result.push(rec);
-
         let d = descriptor(&result);
         assert_eq!(as_kind(&d), "table");
         let cols = d.get("columns").and_then(JsonValue::as_array).unwrap();
@@ -1218,7 +1172,6 @@ mod descriptor_tests {
             "object"
         );
     }
-
     #[test]
     fn descriptor_graph_only_classifies_graph_and_counts_topology() {
         let mut rec = UnifiedRecord::new();
@@ -1235,10 +1188,8 @@ mod descriptor_tests {
         rec.paths.push(
             GraphPath::start("n1").extend(MatchedEdge::from_tuple("n1", "knows", "n2", 1.0), "n2"),
         );
-
         let mut result = UnifiedResult::empty();
         result.push(rec);
-
         let d = descriptor(&result);
         assert_eq!(as_kind(&d), "graph");
         assert_eq!(as_models(&d), vec!["graph"]);
@@ -1249,14 +1200,12 @@ mod descriptor_tests {
         assert!(as_bool(&d, "has_graph"));
         assert!(!as_bool(&d, "has_table"));
         assert!(!as_bool(&d, "has_vector"));
-
         let hints = d
             .get("renderer_hints")
             .and_then(JsonValue::as_array)
             .unwrap();
         assert_eq!(hints[0].as_str(), Some("graph"));
     }
-
     #[test]
     fn descriptor_vector_only_classifies_vector_and_counts_matches() {
         let mut rec = UnifiedRecord::new();
@@ -1266,7 +1215,6 @@ mod descriptor_tests {
             .push(VectorSearchResult::new(2, "embeddings", 0.2));
         let mut result = UnifiedResult::empty();
         result.push(rec);
-
         let d = descriptor(&result);
         assert_eq!(as_kind(&d), "vector");
         assert_eq!(as_models(&d), vec!["vector"]);
@@ -1275,7 +1223,6 @@ mod descriptor_tests {
         assert!(!as_bool(&d, "has_graph"));
         assert!(!as_bool(&d, "has_table"));
     }
-
     #[test]
     fn descriptor_queue_shape_is_absent_from_query_envelope() {
         let result = UnifiedResult::empty();
@@ -1283,7 +1230,6 @@ mod descriptor_tests {
         assert!(!as_bool(&d, "has_queue"));
         assert_eq!(as_kind(&d), "empty");
     }
-
     #[test]
     fn descriptor_timeseries_metrics_shape_is_absent_from_query_envelope() {
         let schema = arc_schema(&["ts", "value"]);
@@ -1296,7 +1242,6 @@ mod descriptor_tests {
         );
         let mut result = UnifiedResult::with_columns(vec!["ts".into(), "value".into()]);
         result.push(rec);
-
         let d = descriptor(&result);
         assert!(!as_bool(&d, "has_timeseries"));
         assert!(!as_bool(&d, "has_metrics"));
@@ -1311,7 +1256,6 @@ mod descriptor_tests {
             "timestamp"
         );
     }
-
     #[test]
     fn descriptor_mixed_multimodel_lists_each_present_model() {
         let schema = arc_schema(&["id"]);
@@ -1327,10 +1271,8 @@ mod descriptor_tests {
         );
         rec.vector_results
             .push(VectorSearchResult::new(11, "embeds", 0.05));
-
         let mut result = UnifiedResult::with_columns(vec!["id".into()]);
         result.push(rec);
-
         let d = descriptor(&result);
         assert_eq!(as_kind(&d), "mixed");
         let models = as_models(&d);
@@ -1340,21 +1282,18 @@ mod descriptor_tests {
         assert!(as_bool(&d, "has_table"));
         assert!(as_bool(&d, "has_graph"));
         assert!(as_bool(&d, "has_vector"));
-
         let hints = d
             .get("renderer_hints")
             .and_then(JsonValue::as_array)
             .unwrap();
-        assert!(hints.len() >= 2, "expected multiple hints, got {hints:?}");
+        assert!(hints.len() >= 2);
     }
-
     #[test]
     fn descriptor_column_with_only_nulls_is_unknown_nullable() {
         let schema = arc_schema(&["mystery"]);
         let rec = UnifiedRecord::with_schema(schema, vec![StorageValue::Null]);
         let mut result = UnifiedResult::with_columns(vec!["mystery".into()]);
         result.push(rec);
-
         let d = descriptor(&result);
         let cols = d.get("columns").and_then(JsonValue::as_array).unwrap();
         let entry = &cols[0];
@@ -1364,30 +1303,22 @@ mod descriptor_tests {
         );
         assert!(entry.get("nullable").and_then(JsonValue::as_bool).unwrap());
     }
-
     #[test]
     fn descriptor_preserves_existing_query_response_shape() {
         use crate::runtime::RuntimeQueryResult;
         use reddb_rql::modes::QueryMode;
-
         let mut unified = UnifiedResult::with_columns(vec!["x".into()]);
         unified.push(UnifiedRecord::with_schema(
             arc_schema(&["x"]),
             vec![StorageValue::Integer(1)],
         ));
-
-        let runtime_result = RuntimeQueryResult {
-            query: "SELECT x FROM t".to_string(),
-            mode: QueryMode::Sql,
-            statement: "select",
-            engine: "test",
-            result: unified,
-            affected_rows: 0,
-            statement_type: "select",
-            bookmark: None,
-            notice: None,
-        };
-
+        let runtime_result = RuntimeQueryResult::select(
+            "SELECT x FROM t".to_string(),
+            QueryMode::Sql,
+            "select",
+            "test",
+            unified,
+        );
         let json = runtime_query_json(&runtime_result, &None, &None);
         let obj = json.as_object().unwrap();
         for key in [
@@ -1402,10 +1333,9 @@ mod descriptor_tests {
             "selection",
             "descriptor",
         ] {
-            assert!(obj.contains_key(key), "missing key {key} in {obj:?}");
+            assert!(obj.contains_key(key));
         }
     }
-
     #[test]
     fn http_query_json_preserves_columnar_and_irregular_records() {
         #[derive(Default)]
@@ -1416,7 +1346,6 @@ mod descriptor_tests {
                 Ok(())
             }
         }
-
         let check = |result: &RuntimeQueryResult, types: Option<Vec<String>>| {
             let mut expected = Fragments::default();
             write_runtime_query_json(result, &types, &None, &mut expected).unwrap();
@@ -1478,7 +1407,6 @@ mod descriptor_tests {
         }
         check(&result, None);
     }
-
     #[test]
     fn streaming_runtime_query_json_matches_dom_encoder_byte_for_byte() {
         use crate::runtime::RuntimeQueryResult;
@@ -1505,7 +1433,6 @@ mod descriptor_tests {
         );
         rec1.vector_results
             .push(VectorSearchResult::new(7, "docs", 0.25));
-
         let rec2 = UnifiedRecord::with_schema(
             schema,
             vec![
@@ -1516,7 +1443,6 @@ mod descriptor_tests {
                 StorageValue::UnsignedInteger(100),
             ],
         );
-
         let mut unified = UnifiedResult::with_columns(vec![
             "z_text".into(),
             "a_num".into(),
@@ -1527,27 +1453,24 @@ mod descriptor_tests {
         unified.push(rec2);
         unified.stats.rows_scanned = 2;
         unified.stats.exec_time_us = 123;
-
         let runtime_result = RuntimeQueryResult {
-            query: "SELECT z_text, a_num, m_float, b_null FROM items".to_string(),
+            query: "SELECT z_text, a_num, m_float, b_null FROM items".into(),
             mode: QueryMode::Sql,
             statement: "select",
             engine: "unified",
             result: unified,
             affected_rows: 2,
             statement_type: "update",
-            bookmark: Some("lsn:42".to_string()),
-            notice: Some("ok".to_string()),
+            bookmark: Some("lsn:42".into()),
+            notice: Some("ok".into()),
         };
-
         let entity_types = Some(vec!["table".to_string()]);
         let capabilities = None;
-
         let expected =
             runtime_query_json(&runtime_result, &entity_types, &capabilities).to_string_compact();
         let mut streamed = String::new();
         write_runtime_query_json(&runtime_result, &entity_types, &capabilities, &mut streamed)
-            .expect("streamed JSON writes cleanly");
+            .expect("");
         assert_eq!(streamed, expected);
         let mut empty_any = runtime_result;
         empty_any.query = "SELECT * FROM any LIMIT 5".to_string();
@@ -1557,12 +1480,10 @@ mod descriptor_tests {
         empty_any.notice = None;
         let expected_any = runtime_query_json(&empty_any, &None, &None).to_string_compact();
         let mut streamed_any = String::new();
-        write_runtime_query_json(&empty_any, &None, &None, &mut streamed_any)
-            .expect("streamed universal JSON writes cleanly");
+        write_runtime_query_json(&empty_any, &None, &None, &mut streamed_any).expect("");
         assert_eq!(streamed_any, expected_any);
         assert!(streamed_any.contains("\"capability\":\"multi\""));
     }
-
     #[test]
     fn query_envelope_metadata_none_and_empty_match_default_byte_for_byte() {
         let mut result = RuntimeQueryResult::ok_records(
@@ -1573,15 +1494,13 @@ mod descriptor_tests {
         );
         result.bookmark = Some("rbm2:test".to_string());
         let empty = QueryEnvelopeMetadata::default();
-
         let base_dom = runtime_query_json(&result, &None, &None).to_string_compact();
         let none_dom =
             runtime_query_json_with_metadata(&result, &None, &None, None).to_string_compact();
         let empty_dom = runtime_query_json_with_metadata(&result, &None, &None, Some(&empty))
             .to_string_compact();
-
         let mut base_stream = String::new();
-        write_runtime_query_json(&result, &None, &None, &mut base_stream).expect("base stream");
+        write_runtime_query_json(&result, &None, &None, &mut base_stream).expect("");
         let mut empty_stream = String::new();
         write_runtime_query_json_with_metadata(
             &result,
@@ -1590,7 +1509,7 @@ mod descriptor_tests {
             Some(&empty),
             &mut empty_stream,
         )
-        .expect("empty metadata stream");
+        .expect("");
         let mut http_empty_stream = String::new();
         write_http_query_json_with_metadata(
             &result,
@@ -1599,8 +1518,7 @@ mod descriptor_tests {
             Some(&empty),
             &mut http_empty_stream,
         )
-        .expect("http empty metadata stream");
-
+        .expect("");
         assert_eq!(base_dom, none_dom);
         assert_eq!(base_dom, empty_dom);
         assert_eq!(base_dom, base_stream);
@@ -1609,7 +1527,6 @@ mod descriptor_tests {
         assert!(!base_dom.contains("\"range_trace\""));
         assert!(!base_dom.contains("\"freshness\""));
     }
-
     #[test]
     fn query_envelope_metadata_serializes_freshness_and_range_trace_deterministically() {
         use crate::cluster::range_trace::{QueryRangeTrace, RangeTouch, RangeTouchKind};
@@ -1617,32 +1534,29 @@ mod descriptor_tests {
             build_scatter_report, OmittedPartition, RegionFreshnessStatus,
         };
         use std::collections::BTreeMap;
-
         let result = RuntimeQueryResult::ok_records(
             "SELECT id FROM orders WHERE region = 'eu'".to_string(),
             vec!["id".to_string()],
             vec![vec![("id".to_string(), StorageValue::Integer(1))]],
             "select",
         );
-
         let mut trace = QueryRangeTrace::new();
         trace.record(RangeTouch {
-            collection: "orders".to_string(),
-            logical_partition_id: Some("eu:3600".to_string()),
+            collection: "orders".into(),
+            logical_partition_id: Some("eu:3600".into()),
             range_id: u64::MAX,
-            owner_id: "eu-1".to_string(),
+            owner_id: "eu-1".into(),
             ownership_epoch: 5,
             kind: RangeTouchKind::PrunedScan,
         });
         trace.record(RangeTouch {
-            collection: "orders".to_string(),
+            collection: "orders".into(),
             logical_partition_id: None,
             range_id: 7,
-            owner_id: "us-1".to_string(),
+            owner_id: "us-1".into(),
             ownership_epoch: 2,
             kind: RangeTouchKind::ScatterRead,
         });
-
         let mut regions = BTreeMap::new();
         regions.insert(
             "us-east".to_string(),
@@ -1653,50 +1567,40 @@ mod descriptor_tests {
             },
         );
         let omitted = vec![OmittedPartition {
-            collection: "orders".to_string(),
+            collection: "orders".into(),
             range_id: 99,
-            region: "eu-west".to_string(),
-            reason: "region_unreachable".to_string(),
+            region: "eu-west".into(),
+            reason: "region_unreachable".into(),
         }];
-        let freshness = build_scatter_report(true, 17, regions, omitted)
-            .expect("opt-in partial report succeeds");
-
+        let freshness = build_scatter_report(true, 17, regions, omitted).expect("");
         let both = QueryEnvelopeMetadata {
             range_trace: Some(trace.clone()),
             freshness: Some(freshness.clone()),
         };
-
         let expected = runtime_query_json_with_metadata(&result, &None, &None, Some(&both))
             .to_string_compact();
         let mut streamed = String::new();
         write_runtime_query_json_with_metadata(&result, &None, &None, Some(&both), &mut streamed)
-            .expect("streamed with metadata");
+            .expect("");
         let mut http_streamed = String::new();
         write_http_query_json_with_metadata(&result, &None, &None, Some(&both), &mut http_streamed)
-            .expect("http streamed with metadata");
-
+            .expect("");
         assert_eq!(streamed, expected);
         assert_eq!(http_streamed, expected);
-
-        let engine_pos = expected.find("\"engine\":").expect("engine key");
-        let freshness_pos = expected.find("\"freshness\":").expect("freshness key");
-        let mode_pos = expected.find("\"mode\":").expect("mode key");
+        let engine_pos = expected.find("\"engine\":").expect("");
+        let freshness_pos = expected.find("\"freshness\":").expect("");
+        let mode_pos = expected.find("\"mode\":").expect("");
         assert!(engine_pos < freshness_pos && freshness_pos < mode_pos);
-
-        let query_pos = expected.find("\"query\":").expect("query key");
-        let trace_pos = expected.find("\"range_trace\":").expect("range_trace key");
-        let count_pos = expected
-            .find("\"record_count\":")
-            .expect("record_count key");
+        let query_pos = expected.find("\"query\":").expect("");
+        let trace_pos = expected.find("\"range_trace\":").expect("");
+        let count_pos = expected.find("\"record_count\":").expect("");
         assert!(query_pos < trace_pos && trace_pos < count_pos);
-
         assert!(expected.contains("18446744073709551615"));
-
-        let parsed = crate::json::from_str::<JsonValue>(&expected).expect("valid JSON envelope");
+        let parsed = crate::json::from_str::<JsonValue>(&expected).expect("");
         let freshness_obj = parsed
             .get("freshness")
             .and_then(JsonValue::as_object)
-            .expect("freshness object");
+            .expect("");
         assert_eq!(
             freshness_obj
                 .get("completeness")
@@ -1713,17 +1617,16 @@ mod descriptor_tests {
             .get("regions")
             .and_then(|v| v.get("eu-west"))
             .and_then(JsonValue::as_object)
-            .expect("eu-west region status");
+            .expect("");
         assert_eq!(
             eu_region.get("status").and_then(JsonValue::as_str),
             Some("missing")
         );
         assert!(!eu_region.contains_key("applied_lsn"));
-
         let trace_obj = parsed
             .get("range_trace")
             .and_then(JsonValue::as_object)
-            .expect("range_trace object");
+            .expect("");
         assert_eq!(
             trace_obj.get("has_scatter").and_then(JsonValue::as_bool),
             Some(true)
@@ -1752,7 +1655,7 @@ mod descriptor_tests {
                 Some(&partial_meta),
                 &mut writer_out,
             )
-            .expect("partial metadata stream");
+            .expect("");
             assert_eq!(writer_out, dom);
         }
     }

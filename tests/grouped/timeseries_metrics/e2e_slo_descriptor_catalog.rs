@@ -9,14 +9,14 @@ use support::{checkpoint_and_reopen, PersistentDbPath};
 fn float(row: &reddb::storage::query::UnifiedRecord, field: &str) -> f64 {
     match row.get(field) {
         Some(Value::Float(value)) => *value,
-        other => panic!("expected {field} float, got {other:?}"),
+        other => panic!("{field} {other:?}"),
     }
 }
 
 fn integer(row: &reddb::storage::query::UnifiedRecord, field: &str) -> i64 {
     match row.get(field) {
         Some(Value::Integer(value)) => *value,
-        other => panic!("expected {field} integer, got {other:?}"),
+        other => panic!("{field} {other:?}"),
     }
 }
 
@@ -24,7 +24,6 @@ fn integer(row: &reddb::storage::query::UnifiedRecord, field: &str) -> i64 {
 fn create_slo_descriptor_persists_and_reads_from_catalog() {
     let path = PersistentDbPath::new("slo_descriptor_catalog");
     let rt = path.open_runtime();
-
     exec(
         &rt,
         "CREATE METRIC infra.api.success_ratio TYPE ratio ROLE sli",
@@ -33,7 +32,6 @@ fn create_slo_descriptor_persists_and_reads_from_catalog() {
         &rt,
         "CREATE SLO infra.api.availability ON infra.api.success_ratio TARGET 0.999 WINDOW 30 DAYS",
     );
-
     let listed = exec(
         &rt,
         "SELECT path, metric, target, window_ms FROM red.analytics.slos \
@@ -67,14 +65,8 @@ fn create_slo_descriptor_rejects_unknown_metric() {
             "CREATE SLO infra.api.availability ON infra.api.missing TARGET 0.99 WINDOW 7 DAYS",
         )
         .to_string();
-    assert!(
-        err.contains("does not exist"),
-        "expected 'does not exist' error, got {err}"
-    );
-    assert!(
-        err.contains("infra.api.missing"),
-        "expected error to name the missing metric, got {err}"
-    );
+    assert!(err.contains("does not exist"));
+    assert!(err.contains("infra.api.missing"));
 }
 
 #[test]
@@ -87,21 +79,14 @@ fn create_slo_descriptor_rejects_non_sli_metric() {
     let err = rt
         .exec_err("CREATE SLO infra.api.qps_slo ON infra.api.qps TARGET 0.99 WINDOW 7 DAYS")
         .to_string();
-    assert!(
-        err.contains("expected 'sli'"),
-        "expected role validation error, got {err}"
-    );
-    assert!(
-        err.contains("operational"),
-        "expected error to surface the current role, got {err}"
-    );
+    assert!(err.contains("expected 'sli'"));
+    assert!(err.contains("operational"));
 }
 
 #[test]
 fn create_slo_descriptor_rejects_invalid_target() {
     let rt = runtime();
     exec(&rt, "CREATE METRIC infra.api.success TYPE ratio ROLE sli");
-
     for (sql, label) in [
         (
             "CREATE SLO a.b ON infra.api.success TARGET 0 WINDOW 7 DAYS",
@@ -115,12 +100,9 @@ fn create_slo_descriptor_rejects_invalid_target() {
         let err = rt
             .execute_query(sql)
             .err()
-            .unwrap_or_else(|| panic!("{label} should have failed"))
+            .unwrap_or_else(|| panic!("{label}"))
             .to_string();
-        assert!(
-            err.contains("invalid SLO target"),
-            "{label}: expected 'invalid SLO target' error, got {err}"
-        );
+        assert!(err.contains("invalid SLO target"));
     }
 }
 
@@ -137,10 +119,7 @@ fn create_slo_descriptor_rejects_duplicate_path() {
             "CREATE SLO infra.api.availability ON infra.api.success TARGET 0.95 WINDOW 7 DAYS",
         )
         .to_string();
-    assert!(
-        err.contains("already exists"),
-        "expected 'already exists' error, got {err}"
-    );
+    assert!(err.contains("already exists"));
 }
 
 #[test]
@@ -150,8 +129,5 @@ fn create_slo_descriptor_rejects_invalid_path_shape() {
     let err = rt
         .exec_err("CREATE SLO availability ON infra.api.success TARGET 0.99 WINDOW 7 DAYS")
         .to_string();
-    assert!(
-        err.contains("SLO descriptor"),
-        "expected SLO path validation error, got {err}"
-    );
+    assert!(err.contains("SLO descriptor"));
 }

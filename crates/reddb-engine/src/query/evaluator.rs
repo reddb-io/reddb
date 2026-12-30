@@ -1,3 +1,5 @@
+use crate::query::runtime::field_resolution::DocumentSource;
+use reddb_rql::ast::QueryExpr;
 use std::sync::Arc;
 
 use super::runtime::text::{regex_is_match, RegexCache};
@@ -11,25 +13,19 @@ use reddb_types::rounding::OUT_OF_RANGE;
 use reddb_types::{DataType, Value};
 
 pub trait Row {
-    fn document_source(
-        &self,
-    ) -> Option<crate::query::runtime::field_resolution::DocumentSource<'_>> {
+    fn document_source(&self) -> Option<DocumentSource<'_>> {
         None
     }
-
     fn get(&self, field: &FieldRef) -> Option<Value>;
-
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         Ok(self.get(field))
     }
-
     fn regex_cache(&self) -> Option<&RegexCache> {
         None
     }
-
     fn evaluate_exists(
         &self,
-        _query: &reddb_rql::ast::QueryExpr,
+        _query: &QueryExpr,
         _parameters: &[Value],
     ) -> Result<bool, EvalError> {
         Err(EvalError::ExistsFailed(
@@ -116,7 +112,6 @@ impl EvalError {
                 | Self::RegexArgumentType
         )
     }
-
     pub fn without_value(&self) -> String {
         match self {
             Self::ImplicitCastFailed { from, to, .. } => {
@@ -311,13 +306,14 @@ fn eval_binary(
                 }
                 _ => array,
             };
-            if !matches!(array, Value::Null | Value::Array(_)) {
-                return Err(EvalError::OperatorMismatch {
+            crate::bail_if!(
+                !matches!(array, Value::Null | Value::Array(_)),
+                EvalError::OperatorMismatch {
                     op,
                     lhs: l.data_type(),
                     rhs: array.data_type(),
-                });
-            }
+                }
+            );
             let result = super::runtime::values::equal_any(&l, &array, |left, right| {
                 refuse_unnamed_variant(left, right)?;
                 Ok::<_, EvalError>(super::runtime::values::runtime_values_equal(left, right))
@@ -326,13 +322,11 @@ fn eval_binary(
         }
     }
     let mut r = evaluate_with_literal_decoder(rhs, row, decode_literal)?;
-
     match op {
         BinOp::And => return three_valued_and(&l, &r),
         BinOp::Or => return three_valued_or(&l, &r),
         _ => {}
     }
-
     if l.is_null() || r.is_null() {
         if op.is_distinctness_comparison() {
             let both_null = l.is_null() && r.is_null();
@@ -363,7 +357,6 @@ fn eval_binary(
             }));
         }
     }
-
     if let Some(result) = whole_number_arith(op, &l, &r) {
         return result;
     }
@@ -371,7 +364,6 @@ fn eval_binary(
         prepare_concat_operand(&mut l);
         prepare_concat_operand(&mut r);
     }
-
     let lhs_dt = l.data_type();
     let rhs_dt = r.data_type();
     let (entry, coercions) =
@@ -380,7 +372,6 @@ fn eval_binary(
             lhs: lhs_dt,
             rhs: rhs_dt,
         })?;
-
     let l = match coercions.at(0) {
         Some(target) => apply_implicit_cast(&l, lhs_dt, target)?,
         None => l,
@@ -389,7 +380,6 @@ fn eval_binary(
         Some(target) => apply_implicit_cast(&r, rhs_dt, target)?,
         None => r,
     };
-
     dispatch_binop(op, entry, l, r)
 }
 
@@ -557,9 +547,7 @@ fn arith_div(entry: &OperatorEntry, l: Value, r: Value) -> Result<Value, EvalErr
             .expect("integer division overload must have signed integer operands"),
         DataType::Float => {
             let denom = as_f64(&r);
-            if denom == 0.0 {
-                return Err(EvalError::DivisionByZero);
-            }
+            crate::bail_if!(denom == 0.0, EvalError::DivisionByZero);
             checked_float_binop(BinOp::Div, as_f64(&l) / denom)
         }
         other => Err(EvalError::OperatorMismatch {
@@ -635,7 +623,7 @@ fn checked_float_binop(op: BinOp, value: f64) -> Result<Value, EvalError> {
     } else {
         Err(EvalError::InvalidNumericResult {
             function: format!("{op:?}"),
-            reason: "result is NaN or infinite".to_string(),
+            reason: "result is NaN or infinite".into(),
         })
     }
 }
@@ -776,7 +764,7 @@ fn eval_cast(
             EvalError::CastFailed {
                 from: src,
                 to: target,
-                reason: "numeric overflow".to_string(),
+                reason: "numeric overflow".into(),
             }
         });
     }
@@ -796,29 +784,21 @@ impl Row for DocumentInputRow<'_> {
     fn document_source(&self) -> Option<super::runtime::field_resolution::DocumentSource<'_>> {
         Some(self.source)
     }
-
     fn get(&self, field: &FieldRef) -> Option<Value> {
         self.row
             .get(field)
             .map(|value| super::runtime::sql_json::document_input(self.source, field, value))
     }
-
     fn try_get(&self, field: &FieldRef) -> Result<Option<Value>, EvalError> {
         Ok(self
             .row
             .try_get(field)?
             .map(|value| super::runtime::sql_json::document_input(self.source, field, value)))
     }
-
     fn regex_cache(&self) -> Option<&RegexCache> {
         self.row.regex_cache()
     }
-
-    fn evaluate_exists(
-        &self,
-        query: &reddb_rql::ast::QueryExpr,
-        parameters: &[Value],
-    ) -> Result<bool, EvalError> {
+    fn evaluate_exists(&self, query: &QueryExpr, parameters: &[Value]) -> Result<bool, EvalError> {
         self.row.evaluate_exists(query, parameters)
     }
 }
@@ -843,11 +823,10 @@ fn eval_function(
             .evaluate_exists(&query.query, &parameters)
             .map(Value::Boolean);
     }
-    if name.eq_ignore_ascii_case("CRON_OCCURRENCES") {
-        return Err(EvalError::CronFailed(
-            "cron_occurrences requires a top-level SELECT projection".into(),
-        ));
-    }
+    crate::bail_if!(
+        name.eq_ignore_ascii_case("CRON_OCCURRENCES"),
+        EvalError::CronFailed("cron_occurrences requires a top-level SELECT projection".into(),)
+    );
     if name.eq_ignore_ascii_case("COALESCE") {
         for arg in args {
             let v = evaluate_with_literal_decoder(arg, row, decode_literal)?;
@@ -857,7 +836,6 @@ fn eval_function(
         }
         return Ok(Value::Null);
     }
-
     let sql_name = name.to_ascii_uppercase();
     let document_row;
     let source = row.document_source();
@@ -1002,7 +980,6 @@ fn eval_function(
     {
         return Ok(Value::Null);
     }
-
     let (entry, coercions) =
         coercion_spine::resolve_function(name, &arg_types).ok_or_else(|| {
             EvalError::UnknownFunction {
@@ -1023,7 +1000,6 @@ fn eval_function(
     if !entry.variadic && coerced.iter().any(|v| v.is_null()) {
         return Ok(Value::Null);
     }
-
     dispatch_function(entry.name, &coerced)
 }
 
@@ -1127,65 +1103,45 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
             }),
         },
         "SQRT" => unary_math(name, args, |x| {
-            if x < 0.0 {
-                return Err("input must be greater than or equal to zero");
-            }
+            crate::bail_if!(x < 0.0, "input must be greater than or equal to zero");
             Ok(x.sqrt())
         }),
         "POWER" | "POW" => binary_math(name, args, |base, exp| Ok(base.powf(exp))),
         "EXP" => unary_math(name, args, |x| Ok(x.exp())),
         "LN" => unary_math(name, args, |x| {
-            if x <= 0.0 {
-                return Err("input must be greater than zero");
-            }
+            crate::bail_if!(x <= 0.0, "input must be greater than zero");
             Ok(x.ln())
         }),
         "LOG" if args.len() == 1 => unary_math(name, args, |x| {
-            if x <= 0.0 {
-                return Err("input must be greater than zero");
-            }
+            crate::bail_if!(x <= 0.0, "input must be greater than zero");
             Ok(x.log10())
         }),
         "LOG" => binary_math(name, args, |base, x| {
-            if base <= 0.0 {
-                return Err("base must be greater than zero");
-            }
-            if base == 1.0 {
-                return Err("base must not equal one");
-            }
-            if x <= 0.0 {
-                return Err("input must be greater than zero");
-            }
+            crate::bail_if!(base <= 0.0, "base must be greater than zero");
+            crate::bail_if!(base == 1.0, "base must not equal one");
+            crate::bail_if!(x <= 0.0, "input must be greater than zero");
             Ok(x.log(base))
         }),
         "LOG10" => unary_math(name, args, |x| {
-            if x <= 0.0 {
-                return Err("input must be greater than zero");
-            }
+            crate::bail_if!(x <= 0.0, "input must be greater than zero");
             Ok(x.log10())
         }),
         "SIN" => unary_math(name, args, |x| Ok(x.sin())),
         "COS" => unary_math(name, args, |x| Ok(x.cos())),
         "TAN" => unary_math(name, args, |x| Ok(x.tan())),
         "ASIN" | "ARCSIN" => unary_math(name, args, |x| {
-            if !(-1.0..=1.0).contains(&x) {
-                return Err("input must be between -1 and 1");
-            }
+            crate::bail_if!(!(-1.0..=1.0).contains(&x), "input must be between -1 and 1");
             Ok(x.asin())
         }),
         "ACOS" | "ARCCOS" => unary_math(name, args, |x| {
-            if !(-1.0..=1.0).contains(&x) {
-                return Err("input must be between -1 and 1");
-            }
+            crate::bail_if!(!(-1.0..=1.0).contains(&x), "input must be between -1 and 1");
             Ok(x.acos())
         }),
         "ATAN" | "ARCTAN" => unary_math(name, args, |x| Ok(x.atan())),
         "ATAN2" => binary_math(name, args, |y, x| Ok(y.atan2(x))),
         "COT" => unary_math(name, args, |x| {
             let tan = x.tan();
-            if tan == 0.0 {
-                return Err("input must not produce zero tangent");
-            }
+            crate::bail_if!(tan == 0.0, "input must not produce zero tangent");
             Ok(1.0 / tan)
         }),
         "DEGREES" => unary_math(name, args, |x| Ok(x.to_degrees())),
@@ -1236,13 +1192,13 @@ fn dispatch_function(name: &str, args: &[Value]) -> Result<Value, EvalError> {
 }
 
 fn trim_function(name: &str, args: &[Value], left: bool, right: bool) -> Result<Value, EvalError> {
-    if args.len() != 1 {
-        return Err(EvalError::UnknownFunction {
+    crate::bail_if!(
+        args.len() != 1,
+        EvalError::UnknownFunction {
             name: name.to_string(),
             args: args.iter().map(|v| v.data_type()).collect(),
-        });
-    }
-
+        }
+    );
     match &args[0] {
         Value::Text(s) => {
             let trimmed = match (left, right) {
@@ -1307,7 +1263,7 @@ fn checked_math_result(name: &str, value: f64) -> Result<Value, EvalError> {
     } else {
         Err(EvalError::InvalidNumericResult {
             function: name.to_string(),
-            reason: "result is NaN or infinite".to_string(),
+            reason: "result is NaN or infinite".into(),
         })
     }
 }
@@ -1325,7 +1281,6 @@ fn json_extract_value(input: &Value, path: &Value, as_text: bool) -> Value {
     let Some(target) = json_path_get(&json, &steps) else {
         return Value::Null;
     };
-
     if as_text {
         match target {
             crate::serde_json::Value::String(value) => Value::text(value.clone()),
@@ -1343,7 +1298,7 @@ fn json_extract_value(input: &Value, path: &Value, as_text: bool) -> Value {
 fn json_parse_value(input: &Value) -> Result<Value, EvalError> {
     let Value::Text(text) = input else {
         return Err(EvalError::UnknownFunction {
-            name: "JSON_PARSE".to_string(),
+            name: "JSON_PARSE".into(),
             args: vec![input.data_type()],
         });
     };
@@ -1490,9 +1445,7 @@ fn eval_in_list(
     row: &dyn Row,
     decode_literal: &impl Fn(&Value) -> Result<Value, EvalError>,
 ) -> Result<Value, EvalError> {
-    if values.is_empty() {
-        return Err(EvalError::EmptyInList);
-    }
+    crate::bail_if!(values.is_empty(), EvalError::EmptyInList);
     let needle = evaluate_with_literal_decoder(target, row, decode_literal)?;
     if needle.is_null() {
         return Ok(Value::Null);
@@ -1611,14 +1564,12 @@ fn eval_between(
 mod tests {
     use super::*;
     use reddb_rql::ast::Span;
-
     fn lit(v: Value) -> Expr {
         Expr::Literal {
             value: v,
             span: Span::synthetic(),
         }
     }
-
     fn binop(op: BinOp, l: Expr, r: Expr) -> Expr {
         Expr::BinaryOp {
             op,
@@ -1627,11 +1578,9 @@ mod tests {
             span: Span::synthetic(),
         }
     }
-
     fn empty_row() -> impl Row {
         |_field: &FieldRef| -> Option<Value> { None }
     }
-
     #[test]
     fn contains_descends_into_json_object_values() {
         let detections = br#"[{"label":"person","confidence":0.9,"bbox":[0,0,1,1]},
@@ -1642,7 +1591,6 @@ mod tests {
         assert!(!value_contains(&json, "bicycle"));
         assert!(!value_contains(&json, "label"));
     }
-
     #[test]
     fn integer_addition_overflow_surfaces_as_eval_error() {
         let expr = binop(
@@ -1653,7 +1601,6 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::ArithmeticOverflow { op: BinOp::Add });
     }
-
     #[test]
     fn integer_multiplication_overflow_surfaces_as_eval_error() {
         let expr = binop(
@@ -1664,7 +1611,6 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::ArithmeticOverflow { op: BinOp::Mul });
     }
-
     #[test]
     fn integer_subtraction_overflow_surfaces_as_eval_error() {
         let expr = binop(
@@ -1675,7 +1621,6 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::ArithmeticOverflow { op: BinOp::Sub });
     }
-
     #[test]
     fn unary_neg_overflow_on_min_int_surfaces_as_eval_error() {
         let expr = Expr::UnaryOp {
@@ -1686,21 +1631,18 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::ArithmeticOverflow { op: BinOp::Sub });
     }
-
     #[test]
     fn null_propagates_through_arithmetic() {
         let expr = binop(BinOp::Add, lit(Value::Null), lit(Value::Integer(7)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn null_propagates_through_comparison() {
         let expr = binop(BinOp::Lt, lit(Value::Integer(1)), lit(Value::Null));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn null_propagates_through_concat() {
         let expr = binop(
@@ -1711,28 +1653,24 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn three_valued_and_returns_false_when_one_side_false_even_with_null() {
         let expr = binop(BinOp::And, lit(Value::Null), lit(Value::Boolean(false)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Boolean(false));
     }
-
     #[test]
     fn three_valued_or_returns_true_when_one_side_true_even_with_null() {
         let expr = binop(BinOp::Or, lit(Value::Null), lit(Value::Boolean(true)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Boolean(true));
     }
-
     #[test]
     fn three_valued_and_returns_null_for_null_and_true() {
         let expr = binop(BinOp::And, lit(Value::Null), lit(Value::Boolean(true)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn implicit_cast_triggers_for_decimal_plus_integer() {
         let expr = binop(
@@ -1743,7 +1681,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Decimal(30000));
     }
-
     #[test]
     fn whole_numbers_of_different_types_are_calculated_exactly() {
         let edge = 1i64 << 53;
@@ -1769,10 +1706,9 @@ mod tests {
         ] {
             let result = evaluate(&binop(op, lit(l.clone()), lit(r.clone())), &empty_row());
             let expected = expected.ok_or(EvalError::ArithmeticOverflow { op });
-            assert_eq!(result, expected, "{l:?} {op:?} {r:?}");
+            assert_eq!(result, expected);
         }
     }
-
     #[test]
     fn integer_predicates_preserve_precision_across_signed_and_unsigned_boundaries() {
         let mut values = Vec::new();
@@ -1809,10 +1745,8 @@ mod tests {
                 ] {
                     let expression = binop(operator, lit(left.clone()), lit(right.clone()));
                     assert_eq!(
-                        evaluate(&expression, &empty_row())
-                            .expect("integer comparison is supported"),
-                        Value::Boolean(expected),
-                        "{left:?} {operator:?} {right:?}"
+                        evaluate(&expression, &empty_row()).expect(""),
+                        Value::Boolean(expected)
                     );
                 }
                 for negated in [false, true] {
@@ -1832,24 +1766,20 @@ mod tests {
                     };
                     for expression in [membership, interval] {
                         assert_eq!(
-                            evaluate(&expression, &empty_row())
-                                .expect("integer predicate is supported"),
-                            Value::Boolean(expected),
-                            "{expression:?}"
+                            evaluate(&expression, &empty_row()).expect(""),
+                            Value::Boolean(expected)
                         );
                     }
                 }
             }
         }
     }
-
     #[test]
     fn implicit_cast_promotes_integer_to_float_for_float_addition() {
         let expr = binop(BinOp::Add, lit(Value::Integer(2)), lit(Value::Float(0.5)));
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Float(2.5));
     }
-
     #[test]
     fn integer_division_truncates_towards_zero() {
         let cases = [
@@ -1871,7 +1801,6 @@ mod tests {
             assert_eq!(evaluate(&expr, &empty_row()), Ok(expected));
         }
     }
-
     #[test]
     fn integer_division_overflow_is_eval_error() {
         let expr = binop(
@@ -1884,18 +1813,16 @@ mod tests {
             Err(EvalError::ArithmeticOverflow { op: BinOp::Div })
         );
     }
-
     #[test]
     fn division_by_zero_is_eval_error() {
         let expr = binop(BinOp::Div, lit(Value::Integer(7)), lit(Value::Integer(0)));
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::DivisionByZero);
     }
-
     #[test]
     fn unknown_function_surfaces_as_eval_error() {
         let expr = Expr::FunctionCall {
-            name: "no_such_fn".to_string(),
+            name: "no_such_fn".into(),
             args: vec![lit(Value::Integer(1))],
             span: Span::synthetic(),
         };
@@ -1905,14 +1832,13 @@ mod tests {
                 assert_eq!(name, "no_such_fn");
                 assert_eq!(args, vec![DataType::Integer]);
             }
-            other => panic!("expected UnknownFunction, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn coalesce_returns_first_non_null() {
         let expr = Expr::FunctionCall {
-            name: "COALESCE".to_string(),
+            name: "COALESCE".into(),
             args: vec![
                 lit(Value::Null),
                 lit(Value::Null),
@@ -1924,22 +1850,20 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Integer(42));
     }
-
     #[test]
     fn coalesce_all_null_returns_null() {
         let expr = Expr::FunctionCall {
-            name: "COALESCE".to_string(),
+            name: "COALESCE".into(),
             args: vec![lit(Value::Null), lit(Value::Null)],
             span: Span::synthetic(),
         };
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn variadic_concat_owns_null_semantics() {
         let expr = Expr::FunctionCall {
-            name: "CONCAT".to_string(),
+            name: "CONCAT".into(),
             args: vec![
                 lit(Value::Text(Arc::from("red"))),
                 lit(Value::Null),
@@ -1950,29 +1874,26 @@ mod tests {
         let value = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(value, Value::Text(Arc::from("reddb")));
     }
-
     #[test]
     fn upper_lower_dispatch_through_function_catalog() {
         let expr = Expr::FunctionCall {
-            name: "UPPER".to_string(),
+            name: "UPPER".into(),
             args: vec![lit(Value::Text(Arc::from("hello")))],
             span: Span::synthetic(),
         };
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Text(Arc::from("HELLO")));
     }
-
     #[test]
     fn length_of_null_propagates() {
         let expr = Expr::FunctionCall {
-            name: "LENGTH".to_string(),
+            name: "LENGTH".into(),
             args: vec![lit(Value::Null)],
             span: Span::synthetic(),
         };
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn case_when_picks_first_true_branch() {
         let expr = Expr::Case {
@@ -1987,7 +1908,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Integer(2));
     }
-
     #[test]
     fn case_falls_through_to_else_when_no_branch_matches() {
         let expr = Expr::Case {
@@ -1998,7 +1918,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Integer(99));
     }
-
     #[test]
     fn case_returns_null_when_no_branch_matches_and_no_else() {
         let expr = Expr::Case {
@@ -2009,7 +1928,6 @@ mod tests {
         let v = evaluate(&expr, &empty_row()).unwrap();
         assert_eq!(v, Value::Null);
     }
-
     #[test]
     fn is_null_handles_null_and_non_null() {
         let null_expr = Expr::IsNull {
@@ -2021,7 +1939,6 @@ mod tests {
             evaluate(&null_expr, &empty_row()).unwrap(),
             Value::Boolean(true)
         );
-
         let non_null_expr = Expr::IsNull {
             operand: Box::new(lit(Value::Integer(7))),
             negated: false,
@@ -2032,7 +1949,6 @@ mod tests {
             Value::Boolean(false)
         );
     }
-
     #[test]
     fn between_inclusive_bounds() {
         let expr = Expr::Between {
@@ -2044,7 +1960,6 @@ mod tests {
         };
         assert_eq!(evaluate(&expr, &empty_row()).unwrap(), Value::Boolean(true));
     }
-
     #[test]
     fn in_list_match_and_miss() {
         let hit = Expr::InList {
@@ -2058,7 +1973,6 @@ mod tests {
             span: Span::synthetic(),
         };
         assert_eq!(evaluate(&hit, &empty_row()).unwrap(), Value::Boolean(true));
-
         let miss = Expr::InList {
             target: Box::new(lit(Value::Integer(99))),
             values: vec![lit(Value::Integer(1)), lit(Value::Integer(2))],
@@ -2070,7 +1984,6 @@ mod tests {
             Value::Boolean(false)
         );
     }
-
     #[test]
     fn column_lookup_walks_field_ref() {
         let row = |field: &FieldRef| -> Option<Value> {
@@ -2083,31 +1996,29 @@ mod tests {
         };
         let expr = Expr::Column {
             field: FieldRef::TableColumn {
-                table: "t".to_string(),
-                column: "x".to_string(),
+                table: "t".into(),
+                column: "x".into(),
             },
             span: Span::synthetic(),
         };
         assert_eq!(evaluate(&expr, &row).unwrap(), Value::Integer(11));
     }
-
     #[test]
     fn missing_column_surfaces_unknown_column() {
         let row = |_: &FieldRef| -> Option<Value> { None };
         let expr = Expr::Column {
             field: FieldRef::TableColumn {
-                table: "t".to_string(),
-                column: "missing".to_string(),
+                table: "t".into(),
+                column: "missing".into(),
             },
             span: Span::synthetic(),
         };
         let err = evaluate(&expr, &row).unwrap_err();
         match err {
             EvalError::UnknownColumn(_) => {}
-            other => panic!("expected UnknownColumn, got {other:?}"),
+            other => panic!("{other:?}"),
         }
     }
-
     #[test]
     fn parameter_without_bind_is_eval_error() {
         let expr = Expr::Parameter {
@@ -2117,7 +2028,6 @@ mod tests {
         let err = evaluate(&expr, &empty_row()).unwrap_err();
         assert_eq!(err, EvalError::UnboundParameter(1));
     }
-
     #[test]
     fn a_subquery_that_did_not_run_is_an_error_in_every_condition() {
         let subquery = Expr::Subquery {
@@ -2145,16 +2055,12 @@ mod tests {
                 span: Span::synthetic(),
             },
         ] {
-            assert!(
-                matches!(
-                    evaluate(&condition, &empty_row()),
-                    Err(EvalError::ExistsFailed(_))
-                ),
-                "{condition:?}"
-            );
+            assert!(matches!(
+                evaluate(&condition, &empty_row()),
+                Err(EvalError::ExistsFailed(_))
+            ));
         }
     }
-
     #[test]
     fn cast_integer_to_text_uses_explicit_path() {
         let expr = Expr::Cast {
@@ -2167,7 +2073,6 @@ mod tests {
             Value::Text(Arc::from("42"))
         );
     }
-
     #[test]
     fn concat_formats_values_without_changing_other_operators() {
         for (value, text) in [
@@ -2202,7 +2107,6 @@ mod tests {
             ));
         }
     }
-
     #[test]
     fn concat_returns_text() {
         let expr = binop(
@@ -2215,17 +2119,15 @@ mod tests {
             Value::Text(Arc::from("foobar"))
         );
     }
-
     #[test]
     fn histogram_scalar_functions_validate_and_preserve_empty_nulls() {
         use super::super::runtime::histogram::ExplicitBucketHistogram;
-
         let call = |name: &str, args: Vec<Expr>| Expr::FunctionCall {
             name: name.to_string(),
             args,
             span: Span::synthetic(),
         };
-        let empty = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("empty hist");
+        let empty = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("");
         let empty_blob = Value::Blob(empty.encode_binary());
         assert_eq!(
             evaluate(
@@ -2235,7 +2137,7 @@ mod tests {
                 ),
                 &empty_row(),
             )
-            .expect("empty quantile"),
+            .expect(""),
             Value::Null
         );
         assert_eq!(
@@ -2243,7 +2145,7 @@ mod tests {
                 &call("HISTOGRAM_MEAN", vec![lit(empty_blob.clone())]),
                 &empty_row()
             )
-            .expect("empty mean"),
+            .expect(""),
             Value::Null
         );
         assert_eq!(
@@ -2251,7 +2153,7 @@ mod tests {
                 &call("HISTOGRAM_COUNT", vec![lit(empty_blob.clone())]),
                 &empty_row()
             )
-            .expect("empty count"),
+            .expect(""),
             Value::Integer(0)
         );
         assert_eq!(
@@ -2262,7 +2164,7 @@ mod tests {
                 ),
                 &empty_row(),
             )
-            .expect("null blob quantile"),
+            .expect(""),
             Value::Null
         );
         assert_eq!(
@@ -2270,7 +2172,7 @@ mod tests {
                 &call("HISTOGRAM_MEAN", vec![lit(Value::Null)]),
                 &empty_row()
             )
-            .expect("null mean"),
+            .expect(""),
             Value::Null
         );
         assert_eq!(
@@ -2278,13 +2180,12 @@ mod tests {
                 &call("HISTOGRAM_COUNT", vec![lit(Value::Null)]),
                 &empty_row()
             )
-            .expect("null count"),
+            .expect(""),
             Value::Null
         );
-        let mut populated =
-            ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("populated hist");
+        let mut populated = ExplicitBucketHistogram::new(vec![10.0, 50.0, 100.0]).expect("");
         for obs in [5.0, 10.0, 30.0, 80.0] {
-            populated.observe(obs).expect("observe");
+            populated.observe(obs).expect("");
         }
         let blob = Value::Blob(populated.encode_binary());
         assert_eq!(
@@ -2292,7 +2193,7 @@ mod tests {
                 &call("HISTOGRAM_COUNT", vec![lit(blob.clone())]),
                 &empty_row()
             )
-            .expect("count"),
+            .expect(""),
             Value::Integer(4)
         );
         assert_eq!(
@@ -2300,7 +2201,7 @@ mod tests {
                 &call("HISTOGRAM_MEAN", vec![lit(blob.clone())]),
                 &empty_row()
             )
-            .expect("mean"),
+            .expect(""),
             Value::Float(31.25)
         );
         assert_eq!(
@@ -2311,8 +2212,8 @@ mod tests {
                 ),
                 &empty_row(),
             )
-            .expect("p50"),
-            Value::Float(populated.quantile(0.5).expect("q").expect("some"))
+            .expect(""),
+            Value::Float(populated.quantile(0.5).expect("").expect(""))
         );
         let corrupt = Value::Blob(b"NOPE_BAD_HIST".to_vec());
         for bad_expr in [
@@ -2337,13 +2238,10 @@ mod tests {
             call("HISTOGRAM_MEAN", vec![lit(Value::Integer(7))]),
             call("HISTOGRAM_COUNT", vec![lit(Value::Text(Arc::from("x")))]),
         ] {
-            assert!(
-                matches!(
-                    evaluate(&bad_expr, &empty_row()),
-                    Err(EvalError::HistogramFailed(_))
-                ),
-                "expected HistogramFailed for {bad_expr:?}"
-            );
+            assert!(matches!(
+                evaluate(&bad_expr, &empty_row()),
+                Err(EvalError::HistogramFailed(_))
+            ));
         }
     }
 }

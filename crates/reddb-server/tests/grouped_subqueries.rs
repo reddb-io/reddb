@@ -10,7 +10,7 @@ const SETUP: &[&str] = &[
 const COUNTED: &str = "SELECT note, COUNT(*) AS c FROM o GROUP BY note";
 
 fn runtime() -> RedDBRuntime {
-    let runtime = RedDBRuntime::in_memory().expect("runtime");
+    let runtime = RedDBRuntime::in_memory().expect("");
     for sql in SETUP {
         rows(&runtime, sql);
     }
@@ -62,13 +62,13 @@ fn an_inner_select_gives_the_same_rows_as_on_its_own() {
         ),
     ] {
         let own = sorted(rows(&runtime, inner));
-        assert_eq!(own.len(), count, "{inner}: {own:?}");
+        assert_eq!(own.len(), count);
         for sql in [
             format!("SELECT * FROM ({inner}) q"),
             format!("WITH q AS ({inner}) SELECT * FROM q"),
             format!("WITH p AS ({inner}), q AS (SELECT * FROM p) SELECT * FROM q"),
         ] {
-            assert_eq!(sorted(rows(&runtime, &sql)), own, "{sql}");
+            assert_eq!(sorted(rows(&runtime, &sql)), own);
         }
     }
 }
@@ -91,14 +91,14 @@ fn the_outer_select_reads_the_grouped_rows() {
         ),
     ] {
         let own = rows(&runtime, own);
-        assert_eq!(own.len(), 1, "{outer}: {own:?}");
+        assert_eq!(own.len(), 1);
         let cte = format!("WITH q AS ({COUNTED}) {outer}");
-        assert_eq!(rows(&runtime, &cte), own, "{cte}");
+        assert_eq!(rows(&runtime, &cte), own);
         let subquery = outer.replacen("FROM q", &format!("FROM ({COUNTED}) q"), 1);
-        assert_eq!(rows(&runtime, &subquery), own, "{subquery}");
+        assert_eq!(rows(&runtime, &subquery), own);
     }
     let distinct = format!("SELECT DISTINCT c FROM ({COUNTED}) q");
-    assert_eq!(rows(&runtime, &distinct).len(), 2, "{distinct}");
+    assert_eq!(rows(&runtime, &distinct).len(), 2);
 }
 
 #[test]
@@ -142,14 +142,14 @@ fn an_outer_aggregate_reads_the_rows_of_the_inner_select() {
     ] {
         let own = sorted(rows(&runtime, own));
         let cte = format!("WITH q AS ({inner}) {outer}");
-        assert_eq!(sorted(rows(&runtime, &cte)), own, "{cte}");
+        assert_eq!(sorted(rows(&runtime, &cte)), own);
         for inner in [
             inner.to_string(),
             "SELECT p.note AS note, p.c AS c FROM (SELECT note, n AS c FROM o) p WHERE p.c > 1".into(),
             "SELECT note, n AS c FROM o WHERE n = 2 UNION ALL SELECT note, n AS c FROM o WHERE n > 2".into(),
         ] {
             let subquery = outer.replacen("FROM q", &format!("FROM ({inner}) q"), 1);
-            assert_eq!(sorted(rows(&runtime, &subquery)), own, "{subquery}");
+            assert_eq!(sorted(rows(&runtime, &subquery)), own);
         }
     }
     for (sql, count) in [
@@ -159,7 +159,7 @@ fn an_outer_aggregate_reads_the_rows_of_the_inner_select() {
         ("SELECT COUNT(*) AS s FROM UNNEST([1, 2, 3]) AS u(x)".into(), 3),
         ("WITH RECURSIVE r(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM r WHERE x < 5) SELECT SUM(x) AS s FROM r".into(), 15),
     ] {
-        assert_eq!(rows(&runtime, &sql), [format!("s=Integer({count})")], "{sql}");
+        assert_eq!(rows(&runtime, &sql), [format!("s=Integer({count})")]);
     }
 }
 
@@ -178,9 +178,8 @@ fn a_write_stores_and_changes_the_grouped_rows() {
         format!("WITH q AS ({COUNTED}) INSERT INTO counts (note, c) SELECT note, c FROM q"),
         "INSERT INTO counts (note, c) SELECT note, c FROM counted".to_string(),
     ] {
-        assert_eq!(stored(&sql), own, "{sql}");
+        assert_eq!(stored(&sql), own);
     }
-
     let repeated = format!("SELECT note FROM ({COUNTED}) q WHERE c > 1");
     rows(
         &runtime,
